@@ -335,6 +335,18 @@ export class Renderer {
       if (lightRecords) {
         jobs.push(GPUDatabase.preparePipelines(this._graphics));
       }
+      if (reflectionEnabled && state.reflection) {
+        jobs.push(
+          state.reflection.prepareOpticalProfile(
+            world.physical &&
+              (scene.physical_environment.weather.snapshot().enabled || scene.volumetrics.enabled)
+              ? "cloud"
+              : world.physical
+                ? "air"
+                : "none"
+          )
+        );
+      }
       if (aoEnabled) {
         jobs.push(
           this._xeGtaoPreparation.preparePipelines(),
@@ -750,7 +762,11 @@ export class Renderer {
           () => this._frame_count,
           command
         );
-        const nativeReady = this.prepareNativeScenePipelines(handle, command);
+        const nativeReady = this.prepareNativeScenePipelines(
+          handle,
+          command,
+          owner.scene.physical_environment.weather.snapshot().enabled || owner.scene.volumetrics.enabled
+        );
         void nativeReady.catch(() => undefined);
         const contentReady = this.waitForPublicationContent(owner, epoch);
         void contentReady.catch(() => undefined);
@@ -758,7 +774,7 @@ export class Renderer {
         try {
           this.canPreparePipelines(staged, owner.scene);
           if (this.initialReflectionProfile(staged.materials) !== "off") {
-            this.startReflectionPreparation();
+            this.startReflectionPreparation(this._defaultViewState, owner.scene);
           }
         } catch (error) {
           await Promise.allSettled([nativeReady, contentReady]);
@@ -1530,7 +1546,7 @@ export class Renderer {
 
   /** Real SSSR owner creation stays behind scene demand and retirement.
    * Native material output preparation does not own this effect's lifetime. */
-  private startReflectionPreparation(state = this._defaultViewState): void {
+  private startReflectionPreparation(state = this._defaultViewState, scene?: Scene): void {
     if (state.reflection !== null || state.reflectionReady !== null || state.reflectionError !== undefined) {
       return;
     }
@@ -1539,7 +1555,12 @@ export class Renderer {
     state.reflectionReady = SssrRuntime.create(
       device,
       this._initializationConfig?.screenSpaceReflectionsMemory,
-      this._graphics.resource_accounting
+      this._graphics.resource_accounting,
+      scene && (scene.physical_environment.weather.snapshot().enabled || scene.volumetrics.enabled)
+        ? "cloud"
+        : scene && scene.physical_environment.source === "physical"
+          ? "air"
+          : "none"
     ).then(
       (owner) => {
         if (
@@ -1564,7 +1585,8 @@ export class Renderer {
 
   private async prepareNativeScenePipelines(
     handle: GpuRenderWorldHandle,
-    command: GPUCommandContext
+    command: GPUCommandContext,
+    clouds: boolean
   ): Promise<void> {
     const world = this._graphics.render_world;
     const runtime = world.previewStagedRuntime(handle);
@@ -1580,7 +1602,8 @@ export class Renderer {
         this._surfelGiSettings.enabled,
         true,
         this._vsmSettings.filterMode,
-        ambientOcclusionConsumer(this._ambientOcclusionSettings)
+        ambientOcclusionConsumer(this._ambientOcclusionSettings),
+        clouds
       );
       await this.imagePreparationTail;
       await this.drainImagePreparation();
@@ -2853,7 +2876,7 @@ export class Renderer {
       );
       if (state.reflectionError !== undefined) throw state.reflectionError;
       if (state.reflection === null) {
-        this.startReflectionPreparation(state);
+        this.startReflectionPreparation(state, scene);
         this._lastFrameDeferral = "publication-ready";
         return false;
       }

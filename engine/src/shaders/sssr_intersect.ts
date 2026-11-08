@@ -1,4 +1,5 @@
-import { cloudBindingsWgsl, CLOUD_TRANSPORT_WGSL } from "./clouds.js";
+import { fogBindingsWgsl } from "./fog.js";
+import { cloudBindingsWgsl, FOG_INCIDENT_WGSL, CLOUD_TRANSPORT_WGSL } from "./clouds.js";
 import { ATMOSPHERE_RUNTIME_WGSL } from "./atmosphere/runtime.js";
 import { SSSR_COMMON_WGSL } from "./sssr_common.js";
 import { NATIVE_ENVIRONMENT_SAMPLE_WGSL } from "./native_environment_sample.js";
@@ -45,7 +46,64 @@ ${SSSR_COMMON_WGSL}
 ${NATIVE_ENVIRONMENT_SAMPLE_WGSL}
 ${SSSR_VNDF_WGSL}
 ${air ? ATMOSPHERE_RUNTIME_WGSL : ""}
-${clouds ? cloudBindingsWgsl(1, 13) + CLOUD_TRANSPORT_WGSL : ""}
+${
+  clouds
+    ? cloudBindingsWgsl(1, 13, true) +
+      fogBindingsWgsl(1) +
+      FOG_INCIDENT_WGSL +
+      CLOUD_TRANSPORT_WGSL.slice(
+        CLOUD_TRANSPORT_WGSL.indexOf("fn fog_update_incident"),
+        CLOUD_TRANSPORT_WGSL.indexOf("// One joint prefix")
+      ) +
+      CLOUD_TRANSPORT_WGSL.slice(
+        CLOUD_TRANSPORT_WGSL.indexOf("fn cloud_clear_air"),
+        CLOUD_TRANSPORT_WGSL.indexOf("// All fog supports")
+      ) +
+      `
+@group(1) @binding(19) var cloud_irradiance: texture_2d<f32>;
+// Reflection profile: existing IBL carries far clouds. Integrate only supported
+// local media, with per-medium solar phase and shared current incident lighting.
+fn sssr_media_segment(origin: vec3f, direction: vec3f, maximum: f32) -> CloudOptics {
+  let clear = cloud_clear_air(origin, origin + direction * maximum, air_transmittance, air_scattering, air_higher, air_sampler);
+  if !fog_enabled() { return clear; }
+  let h = fog_header();
+  let camera = h.camera[3].xyz * h.domain.z + vec3f(0.0, 6360000.0, 0.0);
+  let delta = origin - camera;
+  let projection = dot(delta, direction);
+  let discriminant = projection * projection - dot(delta, delta) + h.height.z * h.height.z;
+  if discriminant <= 0.0 { return clear; }
+  let begin = clamp(-projection - sqrt(discriminant), 0.0, maximum);
+  var at = begin;
+  let end = clamp(-projection + sqrt(discriminant), 0.0, maximum);
+  if end <= begin { return clear; }
+  let sigma_air = -log(max(clear.transmittance, vec3f(1e-20))) / max(maximum, 1e-5);
+  let source_air = select(clear.luminance / max(maximum, 1e-5),
+    clear.luminance * sigma_air / max(1.0 - clear.transmittance, vec3f(1e-20)), sigma_air > vec3f(1e-7));
+  var result = cloud_step(sigma_air, source_air, begin);
+  let stride = max(.25, (end - at) / 16.0);
+  loop {
+    if at >= end || all(result.transmittance <= vec3f(.001)) { break; }
+    let boundary = fog_next_boundary(origin, direction, at, end);
+    let ds = min(stride, boundary - at);
+    if ds <= 0.0 { break; }
+    let point = origin + direction * (at + .5 * ds);
+    let projected = fog_project(point);
+    if h.control.w == 0u || projected.z < 0.0 || projected.z >= h.domain.y ||
+        any(projected.xy < vec2f(0.0)) || any(projected.xy > vec2f(1.0)) {
+      fog_update_incident(point, air_transmittance, air_sampler);
+    }
+    let fog = fog_world_value(point, direction);
+    // Equivalent clear-air coefficients share this same Beer step. Never stack
+    // separately integrated fog HDR on an overlapping atmosphere segment.
+    result = cloud_compose(result, cloud_step(fog.sigma + sigma_air, fog.source + source_air, ds));
+    at += ds;
+  }
+  result = cloud_compose(result, cloud_step(sigma_air, source_air, maximum - end));
+  return result;
+}
+`
+    : ""
+}
 @group(1) @binding(0) var<storage, read> rays: array<vec2u>;
 @group(1) @binding(1) var<storage, read> counts: array<u32>;
 @group(1) @binding(2) var blue_noise: texture_2d<f32>;
@@ -240,7 +298,7 @@ fn main(@builtin(workgroup_id) group: vec3u, @builtin(num_workgroups) groups: ve
       ${
         clouds
           ? `let delta=(endpoint.xyz/endpoint.w-start)*(cloud_parameters.control.w*1000.0);
-      let transport=cloud_segment(cloud_planet(start,cloud_parameters),normalize(delta),length(delta),air_transmittance,air_scattering,air_higher,air_sampler);
+      let transport=sssr_media_segment(cloud_planet(start,cloud_parameters),normalize(delta),length(delta));
       hit_radiance=transport.luminance*current_exposure[0]+transport.transmittance*hit_radiance;`
           : `let transport = atmosphere_to_point(
         atmosphere_world_to_planet(start, atmosphere.world_to_unit),
@@ -255,23 +313,15 @@ fn main(@builtin(workgroup_id) group: vec3u, @builtin(num_workgroups) groups: ve
 
   }
   var environment_radiance = sample_native_environment_mip(environment, world_direction, 0u) * current_exposure[0];
-  ${clouds ? `if fog_enabled() {
-    let start=(frame.inv_view*vec4f(view_origin,1.0)).xyz;
-    let origin=cloud_planet(start,cloud_parameters);
-    let maximum=fog_header().height.z*2.0;
-    var at=0.0;var optical=cloud_identity();
-    loop {
-      if at>=maximum || all(optical.transmittance<=vec3f(.001)){break;}
-      let boundary=fog_next_boundary(origin,world_direction,at,maximum);
-      let ds=min(max(.25,maximum/128.0),boundary-at);
-      if ds<=0.0 {break;}
-      let point=origin+world_direction*(at+.5*ds);
-      fog_update_incident(point,air_transmittance,air_sampler);
-      let fog=fog_world_value(point,world_direction);
-      optical=cloud_compose(optical,cloud_step(fog.sigma,fog.source,ds));at+=ds;
-    }
-    environment_radiance=optical.luminance*current_exposure[0]+optical.transmittance*environment_radiance;
-  }` : ""}
+  ${
+    clouds
+      ? `if confidence < 1.0 && fog_enabled() {
+    let start = (frame.inv_view * vec4f(view_origin, 1.0)).xyz;
+    let optical = sssr_media_segment(cloud_planet(start, cloud_parameters), world_direction, fog_header().height.z * 2.0);
+    environment_radiance = optical.luminance * current_exposure[0] + optical.transmittance * environment_radiance;
+  }`
+      : ""
+  }
   let radiance = mix(environment_radiance, hit_radiance, confidence);
   sssr_store_ray(pixel, radiance, distance, confidence);
 }

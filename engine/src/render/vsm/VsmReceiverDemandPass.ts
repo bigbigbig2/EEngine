@@ -1,3 +1,4 @@
+import { FOG_GRID_PIXEL_SIZE, FOG_DEPTH_SLICES } from "../../shaders/fog.js";
 import type { NativeSurfaceGeometry } from "../surface/NativeSurface.js";
 import { VSM_COMPACT_DEMAND_WORDS_WGSL } from "../../shaders/vsm_admission.js";
 import { VSM_RESIDENCY_CONSTANT_BYTES } from "../../gpu/GpuVsmProjectionAbi.js";
@@ -512,7 +513,11 @@ export class VsmReceiverDemandPass {
             ]
           })
         );
-        pass.dispatchWorkgroups(Math.ceil(input.width / 64), Math.ceil(input.height / 64), 64);
+        pass.dispatchWorkgroups(
+          Math.ceil(input.width / FOG_GRID_PIXEL_SIZE / 8),
+          Math.ceil(input.height / FOG_GRID_PIXEL_SIZE / 8),
+          FOG_DEPTH_SLICES
+        );
       }
       pass.setBindGroup(0, group);
       pass.setPipeline(this.coarsePipeline.requirePrepared());

@@ -1,0 +1,14 @@
+schemaVersion: 1
+id: transparency-environment-v1
+resolution: [1920, 1080]
+deviceScaleFactor: 1
+renderScale: 1
+quality: native-weather-valley-m5-quarter-cloud-current-fog
+features: [native-surface, layered-transparency, atmosphere, cloud, cloud-solar, dynamic-ibl, fog, local-media, volumetric-lighting, vsm, sssr, fsr3, bloom]
+seed: 20261108
+cameraPath: gallery-fixed-and-deterministic-motion-v1
+warmupFrames: 12
+sampleFrames: 60
+sampleCadence: 1
+timestampRequired: true
+independentRuns: 1

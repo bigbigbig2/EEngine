@@ -212,12 +212,14 @@ export async function runWeatherDiagnosticsGpu() {
           .filter((x) => x.status === "available")
           .map((x) => [x.metricId.replace("weather.", ""), x.value])
       );
-      assert.equal(m.gridPixels, ((width * height) / 4) * 2);
+      assert.equal(m.gridPixels, Math.ceil(width / 4) * Math.ceil(height / 4) * 2);
       assert.ok(m.initialRays + m.repairRays <= m.gridPixels);
       return m;
     }
     const empty = new Scene();
     empty.physical_environment.weather.configure({ enabled: true, coverage: 0.65 });
+    empty.volumetrics.configureHeight({enabled:true,extinction:[.0001,.0001,.0001],
+      scattering:[.00008,.00008,.00008],heightFalloff:.005,maxDistance:6000,shadows:true});
     const emptyView = renderer.createView({ scene: empty, camera, target, fixedExposure: 8 });
     const emptyEnd = renderer.frame_count + 5;
     while (renderer.frame_count < emptyEnd) {
@@ -227,6 +229,10 @@ export async function runWeatherDiagnosticsGpu() {
     }
     await new Promise((r) => setTimeout(r, 25));
     const zeroFrame = readDevToolsFrames(renderer.devtools, 1)[0];
+    const zeroMetrics = Object.fromEntries(zeroFrame.metrics.filter(m=>m.status==='available')
+      .map(m=>[m.metricId,m.value]));
+    assert.equal(zeroMetrics['weather.prefixAllocated'],0,'fog beginning at zero never creates absent transparent demand');
+    assert.ok(zeroMetrics['weather.historyAccepted']>0,'fog background accepts positive-depth optical history');
     assert.ok(
       BigInt(zeroFrame.timings.find((t) => t.scopeId === 263).rawEndNs) <=
         BigInt(zeroFrame.timings.find((t) => t.scopeId === 164).rawStartNs),

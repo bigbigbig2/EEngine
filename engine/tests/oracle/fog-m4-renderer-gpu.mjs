@@ -157,10 +157,35 @@ export async function runFogM4RendererGpu() {
     await renderer.prepare(scene);
     await draw(2);
     await capture("local-transparent");
+    scene.add(Mesh.from(new BoxGeometry(1000, 60, 600), material,
+      [1,0,0,0,0,1,0,0,0,0,1,0,0,1600,-1300,1]));
     scene.volumetrics.configureHeight({ shadows: true });
     await renderer.prepare(scene);
     await draw(2);
     await capture("local-shadow");
+    const shadowState = [...renderer.viewStates.values()].find((s) => s.fog.evidence.bytes > 0);
+    const published = shadowState.fog.allocations.find((a) => !a.retired);
+    const coefficientRead = renderer.device.createBuffer({size: published.buffer.size,usage:GPUBufferUsage.COPY_DST|GPUBufferUsage.MAP_READ});
+    const coefficientCopy = renderer.device.createCommandEncoder();
+    coefficientCopy.copyBufferToBuffer(published.buffer,0,coefficientRead,0,published.buffer.size);
+    renderer.device.queue.submit([coefficientCopy.finish()]);
+    await coefficientRead.mapAsync(GPUMapMode.READ);
+    const field = new Float32Array(coefficientRead.getMappedRange());
+    const header = new Uint32Array(field.buffer,field.byteOffset,84);
+    let minimumVisibility=1,maximumVisibility=0,solarEnergy=0,finite=true;
+    for(let i=0;i<header[27];i++){
+      const at=(header[82]+i*4)*4;
+      minimumVisibility=Math.min(minimumVisibility,field[at+3]);
+      maximumVisibility=Math.max(maximumVisibility,field[at+3]);
+      solarEnergy+=field[at+4]+field[at+5]+field[at+6];
+      finite=finite&&Array.from(field.subarray(at,at+16)).every(Number.isFinite);
+    }
+    coefficientRead.unmap();coefficientRead.destroy();
+    assert.ok(finite && solarEnergy>0,"finite nonzero production solar incident field");
+    assert.ok(minimumVisibility < .9 && maximumVisibility > .9,
+      `production solar shadow contains both blocked and lit media: ${minimumVisibility}/${maximumVisibility}`);
+    samples.push({name:"solar-incident-field",minimumVisibility,maximumVisibility,solarEnergy});
+
     const { PointLight } = await import("../../.test-dist/light/PointLight.js");
     const light = new PointLight();
     light.position.set(0, 1300, -1200);

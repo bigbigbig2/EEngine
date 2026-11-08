@@ -3,14 +3,26 @@
   <head>
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width,initial-scale=1" />
-    <title>Weather Valley · 天气与透明</title>
+    <title>Weather Valley · 光与介质</title>
     <link rel="icon" href="data:," />
     <link rel="stylesheet" href="../../shared/example-page.css" />
   </head>
   <body>
     <main class="viewport">
       <canvas id="viewport" tabindex="0" aria-label="天气地形示例"></canvas>
-      <div id="loading" role="status"><strong id="phase">创建程序化地形…</strong><span id="elapsed"></span></div>
+      <section class="valley-title" aria-label="场景介绍">
+        <span class="valley-kicker">EENGINE / ENVIRONMENT STUDY 04</span>
+        <h1>Weather Valley<span>光与介质</span></h1>
+        <p>晨光穿过薄雾，材质映出天空。</p>
+        <nav class="valley-looks" aria-label="光照氛围">
+          <button type="button" data-look="morning" class="active" aria-pressed="true">晨光薄雾</button>
+          <button type="button" data-look="clear" aria-pressed="false">通透材质</button>
+          <button type="button" data-look="shafts" aria-pressed="false">太阳光柱</button>
+        </nav>
+      </section>
+      <div id="loading" role="status">
+        <strong id="phase">创建程序化地形…</strong><span id="elapsed"></span>
+      </div>
     </main>
     <script type="module" src="./main.ts"></script>
   </body>

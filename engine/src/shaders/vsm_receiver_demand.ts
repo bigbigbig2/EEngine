@@ -199,7 +199,7 @@ ${FOG_DENSITY_QUERY_WGSL}
 fn media_receivers(@builtin(global_invocation_id) id:vec3u,@builtin(local_invocation_index) lane:u32){
  let h=fog_header();var pair=vec2u(VSM_INVALID_SLOT);
  if h.control.w>0u && h.domain.w>0.0 && all(id<h.grid.xyz){
-   let at=h.offsets.z+(id.x+(id.y+id.z*h.grid.y)*h.grid.x)*2u;
+   let at=h.offsets.z+(id.x+(id.y+id.z*h.grid.y)*h.grid.x)*FOG_CELL_VECTORS;
    if any(fog_words[at].rgb>vec3f(0.0)){
      let point=(fog_cell_point(id)-vec3f(0.0,6360000.0,0.0))/h.domain.z;
      pair=project_world_to_pages(point);record_receiver_footprint(id,pair);

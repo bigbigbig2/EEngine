@@ -24,7 +24,7 @@ verifies:
 
 # Transparency × Physical Environment 执行计划
 
-2026-11-07；性能计划修订于2026-11-08。本计划对应[最终设计](../design/transparency-environment-final-design.md)，只供后续用户授权后的逐大模块实施。**用户已授权实施M1～M3；改造、集中验证与限制见下方日期化记录。用户已连续授权§5.1的P1～P3；本轮实现与集中验证结果见该节收口记录。M4已获授权实施，实际收口状态见§6；M5未开始。** 输入联合稿保留原样。
+2026-11-07；性能计划修订于2026-11-08。本计划对应[最终设计](../design/transparency-environment-final-design.md)。**M1～M4已实施；用户已授权M5，本轮工程修订、联合宿主、真实GPU验证和性能收口结果见文末M5记录。功能与生命周期通过范围不等于原生60FPS/秒开/跨GPU/AAA全资产资格；这些目标仍未达成。** 输入联合稿保留原样；下文早期“待授权/未开始”均为当时历史状态。
 
 ## 1. 工作方式与依赖
 
@@ -647,6 +647,8 @@ span窗口command18.786ms；off没有GPU时间，实测提交48.80FPS；work19.9
 
 **目标**：所有生产模块已能独立出图和组合后，集中判断实际画质、资源工作集、总GPU成本与改进机会。这个单元不是补M2漏灯/M3假光照/M4漏volume更新的兜底。
 
+2026-11-08后续用户要求先修复现有效果问题，Weather Valley默认内部比例恢复为1，FSR保留；云自身internal/4采样profile未改。前轮.67数据保留为历史测量条件，不能作为当前原生性能结果。此默认参数调整没有启动M5，也不代表此前画质检查覆盖了用户发现的全部问题。
+
 **输入**：M1～M4实际源码、独立数值结果和失败记录、同一新鲜build。最终矩阵按[VALIDATION](../VALIDATION.md)执行；不要求每个早期模块先做全部全Renderer资格。
 
 | 组合 | 实际场景与画质重点 | 成本/生命周期重点 |
@@ -683,3 +685,127 @@ M3 prefix成本收口修复：同一256×192整屏透明/固定相机/固定time
 
 
 2026-11-08 提交保存：用户授权提交当前M3与Weather Valley示例，按生产实现/示例两个连贯意图分别保存。示例1080p完整command、CPU/准入、off/span/full与效果开关对照详见[示例README](../../examples/modules/weather-transparency/README.md)。该示例复现播放约14.7FPS、GPU command平均约68ms，未宣称M3达到最终性能目标；M4未开始。原始本地JSON/PNG/build日志不加入版本库。
+
+
+## 2026-11-08 M4性能重构执行（A→B→C，已实施并集中验证）
+
+目标依据最终设计§16和本轮专项审查。连续完成所有production消费者后集中验证，不进入M5。
+
+1. A工作/启动闭包：prefix真实需求、正历史深度、overflow；Geometry首次预绑定增长/最终场景一次准备；插层最小shader与SSSR按真实profile编译；首提交状态与诊断预热。
+2. B联合介质闭包：Fog近场incident producer、太阳BSM/VSM遮挡、空间插值、各介质HG、局部等方近似、height解析；区间真实union、云外noise跳过、空气固定宏段；Resolve深度重建、透明prefix、反射有限积分和资源/abort/resize全consumer。
+3. C默认profile/展示：quarter云及所有坐标映射、.67内部比例+FSR；示例以太阳体积光柱为主、开启既有Bloom光晕，局部灯可选。保持几何细度与Native材质。
+
+闭合后集中typecheck/build、直接CPU/真实GPU数值与生命周期、完整示例太阳/雾/透明/运动画面、同条件960×600及1080p普通shader性能；work编译准备不计稳态FPS。记录原失败并修复重测受影响项。不得把未运行验证写通过；不得用关闭太阳阴影获得主性能数。
+
+
+### 实际切换与质量profile
+
+- A：严格存在的prefix请求才分配；代表深度始终正值，status/age独立bit6标志（值64）表示prefix采样profile、bit7（值128）表示真实cloud hit，prefix→背景LOD切换刷新而不污染投影。Geometry预绑定后续Product允许使用既有Renderer fenced capacity事务，新增保地址/拷贝/退休合同验证；没有私自submit。示例一次准备最终场景；Native首发布直接传最终cloud profile，删除首次无云→有云重编译。透明插层删除shared lighting/transport声明；SSSR按none/air/cloud实际需求创建，后续切换按需准备且复用device程序。编译并发仍为1。
+- B：Fog16×16×48、near-light≤1500m、64B/cell当前FP32 sigma+sun/sky/local incident；太阳BSM/VSM在producer求值，consumer空间插值后逐介质太阳HG；局部灯选等方profile。精确盒support/fade、RGBsigma、height解析积分、FrameGraph light receiver union与三role fence保留；删除consumer逐步VSM和1%mixture退路。真实union保云层空隙，云壳外不采noise；空气固定200..1600m宏段，重叠按同Beer步累积。反射16基步+真实盒边界，动态IBL供远云，confidence=1不求环境项。Resolve深度加权4邻域和局部均匀段外推，小差异不全ray补算，完全无有效支持仍正确direct。prefix查询及integrate各合并为一个重型调用点，避免重复inlining。
+- C：quarter云、边缘格子实际覆盖中心、天空4邻域重建、示例.67+FSR、细几何/SSSR/VSM与Bloom。太阳光柱预设coverage.18、az220/elev20、strength.7；height visibility30km、falloff.006、g.5，局部雾.8、Point/Spot关闭；普通石肋柱提供真实遮挡。晨雾默认coverage.38初始（切预设.32），visibility18km/falloff.005/g.55。没有新增光束mesh。
+
+明确取舍：远于1500m无几何Fog体积阴影、视锥外无局部灯、局部灯方向改等方、空气宏段内部变化近似、quarter边缘/薄光束更柔、opaque相邻终点15%内按均匀光学段近似，反射远云无精确云内视差。RGB传输/各介质太阳HG/真实阴影仍保留。保留必要near采样8..64m，因此不能使用较早、尚未补此质量约束的21.4ms作为最终结果。
+
+### 集中验证、真实失败与修正
+
+最终生产source `72cf991c60f9b6f836732a785263795831e02b76964f68848a64a97e430caf5e`，build:test output `f800a1d093598a2637b8fb8e2fcd4fe063f8e101d6ccc76163ac49bbd0df1da2`。
+
+1. 新鲜build:test/typecheck通过；示例typecheck:weather与build:weather通过（Vite大bundle警告保留，非失败）。22项Fog/Weather/Geometry合同+5项SSSR合同通过。
+2. `fog-m4`30项真实GPU解析检查通过，真实consumer共享incident [2,3,4]、双方向/不同g、RGB重叠tau和thin support、abort/retry。`m4-restructure-numeric-final.json`。
+3. `weather-m3`200帧低密度/示例密度/低太阳/奇数网格通过，原maxT<.03/maxL<.01未放宽：maxT分别.009033/.012207/.012207/0，maxL分别.002747/.005127/.001183/0；prefix高步参考maxT误差.003500。`m4-restructure-cloud-regression7.json`。
+4. `weather-diagnostics`42帧通过，生产/诊断输出byte equal、计数守恒/同钟interval/多View/零几何生命周期通过。`m4-restructure-diagnostics-final.json`。
+5. `fog-m4-renderer`最终32帧通过：局部体积/Point/Spot、太阳shadow、透明、云重叠、SSSR/FSR、动态更新、真实abort/retry、双View、resize和关闭资源退休；加强真实遮挡体后production solar field可见度min0/max1、非零finite太阳能量，确认受光与遮光介质均存在。`m4-restructure-solar-shadow.json`。早期只有min1/max1的窗口不能当太阳阴影验证，本轮用新输入实际补齐。
+6. 完整示例硬件WebGPU出图、预设切换、天气播放和各开关无GPU/page error。光晕由既有Bloom+大气散射；光束为低频柔光束，没有宣称照片级窄束或全域AAA。
+
+保留失败：诊断anchor缺失→修生成锚点；旧IBL/Cloud隐式layout仍绑35→按实际consumer删；2×2及边缘quarter格中心越界导致prefix误差.09475→按实际覆盖中心；稀疏时域.03125失败→单纯增加current权重更差，最终降低空间创新、明确prefixLOD切换标记、运动视差repair阈值.025后通过；diag旧/4计数迁/16。stale build runner两次拒绝，均新鲜build后重新运行，没有篡改manifest或追认失败。初次示例report在device未创建前调用pipeline evidence→增加device条件。
+
+### 实际性能与完成边界
+
+Chrome/NVIDIA Turing，测试进程2逻辑CPU/BelowNormal、用户浏览器仍开、未锁频/非独占；1920×1080、DPR1、同gallery相机，各30帧普通生产shader。总耗时为同钟command，不是inclusive简单求和。数字为短窗口本机实测，不是长期/跨GPU正式性能资格。
+
+| 最终输入 | internal | command平均 / P95 ms | host提交FPS |
+| --- | --- | ---: | ---: |
+| 太阳光柱，静止，Bloom/VSM/SSSR/透明开 |1286×723|24.42 / 26.34|40.09|
+| 晨雾，静止，相同效果开 |1286×723|26.45 / 28.67|34.34|
+| 恢复原太阳138/24、雾32km/.008/g.25/localLights、coverage.38、Bloom关，原生比例1 |1920×1080|50.60 / 53.64|19.68|
+| 太阳光柱，天气播放（所有帧有IBL构建工作） |1286×723|30.25 / 32.42|32.72|
+
+静止光柱initial4.665ms、repair1.658、NativeSurface3.694、Resolve1.032、SSSR intersection1.361、透明1.257；播放Solar1.752ms摊销，IBL更新完整generation仍由现有owner原子发布。原未修M4同输出原生388.13ms/2.64FPS；50.60ms仍更快，但新增石柱/体积尺寸、quarter云与算法profile不同，不宣传同画质7.67倍。默认.67结果同样不能与旧原生作为同质量speedup。
+
+work另8帧仅用于计数：58282 rays，第一帧initial16246/repair6072/historyAccepted50050/prefix尝试1245、Resolve direct41，非旧整幅144000次假分配；Fog178848cells、单role约12.11MB（含shadow打包），与原1080p63.28MiB/role的尺寸不同。原始`.local/weather-m3/m4-restructure-delivery.{json,log,mjs}`；诊断prepare单独记preparationMs，不能把编译计入稳态FPS。
+
+最终此窗口首图约47.99s，136次管线创建、API延迟累计43.62s；原119.38s/152次/113.80s。本轮较早窗口58–67s说明驱动热状态/系统竞争仍明显，不宣称严格冷启动改善比。限制CPU会影响时间。剩余约14.6s某个PSO服务长尾、透明约5.1s、Resolve3.1s、Cloud2.5s等；初始化依然不达快速交互目标，60FPS也未达到。**程序地形仍runtime cook**：现有offline scene cooker需要GLB/scene package输入，当前程序Geometry没有直接构建产物接线；本轮未为它新建pack导出/加载框架，未声称完成预cook。后续要继续压启动应以确定性地形的既有asset产物准备、shader调用图/编译长尾为实际工作，不能只调并发或隐藏loading。
+
+本轮A/B/C生产闭包和已列验证已完成；预cook未交付、完整太阳低角/强雾/跨GPU长序列和正式性能资格仍未覆盖。停在M5之前，未开始M5。
+
+
+最终零几何Fog补测：在原42帧diagnostic oracle加入无几何、无局部灯、高度Fog从0开始的实际输入。初次失败显示空LocalLightData仅128B而runtime array最小绑定132B；GPU作业无效使旧计数仍显示242，不是新prefix判断重新失败。保留原失败`m4-restructure-diagnostics-fog-final.json`，按既有LOCAL_LIGHT_HEADER_WORDS+1分配132B后新鲜build，`m4-restructure-diagnostics-fog-final2.json`42帧通过、生产/诊断byte equal，并断言prefix申请0、historyAccepted>0、零几何reconstructed先于Resolve。最新source `54a8269a96a0698170456f0feb1d0ef3cddb1ac9ac9584110727bc502c197f68`/output `a8f71a79a14233e3bf947c945e1ff299dfffed4c7df3ca4c8f44ecef49e77e3d`；此补丁只改空绑定容量，前述200帧云数值/同输入性能未受影响不重复跑。太阳field追加遮挡测试`m4-restructure-solar-shadow.json`min0/max1、32帧全链通过。
+
+
+## 2026-11-08 M5启动：原生联合验收（启动记录，结果见下节）
+
+用户已明确授权完成M5，前文“未启动/待授权”为历史时点。以当前M4优化生产源码为基线；不降低renderScale1。复用既有validation controller/runner、GPU oracle与DevTools同钟timestamp，不建新测试框架；不使用子agent。
+
+连续闭包：①审查并修正跨View管线准备、投影/介质consumer、资源角色等实际错误；②正式validation生产case使用完整24km Weather Valley，原生1080p覆盖天空/透明/云/雾/太阳/SSSR/FSR组合与固定运动/时间，另加显式压力输入检查prefix溢出和高alpha；③多View/不同Scene/resize/abort/retry/关闭重开与真实device loss/recovery；④完整新鲜build后集中运行相关独立数值/压力和production case，统计P50/P95/峰值、producer/consumer时间和分配工作集。发现错误留原失败并局部修复重跑，不吞异常。shader采样profile保持公开；不是保证原生60FPS，未达到须报告。
+
+参考与成本：复用现有Godot/Takram/Bruneton数学、既有GPU资源owner；本单元新增validation gluing不引入新渲染算法。优先消除无consumer工作与重复采样；新优化须明确工作量/代价并对照实际测量。GPU作业串行，测试进程两逻辑CPU/BelowNormal。OS真实VRAM驻留与跨GPU若环境无法提供，明确限制，不能把GPUBuffer大小当OS驻留。预cook不扩为新资产框架。
+
+## 2026-11-08 M5实施与联合验收结果
+
+**交付状态**：用户在本轮结果完成后要求停止继续测试、先提交并收口。本轮M5按源码修订、生产联合宿主、已运行集中验证与成本报告的范围正式收口；§7的最终总体性能/广域AAA/跨GPU资格未关闭，作为后续专项余项保留，不能把以下diagnostic-only通过晋升为全部目标完成。保留一套生产透明/介质owner，主示例renderScale=1，没有跨入新的功能模块；用户已授权提交当前M4性能重构与M5联合修订的完整工作区版本。
+
+### 源码修订与生产闭环
+
+1. `SssrRuntime`共享stage Promise，修复其他View看到layout却拿不到编译中pipeline的窗口；不同光学profile切换等待实际pipeline。
+2. `fog_project/fog_incident`带相机前后符号；Cloud/SSSR的后向、离屏、远域查询更新direct incident，合法近网格避免重复LUT；保太阳逐介质HG和现有远域/局部灯取舍。
+3. Cloud前缀只精细覆盖最远透明需求，继续完成背景；保存有效终点，超过终点完整direct。hit二分查询32节点并只读相邻两值；不增加资源/dispatch/submit，见设计§17 Cost Card。压力输入实际收益不能代替最坏页溢出保证。
+4. 云内实图发现蓝色地平线。球面因式分解、整射线ground固定、planet终点无sky tail消除相关数值/路径错误，但单独这些修改未消除蓝线，原截图未追认为修复。进一步GPU读回定位为半LUT小transmittance和原1e-5分母保护反复制造蓝色消光：在mu约-.035时蓝色L从约.048跳至.15。最终仅低值通道求Earth消光tau，8～128点、有界，无额外纹理/提交；正常LUT路径不变。16条短/长路径与CPU4096步误差<.0005，原蓝色spike回归<.06；最终同一云内截图蓝线消失。不是调色抹线，也不是证明全地平线无任何误差。
+5. `validation/cases/transparency-environment`复用完整示例地形/展台、controller、observer和runner，新增case/workload/production build入口。固定原生1920×1080、DPR1、24km/512²地形、572966输入三角形、32实例、SSE.5、曝光16、GI关闭、VSM/SSSR/FSR3/Bloom开启。60帧窗口/12帧warmup；静态work/span/off三模式、确定时间/相机运动、透明独立、opaque无BLEND、云独立、低太阳雾/局部灯、十二层透明压力、512B prefix溢出、云内/clear sky隔离、2°/45°太阳、多View不同曝光/Scene、viewport resize、camera cut、真实encode abort/retry、真实device.destroy和新adapter/device恢复完整世界。
+
+### 真实验证与失败分类
+
+最终engine source `ae414f7234c8171671bd648dde32bdd01ca2b1298af007171f096a1c6615932f`；test output `560e40daabad15a5755b2447f7fc5d9c6e80bdb6983a1caf0d9f06a135fcb663`。`build:test`、validation typecheck、M5 production定向build、示例typecheck/build与22项相关contract通过。默认全validation build因旧lab缺少本机dungeon GLB失败，未改旧lab/伪造资产；增加`--mode transparency-environment`定向production入口，新bundle通过。首次mode类型推断失败已显式标注UserConfig修复。
+
+| 验证 | 实际通过范围 / raw artifact（仓库根.local，忽略目录） |
+| --- | --- |
+| production联合runner | `.local/validation/2026-11-08T12-26-18-898Z-transparency-environment-4a39dffc-d637-43e6-8535-d21628b2175f/`；freshness/identity/browserErrors/pageOutcome/disposed/artifacts六项true，0GPU错误；动态/resize/多Scene/abort/recovery通过 |
+| 云数学与时域 | `.local/weather-m3/m5-final-cloud.json`；原200帧稀疏/参考误差T<.03、L<.01未放宽；density32点、1024步prefix/direct、10km真实元数据、12km完整miss、100条地平线、16×3通道CPU4096对照通过 |
+| 诊断一致性 | `m5-final-diagnostics.json`；42帧、production/diagnostic字节相等、phase/repair/历史分类总数闭合、prefix溢出、零几何Fog无假prefix、多View与GPU同钟顺序通过 |
+| Fog数学 | `m5-final-fog.json`；33项含RGB Beer/重叠、太阳双方向HG、前后投影/后向不读前向网格与abort/retry |
+| 透明画质 | `m5-final-quality.json`；生产强色、高alpha、交叉/HDR、运动/相机pan与FSR、1080p44B/pixel工作集；不宣称四层后异色tail准确 |
+| M1 / M4 production | `m5-final-environment.json`、`m5-final-fog-renderer.json`；clear/authored/none、多View/FSR，以及真实Fog/太阳field min0/max1、点/聚灯、介质更新和resize组合 |
+| Native VT / geometry leases | `m5-native-vt.json`、`m5-working-set.json`；本轮较早同owner结果，后续仅空气/球面数值修改未触及其VT/lease语义；fragment反馈、MASK切换、GPU真实payload容量/共享/fence退休通过，不冒称大规模多资产eviction |
+
+失败保留：首轮恢复复用consumed adapter及其dispose失败是宿主fixture错误，改新requestAdapter后通过；prefix lookup修改导致Resolve diagnostic字符串锚点失效为真实接线错误，保留`m5-diagnostics-final.json`失败，同步保留miss air-only统计后byte equal重新通过；运行中编辑Vite config触发重载的`m5-delivery.log`为freshness失败，后续固定源码独立document通过；云内蓝线是人工画质失败，`m5-final-inside-cloud.png`及各isolate/stable/ray图片保留，后续`m5-final2-inside-cloud.png`与数值spike消失才记修正。早期构建结果不覆盖最终source。
+
+### 原生1080p实测与口径
+
+本机Chrome稳定版/硬件WebGPU返回NVIDIA Turing，adapter未暴露具体型号；GPU作业串行，宿主/子进程限制两逻辑核BelowNormal，系统其他应用仍可能争用。每项1次独立窗口60submitted帧，不是跨机或严格热状态受控benchmark。表为GPU同钟command span，不是scope sum，不从CPU算GPU时间。各scope P50不可相加得到整帧P50。
+
+| 输入 | GPU P50 / P95 ms | 平均提交间隔 ms |
+| --- | ---: | ---: |
+| 联合静态 / work计数 | 47.35 / 50.76 | 47.07 |
+| 同输入 / 仅command span | 47.45 / 49.44 | 47.27 |
+| 同输入 / 诊断off | 无GPU时间戳 | 47.76 |
+| 联合确定运动/天气时间 | 58.64 / 62.83 | 58.36 |
+| 透明+晴空，无Cloud/Fog | 25.09 / 26.55 | 25.59 |
+| opaque+晴空，无BLEND/Cloud/Fog | 23.93 / 26.09 | 24.48 |
+| Cloud，无Fog | 28.94 / 30.68 | 29.32 |
+| Fog/局部灯/低太阳，无Cloud | 45.83 / 47.96 | 45.42 |
+| 十二层BLEND+云雾压力 | 141.11 / 144.71 | 139.56 |
+
+静态CPU编码P50 work4.72ms/span3.86ms/off3.35ms；关闭计数不能消除GPU瓶颈。原生diagnostic-off平均间隔约20.9提交FPS，只是该窗口吞吐，非GPU47.45ms倒数替代浏览器FPS。云独立CPU6.94ms受宿主/模式变化影响，不能据此认定CPU为主。首12个submitted帧52.92s、148管线、编译API累计51.25s（串行credit1）；累计排队2877s是每job等待之和，不能当实际启动秒数。CPU限核影响启动，未达到秒开；当前仍runtime cook，未交付预cook。
+
+静态主要scope P50：联合Cloud/initial13.29ms、repair2.78ms、NativeSurface8.21ms、SSSR两类dispatch2.79/2.25ms、Resolve1.76ms、layeredOIT1.73ms。运动initial14.04ms、repair8.96ms、BSM2.07ms、NativeSurface8.18ms。IBL只在更新帧出现分阶段消费，当前稳态首要重项不是IBL；不能把组名Cloud理解为纯云噪声——它同时执行Fog/air联合积分。
+
+代表静态帧129600低分辨率rays：initial34782、repair8827、prefix2594；initial光学步2568808、repair684610。运动repair21106、光学步2327274；Fog网格391680cells、单role25726448B。压力prefix28900接近32768页容量，透明fragment成本83.21ms，initial22.00ms；alias共享quarter页不消除逐fragment PBR/媒体查询和大量overdraw。二分lookup前压力156.91ms，修改后本轮141.11ms；窗口/热状态不同，只作观察，不宣称正式9～10%收益。前缀需求收敛前静态53.58ms，最终47.35ms同样不晋升严格A/B。
+
+### 资源、架构终检与未达项目
+
+观察真实createBuffer/createTexture/destroy、格式/mip/3D层数，不依赖缺漏owner的单一accounting总数。最终静态buffer255.49MiB+texture566.55MiB；运动255.50+597.17MiB；局部灯最大采样buffer265.01MiB；组合采样逻辑资源约822～862MiB，**不是全过程瞬时峰值或OS显存驻留**。包含SSSR/FSR/VSM、物理LUT、Geometry和resource pool，关闭效果后有界公共pool不保证立即缩至0。1080p OIT44WH=91238400B（87.01MiB）；Fog64×391680约23.91MiB/role，最多3role；prefix16MiB=32768pages，容量耗尽完整direct，不漏像素。等待fence及owner退休回调后device销毁前buffer0、texture0，真实device loss新epoch恢复通过。
+
+保持World物理输入/BSM/IBL、View光学history/Fog/OIT、FrameProgram宏依赖、Native Surface材质、统一Resolve/既有FSR ownership；无新通用缓存/框架、第二套雾HDR、私有生产submit或同帧CPU visible决策。测试图像读回是测量外显式验证，不进入生产。
+
+未达项目明确保留：原生60FPS、快速冷启动、十二层高overdraw交互性能；跨GPU、低内存设备实际驻留/容量资格；复杂glTF凹面/高材质数/多资产持续VT eviction的大场景AAA审片、长时日夜/多云种和热状态受控多run/P99。现有程序场景和独立数值通过不能替代这些。M5严格“所有承诺画质/性能”资格因此仍未关闭。
+
+后续性能工作按本机数据优先：①近Fog当前incident沿ray积分/repair总工作（static约16ms、motion约23ms）按成熟froxel前缀组织重新研究，保逐介质phase/太阳遮挡，不能简单删repair；②NativeSurface基础约8ms，独立查材质/BRDF/灯/采样和执行占用，云关闭仍23.93ms说明不能只优化天气；③透明压力逐fragment PBR/媒体、超四层tail和页溢出，按真实可见贡献/共享光学查询降低工作，不能以调高page预算或掐尾冒充解决；④管线调用图、profile准备和确定性资产cook，解决约53s启动。上述为余项优先序，不是新增多模块长期候选架构或自动承诺未经研究的大重构。

@@ -1,3 +1,4 @@
+import { FOG_GRID_PIXEL_SIZE, FOG_DEPTH_SLICES } from "../../shaders/fog.js";
 import type { NativeSurfaceGeometry } from "../surface/NativeSurface.js";
 import { beginNativeComputePass } from "../../devtools/NativeScopes.js";
 import { PipelineCompilationQueue } from "../../gpu/PipelineCompilationQueue.js";
@@ -682,9 +683,9 @@ export class LocalLightWorkGenerator {
         })
       );
       pass.dispatchWorkgroups(
-        Math.ceil(frame.request.view.width / 8 / 8),
-        Math.ceil(frame.request.view.height / 8 / 8),
-        64
+        Math.ceil(frame.request.view.width / FOG_GRID_PIXEL_SIZE / 8),
+        Math.ceil(frame.request.view.height / FOG_GRID_PIXEL_SIZE / 8),
+        FOG_DEPTH_SLICES
       );
       pass.end();
     }

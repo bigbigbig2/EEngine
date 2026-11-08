@@ -2,7 +2,7 @@ import { resolve, relative, isAbsolute } from "node:path";
 import { fileURLToPath } from "node:url";
 import { createReadStream, existsSync, statSync } from "node:fs";
 import { createHash } from "node:crypto";
-import { defineConfig } from "vite";
+import { defineConfig, type UserConfig } from "vite";
 // @ts-expect-error Shared build tooling is plain ESM.
 import { imageWorkerAssets } from "../engine/tools/image-worker-assets-plugin.mjs";
 import { imageKernelsPlugin } from "../examples/shared/image-kernels-plugin";
@@ -156,7 +156,7 @@ function formalAssetPlugin() {
   };
 }
 
-export default defineConfig({
+export default defineConfig(({ mode }): UserConfig => ({
   root,
   plugins: [formalAssetPlugin(), imageWorkerAssets(), imageKernelsPlugin(resolve(root, "../examples"))],
   worker: { format: "es", plugins: () => [imageWorkerAssets()] },
@@ -175,7 +175,10 @@ export default defineConfig({
     outDir: resolve(root, "dist"),
     emptyOutDir: true,
     rollupOptions: {
-      input: {
+      input: mode === "transparency-environment" ? {
+        "transparency-environment": resolve(root, "cases/transparency-environment/index.html")
+      } : {
+        "transparency-environment": resolve(root, "cases/transparency-environment/index.html"),
         "protocol-self-test": resolve(root, "cases/protocol-self-test/index.html"),
         "webgpu-component": resolve(root, "cases/webgpu-component/index.html"),
         "oegpack-v4-component": resolve(root, "cases/oegpack-v4-component/index.html"),
@@ -185,4 +188,4 @@ export default defineConfig({
       }
     }
   }
-});
+}));

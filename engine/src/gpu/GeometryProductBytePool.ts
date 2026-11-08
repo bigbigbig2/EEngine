@@ -234,11 +234,10 @@ export class GeometryProductBytePool {
       for (const lease of leases) {
         this.release(lease);
       }
-      if (!this.#bindingsExposed && this.#requestedBytes > this.#active.bankBytes) {
-        throw new RangeError(
-          "Geometry bootstrap exceeds its initial window; provide complete descriptors for pinned capacity planning before the first frame"
-        );
-      }
+      // A later Product can exceed the first Product's bootstrap window while
+      // metadata is still being admitted. The renderer services this existing
+      // fenced growth request even before a visible frame; never copy live
+      // banks here or create a private submit.
       if (this.#requestedBytes <= this.#active.bankBytes && !this.frozen) {
         throw new RangeError(`Geometry activation admission failed: ${this.#lastFailure}`);
       }

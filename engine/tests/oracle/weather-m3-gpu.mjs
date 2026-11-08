@@ -273,7 +273,7 @@ export async function runWeatherM3Gpu(device) {
       layout: "auto",
       compute: {
         module: device.createShaderModule({
-          code: "@group(0) @binding(0) var<storage,read_write> table:array<u32>; @compute @workgroup_size(1) fn main(){table[0]=0x7f7fffffu;}"
+          code: "@group(0) @binding(0) var<storage,read_write> table:array<u32>; @compute @workgroup_size(1) fn main(){table[0]=bitcast<u32>(10000.0); }"
         }),
         entryPoint: "main"
       }
@@ -310,6 +310,14 @@ export async function runWeatherM3Gpu(device) {
     await c.gpuDone;
     if (g2 !== null) environment.commit(g2, c.gpuDone);
     environment.commitViews(c.gpuDone);
+    const prefixLimitRead = device.createBuffer({size: 4, usage: GPUBufferUsage.COPY_DST | GPUBufferUsage.MAP_READ});
+    const prefixLimitCopy = device.createCommandEncoder();
+    prefixLimitCopy.copyBufferToBuffer(p.prefix, 60, prefixLimitRead, 0, 4);
+    device.queue.submit([prefixLimitCopy.finish()]);
+    await prefixLimitRead.mapAsync(GPUMapMode.READ);
+    assert.equal(new Float32Array(prefixLimitRead.getMappedRange())[0], 10000,
+      "prefix publication ends at the farthest requested transparent depth, not background clouds");
+    prefixLimitRead.unmap();prefixLimitRead.destroy();
     const queryModule = device.createShaderModule({
       code: `${ATMOSPHERE_RUNTIME_WGSL}\n${cloudBindingsWgsl(0, 0)}\n${CLOUD_TRANSPORT_WGSL}\n${CLOUD_PREFIX_QUERY_WGSL.replaceAll("@group(1)", "@group(0)")}
 @group(0) @binding(7) var air_t:texture_2d<f32>;
@@ -339,7 +347,7 @@ fn reference_span(origin:vec3f,direction:vec3f,low:f32,high:f32)->CloudOptics {
  for(var i=0u;i<12u;i++){
   let directions=array<vec3f,6>(vec3f(0.0,1.0,0.0),normalize(vec3f(1.0,.1,0.0)),normalize(vec3f(1.0,.025,0.0)),normalize(vec3f(-.4,.3,.1)),normalize(vec3f(.1,.6,.3)),vec3f(0.0,1.0,0.0));
   let sample_direction=select(direction,directions[min(i-6u,5u)],i>=6u);
-  let distance=select(f32(i)*2000.0,120000.0,i>=6u);
+  let distance=select(select(f32(i)*2000.0,12000.0,i==5u),120000.0,i>=6u);
   var value=cloud_to_depth(vec2u(0u),vec3f(0.0),direction*distance,air_t,air_s,air_h,air_sampler);
   if i>=6u {value=cloud_segment(origin,sample_direction,distance,air_t,air_s,air_h,air_sampler);}
   result[i*4u]=vec4f(value.luminance,0.0);result[i*4u+1u]=vec4f(value.transmittance,0.0);
@@ -373,7 +381,7 @@ fn reference_span(origin:vec3f,direction:vec3f,low:f32,high:f32)->CloudOptics {
       device.createBindGroup({
         layout: query.getBindGroupLayout(0),
         entries: [
-          ...cloudEntries(cloud, 0).filter(entry=>entry.binding!==36),
+          ...cloudEntries(cloud, 0).filter(entry=>entry.binding!==35 && entry.binding!==36),
           { binding: 7, resource: environment.luts.views.transmittance },
           { binding: 8, resource: environment.luts.views.scattering },
           { binding: 9, resource: environment.luts.views.higherOrderScattering },
@@ -397,8 +405,8 @@ fn reference_span(origin:vec3f,direction:vec3f,low:f32,high:f32)->CloudOptics {
 
     assert.ok(prefixValues.every(Number.isFinite));
     const prefixErrors = Array.from({ length: 12 }, (_, i) => ({
-      distance: i < 6 ? i * 2000 : 120000,
-      route: i < 6 ? "prefix" : "direct-oblique",
+      distance: i < 5 ? i * 2000 : i === 5 ? 12000 : 120000,
+      route: i < 5 ? "prefix" : i === 5 ? "beyond-prefix-direct" : "direct-oblique",
       luminance: Math.max(
         ...[0, 1, 2].map((k) => Math.abs(prefixValues[i * 16 + k] - prefixValues[i * 16 + 8 + k]))
       ),
@@ -436,6 +444,7 @@ fn reference_span(origin:vec3f,direction:vec3f,low:f32,high:f32)->CloudOptics {
     input.setSun(lowSunDirection, [1.474, 1.8504, 1.91198]);
     const lowSunClosure = await verifySparseClosure(device, environment, graphics, input);
     const oddGridClosure = await verifySparseClosure(device, environment, graphics, input, 130, 98, 8);
+    const horizon = await verifyHorizon(device,environment,graphics,input);
     depth.destroy();
     gpuCamera.destroy();
     return {
@@ -445,6 +454,7 @@ fn reference_span(origin:vec3f,direction:vec3f,low:f32,high:f32)->CloudOptics {
       exampleDensityClosure,
       lowSunClosure,
       oddGridClosure,
+      horizon,
       initialSolarIblMs,
       prefixErrors,
       transmissionErrors,
@@ -468,12 +478,75 @@ fn reference_span(origin:vec3f,direction:vec3f,low:f32,high:f32)->CloudOptics {
   }
 }
 
+async function verifyHorizon(device, environment, graphics, input) {
+  const az=220*Math.PI/180,el=20*Math.PI/180;
+  input.setSun([Math.sin(az)*Math.cos(el),Math.sin(el),Math.cos(az)*Math.cos(el)],[1.474*.7,1.8504*.7,1.91198*.7]);
+  const command=GPUCommandContext.create(graphics,"Renderer/visibility-frame");
+  const snapshot=input.snapshot(), generation=environment.record(command.gpu_encoder,snapshot);
+  if(generation!==null) environment.writeParameters((b,d)=>command.writeBuffer(b,0,d,0,d.byteLength));
+  const selection=environment.selectView(command,snapshot,[0,3900,0],false,{}).clouds;
+  command.finish();await command.gpuDone;if(generation!==null)environment.commit(generation,command.gpuDone);environment.commitViews(command.gpuDone);
+  const module=device.createShaderModule({code:`${ATMOSPHERE_RUNTIME_WGSL}\n${cloudBindingsWgsl(0,0)}\n${CLOUD_TRANSPORT_WGSL}
+@group(0) @binding(7) var t:texture_2d<f32>;
+@group(0) @binding(8) var s:texture_3d<f32>;
+@group(0) @binding(9) var h:texture_3d<f32>;
+@group(0) @binding(10) var sm:sampler;
+@group(0) @binding(11) var<storage,read_write> output:array<vec4f>;
+@compute @workgroup_size(1) fn main(@builtin(global_invocation_id) id:vec3u){
+ let origin=vec3f(0.0,6363900.0,0.0);let mu=-.045+f32(id.x)*.0005;
+ let ray=normalize(vec3f(0.0,mu,-sqrt(1.0-mu*mu)));
+ let ground=cloud_sphere(origin,ray,6360000.0);let maximum=select(200000.0,min(200000.0,ground.x),ground.x>0.0);
+ let intervals=cloud_intervals(origin,ray,maximum,cloud_parameters);let end=select(0.0,intervals.ranges[max(1u,intervals.count)-1u].y,intervals.count>0u);
+ let optics=cloud_segment_footprint(origin,ray,end,2.0/480.0,t,s,h,sm);
+ let tail=atmosphere_sky_transport((origin+ray*end)*.001,ray,cloud_parameters.sun_scattering.xyz,t,s,h,sm);
+ let sky=atmosphere_sky_transport(origin*.001,ray,cloud_parameters.sun_scattering.xyz,t,s,h,sm);
+ output[id.x*5u]=vec4f(optics.luminance+optics.transmittance*tail.luminance,mu);
+ output[id.x*5u+1u]=vec4f(sky.luminance,end);
+ output[id.x*5u+2u]=vec4f(optics.luminance,0.0);
+ output[id.x*5u+3u]=vec4f(tail.luminance,0.0);
+ output[id.x*5u+4u]=vec4f(optics.transmittance,0.0);
+ if id.x<16u {
+   let radius=6360.0+f32(id.x%4u)*1.3;
+   let distance=select(1.6,100.0,id.x>=8u);
+   let cosine=select(.02,-.01,(id.x&4u)!=0u);
+   output[500u+id.x]=vec4f(atmosphere_transmittance_ratio(vec3f(1e-8),vec3f(1e-8),radius,cosine,distance,false),0.0);
+ }
+}`});
+  const pipeline=await device.createComputePipelineAsync({layout:"auto",compute:{module,entryPoint:"main"}});
+  const output=device.createBuffer({size:516*16,usage:GPUBufferUsage.STORAGE|GPUBufferUsage.COPY_SRC});
+  const read=device.createBuffer({size:output.size,usage:GPUBufferUsage.COPY_DST|GPUBufferUsage.MAP_READ});
+  const encoder=device.createCommandEncoder(),pass=encoder.beginComputePass();pass.setPipeline(pipeline);
+  pass.setBindGroup(0,device.createBindGroup({layout:pipeline.getBindGroupLayout(0),entries:[...cloudEntries(selection,0).filter(e=>e.binding!==35&&e.binding!==36),
+    {binding:7,resource:environment.luts.views.transmittance},{binding:8,resource:environment.luts.views.scattering},
+    {binding:9,resource:environment.luts.views.higherOrderScattering},{binding:10,resource:environment.luts.sampler},{binding:11,resource:{buffer:output}}]}));
+  pass.dispatchWorkgroups(100);pass.end();encoder.copyBufferToBuffer(output,0,read,0,output.size);device.queue.submit([encoder.finish()]);
+  await read.mapAsync(GPUMapMode.READ);const values=[...new Float32Array(read.getMappedRange())];read.unmap();output.destroy();read.destroy();
+  assert.ok(values.every(Number.isFinite));
+  const rows=Array.from({length:100},(_,i)=>values.slice(i*20,(i+1)*20));
+  // Fixed scene crosses the old half-LUT denominator floor. Its blue optical
+  // output jumped from ~.048 to .15 while adjacent rays remained continuous.
+  const band=rows.filter(row=>row[3]>-.037&&row[3]<-.033);
+  assert.ok(band.length>4&&band.every(row=>row[2]<.06),"no blue tangent extinction spike");
+  for(let i=0;i<16;i++) {
+    const r=6360+(i%4)*1.3,d=i>=8?100:1.6,mu=(i&4)!==0?-.01:.02;
+    const tau=[0,0,0],count=4096,ds=d/count;
+    for(let j=0;j<count;j++) {
+      const t=(j+.5)*ds,height=Math.max(0,Math.sqrt(r*r+t*(2*r*mu+t))-6360);
+      const ozone=Math.min(1,Math.max(0,Math.min(height/15-2/3,8/3-height/15)));
+      for(let c=0;c<3;c++) tau[c]+=([.005802,.013558,.0331][c]*Math.exp(-height/8)+.00444*Math.exp(-height/1.2)+[.00065,.001881,.000085][c]*ozone)*ds;
+    }
+    for(let c=0;c<3;c++) assert.ok(Math.abs(values[2000+i*4+c]-Math.exp(-tau[c]))<.0005,
+      `under-resolved half LUT fallback / CPU4096 i=${i} c=${c}`);
+  }
+  return rows;
+}
+
 async function verifySparseClosure(device, environment, graphics, input, width = 512, height = 384, frameCount = 64) {
   const sparse = new CloudView(device),
     reference = new CloudView(device);
   await sparse.prepare();
   await reference.prepare();
-  const halfWidth = Math.ceil(width / 2), halfHeight = Math.ceil(height / 2);
+  const halfWidth = Math.ceil(width / 4), halfHeight = Math.ceil(height / 4);
   const rowBytes = Math.ceil(halfWidth * 8 / 256) * 256;
   const p = sparse.allocate(width, height, true, halfWidth * halfHeight * 512);
   reference.allocate(width, height, true, halfWidth * halfHeight * 512);

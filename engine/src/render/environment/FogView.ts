@@ -6,7 +6,14 @@ import type { PhysicalEnvironmentView } from "./PhysicalEnvironmentRuntime.js";
 import type { LocalLightWorkFrame } from "../lighting/LocalLightWorkGenerator.js";
 import { mat4Invert } from "../../core/math/Mat4.js";
 import { PreparedComputePipeline } from "../../gpu/PreparedPipeline.js";
-import { FOG_TYPES_WGSL, fogBindingsWgsl } from "../../shaders/fog.js";
+import {
+  FOG_TYPES_WGSL,
+  FOG_CELL_VECTORS,
+  FOG_GRID_PIXEL_SIZE,
+  FOG_DEPTH_SLICES,
+  FOG_LIGHTING_DISTANCE,
+  fogBindingsWgsl
+} from "../../shaders/fog.js";
 import { cloudBindingsWgsl, fogAtmosphereWgsl } from "../../shaders/clouds.js";
 import { cloudEntries } from "./CloudResources.js";
 import {
@@ -14,7 +21,7 @@ import {
   POINT_LIGHT_DESCRIPTOR,
   SPOT_LIGHT_DESCRIPTOR
 } from "../../gpu/LightDatabase.js";
-import { LOCAL_LIGHT_TYPES_WGSL } from "../../gpu/GpuLocalLightWorkAbi.js";
+import { LOCAL_LIGHT_TYPES_WGSL, LOCAL_LIGHT_HEADER_WORDS } from "../../gpu/GpuLocalLightWorkAbi.js";
 import { VSM_PROJECTION_CONSTANT_BYTES } from "../../gpu/GpuVsmProjectionAbi.js";
 import { vsmSamplingWgsl } from "../../shaders/vsm_sampling.js";
 import { ATMOSPHERE_RUNTIME_WGSL } from "../../shaders/atmosphere/runtime.js";
@@ -34,7 +41,7 @@ export interface FogFrame {
 const HEADER_VECTORS = 21;
 const VOLUME_VECTORS = 7;
 const LIGHT_VECTORS = 4;
-const CELL_VECTORS = 2;
+
 const MAX_FRAME_ROLES = 3;
 /** View-owned transient coefficient/source publication. Combined prefixes belong to CloudView. No history of
  * accumulated opacity; all current cells are completely written each submission. */
@@ -55,7 +62,7 @@ export class FogView {
     }
     const device = this.device;
     this.emptyConstants = device.createBuffer({ size: 1024, usage: GPUBufferUsage.UNIFORM });
-    this.emptyDescriptors = device.createBuffer({ size: 128, usage: GPUBufferUsage.STORAGE });
+    this.emptyDescriptors = device.createBuffer({ size: (LOCAL_LIGHT_HEADER_WORDS + 1) * 4, usage: GPUBufferUsage.STORAGE });
     this.emptyDepth = device.createTexture({
       size: [1, 1],
       format: "depth32float",
@@ -143,18 +150,21 @@ ${vsmSamplingWgsl(false, "point")}
   let pixel=min(vec2u((vec2f(id.xy)+.5)/vec2f(h.grid.xy)*vec2f(local_parameters.grid.xy)),local_parameters.grid.xy-1u);
   fog_local_range=local_lookup[local_light_cluster(pixel,depth,local_parameters)];
  }
- var v=fog_direct_value(point,direction);
- var visibility=1.0;
- if h.domain.w>0.0 && any(v.sigma>vec3f(0.0)) {
-   let position=(point-vec3f(0.0,6360000.0,0.0))/h.domain.z;
-   let incident=GpuPrimitiveTypeTable(h.sun.xyz,vec3f(1.0),0.0,0.0);
-   visibility=vsm_sample_directional(position,h.sun.xyz,incident,vec2f(id.xy));
-   // Keep local lighting independent; only physical solar scattering is shadowed.
-   let solar=fog_solar_source(point,direction);
-   v.source+=solar*(visibility-1.0);
+ let sigma = output[h.offsets.z + (id.x + (id.y + id.z * h.grid.y) * h.grid.x) * FOG_CELL_VECTORS].rgb;
+ var visibility = 1.0;
+ if h.domain.w > 0.0 && any(sigma > vec3f(0.0)) {
+   let position = (point - vec3f(0.0, 6360000.0, 0.0)) / h.domain.z;
+   let incident = GpuPrimitiveTypeTable(h.sun.xyz, vec3f(1.0), 0.0, 0.0);
+   visibility = vsm_sample_directional(position, h.sun.xyz, incident, vec2f(id.xy));
  }
- let at=h.offsets.z+(id.x+(id.y+id.z*h.grid.y)*h.grid.x)*2u;
- output[at]=vec4f(v.sigma,visibility);output[at+1u]=vec4f(v.source,0.0);
+ let sky = fog_skylight(point);
+ let solar = h.sun.w * fog_sunlight(point) * cloud_solar_world((point - vec3f(0.0, 6360000.0, 0.0)) / h.domain.z);
+ let local = max(vec3f(0.0), fog_lighting(point, direction, 0.0) - sky - solar * fog_phase(0.0, 0.0));
+ let at = h.offsets.z + (id.x + (id.y + id.z * h.grid.y) * h.grid.x) * FOG_CELL_VECTORS;
+ output[at] = vec4f(sigma, visibility);
+ output[at + 1u] = vec4f(solar * visibility, 0.0);
+ output[at + 2u] = vec4f(sky, 0.0);
+ output[at + 3u] = vec4f(local, 0.0);
 }`
         })
       }
@@ -172,8 +182,9 @@ fn fog_light_index(i:u32)->u32{return i;}
 @compute @workgroup_size(8,8) fn main(@builtin(global_invocation_id) id:vec3u){
  let h=fog_header();if any(id>=h.grid.xyz){return;}
  let point=fog_cell_point(id);
- let at=h.offsets.z+(id.x+(id.y+id.z*h.grid.y)*h.grid.x)*2u;
- output[at]=vec4f(fog_density(point),0.0);output[at+1u]=vec4f(0.0);
+ let at=h.offsets.z+(id.x+(id.y+id.z*h.grid.y)*h.grid.x)*FOG_CELL_VECTORS;
+ output[at]=vec4f(fog_density(point),0.0);
+ for (var i = 1u; i < 4u; i++) { output[at + i] = vec4f(0.0); }
 }`;
     this.density = new PreparedComputePipeline(device, {
       layout: "auto",
@@ -212,13 +223,17 @@ fn fog_light_index(i:u32)->u32{return i;}
       throw new RangeError("Invalid fog shadow descriptor capacity");
     }
     const complex = snapshot.volumes.length > 0 || snapshot.height.localLighting || snapshot.height.shadows;
-    const grid = [Math.ceil(width / 8), Math.ceil(height / 8), 64] as const;
+    const grid = [
+      Math.ceil(width / FOG_GRID_PIXEL_SIZE),
+      Math.ceil(height / FOG_GRID_PIXEL_SIZE),
+      FOG_DEPTH_SLICES
+    ] as const;
     const cells = complex ? grid[0] * grid[1] * grid[2] : 0;
     const lightCount = snapshot.height.localLighting ? (local?.request.publication.ids.length ?? 0) : 0;
     const volumes = HEADER_VECTORS,
       lights = volumes + snapshot.volumes.length * VOLUME_VECTORS,
       coeff = lights + lightCount * LIGHT_VECTORS,
-      prefix = coeff + cells * CELL_VECTORS;
+      prefix = coeff + cells * FOG_CELL_VECTORS;
     const bytes = Math.max(16, prefix * 16 + VSM_PROJECTION_CONSTANT_BYTES + 16 + shadowDescriptors * 16);
     if (bytes > this.device.limits.maxStorageBufferBindingSize || bytes > this.device.limits.maxBufferSize) {
       throw new RangeError("Fog working set exceeds negotiated storage capacity");
@@ -278,7 +293,15 @@ fn fog_light_index(i:u32)->u32{return i;}
     f.set([...sun, Number(h.solarLighting && scene.physical_environment.solarEnabled)], 16);
     f.set([0, 0, 0, 0], 20);
     u.set([...grid, cells], 24);
-    f.set([Math.max(0.1, camera.near * scale), h.maxDistance, scale, Number(h.shadows)], 28);
+    f.set(
+      [
+        Math.max(0.1, camera.near * scale),
+        Math.min(h.maxDistance, FOG_LIGHTING_DISTANCE),
+        scale,
+        Number(h.shadows)
+      ],
+      28
+    );
     f.set(camera.worldMatrix, 32);
     const inverseCamera = new Float32Array(16);
     mat4Invert(inverseCamera, camera.viewProjectionMatrix);
@@ -437,7 +460,7 @@ fn fog_light_index(i:u32)->u32{return i;}
           ]
         })
       );
-      pass.dispatchWorkgroups(Math.ceil(frame.grid[0] / 8), Math.ceil(frame.grid[1] / 8), 64);
+      pass.dispatchWorkgroups(Math.ceil(frame.grid[0] / 8), Math.ceil(frame.grid[1] / 8), frame.grid[2]);
       pass.end();
     }
     recordNativeFact(command.gpu_encoder, "fog.cells", frame.cells);

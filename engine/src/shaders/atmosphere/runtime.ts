@@ -29,7 +29,10 @@ struct AtmosphereSkyTransport { luminance: vec3f, transmittance: vec3f };
 fn atmosphere_sqrt_safe(v: f32) -> f32 { return sqrt(max(v, 0.0)); }
 fn atmosphere_distance_to_top(r: f32, mu: f32) -> f32 { return max(-r * mu + atmosphere_sqrt_safe(r * r * (mu * mu - 1.0) + ATMOSPHERE_TOP_RADIUS * ATMOSPHERE_TOP_RADIUS), 0.0); }
 fn atmosphere_clamp_radius(r: f32) -> f32 { return clamp(r, ATMOSPHERE_BOTTOM_RADIUS, ATMOSPHERE_TOP_RADIUS); }
-fn atmosphere_ground(r: f32, mu: f32) -> bool { return mu < 0.0 && r * r * (mu * mu - 1.0) + ATMOSPHERE_BOTTOM_RADIUS * ATMOSPHERE_BOTTOM_RADIUS >= 0.0; }
+fn atmosphere_ground(r: f32, mu: f32) -> bool {
+  let radial = (r - ATMOSPHERE_BOTTOM_RADIUS) * (r + ATMOSPHERE_BOTTOM_RADIUS);
+  return mu < 0.0 && (r * mu) * (r * mu) - radial >= 0.0;
+}
 fn atmosphere_unit_coord(v: f32, size: f32) -> f32 { return 0.5 / size + v * (1.0 - 1.0 / size); }
 fn atmosphere_transmittance_uv(r: f32, mu: f32) -> vec2f {
   let h = atmosphere_sqrt_safe(ATMOSPHERE_TOP_RADIUS * ATMOSPHERE_TOP_RADIUS - ATMOSPHERE_BOTTOM_RADIUS * ATMOSPHERE_BOTTOM_RADIUS);
@@ -56,7 +59,7 @@ fn atmosphere_scattering_coord(r: f32, mu: f32, mus: f32, nu: f32, ground: bool)
   let h = atmosphere_sqrt_safe(ATMOSPHERE_TOP_RADIUS * ATMOSPHERE_TOP_RADIUS - ATMOSPHERE_BOTTOM_RADIUS * ATMOSPHERE_BOTTOM_RADIUS);
   let dh = atmosphere_sqrt_safe(r * r - ATMOSPHERE_BOTTOM_RADIUS * ATMOSPHERE_BOTTOM_RADIUS);
   let rmu = r * mu;
-  let disc = rmu * rmu - r * r + ATMOSPHERE_BOTTOM_RADIUS * ATMOSPHERE_BOTTOM_RADIUS;
+  let disc = rmu * rmu - (r - ATMOSPHERE_BOTTOM_RADIUS) * (r + ATMOSPHERE_BOTTOM_RADIUS);
   var view = 0.0;
   if (ground) {
     let dg = r - ATMOSPHERE_BOTTOM_RADIUS;
@@ -94,11 +97,33 @@ fn atmosphere_sample(scattering: texture_3d<f32>, higher: texture_3d<f32>, s: sa
   let mie = atmosphere_extrapolated_single_mie(c);
   return AtmosphereScatteringSample(c.rgb, mie, h);
 }
+// Half LUT ratios become ill-conditioned on long tangent paths, especially in
+// blue. A 1e-5 denominator floor repeatedly invents extinction at every macro.
+// Integrate the pinned Earth extinction profile only for under-resolved channels.
+fn atmosphere_transmittance_ratio(a:vec3f,b:vec3f,r:f32,mu:f32,d:f32,ground:bool)->vec3f {
+  let numerator=select(a,b,ground);let denominator=select(b,a,ground);
+  var result=min(numerator/max(denominator,vec3f(1e-30)),vec3f(1.0));
+  let unresolved=min(a,b)<vec3f(1e-5);
+  if any(unresolved) {
+    let count=u32(clamp(ceil(d/2.0),8.0,128.0));
+    var tau=vec3f(0.0);let ds=d/f32(count);
+    for(var i=0u;i<count;i++) {
+      let t=(f32(i)+.5)*ds;
+      let height=max(0.0,sqrt(max(r*r+t*(2.0*r*mu+t),0.0))-ATMOSPHERE_BOTTOM_RADIUS);
+      let ozone=clamp(min(height/15.0-2.0/3.0,8.0/3.0-height/15.0),0.0,1.0);
+      tau+=(ATMOSPHERE_RAYLEIGH_SCATTERING*exp(-height/8.0)+vec3f(.00444)*exp(-height/1.2)+
+        vec3f(.00065,.001881,.000085)*ozone)*ds;
+    }
+    result=select(result,exp(-tau),unresolved);
+  }
+  return result;
+}
 fn atmosphere_segment_transmittance(lut: texture_2d<f32>, s: sampler, r: f32, mu: f32, d: f32, ground: bool) -> vec3f {
   let re = atmosphere_clamp_radius(atmosphere_sqrt_safe(d * d + 2.0 * r * mu * d + r * r));
   let mue = clamp((r * mu + d) / max(re, 1e-5), -1.0, 1.0);
-  if (ground) { return min(textureSampleLevel(lut, s, atmosphere_transmittance_uv(re, -mue), 0.0).rgb / max(textureSampleLevel(lut, s, atmosphere_transmittance_uv(r, -mu), 0.0).rgb, vec3f(1e-5)), vec3f(1.0)); }
-  return min(textureSampleLevel(lut, s, atmosphere_transmittance_uv(r, mu), 0.0).rgb / max(textureSampleLevel(lut, s, atmosphere_transmittance_uv(re, mue), 0.0).rgb, vec3f(1e-5)), vec3f(1.0));
+  let a=textureSampleLevel(lut,s,atmosphere_transmittance_uv(r,select(mu,-mu,ground)),0.0).rgb;
+  let b=textureSampleLevel(lut,s,atmosphere_transmittance_uv(re,select(mue,-mue,ground)),0.0).rgb;
+  return atmosphere_transmittance_ratio(a,b,r,mu,d,ground);
 }
 fn atmosphere_sky_transport(camera: vec3f, ray: vec3f, sun: vec3f,
   trans: texture_2d<f32>, scattering: texture_3d<f32>, higher: texture_3d<f32>,

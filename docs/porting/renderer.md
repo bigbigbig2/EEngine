@@ -2885,3 +2885,23 @@ Q1/Q2最终查漏补充：half-grid宽<128且有真实风/相机运动时采用�
 | 现有Takram/Bruneton和LightDatabase | 复用sun transmittance、irradiance/BSM、Point/Spot衰减和锥角 → Fog source | 不复制Godot光照宿主；天空半球近似、current coefficient+联合光学history是明确本地profile |
 
 Local/Original：Scene media版本/快照、View三角色fence池、RGB盒边界和fade、有限球域、共享LocalLightWork/VSM占用扩展、world方向重求、多介质重叠、与Cloud深度前缀的单流联合积分。当前基础高度tau/Beer/RGB重叠与真实生产march有独立GPU解析对照；生产Renderer、动态和生命周期结果只以执行计划§6日期化收口为准，不凭源码或编译晋级完整AAA/Performance Improved。
+
+
+### 2026-11-08 M4太阳体积光性能profile修订
+
+用户授权A→B→C重构并明确太阳光柱与光晕必须保留。Godot固定876b2903/MIT不变，实读MODE_DENSITY的directional shadow attenuation→HG source、MODE_FOG Beer组织：本轮**Reference + Local Adapt**为`FogView`16×16×48近场FP32 incident生产，现有VSM point kernel与cloud BSM仅在注入求值，`fog_incident/fog_world_value`空间插值后逐介质太阳HG；局部灯选等方profile。删除`fogShadowWgsl`及consumer每步VSM/全灯/1%精确memoization退路。远域高度雾解析tau/低频incident，近域几何体积阴影1500m上界。没有移植Godot完整RD/temporal/filter，也不将相机q用于任意反射方向。
+
+Takram b012ad06/MIT density、sun2/ground3、phase8与具名clip继续复用；joint support真实union、prefix实际请求/正代表深度/独立cloud wind标记、quarter尺寸与完整miss、RGB固定200..1600m空气宏段、opaque邻域重建和反射16步Fog为Local Adapt。明确改变前轮adaptive refinement质量profile；不称同质量或完整donor移植。光晕复用已存在大气前向散射和Filament来源Bloom，没有新增假光束mesh。示例石肋柱是普通VSM遮挡几何。
+
+首次21项Fog GPU数值与32帧Renderer组合通过范围已记录本轮日志；最终修正后的新鲜结果归执行计划，不以旧结果覆盖后续修改。完整AAA、跨GPU与正式性能资格仍不声明。
+
+
+本轮最终新GPU证据：Fog共享太阳incident/双方向HG等30项、云200帧原误差阈值、42帧diagnostic byte equal/零几何Fog无假prefix、32帧Renderer+太阳遮挡field min0/max1。stage/source限定的数学与既有内核复用声明成立，整体仍是本地适配profile；局部等方与1500m几何体积阴影范围不冒称Godot完整port。pre-cook仍未交付、启动几十秒/未达60FPS见执行计划，不晋升正式Performance Improved/AAA。
+
+### 2026-11-08 M5接线及需求范围修订
+
+Local integration：`SssrRuntime`共享stage preparation Promise；`fog_project/fog_incident`保留相机后方语义并在Cloud/SSSR consumer更新离屏incident；`CloudView`前缀覆盖最远透明需求并继续背景，fragment二分查同一节点区间，超范围完整direct。没有新增第三方算法或新donor归属。Takram b012ad06 / Godot876b2903 / Diligent既有pin/license和来源分类不变，不能把这些本地调度与lookup改动称为上游完整移植。
+
+新增真实GPU回归：10km有效前缀元数据、12km端点完整direct及1024步参考、Fog前/后投影与后向查询不读前向网格。完整renderer宿主位于`validation/cases/transparency-environment`，组合图像、动态、prefix overflow、真实device loss与资源销毁证据归执行计划M5记录；未授予跨GPU/AAA总资格。
+
+M5地平线数值修正：实读同一Takram pin `atmosphere/src/webgpu/common.ts::getTransmittance`、`runtime.ts::getScatteringParams`及`AtmosphereParameters.ts`默认剖面，保留LUT比值和整射线ground语义。本地原1e-5分母保护与半精度小值引发蓝色消光尖峰；`atmosphere_transmittance_ratio`低值通道改用同Earth消光剖面midpoint求积（8～128步），为**Local numeric adaptation**，没有冒称完整上游函数直接port。云球面因式分解、macro初始ground固定及planet终止无sky tail同属Local。`weather-m3`新增100条地平线读回/原蓝色spike回归、16条消光输入CPU4096对照；普通density/phase/散射阶数、Mie外推及来源notice不变。

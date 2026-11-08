@@ -1,8 +1,12 @@
-import { vsmSamplingWgsl } from "./vsm_sampling.js";
-import { VSM_PROJECTION_CONSTANT_BYTES } from "../gpu/GpuVsmProjectionAbi.js";
 /** Godot 4.5 876b2903 (MIT), volumetric_fog_process.glsl::HG / MODE_FOG.
  * RGB coefficients and finite box support are EEngine adaptations. */
+export const FOG_CELL_VECTORS = 4;
+export const FOG_GRID_PIXEL_SIZE = 16;
+export const FOG_DEPTH_SLICES = 48;
+export const FOG_LIGHTING_DISTANCE = 1500;
+
 export const FOG_TYPES_WGSL = /* wgsl */ `
+const FOG_CELL_VECTORS: u32 = ${FOG_CELL_VECTORS}u;
 struct FogHeader {
   control: vec4u, // enabled, volumes, lights, complex
   height: vec4f, // base m, falloff /m, maximum m, g
@@ -37,10 +41,10 @@ fn fog_beer(sigma: vec3f, source: vec3f, distance: f32) -> mat2x3f {
 }
 `;
 
-/** One read-only transport publication. The packed producer publishes complete
- * volume/light records and camera coefficients; reflection recomputes phase. */
+/** The producer includes direct lighting helpers. Consumers read only the
+ * shared incident grid and exact per-medium coefficients, with no VSM kernel. */
 export function fogBindingsWgsl(group: number, shadows = true): string {
-  return `
+  const source = `
 ${FOG_TYPES_WGSL}
 @group(${group}) @binding(34) var<storage,read> fog_words: array<vec4f>;
 fn fog_header() -> FogHeader {
@@ -176,50 +180,85 @@ fn fog_project(point:vec3f)->vec3f {
   let clip=h.view*vec4f(world,1.0);
   let uv=clip.xy/clip.w*vec2f(.5,-.5)+.5;
   let distance=length(point-(h.camera[3].xyz*h.domain.z+vec3f(0.0,6360000.0,0.0)));
-  return vec3f(uv, distance);
+  return vec3f(uv, select(-distance, distance, clip.w > 0.0));
 }
-// Compare every admitted medium separately. Equal total RGB sigma does not
-// prove equal phase/albedo when different overlapping volumes trade density.
-fn fog_same_mixture(a:vec3f,b:vec3f)->bool {
-  let h=fog_header();
-  for(var i=0u;i<h.control.y;i++){
-    let at=h.offsets.x+i*7u;
-    let inverse=mat4x4f(fog_words[at],fog_words[at+1u],fog_words[at+2u],fog_words[at+3u]);
-    let pa=(inverse*vec4f(a-vec3f(0.0,6360000.0,0.0),1.0)).xyz;
-    let pb=(inverse*vec4f(b-vec3f(0.0,6360000.0,0.0),1.0)).xyz;
-    let shape=fog_words[at+6u];
-    let ea=min(min(.5-abs(pa.x),.5-abs(pa.y)),.5-abs(pa.z));
-    let eb=min(min(.5-abs(pb.x),.5-abs(pb.y)),.5-abs(pb.z));
-    let da=select(select(1.0,0.0,ea<0.0),clamp(ea/max(shape.y,1e-8),0.0,1.0),shape.y>0.0);
-    let db=select(select(1.0,0.0,eb<0.0),clamp(eb/max(shape.y,1e-8),0.0,1.0),shape.y>0.0);
-    if abs(da-db)>.01*max(max(da,db),1e-12){return false;}
-  }
-  return true;
+// Low-frequency incident lighting is independent of query direction. Preserve
+// per-medium solar HG; local lamps deliberately use an isotropic profile.
+struct FogIncident {
+  sun: vec3f,
+  sky: vec3f,
+  local: vec3f,
 }
-fn fog_world_value(point:vec3f,direction:vec3f)->FogValue {
-  if !fog_enabled() {return FogValue(vec3f(0.0),vec3f(0.0));}
-  let h=fog_header();let p=fog_project(point);
-  let camera_origin=h.camera[3].xyz*h.domain.z+vec3f(0.0,6360000.0,0.0);
-  // Only the camera ray consumes camera-direction q. Arbitrary reflection or
-  // out-of-domain query recomputes all per-medium phases in world space.
-  if h.control.w>0u && p.z>=0.0 && p.z<h.domain.y &&
-      all(p.xy>=vec2f(0.0)) && all(p.xy<vec2f(1.0)) && dot(normalize(point-camera_origin),direction)>.999999 {
-    let cell=vec3u(vec2u(p.xy*vec2f(h.grid.xy)),u32(clamp(floor(log(p.z/h.domain.x)/log(h.domain.y/h.domain.x)*f32(h.grid.z)),0.0,f32(h.grid.z-1u))));
-    let index=cell.x+(cell.y+cell.z*h.grid.y)*h.grid.x;
-    let at=h.offsets.z+index*2u;
-    let sigma = fog_density(point);
-    if all(sigma == vec3f(0.0)) { return FogValue(vec3f(0.0),vec3f(0.0)); }
-    let published = fog_words[at].rgb;
-    // Material mixtures, very thin boxes and coefficient edges retain direct
-    // evaluation instead of manufacturing source from an unrelated cell.
-    if !fog_same_mixture(point,fog_cell_point(cell)) || any(abs(sigma-published) > .01*max(sigma,vec3f(1e-12))) { return fog_direct_value(point,direction); }
-    return FogValue(sigma,fog_words[at+1u].rgb);
+fn fog_incident(point: vec3f) -> FogIncident {
+  let h = fog_header();
+  let projected = fog_project(point);
+  if h.control.w == 0u || projected.z < 0.0 || projected.z >= h.domain.y ||
+      any(projected.xy < vec2f(0.0)) || any(projected.xy > vec2f(1.0)) {
+    let solar = cloud_solar_world((point - vec3f(0.0, 6360000.0, 0.0)) / h.domain.z);
+    return FogIncident(fog_sunlight(point) * solar * h.sun.w, fog_skylight(point), vec3f(0.0));
   }
-  return fog_direct_value(point,direction);
+  let z = clamp(log(max(projected.z, h.domain.x) / h.domain.x) /
+    log(h.domain.y / h.domain.x) * f32(h.grid.z) - .5, 0.0, f32(h.grid.z - 1u));
+  let position = clamp(vec3f(projected.xy * vec2f(h.grid.xy) - .5, z),
+    vec3f(0.0), vec3f(h.grid.xyz - 1u));
+  let base = vec3u(floor(position));
+  let fraction = fract(position);
+  var result: FogIncident;
+  for (var tap = 0u; tap < 8u; tap++) {
+    let offset = vec3u(tap & 1u, (tap >> 1u) & 1u, tap >> 2u);
+    let cell = min(base + offset, h.grid.xyz - 1u);
+    let weights = select(1.0 - fraction, fraction, offset != vec3u(0u));
+    let weight = weights.x * weights.y * weights.z;
+    let at = h.offsets.z + (cell.x + (cell.y + cell.z * h.grid.y) * h.grid.x) * FOG_CELL_VECTORS;
+    result.sun += fog_words[at + 1u].rgb * weight;
+    result.sky += fog_words[at + 2u].rgb * weight;
+    result.local += fog_words[at + 3u].rgb * weight;
+  }
+  return result;
+}
+fn fog_world_value(point: vec3f, direction: vec3f) -> FogValue {
+  var result: FogValue;
+  if !fog_enabled() { return result; }
+  let h = fog_header();
+  let camera = h.camera[3].xyz * h.domain.z + vec3f(0.0, 6360000.0, 0.0);
+  if distance(point, camera) >= h.height.z { return result; }
+  let incident = fog_incident(point);
+  let cosine = dot(direction, h.sun.xyz);
+  let local = point - vec3f(0.0, 6360000.0, 0.0);
+  if h.scattering.w > 0.0 {
+    let density = exp(clamp(-h.height.y * (local.y - h.height.x), -60.0, 60.0));
+    result.sigma = h.extinction.rgb * density;
+    result.source = h.scattering.rgb * density *
+      (incident.sky + incident.local + incident.sun * fog_phase(cosine, h.height.w));
+  }
+  for (var i = 0u; i < h.control.y; i++) {
+    let at = h.offsets.x + i * 7u;
+    let inverse = mat4x4f(fog_words[at], fog_words[at + 1u], fog_words[at + 2u], fog_words[at + 3u]);
+    let p = (inverse * vec4f(local, 1.0)).xyz;
+    if any(abs(p) > vec3f(.5)) { continue; }
+    let scattering = fog_words[at + 4u];
+    let shape = fog_words[at + 6u];
+    let edge = min(min(.5 - abs(p.x), .5 - abs(p.y)), .5 - abs(p.z));
+    let fade = select(1.0, clamp(edge / max(shape.y, 1e-8), 0.0, 1.0), shape.y > 0.0);
+    let density = shape.x * fade;
+    result.sigma += fog_words[at + 5u].rgb * density;
+    result.source += scattering.rgb * density *
+      (incident.sky + incident.local + incident.sun * fog_phase(cosine, scattering.w));
+  }
+  return result;
 }
 
-${shadows ? fogShadowWgsl(group) : ""}
 `;
+  if (!shadows) {
+    return source;
+  }
+  // Consumers never embed the full VSM kernel or a per-step local-light loop.
+  // Only the producer evaluates directional visibility and publishes incident.
+  const lighting = source.indexOf("// Incident field is shared");
+  const density = source.indexOf("fn fog_density");
+  const direct = source.indexOf("fn fog_solar_source");
+  const project = source.indexOf("fn fog_project");
+  return source.slice(0, lighting) + source.slice(density, direct) + source.slice(project);
 }
 
 /** Shader producer/receiver ABI: header, support and density, no light dependency. */
@@ -229,47 +268,3 @@ export const FOG_DENSITY_QUERY_WGSL = (() => {
   const end = full.indexOf("fn fog_solar_source");
   return full.slice(0, full.indexOf("// Incident field")) + full.slice(start, end);
 })();
-
-function fogShadowWgsl(group: number): string {
-  const vectors = VSM_PROJECTION_CONSTANT_BYTES / 16;
-  let source = vsmSamplingWgsl(false, "point")
-    .replace(
-      "arrayLength(&vsm_sampling_descriptors)",
-      "u32(fog_words[fog_header().offsets.w+" + vectors + "u].x)"
-    )
-    .replace("vsm_sampling_descriptors[index]", "fog_shadow_descriptor(index)");
-  // Keep the existing surface VSM declarations independent in native forward.
-  source = source
-    .replace(/\bD3D_SAMPLE_POINT_POSITIONS\b/g, "FOG_D3D_SAMPLE_POINT_POSITIONS")
-    .replace(/\bSPIRAL_OFFSETS\b/g, "FOG_SPIRAL_OFFSETS")
-    .replace(/\bvsm_/g, "fog_vsm_")
-    .replace(/\bVsm/g, "FogVsm")
-    .replace(/\bVSM_/g, "FOG_VSM_")
-    .replace(/\bGpuPrimitiveTypeTable\b/g, "FogShadowLight");
-  return `
-struct FogShadowLight {direction:vec3f}
-var<private> fog_vsm_constants:FogVsmSamplingConstants;
-@group(${group}) @binding(35) var fog_vsm_atlas_depth:texture_depth_2d;
-@group(${group}) @binding(36) var fog_vsm_atlas_sampler:sampler;
-${source}
-fn fog_shadow_descriptor(index:u32)->FogVsmSamplingDescriptor {
- let h=fog_header();let word=bitcast<vec4u>(fog_words[h.offsets.w+${vectors + 1}u+index]);
- return FogVsmSamplingDescriptor(word.x,word.y,word.z,word.w);
-}
-fn fog_geometry_visibility(point:vec3f)->f32 {
- let h=fog_header();if h.domain.w==0.0{return 1.0;}
- let at=h.offsets.w;
- fog_vsm_constants.light_view=mat4x4f(fog_words[at],fog_words[at+1u],fog_words[at+2u],fog_words[at+3u]);
- for(var i=0u;i<16u;i++){fog_vsm_constants.clip_origin_extent[i]=fog_words[at+4u+i];}
- fog_vsm_constants.dimensions=bitcast<vec4u>(fog_words[at+20u]);
- fog_vsm_constants.control=bitcast<vec4u>(fog_words[at+21u]);
- fog_vsm_constants.filter_params=fog_words[at+22u];
- fog_vsm_constants.depth_range=fog_words[at+23u];
- fog_vsm_constants.identity=bitcast<vec4u>(fog_words[at+24u]);
- fog_vsm_constants.selector=fog_words[at+25u];
- fog_vsm_constants.footprint=fog_words[at+26u];
- let position=(point-vec3f(0.0,6360000.0,0.0))/h.domain.z;
- return fog_vsm_sample_directional(position,h.sun.xyz,FogShadowLight(h.sun.xyz),vec2f(0.0));
-}
-`;
-}

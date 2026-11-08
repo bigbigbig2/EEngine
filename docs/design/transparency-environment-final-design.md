@@ -31,7 +31,7 @@ verifies:
 
 # Transparency × Physical Environment 最终推荐设计
 
-2026-11-07；性能目标修订于2026-11-08。本文是本轮联合项目的唯一目标设计，与[执行计划](../implementation/transparency-environment-execution-plan.md)配套。**M1 已按用户授权切换生产实现；其验证、失败和限制见执行计划的 M1 实施记录。M2 已实施并完成本轮画质修订；M3 已实施，具体通过范围与限制见执行记录；M4已获授权实施，闭合状态与限制见执行计划；M5尚未开始，本设计不代表联合全效果已通过。§14的P1～P3现已实施；修复当前云产品接线后的诊断推翻了其中的旧瓶颈排序。后续云积分、空气和repair优化及本轮实际修订读§15；§14保留为前轮决策与实际profile记录。** 用户授权本轮独立修订原稿，包括其候选算法；原稿及附录供追溯，不再以其中“冻结”字样阻止本次纠正。
+2026-11-07；性能目标修订于2026-11-08。本文是本轮联合项目的唯一目标设计，与[执行计划](../implementation/transparency-environment-execution-plan.md)配套。**M1～M4已实施；用户已授权M5，当前联合验收、实测成本与剩余资格只读执行计划§7的日期化结果。不能以功能测试通过代替AAA全资产、跨GPU或60FPS资格。§14的P1～P3现已实施；修复当前云产品接线后的诊断推翻了其中的旧瓶颈排序。后续云积分、空气和repair优化及本轮实际修订读§15～§17；§14保留为前轮决策与实际profile记录。** 用户授权本轮独立修订原稿，包括其候选算法；原稿及附录供追溯，不再以其中“冻结”字样阻止本次纠正。
 
 ## 1. 结论、范围与证据边界
 
@@ -853,3 +853,37 @@ World solar/IBL版本池、active/pending/retiring和冻结快照语义不动。
 * 无新增全屏纹理/生产dispatch/空气volume；新增局部cell/air状态、候选求值、phase lattice moment/bilinear校验与work-only计数。diagnostic ABI1100B（原988B），新增112B；metric版本2说明旧range槽位，parallax另有新metric。queue/status分配前检查storage limit。
 
 以上是基于真实失败的模块内修正，没有减少云层数、散射阶数、sun/ground样本或截短200km路径。最终结果以执行记录的新鲜source身份为准，修正前快照只作调查过程，不追认为最终收益。
+
+
+## 16. M4性能重构：共享太阳体积光照（2026-11-08，用户授权实施）
+
+本节覆盖§7.3的精确memoization网格和§15在Fog参与时的高成本求值profile。太阳体积光柱、云影/几何阴影空间遮挡和太阳前向散射光晕为必需；示例启用既有Bloom补充光晕。不是局部灯光束替代太阳光束，不新增M5。
+
+唯一生产组合：修正prefix实际需求与正代表深度；近场16×16像素×48深度、最多1500m的当前incident网格；每格FP32 sigma、带BSM/VSM的太阳incident、天空incident、局部灯等方incident四vec4（64B/cell）。保FP32避免未经验证FP16 HDR溢出。消费者按空间插值incident，在实际查询点计算高度/盒sigma及各自HG太阳phase；局部灯采用等方散射近似，离视锥场不再跑VSM/全灯。高度雾光学厚度解析，远域太阳/天空低频求值，远域几何体积阴影停止于近场域；薄盒仍保精确支持和边界分段。太阳体积阴影完整保留在近场，不承诺原逐点阴影锐度。
+
+云、Fog区间流式联合：云壳区间与Fog支持按有序union合并，保空隙，不以全部包围区间代替；Fog格内云壳外不采云noise。空气采用明确固定宏段等效RGB系数，删除Fog细步中的自适应双半段反复试算；保Bruneton RGB传输及解析Beer混合，宏段近似误差作为本profile质量取舍验证。相机方向opaque采用深度加权邻域光学重建，必要的本地partial segment；透明仍按需prefix、完整miss，反射用有限Fog步、共享incident和动态IBL远云。没有独立雾HDR叠加。
+
+默认云尺寸为internal/4；2026-11-08按用户后续要求，主示例默认renderScale恢复为1，FSR保留，后续画质修复与性能诊断以原生内部比例为基线，.67仅为手动可选及前轮测量条件。Native材料/几何精度不降；half-grid硬编码改为实际产品尺寸映射，需求、prefix查询、重投影、Resolve同步切换。当前光学历史只有opaque资格/实际motion/age失效，不以prefix标记符号污染深度。普通相机微动不刷新所有远云。
+
+Cost Card：原32B×ceil(W/8)×ceil(H/8)×64，改64B×ceil(W/16)×ceil(H/16)×48，1080p单role约23.9MiB，三role约71.7MiB（随内部尺寸缩放）；cell数减少81.25%，格宽插值增加8tap但替代逐步VSM/太阳场/全灯循环。网格仅当前帧，无新跨帧体积cache。quarter cloud相较half减少75%像素，主scale另计；不将工作量比例直接当FPS收益。
+
+启动只准备最终消费profile、精简透明插层shader、SSSR只编译选中光学profile。保device编译credit=1，避免再次打满CPU；场景一次最终准备需先修真实Geometry预绑定增长，不能恢复先画半成品的两次prepare。阶段UI区分内容准备、管线准备和首提交。程序化资产预cook复用现有tool能力，若当前闭包不能直接接则记录实际缺口，不新增通用资产框架。
+
+来源：继续现有Takram b012ad06 MIT密度/光照/variance clip；Godot4.5 876b2903 MIT的MODE_DENSITY太阳遮挡注入和Beer积分组织为Reference；FP32 incident分频、局部等方profile、RGB联合积分与WebGPU绑定为Local Adapt。逐介质太阳HG保留；局部灯方向/远域阴影/宏段误差为已授权明确取舍，非完整Godotport。测试集中在完整闭包后执行，见执行计划本轮记录。
+
+
+§16实施纠正：代表深度用Fog+Cloud extinction加权，真实cloud hit与prefix profile以独立status/age bit发布；不能把近雾随风移动。quarter边缘格按实际覆盖中心，prefix到背景LOD切换做一次current；时域空间weight=.05、T clip创新≤.002，运动视差contrast/motion>.025才必要repair。近场incident域8..64m步长保太阳光束，远域仍粗步；新增同格64B换掉重复VSM查询。prefix与背景用一个checkpoint循环、缺页和超范围用一个direct调用点，缩小驱动内联展开。最终本机性能、全部失败和预cook未交付边界读执行计划本轮收口；不以方案中的预cook意图冒称实现，也未达到秒开或60FPS。
+
+## 17. M5联合校验后的局部修订
+
+保持§16的单生产链和renderScale=1。透明前缀的有效深度改为`min(opaque/background endpoint, farthest transparent receiver)`；32节点仅覆盖真实需求区间。生产者在相同ray/state中继续走完背景，背景段恢复原footprint LOD；consumer必须用保存的有效深度重建相同节点。fragment端点超出有效深度即走完整direct kernel，禁止容忍1%越界后将缺失的Fog/Cloud当空气。近透明需求不再使整个远云用LOD0。
+
+合法page的32节点深度单调，consumer二分找第一个`distance >= maximum`，仅加载前后两个光学值；间隙空气解析、Beer局部插值、重复边界及最终尾段规则不变。miss才需要查询fragment射线支持，避免hit上重复shell/volume相交。成本：原最多32次节点加载/深度查询改为最多6次深度查询及2次16B节点加载；每条prefix ray多一次需求支持计算和一次继续背景的循环，不增加纹理、buffer、dispatch或submit。0% page hit没有lookup收益，50/100%命中按实际fragment数节省；页溢出仍完整积分，不能声称解决高overdraw最坏情况。
+
+SSSR共享程序同时共享stage准备Promise；layout存在不代表pipeline ready，多View切换光学profile必须等待同一个编译结果。Fog投影显式保留相机前后符号，后方/越屏/远域查询使用已授权的direct低频incident，Cloud和SSSR更新其LUT输入；合法近网格不重复求incident LUT。仅纠正消费者接线，不改变太阳HG、Beer、云散射阶数或Fog网格分辨率。
+
+联合验收采用完整Weather Valley生产者、1920×1080、DPR1、renderScale1、SSE0.5、固定曝光16、GI关闭，既有VSM/SSSR/FSR3/Bloom开启。完整work计数、仅command-span、关闭诊断分别记录；CPU编码、提交帧间隔、GPU整段和top-level scopes不混算。资源从原生API创建/销毁观察，按格式/mip/维度计算逻辑bytes；不能把它当OS显存驻留。失败与本机数据见执行计划，不建立新renderer框架。
+
+云内地平线实图暴露半精度transmittance LUT的小值比值错误：原统一`1e-5`分母下限在蓝色小值上逐宏段制造额外消光，导致散射相减蓝色跳变。保留原LUT与普通比值，仅当某RGB通道的两端transmittance最小值<1e-5时，按固定Earth Rayleigh(8km)/Mie(1.2km)/三角臭氧剖面求该段tau，用exp(-tau)替代该通道。求积为2km目标步距、8～128个midpoint，短200～1600m宏段8点，长direct有128点上界；新增exp/ALU仅低值分支，无新纹理/资源。对16条短/长解析剖面输入以独立CPU4096步对照，不能称精确积分或修改Takram必要物理剖面。
+
+球面判别式的`r²-R²`使用`(r-R)(r+R)`减少大半径消减；同射线macro固定初始ground分支，地面终止后不查询天空余段。数值稳定性修改不抹去可见地面/地平线，也不用色彩clamp隐藏伪影。实图失败、隔离与修正后截图归M5证据。

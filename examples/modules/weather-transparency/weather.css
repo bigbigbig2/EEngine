@@ -1,0 +1,110 @@
+.valley-title {
+  position: fixed;
+  top: 36px;
+  left: 36px;
+  z-index: 5;
+  pointer-events: none;
+  color: #f3f1e8;
+  text-shadow: 0 2px 18px #102e3755;
+  max-width: calc(100vw - 410px);
+}
+.valley-kicker {
+  font-size: 10px;
+  letter-spacing: 0.24em;
+  font-weight: 600;
+  opacity: 0.8;
+}
+.valley-title h1 {
+  font-size: clamp(26px, 3vw, 46px);
+  font-weight: 450;
+  letter-spacing: -0.045em;
+  line-height: 1.15;
+  margin: 12px 0;
+}
+.valley-title h1 span {
+  display: block;
+  font-size: 14px;
+  letter-spacing: 0.3em;
+  font-weight: 400;
+  margin-top: 10px;
+  opacity: 0.85;
+}
+.valley-title p {
+  font-size: 12px;
+  letter-spacing: 0.06em;
+  opacity: 0.85;
+  margin-top: 16px;
+}
+.valley-looks {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-top: 20px;
+  pointer-events: auto;
+}
+.valley-looks button {
+  font: inherit;
+  font-size: 11px;
+  border: 1px solid #ffffff38;
+  border-radius: 20px;
+  padding: 7px 12px;
+  color: #f7f5ee;
+  background: #14313c35;
+  backdrop-filter: blur(8px);
+  cursor: pointer;
+  transition: background 0.15s;
+}
+.valley-looks button:hover {
+  background: #ffffff30;
+}
+.valley-looks button.active {
+  background: #efe9d8;
+  color: #294248;
+  border-color: #efe9d8;
+  text-shadow: none;
+}
+.example-debug-panel {
+  top: 20px;
+  right: 20px;
+  max-height: calc(100dvh - 40px);
+  width: 310px;
+  border-radius: 16px;
+}
+.media-note {
+  font-size: 11px;
+  line-height: 1.65;
+  color: #667a7f;
+  padding: 0 4px;
+}
+#loading {
+  background: #17343ce0;
+  color: #e2ebe6;
+  border-color: #f4f5e529;
+  border-radius: 24px;
+  left: 24px;
+}
+#elapsed {
+  color: #afc1bb;
+}
+@media (max-width: 800px) {
+  .valley-title {
+    top: 22px;
+    left: 22px;
+    max-width: calc(100vw - 365px);
+  }
+  .valley-title p,
+  .valley-kicker {
+    display: none;
+  }
+  .valley-title h1 {
+    font-size: 25px;
+  }
+  .valley-looks {
+    max-width: 140px;
+    margin-top: 12px;
+  }
+  .valley-looks button {
+    font-size: 10px;
+    padding: 5px 9px;
+  }
+}

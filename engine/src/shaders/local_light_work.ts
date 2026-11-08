@@ -443,7 +443,7 @@ ${FOG_DENSITY_QUERY_WGSL}
 @group(0) @binding(2) var<storage,read_write> scratch:array<atomic<u32>>;
 @compute @workgroup_size(8,8) fn main(@builtin(global_invocation_id) id:vec3u){
  let h=fog_header();if h.control.w==0u || any(id>=h.grid.xyz){return;}
- let at=h.offsets.z+(id.x+(id.y+id.z*h.grid.y)*h.grid.x)*2u;
+ let at=h.offsets.z+(id.x+(id.y+id.z*h.grid.y)*h.grid.x)*FOG_CELL_VECTORS;
  if all(fog_words[at].rgb==vec3f(0.0)){return;}
  let point=(fog_cell_point(id)-vec3f(0.0,6360000.0,0.0))/h.domain.z;
  let depth=-(parameters.view*vec4f(point,1.0)).z;

@@ -5,8 +5,9 @@ import {
   Mesh,
   Scene,
   StandardMaterial,
-  TransparencyMode,
+  TransparencyMode
 } from "../../../engine/src/index.ts";
+import { createValleyMedia } from "./media.ts";
 import { Attribute } from "../../../engine/src/geometry/Attribute.ts";
 import { GeometryBuilder } from "../../../engine/src/geometry/GeometryBuilder.ts";
 import { GeometryAttribute } from "../../../engine/src/geometry/GeometryAttribute.ts";
@@ -51,7 +52,7 @@ function geometry(
   normals: number[],
   uv: number[],
   indices: number[],
-  colors?: number[],
+  colors?: number[]
 ): Geometry {
   const builder = new GeometryBuilder();
   builder.name = name;
@@ -92,7 +93,7 @@ function terrainTile(tileX: number, tileZ: number): Geometry {
         summit = [0.73, 0.77, 0.79];
       for (let c = 0; c < 3; c++) {
         colors.push(
-          ((grass[c]! * (1 - rock) + stone[c]! * rock) * (1 - snow) + summit[c]! * snow) * variation,
+          ((grass[c]! * (1 - rock) + stone[c]! * rock) * (1 - snow) + summit[c]! * snow) * variation
         );
       }
       normals.push(-dx / length, 1 / length, -dz / length);
@@ -151,12 +152,13 @@ function material(name: string, rgb: readonly number[], roughness: number, metal
 }
 
 export const GALLERY_CAMERA = {
-  position: [28, 110, 390],
-  target: [28, 47, 0],
+  position: [225, 127, 335],
+  target: [32, 43, -22]
 } as const;
 
 export function createWeatherScene() {
   const scene = new Scene();
+  const media = createValleyMedia(scene);
   const terrain = material("Slate grass terrain", [1, 1, 1], 0.94);
   let triangles = 0,
     instances = 0;
@@ -174,12 +176,53 @@ export function createWeatherScene() {
   };
   add(Mesh.from(terrainTile(0, 0), terrain));
   terrainReady = true;
-  const stone = material("Gallery stone", [0.31, 0.32, 0.3], 0.8);
+  const stone = material("Warm limestone", [0.42, 0.38, 0.3], 0.76);
   const platform = add(Mesh.from(new BoxGeometry(260, 3, 160), stone));
   platform.position.set(0, 2, 0);
+  const detailBox = new BoxGeometry(1, 1, 1);
+  const basalt = material("Basalt architectural trim", [0.055, 0.075, 0.072], 0.72);
+  const brass = material("Satin brass inlay", [0.58, 0.35, 0.11], 0.28, 0.8);
+  const box = (
+    name: string,
+    x: number,
+    y: number,
+    z: number,
+    sx: number,
+    sy: number,
+    sz: number,
+    m: StandardMaterial
+  ) => {
+    const mesh = add(Mesh.from(detailBox, m));
+    mesh.name = name;
+    mesh.position.set(x, y, z);
+    mesh.scale.set(sx, sy, sz);
+    return mesh;
+  };
+  box("Floating dark plinth", 0, -0.5, 0, 266, 2, 166, basalt);
+  for (const x of [-70, 0, 70]) {
+    box("Inset sphere pedestal", x, 4, -12, 51, 1, 51, basalt);
+    box("Brass pedestal edge", x, 4.6, 13, 48, 0.22, 0.7, brass);
+  }
+  box("Front brass reveal", 0, 3.55, 78, 254, 0.16, 0.6, brass);
+  // Minimal architectural backdrop creates depth and real sun occlusion in fog.
+  for (const x of [-150, 150]) {
+    box("Valley light column", x, 35, -100, 5, 70, 5, basalt);
+    box("Brass cap", x, 70.5, -100, 6, 1, 6, brass);
+  }
+  // Open stone ribs are ordinary shadow-casting geometry. Sunlight through
+  // their gaps forms real volumetric shafts in the shared height/local fog.
+  for (let i = 0; i < 6; i++) {
+    box("Sun court stone rib", -245 + i * 76, 96, -365, 17, 192, 28, stone);
+  }
+  box("Sun court lintel", -55, 193, -365, 414, 9, 31, stone);
+  const lamp = material("Warm lamp aperture", [0.7, 0.42, 0.12], 0.4);
+  lamp.emissive_factor.set(2.2, 1.25, 0.35);
+  box("Spotlight support", -120, 35, -85, 3, 70, 3, basalt);
+  box("Amber light aperture", -120, 73, -85, 8, 4, 8, brass);
+  box("Amber aperture face", -120, 70.8, -85, 5, 0.4, 5, lamp);
   const ball = sphere();
-  const rough = material("Rough ceramic", [0.66, 0.24, 0.11], 0.85);
-  const smooth = material("Smooth ceramic", [0.66, 0.24, 0.11], 0.08);
+  const rough = material("Rough ivory ceramic", [0.72, 0.65, 0.49], 0.85);
+  const smooth = material("Glazed jade ceramic", [0.08, 0.3, 0.24], 0.08);
   smooth.clearcoat_factor = 1;
   smooth.clearcoat_roughness_factor = 0.05;
   const metal = material("Polished metal", [0.82, 0.85, 0.89], 0.06, 1);
@@ -195,12 +238,12 @@ export function createWeatherScene() {
     [-1, -1, 0, 1, -1, 0, 1, 1, 0, -1, 1, 0],
     [0, 0, 1, 0, 0, 1, 0, 0, 1, 0, 0, 1],
     [0, 0, 1, 0, 1, 1, 0, 1],
-    [0, 1, 2, 0, 2, 3],
+    [0, 1, 2, 0, 2, 3]
   );
   const transparentMaterials = [
-    [0.85, 0.035, 0.02],
-    [0.02, 0.65, 0.14],
-    [0.035, 0.14, 0.95],
+    [0.68, 0.2, 0.08],
+    [0.04, 0.48, 0.34],
+    [0.12, 0.3, 0.65]
   ].map((rgb, i) => {
     const m = material(`Transparent ${i}`, rgb, 0.18);
     m.transparency_mode = TransparencyMode.Transparent;
@@ -223,13 +266,13 @@ export function createWeatherScene() {
   transparentBall.castShadow = false;
   scene.physical_environment.weather.configure({
     enabled: true,
-    coverage: 0.45,
+    coverage: 0.38,
     layers: scene.physical_environment.weather.snapshot().layers.map((l, i) => ({
       ...l,
       altitude: [3300, 7200, 11000][i]!,
       thickness: [1600, 1300, 350][i]!,
-      density: [0.018, 0.008, 0.002][i]!,
-    })),
+      density: [0.018, 0.008, 0.002][i]!
+    }))
   });
   const updateMotion = (time: number, enabled: boolean) => {
     nearPanels[0]!.position.x = -66 + (enabled ? Math.sin(time * 0.6) * 30 : 0);
@@ -241,6 +284,7 @@ export function createWeatherScene() {
   }
   return {
     scene,
+    media,
     rough,
     smooth,
     metal,
@@ -250,12 +294,13 @@ export function createWeatherScene() {
     // Products must not choose the initial geometry window for the landscape.
     attachGallery() {
       scene.add(...gallery);
+      media.attach();
     },
     setOpacity(alpha: number) {
       for (const m of transparentMaterials) {
         m.diffuse_color.a = alpha;
       }
     },
-    metadata: { terrainSizeMetres: 24000, terrainCells: 512, terrainProducts: 1, instances, triangles },
+    metadata: { terrainSizeMetres: 24000, terrainCells: 512, terrainProducts: 1, instances, triangles }
   };
 }

@@ -36,34 +36,43 @@ fn cloud_to_depth(pixel:vec2u,origin:vec3f,endpoint:vec3f,
   let delta=(endpoint-origin)*scale;let maximum=length(delta);
   if maximum<=1e-5 { return cloud_identity(); }
   let direction=delta/maximum;
-  let intervals=cloud_transport_intervals(start,direction,min(maximum,200000.0));
-  if intervals.count==0u { return cloud_air(start,start+delta,trans,scattering,higher,s); }
-  let ray=min(pixel/2u,cloud_view.size.xy-1u);
+  let ray=min(pixel / cloud_view.size.w,cloud_view.size.xy-1u);
   let page=cloud_page_table[ray.y*cloud_view.size.x+ray.x];
-  if page>=cloud_view.size.z {
-    return cloud_segment(start,direction,maximum,trans,scattering,higher,s);
+  var stored_direction = direction;
+  var stored_maximum = 0.0;
+  if page < cloud_view.size.z {
+    stored_direction = normalize(vec3f(bitcast<f32>(cloud_prefix[page*32u].w),bitcast<f32>(cloud_prefix[page*32u+1u].w),bitcast<f32>(cloud_prefix[page*32u+2u].w)));
+    stored_maximum = bitcast<f32>(cloud_prefix[page*32u+3u].w);
   }
-  // Stored rays use the same pixel centre in the half grid as background
-  // reconstruction. Reconstruct depth within its own spherical intervals.
-  let stored_direction=normalize(vec3f(bitcast<f32>(cloud_prefix[page*32u].w),bitcast<f32>(cloud_prefix[page*32u+1u].w),bitcast<f32>(cloud_prefix[page*32u+2u].w)));
-  let stored_maximum=bitcast<f32>(cloud_prefix[page*32u+3u].w);
-  if maximum>stored_maximum+max(1.0,stored_maximum*.01) {
+  // One heavy fallback call site: duplicate branches multiply driver inlining.
+  if page >= cloud_view.size.z || maximum > stored_maximum {
+    let intervals=cloud_transport_intervals(start,direction,min(maximum,200000.0));
+    if intervals.count==0u { return cloud_air(start,start+delta,trans,scattering,higher,s); }
     return cloud_segment(start,direction,maximum,trans,scattering,higher,s);
   }
   let full_intervals=cloud_transport_intervals(start,stored_direction,stored_maximum);
+  // Monotonic checkpoint distances: locate the same first >= endpoint as the
+  // former linear scan, then read only its two optical endpoints. No profile,
+  // interpolation or overflow semantics change; valid pages need no second
+  // support query along the fragment ray.
+  var low=0u;var high=32u;
+  loop {
+    if low>=high {break;}
+    let middle=(low+high)/2u;
+    if cloud_checkpoint_distance(full_intervals,middle)<maximum {low=middle+1u;}
+    else {high=middle;}
+  }
   var previous=cloud_identity();var previous_depth=0.0;
-  for(var node=0u;node<32u;node++) {
-    let distance=cloud_checkpoint_distance(full_intervals,node);
-    let value=cloud_prefix_value(page,node);
-    if maximum<=distance {
-      let midpoint=.5*(previous_depth+distance);
-      let h=length(start+stored_direction*midpoint)-6360000.0;
-      var in_cloud=false;
-      for(var layer=0u;layer<3u;layer++){in_cloud=in_cloud||(h>=cloud_parameters.layers[layer].x&&h<=cloud_parameters.layers[layer].y);}
-      if !in_cloud && !fog_enabled() {return cloud_compose(previous,cloud_air(start+stored_direction*previous_depth,start+stored_direction*maximum,trans,scattering,higher,s));}
-      return cloud_partial(previous,value,clamp((maximum-previous_depth)/max(distance-previous_depth,1e-5),0.0,1.0));
-    }
-    previous=value;previous_depth=distance;
+  if low>0u {previous=cloud_prefix_value(page,low-1u);previous_depth=cloud_checkpoint_distance(full_intervals,low-1u);}
+  if low<32u {
+    let distance=cloud_checkpoint_distance(full_intervals,low);
+    let value=cloud_prefix_value(page,low);
+    let midpoint=.5*(previous_depth+distance);
+    let h=length(start+stored_direction*midpoint)-6360000.0;
+    var in_cloud=false;
+    for(var layer=0u;layer<3u;layer++){in_cloud=in_cloud||(h>=cloud_parameters.layers[layer].x&&h<=cloud_parameters.layers[layer].y);}
+    if !in_cloud && !fog_enabled() {return cloud_compose(previous,cloud_air(start+stored_direction*previous_depth,start+stored_direction*maximum,trans,scattering,higher,s));}
+    return cloud_partial(previous,value,clamp((maximum-previous_depth)/max(distance-previous_depth,1e-5),0.0,1.0));
   }
   return cloud_compose(previous,cloud_air(start+stored_direction*previous_depth,start+stored_direction*maximum,trans,scattering,higher,s));
 }
@@ -148,10 +157,14 @@ struct Queue { count: atomic<u32>, initial_count: u32, reserved: vec2u, items: a
 @group(0) @binding(27) var current_l: texture_2d<f32>;
 @group(0) @binding(28) var current_t: texture_2d<f32>;
 @group(0) @binding(16) var<uniform> view:View;
-fn ray(pixel:vec2u)->vec3f {
-  let uv=(vec2f(pixel * 2u) + 1.0)/vec2f(textureDimensions(depth));
-  let point=camera.view_projection_matrix_inverse*vec4f(uv*vec2f(2.0,-2.0)+vec2f(-1.0,1.0),1.0,1.0);
-  return normalize(point.xyz/point.w-camera.transform[3].xyz);
+fn cloud_pixel_center(pixel: vec2u) -> vec2f {
+  let begin = pixel * 4u;
+  return vec2f(begin) + .5 * vec2f(min(vec2u(4u), textureDimensions(depth) - begin));
+}
+fn ray(pixel: vec2u) -> vec3f {
+  let uv = cloud_pixel_center(pixel) / vec2f(textureDimensions(depth));
+  let point = camera.view_projection_matrix_inverse * vec4f(uv * vec2f(2.0, -2.0) + vec2f(-1.0, 1.0), 1.0, 1.0);
+  return normalize(point.xyz / point.w - camera.transform[3].xyz);
 }
 fn integrate_pixel(pixel: vec2u) {
   let id = vec3u(pixel, 0u);
@@ -159,11 +172,11 @@ fn integrate_pixel(pixel: vec2u) {
   let direction=ray(id.xy);
   let ground=cloud_sphere(origin,direction,6360000.0);
   var maximum=select(200000.0,min(200000.0,ground.x),ground.x>0.0);
-  let full_pixel=min(id.xy*2u,textureDimensions(depth)-1u);
+  let full_pixel=min(vec2u(cloud_pixel_center(id.xy)),textureDimensions(depth)-1u);
   let z=textureLoad(depth,vec2i(full_pixel),0);
   var endpoint_distance=0.0;
   if z>0.0 {
-    let uv=(vec2f(id.xy * 2u)+1.0)/vec2f(textureDimensions(depth));
+    let uv=cloud_pixel_center(id.xy) / vec2f(textureDimensions(depth));
     let endpoint=camera.view_projection_matrix_inverse*vec4f(uv*vec2f(2.0,-2.0)+vec2f(-1.0,1.0),z,1.0);
     endpoint_distance=length(endpoint.xyz/endpoint.w-camera.transform[3].xyz)*(cloud_parameters.control.w*1000.0);
     maximum=min(maximum,endpoint_distance);
@@ -174,73 +187,72 @@ fn integrate_pixel(pixel: vec2u) {
   // Only rays crossing clouds can consume a complete depth page. The demand
   // flag is written by the final transparent receiver pass before this kernel.
   let requested_world=bitcast<f32>(atomicLoad(&pages[index]));
-  if intervals.count>0u && requested_world*(cloud_parameters.control.w*1000.0)>=intervals.ranges[0].x {
+  if requested_world > 0.0 && intervals.count>0u && requested_world*(cloud_parameters.control.w*1000.0)>=intervals.ranges[0].x {
     page=0xfffffffeu;
     let allocation=atomicAdd(&pages[view.size.x*view.size.y],1u);
     if allocation<view.size.z { page=allocation; }
   }
   atomicStore(&pages[index],page);
   var state = cloud_ray_state(direction);
-  var result=cloud_identity();var previous_distance=0.0;
-  if page<view.size.z {
-    // One integration stream writes every checkpoint; interval boundaries are
-    // explicit, including gaps. Steps cover all32 cells without discarded tail.
-    for(var node=0u;node<32u;node++) {
-      let distance=cloud_checkpoint_distance(intervals,node);
-      if distance > previous_distance && any(result.transmittance > vec3f(.001)) {
-        var cursor = previous_distance;
-        for (var span = 0u; span < intervals.count; span++) {
-          let range = intervals.ranges[span];
-          let begin = max(cursor, range.x);
-          let end = min(distance, range.y);
-          if end <= begin { continue; }
-          if begin > cursor {
-            result = cloud_compose(result, cloud_air(origin + direction * cursor, origin + direction * begin, air_t, air_s, air_h, air_sampler));
-          }
-          state.optics = result;
-          cloud_advance_limit(&state, origin, direction, begin, end, range.y, max(50.0, intervals.length / 494.0), 0.0, air_t, air_s, air_h, air_sampler);
-          result = state.optics;
-          cursor = end;
-          if all(result.transmittance <= vec3f(.001)) { break; }
+  var result = cloud_identity();
+  var previous_distance = 0.0;
+  let checkpoint_count = select(1u, 32u, page < view.size.z);
+  // Prefix consumers only request the farthest transparent endpoint. Do not
+  // force full-detail prefix work through distant clouds to shade a near pane.
+  // Continue the same ray/state to the opaque/background endpoint afterwards.
+  let prefix_maximum = min(maximum, requested_world * (cloud_parameters.control.w * 1000.0));
+  var prefix_intervals = intervals;
+  if checkpoint_count == 32u { prefix_intervals = cloud_transport_intervals(origin, direction, prefix_maximum); }
+  for (var node = 0u; node < checkpoint_count + select(0u, 1u, checkpoint_count == 32u); node++) {
+    let prefix_node = checkpoint_count == 32u && node < 32u;
+    let support_end = select(0.0, intervals.ranges[max(1u, intervals.count) - 1u].y, intervals.count > 0u);
+    var distance = support_end;
+    if prefix_node { distance = cloud_checkpoint_distance(prefix_intervals, node); }
+    if distance > previous_distance && any(result.transmittance > vec3f(.001)) {
+      var cursor = previous_distance;
+      for (var span = 0u; span < intervals.count; span++) {
+        let range = intervals.ranges[span];
+        let begin = max(cursor, range.x);
+        let end = min(distance, range.y);
+        if end <= begin { continue; }
+        if begin > cursor {
+          result = cloud_compose(result, cloud_air(origin + direction * cursor, origin + direction * begin, air_t, air_s, air_h, air_sampler));
         }
-        if cursor < distance && any(result.transmittance > vec3f(.001)) {
-          result = cloud_compose(result, cloud_air(origin + direction * cursor, origin + direction * distance, air_t, air_s, air_h, air_sampler));
-        }
+        state.optics = result;
+        cloud_advance_limit(&state, origin, direction, begin, end, range.y,
+          max(50.0, intervals.length / 494.0), select(2.0 / f32(view.size.x), 0.0, prefix_node), air_t, air_s, air_h, air_sampler);
+        result = state.optics;
+        cursor = end;
+        if all(result.transmittance <= vec3f(.001)) { break; }
       }
-      prefix[page*32u+node]=vec4u(pack2x16float(result.luminance.xy),pack2x16float(vec2f(result.luminance.z,result.transmittance.x)),pack2x16float(result.transmittance.yz),bitcast<u32>(direction[min(node,2u)]));
-      previous_distance=distance;
-    }
-    prefix[page*32u+3u].w=bitcast<u32>(maximum);
-    if z==0.0 && cloud_parameters.reserved.x>0.0 {
-      let tail=atmosphere_sky_transport((origin+direction*previous_distance)*.001,direction,cloud_parameters.sun_scattering.xyz,air_t,air_s,air_h,air_sampler);
-      result=cloud_compose(result,CloudOptics(tail.luminance,tail.transmittance));
-    } else if z>0.0 {
-      result=cloud_compose(result,cloud_air(origin+direction*previous_distance,origin+direction*endpoint_distance,air_t,air_s,air_h,air_sampler));
-    } else {
-      result=cloud_compose(result,cloud_air(origin+direction*previous_distance,origin+direction*maximum,air_t,air_s,air_h,air_sampler));
-    }
-  } else {
-    var last = 0.0;
-    for (var span = 0u; span < intervals.count; span++) {
-      let range = intervals.ranges[span];
-      state.optics = cloud_compose(state.optics, cloud_air(origin + direction * last, origin + direction * range.x, air_t, air_s, air_h, air_sampler));
-      state.air_end = -1.0;
-      cloud_advance(&state, origin, direction, range.x, range.y, max(50.0, intervals.length / 494.0), 2.0 / f32(view.size.x), air_t, air_s, air_h, air_sampler);
-      last = range.y;
-      if all(state.optics.transmittance <= vec3f(.001)) { break; }
-    }
-    result = state.optics;
-    if any(result.transmittance > vec3f(.001)) {
-      if z == 0.0 && cloud_parameters.reserved.x > 0.0 {
-        let tail = atmosphere_sky_transport((origin + direction * last) * .001, direction, cloud_parameters.sun_scattering.xyz, air_t, air_s, air_h, air_sampler);
-        result = cloud_compose(result, CloudOptics(tail.luminance, tail.transmittance));
-      } else {
-        result = cloud_compose(result, cloud_air(origin + direction * last, origin + direction * select(maximum, endpoint_distance, z > 0.0), air_t, air_s, air_h, air_sampler));
+      if cursor < distance && any(result.transmittance > vec3f(.001)) {
+        result = cloud_compose(result, cloud_air(origin + direction * cursor, origin + direction * distance, air_t, air_s, air_h, air_sampler));
       }
+    }
+    if prefix_node {
+      prefix[page * 32u + node] = vec4u(pack2x16float(result.luminance.xy),
+        pack2x16float(vec2f(result.luminance.z, result.transmittance.x)),
+        pack2x16float(result.transmittance.yz), bitcast<u32>(direction[min(node, 2u)]));
+    }
+    previous_distance = distance;
+  }
+  if checkpoint_count == 32u { prefix[page * 32u + 3u].w = bitcast<u32>(prefix_maximum); }
+  if any(result.transmittance > vec3f(.001)) {
+    // A ray terminated by the physical planet has no sky beyond its endpoint.
+    // Sampling a sky tail from the rounded surface point can also select the
+    // opposite LUT horizon branch and create a bright tangent ring.
+    if z == 0.0 && cloud_parameters.reserved.x > 0.0 && !(ground.x > 0.0 && ground.x <= 200000.0) {
+      let tail = atmosphere_sky_transport((origin + direction * previous_distance) * .001, direction, cloud_parameters.sun_scattering.xyz, air_t, air_s, air_h, air_sampler);
+      result = cloud_compose(result, CloudOptics(tail.luminance, tail.transmittance));
+    } else if previous_distance < maximum {
+      result = cloud_compose(result, cloud_air(origin + direction * previous_distance, origin + direction * maximum, air_t, air_s, air_h, air_sampler));
     }
   }
   let representative = select(select(200.0, 199.0, state.cloud_hit), min(199.0, .001 * state.weighted_depth / max(state.depth_weight, 1e-20)), state.depth_weight > 1e-6);
-  textureStore(output_l,vec2i(id.xy),vec4f(result.luminance,representative * select(1.0, -1.0, page != 0xffffffffu)));
+  // Cloud identity is a separate flag: near fog has its own positive depth
+  // but must never inherit cloud wind advection.
+  status[index].x = (status[index].x & 1u) | select(0u, 128u, state.cloud_hit) | select(0u, 64u, page != 0xffffffffu);
+  textureStore(output_l,vec2i(id.xy),vec4f(result.luminance,representative));
   textureStore(output_t,vec2i(id.xy),vec4f(result.transmittance,endpoint_distance*.001));
 }
 fn enqueue(index: u32) {
@@ -248,10 +260,10 @@ fn enqueue(index: u32) {
   queue.items[slot] = index;
 }
 fn endpoint(pixel: vec2u) -> f32 {
-  let full_pixel = min(pixel * 2u, textureDimensions(depth) - 1u);
+  let full_pixel = min(vec2u(cloud_pixel_center(pixel)), textureDimensions(depth) - 1u);
   let z = textureLoad(depth, vec2i(full_pixel), 0);
   if z == 0.0 { return 0.0; }
-  let uv = (vec2f(pixel * 2u) + 1.0) / vec2f(textureDimensions(depth));
+  let uv = cloud_pixel_center(pixel) / vec2f(textureDimensions(depth));
   let p = camera.view_projection_matrix_inverse * vec4f(uv * vec2f(2.0, -2.0) + vec2f(-1.0, 1.0), z, 1.0);
   return length(p.xyz / p.w - camera.transform[3].xyz) * cloud_parameters.control.w;
 }
@@ -275,7 +287,7 @@ fn endpoint(pixel: vec2u) -> f32 {
       let distance = length(world - wind - previous.transform[3].xyz) * cloud_parameters.control.w;
       let same_endpoint = (current_endpoint == 0.0 && old_t.a == 0.0) ||
         (current_endpoint > 0.0 && old_t.a > 0.0 && abs(current_endpoint - old_t.a) < max(.01, current_endpoint * .01));
-      if (textureLoad(previous_age, vec2i(coord), 0).x & 3u) < 3u && estimate > 0.0 && old_l.a > 0.0 && same_endpoint && abs(old_l.a - distance) < max(.1, distance * .02) { history_index = coord.y * view.size.x + coord.x; }
+      if (textureLoad(previous_age, vec2i(coord), 0).x & 3u) < 3u && (textureLoad(previous_age, vec2i(coord), 0).x & 64u) == 0u && estimate > 0.0 && old_l.a > 0.0 && same_endpoint && abs(old_l.a - distance) < max(.1, distance * .02) { history_index = coord.y * view.size.x + coord.x; }
     }
   }
   let demand = bitcast<f32>(atomicLoad(&pages[index])) * cloud_parameters.control.w * 1000.0;
@@ -290,8 +302,9 @@ fn endpoint(pixel: vec2u) -> f32 {
     (abs(settings.y) * length(cloud_parameters.wind.xy) > .001 ||
       length(camera.transform[3].xyz - previous.transform[3].xyz) > .00001 ||
       length(camera.transform[2].xyz - previous.transform[2].xyz) > .000001);
-  let fog_camera_motion=fog_enabled() &&
-    (length(camera.transform[3].xyz-previous.transform[3].xyz)>.00001 || length(camera.transform[2].xyz-previous.transform[2].xyz)>.000001);
+  // Near media uses the current shared incident grid. Ordinary camera motion
+  // qualifies each history projection rather than refreshing every far ray.
+  let fog_camera_motion = false;
   let refresh = fog_camera_motion || phase == u32(settings.z) || history_index == 0xffffffffu || current_demand || low_resolution_motion;
   status[index] = vec2u(select(0u, 1u, refresh), history_index);
   if refresh { enqueue(index); } else { atomicStore(&pages[index], 0xffffffffu); }
@@ -310,8 +323,8 @@ fn endpoint(pixel: vec2u) -> f32 {
   integrate_pixel(vec2u(index % view.size.x, index / view.size.x));
 }
 ${CLOUD_VARIANCE_CLIP_WGSL}
-fn cloud_age(value: vec4f) -> u32 {
-  return select(0u, 128u, abs(value.a) < 199.999);
+fn cloud_age(index: u32) -> u32 {
+  return status[index].x & 192u;
 }
 fn cloud_same_endpoint(a: f32, b: f32) -> bool {
   return (a == 0.0 && b == 0.0) || (a > 0.0 && b > 0.0 && abs(a - b) < max(.01, a * .01));
@@ -320,9 +333,9 @@ fn cloud_same_endpoint(a: f32, b: f32) -> bool {
   if any(id.xy >= view.size.xy) { return; }
   let index = id.y * view.size.x + id.x;
   let pixel = vec2i(id.xy);
-  if status[index].x == 1u {
+  if (status[index].x & 1u) == 1u {
     let current = textureLoad(current_l, pixel, 0);
-    textureStore(output_age, pixel, vec4u(cloud_age(current)));
+    textureStore(output_age, pixel, vec4u(cloud_age(index)));
     textureStore(resolved_l, pixel, current);
     textureStore(resolved_t, pixel, textureLoad(current_t, pixel, 0));
     return;
@@ -345,7 +358,7 @@ fn cloud_same_endpoint(a: f32, b: f32) -> bool {
     let coord = (block + vec2i(x, y)) * 2 + phase_offset;
     if any(coord < vec2i(0)) || any(coord >= vec2i(view.size.xy)) { continue; }
     let neighbor = u32(coord.y) * view.size.x + u32(coord.x);
-    if status[neighbor].x != 1u { continue; }
+    if (status[neighbor].x & 1u) != 1u { continue; }
     let l = textureLoad(current_l, coord, 0);
     let t = textureLoad(current_t, coord, 0);
     if l.a < 0.0 || !cloud_same_endpoint(distance, t.a) { continue; }
@@ -404,21 +417,21 @@ fn cloud_same_endpoint(a: f32, b: f32) -> bool {
   let camera_rotation = length(camera.transform[2].xyz - previous.transform[2].xyz);
   let medium_motion = cloud_hit && abs(settings.y) * length(cloud_parameters.wind.xy) > .001;
   let physical_motion = camera_translation > .00001 || camera_rotation > .000001 || medium_motion;
-  if contrast > .05 && motion > .05 && physical_motion {
+  if contrast > .025 && motion > .025 && physical_motion {
     // Diagnostic anchor: parallax uncertainty repair.
     enqueue(index);
     return;
   }
   let clipped_l = cloud_clip_aabb(history_l, max(low_l, mean_l - sigma_l), min(high_l, mean_l + sigma_l));
   let clipped_t = cloud_clip_aabb(history_t, max(low_t, mean_t - sigma_t), min(high_t, mean_t + sigma_t));
-  let stable_weight = .15 * (1.0 - smoothstep(.01, .05, contrast));
+  let stable_weight = .05 * (1.0 - smoothstep(.01, .05, contrast));
   let current_weight = clamp(stable_weight + motion * .05, 0.0, 1.0);
   // Diagnostic anchor: history clipping.
   // Limit temporal innovation in a broad current neighborhood. Hard geometric
   // failures were classified current; a valid high-contrast cloud edge must not
   // be pulled to the block mean in one update. Four phases still refresh it.
   let constrained_l = history_l + clamp(clipped_l - history_l, -vec3f(.001), vec3f(.001));
-  let constrained_t = history_t + clamp(clipped_t - history_t, -vec3f(.005), vec3f(.005));
+  let constrained_t = history_t + clamp(clipped_t - history_t, -vec3f(.002), vec3f(.002));
   let result_l = max(mix(constrained_l, current_l_value, current_weight), vec3f(0.0));
   let result_t = clamp(mix(constrained_t, current_t_value, current_weight), vec3f(0.0), vec3f(1.0));
   if !all(abs(result_l) < vec3f(3e38)) || !all(abs(result_t) < vec3f(3e38)) {
@@ -434,7 +447,7 @@ fn cloud_same_endpoint(a: f32, b: f32) -> bool {
   let slot = id.x + id.y * 65535u * 64u;
   if slot >= atomicLoad(&queue.count) { return; }
   let index = queue.items[slot]; let pixel = vec2i(i32(index % view.size.x), i32(index / view.size.x));
-  textureStore(output_age, pixel, vec4u(cloud_age(textureLoad(current_l, pixel, 0))));
+  textureStore(output_age, pixel, vec4u(cloud_age(index)));
     textureStore(resolved_l, pixel, textureLoad(current_l, pixel, 0));
   textureStore(resolved_t, pixel, textureLoad(current_t, pixel, 0));
 }`;
@@ -485,11 +498,11 @@ var<private> parallax_work: vec4u;
     instrument("      // Diagnostic anchor: clear run flush.", "      ray_extra[0].z++;", true);
     instrument("    // Diagnostic anchor: clear run flush.", "    ray_extra[0].z++;", true);
     instrument(
-      "    // Diagnostic anchor: every attempted candidate includes both endpoints.",
+      "  // Diagnostic anchor: every attempted candidate includes both endpoints.",
       "    ray_extra[0].w++;"
     );
     instrument(
-      "    // Diagnostic anchor: accepted macro; unconverged leaves remain explicit.",
+      "  // Diagnostic anchor: accepted macro; unconverged leaves remain explicit.",
       "    ray_extra[1].x++; ray_extra[1].y += select(0u, 1u, needs_refinement);"
     );
     instrument(
@@ -659,8 +672,8 @@ fn integrate_repair_diagnostic(@builtin(global_invocation_id) id: vec3u, @builti
     hasTransparency: boolean,
     prefixBudgetBytes = 16 * 1024 * 1024
   ): CloudViewProducts {
-    const w = Math.ceil(width / 2),
-      h = Math.ceil(height / 2),
+    const w = Math.ceil(width / 4),
+      h = Math.ceil(height / 4),
       budget = hasTransparency ? Math.min(prefixBudgetBytes, w * h * 512) : 512;
     const existing = this.products;
     if (
@@ -720,7 +733,7 @@ fn integrate_repair_diagnostic(@builtin(global_invocation_id) id: vec3u, @builti
       status,
       indirect
     };
-    this.device.queue.writeBuffer(parameters, 0, new Uint32Array([w, h, budget / 512, 0, 0, 0, 0, 0]));
+    this.device.queue.writeBuffer(parameters, 0, new Uint32Array([w, h, budget / 512, 4, 0, 0, 0, 0]));
     return this.products;
   }
   encode(
@@ -814,7 +827,7 @@ fn integrate_repair_diagnostic(@builtin(global_invocation_id) id: vec3u, @builti
       else stage.dispatchWorkgroups(Math.ceil(p.luminance.width / 8), Math.ceil(p.luminance.height / 8));
       stage.end();
     };
-    const integration = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 22, 31, 34, 35];
+    const integration = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 22, 23, 31, 34];
     command.gpu_encoder.clearBuffer(p.queue, 0, 16);
     run("classify", [0, 6, 11, 14, 16, 18, 19, 20, 21, 22, 23, 29, 34]);
     run("prepare_queue", [22, 24], false, 258);
@@ -823,7 +836,7 @@ fn integrate_repair_diagnostic(@builtin(global_invocation_id) id: vec3u, @builti
     run("reconstruct", [0, 6, 11, 16, 18, 19, 20, 21, 22, 23, 25, 26, 27, 28, 29, 32], false, 260);
     run("prepare_queue", diagnosticBuffer ? [14, 16, 22, 24] : [22, 24], false, 261, true);
     run("integrate", integration, true, 262, true);
-    run("repair_finish", [16, 22, 25, 26, 27, 28, 32], true, 263);
+    run("repair_finish", [16, 22, 23, 25, 26, 27, 28, 32], true, 263);
     this.resolved = history.output;
     this.temporal.finish(command, camera);
   }

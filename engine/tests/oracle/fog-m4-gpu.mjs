@@ -39,12 +39,12 @@ export async function runFogM4Gpu(device) {
     owner = new FogView(device);
   await owner.prepare();
   const command = GPUCommandContext.create(graphics, "Renderer/visibility-frame");
-  const frame = owner.stage(command, scene, camera, 64, 64, null,scene.volumetrics.snapshot(),40);
+  const frame = owner.stage(command, scene, camera, 64, 64, null, scene.volumetrics.snapshot(), 40);
   owner.encodeDensity(command, frame);
   const module = device.createShaderModule({
     code: `${fogBindingsWgsl(0, false)}
 fn fog_geometry_visibility(p:vec3f)->f32{return 1.0;}
-fn cloud_solar_world(p:vec3f)->f32{return 1.0;}
+fn cloud_solar_world(p:vec3f)->vec3f{return vec3f(1.0);}
 fn fog_sunlight(p:vec3f)->vec3f{return vec3f(2.0,3.0,4.0);}
 fn fog_skylight(p:vec3f)->vec3f{return vec3f(.1,.1,.1);}
 fn fog_light_count()->u32{return 0u;}
@@ -148,7 +148,7 @@ fn fog_light_index(i:u32)->u32{return i;}
   const depth = device.createTexture({
     size: [1, 1],
     format: "depth32float",
-    usage: GPUTextureUsage.TEXTURE_BINDING|GPUTextureUsage.RENDER_ATTACHMENT
+    usage: GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.RENDER_ATTACHMENT
   });
   const sampler = device.createSampler({ minFilter: "linear", magFilter: "linear" });
   const joint = device.createShaderModule({
@@ -162,28 +162,56 @@ ${CLOUD_TRANSPORT_WGSL}
  let p=vec3f(0.0,6360010.0,0.0);
  let optical=cloud_segment(p,vec3f(0.0,0.0,-1.0),60.0,test_trans,test_scatter,test_scatter,cloud_sampler);
  result[0]=vec4f(optical.transmittance,0.0);result[1]=vec4f(optical.luminance,0.0);
- result[2]=vec4f(fog_geometry_visibility(p+vec3f(0.0,0.0,-30.0)));
+ let point = p + vec3f(0.0,0.0,-30.0);
+ result[2]=vec4f(fog_incident(point).sun, 0.0);
+ result[3]=vec4f(fog_world_value(point,vec3f(0.0,0.0,-1.0)).source,0.0);
+ result[4]=vec4f(fog_world_value(point,vec3f(0.0,1.0,0.0)).source,0.0);
+ result[5]=vec4f(fog_project(point).z,fog_project(p+vec3f(0.0,0.0,30.0)).z,0.0,0.0);
+ result[6]=vec4f(fog_incident(p+vec3f(0.0,0.0,30.0)).sun,0.0);
 }`
   });
   const jointPipeline = await device.createComputePipelineAsync({
     layout: "auto",
     compute: { module: joint, entryPoint: "main" }
   });
-  const jointOut = device.createBuffer({ size: 48, usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_SRC });
+  const jointOut = device.createBuffer({ size: 112, usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_SRC });
   const jointRead = device.createBuffer({
-    size: 48,
+    size: 112,
     usage: GPUBufferUsage.COPY_DST | GPUBufferUsage.MAP_READ
   });
-  const constants=new ArrayBuffer(432),cf=new Float32Array(constants),cu=new Uint32Array(constants);
-  cf.set([1,0,0,0,0,1,0,0,0,0,1,0,0,0,0,1]);
-  for(let i=0;i<16;i++){cf.set([-50,-50,100,1],16+i*4);}
-  cu.set([4,1,0,1],80);cu.set([2,1,0,0],84);cf.set([-100,100,.005,1],92);cf.set([0,10,0,1],100);
-  device.queue.writeBuffer(frame.buffer,frame.shadowOffset,constants);
-  device.queue.writeBuffer(frame.buffer,frame.shadowOffset+432,new Float32Array([40,0,0,0]));
-  device.queue.writeBuffer(frame.buffer,frame.shadowOffset+448,new Uint32Array(40*4));
-  device.queue.writeBuffer(frame.buffer,124,new Float32Array([1]));
+  const constants = new ArrayBuffer(432),
+    cf = new Float32Array(constants),
+    cu = new Uint32Array(constants);
+  cf.set([1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1]);
+  for (let i = 0; i < 16; i++) {
+    cf.set([-50, -50, 100, 1], 16 + i * 4);
+  }
+  cu.set([4, 1, 0, 1], 80);
+  cu.set([2, 1, 0, 0], 84);
+  cf.set([-100, 100, 0.005, 1], 92);
+  cf.set([0, 10, 0, 1], 100);
+  device.queue.writeBuffer(frame.buffer, frame.shadowOffset, constants);
+  device.queue.writeBuffer(frame.buffer, frame.shadowOffset + 432, new Float32Array([40, 0, 0, 0]));
+  device.queue.writeBuffer(frame.buffer, frame.shadowOffset + 448, new Uint32Array(40 * 4));
+  device.queue.writeBuffer(frame.buffer, 124, new Float32Array([1]));
+  const headerWords = 21 + scene.volumetrics.volumes.length * 7;
+  const coefficients = new Float32Array(frame.cells * 16);
+  for (let i = 0; i < frame.cells; i++) {
+    // Extinction remains density-owned; incident is direction independent.
+    coefficients.set([0.007, 0.007, 0.01, 0, 2, 3, 4, 0, 0.1, 0.1, 0.1, 0, 0, 0, 0, 0], i * 16);
+  }
+  device.queue.writeBuffer(frame.buffer, headerWords * 16, coefficients);
   const jointCommand = GPUCommandContext.create(graphics, "Renderer/visibility-frame");
-  const depthClear=jointCommand.gpu_encoder.beginRenderPass({colorAttachments:[],depthStencilAttachment:{view:depth.createView(),depthClearValue:.9,depthLoadOp:"clear",depthStoreOp:"store"}});depthClear.end();
+  const depthClear = jointCommand.gpu_encoder.beginRenderPass({
+    colorAttachments: [],
+    depthStencilAttachment: {
+      view: depth.createView(),
+      depthClearValue: 0.9,
+      depthLoadOp: "clear",
+      depthStoreOp: "store"
+    }
+  });
+  depthClear.end();
   const jointPass = jointCommand.gpu_encoder.beginComputePass();
   jointPass.setPipeline(jointPipeline);
   jointPass.setBindGroup(
@@ -202,14 +230,13 @@ ${CLOUD_TRANSPORT_WGSL}
         { binding: 8, resource: trans.createView() },
         { binding: 9, resource: scattering.createView() },
         { binding: 31, resource: shadow.createView({ dimension: "2d-array" }) },
-        { binding: 34, resource: { buffer: frame.buffer } },
-        { binding: 35, resource: depth.createView() }
+        { binding: 34, resource: { buffer: frame.buffer } }
       ]
     })
   );
   jointPass.dispatchWorkgroups(1);
   jointPass.end();
-  jointCommand.gpu_encoder.copyBufferToBuffer(jointOut, 0, jointRead, 0, 48);
+  jointCommand.gpu_encoder.copyBufferToBuffer(jointOut, 0, jointRead, 0, 112);
   jointCommand.finish();
   await jointCommand.gpuDone;
   await jointRead.mapAsync(GPUMapMode.READ);
@@ -219,7 +246,24 @@ ${CLOUD_TRANSPORT_WGSL}
     near(jointValues[i], Math.exp(-tau), 5e-4)
   );
   assert.ok(jointValues.slice(3, 7).every(Number.isFinite));
-  near(jointValues[8],0);
+  [2, 3, 4].forEach((value, i) => near(jointValues[8 + i], value));
+  near(jointValues[20], 30);
+  near(jointValues[21], -30);
+  assert.ok(jointValues.slice(24, 27).every((value) => value === 0),
+    "behind-camera query must use direct incident fallback, not the front-facing 2/3/4 grid");
+  const phase = (cosine, g) => (1 - g * g) / (4 * Math.PI * Math.pow(1 + g * g - 2 * g * cosine, 1.5));
+  const sun = scene.physical_environment.sunDirectionWorld;
+  for (const [offset, cosine] of [
+    [12, -sun[2]],
+    [16, sun[1]]
+  ]) {
+    for (let i = 0; i < 3; i++) {
+      const expected =
+        [0.001, 0.002, 0.003][i] * (0.1 + [2, 3, 4][i] * phase(cosine, 0.4)) +
+        [0.002, 0.001, 0.001][i] * (0.1 + [2, 3, 4][i] * phase(cosine, -0.2));
+      near(jointValues[offset + i], expected);
+    }
+  }
   [parameters, trans, scattering, irradiance, shadow, depth, jointOut, jointRead].forEach((v) => v.destroy());
   const version = scene.volumetrics.version;
   volume.density = 0.25;
@@ -243,6 +287,6 @@ ${CLOUD_TRANSPORT_WGSL}
     joint: jointValues,
     complexBytes: frame.bytes,
     simpleBytes: retried.bytes,
-    checks: 21
+    checks: 33
   };
 }
