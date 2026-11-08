@@ -86,6 +86,7 @@ export async function readGlbModelDefinition(
         nodeId: instance.nodeIndex,
         geometryIndex,
         materialSlot,
+        boundsSphere: primitive.boundsSphere,
         localMatrix: instance.localMatrix
       });
     }

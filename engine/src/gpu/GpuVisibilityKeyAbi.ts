@@ -1,357 +1,103 @@
-import type { GpuMeshletRasterWorkCpu } from "./GpuMeshletRasterWorkAbi.js";
+import { VIEW_GEOMETRY_WGSL } from "./ViewGeometryAbi.js";
 
-/**
- * ADR-0008 VisibilityKey V2 physical encoding.
- *
- * The key is frame-local. Its queue partition and generation are external
- * context and must be validated before dereferencing a MeshletWork slot.
- */
-export const GPU_VISIBILITY_KEY_ABI_VERSION = 4;
+/** Final-pixel ABI5: instance32 + resident descriptor24/original primitive8.
+ * Descriptor and instance lifetimes belong to the frozen frame context. */
+export const GPU_VISIBILITY_KEY_ABI_VERSION = 5;
 export const GPU_VISIBILITY_KEY_EMPTY = 0xffffffff;
 export const GPU_VISIBILITY_KEY_INVALID = 0xfffffffe;
-export const GPU_VISIBILITY_KEY_MESHLET_WORK_SLOT_BITS = 24;
-export const GPU_VISIBILITY_KEY_MESHLET_WORK_SLOT_MASK = 0x00ffffff;
+export const GPU_VISIBILITY_KEY_DESCRIPTOR_BITS = 24;
+export const GPU_VISIBILITY_KEY_DESCRIPTOR_MASK = 0x00ffffff;
 export const GPU_VISIBILITY_KEY_LOCAL_PRIMITIVE_BITS = 8;
 export const GPU_VISIBILITY_KEY_LOCAL_PRIMITIVE_SHIFT = 24;
-export const GPU_VISIBILITY_KEY_LOCAL_PRIMITIVE_MASK = 0xff000000;
-/** Cooker/meshlet ABI ceiling is 128 triangles, indexed 0..127. */
 export const GPU_VISIBILITY_KEY_MAX_LOCAL_PRIMITIVE = 127;
-export const GPU_VISIBILITY_KEY_MAX_MESHLET_WORK_SLOT = GPU_VISIBILITY_KEY_MESHLET_WORK_SLOT_MASK;
-export const GPU_VISIBILITY_KEY_MAX_MESHLET_WORK_CAPACITY = GPU_VISIBILITY_KEY_MESHLET_WORK_SLOT_MASK + 1;
-/** V2 currently binds exactly one queue partition. */
-export const GPU_VISIBILITY_KEY_PARTITION = 0;
-export const GPU_VISIBILITY_KEY_PARTITION_COUNT = 1;
-
-export const GPU_VISIBILITY_KEY_SCHEMA = Object.freeze({
-  name: "EEngineVisibilityKeyV2",
-  version: GPU_VISIBILITY_KEY_ABI_VERSION,
-  bitCount: 32,
-  fields: Object.freeze([
-    Object.freeze({
-      name: "meshletWorkSlot" as const,
-      bitOffset: 0,
-      bitCount: GPU_VISIBILITY_KEY_MESHLET_WORK_SLOT_BITS,
-      mask: GPU_VISIBILITY_KEY_MESHLET_WORK_SLOT_MASK,
-      maxValue: GPU_VISIBILITY_KEY_MAX_MESHLET_WORK_SLOT,
-    }),
-    Object.freeze({
-      name: "localPrimitive" as const,
-      bitOffset: GPU_VISIBILITY_KEY_LOCAL_PRIMITIVE_SHIFT,
-      bitCount: GPU_VISIBILITY_KEY_LOCAL_PRIMITIVE_BITS,
-      mask: GPU_VISIBILITY_KEY_LOCAL_PRIMITIVE_MASK,
-      maxValue: GPU_VISIBILITY_KEY_MAX_LOCAL_PRIMITIVE,
-    }),
-  ]),
-  empty: GPU_VISIBILITY_KEY_EMPTY,
-  invalid: GPU_VISIBILITY_KEY_INVALID,
-  maxMeshletWorkCapacity: GPU_VISIBILITY_KEY_MAX_MESHLET_WORK_CAPACITY,
-  partition: GPU_VISIBILITY_KEY_PARTITION,
-  partitionCount: GPU_VISIBILITY_KEY_PARTITION_COUNT,
-  generation: "external-queue-header" as const,
-});
-
-export const GPU_VISIBILITY_KEY_WGSL = /* wgsl */ `
-const EENGINE_VISIBILITY_KEY_EMPTY: u32 = ${GPU_VISIBILITY_KEY_EMPTY}u;
-const EENGINE_VISIBILITY_KEY_INVALID: u32 = ${GPU_VISIBILITY_KEY_INVALID}u;
-const EENGINE_VISIBILITY_KEY_MESHLET_WORK_SLOT_MASK: u32 = ${GPU_VISIBILITY_KEY_MESHLET_WORK_SLOT_MASK}u;
-const EENGINE_VISIBILITY_KEY_LOCAL_PRIMITIVE_SHIFT: u32 = ${GPU_VISIBILITY_KEY_LOCAL_PRIMITIVE_SHIFT}u;
-const EENGINE_VISIBILITY_KEY_MAX_LOCAL_PRIMITIVE: u32 = ${GPU_VISIBILITY_KEY_MAX_LOCAL_PRIMITIVE}u;
-const EENGINE_VISIBILITY_KEY_PARTITION: u32 = ${GPU_VISIBILITY_KEY_PARTITION}u;
-
-struct EEngineVisibilityKeyEncodeResult {
-  key: u32,
-  valid: u32,
-};
-
-struct EEngineVisibilityKeyDecodeResult {
-  meshlet_work_slot: u32,
-  local_primitive: u32,
-  valid: u32,
-  empty: u32,
-};
-
-struct EEngineVisibilityKeyResolveResult {
-  meshlet_work_slot: u32,
-  local_primitive: u32,
-  valid: u32,
-  empty: u32,
-};
-
-fn eengine_visibility_key_try_encode(
-  meshlet_work_slot: u32,
-  local_primitive: u32
-) -> EEngineVisibilityKeyEncodeResult {
-  if meshlet_work_slot > EENGINE_VISIBILITY_KEY_MESHLET_WORK_SLOT_MASK ||
-      local_primitive > EENGINE_VISIBILITY_KEY_MAX_LOCAL_PRIMITIVE {
-    return EEngineVisibilityKeyEncodeResult(EENGINE_VISIBILITY_KEY_INVALID, 0u);
-  }
-  return EEngineVisibilityKeyEncodeResult(
-    meshlet_work_slot |
-      (local_primitive << EENGINE_VISIBILITY_KEY_LOCAL_PRIMITIVE_SHIFT),
-    1u
-  );
-}
-
-fn eengine_visibility_key_decode(key: u32) -> EEngineVisibilityKeyDecodeResult {
-  if key == EENGINE_VISIBILITY_KEY_EMPTY {
-    return EEngineVisibilityKeyDecodeResult(0u, 0u, 0u, 1u);
-  }
-  let local_primitive = key >> EENGINE_VISIBILITY_KEY_LOCAL_PRIMITIVE_SHIFT;
-  if key == EENGINE_VISIBILITY_KEY_INVALID ||
-      local_primitive > EENGINE_VISIBILITY_KEY_MAX_LOCAL_PRIMITIVE {
-    return EEngineVisibilityKeyDecodeResult(0u, 0u, 0u, 0u);
-  }
-  return EEngineVisibilityKeyDecodeResult(
-    key & EENGINE_VISIBILITY_KEY_MESHLET_WORK_SLOT_MASK,
-    local_primitive,
-    1u,
-    0u
-  );
-}
-
-fn eengine_visibility_key_is_valid(key: u32) -> bool {
-  return key != EENGINE_VISIBILITY_KEY_EMPTY &&
-    key != EENGINE_VISIBILITY_KEY_INVALID &&
-    (key >> EENGINE_VISIBILITY_KEY_LOCAL_PRIMITIVE_SHIFT) <=
-      EENGINE_VISIBILITY_KEY_MAX_LOCAL_PRIMITIVE;
-}
-
-fn eengine_visibility_key_is_empty(key: u32) -> bool {
-  return key == EENGINE_VISIBILITY_KEY_EMPTY;
-}
-
-fn eengine_visibility_key_meshlet_work_slot(key: u32) -> u32 {
-  return key & EENGINE_VISIBILITY_KEY_MESHLET_WORK_SLOT_MASK;
-}
-
-fn eengine_visibility_key_local_primitive(key: u32) -> u32 {
-  return key >> EENGINE_VISIBILITY_KEY_LOCAL_PRIMITIVE_SHIFT;
-}
-
-fn eengine_visibility_key_resolve(key: u32, queue_generation: u32,
-  written_count: u32) -> EEngineVisibilityKeyResolveResult {
-  let decoded = eengine_visibility_key_decode(key);
-  if decoded.empty != 0u { return EEngineVisibilityKeyResolveResult(0u, 0u, 0u, 1u); }
-  if decoded.valid == 0u || queue_generation == 0u ||
-      decoded.meshlet_work_slot >= written_count {
-    return EEngineVisibilityKeyResolveResult(decoded.meshlet_work_slot,
-      decoded.local_primitive, 0u, 0u);
-  }
-  return EEngineVisibilityKeyResolveResult(decoded.meshlet_work_slot,
-    decoded.local_primitive, 1u, 0u);
-}
-
-fn eengine_visibility_key_context_is_valid(
-  visibility_generation: u32,
-  queue_generation: u32,
-  queue_partition: u32
-) -> bool {
-  return visibility_generation != 0u &&
-    visibility_generation == queue_generation &&
-    queue_partition == EENGINE_VISIBILITY_KEY_PARTITION;
-}
-`;
-
-export type VisibilityKeyDecodeResult =
-  | Readonly<{ kind: "empty" }>
-  | Readonly<{ kind: "invalid"; key: number }>
-  | Readonly<{ kind: "valid"; meshletWorkSlot: number; localPrimitive: number }>;
-
-export interface VisibilityKeyQueueContext {
-  readonly partition: number;
-  readonly generation: number;
-}
-
-export type VisibilityKeyLookupResult =
-  | Extract<VisibilityKeyDecodeResult, { kind: "empty" }>
-  | Readonly<{
-      kind: "invalid";
-      key: number;
-      meshletWorkSlot?: number;
-      localPrimitive?: number;
-      reason:
-        | "reserved-key"
-        | "unsupported-partition"
-        | "generation-mismatch"
-        | "meshlet-work-out-of-range"
-        | "invalid-meshlet-work";
-    }>
-  | Readonly<{
-      kind: "valid";
-      key: number;
-      meshletWorkSlot: number;
-      localPrimitive: number;
-      meshletWork: GpuMeshletRasterWorkCpu;
-      context: VisibilityKeyQueueContext;
-    }>;
-
+export const GPU_VISIBILITY_KEY_MAX_DESCRIPTOR_SLOT = 0x00fffffe;
+export type VisibilityKey = readonly [number, number];
 export interface GpuVisibilityBufferLimits {
   readonly maxBufferSize: number;
   readonly maxStorageBufferBindingSize: number;
 }
-
-export function tryEncodeVisibilityKey(
-  meshletWorkSlot: number,
-  localPrimitive: number,
-): Readonly<{ key: number; valid: boolean }> {
-  const valid =
-    Number.isInteger(meshletWorkSlot) &&
-    meshletWorkSlot >= 0 &&
-    meshletWorkSlot <= GPU_VISIBILITY_KEY_MAX_MESHLET_WORK_SLOT &&
-    Number.isInteger(localPrimitive) &&
-    localPrimitive >= 0 &&
-    localPrimitive <= GPU_VISIBILITY_KEY_MAX_LOCAL_PRIMITIVE;
-  return Object.freeze({
-    key: valid
-      ? (meshletWorkSlot | (localPrimitive << GPU_VISIBILITY_KEY_LOCAL_PRIMITIVE_SHIFT)) >>> 0
-      : GPU_VISIBILITY_KEY_INVALID,
-    valid,
-  });
-}
-
-/** Strict convenience encoder for CPU fixtures and reference paths. */
-export function encodeVisibilityKey(meshletWorkSlot: number, localPrimitive: number): number {
-  assertIntegerInRange(
-    meshletWorkSlot,
-    0,
-    GPU_VISIBILITY_KEY_MAX_MESHLET_WORK_SLOT,
-    "VisibilityKey meshletWorkSlot",
-  );
-  assertIntegerInRange(
-    localPrimitive,
-    0,
-    GPU_VISIBILITY_KEY_MAX_LOCAL_PRIMITIVE,
-    "VisibilityKey localPrimitive",
-  );
-  return tryEncodeVisibilityKey(meshletWorkSlot, localPrimitive).key;
-}
-
-export function decodeVisibilityKey(key: number): VisibilityKeyDecodeResult {
-  assertU32(key, "VisibilityKey");
-  if (key === GPU_VISIBILITY_KEY_EMPTY) return Object.freeze({ kind: "empty" });
-  const localPrimitive = key >>> GPU_VISIBILITY_KEY_LOCAL_PRIMITIVE_SHIFT;
-  if (key === GPU_VISIBILITY_KEY_INVALID || localPrimitive > GPU_VISIBILITY_KEY_MAX_LOCAL_PRIMITIVE) {
-    return Object.freeze({ kind: "invalid", key });
-  }
-  return Object.freeze({
-    kind: "valid",
-    meshletWorkSlot: key & GPU_VISIBILITY_KEY_MESHLET_WORK_SLOT_MASK,
-    localPrimitive,
-  });
-}
-
-export function isVisibilityKeyEmpty(key: number): boolean {
-  assertU32(key, "VisibilityKey");
-  return key === GPU_VISIBILITY_KEY_EMPTY;
-}
-
-export function isVisibilityKeyValid(key: number): boolean {
-  return decodeVisibilityKey(key).kind === "valid";
-}
-
-export function isVisibilityKeyContextValid(
-  visibilityGeneration: number,
-  queueGeneration: number,
-  partition: number,
-): boolean {
-  assertU32(visibilityGeneration, "VisibilityKey generation");
-  assertU32(queueGeneration, "MeshletWork generation");
-  assertU32(partition, "VisibilityKey partition");
-  return (
-    visibilityGeneration !== 0 &&
-    visibilityGeneration === queueGeneration &&
-    partition === GPU_VISIBILITY_KEY_PARTITION
-  );
-}
-
-/** CPU oracle for VisibilityKey V2 plus its external queue lifetime context. */
-export function resolveVisibilityKeyReference(
-  key: number,
-  meshletWorkRecords: readonly GpuMeshletRasterWorkCpu[],
-  keyContext: VisibilityKeyQueueContext,
-  queueContext: VisibilityKeyQueueContext,
-): VisibilityKeyLookupResult {
-  const decoded = decodeVisibilityKey(key);
-  if (decoded.kind === "empty") return decoded;
-  if (decoded.kind === "invalid") {
-    return Object.freeze({ kind: "invalid", key, reason: "reserved-key" as const });
-  }
-  const identity = {
-    meshletWorkSlot: decoded.meshletWorkSlot,
-    localPrimitive: decoded.localPrimitive,
-  };
+export const GPU_VISIBILITY_KEY_SCHEMA = Object.freeze({
+  name: "EEngineVisibilityKeyV5",
+  version: 5,
+  bitCount: 64,
+  fields: Object.freeze([
+    Object.freeze({ name: "instanceSlot", word: 0, bitOffset: 0, bitCount: 32 }),
+    Object.freeze({ name: "descriptorSlot", word: 1, bitOffset: 0, bitCount: 24 }),
+    Object.freeze({ name: "localPrimitive", word: 1, bitOffset: 24, bitCount: 8 })
+  ]),
+  generation: "frozen-frame-context"
+});
+export function encodeVisibilityKey(
+  instanceSlot: number,
+  descriptorSlot: number,
+  primitive: number
+): VisibilityKey {
   if (
-    keyContext.partition !== GPU_VISIBILITY_KEY_PARTITION ||
-    queueContext.partition !== keyContext.partition
+    !Number.isInteger(instanceSlot) ||
+    instanceSlot < 0 ||
+    instanceSlot >= 0xffffffff ||
+    !Number.isInteger(descriptorSlot) ||
+    descriptorSlot < 1 ||
+    descriptorSlot > GPU_VISIBILITY_KEY_MAX_DESCRIPTOR_SLOT ||
+    !Number.isInteger(primitive) ||
+    primitive < 0 ||
+    primitive > GPU_VISIBILITY_KEY_MAX_LOCAL_PRIMITIVE
   ) {
-    return Object.freeze({
-      kind: "invalid",
-      key,
-      ...identity,
-      reason: "unsupported-partition" as const,
-    });
+    throw new RangeError("VisibilityKey identity exceeds ABI5");
   }
-  if (keyContext.generation === 0 || queueContext.generation !== keyContext.generation) {
-    return Object.freeze({
-      kind: "invalid",
-      key,
-      ...identity,
-      reason: "generation-mismatch" as const,
-    });
+  return Object.freeze([instanceSlot, (descriptorSlot | (primitive << 24)) >>> 0]);
+}
+export type VisibilityKeyDecodeResult =
+  | Readonly<{ kind: "empty" }>
+  | Readonly<{ kind: "invalid" }>
+  | Readonly<{ kind: "valid"; instanceSlot: number; descriptorSlot: number; localPrimitive: number }>;
+export function decodeVisibilityKey(key: VisibilityKey): VisibilityKeyDecodeResult {
+  if (key[0] === 0xffffffff && key[1] === 0xffffffff) return Object.freeze({ kind: "empty" });
+  const descriptorSlot = key[1] & GPU_VISIBILITY_KEY_DESCRIPTOR_MASK,
+    localPrimitive = key[1] >>> 24;
+  if (
+    !key.every((value) => Number.isInteger(value) && value >= 0 && value <= 0xffffffff) ||
+    key[0] === 0xffffffff ||
+    descriptorSlot === 0 ||
+    descriptorSlot === 0xffffff ||
+    localPrimitive > 127
+  ) {
+    return Object.freeze({ kind: "invalid" });
   }
-  const meshletWork = meshletWorkRecords[decoded.meshletWorkSlot];
-  if (meshletWork === undefined) {
-    return Object.freeze({
-      kind: "invalid",
-      key,
-      ...identity,
-      reason: "meshlet-work-out-of-range" as const,
-    });
-  }
-  if (!isMeshletWorkValid(meshletWork)) {
-    return Object.freeze({
-      kind: "invalid",
-      key,
-      ...identity,
-      reason: "invalid-meshlet-work" as const,
-    });
-  }
-  return Object.freeze({
-    kind: "valid",
-    key,
-    ...identity,
-    meshletWork,
-    context: Object.freeze({ ...queueContext }),
-  });
+  return Object.freeze({ kind: "valid", instanceSlot: key[0], descriptorSlot, localPrimitive });
 }
+export const isVisibilityKeyEmpty = (key: VisibilityKey) => decodeVisibilityKey(key).kind === "empty";
+export const isVisibilityKeyValid = (key: VisibilityKey) => decodeVisibilityKey(key).kind === "valid";
 
-function isMeshletWorkValid(work: GpuMeshletRasterWorkCpu): boolean {
-  return (
-    isU32(work.instanceSlot) &&
-    isU32(work.geometrySlot) &&
-    isU32(work.meshletSlot) &&
-    isU32(work.materialSlotOrRange) &&
-    isU32(work.packedRasterFlags) &&
-    isU32(work.packedProfileLod) &&
-    work.packedProfileLod >>> 24 === GPU_VISIBILITY_KEY_PARTITION
-  );
+export const GPU_VISIBILITY_KEY_WGSL = /* wgsl */ `
+${VIEW_GEOMETRY_WGSL}
+const EENGINE_VISIBILITY_KEY_EMPTY: vec2u = vec2u(0xffffffffu);
+const EENGINE_VISIBILITY_KEY_INVALID: vec2u = vec2u(0xfffffffeu);
+const EENGINE_VISIBILITY_KEY_MAX_LOCAL_PRIMITIVE: u32 = 127u;
+struct EEngineVisibilityKeyResolveResult {
+  instance_slot: u32,
+  descriptor_slot: u32,
+  local_primitive: u32,
+  valid: u32,
+  empty: u32,
 }
-
-function isU32(value: number): boolean {
-  return Number.isInteger(value) && value >= 0 && value <= 0xffffffff;
+fn eengine_visibility_key_decode(key: vec2u) -> EEngineVisibilityKeyResolveResult {
+  let decoded = view_geometry_key_decode(key);
+  return EEngineVisibilityKeyResolveResult(decoded.instance_slot, decoded.descriptor_slot,
+    decoded.primitive, select(0u, 1u, decoded.valid), select(0u, 1u, decoded.empty));
 }
-
-function assertU32(value: number, label: string): void {
-  if (!isU32(value)) throw new RangeError(`${label} must be a u32`);
-}
-
-function assertIntegerInRange(value: number, minimum: number, maximum: number, label: string): void {
-  if (!Number.isInteger(value) || value < minimum || value > maximum) {
-    throw new RangeError(`${label} must be an integer in [${minimum}, ${maximum}]`);
-  }
-}
-
-/** The opaque winner and depth share the same raster sample domain. */
-export function gpuVisibilityKeyRenderPassAttachments(visibilityKey: GPUTextureView): readonly GPURenderPassColorAttachment[] {
-  return [{ view: visibilityKey, clearValue: { r: GPU_VISIBILITY_KEY_EMPTY, g: 0, b: 0, a: 0 }, loadOp: "clear", storeOp: "store" }];
+fn eengine_visibility_key_is_valid(key: vec2u) -> bool { return view_geometry_key_decode(key).valid; }
+fn eengine_visibility_key_is_empty(key: vec2u) -> bool { return view_geometry_key_decode(key).empty; }
+`;
+export function gpuVisibilityKeyRenderPassAttachments(
+  visibilityKey: GPUTextureView
+): readonly GPURenderPassColorAttachment[] {
+  return [
+    {
+      view: visibilityKey,
+      clearValue: { r: 0xffffffff, g: 0xffffffff, b: 0, a: 0 },
+      loadOp: "clear",
+      storeOp: "store"
+    }
+  ];
 }

@@ -30,6 +30,7 @@ export interface WebGeometryPageArtifactV1 extends WebGeometryPageSpillKeyV1 {
   readonly bytes: ArrayBuffer;
   readonly queryBytes: ArrayBuffer;
 }
+export type WebGeometryRenderPageArtifactV1 = Omit<WebGeometryPageArtifactV1, "queryBytes" | "queryChecksum">;
 
 export interface WebGeometryPageSpillEvidenceV1 {
   readonly backend: "memory" | "opfs";
@@ -54,6 +55,7 @@ export interface WebGeometryPageSpillStoreV1 {
   readonly limitBytes: number;
   put(input: WebGeometryPageArtifactInputV1): Promise<WebGeometryPageArtifactV1>;
   read(key: WebGeometryPageSpillKeyV1): Promise<WebGeometryPageArtifactV1 | null>;
+  readRender(key: WebGeometryPageSpillKeyV1): Promise<WebGeometryRenderPageArtifactV1 | null>;
   release(key: WebGeometryPageSpillKeyV1): Promise<void>;
   dispose(): Promise<void>;
   evidence(): WebGeometryPageSpillEvidenceV1;
@@ -127,6 +129,12 @@ export class MemoryWebGeometryPageSpillStoreV1 implements WebGeometryPageSpillSt
       this.#failures++;
       throw error;
     }
+  }
+  async readRender(key: WebGeometryPageSpillKeyV1): Promise<WebGeometryRenderPageArtifactV1 | null> {
+    assertKey(key);
+    this.#reads++;
+    const entry = this.#entries.get(pageKey(key));
+    return entry ? cloneRenderArtifact(entry.artifact) : null;
   }
 
   async release(key: WebGeometryPageSpillKeyV1): Promise<void> {
@@ -243,6 +251,47 @@ export class OpfsWebGeometryPageSpillStoreV1 implements WebGeometryPageSpillStor
       if (artifact !== null && !sameKey(artifact, key))
         throw new Error("OPFS page artifact key does not match the requested Product revision");
       return artifact;
+    } catch (error) {
+      this.#failures++;
+      throw error;
+    }
+  }
+  async readRender(key: WebGeometryPageSpillKeyV1): Promise<WebGeometryRenderPageArtifactV1 | null> {
+    try {
+      assertKey(key);
+      this.#reads++;
+      let handle: FileSystemFileHandle;
+      try {
+        handle = await this.#directory.getFileHandle(this.fileName(key));
+      } catch (error) {
+        if (error instanceof DOMException && error.name === "NotFoundError") return null;
+        throw error;
+      }
+      const file = await handle.getFile();
+      const header = await file.slice(0, ARTIFACT_HEADER_BYTES).arrayBuffer();
+      const view = validateArtifactHeader(header, file.size);
+      const bytes = await file
+        .slice(ARTIFACT_HEADER_BYTES, ARTIFACT_HEADER_BYTES + view.getUint32(32, true))
+        .arrayBuffer();
+      const checksum = new Uint8Array(await crypto.subtle.digest("SHA-256", bytes));
+      if (
+        !sameBytes(checksum, new Uint8Array(header, 100, 32)) ||
+        !sameBytes(checksum.subarray(0, 16), new Uint8Array(header, 84, 16))
+      )
+        throw new Error("OPFS page artifact payload checksum is invalid");
+      const artifact: WebGeometryRenderPageArtifactV1 = {
+        productId: new Uint8Array(header.slice(36, 68)),
+        revision: view.getUint32(20, true),
+        pageId: view.getUint32(24, true),
+        ...(view.getUint32(28, true) === INVALID_U32 ? {} : { sessionGeneration: view.getUint32(28, true) }),
+        decodedHash128: new Uint8Array(header.slice(68, 84)),
+        decodedPageHash128: checksum.slice(0, 16),
+        payloadChecksum: checksum,
+        bytes
+      };
+      if (!sameKey(artifact, key))
+        throw new Error("OPFS page artifact key does not match the requested Product revision");
+      return Object.freeze(artifact);
     } catch (error) {
       this.#failures++;
       throw error;
@@ -420,9 +469,8 @@ function encodeArtifact(artifact: WebGeometryPageArtifactV1): ArrayBuffer {
   return output.buffer;
 }
 
-async function decodeArtifact(bytes: ArrayBuffer): Promise<WebGeometryPageArtifactV1> {
-  if (bytes.byteLength < ARTIFACT_HEADER_BYTES || bytes.byteLength < new DataView(bytes).getUint32(16, true))
-    throw new Error("OPFS page artifact is truncated");
+function validateArtifactHeader(bytes: ArrayBuffer, totalBytes: number): DataView {
+  if (bytes.byteLength < ARTIFACT_HEADER_BYTES) throw new Error("OPFS page artifact is truncated");
   const view = new DataView(bytes),
     header = view.getUint32(12, true),
     total = view.getUint32(16, true),
@@ -431,7 +479,7 @@ async function decodeArtifact(bytes: ArrayBuffer): Promise<WebGeometryPageArtifa
     !sameBytes(new Uint8Array(bytes, 0, 8), ARTIFACT_MAGIC) ||
     view.getUint32(8, true) !== WEB_GEOMETRY_PAGE_ARTIFACT_VERSION_V1 ||
     header !== ARTIFACT_HEADER_BYTES ||
-    total !== bytes.byteLength ||
+    total !== totalBytes ||
     payloadBytes < 1 ||
     payloadBytes > WEB_GEOMETRY_PAGE_BYTES ||
     view.getUint32(132, true) < 64 ||
@@ -440,6 +488,12 @@ async function decodeArtifact(bytes: ArrayBuffer): Promise<WebGeometryPageArtifa
     !new Uint8Array(bytes, 168, ARTIFACT_HEADER_BYTES - 168).every((value) => value === 0)
   )
     throw new Error("OPFS page artifact header is invalid");
+  return view;
+}
+async function decodeArtifact(bytes: ArrayBuffer): Promise<WebGeometryPageArtifactV1> {
+  const view = validateArtifactHeader(bytes, bytes.byteLength);
+  const header = ARTIFACT_HEADER_BYTES,
+    payloadBytes = view.getUint32(32, true);
   const productId = new Uint8Array(bytes.slice(36, 68)),
     decodedHash128 = new Uint8Array(bytes.slice(68, 84)),
     decodedPageHash128 = new Uint8Array(bytes.slice(84, 100)),
@@ -482,6 +536,18 @@ function cloneArtifact(artifact: WebGeometryPageArtifactV1): WebGeometryPageArti
     queryChecksum: artifact.queryChecksum.slice(),
     bytes: artifact.bytes.slice(0),
     queryBytes: artifact.queryBytes.slice(0)
+  });
+}
+function cloneRenderArtifact(artifact: WebGeometryRenderPageArtifactV1): WebGeometryRenderPageArtifactV1 {
+  return Object.freeze({
+    productId: artifact.productId.slice(),
+    revision: artifact.revision,
+    pageId: artifact.pageId,
+    ...(artifact.sessionGeneration === undefined ? {} : { sessionGeneration: artifact.sessionGeneration }),
+    decodedHash128: artifact.decodedHash128.slice(),
+    decodedPageHash128: artifact.decodedPageHash128.slice(),
+    payloadChecksum: artifact.payloadChecksum.slice(),
+    bytes: artifact.bytes.slice(0)
   });
 }
 function encodedArtifactBytes(payloadBytes: number): number {

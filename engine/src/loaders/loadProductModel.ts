@@ -46,6 +46,12 @@ export async function loadProductModel(
         nodeId: 0,
         geometryIndex: source.geometryIndices[i]!,
         materialSlot: source.materialIndices[i]!,
+        boundsSphere: Array.from(source.boundsSpheres.subarray(i * 4, i * 4 + 4)) as [
+          number,
+          number,
+          number,
+          number
+        ],
         flags: ((source.flags?.[i] ?? 6) & 6) | 1,
         localMatrix: source.currentTransforms.subarray(i * 16, i * 16 + 16)
       })),

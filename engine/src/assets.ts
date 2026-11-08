@@ -71,17 +71,6 @@ export type {
   WebCookRuntimeProfileCapability
 } from "./assets/web-cook/WebCookWorkerFactory.js";
 export { resolveWebCookRuntimeProfile } from "./assets/web-cook/WebCookWorkerFactory.js";
-export {
-  DEFAULT_GEOMETRY_WORK_BUDGET,
-  GeometryAdaptiveSseController,
-  normalizeGeometryWorkBudget
-} from "./render/GeometryWorkBudget.js";
-export type {
-  GeometryAdaptiveSseOptions,
-  GeometryBudgetMode,
-  GeometryWorkBudget,
-  GeometryWorkSample
-} from "./render/GeometryWorkBudget.js";
 export { compileAppearanceGraph } from "./material/AppearanceGraphCompiler.js";
 export type { CompiledAppearanceGraph } from "./material/AppearanceGraphCompiler.js";
 export { cookAppearanceMipProduct } from "./material/AppearanceMipCooker.js";
@@ -112,7 +101,11 @@ export type {
 export { load_usd } from "./loaders/load_usd.js";
 export { loadProductModel } from "./loaders/loadProductModel.js";
 export { loadAssetRelease, AssetReleaseScene } from "./loaders/loadAssetRelease.js";
-export type { AssetReleaseCellEntry, AssetReleaseSceneOptions } from "./loaders/loadAssetRelease.js";
+export type {
+  AssetReleaseCellEntry,
+  AssetReleaseSceneOptions,
+  AssetReleaseAttachment
+} from "./loaders/loadAssetRelease.js";
 export { AssetRelease } from "./assets/AssetRelease.js";
 export type { AssetAccessEvent, AssetAccessObserver } from "./assets/AssetRelease.js";
 export type { LoadProductModelOptions } from "./loaders/loadProductModel.js";

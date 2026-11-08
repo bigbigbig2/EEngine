@@ -47,7 +47,6 @@ export interface NativeSurfaceShaderProfile {
   readonly virtualTextures?: boolean;
   readonly reflections?: SssrProfile;
   readonly compact: boolean;
-  readonly productGeometry: boolean;
   readonly unlit: boolean;
   readonly reactive: boolean;
   readonly physicalSun?: boolean;
@@ -137,12 +136,12 @@ export function nativeSurfaceDescriptor(
     source: nativeSurfaceWgsl(program, profile),
     entryPoint: "main",
     workgroupSize: 64,
-    // Shared tile: u32 + aligned 24B work, 32B entry, 176B instance,
+    // Shared tile: u32 + aligned 40B work, 32B entry, 176B instance,
     // 368B GeometryCompletion; dense adds 64 keys and one atomic word.
     // Each independent workgroup variable rounds to at least 16 bytes.
     workgroupStorageBytes:
       32 +
-      32 +
+      48 +
       32 +
       176 +
       368 +
@@ -168,7 +167,6 @@ export function nativeSurfaceBindingGroups(
     uniform(0),
     read(1),
     read(2),
-    read(3),
     read(4),
     texture(5, "uint"),
     {
@@ -190,10 +188,8 @@ export function nativeSurfaceBindingGroups(
       { binding: 9, visibility: COMPUTE, storageTexture: { format: "rgba32uint", access: "write-only" } }
     );
   }
-  if (profile.productGeometry) {
-    for (let binding = 10; binding < 15; binding++) {
-      geometry.push(read(binding));
-    }
+  for (let binding = 11; binding < 15; binding++) {
+    geometry.push(read(binding));
   }
   if (isSssrProfile(profile.reflections)) {
     geometry.push({ binding: 15, visibility: COMPUTE, buffer: { type: "storage" } });
@@ -359,9 +355,8 @@ export function nativeSurfaceWgsl(
     profile.reactive && !profile.finalPixel
       ? `native_response_write(vec2i(pixel), (raster_flags & 1u) != 0u);`
       : "";
-  const productBindings = profile.productGeometry
-    ? `@group(0) @binding(10) var<storage, read> product_heap: array<u32>;\n${Array.from({ length: 4 }, (_, index) => `@group(0) @binding(${11 + index}) var<storage, read> product_bank_${index}: array<u32>;`).join("\n")}`
-    : "";
+  const productBindings = Array.from({ length: 4 }, (_, index) =>
+    `@group(0) @binding(${11 + index}) var<storage, read> product_bank_${index}: array<u32>;`).join("\n");
   const localLighting =
     profile.localLights === false
       ? { declarations: "", source: nativeLightingCoreWgsl() }
@@ -618,15 +613,15 @@ ${materialLighting}
   if lane == 0u {
     wg_tile_broadcast = 0u;
     if valid_group && (raw_tile & 0x80000000u) != 0u && (low_mask | high_mask) != 0u &&
-        meshlet_work.header.generation == settings.dimensions.w {
+        geometry_frame.control.generation == settings.dimensions.w {
       let rep_lane = select(32u + firstTrailingBit(high_mask), firstTrailingBit(low_mask), low_mask != 0u);
       let rep_pixel = vec2u((tile % tiles_x) * 8u + rep_lane % 8u, (tile / tiles_x) * 8u + rep_lane / 8u);
       if all(rep_pixel < settings.dimensions.xy) {
-        let rep_key = textureLoad(visibility, vec2i(rep_pixel), 0).r;
-        let rep_decoded = eengine_visibility_key_resolve(rep_key, meshlet_work.header.generation, meshlet_work.header.written_count);
+        let rep_key = textureLoad(visibility, vec2i(rep_pixel), 0).xy;
+        let rep_decoded = eengine_visibility_key_decode(rep_key);
         if rep_decoded.valid != 0u &&
-            rep_decoded.meshlet_work_slot < min(meshlet_work.header.capacity, arrayLength(&meshlet_work.elements)) {
-          let rep_work = meshlet_work.elements[rep_decoded.meshlet_work_slot];
+            geometry_key_in_range(rep_decoded) {
+          let rep_work = geometry_resolve_work(rep_decoded, frame_instances[rep_decoded.instance_slot]);
           if rep_work.instance_slot < arrayLength(&frame_instances) &&
               frame_instances[rep_work.instance_slot].generation == settings.dimensions.w &&
               rep_work.material_slot_or_range < native_material_count() {
@@ -646,7 +641,7 @@ ${materialLighting}
   let lane_active = valid_group && ((mask & (1u << (lane % 32u))) != 0u) && all(pixel < settings.dimensions.xy);
   var lane_key = EENGINE_VISIBILITY_KEY_EMPTY;
   if (!tile_broadcast && lane_active) {
-    lane_key = textureLoad(visibility, vec2i(pixel), 0).r;
+    lane_key = textureLoad(visibility, vec2i(pixel), 0).xy;
   }
 ${sharedCachePopulate}
 
@@ -654,7 +649,7 @@ ${sharedCachePopulate}
     : /* wgsl */ `
   let pixel = id.xy + vec2u(route.y & 65535u, route.y >> 16u);
   let in_bounds = all(pixel < settings.dimensions.xy);
-  let dense_key = select(EENGINE_VISIBILITY_KEY_EMPTY, textureLoad(visibility, vec2i(pixel), 0).r, in_bounds);
+  let dense_key = select(EENGINE_VISIBILITY_KEY_EMPTY, textureLoad(visibility, vec2i(pixel), 0).xy, in_bounds);
   wg_dense_keys[lane] = dense_key;
 
   if lane == 0u {
@@ -662,15 +657,15 @@ ${sharedCachePopulate}
     atomicStore(&wg_dense_mixed, 0u);
   }
   workgroupBarrier();
-  if !in_bounds || dense_key == EENGINE_VISIBILITY_KEY_EMPTY || dense_key != wg_dense_keys[0] {
+  if !in_bounds || all(dense_key == EENGINE_VISIBILITY_KEY_EMPTY) || any(dense_key != wg_dense_keys[0]) {
     atomicOr(&wg_dense_mixed, 1u);
   }
   workgroupBarrier();
-  if lane == 0u && atomicLoad(&wg_dense_mixed) == 0u && meshlet_work.header.generation == settings.dimensions.w {
-    let rep_decoded = eengine_visibility_key_resolve(dense_key, meshlet_work.header.generation, meshlet_work.header.written_count);
+  if lane == 0u && atomicLoad(&wg_dense_mixed) == 0u && geometry_frame.control.generation == settings.dimensions.w {
+    let rep_decoded = eengine_visibility_key_decode(dense_key);
     if rep_decoded.valid != 0u &&
-        rep_decoded.meshlet_work_slot < min(meshlet_work.header.capacity, arrayLength(&meshlet_work.elements)) {
-      let rep_work = meshlet_work.elements[rep_decoded.meshlet_work_slot];
+        geometry_key_in_range(rep_decoded) {
+      let rep_work = geometry_resolve_work(rep_decoded, frame_instances[rep_decoded.instance_slot]);
       if rep_work.instance_slot < arrayLength(&frame_instances) &&
           frame_instances[rep_work.instance_slot].generation == settings.dimensions.w &&
           rep_work.material_slot_or_range < native_material_count() {
@@ -751,7 +746,7 @@ ${material}
     : "";
   return /* wgsl */ `
 // Native cost slice: ${costSlice}
-${surfaceGeometryCompletionWgsl(profile.productGeometry, true, false, false, profile.productGeometry, needs)}
+${surfaceGeometryCompletionWgsl(needs)}
 ${NATIVE_RESOLVED_POSITION_WGSL.replace("resolved: GeometryResolved", "resolved: GeometryCompletion")}
 ${lighting}
 ${NATIVE_DIFFUSE_AO_WGSL}
@@ -768,9 +763,8 @@ struct NativeSurfaceSettings {
   ${profile.finalPixel ? "temporal: NativeTemporalSeedView," : ""}
 }
 @group(0) @binding(0) var<uniform> settings: NativeSurfaceSettings;
-@group(0) @binding(1) var<storage, read> meshlet_work: EEngineMeshletWorkQueueRead;
+@group(0) @binding(1) var<storage, read> geometry_frame: ViewClusterQueueRead;
 @group(0) @binding(2) var<storage, read> source_heap: array<u32>;
-@group(0) @binding(3) var<storage, read> vertex_payload: array<u32>;
 @group(0) @binding(4) var<storage, read> frame_instances: array<EEngineFrameInstanceRecord>;
 @group(0) @binding(5) var visibility: texture_2d<u32>;
 @group(0) @binding(7) var hdr: texture_storage_2d<rgba16float, write>;
@@ -805,39 +799,39 @@ ${
     : ""
 }
 var<workgroup> wg_tile_broadcast: u32;
-var<workgroup> wg_representative_key: u32;
-var<workgroup> wg_cache_work: array<EEngineMeshletRasterWork, 1>;
+var<workgroup> wg_representative_key: vec2u;
+var<workgroup> wg_cache_work: array<EEngineResolvedGeometryWork, 1>;
 var<workgroup> wg_cache_entry: array<NativeMaterialDirectoryEntry, 1>;
 var<workgroup> wg_cache_instance_source: array<EEngineInstanceRecord, 1>;
 var<workgroup> wg_cache_corners: array<GeometryCompletion, 1>;
 ${
   profile.compact
     ? ""
-    : `var<workgroup> wg_dense_keys: array<u32, 64>;
+    : `var<workgroup> wg_dense_keys: array<vec2u, 64>;
 var<workgroup> wg_dense_mixed: atomic<u32>;`
 }
 
 struct NativeWinner {
-  work: EEngineMeshletRasterWork,
+  work: EEngineResolvedGeometryWork,
   entry: NativeMaterialDirectoryEntry,
   instance_source: EEngineInstanceRecord,
   corners: GeometryCompletion,
   valid: bool,
 }
-fn native_recover_winner(key: u32) -> NativeWinner {
+fn native_recover_winner(key: vec2u) -> NativeWinner {
   var result: NativeWinner;
-  if (key == EENGINE_VISIBILITY_KEY_EMPTY) { return result; }
-  if (meshlet_work.header.generation != settings.dimensions.w) {
+  if (all(key == EENGINE_VISIBILITY_KEY_EMPTY)) { return result; }
+  if (geometry_frame.control.generation != settings.dimensions.w || geometry_frame.control.status != 0u) {
     return result;
   }
-  let decoded = eengine_visibility_key_resolve(key, meshlet_work.header.generation, meshlet_work.header.written_count);
+  let decoded = eengine_visibility_key_decode(key);
   if (decoded.valid == 0u) {
     return result;
   }
-  if (decoded.meshlet_work_slot >= min(meshlet_work.header.capacity, arrayLength(&meshlet_work.elements))) {
+  if (!geometry_key_in_range(decoded)) {
     return result;
   }
-  let work = meshlet_work.elements[decoded.meshlet_work_slot];
+  let work = geometry_resolve_work(decoded, frame_instances[decoded.instance_slot]);
   if (work.instance_slot >= arrayLength(&frame_instances)) {
     return result;
   }
@@ -888,7 +882,7 @@ ${pixelSelection}
     corners = wg_cache_corners[0];
     instance_source = wg_cache_instance_source[0];
   } else if (!winner.valid) {
-    ${profile.finalPixel ? "seed_unassigned(pixel, lane_key == EENGINE_VISIBILITY_KEY_EMPTY);" : ""}
+    ${profile.finalPixel ? "seed_unassigned(pixel, all(lane_key == EENGINE_VISIBILITY_KEY_EMPTY));" : ""}
     return;
   }
   let resolved = corners;

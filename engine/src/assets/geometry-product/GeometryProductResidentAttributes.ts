@@ -7,6 +7,8 @@ import {
 } from "../GeometryAbiV4.js";
 import { decodeGeometryProductPageRecordV1, type GeometryProductDescriptorV1 } from "./GeometryProductV1.js";
 import { geometryProductWorkload } from "./GeometryProductWorkload.js";
+import { geometryControlIndex } from "./GeometryControlIndex.js";
+import { prepareResidentClusterPage, type ResidentClusterPage } from "./ResidentClusterPage.js";
 import type { GeometryPageProductV1 } from "./GeometryProductV1.js";
 import { assertAssetWorkerResult } from "../codec/AssetWorkerPool.js";
 import { geometryPagePayloadBytes } from "./GeometryPagePayload.js";
@@ -19,6 +21,20 @@ export { geometryQueryContentHash } from "./GeometryQueryProduct.js";
 
 const preparedPages = new WeakMap<GeometryPageProductV1, ProductResidentPage>();
 const pageCredits = new WeakMap<GeometryPageProductV1, () => void>();
+const drawPages = new WeakMap<ArrayBuffer, Map<boolean, Promise<ResidentClusterPage>>>();
+
+export function prepareResidentDrawPage(descriptor: GeometryProductDescriptorV1,
+  pageId: number, bytes: ArrayBuffer, provoking: boolean): Promise<ResidentClusterPage> {
+  let variants = drawPages.get(bytes);
+  if (!variants) { variants = new Map(); drawPages.set(bytes, variants); }
+  let pending = variants.get(provoking);
+  if (!pending) {
+    pending = prepareResidentClusterPage(descriptor, pageId, bytes, provoking);
+    variants.set(provoking, pending);
+    void pending.catch(() => variants.delete(provoking));
+  }
+  return pending;
+}
 
 /** Internal ready ownership ends after staging, bootstrap upload, or discard. */
 export function releasePreparedPage(page: GeometryPageProductV1): void {
@@ -36,8 +52,8 @@ export function importPreparedResidentPage(
   if (
     page.bytes.byteLength < 1 ||
     page.bytes.byteLength > OEGPACK_V4_PAGE_BYTES ||
-    typeof prepared.queryContentHash !== "string" ||
-    !/^[0-9a-f]{64}$/.test(prepared.queryContentHash) ||
+    typeof prepared.controlContentHash !== "string" ||
+    !/^[0-9a-f]{64}$/.test(prepared.controlContentHash) ||
     prepared.groupBounds.length !== prepared.groupCount * 6 ||
     prepared.rawPayloadBytes < 1 ||
     prepared.rawPayloadBytes > page.bytes.byteLength ||
@@ -58,10 +74,11 @@ export function preparedResidentPage(page: GeometryPageProductV1): ProductReside
 }
 
 export interface ProductResidentPage {
+  readonly draw?: ResidentClusterPage;
   /** Query metadata against which the worker validated the decoded payload. */
-  readonly queryContentHash: string;
-  readonly queryBytes: ArrayBuffer;
-  readonly queryGeometry: Uint8Array;
+  readonly controlContentHash: string;
+  readonly queryBytes?: ArrayBuffer;
+  readonly queryGeometry?: Uint8Array;
   readonly rawPayloadBytes: number;
   readonly uploadBytes: number;
   readonly triangleCount: number;
@@ -82,7 +99,7 @@ export function prepareProductResidentAttributes(
   descriptor: GeometryProductDescriptorV1,
   pageId: number,
   bytes: ArrayBuffer,
-  queryBytes: ArrayBuffer
+  queryBytes?: ArrayBuffer
 ): ProductResidentPage {
   const page = new DataView(bytes);
   const directory = new DataView(
@@ -102,11 +119,12 @@ export function prepareProductResidentAttributes(
   let triangleCount = 0;
   const pageRecord = decodeGeometryProductPageRecordV1(descriptor, pageId);
   const workload = geometryProductWorkload(descriptor);
-  const index = geometryQueryIndex(descriptor);
+  const index = geometryControlIndex(descriptor);
   const query = index.view;
-  const queryPage = decodeGeometryQueryPage(descriptor, pageId, queryBytes);
-  const queryGeometry = new Uint8Array(queryPage.clusterCount * 32);
-  const geometry = new DataView(queryGeometry.buffer);
+  const queryPage =
+    queryBytes === undefined ? undefined : decodeGeometryQueryPage(descriptor, pageId, queryBytes);
+  const queryGeometry = queryPage === undefined ? undefined : new Uint8Array(queryPage.clusterCount * 32);
+  const geometry = queryGeometry === undefined ? undefined : new DataView(queryGeometry.buffer);
   let queryCursor = 0;
   const groupBounds = new Float32Array(pageRecord.groupCount * 6);
   const refineEdges: number[] = [];
@@ -162,9 +180,9 @@ export function prepareProductResidentAttributes(
       ) {
         throw new RangeError("Product resident meshlet layout is invalid");
       }
-      const graphAt = index.groups + group * 64;
+      const graphAt = index.groups + group * 80;
       const cluster = query.getUint32(graphAt + 8, true) + local;
-      const packed = query.getUint32(index.clusters + cluster * 8 + 4, true);
+      const packed = query.getUint32(index.clusters + cluster * 16 + 4, true);
       if (
         query.getUint32(graphAt, true) !== pageId ||
         query.getUint32(graphAt + 12, true) !== header.meshletCount ||
@@ -172,13 +190,14 @@ export function prepareProductResidentAttributes(
         query.getUint32(graphAt + 20, true) !== header.lodLevel ||
         (packed & 65535) !== meshlet.triangleCount ||
         packed >>> 16 !== meshlet.vertexCount ||
-        query.getUint32(index.clusters + cluster * 8, true) !== meshlet.refineGroupId ||
-        queryCursor >= queryPage.clusterCount ||
-        queryPage.view.getUint32(64 + queryCursor * 20, true) !== cluster
+        query.getUint32(index.clusters + cluster * 16, true) !== meshlet.refineGroupId ||
+        (queryPage !== undefined &&
+          (queryCursor >= queryPage.clusterCount ||
+            queryPage.view.getUint32(64 + queryCursor * 20, true) !== cluster))
       ) {
         throw new Error("Query graph, identity page and shared meshlet disagree");
       }
-      geometry.setUint32(queryCursor * 32, meshlet.materialId, true);
+      geometry?.setUint32(queryCursor * 32, meshlet.materialId, true);
       for (let axis = 0; axis < 3; axis++) {
         const low = meshlet.bboxMin[axis]!,
           high = meshlet.bboxMax[axis]!;
@@ -186,12 +205,12 @@ export function prepareProductResidentAttributes(
           !Number.isFinite(low) ||
           !Number.isFinite(high) ||
           low > high ||
-          query.getFloat32(graphAt + 32 + axis * 4, true) > low ||
-          query.getFloat32(graphAt + 44 + axis * 4, true) < high
+          query.getFloat32(graphAt + 48 + axis * 4, true) > low ||
+          query.getFloat32(graphAt + 60 + axis * 4, true) < high
         )
           throw new Error("Query graph does not enclose shared meshlet");
-        geometry.setFloat32(queryCursor * 32 + 4 + axis * 4, low, true);
-        geometry.setFloat32(queryCursor * 32 + 16 + axis * 4, high, true);
+        geometry?.setFloat32(queryCursor * 32 + 4 + axis * 4, low, true);
+        geometry?.setFloat32(queryCursor * 32 + 16 + axis * 4, high, true);
       }
       queryCursor++;
       triangleCount += meshlet.triangleCount;
@@ -221,8 +240,8 @@ export function prepareProductResidentAttributes(
             coordinate > meshlet.bboxMax[axis]! ||
             coordinate < header.bboxMin[axis]! ||
             coordinate > header.bboxMax[axis]! ||
-            coordinate < query.getFloat32(graphAt + 32 + axis * 4, true) ||
-            coordinate > query.getFloat32(graphAt + 44 + axis * 4, true)
+            coordinate < query.getFloat32(graphAt + 48 + axis * 4, true) ||
+            coordinate > query.getFloat32(graphAt + 60 + axis * 4, true)
           ) {
             throw new RangeError("Product query/shared bounds do not contain decoded vertex");
           }
@@ -247,12 +266,12 @@ export function prepareProductResidentAttributes(
   if (pageRecord.groupCount === 0) {
     throw new RangeError("Product resident page has no groups");
   }
-  if (queryCursor !== queryPage.clusterCount)
+  if (queryPage !== undefined && queryCursor !== queryPage.clusterCount)
     throw new Error("Query page does not cover every resident meshlet");
   return Object.freeze({
     queryBytes,
     queryGeometry,
-    queryContentHash: geometryQueryContentHash(descriptor),
+    controlContentHash: geometryQueryContentHash(descriptor),
     rawPayloadBytes,
     uploadBytes: rawPayloadBytes,
     triangleCount,

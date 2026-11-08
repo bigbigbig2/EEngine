@@ -1,0 +1,47 @@
+import type { GraphicsContext } from "./GraphicsContext.js";
+import type { GpuNativeMaterialPublication } from "./GpuNativeMaterialPublication.js";
+import {
+  nativePacketVisibilityShader,
+  type NativePacketVisibilityShader
+} from "../shaders/native_packet_visibility.js";
+
+export function nativePacketPipelineDescriptor(shader: NativePacketVisibilityShader, cullMode: GPUCullMode) {
+  const module = { code: shader.source };
+  return {
+    layout: { bindGroupLayouts: shader.groups.map((entries) => ({ entries })) },
+    vertex: { module, entryPoint: shader.vertexEntryPoint },
+    fragment: {
+      module,
+      entryPoint: shader.fragmentEntryPoint,
+      targets: [{ format: "rg32uint" as GPUTextureFormat }]
+    },
+    primitive: {
+      topology: "triangle-list" as GPUPrimitiveTopology,
+      cullMode,
+      frontFace: "ccw" as GPUFrontFace
+    },
+    depthStencil: {
+      format: "depth32float" as GPUTextureFormat,
+      depthWriteEnabled: true,
+      depthCompare: "greater" as GPUCompareFunction
+    }
+  };
+}
+export async function prepareNativePacketPipelines(
+  graphics: GraphicsContext,
+  publication: GpuNativeMaterialPublication
+): Promise<void> {
+  const jobs: Promise<unknown>[] = [];
+  for (const route of publication.rasterClasses) {
+    const shader = nativePacketVisibilityShader(
+      route.program,
+      route.layoutEntries,
+      4,
+      !graphics.device.features.has("primitive-index" as GPUFeatureName)
+    );
+    for (const cull of ["back", "none"] as const) {
+      jobs.push(graphics.render_pipelines.prepare(nativePacketPipelineDescriptor(shader, cull)));
+    }
+  }
+  await Promise.all(jobs);
+}

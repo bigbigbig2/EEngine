@@ -30,13 +30,6 @@ import { GpuRenderWorld } from "./GpuRenderWorld.js";
 import { GpuMaterialStore } from "./GpuMaterialStore.js";
 import { AppearanceProgramRegistry } from "./AppearanceProgramRegistry.js";
 import { AppearanceStaticResidency } from "./AppearanceStaticResidency.js";
-import {
-  FrameInstanceTransforms,
-  DEFAULT_FRAME_INSTANCE_MAX_BYTES
-} from "../render/FrameInstanceTransforms.js";
-import { FrameGeometryVertices } from "../render/FrameGeometryVertices.js";
-import { FrameGeometryArena } from "../render/FrameGeometryArena.js";
-import { TemporalOcclusionWork } from "../render/TemporalOcclusionWork.js";
 import { TextureResidency } from "./TextureResidency.js";
 import { ImageTextureTranscoder, type ImageKernelSource } from "./ImageTextureTranscoder.js";
 import { geometryProductGpuBudgetEvidence } from "./GeometryProductGpuBudget.js";
@@ -94,10 +87,6 @@ export class GraphicsContext {
   private materialStoreValue: GpuMaterialStore | undefined;
   private appearanceProgramsValue: AppearanceProgramRegistry | undefined;
   private appearanceStaticValue: AppearanceStaticResidency | undefined;
-  private frameInstancesValue: FrameInstanceTransforms | undefined;
-  private frameVerticesValue: FrameGeometryVertices | undefined;
-  private frameGeometryArenaValue: FrameGeometryArena | undefined;
-  private currentHzbRecheckValue: TemporalOcclusionWork | undefined;
   private textureResidencyValue: TextureResidency | undefined;
   private imageTranscoderValue: Promise<ImageTextureTranscoder> | undefined;
   private imageTranscoderResolved: ImageTextureTranscoder | undefined;
@@ -257,40 +246,15 @@ export class GraphicsContext {
     return this.appearanceStaticValue;
   }
 
-  get frame_instances(): FrameInstanceTransforms {
-    this.frameInstancesValue ??= new FrameInstanceTransforms(
-      this.device,
-      this.resource_accounting,
-      false,
-      Math.max(
-        DEFAULT_FRAME_INSTANCE_MAX_BYTES,
-        Math.min(2 * 1024 * 1024 * 1024, Number(this.device.limits.maxBufferSize) * 2)
-      )
-    );
-    return this.frameInstancesValue;
+  private viewGeometryBytes = 0;
+  reserveViewGeometry(bytes: number): () => void {
+    if (this.viewGeometryBytes + bytes > (this.frameGeometryOwnerMaxBytes ?? 1024 * 1024 ** 2)) {
+      throw new RangeError("All active and retiring View geometry exceeds its device-owner budget");
+    }
+    this.viewGeometryBytes += bytes;
+    let live = true;
+    return () => { if (live) { live = false; this.viewGeometryBytes -= bytes; } };
   }
-
-  get frame_vertices(): FrameGeometryVertices {
-    this.frameVerticesValue ??= new FrameGeometryVertices(this.device, this.resource_accounting);
-    return this.frameVerticesValue;
-  }
-
-  get frame_geometry_arena(): FrameGeometryArena {
-    this.frameGeometryArenaValue ??= new FrameGeometryArena(
-      this.device,
-      this.resource_accounting,
-      this.frameGeometryOwnerMaxBytes
-    );
-    return this.frameGeometryArenaValue;
-  }
-
-  /** Stable canonical Surface field owner. Admission is GPU/FrameGraph driven;
-   * this getter only creates the bounded resident storage. */
-  get current_hzb_recheck(): TemporalOcclusionWork {
-    this.currentHzbRecheckValue ??= new TemporalOcclusionWork(this.device, this.resource_accounting);
-    return this.currentHzbRecheckValue;
-  }
-
   get material_store_if_created(): GpuMaterialStore | undefined {
     return this.materialStoreValue;
   }
@@ -366,16 +330,13 @@ export class GraphicsContext {
 
   get gpu_memory_usage(): number {
     return (
+      this.viewGeometryBytes +
       geometryProductGpuBudgetEvidence(this.device).totalBytes +
       (this.assetStoreValue?.evidence().allocatedBytes ?? 0) +
       (this.gpuSceneValue?.evidence().allocatedBytes ?? 0) +
       (this.renderWorldValue?.evidence().flatWorkBytes ?? 0) +
       (this.renderWorldValue?.appearanceMemoryEvidence().allocatedBytes ?? 0) +
       (this.appearanceStaticValue?.evidence().allocatedBytes ?? 0) +
-      (this.frameInstancesValue?.allocatedBytes ?? 0) +
-      (this.frameVerticesValue?.allocatedBytes ?? 0) +
-      (this.frameGeometryArenaValue?.allocatedBytes ?? 0) +
-      (this.currentHzbRecheckValue?.allocatedBytes ?? 0) +
       (this.materialStoreValue?.evidence().allocatedBytes ?? 0) +
       (this.textureResidencyValue?.evidence().allocatedBytes ?? 0) +
       (this.textureResidencyValue?.virtualTextures?.evidence().allocatedBytes ?? 0) +
@@ -397,9 +358,7 @@ export class GraphicsContext {
     let bytes = 0;
     for (const owner of [
       "NativeSurface",
-      "NativeExecutionBins",
-      "NativeVisibilityPass",
-      "NativeRasterWorkPartitions"
+      "NativeExecutionBins"
     ]) {
       bytes += (owners[owner]?.buffer ?? 0) + (owners[owner]?.texture ?? 0);
     }
@@ -472,10 +431,7 @@ export class GraphicsContext {
       this.imageEncodingAllocatedBytes() +
       buffers.allocatedBytes +
       textures.allocatedBytes +
-      (this.frameInstancesValue?.allocatedBytes ?? 0) +
-      (this.frameVerticesValue?.allocatedBytes ?? 0) +
-      (this.frameGeometryArenaValue?.allocatedBytes ?? 0) +
-      (this.currentHzbRecheckValue?.allocatedBytes ?? 0);
+      this.viewGeometryBytes;
     const fragmentationBytes = Math.max(
       0,
       longLivedAllocatedBytes -
@@ -509,12 +465,7 @@ export class GraphicsContext {
         finalPixelLighting: Object.freeze({ allocatedBytes: this.finalPixelLightingAllocatedBytes() }),
         appearance: Object.freeze({ ...appearance }),
         staticAppearance: Object.freeze({ ...staticAppearance }),
-        frameInstances: Object.freeze({ allocatedBytes: this.frameInstancesValue?.allocatedBytes ?? 0 }),
-        frameVertices: Object.freeze({ allocatedBytes: this.frameVerticesValue?.allocatedBytes ?? 0 }),
-        frameGeometry: Object.freeze({ allocatedBytes: this.frameGeometryArenaValue?.allocatedBytes ?? 0 }),
-        currentHzbRecheck: Object.freeze({
-          allocatedBytes: this.currentHzbRecheckValue?.allocatedBytes ?? 0
-        }),
+        viewGeometry: Object.freeze({ allocatedBytes: this.viewGeometryBytes }),
         assets: Object.freeze({
           allocatedBytes: assets?.allocatedBytes ?? 0,
           residentBytes: assets?.residentBytes ?? 0,
@@ -562,14 +513,6 @@ export class GraphicsContext {
     this.instrumentation.destroy();
     this.renderWorldValue?.destroy();
     this.renderWorldValue = undefined;
-    this.frameInstancesValue?.destroy();
-    this.frameInstancesValue = undefined;
-    this.frameVerticesValue?.destroy();
-    this.frameVerticesValue = undefined;
-    this.currentHzbRecheckValue?.destroy();
-    this.currentHzbRecheckValue = undefined;
-    this.frameGeometryArenaValue?.destroy();
-    this.frameGeometryArenaValue = undefined;
     this.appearanceProgramsValue?.destroy();
     this.appearanceProgramsValue = undefined;
     this.appearanceStaticValue?.destroy();

@@ -24,6 +24,33 @@ function texture() {
   );
 }
 
+test("canonical reuse observes component, tuple and independently mutated texture dependencies", () => {
+  const material = new StandardMaterial();
+  const first = compileCanonicalMaterial(material);
+  assert.equal(compileCanonicalMaterial(material), first);
+  material.diffuse_color.r = 0.125;
+  const changedColor = compileCanonicalMaterial(material);
+  assert.notEqual(changedColor, first);
+  assert.equal(evaluateCompiledAppearance(changedColor.appearance, {
+    inputs: { vertexColor: [1, 1, 1], uv0: [0, 0] }, sample: () => [1, 1, 1, 1]
+  }).baseColor[0], 0.125);
+  material.texture_albedo = texture();
+  const withTexture = compileCanonicalMaterial(material);
+  material.base_color_uv_offset[0] = 0.375;
+  const changedUv = compileCanonicalMaterial(material);
+  assert.notEqual(changedUv, withTexture);
+  assert.equal(changedUv.samples.find(sample => sample.role === "base").offset[0], 0.375);
+  const generation = material.onChanged.generation;
+  material.texture_albedo.wrapS = material.texture_albedo.wrapS === 0 ? 1 : 0;
+  const changedSampler = compileCanonicalMaterial(material);
+  assert.equal(material.onChanged.generation, generation, "texture has an independent owner signal");
+  assert.notEqual(changedSampler, changedUv);
+  material.texture_albedo.appearance_content_version = "canonical-reuse-fixture-v1";
+  const changedContent = compileCanonicalMaterial(material);
+  assert.notEqual(changedContent, changedSampler, "initial immutable content version publication remains visible");
+  assert.equal(compileCanonicalMaterial(material), changedContent);
+});
+
 test("glTF specular, IOR and clearcoat retain factors, channels and independent UVs", () => {
   const textures = Array.from({ length: 5 }, texture);
   const source = {

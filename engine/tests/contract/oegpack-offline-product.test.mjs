@@ -12,7 +12,7 @@ installGeometryZstdNodeHost();
 
 const { load_oegpack_product } =
   await import("../../.test-dist/assets/geometry-product/OegPackProductAsset.js");
-const { OegPackV5Error } = await import("../../.test-dist/assets/OegPackV5.js");
+const { OegPackV6Error } = await import("../../.test-dist/assets/OegPackV6.js");
 
 const cooker = NATIVE_COOKER_PATH;
 
@@ -196,11 +196,11 @@ test("Offline Product asset requires honored HTTP ranges and reports failures", 
     asset.release();
     await assert.rejects(
       load_oegpack_product({ kind: "http-range", url: "https://offline.test/bad.oegpack" }),
-      (error) => error instanceof OegPackV5Error && /byte range/u.test(error.message)
+      (error) => error instanceof OegPackV6Error && /byte range/u.test(error.message)
     );
     await assert.rejects(
       load_oegpack_product({ kind: "http-range", url: "https://offline.test/missing.oegpack" }),
-      (error) => error instanceof OegPackV5Error && /byte range/u.test(error.message)
+      (error) => error instanceof OegPackV6Error && /byte range/u.test(error.message)
     );
   } finally {
     globalThis.fetch = originalFetch;

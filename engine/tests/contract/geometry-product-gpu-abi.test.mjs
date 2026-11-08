@@ -2,7 +2,6 @@ import assert from "node:assert/strict";
 import test from "node:test";
 
 const abi = await import("../../.test-dist/gpu/GeometryProductGpuAbiV1.js");
-const meshletAbi = await import("../../.test-dist/gpu/GpuMeshletRasterWorkAbi.js");
 const { encodeGeometryProductGpuLocationV1, validateGeometryProductGpuLocationV1 } = abi;
 
 test("Geometry ABI6 exact byte ranges retain full generation and all banks", () => {
@@ -31,12 +30,6 @@ test("Geometry ABI6 rejects reserved bits, misalignment, overflow and stale gene
     new DataView(bytes.buffer).setUint32(word * 4, value, true);
     assert.equal(validateGeometryProductGpuLocationV1(bytes, 11).valid, false);
   }
-});
-
-test("virtual MeshletWork preserves 24-bit GroupID and 7-bit local MeshletID", () => {
-  const slot = meshletAbi.encodeVirtualGeometryMeshletSlot(0x00fedcba, 127);
-  assert.deepEqual(meshletAbi.decodeVirtualGeometryMeshletSlot(slot), {groupId: 0x00fedcba, localMeshlet: 127});
-  assert.throws(() => meshletAbi.encodeVirtualGeometryMeshletSlot(0x01000000, 0), /invalid/);
 });
 
 test("Geometry Product GPU metadata records freeze product ranges and asset references", () => {
@@ -103,8 +96,8 @@ test("Geometry Product metadata heap CPU oracle fail-closes generation and resol
     rootNodeIdWordOffset: 68,
     hierarchyWordOffset: 72,
     groupDirectoryWordOffset: 84,
-    pageLocationWordOffset: 88,
-    vertexFormatWordOffset: 92,
+    pageLocationWordOffset: 108,
+    vertexFormatWordOffset: 116,
   };
   const bytes = new Uint8Array(heap.totalWords * 4);
   bytes.set(abi.packGeometryProductMetadataHeapHeaderV1(heap));
@@ -157,9 +150,9 @@ test("Geometry Product metadata heap CPU oracle fail-closes generation and resol
     groupWordOffset: 84,
     groupCount: 1,
     pageBegin: 0,
-    pageLocationWordOffset: 88,
+    pageLocationWordOffset: 108,
     pageCount: 1,
-    vertexFormatWordOffset: 92,
+    vertexFormatWordOffset: 116,
     vertexFormatCount: 1,
   });
   assert.equal(abi.resolveGeometryProductAssetFromHeapV1(bytes, 0, 10), undefined);

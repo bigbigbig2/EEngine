@@ -1,17 +1,25 @@
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
+import { webCookTransferFixture } from "../helpers/web-cook-transfer-fixture.mjs";
 import test from "node:test";
 import { Signal } from "../../.test-dist/core/Signal.js";
 
 globalThis.GPUBufferUsage ??= Object.freeze({ MAP_READ: 1, COPY_DST: 2 });
 globalThis.GPUMapMode ??= Object.freeze({ READ: 1 });
 
-const { GpuGeometryDemandReadbackRingV1 } =
-  await import("../../.test-dist/gpu/GeometryDemandReadbackRing.js");
-const { GeometryPageStreamingRuntimeV1 } =
-  await import("../../.test-dist/gpu/GeometryPageStreamingRuntime.js");
-const { packGeometryPageDemandHeaderV1, packGeometryPageDemandV1 } =
-  await import("../../.test-dist/gpu/GeometryPageDemandAbiV1.js");
+const { GpuGeometryDemandReadbackRingV1 } = await import(
+  "../../.test-dist/gpu/GeometryDemandReadbackRing.js"
+);
+const { GeometryPageStreamingRuntimeV1 } = await import(
+  "../../.test-dist/gpu/GeometryPageStreamingRuntime.js"
+);
+const { packGeometryPageDemandHeaderV1: packDemandHeader, packGeometryPageDemandV1 } = await import(
+  "../../.test-dist/gpu/GeometryPageDemandAbiV1.js"
+);
+
+function packGeometryPageDemandHeaderV1(header) {
+  return packDemandHeader({ usageAttempted: 0, usageCapacity: 0, usageOverflow: 0, ...header });
+}
 
 class FakeBuffer {
   constructor(descriptor) {
@@ -49,13 +57,43 @@ function device() {
 // Match the residency-owned, admission-captured source contract. These tests
 // isolate streaming control and use a fake residency rather than GPU pages.
 function registerProduct(runtime, source, residency) {
-  residency.sourceForStreaming = () => source;
-  runtime.registerProduct(source, residency);
+  // Real serialized Geometry/Query4 products replace the retired descriptor-only
+  // fixtures. The controlled reader still supplies timing, abort and failure.
+  const fixture = webCookTransferFixture(
+    source.descriptor.pageRecords.byteLength / 32,
+    source.descriptor.revision,
+    source.descriptor.productId[0]
+  );
+  Object.assign(source.descriptor, fixture.descriptor);
+  const provider = {
+    descriptor: source.descriptor,
+    async readPage(pageId, signal) {
+      await source.readPage(pageId, signal);
+      return {
+        productId: fixture.productId,
+        revision: source.descriptor.revision,
+        pageId,
+        decodedHash128: fixture.hashes[pageId].subarray(0, 16),
+        decodedPageHash128: fixture.hashes[pageId].subarray(0, 16),
+        bytes: fixture.pages[pageId].slice().buffer,
+        queryBytes: fixture.descriptor.queryPages[pageId].slice().buffer
+      };
+    },
+    release: () => source.release()
+  };
+  residency.workChanged ??= new Signal();
+  residency.contentChanged ??= new Signal();
+  residency.renderDependencyPages ??= () => [];
+  residency.sourceForStreaming = () => provider;
+  runtime.registerProduct(provider, residency);
 }
 
 function command() {
   return {
     gpu_encoder: encoder(),
+    observeSubmission(observer) {
+      observer.submitted(Promise.resolve());
+    },
     onFinished: {
       addOne(callback) {
         callback();
@@ -89,6 +127,7 @@ test("shadow content identity observes every resident owner and explicit retirem
       pageRecords: new Uint8Array(64)
     },
     pageLocation: () => ({ flags: 0 }),
+    pagePinned: () => false,
     beginRetirePage() {},
     evidence() {
       return {};
@@ -100,7 +139,8 @@ test("shadow content identity observes every resident owner and explicit retirem
     readback: { slotCount: 2, bytesPerSlot: 64 }
   });
   const register = (residency) =>
-    registerProduct(runtime,
+    registerProduct(
+      runtime,
       {
         descriptor: residency.descriptor,
         readPage() {
@@ -116,12 +156,14 @@ test("shadow content identity observes every resident owner and explicit retirem
   register(second);
   const appended = runtime.contentRevision;
   assert.ok(appended > initial);
-  second.contentRevision++; // Direct public-owner upload, bypassing streaming's upload sink.
+  second.contentRevision++;
+  second.contentChanged.emit(); // Residency notifies its committed content mutation.
   const uploaded = runtime.contentRevision;
   assert.ok(uploaded > appended);
   runtime.retirePages([1], second);
   assert.equal(runtime.contentRevision, uploaded, "a request cannot invalidate the committed cut");
-  second.contentRevision++; // Model the residency's successful revocation-frame submission.
+  second.contentRevision++;
+  second.contentChanged.emit(); // Successful revocation-frame notification.
   const revoked = runtime.contentRevision;
   assert.ok(revoked > uploaded, "revoked cut must invalidate before physical retirement completes");
   assert.equal(runtime.contentRevision, revoked, "slot release does not change already-revoked content");
@@ -129,8 +171,18 @@ test("shadow content identity observes every resident owner and explicit retirem
   runtime.destroy();
 });
 
-test("resident feedback protects hot pages without IO and bounds shared-pool eviction", async () => {
+test("resident feedback causes no IO and cannot authorize eviction without a completed frozen snapshot", async () => {
   const events = [];
+  const usageHeader = (header) =>
+    packGeometryPageDemandHeaderV1({
+      attempted: 0,
+      capacity: 0,
+      overflow: 0,
+      frameRevisionLow: header.frameRevisionLow,
+      usageAttempted: header.attempted,
+      usageCapacity: header.capacity,
+      usageOverflow: header.overflow
+    });
   const { GeometryPageSchedulerV1 } = await import("../../.test-dist/gpu/GeometryPageScheduler.js");
   const scheduler = new GeometryPageSchedulerV1({
     maxConcurrentReads: 1,
@@ -151,8 +203,12 @@ test("resident feedback protects hot pages without IO and bounds shared-pool evi
       stagedPageIds: [],
       productGeneration: generation,
       productTableSlot: generation - 1,
-      tryStagePage() { return false; },
-      uploadCost() { return 262144; },
+      tryStagePage() {
+        return false;
+      },
+      uploadCost() {
+        return 262144;
+      },
       descriptor: {
         productId: new Uint8Array(32),
         revision: 0,
@@ -169,7 +225,9 @@ test("resident feedback protects hot pages without IO and bounds shared-pool evi
         events.push({ generation, frame, bytes });
         return bytes >= 262144 && frame - (used.get(0) ?? -100) >= age ? [0] : [];
       },
-      pageLocation() { return { flags: 0 }; },
+      pageLocation() {
+        return { flags: 0 };
+      },
       residentPagePhysicalBytes() {
         return 262144;
       },
@@ -189,7 +247,8 @@ test("resident feedback protects hot pages without IO and bounds shared-pool evi
     readback: { slotCount: 2, bytesPerSlot: 64 }
   });
   for (const residency of [first, second, third]) {
-    registerProduct(runtime,
+    registerProduct(
+      runtime,
       {
         descriptor: residency.descriptor,
         readPage() {
@@ -200,10 +259,8 @@ test("resident feedback protects hot pages without IO and bounds shared-pool evi
       residency
     );
   }
-  const buffer = new FakeBuffer({ size: 32, usage: 0 });
-  buffer.bytes.set(
-    packGeometryPageDemandHeaderV1({ attempted: 1, capacity: 1, overflow: 0, frameRevisionLow: 10 })
-  );
+  const buffer = new FakeBuffer({ size: 48, usage: 0 });
+  buffer.bytes.set(usageHeader({ attempted: 1, capacity: 1, overflow: 0, frameRevisionLow: 10 }));
   buffer.bytes.set(
     packGeometryPageDemandV1({
       productTableSlot: 0,
@@ -215,33 +272,23 @@ test("resident feedback protects hot pages without IO and bounds shared-pool evi
       predictive: false,
       residentUsage: true
     }),
-    16
+    32
   );
   runtime.encodeDemandReadback(command(), buffer, 10);
   await runtime.consumeCompleted(100); // completion clock must not age the hot page
-  assert.deepEqual(events, [
-    { generation: 1, frame: 10, bytes: 262144 },
-    { generation: 2, frame: 10, bytes: 262144 },
-    "begin:2:0"
-  ]);
+  assert.deepEqual(events, [], "raw usage cannot certify that all windows of a View snapshot were consumed");
   assert.equal(scheduler.evidence().requested, 0);
   assert.equal(scheduler.evidence().inFlightBytes, 0);
   assert.equal(scheduler.evidence().verifiedBytes, 0);
   events.length = 0;
-  buffer.bytes.set(
-    packGeometryPageDemandHeaderV1({ attempted: 2, capacity: 1, overflow: 1, frameRevisionLow: 101 })
-  );
+  buffer.bytes.set(usageHeader({ attempted: 2, capacity: 1, overflow: 1, frameRevisionLow: 101 }));
   runtime.encodeDemandReadback(command(), buffer, 101);
   await runtime.consumeCompleted(102);
   assert.deepEqual(events, []); // incomplete usage cannot authorize eviction
   // A complete main snapshot cannot override incomplete active-shadow usage.
-  buffer.bytes.set(
-    packGeometryPageDemandHeaderV1({ attempted: 1, capacity: 1, overflow: 0, frameRevisionLow: 103 })
-  );
+  buffer.bytes.set(usageHeader({ attempted: 1, capacity: 1, overflow: 0, frameRevisionLow: 103 }));
   runtime.encodeDemandReadback(command(), buffer, 103);
-  buffer.bytes.set(
-    packGeometryPageDemandHeaderV1({ attempted: 2, capacity: 1, overflow: 1, frameRevisionLow: 103 })
-  );
+  buffer.bytes.set(usageHeader({ attempted: 2, capacity: 1, overflow: 1, frameRevisionLow: 103 }));
   runtime.encodeShadowDemandReadback(command(), buffer, 103);
   await runtime.consumeCompleted(104);
   assert.deepEqual(events, []);
@@ -250,9 +297,7 @@ test("resident feedback protects hot pages without IO and bounds shared-pool evi
   for (const frame of [104, 105, 106, 107]) {
     runtime.encodeShadowDemandReadback(command(), buffer, frame);
   }
-  buffer.bytes.set(
-    packGeometryPageDemandHeaderV1({ attempted: 1, capacity: 1, overflow: 0, frameRevisionLow: 107 })
-  );
+  buffer.bytes.set(usageHeader({ attempted: 1, capacity: 1, overflow: 0, frameRevisionLow: 107 }));
   runtime.encodeDemandReadback(command(), buffer, 107);
   await runtime.consumeCompleted(108);
   assert.deepEqual(events, []);
@@ -266,7 +311,7 @@ test("GPU demand ring copies in-frame and maps only after a later completion", a
     slotCount: 2,
     bytesPerSlot: 64
   });
-  const source = new FakeBuffer({ size: 32, usage: 0 });
+  const source = new FakeBuffer({ size: 48, usage: 0 });
   source.bytes.set([1, 2, 3, 4]);
   assert.equal(ring.encode(encoder(), source, 4), 0);
   ring.commit(0);
@@ -324,7 +369,14 @@ test("bounded work header copy obeys abort/retry and independent main/shadow fra
   source.bytes.set(new Uint8Array(new Uint32Array([1, 1, 0, 4, 0, 3, 0, 0]).buffer));
   const aborted = [];
   runtime.encodeWorkStatusReadback(
-    { gpu_encoder: encoder(), onFinished: { addOne() {} }, onAborted: { addOne: (c) => aborted.push(c) } },
+    {
+      gpu_encoder: encoder(),
+      observeSubmission(observer) {
+        aborted.push(() => observer.aborted(new Error("aborted")));
+      },
+      onFinished: { addOne() {} },
+      onAborted: { addOne: (c) => aborted.push(c) }
+    },
     source,
     3
   );
@@ -362,7 +414,7 @@ for (const shadow of [false, true]) {
     const runtime = new GeometryPageStreamingRuntimeV1(gpu, residency, {
       readback: { slotCount: 2, bytesPerSlot: 64 }
     });
-    const source = new FakeBuffer({ size: 32, usage: 0 });
+    const source = new FakeBuffer({ size: 48, usage: 0 });
     if (shadow) runtime.encodeShadowDemandReadback(command(), source, 1);
     else runtime.encodeDemandReadback(command(), source, 1);
     const active = runtime.consumeAfterCompletion(1, Promise.resolve());
@@ -399,7 +451,7 @@ test("live-device mapping failures remain observable", async () => {
       readback: { slotCount: 2, bytesPerSlot: 64 }
     }
   );
-  runtime.encodeDemandReadback(command(), new FakeBuffer({ size: 32, usage: 0 }), 1);
+  runtime.encodeDemandReadback(command(), new FakeBuffer({ size: 48, usage: 0 }), 1);
   await assert.rejects(runtime.consumeAfterCompletion(1, Promise.resolve()), (error) => {
     assert.match(error.message, /Geometry demand mapping failed/);
     assert.match(error.errors[0].message, /real live mapping failure/);
@@ -445,7 +497,7 @@ for (const [shadow, rangeInvalidated] of [
         readback: { slotCount: 2, bytesPerSlot: 64 }
       }
     );
-    const source = new FakeBuffer({ size: 32, usage: 0 });
+    const source = new FakeBuffer({ size: 48, usage: 0 });
     if (shadow) runtime.encodeShadowDemandReadback(command(), source, 1);
     else runtime.encodeDemandReadback(command(), source, 1);
     const active = runtime.consumeAfterCompletion(1, Promise.resolve());
@@ -481,7 +533,7 @@ test("live-device AbortError is not classified as loss", async () => {
       readback: { slotCount: 2, bytesPerSlot: 64 }
     }
   );
-  runtime.encodeDemandReadback(command(), new FakeBuffer({ size: 32, usage: 0 }), 1);
+  runtime.encodeDemandReadback(command(), new FakeBuffer({ size: 48, usage: 0 }), 1);
   await assert.rejects(runtime.consumeAfterCompletion(1, Promise.resolve()), (error) => {
     assert.match(error.message, /Geometry demand mapping failed/);
     assert.equal(error.errors[0].name, "AbortError");
@@ -502,6 +554,46 @@ test("destroyed runtime cancels rejected completion; live rejection remains an e
   runtime.destroy();
   completion.reject(new Error("lost fence"));
   assert.equal((await pump).cancelled, true);
+});
+
+test("a retired later context is not polled after an earlier context yields", async () => {
+  const started = deferred(),
+    mapping = deferred();
+  const gpu = device();
+  const create = gpu.createBuffer;
+  let blocked = false;
+  gpu.createBuffer = (descriptor) => {
+    const buffer = create(descriptor);
+    buffer.mapAsync = async () => {
+      if (!blocked) {
+        blocked = true;
+        started.resolve();
+        await mapping.promise;
+      }
+      buffer.mapped = true;
+    };
+    return buffer;
+  };
+  const runtime = new GeometryPageStreamingRuntimeV1(gpu, { evidence: () => ({}) });
+  const first = {},
+    second = {};
+  try {
+    const status = new FakeBuffer({ size: 32, usage: 0 });
+    new DataView(status.bytes.buffer).setUint32(12, 1, true);
+    runtime.encodeWorkStatusReadback(command(), status, 1, false, first);
+    runtime.encodeWorkStatusReadback(command(), status, 1, false, second);
+    const poll = runtime.consumeCompleted(2);
+    await started.promise;
+    runtime.releaseDemandContext(second);
+    mapping.resolve();
+    const result = await poll;
+    assert.equal(result.malformedReadbacks, 0);
+    assert.equal(runtime.evidence().lastError, null);
+    assert.equal(runtime.evidence().feedbackMemory.activeContexts, 1);
+  } finally {
+    mapping.resolve();
+    runtime.destroy();
+  }
 });
 
 test("streaming runtime consumes delayed demand and uploads through residency", async () => {
@@ -528,6 +620,8 @@ test("streaming runtime consumes delayed demand and uploads through residency", 
   };
   const uploaded = [];
   const residency = {
+    pageLocation() { return undefined; },
+    queryPageReady() { return false; },
     publicationActive: true,
     publicationChanged: new Signal(),
     releaseStagedPages() {},
@@ -551,7 +645,7 @@ test("streaming runtime consumes delayed demand and uploads through residency", 
     readback: { slotCount: 2, bytesPerSlot: 64 }
   });
   registerProduct(runtime, source, residency);
-  const demand = new Uint8Array(32);
+  const demand = new Uint8Array(64);
   demand.set(packGeometryPageDemandHeaderV1({ attempted: 1, capacity: 1, overflow: 0, frameRevisionLow: 4 }));
   demand.set(
     packGeometryPageDemandV1({
@@ -563,9 +657,9 @@ test("streaming runtime consumes delayed demand and uploads through residency", 
       shadow: false,
       predictive: false
     }),
-    16
+    32
   );
-  const gpuDemand = new FakeBuffer({ size: 32, usage: 0 });
+  const gpuDemand = new FakeBuffer({ size: 64, usage: 0 });
   gpuDemand.bytes.set(demand);
   runtime.encodeDemandReadback(command(), gpuDemand, 10);
   const first = await runtime.consumeCompleted(10);
@@ -605,10 +699,12 @@ test("one streaming runtime routes Product-local pages to multiple shard residen
     };
     const uploaded = [];
     const residency = {
+      pageLocation() { return undefined; },
+      queryPageReady() { return false; },
       publicationActive: true,
       publicationChanged: new Signal(),
-    releaseStagedPages() {},
-    stagedPageIds: [],
+      releaseStagedPages() {},
+      stagedPageIds: [],
       productGeneration: generation,
       productTableSlot: slot,
       descriptor,
@@ -634,7 +730,7 @@ test("one streaming runtime routes Product-local pages to multiple shard residen
   });
   registerProduct(runtime, first.source, first.residency);
   registerProduct(runtime, second.source, second.residency);
-  const demand = new Uint8Array(48);
+  const demand = new Uint8Array(64);
   demand.set(packGeometryPageDemandHeaderV1({ attempted: 2, capacity: 2, overflow: 0, frameRevisionLow: 4 }));
   demand.set(
     packGeometryPageDemandV1({
@@ -646,7 +742,7 @@ test("one streaming runtime routes Product-local pages to multiple shard residen
       shadow: false,
       predictive: false
     }),
-    16
+    32
   );
   demand.set(
     packGeometryPageDemandV1({
@@ -658,9 +754,9 @@ test("one streaming runtime routes Product-local pages to multiple shard residen
       shadow: false,
       predictive: false
     }),
-    32
+    48
   );
-  const gpuDemand = new FakeBuffer({ size: 48, usage: 0 });
+  const gpuDemand = new FakeBuffer({ size: 64, usage: 0 });
   gpuDemand.bytes.set(demand);
   runtime.encodeDemandReadback(command(), gpuDemand, 20);
   await runtime.consumeCompleted(20);
@@ -709,6 +805,7 @@ test("streaming runtime only requests retirement before frame publication", asyn
     pageLocation(pageId) {
       return pageId === 4 ? { flags: 1 } : undefined;
     },
+    pagePinned: () => false,
     beginRetirePage(pageId) {
       events.push(`begin:${pageId}`);
     },
@@ -821,8 +918,9 @@ test("runtime destruction unregisters the Product and aborts pending page reads"
 });
 
 test("canonical residency feedback preserves raw multiplicity, order and full generation/slot rejection", async () => {
-  const { GeometryPageStreamingRuntimeV1 } =
-    await import("../../.test-dist/gpu/GeometryPageStreamingRuntime.js");
+  const { GeometryPageStreamingRuntimeV1 } = await import(
+    "../../.test-dist/gpu/GeometryPageStreamingRuntime.js"
+  );
   const abi = await import("../../.test-dist/gpu/GeometryPageDemandAbiV1.js");
   const { GeometryPageSchedulerV1 } = await import("../../.test-dist/gpu/GeometryPageScheduler.js");
   const events = [];
@@ -844,13 +942,17 @@ test("canonical residency feedback preserves raw multiplicity, order and full ge
       events.push(["demand", page, frame, missing, predictive]),
     evidence: () => ({})
   };
-  const scheduler = new GeometryPageSchedulerV1({ maxConcurrentReads: 1, maxInFlightBytes: 16 });
+  const scheduler = new GeometryPageSchedulerV1({ maxConcurrentReads: 1, maxInFlightBytes: 8192 });
   const runtime = new GeometryPageStreamingRuntimeV1(device(), residency, { scheduler });
-  registerProduct(runtime, {
-    descriptor: residency.descriptor,
-    readPage: () => new Promise(() => {}),
-    release() {}
-  }, residency);
+  registerProduct(
+    runtime,
+    {
+      descriptor: residency.descriptor,
+      readPage: () => new Promise(() => {}),
+      release() {}
+    },
+    residency
+  );
   const record = {
     productGeneration: residency.productGeneration,
     productTableSlot: residency.productTableSlot,
@@ -860,7 +962,7 @@ test("canonical residency feedback preserves raw multiplicity, order and full ge
     shadow: false,
     predictive: false
   };
-  const records = [
+  const rawRecords = [
     { ...record, residentUsage: true },
     { ...record, shadow: true },
     { ...record, predictive: true },
@@ -869,19 +971,27 @@ test("canonical residency feedback preserves raw multiplicity, order and full ge
     { ...record, productTableSlot: 1 },
     { ...record, pageId: 5 }
   ];
-  const bytes = new Uint8Array(16 + records.length * 16);
+  const records = [
+    ...rawRecords.filter((record) => !record.residentUsage),
+    ...rawRecords.filter((record) => record.residentUsage)
+  ];
+  const misses = records.filter((record) => !record.residentUsage).length;
+  const bytes = new Uint8Array(32 + records.length * 16);
   bytes.set(
-    abi.packGeometryPageDemandHeaderV1({
-      attempted: records.length,
-      capacity: records.length,
+    packGeometryPageDemandHeaderV1({
+      attempted: misses,
+      capacity: misses,
+      usageAttempted: records.length - misses,
+      usageCapacity: records.length - misses,
+      usageOverflow: 0,
       overflow: 0,
       frameRevisionLow: 12
     })
   );
-  records.forEach((d, i) => bytes.set(abi.packGeometryPageDemandV1(d), 16 + i * 16));
+  records.forEach((d, i) => bytes.set(abi.packGeometryPageDemandV1(d), 32 + i * 16));
   const expected = [];
   for (let i = 0; i < records.length; i++) {
-    const d = abi.unpackGeometryPageDemandV1(bytes, 16 + i * 16);
+    const d = abi.unpackGeometryPageDemandV1(bytes, 32 + i * 16);
     if (
       d.productGeneration !== residency.productGeneration ||
       d.productTableSlot !== residency.productTableSlot ||

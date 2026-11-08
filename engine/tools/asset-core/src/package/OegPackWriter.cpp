@@ -14,6 +14,10 @@
 #include <cstring>
 #include <fstream>
 #include <future>
+#include <thread>
+#include <atomic>
+#include <mutex>
+#include <condition_variable>
 #include <iomanip>
 #include <iostream>
 #include <limits>
@@ -36,18 +40,22 @@ struct EncodedBlock {
     Hash256 blobId{};
     std::uint64_t offset = 0u;
     std::vector<std::uint8_t> encoded;
-    std::uint32_t decodedBytes = 0u, codec = 0u, checksum = 0u, kind = 0u, logicalId = 0u;
+    std::uint32_t encodedBytes = 0u, decodedBytes = 0u, codec = 0u, checksum = 0u, kind = 0u, logicalId = 0u;
 };
 
 EncodedBlock EncodeBlock(const std::vector<std::uint8_t>& decoded, std::uint32_t kind, std::uint32_t id) {
     EncodedBlock block;
     block.encoded = EncodeGeometryZstd(decoded);
+    block.encodedBytes = std::uint32_t(block.encoded.size());
     block.decodedBytes = std::uint32_t(decoded.size());
     block.codec = block.encoded.size() < decoded.size() ? 1u : 0u;
-    auto mesh = EncodeGeometryMeshTransport(decoded);
-    if (!mesh.empty() && mesh.size() < block.encoded.size()) {
-        block.encoded = std::move(mesh);
-        block.codec = 2u;
+    if (kind == 0u) {
+        auto meshlet = EncodeGeometryMeshTransport(decoded);
+        if (!meshlet.empty() && meshlet.size() < block.encoded.size()) {
+            block.encoded = std::move(meshlet);
+            block.encodedBytes = std::uint32_t(block.encoded.size());
+            block.codec = 2u;
+        }
     }
     block.blobId = Sha256(block.encoded);
     block.checksum = Crc32(block.encoded.data(),block.encoded.size());
@@ -59,7 +67,7 @@ void WriteBlockRecord(std::uint8_t* out, const EncodedBlock& block) {
     std::copy(block.blobId.begin(),block.blobId.end(),out);
     EncodeRecordV4(out+32u,std::uint32_t(block.offset));
     EncodeRecordV4(out+36u,std::uint32_t(block.offset>>32u));
-    EncodeRecordV4(out+40u,std::uint32_t(block.encoded.size()));
+    EncodeRecordV4(out+40u,block.encodedBytes);
     EncodeRecordV4(out+44u,block.decodedBytes);EncodeRecordV4(out+48u,block.codec);
     EncodeRecordV4(out+52u,block.checksum);EncodeRecordV4(out+56u,block.kind);EncodeRecordV4(out+60u,block.logicalId);
 }
@@ -68,16 +76,20 @@ std::uint32_t Word(const std::uint8_t* bytes,std::size_t at) {
     std::uint32_t value;DecodeRecordV4(bytes+at,&value);return value;
 }
 
-std::vector<std::uint8_t> DecodeBlock(const std::vector<std::uint8_t>& file, const std::uint8_t* record,
+std::vector<std::uint8_t> DecodeBlock(std::ifstream& file, std::uint64_t fileBytes, const std::uint8_t* record,
     std::uint32_t kind,std::uint32_t id,std::uint64_t& cursor,bool decode) {
     const std::uint64_t offset=Word(record,32u)|(std::uint64_t(Word(record,36u))<<32u);
     const auto encoded=Word(record,40u),decoded=Word(record,44u),codec=Word(record,48u);
-    if (offset!=cursor || offset>file.size() || encoded>file.size()-offset || encoded==0u || encoded>524288u ||
+    if (offset!=cursor || offset>fileBytes || encoded>fileBytes-offset || encoded==0u || encoded>524288u ||
         decoded==0u || decoded>(kind==0u?262144u:524288u) || codec>2u || (codec==0u && encoded!=decoded) ||
         Word(record,56u)!=kind || Word(record,60u)!=id) throw std::runtime_error("Invalid independent asset block extent/identity");
     cursor+=encoded;
     if (!decode) return {};
-    const auto* input=file.data()+offset;
+    std::vector<std::uint8_t> encodedBytes(encoded);
+    file.seekg(std::streamoff(offset));
+    file.read(reinterpret_cast<char*>(encodedBytes.data()), encoded);
+    if (!file) throw std::runtime_error("Short page block read");
+    const auto* input=encodedBytes.data();
     const auto digest=Sha256(input,encoded);
     if (!std::equal(digest.begin(),digest.end(),record) || Crc32(input,encoded)!=Word(record,52u))
         throw std::runtime_error("Asset block content identity mismatch");
@@ -95,14 +107,14 @@ std::vector<std::uint8_t> DecodeBlock(const std::vector<std::uint8_t>& file, con
 }
 
 Hash256 ProductIdentity(const std::vector<std::uint8_t>& bytes,const OegPackHeaderV4& h) {
-    Sha256Builder hash;hash.Add("EENGINE-GEOMETRY-PRODUCT-V4");
+    Sha256Builder hash;hash.Add("EENGINE-GEOMETRY-PRODUCT-V5");
     const std::uint64_t starts[]={h.assetDirectoryOffset,h.rootNodeIndexOffset,h.hierarchyOffset,h.groupDirectoryOffset,
-        h.pageDirectoryOffset,h.bootstrapPageOffset,h.vertexFormatOffset,h.querySectionOffset};
+        h.pageDirectoryOffset,h.bootstrapPageOffset,h.vertexFormatOffset,h.querySectionOffset,h.controlSectionOffset};
     const std::uint64_t sizes[]={std::uint64_t(h.assetCount)*128u,std::uint64_t(h.rootNodeIndexCount)*4u,
         std::uint64_t(h.hierarchyNodeCount)*48u,std::uint64_t(h.groupCount)*16u,std::uint64_t(h.pageCount)*32u,
-        std::uint64_t(h.bootstrapPageCount)*4u,std::uint64_t(h.vertexFormatCount)*16u,h.querySectionBytes};
+        std::uint64_t(h.bootstrapPageCount)*4u,std::uint64_t(h.vertexFormatCount)*16u,h.querySectionBytes,h.controlSectionBytes};
     hash.Add(h.recipeHash,32u);
-    for (std::uint32_t i=0u;i<8u;++i) {
+    for (std::uint32_t i=0u;i<9u;++i) {
         if (starts[i]>bytes.size() || sizes[i]>bytes.size()-starts[i]) throw std::runtime_error("Product identity range exceeds metadata");
         std::uint8_t record[12];EncodeRecordV4(record,i);EncodeRecordV4(record+4u,std::uint32_t(sizes[i]));EncodeRecordV4(record+8u,std::uint32_t(sizes[i]>>32u));
         hash.Add(record,sizeof(record));const auto digest=Sha256(bytes.data()+starts[i],std::size_t(sizes[i]));hash.Add(digest.data(),digest.size());
@@ -121,7 +133,7 @@ struct QueryIndex {
 QueryIndex ValidateQueryIndex(const std::uint8_t* bytes,std::size_t size,const OegPackHeaderV4& h,
     const std::vector<GeometryAssetRecordV4>& assets,const std::vector<GeometryGroupDirectoryV4>& groups,
     const std::vector<GeometryHierarchyNodeV4>& hierarchy) {
-    if (size<128u || size>32u*1024u*1024u || Word(bytes,0u)!=0x3449474fu || Word(bytes,4u)!=4u ||
+    if (size<128u || size>32u*1024u*1024u || Word(bytes,0u)!=0x3549474fu || Word(bytes,4u)!=5u ||
         Word(bytes,8u)!=128u || Word(bytes,12u)!=size || !std::equal(bytes+16u,bytes+48u,h.recipeHash))
         throw std::runtime_error("Unsupported query index contract");
     auto copy=std::vector<std::uint8_t>(bytes,bytes+size);std::fill(copy.begin()+80u,copy.begin()+112u,0u);
@@ -239,39 +251,14 @@ std::vector<T> ReadRecords(const std::vector<std::uint8_t>& bytes, std::uint64_t
     return output;
 }
 
-std::vector<std::uint8_t> ReadFile(const std::string& path) {
-    std::ifstream input(path, std::ios::binary | std::ios::ate);
-    if (!input) throw std::runtime_error("cannot open file: " + path);
-    const std::streamoff end = input.tellg();
-    if (end < 0) throw std::runtime_error("cannot size file: " + path);
-    std::vector<std::uint8_t> bytes(static_cast<std::size_t>(end), std::uint8_t(0));
-    input.seekg(0);
-    if (!bytes.empty()) input.read(reinterpret_cast<char*>(bytes.data()), std::streamsize(bytes.size()));
-    if (!input) throw std::runtime_error("cannot read file: " + path);
-    return bytes;
-}
-
-void WriteFile(const std::string& path, const std::vector<std::uint8_t>& bytes) {
-    std::ofstream output(path, std::ios::binary | std::ios::trunc);
-    if (!output) throw std::runtime_error("cannot create file: " + path + ": " + std::strerror(errno));
-    if (!bytes.empty()) output.write(reinterpret_cast<const char*>(bytes.data()), std::streamsize(bytes.size()));
-    if (!output) throw std::runtime_error("cannot write file: " + path);
-}
-
-
-
 WrittenPackV4 WritePack(
     const std::string& outputDirectory, std::vector<CookedAssetV4> assets,
     const std::vector<std::uint32_t>& sourceIndices, const GeometryCookRecipeV4& recipe,
     std::uint32_t workerCount, CookEvidenceV4& evidence, std::vector<double>& pageFills) {
     DecodedGeometryProductV1 product = AssembleDecodedGeometryProductV1(std::move(assets));
-    std::vector<EncodedBlock> blocks;
-    blocks.reserve(product.pages.size()*2u);
-    for (std::uint32_t p=0u;p<product.pages.size();++p) {
-        blocks.push_back(EncodeBlock(product.pages[p].bytes,0u,p));
-        blocks.push_back(EncodeBlock(product.queryPages[p],1u,p));
-    }
-    (void)workerCount;
+    // Only the directory survives each bounded compression window.
+    std::vector<EncodedBlock> blocks(product.pages.size() * 2u);
+    const auto concurrency = std::max(1u, std::min(std::max(workerCount, 1u), std::uint32_t(product.pages.size())));
     OegPackHeaderV4 header{};
     std::copy(kOegPackMagicV4.begin(), kOegPackMagicV4.end(), header.magic);
     header.formatMajor = kOegPackFormatMajorV4; header.formatMinor = kOegPackFormatMinorV4;
@@ -291,14 +278,92 @@ WrittenPackV4 WritePack(
     header.bootstrapPageOffset = cursor; cursor = AlignUp64(cursor + product.bootstrapPages.size() * sizeof(std::uint32_t), 16u);
     header.vertexFormatOffset = cursor; cursor = AlignUp64(cursor + product.formats.size() * sizeof(VertexFormatRecordV4), 16u);
     header.querySectionOffset = cursor; header.querySectionBytes = product.queryIndex.size();
-    const auto blockOffset = AlignUp64(cursor + header.querySectionBytes,16u);
+    header.controlSectionOffset = AlignUp64(cursor + header.querySectionBytes,16u);
+    header.controlSectionBytes = product.controlIndex.size();
+    const auto blockOffset = AlignUp64(header.controlSectionOffset + header.controlSectionBytes,16u);
     cursor = AlignUp64(blockOffset + blocks.size()*64u,256u);
     header.pageBlobOffset = cursor;
-    for (auto& block : blocks) {block.offset=cursor;cursor+=block.encoded.size();}
+    // Finalize metadata in place after the sequential payload stream: no
+    // second payload spool and at most workerCount encoded page pairs live.
+    const std::string pending = JoinPath(outputDirectory,
+        "geometry-" + std::to_string(GetCurrentProcessId()) + ".partial");
+    struct PendingFile {
+        std::string path;
+        bool committed = false;
+        ~PendingFile() { if (!committed) { std::error_code ignored; std::filesystem::remove(path, ignored); } }
+    } pendingFile{pending};
+    std::ofstream stream(pending, std::ios::binary | std::ios::trunc);
+    if (!stream) throw std::runtime_error("Cannot create pack stream");
+    const std::vector<char> zeros(64u * 1024u, 0);
+    for (std::uint64_t at = 0u; at < header.pageBlobOffset;) {
+        const auto count = std::min<std::uint64_t>(zeros.size(), header.pageBlobOffset - at);
+        stream.write(zeros.data(), std::streamsize(count));
+        at += count;
+    }
+    std::mutex windowMutex;
+    std::condition_variable windowChanged;
+    std::size_t nextPage = 0u, consumedPage = 0u;
+    std::vector<bool> ready(product.pages.size(), false);
+    std::exception_ptr failure;
+    bool stop = false;
+    std::vector<std::thread> workers;
+    const auto joinWorkers = [&]() {
+        { std::lock_guard<std::mutex> lock(windowMutex); stop = true; }
+        windowChanged.notify_all();
+        for (auto& worker : workers) if (worker.joinable()) worker.join();
+    };
+    try {
+        for (auto worker = 0u; worker < concurrency; ++worker) workers.emplace_back([&]() {
+            try {
+                for (;;) {
+                    std::size_t page;
+                    {
+                        std::unique_lock<std::mutex> lock(windowMutex);
+                        windowChanged.wait(lock, [&]() {
+                            return stop || failure || nextPage >= product.pages.size() ||
+                                nextPage < consumedPage + concurrency;
+                        });
+                        if (stop || failure || nextPage >= product.pages.size()) return;
+                        page = nextPage++;
+                    }
+                    auto geometry = EncodeBlock(product.pages[page].bytes, 0u, std::uint32_t(page));
+                    auto query = EncodeBlock(product.queryPages[page], 1u, std::uint32_t(page));
+                    {
+                        std::lock_guard<std::mutex> lock(windowMutex);
+                        blocks[page * 2u] = std::move(geometry);
+                        blocks[page * 2u + 1u] = std::move(query);
+                        ready[page] = true;
+                    }
+                    windowChanged.notify_all();
+                }
+            } catch (...) {
+                { std::lock_guard<std::mutex> lock(windowMutex); if (!failure) failure = std::current_exception(); }
+                windowChanged.notify_all();
+            }
+        });
+        for (std::size_t page = 0u; page < product.pages.size(); ++page) {
+            {
+                std::unique_lock<std::mutex> lock(windowMutex);
+                windowChanged.wait(lock, [&]() { return ready[page] || failure; });
+                if (failure) std::rethrow_exception(failure);
+            }
+            for (auto index = page * 2u; index < page * 2u + 2u; ++index) {
+                auto& block = blocks[index];
+                block.offset = cursor;
+                cursor += block.encodedBytes;
+                stream.write(reinterpret_cast<const char*>(block.encoded.data()), block.encodedBytes);
+                std::vector<std::uint8_t>().swap(block.encoded);
+            }
+            if (!stream) throw std::runtime_error("Cannot append pack payload window");
+            { std::lock_guard<std::mutex> lock(windowMutex); consumedPage = page + 1u; }
+            windowChanged.notify_all();
+        }
+    } catch (...) { joinWorkers(); throw; }
+    joinWorkers();
     header.fileBytes = cursor;
     const Hash256 recipeHash = Sha256(CanonicalRecipeJson(recipe));
     std::copy(recipeHash.begin(), recipeHash.end(), header.recipeHash);
-    std::vector<std::uint8_t> bytes(std::size_t(header.fileBytes), 0u);
+    std::vector<std::uint8_t> bytes(std::size_t(header.pageBlobOffset), 0u);
     WriteRecord(bytes, 0u, header);
     WriteRecords(bytes, header.assetDirectoryOffset, product.assets);
     WriteRecords(bytes, header.rootNodeIndexOffset, product.roots);
@@ -313,9 +378,9 @@ WrittenPackV4 WritePack(
     WriteRecords(bytes, header.bootstrapPageOffset, product.bootstrapPages);
     WriteRecords(bytes, header.vertexFormatOffset, product.formats);
     std::copy(product.queryIndex.begin(), product.queryIndex.end(), bytes.begin() + header.querySectionOffset);
+    std::copy(product.controlIndex.begin(), product.controlIndex.end(), bytes.begin() + header.controlSectionOffset);
     for(std::size_t i=0u;i<blocks.size();++i) {
         WriteBlockRecord(bytes.data()+blockOffset+i*64u,blocks[i]);
-        std::copy(blocks[i].encoded.begin(),blocks[i].encoded.end(),bytes.begin()+blocks[i].offset);
     }
     const auto productId=ProductIdentity(bytes,header);
     std::copy(productId.begin(),productId.end(),header.productId);
@@ -325,13 +390,21 @@ WrittenPackV4 WritePack(
     WriteRecord(bytes, 0u, header);
     const std::string id = Hex(packHash);
     const std::string path = JoinPath(outputDirectory, "geometry-" + id.substr(0u, 20u) + ".oegpack");
-    WriteFile(path, bytes);
+    stream.seekp(0);
+    stream.write(reinterpret_cast<const char*>(bytes.data()), std::streamsize(bytes.size()));
+    stream.flush();
+    if (!stream) throw std::runtime_error("Cannot finalize pack metadata");
+    stream.close();
+    if (!stream) throw std::runtime_error("Cannot close pack stream");
+    if (!MoveFileExA(pending.c_str(), path.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH))
+        throw std::runtime_error("Cannot commit pack stream");
+    pendingFile.committed = true;
     ValidateOegPackV4File(path, true);
 
     evidence.pageCount += product.pages.size();
     for (std::size_t pageIndex = 0u; pageIndex < product.pages.size(); ++pageIndex) {
         const DecodedGeometryPageV1& page = product.pages[pageIndex];
-        evidence.compressedPageBytes += blocks[pageIndex*2u].encoded.size(); evidence.decodedPageBytes += page.bytes.size(); evidence.wastedPaddingBytes += kGeometryPageBytesV4 - page.usedBytes;
+        evidence.compressedPageBytes += blocks[pageIndex*2u].encodedBytes; evidence.decodedPageBytes += page.bytes.size(); evidence.wastedPaddingBytes += kGeometryPageBytesV4 - page.usedBytes;
         if (page.bootstrap) { ++evidence.bootstrapPageCount; evidence.bootstrapGeometryBytes += page.usedBytes; }
         pageFills.push_back(double(page.usedBytes) / double(kGeometryPageBytesV4));
     }
@@ -392,17 +465,27 @@ WriteSceneResultV4 CookAndWriteSceneV4(
     CreateDirectories(outputDirectory);
     std::cerr << "phase=import\n";
     ImportedSceneV4 imported;
-    std::vector<std::string> domainPaths;
+    struct DomainExtent { std::string path; std::uint64_t offset, bytes; };
+    std::vector<DomainExtent> domainPaths;
     if (selection.domainList) {
         std::ifstream list(inputPath);
         std::string path;
         std::uint64_t domainBytes = 0u;
         while (std::getline(list, path)) {
-            if (path.empty() || domainPaths.size() >= 8u) throw std::runtime_error("Prototype domain list exceeds capacity");
-            if (path.find_first_of("/\\:") != std::string::npos || path == "." || path == "..")
-                throw std::runtime_error("Prototype domain must be a local canonical file");
-            path = JoinPath(std::filesystem::path(inputPath).parent_path().string(), path);
-            const auto bytes = FileSize(path);
+            if (path.empty() || domainPaths.size() >= 64u) throw std::runtime_error("Prototype domain list exceeds capacity");
+            const auto first = path.find('\t'), second = path.find('\t', first == std::string::npos ? 0u : first + 1u);
+            if (first == std::string::npos || second == std::string::npos)
+                throw std::runtime_error("Prototype domain requires offset, length and absolute path");
+            const auto parse = [](const std::string& text) {
+                if (text.empty() || text.find_first_not_of("0123456789") != std::string::npos)
+                    throw std::runtime_error("Invalid domain extent number");
+                return std::uint64_t(std::stoull(text));
+            };
+            const auto offset = parse(path.substr(0, first)), bytes = parse(path.substr(first + 1u, second - first - 1u));
+            path = path.substr(second + 1u);
+            if (!std::filesystem::path(path).is_absolute()) throw std::runtime_error("Domain extent path must be absolute");
+            const auto sourceBytes = FileSize(path);
+            if (offset > sourceBytes || bytes > sourceBytes - offset) throw std::runtime_error("Domain extent exceeds source");
             if (bytes > selection.cookedDomainCapacityBytes - domainBytes)
                 throw std::runtime_error("Prototype cooked input exceeds domain capacity");
             domainBytes += bytes;
@@ -411,7 +494,7 @@ WriteSceneResultV4 CookAndWriteSceneV4(
             instance.sourcePrimitive = std::uint32_t(domainPaths.size());
             instance.worldTransform = {1,0,0,0,0,1,0,0,0,0,1,0,0,0,0,1};
             imported.instances.push_back(instance);
-            domainPaths.push_back(path);
+            domainPaths.push_back({path, offset, bytes});
         }
         if (!list.eof()) throw std::runtime_error("Cannot read prototype domain list");
     } else if (selection.canonicalInput) {
@@ -445,7 +528,8 @@ WriteSceneResultV4 CookAndWriteSceneV4(
         CookedAssetV4 asset;
         std::string identity;
         if (selection.domainList) {
-            asset = ReadCookedGeometryDomain(domainPaths.at(task.second), selection.cookedDomainCapacityBytes);
+            const auto& domain = domainPaths.at(task.second);
+            asset = ReadCookedGeometryDomain(domain.path, selection.cookedDomainCapacityBytes, domain.offset, domain.bytes);
             if (asset.recipeHash != Sha256(CanonicalRecipeJson(recipe))) throw std::runtime_error("Cooked domain recipe mismatch");
             identity = Hex(asset.assetId);
         } else {
@@ -525,15 +609,23 @@ WriteSceneResultV4 CookAndWriteSceneV4(
 
 void ValidateOegPackV4File(const std::string& path, bool verifyPages) {
     RequireLittleEndian();
-    std::vector<std::uint8_t> bytes = ReadFile(path);
-    if (bytes.size() < sizeof(OegPackHeaderV4)) throw std::runtime_error("pack is shorter than V3 header");
+    const auto fileBytes = FileSize(path);
+    std::ifstream input(path, std::ios::binary);
+    std::vector<std::uint8_t> bytes(sizeof(OegPackHeaderV4));
+    input.read(reinterpret_cast<char*>(bytes.data()), bytes.size());
+    if (!input || fileBytes < sizeof(OegPackHeaderV4)) throw std::runtime_error("pack is shorter than V3 header");
     OegPackHeaderV4 header{}; DecodeRecordV4(bytes.data(), &header);
     if (!std::equal(kOegPackMagicV4.begin(), kOegPackMagicV4.end(), header.magic)) throw std::runtime_error("invalid OEGPACK magic");
-    if (header.formatMajor != 5u || header.formatMinor != 0u) throw std::runtime_error("OEGPACK query geometry requires V5.0; recook source");
-    if (header.endianMarker != kOegPackEndianMarker || header.headerBytes != 256u) throw std::runtime_error("invalid endian/header contract");
+    if (header.formatMajor != kOegPackFormatMajorV4 || header.formatMinor != 0u) throw std::runtime_error("OEGPACK geometry requires V6.0; recook source");
+    if (header.endianMarker != kOegPackEndianMarker || header.headerBytes != kOegPackHeaderBytesV4 ||
+        header.reserved1[0] || header.reserved1[1]) throw std::runtime_error("invalid endian/header contract");
     if (header.pageShift != 18u || header.pageBytes != kGeometryPageBytesV4) throw std::runtime_error("invalid V3 page size contract");
     if (header.flags != 0u || header.defaultCodec != kPageCodecZstdFrame || header.reserved0 != 0u) throw std::runtime_error("header flags/default codec/reserved bytes are invalid");
-    if (header.fileBytes != bytes.size() || header.pageBlobOffset > bytes.size()) throw std::runtime_error("pack file size is inconsistent");
+    if (header.fileBytes != fileBytes || header.pageBlobOffset > fileBytes || header.pageBlobOffset > 512ull * 1024u * 1024u) throw std::runtime_error("pack file size is inconsistent");
+    bytes.resize(std::size_t(header.pageBlobOffset));
+    input.seekg(0);
+    input.read(reinterpret_cast<char*>(bytes.data()), bytes.size());
+    if (!input) throw std::runtime_error("Short resident metadata read");
     if (header.pageBlobOffset % 256u != 0u) throw std::runtime_error("page blob is not 256-byte aligned");
     std::uint64_t previousTableEnd = sizeof(OegPackHeaderV4);
     const auto validateTable = [&](std::uint64_t start, std::uint32_t count, std::uint64_t stride, std::uint64_t alignment, const char* name) {
@@ -553,7 +645,10 @@ void ValidateOegPackV4File(const std::string& path, bool verifyPages) {
     if (header.querySectionBytes < 128u || header.querySectionBytes >= kInvalidId)
         throw std::runtime_error("query section size is invalid");
     validateTable(header.querySectionOffset, std::uint32_t(header.querySectionBytes), 1u, 16u, "query section");
-    const auto blockOffset=AlignUp64(header.querySectionOffset+header.querySectionBytes,16u);
+    if (header.controlSectionBytes < 64u || header.controlSectionBytes > 64u*1024u*1024u)
+        throw std::runtime_error("Invalid G5 control section extent");
+    validateTable(header.controlSectionOffset, std::uint32_t(header.controlSectionBytes), 1u, 16u, "control section");
+    const auto blockOffset=AlignUp64(header.controlSectionOffset+header.controlSectionBytes,16u);
     validateTable(blockOffset,header.pageCount*2u,64u,16u,"asset blocks");
     if (AlignUp64(previousTableEnd,256u)!=header.pageBlobOffset) throw std::runtime_error("Noncanonical block directory extent");
     std::vector<std::uint8_t> metadata(bytes.begin(), bytes.begin() + header.pageBlobOffset);
@@ -646,14 +741,14 @@ void ValidateOegPackV4File(const std::string& path, bool verifyPages) {
         if ((page.flags & ~kGroupBootstrap)!=0u || page.decodedBytes==0u || page.decodedBytes>262144u ||
             page.firstGroup>=groups.size() || page.groupCount==0u) throw std::runtime_error("Invalid geometry page record");
         const auto* geometryBlock=bytes.data()+blockOffset+std::size_t(pageId)*128u;
-        auto decoded=DecodeBlock(bytes,geometryBlock,0u,pageId,previousEnd,verifyPages);
-        auto queryPage=DecodeBlock(bytes,geometryBlock+64u,1u,pageId,previousEnd,verifyPages);
+        auto decoded=DecodeBlock(input,fileBytes,geometryBlock,0u,pageId,previousEnd,verifyPages);
+        auto queryPage=DecodeBlock(input,fileBytes,geometryBlock+64u,1u,pageId,previousEnd,verifyPages);
         if(Word(geometryBlock,44u)!=page.decodedBytes)throw std::runtime_error("Geometry block differs from authenticated page prefix");
         if (!verifyPages) continue;
         const auto queryAt=query.pageOffset+pageId*48u;
         const auto queryDigest=Sha256(queryPage);
         if(!std::equal(queryDigest.begin(),queryDigest.end(),query.bytes+queryAt) || queryPage.size()!=query.word(queryAt+32u) ||
-            queryPage.size()<64u || Word(queryPage.data(),0u)!=0x3450514fu || Word(queryPage.data(),4u)!=4u ||
+            queryPage.size()<64u || Word(queryPage.data(),0u)!=0x3550514fu || Word(queryPage.data(),4u)!=5u ||
             Word(queryPage.data(),8u)!=pageId || Word(queryPage.data(),12u)!=query.word(queryAt+36u) ||
             Word(queryPage.data(),16u)!=queryPage.size() || Word(queryPage.data(),20u)!=64u ||
             Word(queryPage.data(),24u)!=64ull+Word(queryPage.data(),12u)*20ull ||
@@ -680,9 +775,9 @@ void ValidateOegPackV4File(const std::string& path, bool verifyPages) {
         std::vector<std::uint32_t> identityGroupIds;
         std::vector<std::uint32_t> identityPayloadBytes;
         std::vector<Hash256> identityPayloadDigests;
-        for (std::uint32_t groupId = 0u; groupId < groups.size(); ++groupId) {
+        for (std::uint32_t groupId = page.firstGroup; groupId < std::uint64_t(page.firstGroup) + page.groupCount; ++groupId) {
+            if (groupId >= groups.size()) throw std::runtime_error("Page group range exceeds directory");
             const GeometryGroupDirectoryV4& directory = groups[groupId];
-            if (directory.pageId != pageId) continue;
             ++groupsOnPage;
             constexpr std::uint32_t kKnownGroupFlags = kGroupBootstrap | kGroupOpaque | kGroupMask | kGroupBlend | kGroupTwoSided | kGroupSimplificationFallback;
             if ((directory.flags & ~kKnownGroupFlags) != 0u) throw std::runtime_error("group flags are invalid");
@@ -769,7 +864,7 @@ void ValidateOegPackV4File(const std::string& path, bool verifyPages) {
             throw std::runtime_error("decoded page identity mismatch");
         }
     }
-    if (previousEnd != bytes.size()) throw std::runtime_error("pack has trailing or unindexed page bytes");
+    if (previousEnd != fileBytes) throw std::runtime_error("pack has trailing or unindexed page bytes");
     if (verifyPages) {
         if (std::find(decodedGroupPresent.begin(), decodedGroupPresent.end(), 0u) != decodedGroupPresent.end()) throw std::runtime_error("a group payload was not decoded from any page");
         for (const RefineEdge& edge : refineEdges) {

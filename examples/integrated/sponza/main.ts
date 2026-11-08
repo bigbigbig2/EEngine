@@ -277,7 +277,6 @@ function syncEffects(): void {
   renderer.internal_resolution_scale = Number(ui.value("render-scale"));
   renderer.temporal_jitter_enabled = ui.flag("jitter");
   renderer.packed_visibility_hzb_enabled = ui.flag("hzb");
-  renderer.packed_visibility_cone_enabled = ui.flag("cone");
   ui.text("render-scale-value", `${Math.round(renderer.internal_resolution_scale * 100)}%`);
   aoControls.refresh();
   sssrControls.refresh();
@@ -333,7 +332,6 @@ function restore(integrated: boolean): void {
     "fsr3",
     "jitter",
     "hzb",
-    "cone",
     "sun-calendar",
     "aerial-perspective"
   ])
@@ -729,7 +727,6 @@ for (const id of [
   "fsr3",
   "jitter",
   "hzb",
-  "cone",
   "render-scale"
 ])
   ui.onChange(id, () => {
@@ -758,9 +755,6 @@ for (const id of [
         break;
       case "hzb":
         renderer.packed_visibility_hzb_enabled = ui.flag(id);
-        break;
-      case "cone":
-        renderer.packed_visibility_cone_enabled = ui.flag(id);
         break;
       case "jitter":
         renderer.temporal_jitter_enabled = ui.flag(id);

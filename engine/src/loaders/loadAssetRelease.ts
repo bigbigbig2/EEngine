@@ -3,8 +3,12 @@ import { readImageTextureDirectory } from "../assets/ImageTextureProduct.js";
 import { ImageTextureSource } from "../assets/ImageTextureSource.js";
 import { instantiateMaterialProduct, type MaterialProduct } from "../assets/MaterialProduct.js";
 import { readInstanceProduct } from "../assets/InstanceProduct.js";
-import { MemoryRangeReadablePackV5, openOegPackV5, type OegPackV5 } from "../assets/OegPackV5.js";
-import { descriptorFromOegPack } from "../assets/geometry-product/OegPackProductProvider.js";
+import type { GeometryPackDirectory } from "../assets/geometry-product/GeometryProductAnalysis.js";
+import {
+  geometryAnalysisResidentBytes,
+  preparedGeometryAnalysis
+} from "../assets/geometry-product/GeometryProductAnalysis.js";
+import type { GeometryProductDescriptorV1 } from "../assets/geometry-product/GeometryProductV1.js";
 import { cookedAssetPreparation } from "../assets/codec/CookedAssetPreparation.js";
 import { ModelAsset } from "../assets/ModelAsset.js";
 import { ModelDefinition } from "../assets/ModelDefinition.js";
@@ -48,6 +52,7 @@ interface ModelProduct {
     asset: number;
     slot: number;
     source: number;
+    boundsSphere?: readonly [number, number, number, number];
   }[];
 }
 interface GeometryProduct {
@@ -55,6 +60,17 @@ interface GeometryProduct {
   productId: string;
   metadata: string;
   pages: { geometry: string; query: string }[];
+}
+interface PreparedReleaseGeometry {
+  readonly product: GeometryProduct;
+  readonly profiles: readonly import("../gpu/GpuRenderWorld.js").VirtualGeometryGeometryProfile[];
+  readonly pack: GeometryPackDirectory & { readonly descriptor: GeometryProductDescriptorV1 };
+}
+interface GeometryMetadataEntry {
+  readonly controller: AbortController;
+  ready: Promise<PreparedReleaseGeometry>;
+  users: number;
+  charge: number;
 }
 export interface AssetReleaseCellEntry {
   key: string;
@@ -66,6 +82,13 @@ type CellEntry = AssetReleaseCellEntry;
 export interface AssetReleaseSceneOptions {
   /** CPU metadata admission, including the loader's conservative expansion charge. */
   readonly geometryMetadataBytes?: number;
+}
+export interface AssetReleaseAttachment {
+  /** Removes only the CPU membership added by this attachment. Await
+   * Renderer.releaseScene before closing its final Release source owner. */
+  detach(): void;
+  readonly cells: number;
+  readonly placements: number;
 }
 interface CellProduct {
   schema: "eengine-cell-product-v1";
@@ -88,16 +111,22 @@ export class AssetReleaseScene {
   #imageMetadataBytes = 0;
   readonly #models = new Map<number, Promise<ModelAsset>>();
   readonly #modelUsers = new Map<number, number>();
-  readonly #geometryUsers = new Map<string, number>();
-  readonly #geometryCharges = new Map<string, number>();
   readonly #retirements = new Set<Promise<void>>();
   readonly #retirementErrors: unknown[] = [];
   #closing: Promise<void> | undefined;
   #metadataBytes = 0;
-  readonly #geometry = new Map<string, Promise<{ product: GeometryProduct; pack: OegPackV5 }>>();
+  #modelDirectoryBytes = 0;
+  readonly #geometry = new Map<string, GeometryMetadataEntry>();
   readonly #active = new Map<
     string,
-    { scene: Scene; sets: InstanceSet[]; ids: Uint32Array[]; runtimeIds: Float64Array[]; models: number[]; blocks: number[] }
+    {
+      scene: Scene;
+      sets: InstanceSet[];
+      ids: Uint32Array[];
+      runtimeIds: Float64Array[];
+      models: number[];
+      blocks: number[];
+    }
   >();
   readonly #epochs = new Map<string, number>();
   readonly #activeIds = new Set<number>();
@@ -263,16 +292,94 @@ export class AssetReleaseScene {
     ]);
   }
 
-  #releaseGeometry(id: string): void {
-    const users = (this.#geometryUsers.get(id) ?? 1) - 1;
-    if (users) {
-      this.#geometryUsers.set(id, users);
-      return;
+  #acquireGeometry(id: string): { ready: Promise<PreparedReleaseGeometry>; release(): void } {
+    let entry = this.#geometry.get(id);
+    if (!entry) {
+      const controller = new AbortController();
+      const combined = AbortSignal.any([controller.signal, this.#abort.signal]);
+      const owned: GeometryMetadataEntry = {
+        controller,
+        users: 0,
+        charge: 0,
+        ready: Promise.resolve(undefined as unknown as PreparedReleaseGeometry)
+      };
+      owned.ready = (async () => {
+        try {
+          const product = await this.release.json<GeometryProduct>(id, 8 * 1024 ** 2, combined);
+          if (product.schema !== "eengine-geometry-release-v1" || !Array.isArray(product.pages))
+            throw new Error("Invalid geometry release product");
+          const location = await this.release.location(product.metadata, combined);
+          const charge = location.bytes * 12;
+          if (this.#metadataBytes + this.#modelDirectoryBytes + charge > this.geometryMetadataLimit)
+            throw new RangeError("Release Geometry CPU metadata exceeds configured admission budget");
+          owned.charge = charge;
+          this.#metadataBytes += charge;
+          const bytes = await this.release.read(product.metadata, 64 * 1024 ** 2, combined);
+          const pack = await cookedAssetPreparation().openGeometryMetadata(bytes, combined);
+          combined.throwIfAborted();
+          const actual =
+            geometryAnalysisResidentBytes(pack.descriptor) +
+            4096 +
+            pack.assets.length * 256 +
+            pack.groups.length * 128 +
+            pack.pages.length * 512 +
+            pack.vertexFormats.length * 128;
+          if (this.#metadataBytes + this.#modelDirectoryBytes - charge + actual > this.geometryMetadataLimit)
+            throw new RangeError("Release Geometry derived CPU metadata exceeds configured budget");
+          this.#metadataBytes += actual - charge;
+          owned.charge = actual;
+          if (
+            pack.header.productId !== product.productId ||
+            product.pages.length !== pack.pages.length ||
+            product.pages.some(
+              (page, index) =>
+                page.geometry !== pack.pages[index]!.geometry.blobId ||
+                page.query !== pack.pages[index]!.query.blobId
+            )
+          )
+            throw new Error("Geometry release/Native descriptor identity mismatch");
+          const masks = preparedGeometryAnalysis(pack.descriptor)!.attributeMasks;
+          const profiles = Object.freeze(
+            Array.from(masks, (mask) =>
+              Object.freeze({
+                hasNormal: true,
+                hasTangent: !!(mask & 4),
+                hasUv0: !!(mask & 8),
+                hasUv1: !!(mask & 16),
+                hasUv2: false,
+                hasAuthoredVertexColor: !!(mask & 32)
+              })
+            )
+          );
+          return { product, pack, profiles };
+        } catch (error) {
+          if (owned.charge) {
+            this.#metadataBytes -= owned.charge;
+            owned.charge = 0;
+          }
+          if (this.#geometry.get(id) === owned) this.#geometry.delete(id);
+          throw error;
+        }
+      })();
+      void owned.ready.catch(() => undefined);
+      this.#geometry.set(id, owned);
+      entry = owned;
     }
-    this.#geometryUsers.delete(id);
-    this.#geometry.delete(id);
-    this.#metadataBytes -= this.#geometryCharges.get(id) ?? 0;
-    this.#geometryCharges.delete(id);
+    const owned = entry;
+    owned.users++;
+    let released = false;
+    return {
+      ready: owned.ready,
+      release: () => {
+        if (released) return;
+        released = true;
+        if (--owned.users !== 0) return;
+        owned.controller.abort(new Error("Last model metadata reader retired"));
+        if (this.#geometry.get(id) === owned) this.#geometry.delete(id);
+        this.#metadataBytes -= owned.charge;
+        owned.charge = 0;
+      }
+    };
   }
 
   async *cells(signal?: AbortSignal): AsyncGenerator<CellEntry> {
@@ -299,9 +406,7 @@ export class AssetReleaseScene {
   async #model(
     index: number,
     signal: AbortSignal,
-    modelProducts: ReadonlyMap<string, Uint8Array>,
-    geometryProducts: ReadonlyMap<string, Uint8Array>,
-    geometryMetadata: ReadonlyMap<string, Uint8Array>
+    modelProducts: ReadonlyMap<string, Uint8Array>
   ): Promise<ModelAsset> {
     if (!Number.isInteger(index) || !this.product.models[index])
       throw new Error("Cell references an undeclared model");
@@ -309,9 +414,8 @@ export class AssetReleaseScene {
     if (!pending) {
       pending = (async () => {
         const bytes = modelProducts.get(this.product.models[index]!);
-        if (!bytes || bytes.length > 256 * 1024) {
+        if (!bytes || bytes.length > 256 * 1024)
           throw new RangeError("Model Product is unavailable or exceeds read budget");
-        }
         const model = JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(bytes)) as ModelProduct;
         if (
           model.schema !== "eengine-model-product-v2" ||
@@ -337,223 +441,207 @@ export class AssetReleaseScene {
           )
         )
           throw new Error("Invalid Model Product binding");
-        this.#geometryUsers.set(model.geometry, (this.#geometryUsers.get(model.geometry) ?? 0) + 1);
-        const acquiredMaterials: number[] = [];
-        try {
-          let geometry = this.#geometry.get(model.geometry);
-          if (!geometry) {
-            geometry = (async () => {
-              const encoded = geometryProducts.get(model.geometry);
-              if (!encoded) throw new Error("Geometry dependency is missing from activation frontier");
-              const product = JSON.parse(
-                new TextDecoder("utf-8", { fatal: true }).decode(encoded)
-              ) as GeometryProduct;
-              if (product.schema !== "eengine-geometry-release-v1")
-                throw new Error("Invalid geometry release product");
-              const location = await this.release.location(product.metadata, this.#abort.signal);
-              const charge = location.bytes * 6;
-              if (this.#metadataBytes + charge > this.geometryMetadataLimit)
-                throw new RangeError(
-                  `Release Geometry CPU metadata exceeds configured ${this.geometryMetadataLimit} byte budget`
-                );
-              this.#metadataBytes += charge;
-              this.#geometryCharges.set(model.geometry, charge);
-              try {
-                const metadata = geometryMetadata.get(product.metadata);
-                if (!metadata) throw new Error("Geometry metadata is missing from activation frontier");
-                // Multiple models can finish IO together. Do not parse an
-                // entire frontier in one microtask chain on the UI thread.
-                await new Promise<void>((resolve) => setTimeout(resolve, 0));
-                const pack = await openOegPackV5(new MemoryRangeReadablePackV5(metadata));
-                if (
-                  pack.header.productId !== product.productId ||
-                  product.pages.length !== pack.pages.length ||
-                  product.pages.some(
-                    (page, i) =>
-                      page.geometry !== pack.pages[i]!.geometry.blobId ||
-                      page.query !== pack.pages[i]!.query.blobId
-                  )
-                )
-                  throw new Error("Geometry release/Native descriptor identity mismatch");
-                return { product, pack };
-              } catch (error) {
-                this.#metadataBytes -= charge;
-                this.#geometryCharges.delete(model.geometry);
-                throw error;
-              }
-            })();
-            this.#geometry.set(model.geometry, geometry);
-            const owned = geometry;
-            void geometry.catch(() => {
-              if (this.#geometry.get(model.geometry) === owned) this.#geometry.delete(model.geometry);
-            });
-          }
-          const { product, pack } = await geometry;
-          if (model.domains.some((domain) => domain.asset >= pack.assets.length))
-            throw new Error("Model geometry asset is out of bounds");
-          if (
-            new Set(model.domains.map((domain) => domain.asset)).size !== pack.assets.length ||
-            new Set(model.domains.map((domain) => domain.source)).size !== model.domains.length
-          ) {
-            throw new Error("Model prototype domain/source dictionary is incomplete or duplicated");
-          }
-          const descriptor = descriptorFromOegPack(pack),
-            preparation = cookedAssetPreparation(),
-            owner = this;
-          const provider = {
-            async *revisions(sourceSignal?: AbortSignal) {
-              const session = preparation.openSession(),
-                controller = new AbortController();
-              const registration: CookedGeometryRegistration = {
-                descriptor,
-                pages: pack.pages,
-                groups: pack.groups,
-                formats: pack.vertexFormats,
-                url: owner.release.url,
-                init: {},
-                verifyPageSha256: true
-              };
-              let released = false;
-              const source: GeometryProductRevisionSourceV1 = {
-                descriptor,
-                replayable: true,
-                readPage: async (id, readSignal) => (await source.readPages!([id], readSignal))[0]!,
-                readPages: async (ids, readSignal, priority = 0) => {
-                  if (released || ids.length > 64)
-                    throw new Error("Geometry source released/batch too large");
-                  const combined = AbortSignal.any([
-                    controller.signal,
-                    owner.#abort.signal,
-                    ...(sourceSignal ? [sourceSignal] : []),
-                    ...(readSignal ? [readSignal] : [])
-                  ]);
-                  const locations: NonNullable<CookedRangeSpan["locations"]>[number][] = [];
-                  for (const id of Array.from(ids)) {
-                    const page = product.pages[id];
-                    if (!page) throw new Error("Undeclared geometry page");
-                    const g = await owner.release.location(page.geometry, combined),
-                      q = await owner.release.location(page.query, combined);
-                    const adjacent =
-                      g.uri === q.uri && BigInt(g.offset) + BigInt(g.bytes) === BigInt(q.offset);
-                    locations.push({
-                      pageId: id,
-                      url: g.uri,
-                      offset: g.offset,
-                      bytes: g.bytes + q.bytes,
-                      ...(adjacent ? {} : { queryUrl: q.uri, queryOffset: q.offset, geometryBytes: g.bytes })
-                    });
-                  }
-                  const startedMs = owner.release.observeAccess ? performance.now() : 0;
-                  const pages = await preparation.readGeometry(
-                    session,
-                    registration,
-                    ids,
-                    combined,
-                    priority,
-                    locations
-                  );
-                  if (owner.release.observeAccess)
-                    for (const location of locations) {
-                      const page = product.pages[location.pageId]!;
-                      owner.release.observeAccess({
-                        ids: [page.geometry, page.query],
-                        kind: "geometry-query",
-                        priority,
-                        cacheHit: false,
-                        bytes: location.bytes,
-                        usefulBytes: location.bytes,
-                        ranges: location.queryUrl ? 2 : 1,
-                        accessUnit: `${product.productId}/${location.pageId}`,
-                        page: location.pageId,
-                        startedMs,
-                        completedMs: performance.now()
-                      });
-                    }
-                  return pages;
-                },
-                release() {
-                  if (!released) {
-                    released = true;
-                    controller.abort();
-                    preparation.closeSession(session);
-                  }
-                }
-              };
-              yield source;
-            }
-          };
-          const materials: StandardMaterial[] = [];
-          for (const index of model.materials) {
-            materials.push(await this.#material(index));
-            acquiredMaterials.push(index);
-          }
-          const definition = new ModelDefinition({
-            nodes: [{ id: 0, parentId: null, localMatrix: mat4Identity() }],
-            primitives: model.domains.map((domain) => ({
-              nodeId: 0,
-              geometryIndex: domain.asset,
-              materialSlot: domain.slot,
-              flags: 7,
-              sourcePrimitive: domain.source
-            })),
-            materials: materials.map((material, slot) => ({
+        const charge = bytes.byteLength * 4 + model.domains.length * 512 + 4096;
+        if (this.#metadataBytes + this.#modelDirectoryBytes + charge > this.geometryMetadataLimit)
+          throw new RangeError("Release lightweight model directory exceeds configured CPU budget");
+        const definition = new ModelDefinition({
+          nodes: [{ id: 0, parentId: null, localMatrix: mat4Identity() }],
+          primitives: model.domains.map((domain) => ({
+            nodeId: 0,
+            geometryIndex: domain.asset,
+            materialSlot: domain.slot,
+            flags: 7,
+            sourcePrimitive: domain.source,
+            ...(domain.boundsSphere ? { boundsSphere: domain.boundsSphere } : {})
+          })),
+          materials: model.materials.map((index, slot) => {
+            const instance = this.materialProduct.instances[index]!;
+            const material = this.materialProduct.definitions[instance.definition];
+            if (!material) throw new Error("Model lightweight material definition is missing");
+            return {
               materialIndex: slot,
-              alphaMode:
-                material.transparency_mode === 1
-                  ? "MASK"
-                  : material.transparency_mode === 2
-                    ? "BLEND"
-                    : "OPAQUE",
-              doubleSided: material.draw_side === 1,
+              alphaMode: material.alphaMode === 1 ? "MASK" : material.alphaMode === 2 ? "BLEND" : "OPAQUE",
+              doubleSided: material.side === 1,
               baseColorFactor: [1, 1, 1, 1],
               metallicFactor: 1,
               roughnessFactor: 1,
               emissiveFactor: [0, 0, 0],
-              alphaCutoff: 0.5,
-              unlit: material.is_unlit
-            }))
-          });
-          return ModelAsset.from(definition, {
-            store: new MemoryWebGeometryPageSpillStoreV1({ maxBytes: 32 * 1024 ** 2 }),
-            task: { provider, finish: async () => {}, release: () => {} },
-            mapProduct: async () => ({
-              materials,
-              profiles: pack.assets.map((record) => {
-                let mask = 3;
-                const query = new DataView(
-                  pack.queryIndex.buffer,
-                  pack.queryIndex.byteOffset,
-                  pack.queryIndex.byteLength
-                );
-                const groups = query.getUint32(64, true);
-                for (let group = record.groupBegin; group < record.groupBegin + record.groupCount; group++) {
-                  const format = query.getUint32(groups + group * 64 + 16, true);
-                  mask |= pack.vertexFormats[format]!.attributeMask;
+              alphaCutoff: instance.alphaCutoff,
+              unlit: material.unlit
+            };
+          })
+        });
+        const appearances = new WeakMap<
+          GeometryProductDescriptorV1,
+          {
+            materials: readonly StandardMaterial[];
+            profiles: readonly import("../gpu/GpuRenderWorld.js").VirtualGeometryGeometryProfile[];
+          }
+        >();
+        const createTask = (): import("../assets/ModelAsset.js").ModelProductTask => {
+          const controller = new AbortController();
+          let geometry: { ready: Promise<PreparedReleaseGeometry>; release(): void } | undefined;
+          const acquiredMaterials: number[] = [];
+          const materialReads: Promise<StandardMaterial>[] = [];
+          let stopped = false;
+          const owner = this;
+          const provider = {
+            async *revisions(sourceSignal?: AbortSignal): AsyncIterable<GeometryProductRevisionSourceV1> {
+              const combined = AbortSignal.any([
+                controller.signal,
+                owner.#abort.signal,
+                ...(sourceSignal ? [sourceSignal] : [])
+              ]);
+              geometry = owner.#acquireGeometry(model.geometry);
+              const { product, pack, profiles } = await geometry.ready;
+              combined.throwIfAborted();
+              if (
+                model.domains.some((domain) => domain.asset >= pack.assets.length) ||
+                new Set(model.domains.map((domain) => domain.asset)).size !== model.domains.length ||
+                new Set(model.domains.map((domain) => domain.source)).size !== model.domains.length
+              )
+                throw new Error("Model prototype dictionary is incomplete or duplicated");
+              const descriptor = pack.descriptor,
+                preparation = cookedAssetPreparation();
+              const pagesProvider = {
+                async *revisions(sourceSignal?: AbortSignal) {
+                  const session = preparation.openSession(),
+                    controller = new AbortController();
+                  const registration: CookedGeometryRegistration = {
+                    descriptor,
+                    pages: pack.pages,
+                    groups: pack.groups,
+                    formats: pack.vertexFormats,
+                    url: owner.release.url,
+                    init: {},
+                    verifyPageSha256: true
+                  };
+                  let released = false;
+                  const source: GeometryProductRevisionSourceV1 = {
+                    descriptor,
+                    replayable: true,
+                    readPage: async (id, readSignal, priority, purpose) =>
+                      (await source.readPages!([id], readSignal, priority, purpose))[0]!,
+                    readPages: async (ids, readSignal, priority = 0, purpose = "query") => {
+                      if (released || ids.length > 64)
+                        throw new Error("Geometry source released/batch too large");
+                      const combined = AbortSignal.any([
+                        controller.signal,
+                        owner.#abort.signal,
+                        ...(sourceSignal ? [sourceSignal] : []),
+                        ...(readSignal ? [readSignal] : [])
+                      ]);
+                      const locations: NonNullable<CookedRangeSpan["locations"]>[number][] = [];
+                      for (const id of Array.from(ids)) {
+                        const page = product.pages[id];
+                        if (!page) throw new Error("Undeclared geometry page");
+                        const g = await owner.release.location(page.geometry, combined);
+                        if (purpose === "render") {
+                          locations.push({ pageId: id, url: g.uri, offset: g.offset, bytes: g.bytes });
+                          continue;
+                        }
+                        const q = await owner.release.location(page.query, combined);
+                        const adjacent =
+                          g.uri === q.uri && BigInt(g.offset) + BigInt(g.bytes) === BigInt(q.offset);
+                        locations.push({
+                          pageId: id,
+                          url: g.uri,
+                          offset: g.offset,
+                          bytes: g.bytes + q.bytes,
+                          ...(adjacent
+                            ? {}
+                            : { queryUrl: q.uri, queryOffset: q.offset, geometryBytes: g.bytes })
+                        });
+                      }
+                      const startedMs = owner.release.observeAccess ? performance.now() : 0;
+                      const pages = await preparation.readGeometry(
+                        session,
+                        registration,
+                        ids,
+                        combined,
+                        priority,
+                        locations,
+                        purpose
+                      );
+                      if (owner.release.observeAccess)
+                        for (const location of locations) {
+                          const page = product.pages[location.pageId]!;
+                          owner.release.observeAccess({
+                            ids: purpose === "query" ? [page.geometry, page.query] : [page.geometry],
+                            kind: purpose === "query" ? "geometry-query" : "geometry",
+                            priority,
+                            cacheHit: false,
+                            bytes: location.bytes,
+                            usefulBytes: location.bytes,
+                            ranges: location.queryUrl ? 2 : 1,
+                            accessUnit: `${product.productId}/${location.pageId}`,
+                            page: location.pageId,
+                            startedMs,
+                            completedMs: performance.now()
+                          });
+                        }
+                      return pages;
+                    },
+                    release() {
+                      if (!released) {
+                        released = true;
+                        controller.abort();
+                        preparation.closeSession(session);
+                      }
+                    }
+                  };
+                  yield source;
                 }
-                return {
-                  hasNormal: true,
-                  hasTangent: !!(mask & 4),
-                  hasUv0: !!(mask & 8),
-                  hasUv1: !!(mask & 16),
-                  hasUv2: false,
-                  hasAuthoredVertexColor: !!(mask & 32)
-                };
-              })
-            }),
-            release: () => {
-              for (const index of acquiredMaterials) this.#releaseMaterial(index);
-              this.#releaseGeometry(model.geometry);
+              };
+
+              const materials: StandardMaterial[] = [];
+              for (const index of model.materials) {
+                combined.throwIfAborted();
+                const read = owner.#material(index).then((material) => {
+                  acquiredMaterials.push(index);
+                  return material;
+                });
+                materialReads.push(read);
+                materials.push(await read);
+              }
+              combined.throwIfAborted();
+              appearances.set(descriptor, { materials, profiles });
+              yield* pagesProvider.revisions(combined);
             }
-          });
-        } catch (error) {
-          for (const index of acquiredMaterials) this.#releaseMaterial(index);
-          this.#releaseGeometry(model.geometry);
-          throw error;
-        }
+          };
+          return {
+            provider,
+            finish: async () => {},
+            release: async () => {
+              if (stopped) return;
+              stopped = true;
+              controller.abort(new Error("Model metadata task retired"));
+              geometry?.release();
+              await Promise.allSettled(materialReads);
+              for (const index of acquiredMaterials) owner.#releaseMaterial(index);
+            }
+          };
+        };
+        const asset = ModelAsset.from(definition, {
+          store: new MemoryWebGeometryPageSpillStoreV1({ maxBytes: 32 * 1024 ** 2 }),
+          task: createTask(),
+          recreateTask: createTask,
+          mapProduct: async (source) => {
+            const appearance = appearances.get(source.descriptor);
+            if (!appearance) throw new Error("Model source has no matching prepared appearance");
+            return appearance;
+          },
+          release: () => {
+            this.#modelDirectoryBytes -= charge;
+          }
+        });
+        this.#modelDirectoryBytes += charge;
+        return asset;
       })();
       this.#models.set(index, pending);
-      pending.catch(() => {
-        if (this.#models.get(index) === pending) this.#models.delete(index);
+      const owned = pending;
+      void pending.catch(() => {
+        if (this.#models.get(index) === owned) this.#models.delete(index);
       });
     }
     const model = await pending;
@@ -563,6 +651,36 @@ export class AssetReleaseScene {
 
   async activateCell(entry: CellEntry, scene: Scene, signal?: AbortSignal): Promise<void> {
     await this.#activate(entry, entry.key, scene, signal);
+  }
+
+  /** Attach complete lightweight authored membership once. Geometry metadata,
+   * materials/images and GPU pages are admitted later by Renderer model demand;
+   * turning a View never calls this method or edits Scene membership. */
+  async attach(scene: Scene, signal?: AbortSignal): Promise<AssetReleaseAttachment> {
+    const keys: string[] = [];
+    let placements = 0;
+    try {
+      for await (const cell of this.cells(signal)) {
+        await this.activateCell(cell, scene, signal);
+        keys.push(cell.key);
+        placements += cell.count;
+      }
+      if (placements !== this.product.placements)
+        throw new Error("Complete scene directory omitted authored placements");
+      let detached = false;
+      return Object.freeze({
+        cells: keys.length,
+        placements,
+        detach: () => {
+          if (detached) return;
+          detached = true;
+          for (const key of keys) this.deactivateCell(key);
+        }
+      });
+    } catch (error) {
+      for (const key of keys) this.deactivateCell(key);
+      throw error;
+    }
   }
 
   /** Activate an authenticated contiguous block range without admitting the
@@ -575,8 +693,13 @@ export class AssetReleaseScene {
     scene: Scene,
     signal?: AbortSignal
   ): Promise<string> {
-    if (!Number.isSafeInteger(firstBlock) || firstBlock < 0 ||
-        !Number.isSafeInteger(blockCount) || blockCount < 1 || blockCount > 32) {
+    if (
+      !Number.isSafeInteger(firstBlock) ||
+      firstBlock < 0 ||
+      !Number.isSafeInteger(blockCount) ||
+      blockCount < 1 ||
+      blockCount > 32
+    ) {
       throw new RangeError("Cell activation range must contain 1..32 blocks");
     }
     const key = `${entry.key}/blocks/${firstBlock}/${blockCount}`;
@@ -594,7 +717,8 @@ export class AssetReleaseScene {
   ): Promise<string> {
     const indices = [...blockIndices].sort((a, b) => a - b);
     if (
-      indices.length < 1 || indices.length > 32 ||
+      indices.length < 1 ||
+      indices.length > 32 ||
       indices.some((value, i) => !Number.isSafeInteger(value) || value < 0 || value === indices[i - 1])
     ) {
       throw new RangeError("Cell activation must select 1..32 distinct block indices");
@@ -609,10 +733,16 @@ export class AssetReleaseScene {
     if (!cached) {
       const location = await this.release.location(entry.blob, signal);
       const value = await this.release.json<CellProduct>(
-        entry.blob, 1024 * 1024, signal,
+        entry.blob,
+        1024 * 1024,
+        signal,
         this.release.observeAccess ? { cell: entry.key } : undefined
       );
-      if (value.schema !== "eengine-cell-product-v1" || !Array.isArray(value.blocks) || value.blocks.length > 65536) {
+      if (
+        value.schema !== "eengine-cell-product-v1" ||
+        !Array.isArray(value.blocks) ||
+        value.blocks.length > 65536
+      ) {
         throw new Error("Invalid cell product directory");
       }
       signal.throwIfAborted();
@@ -681,7 +811,7 @@ export class AssetReleaseScene {
         identities = new Set<number>();
       let publishing = false;
       try {
-        for (let first = 0; first < blocks.length;) {
+        for (let first = 0; first < blocks.length; ) {
           const frontier = blocks.slice(first, first + 32);
           const instanceLocations = await Promise.all(
             frontier.map((block) => this.release.location(block.blob, combined))
@@ -728,57 +858,6 @@ export class AssetReleaseScene {
           if (products.status === "rejected") {
             throw products.reason;
           }
-          const geometryIds = new Set<string>();
-          for (const bytes of products.value.values()) {
-            const model = JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(bytes)) as ModelProduct;
-            if (model.schema !== "eengine-model-product-v2" || typeof model.geometry !== "string") {
-              throw new Error("Invalid Model Product dependency");
-            }
-            if (!this.#geometry.has(model.geometry)) geometryIds.add(model.geometry);
-          }
-          const geometryProducts = await this.release.readMany([...geometryIds], combined, context);
-          const metadataIds = new Set<string>();
-          for (const bytes of geometryProducts.values()) {
-            const product = JSON.parse(
-              new TextDecoder("utf-8", { fatal: true }).decode(bytes)
-            ) as GeometryProduct;
-            if (product.schema !== "eengine-geometry-release-v1" || typeof product.metadata !== "string") {
-              throw new Error("Invalid Geometry Product dependency");
-            }
-            metadataIds.add(product.metadata);
-          }
-          // The retained-metadata ledger also bounds this temporary frontier.
-          const geometryMetadata = new Map<string, Uint8Array>();
-          const locations = await Promise.all(
-            [...metadataIds].map((id) => this.release.location(id, combined))
-          );
-          let metadataBatch: string[] = [],
-            metadataBytes = 0;
-          const flush = async () => {
-            for (const [id, bytes] of await this.release.readMany(metadataBatch, combined, context))
-              geometryMetadata.set(id, bytes);
-            metadataBatch = [];
-            metadataBytes = 0;
-          };
-          let frontierBytes = 0;
-          for (const location of locations) {
-            frontierBytes += location.bytes;
-            if (this.#metadataBytes + frontierBytes * 6 > this.geometryMetadataLimit) {
-              throw new RangeError("Activation metadata frontier exceeds CPU capacity");
-            }
-            if (location.bytes > 8 * 1024 ** 2) {
-              await flush();
-              geometryMetadata.set(
-                location.id,
-                await this.release.read(location.id, 64 * 1024 ** 2, combined, context)
-              );
-              continue;
-            }
-            if (metadataBytes + location.bytes > 8 * 1024 ** 2) await flush();
-            metadataBatch.push(location.id);
-            metadataBytes += location.bytes;
-          }
-          await flush();
           const inputs = batch.map((block) => {
             const bytes = payloads.value.get(block.blob)!;
             if (bytes.length > 512 * 1024) {
@@ -802,9 +881,7 @@ export class AssetReleaseScene {
           for (const block of batch) {
             this.#modelUsers.set(block.model, (this.#modelUsers.get(block.model) ?? 0) + 1);
             models.push(block.model);
-            pendingModels.push(
-              this.#model(block.model, combined, products.value, geometryProducts, geometryMetadata)
-            );
+            pendingModels.push(this.#model(block.model, combined, products.value));
           }
           const prepared = await Promise.allSettled(pendingModels);
           for (const model of prepared) {
@@ -873,7 +950,10 @@ export class AssetReleaseScene {
       return;
     }
     const removed = new Set(blockIndices);
-    if (removed.size !== blockIndices.length || blockIndices.some(index => !active.blocks.includes(index))) {
+    if (
+      removed.size !== blockIndices.length ||
+      blockIndices.some((index) => !active.blocks.includes(index))
+    ) {
       throw new RangeError("Cannot retire an undeclared or duplicate active block");
     }
     for (let i = active.blocks.length - 1; i >= 0; i--) {
@@ -969,6 +1049,7 @@ export class AssetReleaseScene {
       loading: this.#loading.size,
       models: this.#models.size,
       geometryMetadataBytes: this.#metadataBytes,
+      modelDirectoryBytes: this.#modelDirectoryBytes,
       geometryMetadataLimit: this.geometryMetadataLimit,
       cellDirectoryBytes: this.#cellDirectoryBytes,
       imageMetadataBytes: this.#imageMetadataBytes,

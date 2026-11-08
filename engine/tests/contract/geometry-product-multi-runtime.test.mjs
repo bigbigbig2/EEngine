@@ -11,12 +11,6 @@ const { GeometryProductMultiRuntimeV1 } = await import("../../.test-dist/gpu/Geo
 const { unpackGeometryProductTableRecordV1 } = await import(
   "../../.test-dist/gpu/GeometryProductGpuAbiV1.js"
 );
-const { HIERARCHICAL_VIRTUAL_WORK_GENERATION_WGSL } = await import(
-  "../../.test-dist/shaders/hierarchical_work_generation.js"
-);
-const { VIRTUAL_GEOMETRY_MESHLET_WORK_WGSL } = await import(
-  "../../.test-dist/shaders/virtual_geometry_work.js"
-);
 const {
   GPU_INSTANCE_RECORD_OFFSETS,
   GPU_INSTANCE_RECORD_STRIDE,
@@ -354,18 +348,4 @@ test("scene metadata relocates every second-Product range into one authoritative
   assert.ok(tableWrite(device, metadata, pageLocationsOffset + 2 * 16));
   assert.ok(tableWrite(device, metadata, pageLocationsOffset + 3 * 16));
   runtime.destroy();
-});
-
-test("multi-Product GPU work uses global demand-mask pages and per-instance generation", () => {
-  assert.match(
-    HIERARCHICAL_VIRTUAL_WORK_GENERATION_WGSL,
-    /mask,\s*asset\.page_begin \+ page_id,\s*mask_word_count/u,
-  );
-  assert.match(VIRTUAL_GEOMETRY_MESHLET_WORK_WGSL, /product_instances\[visible\.instance_record_index\]/u);
-  assert.match(VIRTUAL_GEOMETRY_MESHLET_WORK_WGSL, /product_instances: array<EEngineInstanceRecord>/u);
-  assert.doesNotMatch(VIRTUAL_GEOMETRY_MESHLET_WORK_WGSL, /EEngineGpuInstanceRecord/u);
-  assert.match(
-    VIRTUAL_GEOMETRY_MESHLET_WORK_WGSL,
-    /visible\.geometry_record_index,\s*eengine_instance_geometry_generation\(instance\)/u,
-  );
 });

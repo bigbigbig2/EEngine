@@ -25,6 +25,9 @@ export interface ModelContentSource {
   readonly store: WebGeometryPageSpillStoreV1;
   readonly task: ModelProductTask;
   readonly createVariant?: (materials: readonly GlbCookMaterialDomain[]) => ModelProductTask;
+  /** Immutable offline inputs can reopen after the last geometry reader retires,
+   * keeping authored Model handles independent of metadata working-set RAM. */
+  readonly recreateTask?: () => ModelProductTask;
   readImageSource?(
     imageIndex: number,
     signal?: AbortSignal
@@ -106,6 +109,8 @@ class ModelContent {
   readonly identity: object = Object.freeze({});
   readonly #variants = new Map<string, ReusableGeometryProducts>();
   readonly #renderVariants = new Map<string, ModelInstanceContent>();
+  readonly #variantReaders = new Map<string, number>();
+  readonly #variantRetirements = new Set<Promise<void>>();
   #references = 0;
   #disposed = false;
   get disposed(): boolean {
@@ -176,7 +181,8 @@ class ModelContent {
       this.source.store,
       () => task.finish(),
       () => task.release(),
-      false
+      false,
+      true
     );
   }
   retain(): () => void {
@@ -196,13 +202,26 @@ class ModelContent {
     if (!products) {
       if (this.#variants.size >= (this.source.maxVariants ?? 8))
         throw new RangeError("Model geometry variant capacity exceeded");
-      if (!this.source.createVariant)
-        throw new Error("Prepared model has no source for an incompatible geometry variant");
-      products = this.products(this.source.createVariant(structuredClone(materials)));
+      const defaultVariant = key === this.key(this.definition.materials);
+      if (defaultVariant && this.source.recreateTask) {
+        products = this.products(this.source.recreateTask());
+      } else {
+        if (!this.source.createVariant)
+          throw new Error("Prepared model has no source for an incompatible geometry variant");
+        products = this.products(this.source.createVariant(structuredClone(materials)));
+      }
       this.#variants.set(key, products);
     }
-    const release = this.retain(),
+    const owned = products;
+    const release = this.retain();
+    let lease: ReturnType<ReusableGeometryProducts["acquire"]>;
+    try {
       lease = products.acquire();
+    } catch (error) {
+      release();
+      throw error;
+    }
+    this.#variantReaders.set(key, (this.#variantReaders.get(key) ?? 0) + 1);
     let closed = false;
     return Object.freeze({
       revisions: (signal?: AbortSignal) => lease.revisions(signal),
@@ -211,6 +230,21 @@ class ModelContent {
         if (!closed) {
           closed = true;
           lease.release();
+          const readers = this.#variantReaders.get(key)! - 1;
+          if (readers > 0) this.#variantReaders.set(key, readers);
+          else {
+            this.#variantReaders.delete(key);
+            if (this.source.recreateTask && this.#variants.get(key) === owned) {
+              this.#variants.delete(key);
+              owned.release();
+              const retirement = owned.waitForRelease();
+              this.#variantRetirements.add(retirement);
+              void retirement.then(
+                () => this.#variantRetirements.delete(retirement),
+                () => {}
+              );
+            }
+          }
           release();
         }
       }
@@ -233,9 +267,10 @@ class ModelContent {
   }
   private async cleanup(): Promise<void> {
     try {
-      const results = await Promise.allSettled(
-        [...this.#variants.values()].map((value) => value.waitForRelease())
-      );
+      const results = await Promise.allSettled([
+        ...[...this.#variants.values()].map((value) => value.waitForRelease()),
+        ...this.#variantRetirements
+      ]);
       const errors = results
         .filter((result): result is PromiseRejectedResult => result.status === "rejected")
         .map((result) => result.reason);

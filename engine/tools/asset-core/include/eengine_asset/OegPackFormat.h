@@ -10,10 +10,10 @@ namespace eengine::asset {
 
 inline constexpr std::array<std::uint8_t, 8> kOegPackMagicV4 = {
     'O', 'E', 'G', 'P', 'A', 'C', 'K', 0};
-inline constexpr std::uint32_t kOegPackFormatMajorV4 = 5u;
+inline constexpr std::uint32_t kOegPackFormatMajorV4 = 6u;
 inline constexpr std::uint32_t kOegPackFormatMinorV4 = 0u;
 inline constexpr std::uint32_t kOegPackEndianMarker = 0x01020304u;
-inline constexpr std::uint32_t kOegPackHeaderBytesV4 = 256u;
+inline constexpr std::uint32_t kOegPackHeaderBytesV4 = 288u;
 
 enum GeometryPageCodecV4 : std::uint32_t {
     kPageCodecRaw256K = 0u,
@@ -54,6 +54,9 @@ struct OegPackHeaderV4 {
     std::uint64_t querySectionOffset;
     std::uint64_t querySectionBytes;
     std::uint8_t productId[32];
+    std::uint64_t controlSectionOffset;
+    std::uint64_t controlSectionBytes;
+    std::uint64_t reserved1[2];
 };
 
 struct GeometryAssetRecordV4 {
@@ -90,7 +93,7 @@ struct GeometryPageDirectoryV4 {
     std::uint64_t reserved1;
 };
 
-static_assert(sizeof(OegPackHeaderV4) == 256u);
+static_assert(sizeof(OegPackHeaderV4) == kOegPackHeaderBytesV4);
 static_assert(offsetof(OegPackHeaderV4, assetDirectoryOffset) == 72u);
 static_assert(offsetof(OegPackHeaderV4, recipeHash) == 144u);
 static_assert(sizeof(GeometryAssetRecordV4) == 128u);

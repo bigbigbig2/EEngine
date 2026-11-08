@@ -382,7 +382,7 @@ const PRODUCT_SPEC: Readonly<
   visibility: {
     producer: "visibility",
     domain: "internal-full",
-    format: "r32uint",
+    format: "rg32uint",
     value: "packed VisibilityKey",
     coverage: "visible geometry",
     invalid: "background sentinel",

@@ -70,9 +70,27 @@ export interface CanonicalMaterial {
 interface CachedCanonicalMaterialEntry {
   readonly inputs: readonly unknown[];
   readonly canonical: CanonicalMaterial;
+  readonly generation: number;
+  readonly textures: readonly Readonly<{
+    texture: Texture;
+    generation: number;
+    image: Texture["image"];
+    source: Texture["image_source"];
+    contentVersion: string | undefined;
+  }>[];
 }
 
 const canonicalMaterialCache = new WeakMap<StandardMaterial, CachedCanonicalMaterialEntry>();
+
+/** The fixed Standard graph multiplies only base-texture alpha and the alpha
+ * factor; vertex color is RGB. Constant alpha-one BLEND is exactly opaque.
+ * This is a semantic reduction, not a threshold or a transparency substitute. */
+export function materialCoverageMode(material: StandardMaterial): "opaque" | "masked" | "transparent" {
+  if (material.transparency_mode === TransparencyMode.AlphaTested) return "masked";
+  if (material.transparency_mode !== TransparencyMode.Transparent) return "opaque";
+  return material.appearance_definition === undefined && material.texture_albedo === undefined &&
+    material.diffuse_color.a === 1 ? "opaque" : "transparent";
+}
 const TEXTURE_INPUTS = [
   ["texture_albedo", "base_color"],
   ["texture_normal", "normal"],
@@ -148,13 +166,23 @@ function snapshotMaterialInputs(material: StandardMaterial): readonly unknown[] 
 
 /** Publication-time lowering of the fixed Standard/Coated material graph. */
 export function compileCanonicalMaterial(material: StandardMaterial): CanonicalMaterial {
-  const inputs = snapshotMaterialInputs(material);
   const cached = canonicalMaterialCache.get(material);
+  // Authored material fields, Color components and UV tuple edits notify the
+  // existing material signal. Textures own sampler notifications separately;
+  // immutable source/content-version fields are also checked explicitly.
+  if (cached && cached.generation === material.onChanged.generation &&
+      cached.textures.every((entry) => entry.generation === entry.texture.onChanged.generation &&
+        entry.image === entry.texture.image && entry.source === entry.texture.image_source &&
+        entry.contentVersion === entry.texture.appearance_content_version)) {
+    return cached.canonical;
+  }
+  const inputs = snapshotMaterialInputs(material);
   if (
     cached !== undefined &&
     cached.inputs.length === inputs.length &&
     cached.inputs.every((value, index) => Object.is(value, inputs[index]))
   ) {
+    storeCanonicalMaterial(material, inputs, cached.canonical);
     return cached.canonical;
   }
   const bounded = (value: number, label: string, min: number, max: number): number => {
@@ -197,12 +225,7 @@ export function compileCanonicalMaterial(material: StandardMaterial): CanonicalM
     : coatFactor > 0
       ? MATERIAL_CLOSURE_FAMILY.Coated
       : MATERIAL_CLOSURE_FAMILY.Standard;
-  const coverage =
-    material.transparency_mode === TransparencyMode.AlphaTested
-      ? "masked"
-      : material.transparency_mode === TransparencyMode.Transparent
-        ? "transparent"
-        : "opaque";
+  const coverage = materialCoverageMode(material);
   // A zero live coat parameter retains its texture dependencies for later
   // numeric edits. Unlit removes lighting-only leaves.
   const leaves: readonly [
@@ -402,6 +425,21 @@ export function compileCanonicalMaterial(material: StandardMaterial): CanonicalM
     coatRoughness,
     coatNormalScale
   });
-  canonicalMaterialCache.set(material, { inputs, canonical });
+  storeCanonicalMaterial(material, inputs, canonical);
   return canonical;
+}
+
+function storeCanonicalMaterial(material: StandardMaterial, inputs: readonly unknown[],
+  canonical: CanonicalMaterial): void {
+  canonicalMaterialCache.set(material, {
+    inputs,
+    canonical,
+    generation: material.onChanged.generation,
+    textures: TEXTURE_INPUTS.flatMap(([property]) => {
+      const texture = material[property];
+      return texture ? [{ texture, generation: texture.onChanged.generation,
+        image: texture.image, source: texture.image_source,
+        contentVersion: texture.appearance_content_version }] : [];
+    })
+  });
 }

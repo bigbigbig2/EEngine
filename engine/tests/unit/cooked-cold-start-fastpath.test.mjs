@@ -1,10 +1,10 @@
-import { rawOegPackV5Fixture } from "../helpers/oegpack-v5-fixture.mjs";
+import { rawOegPackV6Fixture } from "../helpers/oegpack-v5-fixture.mjs";
 import { webCookTransferFixture } from "../helpers/web-cook-transfer-fixture.mjs";
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
 import test from "node:test";
 import { attachTriangleQuerySection } from "../helpers/geometry-query-fixture.mjs";
-import { MemoryRangeReadablePackV5, openOegPackV5 } from "../../.test-dist/assets/OegPackV5.js";
+import { MemoryRangeReadablePackV6, openOegPackV6 } from "../../.test-dist/assets/OegPackV6.js";
 import {
   descriptorFromOegPack,
   OegPackProductRevisionSource,
@@ -30,15 +30,15 @@ function crc32(bytes) {
 }
 
 /** Synthesizes a valid 2-bootstrap-page raw OEGPACK V4 archive in memory. */
-async function buildTwoPageOegPackV5() {
+async function buildTwoPageOegPackV6() {
   const fixture=webCookTransferFixture(2,0);
-  return rawOegPackV5Fixture(fixture.descriptor,fixture.pages);
+  return rawOegPackV6Fixture(fixture.descriptor,fixture.pages);
 }
 
-test("OegPackV5 coalesced readPages merges contiguous bootstrap page reads and catches CRC32 corruption", async () => {
-  const packBytes = await buildTwoPageOegPackV5();
+test("OegPackV6 coalesced readPages merges contiguous bootstrap page reads and catches CRC32 corruption", async () => {
+  const packBytes = await buildTwoPageOegPackV6();
   const rangeCalls = [];
-  const inner = new MemoryRangeReadablePackV5(packBytes);
+  const inner = new MemoryRangeReadablePackV6(packBytes);
   const countingSource = {
     async read(byteOffset, byteLength) {
       rangeCalls.push({ byteOffset: Number(byteOffset), byteLength });
@@ -46,7 +46,7 @@ test("OegPackV5 coalesced readPages merges contiguous bootstrap page reads and c
     },
   };
 
-  const opened = await openOegPackV5(countingSource, { verifyPageSha256: false });
+  const opened = await openOegPackV6(countingSource, { verifyPageSha256: false });
   const readsBeforeActivation = rangeCalls.length;
 
   const deviceWrites = [];
@@ -75,7 +75,7 @@ test("OegPackV5 coalesced readPages merges contiguous bootstrap page reads and c
   // Corrupting a byte inside page 1 still fails CRC32 even when verifyPageSha256 is false
   const corrupted = packBytes.slice();
   corrupted[corrupted.byteLength - 64] ^= 0xff;
-  const openedCorrupted = await openOegPackV5(new MemoryRangeReadablePackV5(corrupted), {
+  const openedCorrupted = await openOegPackV6(new MemoryRangeReadablePackV6(corrupted), {
     verifyPageSha256: false,
   });
   await assert.rejects(openedCorrupted.readPages([0, 1]), /identity mismatch/i);
@@ -136,8 +136,8 @@ test("canonical cache observes every sampler field captured by the appearance co
 });
 
 test("CRC-only pages declare their verification policy without inventing a decoded digest", async () => {
-  const bytes = await buildTwoPageOegPackV5();
-  const pack = await openOegPackV5(new MemoryRangeReadablePackV5(bytes), { verifyPageSha256: false });
+  const bytes = await buildTwoPageOegPackV6();
+  const pack = await openOegPackV6(new MemoryRangeReadablePackV6(bytes), { verifyPageSha256: false });
   const decoded = await pack.readPage(0);
   assert.equal(decoded.integrity, "encoded-crc32");
   assert.equal(decoded.decodedPageHash128, undefined);

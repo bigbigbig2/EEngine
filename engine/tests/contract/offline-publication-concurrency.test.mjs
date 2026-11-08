@@ -27,10 +27,10 @@ test('bounded byte CAS snapshots input, deduplicates concurrent writes and rejec
   const pending = store.putBytes(source); source.fill(0);
   const result = await pending;
   assert.equal(result.id, contentHash(original));
-  assert.deepEqual(await readFile(await store.blob(result.id, result.bytes)), original);
+  assert.deepEqual(await readFile((await store.extent(result.id, result.bytes)).path), original);
   const many = await Promise.all(Array.from({ length: 13 }, () => store.putBytes(original)));
   assert.ok(many.every(value => value.id === result.id));
-  const path = await store.blob(result.id, result.bytes);
+  const path = (await store.extent(result.id, result.bytes)).path;
   await writeFile(path, Buffer.alloc(original.length));
   await assert.rejects(store.putBytes(original), /Corrupt CAS/);
   const abort = new AbortController(); abort.abort(new Error('cancel bytes'));
@@ -74,7 +74,7 @@ test('durable CAS slices and standalone blobs produce identical release bytes; m
   for (const [uri, file] of closure.files) assert.deepEqual(await readFile(join(root, 'sliced', uri)), await readFile(join(root, 'physical', uri)));
   assert.deepEqual(await readFile(join(root, 'sliced', 'release.json')), await readFile(join(root, 'physical', 'release.json')));
   const before = await readFile(join(root, 'sliced', 'release.json'));
-  const pack = await store.blob(parent.id, parent.bytes), corrupt = await readFile(pack); corrupt[20] ^= 1; await writeFile(pack, corrupt);
+  const pack = (await store.extent(parent.id, parent.bytes)).path, corrupt = await readFile(pack); corrupt[20] ^= 1; await writeFile(pack, corrupt);
   await assert.rejects(planAssetRelease({ output: join(root, 'sliced'), store, ...records, shardBytes: 8 * 1024 ** 2, ioConcurrency: 4 }), /CAS changed/);
   assert.deepEqual(await readFile(join(root, 'sliced', 'release.json')), before, 'root remains the previous complete release');
 });

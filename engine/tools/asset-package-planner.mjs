@@ -1,14 +1,13 @@
-import { mkdir, open, readFile, writeFile, rename, readdir, rm, stat } from "node:fs/promises";
-import { createReadStream } from "node:fs";
-import { createHash, randomUUID } from "node:crypto";
-import { resolve, join, dirname, relative, isAbsolute } from "node:path";
-import { AssetCompilerStore, contentHash, canonicalJson, hashFile } from "./asset-compiler-store.mjs";
+import { mkdir, open, readFile, rename, readdir, rm, stat } from "node:fs/promises";
+import { randomUUID } from "node:crypto";
+import { resolve, join, relative, isAbsolute } from "node:path";
+import { AssetCompilerStore, contentHash, canonicalJson } from "./asset-compiler-store.mjs";
 import { writeReleaseLocators, readReleaseLocators } from "../.test-dist/assets/ReleaseLocator.js";
 import { readInstanceProduct } from "../.test-dist/assets/InstanceProduct.js";
 import { ImageTexturePages } from "../.test-dist/assets/ImageTexturePages.js";
 import { imagePlaneConstant } from "../.test-dist/assets/ImageTextureProduct.js";
 import { imageRanges } from "../.test-dist/assets/codec/ImageTextureDelivery.js";
-import { mapOfflineWork } from "./offline-work.mjs";
+import { OfflinePackageIO } from "./offline-package-io.mjs";
 import { verifyAssetRelease } from "./offline-release-verifier.mjs";
 export { verifyAssetRelease };
 
@@ -30,6 +29,8 @@ export function imageBootstrapPayloads(directory) {
 /** Stable affinity buckets bound update amplification. Layout never changes a
  * Product/Blob ID or invokes a compiler/encoder. All extents remain u64. */
 export async function planAssetRelease(options) {
+  // Publication consumes committed immutable extents, never a writer's tail.
+  await options.store.flush();
   return releaseLock(options.output, options.signal, () => planUnlocked(options));
 }
 async function planUnlocked({
@@ -43,9 +44,12 @@ async function planUnlocked({
   layout = "cost",
   beforePublish,
   signal,
-  ioConcurrency = 4,
+  // Verification concurrency; publication I/O has its own bounded stages.
+  ioConcurrency = 1,
+  verificationSession,
   onProgress
 }) {
+  const planStarted = performance.now();
   output = resolve(output);
   if (
     !(store instanceof AssetCompilerStore) ||
@@ -53,7 +57,9 @@ async function planUnlocked({
     shardBytes < 1024 ||
     shardBytes > 64 * 1024 ** 2 ||
     blobs.length > 1_000_000 ||
-    !Number.isInteger(ioConcurrency) || ioConcurrency < 1 || ioConcurrency > 13
+    !Number.isInteger(ioConcurrency) ||
+    ioConcurrency < 1 ||
+    ioConcurrency > 13
   )
     throw new Error("Invalid package planner input/capacity");
   const unique = new Map();
@@ -61,7 +67,7 @@ async function planUnlocked({
     const prior = unique.get(blob.id);
     if (prior && prior.bytes !== blob.bytes) throw new Error("Conflicting immutable blob extent");
     if (!/^[a-f0-9]{64}$/.test(blob.id) || !Number.isSafeInteger(blob.bytes) || blob.bytes < 1)
-      throw new Error('Invalid package blob identity/extent');
+      throw new Error("Invalid package blob identity/extent");
     // Every source byte is authenticated by its consuming shard stream below.
     if (!prior)
       unique.set(blob.id, { ...blob, kinds: [...new Set([blob.kind, ...(blob.kinds ?? [])])].sort() });
@@ -157,22 +163,26 @@ async function planUnlocked({
   await mkdir(join(output, "shards"), { recursive: true });
   const rows = [],
     shards = [],
-    layoutCosts = [];
-  let bytesWritten = 0, shardsCompleted = 0;
+    layoutCosts = [],
+    shardJobs = [];
+  let bytesWritten = 0,
+    shardsCompleted = 0;
   for (const [bucket, group] of [...buckets].sort(([a], [b]) => a.localeCompare(b))) {
     const affinityOrder = [...group].sort(
       (a, b) =>
-        (a.affinity ?? a.id).localeCompare(b.affinity ?? b.id) ||
+        (a.affinity ?? a.id).localeCompare(b.affinity ?? b.id, "en", { numeric: true }) ||
         (a.order ?? 0) - (b.order ?? 0) ||
         a.id.localeCompare(b.id)
     );
     group.sort(
       (a, b) =>
         (a.dependencyGroup ?? a.spatialKey ?? a.affinity ?? a.id).localeCompare(
-          b.dependencyGroup ?? b.spatialKey ?? b.affinity ?? b.id
+          b.dependencyGroup ?? b.spatialKey ?? b.affinity ?? b.id,
+          "en",
+          { numeric: true }
         ) ||
         (a.firstUseClass ?? 3) - (b.firstUseClass ?? 3) ||
-        (a.affinity ?? a.id).localeCompare(b.affinity ?? b.id) ||
+        (a.affinity ?? a.id).localeCompare(b.affinity ?? b.id, "en", { numeric: true }) ||
         (a.order ?? 0) - (b.order ?? 0) ||
         a.id.localeCompare(b.id)
     );
@@ -241,7 +251,7 @@ async function planUnlocked({
             b.dependencyGroup ?? b.spatialKey ?? b.affinity ?? b.id
           ) ||
           (a.firstUseClass ?? 3) - (b.firstUseClass ?? 3) ||
-          (a.affinity ?? a.id).localeCompare(b.affinity ?? b.id) ||
+          (a.affinity ?? a.id).localeCompare(b.affinity ?? b.id, "en", { numeric: true }) ||
           (a.order ?? 0) - (b.order ?? 0) ||
           a.id.localeCompare(b.id)
       )
@@ -319,129 +329,165 @@ async function planUnlocked({
       local: cost(local),
       affinity: cost(prior)
     });
-    const built = await mapOfflineWork(batches, ioConcurrency, async (batch, batchIndex, workSignal) => {
-      workSignal.throwIfAborted();
-      const localRows = [];
-      const pending = join(output, "shards", `${randomUUID()}.partial`),
-        file = await open(pending, "wx"),
-        digest = createHash("sha256");
-      let offset = 0;
-      try {
-        for (const blob of batch) {
-          workSignal.throwIfAborted();
-          const source = await store.blobSource(blob.id, blob.bytes),
-            verify = createHash("sha256");
-          let size = 0;
-          for await (const chunk of createReadStream(source.path, {
-            start: Number(source.offset), end: Number(source.offset) + blob.bytes - 1,
-            highWaterMark: 4 * 1024 ** 2, signal: workSignal
-          })) {
-            digest.update(chunk);
-            verify.update(chunk);
-            let written = 0;
-            while (written < chunk.length) {
-              const result = await file.write(chunk, written, chunk.length - written);
-              if (!result.bytesWritten) throw new Error("Short package write");
-              written += result.bytesWritten;
-            }
-            size += chunk.length;
-          }
-          if (size !== blob.bytes || verify.digest("hex") !== blob.id)
-            throw new Error("CAS changed during package copy");
-          localRows.push({
+    for (const batch of batches) {
+      shardJobs.push({
+        batch,
+        bucket,
+        directory: join(output, "shards"),
+        target: (id) => join(output, "shards", id + ".oepack")
+      });
+    }
+  }
+  const layoutMs = performance.now() - planStarted;
+  const io = new OfflinePackageIO(signal);
+  try {
+    const payloadStarted = performance.now();
+    // Deployment order is fixed by the planner; preparation reads in physical
+    // source order. Completion may overlap later writes without changing IDs.
+    const built = new Map();
+    await io.write(
+      shardJobs,
+      (job) => io.prepare(job.batch, store),
+      (job, id, bytes) => {
+        const uri = `shards/${id}.oepack`;
+        let offset = 0;
+        const localRows = job.batch.map((blob) => {
+          const row = {
             id: blob.id,
             bytes: blob.bytes,
             offset: String(offset),
-            objectBytes: "",
-            uri: "",
+            objectBytes: String(bytes),
+            uri,
             kind: blob.kind,
             priority: blob.priority === 0 ? 0 : 1,
             kinds: blob.kinds,
             decodedBytes: blob.decodedBytes ?? blob.bytes
-          });
+          };
           offset += blob.bytes;
-        }
+          return row;
+        });
+        built.set(job, {
+          rows: localRows,
+          shard: { id, uri, bytes, bucket: job.bucket, blobs: job.batch.length }
+        });
+        bytesWritten += bytes;
+        shardsCompleted++;
+        onProgress?.({
+          phase: "package-shards",
+          shardsCompleted,
+          bytesWritten,
+          bytesTotal,
+          concurrency: 1,
+          preparationSlots: 2,
+          durabilityConcurrency: 2,
+          bucket: job.bucket,
+          io: { ...io.metrics }
+        });
+      }
+    );
+    for (const job of shardJobs) {
+      const result = built.get(job);
+      rows.push(...result.rows);
+      shards.push(result.shard);
+    }
+    const payloadIOMetrics = { ...io.metrics };
+    const payloadMs = performance.now() - payloadStarted;
+    const metadataStarted = performance.now();
+    const pages = new Map();
+    for (const row of rows.sort((a, b) => a.id.localeCompare(b.id))) {
+      const prefix = row.id.slice(0, 2);
+      let page = pages.get(prefix);
+      if (!page) pages.set(prefix, (page = []));
+      page.push(row);
+    }
+    const locatorPages = {},
+      metadataJobs = [];
+    const metadata = (directory, name, bytes) => {
+      const id = contentHash(bytes);
+      metadataJobs.push({ directory, target: () => join(directory, name), buffer: bytes, id });
+    };
+    await mkdir(join(output, "locators"), { recursive: true });
+    for (const [prefix, page] of pages) {
+      const bytes = Buffer.from(writeReleaseLocators(page));
+      if (page.length > 4096 || bytes.length > 512 * 1024)
+        throw new RangeError("Locator prefix capacity exceeded; partition release");
+      const id = contentHash(bytes),
+        uri = `locators/${id}.oelc`;
+      metadata(join(output, "locators"), `${id}.oelc`, bytes);
+      locatorPages[prefix] = { uri, id, bytes: bytes.length };
+    }
+    const content = {
+      schema: "eengine-asset-release-v2",
+      profile: "exact-soa4-query4-image5-scene1",
+      scene,
+      locatorPages,
+      blobCount: rows.length,
+      qualityEvaluated
+    };
+    const root = { ...content, releaseId: contentHash(canonicalJson(content)) };
+    const bytes = Buffer.from(canonicalJson(root));
+    await mkdir(join(output, "releases"), { recursive: true });
+    metadata(join(output, "releases"), `${root.releaseId}.json`, bytes);
+    await io.write(metadataJobs, async (job) => ({ buffer: job.buffer, id: job.id }));
+    await syncDirectories(output);
+    const metadataMs = performance.now() - metadataStarted;
+    const verificationStarted = performance.now();
+    await verifyAssetRelease(output, root, signal, { ioConcurrency, onProgress, verificationSession });
+    const verificationMs = performance.now() - verificationStarted;
+    const rootStarted = performance.now();
+    const temporary = join(output, `release.${randomUUID()}.partial`);
+    try {
+      const file = await open(temporary, "wx");
+      try {
+        await file.writeFile(bytes);
         await file.sync();
       } finally {
         await file.close();
       }
-      const id = digest.digest("hex"),
-        uri = `shards/${id}.oepack`;
-      await publishImmutable(pending, join(output, uri), id);
-      for (const row of localRows) {
-        row.uri = uri;
-        row.objectBytes = String(offset);
-      }
-      bytesWritten += offset; shardsCompleted++;
-      onProgress?.({ phase: 'package-shards', shardsCompleted, bytesWritten, bytesTotal, concurrency: ioConcurrency, bucket });
-      return { rows: localRows, shard: { id, uri, bytes: offset, bucket, blobs: batch.length } };
-    }, signal);
-    for (const result of built) {
-      for (const row of result.rows) rows.push(row);
-      shards.push(result.shard);
+      signal?.throwIfAborted();
+      await beforePublish?.();
+      signal?.throwIfAborted();
+      await rename(temporary, join(output, "release.json"));
+      await syncDirectories(output, true);
+    } finally {
+      await rm(temporary, { force: true });
     }
+    return {
+      root,
+      shards,
+      rows,
+      logicalBytes: blobs.reduce((sum, blob) => sum + blob.bytes, 0),
+      uniqueBytes: rows.reduce((sum, row) => sum + row.bytes, 0),
+      layoutCosts,
+      paddingBytes: 0,
+      ioMetrics: { ...io.metrics, payload: payloadIOMetrics },
+      timings: {
+        layoutMs,
+        payloadMs,
+        metadataMs,
+        verificationMs,
+        rootCommitMs: performance.now() - rootStarted
+      }
+    };
+  } finally {
+    await io.close();
   }
-  const pages = new Map();
-  for (const row of rows.sort((a, b) => a.id.localeCompare(b.id))) {
-    const prefix = row.id.slice(0, 2);
-    let page = pages.get(prefix);
-    if (!page) pages.set(prefix, (page = []));
-    page.push(row);
-  }
-  const locatorPages = {};
-  await mkdir(join(output, "locators"), { recursive: true });
-  for (const [prefix, page] of pages) {
-    const bytes = Buffer.from(writeReleaseLocators(page));
-    if (page.length > 4096 || bytes.length > 512 * 1024)
-      throw new RangeError("Locator prefix capacity exceeded; partition release");
-    const id = contentHash(bytes),
-      uri = `locators/${id}.oelc`;
-    await immutableBytes(join(output, uri), bytes);
-    locatorPages[prefix] = { uri, id, bytes: bytes.length };
-  }
-  const content = {
-    schema: "eengine-asset-release-v2",
-    profile: "exact-soa4-query4-image5-scene1",
-    scene,
-    locatorPages,
-    blobCount: rows.length,
-    qualityEvaluated
-  };
-  const root = { ...content, releaseId: contentHash(canonicalJson(content)) };
-  const bytes = Buffer.from(canonicalJson(root));
-  await mkdir(join(output, "releases"), { recursive: true });
-  await immutableBytes(join(output, "releases", `${root.releaseId}.json`), bytes);
-  await verifyAssetRelease(output, root, signal, { ioConcurrency, onProgress });
-  const temporary = join(output, `release.${randomUUID()}.partial`);
-  await writeFile(temporary, bytes, { flag: "wx" });
-  signal?.throwIfAborted();
-  await beforePublish?.();
-  signal?.throwIfAborted();
-  await rename(temporary, join(output, "release.json"));
-  return {
-    root,
-    shards,
-    rows,
-    logicalBytes: blobs.reduce((sum, blob) => sum + blob.bytes, 0),
-    uniqueBytes: rows.reduce((sum, row) => sum + row.bytes, 0),
-    layoutCosts,
-    paddingBytes: 0
-  };
 }
 
-async function immutableBytes(target, bytes) {
-  await mkdir(dirname(target), { recursive: true });
-  const pending = `${target}.${randomUUID()}.partial`;
-  await writeFile(pending, bytes, { flag: "wx" });
-  await publishImmutable(pending, target, contentHash(bytes));
-}
-async function publishImmutable(pending, target, hash) {
-  try {
-    if ((await hashFile(target)) !== hash) throw new Error("Immutable package conflict");
-    await rm(pending);
-  } catch (error) {
-    if (error.code !== "ENOENT") throw error;
-    await rename(pending, target);
+// Node cannot open/sync directories on Windows. Files are synced on every
+// platform; rename is atomic, but power-loss durability of directory entries
+// on Windows is not promised by this API. Never swallow a failed POSIX sync.
+async function syncDirectories(output, rootOnly = false) {
+  if (process.platform === "win32") return;
+  for (const path of rootOnly
+    ? [output]
+    : ["shards", "locators", "releases"].map((name) => join(output, name)).concat(output)) {
+    const directory = await open(path, "r");
+    try {
+      await directory.sync();
+    } finally {
+      await directory.close();
+    }
   }
 }
 function child(root, uri) {

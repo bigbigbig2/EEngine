@@ -1,8 +1,11 @@
 #include "eengine_asset/GeometryCooker.h"
-#include "eengine_asset/SurfaceMetadata.h"
 #include "eengine_asset/OegPackCodec.h"
+#include "GeometryCoverageError.h"
 
 #include "meshoptimizer.h"
+#include <cassert>
+#define CLUSTERLOD_IMPLEMENTATION
+#include "clusterlod.h"
 
 #include <algorithm>
 #include <cfloat>
@@ -10,10 +13,8 @@
 #include <cmath>
 #include <cstring>
 #include <limits>
-#include <map>
 #include <numeric>
 #include <stdexcept>
-#include <unordered_map>
 
 namespace eengine::asset {
 namespace {
@@ -21,12 +22,14 @@ namespace {
 struct Meshlet {
     std::vector<std::uint32_t> vertices;
     std::vector<std::uint8_t> triangles;
+    // Only the dilating profile needs per-level positions. Source attributes
+    // and exact leaf identity remain in the immutable canonical domain.
+    std::vector<std::array<float, 3>> positions;
     float sphere[4]{};
     float bboxMin[3]{};
     float bboxMax[3]{};
     std::uint32_t groupId = kInvalidId;
     std::uint32_t refineGroupId = kInvalidId;
-    std::vector<SurfacePrimitiveMetadata> surface;
     std::vector<std::uint32_t> stablePrimitiveIds;
 };
 
@@ -84,379 +87,37 @@ void MergeAabb(const float amin[3], const float amax[3], const float bmin[3], co
     for (std::uint32_t i = 0; i < 3u; ++i) { outMin[i] = std::min(amin[i], bmin[i]); outMax[i] = std::max(amax[i], bmax[i]); }
 }
 
-bool SphereContains(const float outer[4], const float inner[4]) {
-    const float dx = inner[0] - outer[0], dy = inner[1] - outer[1], dz = inner[2] - outer[2];
-    return std::sqrt(dx * dx + dy * dy + dz * dz) + inner[3] <= outer[3] + kValidationEpsilon;
-}
-
-void ComputeBounds(const MaterialDomain& source, Meshlet& meshlet) {
-    const float* positions = source.vertices.front().position;
+void ComputeBounds(const MaterialDomain& source, Meshlet& meshlet,
+    const std::vector<std::array<float, 3>>& currentPositions) {
+    const float* positions = currentPositions.empty() ? source.vertices.front().position : currentPositions.front().data();
+    const auto stride = currentPositions.empty() ? sizeof(CanonicalVertex) : sizeof(std::array<float, 3>);
+    const auto positionOf = [&](std::uint32_t index) {
+        return currentPositions.empty() ? source.vertices[index].position : currentPositions[index].data();
+    };
     const meshopt_Bounds bounds = meshopt_computeMeshletBounds(
         meshlet.vertices.data(), meshlet.triangles.data(), meshlet.triangles.size() / 3u,
-        positions, source.vertices.size(), sizeof(CanonicalVertex));
+        positions, source.vertices.size(), stride);
     meshlet.sphere[0] = bounds.center[0]; meshlet.sphere[1] = bounds.center[1];
     meshlet.sphere[2] = bounds.center[2]; meshlet.sphere[3] = bounds.radius;
     std::fill(meshlet.bboxMin, meshlet.bboxMin + 3, kInfinity);
     std::fill(meshlet.bboxMax, meshlet.bboxMax + 3, -kInfinity);
     for (std::uint32_t index : meshlet.vertices) {
         for (std::uint32_t axis = 0; axis < 3u; ++axis) {
-            meshlet.bboxMin[axis] = std::min(meshlet.bboxMin[axis], source.vertices[index].position[axis]);
-            meshlet.bboxMax[axis] = std::max(meshlet.bboxMax[axis], source.vertices[index].position[axis]);
+            meshlet.bboxMin[axis] = std::min(meshlet.bboxMin[axis], positionOf(index)[axis]);
+            meshlet.bboxMax[axis] = std::max(meshlet.bboxMax[axis], positionOf(index)[axis]);
         }
     }
-    const float qx = (meshlet.bboxMax[0] - meshlet.bboxMin[0]) / (2.0f * 65535.0f);
-    const float qy = (meshlet.bboxMax[1] - meshlet.bboxMin[1]) / (2.0f * 65535.0f);
-    const float qz = (meshlet.bboxMax[2] - meshlet.bboxMin[2]) / (2.0f * 65535.0f);
-    meshlet.sphere[3] += std::sqrt(qx * qx + qy * qy + qz * qz);
-}
-
-std::vector<Meshlet> BuildMeshlets(
-    const MaterialDomain& source, const GeometryCookRecipeV4& recipe,
-    const std::vector<std::uint32_t>& indices, const std::vector<SurfacePrimitiveMetadata>& surface) {
-    if(surface.size()!=indices.size()/3u)throw std::runtime_error("Surface metadata does not cover input triangles");
-    auto key=[](std::uint32_t a,std::uint32_t b,std::uint32_t c){
-        return std::min({std::array<std::uint32_t,3>{a,b,c},std::array<std::uint32_t,3>{b,c,a},std::array<std::uint32_t,3>{c,a,b}});
-    };
-    std::map<std::array<std::uint32_t,3>,std::vector<std::uint32_t>> sources;
-    std::map<std::array<std::uint32_t,3>,std::uint32_t> consumed;
-    for(std::uint32_t at=0;at<indices.size();at+=3u)sources[key(indices[at],indices[at+1u],indices[at+2u])].push_back(at/3u);
-    const std::size_t bound = meshopt_buildMeshletsBound(indices.size(), recipe.meshletMaxVertices, recipe.meshletMinTriangles);
-    std::vector<meshopt_Meshlet> native(bound);
-    std::vector<std::uint32_t> vertices(indices.size());
-    std::vector<unsigned char> triangles(indices.size());
-    const std::size_t count = meshopt_buildMeshletsFlex(
-        native.data(), vertices.data(), triangles.data(), indices.data(), indices.size(),
-        source.vertices.front().position, source.vertices.size(), sizeof(CanonicalVertex),
-        recipe.meshletMaxVertices, recipe.meshletMinTriangles, recipe.meshletMaxTriangles,
-        recipe.coneWeight, recipe.clusterSplitFactor);
-    std::vector<Meshlet> output;
-    output.reserve(count);
-    for (std::size_t i = 0; i < count; ++i) {
-        const meshopt_Meshlet& item = native[i];
-        Meshlet meshlet;
-        meshlet.vertices.assign(vertices.begin() + item.vertex_offset, vertices.begin() + item.vertex_offset + item.vertex_count);
-        meshlet.triangles.assign(triangles.begin() + item.triangle_offset, triangles.begin() + item.triangle_offset + item.triangle_count * 3u);
-        meshopt_optimizeMeshlet(meshlet.vertices.data(), meshlet.triangles.data(), item.triangle_count, item.vertex_count);
-        for(std::uint32_t at=0;at<meshlet.triangles.size();at+=3u){
-            const auto triangle=key(meshlet.vertices[meshlet.triangles[at]],meshlet.vertices[meshlet.triangles[at+1u]],meshlet.vertices[meshlet.triangles[at+2u]]);
-            const auto found=sources.find(triangle);auto& next=consumed[triangle];
-            if(found==sources.end()||next>=found->second.size())throw std::runtime_error("Meshlet lost oriented Surface triangle correspondence");
-            meshlet.surface.push_back(surface[found->second[next++]]);
-            meshlet.stablePrimitiveIds.push_back(found->second[next - 1u]);
-        }
-        ComputeBounds(source, meshlet);
-        output.push_back(std::move(meshlet));
+    // Positions are exact f32, not the retired UNORM16 representation. Round
+    // outward around the stored donor center using actual vertex distances.
+    double radius = bounds.radius;
+    for (const auto index : meshlet.vertices) {
+        const auto* position = positionOf(index);
+        const double x = double(position[0]) - bounds.center[0];
+        const double y = double(position[1]) - bounds.center[1];
+        const double z = double(position[2]) - bounds.center[2];
+        radius = std::max(radius, std::sqrt(x * x + y * y + z * z));
     }
-    return output;
-}
-
-VertexFormatRecordV4 MakeVertexFormat(std::uint16_t mask);
-
-std::vector<std::uint32_t> GroupMeshlets(
-    const MaterialDomain& source, const GeometryCookRecipeV4& recipe,
-    const std::vector<Meshlet>& meshlets, const std::vector<std::uint32_t>& active,
-    const std::vector<std::uint32_t>& positionRemap, std::uint8_t lodLevel,
-    std::vector<Group>& groups) {
-    if (active.empty()) return {};
-    std::size_t totalIndexCount = 0u;
-    for (std::uint32_t id : active) totalIndexCount += meshlets[id].triangles.size();
-    std::vector<std::uint32_t> clusterIndices;
-    clusterIndices.reserve(totalIndexCount);
-    std::vector<unsigned int> clusterCounts(active.size());
-    for (std::size_t i = 0; i < active.size(); ++i) {
-        const Meshlet& meshlet = meshlets[active[i]];
-        clusterCounts[i] = unsigned(meshlet.triangles.size());
-        for (std::uint8_t local : meshlet.triangles) clusterIndices.push_back(positionRemap[meshlet.vertices[local]]);
-    }
-    std::vector<unsigned int> partitions(active.size());
-    const std::size_t partitionCount = meshopt_partitionClusters(
-        partitions.data(), clusterIndices.data(), clusterIndices.size(), clusterCounts.data(), active.size(),
-        source.vertices.front().position, source.vertices.size(), sizeof(CanonicalVertex), recipe.groupTargetMeshlets);
-    std::vector<Group> partitioned(partitionCount);
-    for (std::size_t index = 0; index < active.size(); ++index)
-        partitioned[partitions[index]].meshletIds.push_back(active[index]);
-    const auto stride = MakeVertexFormat(source.attributeMask).streamBytesPerVertex;
-    std::vector<Group> created;
-    for (const auto& partition : partitioned) {
-        Group bounded;
-        std::uint32_t triangleBytes = 0u, vertexBytes = 0u;
-        for (const auto id : partition.meshletIds) {
-            const auto& meshlet = meshlets[id];
-            const auto triangles = AlignUp(std::uint32_t(meshlet.triangles.size()), 4u);
-            const auto vertices = AlignUp(std::uint32_t(meshlet.vertices.size()) * stride, 4u);
-            auto payload = [&](std::uint32_t count, std::uint32_t triangleTotal, std::uint32_t vertexTotal) {
-                return AlignUp(AlignUp(AlignUp(64u + count * layout_v4::meshletHeaderBytes, 16u) + triangleTotal, 16u) + vertexTotal, 16u);
-            };
-            if (!bounded.meshletIds.empty() && (bounded.meshletIds.size() == 128u ||
-                payload(std::uint32_t(bounded.meshletIds.size()) + 1u, triangleBytes + triangles,
-                    vertexBytes + vertices) > kGeometryPageBytesV4)) {
-                created.push_back(std::move(bounded));
-                bounded = Group{}; triangleBytes = 0u; vertexBytes = 0u;
-            }
-            if (payload(1u, triangles, vertices) > kGeometryPageBytesV4)
-                throw std::runtime_error("Surface meshlet payload exceeds one geometry page");
-            bounded.meshletIds.push_back(id); triangleBytes += triangles; vertexBytes += vertices;
-        }
-        if (!bounded.meshletIds.empty()) created.push_back(std::move(bounded));
-    }
-    std::vector<std::uint32_t> ids(created.size());
-    for (std::size_t i = 0; i < created.size(); ++i) {
-        Group& group = created[i];
-        if (group.meshletIds.empty()) throw std::runtime_error("meshopt_partitionClusters produced an empty partition");
-        const Meshlet& first = meshlets[group.meshletIds.front()];
-        std::copy(first.sphere, first.sphere + 4, group.sphere);
-        std::copy(first.bboxMin, first.bboxMin + 3, group.bboxMin);
-        std::copy(first.bboxMax, first.bboxMax + 3, group.bboxMax);
-        for (std::size_t m = 1; m < group.meshletIds.size(); ++m) {
-            const Meshlet& child = meshlets[group.meshletIds[m]];
-            MergeSphere(group.sphere, child.sphere, group.sphere);
-            MergeAabb(group.bboxMin, group.bboxMax, child.bboxMin, child.bboxMax, group.bboxMin, group.bboxMax);
-        }
-        group.id = std::uint32_t(groups.size() + i); group.lodLevel = lodLevel;
-        ids[i] = group.id;
-    }
-    groups.insert(groups.end(), std::make_move_iterator(created.begin()), std::make_move_iterator(created.end()));
-    return ids;
-}
-
-void BuildSeamLocks(
-    const MaterialDomain& source, const GeometryCookRecipeV4& recipe,
-    const std::vector<Group>& groups, const std::vector<std::uint32_t>& groupIds,
-    const std::vector<Meshlet>& meshlets, const std::vector<std::uint32_t>& positionRemap,
-    std::vector<unsigned char>& locks) {
-    // Representatives may belong to old LODs. Only live wedges contribute to
-    // attributes, adjacency and ownership; a historical normal is never a seam.
-    std::unordered_map<std::uint32_t, std::uint32_t> first, owner;
-    std::unordered_map<std::uint64_t, unsigned> edges;
-    std::vector<std::uint32_t> live;
-    std::vector<unsigned char> seen(source.vertices.size());
-    for (std::uint32_t groupId : groupIds) for (std::uint32_t meshletId : groups[groupId].meshletIds) {
-        const Meshlet& m = meshlets[meshletId];
-        for (std::uint32_t id : m.vertices) {
-            if (!seen[id]) { seen[id] = 1; live.push_back(id); }
-            const auto p = positionRemap[id];
-            auto entry = owner.emplace(p, groupId);
-            if (!entry.second && entry.first->second != groupId) locks[p] |= meshopt_SimplifyVertex_Protect;
-            first.emplace(p, id);
-            // Ordinary UV discontinuities remain independent attribute wedges.
-            // Making every UV seam Protect turns atlas junctions into Locked
-            // vertices in meshoptimizer and prevents useful parent cuts.
-            // The joint metric evaluates each wedge, including both UV sets.
-
-        }
-        for (std::size_t i=0;i<m.triangles.size();i+=3) for (unsigned j=0;j<3;++j) {
-            auto a=positionRemap[m.vertices[m.triangles[i+j]]];
-            auto b=positionRemap[m.vertices[m.triangles[i+(j+1)%3]]];
-            if(a!=b) ++edges[(std::uint64_t(std::min(a,b))<<32)|std::max(a,b)];
-        }
-    }
-    // Open material-domain borders (including retired neighbouring groups) must
-    // remain stationary when domains/windows are cooked independently.
-    for (const auto& edge : edges) if (edge.second > 2u) {
-        locks[std::uint32_t(edge.first >> 32)] |= meshopt_SimplifyVertex_Lock;
-        locks[std::uint32_t(edge.first)] |= meshopt_SimplifyVertex_Lock;
-    }
-    for (auto id : live) locks[id] |= locks[positionRemap[id]];
-}
-
-std::uint64_t MeshletPayloadCost(const std::vector<Meshlet>& items, std::uint32_t stride) {
-    std::uint32_t bytes=64u+layout_v4::meshletHeaderBytes*std::uint32_t(items.size());
-    for(const auto& m:items) bytes+=AlignUp(std::uint32_t(m.triangles.size()),4u);
-    bytes=AlignUp(bytes,16u);
-    for(const auto& m:items) bytes+=AlignUp(std::uint32_t(m.vertices.size())*stride,4u);
-    return AlignUp(bytes,16u);
-}
-
-bool SimplifyGroup(
-    MaterialDomain& source, const GeometryCookRecipeV4& recipe,
-    const Group& group, const std::vector<Meshlet>& meshlets,
-    const std::vector<unsigned char>& locks, std::vector<Meshlet>& output,
-    float& outputError, bool& usedFallback, std::uint32_t& nextSurfaceDomain, std::uint32_t stableDomainEnd) {
-    std::vector<std::uint32_t> used;
-    for(auto id:group.meshletIds) used.insert(used.end(),meshlets[id].vertices.begin(),meshlets[id].vertices.end());
-    std::sort(used.begin(),used.end()); used.erase(std::unique(used.begin(),used.end()),used.end());
-    if(used.empty()) return false;
-    std::unordered_map<std::uint32_t,std::uint32_t> local;
-    std::vector<CanonicalVertex> original;
-    std::vector<SurfaceVertexLineage> originalLineage;
-    std::vector<unsigned char> localLocks;
-    for(auto id:used) {local[id]=std::uint32_t(original.size());original.push_back(source.vertices[id]);localLocks.push_back(locks[id]);}
-    originalLineage.resize(original.size());
-    float inheritedPositionError=0,inheritedAttributeError=0;
-    std::vector<std::uint32_t> indices;
-    std::uint64_t originalBytes=64u+layout_v4::meshletHeaderBytes*group.meshletIds.size();
-    std::uint32_t childTriangles=0,childVertices=0;
-    const auto stride=MakeVertexFormat(source.attributeMask).streamBytesPerVertex;
-    for(auto id:group.meshletIds) {
-        const auto& m=meshlets[id];
-        if(m.surface.size()!=m.triangles.size()/3u)throw std::runtime_error("LOD input lacks Surface lineage");
-        for(std::uint32_t triangle=0;triangle<m.surface.size();++triangle){
-            const auto& metadata=m.surface[triangle];
-            inheritedPositionError=std::max(inheritedPositionError,metadata.positionError);
-            inheritedAttributeError=std::max(inheritedAttributeError,metadata.attributeError);
-            for(unsigned corner=0;corner<3;++corner){
-                auto& lineage=originalLineage[local.at(m.vertices[m.triangles[triangle*3u+corner]])];
-                for(unsigned field=0;field<kSurfaceDomainCount;++field)lineage[field].insert(metadata.domains[field]);
-            }
-        }
-        for(auto v:m.triangles) indices.push_back(local.at(m.vertices[v]));
-        childTriangles+=AlignUp(std::uint32_t(m.triangles.size()),4u);
-        childVertices+=AlignUp(std::uint32_t(m.vertices.size())*stride,4u);
-    }
-    originalBytes = AlignUp(AlignUp(std::uint32_t(originalBytes)+childTriangles,16u)+childVertices,16u);
-    // Full-record weld, with flags ORed across identical records.
-    std::vector<unsigned> remap(original.size());
-    auto unique=meshopt_generateVertexRemap(remap.data(),indices.data(),indices.size(),original.data(),original.size(),sizeof(CanonicalVertex));
-    std::vector<CanonicalVertex> welded(unique);
-    std::vector<unsigned char> weldedLocks(unique);
-    std::vector<SurfaceVertexLineage> weldedLineage(unique);
-    meshopt_remapVertexBuffer(welded.data(),original.data(),original.size(),sizeof(CanonicalVertex),remap.data());
-    for(std::size_t i=0;i<original.size();++i){weldedLocks[remap[i]]|=localLocks[i];MergeSurfaceLineage(weldedLineage[remap[i]],originalLineage[i]);}
-    meshopt_remapIndexBuffer(indices.data(),indices.data(),indices.size(),remap.data());
-    original=std::move(welded);localLocks=std::move(weldedLocks);
-    originalLineage=std::move(weldedLineage);
-
-    // Like gltfpack::simplifyUvSplit, preserve mirrored charts even at vertices
-    // with identical UV coordinates. Extend the orientation key to BOTH UV sets.
-    std::vector<unsigned> orientations(original.size());
-    std::vector<unsigned> triangleSign(indices.size()/3);
-    for(std::size_t i=0;i<indices.size();i+=3) {
-        unsigned key=0;
-        for(unsigned uv=0;uv<2;++uv) if(source.attributeMask&(uv?kAttributeUv1:kAttributeUv0)) {
-            const auto& a=original[indices[i]];const auto& b=original[indices[i+1]];const auto& c=original[indices[i+2]];
-            const float* x=uv?a.uv1:a.uv0;const float* y=uv?b.uv1:b.uv0;const float* z=uv?c.uv1:c.uv0;
-            float determinant=(y[0]-x[0])*(z[1]-x[1])-(y[1]-x[1])*(z[0]-x[0]);
-            key|=(determinant>0?1u:determinant<0?2u:0u)<<(uv*2);
-        }
-        triangleSign[i/3]=key;
-        for(unsigned c=0;c<3;++c) orientations[indices[i+c]]|=key;
-    }
-    std::map<std::uint64_t,unsigned> split;
-    const auto beforeSplit=original.size();
-    for(std::size_t i=0;i<indices.size();++i) {
-        const auto old=indices[i];
-        if(source.normalUvSet < 0 || ((orientations[old]&3u)!=3u && ((orientations[old]>>2)&3u)!=3u)) continue;
-        const auto key=(std::uint64_t(old)<<4)|triangleSign[i/3];
-        auto entry=split.emplace(key,std::uint32_t(original.size()));
-        if(entry.second){original.push_back(original[old]);originalLineage.push_back(originalLineage[old]);localLocks.push_back(localLocks[old]|meshopt_SimplifyVertex_Protect);}
-        indices[i]=entry.first->second;
-    }
-    (void)beforeSplit;
-    std::vector<float> positions(original.size()*3);
-    const unsigned attributesCount=3u+((source.attributeMask&kAttributeUv0)?2u:0u)+((source.attributeMask&kAttributeUv1)?2u:0u)+((source.attributeMask&kAttributeColor)?4u:0u);
-    std::vector<float> attributes(original.size()*attributesCount),weights(attributesCount,0.5f);
-    unsigned w=3;
-    if(source.attributeMask&kAttributeUv0){weights[w++]=source.uvWeights[0];weights[w++]=source.uvWeights[1];}
-    if(source.attributeMask&kAttributeUv1){weights[w++]=source.uvWeights[2];weights[w++]=source.uvWeights[3];}
-    if(source.attributeMask&kAttributeColor) for(unsigned c=0;c<4;++c)weights[w++]=0.05f;
-    for(std::size_t i=0;i<original.size();++i){
-        const auto& v=original[i];std::copy(v.position,v.position+3,positions.begin()+i*3);
-        unsigned k=unsigned(i*attributesCount);
-        for(float f:v.normal)attributes[k++]=f;
-        if(source.attributeMask&kAttributeUv0)for(float f:v.uv0)attributes[k++]=f;
-        if(source.attributeMask&kAttributeUv1)for(float f:v.uv1)attributes[k++]=f;
-        if(source.attributeMask&kAttributeColor)for(float f:v.color)attributes[k++]=f;
-    }
-    const auto target=std::size_t(indices.size()*recipe.simplifyTargetRatio);
-    const unsigned options=meshopt_SimplifySparse|meshopt_SimplifyErrorAbsolute|meshopt_SimplifyPreserveFolds|
-        (recipe.simplifyPermissive?meshopt_SimplifyPermissive:0);
-    struct Candidate { std::vector<CanonicalVertex> vertices;std::vector<Meshlet> meshlets;float error=0;std::size_t indices=0;bool updated=false; } best;
-    auto prepare=[&](std::vector<unsigned>& reduced,const std::vector<float>& p,const std::vector<float>& a,float error,bool updated)->bool {
-        if(reduced.empty() || reduced.size()>=indices.size() || float(reduced.size())/float(indices.size())>recipe.simplifyUpdateFailureRatio || !std::isfinite(error))return false;
-        std::vector<CanonicalVertex> vertices=original;
-        double attributeChange=0;
-        std::vector<unsigned char> referenced(vertices.size());for(auto id:reduced)referenced[id]=1;
-        for(std::size_t i=0;i<vertices.size();++i) if(referenced[i] && updated && !(localLocks[i]&meshopt_SimplifyVertex_Lock)) {
-            auto& v=vertices[i];std::copy(p.begin()+i*3,p.begin()+i*3+3,v.position);
-            unsigned k=unsigned(i*attributesCount);
-            for(float& f:v.normal)f=a[k++];
-            if(source.attributeMask&kAttributeUv0)for(float& f:v.uv0)f=a[k++];
-            if(source.attributeMask&kAttributeUv1)for(float& f:v.uv1)f=a[k++];
-            if(source.attributeMask&kAttributeColor)for(float& f:v.color)f=std::clamp(a[k++],0.0f,1.0f);
-            const float length=std::sqrt(v.normal[0]*v.normal[0]+v.normal[1]*v.normal[1]+v.normal[2]*v.normal[2]);
-            if(!(length>1e-8f)||!std::isfinite(length))return false;
-            for(float& f:v.normal)f/=length;
-            for(float f:v.position)if(!std::isfinite(f))return false;
-            for(float f:v.uv0)if(!std::isfinite(f))return false;
-            for(float f:v.uv1)if(!std::isfinite(f))return false;
-            for(unsigned c=0;c<3;++c)attributeChange=std::max(attributeChange,std::abs(double(v.normal[c])-original[i].normal[c]));
-            for(unsigned c=0;c<2;++c){attributeChange=std::max(attributeChange,std::abs(double(v.uv0[c])-original[i].uv0[c]));attributeChange=std::max(attributeChange,std::abs(double(v.uv1[c])-original[i].uv1[c]));}
-            for(unsigned c=0;c<4;++c)attributeChange=std::max(attributeChange,std::abs(double(v.color[c])-original[i].color[c]));
-        }
-        for(std::size_t i=0;i<reduced.size();i+=3) {
-            const auto& a0=vertices[reduced[i]];const auto& b=vertices[reduced[i+1]];const auto& c=vertices[reduced[i+2]];
-            float ab[3],ac[3],n[3];for(unsigned j=0;j<3;++j){ab[j]=b.position[j]-a0.position[j];ac[j]=c.position[j]-a0.position[j];}
-            for(unsigned j=0;j<3;++j)n[j]=ab[(j+1)%3]*ac[(j+2)%3]-ab[(j+2)%3]*ac[(j+1)%3];
-            float len=std::sqrt(n[0]*n[0]+n[1]*n[1]+n[2]*n[2]);if(!(len>0)||!std::isfinite(len))return false;
-            for (auto* v : {&vertices[reduced[i]], &vertices[reduced[i + 1]], &vertices[reduced[i + 2]]}) {
-                const float alignment = (n[0] * v->normal[0] + n[1] * v->normal[1] + n[2] * v->normal[2]) / len;
-                if (alignment < 1e-4f) {
-                    v->normal[0] = n[0] / len; v->normal[1] = n[1] / len; v->normal[2] = n[2] / len;
-                }
-            }
-
-        }
-        std::vector<CanonicalVertex> corners;corners.reserve(reduced.size());
-        std::vector<float> tangents;
-        if((source.attributeMask&kAttributeTangent)&&(source.attributeMask&(source.normalUvSet==1?kAttributeUv1:kAttributeUv0))) {
-            tangents.resize(reduced.size()*4);
-            meshopt_generateTangents(tangents.data(),reduced.data(),reduced.size(),vertices[0].position,vertices.size(),sizeof(CanonicalVertex),vertices[0].normal,sizeof(CanonicalVertex),(source.normalUvSet==1?vertices[0].uv1:vertices[0].uv0),sizeof(CanonicalVertex),meshopt_TangentCompatible);
-        }
-        for(std::size_t i=0;i<reduced.size();++i) {
-            auto v=vertices[reduced[i]];            const std::size_t tri = (i / 3u) * 3u;
-            const auto& pa = vertices[reduced[tri]], &pb = vertices[reduced[tri + 1u]], &pc = vertices[reduced[tri + 2u]];
-            const float ux = pb.position[0] - pa.position[0], uy = pb.position[1] - pa.position[1], uz = pb.position[2] - pa.position[2];
-            const float vx = pc.position[0] - pa.position[0], vy = pc.position[1] - pa.position[1], vz = pc.position[2] - pa.position[2];
-            const float fn[3] = {uy * vz - uz * vy, uz * vx - ux * vz, ux * vy - uy * vx};
-            const float fl = std::sqrt(fn[0] * fn[0] + fn[1] * fn[1] + fn[2] * fn[2]);
-            if (fl > 1e-8f && (fn[0] * v.normal[0] + fn[1] * v.normal[1] + fn[2] * v.normal[2]) < 0.0f) {
-                v.normal[0] = fn[0] / fl; v.normal[1] = fn[1] / fl; v.normal[2] = fn[2] / fl;
-            }
-            if(!tangents.empty() && !(localLocks[reduced[i]]&meshopt_SimplifyVertex_Lock))std::copy(tangents.begin()+i*4,tangents.begin()+i*4+4,v.tangent);
-            const auto& before=original[reduced[i]];
-            for(unsigned axis=0;axis<3;++axis)attributeChange=std::max(attributeChange,std::abs(double(v.normal[axis])-before.normal[axis]));
-            for(unsigned axis=0;axis<4;++axis)attributeChange=std::max(attributeChange,std::abs(double(v.tangent[axis])-before.tangent[axis]));
-            corners.push_back(v);
-        }
-        std::vector<unsigned> remap(corners.size()),compactIndices(corners.size());
-        auto count=meshopt_generateVertexRemap(remap.data(),nullptr,corners.size(),corners.data(),corners.size(),sizeof(CanonicalVertex));
-        MaterialDomain temp;temp.attributeMask=source.attributeMask;temp.vertices.resize(count);
-        meshopt_remapVertexBuffer(temp.vertices.data(),corners.data(),corners.size(),sizeof(CanonicalVertex),remap.data());
-        std::copy(remap.begin(),remap.end(),compactIndices.begin());
-        temp.indices=compactIndices;
-        std::vector<SurfaceVertexLineage> compactLineage(count);
-        for(std::size_t i=0;i<reduced.size();++i)MergeSurfaceLineage(compactLineage[remap[i]],originalLineage[reduced[i]]);
-        auto continuity=BuildSourceSurfaceDomains(temp,nextSurfaceDomain,false);
-        nextSurfaceDomain+=std::uint32_t(compactIndices.size()/3u);
-        for(std::uint32_t triangle=0;triangle<continuity.triangles.size();++triangle){
-            auto& metadata=continuity.triangles[triangle];
-            InheritSurfaceLineage(metadata,compactLineage[compactIndices[triangle*3u]],compactLineage[compactIndices[triangle*3u+1u]],compactLineage[compactIndices[triangle*3u+2u]]);
-            for(unsigned field=0;field<kSurfaceDomainCount;++field)if(metadata.domains[field]>stableDomainEnd){metadata.identityRisk|=kSurfaceLodLocal;metadata.fieldRisk|=1u<<(16u+field);}
-            metadata.positionError=SurfaceRoundUp(double(inheritedPositionError)+double(error)*recipe.attributeErrorScale);
-            metadata.attributeError=SurfaceRoundUp(double(inheritedAttributeError)+attributeChange);
-        }
-        auto built=BuildMeshlets(temp,recipe,compactIndices,continuity.triangles);
-        auto bytes=MeshletPayloadCost(built,stride);
-        if(built.empty()||built.size()>=group.meshletIds.size()||bytes>originalBytes||bytes>kGeometryPageBytesV4)return false;
-        if(!best.meshlets.empty() && (built.size()>best.meshlets.size() || (built.size()==best.meshlets.size() && bytes>MeshletPayloadCost(best.meshlets,stride)) || (built.size()==best.meshlets.size() && bytes==MeshletPayloadCost(best.meshlets,stride) && !updated)))return false;
-        best.vertices=std::move(temp.vertices);best.meshlets=std::move(built);best.error=error;best.indices=reduced.size();best.updated=updated;
-        return true;
-    };
-    float error=0;std::vector<unsigned> reduced(indices.size());
-    reduced.resize(meshopt_simplifyWithAttributes(reduced.data(),indices.data(),indices.size(),positions.data(),original.size(),12,attributes.data(),attributesCount*4,weights.data(),attributesCount,localLocks.data(),target,FLT_MAX,options,&error));
-    prepare(reduced,positions,attributes,error,false);
-    if(recipe.simplifyWithUpdate) {
-        auto p=positions,a=attributes;auto updated=indices;
-        updated.resize(meshopt_simplifyWithUpdate(updated.data(),updated.size(),p.data(),original.size(),12,a.data(),attributesCount*4,weights.data(),attributesCount,localLocks.data(),target,FLT_MAX,options,&error));
-        prepare(updated,p,a,error,true);
-    }
-    if(best.meshlets.empty())return false;
-    const auto base=std::uint32_t(source.vertices.size());
-    source.vertices.insert(source.vertices.end(),best.vertices.begin(),best.vertices.end());
-    output=std::move(best.meshlets);
-    for(auto& m:output){m.refineGroupId=group.id;for(auto& v:m.vertices)v+=base;}
-    outputError=best.error*recipe.attributeErrorScale;usedFallback=best.updated;
-    return true;
+    meshlet.sphere[3] = std::nextafter(float(radius), kInfinity);
 }
 
 void ValidateLodBuild(const std::vector<Group>& groups, const std::vector<Meshlet>& meshlets) {
@@ -471,13 +132,8 @@ void ValidateLodBuild(const std::vector<Group>& groups, const std::vector<Meshle
             const Group& fine = groups[meshlet.refineGroupId];
             if (coarse.lodLevel <= fine.lodLevel) throw std::runtime_error("refinement LOD is not strictly finer");
             if (!std::isfinite(fine.parentError) || coarse.parentError + kValidationEpsilon < fine.parentError) throw std::runtime_error("LOD parent error is not monotonic");
-            if (!SphereContains(meshlet.sphere, fine.sphere)) {
-                throw std::runtime_error("coarse meshlet bound does not contain refine group: coarse=(" +
-                    std::to_string(meshlet.sphere[0]) + "," + std::to_string(meshlet.sphere[1]) + "," +
-                    std::to_string(meshlet.sphere[2]) + "," + std::to_string(meshlet.sphere[3]) +
-                    ") fine=(" + std::to_string(fine.sphere[0]) + "," + std::to_string(fine.sphere[1]) + "," +
-                    std::to_string(fine.sphere[2]) + "," + std::to_string(fine.sphere[3]) + ")");
-            }
+            // Render bounds cover this cluster only. Descendant containment
+            // belongs to the independently constructed exact Query closure.
         }
         if (meshlet.vertices.empty() || meshlet.vertices.size() > 128u || meshlet.triangles.empty() || meshlet.triangles.size() / 3u > 128u) throw std::runtime_error("meshlet exceeds V3 limits");
         for (std::uint8_t local : meshlet.triangles) if (local >= meshlet.vertices.size()) throw std::runtime_error("meshlet local triangle index exceeds vertexCount");
@@ -489,115 +145,93 @@ void ValidateLodBuild(const std::vector<Group>& groups, const std::vector<Meshle
     }
 }
 
-std::vector<GeometryHierarchyNodeV4> BuildHierarchy(
-    const std::vector<GeometryHierarchyNodeV4>& initial,
-    std::vector<std::uint32_t>& reorder) {
-    if (initial.empty()) return {};
-    if (initial.size() == 1u) {
-        reorder[0] = 0u;
-        GeometryHierarchyNodeV4 parent = initial[0];
-        parent.packedNodeData = PackInternalNodeV4(1u, 1u);
-        return {parent, initial[0]};
+// clod owns spatial partitioning as well as the refine DAG. The synthetic
+// fanout-eight nodes below join its per-LOD roots; they are not LOD geometry.
+std::vector<GeometryHierarchyNodeV4> BuildGeometryHierarchy(
+    const std::vector<Group>& groups, const std::vector<std::uint32_t>& oldToSerialized,
+    std::uint32_t& rootIndex) {
+    std::vector<clodGroup> input(groups.size());
+    std::size_t levels = 0u;
+    for (std::size_t i = 0u; i < groups.size(); ++i) {
+        const auto& group = groups[i];
+        input[i].depth = group.lodLevel;
+        std::copy_n(group.sphere, 3u, input[i].simplified.center);
+        input[i].simplified.radius = group.sphere[3];
+        input[i].simplified.error = group.parentError;
+        levels = std::max(levels, std::size_t(group.lodLevel) + 1u);
     }
-    std::vector<std::vector<GeometryHierarchyNodeV4>> levels(1u, initial);
-    while (levels.back().size() > 1u) {
-        const std::vector<GeometryHierarchyNodeV4>& current = levels.back();
-        std::vector<float> centers(current.size() * 3u);
-        for (std::size_t i = 0; i < current.size(); ++i) std::copy(current[i].boundsSphere, current[i].boundsSphere + 3, centers.begin() + i * 3u);
-        std::vector<unsigned int> order(current.size());
-        meshopt_spatialClusterPoints(order.data(), centers.data(), current.size(), sizeof(float) * 3u, 8u);
-        if (levels.size() == 1u) for (std::size_t i = 0; i < order.size(); ++i) reorder[i] = order[i];
-        std::vector<GeometryHierarchyNodeV4> sorted(current.size());
-        for (std::size_t i = 0; i < order.size(); ++i) sorted[i] = current[order[i]];
-        levels.back() = std::move(sorted);
-        std::vector<GeometryHierarchyNodeV4> parents;
-        for (std::uint32_t start = 0u; start < levels.back().size(); start += 8u) {
-            const std::uint32_t count = std::min<std::uint32_t>(8u, std::uint32_t(levels.back().size()) - start);
-            GeometryHierarchyNodeV4 parent = levels.back()[start];
-            parent.packedNodeData = PackInternalNodeV4(start, count);
-            for (std::uint32_t i = 1u; i < count; ++i) {
-                const GeometryHierarchyNodeV4& child = levels.back()[start + i];
+    std::vector<clodNode> donor(clodBuildHierarchyBound(groups.size(), 8u, levels));
+    donor.resize(clodBuildHierarchy(donor.data(), input.data(), input.size(), 8u, levels));
+    std::vector<GeometryHierarchyNodeV4> nodes(donor.size());
+    for (std::size_t i = 0u; i < donor.size(); ++i) {
+        const auto& source = donor[i];
+        auto& node = nodes[i];
+        std::copy_n(source.bounds.center, 3u, node.boundsSphere);
+        node.boundsSphere[3] = std::nextafter(source.bounds.radius, kInfinity);
+        if (source.group >= 0) {
+            // The complementary coarse-meshlet predicate reads this group's
+            // payload sphere. A second outward rounding only on the spatial
+            // leaf can select both sides at an SSE threshold.
+            std::copy_n(groups.at(std::size_t(source.group)).sphere, 4u, node.boundsSphere);
+        }
+        node.maxParentError = source.bounds.error;
+        node.packedNodeData = source.group >= 0
+            ? PackGroupLeafV4(oldToSerialized[source.group], std::uint32_t(groups[source.group].meshletIds.size()))
+            : PackInternalNodeV4(std::uint32_t(source.child_offset), std::uint32_t(source.child_count));
+    }
+    // Donor storage is bottom-up apart from the reserved roots. Compute Render
+    // AABBs and conservatively round internal metric support after the leaves
+    // have their serialized f32 radius. Group metrics stay bit-identical in the
+    // complementary predicates; only traversal support receives this guard.
+    std::vector<unsigned char> complete(donor.size(), 0u);
+    const auto bound = [&](auto&& self, std::size_t i) -> void {
+        if (complete.at(i)) return;
+        const auto& source = donor[i];
+        auto& node = nodes[i];
+        if (source.group >= 0) {
+            const auto& group = groups.at(std::size_t(source.group));
+            std::copy_n(group.bboxMin, 3u, node.bboxMin);
+            std::copy_n(group.bboxMax, 3u, node.bboxMax);
+        } else {
+            std::fill_n(node.bboxMin, 3u, kInfinity);
+            std::fill_n(node.bboxMax, 3u, -kInfinity);
+            double requiredRadius = node.boundsSphere[3];
+            for (std::size_t j = 0u; j < source.child_count; ++j) {
+                self(self, source.child_offset + j);
+                const auto& child = nodes.at(source.child_offset + j);
+                MergeAabb(node.bboxMin, node.bboxMax, child.bboxMin, child.bboxMax, node.bboxMin, node.bboxMax);
+                const double dx = double(child.boundsSphere[0]) - node.boundsSphere[0];
+                const double dy = double(child.boundsSphere[1]) - node.boundsSphere[1];
+                const double dz = double(child.boundsSphere[2]) - node.boundsSphere[2];
+                requiredRadius = std::max(requiredRadius,
+                    std::sqrt(dx * dx + dy * dy + dz * dz) + child.boundsSphere[3]);
+            }
+            if (requiredRadius > node.boundsSphere[3])
+                node.boundsSphere[3] = std::nextafter(float(requiredRadius), kInfinity);
+        }
+        complete[i] = 1u;
+    };
+    for (std::size_t i = 0u; i < levels; ++i) bound(bound, i);
+    std::uint32_t begin = 0u, count = std::uint32_t(levels);
+    while (count > 1u) {
+        const auto parentBegin = std::uint32_t(nodes.size());
+        for (std::uint32_t i = 0u; i < count; i += 8u) {
+            const auto children = std::min(8u, count - i);
+            GeometryHierarchyNodeV4 parent = nodes[begin + i];
+            parent.packedNodeData = PackInternalNodeV4(begin + i, children);
+            for (std::uint32_t j = 1u; j < children; ++j) {
+                const auto& child = nodes[begin + i + j];
                 MergeSphere(parent.boundsSphere, child.boundsSphere, parent.boundsSphere);
                 MergeAabb(parent.bboxMin, parent.bboxMax, child.bboxMin, child.bboxMax, parent.bboxMin, parent.bboxMax);
                 parent.maxParentError = std::max(parent.maxParentError, child.maxParentError);
             }
-            parents.push_back(parent);
+            nodes.push_back(parent);
         }
-        levels.push_back(std::move(parents));
+        begin = parentBegin;
+        count = (count + 7u) / 8u;
     }
-    std::vector<std::size_t> offsets(levels.size());
-    std::size_t total = 0u;
-    for (std::size_t i = levels.size(); i-- > 0u;) { offsets[i] = total; total += levels[i].size(); }
-    std::vector<GeometryHierarchyNodeV4> result(total);
-    for (std::size_t level = levels.size(); level-- > 0u;) {
-        for (std::size_t i = 0; i < levels[level].size(); ++i) {
-            GeometryHierarchyNodeV4 node = levels[level][i];
-            if (level > 0u && !IsGroupLeafV4(node.packedNodeData)) {
-                const std::uint32_t childStart = (node.packedNodeData >> 1u) & 0x07ffffffu;
-                const std::uint32_t childCount = (node.packedNodeData >> 28u) & 0x0fu;
-                node.packedNodeData = PackInternalNodeV4(std::uint32_t(offsets[level - 1u]) + childStart, childCount);
-            }
-            result[offsets[level] + i] = node;
-        }
-    }
-    return result;
-}
-
-std::vector<GeometryHierarchyNodeV4> BuildGeometryHierarchy(
-    const std::vector<Group>& groups, const std::vector<std::uint32_t>& oldToSerialized,
-    std::uint32_t& rootIndex) {
-    std::uint8_t maximumLod = 0u;
-    for (const Group& group : groups) maximumLod = std::max(maximumLod, group.lodLevel);
-    std::vector<std::vector<GeometryHierarchyNodeV4>> lodTrees(maximumLod + 1u);
-    std::vector<GeometryHierarchyNodeV4> lodRoots;
-    for (int lod = maximumLod; lod >= 0; --lod) {
-        std::vector<GeometryHierarchyNodeV4> leaves;
-        for (const Group& group : groups) if (group.lodLevel == lod) {
-            GeometryHierarchyNodeV4 leaf{};
-            std::copy(group.sphere, group.sphere + 4, leaf.boundsSphere);
-            std::copy(group.bboxMin, group.bboxMin + 3, leaf.bboxMin);
-            std::copy(group.bboxMax, group.bboxMax + 3, leaf.bboxMax);
-            leaf.maxParentError = group.parentError;
-            leaf.packedNodeData = PackGroupLeafV4(oldToSerialized[group.id], std::uint32_t(group.meshletIds.size()));
-            leaves.push_back(leaf);
-        }
-        std::vector<std::uint32_t> reorder(leaves.size());
-        lodTrees[lod] = BuildHierarchy(leaves, reorder);
-        if (lodTrees[lod].empty()) throw std::runtime_error("LOD hierarchy is empty");
-        lodRoots.push_back(lodTrees[lod][0]);
-    }
-    std::vector<std::uint32_t> rootReorder(lodRoots.size());
-    std::vector<GeometryHierarchyNodeV4> top = BuildHierarchy(lodRoots, rootReorder);
-    if (top.empty()) throw std::runtime_error("top hierarchy is empty");
-    const std::uint32_t topSize = std::uint32_t(top.size());
-    std::vector<std::uint32_t> lodOffsets(maximumLod + 1u);
-    std::uint32_t cursor = topSize;
-    for (int lod = maximumLod; lod >= 0; --lod) { lodOffsets[lod] = cursor; cursor += std::uint32_t(lodTrees[lod].size() - 1u); }
-    std::vector<GeometryHierarchyNodeV4> result(cursor);
-    for (std::uint32_t i = 0; i < topSize; ++i) {
-        GeometryHierarchyNodeV4 node = top[i];
-        if (i >= topSize - lodRoots.size()) {
-            const int lod = int(maximumLod) - int(rootReorder[i - (topSize - std::uint32_t(lodRoots.size()))]);
-            const GeometryHierarchyNodeV4& root = lodTrees[lod][0];
-            const std::uint32_t count = (root.packedNodeData >> 28u) & 0x0fu;
-            node.packedNodeData = PackInternalNodeV4(lodOffsets[lod], count);
-        }
-        result[i] = node;
-    }
-    for (int lod = maximumLod; lod >= 0; --lod) {
-        const auto& tree = lodTrees[lod];
-        for (std::size_t i = 1u; i < tree.size(); ++i) {
-            GeometryHierarchyNodeV4 node = tree[i];
-            if (!IsGroupLeafV4(node.packedNodeData)) {
-                const std::uint32_t localStart = (node.packedNodeData >> 1u) & 0x07ffffffu;
-                const std::uint32_t count = (node.packedNodeData >> 28u) & 0x0fu;
-                node.packedNodeData = PackInternalNodeV4(lodOffsets[lod] + localStart - 1u, count);
-            }
-            result[lodOffsets[lod] + std::uint32_t(i - 1u)] = node;
-        }
-    }
-    rootIndex = 0u;
-    return result;
+    rootIndex = begin;
+    return nodes;
 }
 
 std::int16_t ToSnorm16(float value) {
@@ -618,7 +252,8 @@ std::array<std::int16_t, 2> EncodeOct(float x, float y, float z) {
 }
 
 std::uint16_t FloatToHalf(float value) {
-    value = std::max(-65504.0f, std::min(65504.0f, value));
+    if (!std::isfinite(value) || std::abs(value) > 65504.0f)
+        throw std::runtime_error("UV exceeds the finite half-float product profile");
     std::uint32_t bits; std::memcpy(&bits, &value, sizeof(bits));
     const std::uint32_t sign = (bits >> 16u) & 0x8000u;
     std::int32_t exponent = std::int32_t((bits >> 23u) & 0xffu) - 127 + 15;
@@ -628,8 +263,10 @@ std::uint16_t FloatToHalf(float value) {
         mantissa = (mantissa | 0x800000u) >> (1u - exponent);
         return std::uint16_t(sign | ((mantissa + 0x1000u) >> 13u));
     }
-    if (exponent >= 31) return std::uint16_t(sign | 0x7c00u);
-    return std::uint16_t(sign | (std::uint32_t(exponent) << 10u) | ((mantissa + 0x1000u) >> 13u));
+    if (exponent >= 31) throw std::runtime_error("UV exceeds the finite half-float product profile");
+    // The rounded mantissa may carry into the exponent (e.g. 1.9999 -> 2).
+    // OR would lose that carry whenever the exponent's low bit is already set.
+    return std::uint16_t(sign | ((std::uint32_t(exponent) << 10u) + ((mantissa + 0x1000u) >> 13u)));
 }
 
 void WriteU16(std::vector<std::uint8_t>& bytes, std::uint32_t offset, std::uint16_t value) {
@@ -725,14 +362,18 @@ SerializedGroupV4 SerializeGroup(
         EncodeRecordV4(output.bytes.data() + 64u + i * layout_v4::meshletHeaderBytes, meshletHeader);
         std::copy(meshlet.triangles.begin(), meshlet.triangles.end(), output.bytes.begin() + triangleCursor);
         triangleCursor += AlignUp(std::uint32_t(meshlet.triangles.size()), 4u);
-        if (meshlet.surface.size() != meshletHeader.triangleCount)
-            throw std::runtime_error("Serialized meshlet lacks complete Surface metadata");
+        if (meshlet.stablePrimitiveIds.size() != meshletHeader.triangleCount)
+            throw std::runtime_error("Serialized meshlet lacks triangle identity");
         output.stablePrimitiveIds.insert(output.stablePrimitiveIds.end(),
             meshlet.stablePrimitiveIds.begin(), meshlet.stablePrimitiveIds.end());
         for (std::uint32_t local = 0u; local < meshlet.vertices.size(); ++local) {
             const auto vertex = meshlet.vertices[local];
-            output.sourceVertexIds.push_back(vertex);
-            PackVertex(output.bytes, vertexCursor, meshletHeader.vertexCount, local, source.vertices[vertex], format);
+            CanonicalVertex value = source.vertices[vertex];
+            if (!meshlet.positions.empty()) std::copy_n(meshlet.positions[local].data(), 3u, value.position);
+            const bool sourcePosition = std::memcmp(value.position, source.vertices[vertex].position, sizeof(value.position)) == 0;
+            if (meshlet.refineGroupId == kInvalidId && !sourcePosition) throw std::runtime_error("Dilation changed an exact leaf");
+            output.sourceVertexIds.push_back(sourcePosition ? vertex : kInvalidId);
+            PackVertex(output.bytes, vertexCursor, meshletHeader.vertexCount, local, value, format);
         }
         const auto vertexBytes = GeometryVertexPayloadBytes(meshletHeader.vertexCount, format);
         evidence.serializedVertexBytes += vertexBytes;
@@ -748,79 +389,348 @@ SerializedGroupV4 SerializeGroup(
     return output;
 }
 
-DomainProduct CookDomain(MaterialDomain source, const GeometryCookRecipeV4& recipe, CookEvidenceV4& evidence,
-    std::uint32_t& nextSurfaceDomain) {
-    // Both cook consumers use triangle domains; vertex lineage is reconstructed
-    // locally from meshlet metadata during SimplifyGroup.
-    const auto sharing = BuildSourceSurfaceDomains(source, nextSurfaceDomain, false);
-    nextSurfaceDomain+=std::uint32_t(source.indices.size()/3u);
-    const auto stableDomainEnd=nextSurfaceDomain;
-    std::vector<Meshlet> meshlets = BuildMeshlets(source, recipe, source.indices, sharing.triangles);
-    const std::uint32_t leafCount = std::uint32_t(meshlets.size());
-    std::vector<std::uint32_t> active(meshlets.size()); std::iota(active.begin(), active.end(), 0u);
-    std::vector<std::uint32_t> positionRemap(source.vertices.size());
-    meshopt_generatePositionRemap(positionRemap.data(), source.vertices.front().position, source.vertices.size(), sizeof(CanonicalVertex));
+struct TriangleOccurrence {
+    std::array<std::uint32_t, 3> key;
+    std::uint32_t meshlet;
+    std::uint32_t triangle;
+};
+
+std::array<std::uint32_t, 3> OrientedTriangle(std::uint32_t a, std::uint32_t b, std::uint32_t c) {
+    return std::min({std::array<std::uint32_t, 3>{a, b, c}, {b, c, a}, {c, a, b}});
+}
+
+struct ClodOutput {
+    const MaterialDomain& source;
+    std::vector<std::array<float, 3>> positions;
+    std::vector<Meshlet> meshlets;
     std::vector<Group> groups;
-    std::uint32_t previousTriangles = std::uint32_t(source.indices.size() / 3u);
-    std::uint8_t lodLevel = 1u;
-    while (!active.empty()) {
-        const std::vector<std::uint32_t> groupIds = GroupMeshlets(source, recipe, meshlets, active, positionRemap, std::uint8_t(lodLevel - 1u), groups);
-        for (std::uint32_t groupId : groupIds) for (std::uint32_t meshletId : groups[groupId].meshletIds) meshlets[meshletId].groupId = groupId;
-        std::vector<unsigned char> locks(source.vertices.size(), 0u);
-        BuildSeamLocks(source, recipe, groups, groupIds, meshlets, positionRemap, locks);
-        const auto levelVertexBegin = source.vertices.size();
-        std::vector<Meshlet> generated;
-        std::vector<std::uint32_t> next;
-        for (std::uint32_t groupId : groupIds) {
-            Group& group = groups[groupId];
-            if (group.meshletIds.size() <= 1u) { group.parentError = FLT_MAX; continue; }
-            std::vector<Meshlet> simplified;
-            float error = 0.0f; bool fallback = false;
-            if (!SimplifyGroup(source, recipe, group, meshlets, locks, simplified, error, fallback,nextSurfaceDomain,stableDomainEnd)) { group.parentError = FLT_MAX; continue; }
-            group.simplificationFallback = fallback;
-            if (fallback) ++evidence.simplificationFallbackGroups;
-            float propagated = error;
-            for (std::uint32_t id : group.meshletIds) if (meshlets[id].refineGroupId != kInvalidId) propagated = std::max(propagated, groups[meshlets[id].refineGroupId].parentError * recipe.lodErrorMergeFactor);
-            group.parentError = propagated;
-            const std::uint32_t base = std::uint32_t(meshlets.size() + generated.size());
-            for (Meshlet& item : simplified) {
-                // WithUpdate can move parent vertices. The coarse bound must
-                // cover both the new coarse surface and every refinement
-                // descendant that can be selected below this group.
-                MergeSphere(item.sphere, group.sphere, item.sphere);
-                MergeAabb(item.bboxMin, item.bboxMax, group.bboxMin, group.bboxMax, item.bboxMin, item.bboxMax);
-                next.push_back(base + std::uint32_t(&item - simplified.data()));
-                generated.push_back(std::move(item));
+    std::vector<TriangleOccurrence> leaves;
+
+    static int Append(void* opaque, clodGroup input, const clodCluster* clusters, std::size_t count) {
+        auto& output = *static_cast<ClodOutput*>(opaque);
+        if (input.depth < 0 || input.depth >= 255 || count == 0u || count > 128u || output.groups.size() >= 0x01000000u) {
+            throw std::runtime_error("clod group exceeds product identity capacity");
+        }
+        Group group;
+        group.id = std::uint32_t(output.groups.size());
+        group.lodLevel = std::uint8_t(input.depth);
+        group.parentError = input.simplified.error;
+        std::copy_n(input.simplified.center, 3u, group.sphere);
+        group.sphere[3] = std::nextafter(input.simplified.radius, kInfinity);
+        std::fill_n(group.bboxMin, 3u, kInfinity);
+        std::fill_n(group.bboxMax, 3u, -kInfinity);
+        for (std::size_t i = 0u; i < count; ++i) {
+            const auto& cluster = clusters[i];
+            Meshlet meshlet;
+            meshlet.vertices.resize(cluster.vertex_count);
+            meshlet.triangles.resize(cluster.index_count);
+            if (clodLocalIndices(meshlet.vertices.data(), meshlet.triangles.data(), cluster.indices, cluster.index_count) != cluster.vertex_count) {
+                throw std::runtime_error("clod local indices disagree with vertex count");
             }
+            meshlet.groupId = group.id;
+            meshlet.refineGroupId = cluster.refined < 0 ? kInvalidId : std::uint32_t(cluster.refined);
+            ComputeBounds(output.source, meshlet, output.positions);
+            if (!output.positions.empty()) {
+                meshlet.positions.reserve(meshlet.vertices.size());
+                for (auto vertex : meshlet.vertices) meshlet.positions.push_back(output.positions[vertex]);
+            }
+            // Keep the donor's support/error untouched. Dilation is already
+            // reflected by ComputeBounds; render AABBs never include fine LODs.
+            MergeAabb(group.bboxMin, group.bboxMax, meshlet.bboxMin, meshlet.bboxMax, group.bboxMin, group.bboxMax);
+            const auto id = std::uint32_t(output.meshlets.size());
+            meshlet.stablePrimitiveIds.resize(cluster.index_count / 3u, kInvalidId);
+            if (cluster.refined < 0) {
+                for (std::uint32_t t = 0u; t < cluster.index_count / 3u; ++t) {
+                    const auto at = t * 3u;
+                    output.leaves.push_back({OrientedTriangle(cluster.indices[at], cluster.indices[at + 1u], cluster.indices[at + 2u]), id, t});
+                }
+            }
+            group.meshletIds.push_back(id);
+            output.meshlets.push_back(std::move(meshlet));
         }
-        if (generated.empty()) { source.vertices.resize(levelVertexBegin); break; }
-        std::uint32_t triangleCount = 0u;
-        for (const Meshlet& meshlet : generated) triangleCount += std::uint32_t(meshlet.triangles.size() / 3u);
-        const float reduction = 1.0f - float(triangleCount) / float(previousTriangles);
-        if (reduction < recipe.minimumLodReduction) {
-            // Generated replacements are discarded: these groups remain DAG roots.
-            // A finite parent error would cull them at distance with no replacement.
-            for (std::uint32_t groupId : groupIds) groups[groupId].parentError = FLT_MAX;
-            source.vertices.resize(levelVertexBegin);
-            break;
+        output.groups.push_back(std::move(group));
+        return int(output.groups.size() - 1u);
+    }
+};
+
+// Locks are input semantics; clod adds its changing inter-partition locks.
+// Keep real contacts, non-manifold hazards and authored hard seams. Natural
+// two-sided open contours must remain simplifiable for boundary-area dilation.
+std::vector<unsigned char> SourceLocks(const MaterialDomain& source, CookEvidenceV4& evidence) {
+    std::vector<unsigned int> remap(source.vertices.size());
+    meshopt_generatePositionRemap(remap.data(), source.vertices.front().position, source.vertices.size(), sizeof(CanonicalVertex));
+    std::vector<unsigned char> locks(source.vertices.size(), 0u);
+    std::vector<std::array<unsigned int, 3>> edges;
+    edges.reserve(source.indices.size());
+    for (std::size_t i = 0u; i < source.indices.size(); i += 3u) {
+        for (unsigned j = 0u; j < 3u; ++j) {
+            auto a = remap[source.indices[i + j]], b = remap[source.indices[i + (j + 1u) % 3u]];
+            const auto direction = unsigned(a < b);
+            if (a > b) std::swap(a, b);
+            edges.push_back({a, b, direction});
         }
-        previousTriangles = triangleCount;
-        meshlets.insert(meshlets.end(), std::make_move_iterator(generated.begin()), std::make_move_iterator(generated.end()));
-        // Coarse wedge records are appended during simplification. The next
-        // grouping/locking pass must include their shared geometric positions.
-        positionRemap.resize(source.vertices.size());
-        meshopt_generatePositionRemap(positionRemap.data(), source.vertices.front().position, source.vertices.size(), sizeof(CanonicalVertex));
-        active = std::move(next); ++lodLevel;
-        if (lodLevel == 255u) throw std::runtime_error("LOD level exceeds u8 ABI");
+    }
+    std::sort(edges.begin(), edges.end());
+    for (std::size_t i = 0u; i < edges.size();) {
+        std::size_t end = i + 1u;
+        while (end < edges.size() && edges[end][0] == edges[i][0] && edges[end][1] == edges[i][1]) ++end;
+        const auto count = end - i;
+        // The donor preserves geometric borders with its constrained edge
+        // collapses. A natural open contour is not a cross-domain attachment;
+        // only independently cooked spatial cuts require a position lock.
+        const bool naturalOpen = count == 1u && !source.preserveOpenBoundary;
+        if (count == 1u) evidence.sourceOpenEdges++;
+        else if (count != 2u) evidence.sourceNonManifoldEdges++;
+        else if (edges[i][2] == edges[i + 1u][2]) evidence.sourceConflictingEdges++;
+        if ((!naturalOpen && count != 2u) || edges[i][0] == edges[i][1] ||
+            (count == 2u && edges[i][2] == edges[i + 1u][2])) {
+            locks[edges[i][0]] |= meshopt_SimplifyVertex_Lock;
+            locks[edges[i][1]] |= meshopt_SimplifyVertex_Lock;
+        }
+        i = end;
+    }
+    for (std::size_t i = 0u; i < remap.size(); ++i) {
+        if (!source.boundaryLocks.empty() && source.boundaryLocks.at(i)) locks[remap[i]] |= meshopt_SimplifyVertex_Lock;
+        const auto& a = source.vertices[i];
+        const auto& b = source.vertices[remap[i]];
+        // Normal discontinuities use donor Protect below, not position Lock.
+        if ((source.attributeMask & kAttributeTangent) && a.tangent[3] != b.tangent[3]) {
+            locks[remap[i]] |= meshopt_SimplifyVertex_Lock;
+        }
+    }
+    for (std::size_t i = 0u; i < remap.size(); ++i) locks[i] = locks[remap[i]];
+    return locks;
+}
+
+DomainProduct CookDomain(const MaterialDomain& source, const GeometryCookRecipeV4& recipe, CookEvidenceV4& evidence) {
+    auto phaseStart = std::chrono::steady_clock::now();
+    const auto phaseMs = [&]() {
+        const auto now = std::chrono::steady_clock::now();
+        const auto elapsed = std::chrono::duration<double, std::milli>(now - phaseStart).count();
+        phaseStart = now;
+        return elapsed;
+    };
+    ClodOutput output{source, {}, {}, {}, {}};
+    const bool dilate = (source.meshletFlags & kMeshletTwoSided) != 0u;
+    if (dilate) {
+        output.positions.reserve(source.vertices.size());
+        for (const auto& v : source.vertices) output.positions.push_back({v.position[0], v.position[1], v.position[2]});
+    }
+    auto locks = SourceLocks(source, evidence);
+    evidence.sourceLockedVertices += std::count_if(locks.begin(), locks.end(), [](auto v) { return (v & meshopt_SimplifyVertex_Lock) != 0; });
+    evidence.sourceContactVertices += std::count(source.boundaryLocks.begin(), source.boundaryLocks.end(), 1u);
+    evidence.lockWallMilliseconds += phaseMs();
+    std::vector<float> attributes;
+    std::vector<float> weights{0.5f, 0.5f, 0.5f};
+    if (source.attributeMask & kAttributeTangent) weights.insert(weights.end(), {0.5f, 0.5f, 0.5f, 0.5f});
+    if (source.attributeMask & kAttributeUv0) weights.insert(weights.end(), source.uvWeights, source.uvWeights + 2u);
+    if (source.attributeMask & kAttributeUv1) weights.insert(weights.end(), source.uvWeights + 2u, source.uvWeights + 4u);
+    if (source.attributeMask & kAttributeColor) weights.insert(weights.end(), 4u, 0.05f);
+    attributes.reserve(source.vertices.size() * weights.size());
+    for (const auto& vertex : source.vertices) {
+        attributes.insert(attributes.end(), vertex.normal, vertex.normal + 3u);
+        if (source.attributeMask & kAttributeTangent) attributes.insert(attributes.end(), vertex.tangent, vertex.tangent + 4u);
+        if (source.attributeMask & kAttributeUv0) attributes.insert(attributes.end(), vertex.uv0, vertex.uv0 + 2u);
+        if (source.attributeMask & kAttributeUv1) attributes.insert(attributes.end(), vertex.uv1, vertex.uv1 + 2u);
+        if (source.attributeMask & kAttributeColor) attributes.insert(attributes.end(), vertex.color, vertex.color + 4u);
+    }
+    clodMesh mesh{};
+    mesh.indices = source.indices.data(); mesh.index_count = source.indices.size();
+    mesh.vertex_count = source.vertices.size();
+    mesh.vertex_positions = dilate ? output.positions.front().data() : source.vertices.front().position;
+    mesh.vertex_positions_stride = dilate ? sizeof(std::array<float, 3>) : sizeof(CanonicalVertex);
+    mesh.vertex_attributes = attributes.data(); mesh.vertex_attributes_stride = weights.size() * sizeof(float);
+    mesh.attribute_weights = weights.data(); mesh.attribute_count = weights.size();
+    // Protect authored discontinuities, independently of soft metric weights.
+    // Generated normals remain in the 0.5 metric and in the shaded product.
+    const auto authored = source.attributeMask & ~source.generatedAttributeMask;
+    unsigned attributeCursor = 0u;
+    const auto protect = [&](unsigned bit, unsigned width) {
+        if (authored & bit) mesh.attribute_protect_mask |= ((1u << width) - 1u) << attributeCursor;
+        attributeCursor += width;
+    };
+    protect(kAttributeNormal, 3u);
+    if (source.attributeMask & kAttributeTangent) protect(kAttributeTangent, 4u);
+    if (source.attributeMask & kAttributeUv0) protect(kAttributeUv0, 2u);
+    if (source.attributeMask & kAttributeUv1) protect(kAttributeUv1, 2u);
+    if (source.attributeMask & kAttributeColor) protect(kAttributeColor, 4u);
+    mesh.vertex_lock = locks.data();
+    auto config = clodDefaultConfig(recipe.meshletMaxTriangles);
+    config.max_vertices = recipe.meshletMaxVertices; config.min_triangles = recipe.meshletMinTriangles;
+    config.partition_size = recipe.groupTargetMeshlets; config.cluster_split_factor = recipe.clusterSplitFactor;
+    config.partition_sort = true;
+    config.simplify_ratio = recipe.simplifyTargetRatio; config.simplify_threshold = recipe.simplifyFailureRatio;
+    config.simplify_permissive = recipe.simplifyPermissive;
+    config.simplify_error_merge_previous = 1.0f;
+    // A second simplification acts on the previous approximation. Retaining
+    // only max(previous,current) loses successive contour displacement. Use
+    // the donor's additive propagation profile (triangle-inequality envelope).
+    config.simplify_error_merge_additive = 1.0f;
+    config.simplify_fallback_sloppy = false;
+    config.simplify_preserve_folds = true; config.simplify_error_clamped = true;
+    config.simplify_dilate_borders = dilate;
+    clodBuild(config, mesh, &output, ClodOutput::Append);
+    evidence.clodWallMilliseconds += phaseMs();
+    auto& groups = output.groups;
+    auto& meshlets = output.meshlets;
+    if (dilate) {
+        // The donor reports the group before dilateBorders relocates vertices.
+        // It expands the following render sphere, but not that already emitted
+        // transition's error. Include actual displacement from immutable source
+        // positions; this bounds cumulative dilation, including earlier levels.
+        // No source/Exact vertex or leaf is moved by this accounting step.
+        std::vector<double> dilationSquared(groups.size(), 0.0);
+        for (const auto& meshlet : meshlets) {
+            if (meshlet.refineGroupId == kInvalidId) continue;
+            double squared = 0.0;
+            for (std::size_t local = 0u; local < meshlet.positions.size(); ++local) {
+                const auto& original = source.vertices[meshlet.vertices[local]];
+                const auto& position = meshlet.positions[local];
+                const double dx = double(position[0]) - original.position[0];
+                const double dy = double(position[1]) - original.position[1];
+                const double dz = double(position[2]) - original.position[2];
+                squared = std::max(squared, dx * dx + dy * dy + dz * dz);
+            }
+            dilationSquared.at(meshlet.refineGroupId) =
+                std::max(dilationSquared.at(meshlet.refineGroupId), squared);
+        }
+        // A source-to-current offset is not an additive transition bound:
+        // successive dilations may cancel at one surviving vertex, while a
+        // different vertex carries the previous transition's worst error.
+        // Measure each displacement against the actual fine snapshot, then
+        // carry the correction along the same fine-first DAG as donor error.
+        std::vector<std::vector<std::uint32_t>> coarse(groups.size());
+        for (std::uint32_t id = 0u; id < meshlets.size(); ++id) {
+            const auto fine = meshlets[id].refineGroupId;
+            if (fine != kInvalidId) coarse.at(fine).push_back(id);
+        }
+        struct IndexedPosition {
+            std::uint32_t vertex;
+            std::array<float, 3> position;
+        };
+        std::vector<IndexedPosition> finePositions;
+        std::vector<double> corrections(groups.size(), 0.0);
+        std::vector<double> coverageErrors(groups.size(), 0.0);
+        coverage::Surface coarseSurface;
+        std::vector<coverage::Triangle> coarseTriangles;
+        const auto triangleAt = [](const Meshlet& meshlet, std::size_t triangle) {
+            coverage::Triangle result;
+            for (unsigned corner = 0u; corner < 3u; ++corner) {
+                const auto& p = meshlet.positions[meshlet.triangles[triangle * 3u + corner]];
+                result[corner] = {p[0], p[1], p[2]};
+            }
+            return result;
+        };
+        for (std::size_t id = 0u; id < groups.size(); ++id) {
+            auto& group = groups[id];
+            if (group.parentError == FLT_MAX) continue;
+            finePositions.clear();
+            double previousCorrection = 0.0;
+            double previousCoverageError = 0.0;
+            for (const auto meshletId : group.meshletIds) {
+                const auto& meshlet = meshlets[meshletId];
+                for (std::size_t local = 0u; local < meshlet.vertices.size(); ++local) {
+                    finePositions.push_back({meshlet.vertices[local], meshlet.positions[local]});
+                }
+                const auto fine = meshlet.refineGroupId;
+                if (fine != kInvalidId) {
+                    if (fine >= id) throw std::runtime_error("clod error propagation requires fine-first output");
+                    previousCorrection = std::max(previousCorrection, corrections[fine]);
+                    previousCoverageError = std::max(previousCoverageError, coverageErrors[fine]);
+                }
+            }
+            std::sort(finePositions.begin(), finePositions.end(), [](const auto& a, const auto& b) {
+                return a.vertex < b.vertex;
+            });
+            double transitionSquared = 0.0;
+            for (const auto meshletId : coarse[id]) {
+                const auto& meshlet = meshlets[meshletId];
+                for (std::size_t local = 0u; local < meshlet.vertices.size(); ++local) {
+                    const auto vertex = meshlet.vertices[local];
+                    const auto first = std::lower_bound(finePositions.begin(), finePositions.end(), vertex,
+                        [](const auto& point, auto key) { return point.vertex < key; });
+                    if (first == finePositions.end() || first->vertex != vertex)
+                        throw std::runtime_error("Coarse dilation vertex has no fine snapshot witness");
+                    // A shared wedge can occur in several fine meshlets. Keep
+                    // every occurrence; no arbitrary last-writer position.
+                    for (auto at = first; at != finePositions.end() && at->vertex == vertex; ++at) {
+                        double squared = 0.0;
+                        for (unsigned axis = 0u; axis < 3u; ++axis) {
+                            const double delta = double(meshlet.positions[local][axis]) - at->position[axis];
+                            squared += delta * delta;
+                        }
+                        transitionSquared = std::max(transitionSquared, squared);
+                    }
+                }
+            }
+            corrections[id] = std::max(previousCorrection + std::sqrt(transitionSquared),
+                std::sqrt(dilationSquared[id]));
+            // Quadric error is an appearance metric, not a Hausdorff bound.
+            // Certify the directed fine-surface -> coarse-surface transition
+            // separately, using the real post-dilation snapshots. This adds
+            // geometric coverage to, rather than replacing, attribute error.
+            coarseTriangles.clear();
+            for (const auto meshletId : coarse[id]) {
+                const auto& meshlet = meshlets[meshletId];
+                for (std::size_t t = 0u; t < meshlet.triangles.size() / 3u; ++t)
+                    coarseTriangles.push_back(triangleAt(meshlet, t));
+            }
+            coarseSurface.Reset(coarseTriangles);
+            double transitionError = 0.0;
+            const double tolerance = group.parentError;
+            for (const auto meshletId : group.meshletIds) {
+                const auto& meshlet = meshlets[meshletId];
+                for (std::size_t t = 0u; t < meshlet.triangles.size() / 3u; ++t) {
+                    const auto fine = triangleAt(meshlet, t);
+                    const double bound = coarseSurface.TriangleUpperBound(fine, tolerance);
+                    double magnitude = 0.0;
+                    for (const auto& p : fine) for (const auto v : p) magnitude = std::max(magnitude, std::abs(v));
+                    transitionError = std::max(transitionError,
+                        bound + (magnitude + bound) * (64.0 * std::numeric_limits<double>::epsilon()));
+                }
+            }
+            coverageErrors[id] = previousCoverageError + transitionError;
+            const double error = std::max(double(group.parentError) + corrections[id], coverageErrors[id]);
+            group.parentError = std::nextafter(float(error), kInfinity);
+        }
+    }
+    evidence.coverageWallMilliseconds += phaseMs();
+    std::vector<TriangleOccurrence> sourceTriangles;
+    sourceTriangles.reserve(source.indices.size() / 3u);
+    for (std::uint32_t i = 0u; i < source.indices.size() / 3u; ++i) {
+        sourceTriangles.push_back({OrientedTriangle(source.indices[i * 3u], source.indices[i * 3u + 1u], source.indices[i * 3u + 2u]), 0u, i});
+    }
+    const auto compare = [](const TriangleOccurrence& a, const TriangleOccurrence& b) {
+        if (a.key != b.key) return a.key < b.key;
+        if (a.meshlet != b.meshlet) return a.meshlet < b.meshlet;
+        return a.triangle < b.triangle;
+    };
+    std::sort(sourceTriangles.begin(), sourceTriangles.end(), compare);
+    std::sort(output.leaves.begin(), output.leaves.end(), compare);
+    if (output.leaves.size() != sourceTriangles.size()) throw std::runtime_error("clod lost source triangle occurrences");
+    for (std::size_t i = 0u; i < sourceTriangles.size(); ++i) {
+        const auto& leaf = output.leaves[i];
+        if (leaf.key != sourceTriangles[i].key) throw std::runtime_error("clod changed a source oriented triangle");
+        auto& meshlet = meshlets[leaf.meshlet];
+        const auto primitive = sourceTriangles[i].triangle;
+        meshlet.stablePrimitiveIds[leaf.triangle] = primitive;
+        // clod may cyclically rotate a triangle. Restore the source corner
+        // order before publishing exact barycentric/vertex correspondence.
+        for (unsigned corner = 0u; corner < 3u; ++corner) {
+            const auto vertex = source.indices[primitive * 3u + corner];
+            const auto found = std::find(meshlet.vertices.begin(), meshlet.vertices.end(), vertex);
+            if (found == meshlet.vertices.end()) throw std::runtime_error("Exact leaf corner disappeared");
+            meshlet.triangles[leaf.triangle * 3u + corner] = std::uint8_t(found - meshlet.vertices.begin());
+        }
     }
     ValidateLodBuild(groups, meshlets);
+    evidence.identityWallMilliseconds += phaseMs();
     std::vector<std::uint32_t> order(groups.size()); std::iota(order.begin(), order.end(), 0u);
     std::stable_sort(order.begin(), order.end(), [&](std::uint32_t a, std::uint32_t b) {
-        if (groups[a].lodLevel != groups[b].lodLevel) return groups[a].lodLevel > groups[b].lodLevel;
-        return a < b;
+        return groups[a].lodLevel != groups[b].lodLevel ? groups[a].lodLevel > groups[b].lodLevel : a < b;
     });
     std::vector<std::uint32_t> oldToSerialized(groups.size());
-    for (std::uint32_t i = 0; i < order.size(); ++i) oldToSerialized[order[i]] = i;
+    for (std::uint32_t i = 0u; i < order.size(); ++i) oldToSerialized[order[i]] = i;
     DomainProduct product;
     product.vertexFormat = MakeVertexFormat(source.attributeMask & source.emissionMask);
     if ((source.attributeMask & source.emissionMask & kAttributeTangent) && std::all_of(source.vertices.begin(), source.vertices.end(),
@@ -829,27 +739,28 @@ DomainProduct CookDomain(MaterialDomain source, const GeometryCookRecipeV4& reci
         product.vertexFormat.streamBytesPerVertex -= 2u;
     }
     std::vector<std::uint8_t> hasCoarseParent(groups.size(), 0u);
-    for (const Meshlet& meshlet : meshlets) if (meshlet.refineGroupId != kInvalidId) hasCoarseParent[meshlet.refineGroupId] = 1u;
-    product.groups.reserve(groups.size());
-    std::uint32_t nextPrimitive = std::uint32_t(source.indices.size() / 3u);
+    std::uint32_t leafCount = 0u, nextPrimitive = std::uint32_t(source.indices.size() / 3u);
     for (auto& meshlet : meshlets) {
-        if (meshlet.refineGroupId != kInvalidId) {
-            for (auto& primitive : meshlet.stablePrimitiveIds) {
-                if (nextPrimitive == kInvalidId) throw std::runtime_error("Query primitive identity exhausted");
-                primitive = nextPrimitive++;
-            }
+        if (meshlet.refineGroupId == kInvalidId) { ++leafCount; continue; }
+        hasCoarseParent[meshlet.refineGroupId] = 1u;
+        for (auto& primitive : meshlet.stablePrimitiveIds) {
+            if (nextPrimitive == kInvalidId) throw std::runtime_error("Query primitive identity exhausted");
+            primitive = nextPrimitive++;
         }
     }
-    for (std::uint32_t oldId : order) {
-        SerializedGroupV4 serialized = SerializeGroup(source, groups[oldId], meshlets, oldToSerialized, 0u, product.vertexFormat, evidence);
+    for (const auto oldId : order) {
+        auto serialized = SerializeGroup(source, groups[oldId], meshlets, oldToSerialized, 0u, product.vertexFormat, evidence);
         serialized.localStableId = oldToSerialized[oldId];
-        // Every refine-DAG root is required. Branches can stop simplifying at
-        // different LODs, so "maximum LOD only" would create bootstrap holes.
-        if (!hasCoarseParent[oldId]) serialized.flags |= kGroupBootstrap;
+        if (!hasCoarseParent[oldId]) {
+            serialized.flags |= kGroupBootstrap;
+            evidence.terminalGroups++;
+            evidence.terminalPayloadBytes += serialized.bytes.size();
+        }
         product.groups.push_back(std::move(serialized));
     }
     product.hierarchy = BuildGeometryHierarchy(groups, oldToSerialized, product.rootNode);
     product.leafMeshlets = leafCount; product.totalMeshlets = std::uint32_t(meshlets.size());
+    evidence.groupSerializationMilliseconds += phaseMs();
     return product;
 }
 
@@ -880,7 +791,6 @@ CookedAssetV4 CookGeometryAssetV4(
     std::copy(source.boundsSphere, source.boundsSphere + 4, output.boundsSphere);
     std::copy(source.boundsMin, source.boundsMin + 3, output.boundsMin);
     std::copy(source.boundsMax, source.boundsMax + 3, output.boundsMax);
-    std::uint32_t nextSurfaceDomain=0;
     std::uint32_t primitiveBase = 0u;
     std::uint64_t sourcePrimitiveCount = 0u;
     for (const auto& domain : source.domains) {
@@ -895,12 +805,12 @@ CookedAssetV4 CookGeometryAssetV4(
         const auto surfaceDomainBase = output.sourceTriangleCount;
         const auto triangleCount = domain.indices.size() / 3u;
         if (triangleCount > std::uint64_t(UINT32_MAX) - surfaceDomainBase)
-            throw std::runtime_error("Surface sharing domain identity exceeds u32 capacity");
+            throw std::runtime_error("Source primitive identity exceeds u32 capacity");
         output.sourceTriangleCount += std::uint32_t(triangleCount);
         evidence.uniqueReferencedVertexBytes += domain.vertices.size() * sizeof(CanonicalVertex);
         evidence.sourceCanonicalVertices += domain.vertices.size();
         evidence.sourceTriangles += triangleCount;
-        DomainProduct product = CookDomain(domain, recipe, evidence, nextSurfaceDomain);
+        DomainProduct product = CookDomain(domain, recipe, evidence);
         // Asset culling must enclose relocated parent geometry as well as leaves.
         for (const auto& serialized : product.groups) {
             GroupHeaderV4 header{}; DecodeRecordV4(serialized.bytes.data(), &header);
@@ -924,10 +834,11 @@ CookedAssetV4 CookGeometryAssetV4(
                 }
             }
             for (auto& vertex : group.sourceVertexIds) {
-                // WithUpdate appends new coarse wedge vertices. Those are not
-                // source deformation vertices and must not alias the next domain.
+                // Coarse dilation may relocate a source-indexed vertex. Query4
+                // already represents such non-exact correspondence as invalid.
+                if (vertex == kInvalidId) continue;
                 if (vertex >= domain.vertices.size()) {
-                    vertex = kInvalidId;
+                    throw std::runtime_error("clod returned a vertex outside the exact source domain");
                 } else {
                     if (vertex >= kInvalidId - vertexBase)
                         throw std::runtime_error("Query source vertex identity exhausted");

@@ -7,7 +7,9 @@ interface Charge {
 interface Waiter {
   readonly charge: Charge;
   readonly priority: number;
-  readonly enqueuedAt: number;
+  previous?: Waiter;
+  next?: Waiter;
+  queued: boolean;
   readonly signal: AbortSignal;
   readonly resolve: (release: (remaining?: Charge) => void) => void;
   readonly reject: (error: unknown) => void;
@@ -20,9 +22,27 @@ interface Waiter {
 export class CookedAssetCredit {
   readonly #used = { total: 0, encoded: 0, ready: 0 };
   readonly #peak = { total: 0, encoded: 0, ready: 0 };
-  readonly #waiters: Waiter[] = [];
+  readonly #queues: { first?: Waiter; last?: Waiter }[] = [{}, {}, {}];
+  #waiting = 0;
 
-  constructor(readonly limits: Charge) {}
+  constructor(readonly limits: Charge, private readonly reclaim?: () => void) {}
+
+  /** Optional immutable caches only. A refused reservation cannot wait while
+   * holding a completed task's result; that cache must simply be discarded. */
+  tryAcquireTotal(bytes: number): (() => void) | undefined {
+    if (!Number.isSafeInteger(bytes) || bytes < 0 || this.#waiting || this.#used.total + bytes > this.limits.total) {
+      return undefined;
+    }
+    this.#used.total += bytes;
+    this.#peak.total = Math.max(this.#peak.total, this.#used.total);
+    let held = true;
+    return () => {
+      if (!held) return;
+      held = false;
+      this.#used.total -= bytes;
+      this.#pump();
+    };
+  }
 
   acquire(charge: Charge, priority: number, signal: AbortSignal): Promise<(remaining?: Charge) => void> {
     for (const key of ["total", "encoded", "ready"] as const) {
@@ -30,45 +50,47 @@ export class CookedAssetCredit {
         return Promise.reject(new RangeError(`Cooked ${key} task exceeds its credit capacity`));
       }
     }
+    if (!Number.isInteger(priority) || priority < 0 || priority > 2)
+      return Promise.reject(new RangeError("Cooked credit urgency must be 0..2"));
     signal.throwIfAborted();
+    if (this.#used.total + charge.total > this.limits.total) this.reclaim?.();
     return new Promise((resolve, reject) => {
+      const queue = this.#queues[priority]!;
       const waiter: Waiter = {
         charge,
         priority,
         signal,
         resolve,
         reject,
-        enqueuedAt: performance.now(),
+        queued: true,
+        previous: queue.last,
         abort: () => {
-          const index = this.#waiters.indexOf(waiter);
-          if (index >= 0) {
-            this.#waiters.splice(index, 1);
+          if (waiter.queued) {
+            this.#unlink(waiter);
+            signal.removeEventListener("abort", waiter.abort);
             reject(signal.reason);
             this.#pump();
           }
         }
       };
       signal.addEventListener("abort", waiter.abort, { once: true });
-      this.#waiters.push(waiter);
+      if (queue.last) queue.last.next = waiter;
+      else queue.first = waiter;
+      queue.last = waiter;
+      this.#waiting++;
       this.#pump();
     });
   }
 
   evidence() {
-    return { used: { ...this.#used }, peak: { ...this.#peak }, waiting: this.#waiters.length };
+    return { used: { ...this.#used }, peak: { ...this.#peak }, waiting: this.#waiting };
   }
 
   #pump(): void {
-    const now = performance.now();
-    this.#waiters.sort(
-      (a, b) =>
-        (now - a.enqueuedAt > 100 ? -1 : a.priority) - (now - b.enqueuedAt > 100 ? -1 : b.priority) ||
-        a.enqueuedAt - b.enqueuedAt
-    );
-    while (this.#waiters.length > 0) {
-      const waiter = this.#waiters[0]!;
-      // Reserve an aged large task's opportunity rather than starving it with
-      // an endless stream of smaller jobs.
+    while (this.#waiting > 0) {
+      const waiter = this.#queues.find((queue) => queue.first !== undefined)!.first!;
+      // Urgency precedes fairness. FIFO within one class reserves an old large
+      // request's opportunity without promoting prefetch above current misses.
       if (
         this.#used.total + waiter.charge.total > this.limits.total ||
         this.#used.encoded + waiter.charge.encoded > this.limits.encoded ||
@@ -76,7 +98,7 @@ export class CookedAssetCredit {
       ) {
         return;
       }
-      this.#waiters.shift();
+      this.#unlink(waiter);
       waiter.signal.removeEventListener("abort", waiter.abort);
       for (const key of ["total", "encoded", "ready"] as const) {
         this.#used[key] += waiter.charge[key];
@@ -85,7 +107,7 @@ export class CookedAssetCredit {
       let held = waiter.charge;
       waiter.resolve((remaining = { total: 0, encoded: 0, ready: 0 }) => {
         for (const key of ["total", "encoded", "ready"] as const) {
-          if (remaining[key] < 0 || remaining[key] > held[key]) {
+          if (!Number.isSafeInteger(remaining[key]) || remaining[key] < 0 || remaining[key] > held[key]) {
             throw new RangeError("Cooked credit can only shrink after admission");
           }
         }
@@ -96,5 +118,16 @@ export class CookedAssetCredit {
         this.#pump();
       });
     }
+  }
+  #unlink(waiter: Waiter): void {
+    const queue = this.#queues[waiter.priority]!;
+    if (waiter.previous) waiter.previous.next = waiter.next;
+    else queue.first = waiter.next;
+    if (waiter.next) waiter.next.previous = waiter.previous;
+    else queue.last = waiter.previous;
+    waiter.previous = undefined;
+    waiter.next = undefined;
+    waiter.queued = false;
+    this.#waiting--;
   }
 }

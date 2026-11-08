@@ -7,10 +7,10 @@ import { fileURLToPath } from "node:url";
 import { zstdDecompressSync } from "node:zlib";
 import { verifyAssetRelease } from "../../tools/asset-package-planner.mjs";
 import {
-  openOegPackV5,
-  MemoryRangeReadablePackV5,
+  openOegPackV6,
+  MemoryRangeReadablePackV6,
   decodeOegPackPageV5
-} from "../../.test-dist/assets/OegPackV5.js";
+} from "../../.test-dist/assets/OegPackV6.js";
 import { descriptorFromOegPack } from "../../.test-dist/assets/geometry-product/OegPackProductProvider.js";
 import { prepareProductResidentAttributes } from "../../.test-dist/assets/geometry-product/GeometryProductResidentAttributes.js";
 import {
@@ -70,7 +70,7 @@ try {
     stableIds = new Set();
   for (const row of rows.filter((row) => row.kind === "geometry-product")) {
     const product = await json(row.id),
-      pack = await openOegPackV5(new MemoryRangeReadablePackV5(await read(product.metadata)));
+      pack = await openOegPackV6(new MemoryRangeReadablePackV6(await read(product.metadata)));
     assert.equal(product.productId, pack.header.productId);
     const descriptor = descriptorFromOegPack(pack),
       index = geometryQueryIndex(descriptor);

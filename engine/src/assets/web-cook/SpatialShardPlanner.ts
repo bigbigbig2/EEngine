@@ -1,7 +1,7 @@
 import type {
   GlbCookAccessor,
   GlbCookAttributeSemantic,
-  GlbCookPrimitive,
+  GlbCookPrimitive
 } from "../../loaders/gltf/streaming/GlbSceneCatalog.js";
 import {
   WEB_GEOMETRY_ATTRIBUTE_COLOR,
@@ -19,7 +19,7 @@ import {
   WEB_GEOMETRY_MESHLET_MASK,
   WEB_GEOMETRY_MESHLET_OPAQUE,
   WEB_GEOMETRY_MESHLET_TWO_SIDED,
-  type WebCanonicalGeometryDomainV1,
+  type WebCanonicalGeometryDomainV1
 } from "./wasm/WebGeometryCookerAbi.js";
 import type { GlbPrimitiveRangeReader } from "./gltf/GlbPrimitiveCanonicalizer.js";
 
@@ -133,7 +133,7 @@ const ATTRIBUTE_LAYOUT: Readonly<
   TANGENT: { offset: 6, bit: WEB_GEOMETRY_ATTRIBUTE_TANGENT },
   TEXCOORD_0: { offset: 10, bit: WEB_GEOMETRY_ATTRIBUTE_UV0 },
   TEXCOORD_1: { offset: 12, bit: WEB_GEOMETRY_ATTRIBUTE_UV1 },
-  COLOR_0: { offset: 14, bit: WEB_GEOMETRY_ATTRIBUTE_COLOR },
+  COLOR_0: { offset: 14, bit: WEB_GEOMETRY_ATTRIBUTE_COLOR }
 });
 
 /**
@@ -144,7 +144,7 @@ const ATTRIBUTE_LAYOUT: Readonly<
 export async function planGlbPrimitiveSpatialShardsV1(
   unit: GlbCookPrimitive,
   reader: GlbPrimitiveRangeReader,
-  options: GlbSpatialShardOptionsV1,
+  options: GlbSpatialShardOptionsV1
 ): Promise<GlbSpatialShardSetV1> {
   validateOptions(unit, options);
   rejectSparse(unit);
@@ -160,7 +160,7 @@ export async function planGlbPrimitiveSpatialShardsV1(
     unit.attributes.POSITION,
     reader,
     options.maxSourceWindowBytes,
-    evidence,
+    evidence
   );
   await scanTriangles(
     unit,
@@ -174,21 +174,21 @@ export async function planGlbPrimitiveSpatialShardsV1(
         bucketMin[at + axis] = Math.min(bucketMin[at + axis]!, triangleMin[axis]!);
         bucketMax[at + axis] = Math.max(bucketMax[at + axis]!, triangleMax[axis]!);
       }
-    },
+    }
   );
   const target = targetTriangles(options);
   const intervals = partitionMortonHistogramV1(histogram, target);
   const bucketOffsets = prefixOffsets(histogram);
   const identities = await Promise.all(
     intervals.map((interval, index) =>
-      deriveShardId(options.sourceIdentityHash, unit, bucketBits, target, index, interval),
-    ),
+      deriveShardId(options.sourceIdentityHash, unit, bucketBits, target, index, interval)
+    )
   );
   const semantics = Object.freeze((Object.keys(unit.attributes) as GlbCookAttributeSemantic[]).sort());
   const shards = intervals.map((interval, index): GlbSpatialShardPlanV1 => {
     const shardBounds = intervalBounds(interval, bucketMin, bucketMax, bounds);
     const neighbors = [identities[index - 1], identities[index + 1]].filter(
-      (value): value is string => value !== undefined,
+      (value): value is string => value !== undefined
     );
     return Object.freeze({
       schemaVersion: 1,
@@ -205,7 +205,7 @@ export async function planGlbPrimitiveSpatialShardsV1(
       estimatedCanonicalBytes: worstCaseCanonicalBytes(interval.triangleCount),
       materialIndex: unit.materialIndex,
       attributeSemantics: semantics,
-      neighbors: Object.freeze(neighbors),
+      neighbors: Object.freeze(neighbors)
     });
   });
   return Object.freeze({
@@ -219,7 +219,7 @@ export async function planGlbPrimitiveSpatialShardsV1(
     boundsMax: bounds.boundsMax,
     shards: Object.freeze(shards),
     peakSourceWindowBytes: evidence.peakSourceWindowBytes,
-    planningPasses: bounds.usedAccessorBounds ? 1 : 2,
+    planningPasses: bounds.usedAccessorBounds ? 1 : 2
   });
 }
 
@@ -238,8 +238,8 @@ export async function materializeGlbPrimitiveSpatialShardsV1(
   maxSourceWindowBytes: number,
   maxScratchBytes: number,
   createExternalScratch: (
-    bytes: number,
-  ) => Promise<SpatialShardExternalScratchV1> = createOpfsSpatialShardScratch,
+    bytes: number
+  ) => Promise<SpatialShardExternalScratchV1> = createOpfsSpatialShardScratch
 ): Promise<GlbSpatialShardMaterializationV1> {
   assertPlanBelongsToPrimitive(unit, set);
   rejectSparse(unit);
@@ -252,14 +252,14 @@ export async function materializeGlbPrimitiveSpatialShardsV1(
   const bucketCount = set.bucketOffsets.length - 1;
   const maxShardBytes = Math.max(...set.shards.map((shard) => shard.triangleCount * 12));
   const activeBuckets = Array.from({ length: bucketCount }, (_, index) => index).filter(
-    (index) => set.bucketOffsets[index + 1]! > set.bucketOffsets[index]!,
+    (index) => set.bucketOffsets[index + 1]! > set.bucketOffsets[index]!
   ).length;
   const bufferTriangles = external
     ? Math.min(341, Math.floor((maxScratchBytes - bucketCount * 4 - maxShardBytes) / (activeBuckets * 12)))
     : 0;
   if (external && bufferTriangles < 1) {
     throw new RangeError(
-      `spatial external shard scratch needs one bucket triple and one shard within maxScratchBytes=${maxScratchBytes}`,
+      `spatial external shard scratch needs one bucket triple and one shard within maxScratchBytes=${maxScratchBytes}`
     );
   }
   const scratchBytes = external
@@ -272,7 +272,7 @@ export async function materializeGlbPrimitiveSpatialShardsV1(
     ? Array.from({ length: bucketCount }, (_, bucket) =>
         set.bucketOffsets[bucket + 1]! > set.bucketOffsets[bucket]!
           ? new Uint32Array(bufferTriangles * 3)
-          : null,
+          : null
       )
     : [];
   const seen = new Uint32Array(set.bucketOffsets.length - 1);
@@ -285,7 +285,7 @@ export async function materializeGlbPrimitiveSpatialShardsV1(
         maxSourceWindowBytes,
         boundsMin: set.boundsMin,
         boundsMax: set.boundsMax,
-        bucketBits: set.bucketBits,
+        bucketBits: set.bucketBits
       },
       { peakSourceWindowBytes: 0 },
       (_triangle, indices, _centroid, bucket) => {
@@ -306,7 +306,7 @@ export async function materializeGlbPrimitiveSpatialShardsV1(
             scratch!.write(bytes, (rank - local) * 12);
           }
         }
-      },
+      }
     );
     for (let bucket = 0; bucket < seen.length; bucket++) {
       if (seen[bucket] !== set.bucketOffsets[bucket + 1]! - set.bucketOffsets[bucket]!) {
@@ -342,7 +342,7 @@ export async function materializeGlbPrimitiveSpatialShardsV1(
       if (disposed) return;
       disposed = true;
       await scratch?.dispose();
-    },
+    }
   });
 }
 
@@ -407,7 +407,7 @@ async function createOpfsSpatialShardScratch(bytes: number): Promise<SpatialShar
           await lease();
         }
       }
-    },
+    }
   };
 }
 
@@ -472,12 +472,12 @@ export async function canonicalizeGlbPrimitiveSpatialShardIndicesV1(
   shard: GlbSpatialShardPlanV1,
   selected: Uint32Array,
   reader: GlbPrimitiveRangeReader,
-  maxSourceWindowBytes: number,
+  maxSourceWindowBytes: number
 ): Promise<WebCanonicalGeometryDomainV1> {
   assertPlanBelongsToPrimitive(unit, set, shard);
   if (selected.length !== shard.triangleCount * 3)
     throw new Error(
-      `spatial shard materialization has ${selected.length / 3} triangles, expected ${shard.triangleCount}`,
+      `spatial shard materialization has ${selected.length / 3} triangles, expected ${shard.triangleCount}`
     );
   return canonicalizeSelectedTriangles(unit, shard, selected, reader, maxSourceWindowBytes);
 }
@@ -488,7 +488,7 @@ export async function canonicalizeGlbPrimitiveSpatialShardV1(
   set: GlbSpatialShardSetV1,
   shard: GlbSpatialShardPlanV1,
   reader: GlbPrimitiveRangeReader,
-  maxSourceWindowBytes: number,
+  maxSourceWindowBytes: number
 ): Promise<WebCanonicalGeometryDomainV1> {
   assertPlanBelongsToPrimitive(unit, set, shard);
   rejectSparse(unit);
@@ -509,7 +509,7 @@ export async function canonicalizeGlbPrimitiveSpatialShardV1(
       if (rank < start || rank >= end) return;
       selected.set(indices, (rank - start) * 3);
       selectedTriangles++;
-    },
+    }
   );
   if (selectedTriangles !== shard.triangleCount)
     throw new Error(`spatial shard selected ${selectedTriangles} triangles, expected ${shard.triangleCount}`);
@@ -523,7 +523,7 @@ async function canonicalizeSelectedTriangles(
   selected: Uint32Array,
   reader: GlbPrimitiveRangeReader,
   maxSourceWindowBytes: number,
-  evidence: ScanEvidence = { peakSourceWindowBytes: 0 },
+  evidence: ScanEvidence = { peakSourceWindowBytes: 0 }
 ): Promise<WebCanonicalGeometryDomainV1> {
   if (!Number.isSafeInteger(maxSourceWindowBytes) || maxSourceWindowBytes <= 0)
     throw new RangeError("maxSourceWindowBytes must be a positive safe integer");
@@ -551,7 +551,7 @@ async function canonicalizeSelectedTriangles(
       sourceVertices,
       reader,
       maxSourceWindowBytes,
-      evidence,
+      evidence
     );
     const layout = ATTRIBUTE_LAYOUT[semantic];
     for (let vertex = 0; vertex < uniqueCount; vertex++) {
@@ -578,15 +578,16 @@ async function canonicalizeSelectedTriangles(
       WEB_GEOMETRY_MESHLET_CASTS_SHADOW,
     attributeMask,
     generateNormals: (attributeMask & WEB_GEOMETRY_ATTRIBUTE_NORMAL) === 0,
+    preserveOpenBoundary: true,
     vertices,
-    indices,
+    indices
   });
 }
 
 /** Stable counting-radix grouping; intervals cover every triangle exactly once. */
 export function partitionMortonHistogramV1(
   histogram: Uint32Array,
-  targetTriangles: number,
+  targetTriangles: number
 ): readonly MortonPartitionIntervalV1[] {
   if (histogram.length < 2 || (histogram.length & (histogram.length - 1)) !== 0)
     throw new RangeError("Morton histogram length must be a power of two");
@@ -603,8 +604,8 @@ export function partitionMortonHistogramV1(
         triangleOrderOffset: offset,
         triangleCount: count,
         firstBucket: bucketForRank(offsets, offset),
-        lastBucket: bucketForRank(offsets, offset + count - 1),
-      }),
+        lastBucket: bucketForRank(offsets, offset + count - 1)
+      })
     );
   }
   return Object.freeze(intervals);
@@ -615,7 +616,7 @@ function validateOptions(unit: GlbCookPrimitive, options: GlbSpatialShardOptions
     throw new Error("spatial sharding requires a non-empty TRIANGLES primitive");
   for (const [name, value] of [
     ["maxSourceWindowBytes", options.maxSourceWindowBytes],
-    ["maxCanonicalWindowBytes", options.maxCanonicalWindowBytes],
+    ["maxCanonicalWindowBytes", options.maxCanonicalWindowBytes]
   ] as const)
     if (!Number.isSafeInteger(value) || value <= 0)
       throw new RangeError(`${name} must be a positive safe integer`);
@@ -628,7 +629,7 @@ function validateOptions(unit: GlbCookPrimitive, options: GlbSpatialShardOptions
 function assertPlanBelongsToPrimitive(
   unit: GlbCookPrimitive,
   set: GlbSpatialShardSetV1,
-  shard?: GlbSpatialShardPlanV1,
+  shard?: GlbSpatialShardPlanV1
 ): void {
   if (set.sourcePrimitive !== primitiveKey(unit) || set.sourceTriangleCount !== unit.triangleCount)
     throw new Error("spatial shard plan does not belong to this GLB primitive");
@@ -668,7 +669,7 @@ function rejectSparse(unit: GlbCookPrimitive): void {
     Object.values(unit.attributes).some((accessor) => accessor?.sparse !== undefined)
   )
     throw new Error(
-      "giant-primitive spatial sharding does not admit sparse accessors; use the offline fallback",
+      "giant-primitive spatial sharding does not admit sparse accessors; use the offline fallback"
     );
 }
 
@@ -680,7 +681,7 @@ function targetTriangles(options: GlbSpatialShardOptionsV1): number {
   const byCanonical = Math.floor(
     (options.maxCanonicalWindowBytes -
       align16(WEB_GEOMETRY_CANONICAL_HEADER_BYTES + WEB_GEOMETRY_CANONICAL_DOMAIN_BYTES)) /
-      (3 * WEB_GEOMETRY_CANONICAL_VERTEX_BYTES + 12),
+      (3 * (WEB_GEOMETRY_CANONICAL_VERTEX_BYTES + 1) + 12)
   );
   if (byCanonical <= 0) throw new Error("canonical budget cannot hold one worst-case triangle shard");
   const maximumVertices = options.maximumVerticesPerShard ?? Number.MAX_SAFE_INTEGER;
@@ -696,7 +697,7 @@ async function resolvePlanningBounds(
   accessor: GlbCookAccessor,
   reader: GlbPrimitiveRangeReader,
   maxBytes: number,
-  evidence: ScanEvidence,
+  evidence: ScanEvidence
 ): Promise<{
   boundsMin: readonly [number, number, number];
   boundsMax: readonly [number, number, number];
@@ -711,15 +712,15 @@ async function resolvePlanningBounds(
     return {
       boundsMin: accessor.min as readonly [number, number, number],
       boundsMax: accessor.max as readonly [number, number, number],
-      usedAccessorBounds: true,
+      usedAccessorBounds: true
     };
   const min: [number, number, number] = [Infinity, Infinity, Infinity],
     max: [number, number, number] = [-Infinity, -Infinity, -Infinity];
   const perWindow = Math.max(
     1,
     Math.floor(
-      (maxBytes - componentBytes(accessor.componentType) * accessor.componentCount) / accessor.byteStride,
-    ) + 1,
+      (maxBytes - componentBytes(accessor.componentType) * accessor.componentCount) / accessor.byteStride
+    ) + 1
   );
   for (let first = 0; first < accessor.count; first += perWindow) {
     const count = Math.min(perWindow, accessor.count - first);
@@ -746,13 +747,13 @@ async function scanTriangles(
     centroid: readonly [number, number, number],
     bucket: number,
     triangleMin: readonly [number, number, number],
-    triangleMax: readonly [number, number, number],
-  ) => void,
+    triangleMax: readonly [number, number, number]
+  ) => void
 ): Promise<void> {
   const indexBytes = unit.indices ? componentBytes(unit.indices.componentType) * 3 : 12;
   const trianglesPerWindow = Math.max(
     1,
-    Math.min(SCAN_TRIANGLES, Math.floor(options.maxSourceWindowBytes / Math.max(indexBytes * 2, 1))),
+    Math.min(SCAN_TRIANGLES, Math.floor(options.maxSourceWindowBytes / Math.max(indexBytes * 2, 1)))
   );
   for (let firstTriangle = 0; firstTriangle < unit.triangleCount; firstTriangle += trianglesPerWindow) {
     const count = Math.min(trianglesPerWindow, unit.triangleCount - firstTriangle);
@@ -764,7 +765,7 @@ async function scanTriangles(
           unit.vertexCount,
           reader,
           options.maxSourceWindowBytes,
-          evidence,
+          evidence
         )
       : Uint32Array.from({ length: count * 3 }, (_, index) => firstTriangle * 3 + index);
     const sorted = indices.slice().sort();
@@ -778,7 +779,7 @@ async function scanTriangles(
       reader,
       options.maxSourceWindowBytes,
       evidence,
-      indices.byteLength,
+      indices.byteLength
     );
     for (let local = 0; local < count; local++) {
       const a = indices[local * 3]!,
@@ -790,17 +791,17 @@ async function scanTriangles(
       const centroid: [number, number, number] = [
         (positions[ai]! + positions[bi]! + positions[ci]!) / 3,
         (positions[ai + 1]! + positions[bi + 1]! + positions[ci + 1]!) / 3,
-        (positions[ai + 2]! + positions[bi + 2]! + positions[ci + 2]!) / 3,
+        (positions[ai + 2]! + positions[bi + 2]! + positions[ci + 2]!) / 3
       ];
       const triangleMin: [number, number, number] = [
         Math.min(positions[ai]!, positions[bi]!, positions[ci]!),
         Math.min(positions[ai + 1]!, positions[bi + 1]!, positions[ci + 1]!),
-        Math.min(positions[ai + 2]!, positions[bi + 2]!, positions[ci + 2]!),
+        Math.min(positions[ai + 2]!, positions[bi + 2]!, positions[ci + 2]!)
       ];
       const triangleMax: [number, number, number] = [
         Math.max(positions[ai]!, positions[bi]!, positions[ci]!),
         Math.max(positions[ai + 1]!, positions[bi + 1]!, positions[ci + 1]!),
-        Math.max(positions[ai + 2]!, positions[bi + 2]!, positions[ci + 2]!),
+        Math.max(positions[ai + 2]!, positions[bi + 2]!, positions[ci + 2]!)
       ];
       visit(
         firstTriangle + local,
@@ -808,7 +809,7 @@ async function scanTriangles(
         centroid,
         mortonBucket(centroid, options.boundsMin, options.boundsMax, options.bucketBits),
         triangleMin,
-        triangleMax,
+        triangleMax
       );
     }
   }
@@ -821,7 +822,7 @@ async function readIndexWindow(
   vertexCount: number,
   reader: GlbPrimitiveRangeReader,
   maxBytes: number,
-  evidence: ScanEvidence,
+  evidence: ScanEvidence
 ): Promise<Uint32Array> {
   const bytes = componentBytes(accessor.componentType),
     byteLength = count * bytes;
@@ -829,7 +830,7 @@ async function readIndexWindow(
   const payload = await reader.readRange({
     bufferIndex: accessor.bufferIndex,
     byteOffset: accessor.byteOffset + first * accessor.byteStride,
-    byteLength,
+    byteLength
   });
   if (payload.byteLength !== byteLength)
     throw new Error("GLB index source window returned the wrong byte length");
@@ -856,7 +857,7 @@ async function readAccessorElements(
   reader: GlbPrimitiveRangeReader,
   maxBytes: number,
   evidence: ScanEvidence,
-  residentBytes = 0,
+  residentBytes = 0
 ): Promise<Float32Array> {
   const output = new Float32Array(ids.length * accessor.componentCount);
   const elementBytes = accessor.componentCount * componentBytes(accessor.componentType);
@@ -878,13 +879,13 @@ async function readAccessorElements(
     const payload = await reader.readRange({
       bufferIndex: accessor.bufferIndex,
       byteOffset: accessor.byteOffset + first * accessor.byteStride,
-      byteLength,
+      byteLength
     });
     if (payload.byteLength !== byteLength)
       throw new Error(`GLB accessor ${accessor.accessorIndex} source window returned the wrong byte length`);
     evidence.peakSourceWindowBytes = Math.max(
       evidence.peakSourceWindowBytes,
-      residentBytes + payload.byteLength,
+      residentBytes + payload.byteLength
     );
     const view = new DataView(payload);
     for (let cursor = begin; cursor < end; cursor++) {
@@ -894,7 +895,7 @@ async function readAccessorElements(
           view,
           source + component * componentBytes(accessor.componentType),
           accessor.componentType,
-          accessor.normalized,
+          accessor.normalized
         );
         if (!Number.isFinite(value))
           throw new Error(`GLB accessor ${accessor.accessorIndex} contains non-finite data`);
@@ -909,7 +910,7 @@ async function readAccessorElements(
 function requireAttributeEncoding(
   accessor: GlbCookAccessor,
   semantic: GlbCookAttributeSemantic,
-  vertexCount: number,
+  vertexCount: number
 ): void {
   if (
     accessor.count !== vertexCount ||
@@ -936,7 +937,7 @@ function intervalBounds(
   interval: MortonPartitionIntervalV1,
   bucketMin: Float64Array,
   bucketMax: Float64Array,
-  fallback: { boundsMin: readonly [number, number, number]; boundsMax: readonly [number, number, number] },
+  fallback: { boundsMin: readonly [number, number, number]; boundsMax: readonly [number, number, number] }
 ): { boundsMin: readonly [number, number, number]; boundsMax: readonly [number, number, number] } {
   const min: [number, number, number] = [Infinity, Infinity, Infinity],
     max: [number, number, number] = [-Infinity, -Infinity, -Infinity];
@@ -956,7 +957,7 @@ async function deriveShardId(
   bucketBits: number,
   target: number,
   index: number,
-  interval: MortonPartitionIntervalV1,
+  interval: MortonPartitionIntervalV1
 ): Promise<string> {
   const tag = new TextEncoder().encode(`EENGINE-SPATIAL-SHARD-V1\0${WEB_SPATIAL_SHARD_PARTITION_VERSION}`);
   const bytes = new Uint8Array(tag.byteLength + sourceHash.byteLength + 32),
@@ -972,7 +973,7 @@ async function deriveShardId(
     index,
     interval.triangleOrderOffset,
     interval.triangleCount,
-    unit.materialIndex >>> 0,
+    unit.materialIndex >>> 0
   ]) {
     view.setUint32(at, value, true);
     at += 4;
@@ -1006,7 +1007,7 @@ function mortonBucket(
   point: readonly number[],
   min: readonly number[],
   max: readonly number[],
-  bits: number,
+  bits: number
 ): number {
   const q = point.map((value, axis) => {
     const extent = max[axis]! - min[axis]!;
@@ -1038,7 +1039,7 @@ function binarySearch(values: Uint32Array, target: number): number {
 function worstCaseCanonicalBytes(triangles: number): number {
   const vertexOffset = align16(WEB_GEOMETRY_CANONICAL_HEADER_BYTES + WEB_GEOMETRY_CANONICAL_DOMAIN_BYTES);
   const indexOffset = align16(vertexOffset + triangles * 3 * WEB_GEOMETRY_CANONICAL_VERTEX_BYTES);
-  return align16(indexOffset + triangles * 3 * 4);
+  return align16(align16(indexOffset + triangles * 3 * 4) + triangles * 3);
 }
 function primitiveKey(unit: GlbCookPrimitive): string {
   return `${unit.nodeIndex}:${unit.meshIndex}:${unit.primitiveIndex}`;
@@ -1069,7 +1070,7 @@ function readComponent(
   view: DataView,
   at: number,
   type: GlbCookAccessor["componentType"],
-  normalized: boolean,
+  normalized: boolean
 ): number {
   switch (type) {
     case 5120: {

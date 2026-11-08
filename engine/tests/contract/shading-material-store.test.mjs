@@ -90,6 +90,8 @@ test("material store publishes geometry-dependent association records in one gen
 
   const committed = new FakeMaterialCommand(device);
   const stage = store.stage(associations, routes, committed);
+  assert.equal(committed.uploadCalls, 1);
+  assert.ok(committed.uploadCopies <= 4, "routes share slot-run copies rather than ten uploads per slot");
   assert.equal(stage.materialGeneration, 1, "aborted publication must not advance generation");
   assert.equal(stage.textureGeneration, 1);
   assert.equal(stage.publicationRevision, 1);
@@ -245,6 +247,84 @@ test("field versions commit once per material association and abort never advanc
   store.destroy();
 });
 
+test("batched material upload preserves live slot holes and aborted bytes through recycle", async () => {
+  const device = createDevice(), store = new GpuMaterialStore(device);
+  const material = new StandardMaterial();
+  material.is_unlit = true;
+  const routes = new Map([[material, new Map()]]);
+  const associations = count => Array.from({ length: count }, (_, index) => ({
+    material, programId: index % 2, textureBindingSetId: 0
+  }));
+  const a = new FakeMaterialCommand(device), first = store.stage(associations(2), routes, a);
+  a.finish();
+  const b = new FakeMaterialCommand(device), live = store.stage(associations(2), routes, b);
+  b.finish();
+  const retained = live.bindings.materialRecords.bytes.slice();
+  const release = new FakeMaterialCommand(device);
+  store.release(first.handle, release); release.finish();
+  await Promise.resolve(); await Promise.resolve();
+  const aborted = new FakeMaterialCommand(device), pending = store.stage(associations(3), routes, aborted);
+  assert.deepEqual(pending.associationSlots, [0, 1, 4]);
+  assert.equal(aborted.uploadCalls, 1);
+  assert.equal(aborted.uploadCopies, 4);
+  assert.deepEqual(live.bindings.materialRecords.bytes, retained, "stage must not change GPU-visible bytes");
+  aborted.abort();
+  assert.deepEqual(live.bindings.materialRecords.bytes, retained, "abort discards every material and route copy");
+  const command = new FakeMaterialCommand(device), retry = store.stage(associations(3), routes, command);
+  command.finish();
+  for (const slot of live.associationSlots) {
+    const at = slot * GPU_SHADING_MATERIAL_RECORD_STRIDE;
+    assert.deepEqual(live.bindings.materialRecords.bytes.slice(at, at + GPU_SHADING_MATERIAL_RECORD_STRIDE),
+      retained.slice(at, at + GPU_SHADING_MATERIAL_RECORD_STRIDE));
+  }
+  assert.equal(retry.materialGeneration, 3);
+  assert.equal(command.uploadCopies, 4);
+  store.destroy();
+});
+
+test("reused material encodings match fresh packing after route, mip, residency and numeric changes", () => {
+  const device = createDevice(), store = new GpuMaterialStore(device);
+  const material = new StandardMaterial();
+  material.texture_albedo = Texture.from(TextureImage.fromSampler2D(new Sampler2D(
+    new Uint8Array([32, 96, 160, 255, 64, 128, 192, 255]), 4, 2, 1)));
+  const texture = material.texture_albedo;
+  const refs = new Map([[material, new Map([[texture, 1]])]]);
+  const mips = new Map([[texture, [0, 1]]]);
+  const publications = new Map([[texture, { slot: 2, revision: 1 }]]);
+  let bindingSet = 0;
+  const bytes = (owner, command) => {
+    const stage = owner.stage([{ material, programId: 3, textureBindingSetId: bindingSet }], refs, command, mips, publications);
+    command.finish();
+    const slot = stage.associationSlots[0];
+    const record = stage.bindings.materialRecords.bytes.slice(slot * GPU_SHADING_MATERIAL_RECORD_STRIDE,
+      (slot + 1) * GPU_SHADING_MATERIAL_RECORD_STRIDE);
+    const routes = stage.bindings.textureRouteRecords.bytes.slice(slot * GPU_SHADING_TEXTURE_ROUTES_PER_MATERIAL * GPU_SHADING_TEXTURE_ROUTE_STRIDE,
+      (slot + 1) * GPU_SHADING_TEXTURE_ROUTES_PER_MATERIAL * GPU_SHADING_TEXTURE_ROUTE_STRIDE);
+    // Publication generations differ by design; all content/signatures and
+    // physical routing must remain byte-identical to a completely fresh owner.
+    const header = new DataView(record.buffer);
+    for (const at of [8, 12, 16]) header.setUint32(at, 0, true);
+    const route = new DataView(routes.buffer);
+    for (let index = 0; index < GPU_SHADING_TEXTURE_ROUTES_PER_MATERIAL; index++) {
+      route.setUint32(index * GPU_SHADING_TEXTURE_ROUTE_STRIDE + 4, 0, true);
+      route.setUint32(index * GPU_SHADING_TEXTURE_ROUTE_STRIDE + 8, 0, true);
+    }
+    return [record, routes];
+  };
+  const changes = [() => {}, () => {}, () => refs.get(material).set(texture, 4),
+    () => mips.set(texture, [0, 0]), () => publications.set(texture, { slot: 5, revision: 7 }),
+    () => { material.roughness_factor = 0.7; }, () => { material.diffuse_color.r = 0.31; },
+    () => { bindingSet = 3; }];
+  for (const change of changes) {
+    change();
+    const encoded = bytes(store, new FakeMaterialCommand(device));
+    const fresh = new GpuMaterialStore(device);
+    assert.deepEqual(encoded, bytes(fresh, new FakeMaterialCommand(device)));
+    fresh.destroy();
+  }
+  store.destroy();
+});
+
 class Signal {
   listeners = [];
 
@@ -259,6 +339,9 @@ class Signal {
 }
 
 class FakeMaterialCommand {
+  uploadCalls = 0;
+  uploadCopies = 0;
+  copies = [];
   onFinished = new Signal();
   onAborted = new Signal();
   gpuDone = Promise.resolve();
@@ -272,13 +355,22 @@ class FakeMaterialCommand {
     buffer.bytes.set(new Uint8Array(data, dataOffset, size), bufferOffset);
   }
 
+  uploadRegions(regions) {
+    this.uploadCalls++;
+    this.uploadCopies += regions.length;
+    for (const region of regions) this.copies.push({ ...region, bytes: region.bytes.slice() });
+  }
+
   finish() {
     this.closed = true;
+    for (const region of this.copies) region.destination.bytes.set(region.bytes, region.destinationOffset);
+    this.copies.length = 0;
     this.onFinished.dispatch(this);
   }
 
   abort() {
     this.closed = true;
+    this.copies.length = 0;
     this.onAborted.dispatch(this, new Error("injected abort"));
   }
 }

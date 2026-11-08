@@ -11,6 +11,68 @@
 
 export const oracles = Object.freeze([
   Object.freeze({
+    name: "geometry-projection-error",
+    file: "engine/tests/oracle/geometry-projection-error-gpu.mjs",
+    url: "/engine/tests/oracle/geometry-projection-error-gpu.mjs",
+    entry: "runGeometryProjectionErrorGpuOracle",
+    description: "Production projective SSE bounds against independent finite displacements, off-axis radial negative control and near/w crossing."
+  }),
+  Object.freeze({
+    name: "view-geometry-window-capacity",
+    file: "engine/tests/oracle/view-geometry-window-gpu.mjs",
+    url: "/engine/tests/oracle/view-geometry-window-gpu.mjs",
+    entry: "runViewGeometryWindowGpuOracle",
+    description: "Independent full queue/packet patterned refs, empty windows and complete bounded-copy tails."
+  }),
+  Object.freeze({
+    name: "view-geometry-coverage",
+    file: "engine/tests/oracle/view-geometry-coverage-gpu.mjs",
+    url: "/engine/tests/oracle/view-geometry-coverage-gpu.mjs",
+    entry: "runViewGeometryCoverageGpuOracle",
+    requiredLimits: { maxStorageBuffersPerShaderStage: 16 },
+    allowPrefixes: ["engine/src/render/assets/", ".local/extreme-web-asset/"],
+    timeoutMs: 120000,
+    description: "Original source raster coverage, packet reuse, mirrored scale, final key and native HDR across view reversal."
+  }),
+  Object.freeze({
+    name: "view-geometry-cluster-recovery",
+    file: "engine/tests/oracle/view-geometry-coverage-gpu.mjs",
+    url: "/engine/tests/oracle/view-geometry-coverage-gpu.mjs",
+    entry: "runViewGeometryClusterRecoveryGpuOracle",
+    requiredLimits: { maxStorageBuffersPerShaderStage: 16 },
+    allowPrefixes: ["engine/src/render/assets/", ".local/extreme-web-asset/"],
+    timeoutMs: 120000,
+    description: "Independent nonplanar source raster, real cluster reject masks and current-HZB recovery."
+  }),
+  Object.freeze({
+    name: "view-geometry-reject-pressure",
+    file: "engine/tests/oracle/view-geometry-coverage-gpu.mjs",
+    url: "/engine/tests/oracle/view-geometry-coverage-gpu.mjs",
+    entry: "runViewGeometryRejectPressureGpuOracle",
+    requiredLimits: { maxStorageBuffersPerShaderStage: 16 },
+    allowPrefixes: ["engine/src/render/assets/", ".local/extreme-web-asset/"],
+    timeoutMs: 120000,
+    description: "Real first/recovery kernels under one-record rejection capacity, complete original-source coverage."
+  }),
+  ...["Cornell", "Venice", "Dungeon", "CornellQuery", "Dungeon1080", "DungeonEffects", "DungeonPortable"].map((name) =>
+    Object.freeze({
+      name: `geometry-reconstruction-${name.toLowerCase()}`,
+      file: "engine/tests/oracle/geometry-reconstruction-gpu.mjs",
+      url: "/engine/tests/oracle/geometry-reconstruction-gpu.mjs",
+      entry: `runGeometryReconstruction${name}`,
+      allowPrefixes: [
+        ".local/build/geometry-reconstruction/",
+        ".local/virtual-geometry-rebuild-20261108-01/",
+        ".local/extreme-web-asset/",
+        "engine/src/render/assets/"
+      ],
+      requiredFeatures: ["texture-compression-bc"],
+      requiredLimits: { maxStorageBuffersPerShaderStage: 16 },
+      timeoutMs: 240000,
+      description: `${name} new offline release, complete authored membership, Range/Worker, native HDR, view turns and unload/reload.`
+    })
+  ),
+  Object.freeze({
     name: "vsm-page-chain-performance",
     file: "engine/tests/oracle/vsm-pipeline-performance-gpu.mjs",
     url: "/engine/tests/oracle/vsm-pipeline-performance-gpu.mjs",
@@ -37,9 +99,15 @@ export const oracles = Object.freeze([
     entry: "runVsmFilterPerformanceGpuOracle",
     requiredFeatures: ["timestamp-query", "texture-compression-bc", "texture-formats-tier1"],
     requiredLimits: { maxStorageBuffersPerShaderStage: 16 },
-    allowPrefixes: ["engine/src/render/assets/", ".local/extreme-web-asset/", "engine/src/assets/web-cook/wasm/vendor/", "validation/tools/dungeon-gpu-audit.mjs"],
+    allowPrefixes: [
+      "engine/src/render/assets/",
+      ".local/extreme-web-asset/",
+      "engine/src/assets/web-cook/wasm/vendor/",
+      "validation/tools/dungeon-gpu-audit.mjs"
+    ],
     timeoutMs: 240000,
-    description: "1080p Native Surface dynamic/specialized VSM profiles, exact HDR and interleaved timestamps."
+    description:
+      "1080p Native Surface dynamic/specialized VSM profiles, exact HDR and interleaved timestamps."
   }),
   Object.freeze({
     name: "vsm-allocation-performance",
@@ -56,7 +124,8 @@ export const oracles = Object.freeze([
     file: "engine/tests/oracle/framegraph-lifecycle-gpu.mjs",
     url: "/engine/tests/oracle/framegraph-lifecycle-gpu.mjs",
     entry: "runQueueOrderedScratchGpuOracle",
-    description: "Three submitted frames share 144MiB scratch before fence settlement; exact upload/clear/compute/texture readbacks.",
+    description:
+      "Three submitted frames share 144MiB scratch before fence settlement; exact upload/clear/compute/texture readbacks.",
     timeoutMs: 120000
   }),
   Object.freeze({
@@ -415,7 +484,8 @@ export const oracles = Object.freeze([
     entry: "runXeGtaoSamplingGpu",
     requiredFeatures: ["texture-formats-tier1"],
     timeoutMs: 60000,
-    description: "XeGTAO V3 four fixed profiles, weighted mips, rate Main and independent fixed filter/resolve fixtures."
+    description:
+      "XeGTAO V3 four fixed profiles, weighted mips, rate Main and independent fixed filter/resolve fixtures."
   }),
   Object.freeze({
     name: "offline-material-alpha",
@@ -506,7 +576,7 @@ export const oracles = Object.freeze([
     allowPrefixes: [
       "engine/src/render/assets/textures/",
       "engine/src/render/assets/sssr/",
-        "engine/src/render/assets/surfel-gi/",
+      "engine/src/render/assets/surfel-gi/",
       "engine/src/assets/web-cook/wasm/vendor/"
     ],
     timeoutMs: 180000,
@@ -520,8 +590,7 @@ export const oracles = Object.freeze([
     allowPrefixes: ["engine/src/render/assets/sssr/"],
     requiredFeatures: ["texture-formats-tier1"],
     requiredLimits: { maxStorageBuffersPerShaderStage: 8 },
-    description:
-      "Fixed-rate SSSR V4, dual-lobe energy, identity, exposure and transactional rate history.",
+    description: "Fixed-rate SSSR V4, dual-lobe energy, identity, exposure and transactional rate history.",
     timeoutMs: 180000
   }),
   Object.freeze({
@@ -531,15 +600,19 @@ export const oracles = Object.freeze([
     entry: "runAoFunctionalityGpuOracle",
     requiredFeatures: ["texture-compression-bc", "texture-formats-tier1"],
     requiredLimits: { maxStorageBuffersPerShaderStage: 16 },
-    allowPrefixes: ["engine/src/render/assets/textures/", "engine/src/render/assets/sssr/", "engine/src/assets/web-cook/wasm/vendor/"],
+    allowPrefixes: [
+      "engine/src/render/assets/textures/",
+      "engine/src/render/assets/sssr/",
+      "engine/src/assets/web-cook/wasm/vendor/"
+    ],
     timeoutMs: 180000,
     description:
       "Real Renderer V3 scalar/directional AO, fixed filters, debug/HDR, abort/resize/recovery and memory closure."
   }),
   Object.freeze({
     name: "product-attribute-decode",
-    file: "engine/tests/oracle/product-attribute-decode-gpu.mjs",
-    url: "/engine/tests/oracle/product-attribute-decode-gpu.mjs",
+    file: "engine/tests/oracle/resident-attribute-decode-gpu.mjs",
+    url: "/engine/tests/oracle/resident-attribute-decode-gpu.mjs",
     entry: "runProductAttributeDecodeGpuOracle",
     requiredLimits: { maxStorageBuffersPerShaderStage: 16 },
     description:
@@ -839,12 +912,12 @@ export const oracles = Object.freeze([
   }),
   Object.freeze({
     name: "native-raster-triangle-count",
-    file: "engine/tests/oracle/native-raster-triangle-count-gpu.mjs",
-    url: "/engine/tests/oracle/native-raster-triangle-count-gpu.mjs",
-    entry: "runNativeRasterTriangleCountGpuOracle",
-    requiredLimits: { maxStorageBuffersPerShaderStage: 7 },
+    file: "engine/tests/oracle/view-geometry-packet-gpu.mjs",
+    url: "/engine/tests/oracle/view-geometry-packet-gpu.mjs",
+    entry: "runViewGeometryPacketGpuOracle",
+    requiredLimits: { maxStorageBuffersPerShaderStage: 10 },
     description:
-      "Production triangle bucket edges and sides, complete capacity-miss and stale-directory work."
+      "Production indexed packets, both topology profiles, exact counts, mirrored identity and stale-input rejection."
   }),
   Object.freeze({
     name: "fsr3-luma-pyramid",
@@ -1016,8 +1089,8 @@ export const oracles = Object.freeze([
   }),
   Object.freeze({
     name: "geometry-shadow-view",
-    file: "engine/tests/oracle/geometry-shadow-view-gpu.mjs",
-    url: "/engine/tests/oracle/geometry-shadow-view-gpu.mjs",
+    file: "engine/tests/oracle/geometry-shadow-resident-gpu.mjs",
+    url: "/engine/tests/oracle/geometry-shadow-resident-gpu.mjs",
     entry: "runGeometryShadowViewGpuOracle",
     requiredFeatures: ["timestamp-query"],
     allowPrefixes: ["engine/src/render/assets/", ".local/extreme-web-asset/"],

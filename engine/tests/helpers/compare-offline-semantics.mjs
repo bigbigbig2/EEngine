@@ -6,10 +6,10 @@ import { createHash } from "node:crypto";
 import { readBlob } from "../../tools/asset-release-accounting.mjs";
 import { verifyAssetRelease } from "../../tools/asset-package-planner.mjs";
 import {
-  openOegPackV5,
-  MemoryRangeReadablePackV5,
+  openOegPackV6,
+  MemoryRangeReadablePackV6,
   decodeOegPackPageV5
-} from "../../.test-dist/assets/OegPackV5.js";
+} from "../../.test-dist/assets/OegPackV6.js";
 import { descriptorFromOegPack } from "../../.test-dist/assets/geometry-product/OegPackProductProvider.js";
 import {
   geometryQueryIndex,
@@ -50,8 +50,8 @@ async function inspect(directory) {
   let liveAttributeUnion = 0;
   for (const row of rows.filter((row) => row.kind === "geometry-product")) {
     const product = await json(row.id);
-    const pack = await openOegPackV5(
-      new MemoryRangeReadablePackV5(await readBlob(directory, rows, product.metadata, 64 * 1024 ** 2))
+    const pack = await openOegPackV6(
+      new MemoryRangeReadablePackV6(await readBlob(directory, rows, product.metadata, 64 * 1024 ** 2))
     );
     const descriptor = descriptorFromOegPack(pack),
       query = geometryQueryIndex(descriptor);

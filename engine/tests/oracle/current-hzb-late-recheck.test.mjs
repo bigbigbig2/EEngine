@@ -1,11 +1,9 @@
 import assert from "node:assert/strict";
-import { readFileSync } from "node:fs";
-import path from "node:path";
 import test from "node:test";
 
 const abi = await import("../../.test-dist/render/CurrentHzbLateRecheck.js");
-const shader = await import("../../.test-dist/shaders/current_hzb_late_recheck.js");
-const temporal = await import("../../.test-dist/shaders/temporal_occlusion_work.js");
+// Independent CPU conservative-occlusion reference. Production node/mask
+// recovery and fail-open pressure run through the real GPU coverage oracles.
 
 function hzb() {
   // One HZB texel at reverse-Z 0.8 is a conservative occluder for the
@@ -67,17 +65,4 @@ test("late recheck overflow publishes the source queue instead of partial work",
     result.records.map((entry) => entry.workSlot),
     [0, 1],
   );
-});
-
-test("WGSL keeps current-HZB producer/consumer, bounded reservation, and fail-open guards", () => {
-  assert.match(shader.CURRENT_HZB_LATE_RECHECK_WGSL, /current_hzb_late_recheck/u);
-  assert.match(shader.CURRENT_HZB_LATE_RECHECK_WGSL, /atomicCompareExchangeWeak/u);
-  assert.match(shader.CURRENT_HZB_LATE_RECHECK_WGSL, /recheck_candidate_valid/u);
-  assert.match(shader.CURRENT_HZB_LATE_RECHECK_WGSL, /CURRENT_HZB_RECHECK_CONSERVATIVE/u);
-  assert.match(shader.CURRENT_HZB_LATE_RECHECK_WGSL, /recheck_output\.header\.overflow_count/u);
-  const production = temporal.TEMPORAL_OCCLUSION_WORK_WGSL;
-  assert.match(production, /fn predict/);
-  assert.match(production, /fn recover/);
-  assert.match(production, /occlusion.indices\[index\] = slot/);
-  assert.doesNotMatch(production, /current_output/);
 });

@@ -10,6 +10,9 @@ export interface AppearanceFieldIdentity {
 }
 
 const sourceIds = new WeakMap<object, number>();
+// Immutable compiler artifact facts, independent of previous publication
+// versions. A new graph still computes every exact output identity once.
+const outputIdentities = new WeakMap<CompiledAppearanceGraph, ReadonlyMap<string, string>>();
 const session = crypto.randomUUID();
 let nextSource = 0;
 const bitsBuffer = new DataView(new ArrayBuffer(4));
@@ -124,8 +127,14 @@ export function updateAppearanceFieldVersions(
   previous: ReadonlyMap<string, { readonly key: string; readonly version: number }> = new Map(),
 ): ReadonlyMap<string, { readonly key: string; readonly version: number; readonly changed: boolean }> {
   const fields = new Map<string, { key: string; version: number; changed: boolean }>();
-  for (const [name, roots] of Object.entries(program.outputs)) {
-    const key = appearanceFieldIdentity(program, roots).key,
+  let identities = outputIdentities.get(program);
+  if (!identities) {
+    identities = new Map(Object.entries(program.outputs).map(([name, roots]) =>
+      [name, appearanceFieldIdentity(program, roots).key]));
+    outputIdentities.set(program, identities);
+  }
+  for (const name of Object.keys(program.outputs)) {
+    const key = identities.get(name)!,
       old = previous.get(name);
     const changed = old === undefined || old.key !== key;
     const version = old === undefined ? 1 : changed ? old.version + 1 : old.version;

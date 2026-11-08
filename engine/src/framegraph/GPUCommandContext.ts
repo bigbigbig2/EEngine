@@ -467,79 +467,96 @@ export class GPUCommandContext {
     return staging;
   }
 
-  finish(): void {
+  /** All contexts belong to one queue submission. Trailers execute after this
+   * context's consumers, allowing a world transaction to replace records only
+   * after the frame which still uses the committed world. */
+  finish(trailers: readonly GPUCommandContext[] = []): void {
     if (this.#finished) {
+      if (trailers.length) throw new Error("Cannot batch a closed command");
       console.warn("Context already finished");
       return;
     }
-
-    const encoder = this.#encoder!;
-    const diagnostic = this.diagnostics;
+    const contexts = [this, ...trailers];
+    if (
+      new Set(contexts).size !== contexts.length ||
+      contexts.some((context) => context.#finished || context.#graphics !== this.#graphics)
+    )
+      throw new Error("A submission requires distinct open contexts on one GraphicsContext");
     let failure: { cause: unknown } | undefined;
+    let fence: Promise<void> | undefined;
     try {
-      this.onBeforeFinish.send1Checked(this);
-      diagnostic?.resolve(encoder);
-      const finishStartedAtMs = performance.now();
-      const commandBuffer = encoder.finish();
-      this.#finishCpuMs = performance.now() - finishStartedAtMs;
-      const submittedAtMs = performance.now();
-      const issued = submitGpuCommands(this.#graphics.device!, this.#label || "unlabeled-command-context", [
-        commandBuffer
-      ]);
-      this.#submitted = true;
-      this.#submitCpuMs = performance.now() - submittedAtMs;
-      this.#submittedAtMs = submittedAtMs;
-      // Capture before publication callbacks or another command can submit.
-      this.#submissionFence = this.device.queue.onSubmittedWorkDone();
-      diagnostic?.issued(issued);
+      const buffers: GPUCommandBuffer[] = [];
+      for (const context of contexts) {
+        context.onBeforeFinish.send1Checked(context);
+        context.diagnostics?.resolve(context.#encoder!);
+        const started = performance.now();
+        buffers.push(context.#encoder!.finish());
+        context.#finishCpuMs = performance.now() - started;
+      }
+      const submittedAt = performance.now();
+      const issued = submitGpuCommands(
+        this.#graphics.device!,
+        this.#label || "unlabeled-command-context",
+        buffers
+      );
+      // Mark every owner before requesting the fence: failure after submit can
+      // never turn a member of this batch into an abortable transaction.
+      for (const context of contexts) {
+        context.#submitted = true;
+        context.#submittedAtMs = submittedAt;
+        context.#submitCpuMs = performance.now() - submittedAt;
+      }
+      fence = this.device.queue.onSubmittedWorkDone();
+      for (const context of contexts) context.diagnostics?.issued(issued);
     } catch (cause) {
       if (!this.#submitted) {
-        try {
-          this.abort(cause);
-        } catch (abortFailure) {
-          // Preserve the encoding failure; abort still settles every owner.
-          console.error("GPU command abort observer failed", abortFailure);
+        for (const context of [...contexts].reverse()) {
+          try {
+            context.abort(cause);
+          } catch (abortFailure) {
+            console.error("GPU batch abort observer failed", abortFailure);
+          }
         }
         throw cause;
       }
-      // Submission already happened. A fence acquisition error cannot undo it.
       failure = { cause };
-      this.#submissionFence ??= Promise.reject(cause);
-      void this.#submissionFence.catch(() => {});
+      fence ??= Promise.reject(cause);
+      void fence.catch(() => {});
     }
-
-    openContextCount--;
-    diagnostic?.retain(this.#submissionFence!);
-    arrayRemoveFirst(openContexts, this);
-    this.#finished = true;
-    this.#submitted = true;
-    this.#resolveSubmitted?.();
-    this.#resolveSubmitted = undefined;
-    this.#rejectSubmitted = undefined;
-    this.#encoder = undefined;
-    this.#releaseBuffers(this.#submissionFence!, failure === undefined);
-
-    for (const observer of this.#submissionObservers) {
+    for (const context of contexts) {
+      context.#submissionFence = fence!;
+      openContextCount--;
+      arrayRemoveFirst(openContexts, context);
+      context.#finished = true;
+      context.#encoder = undefined;
+      context.#resolveSubmitted?.();
+      context.#resolveSubmitted = undefined;
+      context.#rejectSubmitted = undefined;
       try {
-        observer.submitted(this.#submissionFence!);
+        context.diagnostics?.retain(fence!);
+        context.#releaseBuffers(fence!, failure === undefined);
       } catch (cause) {
         failure ??= { cause };
       }
     }
-
-    diagnostic?.readback();
-
-    try {
-      this.onFinished.send1Checked(this);
-    } catch (cause) {
-      failure ??= { cause };
+    for (const context of contexts) {
+      for (const observer of context.#submissionObservers) {
+        try {
+          observer.submitted(fence!);
+        } catch (cause) {
+          failure ??= { cause };
+        }
+      }
+      try {
+        context.diagnostics?.readback();
+        context.onFinished.send1Checked(context);
+      } catch (cause) {
+        failure ??= { cause };
+      }
     }
-    if (failure !== undefined) {
-      this.#notifySubmissionFailure(failure.cause);
-      this.#releaseObservers();
-      throw failure.cause;
-    }
-    this.#releaseObservers();
+    if (failure) for (const context of contexts) context.#notifySubmissionFailure(failure.cause);
+    for (const context of contexts) context.#releaseObservers();
+    if (failure) throw failure.cause;
   }
 
   #releaseObservers(): void {

@@ -34,6 +34,64 @@ export class FrameCoordinator {
   private active: FrameEncoding | null = null;
   private destroyed = false;
   private readonly inFlight = new Set<FrameEncoding>();
+  private readonly pendingTransactions: {
+    command?: GPUCommandContext;
+    prepare?: () => GPUCommandContext | undefined;
+    current: () => boolean;
+    resolve(): void;
+    reject(error: unknown): void;
+    detach?(): void;
+  }[] = [];
+  /** A prepared transaction joins the next normal frame after its readers.
+   * This method encodes/submits nothing and never waits on frame visibility. */
+  enqueueTransaction(
+    command: GPUCommandContext,
+    current: () => boolean,
+    signal?: AbortSignal
+  ): Promise<void> {
+    if (this.destroyed || command.closed || command.device !== this.graphics.device)
+      return Promise.reject(new Error("Frame transaction belongs to an unavailable device owner"));
+    if (this.pendingTransactions.length >= 8)
+      return Promise.reject(new RangeError("Prepared frame transaction capacity exceeded"));
+    return this.enqueue({ command, current }, signal);
+  }
+  enqueueDeferredTransaction(
+    prepare: () => GPUCommandContext | undefined,
+    current: () => boolean,
+    signal?: AbortSignal
+  ): Promise<void> {
+    if (this.destroyed || this.pendingTransactions.length >= 8)
+      return Promise.reject(new Error("Frame transaction admission unavailable"));
+    return this.enqueue({ prepare, current }, signal);
+  }
+  private enqueue(
+    input: Pick<(typeof this.pendingTransactions)[number], "command" | "prepare" | "current">,
+    signal?: AbortSignal
+  ): Promise<void> {
+    if (signal?.aborted) {
+      if (input.command && !input.command.closed) input.command.abort(signal.reason);
+      return Promise.reject(signal.reason);
+    }
+    const pending = new Promise<void>((resolve, reject) => {
+      const transaction: (typeof this.pendingTransactions)[number] = { ...input, resolve, reject };
+      const cancel = () => {
+        const index = this.pendingTransactions.indexOf(transaction);
+        if (index < 0) return; // Submitted transactions retire through their fence.
+        this.pendingTransactions.splice(index, 1);
+        transaction.detach?.();
+        if (transaction.command && !transaction.command.closed) transaction.command.abort(signal!.reason);
+        reject(signal!.reason);
+      };
+      transaction.detach = () => signal?.removeEventListener("abort", cancel);
+      this.pendingTransactions.push(transaction);
+      signal?.addEventListener("abort", cancel, { once: true });
+    });
+    this.onFrameAvailable.send0();
+    return pending;
+  }
+  get hasPendingTransactions(): boolean {
+    return this.pendingTransactions.length > 0;
+  }
   private readonly slots: (FrameEncoding | null)[] = [null, null, null];
   private profile: FrameAdmissionProfile = "latency";
   private submittedCount = 0;
@@ -65,6 +123,7 @@ export class FrameCoordinator {
       frameContextCapacity: this.slots.length,
       peakInFlight: this.peakInFlight,
       transientPhysical: this.transientPhysical(),
+      pendingTransactions: this.pendingTransactions.length,
       transientOverlapBudget: this.transientOverlapBudget
     });
   }
@@ -158,10 +217,31 @@ export class FrameCoordinator {
 
   submitFrame(frame: FrameEncoding): FrameExecutionEvidence {
     this.assertActive(frame);
+    const transactions = this.pendingTransactions.splice(0);
+    const admitted: typeof transactions = [];
     try {
-      frame.command.finish();
+      for (const transaction of transactions) {
+        transaction.detach?.();
+        try {
+          if (!transaction.current()) throw new Error("Prepared frame transaction became stale");
+          transaction.command ??= transaction.prepare!();
+          if (transaction.command?.closed) throw new Error("Prepared frame transaction is closed");
+          admitted.push(transaction);
+        } catch (error) {
+          if (transaction.command && !transaction.command.closed) transaction.command.abort(error);
+          transaction.reject(error);
+        }
+      }
+      frame.command.finish(
+        admitted.flatMap((transaction) => (transaction.command ? [transaction.command] : []))
+      );
+      for (const transaction of admitted) transaction.resolve();
       this.retainSubmittedFrame(frame);
     } catch (cause) {
+      for (const transaction of transactions) {
+        if (transaction.command && !transaction.command.closed) transaction.command.abort(cause);
+        transaction.reject(cause);
+      }
       // Publication may throw after queue submission. Such a frame still owns
       // its admission slot until the captured GPU fence settles.
       if (frame.command.wasSubmitted) this.retainSubmittedFrame(frame);
@@ -230,6 +310,12 @@ export class FrameCoordinator {
       active.command.abort(new Error(`FrameCoordinator destroyed during frame ${active.frameIndex}`));
     }
     this.destroyed = true;
+    for (const transaction of this.pendingTransactions.splice(0)) {
+      transaction.detach?.();
+      const error = new Error("FrameCoordinator destroyed with a prepared transaction");
+      if (transaction.command && !transaction.command.closed) transaction.command.abort(error);
+      transaction.reject(error);
+    }
     this.admissionDeferred = false;
     this.onFrameAvailable.removeAll();
     this.inFlight.clear();

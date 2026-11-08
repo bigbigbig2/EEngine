@@ -14,7 +14,6 @@ const [
   { packedSceneFixture },
   { TextureResidency },
   { createEnvironmentManifest },
-  { createWorkQueueReservationState, reserveWorkQueueGroupReference, GPU_WORK_QUEUE_INVALID_OFFSET },
   { decodeGpuTextureRef, encodeGpuTextureRef, GPU_TEXTURE_REF_INVALID },
   { decodeTextureHandle },
   { textureBindingSetPolicy },
@@ -33,7 +32,6 @@ const [
   import("../helpers/packed-scene-fixture.mjs"),
   import("../../.test-dist/gpu/TextureResidency.js"),
   import("../../.test-dist/debug/EnvironmentManifest.js"),
-  import("../../.test-dist/gpu/GpuWorkGenerationAbi.js"),
   import("../../.test-dist/gpu/GpuTextureRefAbi.js"),
   import("../../.test-dist/gpu/TextureHandleAbi.js"),
   import("../../.test-dist/gpu/TextureBindingSetPolicy.js"),
@@ -219,23 +217,6 @@ test("Packed numeric fixture fails visibly for missing residency", () => {
   assert.throws(() => packedSceneFixture(missing, []), /has no cooked GeometryAssetPackage binding/);
 });
 
-test("Bounded work queue overflow is fail-visible and never partially publishes a group", () => {
-  const state = createWorkQueueReservationState(4);
-  assert.equal(reserveWorkQueueGroupReference(state, 3), 0);
-  assert.equal(reserveWorkQueueGroupReference(state, 2), GPU_WORK_QUEUE_INVALID_OFFSET);
-  assert.deepEqual(state, {
-    capacity: 4,
-    written: 3,
-    attempted: 5,
-    peak: 3,
-    overflow: 1,
-    fallback: 1
-  });
-  assert.equal(reserveWorkQueueGroupReference(state, 1), 3);
-  assert.equal(state.written, 4);
-  assert.equal(state.attempted, 6);
-});
-
 test("GPU Render World publishes stage and release only when their command commits", async () => {
   const fixture = createPackedRegistryFixture();
   const command = new FakeCommand("packed-stage");
@@ -298,14 +279,15 @@ test("binding-independent world preparation defers geometry and instances until 
     bindingsRead++;
     return { productTableSlot: 2, productGeneration: 1 };
   };
-  const stage = (command) => fixture.registry.stagePublication(
-    fixture.scene,
-    publicationSource(fixture),
-    bindings,
-    new Int32Array(fixture.manifest.source.count).fill(-1),
-    0,
-    command
-  );
+  const stage = (command) =>
+    fixture.registry.stagePublication(
+      fixture.scene,
+      publicationSource(fixture),
+      bindings,
+      new Int32Array(fixture.manifest.source.count).fill(-1),
+      0,
+      command
+    );
   const aborted = new FakeCommand("deferred-abort");
   stage(aborted);
   aborted.abort(new Error("cancel during compilation"));
@@ -867,6 +849,7 @@ function createPackedRegistryFixture() {
         calls.stages.push("texture");
         command.onAborted.addOne(() => calls.stages.push("texture-abort"));
         return {
+          materials: Object.freeze([...materials]),
           bindings: {
             textureCapacity: 64,
             bindingSets: [
@@ -1049,10 +1032,10 @@ async function runReleasedHighTextureSequence([firstSize, secondSize]) {
   const firstTexture = createTexture(firstSize, `high-${firstSize}`);
   const firstMaterial = createTexturedMaterial(firstTexture, `material-${firstSize}`);
   const first = new FakeCommand("high-first", fixture.graphics.device);
-  residency.stage([firstMaterial], first);
+  const firstPublication = residency.stage([firstMaterial], first);
   first.finish();
   const release = new FakeCommand("high-release", fixture.graphics.device);
-  residency.release([firstMaterial], release);
+  residency.release(firstPublication.materials, release);
   release.finish();
   await settlePromises();
 

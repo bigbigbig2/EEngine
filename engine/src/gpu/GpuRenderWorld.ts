@@ -6,7 +6,8 @@ import { validateGeometryProductSceneWorkLimits } from "../assets/geometry-produ
 import { GPU_COUNTER_BYTE_SIZE } from "../debug/GpuFrameCounters.js";
 import type { GPUCommandContext } from "../framegraph/GPUCommandContext.js";
 import type { StandardMaterial } from "../material/StandardMaterial.js";
-import { DrawSide, TransparencyMode } from "../material/enums.js";
+import { DrawSide } from "../material/enums.js";
+import { materialCoverageMode } from "../material/CanonicalMaterial.js";
 import {
   GPU_INSTANCE_FLAGS,
   GPU_INSTANCE_MATERIAL_CLASSIFICATION_MASK,
@@ -15,6 +16,7 @@ import {
 import type { ActiveShadingSummary } from "./GpuShadingPublication.js";
 import {
   deriveGpuShadingIdentity,
+  shadingGeometryProfileKey,
   GPU_SHADING_DEPENDENCY,
   GPU_SHADING_DEPENDENCY_COUNT,
   ShadingIdentityPublicationError,
@@ -47,6 +49,11 @@ import { GpuNativeMaterialScene, type NativeSceneMaterialSource } from "./GpuNat
 import type { CompiledAppearanceGraph } from "../material/AppearanceGraphCompiler.js";
 import type { TextureSurfacePublication } from "./TextureSurfacePublication.js";
 import type { Texture } from "../texture/Texture.js";
+import {
+  geometrySceneDelta,
+  publishGeometryInstanceDelta,
+  type GeometrySceneDelta
+} from "./GeometrySceneDelta.js";
 
 declare const GPU_RENDER_WORLD_HANDLE_BRAND: unique symbol;
 
@@ -69,11 +76,14 @@ export interface VirtualGeometrySceneSource {
   readonly meshes?: readonly Mesh[];
   readonly materials: readonly StandardMaterial[];
   readonly geometryProfiles: readonly Readonly<VirtualGeometryGeometryProfile>[];
+  /** Appearance profile identity is independent of recyclable GPU asset references. */
+  readonly geometryProfileIndices?: Uint32Array;
   readonly assetCount: number;
   readonly hierarchyMaxDepth: number;
   readonly hierarchyTraversalCapacity: number;
   readonly hierarchyVisibleClusterCapacity: number;
   readonly hierarchyRasterWorkCapacity: number;
+  readonly hierarchyRootWorkCapacity?: number;
   readonly count: number;
   readonly geometryIndices: Uint32Array;
   /** Optional per-instance identity for a scene assembled from many Products. */
@@ -161,6 +171,7 @@ export interface GpuRenderWorldRuntime {
   readonly hierarchyTraversalCapacity: number;
   readonly hierarchyVisibleClusterCapacity: number;
   readonly hierarchyRasterWorkCapacity: number;
+  readonly hierarchyRootWorkCapacity?: number;
   /** Zero-based deepest reachable Cluster depth. */
   readonly hierarchyMaxDepth: number;
   readonly counterSink: GPUBuffer;
@@ -200,6 +211,17 @@ interface PackedSceneMaterialAssociationPlan {
   readonly sourceIndexByMaterialBin: Uint32Array;
 }
 
+interface NativePreparation {
+  readonly command: GPUCommandContext;
+  readonly sources: readonly NativeSceneMaterialSource[];
+  readonly bindingSets: () => readonly import("./TextureResidency.js").TextureBindingSet[];
+  readonly mipRanges: ReadonlyMap<Texture, readonly [number, number]>;
+  readonly texturePublications: ReadonlyMap<Texture, TextureSurfacePublication>;
+  publication: GpuNativeMaterialScene | null;
+  ready: Promise<void> | null;
+  profile?: string;
+}
+
 const INVALID_MATERIAL_ASSOCIATION = 0xffffffff;
 
 /**
@@ -217,17 +239,13 @@ export class GpuRenderWorld {
   private readonly releasingCommands = new Map<Scene, GPUCommandContext>();
   private readonly stagedRuntimes = new WeakMap<GpuRenderWorldHandle, GpuRenderWorldRuntime>();
   private readonly nativeMaterialOwners = new Set<GpuNativeMaterialScene>();
-  private readonly nativePreparation = new Map<
-    GpuRenderWorldHandle,
-    {
-      command: GPUCommandContext;
-      sources: readonly NativeSceneMaterialSource[];
-      bindingSets: () => readonly import("./TextureResidency.js").TextureBindingSet[];
-      mipRanges: ReadonlyMap<Texture, readonly [number, number]>;
-      texturePublications: ReadonlyMap<Texture, TextureSurfacePublication>;
-      publication: GpuNativeMaterialScene | null;
-      ready: Promise<void> | null;
-    }
+  private readonly appearanceCaptures = new WeakMap<GpuRenderWorldRuntime, AppearanceCapture>();
+  private readonly publicationSources = new WeakMap<GpuRenderWorldRuntime, VirtualGeometrySceneSource>();
+  private readonly instanceColumnsByScene = new Map<Scene, { handles: Uint32Array; flags: Uint32Array }>();
+  private readonly nativePreparation = new Map<GpuRenderWorldHandle, NativePreparation>();
+  private readonly nativeDescriptions = new WeakMap<
+    GpuRenderWorldRuntime,
+    Omit<NativePreparation, "command">
   >();
 
   constructor(private readonly graphics: GraphicsContext) {}
@@ -242,6 +260,20 @@ export class GpuRenderWorld {
     command: GPUCommandContext
   ): GpuRenderWorldHandle {
     const prior = this.byScene.get(scene);
+    // The structural producer captured current authoring fields. A retry left
+    // by an aborted old-world patch must not mutate GpuScene while this candidate
+    // owns its columns. Restore only on abort, preserving a newer queued edit.
+    const supersededPatch = this.pendingPatches.get(scene);
+    if (supersededPatch) {
+      this.pendingPatches.delete(scene);
+      command.observeSubmission({
+        submitted: () => {},
+        aborted: () => {
+          if (!this.pendingPatches.has(scene)) this.pendingPatches.set(scene, supersededPatch);
+        },
+        failed: () => {}
+      });
+    }
     const previousWorld = prior ? { runtime: prior, retained, frameId } : undefined;
     if (
       this.byScene.has(scene) &&
@@ -250,55 +282,109 @@ export class GpuRenderWorld {
     ) {
       throw new Error("Scene already has a GPU Render World registration");
     }
-    validateVirtualSource(source);
-    validateGeometryProductSceneWorkLimits(source, source.count, this.graphics.device.limits);
+    const delta = geometrySceneDelta(source);
+    const trustedDelta = prior && delta?.previous === this.publicationSources.get(prior) ? delta : undefined;
+    const validateRows = trustedDelta?.edits.map((edit) => edit.index);
+    validateVirtualSource(source, undefined, validateRows);
+    const maximumBinding = Math.min(
+      this.graphics.device.limits.maxStorageBufferBindingSize,
+      this.graphics.device.limits.maxBufferSize
+    );
+    const physicalWork = {
+      ...source,
+      hierarchyTraversalCapacity: Math.min(
+        source.hierarchyTraversalCapacity,
+        262144,
+        Math.floor((maximumBinding - 32) / 8)
+      ),
+      hierarchyVisibleClusterCapacity: Math.min(
+        source.hierarchyVisibleClusterCapacity,
+        262144,
+        Math.floor((maximumBinding - 32) / 20)
+      )
+    };
+    validateGeometryProductSceneWorkLimits(physicalWork, source.count, this.graphics.device.limits);
     const hierarchyCapacity = {
       maxHierarchyDepth: source.hierarchyMaxDepth,
-      traversalWorkCapacity: source.hierarchyTraversalCapacity,
-      visibleClusterCapacity: source.hierarchyVisibleClusterCapacity,
+      traversalWorkCapacity: physicalWork.hierarchyTraversalCapacity,
+      visibleClusterCapacity: physicalWork.hierarchyVisibleClusterCapacity,
       rasterWorkCapacity: source.hierarchyRasterWorkCapacity
     };
-    const textureStage = this.graphics.texture_residency.stage(source.materials, command);
-    const classification = createPackedSceneClassificationState(
-      source,
-      source.materials.map((material) => textureStage.materialBindingSetIds.get(material)!),
-      source.geometryProfiles
-    );
+    const appearanceCapture = trustedDelta?.appearanceUnchanged
+      ? this.appearanceCaptures.get(prior!)!
+      : captureAppearance(source);
+    const previousAppearance = prior && this.nativeDescriptions.get(prior);
+    const reuseAppearance =
+      prior !== undefined &&
+      prior.nativeMaterials !== null &&
+      previousAppearance !== undefined &&
+      sameAppearance(this.appearanceCaptures.get(prior), appearanceCapture);
+    const incremental = reuseAppearance && trustedDelta !== undefined;
+    const textureStage = reuseAppearance
+      ? undefined
+      : this.graphics.texture_residency.stage(source.materials, command);
+    const classification = incremental
+      ? reconcilePackedSceneClassificationState(
+          source,
+          this.classificationByScene.get(scene)!,
+          trustedDelta!,
+          command
+        )
+      : createPackedSceneClassificationState(
+          source,
+          reuseAppearance
+            ? this.classificationByScene.get(scene)!.materialBindingSetIds
+            : source.materials.map((material) => textureStage!.materialBindingSetIds.get(material)!),
+          source.geometryProfiles
+        );
     classification.revision = Math.max(
       nextRevision(scene.changeRevision),
       nextRevision(this.byScene.get(scene)?.shadingPublication.revision ?? 0)
     );
     classification.summary = freezeActiveShadingSummary(classification);
-    const associationPlan = createPackedSceneMaterialAssociationPlan(
-      source.materials,
-      classification.geometryProfiles,
-      classification.materialBindingSetIds
-    );
-    const materialStage = this.graphics.material_store.stage(
-      associationPlan.sources,
-      textureStage.materialTextureRoutingRefs,
-      command,
-      textureStage.textureMipRanges,
-      textureStage.surfacePublications
-    );
+    const associationPlan = reuseAppearance
+      ? undefined
+      : createPackedSceneMaterialAssociationPlan(
+          source.materials,
+          classification.geometryProfiles,
+          classification.materialBindingSetIds
+        );
+    const materialStage = reuseAppearance
+      ? undefined
+      : this.graphics.material_store.stage(
+          associationPlan!.sources,
+          textureStage!.materialTextureRoutingRefs,
+          command,
+          textureStage!.textureMipRanges,
+          textureStage!.surfacePublications
+        );
     classification.publication = freezeRenderWorldShadingPublication(
       classification,
-      materialStage.materialGeneration,
-      materialStage.textureGeneration,
-      materialStage.publicationRevision
+      materialStage?.materialGeneration ?? prior!.materialGeneration,
+      materialStage?.textureGeneration ?? prior!.textureGeneration,
+      materialStage?.publicationRevision ?? prior!.materialPublicationRevision
     );
-    const materialBinSlots = mapMaterialAssociationSlots(associationPlan, materialStage.associationSlots);
-    const materialHandles = new Uint32Array(source.count);
-    for (let index = 0; index < source.count; index++) {
+    const materialBinSlots = reuseAppearance
+      ? prior!.materialBinSlots
+      : mapMaterialAssociationSlots(associationPlan!, materialStage!.associationSlots);
+    let instanceColumns = this.instanceColumnsByScene.get(scene);
+    if (!instanceColumns || instanceColumns.handles.length < source.count) {
+      const capacity = Math.max(source.count, 64, Math.ceil((instanceColumns?.handles.length ?? 0) * 1.5));
+      instanceColumns = { handles: new Uint32Array(capacity), flags: new Uint32Array(capacity) };
+      this.instanceColumnsByScene.set(scene, instanceColumns);
+    }
+    // These are encoding scratch, not committed CPU truth. Unchanged records
+    // are retained by GpuScene; only changed rows consume these two columns.
+    const materialHandles = instanceColumns.handles.subarray(0, source.count);
+    const normalizedFlags = instanceColumns.flags.subarray(0, source.count);
+    for (let ordinal = 0; ordinal < (incremental ? trustedDelta!.changed.length : source.count); ordinal++) {
+      const index = incremental ? trustedDelta!.changed[ordinal]! : ordinal;
       materialHandles[index] = materialAssociationSlot(
         materialBinSlots,
         source.materials.length,
         source.materialIndices[index]!,
         classification.binIds[index]!
       );
-    }
-    const normalizedFlags = new Uint32Array(source.count);
-    for (let index = 0; index < source.count; index++) {
       const material = source.materials[source.materialIndices[index]!]!;
       normalizedFlags[index] = materialClassificationFlags(
         material,
@@ -330,7 +416,7 @@ export class GpuRenderWorld {
       if (instanceHandle !== undefined) return;
       const publicationFrame = typeof frameId === "function" ? frameId() : frameId;
       bindings = typeof productBindings === "function" ? productBindings() : productBindings;
-      validateVirtualSource(source, bindings);
+      validateVirtualSource(source, bindings, validateRows);
       const boundSource: InstanceSource = {
         ...instanceSource,
         motionFrameId: publicationFrame,
@@ -342,6 +428,14 @@ export class GpuRenderWorld {
           productGenerations: source.productGenerations
         }
       };
+      if (previousWorld && incremental) {
+        publishGeometryInstanceDelta(boundSource, {
+          world: previousWorld.runtime.instanceHandle,
+          changed: delta!.changed,
+          edits: delta!.edits,
+          removed: delta!.removed
+        });
+      }
       if (previousWorld === undefined) {
         instanceHandle = this.graphics.gpu_scene.instantiate(boundSource, command);
         activeSlots = this.graphics.gpu_scene.domain(instanceHandle).activeSlots;
@@ -361,36 +455,47 @@ export class GpuRenderWorld {
           command
         );
         activeSlots = this.graphics.gpu_scene.domain(instanceHandle).activeSlots;
-        this.graphics.material_store.release(previousWorld.runtime.materialPublication, command);
-        this.graphics.texture_residency.release(previousWorld.runtime.materials, command);
-        previousWorld.runtime.nativeMaterials?.release(command);
+        if (!reuseAppearance) {
+          this.graphics.material_store.release(previousWorld.runtime.materialPublication, command);
+          this.graphics.texture_residency.release(previousWorld.runtime.materials, command);
+        }
+        if (!reuseAppearance || previousWorld.runtime.nativeMaterials !== appearance.publication) {
+          previousWorld.runtime.nativeMaterials?.release(command);
+        }
       }
     };
-    if (typeof productBindings !== "function") prepareInstances();
     command.onBeforeFinish.addOne(prepareInstances);
     const handle = Object.freeze({}) as GpuRenderWorldHandle;
     let uploaded = false;
-    const appearance = {
-      bindingSets: () =>
-        uploaded ? this.graphics.texture_residency.bindings().bindingSets : textureStage.bindings.bindingSets,
+    const appearance: NativePreparation = {
+      bindingSets: reuseAppearance
+        ? previousAppearance!.bindingSets
+        : () =>
+            uploaded
+              ? this.graphics.texture_residency.bindings().bindingSets
+              : textureStage!.bindings.bindingSets,
       command,
-      sources: Object.freeze(
-        associationPlan.sources.map((association, index) =>
-          Object.freeze({
-            materialSlot: materialStage.associationSlots[index]!,
-            material: association.material,
-            textureBindingSetId: association.textureBindingSetId,
-            graph: materialStage.appearancePrograms[index]!,
-            textureRefs: textureStage.materialTextureRoutingRefs.get(association.material)!
-          })
-        )
-      ),
-      mipRanges: textureStage.textureMipRanges,
-      texturePublications: textureStage.surfacePublications,
-      publication: null as GpuNativeMaterialScene | null,
-      ready: null as Promise<void> | null
+      sources: reuseAppearance
+        ? previousAppearance!.sources
+        : Object.freeze(
+            (associationPlan?.sources ?? []).map((association, index) =>
+              Object.freeze({
+                materialSlot: materialStage!.associationSlots[index]!,
+                material: association.material,
+                textureBindingSetId: association.textureBindingSetId,
+                graph: materialStage!.appearancePrograms[index]!,
+                textureRefs: textureStage!.materialTextureRoutingRefs.get(association.material)!
+              })
+            )
+          ),
+      mipRanges: textureStage?.textureMipRanges ?? previousAppearance!.mipRanges,
+      texturePublications: textureStage?.surfacePublications ?? previousAppearance!.texturePublications,
+      publication: reuseAppearance ? prior!.nativeMaterials : null,
+      ready: reuseAppearance ? prior!.nativeMaterials!.ready : null,
+      profile: reuseAppearance ? previousAppearance!.profile : undefined
     };
     this.nativePreparation.set(handle, appearance);
+    if (typeof productBindings !== "function") prepareInstances();
     const runtime: GpuRenderWorldRuntime = Object.freeze({
       handle,
       scene,
@@ -398,21 +503,25 @@ export class GpuRenderWorld {
         if (!instanceHandle) throw new Error("World candidate instances are not ready");
         return instanceHandle;
       },
-      materials: Object.freeze([...source.materials]),
-      opaqueMaterialCount: associationPlan.sources.filter(
-        (association) => association.material.transparency_mode !== TransparencyMode.Transparent
-      ).length,
-      materialPublication: materialStage.handle,
+      materials: textureStage?.materials ?? prior!.materials,
+      opaqueMaterialCount: reuseAppearance
+        ? prior!.opaqueMaterialCount
+        : associationPlan!.sources.filter(
+            (association) => materialCoverageMode(association.material) !== "transparent"
+          ).length,
+      materialPublication: materialStage?.handle ?? prior!.materialPublication,
       materialBinSlots,
       materialDictionaryCount: source.materials.length,
-      materialGeneration: materialStage.materialGeneration,
-      textureGeneration: materialStage.textureGeneration,
-      materialPublicationRevision: materialStage.publicationRevision,
-      appearancePrograms: materialStage.appearancePrograms,
+      materialGeneration: materialStage?.materialGeneration ?? prior!.materialGeneration,
+      textureGeneration: materialStage?.textureGeneration ?? prior!.textureGeneration,
+      materialPublicationRevision: materialStage?.publicationRevision ?? prior!.materialPublicationRevision,
+      appearancePrograms: materialStage?.appearancePrograms ?? prior!.appearancePrograms,
       get nativeMaterials() {
         return appearance.publication;
       },
-      materialResources: composeGpuPackedMaterialBindings(materialStage.bindings, textureStage.bindings),
+      materialResources: reuseAppearance
+        ? prior!.materialResources
+        : composeGpuPackedMaterialBindings(materialStage!.bindings, textureStage!.bindings),
       get activeSlots() {
         if (!activeSlots) throw new Error("World candidate instances are not ready");
         return activeSlots;
@@ -430,6 +539,7 @@ export class GpuRenderWorld {
       hierarchyTraversalCapacity: hierarchyCapacity.traversalWorkCapacity,
       hierarchyVisibleClusterCapacity: hierarchyCapacity.visibleClusterCapacity,
       hierarchyRasterWorkCapacity: hierarchyCapacity.rasterWorkCapacity,
+      hierarchyRootWorkCapacity: source.hierarchyRootWorkCapacity ?? source.hierarchyRasterWorkCapacity,
       hierarchyMaxDepth: hierarchyCapacity.maxHierarchyDepth,
       get counterSink() {
         if (!counterSink) throw new Error("World candidate instances are not ready");
@@ -440,12 +550,23 @@ export class GpuRenderWorld {
         return bindings;
       }
     });
+    this.publicationSources.set(runtime, source);
+    this.appearanceCaptures.set(runtime, appearanceCapture);
     this.stagedRuntimes.set(handle, runtime);
     command.observeSubmission({
       submitted: () => {
         this.stagedRuntimes.delete(handle);
         this.nativePreparation.delete(handle);
         uploaded = true;
+        this.nativeDescriptions.set(runtime, {
+          sources: appearance.sources,
+          bindingSets: appearance.bindingSets,
+          mipRanges: appearance.mipRanges,
+          texturePublications: appearance.texturePublications,
+          publication: appearance.publication,
+          ready: appearance.ready,
+          profile: appearance.profile
+        });
         this.byScene.set(scene, runtime);
         this.classificationByScene.set(scene, classification);
       },
@@ -486,6 +607,23 @@ export class GpuRenderWorld {
     if (preparation === undefined || preparation.command !== command || command.closed) {
       throw new Error("Appearance preparation requires its staged Scene transaction");
     }
+    const profile = JSON.stringify([
+      physicalSun,
+      reflectionProfile,
+      surfelGi,
+      localLights,
+      vsmFilter,
+      ambientOcclusion
+    ]);
+    if (preparation.profile === profile && preparation.ready !== null) {
+      await preparation.ready;
+      return;
+    }
+    if (preparation.profile !== profile) {
+      preparation.ready = null;
+      preparation.publication = null;
+      preparation.profile = profile;
+    }
     if (preparation.ready === null) {
       preparation.publication = new GpuNativeMaterialScene(
         this.graphics,
@@ -494,7 +632,6 @@ export class GpuRenderWorld {
         preparation.mipRanges,
         preparation.texturePublications,
         command,
-        true,
         physicalSun,
         reflectionProfile,
         surfelGi,
@@ -511,10 +648,7 @@ export class GpuRenderWorld {
     if (!runtime) throw new Error("Scene pipeline preparation requires its staged runtime");
     const results = await Promise.allSettled([
       this.graphics.texture_residency.uploadImages(runtime.materials, command, imageBatch),
-      preparation.ready,
-      this.graphics.frame_instances.ready,
-      this.graphics.frame_vertices.preparePipelines(true),
-      this.graphics.current_hzb_recheck.ready
+      preparation.ready
     ]);
     for (const result of results) {
       if (result.status === "rejected") throw result.reason;
@@ -558,6 +692,7 @@ export class GpuRenderWorld {
         if (this.byScene.get(scene) === runtime) {
           this.byScene.delete(scene);
           this.classificationByScene.delete(scene);
+          this.instanceColumnsByScene.delete(scene);
           // Withdrawal supersedes unsubmitted edits. Abort leaves the patch
           // intact, so the still-published world can retry it unchanged.
           this.pendingPatches.delete(scene);
@@ -657,6 +792,7 @@ export class GpuRenderWorld {
     this.releasingScenes.clear();
     this.releasingCommands.clear();
     this.classificationByScene.clear();
+    this.instanceColumnsByScene.clear();
     for (const buffer of this.counterSinks) this.destroyCounterSink(buffer);
   }
 
@@ -714,8 +850,13 @@ function createPackedSceneClassificationState(
 ): PackedSceneClassificationState {
   const state: PackedSceneClassificationState = {
     materialIndices: source.materialIndices.slice(),
-    geometryIndices: source.geometryIndices.slice(),
-    active: new Uint8Array(source.count).fill(1),
+    geometryIndices: (source.geometryProfileIndices ?? source.geometryIndices).slice(),
+    active: Uint8Array.from({ length: source.count }, (_, index) =>
+      ((source.flags?.[index] ?? 7) & (GPU_INSTANCE_FLAGS.Active | GPU_INSTANCE_FLAGS.GeometryPending)) ===
+      GPU_INSTANCE_FLAGS.Active
+        ? 1
+        : 0
+    ),
     binIds: new Uint8Array(source.count),
     coated: new Uint8Array(source.count),
     dependencyMasks: new Uint16Array(source.count),
@@ -738,6 +879,104 @@ function createPackedSceneClassificationState(
     addClassificationContribution(state, instanceIndex, source.materials);
   }
   state.summary = freezeActiveShadingSummary(state);
+  return state;
+}
+
+/** Preserve classification of unchanged records. This is an authoring delta,
+ * independent of which instances the current View happens to select. */
+function reconcilePackedSceneClassificationState(
+  source: VirtualGeometrySceneSource,
+  previous: PackedSceneClassificationState,
+  delta: GeometrySceneDelta,
+  command: GPUCommandContext
+): PackedSceneClassificationState {
+  const oldCount = previous.active.length;
+  const columns = [
+    "materialIndices",
+    "geometryIndices",
+    "active",
+    "binIds",
+    "coated",
+    "dependencyMasks"
+  ] as const;
+  const snapshot = new Map<number, number[]>();
+  const remember = (index: number) => {
+    if (index < 0 || snapshot.has(index)) return;
+    snapshot.set(
+      index,
+      columns.map((name) => previous[name][index]!)
+    );
+  };
+  for (const edit of delta.edits) {
+    if (edit.index < oldCount) remember(edit.index);
+    remember(edit.previous);
+  }
+  for (const index of delta.removed) remember(index);
+  const resize = <T extends Uint32Array | Uint16Array | Uint8Array>(array: T): T => {
+    const Constructor = array.constructor as {
+      new (length: number): T;
+      new (buffer: ArrayBufferLike, offset: number, length: number): T;
+    };
+    const capacity = array.buffer.byteLength / array.BYTES_PER_ELEMENT;
+    if (capacity >= source.count) return new Constructor(array.buffer, 0, source.count);
+    const grown = new Constructor(Math.max(source.count, 64, Math.ceil(capacity * 1.5)));
+    grown.set(array);
+    return grown.subarray(0, source.count) as T;
+  };
+  const state: PackedSceneClassificationState = {
+    ...previous,
+    materialIndices: resize(previous.materialIndices),
+    geometryIndices: resize(previous.geometryIndices),
+    active: resize(previous.active),
+    binIds: resize(previous.binIds),
+    coated: resize(previous.coated),
+    dependencyMasks: resize(previous.dependencyMasks),
+    binRefCounts: previous.binRefCounts.slice(),
+    standardSetRefCounts: previous.standardSetRefCounts.slice(),
+    coatedSetRefCounts: previous.coatedSetRefCounts.slice(),
+    dependencyRefCounts: previous.dependencyRefCounts.slice(),
+    geometryProfiles: Object.freeze([...source.geometryProfiles]),
+    publication: null
+  };
+  // The old frame reads the immutable summary and GPU records. Its field writer
+  // is excluded by ScenePublication's mutation lease until submit or abort.
+  command.observeSubmission({
+    submitted: () => {},
+    aborted: () => {
+      for (const edit of delta.edits) {
+        if (edit.index >= oldCount) continue;
+        const values = snapshot.get(edit.index)!;
+        for (let column = 0; column < columns.length; column++)
+          previous[columns[column]!][edit.index] = values[column]!;
+      }
+    },
+    failed: () => {}
+  });
+  // Remove old contributions before overwriting aliased column storage.
+  for (const edit of delta.edits) {
+    if (edit.changed && edit.previous >= 0)
+      removeClassificationContribution(state, edit.previous, source.materials, previous);
+  }
+  for (const index of delta.removed)
+    removeClassificationContribution(state, index, source.materials, previous);
+  for (const edit of delta.edits) {
+    const index = edit.index;
+    if (!edit.changed) {
+      const values = snapshot.get(edit.previous)!;
+      for (let column = 0; column < columns.length; column++)
+        state[columns[column]!][index] = values[column]!;
+      continue;
+    }
+    state.materialIndices[index] = source.materialIndices[index]!;
+    state.geometryIndices[index] = (source.geometryProfileIndices ?? source.geometryIndices)[index]!;
+    state.active[index] =
+      ((source.flags?.[index] ?? 7) & (GPU_INSTANCE_FLAGS.Active | GPU_INSTANCE_FLAGS.GeometryPending)) ===
+      GPU_INSTANCE_FLAGS.Active
+        ? 1
+        : 0;
+    resolveInstanceShadingIdentity(state, index, source.materials);
+    addClassificationContribution(state, index, source.materials);
+  }
   return state;
 }
 
@@ -878,16 +1117,6 @@ function materialBinSlotIndex(materialIndex: number, binId: number): number {
   return materialIndex * 64 + binId;
 }
 
-function shadingGeometryProfileKey(profile: Readonly<GpuShadingGeometryProfile>): number {
-  return (
-    (profile.hasAuthoredVertexColor ? 1 : 0) |
-    (profile.hasUv0 ? 2 : 0) |
-    (profile.hasNormal ? 4 : 0) |
-    (profile.hasTangent ? 8 : 0) |
-    (profile.hasUv1 ? 16 : 0) |
-    (profile.hasUv2 ? 32 : 0)
-  );
-}
 
 interface ClassificationPatchEntry {
   readonly materialIndex: number;
@@ -922,7 +1151,11 @@ function applyClassificationPatch(
       assertInstanceIndex(instanceIndex, state, `visibility patch indices[${patchIndex}]`);
       nextActive.set(
         instanceIndex,
-        (batch.visibility.flags[patchIndex]! & GPU_INSTANCE_FLAGS.Active) === 0 ? 0 : 1
+        (batch.visibility.flags[patchIndex]! &
+          (GPU_INSTANCE_FLAGS.Active | GPU_INSTANCE_FLAGS.GeometryPending)) ===
+          GPU_INSTANCE_FLAGS.Active
+          ? 1
+          : 0
       );
     }
   }
@@ -1089,6 +1322,7 @@ function addClassificationContribution(
   instanceIndex: number,
   materials: readonly StandardMaterial[]
 ): void {
+  if (state.active[instanceIndex] === 0) return;
   const material = materials[state.materialIndices[instanceIndex]!]!;
   const transparent = isTransparentMaterial(material);
   if (transparent)
@@ -1096,7 +1330,6 @@ function addClassificationContribution(
       state.transparentInstanceCount,
       "Transparent instance count"
     );
-  if (state.active[instanceIndex] === 0) return;
   const dependencyMask = state.dependencyMasks[instanceIndex]!;
   updateDependencyRefCounts(state.dependencyRefCounts, dependencyMask, 1);
   const lit = (dependencyMask & GPU_SHADING_DEPENDENCY.Lit) !== 0;
@@ -1127,17 +1360,18 @@ function addClassificationContribution(
 function removeClassificationContribution(
   state: PackedSceneClassificationState,
   instanceIndex: number,
-  materials: readonly StandardMaterial[]
+  materials: readonly StandardMaterial[],
+  records = state
 ): void {
-  const material = materials[state.materialIndices[instanceIndex]!]!;
+  if (records.active[instanceIndex] === 0) return;
+  const material = materials[records.materialIndices[instanceIndex]!]!;
   const transparent = isTransparentMaterial(material);
   if (transparent)
     state.transparentInstanceCount = decrementU32(
       state.transparentInstanceCount,
       "Transparent instance count"
     );
-  if (state.active[instanceIndex] === 0) return;
-  const dependencyMask = state.dependencyMasks[instanceIndex]!;
+  const dependencyMask = records.dependencyMasks[instanceIndex]!;
   updateDependencyRefCounts(state.dependencyRefCounts, dependencyMask, -1);
   const lit = (dependencyMask & GPU_SHADING_DEPENDENCY.Lit) !== 0;
   if (transparent) {
@@ -1148,11 +1382,11 @@ function removeClassificationContribution(
       );
     return;
   }
-  const binId = state.binIds[instanceIndex]!;
+  const binId = records.binIds[instanceIndex]!;
   state.binRefCounts[binId] = decrementU32(state.binRefCounts[binId]!, `Bin ${binId} refcount`);
-  const setId = state.materialBindingSetIds[state.materialIndices[instanceIndex]!]!;
+  const setId = records.materialBindingSetIds[records.materialIndices[instanceIndex]!]!;
   const familyCounts =
-    state.coated[instanceIndex] !== 0 ? state.coatedSetRefCounts : state.standardSetRefCounts;
+    records.coated[instanceIndex] !== 0 ? state.coatedSetRefCounts : state.standardSetRefCounts;
   familyCounts[setId] = decrementU32(familyCounts[setId]!, `Surface set ${setId} family refcount`);
   if (lit) {
     state.opaqueLitReceiverCount = decrementU32(state.opaqueLitReceiverCount, "Opaque lit receiver count");
@@ -1241,7 +1475,7 @@ function assertInstanceIndex(
 }
 
 function isTransparentMaterial(material: StandardMaterial): boolean {
-  return material.transparency_mode === TransparencyMode.Transparent;
+  return materialCoverageMode(material) === "transparent";
 }
 
 function toInstancePatchBatch(
@@ -1302,9 +1536,10 @@ function materialClassificationFlags(
   sourceFlags: number
 ): number {
   let flags = (sourceFlags & ~GPU_INSTANCE_MATERIAL_CLASSIFICATION_MASK) >>> 0;
-  if (material.transparency_mode === TransparencyMode.AlphaTested) {
+  const coverage = materialCoverageMode(material);
+  if (coverage === "masked") {
     flags |= GPU_INSTANCE_FLAGS.AlphaTested;
-  } else if (material.transparency_mode === TransparencyMode.Transparent) {
+  } else if (coverage === "transparent") {
     flags |= GPU_INSTANCE_FLAGS.Transparent;
   }
   if (material.draw_side === DrawSide.Double) flags |= GPU_INSTANCE_FLAGS.DoubleSided;
@@ -1313,7 +1548,8 @@ function materialClassificationFlags(
 
 function validateVirtualSource(
   source: VirtualGeometrySceneSource,
-  bindings?: GeometryProductGpuBindingsV1
+  bindings?: GeometryProductGpuBindingsV1,
+  selected?: readonly number[]
 ): void {
   const product = source;
   if (!Number.isSafeInteger(source.count) || source.count <= 0) {
@@ -1322,7 +1558,8 @@ function validateVirtualSource(
   if (
     !Number.isSafeInteger(product.assetCount) ||
     product.assetCount <= 0 ||
-    product.geometryProfiles.length !== product.assetCount
+    (source.geometryProfileIndices === undefined && product.geometryProfiles.length !== product.assetCount) ||
+    product.geometryProfiles.length === 0
   ) {
     throw new RangeError("Virtual Product asset/profile dictionary is invalid");
   }
@@ -1344,7 +1581,7 @@ function validateVirtualSource(
   }
   if (
     bindings &&
-    (bindings.productGeneration === 0 ||
+    ((bindings.productGeneration === 0 && source.productGenerations === undefined) ||
       bindings.productGeneration >= 0xffffffff ||
       bindings.productTableSlot < 0 ||
       bindings.productTableSlot >= 0xffffffff)
@@ -1352,6 +1589,8 @@ function validateVirtualSource(
     throw new RangeError("Virtual Product GPU identity is invalid");
   }
   assertLength(source.geometryIndices, source.count, "geometryIndices");
+  if (source.geometryProfileIndices)
+    assertLength(source.geometryProfileIndices, source.count, "geometryProfileIndices");
   if ((source.productTableSlots === undefined) !== (source.productGenerations === undefined)) {
     throw new RangeError("Virtual Product per-instance identity arrays must be supplied together");
   }
@@ -1373,10 +1612,13 @@ function validateVirtualSource(
   if (source.flags) assertLength(source.flags, source.count, "flags");
   if (source.debugIds) assertLength(source.debugIds, source.count, "debugIds");
   if (source.materials.length === 0) throw new RangeError("Virtual Product scene requires materials");
-  for (let index = 0; index < source.count; index++) {
+  for (let ordinal = 0; ordinal < (selected?.length ?? source.count); ordinal++) {
+    const index = selected?.[ordinal] ?? ordinal;
     if (source.geometryIndices[index]! >= product.assetCount) {
       throw new RangeError(`geometryIndices[${index}] is outside the Product asset dictionary`);
     }
+    if ((source.geometryProfileIndices ?? source.geometryIndices)[index]! >= product.geometryProfiles.length)
+      throw new RangeError(`geometryProfileIndices[${index}] is outside the appearance profile dictionary`);
     if (source.materialIndices[index]! >= source.materials.length) {
       throw new RangeError(`materialIndices[${index}] is outside the material dictionary`);
     }
@@ -1387,4 +1629,37 @@ function assertLength(value: ArrayLike<unknown>, expected: number, label: string
   if (value.length !== expected) {
     throw new RangeError(`${label} length ${value.length} does not match ${expected}`);
   }
+}
+
+interface AppearanceCapture {
+  readonly materials: readonly StandardMaterial[];
+  readonly revisions: readonly number[];
+  readonly textures: ReadonlyMap<Texture, number>;
+  readonly profiles: ReadonlySet<number>;
+}
+function captureAppearance(source: VirtualGeometrySceneSource): AppearanceCapture {
+  return {
+    materials: [...source.materials],
+    revisions: source.materials.map((material) => material.onStructureChanged.generation),
+    textures: new Map(
+      source.materials.flatMap((material) =>
+        material.textures.map((texture) => [texture, texture.onChanged.generation] as const)
+      )
+    ),
+    profiles: new Set(source.geometryProfiles.map(shadingGeometryProfileKey))
+  };
+}
+function sameAppearance(previous: AppearanceCapture | undefined, next: AppearanceCapture): boolean {
+  if (previous === next) return true;
+  return (
+    previous !== undefined &&
+    previous.materials.length === next.materials.length &&
+    next.materials.every(
+      (material, index) =>
+        previous.materials[index] === material && previous.revisions[index] === next.revisions[index]
+    ) &&
+    next.textures.size === previous.textures.size &&
+    [...next.textures].every(([texture, revision]) => previous.textures.get(texture) === revision) &&
+    [...next.profiles].every((profile) => previous.profiles.has(profile))
+  );
 }

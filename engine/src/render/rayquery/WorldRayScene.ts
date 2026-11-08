@@ -97,9 +97,11 @@ export class WorldRayScene {
     command: GPUCommandContext,
     materials?: WorldRayMaterialPlan,
     cuts?: readonly GeometryQueryCut[],
-    accounting?: ResourceAccounting
+    accounting?: ResourceAccounting,
+    sharedSource?: GeometryQueryInstanceSnapshot
   ): Promise<WorldRayScene> {
-    const source = new GeometryQueryInstanceSnapshot(device, scene, world, accounting, command);
+    const source =
+      sharedSource?.retain() ?? new GeometryQueryInstanceSnapshot(device, scene, world, accounting, command);
     const leases: GeometryQueryGeometryLease[] = [];
     const blas: SceneBlas[] = [];
     const buffers: GPUBuffer[] = [];

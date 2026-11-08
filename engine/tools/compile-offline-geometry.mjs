@@ -1,5 +1,11 @@
-import { groupOfflineGeometry, mergeOfflineGeometryPrototype, offlineGeometryPlacements } from "./offline-geometry-products.mjs";
-import { mkdir, readFile, writeFile, rename, link, readdir } from "node:fs/promises";
+import { NativeCookerPool, NativeCookerMemory } from "./native-cooker-pool.mjs";
+import { availableParallelism } from "node:os";
+import {
+  groupOfflineGeometry,
+  mergeOfflineGeometryPrototype,
+  offlineGeometryPlacements
+} from "./offline-geometry-products.mjs";
+import { mkdir, readFile, writeFile, rename } from "node:fs/promises";
 import { resolve, join } from "node:path";
 import {
   AssetCompilerStore,
@@ -8,12 +14,20 @@ import {
   canonicalJson,
   actionKey
 } from "./asset-compiler-store.mjs";
-import { readOfflineCatalog, runNative } from "./offline-asset-catalog.mjs";
+import { readOfflineCatalog } from "./offline-asset-catalog.mjs";
+import { acquireOfflineSourceLease } from "./offline-source-lease.mjs";
 import { NATIVE_COOKER_PATH } from "./native-compiler.mjs";
 import { offlineMaterialInputs } from "./offline-material-usage.mjs";
-import { scheduleOfflineAssembly, offlineAssemblyCommit, pilotOfflineAssembly } from "./offline-assembly-scheduler.mjs";
 import {
-  createOfflineGeometryCheckpoint, loadOfflineGeometryCheckpoint, geometryImportDescriptor
+  scheduleOfflineAssembly,
+  offlineMemoryBudget,
+  offlineAssemblyCommit,
+  OfflineDependencyAssembly
+} from "./offline-assembly-scheduler.mjs";
+import {
+  createOfflineGeometryCheckpoint,
+  loadOfflineGeometryCheckpoint,
+  geometryImportDescriptor
 } from "./offline-geometry-checkpoint.mjs";
 
 const invalid = 0xffffffff;
@@ -40,351 +54,642 @@ export async function compileOfflineGeometry(options) {
     output = resolve(options.output);
   const cooker = options.cooker ?? NATIVE_COOKER_PATH;
   const catalog = options.catalog ?? (await readOfflineCatalog(input, options));
-  const materialInputs = options.materialInputs ?? offlineMaterialInputs(catalog.document);
-  const store = new AssetCompilerStore(options.cas ?? DEFAULT_ASSET_COMPILER_STORE, options.signal);
-  const cookerHash = await hashFile(cooker, options.signal);
-  const memoryLimit = options.memoryLimit ?? 2 * 1024 ** 3;
-  if (!Number.isSafeInteger(memoryLimit) || memoryLimit < 256 * 1024 ** 2)
-    throw new Error("Invalid Native memory budget");
-  // File admission is not a resident-memory estimate. Native process commit
-  // remains independently bounded; large single domains never attract siblings.
-  const domainCapacityBytes = options.domainCapacityBytes ?? Math.min(memoryLimit, 512 * 1024 ** 2);
-  const prototypeTargetBytes = options.prototypeTargetBytes ?? Math.min(domainCapacityBytes, 512 * 1024 ** 2);
-  if (!Number.isSafeInteger(domainCapacityBytes) || domainCapacityBytes < 1 || domainCapacityBytes > memoryLimit)
-    throw new Error("Invalid cooked domain capacity; it must fit the Native memory budget");
-  if (!Number.isSafeInteger(prototypeTargetBytes) || prototypeTargetBytes < 1 || prototypeTargetBytes > domainCapacityBytes)
-    throw new Error("Invalid prototype input target; it must fit the cooked domain capacity");
-  const assemblyConcurrency = options.assemblyConcurrency ?? (options.assemblyPilot ? 2 : 1);
-  const assemblyMemoryBudget = options.assemblyMemoryBudget ?? memoryLimit;
-  if (!Number.isInteger(assemblyConcurrency) || assemblyConcurrency < 1 || assemblyConcurrency > 13 ||
-    !Number.isSafeInteger(assemblyMemoryBudget) || assemblyMemoryBudget < 1 ||
-    (options.assemblyPilot && assemblyConcurrency < 2))
-    throw new Error("Invalid assembly concurrency/memory/pilot budget");
-  const packs = [],
-    assets = [],
-    jobs = [],
-    packIds = new Map(),
-    assetIds = new Map(),
-    domains = options.checkpoint
-      ? await loadOfflineGeometryCheckpoint(options.checkpoint, {
-        catalog, cookerHash, materialInputs, store, mesh: options.mesh,
-        domainCapacityBytes, signal: options.signal, onProgress: options.onProgress
-      })
-      : [];
-  await mkdir(output, { recursive: true });
-  for (const task of options.checkpoint ? [] : catalog.tasks) {
-    if (options.mesh !== undefined && task.mesh !== options.mesh) continue;
-    const usage = materialInputs.usages[task.material];
-    const compatibility = materialInputs.compatibility[task.material];
-    const sourceMask = task.attributes.reduce(
-      (mask, name) =>
-        mask |
-        ({ POSITION: 1, NORMAL: 2, TANGENT: 4, TEXCOORD_0: 8, TEXCOORD_1: 16, COLOR_0: 32 }[name] ?? 0),
-      3
+  let toolLease,
+    producer,
+    geometrySucceeded = false;
+  try {
+    toolLease = await acquireOfflineSourceLease(
+      cooker,
+      [...new Set([resolve(cooker), resolve(options.assemblyCooker ?? cooker)])],
+      options.signal
     );
-    // This static profile has no deformation/source-attribute consumer. Normal
-    // stays LOD-live; tangent and its UV charts stay topology-live only when a
-    // graph normal consumer requires them. Indices/source vertex IDs are never
-    // welded or renumbered by this elimination.
-    const liveMask = sourceMask & usage.geometry.attributeMask;
-    let canonicalExecutions = 0,
-      lodExecutions = 0;
-    const canonical = await store.action(
-      geometryImportDescriptor(task, usage, compatibility, cookerHash, await catalog.semanticInput(task, liveMask)),
-      async (work) => {
-        canonicalExecutions++;
-        await catalog.assertUnchanged();
-        if ((await hashFile(cooker, options.signal)) !== cookerHash)
-          throw new Error("Cooker changed during compilation");
-        const args = [
-          input,
-          "--canonical-output",
-          join(work, "primitive.oecanonical"),
-          "--mesh",
-          String(task.mesh),
-          "--primitive",
-          String(task.primitive),
-          "--prototype",
-          "1",
-          "--emit-mask",
-          String(usage.geometry.attributeMask),
-          "--cook-mask",
-          String(usage.geometry.attributeMask),
-          "--normal-uv",
-          String(usage.geometry.normalUvSet),
-          ...usage.geometry.uvWeights.flatMap((weight, index) => [`--uv-weight-${index}`, String(weight)]),
-          "--threads",
-          "1",
-          "--memory-limit",
-          String(memoryLimit),
-          "--shard-bytes",
-          String(64 * 1024 ** 2)
-        ];
-        const result = JSON.parse(await runNative(cooker, args, { signal: options.signal }));
-        await catalog.assertUnchanged();
-        return { files: ["primitive.oecanonical"], value: result };
-      }
+    const pipelineCancellation = new AbortController();
+    options = {
+      ...options,
+      signal: options.signal
+        ? AbortSignal.any([options.signal, pipelineCancellation.signal])
+        : pipelineCancellation.signal
+    };
+    const memory = new NativeCookerMemory(
+      offlineMemoryBudget(
+        options.prepareMemoryBudget ?? options.assemblyMemoryBudget ?? options.memoryLimit ?? 2 * 1024 ** 3
+      )
     );
-    // Equivalent encodings and source indices converge here. Placement,
-    // concrete material identity and package location do not enter this key.
-    const canonicalBlob = canonical.outputs[0];
-    const canonicalPath = await store.blob(canonicalBlob.id, canonicalBlob.bytes);
-    const lod = await store.action(
-      {
-        stage: "geometry-lod-domain-v1",
-        tools: { cooker: cookerHash },
-        profile: "exact",
-        inputs: [canonicalBlob.id],
-        recipe: {},
-        dependencies: []
-      },
-      async (work) => {
-        lodExecutions++;
-        if ((await hashFile(cooker, options.signal)) !== cookerHash)
-          throw new Error("Cooker changed during compilation");
-        const value = JSON.parse(
-          await runNative(
-            cooker,
-            [
-              canonicalPath,
-              "--domain-output",
-              join(work, "domain.oelod"),
-              "--threads",
-              "1",
-              "--memory-limit",
-              String(memoryLimit),
-              "--domain-bytes",
-              String(domainCapacityBytes)
-            ],
-            { signal: options.signal }
-          )
+    let domainCommitted = async () => {};
+    const materialInputs = options.materialInputs ?? offlineMaterialInputs(catalog.document);
+    const store = new AssetCompilerStore(options.cas ?? DEFAULT_ASSET_COMPILER_STORE, options.signal);
+    const cookerHash = await hashFile(cooker, options.signal);
+    const memoryLimit = options.memoryLimit ?? 2 * 1024 ** 3;
+    if (!Number.isSafeInteger(memoryLimit) || memoryLimit < 256 * 1024 ** 2)
+      throw new Error("Invalid Native memory budget");
+    // File admission is not a resident-memory estimate. Native process commit
+    // remains independently bounded; large single domains never attract siblings.
+    const domainCapacityBytes = options.domainCapacityBytes ?? Math.min(memoryLimit, 512 * 1024 ** 2);
+    const prototypeTargetBytes =
+      options.prototypeTargetBytes ?? Math.min(domainCapacityBytes, 512 * 1024 ** 2);
+    if (
+      !Number.isSafeInteger(domainCapacityBytes) ||
+      domainCapacityBytes < 1 ||
+      domainCapacityBytes > memoryLimit
+    )
+      throw new Error("Invalid cooked domain capacity; it must fit the Native memory budget");
+    if (
+      !Number.isSafeInteger(prototypeTargetBytes) ||
+      prototypeTargetBytes < 1 ||
+      prototypeTargetBytes > domainCapacityBytes
+    )
+      throw new Error("Invalid prototype input target; it must fit the cooked domain capacity");
+    if (options.assemblyPilot !== undefined)
+      throw new Error(
+        "assemblyPilot is retired; choose bounded assemblyConcurrency for the dependency pipeline"
+      );
+    const assemblyConcurrency = options.assemblyConcurrency ?? 1;
+    const compressionConcurrency =
+      options.compressionConcurrency ??
+      Math.max(1, Math.min(4, Math.floor(availableParallelism() / assemblyConcurrency)));
+    const assemblyMemoryBudget = options.assemblyMemoryBudget ?? memoryLimit;
+    if (
+      !Number.isInteger(assemblyConcurrency) ||
+      assemblyConcurrency < 1 ||
+      assemblyConcurrency > 13 ||
+      !Number.isSafeInteger(assemblyMemoryBudget) ||
+      assemblyMemoryBudget < 1 ||
+      !Number.isInteger(compressionConcurrency) ||
+      compressionConcurrency < 1 ||
+      compressionConcurrency > 16
+    )
+      throw new Error("Invalid assembly concurrency/memory budget");
+    producer = await store.acquireGeometryProducer(
+      Math.min(128, (options.prepareConcurrency ?? Math.min(13, Math.max(1, availableParallelism() - 2))) * 2 + assemblyConcurrency * 2)
+    );
+    const packs = [],
+      assets = [],
+      jobs = [],
+      packIds = new Map(),
+      assetIds = new Map(),
+      domains = options.checkpoint
+        ? await loadOfflineGeometryCheckpoint(options.checkpoint, {
+            catalog,
+            cookerHash,
+            materialInputs,
+            store,
+            mesh: options.mesh,
+            domainCapacityBytes,
+            signal: options.signal,
+            onProgress: options.onProgress
+          })
+        : [];
+    await mkdir(output, { recursive: true });
+    const prepareDomains = async () => {
+      if (!options.checkpoint) {
+        const tasks = catalog.tasks.filter(
+          (task) => options.mesh === undefined || task.mesh === options.mesh
         );
-        return { files: ["domain.oelod"], value };
-      }
-    );
-    const lodBlob = lod.outputs[0],
-      lodPath = await store.blob(lodBlob.id, lodBlob.bytes);
-    // A cache hit must obey this invocation's admission just like a fresh write.
-    if (lodBlob.bytes > domainCapacityBytes)
-      throw new Error(`Cooked domain exceeds capacity: ${lodBlob.bytes} > ${domainCapacityBytes}`);
-    domains.push({
-      task,
-      usage,
-      compatibility,
-      liveMask,
-      canonical,
-      canonicalBlob,
-      canonicalPath,
-      lod,
-      lodBlob,
-      lodPath,
-      canonicalExecutions,
-      lodExecutions
-    });
-    options.onProgress?.({ phase: "prepare", completed: domains.length, total: catalog.tasks.length });
-  }
-  if (options.prepareOnly) {
-    await catalog.assertSnapshot();
-    return createOfflineGeometryCheckpoint({
-      sourceSnapshot: catalog.sourceSnapshot, cookerHash,
-      tasks: domains.map(domain => ({
-        task: domain.task, canonicalKey: domain.canonical.key,
-        canonicalBlob: domain.canonicalBlob, lodKey: domain.lod.key, lodBlob: domain.lodBlob
-      }))
-    });
-  }
-  // Authoring tasks are bounded import domains, not deployment products. Keep
-  // independent asset/hierarchy/query domains inside a bounded compatible pack.
-  const groups = groupOfflineGeometry(domains, prototypeTargetBytes);
-  const prototypes = [];
-  let built = 0;
-  const descriptors = groups.map(group => ({
-    stage: "geometry-prototype-assembly-v4",
-    tools: { cooker: cookerHash }, profile: "exact", inputs: group.map(domain => domain.lodBlob.id),
-    recipe: {}, dependencies: []
-  }));
-  const existingActions = new Set(await readdir(join(store.root, "actions")));
-  const cachedGroups = new Map(groups.map((group, index) => [group,
-    existingActions.has(`${actionKey({ schema: "eengine-action-v1", ...descriptors[index] })}.json`)]));
-  const scheduling = {
-    concurrency: assemblyConcurrency,
-    memoryBudget: assemblyMemoryBudget,
-    signal: options.signal,
-    weight: group => cachedGroups.get(group) ? Math.min(memoryLimit, 256 * 1024 ** 2) :
-      options.assemblyConcurrency !== undefined || options.assemblyPilot ? offlineAssemblyCommit(group, memoryLimit) : memoryLimit,
-    onWait: event => options.onProgress?.({ phase: "assemble", completed: built, total: groups.length, ...event })
-  };
-  const buildPrototype = async (group, groupIndex, signal, commitLimit) => {
-    const progress = { phase: "assemble", group: groupIndex, completed: built, total: groups.length };
-    options.onProgress?.({ ...progress, stage: "start" });
-    const assemblyStore = new AssetCompilerStore(options.cas ?? DEFAULT_ASSET_COMPILER_STORE, signal);
-    const action = await assemblyStore.action(
-      descriptors[groupIndex],
-      async (work) => {
-        if (cachedGroups.get(group)) throw new Error("Cached assembly action disappeared; retry with a fresh action inventory");
-        if ((await hashFile(cooker, signal)) !== cookerHash)
-          throw new Error("Cooker changed during compilation");
-        const list = join(work, "domains.txt");
-        for (let index = 0; index < group.length; index++) {
-          const domain = group[index];
-          const source = domain.lodPath ?? await assemblyStore.blob(domain.lodBlob.id, domain.lodBlob.bytes,
-            event => options.onProgress?.({ ...progress, stage: "verify-lod", ...event }));
-          // Both paths are in this CAS filesystem. Native opens immutable LOD
-          // inputs read-only; a hard link avoids a full temporary input copy.
-          await link(source, join(work, `domain-${index}.oelod`));
+        const estimate = (task) =>
+          Math.max(
+            256 * 1024 ** 2,
+            // Include the bounded per-group coverage BVH/triangle scratch and
+            // the fine-first transition arrays, separately from retained LOD.
+            136 * 1024 ** 2 +
+              task.vertices * 320 +
+              task.triangles * 208 +
+              (task.boundaryWorkingBytes ?? 0) +
+              task.views.reduce((sum, view) => sum + view.decodedBytes, 0)
+          );
+        const workerBytes = Math.max(256 * 1024 ** 2, ...tasks.map(estimate));
+        const prepareBudget = offlineMemoryBudget(options.prepareMemoryBudget ?? assemblyMemoryBudget);
+        if (workerBytes > memoryLimit || workerBytes > prepareBudget) {
+          throw new Error(`Native working set cannot be admitted: ${workerBytes} bytes required`);
         }
-        await writeFile(list, group.map((_, index) => `domain-${index}.oelod`).join("\n") + "\n");
-        const result = JSON.parse(
-          await runNative(
-            cooker,
-            [
-              list,
-              "--domain-list",
-              "1",
-              "--out",
-              work,
-              "--threads",
-              "1",
-              "--memory-limit",
-              String(commitLimit),
-              "--domain-bytes",
-              String(Math.min(domainCapacityBytes, commitLimit))
-            ],
-            { signal }
+        const concurrency = Math.max(
+          1,
+          Math.min(
+            options.prepareConcurrency ?? Math.min(13, Math.max(1, availableParallelism() - 2)),
+            availableParallelism(),
+            Math.floor(prepareBudget / (256 * 1024 ** 2))
           )
         );
-        const local = JSON.parse(await readFile(join(work, "prototype.json"), "utf8"));
-        if (local.domains.length !== group.length || local.packs.length !== 1)
-          throw new Error("Prototype action changed its domain dictionary");
-        return { files: ["prototype.json", ...local.packs.map((pack) => pack.uri)], value: result };
+        // Disk credits are independent of Native commit. One additional bounded
+        // wave can await storage without retaining the compute workers.
+        const outputTasks = concurrency * 2;
+        const outputBudget = options.prepareOutputBudgetBytes ?? domainCapacityBytes * outputTasks;
+        const pool = new NativeCookerPool(cooker, concurrency, options.signal, prepareBudget, memory);
+        let completed = 0;
+        try {
+          const prepared = await scheduleOfflineAssembly(
+            tasks,
+            {
+              concurrency,
+              memoryBudget: prepareBudget,
+              signal: options.signal,
+              weight: estimate,
+              order: estimate,
+              outputWeight: () => domainCapacityBytes,
+              outputBudget,
+              outputTasks
+            },
+            async (task, ordinal, signal, workerBytes, releaseCompute) => {
+              const usage = materialInputs.usages[task.material];
+              const compatibility = materialInputs.compatibility[task.material];
+              const liveMask =
+                task.attributes.reduce(
+                  (mask, name) =>
+                    mask |
+                    ({ POSITION: 1, NORMAL: 2, TANGENT: 4, TEXCOORD_0: 8, TEXCOORD_1: 16, COLOR_0: 32 }[
+                      name
+                    ] ?? 0),
+                  3
+                ) & usage.geometry.attributeMask;
+              // Transport snapshot + exact selection locates the semantic import
+              // result. Canonical identity remains the native hash, never this key.
+              const importIndex = {
+                stage: "geometry-source-import-index-v1",
+                tools: { cooker: cookerHash },
+                profile: "exact",
+                inputs: [catalog.sourceSnapshot],
+                recipe: {
+                  mesh: task.mesh,
+                  primitive: task.primitive,
+                  geometry: usage.geometry,
+                  compatibility
+                },
+                dependencies: []
+              };
+              const importKey = actionKey({ schema: "eengine-action-v1", ...importIndex });
+              if (await store.hasAction(importKey)) {
+                releaseCompute();
+                const indexed = await store.actionMetadata(importKey);
+                const imported = indexed.value.imported;
+                const descriptor = geometryImportDescriptor(
+                  task,
+                  usage,
+                  compatibility,
+                  cookerHash,
+                  imported.canonicalHash
+                );
+                if (indexed.value.lodKey !== actionKey({ schema: "eengine-action-v1", ...descriptor }))
+                  throw new Error("Source import index has conflicting semantic identity");
+                const lod = await store.action(
+                  descriptor,
+                  () => {
+                    throw new Error("Indexed LOD output disappeared; refusing implicit producer replay");
+                  },
+                  { producer }
+                );
+                const lodBlob = lod.outputs[0];
+                if (
+                  lod.outputs.length !== 1 ||
+                  lodBlob.name !== "domain.oelod" ||
+                  lodBlob.bytes > domainCapacityBytes
+                )
+                  throw new Error("Indexed LOD output exceeds its declared domain");
+                options.onProgress?.({
+                  phase: "prepare",
+                  completed: ++completed,
+                  total: tasks.length,
+                  workerBytes: 0,
+                  concurrency,
+                  mesh: task.mesh,
+                  primitive: task.primitive,
+                  importReused: true
+                });
+                const domain = {
+                  task,
+                  usage,
+                  compatibility,
+                  liveMask,
+                  imported: lod.value.imported,
+                  lod,
+                  lodBlob,
+                  importExecutions: 0,
+                  lodExecutions: 0
+                };
+                await domainCommitted(domain, ordinal);
+                return domain;
+              }
+              const worker = await pool.acquire(workerBytes);
+              let workerReleased = false;
+              const releaseWorker = async () => {
+                if (workerReleased) return;
+                workerReleased = true;
+                try {
+                  if (!signal.aborted) await worker.run(["release"]);
+                } finally {
+                  worker.release();
+                  releaseCompute();
+                }
+              };
+              const cancel = () => {
+                void pool.close(signal.reason);
+              };
+              signal.addEventListener("abort", cancel, { once: true });
+              try {
+                signal.throwIfAborted();
+                await catalog.assertUnchanged();
+                const imported = JSON.parse(
+                  await worker.run([
+                    input,
+                    "--prepare-only",
+                    "1",
+                    "--mesh",
+                    String(task.mesh),
+                    "--primitive",
+                    String(task.primitive),
+                    "--prototype",
+                    "1",
+                    "--emit-mask",
+                    String(usage.geometry.attributeMask),
+                    "--cook-mask",
+                    String(usage.geometry.attributeMask),
+                    "--normal-uv",
+                    String(usage.geometry.normalUvSet),
+                    ...usage.geometry.uvWeights.flatMap((weight, index) => [
+                      `--uv-weight-${index}`,
+                      String(weight)
+                    ]),
+                    "--memory-limit",
+                    String(workerBytes)
+                  ])
+                );
+                const descriptor = geometryImportDescriptor(
+                  task,
+                  usage,
+                  compatibility,
+                  cookerHash,
+                  imported.canonicalHash
+                );
+                let lodExecutions = 0;
+                const taskStore = new AssetCompilerStore(store.root, signal);
+                const lod = await taskStore.action(
+                  descriptor,
+                  async (work) => {
+                    lodExecutions++;
+                    const value = JSON.parse(
+                      await worker.run([
+                        input,
+                        "--prepared",
+                        "1",
+                        "--domain-output",
+                        join(work, "domain.oelod"),
+                        "--memory-limit",
+                        String(workerBytes),
+                        "--domain-bytes",
+                        String(domainCapacityBytes)
+                      ])
+                    );
+                    await releaseWorker();
+                    return { files: ["domain.oelod"], value: { ...value, imported } };
+                  },
+                  { deferCommit: true, onCacheHit: releaseWorker, producer }
+                );
+                const lodBlob = lod.outputs[0];
+                if (lodBlob.bytes > domainCapacityBytes) throw new Error("Cooked domain exceeds capacity");
+                await taskStore.geometryIndex(
+                  importIndex,
+                  { imported: lod.value.imported, lodKey: lod.key },
+                  producer
+                );
+                await catalog.assertUnchanged();
+                options.onProgress?.({
+                  phase: "prepare",
+                  completed: ++completed,
+                  total: tasks.length,
+                  workerBytes,
+                  concurrency,
+                  mesh: task.mesh,
+                  primitive: task.primitive
+                });
+                const domain = {
+                  task,
+                  usage,
+                  compatibility,
+                  liveMask,
+                  imported: lod.value.imported,
+                  lod,
+                  lodBlob,
+                  importExecutions: 1,
+                  lodExecutions
+                };
+                await domainCommitted(domain, ordinal);
+                return domain;
+              } finally {
+                signal.removeEventListener("abort", cancel);
+                await releaseWorker();
+              }
+            }
+          );
+          await store.flush();
+          domains.push(...prepared);
+        } catch (error) {
+          await pool.close(error);
+          throw error;
+        } finally {
+          await pool.close();
+        }
       }
-    );
-    built++;
-    options.onProgress?.({
-      phase: "assemble", group: groupIndex, stage: "built", completed: built, total: groups.length,
-      lodBytes: group.reduce((sum, domain) => sum + domain.lodBlob.bytes, 0), reused: action.reused,
-      reservedBytes: commitLimit, peakWorkingBytes: action.value.peakWorkingBytes
-    });
-    return action;
-  };
-  let pilot;
-  if (options.assemblyPilot) {
-    pilot = await pilotOfflineAssembly(groups, {
-      ...options.assemblyPilot, signal: options.signal,
-      cost: group => group.reduce((sum, domain) => sum + domain.lodBlob.bytes, 0),
-      onProgress: options.onProgress
-    }, (indices, concurrency, signal) => scheduleOfflineAssembly(indices, {
-      ...scheduling, concurrency, signal, weight: index => scheduling.weight(groups[index])
-    }, (index, _, combined, bytes) => buildPrototype(groups[index], index, combined, bytes)));
-    scheduling.concurrency = pilot.concurrency;
-    options.onProgress?.({
-      phase: "assembly-pilot", stage: "selected", concurrency: pilot.concurrency,
-      profiles: pilot.profiles, inputBytes: pilot.inputBytes, qualified: pilot.qualified
-    });
-  }
-  const actions = await scheduleOfflineAssembly(groups, scheduling, (group, index, signal, bytes) =>
-    pilot?.results.has(index) ? pilot.results.get(index) : buildPrototype(group, index, signal, bytes));
-  for (const [groupIndex, group] of groups.entries()) {
-    const action = actions[groupIndex];
-    const directory = join(output, "geometry", action.key);
-    await store.materialize(action, directory);
-    const local = JSON.parse(await readFile(join(directory, "prototype.json"), "utf8"));
-    for (const pack of local.packs) {
-      await store.materialize(
-        { outputs: action.outputs.filter((item) => item.name === pack.uri) },
-        join(output, "geometry", pack.packId)
-      );
-    }
-    mergeOfflineGeometryPrototype({ packs, assets, prototypes, packIds, assetIds }, group, action, local,
-      catalog.document.materials?.length ?? 0);
-    options.onProgress?.({ phase: "assemble", stage: "complete", completed: prototypes.length, total: groups.length });
-    for (const [ordinal, domain] of group.entries()) {
-      const { task, usage, canonical, canonicalBlob, lod, lodBlob } = domain;
-      const sourceMask = task.attributes.reduce(
-        (mask, attribute) =>
-          mask |
-          ({ POSITION: 1, NORMAL: 2, TANGENT: 4, TEXCOORD_0: 8, TEXCOORD_1: 16, COLOR_0: 32 }[attribute] ??
-            0),
-        3
-      );
-      jobs.push({
-        mesh: task.mesh,
-        primitive: task.primitive,
-        importActionKey: canonical.key,
-        canonicalBlob: canonicalBlob.id,
-        canonicalBytes: canonicalBlob.bytes,
-        actionKey: action.key,
-        reused: lod.reused,
-        lodActionKey: lod.key,
-        lodBlob: lodBlob.id,
-        lodBytes: lodBlob.bytes,
-        canonicalMs: canonical.value.canonicalMs,
-        canonicalReused: canonical.reused,
-        canonicalExecutions: domain.canonicalExecutions,
-        lodExecutions: domain.lodExecutions,
-        assemblyReused: action.reused,
-        attributeMask: sourceMask,
-        cookAttributeMask: sourceMask & usage.geometry.attributeMask,
-        runtimeAttributeMask: sourceMask & usage.geometry.attributeMask,
-        lodAttributeMask: sourceMask & usage.geometry.attributeMask & ~4,
-        topologyAttributeMask:
-          usage.geometry.normalUvSet < 0 ? 0 : sourceMask & (4 | (usage.geometry.normalUvSet === 0 ? 8 : 16)),
-        deadAttributeMask: sourceMask & ~usage.geometry.attributeMask,
-        emittedAttributeMask: sourceMask & usage.geometry.attributeMask,
-        remarks: [
-          "Cook-live attributes retain runtime, LOD and tangent topology consumers; authored-only fields canonicalize before hash/weld/LOD",
-          ...(action.reused
-            ? ["Compatible canonical prototype reused independently of concrete material"]
-            : [])
-        ],
-        ...lod.value,
-        ...Object.fromEntries(
-          Object.entries(action.value)
-            .filter(([key]) =>
-              [
-                "pageCount",
-                "compressedPageBytes",
-                "decodedPageBytes",
-                "bootstrapPageCount",
-                "bootstrapGeometryBytes",
-                "wastedPaddingBytes"
-              ].includes(key)
-            )
-            .map(([key, value]) => [
-              key,
-              ordinal === 0 || typeof value !== "number" || key === "peakWorkingBytes" ? value : 0
-            ])
-        ),
-        peakWorkingBytes: Math.max(
-          action.value.peakWorkingBytes,
-          canonical.value.peakWorkingBytes,
-          lod.value.peakWorkingBytes
-        )
+    };
+    if (options.prepareOnly) {
+      await prepareDomains();
+      await catalog.assertSnapshot();
+      geometrySucceeded = true;
+      return createOfflineGeometryCheckpoint({
+        sourceSnapshot: catalog.sourceSnapshot,
+        cookerHash,
+        tasks: domains.map((domain) => ({
+          task: domain.task,
+          lodKey: domain.lod.key,
+          lodBlob: domain.lodBlob
+        }))
       });
     }
+    // Authoring tasks are bounded import domains, not deployment products. Keep
+    // independent asset/hierarchy/query domains inside a bounded compatible pack.
+    // A checkpoint retains its original domain producer identity. A separately
+    // versioned assembly tool can consume those authenticated domains without
+    // pretending that the producer binary or LOD result has changed identity.
+    const assemblyCooker = options.assemblyCooker ?? cooker;
+    const assemblyCookerHash =
+      assemblyCooker === cooker ? cookerHash : await hashFile(assemblyCooker, options.signal);
+    const groups = [];
+    const prototypes = [];
+    let built = 0;
+    const assemblyPool = new NativeCookerPool(
+      assemblyCooker,
+      assemblyConcurrency,
+      options.signal,
+      assemblyMemoryBudget,
+      memory
+    );
+    const buildPrototype = async (group, groupIndex, signal, commitLimit) => {
+      const progress = { phase: "assemble", group: groupIndex, completed: built, total: groups.length };
+      options.onProgress?.({ ...progress, stage: "start" });
+      const descriptor = {
+        stage: "geometry-prototype-assembly-v4",
+        tools: { cooker: assemblyCookerHash },
+        profile: "exact",
+        inputs: group.map((domain) => domain.lodBlob.id),
+        recipe: {},
+        dependencies: []
+      };
+      const assemblyStore = new AssetCompilerStore(options.cas ?? DEFAULT_ASSET_COMPILER_STORE, signal);
+      const action = await assemblyStore.action(
+        descriptor,
+        async (work) => {
+          toolLease.assert();
+          const list = join(work, "domains.txt");
+          for (let index = 0; index < group.length; index++) {
+            const domain = group[index];
+            const source = await assemblyStore.extent(domain.lodBlob.id, domain.lodBlob.bytes, (event) =>
+              options.onProgress?.({ ...progress, stage: "verify-lod", ...event })
+            );
+            if (/[\t\r\n]/.test(source.path)) throw new Error("Invalid domain extent path");
+            group[index].assemblyExtent = source;
+          }
+          await writeFile(
+            list,
+            group
+              .map((domain) => {
+                const source = domain.assemblyExtent;
+                return source.offset + "\t" + source.bytes + "\t" + source.path;
+              })
+              .join("\n") + "\n"
+          );
+          const worker = await assemblyPool.acquire(commitLimit);
+          let result;
+          const cancel = () => {
+            void assemblyPool.close(signal.reason);
+          };
+          signal.addEventListener("abort", cancel, { once: true });
+          try {
+            signal.throwIfAborted();
+            result = JSON.parse(
+              await worker.run([
+                list,
+                "--domain-list",
+                "1",
+                "--out",
+                work,
+                "--threads",
+                String(compressionConcurrency),
+                "--memory-limit",
+                String(commitLimit),
+                "--domain-bytes",
+                String(Math.min(domainCapacityBytes, commitLimit))
+              ])
+            );
+          } finally {
+            signal.removeEventListener("abort", cancel);
+            try {
+              if (!signal.aborted) await worker.run(["release"]);
+            } finally {
+              worker.release();
+            }
+          }
+          const local = JSON.parse(await readFile(join(work, "prototype.json"), "utf8"));
+          if (local.domains.length !== group.length || local.packs.length !== 1)
+            throw new Error("Prototype action changed its domain dictionary");
+          return { files: ["prototype.json", ...local.packs.map((pack) => pack.uri)], value: result };
+        },
+        { producer }
+      );
+      built++;
+      options.onProgress?.({
+        phase: "assemble",
+        group: groupIndex,
+        stage: "built",
+        completed: built,
+        total: groups.length,
+        lodBytes: group.reduce((sum, domain) => sum + domain.lodBlob.bytes, 0),
+        reused: action.reused,
+        reservedBytes: commitLimit,
+        peakWorkingBytes: action.value.peakWorkingBytes
+      });
+      return action;
+    };
+    // Cohorts use only authored task metadata, so arrival order cannot change
+    // the product layout. Each ready cohort is split by actual LOD extents/bounds.
+    const tasks = catalog.tasks.filter((task) => options.mesh === undefined || task.mesh === options.mesh);
+    const cohorts = [];
+    const pending = new Map();
+    const cohortByTask = new Map();
+    for (let ordinal = 0; ordinal < tasks.length; ordinal++) {
+      const task = tasks[ordinal],
+        usage = materialInputs.usages[task.material];
+      const key = canonicalJson({
+        compatibility: materialInputs.compatibility[task.material],
+        geometry: usage.geometry
+      });
+      const bytes = task.vertices * 96 + task.triangles * 12;
+      let cohort = pending.get(key);
+      if (!cohort || cohort.ordinals.length >= 64 || cohort.bytes + bytes > 32 * 1024 ** 2) {
+        cohort = { ordinal: cohorts.length, ordinals: [], bytes: 0, domains: [], ready: 0, groups: [] };
+        cohorts.push(cohort);
+        pending.set(key, cohort);
+      }
+      cohort.ordinals.push(ordinal);
+      cohort.bytes += bytes;
+      cohortByTask.set(ordinal, cohort);
+    }
+    const actionByGroup = new Map();
+    const assembly = new OfflineDependencyAssembly(
+      assemblyConcurrency,
+      async ({ group, key }) => {
+        const commit = offlineAssemblyCommit(group, memoryLimit, compressionConcurrency);
+        const action = await buildPrototype(group, key, options.signal, commit);
+        actionByGroup.set(group, action);
+      },
+      (error) => pipelineCancellation.abort(error)
+    );
+    domainCommitted = async (domain, ordinal) => {
+      const cohort = cohortByTask.get(ordinal);
+      cohort.domains[cohort.ordinals.indexOf(ordinal)] = domain;
+      if (++cohort.ready !== cohort.ordinals.length) return;
+      // Only a durable segment may become an assembly dependency. Flush is
+      // shared by the segment writer, never a separate payload copy per task.
+      await store.flush();
+      options.signal.throwIfAborted();
+      cohort.groups = groupOfflineGeometry(cohort.domains, prototypeTargetBytes);
+      for (let local = 0; local < cohort.groups.length; local++)
+        assembly.push({ group: cohort.groups[local], key: cohort.ordinal + "/" + local });
+    };
+    try {
+      if (options.checkpoint) {
+        const ready = groupOfflineGeometry(domains, prototypeTargetBytes);
+        cohorts.length = 0;
+        cohorts.push({ groups: ready });
+        for (let index = 0; index < ready.length; index++) assembly.push({ group: ready[index], key: index });
+      } else await prepareDomains();
+      await assembly.drain();
+      for (const cohort of cohorts) groups.push(...cohort.groups);
+    } catch (error) {
+      pipelineCancellation.abort(error);
+      await assemblyPool.close(error);
+      await assembly.drain().catch(() => {});
+      throw error;
+    } finally {
+      await assemblyPool.close();
+    }
+    const actions = groups.map((group) => actionByGroup.get(group));
+    for (const [groupIndex, group] of groups.entries()) {
+      const action = actions[groupIndex];
+      const manifest = action.outputs.find((item) => item.name === "prototype.json");
+      if (!manifest) throw new Error("Assembly has no authenticated prototype dictionary");
+      const local = JSON.parse(await store.readBlob(manifest.id, manifest.bytes));
+      mergeOfflineGeometryPrototype(
+        { packs, assets, prototypes, packIds, assetIds },
+        group,
+        action,
+        local,
+        catalog.document.materials?.length ?? 0
+      );
+      options.onProgress?.({
+        phase: "assemble",
+        stage: "complete",
+        completed: groupIndex + 1,
+        total: groups.length
+      });
+      for (const [ordinal, domain] of group.entries()) {
+        const { task, usage, imported, lod, lodBlob } = domain;
+        const sourceMask = task.attributes.reduce(
+          (mask, attribute) =>
+            mask |
+            ({ POSITION: 1, NORMAL: 2, TANGENT: 4, TEXCOORD_0: 8, TEXCOORD_1: 16, COLOR_0: 32 }[attribute] ??
+              0),
+          3
+        );
+        jobs.push({
+          mesh: task.mesh,
+          primitive: task.primitive,
+          semanticGeometryHash: imported.canonicalHash,
+          workingGeometryBytes: imported.workingGeometryBytes,
+          canonicalBytes: 0,
+          actionKey: action.key,
+          reused: lod.reused,
+          lodActionKey: lod.key,
+          lodBlob: lodBlob.id,
+          lodBytes: lodBlob.bytes,
+          importMs: imported.importMs,
+          importExecutions: domain.importExecutions,
+          lodExecutions: domain.lodExecutions,
+          assemblyReused: action.reused,
+          attributeMask: sourceMask,
+          cookAttributeMask: sourceMask & usage.geometry.attributeMask,
+          runtimeAttributeMask: sourceMask & usage.geometry.attributeMask,
+          lodAttributeMask: sourceMask & usage.geometry.attributeMask & ~4,
+          topologyAttributeMask:
+            usage.geometry.normalUvSet < 0
+              ? 0
+              : sourceMask & (4 | (usage.geometry.normalUvSet === 0 ? 8 : 16)),
+          deadAttributeMask: sourceMask & ~usage.geometry.attributeMask,
+          emittedAttributeMask: sourceMask & usage.geometry.attributeMask,
+          remarks: [
+            "Cook-live attributes retain runtime, LOD and tangent topology consumers; authored-only fields canonicalize before hash/weld/LOD",
+            ...(action.reused
+              ? ["Compatible canonical prototype reused independently of concrete material"]
+              : [])
+          ],
+          ...lod.value,
+          ...Object.fromEntries(
+            Object.entries(action.value)
+              .filter(([key]) =>
+                [
+                  "pageCount",
+                  "compressedPageBytes",
+                  "decodedPageBytes",
+                  "bootstrapPageCount",
+                  "bootstrapGeometryBytes",
+                  "wastedPaddingBytes"
+                ].includes(key)
+              )
+              .map(([key, value]) => [
+                key,
+                ordinal === 0 || typeof value !== "number" || key === "peakWorkingBytes" ? value : 0
+              ])
+          ),
+          peakWorkingBytes: Math.max(
+            action.value.peakWorkingBytes,
+            imported.peakWorkingBytes,
+            lod.value.peakWorkingBytes
+          )
+        });
+      }
+    }
+    const modelPlacements = offlineGeometryPlacements(prototypes, catalog.placements);
+    await catalog.assertSnapshot();
+    const result = {
+      packs,
+      assets,
+      jobs,
+      prototypes,
+      modelPlacements,
+      sourceTriangles: domains.reduce((sum, domain) => sum + domain.task.triangles, 0),
+      sourceCanonicalVertices: domains.reduce((sum, domain) => sum + domain.task.vertices, 0),
+      peakWorkingBytes: Math.max(0, ...jobs.map((job) => job.peakWorkingBytes))
+    };
+    await atomicJson(join(output, "geometry-cook.json"), {
+      jobs,
+      prototypes,
+      limits: { memoryLimit, domainCapacityBytes, prototypeTargetBytes },
+      sourceTriangles: result.sourceTriangles,
+      peakWorkingBytes: result.peakWorkingBytes
+    });
+    await atomicJson(join(output, "source-map.json"), {
+      schema: "eengine-offline-source-map-v1",
+      placements: modelPlacements.map(({ prototype, node, ordinal }, id) => ({
+        id,
+        prototype,
+        node,
+        ordinal
+      }))
+    });
+    geometrySucceeded = true;
+    return result;
+  } finally {
+    try {
+      await producer?.close(!geometrySucceeded);
+    } finally {
+      await toolLease?.close();
+      if (!options.catalog) await catalog.close();
+    }
   }
-  const modelPlacements = offlineGeometryPlacements(prototypes, catalog.placements);
-  await catalog.assertSnapshot();
-  const result = {
-    packs,
-    assets,
-    jobs,
-    prototypes,
-    modelPlacements,
-    sourceTriangles: domains.reduce((sum, domain) => sum + domain.task.triangles, 0),
-    sourceCanonicalVertices: domains.reduce((sum, domain) => sum + domain.task.vertices, 0),
-    peakWorkingBytes: Math.max(0, ...jobs.map((job) => job.peakWorkingBytes))
-  };
-  await atomicJson(join(output, "geometry-cook.json"), {
-    jobs,
-    prototypes,
-    limits: { memoryLimit, domainCapacityBytes, prototypeTargetBytes },
-    sourceTriangles: result.sourceTriangles,
-    peakWorkingBytes: result.peakWorkingBytes
-  });
-  await atomicJson(join(output, "source-map.json"), {
-    schema: "eengine-offline-source-map-v1",
-    placements: modelPlacements.map(({ prototype, node, ordinal }, id) => ({ id, prototype, node, ordinal }))
-  });
-  return result;
 }

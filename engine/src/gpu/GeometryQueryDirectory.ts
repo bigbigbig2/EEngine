@@ -112,7 +112,8 @@ export function geometryQueryDirectorySegments(
       const triangles = section.view.getUint32(section.clusters + cluster * 8 + 4, true) & 65535;
       const asset = assets[section.view.getUint32(graphAt + 4, true)]!;
       const resident = prepared.get(pageId);
-      if (!resident) throw new Error("Query page has no validated resident identity payload");
+      if (!resident?.queryBytes || !resident.queryGeometry)
+        throw new Error("Query page has no validated resident identity payload");
       let identity = queryPages.get(pageId);
       if (!identity) {
         identity = decodeGeometryQueryPage(descriptor, pageId, resident.queryBytes);

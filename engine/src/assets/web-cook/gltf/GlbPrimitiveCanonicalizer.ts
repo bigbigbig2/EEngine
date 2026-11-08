@@ -133,6 +133,144 @@ async function decodeIndices(
   return output;
 }
 
+/** Contacts depend on the complete authoring mesh, never on cook windows. */
+export async function protectGlbMaterialContacts(
+  unit: GlbCookPrimitive,
+  domain: WebCanonicalGeometryDomainV1,
+  siblings: readonly GlbCookPrimitive[],
+  reader: GlbPrimitiveRangeReader,
+  scratchLimit: number
+): Promise<WebCanonicalGeometryDomainV1> {
+  const others = siblings.filter(
+    (other) => other.meshIndex === unit.meshIndex && other.primitiveIndex !== unit.primitiveIndex
+  );
+  if (others.length === 0) return domain;
+  const count = domain.vertices.length / WEB_GEOMETRY_CANONICAL_VERTEX_FLOATS;
+  const order = Uint32Array.from({ length: count }, (_, i) => i);
+  const compare = (index: number, p: ArrayLike<number>, at: number): number => {
+    for (let axis = 0; axis < 3; axis++) {
+      const delta = domain.vertices[index * 18 + axis]! - p[at + axis]!;
+      if (delta !== 0) return delta;
+    }
+    return 0;
+  };
+  order.sort((a, b) => compare(a, domain.vertices, b * 18));
+  const locks = new Uint8Array(count);
+  for (const sibling of others) {
+    const used = new Uint8Array(Math.ceil(sibling.vertexCount / 8));
+    if (order.byteLength + locks.byteLength + used.byteLength + 256 * 1024 > scratchLimit) {
+      throw new RangeError("Material contact scratch exceeds the cook admission");
+    }
+    if (sibling.indices) {
+      for await (const { values } of accessorChunks(sibling.indices, reader)) {
+        for (const index of values) {
+          if (!Number.isInteger(index) || index < 0 || index >= sibling.vertexCount) {
+            throw new Error("Sibling contact index exceeds its source domain");
+          }
+          used[index >>> 3] = used[index >>> 3]! | (1 << (index & 7));
+        }
+      }
+    } else {
+      used.fill(255);
+    }
+    for await (const { begin, values } of accessorChunks(sibling.attributes.POSITION, reader)) {
+      for (let i = 0; i < values.length / 3; i++) {
+        const index = begin + i;
+        if ((used[index >>> 3]! & (1 << (index & 7))) === 0) continue;
+        let low = 0,
+          high = order.length;
+        while (low < high) {
+          const middle = (low + high) >>> 1;
+          if (compare(order[middle]!, values, i * 3) < 0) low = middle + 1;
+          else high = middle;
+        }
+        while (low < order.length && compare(order[low]!, values, i * 3) === 0) locks[order[low++]!] = 1;
+      }
+    }
+  }
+  return Object.freeze({ ...domain, boundaryLocks: locks });
+}
+
+/** Bounded base and sparse streams; no whole sibling attribute allocation. */
+async function* accessorChunks(
+  accessor: GlbCookAccessor,
+  reader: GlbPrimitiveRangeReader
+): AsyncGenerator<{ begin: number; values: Float64Array }> {
+  const components = accessor.componentCount;
+  async function* sparseEntries(): AsyncGenerator<{ index: number; values: Float64Array }> {
+    const sparse = accessor.sparse;
+    if (!sparse) return;
+    let previous = -1;
+    for (let begin = 0; begin < sparse.count; begin += 4096) {
+      const count = Math.min(4096, sparse.count - begin);
+      const width = componentBytes(sparse.indices.componentType),
+        valueWidth = componentBytes(accessor.componentType) * components;
+      const ib = await reader.readRange({
+        ...sparse.indices,
+        byteOffset: sparse.indices.byteOffset + begin * width,
+        byteLength: count * width
+      });
+      const vb = await reader.readRange({
+        ...sparse.values,
+        byteOffset: sparse.values.byteOffset + begin * valueWidth,
+        byteLength: count * valueWidth
+      });
+      if (ib.byteLength !== count * width || vb.byteLength !== count * valueWidth)
+        throw new Error("Short sparse contact stream");
+      const iv = new DataView(ib),
+        vv = new DataView(vb);
+      for (let i = 0; i < count; i++) {
+        const index = readComponent(iv, i * width, sparse.indices.componentType, false);
+        if (index <= previous || index >= accessor.count) throw new Error("Invalid sparse contact index");
+        previous = index;
+        const values = new Float64Array(components);
+        for (let c = 0; c < components; c++)
+          values[c] = readComponent(
+            vv,
+            i * valueWidth + c * componentBytes(accessor.componentType),
+            accessor.componentType,
+            accessor.normalized
+          );
+        yield { index, values };
+      }
+    }
+  }
+  const sparse = sparseEntries();
+  let next = await sparse.next();
+  const step = Math.max(1, Math.min(4096, Math.floor(65536 / accessor.byteStride)));
+  for (let begin = 0; begin < accessor.count; begin += step) {
+    const count = Math.min(step, accessor.count - begin);
+    const values = new Float64Array(count * components);
+    if (accessor.byteLength !== 0) {
+      const byteLength =
+        (count - 1) * accessor.byteStride + components * componentBytes(accessor.componentType);
+      const payload = await reader.readRange({
+        bufferIndex: accessor.bufferIndex,
+        byteOffset: accessor.byteOffset + begin * accessor.byteStride,
+        byteLength
+      });
+      if (payload.byteLength !== byteLength) throw new Error("Short contact accessor stream");
+      const view = new DataView(payload);
+      for (let i = 0; i < count; i++)
+        for (let c = 0; c < components; c++) {
+          values[i * components + c] = readComponent(
+            view,
+            i * accessor.byteStride + c * componentBytes(accessor.componentType),
+            accessor.componentType,
+            accessor.normalized
+          );
+        }
+    }
+    while (!next.done && next.value.index < begin + count) {
+      values.set(next.value.values, (next.value.index - begin) * components);
+      next = await sparse.next();
+    }
+    validateFiniteValues(values, accessor);
+    yield { begin, values };
+  }
+  if (!next.done) throw new Error("Sparse contact stream escapes accessor");
+}
+
 export async function readGlbAccessorValues(
   accessor: GlbCookAccessor,
   reader: GlbPrimitiveRangeReader
@@ -183,7 +321,10 @@ export async function readGlbAccessorValues(
   return validateFiniteValues(output, accessor);
 }
 
-function validateFiniteValues(values: Float32Array, accessor: GlbCookAccessor): Float32Array {
+function validateFiniteValues<T extends Float32Array | Float64Array>(
+  values: T,
+  accessor: GlbCookAccessor
+): T {
   for (const value of values)
     if (!Number.isFinite(value))
       throw new Error(`GLB accessor ${accessor.accessorIndex} contains non-finite data`);

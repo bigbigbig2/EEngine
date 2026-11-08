@@ -1,7 +1,6 @@
 import { VSM_MAX_CLIP_LEVELS } from "../gpu/GpuVsmProjectionAbi.js";
 import { GPU_INSTANCE_FLAGS, GPU_INSTANCE_RECORD_WGSL } from "../gpu/GpuInstanceAbi.js";
 import { GPU_VISIBILITY_KEY_WGSL } from "../gpu/GpuVisibilityKeyAbi.js";
-import { GPU_MESHLET_RASTER_WORK_WGSL } from "../gpu/GpuMeshletRasterWorkAbi.js";
 import { VSM_PAGE_TABLE_WGSL } from "./vsm_page_table.js";
 
 /** Complete two-level demand, aggregated into 128 slots per 64-lane group.
@@ -58,7 +57,6 @@ export const VSM_RECEIVER_DEMAND_WGSL = /* wgsl */ `
 ${VSM_PAGE_TABLE_WGSL}
 ${GPU_INSTANCE_RECORD_WGSL}
 ${GPU_VISIBILITY_KEY_WGSL}
-${GPU_MESHLET_RASTER_WORK_WGSL}
 
 struct Camera {
   transform: mat4x4f,
@@ -91,7 +89,7 @@ struct Constants {
 @group(0) @binding(2) var visibility_key: texture_2d<u32>;
 @group(0) @binding(3) var<uniform> constants: Constants;
 @group(0) @binding(4) var<storage, read_write> requested: array<atomic<u32>>;
-@group(0) @binding(5) var<storage, read> meshlet_work: EEngineMeshletWorkQueueRead;
+@group(0) @binding(5) var<storage, read> meshlet_work: ViewClusterQueueRead;
 @group(0) @binding(6) var<storage, read> instances: array<EEngineInstanceRecord>;
 @group(0) @binding(8) var<storage, read_write> receiver_priority: array<atomic<u32>>;
 @group(0) @binding(9) var<storage, read_write> demand_words: array<atomic<u32>>;
@@ -138,12 +136,12 @@ fn receiver_pages(id: vec3u) -> vec2u {
   if (!(depth > 0.0 && depth <= 1.0)) {
     return vec2u(VSM_INVALID_SLOT);
   }
-  let key = textureLoad(visibility_key, pixel, 0).x;
-  let decoded = eengine_visibility_key_resolve(key, meshlet_work.header.generation, meshlet_work.header.written_count);
-  if (decoded.valid == 0u || decoded.meshlet_work_slot >= min(meshlet_work.header.capacity, arrayLength(&meshlet_work.elements))) {
+  let key = textureLoad(visibility_key, pixel, 0).xy;
+  let decoded = eengine_visibility_key_decode(key);
+  if decoded.valid == 0u || meshlet_work.control.status != 0u || meshlet_work.control.generation == 0u {
     return vec2u(VSM_INVALID_SLOT);
   }
-  let instance_slot = meshlet_work.elements[decoded.meshlet_work_slot].instance_slot;
+  let instance_slot = decoded.instance_slot;
   if (instance_slot >= arrayLength(&instances)) {
     return vec2u(VSM_INVALID_SLOT);
   }

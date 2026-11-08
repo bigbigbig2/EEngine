@@ -1,5 +1,5 @@
 import { imageTextureHash, checkedImageHash } from "./ImageTextureProduct.js";
-import { HttpRangeReadablePackV5 } from "./OegPackV5.js";
+import { HttpRangeReadablePackV6 } from "./OegPackV6.js";
 import { productBytes } from "./MaterialProduct.js";
 import { imageRanges } from "./codec/ImageTextureDelivery.js";
 
@@ -199,7 +199,7 @@ export class AssetRelease {
       async (bounded) => {
         const startedMs = this.observeAccess ? performance.now() : 0;
         const bytes = new Uint8Array(
-          await new HttpRangeReadablePackV5(location.uri).read(
+          await new HttpRangeReadablePackV6(location.uri).read(
             BigInt(location.offset),
             location.bytes,
             bounded
@@ -279,7 +279,7 @@ export class AssetRelease {
           return await this.#io(
             async (bounded) => {
               const payload = new Uint8Array(
-                await new HttpRangeReadablePackV5(range.uri).read(BigInt(range.start), bytes, bounded)
+                await new HttpRangeReadablePackV6(range.uri).read(BigInt(range.start), bytes, bounded)
               );
               this.#reads++;
               this.#fetchedBytes += payload.length;

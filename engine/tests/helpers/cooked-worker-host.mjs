@@ -1,4 +1,7 @@
 import { parentPort } from "node:worker_threads";
+import { installGeometryZstdNodeHost } from "./geometry-zstd-node-host.mjs";
+
+installGeometryZstdNodeHost();
 
 globalThis.self = {
   onmessage: null,

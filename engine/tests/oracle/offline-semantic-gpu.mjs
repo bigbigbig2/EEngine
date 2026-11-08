@@ -90,7 +90,7 @@ export async function runOfflineSemanticGpu() {
       assert.equal(queue[4] + queue[6], 0);
     }
     const materialSlots = new Set();
-    for (let row = 0; row < queues[0][1]; row++) materialSlots.add(queues[0][8 + row * 6 + 3]);
+    for (let row = 0; row < queues[0][1]; row++) materialSlots.add(queues[0][8 + row * 10 + 3]);
     assert.equal(materialSlots.size, 3, "all three native material slots reach main meshlet work");
     const evidence = content.evidence();
     for (const cell of cells) content.deactivateCell(cell.key);

@@ -6,6 +6,8 @@ interface Decoder {
   _free(address: number): void;
   _geometry_zstd_decode(input: number, bytes: number, output: number, decoded: number): number;
   _geometry_mesh_zstd_decode(input: number, bytes: number, output: number, decoded: number): number;
+  _geometry_provoking_indices(destination: number, reorder: number, indices: number,
+    triangles: number, vertices: number): number;
 }
 let pending: Promise<Decoder> | undefined;
 
@@ -104,4 +106,47 @@ async function decode(encoded: Uint8Array, decodedBytes: number, mesh: boolean):
 
 export function geometryZstdMemoryBytes(): number {
   return pending ? 4194304 : 0;
+}
+
+/** Capability-dependent immutable draw topology, produced by the pinned full
+ * donor kernel. All mutable WASM storage is task-local until copied out. */
+export async function geometryProvokingTopology(
+  triangles: Uint8Array,
+  vertexCount: number
+): Promise<Readonly<{ indices: Uint32Array; reorder: Uint32Array }>> {
+  const triangleCount = triangles.length / 3;
+  if (!Number.isInteger(triangleCount) || triangleCount < 1 || triangleCount > 128 ||
+      !Number.isInteger(vertexCount) || vertexCount < 1 || vertexCount > 128) {
+    throw new RangeError("Provoking topology exceeds the cluster profile");
+  }
+  const module = await decoder();
+  const inputBytes = triangles.length * 4;
+  const reorderBytes = (vertexCount + triangleCount) * 4;
+  const storage = module._malloc(inputBytes * 2 + reorderBytes);
+  if (!storage) {
+    throw new Error("Provoking topology fixed heap exhausted");
+  }
+  try {
+    const input = storage;
+    const destination = input + inputBytes;
+    const reorder = destination + inputBytes;
+    const heap = new DataView(module.HEAPU8.buffer);
+    for (let i = 0; i < triangles.length; i++) {
+      const index = triangles[i]!;
+      if (index >= vertexCount) {
+        throw new RangeError("Provoking topology references a missing vertex");
+      }
+      heap.setUint32(input + i * 4, index, true);
+    }
+    const count = module._geometry_provoking_indices(destination, reorder, input, triangleCount, vertexCount);
+    if (count < triangleCount || count > vertexCount + triangleCount) {
+      throw new Error("Provoking topology violated the donor count bound");
+    }
+    return Object.freeze({
+      indices: new Uint32Array(module.HEAPU8.slice(destination, destination + inputBytes).buffer),
+      reorder: new Uint32Array(module.HEAPU8.slice(reorder, reorder + count * 4).buffer)
+    });
+  } finally {
+    module._free(storage);
+  }
 }

@@ -49,6 +49,8 @@ export interface TextureResidencyBindings {
   readonly bindingSets: readonly TextureBindingSet[];
 }
 export interface TextureResidencyStage {
+  /** Immutable tuple incarnation; all lifetime operations use this exact list. */
+  readonly materials: readonly StandardMaterial[];
   readonly bindings: TextureResidencyBindings;
   readonly materialBindingSetIds: ReadonlyMap<StandardMaterial, number>;
   readonly textureRefs: ReadonlyMap<Texture, number>;
@@ -128,6 +130,10 @@ export class TextureResidency {
   private readonly entries = new Map<string, Entry>();
   private readonly quarantined = new Set<Entry>();
   private readonly materials = new Map<StandardMaterial, MaterialEntry>();
+  private readonly publications = new WeakMap<
+    readonly StandardMaterial[],
+    ReadonlyMap<StandardMaterial, MaterialEntry>
+  >();
   private readonly descriptors = new Map<number, Entry>();
   private readonly freeSlots: number[] = [];
   private readonly generations = new Uint32Array(TEXTURE_HANDLE_MAX_SLOT + 1).fill(1);
@@ -136,6 +142,11 @@ export class TextureResidency {
   private nextSetId = 0;
   private nextSegmentId = 1;
   private nextRevision = 1;
+  private residencySerial = 0;
+  private readonly residencyQueries = new WeakMap<
+    readonly StandardMaterial[],
+    { serial: number; ready: boolean }
+  >();
   private allocated = 0;
   private peak = 0;
   private uploadBytes = 0;
@@ -182,6 +193,7 @@ export class TextureResidency {
     private readonly graphics: GraphicsContext,
     private readonly virtualSettings?: Partial<import("./VirtualTextureAbi.js").VirtualTextureSettings>
   ) {
+    this.onPublicationChanged.subscribe(() => this.advanceResidencySerial());
     if (!graphics.device.features.has("texture-compression-bc")) {
       throw new Error("PC TextureResidency requires texture-compression-bc");
     }
@@ -216,7 +228,8 @@ export class TextureResidency {
     command: GPUCommandContext,
     batch: (record: (command: ImageRecordCommand) => "recorded" | "needs-drain" | void) => Promise<void>
   ): Promise<void> {
-    const entries = new Set(materials.flatMap((material) => this.materials.get(material)?.entries ?? []));
+    const owners = this.publicationOwners(materials);
+    const entries = new Set(materials.flatMap((material) => owners.get(material)!.entries));
     if (entries.size === 0) return;
     await this.prepare();
     await this.transcoder!.prepare([...entries].flatMap((entry) => entry.product.source.directory.planes));
@@ -317,6 +330,7 @@ export class TextureResidency {
 
   stage(materials: readonly StandardMaterial[], command: GPUCommandContext): TextureResidencyStage {
     this.assertCommand(command);
+    this.advanceResidencySerial();
     const counts = countMaterials(materials);
     const leaves = new Map<StandardMaterial, readonly Texture[]>();
     const products = new Map<string, ResidentSource>();
@@ -353,9 +367,6 @@ export class TextureResidency {
       }
       if (prior?.releasing && prior.releasing !== command) {
         throw new Error("Material has an uncommitted release");
-      }
-      if (prior && prior.refs > 0 && !sameTextures(prior.textures, textures)) {
-        throw new Error("Withdraw or replace a live immutable material before changing texture resources");
       }
     }
     const fresh = [...products.values()].filter((product) => !this.entries.has(product.identity));
@@ -510,11 +521,14 @@ export class TextureResidency {
       created: boolean;
     }> = [];
     let rolledBack = false;
+    let publicationMaterials: readonly StandardMaterial[] | undefined;
     const rollback = () => {
       if (rolledBack || this.destroyed) {
         return;
       }
       rolledBack = true;
+      if (publicationMaterials) this.publications.delete(publicationMaterials);
+      this.advanceResidencySerial();
       for (const operation of retained.reverse()) {
         if (operation.created) {
           if (this.materials.get(operation.material) === operation.entry) {
@@ -650,7 +664,7 @@ export class TextureResidency {
       }
       for (const [material, count] of counts) {
         const prior = this.materials.get(material);
-        if (prior && prior.refs > 0) {
+        if (prior && prior.refs > 0 && sameTextures(prior.textures, leaves.get(material)!)) {
           prior.refs += count;
           prior.staging = command;
           retained.push({ material, entry: prior, count, created: false });
@@ -731,7 +745,14 @@ export class TextureResidency {
         routes.set(material, local);
       }
       const residency = this;
+      publicationMaterials = Object.freeze([...materials]);
+      const capturedMaterials = publicationMaterials;
+      this.publications.set(
+        publicationMaterials,
+        new Map(retained.map((operation) => [operation.material, operation.entry]))
+      );
       return Object.freeze({
+        materials: publicationMaterials,
         get bindings() {
           return residency.bindings();
         },
@@ -739,7 +760,7 @@ export class TextureResidency {
         textureRefs: refs,
         materialTextureRoutingRefs: routes,
         get textureMipRanges() {
-          return residency.mipRanges([...counts.keys()]);
+          return residency.mipRanges(capturedMaterials);
         },
         surfacePublications: publications
       });
@@ -753,22 +774,20 @@ export class TextureResidency {
   }
 
   /** Retains exact allocations through the final query-consumer fence. */
-  retainQuery(materials: readonly StandardMaterial[]): TextureQueryLease {
+  retainQuery(publications: ReadonlyMap<Texture, TextureSurfacePublication>): TextureQueryLease {
     this.assertAlive();
     const entries = new Set<Entry>();
-    for (const material of materials) {
-      const owner = this.materials.get(material);
+    for (const publication of publications.values()) {
+      const entry = this.descriptors.get(publication.slot);
       if (
-        owner === undefined ||
-        owner.staging !== undefined ||
-        owner.releasing !== undefined ||
-        owner.refs === 0
+        entry === undefined ||
+        entry.generation !== publication.generation ||
+        entry.staging !== undefined ||
+        entry.refs === 0
       ) {
         throw new Error("Query textures require a committed resident material tuple");
       }
-      for (const entry of owner.entries) {
-        entries.add(entry);
-      }
+      entries.add(entry);
     }
     for (const entry of entries) {
       entry.refs++;
@@ -814,8 +833,9 @@ export class TextureResidency {
     this.assertCommand(command);
     const counts = countMaterials(materials);
     const owners = new Map<StandardMaterial, MaterialEntry>();
+    const publication = this.publicationOwners(materials);
     for (const [material, count] of counts) {
-      const owner = this.materials.get(material);
+      const owner = publication.get(material);
       if (!owner || owner.refs - owner.pendingReleases < count) {
         throw new Error("Texture material release underflow");
       }
@@ -896,14 +916,27 @@ export class TextureResidency {
   }
   /** No bank/ledger allocation; only queried by active refinement observation. */
   fullyResident(materials: readonly StandardMaterial[]): boolean {
+    const cached = this.residencyQueries.get(materials);
+    if (cached?.serial === this.residencySerial) return cached.ready;
+    let ready = true;
+    const publication = this.publicationOwners(materials);
     for (const material of materials) {
-      for (const entry of this.materials.get(material)?.entries ?? []) {
+      for (const entry of publication.get(material)!.entries) {
         if (entry.staging) {
-          return false;
+          ready = false;
+          break;
         }
       }
+      if (!ready) break;
     }
-    return true;
+    this.residencyQueries.set(materials, { serial: this.residencySerial, ready });
+    return ready;
+  }
+
+  private advanceResidencySerial(): void {
+    if (this.residencySerial === Number.MAX_SAFE_INTEGER)
+      throw new RangeError("Texture residency revision exhausted");
+    this.residencySerial++;
   }
   descriptor(reference: number): TextureResidencyDescriptor | null {
     const handle = decodeTextureHandle(reference),
@@ -930,8 +963,9 @@ export class TextureResidency {
   }
   private mipRanges(materials: readonly StandardMaterial[]): ReadonlyMap<Texture, readonly [number, number]> {
     const result = new Map<Texture, readonly [number, number]>();
+    const publication = this.publicationOwners(materials);
     for (const material of materials) {
-      for (const texture of this.materials.get(material)?.textures ?? []) {
+      for (const texture of publication.get(material)!.textures) {
         const entry = this.entries.get(this.source(texture).identity);
         if (entry) {
           result.set(texture, [entry.minMip, entry.product.source.directory.mipCount - 1]);
@@ -939,6 +973,13 @@ export class TextureResidency {
       }
     }
     return result;
+  }
+  private publicationOwners(
+    materials: readonly StandardMaterial[]
+  ): ReadonlyMap<StandardMaterial, MaterialEntry> {
+    const publication = this.publications.get(materials);
+    if (!publication) throw new Error("Texture lifetime requires its captured material publication");
+    return publication;
   }
   evidence() {
     const entries = [...this.entries.values(), ...this.quarantined],

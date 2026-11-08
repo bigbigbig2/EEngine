@@ -1,3 +1,4 @@
+import { GEOMETRY_GROUP_EFFECTIVE } from "../gpu/GeometryGroupReadiness.js";
 import { GEOMETRY_LAYOUT_V4 as L } from "../assets/GeometryLayoutV4.generated.js";
 import { OEGPACK_V4_PAGE_BYTES, OEGPACK_V4_MESHLET_HEADER_BYTES } from "../assets/GeometryAbiV4.js";
 import { GEOMETRY_PRODUCT_GPU_WGSL_V1 } from "../gpu/GeometryProductGpuAbiV1.js";
@@ -16,7 +17,8 @@ ${GEOMETRY_PRODUCT_GPU_WGSL_V1}
 const EENGINE_VIRTUAL_GEOMETRY_PAGE_BYTES_V1: u32 = ${OEGPACK_V4_PAGE_BYTES}u;
 const EENGINE_VIRTUAL_GEOMETRY_GROUP_HEADER_BYTES_V1: u32 = 64u;
 const EENGINE_VIRTUAL_GEOMETRY_MESHLET_HEADER_BYTES_V1: u32 = ${OEGPACK_V4_MESHLET_HEADER_BYTES}u;
-const EENGINE_VIRTUAL_GEOMETRY_GROUP_FLAGS_MASK_V1: u32 = 0xffu;
+const EENGINE_VIRTUAL_GEOMETRY_GROUP_FLAGS_MASK_V1: u32 = 0x1ffu;
+const EENGINE_VIRTUAL_GROUP_EFFECTIVE: u32 = ${GEOMETRY_GROUP_EFFECTIVE}u;
 
 struct EEngineVirtualHierarchyNodeV1 {
   valid: bool,
@@ -33,6 +35,7 @@ struct EEngineVirtualGroupV1 {
   offset_in_page: u32,
   payload_bytes: u32,
   flags: u32,
+  descriptor_offset: u32,
 };
 
 struct EEngineVirtualGroupHeaderV1 {
@@ -68,7 +71,7 @@ fn eengine_virtual_invalid_hierarchy_node_v1() -> EEngineVirtualHierarchyNodeV1 
 }
 
 fn eengine_virtual_invalid_group_v1() -> EEngineVirtualGroupV1 {
-  return EEngineVirtualGroupV1(false, 0u, 0u, 0u, 0u);
+  return EEngineVirtualGroupV1(false, 0u, 0u, 0u, 0u, 0u);
 }
 
 fn eengine_virtual_invalid_group_header_v1() -> EEngineVirtualGroupHeaderV1 {
@@ -155,12 +158,13 @@ fn eengine_virtual_group_v1(
   if (group_id < group_begin) { return eengine_virtual_invalid_group_v1(); }
   let local_group = group_id - group_begin;
   if (local_group >= asset.group_count) { return eengine_virtual_invalid_group_v1(); }
-  let at = asset.group_word_offset + local_group * 4u;
+  let at = asset.group_word_offset + local_group * 24u;
   if (at > arrayLength(heap) || arrayLength(heap) - at < 4u) {
     return eengine_virtual_invalid_group_v1();
   }
   let page_id = (*heap)[at];
-  let offset_in_page = (*heap)[at + 1u];
+  let offset_in_page = (*heap)[at + 1u] & 0x3ffffu;
+  let descriptor_offset = (*heap)[at + 1u] >> 18u;
   let payload_bytes = (*heap)[at + 2u];
   let flags = (*heap)[at + 3u];
   let valid = page_id < asset.page_count && (offset_in_page & 15u) == 0u &&
@@ -169,7 +173,7 @@ fn eengine_virtual_group_v1(
     offset_in_page <= EENGINE_VIRTUAL_GEOMETRY_PAGE_BYTES_V1 - payload_bytes &&
     (flags & ~EENGINE_VIRTUAL_GEOMETRY_GROUP_FLAGS_MASK_V1) == 0u;
   return EEngineVirtualGroupV1(
-    valid, page_id, offset_in_page, payload_bytes, flags
+    valid, page_id, offset_in_page, payload_bytes, flags, descriptor_offset
   );
 }
 
@@ -199,7 +203,8 @@ fn eengine_virtual_group_header_v1(
   }
   let byte_at = location.byte_offset + group.offset_in_page;
   let at = byte_at >> 2u;
-  if (at > arrayLength(bank) || arrayLength(bank) - at < 16u) {
+  if (at > arrayLength(bank) || arrayLength(bank) - at < 16u ||
+      (group.payload_bytes >> 2u) > arrayLength(bank) - at) {
     return eengine_virtual_invalid_group_header_v1();
   }
   let counts = (*bank)[at + 11u];

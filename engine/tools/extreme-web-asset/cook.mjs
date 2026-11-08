@@ -2,51 +2,59 @@ import { spawn } from "node:child_process";
 import { availableParallelism } from "node:os";
 import { createHash, randomUUID } from "node:crypto";
 import { mkdir, readFile, writeFile, rename, unlink } from "node:fs/promises";
-import { join } from "node:path";
+import { join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { encodeExactMask } from "../exact-mask-transport.mjs";
 import { deflateSync } from "node:zlib";
 import { cookImageTexture } from "../../.test-dist/assets/codec/ImageTextureCook.js";
 import { validateImageAvif } from "../../.test-dist/assets/codec/ImageTextureAvif.js";
 import { nativeAvifArguments, qualityAnchors } from "./native-profiles.mjs";
-import { AssetCompilerStore } from "../asset-compiler-store.mjs";
+import { AssetCompilerStore, DEFAULT_ASSET_COMPILER_STORE } from "../asset-compiler-store.mjs";
 
 const root = fileURLToPath(new URL("../../../", import.meta.url));
 const hash = (bytes) => createHash("sha256").update(bytes).digest("hex");
+let encoderIdentity;
+async function prepareEncoder() {
+  const build = JSON.parse(await readFile(join(root, ".local/extreme-web-asset/native-build.json"), "utf8"));
+  const encoder = join(root, build.binaries["avifenc.exe"].path);
+  if (hash(await readFile(encoder)) !== build.binaries["avifenc.exe"].sha256)
+    throw new Error("AVIF encoder identity changed");
+  return {
+    encoder,
+    tools: {
+      encoder: build.binaries["avifenc.exe"].sha256,
+      profiles: hash(await readFile(new URL("./native-profiles.mjs", import.meta.url))),
+      cooker: hash(
+        await readFile(new URL("../../.test-dist/assets/codec/ImageTextureCook.js", import.meta.url))
+      ),
+      nativeGlue: hash(await readFile(fileURLToPath(import.meta.url))),
+      exactMask: hash(await readFile(new URL("../exact-mask-transport.mjs", import.meta.url)))
+    }
+  };
+}
 
 export async function nativeCook(
   request,
   output,
   candidate = { quality: qualityAnchors[request.quality], speed: 4 }
 ) {
-  const build = JSON.parse(await readFile(join(root, ".local/extreme-web-asset/native-build.json"), "utf8"));
-  const encoder = join(root, build.binaries["avifenc.exe"].path);
-  if (hash(await readFile(encoder)) !== build.binaries["avifenc.exe"].sha256)
-    throw new Error("AVIF encoder identity changed");
-  const toolHash = hash(
-    Buffer.from(
-      JSON.stringify({
-        encoder: build.binaries["avifenc.exe"].sha256,
-        profiles: hash(await readFile(new URL("./native-profiles.mjs", import.meta.url))),
-        cooker: hash(
-          await readFile(new URL("../../.test-dist/assets/codec/ImageTextureCook.js", import.meta.url))
-        ),
-        nativeGlue: hash(await readFile(fileURLToPath(import.meta.url))),
-        exactMask: hash(await readFile(new URL("../exact-mask-transport.mjs", import.meta.url))),
-        candidate
-      })
-    )
-  );
+  const { encoder, tools } = await (encoderIdentity ??= prepareEncoder());
+  const toolHash = hash(Buffer.from(JSON.stringify({ ...tools, candidate })));
   await mkdir(output, { recursive: true });
   // Native Windows codecs may not support long paths under product hash directories.
-  const working = join(root, ".local/extreme-web-asset/native-tmp", randomUUID());
+  const working = join(
+    process.env.EENGINE_IMAGE_WORK_ROOT
+      ? resolve(process.env.EENGINE_IMAGE_WORK_ROOT)
+      : join(root, ".local/extreme-web-asset/native-tmp"),
+    randomUUID()
+  );
   await mkdir(working, { recursive: true });
   const invocations = [];
   const payloadWrites = new Map();
   const concurrency = Number(
     process.env.EENGINE_AVIF_CONCURRENCY ?? Math.min(8, Math.max(1, Math.floor(availableParallelism() / 2)))
   );
-  const store = new AssetCompilerStore(join(root, ".local/asset-compiler"));
+  const store = new AssetCompilerStore(DEFAULT_ASSET_COMPILER_STORE);
   const result = await cookImageTexture(
     { ...request, toolHash },
     {
@@ -71,6 +79,7 @@ export async function nativeCook(
             dependencies: []
           },
           async (work) => {
+            const began = performance.now();
             const png = join(work, "input.png"),
               avif = join(work, "image.avif");
             const args = [
@@ -81,6 +90,8 @@ export async function nativeCook(
               avif
             ];
             await writeFile(png, encodePng(input));
+            const pngMs = performance.now() - began;
+            const encoderStarted = performance.now();
             const run = await new Promise((accept, reject) => {
               const child = spawn(encoder, args, { windowsHide: true, stdio: ["ignore", "pipe", "pipe"] });
               let stdout = "",
@@ -108,7 +119,9 @@ export async function nativeCook(
               argv: [encoder, ...args],
               status: run.status,
               stdout: run.stdout,
-              stderr: run.stderr
+              stderr: run.stderr,
+              pngMs,
+              encoderMs: performance.now() - encoderStarted
             };
             await writeFile(join(work, "command.json"), JSON.stringify(invocation, null, 2));
             if (run.status !== 0) throw new Error(`Native AVIF failed: ${run.stderr}`);
@@ -119,7 +132,7 @@ export async function nativeCook(
         );
         const image = action.outputs.find((output) => output.name === "image.avif");
         if (!image || image.bytes > 8 * 1024 ** 2) throw new Error("Encoded AVIF action exceeds capacity");
-        const bytes = new Uint8Array(await readFile(await store.blob(image.id, image.bytes)));
+        const bytes = new Uint8Array(await store.readBlob(image.id, image.bytes));
         validateImageAvif(bytes, input, semantic);
         invocations.push({ ...action.value.invocation, cacheHit: action.reused });
         return bytes;

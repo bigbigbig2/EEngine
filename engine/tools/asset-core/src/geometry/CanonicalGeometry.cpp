@@ -10,7 +10,7 @@
 
 namespace eengine::asset {
 namespace {
-constexpr std::size_t kCanonicalHeaderBytes = 80u;
+constexpr std::size_t kCanonicalHeaderBytes = 96u;
 using CanonicalHeader = std::array<std::uint8_t, kCanonicalHeaderBytes>;
 void StoreCanonicalWord(CanonicalHeader& header, std::size_t at, std::uint32_t value) {
     for (unsigned i = 0; i < 4; ++i) header[at + i] = std::uint8_t(value >> (i * 8u));
@@ -33,8 +33,9 @@ void WriteCanonicalPrototype(const std::string& path, const CanonicalGeometryAss
     const auto& domain = asset.domains.front();
     if (domain.vertices.size() >= kInvalidId || domain.indices.size() >= kInvalidId) throw std::runtime_error("Canonical intermediate exceeds u32");
     CanonicalHeader header{};
-    std::memcpy(header.data(), "OECAN001", 8u);
+    std::memcpy(header.data(), "OECAN003", 8u);
     StoreCanonicalWord(header, 8u, domain.meshletFlags);
+    if (domain.preserveOpenBoundary) throw std::runtime_error("Native canonical prototype cannot encode a spatial cut");
     StoreCanonicalWord(header, 12u, domain.attributeMask);
     StoreCanonicalWord(header, 16u, domain.emissionMask);
     StoreCanonicalWord(header, 20u, std::uint32_t(domain.normalUvSet));
@@ -42,10 +43,21 @@ void WriteCanonicalPrototype(const std::string& path, const CanonicalGeometryAss
     StoreCanonicalWord(header, 40u, std::uint32_t(domain.vertices.size()));
     StoreCanonicalWord(header, 44u, std::uint32_t(domain.indices.size()));
     std::copy(asset.sourceHash.begin(), asset.sourceHash.end(), header.begin() + 48u);
+    StoreCanonicalWord(header, 80u, domain.generatedAttributeMask);
     std::ofstream output(path, std::ios::binary | std::ios::trunc);
     output.write(reinterpret_cast<const char*>(header.data()), header.size());
     output.write(reinterpret_cast<const char*>(domain.vertices.data()), domain.vertices.size() * sizeof(CanonicalVertex));
     output.write(reinterpret_cast<const char*>(domain.indices.data()), domain.indices.size() * 4u);
+    if (!domain.boundaryLocks.empty()) {
+        output.write(reinterpret_cast<const char*>(domain.boundaryLocks.data()), domain.boundaryLocks.size());
+    } else {
+        const std::array<char, 65536> zeros{};
+        for (std::size_t begin = 0u; begin < domain.vertices.size();) {
+            const auto count = std::min(zeros.size(), domain.vertices.size() - begin);
+            output.write(zeros.data(), count);
+            begin += count;
+        }
+    }
     if (!output) throw std::runtime_error("Cannot write canonical intermediate");
 }
 
@@ -56,9 +68,9 @@ CanonicalGeometryAsset ReadCanonicalPrototype(const std::string& path) {
     std::ifstream input(path, std::ios::binary);
     CanonicalHeader header{};
     input.read(reinterpret_cast<char*>(header.data()), header.size());
-    if (!input || std::memcmp(header.data(), "OECAN001", 8u)) throw std::runtime_error("Invalid canonical intermediate version");
+    if (!input || std::memcmp(header.data(), "OECAN003", 8u)) throw std::runtime_error("Invalid canonical intermediate version");
     const auto vertices = CanonicalWord(header, 40u), indices = CanonicalWord(header, 44u);
-    if (80ull + std::uint64_t(vertices) * 72u + std::uint64_t(indices) * 4u != bytes ||
+    if (kCanonicalHeaderBytes + std::uint64_t(vertices) * 73u + std::uint64_t(indices) * 4u != bytes ||
         CanonicalWord(header, 12u) > 63u ||
         (CanonicalWord(header, 16u) != 65535u && ((CanonicalWord(header, 16u) & ~63u) || (CanonicalWord(header, 16u) & 3u) != 3u))) {
         throw std::runtime_error("Canonical intermediate has invalid extents/masks");
@@ -69,12 +81,18 @@ CanonicalGeometryAsset ReadCanonicalPrototype(const std::string& path) {
     domain.materialId = 0u;
     domain.meshletFlags = CanonicalWord(header, 8u);
     domain.attributeMask = std::uint16_t(CanonicalWord(header, 12u));
+    domain.generatedAttributeMask = std::uint16_t(CanonicalWord(header, 80u));
+    if (CanonicalWord(header, 80u) != domain.generatedAttributeMask ||
+        CanonicalWord(header, 84u) || CanonicalWord(header, 88u) || CanonicalWord(header, 92u))
+        throw std::runtime_error("Invalid canonical provenance/reserved fields");
     domain.emissionMask = std::uint16_t(CanonicalWord(header, 16u));
     domain.normalUvSet = std::int32_t(CanonicalWord(header, 20u));
     std::memcpy(domain.uvWeights, header.data() + 24u, 16u);
     domain.vertices.resize(vertices); domain.indices.resize(indices);
     input.read(reinterpret_cast<char*>(domain.vertices.data()), std::uint64_t(vertices) * 72u);
     input.read(reinterpret_cast<char*>(domain.indices.data()), std::uint64_t(indices) * 4u);
+    domain.boundaryLocks.resize(vertices);
+    input.read(reinterpret_cast<char*>(domain.boundaryLocks.data()), vertices);
     if (!input) throw std::runtime_error("Truncated canonical intermediate");
     FinalizeCanonicalGeometryAssetV4(asset);
     if (!std::equal(asset.sourceHash.begin(), asset.sourceHash.end(), header.begin() + 48u)) throw std::runtime_error("Canonical intermediate identity mismatch");
@@ -106,9 +124,13 @@ void ValidateDomain(const MaterialDomain& domain) {
     if (domain.vertices.size() < 3u || domain.indices.empty() || domain.indices.size() % 3u != 0u) {
         throw std::runtime_error("canonical geometry domain is not a triangle list");
     }
+    if (!domain.boundaryLocks.empty() && (domain.boundaryLocks.size() != domain.vertices.size() ||
+        std::any_of(domain.boundaryLocks.begin(), domain.boundaryLocks.end(), [](auto v) { return v > 1u; })))
+        throw std::runtime_error("Invalid canonical contact constraints");
     if ((domain.attributeMask & (kAttributePosition | kAttributeNormal)) !=
         (kAttributePosition | kAttributeNormal) ||
-        (domain.attributeMask & ~kKnownAttributes) != 0u) {
+        (domain.attributeMask & ~kKnownAttributes) != 0u ||
+        (domain.generatedAttributeMask & ~domain.attributeMask) != 0u) {
         throw std::runtime_error("canonical geometry attribute mask is invalid");
     }
     const std::uint32_t alphaModes = domain.meshletFlags &
@@ -181,12 +203,44 @@ void GenerateCanonicalNormalsV4(MaterialDomain& domain) {
         }
     }
     domain.attributeMask |= kAttributeNormal;
+    domain.generatedAttributeMask |= kAttributeNormal;
+}
+
+void ProtectCanonicalContactsV4(MaterialDomain& domain, std::vector<std::array<float, 3>> positions) {
+    if (positions.empty()) return;
+    std::sort(positions.begin(), positions.end());
+    positions.erase(std::unique(positions.begin(), positions.end()), positions.end());
+    if (domain.boundaryLocks.empty()) domain.boundaryLocks.resize(domain.vertices.size(), 0u);
+    for (std::size_t i = 0u; i < domain.vertices.size(); ++i) {
+        const auto* p = domain.vertices[i].position;
+        if (std::binary_search(positions.begin(), positions.end(), std::array<float, 3>{p[0], p[1], p[2]})) domain.boundaryLocks[i] = 1u;
+    }
+}
+
+void ProtectCanonicalMaterialBoundariesV4(CanonicalGeometryAsset& asset) {
+    for (auto& domain : asset.domains) {
+        if (!domain.boundaryLocks.empty() && domain.boundaryLocks.size() != domain.vertices.size())
+            throw std::runtime_error("Invalid canonical contact constraint length");
+        std::vector<std::array<float, 3>> contacts;
+        for (const auto& sibling : asset.domains) {
+            if (&domain == &sibling) continue;
+            std::vector<std::uint8_t> seen(sibling.vertices.size(), 0u);
+            for (auto index : sibling.indices) if (!seen.at(index)) {
+                seen[index] = 1u;
+                const auto* p = sibling.vertices[index].position;
+                contacts.push_back({p[0], p[1], p[2]});
+            }
+        }
+        ProtectCanonicalContactsV4(domain, std::move(contacts));
+    }
 }
 
 void FinalizeCanonicalGeometryAssetV4(CanonicalGeometryAsset& asset) {
     if (asset.domains.empty()) throw std::runtime_error("canonical geometry asset has no domains");
     const CanonicalVertex defaults;
     for (auto& domain : asset.domains) {
+        if (!domain.boundaryLocks.empty() && domain.boundaryLocks.size() != domain.vertices.size())
+            throw std::runtime_error("Invalid canonical contact constraint length");
         domain.emissionMask &= domain.attributeMask;
         // Full-record meshopt welds must not observe authored-only padding/data.
         for (auto& vertex : domain.vertices) {
@@ -233,16 +287,22 @@ void FinalizeCanonicalGeometryAssetV4(CanonicalGeometryAsset& asset) {
     asset.boundsSphere[3] = radius;
 
     Sha256Builder hash;
-    hash.Add("EENGINE-CANONICAL-GEOMETRY-V4-SLOTS");
+    hash.Add("EENGINE-CANONICAL-GEOMETRY-V5-PROVENANCE");
     AddU32(hash, std::uint32_t(asset.domains.size()));
     for (const MaterialDomain& domain : asset.domains) {
         AddU32(hash, domain.meshletFlags);
         AddU32(hash, domain.attributeMask);
+        AddU32(hash, domain.generatedAttributeMask);
         AddU32(hash, domain.emissionMask & domain.attributeMask);
+        AddU32(hash, domain.preserveOpenBoundary ? 1u : 0u);
         AddU32(hash, std::uint32_t(domain.normalUvSet));
         for (float weight : domain.uvWeights) AddF32(hash, weight);
         AddU32(hash, std::uint32_t(domain.vertices.size()));
         AddU32(hash, std::uint32_t(domain.indices.size()));
+        for (std::size_t i = 0u; i < domain.vertices.size(); ++i) {
+            const std::uint8_t lock = domain.boundaryLocks.empty() ? 0u : domain.boundaryLocks[i];
+            hash.Add(&lock, 1u);
+        }
         for (const CanonicalVertex& vertex : domain.vertices) {
             for (float value : vertex.position) AddF32(hash, value);
             for (float value : vertex.normal) AddF32(hash, value);

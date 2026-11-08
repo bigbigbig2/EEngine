@@ -10,8 +10,9 @@ import { PreparedComputePipeline, PreparedRenderPipeline } from "../../gpu/Prepa
 import { VSM_PAGE_COMMIT_WGSL } from "../../shaders/vsm_page_commit.js";
 import { packVsmProjection, VSM_DEPTH_RANGE_BYTE_OFFSET, VSM_DEPTH_RANGE_BYTES } from "./VsmProjection.js";
 import { VsmGeometryRaster } from "./VsmGeometryRaster.js";
-import { nativeWinnerGeometry } from "../MeshletBucketRaster.js";
-import type { PreparedFrameVertices } from "../FrameGeometryVertices.js";
+import { nativeWinnerGeometry } from "../ResidentWinnerGeometry.js";
+import type { PreparedShadowGeometry } from "../ShadowGeometryWork.js";
+import type { GeometryPageStreamingRuntimeV1 } from "../../gpu/GeometryPageStreamingRuntime.js";
 import type { GpuAssetBindings } from "../../gpu/GpuAssetStore.js";
 import type { FrameGraph } from "../../framegraph/FrameGraph.js";
 import type { ResourceId } from "../../framegraph/ResourceHandle.js";
@@ -36,8 +37,10 @@ export interface VsmAtlasRasterInputs {
   readonly publication: Readonly<{
     runtime: GpuRenderWorldRuntime;
     assets: GpuAssetBindings;
-    vertices: PreparedFrameVertices;
-    meshletWork: GPUBuffer;
+    shadow: PreparedShadowGeometry;
+    streaming?: GeometryPageStreamingRuntimeV1;
+    demandFrame?: number;
+    demandContext?: object;
   }>;
   readonly camera: ResourceId;
   readonly cameraPosition: readonly [number, number, number];
@@ -219,13 +222,8 @@ export class VsmAtlasRasterPass {
         runtime = data.publication.runtime,
         scene = runtime.nativeMaterials!;
       const queue = resolved.get(data.meshletWork) as GPUBuffer;
-      const geometry = nativeWinnerGeometry(
-        data.publication.assets,
-        data.publication.vertices,
-        queue,
-        resolved.get(data.frameInstances) as GPUBuffer,
-        runtime
-      );
+      const execution = data.publication.shadow.execution;
+      const geometry = nativeWinnerGeometry(execution, runtime);
       const pageCapacity = Math.min(
         data.resources.capabilities.residentSlots,
         (data.frame.settings ?? VSM_DEFAULT_SETTINGS).dirtyPageBudget
@@ -234,21 +232,13 @@ export class VsmAtlasRasterPass {
       const previous = native;
       if (
         native &&
-        (native.input.geometry.meshletWork !== queue ||
+        (native.input.geometry.completion !== queue ||
           native.input.workCapacity !== data.workCapacity ||
           native.input.bounds !== resolved.get(data.meshletBounds) ||
           native.input.publication !== scene.publication ||
-          native.input.geometry.arena !== geometry.arena ||
+          native.input.geometry.residentClusters !== geometry.residentClusters ||
           native.input.geometry.instances !== geometry.instances ||
-          native.input.geometry.vertexPayload !== geometry.vertexPayload ||
-          native.input.geometry.productHeap !== geometry.productHeap ||
-          native.input.geometry.productBanks?.some(
-            (bank, index) => bank !== geometry.productBanks?.[index]
-          ) ||
-          native.input.geometry.source.some((offset, index) => offset !== geometry.source[index]) ||
-          native.input.geometry.sourcePayload.some(
-            (offset, index) => offset !== geometry.sourcePayload[index]
-          ) ||
+          native.input.geometry.banks.some((bank, index) => bank !== geometry.banks[index]) ||
           native.input.allocation !== resolved.get(data.allocation) ||
           native.input.pageCapacity !== pageCapacity)
       ) {
@@ -279,25 +269,52 @@ export class VsmAtlasRasterPass {
         layout: this.clearLayout,
         entries: [{ buffer: this.constants }, { buffer: resolved.get(data.allocation) as GPUBuffer }]
       });
-      native.encode(
-        command,
-        resolved.get(data.camera) as GPUBuffer,
-        () =>
-          beginNativeRenderPass(command, 199, {
-            label: "VSM/page-confined triangle raster",
-            colorAttachments: [],
-            depthStencilAttachment: {
-              view: resolveTextureView(resolved.get(atlas)),
-              depthLoadOp: "load",
-              depthStoreOp: "store"
-            }
-          }),
-        (pass, indirect) => {
-          pass.setPipeline(this.clearPipeline.requirePrepared());
-          pass.setBindGroup(0, clearGroup);
-          pass.drawIndirect(indirect, 48);
-        }
-      );
+      execution.selectBatches(command, (first) => {
+        data.publication.shadow.bounds.encode(
+          command,
+          data.frame.lightView,
+          resolved.get(data.allocation) as GPUBuffer
+        );
+        native!.encode(
+          command,
+          resolved.get(data.camera) as GPUBuffer,
+          () =>
+            beginNativeRenderPass(command, 199, {
+              label: "VSM/page-confined triangle raster",
+              colorAttachments: [],
+              depthStencilAttachment: {
+                view: resolveTextureView(resolved.get(atlas)),
+                depthLoadOp: "load",
+                depthStoreOp: "store"
+              }
+            }),
+          (pass, indirect) => {
+            pass.setPipeline(this.clearPipeline.requirePrepared());
+            pass.setBindGroup(0, clearGroup);
+            pass.drawIndirect(indirect, 48);
+          },
+          first
+        );
+      });
+      if (data.publication.streaming) {
+        const frame = data.publication.demandFrame;
+        if (frame === undefined) throw new Error("Shadow demand requires a frame epoch");
+        execution.demand.encode(command.gpu_encoder, frame);
+        data.publication.streaming.encodeShadowDemandReadback(
+          command,
+          execution.feedback,
+          frame,
+          data.publication.demandContext
+        );
+        data.publication.streaming.encodeWorkStatusReadback(
+          command,
+          execution.refs,
+          frame,
+          true,
+          data.publication.demandContext
+        );
+      }
+      command.diagnostics?.geometryViewProduced(execution.refs, "shadow");
     });
     for (const id of [
       currentConstants,
@@ -328,7 +345,9 @@ export class VsmAtlasRasterPass {
       this.commitConstants
     );
     const dirtyIndirect = graph.import_resource(
-      "VSM/selected dirty dispatch", { kind: "imported" }, input.resources.demandIndirect!
+      "VSM/selected dirty dispatch",
+      { kind: "imported" },
+      input.resources.demandIndirect!
     );
     const commit = graph.add("VSM/commit complete dirty pages", input, (data, resolved, context) => {
       const command = context.encoder as GPUCommandContext;
@@ -365,14 +384,10 @@ export class VsmAtlasRasterPass {
       // pass wrote this frame's selection: word 0 is the dirty candidate count,
       // word 1 the bounded complete-page selection.
       const allocationBuffer = resolved.get(data.allocation) as GPUBuffer;
-      command.diagnostics?.copyCounter( "vsmDirtyPagesDirty", allocationBuffer, 0);
-      command.diagnostics?.copyCounter( "vsmDirtyPagesSelected", allocationBuffer, 4);
+      command.diagnostics?.copyCounter("vsmDirtyPagesDirty", allocationBuffer, 0);
+      command.diagnostics?.copyCounter("vsmDirtyPagesSelected", allocationBuffer, 4);
       if (data.resources.overflowCounters) {
-        command.diagnostics?.copyCounter(
-          "vsmDirtyPagesPending",
-          data.resources.overflowCounters,
-          28
-        );
+        command.diagnostics?.copyCounter("vsmDirtyPagesPending", data.resources.overflowCounters, 28);
       }
     });
     const committedMutations = commit.write(mutation);

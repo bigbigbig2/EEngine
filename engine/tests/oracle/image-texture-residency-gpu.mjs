@@ -10,7 +10,10 @@ import { GPUCommandContext } from "../../.test-dist/framegraph/GPUCommandContext
 import { Texture } from "../../.test-dist/texture/Texture.js";
 import { StandardMaterial } from "../../.test-dist/material/StandardMaterial.js";
 import { createNativeMaterialBindings } from "../../.test-dist/gpu/NativeMaterialBindings.js";
-import { AppearanceGraphBuilder, snapshotAppearanceTexture } from "../../.test-dist/material/AppearanceGraph.js";
+import {
+  AppearanceGraphBuilder,
+  snapshotAppearanceTexture
+} from "../../.test-dist/material/AppearanceGraph.js";
 import { compileAppearanceGraph } from "../../.test-dist/material/AppearanceGraphCompiler.js";
 import { lowerNativeMaterial } from "../../.test-dist/shaders/native_material.js";
 import { checkLogicalImageSampling } from "./image-texture-sampling-gpu.mjs";
@@ -24,16 +27,23 @@ async function openSource(preparation, path) {
 }
 
 export async function runImageTextureResidencyGpu(device) {
-  document.body.prepend(Object.assign(document.createElement("p"), {
-    textContent: "Powered by spark.js - local evaluation; https://ludicon.com/sparkjs/eula.html"
-  }));
+  document.body.prepend(
+    Object.assign(document.createElement("p"), {
+      textContent: "Powered by spark.js - local evaluation; https://ludicon.com/sparkjs/eula.html"
+    })
+  );
   const identity = await (await fetch(local + "sources.json")).json();
   const shaders = {};
   for (const [variant, name] of Object.entries({
-    "bc7-rgb": "spark_bc7_rgb.wgsl", "bc7-rgba": "spark_bc7_rgba.wgsl",
-    "bc5-rg": "spark_bc5_rg.wgsl", "bc4-r": "spark_bc4_r.wgsl", utils: "utils.wgsl"
+    "bc7-rgb": "spark_bc7_rgb.wgsl",
+    "bc7-rgba": "spark_bc7_rgba.wgsl",
+    "bc5-rg": "spark_bc5_rg.wgsl",
+    "bc4-r": "spark_bc4_r.wgsl",
+    utils: "utils.wgsl"
   })) {
-    const bytes = new Uint8Array(await (await fetch(local + "sources/spark/src/shaders/" + name)).arrayBuffer());
+    const bytes = new Uint8Array(
+      await (await fetch(local + "sources/spark/src/shaders/" + name)).arrayBuffer()
+    );
     assert.equal(await imageTextureHash(bytes), identity.sources.spark.files["src/shaders/" + name]);
     shaders[variant] = new TextDecoder().decode(bytes);
   }
@@ -58,15 +68,28 @@ export async function runImageTextureResidencyGpu(device) {
     const logicalSampling = await checkLogicalImageSampling(device);
     await residency.prepare();
     let webImports = 0;
-    for (const [semantic, exactAlpha] of [["color-rgba", true], ["normal-xy", true], ["data-rgb", false]]) {
+    for (const [semantic, exactAlpha] of [
+      ["color-rgba", true],
+      ["normal-xy", true],
+      ["data-rgb", false]
+    ]) {
       const rgba = new Uint8Array(7 * 5 * 4);
       for (let at = 0; at < rgba.length; at += 4) {
         rgba.set(semantic === "normal-xy" ? [128, 128, 255, at & 255] : [at & 255, 67, 193, at & 255], at);
       }
-      const { source } = await ImageTextureSource.importWeb({
-        input: rgba.buffer, width: 7, height: 5, semantic, exactAlpha,
-        addressU: "repeat", addressV: "repeat"
-      }, undefined, preparation);
+      const { source } = await ImageTextureSource.importWeb(
+        {
+          input: rgba.buffer,
+          width: 7,
+          height: 5,
+          semantic,
+          exactAlpha,
+          addressU: "repeat",
+          addressV: "repeat"
+        },
+        undefined,
+        preparation
+      );
       assert.equal(preparation.evidence().credit.used.total, 0);
       assert.ok(preparation.evidence().localImageReplayBytes > 0);
       const material = new StandardMaterial();
@@ -74,13 +97,14 @@ export async function runImageTextureResidencyGpu(device) {
       else if (semantic === "data-rgb") material.texture_orm = Texture.fromImageSource(source);
       else material.texture_albedo = Texture.fromImageSource(source);
       const publication = GPUCommandContext.create(graphics, "Renderer/GpuRenderWorld/residency-transaction");
-      residency.stage([material], publication);
-      await residency.uploadImages([material], publication, batch);
+      const stage = residency.stage([material], publication);
+      await residency.uploadImages(stage.materials, publication, batch);
       publication.finish();
       await publication.gpuDone;
       const release = GPUCommandContext.create(graphics, "Renderer/GpuRenderWorld/residency-transaction");
-      residency.release([material], release);
-      release.finish(); await release.gpuDone;
+      residency.release(stage.materials, release);
+      release.finish();
+      await release.gpuDone;
       source.close();
       assert.equal(preparation.evidence().localImageReplayBytes, 0);
       assert.equal(preparation.evidence().credit.used.total, 0);
@@ -96,26 +120,41 @@ export async function runImageTextureResidencyGpu(device) {
       assert.equal(blob.type, mime);
       encodedInputs.push({ mime, input: await blob.arrayBuffer() });
     }
-    for (const file of ["uastc-zstd.ktx2", "rgba-64x64-mipmap-etc1s.ktx2", "luminance-alpha-32x32-uastc.ktx2"]) {
+    for (const file of [
+      "uastc-zstd.ktx2",
+      "rgba-64x64-mipmap-etc1s.ktx2",
+      "luminance-alpha-32x32-uastc.ktx2"
+    ]) {
       const response = await fetch("/engine/tests/fixtures/texture-codec/" + file);
       assert.ok(response.ok);
       encodedInputs.push({ mime: "image/ktx2", input: await response.arrayBuffer() });
     }
     for (const input of encodedInputs) {
-      const { source } = await ImageTextureSource.importWeb({
-        ...input, width: 0, height: 0, semantic: "color-rgba", exactAlpha: true,
-        addressU: "repeat", addressV: "mirror-repeat"
-      }, undefined, preparation);
+      const { source } = await ImageTextureSource.importWeb(
+        {
+          ...input,
+          width: 0,
+          height: 0,
+          semantic: "color-rgba",
+          exactAlpha: true,
+          addressU: "repeat",
+          addressV: "mirror-repeat"
+        },
+        undefined,
+        preparation
+      );
       const material = new StandardMaterial();
       material.texture_albedo = Texture.fromImageSource(source);
       material.texture_albedo.wrapT = 2;
       const publication = GPUCommandContext.create(graphics, "Renderer/GpuRenderWorld/residency-transaction");
-      residency.stage([material], publication);
-      await residency.uploadImages([material], publication, batch);
-      publication.finish(); await publication.gpuDone;
+      const stage = residency.stage([material], publication);
+      await residency.uploadImages(stage.materials, publication, batch);
+      publication.finish();
+      await publication.gpuDone;
       const release = GPUCommandContext.create(graphics, "Renderer/GpuRenderWorld/residency-transaction");
-      residency.release([material], release);
-      release.finish(); await release.gpuDone;
+      residency.release(stage.materials, release);
+      release.finish();
+      await release.gpuDone;
       source.close();
       assert.equal(preparation.evidence().localImageReplayBytes, 0);
       assert.equal(preparation.evidence().credit.used.total, 0);
@@ -130,7 +169,7 @@ export async function runImageTextureResidencyGpu(device) {
       material.texture_albedo = texture;
       const publication = GPUCommandContext.create(graphics, "Renderer/GpuRenderWorld/residency-transaction");
       const stage = residency.stage([material], publication);
-      await residency.uploadImages([material], publication, batch);
+      await residency.uploadImages(stage.materials, publication, batch);
       publication.finish();
       await publication.gpuDone;
       const builder = new AppearanceGraphBuilder();
@@ -139,13 +178,19 @@ export async function runImageTextureResidencyGpu(device) {
       builder.output("value", sampled);
       const graph = compileAppearanceGraph(builder.build());
       const bindings = createNativeMaterialBindings({
-        graph, program: lowerNativeMaterial(graph),
-        bindingSet: stage.bindings.bindingSets.find((set) => set.id === stage.materialBindingSetIds.get(material)),
+        graph,
+        program: lowerNativeMaterial(graph),
+        bindingSet: stage.bindings.bindingSets.find(
+          (set) => set.id === stage.materialBindingSetIds.get(material)
+        ),
         textureRoutingRefs: stage.materialTextureRoutingRefs.get(material),
-        textureMipRanges: stage.textureMipRanges, texturePublications: stage.surfacePublications,
-        obtainSampler: (descriptor) => device.createSampler(descriptor), group: 1
+        textureMipRanges: stage.textureMipRanges,
+        texturePublications: stage.surfacePublications,
+        obtainSampler: (descriptor) => device.createSampler(descriptor),
+        group: 1
       });
-      const module = device.createShaderModule({ code: `
+      const module = device.createShaderModule({
+        code: `
 @group(0) @binding(0) var<storage, read> constants: array<f32>;
 @group(0) @binding(1) var<storage, read_write> output: array<vec4f>;
 fn native_material_constant(base: u32, slot: u32) -> f32 { return constants[base + slot]; }
@@ -154,29 +199,50 @@ ${bindings.program.source}
 fn main(@builtin(global_invocation_id) id: vec3u) {
   let uv = vec2f(f32(id.x) * 0.1875 - 0.125, 0.37);
   output[id.x] = native_material_sample_0(0u, uv, vec2f(0.23, 0.07), vec2f(0.01, 0.012));
-}` });
+}`
+      });
       const info = await module.getCompilationInfo();
-      assert.deepEqual(info.messages.filter((message) => message.type === "error"), []);
-      const first = device.createBindGroupLayout({ entries: [
-        { binding: 0, visibility: GPUShaderStage.COMPUTE, buffer: { type: "read-only-storage" } },
-        { binding: 1, visibility: GPUShaderStage.COMPUTE, buffer: { type: "storage" } }
-      ] });
+      assert.deepEqual(
+        info.messages.filter((message) => message.type === "error"),
+        []
+      );
+      const first = device.createBindGroupLayout({
+        entries: [
+          { binding: 0, visibility: GPUShaderStage.COMPUTE, buffer: { type: "read-only-storage" } },
+          { binding: 1, visibility: GPUShaderStage.COMPUTE, buffer: { type: "storage" } }
+        ]
+      });
       const second = device.createBindGroupLayout({ entries: bindings.layoutEntries });
       const pipeline = await device.createComputePipelineAsync({
         layout: device.createPipelineLayout({ bindGroupLayouts: [first, second] }),
         compute: { module, entryPoint: "main" }
       });
-      const constants = device.createBuffer({ size: bindings.program.constants.length * 4,
-        usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST });
+      const constants = device.createBuffer({
+        size: bindings.program.constants.length * 4,
+        usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST
+      });
       device.queue.writeBuffer(constants, 0, new Float32Array(bindings.program.constants));
-      const output = device.createBuffer({ size: 8 * 16, usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_SRC });
-      const readback = device.createBuffer({ size: 8 * 16, usage: GPUBufferUsage.COPY_DST | GPUBufferUsage.MAP_READ });
+      const output = device.createBuffer({
+        size: 8 * 16,
+        usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_SRC
+      });
+      const readback = device.createBuffer({
+        size: 8 * 16,
+        usage: GPUBufferUsage.COPY_DST | GPUBufferUsage.MAP_READ
+      });
       const command = GPUCommandContext.create(graphics, "Renderer/GpuRenderWorld/residency-transaction");
       const pass = command.gpu_encoder.beginComputePass();
       pass.setPipeline(pipeline);
-      pass.setBindGroup(0, device.createBindGroup({ layout: first, entries: [
-        { binding: 0, resource: { buffer: constants } }, { binding: 1, resource: { buffer: output } }
-      ] }));
+      pass.setBindGroup(
+        0,
+        device.createBindGroup({
+          layout: first,
+          entries: [
+            { binding: 0, resource: { buffer: constants } },
+            { binding: 1, resource: { buffer: output } }
+          ]
+        })
+      );
       pass.setBindGroup(1, device.createBindGroup({ layout: second, entries: bindings.entries }));
       pass.dispatchWorkgroups(8);
       pass.end();
@@ -195,11 +261,14 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
       }
       samples += 8;
       readback.unmap();
-      readback.destroy(); output.destroy(); constants.destroy();
-      const retained = residency.retainQuery([material]);
+      readback.destroy();
+      output.destroy();
+      constants.destroy();
+      const retained = residency.retainQuery(stage.surfacePublications);
       const release = GPUCommandContext.create(graphics, "Renderer/GpuRenderWorld/residency-transaction");
-      residency.release([material], release);
-      release.finish(); await release.gpuDone;
+      residency.release(stage.materials, release);
+      release.finish();
+      await release.gpuDone;
       assert.equal(retained.valid, true);
       retained.release();
       await device.queue.onSubmittedWorkDone();
@@ -210,20 +279,35 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
     // remain unavailable until that callback exits, even if no submit occurred.
     const cancelledOwner = new VirtualTextureResidency(graphics, await graphics.prepareImageTranscoder());
     await cancelledOwner.ready;
-    const cancelledPublication = GPUCommandContext.create(graphics, "Renderer/GpuRenderWorld/residency-transaction");
+    const cancelledPublication = GPUCommandContext.create(
+      graphics,
+      "Renderer/GpuRenderWorld/residency-transaction"
+    );
     cancelledOwner.stage(virtualSource, cancelledPublication);
     let enter;
     let resume;
-    const entered = new Promise((resolve) => { enter = resolve; });
-    const resumed = new Promise((resolve) => { resume = resolve; });
-    const cancelledBootstrap = cancelledOwner.bootstrap(virtualSource, cancelledPublication, async (record) => {
-      enter();
-      await resumed;
-      await batch(record);
+    const entered = new Promise((resolve) => {
+      enter = resolve;
     });
+    const resumed = new Promise((resolve) => {
+      resume = resolve;
+    });
+    const cancelledBootstrap = cancelledOwner.bootstrap(
+      virtualSource,
+      cancelledPublication,
+      async (record) => {
+        enter();
+        await resumed;
+        await batch(record);
+      }
+    );
     const cancelled = cancelledBootstrap.then(
-      () => { throw new Error("Cancelled bootstrap unexpectedly published"); },
-      (error) => { assert.ok(/cancelled/.test(String(error))); }
+      () => {
+        throw new Error("Cancelled bootstrap unexpectedly published");
+      },
+      (error) => {
+        assert.ok(/cancelled/.test(String(error)));
+      }
     );
     await entered;
     cancelledPublication.abort(new Error("deliberate publication cancellation"));
@@ -232,10 +316,14 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
     await cancelled;
     await cancelledOwner.release(virtualSource, Promise.resolve());
     assert.equal(cancelledOwner.sourceCount, 0);
-    const retryPublication = GPUCommandContext.create(graphics, "Renderer/GpuRenderWorld/residency-transaction");
+    const retryPublication = GPUCommandContext.create(
+      graphics,
+      "Renderer/GpuRenderWorld/residency-transaction"
+    );
     cancelledOwner.stage(virtualSource, retryPublication);
     await cancelledOwner.bootstrap(virtualSource, retryPublication, batch);
-    retryPublication.finish(); await retryPublication.gpuDone;
+    retryPublication.finish();
+    await retryPublication.gpuDone;
     assert.equal(cancelledOwner.evidence().pinned, 2);
     await cancelledOwner.release(virtualSource, retryPublication.gpuDone);
     cancelledOwner.destroy();
@@ -243,8 +331,9 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
     material.texture_orm = Texture.fromImageSource(virtualSource);
     const publication = GPUCommandContext.create(graphics, "Renderer/GpuRenderWorld/residency-transaction");
     const stage = residency.stage([material], publication);
-    await residency.uploadImages([material], publication, batch);
-    publication.finish(); await publication.gpuDone;
+    await residency.uploadImages(stage.materials, publication, batch);
+    publication.finish();
+    await publication.gpuDone;
     const route = stage.surfacePublications.get(material.texture_orm).virtual;
     assert.equal(route.tailFirst, 3);
     assert.equal(residency.virtualTextures.evidence().pinned, 2);
@@ -253,8 +342,16 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
     assert.equal(prepared.credit.used.ready, prepared.decodedImageCacheBytes);
     assert.equal(prepared.credit.used.encoded, 0);
     const fineDemand = await checkVirtualImageDemand(graphics, residency.virtualTextures, route);
-    return { logicalSampling, fineDemand, webImports, nativeSamples: samples, protectedTailLevels: 12, formats: ["bc7", "bc5", "r8"],
-      residency: residency.evidence(), scope: "actual production owners, local evaluation kernels" };
+    return {
+      logicalSampling,
+      fineDemand,
+      webImports,
+      nativeSamples: samples,
+      protectedTailLevels: 12,
+      formats: ["bc7", "bc5", "r8"],
+      residency: residency.evidence(),
+      scope: "actual production owners, local evaluation kernels"
+    };
   } finally {
     residency.destroy();
     for (const source of sources) source.close();

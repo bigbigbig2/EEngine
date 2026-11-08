@@ -60,16 +60,29 @@ struct DomainWriter {
     }
     void Words(const std::vector<std::uint32_t>& values) {
         Word(CheckedCount(values.size()));
-        for (auto value : values) Word(value);
+        std::array<std::uint8_t, 65536> bytes;
+        for (std::size_t begin = 0u; begin < values.size();) {
+            const auto count = std::min(values.size() - begin, bytes.size() / 4u);
+            for (std::size_t i = 0u; i < count; ++i) EncodeRecordV4(bytes.data() + i * 4u, values[begin + i]);
+            Bytes(bytes.data(), count * 4u);
+            begin += count;
+        }
     }
 };
 
 struct DomainReader {
     std::ifstream input;
     std::uint64_t remaining;
-    DomainReader(const std::string& path, std::uint64_t capacityBytes)
-        : input(path, std::ios::binary), remaining(std::filesystem::file_size(path)) {
-        if (remaining > capacityBytes) throw std::runtime_error("Cooked domain exceeds capacity");
+    DomainReader(const std::string& path, std::uint64_t capacityBytes, std::uint64_t offset, std::uint64_t length)
+        : input(path, std::ios::binary), remaining(length) {
+        const auto size = std::filesystem::file_size(path);
+        if (offset > size) throw std::runtime_error("Cooked domain offset exceeds source");
+        if (length == UINT64_MAX) remaining = size - offset;
+        if (remaining > size - offset || remaining > capacityBytes ||
+            offset > std::uint64_t(std::numeric_limits<std::streamoff>::max()))
+            throw std::runtime_error("Cooked domain extent exceeds capacity/source");
+        input.seekg(std::streamoff(offset));
+        if (!input) throw std::runtime_error("Cannot seek cooked domain extent");
     }
     void Bytes(void* bytes, std::size_t count) {
         if (count > remaining) throw std::runtime_error("Truncated cooked domain");
@@ -100,7 +113,7 @@ void WriteCookedGeometryDomain(const std::string& path, const CookedAssetV4& ass
     ValidateCapacity(capacityBytes);
     const auto expectedBytes = SerializedBytes(asset, capacityBytes);
     DomainWriter file(path, capacityBytes);
-    file.Bytes("OELOD001", 8u);
+    file.Bytes("OELOD002", 8u);
     file.Bytes(asset.assetId.data(), 32u); file.Bytes(asset.recipeHash.data(), 32u);
     for (float value : asset.boundsSphere) file.Real(value);
     for (float value : asset.boundsMin) file.Real(value);
@@ -126,11 +139,11 @@ void WriteCookedGeometryDomain(const std::string& path, const CookedAssetV4& ass
     if (!file.output) throw std::runtime_error("Cannot finish cooked domain");
 }
 
-CookedAssetV4 ReadCookedGeometryDomain(const std::string& path, std::uint64_t capacityBytes) {
+CookedAssetV4 ReadCookedGeometryDomain(const std::string& path, std::uint64_t capacityBytes, std::uint64_t offset, std::uint64_t length) {
     ValidateCapacity(capacityBytes);
-    DomainReader file(path, capacityBytes);
+    DomainReader file(path, capacityBytes, offset, length);
     char magic[8]; file.Bytes(magic, 8u);
-    if (std::memcmp(magic, "OELOD001", 8u)) throw std::runtime_error("Invalid cooked domain version");
+    if (std::memcmp(magic, "OELOD002", 8u)) throw std::runtime_error("Invalid cooked domain version");
     CookedAssetV4 asset;
     file.Bytes(asset.assetId.data(), 32u); file.Bytes(asset.recipeHash.data(), 32u);
     for (float& value : asset.boundsSphere) value = file.Real();

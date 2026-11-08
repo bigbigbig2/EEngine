@@ -1,12 +1,9 @@
-import { OEGPACK_V4_PAGE_BYTES } from "../GeometryAbiV4.js";
-import { openOegPackV5, type OegPackDecodedPageV5, type OegPackV5 } from "../OegPackV5.js";
+import type { GeometryPageReadPurpose } from "./GeometryProductV1.js";
+import { descriptorFromOegPack } from "./OegPackDescriptor.js";
+export { descriptorFromOegPack } from "./OegPackDescriptor.js";
+import { cookedAssetPreparation } from "../codec/CookedAssetPreparation.js";
+import { openOegPackV6, type OegPackDecodedPageV5, type OegPackV6 } from "../OegPackV6.js";
 import {
-  assertGeometryProductDescriptorV1,
-  encodeAssetRecordsV4,
-  encodeGeometryProductPageRecordsV1,
-  encodeGroupDirectoryV4,
-  encodeVertexFormatsV4,
-  GEOMETRY_PRODUCT_RUNTIME_PROFILE,
   markPageIntegrityPreverifiedV1,
   type GeometryProductDescriptorV1,
   type GeometryProductProviderV1,
@@ -18,7 +15,8 @@ export interface OegPackPreparedReader {
   readPages(
     pageIds: ArrayLike<number>,
     signal?: AbortSignal,
-    priority?: 0 | 1 | 2
+    priority?: 0 | 1 | 2,
+    purpose?: GeometryPageReadPurpose
   ): Promise<readonly GeometryPageProductV1[]>;
   release(): void;
 }
@@ -29,11 +27,11 @@ export interface OegPackPreparation {
 }
 
 export class OegPackProductProvider implements GeometryProductProviderV1 {
-  readonly #packPromise: Promise<OegPackV5>;
+  readonly #packPromise: Promise<OegPackV6>;
   #released = false;
 
   constructor(
-    pack: OegPackV5 | Promise<OegPackV5>,
+    pack: OegPackV6 | Promise<OegPackV6>,
     readonly preparation?: OegPackPreparation
   ) {
     this.#packPromise = Promise.resolve(pack);
@@ -46,7 +44,9 @@ export class OegPackProductProvider implements GeometryProductProviderV1 {
     throwIfAborted(signal);
     if (this.#released) return;
     const descriptor = descriptorFromOegPack(pack);
-    assertGeometryProductDescriptorV1(descriptor);
+    await cookedAssetPreparation().prepareGeometryDescriptor(descriptor, signal);
+    throwIfAborted(signal);
+    if (this.#released) return;
     yield new OegPackProductRevisionSource(pack, descriptor, this.preparation?.open());
   }
 
@@ -56,46 +56,10 @@ export class OegPackProductProvider implements GeometryProductProviderV1 {
   }
 }
 
-export function descriptorFromOegPack(pack: OegPackV5): GeometryProductDescriptorV1 {
-  const productId = fromHex(pack.header.productId);
-  const pageRecords = encodeGeometryProductPageRecordsV1(
-    pack.pages.map((page) => ({
-      decodedHash128: fromHexBytes(page.decodedContentHash128, 16),
-      firstGroup: page.firstGroup,
-      groupCount: page.groupCount,
-      decodedBytes: page.decodedBytes,
-      flags: page.flags
-    }))
-  );
-  const descriptor: GeometryProductDescriptorV1 = Object.freeze({
-    schemaVersion: 4,
-    productId,
-    revision: 0,
-    producerKind: "offline-native",
-    producerId: "eengine-oegpack-v5",
-    producerVersion: "5.0-soa-query4",
-    sourceIdentityKind: "content-sha256",
-    sourceIdentityHash: productId.slice(),
-    recipeHash: fromHex(pack.header.recipeHash),
-    runtimeProfile: GEOMETRY_PRODUCT_RUNTIME_PROFILE,
-    decodedPageBytes: OEGPACK_V4_PAGE_BYTES,
-    assetRecords: encodeAssetRecordsV4(pack.assets),
-    rootNodeIds: pack.rootNodeIndices.slice(),
-    hierarchyNodes: pack.hierarchyBytes,
-    groupDirectory: encodeGroupDirectoryV4(pack.groups),
-    pageRecords,
-    bootstrapPageIds: pack.bootstrapPageIds.slice(),
-    vertexFormats: encodeVertexFormatsV4(pack.vertexFormats),
-    activationPageIds: Uint32Array.from([...new Set(pack.bootstrapPageIds)].sort((a, b) => a - b)),
-    queryIndex: pack.queryIndex
-  });
-  return descriptor;
-}
-
 export class OegPackProductRevisionSource implements GeometryProductRevisionSourceV1 {
   #released = false;
   constructor(
-    readonly pack: OegPackV5,
+    readonly pack: OegPackV6,
     readonly descriptor: GeometryProductDescriptorV1,
     readonly prepared?: OegPackPreparedReader
   ) {}
@@ -119,25 +83,31 @@ export class OegPackProductRevisionSource implements GeometryProductRevisionSour
             ? undefined
             : fromHexBytes(page.decodedPageHash128.slice(0, 32), 16),
         bytes,
-        queryBytes: page.queryBytes.slice(0)
+        queryBytes: page.queryBytes?.slice(0)
       })
     );
   }
-  async readPage(pageId: number, signal?: AbortSignal): Promise<GeometryPageProductV1> {
+  async readPage(
+    pageId: number,
+    signal?: AbortSignal,
+    priority: 0 | 1 | 2 = 0,
+    purpose: GeometryPageReadPurpose = "query"
+  ): Promise<GeometryPageProductV1> {
     throwIfAborted(signal);
     if (this.#released) throw new Error("OEGPACK Product revision has been released");
     const recordOffset = pageId * 32;
     if (!Number.isInteger(pageId) || pageId < 0 || recordOffset + 32 > this.descriptor.pageRecords.byteLength)
       throw new RangeError("Geometry Product pageId is out of range");
-    if (this.prepared) return (await this.prepared.readPages([pageId], signal))[0]!;
-    const page = await this.pack.readPage(pageId, signal);
+    if (this.prepared) return (await this.prepared.readPages([pageId], signal, priority, purpose))[0]!;
+    const page = await this.pack.readPage(pageId, signal, purpose);
     throwIfAborted(signal);
     return this.#toPageProduct(pageId, page);
   }
   async readPages(
     pageIds: ArrayLike<number>,
     signal?: AbortSignal,
-    priority: 0 | 1 | 2 = 0
+    priority: 0 | 1 | 2 = 0,
+    purpose: GeometryPageReadPurpose = "query"
   ): Promise<readonly GeometryPageProductV1[]> {
     throwIfAborted(signal);
     if (this.#released) throw new Error("OEGPACK Product revision has been released");
@@ -151,15 +121,15 @@ export class OegPackProductRevisionSource implements GeometryProductRevisionSour
       )
         throw new RangeError("Geometry Product pageId is out of range");
     }
-    if (this.prepared) return this.prepared.readPages(pageIds, signal, priority);
+    if (this.prepared) return this.prepared.readPages(pageIds, signal, priority, purpose);
     if (this.pack.readPages) {
-      const decodedPages = await this.pack.readPages(pageIds, signal);
+      const decodedPages = await this.pack.readPages(pageIds, signal, purpose);
       throwIfAborted(signal);
       return Object.freeze(decodedPages.map((page, index) => this.#toPageProduct(pageIds[index]!, page)));
     }
     const results: GeometryPageProductV1[] = [];
     for (let i = 0; i < pageIds.length; i++) {
-      results.push(await this.readPage(pageIds[i]!, signal));
+      results.push(await this.readPage(pageIds[i]!, signal, priority, purpose));
     }
     return Object.freeze(results);
   }
@@ -169,6 +139,12 @@ export class OegPackProductRevisionSource implements GeometryProductRevisionSour
   }
 }
 
+function throwIfAborted(signal?: AbortSignal): void {
+  if (signal?.aborted)
+    throw signal.reason instanceof Error
+      ? signal.reason
+      : new DOMException("The operation was aborted", "AbortError");
+}
 function fromHex(value: string): Uint8Array {
   return fromHexBytes(value, 32);
 }
@@ -178,10 +154,4 @@ function fromHexBytes(value: string, byteLength: number): Uint8Array {
   return Uint8Array.from({ length: byteLength }, (_, index) =>
     Number.parseInt(value.slice(index * 2, index * 2 + 2), 16)
   );
-}
-function throwIfAborted(signal?: AbortSignal): void {
-  if (signal?.aborted)
-    throw signal.reason instanceof Error
-      ? signal.reason
-      : new DOMException("The operation was aborted", "AbortError");
 }

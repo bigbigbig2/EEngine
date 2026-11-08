@@ -1,5 +1,5 @@
+import type { GeometryPageReadPurpose } from "./GeometryProductV1.js";
 import {
-  assertGeometryProductDescriptorV1,
   cloneGeometryProductDescriptorV1,
   decodeGeometryProductPageRecordV1,
   type GeometryProductProviderV1,
@@ -9,12 +9,15 @@ import {
 } from "./GeometryProductV1.js";
 import type { WebGeometryPageSpillStoreV1 } from "./WebGeometryPageSpillStoreV1.js";
 import { releasePreparedPage } from "./GeometryProductResidentAttributes.js";
+import { cookedAssetPreparation } from "../codec/CookedAssetPreparation.js";
+import { geometryAnalysisResidentBytes } from "./GeometryProductAnalysis.js";
 
 interface StoredRevision {
   readonly descriptor: GeometryProductDescriptorV1;
   readonly sceneAssetIndices?: readonly number[];
   readonly readyPages: Set<number>;
   readonly source?: GeometryProductRevisionSourceV1;
+  sourceReleased?: boolean;
   failure?: unknown;
 }
 
@@ -30,19 +33,40 @@ export class ReusableGeometryProducts {
   #activeReads = 0;
   #queuedReads = 0;
   #metadataBytes = 0;
-  readonly settled: Promise<void>;
+  readonly #settled: Promise<void>;
+  #start: (() => void) | undefined;
+  #resolve!: () => void;
+  #reject!: (error: unknown) => void;
+  get settled(): Promise<void> {
+    this.start();
+    return this.#settled;
+  }
 
   constructor(
     provider: GeometryProductProviderV1,
     readonly store: WebGeometryPageSpillStoreV1,
     readonly onSettled: () => Promise<void> = async () => {},
     readonly onRelease: () => void | Promise<void> = () => {},
-    readonly ownsStore = true
+    readonly ownsStore = true,
+    deferred = false
   ) {
-    this.settled = this.pump(provider);
+    this.#settled = new Promise<void>((resolve, reject) => {
+      this.#resolve = resolve;
+      this.#reject = reject;
+    });
+    this.#start = () => {
+      void this.pump(provider).then(this.#resolve, this.#reject);
+    };
     // Settlement is also observable through revisions; an unobserved background
     // refinement failure must not become an unhandled rejection.
-    void this.settled.catch(() => {});
+    void this.#settled.catch(() => {});
+    if (!deferred) this.start();
+  }
+
+  private start(): void {
+    const start = this.#start;
+    this.#start = undefined;
+    start?.();
   }
 
   retain(): () => void {
@@ -58,6 +82,7 @@ export class ReusableGeometryProducts {
   }
 
   acquire(): GeometryProductProviderV1 & { release(): void } {
+    this.start();
     const release = this.retain(),
       controller = new AbortController();
     let closed = false;
@@ -81,9 +106,15 @@ export class ReusableGeometryProducts {
           let sourceReleased = false;
           const sourceCancel = new AbortController();
           const source: GeometryProductRevisionSourceV1 = {
-            descriptor: cloneGeometryProductDescriptorV1(stored.descriptor),
+            descriptor: stored.descriptor,
+            replayable: stored.source?.replayable,
             sceneAssetIndices: stored.sceneAssetIndices,
-            async readPage(pageId: number, readSignal?: AbortSignal): Promise<GeometryPageProductV1> {
+            async readPage(
+              pageId: number,
+              readSignal?: AbortSignal,
+              priority: 0 | 1 | 2 = 0,
+              purpose: GeometryPageReadPurpose = "query"
+            ): Promise<GeometryPageProductV1> {
               readSignal = AbortSignal.any([
                 ...(readSignal ? [readSignal] : []),
                 controller.signal,
@@ -113,28 +144,41 @@ export class ReusableGeometryProducts {
               owner.#activeReads++;
               try {
                 if (stored.source) {
-                  const page = await stored.source.readPage(pageId, readSignal);
-                  check(readSignal);
-                  if (
-                    page.pageId !== pageId ||
-                    page.revision !== stored.descriptor.revision ||
-                    !sameBytes(page.productId, stored.descriptor.productId) ||
-                    !sameBytes(
-                      page.decodedHash128,
-                      decodeGeometryProductPageRecordV1(stored.descriptor, pageId).decodedHash128
+                  const page = await stored.source.readPage(pageId, readSignal, priority, purpose);
+                  try {
+                    check(readSignal);
+                    if (
+                      page.pageId !== pageId ||
+                      page.revision !== stored.descriptor.revision ||
+                      !sameBytes(page.productId, stored.descriptor.productId) ||
+                      !sameBytes(
+                        page.decodedHash128,
+                        decodeGeometryProductPageRecordV1(stored.descriptor, pageId).decodedHash128
+                      )
                     )
-                  )
-                    throw new Error("Range replay page identity mismatch");
-                  return page;
+                      throw new Error("Range replay page identity mismatch");
+                    return page;
+                  } catch (error) {
+                    releasePreparedPage(page);
+                    throw error;
+                  }
                 }
-                const artifact = await owner.store.read({
+                const key = {
                   productId: stored.descriptor.productId,
                   revision: stored.descriptor.revision,
                   pageId
-                });
+                };
+                const artifact =
+                  purpose === "render" ? await owner.store.readRender(key) : await owner.store.read(key);
                 check(readSignal);
                 check(controller.signal);
                 if (sourceReleased || !artifact) throw new Error("Geometry artifact is no longer readable");
+                let queryBytes: ArrayBuffer | undefined;
+                if (purpose === "query") {
+                  if (!("queryBytes" in artifact) || !(artifact.queryBytes instanceof ArrayBuffer))
+                    throw new Error("Geometry spill omitted its exact Query artifact");
+                  queryBytes = artifact.queryBytes;
+                }
                 return Object.freeze({
                   productId: artifact.productId,
                   revision: artifact.revision,
@@ -142,8 +186,77 @@ export class ReusableGeometryProducts {
                   decodedHash128: artifact.decodedHash128,
                   decodedPageHash128: artifact.decodedPageHash128,
                   bytes: artifact.bytes,
-                  queryBytes: artifact.queryBytes
+                  queryBytes
                 });
+              } finally {
+                owner.#activeReads--;
+                owner.notify();
+                owner.cleanup();
+              }
+            },
+            async readPages(
+              pageIds: ArrayLike<number>,
+              signal?: AbortSignal,
+              priority?: 0 | 1 | 2,
+              purpose: GeometryPageReadPurpose = "query"
+            ): Promise<readonly GeometryPageProductV1[]> {
+              if (closed || sourceReleased) throw new Error("Geometry reader lease has been released");
+              if (pageIds.length < 1 || pageIds.length > 64)
+                throw new RangeError("Model page batch capacity exceeded");
+              const combined = AbortSignal.any([
+                ...(signal ? [signal] : []),
+                controller.signal,
+                sourceCancel.signal
+              ]);
+              check(combined);
+              if (!stored.source?.readPages) {
+                const pages: GeometryPageProductV1[] = [];
+                try {
+                  for (let i = 0; i < pageIds.length; i++)
+                    pages.push(await source.readPage(pageIds[i]!, combined, priority, purpose));
+                  return pages;
+                } catch (error) {
+                  for (const page of pages) releasePreparedPage(page);
+                  throw error;
+                }
+              }
+              for (let i = 0; i < pageIds.length; i++)
+                decodeGeometryProductPageRecordV1(stored.descriptor, pageIds[i]!);
+              if (owner.#queuedReads >= 128) throw new RangeError("Model page batch queue capacity exceeded");
+              owner.#queuedReads++;
+              try {
+                while (owner.#activeReads >= 4) {
+                  check(combined);
+                  await owner.wait(combined);
+                }
+              } finally {
+                owner.#queuedReads--;
+              }
+              check(combined);
+              owner.#activeReads++;
+              let pages: readonly GeometryPageProductV1[] = [];
+              try {
+                pages = await stored.source.readPages(pageIds, combined, priority, purpose);
+                check(combined);
+                if (pages.length !== pageIds.length) throw new Error("Range batch changed page count");
+                for (let i = 0; i < pages.length; i++) {
+                  const page = pages[i]!;
+                  if (
+                    page.pageId !== pageIds[i] ||
+                    page.revision !== stored.descriptor.revision ||
+                    !sameBytes(page.productId, stored.descriptor.productId) ||
+                    !sameBytes(
+                      page.decodedHash128,
+                      decodeGeometryProductPageRecordV1(stored.descriptor, page.pageId).decodedHash128
+                    )
+                  ) {
+                    throw new Error("Range batch page identity mismatch");
+                  }
+                }
+                return pages;
+              } catch (error) {
+                for (const page of pages) releasePreparedPage(page);
+                throw error;
               } finally {
                 owner.#activeReads--;
                 owner.notify();
@@ -174,6 +287,11 @@ export class ReusableGeometryProducts {
     if (this.#leases === 0) return;
     if (--this.#leases !== 0) return;
     this.#released = true;
+    if (this.#start) {
+      this.#start = undefined;
+      this.#done = true;
+      this.#resolve();
+    }
     this.releaseTask();
     this.#cancel.abort(new Error("Last geometry content lease released"));
     this.notify();
@@ -197,11 +315,9 @@ export class ReusableGeometryProducts {
         try {
           check(this.#cancel.signal);
           const descriptor = cloneGeometryProductDescriptorV1(source.descriptor);
-          assertGeometryProductDescriptorV1(descriptor);
-          const metadataBytes = Object.values(descriptor).reduce<number>(
-            (sum, value) => sum + (ArrayBuffer.isView(value) ? value.byteLength : 0),
-            0
-          );
+          await cookedAssetPreparation().prepareGeometryDescriptor(descriptor, this.#cancel.signal);
+          check(this.#cancel.signal);
+          const metadataBytes = geometryAnalysisResidentBytes(descriptor);
           if (this.#metadataBytes + metadataBytes > 32 * 1024 * 1024)
             throw new RangeError("Model Product metadata capacity exceeded");
           this.#metadataBytes += metadataBytes;
@@ -233,7 +349,9 @@ export class ReusableGeometryProducts {
               ) {
                 throw new Error("Geometry content producer returned a different page identity");
               }
-              await this.store.put({ ...page, bytes: page.bytes });
+              if (page.queryBytes === undefined)
+                throw new Error("Geometry producer omitted its exact Query artifact");
+              await this.store.put({ ...page, bytes: page.bytes, queryBytes: page.queryBytes });
               check(this.#cancel.signal);
               stored.readyPages.add(pageId);
               this.notify();
@@ -248,7 +366,10 @@ export class ReusableGeometryProducts {
           if (stored) stored.failure = error;
           throw error;
         } finally {
-          if (!source.replayable || stored?.failure) source.release();
+          if (!source.replayable || !stored || stored.failure) {
+            source.release();
+            if (stored) stored.sourceReleased = true;
+          }
         }
       }
       await this.onSettled();
@@ -265,7 +386,10 @@ export class ReusableGeometryProducts {
 
   private cleanup(): void {
     if (this.#released && this.#done && this.#activeReads === 0) {
-      for (const stored of this.#stored) stored.source?.release();
+      for (const stored of this.#stored) {
+        if (!stored.sourceReleased) stored.source?.release();
+        stored.sourceReleased = true;
+      }
       this.#stored.length = 0;
       // Store disposal errors remain observable through the explicit close promise.
       this.#disposal ??= this.ownsStore ? this.store.dispose() : Promise.resolve();
@@ -276,7 +400,7 @@ export class ReusableGeometryProducts {
   #taskRelease: Promise<void> | undefined;
   async waitForRelease(): Promise<void> {
     if (!this.#released) throw new Error("Geometry content still has live leases");
-    await this.settled.catch(() => {});
+    await this.#settled.catch(() => {});
     while (this.#activeReads > 0) await this.wait();
     this.cleanup();
     await this.#disposal;

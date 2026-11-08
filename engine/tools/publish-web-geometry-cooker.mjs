@@ -5,10 +5,6 @@ import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 
 const root = fileURLToPath(new URL("../../", import.meta.url));
-const upstreamGeometrySource = process.env.UPSTREAM_GEOMETRY_SOURCE_DIR;
-if (!upstreamGeometrySource?.trim()) {
-  throw new Error("Set UPSTREAM_GEOMETRY_SOURCE_DIR to the pinned upstream checkout; see docs/porting/geometry.md");
-}
 const web = join(root, "engine/tools/web-geometry-cooker");
 const core = join(root, "engine/tools/asset-core");
 const hash = (bytes) => createHash("sha256").update(bytes).digest("hex");
@@ -48,16 +44,25 @@ for (const [build, subdirectory, profile] of [
   ["build-wasm", "", "portable-single"],
   ["build-wasm-threads", "threads", "isolated-pthreads"]
 ]) {
-  const buildDirectory = join(root, ".local/build/web-geometry-cooker", build);
-  const configured = spawnSync("cmake", [
-    "-S", web,
-    "-B", buildDirectory,
-    "-G", "Ninja",
-    `-DCMAKE_TOOLCHAIN_FILE=${join(sdk, "upstream/emscripten/cmake/Modules/Platform/Emscripten.cmake")}`,
-    "-DCMAKE_BUILD_TYPE=Release",
-    `-DUPSTREAM_GEOMETRY_SOURCE_DIR=${upstreamGeometrySource}`,
-    `-DEENGINE_WEB_COOK_THREADS=${subdirectory === "threads" ? "ON" : "OFF"}`
-  ], { stdio: "inherit", windowsHide: true });
+  const buildDirectory = join(
+    process.env.EENGINE_WEB_COOK_BUILD_ROOT ?? join(root, ".local/build/geometry-reconstruction"),
+    build
+  );
+  const configured = spawnSync(
+    "cmake",
+    [
+      "-S",
+      web,
+      "-B",
+      buildDirectory,
+      "-G",
+      "Ninja",
+      `-DCMAKE_TOOLCHAIN_FILE=${join(sdk, "upstream/emscripten/cmake/Modules/Platform/Emscripten.cmake")}`,
+      "-DCMAKE_BUILD_TYPE=Release",
+      `-DEENGINE_WEB_COOK_THREADS=${subdirectory === "threads" ? "ON" : "OFF"}`
+    ],
+    { stdio: "inherit", windowsHide: true }
+  );
   if (configured.status !== 0) throw new Error(`${profile} configure failed`);
   const result = spawnSync("cmake", ["--build", buildDirectory, "-j4"], {
     stdio: "inherit",
@@ -84,7 +89,7 @@ for (const [build, subdirectory, profile] of [
     join(out, "source.json"),
     JSON.stringify(
       {
-        abiVersion: 8,
+        abiVersion: 11,
         geometryMajor: 5,
         profile,
         compiler: compiler.stdout.trim(),
@@ -96,5 +101,5 @@ for (const [build, subdirectory, profile] of [
       2
     ) + "\n"
   );
-  console.log(`${profile}: copied paired ABI8 JS/WASM with source/build hashes`);
+  console.log(`${profile}: copied paired ABI11 JS/WASM with source/build hashes`);
 }

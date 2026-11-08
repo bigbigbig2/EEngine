@@ -39,7 +39,6 @@ export function observeRendererControls(ui: ExampleControls, renderer: () => Ren
     jitter: (r) => r.temporal_jitter_enabled,
     bloom: (r) => r.bloom_enabled,
     hzb: (r) => r.packed_visibility_hzb_enabled,
-    cone: (r) => r.packed_visibility_cone_enabled,
     sse: (r) => r.packed_visibility_sse_threshold,
     "render-scale": (r) => r.internal_resolution_scale,
     "debug-view": (r) => r.render_debug_view,

@@ -375,7 +375,7 @@ export async function runGeometryProductScaleGpuOracle(device) {
         } else {
           assert.equal(words[4] + words[6], 0, `${name}: no hidden overflow/invalid`);
           const actual = Array.from({ length: count }, (_, index) => {
-            const at = 8 + index * 6;
+            const at = 8 + index * 10;
             return `${words[at]}/${words[at + 1]}/${words[at + 2]}`;
           });
           assert.deepEqual(

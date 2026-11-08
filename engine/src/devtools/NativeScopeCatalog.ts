@@ -688,6 +688,15 @@ export const NATIVE_SCOPE_CATALOG: readonly ScopeDescriptor[] = [
     role: "instrumentation"
   },
   { id: 244, owner: "XeGtaoTemporal", name: "XeGTAO/Temporal scalar", domain: "gpu", role: "production" },
+  ...[
+    [245, "Geometry/frozen instances"], [246, "Geometry/batch control"],
+    [247, "Geometry/first traversal"], [248, "Geometry/HZB recovery traversal"],
+    [249, "Geometry/packet arguments"], [250, "Geometry/packet bin counts"],
+    [251, "Geometry/packet prefix"], [252, "Geometry/resident index output"],
+    [253, "HZB/conditional final arguments"], [254, "Geometry/packet completion"],
+    [255, "Geometry/indexed raster"]
+  ].map(([id, name]) => ({ id: id as number, name: name as string,
+    owner: "ViewGeometryExecution", domain: "gpu" as const, role: "production" as const })),
   { id: 227, owner: "Command", name: "Complete command GPU span", domain: "gpu", role: "instrumentation" },
   ...["Initialize", "Prepare", "Find Missing", "Age", "Allocate", "Arguments",
     "Grid Clear", "Grid Count", "Grid Scan", "Grid Collect", "Grid Prefix", "Grid Merge", "Grid Scatter",

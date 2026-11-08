@@ -61,13 +61,13 @@ async function geometryFixture(root) {
   });
   // Query4 root and independently authenticated per-page correspondence.
   const query = Buffer.alloc(512);
-  [0x3449474f, 4, 128, 512].forEach((value, i) => query.writeUInt32LE(value, i * 4));
+  [0x3549474f, 4, 128, 512].forEach((value, i) => query.writeUInt32LE(value, i * 4));
   [4, 4, 2, 2, 128, 384, 416].forEach((value, i) => query.writeUInt32LE(value, 48 + i * 4));
   const queryPages = pages.map((page, pageId) => {
     const counts = page.ids.map((id) => ({ triangles: id % 2 ? 1 : 2, vertices: id % 2 ? 3 : 4 }));
     const values = counts.reduce((n, c) => n + c.triangles + c.vertices, 0);
     const bytes = Buffer.alloc(104 + values * 4);
-    [0x3450514f, 4, pageId, 2, bytes.length, 64, 104].forEach((value, i) =>
+    [0x3550514f, 4, pageId, 2, bytes.length, 64, 104].forEach((value, i) =>
       bytes.writeUInt32LE(value, i * 4)
     );
     let cursor = 0;

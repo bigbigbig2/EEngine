@@ -1,9 +1,9 @@
 import { vsmGeometryWgsl } from "../gpu/GpuVsmGeometryAbi.js";
 import { GPU_INSTANCE_RECORD_WGSL, GPU_INSTANCE_FLAGS } from "../gpu/GpuInstanceAbi.js";
 import { GPU_FRAME_INSTANCE_WGSL } from "../gpu/GpuFrameInstanceAbi.js";
-import { GPU_MESHLET_RASTER_WORK_WGSL } from "../gpu/GpuMeshletRasterWorkAbi.js";
+import { GPU_VISIBILITY_KEY_WGSL } from "../gpu/GpuVisibilityKeyAbi.js";
 import { NATIVE_RASTER_DIRECTORY_WGSL } from "../gpu/GpuNativeMaterialPublication.js";
-import { surfaceGeometryDecodeWgsl } from "./surface_geometry_reader.js";
+import { RESIDENT_SURFACE_READER_WGSL } from "./resident_surface_reader.js";
 import { VSM_PAGE_TABLE_WGSL } from "./vsm_page_table.js";
 import { SHADOW_BOUNDS_WGSL } from "../gpu/GpuShadowBoundsAbi.js";
 import { VSM_MAX_CLIP_LEVELS } from "../gpu/GpuVsmProjectionAbi.js";
@@ -76,7 +76,7 @@ fn vsm_atlas_position(light: vec3f, page: VsmPageWork) -> vec4f {
 /** Colossus-style unique-vertex preparation, with the actual native coverage
  * dependencies. Triangle dirty/backface rejection follows Timberdoodle's
  * directional mesh stage; there is no micro-polygon/large-triangle cutoff. */
-export function vsmSourcePrepareWgsl(product: boolean, attributes: VsmAttributeLayout): string {
+export function vsmSourcePrepareWgsl(attributes: VsmAttributeLayout): string {
   const store = (field: keyof VsmAttributeLayout, bit: number, expression: string) =>
     attributes[field] < 0
       ? ""
@@ -84,7 +84,7 @@ export function vsmSourcePrepareWgsl(product: boolean, attributes: VsmAttributeL
   return /* wgsl */ `requires unrestricted_pointer_parameters;
 ${GPU_INSTANCE_RECORD_WGSL}
 ${GPU_FRAME_INSTANCE_WGSL}
-${GPU_MESHLET_RASTER_WORK_WGSL}
+${GPU_VISIBILITY_KEY_WGSL}
 ${NATIVE_RASTER_DIRECTORY_WGSL}
 ${SHADOW_BOUNDS_WGSL}
 ${VSM_PAGE_TABLE_WGSL}
@@ -92,15 +92,9 @@ ${vsmGeometryWgsl(attributes.vectors)}
 ${VSM_GEOMETRY_CONSTANTS_WGSL}
 @group(0) @binding(0) var<uniform> settings: VsmChunkSettings;
 @group(0) @binding(1) var<storage, read> frame_instances: array<EEngineFrameInstanceRecord>;
-@group(0) @binding(2) var<storage, read> source: EEngineMeshletWorkQueueRead;
-@group(0) @binding(3) var<storage, read> asset_heap: array<u32>;
-@group(0) @binding(7) var<storage, read> vertex_payload: array<u32>;
-${
-  product
-    ? `@group(0) @binding(8) var<storage, read> product_heap: array<u32>;
-${Array.from({ length: 4 }, (_, i) => `@group(0) @binding(${9 + i}) var<storage, read> product_bank_${i}: array<u32>;`).join("\n")}`
-    : ""
-}
+@group(0) @binding(2) var<storage, read> source: ViewClusterQueueRead;
+@group(0) @binding(3) var<storage, read> source_heap: array<u32>;
+${Array.from({ length: 4 }, (_, i) => `@group(0) @binding(${9 + i}) var<storage, read> product_bank_${i}: array<u32>;`).join("\n")}
 struct PreparedSource { elements: array<VsmPreparedMeshlet>, }
 @group(0) @binding(13) var<storage, read_write> prepared: PreparedSource;
 @group(0) @binding(14) var<storage, read> directory: array<NativeRasterDirectoryEntry>;
@@ -123,22 +117,36 @@ fn vsm_source_hits_dirty(slot: u32) -> bool {
   }
   return false;
 }
-${surfaceGeometryDecodeWgsl(product, "asset_heap", false)}
+${RESIDENT_SURFACE_READER_WGSL}
 var<workgroup> counts: vec2u;
 var<workgroup> active_attributes: u32;
 var<workgroup> source_transform: mat4x4f;
 var<workgroup> source_normal: mat3x3f;
 var<workgroup> determinant: f32;
+var<workgroup> task_valid: u32;
 @compute @workgroup_size(128)
 fn prepare_source(@builtin(workgroup_id) group: vec3u, @builtin(local_invocation_index) lane: u32) {
   let local = group.x;
   let slot = settings.chunk.x + local;
   if lane == 0u {
+    task_valid = 0u;
+    if slot < status.source_count && slot < source.control.count {
+      let candidate = source.refs[slot];
+      task_valid = select(0u, 1u, candidate.instance_slot < arrayLength(&frame_instances) &&
+        candidate.descriptor_slot != 0u && candidate.descriptor_slot < source_heap[0]);
+      if task_valid == 0u { atomicOr(&status.failure, 1u); }
+    }
+  }
+  workgroupBarrier();
+  if workgroupUniformLoad(&task_valid) == 0u { return; }
+  let cluster_ref = source.refs[slot];
+  let frame_instance = frame_instances[cluster_ref.instance_slot];
+  let work = geometry_resolve_work(EEngineVisibilityKeyResolveResult(cluster_ref.instance_slot, cluster_ref.descriptor_slot, 0u, 1u, 0u), frame_instance);
+  if lane == 0u {
     counts = vec2u(0u);
     prepared.elements[local].counts = vec2u(0u);
     prepared.elements[local].reserved = 0u;
     if slot < status.source_count && vsm_source_hits_dirty(slot) {
-      let work = source.elements[slot];
       if work.instance_slot >= arrayLength(&frame_instances) || work.material_slot_or_range >= arrayLength(&directory) {
         atomicOr(&status.failure, 1u);
       } else {
@@ -146,7 +154,7 @@ fn prepare_source(@builtin(workgroup_id) group: vec3u, @builtin(local_invocation
         let material = directory[work.material_slot_or_range];
         if instance.generation != status.source_generation || material.valid == 0u ||
           material.raster_class * 2u >= settings.control.x ||
-          (instance.source.flags & ${GPU_INSTANCE_FLAGS.Active | GPU_INSTANCE_FLAGS.CastsShadow | GPU_INSTANCE_FLAGS.Transparent}u) != ${GPU_INSTANCE_FLAGS.Active | GPU_INSTANCE_FLAGS.CastsShadow}u {
+          (instance.source.flags & ${GPU_INSTANCE_FLAGS.Active | GPU_INSTANCE_FLAGS.CastsShadow | GPU_INSTANCE_FLAGS.Transparent | GPU_INSTANCE_FLAGS.GeometryPending}u) != ${GPU_INSTANCE_FLAGS.Active | GPU_INSTANCE_FLAGS.CastsShadow}u {
           atomicOr(&status.failure, 2u);
         } else {
           counts = surface_source_load(work);
@@ -171,7 +179,7 @@ fn prepare_source(@builtin(workgroup_id) group: vec3u, @builtin(local_invocation
     }
   }
   workgroupBarrier();
-  if counts.x == 0u { return; }
+  if workgroupUniformLoad(&counts).x == 0u { return; }
   for (var vertex = lane; vertex < counts.x; vertex += 128u) {
     let world = source_transform * vec4f(surface_source_vertex_position(vertex), 1.0);
     let light = constants.light_view * world;
@@ -238,13 +246,13 @@ fn vsm_clip_triangle(a: vec3f, b: vec3f, c: vec3f, rect: vec4f) -> VsmClipPolygo
 /** Lossless CSR triangle/page stream; no per-incidence allocation or atomics. */
 export function vsmTriangleStreamWgsl(vectors: number, pageWords: number, clipDistances: boolean): string {
   return /* wgsl */ `
-${GPU_MESHLET_RASTER_WORK_WGSL}
+${GPU_VISIBILITY_KEY_WGSL}
 ${VSM_PAGE_TABLE_WGSL}
 ${vsmGeometryWgsl(vectors, pageWords)}
 ${VSM_GEOMETRY_CONSTANTS_WGSL}
 @group(0) @binding(0) var<uniform> settings: VsmChunkSettings;
 @group(0) @binding(1) var<uniform> constants: VsmGeometryConstants;
-@group(0) @binding(2) var<storage, read> source: EEngineMeshletWorkQueueRead;
+@group(0) @binding(2) var<storage, read> source: ViewClusterQueueRead;
 @group(0) @binding(3) var<storage, read_write> prepared: array<VsmPreparedMeshlet>;
 @group(0) @binding(4) var<storage, read> allocation: VsmAllocation;
 @group(0) @binding(5) var<storage, read_write> status: VsmRasterStatus;
@@ -264,14 +272,14 @@ fn vsm_chunk_count() -> u32 {
 @compute @workgroup_size(1)
 fn begin_frame() {
   status.generation = constants.control.x;
-  status.source_generation = source.header.generation;
+  status.source_generation = source.control.generation;
   status.dirty_count = allocation.written;
-  status.source_count = min(source.header.written_count, settings.control.y);
-  status.expected_chunks = (status.source_count + settings.chunk.y - 1u) / settings.chunk.y;
-  if source.header.invalid_count != 0u || source.header.overflow_count != 0u || source.header.written_count > settings.control.y ||
-    source.header.written_count > source.header.capacity || allocation.written > settings.chunk.z ||
+  status.source_count = min(source.control.count, settings.control.y);
+  status.expected_chunks += (status.source_count + settings.chunk.y - 1u) / settings.chunk.y;
+  if source.control.status != 0u || source.control.count > settings.control.y ||
+    source.control.count > arrayLength(&source.refs) || allocation.written > settings.chunk.z ||
     allocation.overflow != 0u || allocation.generation != constants.control.x ||
-    source.header.generation == 0u { atomicOr(&status.failure, 32u); }
+    source.control.generation == 0u { atomicOr(&status.failure, 32u); }
   indirect[3] = vec4u(6u, select(allocation.written, 0u, atomicLoad(&status.failure) != 0u), 0u, 0u);
 }
 @compute @workgroup_size(1)

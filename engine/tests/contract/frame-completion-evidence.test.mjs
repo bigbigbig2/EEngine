@@ -36,6 +36,21 @@ function harness(reusableBytes = 0, exclusiveBytes = 0) {
   return { coordinator, pending };
 }
 
+test("cancelling an unsubmitted publication drains its receipt without another render tick", async () => {
+  const { coordinator } = harness();
+  const cancel = new AbortController();
+  let prepared = false;
+  const receipt = coordinator.enqueueDeferredTransaction(() => { prepared = true; }, () => true, cancel.signal);
+  assert.equal(coordinator.evidence().pendingTransactions, 1);
+  const failure = new Error("world withdrawn");
+  cancel.abort(failure);
+  await assert.rejects(receipt, (error) => error === failure);
+  assert.equal(coordinator.evidence().pendingTransactions, 0);
+  assert.equal(coordinator.evidence().submittedCount, 0);
+  assert.equal(prepared, false);
+  coordinator.destroy();
+});
+
 test("large reusable physical scratch admits overlap without duplicating frame lease charges", async () => {
   for (const bytes of [100, 225, 800].map((mib) => mib * 1024 ** 2)) {
     const { coordinator, pending } = harness(bytes);

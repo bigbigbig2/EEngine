@@ -1,6 +1,6 @@
 import type { NativeMaterialProgram } from "./native_material.js";
-import type { NativeVisibilityShader } from "./native_visibility.js";
-import { nativeCoverageEvaluationWgsl } from "./native_visibility.js";
+import type { NativeVisibilityShader } from "./native_coverage.js";
+import { nativeCoverageEvaluationWgsl } from "./native_coverage.js";
 import { vsmGeometryWgsl } from "../gpu/GpuVsmGeometryAbi.js";
 import { VSM_PROJECTION_CONSTANT_BYTES } from "../gpu/GpuVsmProjectionAbi.js";
 import { VSM_PAGE_TABLE_WGSL } from "./vsm_page_table.js";

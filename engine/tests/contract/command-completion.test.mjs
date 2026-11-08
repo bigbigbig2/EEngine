@@ -9,11 +9,14 @@ import { GPUCommandContext } from "../../.test-dist/framegraph/GPUCommandContext
 
 function fixture() {
   const fences = [];
+  const submissions = [];
   let fenceFailure;
   const device = {
     createCommandEncoder: () => ({ finish: () => ({}) }),
     queue: {
-      submit() {},
+      submit(buffers) {
+        submissions.push(buffers);
+      },
       onSubmittedWorkDone() {
         if (fenceFailure !== undefined) throw fenceFailure;
         let resolve;
@@ -34,11 +37,82 @@ function fixture() {
   return {
     create,
     fences,
+    submissions,
     failFence(cause) {
       fenceFailure = cause;
     }
   };
 }
+
+test("frame and world transaction share one ordered submission and exact retirement fence", async () => {
+  const f = fixture(),
+    frame = f.create(),
+    publication = f.create();
+  const events = [];
+  const frameDone = frame.gpuDone,
+    publicationDone = publication.gpuDone;
+  for (const [command, name] of [
+    [frame, "frame"],
+    [publication, "publication"]
+  ]) {
+    command.onBeforeFinish.addOne(() => events.push(`encode:${name}`));
+    command.observeSubmission({
+      submitted: (fence) => {
+        events.push(`commit:${name}`);
+        assert.equal(fence, f.fences[0].promise);
+      },
+      aborted() {
+        assert.fail("submitted batch cannot abort");
+      },
+      failed() {}
+    });
+  }
+  frame.finish([publication]);
+  assert.equal(f.submissions.length, 1);
+  assert.equal(f.submissions[0].length, 2);
+  assert.equal(f.fences.length, 1);
+  assert.deepEqual(events, ["encode:frame", "encode:publication", "commit:frame", "commit:publication"]);
+  assert.equal(publication.wasSubmitted, true);
+  f.fences[0].resolve();
+  await Promise.all([frameDone, publicationDone]);
+});
+
+test("a trailer encoding failure aborts every unsubmitted owner without publishing a prefix", async () => {
+  const f = fixture(),
+    frame = f.create(),
+    publication = f.create();
+  const error = new Error("candidate encoding failed"),
+    aborted = [];
+  const completions = [frame.gpuDone, publication.gpuDone];
+  for (const [command, name] of [
+    [frame, "frame"],
+    [publication, "publication"]
+  ]) {
+    command.observeSubmission({
+      submitted() {
+        assert.fail("failed encoding cannot commit");
+      },
+      aborted: (cause) => {
+        assert.equal(cause, error);
+        aborted.push(name);
+      },
+      failed() {}
+    });
+  }
+  publication.onBeforeFinish.addOne(() => {
+    throw error;
+  });
+  assert.throws(
+    () => frame.finish([publication]),
+    (cause) => cause === error
+  );
+  assert.equal(f.submissions.length, 0);
+  assert.deepEqual(aborted.sort(), ["frame", "publication"]);
+  assert.equal(frame.isAborted, true);
+  assert.equal(publication.isAborted, true);
+  const results = await Promise.allSettled(completions);
+  assert(results.every((result) => result.status === "rejected" && result.reason === error));
+});
 
 test("submission captures one exact queue-prefix fence shared by all owners", async () => {
   const f = fixture();

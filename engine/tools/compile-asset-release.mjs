@@ -1,5 +1,6 @@
 import { mkdir, readFile, writeFile, open } from "node:fs/promises";
 import { resolve, join } from "node:path";
+import { randomUUID } from "node:crypto";
 import {
   AssetCompilerStore,
   DEFAULT_ASSET_COMPILER_STORE,
@@ -10,7 +11,7 @@ import { planAssetRelease, imageBootstrapPayloads } from "./asset-package-planne
 import { assignReleaseLocality } from "./repack-asset-release.mjs";
 import { compileMaterialProduct, productBytes } from "../.test-dist/assets/MaterialProduct.js";
 import { writeInstanceProduct } from "../.test-dist/assets/InstanceProduct.js";
-import { MemoryRangeReadablePackV5, openOegPackV5 } from "../.test-dist/assets/OegPackV5.js";
+import { MemoryRangeReadablePackV6, openOegPackV6 } from "../.test-dist/assets/OegPackV6.js";
 import { offlineMaterialInputs } from "./offline-material-usage.mjs";
 import { mapOfflineWork } from "./offline-work.mjs";
 
@@ -29,7 +30,10 @@ export async function compileAssetRelease({
   shardBytes,
   trace = [],
   layout: packageLayout = "cost",
-  publicationConcurrency = 4,
+  // Bounds page registration and verification. Physical publication uses the common
+  // byte-bounded prepare/write/durability pipeline, not N random writers.
+  publicationConcurrency = 1,
+  verificationSession,
   onProgress,
   beforePublish
 }) {
@@ -37,364 +41,486 @@ export async function compileAssetRelease({
   const store = new AssetCompilerStore(cas, signal),
     blobs = [];
   if (!Number.isInteger(publicationConcurrency) || publicationConcurrency < 1 || publicationConcurrency > 13)
-    throw new Error('Invalid publication concurrency');
-  const record = async (bytes, kind, priority = 1, affinity = null, order = 0, decodedBytes = bytes.length) => {
-    const blob = await store.putBytes(bytes);
-    return { ...blob, kind, priority, affinity: affinity ?? blob.id, order, decodedBytes };
-  };
-  const put = async (...args) => {
-    const blob = await record(...args);
-    blobs.push(blob);
-    return blob.id;
-  };
-  const layout = (id, hints) =>
-    Object.assign(
-      blobs.findLast((blob) => blob.id === id),
-      hints
-    );
-  const geometry = [],
-    geometryBounds = [];
-  let pagesCompleted = 0, pageBytesCompleted = 0;
-  const pageRecords = new Map();
-  for (const job of compiled.jobs ?? [])
-    pageRecords.set(job.actionKey, Math.max(pageRecords.get(job.actionKey) ?? 0, job.pageCount ?? 0));
-  const pagesTotal = pageRecords.size ? [...pageRecords.values()].reduce((sum, n) => sum + n, 0) : null;
-  for (const [packIndex, sourcePack] of compiled.packs.entries()) {
-    const parent = sourcePack.blob ?? await store.put(join(output, sourcePack.uri));
-    const source = await store.admitPackedSource(parent, event => onProgress?.({
-      phase: 'verify-publication-pack',
-      packsCompleted: packIndex, packsTotal: compiled.packs.length, totalBytes: parent.bytes, ...event
-    }));
-    const file = await open(source.path, "r");
-    const read = async (offset, length) => {
-      if (offset > BigInt(Number.MAX_SAFE_INTEGER) || length > 64 * 1024 ** 2)
-        throw new Error("Geometry package slice exceeds bounded file read");
-      const bytes = Buffer.alloc(length);
-      let used = 0;
-      while (used < length) {
-        const next = await file.read(bytes, used, length - used, Number(offset) + used);
-        if (!next.bytesRead) throw new Error("Short geometry compiler input");
-        used += next.bytesRead;
-      }
-      return bytes;
+    throw new Error("Invalid publication concurrency");
+  await mkdir(output, { recursive: true });
+  // Build-owned spool, not a CAS receipt. Independent Blob identities survive;
+  // the consuming shard writer hashes every slice before publishing its root.
+  const metadataPath = join(output, `.publication-metadata-${randomUUID()}.bin`);
+  const metadataFile = await open(metadataPath, "wx+");
+  const metadataSlices = new Map();
+  let metadataOffset = 0;
+  try {
+    const record = async (
+      bytes,
+      kind,
+      priority = 1,
+      affinity = null,
+      order = 0,
+      decodedBytes = bytes.length
+    ) => {
+      const id = contentHash(bytes);
+      let blob = metadataSlices.get(id);
+      if (!blob) {
+        const offset = metadataOffset;
+        metadataOffset += bytes.byteLength;
+        if (!Number.isSafeInteger(metadataOffset))
+          throw new RangeError("Publication spool exceeds exact offsets");
+        let written = 0;
+        while (written < bytes.byteLength) {
+          signal?.throwIfAborted();
+          const result = await metadataFile.write(
+            bytes,
+            written,
+            bytes.byteLength - written,
+            offset + written
+          );
+          if (!result.bytesWritten) throw new Error("Publication spool write made no progress");
+          written += result.bytesWritten;
+        }
+        blob = { id, bytes: bytes.byteLength, offset: BigInt(offset) };
+        metadataSlices.set(id, blob);
+      } else if (blob.bytes !== bytes.byteLength)
+        throw new Error("Publication Blob identity has conflicting extents");
+      return {
+        id: blob.id,
+        bytes: blob.bytes,
+        kind,
+        priority,
+        affinity: affinity ?? blob.id,
+        order,
+        decodedBytes
+      };
     };
-    try {
-      const header = await read(0n, 256),
-        prefixBytes = Number(header.readBigUInt64LE(128));
-      const prefix = await read(0n, prefixBytes);
-      const pack = await openOegPackV5(new MemoryRangeReadablePackV5(prefix));
-      geometryBounds.push(pack.assets.map((asset) => ({ min: asset.boundsMin, max: asset.boundsMax })));
-      const metadata = await put(prefix, "geometry-metadata", 0);
-      const dependencyGroup = `geometry/${pack.header.productId}`;
-      layout(metadata, { dependencyGroup, firstUseClass: 1 });
-      const pages = [];
-      const bootstrap = [];
-      const pageResults = await mapOfflineWork(pack.pages, publicationConcurrency, async (page, pageId, workSignal) => {
-        workSignal.throwIfAborted();
-        const affinity = `${pack.header.productId}/${pageId}`;
-        const priority = pack.bootstrapPageIds.includes(pageId) ? 0 : 1;
-        const geometryBlob = {
-          ...store.registerSlice(source, page.geometry.blobId,
-            page.geometry.encodedBytes, page.geometry.offset), kind: 'geometry', priority, affinity, order: 0,
-          decodedBytes: page.geometry.decodedBytes
-        };
-        const queryBlob = {
-          ...store.registerSlice(source, page.query.blobId,
-            page.query.encodedBytes, page.query.offset), kind: 'query', priority, affinity, order: 1,
-          decodedBytes: page.query.decodedBytes
-        };
-        const geometryId = geometryBlob.id, queryId = queryBlob.id;
-        for (const blob of [geometryBlob, queryBlob])
-          Object.assign(blob, { dependencyGroup, accessUnit: affinity, firstUseClass: priority === 0 ? 2 : 5 });
-        if (geometryId !== page.geometry.blobId || queryId !== page.query.blobId)
-          throw new Error("Native block digest mismatch");
-        pagesCompleted++;
-        pageBytesCompleted += geometryBlob.bytes + queryBlob.bytes;
+    const put = async (...args) => {
+      const blob = await record(...args);
+      blobs.push(blob);
+      return blob.id;
+    };
+    const layout = (id, hints) =>
+      Object.assign(
+        blobs.findLast((blob) => blob.id === id),
+        hints
+      );
+    const geometry = [],
+      geometryBounds = [];
+    let pagesCompleted = 0,
+      pageBytesCompleted = 0;
+    const pageRecords = new Map();
+    for (const job of compiled.jobs ?? [])
+      pageRecords.set(job.actionKey, Math.max(pageRecords.get(job.actionKey) ?? 0, job.pageCount ?? 0));
+    const pagesTotal = pageRecords.size ? [...pageRecords.values()].reduce((sum, n) => sum + n, 0) : null;
+    for (const [packIndex, sourcePack] of compiled.packs.entries()) {
+      const parent = sourcePack.blob ?? (await store.put(join(output, sourcePack.uri)));
+      const source = await store.admitPackedSource(parent, (event) =>
         onProgress?.({
-          phase: 'prepare-publication-geometry', pagesCompleted, pagesTotal,
-          pageBytesCompleted, packsCompleted: packIndex, packsTotal: compiled.packs.length,
+          phase: "verify-publication-pack",
+          packsCompleted: packIndex,
+          packsTotal: compiled.packs.length,
+          totalBytes: parent.bytes,
+          ...event
+        })
+      );
+      const file = await open(source.path, "r");
+      const read = async (offset, length) => {
+        if (offset > BigInt(Number.MAX_SAFE_INTEGER) || length > 64 * 1024 ** 2)
+          throw new Error("Geometry package slice exceeds bounded file read");
+        const bytes = Buffer.alloc(length);
+        let used = 0;
+        while (used < length) {
+          const next = await file.read(bytes, used, length - used, Number(source.offset + offset) + used);
+          if (!next.bytesRead) throw new Error("Short geometry compiler input");
+          used += next.bytesRead;
+        }
+        return bytes;
+      };
+      try {
+        const header = await read(0n, 256),
+          prefixBytes = Number(header.readBigUInt64LE(128));
+        const prefix = await read(0n, prefixBytes);
+        const pack = await openOegPackV6(new MemoryRangeReadablePackV6(prefix));
+        geometryBounds.push(pack.assets.map((asset) => ({ min: asset.boundsMin, max: asset.boundsMax })));
+        const metadata = await put(prefix, "geometry-metadata", 0);
+        const dependencyGroup = `geometry/${pack.header.productId}`;
+        layout(metadata, { dependencyGroup, firstUseClass: 1 });
+        const pages = [];
+        const bootstrap = [];
+        const pageResults = await mapOfflineWork(
+          pack.pages,
+          publicationConcurrency,
+          async (page, pageId, workSignal) => {
+            workSignal.throwIfAborted();
+            const affinity = `${pack.header.productId}/${pageId}`;
+            const priority = pack.bootstrapPageIds.includes(pageId) ? 0 : 1;
+            const geometryBlob = {
+              ...store.registerSlice(
+                source,
+                page.geometry.blobId,
+                page.geometry.encodedBytes,
+                page.geometry.offset
+              ),
+              kind: "geometry",
+              priority,
+              affinity,
+              order: 0,
+              decodedBytes: page.geometry.decodedBytes
+            };
+            const queryBlob = {
+              ...store.registerSlice(source, page.query.blobId, page.query.encodedBytes, page.query.offset),
+              kind: "query",
+              priority,
+              affinity,
+              order: 1,
+              decodedBytes: page.query.decodedBytes
+            };
+            const geometryId = geometryBlob.id,
+              queryId = queryBlob.id;
+            for (const blob of [geometryBlob, queryBlob])
+              Object.assign(blob, {
+                dependencyGroup,
+                accessUnit: affinity,
+                firstUseClass: priority === 0 ? 2 : 5
+              });
+            if (geometryId !== page.geometry.blobId || queryId !== page.query.blobId)
+              throw new Error("Native block digest mismatch");
+            pagesCompleted++;
+            pageBytesCompleted += geometryBlob.bytes + queryBlob.bytes;
+            onProgress?.({
+              phase: "prepare-publication-geometry",
+              pagesCompleted,
+              pagesTotal,
+              pageBytesCompleted,
+              packsCompleted: packIndex,
+              packsTotal: compiled.packs.length,
+              concurrency: publicationConcurrency
+            });
+            return { geometryBlob, queryBlob, priority };
+          },
+          signal
+        );
+        // Completion order never changes product dictionaries, hints or layout.
+        for (const { geometryBlob, queryBlob, priority } of pageResults) {
+          blobs.push(geometryBlob, queryBlob);
+          if (priority === 0) bootstrap.push(geometryBlob.id, queryBlob.id);
+          pages.push({ geometry: geometryBlob.id, query: queryBlob.id });
+        }
+        geometry.push(
+          await put(
+            Buffer.from(
+              canonicalJson({
+                schema: "eengine-geometry-release-v1",
+                productId: pack.header.productId,
+                metadata,
+                pages
+              })
+            ),
+            "geometry-product",
+            0
+          )
+        );
+        layout(geometry.at(-1), {
+          dependencyGroup,
+          firstUseClass: 0,
+          dependencies: [metadata, ...bootstrap]
+        });
+        onProgress?.({
+          phase: "prepare-publication-geometry",
+          pagesCompleted,
+          pagesTotal,
+          pageBytesCompleted,
+          packsCompleted: packIndex + 1,
+          packsTotal: compiled.packs.length,
           concurrency: publicationConcurrency
         });
-        return { geometryBlob, queryBlob, priority };
-      }, signal);
-      // Completion order never changes product dictionaries, hints or layout.
-      for (const { geometryBlob, queryBlob, priority } of pageResults) {
-        blobs.push(geometryBlob, queryBlob);
-        if (priority === 0) bootstrap.push(geometryBlob.id, queryBlob.id);
-        pages.push({ geometry: geometryBlob.id, query: queryBlob.id });
+      } finally {
+        await file.close();
       }
-      geometry.push(
-        await put(
-          Buffer.from(
-            canonicalJson({
-              schema: "eengine-geometry-release-v1",
-              productId: pack.header.productId,
-              metadata,
-              pages
-            })
-          ),
-          "geometry-product",
-          0
-        )
-      );
-      layout(geometry.at(-1), { dependencyGroup, firstUseClass: 0, dependencies: [metadata, ...bootstrap] });
-      onProgress?.({
-        phase: 'prepare-publication-geometry', pagesCompleted, pagesTotal, pageBytesCompleted,
-        packsCompleted: packIndex + 1, packsTotal: compiled.packs.length, concurrency: publicationConcurrency
-      });
-    } finally {
-      await file.close();
     }
-  }
-  const images = [];
-  for (const product of imageProducts) {
-    const bytes = await readFile(product.path),
-      directory = JSON.parse(bytes);
-    if (directory.schemaVersion !== 5 || contentHash(bytes) !== product.identity)
-      throw new Error("Image compiler product changed");
-    const id = await put(bytes, "image-product", 0);
-    const dependencyGroup = `image/${id}`,
-      bootstrap = [],
-      firstUse = imageBootstrapPayloads(directory);
-    images.push(id);
-    for (const item of directory.items) {
-      const isBootstrap = firstUse.has(item.sha256);
-      const payload = await readFile(join(product.directory, `${item.sha256}.blob`));
-      if (payload.length !== item.bytes || contentHash(payload) !== item.sha256)
-        throw new Error("Image compiler payload changed");
-      const payloadId = await put(
-        payload,
-        item.kind === "exact" ? "exact-alpha" : "image",
-        isBootstrap ? 0 : 1,
-        `${id}/${item.mip}/${item.x}/${item.y}`,
-        item.kind === "exact" ? 1 : 0,
-        item.decodedBytes
-      );
-      layout(payloadId, { dependencyGroup, firstUseClass: isBootstrap ? 2 : 5 });
-      if (isBootstrap) bootstrap.push(payloadId);
+    const images = [];
+    for (const product of imageProducts) {
+      const bytes = await readFile(product.path),
+        directory = JSON.parse(bytes);
+      if (directory.schemaVersion !== 5 || contentHash(bytes) !== product.identity)
+        throw new Error("Image compiler product changed");
+      const id = await put(bytes, "image-product", 0);
+      const dependencyGroup = `image/${id}`,
+        bootstrap = [],
+        firstUse = imageBootstrapPayloads(directory);
+      images.push(id);
+      for (const item of directory.items) {
+        const isBootstrap = firstUse.has(item.sha256);
+        const payload = await readFile(join(product.directory, `${item.sha256}.blob`));
+        if (payload.length !== item.bytes || contentHash(payload) !== item.sha256)
+          throw new Error("Image compiler payload changed");
+        const payloadId = await put(
+          payload,
+          item.kind === "exact" ? "exact-alpha" : "image",
+          isBootstrap ? 0 : 1,
+          `${id}/${item.mip}/${item.x}/${item.y}`,
+          item.kind === "exact" ? 1 : 0,
+          item.decodedBytes
+        );
+        layout(payloadId, { dependencyGroup, firstUseClass: isBootstrap ? 2 : 5 });
+        if (isBootstrap) bootstrap.push(payloadId);
+      }
+      layout(id, { dependencyGroup, firstUseClass: 0, dependencies: bootstrap });
     }
-    layout(id, { dependencyGroup, firstUseClass: 0, dependencies: bootstrap });
-  }
-  const materialInputs = offlineMaterialInputs(catalog.document);
-  const sourceMaterials = preparedMaterials ?? materialInputs.materials;
-  const liveMaterials = [
-    ...new Set(compiled.prototypes.flatMap((prototype) => prototype.domains.map((domain) => domain.material)))
-  ].sort((a, b) => a - b);
-  const materialMap = new Map(liveMaterials.map((index, slot) => [index, slot]));
-  const materials = liveMaterials.map((index) => sourceMaterials[index]);
-  const material = compileMaterialProduct(materials, (texture, decode) => {
-    const id = textureProducts.get(texture);
-    if (!id) throw new Error("Material texture has no compiled Image Product");
-    return typeof id === "string" ? id : id.get(decode);
-  });
-  const materialId = await put(Buffer.from(productBytes(material)), "material", 0);
-  layout(materialId, { dependencyGroup: "scene-root", firstUseClass: 1, dependencies: images });
-  const models = [],
-    modelIds = new Map(),
-    groups = new Map(),
-    bounds = [Infinity, Infinity, Infinity, -Infinity, -Infinity, -Infinity];
-  const modelPrototypes = compiled.prototypes.map((prototype) => {
-    const references = prototype.domains.map((domain) => compiled.assets[domain.asset]);
-    if (new Set(references.map((reference) => reference.pack)).size !== 1)
-      throw new Error("Prototype crosses geometry products");
-    const slotMaterials = new Map();
-    for (const domain of prototype.domains) {
-      const material = materialMap.get(domain.material);
-      if (
-        !Number.isInteger(domain.materialSlot) ||
-        domain.materialSlot < 0 ||
-        domain.materialSlot >= 8 ||
-        material === undefined
+    const materialInputs = offlineMaterialInputs(catalog.document);
+    const sourceMaterials = preparedMaterials ?? materialInputs.materials;
+    const liveMaterials = [
+      ...new Set(
+        compiled.prototypes.flatMap((prototype) => prototype.domains.map((domain) => domain.material))
       )
-        throw new Error("Invalid prototype-local material slot");
-      if (slotMaterials.has(domain.materialSlot) && slotMaterials.get(domain.materialSlot) !== material)
-        throw new Error("Prototype-local material slot has conflicting concrete bindings");
-      slotMaterials.set(domain.materialSlot, material);
+    ].sort((a, b) => a - b);
+    const materialMap = new Map(liveMaterials.map((index, slot) => [index, slot]));
+    const materials = liveMaterials.map((index) => sourceMaterials[index]);
+    const material = compileMaterialProduct(materials, (texture, decode) => {
+      const id = textureProducts.get(texture);
+      if (!id) throw new Error("Material texture has no compiled Image Product");
+      return typeof id === "string" ? id : id.get(decode);
+    });
+    const materialId = await put(Buffer.from(productBytes(material)), "material", 0);
+    layout(materialId, { dependencyGroup: "scene-root", firstUseClass: 1, dependencies: images });
+    const models = [],
+      modelIds = new Map(),
+      groups = new Map(),
+      bounds = [Infinity, Infinity, Infinity, -Infinity, -Infinity, -Infinity];
+    const modelPrototypes = compiled.prototypes.map((prototype) => {
+      const references = prototype.domains.map((domain) => compiled.assets[domain.asset]);
+      if (new Set(references.map((reference) => reference.pack)).size !== 1)
+        throw new Error("Prototype crosses geometry products");
+      const slotMaterials = new Map();
+      for (const domain of prototype.domains) {
+        const material = materialMap.get(domain.material);
+        if (
+          !Number.isInteger(domain.materialSlot) ||
+          domain.materialSlot < 0 ||
+          domain.materialSlot >= 8 ||
+          material === undefined
+        )
+          throw new Error("Invalid prototype-local material slot");
+        if (slotMaterials.has(domain.materialSlot) && slotMaterials.get(domain.materialSlot) !== material)
+          throw new Error("Prototype-local material slot has conflicting concrete bindings");
+        slotMaterials.set(domain.materialSlot, material);
+      }
+      const bindings = [...new Set(slotMaterials.values())];
+      const model = {
+        schema: "eengine-model-product-v2",
+        geometry: geometry[references[0].pack],
+        materials: bindings,
+        domains: prototype.domains.map((domain, slot) => ({
+          asset: references[slot].assetRecordIndex,
+          slot: bindings.indexOf(slotMaterials.get(domain.materialSlot)),
+          source: domain.sourcePrimitive,
+          boundsSphere: (() => {
+            const bounds = geometryBounds[references[slot].pack][references[slot].assetRecordIndex];
+            const center = bounds.min.map((value, axis) => (value + bounds.max[axis]) * 0.5);
+            const radius =
+              Math.hypot(
+                ...bounds.max.map((value, axis) =>
+                  Math.max(Math.abs(value - center[axis]), Math.abs(bounds.min[axis] - center[axis]))
+                )
+              ) *
+              (1 + 4 * Number.EPSILON);
+            return [...center, radius];
+          })()
+        }))
+      };
+      const localBounds = { min: [Infinity, Infinity, Infinity], max: [-Infinity, -Infinity, -Infinity] };
+      for (const reference of references) {
+        const domainBounds = geometryBounds[reference.pack][reference.assetRecordIndex];
+        for (let axis = 0; axis < 3; axis++) {
+          localBounds.min[axis] = Math.min(localBounds.min[axis], domainBounds.min[axis]);
+          localBounds.max[axis] = Math.max(localBounds.max[axis], domainBounds.max[axis]);
+        }
+      }
+      return { model, key: canonicalJson(model), localBounds };
+    });
+    const prototypeModels = [];
+    for (const { model, key } of modelPrototypes) {
+      let modelIndex = modelIds.get(key);
+      if (modelIndex === undefined) {
+        modelIndex = models.length;
+        modelIds.set(key, modelIndex);
+        models.push(await put(Buffer.from(key), "model", 0));
+        layout(models.at(-1), {
+          dependencyGroup: blobs.find((blob) => blob.id === model.geometry).dependencyGroup,
+          firstUseClass: 0,
+          dependencies: [model.geometry, materialId]
+        });
+      }
+      prototypeModels.push(modelIndex);
     }
-    const bindings = [...new Set(slotMaterials.values())];
-    const model = {
-      schema: "eengine-model-product-v2",
-      geometry: geometry[references[0].pack],
-      materials: bindings,
-      domains: prototype.domains.map((domain, slot) => ({
-        asset: references[slot].assetRecordIndex,
-        slot: bindings.indexOf(slotMaterials.get(domain.materialSlot)),
-        source: domain.sourcePrimitive
-      }))
+    for (let index = 0; index < compiled.modelPlacements.length; index++) {
+      const instance = compiled.modelPlacements[index],
+        modelIndex = prototypeModels[instance.prototype],
+        { localBounds } = modelPrototypes[instance.prototype];
+      // Spatial partition affects directory/locality only, never source matrix bits.
+      const coords = instance.transform.slice(12, 15).map((value) => Math.floor(value / 64));
+      const cell = coords.every((value) => Number.isSafeInteger(value) && Math.abs(value) < 2 ** 20)
+        ? coords.join(",")
+        : "global";
+      const groupKey = `${cell}/${modelIndex}`;
+      let group = groups.get(groupKey);
+      if (!group) groups.set(groupKey, (group = { key: cell, model: modelIndex, rows: [] }));
+      const worldBounds = [Infinity, Infinity, Infinity, -Infinity, -Infinity, -Infinity];
+      const m = instance.transform;
+      for (let corner = 0; corner < 8; corner++) {
+        const p = [0, 1, 2].map((axis) => (corner & (1 << axis) ? localBounds.max : localBounds.min)[axis]);
+        for (let axis = 0; axis < 3; axis++) {
+          const value = m[axis] * p[0] + m[4 + axis] * p[1] + m[8 + axis] * p[2] + m[12 + axis];
+          worldBounds[axis] = Math.min(worldBounds[axis], value);
+          worldBounds[axis + 3] = Math.max(worldBounds[axis + 3], value);
+          bounds[axis] = Math.min(bounds[axis], value);
+          bounds[axis + 3] = Math.max(bounds[axis + 3], value);
+        }
+      }
+      group.rows.push({
+        id: index,
+        matrix: instance.transform,
+        flags: instance.flags | 1,
+        bounds: worldBounds
+      });
+    }
+    const cells = new Map(),
+      cellBounds = new Map();
+    for (const group of groups.values()) {
+      let blocks = cells.get(group.key);
+      if (!blocks) cells.set(group.key, (blocks = []));
+      const bound = cellBounds.get(group.key) ?? [
+        Infinity,
+        Infinity,
+        Infinity,
+        -Infinity,
+        -Infinity,
+        -Infinity
+      ];
+      for (const row of group.rows)
+        for (let axis = 0; axis < 3; axis++) {
+          bound[axis] = Math.min(bound[axis], row.bounds[axis]);
+          bound[axis + 3] = Math.max(bound[axis + 3], row.bounds[axis + 3]);
+        }
+      cellBounds.set(group.key, bound);
+      for (let start = 0; start < group.rows.length; start += 4096) {
+        const rows = group.rows.slice(start, start + 4096),
+          matrices = Float32Array.from(rows.flatMap((row) => row.matrix));
+        const bytes = writeInstanceProduct({
+          ids: Uint32Array.from(rows, (row) => row.id),
+          matrices,
+          flags: Uint32Array.from(rows, (row) => row.flags)
+        });
+        const blob = await put(bytes, "instance", 1, `cell/${group.key}`);
+        layout(blob, { spatialKey: group.key, dependencyGroup: `cell/${group.key}`, firstUseClass: 4 });
+        blocks.push({
+          model: group.model,
+          blob,
+          count: rows.length
+        });
+      }
+    }
+    const cellEntries = [];
+    for (const [key, blocks] of [...cells].sort(([a], [b]) => a.localeCompare(b))) {
+      const id = await put(
+        Buffer.from(canonicalJson({ schema: "eengine-cell-product-v1", key, blocks })),
+        "cell",
+        1,
+        `cell/${key}`
+      );
+      layout(id, {
+        spatialKey: key,
+        dependencyGroup: `cell/${key}`,
+        firstUseClass: 3,
+        dependencies: blocks.map((block) => block.blob)
+      });
+      cellEntries.push({
+        key,
+        blob: id,
+        count: blocks.reduce((sum, block) => sum + block.count, 0),
+        bounds: cellBounds.get(key)
+      });
+    }
+    const cellPages = [];
+    for (let at = 0; at < cellEntries.length; at += 256)
+      cellPages.push(
+        await put(Buffer.from(canonicalJson(cellEntries.slice(at, at + 256))), "cell-directory", 0)
+      );
+    const sceneProduct = {
+      schema: "eengine-scene-product-v1",
+      material: materialId,
+      images,
+      models,
+      cellPages,
+      cellCount: cellEntries.length,
+      placements: compiled.modelPlacements.length,
+      sourcePlacements: catalog.placements.length,
+      sourceTriangles: compiled.sourceTriangles,
+      bounds,
+      source: {
+        path: catalog.input,
+        bytes: catalog.sourceBytes,
+        sha256: catalog.sourceHash,
+        triangles: compiled.sourceTriangles,
+        meshes: new Set(compiled.jobs.map((job) => job.mesh)).size,
+        primitives: compiled.jobs.length,
+        materials: materials.length,
+        textures: textureProducts.size,
+        images: images.length
+      },
+      evidence: { qualityEvaluated, cookMode: qualityEvaluated ? "search" : "fixed", runtimeGeometryCook: 0 }
     };
-    const localBounds = { min: [Infinity, Infinity, Infinity], max: [-Infinity, -Infinity, -Infinity] };
-    for (const reference of references) {
-      const domainBounds = geometryBounds[reference.pack][reference.assetRecordIndex];
-      for (let axis = 0; axis < 3; axis++) {
-        localBounds.min[axis] = Math.min(localBounds.min[axis], domainBounds.min[axis]);
-        localBounds.max[axis] = Math.max(localBounds.max[axis], domainBounds.max[axis]);
-      }
+    const scene = await put(Buffer.from(canonicalJson(sceneProduct)), "scene", 0);
+    if (!Array.isArray(trace)) {
+      if (trace?.schema !== "eengine-asset-access-trace-v1" || trace.scene !== scene)
+        throw new Error("Access trace schema/scene identity mismatch");
+      trace = trace.events;
     }
-    return { model, key: canonicalJson(model), localBounds };
-  });
-  const prototypeModels = [];
-  for (const { model, key } of modelPrototypes) {
-    let modelIndex = modelIds.get(key);
-    if (modelIndex === undefined) {
-      modelIndex = models.length;
-      modelIds.set(key, modelIndex);
-      models.push(await put(Buffer.from(key), "model", 0));
-      layout(models.at(-1), {
-        dependencyGroup: blobs.find((blob) => blob.id === model.geometry).dependencyGroup,
-        firstUseClass: 0,
-        dependencies: [model.geometry, materialId]
-      });
-    }
-    prototypeModels.push(modelIndex);
-  }
-  for (let index = 0; index < compiled.modelPlacements.length; index++) {
-    const instance = compiled.modelPlacements[index],
-      modelIndex = prototypeModels[instance.prototype],
-      { localBounds } = modelPrototypes[instance.prototype];
-    // Spatial partition affects directory/locality only, never source matrix bits.
-    const coords = instance.transform.slice(12, 15).map((value) => Math.floor(value / 64));
-    const cell = coords.every((value) => Number.isSafeInteger(value) && Math.abs(value) < 2 ** 20)
-      ? coords.join(",")
-      : "global";
-    const groupKey = `${cell}/${modelIndex}`;
-    let group = groups.get(groupKey);
-    if (!group) groups.set(groupKey, (group = { key: cell, model: modelIndex, rows: [] }));
-    const worldBounds = [Infinity, Infinity, Infinity, -Infinity, -Infinity, -Infinity];
-    const m = instance.transform;
-    for (let corner = 0; corner < 8; corner++) {
-      const p = [0, 1, 2].map((axis) => (corner & (1 << axis) ? localBounds.max : localBounds.min)[axis]);
-      for (let axis = 0; axis < 3; axis++) {
-        const value = m[axis] * p[0] + m[4 + axis] * p[1] + m[8 + axis] * p[2] + m[12 + axis];
-        worldBounds[axis] = Math.min(worldBounds[axis], value);
-        worldBounds[axis + 3] = Math.max(worldBounds[axis + 3], value);
-        bounds[axis] = Math.min(bounds[axis], value);
-        bounds[axis + 3] = Math.max(bounds[axis + 3], value);
-      }
-    }
-    group.rows.push({
-      id: index,
-      matrix: instance.transform,
-      flags: instance.flags | 1,
-      bounds: worldBounds
+    layout(scene, {
+      dependencyGroup: "scene-root",
+      firstUseClass: 0,
+      dependencies: [materialId, ...cellPages]
     });
-  }
-  const cells = new Map(),
-    cellBounds = new Map();
-  for (const group of groups.values()) {
-    let blocks = cells.get(group.key);
-    if (!blocks) cells.set(group.key, (blocks = []));
-    const bound = cellBounds.get(group.key) ?? [
-      Infinity,
-      Infinity,
-      Infinity,
-      -Infinity,
-      -Infinity,
-      -Infinity
-    ];
-    for (const row of group.rows)
-      for (let axis = 0; axis < 3; axis++) {
-        bound[axis] = Math.min(bound[axis], row.bounds[axis]);
-        bound[axis + 3] = Math.max(bound[axis + 3], row.bounds[axis + 3]);
+    await catalog.assertSnapshot();
+    await metadataFile.sync();
+    const metadataSource = await store.openFileSlices(metadataPath, metadataOffset);
+    for (const blob of metadataSlices.values())
+      store.registerSlice(metadataSource, blob.id, blob.bytes, blob.offset);
+    const blobsById = new Map(blobs.map((blob) => [blob.id, blob]));
+    await assignReleaseLocality(blobs, scene, async (id, limit = 8 * 1024 ** 2) => {
+      const blob = blobsById.get(id);
+      if (!blob || blob.bytes > limit)
+        throw new RangeError("Release locality dependency exceeds read budget");
+      const slice = metadataSlices.get(id);
+      if (!slice) throw new Error("Release locality requires a publication metadata Blob");
+      const bytes = Buffer.allocUnsafe(slice.bytes);
+      let read = 0;
+      while (read < bytes.length) {
+        const result = await metadataFile.read(bytes, read, bytes.length - read, Number(slice.offset) + read);
+        if (!result.bytesRead) throw new Error("Publication metadata spool is truncated");
+        read += result.bytesRead;
       }
-    cellBounds.set(group.key, bound);
-    for (let start = 0; start < group.rows.length; start += 4096) {
-      const rows = group.rows.slice(start, start + 4096),
-        matrices = Float32Array.from(rows.flatMap((row) => row.matrix));
-      const bytes = writeInstanceProduct({
-        ids: Uint32Array.from(rows, (row) => row.id),
-        matrices,
-        flags: Uint32Array.from(rows, (row) => row.flags)
-      });
-      const blob = await put(bytes, "instance", 1, `cell/${group.key}`);
-      layout(blob, { spatialKey: group.key, dependencyGroup: `cell/${group.key}`, firstUseClass: 4 });
-      blocks.push({
-        model: group.model,
-        blob,
-        count: rows.length
-      });
-    }
-  }
-  const cellEntries = [];
-  for (const [key, blocks] of [...cells].sort(([a], [b]) => a.localeCompare(b))) {
-    const id = await put(
-      Buffer.from(canonicalJson({ schema: "eengine-cell-product-v1", key, blocks })),
-      "cell",
-      1,
-      `cell/${key}`
-    );
-    layout(id, {
-      spatialKey: key,
-      dependencyGroup: `cell/${key}`,
-      firstUseClass: 3,
-      dependencies: blocks.map((block) => block.blob)
+      if (contentHash(bytes) !== id) throw new Error("Publication metadata changed before locality planning");
+      return bytes;
     });
-    cellEntries.push({
-      key,
-      blob: id,
-      count: blocks.reduce((sum, block) => sum + block.count, 0),
-      bounds: cellBounds.get(key)
+    const result = await planAssetRelease({
+      output,
+      store,
+      blobs,
+      scene,
+      qualityEvaluated,
+      shardBytes,
+      trace,
+      layout: packageLayout,
+      beforePublish: async () => {
+        await catalog.assertSnapshot();
+        await beforePublish?.();
+      },
+      signal,
+      ioConcurrency: publicationConcurrency,
+      verificationSession,
+      onProgress
     });
+    await writeFile(join(output, "compiler-release.json"), canonicalJson({ sceneProduct, ...result }) + "\n");
+    return result;
+  } finally {
+    await metadataFile.close();
   }
-  const cellPages = [];
-  for (let at = 0; at < cellEntries.length; at += 256)
-    cellPages.push(
-      await put(Buffer.from(canonicalJson(cellEntries.slice(at, at + 256))), "cell-directory", 0)
-    );
-  const sceneProduct = {
-    schema: "eengine-scene-product-v1",
-    material: materialId,
-    images,
-    models,
-    cellPages,
-    cellCount: cellEntries.length,
-    placements: compiled.modelPlacements.length,
-    sourcePlacements: catalog.placements.length,
-    sourceTriangles: compiled.sourceTriangles,
-    bounds,
-    source: {
-      path: catalog.input,
-      bytes: catalog.sourceBytes,
-      sha256: catalog.sourceHash,
-      triangles: compiled.sourceTriangles,
-      meshes: new Set(compiled.jobs.map((job) => job.mesh)).size,
-      primitives: compiled.jobs.length,
-      materials: materials.length,
-      textures: textureProducts.size,
-      images: images.length
-    },
-    evidence: { qualityEvaluated, cookMode: qualityEvaluated ? "search" : "fixed", runtimeGeometryCook: 0 }
-  };
-  const scene = await put(Buffer.from(canonicalJson(sceneProduct)), "scene", 0);
-  if (!Array.isArray(trace)) {
-    if (trace?.schema !== "eengine-asset-access-trace-v1" || trace.scene !== scene)
-      throw new Error("Access trace schema/scene identity mismatch");
-    trace = trace.events;
-  }
-  layout(scene, {
-    dependencyGroup: "scene-root",
-    firstUseClass: 0,
-    dependencies: [materialId, ...cellPages]
-  });
-  await catalog.assertSnapshot();
-  await assignReleaseLocality(blobs, scene, async (id, limit = 8 * 1024 ** 2) => {
-    const blob = blobs.find((blob) => blob.id === id);
-    if (!blob || blob.bytes > limit) throw new RangeError("Release locality dependency exceeds read budget");
-    return readFile(await store.blob(id, blob.bytes));
-  });
-  const result = await planAssetRelease({
-    output,
-    store,
-    blobs,
-    scene,
-    qualityEvaluated,
-    shardBytes,
-    trace,
-    layout: packageLayout,
-    beforePublish: async () => { await catalog.assertSnapshot(); await beforePublish?.(); },
-    signal,
-    ioConcurrency: publicationConcurrency,
-    onProgress
-  });
-  await writeFile(join(output, "compiler-release.json"), canonicalJson({ sceneProduct, ...result }) + "\n");
-  return result;
 }

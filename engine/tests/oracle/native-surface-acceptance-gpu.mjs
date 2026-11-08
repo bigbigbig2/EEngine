@@ -1,14 +1,11 @@
-import { evaluationImageKernels } from "./texture-fixture.mjs";
-import { authoredTexture } from "./native-surface-production-gpu.mjs";
+import { authoredTexture, evaluationImageKernels } from "./texture-fixture.mjs";
 import { directReference, workingColor } from "./native-surface-reference.mjs";
 import { Renderer } from "../../.test-dist/render/pipeline/RendererCore.js";
 import { NativeSurface } from "../../.test-dist/render/surface/NativeSurface.js";
 import { createLightingInspection } from "./lighting-inspection-gpu.mjs";
 import { Scene } from "../../.test-dist/scene/Scene.js";
 import { Mesh } from "../../.test-dist/scene/Mesh.js";
-import { BoxGeometry, buildBoxSourceGeometry } from "../../.test-dist/geometry/BoxGeometry.js";
-import { cookGeometryAssetPackage } from "../../.test-dist/geometry/GeometryCooker.js";
-import { createGeometryCookRecipe } from "../../.test-dist/assets/GeometryCookRecipe.js";
+import { BoxGeometry } from "../../.test-dist/geometry/BoxGeometry.js";
 import { StandardMaterial } from "../../.test-dist/material/StandardMaterial.js";
 import {
   AppearanceGraphBuilder,
@@ -19,9 +16,9 @@ import { SpotLight } from "../../.test-dist/light/SpotLight.js";
 import { DirectionalLight } from "../../.test-dist/light/DirectionalLight.js";
 import { PerspectiveCamera } from "../../.test-dist/camera/PerspectiveCamera.js";
 import { decodeFloat16 } from "../../.test-dist/core/Float16.js";
-import { packedSceneFixture } from "../helpers/packed-scene-fixture.mjs";
-import { GPU_INSTANCE_FLAGS } from "../../.test-dist/gpu/GpuInstanceAbi.js";
-import { GPU_VISIBILITY_KEY_MESHLET_WORK_SLOT_MASK } from "../../.test-dist/gpu/GpuVisibilityKeyAbi.js";
+import { GPU_INSTANCE_FLAGS, GPU_INSTANCE_RECORD_OFFSETS } from "../../.test-dist/gpu/GpuInstanceAbi.js";
+import { GPU_FRAME_INSTANCE_STRIDE } from "../../.test-dist/gpu/GpuFrameInstanceAbi.js";
+import { decodeVisibilityKey } from "../../.test-dist/gpu/GpuVisibilityKeyAbi.js";
 import {
   beginRendererCapture,
   finishRendererCapture,
@@ -207,7 +204,6 @@ export async function runCase({
     )
   };
   const geometry = new BoxGeometry(1, 1, 1);
-  const cooked = await cookGeometryAssetPackage(buildBoxSourceGeometry(1, 1, 1), createGeometryCookRecipe());
   const materials = Array.from({ length: 64 }, (_, index) => {
     const m = new StandardMaterial();
     m.diffuse_color.set(0.35 + index / 512, 0.2, 0.1, 1);
@@ -302,10 +298,10 @@ export async function runCase({
         usage: GPUBufferUsage.COPY_DST | GPUBufferUsage.MAP_READ
       });
     const hdrPitch = Math.ceil((frame.width * 8) / 256) * 256;
-    const keyPitch = Math.ceil((frame.width * 4) / 256) * 256;
+    const keyPitch = Math.ceil((frame.width * 8) / 256) * 256;
     const hdr = make(hdrPitch * frame.height),
       winner = make(keyPitch * frame.height);
-    const work = make(frame.geometry.meshletWork.size);
+    const instances = make(frame.geometry.instances.size);
     encoder.copyTextureToBuffer({ texture: frame.output }, { buffer: hdr, bytesPerRow: hdrPitch }, [
       frame.width,
       frame.height
@@ -314,7 +310,7 @@ export async function runCase({
       frame.width,
       frame.height
     ]);
-    encoder.copyBufferToBuffer(frame.geometry.meshletWork, 0, work, 0, work.size);
+    encoder.copyBufferToBuffer(frame.geometry.instances, 0, instances, 0, instances.size);
     clusterInspection?.encode(encoder, frame.lightingEntries);
     let reference = null;
     if (referenceSurface) {
@@ -374,7 +370,7 @@ export async function runCase({
     inspection = {
       hdr,
       winner,
-      work,
+      instances,
       reference,
       hdrPitch,
       keyPitch,
@@ -408,14 +404,26 @@ export async function runCase({
     const current = inspection;
     check(current, "Production Surface was not encoded");
     await Promise.all(
-      [current.hdr, current.winner, current.work, current.reference]
+      [current.hdr, current.winner, current.instances, current.reference]
         .filter(Boolean)
         .map((buffer) => buffer.mapAsync(GPUMapMode.READ))
     );
     const hdr = new Uint16Array(current.hdr.getMappedRange());
     const reference = current.reference ? new Uint16Array(current.reference.getMappedRange()) : null;
     const winner = new Uint32Array(current.winner.getMappedRange());
-    const work = new Uint32Array(current.work.getMappedRange());
+    const instanceWords = new Uint32Array(current.instances.getMappedRange());
+    const winnerAt = (x, y) => {
+      const offset = (y * current.keyPitch) / 4 + x * 2;
+      const decoded = decodeVisibilityKey([winner[offset], winner[offset + 1]]);
+      check(decoded.kind !== "invalid", "Actual Surface emitted an invalid ABI5 winner");
+      if (decoded.kind === "empty") return null;
+      const row = decoded.instanceSlot * GPU_FRAME_INSTANCE_STRIDE / 4;
+      check(row + GPU_FRAME_INSTANCE_STRIDE / 4 <= instanceWords.length, "Winner instance is out of range");
+      return {
+        instance: decoded.instanceSlot,
+        material: instanceWords[row + GPU_INSTANCE_RECORD_OFFSETS.material_handle / 4]
+      };
+    };
     const counts = new Map(),
       instances = new Set();
     let visible = 0,
@@ -427,12 +435,11 @@ export async function runCase({
           [0, 1, 2].every((k) => Number.isFinite(decodeFloat16(hdr[offset + k]))),
           "Non-finite HDR in actual output domain"
         );
-        const key = winner[(y * current.keyPitch) / 4 + x];
-        if (key === 0xffffffff) continue;
+        const key = winnerAt(x, y);
+        if (!key) continue;
         visible++;
-        const item = 8 + (key & GPU_VISIBILITY_KEY_MESHLET_WORK_SLOT_MASK) * 6;
-        const slot = work[item + 3];
-        instances.add(work[item]);
+        const slot = key.material;
+        instances.add(key.instance);
         counts.set(slot, (counts.get(slot) ?? 0) + 1);
         if (decodeFloat16(hdr[offset]) > 0) lit++;
       }
@@ -455,9 +462,9 @@ export async function runCase({
             ? Math.round(height * (0.5 - (-2.8875 + iy * 0.825) / (2 * viewDistance * Math.tan(Math.PI / 6))))
             : Math.round(height * (0.08 + iy * 0.12));
         if (x >= current.width || y >= current.height) continue;
-        check(winner[(y * current.keyPitch) / 4 + x] !== 0xffffffff, "Reference sample has no winner");
-        const key = winner[(y * current.keyPitch) / 4 + x];
-        const materialSlot = work[8 + (key & GPU_VISIBILITY_KEY_MESHLET_WORK_SLOT_MASK) * 6 + 3];
+        const key = winnerAt(x, y);
+        check(key !== null, "Reference sample has no winner");
+        const materialSlot = key.material;
         samples.push({
           x,
           y,
@@ -469,7 +476,7 @@ export async function runCase({
         });
       }
     }
-    [current.hdr, current.winner, current.work, current.reference].filter(Boolean).forEach((buffer) => {
+    [current.hdr, current.winner, current.instances, current.reference].filter(Boolean).forEach((buffer) => {
       buffer.unmap();
       buffer.destroy();
     });
@@ -584,8 +591,6 @@ fn inspect(@builtin(local_invocation_index) index: u32) {
     }
   };
   try {
-    const adapted = packedSceneFixture(scene, [{ geometry, asset: cooked.asset }]);
-    adapted.source.flags.fill(GPU_INSTANCE_FLAGS.CastsShadow | GPU_INSTANCE_FLAGS.ReceivesShadow);
     await renderer.prepare(scene);
     await tick();
     // Inspect caster writes on the initial dirty-content frame. Stable VSM

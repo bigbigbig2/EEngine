@@ -2,7 +2,7 @@ import type { GlbByteRange, GlbCookPrimitive } from "../../loaders/gltf/streamin
 import {
   WEB_GEOMETRY_CANONICAL_DOMAIN_BYTES,
   WEB_GEOMETRY_CANONICAL_HEADER_BYTES,
-  WEB_GEOMETRY_CANONICAL_VERTEX_BYTES,
+  WEB_GEOMETRY_CANONICAL_VERTEX_BYTES
 } from "./wasm/WebGeometryCookerAbi.js";
 
 export interface CanonicalWindowPlan {
@@ -33,7 +33,7 @@ export interface ProductWorkEstimateV1 {
 /** Deterministic whole-primitive Products bounded by both memory and cook work. */
 export function planCanonicalWindows(
   units: readonly GlbCookPrimitive[],
-  budget: ProductWorkBudgetV1,
+  budget: ProductWorkBudgetV1
 ): readonly CanonicalWindowPlan[] {
   validateProductWorkBudgetV1(budget);
   const windows: CanonicalWindowPlan[] = [];
@@ -47,7 +47,7 @@ export function planCanonicalWindows(
     const single = estimateProductWorkV1([unit]);
     if (exceedsProductWorkBudgetV1(single, budget))
       throw new Error(
-        `canonical unit ${unit.meshIndex}:${unit.primitiveIndex} requires source=${single.sourceBytes}, canonical=${single.canonicalBytes}, triangles=${single.triangleCount}, vertices=${single.vertexCount}, domains=${single.domainCount}; spatial expansion is required before primitive window planning`,
+        `canonical unit ${unit.meshIndex}:${unit.primitiveIndex} requires source=${single.sourceBytes}, canonical=${single.canonicalBytes}, triangles=${single.triangleCount}, vertices=${single.vertexCount}, domains=${single.domainCount}; spatial expansion is required before primitive window planning`
       );
     const candidate = [...pending, unit];
     if (pending.length > 0 && exceedsProductWorkBudgetV1(estimateProductWorkV1(candidate), budget)) flush();
@@ -69,13 +69,13 @@ export function estimateProductWorkV1(units: readonly GlbCookPrimitive[]): Produ
     canonicalBytes: estimateCanonicalBytes(units),
     triangleCount,
     vertexCount,
-    domainCount: units.length,
+    domainCount: units.length
   });
 }
 
 export function exceedsProductWorkBudgetV1(
   estimate: ProductWorkEstimateV1,
-  budget: ProductWorkBudgetV1,
+  budget: ProductWorkBudgetV1
 ): boolean {
   return (
     estimate.sourceBytes > budget.maxSourceBytes ||
@@ -110,10 +110,10 @@ export function estimateCanonicalBytes(units: readonly GlbCookPrimitive[]): numb
     indices = checkedAdd(indices, unit.indices?.count ?? unit.vertexCount);
   }
   const vertexOffset = align16(
-    checkedAdd(WEB_GEOMETRY_CANONICAL_HEADER_BYTES, units.length * WEB_GEOMETRY_CANONICAL_DOMAIN_BYTES),
+    checkedAdd(WEB_GEOMETRY_CANONICAL_HEADER_BYTES, units.length * WEB_GEOMETRY_CANONICAL_DOMAIN_BYTES)
   );
   const indexOffset = align16(checkedAdd(vertexOffset, vertices * WEB_GEOMETRY_CANONICAL_VERTEX_BYTES));
-  return align16(checkedAdd(indexOffset, indices * 4));
+  return align16(checkedAdd(align16(checkedAdd(indexOffset, indices * 4)), vertices));
 }
 
 function align16(value: number): number {

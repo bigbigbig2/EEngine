@@ -729,12 +729,6 @@ const definitions: Record<string, ControlDefinition> = {
     kind: "boolean",
     value: true
   },
-  cone: {
-    key: "cone",
-    label: "Cone culling",
-    kind: "boolean",
-    value: true
-  },
   sse: {
     key: "sse",
     label: "LOD SSE",

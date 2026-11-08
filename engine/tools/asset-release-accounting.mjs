@@ -2,13 +2,13 @@ import { readFile, open } from "node:fs/promises";
 import { join } from "node:path";
 import { verifyAssetRelease } from "./asset-package-planner.mjs";
 import { inspectGeometryPack, geometryCounts, addCounts } from "./asset-size-geometry.mjs";
-import { openOegPackV5, MemoryRangeReadablePackV5 } from "../.test-dist/assets/OegPackV5.js";
+import { openOegPackV6, MemoryRangeReadablePackV6 } from "../.test-dist/assets/OegPackV6.js";
 import { imagePlaneConstant } from "../.test-dist/assets/ImageTextureProduct.js";
 import { runGeometryWorkers } from "./offline-geometry-worker-pool.mjs";
 
 /** Mutually exclusive physical accounting of the release, never compiler scratch. */
-export async function accountAssetRelease(directory, { signal, producerEvidence, workers, onProgress } = {}) {
-  const { root, rows, files } = await verifyAssetRelease(directory, null, signal, { onProgress });
+export async function accountAssetRelease(directory, { signal, producerEvidence, workers, onProgress, verificationSession } = {}) {
+  const { root, rows, files } = await verifyAssetRelease(directory, null, signal, { onProgress, verificationSession });
   const entries = new Map(rows.map(row => [row.id, row]));
   const rootBytes = (await readFile(join(directory, "release.json"))).length;
   const total = {

@@ -17,10 +17,6 @@ const { compileAppearanceGraph } = await import("../../.test-dist/material/Appea
 const { lowerNativeMaterial } = await import("../../.test-dist/shaders/native_material.js");
 const { AppearanceProgramRegistry } = await import("../../.test-dist/gpu/AppearanceProgramRegistry.js");
 const { GpuNativeMaterialPublication } = await import("../../.test-dist/gpu/GpuNativeMaterialPublication.js");
-const { NativeRasterWorkPartitions } = await import(
-  "../../.test-dist/render/surface/NativeRasterWorkPartitions.js"
-);
-const { NativeVisibilityPass } = await import("../../.test-dist/render/surface/NativeVisibilityPass.js");
 const { FrameGraph } = await import("../../.test-dist/framegraph/FrameGraph.js");
 const identity = [1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1];
 const deferred = () => {
@@ -117,7 +113,7 @@ function fixture({ reactive = false, compact = false, costSlice = "G" } = {}) {
   const registry = new AppearanceProgramRegistry(device);
   const descriptor = nativeSurfaceDescriptor(program, [], {
     compact: Boolean(compact),
-    productGeometry: false,
+
     unlit: true,
     reactive,
     costSlice,
@@ -132,7 +128,7 @@ function fixture({ reactive = false, compact = false, costSlice = "G" } = {}) {
       usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_SRC | GPUBufferUsage.COPY_DST,
     });
   const images = (width, height) => ({
-    visibility: device.createTexture({ size: [width, height], format: "r32uint", usage: 20 }),
+    visibility: device.createTexture({ size: [width, height], format: "rg32uint", usage: 20 }),
     depth: device.createTexture({ size: [width, height], format: "depth32float", usage: 20 }),
     background: device.createTexture({ size: [width, height], format: "rgba16float", usage: 5 }),
     ...(reactive
@@ -150,12 +146,10 @@ function fixture({ reactive = false, compact = false, costSlice = "G" } = {}) {
     camera: buffer(624),
     ...images(16, 8),
     geometry: {
-      meshletWork: buffer(256),
-      arena: buffer(256),
-      vertexPayload: buffer(256),
+      completion: buffer(256),
+      residentClusters: buffer(256),
       instances: buffer(512),
-      source: [0, 0, 0, 0],
-      sourcePayload: [0, 0, 0, 0],
+      banks: [buffer(256), buffer(256), buffer(256), buffer(256)],
     },
     publication,
     lightingEntries: [],
@@ -484,138 +478,17 @@ test("NativeSurface declares reactive new version and device loss destroys activ
   f.registry.destroy();
 });
 
-test("native raster scheduling emits indirect commands per bin, aborts readiness safely and rejects capacity before resources", async () => {
-  const f = fixture();
-  await f.publication.ready;
-  f.publication.commit();
-  const input = {
-    geometry: f.frame.geometry,
-    publication: f.publication,
-    capacity: 1,
-    generation: 7,
-    view: new Uint8Array(192),
-  };
-  new Uint32Array(input.view.buffer)[38] = 7;
-  const owner = new NativeVisibilityPass(f.device, input);
-  await owner.ready;
-  owner.encode(f.encoder, { colorAttachments: [] });
-  assert.equal(f.calls.filter((call) => call[0] === "drawIndirect").length, 8);
-  f.calls.length = 0;
-  owner.draw(f.encoder.beginRenderPass({ colorAttachments: [] }));
-  const rasterBindings = f.calls.filter((call) => call[0] === "bind");
-  for (const index of [1, 2, 3]) {
-    assert.equal(rasterBindings.filter((call) => call[1] === index).length, 1);
-  }
-  const resources = f.resources.slice();
-  const fence = deferred(),
-    retirement = owner.retire(fence.promise);
-  assert.throws(() => owner.encode(f.encoder, { colorAttachments: [] }), /not ready/);
-  assert.throws(() => owner.update(input.view, 7), /ready/);
-  assert.ok(resources.some((resource) => !resource.destroyed));
-  fence.resolve();
-  await retirement;
-  assert.equal(owner.allocatedBytes, 0);
-  const count = f.resources.length;
-  assert.throws(
-    () =>
-      new NativeRasterWorkPartitions(f.device, {
-        work: f.frame.geometry.meshletWork,
-        metadata: f.frame.geometry.arena,
-        publication: f.publication,
-        capacity: 1e9,
-        meshletWordBase: 0,
-        generation: 7,
-      }),
-    /capacity/,
-  );
-  assert.equal(f.resources.length, count);
-  const pending = new NativeVisibilityPass(f.device, input);
-  pending.destroy();
-  await assert.rejects(pending.ready, /stopped|cancelled/);
-  await f.publication.retire(Promise.resolve());
-  f.registry.destroy();
-});
-
-test("native visibility snapshots asynchronous descriptors and rejects invalid profiles before allocating", async () => {
-  const f = fixture();
-  await f.publication.ready;
-  f.publication.commit();
-  const view = new Uint8Array(192);
-  new Uint32Array(view.buffer)[38] = 7;
-  const input = {
-    geometry: f.frame.geometry,
-    publication: f.publication,
-    capacity: 1,
-    generation: 7,
-    view,
-  };
-  const owner = new NativeVisibilityPass(f.device, input);
-  input.geometry.source[0] = 100;
-  new Float32Array(view.buffer)[0] = NaN;
-  await owner.ready;
-  assert.equal(owner.input.geometry.source[0], 0);
-  assert.equal(owner.input.publication.rasterClasses[0].program, null);
-  assert.equal(new Float32Array(owner.input.view.buffer)[0], 0);
-  owner.destroy();
-  const count = f.resources.length;
-  assert.throws(() => new NativeVisibilityPass(f.device, input), /finite/);
-  assert.equal(f.resources.length, count);
-  new Float32Array(view.buffer)[0] = 0;
-  f.device.limits.maxStorageBuffersPerShaderStage = 1;
-  assert.throws(() => new NativeVisibilityPass(f.device, input), /stage resources/);
-  assert.equal(f.resources.length, count);
-  await f.publication.retire(Promise.resolve());
-  f.registry.destroy();
-});
-
-test("VSM complete Cartesian domain and borrowed source bounds are rejected before partition allocation", async () => {
-  const f = fixture();
-  await f.publication.ready;
-  f.publication.commit();
-  const pairs = f.device.createBuffer({ size: 48, usage: GPUBufferUsage.STORAGE });
-  const bounds = f.device.createBuffer({ size: 48, usage: GPUBufferUsage.STORAGE });
-  const input = {
-    work: pairs,
-    metadata: f.frame.geometry.arena,
-    publication: f.publication,
-    capacity: 1,
-    meshletWordBase: 0,
-    generation: 7,
-    caster: {
-      source: f.frame.geometry.meshletWork,
-      bounds,
-      sourceCapacity: 1,
-      pairCapacity: 1,
-      dirtyCapacity: 900,
-    },
-  };
-  const count = f.resources.length;
-  for (const caster of [
-    { ...input.caster, sourceCapacity: 4772186 },
-    { ...input.caster, sourceCapacity: 1.5 },
-    { ...input.caster, pairCapacity: 0 },
-    { ...input.caster, sourceCapacity: 2 },
-    { ...input.caster, bounds: { size: 16, usage: GPUBufferUsage.STORAGE } },
-  ]) {
-    assert.throws(() => new NativeRasterWorkPartitions(f.device, { ...input, caster }), /u32|complete/);
-    assert.equal(f.resources.length, count, "invalid full support domain allocated partition storage");
-  }
-  await f.publication.retire(Promise.resolve());
-  f.registry.destroy();
-});
-
-
 test("Product native programs close only their geometry and enabled GI consumers", () => {
   const builder = new AppearanceGraphBuilder();
   builder.output("baseColor", builder.constant([0.2, 0.3, 0.4]));
   const program = lowerNativeMaterial(compileAppearanceGraph(builder.build()));
-  const profile = { compact: true, productGeometry: true, unlit: false,
+  const profile = { compact: true,  unlit: false,
     reactive: true, finalPixel: true, physicalSun: false };
   const native = nativeSurfaceDescriptor(program, [], profile).source;
   assert.doesNotMatch(native, /source_geometry: GpuGeometryRecord/);
   assert.doesNotMatch(native, /fn scgi_native_irradiance/);
   assert.doesNotMatch(native, /fn native_geometry_input\(/);
-  assert.equal((native.match(/geometry_complete_resolved\(decoded, work, instance\)/g) ?? []).length, 2);
+  assert.equal((native.match(/geometry_complete_resolved\(decoded, work, instance\)/g) ?? []).length, 1);
   assert.match(native, /fn native_recover_winner/);
   assert.doesNotMatch(native, /fn geometry_complete_attributes/);
   const gi = nativeSurfaceDescriptor(program, [], { ...profile, surfelGi: true }).source;

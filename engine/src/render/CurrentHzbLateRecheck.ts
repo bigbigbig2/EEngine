@@ -4,7 +4,8 @@ import {
   sanitizeReverseZDepth,
   type HzbLevel,
 } from "./HzbReference.js";
-/** Historical CPU reference only. Production uses TemporalOcclusionWork. */
+/** Historical CPU reference only. Production uses ViewGeometryExecution's
+ * subtree continuations and same-frame recovery against the current HZB. */
 export const CURRENT_HZB_LATE_RECHECK_ABI_VERSION = 1;
 export const CURRENT_HZB_LATE_RECHECK_RECORD_STRIDE = 32;
 export const CURRENT_HZB_LATE_RECHECK_HEADER_STRIDE = 32;

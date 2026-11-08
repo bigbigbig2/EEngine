@@ -67,7 +67,7 @@ verifies:
 
 # EEngine Offline Asset Compiler：Exact 优先的统一资产编译与发布
 
-2026-11-06 范围补充：Geometry/Query 生成、Geometry 发布/恢复及其运行时消费的本轮目标统一转至[离线 cook 与运行时虚拟几何重构设计](eengine-geometry-cook-runtime-reconstruction-2026-11.md)及[执行计划](../implementation/eengine-geometry-cook-runtime-reconstruction-execution-2026-11.md)。该重构尚未实施；本文既有事实与原执行记录保留，纹理、材质及通用 Offline/CAS 职责继续有效。不得据新设计假定旧包已迁移或立即重跑全场景。
+2026-11-07 范围更新：Geometry/Query 生成、产品/发布/恢复与运行时消费的未来目标统一由[虚拟几何新设计](eengine-virtual-geometry-reconstruction-2026-11.md)及[执行计划](../implementation/eengine-virtual-geometry-reconstruction-execution-2026-11.md)定义。新设计尚未实施；上一版 Geometry 的实施与实测已归历史，不因新文档抹除。本文既有事实与原执行记录保留，纹理、材质及通用 Offline/CAS 职责继续有效。不得据新设计假定旧包已迁移或立即重跑全场景。
 
 日期：2026-11-01。源码基线：`bc50a6398d1328c959c13d8373aa3defaf910293`，北京时间14:44:19。本文定义目标与取舍，不证明实现、移植、画质或性能通过；唯一实施状态见[执行计划](../implementation/eengine-offline-asset-compiler-execution-2026-11.md)，固定来源与采用边界见[来源账本](../porting/renderer.md#offline-asset-compiler-research-2026-11-01)。
 

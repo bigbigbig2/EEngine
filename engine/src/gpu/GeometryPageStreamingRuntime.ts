@@ -1,13 +1,9 @@
 import type { GPUCommandContext } from "../framegraph/GPUCommandContext.js";
+import { geometryDemandSnapshot, type GeometryDemandSnapshot } from "./GeometryDemandSnapshot.js";
 import { VSM_RASTER_STATUS_LIVE_BYTES } from "./GpuVsmGeometryAbi.js";
 import type { GeometryQueryCut } from "./GeometryQueryCut.js";
 import type { GeometryProductRevisionSourceV1 } from "../assets/geometry-product/GeometryProductV1.js";
-import {
-  GPU_MESHLET_WORK_QUEUE_HEADER_STRIDE,
-  GPU_MESHLET_WORK_QUEUE_HEADER_OFFSETS,
-  unpackGpuMeshletWorkQueueHeader,
-  type GpuMeshletWorkQueueHeaderCpu
-} from "./GpuMeshletRasterWorkAbi.js";
+import { VIEW_GEOMETRY_CONTROL_BYTES, viewGeometryControlSnapshot, type ViewGeometryControlSnapshot } from "./ViewGeometryAbi.js";
 import {
   GpuGeometryDemandReadbackRingV1,
   type GpuGeometryDemandReadbackRingOptionsV1
@@ -41,6 +37,8 @@ export interface GeometryPageStreamingRuntimeOptionsV1 {
   readonly publicationBatchPages?: number;
   readonly publicationIntervalMs?: number;
   readonly maxPublicationWaitMs?: number;
+  /** All View/world feedback rings on this device-local controller. */
+  readonly maxFeedbackBytes?: number;
 }
 
 export interface GeometryPageStreamingPollEvidenceV1 {
@@ -55,6 +53,12 @@ export interface GeometryPageStreamingPollEvidenceV1 {
 }
 
 export interface GeometryPageStreamingRuntimeEvidenceV1 {
+  readonly feedbackMemory: Readonly<{
+    allocatedBytes: number;
+    limitBytes: number;
+    activeContexts: number;
+    retiringContexts: number;
+  }>;
   readonly readback: Readonly<{ submitted: number; overflow: number; inUse: number; ready: number }>;
   readonly shadowReadback?: Readonly<{ submitted: number; overflow: number; inUse: number; ready: number }>;
   readonly scheduler: GeometryPageSchedulerEvidenceV1;
@@ -64,7 +68,7 @@ export interface GeometryPageStreamingRuntimeEvidenceV1 {
   readonly workStatus?: Readonly<{
     frameIndex: number;
     shadow: boolean;
-    header: Readonly<GpuMeshletWorkQueueHeaderCpu>;
+    header: Readonly<ViewGeometryControlSnapshot>;
   }>;
   readonly products: readonly VirtualGeometryResidencyEvidenceV1[];
   /** Last revision observed by production consumers; sampling evidence must
@@ -107,18 +111,57 @@ export interface GeometryPageStreamingRuntimeEvidenceV1 {
  * Connects the GPU demand producer to delayed CPU scheduling and the existing
  * Product residency owner.  It has no visibility or draw-list responsibilities.
  */
+const DEFAULT_MAIN_CONTEXT = Object.freeze({});
+const DEFAULT_SHADOW_CONTEXT = Object.freeze({});
+interface GeometryFeedbackContext {
+  readonly identity: object;
+  readonly shadow: boolean;
+  world?: object;
+  readonly demand: GpuGeometryDemandReadbackRingV1;
+  snapshot?: GeometryDemandSnapshot;
+  readonly receipts: Map<number, GeometryDemandSnapshot>;
+  work?: GpuGeometryDemandReadbackRingV1;
+  cost?: GpuGeometryDemandReadbackRingV1;
+  costFrame: number;
+  costScale: number;
+  shadowValid: boolean;
+  shadowLimited: boolean;
+  readonly commands: Set<GPUCommandContext>;
+  bytes: number;
+  retired: boolean;
+  frame: number;
+  epoch: number;
+  lastAttempt: number;
+  complete: boolean;
+  evictionFrame: number;
+  qualityTargetUnmet: boolean;
+}
+
 export class GeometryPageStreamingRuntimeV1 {
   readonly #device: GPUDevice;
-  readonly #readback: GpuGeometryDemandReadbackRingV1;
-  #shadowReadback: GpuGeometryDemandReadbackRingV1 | null = null;
-  #workReadback: GpuGeometryDemandReadbackRingV1 | null = null;
-  #shadowWorkReadback: GpuGeometryDemandReadbackRingV1 | null = null;
+  readonly #contexts = new Map<object, GeometryFeedbackContext>();
+  readonly #retiredContexts = new Set<GeometryFeedbackContext>();
+  readonly #readbackOptions: GeometryPageStreamingRuntimeOptionsV1["readback"];
+  readonly #maxFeedbackBytes: number;
+  #feedbackBytes = 0;
   #workStatus: GeometryPageStreamingRuntimeEvidenceV1["workStatus"];
   readonly #scheduler: GeometryPageSchedulerV1;
   #residency: VirtualGeometryResidency;
   readonly #residencies = new Map<number, VirtualGeometryResidency>();
   readonly #publicationSubscriptions = new Map<number, () => void>();
+  readonly #dirtyResidencies = new Set<VirtualGeometryResidency>();
+  readonly #queryConsumers = new Map<object, Map<number, ReadonlySet<number>>>();
+  readonly #queryCuts = new Map<object, Map<number, GeometryQueryCut>>();
+  readonly #queryReferences = new Map<number, Map<number, number>>();
+  readonly #workSubscriptions = new Map<number, () => void>();
   #pollTail: Promise<unknown> = Promise.resolve();
+  readonly #completionPolls = new Map<
+    number,
+    {
+      completion: PromiseLike<void>;
+      poll: Promise<GeometryPageStreamingPollEvidenceV1>;
+    }
+  >();
   #lastError: string | null = null;
   #allocationBlockedPumps = 0;
   #allocationPressure: string | null = null;
@@ -133,7 +176,6 @@ export class GeometryPageStreamingRuntimeV1 {
   readonly #publicationIntervalMs: number;
   readonly #maxPublicationWaitMs: number;
   #lastPublicationAt = -Infinity;
-  #costReadback: GpuGeometryDemandReadbackRingV1 | null = null;
   #costScale = 1;
   #costFrame = -1;
   #dirtyPages = 0;
@@ -143,65 +185,71 @@ export class GeometryPageStreamingRuntimeV1 {
   #shadowLimited = false;
   #shadowStatus: GeometryPageStreamingRuntimeEvidenceV1["publication"]["shadowStatus"] = null;
   #observeConvergence = true;
+  readonly #worldConvergence = new WeakMap<object, boolean>();
 
-  observeConvergence(enabled: boolean): void {
-    this.#observeConvergence = enabled;
+  observeConvergence(enabled: boolean, world?: object): void {
+    if (world) this.#worldConvergence.set(world, enabled);
+    else this.#observeConvergence = enabled;
   }
-  refinementState() {
-    const scheduler = this.#scheduler.refinementState();
+  refinementState(consumer?: object, world?: object) {
+    const main = consumer === undefined ? undefined : this.#contexts.get(consumer);
+    const scheduler =
+      world !== undefined
+        ? this.#scheduler.refinementStateForWorld(world)
+        : this.#scheduler.refinementState(consumer, main?.world);
+    let mainCount = 0,
+      shadowCount = 0;
+    let mainFrame = Infinity,
+      shadowFrame = Infinity,
+      vsmFrame = Infinity;
+    let mainComplete = true,
+      shadowComplete = true,
+      vsmValid = true;
+    let qualityTargetUnmet = false,
+      vsmLimited = false;
+    for (const context of this.#contexts.values()) {
+      if (
+        world !== undefined
+          ? context.world !== world
+          : consumer !== undefined &&
+            context.identity !== consumer &&
+            !(context.shadow && context.world === main?.world)
+      )
+        continue;
+      qualityTargetUnmet ||= context.qualityTargetUnmet;
+      if (context.shadow) {
+        shadowCount++;
+        shadowFrame = Math.min(shadowFrame, context.frame);
+        shadowComplete &&= context.complete;
+        vsmFrame = Math.min(vsmFrame, context.costFrame);
+        vsmValid &&= context.shadowValid;
+        vsmLimited ||= context.shadowLimited;
+      } else {
+        mainCount++;
+        mainFrame = Math.min(mainFrame, context.frame);
+        mainComplete &&= context.complete;
+      }
+    }
     return {
       ...scheduler,
       error: this.#lastError ?? scheduler.error ?? this.#allocationPressure,
-      mainFrame: this.#mainFeedbackFrame,
-      mainComplete: this.#mainFeedbackComplete,
-      shadowFrame: this.#shadowFeedbackFrame,
-      shadowComplete: this.#shadowFeedbackComplete,
-      vsmFrame: this.#costFrame,
-      vsmValid: this.#shadowValid,
-      vsmLimited: this.#shadowLimited
+      qualityTargetUnmet,
+      mainFrame: mainCount ? mainFrame : -1,
+      mainComplete: mainCount > 0 && mainComplete,
+      shadowFrame: shadowCount ? shadowFrame : -1,
+      shadowComplete: shadowCount > 0 && shadowComplete,
+      vsmFrame: shadowCount ? vsmFrame : -1,
+      vsmValid: shadowCount > 0 && vsmValid,
+      vsmLimited
     };
   }
   #contentRevision = 0;
-  readonly #observedContentRevisions = new Map<VirtualGeometryResidency, number>();
-  readonly #observedPublicationStates = new Map<VirtualGeometryResidency, boolean>();
-  /** Observe actual owners, including public upload/retire calls outside the scheduler.
-   * No demand readback advances this identity; steady reads allocate nothing. */
   get contentRevision(): number {
-    const includesPrimary = this.#residencies.has(this.#residency.productGeneration);
-    const count = this.#residencies.size + (includesPrimary ? 0 : 1);
-    let changed = this.#observedContentRevisions.size !== count;
-    if (
-      !includesPrimary &&
-      (this.#observedContentRevisions.get(this.#residency) !== this.#residency.contentRevision ||
-        this.#observedPublicationStates.get(this.#residency) !== this.#residency.publicationActive)
-    ) {
-      changed = true;
-    }
-    for (const residency of this.#residencies.values()) {
-      if (
-        this.#observedContentRevisions.get(residency) !== residency.contentRevision ||
-        this.#observedPublicationStates.get(residency) !== residency.publicationActive
-      ) {
-        changed = true;
-      }
-    }
-    if (changed) {
-      if (this.#contentRevision >= 0xfffffffe) {
-        throw new RangeError("Geometry content revision exhausted");
-      }
-      this.#contentRevision++;
-      this.#observedContentRevisions.clear();
-      this.#observedPublicationStates.clear();
-      if (!includesPrimary) {
-        this.#observedContentRevisions.set(this.#residency, this.#residency.contentRevision);
-        this.#observedPublicationStates.set(this.#residency, this.#residency.publicationActive);
-      }
-      for (const residency of this.#residencies.values()) {
-        this.#observedContentRevisions.set(residency, residency.contentRevision);
-        this.#observedPublicationStates.set(residency, residency.publicationActive);
-      }
-    }
     return this.#contentRevision;
+  }
+  private contentChanged(): void {
+    if (this.#contentRevision >= 0xfffffffe) throw new RangeError("Geometry content revision exhausted");
+    this.#contentRevision++;
   }
 
   constructor(
@@ -234,10 +282,11 @@ export class GeometryPageStreamingRuntimeV1 {
           maxInFlightBytes: 64 * 1024 * 1024
         }
       );
-    this.#readback = new GpuGeometryDemandReadbackRingV1({
-      device,
-      ...(options.readback ?? {})
-    });
+    this.#readbackOptions = options.readback;
+    this.#maxFeedbackBytes = options.maxFeedbackBytes ?? 16 * 1024 ** 2;
+    if (!Number.isSafeInteger(this.#maxFeedbackBytes) || this.#maxFeedbackBytes < 1) {
+      throw new RangeError("Geometry feedback capacity must be positive");
+    }
     // Cancel IO and mapping ownership at loss, not later during replay. Source
     // ownership remains with Product residency/checkpoint for recovery retries.
     const runtime = new WeakRef(this);
@@ -259,8 +308,21 @@ export class GeometryPageStreamingRuntimeV1 {
   }
 
   /** Applies delayed camera/IO/GPU/frame pressure without changing Product identity. */
-  updatePressure(pressure: GeometryPageSchedulerPressureV1): GeometryPageSchedulerBudgetV1 {
+  updatePressure(
+    pressure: GeometryPageSchedulerPressureV1,
+    frameIndex = 0,
+    consumer: object = DEFAULT_MAIN_CONTEXT,
+    world?: object
+  ): GeometryPageSchedulerBudgetV1 {
     this.assertAlive();
+    const context = this.context(consumer, false, world);
+    if (pressure.cameraState === "cut") {
+      context.epoch = Math.max(context.epoch, frameIndex);
+      context.evictionFrame = -1;
+      context.snapshot?.setEpoch(context.epoch);
+      context.complete = false;
+      this.#scheduler.beginViewEpoch(frameIndex, consumer);
+    }
     return this.#scheduler.setPressure(pressure);
   }
 
@@ -282,7 +344,10 @@ export class GeometryPageStreamingRuntimeV1 {
     }
     const registerSource = () => {
       this.#scheduler.registerProduct(residency.productTableSlot, generation, source, {
-        sourceOwnership: "external"
+        sourceOwnership: "external",
+        renderDependencies: (pageId) => residency.renderDependencyPages(pageId),
+        queryReady: (pageId) => residency.queryPageReady(pageId)
+        ,preparePage: (page) => residency.preparePageForUpload(page)
       });
     };
     // Validate IO budgets before publication, including dormant/candidate sources.
@@ -291,9 +356,18 @@ export class GeometryPageStreamingRuntimeV1 {
       this.#scheduler.unregisterProduct(generation);
     }
     this.#residencies.set(generation, residency);
+    this.#dirtyResidencies.add(residency);
+    const work = residency.workChanged.subscribe(() => this.#dirtyResidencies.add(residency));
+    const content = residency.contentChanged.subscribe(() => this.contentChanged());
+    this.#workSubscriptions.set(generation, () => {
+      work();
+      content();
+    });
+    this.contentChanged();
     this.#publicationSubscriptions.set(
       generation,
       residency.publicationChanged.subscribe((state) => {
+        this.contentChanged();
         if (state === "active") {
           registerSource();
           return;
@@ -301,10 +375,14 @@ export class GeometryPageStreamingRuntimeV1 {
         // Cancel reads and drop verified bytes before a source/slot can retire.
         residency.releaseStagedPages(this.#scheduler.stagedPageIds(generation));
         this.#scheduler.unregisterProduct(generation);
+        this.forgetQueryProduct(generation);
         if (state === "destroyed") {
           this.#residencies.delete(generation);
           this.#publicationSubscriptions.get(generation)?.();
           this.#publicationSubscriptions.delete(generation);
+          this.#workSubscriptions.get(generation)?.();
+          this.#workSubscriptions.delete(generation);
+          this.#dirtyResidencies.delete(residency);
         }
       })
     );
@@ -316,9 +394,14 @@ export class GeometryPageStreamingRuntimeV1 {
     if (this.#residencies.get(generation) !== residency) return;
     residency.releaseStagedPages(this.#scheduler.stagedPageIds(generation));
     this.#scheduler.unregisterProduct(generation);
+    this.forgetQueryProduct(generation);
     this.#publicationSubscriptions.get(generation)?.();
     this.#publicationSubscriptions.delete(generation);
     this.#residencies.delete(generation);
+    this.#workSubscriptions.get(generation)?.();
+    this.#workSubscriptions.delete(generation);
+    this.#dirtyResidencies.delete(residency);
+    this.contentChanged();
     if (this.#residency === residency) {
       this.#residency = this.#residencies.values().next().value ?? residency;
     }
@@ -333,23 +416,68 @@ export class GeometryPageStreamingRuntimeV1 {
     return this.requestQueryPages(residency, residency.queryCoveragePages(), nowMs);
   }
 
+  private forgetQueryProduct(generation: number): void {
+    this.#queryReferences.delete(generation);
+    for (const [consumer, products] of this.#queryConsumers) {
+      products.delete(generation);
+      if (products.size === 0) this.#queryConsumers.delete(consumer);
+    }
+    for (const [consumer, cuts] of this.#queryCuts) {
+      cuts.delete(generation);
+      if (cuts.size === 0) this.#queryCuts.delete(consumer);
+    }
+  }
+
   /** Delayed GPU world demand feeds the existing scheduler. It does not
    * participate in raster/shadow feedback completeness or eviction aging. */
   requestQueryCut(
     residency: VirtualGeometryResidency,
     cut: GeometryQueryCut,
-    nowMs = performance.now()
+    nowMs = performance.now(),
+    consumer: object = residency
   ): number {
     if (cut.descriptor !== residency.descriptor) {
       throw new Error("Query streaming cut belongs to a different Product");
     }
-    return this.requestQueryPages(residency, cut.pages, nowMs);
+    let cuts = this.#queryCuts.get(consumer);
+    if (cuts?.get(residency.productGeneration) === cut) return 0;
+    const requested = this.requestQueryPages(residency, cut.pages, nowMs, consumer);
+    if (!cuts) this.#queryCuts.set(consumer, (cuts = new Map()));
+    cuts.set(residency.productGeneration, cut);
+    return requested;
+  }
+
+  /** Withdraw one query controller's intent without cancelling another View's
+   * exact demand, or main/shadow consumers of the same physical page. */
+  withdrawQueryConsumer(consumer: object): void {
+    const products = this.#queryConsumers.get(consumer);
+    if (!products) return;
+    for (const [generation, pages] of products) this.releaseQueryPages(generation, pages);
+    this.#queryConsumers.delete(consumer);
+    this.#queryCuts.delete(consumer);
+  }
+
+  private releaseQueryPages(generation: number, pages: Iterable<number>): void {
+    const references = this.#queryReferences.get(generation);
+    if (!references) return;
+    const withdrawn: number[] = [];
+    for (const page of pages) {
+      const count = references.get(page)! - 1;
+      if (count > 0) references.set(page, count);
+      else {
+        references.delete(page);
+        withdrawn.push(page);
+      }
+    }
+    if (references.size === 0) this.#queryReferences.delete(generation);
+    this.#scheduler.withdrawQueryPages(generation, withdrawn);
   }
 
   private requestQueryPages(
     residency: VirtualGeometryResidency,
     pages: readonly number[],
-    nowMs: number
+    nowMs: number,
+    consumer: object = residency
   ): number {
     this.assertAlive();
     if (this.#residencies.get(residency.productGeneration) !== residency || !residency.publicationActive) {
@@ -358,9 +486,22 @@ export class GeometryPageStreamingRuntimeV1 {
     if (!Number.isFinite(nowMs) || nowMs < 0) {
       throw new RangeError("Query prefetch time must be finite and nonnegative");
     }
+    const generation = residency.productGeneration;
+    let products = this.#queryConsumers.get(consumer);
+    if (!products) this.#queryConsumers.set(consumer, (products = new Map()));
+    const previous = products.get(generation) ?? new Set<number>();
+    const next = new Set(pages);
+    this.releaseQueryPages(
+      generation,
+      [...previous].filter((page) => !next.has(page))
+    );
+    let references = this.#queryReferences.get(generation);
+    if (!references) this.#queryReferences.set(generation, (references = new Map()));
+    for (const page of next) if (!previous.has(page)) references.set(page, (references.get(page) ?? 0) + 1);
+    products.set(generation, next);
     const demands = [];
     for (const pageId of pages) {
-      if (residency.pageLocation(pageId) !== undefined) {
+      if (residency.pageLocation(pageId) !== undefined && residency.queryPageReady(pageId)) {
         continue;
       }
       demands.push({
@@ -370,7 +511,8 @@ export class GeometryPageStreamingRuntimeV1 {
         priority: 0xffff,
         currentViewMissing: false,
         shadow: false,
-        predictive: true
+        predictive: false,
+        query: true
       });
     }
     this.#scheduler.ingestDemands(demands, nowMs);
@@ -398,76 +540,226 @@ export class GeometryPageStreamingRuntimeV1 {
       }
       const location = residency.pageLocation(pageId);
       if (location === undefined) continue;
-      if ((location.flags & GEOMETRY_PAGE_LOCATION_PINNED) !== 0) {
+      if (residency.pagePinned(pageId)) {
         throw new Error(`Geometry page ${pageId} is pinned and cannot be evicted`);
       }
       residency.beginRetirePage(pageId);
     }
   }
 
-  /** Encodes demand feedback into the current frame submission. */
+  private context(identity: object, shadow: boolean, world?: object): GeometryFeedbackContext {
+    const existing = this.#contexts.get(identity);
+    if (existing) {
+      if (
+        existing.shadow !== shadow ||
+        (world !== undefined && existing.world !== undefined && existing.world !== world)
+      ) {
+        throw new Error("Geometry feedback identity changed context/world");
+      }
+      existing.world ??= world;
+      if (world) this.#scheduler.registerContextWorld(identity, world);
+      return existing;
+    }
+    const bytes =
+      (this.#readbackOptions?.slotCount ?? 3) * (this.#readbackOptions?.bytesPerSlot ?? 256 * 1024);
+    if (this.#feedbackBytes + bytes > this.#maxFeedbackBytes) {
+      throw new RangeError("Geometry View/world feedback rings exceed their shared capacity");
+    }
+    const context: GeometryFeedbackContext = {
+      identity,
+      shadow,
+      world,
+      demand: new GpuGeometryDemandReadbackRingV1({ device: this.#device, ...this.#readbackOptions }),
+      receipts: new Map(),
+      commands: new Set(),
+      bytes,
+      retired: false,
+      frame: -1,
+      epoch: 0,
+      lastAttempt: -1,
+      complete: false,
+      evictionFrame: -1,
+      qualityTargetUnmet: false,
+      costFrame: -1,
+      costScale: 1,
+      shadowValid: false,
+      shadowLimited: false
+    };
+    this.#contexts.set(identity, context);
+    if (world) this.#scheduler.registerContextWorld(identity, world);
+    this.#feedbackBytes += bytes;
+    return context;
+  }
+
+  private retainContext(context: GeometryFeedbackContext, command: GPUCommandContext): void {
+    if (context.commands.has(command)) return;
+    context.commands.add(command);
+    const release = () => {
+      context.commands.delete(command);
+      if (context.retired && context.commands.size === 0) this.destroyContext(context);
+    };
+    command.observeSubmission({
+      submitted: (fence) => {
+        void fence.then(release, release);
+      },
+      aborted: release,
+      failed: (error) => {
+        this.#lastError = String(error);
+      }
+    });
+  }
+
+  private destroyContext(context: GeometryFeedbackContext): void {
+    if (context.bytes === 0) return;
+    context.demand.destroy();
+    for (const [frame, snapshot] of context.receipts) snapshot.acknowledge(frame);
+    context.receipts.clear();
+    context.snapshot = undefined;
+    context.work?.destroy();
+    context.cost?.destroy();
+    this.#feedbackBytes -= context.bytes;
+    context.bytes = 0;
+    this.#retiredContexts.delete(context);
+  }
+
+  releaseDemandContext(identity: object): void {
+    const context = this.#contexts.get(identity);
+    if (!context) return;
+    this.#contexts.delete(identity);
+    context.retired = true;
+    this.#retiredContexts.add(context);
+    if (context.shadow) this.#scheduler.releaseShadow(identity);
+    else this.#scheduler.releaseView(identity);
+    if (context.commands.size === 0) this.destroyContext(context);
+    this.updateFeedbackSummary();
+  }
+
+  releaseWorldDemand(world: object): void {
+    for (const context of [...this.#contexts.values()]) {
+      if (context.world === world || context.identity === world) this.releaseDemandContext(context.identity);
+    }
+  }
+
+  beginShadowEpoch(consumer: object, frameIndex: number): void {
+    const context = this.context(consumer, true, consumer);
+    context.epoch = Math.max(context.epoch, frameIndex);
+    context.evictionFrame = -1;
+    context.snapshot?.setEpoch(context.epoch);
+    context.complete = false;
+    context.shadowValid = false;
+    this.#scheduler.releaseShadow(consumer);
+    this.#scheduler.registerContextWorld(consumer, consumer);
+  }
+
+  /** Copies each View independently into its delayed ring in the ordinary frame. */
   encodeDemandReadback(
+    command: GPUCommandContext,
+    demandBuffer: GPUBuffer,
+    frameIndex: number,
+    consumer: object = DEFAULT_MAIN_CONTEXT
+  ): number | undefined {
+    this.assertAlive();
+    const context = this.context(consumer, false);
+    this.retainContext(context, command);
+    context.lastAttempt = frameIndex;
+    return this.encodeFeedbackWindow(context, command, demandBuffer, frameIndex);
+  }
+
+  private encodeFeedbackWindow(
+    context: GeometryFeedbackContext,
     command: GPUCommandContext,
     demandBuffer: GPUBuffer,
     frameIndex: number
   ): number | undefined {
-    this.assertAlive();
-    const slot = this.#readback.encode(command.gpu_encoder, demandBuffer, frameIndex);
-    if (slot !== undefined) {
-      command.onFinished.addOne(() => this.#readback.commit(slot));
-      command.onAborted.addOne(() => this.#readback.cancel(slot));
+    const snapshot = geometryDemandSnapshot(demandBuffer);
+    if (snapshot) {
+      context.snapshot = snapshot;
+      snapshot.observe(command, frameIndex);
+      snapshot.setEpoch(context.epoch);
+      if (!snapshot.reserve(frameIndex)) return undefined;
     }
+    let slot: number | undefined;
+    try {
+      slot = context.demand.encode(command.gpu_encoder, demandBuffer, frameIndex);
+    } catch (error) {
+      snapshot?.acknowledge(frameIndex);
+      throw error;
+    }
+    if (slot === undefined) {
+      snapshot?.acknowledge(frameIndex);
+      return undefined;
+    }
+    if (snapshot) context.receipts.set(frameIndex, snapshot);
+    command.onFinished.addOne(() => context.demand.commit(slot));
+    command.onAborted.addOne(() => {
+      context.demand.cancel(slot);
+      context.receipts.delete(frameIndex);
+      snapshot?.acknowledge(frameIndex);
+    });
     return slot;
   }
 
-  /** Bounded work needs mandatory failure feedback, independent of optional counters.
-   * Copies only the finalized header in the existing submit; never controls current work. */
+  /** Mandatory final-cut status is independent for every View/shadow context. */
   encodeWorkStatusReadback(
     command: GPUCommandContext,
     work: GPUBuffer,
     frameIndex: number,
-    shadow = false
+    shadow = false,
+    consumer: object = shadow ? DEFAULT_SHADOW_CONTEXT : DEFAULT_MAIN_CONTEXT
   ): void {
     this.assertAlive();
-    if (shadow) {
-      this.#shadowWorkReadback ??= new GpuGeometryDemandReadbackRingV1({
+    const context = this.context(consumer, shadow, shadow ? consumer : undefined);
+    this.retainContext(context, command);
+    if (!context.work) {
+      const bytes = 3 * VIEW_GEOMETRY_CONTROL_BYTES;
+      if (this.#feedbackBytes + bytes > this.#maxFeedbackBytes)
+        throw new RangeError("Geometry work feedback exceeds capacity");
+      context.work = new GpuGeometryDemandReadbackRingV1({
         device: this.#device,
-        bytesPerSlot: GPU_MESHLET_WORK_QUEUE_HEADER_STRIDE
+        bytesPerSlot: VIEW_GEOMETRY_CONTROL_BYTES
       });
-    } else {
-      this.#workReadback ??= new GpuGeometryDemandReadbackRingV1({
-        device: this.#device,
-        bytesPerSlot: GPU_MESHLET_WORK_QUEUE_HEADER_STRIDE
-      });
+      context.bytes += bytes;
+      this.#feedbackBytes += bytes;
     }
-    const ring = (shadow ? this.#shadowWorkReadback : this.#workReadback)!;
-    const slot = ring.encode(command.gpu_encoder, work, frameIndex, GPU_MESHLET_WORK_QUEUE_HEADER_STRIDE);
+    const ring = context.work;
+    const slot = ring.encode(command.gpu_encoder, work, frameIndex, VIEW_GEOMETRY_CONTROL_BYTES);
     if (slot !== undefined) {
       command.onFinished.addOne(() => ring.commit(slot));
       command.onAborted.addOne(() => ring.cancel(slot));
     }
   }
 
-  /** Encodes one directional/Product shadow demand queue into a separate delayed ring. */
   encodeShadowDemandReadback(
     command: GPUCommandContext,
     demandBuffer: GPUBuffer,
-    frameIndex: number
+    frameIndex: number,
+    consumer: object = DEFAULT_SHADOW_CONTEXT
   ): number | undefined {
     this.assertAlive();
-    // A full ring drops a snapshot, not the fact that shadows still consume
-    // resident pages. Keep incomplete shadow feedback protective under pressure.
+    const context = this.context(consumer, true, consumer);
+    this.retainContext(context, command);
+    context.lastAttempt = frameIndex;
     this.#lastShadowAttemptedFrame = Math.max(this.#lastShadowAttemptedFrame, frameIndex);
-    this.#shadowReadback ??= new GpuGeometryDemandReadbackRingV1({
-      device: this.#device
+    return this.encodeFeedbackWindow(context, command, demandBuffer, frameIndex);
+  }
+
+  private updateFeedbackSummary(): void {
+    const main = [...this.#contexts.values()].filter((context) => !context.shadow);
+    const shadow = [...this.#contexts.values()].filter((context) => context.shadow);
+    const summary = (contexts: readonly GeometryFeedbackContext[]) => ({
+      frame: contexts.length ? Math.min(...contexts.map((context) => context.frame)) : -1,
+      complete: contexts.length > 0 && contexts.every((context) => context.complete)
     });
-    const ring = this.#shadowReadback;
-    const slot = ring.encode(command.gpu_encoder, demandBuffer, frameIndex);
-    if (slot !== undefined) {
-      command.onFinished.addOne(() => ring.commit(slot));
-      command.onAborted.addOne(() => ring.cancel(slot));
-    }
-    return slot;
+    const mains = summary(main),
+      shadows = summary(shadow);
+    this.#mainFeedbackFrame = mains.frame;
+    this.#mainFeedbackComplete = mains.complete;
+    this.#shadowFeedbackFrame = shadows.frame;
+    this.#shadowFeedbackComplete = shadows.complete;
+    this.#costScale = shadow.length ? Math.min(...shadow.map((context) => context.costScale)) : 1;
+    this.#shadowValid = shadow.length > 0 && shadow.every((context) => context.shadowValid);
+    this.#shadowLimited = shadow.some((context) => context.shadowLimited);
+    this.#costFrame = shadow.length ? Math.min(...shadow.map((context) => context.costFrame)) : -1;
   }
 
   /**
@@ -478,7 +770,7 @@ export class GeometryPageStreamingRuntimeV1 {
   preparePublication(command: GPUCommandContext, nowMs = performance.now()): number {
     this.assertAlive();
     let directExpired = false;
-    this.forEachResidency((residency) => {
+    for (const residency of this.#dirtyResidencies) {
       for (const page of residency.stagedPageIds) {
         const stagedAt = residency.stagedAtMs(page);
         if (stagedAt !== undefined && nowMs - stagedAt >= this.#maxPublicationWaitMs) {
@@ -486,7 +778,7 @@ export class GeometryPageStreamingRuntimeV1 {
           break;
         }
       }
-    });
+    }
     const opportunity =
       directExpired ||
       nowMs - this.#lastPublicationAt >= this.#publicationIntervalMs ||
@@ -510,9 +802,9 @@ export class GeometryPageStreamingRuntimeV1 {
       directRemaining -= batch.pageIds.length;
     }
     let publishedPages = 0;
-    this.forEachResidency((residency) => {
+    for (const residency of this.#dirtyResidencies) {
       if (!residency.publicationActive) {
-        return;
+        continue;
       }
       const generation = residency.productGeneration;
       const pages = [...(selected.get(generation) ?? [])];
@@ -533,7 +825,8 @@ export class GeometryPageStreamingRuntimeV1 {
         (page) => encoded.includes(page) || residency.pageLocation(page) !== undefined
       );
       if (scheduled.length === 0 && retiring.length === 0) {
-        return;
+        if (residency.stagedPageIds.length === 0) this.#dirtyResidencies.delete(residency);
+        continue;
       }
       command.onFinished.addOne(() => {
         this.#scheduler.commitPublication(generation, scheduled);
@@ -556,7 +849,7 @@ export class GeometryPageStreamingRuntimeV1 {
           );
         }
       });
-    });
+    }
     if (publishedPages > 0) {
       command.onFinished.addOne(() => {
         this.#lastPublicationAt = nowMs;
@@ -571,18 +864,30 @@ export class GeometryPageStreamingRuntimeV1 {
     allocation: GPUBuffer,
     rasterStatus: GPUBuffer,
     frameIndex: number,
-    failures?: GPUBuffer
+    failures: GPUBuffer,
+    consumer: object = DEFAULT_SHADOW_CONTEXT
   ): void {
-    if (frameIndex % 8 !== 0 || (!this.#scheduler.preparingPages && !this.#observeConvergence)) return;
-    this.#costReadback ??= new GpuGeometryDemandReadbackRingV1({
-      device: this.#device,
-      bytesPerSlot: 8 + VSM_RASTER_STATUS_LIVE_BYTES + 32
-    });
-    const ring = this.#costReadback;
+    if (
+      frameIndex % 8 !== 0 ||
+      (!this.#scheduler.preparingPages && !(this.#worldConvergence.get(consumer) ?? this.#observeConvergence))
+    )
+      return;
+    const context = this.context(consumer, true, consumer);
+    this.retainContext(context, command);
+    if (!context.cost) {
+      const bytesPerSlot = 8 + VSM_RASTER_STATUS_LIVE_BYTES + 32;
+      const bytes = 3 * bytesPerSlot;
+      if (this.#feedbackBytes + bytes > this.#maxFeedbackBytes)
+        throw new RangeError("Geometry shadow status exceeds feedback capacity");
+      context.cost = new GpuGeometryDemandReadbackRingV1({ device: this.#device, bytesPerSlot });
+      context.bytes += bytes;
+      this.#feedbackBytes += bytes;
+    }
+    const ring = context.cost;
     const slot = ring.encodeRegions(command.gpu_encoder, frameIndex, [
       { source: allocation, sourceOffset: 0, byteLength: 8 },
       { source: rasterStatus, sourceOffset: 0, byteLength: VSM_RASTER_STATUS_LIVE_BYTES },
-      ...(failures ? [{ source: failures, sourceOffset: 0, byteLength: 32 }] : [])
+      { source: failures, sourceOffset: 0, byteLength: 32 }
     ]);
     if (slot !== undefined) {
       command.onFinished.addOne(() => ring.commit(slot));
@@ -595,97 +900,69 @@ export class GeometryPageStreamingRuntimeV1 {
     // A frame completion is also the scheduler clock. This advances delayed
     // retries even when the GPU produced no new demand this frame.
     this.#scheduler.tick(nowMs);
-    if (this.#costReadback) {
-      const results = await this.#costReadback.poll(completedFrame);
+    let mappedSlots = 0,
+      consumedReadbacks = 0,
+      malformedReadbacks = 0;
+    for (const context of [...this.#contexts.values()]) {
+      // A preceding context's map may yield while another world retires.
+      // The snapshot is only an iteration list, never a lease on its rings.
       if (this.#destroyed) return this.cancelledPoll(completedFrame);
+      if (context.retired) continue;
+      if (context.cost) await this.consumeCost(context, completedFrame);
+      if (context.retired) continue;
+      if (context.work) await this.consumeWorkStatus(context, completedFrame);
+      if (context.retired) continue;
+      if (this.#destroyed) return this.cancelledPoll(completedFrame);
+      let results;
+      try {
+        results = await context.demand.poll(completedFrame);
+      } catch (error) {
+        // A failed map releases this ring's submitted siblings. Frozen windows
+        // remain intact and are exported again, without losing active requests.
+        for (const [frame, snapshot] of context.receipts) {
+          if (frame >= completedFrame) continue;
+          snapshot.acknowledge(frame);
+          context.receipts.delete(frame);
+        }
+        throw error;
+      }
+      if (this.#destroyed) return this.cancelledPoll(completedFrame);
+      if (context.retired) continue;
+      mappedSlots += results.length;
       for (const result of results) {
+        context.complete = false;
         try {
-          const words = new Uint32Array(result.bytes);
-          this.#costFrame = result.frameIndex;
-          this.#dirtyPages = words[0]!;
-          this.#selectedPages = words[1]!;
-          this.#trianglePageIncidences = words[11]! + words[13]! * 0x100000000;
-          this.#shadowStatus = Object.freeze({
-            allocationMisses: words[14]!,
-            evictions: words[15]!,
-            coarseMisses: words[17]!,
-            rasterFailure: words[2]!,
-            pendingPages: words[21]!,
-            sourceVertices: words[9]!,
-            sourceTriangles: words[10]!,
-            expectedChunks: words[3]!,
-            completedChunks: words[4]!,
-            rejectedTriangles: words[12]!
-          });
-          this.#shadowLimited = words[14] !== 0 || words[15] !== 0 || words[17] !== 0;
-          this.#shadowValid = words[0] === 0 && words[1] === 0 && !this.#shadowLimited && words[2] === 0;
-          const selected = Math.max(1, this.#selectedPages);
-          // Preserve the previous 4096 meshlet/page envelope while changing
-          // units to real unique vertices, triangles and triangle/page hits.
-          // These are conservative 256V/128T ABI ceilings, not GPU milliseconds.
-          const load = Math.max(
-            1,
-            this.#dirtyPages / selected,
-            words[9]! / (selected * 4096 * 256),
-            words[10]! / (selected * 4096 * 128),
-            this.#trianglePageIncidences / (selected * 4096 * 128)
+          const low = new DataView(result.bytes).getUint32(12, true);
+          // Export time cannot rejuvenate usage from an older frozen snapshot.
+          const sourceFrame = result.frameIndex - ((result.frameIndex - low) >>> 0);
+          if (sourceFrame < context.epoch) continue;
+          context.frame = sourceFrame;
+          const batch = this.#scheduler.ingestDemandReadback(
+            result.bytes,
+            nowMs,
+            sourceFrame,
+            context.identity
           );
-          const target = Math.max(0.125, 1 / Math.sqrt(load));
-          // Fast decrease, slow recovery. Missing samples retain the CPU model.
-          this.#costScale += (target - this.#costScale) * (target < this.#costScale ? 0.5 : 0.1);
+          context.complete = this.recordResidencyFeedback(batch, sourceFrame);
+          const completedSnapshot = context.receipts
+            .get(result.frameIndex)
+            ?.acknowledge(result.frameIndex, result.bytes);
+          if (completedSnapshot) {
+            context.evictionFrame = sourceFrame;
+            this.#scheduler.finishDemandSnapshot(context.identity, sourceFrame, context.shadow);
+          }
+          consumedReadbacks++;
+        } catch (error) {
+          this.#lastError = error instanceof Error ? error.message : String(error);
+          malformedReadbacks++;
         } finally {
-          this.#costReadback.release(result.slotIndex);
+          context.receipts.get(result.frameIndex)?.acknowledge(result.frameIndex);
+          context.receipts.delete(result.frameIndex);
+          context.demand.release(result.slotIndex);
         }
       }
     }
-    if (this.#workReadback) {
-      await this.consumeWorkStatus(this.#workReadback, completedFrame, false);
-    }
-    if (this.#shadowWorkReadback && !this.#destroyed) {
-      await this.consumeWorkStatus(this.#shadowWorkReadback, completedFrame, true);
-    }
-    if (this.#destroyed) {
-      return this.cancelledPoll(completedFrame);
-    }
-    const results = await this.#readback.poll(completedFrame);
-    if (this.#destroyed) {
-      return this.cancelledPoll(completedFrame);
-    }
-    const shadowResults =
-      this.#shadowReadback === null ? [] : await this.#shadowReadback.poll(completedFrame);
-    if (this.#destroyed) {
-      return this.cancelledPoll(completedFrame);
-    }
-    let consumedReadbacks = 0;
-    let malformedReadbacks = 0;
-    for (const result of results) {
-      this.#mainFeedbackFrame = result.frameIndex;
-      this.#mainFeedbackComplete = false;
-      try {
-        const batch = this.#scheduler.ingestDemandReadback(result.bytes, nowMs);
-        this.#mainFeedbackComplete = this.recordResidencyFeedback(batch, result.frameIndex);
-        consumedReadbacks++;
-      } catch (error) {
-        this.#lastError = error instanceof Error ? error.message : String(error);
-        malformedReadbacks++;
-      } finally {
-        this.#readback.release(result.slotIndex);
-      }
-    }
-    for (const result of shadowResults) {
-      this.#shadowFeedbackFrame = result.frameIndex;
-      this.#shadowFeedbackComplete = false;
-      try {
-        const batch = this.#scheduler.ingestDemandReadback(result.bytes, nowMs);
-        this.#shadowFeedbackComplete = this.recordResidencyFeedback(batch, result.frameIndex);
-        consumedReadbacks++;
-      } catch (error) {
-        this.#lastError = error instanceof Error ? error.message : String(error);
-        malformedReadbacks++;
-      } finally {
-        this.#shadowReadback!.release(result.slotIndex);
-      }
-    }
+    this.updateFeedbackSummary();
     this.#scheduler.tick(nowMs);
     const pageResidency = (identity: { productTableSlot: number; productGeneration: number }) => {
       const residency = this.#residencies.get(identity.productGeneration);
@@ -711,7 +988,9 @@ export class GeometryPageStreamingRuntimeV1 {
         identity: import("./GeometryPageDemandAbiV1.js").GeometryPageDemandV1
       ) => {
         const residency = pageResidency(identity);
+        const resident = residency.pageLocation(page.pageId) !== undefined;
         const staged = residency.tryStagePage(page) !== false;
+        if (staged && resident) return "resident" as const;
         if (staged) {
           stagedPages++;
         } else if (!residency.allocationFrozen) {
@@ -738,7 +1017,8 @@ export class GeometryPageStreamingRuntimeV1 {
           feedbackFrame,
           evictionBytesRemaining,
           2,
-          evictionPagesRemaining
+          evictionPagesRemaining,
+          this.#queryReferences.get(residency.productGeneration)
         );
         if (pages.length > 0) {
           candidates.push({ residency, pages });
@@ -767,7 +1047,7 @@ export class GeometryPageStreamingRuntimeV1 {
     }
     this.#lastPoll = Object.freeze({
       completedFrame,
-      mappedSlots: results.length,
+      mappedSlots,
       consumedReadbacks,
       malformedReadbacks,
       uploadedBytes,
@@ -777,50 +1057,80 @@ export class GeometryPageStreamingRuntimeV1 {
   }
 
   private evictionFeedbackFrame(): number {
-    if (!this.#mainFeedbackComplete) {
-      return -1;
+    let frame = Infinity;
+    for (const context of this.#contexts.values()) {
+      if (context.lastAttempt < 0) continue;
+      if (context.evictionFrame < context.epoch) return -1;
+      frame = Math.min(frame, context.evictionFrame);
     }
-    // Compare age against observed feedback, never the newer completion clock.
-    // An active shadow producer must have a complete snapshot too. Once shadow
-    // work stops, historical shadow usage remains in each page's lastUsed.
-    if (this.#lastShadowAttemptedFrame >= this.#mainFeedbackFrame) {
-      return this.#shadowFeedbackComplete ? Math.min(this.#mainFeedbackFrame, this.#shadowFeedbackFrame) : -1;
-    }
-    return this.#mainFeedbackFrame;
+    return Number.isFinite(frame) ? frame : -1;
   }
 
-  private async consumeWorkStatus(
-    ring: GpuGeometryDemandReadbackRingV1,
-    completedFrame: number,
-    shadow: boolean
-  ): Promise<void> {
+  private async consumeCost(context: GeometryFeedbackContext, completedFrame: number): Promise<void> {
+    const ring = context.cost!;
+    const results = await ring.poll(completedFrame);
+    if (this.#destroyed || context.retired) return;
+    for (const result of results) {
+      try {
+        if (result.frameIndex < context.epoch) continue;
+        const words = new Uint32Array(result.bytes);
+        this.#costFrame = result.frameIndex;
+        context.costFrame = result.frameIndex;
+        this.#dirtyPages = words[0]!;
+        this.#selectedPages = words[1]!;
+        this.#trianglePageIncidences = words[11]! + words[13]! * 0x100000000;
+        this.#shadowStatus = Object.freeze({
+          allocationMisses: words[14]!,
+          evictions: words[15]!,
+          coarseMisses: words[17]!,
+          rasterFailure: words[2]!,
+          pendingPages: words[21]!,
+          sourceVertices: words[9]!,
+          sourceTriangles: words[10]!,
+          expectedChunks: words[3]!,
+          completedChunks: words[4]!,
+          rejectedTriangles: words[12]!
+        });
+        this.#shadowLimited = words[14] !== 0 || words[15] !== 0 || words[17] !== 0;
+        this.#shadowValid = words[0] === 0 && words[1] === 0 && !this.#shadowLimited && words[2] === 0;
+        context.shadowLimited = this.#shadowLimited;
+        context.shadowValid = this.#shadowValid;
+        const selected = Math.max(1, this.#selectedPages);
+        // Preserve the previous 4096 meshlet/page envelope while changing
+        // units to real unique vertices, triangles and triangle/page hits.
+        // These are conservative 256V/128T ABI ceilings, not GPU milliseconds.
+        const load = Math.max(
+          1,
+          this.#dirtyPages / selected,
+          words[9]! / (selected * 4096 * 256),
+          words[10]! / (selected * 4096 * 128),
+          this.#trianglePageIncidences / (selected * 4096 * 128)
+        );
+        const target = Math.max(0.125, 1 / Math.sqrt(load));
+        // Fast decrease, slow recovery. Missing samples retain the CPU model.
+        context.costScale += (target - context.costScale) * (target < context.costScale ? 0.5 : 0.1);
+      } finally {
+        ring.release(result.slotIndex);
+      }
+    }
+  }
+
+  private async consumeWorkStatus(context: GeometryFeedbackContext, completedFrame: number): Promise<void> {
+    const ring = context.work!;
+    const shadow = context.shadow;
     const statuses = await ring.poll(completedFrame);
-    if (this.#destroyed) {
+    if (this.#destroyed || context.retired) {
       return;
     }
     let failure: Error | undefined;
     for (const status of statuses) {
       try {
-        const view = new DataView(status.bytes);
-        const failed =
-          view.getUint32(GPU_MESHLET_WORK_QUEUE_HEADER_OFFSETS.overflowCount, true) !== 0 ||
-          view.getUint32(GPU_MESHLET_WORK_QUEUE_HEADER_OFFSETS.invalidCount, true) !== 0;
-        // Finalize zeros written_count on a rejected whole cut. Reservation
-        // counters then describe failure, not the live-queue count relation.
-        const header = failed
-          ? (Object.freeze(
-              Object.fromEntries(
-                Object.entries(GPU_MESHLET_WORK_QUEUE_HEADER_OFFSETS).map(([name, offset]) => [
-                  name,
-                  view.getUint32(offset, true)
-                ])
-              )
-            ) as Readonly<GpuMeshletWorkQueueHeaderCpu>)
-          : unpackGpuMeshletWorkQueueHeader(new Uint8Array(status.bytes));
+        const header = viewGeometryControlSnapshot(status.bytes);
         this.#workStatus = Object.freeze({ frameIndex: status.frameIndex, shadow, header });
-        if (failed) {
+        if (status.frameIndex >= context.epoch) context.qualityTargetUnmet = false;
+        if (header.status !== 0 || header.generation === 0) {
           failure ??= new Error(
-            `${shadow ? "Shadow" : "Main"} MeshletWork frame ${status.frameIndex} rejected: attempted=${header.attemptedCount}, capacity=${header.capacity}, overflow=${header.overflowCount}, invalid=${header.invalidCount}`
+            `${shadow ? "Shadow" : "Main"} View geometry frame ${status.frameIndex} failed: status=${header.status}, generation=${header.generation}`
           );
         }
       } catch (error) {
@@ -861,40 +1171,57 @@ export class GeometryPageStreamingRuntimeV1 {
         (flags & GEOMETRY_PAGE_DEMAND_FLAG_PREDICTIVE) !== 0
       );
     }
-    return header.overflow === 0 && header.attempted <= header.capacity;
+    return (
+      header.overflow === 0 &&
+      header.attempted <= header.capacity &&
+      header.usageOverflow === 0 &&
+      header.usageAttempted <= header.usageCapacity
+    );
   }
 
   /** Couples a submission completion token to the delayed frame poll. */
-  async consumeAfterCompletion(
+  consumeAfterCompletion(
     frameIndex: number,
     completion: PromiseLike<void>,
-    nowMs = 0
+    nowMs?: number
   ): Promise<GeometryPageStreamingPollEvidenceV1> {
     if (!Number.isSafeInteger(frameIndex) || frameIndex < 0) {
       throw new RangeError("Geometry page streaming frame index must be non-negative");
     }
-    try {
-      await completion;
-    } catch (error) {
-      if (this.#destroyed) {
-        return this.cancelledPoll(frameIndex + 1);
-      }
-      throw error;
+    const existing = this.#completionPolls.get(frameIndex);
+    if (existing) {
+      if (existing.completion !== completion)
+        throw new Error("One geometry frame has conflicting submit tokens");
+      return existing.poll;
     }
-    if (this.#destroyed) return this.cancelledPoll(frameIndex + 1);
-    const poll = this.#pollTail
-      .then(() =>
-        this.#destroyed ? this.cancelledPoll(frameIndex + 1) : this.consumeCompleted(frameIndex + 1, nowMs)
-      )
+    const poll = Promise.resolve(completion)
+      .then(async () => {
+        if (this.#destroyed) return this.cancelledPoll(frameIndex + 1);
+        const consume = this.#pollTail.then(() =>
+          this.#destroyed
+            ? this.cancelledPoll(frameIndex + 1)
+            : this.consumeCompleted(frameIndex + 1, nowMs ?? performance.now())
+        );
+        this.#pollTail = consume.catch((error) => {
+          this.#lastError = String(error);
+        });
+        return consume;
+      })
       .catch((error) => {
-        if (this.#destroyed) {
-          return this.cancelledPoll(frameIndex + 1);
-        }
+        if (this.#destroyed) return this.cancelledPoll(frameIndex + 1);
         throw error;
       });
-    this.#pollTail = poll.catch((error) => {
-      this.#lastError = error instanceof Error ? error.message : String(error);
-    });
+    this.#completionPolls.set(frameIndex, { completion, poll });
+    void poll.then(
+      () => {
+        // Later Views in this submission can still join the completed promise.
+        // Retain only the short delayed window, independent of model/page count.
+        for (const frame of this.#completionPolls.keys()) {
+          if (frame < frameIndex - 3) this.#completionPolls.delete(frame);
+        }
+      },
+      () => undefined
+    );
     return poll;
   }
 
@@ -917,8 +1244,14 @@ export class GeometryPageStreamingRuntimeV1 {
 
   evidence(): GeometryPageStreamingRuntimeEvidenceV1 {
     return Object.freeze({
-      readback: this.#readback.evidence(),
-      ...(this.#shadowReadback === null ? {} : { shadowReadback: this.#shadowReadback.evidence() }),
+      feedbackMemory: Object.freeze({
+        allocatedBytes: this.#feedbackBytes,
+        limitBytes: this.#maxFeedbackBytes,
+        activeContexts: this.#contexts.size,
+        retiringContexts: this.#retiredContexts.size
+      }),
+      readback: this.feedbackEvidence(false),
+      shadowReadback: this.feedbackEvidence(true),
       scheduler: this.#scheduler.evidence(),
       residency: this.#residency.evidence(),
       lastPoll: this.#lastPoll,
@@ -964,13 +1297,30 @@ export class GeometryPageStreamingRuntimeV1 {
     }
     this.#publicationSubscriptions.clear();
     this.#residencies.clear();
-    this.#observedContentRevisions.clear();
-    this.#observedPublicationStates.clear();
-    this.#readback.destroy();
-    this.#shadowReadback?.destroy();
-    this.#workReadback?.destroy();
-    this.#shadowWorkReadback?.destroy();
-    this.#costReadback?.destroy();
+    for (const unsubscribe of this.#workSubscriptions.values()) unsubscribe();
+    this.#workSubscriptions.clear();
+    this.#dirtyResidencies.clear();
+    this.#queryConsumers.clear();
+    this.#queryCuts.clear();
+    this.#queryReferences.clear();
+    this.#completionPolls.clear();
+    for (const context of this.#contexts.values()) {
+      context.retired = true;
+      this.destroyContext(context);
+    }
+    this.#contexts.clear();
+    for (const context of this.#retiredContexts) this.destroyContext(context);
+    this.#retiredContexts.clear();
+  }
+
+  private feedbackEvidence(shadow: boolean) {
+    const total = { submitted: 0, overflow: 0, inUse: 0, ready: 0 };
+    for (const context of this.#contexts.values()) {
+      if (context.shadow !== shadow) continue;
+      const evidence = context.demand.evidence();
+      for (const name of ["submitted", "overflow", "inUse", "ready"] as const) total[name] += evidence[name];
+    }
+    return Object.freeze(total);
   }
 
   private assertAlive(): void {

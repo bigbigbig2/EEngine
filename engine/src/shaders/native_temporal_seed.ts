@@ -58,7 +58,7 @@ fn seed_unassigned(pixel: vec2u, sky: bool) {
 ${
   surface
     ? `fn seed_surface(pixel: vec2u, position: vec3f, current_view: mat4x4f,
-  instance: EEngineInstanceRecord, work: EEngineMeshletRasterWork,
+  instance: EEngineInstanceRecord, work: EEngineResolvedGeometryWork,
   entry: NativeMaterialDirectoryEntry, alpha_mask: bool) {
   let view = seed_view();
   let previous_world = eengine_instance_previous_from_current(instance) * vec4f(position, 1.0);
@@ -92,7 +92,7 @@ fn seed_view() -> NativeTemporalSeedView { return view; }
 @compute @workgroup_size(8, 8)
 fn main(@builtin(global_invocation_id) id: vec3u) {
   if (any(id.xy >= view.control.xy)) { return; }
-  seed_unassigned(id.xy, textureLoad(visibility, vec2i(id.xy), 0).r == 0xffffffffu);
+  seed_unassigned(id.xy, all(textureLoad(visibility, vec2i(id.xy), 0).xy == vec2u(0xffffffffu)));
 }
 `;
 

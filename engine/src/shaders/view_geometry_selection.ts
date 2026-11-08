@@ -1,0 +1,397 @@
+import { GPU_INSTANCE_RECORD_WGSL, GPU_INSTANCE_FLAGS } from "../gpu/GpuInstanceAbi.js";
+import { GPU_FRAME_INSTANCE_WGSL } from "../gpu/GpuFrameInstanceAbi.js";
+import { VIEW_GEOMETRY_WGSL } from "../gpu/ViewGeometryAbi.js";
+import { VIRTUAL_GEOMETRY_PRODUCT_WGSL } from "./virtual_geometry_product.js";
+import { HIERARCHY_LOD_WGSL } from "./hierarchy_lod.js";
+import { HZB_FOOTPRINT_WGSL } from "./hzb_footprint.js";
+import { RESIDENT_GEOMETRY_WGSL, residentGeometryBanks } from "./resident_geometry.js";
+import { GEOMETRY_PAGE_DEMAND_WGSL } from "../gpu/GeometryPageDemandAbiV1.js";
+
+/** Finite multipass node wavefront and packed group/cluster tasks.
+ * Eight group ranges share each 64-lane cluster tile. No global polling, device address
+ * or wave-width assumption. Each group reserves its compact 8B refs once.
+ * Predicted rejections retain disjoint node continuations for same-frame HZB.
+ * Node queue and output ceilings are checked against the CPU topology certificate. */
+export function viewGeometrySelectionWgsl(banks: number): string {
+  return /* wgsl */ `
+${GPU_INSTANCE_RECORD_WGSL}
+${GPU_FRAME_INSTANCE_WGSL}
+${VIEW_GEOMETRY_WGSL}
+${VIRTUAL_GEOMETRY_PRODUCT_WGSL}
+${HIERARCHY_LOD_WGSL}
+${HZB_FOOTPRINT_WGSL}
+${residentGeometryBanks(0, 8, banks)}
+${RESIDENT_GEOMETRY_WGSL}
+${GEOMETRY_PAGE_DEMAND_WGSL}
+struct SelectionSettings {
+  // seed first/count, ref capacity, mode (0 first, 1 recovery)
+  batch: vec4u,
+  // reject arena first/capacity, count-word, prediction enabled
+  reject: vec4u,
+  // frame generation, required flags, excluded flags, feedback epoch
+  frame: vec4u,
+  previous_world_to_clip: mat4x4f,
+  // node/group capacity, immutable seed record base, frontier word base, reserved
+  tasks: vec4u,
+}
+@group(0) @binding(0) var<uniform> view: EEngineHierarchyView;
+@group(0) @binding(1) var<uniform> selection: SelectionSettings;
+@group(0) @binding(2) var<storage, read> metadata: array<u32>;
+@group(0) @binding(3) var<storage, read> resident_heap: array<u32>;
+@group(0) @binding(4) var<storage, read> instances: array<EEngineFrameInstanceRecord>;
+struct TraversalTasks {
+  // node counts[2], group count, ping-pong phase; node/group indirect args
+  header: array<atomic<u32>, 16>,
+  records: array<vec4u>,
+}
+@group(0) @binding(5) var<storage, read_write> tasks: TraversalTasks;
+@group(0) @binding(6) var<storage, read_write> output: ViewClusterQueue;
+// First words are per-batch atomic counts, followed by 8-word reject records.
+@group(0) @binding(7) var<storage, read_write> rejected: array<atomic<u32>>;
+@group(1) @binding(0) var hzb: texture_2d<f32>;
+@group(1) @binding(1) var<storage, read_write> demand: array<atomic<u32>>;
+@group(1) @binding(2) var<storage, read_write> demand_mask: EEngineGeometryPageDemandMaskV1;
+
+var<workgroup> node_prefix: array<vec2u, 64>;
+var<workgroup> node_base: vec2u;
+var<workgroup> keep: array<u32, 1024>;
+var<workgroup> rank: array<u32, 1024>;
+var<workgroup> local_count: atomic<u32>;
+var<workgroup> append_base: u32;
+var<workgroup> rejected_mask: array<atomic<u32>, 32>;
+var<workgroup> fail_open_group: array<u32, 8>;
+var<workgroup> task_valid: u32;
+
+fn selection_frontier_node(node: u32) -> bool {
+  let word = selection.tasks.z + node / 32u;
+  return (tasks.records[word / 4u][word & 3u] & (1u << (node & 31u))) != 0u;
+}
+
+fn selection_bounds_visible(low: vec3f, high: vec3f, transform: mat4x4f) -> bool {
+  let center = (low + high) * 0.5;
+  let extent = (high - low) * 0.5;
+  let world = (transform * vec4f(center, 1.0)).xyz;
+  let absolute = abs(transform[0].xyz) * abs(center.x) + abs(transform[1].xyz) * abs(center.y) +
+    abs(transform[2].xyz) * abs(center.z) + abs(transform[3].xyz);
+  let radius = abs(transform[0].xyz) * extent.x + abs(transform[1].xyz) * extent.y +
+    abs(transform[2].xyz) * extent.z + absolute * 0.0000019073486328125;
+  for (var i = 0u; i < 6u; i++) {
+    let plane = view.frustum_planes[i];
+    let guard = (dot(abs(plane.xyz), abs(world)) + abs(plane.w)) * 0.0000019073486328125;
+    if dot(plane.xyz, world) + plane.w + dot(abs(plane.xyz), radius) < -guard { return false; }
+  }
+  return true;
+}
+fn selection_occluded(low: vec3f, high: vec3f, instance: EEngineFrameInstanceRecord) -> bool {
+  if selection.batch.w == 0u && !eengine_instance_motion_valid(instance.source) { return false; }
+  var uv_min = vec2f(1.0);
+  var uv_max = vec2f(0.0);
+  var nearest = 0.0;
+  let transform = eengine_instance_current_object_to_world(instance.source);
+  for (var corner = 0u; corner < 8u; corner++) {
+    let local = vec3f(select(low.x, high.x, (corner & 1u) != 0u),
+      select(low.y, high.y, (corner & 2u) != 0u), select(low.z, high.z, (corner & 4u) != 0u));
+    var clip = instance.object_to_clip * vec4f(local, 1.0);
+    if selection.batch.w == 0u {
+      let world = eengine_instance_previous_from_current(instance.source) * transform * vec4f(local, 1.0);
+      clip = selection.previous_world_to_clip * world;
+    }
+    if any(abs(clip) >= vec4f(3.402823466e38)) || any(clip != clip) || clip.w <= 1e-6 || clip.z > clip.w || clip.z < 0.0 {
+      return false;
+    }
+    let ndc = clip.xyz / clip.w;
+    let uv = ndc.xy * vec2f(0.5, -0.5) + vec2f(0.5);
+    uv_min = min(uv_min, uv); uv_max = max(uv_max, uv);
+    nearest = max(nearest, ndc.z);
+  }
+  // Bounds outside the viewport cannot borrow clamped edge occlusion.
+  if any(uv_min < vec2f(0.0)) || any(uv_max > vec2f(1.0)) { return false; }
+  return nearest + 1e-6 < hzb_footprint_min_depth(hzb, uv_min, uv_max);
+}
+fn selection_group_word(asset: EEngineGeometryProductResolvedAssetV1, global_group: u32) -> u32 {
+  return asset.group_word_offset + (global_group - metadata[asset.asset_word_offset + 22u]) * 24u;
+}
+fn selection_group_error(asset: EEngineGeometryProductResolvedAssetV1, global_group: u32, transform: mat4x4f) -> f32 {
+  let at = selection_group_word(asset, global_group) + 4u;
+  let sphere = bitcast<vec4f>(vec4u(metadata[at + 8u], metadata[at + 9u], metadata[at + 10u], metadata[at + 11u]));
+  return hierarchy_projected_error_pixels(bitcast<f32>(metadata[at + 7u]),
+    hierarchy_transform_sphere(sphere, transform), hierarchy_conservative_scale(transform), &view);
+}
+fn selection_demand(asset: EEngineGeometryProductResolvedAssetV1, page: u32, usage: bool) {
+  let global = asset.page_begin + page;
+  let at = 8u + global * 8u + select(0u, 4u, usage);
+  if at + 4u > arrayLength(&demand) {
+    atomicOr(&output.control.status, 2u); return;
+  }
+  let flags = view.limits.z | select(0u, 0x80000u, usage);
+  if !eengine_geometry_page_demand_mask_try_mark(&demand_mask, global * 2u + select(0u, 1u, usage), view.limits.w) { return; }
+  atomicAdd(&demand[select(0u, 4u, usage)], 1u);
+  atomicStore(&demand[at], asset.product_table_slot);
+  atomicStore(&demand[at + 1u], asset.product_generation);
+  atomicStore(&demand[at + 2u], page);
+  atomicOr(&demand[at + 3u], flags);
+}
+// Optimization pressure is fail-open. A refused continuation stays in the
+// first pass; rejected work is never discarded to satisfy an arena budget.
+fn selection_reject(instance_slot: u32, geometry: u32, node: u32, mask: vec4u, kind: u32) -> bool {
+  let index = atomicAdd(&rejected[selection.reject.z], 1u);
+  if index >= selection.reject.y {
+    atomicAdd(&output.control.reject_pressure, 1u);
+    return false;
+  }
+  let at = selection.reject.x + index * 8u;
+  atomicStore(&rejected[at], instance_slot);
+  atomicStore(&rejected[at + 1u], geometry);
+  atomicStore(&rejected[at + 2u], node);
+  for (var i = 0u; i < 4u; i++) { atomicStore(&rejected[at + 3u + i], mask[i]); }
+  atomicStore(&rejected[at + 7u], kind);
+  atomicAdd(&output.control.predicted_nodes, 1u);
+  return true;
+}
+fn selection_dispatch(at: u32, count: u32, width: u32) {
+  let groups = (count + width - 1u) / width;
+  let x = min(groups, view.limits.x);
+  atomicStore(&tasks.header[at], x);
+  atomicStore(&tasks.header[at + 1u], (groups + max(x, 1u) - 1u) / max(x, 1u));
+  atomicStore(&tasks.header[at + 2u], 1u);
+}
+@compute @workgroup_size(1)
+fn begin_packet_selection() {
+  atomicStore(&output.control.count, 0u);
+  var count = selection.batch.y;
+  if selection.batch.w != 0u { count = min(atomicLoad(&rejected[selection.reject.z]), selection.reject.y); }
+  atomicStore(&tasks.header[0], count);
+  atomicStore(&tasks.header[1], 0u);
+  atomicStore(&tasks.header[2], 0u);
+  atomicStore(&tasks.header[3], 0u);
+  selection_dispatch(4u, count, 64u);
+  selection_dispatch(8u, 0u, 8u);
+}
+@compute @workgroup_size(64)
+fn seed_tasks(@builtin(global_invocation_id) id: vec3u, @builtin(num_workgroups) grid: vec3u) {
+  let task = id.x + id.y * grid.x * 64u;
+  if task >= atomicLoad(&tasks.header[0]) { return; }
+  var seed: vec4u;
+  if selection.batch.w == 0u {
+    seed = tasks.records[selection.tasks.y + selection.batch.x + task];
+    seed.w = 0u;
+  } else {
+    let at = selection.reject.x + task * 8u;
+    seed = vec4u(atomicLoad(&rejected[at]), atomicLoad(&rejected[at + 1u]), atomicLoad(&rejected[at + 2u]),
+      select(0u, at, atomicLoad(&rejected[at + 7u]) == 1u));
+  }
+  tasks.records[task] = seed;
+}
+@compute @workgroup_size(1)
+fn advance_wave() {
+  let old = atomicLoad(&tasks.header[3]);
+  let next = old ^ 1u;
+  atomicStore(&tasks.header[old], 0u);
+  atomicStore(&tasks.header[3], next);
+  selection_dispatch(4u, atomicLoad(&tasks.header[next]), 64u);
+  selection_dispatch(8u, atomicLoad(&tasks.header[2]), 8u);
+}
+@compute @workgroup_size(64)
+fn select_nodes(@builtin(workgroup_id) workgroup: vec3u, @builtin(num_workgroups) grid: vec3u,
+  @builtin(local_invocation_index) lane: u32) {
+  let task = (workgroup.x + workgroup.y * grid.x) * 64u + lane;
+  let phase = atomicLoad(&tasks.header[3]);
+  var seed = vec4u(0u);
+  var children = 0u;
+  var child_begin = 0u;
+  var group_task = 0u;
+  if task < min(atomicLoad(&tasks.header[phase]), selection.tasks.x) {
+    seed = tasks.records[phase * selection.tasks.x + task];
+    let instance = instances[seed.x];
+    let transform = eengine_instance_current_object_to_world(instance.source);
+    let asset = eengine_geometry_product_resolve_asset_v1(&metadata, seed.y, eengine_instance_geometry_generation(instance.source));
+    let node = eengine_virtual_hierarchy_node_v1(&metadata, asset, seed.z);
+    let valid = eengine_instance_active(instance.source) && instance.generation == selection.frame.x &&
+      (instance.source.flags & selection.frame.y) == selection.frame.y && (instance.source.flags & selection.frame.z) == 0u;
+    if !asset.valid || !node.valid { atomicOr(&output.control.status, 1u); }
+    else if valid && selection_frontier_node(seed.z) && selection_bounds_visible(node.bounds_min, node.bounds_max, transform) &&
+      hierarchy_projected_error_pixels(node.max_parent_error, hierarchy_transform_sphere(node.bounds_sphere, transform),
+        hierarchy_conservative_scale(transform), &view) > view.sse.x {
+      var visible = true;
+      if (selection.batch.w != 0u || selection.reject.w != 0u) && selection_occluded(node.bounds_min, node.bounds_max, instance) {
+        if selection.batch.w != 0u { visible = false; }
+        else { visible = !selection_reject(seed.x, seed.y, seed.z, vec4u(0xffffffffu), 0u); }
+      }
+      if visible {
+        if eengine_virtual_node_is_group_v1(node) {
+          let group_id = eengine_virtual_node_group_id_v1(node);
+          let group = eengine_virtual_group_v1(&metadata, asset, group_id);
+          if !group.valid { atomicOr(&output.control.status, 1u); }
+          else if selection_group_error(asset, group_id, transform) > view.sse.x {
+            let location = eengine_geometry_product_lookup_page_heap_v1(&metadata, asset, group.page_id);
+            if (group.flags & EENGINE_VIRTUAL_GROUP_EFFECTIVE) != 0u && location.valid {
+              group_task = 1u;
+              selection_demand(asset, group.page_id, true);
+            } else { selection_demand(asset, group.page_id, false); }
+          }
+        } else {
+          children = eengine_virtual_node_child_count_v1(node);
+          child_begin = eengine_virtual_node_child_begin_v1(node);
+        }
+      }
+    }
+  }
+  node_prefix[lane] = vec2u(children, group_task);
+  workgroupBarrier();
+  for (var stride = 1u; stride < 64u; stride <<= 1u) {
+    var add = vec2u(0u);
+    if lane >= stride { add = node_prefix[lane - stride]; }
+    workgroupBarrier();
+    node_prefix[lane] += add;
+    workgroupBarrier();
+  }
+  if lane == 0u {
+    let first_task = (workgroup.x + workgroup.y * grid.x) * 64u;
+    let inputs = min(atomicLoad(&tasks.header[phase]), selection.tasks.x);
+    atomicAdd(&output.control.visited_nodes, min(64u, inputs - min(inputs, first_task)));
+    atomicAdd(&output.control.group_tasks, node_prefix[63u].y);
+    node_base = vec2u(atomicAdd(&tasks.header[phase ^ 1u], node_prefix[63u].x),
+      atomicAdd(&tasks.header[2], node_prefix[63u].y));
+    if any(node_base + node_prefix[63u] > vec2u(selection.tasks.x)) { atomicOr(&output.control.status, 2u); }
+  }
+  workgroupBarrier();
+  let base = node_base + node_prefix[lane] - vec2u(children, group_task);
+  if base.x + children <= selection.tasks.x {
+    for (var i = 0u; i < children; i++) {
+      tasks.records[(phase ^ 1u) * selection.tasks.x + base.x + i] = vec4u(seed.xy, child_begin + i, 0u);
+    }
+  }
+  if group_task != 0u && base.y < selection.tasks.x {
+    tasks.records[selection.tasks.x * 2u + base.y] = seed;
+  }
+}
+@compute @workgroup_size(1)
+fn finish_traversal() {
+  if atomicLoad(&tasks.header[atomicLoad(&tasks.header[3])]) != 0u ||
+      atomicLoad(&tasks.header[2]) > selection.tasks.x {
+    atomicOr(&output.control.status, 2u);
+  }
+}
+@compute @workgroup_size(64)
+fn select_groups(@builtin(workgroup_id) workgroup: vec3u, @builtin(num_workgroups) grid: vec3u,
+  @builtin(local_invocation_index) lane: u32) {
+  let tile = workgroup.x + workgroup.y * grid.x;
+  let group_lane = lane / 8u;
+  let cluster_lane = lane & 7u;
+  let group_count = min(atomicLoad(&tasks.header[2]), selection.tasks.x);
+  let task = tile * 8u + group_lane;
+  let group_live = task < group_count;
+  if lane == 0u {
+    task_valid = select(0u, 1u, tile * 8u < group_count);
+    atomicStore(&local_count, 0u);
+  }
+  if lane < 32u { atomicStore(&rejected_mask[lane], 0u); }
+  workgroupBarrier();
+  if workgroupUniformLoad(&task_valid) == 0u { return; }
+  // Inactive tail lanes use a valid record for address safety, but never
+  // publish refs, demand, masks or counters for the repeated group.
+  let seed = tasks.records[selection.tasks.x * 2u + min(task, group_count - 1u)];
+  let instance = instances[seed.x];
+  let transform = eengine_instance_current_object_to_world(instance.source);
+  let asset = eengine_geometry_product_resolve_asset_v1(&metadata, seed.y, eengine_instance_geometry_generation(instance.source));
+  let node = eengine_virtual_hierarchy_node_v1(&metadata, asset, seed.z);
+  let global_group = eengine_virtual_node_group_id_v1(node);
+  let group = eengine_virtual_group_v1(&metadata, asset, global_group);
+  let location = eengine_geometry_product_lookup_page_heap_v1(&metadata, asset, group.page_id);
+  let control_at = selection_group_word(asset, global_group) + 4u;
+  let first_cluster = metadata[control_at + 2u];
+  let count = metadata[control_at + 3u];
+  let first = location.descriptor_first + group.descriptor_offset;
+  let group_valid = count >= 1u && count <= 128u && group.descriptor_offset + count <= location.descriptor_count;
+  if group_live && cluster_lane == 0u && !group_valid { atomicOr(&output.control.status, 4u); }
+  let mask_base = group_lane * 4u;
+  let cluster_base = group_lane * 128u;
+  for (var local = cluster_lane; local < 128u; local += 8u) {
+    var selected = group_live && group_valid && local < count;
+    var vertices = 0u;
+    if selected && seed.w != 0u {
+      selected = (atomicLoad(&rejected[seed.w + 3u + local / 32u]) & (1u << (local & 31u))) != 0u;
+    }
+    if selected {
+      let cluster = resident_cluster_read(&resident_heap, first + local);
+      if cluster.generation != location.descriptor_generation || cluster.cluster != first_cluster + local {
+        atomicOr(&output.control.status, 4u); selected = false;
+      } else {
+        vertices = cluster.counts & 255u;
+        selected = selection_bounds_visible(cluster.bounds_min, cluster.bounds_max, transform);
+        let header = location.byte_offset + group.offset_in_page + 64u + local * 44u;
+        let fine_local = resident_bank_word(location.bank_index, (header + 12u) / 4u);
+        if selected && fine_local != 0xffffffffu {
+          let fine = eengine_virtual_refine_group_v1(&metadata, asset, fine_local);
+          if !fine.valid { atomicOr(&output.control.status, 1u); selected = false; }
+          else {
+            let fine_location = eengine_geometry_product_lookup_page_heap_v1(&metadata, asset, fine.page_id);
+            if fine_location.valid && (fine.flags & EENGINE_VIRTUAL_GROUP_EFFECTIVE) != 0u {
+              let table = metadata[4u] + asset.product_table_slot * 16u;
+              selected = selection_group_error(asset, metadata[table + 8u] + fine_local, transform) <= view.sse.x;
+            }
+          }
+        }
+        if selected && selection.batch.w != 0u { atomicAdd(&output.control.current_cluster_tests, 1u); }
+        if selected && (selection.batch.w != 0u || selection.reject.w != 0u) &&
+          selection_occluded(cluster.bounds_min, cluster.bounds_max, instance) {
+          if selection.batch.w == 0u { atomicOr(&rejected_mask[mask_base + local / 32u], 1u << (local & 31u)); }
+          selected = false;
+        }
+      }
+    }
+    keep[cluster_base + local] = select(0u, 1u, selected) | (vertices << 1u);
+  }
+  workgroupBarrier();
+  if cluster_lane == 0u {
+    let mask = vec4u(atomicLoad(&rejected_mask[mask_base]), atomicLoad(&rejected_mask[mask_base + 1u]),
+      atomicLoad(&rejected_mask[mask_base + 2u]), atomicLoad(&rejected_mask[mask_base + 3u]));
+    fail_open_group[group_lane] = 0u;
+    if group_live && any(mask != vec4u(0u)) {
+      fail_open_group[group_lane] = select(1u, 0u, selection_reject(seed.x, seed.y, seed.z, mask, 1u));
+      if fail_open_group[group_lane] == 0u {
+        atomicAdd(&output.control.predicted_clusters,
+          countOneBits(mask.x) + countOneBits(mask.y) + countOneBits(mask.z) + countOneBits(mask.w));
+      }
+    }
+  }
+  workgroupBarrier();
+  for (var local = cluster_lane; local < 128u; local += 8u) {
+    let slot = cluster_base + local;
+    if fail_open_group[group_lane] != 0u && (atomicLoad(&rejected_mask[mask_base + local / 32u]) & (1u << (local & 31u))) != 0u {
+      keep[slot] |= 1u;
+    }
+    // Low11 bits count refs (at most1024); high bits sum descriptor vertices
+    // (at most131072). One shared reserve supplies both facts without a scan.
+    if (keep[slot] & 1u) != 0u {
+      rank[slot] = atomicAdd(&local_count, 1u | ((keep[slot] >> 1u) << 11u)) & 2047u;
+    }
+  }
+  workgroupBarrier();
+  if selection.batch.w != 0u && group_live && cluster_lane == 0u {
+    for (var local = 0u; local < 128u; local++) {
+      if (keep[cluster_base + local] & 1u) != 0u {
+        atomicAdd(&output.control.recovered_nodes, 1u);
+        break;
+      }
+    }
+  }
+  if lane == 0u {
+    let packed_count = atomicLoad(&local_count);
+    let total = packed_count & 2047u;
+    atomicAdd(&output.control.selected_vertices, packed_count >> 11u);
+    append_base = atomicAdd(&output.control.count, total);
+    atomicAdd(&output.control.selected_clusters, total);
+    if append_base + total > selection.batch.z { atomicOr(&output.control.status, 2u); }
+  }
+  workgroupBarrier();
+  let base = workgroupUniformLoad(&append_base);
+  if base + (atomicLoad(&local_count) & 2047u) <= selection.batch.z {
+    for (var local = cluster_lane; local < 128u; local += 8u) {
+      let slot = cluster_base + local;
+      if (keep[slot] & 1u) != 0u { output.refs[base + rank[slot]] = ViewClusterRef(seed.x, first + local); }
+    }
+  }
+}
+`;
+}

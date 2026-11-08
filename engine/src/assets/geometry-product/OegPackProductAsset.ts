@@ -1,5 +1,5 @@
-import { OegPackV5Error, openOegPackV5, type OegPackV5, type RangeReadablePackV5 } from "../OegPackV5.js";
-import { MemoryRangeReadablePackV5, HttpRangeReadablePackV5 } from "../OegPackV5.js";
+import { OegPackV6Error, openOegPackV6, type OegPackV6, type RangeReadablePackV6 } from "../OegPackV6.js";
+import { MemoryRangeReadablePackV6, HttpRangeReadablePackV6 } from "../OegPackV6.js";
 import type {
   GeometryProductDescriptorV1,
   GeometryProductProviderV1,
@@ -52,7 +52,7 @@ export interface OegPackProductAssetEvidenceV1 {
  * quality pack.
  */
 export class OegPackProductAsset implements GeometryProductProviderV1 {
-  readonly #pack: OegPackV5;
+  readonly #pack: OegPackV6;
   readonly #descriptor: GeometryProductDescriptorV1;
   readonly #provider: OegPackProductProvider;
   readonly #source: InstrumentedRangeSource;
@@ -62,7 +62,7 @@ export class OegPackProductAsset implements GeometryProductProviderV1 {
   #workerEvidence: () => { ranges?: number; encodedBytes?: number } = () => ({});
 
   private constructor(
-    pack: OegPackV5,
+    pack: OegPackV6,
     descriptor: GeometryProductDescriptorV1,
     source: InstrumentedRangeSource,
     selectionKind: "http-range" | "memory",
@@ -110,10 +110,18 @@ export class OegPackProductAsset implements GeometryProductProviderV1 {
           };
           sessions.set(session, release);
           return {
-            readPages: (ids, signal, priority) => {
+            readPages: (ids, signal, priority, purpose) => {
               const combined =
                 sourceSignal && signal ? AbortSignal.any([sourceSignal, signal]) : (sourceSignal ?? signal);
-              return preparation.readGeometry(session, registration, ids, combined, priority);
+              return preparation.readGeometry(
+                session,
+                registration,
+                ids,
+                combined,
+                priority,
+                undefined,
+                purpose
+              );
             },
             release
           };
@@ -138,7 +146,7 @@ export class OegPackProductAsset implements GeometryProductProviderV1 {
     throwIfAborted(options.signal);
     const { source, selectionKind } = createSelectionSource(selection);
     try {
-      const pack = await openOegPackV5(source, {
+      const pack = await openOegPackV6(source, {
         verifyPageSha256: options.verifyPageSha256,
         signal: options.signal
       });
@@ -153,9 +161,9 @@ export class OegPackProductAsset implements GeometryProductProviderV1 {
         options.verifyPageSha256 !== false
       );
     } catch (error) {
-      throw error instanceof OegPackV5Error
+      throw error instanceof OegPackV6Error
         ? error
-        : new OegPackV5Error(
+        : new OegPackV6Error(
             `OEGPACK Offline Product source failed: ${error instanceof Error ? error.message : String(error)}`
           );
     }
@@ -164,10 +172,10 @@ export class OegPackProductAsset implements GeometryProductProviderV1 {
   get descriptor(): GeometryProductDescriptorV1 {
     return this.#descriptor;
   }
-  get pack(): OegPackV5 {
+  get pack(): OegPackV6 {
     return this.#pack;
   }
-  get source(): RangeReadablePackV5 {
+  get source(): RangeReadablePackV6 {
     return this.#source;
   }
 
@@ -229,30 +237,30 @@ function createSelectionSource(selection: OegPackProductSourceSelectionV4): {
   readonly selectionKind: "http-range" | "memory";
 } {
   if (!selection || typeof selection !== "object")
-    throw new OegPackV5Error("OEGPACK Product source selection must be an object");
+    throw new OegPackV6Error("OEGPACK Product source selection must be an object");
   if (selection.kind === "memory") {
     if (!(selection.bytes instanceof Uint8Array) && !(selection.bytes instanceof ArrayBuffer))
-      throw new OegPackV5Error("memory source selection requires bytes");
+      throw new OegPackV6Error("memory source selection requires bytes");
     return {
-      source: new InstrumentedRangeSource(new MemoryRangeReadablePackV5(selection.bytes)),
+      source: new InstrumentedRangeSource(new MemoryRangeReadablePackV6(selection.bytes)),
       selectionKind: "memory"
     };
   }
   if (selection.kind === "http-range") {
     if (typeof selection.url !== "string" || selection.url.length === 0)
-      throw new OegPackV5Error("HTTP range source selection requires a URL");
+      throw new OegPackV6Error("HTTP range source selection requires a URL");
     return {
-      source: new InstrumentedRangeSource(new HttpRangeReadablePackV5(selection.url, selection.init)),
+      source: new InstrumentedRangeSource(new HttpRangeReadablePackV6(selection.url, selection.init)),
       selectionKind: "http-range"
     };
   }
-  throw new OegPackV5Error("unsupported OEGPACK Product source selection");
+  throw new OegPackV6Error("unsupported OEGPACK Product source selection");
 }
 
-class InstrumentedRangeSource implements RangeReadablePackV5 {
+class InstrumentedRangeSource implements RangeReadablePackV6 {
   reads = 0;
   readBytes = 0;
-  constructor(readonly inner: RangeReadablePackV5) {}
+  constructor(readonly inner: RangeReadablePackV6) {}
   async read(byteOffset: bigint, byteLength: number, signal?: AbortSignal): Promise<ArrayBuffer> {
     const bytes = await this.inner.read(byteOffset, byteLength, signal);
     this.reads++;

@@ -59,6 +59,57 @@ struct PendingPage {
     bool bootstrap = false;
 };
 
+// G5 control is independently readable and contains no exact correspondence or
+// descendant query bounds. Metric, actual Render bounds and refinement IDs
+// have distinct fields even where their topology happens to coincide.
+void BuildControlProduct(DecodedGeometryProductPlanV1& product,
+    const std::vector<SerializedGroupV4>& groups) {
+    std::uint64_t clusters = 0u;
+    std::vector<GroupHeaderV4> headers(groups.size());
+    for (std::size_t g = 0u; g < groups.size(); ++g) {
+        DecodeRecordV4(groups[g].bytes.data(), &headers[g]);
+        clusters += headers[g].meshletCount;
+    }
+    const auto clusterOffset = 64ull + groups.size() * 80ull;
+    const auto bytes = clusterOffset + clusters * 16ull;
+    if (bytes > 64ull * 1024u * 1024u || clusters >= kInvalidId)
+        throw std::runtime_error("G5 control directory exceeds capacity");
+    auto& output = product.controlIndex;
+    output.assign(std::size_t(bytes), 0u);
+    const auto put = [&](std::size_t at, std::uint32_t value) { EncodeRecordV4(output.data() + at, value); };
+    put(0u, 0x3543474fu); put(4u, 5u); put(8u, std::uint32_t(bytes));
+    put(12u, std::uint32_t(groups.size())); put(16u, std::uint32_t(clusters));
+    put(20u, 64u); put(24u, std::uint32_t(clusterOffset));
+    std::uint32_t cluster = 0u, asset = 0u;
+    for (std::uint32_t g = 0u; g < groups.size(); ++g) {
+        while (asset + 1u < product.assets.size() && g >= product.assets[asset].groupBegin + product.assets[asset].groupCount) ++asset;
+        const auto& h = headers[g];
+        const auto at = 64u + g * 80u;
+        put(at, product.groups[g].pageId); put(at + 4u, asset);
+        put(at + 8u, cluster); put(at + 12u, h.meshletCount);
+        put(at + 16u, h.vertexFormatId); put(at + 20u, h.lodLevel);
+        put(at + 24u, groups[g].flags);
+        for (unsigned i = 0u; i < 4u; ++i) {
+            std::uint32_t bits; std::memcpy(&bits, h.boundsSphere + i, 4u); put(at + 32u + i * 4u, bits);
+        }
+        std::uint32_t error; std::memcpy(&error, &h.parentError, 4u); put(at + 28u, error);
+        for (unsigned i = 0u; i < 3u; ++i) {
+            std::uint32_t low, high;
+            std::memcpy(&low, h.bboxMin + i, 4u); std::memcpy(&high, h.bboxMax + i, 4u);
+            put(at + 48u + i * 4u, low); put(at + 60u + i * 4u, high);
+        }
+        for (unsigned local = 0u; local < h.meshletCount; ++local, ++cluster) {
+            MeshletHeaderV4 meshlet{};
+            const auto header = h.meshletHeaderOffset + local * sizeof(MeshletHeaderV4);
+            DecodeRecordV4(groups[g].bytes.data() + header, &meshlet);
+            const auto c = std::size_t(clusterOffset) + cluster * 16u;
+            put(c, meshlet.refineGroupId);
+            put(c + 4u, std::uint32_t(meshlet.triangleCount) | (std::uint32_t(meshlet.vertexCount) << 16u));
+            put(c + 8u, meshlet.materialId); put(c + 12u, std::uint32_t(header));
+        }
+    }
+}
+
 
 /** Small group graph + per-page identity payload. The graph does not expand
  * refinement children or source maps, and never contains package locators. */
@@ -93,7 +144,7 @@ void BuildQueryProduct(DecodedGeometryProductPlanV1& product,
     const auto groupsOffset = headerBytes;
     const auto clustersOffset = groupsOffset+std::uint32_t(groups.size())*groupBytes;
     const auto pagesOffset = clustersOffset+begins.back()*clusterBytes;
-    put(0u,0x3449474fu); put(4u,4u); put(8u,headerBytes); put(12u,std::uint32_t(total));
+    put(0u,0x3549474fu); put(4u,5u); put(8u,headerBytes); put(12u,std::uint32_t(total));
     std::copy(recipeHash.begin(),recipeHash.end(),index.begin()+16u);
     put(48u,std::uint32_t(groups.size())); put(52u,begins.back());
     put(56u,std::uint32_t(product.pages.size())); put(60u,std::uint32_t(product.assets.size()));
@@ -178,7 +229,7 @@ void BuildQueryProduct(DecodedGeometryProductPlanV1& product,
         if (bytes>512u*1024u) throw std::runtime_error("Query page exceeds independent decode capacity");
         auto& page=product.queryPages[p]; page.assign(std::size_t(bytes),0u);
         const auto write=[&](std::size_t at,std::uint32_t value){EncodeRecordV4(page.data()+at,value);};
-        write(0u,0x3450514fu);write(4u,4u);write(8u,p);write(12u,std::uint32_t(records[p].size()));
+        write(0u,0x3550514fu);write(4u,5u);write(8u,p);write(12u,std::uint32_t(records[p].size()));
         write(16u,std::uint32_t(bytes));write(20u,64u);write(24u,dataOffset);
         for (std::size_t i=0u;i<records[p].size();++i) for (std::size_t field=0u;field<5u;++field)
             write(64u+i*20u+field*4u,records[p][i][field]);
@@ -403,6 +454,7 @@ DecodedGeometryProductPlanV1 PackDecodedGeometryProductV1(
             throw std::runtime_error("asset has no complete bootstrap page cut");
         }
     }
+    BuildControlProduct(product, serializedGroups);
     BuildQueryProduct(product, serializedGroups, recipeHash);
     if (retainedGroups) *retainedGroups = std::move(serializedGroups);
     return product;
@@ -491,6 +543,7 @@ DecodedGeometryProductV1 AssembleDecodedGeometryProductV1(
             MaterializeDecodedGeometryPageV1(plan, retained, pageId));
     }
     DecodedGeometryProductV1 product;
+    product.controlIndex = std::move(plan.controlIndex);
     product.queryIndex = std::move(plan.queryIndex);
     product.queryPages = std::move(plan.queryPages);
     product.assets = std::move(plan.assets);

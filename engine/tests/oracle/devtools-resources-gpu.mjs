@@ -62,12 +62,11 @@ export async function runDevToolsResourcesGpu(device) {
     material.texture_orm = Texture.fromImageSource(fixture.source);
     const residency = graphics.texture_residency;
     await residency.prepare();
-    const publication = GPUCommandContext.create(
-      graphics,
-      "Renderer/GpuRenderWorld/residency-transaction"
-    );
+    const publication = GPUCommandContext.create(graphics, "Renderer/GpuRenderWorld/residency-transaction");
     const staged = residency.stage([material], publication);
-    await residency.uploadImages([material], publication, (record) => fixtureImageBatch(graphics, record));
+    await residency.uploadImages(staged.materials, publication, (record) =>
+      fixtureImageBatch(graphics, record)
+    );
     publication.finish();
     await publication.gpuDone;
     const route = staged.surfacePublications.get(material.texture_orm).virtual;
@@ -114,7 +113,7 @@ export async function runDevToolsResourcesGpu(device) {
     assert.equal(offId, null);
     assert.equal(runtime.observationRecords().length, count);
     const release = GPUCommandContext.create(graphics, "Renderer/GpuRenderWorld/residency-transaction");
-    residency.release([material], release);
+    residency.release(staged.materials, release);
     release.finish();
     await release.gpuDone;
     return {

@@ -229,8 +229,8 @@ export function assertFrameProgramBindings(plan: FrameProgram, bindings: FramePr
     throw new Error("Frame Program virtual geometry bank publication is incomplete");
   }
   if (
-    (bindings.job.prepared.currentHzbLateRecheck !== null) !== request.currentHzbLateRecheck ||
-    bindings.job.prepared.workSet.meshletWorkCandidate === null
+    bindings.job.prepared.currentHzbLateRecheck !== request.currentHzbLateRecheck ||
+    !bindings.job.prepared.execution
   ) {
     throw new Error("Frame Program visibility shape changed");
   }

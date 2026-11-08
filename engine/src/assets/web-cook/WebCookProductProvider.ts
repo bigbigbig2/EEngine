@@ -250,7 +250,7 @@ class LiveWebCookRevisionSource implements GeometryProductRevisionSourceV1 {
     if (ready) {
       this.#pages.delete(pageId);
       this.#delivered.add(pageId);
-      this.owner._deliverBufferedPage(ready.bytes.byteLength + ready.queryBytes.byteLength);
+      this.owner._deliverBufferedPage(ready.bytes.byteLength + (ready.queryBytes?.byteLength ?? 0));
       return ready;
     }
     if (this.#finished && !this.owner._hasPageRequester())
@@ -305,7 +305,7 @@ class LiveWebCookRevisionSource implements GeometryProductRevisionSourceV1 {
     if (waiter) {
       this.#waiters.delete(event.pageId);
       this.#delivered.add(event.pageId);
-      this.owner._deliverIncomingPage(event.bytes.byteLength + event.queryBytes.byteLength);
+      this.owner._deliverIncomingPage(event.bytes.byteLength + (event.queryBytes?.byteLength ?? 0));
       waiter.resolve(page);
       return;
     }
@@ -318,7 +318,7 @@ class LiveWebCookRevisionSource implements GeometryProductRevisionSourceV1 {
       this.owner._discardPage(event.bytes.byteLength + event.queryBytes.byteLength);
       return;
     }
-    this.owner._reservePage(event.bytes.byteLength + event.queryBytes.byteLength);
+    this.owner._reservePage(event.bytes.byteLength + (event.queryBytes?.byteLength ?? 0));
     this.#pages.set(event.pageId, page);
   }
 
@@ -339,7 +339,7 @@ class LiveWebCookRevisionSource implements GeometryProductRevisionSourceV1 {
     this.#released = true;
     this.#delivered.clear();
     for (const page of this.#pages.values())
-      this.owner._discardBufferedPage(page.bytes.byteLength + page.queryBytes.byteLength);
+      this.owner._discardBufferedPage(page.bytes.byteLength + (page.queryBytes?.byteLength ?? 0));
     this.#pages.clear();
     for (const waiter of this.#waiters.values()) waiter.reject(new Error("Web Product revision released"));
     this.#waiters.clear();

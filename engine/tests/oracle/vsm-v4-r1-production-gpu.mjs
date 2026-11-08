@@ -159,7 +159,7 @@ export async function runVsmR1ProductionGpuOracle({ r2Lifecycle = false } = {}) 
     check(words.raster[0] === 0 && words.raster[1] === words.raster[2], "Incomplete Geometry raster");
     const sourceCounts = new Array(runtime.instanceCount).fill(0);
     for (let slot = 0; slot < words.shadowWork[1]; slot++) {
-      const instance = activeSlots.indexOf(words.shadowWork[8 + slot * 6]);
+      const instance = activeSlots.indexOf(words.shadowWork[8 + slot * 10]);
       check(instance >= 0 && instance < runtime.instanceCount, "Shadow source belongs to another Scene");
       sourceCounts[instance]++;
     }
@@ -175,7 +175,7 @@ export async function runVsmR1ProductionGpuOracle({ r2Lifecycle = false } = {}) 
       for (let instance = 0; instance < runtime.instanceCount; instance++) {
         const union = [Infinity, Infinity, -Infinity, -Infinity];
         for (let slot = 0; slot < words.shadowWork[1]; slot++) {
-          if (words.shadowWork[8 + slot * 6] !== activeSlots[instance]) continue;
+          if (words.shadowWork[8 + slot * 10] !== activeSlots[instance]) continue;
           check(words.shadowBounds[4 + slot * 8 + 5] === 1, "Product meshlet bounds not valid");
           const at = 4 + slot * 8;
           union[0] = Math.min(union[0], bounds[at]);

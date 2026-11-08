@@ -108,6 +108,27 @@ export async function fixtureTexture(semantic, mips, exactAlpha = false) {
   return texture;
 }
 
+export async function authoredTexture(semantic, texel, extent = 16) {
+  const mips = Array.from({ length: Math.log2(extent) + 1 }, (_, level) => {
+    const size = extent >> level;
+    const payload = new Uint8Array(size * size * 4);
+    for (let y = 0; y < size; y++) {
+      for (let x = 0; x < size; x++) {
+        payload.set(texel(x, y, size), (y * size + x) * 4);
+      }
+    }
+    return {
+      level,
+      logicalWidth: size,
+      logicalHeight: size,
+      physicalWidth: size,
+      physicalHeight: size,
+      payload
+    };
+  });
+  return fixtureTexture(semantic, mips, semantic === "base-color-srgb");
+}
+
 export async function sourceFixture(semantic = "scalar-r") {
   const inputs = [];
   for (let size = 256; ; size = Math.max(1, Math.floor(size / 2))) {

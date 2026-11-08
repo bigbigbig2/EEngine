@@ -1,12 +1,12 @@
 import { NativeExecutionBins } from "../../.test-dist/render/surface/NativeExecutionBins.js";
 import {
-  GPU_MESHLET_WORK_QUEUE_HEADER_STRIDE,
-  GPU_MESHLET_RASTER_WORK_RECORD_STRIDE
-} from "../../.test-dist/gpu/GpuMeshletRasterWorkAbi.js";
-import {
   GPU_FRAME_INSTANCE_STRIDE,
   GPU_FRAME_INSTANCE_OFFSETS
 } from "../../.test-dist/gpu/GpuFrameInstanceAbi.js";
+import {
+  VIEW_GEOMETRY_CONTROL_BYTES,
+  VIEW_CLUSTER_REF_BYTES
+} from "../../.test-dist/gpu/ViewGeometryAbi.js";
 
 const check = (value, message) => {
   if (!value) throw new Error(message);
@@ -69,20 +69,17 @@ export async function runNativeExecutionBinsGpuOracle(device) {
         bindingSet: Math.floor(bin / 3)
       }));
       const slots = binCount * 2;
-      const work = new Uint32Array(
-        (GPU_MESHLET_WORK_QUEUE_HEADER_STRIDE + slots * GPU_MESHLET_RASTER_WORK_RECORD_STRIDE) / 4
-      );
-      work.set([slots, slots, 0, slots, 0, generation, 0, 0]);
+      // The production completion binding is the control header followed by
+      // the ref runtime array. WGSL requires room for at least one ref even
+      // though pixel classification reads only the control header.
+      const work = new Uint32Array((VIEW_GEOMETRY_CONTROL_BYTES + VIEW_CLUSTER_REF_BYTES) / 4);
+      work[2] = generation;
+      const instances = new Uint32Array(slots * GPU_FRAME_INSTANCE_STRIDE / 4);
       for (let slot = 0; slot < slots; slot++) {
-        // Both materials share instance 0; a classifier reading source.material_handle fails.
-        work.set(
-          [0, 0, 0, slot, 0, 1],
-          GPU_MESHLET_WORK_QUEUE_HEADER_STRIDE / 4 + (slot * GPU_MESHLET_RASTER_WORK_RECORD_STRIDE) / 4
-        );
+        const at = slot * GPU_FRAME_INSTANCE_STRIDE / 4;
+        instances[at + GPU_FRAME_INSTANCE_OFFSETS.generation / 4] = generation;
+        instances[at + 1] = slot;
       }
-      const instances = new Uint32Array(GPU_FRAME_INSTANCE_STRIDE / 4);
-      instances[GPU_FRAME_INSTANCE_OFFSETS.generation / 4] = generation;
-      instances[1] = 0; // source material is intentionally unrelated to most winners.
       const directory = new Uint32Array(slots * 8);
       for (let slot = 0; slot < slots; slot++) {
         const bin = slot % binCount;
@@ -90,24 +87,21 @@ export async function runNativeExecutionBinsGpuOracle(device) {
       }
       if (fixture.malformed) {
         directory[(slots - 2) * 8 + 3] = 0xffffffff;
-        work[
-          GPU_MESHLET_WORK_QUEUE_HEADER_STRIDE / 4 +
-            ((slots - 1) * GPU_MESHLET_RASTER_WORK_RECORD_STRIDE) / 4 +
-            3
-        ] = slots + 3;
+        instances[(slots - 1) * GPU_FRAME_INSTANCE_STRIDE / 4 + 1] = slots + 3;
       }
-      const keys = new Uint32Array(pixels);
+      const keys = new Uint32Array(pixels * 2).fill(0xffffffff);
       const expected = new Int32Array(pixels).fill(-1);
       let expectedInvalid = 0;
       for (let at = 0; at < pixels; at++) {
         if (fixture.empty || (!fixture.uniform && at % 11 === 0)) {
-          keys[at] = 0xffffffff;
+          keys[at * 2] = 0xffffffff;
         } else {
           const slot = fixture.uniform ? 0 : (at * 7 + Math.floor(at / width)) % slots;
-          keys[at] = slot | ((fixture.primitive ? 0 : at % 128) << 24);
+          keys[at * 2] = slot;
+          keys[at * 2 + 1] = 1 | ((fixture.primitive ? 0 : at % 128) << 24);
           expected[at] = slot % binCount;
           if (fixture.malformed && at % 13 === 0) {
-            keys[at] = at % 2 ? 0xfffffffe : 0x80000000;
+            keys[at * 2] = at % 2 ? 0xfffffffe : 0x80000000;
             expected[at] = -1;
             expectedInvalid++;
           } else if (fixture.stale || (fixture.malformed && slot >= slots - 2)) {
@@ -118,11 +112,11 @@ export async function runNativeExecutionBinsGpuOracle(device) {
       }
       const visibility = device.createTexture({
         size: [width, height],
-        format: "r32uint",
+        format: "rg32uint",
         usage: GPUTextureUsage.COPY_DST | GPUTextureUsage.TEXTURE_BINDING
       });
       resources.push(visibility);
-      device.queue.writeTexture({ texture: visibility }, keys, { bytesPerRow: width * 4 }, [width, height]);
+      device.queue.writeTexture({ texture: visibility }, keys, { bytesPerRow: width * 8 }, [width, height]);
       const inputs = {
         visibility: visibility.createView(),
         meshletWork: buffer(work, GPUBufferUsage.STORAGE),
@@ -253,19 +247,26 @@ fn main(@builtin(workgroup_id) group: vec3u, @builtin(num_workgroups) groups: ve
             );
             seen.add(tile);
             let primitive;
+            let uniformPrimitive = true;
             for (let lane = 0; lane < 64; lane++) {
               const active = (queue[base + at * 3 + 1 + Math.floor(lane / 32)] >>> (lane % 32)) & 1;
               const x = (tile % tilesX) * 8 + (lane % 8);
               const y = Math.floor(tile / tilesX) * 8 + Math.floor(lane / 8);
               const valid = x < width && y < height && expected[y * width + x] === bin;
               check(active === Number(valid), `${fixture.name} wrong exact tile mask`);
-              if (packed >>> 31) {
-                check(valid, `${fixture.name} uniform primitive flag on partial tile`);
-                const key = keys[y * width + x];
+              if (valid) {
+                const pixel = y * width + x;
+                const key = [keys[pixel * 2], keys[pixel * 2 + 1]];
                 primitive ??= key;
-                check(key === primitive, `${fixture.name} incorrect uniform primitive flag`);
+                uniformPrimitive &&= key[0] === primitive[0] && key[1] === primitive[1];
               }
             }
+            // Broadcast is scoped to this bin's exact coverage mask. A partial
+            // tile can still contain one primitive on every active lane.
+            check(
+              Boolean(packed >>> 31) === uniformPrimitive,
+              `${fixture.name} incorrect two-word primitive broadcast flag`
+            );
           }
         }
         if (fixture.uniform && !fixture.primitive)

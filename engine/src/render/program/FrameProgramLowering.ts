@@ -9,7 +9,7 @@ import {
 } from "../reflections/SssrDebug.js";
 import { addFinalPixelSolarPublication } from "../environment/FinalPixelSolarPublication.js";
 import { VSM_FILTER_NOISE_PHASES } from "../../gpu/GpuVsmFilterAbi.js";
-import { nativeWinnerGeometry } from "../MeshletBucketRaster.js";
+import { nativeWinnerGeometry } from "../ResidentWinnerGeometry.js";
 import { nativeSurfacePhysicalSunEntries } from "../../shaders/native_surface_lighting.js";
 import { FrameGraph, FrameGraphBindingLayout, type CompiledFrameGraph } from "../../framegraph/FrameGraph.js";
 import type { ResourceId } from "../../framegraph/ResourceHandle.js";
@@ -371,7 +371,7 @@ function compileSceneGraph(
       bind("shadow-meshlet-work", (bindings) => {
         const shadow = bindings.job.prepared.shadowGeometry;
         if (!shadow) throw new Error("VSM requires Shadow Geometry work publication");
-        return shadow.work.queue;
+        return shadow.execution.refs;
       })
     );
     const shadowInstances = graph.import_resource(
@@ -380,7 +380,7 @@ function compileSceneGraph(
       bind("shadow-frame-instances", (bindings) => {
         const shadow = bindings.job.prepared.shadowGeometry;
         if (!shadow) throw new Error("VSM requires Shadow Geometry instance publication");
-        return shadow.instances.records;
+        return shadow.execution.instances;
       })
     );
     const shadow = graph.withStage("vsm", "visibility", () =>
@@ -426,12 +426,14 @@ function compileSceneGraph(
         bind("vsm-atlas-job", (bindings) => ({
           meshletWork: shadow.meshletWork,
           meshletBounds: shadow.meshletBounds,
-          workCapacity: bindings.job.prepared.shadowGeometry!.work.capacity,
+          workCapacity: bindings.job.prepared.shadowGeometry!.execution.capacity.refs,
           publication: {
             runtime: bindings.runtime,
             assets: bindings.job.assets,
-            vertices: bindings.job.prepared.workSet.frameVertices,
-            meshletWork: bindings.job.prepared.shadowGeometry!.work.queue
+            shadow: bindings.job.prepared.shadowGeometry!,
+            streaming: bindings.job.streamingRuntime,
+            demandFrame: bindings.job.demandFrameIndex,
+            demandContext: bindings.job.runtime.scene
           },
           camera: cameraBuffer,
           frameInstances: shadow.frameInstances,
@@ -818,7 +820,7 @@ function compileSceneGraph(
         width: request.internalWidth,
         height: request.internalHeight,
         generation: 1,
-        generationSource: frame.job.prepared.workSet.meshletWorkCandidate!.queue,
+        generationSource: frame.job.prepared.execution.refs,
         frameIndex: frame.frameIndex,
         lightingDiagnostic: frame.view.environment.scene.physical_environment.lightingDiagnostic,
         cameraPosition: [
@@ -846,13 +848,7 @@ function compileSceneGraph(
           identity: texture(identity),
           view: frame.temporalSeed.frame.view
         },
-        geometry: nativeWinnerGeometry(
-          frame.job.assets,
-          frame.job.prepared.workSet.frameVertices,
-          resources.get(result.frame.meshletWork.records) as GPUBuffer,
-          resources.get(result.frame.frameInstances) as GPUBuffer,
-          frame.runtime
-        ),
+        geometry: nativeWinnerGeometry(frame.job.prepared.execution, frame.runtime),
         publication: material.publication,
         routes: material.routes,
         lightingEntries: entries
@@ -1413,9 +1409,7 @@ function lowerVisibility(
     "meshlet-work",
     { kind: "imported", label: "GPU MeshletWork" },
     bind("meshlet-work", (bindings) => {
-      const queue = bindings.job.prepared.workSet.meshletWorkCandidate;
-      if (!queue) throw new Error("Visibility did not prepare MeshletWork");
-      return queue.queue;
+      return bindings.job.prepared.execution.refs;
     })
   );
   const previousHzb =
@@ -1429,12 +1423,12 @@ function lowerVisibility(
   const frameInstances = graph.import_resource(
     "frame-instances",
     { kind: "imported", label: "GPU-selected frame instance transforms" },
-    bind("frame-instances", (bindings) => bindings.job.prepared.workSet.frameInstances.records)
+    bind("frame-instances", (bindings) => bindings.job.prepared.execution.instances)
   );
   const frameGeometry = graph.import_resource(
     "frame-geometry",
     { kind: "imported", label: "GPU-selected shared frame geometry" },
-    bind("frame-geometry", (bindings) => bindings.job.prepared.workSet.frameGeometry.buffer)
+    bind("frame-geometry", (bindings) => bindings.job.prepared.execution.resident)
   );
   let result = graph.withStage("visibility", "visibility", () =>
     owners.visibility.addToGraph(
@@ -1492,9 +1486,10 @@ function lowerVisibility(
     const finalHzb = graph.withStage("hzb", "HZB", () =>
       graph.add(
         "Visibility/final HZB",
-        bind("hzb-final", (bindings) => ({ hzb: bindings.hzb, depth: bindings.depth })),
+        bind("hzb-final", (bindings) => ({ hzb: bindings.hzb, depth: bindings.depth,
+          geometry: bindings.job.prepared.execution.refs })),
         (data, _resources, context) =>
-          data.hzb.build((context.encoder as GPUCommandContext).gpu_encoder, data.depth)
+          data.hzb.build((context.encoder as GPUCommandContext).gpu_encoder, data.depth, undefined, data.geometry)
       )
     );
     finalHzb.read(result.frame.depth);

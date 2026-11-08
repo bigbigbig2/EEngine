@@ -2,7 +2,7 @@ import { createHash } from "node:crypto";
 import { crc32 } from "node:zlib";
 
 // Independent raw container fixture; never used by production or as an adapter.
-export function rawOegPackV5Fixture(descriptor, pages) {
+export function rawOegPackV6Fixture(descriptor, pages) {
   const hash = bytes => createHash("sha256").update(bytes).digest();
   const align = (value, size) => Math.ceil(value / size) * size;
   const table = values => Buffer.from(values.buffer, values.byteOffset, values.byteLength);
@@ -38,7 +38,7 @@ export function rawOegPackV5Fixture(descriptor, pages) {
   [72, 80, 88, 96, 104, 120, 112, 208].forEach((at, i) => bytes.writeBigUInt64LE(BigInt(offsets[i]), at));
   bytes.writeBigUInt64LE(BigInt(prefix), 128); bytes.writeBigUInt64LE(BigInt(bytes.length), 136);
   bytes.writeBigUInt64LE(BigInt(sections[7].length), 216); bytes.set(descriptor.recipeHash, 144);
-  const identity = createHash("sha256").update("EENGINE-GEOMETRY-PRODUCT-V4").update(descriptor.recipeHash);
+  const identity = createHash("sha256").update("EENGINE-GEOMETRY-PRODUCT-V5").update(descriptor.recipeHash);
   sections.forEach((section, i) => {
     bytes.set(section, offsets[i]);
     const record = Buffer.alloc(12); record.writeUInt32LE(i); record.writeBigUInt64LE(BigInt(section.length), 4);

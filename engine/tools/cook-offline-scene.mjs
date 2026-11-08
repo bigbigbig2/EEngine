@@ -1,6 +1,8 @@
 import { NATIVE_COOKER_PATH } from "./native-compiler.mjs";
+import { OfflineTextureWorker } from "./offline-texture-worker.mjs";
 import { writeAssetSizeReport } from "./asset-size-accounting.mjs";
 import { readOfflineCatalog } from "./offline-asset-catalog.mjs";
+import { OfflineReleaseVerificationSession } from "./offline-release-verifier.mjs";
 import { compileOfflineGeometry } from "./compile-offline-geometry.mjs";
 import { offlineMaterialInputs } from "./offline-material-usage.mjs";
 import { compileAssetRelease } from "./compile-asset-release.mjs";
@@ -68,7 +70,10 @@ async function textureTask(taskPath) {
   const task = await json(taskPath);
   const started = performance.now();
   const encoded = await range(task.source, task.offset, task.length);
+  const sourceReadMs = performance.now() - started;
+  const canonicalStarted = performance.now();
   const { inputs, semantic, provided, canonicalToolHash } = await prepareOfflineImage(task, encoded);
+  const canonicalMs = performance.now() - canonicalStarted;
   const request = {
     semantic,
     quality: task.quality,
@@ -91,6 +96,7 @@ async function textureTask(taskPath) {
           : null
       });
   let result;
+  const encodeStarted = performance.now();
   try {
     result = fixed
       ? await nativeCook(request, dirname(task.output))
@@ -109,6 +115,9 @@ async function textureTask(taskPath) {
     directory: result.directory,
     byteLength: result.bytes.length,
     payloadBytes: result.directory.items.reduce((sum, item) => sum + item.bytes, 0),
+    sourceReadMs,
+    canonicalMs,
+    encodeMs: performance.now() - encodeStarted,
     wallMs: performance.now() - started,
     ...(fixed
       ? {
@@ -147,6 +156,8 @@ async function cookScene(input, output, workers, tiled = false, publishOnly = fa
   const sourceBytes = header.readUInt32LE(8);
   const jsonLength = header.readUInt32LE(12);
   const catalog = await readOfflineCatalog(input);
+  const verificationSession = new OfflineReleaseVerificationSession();
+  try {
   const document = catalog.document;
   if (header.readUInt32LE(8) !== catalog.sourceBytes)
     throw new Error("Source changed before catalog admission");
@@ -247,36 +258,41 @@ async function cookScene(input, output, workers, tiled = false, publishOnly = fa
   if (!publishOnly)
     await Promise.all(
       Array.from({ length: workers }, async (_, slot) => {
-        const scratch = join(output, ".scratch", String(process.pid), String(slot));
-        await mkdir(scratch, { recursive: true });
-        while (!textureFailure && next < list.length) {
-          const [key, task] = list[next++];
-          const path = join(scratch, "task.json");
-          await mkdir(dirname(task.output), { recursive: true });
-          await writeJson(path, task);
-          try {
-            await run(process.execPath, [self, "--texture-task", path], (line) => process.stdout.write(line));
-          } catch (error) {
-            textureFailure ??= error;
-            return;
+        const worker = new OfflineTextureWorker(self);
+        try {
+          const scratch = join(output, ".scratch", String(process.pid), String(slot));
+          await mkdir(scratch, { recursive: true });
+          while (!textureFailure && next < list.length) {
+            const [key, task] = list[next++];
+            const path = join(scratch, "task.json");
+            await mkdir(dirname(task.output), { recursive: true });
+            await writeJson(path, task);
+            try {
+              await worker.run(path);
+            } catch (error) {
+              textureFailure ??= error;
+              return;
+            }
+            completed++;
+            const receipt = await json(task.output + ".receipt.json");
+            log({
+              phase: "textures",
+              completed,
+              total: list.length,
+              key,
+              image: task.imageIndex,
+              encodeMs: receipt.encodeMs,
+              wallMs: receipt.wallMs
+            });
+            await writeJson(join(output, "cook-progress.json"), {
+              phase: "textures",
+              completed,
+              total: list.length,
+              elapsedMs: performance.now() - started
+            });
           }
-          completed++;
-          const receipt = await json(task.output + ".receipt.json");
-          log({
-            phase: "textures",
-            completed,
-            total: list.length,
-            key,
-            image: task.imageIndex,
-            encodeMs: receipt.encodeMs,
-            wallMs: receipt.wallMs
-          });
-          await writeJson(join(output, "cook-progress.json"), {
-            phase: "textures",
-            completed,
-            total: list.length,
-            elapsedMs: performance.now() - started
-          });
+        } finally {
+          await worker.close();
         }
       })
     );
@@ -411,6 +427,7 @@ async function cookScene(input, output, workers, tiled = false, publishOnly = fa
     }
   }
   const release = await compileAssetRelease({
+    verificationSession,
     output,
     compiled: geometryReceipt,
     catalog,
@@ -430,7 +447,7 @@ async function cookScene(input, output, workers, tiled = false, publishOnly = fa
     blobs: release.rows.length,
     shards: release.shards.length
   });
-  const size = await writeAssetSizeReport(output, { producerEvidence: geometryReceipt });
+  const size = await writeAssetSizeReport(output, { producerEvidence: geometryReceipt, verificationSession });
   log({
     phase: "complete",
     output,
@@ -438,11 +455,28 @@ async function cookScene(input, output, workers, tiled = false, publishOnly = fa
     wallMs: performance.now() - started,
     sizeAccounting: size.TOTAL
   });
+  } finally {
+    await verificationSession.close();
+    await catalog.close();
+  }
 }
 
 try {
-  if (process.argv[2] === "--texture-task") await textureTask(resolve(process.argv[3]));
-  else {
+  if (process.argv[2] === "--texture-worker") {
+    let busy = false;
+    process.on("message", async (message) => {
+      if (busy) throw new Error("Texture worker accepts one image at a time");
+      busy = true;
+      try {
+        await textureTask(resolve(message.path));
+        process.send({ ok: true });
+      } catch (error) {
+        process.send({ ok: false, message: error.message, stack: error.stack });
+      } finally {
+        busy = false;
+      }
+    });
+  } else {
     const input = resolve(
       process.argv[2] ?? resolve(root, ".local/models/BistroExterior_static_fixed_occlusion.glb")
     );

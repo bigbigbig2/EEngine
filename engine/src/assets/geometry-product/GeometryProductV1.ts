@@ -17,12 +17,16 @@ import {
   type VertexFormatRecordV4
 } from "../GeometryAbiV4.js";
 import { validateGeometryQueryIndex } from "./GeometryQueryProduct.js";
+import { geometryControlIndex } from "./GeometryControlIndex.js";
+import { assertAssetWorkerResult } from "../codec/AssetWorkerPool.js";
 
-export const GEOMETRY_PRODUCT_SCHEMA_VERSION = 4;
-export const GEOMETRY_PRODUCT_RUNTIME_PROFILE = "eengine-vg-v4-soa4-query4" as const;
+export const GEOMETRY_PRODUCT_SCHEMA_VERSION = 5;
+export const GEOMETRY_PRODUCT_RUNTIME_PROFILE = "eengine-vg-v5-soa4-query5" as const;
 export const GEOMETRY_PRODUCT_PAGE_RECORD_STRIDE = 32;
 
 export type GeometryProductProducerKind = "web-runtime" | "offline-native";
+/** Render pages preserve numeric/topology validation without acquiring exact Query payloads. */
+export type GeometryPageReadPurpose = "render" | "query";
 export type GeometryProductSourceIdentityKind = "content-sha256" | "strong-http-validator" | "session";
 
 export interface GeometryProductRevisionKeyV1 {
@@ -31,7 +35,7 @@ export interface GeometryProductRevisionKeyV1 {
 }
 
 export interface GeometryProductDescriptorV1 {
-  readonly schemaVersion: 4;
+  readonly schemaVersion: 5;
   readonly productId: Uint8Array;
   readonly revision: number;
   readonly replaces?: GeometryProductRevisionKeyV1;
@@ -52,6 +56,7 @@ export interface GeometryProductDescriptorV1 {
   readonly vertexFormats: Uint8Array;
   readonly activationPageIds: Uint32Array;
   readonly queryIndex: Uint8Array;
+  readonly controlIndex: Uint8Array;
 }
 
 export interface GeometryProductPageRecordV1 {
@@ -81,7 +86,7 @@ export interface GeometryPageProductV1 {
   readonly integrity?: "decoded-sha256" | "encoded-crc32";
   /** Ownership hand-off: providers must not retain mutable aliases after return. */
   readonly bytes: ArrayBuffer;
-  readonly queryBytes: ArrayBuffer;
+  readonly queryBytes?: ArrayBuffer;
 }
 
 const preverifiedIntegrityPages = new WeakMap<GeometryPageProductV1, ArrayBuffer>();
@@ -111,9 +116,10 @@ export function snapshotUnverifiedGeometryPageV1(page: GeometryPageProductV1): G
     !(page.bytes instanceof ArrayBuffer) ||
     page.bytes.byteLength < 1 ||
     page.bytes.byteLength > 262144 ||
-    !(page.queryBytes instanceof ArrayBuffer) ||
-    page.queryBytes.byteLength < 64 ||
-    page.queryBytes.byteLength > 524288
+    (page.queryBytes !== undefined &&
+      (!(page.queryBytes instanceof ArrayBuffer) ||
+        page.queryBytes.byteLength < 64 ||
+        page.queryBytes.byteLength > 524288))
   ) {
     throw new RangeError("Geometry/Query page exceeds its immutable snapshot capacity");
   }
@@ -127,7 +133,7 @@ export function snapshotUnverifiedGeometryPageV1(page: GeometryPageProductV1): G
     decodedPageHash128:
       page.decodedPageHash128 === undefined ? undefined : new Uint8Array(page.decodedPageHash128),
     bytes: page.bytes.slice(0),
-    queryBytes: page.queryBytes.slice(0)
+    queryBytes: page.queryBytes?.slice(0)
   });
 }
 
@@ -138,18 +144,49 @@ export interface GeometryProductRevisionSourceV1 {
   /** Immutable range-backed source can remain open instead of eagerly spilling
    * every declared page. The content owner retains it through all reader leases. */
   readonly replayable?: true;
-  readPage(pageId: number, signal?: AbortSignal): Promise<GeometryPageProductV1>;
+  readPage(
+    pageId: number,
+    signal?: AbortSignal,
+    priority?: 0 | 1 | 2,
+    purpose?: GeometryPageReadPurpose
+  ): Promise<GeometryPageProductV1>;
   /** Shared bootstrap/streaming batch reader. Priority 0 is activation/current,
    * 1 shadow/background, 2 predictive; default is 0. */
   readPages?(
     pageIds: ArrayLike<number>,
     signal?: AbortSignal,
-    priority?: 0 | 1 | 2
+    priority?: 0 | 1 | 2,
+    purpose?: GeometryPageReadPurpose
   ): Promise<readonly GeometryPageProductV1[]>;
   release(): void;
 }
 
 const capturedGeometrySources = new WeakSet<GeometryProductRevisionSourceV1>();
+const capturedGeometryDescriptors = new WeakSet<GeometryProductDescriptorV1>();
+const validatedGeometryDescriptors = new WeakSet<GeometryProductDescriptorV1>();
+
+/** Transferred Worker result owns its array storage. Unlike arbitrary input,
+ * this publication needs no second main-thread metadata copy. */
+export function captureWorkerGeometryDescriptor(
+  receipt: unknown,
+  descriptor: GeometryProductDescriptorV1
+): GeometryProductDescriptorV1 {
+  assertAssetWorkerResult(receipt);
+  Object.freeze(descriptor);
+  capturedGeometryDescriptors.add(descriptor);
+  return descriptor;
+}
+
+/** Worker provenance is required; callers cannot replace validation with an ID. */
+export function importGeometryDescriptorValidation(
+  receipt: unknown,
+  descriptor: GeometryProductDescriptorV1
+): void {
+  assertAssetWorkerResult(receipt);
+  if (!capturedGeometryDescriptors.has(descriptor))
+    throw new Error("Worker validation requires owned immutable descriptor storage");
+  validatedGeometryDescriptors.add(descriptor);
+}
 
 /** Capture provider-owned metadata before admission queues or IO can yield.
  * Forward reads with their original receiver; the existing residency owner
@@ -163,15 +200,25 @@ export function snapshotGeometryProductSourceV1(
   }
   const source: GeometryProductRevisionSourceV1 = Object.freeze({
     descriptor: cloneGeometryProductDescriptorV1(provider.descriptor),
+    ...(provider.replayable ? { replayable: true as const } : {}),
     ...(provider.sceneAssetIndices === undefined
       ? {}
       : { sceneAssetIndices: Object.freeze([...provider.sceneAssetIndices]) }),
-    readPage: (pageId: number, signal?: AbortSignal) => provider.readPage(pageId, signal),
+    readPage: (
+      pageId: number,
+      signal?: AbortSignal,
+      priority?: 0 | 1 | 2,
+      purpose?: GeometryPageReadPurpose
+    ) => provider.readPage(pageId, signal, priority, purpose),
     ...(provider.readPages === undefined
       ? {}
       : {
-          readPages: (pageIds: ArrayLike<number>, signal?: AbortSignal, priority?: 0 | 1 | 2) =>
-            provider.readPages!(pageIds, signal, priority)
+          readPages: (
+            pageIds: ArrayLike<number>,
+            signal?: AbortSignal,
+            priority?: 0 | 1 | 2,
+            purpose?: GeometryPageReadPurpose
+          ) => provider.readPages!(pageIds, signal, priority, purpose)
         }),
     release: () => provider.release()
   });
@@ -214,8 +261,8 @@ export function validateGeometryProductDescriptorV1(
       ...(index === undefined ? {} : { index })
     });
   };
-  if (descriptor.schemaVersion !== 4)
-    issue("version", "Geometry Product schemaVersion must be 4; recook source");
+  if (descriptor.schemaVersion !== GEOMETRY_PRODUCT_SCHEMA_VERSION)
+    issue("version", "Geometry Product schemaVersion must be 5; recook source");
   if (descriptor.runtimeProfile !== GEOMETRY_PRODUCT_RUNTIME_PROFILE)
     issue("profile", "unsupported Geometry Product runtime profile");
   if (
@@ -458,6 +505,7 @@ export function validateGeometryProductDescriptorV1(
   }
   if (issues.length === 0) {
     try {
+      geometryControlIndex(descriptor);
       validateGeometryQueryIndex(descriptor);
     } catch (error) {
       issue("query-section", error instanceof Error ? error.message : String(error), "queryIndex");
@@ -467,8 +515,10 @@ export function validateGeometryProductDescriptorV1(
 }
 
 export function assertGeometryProductDescriptorV1(descriptor: GeometryProductDescriptorV1): void {
+  if (validatedGeometryDescriptors.has(descriptor)) return;
   const report = validateGeometryProductDescriptorV1(descriptor);
   if (!report.valid) throw new GeometryProductValidationError(report);
+  if (capturedGeometryDescriptors.has(descriptor)) validatedGeometryDescriptors.add(descriptor);
 }
 
 export function decodeGeometryProductPageRecordV1(
@@ -514,6 +564,9 @@ export function encodeGeometryProductPageRecordsV1(
 export function cloneGeometryProductDescriptorV1(
   descriptor: GeometryProductDescriptorV1
 ): GeometryProductDescriptorV1 {
+  // Internal publications have already taken ownership of their array storage.
+  // Re-admitting one to another Scene/device must not copy every graph table.
+  if (capturedGeometryDescriptors.has(descriptor)) return descriptor;
   const queryIndex = descriptor.queryIndex;
   const metadataBytes =
     descriptor.assetRecords.byteLength +
@@ -524,11 +577,11 @@ export function cloneGeometryProductDescriptorV1(
     descriptor.bootstrapPageIds.byteLength +
     descriptor.vertexFormats.byteLength +
     descriptor.activationPageIds.byteLength +
-    queryIndex.byteLength;
+    queryIndex.byteLength + descriptor.controlIndex.byteLength;
   if (queryIndex.byteLength > 32 * 1024 ** 2 || metadataBytes > 64 * 1024 ** 2) {
     throw new RangeError("Geometry metadata snapshot exceeds capacity; partition the Product");
   }
-  return Object.freeze({
+  const captured = Object.freeze({
     ...descriptor,
     productId: descriptor.productId.slice(),
     sourceIdentityHash: descriptor.sourceIdentityHash.slice(),
@@ -542,6 +595,7 @@ export function cloneGeometryProductDescriptorV1(
     vertexFormats: descriptor.vertexFormats.slice(),
     activationPageIds: descriptor.activationPageIds.slice(),
     queryIndex: queryIndex.slice(),
+    controlIndex: descriptor.controlIndex.slice(),
     ...(descriptor.replaces
       ? {
           replaces: {
@@ -551,6 +605,8 @@ export function cloneGeometryProductDescriptorV1(
         }
       : {})
   });
+  capturedGeometryDescriptors.add(captured);
+  return captured;
 }
 
 export function encodeAssetRecordsV4(records: readonly GeometryAssetRecordV4[]): Uint8Array {

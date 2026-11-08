@@ -1,3 +1,4 @@
+import { ChangeSignal } from "../core/Signal.js";
 /**
  * Texture：负责纹理数据、采样参数和 GPU 纹理资源管理。
  */
@@ -17,6 +18,31 @@ export { Sampler2D } from "./Sampler2D.js";
 export type { SamplerData } from "./Sampler2D.js";
 
 export class Texture {
+  readonly onChanged = new ChangeSignal();
+  constructor() {
+    for (const key of [
+      "flags",
+      "minFilter",
+      "magFilter",
+      "mipmapFilter",
+      "wrapS",
+      "wrapT",
+      "wrapR",
+      "dimensions",
+      "mipmapGenerationFilter"
+    ] as const) {
+      let value = this[key];
+      Object.defineProperty(this, key, {
+        enumerable: true,
+        get: () => value,
+        set: (next: number) => {
+          if (next === value) return;
+          value = next;
+          this.onChanged.send1(this);
+        }
+      });
+    }
+  }
   label = "";
   /**
    * Globally unique immutable raw-source content key (hash or URI + version).
@@ -89,6 +115,7 @@ export class Texture {
   static from(source: TextureImage): Texture {
     const t = new Texture();
     t.#image = source;
+    source.onChanged.add(() => t.onChanged.send1(t));
     t.dimensions = source.depth > 1 ? 3 : 2;
     return t;
   }
@@ -98,7 +125,7 @@ export class Texture {
     texture.#imageSource = source;
     texture.flags = 0;
     const plane = source.directory.planes[0]!;
-    const address = (mode: string) => mode === "repeat" ? 1 : mode === "mirror-repeat" ? 2 : 0;
+    const address = (mode: string) => (mode === "repeat" ? 1 : mode === "mirror-repeat" ? 2 : 0);
     texture.wrapS = address(plane.addressU);
     texture.wrapT = address(plane.addressV);
     return texture;

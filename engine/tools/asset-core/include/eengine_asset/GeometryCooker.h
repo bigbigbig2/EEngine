@@ -25,6 +25,9 @@ struct MaterialDomain {
     std::uint32_t materialId = kInvalidId;
     std::uint32_t meshletFlags = kMeshletOpaque | kMeshletCastsShadow;
     std::uint16_t attributeMask = kAttributePosition | kAttributeNormal;
+    // Subset of attributeMask. Generated shading attributes retain their soft
+    // metric without masquerading as authored discontinuity constraints.
+    std::uint16_t generatedAttributeMask = 0u;
     // attributeMask is cook-live (runtime + required LOD/topology inputs).
     // Authored-only fields use CanonicalVertex defaults before hashing/welding.
     std::uint16_t emissionMask = 0xffffu;
@@ -33,6 +36,10 @@ struct MaterialDomain {
     float uvWeights[4]{0.1f, 0.1f, 0.1f, 0.1f};
     std::vector<CanonicalVertex> vertices;
     std::vector<std::uint32_t> indices;
+    // Additional immutable contact constraints, not locks on every open edge.
+    // Empty means no cross-material contacts. Included in canonical identity.
+    std::vector<std::uint8_t> boundaryLocks;
+    bool preserveOpenBoundary = false; // independently cooked spatial cut
 };
 
 struct CanonicalGeometryAsset {
@@ -86,6 +93,18 @@ struct CookEvidenceV4 {
     std::uint64_t leafTriangles = 0u;
     std::uint64_t parentTriangles = 0u;
     std::uint64_t simplificationFallbackGroups = 0u;
+    std::uint64_t sourceLockedVertices = 0u;
+    std::uint64_t sourceContactVertices = 0u;
+    std::uint64_t sourceOpenEdges = 0u;
+    std::uint64_t sourceNonManifoldEdges = 0u;
+    std::uint64_t sourceConflictingEdges = 0u;
+    std::uint64_t terminalGroups = 0u;
+    std::uint64_t terminalPayloadBytes = 0u;
+    double lockWallMilliseconds = 0.0;
+    double clodWallMilliseconds = 0.0;
+    double coverageWallMilliseconds = 0.0;
+    double identityWallMilliseconds = 0.0;
+    double groupSerializationMilliseconds = 0.0;
     double meanPageFill = 0.0;
     double p50PageFill = 0.0;
     double p95PageFill = 0.0;
@@ -107,6 +126,18 @@ inline void AddEvidence(CookEvidenceV4& target, const CookEvidenceV4& source) {
     target.uniqueReferencedVertexBytes += source.uniqueReferencedVertexBytes;
     target.sourceCanonicalVertices += source.sourceCanonicalVertices;
     target.sourceTriangles += source.sourceTriangles;
+    target.sourceLockedVertices += source.sourceLockedVertices;
+    target.sourceContactVertices += source.sourceContactVertices;
+    target.sourceOpenEdges += source.sourceOpenEdges;
+    target.sourceNonManifoldEdges += source.sourceNonManifoldEdges;
+    target.sourceConflictingEdges += source.sourceConflictingEdges;
+    target.terminalGroups += source.terminalGroups;
+    target.terminalPayloadBytes += source.terminalPayloadBytes;
+    target.lockWallMilliseconds += source.lockWallMilliseconds;
+    target.clodWallMilliseconds += source.clodWallMilliseconds;
+    target.coverageWallMilliseconds += source.coverageWallMilliseconds;
+    target.identityWallMilliseconds += source.identityWallMilliseconds;
+    target.groupSerializationMilliseconds += source.groupSerializationMilliseconds;
     target.leafVertices += source.leafVertices; target.parentVertices += source.parentVertices;
     target.leafTriangles += source.leafTriangles; target.parentTriangles += source.parentTriangles;
     target.simplificationFallbackGroups += source.simplificationFallbackGroups;
@@ -155,6 +186,8 @@ struct GltfImportSelection {
 /** Metadata and instance accessors only; geometry views are described as spans. */
 std::string InspectGltfCatalog(const std::string& path);
 ImportedSceneV4 ImportGltfPlacements(const std::string& path);
+/** Between-task trim; no accessor may hold a view while this runs. */
+void TrimGltfSourceSession(const std::string& path);
 ImportedSceneV4 ImportGltfCanonical(const std::string& path, GltfImportSelection selection = {});
 CookedAssetV4 CookGeometryAssetV4(
     const CanonicalGeometryAsset& source,

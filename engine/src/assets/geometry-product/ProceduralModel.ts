@@ -75,7 +75,14 @@ export function createProceduralModel(geometry: Geometry, material: StandardMate
   const { domain, profile } = canonicalizeGeometry(geometry, material, 0);
   const definition = new ModelDefinition({
     nodes: [{ id: 0, parentId: null, localMatrix: mat4Identity() }],
-    primitives: [{ nodeId: 0, geometryIndex: 0, materialSlot: 0 }],
+    primitives: [
+      {
+        nodeId: 0,
+        geometryIndex: 0,
+        materialSlot: 0,
+        boundsSphere: [...geometry.bounds.sphere] as [number, number, number, number]
+      }
+    ],
     materials: [
       {
         materialIndex: 0,

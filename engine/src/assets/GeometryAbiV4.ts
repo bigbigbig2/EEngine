@@ -1,6 +1,6 @@
 import { GEOMETRY_LAYOUT_V4 as L } from "./GeometryLayoutV4.generated.js";
 
-export const OEGPACK_V4_HEADER_BYTES = 256;
+export const OEGPACK_V4_HEADER_BYTES = 288;
 export const OEGPACK_V4_PAGE_SHIFT = 18;
 export const OEGPACK_V4_PAGE_BYTES = 1 << OEGPACK_V4_PAGE_SHIFT;
 export const OEGPACK_V4_HIERARCHY_STRIDE = 48;

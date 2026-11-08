@@ -3,7 +3,7 @@
   "meshoptimizer": "9e1f07b159d3cb777f1c67ed31fc11fd117986f4",
   "license": "BSD-3-Clause AND MIT",
   "recipe": "engine/tools/build-geometry-zstd.mjs",
-  "buildScriptHash": "98b2bfedc0303e2ebfcb707802f5aa1499862da913ea9f86c89aa9c8b3f29b9a",
+  "buildScriptHash": "692c70f6a9c9dcfeaa6d9dec37ac1d69f561d929e8c5a0db926189d65e0114ec",
   "compiler": "emcc (Emscripten gcc/clang-like replacement + linker emulating GNU ld) 6.0.9 (4e4223852a0835923411059a3929907d7df1232e)\r\nCopyright (C) 2026 the Emscripten authors (see AUTHORS.txt)\r\nThis is free and open source software under the MIT license.\r\nThere is NO warranty; not even for MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.",
   "args": [
     "-O3",
@@ -13,8 +13,11 @@
     "-ID:\\shu\\engine\\engine\\tools\\asset-core\\vendor\\zstd\\lib",
     "D:\\shu\\engine\\engine\\tools\\asset-core\\src\\GeometryZstdDecoder.c",
     "-ID:\\shu\\engine\\engine\\tools\\asset-core\\vendor\\meshoptimizer",
+    "-ID:\\shu\\engine\\engine\\tools\\asset-core\\include",
     "D:\\shu\\engine\\engine\\tools\\asset-core\\src\\GeometryMeshDecoder.cpp",
-    "D:\\shu\\engine\\engine\\tools\\asset-core\\vendor\\meshoptimizer\\vertexcodec.cpp",
+    "D:\\shu\\engine\\engine\\tools\\asset-core\\vendor\\meshoptimizer\\meshletcodec.cpp",
+    "D:\\shu\\engine\\engine\\tools\\asset-core\\vendor\\meshoptimizer\\indexgenerator.cpp",
+    "D:\\shu\\engine\\engine\\tools\\asset-core\\vendor\\meshoptimizer\\allocator.cpp",
     "D:\\shu\\engine\\engine\\tools\\asset-core\\vendor\\zstd\\lib\\common\\debug.c",
     "D:\\shu\\engine\\engine\\tools\\asset-core\\vendor\\zstd\\lib\\common\\entropy_common.c",
     "D:\\shu\\engine\\engine\\tools\\asset-core\\vendor\\zstd\\lib\\common\\error_private.c",
@@ -36,15 +39,15 @@
     "-sINITIAL_MEMORY=4194304",
     "-sSTACK_SIZE=1048576",
     "-sABORTING_MALLOC=0",
-    "-sEXPORTED_FUNCTIONS=['_malloc','_free','_geometry_zstd_decode','_geometry_mesh_zstd_decode']",
+    "-sEXPORTED_FUNCTIONS=['_malloc','_free','_geometry_zstd_decode','_geometry_mesh_zstd_decode','_geometry_provoking_indices']",
     "-sEXPORTED_RUNTIME_METHODS=['HEAPU8']"
   ],
-  "glueHash": "6fb02e75e5f2d8da252498630b84226cb82bbb69cab65904df13644aae4a78a5",
-  "meshGlueHash": "17c99caf1ceba24d4176648a09dfc60794025af24eb3b712664cf234856e9e0d",
+  "glueHash": "d0f6421f9f4e13b9b30aba16fa944d312e428ccccfe8532df41844ad9de491f9",
+  "meshGlueHash": "0d480ea6616189eb36aa66ec07249c4e39ca8729fee713206c3f51144dfea042",
   "memoryBytes": 4194304,
-  "profile": "one checksummed Zstd frame, no dictionary, decoded/window <=512KiB; optional byte-exact meshopt vertex v1 stride4",
+  "profile": "one checksummed Zstd frame, no dictionary, decoded/window <=512KiB; EML1 meshlet topology with exact corner restoration; donor provoking topology",
   "hashes": {
-    "geometry_zstd.js": "8dd4029a9c46d416e658076a1cc7b40e4ab4b951ec79fa8b0746c0fa6a904b8a",
-    "geometry_zstd.wasm": "718532aa6d170835b6ad2fa3f59281072f039cd30ae5e73935e78e08942f8dde"
+    "geometry_zstd.js": "6b114d1cf12e76b00baf31dfd9be26d15a3addd65d21b39e63dccce0ca724468",
+    "geometry_zstd.wasm": "bd230ed8741b715d2eba7959795d898689ddd8ffdcce3a78d955ba3cee414516"
   }
 }

@@ -1,0 +1,155 @@
+import { OffsetAllocator, type OffsetAllocation } from "./OffsetAllocator.js";
+import { reserveGeometryProductMetadataBytes } from "./GeometryProductGpuBudget.js";
+import { RESIDENT_CLUSTER_BYTES } from "./ResidentClusterAbi.js";
+import type { ResidentClusterPage } from "../assets/geometry-product/ResidentClusterPage.js";
+
+export interface ResidentClusterAllocation {
+  readonly first: number;
+  readonly count: number;
+  readonly generation: number;
+  readonly descriptors: OffsetAllocation;
+  readonly topology?: OffsetAllocation;
+}
+
+/** Child of the unique device residency. Addresses remain stable through every
+ * submitted reader; the page lease releases this allocation only after its
+ * existing final-reader fence. No per-view descriptor copies or private submit.
+ * 32MiB baseline, split into descriptor and optional topology domains. */
+export class ResidentClusterHeap {
+  readonly buffer: GPUBuffer;
+  readonly descriptorCapacity: number;
+  readonly topologyWordBase: number;
+  readonly #descriptors: OffsetAllocator;
+  readonly #topology: OffsetAllocator;
+  readonly #live = new Set<ResidentClusterAllocation>();
+  readonly #releaseBudget: () => void;
+  #generation = 0;
+  #destroyed = false;
+
+  constructor(
+    readonly device: GPUDevice,
+    bytes = 32 * 1024 ** 2
+  ) {
+    bytes =
+      Math.floor(
+        Math.min(
+          bytes,
+          Number(device.limits.maxBufferSize),
+          Number(device.limits.maxStorageBufferBindingSize)
+        ) / 16
+      ) * 16;
+    if (bytes < 1024 * 1024) {
+      throw new RangeError("Resident cluster heap cannot fit negotiated limits");
+    }
+    const provoking = !device.features.has("primitive-index" as GPUFeatureName);
+    // Provoking aliases cost up to 1.5KiB/cluster; primitive-index devices
+    // allocate no unused half-heap for a topology product they never consume.
+    const descriptorBytes = provoking ? bytes / 8 : bytes - 16;
+    this.descriptorCapacity = Math.min(0x00ffffff, Math.floor(descriptorBytes / RESIDENT_CLUSTER_BYTES));
+    this.topologyWordBase = Math.ceil((this.descriptorCapacity * RESIDENT_CLUSTER_BYTES) / 16) * 4;
+    this.#descriptors = new OffsetAllocator(this.descriptorCapacity - 1, this.descriptorCapacity * 2 + 1);
+    const topologyWords = bytes / 4 - this.topologyWordBase;
+    this.#topology = new OffsetAllocator(topologyWords, Math.min(topologyWords * 2 + 1, 262145));
+    this.#releaseBudget = reserveGeometryProductMetadataBytes(device, bytes);
+    try {
+      this.buffer = device.createBuffer({
+        label: "Geometry resident descriptors and derived draw topology",
+        size: bytes,
+        usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST | GPUBufferUsage.COPY_SRC
+      });
+      device.queue.writeBuffer(
+        this.buffer,
+        0,
+        new Uint32Array([this.descriptorCapacity, this.topologyWordBase, 0, 0])
+      );
+    } catch (error) {
+      this.#releaseBudget();
+      throw error;
+    }
+  }
+
+  allocate(
+    page: ResidentClusterPage,
+    product: number,
+    bank: number,
+    payloadByte: number,
+    provoking: boolean
+  ): ResidentClusterAllocation | undefined {
+    if (this.#destroyed) {
+      throw new Error("Resident cluster heap is destroyed");
+    }
+    const count = page.rows.length / 20;
+    if (!Number.isInteger(count) || count < 1 || count >= this.descriptorCapacity) {
+      throw new RangeError("Resident page descriptor count is invalid");
+    }
+    const descriptors = this.#descriptors.allocate(count);
+    if (!descriptors) {
+      return undefined;
+    }
+    const topology =
+      provoking && page.topology.length ? this.#topology.allocate(page.topology.length) : undefined;
+    if (provoking && !topology) {
+      this.#descriptors.free(descriptors);
+      return undefined;
+    }
+    if (this.#generation === 0xfffffffe) {
+      this.#descriptors.free(descriptors);
+      if (topology) this.#topology.free(topology);
+      throw new RangeError("Resident descriptor generation exhausted");
+    }
+    const allocation = Object.freeze({
+      first: descriptors.offset + 1,
+      count,
+      generation: ++this.#generation,
+      descriptors,
+      ...(topology ? { topology } : {})
+    });
+    try {
+      const rows = new Uint32Array(page.rows);
+      for (let cluster = 0; cluster < count; cluster++) {
+        const at = cluster * 20;
+        rows[at] = bank;
+        rows[at + 1] = rows[at + 1]! + payloadByte;
+        rows[at + 2] = rows[at + 2]! + payloadByte;
+        rows[at + 5] = product;
+        rows[at + 10] = allocation.generation;
+        rows[at + 19] = topology ? this.topologyWordBase + topology.offset + rows[at + 19]! : 0xffffffff;
+      }
+      // Both payload domains precede location/effective publication.
+      if (topology) {
+        this.device.queue.writeBuffer(
+          this.buffer,
+          (this.topologyWordBase + topology.offset) * 4,
+          page.topology
+        );
+      }
+      this.device.queue.writeBuffer(this.buffer, allocation.first * RESIDENT_CLUSTER_BYTES, rows);
+      this.#live.add(allocation);
+      return allocation;
+    } catch (error) {
+      this.#descriptors.free(descriptors);
+      if (topology) this.#topology.free(topology);
+      throw error;
+    }
+  }
+
+  release(allocation: ResidentClusterAllocation): void {
+    if (!this.#live.delete(allocation)) {
+      throw new Error("Resident descriptor allocation released twice");
+    }
+    this.#descriptors.free(allocation.descriptors);
+    if (allocation.topology) {
+      this.#topology.free(allocation.topology);
+    }
+  }
+
+  destroy(): void {
+    if (this.#destroyed) return;
+    if (this.#live.size) {
+      throw new Error("Resident cluster heap still has page readers");
+    }
+    this.#destroyed = true;
+    this.buffer.destroy();
+    this.#releaseBudget();
+  }
+}

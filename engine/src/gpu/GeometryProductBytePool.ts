@@ -5,10 +5,14 @@ import {
 import type { GeometryProductResidencyProfilePlanV1 } from "./GeometryProductResidencyProfile.js";
 import { OffsetAllocator, type OffsetAllocation } from "./OffsetAllocator.js";
 import type { GPUCommandContext } from "../framegraph/GPUCommandContext.js";
+import { Signal } from "../core/Signal.js";
+import { ResidentClusterHeap, type ResidentClusterAllocation } from "./ResidentClusterHeap.js";
+import type { ResidentClusterPage } from "../assets/geometry-product/ResidentClusterPage.js";
 
 const BANK_COUNT = 4;
 const UNIT_BYTES = 16;
 const pools = new WeakMap<GPUDevice, GeometryProductBytePool>();
+const capacityRequests = new WeakMap<GPUDevice, Signal<void>>();
 
 export interface GeometryPageLease {
   readonly bankIndex: number;
@@ -17,7 +21,15 @@ export interface GeometryPageLease {
   readonly allocation: OffsetAllocation;
 }
 
+interface BankResource {
+  readonly buffer: GPUBuffer;
+  readonly bytes: number;
+  references: number;
+  releaseBudget(): void;
+}
+
 interface BankGeneration {
+  readonly resources: readonly BankResource[];
   readonly banks: readonly GPUBuffer[];
   readonly bankBytes: number;
   readonly retain: () => () => void;
@@ -37,12 +49,15 @@ type BindingListener = (command: GPUCommandContext, bankBytes: number) => void;
 /** Device-owned, exact-length page storage. Live offsets never move.
  * Growth is encoded once before all ordinary-frame consumers, then committed. */
 export class GeometryProductBytePool {
+  readonly residentClusters: ResidentClusterHeap;
+  readonly #clusterAllocations = new Map<GeometryPageLease, ResidentClusterAllocation>();
   readonly #allocators: OffsetAllocator[];
   readonly #listeners = new Set<BindingListener>();
   readonly #leases = new Set<GeometryPageLease>();
   readonly #retired = new Set<BankGeneration>();
   #active: BankGeneration;
   #candidate?: BankGeneration & { readonly command: GPUCommandContext; readonly epoch: number };
+  #requestedBank = -1;
   #requestedBytes = 0;
   #budgetBlockedBytes = 0;
   #owners = 0;
@@ -71,6 +86,11 @@ export class GeometryProductBytePool {
       () => new OffsetAllocator(profile.initialBankBytes / UNIT_BYTES, nodes)
     );
     this.#active = this.#createBanks(profile.initialBankBytes);
+    const provoking = !device.features.has("primitive-index" as GPUFeatureName);
+    const descriptorBytes = Math.max(4 * 1024 ** 2, Math.min(
+      provoking ? 128 * 1024 ** 2 : 64 * 1024 ** 2,
+      profile.capacityBytes / (provoking ? 2 : 16)));
+    this.residentClusters = new ResidentClusterHeap(device, descriptorBytes);
   }
 
   static retain(device: GPUDevice, profile: GeometryProductResidencyProfilePlanV1): GeometryProductBytePool {
@@ -93,9 +113,12 @@ export class GeometryProductBytePool {
   }
   static capacityPending(device: GPUDevice): boolean {
     const pool = pools.get(device);
-    return (
-      pool !== undefined && (pool.#requestedBytes > pool.#active.bankBytes || pool.#candidate !== undefined)
-    );
+    return pool !== undefined && (pool.#requestedBank >= 0 || pool.#candidate !== undefined);
+  }
+  static onCapacityRequested(device: GPUDevice, listener: () => void): () => void {
+    let signal = capacityRequests.get(device);
+    if (!signal) capacityRequests.set(device, (signal = new Signal<void>()));
+    return signal.subscribe(listener);
   }
 
   get banks(): readonly GPUBuffer[] {
@@ -103,6 +126,9 @@ export class GeometryProductBytePool {
   }
   get bankBytes(): number {
     return (this.#candidate ?? this.#active).bankBytes;
+  }
+  get allocatedBankBytes(): number {
+    return (this.#candidate ?? this.#active).resources.reduce((sum, bank) => sum + bank.bytes, 0);
   }
   get bindingEpoch(): number {
     return this.#candidate?.epoch ?? this.#epoch;
@@ -182,6 +208,23 @@ export class GeometryProductBytePool {
       throw new Error("Geometry page lease was released twice or belongs to another pool");
     }
     this.#allocators[lease.bankIndex]!.free(lease.allocation);
+    const clusters = this.#clusterAllocations.get(lease);
+    if (clusters) {
+      this.#clusterAllocations.delete(lease);
+      this.residentClusters.release(clusters);
+    }
+  }
+
+  prepareClusters(lease: GeometryPageLease, page: ResidentClusterPage, product: number): ResidentClusterAllocation | undefined {
+    const existing = this.#clusterAllocations.get(lease);
+    if (existing) return existing;
+    if (!this.#leases.has(lease)) {
+      throw new Error("Descriptor preparation requires a fresh payload lease");
+    }
+    const allocation = this.residentClusters.allocate(page, product, lease.bankIndex, lease.byteOffset,
+      !this.device.features.has("primitive-index" as GPUFeatureName));
+    if (allocation) this.#clusterAllocations.set(lease, allocation);
+    return allocation;
   }
 
   /** Bootstrap reserves the whole activation set before any asynchronous page IO. */
@@ -234,12 +277,7 @@ export class GeometryProductBytePool {
       for (const lease of leases) {
         this.release(lease);
       }
-      if (!this.#bindingsExposed && this.#requestedBytes > this.#active.bankBytes) {
-        throw new RangeError(
-          "Geometry bootstrap exceeds its initial window; provide complete descriptors for pinned capacity planning before the first frame"
-        );
-      }
-      if (this.#requestedBytes <= this.#active.bankBytes && !this.frozen) {
+      if (this.#requestedBank < 0 && !this.frozen) {
         throw new RangeError(`Geometry activation admission failed: ${this.#lastFailure}`);
       }
       await this.waitForGrowth(signal);
@@ -247,14 +285,27 @@ export class GeometryProductBytePool {
   }
 
   requestGrowth(bankBytes: number): void {
-    const target = Math.min(this.profile.bankBytes, Math.ceil(bankBytes / 16) * 16);
+    let bank = -1;
+    for (let index = 0; index < BANK_COUNT; index++) {
+      if (
+        this.#active.resources[index]!.bytes < this.profile.bankBytes &&
+        (bank < 0 || this.#active.resources[index]!.bytes < this.#active.resources[bank]!.bytes)
+      )
+        bank = index;
+    }
+    if (bank < 0) return;
+    const previous = this.#active.resources[bank]!.bytes;
+    const target = Math.min(
+      this.profile.bankBytes,
+      Math.max(previous + 16, Math.ceil(Math.min(bankBytes, previous * 1.5) / 16) * 16)
+    );
     if (target === this.#budgetBlockedBytes) {
       this.#lastFailure = "growth-budget";
       return;
     }
-    if (target > this.#active.bankBytes) {
-      this.#requestedBytes = Math.max(this.#requestedBytes, target);
-    }
+    this.#requestedBank = bank;
+    this.#requestedBytes = target;
+    capacityRequests.get(this.device)?.emit();
   }
 
   waitForGrowth(signal?: AbortSignal): Promise<void> {
@@ -292,19 +343,23 @@ export class GeometryProductBytePool {
       }
       return;
     }
-    if (this.#requestedBytes > this.#active.bankBytes) {
+    if (this.#requestedBank >= 0) {
       const bytes = this.#requestedBytes;
       const ledger = geometryProductGpuBudgetEvidence(this.device);
-      if (ledger.allocatedBytes + bytes * BANK_COUNT > this.profile.capacityBytes) {
+      if (ledger.allocatedBytes + bytes > this.profile.capacityBytes) {
         this.#lastFailure = "growth-budget";
         // Retiring generations may release credit later. A permanent peak failure is explicit.
         if (this.#retired.size === 0) {
           this.#budgetBlockedBytes = bytes;
           this.#requestedBytes = 0;
+          this.#requestedBank = -1;
           this.#settleWaiters(new RangeError("Geometry growth peak exceeds the configured GPU budget"));
         }
       } else {
-        const generation = this.#createBanks(bytes);
+        const bank = this.#requestedBank;
+        const resources = [...this.#active.resources];
+        resources[bank] = this.#createBank(bytes, bank);
+        const generation = this.#generation(resources);
         const candidate = { ...generation, command, epoch: ++this.#serial };
         const previous = this.#active;
         this.#candidate = candidate;
@@ -324,10 +379,9 @@ export class GeometryProductBytePool {
             if (this.#candidate !== candidate) {
               throw new Error("Geometry growth command lost its candidate");
             }
-            for (const allocator of this.#allocators) {
-              allocator.grow(bytes / UNIT_BYTES);
-            }
+            this.#allocators[bank]!.grow(bytes / UNIT_BYTES);
             this.#active = {
+              resources: candidate.resources,
               banks: candidate.banks,
               bankBytes: candidate.bankBytes,
               retain: candidate.retain,
@@ -335,6 +389,7 @@ export class GeometryProductBytePool {
             };
             this.#candidate = undefined;
             this.#requestedBytes = 0;
+            this.#requestedBank = -1;
             this.#budgetBlockedBytes = 0;
             this.#epoch = candidate.epoch;
             this.#retired.add(previous);
@@ -351,9 +406,13 @@ export class GeometryProductBytePool {
             );
           }
         });
-        for (let bank = 0; bank < BANK_COUNT; bank++) {
-          command.copyBufferToBuffer(previous.banks[bank]!, 0, candidate.banks[bank]!, 0, previous.bankBytes);
-        }
+        command.copyBufferToBuffer(
+          previous.banks[bank]!,
+          0,
+          candidate.banks[bank]!,
+          0,
+          previous.resources[bank]!.bytes
+        );
       }
     }
     // Metadata owners encode their own candidate copies/header after the bank copy.
@@ -371,8 +430,8 @@ export class GeometryProductBytePool {
     }
     return Object.freeze({
       bankBytes: this.bankBytes,
-      allocatedBytes: this.bankBytes * BANK_COUNT,
-      usedBytes: this.#active.bankBytes * BANK_COUNT - freeBytes,
+      allocatedBytes: (this.#candidate ?? this.#active).resources.reduce((sum, bank) => sum + bank.bytes, 0),
+      usedBytes: this.#active.resources.reduce((sum, bank) => sum + bank.bytes, 0) - freeBytes,
       freeBytes,
       leases: this.#leases.size,
       maxPageLeases: this.profile.maxPageLeases,
@@ -395,6 +454,7 @@ export class GeometryProductBytePool {
     }
     this.#candidate?.command.abort(new Error("Geometry pool destroyed"));
     this.#destroyed = true;
+    this.residentClusters.destroy();
     pools.delete(this.device);
     this.#active.release();
     for (const generation of this.#retired) {
@@ -416,37 +476,50 @@ export class GeometryProductBytePool {
   }
 
   #createBanks(bankBytes: number): BankGeneration {
-    const releaseBudget = reserveGeometryProductGpuBytes(
-      this.device,
-      bankBytes * BANK_COUNT,
-      this.profile.capacityBytes
-    );
-    const banks: GPUBuffer[] = [];
+    const resources: BankResource[] = [];
     try {
-      for (let index = 0; index < BANK_COUNT; index++) {
-        banks.push(
-          this.device.createBuffer({
-            label: `EEngine Geometry byte bank ${index}`,
-            size: bankBytes,
-            usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST | GPUBufferUsage.COPY_SRC
-          })
-        );
-      }
+      for (let index = 0; index < BANK_COUNT; index++) resources.push(this.#createBank(bankBytes, index));
+      return this.#generation(resources);
     } catch (error) {
-      for (const bank of banks) {
-        bank.destroy();
+      for (const resource of resources) {
+        resource.buffer.destroy();
+        resource.releaseBudget();
       }
+      throw error;
+    }
+  }
+
+  #createBank(bytes: number, index: number): BankResource {
+    const releaseBudget = reserveGeometryProductGpuBytes(this.device, bytes, this.profile.capacityBytes);
+    try {
+      return {
+        buffer: this.device.createBuffer({
+          label: `EEngine Geometry byte bank ${index}`,
+          size: bytes,
+          usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST | GPUBufferUsage.COPY_SRC
+        }),
+        bytes,
+        references: 0,
+        releaseBudget
+      };
+    } catch (error) {
       releaseBudget();
       throw error;
     }
+  }
+
+  #generation(resources: readonly BankResource[]): BankGeneration {
+    for (const resource of resources) resource.references++;
     let references = 1;
     const dropReference = (): void => {
       references--;
       if (references === 0) {
-        for (const bank of banks) {
-          bank.destroy();
+        for (const resource of resources) {
+          if (--resource.references === 0) {
+            resource.buffer.destroy();
+            resource.releaseBudget();
+          }
         }
-        releaseBudget();
       }
     };
     const releaseOnce = (): (() => void) => {
@@ -459,8 +532,9 @@ export class GeometryProductBytePool {
       };
     };
     return {
-      banks: Object.freeze(banks),
-      bankBytes,
+      resources: Object.freeze([...resources]),
+      banks: Object.freeze(resources.map((resource) => resource.buffer)),
+      bankBytes: Math.max(...resources.map((resource) => resource.bytes)),
       retain: () => {
         if (references === 0) {
           throw new Error("Cannot retain a retired geometry bank generation");

@@ -17,11 +17,11 @@ const {
 const Module = (await import("../../src/assets/web-cook/wasm/vendor/eengine-web-geometry-cooker.mjs"))
   .default;
 
-test("portable and pthread artifacts bind ABI8 to their actual source/build hashes", async () => {
+test("portable and pthread artifacts bind ABI11 to their actual source/build hashes", async () => {
   for (const profile of ["", "threads/"]) {
     const base = new URL(`../../src/assets/web-cook/wasm/vendor/${profile}`, import.meta.url);
     const receipt = JSON.parse(await readFile(new URL("source.json", base), "utf8"));
-    assert.equal(receipt.abiVersion, 8);
+    assert.equal(receipt.abiVersion, 11);
     assert.equal(receipt.geometryMajor, 5);
     for (const [name, expected] of Object.entries(receipt.hashes)) {
       assert.equal(createHash("sha256").update(await readFile(new URL(name, base))).digest("hex"), expected);
@@ -271,7 +271,7 @@ test("coarse LOD reduces real geometry while preserving corner attributes", asyn
   );
   const glb = new Uint8Array(
     await readFile(
-      new URL("../../../examples/assets/three/rendering-lab/dungeon_warkarma.glb", import.meta.url),
+      new URL("../../../examples/integrated/dungeon-warkarma-texture-compression/assets/dungeon_warkarma.glb", import.meta.url),
     ),
   );
   const source = await openGlbRangeSource("https://fixture.test/dungeon.glb", {
@@ -306,7 +306,7 @@ test("coarse LOD reduces real geometry while preserving corner attributes", asyn
       const result = cookWebGeometryWasmV1(
         module,
         fixture.canonical,
-        encodeWebGeometryCookRecipeV1({ simplifyPermissive, simplifyWithUpdate: true }),
+        encodeWebGeometryCookRecipeV1({ simplifyPermissive }),
         16 * 262144,
       );
       try {
@@ -417,7 +417,7 @@ test("checked-in Web geometry artifact consumes independent canonical windows", 
 test("checked-in Web geometry artifact executes the Product ABI", async () => {
   const module = await loadArtifact();
   assert.equal(module._eengine_web_geometry_cook_abi_version(), WEB_GEOMETRY_COOKER_ABI_VERSION);
-  assert.equal(WEB_GEOMETRY_COOKER_ABI_VERSION, 8);
+  assert.equal(WEB_GEOMETRY_COOKER_ABI_VERSION, 11);
   const result = cookWebGeometryWasmV1(
     module,
     triangleCanonical(),

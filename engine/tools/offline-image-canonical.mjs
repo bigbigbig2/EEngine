@@ -2,7 +2,11 @@ import { readFile, writeFile } from "node:fs/promises";
 import { join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { createRequire } from "node:module";
-import { AssetCompilerStore, contentHash as hash } from "./asset-compiler-store.mjs";
+import {
+  AssetCompilerStore,
+  DEFAULT_ASSET_COMPILER_STORE,
+  contentHash as hash
+} from "./asset-compiler-store.mjs";
 import { importCanonicalKtx } from "../.test-dist/assets/codec/ImageTextureKtxImport.js";
 import { imageMipCount } from "../.test-dist/assets/ImageTextureProduct.js";
 import { resampleOfflineImage } from "./offline-image-resample.mjs";
@@ -10,7 +14,7 @@ import { resampleOfflineImage } from "./offline-image-resample.mjs";
 const root = fileURLToPath(new URL("../../", import.meta.url));
 const executable = resolve(root, ".local/image-resample-build/image-resample.exe");
 const json = async (path) => JSON.parse(await readFile(path, "utf8"));
-const store = new AssetCompilerStore(resolve(root, ".local/asset-compiler"));
+const store = new AssetCompilerStore(DEFAULT_ASSET_COMPILER_STORE);
 
 async function storeMips(work, inputs) {
   const files = [],
@@ -28,7 +32,13 @@ async function readMips(action) {
   const inputs = [];
   for (const mip of action.value.mips) {
     const blob = action.outputs.find((output) => output.name === mip.name);
-    const rgba = new Uint8Array(await readFile(await store.blob(blob.id, blob.bytes)));
+    // Canonical images can exceed the metadata reader's 64MiB bound (e.g.
+    // 8K RGBA). Keep their existing image domain, with an explicit per-read
+    // limit matching the native resampler's 16K-square maximum working input.
+    const expected = mip.width * mip.height * 4;
+    if (!Number.isSafeInteger(expected) || blob.bytes !== expected)
+      throw new Error("Canonical mip domain mismatch");
+    const rgba = new Uint8Array(await store.readBlob(blob.id, blob.bytes, { maxBytes: 1024 ** 3 }));
     if (rgba.length !== mip.width * mip.height * 4) throw new Error("Canonical mip domain mismatch");
     inputs.push({ width: mip.width, height: mip.height, rgba });
   }
@@ -121,7 +131,9 @@ export async function prepareOfflineImage(task, encoded) {
       tools: {
         filterBuild,
         canonicalMips: hash(await readFile(fileURLToPath(import.meta.url))),
-        mipContract: hash(await readFile(new URL("../.test-dist/assets/ImageTextureProduct.js", import.meta.url))),
+        mipContract: hash(
+          await readFile(new URL("../.test-dist/assets/ImageTextureProduct.js", import.meta.url))
+        ),
         wrapper: hash(await readFile(new URL("./offline-image-resample.mjs", import.meta.url)))
       },
       recipe: { semantic: task.options.semantic, virtual: task.virtual, exactAlpha: task.options.exactAlpha },
@@ -134,7 +146,7 @@ export async function prepareOfflineImage(task, encoded) {
     },
     async (work) => {
       const color = task.options.semantic.startsWith("color-");
-      const inputs = await readMips(decoded);
+      const inputs = decodedMips;
       let canonicalToolHash = decoded.value.canonicalToolHash;
       const base = inputs[0];
       let semantic = task.options.semantic;
@@ -186,6 +198,18 @@ export async function prepareOfflineImage(task, encoded) {
         }
       }
 
+      if (!provided) {
+        return {
+          files: [],
+          references: decoded.outputs,
+          value: {
+            mips: decoded.value.mips,
+            semantic,
+            provided,
+            canonicalToolHash: canonicalToolHash ?? null
+          }
+        };
+      }
       const stored = await storeMips(work, inputs);
       return {
         files: stored.files,
@@ -194,7 +218,7 @@ export async function prepareOfflineImage(task, encoded) {
     }
   );
   return {
-    inputs: await readMips(filtered),
+    inputs: !filtered.reused && !filtered.value.provided ? decodedMips : await readMips(filtered),
     ...filtered.value,
     canonicalToolHash: filtered.value.canonicalToolHash ?? undefined,
     canonicalAction: filtered.key

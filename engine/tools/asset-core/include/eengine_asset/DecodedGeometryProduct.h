@@ -47,6 +47,7 @@ struct DecodedGeometryPagePlanV1 {
  * `MaterializeDecodedGeometryPageV1` to obtain an individual page.
  */
 struct DecodedGeometryProductPlanV1 {
+    std::vector<std::uint8_t> controlIndex;
     /** Versioned query metadata; references shared page payload, never a second mesh. */
     std::vector<std::uint8_t> queryIndex;
     std::vector<std::vector<std::uint8_t>> queryPages;
@@ -78,6 +79,7 @@ std::array<std::uint8_t, 16> ComputeGeometryPageIdentityV1(
 
 /** Producer-neutral V3-decoded Geometry Product before file-container encoding. */
 struct DecodedGeometryProductV1 {
+    std::vector<std::uint8_t> controlIndex;
     std::vector<std::uint8_t> queryIndex;
     std::vector<std::vector<std::uint8_t>> queryPages;
     std::vector<GeometryAssetRecordV4> assets;

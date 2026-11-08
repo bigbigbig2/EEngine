@@ -187,7 +187,7 @@ async function publish(owner, f, material) {
   await owner.prepare();
   const upload = command(f.graphics.device);
   const staged = owner.stage([material], upload);
-  await owner.uploadImages([material], upload, async (record) => record({}));
+  await owner.uploadImages(staged.materials, upload, async (record) => record({}));
   upload.finish();
   upload.complete();
   return staged;
@@ -203,12 +203,56 @@ test("schema5 mandatory images cannot publish half initialized allocations", asy
     assert.throws(() => upload.finish(), /mandatory/);
     upload.abort();
     await f.drain();
-    await publish(owner, f, m);
-    assert.equal(owner.fullyResident([m]), true);
+    const publication = await publish(owner, f, m);
+    assert.equal(owner.fullyResident(publication.materials), true);
     assert.ok(owner.evidence().physicalCopyBytes > 0);
   } finally {
     owner.destroy();
     cold.preparation.dispose();
+  }
+});
+
+test("material texture replacement keeps old publication and query allocations through their own fence", async () => {
+  const f = fixture(),
+    owner = new TextureResidency(f.graphics);
+  const first = await material(1),
+    second = await material(37);
+  try {
+    const old = await publish(owner, f, first.material);
+    const oldRef = old.textureRefs.get(first.material.texture_albedo);
+    const query = owner.retainQuery(old.surfacePublications);
+    first.material.texture_albedo = second.material.texture_albedo;
+    const aborted = command(f.graphics.device);
+    const rejected = owner.stage([first.material], aborted);
+    aborted.abort();
+    await f.drain();
+    assert.ok(owner.descriptor(oldRef));
+    assert.equal(owner.fullyResident(old.materials), true);
+    assert.throws(() => owner.release(rejected.materials, command(f.graphics.device)), /captured/);
+    const replacement = await publish(owner, f, first.material);
+    const newRef = replacement.textureRefs.get(first.material.texture_albedo);
+    assert.notEqual(newRef, oldRef);
+    const releaseOld = command(f.graphics.device);
+    owner.release(old.materials, releaseOld);
+    releaseOld.finish();
+    releaseOld.complete();
+    await f.drain();
+    assert.ok(owner.descriptor(oldRef), "exact query still owns the old image");
+    assert.ok(owner.descriptor(newRef));
+    query.release();
+    await f.drain();
+    assert.equal(owner.descriptor(oldRef), null);
+    assert.ok(owner.descriptor(newRef), "old retirement cannot release the newer tuple");
+    const releaseNew = command(f.graphics.device);
+    owner.release(replacement.materials, releaseNew);
+    releaseNew.finish();
+    releaseNew.complete();
+    await f.drain();
+    assert.equal(owner.evidence().allocatedBytes, 0);
+  } finally {
+    owner.destroy();
+    first.cold.preparation.dispose();
+    second.cold.preparation.dispose();
   }
 });
 for (const rejectFence of [false, true]) {
@@ -217,10 +261,10 @@ for (const rejectFence of [false, true]) {
       owner = new TextureResidency(f.graphics);
     const { material: m, cold } = await material();
     try {
-      await publish(owner, f, m);
-      const query = owner.retainQuery([m]);
+      const publication = await publish(owner, f, m);
+      const query = owner.retainQuery(publication.surfacePublications);
       const release = command(f.graphics.device);
-      owner.release([m], release);
+      owner.release(publication.materials, release);
       release.finish();
       release.complete();
       await tick();

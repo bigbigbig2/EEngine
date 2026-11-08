@@ -1,9 +1,10 @@
+import { geometryRootDirectory } from "../assets/geometry-product/GeometryRootDirectory.js";
 import type { GeometryProductDescriptorV1 } from "../assets/geometry-product/GeometryProductV1.js";
 import { geometryPagePayloadBytes } from "../assets/geometry-product/GeometryPagePayload.js";
 import { OffsetAllocator } from "./OffsetAllocator.js";
 import type {
   GeometryProductResidencyLimitsV1,
-  GeometryProductResidencyProfileOptionsV1,
+  GeometryProductResidencyProfileOptionsV1
 } from "./GeometryProductResidencyProfile.js";
 import { selectGeometryProductResidencyProfileV1 } from "./GeometryProductResidencyProfile.js";
 
@@ -13,7 +14,7 @@ export const GEOMETRY_METADATA_SECTIONS = [
   "hierarchy",
   "group",
   "page",
-  "vertexFormat",
+  "vertexFormat"
 ] as const;
 export type GeometryMetadataSection = (typeof GEOMETRY_METADATA_SECTIONS)[number];
 export type GeometryMetadataCapacities = Readonly<Record<GeometryMetadataSection, number>>;
@@ -21,11 +22,11 @@ export type GeometryMetadataCapacities = Readonly<Record<GeometryMetadataSection
 export function geometryMetadataCounts(descriptor: GeometryProductDescriptorV1): GeometryMetadataCapacities {
   return {
     asset: descriptor.assetRecords.byteLength / 128,
-    root: descriptor.rootNodeIds.length,
+    root: geometryRootDirectory(descriptor).ids.length,
     hierarchy: descriptor.hierarchyNodes.byteLength / 48,
     group: descriptor.groupDirectory.byteLength / 16,
     page: descriptor.pageRecords.byteLength / 32,
-    vertexFormat: descriptor.vertexFormats.byteLength / 16,
+    vertexFormat: descriptor.vertexFormats.byteLength / 16
   };
 }
 
@@ -43,7 +44,7 @@ export interface GeometryMetadataLayout extends GeometryMetadataCapacities {
 
 export function geometryMetadataLayout(
   capacity: GeometryMetadataCapacities,
-  products: number,
+  products: number
 ): GeometryMetadataLayout {
   if (!Number.isSafeInteger(products) || products < 1 || products >= 0xffffffff) {
     throw new RangeError("Geometry product table capacity is invalid");
@@ -67,8 +68,8 @@ export function geometryMetadataLayout(
   const assetRecords = take(capacity.asset * 128);
   const rootNodeIds = take(capacity.root * 4);
   const hierarchyNodes = take(capacity.hierarchy * 48);
-  const groupDirectory = take(capacity.group * 16);
-  const pageLocations = take(capacity.page * 16);
+  const groupDirectory = take(capacity.group * 96);
+  const pageLocations = take(capacity.page * 32);
   const vertexFormats = take(capacity.vertexFormat * 16);
   if (!Number.isSafeInteger(cursor) || cursor / 4 > 0xffffffff) {
     throw new RangeError("Geometry metadata heap address overflow");
@@ -83,7 +84,7 @@ export function geometryMetadataLayout(
     hierarchyNodes,
     groupDirectory,
     pageLocations,
-    vertexFormats,
+    vertexFormats
   };
 }
 
@@ -91,7 +92,7 @@ export function geometryMetadataLayout(
 export function planGeometryProductCapacity(
   descriptors: readonly GeometryProductDescriptorV1[],
   limits: GeometryProductResidencyLimitsV1,
-  options: GeometryProductResidencyProfileOptionsV1 = {},
+  options: GeometryProductResidencyProfileOptionsV1 = {}
 ) {
   const maximum = selectGeometryProductResidencyProfileV1(limits, options);
   if (!maximum.enabled) {
@@ -123,8 +124,8 @@ export function planGeometryProductCapacity(
   const metadata = Object.fromEntries(
     GEOMETRY_METADATA_SECTIONS.map((name) => [
       name,
-      Math.max(1, Math.ceil(totals[name] * 1.25) + largest[name]),
-    ]),
+      Math.max(1, Math.ceil(totals[name] * 1.25) + largest[name])
+    ])
   ) as Record<GeometryMetadataSection, number>;
   const slotCapacity = Math.max(1, Math.ceil(descriptors.length * 1.25) + 1);
   const maxPageLeases = maximum.maxPageLeases;
@@ -133,7 +134,7 @@ export function planGeometryProductCapacity(
   }
   let bankBytes = Math.min(
     maximum.bankBytes,
-    Math.max(largestPage, Math.ceil((payloadBytes * 1.25) / 64) * 16),
+    Math.max(largestPage, Math.ceil((payloadBytes * 1.25) / 64) * 16)
   );
   if (descriptors.length === 0) {
     // Unknown incremental catalogs need a small rolling window before their first publication.
@@ -143,7 +144,7 @@ export function planGeometryProductCapacity(
   for (;;) {
     const allocators = Array.from(
       { length: 4 },
-      () => new OffsetAllocator(bankBytes / 16, maxPageLeases * 2 + 1),
+      () => new OffsetAllocator(bankBytes / 16, maxPageLeases * 2 + 1)
     );
     let cursor = 0;
     let admitted = pinned.length <= maxPageLeases;
@@ -175,6 +176,6 @@ export function planGeometryProductCapacity(
     metadata: Object.freeze(metadata),
     residency: Object.freeze({ ...options, initialBankBytes: bankBytes, maxPageLeases }),
     payloadBytes,
-    pinnedPages: pinned.length,
+    pinnedPages: pinned.length
   });
 }

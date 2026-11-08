@@ -49,7 +49,11 @@ export interface WasmGeometryProductRevisionV1 {
   readonly sceneAssetIndices?: readonly number[];
   /** True while at least one declared page payload has not been produced yet. */
   readonly hasPendingPages: boolean;
-  readPage(pageId: number): Promise<GeometryPageProductV1 & { readonly decodedPageHash128: Uint8Array }>;
+  readPage(
+    pageId: number
+  ): Promise<
+    GeometryPageProductV1 & { readonly decodedPageHash128: Uint8Array; readonly queryBytes: ArrayBuffer }
+  >;
   /** Spill every Product-local page and release its WASM group payload. */
   spillAllPages(): Promise<void>;
   release(): void;
@@ -254,7 +258,7 @@ async function assembleWasmGeometryProductRevisionV1(
     productScopeHash
   );
   const descriptor: GeometryProductDescriptorV1 = Object.freeze({
-    schemaVersion: 4,
+    schemaVersion: 5,
     productId,
     revision: options.revision,
     ...(options.replaces === undefined
@@ -281,7 +285,8 @@ async function assembleWasmGeometryProductRevisionV1(
     bootstrapPageIds: sections.bootstrapPageIds,
     activationPageIds: sections.activationPageIds,
     vertexFormats: sections.vertexFormats,
-    queryIndex: sections.queryIndex
+    queryIndex: sections.queryIndex,
+    controlIndex: sections.controlIndex
   });
   assertGeometryProductDescriptorV1(descriptor);
   return new WasmGeometryProductRevision(createPageSource(descriptor), descriptor, options.sceneAssetIndices);
@@ -488,7 +493,9 @@ class WasmGeometryProductRevision implements WasmGeometryProductRevisionV1 {
 
   async readPage(
     pageId: number
-  ): Promise<GeometryPageProductV1 & { readonly decodedPageHash128: Uint8Array }> {
+  ): Promise<
+    GeometryPageProductV1 & { readonly decodedPageHash128: Uint8Array; readonly queryBytes: ArrayBuffer }
+  > {
     const source = this.#source;
     if (!source) throw new Error("WASM Geometry Product revision has been released");
     const expected = decodeGeometryProductPageRecordV1(this.product, pageId);

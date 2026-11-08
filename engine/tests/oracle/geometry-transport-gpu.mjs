@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { openOegPackV5, HttpRangeReadablePackV5 } from "../../.test-dist/assets/OegPackV5.js";
+import { openOegPackV6, HttpRangeReadablePackV6 } from "../../.test-dist/assets/OegPackV6.js";
 import { descriptorFromOegPack } from "../../.test-dist/assets/geometry-product/OegPackProductProvider.js";
 import { releasePreparedPage } from "../../.test-dist/assets/geometry-product/GeometryProductResidentAttributes.js";
 import { CookedAssetPreparation } from "../../.test-dist/assets/codec/CookedAssetPreparation.js";
@@ -57,12 +57,12 @@ export async function runGeometryTransportGpu(device) {
   const base = new URL("/.local/validation/geometry-transport/", location.href);
   const fixture = await (await fetch(new URL("fixture.json", base))).json();
   const url = new URL("geometry.oegpack", base).href;
-  const pack = await openOegPackV5(new HttpRangeReadablePackV5(url));
+  const pack = await openOegPackV6(new HttpRangeReadablePackV6(url));
   assert.equal(pack.header.productId, fixture.productId);
   const descriptor = descriptorFromOegPack(pack),
     preparation = new CookedAssetPreparation({ maxWorkers: 1 });
   const baselineUrl = new URL("baseline.oegpack", base).href;
-  const baseline = await openOegPackV5(new HttpRangeReadablePackV5(baselineUrl));
+  const baseline = await openOegPackV6(new HttpRangeReadablePackV6(baselineUrl));
   assert.equal(baseline.header.productId, pack.header.productId);
   const registration = {
     descriptor,

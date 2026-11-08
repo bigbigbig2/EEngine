@@ -10,6 +10,7 @@ inline constexpr std::uint64_t kDefaultCookedDomainCapacityBytes = 512ull * 1024
 void WriteCookedGeometryDomain(const std::string& path, const CookedAssetV4& asset,
     std::uint64_t capacityBytes = kDefaultCookedDomainCapacityBytes);
 CookedAssetV4 ReadCookedGeometryDomain(const std::string& path,
-    std::uint64_t capacityBytes = kDefaultCookedDomainCapacityBytes);
+    std::uint64_t capacityBytes = kDefaultCookedDomainCapacityBytes,
+    std::uint64_t offset = 0u, std::uint64_t length = UINT64_MAX);
 
 }  // namespace eengine::asset

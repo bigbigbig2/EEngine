@@ -1,16 +1,29 @@
 import { geometryZstdMemoryBytes } from "../GeometryZstd.js";
-import { decodeOegPackPageV5, HttpRangeReadablePackV5 } from "../../OegPackV5.js";
-import { prepareProductResidentAttributes } from "../../geometry-product/GeometryProductResidentAttributes.js";
+import {
+  analyzeGeometryProduct,
+  geometryAnalysisTransfers,
+  type GeometryAnalysisTask,
+  type GeometryAnalysisResult,
+  type GeometryMetadataTask,
+  type GeometryMetadataResult
+} from "../../geometry-product/GeometryProductAnalysis.js";
+import { descriptorFromOegPack } from "../../geometry-product/OegPackDescriptor.js";
+import { decodeVertexFormatV4 } from "../../GeometryAbiV4.js";
+import { decodeGroupDirectoryV4 } from "../../OegPackV6.js";
+import { openOegPackV6, MemoryRangeReadablePackV6 } from "../../OegPackV6.js";
+import { decodeOegPackPageV5, HttpRangeReadablePackV6 } from "../../OegPackV6.js";
+import { prepareProductResidentAttributes, prepareResidentDrawPage } from "../../geometry-product/GeometryProductResidentAttributes.js";
 import {
   validateGeometryQueryIndex,
   verifyGeometryQueryIndexContent,
   verifyGeometryQueryPage
 } from "../../geometry-product/GeometryQueryProduct.js";
-import type {
-  CookedAssetTask,
-  CookedAssetResult,
-  CookedGeometryRegistration,
-  CookedGeometryBatch
+import {
+  COOKED_GEOMETRY_PROTOCOL_VERSION,
+  type CookedAssetTask,
+  type CookedAssetResult,
+  type CookedGeometryRegistration,
+  type CookedGeometryBatch
 } from "../CookedAssetProtocol.js";
 import { prepareImageTextureTask, type ImageTextureTask } from "../ImageTexturePreparation.js";
 import { imageRanges } from "../ImageTextureDelivery.js";
@@ -19,18 +32,79 @@ import { importImageTexture, type ImageTextureImportTask } from "../ImageTexture
 const scope = self as unknown as {
   onmessage: (
     event: MessageEvent<
-      CookedGeometryBatch | CookedAssetTask | ImageTextureTask | ImageTextureImportTask | { forget: string }
+      | CookedGeometryBatch
+      | CookedAssetTask
+      | ImageTextureTask
+      | ImageTextureImportTask
+      | GeometryAnalysisTask
+      | GeometryMetadataTask
+      | { forget: string }
     >
   ) => void;
   postMessage: (value: unknown, transfer: Transferable[]) => void;
 };
-const registrations = new Map<string, CookedGeometryRegistration>();
+const registrations = new Map<string, Omit<CookedGeometryRegistration, "pages">>();
 scope.onmessage = (event) => {
   if ("forget" in event.data) {
     registrations.delete(event.data.forget);
     return;
   }
-  if (event.data.version === 5) {
+  if (event.data.version === 9) {
+    const input = event.data;
+    void (async () => {
+      let result: GeometryMetadataResult;
+      try {
+        const pack = await openOegPackV6(new MemoryRangeReadablePackV6(input.bytes));
+        const descriptor = descriptorFromOegPack(pack);
+        const data = await analyzeGeometryProduct(descriptor);
+        const { header, assets, groups, pages, vertexFormats } = pack;
+        result = {
+          version: 9,
+          kind: input.kind,
+          session: input.session,
+          task: input.task,
+          ok: true,
+          descriptor,
+          data,
+          directory: { header, assets, groups, pages, vertexFormats }
+        };
+      } catch (error) {
+        result = {
+          version: 9,
+          kind: input.kind,
+          session: input.session,
+          task: input.task,
+          ok: false,
+          message: error instanceof Error ? error.message : String(error)
+        };
+      }
+      scope.postMessage(
+        { ...result, decoderMemoryBytes: geometryZstdMemoryBytes() },
+        geometryAnalysisTransfers(result)
+      );
+    })();
+  } else if (event.data.version === 8) {
+    const input = event.data;
+    void (async () => {
+      let result: GeometryAnalysisResult;
+      let transfer: ArrayBuffer[] = [];
+      try {
+        const data = await analyzeGeometryProduct(input.descriptor);
+        result = { version: 8, kind: input.kind, session: input.session, task: input.task, ok: true, data };
+        transfer = geometryAnalysisTransfers(data);
+      } catch (error) {
+        result = {
+          version: 8,
+          kind: input.kind,
+          session: input.session,
+          task: input.task,
+          ok: false,
+          message: error instanceof Error ? error.message : String(error)
+        };
+      }
+      scope.postMessage({ ...result, decoderMemoryBytes: geometryZstdMemoryBytes() }, transfer);
+    })();
+  } else if (event.data.version === 5) {
     void importImageTexture(event.data).then((result) => {
       scope.postMessage(
         { ...result, decoderMemoryBytes: geometryZstdMemoryBytes() },
@@ -82,6 +156,20 @@ async function prepareBatch(batch: CookedGeometryBatch): Promise<void> {
   let ioMs = 0;
   try {
     if (!batch.tasks.length || batch.tasks.length > 16) throw new Error("Geometry batch capacity exceeded");
+    for (const entry of batch.registrations ?? []) {
+      if (registrations.has(entry.key)) throw new Error("Repeated immutable geometry registration");
+      await verifyGeometryQueryIndexContent(validateGeometryQueryIndex(entry.value.descriptor));
+      const descriptor = entry.value.descriptor;
+      const groups = new DataView(descriptor.groupDirectory.buffer, descriptor.groupDirectory.byteOffset,
+        descriptor.groupDirectory.byteLength);
+      const formats = new DataView(descriptor.vertexFormats.buffer, descriptor.vertexFormats.byteOffset,
+        descriptor.vertexFormats.byteLength);
+      registrations.set(entry.key, {
+        ...entry.value,
+        groups: Array.from({ length: groups.byteLength / 16 }, (_, id) => decodeGroupDirectoryV4(groups, id * 16)),
+        formats: Array.from({ length: formats.byteLength / 16 }, (_, id) => decodeVertexFormatV4(formats, id * 16))
+      });
+    }
     const items: {
       id: number;
       uri: string;
@@ -118,7 +206,7 @@ async function prepareBatch(batch: CookedGeometryBatch): Promise<void> {
     const started = performance.now();
     for (const range of ranges) {
       const payload = new Uint8Array(
-        await new HttpRangeReadablePackV5(range.uri).read(BigInt(range.start), range.fetchedBytes)
+        await new HttpRangeReadablePackV6(range.uri).read(BigInt(range.start), range.fetchedBytes)
       );
       for (const id of range.items) {
         const item = items[id]!;
@@ -133,7 +221,7 @@ async function prepareBatch(batch: CookedGeometryBatch): Promise<void> {
   for (const task of batch.tasks) {
     if (error !== undefined) {
       results.push({
-        version: 6,
+        version: COOKED_GEOMETRY_PROTOCOL_VERSION,
         session: task.session,
         epoch: task.epoch,
         task: task.task,
@@ -144,7 +232,6 @@ async function prepareBatch(batch: CookedGeometryBatch): Promise<void> {
       continue;
     }
     const output = await prepare(task, inputs);
-    registrations.delete(task.session);
     const result = output.result;
     results.push(result.ok ? { ...result, ioMs: result.ioMs + ioMs / batch.tasks.length } : result);
     for (const buffer of output.transfer) transfer.add(buffer);
@@ -168,19 +255,15 @@ async function prepare(
   const transfer = new Set<ArrayBuffer>();
   let result: CookedAssetResult;
   try {
-    if (task.version !== 6) {
+    if (task.version !== COOKED_GEOMETRY_PROTOCOL_VERSION) {
       throw new Error("Unsupported Cooked Worker protocol");
     }
     if (task.kind === "geometry") {
-      if (task.registration) {
-        await verifyGeometryQueryIndexContent(validateGeometryQueryIndex(task.registration.descriptor));
-        registrations.set(task.session, task.registration);
-      }
       const registration = registrations.get(task.session);
       if (!registration) {
         throw new Error("Cooked geometry descriptor is not registered");
       }
-      const source = new HttpRangeReadablePackV5(registration.url, registration.init);
+      const source = new HttpRangeReadablePackV6(registration.url, registration.init);
       const started = performance.now();
       const encoded = task.span.locations
         ? new Uint8Array()
@@ -191,21 +274,22 @@ async function prepare(
         const cached = inputs?.get(`${url}/${offset}/${bytes}`);
         if (cached) return cached;
         const at = performance.now();
-        const payload = new Uint8Array(await new HttpRangeReadablePackV5(url).read(BigInt(offset), bytes));
+        const payload = new Uint8Array(await new HttpRangeReadablePackV6(url).read(BigInt(offset), bytes));
         ioMs += performance.now() - at;
         return payload;
       };
       const pages = [];
-      for (const pageId of task.span.pageIds) {
-        const entry = registration.pages[pageId];
-        if (!entry) {
+      if (task.pages.length !== task.span.pageIds.length) throw new Error("Cooked page metadata domain mismatch");
+      for (let pageIndex = 0; pageIndex < task.span.pageIds.length; pageIndex++) {
+        const pageId = task.span.pageIds[pageIndex]!;
+        const entry = task.pages[pageIndex];
+        if (!entry || pageId >= registration.descriptor.pageRecords.byteLength / 32) {
           throw new Error("Cooked page is outside the registered descriptor");
         }
         const location = task.span.locations?.find((location) => location.pageId === pageId);
-        if (
-          task.span.locations &&
-          (!location || location.bytes !== entry.compressedBytes + entry.query.encodedBytes)
-        )
+        const encodedBytes =
+          entry.compressedBytes + (task.purpose === "query" ? entry.query.encodedBytes : 0);
+        if (task.span.locations && (!location || location.bytes !== encodedBytes))
           throw new Error("Release geometry pair locator mismatch");
         let payload = encoded;
         if (location) {
@@ -224,32 +308,41 @@ async function prepare(
         }
         const busyStart = performance.now();
         const offset = location ? 0 : Number(entry.compressedFileOffset - task.span.offset);
-        if (offset < 0 || offset + entry.compressedBytes + entry.query.encodedBytes > payload.byteLength) {
+        if (offset < 0 || offset + encodedBytes > payload.byteLength) {
           throw new Error("Cooked span does not contain its full page domain");
         }
         const decoded = await decodeOegPackPageV5(
           pageId,
           payload.subarray(offset, offset + entry.compressedBytes),
-          payload.subarray(
-            offset + entry.compressedBytes,
-            offset + entry.compressedBytes + entry.query.encodedBytes
-          ),
+          task.purpose === "query"
+            ? payload.subarray(
+                offset + entry.compressedBytes,
+                offset + entry.compressedBytes + entry.query.encodedBytes
+              )
+            : undefined,
           entry,
           registration.groups,
           registration.formats,
           registration.verifyPageSha256
         );
         const bytes = decoded.bytes.buffer as ArrayBuffer;
-        await verifyGeometryQueryPage(registration.descriptor, pageId, decoded.queryBytes);
-        const prepared = prepareProductResidentAttributes(
+        if (decoded.queryBytes !== undefined) {
+          await verifyGeometryQueryPage(registration.descriptor, pageId, decoded.queryBytes);
+        }
+        const numeric = prepareProductResidentAttributes(
           registration.descriptor,
           pageId,
           bytes,
           decoded.queryBytes
         );
+        const draw = await prepareResidentDrawPage(registration.descriptor, pageId, bytes, true);
+        const prepared = Object.freeze({ ...numeric, draw });
+        transfer.add(draw.rows.buffer);
+        transfer.add(draw.topology.buffer);
+        transfer.add(draw.groupFirstCluster.buffer);
         transfer.add(bytes);
-        transfer.add(decoded.queryBytes);
-        transfer.add(prepared.queryGeometry.buffer as ArrayBuffer);
+        if (decoded.queryBytes !== undefined) transfer.add(decoded.queryBytes);
+        if (prepared.queryGeometry !== undefined) transfer.add(prepared.queryGeometry.buffer as ArrayBuffer);
         transfer.add(prepared.groupBounds.buffer as ArrayBuffer);
         transfer.add(prepared.refineEdges.buffer as ArrayBuffer);
         busyMs += performance.now() - busyStart;

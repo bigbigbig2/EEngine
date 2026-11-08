@@ -296,7 +296,8 @@ export class RenderDebugViewPass {
         uintTextureEntry(0),
         storageBufferEntry(1),
         storageBufferEntry(2),
-        uniformEntry(3, GPU_VISIBILITY_DEBUG_SETTINGS_SIZE)
+        uniformEntry(3, GPU_VISIBILITY_DEBUG_SETTINGS_SIZE),
+        storageBufferEntry(4), storageBufferEntry(5)
       ],
       surfaceProfile
     );
@@ -372,11 +373,12 @@ export class RenderDebugViewPass {
         );
         const bindings: GPUBindingResource[] = inputIds.map((id) => resolveTextureView(resolved.get(id)));
         if (data.meshletId && lookup !== null) {
-          bindings.push({ buffer: lookup.meshletWork });
+          bindings.push({ buffer: lookup.residentClusters });
         } else if (lookup !== null) {
-          bindings.push({ buffer: lookup.meshletWork }, { buffer: lookup.materials });
+          bindings.push({ buffer: lookup.residentClusters }, { buffer: lookup.materials });
         }
         bindings.push({ buffer: settings });
+        if (lookup && !data.meshletId) bindings.push({ buffer: lookup.instances }, { buffer: lookup.meshletWork });
         const mode = debugMode(view);
         if (mode !== null) {
           const modeBuffer = command.allocateTransientBufferAndLoad(

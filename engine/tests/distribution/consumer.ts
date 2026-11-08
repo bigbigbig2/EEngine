@@ -64,7 +64,7 @@ export async function runDistributionConsumer() {
     // Procedural geometry exercises main-thread dynamic module + WASM URLs.
     await renderer.prepare(scene);
     const cooker = await createDefaultWebGeometryCookerModule();
-    check(cooker._eengine_web_geometry_cook_abi_version() === 8, "asset entry resolves the real ABI8 WASM");
+    check(cooker._eengine_web_geometry_cook_abi_version() === 10, "asset entry resolves the real ABI10 WASM");
     // No Worker injection: use the installed package's actual pool/pthread entrypoints.
     for (const runtimeProfile of ["portable-pool", "isolated-pthreads"] as const) {
       check(

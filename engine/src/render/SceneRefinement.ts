@@ -16,7 +16,13 @@ export interface SceneRefinementSample {
   readonly error: string | null;
 }
 export type SceneRefinementPhase =
-  "bootstrap-ready" | "first-completed" | "refining" | "view-settled" | "limited" | "failed" | "cancelled";
+  | "bootstrap-ready"
+  | "first-completed"
+  | "refining"
+  | "view-settled"
+  | "limited"
+  | "failed"
+  | "cancelled";
 
 /** A settled result belongs to one view/light/content epoch, not a whole asset.
  * Two complete demand observations after the last publication must agree. */
@@ -36,7 +42,7 @@ export class SceneRefinement {
     texturesFull: false,
     geometryTarget: false,
     vsmValid: false,
-    error: null as string | null,
+    error: null as string | null
   };
 
   begin(key: string, quality: string, frame: number): void {
@@ -98,7 +104,8 @@ export class SceneRefinement {
       sample.mainComplete &&
       sample.mainFrame >= this.minimumFrame &&
       (!sample.shadowRequired || (sample.shadowComplete && sample.shadowFrame >= this.minimumFrame));
-    this.state.geometryTarget = feedback && sample.pendingGeometry === 0 && sample.stagedGeometry === 0;
+    this.state.geometryTarget =
+      feedback && !sample.limited && sample.pendingGeometry === 0 && sample.stagedGeometry === 0;
     this.state.vsmValid = !sample.shadowRequired || (sample.vsmFrame >= this.minimumFrame && sample.vsmValid);
     if (sample.error) {
       this.state.phase = "failed";
@@ -116,7 +123,7 @@ export class SceneRefinement {
       const confirmedFrame = Math.min(
         sample.mainFrame,
         sample.textureFrame ?? sample.mainFrame,
-        sample.shadowRequired ? Math.min(sample.shadowFrame, sample.vsmFrame) : sample.mainFrame,
+        sample.shadowRequired ? Math.min(sample.shadowFrame, sample.vsmFrame) : sample.mainFrame
       );
       if (this.candidateFrame >= 0 && confirmedFrame > this.candidateFrame) {
         this.state.phase = "view-settled";

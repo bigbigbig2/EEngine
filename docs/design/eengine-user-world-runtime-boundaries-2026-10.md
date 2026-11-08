@@ -28,7 +28,7 @@ verifies:
 
 # EEngine 用户世界、可复用内容与运行时边界设计
 
-2026-11-06 范围补充：本轮 Geometry 内容准备、持久 GPU 驻留、增量发布与直接消费者迁移统一由[离线 cook 与运行时虚拟几何重构设计](eengine-geometry-cook-runtime-reconstruction-2026-11.md)及[执行计划](../implementation/eengine-geometry-cook-runtime-reconstruction-execution-2026-11.md)定义目标，尚未实施。本文 Scene/Model/Instance/View 的外部语义与其他模块职责继续有效，不因重构 VG 重新定义用户世界。
+2026-11-07 范围更新：Geometry 按 asset/frontier 准备、持久 GPU 驻留、增量列发布、View 几何执行与全部直接消费者的未来目标统一由[虚拟几何新设计](eengine-virtual-geometry-reconstruction-2026-11.md)及[执行计划](../implementation/eengine-virtual-geometry-reconstruction-execution-2026-11.md)定义。新设计尚未实施，上一版 Geometry 的真实实施/实测保留为历史。本文 Scene/Model/Instance/View 的外部语义与其他模块职责继续有效，不因重构 VG 重新定义用户世界。
 
 ## 1. 状态与范围
 

@@ -14,6 +14,8 @@ export interface ModelInstanceContent {
   readonly identity: object;
   readonly disposed: boolean;
   readonly definition: ModelDefinition;
+  /** Device admission scope; the authored definition and source stay complete. */
+  readonly geometrySelection?: readonly number[];
   mapProduct(source: GeometryProductRevisionSourceV1): Promise<ModelProductAppearance>;
   renderVariant(materials: readonly GlbCookMaterialDomain[]): ModelInstanceContent;
   retain(): () => void;
@@ -24,6 +26,36 @@ export interface ModelInstanceContent {
     index: number,
     signal?: AbortSignal
   ): Promise<{ readonly bytes: ArrayBuffer; readonly mimeType?: string }>;
+}
+const geometryContents = new WeakMap<ModelInstanceContent, Map<number, ModelInstanceContent>>();
+
+/** A primitive demand retains only its asset roots, sharing the immutable
+ * producer/material owner. Other consumers may independently demand siblings. */
+export function modelGeometryContent(content: ModelInstanceContent, geometry: number): ModelInstanceContent {
+  if (content.geometrySelection?.length === 1 && content.geometrySelection[0] === geometry) return content;
+  let scopes = geometryContents.get(content);
+  if (!scopes) geometryContents.set(content, (scopes = new Map()));
+  let scope = scopes.get(geometry);
+  if (!scope) {
+    if (!content.definition.primitives.some((primitive) => primitive.geometryIndex === geometry))
+      throw new RangeError("Geometry admission scope is outside the authored Model");
+    scope = Object.freeze({
+      identity: Object.freeze({}),
+      definition: content.definition,
+      geometrySelection: Object.freeze([geometry]),
+      get disposed() {
+        return content.disposed;
+      },
+      retain: () => content.retain(),
+      acquireGeometry: (materials: readonly GlbCookMaterialDomain[]) => content.acquireGeometry(materials),
+      mapProduct: (source: GeometryProductRevisionSourceV1) => content.mapProduct(source),
+      readImage: (index: number, signal?: AbortSignal) => content.readImage(index, signal),
+      renderVariant: (materials: readonly GlbCookMaterialDomain[]) =>
+        modelGeometryContent(content.renderVariant(materials), geometry)
+    });
+    scopes.set(geometry, scope);
+  }
+  return scope;
 }
 type Pose = { translation?: Float32Array; rotation?: Float32Array; scale?: Float32Array };
 type Override = Pose & { matrix?: Float32Array; visible?: boolean; materials?: Map<number, number> };
@@ -119,10 +151,12 @@ export class ModelInstance extends Node3D {
     const original = this.definition.primitives[primitiveId]!.materialSlot;
     const from = this.definition.materials[original]!,
       to = this.definition.materials[materialSlot]!;
-    if (geometryMaterialCompatibility(from) === geometryMaterialCompatibility(to)) return content;
+    const geometry = this.definition.primitives[primitiveId]!.geometryIndex;
+    if (geometryMaterialCompatibility(from) === geometryMaterialCompatibility(to))
+      return modelGeometryContent(content, geometry);
     const materials = [...this.definition.materials];
     materials[original] = { ...to, materialIndex: from.materialIndex };
-    return content.renderVariant(materials);
+    return modelGeometryContent(content.renderVariant(materials), geometry);
   }
   /** @internal */
   _readImageSource(index: number, signal?: AbortSignal) {

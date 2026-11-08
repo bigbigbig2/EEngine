@@ -999,6 +999,30 @@ export class Scene {
   physical_environment = new PhysicalEnvironmentInput();
   private readonly changeSet = new SceneChangeSet();
   private modelInstanceCount = 0;
+  readonly onRenderSourceChanged = new ChangeSignal();
+  private sourceRevision = 0;
+  /** Changes only on explicit source notifications. External sources without
+   * onChanged must call refreshSource after a complete journal mutation. */
+  get renderSourceRevision(): number {
+    return this.sourceRevision;
+  }
+  refreshSource(source: RenderSource): void {
+    if (!this.attachedSources.has(source)) throw new Error("Render source is not attached to this Scene");
+    this.publishSourceChange(source);
+  }
+  private publishSourceChange(source: RenderSource): void {
+    if (this.sourceRevision === Number.MAX_SAFE_INTEGER)
+      throw new RangeError("Scene source revision exhausted");
+    this.sourceRevision++;
+    this.onRenderSourceChanged.send1(source);
+  }
+  private onSourceChanged(source: RenderSource): void {
+    if (source.disposed) {
+      this.remove(source);
+      return;
+    }
+    this.publishSourceChange(source);
+  }
   private readonly attachedSources = new Set<RenderSource>();
   private sourceList: readonly RenderSource[] = Object.freeze([]);
   private disposedState = false;
@@ -1009,13 +1033,6 @@ export class Scene {
 
   /** Independent Scene membership; sources never become spatial parents. */
   get sources(): readonly RenderSource[] {
-    for (const source of this.attachedSources) {
-      if (source.disposed) {
-        this.attachedSources.delete(source);
-        this.sourceList = Object.freeze([...this.attachedSources]);
-        this.changeSet.recordInstanceStructureChanged();
-      }
-    }
     return this.sourceList;
   }
 
@@ -1083,6 +1100,7 @@ export class Scene {
     for (const entry of entries) {
       if (!(entry instanceof Node3D) && !this.attachedSources.has(entry)) {
         this.attachedSources.add(entry);
+        entry.onChanged?.add(this.onSourceChanged, this);
         changed = true;
       }
     }
@@ -1098,7 +1116,10 @@ export class Scene {
     let sourceChanged = false;
     for (const node of entries) {
       if (!(node instanceof Node3D)) {
-        sourceChanged = this.attachedSources.delete(node) || sourceChanged;
+        if (this.attachedSources.delete(node)) {
+          node.onChanged?.remove(this.onSourceChanged, this);
+          sourceChanged = true;
+        }
         continue;
       }
       if (node === this.root || !this.isRegistered(node)) {
@@ -1121,6 +1142,7 @@ export class Scene {
       this.remove(child);
     }
     if (this.attachedSources.size) {
+      for (const source of this.attachedSources) source.onChanged?.remove(this.onSourceChanged, this);
       this.attachedSources.clear();
       this.sourceList = Object.freeze([]);
       this.changeSet.recordInstanceStructureChanged();
@@ -1151,11 +1173,17 @@ export class Scene {
 
   private registerSubtree(root: Node3D): void {
     let instanceStructureChanged = false;
+    const changedInstances: Node3D[] = [];
     root.traverse((node) => {
       if (this.isRegistered(node)) return;
       if ((node as Node3D & { isModelInstance?: boolean }).isModelInstance === true)
         this.modelInstanceCount++;
       instanceStructureChanged ||= (node as Node3D & { isModelInstance?: boolean }).isModelInstance === true;
+      if (
+        (node as Mesh).isMesh === true ||
+        (node as Node3D & { isModelInstance?: boolean }).isModelInstance === true
+      )
+        changedInstances.push(node);
       if ((node as Light).isLight === true) {
         const light = node as Light;
         this.lights.add(light);
@@ -1176,15 +1204,18 @@ export class Scene {
       }
     });
     if (instanceStructureChanged) {
-      this.changeSet.recordInstanceStructureChanged();
+      this.changeSet.recordInstanceStructureChanged(changedInstances);
     }
   }
 
   private unregisterSubtree(root: Node3D): void {
     let instanceStructureChanged = false;
+    const changedInstances: Node3D[] = [];
     root.traverse((node) => {
       const modelRemoved =
         this.isRegistered(node) && (node as Node3D & { isModelInstance?: boolean }).isModelInstance === true;
+      if (modelRemoved || (this.instances.has(node) && (node as Mesh).isMesh === true))
+        changedInstances.push(node);
       if (modelRemoved) {
         this.modelInstanceCount--;
         instanceStructureChanged = true;
@@ -1210,7 +1241,7 @@ export class Scene {
       }
     });
     if (instanceStructureChanged) {
-      this.changeSet.recordInstanceStructureChanged();
+      this.changeSet.recordInstanceStructureChanged(changedInstances);
     }
   }
 
@@ -1271,7 +1302,7 @@ export class Scene {
   }
 
   private onMeshGeometryChanged(mesh: Mesh): void {
-    if (this.instances.has(mesh)) this.changeSet.recordInstanceStructureChanged();
+    if (this.instances.has(mesh)) this.changeSet.recordInstanceStructureChanged([mesh]);
   }
   private onMeshShadowSemanticsChanged(mesh: Mesh): void {
     if (this.instances.has(mesh)) this.changeSet.recordShadowSemantics(mesh);

@@ -1,12 +1,11 @@
 /** Shared view ABI and complementary SSE decision for hierarchy and meshlet handoff. */
-export const HIERARCHY_LOD_ANCHOR_BYTES = 32;
 export const HIERARCHY_LOD_WGSL = /* wgsl */ `
 struct EEngineHierarchyView {
   camera_position: vec4f,
   frustum_planes: array<vec4f, 6>,
   // threshold, viewport height, perspective projection scale Y, near plane
   sse: vec4f,
-  // orthographic vertical world size; remaining lanes are reserved
+  // orthographic vertical world size, orthographic flag, viewport width, reserved
   orthographic: vec4f,
   // instance begin, instance count, encoded hierarchy rounds, required instance flags
   scene: vec4u,
@@ -20,45 +19,31 @@ struct EEngineWorldSphere {
   center: vec3f,
   radius: f32,
 };
-struct EEngineLodAnchor {
-  // xyz frozen camera position; w maximum allowed camera displacement.
-  camera: vec4f,
-  revision: vec4u,
-};
 fn hierarchy_conservative_scale(transform: mat4x4f) -> f32 {
   let x_axis = transform[0].xyz;
   let y_axis = transform[1].xyz;
   let z_axis = transform[2].xyz;
-  let x_length = length(x_axis);
-  let y_length = length(y_axis);
-  let z_length = length(z_axis);
-  let safe_x = max(x_length, 1e-20);
-  let safe_y = max(y_length, 1e-20);
-  let safe_z = max(z_length, 1e-20);
-  let shear = max(
-    abs(dot(x_axis, y_axis) / (safe_x * safe_y)),
-    max(
-      abs(dot(x_axis, z_axis) / (safe_x * safe_z)),
-      abs(dot(y_axis, z_axis) / (safe_y * safe_z))
-    )
-  );
-  if shear <= 1e-5 {
-    return max(x_length, max(y_length, z_length));
-  }
-  // Frobenius norm conservatively bounds the largest singular value.
-  return sqrt(
-    dot(x_axis, x_axis) + dot(y_axis, y_axis) + dot(z_axis, z_axis)
-  );
+  // Gershgorin bound for A^T A, with a small f32 arithmetic margin. Without
+  // the margin a rounded dot/sqrt can underestimate even orthogonal scales.
+  let xy = abs(dot(x_axis, y_axis));
+  let xz = abs(dot(x_axis, z_axis));
+  let yz = abs(dot(y_axis, z_axis));
+  return sqrt(max(dot(x_axis, x_axis) + xy + xz,
+    max(dot(y_axis, y_axis) + xy + yz, dot(z_axis, z_axis) + xz + yz))) * 1.0000009536743164;
+
 }
 
 fn hierarchy_transform_sphere(
   local: vec4f,
   transform: mat4x4f
 ) -> EEngineWorldSphere {
-  return EEngineWorldSphere(
-    (transform * vec4f(local.xyz, 1.0)).xyz,
-    local.w * hierarchy_conservative_scale(transform)
-  );
+  let center = (transform * vec4f(local.xyz, 1.0)).xyz;
+  // Sum of absolute terms bounds cancellation in the stored f32 center.
+  // Padding uses both local and translation magnitudes, not only the result.
+  let magnitude = abs(transform[0].xyz * local.x) + abs(transform[1].xyz * local.y) +
+    abs(transform[2].xyz * local.z) + abs(transform[3].xyz);
+  let center_error = length(magnitude * 0.00000095367431640625);
+  return EEngineWorldSphere(center, local.w * hierarchy_conservative_scale(transform) + center_error);
 }
 
 fn hierarchy_sphere_in_frustum(
@@ -70,8 +55,9 @@ fn hierarchy_sphere_in_frustum(
     let normal_length = length(plane.xyz);
     // A zero-normal plane with non-negative W is an explicit disabled plane,
     // used by infinite-far Perspective views.
+    let rounding = (dot(abs(plane.xyz), abs(sphere.center)) + abs(plane.w)) * 0.00000095367431640625;
     if normal_length > 0.0 &&
-      dot(sphere.center, plane.xyz) + plane.w < -sphere.radius * normal_length {
+      dot(sphere.center, plane.xyz) + plane.w < -sphere.radius * normal_length - rounding {
       return false;
     }
   }
@@ -95,71 +81,55 @@ fn hierarchy_projected_error_at_position(
   camera_position: vec3f,
   view: ptr<uniform, EEngineHierarchyView>
 ) -> f32 {
-  let world_error = object_error * conservative_scale;
+  // Terminal errors are the donor's FLT_MAX sentinel. Preserve its meaning
+  // without overflowing FLT_MAX * instance scale before the SSE comparison.
+  if (object_error >= 3.402823466e38) { return 3.402823466e38; }
+  var world_error = 0.0;
+  if (conservative_scale > 1.0 && object_error > 3.402823466e38 / conservative_scale) {
+    world_error = 3.402823466e38;
+  } else {
+    world_error = object_error * conservative_scale;
+  }
   if (*view).orthographic.y > 0.5 {
     return world_error / (*view).orthographic.x * (*view).sse.y;
   }
-  let nearest_distance = max(
-    distance(sphere.center, camera_position) - sphere.radius,
-    (*view).sse.w
-  );
-  return world_error / nearest_distance * (*view).sse.z *
-    0.5 * (*view).sse.y;
+  if world_error == 0.0 { return 0.0; }
+  let matrix = (*view).world_to_clip;
+  let clip = matrix * vec4f(sphere.center, 1.0);
+  let x = vec3f(matrix[0].x, matrix[1].x, matrix[2].x) * ((*view).orthographic.z * 0.5);
+  let y = vec3f(matrix[0].y, matrix[1].y, matrix[2].y) * ((*view).sse.y * 0.5);
+  let w = vec3f(matrix[0].w, matrix[1].w, matrix[2].w);
+  // Largest singular value of the two pixel-space numerator rows. Unlike
+  // radial distance/focal error, this includes off-axis perspective and the
+  // actual affine camera. The scalar is monotone over containing spheres.
+  let w_length = length(w);
+  if w_length <= 1e-20 { return 3.402823466e38; }
+  let direction = w / w_length;
+  let parallel = vec2f(dot(x, direction), dot(y, direction));
+  let bx = x - direction * parallel.x;
+  let by = y - direction * parallel.y;
+  let xx = dot(bx, bx);
+  let yy = dot(by, by);
+  let xy = dot(bx, by);
+  let focal = sqrt(0.5 * (xx + yy + sqrt((xx - yy) * (xx - yy) + 4.0 * xy * xy)));
+  let support = sphere.radius + world_error;
+  let minimum_w = clip.w - support * w_length;
+  if minimum_w <= (*view).sse.w * w_length { return 3.402823466e38; }
+  let pixel = clip.xy * vec2f((*view).orthographic.z, (*view).sse.y) * 0.5;
+  let offset = parallel * (clip.w / w_length);
+  let numerator = length(pixel - offset) + support * focal +
+    (length(pixel) + length(offset)) * 0.0000152587890625;
+  // Remove A's component parallel to grad(w): that quotient is constant.
+  // The remaining B rows are orthogonal to grad(w), so J*J^T has no cross
+  // terms. Its maximum eigenvalue is bounded by the sum of the two PSD terms,
+  // yielding hypot instead of the looser triangle-inequality sum.
+  let first = focal / minimum_w;
+  let second = numerator * w_length / (minimum_w * minimum_w);
+  let gradient = length(vec2f(first, second));
+  if !(gradient >= 0.0 && gradient < 3.402823466e38) { return 3.402823466e38; }
+  return world_error * gradient * 1.0000152587890625;
 }
 
-// Main perspective view only. The frozen denominator subtracts the entire
-// allowed displacement, bounding SSE for every cluster, including loose spheres.
-// Hierarchy traversal and coarse meshlet handoff MUST share this decision.
-fn hierarchy_lod_stability_fraction(view: ptr<uniform, EEngineHierarchyView>) -> f32 {
-  return select(0.0, 0.05, (*view).orthographic.y < 0.5 && (*view).scene.w == 0u);
-}
-fn hierarchy_projected_error_at_anchor(
-  object_error: f32,
-  sphere: EEngineWorldSphere,
-  conservative_scale: f32,
-  anchor: EEngineLodAnchor,
-  view: ptr<uniform, EEngineHierarchyView>
-) -> f32 {
-  if ((*view).orthographic.y > 0.5) {
-    return object_error * conservative_scale / (*view).orthographic.x * (*view).sse.y;
-  }
-  let nearest_distance = max(
-    distance(sphere.center, anchor.camera.xyz) - sphere.radius - anchor.camera.w,
-    (*view).sse.w
-  );
-  return object_error * conservative_scale / nearest_distance * (*view).sse.z * 0.5 * (*view).sse.y;
-}
-
-// One unique root invocation writes each current anchor before culling.
-fn hierarchy_update_lod_anchor(
-  previous: EEngineLodAnchor,
-  instance: EEngineInstanceRecord,
-  sphere: EEngineWorldSphere,
-  view: ptr<uniform, EEngineHierarchyView>
-) -> EEngineLodAnchor {
-  var signature = 2166136261u;
-  let sse_words = bitcast<vec4u>((*view).sse);
-  for (var lane = 0u; lane < 4u; lane++) {
-    signature = (signature ^ sse_words[lane]) * 16777619u;
-  }
-  signature = (signature ^ instance.instance_lifetime_generation) * 16777619u;
-  signature = (signature ^ eengine_instance_geometry_generation(instance)) * 16777619u;
-  signature = (signature ^ instance.dynamic_revision) * 16777619u;
-  signature = (signature ^ bitcast<u32>((*view).orthographic.x)) * 16777619u;
-  signature = (signature ^ bitcast<u32>((*view).orthographic.y)) * 16777619u;
-  signature = (signature ^ (*view).scene.w) * 16777619u;
-  signature |= 1u;
-  let fraction = hierarchy_lod_stability_fraction(view);
-  if (fraction == 0.0 || previous.revision.x != signature ||
-      distance(previous.camera.xyz, (*view).camera_position.xyz) > previous.camera.w) {
-    let deadband = fraction * max(
-      distance((*view).camera_position.xyz, sphere.center) - sphere.radius,
-      (*view).sse.w
-    );
-    return EEngineLodAnchor(vec4f((*view).camera_position.xyz, deadband), vec4u(signature, 0u, 0u, 0u));
-  }
-  return previous;
-}
 
 `;
 
@@ -169,8 +139,5 @@ export function hierarchyShadowLodWgsl(): string {
   return HIERARCHY_LOD_WGSL.replace(
     "return world_error / (*view).orthographic.x * (*view).sse.y;",
     "return hierarchy_shadow_error(world_error, sphere);"
-  ).replace(
-    "return object_error * conservative_scale / (*view).orthographic.x * (*view).sse.y;",
-    "return hierarchy_shadow_error(object_error * conservative_scale, sphere);"
   );
 }

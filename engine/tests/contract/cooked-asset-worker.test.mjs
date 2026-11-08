@@ -1,11 +1,11 @@
 import { geometryVertexFormat } from "../../.test-dist/assets/GeometryAbiV4.js";
 import { createHash } from "node:crypto";
 import assert from "node:assert/strict";
-import test from "node:test";
+import test, { after } from "node:test";
 import { createServer } from "node:http";
 import { Worker } from "node:worker_threads";
 import { streamingProductFixture } from "../helpers/geometry-product-fixture.mjs";
-import { CookedAssetPreparation } from "../../.test-dist/assets/codec/CookedAssetPreparation.js";
+import { CookedAssetPreparation, cookedAssetPreparation } from "../../.test-dist/assets/codec/CookedAssetPreparation.js";
 import { cookedGeometrySpans } from "../../.test-dist/assets/codec/CookedAssetProtocol.js";
 import {
   releasePreparedPage,
@@ -21,6 +21,7 @@ globalThis.GPUBufferUsage ??= { STORAGE: 128, COPY_DST: 8 };
 
 function device() {
   return {
+    features: new Set(),
     limits: {
       maxBufferSize: 256 * 1024 * 1024,
       maxStorageBufferBindingSize: 256 * 1024 * 1024,
@@ -51,10 +52,7 @@ class DedicatedWorker {
     this.inner.on("messageerror", () => this.onmessageerror?.());
   }
   postMessage(message, transfer) {
-    if (message.registration) this.registrations.push(message.session);
-    for (const task of message.tasks ?? []) {
-      if (task.registration) this.registrations.push(task.session);
-    }
+    for (const entry of message.registrations ?? []) this.registrations.push(entry.key);
     this.inner.postMessage(message, transfer);
   }
   terminate() {
@@ -64,6 +62,9 @@ class DedicatedWorker {
     this.inner.postMessage({ crash: true });
   }
 }
+
+globalThis.Worker = DedicatedWorker;
+after(() => cookedAssetPreparation().dispose());
 
 function crc32(bytes) {
   let crc = 0xffffffff;
@@ -175,15 +176,33 @@ test("Cooked Worker batch validates, transfers, cancels, re-registers and releas
     assert.equal(requests.length, 1, "adjacent pages share one HTTP range");
     assert.ok(pages.every(isPageIntegrityPreverifiedV1));
     assert.equal(preparedResidentPage(pages[0]).triangleCount, 1);
-    assert.equal(preparation.evidence().credit.used.ready, 4 * (260 + 40 + 24));
+    // Two pages, each with two ready copies. Include the 80B resident row,
+    // V+T alias bound plus packed indices, group lookup and refine pair.
+    const onePage = 176 + 84 + 80 + (2 + 3 + 1 + 2) * 4 + 4 + 40 + 24 + 8;
+    assert.equal(preparation.evidence().credit.used.ready, 4 * onePage);
     pages.forEach(releasePreparedPage);
-    assert.equal(preparation.evidence().credit.used.total, 0);
+    assert.equal(preparation.evidence().credit.used.total, preparation.evidence().registeredBytes);
+
     await waitUntil(() => workers[0].detached.length >= 1);
     assert.ok(
       workers[0].detached.flat().every((length) => length === 0),
       "sender buffers really detach"
     );
     assert.equal(workers[0].registrations.length, 1);
+
+    requests = [];
+    const renderPages = await preparation.readGeometry(session, registration, [0, 1], undefined, 0, undefined, "render");
+    assert.deepEqual(requests.sort(), ["bytes=0-175", "bytes=260-435"]);
+    for (const page of renderPages) {
+      assert.equal(page.queryBytes, undefined);
+      assert.equal(preparedResidentPage(page).queryGeometry, undefined);
+      assert.equal(preparedResidentPage(page).triangleCount, 1);
+      releasePreparedPage(page);
+    }
+    assert.equal(workers[0].registrations.length, 1,
+      "render and Query batches share one authenticated directory in the actual Worker");
+    assert.ok(preparation.evidence().registeredBytes > 0);
+    assert.equal(preparation.evidence().credit.used.total, preparation.evidence().registeredBytes);
 
     // Deterministic transport, layout and resident numeric failures each keep
     // their original validation owner, including with decoded SHA disabled.
@@ -204,7 +223,7 @@ test("Cooked Worker batch validates, transfers, cancels, re-registers and releas
       const badSession = preparation.openSession();
       await assert.rejects(preparation.readGeometry(badSession, corrupt, [0]), pattern);
       preparation.closeSession(badSession);
-      assert.equal(preparation.evidence().credit.used.total, 0);
+      assert.equal(preparation.evidence().credit.used.total, preparation.evidence().registeredBytes);
     }
     bytes = f.payload;
 
@@ -215,7 +234,7 @@ test("Cooked Worker batch validates, transfers, cancels, re-registers and releas
     await waitUntil(() => requests.length > count);
     controller.abort();
     await assert.rejects(cancelled, { name: "AbortError" });
-    assert.equal(preparation.evidence().credit.used.total, 0);
+    assert.equal(preparation.evidence().credit.used.total, preparation.evidence().registeredBytes);
     delayed = false;
     const afterCancel = await preparation.readGeometry(session, registration, [0]);
     afterCancel.forEach(releasePreparedPage);
@@ -232,7 +251,7 @@ test("Cooked Worker batch validates, transfers, cancels, re-registers and releas
     const recovered = await preparation.readGeometry(session, registration, [1]);
     recovered.forEach(releasePreparedPage);
     assert.equal(workers[2].registrations.length, 1);
-    assert.equal(preparation.evidence().credit.used.total, 0);
+    assert.equal(preparation.evidence().credit.used.total, preparation.evidence().registeredBytes);
     assert.equal(preparation.evidence().activeWorkers, 0);
     const source = {
       descriptor: registration.descriptor,
@@ -243,7 +262,7 @@ test("Cooked Worker batch validates, transfers, cancels, re-registers and releas
     const owner = await VirtualGeometryResidency.create(device(), source, 9, 0, undefined, {
       configuredCapacityBytes: 2 * 1024 * 1024
     });
-    assert.equal(preparation.evidence().credit.used.total, 0, "bootstrap consumes the ready lease");
+    assert.equal(preparation.evidence().credit.used.total, preparation.evidence().registeredBytes, "bootstrap consumes the ready lease");
     const checkpoint = owner.checkpointForDeviceLoss();
     const replay = await VirtualGeometryResidency.create(device(), checkpoint, 10, 0, undefined, {
       configuredCapacityBytes: 2 * 1024 * 1024
@@ -283,7 +302,7 @@ test("Worker creation failure is explicit and releases Cooked task credit", asyn
       preparation.readGeometry(session, { ...registration, url: "http://unused/" }, [0]),
       /Dedicated Worker unavailable/
     );
-    assert.equal(preparation.evidence().credit.used.total, 0);
+    assert.equal(preparation.evidence().credit.used.total, preparation.evidence().registeredBytes);
     assert.equal(preparation.evidence().inFlightEstimatedBytes, 0);
   } finally {
     preparation.dispose();
@@ -333,7 +352,7 @@ test("a delivered result with the wrong session epoch cannot gain a prepared-pag
       preparation.readGeometry(session, { ...registration, url: "http://unused/" }, [0]),
       /protocol\/session\/task epoch mismatch/
     );
-    assert.equal(preparation.evidence().credit.used.total, 0);
+    assert.equal(preparation.evidence().credit.used.total, preparation.evidence().registeredBytes);
   } finally {
     preparation.dispose();
   }
@@ -392,7 +411,7 @@ test("cross-Product envelope retains cancelled input credit until its sibling dr
     assert.equal(preparedResidentPage(pages[0]).triangleCount, 1);
     pages.forEach(releasePreparedPage);
     preparation.closeSession(b);
-    assert.equal(preparation.evidence().credit.used.total, 0);
+    assert.equal(preparation.evidence().credit.used.total, preparation.evidence().registeredBytes);
     assert.equal(preparation.evidence().io.used.total, 0);
   } finally {
     unblock();
@@ -519,7 +538,7 @@ test("reusable content releases real Worker ready pages after durable put, failu
         0,
         `${mode} must retire the producer page lease`
       );
-      assert.equal(preparation.evidence().credit.used.total, 0);
+      assert.equal(preparation.evidence().credit.used.total, preparation.evidence().registeredBytes);
       products.release();
       await products.waitForRelease();
       assert.equal(store.evidence().currentBytes, 0);

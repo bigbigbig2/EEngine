@@ -6,15 +6,16 @@ import test from "node:test";
 const { GeometryPageSchedulerV1 } = await import("../../.test-dist/gpu/GeometryPageScheduler.js");
 const { GeometryDemandReadbackRingV1 } = await import("../../.test-dist/gpu/GeometryDemandReadbackRing.js");
 const {
+  GEOMETRY_PAGE_DEMAND_HEADER_BYTES,
   createGeometryPageDemandQueueV1,
   packGeometryPageDemandHeaderV1,
   packGeometryPageDemandV1,
-  reserveGeometryPageDemandV1,
+  reserveGeometryPageDemandV1
 } = await import("../../.test-dist/gpu/GeometryPageDemandAbiV1.js");
 
-function fixture(count=1) {
- const fixture=webCookTransferFixture(count,0,2);
- return {...fixture,hash:fixture.hash.subarray(0,16),integrity:fixture.hash.subarray(0,16)};
+function fixture(count = 1) {
+  const fixture = webCookTransferFixture(count, 0, 2);
+  return { ...fixture, hash: fixture.hash.subarray(0, 16), integrity: fixture.hash.subarray(0, 16) };
 }
 
 function demand(flags = {}) {
@@ -26,7 +27,7 @@ function demand(flags = {}) {
     currentViewMissing: false,
     shadow: false,
     predictive: false,
-    ...flags,
+    ...flags
   };
 }
 
@@ -36,19 +37,31 @@ test("stable scheduler batches one urgency class before offset coalescing", asyn
   const calls = [];
   let resume;
   const scheduler = new GeometryPageSchedulerV1({
-    maxConcurrentReads: 4, maxInFlightBytes: 4 * 262144,
+    maxConcurrentReads: 4,
+    maxInFlightBytes: 4 * 262144
   });
   scheduler.registerProduct(3, 9, {
     descriptor,
-    readPage() { throw Error("streaming must use the batch reader"); },
+    readPage() {
+      throw Error("streaming must use the batch reader");
+    },
     async readPages(ids, signal) {
       calls.push({ ids: [...ids], signal });
-      if (calls.length === 1) await new Promise(resolve => { resume = resolve; });
-      return ids.map(pageId => ({ productId: descriptor.productId, revision: 0, pageId,
-        decodedHash128: original.hash, decodedPageHash128: original.integrity,
-        queryBytes: descriptor.queryPages[pageId].slice().buffer, bytes: original.page.slice().buffer }));
+      if (calls.length === 1)
+        await new Promise((resolve) => {
+          resume = resolve;
+        });
+      return ids.map((pageId) => ({
+        productId: descriptor.productId,
+        revision: 0,
+        pageId,
+        decodedHash128: original.hash,
+        decodedPageHash128: original.integrity,
+        queryBytes: descriptor.queryPages[pageId].slice().buffer,
+        bytes: original.page.slice().buffer
+      }));
     },
-    release() {},
+    release() {}
   });
   const budget = scheduler.setPressure({ cameraState: "stable" });
   assert.equal(budget.maxConcurrentReads, 4, "no fixed stable-camera tax");
@@ -56,10 +69,16 @@ test("stable scheduler batches one urgency class before offset coalescing", asyn
     demand({ pageId: 0, currentViewMissing: true }),
     demand({ pageId: 1, currentViewMissing: true }),
     demand({ pageId: 2, predictive: true }),
-    demand({ pageId: 3, predictive: true }),
+    demand({ pageId: 3, predictive: true })
   ]);
-  assert.deepEqual(calls.map(call => call.ids), [[0, 1], [2, 3]],
-    "an urgency gap never drags predictive data into a current-view span");
+  assert.deepEqual(
+    calls.map((call) => call.ids),
+    [
+      [0, 1],
+      [2, 3]
+    ],
+    "an urgency gap never drags predictive data into a current-view span"
+  );
   resume();
   await scheduler.drainReads();
   assert.equal(scheduler.state(9, 1), "upload-queued");
@@ -71,16 +90,24 @@ test("publication groups overlapping damage, admits a heavy oldest page and expi
   const original = fixture(3);
   const descriptor = original.descriptor;
   const scheduler = new GeometryPageSchedulerV1({
-    maxConcurrentReads: 3, maxInFlightBytes: 3 * 262144, adaptive: false,
+    maxConcurrentReads: 3,
+    maxInFlightBytes: 3 * 262144,
+    adaptive: false
   });
   scheduler.registerProduct(3, 9, {
     descriptor,
     async readPage(pageId) {
-      return { productId: descriptor.productId, revision: 0, pageId,
-        decodedHash128: original.hash, decodedPageHash128: original.integrity,
-        queryBytes: descriptor.queryPages[pageId].slice().buffer, bytes: original.page.slice().buffer };
+      return {
+        productId: descriptor.productId,
+        revision: 0,
+        pageId,
+        decodedHash128: original.hash,
+        decodedPageHash128: original.integrity,
+        queryBytes: descriptor.queryPages[pageId].slice().buffer,
+        bytes: original.page.slice().buffer
+      };
     },
-    release() {},
+    release() {}
   });
   scheduler.ingestDemands([0, 1, 2].map((pageId) => demand({ pageId, priority: 30 - pageId })));
   await scheduler.drainReads();
@@ -92,36 +119,46 @@ test("publication groups overlapping damage, admits a heavy oldest page and expi
     maxDamageUnits: 4,
     maxTriangleWork: 1000,
     hint(_generation, pageId) {
-      return { regions: [{ assetIndex: 0, min: [pageId === 1 ? 10 : 0, 0, 0],
-        max: [pageId === 1 ? 11 : 1, 1, 1] }], triangleCount: 1, damageUnits: 4 };
-    },
+      return {
+        regions: [{ assetIndex: 0, min: [pageId === 1 ? 10 : 0, 0, 0], max: [pageId === 1 ? 11 : 1, 1, 1] }],
+        triangleCount: 1,
+        damageUnits: 4
+      };
+    }
   };
   assert.deepEqual(scheduler.selectPublicationCandidates(3, selection)[0].pageIds, [0, 2]);
   scheduler.commitPublication(9, [0, 2]);
   assert.equal(scheduler.publicationUrgent(started + 101, 100), true);
-  assert.deepEqual(scheduler.selectPublicationCandidates(3, {
-    ...selection, nowMs: started + 101, maxDamageUnits: 0, maxTriangleWork: 0,
-  })[0].pageIds, [1], "An indivisible expired page must make progress beyond a soft cost target");
+  assert.deepEqual(
+    scheduler.selectPublicationCandidates(3, {
+      ...selection,
+      nowMs: started + 101,
+      maxDamageUnits: 0,
+      maxTriangleWork: 0
+    })[0].pageIds,
+    [1],
+    "An indivisible expired page must make progress beyond a soft cost target"
+  );
 });
 
 test("page scheduler rejects unbounded retry and upload budgets", () => {
   assert.throws(
     () =>
       new GeometryPageSchedulerV1({ maxConcurrentReads: 1, maxInFlightBytes: 1, maxUploadBytesPerFrame: 0 }),
-    /budgets\/retry/,
+    /budgets\/retry/
   );
   assert.throws(
     () => new GeometryPageSchedulerV1({ maxConcurrentReads: 1, maxInFlightBytes: 1, maxRetries: -1 }),
-    /budgets\/retry/,
+    /budgets\/retry/
   );
   assert.throws(
     () =>
       new GeometryPageSchedulerV1({
         maxConcurrentReads: 1,
         maxInFlightBytes: 1,
-        retryBaseDelayMs: Number.NaN,
+        retryBaseDelayMs: Number.NaN
       }),
-    /budgets\/retry/,
+    /budgets\/retry/
   );
 });
 
@@ -132,12 +169,12 @@ test("page scheduler rejects a Product whose page cannot fit the configured budg
     async readPage() {
       throw new Error("unreachable");
     },
-    release() {},
+    release() {}
   };
   const scheduler = new GeometryPageSchedulerV1({
     maxConcurrentReads: 1,
     maxInFlightBytes: 262144,
-    maxUploadBytesPerFrame: 88,
+    maxUploadBytesPerFrame: 88
   });
   assert.throws(() => scheduler.registerProduct(3, 9, source), /page budget/);
 });
@@ -156,15 +193,16 @@ test("page scheduler verifies identity/hash, retries transient source errors, an
         pageId,
         decodedHash128: hash.slice(),
         decodedPageHash128: integrity.slice(),
-        queryBytes: descriptor.queryPages[pageId].slice().buffer, bytes: page.slice().buffer,
+        queryBytes: descriptor.queryPages[pageId].slice().buffer,
+        bytes: page.slice().buffer
       };
     },
-    release() {},
+    release() {}
   };
   const scheduler = new GeometryPageSchedulerV1({
     maxConcurrentReads: 1,
     maxInFlightBytes: 262144,
-    retryBaseDelayMs: 5,
+    retryBaseDelayMs: 5
   });
   scheduler.registerProduct(3, 9, source);
   scheduler.ingestDemands([demand(), demand({ priority: 2 })], 0);
@@ -178,20 +216,24 @@ test("page scheduler verifies identity/hash, retries transient source errors, an
     scheduler.drainStageBudget({
       stagePage(value) {
         uploaded.push(value);
-      },
+      }
     }),
-    176,
+    176
   );
   assert.equal(uploaded.length, 1);
   assert.equal(
     scheduler.state(9, 0),
     "submitted",
-    "staging reserves a hidden slot without publishing a mapping",
+    "staging reserves a hidden slot without publishing a mapping"
   );
   const evidence = scheduler.evidence();
   assert.equal(evidence.deduplicated, 1);
   assert.equal(evidence.retries, 1);
-  assert.equal(evidence.lastError, null, "a recovered transient failure must not poison the live streaming state");
+  assert.equal(
+    evidence.lastError,
+    null,
+    "a recovered transient failure must not poison the live streaming state"
+  );
   assert.ok(evidence.lastRetryError, "the original failure remains available for diagnosis");
   assert.equal(evidence.uploadedBytes, 176);
   assert.equal(calls, 2);
@@ -206,7 +248,8 @@ test("page scheduler hashes and uploads one owned snapshot across asynchronous v
     pageId: 0,
     decodedHash128: hash.slice(),
     decodedPageHash128: integrity.slice(),
-    queryBytes: descriptor.queryPages[0].slice().buffer, bytes: page.buffer,
+    queryBytes: descriptor.queryPages[0].slice().buffer,
+    bytes: page.buffer
   };
   const digest = globalThis.crypto.subtle.digest.bind(globalThis.crypto.subtle);
   let entered;
@@ -228,7 +271,7 @@ test("page scheduler hashes and uploads one owned snapshot across asynchronous v
     async readPage() {
       return returned;
     },
-    release() {},
+    release() {}
   });
   scheduler.ingestDemands([demand()]);
   await started;
@@ -243,7 +286,7 @@ test("page scheduler hashes and uploads one owned snapshot across asynchronous v
   scheduler.drainStageBudget({
     stagePage(value) {
       uploaded.push(value);
-    },
+    }
   });
   assert.equal(uploaded.length, 1);
   assert.deepEqual(new Uint8Array(uploaded[0].bytes), expectedSnapshot);
@@ -261,15 +304,16 @@ test("page scheduler rejects deterministic hash corruption and stale generations
         pageId,
         decodedHash128: hash.slice(),
         decodedPageHash128: integrity.slice(),
-        queryBytes: descriptor.queryPages[pageId].slice().buffer, bytes: page.slice().fill(7).buffer,
+        queryBytes: descriptor.queryPages[pageId].slice().buffer,
+        bytes: page.slice().fill(7).buffer
       };
     },
-    release() {},
+    release() {}
   };
   const scheduler = new GeometryPageSchedulerV1({
     maxConcurrentReads: 1,
     maxInFlightBytes: 262144,
-    maxRetries: 4,
+    maxRetries: 4
   });
   scheduler.registerProduct(3, 9, source);
   scheduler.ingestDemands([demand(), demand({ productGeneration: 10 }), demand({ pageId: 99 })]);
@@ -296,11 +340,12 @@ test("page scheduler aborts an in-flight source on generation cancellation", asy
             pageId,
             decodedHash128: descriptor.pageRecords.slice(0, 16),
             decodedPageHash128: hash.slice(),
-            queryBytes: descriptor.queryPages[pageId].slice().buffer, bytes: new Uint8Array(176).buffer,
+            queryBytes: descriptor.queryPages[pageId].slice().buffer,
+            bytes: new Uint8Array(176).buffer
           });
       });
     },
-    release() {},
+    release() {}
   };
   const scheduler = new GeometryPageSchedulerV1({ maxConcurrentReads: 1, maxInFlightBytes: 262144 });
   scheduler.registerProduct(3, 9, source);
@@ -321,19 +366,19 @@ test("readback ring delays mapping until a completed later frame and enforces bo
     async mapCompletedSlot(slot) {
       mapped.push(slot.index);
       return slot.storage.slice(0, 16);
-    },
+    }
   });
   assert.equal(
     ring.submit(10, (slot) => new Uint8Array(slot.storage).fill(1)),
-    0,
+    0
   );
   assert.equal(
     ring.submit(11, () => {}),
-    1,
+    1
   );
   assert.equal(
     ring.submit(11, () => {}),
-    undefined,
+    undefined
   );
   assert.deepEqual(await ring.poll(10), []);
   assert.deepEqual(mapped, []);
@@ -357,21 +402,24 @@ test("scheduler consumes bounded demand readback records and preserves overflow 
         pageId,
         decodedHash128: hash.slice(),
         decodedPageHash128: integrity.slice(),
-        queryBytes: descriptor.queryPages[pageId].slice().buffer, bytes: page.slice().buffer,
+        queryBytes: descriptor.queryPages[pageId].slice().buffer,
+        bytes: page.slice().buffer
       };
     },
-    release() {},
+    release() {}
   };
   const queue = createGeometryPageDemandQueueV1(2, 17);
   reserveGeometryPageDemandV1(queue, demand({ productTableSlot: 3, productGeneration: 9, pageId: 0 }));
   reserveGeometryPageDemandV1(queue, demand({ productTableSlot: 99, productGeneration: 9, pageId: 0 }));
   reserveGeometryPageDemandV1(
     queue,
-    demand({ productTableSlot: 3, productGeneration: 9, pageId: 0, priority: 50 }),
+    demand({ productTableSlot: 3, productGeneration: 9, pageId: 0, priority: 50 })
   );
-  const bytes = new Uint8Array(16 + queue.records.length * 16);
+  const bytes = new Uint8Array(GEOMETRY_PAGE_DEMAND_HEADER_BYTES + queue.records.length * 16);
   bytes.set(packGeometryPageDemandHeaderV1(queue), 0);
-  queue.records.forEach((record, index) => bytes.set(packGeometryPageDemandV1(record), 16 + index * 16));
+  queue.records.forEach((record, index) =>
+    bytes.set(packGeometryPageDemandV1(record), GEOMETRY_PAGE_DEMAND_HEADER_BYTES + index * 16)
+  );
   const scheduler = new GeometryPageSchedulerV1({ maxConcurrentReads: 1, maxInFlightBytes: 262144 });
   scheduler.registerProduct(3, 9, source);
   scheduler.ingestDemandReadback(bytes);

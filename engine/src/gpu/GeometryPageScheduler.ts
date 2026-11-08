@@ -1,3 +1,4 @@
+import { GeometryOperationHeap } from "./GeometryOperationHeap.js";
 import {
   geometryQueryIndex,
   verifyGeometryQueryPage
@@ -18,6 +19,8 @@ import {
 } from "../assets/geometry-product/GeometryProductV1.js";
 import { releasePreparedPage } from "../assets/geometry-product/GeometryProductResidentAttributes.js";
 
+const DEFAULT_VIEW_CONSUMER = Object.freeze({});
+
 export type GeometryPageOperationStateV1 =
   | "absent"
   | "queued"
@@ -35,7 +38,7 @@ export interface GeometryPageUploadSinkV1 {
   uploadCost?(page: GeometryPageProductV1, identity: GeometryPageDemandV1): number;
   /** False means bounded physical capacity is busy; keep the verified page queued.
    * Staging reserves a hidden slot and writes its payload; it publishes no address. */
-  stagePage(page: GeometryPageProductV1, identity: GeometryPageDemandV1): boolean | void;
+  stagePage(page: GeometryPageProductV1, identity: GeometryPageDemandV1): boolean | void | "resident";
 }
 
 /** One frame's bounded mapping publication, grouped by owning Product. */
@@ -140,11 +143,16 @@ export interface GeometryPageSchedulerEvidenceV1 {
 }
 
 export interface GeometryPageRegistrationOptionsV1 {
+  readonly preparePage?: (page: GeometryPageProductV1) => Promise<void>;
   /** Defaults to scheduler ownership. Use external when Residency owns the source. */
   readonly sourceOwnership?: "scheduler" | "external";
+  readonly renderDependencies?: (pageId: number) => readonly number[];
+  readonly queryReady?: (pageId: number) => boolean;
 }
 
 interface RegisteredProduct {
+  readonly preparePage?: (page: GeometryPageProductV1) => Promise<void>;
+  readonly queryReady?: (pageId: number) => boolean;
   readonly generation: number;
   readonly productTableSlot: number;
   readonly source: GeometryProductRevisionSourceV1;
@@ -154,19 +162,32 @@ interface RegisteredProduct {
   readonly maximumUploadBytes: number;
   readonly ownsSource: boolean;
   readonly operations: Map<number, Operation>;
+  readonly queued: GeometryOperationHeap<Operation>;
+  readonly ready: GeometryOperationHeap<Operation>;
+  readonly staged: Set<Operation>;
+  readonly renderDependencies?: (pageId: number) => readonly number[];
   readsServed: number;
   uploadsServed: number;
 }
 interface Operation {
   demand: GeometryPageDemandV1;
+  readonly sequence: number;
   readonly product: RegisteredProduct;
   state: GeometryPageOperationStateV1;
   page?: GeometryPageProductV1;
   attempts: number;
   nextRetryAt: number;
   age: number;
+  lastSeen: number;
+  lastFeedbackFrame: number;
+  consumers: number;
+  readonly views: Set<object>;
+  readonly shadows: Set<object>;
+  readonly viewFrames: Map<object, number>;
+  readonly shadowFrames: Map<object, number>;
   stagedAt?: number;
   controller?: AbortController;
+  readPurpose?: "render" | "query";
 }
 
 /** Delayed CPU demand consumer. It never builds final visible work and never waits for GPU completion. */
@@ -188,11 +209,42 @@ export class GeometryPageSchedulerV1 {
   // Preserve global insertion order for stable scheduling ties across Products.
   // Identity lookup belongs to the registered generation's numeric page map.
   readonly #operations = new Set<Operation>();
+  readonly #submitted = new Set<Operation>();
   readonly #demandBatch = new GeometryPageDemandBatchV1();
+  readonly #sources = new GeometryOperationHeap<RegisteredProduct>(
+    (left, right) =>
+      priority(right.queued.peek()!.demand) - priority(left.queued.peek()!.demand) ||
+      left.readsServed - right.readsServed ||
+      compareOperation(left.queued.peek()!, right.queued.peek()!)
+  );
+  readonly #delayed = new GeometryOperationHeap<Operation>(
+    (left, right) => left.nextRetryAt - right.nextRetryAt || left.sequence - right.sequence
+  );
+  readonly #ready = new GeometryOperationHeap<RegisteredProduct>(
+    (left, right) =>
+      priority(right.ready.peek()!.demand) - priority(left.ready.peek()!.demand) ||
+      left.uploadsServed - right.uploadsServed ||
+      compareOperation(left.ready.peek()!, right.ready.peek()!)
+  );
+  readonly #expiry = new GeometryOperationHeap<Operation>(
+    (left, right) => left.lastSeen - right.lastSeen || left.sequence - right.sequence
+  );
+  #nextSequence = 0;
   readonly #inFlight = new Set<Promise<void>>();
   #budget: GeometryPageSchedulerBudgetV1;
   #minimumPageBytes = 0;
   #minimumUploadBytes = 0;
+  #clock = 0;
+  readonly #viewEpochs = new Map<object, number>();
+  readonly #viewOperations = new Map<object, Set<Operation>>();
+  readonly #shadowOperations = new Map<object, Set<Operation>>();
+  readonly #contextWorlds = new Map<object, object>();
+  readonly #worldOperations = new Map<
+    object,
+    { operations: Map<Operation, number>; staged: Set<Operation> }
+  >();
+  #feedbackFrame = 0;
+  #ingestFrame = 0;
   #requested = 0;
   #deduplicated = 0;
   #stale = 0;
@@ -335,6 +387,12 @@ export class GeometryPageSchedulerV1 {
       maximumUploadBytes,
       ownsSource: options.sourceOwnership !== "external",
       operations: new Map(),
+      queued: new GeometryOperationHeap<Operation>(compareOperation),
+      ready: new GeometryOperationHeap<Operation>(compareOperation),
+      staged: new Set(),
+      renderDependencies: options.renderDependencies,
+      queryReady: options.queryReady,
+      preparePage: options.preparePage,
       readsServed: 0,
       uploadsServed: 0
     });
@@ -349,9 +407,10 @@ export class GeometryPageSchedulerV1 {
     for (const operation of product.operations.values()) {
       operation.controller?.abort();
       this.dropVerified(operation);
+      if (operation.state === "resident") this.#resident--;
       if (operation.state === "submitted") this.#staged--;
       operation.state = "failed";
-      this.#operations.delete(operation);
+      this.deactivate(operation);
       this.#cancelled++;
     }
     product.operations.clear();
@@ -393,7 +452,7 @@ export class GeometryPageSchedulerV1 {
     // Fast reduction, slow recovery and a deadband avoid one noisy sample
     // changing every capacity at once.
     const smooth = (previous: number, target: number): number => {
-      if (cameraState === "cut" || !this.#options.adaptive) {
+      if (!this.#options.adaptive) {
         return 1;
       }
       if (Math.abs(target - previous) < 0.05) {
@@ -420,13 +479,20 @@ export class GeometryPageSchedulerV1 {
 
   /** Consumes delayed feedback. Returned scratch is valid until the next ingestion;
    * residency must consume it synchronously, without retaining it across an await. */
-  ingestDemandReadback(bytes: ArrayBuffer | Uint8Array, nowMs = 0): GeometryPageDemandBatchV1 {
+  ingestDemandReadback(
+    bytes: ArrayBuffer | Uint8Array,
+    nowMs = 0,
+    frameIndex = this.#feedbackFrame,
+    consumer: object = DEFAULT_VIEW_CONSUMER
+  ): GeometryPageDemandBatchV1 {
     const view = bytes instanceof Uint8Array ? bytes : new Uint8Array(bytes);
     try {
       const header = unpackGeometryPageDemandHeaderV1(view);
-      if (header.overflow !== 0) this.#demandOverflow++;
+      if (header.overflow !== 0 || header.usageOverflow !== 0) this.#demandOverflow++;
+      this.#feedbackFrame = Math.max(this.#feedbackFrame, frameIndex);
+      this.#ingestFrame = frameIndex;
       this.#demandBatch.decodeRecords(view, header);
-      this.ingestDemandBatch(this.#demandBatch, nowMs);
+      this.ingestDemandBatch(this.#demandBatch, nowMs, undefined, consumer);
       return this.#demandBatch;
     } catch (error) {
       this.#malformedReadbacks++;
@@ -442,8 +508,10 @@ export class GeometryPageSchedulerV1 {
   private ingestDemandBatch(
     batch: GeometryPageDemandBatchV1,
     nowMs: number,
-    records?: readonly GeometryPageDemandV1[]
+    records?: readonly GeometryPageDemandV1[],
+    consumer: object = DEFAULT_VIEW_CONSUMER
   ): void {
+    this.#clock = Math.max(this.#clock, nowMs);
     this.#requested += batch.requested;
     this.#deduplicated += batch.count - batch.uniqueCount;
     const words = batch.words;
@@ -460,92 +528,307 @@ export class GeometryPageSchedulerV1 {
         this.#stale++;
         continue;
       }
+      if ((words[at + 3]! & (1 << 16)) !== 0 && this.#ingestFrame < (this.#viewEpochs.get(consumer) ?? 0)) {
+        this.#stale++;
+        continue;
+      }
       const existing = product.operations.get(pageId);
       if (existing) {
-        existing.age++;
-        if (batch.priority(index) > priority(existing.demand)) {
-          existing.demand = records?.[index] ?? batch.materialize(index);
+        if (existing.state === "resident" || existing.state === "retiring") {
+          existing.consumers = 0;
+          existing.demand = {
+            ...existing.demand,
+            currentViewMissing: false,
+            shadow: false,
+            query: false,
+            predictive: false
+          };
         }
+        existing.age++;
+        existing.lastSeen = nowMs;
+        existing.lastFeedbackFrame = this.#feedbackFrame;
+        const next = records?.[index] ?? batch.materialize(index);
+        if (existing.state === "resident" && next.query && product.queryReady?.(pageId) === false) {
+          existing.state = "queued";
+          existing.nextRetryAt = nowMs;
+          this.#resident--;
+          this.#operations.add(existing);
+        }
+        existing.consumers |= demandConsumers(next);
+        if (next.currentViewMissing) this.trackView(existing, consumer);
+        if (next.shadow) this.trackView(existing, consumer, true);
+        existing.demand = {
+          ...existing.demand,
+          priority: Math.max(next.priority, existing.demand.priority),
+          currentViewMissing: existing.demand.currentViewMissing || next.currentViewMissing,
+          shadow: existing.demand.shadow || next.shadow,
+          query: existing.demand.query || next.query,
+          predictive: existing.demand.predictive && next.predictive
+        };
+        this.indexOperation(existing);
+        this.addRenderDependencies(existing, consumer, next);
         continue;
       }
       const operation: Operation = {
+        sequence: this.#nextSequence++,
         demand: records?.[index] ?? batch.materialize(index),
         product,
         state: "queued",
         attempts: 0,
         nextRetryAt: nowMs,
-        age: 0
+        age: 0,
+        lastSeen: nowMs,
+        lastFeedbackFrame: this.#feedbackFrame,
+        consumers: demandConsumers(records?.[index] ?? batch.materialize(index)),
+        views: new Set(),
+        shadows: new Set(),
+        viewFrames: new Map(),
+        shadowFrames: new Map()
       };
       product.operations.set(pageId, operation);
       this.#operations.add(operation);
+      if (operation.demand.currentViewMissing) this.trackView(operation, consumer);
+      if (operation.demand.shadow) this.trackView(operation, consumer, true);
+      this.indexOperation(operation);
+      this.addRenderDependencies(operation, consumer, operation.demand);
     }
     this.pump(nowMs);
+  }
+
+  private addRenderDependencies(operation: Operation, consumer: object, demand: GeometryPageDemandV1): void {
+    if (operation.demand.query && !operation.demand.currentViewMissing && !operation.demand.shadow) return;
+    const product = operation.product;
+    for (const dependency of product.renderDependencies?.(operation.demand.pageId) ?? []) {
+      const existing = product.operations.get(dependency);
+      if (existing) {
+        existing.lastSeen = operation.lastSeen;
+        existing.lastFeedbackFrame = operation.lastFeedbackFrame;
+        for (const view of operation.views)
+          this.trackView(existing, view, false, operation.viewFrames.get(view));
+        for (const shadow of operation.shadows)
+          this.trackView(existing, shadow, true, operation.shadowFrames.get(shadow));
+        if (demand.currentViewMissing) this.trackView(existing, consumer);
+        if (demand.shadow) this.trackView(existing, consumer, true);
+        existing.consumers |= operation.consumers;
+        existing.demand = {
+          ...existing.demand,
+          currentViewMissing: existing.demand.currentViewMissing || operation.demand.currentViewMissing,
+          shadow: existing.demand.shadow || operation.demand.shadow
+        };
+        this.indexOperation(existing);
+        continue;
+      }
+      const ancestor: Operation = {
+        ...operation,
+        sequence: this.#nextSequence++,
+        state: "queued",
+        page: undefined,
+        controller: undefined,
+        views: new Set(),
+        shadows: new Set(),
+        viewFrames: new Map(),
+        shadowFrames: new Map(),
+        stagedAt: undefined,
+        attempts: 0,
+        demand: { ...operation.demand, pageId: dependency, priority: 0xffff },
+        age: operation.age + 1
+      };
+      product.operations.set(dependency, ancestor);
+      this.#operations.add(ancestor);
+      for (const view of operation.views) this.trackView(ancestor, view);
+      for (const shadow of operation.shadows) this.trackView(ancestor, shadow, true);
+      if (demand.currentViewMissing) this.trackView(ancestor, consumer);
+      if (demand.shadow) this.trackView(ancestor, consumer, true);
+      this.indexOperation(ancestor);
+    }
+  }
+
+  /** Withdraw only main-view intent; shadow/shared work survives a camera cut. */
+  withdrawQueryPages(generation: number, pageIds: readonly number[]): void {
+    const product = this.#products.get(generation);
+    if (!product) return;
+    for (const pageId of pageIds) {
+      const operation = product.operations.get(pageId);
+      if (!operation) continue;
+      operation.consumers &= ~4;
+      operation.demand = { ...operation.demand, query: false };
+      this.indexOperation(operation);
+      // Submitted payloads have already transferred to residency. Complete the
+      // transaction, then let ordinary leaf-first eviction reclaim them.
+      if (operation.consumers !== 0 || operation.state === "resident" || operation.state === "submitted")
+        continue;
+      operation.controller?.abort();
+      this.dropVerified(operation);
+      product.operations.delete(pageId);
+      this.deactivate(operation);
+      this.#cancelled++;
+    }
+  }
+
+  beginViewEpoch(frameIndex: number, consumer: object = DEFAULT_VIEW_CONSUMER): void {
+    this.#viewEpochs.set(consumer, Math.max(this.#viewEpochs.get(consumer) ?? 0, frameIndex));
+    const operations = this.#viewOperations.get(consumer);
+    if (!operations) return;
+    for (const operation of [...operations]) {
+      this.untrackView(operation, consumer);
+      if (operation.views.size > 0) continue;
+      if ((operation.consumers & 1) === 0 || operation.state === "submitted") continue;
+      operation.consumers &= ~1;
+      if (operation.consumers !== 0) {
+        operation.demand = { ...operation.demand, currentViewMissing: false };
+        this.indexOperation(operation);
+        continue;
+      }
+      operation.controller?.abort();
+      this.dropVerified(operation);
+      operation.product.operations.delete(operation.demand.pageId);
+      this.deactivate(operation);
+      this.#cancelled++;
+    }
+  }
+
+  releaseView(consumer: object): void {
+    this.beginViewEpoch(Number.MAX_SAFE_INTEGER, consumer);
+    this.#viewEpochs.delete(consumer);
+    this.#viewOperations.delete(consumer);
+    this.#contextWorlds.delete(consumer);
+  }
+
+  /** Only a fully accepted frozen cycle can prove that an older request is no
+   * longer needed. A full ring or a long frame is not evidence of cancellation. */
+  finishDemandSnapshot(consumer: object, frame: number, shadow: boolean): void {
+    const directory = shadow ? this.#shadowOperations : this.#viewOperations;
+    for (const operation of [...(directory.get(consumer) ?? [])]) {
+      const frames = shadow ? operation.shadowFrames : operation.viewFrames;
+      if ((frames.get(consumer) ?? -1) >= frame) continue;
+      this.untrackView(operation, consumer, shadow);
+      if ((shadow ? operation.shadows : operation.views).size > 0) continue;
+      operation.consumers &= ~(shadow ? 2 : 1);
+      operation.demand = {
+        ...operation.demand,
+        ...(shadow ? { shadow: false } : { currentViewMissing: false })
+      };
+      if (operation.consumers !== 0 || operation.state === "submitted") {
+        this.indexOperation(operation);
+        continue;
+      }
+      operation.controller?.abort();
+      this.dropVerified(operation);
+      operation.product.operations.delete(operation.demand.pageId);
+      this.deactivate(operation);
+      this.#cancelled++;
+    }
+  }
+
+  releaseShadow(consumer: object): void {
+    const operations = this.#shadowOperations.get(consumer);
+    if (!operations) {
+      this.#contextWorlds.delete(consumer);
+      return;
+    }
+    for (const operation of [...operations]) {
+      this.untrackView(operation, consumer, true);
+      if (operation.shadows.size > 0) continue;
+      operation.consumers &= ~2;
+      operation.demand = { ...operation.demand, shadow: false };
+      this.indexOperation(operation);
+      if (operation.consumers !== 0 || operation.state === "submitted") continue;
+      operation.controller?.abort();
+      this.dropVerified(operation);
+      operation.product.operations.delete(operation.demand.pageId);
+      this.deactivate(operation);
+      this.#cancelled++;
+    }
+    this.#shadowOperations.delete(consumer);
+    this.#contextWorlds.delete(consumer);
+  }
+
+  registerContextWorld(consumer: object, world: object): void {
+    const previous = this.#contextWorlds.get(consumer);
+    if (previous !== undefined && previous !== world)
+      throw new Error("Geometry demand context changed worlds");
+    if (previous === world) return;
+    this.#contextWorlds.set(consumer, world);
+    for (const directory of [this.#viewOperations, this.#shadowOperations]) {
+      for (const operation of directory.get(consumer) ?? []) this.trackWorld(operation, world);
+    }
+  }
+
+  refinementStateForWorld(world: object) {
+    const state = this.#worldOperations.get(world);
+    return {
+      pending: state?.operations.size ?? 0,
+      staged: state?.staged.size ?? 0,
+      blockedUploads: this.#blockedUploads,
+      error: this.#lastError
+    };
   }
 
   /** Advances retry eligibility without requiring a new GPU demand record. */
   tick(nowMs = 0, pressure?: GeometryPageSchedulerPressureV1): void {
     if (!Number.isFinite(nowMs) || nowMs < 0)
       throw new RangeError("Geometry page scheduler time must be non-negative");
-    for (const operation of this.#operations) {
-      if (operation.state === "queued" || operation.state === "upload-queued") operation.age++;
+    this.#clock = Math.max(this.#clock, nowMs);
+    for (;;) {
+      const operation = this.#expiry.peek();
+      if (
+        !operation ||
+        nowMs - operation.lastSeen <= 2000 ||
+        this.#feedbackFrame - operation.lastFeedbackFrame <= 2
+      )
+        break;
+      this.#expiry.pop();
+      operation.controller?.abort();
+      this.dropVerified(operation);
+      operation.product.operations.delete(operation.demand.pageId);
+      this.deactivate(operation);
+      this.#cancelled++;
     }
     if (pressure !== undefined) this.setPressure(pressure);
     this.pump(nowMs);
   }
 
   pump(nowMs = 0): void {
+    nowMs = Math.max(nowMs, this.#clock);
+    this.#clock = Math.max(this.#clock, nowMs);
+    while (this.#delayed.peek() && this.#delayed.peek()!.nextRetryAt <= nowMs) {
+      const due = this.#delayed.pop()!;
+      this.indexOperation(due);
+    }
     while (this.#inFlight.size < this.#budget.maxConcurrentReads) {
-      let operation: Operation | undefined;
-      for (const candidate of this.#operations) {
-        if (candidate.state !== "queued" || !(candidate.nextRetryAt <= nowMs)) {
-          continue;
-        }
-        // Strict comparison retains the first insertion on equal priority,
-        // exactly as the former stable sort. Re-select after readsServed changes.
+      const product = this.#sources.peek();
+      if (!product) break;
+      const operation = product.queued.peek()!;
+      const batch: Operation[] = [];
+      let bytes = 0;
+      while (product.queued.size > 0 && batch.length < this.#options.maxReadBatchPages) {
+        const candidate = product.queued.peek()!;
         if (
-          operation === undefined ||
-          candidate.product.readsServed < operation.product.readsServed ||
-          (candidate.product.readsServed === operation.product.readsServed &&
-            priority(candidate.demand) + candidate.age > priority(operation.demand) + operation.age)
-        ) {
-          operation = candidate;
-        }
+          batch.length > 0 &&
+          (!product.source.readPages ||
+            candidate.demand.currentViewMissing !== operation.demand.currentViewMissing ||
+            candidate.demand.shadow !== operation.demand.shadow ||
+            candidate.demand.query !== operation.demand.query ||
+            candidate.demand.predictive !== operation.demand.predictive)
+        )
+          break;
+        const nextBytes = this.#readReservationBytes(candidate);
+        if (this.#inFlightBytes + this.#verifiedBytes + bytes + nextBytes > this.#budget.maxInFlightBytes)
+          break;
+        product.queued.pop();
+        batch.push(candidate);
+        bytes += nextBytes;
       }
-      if (!operation) break;
-      const batch = [operation];
-      const pageBytes = this.#readReservationBytes(operation);
-      let bytes = pageBytes;
-      if (operation.product.source.readPages) {
-        const candidates = [...operation.product.operations.values()].filter(
-          (candidate) =>
-            candidate !== operation &&
-            candidate.state === "queued" &&
-            candidate.nextRetryAt <= nowMs &&
-            candidate.demand.currentViewMissing === operation!.demand.currentViewMissing &&
-            candidate.demand.shadow === operation!.demand.shadow &&
-            candidate.demand.predictive === operation!.demand.predictive
-        );
-        candidates.sort((a, b) => priority(b.demand) + b.age - priority(a.demand) - a.age);
-        for (const candidate of candidates) {
-          const candidateBytes = this.#readReservationBytes(candidate);
-          if (
-            batch.length >= this.#options.maxReadBatchPages ||
-            this.#inFlightBytes + this.#verifiedBytes + bytes + candidateBytes > this.#budget.maxInFlightBytes
-          ) {
-            break;
-          }
-          batch.push(candidate);
-          bytes += candidateBytes;
-        }
-      }
-      if (this.#inFlightBytes + this.#verifiedBytes + bytes > this.#budget.maxInFlightBytes) {
-        break;
-      }
+      this.refreshSource(product);
+      if (batch.length === 0) break;
       for (const member of batch) {
+        member.readPurpose = member.demand.query ? "query" : "render";
         member.state = "producing-or-reading";
         member.controller = new AbortController();
+        this.indexOperation(member);
       }
       operation.product.readsServed += batch.length;
+      this.refreshSource(operation.product);
       this.#inFlightBytes += bytes;
       this.#peakBufferedBytes = Math.max(this.#peakBufferedBytes, this.#inFlightBytes + this.#verifiedBytes);
       this.#peakInFlightBytes = Math.max(this.#peakInFlightBytes, this.#inFlightBytes);
@@ -581,47 +864,60 @@ export class GeometryPageSchedulerV1 {
     this.#blockedUploads = 0;
     let remaining = availableBytes ?? this.#budget.maxUploadBytesPerFrame,
       uploaded = 0;
-    // Keep this call's snapshot and stable re-sorts: uploadsServed changes after
-    // each accepted upload, and a sink may ingest more demands synchronously.
-    const ready: Operation[] = [];
-    for (const operation of this.#operations) {
-      if (operation.state === "upload-queued" && operation.page !== undefined) {
-        ready.push(operation);
+    // Pop only live ready records; blocked records return after this bounded
+    // attempt so one allocation failure cannot spin or hide other products.
+    const deferred: Operation[] = [];
+    const attempts = this.#operations.size;
+    try {
+      for (let attempt = 0; attempt < attempts; attempt++) {
+        const product = this.#ready.peek();
+        if (!product) break;
+        const operation = product.ready.pop()!;
+        this.refreshReady(product);
+        deferred.push(operation);
+        const page = operation.page!;
+        const cost = sink.uploadCost?.(page, operation.demand) ?? page.bytes.byteLength;
+        if (!Number.isSafeInteger(cost) || cost < 0 || cost > this.#options.maxUploadBytesPerFrame) {
+          this.#lastError = "Geometry page expanded upload exceeds the hard per-frame budget";
+          throw new RangeError(this.#lastError);
+        }
+        // One indivisible page may exceed the adaptive target, never the hard cap.
+        if (cost > remaining && (uploaded !== 0 || availableBytes !== undefined)) {
+          this.#uploadBudgetExhausted++;
+          continue;
+        }
+        const staged = sink.stagePage(page, operation.demand);
+        if (staged === false) {
+          this.#blockedUploads++;
+          this.#uploadBudgetExhausted++;
+          continue;
+        }
+        if (staged === "resident") {
+          this.dropVerified(operation);
+          operation.state = "resident";
+          this.deactivate(operation);
+          this.#resident++;
+          continue;
+        }
+        // Staged, not resident: the address table only advances through a committed
+        // frame publication, so the payload stays hidden until then.
+        operation.state = "submitted";
+        operation.stagedAt = performance.now();
+        this.indexOperation(operation);
+        this.dropVerified(operation);
+        operation.product.uploadsServed++;
+        this.refreshReady(operation.product);
+        this.#staged++;
+        this.#uploadedBytes += cost;
+        uploaded += cost;
+        remaining -= cost;
       }
-    }
-    while (ready.length > 0) {
-      ready.sort(
-        (a, b) =>
-          a.product.uploadsServed - b.product.uploadsServed ||
-          priority(b.demand) + b.age - priority(a.demand) - a.age
-      );
-      const operation = ready.shift()!;
-      const page = operation.page!;
-      const cost = sink.uploadCost?.(page, operation.demand) ?? page.bytes.byteLength;
-      if (!Number.isSafeInteger(cost) || cost < 0 || cost > this.#options.maxUploadBytesPerFrame) {
-        this.#lastError = "Geometry page expanded upload exceeds the hard per-frame budget";
-        throw new RangeError(this.#lastError);
-      }
-      // One indivisible page may exceed the adaptive target, never the hard cap.
-      if (cost > remaining && (uploaded !== 0 || availableBytes !== undefined)) {
-        this.#uploadBudgetExhausted++;
-        continue;
-      }
-      if (sink.stagePage(page, operation.demand) === false) {
-        this.#blockedUploads++;
-        this.#uploadBudgetExhausted++;
-        continue;
-      }
-      // Staged, not resident: the address table only advances through a committed
-      // frame publication, so the payload stays hidden until then.
-      operation.state = "submitted";
-      operation.stagedAt = performance.now();
-      this.dropVerified(operation);
-      operation.product.uploadsServed++;
-      this.#staged++;
-      this.#uploadedBytes += cost;
-      uploaded += cost;
-      remaining -= cost;
+    } finally {
+      for (const operation of deferred)
+        if (operation.state === "upload-queued" && this.#operations.has(operation)) {
+          operation.product.ready.update(operation);
+          this.refreshReady(operation.product);
+        }
     }
     this.pump(0);
     return uploaded;
@@ -637,9 +933,7 @@ export class GeometryPageSchedulerV1 {
       throw new RangeError("Geometry page publication budget must be a positive integer");
     }
     const ranked: Operation[] = [];
-    for (const operation of this.#operations) {
-      if (operation.state === "submitted") ranked.push(operation);
-    }
+    for (const operation of this.#submitted) ranked.push(operation);
     const expired = (operation: Operation): boolean =>
       selection !== undefined &&
       selection.nowMs - (operation.stagedAt ?? selection.nowMs) >= selection.maxWaitMs;
@@ -717,11 +1011,8 @@ export class GeometryPageSchedulerV1 {
   }
 
   publicationUrgent(nowMs: number, maxWaitMs: number): boolean {
-    for (const operation of this.#operations) {
-      if (
-        operation.state === "submitted" &&
-        (operation.demand.currentViewMissing || nowMs - (operation.stagedAt ?? nowMs) >= maxWaitMs)
-      )
+    for (const operation of this.#submitted) {
+      if (operation.demand.currentViewMissing || nowMs - (operation.stagedAt ?? nowMs) >= maxWaitMs)
         return true;
     }
     return this.#lastPressure.cameraState === "cut";
@@ -740,8 +1031,15 @@ export class GeometryPageSchedulerV1 {
       const operation = product.operations.get(pageId);
       if (operation?.state !== "submitted") continue;
       operation.state = "resident";
+      this.deactivate(operation);
       this.#staged--;
       this.#resident++;
+      if (operation.demand.query && product.queryReady?.(pageId) === false) {
+        operation.state = "queued";
+        this.#resident--;
+        this.#operations.add(operation);
+        this.indexOperation(operation);
+      }
     }
   }
 
@@ -756,7 +1054,7 @@ export class GeometryPageSchedulerV1 {
       operation.state = "absent";
       operation.page = undefined;
       product.operations.delete(pageId);
-      this.#operations.delete(operation);
+      this.deactivate(operation);
       this.#staged--;
       this.#cancelled++;
     }
@@ -767,9 +1065,7 @@ export class GeometryPageSchedulerV1 {
     const product = this.#products.get(productGeneration);
     if (product === undefined) return Object.freeze([]);
     const staged: number[] = [];
-    for (const operation of product.operations.values()) {
-      if (operation.state === "submitted") staged.push(operation.demand.pageId);
-    }
+    for (const operation of product.staged) staged.push(operation.demand.pageId);
     return Object.freeze(staged);
   }
 
@@ -778,6 +1074,7 @@ export class GeometryPageSchedulerV1 {
     const operation = product?.operations.get(pageId);
     if (operation?.state === "resident") {
       operation.state = "retiring";
+      this.#resident--;
       return;
     }
     // The residency discards a staged page instead of publishing it, so the
@@ -786,7 +1083,7 @@ export class GeometryPageSchedulerV1 {
       operation.state = "absent";
       operation.page = undefined;
       product!.operations.delete(pageId);
-      this.#operations.delete(operation);
+      this.deactivate(operation);
       this.#staged--;
     }
   }
@@ -796,7 +1093,7 @@ export class GeometryPageSchedulerV1 {
     if (operation?.state === "retiring") {
       operation.state = "absent";
       product!.operations.delete(pageId);
-      this.#operations.delete(operation);
+      this.deactivate(operation);
     }
   }
   cancelGeneration(productGeneration: number): void {
@@ -811,7 +1108,7 @@ export class GeometryPageSchedulerV1 {
         if (operation.state === "submitted") this.#staged--;
         operation.state = "failed";
         product.operations.delete(pageId);
-        this.#operations.delete(operation);
+        this.deactivate(operation);
         this.#cancelled++;
       }
     }
@@ -873,23 +1170,134 @@ export class GeometryPageSchedulerV1 {
   }
 
   /** Small convergence observation without residency ledgers or latency sorts. */
-  refinementState() {
-    let pending = 0;
-    for (const operation of this.#operations) {
-      if (
-        operation.state === "queued" ||
-        operation.state === "producing-or-reading" ||
-        operation.state === "upload-queued" ||
-        operation.state === "submitted" ||
-        operation.state === "verified"
-      ) {
-        pending++;
-      }
+  refinementState(consumer?: object, shadowWorld?: object) {
+    let pending = this.#operations.size,
+      staged = this.#staged;
+    if (consumer !== undefined) {
+      const main = this.#viewOperations.get(consumer);
+      pending = main?.size ?? 0;
+      staged = 0;
+      if (main) for (const operation of main) if (operation.state === "submitted") staged++;
+      const shadow = shadowWorld === undefined ? undefined : this.#shadowOperations.get(shadowWorld);
+      if (shadow)
+        for (const operation of shadow) {
+          if (main?.has(operation)) continue;
+          pending++;
+          if (operation.state === "submitted") staged++;
+        }
     }
-    return { pending, staged: this.#staged, blockedUploads: this.#blockedUploads, error: this.#lastError };
+    return { pending, staged, blockedUploads: this.#blockedUploads, error: this.#lastError };
+  }
+
+  private refreshSource(product: RegisteredProduct): void {
+    if (product.queued.size === 0) this.#sources.delete(product);
+    else this.#sources.update(product);
+  }
+
+  private refreshReady(product: RegisteredProduct): void {
+    if (product.ready.size === 0) this.#ready.delete(product);
+    else this.#ready.update(product);
+  }
+
+  private deactivate(operation: Operation): void {
+    this.#operations.delete(operation);
+    this.#submitted.delete(operation);
+    operation.product.staged.delete(operation);
+    operation.product.queued.delete(operation);
+    this.refreshSource(operation.product);
+    this.#delayed.delete(operation);
+    operation.product.ready.delete(operation);
+    this.refreshReady(operation.product);
+    this.#expiry.delete(operation);
+    for (const view of operation.views) this.untrackView(operation, view);
+    for (const shadow of operation.shadows) this.untrackView(operation, shadow, true);
+  }
+
+  private trackView(operation: Operation, consumer: object, shadow = false, frame = this.#ingestFrame): void {
+    // Resident records retain only lookup/retirement state. Replayed old misses
+    // may still ask for their missing ancestors, but must not put the resident
+    // page back into per-View pending sets or let a View epoch delete its ledger.
+    if (!this.#operations.has(operation)) return;
+    const frames = shadow ? operation.shadowFrames : operation.viewFrames;
+    frames.set(consumer, Math.max(frames.get(consumer) ?? -1, frame));
+    const consumers = shadow ? operation.shadows : operation.views;
+    const directory = shadow ? this.#shadowOperations : this.#viewOperations;
+    if (consumers.has(consumer)) return;
+    consumers.add(consumer);
+    let operations = directory.get(consumer);
+    if (!operations) directory.set(consumer, (operations = new Set()));
+    operations.add(operation);
+    const world = this.#contextWorlds.get(consumer);
+    if (world) this.trackWorld(operation, world);
+  }
+
+  private trackWorld(operation: Operation, world: object): void {
+    let state = this.#worldOperations.get(world);
+    if (!state) this.#worldOperations.set(world, (state = { operations: new Map(), staged: new Set() }));
+    state.operations.set(operation, (state.operations.get(operation) ?? 0) + 1);
+    if (operation.state === "submitted") state.staged.add(operation);
+  }
+
+  private untrackView(operation: Operation, consumer: object, shadow = false): void {
+    const consumers = shadow ? operation.shadows : operation.views;
+    if (!consumers.delete(consumer)) return;
+    (shadow ? operation.shadowFrames : operation.viewFrames).delete(consumer);
+    (shadow ? this.#shadowOperations : this.#viewOperations).get(consumer)?.delete(operation);
+    const world = this.#contextWorlds.get(consumer);
+    const state = world && this.#worldOperations.get(world);
+    if (!state) return;
+    const count = state.operations.get(operation)! - 1;
+    if (count > 0) state.operations.set(operation, count);
+    else {
+      state.operations.delete(operation);
+      state.staged.delete(operation);
+    }
+    if (state.operations.size === 0) this.#worldOperations.delete(world!);
+  }
+
+  private indexOperation(operation: Operation): void {
+    const product = operation.product;
+    product.queued.delete(operation);
+    this.#delayed.delete(operation);
+    product.ready.delete(operation);
+    this.#submitted.delete(operation);
+    product.staged.delete(operation);
+    for (const consumer of operation.views) this.updateWorldStage(operation, consumer);
+    for (const consumer of operation.shadows) this.updateWorldStage(operation, consumer);
+    if (this.#operations.has(operation)) {
+      if (operation.state === "queued") {
+        if (operation.nextRetryAt <= this.#clock) product.queued.update(operation);
+        else this.#delayed.update(operation);
+      } else if (operation.state === "upload-queued") product.ready.update(operation);
+      else if (operation.state === "submitted") {
+        this.#submitted.add(operation);
+        product.staged.add(operation);
+      }
+      if (
+        !operation.demand.currentViewMissing &&
+        !operation.demand.shadow &&
+        !operation.demand.query &&
+        operation.state !== "submitted"
+      ) {
+        this.#expiry.update(operation);
+      } else this.#expiry.delete(operation);
+    } else this.#expiry.delete(operation);
+    this.refreshSource(product);
+    this.refreshReady(product);
+  }
+
+  private updateWorldStage(operation: Operation, consumer: object): void {
+    const world = this.#contextWorlds.get(consumer);
+    const state = world && this.#worldOperations.get(world);
+    if (!state) return;
+    if (operation.state === "submitted") state.staged.add(operation);
+    else state.staged.delete(operation);
   }
 
   #readReservationBytes(operation: Operation): number {
+    // A custom source may return a complete G/Q artifact for a render request.
+    // Worker IO/ready admission charges the smaller actual render domain, while
+    // the provider-neutral envelope must still cover that legal larger result.
     return operation.product.readBytes[operation.demand.pageId]!;
   }
 
@@ -918,7 +1326,7 @@ export class GeometryPageSchedulerV1 {
 
   private dropVerified(operation: Operation): void {
     if (operation.page !== undefined) {
-      this.#verifiedBytes -= operation.page.bytes.byteLength + operation.page.queryBytes.byteLength;
+      this.#verifiedBytes -= operation.page.bytes.byteLength + (operation.page.queryBytes?.byteLength ?? 0);
       releasePreparedPage(operation.page);
       operation.page = undefined;
     }
@@ -944,13 +1352,23 @@ export class GeometryPageSchedulerV1 {
     }
     try {
       const source = first.product.source;
+      const urgency =
+        first.demand.currentViewMissing || first.demand.query ? 0 : first.demand.predictive ? 2 : 1;
       pages = source.readPages
         ? await source.readPages(
             batch.map((operation) => operation.demand.pageId),
             controller.signal,
-            first.demand.currentViewMissing ? 0 : first.demand.predictive ? 2 : 1
+            urgency,
+            first.demand.query ? "query" : "render"
           )
-        : [await source.readPage(first.demand.pageId, controller.signal)];
+        : [
+            await source.readPage(
+              first.demand.pageId,
+              controller.signal,
+              urgency,
+              first.demand.query ? "query" : "render"
+            )
+          ];
       if (pages.length !== batch.length) {
         throw new Error("Geometry batch returned a mismatched page domain");
       }
@@ -964,7 +1382,7 @@ export class GeometryPageSchedulerV1 {
     for (let index = 0; index < batch.length; index++) {
       await this.produce(batch[index]!, nowMs, pages[index], failure);
       const ready = batch[index]!.page;
-      if (ready) transferReadyCredit(ready.bytes.byteLength + ready.queryBytes.byteLength);
+      if (ready) transferReadyCredit(ready.bytes.byteLength + (ready.queryBytes?.byteLength ?? 0));
     }
     for (const page of pages) {
       if (!batch.some((operation) => operation.page === page)) {
@@ -991,6 +1409,9 @@ export class GeometryPageSchedulerV1 {
         throw new Error("Geometry batch is missing a page");
       }
       const page = snapshotUnverifiedGeometryPageV1(suppliedPage);
+      if (operation.readPurpose === "query" && page.queryBytes === undefined) {
+        throw new Error("Query page read omitted its exact identity payload");
+      }
       const descriptor = operation.product.source.descriptor;
       const expected = decodeGeometryProductPageRecordV1(descriptor, operation.demand.pageId);
       if (
@@ -1001,7 +1422,8 @@ export class GeometryPageSchedulerV1 {
         !sameBytes(page.decodedHash128, expected.decodedHash128)
       )
         throw new Error("page key/size/identity mismatch");
-      await verifyGeometryQueryPage(descriptor, page.pageId, page.queryBytes);
+      if (page.queryBytes !== undefined)
+        await verifyGeometryQueryPage(descriptor, page.pageId, page.queryBytes);
       if (!isPageIntegrityPreverifiedV1(page)) {
         if (page.decodedPageHash128?.byteLength !== 16) {
           throw new Error("page integrity digest is missing");
@@ -1016,12 +1438,22 @@ export class GeometryPageSchedulerV1 {
       ) {
         this.#lateResults++;
         operation.state = "failed";
+        this.deactivate(operation);
+        return;
+      }
+      await operation.product.preparePage?.(page);
+      if (operation.controller?.signal.aborted || this.#products.get(operation.product.generation) !== operation.product) {
+        releasePreparedPage(page);
+        this.#lateResults++;
+        operation.state = "failed";
+        this.deactivate(operation);
         return;
       }
       operation.page = page;
-      this.#verifiedBytes += operation.page.bytes.byteLength + operation.page.queryBytes.byteLength;
+      this.#verifiedBytes += operation.page.bytes.byteLength + (operation.page.queryBytes?.byteLength ?? 0);
       operation.state = "verified";
       operation.state = "upload-queued";
+      this.indexOperation(operation);
     } catch (error) {
       const message = error instanceof Error ? error.message : String(error);
       if (
@@ -1040,11 +1472,14 @@ export class GeometryPageSchedulerV1 {
       if (!deterministic && operation.attempts <= this.#options.maxRetries) {
         this.#lastRetryError = message;
         operation.state = "queued";
-        operation.nextRetryAt = nowMs + this.#options.retryBaseDelayMs * 2 ** (operation.attempts - 1);
+        operation.nextRetryAt =
+          Math.max(nowMs, this.#clock) + this.#options.retryBaseDelayMs * 2 ** (operation.attempts - 1);
+        this.indexOperation(operation);
         this.#retries++;
       } else {
         this.#lastError = message;
         operation.state = "failed";
+        this.deactivate(operation);
         this.#failed++;
       }
     }
@@ -1056,7 +1491,7 @@ function priority(demand: GeometryPageDemandV1): number {
     demand.priority +
     (demand.currentViewMissing ? 0x1000000 : 0) +
     (demand.shadow ? 0x800000 : 0) +
-    (demand.predictive ? 0x400000 : 0)
+    (demand.query ? 0x800000 : demand.predictive ? -0x400000 : 0)
   );
 }
 
@@ -1107,4 +1542,22 @@ function percentile(samples: readonly number[], quantile: number): number {
   if (samples.length === 0) return 0;
   const sorted = [...samples].sort((a, b) => a - b);
   return sorted[Math.min(sorted.length - 1, Math.floor(sorted.length * quantile))]!;
+}
+
+function demandConsumers(demand: GeometryPageDemandV1): number {
+  return (
+    (demand.currentViewMissing ? 1 : 0) |
+    (demand.shadow ? 2 : 0) |
+    (demand.query ? 4 : 0) |
+    (demand.predictive && !demand.query ? 8 : 0)
+  );
+}
+
+function compareOperation(left: Operation, right: Operation): number {
+  return (
+    priority(right.demand) - priority(left.demand) ||
+    left.sequence - right.sequence ||
+    left.product.generation - right.product.generation ||
+    left.demand.pageId - right.demand.pageId
+  );
 }

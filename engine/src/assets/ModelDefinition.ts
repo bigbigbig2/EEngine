@@ -40,6 +40,9 @@ export interface ModelPrimitiveInput {
   readonly flags?: number;
   /** Offline source primitive ordinal; query triangle IDs remain domain-local. */
   readonly sourcePrimitive?: number;
+  /** Conservative geometry-local sphere for model demand before page metadata.
+   * Missing bounds remain explicitly unbounded, never silently culled. */
+  readonly boundsSphere?: readonly [number, number, number, number];
 }
 
 export interface ModelPrimitiveDefinition extends Omit<ModelPrimitiveInput, "localMatrix"> {
@@ -146,8 +149,25 @@ export class ModelDefinition {
         ) {
           throw new RangeError("Model source primitive identity is invalid");
         }
+        if (
+          primitive.boundsSphere &&
+          (primitive.boundsSphere.length !== 4 ||
+            !primitive.boundsSphere.every(Number.isFinite) ||
+            primitive.boundsSphere[3] < 0)
+        )
+          throw new RangeError("Model primitive demand sphere is invalid");
         return Object.freeze({
           ...primitive,
+          ...(primitive.boundsSphere
+            ? {
+                boundsSphere: Object.freeze([...primitive.boundsSphere]) as readonly [
+                  number,
+                  number,
+                  number,
+                  number
+                ]
+              }
+            : {}),
           localMatrix: new ReadonlyNumericView(
             Float32Array.from(new Transform3D().setMatrix(primitive.localMatrix ?? mat4Identity()).matrix)
           )

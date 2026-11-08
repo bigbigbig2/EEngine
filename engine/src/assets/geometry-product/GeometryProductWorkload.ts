@@ -1,3 +1,4 @@
+import { geometryControlIndex } from "./GeometryControlIndex.js";
 import {
   hierarchyNodeChildCountV4,
   hierarchyNodeChildStartV4,
@@ -6,25 +7,17 @@ import {
   hierarchyNodeMeshletCountV4,
   OEGPACK_V4_ASSET_STRIDE,
   OEGPACK_V4_GROUP_DIRECTORY_STRIDE,
-  OEGPACK_V4_HIERARCHY_STRIDE,
+  OEGPACK_V4_HIERARCHY_STRIDE
 } from "../GeometryAbiV4.js";
 import { assertGeometryProductDescriptorV1, type GeometryProductDescriptorV1 } from "./GeometryProductV1.js";
-import { GPU_VISIBILITY_KEY_MAX_MESHLET_WORK_CAPACITY } from "../../gpu/GpuVisibilityKeyAbi.js";
-import {
-  GPU_TRAVERSAL_WORK_SCHEMA,
-  GPU_VISIBLE_CLUSTER_RECORD_SCHEMA,
-  GPU_WORK_QUEUE_HEADER_SCHEMA,
-} from "../../gpu/GpuWorkGenerationAbi.js";
-import {
-  GPU_MESHLET_RASTER_WORK_RECORD_STRIDE,
-  GPU_MESHLET_WORK_QUEUE_HEADER_STRIDE,
-} from "../../gpu/GpuMeshletRasterWorkAbi.js";
+import { GPU_FRAME_INSTANCE_STRIDE } from "../../gpu/GpuFrameInstanceAbi.js";
 
 export interface GeometryProductAssetWorkload {
   readonly maxDepth: number;
   readonly maxFrontier: number;
   readonly visibleGroups: number;
   readonly meshlets: number;
+  readonly rootMeshlets: number;
 }
 
 export interface GeometryProductWorkload {
@@ -40,26 +33,16 @@ export interface GeometryProductSceneWorkload {
   readonly hierarchyRasterWorkCapacity: number;
 }
 
-/** Physical frame-local work ceiling. It is independent of scene instance
- * multiplicity; overflow invalidates the whole GPU cut, never a partial draw. */
-export const DEFAULT_PRODUCT_MESHLET_WORK_CAPACITY = 4 * 1024 * 1024;
-
-export function geometryProductMeshletWorkCapacity(
-  logicalBound: number,
-  requestedCapacity = DEFAULT_PRODUCT_MESHLET_WORK_CAPACITY,
-): number {
-  requestedCapacity = requestedCapacity === 0 ? DEFAULT_PRODUCT_MESHLET_WORK_CAPACITY : requestedCapacity;
-  if (!Number.isSafeInteger(logicalBound) || logicalBound <= 0 || logicalBound > 0xffffffff ||
-      !Number.isSafeInteger(requestedCapacity) || requestedCapacity <= 0 ||
-      requestedCapacity > GPU_VISIBILITY_KEY_MAX_MESHLET_WORK_CAPACITY) {
-    throw new RangeError("Product physical MeshletWork capacity is outside its namespace");
-  }
-  return Math.min(logicalBound, requestedCapacity);
-}
-
 // Product descriptors are immutable publications. This analysis is performed
 // once per descriptor, not per frame or per streamed page.
 const workloads = new WeakMap<GeometryProductDescriptorV1, GeometryProductWorkload>();
+
+export function importGeometryProductWorkload(
+  descriptor: GeometryProductDescriptorV1,
+  workload: GeometryProductWorkload
+): void {
+  workloads.set(descriptor, workload);
+}
 
 /** Bound all legal SSE/residency cuts, not just the current camera's cut.
  * Spatial leaves describe every refinement group; they are not renderable
@@ -74,17 +57,28 @@ export function geometryProductWorkload(descriptor: GeometryProductDescriptorV1)
   const assetView = new DataView(
     descriptor.assetRecords.buffer,
     descriptor.assetRecords.byteOffset,
-    descriptor.assetRecords.byteLength,
+    descriptor.assetRecords.byteLength
   );
   const nodeView = new DataView(
     descriptor.hierarchyNodes.buffer,
     descriptor.hierarchyNodes.byteOffset,
-    descriptor.hierarchyNodes.byteLength,
+    descriptor.hierarchyNodes.byteLength
   );
   const groupMeshletCounts = new Uint16Array(
-    descriptor.groupDirectory.byteLength / OEGPACK_V4_GROUP_DIRECTORY_STRIDE,
+    descriptor.groupDirectory.byteLength / OEGPACK_V4_GROUP_DIRECTORY_STRIDE
   );
   const assets: GeometryProductAssetWorkload[] = [];
+  const query = geometryControlIndex(descriptor);
+  const visitedNodes = new Uint32Array(descriptor.hierarchyNodes.byteLength / OEGPACK_V4_HIERARCHY_STRIDE);
+  const terminalMeshlets = new Uint32Array(descriptor.assetRecords.byteLength / OEGPACK_V4_ASSET_STRIDE);
+  for (const root of query.roots) {
+    const at = query.groups + root * 80;
+    const asset = query.view.getUint32(at + 4, true);
+    terminalMeshlets[asset] = checkedGeometryWorkCount(
+      terminalMeshlets[asset]! + query.view.getUint32(at + 12, true),
+      "Product root meshlets"
+    );
+  }
   for (let asset = 0; asset < descriptor.assetRecords.byteLength / OEGPACK_V4_ASSET_STRIDE; asset++) {
     const rootBegin = assetView.getUint32(asset * OEGPACK_V4_ASSET_STRIDE + 72, true);
     const rootCount = assetView.getUint32(asset * OEGPACK_V4_ASSET_STRIDE + 76, true);
@@ -101,6 +95,9 @@ export function geometryProductWorkload(descriptor: GeometryProductDescriptorV1)
     while (nodes.length > 0) {
       const node = nodes.pop()!;
       const depth = depths.pop()!;
+      if (visitedNodes[node] === asset + 1)
+        throw new RangeError("Product spatial hierarchy repeats a node or contains a cycle");
+      visitedNodes[node] = asset + 1;
       widths[depth] = (widths[depth] ?? 0) + 1;
       maxDepth = Math.max(maxDepth, depth);
       const packed = nodeView.getUint32(node * OEGPACK_V4_HIERARCHY_STRIDE + 44, true);
@@ -129,7 +126,8 @@ export function geometryProductWorkload(descriptor: GeometryProductDescriptorV1)
     for (const width of widths) {
       maxFrontier = Math.max(maxFrontier, width);
     }
-    assets.push(Object.freeze({ maxDepth, maxFrontier, visibleGroups: groups.size, meshlets }));
+    const rootMeshlets = terminalMeshlets[asset]!;
+    assets.push(Object.freeze({ maxDepth, maxFrontier, visibleGroups: groups.size, meshlets, rootMeshlets }));
   }
   const result = Object.freeze({ assets: Object.freeze(assets), groupMeshletCounts });
   workloads.set(descriptor, result);
@@ -141,7 +139,7 @@ export function geometryProductWorkload(descriptor: GeometryProductDescriptorV1)
  * assets reach their widest levels at different depths. */
 export function geometryProductSceneWorkload(
   descriptor: GeometryProductDescriptorV1,
-  instances: readonly { readonly assetIndex: number }[],
+  instances: readonly { readonly assetIndex: number }[]
 ): GeometryProductSceneWorkload {
   const product = geometryProductWorkload(descriptor);
   let hierarchyMaxDepth = 0;
@@ -162,7 +160,7 @@ export function geometryProductSceneWorkload(
     hierarchyMaxDepth,
     hierarchyTraversalCapacity: Math.max(1, traversal),
     hierarchyVisibleClusterCapacity: Math.max(1, visible),
-    hierarchyRasterWorkCapacity: Math.max(1, raster),
+    hierarchyRasterWorkCapacity: Math.max(1, raster)
   });
 }
 
@@ -173,47 +171,14 @@ export function checkedGeometryWorkCount(value: number, label: string): number {
   return value;
 }
 
-/** Current production expansion is one workgroup per visible group. Reject
- * unsupported grids before Scene allocation; G2.3 will extend this physical
- * execution limit, not silently clamp the logical scene. */
-export function validateGeometryProductSceneWorkLimits(
-  work: GeometryProductSceneWorkload,
-  instanceCount: number,
-  limits: Pick<
-    GPUSupportedLimits,
-    "maxBufferSize" | "maxStorageBufferBindingSize" | "maxComputeWorkgroupsPerDimension"
-  >,
-): void {
-  const maximum = Math.min(limits.maxBufferSize, limits.maxStorageBufferBindingSize);
-  for (const [name, capacity, stride, header] of [
-    [
-      "traversal",
-      work.hierarchyTraversalCapacity,
-      GPU_TRAVERSAL_WORK_SCHEMA.stride,
-      GPU_WORK_QUEUE_HEADER_SCHEMA.stride,
-    ],
-    [
-      "VisibleCluster",
-      work.hierarchyVisibleClusterCapacity,
-      GPU_VISIBLE_CLUSTER_RECORD_SCHEMA.stride,
-      GPU_WORK_QUEUE_HEADER_SCHEMA.stride,
-    ],
-    [
-      "MeshletWork",
-      geometryProductMeshletWorkCapacity(work.hierarchyRasterWorkCapacity),
-      GPU_MESHLET_RASTER_WORK_RECORD_STRIDE,
-      GPU_MESHLET_WORK_QUEUE_HEADER_STRIDE,
-    ],
-  ] as const) {
-    if (header + capacity * stride > maximum) {
-      throw new RangeError(`Product ${name} capacity exceeds negotiated storage-buffer limits`);
-    }
-  }
-  const dimension = limits.maxComputeWorkgroupsPerDimension;
-  if (
-    work.hierarchyVisibleClusterCapacity > dimension * dimension ||
-    Math.ceil(Math.max(instanceCount, work.hierarchyTraversalCapacity) / 64) > dimension * dimension
-  ) {
-    throw new RangeError("Product geometry work exceeds the current negotiated dispatch grid");
+/** World admission checks persistent input only. Complete cuts are certified
+ * and processed in bounded spatial batches by the View execution owner. */
+export function validateGeometryProductSceneWorkLimits(_work: GeometryProductSceneWorkload,
+  instanceCount: number, limits: Pick<GPUSupportedLimits,
+    "maxBufferSize" | "maxStorageBufferBindingSize" | "maxComputeWorkgroupsPerDimension">): void {
+  const bytes = Math.max(1, instanceCount) * GPU_FRAME_INSTANCE_STRIDE;
+  if (bytes > Math.min(limits.maxBufferSize, limits.maxStorageBufferBindingSize) ||
+      Math.ceil(instanceCount / 64) > limits.maxComputeWorkgroupsPerDimension ** 2) {
+    throw new RangeError("Geometry instance snapshot exceeds negotiated device limits");
   }
 }

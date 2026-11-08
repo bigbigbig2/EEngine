@@ -3,7 +3,7 @@ import type { GPUCommandContext } from "../../../framegraph/GPUCommandContext.js
 import type { NativeSurfaceGeometry } from "../../surface/NativeSurface.js";
 import { surfelFindMissingWgsl } from "../../../shaders/surfel_find_missing.js";
 import { surfelResolveWgsl } from "../../../shaders/surfel_resolve.js";
-import { GPU_MESHLET_WORK_QUEUE_HEADER_OFFSETS } from "../../../gpu/GpuMeshletRasterWorkAbi.js";
+import { VIEW_GEOMETRY_CONTROL_OFFSETS } from "../../../gpu/ViewGeometryAbi.js";
 import type { SurfelGiPool } from "./SurfelGiPool.js";
 import type { SurfelGiGrid } from "./SurfelGiGrid.js";
 
@@ -56,8 +56,7 @@ export class SurfelGiScreen {
     pool: SurfelGiPool,
     grid: SurfelGiGrid,
     width: number,
-    height: number,
-    product: boolean
+    height: number
   ): Promise<SurfelGiScreen> {
     const device = pool.device;
     const tiles = Math.ceil(width / 8) * Math.ceil(height / 8);
@@ -75,7 +74,7 @@ export class SurfelGiScreen {
     });
     const geometryEntries: GPUBindGroupLayoutEntry[] = [
       { binding: 0, visibility: GPUShaderStage.COMPUTE, buffer: { type: "uniform" } },
-      ...[1, 2, 3, 4, 6, ...(product ? [7, 8, 9, 10, 11] : [])].map((binding) => storage(binding)),
+      ...[1, 2, 4, 6, 8, 9, 10, 11].map((binding) => storage(binding)),
       { binding: 5, visibility: GPUShaderStage.COMPUTE, texture: { sampleType: "uint" } }
     ];
     const geometryLayout = device.createBindGroupLayout({ entries: geometryEntries });
@@ -96,11 +95,11 @@ export class SurfelGiScreen {
     });
     const findModule = device.createShaderModule({
       label: "SurfelGI/find missing",
-      code: surfelFindMissingWgsl(pool.layout, grid.cascades, product)
+      code: surfelFindMissingWgsl(pool.layout, grid.cascades)
     });
     const resolveModule = device.createShaderModule({
       label: "SurfelGI/full-resolution resolve",
-      code: surfelResolveWgsl(pool.layout, grid.cascades, product)
+      code: surfelResolveWgsl(pool.layout, grid.cascades)
     });
     const [findPipeline, resolvePipeline] = await Promise.all([
       device.createComputePipelineAsync({
@@ -169,14 +168,12 @@ export class SurfelGiScreen {
   private geometryGroup(input: SurfelGiScreenFrame): GPUBindGroup {
     const g = input.geometry;
     const identity = [
-      g.meshletWork,
-      g.arena,
-      g.vertexPayload,
+      g.completion,
+      g.residentClusters,
       g.instances,
       input.visibility,
       input.lifecycle,
-      g.productHeap,
-      ...(g.productBanks ?? [])
+      ...g.banks
     ];
     const existing = this.groups.find(
       (value) =>
@@ -184,22 +181,13 @@ export class SurfelGiScreen {
     );
     if (existing !== undefined) return existing.geometry;
     const entries: GPUBindGroupEntry[] = [
-      this.frame,
-      g.meshletWork,
-      g.arena,
-      g.vertexPayload,
-      g.instances
-    ].map((buffer, binding) => ({ binding, resource: { buffer } }));
+      [0, this.frame], [1, g.completion], [2, g.residentClusters], [4, g.instances]
+    ].map(([binding, buffer]) => ({ binding: binding as number, resource: { buffer: buffer as GPUBuffer } }));
     entries.push(
       { binding: 5, resource: input.visibility },
       { binding: 6, resource: { buffer: input.lifecycle } }
     );
-    if (g.productHeap !== undefined && g.productBanks !== undefined) {
-      entries.push(
-        { binding: 7, resource: { buffer: g.productHeap } },
-        ...g.productBanks.map((buffer, i) => ({ binding: 8 + i, resource: { buffer } }))
-      );
-    }
+    entries.push(...g.banks.map((buffer, i) => ({ binding: 8 + i, resource: { buffer } })));
     const geometry = this.pool.device.createBindGroup({ layout: this.geometryLayout, entries });
     if (this.groups.length >= 4) this.groups.shift();
     this.groups.push({ identity, geometry });
@@ -210,8 +198,6 @@ export class SurfelGiScreen {
     const data = new ArrayBuffer(224),
       f = new Float32Array(data),
       u = new Uint32Array(data);
-    u.set(input.geometry.source, 0);
-    u.set(input.geometry.sourcePayload, 4);
     u.set([this.width, this.height, 0, 0], 8);
     u[5] = input.debug ?? 0;
     u[6] = Number(input.diagnostics ?? false);
@@ -223,8 +209,8 @@ export class SurfelGiScreen {
     u.set([input.previousParity, input.parity, input.frame, input.instanceCapacity], 52);
     command.uploadRegions([{ destination: this.frame, destinationOffset: 0, bytes: new Uint8Array(data) }]);
     command.copyBufferToBuffer(
-      input.geometry.meshletWork,
-      GPU_MESHLET_WORK_QUEUE_HEADER_OFFSETS.generation,
+      input.geometry.completion,
+      VIEW_GEOMETRY_CONTROL_OFFSETS.generation,
       this.frame,
       44,
       4

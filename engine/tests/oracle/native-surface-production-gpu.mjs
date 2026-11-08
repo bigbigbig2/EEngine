@@ -9,8 +9,8 @@ import { nativeScopeSummary } from "../../.test-dist/devtools/FrameQueries.js";
 
 import { GeometryProductBytePool } from "../../.test-dist/gpu/GeometryProductBytePool.js";
 import { selectGeometryProductResidencyProfileV1 } from "../../.test-dist/gpu/GeometryProductResidencyProfile.js";
-import { FRAME_GEOMETRY_ARENA_VERSION } from "../../.test-dist/gpu/GpuFrameGeometryArenaAbi.js";
-import { FRAME_GEOMETRY_MESHLET_STRIDE } from "../../.test-dist/gpu/GpuWinnerInterpolationAbi.js";
+import { VIEW_GEOMETRY_CONTROL_BYTES, VIEW_GEOMETRY_CONTROL_OFFSETS } from "../../.test-dist/gpu/ViewGeometryAbi.js";
+import { GPU_FRAME_INSTANCE_STRIDE } from "../../.test-dist/gpu/GpuFrameInstanceAbi.js";
 
 import { geometryProductGpuBudgetEvidence } from "../../.test-dist/gpu/GeometryProductGpuBudget.js";
 
@@ -20,22 +20,19 @@ import { VSM_DEFAULT_SETTINGS, effectiveVsmFilterMode } from "../../.test-dist/r
 import { GPUCommandContext } from "../../.test-dist/framegraph/GPUCommandContext.js";
 import { Scene } from "../../.test-dist/scene/Scene.js";
 import { Mesh } from "../../.test-dist/scene/Mesh.js";
-import { BoxGeometry, buildBoxSourceGeometry } from "../../.test-dist/geometry/BoxGeometry.js";
-import { cookGeometryAssetPackage } from "../../.test-dist/geometry/GeometryCooker.js";
-import { createGeometryCookRecipe } from "../../.test-dist/assets/GeometryCookRecipe.js";
+import { BoxGeometry } from "../../.test-dist/geometry/BoxGeometry.js";
 import { StandardMaterial } from "../../.test-dist/material/StandardMaterial.js";
 import { AppearanceGraphBuilder } from "../../.test-dist/material/AppearanceGraph.js";
 import { PointLight } from "../../.test-dist/light/PointLight.js";
 import { DirectionalLight } from "../../.test-dist/light/DirectionalLight.js";
 import { Texture, TextureImage } from "../../.test-dist/texture/Texture.js";
 import { TransparencyMode, DrawSide } from "../../.test-dist/material/enums.js";
-import { fixtureTexture, evaluationImageKernels } from "./texture-fixture.mjs";
+import { authoredTexture, evaluationImageKernels } from "./texture-fixture.mjs";
 import { PerspectiveCamera } from "../../.test-dist/camera/PerspectiveCamera.js";
 import { RenderDebugView } from "../../.test-dist/debug/RenderDebugView.js";
 import { decodeFloat16 } from "../../.test-dist/core/Float16.js";
-import { GPU_VISIBILITY_KEY_MESHLET_WORK_SLOT_MASK } from "../../.test-dist/gpu/GpuVisibilityKeyAbi.js";
+import { decodeVisibilityKey } from "../../.test-dist/gpu/GpuVisibilityKeyAbi.js";
 import { GPU_INSTANCE_FLAGS, GPU_INSTANCE_RECORD_OFFSETS } from "../../.test-dist/gpu/GpuInstanceAbi.js";
-import { packedSceneFixture } from "../helpers/packed-scene-fixture.mjs";
 
 import { validateGeometryQueryIndex } from "../../.test-dist/assets/geometry-product/GeometryQueryProduct.js";
 import { GeometryQueryCoverage } from "../../.test-dist/gpu/GeometryQueryCoverage.js";
@@ -151,16 +148,15 @@ export async function runFinalPixelFeatureDemandGpuOracle() {
       point.distance = 15;
       point.position.set(0, 1, 3);
       scene.add(point);
-      const cooked = await cookGeometryAssetPackage(buildBoxSourceGeometry(), createGeometryCookRecipe());
-      const adapted = packedSceneFixture(scene, [{ geometry, asset: cooked.asset }]);
-      adapted.source.flags.fill(GPU_INSTANCE_FLAGS.CastsShadow | GPU_INSTANCE_FLAGS.ReceivesShadow);
       await renderer.prepare(scene);
       const camera = new PerspectiveCamera();
       camera.aspect = 192 / 128;
       camera.position.set(0, 0, 4);
       camera.lookAt({ x: 0, y: 0, z: 0 });
       camera.update();
-      const prepare = renderer._defaultViewState.surface.prepareFrameNow.bind(renderer._defaultViewState.surface);
+      const prepare = renderer._defaultViewState.surface.prepareFrameNow.bind(
+        renderer._defaultViewState.surface
+      );
       renderer._defaultViewState.surface.prepareFrameNow = (input, ...rest) => {
         frame = input;
         return prepare(input, ...rest);
@@ -279,27 +275,6 @@ export async function runFinalPixelFeatureDemandGpuOracle() {
   };
 }
 
-export async function authoredTexture(semantic, texel, extent = 16) {
-  const mips = Array.from({ length: Math.log2(extent) + 1 }, (_, level) => {
-    const size = extent >> level;
-    const payload = new Uint8Array(size * size * 4);
-    for (let y = 0; y < size; y++) {
-      for (let x = 0; x < size; x++) {
-        payload.set(texel(x, y, size), (y * size + x) * 4);
-      }
-    }
-    return {
-      level,
-      logicalWidth: size,
-      logicalHeight: size,
-      physicalWidth: size,
-      physicalHeight: size,
-      payload
-    };
-  });
-  return fixtureTexture(semantic, mips, semantic === "base-color-srgb");
-}
-
 /** Real Renderer entry, with readback instrumentation after actual native shading.
  * No replacement output, correctness shortcut or isolated renderer is installed.
  * The renderer negotiates its own device because its complete capability profile
@@ -311,6 +286,8 @@ export async function runNativeSurfaceProductionGpuOracle(
   authoredEnvironment = false,
   filterPerformance = false
 ) {
+  const phase = (name) => console.info(`native-surface-production: ${name}`);
+  phase("initialize");
   const { installDungeonGpuAudit } = await import("../../../validation/tools/dungeon-gpu-audit.mjs");
   installDungeonGpuAudit();
   let renderer = new Renderer({
@@ -337,10 +314,6 @@ export async function runNativeSurfaceProductionGpuOracle(
     scene.lights.environment = Texture.from(image);
   }
   const geometry = new BoxGeometry(1.4, 1.4, 1.4);
-  const cooked = await cookGeometryAssetPackage(
-    buildBoxSourceGeometry(1.4, 1.4, 1.4),
-    createGeometryCookRecipe()
-  );
   const graph = new AppearanceGraphBuilder();
   graph.output("baseColor", graph.input("tint", 3, "dynamic", { low: 0, high: 1 }));
   graph.output("alpha", graph.constant(1));
@@ -413,7 +386,6 @@ export async function runNativeSurfaceProductionGpuOracle(
   let capture = null;
   let fail = false;
   let actualFrame = null;
-  let forcePreparationMiss = false;
   let hdrSnapshot = null;
   let growthRuntime = null;
   let growthSource = null;
@@ -421,8 +393,8 @@ export async function runNativeSurfaceProductionGpuOracle(
   let queryStreaming = null;
   let queryPublication = null;
   let geometryGrowth = null;
-  const occlusionCases = [];
-  let arenaOwnerPeakBytes = 0;
+  let execution = null;
+  let viewGeometryPeakBytes = 0;
   const WorkerClass = globalThis.Worker;
   let coldImageImportCount = 0;
   globalThis.Worker = class extends WorkerClass {
@@ -445,7 +417,7 @@ export async function runNativeSurfaceProductionGpuOracle(
       encode(encoder);
       const frame = actualFrame;
       const pitch = Math.ceil((frame.width * 8) / 256) * 256;
-      const keyPitch = Math.ceil((frame.width * 4) / 256) * 256;
+      const keyPitch = Math.ceil((frame.width * 8) / 256) * 256;
       const make = (size) => {
         const buffer = device.createBuffer({
           size,
@@ -456,7 +428,7 @@ export async function runNativeSurfaceProductionGpuOracle(
       };
       const hdr = make(pitch * frame.height),
         winner = make(keyPitch * frame.height),
-        work = make(frame.geometry.meshletWork.size);
+        completion = make(VIEW_GEOMETRY_CONTROL_BYTES);
       encoder.copyTextureToBuffer({ texture: frame.output }, { buffer: hdr, bytesPerRow: pitch }, [
         frame.width,
         frame.height
@@ -465,17 +437,14 @@ export async function runNativeSurfaceProductionGpuOracle(
         frame.width,
         frame.height
       ]);
-      encoder.copyBufferToBuffer(frame.geometry.meshletWork, 0, work, 0, work.size);
+      encoder.copyBufferToBuffer(frame.geometry.completion, 0, completion, 0, completion.size);
       const instances = make(frame.geometry.instances.size);
-      const arena = make(frame.geometry.arena.size);
       encoder.copyBufferToBuffer(frame.geometry.instances, 0, instances, 0, instances.size);
-      encoder.copyBufferToBuffer(frame.geometry.arena, 0, arena, 0, arena.size);
       capture = {
         hdr,
         winner,
-        work,
+        completion,
         instances,
-        arena,
         pitch,
         keyPitch,
         width: frame.width,
@@ -492,29 +461,14 @@ export async function runNativeSurfaceProductionGpuOracle(
     return yield* renderObservation.call(this, observation, ...args);
   };
   const instrument = () => {
-    const arenaOwner = renderer.graphics.frame_geometry_arena;
-    const prepareArena = arenaOwner.prepare.bind(arenaOwner);
-    arenaOwner.prepare = (...args) => {
-      const prepared = prepareArena(...args);
-      arenaOwnerPeakBytes = Math.max(arenaOwnerPeakBytes, arenaOwner.allocatedBytes);
-      check(
-        arenaOwner.allocatedBytes <= 256 * 1024 * 1024,
-        "Arena replacement exceeded cumulative owner budget"
-      );
-      return prepared;
-    };
     const visibility = renderer._visibilityFeature;
     const prepareVisibility = visibility.prepare.bind(visibility);
-    visibility.prepare = (job, ...rest) =>
-      prepareVisibility(
-        forcePreparationMiss
-          ? {
-              ...job,
-              frameGeometryBudget: { vertexCapacity: 1, triangleCapacity: 1, maxBytes: 16 * 1024 * 1024 }
-            }
-          : job,
-        ...rest
-      );
+    visibility.prepare = (...args) => {
+      const prepared = prepareVisibility(...args);
+      execution = prepared.execution;
+      viewGeometryPeakBytes = Math.max(viewGeometryPeakBytes, execution.capacity.payloadBytes);
+      return prepared;
+    };
     instrumentSurface(renderer._defaultViewState.surface);
   };
   instrument();
@@ -532,6 +486,9 @@ export async function runNativeSurfaceProductionGpuOracle(
     }
   };
   const tick = async (renderScene = scene) => {
+    // This oracle inspects the newly authored state. Continuing to render an
+    // old committed world during asynchronous preparation is tested separately.
+    await renderer.prepare(renderScene);
     const before = renderer.frame_count;
     // A code-class mutation may compile new PSOs. Bound wall time, not 200
     // readiness polls (~1s); the required submitted frame/outputs stay exact.
@@ -604,14 +561,15 @@ export async function runNativeSurfaceProductionGpuOracle(
     check(errors.length === 0, `Production WebGPU errors: ${errors.join(" | ")}`);
     const current = capture;
     await Promise.all(
-      [current.hdr, current.winner, current.work, current.instances, current.arena].map((buffer) =>
+      [current.hdr, current.winner, current.completion, current.instances].map((buffer) =>
         buffer.mapAsync(GPUMapMode.READ)
       )
     );
     const hdr = new Uint16Array(current.hdr.getMappedRange());
     const winner = new Uint32Array(current.winner.getMappedRange());
-    const work = new Uint32Array(current.work.getMappedRange());
-    const arenaWords = new Uint32Array(current.arena.getMappedRange());
+    const completion = new Uint32Array(current.completion.getMappedRange());
+    const instanceWords = new Uint32Array(current.instances.getMappedRange());
+    check(completion[VIEW_GEOMETRY_CONTROL_OFFSETS.status / 4] === 0, "Incomplete production geometry");
     const runtime = renderer.graphics.render_world.runtime(scene);
     const sourceBySlot = new Map(
       runtime.nativeMaterials.materialSources.map((source) => [source.materialSlot, source.material])
@@ -621,12 +579,15 @@ export async function runNativeSurfaceProductionGpuOracle(
     let maximumError = 0;
     for (let y = 0; y < current.height; y++) {
       for (let x = 0; x < current.width; x++) {
-        const key = winner[(y * current.keyPitch) / 4 + x];
-        if (key === 0xffffffff) {
+        const at = (y * current.keyPitch) / 4 + x * 2;
+        const key = decodeVisibilityKey([winner[at], winner[at + 1]]);
+        check(key.kind !== "invalid", "Native Surface emitted an invalid ABI5 winner");
+        if (key.kind === "empty") {
           continue;
         }
-        const slot = key & GPU_VISIBILITY_KEY_MESHLET_WORK_SLOT_MASK;
-        const materialSlot = work[8 + slot * 6 + 3];
+        const row = key.instanceSlot * GPU_FRAME_INSTANCE_STRIDE / 4;
+        check(row + GPU_FRAME_INSTANCE_STRIDE / 4 <= instanceWords.length, "Winner instance exceeds frozen input");
+        const materialSlot = instanceWords[row + GPU_INSTANCE_RECORD_OFFSETS.material_handle / 4];
         const material = sourceBySlot.get(materialSlot);
         check(material !== undefined, "Winner refers to unpublished native material");
         counts.set(material, (counts.get(material) ?? 0) + 1);
@@ -661,7 +622,7 @@ export async function runNativeSurfaceProductionGpuOracle(
           ? (counts.get(materials[index]) ?? 0) === 0
           : (counts.get(materials[index]) ?? 0) > 20
       ),
-      `Every native program/material must have actual winners: ${materials.map((material) => counts.get(material) ?? 0)}; queue=${work.slice(0, 38)}; instance=${new Uint32Array(current.instances.getMappedRange()).slice(0, 80)}; arena=${arenaWords.slice(actualFrame.geometry.sourcePayload[3], actualFrame.geometry.sourcePayload[3] + 32)}`
+      `Every native program/material must have actual winners: ${materials.map((material) => counts.get(material) ?? 0)}; completion=${completion}; instance=${instanceWords.slice(0, 80)}`
     );
     check(
       requiredMaterials
@@ -670,30 +631,19 @@ export async function runNativeSurfaceProductionGpuOracle(
       `Lit materials must retain radiance on at least one winner each: ${materials.map((material) => radianceCounts.get(material) ?? 0)}`
     );
     hdrSnapshot = hdr.slice();
-    const header = actualFrame.geometry.sourcePayload[3] & 0x7fffffff;
-    check(
-      arenaWords[header] === FRAME_GEOMETRY_ARENA_VERSION,
-      "Production consumed an obsolete frame geometry layout"
-    );
-    const directory = arenaWords[header + (actualFrame.geometry.sourcePayload[3] >>> 31 ? 5 : 4)];
-    let cachedMeshlets = 0;
-    for (let slot = 0; slot < arenaWords[directory]; slot++) {
-      if (arenaWords[directory + 4 + (slot * FRAME_GEOMETRY_MESHLET_STRIDE) / 4 + 2] !== 0) cachedMeshlets++;
-    }
-    const arenaBytes = current.arena.size;
-    const preparedVertices = arenaWords[directory + 2];
-    const preparedTriangles = arenaWords[directory + 3];
-    [current.hdr, current.winner, current.work, current.instances, current.arena].forEach((buffer) =>
+    const selectedClusters = completion[VIEW_GEOMETRY_CONTROL_OFFSETS.selectedClusters / 4];
+    const preparedVertices = completion[VIEW_GEOMETRY_CONTROL_OFFSETS.transformedVertices / 4];
+    const preparedTriangles = completion[VIEW_GEOMETRY_CONTROL_OFFSETS.emittedTriangles / 4];
+    [current.hdr, current.winner, current.completion, current.instances].forEach((buffer) =>
       buffer.unmap()
     );
     return {
       visiblePixels: [...counts.values()].reduce((a, b) => a + b, 0),
       maximumError,
-      cachedMeshlets,
-      arenaBytes,
+      selectedClusters,
+      packetBytes: execution.capacity.payloadBytes,
       preparedVertices,
       preparedTriangles,
-      arenaOwnerBytes: renderer.graphics.frame_geometry_arena.allocatedBytes,
       programs: new Set(runtime.nativeMaterials.publication.entries.map((entry) => entry.programIndex)).size,
       bins: runtime.nativeMaterials.publication.bins.length,
       bindingSets: new Set(runtime.nativeMaterials.publication.bins.map((bin) => bin.bindingSet)).size
@@ -704,7 +654,9 @@ export async function runNativeSurfaceProductionGpuOracle(
       const independentGeometry = new Geometry(geometry.snapshot());
       for (let index = 1; index < meshes.length; index += 2) meshes[index].geometry = independentGeometry;
     }
+    phase("prepare");
     await renderer.prepare(scene);
+    phase("prepared");
     if (productGeometry === "multi") {
       growthRuntime = renderer._modelResidency.products;
       queryProducts.push(...renderer._publications.get(scene).products);
@@ -718,15 +670,19 @@ export async function runNativeSurfaceProductionGpuOracle(
     }
     await tick();
     const first = await inspect();
+    phase("first inspected");
     if (filterPerformance) {
       renderer.resize(1920, 1080);
       camera.aspect = 1920 / 1080;
       await tick();
       await inspect();
       const { compareNativeVsmFilters } = await import("./vsm-native-filter-performance.mjs");
-      return await compareNativeVsmFilters(device, actualFrame,
+      return await compareNativeVsmFilters(
+        device,
+        actualFrame,
         renderer.graphics.render_world.runtime(scene).nativeMaterials.active.sources,
-        renderer.graphics.appearance_programs);
+        renderer.graphics.appearance_programs
+      );
     }
     if (productGeometry === "multi") {
       const world = renderer.graphics.render_world.runtime(scene);
@@ -773,6 +729,7 @@ export async function runNativeSurfaceProductionGpuOracle(
     renderer.worldStates.get(scene).generation.invalidate();
     await tick();
     const vsm = await inspectVsm();
+    phase("VSM inspected");
     const beforePreparationFailure = {
       frame: renderer.frame_count,
       publication: renderer.graphics.render_world.runtime(scene).nativeMaterials.active,
@@ -783,13 +740,13 @@ export async function runNativeSurfaceProductionGpuOracle(
     const createComputeAsync = device.createComputePipelineAsync.bind(device);
     let rejectedPreparationJobs = 0;
     device.createComputePipelineAsync = (descriptor) => {
-      if (descriptor.label === "XeGTAO/Main directional medium") {
+      if (descriptor.label === "XeGTAO/Main directional") {
         rejectedPreparationJobs++;
         return Promise.reject(new Error("injected candidate pipeline failure"));
       }
       return createComputeAsync(descriptor);
     };
-    renderer.setAmbientOcclusionSettings({ quality: "medium" });
+    renderer.setAmbientOcclusionSettings({ mode: "directional" });
     let preparationFailed = false;
     try {
       const deadline = performance.now() + 10_000;
@@ -833,7 +790,7 @@ export async function runNativeSurfaceProductionGpuOracle(
       renderer.frame_count === beforePreparationFailure.frame + 1,
       "Explicit pipeline retry did not submit exactly one frame"
     );
-    renderer.setAmbientOcclusionSettings({ quality: "high" });
+    renderer.setAmbientOcclusionSettings({ mode: "fast" });
     await tick();
     materials[4].clearcoat_factor = 0;
     materials[4].is_unlit = true;
@@ -845,12 +802,16 @@ export async function runNativeSurfaceProductionGpuOracle(
       "All-unlit frame generated local-light work from stale Scene classification"
     );
     check(
-      renderer._defaultViewState.localLights.allocatedBytes === 0 && renderer._defaultViewState.lighting.allocatedBytes === 0,
+      renderer._defaultViewState.localLights.allocatedBytes === 0 &&
+        renderer._defaultViewState.lighting.allocatedBytes === 0,
       "All-unlit replacement retained unused lighting frame pools"
     );
     await inspect();
     materials[4].is_unlit = false;
     materials[4].clearcoat_factor = 0.4;
+    // Structural replacement is its own publication transaction. Isolate the
+    // following frame abort from a valid, separately submitted replacement.
+    await renderer.prepare(scene);
     materials[0].diffuse_color.r = 0.7;
     materials[2].appearance_inputs.set("tint", [0.8, 0.2, 0.1]);
     const publication = renderer.graphics.render_world.runtime(scene).nativeMaterials.active;
@@ -885,35 +846,16 @@ export async function runNativeSurfaceProductionGpuOracle(
     );
     await tick();
     const stable = await inspect();
-    check(stable.cachedMeshlets > 0, "Lean prepared geometry must be consumed");
-    // Compare the same raster sample positions. Other lifecycle/Temporal cases
-    // retain normal production jitter; changing jitter cannot test hit/miss math.
+    check(stable.preparedVertices === 0, "Resident pulling must not materialize transformed vertex scratch");
+    check(stable.preparedTriangles > 0 && stable.selectedClusters > 0,
+      "Resident indexed pulling must emit real source triangles for the independently checked material winners");
     renderer.temporal_jitter_enabled = false;
-    const fsrBeforePreparedResidentComparison = renderer.fsr3_enabled;
-    // Freeze the AO noise domain as well as raster positions. HDR remains the
-    // real AO-enabled Surface output, before optional color reconstruction.
+    const fsrBeforeGeometryComparison = renderer.fsr3_enabled;
     renderer.fsr3_enabled = false;
+    const aoBeforeGeometryComparison = renderer.ambientOcclusionSettings;
+    renderer.setAmbientOcclusionSettings({ mode: "directional" });
     await tick();
-    const preparedFixed = await inspect();
-    const preparedHdr = hdrSnapshot;
-    forcePreparationMiss = true;
-    await tick();
-    const residentMiss = await inspect();
-    check(residentMiss.cachedMeshlets === 0, "Capacity miss failed to exercise resident reconstruction");
-    check(
-      residentMiss.visiblePixels === preparedFixed.visiblePixels,
-      `Prepared miss changed winner coverage: ${preparedFixed.visiblePixels} -> ${residentMiss.visiblePixels}`
-    );
-    let preparedMissMaximumError = 0;
-    for (let i = 0; i < preparedHdr.length; i++) {
-      const delta = Math.abs(decodeFloat16(preparedHdr[i]) - decodeFloat16(hdrSnapshot[i]));
-      preparedMissMaximumError = Math.max(preparedMissMaximumError, delta);
-    }
-    check(preparedMissMaximumError <= 0.002, `Prepared/resident HDR diverged: ${preparedMissMaximumError}`);
-    forcePreparationMiss = false;
-    await tick();
-    const preparedRestored = await inspect();
-    check(preparedRestored.cachedMeshlets > 0, "Restored preparation remained stale");
+    const fixedGeometry = await inspect();
     if (growthRuntime) {
       // Exercise real cached Visibility, Surface and VSM consumers in the same
       // frame as bank/header replacement. An aborted frame must retain the old
@@ -929,7 +871,7 @@ export async function runNativeSurfaceProductionGpuOracle(
       const expected = hdrSnapshot.slice();
       const compare = (observed, label) => {
         check(
-          observed.visiblePixels === preparedRestored.visiblePixels,
+          observed.visiblePixels === fixedGeometry.visiblePixels,
           `${label} changed MASK/opaque coverage`
         );
         let maximumError = 0;
@@ -1004,93 +946,11 @@ export async function runNativeSurfaceProductionGpuOracle(
       }
     }
     if (productGeometry) {
-      // A deliberately stale prediction must recover every candidate from an
-      // empty current depth. This exercises the actual production owner and
-      // raster namespace, rather than accepting a vacuous no-occlusion fixture.
-      const prediction = device.createTexture({
-        size: [1, 1],
-        format: "r32float",
-        usage: GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_DST
-      });
-      device.queue.writeTexture({ texture: prediction }, new Float32Array([1]), {}, [1, 1]);
-      const owner = renderer.graphics.current_hzb_recheck;
-      const originalTransform = Float32Array.from(meshes[0].worldMatrix);
-      const predict = owner.predict.bind(owner);
-      const forcedView = prediction.createView();
-      owner.predict = (encoder, prepared, _view, previousClip) => {
-        check(previousClip !== null, "Settled prediction has no previous camera");
-        predict(encoder, prepared, forcedView, previousClip);
-      };
-      try {
-        for (const offset of [0, 0.025, 0.4, -0.35]) {
-          const expected = hdrSnapshot;
-          // Keep this pose's independent full-work reference for the forced
-          // prediction frame. Jitter and radiometry are fixed in this fixture.
-          if (offset !== 0) {
-            owner.predict = predict;
-            if (offset === -0.35) {
-              const movedTransform = originalTransform.slice();
-              movedTransform[12] += 0.1;
-              movedTransform[14] += 0.15;
-              meshes[0].setWorldMatrix(movedTransform);
-            }
-            camera.position.set(offset, 0.5, 7);
-            camera.lookAt({ x: 0, y: 0.5, z: 0 });
-            await tick();
-            await inspect();
-            owner.predict = (encoder, prepared, _view, previousClip) =>
-              predict(encoder, prepared, forcedView, previousClip);
-          }
-          const reference = offset === 0 ? expected : hdrSnapshot;
-          await tick();
-          const recoveredFrame = await inspect();
-          let maximumError = 0;
-          for (let i = 0; i < reference.length; i++)
-            maximumError = Math.max(
-              maximumError,
-              Math.abs(decodeFloat16(reference[i]) - decodeFloat16(hdrSnapshot[i]))
-            );
-          check(maximumError <= 0.002, `Recovered winner HDR diverged: ${maximumError}`);
-          const runtime = renderer.graphics.render_world.runtime(scene);
-          const prepared = renderer._visibilityFeature.implementation.currentHzbPrepared.get(actualFrame.camera);
-          check(
-            prepared?.queue === actualFrame.geometry.meshletWork,
-            "Recovery replaced the source namespace"
-          );
-          const readback = device.createBuffer({
-            size: 32,
-            usage: GPUBufferUsage.COPY_DST | GPUBufferUsage.MAP_READ
-          });
-          buffers.push(readback);
-          const encoder = device.createCommandEncoder();
-          encoder.copyBufferToBuffer(prepared.deferred, 0, readback, 0, 32);
-          device.queue.submit([encoder.finish()]);
-          await readback.mapAsync(GPUMapMode.READ);
-          const counts = [...new Uint32Array(readback.getMappedRange()).slice(0, 4)];
-          readback.unmap();
-          check(
-            counts[0] > 0 && counts[1] === 0 && counts[2] === counts[0] && counts[3] === 0,
-            `Forced disocclusion did not recover all slots: ${counts}`
-          );
-          occlusionCases.push({
-            cameraOffset: offset,
-            dynamicInstance: offset === -0.35,
-            counts,
-            maximumError,
-            visiblePixels: recoveredFrame.visiblePixels
-          });
-        }
-      } finally {
-        owner.predict = predict;
-        prediction.destroy();
-        camera.position.set(0, 0.5, 7);
-        camera.lookAt({ x: 0, y: 0.5, z: 0 });
-        meshes[0].setWorldMatrix(originalTransform);
-      }
-      await tick();
-      await inspect();
+      // Independent source-raster coverage and nonzero HZB recovery live in
+      // view-geometry-coverage-gpu.mjs, with the new View execution owner.
       // Exercise the internal GPU Scene patch seam, outside render-world's
       // queued patch accounting. VSM must observe its committed publication.
+      await tick(); // Settle the restored authored transform's previous sample.
       const runtime = renderer.graphics.render_world.runtime(scene);
       const generation = renderer.worldStates.get(scene).generation.currentGeneration;
       const snapshot = renderer._vsmDepthBounds.snapshots;
@@ -1124,9 +984,10 @@ export async function runNativeSurfaceProductionGpuOracle(
       device.queue.submit([read.finish()]);
       await copy.mapAsync(GPUMapMode.READ);
       const translationWord = (GPU_INSTANCE_RECORD_OFFSETS.current_affine + 12) / 4;
+      const snapshotTranslation = new Float32Array(copy.getMappedRange())[translationWord];
       check(
-        new Float32Array(copy.getMappedRange())[translationWord] === moved[12],
-        "direct patch did not update VSM caster snapshot"
+        snapshotTranslation === moved[12],
+        `direct patch did not update VSM caster snapshot: expected=${moved[12]}, actual=${snapshotTranslation}, sameWorld=${renderer.graphics.render_world.runtime(scene) === runtime}, patch=${JSON.stringify(renderer.graphics.gpu_scene.evidence().lastPatch)}`
       );
       copy.unmap();
       const restore = GPUCommandContext.create(renderer.graphics, "GraphicsContext/one-shot-maintenance");
@@ -1150,32 +1011,15 @@ export async function runNativeSurfaceProductionGpuOracle(
     // Front-only faces can be wholly clipped in this camera. Require exposed
     // side faces, the two-sided instance and the mirrored PBR/normal-map instance;
     // every ordinary lifecycle frame above/below still requires all programs.
-    const nearClipPrepared = await inspect(true, [0, 3, 4]);
-    const nearClipHdr = hdrSnapshot;
+    const nearClip = await inspect(true, [0, 3, 4]);
     check(
-      nearClipPrepared.visiblePixels > 100 && nearClipPrepared.visiblePixels < preparedFixed.visiblePixels,
+      nearClip.visiblePixels > 100 && nearClip.visiblePixels < fixedGeometry.visiblePixels,
       "Near-plane fixture did not clip real source triangles"
     );
-    forcePreparationMiss = true;
-    await tick();
-    const nearClipResident = await inspect(true, [0, 3, 4]);
-    check(
-      nearClipResident.cachedMeshlets === 0 &&
-        nearClipResident.visiblePixels === nearClipPrepared.visiblePixels,
-      "Near-plane prepared/resident coverage diverged"
-    );
-    let nearClipMaximumError = 0;
-    for (let i = 0; i < nearClipHdr.length; i++) {
-      nearClipMaximumError = Math.max(
-        nearClipMaximumError,
-        Math.abs(decodeFloat16(nearClipHdr[i]) - decodeFloat16(hdrSnapshot[i]))
-      );
-    }
-    check(nearClipMaximumError <= 0.002, `Near-plane HDR/LOD diverged: ${nearClipMaximumError}`);
-    forcePreparationMiss = false;
     camera.near = originalNear;
     camera.update();
-    renderer.fsr3_enabled = fsrBeforePreparedResidentComparison;
+    renderer.fsr3_enabled = fsrBeforeGeometryComparison;
+    renderer.setAmbientOcclusionSettings(aoBeforeGeometryComparison);
     renderer.temporal_jitter_enabled = true;
     check(first.bindingSets > 1, "Production must exercise multiple complete physical BindingSets");
     materials[1].alpha_cutoff = 0.5;
@@ -1198,23 +1042,39 @@ export async function runNativeSurfaceProductionGpuOracle(
       "Explicit camera cut kept identity history valid"
     );
     await tick();
-    check(!renderer._defaultViewState.seed.inputHistoryValid, "Camera-cut frame consumed stale native identity");
+    check(
+      !renderer._defaultViewState.seed.inputHistoryValid,
+      "Camera-cut frame consumed stale native identity"
+    );
     const cameraCut = await inspect();
     await tick();
-    check(renderer._defaultViewState.seed.inputHistoryValid, "Settled retry did not restore native Temporal identity");
-    check(renderer._defaultViewState.temporalPolicy === "native", "Actual 1:1 Renderer missed Native Temporal");
+    check(
+      renderer._defaultViewState.seed.inputHistoryValid,
+      "Settled retry did not restore native Temporal identity"
+    );
+    check(
+      renderer._defaultViewState.temporalPolicy === "native",
+      "Actual 1:1 Renderer missed Native Temporal"
+    );
     const nativePolicyGeneration = renderer._defaultViewState.fsr3.generation;
     renderer.setResolutionScale(0.75);
     await tick();
-    check(renderer._defaultViewState.fsr3.policy === "fsr3", "Actual upscale frame used the native-only filter");
+    check(
+      renderer._defaultViewState.fsr3.policy === "fsr3",
+      "Actual upscale frame used the native-only filter"
+    );
     check(!("_nativeTemporal" in renderer), "Retired Native owner survived unification");
     const upscalePolicyGeneration = renderer._defaultViewState.fsr3.generation;
     const upscaled = await inspect();
     renderer.setResolutionScale(1);
     await tick();
-    check(renderer._defaultViewState.temporalPolicy === "native", "Native policy was not restored after upscale");
     check(
-      renderer._defaultViewState.fsr3.generation > upscalePolicyGeneration && renderer._defaultViewState.fsr3.policy === "fsr3",
+      renderer._defaultViewState.temporalPolicy === "native",
+      "Native policy was not restored after upscale"
+    );
+    check(
+      renderer._defaultViewState.fsr3.generation > upscalePolicyGeneration &&
+        renderer._defaultViewState.fsr3.policy === "fsr3",
       "Native return reused inactive upscale histories"
     );
     const nativeGraph = renderer._lastFrameGraph.compiled.dump();
@@ -1238,7 +1098,8 @@ export async function runNativeSurfaceProductionGpuOracle(
     renderer.fsr3_enabled = false;
     await tick();
     check(
-      renderer._defaultViewState.temporalPolicy === "bypass" && !renderer._defaultViewState.temporal.histories.state("color").valid,
+      renderer._defaultViewState.temporalPolicy === "bypass" &&
+        !renderer._defaultViewState.temporal.histories.state("color").valid,
       "Bypass published phantom color history"
     );
     check(
@@ -1259,7 +1120,8 @@ export async function runNativeSurfaceProductionGpuOracle(
     renderer.fsr3_enabled = true;
     await tick();
     check(
-      renderer._defaultViewState.temporalPolicy === "native" && renderer._defaultViewState.fsr3.readIndex === renderer._defaultViewState.seed.readIndex,
+      renderer._defaultViewState.temporalPolicy === "native" &&
+        renderer._defaultViewState.fsr3.readIndex === renderer._defaultViewState.seed.readIndex,
       "AA return misaligned Seed/color roles"
     );
     const nativeRestored = await inspect();
@@ -1321,7 +1183,10 @@ export async function runNativeSurfaceProductionGpuOracle(
       "Empty replacement retained scene-dependent Final Pixel products"
     );
     await tick();
-    check(!renderer._defaultViewState.seed.inputHistoryValid, "Scene return reused pre-empty identity history");
+    check(
+      !renderer._defaultViewState.seed.inputHistoryValid,
+      "Scene return reused pre-empty identity history"
+    );
     await tick();
     const restoredSeedIndex = renderer._defaultViewState.seed.readIndex;
     const restoredSeedBytes = renderer._defaultViewState.seed.allocatedBytes;
@@ -1341,7 +1206,8 @@ export async function runNativeSurfaceProductionGpuOracle(
     fail = false;
     check(temporalAborted, "Native temporal abort was not exercised");
     check(
-      renderer._defaultViewState.fsr3.readIndex === restoredReadIndex && renderer._defaultViewState.fsr3.generation === restoredGeneration,
+      renderer._defaultViewState.fsr3.readIndex === restoredReadIndex &&
+        renderer._defaultViewState.fsr3.generation === restoredGeneration,
       "Aborted native frame advanced physical history"
     );
     check(
@@ -1375,10 +1241,14 @@ export async function runNativeSurfaceProductionGpuOracle(
     check(renderer.frame_count === burstBegin + 3, "Fourth production frame bypassed bounded admission");
     check(
       renderer._defaultViewState.fsr3.readIndex === deferredTemporalIndex &&
-        JSON.stringify(renderer._defaultViewState.fsr3.jitterEvidence()) === JSON.stringify(deferredTemporalJitter),
+        JSON.stringify(renderer._defaultViewState.fsr3.jitterEvidence()) ===
+          JSON.stringify(deferredTemporalJitter),
       "Admission-deferred frame advanced native history/jitter"
     );
-    check(renderer._defaultViewState.seed.readIndex === deferredSeedIndex, "Admission defer advanced Seed roles");
+    check(
+      renderer._defaultViewState.seed.readIndex === deferredSeedIndex,
+      "Admission defer advanced Seed roles"
+    );
     await device.queue.onSubmittedWorkDone();
     await Promise.resolve();
     await Promise.resolve();
@@ -1466,13 +1336,16 @@ export async function runNativeSurfaceProductionGpuOracle(
         floats = new Float32Array(words.buffer);
       const effectiveMode = effectiveVsmFilterMode(renderer.vsmSettings);
       const publication = renderer.graphics.render_world.runtime(scene).nativeMaterials.active.publication;
-      for (const program of new Set(publication.bins.map(bin => bin.programIndex))) {
+      for (const program of new Set(publication.bins.map((bin) => bin.programIndex))) {
         const source = publication.descriptor(program).source;
         const begin = source.indexOf("fn vsm_sample_query(");
         if (begin < 0) continue;
         const body = source.slice(begin, source.indexOf("var<private> vsm_visibility_qualified", begin));
         check(!body.includes("vsm_constants.control.z"), "Native filter remained runtime dynamic");
-        check(body.includes("vsm_search_for_blockers") === (effectiveMode === "soft-pcss"), "Wrong native filter publication");
+        check(
+          body.includes("vsm_search_for_blockers") === (effectiveMode === "soft-pcss"),
+          "Wrong native filter publication"
+        );
       }
       check(
         words[VSM_CONTROL_WORD + 2] === VSM_FILTER_MODES[effectiveMode],
@@ -1483,7 +1356,9 @@ export async function runNativeSurfaceProductionGpuOracle(
         "Actual filter publication lost default bias"
       );
       const directory = actualFrame.lightingEntries.find((entry) => entry.binding === 2).resource.buffer;
-      const allocation = renderer._defaultViewState.lighting.allocations.find((value) => value.buffer === directory);
+      const allocation = renderer._defaultViewState.lighting.allocations.find(
+        (value) => value.buffer === directory
+      );
       check(allocation, "Actual Native did not consume the current lighting container");
       check(allocation.plan.filterNoiseBytes === 0, "Retired noise segment unexpectedly allocated bytes");
       filterTransitions.push({
@@ -1623,11 +1498,10 @@ export async function runNativeSurfaceProductionGpuOracle(
     check(renderer.geometryStreamingError() === null, "Production streaming error is observable");
     check(renderer.deviceEpoch === 2, "Production recovery did not advance the device epoch");
     const ledger = renderer.graphics.resource_accounting;
+    const nativeScratchOwners = ["NativeSurface", "NativeExecutionBins"];
     const nativeOwners = [
-      "NativeSurface",
-      "NativeExecutionBins",
-      "NativeVisibilityPass",
-      "NativeRasterWorkPartitions",
+      ...nativeScratchOwners,
+      "ViewGeometryExecution",
       "GpuNativeMaterialPublication",
       "LocalLightWork",
       "FinalPixelLighting"
@@ -1660,8 +1534,7 @@ export async function runNativeSurfaceProductionGpuOracle(
       actualFrame.lightingEntries.some((entry) => entry.binding === 9),
       "Production Native omitted final lighting range contract"
     );
-    const scratchBytes = nativeOwners
-      .slice(0, 4)
+    const scratchBytes = nativeScratchOwners
       .reduce(
         (total, owner) =>
           total + (beforeDestroy.owners[owner]?.buffer ?? 0) + (beforeDestroy.owners[owner]?.texture ?? 0),
@@ -1670,6 +1543,12 @@ export async function runNativeSurfaceProductionGpuOracle(
     check(
       memory.owners.nativeSurfaceScratch.allocatedBytes === scratchBytes,
       "Memory evidence omitted or double-counted native scratch"
+    );
+    const viewGeometryBytes = beforeDestroy.owners.ViewGeometryExecution;
+    check(
+      memory.owners.viewGeometry.allocatedBytes ===
+        (viewGeometryBytes?.buffer ?? 0) + (viewGeometryBytes?.texture ?? 0),
+      "Memory evidence omitted or double-counted View geometry"
     );
     if (productGeometry) {
       const productBytes = geometryProductGpuBudgetEvidence(device).totalBytes;
@@ -1680,11 +1559,17 @@ export async function runNativeSurfaceProductionGpuOracle(
         "Recovered Product allocations were omitted from Graphics memory"
       );
       await renderer.releaseScene(scene);
-      const released = geometryProductGpuBudgetEvidence(device);
+      const released = renderer.sourcePublicationEvidence();
       check(
-        released.totalBytes === 0 && released.allocations === 0 && released.metadataAllocations === 0,
-        "Recovered Scene unload retained Product ownership before Renderer destruction"
+        released.contents === 0 && released.leases === 0 && released.cachedContents === 0 &&
+          released.sharedGeometryProducts === 0 && released.sharedGeometryMetadataBytes === 0 &&
+          released.products.active === 0 && released.products.loading === 0 &&
+          released.products.retiring === 0 && released.products.dormant === 0 &&
+          Object.values(released.products.metadataSections).every((section) => section.usedRecords === 0),
+        "Recovered Scene unload retained Product content, cache eligibility or metadata references"
       );
+      // Device-epoch bank/table capacity survives an empty world. The explicit
+      // GPU allocation audit below still requires zero bytes after Renderer.destroy.
       await renderer.releaseScene(scene);
       const textures = renderer.graphics.texture_residency.evidence();
       check(
@@ -1725,16 +1610,10 @@ export async function runNativeSurfaceProductionGpuOracle(
       first,
       retry,
       stable,
-      preparedFixed,
-      residentMiss,
-      preparedRestored,
+      fixedGeometry,
       geometryGrowth,
-      nearClipPrepared,
-      nearClipResident,
-      nearClipMaximumError,
-      preparedMissMaximumError,
-      occlusionCases,
-      arenaOwnerPeakBytes,
+      nearClip,
+      viewGeometryPeakBytes,
       diagnosticPassMs,
       alphaRejected,
       alphaRestored,
@@ -1750,7 +1629,9 @@ export async function runNativeSurfaceProductionGpuOracle(
         releaseBytes: audit.bytes,
         scope: audit.scope
       },
-      burstAdmission: { scratchBeforeBurst, scratchAfterBurst,
+      burstAdmission: {
+        scratchBeforeBurst,
+        scratchAfterBurst,
         capacity: burstAdmission.frameContextCapacity,
         inFlight: burstAdmission.inFlight,
         burst
@@ -1802,4 +1683,5 @@ export async function runNativeSurfaceMultiProductProductionGpuOracle(device) {
   return runNativeSurfaceProductionGpuOracle(device, "multi");
 }
 
-export const runVsmFilterPerformanceGpuOracle = (device) => runNativeSurfaceProductionGpuOracle(device, false, false, true);
+export const runVsmFilterPerformanceGpuOracle = (device) =>
+  runNativeSurfaceProductionGpuOracle(device, false, false, true);

@@ -35,7 +35,7 @@ export async function sourceIdentity(root = REPO_ROOT) {
     "package-lock.json",
     "tsconfig.json",
     "tsconfig.test.json",
-    "node_modules/typescript/package.json",
+    "node_modules/typescript/package.json"
   ]) {
     const file = resolve(engine, name);
     if (existsSync(file)) files.push(file);
@@ -69,8 +69,8 @@ export async function buildTests(root = REPO_ROOT) {
     {
       cwd: engine,
       stdio: "inherit",
-      windowsHide: true,
-    },
+      windowsHide: true
+    }
   );
   if (result.status !== 0)
     throw new Error(`test compilation failed: ${result.error?.message ?? result.status}`);
@@ -79,14 +79,27 @@ export async function buildTests(root = REPO_ROOT) {
   if (existsSync(codecVendor)) {
     await cp(codecVendor, resolve(output, "assets/codec/vendor"), { recursive: true });
   }
+  // Procedural Mesh/GLB production now shares the native clod WASM producer.
+  // The emitted Worker imports the paired JS/WASM relative to its own module.
+  await cp(
+    resolve(engine, "src/assets/web-cook/wasm/vendor"),
+    resolve(output, "assets/web-cook/wasm/vendor"),
+    { recursive: true }
+  );
   const filterAssets = resolve(output, "render/assets/textures");
-  await cp(resolve(engine, "src/render/assets/vsm"), resolve(output, "render/assets/vsm"), { recursive: true });
-  await cp(resolve(engine, "src/render/assets/sssr"), resolve(output, "render/assets/sssr"), { recursive: true });
-  await cp(resolve(engine, "src/render/assets/surfel-gi"), resolve(output, "render/assets/surfel-gi"), { recursive: true });
+  await cp(resolve(engine, "src/render/assets/vsm"), resolve(output, "render/assets/vsm"), {
+    recursive: true
+  });
+  await cp(resolve(engine, "src/render/assets/sssr"), resolve(output, "render/assets/sssr"), {
+    recursive: true
+  });
+  await cp(resolve(engine, "src/render/assets/surfel-gi"), resolve(output, "render/assets/surfel-gi"), {
+    recursive: true
+  });
   await mkdir(filterAssets, { recursive: true });
   await cp(
     resolve(engine, "src/render/assets/textures/stbn_vec1.bin"),
-    resolve(filterAssets, "stbn_vec1.bin"),
+    resolve(filterAssets, "stbn_vec1.bin")
   );
   if (before !== (await sourceIdentity(root)))
     throw new Error("source changed during test compilation; rebuild");
@@ -97,7 +110,7 @@ export async function buildTests(root = REPO_ROOT) {
     dependencyScope: "conservative: engine src, configs, lock and compiler identity",
     sourceSha256: before,
     outputSha256: await hashFiles(root, await walk(output)),
-    completedAt: new Date().toISOString(),
+    completedAt: new Date().toISOString()
   };
   await writeFile(resolve(output, manifestName), JSON.stringify(manifest, null, 2) + "\n");
   return manifest;

@@ -3,21 +3,28 @@ import {
   GPU_MESHLET_RECORD_WGSL,
   GPU_GEOMETRY_VERTEX_DECODE_WGSL,
   GPU_UV_FORMAT,
-  GPU_NORMAL_FORMAT,
+  GPU_NORMAL_FORMAT
 } from "../gpu/GpuGeometryAbi.js";
-import { VIRTUAL_GEOMETRY_PRODUCT_WGSL, virtualGeometryVertexHeadersWgsl } from "./virtual_geometry_product.js";
+import {
+  VIRTUAL_GEOMETRY_PRODUCT_WGSL,
+  virtualGeometryVertexHeadersWgsl
+} from "./virtual_geometry_product.js";
 import { GEOMETRY_VERTEX_DATA_TYPE_CODE as T } from "../assets/GeometryAssetPackage.js";
 
 /** Selected meshlet-local vertices once per frame; ordinary decode is the
  * published Geometry ABI; Product attributes are decoded directly on the GPU
  * from the raw 256 KiB page slot in the shared four-bank page owner. */
-export function frameGeometrySourceWgsl(product: boolean, perInvocation = false, directProduct = false): string {
+export function frameGeometrySourceWgsl(
+  product: boolean,
+  perInvocation = false,
+  directProduct = false
+): string {
   if (directProduct && !product) {
     throw new Error("Direct Product decode requires Product geometry");
   }
   const sources = product
     ? /* wgsl */ `
-${VIRTUAL_GEOMETRY_PRODUCT_WGSL}
+${directProduct ? VIRTUAL_GEOMETRY_PRODUCT_WGSL : ""}
 @group(0) @binding(8) var<storage, read> product_heap: array<u32>;
 ${Array.from({ length: 4 }, (_, i) => `@group(0) @binding(${i + 9}) var<storage, read> product_bank_${i}: array<u32>;`).join("\n")}
 fn frame_vertex_word(bank: u32, word: u32) -> u32 {
@@ -28,7 +35,7 @@ fn frame_vertex_bank_words(bank: u32) -> u32 {
 ${Array.from({ length: 4 }, (_, i) => `  if bank == ${i}u { return arrayLength(&product_bank_${i}); }`).join("\n")}
   return 0u;
 }
-${virtualGeometryVertexHeadersWgsl()}
+${directProduct ? virtualGeometryVertexHeadersWgsl() : ""}
 fn frame_vertex_u8(bank: u32, byte: u32) -> u32 {
   return (frame_vertex_word(bank, byte >> 2u) >> ((byte & 3u) * 8u)) & 0xffu;
 }
@@ -43,12 +50,18 @@ fn frame_vertex_u32(bank: u32, byte: u32) -> u32 {
   // V4 groups and meshlet payloads are word-aligned; every u32 stream is 4B.
   return frame_vertex_word(bank, byte >> 2u);
 }
+${
+  directProduct
+    ? /* wgsl */ `
 fn frame_vertex_group_header(location: EEngineGeometryPageLookupV1, group: EEngineVirtualGroupV1) -> EEngineVirtualGroupHeaderV1 {
   return frame_vertex_checked_group_header(location.bank_index, location, group);
 }
 fn frame_vertex_meshlet_header(location: EEngineGeometryPageLookupV1, group: EEngineVirtualGroupV1,
   header: EEngineVirtualGroupHeaderV1, local: u32) -> EEngineVirtualMeshletHeaderV1 {
   return frame_vertex_checked_meshlet_header(location.bank_index, location, group, header, local);
+}
+`
+    : ""
 }
 var<workgroup> source_bank: u32;
 var<workgroup> source_triangle_byte: u32;
@@ -64,6 +77,9 @@ fn frame_vertex_load_format(word: u32) {
   source_format1 = product_heap[word + 1u];
   source_format2 = product_heap[word + 2u];
 }
+${
+  directProduct
+    ? /* wgsl */ `
 fn frame_vertex_load_resident(location: EEngineGeometryPageLookupV1,
     group: EEngineVirtualGroupV1, local_meshlet: u32, format_word: u32,
     format_count: u32, expected_format: u32) -> vec2u {
@@ -87,12 +103,22 @@ fn frame_vertex_load_product(asset: EEngineGeometryProductResolvedAssetV1,
   return frame_vertex_load_resident(location, group, local_meshlet,
     asset.vertex_format_word_offset, asset.vertex_format_count, 0xffffffffu);
 }
-${directProduct ? "" : /* wgsl */ `
+`
+    : ""
+}
+${
+  directProduct
+    ? ""
+    : /* wgsl */ `
 fn frame_vertex_load_source(work: EEngineMeshletRasterWork) -> vec2u {
-  let asset = eengine_geometry_product_resolve_asset_v1(&product_heap, work.geometry_slot,
-    eengine_instance_geometry_generation(frame_instances[work.instance_slot].source));
-  return frame_vertex_load_product(asset, work.meshlet_slot >> 7u, work.meshlet_slot & 127u);
-}`}
+  source_resident_address = work.resident_address;
+  source_bank = work.resident_address >> 30u;
+  source_triangle_byte = work.triangle_address;
+  source_vertex_count = work.counts & 255u;
+  frame_vertex_load_format(work.format_word);
+  return vec2u(source_vertex_count, (work.counts >> 8u) & 255u);
+}`
+}
 fn frame_vertex_position(vertex: u32) -> vec3f {
   let pos_offset = source_format1 & 0xffu;
   let bank = source_resident_address >> 30u;

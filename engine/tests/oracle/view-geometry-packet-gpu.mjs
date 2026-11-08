@@ -1,0 +1,154 @@
+import assert from "node:assert/strict";
+import { viewGeometryPacketWgsl } from "../../.test-dist/shaders/view_geometry_packet.js";
+import { viewGeometryCapacity } from "../../.test-dist/gpu/ViewGeometryAbi.js";
+import { GPU_FRAME_INSTANCE_STRIDE, GPU_FRAME_INSTANCE_OFFSETS as FRAME } from "../../.test-dist/gpu/GpuFrameInstanceAbi.js";
+import { GPU_INSTANCE_RECORD_OFFSETS as INSTANCE } from "../../.test-dist/gpu/GpuInstanceAbi.js";
+import { geometryProvokingTopology } from "../../.test-dist/assets/codec/GeometryZstd.js";
+
+/** Production packet kernels against independent source topology expectations.
+ * Covers both profiles, original primitive identity, mirror order, exact counts,
+ * all bins and rejection of an entire packet with stale frozen input. */
+export async function runViewGeometryPacketGpuOracle(device) {
+  const counts = [1, 32, 33, 64, 65, 96, 128, 7];
+  const results = [];
+  for (const provoking of [false, true]) {
+    const resources = [];
+    const buffer = (value, usage, label) => {
+      const data = typeof value === "number" ? null : value;
+      const result = device.createBuffer({ size: data?.byteLength ?? value, usage, label });
+      resources.push(result);
+      if (data) device.queue.writeBuffer(result, 0, data);
+      return result;
+    };
+    const storage = (value, label) => buffer(value,
+      GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST | GPUBufferUsage.COPY_SRC, label);
+    try {
+      const plan = viewGeometryCapacity(128, 4, provoking);
+      const descriptors = new Uint32Array(8192);
+      descriptors[0] = counts.length + 1;
+      let tail = (counts.length + 1) * 20;
+      const topologies = [];
+      for (let i = 0; i < counts.length; i++) {
+        const triangles = Uint8Array.from({ length: counts[i] * 3 }, (_, at) => at % 3);
+        const topology = provoking ? await geometryProvokingTopology(triangles, 3) : null;
+        topologies.push(topology);
+        const at = (i + 1) * 20;
+        descriptors.set([0, 0, 48, 3 | (counts[i] << 8), 3, 0, 0, 0, i, 0, 1, 0], at);
+        if (topology) {
+          descriptors[at + 19] = tail;
+          descriptors.set([topology.reorder.length, 0, ...topology.reorder], tail);
+          tail += 2 + topology.reorder.length;
+          new Uint16Array(descriptors.buffer, tail * 4, topology.indices.length).set(topology.indices);
+          tail += Math.ceil(topology.indices.length / 2);
+        }
+      }
+      const bankBytes = new Uint8Array(48 + 128 * 3);
+      new Float32Array(bankBytes.buffer, 0, 9).set([-0.5, 0.5, 0, -0.5, -0.5, 0.5, 0.5, 0.5, 0.5]);
+      for (let at = 48; at < bankBytes.length; at++) bankBytes[at] = (at - 48) % 3;
+      const frozen = new Uint8Array(counts.length * GPU_FRAME_INSTANCE_STRIDE);
+      const frozenView = new DataView(frozen.buffer);
+      for (let i = 0; i < counts.length; i++) {
+        const at = i * GPU_FRAME_INSTANCE_STRIDE;
+        frozenView.setUint32(at + INSTANCE.material_handle, i % 2, true);
+        frozenView.setUint32(at + INSTANCE.flags, i % 3 === 0 ? 16 : 0, true);
+        const matrix = [i % 2 ? -1 : 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1];
+        new Float32Array(frozen.buffer, at + FRAME.objectToClip, 16).set(matrix);
+        frozenView.setFloat32(at + FRAME.normalX + 12, i % 2 ? -1 : 1, true);
+        frozenView.setUint32(at + FRAME.generation, 7, true);
+      }
+      const refs = new Uint32Array(16 + counts.length * 2);
+      refs.set([counts.length, 0, 7, 0, 0, counts.length]);
+      for (let i = 0; i < counts.length; i++) refs.set([i, i + 1], 16 + i * 2);
+      const source = storage(refs, "Oracle/exact selected references");
+      const heap = storage(descriptors, "Oracle/resident descriptors and donor topology");
+      const instances = storage(frozen, "Oracle/frozen mirrored instances");
+      const bank = storage(bankBytes, "Oracle/source SoA and local indices");
+      const payload = storage(plan.payloadBytes, "Oracle/packet output");
+      const control = storage(plan.controlBytes, "Oracle/bin counts and output commands");
+      const materials = storage(new Uint32Array([0, 0, 0, 1, 0, 1, 0, 1]), "Oracle/two program classes");
+      const settings = buffer(new Uint32Array([128, 4, 65535, 7,
+        plan.indexWord, plan.primitiveWord, 0, 0]),
+      GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST, "Oracle/packet limits");
+      const args = buffer(32, GPUBufferUsage.INDIRECT | GPUBufferUsage.COPY_DST, "Oracle/immutable indirect");
+      const layout = device.createBindGroupLayout({ entries: [
+        { binding: 0, visibility: 4, buffer: { type: "uniform" } },
+        ...[1, 2, 3, 4, 5, 6, 7, 8, 9, 10].map((binding) => ({ binding, visibility: 4,
+          buffer: { type: [1, 5, 6].includes(binding) ? "storage" : "read-only-storage" } }))
+      ] });
+      const group = device.createBindGroup({ layout, entries:
+        [settings, source, heap, instances, materials, payload, control, bank, bank, bank, bank]
+          .map((value, binding) => ({ binding, resource: { buffer: value } })) });
+      const module = device.createShaderModule({ code: viewGeometryPacketWgsl(4, provoking) });
+      const entries = ["prepare_packet_dispatch", "count_packet_bins", "prefix_packet_bins", "emit_indexed_packet", "finalize_packet"];
+      const pipelines = await Promise.all(entries.map((entryPoint) => device.createComputePipelineAsync({
+        layout: device.createPipelineLayout({ bindGroupLayouts: [layout] }), compute: { module, entryPoint }
+      })));
+      const read = buffer(plan.controlBytes + plan.payloadBytes + 64,
+        GPUBufferUsage.COPY_DST | GPUBufferUsage.MAP_READ, "Oracle/exact output inspection");
+      const run = async () => {
+        const encoder = device.createCommandEncoder();
+        encoder.clearBuffer(control);
+        for (let stage = 0; stage < pipelines.length; stage++) {
+          if (stage === 1) encoder.copyBufferToBuffer(control, 32, args, 0, 32);
+          const pass = encoder.beginComputePass();
+          pass.setPipeline(pipelines[stage]);
+          pass.setBindGroup(0, group);
+          if (stage === 1) pass.dispatchWorkgroupsIndirect(args, 0);
+          else if (stage === 3) pass.dispatchWorkgroupsIndirect(args, 16);
+          else pass.dispatchWorkgroups(1);
+          pass.end();
+        }
+        encoder.copyBufferToBuffer(control, 0, read, 0, plan.controlBytes);
+        encoder.copyBufferToBuffer(payload, 0, read, plan.controlBytes, plan.payloadBytes);
+        encoder.copyBufferToBuffer(source, 0, read, plan.controlBytes + plan.payloadBytes, 64);
+        device.queue.submit([encoder.finish()]);
+        await read.mapAsync(GPUMapMode.READ);
+        const result = new Uint32Array(read.getMappedRange().slice(0));
+        read.unmap();
+        return result;
+      };
+      const output = await run();
+      assert.equal(output[0], 0);
+      assert.equal(output[3], counts.reduce((sum, count) => sum + count, 0));
+      const words = output.subarray(plan.controlBytes / 4);
+      const inspected = new Set();
+      for (let bin = 0; bin < 4; bin++) {
+        const at = 16 + bin * 12;
+        const base = output[at + 3], triangles = output[at + 5];
+        assert.equal(output[at + 6], triangles * 3);
+        for (let triangle = 0; triangle < triangles; triangle++) {
+          const indices = words.subarray(plan.indexWord + (base + triangle) * 3,
+            plan.indexWord + (base + triangle + 1) * 3);
+          const ref = indices[0] >>> 8;
+          const primitive = provoking ? indices[0] & 255 : words[plan.primitiveWord + base + triangle];
+          assert.ok(primitive < counts[ref]);
+          assert.equal(bin, (ref % 2) * 2 + Number(ref % 3 === 0));
+          const identity = `${ref}/${primitive}`;
+          assert.equal(inspected.has(identity), false, "each original primitive appears once");
+          inspected.add(identity);
+          for (let corner = 0; corner < 3; corner++) {
+            const encoded = indices[corner];
+            assert.equal(encoded >>> 8, ref);
+            const alias = encoded & 255;
+            const original = provoking ? topologies[ref].reorder[alias] : alias;
+            const ordered = ref % 2 && corner > 0 ? 3 - corner : corner;
+            // Every source primitive in this fixture is the same oriented
+            // triangle. Donor alias numbering is deliberately not the oracle.
+            const firstOriginal = provoking ? topologies[ref].reorder[indices[0] & 255] : 0;
+            assert.equal(original, (firstOriginal + ordered) % 3, "source cyclic order and mirrored winding are preserved");
+          }
+        }
+      }
+      assert.equal(inspected.size, counts.reduce((sum, count) => sum + count, 0));
+      for (let i = 0; i < counts.length; i++) frozenView.setUint32(i * GPU_FRAME_INSTANCE_STRIDE + FRAME.generation, 6, true);
+      device.queue.writeBuffer(instances, 0, frozen);
+      const invalid = await run();
+      assert.notEqual(invalid[0], 0);
+      for (let bin = 0; bin < 4; bin++) assert.equal(invalid[16 + bin * 12 + 6], 0);
+      results.push({ provoking, inspected: inspected.size, staleInputRejected: true });
+    } finally {
+      resources.forEach((resource) => resource.destroy());
+    }
+  }
+  return { status: "passed", counts, results };
+}

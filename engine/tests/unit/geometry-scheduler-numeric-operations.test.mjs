@@ -1,42 +1,61 @@
 import assert from "node:assert/strict";
-import { createHash } from "node:crypto";
+import { webCookTransferFixture } from "../helpers/web-cook-transfer-fixture.mjs";
 import test from "node:test";
 
 const { GeometryPageSchedulerV1 } = await import("../../.test-dist/gpu/GeometryPageScheduler.js");
 const abi = await import("../../.test-dist/gpu/GeometryPageDemandAbiV1.js");
 
 function source(reads, generation, overrides = {}) {
-  const bytes = new Uint8Array(16).fill(7);
-  const hash = new Uint8Array(createHash("sha256").update(bytes).digest().subarray(0, 16));
-  const pageRecords = new Uint8Array(4 * 32);
-  for (let page = 0; page < 4; page++) pageRecords.set(hash, page * 32);
-  const descriptor = {
-    decodedPageBytes: 16, pageRecords, productId: new Uint8Array(32).fill(3), revision: 0,
-  };
+  const { descriptor, pages, hashes } = webCookTransferFixture(4, 0, 3);
   const result = (pageId) => ({
-    productId: descriptor.productId, revision: 0, pageId,
-    decodedHash128: hash, decodedPageHash128: hash, bytes: bytes.slice().buffer,
+    productId: descriptor.productId,
+    revision: 0,
+    pageId,
+    decodedHash128: hashes[pageId].subarray(0, 16),
+    decodedPageHash128: hashes[pageId].subarray(0, 16),
+    bytes: pages[pageId].slice().buffer,
+    queryBytes: descriptor.queryPages[pageId].slice().buffer
   });
   return {
-    descriptor, result,
-    async readPage(pageId) { reads.push([generation, pageId]); return result(pageId); },
-    release() {}, ...overrides,
+    descriptor,
+    result,
+    async readPage(pageId) {
+      reads.push([generation, pageId]);
+      return result(pageId);
+    },
+    release() {},
+    ...overrides
   };
 }
 
 function demand(generation, slot, pageId, priority = 10) {
   return {
-    productGeneration: generation, productTableSlot: slot, pageId, priority,
-    currentViewMissing: false, shadow: false, predictive: false,
+    productGeneration: generation,
+    productTableSlot: slot,
+    pageId,
+    priority,
+    currentViewMissing: false,
+    shadow: false,
+    predictive: false
   };
 }
 
 function packet(records) {
-  const bytes = new Uint8Array(16 + records.length * 16);
-  bytes.set(abi.packGeometryPageDemandHeaderV1({
-    attempted: records.length, capacity: records.length, overflow: 0, frameRevisionLow: 1,
-  }));
-  records.forEach((record, i) => bytes.set(abi.packGeometryPageDemandV1(record), 16 + i * 16));
+  const bytes = new Uint8Array(abi.GEOMETRY_PAGE_DEMAND_HEADER_BYTES + records.length * 16);
+  bytes.set(
+    abi.packGeometryPageDemandHeaderV1({
+      attempted: records.length,
+      capacity: records.length,
+      overflow: 0,
+      frameRevisionLow: 1,
+      usageAttempted: 0,
+      usageCapacity: 0,
+      usageOverflow: 0
+    })
+  );
+  records.forEach((record, i) =>
+    bytes.set(abi.packGeometryPageDemandV1(record), abi.GEOMETRY_PAGE_DEMAND_HEADER_BYTES + i * 16)
+  );
   return bytes;
 }
 
@@ -48,31 +67,53 @@ async function settle(scheduler) {
 }
 
 test("numeric operations preserve global insertion ties and dynamic Product read/upload fairness", async () => {
-  const reads = [], uploaded = [];
+  const reads = [],
+    uploaded = [];
   const scheduler = new GeometryPageSchedulerV1({
-    maxConcurrentReads: 1, maxInFlightBytes: 160, maxUploadBytesPerFrame: 160, adaptive: false,
+    maxConcurrentReads: 1,
+    maxInFlightBytes: 8192,
+    maxUploadBytesPerFrame: 8192,
+    adaptive: false
   });
   for (const generation of [0xfffffffe, 0x80000001, 2]) {
     scheduler.registerProduct(generation, generation, source(reads, generation));
   }
-  const first = 0xfffffffe, second = 0x80000001;
+  const first = 0xfffffffe,
+    second = 0x80000001;
   const pump = scheduler.pump;
   scheduler.pump = () => {}; // Arrange interleaved packets before read admission.
   for (const record of [
-    demand(first, first, 0), demand(second, second, 0),
-    demand(first, first, 1, 20), demand(second, second, 1, 20), demand(2, 2, 0),
-  ]) scheduler.ingestDemandReadback(packet([record]));
+    demand(first, first, 0),
+    demand(second, second, 0),
+    demand(first, first, 1, 20),
+    demand(second, second, 1, 20),
+    demand(2, 2, 0)
+  ])
+    scheduler.ingestDemandReadback(packet([record]));
   scheduler.pump = pump;
   scheduler.pump();
   await settle(scheduler);
-  const expected = [[first, 1], [second, 1], [2, 0], [first, 0], [second, 0]];
+  const expected = [
+    [first, 1],
+    [second, 1],
+    [2, 0],
+    [first, 0],
+    [second, 0]
+  ];
   assert.deepEqual(reads, expected);
   scheduler.drainStageBudget({
-    stagePage(_page, identity) { uploaded.push([identity.productGeneration, identity.pageId]); },
+    stagePage(_page, identity) {
+      uploaded.push([identity.productGeneration, identity.pageId]);
+    }
   });
-  // After the first upload, the stable fairness re-sort moves first/0 behind
-  // second/0. That relative order survives when their served counts tie again.
-  assert.deepEqual(uploaded, [[first, 1], [second, 1], [2, 0], [second, 0], [first, 0]]);
+  // Equal service counts return to global insertion order; urgency always wins.
+  assert.deepEqual(uploaded, [
+    [first, 1],
+    [second, 1],
+    [2, 0],
+    [first, 0],
+    [second, 0]
+  ]);
   assert.equal(scheduler.evidence().staged, uploaded.length, "staging reserves every accepted page");
   for (const [generation, pageId] of uploaded) {
     assert.equal(scheduler.state(generation, pageId), "submitted");
@@ -96,12 +137,23 @@ test("numeric operations preserve global insertion ties and dynamic Product read
 test("generation cancellation drops verified/retiring operations but retains residents; unregister releases source", async () => {
   let released = 0;
   const scheduler = new GeometryPageSchedulerV1({
-    maxConcurrentReads: 1, maxInFlightBytes: 64, maxUploadBytesPerFrame: 64, adaptive: false,
+    maxConcurrentReads: 1,
+    maxInFlightBytes: 8192,
+    maxUploadBytesPerFrame: 8192,
+    adaptive: false
   });
-  scheduler.registerProduct(3, 9, source([], 9, { release() { released++; } }));
+  scheduler.registerProduct(
+    3,
+    9,
+    source([], 9, {
+      release() {
+        released++;
+      }
+    })
+  );
   scheduler.ingestDemands([demand(9, 3, 0), demand(9, 3, 1), demand(9, 3, 2)]);
   await settle(scheduler);
-  scheduler.drainStageBudget({ stagePage() {} }, 32);
+  scheduler.drainStageBudget({ stagePage() {} }, 2 * 176);
   assert.equal(scheduler.state(9, 2), "upload-queued");
   scheduler.commitPublication(9, [0, 1]);
   scheduler.markRetiring(9, 0);
@@ -122,11 +174,16 @@ test("late cancelled IO cannot overwrite an operation with the same generation/p
   const old = source([], 9, {
     readPage(_pageId, readSignal) {
       signal = readSignal;
-      return new Promise((resolve) => { resolveRead = resolve; });
-    },
+      return new Promise((resolve) => {
+        resolveRead = resolve;
+      });
+    }
   });
   const scheduler = new GeometryPageSchedulerV1({
-    maxConcurrentReads: 1, maxInFlightBytes: 32, maxUploadBytesPerFrame: 32, adaptive: false,
+    maxConcurrentReads: 1,
+    maxInFlightBytes: 8192,
+    maxUploadBytesPerFrame: 8192,
+    adaptive: false
   });
   scheduler.registerProduct(3, 9, old);
   scheduler.ingestDemands([demand(9, 3, 0)]);
@@ -137,10 +194,14 @@ test("late cancelled IO cannot overwrite an operation with the same generation/p
   resolveRead(old.result(0));
   await settle(scheduler);
   assert.equal(scheduler.state(9, 0), "upload-queued");
-  assert.equal(scheduler.evidence().verifiedBytes, 16);
+  assert.equal(scheduler.evidence().verifiedBytes, 260);
   assert.equal(scheduler.evidence().lateResults, 1);
   const uploaded = [];
-  scheduler.drainStageBudget({ stagePage(_page, identity) { uploaded.push(identity.productTableSlot); } });
+  scheduler.drainStageBudget({
+    stagePage(_page, identity) {
+      uploaded.push(identity.productTableSlot);
+    }
+  });
   assert.deepEqual(uploaded, [4]);
   scheduler.unregisterProduct(9);
 });

@@ -1,7 +1,24 @@
+import type { GeometryPageReadPurpose } from "../geometry-product/GeometryProductV1.js";
+import { residentClusterPageByteBound } from "../geometry-product/ResidentClusterPage.js";
 import { locateImageItem, copyImagePayloadBinding } from "../ImageTexturePayload.js";
+import {
+  geometryAnalysisPeak,
+  importGeometryAnalysis,
+  preparedGeometryAnalysis,
+  type GeometryAnalysisTask,
+  type GeometryAnalysisResult,
+  type GeometryMetadataTask,
+  type GeometryMetadataResult,
+  type GeometryPackDirectory
+} from "../geometry-product/GeometryProductAnalysis.js";
+import {
+  captureWorkerGeometryDescriptor,
+  type GeometryProductDescriptorV1
+} from "../geometry-product/GeometryProductV1.js";
 import { AssetWorkerPool, assertAssetWorkerResult } from "./AssetWorkerPool.js";
 import {
   cookedGeometrySpans,
+  COOKED_GEOMETRY_PROTOCOL_VERSION,
   type CookedAssetResult,
   type CookedAssetTask,
   type CookedGeometryRegistration,
@@ -56,6 +73,15 @@ interface ImageDirectoryRegistration {
  * Temporary work is admitted before fetch; immutable returned/replay bytes are
  * caller-owned. Session cancellation terminates active tasks via the pool. */
 export class CookedAssetPreparation {
+  readonly #geometryAnalyses = new WeakMap<
+    GeometryProductDescriptorV1,
+    {
+      controller: AbortController;
+      promise: Promise<void>;
+      readers: number;
+      settled: boolean;
+    }
+  >();
   readonly #pool: AssetWorkerPool;
   readonly #decoderReservedBytes: number;
   readonly #credit: CookedAssetCredit;
@@ -77,6 +103,7 @@ export class CookedAssetPreparation {
   #task = 0;
   #disposed = false;
   readonly #sessions = new Map<string, AbortController>();
+  readonly #geometryRegistrations = new Map<string, CookedGeometryRegistration>();
   readonly #readyLeases = new Map<string, Set<ReturnType<typeof geometryReadyLease>>>();
   #encodedBytes = 0;
   #ioMs = 0;
@@ -127,10 +154,17 @@ export class CookedAssetPreparation {
       total: taskBytes,
       encoded: options.maxEncodedBytes ?? 16 * MiB,
       ready: 64 * MiB
-    });
+    }, () => this.#pool.releaseIdleRegistrations());
     this.#pool = new AssetWorkerPool({
       maxWorkers,
       maxInFlightEstimatedBytes: taskBytes,
+      maxRegistrationBytes: Math.min(64 * MiB, Math.floor(taskBytes / maxWorkers / 2)),
+      retainRegistration: (bytes) => this.#credit.tryAcquireTotal(bytes),
+      registrationPressure: () => this.#credit.evidence().waiting > 0,
+      acceptRegistrations: (result) => {
+        const batch = result as CookedGeometryBatchResult;
+        return batch.kind === "geometry-batch" && batch.results.every((entry) => entry.ok);
+      },
       discardResult: (result) => {
         if ((result as { version?: number } | null)?.version === 7) {
           closeImageTextureResult(result as ImageTextureResult);
@@ -145,7 +179,7 @@ export class CookedAssetPreparation {
           !Array.isArray(batch.results) ||
           batch.results.length !== input.tasks.length ||
           batch.results.length > 16 ||
-          batch.results.some((value) => !value || value.version !== 6 || typeof value.ok !== "boolean")
+          batch.results.some((value) => !value || value.version !== COOKED_GEOMETRY_PROTOCOL_VERSION || typeof value.ok !== "boolean")
         ) {
           throw new Error("Invalid geometry batch receipt");
         }
@@ -180,6 +214,136 @@ export class CookedAssetPreparation {
     });
   }
 
+  /** Parse/verify packed metadata and derive all shared CPU directories off the
+   * UI thread. The caller retains input; only the admitted snapshot transfers. */
+  async openGeometryMetadata(
+    bytes: Uint8Array,
+    signal?: AbortSignal
+  ): Promise<
+    GeometryPackDirectory & {
+      readonly descriptor: GeometryProductDescriptorV1;
+    }
+  > {
+    if (bytes.byteLength < 256 || bytes.byteLength > 64 * MiB)
+      throw new RangeError("Geometry metadata input exceeds capacity");
+    const session = this.openSession();
+    const combined = this.#signal(session, signal);
+    const peak = bytes.byteLength * 12 + 2 * MiB;
+    let release: (() => void) | undefined;
+    try {
+      release = await this.#credit.acquire({ total: peak, encoded: 0, ready: 0 }, 0, combined);
+      const input = new Uint8Array(bytes).buffer;
+      const task: GeometryMetadataTask = {
+        version: 9,
+        kind: "geometry-metadata",
+        session,
+        task: ++this.#task,
+        bytes: input
+      };
+      const result = await this.#pool.submit<GeometryMetadataTask, GeometryMetadataResult>({
+        request: task,
+        transfer: [input],
+        estimatedPeakBytes: peak,
+        priority: 0,
+        signal: combined,
+        retireWorker: peak > 8 * MiB
+      });
+      this.#assertSession(session, combined);
+      assertAssetWorkerResult(result);
+      if (
+        result.version !== 9 ||
+        result.kind !== task.kind ||
+        result.session !== session ||
+        result.task !== task.task
+      )
+        throw new Error("Geometry metadata parse receipt identity mismatch");
+      if (!result.ok) throw new Error(result.message);
+      const descriptor = captureWorkerGeometryDescriptor(result, result.descriptor);
+      // Preserve the exact Worker receipt provenance; no caller-created result
+      // is accepted as a substitute for independent validation.
+      importGeometryAnalysis(result, descriptor);
+      return Object.freeze({ ...result.directory, descriptor });
+    } finally {
+      release?.();
+      this.closeSession(session);
+    }
+  }
+
+  /** Shared immutable metadata analysis; independent cancellation removes one
+   * waiter. The Worker is cancelled only when its last pending reader leaves. */
+  async prepareGeometryDescriptor(
+    descriptor: GeometryProductDescriptorV1,
+    signal?: AbortSignal
+  ): Promise<void> {
+    signal?.throwIfAborted();
+    if (preparedGeometryAnalysis(descriptor)) return;
+    let entry = this.#geometryAnalyses.get(descriptor);
+    if (!entry) {
+      const controller = new AbortController();
+      const session = this.openSession();
+      const combined = this.#signal(session, controller.signal);
+      const task: GeometryAnalysisTask = {
+        version: 8,
+        kind: "geometry-analysis",
+        session,
+        task: ++this.#task,
+        descriptor
+      };
+      const peak = geometryAnalysisPeak(descriptor);
+      const owned = { controller, readers: 0, settled: false, promise: Promise.resolve() };
+      owned.promise = (async () => {
+        let release: (() => void) | undefined;
+        try {
+          release = await this.#credit.acquire({ total: peak, encoded: 0, ready: 0 }, 0, combined);
+          const result = await this.#pool.submit<GeometryAnalysisTask, GeometryAnalysisResult>({
+            request: task,
+            transfer: [],
+            estimatedPeakBytes: peak,
+            priority: 0,
+            signal: combined,
+            // Small directories share persistent Workers; large cold analyses
+            // release their high-water JS heap instead of hiding retained RAM.
+            retireWorker: peak > 8 * MiB
+          });
+          this.#assertSession(session, combined);
+          assertAssetWorkerResult(result);
+          if (
+            result.version !== 8 ||
+            result.kind !== task.kind ||
+            result.session !== session ||
+            result.task !== task.task
+          )
+            throw new Error("Geometry metadata analysis task identity mismatch");
+          importGeometryAnalysis(result, descriptor);
+        } finally {
+          owned.settled = true;
+          release?.();
+          this.closeSession(session);
+          if (this.#geometryAnalyses.get(descriptor) === owned) this.#geometryAnalyses.delete(descriptor);
+        }
+      })();
+      void owned.promise.catch(() => undefined);
+      this.#geometryAnalyses.set(descriptor, owned);
+      entry = owned;
+    }
+    const owned = entry;
+    owned.readers++;
+    try {
+      await new Promise<void>((resolve, reject) => {
+        const abort = () =>
+          reject(signal?.reason ?? new DOMException("Geometry metadata reader aborted", "AbortError"));
+        signal?.addEventListener("abort", abort, { once: true });
+        void owned.promise.then(resolve, reject).finally(() => signal?.removeEventListener("abort", abort));
+        if (signal?.aborted) abort();
+      });
+    } finally {
+      if (--owned.readers === 0 && !owned.settled) {
+        if (this.#geometryAnalyses.get(descriptor) === owned) this.#geometryAnalyses.delete(descriptor);
+        owned.controller.abort(new Error("Last Geometry metadata reader retired"));
+      }
+    }
+  }
+
   openSession(): string {
     if (this.#disposed) {
       throw new Error("Cooked preparation is disposed");
@@ -200,6 +364,7 @@ export class CookedAssetPreparation {
   }
 
   closeSession(session: string): void {
+    this.#geometryRegistrations.delete(session);
     this.#accessObservers.delete(session);
     this.#sessions.get(session)?.abort();
     for (const lease of this.#imageLeases.get(session) ?? []) {
@@ -873,19 +1038,30 @@ export class CookedAssetPreparation {
     pageIds: ArrayLike<number>,
     signal?: AbortSignal,
     priority: 0 | 1 | 2 = 1,
-    locations?: CookedAssetTask["span"]["locations"]
+    locations?: CookedAssetTask["span"]["locations"],
+    purpose: GeometryPageReadPurpose = "query"
   ): Promise<readonly GeometryPageProductV1[]> {
-    const spans = cookedGeometrySpans(registration.pages, pageIds, 8 * MiB);
+    const spans = cookedGeometrySpans(registration.pages, pageIds, 8 * MiB, purpose);
     if (pageIds.length > 64) {
       throw new RangeError("Cooked geometry batch exceeds 64 complete pages");
     }
     const pages = new Map<number, GeometryPageProductV1>();
     const combined = this.#signal(session, signal);
+    const previousRegistration = this.#geometryRegistrations.get(session);
+    if (previousRegistration && previousRegistration !== registration) {
+      throw new Error("Geometry session cannot replace its immutable registration");
+    }
+    this.#geometryRegistrations.set(session, registration);
     const query = geometryQueryIndex(registration.descriptor);
     const pageCharge = (pageId: number) => {
       const page = registration.pages[pageId]!;
       const clusters = query.view.getUint32(query.pages + pageId * 48 + 36, true);
-      return page.decodedBytes + page.query.decodedBytes + clusters * 40 + page.groupCount * 24;
+      return (
+        page.decodedBytes +
+        residentClusterPageByteBound(registration.descriptor, pageId) +
+        (purpose === "query" ? page.query.decodedBytes + clusters * 40 : 0) +
+        page.groupCount * 24 + clusters * 8
+      );
     };
     const decodedBytes = spans.reduce(
       (bytes, span) => bytes + span.pageIds.reduce((sum, id) => sum + pageCharge(id), 0),
@@ -927,6 +1103,8 @@ export class CookedAssetPreparation {
           {
             ...header,
             kind: "geometry",
+            purpose,
+            pages: span.pageIds.map((id) => registration.pages[id]!),
             span: locations
               ? { ...span, locations: locations.filter((location) => span.pageIds.includes(location.pageId)) }
               : span
@@ -945,6 +1123,7 @@ export class CookedAssetPreparation {
           const descriptor = registration.descriptor;
           if (
             value.pageId !== pageId ||
+            (purpose === "query" && value.queryBytes === undefined) ||
             value.bytes.byteLength !== registration.pages[pageId]!.decodedBytes ||
             value.integrity !== (registration.verifyPageSha256 ? "decoded-sha256" : "encoded-crc32") ||
             (registration.verifyPageSha256 && !/^[0-9a-f]{64}$/u.test(value.decodedPageHash128 ?? ""))
@@ -1047,11 +1226,12 @@ export class CookedAssetPreparation {
   }
   #header(session: string): CookedTaskHeader {
     this.#assertSession(session);
-    return { version: 6, session, epoch: 1, task: ++this.#task };
+    return { version: COOKED_GEOMETRY_PROTOCOL_VERSION, session, epoch: 1, task: ++this.#task };
   }
   readonly #geometryFrontier: {
     task: CookedAssetTask;
     bytes: number;
+    registration?: { key: string; value: CookedGeometryRegistration; bytes: number };
     priority: 0 | 1 | 2;
     signal: AbortSignal;
     resolve: (result: CookedAssetResult) => void;
@@ -1075,7 +1255,8 @@ export class CookedAssetPreparation {
           )
         : 0;
       this.#geometryFrontier.push({
-        task: { ...task, registration: value },
+        task,
+        registration: value && registration ? { key: registration.key, value, bytes: metadataBytes } : undefined,
         bytes: bytes + metadataBytes,
         priority,
         signal,
@@ -1125,7 +1306,13 @@ export class CookedAssetPreparation {
             abort.signal
           );
           const result = await this.#pool.submit<CookedGeometryBatch, CookedGeometryBatchResult>({
-            request: { version: 6, kind: "geometry-batch", tasks: batch.map((entry) => entry.task) },
+            request: { version: COOKED_GEOMETRY_PROTOCOL_VERSION, kind: "geometry-batch", tasks: batch.map((entry) => entry.task) },
+            registrations: [...new Map(batch.flatMap((entry) => {
+              if (!entry.registration) return [];
+              const { key, bytes, value } = entry.registration;
+              return [[key, { key, bytes, value: { descriptor: value.descriptor, url: value.url,
+                init: value.init, verifyPageSha256: value.verifyPageSha256 } }] as const];
+            })).values()],
             transfer: [],
             estimatedPeakBytes: bytes,
             priority: first.priority,

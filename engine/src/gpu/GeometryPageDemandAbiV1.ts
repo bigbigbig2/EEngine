@@ -1,5 +1,5 @@
-export const GEOMETRY_PAGE_DEMAND_ABI_VERSION = 1;
-export const GEOMETRY_PAGE_DEMAND_HEADER_BYTES = 16;
+export const GEOMETRY_PAGE_DEMAND_ABI_VERSION = 2;
+export const GEOMETRY_PAGE_DEMAND_HEADER_BYTES = 32;
 export const GEOMETRY_PAGE_DEMAND_RECORD_BYTES = 16;
 export const GEOMETRY_PAGE_DEMAND_MAX_PRIORITY = 0xffff;
 export const GEOMETRY_PAGE_DEMAND_FLAG_CURRENT_VIEW_MISSING = 1 << 16;
@@ -10,9 +10,10 @@ export const GEOMETRY_PAGE_DEMAND_DEFAULT_FLAGS_V1 = 0x0001ffff;
 export const GEOMETRY_PAGE_DEMAND_FLAGS_MASK = 0x000f0000;
 /** Readback ring upper bound for one bounded demand queue. */
 export const GEOMETRY_PAGE_DEMAND_MAX_QUEUE_BYTES_V1 = 256 * 1024;
-export const GEOMETRY_PAGE_DEMAND_MAX_RECORD_CAPACITY_V1 =
+export const GEOMETRY_PAGE_DEMAND_MAX_RECORD_CAPACITY_V1 = Math.floor(
   (GEOMETRY_PAGE_DEMAND_MAX_QUEUE_BYTES_V1 - GEOMETRY_PAGE_DEMAND_HEADER_BYTES) /
-  GEOMETRY_PAGE_DEMAND_RECORD_BYTES;
+    (2 * GEOMETRY_PAGE_DEMAND_RECORD_BYTES)
+);
 /** Product-local request mask header: attempted, unique, duplicate, overflow. */
 export const GEOMETRY_PAGE_DEMAND_MASK_HEADER_BYTES_V1 = 16;
 export const GEOMETRY_PAGE_DEMAND_MASK_WORD_BYTES_V1 = 4;
@@ -29,6 +30,8 @@ export interface GeometryPageDemandV1 {
   readonly predictive: boolean;
   /** Usage feedback updates residency age without scheduling source IO. */
   readonly residentUsage?: boolean;
+  /** CPU exact-query contribution; transport GPU flags remain unchanged. */
+  readonly query?: boolean;
 }
 
 export interface GeometryPageDemandQueueHeaderV1 {
@@ -36,6 +39,9 @@ export interface GeometryPageDemandQueueHeaderV1 {
   readonly capacity: number;
   readonly overflow: 0 | 1;
   readonly frameRevisionLow: number;
+  readonly usageAttempted: number;
+  readonly usageCapacity: number;
+  readonly usageOverflow: 0 | 1;
 }
 
 export interface GeometryPageDemandQueueStateV1 {
@@ -43,6 +49,9 @@ export interface GeometryPageDemandQueueStateV1 {
   capacity: number;
   overflow: 0 | 1;
   frameRevisionLow: number;
+  usageAttempted: number;
+  usageCapacity: number;
+  usageOverflow: 0 | 1;
   readonly records: GeometryPageDemandV1[];
 }
 
@@ -146,26 +155,32 @@ export function packGeometryPageDemandHeaderV1(
   header: GeometryPageDemandQueueHeaderV1
 ): Uint8Array<ArrayBuffer> {
   validateHeader(header);
-  const bytes = new Uint8Array(16),
+  const bytes = new Uint8Array(GEOMETRY_PAGE_DEMAND_HEADER_BYTES),
     view = new DataView(bytes.buffer);
   view.setUint32(0, header.attempted, true);
   view.setUint32(4, header.capacity, true);
   view.setUint32(8, header.overflow, true);
   view.setUint32(12, header.frameRevisionLow, true);
+  view.setUint32(16, header.usageAttempted, true);
+  view.setUint32(20, header.usageCapacity, true);
+  view.setUint32(24, header.usageOverflow, true);
   return bytes;
 }
 export function unpackGeometryPageDemandHeaderV1(
   bytes: Uint8Array,
   byteOffset = 0
 ): GeometryPageDemandQueueHeaderV1 {
-  if (byteOffset < 0 || byteOffset + 16 > bytes.byteLength)
+  if (byteOffset < 0 || byteOffset + GEOMETRY_PAGE_DEMAND_HEADER_BYTES > bytes.byteLength)
     throw new RangeError("GeometryPageDemand header range is invalid");
-  const view = new DataView(bytes.buffer, bytes.byteOffset + byteOffset, 16),
+  const view = new DataView(bytes.buffer, bytes.byteOffset + byteOffset, GEOMETRY_PAGE_DEMAND_HEADER_BYTES),
     header = Object.freeze({
       attempted: view.getUint32(0, true),
       capacity: view.getUint32(4, true),
       overflow: view.getUint32(8, true) as 0 | 1,
-      frameRevisionLow: view.getUint32(12, true)
+      frameRevisionLow: view.getUint32(12, true),
+      usageAttempted: view.getUint32(16, true),
+      usageCapacity: view.getUint32(20, true),
+      usageOverflow: view.getUint32(24, true) as 0 | 1
     });
   validateHeader(header);
   return header;
@@ -178,19 +193,30 @@ export function createGeometryPageDemandQueueV1(
   assertU32(capacity, "demand capacity");
   assertU32(frameRevisionLow, "frame revision");
   if (capacity === 0) throw new RangeError("demand capacity must be positive");
-  return { attempted: 0, capacity, overflow: 0, frameRevisionLow, records: [] };
+  return {
+    attempted: 0,
+    capacity,
+    overflow: 0,
+    frameRevisionLow,
+    usageAttempted: 0,
+    usageCapacity: capacity,
+    usageOverflow: 0,
+    records: []
+  };
 }
 export function reserveGeometryPageDemandV1(
   state: GeometryPageDemandQueueStateV1,
   record: GeometryPageDemandV1
 ): boolean {
   validateDemand(record);
-  if (state.attempted < 0xffffffff) state.attempted++;
-  if (state.records.length >= state.capacity) {
-    state.overflow = 1;
+  const usage = !!record.residentUsage;
+  const count = usage ? state.usageAttempted++ : state.attempted++;
+  if (count >= (usage ? state.usageCapacity : state.capacity)) {
+    if (usage) state.usageOverflow = 1;
+    else state.overflow = 1;
     return false;
   }
-  (state.records as GeometryPageDemandV1[]).push(Object.freeze({ ...record }));
+  state.records.push(Object.freeze({ ...record }));
   return true;
 }
 export function geometryPageDemandMaskWordCountV1(pageCount: number): number {
@@ -256,8 +282,10 @@ export class GeometryPageDemandBatchV1 {
   }
 
   decodeRecords(bytes: Uint8Array, header: GeometryPageDemandQueueHeaderV1): void {
-    const count = Math.min(header.attempted, header.capacity);
-    if (16 + count * 16 > bytes.byteLength) {
+    const misses = Math.min(header.attempted, header.capacity);
+    const usages = Math.min(header.usageAttempted, header.usageCapacity);
+    const count = misses + usages;
+    if (GEOMETRY_PAGE_DEMAND_HEADER_BYTES + (header.capacity + usages) * 16 > bytes.byteLength) {
       throw new RangeError("GeometryPageDemand readback is truncated");
     }
     this.reset(count);
@@ -265,11 +293,15 @@ export class GeometryPageDemandBatchV1 {
     const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
     for (let index = 0; index < this.count; index++) {
       const at = index * 4;
-      const offset = 16 + index * 16;
+      const sourceIndex = index < misses ? index : header.capacity + index - misses;
+      const offset = GEOMETRY_PAGE_DEMAND_HEADER_BYTES + sourceIndex * 16;
       const slot = view.getUint32(offset, true);
       const generation = view.getUint32(offset + 4, true);
       const pageId = view.getUint32(offset + 8, true);
       const packed = view.getUint32(offset + 12, true);
+      if (((packed & GEOMETRY_PAGE_DEMAND_FLAG_RESIDENT_USAGE) !== 0) !== index >= misses) {
+        throw new RangeError("Geometry feedback record is in the wrong queue");
+      }
       if ((packed & ~(GEOMETRY_PAGE_DEMAND_FLAGS_MASK | GEOMETRY_PAGE_DEMAND_MAX_PRIORITY)) !== 0) {
         throw new RangeError("GeometryPageDemand reserved priority/flags bits are non-zero");
       }
@@ -415,8 +447,12 @@ function validateHeader(header: GeometryPageDemandQueueHeaderV1): void {
   assertU32(header.attempted, "demand attempted");
   assertU32(header.capacity, "demand capacity");
   assertU32(header.frameRevisionLow, "frame revision");
+  assertU32(header.usageAttempted, "usage attempted");
+  assertU32(header.usageCapacity, "usage capacity");
   if (
     (header.overflow !== 0 && header.overflow !== 1) ||
+    (header.usageOverflow !== 0 && header.usageOverflow !== 1) ||
+    header.capacity + header.usageCapacity > 2 * GEOMETRY_PAGE_DEMAND_MAX_RECORD_CAPACITY_V1 ||
     header.attempted < 0 ||
     header.attempted > 0xffffffff
   )

@@ -13,7 +13,7 @@ import { planWorldRayMaterials } from "../../.test-dist/render/rayquery/WorldRay
 import { validateWorldRayBindings } from "../../.test-dist/render/rayquery/WorldRayBindings.js";
 import { VIRTUAL_TEXTURE_FEEDBACK_WGSL } from "../../.test-dist/shaders/virtual_texture.js";
 import { evaluationImageKernels } from "./texture-fixture.mjs";
-import { openOegPackV5, MemoryRangeReadablePackV5 } from "../../.test-dist/assets/OegPackV5.js";
+import { openOegPackV6, MemoryRangeReadablePackV6 } from "../../.test-dist/assets/OegPackV6.js";
 import { descriptorFromOegPack } from "../../.test-dist/assets/geometry-product/OegPackProductProvider.js";
 import { geometryQueryCut } from "../../.test-dist/gpu/GeometryQueryCut.js";
 import { planWorldRayBvh } from "../../.test-dist/render/rayquery/WorldRayBvhLayout.js";
@@ -51,7 +51,7 @@ export async function runSurfelGiBindingsGpu(device) {
         if (geometryProducts.has(model.geometry)) continue;
         const geometry = await release.json(model.geometry, 8 * 1024 ** 2);
         const metadata = await release.read(geometry.metadata, 64 * 1024 ** 2);
-        const pack = await openOegPackV5(new MemoryRangeReadablePackV5(metadata));
+        const pack = await openOegPackV6(new MemoryRangeReadablePackV6(metadata));
         const descriptor = descriptorFromOegPack(pack),
           cut = geometryQueryCut(descriptor);
         geometryProducts.set(model.geometry, { cut, descriptor });

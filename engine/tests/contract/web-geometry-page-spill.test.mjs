@@ -107,6 +107,8 @@ class FakeFile {
   async arrayBuffer() {
     return this.bytes.slice(0);
   }
+  get size() { return this.bytes.byteLength; }
+  slice(begin, end) { return new FakeFile(this.bytes.slice(begin, end)); }
 }
 class FakeWritable {
   constructor(handle) {
@@ -241,6 +243,21 @@ test("OPFS envelope re-reads exact bytes and rejects corruption", async () => {
   await assert.rejects(() => store.read(key()), /artifact|checksum|invalid/i);
   await store.dispose();
   assert.equal(store.evidence().ownerCount, 0);
+});
+
+test("render spill reads authenticate G independently while exact Query corruption remains rejected", async () => {
+  const directory = new FakeDirectory();
+  const store = new OpfsWebGeometryPageSpillStoreV1({ directory, maxBytes: 2 * (262144 + 240) });
+  await store.put({ ...key(), decodedHash128: new Uint8Array(16), bytes: page(3), queryBytes: new ArrayBuffer(64) });
+  const [name, encoded] = [...directory.files][0];
+  new Uint8Array(encoded)[encoded.byteLength - 1] ^= 1;
+  const render = await store.readRender(key());
+  assert.equal(render.bytes.byteLength, 262144);
+  assert.equal("queryBytes" in render, false);
+  await assert.rejects(store.read(key()), /Query artifact checksum/);
+  new Uint8Array(encoded)[176] ^= 1;
+  await assert.rejects(store.readRender(key()), /payload checksum/);
+  await store.dispose();
 });
 
 test("page spill keys are stable and include the runtime generation", () => {

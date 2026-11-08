@@ -837,7 +837,7 @@ export async function runGeometryBudgetedResidencyGpuOracle(device) {
         demandRead.unmap();
         assert.equal(shadowWords[4] + shadowWords[6], 0, "Shadow work must retain complete resident cut");
         const shadowCounts = [0, 0];
-        for (let index = 0; index < shadowWords[1]; index++) shadowCounts[shadowWords[8 + index * 6]]++;
+        for (let index = 0; index < shadowWords[1]; index++) shadowCounts[shadowWords[8 + index * 10]]++;
         assert.ok(
           (cleanShadow ? shadowWords[1] === 0 : shadowCounts[activeInstance] >= 1) &&
             shadowCounts[1 - activeInstance] === 0,
@@ -857,7 +857,7 @@ export async function runGeometryBudgetedResidencyGpuOracle(device) {
         }
         assert.equal(words[4] + words[6], 0, "pressure produced invalid/overflow work");
         const counts = [0, 0];
-        for (let index = 0; index < words[1]; index++) counts[words[8 + index * 6]]++;
+        for (let index = 0; index < words[1]; index++) counts[words[8 + index * 10]]++;
         assert.ok(
           counts[activeInstance] >= 1 && counts[1 - activeInstance] === 0,
           "coarse coverage lost an accepted instance"

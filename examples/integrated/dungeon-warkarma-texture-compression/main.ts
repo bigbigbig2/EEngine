@@ -408,7 +408,6 @@ function snapshot() {
       bloom: renderer?.bloom_enabled ?? false,
       jitter: renderer?.temporalJitterActive ?? false,
       hzb: renderer?.packed_visibility_hzb_enabled ?? false,
-      cone: renderer?.packed_visibility_cone_enabled ?? false,
       sse: renderer?.packed_visibility_sse_threshold ?? null,
       renderScale: renderer?.internal_resolution_scale ?? null,
       controls: controls
@@ -1356,12 +1355,6 @@ const effectSwitches = [
     "hzb",
     (r: Renderer, v: boolean) => {
       r.packed_visibility_hzb_enabled = v;
-    }
-  ],
-  [
-    "cone",
-    (r: Renderer, v: boolean) => {
-      r.packed_visibility_cone_enabled = v;
     }
   ]
 ] as const;

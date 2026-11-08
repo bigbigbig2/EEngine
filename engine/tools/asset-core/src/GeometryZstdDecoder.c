@@ -5,6 +5,9 @@
 
 static union { uint64_t alignment; unsigned char bytes[262144]; } workspace;
 
+#ifdef __cplusplus
+extern "C"
+#endif
 int geometry_zstd_decode(const void* input, unsigned bytes, void* output, unsigned decoded) {
     ZSTD_FrameHeader header;
     if (!input || !output || bytes == 0 || bytes > 524288 || decoded == 0 || decoded > 524288) return -1;

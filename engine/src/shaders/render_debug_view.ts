@@ -7,7 +7,9 @@ import { XE_GTAO_DIRECTIONAL_WGSL } from "../render/ao/XeGtaoDirectionalAbi.js";
  */
 
 import { GPU_SHADING_MATERIAL_WGSL } from "../gpu/GpuShadingMaterialAbi.js";
-import { GPU_MESHLET_RASTER_WORK_WGSL } from "../gpu/GpuMeshletRasterWorkAbi.js";
+import { RESIDENT_CLUSTER_WGSL } from "../gpu/ResidentClusterAbi.js";
+import { GPU_INSTANCE_RECORD_WGSL } from "../gpu/GpuInstanceAbi.js";
+import { GPU_FRAME_INSTANCE_WGSL } from "../gpu/GpuFrameInstanceAbi.js";
 import { GPU_SHADING_SURFACE_LITE_WGSL } from "../gpu/GpuComputeMaterialAbi.js";
 import { GPU_HDR_FORMAT } from "../gpu/GpuHdrAbi.js";
 import { GPU_COMPUTE_MATERIAL_ABI_WGSL } from "../gpu/GpuComputeMaterialAbi.js";
@@ -165,44 +167,25 @@ fn fs_main(@builtin(position) position: vec4f) -> @location(0) vec4f {
 }
 `;
 
-/** Fullscreen read-only VisibilityKey/MeshletWork view; no atomics or extra GPU capability. */
+/** Descriptor identity survives packet scratch reuse. */
 export const MESHLET_ID_DEBUG_WGSL = /* wgsl */ `
 ${FULLSCREEN_PASS_VERTEX_WGSL}
 ${DEBUG_VIEW_SETTINGS_WGSL}
 ${GPU_VISIBILITY_KEY_WGSL}
-${GPU_MESHLET_RASTER_WORK_WGSL}
+${RESIDENT_CLUSTER_WGSL}
 ${DEBUG_VIEW_COORDINATE_WGSL}
 ${DEBUG_HASH_WGSL}
-
 @group(0) @binding(0) var visibility_keys: texture_2d<u32>;
-@group(0) @binding(1) var<storage, read> meshlet_work: EEngineMeshletWorkQueueRead;
+@group(0) @binding(1) var<storage, read> descriptors: array<u32>;
 @group(0) @binding(2) var<uniform> settings: DebugViewSettings;
-
-@fragment
-fn fs_main(@builtin(position) position: vec4f) -> @location(0) vec4f {
+@fragment fn fs_main(@builtin(position) position: vec4f) -> @location(0) vec4f {
   let coordinate = source_coordinate(position.xy, textureDimensions(visibility_keys));
-  let key = textureLoad(visibility_keys, coordinate, 0).r;
-  if !eengine_visibility_key_is_valid(key) {
-    return vec4f(0.0, 0.0, 0.0, 1.0);
-  }
-  let decoded = eengine_visibility_key_decode(key);
-  let slot = decoded.meshlet_work_slot;
-  if meshlet_work.header.generation == 0u ||
-    slot >= min(meshlet_work.header.written_count, meshlet_work.header.capacity) ||
-    slot >= arrayLength(&meshlet_work.elements) {
-    return vec4f(1.0, 0.0, 1.0, 1.0);
-  }
-  let work = meshlet_work.elements[slot];
-  if (work.packed_profile_lod >> 24u) != EENGINE_VISIBILITY_KEY_PARTITION {
-    return vec4f(1.0, 0.0, 1.0, 1.0);
-  }
-  let hash = avalanche_hash(work.meshlet_slot ^ avalanche_hash(work.geometry_slot + 0x9e3779b9u));
-  let hue = f32(hash & 65535u) / 65535.0;
-  let saturation = 0.72 + 0.23 * f32((hash >> 16u) & 255u) / 255.0;
-  let value = 0.55 + 0.27 * f32((hash >> 24u) & 255u) / 255.0;
-  let phase = fract(hue + vec3f(0.0, 2.0 / 3.0, 1.0 / 3.0));
-  let rgb = clamp(abs(phase * 6.0 - 3.0) - 1.0, vec3f(0.0), vec3f(1.0));
-  return vec4f(value * mix(vec3f(1.0), rgb, saturation), 1.0);
+  let decoded = eengine_visibility_key_decode(textureLoad(visibility_keys, coordinate, 0).xy);
+  if decoded.empty != 0u { return vec4f(0.0, 0.0, 0.0, 1.0); }
+  if decoded.valid == 0u || decoded.descriptor_slot >= descriptors[0] { return vec4f(1.0, 0.0, 1.0, 1.0); }
+  let cluster = resident_cluster_read(&descriptors, decoded.descriptor_slot);
+  let hash = avalanche_hash(cluster.cluster ^ avalanche_hash(cluster.product + 0x9e3779b9u));
+  return vec4f(0.15 + vec3f(f32(hash & 255u), f32((hash >> 8u) & 255u), f32((hash >> 16u) & 255u)) / 255.0 * 0.65, 1.0);
 }
 `;
 
@@ -365,125 +348,43 @@ struct SurfaceDebugMode { value: vec4u, }
 
 export const PACKED_VISIBILITY_DEBUG_RESOLVE_WGSL = /* wgsl */ `
 ${FULLSCREEN_PASS_VERTEX_WGSL}
-
 ${GPU_VISIBILITY_KEY_WGSL}
-${GPU_MESHLET_RASTER_WORK_WGSL}
+${RESIDENT_CLUSTER_WGSL}
+${GPU_INSTANCE_RECORD_WGSL}
+${GPU_FRAME_INSTANCE_WGSL}
 ${GPU_SHADING_MATERIAL_WGSL}
-${GPU_VISIBILITY_DEBUG_STATUS_WGSL}
-
-struct R4DebugResolveSettings {
-  output_size: vec2u,
-  meshlet_record_count: u32,
-  instance_record_count: u32,
-  geometry_record_count: u32,
-  material_capacity: u32,
-  debug_mode: u32,
-  _pad1: u32,
+struct R5DebugSettings {
+  output_size: vec2u, meshlet_record_count: u32, instance_record_count: u32,
+  geometry_record_count: u32, material_capacity: u32, debug_mode: u32, reserved: u32,
 }
-
 @group(0) @binding(0) var visibility_keys: texture_2d<u32>;
-@group(0) @binding(1) var<storage, read> debug_meshlet_work: EEngineMeshletWorkQueueRead;
-@group(0) @binding(2) var<storage, read> debug_materials: array<EEngineShadingMaterialRecord>;
-@group(0) @binding(3) var<uniform> settings: R4DebugResolveSettings;
-
+@group(0) @binding(1) var<storage, read> descriptors: array<u32>;
+@group(0) @binding(2) var<storage, read> materials: array<EEngineShadingMaterialRecord>;
+@group(0) @binding(3) var<uniform> settings: R5DebugSettings;
+@group(0) @binding(4) var<storage, read> instances: array<EEngineFrameInstanceRecord>;
+@group(0) @binding(5) var<storage, read> frame: ViewClusterQueueRead;
 ${DEBUG_VIEW_COORDINATE_WGSL}
 ${DEBUG_HASH_WGSL}
-
-fn debug_failure_color(status: u32) -> vec3f {
-  if status == EENGINE_VIS_DEBUG_EMPTY {
-    return vec3f(${GPU_VISIBILITY_DEBUG_COLORS.Empty.join(", ")});
-  }
-  if status == EENGINE_VIS_DEBUG_INVALID_KEY {
-    return vec3f(${GPU_VISIBILITY_DEBUG_COLORS.InvalidKey.join(", ")});
-  }
-  if status == EENGINE_VIS_DEBUG_RASTER_WORK_OOB {
-    return vec3f(${GPU_VISIBILITY_DEBUG_COLORS.MeshletWorkOutOfRange.join(", ")});
-  }
-  if status == EENGINE_VIS_DEBUG_MESHLET_OOB {
-    return vec3f(${GPU_VISIBILITY_DEBUG_COLORS.MeshletOutOfRange.join(", ")});
-  }
-  if status == EENGINE_VIS_DEBUG_TRIANGLE_OOB {
-    return vec3f(${GPU_VISIBILITY_DEBUG_COLORS.TriangleOutOfRange.join(", ")});
-  }
-  if status == EENGINE_VIS_DEBUG_INSTANCE_OOB {
-    return vec3f(${GPU_VISIBILITY_DEBUG_COLORS.InstanceOutOfRange.join(", ")});
-  }
-  if status == EENGINE_VIS_DEBUG_GEOMETRY_OOB {
-    return vec3f(${GPU_VISIBILITY_DEBUG_COLORS.GeometryOutOfRange.join(", ")});
-  }
-  if status == EENGINE_VIS_DEBUG_MATERIAL_OOB {
-    return vec3f(${GPU_VISIBILITY_DEBUG_COLORS.MaterialOutOfRange.join(", ")});
-  }
-  if status == EENGINE_VIS_DEBUG_MATERIAL_INVALID {
-    return vec3f(${GPU_VISIBILITY_DEBUG_COLORS.MaterialRecordInvalid.join(", ")});
-  }
-  if status == EENGINE_VIS_DEBUG_INACTIVE_INSTANCE {
-    return vec3f(${GPU_VISIBILITY_DEBUG_COLORS.InactiveInstance.join(", ")});
-  }
-  if status == EENGINE_VIS_DEBUG_IDENTITY_MISMATCH {
-    return vec3f(${GPU_VISIBILITY_DEBUG_COLORS.IdentityMismatch.join(", ")});
-  }
-  return vec3f(${GPU_VISIBILITY_DEBUG_COLORS.BlendMaterial.join(", ")});
-}
-
-fn fail(status: u32) -> vec4f {
-  return vec4f(debug_failure_color(status), 1.0);
-}
-
-@fragment
-fn fs_main(@builtin(position) position: vec4f) -> @location(0) vec4f {
+@fragment fn fs_main(@builtin(position) position: vec4f) -> @location(0) vec4f {
   let coordinate = source_coordinate(position.xy, textureDimensions(visibility_keys));
-  let key = textureLoad(visibility_keys, coordinate, 0).r;
-  if eengine_visibility_key_is_empty(key) {
-    return fail(EENGINE_VIS_DEBUG_EMPTY);
-  }
-  if !eengine_visibility_key_is_valid(key) {
-    return fail(EENGINE_VIS_DEBUG_INVALID_KEY);
-  }
-
+  let key = textureLoad(visibility_keys, coordinate, 0).xy;
   let decoded = eengine_visibility_key_decode(key);
-  let meshlet_work_slot = decoded.meshlet_work_slot;
-  if debug_meshlet_work.header.generation == 0u ||
-    meshlet_work_slot >= min(debug_meshlet_work.header.written_count,
-      debug_meshlet_work.header.capacity) ||
-    meshlet_work_slot >= arrayLength(&debug_meshlet_work.elements) {
-    return fail(EENGINE_VIS_DEBUG_RASTER_WORK_OOB);
+  if decoded.empty != 0u { return vec4f(0.0, 0.0, 0.0, 1.0); }
+  if decoded.valid == 0u || decoded.descriptor_slot >= descriptors[0] ||
+      decoded.instance_slot >= arrayLength(&instances) || frame.control.status != 0u ||
+      frame.control.generation == 0u || instances[decoded.instance_slot].generation != frame.control.generation {
+    return vec4f(1.0, 0.0, 1.0, 1.0);
   }
-  let work = debug_meshlet_work.elements[meshlet_work_slot];
-  if (work.packed_profile_lod >> 24u) != EENGINE_VISIBILITY_KEY_PARTITION {
-    return fail(EENGINE_VIS_DEBUG_INVALID_KEY);
-  }
-  // Product MeshletWork stores a group/local slot, not an index into the
-  // legacy meshlet-record buffer. The VisibilityKey already contains the
-  // visible local primitive; keep this diagnostic in the producer's domain.
-  var identity_hash = avalanche_hash(
-    meshlet_work_slot ^
-    avalanche_hash(work.instance_slot + 0x9e3779b9u) ^
-    avalanche_hash(work.geometry_slot + work.meshlet_slot * 0x85ebca6bu) ^
-    avalanche_hash(decoded.local_primitive + 0xc2b2ae35u)
-  );
+  let cluster = resident_cluster_read(&descriptors, decoded.descriptor_slot);
+  if decoded.local_primitive >= ((cluster.counts >> 8u) & 255u) { return vec4f(0.5, 1.0, 0.0, 1.0); }
+  let material = instances[decoded.instance_slot].source.material_handle;
+  var hash = avalanche_hash(key.x ^ avalanche_hash(cluster.product) ^ avalanche_hash(cluster.cluster) ^ avalanche_hash(decoded.local_primitive));
   if settings.debug_mode == 1u {
-    if work.material_slot_or_range >= min(
-      settings.material_capacity,
-      arrayLength(&debug_materials)
-    ) {
-      return fail(EENGINE_VIS_DEBUG_MATERIAL_OOB);
-    }
-    let material = debug_materials[work.material_slot_or_range].payload;
-    if (material.flags & EENGINE_MATERIAL_VISIBILITY_VALID) == 0u {
-      return fail(EENGINE_VIS_DEBUG_MATERIAL_INVALID);
-    }
-    if material.alpha_mode == EENGINE_MATERIAL_ALPHA_BLEND {
-      return fail(EENGINE_VIS_DEBUG_BLEND_MATERIAL);
-    }
-    identity_hash = avalanche_hash(work.material_slot_or_range);
+    if material >= min(settings.material_capacity, arrayLength(&materials)) { return vec4f(0.5, 0.0, 1.0, 1.0); }
+    if (materials[material].payload.flags & EENGINE_MATERIAL_VISIBILITY_VALID) == 0u { return vec4f(1.0); }
+    hash = avalanche_hash(material);
   }
-  var color = 0.15 + vec3f(
-    f32(identity_hash & 255u),
-    f32((identity_hash >> 8u) & 255u),
-    f32((identity_hash >> 16u) & 255u)
-  ) / 255.0 * 0.65;
-  return vec4f(color, 1.0);
+  return vec4f(0.15 + vec3f(f32(hash & 255u), f32((hash >> 8u) & 255u), f32((hash >> 16u) & 255u)) / 255.0 * 0.65, 1.0);
 }
 `;
 

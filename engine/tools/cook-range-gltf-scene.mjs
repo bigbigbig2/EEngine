@@ -6,6 +6,7 @@ import { compileOfflineGeometry, prepareOfflineGeometry } from "./compile-offlin
 import { canonicalJson, hashFile } from "./asset-compiler-store.mjs";
 import { writeAssetSizeReport } from "./asset-size-accounting.mjs";
 import { compileAssetRelease } from "./compile-asset-release.mjs";
+import { OfflineReleaseVerificationSession } from "./offline-release-verifier.mjs";
 
 const GiB = 1024 ** 3;
 async function atomicJson(path, value) {
@@ -22,73 +23,98 @@ export async function cookRangeScene(options) {
   await mkdir(output, { recursive: true });
   const started = performance.now();
   const catalog = await readOfflineCatalog(input, options);
-  if ((catalog.document.images?.length ?? 0) || (catalog.document.textures?.length ?? 0)) {
-    throw new Error("Range geometry entry requires the Image producer for textured scenes");
-  }
-  let mesh = options.mesh;
-  const meshes = [...new Set(catalog.tasks.map((task) => task.mesh))];
-  if (mesh === "largest") {
-    mesh = meshes.reduce((largest, current) => {
-      const count = (index) =>
-        catalog.tasks.filter((task) => task.mesh === index).reduce((sum, task) => sum + task.triangles, 0);
-      return count(current) > count(largest) ? current : largest;
+  const stages = { catalogMs: performance.now() - started };
+  const verificationSession = new OfflineReleaseVerificationSession(options.cooker);
+  try {
+    if ((catalog.document.images?.length ?? 0) || (catalog.document.textures?.length ?? 0)) {
+      throw new Error("Range geometry entry requires the Image producer for textured scenes");
+    }
+    let mesh = options.mesh;
+    const meshes = [...new Set(catalog.tasks.map((task) => task.mesh))];
+    if (mesh === "largest") {
+      mesh = meshes.reduce((largest, current) => {
+        const count = (index) =>
+          catalog.tasks.filter((task) => task.mesh === index).reduce((sum, task) => sum + task.triangles, 0);
+        return count(current) > count(largest) ? current : largest;
+      });
+    } else if (mesh !== undefined) mesh = Number(mesh);
+    if (mesh !== undefined && (!Number.isSafeInteger(mesh) || !meshes.includes(mesh)))
+      throw new Error("Invalid mesh selection");
+    if (options.prepareCheckpoint) {
+      const checkpoint = await prepareOfflineGeometry({ ...options, input, output, catalog, mesh });
+      const path = resolve(options.prepareCheckpoint);
+      await atomicJson(path, checkpoint);
+      return {
+        phase: "prepared",
+        checkpoint: path,
+        tasks: checkpoint.tasks.length,
+        checkpointHash: checkpoint.checkpointHash
+      };
+    }
+    let stageStarted = performance.now();
+    const compiled = await compileOfflineGeometry({ ...options, input, output, catalog, mesh });
+    stages.geometryPipelineMs = performance.now() - stageStarted;
+    const tasks = catalog.tasks.filter((task) => mesh === undefined || task.mesh === mesh);
+    const source = {
+      path: input,
+      bytes: catalog.sourceBytes,
+      sha256: catalog.sourceHash,
+      scene: catalog.scene,
+      triangles: compiled.sourceTriangles,
+      meshes: new Set(tasks.map((task) => task.mesh)).size,
+      primitives: tasks.length,
+      materials: catalog.document.materials?.length ?? 0,
+      textures: 0,
+      images: 0,
+      cookedImages: 0
+    };
+    const fullScene = mesh === undefined;
+    const report = {
+      source,
+      fullScene,
+      selection: [...new Set(tasks.map((task) => task.mesh))],
+      instances: compiled.modelPlacements.length,
+      jobs: compiled.jobs,
+      processPeakWorkingBytes: compiled.peakWorkingBytes,
+      stages,
+      wallMs: performance.now() - started
+    };
+    stageStarted = performance.now();
+    await compileAssetRelease({
+      output,
+      compiled,
+      catalog,
+      cas: options.cas,
+      signal: options.signal,
+      trace: options.trace,
+      layout: options.layout,
+      publicationConcurrency: options.publicationConcurrency ?? 1,
+      verificationSession,
+      onProgress: options.onProgress
     });
-  } else if (mesh !== undefined) mesh = Number(mesh);
-  if (mesh !== undefined && (!Number.isSafeInteger(mesh) || !meshes.includes(mesh)))
-    throw new Error("Invalid mesh selection");
-  if (options.prepareCheckpoint) {
-    const checkpoint = await prepareOfflineGeometry({ ...options, input, output, catalog, mesh });
-    const path = resolve(options.prepareCheckpoint);
-    await atomicJson(path, checkpoint);
-    return { phase: "prepared", checkpoint: path, tasks: checkpoint.tasks.length, checkpointHash: checkpoint.checkpointHash };
+    stages.publicationAndIntegrityMs = performance.now() - stageStarted;
+    stageStarted = performance.now();
+    await writeAssetSizeReport(output, {
+      signal: options.signal,
+      producerEvidence: compiled,
+      verificationSession,
+      workers: options.accountingWorkers,
+      onProgress: options.onProgress
+    });
+    stages.accountingMs = performance.now() - stageStarted;
+    report.wallMs = performance.now() - started;
+    await atomicJson(join(output, "cook-receipt.json"), {
+      schema: "eengine-offline-cook-receipt-v1",
+      source,
+      evidence: { wallMs: report.wallMs },
+      products: []
+    });
+    await atomicJson(join(output, "cook-report.json"), report);
+    return report;
+  } finally {
+    await verificationSession.close();
+    await catalog.close();
   }
-  const compiled = await compileOfflineGeometry({ ...options, input, output, catalog, mesh });
-  const tasks = catalog.tasks.filter((task) => mesh === undefined || task.mesh === mesh);
-  const source = {
-    path: input,
-    bytes: catalog.sourceBytes,
-    sha256: await hashFile(input, options.signal),
-    scene: catalog.scene,
-    triangles: compiled.sourceTriangles,
-    meshes: new Set(tasks.map((task) => task.mesh)).size,
-    primitives: tasks.length,
-    materials: catalog.document.materials?.length ?? 0,
-    textures: 0,
-    images: 0,
-    cookedImages: 0
-  };
-  const fullScene = mesh === undefined;
-  const report = {
-    source,
-    fullScene,
-    selection: [...new Set(tasks.map((task) => task.mesh))],
-    instances: compiled.modelPlacements.length,
-    jobs: compiled.jobs,
-    processPeakWorkingBytes: compiled.peakWorkingBytes,
-    wallMs: performance.now() - started
-  };
-  await compileAssetRelease({
-    output,
-    compiled,
-    catalog,
-    cas: options.cas,
-    signal: options.signal,
-    trace: options.trace,
-    layout: options.layout
-  });
-  await writeAssetSizeReport(output, {
-    signal: options.signal,
-    producerEvidence: compiled
-  });
-  report.wallMs = performance.now() - started;
-  await atomicJson(join(output, "cook-receipt.json"), {
-    schema: "eengine-offline-cook-receipt-v1",
-    source,
-    evidence: { wallMs: report.wallMs },
-    products: []
-  });
-  await atomicJson(join(output, "cook-report.json"), report);
-  return report;
 }
 
 if (process.argv[1] && import.meta.url === pathToFileURL(resolve(process.argv[1])).href) {
@@ -108,12 +134,13 @@ if (process.argv[1] && import.meta.url === pathToFileURL(resolve(process.argv[1]
     else if (option === "--prepare-checkpoint") options.prepareCheckpoint = value;
     else if (option === "--cas") options.cas = resolve(value);
     else if (option === "--assembly-workers") options.assemblyConcurrency = Number(value);
+    else if (option === "--assembly-cooker") options.assemblyCooker = resolve(value);
     else if (option === "--assembly-memory-gib") options.assemblyMemoryBudget = Number(value) * GiB;
     else if (option === "--checkpoint") {
-      if ((await stat(resolve(value))).size > 64 * 1024 ** 2) throw new Error("Geometry checkpoint exceeds 64MiB admission");
+      if ((await stat(resolve(value))).size > 64 * 1024 ** 2)
+        throw new Error("Geometry checkpoint exceeds 64MiB admission");
       options.checkpoint = JSON.parse(await readFile(resolve(value), "utf8"));
-    }
-    else if (option === "--trace") options.trace = JSON.parse(await readFile(resolve(value), "utf8"));
+    } else if (option === "--trace") options.trace = JSON.parse(await readFile(resolve(value), "utf8"));
     else if (option === "--layout") options.layout = value;
     else throw new Error(`Unknown option ${option}`);
   }

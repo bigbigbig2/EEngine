@@ -247,7 +247,7 @@ async function runCase(count, productCount) {
       ).physicalSlots
     );
     for (let slot = 0; slot < count; slot++) {
-      const instance = work[8 + slot * 6];
+      const instance = work[8 + slot * 10];
       check(
         activeSlots.has(instance) && !workInstances.has(instance),
         `Scale work lost/duplicated instance: slot=${slot} instance=${instance} active=${activeSlots.size} count=${count}`
@@ -264,7 +264,7 @@ async function runCase(count, productCount) {
         if (key === 0xffffffff) continue;
         const slot = key & GPU_VISIBILITY_KEY_MESHLET_WORK_SLOT_MASK;
         check(slot < count && key >>> 24 === 0, "Illegal terminal winner identity");
-        visibleInstances.add(work[8 + slot * 6]);
+        visibleInstances.add(work[8 + slot * 10]);
         visiblePixels++;
         const pixel = (y * captures.hdrRow) / 2 + x * 4;
         for (let c = 0; c < 3; c++)

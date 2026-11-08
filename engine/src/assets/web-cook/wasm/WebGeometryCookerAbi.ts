@@ -2,7 +2,7 @@ import { createGeometryCookRecipeV4, type GeometryCookRecipeV4 } from "../../Geo
 
 import type { GeometryAppearanceProfile } from "../../GeometryAppearanceProfile.js";
 
-export const WEB_GEOMETRY_COOKER_ABI_VERSION = 8;
+export const WEB_GEOMETRY_COOKER_ABI_VERSION = 11;
 export const WEB_GEOMETRY_CANONICAL_HEADER_BYTES = 128;
 export const WEB_GEOMETRY_CANONICAL_DOMAIN_BYTES = 48;
 export const WEB_GEOMETRY_CANONICAL_VERTEX_FLOATS = 18;
@@ -38,7 +38,8 @@ const enum Section {
   PageBytes = 9,
   ContentManifestHash = 10,
   Query = 11,
-  QueryPage = 12
+  QueryPage = 12,
+  Control = 13
 }
 
 /** Result codes for the two-phase payload stage (ADR-0017). */
@@ -58,6 +59,8 @@ export interface WebCanonicalGeometryDomainV1 {
   /** 18 f32 values per vertex: position, normal, tangent, uv0, uv1, color. */
   readonly vertices: Float32Array;
   readonly indices: Uint32Array;
+  readonly boundaryLocks?: Uint8Array;
+  readonly preserveOpenBoundary?: boolean;
 }
 
 export interface WebGeometryCookDescriptorSectionsV1 {
@@ -72,6 +75,7 @@ export interface WebGeometryCookDescriptorSectionsV1 {
   readonly recipeHash: Uint8Array;
   readonly contentManifestHash: Uint8Array;
   readonly queryIndex: Uint8Array;
+  readonly controlIndex: Uint8Array;
 }
 
 export interface EmscriptenWebGeometryCookerModuleV1 {
@@ -224,7 +228,8 @@ export function encodeWebCanonicalGeometryV1(domains: readonly WebCanonicalGeome
   const domainOffset = WEB_GEOMETRY_CANONICAL_HEADER_BYTES;
   const vertexOffset = alignUp(domainOffset + domains.length * WEB_GEOMETRY_CANONICAL_DOMAIN_BYTES, 16);
   const indexOffset = alignUp(vertexOffset + vertexCount * WEB_GEOMETRY_CANONICAL_VERTEX_BYTES, 16);
-  const totalBytes = alignUp(indexOffset + indexCount * 4, 16);
+  const contactOffset = alignUp(indexOffset + indexCount * 4, 16);
+  const totalBytes = alignUp(contactOffset + vertexCount, 16);
   if (!Number.isSafeInteger(totalBytes) || totalBytes > 0xffffffff)
     throw new RangeError("canonical geometry binary exceeds u32 ABI");
   const bytes = new Uint8Array(totalBytes),
@@ -241,6 +246,7 @@ export function encodeWebCanonicalGeometryV1(domains: readonly WebCanonicalGeome
   view.setUint32(40, indexOffset, true);
   view.setUint32(44, WEB_GEOMETRY_CANONICAL_VERTEX_BYTES, true);
   view.setUint32(48, WEB_GEOMETRY_CANONICAL_DOMAIN_BYTES, true);
+  view.setUint32(52, contactOffset, true);
   let vertexBegin = 0,
     indexBegin = 0;
   for (let domainIndex = 0; domainIndex < domains.length; domainIndex++) {
@@ -250,7 +256,11 @@ export function encodeWebCanonicalGeometryV1(domains: readonly WebCanonicalGeome
     view.setUint32(at, domain.emissionMask ?? 63, true);
     view.setUint32(at + 4, domain.meshletFlags, true);
     view.setUint16(at + 8, domain.attributeMask, true);
-    view.setUint16(at + 10, domain.generateNormals ? DOMAIN_GENERATE_NORMALS : 0, true);
+    view.setUint16(
+      at + 10,
+      (domain.generateNormals ? DOMAIN_GENERATE_NORMALS : 0) | (domain.preserveOpenBoundary ? 2 : 0),
+      true
+    );
     view.setUint32(at + 12, vertexBegin, true);
     view.setUint32(at + 16, domainVertexCount, true);
     view.setUint32(at + 20, indexBegin, true);
@@ -263,6 +273,15 @@ export function encodeWebCanonicalGeometryV1(domains: readonly WebCanonicalGeome
     domain.indices.forEach((value, index) =>
       view.setUint32(indexOffset + (indexBegin + index) * 4, value, true)
     );
+    if (domain.boundaryLocks) {
+      if (
+        domain.boundaryLocks.length !== domainVertexCount ||
+        domain.boundaryLocks.some((value) => value > 1)
+      ) {
+        throw new RangeError("Invalid canonical contact constraints");
+      }
+      bytes.set(domain.boundaryLocks, contactOffset + vertexBegin);
+    }
     vertexBegin += domainVertexCount;
     indexBegin += domain.indices.length;
   }
@@ -282,18 +301,13 @@ export function encodeWebGeometryCookRecipeV1(input: Partial<GeometryCookRecipeV
   view.setUint32(20, recipe.meshletMinTriangles, true);
   view.setUint32(24, recipe.meshletMaxTriangles, true);
   view.setUint32(28, recipe.groupTargetMeshlets, true);
-  view.setFloat32(32, recipe.coneWeight, true);
   view.setFloat32(36, recipe.clusterSplitFactor, true);
   view.setFloat32(40, recipe.simplifyTargetRatio, true);
   view.setFloat32(44, recipe.simplifyFailureRatio, true);
-  view.setFloat32(48, recipe.simplifyUpdateFailureRatio, true);
-  view.setUint32(52, (recipe.simplifyPermissive ? 1 : 0) | (recipe.simplifyWithUpdate ? 2 : 0), true);
-  view.setFloat32(56, recipe.attributeErrorScale, true);
-  view.setFloat32(60, recipe.minimumLodReduction, true);
-  view.setFloat32(64, recipe.lodErrorMergeFactor, true);
+  view.setUint32(52, recipe.simplifyPermissive ? 1 : 0, true);
   view.setUint32(68, recipe.hierarchyFanout, true);
   view.setUint32(72, recipe.pageShift, true);
-  // Word 76 is reserved in ABI 7; zero-filled buffer is canonical.
+  // Words 32/48/56/60/64/76 are reserved in ABI 9; zero-filled buffer is canonical.
   const bootstrap = BigInt(recipe.bootstrapGeometryBudgetBytes);
   view.setUint32(80, Number(bootstrap & 0xffffffffn), true);
   view.setUint32(84, Number(bootstrap >> 32n), true);
@@ -342,7 +356,8 @@ export class WebGeometryCookWasmHandleV1 {
       vertexFormats: this.copySection(Section.VertexFormats),
       recipeHash: requireHash(this.copySection(Section.RecipeHash), "recipeHash"),
       contentManifestHash: requireHash(this.copySection(Section.ContentManifestHash), "contentManifestHash"),
-      queryIndex: this.copySection(Section.Query)
+      queryIndex: this.copySection(Section.Query),
+      controlIndex: this.copySection(Section.Control)
     });
   }
 

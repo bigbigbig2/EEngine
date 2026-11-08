@@ -1,7 +1,7 @@
 import type { GeometryPageLocationV1 } from "./VirtualGeometryResidency.js";
 
-export const GEOMETRY_PRODUCT_GPU_ABI_VERSION_V1 = 6;
-export const GEOMETRY_PAGE_LOCATION_STRIDE = 16;
+export const GEOMETRY_PRODUCT_GPU_ABI_VERSION_V1 = 8;
+export const GEOMETRY_PAGE_LOCATION_STRIDE = 32;
 export const GEOMETRY_PAGE_LOCATION_NON_RESIDENT = 0xffffffff;
 export const GEOMETRY_PAGE_LOCATION_RESIDENT = 1;
 export const GEOMETRY_PAGE_LOCATION_PINNED = 2;
@@ -82,7 +82,7 @@ export interface GeometryProductGpuLocationValidationV1 {
 }
 
 export function encodeGeometryProductGpuLocationV1(
-  location: GeometryPageLocationV1 | undefined,
+  location: GeometryPageLocationV1 | undefined
 ): Uint8Array<ArrayBuffer> {
   const bytes = new Uint8Array(GEOMETRY_PAGE_LOCATION_STRIDE);
   const view = new DataView(bytes.buffer);
@@ -113,13 +113,16 @@ export function encodeGeometryProductGpuLocationV1(
   view.setUint32(4, location.byteOffset, true);
   view.setUint32(8, location.productGeneration, true);
   view.setUint32(12, location.payloadBytes, true);
+  view.setUint32(16, location.descriptorFirst ?? 0, true);
+  view.setUint32(20, location.descriptorCount ?? 0, true);
+  view.setUint32(24, location.descriptorGeneration ?? 0, true);
   return bytes;
 }
 
 export function validateGeometryProductGpuLocationV1(
   bytes: Uint8Array,
   expectedGeneration: number,
-  bankByteCapacity = GEOMETRY_PRODUCT_GPU_BANK_BYTES_MAX_V1,
+  bankByteCapacity = GEOMETRY_PRODUCT_GPU_BANK_BYTES_MAX_V1
 ): GeometryProductGpuLocationValidationV1 {
   assertRange(bytes, 0, GEOMETRY_PAGE_LOCATION_STRIDE);
   if (
@@ -156,12 +159,12 @@ export function validateGeometryProductGpuLocationV1(
     flags,
     productGeneration,
     byteOffset: valid ? byteOffset : 0,
-    payloadBytes: valid ? payloadBytes : 0,
+    payloadBytes: valid ? payloadBytes : 0
   });
 }
 
 export function packGeometryProductTableRecordV1(
-  record: GeometryProductTableRecordV1,
+  record: GeometryProductTableRecordV1
 ): Uint8Array<ArrayBuffer> {
   for (const [name, value] of Object.entries(record)) assertU32(value, name);
   if (
@@ -176,7 +179,7 @@ export function packGeometryProductTableRecordV1(
     [record.hierarchyBegin, record.hierarchyCount, "hierarchy"],
     [record.groupBegin, record.groupCount, "group"],
     [record.pageBegin, record.pageCount, "page"],
-    [record.vertexFormatBegin, record.vertexFormatCount, "vertex format"],
+    [record.vertexFormatBegin, record.vertexFormatCount, "vertex format"]
   ] as const)
     if (begin + count > 0x100000000) throw new RangeError(`Geometry Product ${name} range overflows u32`);
   const values = [
@@ -195,13 +198,13 @@ export function packGeometryProductTableRecordV1(
     record.vertexFormatBegin,
     record.vertexFormatCount,
     0,
-    0,
+    0
   ];
   return new Uint8Array(new Uint32Array(values).buffer);
 }
 
 export function packGeometryProductMetadataHeapHeaderV1(
-  header: GeometryProductMetadataHeapHeaderV1,
+  header: GeometryProductMetadataHeapHeaderV1
 ): Uint8Array<ArrayBuffer> {
   for (const [name, value] of Object.entries(header)) assertU32(value, name);
   const bankByteCapacity = header.bankByteCapacity;
@@ -223,7 +226,7 @@ export function packGeometryProductMetadataHeapHeaderV1(
     header.hierarchyWordOffset,
     header.groupDirectoryWordOffset,
     header.pageLocationWordOffset,
-    header.vertexFormatWordOffset,
+    header.vertexFormatWordOffset
   ];
   if (
     header.productTableWordOffset < 16 ||
@@ -234,7 +237,7 @@ export function packGeometryProductMetadataHeapHeaderV1(
       header.assetReferenceWordOffset,
       0,
       header.productCapacity,
-      16,
+      16
     )
   )
     throw new RangeError("invalid Geometry Product metadata heap offsets");
@@ -248,19 +251,19 @@ export function packGeometryProductMetadataHeapHeaderV1(
       bankByteCapacity,
       0,
       0,
-      0,
-    ]).buffer,
+      0
+    ]).buffer
   );
 }
 export function unpackGeometryProductMetadataHeapHeaderV1(
   bytes: Uint8Array,
-  byteOffset = 0,
+  byteOffset = 0
 ): GeometryProductMetadataHeapHeaderV1 {
   assertRange(bytes, byteOffset, GEOMETRY_PRODUCT_METADATA_HEAP_HEADER_BYTES_V1);
   const view = new DataView(
     bytes.buffer,
     bytes.byteOffset + byteOffset,
-    GEOMETRY_PRODUCT_METADATA_HEAP_HEADER_BYTES_V1,
+    GEOMETRY_PRODUCT_METADATA_HEAP_HEADER_BYTES_V1
   );
   if (
     view.getUint32(0, true) !== GEOMETRY_PRODUCT_GPU_ABI_VERSION_V1 ||
@@ -279,7 +282,7 @@ export function unpackGeometryProductMetadataHeapHeaderV1(
     hierarchyWordOffset: view.getUint32(32, true),
     groupDirectoryWordOffset: view.getUint32(36, true),
     pageLocationWordOffset: view.getUint32(40, true),
-    vertexFormatWordOffset: view.getUint32(44, true),
+    vertexFormatWordOffset: view.getUint32(44, true)
   };
   packGeometryProductMetadataHeapHeaderV1(record);
   return Object.freeze(record);
@@ -287,13 +290,13 @@ export function unpackGeometryProductMetadataHeapHeaderV1(
 
 export function unpackGeometryProductTableRecordV1(
   bytes: Uint8Array,
-  byteOffset = 0,
+  byteOffset = 0
 ): GeometryProductTableRecordV1 {
   assertRange(bytes, byteOffset, GEOMETRY_PRODUCT_TABLE_RECORD_STRIDE_V1);
   const view = new DataView(
     bytes.buffer,
     bytes.byteOffset + byteOffset,
-    GEOMETRY_PRODUCT_TABLE_RECORD_STRIDE_V1,
+    GEOMETRY_PRODUCT_TABLE_RECORD_STRIDE_V1
   );
   if (view.getUint32(56, true) !== 0 || view.getUint32(60, true) !== 0)
     throw new RangeError("Geometry Product table reserved fields are non-zero");
@@ -311,14 +314,14 @@ export function unpackGeometryProductTableRecordV1(
     pageBegin: view.getUint32(40, true),
     pageCount: view.getUint32(44, true),
     vertexFormatBegin: view.getUint32(48, true),
-    vertexFormatCount: view.getUint32(52, true),
+    vertexFormatCount: view.getUint32(52, true)
   };
   packGeometryProductTableRecordV1(record);
   return Object.freeze(record);
 }
 
 export function packGeometryProductAssetReferenceV1(
-  reference: GeometryProductAssetReferenceV1,
+  reference: GeometryProductAssetReferenceV1
 ): Uint8Array<ArrayBuffer> {
   assertU32(reference.productTableSlot, "productTableSlot");
   assertU32(reference.productGeneration, "productGeneration");
@@ -331,25 +334,29 @@ export function packGeometryProductAssetReferenceV1(
   )
     throw new RangeError("invalid Geometry Product asset reference");
   return new Uint8Array(
-    new Uint32Array([reference.productTableSlot, reference.productGeneration, reference.assetRecordIndex, 0])
-      .buffer,
+    new Uint32Array([
+      reference.productTableSlot,
+      reference.productGeneration,
+      reference.assetRecordIndex,
+      0
+    ]).buffer
   );
 }
 export function unpackGeometryProductAssetReferenceV1(
   bytes: Uint8Array,
-  byteOffset = 0,
+  byteOffset = 0
 ): GeometryProductAssetReferenceV1 {
   assertRange(bytes, byteOffset, GEOMETRY_PRODUCT_ASSET_REFERENCE_STRIDE_V1);
   const view = new DataView(
       bytes.buffer,
       bytes.byteOffset + byteOffset,
-      GEOMETRY_PRODUCT_ASSET_REFERENCE_STRIDE_V1,
+      GEOMETRY_PRODUCT_ASSET_REFERENCE_STRIDE_V1
     ),
     record = {
       productTableSlot: view.getUint32(0, true),
       productGeneration: view.getUint32(4, true),
       assetRecordIndex: view.getUint32(8, true),
-      flags: view.getUint32(12, true) as 0,
+      flags: view.getUint32(12, true) as 0
     };
   packGeometryProductAssetReferenceV1(record);
   return Object.freeze(record);
@@ -358,7 +365,7 @@ export function unpackGeometryProductAssetReferenceV1(
 export function resolveGeometryProductAssetFromHeapV1(
   bytes: Uint8Array,
   geometrySlot: number,
-  expectedGeneration: number,
+  expectedGeneration: number
 ): GeometryProductResolvedAssetV1 | undefined {
   assertU32(geometrySlot, "geometrySlot");
   assertU32(expectedGeneration, "expectedGeneration");
@@ -411,35 +418,35 @@ export function resolveGeometryProductAssetFromHeapV1(
       header.hierarchyWordOffset,
       product.rootBegin,
       product.rootCount,
-      1,
+      1
     ) ||
     !recordRange(
       header.hierarchyWordOffset,
       header.groupDirectoryWordOffset,
       product.hierarchyBegin,
       product.hierarchyCount,
-      12,
+      12
     ) ||
     !recordRange(
       header.groupDirectoryWordOffset,
       header.pageLocationWordOffset,
       product.groupBegin,
       product.groupCount,
-      4,
+      24
     ) ||
     !recordRange(
       header.pageLocationWordOffset,
       header.vertexFormatWordOffset,
       product.pageBegin,
       product.pageCount,
-      4,
+      8
     ) ||
     !recordRange(
       header.vertexFormatWordOffset,
       header.totalWords,
       product.vertexFormatBegin,
       product.vertexFormatCount,
-      4,
+      4
     )
   )
     return undefined;
@@ -464,32 +471,32 @@ export function resolveGeometryProductAssetFromHeapV1(
     rootCount: assetRootCount,
     hierarchyWordOffset: header.hierarchyWordOffset + assetHierarchyBegin * 12,
     hierarchyCount: assetHierarchyCount,
-    groupWordOffset: header.groupDirectoryWordOffset + assetGroupBegin * 4,
+    groupWordOffset: header.groupDirectoryWordOffset + assetGroupBegin * 24,
     groupCount: assetGroupCount,
     pageBegin: product.pageBegin,
-    pageLocationWordOffset: header.pageLocationWordOffset + product.pageBegin * 4,
+    pageLocationWordOffset: header.pageLocationWordOffset + product.pageBegin * 8,
     pageCount: product.pageCount,
     vertexFormatWordOffset: header.vertexFormatWordOffset + product.vertexFormatBegin * 4,
-    vertexFormatCount: product.vertexFormatCount,
+    vertexFormatCount: product.vertexFormatCount
   });
 }
 
 /** WGSL mirror: fail-closed location lookup before any physical bank access. */
 export const GEOMETRY_PRODUCT_GPU_WGSL_V1 = /* wgsl */ `
-const EENGINE_GEOMETRY_PAGE_LOCATION_STRIDE_V1: u32 = 4u;
+const EENGINE_GEOMETRY_PAGE_LOCATION_STRIDE_V1: u32 = 8u;
 const EENGINE_GEOMETRY_PAGE_LOCATION_RESIDENT_V1: u32 = 1u;
 const EENGINE_GEOMETRY_PAGE_LOCATION_PINNED_V1: u32 = 2u;
 const EENGINE_GEOMETRY_PAGE_LOCATION_NON_RESIDENT_V1: u32 = 0xffffffffu;
 const EENGINE_GEOMETRY_PAGE_SHIFT_V1: u32 = 18u;
 const EENGINE_GEOMETRY_BANK_COUNT_MAX_V1: u32 = ${GEOMETRY_PRODUCT_GPU_BANK_COUNT_MAX_V1}u;
 const EENGINE_GEOMETRY_BANK_BYTES_MAX_V1: u32 = ${GEOMETRY_PRODUCT_GPU_BANK_BYTES_MAX_V1}u;
-struct EEngineGeometryPageLocationV1 { bank_and_flags: u32, byte_offset: u32, product_generation: u32, payload_bytes: u32 };
+struct EEngineGeometryPageLocationV1 { bank_and_flags: u32, byte_offset: u32, product_generation: u32, payload_bytes: u32, descriptor_first: u32, descriptor_count: u32, descriptor_generation: u32, reserved: u32 };
 struct EEngineGeometryProductMetadataHeapHeaderV1 { abi_version: u32, product_count: u32, product_capacity: u32, total_words: u32, product_table_word_offset: u32, asset_reference_word_offset: u32, asset_record_word_offset: u32, root_node_id_word_offset: u32, hierarchy_word_offset: u32, group_directory_word_offset: u32, page_location_word_offset: u32, vertex_format_word_offset: u32, slots_per_bank: u32, reserved1: u32, reserved2: u32, reserved3: u32 };
 struct EEngineGeometryProductTableRecordV1 { product_generation: u32, flags: u32, asset_begin: u32, asset_count: u32, root_begin: u32, root_count: u32, hierarchy_begin: u32, hierarchy_count: u32, group_begin: u32, group_count: u32, page_begin: u32, page_count: u32, vertex_format_begin: u32, vertex_format_count: u32, reserved0: u32, reserved1: u32 };
 struct EEngineGeometryProductAssetReferenceV1 { product_table_slot: u32, product_generation: u32, asset_record_index: u32, flags: u32 };
 struct EEngineGeometryProductAssetLookupV1 { valid: bool, product_table_slot: u32, product_generation: u32, asset_record_index: u32 };
 struct EEngineGeometryProductResolvedAssetV1 { valid: bool, product_table_slot: u32, product_generation: u32, asset_word_offset: u32, root_word_offset: u32, root_count: u32, hierarchy_word_offset: u32, hierarchy_count: u32, group_word_offset: u32, group_count: u32, page_begin: u32, page_location_word_offset: u32, page_count: u32, vertex_format_word_offset: u32, vertex_format_count: u32 };
-struct EEngineGeometryPageLookupV1 { valid: bool, bank_index: u32, byte_offset: u32, flags: u32, payload_bytes: u32 };
+struct EEngineGeometryPageLookupV1 { valid: bool, bank_index: u32, byte_offset: u32, flags: u32, payload_bytes: u32, descriptor_first: u32, descriptor_count: u32, descriptor_generation: u32 };
 fn eengine_geometry_product_invalid_asset_v1() -> EEngineGeometryProductResolvedAssetV1 { return EEngineGeometryProductResolvedAssetV1(false, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u); }
 fn eengine_geometry_product_record_range_v1(section_begin: u32, section_end: u32, record_begin: u32, record_count: u32, stride_words: u32) -> bool {
   if (stride_words == 0u || section_begin > section_end) { return false; }
@@ -508,10 +515,10 @@ fn eengine_geometry_product_resolve_asset_v1(heap: ptr<storage, array<u32>, read
   if ((*heap)[reference + 3u] != 0u || generation != expected_generation || product_slot >= product_count || !eengine_geometry_product_record_range_v1(product_table_words, reference_words, product_slot, 1u, 16u)) { return eengine_geometry_product_invalid_asset_v1(); }
   let product = product_table_words + product_slot * 16u; let flags = (*heap)[product + 1u]; if ((*heap)[product] != generation || flags != ${GEOMETRY_PRODUCT_TABLE_FLAG_ACTIVE_V1}u || (*heap)[product + 14u] != 0u || (*heap)[product + 15u] != 0u || local_asset >= (*heap)[product + 3u]) { return eengine_geometry_product_invalid_asset_v1(); }
   let asset_begin = (*heap)[product + 2u]; if (local_asset > 0xffffffffu - asset_begin) { return eengine_geometry_product_invalid_asset_v1(); } let asset_index = asset_begin + local_asset; let root_begin = (*heap)[product + 4u]; let root_count = (*heap)[product + 5u]; let hierarchy_begin = (*heap)[product + 6u]; let hierarchy_count = (*heap)[product + 7u]; let group_begin = (*heap)[product + 8u]; let group_count = (*heap)[product + 9u]; let page_begin = (*heap)[product + 10u]; let page_count = (*heap)[product + 11u]; let format_begin = (*heap)[product + 12u]; let format_count = (*heap)[product + 13u];
-  if (!eengine_geometry_product_record_range_v1(asset_words, root_words, asset_index, 1u, 32u) || !eengine_geometry_product_record_range_v1(root_words, hierarchy_words, root_begin, root_count, 1u) || !eengine_geometry_product_record_range_v1(hierarchy_words, group_words, hierarchy_begin, hierarchy_count, 12u) || !eengine_geometry_product_record_range_v1(group_words, location_words, group_begin, group_count, 4u) || !eengine_geometry_product_record_range_v1(location_words, vertex_format_words, page_begin, page_count, 4u) || !eengine_geometry_product_record_range_v1(vertex_format_words, total_words, format_begin, format_count, 4u)) { return eengine_geometry_product_invalid_asset_v1(); }
+  if (!eengine_geometry_product_record_range_v1(asset_words, root_words, asset_index, 1u, 32u) || !eengine_geometry_product_record_range_v1(root_words, hierarchy_words, root_begin, root_count, 1u) || !eengine_geometry_product_record_range_v1(hierarchy_words, group_words, hierarchy_begin, hierarchy_count, 12u) || !eengine_geometry_product_record_range_v1(group_words, location_words, group_begin, group_count, 24u) || !eengine_geometry_product_record_range_v1(location_words, vertex_format_words, page_begin, page_count, 8u) || !eengine_geometry_product_record_range_v1(vertex_format_words, total_words, format_begin, format_count, 4u)) { return eengine_geometry_product_invalid_asset_v1(); }
   let asset = asset_words + asset_index * 32u; let asset_root_begin = (*heap)[asset + 18u]; let asset_root_count = (*heap)[asset + 19u]; let asset_hierarchy_begin = (*heap)[asset + 20u]; let asset_hierarchy_count = (*heap)[asset + 21u]; let asset_group_begin = (*heap)[asset + 22u]; let asset_group_count = (*heap)[asset + 23u];
   if (!eengine_geometry_product_contained_v1(asset_root_begin, asset_root_count, root_begin, root_count) || !eengine_geometry_product_contained_v1(asset_hierarchy_begin, asset_hierarchy_count, hierarchy_begin, hierarchy_count) || !eengine_geometry_product_contained_v1(asset_group_begin, asset_group_count, group_begin, group_count)) { return eengine_geometry_product_invalid_asset_v1(); }
-  return EEngineGeometryProductResolvedAssetV1(true, product_slot, generation, asset, root_words + asset_root_begin, asset_root_count, hierarchy_words + asset_hierarchy_begin * 12u, asset_hierarchy_count, group_words + asset_group_begin * 4u, asset_group_count, page_begin, location_words + page_begin * 4u, page_count, vertex_format_words + format_begin * 4u, format_count);
+  return EEngineGeometryProductResolvedAssetV1(true, product_slot, generation, asset, root_words + asset_root_begin, asset_root_count, hierarchy_words + asset_hierarchy_begin * 12u, asset_hierarchy_count, group_words + asset_group_begin * 24u, asset_group_count, page_begin, location_words + page_begin * 8u, page_count, vertex_format_words + format_begin * 4u, format_count);
 }
 fn eengine_geometry_product_validate_page_v1(packed: u32, byte_offset: u32, generation: u32, payload: u32, expected: u32, capacity: u32) -> EEngineGeometryPageLookupV1 {
   let flags = (packed >> 2u) & 3u;
@@ -521,21 +528,27 @@ fn eengine_geometry_product_validate_page_v1(packed: u32, byte_offset: u32, gene
     (byte_offset & 15u) == 0u && payload > 0u && payload <= 262144u && (payload & 3u) == 0u &&
     payload <= capacity && byte_offset <= capacity - payload;
   if (!valid) {
-    return EEngineGeometryPageLookupV1(false, 0u, 0u, 0u, 0u);
+    return EEngineGeometryPageLookupV1(false, 0u, 0u, 0u, 0u, 0u, 0u, 0u);
   }
-  return EEngineGeometryPageLookupV1(true, packed & 3u, byte_offset, flags, payload);
+  return EEngineGeometryPageLookupV1(true, packed & 3u, byte_offset, flags, payload, 0u, 0u, 0u);
 }
 fn eengine_geometry_product_lookup_page_heap_v1(
   heap: ptr<storage, array<u32>, read>, asset: EEngineGeometryProductResolvedAssetV1, page_id: u32
 ) -> EEngineGeometryPageLookupV1 {
   if (!asset.valid || page_id >= asset.page_count || arrayLength(heap) < 16u) {
-    return EEngineGeometryPageLookupV1(false, 0u, 0u, 0u, 0u);
+    return EEngineGeometryPageLookupV1(false, 0u, 0u, 0u, 0u, 0u, 0u, 0u);
   }
-  let at = asset.page_location_word_offset + page_id * 4u;
+  let at = asset.page_location_word_offset + page_id * 8u;
   if (at > arrayLength(heap) || arrayLength(heap) - at < 4u) {
-    return EEngineGeometryPageLookupV1(false, 0u, 0u, 0u, 0u);
+    return EEngineGeometryPageLookupV1(false, 0u, 0u, 0u, 0u, 0u, 0u, 0u);
   }
-  return eengine_geometry_product_validate_page_v1((*heap)[at], (*heap)[at + 1u], (*heap)[at + 2u], (*heap)[at + 3u], asset.product_generation, (*heap)[12]);
+  var result = eengine_geometry_product_validate_page_v1((*heap)[at], (*heap)[at + 1u], (*heap)[at + 2u], (*heap)[at + 3u], asset.product_generation, (*heap)[12]);
+  if arrayLength(heap) - at < 8u { return EEngineGeometryPageLookupV1(false, 0u, 0u, 0u, 0u, 0u, 0u, 0u); }
+  result.descriptor_first = (*heap)[at + 4u];
+  result.descriptor_count = (*heap)[at + 5u];
+  result.descriptor_generation = (*heap)[at + 6u];
+  result.valid = result.valid && result.descriptor_first != 0u && result.descriptor_count != 0u && result.descriptor_generation != 0u;
+  return result;
 }
 fn eengine_geometry_product_lookup_asset_v1(products: ptr<storage, array<EEngineGeometryProductTableRecordV1>, read>, refs: ptr<storage, array<EEngineGeometryProductAssetReferenceV1>, read>, geometry_slot: u32, expected_generation: u32) -> EEngineGeometryProductAssetLookupV1 {
   if (geometry_slot >= arrayLength(refs)) { return EEngineGeometryProductAssetLookupV1(false, 0u, 0u, 0u); }
@@ -548,7 +561,7 @@ fn eengine_geometry_product_lookup_page_v1(
   page_id: u32, page_count: u32, expected_generation: u32
 ) -> EEngineGeometryPageLookupV1 {
   if (page_id >= page_count || page_id >= arrayLength(locations)) {
-    return EEngineGeometryPageLookupV1(false, 0u, 0u, 0u, 0u);
+    return EEngineGeometryPageLookupV1(false, 0u, 0u, 0u, 0u, 0u, 0u, 0u);
   }
   let location = (*locations)[page_id];
   return eengine_geometry_product_validate_page_v1(location.bank_and_flags, location.byte_offset,
@@ -570,7 +583,7 @@ function recordRange(
   sectionEnd: number,
   recordBegin: number,
   recordCount: number,
-  stride: number,
+  stride: number
 ): boolean {
   if (stride <= 0 || sectionBegin > sectionEnd) return false;
   const capacity = Math.floor((sectionEnd - sectionBegin) / stride);

@@ -1,7 +1,6 @@
 import { XE_GTAO_PREP_UNIFORM_WGSL } from "../render/ao/XeGtaoPreparationAbi.js";
 import { NATIVE_TEMPORAL_SEED_VIEW_WGSL } from "../gpu/FinalPixelAbi.js";
 import { GPU_INSTANCE_RECORD_WGSL } from "../gpu/GpuInstanceAbi.js";
-import { GPU_MESHLET_RASTER_WORK_WGSL } from "../gpu/GpuMeshletRasterWorkAbi.js";
 import { GPU_VISIBILITY_KEY_WGSL } from "../gpu/GpuVisibilityKeyAbi.js";
 import { XE_GTAO_GUIDE_WGSL } from "./xegtao_filter.js";
 import { XE_GTAO_NORMAL_MATH_WGSL } from "./xegtao_preparation.js";
@@ -13,7 +12,6 @@ export const XE_GTAO_TEMPORAL_WGSL = /* wgsl */ `
 ${XE_GTAO_PREP_UNIFORM_WGSL}
 ${NATIVE_TEMPORAL_SEED_VIEW_WGSL}
 ${GPU_INSTANCE_RECORD_WGSL}
-${GPU_MESHLET_RASTER_WORK_WGSL}
 ${GPU_VISIBILITY_KEY_WGSL}
 ${XE_GTAO_NORMAL_MATH_WGSL}
 ${XE_GTAO_GUIDE_WGSL}
@@ -23,7 +21,7 @@ ${XE_GTAO_GUIDE_WGSL}
 @group(0) @binding(4) var previous_guide: texture_2d<u32>;
 @group(0) @binding(5) var previous_identity: texture_2d<u32>;
 @group(0) @binding(6) var visibility: texture_2d<u32>;
-@group(0) @binding(7) var<storage, read> work: EEngineMeshletWorkQueueRead;
+@group(0) @binding(7) var<storage, read> work: ViewClusterQueueRead;
 @group(0) @binding(8) var<storage, read> instances: array<EEngineInstanceRecord>;
 struct AoTemporalView {
   camera: NativeTemporalSeedView,
@@ -35,9 +33,9 @@ struct AoTemporalView {
 @group(0) @binding(10) var output_signal: texture_storage_2d<rgba16float, write>;
 @group(0) @binding(11) var output_guide: texture_storage_2d<rgba32uint, write>;
 @group(0) @binding(12) var output_identity: texture_storage_2d<rgba32uint, write>;
-fn ao_lineage(instance: EEngineInstanceRecord, item: EEngineMeshletRasterWork) -> vec4u {
-  return vec4u(item.instance_slot + 1u, instance.instance_lifetime_generation,
-    eengine_instance_geometry_generation(instance), item.geometry_slot);
+fn ao_lineage(instance: EEngineInstanceRecord, instance_slot: u32) -> vec4u {
+  return vec4u(instance_slot + 1u, instance.instance_lifetime_generation,
+    eengine_instance_geometry_generation(instance), instance.geometry_record_index);
 }
 @compute @workgroup_size(8, 8)
 fn main(@builtin(global_invocation_id) id: vec3u) {
@@ -46,23 +44,21 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
   let pixel = vec2i(id.xy);
   let guide = textureLoad(current_guide, pixel, 0);
   let source_pixel = vec2u(guide.x % u32(xe.viewport.x), guide.x / u32(xe.viewport.x));
-  let decoded = eengine_visibility_key_resolve(textureLoad(visibility, vec2i(source_pixel), 0).x,
-    work.header.generation, work.header.written_count);
-  if ((guide.w & 256u) == 0u || decoded.valid == 0u) {
+  let decoded = eengine_visibility_key_decode(textureLoad(visibility, vec2i(source_pixel), 0).xy);
+  if ((guide.w & 256u) == 0u || decoded.valid == 0u || work.control.generation == 0u || work.control.status != 0u) {
     textureStore(output_signal, pixel, vec4f(1.0, 1.0, 0.0, 0.0));
     textureStore(output_guide, pixel, vec4u(0u));
     textureStore(output_identity, pixel, vec4u(0u));
     return;
   }
-  let item = work.elements[decoded.meshlet_work_slot];
-  if (item.instance_slot >= arrayLength(&instances)) {
+  if (decoded.instance_slot >= arrayLength(&instances)) {
     textureStore(output_signal, pixel, vec4f(1.0, 1.0, 0.0, 0.0));
     textureStore(output_guide, pixel, vec4u(0u));
     textureStore(output_identity, pixel, vec4u(0u));
     return;
   }
-  let instance = instances[item.instance_slot];
-  let lineage = ao_lineage(instance, item);
+  let instance = instances[decoded.instance_slot];
+  let lineage = ao_lineage(instance, decoded.instance_slot);
   let position = xe_view_position(xe_guide_uv(guide), bitcast<f32>(guide.y));
   let current_world = temporal.camera.current_inverse_view * vec4f(position * vec3f(1.0, 1.0, -1.0), 1.0);
   let previous_world = eengine_instance_previous_from_current(instance) * current_world;

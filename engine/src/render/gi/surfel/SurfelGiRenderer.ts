@@ -1,3 +1,5 @@
+import { GeometryQueryInstanceSnapshot } from "../../../gpu/GeometryQueryInstanceSnapshot.js";
+import { GeometryQueryWorkingSet } from "../../../gpu/GeometryQueryWorkingSet.js";
 import type { GPUCommandContext } from "../../../framegraph/GPUCommandContext.js";
 import type { GraphicsContext } from "../../../gpu/GraphicsContext.js";
 import type { GpuRenderWorldRuntime } from "../../../gpu/GpuRenderWorld.js";
@@ -8,7 +10,7 @@ import type { GPULightCollection } from "../../../gpu/LightDatabase.js";
 import type { PhysicalEnvironmentRuntime } from "../../environment/PhysicalEnvironmentRuntime.js";
 import type { GPUViewContext } from "../../ViewContext.js";
 import type { PackedVisibilityJob } from "../../passes/PackedVisibilityPass.js";
-import { nativeWinnerGeometry } from "../../MeshletBucketRaster.js";
+import { nativeWinnerGeometry } from "../../ResidentWinnerGeometry.js";
 import { WorldRayScene } from "../../rayquery/WorldRayScene.js";
 import { planWorldRayMaterials, type WorldRayMaterialPlan } from "../../rayquery/WorldRayMaterial.js";
 import { geometryQueryCut, type GeometryQueryCut } from "../../../gpu/GeometryQueryCut.js";
@@ -67,10 +69,13 @@ export class SurfelGiRenderer {
   private readonly sampler: GPUSampler;
   private readonly blackView: GPUTextureView;
   private noiseView: GPUTextureView | null = null;
-  private readonly cuts = new WeakMap<
-    GeometryProductDescriptorV1,
-    readonly [GeometryQueryCut, GeometryQueryCut]
+  private demandSnapshot: GeometryQueryInstanceSnapshot | null = null;
+  private readonly queryDemand = new Map<
+    VirtualGeometryResidency,
+    { working: GeometryQueryWorkingSet; cut: GeometryQueryCut; empty: GeometryQueryCut }
   >();
+  private demandFrame = 0;
+  private queryDemandError: unknown;
   private selectedCuts: readonly GeometryQueryCut[] = [];
   private pendingScene: GPUCommandContext | null = null;
   private stopped = false;
@@ -84,6 +89,13 @@ export class SurfelGiRenderer {
     resolve: () => void;
     reject: (cause: unknown) => void;
   } | null = null;
+
+  private releaseQueryDemand(): void {
+    for (const entry of this.queryDemand.values()) entry.working.retire();
+    this.queryDemand.clear();
+    this.demandSnapshot?.destroy();
+    this.demandSnapshot = null;
+  }
 
   private retireScene(
     query: WorldRayScene,
@@ -249,21 +261,91 @@ export class SurfelGiRenderer {
     }
     if (this.pendingScene !== null && this.pendingScene !== command)
       throw new Error("WorldRay has an unsubmitted scene producer");
-    const selectedCuts = input.products.map((product) => {
-      let pair = this.cuts.get(product.descriptor);
-      if (pair === undefined) {
-        const exact = geometryQueryCut(product.descriptor);
-        pair = [
-          exact,
-          geometryQueryCut(
+    if (this.queryDemandError !== undefined) throw this.queryDemandError;
+    if (
+      this.demandSnapshot === null ||
+      !this.demandSnapshot.isCurrent(command) ||
+      input.products.length !== this.queryDemand.size ||
+      input.products.some((product) => !this.queryDemand.has(product))
+    ) {
+      for (const entry of this.queryDemand.values()) entry.working.retire();
+      this.queryDemand.clear();
+      this.demandSnapshot?.destroy();
+      const snapshot = new GeometryQueryInstanceSnapshot(
+        command.device,
+        this.graphics.gpu_scene,
+        world.instanceHandle,
+        this.graphics.resource_accounting,
+        command
+      );
+      this.demandSnapshot = snapshot;
+      const frame = ++this.demandFrame;
+      try {
+        // Donor GI rays have unbounded t_max. Preserve that domain: GPU reduction
+        // eliminates products/assets with no world instances, never distant occluders.
+        // A finite camera envelope here would fabricate sky visibility.
+        for (const product of input.products) {
+          const empty = geometryQueryCut(
             product.descriptor,
-            exact.assets.map(() => ({ active: false, domain: null, maximumError: 0 }))
-          )
-        ];
-        this.cuts.set(product.descriptor, pair);
+            Array.from({ length: product.descriptor.assetRecords.byteLength / 128 }, () => ({
+              active: false,
+              domain: null,
+              maximumError: 0
+            }))
+          );
+          const working = await GeometryQueryWorkingSet.create(command.device, snapshot, product, {
+            voxelSize: 1,
+            errorFraction: 0,
+            receiver: [0, 0, 0],
+            angularFootprint: 0,
+            maximumBytes: 16 * 1024 ** 2
+          });
+          this.queryDemand.set(product, { working, cut: empty, empty });
+          this.assertPreparing(command);
+          working.encode(command, frame);
+        }
+        command.observeSubmission({
+          submitted: (fence) => {
+            void fence
+              .then(async () => {
+                if (this.stopped || this.demandSnapshot !== snapshot) return;
+                for (const [product, entry] of this.queryDemand) {
+                  if (this.stopped || this.demandSnapshot !== snapshot) return;
+                  const cut = await entry.working.consumeCompleted(frame + 1, input.streaming);
+                  if (this.stopped || this.demandSnapshot !== snapshot) return;
+                  if (cut) entry.cut = cut;
+                  if (entry.working.error !== undefined) throw entry.working.error;
+                }
+              })
+              .catch((error) => {
+                if (!this.stopped && this.demandSnapshot === snapshot) this.queryDemandError = error;
+              });
+          },
+          aborted: () => {
+            if (this.demandSnapshot === snapshot) this.releaseQueryDemand();
+          },
+          failed: (error) => {
+            this.queryDemandError = error;
+          }
+        });
+      } catch (error) {
+        this.releaseQueryDemand();
+        throw error;
       }
-      input.streaming?.requestQueryCut(product, pair[0]);
-      return product.queryPagesAvailable(pair[0].pages, command) ? pair[0] : pair[1];
+    }
+    const selectedCuts = input.products.map((product, index) => {
+      const cut = this.queryDemand.get(product)!.cut;
+      input.streaming?.requestQueryCut(
+        product,
+        cut,
+        performance.now(),
+        this.queryDemand.get(product)!.working
+      );
+      // The live WorldRay scene owns page pins for its cut. A stable frame can
+      // reuse that lease instead of rescanning every exact source page.
+      if (this.query?.valid && this.selectedCuts[index] === cut) return cut;
+      if (product.queryPagesAvailable(cut.pages, command)) return cut;
+      return this.queryDemand.get(product)!.empty;
     });
     const changed =
       this.query === null ||
@@ -298,7 +380,8 @@ export class SurfelGiRenderer {
           command,
           materials,
           selectedCuts,
-          this.graphics.resource_accounting
+          this.graphics.resource_accounting,
+          this.demandSnapshot!
         );
         this.assertPreparing(command);
         query.encode(command);
@@ -368,8 +451,7 @@ export class SurfelGiRenderer {
           pool,
           grid,
           input.width,
-          input.height,
-          world.virtualGeometry !== null
+          input.height
         );
         if (command.closed || this.stopped) {
           screen.destroy();
@@ -405,8 +487,7 @@ export class SurfelGiRenderer {
         state.pool,
         state.grid,
         input.width,
-        input.height,
-        world.virtualGeometry !== null
+        input.height
       );
       if (command.closed || this.stopped || state.poisoned) {
         resized.destroy();
@@ -534,13 +615,7 @@ export class SurfelGiRenderer {
       state.screen.tiles,
       frame.lifecycle.capacity
     );
-    const geometry = nativeWinnerGeometry(
-      job.assets,
-      job.prepared.workSet.frameVertices,
-      job.prepared.workSet.meshletWorkCandidate!.queue,
-      job.prepared.workSet.frameInstances.records,
-      job.runtime
-    );
+    const geometry = nativeWinnerGeometry(job.prepared.execution, job.runtime);
     const screen = {
       geometry,
       visibility,
@@ -773,6 +848,7 @@ export class SurfelGiRenderer {
   retire(fence: Promise<void>): void {
     if (this.stopped) return;
     this.stopped = true;
+    this.releaseQueryDemand();
     this.diagnosticRequest?.resolve();
     this.diagnosticRequest = null;
     for (const view of [...this.views.keys()]) this.releaseView(view);

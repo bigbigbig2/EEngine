@@ -45,7 +45,7 @@ template <std::size_t N> void GetFloats(const std::uint8_t* in, std::uint32_t at
 }  // namespace
 
 void EncodeRecordV4(std::uint8_t* out, const OegPackHeaderV4& v) {
-    std::fill(out, out + 256u, 0u); std::copy(v.magic, v.magic + 8u, out);
+    std::fill(out, out + kOegPackHeaderBytesV4, 0u); std::copy(v.magic, v.magic + 8u, out);
     const std::uint32_t fields[] = {v.formatMajor,v.formatMinor,v.endianMarker,v.headerBytes,v.pageShift,v.pageBytes,v.flags,v.defaultCodec,v.assetCount,v.rootNodeIndexCount,v.hierarchyNodeCount,v.groupCount,v.pageCount,v.vertexFormatCount,v.bootstrapPageCount,v.reserved0};
     for (std::uint32_t i = 0u; i < 16u; ++i) U32(out, 8u + i * 4u, fields[i]);
     const std::uint64_t offsets[] = {v.assetDirectoryOffset,v.rootNodeIndexOffset,v.hierarchyOffset,v.groupDirectoryOffset,v.pageDirectoryOffset,v.vertexFormatOffset,v.bootstrapPageOffset,v.pageBlobOffset,v.fileBytes};
@@ -53,6 +53,7 @@ void EncodeRecordV4(std::uint8_t* out, const OegPackHeaderV4& v) {
     std::copy(v.recipeHash, v.recipeHash + 32u, out + 144u); std::copy(v.packContentHash, v.packContentHash + 32u, out + 176u);
     U64(out, 208u, v.querySectionOffset); U64(out, 216u, v.querySectionBytes);
     std::copy(v.productId, v.productId+32u, out+224u);
+    U64(out, 256u, v.controlSectionOffset); U64(out, 264u, v.controlSectionBytes);
 }
 void DecodeRecordV4(const std::uint8_t* in, OegPackHeaderV4* v) {
     *v = {}; std::copy(in, in + 8u, v->magic);
@@ -63,6 +64,8 @@ void DecodeRecordV4(const std::uint8_t* in, OegPackHeaderV4* v) {
     std::copy(in + 144u, in + 176u, v->recipeHash); std::copy(in + 176u, in + 208u, v->packContentHash);
     v->querySectionOffset = U64(in, 208u); v->querySectionBytes = U64(in, 216u);
     std::copy(in + 224u, in + 256u, v->productId);
+    v->controlSectionOffset = U64(in, 256u); v->controlSectionBytes = U64(in, 264u);
+    v->reserved1[0] = U64(in, 272u); v->reserved1[1] = U64(in, 280u);
 }
 
 void EncodeRecordV4(std::uint8_t* out, const GeometryAssetRecordV4& v) {

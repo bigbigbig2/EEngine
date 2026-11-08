@@ -1,16 +1,17 @@
 import { GPU_COUNTER_BYTE_SIZE } from "../debug/GpuFrameCounters.js";
-import { GPU_MESHLET_WORK_QUEUE_HEADER_OFFSETS } from "../gpu/GpuMeshletRasterWorkAbi.js";
+import { VIEW_GEOMETRY_CONTROL_OFFSETS as VIEW } from "../gpu/ViewGeometryAbi.js";
 
-/** The existing counter ABI stays intact; shadow observations occupy a compact tail. */
+/** Only counts with a real producer are exposed. A status bitmask is not an
+ * invalid/overflow record count, and selected refs do not prove consumption. */
 export const SHADOW_GEOMETRY_HEADER_FIELDS = [
   {
     id: "geometry.shadow.queueAttempted",
-    headerOffset: GPU_MESHLET_WORK_QUEUE_HEADER_OFFSETS.attemptedCount
+    headerOffset: VIEW.selectedClusters
   },
-  { id: "geometry.shadow.queueWritten", headerOffset: GPU_MESHLET_WORK_QUEUE_HEADER_OFFSETS.writtenCount },
-  { id: "geometry.shadow.queueConsumed", headerOffset: GPU_MESHLET_WORK_QUEUE_HEADER_OFFSETS.consumedCount },
-  { id: "geometry.shadow.queueOverflow", headerOffset: GPU_MESHLET_WORK_QUEUE_HEADER_OFFSETS.overflowCount },
-  { id: "geometry.shadow.queueInvalid", headerOffset: GPU_MESHLET_WORK_QUEUE_HEADER_OFFSETS.invalidCount }
+  { id: "geometry.shadow.queueWritten", headerOffset: VIEW.selectedClusters },
+  { id: "geometry.shadow.queueConsumed", headerOffset: null },
+  { id: "geometry.shadow.queueOverflow", headerOffset: null },
+  { id: "geometry.shadow.queueInvalid", headerOffset: null }
 ] as const;
 
 export const GEOMETRY_SHADOW_SAMPLE_OFFSET = GPU_COUNTER_BYTE_SIZE;

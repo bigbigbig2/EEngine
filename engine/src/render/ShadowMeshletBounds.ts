@@ -1,17 +1,13 @@
 import { beginNativeComputePass } from "../devtools/NativeScopes.js";
 import { PreparedComputePipeline } from "../gpu/PreparedPipeline.js";
-import {
-  GPU_MESHLET_WORK_QUEUE_HEADER_STRIDE,
-  GPU_MESHLET_RASTER_WORK_RECORD_STRIDE
-} from "../gpu/GpuMeshletRasterWorkAbi.js";
+import type { ViewGeometryExecution } from "./ViewGeometryExecution.js";
 import { SHADOW_BOUNDS_HEADER_BYTES, SHADOW_BOUNDS_STRIDE } from "../gpu/GpuShadowBoundsAbi.js";
-import { shadowMeshletBoundsWgsl } from "../shaders/shadow_meshlet_bounds.js";
-import type { PreparedMeshletWorkCandidate } from "./MeshletWorkCandidate.js";
+import { SHADOW_MESHLET_BOUNDS_WGSL } from "../shaders/shadow_meshlet_bounds.js";
 import type { GPUCommandContext } from "../framegraph/GPUCommandContext.js";
 import type { ResourceAccounting, ResourceHandle } from "../gpu/ResourceAccounting.js";
 
-const boundsPipelines = new WeakMap<GPUDevice, Map<boolean, ReturnType<typeof createBoundsPipelines>>>();
-function createBoundsPipelines(device: GPUDevice, product: boolean) {
+const boundsPipelines = new WeakMap<GPUDevice, ReturnType<typeof createBoundsPipelines>>();
+function createBoundsPipelines(device: GPUDevice) {
   const layout = device.createBindGroupLayout({
     label: "Shadow Geometry/bounds source layout",
     entries: [
@@ -21,12 +17,7 @@ function createBoundsPipelines(device: GPUDevice, product: boolean) {
         visibility: GPUShaderStage.COMPUTE,
         buffer: { type: "read-only-storage" as const }
       })),
-      { binding: 4, visibility: GPUShaderStage.COMPUTE, buffer: { type: "storage" } },
-      ...Array.from({ length: product ? 5 : 0 }).map((_, index) => ({
-        binding: index + 5,
-        visibility: GPUShaderStage.COMPUTE,
-        buffer: { type: "read-only-storage" as const }
-      }))
+      { binding: 4, visibility: GPUShaderStage.COMPUTE, buffer: { type: "storage" } }
     ]
   });
   const dispatchLayout = device.createBindGroupLayout({
@@ -38,7 +29,7 @@ function createBoundsPipelines(device: GPUDevice, product: boolean) {
   });
   const module = device.createShaderModule({
     label: "Shadow Geometry/tight bounds",
-    code: shadowMeshletBoundsWgsl(product)
+    code: SHADOW_MESHLET_BOUNDS_WGSL
   });
   const begin = new PreparedComputePipeline(device, {
     label: "Shadow Geometry/prepare bounds pipeline",
@@ -59,16 +50,11 @@ function createBoundsPipelines(device: GPUDevice, product: boolean) {
 
   return { layout, dispatchLayout, begin, produce };
 }
-function obtainBoundsPipelines(device: GPUDevice, product: boolean) {
-  let profiles = boundsPipelines.get(device);
-  if (!profiles) {
-    profiles = new Map();
-    boundsPipelines.set(device, profiles);
-  }
-  let pipelines = profiles.get(product);
+function obtainBoundsPipelines(device: GPUDevice) {
+  let pipelines = boundsPipelines.get(device);
   if (!pipelines) {
-    pipelines = createBoundsPipelines(device, product);
-    profiles.set(product, pipelines);
+    pipelines = createBoundsPipelines(device);
+    boundsPipelines.set(device, pipelines);
   }
   return pipelines;
 }
@@ -77,8 +63,8 @@ function obtainBoundsPipelines(device: GPUDevice, product: boolean) {
  * Cost: 32W+112 bytes; two dispatches, actual-count indirect, AABB affine
  * projection/work, one sequential write/work. No vertex payload/history/copy. */
 export class ShadowMeshletBounds {
-  static async preparePipelines(device: GPUDevice, product: boolean): Promise<void> {
-    const { begin, produce } = obtainBoundsPipelines(device, product);
+  static async preparePipelines(device: GPUDevice): Promise<void> {
+    const { begin, produce } = obtainBoundsPipelines(device);
     await Promise.all([begin.prepare(), produce.prepare()]);
   }
 
@@ -100,43 +86,13 @@ export class ShadowMeshletBounds {
 
   constructor(
     private readonly device: GPUDevice,
-    readonly work: PreparedMeshletWorkCandidate,
-    instances: GPUBuffer,
-    meshlets: GPUBuffer,
+    readonly work: ViewGeometryExecution,
     private readonly accounting?: ResourceAccounting
   ) {
-    const banks = work.productBanks ?? [];
-    const borrowed = [
-      work.queue,
-      instances,
-      meshlets,
-      ...(work.productBindings ? [work.productBindings.metadata, ...banks] : [])
-    ];
-    const size = SHADOW_BOUNDS_HEADER_BYTES + work.capacity * SHADOW_BOUNDS_STRIDE;
-    if (
-      !Number.isSafeInteger(work.capacity) ||
-      work.capacity < 1 ||
-      work.capacity > 0xffffffff ||
-      work.queue.size <
-        GPU_MESHLET_WORK_QUEUE_HEADER_STRIDE + work.capacity * GPU_MESHLET_RASTER_WORK_RECORD_STRIDE ||
-      banks.length !== (work.productMode ? 4 : 0) ||
-      !Number.isSafeInteger(size) ||
-      size > device.limits.maxStorageBufferBindingSize ||
-      size > Number(device.limits.maxBufferSize) ||
-      device.limits.maxUniformBufferBindingSize < 80 ||
-      device.limits.maxBindGroups < 2 ||
-      device.limits.maxBindingsPerBindGroup < (work.productMode ? 10 : 5) ||
-      device.limits.maxComputeWorkgroupSizeX < 64 ||
-      device.limits.maxComputeInvocationsPerWorkgroup < 64 ||
-      device.limits.maxStorageBuffersPerShaderStage < (work.productMode ? 11 : 6) ||
-      Math.ceil(work.capacity / 64) > device.limits.maxComputeWorkgroupsPerDimension ** 2 ||
-      borrowed.some(
-        (buffer) =>
-          buffer.size > device.limits.maxStorageBufferBindingSize ||
-          (buffer.usage & GPUBufferUsage.STORAGE) === 0
-      )
-    ) {
-      throw new RangeError("Shadow Geometry bounds exceed the complete negotiated source profile");
+    const borrowed = [work.refs, work.instances, work.resident];
+    const size = SHADOW_BOUNDS_HEADER_BYTES + work.capacity.refs * SHADOW_BOUNDS_STRIDE;
+    if (size > device.limits.maxStorageBufferBindingSize || size > device.limits.maxBufferSize) {
+      throw new RangeError("Shadow batch bounds exceed negotiated limits");
     }
     this.records = device.createBuffer({
       label: "Shadow Geometry/meshlet bounds",
@@ -154,13 +110,10 @@ export class ShadowMeshletBounds {
       usage: GPUBufferUsage.STORAGE | GPUBufferUsage.INDIRECT
     });
     new Uint32Array(this.values.buffer).set(
-      [work.capacity, device.limits.maxComputeWorkgroupsPerDimension, 0, 0],
+      [work.capacity.refs, device.limits.maxComputeWorkgroupsPerDimension, 0, 0],
       16
     );
-    const { layout, dispatchLayout, begin, produce } = obtainBoundsPipelines(
-      device,
-      Boolean(work.productMode)
-    );
+    const { layout, dispatchLayout, begin, produce } = obtainBoundsPipelines(device);
     this.dispatchLayout = dispatchLayout;
     this.begin = begin;
     this.produce = produce;

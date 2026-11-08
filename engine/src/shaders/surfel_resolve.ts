@@ -6,9 +6,9 @@ import { SURFEL_RADIAL_DEPTH_WGSL } from "./surfel_radial_depth.js";
 import { SURFEL_GRID_MATH_WGSL } from "./surfel_grid.js";
 import { surfelLookupWgsl } from "./surfel_lookup.js";
 
-export function surfelResolveWgsl(layout: SurfelGiPoolLayout, cascades: number, product: boolean): string {
+export function surfelResolveWgsl(layout: SurfelGiPoolLayout, cascades: number): string {
   return /* wgsl */ `
-${surfelVisibilityWgsl(product)}
+${surfelVisibilityWgsl()}
 ${surfelGiPoolWgsl(layout)}
 @group(1) @binding(1) var<storage, read> surfel_grid: array<u32>;
 @group(1) @binding(3) var surfel_diffuse: texture_storage_2d<rgba16float, write>;

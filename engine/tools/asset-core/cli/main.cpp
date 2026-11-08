@@ -10,10 +10,29 @@
 #include <string>
 #include <thread>
 #include <limits>
+#include <sstream>
+#include <memory>
+#include <filesystem>
+#include <fcntl.h>
+#include <io.h>
 #include <windows.h>
 #include <psapi.h>
 
 namespace {
+struct ProcessCpuTime {
+    std::uint64_t user;
+    std::uint64_t kernel;
+};
+ProcessCpuTime ReadProcessCpuTime() {
+    FILETIME created{}, exited{}, kernel{}, user{};
+    if (!GetProcessTimes(GetCurrentProcess(), &created, &exited, &kernel, &user))
+        throw std::runtime_error("Cannot read native task process CPU time");
+    const auto ticks = [](const FILETIME& time) {
+        return (std::uint64_t(time.dwHighDateTime) << 32u) | time.dwLowDateTime;
+    };
+    return {ticks(user), ticks(kernel)};
+}
+
 
 std::uint64_t ParseU64(const std::string& value, const char* name) {
     if (value.empty() || value.find_first_not_of("0123456789") != std::string::npos) throw std::runtime_error(std::string(name) + " must be an unsigned integer");
@@ -54,9 +73,23 @@ void PrintUsage() {
 
 }  // namespace
 
-int main(int argc, char** argv) {
+namespace {
+std::unique_ptr<eengine::asset::CanonicalGeometryAsset> prepared;
+std::string preparedPath;
+}
+
+int RunCommand(int argc, char** argv) {
     try {
         if (argc < 2) { PrintUsage(); return 2; }
+        if (std::string(argv[1]) == "release") {
+            prepared.reset();
+            if (!preparedPath.empty()) eengine::asset::TrimGltfSourceSession(preparedPath);
+            PROCESS_MEMORY_COUNTERS_EX counters{}; counters.cb = sizeof(counters);
+            if (!GetProcessMemoryInfo(GetCurrentProcess(), reinterpret_cast<PROCESS_MEMORY_COUNTERS*>(&counters), sizeof(counters)))
+                throw std::runtime_error("Cannot read idle native process commit");
+            std::cout << "{\"retainedBytes\":" << counters.PrivateUsage << "}\n";
+            return 0;
+        }
         if (std::string(argv[1]) == "catalog") {
             if (argc != 3) throw std::runtime_error("catalog requires one source path");
             std::cout << eengine::asset::InspectGltfCatalog(argv[2]) << "\n";
@@ -72,6 +105,7 @@ int main(int argc, char** argv) {
         const std::string input = argv[1];
         std::string output;
         std::string canonicalOutput;
+        bool prepareOnly = false, consumePrepared = false;
         std::string domainOutput;
         std::uint32_t threads = std::max(1u, std::thread::hardware_concurrency());
         std::uint64_t shardBytes = 256ull * 1024ull * 1024ull;
@@ -82,7 +116,9 @@ int main(int argc, char** argv) {
             const std::string option = argv[i];
             if (i + 1 >= argc) throw std::runtime_error("missing value for " + option);
             const std::string value = argv[++i];
-            if (option == "--out") output = value;
+            if (option == "--prepare-only") prepareOnly = ParseU64(value, "prepare-only") == 1u;
+            else if (option == "--prepared") consumePrepared = ParseU64(value, "prepared") == 1u;
+            else if (option == "--out") output = value;
             else if (option == "--canonical-output") canonicalOutput = value;
             else if (option == "--canonical-input") selection.canonicalInput = ParseU64(value, "canonical-input") == 1u;
             else if (option == "--domain-list") selection.domainList = ParseU64(value, "domain-list") == 1u;
@@ -109,29 +145,52 @@ int main(int argc, char** argv) {
             else if (option == "--bootstrap-budget") recipe.bootstrapGeometryBudgetBytes = ParseU64(value, "bootstrap-budget");
             else throw std::runtime_error("unknown option: " + option);
         }
-        if (output.empty() && canonicalOutput.empty() && domainOutput.empty()) throw std::runtime_error("--out, --domain-output or --canonical-output is required");
+        if (output.empty() && canonicalOutput.empty() && domainOutput.empty() && !prepareOnly) throw std::runtime_error("--out, --domain-output or --canonical-output is required");
         if (threads == 0u) throw std::runtime_error("--threads must be positive");
-        if (selection.cookedDomainCapacityBytes == 0u || selection.cookedDomainCapacityBytes > SIZE_MAX ||
-            (memoryLimit != 0u && selection.cookedDomainCapacityBytes > memoryLimit))
-            throw std::runtime_error("Cooked domain capacity must fit the host and process memory limit");
+        if (selection.cookedDomainCapacityBytes == 0u || selection.cookedDomainCapacityBytes > SIZE_MAX)
+            throw std::runtime_error("Cooked domain capacity must fit the host address space");
         struct JobHandle {
             HANDLE value = nullptr;
             ~JobHandle() { if (value) CloseHandle(value); }
-        } job;
+        };
+        static JobHandle job;
         if (memoryLimit != 0u) {
             if (memoryLimit > SIZE_MAX) throw std::runtime_error("memory limit exceeds host capacity");
-            job.value = CreateJobObjectA(nullptr, nullptr);
+            const bool attach = !job.value;
+            if (attach) job.value = CreateJobObjectA(nullptr, nullptr);
             JOBOBJECT_EXTENDED_LIMIT_INFORMATION limits{};
             limits.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_PROCESS_MEMORY;
             limits.ProcessMemoryLimit = SIZE_T(memoryLimit);
             if (!job.value || !SetInformationJobObject(job.value, JobObjectExtendedLimitInformation, &limits, sizeof(limits)) ||
-                !AssignProcessToJobObject(job.value, GetCurrentProcess())) {
+                (attach && !AssignProcessToJobObject(job.value, GetCurrentProcess()))) {
                 throw std::runtime_error("cannot install process memory limit: " + std::to_string(GetLastError()));
             }
         }
+        if (prepareOnly) {
+            prepared.reset();
+            const auto started = std::chrono::steady_clock::now();
+            selection.prototypeOnly = true;
+            auto imported = eengine::asset::ImportGltfCanonical(input, selection);
+            prepared = std::make_unique<eengine::asset::CanonicalGeometryAsset>(std::move(imported.assets.at(0)));
+            preparedPath = input;
+            PROCESS_MEMORY_COUNTERS_EX counters{}; counters.cb = sizeof(counters);
+            if (!GetProcessMemoryInfo(GetCurrentProcess(), reinterpret_cast<PROCESS_MEMORY_COUNTERS*>(&counters), sizeof(counters)))
+                throw std::runtime_error("Cannot read import process peak");
+            std::uint64_t bytes = 0u;
+            for (const auto& domain : prepared->domains) bytes += domain.vertices.size() * sizeof(eengine::asset::CanonicalVertex) + domain.indices.size() * 4u;
+            std::cout << "{\"canonicalHash\":\"" << eengine::asset::Hex(prepared->sourceHash) << "\",\"workingGeometryBytes\":" << bytes << ",\"boundsMin\":[";
+            for (unsigned axis = 0u; axis < 3u; ++axis) std::cout << (axis ? "," : "") << prepared->boundsMin[axis];
+            std::cout << "],\"boundsMax\":[";
+            for (unsigned axis = 0u; axis < 3u; ++axis) std::cout << (axis ? "," : "") << prepared->boundsMax[axis];
+            std::cout << "],\"importMs\":" << std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - started).count()
+                      << ",\"peakWorkingBytes\":" << counters.PeakWorkingSetSize << "}\n";
+            return 0;
+        }
         eengine::asset::CookEvidenceV4 domainEvidence;
         if (!domainOutput.empty()) {
-            const auto canonical = eengine::asset::ReadCanonicalPrototype(input);
+            if (consumePrepared && (!prepared || preparedPath != input)) throw std::runtime_error("Prepared geometry session mismatch");
+            auto canonical = consumePrepared ? std::move(*prepared) : eengine::asset::ReadCanonicalPrototype(input);
+            if (consumePrepared) prepared.reset();
             const auto domain = eengine::asset::CookGeometryAssetV4(canonical, recipe, domainEvidence);
             eengine::asset::WriteCookedGeometryDomain(domainOutput, domain, selection.cookedDomainCapacityBytes);
             PROCESS_MEMORY_COUNTERS_EX counters{}; counters.cb = sizeof(counters);
@@ -177,6 +236,18 @@ int main(int argc, char** argv) {
                   << ",\"leafVertices\":" << e.leafVertices << ",\"parentVertices\":" << e.parentVertices
                   << ",\"leafTriangles\":" << e.leafTriangles << ",\"parentTriangles\":" << e.parentTriangles
                   << ",\"simplificationFallbackGroups\":" << e.simplificationFallbackGroups
+                  << ",\"sourceLockedVertices\":" << e.sourceLockedVertices
+                  << ",\"sourceContactVertices\":" << e.sourceContactVertices
+                  << ",\"sourceOpenEdges\":" << e.sourceOpenEdges
+                  << ",\"sourceNonManifoldEdges\":" << e.sourceNonManifoldEdges
+                  << ",\"sourceConflictingEdges\":" << e.sourceConflictingEdges
+                  << ",\"terminalGroups\":" << e.terminalGroups
+                  << ",\"terminalPayloadBytes\":" << e.terminalPayloadBytes
+                  << ",\"lockWallMilliseconds\":" << e.lockWallMilliseconds
+                  << ",\"clodWallMilliseconds\":" << e.clodWallMilliseconds
+                  << ",\"coverageWallMilliseconds\":" << e.coverageWallMilliseconds
+                  << ",\"identityWallMilliseconds\":" << e.identityWallMilliseconds
+                  << ",\"groupSerializationMilliseconds\":" << e.groupSerializationMilliseconds
                   << ",\"cookWallMilliseconds\":" << e.cookWallMilliseconds
                   << ",\"peakWorkingBytes\":" << e.peakWorkingBytes << "}\n";
         return 0;
@@ -189,5 +260,82 @@ int main(int argc, char** argv) {
                       << " peakCommitBytes=" << counters.PeakPagefileUsage << "\n";
         }
         return 1;
+    }
+}
+
+int main(int argc, char** argv) {
+    if (argc == 2 && std::string(argv[1]) == "source-session") {
+        _setmode(_fileno(stdin), _O_BINARY);
+        struct ReadLease {
+            std::vector<HANDLE> files;
+            ~ReadLease() { for (const auto file : files) CloseHandle(file); }
+        } lease;
+        try {
+            std::uint32_t count = 0u;
+            if (!std::cin.read(reinterpret_cast<char*>(&count), 4u) || count == 0u || count > 65536u)
+                throw std::runtime_error("Invalid source lease file count");
+            for (std::uint32_t i = 0u; i < count; ++i) {
+                std::uint32_t length = 0u;
+                if (!std::cin.read(reinterpret_cast<char*>(&length), 4u) || length == 0u || length > 1048576u)
+                    throw std::runtime_error("Invalid source lease path length");
+                std::string path(length, '\0');
+                if (!std::cin.read(path.data(), length) || path.find('\0') != std::string::npos)
+                    throw std::runtime_error("Invalid source lease path");
+                const auto file = CreateFileW(std::filesystem::u8path(path).c_str(), GENERIC_READ,
+                    FILE_SHARE_READ, nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+                if (file == INVALID_HANDLE_VALUE)
+                    throw std::runtime_error("Cannot acquire immutable source lease: " + std::to_string(GetLastError()));
+                lease.files.push_back(file);
+            }
+            std::cout << "{\"sourceLease\":1}\n" << std::flush;
+            char value;
+            if (std::cin.get(value)) throw std::runtime_error("Source lease accepts only pipe closure after admission");
+            return std::cin.eof() ? 0 : 1;
+        } catch (const std::exception& error) {
+            std::cerr << error.what() << '\n';
+            return 1;
+        }
+    }
+    if (argc != 2 || std::string(argv[1]) != "--worker") return RunCommand(argc, argv);
+    _setmode(_fileno(stdin), _O_BINARY);
+    _setmode(_fileno(stdout), _O_BINARY);
+    // Length-prefixed argv, never shell text. One in-flight command per worker.
+    while (true) {
+        std::uint32_t count = 0u;
+        if (!std::cin.read(reinterpret_cast<char*>(&count), 4u)) return std::cin.eof() ? 0 : 1;
+        if (count == 0u || count > 128u) return 2;
+        std::vector<std::string> values(count + 1u);
+        values[0] = argv[0];
+        for (std::uint32_t i = 1u; i <= count; ++i) {
+            std::uint32_t length = 0u;
+            if (!std::cin.read(reinterpret_cast<char*>(&length), 4u) || length > 1048576u) return 2;
+            values[i].resize(length);
+            if (!std::cin.read(values[i].data(), length)) return 2;
+            if (values[i].find('\0') != std::string::npos) return 2;
+        }
+        std::vector<char*> args;
+        for (auto& value : values) args.push_back(value.data());
+        std::ostringstream output;
+        const auto cpuBefore = ReadProcessCpuTime();
+        auto* previous = std::cout.rdbuf(output.rdbuf());
+        const auto status = std::uint32_t(RunCommand(int(args.size()), args.data()));
+        std::cout.rdbuf(previous);
+        const auto cpuAfter = ReadProcessCpuTime();
+        auto text = output.str();
+        if (status == 0u) {
+            const auto end = text.find_last_not_of("\r\n\t ");
+            if (end == std::string::npos || text[end] != '}') return 2;
+            std::ostringstream receipt;
+            receipt << ",\"taskCpuUserMs\":" << double(cpuAfter.user - cpuBefore.user) / 10000.0
+                << ",\"taskCpuKernelMs\":" << double(cpuAfter.kernel - cpuBefore.kernel) / 10000.0 << "}\n";
+            text.replace(end, text.size() - end, receipt.str());
+        }
+        if (text.size() > 64u * 1024u * 1024u) return 2;
+        const auto length = std::uint32_t(text.size());
+        std::cout.write(reinterpret_cast<const char*>(&status), 4u);
+        std::cout.write(reinterpret_cast<const char*>(&length), 4u);
+        std::cout.write(text.data(), length);
+        std::cout.flush();
+        if (!std::cout) return 1;
     }
 }

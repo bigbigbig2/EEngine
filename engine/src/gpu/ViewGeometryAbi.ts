@@ -1,0 +1,164 @@
+export interface ViewGeometryBudget {
+  readonly maxBytes: number;
+}
+export const DEFAULT_VIEW_GEOMETRY_MAX_BYTES = 128 * 1024 ** 2;
+export const DEFAULT_VIEW_GEOMETRY_OWNER_MAX_BYTES = 1024 * 1024 ** 2;
+export const VIEW_CLUSTER_REF_BYTES = 8;
+export const VIEW_GEOMETRY_CONTROL_BYTES = 64;
+// Separate bounded control working set (~14MiB), not geometry vertex scratch.
+// Larger worlds retain complete batch splitting at these portable limits.
+export const VIEW_GEOMETRY_NODE_CAPACITY = 131072;
+export const VIEW_GEOMETRY_REF_QUEUE_CAPACITY = 1048576;
+export const VIEW_GEOMETRY_CONTROL_OFFSETS = Object.freeze({
+  count: 0,
+  status: 4,
+  generation: 8,
+  groupTasks: 12,
+  visitedNodes: 16,
+  selectedClusters: 20,
+  predictedNodes: 24,
+  recoveredNodes: 28,
+  transformedVertices: 32,
+  emittedVertices: 36,
+  emittedTriangles: 40,
+  culledTriangles: 44,
+  predictedClusters: 48,
+  currentClusterTests: 52,
+  rejectPressure: 56,
+  selectedVertices: 60
+});
+export type ViewGeometryControlSnapshot = Readonly<
+  Record<keyof typeof VIEW_GEOMETRY_CONTROL_OFFSETS, number>
+>;
+export function viewGeometryControlSnapshot(bytes: ArrayBuffer): ViewGeometryControlSnapshot {
+  if (bytes.byteLength !== VIEW_GEOMETRY_CONTROL_BYTES)
+    throw new RangeError("Invalid View completion extent");
+  const view = new DataView(bytes);
+  return Object.freeze(
+    Object.fromEntries(
+      Object.entries(VIEW_GEOMETRY_CONTROL_OFFSETS).map(([name, offset]) => [
+        name,
+        view.getUint32(offset, true)
+      ])
+    )
+  ) as ViewGeometryControlSnapshot;
+}
+// 16-bit ref + 8-bit resident local vertex/alias fits an exact uint32 index.
+// Native profile at this ceiling is 128MiB of index/primitive scratch.
+export const VIEW_GEOMETRY_PACKET_CAPACITY = 65536;
+export const VIEW_GEOMETRY_BIN_WORDS = 12;
+export const VIEW_GEOMETRY_KEY_FORMAT: GPUTextureFormat = "rg32uint";
+export const VIEW_GEOMETRY_KEY_BYTES = 8;
+export const VIEW_GEOMETRY_REJECT_BYTES = 32;
+export const VIEW_GEOMETRY_STATUS = Object.freeze({
+  InvalidMetadata: 1,
+  CapacityCertificate: 2,
+  InvalidDescriptor: 4,
+  InvalidTopology: 8
+});
+
+export const VIEW_GEOMETRY_WGSL = /* wgsl */ `
+struct ViewClusterRef {
+  instance_slot: u32,
+  descriptor_slot: u32,
+}
+struct ViewGeometryControl {
+  count: atomic<u32>,
+  status: atomic<u32>,
+  generation: atomic<u32>,
+  group_tasks: atomic<u32>,
+  visited_nodes: atomic<u32>,
+  selected_clusters: atomic<u32>,
+  predicted_nodes: atomic<u32>,
+  recovered_nodes: atomic<u32>,
+  transformed_vertices: atomic<u32>,
+  emitted_vertices: atomic<u32>,
+  emitted_triangles: atomic<u32>,
+  culled_triangles: atomic<u32>,
+  predicted_clusters: atomic<u32>,
+  current_cluster_tests: atomic<u32>,
+  reject_pressure: atomic<u32>,
+  selected_vertices: atomic<u32>,
+}
+struct ViewClusterQueue {
+  control: ViewGeometryControl,
+  refs: array<ViewClusterRef>,
+}
+struct ViewGeometryControlRead {
+  count: u32, status: u32, generation: u32, group_tasks: u32,
+  visited_nodes: u32, selected_clusters: u32, predicted_nodes: u32, recovered_nodes: u32,
+  transformed_vertices: u32, emitted_vertices: u32, emitted_triangles: u32, culled_triangles: u32,
+  predicted_clusters: u32, current_cluster_tests: u32, reject_pressure: u32, selected_vertices: u32,
+}
+struct ViewClusterQueueRead {
+  control: ViewGeometryControlRead,
+  refs: array<ViewClusterRef>,
+}
+struct ViewGeometryReject {
+  instance_slot: u32,
+  geometry_slot: u32,
+  node: u32,
+  mask0: u32,
+  mask1: u32,
+  mask2: u32,
+  mask3: u32,
+  kind: u32,
+}
+struct ViewGeometryKey {
+  instance_slot: u32,
+  descriptor_slot: u32,
+  primitive: u32,
+  valid: bool,
+  empty: bool,
+}
+fn view_geometry_key_encode(instance_slot: u32, descriptor_slot: u32, primitive: u32) -> vec2u {
+  return vec2u(instance_slot, descriptor_slot | (primitive << 24u));
+}
+fn view_geometry_key_decode(key: vec2u) -> ViewGeometryKey {
+  let primitive = key.y >> 24u;
+  let descriptor = key.y & 0xffffffu;
+  let empty = all(key == vec2u(0xffffffffu));
+  return ViewGeometryKey(key.x, descriptor, primitive,
+    !empty && key.x != 0xffffffffu && descriptor != 0u && descriptor != 0xffffffu && primitive < 128u,
+    empty);
+}
+`;
+
+export interface ViewGeometryCapacity {
+  readonly refs: number;
+  readonly bins: number;
+  readonly provoking: boolean;
+  readonly triangleCapacity: number;
+  readonly indexWord: number;
+  readonly primitiveWord: number;
+  readonly payloadBytes: number;
+  readonly controlBytes: number;
+}
+
+/** One reusable packet. All bins partition this one payload via certified
+ * count/prefix ranges; they do not each reserve a full packet. */
+export function viewGeometryCapacity(refs: number, bins: number, provoking: boolean): ViewGeometryCapacity {
+  if (
+    !Number.isInteger(refs) ||
+    refs < 128 ||
+    refs > VIEW_GEOMETRY_PACKET_CAPACITY ||
+    !Number.isInteger(bins) ||
+    bins < 1 ||
+    bins > 65535
+  ) {
+    throw new RangeError("Geometry packet count/bin profile is invalid");
+  }
+  const triangleCapacity = refs * 128;
+  const indexWord = 0;
+  const primitiveWord = indexWord + triangleCapacity * 3;
+  return Object.freeze({
+    refs,
+    bins,
+    provoking,
+    triangleCapacity,
+    indexWord,
+    primitiveWord,
+    payloadBytes: (primitiveWord + (provoking ? 0 : triangleCapacity)) * 4,
+    controlBytes: Math.ceil((64 + bins * VIEW_GEOMETRY_BIN_WORDS * 4) / 256) * 256
+  });
+}

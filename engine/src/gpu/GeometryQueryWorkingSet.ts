@@ -8,12 +8,12 @@ import { GeometryQueryInstanceSnapshot } from "./GeometryQueryInstanceSnapshot.j
 import {
   geometryQueryCut,
   type GeometryQueryAssetDemand,
-  type GeometryQueryCut,
+  type GeometryQueryCut
 } from "./GeometryQueryCut.js";
 import {
   GEOMETRY_QUERY_DOMAIN_WGSL,
   geometryQueryDomainWords,
-  type GeometryQueryDomain,
+  type GeometryQueryDomain
 } from "./GeometryQueryDomain.js";
 import type { VirtualGeometryResidency } from "./VirtualGeometryResidency.js";
 import type { GeometryPageStreamingRuntimeV1 } from "./GeometryPageStreamingRuntime.js";
@@ -63,6 +63,7 @@ export class GeometryQueryWorkingSet {
   private failed = false;
   private failure: unknown;
   private retired = false;
+  private streaming: GeometryPageStreamingRuntimeV1 | undefined;
   private readonly windows: WorkingSetWindow[] = [];
   private constructor(
     private readonly device: GPUDevice,
@@ -70,19 +71,19 @@ export class GeometryQueryWorkingSet {
     private readonly product: VirtualGeometryResidency,
     private readonly descriptor: GeometryProductDescriptorV1,
     private readonly initialize: GPUComputePipeline,
-    private readonly reduce: GPUComputePipeline,
+    private readonly reduce: GPUComputePipeline
   ) {}
 
   static async create(
     device: GPUDevice,
     source: GeometryQueryInstanceSnapshot,
     product: VirtualGeometryResidency,
-    profile: GeometryQueryWorkingSetProfile,
+    profile: GeometryQueryWorkingSetProfile
   ): Promise<GeometryQueryWorkingSet> {
     const domain = geometryQueryDomainWords(profile.domain);
     if (
       ![profile.voxelSize, profile.errorFraction, profile.angularFootprint, ...profile.receiver].every(
-        Number.isFinite,
+        Number.isFinite
       ) ||
       profile.voxelSize <= 0 ||
       profile.errorFraction < 0 ||
@@ -92,7 +93,7 @@ export class GeometryQueryWorkingSet {
       device.limits.maxComputeWorkgroupSizeX < 128
     ) {
       throw new RangeError(
-        "Query working set requires finite world-space quality and representable GPU work",
+        "Query working set requires finite world-space quality and representable GPU work"
       );
     }
     const descriptor = product.descriptor;
@@ -100,8 +101,8 @@ export class GeometryQueryWorkingSet {
     const capacity = Math.min(
       WINDOW_ASSETS,
       Math.floor(
-        Math.min(device.limits.maxBufferSize, device.limits.maxStorageBufferBindingSize) / RECORD_BYTES,
-      ),
+        Math.min(device.limits.maxBufferSize, device.limits.maxStorageBufferBindingSize) / RECORD_BYTES
+      )
     );
     const bytes = assetCount * RECORD_BYTES * 4 + Math.ceil(assetCount / Math.max(1, capacity)) * 96;
     if (
@@ -195,21 +196,21 @@ fn reduce(@builtin(global_invocation_id) id: vec3u) {
           entries: [
             { binding: 0, visibility: GPUShaderStage.COMPUTE, buffer: { type: "uniform" } },
             { binding: 1, visibility: GPUShaderStage.COMPUTE, buffer: { type: "read-only-storage" } },
-            { binding: 2, visibility: GPUShaderStage.COMPUTE, buffer: { type: "storage" } },
-          ],
+            { binding: 2, visibility: GPUShaderStage.COMPUTE, buffer: { type: "storage" } }
+          ]
         });
         const pipelineLayout = device.createPipelineLayout({ bindGroupLayouts: [layout] });
         const initialize = await PipelineCompilationQueue.forDevice(device).run(() =>
           device.createComputePipelineAsync({
             layout: pipelineLayout,
-            compute: { module, entryPoint: "initialize" },
-          }),
+            compute: { module, entryPoint: "initialize" }
+          })
         );
         const reduce = await PipelineCompilationQueue.forDevice(device).run(() =>
           device.createComputePipelineAsync({
             layout: pipelineLayout,
-            compute: { module, entryPoint: "reduce" },
-          }),
+            compute: { module, entryPoint: "reduce" }
+          })
         );
         return { layout, initialize, reduce };
       })();
@@ -218,6 +219,7 @@ fn reduce(@builtin(global_invocation_id) id: vec3u) {
     }
     const { layout, initialize, reduce } = await pendingPipelines;
     const owner = new GeometryQueryWorkingSet(device, source, product, descriptor, initialize, reduce);
+    source.retain();
     try {
       for (let begin = 0; begin < assetCount; begin += capacity) {
         const count = Math.min(capacity, assetCount - begin);
@@ -225,12 +227,12 @@ fn reduce(@builtin(global_invocation_id) id: vec3u) {
           label: "Geometry/query working-set parameters",
           size: 96,
           usage: GPUBufferUsage.UNIFORM,
-          mappedAtCreation: true,
+          mappedAtCreation: true
         });
         const output = device.createBuffer({
           label: "Geometry/query asset demand",
           size: count * RECORD_BYTES,
-          usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_SRC,
+          usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_SRC
         });
         let ring: GpuGeometryDemandReadbackRingV1 | undefined;
         try {
@@ -243,12 +245,12 @@ fn reduce(@builtin(global_invocation_id) id: vec3u) {
             begin,
             count,
             0,
-            0,
+            0
           ]);
           new Float32Array(bytes).set(domain, 8);
           new Float32Array(bytes).set(
             [profile.voxelSize, profile.errorFraction, profile.angularFootprint, 0, ...profile.receiver, 0],
-            16,
+            16
           );
           settings.unmap();
           const group = device.createBindGroup({
@@ -256,8 +258,8 @@ fn reduce(@builtin(global_invocation_id) id: vec3u) {
             entries: [
               { binding: 0, resource: { buffer: settings } },
               { binding: 1, resource: { buffer: source.sourceSnapshot } },
-              { binding: 2, resource: { buffer: output } },
-            ],
+              { binding: 2, resource: { buffer: output } }
+            ]
           });
           ring = new GpuGeometryDemandReadbackRingV1({ device, bytesPerSlot: output.size });
           owner.windows.push({ begin, count, settings, output, group, ring });
@@ -317,7 +319,7 @@ fn reduce(@builtin(global_invocation_id) id: vec3u) {
           (error) => {
             this.failed = true;
             this.failure = error;
-          },
+          }
         );
       },
       aborted: () => {
@@ -327,16 +329,20 @@ fn reduce(@builtin(global_invocation_id) id: vec3u) {
       failed: (error) => {
         this.failed = true;
         this.failure = error;
-      },
+      }
     });
     for (const window of this.windows) {
-      const pass = beginNativeComputePass(command.gpu_encoder, 102, { label: "Geometry/query working-set reset" });
+      const pass = beginNativeComputePass(command.gpu_encoder, 102, {
+        label: "Geometry/query working-set reset"
+      });
       pass.setPipeline(this.initialize);
       pass.setBindGroup(0, window.group);
       pass.dispatchWorkgroups(Math.ceil(window.count / 128));
       pass.end();
       if (this.source.count > 0) {
-        const reduction = beginNativeComputePass(command.gpu_encoder, 103, { label: "Geometry/query world demand" });
+        const reduction = beginNativeComputePass(command.gpu_encoder, 103, {
+          label: "Geometry/query world demand"
+        });
         reduction.setPipeline(this.reduce);
         reduction.setBindGroup(0, window.group);
         reduction.dispatchWorkgroups(Math.ceil(this.source.count / 128));
@@ -349,7 +355,7 @@ fn reduce(@builtin(global_invocation_id) id: vec3u) {
           aborted: () => window.ring.cancel(slot),
           failed: () => {
             this.failed = true;
-          },
+          }
         });
       }
     }
@@ -360,19 +366,19 @@ fn reduce(@builtin(global_invocation_id) id: vec3u) {
   async consumeCompleted(
     completedFrame: number,
     streaming?: GeometryPageStreamingRuntimeV1,
-    nowMs = performance.now(),
+    nowMs = performance.now()
   ): Promise<GeometryQueryCut | undefined> {
-    if (this.destroyed || this.failed || !this.product.publicationActive) {
+    if (this.destroyed || this.retired || this.failed || !this.product.publicationActive) {
       return undefined;
     }
     for (let index = 0; index < this.windows.length; index++) {
-      if (this.destroyed || this.failed || !this.product.publicationActive) {
+      if (this.destroyed || this.retired || this.failed || !this.product.publicationActive) {
         return undefined;
       }
       const window = this.windows[index]!;
       for (const result of await window.ring.poll(completedFrame)) {
         try {
-          if (this.destroyed || this.failed) {
+          if (this.destroyed || this.retired || this.failed) {
             return undefined;
           }
           if (result.frameIndex <= this.lastFrame) {
@@ -427,13 +433,15 @@ fn reduce(@builtin(global_invocation_id) id: vec3u) {
               ? null
               : {
                   min: [decode(words[at]!), decode(words[at + 1]!), decode(words[at + 2]!)],
-                  max: [decode(words[at + 4]!), decode(words[at + 5]!), decode(words[at + 6]!)],
-                },
+                  max: [decode(words[at + 4]!), decode(words[at + 5]!), decode(words[at + 6]!)]
+                }
         });
       }
     }
     const cut = geometryQueryCut(this.descriptor, demands);
-    streaming?.requestQueryCut(this.product, cut, nowMs);
+    if (this.streaming !== streaming) this.streaming?.withdrawQueryConsumer(this);
+    this.streaming = streaming;
+    streaming?.requestQueryCut(this.product, cut, nowMs, this);
     this.lastFrame = newest;
     // Keep at most the three in-flight feedback generations. An incomplete
     // older generation can no longer become the newest complete publication.
@@ -454,6 +462,8 @@ fn reduce(@builtin(global_invocation_id) id: vec3u) {
 
   retire(): void {
     this.retired = true;
+    this.streaming?.withdrawQueryConsumer(this);
+    this.streaming = undefined;
     this.collect();
   }
 
@@ -468,7 +478,10 @@ fn reduce(@builtin(global_invocation_id) id: vec3u) {
       return;
     }
     this.destroyed = true;
+    this.streaming?.withdrawQueryConsumer(this);
+    this.streaming = undefined;
     this.pending.clear();
+    this.source.destroy();
     for (const window of this.windows) {
       window.settings.destroy();
       window.output.destroy();

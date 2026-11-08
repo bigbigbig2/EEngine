@@ -4,12 +4,8 @@ import type { CompiledFrameGraph } from "../framegraph/FrameGraph.js";
 import type { GpuCounterFieldName } from "../debug/GpuFrameCounters.js";
 import type { GpuReadbackTicket } from "../debug/GpuReadbackRing.js";
 import { counterByteOffset } from "../debug/GpuFrameCounters.js";
-import {
-  GPU_MESHLET_WORK_QUEUE_HEADER_OFFSETS,
-  GPU_MESHLET_RASTER_WORK_RECORD_STRIDE
-} from "../gpu/GpuMeshletRasterWorkAbi.js";
+import { VIEW_GEOMETRY_CONTROL_OFFSETS as VIEW } from "../gpu/ViewGeometryAbi.js";
 import { GPU_DIAGNOSTIC_COUNTER_BYTE_SIZE } from "./GeometryMetrics.js";
-import { GPU_TRAVERSAL_WORK_SCHEMA, GPU_VISIBLE_CLUSTER_RECORD_SCHEMA } from "../gpu/GpuWorkGenerationAbi.js";
 import { bindNativeScopes, enterNativePass, unbindNativeScopes } from "./NativeScopes.js";
 import {
   GEOMETRY_COUNTERS,
@@ -174,54 +170,17 @@ export class CommandDiagnostics {
     this.encoder.copyBufferToBuffer(source, offset, this.owner.counterBuffer, counterByteOffset(field), 4);
   }
 
-  /** Called after the actual main-view hierarchy has encoded, never from the selected profile. */
-  geometryHierarchyProduced(bounds: {
-    traversalCapacity: number;
-    visibleClusterCapacity: number;
-    rounds: number;
-    meshletCapacity: number;
-    product: boolean;
-  }): void {
-    if (!this.geometryCountersEnabled) {
-      return;
-    }
-    for (const field of ["geometryNodesTested", "geometryClustersAccepted", "geometryQueueBytes"] as const) {
-      this.producedCounters.add(field);
-    }
-    const nodes = bounds.traversalCapacity * bounds.rounds;
-    this.boundGeometryMetric(RendererMetric.GeometryNodesTested, nodes);
-    this.boundGeometryMetric(RendererMetric.GeometryClustersAccepted, bounds.visibleClusterCapacity);
-    this.boundGeometryMetric(
-      RendererMetric.GeometryQueueBytes,
-      nodes * GPU_TRAVERSAL_WORK_SCHEMA.stride +
-        bounds.visibleClusterCapacity * GPU_VISIBLE_CLUSTER_RECORD_SCHEMA.stride +
-        (bounds.product ? 0 : bounds.meshletCapacity * GPU_MESHLET_RASTER_WORK_RECORD_STRIDE)
-    );
-  }
-
-  /** Observe final work headers before temporal prediction or the next frame can reuse them. */
-  geometryWorkProduced(
-    queue: GPUBuffer,
-    product: boolean,
-    view: "main" | "shadow",
-    maxMeshlets: number
-  ): void {
-    if (!this.geometryCountersEnabled) {
-      return;
-    }
+  /** Cumulative GPU counters survive all packet resets and recovery. The
+   * diagnostic copy never controls current-frame visibility or work. */
+  geometryViewProduced(queue: GPUBuffer, view: "main" | "shadow"): void {
+    if (!this.geometryCountersEnabled) return;
+    this.geometryProductPath = true;
     if (view === "shadow") {
       for (const { metric, headerOffset, byteOffset } of SHADOW_GEOMETRY_COUNTERS) {
-        if (!this.owner.runtime.requestMetric(this.frame, metric)) {
-          continue;
-        }
-        if (product && metric === RendererMetric.ShadowQueueConsumed) {
-          this.owner.runtime.recordMetric(
-            this.frame,
-            metric,
-            "not-instrumented",
-            null,
-            "Product raster does not update a per-record consumed counter"
-          );
+        if (!this.owner.runtime.requestMetric(this.frame, metric)) continue;
+        if (headerOffset === null) {
+          this.owner.runtime.recordMetric(this.frame, metric, "not-instrumented", null,
+            "The resident-ref producer does not emit this legacy record counter");
           continue;
         }
         this.encoder.copyBufferToBuffer(queue, headerOffset, this.owner.counterBuffer!, byteOffset, 4);
@@ -229,36 +188,11 @@ export class CommandDiagnostics {
       this.shadowGeometryProduced = true;
       return;
     }
-    this.geometryProductPath = product;
-    this.boundGeometryMetric(RendererMetric.GeometryMeshletsSelected, maxMeshlets);
-    if (product) {
-      this.boundGeometryMetric(
-        RendererMetric.GeometryProductQueueBytes,
-        maxMeshlets * GPU_MESHLET_RASTER_WORK_RECORD_STRIDE
-      );
-    } else {
-      this.boundGeometryMetric(RendererMetric.GeometryCandidateTriangles, maxMeshlets * 128);
-    }
-    const offsets = GPU_MESHLET_WORK_QUEUE_HEADER_OFFSETS;
-    this.copyGeometryCounter("geometryMeshletWorksProduced", queue, offsets.writtenCount);
-    this.copyGeometryCounter("meshletQueueAttempted", queue, offsets.attemptedCount);
-    this.copyGeometryCounter("meshletQueueWritten", queue, offsets.writtenCount);
-    this.copyGeometryCounter("meshletQueueOverflow", queue, offsets.overflowCount);
-    this.copyGeometryCounter("meshletQueueInvalid", queue, offsets.invalidCount);
-    if (product) {
-      this.owner.runtime.recordMetric(
-        this.frame,
-        RendererMetric.MeshletQueueConsumed,
-        "not-instrumented",
-        null,
-        "Product raster does not update a per-record consumed counter"
-      );
-      this.producedCounters.add("geometryProductQueueBytes");
-    } else {
-      this.copyGeometryCounter("meshletQueueConsumed", queue, offsets.consumedCount);
-      this.producedCounters.add("geometryCandidateTriangles");
-    }
-    this.producedCounters.add("geometryMeshletsSelected");
+    for (const [field, offset] of [
+      ["geometryNodesTested", VIEW.visitedNodes], ["geometryClustersAccepted", VIEW.selectedClusters],
+      ["geometryMeshletsSelected", VIEW.selectedClusters], ["geometryMeshletWorksProduced", VIEW.selectedClusters],
+      ["meshletQueueAttempted", VIEW.selectedClusters], ["meshletQueueWritten", VIEW.selectedClusters]
+    ] as const) this.copyGeometryCounter(field, queue, offset);
   }
 
   private shadowGeometryProduced = false;

@@ -1,22 +1,12 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 
+import { serializedGeometryPackageFixture } from "../helpers/serialized-geometry-package-fixture.mjs";
+import { publishGeometryInstanceDelta } from "../../.test-dist/gpu/GeometrySceneDelta.js";
+
 installWebGpuConstants();
 
 const [
-  { buildBoxSourceGeometry },
-  { createSourceGeometry },
-  { createGeometryCookRecipe },
-  { cookGeometryAssetPackage },
-  {
-    decodeGeometryColor,
-    decodeGeometryNormal,
-    decodeGeometryPosition,
-    decodeGeometryTangent,
-    decodeGeometryUv,
-    GEOMETRY_VERTEX_PROFILE,
-    GEOMETRY_VERTEX_STREAM_FLAGS
-  },
   { RuntimeAssetResidencyState },
   { GpuAssetStore },
   { GpuScene },
@@ -31,11 +21,6 @@ const [
     GPU_INSTANCE_STATIC_RECORD_STRIDE
   }
 ] = await Promise.all([
-  import("../../.test-dist/geometry/BoxGeometry.js"),
-  import("../../.test-dist/assets/SourceGeometry.js"),
-  import("../../.test-dist/assets/GeometryCookRecipe.js"),
-  import("../../.test-dist/geometry/GeometryCooker.js"),
-  import("../../.test-dist/assets/GeometryAssetPackage.js"),
   import("../../.test-dist/assets/RuntimeAssetResidency.js"),
   import("../../.test-dist/gpu/GpuAssetStore.js"),
   import("../../.test-dist/gpu/GpuScene.js"),
@@ -110,129 +95,11 @@ test("Instance V2 CPU pack oracle preserves affine current/previous state and mo
   );
 });
 
-test("Canonical Geometry V2 is deterministic, compact, and numerically faithful", async () => {
-  const source = staticPbrBox();
-  const compactRecipe = createGeometryCookRecipe();
-  const fallbackRecipe = createGeometryCookRecipe({
-    vertexProfile: "explicit-float32-fallback-v2"
-  });
-  const compact = await cookGeometryAssetPackage(source, compactRecipe);
-  const repeat = await cookGeometryAssetPackage(source, compactRecipe);
-  const fallback = await cookGeometryAssetPackage(source, fallbackRecipe);
-
-  assert.deepEqual(new Uint8Array(compact.bytes), new Uint8Array(repeat.bytes));
-  assert.equal(compact.asset.package.manifest.formatVersion, 2);
-  assert.equal(compact.asset.runtime.manifest.schemaVersion, 2);
-  assert.equal(compact.asset.runtime.manifest.variants[0].profile, "static-pbr-compact-v2");
-  assert.equal(compact.asset.directory.vertexProfileId, GEOMETRY_VERTEX_PROFILE.StaticPbrCompactV2);
-  assert.equal(compact.asset.validate().valid, true);
-  assert.ok(compact.evidence.vertexDataBytes < fallback.evidence.vertexDataBytes);
-  assert.ok(compact.evidence.packageBytes < fallback.evidence.packageBytes);
-
-  const descriptors = Object.fromEntries(
-    compact.asset.vertexStreamDescriptors.map((stream) => [stream.semantic, stream])
-  );
-  assert.equal(descriptors.position.flags, GEOMETRY_VERTEX_STREAM_FLAGS.PositionAabbUnorm16);
-  assert.equal(descriptors.normal.flags, GEOMETRY_VERTEX_STREAM_FLAGS.NormalOctSnorm16);
-  assert.equal(descriptors.tangent.flags, GEOMETRY_VERTEX_STREAM_FLAGS.TangentSnorm16);
-  assert.equal(descriptors.uv0.flags, GEOMETRY_VERTEX_STREAM_FLAGS.UvFloat16);
-  assert.equal(descriptors.color.flags, GEOMETRY_VERTEX_STREAM_FLAGS.ColorUnorm8);
-
-  const positions = source.attributes.get("position").data;
-  const normals = source.attributes.get("normal").data;
-  const tangents = source.attributes.get("tangent").data;
-  const uvs = source.attributes.get("uv0").data;
-  const extent = [
-    source.bounds.box[3] - source.bounds.box[0],
-    source.bounds.box[4] - source.bounds.box[1],
-    source.bounds.box[5] - source.bounds.box[2]
-  ];
-  for (let vertex = 0; vertex < source.vertexCount; vertex++) {
-    const position = decodeGeometryPosition(compact.asset, vertex);
-    for (let component = 0; component < 3; component++) {
-      assert.ok(
-        Math.abs(position[component] - positions[vertex * 3 + component]) <=
-          extent[component] / 65535 / 2 + 1e-6
-      );
-    }
-    const normal = decodeGeometryNormal(compact.asset, vertex);
-    const dot =
-      normal[0] * normals[vertex * 3] +
-      normal[1] * normals[vertex * 3 + 1] +
-      normal[2] * normals[vertex * 3 + 2];
-    assert.ok(Math.acos(Math.min(1, Math.max(-1, dot))) <= 0.001);
-    const uv = decodeGeometryUv(compact.asset, "uv0", vertex);
-    assert.ok(Math.abs(uv[0] - uvs[vertex * 2]) <= 0.0005);
-    assert.ok(Math.abs(uv[1] - uvs[vertex * 2 + 1]) <= 0.0005);
-    const tangent = decodeGeometryTangent(compact.asset, vertex);
-    for (let component = 0; component < 4; component++) {
-      assert.ok(Math.abs(tangent[component] - tangents[vertex * 4 + component]) <= 2 / 32767);
-    }
-    const color = decodeGeometryColor(compact.asset, vertex);
-    assert.ok(Math.abs(color[0] - 1) <= 1 / 255);
-    assert.ok(Math.abs(color[1] - 128 / 255) <= 1 / 255);
-    assert.ok(Math.abs(color[2]) <= 1 / 255);
-    assert.ok(Math.abs(color[3] - 1) <= 1 / 255);
-  }
-  assert.deepEqual(
-    compact.asset.materialRanges.map(({ firstTriangle, triangleCount, materialId }) => [
-      firstTriangle,
-      triangleCount,
-      materialId
-    ]),
-    source.materialRanges.map(({ firstTriangle, triangleCount, materialId }) => [
-      firstTriangle,
-      triangleCount,
-      materialId
-    ])
-  );
-});
-
-test("Compact Geometry V2 rounds quantized Meshlet bounds outward in float32", async () => {
-  // The first triangle reproduces a real large.glb failure: its local Z minimum
-  // rounds above the decoded UNORM16 position unless the serialized AABB is
-  // explicitly rounded toward -infinity. The second material range establishes
-  // the much wider source quantization extent without sharing a Meshlet.
-  const source = createSourceGeometry({
-    sourceId: "fixture://compact-bounds-float32-outward-rounding",
-    indices: [0, 1, 2, 3, 4, 5],
-    attributes: [
-      {
-        semantic: "position",
-        componentCount: 3,
-        data: new Float32Array([
-          -2072.08154296875, -85761.5625, 1320.8377685546875, -2060, -85700, 1340, -2035.2003173828125,
-          -85634.4765625, 1364.0418701171875, -4621.07666015625, -88498.46875, 758.76416015625,
-          3450.54541015625, 172199.515625, 1388.9639892578125, 0, 0, 1000
-        ])
-      }
-    ],
-    materialRanges: [
-      {
-        firstTriangle: 0,
-        triangleCount: 1,
-        materialId: 0,
-        alphaMode: "opaque",
-        doubleSided: false
-      },
-      {
-        firstTriangle: 1,
-        triangleCount: 1,
-        materialId: 1,
-        alphaMode: "opaque",
-        doubleSided: false
-      }
-    ]
-  });
-
-  const cooked = await cookGeometryAssetPackage(source, createGeometryCookRecipe());
-  assert.equal(cooked.asset.validate().valid, true);
-  const decoded = decodeGeometryPosition(cooked.asset, 0);
-  assert.ok(decoded[2] >= cooked.asset.meshlets[0].boundsBox[2]);
-});
+// Leaf attribute fidelity and conservative bounds belong to the current
+// shared C++/WASM producer (WebGeometryCookerAbiTest.cpp), not a retired TS DAG.
 
 test("Runtime residency has atomic budgets, explicit ranges, retirement, and device-loss reset", async () => {
-  const cooked = await cookGeometryAssetPackage(staticPbrBox(), createGeometryCookRecipe());
+  const cooked = await serializedGeometryPackageFixture();
   const { manifest } = cooked.asset.runtime;
   const variant = manifest.variants[0];
   const reservations = [];
@@ -297,7 +164,7 @@ test("Runtime residency has atomic budgets, explicit ranges, retirement, and dev
 });
 
 test("GpuAssetStore publishes physical chunk ranges behind an unchanged opaque handle", async () => {
-  const cooked = await cookGeometryAssetPackage(staticPbrBox(), createGeometryCookRecipe());
+  const cooked = await serializedGeometryPackageFixture();
   const device = fakeDevice();
   const store = new GpuAssetStore(device);
   const command = new SceneCommand(device, []);
@@ -778,30 +645,6 @@ test("GpuScene same-command replacement quarantines old slots and cannot duplica
   scene.destroy();
 });
 
-function staticPbrBox() {
-  const box = buildBoxSourceGeometry(2, 4, 6);
-  const attributes = [...box.attributes.values()].map((stream) => ({
-    semantic: stream.semantic,
-    componentCount: stream.componentCount,
-    normalized: stream.normalized,
-    data: stream.data
-  }));
-  const tangentStream = box.attributes.get("tangent");
-  assert.ok(tangentStream, "box source geometry must provide generated tangents");
-  const tangents = tangentStream.data;
-  const colors = new Uint8Array(box.vertexCount * 4);
-  for (let vertex = 0; vertex < box.vertexCount; vertex++) {
-    colors.set([255, 128, 0, 255], vertex * 4);
-  }
-  attributes.push({ semantic: "color", componentCount: 4, normalized: true, data: colors });
-  return createSourceGeometry({
-    sourceId: "fixture://static-pbr-box-v2",
-    indices: box.indices,
-    attributes,
-    materialRanges: box.materialRanges
-  });
-}
-
 function identityMatrices(count) {
   const result = new Float32Array(count * 16);
   for (let index = 0; index < count; index++) {
@@ -831,6 +674,60 @@ class Signal {
     for (const listener of listeners) listener(...args);
   }
 }
+
+test("sparse reconcile preserves moved physical lifetimes and restores CPU metadata on abort", async () => {
+  const writes = [];
+  const device = fakeDevice();
+  const scene = new GpuScene(device, { publicationIdentity: () => ({ slot: 3, generation: 9 }) });
+  const source = (positions) => ({
+    count: positions.length,
+    geometryHandles: [{}],
+    geometryIndices: new Uint32Array(positions.length),
+    materialHandles: new Uint32Array(positions.length).fill(2),
+    currentTransforms: translatedMatrices(positions.map((value) => [value, 0, 0])),
+    boundsSpheres: new Float32Array(positions.length * 4).fill(1)
+  });
+  const create = new SceneCommand(device, writes);
+  const handle = scene.instantiate(source([0, 1, 2, 3]), create);
+  create.finish();
+  const original = scene.domain(handle).physicalSlots.slice();
+  const candidate = source([0, 3, 2]);
+  publishGeometryInstanceDelta(candidate, {
+    world: handle,
+    changed: new Uint32Array(),
+    edits: [{ index: 1, previous: 3, changed: false }],
+    removed: new Uint32Array([1])
+  });
+  const abort = new SceneCommand(device, writes);
+  scene.reconcile(handle, candidate, new Int32Array([0, 3, 2]), 2, abort);
+  assert.deepEqual([...scene.domain(handle).physicalSlots], [original[0], original[3], original[2]]);
+  abort.abort();
+  assert.deepEqual(scene.domain(handle).physicalSlots, original);
+  const retry = new SceneCommand(device, writes);
+  scene.reconcile(handle, candidate, new Int32Array([0, 3, 2]), 3, retry);
+  retry.finish();
+  assert.equal(scene.evidence().activeInstanceCount, 3);
+  const patch = new SceneCommand(device, writes);
+  scene.patch(
+    handle,
+    {
+      frameId: 4,
+      transforms: {
+        indices: new Uint32Array([1]),
+        transforms: translatedMatrices([[30, 0, 0]])
+      }
+    },
+    patch
+  );
+  patch.finish();
+  const snapshot = scene.recoveryInstances(handle);
+  assert.equal(snapshot.currentTransforms[28], 30);
+  const release = new SceneCommand(device, writes);
+  scene.release(handle, release);
+  release.finish();
+  await release.gpuDone;
+  scene.destroy();
+});
 
 class SceneCommand {
   onFinished = new Signal();

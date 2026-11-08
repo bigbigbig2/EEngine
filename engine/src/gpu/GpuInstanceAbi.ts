@@ -2,7 +2,7 @@ import { mat4 } from "gl-matrix";
 import { INSTANCE_CASTS_SHADOW, INSTANCE_RECEIVES_SHADOW } from "../core/InstanceShadowSemantics.js";
 import { GPU_SHADING_BIN_COUNT } from "./GpuShadingProgramAbi.js";
 
-export const GPU_INSTANCE_ABI_VERSION = 9;
+export const GPU_INSTANCE_ABI_VERSION = 10;
 export const GPU_INSTANCE_STATIC_RECORD_STRIDE = 64;
 export const GPU_INSTANCE_DYNAMIC_RECORD_STRIDE = 112;
 export const GPU_INSTANCE_RECORD_STRIDE =
@@ -26,7 +26,9 @@ export const GPU_INSTANCE_FLAGS = Object.freeze({
   /** BLEND material routed to a bounded transparent SecondaryRasterWork queue. */
   Transparent: 1 << 6,
   /** geometry_record_index addresses GeometryProductAssetReferenceV1, not GpuGeometryRecord. */
-  VirtualGeometry: 1 << 7
+  VirtualGeometry: 1 << 7,
+  /** Authored row exists; its geometry reference is not currently admitted. */
+  GeometryPending: 1 << 14
 } as const);
 
 /** Bits replaced by an InstanceMaterialPatch; every other instance bit persists. */
@@ -38,7 +40,10 @@ export const GPU_INSTANCE_MATERIAL_CLASSIFICATION_MASK =
 
 /** Bits replaced by an InstanceVisibilityPatch; material routing remains intact. */
 export const GPU_INSTANCE_VISIBILITY_FLAGS_MASK =
-  GPU_INSTANCE_FLAGS.Active | GPU_INSTANCE_FLAGS.CastsShadow | GPU_INSTANCE_FLAGS.ReceivesShadow;
+  GPU_INSTANCE_FLAGS.Active |
+  GPU_INSTANCE_FLAGS.CastsShadow |
+  GPU_INSTANCE_FLAGS.ReceivesShadow |
+  GPU_INSTANCE_FLAGS.GeometryPending;
 
 export const GPU_INSTANCE_RECORD_OFFSETS = Object.freeze({
   geometry_record_index: 0,
@@ -142,7 +147,7 @@ fn eengine_instance_previous_from_current(instance: EEngineInstanceRecord) -> ma
 }
 
 fn eengine_instance_active(instance: EEngineInstanceRecord) -> bool {
-  return (instance.flags & ${GPU_INSTANCE_FLAGS.Active}u) != 0u;
+  return (instance.flags & ${GPU_INSTANCE_FLAGS.Active | GPU_INSTANCE_FLAGS.GeometryPending}u) == ${GPU_INSTANCE_FLAGS.Active}u;
 }
 
 fn eengine_instance_motion_valid(instance: EEngineInstanceRecord) -> bool {

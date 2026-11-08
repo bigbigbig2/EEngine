@@ -1,3 +1,11 @@
+import { Signal } from "../core/Signal.js";
+import { CookedAssetCredit } from "../assets/codec/CookedAssetCredit.js";
+import { cookedAssetPreparation } from "../assets/codec/CookedAssetPreparation.js";
+import {
+  preparedGeometryAnalysis,
+  geometryAnalysisResidentBytes
+} from "../assets/geometry-product/GeometryProductAnalysis.js";
+import { snapshotGeometryProductSourceV1 } from "../assets/geometry-product/GeometryProductV1.js";
 import type { ModelInstanceContent } from "../scene/ModelInstance.js";
 import type { ModelProductAppearance } from "../assets/ModelAsset.js";
 import {
@@ -5,13 +13,15 @@ import {
   type GeometryProductShardHandleV1
 } from "./GeometryProductMultiRuntime.js";
 import { GeometryPageStreamingRuntimeV1 } from "./GeometryPageStreamingRuntime.js";
+import { GeometryProductBytePool } from "./GeometryProductBytePool.js";
 import type { VirtualGeometryResidencyOptionsV1 } from "./VirtualGeometryResidency.js";
 import type { GeometryProductRevisionSourceV1 } from "../assets/geometry-product/GeometryProductV1.js";
-import { encodeGeometryProductDescriptorBinaryV1 } from "../assets/geometry-product/GeometryProductBinaryV1.js";
+import type { GeometryProductDescriptorV1 } from "../assets/geometry-product/GeometryProductV1.js";
 
 interface SharedProduct {
   readonly key: string;
   readonly metadata: Uint8Array;
+  readonly cpuBytes: number;
   readonly cancel: AbortController;
   readonly releaseContent: () => void;
   readonly ready: Promise<GeometryProductShardHandleV1>;
@@ -23,31 +33,36 @@ interface SharedProduct {
 export interface ResidentModelPart {
   readonly shard: GeometryProductShardHandleV1;
   readonly geometryIndices: readonly number[];
+  readonly localAssets: readonly number[];
   readonly appearance: ModelProductAppearance;
 }
 
 export interface ResidentModelLease {
+  readonly onChanged: Signal<void>;
   readonly content: ModelInstanceContent;
   readonly ready: Promise<void>;
   readonly metadataReady: Promise<void>;
   readonly settled: Promise<void>;
   readonly parts: readonly ResidentModelPart[];
   readonly revision: number;
+  readonly complete: boolean;
   readonly error: unknown;
   publish(revision: number, fence: Promise<void>): void;
   release(fence: Promise<void>): Promise<void>;
 }
 
 interface Entry {
+  readonly onChanged: Signal<void>;
   readonly content: ModelInstanceContent;
   readonly releaseContent: () => void;
-  readonly provider: ReturnType<ModelInstanceContent["acquireGeometry"]>;
+  provider?: ReturnType<ModelInstanceContent["acquireGeometry"]>;
   readonly cancel: AbortController;
   readonly parts: ResidentModelPart[];
-  readonly ready: Promise<void>;
+  ready: Promise<void>;
   readonly metadataReady: Promise<void>;
   settled: Promise<void>;
   revision: number;
+  complete: boolean;
   references: number;
   released: boolean;
   readonly readers: Set<object>;
@@ -62,23 +77,34 @@ interface Entry {
   sourceOwners: number;
   providerClosing: boolean;
   providerReleased: boolean;
+  idle: boolean;
+  idleOrder: number;
+  retirement?: Promise<void>;
 }
 
 /** One device epoch's shared content admission, not a world member owner.
  * Independent leases share cooking/metadata/pages but never cancellation.
  * Last release waits the publication/query fence before revoking Product slots. */
 export class GpuModelResidency {
+  readonly capacityRequested = new Signal<void>();
+  private readonly stopCapacityNotifications: () => void;
   private productsValue: GeometryProductMultiRuntimeV1 | undefined;
   private readonly entries = new Map<object, Entry>();
   private readonly ownedEntries = new Set<Entry>();
   private streamingValue: GeometryPageStreamingRuntimeV1 | null = null;
   private destroyed = false;
   private admissions = 0;
+  private cacheOrder = 0;
+  private readonly worlds = new Map<object, (identity: object) => boolean>();
   private retirements = 0;
   private readonly sharedProducts = new Map<string, SharedProduct>();
   private readonly ownedProducts = new Set<SharedProduct>();
   private readonly sharedParts = new WeakMap<ResidentModelPart, SharedProduct>();
   private sharedMetadataBytes = 0;
+  private readonly assetReleases = new WeakMap<ResidentModelPart, () => void>();
+  /** Model opening is bounded before providers can fetch metadata or enqueue
+   * codec work. Memory/IO/Worker/page-ready credits remain their own owners. */
+  private readonly preparation = new CookedAssetCredit({ total: 8, encoded: 0, ready: 0 });
 
   constructor(
     private readonly device: GPUDevice,
@@ -87,17 +113,56 @@ export class GpuModelResidency {
       metadataBytes?: number;
       cpuMetadataBytes?: number;
     }>
-  ) {}
+  ) {
+    this.stopCapacityNotifications = GeometryProductBytePool.onCapacityRequested(device, () =>
+      this.capacityRequested.emit()
+    );
+  }
+
+  registerWorld(world: object, contains: (identity: object) => boolean): void {
+    this.worlds.set(world, contains);
+  }
+
+  async releaseWorld(world: object, fence: Promise<void>): Promise<void> {
+    await fence;
+    this.worlds.delete(world);
+    await this.pruneCache();
+  }
+
+  async pruneCache(requiredBytes = 0): Promise<void> {
+    const limit = this.options?.cpuMetadataBytes ?? 32 * 1024 ** 2;
+    const idle = [...this.entries.values()]
+      .filter((entry) => entry.idle)
+      .sort((a, b) => a.idleOrder - b.idleOrder);
+    for (const entry of idle) {
+      if (!this.cacheEligible(entry) || this.sharedMetadataBytes + requiredBytes > limit) {
+        await this.retireEntry(entry);
+      }
+    }
+  }
+
+  private cacheEligible(entry: Entry): boolean {
+    for (const contains of this.worlds.values()) {
+      if (contains(entry.content.identity)) {
+        return true;
+      }
+    }
+    return false;
+  }
 
   get products(): GeometryProductMultiRuntimeV1 {
     if (this.destroyed) {
       throw new Error("Model residency device epoch is destroyed");
     }
-    return (this.productsValue ??= new GeometryProductMultiRuntimeV1(this.device, this.options));
+    if (!this.productsValue) {
+      this.productsValue = new GeometryProductMultiRuntimeV1(this.device, this.options);
+      this.productsValue.onCapacityRequested.subscribe(() => this.capacityRequested.emit());
+    }
+    return this.productsValue;
   }
 
   get capacityPending(): boolean {
-    return this.productsValue?.evidence().capacityPending ?? false;
+    return this.productsValue?.capacityPending ?? false;
   }
 
   get streaming(): GeometryPageStreamingRuntimeV1 | null {
@@ -111,13 +176,6 @@ export class GpuModelResidency {
     let entry = this.entries.get(content.identity);
     if (!entry) {
       const releaseContent = content.retain();
-      let provider: Entry["provider"];
-      try {
-        provider = content.acquireGeometry(content.definition.materials);
-      } catch (error) {
-        releaseContent();
-        throw error;
-      }
       let resolve!: () => void;
       let reject!: (error: unknown) => void;
       let metadataResolve!: () => void;
@@ -132,15 +190,16 @@ export class GpuModelResidency {
         reject = no;
       });
       entry = {
+        onChanged: new Signal<void>(),
         content,
         releaseContent,
-        provider,
         cancel: new AbortController(),
         parts: [],
         ready,
         metadataReady,
         settled: Promise.resolve(),
         revision: 0,
+        complete: false,
         references: 0,
         released: false,
         readers: new Set(),
@@ -148,19 +207,57 @@ export class GpuModelResidency {
         retirements: new Set(),
         sourceOwners: 0,
         providerClosing: false,
-        providerReleased: false
+        providerReleased: false,
+        idle: false,
+        idleOrder: 0
       };
       this.entries.set(content.identity, entry);
       this.ownedEntries.add(entry);
       const owned = entry;
-      owned.settled = this.consume(owned, resolve, metadataResolve).catch((error: unknown) => {
+      owned.settled = (async () => {
+        const release = await this.preparation.acquire(
+          { total: 1, encoded: 0, ready: 0 },
+          0,
+          owned.cancel.signal
+        );
+        try {
+          owned.cancel.signal.throwIfAborted();
+          if (this.destroyed) throw new Error("Model opening belongs to a destroyed device epoch");
+          owned.provider = content.acquireGeometry(content.definition.materials);
+          await this.consume(owned, resolve, metadataResolve);
+        } finally {
+          release();
+          this.closeProvider(owned);
+        }
+      })().catch((error: unknown) => {
         owned.error = error;
+        owned.onChanged.emit();
         reject(error);
         metadataReject(error);
         throw error;
       });
       void ready.catch(() => undefined);
       void owned.settled.catch(() => undefined);
+    }
+    if (entry.idle) {
+      entry.idle = false;
+      entry.complete = false;
+      const resumed = entry;
+      resumed.ready = (async () => {
+        for (const part of resumed.parts) {
+          const release = await part.shard.residency.retainAssets(part.localAssets, resumed.cancel.signal);
+          this.assetReleases.set(part, release);
+        }
+        resumed.complete = true;
+        resumed.revision++;
+        resumed.onChanged.emit();
+      })().catch((error: unknown) => {
+        resumed.error = error;
+        resumed.onChanged.emit();
+        throw error;
+      });
+      resumed.settled = resumed.ready;
+      void resumed.ready.catch(() => undefined);
     }
     entry.references++;
     const reader = {};
@@ -169,6 +266,7 @@ export class GpuModelResidency {
     let released: Promise<void> | undefined;
     return Object.freeze({
       content,
+      onChanged: owned.onChanged,
       ready: owned.ready,
       metadataReady: owned.metadataReady,
       settled: owned.settled,
@@ -177,6 +275,9 @@ export class GpuModelResidency {
       },
       get revision() {
         return owned.revision;
+      },
+      get complete() {
+        return owned.complete;
       },
       get error() {
         return owned.error;
@@ -187,20 +288,44 @@ export class GpuModelResidency {
   }
 
   private async consume(entry: Entry, ready: () => void, metadataReady: () => void): Promise<void> {
-    for await (const source of entry.provider.revisions(entry.cancel.signal)) {
+    const usedGeometry = new Set(
+      entry.content.geometrySelection ??
+        entry.content.definition.primitives.map((primitive) => primitive.geometryIndex)
+    );
+    for await (const provided of entry.provider!.revisions(entry.cancel.signal)) {
+      if (entry.cancel.signal.aborted || this.destroyed) {
+        provided.release();
+        throw entry.cancel.signal.reason ?? new Error("Model residency device epoch destroyed");
+      }
+      if (
+        provided.sceneAssetIndices &&
+        !provided.sceneAssetIndices.some((geometry) => usedGeometry.has(geometry))
+      ) {
+        provided.release();
+        continue;
+      }
+      let source: GeometryProductRevisionSourceV1;
+      try {
+        source = snapshotGeometryProductSourceV1(provided);
+      } catch (error) {
+        provided.release();
+        throw error;
+      }
       let transferred = false;
       let shard: GeometryProductShardHandleV1 | undefined;
       let products: GeometryProductMultiRuntimeV1 | undefined;
       let shared: SharedProduct | undefined;
       let pendingPart: ResidentModelPart | undefined;
+      let releaseAssets: (() => void) | undefined;
       try {
         entry.cancel.signal.throwIfAborted();
+        await cookedAssetPreparation().prepareGeometryDescriptor(source.descriptor, entry.cancel.signal);
         products = this.products;
         // Image/material preparation can overlap actual activation-cut IO.
         const appearance = entry.content.mapProduct(source);
         void appearance.catch(() => undefined);
         transferred = true;
-        shared = this.acquireSharedProduct(entry, source, products);
+        shared = await this.acquireSharedProduct(entry, source, products);
         shard = await this.waitForShared(shared, entry.cancel.signal, true);
         const mapped = await appearance;
         entry.cancel.signal.throwIfAborted();
@@ -211,18 +336,25 @@ export class GpuModelResidency {
         if (indices.length !== shard.assetCount) {
           throw new Error("Model Product geometry dictionary is incomplete");
         }
+        const assets = indices.flatMap((geometry, asset) => (usedGeometry.has(geometry) ? [asset] : []));
+        const initial = entry.parts.length === 0;
+        if (!initial) {
+          await this.waitForShared(shared, entry.cancel.signal);
+          releaseAssets = await shard.residency.retainAssets(assets, entry.cancel.signal);
+        }
         const part = Object.freeze({
           shard,
           appearance: mapped,
+          localAssets: Object.freeze(assets),
           geometryIndices: Object.freeze([...indices])
         });
         // Only the initial admission exposes metadata early. Later revisions
         // must preserve the currently usable part until activation succeeds.
-        const initial = entry.parts.length === 0;
-        if (!initial) {
-          await this.waitForShared(shared, entry.cancel.signal);
-        }
         this.sharedParts.set(part, shared);
+        if (releaseAssets) {
+          this.assetReleases.set(part, releaseAssets);
+          releaseAssets = undefined;
+        }
         const replaces = source.descriptor.replaces;
         if (replaces) {
           const prior = entry.parts.findIndex(
@@ -245,16 +377,25 @@ export class GpuModelResidency {
           entry.parts.push(part);
         }
         entry.revision++;
+        entry.onChanged.emit();
         if (initial) pendingPart = part;
         metadataReady();
-        if (initial) await this.waitForShared(shared, entry.cancel.signal);
+        if (initial) {
+          await this.waitForShared(shared, entry.cancel.signal);
+          releaseAssets = await shard.residency.retainAssets(assets, entry.cancel.signal);
+          this.assetReleases.set(part, releaseAssets);
+          releaseAssets = undefined;
+        }
         pendingPart = undefined;
-        ready();
       } catch (error) {
+        releaseAssets?.();
         if (pendingPart) {
           entry.parts.splice(entry.parts.indexOf(pendingPart), 1);
           this.sharedParts.delete(pendingPart);
+          this.assetReleases.get(pendingPart)?.();
+          this.assetReleases.delete(pendingPart);
           entry.revision++;
+          entry.onChanged.emit();
         }
         if (shared) {
           await this.releaseSharedProduct(shared);
@@ -274,6 +415,10 @@ export class GpuModelResidency {
     if (!entry.parts.length && entry.content.definition.primitives.length) {
       throw new Error("Model producer ended without an admissible Product");
     }
+    // A first Product is not a complete Model: spatial shards and other
+    // primitives may still be absent. Preserve authored coverage at publication.
+    entry.complete = true;
+    entry.onChanged.emit();
     ready();
     metadataReady();
   }
@@ -281,11 +426,11 @@ export class GpuModelResidency {
   /** Geometry admission is keyed independently of the Model's concrete material
    * binding. The first content lease stays alive until every sharing Model and
    * its publication fences retire; sibling cancellation cannot revoke it. */
-  private acquireSharedProduct(
+  private async acquireSharedProduct(
     entry: Entry,
     source: GeometryProductRevisionSourceV1,
     products: GeometryProductMultiRuntimeV1
-  ): SharedProduct {
+  ): Promise<SharedProduct> {
     const descriptor = source.descriptor;
     const key =
       [...descriptor.productId].map((byte) => byte.toString(16).padStart(2, "0")).join("") +
@@ -298,7 +443,9 @@ export class GpuModelResidency {
       );
       if (estimate > (this.options?.cpuMetadataBytes ?? 32 * 1024 ** 2))
         throw new RangeError("Shared Model Geometry descriptor exceeds its configured CPU budget");
-      metadata = new Uint8Array(encodeGeometryProductDescriptorBinaryV1(descriptor));
+      const analysis = preparedGeometryAnalysis(descriptor);
+      if (!analysis) throw new Error("Geometry admission requires its completed CPU metadata analysis");
+      metadata = analysis.binary;
     } catch (error) {
       source.release();
       throw error;
@@ -306,8 +453,9 @@ export class GpuModelResidency {
     const existing = this.sharedProducts.get(key);
     if (existing) {
       if (
-        metadata.length !== existing.metadata.length ||
-        !metadata.every((value, index) => value === existing.metadata[index])
+        metadata !== existing.metadata &&
+        (metadata.length !== existing.metadata.length ||
+          !metadata.every((value, index) => value === existing.metadata[index]))
       ) {
         source.release();
         throw new Error("Equal Geometry Product identity has conflicting metadata");
@@ -316,7 +464,17 @@ export class GpuModelResidency {
       source.release();
       return existing;
     }
-    if (this.sharedMetadataBytes + metadata.byteLength > (this.options?.cpuMetadataBytes ?? 32 * 1024 ** 2)) {
+    const cpuBytes = geometryAnalysisResidentBytes(descriptor);
+    if (this.sharedMetadataBytes + cpuBytes > (this.options?.cpuMetadataBytes ?? 32 * 1024 ** 2)) {
+      await this.pruneCache(cpuBytes);
+      entry.cancel.signal.throwIfAborted();
+      // Another admission may have published this shared identity while idle
+      // retirement awaited its source/fence. Join that owner, never duplicate it.
+      if (this.sharedProducts.has(key)) {
+        return this.acquireSharedProduct(entry, source, products);
+      }
+    }
+    if (this.sharedMetadataBytes + cpuBytes > (this.options?.cpuMetadataBytes ?? 32 * 1024 ** 2)) {
       source.release();
       throw new RangeError("Shared Model Geometry metadata exceeds its configured CPU budget");
     }
@@ -336,7 +494,7 @@ export class GpuModelResidency {
     });
     void metadataReady.catch(() => undefined);
     const ready = products
-      .load(source, { signal: cancel.signal, onMetadataReady: resolveMetadata })
+      .load(source, { signal: cancel.signal, onMetadataReady: resolveMetadata, metadataOnly: true })
       .then((shard) => {
         if (this.destroyed) throw new Error("Shared geometry belongs to a destroyed device epoch");
         this.streamingValue ??= new GeometryPageStreamingRuntimeV1(this.device, shard.residency);
@@ -345,8 +503,8 @@ export class GpuModelResidency {
         return shard;
       });
     void ready.catch(rejectMetadata);
-    const shared = { key, metadata, cancel, releaseContent, ready, metadataReady, references: 1 };
-    this.sharedMetadataBytes += metadata.byteLength;
+    const shared = { key, metadata, cpuBytes, cancel, releaseContent, ready, metadataReady, references: 1 };
+    this.sharedMetadataBytes += cpuBytes;
     this.sharedProducts.set(key, shared);
     this.ownedProducts.add(shared);
     void ready.catch(() => {});
@@ -410,12 +568,18 @@ export class GpuModelResidency {
     if (shared.released) return;
     shared.released = true;
     this.ownedProducts.delete(shared);
-    this.sharedMetadataBytes -= shared.metadata.byteLength;
+    this.sharedMetadataBytes -= shared.cpuBytes;
     shared.releaseContent();
   }
 
   private closeProvider(entry: Entry): void {
-    if (!entry.providerClosing || entry.providerReleased || (!this.destroyed && entry.sourceOwners)) return;
+    if (
+      !entry.provider ||
+      !entry.providerClosing ||
+      entry.providerReleased ||
+      (!this.destroyed && entry.sourceOwners)
+    )
+      return;
     entry.providerReleased = true;
     entry.provider.release();
   }
@@ -424,6 +588,8 @@ export class GpuModelResidency {
     const shared = this.sharedParts.get(part);
     if (!shared) throw new Error("Resident Model part has no Geometry ownership");
     this.sharedParts.delete(part);
+    this.assetReleases.get(part)?.();
+    this.assetReleases.delete(part);
     return this.releaseSharedProduct(shared);
   }
 
@@ -469,8 +635,31 @@ export class GpuModelResidency {
     if (--entry.references !== 0 || this.destroyed) {
       return;
     }
-    this.entries.delete(entry.content.identity);
-    entry.cancel.abort(new Error("Last model residency lease released"));
+    if (entry.complete && entry.error === undefined && this.cacheEligible(entry)) {
+      for (const part of entry.parts) {
+        this.assetReleases.get(part)?.();
+        this.assetReleases.delete(part);
+      }
+      entry.idle = true;
+      entry.idleOrder = ++this.cacheOrder;
+      return;
+    }
+    await this.retireEntry(entry);
+  }
+
+  private retireEntry(entry: Entry): Promise<void> {
+    if (entry.released || entry.references > 0 || this.destroyed) {
+      return Promise.resolve();
+    }
+    return (entry.retirement ??= this.retireCachedEntry(entry));
+  }
+
+  private async retireCachedEntry(entry: Entry): Promise<void> {
+    entry.idle = false;
+    if (this.entries.get(entry.content.identity) === entry) {
+      this.entries.delete(entry.content.identity);
+    }
+    entry.cancel.abort(new Error("Model content cache retired"));
     entry.providerClosing = true;
     this.closeProvider(entry);
     const products = this.productsValue;
@@ -488,17 +677,9 @@ export class GpuModelResidency {
           await this.retirePart(part);
         }
       }
-      if (
-        products &&
-        this.productsValue === products &&
-        this.entries.size === 0 &&
-        !products.activeResidencies().length
-      ) {
-        this.streamingValue?.destroy();
-        this.streamingValue = null;
-        this.productsValue?.destroy();
-        this.productsValue = undefined;
-      }
+      // Empty content is a valid state of a persistent authored world. The
+      // device owner retains its tables/pool until epoch teardown; inactive
+      // instance rows must never refer to destroyed binding resources.
     } catch (error) {
       // A failed submitted reader fence is quarantined, not a completed CPU
       // release. Epoch teardown remains responsible for the retained content.
@@ -522,6 +703,8 @@ export class GpuModelResidency {
   evidence() {
     return Object.freeze({
       contents: this.entries.size,
+      cachedContents: [...this.entries.values()].filter((entry) => entry.idle).length,
+      preparation: this.preparation.evidence(),
       leases: [...this.entries.values()].reduce((n, e) => n + e.references, 0),
       admissions: this.admissions,
       retirements: this.retirements,
@@ -536,6 +719,8 @@ export class GpuModelResidency {
       return;
     }
     this.destroyed = true;
+    this.stopCapacityNotifications();
+    this.capacityRequested.clear();
     this.streamingValue?.destroy();
     this.streamingValue = null;
     for (const entry of this.ownedEntries) {
@@ -545,6 +730,7 @@ export class GpuModelResidency {
       this.releaseContent(entry);
     }
     this.entries.clear();
+    this.worlds.clear();
     this.productsValue?.destroy();
     this.productsValue = undefined;
     for (const shared of this.ownedProducts) {

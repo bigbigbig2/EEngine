@@ -207,6 +207,13 @@ export const GEOMETRY_COUNTERS = [
     coverage: "ordinary candidate identity/generation rejects or Product work identity rejects"
   }
 ] as const;
+/** Timestamp storage is a capture-only admission. Keep 128 host span slots;
+ * larger explicitly budgeted captures can observe many bounded geometry batches
+ * without treating truncated stage coverage as complete performance evidence. */
+function rendererGpuIntervalCapacity(spansPerFrame: number): number {
+  return Math.max(1, Math.min(4096, spansPerFrame - 128));
+}
+
 export const SHADOW_GEOMETRY_COUNTERS = SHADOW_GEOMETRY_HEADER_FIELDS.map((field, index) => ({
   ...field,
   metric: RendererMetric.ShadowQueueAttempted + index,
@@ -301,9 +308,9 @@ export function prepareRendererProfile(
           .filter((scope) => scope.domain === "gpu")
           .map((scope) => scope.id),
         timestampEveryAttempts: timestamps,
-        maxGpuIntervals: 384,
+        maxGpuIntervals: rendererGpuIntervalCapacity(runtime.capacities.spansPerFrame),
         maxReadbackBytesPerSample:
-          384 * 16 +
+          rendererGpuIntervalCapacity(runtime.capacities.spansPerFrame) * 16 +
           (selectedGroups.some((group) => ["vsm", "geometry", "visibility"].includes(group))
             ? GPU_DIAGNOSTIC_COUNTER_BYTE_SIZE
             : 0),
@@ -425,7 +432,8 @@ export class RendererInstrumentation {
       ...SHADOW_GEOMETRY_COUNTERS.map(({ id, headerOffset }) => ({
         id,
         owner: "ShadowGeometryWork",
-        definition: `Final shadow MeshletRasterWork header at byte ${headerOffset}`,
+        definition: headerOffset === null ? "Legacy record count without a resident-ref producer" :
+          `Cumulative light-view resident references at byte ${headerOffset}`,
         unit: "record",
         scalar: "u32" as const,
         origin: "gpu" as const,
@@ -434,7 +442,8 @@ export class RendererInstrumentation {
           "Shadow selection/work expansion only; consumed counts ordinary validation, not VSM raster; Product consumed is not instrumented",
         aggregation: "last" as const,
         semanticVersion: 1,
-        source: `ShadowGeometryWork.work.queue[${headerOffset / 4}] before reuse`
+        source: headerOffset === null ? "not-instrumented" :
+          `Shadow ViewGeometryExecution completion[${headerOffset / 4}] after all batches`
       })),
       ...VISIBILITY_COUNTERS.slice(1).map(({ id, definition, field }) => ({
         id,
@@ -487,8 +496,8 @@ export class RendererInstrumentation {
           timestampScopes: NATIVE_SCOPE_CATALOG.filter((scope) => scope.domain === "gpu").map(
             (scope) => scope.id
           ),
-          maxGpuIntervals: 384,
-          maxReadbackBytesPerSample: 384 * 16,
+          maxGpuIntervals: rendererGpuIntervalCapacity(this.runtime.capacities.spansPerFrame),
+          maxReadbackBytesPerSample: rendererGpuIntervalCapacity(this.runtime.capacities.spansPerFrame) * 16,
           timestampEveryAttempts: mode === "live" ? 4 : 1,
           experimentId: null
         },
@@ -505,7 +514,7 @@ export class RendererInstrumentation {
     if (
       liveProfile.groups.length !== 1 ||
       liveProfile.groups[0] !== "host" ||
-      liveProfile.maxReadbackBytesPerSample !== 384 * 16
+      liveProfile.maxReadbackBytesPerSample !== rendererGpuIntervalCapacity(this.runtime.capacities.spansPerFrame) * 16
     ) {
       throw new Error("Default Live instrumentation must not select GPU counter groups");
     }
@@ -705,8 +714,9 @@ export class RendererInstrumentation {
     if (!this.device || !this.accounting) {
       throw new Error("Initialize the Renderer before enabling DevTools");
     }
-    if (profile.maxGpuIntervals > 384) {
-      throw new RangeError("Renderer timestamp profile exceeds its prepared 384 interval capacity");
+    const intervalCapacity = rendererGpuIntervalCapacity(this.runtime.capacities.spansPerFrame);
+    if (profile.maxGpuIntervals > intervalCapacity) {
+      throw new RangeError("Renderer timestamp profile exceeds its admitted interval capacity");
     }
     if (
       GPU_DIAGNOSTIC_COUNTER_BYTE_SIZE > this.device.limits.maxBufferSize ||
@@ -723,7 +733,7 @@ export class RendererInstrumentation {
     this.retiringReadback = null;
     const createdRing = this.ring === null;
     if (!this.ring) {
-      const ring = new GPUFrameTimingRing(this.device, 3, 384, this.accounting);
+      const ring = new GPUFrameTimingRing(this.device, 3, intervalCapacity, this.accounting);
       ring.prepare();
       this.ring = ring;
       this.timing = new GpuTimingRuntime(this.runtime, ring);

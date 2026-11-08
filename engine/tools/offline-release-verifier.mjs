@@ -1,74 +1,180 @@
-import { readFile, open, stat } from 'node:fs/promises';
-import { createReadStream } from 'node:fs';
-import { createHash } from 'node:crypto';
-import { resolve, join, relative, isAbsolute } from 'node:path';
-import { contentHash, canonicalJson } from './asset-compiler-store.mjs';
-import { readReleaseLocators } from '../.test-dist/assets/ReleaseLocator.js';
-import { readInstanceProduct } from '../.test-dist/assets/InstanceProduct.js';
-import { mapOfflineWork } from './offline-work.mjs';
+import { readFile, open, stat } from "node:fs/promises";
+import { createReadStream } from "node:fs";
+import { createHash } from "node:crypto";
+import { resolve, join, relative, isAbsolute } from "node:path";
+import { contentHash, canonicalJson } from "./asset-compiler-store.mjs";
+import { readReleaseLocators } from "../.test-dist/assets/ReleaseLocator.js";
+import { readInstanceProduct } from "../.test-dist/assets/InstanceProduct.js";
+import { mapOfflineWork } from "./offline-work.mjs";
+import { acquireOfflineSourceLease } from "./offline-source-lease.mjs";
+import { NATIVE_COOKER_PATH } from "./native-compiler.mjs";
+
+/** A build may share authenticated immutable bytes with its accounting stage.
+ * This receipt never persists and independent verification always reads anew. */
+export class OfflineReleaseVerificationSession {
+  #lease;
+  #result;
+  #directory;
+  constructor(cooker = NATIVE_COOKER_PATH) {
+    this.cooker = cooker;
+  }
+  lookup(directory, root) {
+    if (!this.#result) return;
+    this.#lease.assert();
+    if (directory !== this.#directory || root.releaseId !== this.#result.root.releaseId)
+      throw new Error("Release verification session identity changed");
+    return this.#result;
+  }
+  async lock(directory, paths, signal) {
+    if (this.#lease) throw new Error("Release verification session is already in use");
+    this.#directory = directory;
+    this.#lease = await acquireOfflineSourceLease(this.cooker, paths, signal);
+  }
+  publish(result) {
+    this.#lease.assert();
+    this.#result = result;
+  }
+  async close() {
+    await this.#lease?.close();
+    this.#result = undefined;
+  }
+}
 
 function child(root, uri) {
-  if (typeof uri !== 'string' || /[\\?#:]|^\//.test(uri)) throw new Error('Invalid release path');
-  const path = resolve(root, uri), rel = relative(root, path);
-  if (!rel || rel === '..' || rel.startsWith('..\\') || rel.startsWith('../') || isAbsolute(rel)) throw new Error('Release path escapes root');
+  if (typeof uri !== "string" || /[\\?#:]|^\//.test(uri)) throw new Error("Invalid release path");
+  const path = resolve(root, uri),
+    rel = relative(root, path);
+  if (!rel || rel === ".." || rel.startsWith("..\\") || rel.startsWith("../") || isAbsolute(rel))
+    throw new Error("Release path escapes root");
   return path;
 }
 
 /** All block hashes and ownership checks, one sequential pass per physical shard. */
-export async function verifyAssetRelease(output, root = null, signal, { ioConcurrency = 4, onProgress } = {}) {
-  if (!Number.isInteger(ioConcurrency) || ioConcurrency < 1 || ioConcurrency > 13) throw new Error('Invalid release verification concurrency');
+export async function verifyAssetRelease(
+  output,
+  root = null,
+  signal,
+  { ioConcurrency = 1, onProgress, verificationSession } = {}
+) {
+  if (!Number.isInteger(ioConcurrency) || ioConcurrency < 1 || ioConcurrency > 13)
+    throw new Error("Invalid release verification concurrency");
   output = resolve(output);
-  root ??= JSON.parse(await readFile(join(output, 'release.json'), { signal }));
+  root ??= JSON.parse(await readFile(join(output, "release.json"), { signal }));
   const { releaseId, ...content } = root;
-  if (root.schema !== 'eengine-asset-release-v2' || contentHash(canonicalJson(content)) !== releaseId) throw new Error('Release root hash/schema mismatch');
-  const files = new Map(), rows = [], byShard = new Map();
+  if (root.schema !== "eengine-asset-release-v2" || contentHash(canonicalJson(content)) !== releaseId)
+    throw new Error("Release root hash/schema mismatch");
+  const existing = verificationSession?.lookup(output, root);
+  if (existing) return existing;
+  const files = new Map(),
+    rows = [],
+    byShard = new Map();
   for (const [prefix, page] of Object.entries(root.locatorPages)) {
-    const path = child(output, page.uri), bytes = await readFile(path, { signal });
-    if (bytes.length !== page.bytes || contentHash(bytes) !== page.id) throw new Error('Locator page hash/length mismatch');
-    files.set(page.uri, { path, bytes: bytes.length, sha256: page.id, kind: 'metadata' });
+    const path = child(output, page.uri),
+      bytes = await readFile(path, { signal });
+    if (bytes.length !== page.bytes || contentHash(bytes) !== page.id)
+      throw new Error("Locator page hash/length mismatch");
+    files.set(page.uri, { path, bytes: bytes.length, sha256: page.id, kind: "metadata" });
     const entries = readReleaseLocators(bytes, prefix);
-    if (entries.length > 4096) throw new Error('Locator page capacity exceeded');
+    if (entries.length > 4096) throw new Error("Locator page capacity exceeded");
     for (const row of entries) {
-      if (!row.id.startsWith(prefix) || !/^[a-f0-9]{64}$/.test(row.id) || !Number.isSafeInteger(row.bytes) || row.bytes < 1 || BigInt(row.offset) < 0n || BigInt(row.offset) + BigInt(row.bytes) > BigInt(row.objectBytes)) throw new Error('Invalid blob locator');
+      if (
+        !row.id.startsWith(prefix) ||
+        !/^[a-f0-9]{64}$/.test(row.id) ||
+        !Number.isSafeInteger(row.bytes) ||
+        row.bytes < 1 ||
+        BigInt(row.offset) < 0n ||
+        BigInt(row.offset) + BigInt(row.bytes) > BigInt(row.objectBytes)
+      )
+        throw new Error("Invalid blob locator");
       const path = child(output, row.uri);
-      if (!Number.isSafeInteger(Number(BigInt(row.offset)))) throw new Error('Local file offset exceeds safe IO domain');
-      let group = byShard.get(row.uri); if (!group) byShard.set(row.uri, (group = [])); group.push(row);
-      if (!files.has(row.uri)) files.set(row.uri, { path, bytes: Number(row.objectBytes), sha256: null, kind: 'shard' });
+      if (!Number.isSafeInteger(Number(BigInt(row.offset))))
+        throw new Error("Local file offset exceeds safe IO domain");
+      let group = byShard.get(row.uri);
+      if (!group) byShard.set(row.uri, (group = []));
+      group.push(row);
+      if (!files.has(row.uri))
+        files.set(row.uri, { path, bytes: Number(row.objectBytes), sha256: null, kind: "shard" });
       rows.push(row);
     }
   }
-  if (rows.length !== root.blobCount || new Set(rows.map(r => r.id)).size !== rows.length || !rows.some(r => r.id === root.scene)) throw new Error('Release dependency count/root mismatch');
-  let shardsCompleted = 0, verifiedBytes = 0;
-  const records = await mapOfflineWork([...byShard], ioConcurrency, async ([uri, unsorted], _, workSignal) => {
-    const entries = [...unsorted].sort((a, b) => Number(BigInt(a.offset) - BigInt(b.offset)));
-    const path = child(output, uri), info = await stat(path);
-    let extent = 0n;
-    for (const row of entries) {
-      if (BigInt(row.objectBytes) !== BigInt(info.size)) throw new Error('Shard physical extent mismatch');
-      if (BigInt(row.offset) !== extent) throw new Error('Shard has overlapping or unowned bytes');
-      extent += BigInt(row.bytes);
+  if (
+    rows.length !== root.blobCount ||
+    new Set(rows.map((r) => r.id)).size !== rows.length ||
+    !rows.some((r) => r.id === root.scene)
+  )
+    throw new Error("Release dependency count/root mismatch");
+  if (verificationSession) {
+    await verificationSession.lock(
+      output,
+      [...files.values()].map((file) => file.path),
+      signal
+    );
+    // Locator discovery preceded the lease. Authenticate its exact bytes again
+    // after all shards and locator names have become immutable together.
+    for (const page of Object.values(root.locatorPages)) {
+      const bytes = await readFile(child(output, page.uri), { signal });
+      if (bytes.length !== page.bytes || contentHash(bytes) !== page.id)
+        throw new Error("Release locator changed before immutable verification");
     }
-    if (extent !== BigInt(info.size)) throw new Error('Shard has unowned tail bytes');
-    const whole = createHash('sha256');
-    let block = createHash('sha256'), index = 0, inBlock = 0, total = 0;
-    for await (const chunk of createReadStream(path, { highWaterMark: 4 * 1024 ** 2, signal: workSignal })) {
-      whole.update(chunk); total += chunk.length;
-      let at = 0;
-      while (at < chunk.length) {
-        const row = entries[index]; if (!row) throw new Error('Shard physical extent changed during verification');
-        const take = Math.min(chunk.length - at, row.bytes - inBlock);
-        block.update(chunk.subarray(at, at + take)); at += take; inBlock += take;
-        if (inBlock === row.bytes) {
-          if (block.digest('hex') !== row.id) throw new Error('Release blob extent/hash mismatch');
-          index++; inBlock = 0; block = createHash('sha256');
+  }
+  let shardsCompleted = 0,
+    verifiedBytes = 0;
+  const records = await mapOfflineWork(
+    [...byShard],
+    ioConcurrency,
+    async ([uri, unsorted], _, workSignal) => {
+      const entries = [...unsorted].sort((a, b) => Number(BigInt(a.offset) - BigInt(b.offset)));
+      const path = child(output, uri),
+        info = await stat(path);
+      let extent = 0n;
+      for (const row of entries) {
+        if (BigInt(row.objectBytes) !== BigInt(info.size)) throw new Error("Shard physical extent mismatch");
+        if (BigInt(row.offset) !== extent) throw new Error("Shard has overlapping or unowned bytes");
+        extent += BigInt(row.bytes);
+      }
+      if (extent !== BigInt(info.size)) throw new Error("Shard has unowned tail bytes");
+      const whole = createHash("sha256");
+      let block = createHash("sha256"),
+        index = 0,
+        inBlock = 0,
+        total = 0;
+      for await (const chunk of createReadStream(path, {
+        highWaterMark: 4 * 1024 ** 2,
+        signal: workSignal
+      })) {
+        whole.update(chunk);
+        total += chunk.length;
+        let at = 0;
+        while (at < chunk.length) {
+          const row = entries[index];
+          if (!row) throw new Error("Shard physical extent changed during verification");
+          const take = Math.min(chunk.length - at, row.bytes - inBlock);
+          block.update(chunk.subarray(at, at + take));
+          at += take;
+          inBlock += take;
+          if (inBlock === row.bytes) {
+            if (block.digest("hex") !== row.id) throw new Error("Release blob extent/hash mismatch");
+            index++;
+            inBlock = 0;
+            block = createHash("sha256");
+          }
         }
       }
-    }
-    if (total !== info.size || index !== entries.length || inBlock) throw new Error('Release blob extent/hash mismatch');
-    shardsCompleted++; verifiedBytes += total;
-    onProgress?.({ phase: 'verify-release-shards', shardsCompleted, shardsTotal: byShard.size, verifiedBytes, concurrency: ioConcurrency });
-    return [uri, { path, bytes: total, sha256: whole.digest('hex'), kind: 'shard' }];
-  }, signal);
+      if (total !== info.size || index !== entries.length || inBlock)
+        throw new Error("Release blob extent/hash mismatch");
+      shardsCompleted++;
+      verifiedBytes += total;
+      onProgress?.({
+        phase: "verify-release-shards",
+        shardsCompleted,
+        shardsTotal: byShard.size,
+        verifiedBytes,
+        concurrency: ioConcurrency
+      });
+      return [uri, { path, bytes: total, sha256: whole.digest("hex"), kind: "shard" }];
+    },
+    signal
+  );
   for (const [uri, record] of records) files.set(uri, record);
   const byId = new Map(rows.map((row) => [row.id, row]));
   const requireBlob = (id, kind) => {
@@ -78,76 +184,94 @@ export async function verifyAssetRelease(output, root = null, signal, { ioConcur
   };
   requireBlob(root.scene, "scene");
 
-  const typedKinds = new Set(['scene', 'cell', 'cell-directory', 'model', 'material', 'image-product', 'geometry-product', 'instance']);
-  await mapOfflineWork(rows.filter(row => typedKinds.has(row.kind)), ioConcurrency, async (row) => {
-    if (row.bytes > 8 * 1024 ** 2) throw new Error("Typed product metadata exceeds validation budget");
-    const file = await open(child(output, row.uri), "r");
-    let bytes;
-    try {
-      bytes = Buffer.alloc(row.bytes);
-      if ((await file.read(bytes, 0, bytes.length, Number(BigInt(row.offset)))).bytesRead !== bytes.length)
-        throw new Error("Short typed product read");
-    } finally {
-      await file.close();
-    }
-    if (row.kind === "instance") {
-      readInstanceProduct(bytes);
-      return;
-    }
-    const value = JSON.parse(bytes);
-    if (row.kind === "scene") {
-      if (value.schema !== "eengine-scene-product-v1") throw new Error("Invalid Scene Product schema");
-      requireBlob(value.material, "material");
-      value.images.forEach((id) => requireBlob(id, "image-product"));
-      value.models.forEach((id) => requireBlob(id, "model"));
-      value.cellPages.forEach((id) => requireBlob(id, "cell-directory"));
-    } else if (row.kind === "model") {
-      if (
-        value.schema !== "eengine-model-product-v2" ||
-        !Array.isArray(value.domains) ||
-        !value.domains.length ||
-        value.domains.length > 8 ||
-        !Array.isArray(value.materials) ||
-        !value.materials.length ||
-        value.materials.length > 8 ||
-        value.materials.some((index) => !Number.isInteger(index) || index < 0 || index >= 65536) ||
-        value.domains.some(
-          (domain) =>
-            !Number.isSafeInteger(domain.asset) ||
-            domain.asset < 0 ||
-            !Number.isInteger(domain.slot) ||
-            domain.slot < 0 ||
-            domain.slot >= value.materials.length ||
-            !Number.isSafeInteger(domain.source) ||
-            domain.source < 0 ||
-            domain.source >= 0xffffffff
-        )
-      )
-        throw new Error("Invalid Model Product schema/bindings");
-      requireBlob(value.geometry, "geometry-product");
-    } else if (row.kind === "geometry-product") {
-      if (value.schema !== "eengine-geometry-release-v1") throw new Error("Invalid Geometry release schema");
-      requireBlob(value.metadata, "geometry-metadata");
-      for (const page of value.pages) {
-        requireBlob(page.geometry, "geometry");
-        requireBlob(page.query, "query");
+  const typedKinds = new Set([
+    "scene",
+    "cell",
+    "cell-directory",
+    "model",
+    "material",
+    "image-product",
+    "geometry-product",
+    "instance"
+  ]);
+  await mapOfflineWork(
+    rows.filter((row) => typedKinds.has(row.kind)),
+    ioConcurrency,
+    async (row) => {
+      if (row.bytes > 8 * 1024 ** 2) throw new Error("Typed product metadata exceeds validation budget");
+      const file = await open(child(output, row.uri), "r");
+      let bytes;
+      try {
+        bytes = Buffer.alloc(row.bytes);
+        if ((await file.read(bytes, 0, bytes.length, Number(BigInt(row.offset)))).bytesRead !== bytes.length)
+          throw new Error("Short typed product read");
+      } finally {
+        await file.close();
       }
-    } else if (row.kind === "material") {
-      if (value.schema !== "eengine-material-product-v1") throw new Error("Invalid Material Product schema");
-      for (const table of value.bindings)
-        for (const binding of table) if (binding.image !== null) requireBlob(binding.image, "image-product");
-    } else if (row.kind === "image-product") {
-      if (value.schemaVersion !== 5) throw new Error("Invalid Image Product schema");
-      for (const item of value.items)
-        requireBlob(item.sha256, item.kind === "exact" ? "exact-alpha" : "image");
-    } else if (row.kind === "cell") {
-      if (value.schema !== "eengine-cell-product-v1") throw new Error("Invalid Cell Product schema");
-      value.blocks.forEach((block) => requireBlob(block.blob, "instance"));
-    } else {
-      if (!Array.isArray(value) || value.length > 256) throw new Error("Invalid Cell directory");
-      value.forEach((entry) => requireBlob(entry.blob, "cell"));
-    }
-
-  }, signal);
-  return { root, rows, files };
+      if (row.kind === "instance") {
+        readInstanceProduct(bytes);
+        return;
+      }
+      const value = JSON.parse(bytes);
+      if (row.kind === "scene") {
+        if (value.schema !== "eengine-scene-product-v1") throw new Error("Invalid Scene Product schema");
+        requireBlob(value.material, "material");
+        value.images.forEach((id) => requireBlob(id, "image-product"));
+        value.models.forEach((id) => requireBlob(id, "model"));
+        value.cellPages.forEach((id) => requireBlob(id, "cell-directory"));
+      } else if (row.kind === "model") {
+        if (
+          value.schema !== "eengine-model-product-v2" ||
+          !Array.isArray(value.domains) ||
+          !value.domains.length ||
+          value.domains.length > 8 ||
+          !Array.isArray(value.materials) ||
+          !value.materials.length ||
+          value.materials.length > 8 ||
+          value.materials.some((index) => !Number.isInteger(index) || index < 0 || index >= 65536) ||
+          value.domains.some(
+            (domain) =>
+              !Number.isSafeInteger(domain.asset) ||
+              domain.asset < 0 ||
+              !Number.isInteger(domain.slot) ||
+              domain.slot < 0 ||
+              domain.slot >= value.materials.length ||
+              !Number.isSafeInteger(domain.source) ||
+              domain.source < 0 ||
+              domain.source >= 0xffffffff
+          )
+        )
+          throw new Error("Invalid Model Product schema/bindings");
+        requireBlob(value.geometry, "geometry-product");
+      } else if (row.kind === "geometry-product") {
+        if (value.schema !== "eengine-geometry-release-v1")
+          throw new Error("Invalid Geometry release schema");
+        requireBlob(value.metadata, "geometry-metadata");
+        for (const page of value.pages) {
+          requireBlob(page.geometry, "geometry");
+          requireBlob(page.query, "query");
+        }
+      } else if (row.kind === "material") {
+        if (value.schema !== "eengine-material-product-v1")
+          throw new Error("Invalid Material Product schema");
+        for (const table of value.bindings)
+          for (const binding of table)
+            if (binding.image !== null) requireBlob(binding.image, "image-product");
+      } else if (row.kind === "image-product") {
+        if (value.schemaVersion !== 5) throw new Error("Invalid Image Product schema");
+        for (const item of value.items)
+          requireBlob(item.sha256, item.kind === "exact" ? "exact-alpha" : "image");
+      } else if (row.kind === "cell") {
+        if (value.schema !== "eengine-cell-product-v1") throw new Error("Invalid Cell Product schema");
+        value.blocks.forEach((block) => requireBlob(block.blob, "instance"));
+      } else {
+        if (!Array.isArray(value) || value.length > 256) throw new Error("Invalid Cell directory");
+        value.forEach((entry) => requireBlob(entry.blob, "cell"));
+      }
+    },
+    signal
+  );
+  const result = { root, rows, files };
+  verificationSession?.publish(result);
+  return result;
 }

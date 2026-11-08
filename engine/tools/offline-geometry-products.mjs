@@ -1,21 +1,23 @@
-import { canonicalJson } from './asset-compiler-store.mjs';
+import { canonicalJson } from "./asset-compiler-store.mjs";
 const invalid = 0xffffffff;
 export function groupOfflineGeometry(domains, prototypeTargetBytes) {
   const groups = [];
   const pending = new Map();
   for (const domain of domains) {
-    const { task, usage, compatibility, canonicalBlob } = domain;
+    const { task, usage, compatibility, imported } = domain;
     const key = canonicalJson({
-      mesh: task.mesh,
       alphaMode: compatibility.alphaMode,
       twoSided: compatibility.twoSided,
       mask: domain.liveMask,
       normalUvSet: usage.geometry.normalUvSet
     });
     let group = pending.get(key);
-    const bounds = domain.canonical.value;
+    const bounds = domain.imported;
     const separated = group?.some((item) => {
-      const other = item.canonical.value;
+      // Bounds of different meshes are in independent object coordinate frames;
+      // their numeric distance cannot establish physical/world affinity.
+      if (item.task.mesh !== task.mesh) return false;
+      const other = item.imported;
       const extent = Math.max(
         ...bounds.boundsMax.map((value, axis) => value - bounds.boundsMin[axis]),
         ...other.boundsMax.map((value, axis) => value - other.boundsMin[axis])
@@ -27,9 +29,11 @@ export function groupOfflineGeometry(domains, prototypeTargetBytes) {
     });
     if (
       !group ||
-      group.length >= 8 ||
+      group.length >= 64 ||
       separated ||
-      group.reduce((sum, item) => sum + item.canonicalBlob.bytes, 0) + canonicalBlob.bytes > 32 * 1024 ** 2 ||
+      group.reduce((sum, item) => sum + item.imported.workingGeometryBytes, 0) +
+        imported.workingGeometryBytes >
+        32 * 1024 ** 2 ||
       group.reduce((sum, item) => sum + item.lodBlob.bytes, 0) + domain.lodBlob.bytes > prototypeTargetBytes
     ) {
       group = [];
@@ -42,16 +46,21 @@ export function groupOfflineGeometry(domains, prototypeTargetBytes) {
 }
 export function mergeOfflineGeometryPrototype(state, group, action, local, materialCount) {
   const { packs, assets, prototypes, packIds, assetIds } = state;
-  if (local.domains.length !== group.length || local.packs.length !== 1) throw new Error('Prototype action changed its domain dictionary');
+  if (local.domains.length !== group.length || local.packs.length !== 1)
+    throw new Error("Prototype action changed its domain dictionary");
   const packMap = [];
   for (const pack of local.packs) {
     let index = packIds.get(pack.packId);
     if (index === undefined) {
       index = packs.length;
       packIds.set(pack.packId, index);
-      const blob = action.outputs.find(item => item.name === pack.uri);
-      if (!blob) throw new Error('Assembly pack has no authenticated CAS output');
-      packs.push({ ...pack, uri: `geometry/${pack.packId}/${pack.uri}`, blob: { id: blob.id, bytes: blob.bytes } });
+      const blob = action.outputs.find((item) => item.name === pack.uri);
+      if (!blob) throw new Error("Assembly pack has no authenticated CAS output");
+      packs.push({
+        ...pack,
+        uri: `geometry/${pack.packId}/${pack.uri}`,
+        blob: { id: blob.id, bytes: blob.bytes }
+      });
     }
     packMap.push(index);
   }
@@ -65,18 +74,30 @@ export function mergeOfflineGeometryPrototype(state, group, action, local, mater
     }
     return index;
   });
-  prototypes.push({
-    mesh: group[0].task.mesh,
-    domains: group.map((domain, slot) => ({
+  // Physical Geometry Product affinity is independent of authored Model
+  // identity. Each mesh keeps its own material/source dictionary while sharing
+  // a bounded pack with compatible independent geometry domains.
+  const byMesh = new Map();
+  group.forEach((domain, slot) => {
+    let domains = byMesh.get(domain.task.mesh);
+    if (!domains) byMesh.set(domain.task.mesh, (domains = []));
+    domains.push({
       asset: localAssets[local.domains[slot].asset],
       // The pack's independent geometry domain uses slot 0. The prototype
       // dictionary maps that domain to a model-local concrete binding, once.
-      materialSlot: slot,
-      material:
-        domain.task.material === invalid ? materialCount : domain.task.material,
+      materialSlot: domains.length,
+      material: domain.task.material === invalid ? materialCount : domain.task.material,
       sourcePrimitive: domain.task.primitive
-    }))
+    });
   });
+  for (const [mesh, domains] of byMesh) {
+    for (let first = 0; first < domains.length; first += 8) {
+      prototypes.push({
+        mesh,
+        domains: domains.slice(first, first + 8).map((domain, slot) => ({ ...domain, materialSlot: slot }))
+      });
+    }
+  }
 }
 export function offlineGeometryPlacements(prototypes, placements) {
   const modelPlacements = [],

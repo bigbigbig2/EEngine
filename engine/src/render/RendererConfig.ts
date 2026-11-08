@@ -11,9 +11,9 @@ import {
   type AmbientOcclusionSettings
 } from "./ao/AmbientOcclusionSettings.js";
 import {
-  DEFAULT_FRAME_GEOMETRY_ARENA_MAX_BYTES,
-  DEFAULT_FRAME_GEOMETRY_OWNER_MAX_BYTES
-} from "../gpu/GpuFrameGeometryArenaAbi.js";
+  DEFAULT_VIEW_GEOMETRY_MAX_BYTES,
+  DEFAULT_VIEW_GEOMETRY_OWNER_MAX_BYTES
+} from "../gpu/ViewGeometryAbi.js";
 import { virtualTextureSettings, type VirtualTextureSettings } from "../gpu/VirtualTextureAbi.js";
 import { surfelGiSettings, type SurfelGiSettings } from "./gi/surfel/SurfelGiSettings.js";
 import type { ImageKernelSource } from "../gpu/ImageTextureTranscoder.js";
@@ -176,8 +176,8 @@ export function validateRendererConfig(config: RendererConfig): void {
     }
   }
   if (
-    (config.frameGeometry?.maxBytes ?? DEFAULT_FRAME_GEOMETRY_ARENA_MAX_BYTES) >
-    (config.frameGeometry?.ownerMaxBytes ?? DEFAULT_FRAME_GEOMETRY_OWNER_MAX_BYTES)
+    (config.frameGeometry?.maxBytes ?? DEFAULT_VIEW_GEOMETRY_MAX_BYTES) >
+    (config.frameGeometry?.ownerMaxBytes ?? DEFAULT_VIEW_GEOMETRY_OWNER_MAX_BYTES)
   ) {
     throw new RangeError("frameGeometry.maxBytes exceeds ownerMaxBytes");
   }

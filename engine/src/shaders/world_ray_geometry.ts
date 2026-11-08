@@ -86,8 +86,8 @@ fn query_triangle(index: u32) -> QueryTriangle {
       product_heap[at + 7u] != geometry.asset || payload < 64u) { return result; }
   // The segment supplies an immutable physical address; header validation,
   // vertex format and attribute decode remain owned by the raster decoder.
-  let location = EEngineGeometryPageLookupV1(true, bank, group_byte, 0u, payload);
-  let group = EEngineVirtualGroupV1(true, product_heap[at], 0u, payload, 0u);
+  let location = EEngineGeometryPageLookupV1(true, bank, group_byte, 0u, payload, 0u, 0u, 0u);
+  let group = EEngineVirtualGroupV1(true, product_heap[at], 0u, payload, 0u, 0u);
   let format = product_heap[at + 5u];
   let counts = frame_vertex_load_resident(location, group, local_meshlet,
     at + 24u, format + 1u, format);

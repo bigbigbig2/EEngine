@@ -1,0 +1,204 @@
+import type { NativeMaterialProgram } from "./native_material.js";
+import { GPU_INSTANCE_RECORD_WGSL } from "../gpu/GpuInstanceAbi.js";
+import { GPU_FRAME_INSTANCE_WGSL } from "../gpu/GpuFrameInstanceAbi.js";
+import { VIEW_GEOMETRY_WGSL } from "../gpu/ViewGeometryAbi.js";
+import { RESIDENT_GEOMETRY_WGSL, residentGeometryBanks } from "./resident_geometry.js";
+import { NATIVE_RASTER_DIRECTORY_WGSL } from "../gpu/GpuNativeMaterialPublication.js";
+
+export interface NativePacketVisibilityShader {
+  readonly source: string;
+  readonly groups: readonly (readonly GPUBindGroupLayoutEntry[])[];
+  readonly vertexEntryPoint: "native_visibility_vertex";
+  readonly fragmentEntryPoint: "native_visibility_fragment";
+}
+export function nativePacketVisibilityShader(program: NativeMaterialProgram | null,
+  materialLayout: readonly GPUBindGroupLayoutEntry[], banks: number, provoking: boolean): NativePacketVisibilityShader {
+  if (program === null && materialLayout.length !== 0) {
+    throw new RangeError("OPAQUE visibility cannot bind material textures");
+  }
+  if (
+    program !== null &&
+    (program.outputs.alpha?.length !== 1 || Object.keys(program.outputs).length !== 1)
+  ) {
+    throw new RangeError("MASK visibility requires an independently lowered coverage-only program");
+  }
+  const dependencies = new Set(
+    program?.inputs
+      .filter((input) => input.domain !== "dynamic" && input.domain !== "nonlocal")
+      .map((input) => input.name)
+  );
+  const needsNormal = [
+    "normal",
+    "worldNormal",
+    "viewNormal",
+    "tangent",
+    "worldTangent",
+    "viewDirection"
+  ].some((name) => dependencies.has(name));
+  const needsTangent = dependencies.has("tangent") || dependencies.has("worldTangent");
+  const needsPosition =
+    needsNormal || ["position", "worldPosition", "viewPosition"].some((name) => dependencies.has(name));
+  const fields: string[] = [];
+  const vertexInputs: string[] = [];
+  const expressions: Record<string, string> = {
+    normal: "vec4f(normal, fragment.normal.w)",
+    worldNormal: "vec4f(normal, fragment.normal.w)",
+    tangent: "vec4f(tangent, fragment.tangent.w)",
+    worldTangent: "vec4f(tangent, fragment.tangent.w)",
+    position: "fragment.world_position",
+    worldPosition: "fragment.world_position",
+    viewDirection:
+      "vec4f(native_visibility_normal(view.camera_position.xyz - fragment.world_position.xyz, normal), 0.0)",
+    cameraPosition: "vec4f(view.camera_position.xyz, 1.0)",
+    viewPosition: "view.view_matrix * fragment.world_position",
+    viewNormal: "view.view_matrix * vec4f(normal, 0.0)"
+  };
+  for (const [index, name] of ["uv0", "uv1", "uv2"].entries()) {
+    if (!dependencies.has(name)) {
+      continue;
+    }
+    fields.push(`@location(${3 + index}) ${name}: vec2f,`);
+    vertexInputs.push(`output.${name} = surface_source_vertex_uv(local_vertex, ${index}u);`);
+    expressions[name] = `vec4f(fragment.${name}, 0.0, 0.0)`;
+  }
+  if (dependencies.has("vertexColor")) {
+    fields.push("@location(6) color: vec4f,");
+    vertexInputs.push("output.color = surface_source_vertex_color(local_vertex);");
+    expressions.vertexColor = "fragment.color";
+  }
+  if (needsPosition) {
+    fields.push("@location(7) world_position: vec4f,");
+  }
+  if (needsNormal) {
+    fields.push("@location(8) normal: vec4f,", "@location(10) @interpolate(flat) flags: u32,");
+    vertexInputs.push(`let authored_normal = surface_source_vertex_normal(local_vertex);
+    let cofactor = mat3x3f(instance.normal_x.xyz, instance.normal_y, instance.normal_z.xyz) * sign(instance.normal_x.w);
+    output.normal = vec4f(cofactor * authored_normal.xyz, authored_normal.w);
+    output.flags = instance.source.flags;`);
+  }
+  if (needsTangent) {
+    fields.push("@location(9) tangent: vec4f,");
+    vertexInputs.push(`let authored_tangent = surface_source_vertex_tangent(local_vertex);
+    output.tangent = vec4f((transform * vec4f(authored_tangent.xyz, 0.0)).xyz,
+      authored_tangent.w * sign(instance.normal_x.w));`);
+  }
+  const inputs =
+    program?.inputs
+      .map((input, slot) => {
+        const uniform = input.domain === "dynamic" || input.domain === "nonlocal";
+        const uniformValue = program.instanceInputs
+          ? `vec4f(${Array.from({ length: 4 }, (_, channel) => `native_material_constant(entry.constant_base, ${program.constants.length + 2 + slot * 4 + channel}u)`).join(", ")})`
+          : `native_frame_inputs[${slot}u]`;
+        const expression = uniform ? uniformValue : expressions[input.name];
+        if (expression === undefined) {
+          throw new RangeError(`Native coverage input '${input.name}' requires a geometry semantic`);
+        }
+        return `let input_${slot} = ${expression};
+    inputs.center[${slot}u] = input_${slot};
+    inputs.x[${slot}u] = input_${slot}${uniform ? "" : ` + dpdx(input_${slot})`};
+    inputs.y[${slot}u] = input_${slot}${uniform ? "" : ` + dpdy(input_${slot})`};`;
+      })
+      .join("\n") ?? "";
+  const source = /* wgsl */ `
+${provoking ? "" : "enable primitive_index;"}
+${GPU_INSTANCE_RECORD_WGSL}
+${GPU_FRAME_INSTANCE_WGSL}
+${VIEW_GEOMETRY_WGSL}
+${NATIVE_RASTER_DIRECTORY_WGSL}
+${residentGeometryBanks(0, 7, banks)}
+${RESIDENT_GEOMETRY_WGSL}
+struct NativeVisibilityView {
+  clip_from_world: mat4x4f,
+  view_matrix: mat4x4f,
+  camera_position: vec4f,
+  // index and original primitive word offsets, reserved
+  payload: vec4u,
+}
+@group(0) @binding(0) var<storage, read> packet: array<u32>;
+@group(0) @binding(1) var<storage, read> refs: ViewClusterQueueRead;
+@group(0) @binding(2) var<storage, read> resident_heap: array<u32>;
+@group(0) @binding(3) var<storage, read> frame_instances: array<EEngineFrameInstanceRecord>;
+@group(0) @binding(4) var<uniform> view: NativeVisibilityView;
+@group(0) @binding(5) var<uniform> route: vec4u;
+@group(0) @binding(6) var<storage, read> packet_control: array<u32>;
+@group(2) @binding(1) var<storage, read> native_directory: array<NativeRasterDirectoryEntry>;
+${program === null ? "" : `@group(2) @binding(0) var<storage, read> native_constants: array<f32>;
+@group(2) @binding(4) var<uniform> native_frame_inputs: array<vec4f, ${Math.max(program.inputCount, 1)}>;
+fn native_material_constant(base: u32, slot: u32) -> f32 { return native_constants[base + slot]; }
+${program.source}
+fn native_coverage_alpha(material_base: u32, inputs: NativeMaterialInputs) -> f32 {
+  return native_material_evaluate(material_base, inputs)[${program.outputs.alpha![0]}u];
+}
+fn native_coverage_cutoff(material_base: u32) -> f32 {
+  return native_material_constant(material_base, ${program.constants.length}u);
+}`}
+var<private> raster_cluster: ResidentCluster;
+fn surface_source_vertex_position(vertex: u32) -> vec3f { return resident_position(raster_cluster, vertex); }
+fn surface_source_vertex_normal(vertex: u32) -> vec4f { return vec4f(resident_normal(raster_cluster, vertex), 0.0); }
+fn surface_source_vertex_tangent(vertex: u32) -> vec4f { return resident_tangent(raster_cluster, vertex); }
+fn surface_source_vertex_uv(vertex: u32, uv_set: u32) -> vec2f { return resident_uv(raster_cluster, vertex, uv_set); }
+fn surface_source_vertex_color(vertex: u32) -> vec4f { return resident_color(raster_cluster, vertex); }
+struct NativeVisibilityVertex {
+  @builtin(position) position: vec4f,
+  @location(0) @interpolate(flat, first) identity: vec2u,
+  @location(1) @interpolate(flat, first) primitive: u32,
+  ${program === null ? "" : "@location(2) @interpolate(flat, first) material: u32,"}
+  ${fields.join("\n")}
+}
+@vertex
+fn native_visibility_vertex(@builtin(vertex_index) vertex: u32) -> NativeVisibilityVertex {
+  var output: NativeVisibilityVertex;
+  let alias_index = vertex & 255u;
+  let cluster_ref = refs.refs[vertex >> 8u];
+  let instance = frame_instances[cluster_ref.instance_slot];
+  raster_cluster = resident_cluster_read(&resident_heap, cluster_ref.descriptor_slot);
+  let local_vertex = ${provoking ? "resident_heap[raster_cluster.topology + 2u + alias_index]" : "alias_index"};
+  output.position = instance.object_to_clip * vec4f(resident_position(raster_cluster, local_vertex), 1.0);
+  output.identity = vec2u(cluster_ref.instance_slot, cluster_ref.descriptor_slot);
+  output.primitive = alias_index;
+  ${program === null ? "" : `output.material = instance.source.material_handle;
+  ${needsPosition || needsTangent ? "let transform = eengine_instance_current_object_to_world(instance.source);" : ""}
+  ${needsPosition ? "let world_position = transform * vec4f(surface_source_vertex_position(local_vertex), 1.0); output.world_position = world_position;" : ""}
+  ${vertexInputs.join("\n")}`}
+  return output;
+}
+${needsNormal ? `fn native_visibility_normal(value: vec3f, fallback: vec3f) -> vec3f {
+  let squared = dot(value, value);
+  if squared > 1e-20 { return value * inverseSqrt(squared); }
+  return fallback;
+}` : ""}
+@fragment
+fn native_visibility_fragment(fragment: NativeVisibilityVertex${provoking ? "" : ", @builtin(primitive_index) primitive_index: u32"}) -> @location(0) vec2u {
+  ${program === null ? "" : "let entry = native_directory[fragment.material];"}
+  ${needsNormal ? `let geometric = native_visibility_normal(cross(dpdx(fragment.world_position.xyz), dpdy(fragment.world_position.xyz)), vec3f(0.0, 0.0, 1.0));
+  let unflipped = native_visibility_normal(fragment.normal.xyz, geometric);
+  let flip = (fragment.flags & 16u) != 0u && dot(unflipped, view.camera_position.xyz - fragment.world_position.xyz) < 0.0;
+  let normal = select(unflipped, -unflipped, flip);` : ""}
+  ${needsTangent ? `let fallback = native_visibility_normal(cross(select(vec3f(0.0, 0.0, 1.0), vec3f(0.0, 1.0, 0.0), abs(unflipped.z) > 0.99), unflipped), vec3f(1.0, 0.0, 0.0));
+  let unflipped_tangent = native_visibility_normal(fragment.tangent.xyz - unflipped * dot(unflipped, fragment.tangent.xyz), fallback);
+  let tangent = select(unflipped_tangent, -unflipped_tangent, flip);` : ""}
+  ${program === null ? "" : `var inputs: NativeMaterialInputs;
+  ${inputs}
+  let alpha = native_coverage_alpha(entry.constant_base, inputs);
+  if alpha < native_coverage_cutoff(entry.constant_base) { discard; }`}
+  let primitive = ${provoking ? "fragment.primitive" : "packet[view.payload.y + packet_control[16u + route.y * 12u + 3u] + primitive_index]"};
+  return view_geometry_key_encode(fragment.identity.x, fragment.identity.y, primitive);
+}
+`;
+  const read = (binding: number, visibility: number): GPUBindGroupLayoutEntry => ({
+    binding, visibility, buffer: { type: "read-only-storage" }
+  });
+  const uniform = (binding: number, visibility: number, size: number): GPUBindGroupLayoutEntry => ({
+    binding, visibility, buffer: { type: "uniform", minBindingSize: size }
+  });
+  const geometry: GPUBindGroupLayoutEntry[] = [
+    read(0, provoking ? 1 : 3), read(1, 1), read(2, 1), read(3, 1),
+    uniform(4, 3, 160), uniform(5, 3, 16), read(6, provoking ? 1 : 3)
+  ];
+  for (let bank = 0; bank < banks; bank++) geometry.push(read(7 + bank, 1));
+  const groups = [geometry, [], [read(1, program === null ? 1 : 3),
+    ...(program === null ? [] : [read(0, 2), uniform(4, 2, Math.max(program.inputCount, 1) * 16)])],
+    materialLayout.map((entry) => ({ ...entry, visibility: 2 }))];
+  return Object.freeze({ source, groups: Object.freeze(groups),
+    vertexEntryPoint: "native_visibility_vertex", fragmentEntryPoint: "native_visibility_fragment" });
+}

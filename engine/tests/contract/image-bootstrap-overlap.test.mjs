@@ -49,6 +49,7 @@ function fixture(read) {
     return material;
   });
   let tail = Promise.resolve();
+  owner.publications.set(materials, new Map(owner.materials));
   const batch = (record) => {
     const next = tail.then(async () => {
       recorded.push(1);

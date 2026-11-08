@@ -1,6 +1,6 @@
 import { VSM_PAGE_SIZE, VSM_BORDER, VSM_VIRTUAL_PAGES_PER_AXIS } from "./vsm/VsmCapabilities.js";
 import type { GeometryHierarchyView } from "../geometry/GeometryHierarchy.js";
-import { GPU_INSTANCE_FLAGS, GPU_INSTANCE_RECORD_STRIDE } from "../gpu/GpuInstanceAbi.js";
+import { GPU_INSTANCE_FLAGS } from "../gpu/GpuInstanceAbi.js";
 import {
   GEOMETRY_PAGE_DEMAND_MAX_PRIORITY,
   GEOMETRY_PAGE_DEMAND_FLAG_SHADOW
@@ -8,22 +8,10 @@ import {
 import type { GpuRenderWorldRuntime } from "../gpu/GpuRenderWorld.js";
 import type { GraphicsContext } from "../gpu/GraphicsContext.js";
 import type { GPUCommandContext } from "../framegraph/GPUCommandContext.js";
-import { HierarchicalWorkGenerator, type PreparedHierarchyWork } from "./HierarchicalWorkGenerator.js";
-import {
-  MeshletWorkCandidate,
-  VirtualGeometryMeshletWorkCandidate,
-  type PreparedMeshletWorkCandidate
-} from "./MeshletWorkCandidate.js";
-import type { PreparedFrameInstances } from "./FrameInstanceTransforms.js";
 import type { PackedVisibilityPrepareJob } from "./passes/PackedVisibilityPass.js";
-import {
-  sameVisibilityWorkSetKey,
-  type VisibilityWorkSetKey,
-  type VisibilityWorkSet
-} from "./VisibilityWorkSet.js";
 import type { VsmDirectionalFrameConstants } from "./vsm/VsmReceiverDemandPass.js";
 import { ShadowMeshletBounds } from "./ShadowMeshletBounds.js";
-import { ShadowTileDomain } from "./ShadowTileDomain.js";
+import { ViewGeometryExecution } from "./ViewGeometryExecution.js";
 
 /** Union of clipmap XY coverage, extruded along the directional light.
  * No camera occlusion/cone test or camera SSE is valid for this caster view. */
@@ -66,55 +54,30 @@ export function shadowGeometryView(frame: VsmDirectionalFrameConstants): Geometr
 }
 
 export interface PreparedShadowGeometry {
-  readonly mainKey: VisibilityWorkSetKey;
-  readonly hierarchy: PreparedHierarchyWork;
-  readonly work: PreparedMeshletWorkCandidate;
-  readonly instances: PreparedFrameInstances;
+  readonly main: ViewGeometryExecution;
+  readonly execution: ViewGeometryExecution;
   readonly bounds: ShadowMeshletBounds;
-  readonly tiles: ShadowTileDomain;
 }
 
-/** Geometry-owned shadow selection. Shares scene/residency, never main selected work. */
+/** Light-view selection shares the resident product and bounded execution ABI.
+ * Each batch is consumed by VSM before its refs are reused. No main-view cut,
+ * old work record or independent geometry residency owner is retained. */
 export class ShadowGeometryWork {
-  async preparePipelines(runtime: Readonly<{ product: boolean; hierarchyMaxDepth: number }>): Promise<void> {
-    const product = runtime.product;
-    await Promise.all([
-      this.hierarchy.preparePipelines({
-        product,
-        previousHzb: false,
-        shadow: true,
-        depth: runtime.hierarchyMaxDepth
-      }),
-      product ? this.product.preparePipelines() : this.ordinary.preparePipelines(),
-      ShadowMeshletBounds.preparePipelines(this.graphics.device, product),
-      ShadowTileDomain.preparePipelines(this.graphics.device)
-    ]);
-  }
-
-  private readonly hierarchy: HierarchicalWorkGenerator;
-  private readonly ordinary: MeshletWorkCandidate;
-  private readonly product: VirtualGeometryMeshletWorkCandidate;
-  private readonly states = new Map<GpuRenderWorldRuntime, PreparedShadowGeometry>();
+  private readonly states = new Map<GPUBuffer, PreparedShadowGeometry>();
   private readonly allocations = new Set<PreparedShadowGeometry>();
-  private destroyed = false;
+  private generation = 0;
+  constructor(private readonly graphics: GraphicsContext) {}
 
-  constructor(private readonly graphics: GraphicsContext) {
-    this.hierarchy = new HierarchicalWorkGenerator(
-      graphics.device,
-      graphics.resource_accounting,
-      "ShadowGeometryWork"
-    );
-    this.ordinary = new MeshletWorkCandidate(graphics.device, graphics.resource_accounting);
-    this.product = new VirtualGeometryMeshletWorkCandidate(
-      graphics.device,
-      graphics.resource_accounting,
-      true
-    );
+  async preparePipelines(_runtime: Readonly<{ product: boolean; hierarchyMaxDepth: number }>): Promise<void> {
+    await Promise.all([
+      ViewGeometryExecution.preparePipelines(this.graphics),
+      ShadowMeshletBounds.preparePipelines(this.graphics.device)
+    ]);
   }
 
   prepare(
     job: PackedVisibilityPrepareJob,
-    main: VisibilityWorkSet,
+    main: ViewGeometryExecution,
     camera: GPUBuffer,
     command: GPUCommandContext
   ): PreparedShadowGeometry | null {
@@ -123,100 +86,28 @@ export class ShadowGeometryWork {
       return null;
     }
     shadowGeometryView(job.shadowFrame);
-    const existing = this.states.get(job.runtime);
-    if (existing && sameVisibilityWorkSetKey(existing.mainKey, main.key)) {
-      this.graphics.frame_instances.rebind(existing.instances, camera);
-      if (!existing.work.productMode) {
-        this.ordinary.rebind(existing.work, {
-          camera,
-          counterBuffer: job.runtime.counterSink,
-          countersEnabled: false
-        });
-      }
-      return existing;
-    }
-    const hierarchy = this.hierarchy.prepare(
-      {
-        assets: job.assets,
-        scene: job.scene,
-        activeSlots: job.runtime.activeSlots,
-        instanceCount: job.runtime.instanceCount,
-        maxHierarchyDepth: job.runtime.hierarchyMaxDepth,
-        traversalWorkCapacity: job.runtime.hierarchyTraversalCapacity,
-        visibleClusterCapacity: job.runtime.hierarchyVisibleClusterCapacity,
-        rasterWorkCapacity: job.runtime.hierarchyRasterWorkCapacity,
-        counterBuffer: job.runtime.counterSink,
-        virtualGeometry: job.virtualGeometry
-      },
-      {
-        sseThreshold: job.shadowFrame.settings?.shadowLodErrorTexels ?? 1,
-        countersEnabled: false,
-        diagnosticsEnabled: false,
-        rasterExpansionEnabled: false,
-        traversalWorkCapacity: main.key.traversalCapacity
-      }
+    const existing = this.states.get(camera);
+    if (existing?.main === main) return existing;
+    const execution = new ViewGeometryExecution(
+      this.graphics,
+      job.runtime,
+      job.scene,
+      camera,
+      job.frameGeometryBudget?.maxBytes,
+      false,
+      existing?.execution
     );
-    let work: PreparedMeshletWorkCandidate | null = null;
-    let instances: PreparedFrameInstances | null = null;
-    let bounds: ShadowMeshletBounds | null = null;
-    let tiles: ShadowTileDomain | null = null;
+    let bounds: ShadowMeshletBounds;
     try {
-      const common = {
-        visibleClusters: hierarchy.generated.visibleClusters,
-        visibleClusterCapacity: hierarchy.generated.visibleClusterCapacity,
-        capacity: main.key.meshletWorkCandidateCapacity,
-        counterBuffer: job.runtime.counterSink,
-        countersEnabled: false,
-        scene: job.scene,
-        stickyFailure: job.runtime.hierarchyRasterWorkCapacity > main.key.meshletWorkCandidateCapacity
-      };
-      work = job.virtualGeometry
-        ? this.product.prepare({
-            ...common,
-            virtualGeometry: job.virtualGeometry,
-            viewUniform: hierarchy.generated.viewUniform,
-            lodAnchors: hierarchy.generated.lodAnchors!
-          })
-        : this.ordinary.prepare({
-            ...common,
-            camera,
-            assets: job.assets,
-            compactionPath: main.key.meshletWorkCompactionPath
-          });
-      instances = this.graphics.frame_instances.prepare({
-        camera,
-        source: job.scene.instances,
-        work: work.queue,
-        workCapacity: work.capacity,
-        instanceCapacity: Math.floor(job.scene.instances.size / GPU_INSTANCE_RECORD_STRIDE)
-      });
-      bounds = new ShadowMeshletBounds(
-        this.graphics.device,
-        work,
-        job.scene.instances,
-        job.assets.meshletRecords,
-        this.graphics.resource_accounting
-      );
-      tiles = new ShadowTileDomain(this.graphics.device, this.graphics.resource_accounting);
+      bounds = new ShadowMeshletBounds(this.graphics.device, execution, this.graphics.resource_accounting);
     } catch (error) {
-      bounds?.destroy();
-      tiles?.destroy();
-      if (instances) {
-        this.graphics.frame_instances.release(instances);
-      }
-      if (work) {
-        this.releaseWork(work);
-      }
-      this.hierarchy.release(hierarchy);
+      execution.destroy();
       throw error;
     }
-    const next = Object.freeze({ mainKey: main.key, hierarchy, work, instances, bounds, tiles });
+    const next = Object.freeze({ main, execution, bounds });
+    this.states.set(camera, next);
     this.allocations.add(next);
-    this.states.set(job.runtime, next);
-    if (existing) {
-      existing.bounds.retire();
-      command.destroyAfterGpuDone({ destroy: () => this.dispose(existing) });
-    }
+    if (existing) command.destroyAfterGpuDone({ destroy: () => this.dispose(existing) });
     return next;
   }
 
@@ -224,103 +115,51 @@ export class ShadowGeometryWork {
     job: PackedVisibilityPrepareJob,
     prepared: PreparedShadowGeometry,
     command: GPUCommandContext,
-    allocation: GPUBuffer
+    _allocation: GPUBuffer
   ): void {
-    if (!job.shadowFrame) {
-      throw new Error("Shadow Geometry is missing its light view");
-    }
-    this.hierarchy.rebind(prepared.hierarchy, {
-      sseThreshold: job.shadowFrame.settings?.shadowLodErrorTexels ?? 1,
-      countersEnabled: false,
-      counterBuffer: job.runtime.counterSink
+    if (!job.shadowFrame || this.generation >= 0xfffffffe)
+      throw new Error("Invalid light-view geometry lifetime");
+    const frame = job.shadowFrame;
+    const texelWorld = Math.min(
+      ...frame.clipOriginExtent.map((clip) => clip[2] / (VSM_VIRTUAL_PAGES_PER_AXIS * VSM_PAGE_SIZE))
+    );
+    const view = { ...shadowGeometryView(frame), viewportHeight: 1, verticalWorldSize: texelWorld };
+    prepared.execution.begin(command, {
+      hierarchyView: view,
+      viewportWidth: 1,
+      sse: frame.settings?.shadowLodErrorTexels ?? 1,
+      generation: ++this.generation,
+      feedbackFrame: job.demandFrameIndex ?? this.generation,
+      previousHzb: null,
+      requiredFlags: GPU_INSTANCE_FLAGS.CastsShadow,
+      excludedFlags: GPU_INSTANCE_FLAGS.Transparent,
+      demandFlags: GEOMETRY_PAGE_DEMAND_MAX_PRIORITY | GEOMETRY_PAGE_DEMAND_FLAG_SHADOW
     });
-    prepared.tiles.encode(command, job.shadowFrame, allocation);
-    const generated = this.hierarchy.encode(
-      command.gpu_encoder,
-      prepared.hierarchy,
-      shadowGeometryView(job.shadowFrame),
-      {
-        coneEnabled: false,
-        previousHzb: null,
-        requiredInstanceFlags: GPU_INSTANCE_FLAGS.CastsShadow,
-        excludedInstanceFlags: GPU_INSTANCE_FLAGS.Transparent,
-        demandFrameRevisionLow: job.demandFrameRevisionLow,
-        pageDemandFlags: GEOMETRY_PAGE_DEMAND_MAX_PRIORITY | GEOMETRY_PAGE_DEMAND_FLAG_SHADOW,
-        shadowTiles: prepared.tiles.buffer
-      }
-    );
-    if (job.streamingRuntime) {
-      if (!generated.pageDemand || job.demandFrameIndex === undefined) {
-        throw new Error("Shadow Geometry streaming requires a demand queue and frame identity");
-      }
-      job.streamingRuntime.encodeShadowDemandReadback(command, generated.pageDemand, job.demandFrameIndex);
-    }
-    if (prepared.work.productMode) {
-      this.product.encode(command, prepared.work, prepared.tiles.buffer);
-      if (job.runtime.hierarchyRasterWorkCapacity > prepared.work.capacity) {
-        if (!job.streamingRuntime || job.demandFrameIndex === undefined) {
-          throw new Error("Bounded shadow Product work requires its streaming status owner");
-        }
-        job.streamingRuntime.encodeWorkStatusReadback(
-          command,
-          prepared.work.queue,
-          job.demandFrameIndex,
-          true
-        );
-      }
-    } else {
-      this.ordinary.encode(command, prepared.work);
-    }
-    command.diagnostics?.geometryWorkProduced(
-      prepared.work.queue,
-      prepared.work.productMode === true,
-      "shadow",
-      job.runtime.hierarchyRasterWorkCapacity
-    );
-    this.graphics.frame_instances.encode(command.gpu_encoder, prepared.instances);
-    prepared.bounds.encode(command, job.shadowFrame.lightView, allocation);
   }
 
   release(runtime: GpuRenderWorldRuntime, command: GPUCommandContext): void {
-    const state = this.states.get(runtime);
-    if (!state) {
-      return;
-    }
-    this.states.delete(runtime);
-    state.bounds.retire();
-    command.destroyAfterGpuDone({ destroy: () => this.dispose(state) });
-  }
-
-  destroy(): void {
-    if (this.destroyed) {
-      return;
-    }
-    for (const state of this.allocations) {
-      this.dispose(state);
-    }
-    this.states.clear();
-    this.hierarchy.destroy();
-    this.ordinary.destroy();
-    this.product.destroy();
-    this.destroyed = true;
-  }
-
-  private releaseWork(work: PreparedMeshletWorkCandidate): void {
-    if (work.productMode) {
-      this.product.release(work);
-    } else {
-      this.ordinary.release(work);
+    for (const [camera, state] of this.states) {
+      if (state.execution.runtime.instanceHandle !== runtime.instanceHandle) continue;
+      this.states.delete(camera);
+      command.destroyAfterGpuDone({ destroy: () => this.dispose(state) });
     }
   }
-
+  releaseView(camera: GPUBuffer, fence: Promise<void>): void {
+    const state = this.states.get(camera);
+    if (!state) return;
+    this.states.delete(camera);
+    void fence.then(
+      () => this.dispose(state),
+      () => this.dispose(state)
+    );
+  }
   private dispose(state: PreparedShadowGeometry): void {
-    if (!this.allocations.delete(state)) {
-      return;
-    }
-    state.tiles.destroy();
-    this.graphics.frame_instances.release(state.instances);
+    if (!this.allocations.delete(state)) return;
     state.bounds.destroy();
-    this.releaseWork(state.work);
-    this.hierarchy.release(state.hierarchy);
+    state.execution.destroy();
+  }
+  destroy(): void {
+    for (const state of this.allocations) this.dispose(state);
+    this.states.clear();
   }
 }

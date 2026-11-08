@@ -34,7 +34,12 @@ import {
   writeAppearanceAssetPackage,
   openAppearanceAssetPackage
 } from "../../.test-dist/assets/AppearanceAssetPackage.js";
-import { fixtureTexture, releaseFixtureTexture, prepareFixtureImageEncoding, fixtureImageBatch } from "./texture-fixture.mjs";
+import {
+  fixtureTexture,
+  releaseFixtureTexture,
+  prepareFixtureImageEncoding,
+  fixtureImageBatch
+} from "./texture-fixture.mjs";
 import {
   lowerNativeMaterial,
   nativeMaterialDynamicInputs
@@ -129,7 +134,7 @@ export async function createNativeMaterialBindingFixture(
     await residency.prepare();
     const command = GPUCommandContext.create(graphics, "Renderer/visibility-frame");
     const stage = residency.stage(materials, command);
-    await residency.uploadImages(materials, command, (record) => fixtureImageBatch(graphics, record));
+    await residency.uploadImages(stage.materials, command, (record) => fixtureImageBatch(graphics, record));
     command.finish();
     await command.gpuDone;
     const material = materials[0];
@@ -334,7 +339,13 @@ export async function runNativeMaterialBindingsGpuOracle(device) {
     retained.push(buffer);
     return buffer;
   };
-  const run = async (bindings, inputValues, referenceSource = "", referenceEntries = [], diffuseHit = false) => {
+  const run = async (
+    bindings,
+    inputValues,
+    referenceSource = "",
+    referenceEntries = [],
+    diffuseHit = false
+  ) => {
     const program = bindings.program;
     const input = makeBuffer(inputValues, GPUBufferUsage.STORAGE);
     const outputCount = diffuseHit ? 12 : program.outputCount;
@@ -353,14 +364,17 @@ ${diffuseHit ? nativeDiffuseHitEvaluationWgsl(program) : ""}
 @compute @workgroup_size(64)
 fn main(@builtin(global_invocation_id) id: vec3u) {
   if id.x >= 8u { return; }
-  ${diffuseHit ? `
+  ${
+    diffuseHit
+      ? `
   let direction = select(vec3f(0.0, 0.0, 1.0), vec3f(1.0, 0.0, 0.0), (id.x & 1u) != 0u);
   let hit = native_diffuse_hit(0u, input_data[id.x],
     mat3x3f(vec3f(1.0, 0.0, 0.0), vec3f(0.0, 1.0, 0.0), vec3f(0.0, 0.0, 1.0)), direction);
   let result = array<f32, 12>(hit.diffuse.x, hit.diffuse.y, hit.diffuse.z, hit.occlusion,
     hit.emission.x, hit.emission.y, hit.emission.z, hit.underlayer,
     hit.normal.x, hit.normal.y, hit.normal.z, f32(hit.valid));`
-    : "let result = native_material_evaluate(0u, input_data[id.x]);"}
+      : "let result = native_material_evaluate(0u, input_data[id.x]);"
+  }
   ${referenceSource ? "let expected = independent_reference(input_data[id.x]);" : ""}
   for (var channel = 0u; channel < ${outputCount}u; channel++) {
     output_data[id.x * ${outputCount}u + channel] = ${referenceSource ? "result[channel] - expected[channel]" : "result[channel]"};
@@ -478,29 +492,39 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
     diffuseBuilder.output("coatWeight", diffuseBuilder.constant(0.5));
     diffuseBuilder.output("roughness", diffuseBuilder.input("unconsumed", 1, "dynamic"));
     const diffuseGraph = compileAppearanceGraph(diffuseBuilder.build());
-    const diffuseBindings = createNativeDiffuseBindings({ ...common, graph: diffuseGraph,
-      program: lowerNativeMaterial(diffuseGraph) });
+    const diffuseBindings = createNativeDiffuseBindings({
+      ...common,
+      graph: diffuseGraph,
+      program: lowerNativeMaterial(diffuseGraph)
+    });
     const diffuseInputs = makeInputs(diffuseBindings.program);
     for (let lane = 0; lane < 8; lane++) {
       const program = diffuseBindings.program;
       const cameraSlot = program.inputs.findIndex((input) => input.name === "cameraPosition");
       for (let point = 0; point < 3; point++) {
-        diffuseInputs.set([2, 3, 4, 0], lane * program.inputCount * 12 +
-          point * program.inputCount * 4 + cameraSlot * 4);
+        diffuseInputs.set(
+          [2, 3, 4, 0],
+          lane * program.inputCount * 12 + point * program.inputCount * 4 + cameraSlot * 4
+        );
       }
     }
     const diffuseValues = await run(diffuseBindings, diffuseInputs, "", [], true);
     let maxDiffuseError = 0;
-    const decodeSrgb = (value) => value <= 0.04045 ? value / 12.92 : ((value + 0.055) / 1.055) ** 2.4;
+    const decodeSrgb = (value) => (value <= 0.04045 ? value / 12.92 : ((value + 0.055) / 1.055) ** 2.4);
     for (let lane = 0; lane < 8; lane++) {
-      const expected = [128, 64, 32].map((channel) => decodeSrgb(channel / 255) * 0.75 / Math.PI);
+      const expected = [128, 64, 32].map((channel) => (decodeSrgb(channel / 255) * 0.75) / Math.PI);
       expected.push(1, 2, 3, 4, lane % 2 ? 0.5 : 0.98, 0, 0, 1, 1);
       for (let channel = 0; channel < 12; channel++) {
-        maxDiffuseError = Math.max(maxDiffuseError,
-          Math.abs(diffuseValues[lane * 12 + channel] - expected[channel]));
+        maxDiffuseError = Math.max(
+          maxDiffuseError,
+          Math.abs(diffuseValues[lane * 12 + channel] - expected[channel])
+        );
       }
     }
-    check(maxDiffuseError < budget, "Native diffuse-hit response disagrees with independent CPU Lambert/coat/camera oracle");
+    check(
+      maxDiffuseError < budget,
+      "Native diffuse-hit response disagrees with independent CPU Lambert/coat/camera oracle"
+    );
     const coverageGraph = nativeMaterialCoverageProgram(graph);
     const coverage = createNativeMaterialBindings({
       ...common,
@@ -719,8 +743,12 @@ fn independent_reference(inputs: NativeMaterialInputs) -> array<f32, ${productNa
       coverageAlpha: "matches native shading",
       productTextureCount: products.productTextureCount,
       maxProductError,
-      diffuseHit: { maxAbsoluteError: maxDiffuseError, actualResidentTexture: true,
-        actualCameraInput: true, independentTransportDirection: true },
+      diffuseHit: {
+        maxAbsoluteError: maxDiffuseError,
+        actualResidentTexture: true,
+        actualCameraInput: true,
+        independentTransportDirection: true
+      },
       packedProducts: {
         fields: 20,
         textureBindings: 1,

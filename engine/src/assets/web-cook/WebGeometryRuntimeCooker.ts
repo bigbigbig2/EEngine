@@ -3,15 +3,15 @@ import {
   cookWasmGeometryProductRevisionV1,
   planWasmGeometryProductRevisionV1,
   planWasmGeometryProductRevisionWindowsV1,
-  type WasmGeometryProductRevisionV1,
+  type WasmGeometryProductRevisionV1
 } from "../geometry-product/WasmGeometryProductV1.js";
 import type { WebCookProductRevision, WebCookUnitContext, WebRuntimeCooker } from "./WebCookCoordinator.js";
-import { canonicalizeGlbPrimitiveV1 } from "./gltf/GlbPrimitiveCanonicalizer.js";
+import { canonicalizeGlbPrimitiveV1, protectGlbMaterialContacts } from "./gltf/GlbPrimitiveCanonicalizer.js";
 import {
   WEB_GEOMETRY_PAGE_BYTES,
   encodeWebCanonicalGeometryV1,
   encodeWebGeometryCookRecipeV1,
-  type EmscriptenWebGeometryCookerModuleV1,
+  type EmscriptenWebGeometryCookerModuleV1
 } from "./wasm/WebGeometryCookerAbi.js";
 import type { GlbCookPrimitive } from "../../loaders/gltf/streaming/GlbSceneCatalog.js";
 import { prefetchCoalescedRangeGroups, type CoalescedRangeReaderOptions } from "./CoalescedRangeReader.js";
@@ -23,7 +23,7 @@ import {
   planCanonicalWindows,
   validateProductWorkBudgetV1,
   type CanonicalWindowPlan,
-  type ProductWorkBudgetV1,
+  type ProductWorkBudgetV1
 } from "./CanonicalWindowPlanner.js";
 import {
   WEB_SPATIAL_SHARD_PARTITION_VERSION,
@@ -31,7 +31,7 @@ import {
   materializeGlbPrimitiveSpatialShardsV1,
   planGlbPrimitiveSpatialShardsV1,
   type GlbSpatialShardMaterializationV1,
-  type GlbSpatialShardSetV1,
+  type GlbSpatialShardSetV1
 } from "./SpatialShardPlanner.js";
 import type { WebGeometryPageSpillStoreV1 } from "../geometry-product/WebGeometryPageSpillStoreV1.js";
 import type {
@@ -39,11 +39,12 @@ import type {
   WebCookProductTaskMetricsV1,
   WebCookProductTaskPhase,
   WebCookProductTaskTraceEventV1,
-  WebCookProductTaskTraceListener,
+  WebCookProductTaskTraceListener
 } from "./ProductTaskTrace.js";
 
 export const WEB_GEOMETRY_RUNTIME_PRODUCER_ID = "eengine-web-geometry-runtime";
-export const WEB_GEOMETRY_RUNTIME_PRODUCER_VERSION = "eengine-web-geometry-cooker-abi7-soa4-product-query3-scope";
+export const WEB_GEOMETRY_RUNTIME_PRODUCER_VERSION =
+  "eengine-web-geometry-cooker-abi11-clod-contour-attrs-area-product-query4";
 /**
  * Producer version for plan-backed revisions.
  *
@@ -52,17 +53,11 @@ export const WEB_GEOMETRY_RUNTIME_PRODUCER_VERSION = "eengine-web-geometry-cooke
  * PENDING. Folding the phase into the version keeps the two phases from ever
  * claiming the same identity for different evidence.
  */
-export const WEB_GEOMETRY_RUNTIME_PLAN_PRODUCER_VERSION = "eengine-web-geometry-cooker-abi7-soa4-plan-query3-scope";
+export const WEB_GEOMETRY_RUNTIME_PLAN_PRODUCER_VERSION =
+  "eengine-web-geometry-cooker-abi11-clod-contour-attrs-area-plan-query4";
 export const WEB_COOK_DEFAULT_MAX_TRIANGLES_PER_PRODUCT = 128 * 1024;
 export const WEB_COOK_DEFAULT_MAX_VERTICES_PER_PRODUCT = 512 * 1024;
 export const WEB_COOK_DEFAULT_MAX_DOMAINS_PER_PRODUCT = 64;
-
-/**
- * Coarse bootstrap profile. It stops simplification earlier than the full
- * recipe, so the first complete activation cut is resident sooner while the
- * richer revision converges in the background.
- */
-const DEFAULT_BOOTSTRAP_RECIPE: Partial<GeometryCookRecipeV4> = Object.freeze({ minimumLodReduction: 0.35 });
 
 export interface WebGeometryRuntimeCookerOptions {
   readonly recipe?: Partial<GeometryCookRecipeV4>;
@@ -72,8 +67,6 @@ export interface WebGeometryRuntimeCookerOptions {
   readonly maxTrianglesPerProduct?: number;
   readonly maxVerticesPerProduct?: number;
   readonly maxDomainsPerProduct?: number;
-  /** Coarse bootstrap recipe; the richer revision uses `recipe`. */
-  readonly bootstrapRecipe?: Partial<GeometryCookRecipeV4>;
   /** Coalesced GLB range block budget (defaults to 1 MiB). */
   readonly rangeBlockBytes?: number;
   /** Maximum unused gap merged into one range block (defaults to 64 KiB). */
@@ -144,7 +137,6 @@ export class WebGeometryRuntimeCooker implements WebRuntimeCooker {
   readonly requiredIndependentProducts = true;
   readonly #module: EmscriptenWebGeometryCookerModuleV1;
   readonly #recipeInput: ArrayBuffer;
-  readonly #bootstrapRecipeInput: ArrayBuffer;
   readonly #maxCanonicalInputBytes: number;
   readonly #maxSourceWindowBytes: number;
   readonly #maxDecodedProductBytes: number;
@@ -181,13 +173,6 @@ export class WebGeometryRuntimeCooker implements WebRuntimeCooker {
       throw new RangeError("maxDecodedProductBytes must admit at least one page");
     this.#module = module;
     this.#recipeInput = encodeWebGeometryCookRecipeV1(createGeometryCookRecipeV4(options.recipe));
-    this.#bootstrapRecipeInput = encodeWebGeometryCookRecipeV1(
-      createGeometryCookRecipeV4({
-        ...(options.recipe ?? {}),
-        ...DEFAULT_BOOTSTRAP_RECIPE,
-        ...(options.bootstrapRecipe ?? {}),
-      }),
-    );
     this.#maxCanonicalInputBytes = options.maxCanonicalInputBytes;
     this.#maxSourceWindowBytes = options.maxSourceWindowBytes ?? options.maxCanonicalInputBytes;
     if (!Number.isSafeInteger(this.#maxSourceWindowBytes) || this.#maxSourceWindowBytes <= 0)
@@ -198,7 +183,7 @@ export class WebGeometryRuntimeCooker implements WebRuntimeCooker {
       maxCanonicalBytes: this.#maxCanonicalInputBytes,
       maxTriangles: options.maxTrianglesPerProduct ?? WEB_COOK_DEFAULT_MAX_TRIANGLES_PER_PRODUCT,
       maxVertices: options.maxVerticesPerProduct ?? WEB_COOK_DEFAULT_MAX_VERTICES_PER_PRODUCT,
-      maxDomains: options.maxDomainsPerProduct ?? WEB_COOK_DEFAULT_MAX_DOMAINS_PER_PRODUCT,
+      maxDomains: options.maxDomainsPerProduct ?? WEB_COOK_DEFAULT_MAX_DOMAINS_PER_PRODUCT
     });
     validateProductWorkBudgetV1(this.#workBudget);
     this.#spillStore = options.spillStore;
@@ -206,7 +191,7 @@ export class WebGeometryRuntimeCooker implements WebRuntimeCooker {
     this.#rangeOptions = Object.freeze({
       maxBlockBytes: options.rangeBlockBytes ?? 1024 * 1024,
       maxGapBytes: options.rangeMaxGapBytes ?? 64 * 1024,
-      concurrency: options.rangeConcurrency ?? 4,
+      concurrency: options.rangeConcurrency ?? 4
     });
   }
 
@@ -240,7 +225,7 @@ export class WebGeometryRuntimeCooker implements WebRuntimeCooker {
       spillOwnerCount: this.#spillStore?.evidence().ownerCount ?? 0,
       spillWrites: this.#spillStore?.evidence().writes ?? 0,
       spillReads: this.#spillStore?.evidence().reads ?? 0,
-      spillReleases: this.#spillStore?.evidence().releases ?? 0,
+      spillReleases: this.#spillStore?.evidence().releases ?? 0
     });
   }
 
@@ -256,7 +241,7 @@ export class WebGeometryRuntimeCooker implements WebRuntimeCooker {
       this.#spatialExternalScratchBytes = materialized.externalBytes;
       this.#spatialExternalScratchPeakBytes = Math.max(
         this.#spatialExternalScratchPeakBytes,
-        materialized.externalBytes,
+        materialized.externalBytes
       );
       this.#spatialExternalScratchMaterializations++;
     }
@@ -289,7 +274,7 @@ export class WebGeometryRuntimeCooker implements WebRuntimeCooker {
 
   async cookBootstrapBatch(
     units: readonly GlbCookPrimitive[],
-    context: WebCookUnitContext,
+    context: WebCookUnitContext
   ): Promise<WebCookProductRevision> {
     if (units.length === 0) throw new Error("Web geometry Product requires at least one GLB primitive");
     // Product asset index == canonical domain index == catalog primitive index.
@@ -299,13 +284,13 @@ export class WebGeometryRuntimeCooker implements WebRuntimeCooker {
     return this.cookDomains(
       ordered,
       context,
-      ordered.map((unit, index) => catalogIndexFor(unit, context, index)),
+      ordered.map((unit, index) => catalogIndexFor(unit, context, index))
     );
   }
 
   private async canonicalizeWindow(
     window: CanonicalWindowPlan,
-    context: WebCookUnitContext,
+    context: WebCookUnitContext
   ): Promise<ArrayBuffer> {
     // Plan every unit's ranges in one pass. A GLB packs accessors contiguously,
     // so per-unit planning turned one contiguous span into one HTTP range per
@@ -316,7 +301,7 @@ export class WebGeometryRuntimeCooker implements WebRuntimeCooker {
       groups,
       (range) => context.readRange(range),
       context.signal,
-      this.#rangeOptions,
+      this.#rangeOptions
     );
     const fetchedBytes = readers[0]?.evidence.fetchedBytes ?? 0;
     if (fetchedBytes > this.#maxSourceWindowBytes)
@@ -325,7 +310,7 @@ export class WebGeometryRuntimeCooker implements WebRuntimeCooker {
     this.#peakSourceWindowBytes = Math.max(this.#peakSourceWindowBytes, fetchedBytes);
     try {
       const domains: Array<Awaited<ReturnType<typeof canonicalizeGlbPrimitiveV1>> | undefined> = new Array(
-        units.length,
+        units.length
       );
       // Results are written back by stable unit index, so changing concurrency
       // cannot change Web geometry canonical input order.
@@ -334,22 +319,30 @@ export class WebGeometryRuntimeCooker implements WebRuntimeCooker {
         while (true) {
           const index = nextUnit++;
           if (index >= units.length) return;
-          domains[index] = await canonicalizeGlbPrimitiveV1(units[index]!, readers[index]!);
+          const unit = units[index]!;
+          const domain = await canonicalizeGlbPrimitiveV1(unit, readers[index]!);
+          domains[index] = await protectGlbMaterialContacts(
+            unit,
+            domain,
+            context.catalog.primitives,
+            { signal: context.signal, readRange: (range) => context.readRange(range) },
+            this.#maxSourceWindowBytes
+          );
         }
       };
       await Promise.all(
-        Array.from({ length: Math.min(this.#rangeOptions.concurrency, units.length) }, () => worker()),
+        Array.from({ length: Math.min(this.#rangeOptions.concurrency, units.length) }, () => worker())
       );
       if (context.signal.aborted)
         throw context.signal.reason ?? new DOMException("The operation was aborted", "AbortError");
       const canonicalInput = encodeWebCanonicalGeometryV1(domains.map((domain) => domain!));
       if (canonicalInput.byteLength > this.#maxCanonicalInputBytes)
         throw new Error(
-          `canonical cook input exceeds maxCanonicalInputBytes=${this.#maxCanonicalInputBytes}`,
+          `canonical cook input exceeds maxCanonicalInputBytes=${this.#maxCanonicalInputBytes}`
         );
       if (canonicalInput.byteLength !== window.canonicalBytes)
         throw new Error(
-          `canonical window estimate ${window.canonicalBytes} differs from encoded ${canonicalInput.byteLength}`,
+          `canonical window estimate ${window.canonicalBytes} differs from encoded ${canonicalInput.byteLength}`
         );
       this.#canonicalWindows++;
       this.#currentCanonicalWindowBytes = canonicalInput.byteLength;
@@ -369,7 +362,7 @@ export class WebGeometryRuntimeCooker implements WebRuntimeCooker {
   private async consumeCanonicalWindow<T>(
     window: CanonicalWindowPlan,
     context: WebCookUnitContext,
-    consume: (canonical: ArrayBuffer) => Promise<T>,
+    consume: (canonical: ArrayBuffer) => Promise<T>
   ): Promise<T> {
     const canonical = await this.canonicalizeWindow(window, context);
     try {
@@ -390,7 +383,7 @@ export class WebGeometryRuntimeCooker implements WebRuntimeCooker {
   private async prepareSpatialUnits(
     units: readonly GlbCookPrimitive[],
     context: WebCookUnitContext,
-    sceneAssetIndices: readonly number[],
+    sceneAssetIndices: readonly number[]
   ): Promise<readonly PreparedSpatialUnit[]> {
     if (units.length !== sceneAssetIndices.length)
       throw new Error("Web geometry spatial source mapping is invalid");
@@ -410,8 +403,8 @@ export class WebGeometryRuntimeCooker implements WebRuntimeCooker {
           maxCanonicalWindowBytes: this.#maxCanonicalInputBytes,
           maximumTrianglesPerShard: this.#workBudget.maxTriangles,
           maximumVerticesPerShard: this.#workBudget.maxVertices,
-          sourceIdentityHash: context.source.sourceIdentity.hash,
-        },
+          sourceIdentityHash: context.source.sourceIdentity.hash
+        }
       );
       this.#spatialPrimitives++;
       this.#spatialShards += spatial.shards.length;
@@ -423,7 +416,7 @@ export class WebGeometryRuntimeCooker implements WebRuntimeCooker {
 
   private async *preparedCanonicalWindows(
     prepared: readonly PreparedSpatialUnit[],
-    context: WebCookUnitContext,
+    context: WebCookUnitContext
   ): AsyncGenerator<ArrayBuffer> {
     let whole: GlbCookPrimitive[] = [];
     const flushWhole = async function* (owner: WebGeometryRuntimeCooker): AsyncGenerator<ArrayBuffer> {
@@ -449,7 +442,7 @@ export class WebGeometryRuntimeCooker implements WebRuntimeCooker {
         item.spatial,
         { signal: context.signal, readRange: (range) => context.readRange(range) },
         this.#maxSourceWindowBytes,
-        this.#maxSourceWindowBytes,
+        this.#maxSourceWindowBytes
       );
       this.trackSpatialScratch(materialized);
       try {
@@ -461,12 +454,12 @@ export class WebGeometryRuntimeCooker implements WebRuntimeCooker {
             shard,
             materialized.readShard(shardIndex),
             { signal: context.signal, readRange: (range) => context.readRange(range) },
-            this.#maxSourceWindowBytes,
+            this.#maxSourceWindowBytes
           );
           const canonical = encodeWebCanonicalGeometryV1([domain]);
           if (canonical.byteLength > this.#maxCanonicalInputBytes)
             throw new Error(
-              `spatial canonical shard ${shard.shardId} exceeds maxCanonicalInputBytes=${this.#maxCanonicalInputBytes}`,
+              `spatial canonical shard ${shard.shardId} exceeds maxCanonicalInputBytes=${this.#maxCanonicalInputBytes}`
             );
           this.#canonicalWindows++;
           this.#currentCanonicalWindowBytes = canonical.byteLength;
@@ -490,7 +483,7 @@ export class WebGeometryRuntimeCooker implements WebRuntimeCooker {
     recipeInput: ArrayBuffer,
     revision: number,
     replaces?: { readonly productId: Uint8Array; readonly revision: number },
-    sceneAssetIndices?: readonly number[],
+    sceneAssetIndices?: readonly number[]
   ): Promise<WasmGeometryProductRevisionV1> {
     if (units.some((unit) => this.requiresSpatialSharding(unit))) {
       const sourceIndices =
@@ -499,7 +492,7 @@ export class WebGeometryRuntimeCooker implements WebRuntimeCooker {
       const expandedSceneAssetIndices = prepared.flatMap((item) =>
         item.spatial === undefined
           ? [item.sceneAssetIndex]
-          : item.spatial.shards.map(() => item.sceneAssetIndex),
+          : item.spatial.shards.map(() => item.sceneAssetIndex)
       );
       return planWasmGeometryProductRevisionWindowsV1(
         this.#module,
@@ -518,14 +511,14 @@ export class WebGeometryRuntimeCooker implements WebRuntimeCooker {
           ...(this.#spillStore === undefined ? {} : { spillStore: this.#spillStore }),
           ...(this.spillGeneration(context) === undefined
             ? {}
-            : { sessionGeneration: this.spillGeneration(context) }),
-        },
+            : { sessionGeneration: this.spillGeneration(context) })
+        }
       );
     }
     const windows = this.windows(units);
     if (windows.length === 1)
       return this.consumeCanonicalWindow(windows[0]!, context, (canonical) =>
-        this.planCanonical(canonical, context, recipeInput, revision, replaces, sceneAssetIndices),
+        this.planCanonical(canonical, context, recipeInput, revision, replaces, sceneAssetIndices)
       );
     const canonicalWindows = async function* (owner: WebGeometryRuntimeCooker): AsyncGenerator<ArrayBuffer> {
       for (const window of windows) {
@@ -550,7 +543,7 @@ export class WebGeometryRuntimeCooker implements WebRuntimeCooker {
       ...(this.#spillStore === undefined ? {} : { spillStore: this.#spillStore }),
       ...(this.spillGeneration(context) === undefined
         ? {}
-        : { sessionGeneration: this.spillGeneration(context) }),
+        : { sessionGeneration: this.spillGeneration(context) })
     });
   }
 
@@ -560,7 +553,7 @@ export class WebGeometryRuntimeCooker implements WebRuntimeCooker {
     recipeInput: ArrayBuffer,
     revision: number,
     replaces?: { readonly productId: Uint8Array; readonly revision: number },
-    sceneAssetIndices?: readonly number[],
+    sceneAssetIndices?: readonly number[]
   ): Promise<WasmGeometryProductRevisionV1> {
     return cookWasmGeometryProductRevisionV1(this.#module, canonicalInput, recipeInput, {
       producerId: WEB_GEOMETRY_RUNTIME_PRODUCER_ID,
@@ -575,7 +568,7 @@ export class WebGeometryRuntimeCooker implements WebRuntimeCooker {
       ...(this.#spillStore === undefined ? {} : { spillStore: this.#spillStore }),
       ...(this.spillGeneration(context) === undefined
         ? {}
-        : { sessionGeneration: this.spillGeneration(context) }),
+        : { sessionGeneration: this.spillGeneration(context) })
     });
   }
 
@@ -601,7 +594,7 @@ export class WebGeometryRuntimeCooker implements WebRuntimeCooker {
     replaces?: { readonly productId: Uint8Array; readonly revision: number },
     sceneAssetIndices?: readonly number[],
     producerVersion = WEB_GEOMETRY_RUNTIME_PLAN_PRODUCER_VERSION,
-    partitionIdentity?: string,
+    partitionIdentity?: string
   ): Promise<WasmGeometryProductRevisionV1> {
     return planWasmGeometryProductRevisionV1(this.#module, canonicalInput, recipeInput, {
       producerId: WEB_GEOMETRY_RUNTIME_PRODUCER_ID,
@@ -617,27 +610,27 @@ export class WebGeometryRuntimeCooker implements WebRuntimeCooker {
       ...(this.#spillStore === undefined ? {} : { spillStore: this.#spillStore }),
       ...(this.spillGeneration(context) === undefined
         ? {}
-        : { sessionGeneration: this.spillGeneration(context) }),
+        : { sessionGeneration: this.spillGeneration(context) })
     });
   }
 
   private async cookDomains(
     units: readonly GlbCookPrimitive[],
     context: WebCookUnitContext,
-    sceneAssetIndices: readonly number[],
+    sceneAssetIndices: readonly number[]
   ): Promise<WasmGeometryProductRevisionV1> {
     if (units.some((unit) => this.requiresSpatialSharding(unit)))
       return this.planWindowedCanonical(units, context, this.#recipeInput, 0, undefined, sceneAssetIndices);
     const windows = this.windows(units);
     if (windows.length === 1)
       return this.consumeCanonicalWindow(windows[0]!, context, (canonical) =>
-        this.cookCanonical(canonical, context, this.#recipeInput, 0, undefined, sceneAssetIndices),
+        this.cookCanonical(canonical, context, this.#recipeInput, 0, undefined, sceneAssetIndices)
       );
     return this.planWindowedCanonical(units, context, this.#recipeInput, 0, undefined, sceneAssetIndices);
   }
 
   private beginTask(
-    input: Omit<WebCookProductTaskIdentityV1, "taskId" | "productOrdinal" | "limits">,
+    input: Omit<WebCookProductTaskIdentityV1, "taskId" | "productOrdinal" | "limits">
   ): ActiveProductTask {
     const productOrdinal = this.#nextProductOrdinal++;
     const task: ActiveProductTask = {
@@ -645,7 +638,7 @@ export class WebGeometryRuntimeCooker implements WebRuntimeCooker {
         ...input,
         taskId: `product-${productOrdinal}`,
         productOrdinal,
-        limits: this.#workBudget,
+        limits: this.#workBudget
       }),
       startedAt: taskNow(),
       phaseStartedAt: {},
@@ -658,9 +651,9 @@ export class WebGeometryRuntimeCooker implements WebRuntimeCooker {
         spillBytes: 0,
         spillCurrentBytes: 0,
         spillPeakBytes: 0,
-        spillLimitBytes: this.#spillStore?.evidence().limitBytes ?? 0,
+        spillLimitBytes: this.#spillStore?.evidence().limitBytes ?? 0
       },
-      terminal: false,
+      terminal: false
     };
     this.emitTask(task, "task-started");
     return task;
@@ -693,7 +686,7 @@ export class WebGeometryRuntimeCooker implements WebRuntimeCooker {
   private finishTask(
     task: ActiveProductTask,
     kind: "completed" | "failed" | "cancelled",
-    error?: unknown,
+    error?: unknown
   ): void {
     if (task.terminal) return;
     task.terminal = true;
@@ -706,7 +699,7 @@ export class WebGeometryRuntimeCooker implements WebRuntimeCooker {
     phase?: WebCookProductTaskPhase,
     startedAt = task.startedAt,
     endedAt?: number,
-    error?: unknown,
+    error?: unknown
   ): void {
     const metrics: WebCookProductTaskMetricsV1 = Object.freeze({ ...task.metrics });
     const event: WebCookProductTaskTraceEventV1 = Object.freeze({
@@ -717,7 +710,7 @@ export class WebGeometryRuntimeCooker implements WebRuntimeCooker {
       startedAt,
       ...(endedAt === undefined ? {} : { endedAt, elapsedMs: Math.max(0, endedAt - startedAt) }),
       metrics,
-      ...(error === undefined ? {} : { error: error instanceof Error ? error.message : String(error) }),
+      ...(error === undefined ? {} : { error: error instanceof Error ? error.message : String(error) })
     });
     this.#taskTraceListener?.(event);
   }
@@ -732,7 +725,7 @@ export class WebGeometryRuntimeCooker implements WebRuntimeCooker {
       phase,
       task.startedAt,
       taskNow(),
-      error,
+      error
     );
   }
 
@@ -745,13 +738,13 @@ export class WebGeometryRuntimeCooker implements WebRuntimeCooker {
   private async *planIndependentProducts(
     units: readonly GlbCookPrimitive[],
     context: WebCookUnitContext,
-    recipeInput: ArrayBuffer,
+    recipeInput: ArrayBuffer
   ): AsyncGenerator<WasmGeometryProductRevisionV1> {
     const catalogPrimitives = context.catalog?.primitives ?? units;
     const catalogIndices = new Map(catalogPrimitives.map((unit, index) => [primitiveKey(unit), index]));
     let ordinary: GlbCookPrimitive[] = [];
     const flushOrdinary = async function* (
-      owner: WebGeometryRuntimeCooker,
+      owner: WebGeometryRuntimeCooker
     ): AsyncGenerator<WasmGeometryProductRevisionV1> {
       if (ordinary.length === 0) return;
       for (const window of owner.windows(ordinary)) {
@@ -763,7 +756,7 @@ export class WebGeometryRuntimeCooker implements WebRuntimeCooker {
           triangles: window.triangleCount,
           vertices: window.vertexCount,
           domains: window.domainCount,
-          canonicalBytes: window.canonicalBytes,
+          canonicalBytes: window.canonicalBytes
         });
         let revision: WasmGeometryProductRevisionV1 | undefined;
         try {
@@ -779,7 +772,7 @@ export class WebGeometryRuntimeCooker implements WebRuntimeCooker {
             undefined,
             indices,
             `${WEB_GEOMETRY_RUNTIME_PLAN_PRODUCER_VERSION};partition=canonical-window-v2`,
-            `canonical-window-v2:${indices.join(",")}`,
+            `canonical-window-v2:${indices.join(",")}`
           );
           owner.completeTaskPhase(task, "wasm-plan");
         } catch (error) {
@@ -808,15 +801,15 @@ export class WebGeometryRuntimeCooker implements WebRuntimeCooker {
         unit,
         {
           signal: context.signal,
-          readRange: (range) => context.readRange(range),
+          readRange: (range) => context.readRange(range)
         },
         {
           maxSourceWindowBytes: this.#maxSourceWindowBytes,
           maxCanonicalWindowBytes: this.#maxCanonicalInputBytes,
           maximumTrianglesPerShard: this.#workBudget.maxTriangles,
           maximumVerticesPerShard: this.#workBudget.maxVertices,
-          sourceIdentityHash: context.source.sourceIdentity.hash,
-        },
+          sourceIdentityHash: context.source.sourceIdentity.hash
+        }
       );
       this.#spatialPrimitives++;
       this.#spatialShards += spatial.shards.length;
@@ -826,10 +819,10 @@ export class WebGeometryRuntimeCooker implements WebRuntimeCooker {
         spatial,
         {
           signal: context.signal,
-          readRange: (range) => context.readRange(range),
+          readRange: (range) => context.readRange(range)
         },
         this.#maxSourceWindowBytes,
-        this.#maxSourceWindowBytes,
+        this.#maxSourceWindowBytes
       );
       this.trackSpatialScratch(materialized);
       try {
@@ -844,7 +837,7 @@ export class WebGeometryRuntimeCooker implements WebRuntimeCooker {
             triangles: shard.triangleCount,
             vertices: Math.min(unit.vertexCount, shard.triangleCount * 3),
             domains: 1,
-            canonicalBytes: shard.estimatedCanonicalBytes,
+            canonicalBytes: shard.estimatedCanonicalBytes
           });
           let revision: WasmGeometryProductRevisionV1 | undefined;
           try {
@@ -856,9 +849,9 @@ export class WebGeometryRuntimeCooker implements WebRuntimeCooker {
               materialized.readShard(shardIndex),
               {
                 signal: context.signal,
-                readRange: (range) => context.readRange(range),
+                readRange: (range) => context.readRange(range)
               },
-              this.#maxSourceWindowBytes,
+              this.#maxSourceWindowBytes
             );
             const canonical = encodeWebCanonicalGeometryV1([domain]);
             const vertices = domain.vertices.length / 18;
@@ -883,7 +876,7 @@ export class WebGeometryRuntimeCooker implements WebRuntimeCooker {
               undefined,
               [sceneAssetIndex],
               `${WEB_GEOMETRY_RUNTIME_PLAN_PRODUCER_VERSION};partition=${WEB_SPATIAL_SHARD_PARTITION_VERSION}`,
-              `${WEB_SPATIAL_SHARD_PARTITION_VERSION}:${shard.shardId}`,
+              `${WEB_SPATIAL_SHARD_PARTITION_VERSION}:${shard.shardId}`
             );
             this.completeTaskPhase(task, "wasm-plan");
           } catch (error) {
@@ -907,14 +900,15 @@ export class WebGeometryRuntimeCooker implements WebRuntimeCooker {
     units: readonly GlbCookPrimitive[],
     context: WebCookUnitContext,
     onRevision: (revision: WebCookProductRevision) => Promise<void>,
-    _onFailure?: (error: Error) => void,
+    _onFailure?: (error: Error) => void
   ): Promise<void> {
     if (units.length === 0) throw new Error("Web geometry Product requires at least one GLB primitive");
-    if (this.#spillStore === undefined) throw new Error("Web geometry progressive Product requires a spill store");
+    if (this.#spillStore === undefined)
+      throw new Error("Web geometry progressive Product requires a spill store");
     const bootstrapKeys = new Set((context.bootstrapUnits ?? [units[0]!]).map(primitiveKey));
     const prioritized = [
       ...units.filter((unit) => bootstrapKeys.has(primitiveKey(unit))),
-      ...units.filter((unit) => !bootstrapKeys.has(primitiveKey(unit))),
+      ...units.filter((unit) => !bootstrapKeys.has(primitiveKey(unit)))
     ];
     let offered = 0;
     try {

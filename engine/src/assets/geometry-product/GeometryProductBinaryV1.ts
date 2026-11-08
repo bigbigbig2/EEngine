@@ -15,7 +15,7 @@ import {
 } from "./GeometryProductV1.js";
 
 export const GEOMETRY_PRODUCT_BINARY_MAGIC_V1 = 0x5047454f;
-export const GEOMETRY_PRODUCT_BINARY_VERSION_V1 = 4;
+export const GEOMETRY_PRODUCT_BINARY_VERSION_V1 = 5;
 export const GEOMETRY_PRODUCT_BINARY_HEADER_BYTES_V1 = 272;
 
 const PROFILE_V1 = 5;
@@ -59,7 +59,8 @@ export function encodeGeometryProductDescriptorBinaryV1(
     section(u32Bytes(descriptor.activationPageIds), 4),
     section(producerId, 1),
     section(producerVersion, 1),
-    section(descriptor.queryIndex, 1)
+    section(descriptor.queryIndex, 1),
+    section(descriptor.controlIndex, 1)
   ];
   let cursor = GEOMETRY_PRODUCT_BINARY_HEADER_BYTES_V1;
   for (const item of sections) {
@@ -87,6 +88,8 @@ export function encodeGeometryProductDescriptorBinaryV1(
   sections.slice(0, 10).forEach((item, index) => writeU32(view, 80 + index * 4, item.offset));
   writeU32(view, 256, descriptor.queryIndex.byteLength);
   writeU32(view, 260, sections[10]!.offset);
+  writeU32(view, 264, descriptor.controlIndex.byteLength);
+  writeU32(view, 268, sections[11]!.offset);
   writeU32(view, 120, descriptor.replaces?.revision ?? 0);
   writeU32(view, 124, 0);
   output.set(descriptor.productId, 128);
@@ -136,14 +139,16 @@ export function decodeGeometryProductDescriptorBinaryV1(buffer: ArrayBuffer): Ge
     4,
     1,
     1,
+    1,
     1
   ];
   const counts = Array.from({ length: 8 }, (_, index) => view.getUint32(40 + index * 4, true));
   counts.push(view.getUint32(72, true), view.getUint32(76, true));
   counts.push(view.getUint32(256, true));
+  counts.push(view.getUint32(264, true));
   const offsets = Array.from({ length: 10 }, (_, index) => view.getUint32(80 + index * 4, true));
   offsets.push(view.getUint32(260, true));
-  assertZero(bytes, 264, 272);
+  offsets.push(view.getUint32(268, true));
   let cursor = GEOMETRY_PRODUCT_BINARY_HEADER_BYTES_V1;
   const ranges = offsets.map((offset, index) => {
     cursor = align(cursor);
@@ -173,7 +178,7 @@ export function decodeGeometryProductDescriptorBinaryV1(buffer: ArrayBuffer): Ge
   if (!hasReplacement && (view.getUint32(120, true) !== 0 || replacesBytes.some((value) => value !== 0)))
     throw new RangeError("Geometry Product empty replacement fields must be zero");
   const descriptor: GeometryProductDescriptorV1 = Object.freeze({
-    schemaVersion: 4,
+    schemaVersion: 5,
     productId: bytes.slice(128, 160),
     revision: view.getUint32(32, true),
     ...(hasReplacement
@@ -195,7 +200,8 @@ export function decodeGeometryProductDescriptorBinaryV1(buffer: ArrayBuffer): Ge
     bootstrapPageIds: u32Array(sliceRange(bytes, ranges[5]!)),
     vertexFormats: sliceRange(bytes, ranges[6]!),
     activationPageIds: u32Array(sliceRange(bytes, ranges[7]!)),
-    queryIndex: sliceRange(bytes, ranges[10]!)
+    queryIndex: sliceRange(bytes, ranges[10]!),
+    controlIndex: sliceRange(bytes, ranges[11]!)
   });
   assertGeometryProductDescriptorV1(descriptor);
   return descriptor;

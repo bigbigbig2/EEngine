@@ -5,7 +5,7 @@ import {
   hierarchyNodeMeshletCountV4
 } from "../GeometryAbiV4.js";
 
-export const GEOMETRY_QUERY_VERSION = 4;
+export const GEOMETRY_QUERY_VERSION = 5;
 export const GEOMETRY_QUERY_INDEX_HEADER_BYTES = 128;
 export const GEOMETRY_QUERY_GROUP_BYTES = 64;
 export const GEOMETRY_QUERY_CLUSTER_BYTES = 8;
@@ -39,6 +39,21 @@ export interface GeometryQueryPage {
 }
 
 const indices = new WeakMap<GeometryProductDescriptorV1, GeometryQueryIndex>();
+const verifiedIndices = new WeakSet<GeometryQueryIndex>();
+
+export function importGeometryQueryIndex(
+  descriptor: GeometryProductDescriptorV1,
+  data: Omit<GeometryQueryIndex, "bytes" | "view">
+): void {
+  const bytes = descriptor.queryIndex;
+  const index = Object.freeze({
+    ...data,
+    bytes,
+    view: new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength)
+  });
+  indices.set(descriptor, index);
+  verifiedIndices.add(index);
+}
 
 export function validateGeometryQueryIndex(descriptor: GeometryProductDescriptorV1): GeometryQueryIndex {
   const bytes = descriptor.queryIndex;
@@ -48,8 +63,8 @@ export function validateGeometryQueryIndex(descriptor: GeometryProductDescriptor
   const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
   const read = (at: number) => view.getUint32(at, true);
   if (
-    read(0) !== 0x3449474f ||
-    read(4) !== 4 ||
+    read(0) !== 0x3549474f ||
+    read(4) !== GEOMETRY_QUERY_VERSION ||
     read(8) !== 128 ||
     read(12) !== bytes.length ||
     !bytes.subarray(16, 48).every((value, index) => value === descriptor.recipeHash[index]) ||
@@ -226,11 +241,13 @@ export function geometryQueryIndex(descriptor: GeometryProductDescriptorV1): Geo
 }
 
 export async function verifyGeometryQueryIndexContent(index: GeometryQueryIndex): Promise<void> {
+  if (verifiedIndices.has(index)) return;
   const bytes = index.bytes.slice();
   bytes.fill(0, 80, 112);
   const digest = new Uint8Array(await crypto.subtle.digest("SHA-256", bytes));
   if (!digest.every((value, i) => value === index.bytes[80 + i]))
     throw new Error("Query index content hash mismatch");
+  verifiedIndices.add(index);
 }
 
 export function geometryQueryClusterGroup(index: GeometryQueryIndex, cluster: number): number {
@@ -277,8 +294,8 @@ export function decodeGeometryQueryPage(
   const clusterCount = read(12),
     data = read(24);
   if (
-    read(0) !== 0x3450514f ||
-    read(4) !== 4 ||
+    read(0) !== 0x3550514f ||
+    read(4) !== GEOMETRY_QUERY_VERSION ||
     read(8) !== pageId ||
     read(16) !== bytes.length ||
     read(20) !== 64 ||

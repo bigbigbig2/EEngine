@@ -58,7 +58,6 @@ test("native GI snapshot survives scene retirement until its final fence", async
     new Map(),
     upload,
     true,
-    false,
     "off",
     true
   );
@@ -110,7 +109,7 @@ test("GI projection uses exact prepared values across late edits, abort and retr
     new Map(),
     upload,
     true,
-    false
+    "off"
   );
   await scene.ready;
   upload.onBeforeFinish.send1(upload);
@@ -188,7 +187,6 @@ test("view-dependent coverage remains raster truth but is explicitly rejected by
     new Map(),
     upload,
     true,
-    false,
     "off",
     true
   );
@@ -223,7 +221,6 @@ test("initial native reflection output is ready without an off-to-on candidate r
     new Map(),
     upload,
     true,
-    false,
     "base-coat"
   );
   try {
@@ -268,7 +265,7 @@ test("Surface has no alpha evaluator while coverage-only edits remain atomic and
     new Map(),
     upload,
     false,
-    false
+    "off"
   );
   await scene.ready;
   upload.onBeforeFinish.send1(upload);
@@ -331,6 +328,7 @@ test("Surface has no alpha evaluator while coverage-only edits remain atomic and
 function fixture() {
   const buffers = [];
   const device = {
+    features: new Set(),
     lost: new Promise(() => {}),
     limits: {
       maxComputeWorkgroupSizeX: 256,
@@ -412,7 +410,7 @@ test("stable native Scene keeps code/bindings; numeric edits remain atomic acros
     new Map(),
     upload,
     false,
-    false
+    "off"
   );
   await scene.ready;
   upload.onBeforeFinish.send1(upload);
@@ -461,31 +459,38 @@ test("stable native Scene keeps code/bindings; numeric edits remain atomic acros
   scene.canPrepareFrame();
   await tick();
   assert.equal(scene.canPrepareFrame(), true);
-  assert.notEqual(scene.candidate.bindings[0], bindings);
-  assert.deepEqual(Object.keys(scene.candidate.bindings[0].program.outputs), ["baseColor"]);
-  assert.ok(scene.candidate.routes.every((route) => route.unlit));
-  assert.equal(scene.hasLit, false, "lighting follows the candidate native code");
-  const unlitAbort = f.command();
-  scene.prepareFrame(unlitAbort);
-  unlitAbort.onAborted.send1(unlitAbort);
-  assert.equal(scene.active.hasLit, true, "abort preserves committed lighting demand");
-  assert.equal(scene.hasLit, false, "retry still sees the pending candidate");
-  const unlit = f.command();
-  scene.prepareFrame(unlit);
-  unlit.onFinished.send1(unlit);
-  await tick();
-  assert.equal(scene.active.hasLit, false);
+  assert.equal(scene.candidate, null);
+  assert.equal(scene.hasLit, true, "old world retains its captured structural material profile");
+  const replacementUpload = f.command();
+  const replacement = new GpuNativeMaterialScene(
+    f.graphics,
+    [{ materialSlot: 3, material, graph, textureBindingSetId: 0, textureRefs: new Map() }],
+    () => [set],
+    new Map(),
+    new Map(),
+    replacementUpload,
+    false,
+    "off"
+  );
+  await replacement.ready;
+  replacementUpload.onBeforeFinish.send1(replacementUpload);
+  replacementUpload.onFinished.send1(replacementUpload);
+  assert.equal(replacement.hasLit, false, "new world owns the new unlit profile");
+  assert.deepEqual(Object.keys(replacement.bindings[0].program.outputs), ["baseColor"]);
+  assert.equal(scene.hasLit, true);
+  replacement.destroy();
   const previousResourceRevision = scene.active.publication.entries[0].valueRevision;
   set.generation++;
   f.graphics.texture_residency.onPublicationChanged.emit();
   scene.canPrepareFrame();
   await tick();
   assert.equal(scene.canPrepareFrame(), true);
-  assert.notEqual(scene.candidate.bindings[0], bindings);
-  assert.notEqual(
-    scene.candidate.publication.entries[0].valueRevision,
+  assert.equal(scene.candidate, null, "texture-free materials have no dependency on unrelated bank publication");
+  assert.equal(scene.active.bindings[0], bindings);
+  assert.equal(
+    scene.active.publication.entries[0].valueRevision,
     previousResourceRevision,
-    "exact resource publication changes invalidate GI/history identity even with equal numeric values"
+    "unused texture-bank generations do not change the actual material resource identity"
   );
   const resources = f.command();
   scene.prepareFrame(resources);
@@ -538,6 +543,7 @@ test("binding reuse observes route values, physical bank identity, generation an
     graphics: f.graphics,
     products: null,
     materialBindings: [],
+    materialProfiles: [{ unlit: false, masked: false, emissive: false }],
     mipRanges: new Map([[texture, [0, 4]]]),
     texturePublications: new Map([[texture, publication]])
   });
@@ -628,7 +634,7 @@ test("VSM filter profile publishes native code atomically and reuses cached mode
     new Map(),
     upload,
     false,
-    true
+    "off"
   );
   try {
     await scene.ready;

@@ -1,3 +1,6 @@
+import { GPU_INSTANCE_FLAGS } from "./GpuInstanceAbi.js";
+import { shadingGeometryProfileKey } from "./GpuShadingProgramAbi.js";
+import { GeometryPublicationColumns } from "./GeometryPublicationColumns.js";
 import type { ModelInstanceContent } from "../scene/ModelInstance.js";
 import type { Scene } from "../scene/Scene.js";
 import type { RenderSource, RenderSourceRecords } from "../scene/RenderSource.js";
@@ -11,7 +14,7 @@ import type {
 } from "./GpuRenderWorld.js";
 import type { GPUCommandContext } from "../framegraph/GPUCommandContext.js";
 import type { VirtualGeometryResidency } from "./VirtualGeometryResidency.js";
-import { ModelInstance } from "../scene/ModelInstance.js";
+import { ModelInstance, modelGeometryContent } from "../scene/ModelInstance.js";
 import { Mesh } from "../scene/Mesh.js";
 import {
   captureRenderSource,
@@ -23,12 +26,36 @@ import { StandardMaterial } from "../material/StandardMaterial.js";
 import { createProceduralModel, proceduralModelKey } from "../assets/geometry-product/ProceduralModel.js";
 import { geometryProductWorkload } from "../assets/geometry-product/GeometryProductWorkload.js";
 import { GpuModelResidency } from "./GpuModelResidency.js";
+import type { Texture } from "../texture/Texture.js";
+import { publishGeometrySceneDelta, type GeometryRowEdit } from "./GeometrySceneDelta.js";
+import { WorldModelDirectory } from "./WorldModelDirectory.js";
+import type { ResourceAccounting } from "./ResourceAccounting.js";
+
+interface MaterialCapture {
+  readonly revision: number;
+  readonly textures: ReadonlyMap<Texture, number>;
+}
+
+function captureMaterial(material: StandardMaterial): MaterialCapture {
+  return {
+    revision: material.onStructureChanged.generation,
+    textures: new Map(material.textures.map((texture) => [texture, texture.onChanged.generation]))
+  };
+}
+
+function materialIsCurrent(material: StandardMaterial, capture: MaterialCapture): boolean {
+  return (
+    material.onStructureChanged.generation === capture.revision &&
+    [...capture.textures].every(([texture, revision]) => texture.onChanged.generation === revision)
+  );
+}
 
 interface Placement {
   readonly key: string;
   readonly content: ModelInstanceContent;
   readonly primitives: readonly Primitive[];
   readonly material?: StandardMaterial;
+  readonly source?: RenderSource;
 }
 interface Primitive {
   readonly id: number;
@@ -37,6 +64,7 @@ interface Primitive {
   readonly transform: Float32Array;
   readonly flags: number;
   readonly content?: ModelInstanceContent;
+  readonly boundsSphere?: readonly [number, number, number, number];
 }
 interface SourceCursor {
   generation: number;
@@ -47,61 +75,162 @@ interface Row {
   readonly key: string;
   readonly placement: Placement;
   readonly primitive: Primitive;
-  readonly part: ResidentModelPart;
+  /** Undefined after content retirement; the authored row identity survives. */
+  readonly part?: ResidentModelPart;
   readonly localAsset: number;
+  readonly profile: VirtualGeometryGeometryProfile;
+  readonly material: StandardMaterial;
 }
 interface Candidate {
   readonly revision: number;
+  readonly appearanceRevision: number;
   readonly sources: Map<RenderSource, SourceCursor>;
+  readonly sourceRevisions: Map<RenderSource, { readonly generation: number; readonly revision: number }>;
   readonly nodes: Map<Mesh | ModelInstance, Placement>;
   readonly retained: (() => void)[];
   readonly procedural: Map<string, ModelAsset>;
+  readonly materials: Map<StandardMaterial, MaterialCapture>;
+  readonly directoryEdits: Map<string, Placement | undefined>;
+  readonly directoryNodeEdits: Map<Mesh | ModelInstance, Placement | undefined>;
+  readonly wanted: Map<object, ModelInstanceContent>;
+  readonly admitted: Map<object, ModelInstanceContent>;
+  readonly cancel: AbortController;
+  released: boolean;
+  demandRevision: number;
+  rollbackAuthoring?: () => void;
+  rollbackColumns?: () => void;
+  rollbackRows?: () => void;
   release(): void;
 }
 interface PreparedPublication {
   readonly source: VirtualGeometrySceneSource;
   readonly retained: Int32Array;
   isCurrent(): boolean;
+  isSuperseded(): boolean;
   commitEmpty(retirement: Promise<void>): void;
   commit(command: GPUCommandContext, retirement?: Promise<void>): void;
 }
 const DEFAULT_FLAGS = 7;
-const EMPTY_PROFILE: VirtualGeometryGeometryProfile = Object.freeze({
-  hasAuthoredVertexColor: false,
-  hasUv0: false,
-  hasUv1: false,
-  hasUv2: false,
-  hasNormal: true,
-  hasTangent: false
-});
 /** CPU truth/cursors for exactly one Scene. Content residency is device-shared;
  * membership, placement keys and committed motion remain world-local. */
 export class ScenePublication {
   readonly scene: Scene;
   private readonly content: GpuModelResidency;
   private revision = -1;
+  private appearanceRevision = 0;
   private sources = new Map<RenderSource, SourceCursor>();
   private nodes = new Map<Mesh | ModelInstance, Placement>();
   private procedural = new Map<string, ModelAsset>();
   private leases = new Map<object, ResidentModelLease>();
   private rows: Row[] = [];
+  private readonly rowsByPlacement = new Map<string, readonly Row[]>();
+  private readonly rowsByMaterial = new Map<StandardMaterial, Set<string>>();
+  private materialIndices = new Map<StandardMaterial, number>();
+  private readonly directoryDirty = new Set<string>();
+  private rowsPending = false;
+  private readonly partRefCounts = new Map<ResidentModelPart, number>();
+  private readonly depthRefCounts = new Map<number, number>();
+  private workTotals = { traversal: 0, visible: 0, raster: 0, rootWork: 0 };
+  private publishedSource: VirtualGeometrySceneSource | undefined;
+  private readonly columns = new GeometryPublicationColumns();
   private rowByKey = new Map<string, number>();
   private readonly unsettledMotion = new Map<string, number>();
   private readonly namespaces = new WeakMap<object, number>();
+  private readonly productKeys = new WeakMap<object, string>();
+  private rowKey(placement: Placement, primitive: Primitive, part: ResidentModelPart, asset: number): string {
+    const descriptor = part.shard.descriptor;
+    let key = this.productKeys.get(descriptor);
+    if (key === undefined) {
+      key =
+        Array.from(descriptor.productId, (byte) => byte.toString(16).padStart(2, "0")).join("") +
+        "/" +
+        descriptor.revision;
+      this.productKeys.set(descriptor, key);
+    }
+    return `${placement.key}:${primitive.id}:${key}:${asset}`;
+  }
   private namespace = 0;
   private contentRevisions = new Map<object, number>();
   private disposed = false;
+  private readonly cancellation = new AbortController();
+  get signal(): AbortSignal {
+    return this.cancellation.signal;
+  }
+  /** Stop unsubmitted work before waiting on publication or reader fences. */
+  cancelPreparation(reason: unknown): void {
+    if (this.signal.aborted) return;
+    this.cancellation.abort(reason);
+    this.fail(reason);
+  }
   private candidate: Candidate | undefined;
   private pending = false;
   private failure: unknown;
   private fields: { batch: PackedScenePatchBatch; commit(): void } | undefined;
-  private readonly materialShapes = new Map<StandardMaterial, readonly unknown[]>();
-  constructor(scene: Scene, content: GpuModelResidency) {
+  private readonly dirtyMaterials = new Set<StandardMaterial>();
+  private readonly dirtySources = new Set<RenderSource>();
+  private contentDirty = false;
+  readonly modelDirectory: WorldModelDirectory;
+  private demandRevision = 0;
+  private publishedDemandRevision = -1;
+  private publishedModels = new Set<object>();
+  private directoryPlacements = new Map<string, Placement>();
+  private readonly placementsByContent = new Map<object, Set<Placement>>();
+  private readonly directoryNodes = new Map<Mesh | ModelInstance, Placement>();
+  private readonly directorySourceKeys = new Map<RenderSource, Set<string>>();
+  get pendingModels(): number {
+    let pending = this.modelDirectory.demandKnown ? 0 : 1;
+    for (const identity of this.modelDirectory.demandedIdentities)
+      if (!this.publishedModels.has(identity)) pending++;
+    return pending;
+  }
+  private readonly materialSubscriptions = new Map<StandardMaterial, () => void>();
+  private readonly materialSubscriptionCaptures = new WeakMap<StandardMaterial, MaterialCapture>();
+  private readonly leaseSubscriptions = new Map<object, () => void>();
+  private readonly sourceChanged = (source: RenderSource) => {
+    this.dirtySources.add(source);
+    this.candidate?.cancel.abort(new Error("Render source superseded its preparation"));
+  };
+  private trackLease(identity: object, lease: ResidentModelLease): void {
+    this.leases.set(identity, lease);
+    this.leaseSubscriptions.set(
+      identity,
+      lease.onChanged.subscribe(() => {
+        this.contentDirty = true;
+        if (lease.error !== undefined) this.failure = lease.error;
+      })
+    );
+  }
+  constructor(scene: Scene, content: GpuModelResidency, device: GPUDevice, accounting?: ResourceAccounting) {
     this.scene = scene;
     this.content = content;
+    this.modelDirectory = new WorldModelDirectory(
+      device,
+      () => {
+        this.demandRevision++;
+        this.contentDirty = true;
+        const candidate = this.candidate;
+        if (candidate && !candidate.released) {
+          for (const content of this.modelDirectory.demandedContents()) {
+            if (!this.publishedModels.has(content.identity) || candidate.wanted.has(content.identity)) continue;
+            if (this.rowsPending) {
+              // A previously drawn model became needed again after rows froze.
+              // It cannot disappear in a stale candidate: rebuild that source.
+              candidate.cancel.abort(new Error("Model demand requires retained published coverage"));
+              break;
+            }
+            candidate.wanted.set(content.identity, content);
+            if (this.leases.get(content.identity)?.complete) candidate.admitted.set(content.identity, content);
+          }
+        }
+        this.cancelUnpublishedModels();
+      },
+      accounting
+    );
+    this.content.registerWorld(this, (identity) => this.modelDirectory.contains(identity));
+    this.scene.onRenderSourceChanged.add(this.sourceChanged);
   }
   get error() {
-    return this.failure ?? [...this.leases.values()].find((lease) => lease.error !== undefined)?.error;
+    return this.failure ?? this.modelDirectory.error;
   }
   fail(error: unknown, fence: Promise<void> = Promise.resolve()): void {
     this.failure = error;
@@ -110,6 +239,8 @@ export class ScenePublication {
     for (const [identity, lease] of this.leases) {
       if (!this.contentRevisions.has(identity)) {
         this.leases.delete(identity);
+        this.leaseSubscriptions.get(identity)?.();
+        this.leaseSubscriptions.delete(identity);
         void lease.release(fence).catch((releaseError) => {
           this.failure = new AggregateError([error, releaseError], "Scene candidate and retirement failed");
         });
@@ -128,26 +259,33 @@ export class ScenePublication {
       }
     };
   }
+  recoveryDemand(): Readonly<{ identities: ReadonlySet<object>; preload: boolean }> {
+    return { identities: new Set(this.publishedModels), preload: this.modelDirectory.explicitPreload };
+  }
   get dirty() {
     return (
       this.revision !== this.scene.changeRevision ||
-      this.scene.sources.some((source) => {
-        const cursor = this.sources.get(source);
-        return !cursor || cursor.generation !== source.generation || cursor.revision !== source.revision;
-      }) ||
-      [...this.leases].some(([id, lease]) => lease.revision !== this.contentRevisions.get(id))
+      this.dirtySources.size !== 0 ||
+      this.dirtyMaterials.size !== 0 ||
+      this.contentDirty ||
+      this.publishedDemandRevision !== this.demandRevision
     );
   }
+
   get products() {
     const result = new Set<VirtualGeometryResidency>();
     for (const row of this.rows) {
-      result.add(row.part.shard.residency);
+      if (row.part) result.add(row.part.shard.residency);
     }
     return [...result];
   }
   /** A structural candidate must not consume authoring journals in old-world
    * frames. Its committed motion can still settle after the first sample. */
   capturePublishedMotion(frameId: number): void {
+    if (this.rowsPending) {
+      this.fields = undefined;
+      return;
+    }
     const indices: number[] = [];
     const transforms: number[] = [];
     const settled: [string, number][] = [];
@@ -182,27 +320,33 @@ export class ScenePublication {
    * changes go through cold preparation; no source snapshot or recook on move. */
   captureFields(frameId: number): boolean {
     this.fields = undefined;
+    // CPU columns have a unique mutation lease during structural preparation.
+    // Old frames consume GpuScene's committed records; only motion settling may
+    // proceed until this candidate commits or restores its sparse journal.
+    if (this.rowsPending || this.columns.hasCandidate) return false;
     const liveSources = this.scene.sources;
     if (liveSources.length !== this.sources.size) {
       return false;
     }
-    for (const [material, shape] of this.materialShapes) {
-      const next = materialShape(material);
-      if (next.some((value, i) => value !== shape[i]!)) {
-        return false;
-      }
-    }
+    if (this.dirtyMaterials.size !== 0) return false;
     const change = this.scene.changesSince(this.revision);
     if (change.fullResyncRequired || change.instanceStructureChanged || change.changedMeshMaterials.length) {
       return false;
     }
-    if ([...this.leases].some(([id, lease]) => lease.revision !== this.contentRevisions.get(id))) {
+    if (this.contentDirty || this.publishedDemandRevision !== this.demandRevision) {
       return false;
+    }
+    if (
+      change.revision === this.revision &&
+      this.dirtySources.size === 0 &&
+      this.unsettledMotion.size === 0
+    ) {
+      return true;
     }
     const updates: { cursor: SourceCursor; revision: number; values: Map<number, Placement> }[] = [];
     const nodeUpdates = new Map<Mesh | ModelInstance, Placement>();
     const changedPlacements: Placement[] = [];
-    for (const source of liveSources) {
+    for (const source of this.dirtySources) {
       if (
         source.disposed ||
         !Number.isSafeInteger(source.generation) ||
@@ -232,7 +376,8 @@ export class ScenePublication {
       const values = this.sourcePlacements(
         this.prefix(source) + ":" + source.generation,
         delta.upserts,
-        () => {}
+        () => {},
+        source
       );
       for (const [id, value] of values) {
         const old = cursor.placements.get(id);
@@ -291,7 +436,8 @@ export class ScenePublication {
             material,
             transform: transform.slice(),
             flags,
-            content: node._primitiveRenderContent(id, material)
+            content: node._primitiveRenderContent(id, material),
+            boundsSphere: node.definition.primitives[id]!.boundsSphere
           })
         );
         if (
@@ -318,36 +464,21 @@ export class ScenePublication {
     const rowUpdates = new Map<number, Row>();
     const moved = new Set<string>();
     for (const placement of changedPlacements) {
-      for (const primitive of placement.primitives) {
-        const lease = this.leases.get((primitive.content ?? placement.content).identity)!;
-        for (const part of lease.parts) {
-          if (!(primitive.flags & 1)) {
-            continue;
-          }
-          for (let asset = 0; asset < part.geometryIndices.length; asset++) {
-            if (part.geometryIndices[asset]! !== primitive.geometry) {
-              continue;
-            }
-            const key = `${placement.key}:${primitive.id}:${part.shard.productTableSlot}:${part.shard.productGeneration}:${asset}`;
-            const at = this.rowByKey.get(key);
-            if (at === undefined) {
-              return false;
-            }
-            const old = this.rows[at]!;
-            if (primitive.transform.some((v, i) => v !== old.primitive.transform[i]!)) {
-              indices.push(at);
-              moved.add(key);
-              for (const v of primitive.transform) {
-                transforms.push(v);
-              }
-            }
-            if (primitive.flags !== old.primitive.flags) {
-              flagIndices.push(at);
-              flags.push(primitive.flags);
-            }
-            rowUpdates.set(at, { ...old, placement, primitive });
-          }
+      const primitives = new Map(placement.primitives.map((primitive) => [primitive.id, primitive]));
+      for (const old of this.rowsByPlacement.get(placement.key) ?? []) {
+        const primitive = primitives.get(old.primitive.id);
+        if (!primitive) return false;
+        const at = this.rowByKey.get(old.key)!;
+        if (primitive.transform.some((value, index) => value !== old.primitive.transform[index])) {
+          indices.push(at);
+          moved.add(old.key);
+          for (const value of primitive.transform) transforms.push(value);
         }
+        if (primitive.flags !== old.primitive.flags) {
+          flagIndices.push(at);
+          flags.push(old.part ? primitive.flags : primitive.flags | GPU_INSTANCE_FLAGS.GeometryPending);
+        }
+        rowUpdates.set(at, { ...old, placement, primitive });
       }
     }
     const settled: string[] = [];
@@ -382,21 +513,62 @@ export class ScenePublication {
         this.revision = change.revision;
         for (const update of updates) {
           update.cursor.revision = update.revision;
+
           for (const [id, value] of update.values) {
             update.cursor.placements.set(id, value);
           }
+        }
+        for (const source of this.dirtySources) {
+          if (this.sources.get(source)?.revision === source.revision) this.dirtySources.delete(source);
         }
         for (const [node, value] of nodeUpdates) {
           this.nodes.set(node, value);
         }
         for (const [at, row] of rowUpdates) {
           this.rows[at] = row;
+          this.publishedSource?.currentTransforms.set(row.primitive.transform, at * 16);
+          if (this.publishedSource?.flags)
+            this.publishedSource.flags[at] = row.part
+              ? row.primitive.flags
+              : row.primitive.flags | GPU_INSTANCE_FLAGS.GeometryPending;
+        }
+        for (const placement of changedPlacements) {
+          const prior = this.rowsByPlacement.get(placement.key);
+          if (prior) {
+            this.rowsByPlacement.set(
+              placement.key,
+              prior.map((row) => this.rows[this.rowByKey.get(row.key)!]!)
+            );
+          }
+        }
+        // Membership is unchanged on this path. Update only the authored rows
+        // in the field journal, including models which are not prepared yet.
+        this.modelDirectory.updateRows(
+          changedPlacements.flatMap((placement) =>
+            placement.primitives.map((primitive) => ({
+              key: `${placement.key}:${primitive.id}`,
+              content: primitive.content ?? placement.content,
+              transform: primitive.transform,
+              sphere: primitive.boundsSphere,
+              flags: primitive.flags
+            }))
+          )
+        );
+        for (const placement of changedPlacements) {
+          const old = this.directoryPlacements.get(placement.key);
+          if (old) this.indexDirectoryPlacement(old, false);
+          this.indexDirectoryPlacement(placement, true);
+          this.directoryPlacements.set(placement.key, placement);
         }
       }
     };
     return true;
   }
   encodeFields(world: GpuRenderWorld, command: GPUCommandContext) {
+    if (this.rowsPending || this.columns.hasCandidate) {
+      this.fields = undefined;
+      return null;
+    }
     const fields = this.fields;
     if (!fields) {
       return null;
@@ -428,8 +600,63 @@ export class ScenePublication {
   private capture(): Candidate {
     this.scene.updateMatrices();
     const changes = this.scene.changesSince(this.revision);
-    const sources = new Map<RenderSource, SourceCursor>();
-    const nodes = new Map(this.nodes);
+    // View demand is not an authored world mutation. The committed maps are
+    // private snapshots, and the light directory already retains every content
+    // incarnation. No Node/source Map copy or all-placement retain on a turn.
+    if (changes.revision === this.revision && !this.dirtySources.size && !this.dirtyMaterials.size) {
+      const candidate: Candidate = {
+        revision: this.revision,
+        appearanceRevision: this.appearanceRevision,
+        sources: this.sources,
+        sourceRevisions: new Map(
+          [...this.sources].map(([source, cursor]) => [
+            source,
+            {
+              generation: cursor.generation,
+              revision: cursor.revision
+            }
+          ])
+        ),
+        nodes: this.nodes,
+        retained: [],
+        directoryEdits: new Map(),
+        directoryNodeEdits: new Map(),
+        procedural: new Map(),
+        wanted: new Map(),
+        admitted: new Map(),
+        cancel: new AbortController(),
+        released: false,
+        materials: new Map(),
+        demandRevision: this.demandRevision,
+        release: () => {
+          if (candidate.released) return;
+          candidate.released = true;
+          candidate.cancel.abort();
+          candidate.rollbackColumns?.();
+          candidate.rollbackColumns = undefined;
+          candidate.rollbackRows?.();
+          candidate.rollbackRows = undefined;
+          this.cancelUnpublishedModels();
+        }
+      };
+      return candidate;
+    }
+    const sources = this.sources;
+    const sourceUndo = new Map<RenderSource, SourceCursor | undefined>();
+    const placementUndo = new Map<Map<number, Placement>, Map<number, Placement | undefined>>();
+    const rememberSource = (source: RenderSource): void => {
+      if (!sourceUndo.has(source)) sourceUndo.set(source, sources.get(source));
+    };
+    const rememberPlacement = (values: Map<number, Placement>, id: number): void => {
+      let undo = placementUndo.get(values);
+      if (!undo) placementUndo.set(values, (undo = new Map()));
+      if (!undo.has(id)) undo.set(id, values.get(id));
+    };
+    const nodes = this.nodes;
+    const nodeUndo = new Map<Mesh | ModelInstance, Placement | undefined>();
+    const rememberNode = (node: Mesh | ModelInstance): void => {
+      if (!nodeUndo.has(node)) nodeUndo.set(node, nodes.get(node));
+    };
     const retained: (() => void)[] = [];
     const procedural = new Map<string, ModelAsset>();
     const pinned = new Set<object>();
@@ -441,26 +668,81 @@ export class ScenePublication {
     };
     const candidate: Candidate = {
       revision: changes.revision,
+      appearanceRevision: this.appearanceRevision,
       sources,
+      sourceRevisions: new Map(),
       nodes,
       retained,
+      directoryEdits: new Map(),
+      directoryNodeEdits: new Map(),
+      rollbackAuthoring: () => {
+        for (const [values, undo] of placementUndo) {
+          for (const [id, old] of undo) {
+            if (old) values.set(id, old);
+            else values.delete(id);
+          }
+        }
+        for (const [source, old] of sourceUndo) {
+          if (old) sources.set(source, old);
+          else sources.delete(source);
+        }
+        for (const [node, old] of nodeUndo) {
+          if (old) nodes.set(node, old);
+          else nodes.delete(node);
+        }
+      },
       procedural,
+      materials: new Map(),
+      wanted: new Map(),
+      admitted: new Map(),
+      cancel: new AbortController(),
+      released: false,
+      demandRevision: this.demandRevision,
       release: () => {
+        if (candidate.released) return;
+        candidate.released = true;
+        candidate.cancel.abort();
+        candidate.rollbackAuthoring?.();
+        candidate.rollbackAuthoring = undefined;
+        candidate.rollbackColumns?.();
+        candidate.rollbackColumns = undefined;
+        candidate.rollbackRows?.();
+        candidate.rollbackRows = undefined;
         for (const release of retained.splice(0)) {
           release();
         }
+        this.cancelUnpublishedModels();
       }
     };
     try {
       const liveSources = this.scene.sources;
+      const edits = candidate.directoryEdits;
+      const recordSource = (source: RenderSource, next: ReadonlyMap<number, Placement>): void => {
+        const keys = new Set([...next.values()].map((placement) => placement.key));
+        for (const key of this.directorySourceKeys.get(source) ?? [])
+          if (!keys.has(key)) edits.set(key, undefined);
+        for (const placement of next.values()) edits.set(placement.key, placement);
+      };
+      for (const [source, keys] of this.directorySourceKeys)
+        if (!liveSources.includes(source)) {
+          for (const key of keys) edits.set(key, undefined);
+        }
+      for (const source of sources.keys()) {
+        if (!liveSources.includes(source)) {
+          rememberSource(source);
+          sources.delete(source);
+        }
+      }
       for (const source of liveSources) {
         const old = this.sources.get(source);
         const prefix = this.prefix(source) + ":" + source.generation;
         let placements: Map<number, Placement>;
         if (!old || old.generation !== source.generation) {
+          rememberSource(source);
           const capture = captureRenderSource(source);
           retained.push(capture.release);
-          placements = this.sourcePlacements(prefix, capture.snapshot, retain);
+          placements = this.sourcePlacements(prefix, capture.snapshot, retain, source);
+          recordSource(source, placements);
           sources.set(source, {
             generation: capture.snapshot.generation,
             revision: capture.snapshot.revision,
@@ -468,15 +750,14 @@ export class ScenePublication {
           });
         } else if (old.revision === source.revision) {
           sources.set(source, old);
-          for (const placement of old.placements.values()) {
-            retain(placement.content);
-          }
         } else {
+          rememberSource(source);
           const delta = source.changesSince(old.revision);
           if (delta.kind === "snapshot-required") {
             const capture = captureRenderSource(source);
             retained.push(capture.release);
-            placements = this.sourcePlacements(prefix, capture.snapshot, retain);
+            placements = this.sourcePlacements(prefix, capture.snapshot, retain, source);
+            recordSource(source, placements);
             sources.set(source, {
               generation: capture.snapshot.generation,
               revision: capture.snapshot.revision,
@@ -490,26 +771,36 @@ export class ScenePublication {
             ) {
               throw new Error("Render source delta changed during capture");
             }
-            placements = new Map(old.placements);
+            placements = old.placements;
             for (const id of delta.removed) {
               if (!Number.isSafeInteger(id) || id < 0) {
                 throw new Error("Invalid removed placement identity");
               }
+              const prior = placements.get(id);
+              rememberPlacement(placements, id);
+              if (prior) edits.set(prior.key, undefined);
               placements.delete(id);
             }
-            for (const [id, placement] of this.sourcePlacements(prefix, delta.upserts, retain)) {
+            for (const [id, placement] of this.sourcePlacements(prefix, delta.upserts, retain, source)) {
+              rememberPlacement(placements, id);
               placements.set(id, placement);
+              edits.set(placement.key, placement);
             }
             sources.set(source, { generation: delta.generation, revision: delta.revision, placements });
-            for (const placement of placements.values()) {
-              retain(placement.content);
-            }
           }
         }
       }
-      const all = changes.instanceStructureChanged || changes.fullResyncRequired || this.revision < 0;
+      const all = changes.fullResyncRequired || this.revision < 0;
       const changed = new Set<Mesh | ModelInstance>();
       if (all) {
+        for (const [node, placement] of this.directoryNodes) {
+          edits.set(placement.key, undefined);
+          candidate.directoryNodeEdits.set(node, undefined);
+        }
+        for (const [node, placement] of nodes) {
+          rememberNode(node);
+          edits.set(placement.key, undefined);
+        }
         nodes.clear();
         for (const node of this.scene.instances.nodes) {
           if (node instanceof Mesh || node instanceof ModelInstance) {
@@ -517,6 +808,17 @@ export class ScenePublication {
           }
         }
       } else {
+        for (const node of changes.changedInstanceNodes) {
+          if (!(node instanceof Mesh || node instanceof ModelInstance)) continue;
+          if (this.scene.instances.has(node)) changed.add(node);
+          else {
+            rememberNode(node);
+            const old = nodes.get(node) ?? this.directoryNodes.get(node);
+            if (old) edits.set(old.key, undefined);
+            candidate.directoryNodeEdits.set(node, undefined);
+            nodes.delete(node);
+          }
+        }
         for (const { node } of changes.transformedNodes) {
           if (node instanceof Mesh || node instanceof ModelInstance) {
             changed.add(node);
@@ -530,15 +832,20 @@ export class ScenePublication {
           changed.add(mesh);
         }
         for (const [node, placement] of nodes) {
-          if (node instanceof Mesh && placement.material && this.materialShapes.has(placement.material)) {
-            const shape = this.materialShapes.get(placement.material)!;
-            if (materialShape(placement.material).some((value, i) => value !== shape[i]!)) {
-              changed.add(node);
-            }
+          if (node instanceof Mesh && placement.material && this.dirtyMaterials.has(placement.material)) {
+            changed.add(node);
           }
         }
       }
       for (const node of changed) {
+        rememberNode(node);
+        if (!this.scene.instances.has(node)) {
+          const old = nodes.get(node) ?? this.directoryNodes.get(node);
+          if (old) edits.set(old.key, undefined);
+          candidate.directoryNodeEdits.set(node, undefined);
+          nodes.delete(node);
+          continue;
+        }
         const key = this.prefix(node);
         if (node instanceof ModelInstance) {
           const content = node._renderContent;
@@ -553,7 +860,8 @@ export class ScenePublication {
               material,
               transform: transform.slice(),
               flags,
-              content: primitiveContent
+              content: primitiveContent,
+              boundsSphere: node.definition.primitives[id]!.boundsSphere
             });
           });
           nodes.set(node, { key, content, primitives });
@@ -562,6 +870,7 @@ export class ScenePublication {
           if (!(material instanceof StandardMaterial)) {
             throw new TypeError("Mesh requires a StandardMaterial");
           }
+          candidate.materials.set(material, captureMaterial(material));
           const contentKey = proceduralModelKey(node.geometry, material);
           let asset = this.procedural.get(contentKey) ?? procedural.get(contentKey);
           if (!asset) {
@@ -581,19 +890,30 @@ export class ScenePublication {
                 geometry: 0,
                 material: 0,
                 transform: Float32Array.from(node.worldMatrix),
-                flags: 1 | (node.castShadow ? 2 : 0) | (node.receiveShadow ? 4 : 0)
+                flags: 1 | (node.castShadow ? 2 : 0) | (node.receiveShadow ? 4 : 0),
+                boundsSphere: [...node.geometry.bounds.sphere] as [number, number, number, number]
               }
             ]
           });
         }
       }
-      for (const placement of nodes.values()) {
+      for (const node of changed) {
+        const placement = nodes.get(node);
+        if (!placement) continue;
+        edits.set(placement.key, placement);
+        candidate.directoryNodeEdits.set(node, placement);
+        if (placement.material && !candidate.materials.has(placement.material)) {
+          candidate.materials.set(placement.material, captureMaterial(placement.material));
+        }
         retain(placement.content);
         for (const primitive of placement.primitives) {
           if (primitive.content) {
             retain(primitive.content);
           }
         }
+      }
+      for (const [source, cursor] of sources) {
+        candidate.sourceRevisions.set(source, { generation: cursor.generation, revision: cursor.revision });
       }
       return candidate;
     } catch (error) {
@@ -604,7 +924,8 @@ export class ScenePublication {
   private sourcePlacements(
     prefix: string,
     records: RenderSourceRecords,
-    retain: (content: ModelInstanceContent) => void
+    retain: (content: ModelInstanceContent) => void,
+    source: RenderSource
   ): Map<number, Placement> {
     if (
       !(records.ids instanceof Float64Array) ||
@@ -630,10 +951,12 @@ export class ScenePublication {
       const definition = content.definition;
       const root = records.transforms.subarray(i * 16, i * 16 + 16);
       const primitives = definition.primitives.map((primitive, ordinal) => ({
+        content: modelGeometryContent(content, primitive.geometryIndex),
         id: ordinal,
         geometry: primitive.geometryIndex,
         material: primitive.materialSlot,
         flags: records.flags[i]! & (primitive.flags ?? DEFAULT_FLAGS),
+        boundsSphere: primitive.boundsSphere,
         transform: mat4Multiply(
           new Float32Array(16),
           root,
@@ -644,58 +967,78 @@ export class ScenePublication {
           )
         )
       }));
-      placements.set(id, { key: `${prefix}:${id}`, content, primitives });
+      placements.set(id, { key: `${prefix}:${id}`, content, primitives, source });
     }
     return placements;
   }
   /** Preparation does not acknowledge source journals or change membership. */
-  async prepare(metadataOnly = false): Promise<void> {
+  async prepare(metadataOnly = false, preload = true): Promise<void> {
+    this.signal.throwIfAborted();
     if (this.disposed || this.pending) {
       throw new Error("Scene publication is disposed or already preparing");
     }
     this.pending = true;
     this.failure = undefined;
     this.candidate?.release();
+    this.candidate = undefined;
     try {
-      this.candidate = this.capture();
-      const wanted = new Map<object, ModelInstanceContent>();
-      for (const content of this.contents(this.candidate)) {
-        wanted.set(content.identity, content);
-      }
-      for (const [identity, content] of wanted) {
-        if (!this.leases.has(identity)) {
-          this.leases.set(identity, this.content.acquire(content));
+      for (;;) {
+        this.signal.throwIfAborted();
+        const candidate = this.capture();
+        this.candidate = candidate;
+        this.publishDirectory(candidate);
+        this.modelDirectory.preloadAll(preload);
+        candidate.demandRevision = this.demandRevision;
+        await this.modelDirectory.ready;
+        const wanted = candidate.wanted;
+        for (const content of this.modelDirectory.demandedContents()) wanted.set(content.identity, content);
+        for (const [identity, content] of wanted) {
+          if (!this.leases.has(identity)) this.trackLease(identity, this.content.acquire(content));
         }
-      }
-      await Promise.all(
-        [...wanted.keys()].map((identity) =>
-          metadataOnly ? this.leases.get(identity)!.metadataReady : this.leases.get(identity)!.ready
-        )
-      );
-      if (this.disposed) {
-        throw new Error("Scene was released during preparation");
-      }
-      // Streaming frontiers normally stay immutable until publication. Avoid
-      // traversing/retaining the same world a second time in that common case.
-      if (this.isCurrent(this.candidate)) {
+        const leases = [...wanted.keys()].map((identity) => this.leases.get(identity)!);
+        const ready = leases.filter((lease) => lease.complete);
+        const waiting = leases.filter((lease) => !lease.complete);
+        for (const lease of leases) if (lease.error !== undefined) throw lease.error;
+        const needsDelta =
+          candidate.revision !== this.revision ||
+          this.dirtySources.size > 0 ||
+          this.dirtyMaterials.size > 0 ||
+          candidate.demandRevision !== this.publishedDemandRevision ||
+          ready.some((lease) => this.contentRevisions.get(lease.content.identity) !== lease.revision);
+        const settle = (lease: ResidentModelLease): Promise<PromiseSettledResult<void>> =>
+          lease.ready.then(
+            (value) => ({ status: "fulfilled" as const, value }),
+            (reason) => ({ status: "rejected" as const, reason })
+          );
+        // Publish complete Models in arrival batches. A first spatial shard is
+        // never substituted for its Model's complete authored source coverage.
+        const completed =
+          preload || !metadataOnly
+            ? Promise.all(leases.map(settle))
+            : waiting.length && (!ready.length || !needsDelta)
+              ? Promise.race(waiting.map(settle)).then((result) => [result])
+              : Promise.resolve([] as PromiseSettledResult<void>[]);
+        let wake!: () => void;
+        const superseded = new Promise<undefined>((resolve) => {
+          wake = () => resolve(undefined);
+        });
+        candidate.cancel.signal.addEventListener("abort", wake, { once: true });
+        if (candidate.cancel.signal.aborted) wake();
+        const results = await Promise.race([completed, superseded]);
+        candidate.cancel.signal.removeEventListener("abort", wake);
+        this.signal.throwIfAborted();
+        if (this.disposed) throw new Error("Scene was released during preparation");
+        if (!results || !this.isCurrent(candidate)) {
+          candidate.release();
+          if (this.candidate === candidate) this.candidate = undefined;
+          this.cancelUnpublishedModels();
+          continue;
+        }
+        for (const result of results) if (result.status === "rejected") throw result.reason;
+        for (const [identity, content] of wanted)
+          if (this.leases.get(identity)!.complete) candidate.admitted.set(identity, content);
         return;
       }
-      // Merge actual authoring edits without cancelling shared content work.
-      const latest = this.capture();
-      this.candidate.release();
-      this.candidate = latest;
-      for (const content of this.contents(latest)) {
-        if (!this.leases.has(content.identity)) {
-          this.leases.set(content.identity, this.content.acquire(content));
-        }
-      }
-      await Promise.all(
-        [...this.contents(latest)].map((content) =>
-          metadataOnly
-            ? this.leases.get(content.identity)!.metadataReady
-            : this.leases.get(content.identity)!.ready
-        )
-      );
     } catch (error) {
       this.fail(error);
       throw error;
@@ -703,30 +1046,53 @@ export class ScenePublication {
       this.pending = false;
     }
   }
+
+  private cancelUnpublishedModels(): void {
+    for (const [identity, lease] of this.leases) {
+      if (this.candidate && !this.candidate.released && this.candidate.wanted.has(identity)) continue;
+      if (this.contentRevisions.has(identity) || this.modelDirectory.wants(lease.content)) continue;
+      this.leases.delete(identity);
+      this.leaseSubscriptions.get(identity)?.();
+      this.leaseSubscriptions.delete(identity);
+      void lease.release(Promise.resolve()).catch((error) => {
+        this.failure = error;
+      });
+    }
+  }
   async whenContentReady(): Promise<void> {
-    await Promise.all([...this.leases.values()].map((lease) => lease.ready));
-  }
-  private *placements(candidate: Candidate): Iterable<Placement> {
-    yield* candidate.nodes.values();
-    for (const source of candidate.sources.values()) {
-      yield* source.placements.values();
-    }
-  }
-  private *contents(candidate: Candidate): Iterable<ModelInstanceContent> {
-    for (const placement of this.placements(candidate)) {
-      for (const primitive of placement.primitives) {
-        yield primitive.content ?? placement.content;
-      }
-    }
+    const admitted = this.candidate?.admitted;
+    await Promise.all(
+      [...this.leases.values()]
+        .filter((lease) =>
+          admitted ? admitted.has(lease.content.identity) : this.modelDirectory.wants(lease.content)
+        )
+        .map((lease) => lease.ready)
+    );
   }
   private isCurrent(candidate: Candidate): boolean {
+    return !candidate.released && !candidate.cancel.signal.aborted && this.isSourceCurrent(candidate);
+  }
+  /** Command abort releases its candidate, but does not change authoring.
+   * Retry only a genuinely newer source/demand, never the same failed command. */
+  private isSourceCurrent(candidate: Candidate): boolean {
     return (
       !this.disposed &&
       !this.scene.disposed &&
+      // Loading intent is not authoring identity. New, unprepared demand is
+      // served by the next transaction rather than starving a complete Model
+      // arrival batch. Never remove currently demanded, already drawn models.
+      [...this.modelDirectory.demandedIdentities].every((identity) =>
+        !this.publishedModels.has(identity) ||
+        (this.rowsPending ? candidate.admitted.has(identity) : candidate.wanted.has(identity))) &&
       this.scene.changeRevision === candidate.revision &&
-      this.scene.sources.length === candidate.sources.size &&
+      this.appearanceRevision === candidate.appearanceRevision &&
+      [...candidate.materials].every(
+        ([material, capture]) =>
+          this.materialSubscriptions.has(material) || materialIsCurrent(material, capture)
+      ) &&
+      this.scene.sources.length === candidate.sourceRevisions.size &&
       this.scene.sources.every((source) => {
-        const cursor = candidate.sources.get(source);
+        const cursor = candidate.sourceRevisions.get(source);
         return (
           cursor &&
           !source.disposed &&
@@ -737,111 +1103,413 @@ export class ScenePublication {
     );
   }
 
-  /** Complete immutable columns feed the existing sparse GPU reconcile. Yield
-   * CPU construction while the committed world keeps drawing between slices. */
+  private publishDirectory(candidate: Candidate): void {
+    if (!candidate.directoryEdits.size && this.modelDirectory.hasDirectory) {
+      return;
+    }
+    const upserts: import("./WorldModelDirectory.js").WorldModelDirectoryRow[] = [];
+    const removed: string[] = [];
+    for (const [key, next] of candidate.directoryEdits) {
+      const previous = this.directoryPlacements.get(key);
+      if (previous === next) continue;
+      this.directoryDirty.add(key);
+      const nextIds = new Set(next?.primitives.map((primitive) => primitive.id));
+      for (const primitive of previous?.primitives ?? []) {
+        if (!nextIds.has(primitive.id)) removed.push(key + ":" + primitive.id);
+      }
+      for (const primitive of next?.primitives ?? [])
+        upserts.push({
+          key: key + ":" + primitive.id,
+          content: primitive.content ?? next!.content,
+          transform: primitive.transform,
+          sphere: primitive.boundsSphere,
+          flags: primitive.flags
+        });
+    }
+    this.modelDirectory.patch(upserts, removed);
+    void this.content.pruneCache().catch((error) => {
+      this.failure = error;
+    });
+    for (const [key, next] of candidate.directoryEdits) {
+      const previous = this.directoryPlacements.get(key);
+      if (previous === next) continue;
+      if (previous?.source) {
+        const keys = this.directorySourceKeys.get(previous.source)!;
+        keys.delete(key);
+        if (!keys.size) this.directorySourceKeys.delete(previous.source);
+      }
+      if (next?.source) {
+        let keys = this.directorySourceKeys.get(next.source);
+        if (!keys) this.directorySourceKeys.set(next.source, (keys = new Set()));
+        keys.add(key);
+      }
+      if (previous) this.indexDirectoryPlacement(previous, false);
+      if (next) {
+        this.directoryPlacements.set(key, next);
+        this.indexDirectoryPlacement(next, true);
+      } else this.directoryPlacements.delete(key);
+    }
+    for (const [node, placement] of candidate.directoryNodeEdits) {
+      if (placement) this.directoryNodes.set(node, placement);
+      else this.directoryNodes.delete(node);
+    }
+  }
+
+  private indexDirectoryPlacement(placement: Placement, add: boolean): void {
+    for (const primitive of placement.primitives) {
+      const identity = (primitive.content ?? placement.content).identity;
+      let values = this.placementsByContent.get(identity);
+      if (add) {
+        if (!values) this.placementsByContent.set(identity, (values = new Set()));
+        values.add(placement);
+      } else if (values) {
+        values.delete(placement);
+        if (!values.size) this.placementsByContent.delete(identity);
+      }
+    }
+  }
+
+  private *demandedPlacements(wanted: ReadonlyMap<object, ModelInstanceContent>): Iterable<Placement> {
+    const visited = new Set<Placement>();
+    for (const identity of wanted.keys()) {
+      for (const placement of this.placementsByContent.get(identity) ?? []) {
+        if (visited.has(placement)) continue;
+        visited.add(placement);
+        yield placement;
+      }
+    }
+  }
+
+  /** Private CPU columns feed sparse GPU reconcile under one mutation lease.
+   * Old frames use committed GPU records while candidate construction yields. */
   async build(frameId: () => number): Promise<PreparedPublication> {
     const candidate = this.candidate;
     if (!candidate || this.pending || this.disposed) {
       throw new Error("Scene publication is not prepared");
     }
-    const rows: Row[] = [];
-    const contentRevisions = new Map([...this.leases].map(([id, lease]) => [id, lease.revision]));
-    const profiles: VirtualGeometryGeometryProfile[] = [];
-    const materials: StandardMaterial[] = [];
-    const materialIndices = new Map<StandardMaterial, number>();
-    const retained = [];
-    const profiledParts = new Set<ResidentModelPart>();
+    if (this.rowsPending) throw new Error("Publication rows already have a candidate owner");
+    const contentRevisions = new Map(
+      [...this.leases].filter(([id]) => candidate.admitted.has(id)).map(([id, lease]) => [id, lease.revision])
+    );
+    // Freeze this witness before row construction. Abort restores rowsPending,
+    // but cannot turn a withdrawn ready model into a valid frozen publication.
+    const preservesPublishedDemand = () =>
+      [...this.modelDirectory.demandedIdentities].every((identity) =>
+        !this.publishedModels.has(identity) || contentRevisions.has(identity));
+    const affected = new Set(this.directoryDirty);
+    for (const identity of new Set([...this.contentRevisions.keys(), ...contentRevisions.keys()])) {
+      if (this.contentRevisions.get(identity) === contentRevisions.get(identity)) continue;
+      for (const placement of this.placementsByContent.get(identity) ?? []) affected.add(placement.key);
+    }
+    const rows = this.rows;
+    const previousSource = this.publishedSource;
+    const oldCount = rows.length;
+    const rowUndo = new Map<number, Row>();
+    const keyUndo = new Map<string, number | undefined>();
+    const placementUndo = new Map<string, readonly Row[] | undefined>();
+    const materialUndo: { material: StandardMaterial; key: string; added: boolean }[] = [];
+    const touched = new Set<number>();
+    const changedKeys = new Set<string>();
+    const parts = this.partRefCounts;
+    const depths = this.depthRefCounts;
+    const partUndo = new Map<ResidentModelPart, number | undefined>();
+    const depthUndo = new Map<number, number | undefined>();
+    const totals = { ...this.workTotals };
+    const rememberRow = (index: number) => {
+      if (index < oldCount && !rowUndo.has(index)) rowUndo.set(index, rows[index]!);
+      touched.add(index);
+    };
+    const rememberKey = (key: string) => {
+      if (!keyUndo.has(key)) keyUndo.set(key, this.rowByKey.get(key));
+    };
+    const previousIndex = (key: string) => (keyUndo.has(key) ? keyUndo.get(key) : this.rowByKey.get(key));
+    const previousRow = (key: string) => {
+      const index = previousIndex(key);
+      return index === undefined ? undefined : (rowUndo.get(index) ?? rows[index]);
+    };
+    const adjustCount = <T>(map: Map<T, number>, key: T, delta: number, undo: Map<T, number | undefined>) => {
+      if (!undo.has(key)) undo.set(key, map.get(key));
+      const count = (map.get(key) ?? 0) + delta;
+      if (count < 0) throw new Error("Publication contribution reference count underflow");
+      if (count) map.set(key, count);
+      else map.delete(key);
+    };
+    const contribute = (row: Row, delta: 1 | -1) => {
+      if (row.part) {
+        const work = geometryProductWorkload(row.part.shard.descriptor).assets[row.localAsset]!;
+        totals.traversal += delta * work.maxFrontier;
+        totals.visible += delta * work.visibleGroups;
+        totals.raster += delta * work.meshlets;
+        totals.rootWork += delta * work.rootMeshlets;
+        adjustCount(parts, row.part, delta, partUndo);
+        adjustCount(depths, work.maxDepth, delta, depthUndo);
+      }
+      let keys = this.rowsByMaterial.get(row.material);
+      if (delta > 0) {
+        if (!keys) this.rowsByMaterial.set(row.material, (keys = new Set()));
+        if (keys.has(row.key)) throw new Error("Publication contains a duplicate material row");
+        keys.add(row.key);
+      } else {
+        if (!keys?.delete(row.key)) throw new Error("Publication lost a material row");
+        if (!keys.size) this.rowsByMaterial.delete(row.material);
+      }
+      materialUndo.push({ material: row.material, key: row.key, added: delta > 0 });
+    };
+    const remove = (row: Row) => {
+      const index = this.rowByKey.get(row.key);
+      if (index === undefined) throw new Error("Publication lost a placement row");
+      const tail = rows.length - 1;
+      rememberRow(index);
+      rememberRow(tail);
+      rememberKey(row.key);
+      this.rowByKey.delete(row.key);
+      if (index !== tail) {
+        const moved = rows[tail]!;
+        rememberKey(moved.key);
+        rows[index] = moved;
+        this.rowByKey.set(moved.key, index);
+      }
+      rows.pop();
+      contribute(row, -1);
+    };
+    const append = (row: Row) => {
+      if (this.rowByKey.has(row.key)) throw new Error("Publication contains duplicate row identity");
+      const index = rows.length;
+      rememberRow(index);
+      rememberKey(row.key);
+      rows.push(row);
+      this.rowByKey.set(row.key, index);
+      changedKeys.add(row.key);
+      contribute(row, 1);
+    };
+    const update = (row: Row) => {
+      const index = this.rowByKey.get(row.key);
+      if (index === undefined) {
+        append(row);
+        return;
+      }
+      rememberRow(index);
+      contribute(rows[index]!, -1);
+      rows[index] = row;
+      changedKeys.add(row.key);
+      contribute(row, 1);
+    };
+    let rowsClosed = false;
+    this.rowsPending = true;
+    candidate.rollbackRows = () => {
+      if (rowsClosed) return;
+      rowsClosed = true;
+      rows.length = oldCount;
+      for (const [index, row] of rowUndo) rows[index] = row;
+      for (const [key, index] of keyUndo) {
+        if (index === undefined) this.rowByKey.delete(key);
+        else this.rowByKey.set(key, index);
+      }
+      for (const [key, prior] of placementUndo) {
+        if (prior === undefined) this.rowsByPlacement.delete(key);
+        else this.rowsByPlacement.set(key, prior);
+      }
+      for (let index = materialUndo.length - 1; index >= 0; index--) {
+        const { material, key, added } = materialUndo[index]!;
+        let keys = this.rowsByMaterial.get(material);
+        if (added) {
+          keys!.delete(key);
+          if (!keys!.size) this.rowsByMaterial.delete(material);
+        } else {
+          if (!keys) this.rowsByMaterial.set(material, (keys = new Set()));
+          keys.add(key);
+        }
+      }
+      for (const [part, count] of partUndo) {
+        if (count === undefined) parts.delete(part);
+        else parts.set(part, count);
+      }
+      for (const [depth, count] of depthUndo) {
+        if (count === undefined) depths.delete(depth);
+        else depths.set(depth, count);
+      }
+      this.rowsPending = false;
+    };
     let sliceAt = performance.now();
     let visited = 0;
-    let maxDepth = 0,
-      traversal = 0,
-      visible = 0,
-      raster = 0;
-    for (const placement of this.placements(candidate)) {
-      for (const primitive of placement.primitives) {
-        const lease = this.leases.get((primitive.content ?? placement.content).identity)!;
-        for (const part of lease.parts) {
-          const workload = geometryProductWorkload(part.shard.descriptor);
-          if (!profiledParts.has(part)) {
-            profiledParts.add(part);
-            for (let asset = 0; asset < part.shard.assetCount; asset++) {
-              profiles[part.shard.assetReferenceBegin + asset] = part.appearance.profiles[asset]!;
+    for (const key of affected) {
+      const prior = this.rowsByPlacement.get(key);
+      placementUndo.set(key, prior);
+      const placement = this.directoryPlacements.get(key);
+      const expanded: Row[] = [];
+      if (placement)
+        for (const primitive of placement.primitives) {
+          if (!candidate.admitted.has((primitive.content ?? placement.content).identity)) {
+            // Residency readiness is a field, not authored membership. Keep
+            // known child-asset ordinals while releasing their GPU/source lease.
+            for (const row of prior ?? []) {
+              if (
+                row.primitive.id !== primitive.id ||
+                (row.primitive.content ?? row.placement.content).identity !==
+                  (primitive.content ?? placement.content).identity
+              )
+                continue;
+              const pending = { ...row, placement, primitive, part: undefined };
+              expanded.push(pending);
+              update(pending);
             }
-          }
-          if ((primitive.flags & 1) === 0) {
             continue;
           }
-          for (let asset = 0; asset < part.geometryIndices.length; asset++) {
-            if (part.geometryIndices[asset]! !== primitive.geometry) {
-              continue;
-            }
-            const key = `${placement.key}:${primitive.id}:${part.shard.productTableSlot}:${part.shard.productGeneration}:${asset}`;
-            rows.push({ key, placement, primitive, part, localAsset: asset });
-            retained.push(this.rowByKey.get(key) ?? -1);
-            const work = workload.assets[asset]!;
-            maxDepth = Math.max(maxDepth, work.maxDepth);
-            traversal += work.maxFrontier;
-            visible += work.visibleGroups;
-            raster += work.meshlets;
-            const material = placement.material ?? part.appearance.materials[primitive.material]!;
-            if (!material) {
-              throw new Error("Model primitive references an unavailable material slot");
-            }
-            if (!materialIndices.has(material)) {
-              materialIndices.set(material, materials.length);
-              materials.push(material);
+          const lease = this.leases.get((primitive.content ?? placement.content).identity)!;
+          for (const part of lease.parts) {
+            for (const asset of part.localAssets) {
+              if (part.geometryIndices[asset] !== primitive.geometry) continue;
+              const material = placement.material ?? part.appearance.materials[primitive.material];
+              if (!material) throw new Error("Model primitive references an unavailable material slot");
+              const row: Row = {
+                key: this.rowKey(placement, primitive, part, asset),
+                placement,
+                primitive,
+                part,
+                localAsset: asset,
+                profile: part.appearance.profiles[asset]!,
+                material
+              };
+              expanded.push(row);
+              update(row);
             }
           }
-        }
-        if (++visited % 128 === 0 && performance.now() - sliceAt >= 2) {
-          await new Promise<void>((resolve) => setTimeout(resolve, 0));
-          sliceAt = performance.now();
-          if (this.disposed) {
-            throw new Error("Scene was released during publication construction");
+          if (++visited % 128 === 0 && performance.now() - sliceAt >= 2) {
+            await new Promise<void>((resolve) => setTimeout(resolve, 0));
+            sliceAt = performance.now();
+            if (!this.isCurrent(candidate))
+              throw new Error("Publication was superseded during row construction");
           }
         }
+      const kept = new Set(expanded.map((row) => row.key));
+      for (const row of prior ?? []) if (!kept.has(row.key)) remove(row);
+      if (expanded.length) this.rowsByPlacement.set(key, expanded);
+      else this.rowsByPlacement.delete(key);
+    }
+    const materialDomainChanged =
+      !previousSource ||
+      materialUndo.some(
+        ({ material }) => this.materialIndices.has(material) !== this.rowsByMaterial.has(material)
+      );
+    // At most 64 immutable attribute combinations; GPU asset references may
+    // recycle independently without invalidating a pending row's appearance.
+    let profiles = previousSource?.geometryProfiles ?? [];
+    const profileIndices = new Map(
+      profiles.map((profile, index) => [shadingGeometryProfileKey(profile), index])
+    );
+    let nextProfiles: VirtualGeometryGeometryProfile[] | undefined;
+    for (const key of changedKeys) {
+      const row = rows[this.rowByKey.get(key)!];
+      if (!row) continue;
+      const profileKey = shadingGeometryProfileKey(row.profile);
+      if (!profileIndices.has(profileKey)) {
+        nextProfiles ??= [...profiles];
+        profileIndices.set(profileKey, nextProfiles.length);
+        nextProfiles.push(row.profile);
       }
     }
-    // Keep existing compact ordinals where possible. Only tail survivors or
-    // new rows fill removed holes; a middle unload must not shift the world.
-    const ordered = new Array<Row>(rows.length);
-    const displaced: Row[] = [];
-    for (const row of rows) {
-      const prior = this.rowByKey.get(row.key);
-      if (prior !== undefined && prior < ordered.length) {
-        ordered[prior] = row;
-      } else {
-        displaced.push(row);
+    if (nextProfiles) profiles = Object.freeze(nextProfiles);
+    const appearanceUnchanged =
+      !!previousSource &&
+      !materialDomainChanged &&
+      profiles === previousSource.geometryProfiles &&
+      !this.dirtyMaterials.size;
+    let materials = previousSource?.materials ?? [];
+    let materialIndices = this.materialIndices;
+    if (materialDomainChanged) {
+      // Compact the material dictionary with tail moves. Only rows of a moved
+      // material need new indices; disappearing materials retain no GPU lease.
+      const nextMaterials = previousSource ? [...previousSource.materials] : [];
+      for (let index = 0; index < nextMaterials.length; ) {
+        if (this.rowsByMaterial.has(nextMaterials[index]!)) {
+          index++;
+          continue;
+        }
+        nextMaterials[index] = nextMaterials[nextMaterials.length - 1]!;
+        nextMaterials.pop();
       }
+      materialIndices = new Map(nextMaterials.map((material, index) => [material, index]));
+      for (const material of this.rowsByMaterial.keys()) {
+        if (!materialIndices.has(material)) {
+          materialIndices.set(material, nextMaterials.length);
+          nextMaterials.push(material);
+        }
+        if (!candidate.materials.has(material))
+          candidate.materials.set(
+            material,
+            !this.dirtyMaterials.has(material) && this.materialSubscriptionCaptures.has(material)
+              ? this.materialSubscriptionCaptures.get(material)!
+              : captureMaterial(material)
+          );
+      }
+      const previousMaterials = this.materialIndices;
+      for (const [material, index] of materialIndices) {
+        if (previousMaterials.get(material) !== index) {
+          for (const key of this.rowsByMaterial.get(material)!) changedKeys.add(key);
+        }
+      }
+
+      materials = nextMaterials;
     }
-    let displacedIndex = 0;
-    for (let i = 0; i < ordered.length; i++) {
-      rows[i] = ordered[i] ?? displaced[displacedIndex++]!;
-      retained[i] = this.rowByKey.get(rows[i]!.key) ?? -1;
-    }
-    for (let i = 0; i < profiles.length; i++) {
-      profiles[i] ??= EMPTY_PROFILE;
-    }
+    if (!appearanceUnchanged)
+      for (const material of materials) {
+        if (!candidate.materials.has(material))
+          candidate.materials.set(
+            material,
+            !this.dirtyMaterials.has(material) && this.materialSubscriptionCaptures.has(material)
+              ? this.materialSubscriptionCaptures.get(material)!
+              : captureMaterial(material)
+          );
+      }
     const count = rows.length;
-    const geometryIndices = new Uint32Array(count),
-      productTableSlots = new Uint32Array(count),
-      productGenerations = new Uint32Array(count),
-      instanceMaterials = new Uint32Array(count),
-      currentTransforms = new Float32Array(count * 16),
-      flags = new Uint32Array(count),
-      boundsSpheres = new Float32Array(count * 4),
-      boundsMin = new Float32Array(count * 3),
-      boundsMax = new Float32Array(count * 3);
-    for (let i = 0; i < count; i++) {
-      const row = rows[i]!,
-        shard = row.part.shard;
+    const changed = [...changedKeys].flatMap((key) => {
+      const index = this.rowByKey.get(key);
+      return index === undefined ? [] : [index];
+    });
+    for (const index of changed) touched.add(index);
+    const edits: GeometryRowEdit[] = [];
+    for (const index of touched) {
+      if (index >= count) continue;
+      const row = rows[index]!;
+      edits.push({ index, previous: previousIndex(row.key) ?? -1, changed: changedKeys.has(row.key) });
+    }
+    const removed = Uint32Array.from(
+      [...keyUndo].flatMap(([key, old]) => (old !== undefined && !this.rowByKey.has(key) ? [old] : []))
+    );
+    const changedIndices = Uint32Array.from(changed);
+    const maxDepth = depths.size ? Math.max(...depths.keys()) : 0;
+    const { traversal, visible, raster, rootWork } = totals;
+    const columnTransaction = this.columns.beginDelta(count, edits, removed);
+    const retainedIndices = columnTransaction.retained;
+    candidate.rollbackColumns = columnTransaction.abort;
+    const {
+      geometryIndices,
+      geometryProfileIndices,
+      productTableSlots,
+      productGenerations,
+      instanceMaterials,
+      currentTransforms,
+      flags,
+      boundsSpheres,
+      boundsMin,
+      boundsMax
+    } = columnTransaction.columns;
+    for (const i of changed) {
+      const row = rows[i]!;
+      instanceMaterials[i] = materialIndices.get(row.material)!;
+      geometryProfileIndices[i] = profileIndices.get(shadingGeometryProfileKey(row.profile))!;
+      currentTransforms.set(row.primitive.transform, i * 16);
+      if (!row.part) {
+        geometryIndices[i] = 0;
+        productTableSlots[i] = 0;
+        productGenerations[i] = 0;
+        flags[i] = row.primitive.flags | GPU_INSTANCE_FLAGS.GeometryPending;
+        continue;
+      }
+      const shard = row.part.shard;
       geometryIndices[i] = shard.assetReferenceBegin + row.localAsset;
       productTableSlots[i] = shard.productTableSlot;
       productGenerations[i] = shard.productGeneration;
-      instanceMaterials[i] = materialIndices.get(
-        row.placement.material ?? row.part.appearance.materials[row.primitive.material]!
-      )!;
-      currentTransforms.set(row.primitive.transform, i * 16);
       flags[i] = row.primitive.flags;
       const record = new DataView(
         shard.descriptor.assetRecords.buffer,
@@ -867,12 +1535,20 @@ export class ScenePublication {
       count,
       materials,
       geometryProfiles: profiles,
-      assetCount: profiles.length,
+      assetCount: Math.max(
+        1,
+        previousSource?.assetCount ?? 0,
+        ...[...partUndo.keys()]
+          .filter((part) => parts.has(part))
+          .map((part) => part.shard.assetReferenceBegin + part.shard.assetCount)
+      ),
       hierarchyMaxDepth: maxDepth,
       hierarchyTraversalCapacity: Math.max(1, traversal),
       hierarchyVisibleClusterCapacity: Math.max(1, visible),
       hierarchyRasterWorkCapacity: Math.max(1, raster),
+      hierarchyRootWorkCapacity: rootWork,
       geometryIndices,
+      geometryProfileIndices,
       materialIndices: instanceMaterials,
       currentTransforms,
       productTableSlots,
@@ -882,50 +1558,102 @@ export class ScenePublication {
       boundsMin,
       boundsMax
     };
+    if (previousSource)
+      publishGeometrySceneDelta(source, {
+        previous: previousSource,
+        changed: changedIndices,
+        edits,
+        removed,
+        ...(appearanceUnchanged ? { appearanceUnchanged: true as const } : {})
+      });
     const publish = (fence: Promise<void>) => {
-      const liveKeys = new Set(rows.map((row) => row.key));
+      columnTransaction.commit();
+      candidate.rollbackColumns = undefined;
       for (const key of this.unsettledMotion.keys()) {
-        if (!liveKeys.has(key)) {
+        if (!this.rowByKey.has(key)) {
           this.unsettledMotion.delete(key);
         }
       }
-      for (const row of rows) {
-        const old = this.rowByKey.get(row.key);
-        if (
-          old === undefined ||
-          row.primitive.transform.some((v, i) => v !== this.rows[old]!.primitive.transform[i])
-        ) {
+      for (const index of touched) {
+        if (index >= count) continue;
+        const row = rows[index]!;
+        const old = previousRow(row.key);
+        if (old === undefined || row.primitive.transform.some((v, i) => v !== old.primitive.transform[i])) {
           this.unsettledMotion.set(row.key, frameId());
         }
       }
+      rowsClosed = true;
+      this.rowsPending = false;
+      candidate.rollbackRows = undefined;
+      this.workTotals = totals;
+      for (const key of affected) this.directoryDirty.delete(key);
       this.revision = candidate.revision;
+      this.publishedDemandRevision = candidate.demandRevision;
+      this.publishedModels = new Set(contentRevisions.keys());
+      candidate.rollbackAuthoring = undefined;
       this.nodes = candidate.nodes;
       this.sources = candidate.sources;
       this.rows = rows;
-      this.materialShapes.clear();
-      for (const material of materials) {
-        this.materialShapes.set(material, materialShape(material));
+      this.publishedSource = source;
+      this.materialIndices = materialIndices;
+      if (!appearanceUnchanged) {
+        for (const [material, unsubscribe] of this.materialSubscriptions) {
+          const capture = this.materialSubscriptionCaptures.get(material)!;
+          if (!materialIndices.has(material) || !materialIsCurrent(material, capture)) {
+            unsubscribe();
+            this.materialSubscriptions.delete(material);
+            this.materialSubscriptionCaptures.delete(material);
+          }
+        }
+        for (const material of materials) {
+          // Never acknowledge a mutation which arrived after candidate capture.
+          if (materialIsCurrent(material, candidate.materials.get(material)!))
+            this.dirtyMaterials.delete(material);
+          if (this.materialSubscriptions.has(material)) continue;
+          const changed = () => {
+            this.appearanceRevision++;
+            this.dirtyMaterials.add(material);
+          };
+          material.onStructureChanged.add(changed);
+          const textures = material.textures;
+          for (const texture of textures) texture.onChanged.add(changed);
+          this.materialSubscriptions.set(material, () => {
+            material.onStructureChanged.remove(changed);
+            for (const texture of textures) texture.onChanged.remove(changed);
+          });
+          this.materialSubscriptionCaptures.set(material, captureMaterial(material));
+        }
+        for (const material of this.dirtyMaterials) {
+          if (!materialIndices.has(material)) this.dirtyMaterials.delete(material);
+        }
       }
-      this.rowByKey = new Map(rows.map((row, index) => [row.key, index]));
+      for (const source of this.dirtySources) {
+        if (candidate.sources.get(source)?.revision === source.revision) this.dirtySources.delete(source);
+      }
+      this.contentDirty =
+        [...contentRevisions].some(([id, revision]) => this.leases.get(id)?.revision !== revision) ||
+        [...candidate.wanted.keys()].some((id) => !candidate.admitted.has(id));
       this.contentRevisions = contentRevisions;
       for (const [id, lease] of this.leases) {
-        lease.publish(contentRevisions.get(id)!, fence);
+        const revision = contentRevisions.get(id);
+        if (revision !== undefined) lease.publish(revision, fence);
       }
-      const used = new Set([...this.contents(candidate)].map((content) => content.identity));
       for (const [key, asset] of candidate.procedural) {
         if (!this.procedural.has(key)) {
           this.procedural.set(key, asset.acquire());
         }
       }
       for (const [key, asset] of this.procedural) {
-        if (!used.has(asset._contentIdentity)) {
+        if (!this.modelDirectory.contains(asset._contentIdentity)) {
           this.procedural.delete(key);
           asset.release();
         }
       }
       for (const [id, lease] of this.leases) {
-        if (!used.has(id)) {
+        if (!this.modelDirectory.contains(id) || !this.modelDirectory.demandedIdentities.has(id)) {
           this.leases.delete(id);
+          this.leaseSubscriptions.get(id)?.();
+          this.leaseSubscriptions.delete(id);
           void lease.release(fence).catch((error) => {
             this.failure = error;
           });
@@ -938,10 +1666,12 @@ export class ScenePublication {
     };
     return {
       source,
-      retained: Int32Array.from(retained),
+      retained: retainedIndices,
       isCurrent: () =>
         this.isCurrent(candidate) &&
-        [...this.leases].every(([id, lease]) => lease.revision === contentRevisions.get(id)),
+        preservesPublishedDemand() &&
+        [...contentRevisions].every(([id, revision]) => this.leases.get(id)?.revision === revision),
+      isSuperseded: () => !this.isSourceCurrent(candidate) || !preservesPublishedDemand(),
       commitEmpty: (retirement) => {
         if (source.count) {
           throw new Error("Nonempty publication requires a GPU transaction");
@@ -970,7 +1700,13 @@ export class ScenePublication {
     if (this.disposed) {
       return;
     }
+    this.cancelPreparation(new Error("Scene publication was released"));
     this.disposed = true;
+    this.scene.onRenderSourceChanged.remove(this.sourceChanged);
+    for (const unsubscribe of this.materialSubscriptions.values()) unsubscribe();
+    for (const unsubscribe of this.leaseSubscriptions.values()) unsubscribe();
+    this.materialSubscriptions.clear();
+    this.leaseSubscriptions.clear();
     this.candidate?.release();
     this.candidate = undefined;
     const leases = [...this.leases.values()];
@@ -978,6 +1714,19 @@ export class ScenePublication {
     this.nodes.clear();
     this.sources.clear();
     this.rows = [];
+    this.rowsByPlacement.clear();
+    this.rowsByMaterial.clear();
+    this.materialIndices.clear();
+    this.directoryDirty.clear();
+    this.partRefCounts.clear();
+    this.depthRefCounts.clear();
+    this.workTotals = { traversal: 0, visible: 0, raster: 0, rootWork: 0 };
+    this.directoryPlacements.clear();
+    this.placementsByContent.clear();
+    this.directoryNodes.clear();
+    this.directorySourceKeys.clear();
+    this.publishedSource = undefined;
+    this.columns.clear();
     this.rowByKey.clear();
     this.unsettledMotion.clear();
     for (const asset of this.procedural.values()) {
@@ -985,56 +1734,8 @@ export class ScenePublication {
     }
     this.procedural.clear();
     await Promise.all(leases.map((lease) => lease.release(fence)));
+    await this.content.releaseWorld(this, fence);
+    await this.modelDirectory.dispose(fence);
+    this.directoryPlacements.clear();
   }
-}
-function materialShape(material: StandardMaterial): readonly unknown[] {
-  const roles = [
-    "base_color",
-    "normal",
-    "orm",
-    "occlusion",
-    "emissive",
-    "specular",
-    "specular_color",
-    "clearcoat",
-    "clearcoat_roughness",
-    "clearcoat_normal"
-  ] as const;
-  return [
-    material.appearance_definition,
-    material.is_unlit,
-    material.clearcoat_factor > 0,
-    material.transparency_mode,
-    material.draw_side,
-    material.texture_albedo,
-    material.texture_normal,
-    material.texture_orm,
-    material.texture_occlusion,
-    material.texture_emissive,
-    material.texture_specular,
-    material.texture_specular_color,
-    material.texture_clearcoat,
-    material.texture_clearcoat_roughness,
-    material.texture_clearcoat_normal,
-    ...roles.flatMap((role) => [
-      material[`${role}_uv_set`]!,
-      ...material[`${role}_uv_scale`]!,
-      ...material[`${role}_uv_offset`],
-      material[`${role}_uv_rotation`]
-    ]),
-    ...material.textures.flatMap((texture) => [
-      texture.image,
-      texture.image_source,
-      texture.flags,
-      texture.minFilter,
-      texture.magFilter,
-      texture.mipmapFilter,
-      texture.wrapS,
-      texture.wrapT,
-      texture.wrapR,
-      texture.dimensions,
-      texture.mipmapGenerationFilter,
-      texture.image?.color_space
-    ])
-  ];
 }

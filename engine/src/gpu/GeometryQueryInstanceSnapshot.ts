@@ -19,6 +19,12 @@ export class GeometryQueryInstanceSnapshot {
   private copied = false;
   private publishedRevision: number | null = null;
   private destroyed = false;
+  private references = 1;
+  retain(): this {
+    if (this.destroyed) throw new Error("Query snapshot is destroyed");
+    this.references++;
+    return this;
+  }
   private poisoned = false;
 
   constructor(
@@ -85,7 +91,10 @@ export class GeometryQueryInstanceSnapshot {
       }
       throw error;
     }
-    void device.lost.then(() => this.destroy());
+    void device.lost.then(() => {
+      this.references = 1;
+      this.destroy();
+    });
   }
 
   get valid(): boolean {
@@ -172,7 +181,7 @@ export class GeometryQueryInstanceSnapshot {
         this.poisoned = true;
       }
     });
-    for (let first = 0; first < this.count;) {
+    for (let first = 0; first < this.count; ) {
       let end = first + 1;
       while (end < this.count && this.domain.physicalSlots[end] === this.domain.physicalSlots[end - 1]! + 1) {
         end++;
@@ -201,6 +210,7 @@ export class GeometryQueryInstanceSnapshot {
     if (this.destroyed) {
       return;
     }
+    if (--this.references !== 0) return;
     this.destroyed = true;
     this.encodedCommand = null;
     this.mutationCommand = undefined;

@@ -19,7 +19,7 @@ const sections: ControlSection[] = [
         ]
       },
       { key: "fullscreen", label: "浏览器全屏", kind: "action" },
-      { key: "pause", label: "暂停 / 继续区域激活", kind: "action" },
+      { key: "pause", label: "暂停 / 继续渲染", kind: "action" },
       { key: "reload", label: "释放并重新加载", kind: "action" },
       { key: "export", label: "导出运行状态", kind: "action" }
     ]
@@ -60,6 +60,6 @@ const sections: ControlSection[] = [
 
 export const PANEL = {
   title: "Zorah · Virtual Geometry",
-  subtitle: "42.68 GB / 视角流式加载 / 基础光照",
+  subtitle: "完整轻目录 / GPU 按需流式 / 基础光照",
   sections
 };

@@ -59,14 +59,14 @@ test("activation frontier preserves complete atomic cells across corruption, can
     active++;
     peak = Math.max(peak, active);
     try {
-      if (row?.kind === "geometry-metadata") {
+      if (row?.kind === "model") {
         if (mode === "blocked") {
           entered();
           await gate;
         } else await new Promise((resolve) => setTimeout(resolve, 10));
       }
       const payload = Buffer.from(bytes.subarray(begin, end + 1));
-      if (mode === "corrupt" && row?.kind === "geometry-metadata") payload[0] ^= 1;
+      if (mode === "corrupt" && row?.kind === "model") payload[0] ^= 1;
       return new Response(payload, {
         status: 206,
         headers: {
@@ -117,10 +117,8 @@ test("activation frontier preserves complete atomic cells across corruption, can
     assert.equal(new Set(placements.map((row) => row.sourceId)).size, 9);
     assert.equal(source.evidence().instances, 9);
     assert.equal(source.evidence().models, 3);
-    assert.equal(source.materials.length, 3);
-    const geometryMetadataRows = [...byExtent.values()].filter((row) => row.kind === "geometry-metadata");
-    const metadataRanges = new Set(geometryMetadataRows.map((row) => row.uri));
-    assert.ok(metadataRanges.size < geometryMetadataRows.length, "activation metadata is physically grouped");
+    assert.equal(source.materials.length, 0, "authored membership does not prepare material/image consumers");
+    assert.equal(source.evidence().geometryMetadataBytes, 0, "geometry metadata is admitted by model demand");
     assert.ok(peak >= 1 && peak <= 4, "coalesced frontiers retain the four-IO hard bound");
     const snapshot = placements.map((row) => [
       row.sourceId,
@@ -153,7 +151,7 @@ test("cancelling one cell cannot revoke shared model readers and close drains pe
   const { output, release } = await fixture(80);
   const fetch = globalThis.fetch;
   const metadata = new Set(
-    release.rows.filter((row) => row.kind === "geometry-metadata").map((row) => `/${row.uri}:${row.offset}`)
+    release.rows.filter((row) => row.kind === "model").map((row) => `/${row.uri}:${row.offset}`)
   );
   let entered, unblock, gate;
   const makeGate = () => {

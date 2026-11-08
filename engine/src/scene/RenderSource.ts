@@ -1,3 +1,4 @@
+import type { ChangeSignal } from "../core/Signal.js";
 import type { ModelAsset } from "../assets/ModelAsset.js";
 import { INSTANCE_CASTS_SHADOW, INSTANCE_RECEIVES_SHADOW } from "../core/InstanceShadowSemantics.js";
 
@@ -39,6 +40,8 @@ export type RenderSourceChanges =
  * consumers retain their own handles before asynchronous preparation. Reading
  * never acknowledges or consumes changes for another Scene/device reader. */
 export interface RenderSource {
+  /** External sources without a signal must call Scene.refreshSource after mutation. */
+  readonly onChanged?: ChangeSignal;
   readonly generation: number;
   readonly revision: number;
   readonly disposed: boolean;

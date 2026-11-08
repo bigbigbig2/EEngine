@@ -226,6 +226,7 @@ export async function prepareMaterialTextureProducts(
       if (definition?.graph) {
         const samples = compiled.appearance.samples;
         const nodes: import("../material/AppearanceGraph.js").AppearanceNode[] = [];
+        let replaced = false;
         for (const node of definition.graph.nodes) {
           if (node.kind !== "texture") {
             nodes.push(node);
@@ -256,25 +257,37 @@ export async function prepareMaterialTextureProducts(
           if (semantic === "exact-r")
             throw new Error("Exact-only image cannot serve a general graph texture");
           const texture = await prepare(b.texture, semantic, exactAlpha);
+          const binding = snapshotAppearanceTexture(
+            texture,
+            b.decode,
+            b.offset,
+            b.scale,
+            b.rotation,
+            b.range,
+            b.fallback
+          );
+          if (
+            texture === b.texture &&
+            binding.source === b.source &&
+            binding.contentVersion === b.contentVersion &&
+            binding.sampler.every((value, i) => value === b.sampler[i])
+          ) {
+            nodes.push(node);
+            continue;
+          }
+          replaced = true;
           nodes.push({
             ...node,
-            binding: snapshotAppearanceTexture(
-              texture,
-              b.decode,
-              b.offset,
-              b.scale,
-              b.rotation,
-              b.range,
-              b.fallback
-            )
+            binding
           });
         }
-        changes.push(() => {
-          material.appearance_definition = new AppearanceMaterialDefinition(
-            { ...definition.graph!, nodes },
-            definition.products
-          );
-        });
+        if (replaced)
+          changes.push(() => {
+            material.appearance_definition = new AppearanceMaterialDefinition(
+              { ...definition.graph!, nodes },
+              definition.products
+            );
+          });
       }
     }
     assertLive();

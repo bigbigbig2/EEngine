@@ -7,6 +7,7 @@ import type { GpuSceneBindings } from "../../gpu/GpuScene.js";
 import type { GpuRenderWorldRuntime } from "../../gpu/GpuRenderWorld.js";
 import type { GraphicsContext } from "../../gpu/GraphicsContext.js";
 import { ShadowGeometryWork } from "../ShadowGeometryWork.js";
+import type { ViewGeometryBudget } from "../../gpu/ViewGeometryAbi.js";
 import {
   PackedVisibilityPass,
   type PackedVisibilityInputs,
@@ -23,6 +24,12 @@ import {
  * 的生产路径；具体 raster 算法仍由已验证的 PackedVisibilityPass 执行。
  */
 export class VisibilityFeature {
+  validatePublication(
+    runtime: GpuRenderWorldRuntime,
+    frameBudget?: Partial<ViewGeometryBudget>
+  ): void {
+    this.implementation.validatePublication(runtime, frameBudget);
+  }
   async preparePipelines(
     runtime: Readonly<{ product: boolean; hierarchyMaxDepth: number }>,
     previousHzb: boolean,
@@ -44,6 +51,7 @@ export class VisibilityFeature {
   }
 
   releaseView(camera: GPUBuffer, fence: Promise<void>): void {
+    this.shadow.releaseView(camera, fence);
     this.implementation.releaseView(camera, fence);
   }
 
@@ -91,7 +99,7 @@ export class VisibilityFeature {
     const prepared = this.implementation.prepareHierarchy(job, counters, camera, command);
     return Object.freeze({
       ...prepared,
-      shadowGeometry: this.shadow.prepare(job, prepared.workSet, camera, command)
+      shadowGeometry: this.shadow.prepare(job, prepared.execution, camera, command)
     });
   }
 
@@ -147,6 +155,10 @@ export class VisibilityFeature {
   release(runtime: GpuRenderWorldRuntime, command: GPUCommandContext): void {
     this.shadow.release(runtime, command);
     this.implementation.release(runtime, command);
+  }
+
+  publicationChanged(runtime: GpuRenderWorldRuntime, command: GPUCommandContext): void {
+    this.implementation.publicationChanged(runtime, command);
   }
 
   destroy(): void {

@@ -28,6 +28,11 @@ const publicationDirectory = (p) => {
 
 test("unique native programs publish atomically and retire every code/resource lease", async () => {
   const f = fixture();
+  let acquisitions = 0, preflights = 0;
+  const acquire = f.registry.acquire.bind(f.registry);
+  const preflight = f.registry.preflight.bind(f.registry);
+  f.registry.acquire = (descriptor) => { acquisitions++; return acquire(descriptor); };
+  f.registry.preflight = (descriptor) => { preflights++; return preflight(descriptor); };
   const a = f.source();
   const b = {
     ...a,
@@ -43,6 +48,8 @@ test("unique native programs publish atomically and retire every code/resource l
     publication.entries.map((entry) => entry.programIndex),
     [0, 1, 0],
   );
+  assert.equal(acquisitions, 2, "shared exact descriptors acquire code once, independent material slots remain complete");
+  assert.equal(preflights, 2, "the same immutable candidate descriptor is validated once");
   await tick();
   assert.equal(f.compiles.length, 2);
   f.compiles[0].resolve({ primary: true });

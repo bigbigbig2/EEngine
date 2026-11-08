@@ -8,7 +8,7 @@ import { join } from "node:path";
 import { crc32 } from "node:zlib";
 import { NATIVE_COOKER_PATH } from "../../tools/native-compiler.mjs";
 import { installGeometryZstdNodeHost } from "../helpers/geometry-zstd-node-host.mjs";
-import { openOegPackV5, MemoryRangeReadablePackV5 } from "../../.test-dist/assets/OegPackV5.js";
+import { openOegPackV6, MemoryRangeReadablePackV6 } from "../../.test-dist/assets/OegPackV6.js";
 import { descriptorFromOegPack, OegPackProductRevisionSource } from "../../.test-dist/assets/geometry-product/OegPackProductProvider.js";
 import { validateGeometryQueryIndex, verifyGeometryQueryIndexContent, decodeGeometryQueryPage, geometryQueryPrimitiveIdentity, geometryQueryClusterGroup } from "../../.test-dist/assets/geometry-product/GeometryQueryProduct.js";
 import { prepareProductResidentAttributes } from "../../.test-dist/assets/geometry-product/GeometryProductResidentAttributes.js";
@@ -27,12 +27,12 @@ async function packs(output) {
 const hash=bytes=>createHash("sha256").update(bytes).digest("hex");
 function metadataHash(bytes) {const view=new DataView(bytes.buffer,bytes.byteOffset,bytes.byteLength);bytes.fill(0,176,208);bytes.set(createHash("sha256").update(bytes.subarray(0,Number(view.getBigUint64(128,true)))).digest(),176);}
 
-test("Native OEGPACK5 is deterministic, material bindings are external, and effective prefixes are authenticated",async()=>{
+test("Native OEGPACK6 is deterministic, material bindings are external, and effective prefixes are authenticated",async()=>{
  const first=await packs(cook("one",1)),second=await packs(cook("four",4));
  assert.deepEqual(first,second);assert.equal(first.scene.assets.length,2);assert.equal(first.scene.instances.length,6);
  for(const bytes of first.bytes) {
-  const pack=await openOegPackV5(new MemoryRangeReadablePackV5(bytes));
-  assert.equal(pack.header.formatMajor,5);assert.notEqual(pack.header.productId,pack.header.packContentHash);
+  const pack=await openOegPackV6(new MemoryRangeReadablePackV6(bytes));
+  assert.equal(pack.header.formatMajor,6);assert.notEqual(pack.header.productId,pack.header.packContentHash);
   assert.equal(pack.header.recipeHash,hash(geometryCookRecipeV4Key(createGeometryCookRecipeV4())));
   assert.ok(pack.pages.every(page=>page.decodedBytes>0&&page.decodedBytes<=262144));
   assert.ok(pack.pages.some(page=>page.decodedBytes<262144));
@@ -60,9 +60,9 @@ test("Native OEGPACK5 is deterministic, material bindings are external, and effe
 
 test("Range open fetches only the small root; page reads fetch one adjacent G/Q pair",async()=>{
  const {bytes:[bytes]}=await packs(cook("range"));const reads=[];
- const memory=new MemoryRangeReadablePackV5(bytes);
+ const memory=new MemoryRangeReadablePackV6(bytes);
  const source={async read(offset,length,signal){reads.push([offset,length]);return memory.read(offset,length,signal);}};
- const pack=await openOegPackV5(source);assert.equal(reads.length,2);
+ const pack=await openOegPackV6(source);assert.equal(reads.length,2);
  assert.equal(reads.reduce((sum,row)=>sum+row[1],0),Number(pack.header.pageBlobOffset));
  await pack.readPage(pack.pages.length-1);assert.equal(reads.length,3);
  const page=pack.pages.at(-1);assert.deepEqual(reads[2],[page.geometry.offset,page.geometry.encodedBytes+page.query.encodedBytes]);
@@ -74,16 +74,16 @@ test("Range open fetches only the small root; page reads fetch one adjacent G/Q 
 
 test("header, locator, query and geometry corruption fail before publication",async()=>{
  const {bytes:[original]}=await packs(cook("corrupt"));
- const pack=await openOegPackV5(new MemoryRangeReadablePackV5(original));
+ const pack=await openOegPackV6(new MemoryRangeReadablePackV6(original));
  const badVersion=Buffer.from(original);badVersion.writeUInt32LE(4,8);
- await assert.rejects(openOegPackV5(new MemoryRangeReadablePackV5(badVersion)),/recook/);
+ await assert.rejects(openOegPackV6(new MemoryRangeReadablePackV6(badVersion)),/recook/);
  const badOffset=Buffer.from(original),view=new DataView(badOffset.buffer,badOffset.byteOffset,badOffset.byteLength);
- const block=Math.ceil(Number(view.getBigUint64(208,true)+view.getBigUint64(216,true))/16)*16;
+ const block=Math.ceil(Number(pack.header.controlIndexOffset+pack.header.controlIndexBytes)/16)*16;
  view.setBigUint64(block+32,0xffffffffffffffffn,true);metadataHash(badOffset);
- await assert.rejects(openOegPackV5(new MemoryRangeReadablePackV5(badOffset)),/coverage/);
+ await assert.rejects(openOegPackV6(new MemoryRangeReadablePackV6(badOffset)),/coverage/);
  for(const entry of [pack.pages[0].geometry,pack.pages[0].query]) {
   const bad=Buffer.from(original);bad[Number(entry.offset)]^=1;
-  const opened=await openOegPackV5(new MemoryRangeReadablePackV5(bad));
+  const opened=await openOegPackV6(new MemoryRangeReadablePackV6(bad));
   await assert.rejects(opened.readPage(0),/identity mismatch/);
  }
  const path=join(root,"broken.oegpack"),bad=Buffer.from(original);bad[bad.length-1]^=1;await writeFile(path,bad);
@@ -92,7 +92,7 @@ test("header, locator, query and geometry corruption fail before publication",as
 
 test("repacking transport blocks changes package identity and preserves Product identity", async () => {
   const { bytes: [original] } = await packs(cook("repack"));
-  const pack = await openOegPackV5(new MemoryRangeReadablePackV5(original));
+  const pack = await openOegPackV6(new MemoryRangeReadablePackV6(original));
   const blocks = [];
   for (let page = 0; page < pack.pages.length; page++) {
     const decoded = await pack.readPage(page);
@@ -101,7 +101,7 @@ test("repacking transport blocks changes package identity and preserves Product 
   const prefix = Number(pack.header.pageBlobOffset);
   const output = Buffer.alloc(prefix + blocks.reduce((sum, bytes) => sum + bytes.length, 0));
   output.set(original.subarray(0, prefix));
-  const directory = Math.ceil(Number(pack.header.queryIndexOffset + pack.header.queryIndexBytes) / 16) * 16;
+  const directory = Math.ceil(Number(pack.header.controlIndexOffset + pack.header.controlIndexBytes) / 16) * 16;
   let offset = prefix;
   for (let block = 0; block < blocks.length; block++) {
     const bytes = blocks[block], at = directory + block * 64;
@@ -114,7 +114,7 @@ test("repacking transport blocks changes package identity and preserves Product 
   }
   output.writeBigUInt64LE(BigInt(output.length), 136);
   metadataHash(output);
-  const repacked = await openOegPackV5(new MemoryRangeReadablePackV5(output));
+  const repacked = await openOegPackV6(new MemoryRangeReadablePackV6(output));
   assert.equal(repacked.header.productId, pack.header.productId);
   assert.notEqual(repacked.header.packContentHash, pack.header.packContentHash);
   for (let page = 0; page < pack.pages.length; page++) {

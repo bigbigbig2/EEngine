@@ -1,20 +1,41 @@
-import { mkdir, writeFile, readFile } from "node:fs/promises";
-import { resolve, join } from "node:path";
+import { readFile } from "node:fs/promises";
+import { resolve, join, relative, isAbsolute } from "node:path";
 import { pathToFileURL } from "node:url";
-import { AssetCompilerStore, DEFAULT_ASSET_COMPILER_STORE } from "./asset-compiler-store.mjs";
+import { AssetCompilerStore, DEFAULT_ASSET_COMPILER_STORE, canonicalJson } from "./asset-compiler-store.mjs";
 import { planAssetRelease, verifyAssetRelease, imageBootstrapPayloads } from "./asset-package-planner.mjs";
 import { readBlob } from "./asset-release-accounting.mjs";
-import { openOegPackV5, MemoryRangeReadablePackV5 } from "../.test-dist/assets/OegPackV5.js";
+import { openOegPackV6, MemoryRangeReadablePackV6 } from "../.test-dist/assets/OegPackV6.js";
 
 /** Release-only physical repack. No catalog, source, compiler or codec input. */
 export async function repackAssetRelease(
   input,
   output,
-  { cas = DEFAULT_ASSET_COMPILER_STORE, shardBytes, trace, layout, signal } = {}
+  {
+    cas = DEFAULT_ASSET_COMPILER_STORE,
+    shardBytes,
+    trace,
+    layout,
+    signal,
+    deriveModelBounds = false,
+    publicationConcurrency = 1,
+    onProgress
+  } = {}
 ) {
   input = resolve(input);
   output = resolve(output);
-  const closure = await verifyAssetRelease(input, null, signal);
+  const contains = (parent, child) => {
+    const value = relative(parent, child);
+    return (
+      !value ||
+      (value !== ".." && !value.startsWith("..\\") && !value.startsWith("../") && !isAbsolute(value))
+    );
+  };
+  if (contains(input, output) || contains(output, input))
+    throw new Error("Repack input and output must be disjoint directories; the old release is retained");
+  const closure = await verifyAssetRelease(input, null, signal, {
+    ioConcurrency: publicationConcurrency,
+    onProgress
+  });
   if (trace && !Array.isArray(trace)) {
     if (trace.schema !== "eengine-asset-access-trace-v1" || trace.scene !== closure.root.scene)
       throw new Error("Access trace schema/scene identity mismatch");
@@ -22,14 +43,63 @@ export async function repackAssetRelease(
   }
   const store = new AssetCompilerStore(cas, signal),
     blobs = [];
-  const scratch = join(output, ".repack");
-  await mkdir(scratch, { recursive: true });
+  const sources = new Map();
+  const derived = new Map();
+  let sceneId = closure.root.scene;
+  const removed = new Set();
+  const rows = new Map(closure.rows.map((row) => [row.id, row]));
+  const read = (id, limit) => derived.get(id) ?? readBlob(input, rows, id, limit);
+  if (deriveModelBounds) {
+    const scene = JSON.parse(await read(sceneId));
+    for (let index = 0; index < scene.models.length; index++) {
+      signal?.throwIfAborted();
+      const oldId = scene.models[index],
+        model = JSON.parse(await read(oldId));
+      if (model.domains.every((domain) => domain.boundsSphere !== undefined)) continue;
+      const product = JSON.parse(await read(model.geometry));
+      const pack = await openOegPackV6(
+        new MemoryRangeReadablePackV6(await read(product.metadata, 64 * 1024 ** 2))
+      );
+      for (const domain of model.domains) {
+        const asset = pack.assets[domain.asset];
+        if (!asset) throw new Error("Derived model bounds reference an undeclared geometry asset");
+        const center = asset.boundsMin.map((value, axis) => (value + asset.boundsMax[axis]) / 2);
+        const radius =
+          Math.hypot(
+            ...center.map((value, axis) =>
+              Math.max(Math.abs(value - asset.boundsMin[axis]), Math.abs(asset.boundsMax[axis] - value))
+            )
+          ) *
+          (1 + 2 ** -20);
+        if (![...center, radius].every(Number.isFinite))
+          throw new Error("Derived model sphere is not finite");
+        domain.boundsSphere = [...center, radius];
+      }
+      const bytes = Buffer.from(canonicalJson(model) + "\n"),
+        blob = await store.putBytes(bytes);
+      derived.set(blob.id, bytes);
+      blobs.push({ ...blob, kind: "model", priority: rows.get(oldId).priority, decodedBytes: bytes.length });
+      scene.models[index] = blob.id;
+      removed.add(oldId);
+    }
+    if (removed.size) {
+      const bytes = Buffer.from(canonicalJson(scene) + "\n"),
+        blob = await store.putBytes(bytes);
+      derived.set(blob.id, bytes);
+      blobs.push({ ...blob, kind: "scene", priority: 0, decodedBytes: bytes.length });
+      removed.add(sceneId);
+      sceneId = blob.id;
+    }
+  }
   for (const row of closure.rows) {
     signal?.throwIfAborted();
-    const path = join(scratch, row.id);
-    await writeFile(path, await readBlob(input, closure.rows, row.id, 64 * 1024 ** 2));
-    const blob = await store.put(path);
-    if (blob.id !== row.id) throw new Error("Repack source changed");
+    if (removed.has(row.id)) continue;
+    let source = sources.get(row.uri);
+    if (!source) {
+      source = await store.openFileSlices(join(input, row.uri), Number(row.objectBytes));
+      sources.set(row.uri, source);
+    }
+    const blob = store.registerSlice(source, row.id, row.bytes, BigInt(row.offset));
     blobs.push({
       ...blob,
       kind: row.kind,
@@ -38,19 +108,19 @@ export async function repackAssetRelease(
       decodedBytes: row.decodedBytes
     });
   }
-  await assignReleaseLocality(blobs, closure.root.scene, (id, limit) =>
-    readBlob(input, closure.rows, id, limit)
-  );
+  await assignReleaseLocality(blobs, sceneId, read);
   return planAssetRelease({
     output,
     store,
     blobs,
-    scene: closure.root.scene,
+    scene: sceneId,
     qualityEvaluated: closure.root.qualityEvaluated,
     shardBytes,
     trace,
     layout,
-    signal
+    signal,
+    ioConcurrency: publicationConcurrency,
+    onProgress
   });
 }
 
@@ -72,8 +142,8 @@ export async function assignReleaseLocality(blobs, sceneId, read) {
   for (const blob of byId.values()) {
     if (blob.kind === "geometry-product") {
       const product = await json(blob.id);
-      const pack = await openOegPackV5(
-        new MemoryRangeReadablePackV5(await read(product.metadata, 64 * 1024 ** 2))
+      const pack = await openOegPackV6(
+        new MemoryRangeReadablePackV6(await read(product.metadata, 64 * 1024 ** 2))
       );
       const dependencyGroup = `geometry/${product.productId}`,
         dependencies = [product.metadata];
@@ -140,8 +210,9 @@ export async function assignReleaseLocality(blobs, sceneId, read) {
   await assignActivationFrontiers(blobs, scene, json);
 }
 
-/** Match physical metadata runs to the loader's bounded 32-model frontier.
- * Blob/Product identity is untouched; G/Q access units remain inseparable. */
+/** Lightweight authored membership precedes demand-admitted geometry. Model
+ * and Instance reads must not span a run of geometry metadata/bootstrap bytes.
+ * Geometry G/Q units retain their product-local dependency group above. */
 export async function assignActivationFrontiers(blobs, scene, json) {
   const byId = new Map();
   for (const blob of blobs) {
@@ -161,25 +232,11 @@ export async function assignActivationFrontiers(blobs, scene, json) {
     for (const cell of await json(page)) {
       const product = await json(cell.blob);
       for (let first = 0; first < product.blocks.length; first += 32) {
-        const group = `activation/${cell.key}/${first / 32}`;
+        const group = `membership/${cell.key}/${first / 32}`;
         for (const block of product.blocks.slice(first, first + 32)) {
           const modelId = scene.models[block.model];
-          const model = await json(modelId);
-          const geometry = await json(model.geometry);
           set(modelId, group, 0);
-          set(model.geometry, group, 1);
-          set(geometry.metadata, group, 2);
-          set(block.blob, group, 3);
-          for (const pair of geometry.pages) {
-            for (const id of [pair.geometry, pair.query]) {
-              for (const blob of byId.get(id) ?? []) {
-                if (blob.priority === 0 && !assigned.has(id)) {
-                  Object.assign(blob, { dependencyGroup: group, firstUseClass: 4 });
-                }
-              }
-              if ((byId.get(id) ?? []).some((blob) => blob.priority === 0)) assigned.add(id);
-            }
-          }
+          set(block.blob, group, 1);
         }
       }
     }
@@ -190,14 +247,16 @@ if (process.argv[1] && import.meta.url === pathToFileURL(resolve(process.argv[1]
   const [input, output, ...args] = process.argv.slice(2);
   if (!input || !output)
     throw new Error(
-      "Usage: repack-asset-release.mjs <release> <output> [--trace file.json] [--layout affinity|locality|trace|cost] [--shard-bytes N]"
+      "Usage: repack-asset-release.mjs <release> <output> [--derive-model-bounds] [--cas directory] [--trace file.json] [--layout affinity|locality|trace|cost] [--shard-bytes N]"
     );
   const options = {};
   for (let i = 0; i < args.length; i++) {
     if (args[i] === "--trace") {
       const value = JSON.parse(await readFile(args[++i]));
       options.trace = value;
-    } else if (args[i] === "--layout") options.layout = args[++i];
+    } else if (args[i] === "--derive-model-bounds") options.deriveModelBounds = true;
+    else if (args[i] === "--cas") options.cas = args[++i];
+    else if (args[i] === "--layout") options.layout = args[++i];
     else if (args[i] === "--shard-bytes") options.shardBytes = Number(args[++i]);
     else if (i === 0 && /^\d+$/.test(args[i])) options.shardBytes = Number(args[i]);
     else throw new Error(`Unknown repack option ${args[i]}`);

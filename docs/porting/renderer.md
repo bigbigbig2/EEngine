@@ -3,6 +3,7 @@ id: porting/renderer
 state: current
 verifies:
   files:
+    - engine/tools/asset-core/src/geometry/GeometryCoverageError.h
     - engine/src/shaders/vsm_admission.ts
     - engine/src/shaders/vsm_allocate_pages.ts
     - engine/src/shaders/vsm_demand_scan.ts
@@ -19,6 +20,7 @@ verifies:
     - engine/src/assets/codec/ImageTextureDelivery.ts
     - engine/src/assets/codec/CookedAssetPreparation.ts
     - engine/tools/repack-asset-release.mjs
+    - engine/tools/offline-package-io.mjs
     - docs/design/eengine-surfel-gi-v2-2026-11.md
     - docs/implementation/eengine-surfel-gi-v2-execution-2026-11.md
     - engine/src/render/assets/surfel-gi/source.json
@@ -611,7 +613,7 @@ SignalStore 的 packet/spill ABI 对照 Intel CPS 的 coarse/fine/overflow 分�
 | 普通 `GpuGeometryAbi` position decoder；meshlet vertex/index ranges | `frame_geometry_vertices.ts::frame_vertex_load_source/frame_vertex_position/frame_triangle_corner` → arena clips/packed triangles → `meshlet_bucket_visibility.ts` | 每选中 meshlet-local 顶点一次；普通压缩/offset decoder 原样复用；原始三角形顺序，Raster保留镜像corner交换 |
 | Nyx Float32 Product页、group/meshlet/header/profile；generation-tagged地址 | 同名Product producer helpers → Product Raster、winner shader | 沿用原页/代际/format准入与Float32 xyz，不恢复已废弃U16路径；不宣称Nyx完整剔除/LOD接缝对齐 |
 | 已选中实例 clip matrix | `FrameInstanceTransforms` → `FrameGeometryVertices` → ordinary/Product Raster | GPU actual written count → 2D indirect；128 lanes、一次workgroupBarrier，thread-0 helper可以return但所有entry lanes先到barrier；bounded CAS32次，顶点/三角形预算独立 |
-| 当前已有保守 Product HZB判据与原work queue | `current_hzb_late_recheck.ts` reservation → filtered queue与同slot geometry directory → filtered Raster/winner | 不打包原index进LOD/profile/flags；dispatch按GPU实际written count；indirect write/read不同scope；目录generation不匹配时写零，Raster同shader源解码保覆盖 |
+| 当前已有保守 Product HZB判据与原work queue | `ViewGeometryExecution` selection/recovery、`view_geometry_selection.ts` cluster masks与current-HZB → 同一refs/slot geometry directory → filtered Raster/winner | 不打包原index进LOD/profile/flags；dispatch按GPU实际written count；indirect write/read不同scope；目录generation不匹配时写零，Raster同shader源解码保覆盖 |
 | arena不可变metadata与owner生命周期 | `PackedVisibilityPass` → 唯一frame encoder/FrameGraph → Raster，GraphicsContext内存账本 | submit才commit，abort重试；全帧资源复用；新增/退休重叠计累计bytes；production draw不编译PSO，Scene发布先await异步vertex/HZB及有限Raster族 |
 
 真实Native与安装的有界面Chrome154.0.8037.92各执行18组、9,670覆盖像素：ordinary/Product的源position在build后改写而Raster/winner输出不变，证明真实共享clip消费；保守HZB淘汰与最终slot重排、stale目录、独立容量miss、空帧、镜像/非均匀/剪切、motion/camera、65,537项二维网格通过。clip最大误差5.96046448e-8、Gaussian权重1.58964244e-7、footprint2.17837548e-7；诊断API errors/device loss零、各case释放后owner accounting零。Chrome另13族真实PSO编译通过，包括MASK与16-storage Product/scalar-AO旧consumer。Native仍输出其他adapter/cache blob诊断。
@@ -2759,16 +2761,124 @@ PBRT真实源码与LICENSE、Falcor两个stage及许可均在本轮核对，下�
 Local 工程集成：`loadAssetRelease.ts` 的离散块激活/逐块退休直接复用本仓库 AssetRelease.readMany、认证链、Model/InstanceSet 和引用计数；`ScenePublication.ts` / `RendererCore.ts` / `GpuRenderWorld.ts` 复用既有 staged publication、稀疏 reconcile 与提交/退休栅栏。新增的是有界目录 LRU、示例可见工作集/预取顺序及协作 CPU 构建，不复制外部算法，无新的 upstream revision/license 或 adoption 声明。原 Geometry/Query/LOD/压缩/页调度算法与其来源许可保持原账本。范围与未运行的 GPU/性能验证见[运行时执行第17节](../implementation/eengine-user-world-runtime-boundaries-execution-2026-10.md#17-zorah-运行时流式流程修复2026-11-06)。
 
 <a id="geometry-reconstruction-20261106"></a>
+
+2026-11-07全链审查后的接线纠正：`offline-source-lease`/import索引/依赖cohort队列/跨阶段
+Native commit ledger、持久`GeometryPending`实例行、独立appearance profile列、geometry scope、
+G-only读取与Query升级、FrameCoordinator取消事务及root恢复工作组映射均为 **Local集成与
+WebGPU执行组织**。保留上表/下表的固定meshoptimizer、NVIDIA和OffsetAllocator来源边界，
+没有新移植简化器或照搬Vulkan设备地址/mesh shader。root恢复由单invocation改为每实例64
+lane分担group，保留完整根和原子区间分配；候选/final、effective祖先闭包和最后fence后复用
+没有算法降级。后续Store geometry producer租约/有界工作目录复用与sealed extent消费
+不flush无关batch仍为Local事务组织，不是上游算法移植。集中GPU cut、生命周期、
+main/shadow和exact Query/GI已通过；现有358M/11GB包五机位实际运行、卸载和独立
+原始glTF深度对照完成，GPU光栅成本和覆盖差异明确保留在执行计划。未达到大场景
+性能/参考画质资格，不据此提升完整renderer adoption或宣称同原生示例性能。
+
+2026-11-07三样本修订：固定meshoptimizer `9e1f07b159d3cb777f1c67ed31fc11fd117986f4`（MIT）`demo/clusterlod.h`，本地已锁定副本`engine/tools/asset-core/vendor/meshoptimizer/clusterlod.h`。直接复用`boundaryArea/dilateBorders`完整阶段、接受拒绝区间、miter限制、position传播与bounds扩张，双面proxy来自[作者文章](https://zeux.io/2026/09/30/billions-of-triangles-redux/)。本地适配为`GeometryCooker.cpp::CookDomain/ClodOutput::Append/SerializeGroup`回调快照；Canonical/GLTF/WebABI10显式接触约束；exact叶不变、移动coarse的Query4源顶点对应无效。未移植sloppy替代、未给所有材质开启dilation、未重新计算法线。相较上游增加跨材质和空间切边硬约束，故不声称与demo输出完全相同。Store原位封存、计算/输出信用与内存账本为Local工程代码。新资格以本轮执行记录实际验证为准。
 ## 2026-11-06 Geometry 离线与运行时统一重构：来源研究与拟采用
 
-状态：只读研究/设计，**没有新 production 移植、算法采用资格或性能证明**。唯一目标与执行边界见[设计](../design/eengine-geometry-cook-runtime-reconstruction-2026-11.md) / [执行计划](../implementation/eengine-geometry-cook-runtime-reconstruction-execution-2026-11.md)。文章 [Billions of triangles redux](https://zeux.io/2026/09/30/billions-of-triangles-redux/)用于解释误差、属性、覆盖和压缩，作者机器的离线时间不作为本机承诺。
+历史阶段：2026-11-07已进入实施与集中小资产验证，尚无整模块性能/图像参考质量资格。当时目标与结果见[历史设计](../design/eengine-geometry-cook-runtime-reconstruction-2026-11.md) / [历史执行记录](../implementation/eengine-geometry-cook-runtime-reconstruction-execution-2026-11.md)；未来目标由本页后续“虚拟几何四项重构”条目指向新 authority。文章 [Billions of triangles redux](https://zeux.io/2026/09/30/billions-of-triangles-redux/)用于解释误差、属性、覆盖和压缩，作者机器的离线时间不作为本机承诺。
 
-| 固定来源 / license / 具体源入口 | 拟本地映射与采用方式 | 保留、差异和未覆盖项 |
+| 固定来源 / license / 具体源入口 | 本地映射与采用方式 | 保留、差异和未覆盖项 |
 |---|---|---|
-| [meshoptimizer](https://github.com/zeux/meshoptimizer/tree/9e1f07b159d3cb777f1c67ed31fc11fd117986f4)，`9e1f07b159d3cb777f1c67ed31fc11fd117986f4`，MIT；`demo/clusterlod.h::{clodBuild,clodBuildHierarchy,clodLocalIndices}`，内部 `partition/lockBoundary/simplify/boundsMerge`；既有 meshlet codec | **拟直接复用**固定原版内核，替换 GeometryCooker 本地 DAG 主循环；本地输入域/产品/Query 接入 | 保边界锁、属性保护、误差单调、终止/空输出、完整 refine。显式光栅 profile：ErrorClamped/Permissive、merge1/add0、Sloppy关闭、dilation仅指定资产；不是复制上游全部默认。Query4/Surface lineage 无上游等价产物，必须在新产品闭包中独立解决，不能删语义。 |
+| [meshoptimizer](https://github.com/zeux/meshoptimizer/tree/9e1f07b159d3cb777f1c67ed31fc11fd117986f4)，`9e1f07b159d3cb777f1c67ed31fc11fd117986f4`，MIT；`demo/clusterlod.h::{clodBuild,clodBuildHierarchy,clodLocalIndices}`，内部 `partition/lockBoundary/simplify/boundsMerge` | **直接复用固定内核**，替换 native 本地 DAG 与 web-cook 的长期双内核；本地输入域/产品/Query 接入 | 保真 Lock、属性保护、累计 bounds/error、终止/空输出、完整 refine 与全部 terminal。显式光栅 profile：ErrorClamped/Permissive/PreserveFolds、merge1/add0、Sloppy与dilation关闭；不是上游全默认。存活的 leaf occurrence/source vertex/Query4 由本地紧凑产品接入；当前未输出且无消费者的六域/lineage退休，不为它扩 collapse 回调。 |
 | [vk_lod_clusters](https://github.com/nvpro-samples/vk_lod_clusters/tree/20352f04a5bce46938ca63871c1389b0fac921fa)，`20352f04a5bce46938ca63871c1389b0fac921fa`，Apache-2.0（衍生 meshopt 文件保 MIT）；`scene_cluster_lod.cpp::buildGeometryLod/storeGroup`；`scene_streaming.cpp::cmdBeginFrame/handleCompletedRequest/cmdPreTraversal/cmdEndFrame`；`stream_update_scene.comp.glsl::main` | **参考组织与拟语义适配**：持久场景、bootstrap、request/storage/update/resident、局部地址补丁、完成后回收 | 不复制 Vulkan/CLAS/设备地址框架；用 u32 bank/offset/generation 和本地统一 submit；persistent 粗层纳入本地总预算。其主要 RAM→VRAM 边界不覆盖 HTTP/磁盘/Worker。NVIDIA clusterlod 副本增加人工 terminal group，拟采用上游原版多 roots 而非该增补。 |
-| 同 NVIDIA pin；`traversal_run.comp.glsl` / `traversal_run_groups.comp.glsl`、`streaming.glsl` / `stream_agefilter_groups.comp.glsl` | **参考并拟移植必要 cut 语义**：node/group 阶段、父子互补、missing-page 保 coarse、request 去重/usage | WebGPU multi-pass；拒绝 persistent poll、u64 atomic 地址时间复用与固定 subgroup 假设；本地 bounded candidate overflow 属原创容量机制，必须单独 oracle，不归因上游。 |
-| 同 NVIDIA pin；`scene_cluster_compression.cpp::{compressGroupTriangles,decompressGroupTriangles,compressGroup,decompressGroup}` | **参考** CPU 解码和上传分离；meshlet 无损 codec 继续直接使用本地固定库 | 不移植其位置/UV 有损量化，不因压缩率好而改变精度；Raw/codec profitability、size/alignment、失败拒绝保留。 |
+| 同 NVIDIA pin；`traversal_init.comp.glsl` / `traversal_run.comp.glsl` / `traversal_run_groups.comp.glsl`、`streaming.glsl` / `stream_agefilter_groups.comp.glsl` | **参考并拟采用互补 predicate**：node/group 阶段、owner 与 generating group 反向条件、missing-page 保 coarse、request 去重/usage | WebGPU multi-pass；拒绝 persistent poll、u64 atomic 地址时间复用与固定 subgroup 假设。本地 physical/effective 分离、祖先 pins/叶端退休、实例候选事务与独立 root 恢复不是 donor 已证明能力；最终 cut 必须先于 raster，均需新生产 oracle。 |
+| 同 NVIDIA pin；`scene_cluster_compression.cpp::{compressGroupTriangles,decompressGroupTriangles,compressGroup,decompressGroup}`；meshoptimizer 同 pin 的 meshlet codec | **参考** CPU 解码和上传分离、scratch 复用；本轮沿用 OEGPACK5/G4/Query4 现有 block decoder，默认新输出 Raw/Zstd9 | 不新增 meshlet codec 产品格式，不把现有 stride4 vertex codec 称 meshlet codec；不移植额外位置/UV量化。现有属性 oct16/half/unorm8 的精度仍独立验证；布局/压缩可 repack，简化/profile 改变需 recook。 |
 | [nanite-webgpu](https://github.com/Scthe/nanite-webgpu/tree/b9cd33f65bb3cdba0464717e0fa621d330d2116f)，`b9cd33f65bb3cdba0464717e0fa621d330d2116f`，MIT；`cullMeshletsPass.wgsl.ts`、`drawnMeshletsBuffer.ts`、`rasterizeSwPass.wgsl.ts` | **仅对照研究** WebGPU cull/indirect/布局，不作完整替代 | 拒绝全 leaf meshlet×instance 预分配、16-bit depth/压缩normal软件光栅与 billboard 替代生产几何；重复实例三角形数量不代表本包独特几何驻留能力。 |
 
-Local original：磁盘 Range/Worker 有界流水线、增量世界与材质事务、完整候选溢出处理、consumer epoch 合并、WebGPU映射/abort/fence/device 生命周期。上述本地方案尚无新 oracle/真实生产 GPU 消费证据；实施后才逐项更新 Adopt/Adapt 与未覆盖列表。旧来源及原失败记录保持原状态。
+Local original：磁盘 Range/Worker 有界流水线、增量世界与材质事务、有效驻留依赖闭包、R/M/F 完整候选溢出处理、consumer epoch 合并、WebGPU映射/abort/fence/device 生命周期。保留既有 Zstd `f8745da6ff1ad1e7bab384bd1f9d742439278e99`（BSD-3-Clause）和 OffsetAllocator `3610a7377088b1e8c8f1525f458c96038a4e6fc0`（MIT）依赖/移植，原 notice 和既有采用边界不变。集中验证先用仓库小资产，不自动跑完整 Zorah；旧来源及原失败记录保持原状态。
+
+2026-11-07实际映射：meshoptimizer原版头以SHA锁定在`asset-core/vendor/meshoptimizer/clusterlod.h`；`GeometryCooker.cpp::CookGeometryAssetV4/ClodOutput::Append/BuildHierarchy`调用`clodBuild/clodBuildHierarchy/clodLocalIndices`，共享`WebGeometryCookerAbi.cpp` Native/portable-single/isolated-pthreads生产内核。C++ ABI oracle已证明leaf数值、seam/terminal、two-phase、windowed字节一致；真实GPU普通Mesh已消费该producer。这里只确认具体内核直接复用与本地profile，不提升为完整meshoptimizer demo或NVIDIA renderer移植。
+
+NVIDIA仍是Reference：本地`GeometryGroupReadiness/VirtualGeometryResidency`承担physical/effective祖先闭包与退休；`virtual_geometry_work.ts`承担candidate→失败实例→独立root恢复→final cut；`GeometryDemandSnapshot/GeometryPageScheduler`承担WebGPU多pass feedback与HTTP/Worker/ready/upload信用。`gpu-geometry-twelfth.json`通过主/阴影及两实例overflow完整root覆盖，`gpu-source-second.json`通过100k共享成员与多Scene/dirty transform/卸载重载，`gpu-cornell-third.json`通过新离线包自动加载与native HDR。并非NVIDIA分支忠实移植资格，不继承其Vulkan性能。
+
+Local glue追加：独立asset材质域编号规范化保证分窗不影响产品ID；64独立domain/32MiB有界物理产品与每Model最多8域分离；LOD producer/assembler分开核工具身份；顺序publication spool为逐Blob SHA验证输入而非CAS回执。`gpu-cornell-query-first.json`已通过真实exact Query/GI，`gpu-lifecycle-sixth.json`通过abort/retry/late withdrawal/device loss/GLB Worker；device恢复使用CPU身份与当前成员重新准备，不重放GPU句柄。以上均不新增第三方算法或降低验证。必要固定税、未取得的HDR图像参考与大场景成本资格见唯一执行计划，不以小资产通过宣称十亿级性能。
+
+2026-11-07消费者补全：冷图准备保持未变图身份；TextureResidency按publication incarnation释放精确tuple，native Query保留slot/generation对应分配。`gpu-native-production-tenth.json`与`gpu-native-multi-fifth.json`通过真实Mesh/Product的native材质/alpha/normal/near/HZB恢复、growth abort/commit、Temporal和device生命周期；这是本地集成正确性证据，不升级成NVIDIA完整算法移植。`gpu-dungeon-1080-third.json`仅为32帧小资产CPU编码/GPU scope成本，不是大场景性能或完整源图像质量资格。
+
+2026-11-07实测后闭包追加：`virtual_geometry_work.ts::compact_virtual_geometry_transaction`的失败路径prefix忠实复用本仓库`meshlet_work_compaction.ts::PORTABLE_COMPACT`的64线程inclusive scan/barrier方式，正常帧改为indexed copy；没有依赖固定wave。零粗层/非零细层与两实例overflow由`.local/geometry-reconstruction-final-20261107-03/gpu-cut-final.json`真实hardware GPU验证。segment/commit/extent、`WorldModelDirectory.patch`、Scene/source稀疏undo与asset root引用/隐藏activation/退休等待均为Local工程集成，不声称来自NVIDIA。原meshoptimizer MIT pin、Zstd BSD-3-Clause pin和OffsetAllocator MIT pin保持上表版本，不新增第三方算法。
+
+图像链继续直接调用既有固定libavif `1aadfad932c98c069a1204261b1856f81f3bc199`（BSD-2-Clause）`apps/avifenc.c`及AOM `3b624af45b86646a20b11a9ff803aeae588cdee6`（BSD-2-Clause与PATENTS）native encoder，保留PNG导入/RGB→YUV、配置/AddImage/Finish，未采用新raw RGBA glue。新持久image worker、无操作mips blob引用仅改变本地调度/存储；源ICC/orientation、normal/exact-alpha语义不变。实际完整cook、最终恢复与数据口径见唯一执行计划。`gpu-query-final.json`证明exact Query/GI；`gpu-lifecycle-closed.json`证明最终source的abort/retry/late withdrawal/多Scene/device恢复/GLB；之前原失败保留，不追认为通过，也不将小资产成本提升为十亿规模资格。
+
+
+### 2026-11-07 Geometry GPU execution cost closure
+
+Reference remains NVIDIA `vk_lod_clusters` revision
+`20352f04a5bce46938ca63871c1389b0fac921fa` (Apache-2.0):
+`shaders/traversal_run_groups.comp.glsl::main` and
+`shaders/traversal.glsl::queryClusterWasVisible` supply the
+cluster visibility + complementary generating-group LOD organization;
+`shaders/render_raster_clusters.mesh.glsl::main` supplies the unique-vertex preparation
+execution principle. EEngine implements conservative affine AABB plane tests and
+portable workgroup prefix in `virtual_geometry_work.ts`, with a 40B frame work descriptor
+(bank/address/format/counts) consumed by main/recovery/MASK/Surface/transparent/VSM through
+`geometry_source_decode.ts`. Metadata validation stays at immutable page publication;
+exact Query keeps its independent source directory and checked page decode.
+
+Local engineering, not a faithful Vulkan mesh-shader port: bounded u32 atomicAdd ticket
++ atomicMax contiguous-prefix publication, successful-task-only vertex dispatch, scene
+membership cache eligibility versus asset pins, and existing device-page LRU/fences.
+No fixed subgroup, u64 atomic, device address, private frame submit, reduced depth/normal
+precision or screen-size geometry rejection. meshoptimizer MIT pin and G4/Query4/OEGPACK5
+products remain unchanged. Fresh correctness/performance results belong to the existing
+[historical execution record](../implementation/eengine-geometry-cook-runtime-reconstruction-execution-2026-11.md).
+
+<a id="virtual-geometry-reconstruction-20261107"></a>
+## 2026-11-08 虚拟几何四项重构：实际来源映射与证据边界
+
+目标与实施分别见[新设计](../design/eengine-virtual-geometry-reconstruction-2026-11.md)和[新执行计划](../implementation/eengine-virtual-geometry-reconstruction-execution-2026-11.md#7-2026-11-08-实施与集中验证记录)。新的 producer/产品/生产 consumers 已切换，小模型取得独立 CPU/GPU 与实际 Renderer 证据；358M离线及独立发布验证已完成，运行成本与画面对照尚未完成。上面的40B work/partial arena/root-overflow记录保留其历史时点，不代表仍存活的生产 owner；本节不声明完整NVIDIA移植或大场景性能、画质达标。
+
+| 固定来源与 license | 具体阶段 → 新本地 owner/产品 | 方式与边界 |
+| --- | --- | --- |
+| meshoptimizer `9e1f07b159d3cb777f1c67ed31fc11fd117986f4`，MIT | `demo/clusterlod.h::{clodBuild,clodBuildHierarchy,clodLocalIndices,clusterize,partition,lockBoundary,simplify,boundsMerge,boundaryArea,dilateBorders}` → shared Native/WASM cooker → G5/Q5 | 继续直接复用固定内核。保 WithAttributes/ErrorClamped、必要边界锁、完整 terminal/empty/stuck、显式 foliage；本地 callback 分开 donor metric、实际 Render bbox、Query closure。属性来源/Protect/Lock 与128v/128t/group16/partition_sort 是明确本地 profile，不称上游全默认 |
+| 同 meshoptimizer pin，MIT；同 NVIDIA pin 下 `scene_cluster_compression.cpp::{compressGroupTriangles,decompressGroupTriangles,decompressGroup}` | `src/meshletcodec.cpp::meshopt_encodeMeshlet/meshopt_decodeMeshlet` → OEGPACK6 transport → Worker解码/认证 → resident payload | 直接复用 codec，staging组织为参考；不把旧codec2当meshlet codec，不引入新有损position/UV量化。保Zstd固定依赖/notice；Native/Web共用页decoder |
+| 同 meshoptimizer pin，MIT | `src/indexgenerator.cpp::meshopt_generateProvokingIndexBuffer` → 无 primitive-index 能力档 page-ready draw topology/reorder → 同一 indexed packet | 直接调用Native/WASM内核，保valence/rotation、唯一首角、非首角remap、V+T上界。GPU只按存活mask compact alias；`packet-gpu-02.log`与`dungeon-portable-gpu-02.log`覆盖实际flat-first消费。meshlet codec另有inverse cyclic rotation sideband，认证前恢复原角点，不伪称codec字节原样往返 |
+| NVIDIA vk_lod_clusters `20352f04a5bce46938ca63871c1389b0fac921fa`，Apache-2.0（衍生 meshopt MIT） | `src/scene_cluster_lod.cpp::{storeGroup,buildGeometryLod}`、`scene_gltf.cpp` 属性 bits → 三范围和 authored/generated 输入合同 | Reference/语义适配；不采用其副本人工 terminal group 代替完整 roots，不抄 RT/CLAS profile |
+| 同 NVIDIA pin | `traversal_run.comp.glsl::{processSubTask,processAllSubTasks}`、`traversal_run_groups.comp.glsl::main`、`traversal_reject_clusters.comp.glsl::main`、`traversal.glsl::{queryWasVisible,queryClusterWasVisible,rasterBinning,testForTraversal}` → `ViewGeometryExecution`与`view_geometry_selection.ts`的层次选择/ref/reject/recovery | Reference与本地WebGPU集成，保两遍预测/恢复、互补SSE、缺页粗层和冻结snapshot；有限工作域分批，不移植u64 atomic/设备地址/persistent poll/固定wave。独立source硬件光栅`coverage-gpu-06.log`含非零恢复；不称Vulkan调度内核的忠实逐指令移植 |
+| 同 NVIDIA pin | `render_raster_clusters.mesh.glsl`、`renderer_raster_clusters_lod.cpp` → bounded compute/indexed packet | 参考 unique vertex/实际 count；packet、ABI5两u32key、容量证书与分批为 Local 原创集成，不继承 mesh shader 片上成本；SW shading/atomic64 路径未采用 |
+| 同 NVIDIA pin | `docs/streaming.md`、`scene_streaming.cpp`、`stream_update_scene.comp.glsl`、`stream_agefilter_groups.comp.glsl` → device residency request/usage/map/fence | Reference；本地补 HTTP/HDD/Worker/lease/背压、group bundle 原子就绪，粗层纳入总账。Loader 仍无长期 GPU ownership |
+
+文章 [Billions of triangles redux](https://zeux.io/2026/09/30/billions-of-triangles-redux/)沿用全文研究结论，区分源压缩、clustered LOD、属性误差/驻留、foliage覆盖、transport和解码消费；作者机器时间不是本机目标证据。nanite-webgpu `b9cd33f65bb3cdba0464717e0fa621d330d2116f`（MIT）仍仅作 WebGPU 对照，不采用其容量/精度/impostor 语义。
+
+Local新机制：`ResidentClusterHeap`的80B descriptor、8B View ref、ABI5 `rg32uint` key、`GeometryTraversalBounds`增量容量证书、`ViewGeometryExecution`完整分批与两遍恢复、单owner packet、Native保留内存/输出信用和全部consumer事务。小模型对应真实证据见执行第7.3节；当前缓存提交长等待、358M成本与质量、通用BLEND缺口及未完成的退休oracle迁移仍明确保留，不能据已有通过提升未覆盖资格。
+
+### 2026-11-08 发布 I/O 重构：Reference 与 Local 的边界
+
+本轮重新阅读全文 [Billions of triangles redux](https://zeux.io/2026/09/30/billions-of-triangles-redux/)，并核读 NVIDIA `vk_lod_clusters` 固定 `20352f04a5bce46938ca63871c1389b0fac921fa`（Apache-2.0）：
+
+- [`src/scene_cache.cpp::Scene::saveCache`](https://github.com/nvpro-samples/vk_lod_clusters/blob/20352f04a5bce46938ca63871c1389b0fac921fa/src/scene_cache.cpp#L300) 先计算geometry extents、创建一个映射文件，再`parallel_batches`调用`storeCached`写各几何区域；参考大块布局与预先确定extent，未移植内存映射或文件格式。
+- 同文件[`Scene::saveProcessingOnly`](https://github.com/nvpro-samples/vk_lod_clusters/blob/20352f04a5bce46938ca63871c1389b0fac921fa/src/scene_cache.cpp#L466) 有明确single-threaded writing注释、互斥append和每几何`fflush`。不能把上游概括为所有写入都并行，也不能把`fflush`说成文件持久化sync。
+- `src/scene_cluster_lod.cpp::storeGroup`直接组织运行时group，geometry维度并行，`buildGeometryLod`结束trim thread arena。沿用既有cooker来源映射；此次不改LOD/codec，不把源压缩或并行简化的收益计入发布搬运。
+
+`offline-package-io.mjs::{prepare,write,close}` → `asset-package-planner` → compile/repack/compose统一production发布，是 **Local工程集成**：物理范围合并、16句柄LRU、4MiB scratch、两片staging、单writer、双有界durability cohort、失败排空；不是NVIDIA内核或原子发布算法的忠实移植。Node24内置fs/promises和crypto直接复用，无新依赖。完整blob/shard哈希、locator校验、独立verifier、唯一root提交保留，metadata/root文件sync补齐；Windows目录掉电持久性不作保证。已有产品发布验证不构成上游完整adoption、cook提速或runtime性能资格；结果归现有执行记录第7.5节。
+
+
+### 2026-11-08 虚拟几何性能纠正的来源边界
+
+沿用同一[设计](../design/eengine-virtual-geometry-reconstruction-2026-11.md)与[执行记录](../implementation/eengine-virtual-geometry-reconstruction-execution-2026-11.md)。本轮重新读取[核心文章](https://zeux.io/2026/09/30/billions-of-triangles-redux/)全文、附录与脚注；原始glTF压缩、LOD/属性误差、foliage、meshlet transport和作者CPU时间分开解释。来源不证明本机性能。
+
+| 来源与固定身份 | 本地映射 | 采用边界 |
+| --- | --- | --- |
+| meshoptimizer `9e1f07b159d3cb777f1c67ed31fc11fd117986f4`，MIT，`demo/clusterlod.h::{clodBuild,clodBuildHierarchy,clodLocalIndices,partition,lockBoundary,simplify,boundsMerge}` | `GeometryCooker.cpp`；Native与ABI11 portable/pthreads WASM；G5/Q5 → residency/Query | 继续直接依赖同一已验hash的vendor内核。普通开放轮廓交给donor边界collapse；本地SourceLocks保空间切边、真实contact、非流形、方向冲突与tangent handedness。保0.5 normal软权重、authored Protect、ErrorClamped/merge1/add0、PreserveFolds及关闭sloppy。不是降低属性权重的新算法。内部metric支持只修序列化后child包含的向外舍入，互补group metric相同。 |
+| 同meshoptimizer，`boundaryArea/dilateBorders`；`src/indexgenerator.cpp::meshopt_generateProvokingIndexBuffer`；`src/meshletcodec.cpp` | clod callback快照、page-ready provoking topology、Worker meshlet codec | 继续直接复用完整阶段；dilation只对双面proxy，exact叶不移动。provoking的首T alias/rotation/reorder保留，runtime indexed pulling从resident alias恢复localVertex。codec和属性精度未改。 |
+| NVIDIA `vk_lod_clusters` `20352f04a5bce46938ca63871c1389b0fac921fa`，Apache-2.0，`traversal_run.comp.glsl::{processSubTask,processAllSubTasks,main_multipass}`，`traversal_run_groups.comp.glsl::main`，`traversal_reject_clusters.comp.glsl::{queryIsVisible,main}` | `view_geometry_selection.ts`、`GeometryTraversalPlan`、`ViewGeometryExecution` | Reference/本地WebGPU执行适配。保互补metric、缺页保粗、previous拒绝frontier/mask、逐cluster current-HZB、冻结snapshot。节点64任务prefix reserve、8group/64lane cluster tile、有界ping-pong rounds是本地表达；不移植u64地址原子、persistent轮询或固定subgroup。额外reject容量不足时先保首遍，不沿用超capacity静默丢工作。未采用最小投影面积剔除，不宣称NVIDIA完整profile逐指令移植。 |
+| 同NVIDIA，`render_raster_clusters.mesh.glsl::main` | resident indexed VS 与 indexed packet | 仅参考。mesh shader片上输出无法等价变成全局clip/owner后称免费。本地撤回全量顶点输出，保12B/T index及能力档4B/T primitive映射；硬件vertex cache/VS吞吐仍需本项目GPU实测。 |
+| 同NVIDIA，`src/meshopt_clusterlod.h`人工terminal分支、`scene_cluster_lod.cpp::{storeGroup,buildGeometryLod}` | 多terminal根覆盖验证与producer身份 | Reference，不复制人工末级单cluster；其从最后stuck组取一个cluster以满足sample单cluster根约束，不能当EEngine完整bootstrap覆盖证明。本地所有真实terminal保留。 |
+| 同NVIDIA，`scene_streaming.cpp::{cmdBeginFrame,handleCompletedRequest,cmdPreTraversal,cmdEndFrame}`、`docs/streaming.md`；`scene_cache.cpp::{saveCache,saveProcessingOnly}` | 既有publication/fence owner；`OfflinePackageIO`、NativeCookerPool、CAS/assembly | Reference。保先payload后地址/ready、最后reader完成后退休。本地还需HDD/HTTP→Worker→GPU、完整粗层总账与原子发布；不能照搬RAM→VRAM地址表。既有大块prepare/write/durability流水线继续使用，本轮修idle heap复用，增加真实Native user/kernel CPU收据；不复制Vulkan封装或mmap格式。 |
+
+上述来源固定副本与license已核读。采用/验证状态只随本轮执行记录的实际CPU、GPU、发布和同场景结果更新；已有源覆盖失败、尚未运行项和60FPS目标不由此条提升为通过。
+
+本轮后续基于实测固定税的 Local 修正：`GeometryTraversalBounds` 用 effective groups 与第一缺页 refine frontier 的空间祖先/兄弟证明同时队列峰值；初始32768任务/131072 refs档实测后，最终按immutable需求选择最多131072任务/1048576 refs，最坏新增11.5MiB控制容量，有界拆批与几何scratch预算保持。metric error/sphere逐边单调已证明时可用完整asset的互补DAG上界，否则保完整effective cluster和；这是容量证明选择，不是第二renderer路径。冻结bitset与activate/rollback同属当前readiness owner，不从CPU相机选择或本帧readback生成。`ViewGeometryExecution` 保留count/prefix/emit/finalize独立阶段，实测较慢的同pass合并候选已撤回；空包由完整零draw record与GPU非空gate表示，窗口拷贝按真实count作有界步进。这些是本地容量/编码适配，不冒称donor kernel移植；其新增bitset/检查与残余预编码空draw成本归现有设计和执行记录。
+
+转向CPU采样发现的 `GpuNativeMaterialScene` candidate内Surface descriptor去重、`GpuNativeMaterialPublication` unique descriptor preflight/acquire、Canonical已有mutation generation与Texture独立witness复用、不可变graph output identity复用，均为Local工程修正。没有移植新的材质算法、改变native evaluator/属性数学或添加GPU closure history；来源adoption不因此提升。参数、binding、generation、abort/retry与query fence仍归既有publication owner，实测收益与保留的失败归当前执行记录。
+
+2026-11-08 后续纠正继续直接使用同 revision/MIT 的 `demo/clusterlod.h::clodBuild/simplify/dilateBorders`，vendor 字节未修改。`simplify_error_merge_additive=1` 是现有 upstream profile 配置；`GeometryCooker.cpp` 对 output callback 在 dilation 前报告的 transition 补计实际源索引位移并恢复 DAG error 单调，是 Local 产品适配，不冒称 donor 已提供精确 silhouette/Hausdorff 保证。`hierarchy_lod.ts` 对实际投影 Jacobian 的像素界、`GeometryTraversalFrustum` 的完整 Render-envelope 零输出容量证书、Worker directory LRU/byte admission、跨 publication index allocation lease 都是 Local，保留现有唯一 producer/consumer 和最后 reader fence。来源算法步骤与边界未删除；新增 CPU/GPU 证据与未覆盖范围归当前执行记录，不以 source adoption 宣称性能或画质达标。
+
+### 2026-11-08 后续容量证明的本地范围
+
+`GeometryTraversalFrustum.ts` 的当前投影误差上界只给 CPU 预编码的容量证书减去已证明不可能输出的节点；全部正常 GPU root/LOD/demand/HZB 仍执行。该上界要覆盖 `hierarchy_lod.ts` 的实际保守表达式，不能只覆盖真实导数而忽略 shader 本身的保守余量。移动时有界广度优先、公平分摊；稳定视图后在普通帧继续细化容量证明，每帧最多16384节点、每实例4096，变化/abort后全部失效。此处属于 Local 编码优化，不称 NVIDIA traversal 移植，也不是 CPU visible/cut owner。独立有限 source 位移和真实 GPU shader 阈值对照验证其不低估；预编码空 indirect/render pass 的剩余固定税仍须实际测量。
+
+2026-11-08 移动/残差续修：meshoptimizer pin、MIT、`clodBuild/simplify/dilateBorders` 字节不变；本地补计从“source净位移+单调max”改为实际 fine/coarse snapshot 的逐次位移及 DAG 累计。新增 `GeometryCoverageError.h::DistanceSquared` **Adapt** [three.js Triangle.js::closestPointToPoint](https://github.com/mrdoob/three.js/blob/0af9729d0c143a86a1d725d6e2c3ad83301f3f34/src/math/Triangle.js)（r180 commit `0af9729d0c143a86a1d725d6e2c3ad83301f3f34`，MIT，许可保留在 header）。保留七个 Voronoi region 分支；用 double 标量表达，退化/极细目标以边距离保守处理。median BVH、同一凸三角形的连续上界/有限细分、沿 clod DAG 的 directed coverage 累计是 **Local** 数学与产品集成，不声称 three.js 或 meshoptimizer 原生提供这个算法。只消费既有双面 snapshots；不改源叶、属性、拓扑编码、Exact Query、Render bounds 或必要简化步骤。Native/WASM 共用唯一 kernel，recipe v7；主/恢复/独立 light-view 的两端都消费同一序列化 metric。该界不是 symmetric Hausdorff 或完整材质画质资格。CPU proof scratch/view projection 复用、material upload slot-run 合并也是 Local 工程优化；GPU cut、readiness、ABI5 和 fence owner 不变。
+
+同包实测否决 `clodConfig::simplify_regularize=true` 双面候选：实际盆栽placement的远缺失7→1，但total missing397→484、三角形117489→152619，不能提供离散coverage保证且成本明显，生产恢复原donor配置/v7，不提升为Adopt。剩余actual-triangle readback表明小于2px连续几何距离仍可能没有邻域像素中心命中；不再把光栅采样残差称HZB误拒或错误distance metric，亦未通过扩大容差/隐藏像素宣称画质通过。CPU移动容量证明零节点、稳定后细化、完整forest直接入队与bounded纯材质编码memo为Local成本纠正，证据/限制归执行记录。

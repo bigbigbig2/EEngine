@@ -29,8 +29,8 @@ export async function runVirtualGeometryHandoffGpuOracle(device) {
   heap.set([1, 1, 0, 1, 0, 1, 0, 1, 3, 4, 0, 2, 0, 1], 16);
   heap.set([0, 1, 0, 0], 32);
   heap.set([0, 1, 0, 1, 5, 2], 36 + 18);
-  heap.set([0, 0, 8192, 0], 84 + 5 * 4);
-  heap.set([1, 0, 8192, 0], 84 + 6 * 4);
+  heap.set([0, 0, 8192, 0x100], 84 + 5 * 4);
+  heap.set([1, 0, 8192, 0x100], 84 + 6 * 4);
   // ABI v2 separates geometry and resident positions in the packed slot word.
   // Inputs use the production codec; draw counts and compacted IDs below remain
   // independently specified, including rejection of the original stale ABI.
@@ -129,6 +129,9 @@ export async function runVirtualGeometryHandoffGpuOracle(device) {
     for (const count of [1, 63, 64, 65, 128]) {
       for (const mode of [
         "leaf",
+        "offscreen",
+        "split-frustum",
+        "frustum-edge",
         "missing",
         "near",
         "far",
@@ -145,13 +148,20 @@ export async function runVirtualGeometryHandoffGpuOracle(device) {
         for (let m = 0; m < count; m++) {
           const at = 16 + m * (L.meshletHeaderBytes / 4);
           words[at] = 3 | (1 << (L.meshlet.triangleCount * 8));
-          words[at + 3] = mode === "leaf" || (mode === "mixed" && m % 2 === 0) ? 0xffffffff : 3;
+          const frustumCase = ["offscreen", "split-frustum", "frustum-edge"].includes(mode);
+          words[at + 3] = mode === "leaf" || frustumCase || (mode === "mixed" && m % 2 === 0) ? 0xffffffff : 3;
+          const outside = mode === "offscreen" || (mode === "split-frustum" && m % 2 === 1);
+          floats.set([outside ? -2 : -1, -1, -1], at + 5);
+          floats.set([outside ? -1 : 1, 1, 1], at + 8);
         }
         if (mode === "invalid")
           words[16 + (count - 1) * (L.meshletHeaderBytes / 4)] = 3 | (129 << (L.meshlet.triangleCount * 8));
         heap[116] = mode === "missing" ? 0xffffffff : 4;
+        viewBytes.fill(0, 4, 28);
+        if (["offscreen", "split-frustum", "frustum-edge"].includes(mode)) viewBytes[4] = 1;
         viewBytes[2] = mode === "far" ? 100 : 10;
-        viewBytes[28] = mode === "equal" ? 1 : 2;
+        // Identity scaling includes the production f32 conservative scale margin.
+        viewBytes[28] = mode === "equal" ? 1 + 2 ** -20 : 2;
         viewBytes[32] = 100;
         viewBytes[33] = mode === "equal" ? 1 : 0;
         device.queue.writeBuffer(metadata, 0, heap);
@@ -178,7 +188,10 @@ export async function runVirtualGeometryHandoffGpuOracle(device) {
           capacity,
           counterBuffer,
           countersEnabled: false,
-          scene: { instances }
+          scene: { instances },
+          activeSlots: buffer(4),
+          instanceCount: 0,
+          rootCapacity: 0
         });
         // Rebind also exercises the production sampled/unsampled counter seam.
         owner.rebind(prepared, { counterBuffer, countersEnabled: true });
@@ -194,28 +207,33 @@ export async function runVirtualGeometryHandoffGpuOracle(device) {
         drawRead.unmap();
         const overflow = mode === "overflow" && count > capacity;
         const expected =
-          mode === "near" ||
+          mode === "near" || mode === "offscreen" ||
           mode === "invalid" ||
           mode === "old-abi" ||
           mode === "hierarchy-overflow" ||
           overflow
             ? 0
-            : mode === "mixed"
+            : mode === "mixed" || mode === "split-frustum"
               ? Math.ceil(count / 2)
               : count;
         assert.equal(draw[1], expected, `${count}/${mode}: draw count`);
-        assert.equal(queue[4], overflow ? count : 0, `${count}/${mode}: overflow`);
+        assert.equal(queue[4], 0, `${count}/${mode}: final cut never exposes partial candidate overflow`);
+        assert.equal(queue[7], overflow || mode === "hierarchy-overflow" ? 1 : 0, `${count}/${mode}: recovery status`);
         assert.equal(
           queue[6],
-          mode === "invalid" || mode === "old-abi" || mode === "hierarchy-overflow" ? 1 : 0,
+          mode === "invalid" || mode === "old-abi" ? 1 : 0,
           `${count}/${mode}: invalid`
         );
         assert.equal(queue[1], expected, `${count}/${mode}: all consumers see the same complete count`);
         if (expected) {
-          const ids = Array.from({ length: expected }, (_, i) => queue[8 + i * 6 + 2] & 127);
+          for (let i = 0; i < expected; i++) {
+            assert.equal(queue[8 + i * 10 + 9], 3 | (1 << 8), "descriptor carries actual vertex/triangle counts");
+            assert.equal(queue[8 + i * 10 + 8], 120, "descriptor preserves the published format");
+          }
+          const ids = Array.from({ length: expected }, (_, i) => queue[8 + i * 10 + 2] & 127);
           assert.deepEqual(
             ids,
-            Array.from({ length: expected }, (_, i) => (mode === "mixed" ? i * 2 : i)),
+            Array.from({ length: expected }, (_, i) => (mode === "mixed" || mode === "split-frustum" ? i * 2 : i)),
             `${count}/${mode}: exact compacted IDs`
           );
         }

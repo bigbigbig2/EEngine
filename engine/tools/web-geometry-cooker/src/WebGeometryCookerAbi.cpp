@@ -21,7 +21,7 @@ namespace {
 
 using namespace eengine::asset;
 
-constexpr std::uint32_t kAbiVersion = 8u;
+constexpr std::uint32_t kAbiVersion = 11u;
 /** Upper bound on per-cook worker threads; the pthread pool is sized the same. */
 [[maybe_unused]] constexpr std::uint32_t kMaxCookThreads = 8u;
 constexpr std::uint32_t kCanonicalHeaderBytes = 128u;
@@ -169,18 +169,14 @@ GeometryCookRecipeV4 DecodeRecipe(
     recipe.meshletMinTriangles = ReadU32(bytes, 20u);
     recipe.meshletMaxTriangles = ReadU32(bytes, 24u);
     recipe.groupTargetMeshlets = ReadU32(bytes, 28u);
-    recipe.coneWeight = ReadF32(bytes, 32u);
     recipe.clusterSplitFactor = ReadF32(bytes, 36u);
     recipe.simplifyTargetRatio = ReadF32(bytes, 40u);
     recipe.simplifyFailureRatio = ReadF32(bytes, 44u);
-    recipe.simplifyUpdateFailureRatio = ReadF32(bytes, 48u);
     const std::uint32_t flags = ReadU32(bytes, 52u);
-    if ((flags & ~3u) != 0u) throw std::runtime_error("Web geometry recipe flags are invalid");
+    if (ReadU32(bytes, 32u) || ReadU32(bytes, 48u) || ReadU32(bytes, 56u) || ReadU32(bytes, 60u) || ReadU32(bytes, 64u))
+        throw std::runtime_error("retired Web geometry recipe words must be zero");
+    if ((flags & ~1u) != 0u) throw std::runtime_error("Web geometry recipe flags are invalid");
     recipe.simplifyPermissive = (flags & 1u) != 0u;
-    recipe.simplifyWithUpdate = (flags & 2u) != 0u;
-    recipe.attributeErrorScale = ReadF32(bytes, 56u);
-    recipe.minimumLodReduction = ReadF32(bytes, 60u);
-    recipe.lodErrorMergeFactor = ReadF32(bytes, 64u);
     recipe.hierarchyFanout = ReadU32(bytes, 68u);
     recipe.pageShift = ReadU32(bytes, 72u);
     if (ReadU32(bytes, 76u) != 0u) throw std::runtime_error("recipe reserved word must be zero");
@@ -214,8 +210,7 @@ CanonicalGeometryAsset DecodeCanonicalInput(
         declaredBytes != byteLength || domainCount == 0u || vertexCount < 3u ||
         indexCount == 0u || indexCount % 3u != 0u ||
         ReadU32(bytes, 44u) != kCanonicalVertexBytes ||
-        ReadU32(bytes, 48u) != kCanonicalDomainBytes ||
-        ReadU32(bytes, 52u) != 0u) {
+        ReadU32(bytes, 48u) != kCanonicalDomainBytes) {
         throw std::runtime_error("canonical geometry header fields are invalid");
     }
     RequireZero(bytes, 56u, kCanonicalHeaderBytes, "canonical header");
@@ -227,14 +222,16 @@ CanonicalGeometryAsset DecodeCanonicalInput(
     const std::size_t expectedDomainOffset = kCanonicalHeaderBytes;
     const std::size_t expectedVertexOffset = AlignUp(expectedDomainOffset + domainsBytes, 16u);
     const std::size_t expectedIndexOffset = AlignUp(expectedVertexOffset + verticesBytes, 16u);
-    const std::size_t expectedTotalBytes = AlignUp(expectedIndexOffset + indicesBytes, 16u);
+    const std::size_t contactOffset = AlignUp(expectedIndexOffset + indicesBytes, 16u);
+    const std::size_t expectedTotalBytes = AlignUp(contactOffset + vertexCount, 16u);
     if (domainOffset != expectedDomainOffset || vertexOffset != expectedVertexOffset ||
-        indexOffset != expectedIndexOffset || byteLength != expectedTotalBytes) {
+        indexOffset != expectedIndexOffset || ReadU32(bytes, 52u) != contactOffset || byteLength != expectedTotalBytes) {
         throw std::runtime_error("canonical geometry sections are not in canonical order");
     }
     RequireZero(bytes, expectedDomainOffset + domainsBytes, expectedVertexOffset, "domain");
     RequireZero(bytes, expectedVertexOffset + verticesBytes, expectedIndexOffset, "vertex");
-    RequireZero(bytes, expectedIndexOffset + indicesBytes, expectedTotalBytes, "index");
+    RequireZero(bytes, expectedIndexOffset + indicesBytes, contactOffset, "index");
+    RequireZero(bytes, contactOffset + vertexCount, expectedTotalBytes, "contact");
 
     CanonicalGeometryAsset asset;
     asset.sourceName = "web-canonical-v1";
@@ -258,7 +255,7 @@ CanonicalGeometryAsset DecodeCanonicalInput(
         const std::uint32_t domainVertexCount = ReadU32(bytes, at + 16u);
         const std::uint32_t indexBegin = ReadU32(bytes, at + 20u);
         const std::uint32_t domainIndexCount = ReadU32(bytes, at + 24u);
-        if ((flags & ~kDomainGenerateNormals) != 0u ||
+        if ((flags & ~(kDomainGenerateNormals | 2u)) != 0u ||
             vertexBegin != expectedVertexBegin || indexBegin != expectedIndexBegin ||
             domainVertexCount < 3u || domainIndexCount == 0u || domainIndexCount % 3u != 0u ||
             std::uint64_t(vertexBegin) + domainVertexCount > vertexCount ||
@@ -266,6 +263,13 @@ CanonicalGeometryAsset DecodeCanonicalInput(
             throw std::runtime_error("canonical geometry domain range is invalid");
         }
         const bool generateNormals = (flags & kDomainGenerateNormals) != 0u;
+        domain.preserveOpenBoundary = (flags & 2u) != 0u;
+        domain.boundaryLocks.resize(domainVertexCount);
+        for (std::size_t i = 0u; i < domainVertexCount; ++i) {
+            const auto lock = bytes[contactOffset + vertexBegin + i];
+            if (lock > 1u) throw std::runtime_error("Invalid canonical contact lock");
+            domain.boundaryLocks[i] = lock;
+        }
         if (generateNormals == ((domain.attributeMask & kAttributeNormal) != 0u) ||
             (domain.attributeMask & kAttributePosition) == 0u) {
             throw std::runtime_error("canonical geometry normal declaration is invalid");
@@ -322,6 +326,10 @@ void AppendCanonicalWindow(
     for (std::size_t domainIndex = 0u; domainIndex < domainCount; ++domainIndex) {
         singles[domainIndex].sourceName = asset.sourceName + "#" +
             std::to_string(builder.cooked.size() + domainIndex);
+        // Each Product asset below has one material domain. Concrete Model
+        // slots are mapped by sceneAssetIndices, never by canonical-window
+        // ordinal; window boundaries must not change payload or Product IDs.
+        asset.domains[domainIndex].materialId = 0u;
         singles[domainIndex].domains.push_back(std::move(asset.domains[domainIndex]));
         FinalizeCanonicalGeometryAssetV4(singles[domainIndex]);
     }
@@ -419,6 +427,7 @@ void SealContentManifest(CookResult& result) {
     AddManifestPart(contentManifest, 6u, result.bootstrapPageIds);
     AddManifestPart(contentManifest, 7u, result.vertexFormats);
     AddManifestPart(contentManifest, 11u, result.plan.queryIndex);
+    AddManifestPart(contentManifest, 13u, result.plan.controlIndex);
     for (const auto& page:result.plan.queryPages) AddManifestPart(contentManifest,12u,page);
     AddU32(contentManifest, 8u);
     AddU64(contentManifest, result.plan.pages.size());
@@ -452,6 +461,7 @@ const std::vector<std::uint8_t>* Section(
         case EENGINE_WEB_COOK_SECTION_BOOTSTRAP_PAGE_IDS: return &result.bootstrapPageIds;
         case EENGINE_WEB_COOK_SECTION_VERTEX_FORMATS: return &result.vertexFormats;
         case EENGINE_WEB_COOK_SECTION_QUERY: return &result.plan.queryIndex;
+        case 13u: return &result.plan.controlIndex;
         default: return nullptr;
     }
 }

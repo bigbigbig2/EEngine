@@ -79,7 +79,7 @@ export const PANEL = {
     {
       title: "Geometry / visibility",
       expanded: false,
-      controls: [control("hzb"), control("cone"), control("sse")]
+      controls: [control("hzb"), control("sse")]
     },
     {
       title: "Sun / sky",

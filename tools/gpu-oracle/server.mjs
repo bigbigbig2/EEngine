@@ -33,7 +33,7 @@ const CONTENT_TYPES = new Map([
   [".png", "image/png"],
   [".jpg", "image/jpeg"],
   [".jpeg", "image/jpeg"],
-  [".webp", "image/webp"],
+  [".webp", "image/webp"]
 ]);
 
 const PAGE_PREFIX = "/__gpu-oracle/";
@@ -63,7 +63,7 @@ export const VENDOR_MODULES = Object.freeze({
   "gl-matrix": { package: "gl-matrix", entry: "esm/index.js" },
   meshoptimizer: { package: "meshoptimizer", entry: "index.js" },
   "meshoptimizer/clusterizer": { package: "meshoptimizer", entry: "meshopt_clusterizer.js" },
-  "meshoptimizer/simplifier": { package: "meshoptimizer", entry: "meshopt_simplifier.js" },
+  "meshoptimizer/simplifier": { package: "meshoptimizer", entry: "meshopt_simplifier.js" }
 });
 
 /** Rejects percent-encoded traversal and NUL bytes before any path arithmetic. */
@@ -132,7 +132,7 @@ export async function startStaticServer({ root, harnessRoot, allowPrefixes, vend
       if (suffix === "" || suffix === "/") {
         response.writeHead(302, {
           location: `${VENDOR_PREFIX}${specifier}/${mapping.entry}`,
-          "cache-control": "no-store",
+          "cache-control": "no-store"
         });
         response.end();
         return;
@@ -151,7 +151,7 @@ export async function startStaticServer({ root, harnessRoot, allowPrefixes, vend
             "content-type":
               CONTENT_TYPES.get(extname(absolute).toLowerCase()) ?? "text/javascript; charset=utf-8",
             "content-length": stats.size,
-            "cache-control": "no-store",
+            "cache-control": "no-store"
           });
           if (request.method === "HEAD") response.end();
           else createReadStream(absolute).pipe(response);
@@ -170,12 +170,7 @@ export async function startStaticServer({ root, harnessRoot, allowPrefixes, vend
     // hashes these binaries. The per-oracle allowlist still controls access.
     const resourcePath = pathname.startsWith("/engine/.test-dist/render/assets/")
       ? pathname.replace("/engine/.test-dist/render/assets/", "/engine/src/render/assets/")
-      : pathname.startsWith("/engine/.test-dist/assets/web-cook/wasm/vendor/")
-        ? pathname.replace(
-            "/engine/.test-dist/assets/web-cook/wasm/vendor/",
-            "/engine/src/assets/web-cook/wasm/vendor/",
-          )
-        : pathname;
+      : pathname;
     const resolved = pathname.startsWith(PAGE_PREFIX)
       ? (() => {
           const absolute = resolve(harnessRoot, pathname.slice(PAGE_PREFIX.length));
@@ -191,7 +186,7 @@ export async function startStaticServer({ root, harnessRoot, allowPrefixes, vend
             relativePath !== "" && !relativePath.startsWith("..") && !isAbsolute(relativePath);
           return {
             absolute,
-            allowed: insideRoot && allowPrefixes.some((prefix) => portable.startsWith(prefix)),
+            allowed: insideRoot && allowPrefixes.some((prefix) => portable.startsWith(prefix))
           };
         })();
     if (!resolved.allowed) {
@@ -215,7 +210,7 @@ export async function startStaticServer({ root, harnessRoot, allowPrefixes, vend
     if (pathname.endsWith(".wgsl") && new URL(request.url, "http://127.0.0.1").searchParams.has("raw")) {
       const source = await readFile(resolved.absolute, "utf8");
       send(200, `export default ${JSON.stringify(source)};`, {
-        "content-type": "text/javascript; charset=utf-8",
+        "content-type": "text/javascript; charset=utf-8"
       });
       return;
     }
@@ -252,13 +247,13 @@ export async function startStaticServer({ root, harnessRoot, allowPrefixes, vend
           }
           const replacement = rewriteSpecifier(bareSpecifier);
           return replacement === null ? whole : `${barePrefix}${replacement}${bareSuffix}`;
-        },
+        }
       );
       if (rewritten !== source) {
         response.writeHead(200, {
           "content-type": contentType,
           "content-length": Buffer.byteLength(rewritten),
-          "cache-control": "no-store",
+          "cache-control": "no-store"
         });
         response.end(request.method === "HEAD" ? undefined : rewritten);
         return;
@@ -268,15 +263,30 @@ export async function startStaticServer({ root, harnessRoot, allowPrefixes, vend
     // never answer a Range request with the complete object and status200.
     if (request.headers.range) {
       const range = /^bytes=(\d+)-(\d+)$/u.exec(request.headers.range);
-      const start = Number(range?.[1]), end = Number(range?.[2]);
-      if (!range || !Number.isSafeInteger(start) || !Number.isSafeInteger(end) || start > end || end >= stats.size) {
+      const start = Number(range?.[1]),
+        end = Number(range?.[2]);
+      if (
+        !range ||
+        !Number.isSafeInteger(start) ||
+        !Number.isSafeInteger(end) ||
+        start > end ||
+        end >= stats.size
+      ) {
         send(416, "invalid byte range", { "content-range": `bytes */${stats.size}` });
         return;
       }
-      response.writeHead(206, { "content-type": contentType, "content-length": end - start + 1,
-        "content-range": `bytes ${start}-${end}/${stats.size}`, "content-encoding": "identity",
-        "accept-ranges": "bytes", "cache-control": "no-store" });
-      if (request.method === "HEAD") { response.end(); return; }
+      response.writeHead(206, {
+        "content-type": contentType,
+        "content-length": end - start + 1,
+        "content-range": `bytes ${start}-${end}/${stats.size}`,
+        "content-encoding": "identity",
+        "accept-ranges": "bytes",
+        "cache-control": "no-store"
+      });
+      if (request.method === "HEAD") {
+        response.end();
+        return;
+      }
       const stream = createReadStream(resolved.absolute, { start, end });
       stream.on("error", () => response.destroy());
       response.once("close", () => stream.destroy());
@@ -286,7 +296,7 @@ export async function startStaticServer({ root, harnessRoot, allowPrefixes, vend
     response.writeHead(200, {
       "content-type": contentType,
       "content-length": stats.size,
-      "cache-control": "no-store",
+      "cache-control": "no-store"
     });
     if (request.method === "HEAD") {
       response.end();
@@ -310,7 +320,7 @@ export async function startStaticServer({ root, harnessRoot, allowPrefixes, vend
       new Promise((resolvePromise) => {
         server.closeAllConnections?.();
         server.close(() => resolvePromise());
-      }),
+      })
   };
 }
 

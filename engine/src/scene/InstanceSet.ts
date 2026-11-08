@@ -1,3 +1,4 @@
+import { ChangeSignal } from "../core/Signal.js";
 import type { ModelAsset } from "../assets/ModelAsset.js";
 import {
   RENDER_SOURCE_DEFAULT_FLAGS,
@@ -20,6 +21,7 @@ interface Change {
  * Bulk mutations validate the entire batch before modifying truth. Input arrays
  * may be reused immediately. Retains one model handle until dispose(). */
 export class InstanceSet implements RenderSource {
+  readonly onChanged = new ChangeSignal();
   readonly #model: ModelAsset;
   readonly #maximum: number;
   readonly #historyCapacity: number;
@@ -238,6 +240,8 @@ export class InstanceSet implements RenderSource {
     this.#historyIds = 0;
     this.#historyHead = 0;
     this.#model.release();
+    this.onChanged.send1(this);
+    this.onChanged.removeAll();
   }
 
   evidence(): Readonly<{ count: number; capacity: number; arrayBytes: number; historyBytes: number }> {
@@ -305,6 +309,7 @@ export class InstanceSet implements RenderSource {
       this.#historyHead = 0;
       this.#historyIds = 0;
       this.#historyFloor = revision;
+      this.onChanged.send1(this);
       return;
     }
     this.#history.push({ revision, ids: ids.slice() });
@@ -319,6 +324,9 @@ export class InstanceSet implements RenderSource {
       this.#history = this.#history.slice(this.#historyHead);
       this.#historyHead = 0;
     }
+    // Observers may synchronously read changesSince(). Publish only after the
+    // journal and its retention floor describe this revision completely.
+    this.onChanged.send1(this);
   }
   private grow(required: number): void {
     if (required <= this.#capacity) {

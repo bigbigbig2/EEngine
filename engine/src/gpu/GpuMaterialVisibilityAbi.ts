@@ -1,4 +1,5 @@
-import { DrawSide, TransparencyMode } from "../material/enums.js";
+import { DrawSide } from "../material/enums.js";
+import { materialCoverageMode } from "../material/CanonicalMaterial.js";
 import type { StandardMaterial } from "../material/StandardMaterial.js";
 import type { Texture } from "../texture/Texture.js";
 import { GPU_TEXTURE_REF_INVALID, GPU_TEXTURE_REF_WGSL } from "./GpuTextureRefAbi.js";
@@ -269,7 +270,7 @@ export function materialVisibilitySource(
   return Object.freeze({
     packed: Object.freeze({
       reserved0: 0,
-      alphaMode: alphaMode(material.transparency_mode),
+      alphaMode: alphaMode(material),
       flags,
       textureRef: checkedU32(textureRef, "texture ref"),
       baseColorFactorAlpha: finiteOr(material.diffuse_color.a, 1),
@@ -452,11 +453,12 @@ function writeUvTransform(
   view.setFloat32(byteOffset + 20, finiteOr(rotationSin, 0), true);
 }
 
-function alphaMode(mode: number): number {
-  if (mode === TransparencyMode.AlphaTested) {
+function alphaMode(material: StandardMaterial): number {
+  const mode = materialCoverageMode(material);
+  if (mode === "masked") {
     return GPU_MATERIAL_VISIBILITY_ALPHA_MODE.Mask;
   }
-  if (mode === TransparencyMode.Transparent) {
+  if (mode === "transparent") {
     return GPU_MATERIAL_VISIBILITY_ALPHA_MODE.Blend;
   }
   return GPU_MATERIAL_VISIBILITY_ALPHA_MODE.Opaque;

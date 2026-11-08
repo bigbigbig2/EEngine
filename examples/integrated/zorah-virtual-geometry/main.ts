@@ -7,13 +7,16 @@ import {
   Scene,
   type RenderDebugViewName
 } from "../../../engine/src/index.ts";
-import { loadAssetRelease } from "../../../engine/src/assets.ts";
+import {
+  loadAssetRelease,
+  type AssetReleaseScene,
+  type AssetReleaseAttachment
+} from "../../../engine/src/assets.ts";
 import { geometryProductGpuBudgetEvidence } from "../../../engine/src/gpu/GeometryProductGpuBudget.ts";
 import { ExampleControls } from "../../shared/example-controls.ts";
 import { observeRendererControls } from "../../shared/renderer-control-observation.ts";
 import { ExampleFramePacing } from "../../shared/frame-pacing.ts";
 import { PANEL } from "./panel.ts";
-import { STREAMING_SETTINGS, ZorahStreaming, type StreamIndex } from "./streaming.ts";
 
 const ui = new ExampleControls(PANEL);
 const canvas = document.querySelector<HTMLCanvasElement>("#viewport")!;
@@ -44,10 +47,13 @@ const views = {
 };
 let renderer: Renderer | undefined;
 let rendererReady = false;
-let streaming: ZorahStreaming | undefined;
+let source: AssetReleaseScene | undefined;
+let attachment: AssetReleaseAttachment | undefined;
+let paused = false;
+let attaching = false;
+let attachmentMs = 0;
 let pacing: ExampleFramePacing | undefined;
 let frameId = 0,
-  planAt = 0,
   refreshTimer = 0;
 let closed = false;
 let failure: string | null = null;
@@ -81,7 +87,6 @@ function viewpoint(name: keyof typeof views): void {
   fly.lookAt(orbit.target);
   fly.stop();
   renderer?.invalidateTemporalHistory();
-  planAt = 0;
 }
 viewpoint("overview");
 function resize(): void {
@@ -93,38 +98,31 @@ function resize(): void {
   orbit.updateViewportSize();
 }
 function report() {
-  const sourceEvidence = streaming?.source.evidence();
+  const sourceEvidence = source?.evidence();
   return {
     schema: "zorah-virtual-geometry-streaming-v1",
     phase,
     failure,
     closed,
     budgets,
-    loadingPolicy: STREAMING_SETTINGS,
-    releaseId: streaming?.index.releaseId,
-    packageBytes: streaming?.index.packageBytes,
-    totalPlacements: streaming?.index.placements,
-    sourceTriangles: streaming?.index.sourceTriangles,
+    loadingPolicy: "complete-light-directory-gpu-model-page-demand",
+    releaseId: source?.release.root.releaseId,
+    totalPlacements: source?.product.placements,
+    sourceTriangles: source?.product.sourceTriangles,
     camera: { position: [camera.position.x, camera.position.y, camera.position.z] },
     cpuFrameMs: cpuMs,
     fetchedBytes: sourceEvidence?.fetchedBytes ?? readBytes,
     completedRanges: ranges,
     frame: rendererReady ? renderer?.frame_count : 0,
-    activation: streaming
+    activation: source
       ? {
-          blocks: streaming.active.size,
-          totalBlocks: streaming.index.parts.length,
-          remainingBlocks: streaming.index.parts.length - streaming.active.size,
-          totalModels: streaming.index.models.length,
-          loadingBlock: streaming.loadingBlock,
-          failure: streaming.failure,
-          paused: streaming.paused,
-          source: sourceEvidence,
-          visibleBlocks: streaming.visible,
-          deferredBlocks: streaming.deferred,
-          preparing: streaming.preparing,
-          lastPreparationMs: streaming.lastPreparationMs,
-          lastActivationMs: streaming.lastActivationMs
+          attachedCells: attachment?.cells ?? 0,
+          totalCells: source.product.cellCount,
+          totalModels: source.product.models.length,
+          paused,
+          attaching,
+          attachmentMs,
+          source: sourceEvidence
         }
       : null,
     geometryGpu: rendererReady && !closed ? geometryProductGpuBudgetEvidence(renderer!.device) : null,
@@ -149,15 +147,10 @@ function report() {
   };
 }
 function refresh(): void {
-  if (closed || !streaming || failure) return;
-  if (streaming.failure) {
-    fail(streaming.failure);
-    return;
-  }
-  if (streaming.paused) setPhase("区域激活已暂停 · 已有画面继续渲染");
-  else if (streaming.preparing) setPhase(`准备新增区域 · 已激活 ${streaming.active.size} 块`);
-  else if (streaming.loadingBlock !== null) setPhase(`读取视角工作集 · 已激活 ${streaming.active.size} 块`);
-  else setPhase(`视角工作集就绪 · ${streaming.active.size} 块 · 几何页继续按需细化`);
+  if (closed || !source || failure) return;
+  if (paused) setPhase("渲染已暂停");
+  else if (attaching) setPhase("读取完整轻量场景目录");
+  else setPhase("完整场景已挂接 · GPU 按需准备模型与几何页");
 }
 const submitted = () => pacing?.submitted(performance.now());
 const wake = () => {
@@ -220,12 +213,7 @@ async function start(): Promise<void> {
     scene.add(light);
   }
   setPhase("读取场景目录");
-  const response = await fetch("/__zorah/stream-index.json", { signal: abort.signal });
-  if (!response.ok) throw new Error("空间目录不可用，请运行 npm run prepare:zorah。");
-  if (!response.headers.get("content-type")?.includes("application/json"))
-    throw new Error("资源服务返回网页，请加载 Zorah 资源路由。");
-  const index: StreamIndex = await response.json();
-  const source = await loadAssetRelease(
+  source = await loadAssetRelease(
     new URL("/__zorah/release.json", location.href).href,
     abort.signal,
     (event) => {
@@ -234,29 +222,16 @@ async function start(): Promise<void> {
     },
     { geometryMetadataBytes: budgets.loaderCpuMetadataBytes }
   );
-  if (
-    index.schema !== "zorah-stream-index-v1" ||
-    index.releaseId !== source.release.root.releaseId ||
-    index.placements !== source.product.placements ||
-    index.parts.reduce((n, part) => n + part.count, 0) !== index.placements
-  ) {
-    await source.close();
-    throw new Error("空间目录与发布包不一致。");
-  }
-  streaming = new ZorahStreaming(index, source, scene, renderer);
+  await attachDirectory();
   pacing = new ExampleFramePacing(
     "interactive",
     (delta) => {
       if (orbit.enabled) orbit.update(delta);
       else fly.update(delta);
       camera.update();
-      if (performance.now() - planAt > STREAMING_SETTINGS.planningIntervalMs) {
-        streaming?.update(camera);
-        planAt = performance.now();
-      }
     },
     (_now, delta) => {
-      if (!renderer || closed || failure) return false;
+      if (!renderer || closed || failure || paused) return false;
       const at = performance.now(),
         before = renderer.frame_count;
       renderer.render(scene, camera, delta);
@@ -280,6 +255,23 @@ async function start(): Promise<void> {
   observeRendererControls(ui, () => renderer);
   ui.panel.setEnabled(true);
 }
+async function attachDirectory(): Promise<void> {
+  if (!source || attachment || attaching || closed) return;
+  attaching = true;
+  const at = performance.now();
+  try {
+    attachment = await source.attach(scene, abort.signal);
+  } finally {
+    attaching = false;
+    attachmentMs = performance.now() - at;
+  }
+  refresh();
+}
+async function detachDirectory(): Promise<void> {
+  attachment?.detach();
+  attachment = undefined;
+  await renderer?.releaseScene(scene);
+}
 async function close(): Promise<unknown> {
   if (closing) return closing;
   closed = true;
@@ -292,7 +284,10 @@ async function close(): Promise<unknown> {
   renderer?.onFrameFinished.remove(submitted);
   renderer?.onFrameAvailable.remove(wake);
   return (closing = (async () => {
-    await streaming?.close();
+    attachment?.detach();
+    attachment = undefined;
+    await renderer?.releaseScene(scene);
+    await source?.close();
     if (renderer) {
       await renderer.device.queue.onSubmittedWorkDone();
       teardown = {
@@ -325,14 +320,12 @@ ui.onAction("fullscreen", async () => {
   else await document.documentElement.requestFullscreen();
 });
 ui.onAction("pause", () => {
-  if (streaming?.paused) streaming.resume();
-  else streaming?.pause();
+  paused = !paused;
   refresh();
 });
 ui.onAction("reload", async () => {
-  await streaming?.clear();
-  streaming?.resume();
-  planAt = 0;
+  await detachDirectory();
+  await attachDirectory();
 });
 ui.onAction("export", () => {
   const url = URL.createObjectURL(
@@ -345,10 +338,10 @@ ui.onAction("export", () => {
   setTimeout(() => URL.revokeObjectURL(url), 1000);
 });
 ui.metric("cpu", "Render call", () => `${cpuMs.toFixed(1)} ms`);
-ui.metric("read", "Read", () => size(streaming?.source.release.evidence().fetchedBytes ?? readBytes));
+ui.metric("read", "Read", () => size(source?.release.evidence().fetchedBytes ?? readBytes));
 ui.status("activation", "加载与容量", () =>
-  streaming
-    ? `目录块 ${streaming.active.size} / ${streaming.index.parts.length}；模型 ${streaming.source.evidence().models} / ${streaming.index.models.length}；实例 ${streaming.source.evidence().instances} / ${streaming.index.placements}`
+  source
+    ? `完整目录 ${attachment?.placements ?? 0} / ${source.product.placements} 实例；${source.product.models.length} 模型身份；${attachment?.cells ?? 0} cell`
     : "等待场景目录"
 );
 ui.status(
@@ -362,20 +355,20 @@ ui.status("allocated", "加载与容量", () =>
     : "等待 GPU"
 );
 ui.status("working-set", "加载与容量", () =>
-  streaming
-    ? `视锥内 ${streaming.visible} 块；非当前工作集 ${streaming.deferred} 块；源描述估算 ${size(streaming.metadataBytes)}。`
+  source
+    ? `CPU 几何描述 ${size(source.evidence().geometryMetadataBytes)}；轻量模型目录 ${size(source.evidence().modelDirectoryBytes)}。`
     : "等待工作集"
 );
-ui.status("preparation", "加载与容量", () =>
-  streaming
-    ? `最近批次读取/激活 ${streaming.lastActivationMs.toFixed(0)} ms；准备/发布 ${streaming.lastPreparationMs.toFixed(0)} ms（异步耗时，非主线程占用）。`
-    : "等待首批"
+ui.status(
+  "preparation",
+  "加载与容量",
+  () => `完整轻目录挂接 ${attachmentMs.toFixed(0)} ms（异步耗时）；模型与页准备由引擎管理。`
 );
 ui.status(
   "completeness",
   "加载与容量",
   () =>
-    "完整目录可访问。可见区域优先，附近 32 单位预取；离开区域短暂保留。几何页按视角细化，不要求启动激活全部实例。Render call 仅统计同步渲染调用。"
+    "场景成员持续完整。GPU 需求只改变模型准备和页面驻留。Render call 只统计同步渲染调用；旧包缺少轻量边界时按无界需求处理，不能把未知边界当不可见。"
 );
 window.addEventListener("resize", resize);
 document.addEventListener("visibilitychange", () =>
@@ -386,7 +379,11 @@ window.addEventListener("pagehide", () => {
 });
 Object.assign(window, {
   __zorah: {
-    report, viewpoint, close, clear: () => streaming?.clear(), resume: () => streaming?.resume(),
+    report,
+    viewpoint,
+    close,
+    clear: detachDirectory,
+    resume: attachDirectory,
     // Actual frame submission events, without polling resource diagnostics.
     observeFrames(listener: () => void) {
       if (!renderer) throw new Error("Renderer has not been created");

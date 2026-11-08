@@ -225,7 +225,6 @@ export function shadingProgramUsesTextures(programId: number): boolean {
     programId !== GPU_SHADING_PROGRAM.PbrFactor
   );
 }
-
 export function encodeGpuShadingBinId(programId: number, textureBindingSetId: number): number {
   validateProgramId(programId);
   validateTextureBindingSetId(textureBindingSetId);
@@ -440,4 +439,15 @@ function validateTextureBindingSetId(textureBindingSetId: number): void {
 
 function toWgslConstant(name: string): string {
   return name.replace(/([a-z0-9])([A-Z])/gu, "$1_$2").toUpperCase();
+}
+
+export function shadingGeometryProfileKey(profile: Readonly<GpuShadingGeometryProfile>): number {
+  return (
+    (profile.hasAuthoredVertexColor ? 1 : 0) |
+    (profile.hasUv0 ? 2 : 0) |
+    (profile.hasNormal ? 4 : 0) |
+    (profile.hasTangent ? 8 : 0) |
+    (profile.hasUv1 ? 16 : 0) |
+    (profile.hasUv2 ? 32 : 0)
+  );
 }

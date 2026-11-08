@@ -1,12 +1,10 @@
+import { GPU_MESHLET_RASTER_WORK_RECORD_STRIDE } from "../../.test-dist/gpu/GpuMeshletRasterWorkAbi.js";
 import { productModelFixture } from "../helpers/product-model-fixture.mjs";
 import assert from "node:assert/strict";
 import { Renderer } from "../../.test-dist/render/pipeline/RendererCore.js";
 import { Scene } from "../../.test-dist/scene/Scene.js";
 import { Mesh } from "../../.test-dist/scene/Mesh.js";
-import { BoxGeometry, buildBoxSourceGeometry } from "../../.test-dist/geometry/BoxGeometry.js";
-import { cookGeometryAssetPackage } from "../../.test-dist/geometry/GeometryCooker.js";
-import { createGeometryCookRecipe } from "../../.test-dist/assets/GeometryCookRecipe.js";
-import { packedSceneFixture } from "../helpers/packed-scene-fixture.mjs";
+import { BoxGeometry } from "../../.test-dist/geometry/BoxGeometry.js";
 import { StandardMaterial } from "../../.test-dist/material/StandardMaterial.js";
 import { PerspectiveCamera } from "../../.test-dist/camera/PerspectiveCamera.js";
 import { GeometryProductMultiRuntimeV1 } from "../../.test-dist/gpu/GeometryProductMultiRuntime.js";
@@ -28,7 +26,7 @@ import {
   parseCaptureJson
 } from "../../.test-dist/devtools/index.js";
 import { GPU_DIAGNOSTIC_COUNTER_BYTE_SIZE } from "../../.test-dist/devtools/GeometryMetrics.js";
-import { triangleProductFixture } from "../helpers/geometry-product-fixture.mjs";
+import { triangleProductFixture, streamingProductFixture } from "../helpers/geometry-product-fixture.mjs";
 import {
   beginRendererCapture,
   finishRendererCapture,
@@ -87,6 +85,7 @@ async function rendererCase(product) {
             pageId,
             decodedHash128: hash,
             decodedPageHash128: hash,
+            queryBytes: descriptor.queryPages[pageId].slice().buffer,
             bytes: page.slice().buffer
           };
         },
@@ -132,11 +131,6 @@ async function rendererCase(product) {
     } else {
       const geometry = new BoxGeometry(1, 1, 1);
       scene.add(Mesh.from(geometry, material), Mesh.from(geometry, material));
-      const cooked = await cookGeometryAssetPackage(
-        buildBoxSourceGeometry(1, 1, 1),
-        createGeometryCookRecipe()
-      );
-      const mapped = packedSceneFixture(scene, [{ geometry, asset: cooked.asset }]);
       await renderer.prepare(scene);
     }
     const tick = async (world = scene) => {
@@ -232,10 +226,16 @@ async function rendererCase(product) {
     observe = true;
     await tick();
     if (!product) {
-      // Exercise the real ordinary bounded reservation, then recreate its
-      // normal workset. Two box meshlets cannot fit the one-record override.
+      // Ordinary Mesh now uses the same Product producer and complete-cut
+      // contract. Reject an impossible root budget before encoding partial work.
       renderer.packed_meshlet_work_candidate_capacity = 1;
-      await tick();
+      let capacityError;
+      try {
+        await tick();
+      } catch (error) {
+        capacityError = error;
+      }
+      assert.ok(/complete root cut/.test(capacityError?.message ?? ""));
       renderer.packed_meshlet_work_candidate_capacity = undefined;
       await tick();
     }
@@ -244,6 +244,7 @@ async function rendererCase(product) {
     runtime.stopCapture();
     const drainDeadline = performance.now() + 10000;
     while (runtime.captureState === "draining" && performance.now() < drainDeadline) await delay();
+    assert.deepEqual(errors, [], "Renderer device errors must be reported before capture finalization");
     const queried = readDevToolsFrames(runtime);
     const capture = await finishRendererCapture(renderer);
     assert.equal(capture.frames.length, product ? 6 : 8);
@@ -278,25 +279,15 @@ async function rendererCase(product) {
       available(frame, "geometry.queueWritten", normalCount);
       available(frame, "geometry.queueOverflow", 0);
       available(frame, "geometry.queueInvalid", 0);
-      if (product) {
-        available(frame, "geometry.productQueueBytes", 24);
-        assert.equal(metric(frame, "geometry.queueConsumed").status, "not-instrumented");
-        assert.equal(metric(frame, "geometry.candidateTriangles").status, "not-applicable");
-      } else {
-        available(frame, "geometry.candidateTriangles", 24);
-        available(frame, "geometry.queueConsumed", 2);
-        assert.equal(metric(frame, "geometry.productQueueBytes").status, "not-applicable");
-      }
+      available(frame, "geometry.productQueueBytes", normalCount * GPU_MESHLET_RASTER_WORK_RECORD_STRIDE);
+      assert.equal(metric(frame, "geometry.queueConsumed").status, "not-instrumented");
+      assert.equal(metric(frame, "geometry.candidateTriangles").status, "not-applicable");
     }
     if (!product) {
       const overflow = restored.frames[5],
         recovered = restored.frames[6];
-      available(overflow, "geometry.meshletsSelected", 2);
-      available(overflow, "geometry.queueAttempted", 2);
-      available(overflow, "geometry.queueWritten", 1);
-      available(overflow, "geometry.queueConsumed", 1);
-      available(overflow, "geometry.queueOverflow", 1);
-      available(overflow, "geometry.candidateTriangles", 12);
+      assert.equal(overflow.outcome, "aborted");
+      assert.equal(metric(overflow, "geometry.queueWritten").status, "invalid");
       available(recovered, "geometry.queueWritten", 2);
       available(recovered, "geometry.queueOverflow", 0);
     }
@@ -329,11 +320,7 @@ async function rendererCase(product) {
       ]) {
         available(frame, prefix + id, words[index]);
       }
-      if (product) {
-        assert.equal(metric(frame, prefix + "queueConsumed").status, "not-instrumented");
-      } else {
-        available(frame, prefix + "queueConsumed", words[2]);
-      }
+      assert.equal(metric(frame, prefix + "queueConsumed").status, "not-instrumented");
       if (view === "shadow") shadowSamples++;
     }
     assert.ok(shadowSamples > 0, "Actual shadow geometry branch was never observed");
@@ -367,7 +354,7 @@ async function rendererCase(product) {
   }
 }
 
-async function productFaultCases(device) {
+async function productFaultCases(device, refined = false) {
   const graphics = new GraphicsContext(device);
   const runtime = prepareCommandDiagnostics(graphics);
   const multi = new GeometryProductMultiRuntimeV1(device, { slotCapacity: 1 });
@@ -386,7 +373,7 @@ async function productFaultCases(device) {
     const { descriptor, page } = triangleProductFixture();
     const hash = new Uint8Array(await crypto.subtle.digest("SHA-256", page)).subarray(0, 16);
     descriptor.pageRecords.set(hash);
-    const shard = await multi.load({
+    const source = {
       descriptor,
       async readPage(pageId) {
         return {
@@ -395,11 +382,15 @@ async function productFaultCases(device) {
           pageId,
           decodedHash128: hash,
           decodedPageHash128: hash,
+          queryBytes: descriptor.queryPages[pageId].slice().buffer,
           bytes: page.slice().buffer
         };
       },
       release() {}
-    });
+    };
+    const chain = refined ? await streamingProductFixture(2) : undefined;
+    if (chain) chain.descriptor.activationPageIds = new Uint32Array([0, 1]);
+    const shard = await multi.load(chain?.source ?? source);
     const identity = [1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1];
     const instances = buffer(2 * 176);
     const activeSlots = buffer(2 * 4);
@@ -459,8 +450,8 @@ async function productFaultCases(device) {
         activeSlots,
         instanceCount: 2,
         maxHierarchyDepth: 0,
-        traversalWorkCapacity: 2,
-        visibleClusterCapacity: 2,
+        traversalWorkCapacity: refined ? 4 : 2,
+        visibleClusterCapacity: refined ? 4 : 2,
         rasterWorkCapacity: 2,
         counterBuffer: graphics.instrumentation.counterBuffer,
         virtualGeometry: multi.bindings()
@@ -469,22 +460,22 @@ async function productFaultCases(device) {
     );
     await hierarchy.prepareWorkPipelines(h);
     await candidate.preparePipelines();
-    const prepare = (size, stickyFailure = false) =>
+    const prepare = (size) =>
       candidate.prepare({
         virtualGeometry: multi.bindings(),
         visibleClusters: h.generated.visibleClusters,
         viewUniform: h.generated.viewUniform,
-        lodAnchors: h.generated.lodAnchors,
-        visibleClusterCapacity: 2,
+        activeSlots,
+        instanceCount: 2,
+        rootCapacity: 2,
+        visibleClusterCapacity: refined ? 4 : 2,
         capacity: size,
-        stickyFailure,
         counterBuffer: graphics.instrumentation.counterBuffer,
         countersEnabled: true,
         scene
       });
-    const full = prepare(2),
-      small = prepare(1),
-      sticky = prepare(1, true);
+    const full = prepare(4),
+      small = prepare(3);
     const view = {
       kind: "perspective",
       cameraPosition: [0, 0, 4],
@@ -493,7 +484,7 @@ async function productFaultCases(device) {
       nearPlane: 0.1,
       frustumPlanes: Array.from({ length: 6 }, () => [0, 0, 0, 1])
     };
-    const encode = (work, fault = null) => {
+    const encode = (work, fault = null, coverageReadback = false) => {
       const command = GPUCommandContext.create(graphics, "Renderer/visibility-frame");
       // Repeated renderer index tests receipt identity across all these submissions.
       const frame = attachDiagnosticAttempt(command, runtime, 7);
@@ -502,10 +493,11 @@ async function productFaultCases(device) {
         hierarchy.encode(
           command.gpu_encoder,
           h,
-          fault === "empty" || fault === "sticky-empty"
+          fault === "empty"
             ? { ...view, frustumPlanes: [[1, 0, 0, -100], ...view.frustumPlanes.slice(1)] }
             : view,
-          { coneEnabled: false }
+          { coneEnabled: false },
+          command
         );
         command.diagnostics.geometryHierarchyProduced({
           traversalCapacity: 2,
@@ -517,14 +509,25 @@ async function productFaultCases(device) {
         if (fault === "invalid") {
           // Corrupt only the producer header at its consumer boundary. The real
           // Product prepare must reject the incomplete cut before reading records.
-          command.writeBuffer(h.generated.visibleClusters, 0, new Uint32Array([3]).buffer, 0, 4);
+          command.writeBuffer(h.generated.visibleClusters, 0, new Uint32Array([refined ? 5 : 3]).buffer, 0, 4);
+        }
+        if (fault === "hierarchy-overflow") {
+          command.writeBuffer(h.generated.visibleClusters, 12, new Uint32Array([1]).buffer, 0, 4);
         }
         candidate.encode(command, work);
         command.diagnostics.geometryWorkProduced(work.queue, true, "main", fault === "wide" ? 2 ** 32 : 2);
       }
+      let cut;
+      if (coverageReadback && fault !== "absent") {
+        cut = device.createBuffer({
+          size: work.queue.size,
+          usage: GPUBufferUsage.COPY_DST | GPUBufferUsage.MAP_READ
+        });
+        command.gpu_encoder.copyBufferToBuffer(work.queue, 0, cut, 0, cut.size);
+      }
       command.finish();
       command.diagnostics.end("submitted");
-      return { command, frame };
+      return { command, frame, cut };
     };
     const states = [];
     for (const [name, work, fault] of [
@@ -533,12 +536,11 @@ async function productFaultCases(device) {
       ["empty-reset", small, "empty"],
       ["invalid-header", full, "invalid"],
       ["valid-reset", full, null],
-      ["sticky-overflow", sticky, null],
-      ["sticky-empty", sticky, "sticky-empty"],
+      ["hierarchy-overflow", full, "hierarchy-overflow"],
       ["unproven-u32-bound", full, "wide"],
       ["absent-producer", full, "absent"]
     ]) {
-      const { command, frame } = encode(work, fault);
+      const { command, frame, cut } = encode(work, fault, true);
       // end was already published; wait only at the oracle boundary.
       await command.gpuDone;
       const deadline = performance.now() + 5000;
@@ -553,14 +555,38 @@ async function productFaultCases(device) {
         assert.equal(metric(result, "geometry.productQueueBytes").status, "unavailable");
         available(result, "geometry.queueWritten", 2);
       } else {
-        const overflow = name === "overflow" || name.startsWith("sticky-");
         const invalid = fault === "invalid";
-        const empty = fault === "empty" || fault === "sticky-empty";
-        available(result, "geometry.queueOverflow", overflow ? 1 : 0);
+        const empty = fault === "empty";
+        // Overflow in refinement recovers a complete root cut. The final queue
+        // itself fits its admitted capacity and must still contain both instances.
+        available(result, "geometry.queueOverflow", 0);
         available(result, "geometry.queueInvalid", invalid ? 1 : 0);
-        available(result, "geometry.meshletsSelected", empty || invalid ? 0 : 2);
-        available(result, "geometry.workProduced", overflow || empty || invalid ? 0 : 2);
-        available(result, "geometry.productQueueBytes", overflow || empty || invalid ? 0 : 48);
+        available(result, "geometry.workProduced", empty || invalid ? 0 : 2);
+        available(result, "geometry.productQueueBytes", empty || invalid ? 0 : 2 * GPU_MESHLET_RASTER_WORK_RECORD_STRIDE);
+      }
+      if (fault !== "absent") {
+        const bytes = cut;
+        await bytes.mapAsync(GPUMapMode.READ);
+        const words = new Uint32Array(bytes.getMappedRange().slice(0));
+        bytes.unmap();
+        bytes.destroy();
+        const count = fault === "empty" || fault === "invalid" ? 0 : 2;
+        assert.equal(words[1], count, "the final queue must retain complete instance coverage");
+        if (count)
+          assert.deepEqual(
+            [words[8], words[18]].sort(),
+            [0, 1],
+            "recovery cannot duplicate one instance or omit the other"
+          );
+        if (refined && name === "normal") {
+          assert.equal(words[10] >>> 7, 1, "coarse zero-output must retain the fine cut");
+          assert.equal(words[20] >>> 7, 1, "both instances retain their fine group");
+        }
+        assert.equal(
+          words[7],
+          name === "overflow" || fault === "hierarchy-overflow" ? 1 : 0,
+          "quality-target recovery is explicit even when the final queue fits"
+        );
       }
       states.push({
         name,
@@ -599,6 +625,7 @@ export async function runDevToolsGeometryGpu(device) {
   // GPU work is serial; each case owns and retires its actual Renderer/device.
   return {
     cases: [await rendererCase(false), await rendererCase(true)],
-    faults: await productFaultCases(device)
+    faults: await productFaultCases(device),
+    refinedZeroCoarse: await productFaultCases(device, true)
   };
 }

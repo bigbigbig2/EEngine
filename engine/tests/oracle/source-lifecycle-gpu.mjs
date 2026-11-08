@@ -6,6 +6,7 @@ import { StandardMaterial } from "../../.test-dist/material/StandardMaterial.js"
 import { PerspectiveCamera } from "../../.test-dist/camera/PerspectiveCamera.js";
 import { GeometryQueryInstanceSnapshot } from "../../.test-dist/gpu/GeometryQueryInstanceSnapshot.js";
 import { GPUCommandContext } from "../../.test-dist/framegraph/GPUCommandContext.js";
+import { geometryProductGpuBudgetEvidence } from "../../.test-dist/gpu/GeometryProductGpuBudget.js";
 import { loadModel } from "../../.test-dist/loaders/loadModel.js";
 import { createDefaultWebCookWorker } from "../../.test-dist/assets/web-cook/WebCookWorkerFactory.js";
 import { modelGlbFixture } from "../helpers/model-glb-fixture.mjs";
@@ -13,10 +14,22 @@ import { modelGlbFixture } from "../helpers/model-glb-fixture.mjs";
 function check(value, message) {
   if (!value) throw new Error(message);
 }
+function contentRetired(evidence) {
+  const products = evidence.products;
+  return evidence.contents === 0 && evidence.leases === 0 &&
+    evidence.sharedGeometryProducts === 0 && evidence.sharedGeometryMetadataBytes === 0 &&
+    products?.active === 0 && products.loading === 0 && products.retiring === 0 && products.dormant === 0 &&
+    Object.values(products.metadataSections).every((section) => section.usedRecords === 0);
+}
 const tick = () => new Promise((resolve) => setTimeout(resolve, 0));
 
 /** Real production faults, not a replacement renderer or fake GPU command. */
 export async function runSourceLifecycleGpu() {
+  const phase = (name) => {
+    globalThis.__SOURCE_LIFECYCLE_STAGE__ = name;
+    console.info(`source-lifecycle: ${name}`);
+  };
+  phase("initialize");
   const renderer = new Renderer({
     enableVsm: true,
     enablePhysicalEnvironment: true,
@@ -51,8 +64,16 @@ export async function runSourceLifecycleGpu() {
     renderer.resize(48, 48);
     renderer.fsr3_enabled = false;
     renderer.bloom_enabled = false;
+    let latestExecution;
+    const prepareGeometry = renderer._visibilityFeature.prepare.bind(renderer._visibilityFeature);
+    renderer._visibilityFeature.prepare = (...args) => {
+      const result = prepareGeometry(...args);
+      latestExecution = result.execution;
+      return result;
+    };
     await renderer.prepare(scene);
     await renderer.prepare(other);
+    phase("initial worlds ready");
     check(
       renderer.sourcePublicationEvidence().admissions === 1,
       "ordinary worlds must share content admission"
@@ -67,6 +88,8 @@ export async function runSourceLifecycleGpu() {
       await renderer.device.queue.onSubmittedWorkDone();
     };
     await draw();
+    phase("initial frame drawn");
+    const initialPayload = latestExecution.payload;
     const old = renderer.graphics.render_world.runtime(scene);
     snapshot = new GeometryQueryInstanceSnapshot(
       renderer.device,
@@ -77,6 +100,7 @@ export async function runSourceLifecycleGpu() {
     snapshot.encode(capture);
     capture.finish();
     await capture.gpuDone;
+    phase("snapshot captured");
     check(snapshot.count === 1, "query captures all and only its own world");
 
     const addition = new Mesh(geometry, material);
@@ -93,6 +117,7 @@ export async function runSourceLifecycleGpu() {
     };
     let rejected = false;
     try {
+      phase("inject publication abort");
       await renderer.prepare(scene);
     } catch (error) {
       check(String(error).includes("forced publication abort"), String(error));
@@ -101,6 +126,7 @@ export async function runSourceLifecycleGpu() {
       world.stagePublication = stage;
     }
     check(rejected, "fault injection must execute");
+    phase("publication abort");
     check(
       world.runtime(scene) === old && old.instanceCount === 1,
       "failed candidate must preserve the old complete world"
@@ -111,8 +137,11 @@ export async function runSourceLifecycleGpu() {
     );
     await draw();
     await renderer.prepare(scene);
+    phase("publication retry");
     check(world.runtime(scene).instanceCount === 2, "retry must publish the complete structural transaction");
     await draw();
+    check(latestExecution.payload === initialPayload,
+      "a compatible structural publication must reuse its one View index allocation after old frame fences");
 
     await draw(); // Settle newborn motion before isolating one authored edit.
     const coordinator = renderer._frameCoordinator;
@@ -142,6 +171,7 @@ export async function runSourceLifecycleGpu() {
     );
 
     // Withdraw during the real asynchronous native-program barrier. The late
+    phase("frame abort retry");
     // candidate may finish preparation but must never resurrect its membership.
     const native = world.prepareNativeMaterials.bind(world);
     let enter, resume;
@@ -164,17 +194,23 @@ export async function runSourceLifecycleGpu() {
     scene.add(withdrawn);
     const preparing = renderer.prepare(scene);
     await entered;
+    phase("native barrier entered");
     const committed = world.runtime(scene);
     const framesBeforePreparation = renderer.frame_count;
     await draw();
     await draw();
-    check(renderer.frame_count >= framesBeforePreparation + 2,
-      "committed frames must continue while the new native publication is awaiting readiness");
-    check(world.runtime(scene) === committed && committed.instanceCount === 2,
-      "in-flight candidate must not expose its third instance to old-world readers");
+    check(
+      renderer.frame_count >= framesBeforePreparation + 2,
+      "committed frames must continue while the new native publication is awaiting readiness"
+    );
+    check(
+      world.runtime(scene) === committed && committed.instanceCount === 2,
+      "in-flight candidate must not expose its third instance to old-world readers"
+    );
     scene.remove(withdrawn);
     resume();
     await preparing;
+    phase("late withdrawal completed");
     world.prepareNativeMaterials = native;
     check(world.runtime(scene).instanceCount === 2, "withdrawal must prevent late resurrection");
     await draw();
@@ -197,6 +233,7 @@ export async function runSourceLifecycleGpu() {
     scene.add(pendingMesh);
     const pendingPublication = renderer.prepare(scene);
     await withdrawalEntered;
+    phase("release barrier entered");
     const unloading = renderer.releaseScene(scene);
     resumeWithdrawal();
     let withdrawnError;
@@ -207,6 +244,7 @@ export async function runSourceLifecycleGpu() {
     }
     check(String(withdrawnError).includes("withdrawn"), "Scene release must reject its late candidate");
     await unloading;
+    phase("release during preparation completed");
     check(
       world.runtime(scene) === null && renderer.scenePreparation(scene).status === "absent",
       "release during encoding cannot overlap mutations or resurrect a world"
@@ -234,10 +272,12 @@ export async function runSourceLifecycleGpu() {
     );
     oldDevice.destroy();
     await oldDevice.lost;
+    phase("device lost");
     scene.remove(addition);
     replacementDevice = await adapter.requestDevice({ requiredFeatures: features, requiredLimits: limits });
     observe(replacementDevice);
     const recovered = await renderer.recoverAfterDeviceLoss({ adapter, device: replacementDevice });
+    phase("device recovered");
     check(
       recovered === facade && renderer.onFrameAvailable === available,
       "recovery must preserve the application facade and wake signal"
@@ -266,10 +306,10 @@ export async function runSourceLifecycleGpu() {
       "one world's withdrawal cannot cancel another world's content"
     );
     await renderer.releaseScene(other);
+    phase("shared worlds released");
     check(
-      renderer.sourcePublicationEvidence().contents === 0 &&
-        renderer.sourcePublicationEvidence().products === null,
-      "the last world lease must fence and retire shared device allocations"
+      contentRetired(renderer.sourcePublicationEvidence()),
+      "the last world lease must fence and retire all content ranges; reusable empty tables belong to the device"
     );
     modelAsset = await loadModel(modelGlbFixture().blob, {
       createWorker: () =>
@@ -284,6 +324,7 @@ export async function runSourceLifecycleGpu() {
         })
     });
     modelInstance = modelAsset.instantiate();
+    phase("GLB loaded");
     modelScene.add(modelInstance);
     await renderer.prepare(modelScene);
     await modelAsset.whenContentReady();
@@ -306,12 +347,19 @@ export async function runSourceLifecycleGpu() {
     modelInstance = undefined;
     modelAsset.release();
     await modelAsset.released;
+    phase("GLB released");
     modelAsset = undefined;
     check(
-      renderer.sourcePublicationEvidence().products === null,
-      "GLB model unload must retire its device content"
+      contentRetired(renderer.sourcePublicationEvidence()),
+      "GLB model unload must retire all content references and metadata ranges"
     );
     check(errors.length === 0, errors.join("\n"));
+    const finalDevice = renderer.device;
+    renderer.destroy();
+    const finalGeometryBudget = geometryProductGpuBudgetEvidence(finalDevice);
+    check(finalGeometryBudget.totalBytes === 0 && finalGeometryBudget.allocations === 0 &&
+      finalGeometryBudget.metadataAllocations === 0,
+    "the last device owner must release payload/descriptor and metadata capacity after every scene/query reader retires");
     return {
       pass: true,
       forcedPublicationAbort: true,
@@ -322,9 +370,12 @@ export async function runSourceLifecycleGpu() {
       worldQueryIsolation: true,
       sameFacadeRecovery: true,
       sharedRecoveryAdmissions: 1,
-      compactGlbWorkerPublication: true
+      compactGlbWorkerPublication: true,
+      publicationScratchReused: true,
+      finalDeviceGeometryBytes: finalGeometryBudget.totalBytes
     };
   } finally {
+    phase("cleanup");
     snapshot?.destroy();
     renderer.destroy();
     if (modelInstance) {

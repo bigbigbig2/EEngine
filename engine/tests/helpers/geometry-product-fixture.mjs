@@ -69,7 +69,7 @@ export function triangleProductFixture() {
   format.setUint8(10, 2);
   vertexFormats.fill(255, 6, 10);
   const descriptor = {
-    schemaVersion: 4,
+    schemaVersion: 5,
     productId: new Uint8Array(32).fill(2),
     revision: 0,
     producerKind: "web-runtime",
@@ -78,7 +78,7 @@ export function triangleProductFixture() {
     sourceIdentityKind: "session",
     sourceIdentityHash: new Uint8Array(32).fill(3),
     recipeHash: new Uint8Array(32).fill(4),
-    runtimeProfile: "eengine-vg-v4-soa4-query4",
+    runtimeProfile: "eengine-vg-v5-soa4-query5",
     decodedPageBytes: 262144,
     assetRecords,
     rootNodeIds: new Uint32Array([0]),

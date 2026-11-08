@@ -15,7 +15,7 @@ import type { FrameGraph } from "../../framegraph/FrameGraph.js";
 import type { ResourceId } from "../../framegraph/ResourceHandle.js";
 import { resolveGpuEncoder } from "../../framegraph/FrameGraph.js";
 import type { GpuNativeMaterialPublication } from "../../gpu/GpuNativeMaterialPublication.js";
-import { GPU_MESHLET_WORK_QUEUE_HEADER_OFFSETS } from "../../gpu/GpuMeshletRasterWorkAbi.js";
+import { VIEW_GEOMETRY_CONTROL_OFFSETS } from "../../gpu/ViewGeometryAbi.js";
 import {
   NATIVE_SURFACE_SETTINGS_BYTES,
   FINAL_PIXEL_SURFACE_SETTINGS_BYTES
@@ -29,16 +29,10 @@ import { PACKED_CAMERA_TYPE } from "../../shaders/packed_camera.js";
 import { NativeExecutionBins, type NativeExecutionBinsBindings } from "./NativeExecutionBins.js";
 
 export interface NativeSurfaceGeometry {
-  readonly meshletWork: GPUBuffer;
-  readonly arena: GPUBuffer;
-  readonly vertexPayload: GPUBuffer;
+  readonly completion: GPUBuffer;
+  readonly residentClusters: GPUBuffer;
   readonly instances: GPUBuffer;
-  /** geometry, meshlet, vertex-index and triangle word bases in the existing asset publication. */
-  readonly source: readonly [number, number, number, number];
-  /** vertex payload base, reserved, reserved, FrameGeometryArena header word (filtered flag allowed). */
-  readonly sourcePayload: readonly [number, number, number, number];
-  readonly productHeap?: GPUBuffer;
-  readonly productBanks?: readonly [GPUBuffer, GPUBuffer, GPUBuffer, GPUBuffer];
+  readonly banks: readonly [GPUBuffer, GPUBuffer, GPUBuffer, GPUBuffer];
 }
 
 export interface NativeSurfaceRoute {
@@ -468,8 +462,6 @@ export class NativeSurface {
       );
       const words = new Uint32Array(data);
       const floats = new Float32Array(data);
-      words.set(frame.geometry.source, 0);
-      words.set(frame.geometry.sourcePayload, 4);
       words[5] = Number(frame.giDebug ?? false);
       words.set([frame.width, frame.height, frame.frameIndex, frame.generation], 8);
       floats.set([...frame.cameraPosition, 1], 12);
@@ -612,7 +604,7 @@ export class NativeSurface {
       }
     }
     if (
-      frame.visibility.format !== "r32uint" ||
+      frame.visibility.format !== "rg32uint" ||
       frame.depth.format !== "depth32float" ||
       (frame.background && frame.background.format !== "rgba16float") ||
       (frame.reactive && frame.reactive.format !== "rgba8unorm")
@@ -639,18 +631,16 @@ export class NativeSurface {
     }
     const geometry = frame.geometry;
     if (
-      (geometry.productHeap === undefined) !== (geometry.productBanks === undefined) ||
-      (geometry.productBanks !== undefined && geometry.productBanks.length !== 4)
+      geometry.banks.length !== 4
     ) {
       throw new Error("Virtual Geometry requires its complete heap and four-bank publication");
     }
     for (const buffer of [
-      geometry.meshletWork,
-      geometry.arena,
-      geometry.vertexPayload,
+      geometry.completion,
+      geometry.residentClusters,
       geometry.instances,
       frame.publication.data,
-      ...(geometry.productHeap === undefined ? [] : [geometry.productHeap, ...geometry.productBanks!])
+      ...geometry.banks
     ]) {
       if (
         buffer.size < 4 ||
@@ -658,14 +648,6 @@ export class NativeSurface {
         (buffer.usage & GPUBufferUsage.STORAGE) === 0
       ) {
         throw new RangeError("NativeSurface borrowed GPU data requires STORAGE usage");
-      }
-    }
-    for (const source of [geometry.source, geometry.sourcePayload]) {
-      if (
-        source.length !== 4 ||
-        source.some((word) => !Number.isSafeInteger(word) || word < 0 || word > 0xffffffff)
-      ) {
-        throw new RangeError("NativeSurface geometry directories require four complete u32 words");
       }
     }
     const bins = frame.publication.bins;
@@ -703,7 +685,6 @@ export class NativeSurface {
       throw new RangeError("Native reflection receiver requires the complete writable viewport");
     }
     const compact = frame.publication.bins.length > 1;
-    const product = frame.geometry.productHeap !== undefined;
     const settingsBytes = this.finalPixel
       ? FINAL_PIXEL_SURFACE_SETTINGS_BYTES
       : NATIVE_SURFACE_SETTINGS_BYTES;
@@ -729,13 +710,12 @@ export class NativeSurface {
         0,
         1,
         2,
-        3,
         4,
         5,
         7,
         ...(this.reactive ? [8] : []),
         ...(this.finalPixel ? [6, 9] : []),
-        ...(product ? [10, 11, 12, 13, 14] : []),
+        11, 12, 13, 14,
         ...(frame.reflections ? [15] : [])
       ];
       const usesVt = frame.publication.entries.some(
@@ -757,7 +737,7 @@ export class NativeSurface {
       }
       for (const [group, bindings, type] of [
         [geometry, [0], "uniform"],
-        [geometry, [1, 2, 3, 4, ...(product ? [10, 11, 12, 13, 14] : [])], "read-only-storage"],
+        [geometry, [1, 2, 4, 11, 12, 13, 14], "read-only-storage"],
         [geometry, frame.reflections ? [15] : [], "storage"],
         [material, [0, ...(compact ? [2] : [])], "read-only-storage"],
         [material, usesVt ? [1] : [], "storage"],
@@ -977,9 +957,8 @@ export class NativeSurface {
       }
       const geometryEntries: GPUBindGroupEntry[] = [
         { binding: 0, resource: { buffer: settings } },
-        { binding: 1, resource: { buffer: frame.geometry.meshletWork } },
-        { binding: 2, resource: { buffer: frame.geometry.arena } },
-        { binding: 3, resource: { buffer: frame.geometry.vertexPayload } },
+        { binding: 1, resource: { buffer: frame.geometry.completion } },
+        { binding: 2, resource: { buffer: frame.geometry.residentClusters } },
         { binding: 4, resource: { buffer: frame.geometry.instances } },
         { binding: 5, resource: createNativeTextureView(frame.visibility) },
         { binding: 7, resource: createNativeTextureView(hdr) }
@@ -993,15 +972,9 @@ export class NativeSurface {
           { binding: 9, resource: createNativeTextureView(frame.temporal.identity) }
         );
       }
-      if (frame.geometry.productHeap !== undefined) {
-        if (frame.geometry.productBanks === undefined) {
-          throw new Error("Virtual Geometry requires its complete four-bank source publication");
-        }
-        geometryEntries.push({ binding: 10, resource: { buffer: frame.geometry.productHeap } });
-        frame.geometry.productBanks.forEach((bank, index) =>
-          geometryEntries.push({ binding: 11 + index, resource: { buffer: bank } })
-        );
-      }
+      frame.geometry.banks.forEach((bank, index) =>
+        geometryEntries.push({ binding: 11 + index, resource: { buffer: bank } })
+      );
       if (frame.reflections) {
         geometryEntries.push({
           binding: 15,
@@ -1073,7 +1046,7 @@ export class NativeSurface {
           ? bins.createBindings(
               {
                 visibility: createNativeTextureView(frame.visibility),
-                meshletWork: frame.geometry.meshletWork,
+                meshletWork: frame.geometry.completion,
                 frameInstances: frame.geometry.instances,
                 materialDirectory: frame.publication.data,
                 generation: frame.generation,
@@ -1182,7 +1155,7 @@ export class NativeSurface {
     if (state.generationSource !== undefined) {
       encoder.copyBufferToBuffer(
         state.generationSource,
-        GPU_MESHLET_WORK_QUEUE_HEADER_OFFSETS.generation,
+        VIEW_GEOMETRY_CONTROL_OFFSETS.generation,
         state.settings,
         44,
         4
@@ -1190,7 +1163,7 @@ export class NativeSurface {
       if (state.binBindings !== null) {
         encoder.copyBufferToBuffer(
           state.generationSource,
-          GPU_MESHLET_WORK_QUEUE_HEADER_OFFSETS.generation,
+          VIEW_GEOMETRY_CONTROL_OFFSETS.generation,
           state.binBindings.settings,
           16,
           4

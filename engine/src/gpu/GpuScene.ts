@@ -1,4 +1,5 @@
 import { InstanceSlotTable } from "./InstanceSlotTable.js";
+import { geometryInstanceDelta } from "./GeometrySceneDelta.js";
 import { DEFAULT_INSTANCE_SHADOW_FLAGS } from "../core/InstanceShadowSemantics.js";
 import type { CommandSubmissionObserver, GPUCommandContext } from "../framegraph/GPUCommandContext.js";
 import type { AssetHandle, GpuAssetStore } from "./GpuAssetStore.js";
@@ -202,7 +203,14 @@ export interface GpuSceneEvidence {
   readonly releaseCount: number;
   readonly privateSubmitCount: 0;
   readonly pendingMutation:
-    "instantiate" | "append" | "patch" | "remove" | "release" | "replace" | "reconcile" | null;
+    | "instantiate"
+    | "append"
+    | "patch"
+    | "remove"
+    | "release"
+    | "replace"
+    | "reconcile"
+    | null;
   readonly lastPatch: InstancePatchResult | null;
 }
 
@@ -581,7 +589,7 @@ export class GpuScene {
             bytes.byteLength +
             physicalSlots.length * 12 -
             previous.bytes.byteLength -
-            previous.physicalSlots.length * 12;
+            metadataBytes(previous);
           this.retireBuffer(previous.activeSlots, command.gpuDone);
           if (growth !== null) {
             this.commitReplacement(growth);
@@ -631,45 +639,114 @@ export class GpuScene {
     let replacement: BufferReplacement | null = null;
     let activeSlots: GPUBuffer | undefined;
     let previous: InstanceSetEntry | undefined;
+    let restoreCpu: (() => void) | undefined;
     try {
       previous = this.requireEntry(handle, "resident");
-      validateInstanceSource(source);
+      const delta = geometryInstanceDelta(source);
+      if (delta && delta.world !== handle) throw new Error("Instance delta belongs to another world");
+      const changedMask = delta ? new Set(delta.changed) : undefined;
+      if (changedMask && changedMask.size !== delta!.changed.length)
+        throw new RangeError("Instance delta ordinals are duplicated");
+      if (changedMask)
+        for (const index of changedMask) {
+          if (index >= source.count) throw new RangeError("Instance delta ordinal is outside its domain");
+        }
+      validateInstanceSource(
+        source,
+        delta?.edits.map((edit) => edit.index)
+      );
       assertU32(frameId, "Reconcile frameId");
       if (retainedIndices.length !== source.count) {
         throw new RangeError("Reconcile requires one retained ordinal per new instance");
       }
       const retained = new Set<number>();
       let addedCount = 0;
-      for (const index of retainedIndices) {
-        if (index === -1) {
-          addedCount++;
-        } else if (index < 0 || index >= previous.count || retained.has(index)) {
-          throw new RangeError("Reconcile retained ordinals must be unique and in the old domain");
-        } else {
-          retained.add(index);
+      if (delta) {
+        addedCount = delta.edits.reduce((count, edit) => count + Number(edit.previous < 0), 0);
+      } else
+        for (const index of retainedIndices) {
+          if (index === -1) addedCount++;
+          else if (index < 0 || index >= previous.count || retained.has(index))
+            throw new RangeError("Reconcile retained ordinals must be unique and in the old domain");
+          else retained.add(index);
         }
+      // The internal producer already validated the complete sparse row domain.
+      // Public sources still validate every retained lifetime above.
+      const touched = delta
+        ? delta.edits.map((edit) => edit.index)
+        : Array.from({ length: source.count }, (_, index) => index);
+      const oldIndices = Uint32Array.from(
+        new Set(touched.map((index) => retainedIndices[index]!).filter((index) => index >= 0))
+      );
+      const oldOrdinals = new Map<number, number>(
+        Array.from(oldIndices, (index, ordinal) => [index, ordinal])
+      );
+      const oldBytes = copyRecords(previous.bytes, oldIndices);
+      const packRetained = new Map<number, number>();
+      for (const index of touched) {
+        const old = retainedIndices[index]!;
+        if (old >= 0) packRetained.set(index, oldOrdinals.get(old)!);
+      }
+      const requiredBytes = source.count * GPU_INSTANCE_RECORD_STRIDE;
+      let destination: Uint8Array<ArrayBuffer>;
+      if (requiredBytes <= previous.bytes.byteLength) {
+        destination = previous.bytes;
+        const undoIndices = Uint32Array.from(touched.filter((index) => index < previous!.count));
+        const undo = copyRecords(previous.bytes, undoIndices);
+        const oldBuffer = previous.bytes;
+        restoreCpu = () => restoreRecords(oldBuffer, undoIndices, undo);
+      } else {
+        const capacity = Math.max(
+          source.count,
+          Math.ceil((previous.bytes.byteLength / GPU_INSTANCE_RECORD_STRIDE) * 1.5)
+        );
+        destination = new Uint8Array(capacity * GPU_INSTANCE_RECORD_STRIDE);
+        destination.set(previous.bytes.subarray(0, previous.count * GPU_INSTANCE_RECORD_STRIDE));
       }
       const nextLocalId = checkedAdd(previous.nextLocalId, addedCount, "Instance local identity capacity");
       // Capture the committed transform, never an authoring journal's earlier
       // value: aborted candidates must not advance the motion baseline.
-      const previousTransforms = new Float32Array(source.count * 16);
-      const lastTransformFrame = new Uint32Array(source.count).fill(NEVER_PATCHED_FRAME);
-      for (let index = 0; index < source.count; index++) {
-        const old = retainedIndices[index]!;
-        if (old < 0) {
-          previousTransforms.set(source.currentTransforms.subarray(index * 16, index * 16 + 16), index * 16);
-        } else {
-          readGpuInstanceAffineMatrix(
-            previousTransforms.subarray(index * 16, index * 16 + 16),
-            previous.bytes,
-            old * GPU_INSTANCE_RECORD_STRIDE + GPU_INSTANCE_RECORD_OFFSETS.current_affine
-          );
-          lastTransformFrame[index] = previous.lastTransformFrame[old]!;
-        }
+      const resizeMetadata = (array: Uint32Array) => {
+        const capacity = array.buffer.byteLength / 4;
+        if (capacity >= source.count) return new Uint32Array(array.buffer, 0, source.count);
+        const grown = new Uint32Array(Math.max(source.count, 64, Math.ceil(capacity * 1.5)));
+        grown.set(array);
+        return grown.subarray(0, source.count);
+      };
+      const metadata = new Map<number, readonly [number, number, number]>();
+      const rememberMetadata = (index: number) => {
+        if (index < 0 || index >= previous!.count || metadata.has(index)) return;
+        metadata.set(index, [
+          previous!.physicalSlots[index]!,
+          previous!.physicalGenerations[index]!,
+          previous!.lastTransformFrame[index]!
+        ]);
+      };
+      for (const index of touched) {
+        rememberMetadata(index);
+        rememberMetadata(retainedIndices[index]!);
       }
+      if (delta) for (const index of delta.removed) rememberMetadata(index);
+      const physicalSlots = resizeMetadata(previous.physicalSlots);
+      const physicalGenerations = resizeMetadata(previous.physicalGenerations);
+      const lastTransformFrame = resizeMetadata(previous.lastTransformFrame);
+      const restoreRecordsCpu = restoreCpu;
+      const priorEntry = previous;
+      restoreCpu = () => {
+        restoreRecordsCpu?.();
+        for (const index of touched) {
+          if (index >= priorEntry.count) continue;
+          const values = metadata.get(index)!;
+          priorEntry.physicalSlots[index] = values[0];
+          priorEntry.physicalGenerations[index] = values[1];
+          priorEntry.lastTransformFrame[index] = values[2];
+        }
+      };
       const bytes = this.packSource(
-        { ...source, previousTransforms },
-        { bytes: previous.bytes, indices: retainedIndices }
+        source,
+        { bytes: oldBytes, indices: packRetained, changed: changedMask },
+        destination,
+        touched
       );
       reservation = this.physical.reserve(addedCount);
       const requiredCount = this.physical.evidence().highWater;
@@ -677,16 +754,10 @@ export class GpuScene {
       if (requiredCount * GPU_INSTANCE_RECORD_STRIDE > this.buffer.size) {
         replacement = this.grow(requiredCount, command);
       }
-      const physicalSlots = new Uint32Array(source.count);
-      const physicalGenerations = new Uint32Array(source.count);
       const view = new DataView(bytes.buffer);
-      const oldView = new DataView(
-        previous.bytes.buffer,
-        previous.bytes.byteOffset,
-        previous.bytes.byteLength
-      );
+      const oldView = new DataView(oldBytes.buffer, oldBytes.byteOffset, oldBytes.byteLength);
       let added = 0;
-      for (let index = 0; index < source.count; index++) {
+      for (const index of touched) {
         const old = retainedIndices[index]!;
         if (old < 0) {
           lastTransformFrame[index] = frameId;
@@ -698,15 +769,19 @@ export class GpuScene {
             true
           );
         } else {
-          physicalSlots[index] = previous.physicalSlots[old]!;
-          physicalGenerations[index] = previous.physicalGenerations[old]!;
+          const priorMetadata = metadata.get(old)!;
+          physicalSlots[index] = priorMetadata[0];
+          physicalGenerations[index] = priorMetadata[1];
+          lastTransformFrame[index] = priorMetadata[2];
+          if (changedMask && !changedMask.has(index)) continue;
+          const oldRecord = oldOrdinals.get(old)!;
           // Unchanged transforms retain their existing same-frame motion facts.
           let unchanged = true;
           for (let byte = 0; byte < 48; byte++) {
             const offset = GPU_INSTANCE_RECORD_OFFSETS.current_affine + byte;
             if (
               bytes[index * GPU_INSTANCE_RECORD_STRIDE + offset] !==
-              previous.bytes[old * GPU_INSTANCE_RECORD_STRIDE + offset]
+              oldBytes[oldRecord * GPU_INSTANCE_RECORD_STRIDE + offset]
             ) {
               unchanged = false;
               break;
@@ -716,14 +791,14 @@ export class GpuScene {
             unchanged &&
             (source.deformationRevisions?.[index] ?? 0) ===
               oldView.getUint32(
-                old * GPU_INSTANCE_RECORD_STRIDE + GPU_INSTANCE_RECORD_OFFSETS.dynamic_revision,
+                oldRecord * GPU_INSTANCE_RECORD_STRIDE + GPU_INSTANCE_RECORD_OFFSETS.dynamic_revision,
                 true
               )
           ) {
             bytes.set(
-              previous.bytes.subarray(
-                old * GPU_INSTANCE_RECORD_STRIDE + GPU_INSTANCE_RECORD_OFFSETS.current_affine,
-                (old + 1) * GPU_INSTANCE_RECORD_STRIDE
+              oldBytes.subarray(
+                oldRecord * GPU_INSTANCE_RECORD_STRIDE + GPU_INSTANCE_RECORD_OFFSETS.current_affine,
+                (oldRecord + 1) * GPU_INSTANCE_RECORD_STRIDE
               ),
               index * GPU_INSTANCE_RECORD_STRIDE + GPU_INSTANCE_RECORD_OFFSETS.current_affine
             );
@@ -731,9 +806,9 @@ export class GpuScene {
             lastTransformFrame[index] = frameId;
             // A second publication in the same logical frame must keep the
             // original previous transform, including its invalid-motion bit.
-            if (previous.lastTransformFrame[old] === frameId) {
+            if (metadata.get(old)![2] === frameId) {
               const flags = oldView.getUint32(
-                old * GPU_INSTANCE_RECORD_STRIDE + GPU_INSTANCE_RECORD_OFFSETS.motion_flags,
+                oldRecord * GPU_INSTANCE_RECORD_STRIDE + GPU_INSTANCE_RECORD_OFFSETS.motion_flags,
                 true
               );
               if ((flags & GPU_INSTANCE_FLAGS.MotionInvalid) !== 0) {
@@ -745,13 +820,14 @@ export class GpuScene {
               } else {
                 readGpuInstanceAffineMatrix(
                   this.motionScratch.current,
-                  previous.bytes,
-                  old * GPU_INSTANCE_RECORD_STRIDE + GPU_INSTANCE_RECORD_OFFSETS.current_affine
+                  oldBytes,
+                  oldRecord * GPU_INSTANCE_RECORD_STRIDE + GPU_INSTANCE_RECORD_OFFSETS.current_affine
                 );
                 readGpuInstanceAffineMatrix(
                   this.motionScratch.previousFromCurrent,
-                  previous.bytes,
-                  old * GPU_INSTANCE_RECORD_STRIDE + GPU_INSTANCE_RECORD_OFFSETS.previous_from_current_affine
+                  oldBytes,
+                  oldRecord * GPU_INSTANCE_RECORD_STRIDE +
+                    GPU_INSTANCE_RECORD_OFFSETS.previous_from_current_affine
                 );
                 mat4.multiply(
                   this.motionScratch.previous,
@@ -784,14 +860,20 @@ export class GpuScene {
           }
         }
       }
-      this.stampPhysicalGenerations(bytes, physicalGenerations);
+      this.stampPhysicalGenerations(bytes, physicalGenerations, touched);
       const removedSlots: number[] = [];
       const removedGenerations: number[] = [];
-      for (let old = 0; old < previous.count; old++) {
-        if (!retained.has(old)) {
-          removedSlots.push(previous.physicalSlots[old]!);
-          removedGenerations.push(previous.physicalGenerations[old]!);
-        }
+      const removedOrdinals = delta
+        ? delta.removed
+        : Uint32Array.from(
+            Array.from({ length: previous.count }, (_, index) => index).filter(
+              (index) => !retained.has(index)
+            )
+          );
+      for (const old of removedOrdinals) {
+        const values = metadata.get(old);
+        removedSlots.push(values?.[0] ?? previous.physicalSlots[old]!);
+        removedGenerations.push(values?.[1] ?? previous.physicalGenerations[old]!);
       }
       let calls = 0;
       let uploadedBytes = 0;
@@ -804,16 +886,15 @@ export class GpuScene {
         uploadedBytes += physicalSlots.byteLength;
       } else {
         activeSlots = previous.activeSlots;
-        for (let first = 0; first < physicalSlots.length;) {
-          if (first < previous.count && physicalSlots[first] === previous.physicalSlots[first]) {
-            first++;
-            continue;
-          }
+        const dirtySlots = touched.filter(
+          (index) => index >= previous!.count || physicalSlots[index] !== metadata.get(index)![0]
+        );
+        dirtySlots.sort((left, right) => left - right);
+        for (let ordinal = 0; ordinal < dirtySlots.length; ) {
+          const first = dirtySlots[ordinal++]!;
           let end = first + 1;
-          while (
-            end < physicalSlots.length &&
-            (end >= previous.count || physicalSlots[end] !== previous.physicalSlots[end])
-          ) {
+          while (ordinal < dirtySlots.length && dirtySlots[ordinal] === end) {
+            ordinal++;
             end++;
           }
           const size = (end - first) * 4;
@@ -821,20 +902,21 @@ export class GpuScene {
           recordGpuQueueUpload(this.device.queue, "GpuScene/active-slots", size);
           calls++;
           uploadedBytes += size;
-          first = end;
         }
       }
       this.candidateDomain = { handle, activeSlots, physicalSlots, bytes };
       const target = replacement?.next ?? this.buffer;
       const changedRecords: number[] = [];
-      for (let index = 0; index < source.count; index++) {
+      for (const index of touched) {
         const old = retainedIndices[index]!;
+        if (changedMask && !changedMask.has(index) && old >= 0) continue;
+        const oldRecord = oldOrdinals.get(old)!;
         let changed = old < 0;
         if (!changed) {
           for (let byte = 0; byte < GPU_INSTANCE_RECORD_STRIDE; byte++) {
             if (
               bytes[index * GPU_INSTANCE_RECORD_STRIDE + byte] !==
-              previous.bytes[old * GPU_INSTANCE_RECORD_STRIDE + byte]
+              oldBytes[oldRecord * GPU_INSTANCE_RECORD_STRIDE + byte]
             ) {
               changed = true;
               break;
@@ -900,9 +982,9 @@ export class GpuScene {
           this.slots[old.slot]!.entry = next;
           this.candidateDomain = null;
           this.activeInstanceCount += next.count - old.count;
-          this.logicalBytes += next.bytes.byteLength - old.bytes.byteLength;
+          this.logicalBytes += (next.count - old.count) * GPU_INSTANCE_RECORD_STRIDE;
           this.cpuShadowBytes +=
-            next.bytes.byteLength + next.count * 12 - old.bytes.byteLength - old.physicalSlots.length * 12;
+            next.bytes.byteLength + metadataBytes(next) - old.bytes.byteLength - metadataBytes(old);
           if (next.activeSlots !== old.activeSlots) {
             this.retireBuffer(old.activeSlots, fence);
           }
@@ -922,6 +1004,7 @@ export class GpuScene {
           );
         },
         aborted: () => {
+          restoreCpu?.();
           old.state = "resident";
           reserved.abort();
           this.candidateDomain = null;
@@ -937,6 +1020,7 @@ export class GpuScene {
         }
       });
     } catch (error) {
+      restoreCpu?.();
       reservation?.abort();
       if (activeSlots && activeSlots !== previous?.activeSlots) this.destroyBuffer(activeSlots);
       if (replacement) this.rollbackReplacement(replacement);
@@ -1484,7 +1568,7 @@ export class GpuScene {
             sourceBytes: zero.byteLength,
             uploadedBytes: zero.byteLength
           });
-          this.cpuShadowBytes -= entry.bytes.byteLength + entry.physicalSlots.length * 12;
+          this.cpuShadowBytes -= entry.bytes.byteLength + metadataBytes(entry);
           this.releaseCount++;
           this.contentRevision++;
           this.pendingMutation = null;
@@ -1614,6 +1698,37 @@ export class GpuScene {
       entry.state !== "aborted" &&
       entry.state !== "pending-release"
     );
+  }
+
+  /** Structural CPU metadata only. Used to build a frame-stable traversal
+   * capacity plan; camera movement never calls this iterator. */
+  *geometryTraversalMembers(handle: InstanceSetHandle): IterableIterator<Readonly<{
+    instance: number; geometry: number; ordinal: number;
+  }>> {
+    const entry = this.requireEntry(handle, "pending", "resident", "pending-patch",
+      "pending-append", "pending-remove", "pending-reconcile");
+    const domain = this.candidateDomain?.handle === handle ? this.candidateDomain : entry;
+    const count = domain === entry ? entry.count : domain.physicalSlots.length;
+    const view = new DataView(domain.bytes.buffer, domain.bytes.byteOffset, domain.bytes.byteLength);
+    for (let index = 0; index < count; index++) {
+      const at = index * GPU_INSTANCE_RECORD_STRIDE;
+      const flags = view.getUint32(at + GPU_INSTANCE_RECORD_OFFSETS.flags, true);
+      // Inactive members can become active by a flags-only delta. Their seed
+      // remains in the certificate; the GPU tests current flags each frame.
+      if ((flags & GPU_INSTANCE_FLAGS.GeometryPending) !== 0) continue;
+      yield { instance: domain.physicalSlots[index]!, ordinal: index,
+        geometry: view.getUint32(at + GPU_INSTANCE_RECORD_OFFSETS.geometry_record_index, true) };
+    }
+  }
+
+  /** Same admitted CPU columns as the frozen GPU instance upload. No readback
+   * and no CPU LOD/occlusion decision. Pending patches are rolled back by their
+   * existing command transaction; callers must not retain this across frames. */
+  geometryTraversalRecords(handle: InstanceSetHandle): DataView {
+    const entry = this.requireEntry(handle, "pending", "resident", "pending-patch",
+      "pending-append", "pending-remove", "pending-reconcile");
+    const domain = this.candidateDomain?.handle === handle ? this.candidateDomain : entry;
+    return new DataView(domain.bytes.buffer, domain.bytes.byteOffset, domain.bytes.byteLength);
   }
 
   /** Cold device-recovery checkpoint from CPU truth, never GPU readback. */
@@ -1783,17 +1898,29 @@ export class GpuScene {
 
   private packSource(
     source: InstanceSource,
-    retained?: Readonly<{ bytes: Uint8Array; indices: Int32Array }>
+    retained?: Readonly<{
+      bytes: Uint8Array;
+      indices: ReadonlyMap<number, number>;
+      changed?: ReadonlySet<number>;
+    }>,
+    destination?: Uint8Array<ArrayBuffer>,
+    selected?: readonly number[]
   ): Uint8Array<ArrayBuffer> {
-    const bytes = new Uint8Array(source.count * GPU_INSTANCE_RECORD_STRIDE);
+    const bytes = destination ?? new Uint8Array(source.count * GPU_INSTANCE_RECORD_STRIDE);
     const view = new DataView(bytes.buffer);
     const retainedView =
       retained && new DataView(retained.bytes.buffer, retained.bytes.byteOffset, retained.bytes.byteLength);
     const geometryIdentities = source.geometryHandles.map((handle) =>
       this.assets.publicationIdentity(handle)
     );
-    for (let index = 0; index < source.count; index++) {
+    for (let ordinal = 0; ordinal < (selected?.length ?? source.count); ordinal++) {
+      const index = selected?.[ordinal] ?? ordinal;
       const base = index * GPU_INSTANCE_RECORD_STRIDE;
+      if (retained?.changed && !retained.changed.has(index) && (retained.indices.get(index) ?? -1) >= 0) {
+        const oldBase = (retained.indices.get(index) ?? -1) * GPU_INSTANCE_RECORD_STRIDE;
+        bytes.set(retained.bytes.subarray(oldBase, oldBase + GPU_INSTANCE_RECORD_STRIDE), base);
+        continue;
+      }
       const geometryLocal = source.geometryIndices[index]!;
       const geometryIdentity =
         source.virtualGeometry === undefined ? geometryIdentities[geometryLocal] : undefined;
@@ -1824,7 +1951,7 @@ export class GpuScene {
         source.materialHandles[index]!,
         true
       );
-      let flags = (source.flags?.[index] ?? DEFAULT_INSTANCE_SHADOW_FLAGS) | GPU_INSTANCE_FLAGS.Active;
+      let flags = source.flags?.[index] ?? DEFAULT_INSTANCE_SHADOW_FLAGS | GPU_INSTANCE_FLAGS.Active;
       if (source.virtualGeometry !== undefined) flags |= GPU_INSTANCE_FLAGS.VirtualGeometry;
       view.setUint32(base + GPU_INSTANCE_RECORD_OFFSETS.debug_id, source.debugIds?.[index] ?? index, true);
       copyFiniteF32(
@@ -1866,7 +1993,7 @@ export class GpuScene {
         index * 16,
         "currentTransforms"
       );
-      const old = retained?.indices[index] ?? -1;
+      const old = retained?.indices.get(index) ?? -1;
       if (old >= 0 && source.deformationMotionValid === undefined) {
         const oldBase = old * GPU_INSTANCE_RECORD_STRIDE;
         let unchanged =
@@ -1892,12 +2019,27 @@ export class GpuScene {
           continue;
         }
       }
+      // Reconcile reads the committed transform directly from the sparse old
+      // record. Avoid a 64N-byte temporary matrix column for a handful of edits.
+      let previousMatrix = source.previousTransforms ?? source.currentTransforms;
+      let previousOffset = index * 16;
+      if (retained) {
+        if (old >= 0) {
+          readGpuInstanceAffineMatrix(
+            this.motionScratch.previous,
+            retained.bytes,
+            old * GPU_INSTANCE_RECORD_STRIDE + GPU_INSTANCE_RECORD_OFFSETS.current_affine
+          );
+          previousMatrix = this.motionScratch.previous;
+          previousOffset = 0;
+        } else previousMatrix = source.currentTransforms;
+      }
       const motionValid = computePreviousFromCurrent(
         this.motionScratch.previousFromCurrent,
         source.currentTransforms,
-        source.previousTransforms ?? source.currentTransforms,
+        previousMatrix,
         index * 16,
-        index * 16,
+        previousOffset,
         this.motionScratch
       );
       flags &= ~GPU_INSTANCE_FLAGS.MotionInvalid;
@@ -1928,7 +2070,7 @@ export class GpuScene {
   private createActiveSlots(slots: Uint32Array, command: GPUCommandContext | GpuSceneCommand): GPUBuffer {
     const buffer = this.createBuffer({
       label: "GpuScene/world active slots",
-      size: Math.max(4, slots.byteLength),
+      size: 2 ** Math.ceil(Math.log2(Math.max(1, slots.length))) * 4,
       usage: STORAGE_USAGE
     });
     try {
@@ -1942,9 +2084,14 @@ export class GpuScene {
     }
   }
 
-  private stampPhysicalGenerations(records: Uint8Array, generations: Uint32Array): void {
+  private stampPhysicalGenerations(
+    records: Uint8Array,
+    generations: Uint32Array,
+    selected?: readonly number[]
+  ): void {
     const view = new DataView(records.buffer, records.byteOffset, records.byteLength);
-    for (let index = 0; index < generations.length; index++) {
+    for (let ordinal = 0; ordinal < (selected?.length ?? generations.length); ordinal++) {
+      const index = selected?.[ordinal] ?? ordinal;
       view.setUint32(
         index * GPU_INSTANCE_RECORD_STRIDE + GPU_INSTANCE_RECORD_OFFSETS.instance_lifetime_generation,
         generations[index]!,
@@ -1961,7 +2108,7 @@ export class GpuScene {
     stride: number
   ): number {
     let calls = 0;
-    for (let first = 0; first < slots.length;) {
+    for (let first = 0; first < slots.length; ) {
       let end = first + 1;
       while (end < slots.length && slots[end] === slots[end - 1]! + 1) end++;
       command.writeBuffer(
@@ -2198,7 +2345,7 @@ export class GpuScene {
   }
 }
 
-function validateInstanceSource(source: InstanceSource): void {
+function validateInstanceSource(source: InstanceSource, selected?: readonly number[]): void {
   assertU32(source.count, "Instance source count");
   if (source.motionFrameId !== undefined) {
     assertU32(source.motionFrameId, "Instance motion publication frame");
@@ -2216,7 +2363,8 @@ function validateInstanceSource(source: InstanceSource): void {
       product.productTableSlot < 0 ||
       product.productTableSlot >= 0xffffffff ||
       !Number.isSafeInteger(product.productGeneration) ||
-      product.productGeneration <= 0 ||
+      product.productGeneration < 0 ||
+      (product.productGeneration === 0 && product.productGenerations === undefined) ||
       product.productGeneration >= 0xffffffff ||
       !Number.isSafeInteger(product.assetCount) ||
       product.assetCount <= 0
@@ -2229,10 +2377,15 @@ function validateInstanceSource(source: InstanceSource): void {
     if (product.productTableSlots !== undefined && product.productGenerations !== undefined) {
       assertLength(product.productTableSlots, source.count, "productTableSlots");
       assertLength(product.productGenerations, source.count, "productGenerations");
-      for (let index = 0; index < source.count; index++) {
+      for (let ordinal = 0; ordinal < (selected?.length ?? source.count); ordinal++) {
+        const index = selected?.[ordinal] ?? ordinal;
         const slot = product.productTableSlots[index]!;
         const generation = product.productGenerations[index]!;
-        if (slot >= 0xffffffff || generation === 0 || generation >= 0xffffffff) {
+        if (
+          slot >= 0xffffffff ||
+          (generation === 0 && ((source.flags?.[index] ?? 0) & GPU_INSTANCE_FLAGS.GeometryPending) === 0) ||
+          generation >= 0xffffffff
+        ) {
           throw new RangeError(`Instance Product identity at ${index} is invalid`);
         }
       }
@@ -2288,7 +2441,7 @@ function normalizePatch(
     return delta === 0 ? left - right : delta;
   });
   let write = 0;
-  for (let read = 0; read < orders.length;) {
+  for (let read = 0; read < orders.length; ) {
     const index = indices[orders[read]!]!;
     let lastOrder = orders[read]!;
     read++;
@@ -2391,4 +2544,12 @@ function nextGeneration(value: number): number {
     throw new RangeError("Instance set identity generation exhausted");
   }
   return value + 1;
+}
+
+function metadataBytes(entry: InstanceSetEntry): number {
+  return (
+    entry.physicalSlots.buffer.byteLength +
+    entry.physicalGenerations.buffer.byteLength +
+    entry.lastTransformFrame.buffer.byteLength
+  );
 }

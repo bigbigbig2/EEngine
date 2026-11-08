@@ -318,6 +318,36 @@ MaterialDomain DecodePrimitive(const cgltf_data& data, const cgltf_primitive& pr
     return domain;
 }
 
+void ProtectSiblingContacts(cgltf_data& data, const cgltf_mesh& mesh, std::uint32_t primitive,
+    const std::string& path, MaterialDomain& domain) {
+    std::vector<std::array<float, 3>> contacts;
+    for (std::size_t p = 0u; p < mesh.primitives_count; ++p) {
+        if (p == primitive) continue;
+        const auto& sibling = mesh.primitives[p];
+        const auto* positions = FindAttribute(sibling, cgltf_attribute_type_position);
+        if (!positions) throw std::runtime_error("Sibling primitive has no positions");
+        LoadAccessor(data, positions, path);
+        LoadAccessor(data, sibling.indices, path);
+        std::vector<std::uint8_t> seen(positions->count, 0u);
+        const auto count = sibling.indices ? sibling.indices->count : positions->count;
+        for (std::size_t i = 0u; i < count; ++i) {
+            std::size_t index = i;
+            if (sibling.indices) {
+                cgltf_size at = i;
+                const auto element = ResolveAccessorElement(sibling.indices, at);
+                index = cgltf_accessor_read_index(&element, at);
+            }
+            if (index >= positions->count) throw std::runtime_error("Sibling contact index exceeds source");
+            if (seen[index]) continue;
+            seen[index] = 1u;
+            std::array<float, 3> position;
+            ReadFloat(positions, index, position.data(), 3u);
+            contacts.push_back(position);
+        }
+    }
+    ProtectCanonicalContactsV4(domain, std::move(contacts));
+}
+
 
 struct ParsedSource {
     // JSON storage outlives cgltf's metadata and embedded extras references.
@@ -396,6 +426,28 @@ ParsedSource ParseSource(const std::string& path) {
         buffer.data_free_method = cgltf_data_free_method_memory_free;
     }
     return source;
+}
+
+// A worker admits one immutable source session at a time. Commands are serial
+// within the worker, so cgltf view.data has exactly one writer. The cache is
+// trimmed only between commands, never while an accessor holds its bytes.
+ParsedSource& SourceSession(const std::string& path) {
+    static thread_local std::string currentPath;
+    static thread_local std::unique_ptr<ParsedSource> current;
+    if (!current || currentPath != path) {
+        current = std::make_unique<ParsedSource>(ParseSource(path));
+        currentPath = path;
+    }
+    std::uint64_t retained = 0u;
+    for (std::size_t i = current->data->buffer_views_count; i-- > 0u;) {
+        auto& view = current->data->buffer_views[i];
+        if (!view.data) continue;
+        if (view.size > 64ull * 1024u * 1024u - retained) {
+            current->data->memory.free_func(current->data->memory.user_data, view.data);
+            view.data = nullptr;
+        } else retained += view.size;
+    }
+    return *current;
 }
 
 std::vector<std::array<float, 16>> InstanceMatrices(cgltf_data& data, const cgltf_node& node, const std::string& path) {
@@ -482,8 +534,14 @@ void CollectAccessorViews(const cgltf_accessor* accessor, std::set<const cgltf_b
 
 }  // namespace
 
+void TrimGltfSourceSession(const std::string& path) {
+    // SourceSession's bounded trim retains useful decoded views and the parsed
+    // source dictionary, while releasing oversized views before idle admission.
+    (void)SourceSession(path);
+}
+
 std::string InspectGltfCatalog(const std::string& path) {
-    auto source = ParseSource(path);
+    auto& source = SourceSession(path);
     auto& data = *source.data;
     std::vector<std::uint8_t> used(data.meshes_count, 0u);
     for (std::size_t i = 0u; i < data.nodes_count; ++i)
@@ -509,6 +567,17 @@ std::string InspectGltfCatalog(const std::string& path) {
             std::set<const cgltf_buffer_view*> views;
             CollectAccessorViews(primitive.indices, views);
             for (std::size_t a = 0u; a < primitive.attributes_count; ++a) CollectAccessorViews(primitive.attributes[a].data, views);
+            std::uint64_t boundaryWorkingBytes = 0u;
+            {
+                for (std::size_t sibling = 0u; sibling < mesh.primitives_count; ++sibling) if (sibling != p) {
+                    const auto& other = mesh.primitives[sibling];
+                    const auto* positions = FindAttribute(other, cgltf_attribute_type_position);
+                    if (!positions) throw std::runtime_error("Sibling primitive has no positions");
+                    CollectAccessorViews(positions, views);
+                    CollectAccessorViews(other.indices, views);
+                    boundaryWorkingBytes += positions->count * 17ull;
+                }
+            }
             const auto localView = [&](const cgltf_buffer_view* view) -> std::int64_t {
                 return view ? std::distance(views.begin(), views.find(view)) : -1;
             };
@@ -532,7 +601,8 @@ std::string InspectGltfCatalog(const std::string& path) {
                 metadata.Add(attribute.name); accessorKey(attribute.data);
                 CollectAccessorViews(attribute.data, views);
             }
-            out << "],\"metadataHash\":" << JsonString(Hex(metadata.Finish())) << ",\"views\":[";
+            out << "],\"boundaryWorkingBytes\":" << boundaryWorkingBytes
+                << ",\"metadataHash\":" << JsonString(Hex(metadata.Finish())) << ",\"views\":[";
             bool viewComma = false;
             for (const auto* view : views) {
                 if (viewComma) out << ',';
@@ -571,7 +641,7 @@ std::string InspectGltfCatalog(const std::string& path) {
 }
 
 ImportedSceneV4 ImportGltfPlacements(const std::string& path) {
-    auto source = ParseSource(path);
+    auto& source = SourceSession(path);
     auto& data = *source.data;
     ImportedSceneV4 output;
     for (std::uint32_t n = 0u; n < data.nodes_count; ++n) {
@@ -597,7 +667,7 @@ ImportedSceneV4 ImportGltfPlacements(const std::string& path) {
 }
 
 ImportedSceneV4 ImportGltfCanonical(const std::string& path, GltfImportSelection selection) {
-    auto source = ParseSource(path);
+    auto& source = SourceSession(path);
     auto& data = *source.data;
     std::set<std::uint32_t> used;
     for (std::size_t n = 0u; n < data.nodes_count; ++n)
@@ -627,6 +697,7 @@ ImportedSceneV4 ImportGltfCanonical(const std::string& path, GltfImportSelection
             CanonicalGeometryAsset asset;
             asset.sourceName = (mesh.name ? mesh.name : "mesh") + std::string(":") + std::to_string(p);
             asset.domains.push_back(DecodePrimitive(data, primitive, selection));
+            ProtectSiblingContacts(data, mesh, p, path, asset.domains.back());
             if (selection.emissionMask != kInvalidId) {
                 if ((selection.emissionMask & 3u) != 3u || (selection.emissionMask & ~63u)) throw std::runtime_error("Invalid geometry emission mask");
                 asset.domains.back().emissionMask = std::uint16_t(selection.emissionMask);

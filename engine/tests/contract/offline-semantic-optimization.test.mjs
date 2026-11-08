@@ -1,5 +1,11 @@
 import assert from "node:assert/strict";
-import test from "node:test";
+import test, { after } from "node:test";
+import { AssetCompilerStore } from "../../tools/asset-compiler-store.mjs";
+import { NativeCookerPool } from "../../tools/native-cooker-pool.mjs";
+import { CookedDedicatedWorker } from "../helpers/cooked-dedicated-worker.mjs";
+import { cookedAssetPreparation } from "../../.test-dist/assets/codec/CookedAssetPreparation.js";
+globalThis.Worker = CookedDedicatedWorker;
+after(() => cookedAssetPreparation().dispose());
 import { mkdtemp, readFile, writeFile, stat } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -16,10 +22,10 @@ import { composeAssetReleases } from "../../tools/compose-asset-releases.mjs";
 import { geometryLivenessFixture } from "../helpers/geometry-liveness-fixture.mjs";
 import { installGeometryZstdNodeHost } from "../helpers/geometry-zstd-node-host.mjs";
 import {
-  openOegPackV5,
-  MemoryRangeReadablePackV5,
+  openOegPackV6,
+  MemoryRangeReadablePackV6,
   decodeOegPackPageV5
-} from "../../.test-dist/assets/OegPackV5.js";
+} from "../../.test-dist/assets/OegPackV6.js";
 import {
   decodeGroupHeaderV4,
   decodeMeshletHeaderV4,
@@ -150,27 +156,27 @@ test("dead UV1 and unconsumed authored tangent converge before canonical hash, w
   const a = await compile("dead-a", { uv1: 0, tangent: 1 });
   const b = await compile("dead-b", { uv1: 0.375, tangent: -1 });
   assert.deepEqual(
-    a.compiled.jobs.map((j) => j.canonicalBlob),
-    b.compiled.jobs.map((j) => j.canonicalBlob)
+    a.compiled.jobs.map((j) => j.semanticGeometryHash),
+    b.compiled.jobs.map((j) => j.semanticGeometryHash)
   );
   assert.deepEqual(a.compiled.packs, b.compiled.packs);
   assert.ok(
     b.compiled.jobs.every(
-      (j) => j.reused && j.canonicalReused && j.canonicalExecutions === 0 && j.lodExecutions === 0
+      (j) => j.reused && j.importExecutions === 1 && j.lodExecutions === 0
     )
   );
   const tangentOnly = await compile("dead-tangent-only", { uv1: 0, tangent: -1 });
   assert.deepEqual(
-    tangentOnly.compiled.jobs.map((job) => job.canonicalBlob),
-    a.compiled.jobs.map((job) => job.canonicalBlob)
+    tangentOnly.compiled.jobs.map((job) => job.semanticGeometryHash),
+    a.compiled.jobs.map((job) => job.semanticGeometryHash)
   );
   assert.ok(tangentOnly.compiled.jobs.every((job) => !(job.cookAttributeMask & 4)));
   const liveA = await compile("live-a", { uv1: 0, liveUv1: true });
   const liveB = await compile("live-b", { uv1: 0.375, liveUv1: true });
-  assert.ok(liveA.compiled.jobs.every((j, i) => j.canonicalBlob !== liveB.compiled.jobs[i].canonicalBlob));
+  assert.ok(liveA.compiled.jobs.every((j, i) => j.semanticGeometryHash !== liveB.compiled.jobs[i].semanticGeometryHash));
   assert.ok(
     liveB.compiled.jobs.every(
-      (j) => !j.canonicalReused && !j.reused && j.canonicalExecutions === 1 && j.lodExecutions === 1
+      (j) => !j.reused && j.importExecutions === 1 && j.lodExecutions === 1
     )
   );
   const normal = await compile("normal-tangent", {
@@ -181,7 +187,7 @@ test("dead UV1 and unconsumed authored tangent converge before canonical hash, w
   });
   assert.ok(normal.compiled.jobs.every((job) => job.cookAttributeMask & 4));
   assert.ok(
-    normal.compiled.jobs.every((job, i) => job.canonicalBlob !== liveA.compiled.jobs[i].canonicalBlob)
+    normal.compiled.jobs.every((job, i) => job.semanticGeometryHash !== liveA.compiled.jobs[i].semanticGeometryHash)
   );
   const normalChanged = await compile("normal-uv1-changed", {
     liveUv1: true,
@@ -192,7 +198,7 @@ test("dead UV1 and unconsumed authored tangent converge before canonical hash, w
   });
   assert.ok(
     normalChanged.compiled.jobs.every(
-      (job) => !job.canonicalReused && !job.reused && job.canonicalExecutions === 1 && job.lodExecutions === 1
+      (job) => !job.reused && job.importExecutions === 1 && job.lodExecutions === 1
     )
   );
 });
@@ -258,7 +264,7 @@ test("concrete material changes do not recook geometry and identical domains pre
   assert.deepEqual(a.compiled.packs, b.compiled.packs);
   assert.ok(
     b.compiled.jobs.every(
-      (job) => job.reused && job.canonicalReused && job.canonicalExecutions === 0 && job.lodExecutions === 0
+      (job) => job.reused && job.importExecutions === 1 && job.lodExecutions === 0
     )
   );
   assert.equal(b.compiled.prototypes.length, 1);
@@ -326,10 +332,10 @@ test("changing one primitive rebuilds assembly but reuses sibling LOD domains", 
   assert.equal(b.compiled.jobs[2].lodBlob, a.compiled.jobs[2].lodBlob);
   assert.notEqual(b.compiled.jobs[0].actionKey, a.compiled.jobs[0].actionKey);
   const job = a.compiled.jobs[0],
-    bytes = await readFile(join(root, "cas", "blobs", job.lodBlob.slice(0, 2), job.lodBlob)),
+    bytes = await new AssetCompilerStore(join(root, "cas")).readBlob(job.lodBlob, job.lodBytes),
     domain = join(root, "corrupt.oelod"),
     list = join(root, "corrupt-domains.txt");
-  await writeFile(list, "corrupt.oelod\n");
+
   const invalidMagic = Buffer.from(bytes);
   invalidMagic[0] ^= 1;
   const invalidFormat = Buffer.from(bytes);
@@ -342,6 +348,7 @@ test("changing one primitive rebuilds assembly but reuses sibling LOD domains", 
   invalidCount.writeUInt32LE(bytes.readUInt32LE(120) + 1, 120);
   for (const corrupt of [bytes.subarray(0, bytes.length - 1), invalidMagic, invalidFormat, invalidCount]) {
     await writeFile(domain, corrupt);
+    await writeFile(list, `0\t${corrupt.length}\t${domain}\n`);
     await assert.rejects(
       runNative(NATIVE_COOKER_PATH, [list, "--domain-list", "1", "--out", join(root, "rejected")]),
       /cooked domain/i
@@ -363,43 +370,41 @@ test("domain capacity admits oversized singletons without changing LOD bytes and
   assert.equal(b.prototypes.length, 3, "domains above the grouping target remain complete singleton prototypes");
   assert.equal(b.sourceTriangles, a.compiled.sourceTriangles);
   assert.deepEqual(b.jobs.map((job) => job.lodBlob), a.compiled.jobs.map((job) => job.lodBlob));
-  assert.ok(b.jobs.every((job) => job.canonicalExecutions === 0 && job.lodExecutions === 0));
+  assert.ok(b.jobs.every((job) => job.importExecutions === 1 && job.lodExecutions === 0));
   for (const pack of b.packs) {
-    await runNative(NATIVE_COOKER_PATH, ["validate", join(root, "domain-singletons", pack.uri)]);
+    await openOegPackV6(new MemoryRangeReadablePackV6(await new AssetCompilerStore(join(root, "cas")).readBlob(pack.blob.id, pack.blob.bytes)));
   }
   await assert.rejects(
     compileOfflineGeometry({ ...common, output: join(root, "capacity-cache-reject"), domainCapacityBytes: smallest - 1 }),
     /Cooked domain exceeds capacity/
   );
-  const first = a.compiled.jobs[0];
-  const canonical = join(root, "cas", "blobs", first.canonicalBlob.slice(0, 2), first.canonicalBlob);
-  const lod = join(root, "cas", "blobs", first.lodBlob.slice(0, 2), first.lodBlob);
-  const rejected = join(root, "domain-writer-rejected.oelod");
-  for (const bytes of ["0", "2147483649"]) {
-    await assert.rejects(
-      runNative(NATIVE_COOKER_PATH, [canonical, "--domain-output", rejected, "--domain-bytes", bytes]),
-      /Cooked domain capacity must fit/
-    );
+  const exact = join(root, "domain-exact.oelod"), rejected = join(root, "domain-writer-rejected.oelod");
+  const sourceArgs = [a.input, "--mesh", "0", "--primitive", "0", "--prototype", "1"];
+  const writeDomain = async (target, capacity) => {
+    const budget = 256 * 1024 ** 2, pool = new NativeCookerPool(NATIVE_COOKER_PATH, 1, undefined, budget);
+    const worker = await pool.acquire(budget);
+    try {
+      await worker.run([...sourceArgs, "--prepare-only", "1", "--memory-limit", String(budget)]);
+      return await worker.run([a.input, "--prepared", "1", "--domain-output", target,
+        ...(capacity === undefined ? [] : ["--domain-bytes", String(capacity)]), "--memory-limit", String(budget)]);
+    } finally { worker.release(); await pool.close(); }
+  };
+  await writeDomain(exact);
+  const bytes = (await stat(exact)).size;
+  for (const capacity of ["0"]) {
+    await assert.rejects(writeDomain(rejected, capacity), /Cooked domain capacity must fit/);
   }
-  await assert.rejects(
-    runNative(NATIVE_COOKER_PATH, [canonical, "--domain-output", rejected, "--domain-bytes", String(first.lodBytes - 1)]),
-    /Cooked domain exceeds capacity/
-  );
-  await assert.rejects(stat(rejected), { code: "ENOENT" }, "writer preflight rejects before creating a partial file");
-  const exact = join(root, "domain-exact.oelod");
-  await runNative(NATIVE_COOKER_PATH, [canonical, "--domain-output", exact, "--domain-bytes", String(first.lodBytes)]);
-  assert.deepEqual(await readFile(exact), await readFile(lod), "capacity does not change serialized bytes");
-  const list = join(root, "domain-capacity-list.txt");
-  await writeFile(list, "domain-exact.oelod\n");
-  await assert.rejects(
-    runNative(NATIVE_COOKER_PATH, [list, "--domain-list", "1", "--out", join(root, "domain-reader-rejected"), "--domain-bytes", String(first.lodBytes - 1)]),
-    /Prototype cooked input exceeds domain capacity/
-  );
-  await writeFile(list, "domain-exact.oelod\ndomain-exact.oelod\n");
-  await assert.rejects(
-    runNative(NATIVE_COOKER_PATH, [list, "--domain-list", "1", "--out", join(root, "domain-sum-rejected"), "--domain-bytes", String(first.lodBytes)]),
-    /Prototype cooked input exceeds domain capacity/
-  );
+  const large = join(root, "domain-large-capacity.oelod");
+  await writeDomain(large, 2147483649);
+  assert.deepEqual(await readFile(large), await readFile(exact), "host-sized capacity does not alter serialized geometry");
+  await assert.rejects(writeDomain(rejected, bytes - 1), /Cooked domain exceeds capacity/);
+  await assert.rejects(stat(rejected), { code: "ENOENT" });
+  const list = join(root, "domain-capacity-list.txt"), extent = "0\t" + bytes + "\t" + exact + "\n";
+  await writeFile(list, extent);
+  await assert.rejects(runNative(NATIVE_COOKER_PATH, [list, "--domain-list", "1", "--out", join(root, "domain-reader-rejected"), "--domain-bytes", String(bytes - 1)]), /Prototype cooked input exceeds domain capacity/);
+  await writeFile(list, extent + extent);
+  await assert.rejects(runNative(NATIVE_COOKER_PATH, [list, "--domain-list", "1", "--out", join(root, "domain-sum-rejected"), "--domain-bytes", String(bytes)]), /Prototype cooked input exceeds domain capacity/);
+
 });
 
 test("semantic import keys ignore placements while full snapshots detect dead data and reject publication races", async () => {
@@ -412,7 +417,7 @@ test("semantic import keys ignore placements while full snapshots detect dead da
   assert.notEqual(a.catalog.sourceSnapshot, b.catalog.sourceSnapshot);
   assert.ok(
     b.compiled.jobs.every(
-      (job) => job.canonicalReused && job.reused && job.canonicalExecutions === 0 && job.lodExecutions === 0
+      (job) => job.reused && job.importExecutions === 1 && job.lodExecutions === 0
     )
   );
   assert.notDeepEqual(a.compiled.modelPlacements[0].transform, b.compiled.modelPlacements[0].transform);
@@ -505,36 +510,53 @@ test("semantic accessor hashes exclude dead interleaved fields and padding, not 
   assert.notEqual(a.catalog.sourceSnapshot, b.catalog.sourceSnapshot);
   assert.ok(
     b.compiled.jobs.every(
-      (job) => job.canonicalReused && job.reused && job.canonicalExecutions === 0 && job.lodExecutions === 0
+      (job) => job.reused && job.importExecutions === 1 && job.lodExecutions === 0
     )
   );
   assert.equal(
     b.catalog.metrics.semanticAccessorHashes,
-    1,
-    "one shared position accessor is hashed once across tasks"
+    0,
+    "Native computes canonical identity without a duplicate JS accessor scan"
   );
 });
 
-test("all six live streams preserve authored leaf values and finite parent LOD attributes/error", async () => {
-  const input = join(root, "all-live.glb"),
-    output = join(root, "all-live");
-  await writeFile(input, geometryLivenessFixture(0, true, true).glb);
+for (const smooth of [false, true]) test(`all six live streams preserve leaf attributes and ${smooth ? "simplified parents" : "legal terminal cuts with authored seams"}`, async () => {
+  const input = join(root, `all-live-${smooth}.glb`),
+    output = join(root, `all-live-${smooth}`);
+  await writeFile(input, geometryLivenessFixture(0, true, true, (document, accessor) => {
+    // Continuous color avoids authored face seams pinning every candidate in
+    // this particular simplification fixture. Leaf values still come directly
+    // from these independently read source accessors below.
+    if (!smooth) return;
+    const colors = [];
+    for (let y = 0; y < 40; y++) for (let x = 0; x < 40; x++) {
+      for (const [dx, dy] of [[0, 0], [1, 0], [1, 1], [0, 1]]) colors.push((x + dx) / 40, (y + dy) / 40, 0, 1);
+    }
+    document.meshes[0].primitives[0].attributes.COLOR_0 = accessor(new Float32Array(colors), "VEC4");
+  }).glb);
   const catalog = await readOfflineCatalog(input),
     compiled = await compileOfflineGeometry({ input, output, catalog, cas: join(root, "cas") });
   assert.equal(compiled.jobs[0].cookAttributeMask, 63);
-  assert.ok(compiled.jobs[0].parentVertices > 0);
-  const job = compiled.jobs[0],
-    canonical = await readFile(join(root, "cas", "blobs", job.canonicalBlob.slice(0, 2), job.canonicalBlob));
+  // Independent source GLB accessor oracle, not a retired canonical CAS file.
+  const source = await readFile(input), jsonBytes = source.readUInt32LE(12);
+  const document = JSON.parse(source.subarray(20, 20 + jsonBytes).toString());
+  const binary = 20 + jsonBytes + 8, primitive = document.meshes[0].primitives[0];
+  const attributes = ["POSITION", "NORMAL", "TANGENT", "TEXCOORD_0", "TEXCOORD_1", "COLOR_0"];
+  const widths = [3, 3, 4, 2, 2, 4];
   const authored = new Map();
-  for (let vertex = 0; vertex < canonical.readUInt32LE(40); vertex++) {
-    const at = 80 + vertex * 72;
-    const key = [0, 1, 2].map((axis) => canonical.readFloatLE(at + axis * 4)).join(",");
-    let list = authored.get(key);
-    if (!list) authored.set(key, (list = []));
-    list.push(Array.from({ length: 18 }, (_, word) => canonical.readFloatLE(at + word * 4)));
+  const vertices = document.accessors[primitive.attributes.POSITION].count;
+  for (let vertex = 0; vertex < vertices; vertex++) {
+    const values = attributes.flatMap((name, index) => {
+      const accessor = document.accessors[primitive.attributes[name]], view = document.bufferViews[accessor.bufferView];
+      return Array.from({length: widths[index]}, (_, word) => source.readFloatLE(binary + (view.byteOffset ?? 0) + (accessor.byteOffset ?? 0) + vertex * (view.byteStride ?? widths[index] * 4) + word * 4));
+    });
+    const key = values.slice(0, 3).join(",");
+    let list = authored.get(key); if (!list) authored.set(key, list = []);
+    list.push(values);
   }
-  const packBytes = await readFile(join(output, compiled.packs[0].uri)),
-    pack = await openOegPackV5(new MemoryRangeReadablePackV5(packBytes));
+  const blob = compiled.packs[0].blob;
+  const packBytes = await new AssetCompilerStore(join(root, "cas")).readBlob(blob.id, blob.bytes),
+    pack = await openOegPackV6(new MemoryRangeReadablePackV6(packBytes));
   const oct = (view, at) => {
     let x = view.getInt16(at, true) / 32767,
       y = view.getInt16(at + 2, true) / 32767,
@@ -612,7 +634,7 @@ test("all six live streams preserve authored leaf values and finite parent LOD a
                 sign === -1,
               "parent tangent basis preserves mirrored UV1 handedness"
             );
-            // WithUpdate optimizes position and attributes independently. The
+            // The selected simplifier preserves the live attribute objective. The
             // invariant is the two live UV maps' mirrored relationship, not
             // bit-exact UV == new position / 40 after lossy simplification.
             assert.ok(
@@ -642,5 +664,6 @@ test("all six live streams preserve authored leaf values and finite parent LOD a
     }
   }
   assert.equal(leafTriangles, 3200);
-  assert.ok(parentTriangles > 0);
+  if (smooth) assert.ok(parentTriangles > 0, "continuous attributes must exercise the coarse encoding path");
+  else assert.ok(pack.assets.every(asset => asset.rootNodeCount > 0 && asset.bootstrapPageCount > 0), "terminal cuts retain complete bootstrap coverage");
 });

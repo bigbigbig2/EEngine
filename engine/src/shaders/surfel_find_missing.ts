@@ -7,12 +7,11 @@ import { surfelVisibilityWgsl } from "./surfel_visibility.js";
  * Exactly one winner per 8x8 tile. Only winners copy lifecycle/parent state. */
 export function surfelFindMissingWgsl(
   layout: SurfelGiPoolLayout,
-  cascades: number,
-  product: boolean
+  cascades: number
 ): string {
   const cells = 32768 * cascades;
   return /* wgsl */ `
-${surfelVisibilityWgsl(product)}
+${surfelVisibilityWgsl()}
 ${surfelGiPoolWgsl(layout)}
 ${SURFEL_GRID_MATH_WGSL}
 @group(1) @binding(1) var<storage, read> previous_grid: array<u32>;

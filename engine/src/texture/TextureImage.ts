@@ -1,3 +1,4 @@
+import { ChangeSignal } from "../core/Signal.js";
 /**
  * TextureImage：负责纹理数据、采样参数和 GPU 纹理资源管理。
  */
@@ -14,13 +15,21 @@ export interface Sampler2DLike {
 }
 
 export class TextureImage {
+  readonly onChanged = new ChangeSignal();
+  private colorSpace = 2;
+  get color_space(): number {
+    return this.colorSpace;
+  }
+  set color_space(value: number) {
+    if (value === this.colorSpace) return;
+    this.colorSpace = value;
+    this.onChanged.send1(this);
+  }
   #id = nextTextureImageId++;
 
   get id(): number {
     return this.#id;
   }
-
-  color_space = 2;
 
   #dataType: string = DataType.Uint8;
 
@@ -126,7 +135,7 @@ export class TextureImage {
     dataType: string,
     width = 1,
     height = 1,
-    depth = 1,
+    depth = 1
   ): TextureImage {
     const i = new TextureImage();
     i.#source = e;
@@ -174,7 +183,7 @@ Object.defineProperty(TextureImage.prototype, "isTextureImage", {
     return true;
   },
   enumerable: false,
-  configurable: true,
+  configurable: true
 });
 
 export { TextureImage as TextureImageStub };

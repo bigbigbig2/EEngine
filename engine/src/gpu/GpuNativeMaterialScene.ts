@@ -18,10 +18,10 @@ import {
   nativeSurfaceMaterialGraph,
   nativeSurfaceBindingGroups,
   nativeSurfacePublicationDescriptors,
+  type NativeSurfaceShaderProfile,
   type NativeSurfaceCostSlice
 } from "../shaders/native_surface.js";
-import { nativeVisibilityShader } from "../shaders/native_visibility.js";
-import { nativeVisibilityPipelineDescriptor } from "../render/surface/NativeVisibilityPass.js";
+import { prepareNativePacketPipelines } from "./NativePacketPipelines.js";
 import type { NativeSurfaceRoute } from "../render/surface/NativeSurface.js";
 import type { Texture } from "../texture/Texture.js";
 import type { GraphicsContext } from "./GraphicsContext.js";
@@ -142,6 +142,11 @@ export class GpuNativeMaterialScene {
   private readonly listeners = new Set<() => void>();
   // One immutable code/resource binding per authored material source. Numeric
   // frame inputs remain live and are checked separately by snapshot().
+  private readonly materialProfiles: readonly Readonly<{
+    unlit: boolean;
+    masked: boolean;
+    emissive: boolean;
+  }>[];
   private readonly materialBindings: (MaterialBindingSnapshot | undefined)[] = [];
   private nextRevision = 1;
   private dirty = true;
@@ -163,7 +168,6 @@ export class GpuNativeMaterialScene {
     private readonly mipRanges: ReadonlyMap<Texture, readonly [number, number]>,
     private readonly texturePublications: ReadonlyMap<Texture, TextureSurfacePublication>,
     command: GPUCommandContext,
-    private readonly productGeometry: boolean,
     private readonly physicalSun: boolean,
     initialReflectionProfile: SssrProfile = "off",
     surfelGi = false,
@@ -174,6 +178,13 @@ export class GpuNativeMaterialScene {
     if (command.closed || command.device !== graphics.device) {
       throw new Error("Native scene publication requires its open upload transaction");
     }
+    this.materialProfiles = materialSources.map(({ material }) =>
+      Object.freeze({
+        unlit: material.is_unlit,
+        masked: material.transparency_mode === TransparencyMode.AlphaTested,
+        emissive: material.texture_emissive !== undefined
+      })
+    );
     const graphs = materialSources.map((source) => source.graph);
     this.products = graphs.some((graph) =>
       graph.productReads?.some((read) => read.field.constant === undefined)
@@ -194,28 +205,46 @@ export class GpuNativeMaterialScene {
       for (const source of materialSources)
         this.detachMutations.push(observeNativeMaterial(source.material, changed));
       const residency = graphics.texture_residency;
-      if (residency?.onPublicationChanged)
+      // A texture-free native publication has no dependency on unrelated model
+      // texture-directory generations. Resnapshotting it on every arrival
+      // blocks committed frames while the next world is being prepared.
+      if (residency?.onPublicationChanged && materialSources.some((source) =>
+        source.textureRefs.size > 0 || source.graph.samples.length > 0 ||
+        source.graph.productReads?.some((read) => read.field.constant === undefined)))
         this.detachMutations.push(residency.onPublicationChanged.subscribe(changed));
       this.reflections = initialReflectionProfile;
       this.vsmFilter = initialVsmFilter;
       this.ambientOcclusion = initialAmbientOcclusion;
       this.surfelGiEnabled = surfelGi;
-      const initial = this.snapshot();
+      let initial: Snapshot | undefined;
       this.dirty = false;
-      this.candidate = initial;
-      this.ready = Promise.all([initial.publication.ready, this.prepareRasterPrograms(initial)]).then(() => {
-        if (this.stopped) {
-          throw new Error("Native scene publication stopped during pipeline preparation");
+      this.ready = (async () => {
+        const iterator = this.snapshotSteps();
+        for (;;) {
+          if (this.stopped) throw new Error("Native scene publication stopped during preparation");
+          const step = iterator.next();
+          if (step.done) { initial = step.value; break; }
+          // Yield CPU preparation only. Committed worlds remain drawable;
+          // no GPU submission, partial material publication or readback.
+          await new Promise<void>((resolve) => setTimeout(resolve, 0));
         }
+        if (this.stopped) {
+          initial.publication.abort();
+          throw new Error("Native scene publication stopped during preparation");
+        }
+        this.candidate = initial;
+        await Promise.all([initial.publication.ready, this.prepareRasterPrograms(initial)]);
+        if (this.stopped) throw new Error("Native scene publication stopped during pipeline preparation");
         initial.ready = true;
-      });
+      })();
       void this.ready.catch(() => undefined);
       command.onBeforeFinish.addOne(() => {
-        if (!initial.ready || this.stopped) {
+        if (!initial?.ready || this.stopped) {
           throw new Error("Native scene programs must be ready before upload submission");
         }
       });
       command.onFinished.addOne(() => {
+        if (!initial) throw new Error("Native material preparation did not finish");
         initial.publication.commit();
         this.active = initial;
         this.candidate = null;
@@ -265,9 +294,7 @@ export class GpuNativeMaterialScene {
     const publication = snapshot.publication.retainQuery();
     let textures: TextureQueryLease;
     try {
-      textures = this.graphics.texture_residency.retainQuery(
-        this.materialSources.map((source) => source.material)
-      );
+      textures = this.graphics.texture_residency.retainQuery(this.texturePublications);
     } catch (error) {
       publication.release();
       throw error;
@@ -498,23 +525,30 @@ export class GpuNativeMaterialScene {
   }
 
   private snapshot(previous?: Snapshot): Snapshot {
+    const iterator = this.snapshotSteps(previous);
+    for (;;) {
+      const step = iterator.next();
+      if (step.done) return step.value;
+    }
+  }
+
+  private *snapshotSteps(previous?: Snapshot): Generator<void, Snapshot> {
     const bindings: NativeMaterialBindings[] = [];
     const unlit: boolean[] = [];
     const sources: Omit<NativeMaterialPublicationSource, "bindingSet" | "descriptor">[] = [];
     const values: Float32Array<ArrayBuffer>[] = [];
     const giMaterials: NativeSceneGiMaterial[] = [];
     const bindingSets = this.bindingSets();
-    const resolved = this.materialSources.map((source) => {
+    const resolved = this.materialSources.map((source, sourceIndex) => {
       const set = bindingSets.find((set) => set.id === source.textureBindingSetId);
       if (!set) throw new Error("Native material texture set is not resident");
-      const graph = nativeSurfaceMaterialGraph(source.graph, source.material.is_unlit);
+      const graph = nativeSurfaceMaterialGraph(source.graph, this.materialProfiles[sourceIndex]!.unlit);
       const groups = nativeSurfaceBindingGroups([], {
         compact: true,
-        productGeometry: this.productGeometry,
         reactive: true,
         finalPixel: true,
-        unlit: source.material.is_unlit,
-        physicalSun: this.physicalSun && !source.material.is_unlit
+        unlit: this.materialProfiles[sourceIndex]!.unlit,
+        physicalSun: this.physicalSun && !this.materialProfiles[sourceIndex]!.unlit
       });
       const providers = groups.reduce((sum, group) => sum + group.filter((entry) => entry.texture).length, 0);
       const productTextures = graph.productReads?.some((read) => read.field.constant === undefined) ? 1 : 0;
@@ -544,10 +578,9 @@ export class GpuNativeMaterialScene {
     const coverageProfiles = planNativeMaterialPhysicalBanks(
       resolved.map((entry, index) => {
         const source = this.materialSources[index]!;
-        const graph =
-          source.material.transparency_mode === TransparencyMode.AlphaTested
-            ? nativeMaterialCoverageProgram(source.graph)
-            : undefined;
+        const graph = this.materialProfiles[index]!.masked
+          ? nativeMaterialCoverageProgram(source.graph)
+          : undefined;
         return {
           banks: graph
             ? nativeMaterialRequiredBanks(graph, entry.set, source.textureRefs, this.texturePublications)
@@ -560,7 +593,12 @@ export class GpuNativeMaterialScene {
         };
       })
     );
+    let sliceAt = performance.now();
     for (let sourceIndex = 0; sourceIndex < this.materialSources.length; sourceIndex++) {
+      if (sourceIndex !== 0 && sourceIndex % 16 === 0 && performance.now() - sliceAt >= 2) {
+        yield;
+        sliceAt = performance.now();
+      }
       const source = this.materialSources[sourceIndex]!;
       const set = bindingSets.find((set) => set.id === source.textureBindingSetId);
       if (set === undefined) {
@@ -601,7 +639,7 @@ export class GpuNativeMaterialScene {
       const inputs = inputsFor(program);
       const constants = nativeMaterialParameters(program, parameters);
       if (this.surfelGiEnabled) {
-        const masked = source.material.transparency_mode === TransparencyMode.AlphaTested;
+        const masked = this.materialProfiles[sourceIndex]!.masked;
         const binding = createNativeGiBindings(
           {
             graph: source.graph,
@@ -625,7 +663,7 @@ export class GpuNativeMaterialScene {
             materialSlot: source.materialSlot,
             binding,
             constants: giConstants,
-            unlit: source.material.is_unlit,
+            unlit: this.materialProfiles[sourceIndex]!.unlit,
             viewDependent: binding.program.inputs.some((input) => input.domain === "view"),
             ...(masked ? { alphaCutoff: source.material.alpha_cutoff } : {})
           })
@@ -642,8 +680,8 @@ export class GpuNativeMaterialScene {
       data.set(constants);
       data[constants.length] = Math.max(0, Math.min(1, source.material.alpha_cutoff));
       data[constants.length + 1] =
-        Number(source.material.transparency_mode === TransparencyMode.AlphaTested) |
-        (Number(source.material.texture_emissive !== undefined) << 1);
+        Number(this.materialProfiles[sourceIndex]!.masked) |
+        (Number(this.materialProfiles[sourceIndex]!.emissive) << 1);
       data.set(inputs, constants.length + 2);
       data.set(coverageConstants, mainLength);
       if (coverageInputs) data.set(coverageInputs, mainLength + coverageConstants.length);
@@ -652,7 +690,7 @@ export class GpuNativeMaterialScene {
       }
       values.push(data);
       bindings.push(bound);
-      unlit.push(source.material.is_unlit);
+      unlit.push(this.materialProfiles[sourceIndex]!.unlit);
       const oldIndex =
         previous?.sources[sourceIndex]?.materialSlot === source.materialSlot
           ? sourceIndex
@@ -701,8 +739,8 @@ export class GpuNativeMaterialScene {
           : {}),
         raster: {
           alphaCutoff: data[constants.length]!,
-          alphaMask: source.material.transparency_mode === TransparencyMode.AlphaTested,
-          hasEmissiveTexture: source.material.texture_emissive !== undefined
+          alphaMask: this.materialProfiles[sourceIndex]!.masked,
+          hasEmissiveTexture: this.materialProfiles[sourceIndex]!.emissive
         }
       });
     }
@@ -710,7 +748,8 @@ export class GpuNativeMaterialScene {
       this.reflections === "off"
         ? "off"
         : this.materialSources.some(
-              (source) => !source.material.is_unlit && !appearanceCoatIsAbsent(source.graph)
+              (source, sourceIndex) =>
+                !this.materialProfiles[sourceIndex]!.unlit && !appearanceCoatIsAbsent(source.graph)
             )
           ? "base-coat"
           : "base";
@@ -767,32 +806,43 @@ export class GpuNativeMaterialScene {
     });
     const binKeys = new Set(
       routedSources.map(
-        (source, index) =>
-          `${source.program.key}/${source.bindingSet}/${this.materialSources[index]!.material.is_unlit}`
+        (source, index) => `${source.program.key}/${source.bindingSet}/${this.materialProfiles[index]!.unlit}`
       )
     );
-    const complete = routedSources.map((source, index) => ({
-      ...source,
-      ...nativeSurfacePublicationDescriptors(
-        source.program,
-        bindings[index]!.layoutEntries,
-        {
-          compact: binKeys.size > 1,
-          reflections,
-          productGeometry: this.productGeometry,
-          unlit: this.materialSources[index]!.material.is_unlit,
-          reactive: true,
-          finalPixel: true,
-          surfelGi: this.surfelGiEnabled,
-          localLights: this.localLights,
-          vsmFilter: this.vsmFilter,
-          ambientOcclusion: this.ambientOcclusion,
-          physicalSun: this.physicalSun && !this.materialSources[index]!.material.is_unlit,
-          costSlice: this.graphics.diagnosticExperiment.nativeCostSlice
-        },
-        this.graphics.device.limits
-      )
-    }));
+    // One composed shader descriptor per exact code/layout/profile in this
+    // candidate. Material constants/resources still publish independently.
+    // A streamed model must not compose/stringify a ~100KB Surface shader for
+    // every unchanged material in the newly admitted complete world.
+    const descriptors = new Map<string, Map<string,
+      ReturnType<typeof nativeSurfacePublicationDescriptors>>>();
+    const complete = routedSources.map((source, index) => {
+      const profile: NativeSurfaceShaderProfile = {
+        compact: binKeys.size > 1,
+        reflections,
+        unlit: this.materialProfiles[index]!.unlit,
+        reactive: true,
+        finalPixel: true,
+        surfelGi: this.surfelGiEnabled,
+        localLights: this.localLights,
+        vsmFilter: this.vsmFilter,
+        ambientOcclusion: this.ambientOcclusion,
+        physicalSun: this.physicalSun && !this.materialProfiles[index]!.unlit,
+        costSlice: this.graphics.diagnosticExperiment.nativeCostSlice
+      };
+      let variants = descriptors.get(source.program.key);
+      if (!variants) {
+        variants = new Map();
+        descriptors.set(source.program.key, variants);
+      }
+      const key = JSON.stringify([bindings[index]!.layoutEntries, profile]);
+      let descriptor = variants.get(key);
+      if (!descriptor) {
+        descriptor = nativeSurfacePublicationDescriptors(source.program,
+          bindings[index]!.layoutEntries, profile, this.graphics.device.limits);
+        variants.set(key, descriptor);
+      }
+      return { ...source, ...descriptor };
+    });
     const publication = new GpuNativeMaterialPublication(
       this.graphics.device,
       this.graphics.appearance_programs,
@@ -805,7 +855,7 @@ export class GpuNativeMaterialScene {
         ...bin,
         materialEntries: bindings[sourceIndex]!.entries,
         frameInputs: new Float32Array(Math.max(1, complete[sourceIndex]!.program.inputCount) * 4),
-        unlit: this.materialSources[sourceIndex]!.material.is_unlit
+        unlit: this.materialProfiles[sourceIndex]!.unlit
       };
     });
     return {
@@ -822,9 +872,7 @@ export class GpuNativeMaterialScene {
       unlit,
       routes,
       hasLit: routes.some((route) => !route.unlit),
-      hasMask: this.materialSources.some(
-        (source) => source.material.transparency_mode === TransparencyMode.AlphaTested
-      ),
+      hasMask: this.materialProfiles.some((profile) => profile.masked),
       viewDependentCoverage: complete.some(
         (source) =>
           source.raster?.alphaMask &&
@@ -849,11 +897,11 @@ export class GpuNativeMaterialScene {
     // mutable residency inputs below are compared by exact values and physical
     // object identity, never a hash or a frame number. No GPU resource is owned
     // by this CPU memo; replacement/loss still belongs to the existing owners.
-    const mask = source.material.transparency_mode === TransparencyMode.AlphaTested;
+    const mask = this.materialProfiles[index]!.masked;
     const identity: unknown[] = [
       source.graph,
       mask,
-      source.material.is_unlit,
+      this.materialProfiles[index]!.unlit,
       set.id,
       set.generation,
       this.products,
@@ -898,7 +946,7 @@ export class GpuNativeMaterialScene {
       ...(this.products ? { packedProducts: this.products } : {}),
       obtainSampler: (descriptor: GPUSamplerDescriptor) => this.graphics.samplers.obtain(descriptor)
     };
-    const shadingGraph = nativeSurfaceMaterialGraph(source.graph, source.material.is_unlit);
+    const shadingGraph = nativeSurfaceMaterialGraph(source.graph, this.materialProfiles[index]!.unlit);
     const bound = createNativeMaterialBindings({
       ...bindingSource,
       graph: shadingGraph,
@@ -941,7 +989,7 @@ export class GpuNativeMaterialScene {
     if (!snapshot || this.stopped) {
       throw new Error("Native shadow preparation requires a live scene");
     }
-    await prepareVsmGeometryProfile(this.graphics, snapshot.publication, this.productGeometry, pageCapacity);
+    await prepareVsmGeometryProfile(this.graphics, snapshot.publication, pageCapacity);
   }
 
   /** Explicit retry after reporting a candidate error; the committed publication
@@ -960,19 +1008,7 @@ export class GpuNativeMaterialScene {
   }
 
   private async prepareRasterProfile(snapshot: Snapshot): Promise<void> {
-    const jobs: Promise<GPURenderPipeline>[] = [];
-    for (const rasterClass of snapshot.publication.rasterClasses) {
-      const shader = nativeVisibilityShader(rasterClass.program, rasterClass.layoutEntries, {
-        partitioned: true,
-        productGeometry: this.productGeometry
-      });
-      for (const cullMode of ["back", "none"] as const) {
-        jobs.push(
-          this.graphics.render_pipelines.prepare(nativeVisibilityPipelineDescriptor(shader, cullMode))
-        );
-      }
-    }
-    await Promise.all(jobs);
+    await prepareNativePacketPipelines(this.graphics, snapshot.publication);
   }
 
   release(command: GPUCommandContext): void {

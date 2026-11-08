@@ -13,6 +13,7 @@ import {
 import {
   GPU_SHADING_MATERIAL_ABI_VERSION,
   GPU_SHADING_MATERIAL_FLAGS,
+  GPU_SHADING_MATERIAL_HEADER_OFFSETS,
   GPU_SHADING_MATERIAL_RECORD_STRIDE,
   GPU_SHADING_TEXTURE_ROUTES_PER_MATERIAL,
   GPU_SHADING_TEXTURE_ROUTE_STRIDE,
@@ -88,6 +89,16 @@ interface ResidentPublication {
   state: "pending" | "resident" | "pending-release" | "retiring" | "aborted" | "released";
 }
 
+interface EncodedMaterial {
+  readonly canonical: CanonicalMaterial;
+  readonly bindingSet: number;
+  readonly witness: readonly number[];
+  readonly material: Uint8Array;
+  readonly routes: Uint8Array;
+  readonly textureFallback: boolean;
+  readonly samplerFallback: boolean;
+}
+
 const STAGE_RUNTIME = new WeakMap<
   object,
   {
@@ -103,6 +114,9 @@ const STAGE_RUNTIME = new WeakMap<
  * so material-only deduplication is not a valid GPU identity.
  */
 export class GpuMaterialStore {
+  // Pure immutable encoding, at most one entry per material/program. This
+  // owns no GPU slot, resource, generation, publication or retirement fence.
+  private readonly encodings = new WeakMap<StandardMaterial, Map<number, EncodedMaterial>>();
   private readonly appearanceVersions = new WeakMap<
     StandardMaterial,
     ReadonlyMap<string, { readonly key: string; readonly version: number }>
@@ -157,7 +171,10 @@ export class GpuMaterialStore {
         );
     });
     const generation = nextGeneration(this.committedGeneration);
-    const slots = Object.freeze(associations.map(() => this.freeSlots.pop()!));
+    // Association order is independent of slot order. Sorting just the newly
+    // reserved slots also coalesces recycled publications without moving any
+    // live record or waiting for a fence.
+    const slots = Object.freeze(associations.map(() => this.freeSlots.pop()!).sort((a, b) => a - b));
     const handle = Object.freeze({}) as GpuMaterialStageHandle;
     const publication: ResidentPublication = {
       handle,
@@ -186,12 +203,54 @@ export class GpuMaterialStore {
     command.onAborted.addOne(rollback);
 
     try {
+      const materialBytes = new Uint8Array(associations.length * GPU_SHADING_MATERIAL_RECORD_STRIDE);
+      const routeStride = GPU_SHADING_TEXTURE_ROUTES_PER_MATERIAL * GPU_SHADING_TEXTURE_ROUTE_STRIDE;
+      const routeBytes = new Uint8Array(associations.length * routeStride);
       for (let index = 0; index < associations.length; index++) {
         const association = associations[index]!;
         const canonical = canonicalMaterials[index]!;
-        const liveTextures = new Set(canonical.appearance.samples.map((sample) => sample.binding.texture));
-        const slot = slots[index]!;
         const textureRefs = textureRefsByMaterial.get(association.material)!;
+        const witness: number[] = [association.textureBindingSetId];
+        for (const sample of canonical.appearance.samples) {
+          const texture = sample.binding.texture;
+          const range = textureMipRanges?.get(texture);
+          const surface = surfacePublications?.get(texture);
+          witness.push(
+            textureRefs.get(texture) ?? GPU_MATERIAL_VISIBILITY_INVALID_TEXTURE,
+            range?.[0] ?? -1,
+            range?.[1] ?? -1,
+            surface?.slot ?? 0,
+            surface?.revision ?? 0
+          );
+        }
+        const cached = this.encodings.get(association.material)?.get(association.programId);
+        const slot = slots[index]!;
+        if (
+          cached?.canonical === canonical &&
+          cached.witness.length === witness.length &&
+          cached.witness.every((value, at) => value === witness[at])
+        ) {
+          const materialOffset = index * GPU_SHADING_MATERIAL_RECORD_STRIDE;
+          materialBytes.set(cached.material, materialOffset);
+          const header = new DataView(
+            materialBytes.buffer,
+            materialOffset,
+            GPU_SHADING_MATERIAL_RECORD_STRIDE
+          );
+          header.setUint32(GPU_SHADING_MATERIAL_HEADER_OFFSETS.materialGeneration, generation, true);
+          header.setUint32(GPU_SHADING_MATERIAL_HEADER_OFFSETS.textureGeneration, generation, true);
+          header.setUint32(GPU_SHADING_MATERIAL_HEADER_OFFSETS.publicationRevision, generation, true);
+          routeBytes.set(cached.routes, index * routeStride);
+          const routes = new DataView(routeBytes.buffer, index * routeStride, routeStride);
+          for (let route = 0; route < GPU_SHADING_TEXTURE_ROUTES_PER_MATERIAL; route++) {
+            routes.setUint32(route * GPU_SHADING_TEXTURE_ROUTE_STRIDE + 4, generation, true);
+            routes.setUint32(route * GPU_SHADING_TEXTURE_ROUTE_STRIDE + 8, generation, true);
+          }
+          writeSet(this.textureFallbackSlots, slot, cached.textureFallback);
+          writeSet(this.samplerFallbackSlots, slot, cached.samplerFallback);
+          continue;
+        }
+        const liveTextures = new Set(canonical.appearance.samples.map((sample) => sample.binding.texture));
         const textureRef = (texture: Texture | undefined): number =>
           texture === undefined || !liveTextures.has(texture)
             ? GPU_MATERIAL_VISIBILITY_INVALID_TEXTURE
@@ -233,13 +292,7 @@ export class GpuMaterialStore {
           source.packed,
           packGpuClosureMaterial(association.material, canonical, textureRefs, textureMipRanges)
         );
-        command.writeBuffer(
-          this.materialRecords,
-          slot * GPU_SHADING_MATERIAL_RECORD_STRIDE,
-          packed.buffer,
-          packed.byteOffset,
-          packed.byteLength
-        );
+        materialBytes.set(packed, index * GPU_SHADING_MATERIAL_RECORD_STRIDE);
         const routeRefs = [
           source.packed.textureRef,
           source.packed.normalTextureRef,
@@ -280,18 +333,45 @@ export class GpuMaterialStore {
             residencyRevision: publication?.revision ?? 0,
             samplingSignature: routeSignature
           });
-          const routeSlot = slot * GPU_SHADING_TEXTURE_ROUTES_PER_MATERIAL + routeIndex;
-          command.writeBuffer(
-            this.textureRouteRecords,
-            routeSlot * GPU_SHADING_TEXTURE_ROUTE_STRIDE,
-            route.buffer,
-            route.byteOffset,
-            route.byteLength
-          );
+          routeBytes.set(route, index * routeStride + routeIndex * GPU_SHADING_TEXTURE_ROUTE_STRIDE);
         }
         writeSet(this.textureFallbackSlots, slot, source.textureFallback);
         writeSet(this.samplerFallbackSlots, slot, source.samplerFallback);
+        let encodings = this.encodings.get(association.material);
+        if (!encodings) this.encodings.set(association.material, (encodings = new Map()));
+        encodings.set(association.programId, {
+          canonical,
+          bindingSet: association.textureBindingSetId,
+          witness,
+          material: packed,
+          routes: routeBytes.slice(index * routeStride, (index + 1) * routeStride),
+          textureFallback: source.textureFallback,
+          samplerFallback: source.samplerFallback
+        });
       }
+      // One upload allocation/write for the complete immutable publication.
+      // Copy contiguous slot runs, preserving holes and other live owners.
+      // Encoder abort discards all copies; no pending values reach old worlds.
+      const regions: { destination: GPUBuffer; destinationOffset: number; bytes: Uint8Array }[] = [];
+      for (let first = 0; first < slots.length; ) {
+        let end = first + 1;
+        while (end < slots.length && slots[end] === slots[end - 1]! + 1) end++;
+        regions.push({
+          destination: this.materialRecords,
+          destinationOffset: slots[first]! * GPU_SHADING_MATERIAL_RECORD_STRIDE,
+          bytes: materialBytes.subarray(
+            first * GPU_SHADING_MATERIAL_RECORD_STRIDE,
+            end * GPU_SHADING_MATERIAL_RECORD_STRIDE
+          )
+        });
+        regions.push({
+          destination: this.textureRouteRecords,
+          destinationOffset: slots[first]! * routeStride,
+          bytes: routeBytes.subarray(first * routeStride, end * routeStride)
+        });
+        first = end;
+      }
+      command.uploadRegions(regions);
       command.onFinished.addOne(() => {
         if (publication.state !== "pending") return;
         publication.state = "resident";
@@ -418,18 +498,20 @@ export class GpuMaterialStore {
           `GpuMaterialStore is missing TextureBindingSet routing for '${association.material.name}'`
         );
       }
-      const source = materialVisibilitySource(
-        association.material,
-        GPU_MATERIAL_VISIBILITY_INVALID_TEXTURE,
-        0,
-        association.textureBindingSetId
-      );
       let canonical = compiled.get(association.material);
       if (canonical === undefined) {
         canonical = compileCanonicalMaterial(association.material);
         compiled.set(association.material, canonical);
       }
       result.push(canonical);
+      const cached = this.encodings.get(association.material)?.get(association.programId);
+      if (cached?.canonical === canonical && cached.bindingSet === association.textureBindingSetId) continue;
+      const source = materialVisibilitySource(
+        association.material,
+        GPU_MATERIAL_VISIBILITY_INVALID_TEXTURE,
+        0,
+        association.textureBindingSetId
+      );
       // Header validation is deliberately part of preflight, before slots are reserved.
       packGpuShadingMaterialRecord(
         {

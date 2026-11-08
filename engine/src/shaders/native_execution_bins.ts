@@ -1,11 +1,11 @@
 import { nativePublicationAccessors } from "../gpu/NativePublicationAbi.js";
-import { GPU_MESHLET_RASTER_WORK_WGSL } from "../gpu/GpuMeshletRasterWorkAbi.js";
 import { GPU_VISIBILITY_KEY_WGSL } from "../gpu/GpuVisibilityKeyAbi.js";
 import { GPU_INSTANCE_RECORD_WGSL } from "../gpu/GpuInstanceAbi.js";
 import { GPU_FRAME_INSTANCE_WGSL } from "../gpu/GpuFrameInstanceAbi.js";
 import { NATIVE_MATERIAL_DIRECTORY_WGSL } from "../gpu/GpuNativeMaterialPublication.js";
 import { FINAL_PIXEL_DIRECTORY_WGSL } from "../gpu/FinalPixelAbi.js";
 import { nativeTemporalSeedWgsl } from "./native_temporal_seed.js";
+import { RESIDENT_WINNER_WORK_WGSL } from "../gpu/ResidentClusterAbi.js";
 
 /** One 12B tile record with an exact 64-bit coverage mask. Bin metadata
  * retains the 32B indirect ABI; counts/dispatches now count tiles, not pixels. */
@@ -17,10 +17,10 @@ export const NATIVE_EXECUTION_SHARED_BYTES = 2064;
 
 export function nativeExecutionClassifyWgsl(finalPixel = false): string {
   return /* wgsl */ `
-${GPU_MESHLET_RASTER_WORK_WGSL}
 ${GPU_VISIBILITY_KEY_WGSL}
 ${GPU_INSTANCE_RECORD_WGSL}
 ${GPU_FRAME_INSTANCE_WGSL}
+${RESIDENT_WINNER_WORK_WGSL}
 ${finalPixel ? FINAL_PIXEL_DIRECTORY_WGSL : NATIVE_MATERIAL_DIRECTORY_WGSL}
 ${
   finalPixel
@@ -36,7 +36,7 @@ struct BinSettings {
 }
 @group(0) @binding(0) var<uniform> settings: BinSettings;
 @group(0) @binding(1) var visibility: texture_2d<u32>;
-@group(0) @binding(2) var<storage, read> meshlet_work: EEngineMeshletWorkQueueRead;
+@group(0) @binding(2) var<storage, read> geometry_frame: ViewClusterQueueRead;
 @group(0) @binding(3) var<storage, read> instances: array<EEngineFrameInstanceRecord>;
 @group(0) @binding(4) var<storage, read> materials: array<u32>;
 ${nativePublicationAccessors("materials")}
@@ -44,7 +44,7 @@ ${nativePublicationAccessors("materials")}
 @group(0) @binding(6) var<storage, read_write> scratch: array<atomic<u32>>;
 @group(0) @binding(7) var<storage, read_write> queue: array<u32>;
 var<workgroup> tile_keys: array<u32, 64>;
-var<workgroup> primitive_keys: array<u32, 64>;
+var<workgroup> primitive_keys: array<vec2u, 64>;
 var<workgroup> mixed: atomic<u32>;
 var<workgroup> primitive_mixed: atomic<u32>;
 var<workgroup> uniform_mixed: u32;
@@ -52,7 +52,7 @@ var<workgroup> uniform_mixed: u32;
 var<workgroup> local_keys: array<atomic<u32>, 128>;
 var<workgroup> local_low: array<atomic<u32>, 128>;
 var<workgroup> local_high: array<atomic<u32>, 128>;
-fn winner_bin(pixel: vec2u, key: u32) -> vec2u {
+fn winner_bin(pixel: vec2u, key: vec2u) -> vec2u {
   if pixel.x >= settings.width || pixel.y >= settings.height {
     return vec2u(0xffffffffu, 0u);
   }
@@ -61,21 +61,20 @@ fn winner_bin(pixel: vec2u, key: u32) -> vec2u {
     return vec2u(0xffffffffu, 0u);
   }
   if decoded.valid == 0u || settings.generation == 0u ||
-      meshlet_work.header.generation != settings.generation ||
-      decoded.meshlet_work_slot >= min(meshlet_work.header.written_count,
-        min(meshlet_work.header.capacity, arrayLength(&meshlet_work.elements))) {
+      geometry_frame.control.generation != settings.generation || geometry_frame.control.status != 0u ||
+      decoded.instance_slot >= arrayLength(&instances) {
     return vec2u(0xffffffffu, 1u);
   }
-  let work = meshlet_work.elements[decoded.meshlet_work_slot];
-  if work.instance_slot >= arrayLength(&instances) ||
-      work.material_slot_or_range >= native_material_count() {
+  let instance_slot = decoded.instance_slot;
+  let material_slot = instances[instance_slot].source.material_handle;
+  if material_slot >= native_material_count() {
     return vec2u(0xffffffffu, 1u);
   }
-  if instances[work.instance_slot].generation != settings.generation {
+  if instances[instance_slot].generation != settings.generation {
     return vec2u(0xffffffffu, 1u);
   }
   // MeshletWork is the resolved material owner, including multi-material meshes.
-  let material = native_material_entry(work.material_slot_or_range);
+  let material = native_material_entry(material_slot);
   let bin = material.execution_bin;
   if material.program_index == 0xffffffffu || bin >= settings.bins {
     return vec2u(0xffffffffu, 1u);
@@ -107,20 +106,20 @@ fn classify(@builtin(workgroup_id) group: vec3u, @builtin(num_workgroups) groups
   if tile >= settings.tile_capacity { return; }
   let pixel = vec2u((tile % settings.tiles_x) * 8u + lane % 8u,
     (tile / settings.tiles_x) * 8u + lane / 8u);
-  var key = 0xffffffffu;
+  var key = vec2u(0xffffffffu);
   if pixel.x < settings.width && pixel.y < settings.height {
-    key = textureLoad(visibility, vec2i(pixel), 0).x;
+    key = textureLoad(visibility, vec2i(pixel), 0).xy;
   }
   let result = winner_bin(pixel, key);
   ${
     finalPixel
       ? `if (result.x == 0xffffffffu && pixel.x < settings.width && pixel.y < settings.height) {
-    seed_unassigned(pixel, key == EENGINE_VISIBILITY_KEY_EMPTY);
+    seed_unassigned(pixel, all(key == EENGINE_VISIBILITY_KEY_EMPTY));
   }`
       : ""
   }
   tile_keys[lane] = result.x;
-  var primitive = 0xffffffffu;
+  var primitive = vec2u(0xffffffffu);
   if result.x != 0xffffffffu { primitive = key; }
   primitive_keys[lane] = primitive;
   for (var at = lane; at < 128u; at += 64u) {
@@ -131,7 +130,7 @@ fn classify(@builtin(workgroup_id) group: vec3u, @builtin(num_workgroups) groups
   if result.y != 0u { atomicAdd(&scratch[0u], 1u); }
   workgroupBarrier();
   if result.x != tile_keys[0] { atomicOr(&mixed, 1u); }
-  if primitive != primitive_keys[0] { atomicOr(&primitive_mixed, 1u); }
+  if any(primitive != primitive_keys[0]) { atomicOr(&primitive_mixed, 1u); }
   workgroupBarrier();
   if lane == 0u { uniform_mixed = atomicLoad(&mixed); }
   if workgroupUniformLoad(&uniform_mixed) == 0u {
@@ -171,15 +170,15 @@ fn classify(@builtin(workgroup_id) group: vec3u, @builtin(num_workgroups) groups
       let high = atomicLoad(&local_high[at]);
       let first_bit = select(32u + firstTrailingBit(high), firstTrailingBit(low), low != 0u);
       let ref_prim = primitive_keys[first_bit];
-      var bin_uniform_primitive = (low | high) != 0u && ref_prim != 0xffffffffu;
+      var bin_uniform_primitive = (low | high) != 0u && any(ref_prim != vec2u(0xffffffffu));
       var rem_low = low;
       while (rem_low != 0u && bin_uniform_primitive) {
-        bin_uniform_primitive = primitive_keys[firstTrailingBit(rem_low)] == ref_prim;
+        bin_uniform_primitive = all(primitive_keys[firstTrailingBit(rem_low)] == ref_prim);
         rem_low &= rem_low - 1u;
       }
       var rem_high = high;
       while (rem_high != 0u && bin_uniform_primitive) {
-        bin_uniform_primitive = primitive_keys[32u + firstTrailingBit(rem_high)] == ref_prim;
+        bin_uniform_primitive = all(primitive_keys[32u + firstTrailingBit(rem_high)] == ref_prim);
         rem_high &= rem_high - 1u;
       }
       publish_tile(bin, tile, low, high, bin_uniform_primitive);

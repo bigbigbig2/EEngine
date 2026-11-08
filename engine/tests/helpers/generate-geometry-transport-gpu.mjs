@@ -1,13 +1,13 @@
 import { readFile, mkdir, copyFile, writeFile } from "node:fs/promises";
 import { join, resolve } from "node:path";
-import { openOegPackV5, MemoryRangeReadablePackV5 } from "../../.test-dist/assets/OegPackV5.js";
+import { openOegPackV6, MemoryRangeReadablePackV6 } from "../../.test-dist/assets/OegPackV6.js";
 const source = resolve(".local/p2-research/venice-current");
 const output = resolve(".local/validation/geometry-transport");
 await mkdir(output, { recursive: true });
 const scene = JSON.parse(await readFile(join(source, "scene.oescene")));
 for (const entry of scene.packs) {
   const bytes = await readFile(join(source, entry.uri));
-  const pack = await openOegPackV5(new MemoryRangeReadablePackV5(bytes));
+  const pack = await openOegPackV6(new MemoryRangeReadablePackV6(bytes));
   const id = pack.pages.findIndex((page) => page.geometry.codec === 2 || page.query.codec === 2);
   if (id < 0) continue;
   await copyFile(join(source, entry.uri), join(output, "geometry.oegpack"));

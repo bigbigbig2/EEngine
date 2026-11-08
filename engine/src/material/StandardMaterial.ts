@@ -10,6 +10,7 @@ import type { Texture } from "../texture/Texture.js";
 import type { AppearanceMaterialDefinition } from "./AppearanceMaterialDefinition.js";
 import { AppearanceRuntimeInputs } from "./AppearanceRuntimeInputs.js";
 import { ChangeSignal } from "../core/Signal.js";
+import { materialCoverageMode } from "./CanonicalMaterial.js";
 
 function refOrDeepEquals(a: unknown, b: unknown): boolean {
   if (a === b) return true;
@@ -99,33 +100,53 @@ export class StandardMaterial extends Material {
 
   /** Numeric/raster mutations; source publication separately captures topology. */
   readonly onChanged = new ChangeSignal();
+  readonly onStructureChanged = new ChangeSignal();
 
   constructor() {
     super();
-    const changed = () => this.onChanged.send1(this);
+    let coverage = materialCoverageMode(this);
+    const changed = () => {
+      this.onChanged.send1(this);
+      const next = materialCoverageMode(this);
+      if (next !== coverage) {
+        coverage = next;
+        this.onStructureChanged.send1(this);
+      }
+    };
     // Install once on authored fields, preserving direct assignment semantics.
     // Stable rendering observes this signal, never a full numeric snapshot.
-    for (const key of [
-      "alpha_cutoff",
-      "normal_scale",
-      "clearcoat_normal_scale",
-      "is_unlit",
-      "roughness_factor",
-      "metallic_factor",
-      "ior_factor",
-      "specular_factor",
+    const resources = new Set([
       "clearcoat_factor",
-      "clearcoat_roughness_factor",
+      "appearance_definition",
+      "draw_side",
+      "draw_mode",
       "transparency_mode",
-      "texture_emissive",
-      "diffuse_color",
-      "emissive_factor",
-      "translucency_color",
-      "translucency_weight",
-      "specular_color_factor",
-      "ambient_factors"
-    ] as const) {
-      let value = this[key];
+      "is_unlit"
+    ]);
+    const observeArray = (input: unknown): unknown =>
+      Array.isArray(input)
+        ? new Proxy([...input], {
+            set: (target, key, value) => {
+              if (Reflect.get(target, key) === value) return true;
+              const result = Reflect.set(target, key, value);
+              changed();
+              this.onStructureChanged.send1(this);
+              return result;
+            }
+          })
+        : input;
+    for (const key of Object.keys(this) as (keyof this)[]) {
+      // Identity and labels have no rendering dependency. Do not turn inherited
+      // private identity fields into authored, writable material properties.
+      if (
+        String(key) === "_id" ||
+        key === "name" ||
+        key === "onChanged" ||
+        key === "onStructureChanged" ||
+        key === "appearance_inputs"
+      )
+        continue;
+      let value = observeArray(this[key]) as this[typeof key];
       const signal = (entry: typeof value): ChangeSignal | undefined =>
         entry instanceof Color || entry instanceof LinearModifier ? entry.onChanged : undefined;
       signal(value)?.add(changed);
@@ -136,9 +157,16 @@ export class StandardMaterial extends Material {
         set: (next: typeof value) => {
           if (!Object.is(next, value)) {
             signal(value)?.remove(changed);
-            value = next;
+            value = observeArray(next) as this[typeof key];
             signal(value)?.add(changed);
             changed();
+            if (
+              resources.has(String(key)) ||
+              String(key).startsWith("texture_") ||
+              String(key).includes("_uv_")
+            ) {
+              this.onStructureChanged.send1(this);
+            }
           }
         }
       });

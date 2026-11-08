@@ -2,6 +2,7 @@ import { open, readFile } from "node:fs/promises";
 import { createHash } from "node:crypto";
 import { crc32, zstdDecompressSync } from "node:zlib";
 import { decodeMeshTransport } from "./decode-asset-transport.mjs";
+import { OEGPACK_V4_HEADER_BYTES as HEADER_BYTES } from "../.test-dist/assets/GeometryAbiV4.js";
 
 // Reuse the production layout source; this tool never creates or rewrites a pack.
 const layout = JSON.parse(
@@ -69,19 +70,19 @@ export async function inspectGeometryPack(path, { signal, blob, remark, readRang
     const stream = async function* (start, end) {
       for (let at = start; at <= end; at += 524288) yield await read(at, Math.min(524288, end - at + 1));
     };
-    const header = await read(0, 256);
+    const header = await read(0, HEADER_BYTES);
     const u32 = (at) => header.readUInt32LE(at);
     const u64 = (at) => requireCount(Number(header.readBigUInt64LE(at)), "u64 offset");
     if (
       header.subarray(0, 8).toString("ascii") !== "OEGPACK\0" ||
-      u32(8) !== 5 ||
+      u32(8) !== 6 ||
       u32(12) !== 0 ||
       u32(16) !== 0x01020304 ||
-      u32(20) !== 256 ||
+      u32(20) !== HEADER_BYTES ||
       u32(28) !== PAGE_BYTES ||
       u64(136) !== size
     ) {
-      throw new Error("Size accounting requires a complete current OEGPACK5");
+      throw new Error("Size accounting requires a complete current OEGPACK6");
     }
     const result = {
       fileBytes: size,
@@ -97,7 +98,7 @@ export async function inspectGeometryPack(path, { signal, blob, remark, readRang
       sourceTriangles: 0,
       hierarchyBytes: u32(48) * 48,
       directoryBytes: 0,
-      packagingBytes: 256,
+      packagingBytes: HEADER_BYTES,
       bootstrapEncodedBytes: 0,
       bootstrapDecodedBytes: 0,
       bootstrapPrefixBytes: 0,
@@ -109,7 +110,7 @@ export async function inspectGeometryPack(path, { signal, blob, remark, readRang
       query: {},
       mixedLodEncodedBytes: 0
     };
-    let cursor = 256;
+    let cursor = HEADER_BYTES;
     for (const [offset, count, stride] of [
       [72, 40, 128],
       [80, 44, 4],
@@ -135,8 +136,8 @@ export async function inspectGeometryPack(path, { signal, blob, remark, readRang
     }
     const query = await read(queryOffset, 128);
     if (
-      query.readUInt32LE(0) !== 0x3449474f ||
-      query.readUInt32LE(4) !== 4 ||
+      query.readUInt32LE(0) !== 0x3549474f ||
+      query.readUInt32LE(4) !== 5 ||
       query.readUInt32LE(8) !== 128 ||
       query.readUInt32LE(12) !== queryBytes ||
       !query.subarray(16, 48).equals(header.subarray(144, 176))
@@ -179,12 +180,20 @@ export async function inspectGeometryPack(path, { signal, blob, remark, readRang
       decodedBytes: queryBytes,
       encodedBytes: queryBytes
     });
-    const blockOffset = Math.ceil((queryOffset + queryBytes) / 16) * 16,
+    const controlOffset = u64(256), controlBytes = u64(264);
+    if (controlOffset !== Math.ceil((queryOffset + queryBytes) / 16) * 16 || controlBytes < 64)
+      throw new Error("Invalid G5 control directory extent");
+    const control = await read(controlOffset, 64);
+    if (control.readUInt32LE(0) !== 0x3543474f || control.readUInt32LE(4) !== 5 ||
+        control.readUInt32LE(8) !== controlBytes || control.readUInt32LE(12) !== queryGroups ||
+        control.readUInt32LE(16) !== clusters || controlBytes !== 64 + queryGroups * 80 + clusters * 16)
+      throw new Error("Invalid G5 control directory counts");
+    const blockOffset = Math.ceil((controlOffset + controlBytes) / 16) * 16,
       blockBytes = result.pageCount * 128;
     if (Math.ceil((blockOffset + blockBytes) / 256) * 256 !== prefix)
       throw new Error("Invalid block directory extent");
-    result.directoryBytes += blockBytes;
-    result.packagingBytes += prefix - queryOffset - queryBytes - blockBytes;
+    result.directoryBytes += blockBytes + controlBytes;
+    result.packagingBytes += prefix - queryOffset - queryBytes - controlBytes - blockBytes;
     const readBlock = async (record, kind, id, expected) => {
       const at = requireCount(Number(record.readBigUInt64LE(32)), "block offset"),
         encodedBytes = record.readUInt32LE(40),
@@ -231,7 +240,7 @@ export async function inspectGeometryPack(path, { signal, blob, remark, readRang
           decision: "encoded",
           evidence: "measured",
           reason:
-            "meshoptimizer vertex v1 stride4 + Zstd selected including its 12-byte wrapper; decoded bytes preserve identity and corner order",
+            "Pinned meshlet codec and Zstd transport includes inverse cyclic corner rotations and exact residual attributes",
           before: { logicalBytes: decodedBytes },
           after: { physicalBytes: encodedBytes }
         });
@@ -242,7 +251,7 @@ export async function inspectGeometryPack(path, { signal, blob, remark, readRang
           decision: "retained",
           evidence: "derived",
           reason:
-            "Raw/Zstd retained; the eligible independent checksummed mesh+Zstd candidate including its 12-byte wrapper must be strictly smaller to be selected",
+            "Raw/Zstd retained; the complete checksummed meshlet transport candidate must be strictly smaller to be selected",
           before: { logicalBytes: decodedBytes },
           after: { physicalBytes: encodedBytes }
         });
@@ -254,7 +263,7 @@ export async function inspectGeometryPack(path, { signal, blob, remark, readRang
     const zeroedHeader = Buffer.from(header);
     zeroedHeader.fill(0, 176, 208);
     metadataHash.update(zeroedHeader);
-    if (prefix > 256) for await (const bytes of stream(256, prefix - 1)) metadataHash.update(bytes);
+    if (prefix > HEADER_BYTES) for await (const bytes of stream(HEADER_BYTES, prefix - 1)) metadataHash.update(bytes);
     if (metadataHash.digest("hex") !== result.productHash) throw new Error("Pack metadata identity mismatch");
     for (let asset = 0; asset < result.assetCount; asset++) {
       const record = await read(u64(72) + asset * 128, 128);
@@ -300,7 +309,7 @@ export async function inspectGeometryPack(path, { signal, blob, remark, readRang
       if (
         createHash("sha256").update(queryPage).digest("hex") !== declared.subarray(0, 32).toString("hex") ||
         queryPage.length !== declared.readUInt32LE(32) ||
-        queryPage.readUInt32LE(0) !== 0x3450514f
+        queryPage.readUInt32LE(0) !== 0x3550514f
       )
         throw new Error("Query page hash mismatch");
       result.query.decodedBytes += queryPage.length;

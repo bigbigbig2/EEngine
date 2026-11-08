@@ -277,7 +277,7 @@ fn native_material_evaluate(base:u32,inputs:NativeMaterialInputs)->array<f32,1>{
       const instances = make(frameInstance.byteLength, storage, frameInstance),
         sourceInstances = make(176, storage, new Uint8Array(frameInstance.buffer, 0, 176));
       const sourceCapacity = 131;
-      const workWords = new Uint32Array(8 + sourceCapacity * 6);
+      const workWords = new Uint32Array(8 + sourceCapacity * 10);
       workWords.set([3, 3, 3, sourceCapacity, 0, 7, 0, 0]);
       const work = make(workWords.byteLength, storage, workWords);
       const meshletBuffer = make(128, storage, new Uint32Array(metadata.buffer, 240, 32));
@@ -354,9 +354,13 @@ fn native_material_evaluate(base:u32,inputs:NativeMaterialInputs)->array<f32,1>{
               0,
               mixedBins ? i % 3 : gradient ? 2 : mask ? 1 : 0,
               (mask ? 8 : 0) | (mixedBins && i % 2 ? 16 : 0),
-              0
+              0,
+              product ? 112 : 0,
+              product ? 108 : 0,
+              product ? 92 : 0,
+              product ? 3 | (1 << 8) : 0
             ],
-            8 + i * 6
+            8 + i * 10
           );
         workWords.set([sourceCount, sourceCount, sourceCount], 0);
         workWords[6] = invalid ? 1 : 0;

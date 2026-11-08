@@ -135,6 +135,7 @@ export class GpuNativeMaterialPublication {
       })
     ];
     const rasterEntries: number[][] = [];
+    const checkedDescriptors = new Set<AppearanceProgramDescriptor>();
     let directoryCount = 1;
     // Validate every source and total allocation before acquiring or creating resources.
     for (const source of sources) {
@@ -153,7 +154,10 @@ export class GpuNativeMaterialPublication {
       ) {
         throw new RangeError("Native material binding set must be a finite u32 index");
       }
-      registry.preflight(source.descriptor);
+      if (!checkedDescriptors.has(source.descriptor)) {
+        registry.preflight(source.descriptor);
+        checkedDescriptors.add(source.descriptor);
+      }
       for (const revision of [source.valueRevision, source.resourceRevision]) {
         if (
           revision !== undefined &&
@@ -308,33 +312,38 @@ export class GpuNativeMaterialPublication {
       rasterConstantBytes;
     this.materialSlotCount = directoryCount;
     const buffers: GPUBuffer[] = [];
+    const descriptorPrograms = new Map<AppearanceProgramDescriptor, number>();
     try {
       sources.forEach((source, index) => {
-        const lease = registry.acquire(source.descriptor);
-        const programKey = lease.key;
-        let programIndex = programIndices.get(programKey);
+        let programIndex = descriptorPrograms.get(source.descriptor);
         if (programIndex === undefined) {
-          programIndex = this.descriptors.length;
-          programIndices.set(programKey, programIndex);
-          this.primaryLeaseIndices.push(this.leases.length);
-          this.leases.push(lease);
+          const lease = registry.acquire(source.descriptor);
+          const programKey = lease.key;
+          programIndex = programIndices.get(programKey);
+          if (programIndex === undefined) {
+            programIndex = this.descriptors.length;
+            programIndices.set(programKey, programIndex);
+            this.primaryLeaseIndices.push(this.leases.length);
+            this.leases.push(lease);
 
-          const descriptor = structuredClone(source.descriptor);
-          for (const group of descriptor.groups) {
-            for (const entry of group) {
-              for (const field of ["buffer", "sampler", "texture", "storageTexture"] as const) {
-                if (entry[field] !== undefined) {
-                  Object.freeze(entry[field]);
+            const descriptor = structuredClone(source.descriptor);
+            for (const group of descriptor.groups) {
+              for (const entry of group) {
+                for (const field of ["buffer", "sampler", "texture", "storageTexture"] as const) {
+                  if (entry[field] !== undefined) {
+                    Object.freeze(entry[field]);
+                  }
                 }
+                Object.freeze(entry);
               }
-              Object.freeze(entry);
+              Object.freeze(group);
             }
-            Object.freeze(group);
+            Object.freeze(descriptor.groups);
+            this.descriptors.push(Object.freeze(descriptor));
+          } else {
+            lease.release();
           }
-          Object.freeze(descriptor.groups);
-          this.descriptors.push(Object.freeze(descriptor));
-        } else {
-          lease.release();
+          descriptorPrograms.set(source.descriptor, programIndex);
         }
         const binKey = `${programIndex}/${source.bindingSet}`;
         let executionBin = binIndices.get(binKey);

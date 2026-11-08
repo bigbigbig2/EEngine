@@ -3,10 +3,7 @@ import assert from "node:assert/strict";
 import { Renderer } from "../../.test-dist/render/pipeline/RendererCore.js";
 import { Scene } from "../../.test-dist/scene/Scene.js";
 import { Mesh } from "../../.test-dist/scene/Mesh.js";
-import { BoxGeometry, buildBoxSourceGeometry } from "../../.test-dist/geometry/BoxGeometry.js";
-import { cookGeometryAssetPackage } from "../../.test-dist/geometry/GeometryCooker.js";
-import { createGeometryCookRecipe } from "../../.test-dist/assets/GeometryCookRecipe.js";
-import { packedSceneFixture } from "../helpers/packed-scene-fixture.mjs";
+import { BoxGeometry } from "../../.test-dist/geometry/BoxGeometry.js";
 import { StandardMaterial } from "../../.test-dist/material/StandardMaterial.js";
 import { PerspectiveCamera } from "../../.test-dist/camera/PerspectiveCamera.js";
 import { GeometryProductMultiRuntimeV1 } from "../../.test-dist/gpu/GeometryProductMultiRuntime.js";
@@ -279,11 +276,6 @@ async function rendererCase(product) {
     } else {
       const geometry = new BoxGeometry(1, 1, 1);
       scene.add(Mesh.from(geometry, material));
-      const cooked = await cookGeometryAssetPackage(
-        buildBoxSourceGeometry(1, 1, 1),
-        createGeometryCookRecipe()
-      );
-      const mapped = packedSceneFixture(scene, [{ geometry, asset: cooked.asset }]);
       await renderer.prepare(scene);
     }
     const tick = async (world = scene) => {

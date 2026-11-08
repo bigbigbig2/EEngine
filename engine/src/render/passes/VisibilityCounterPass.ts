@@ -22,7 +22,7 @@ ${GPU_VISIBILITY_KEY_WGSL}
 
 var<workgroup> local_counts: array<vec3u, ${WORKGROUP_ELEMENT_COUNT}>;
 
-fn classify_visibility(value: u32) -> vec3u {
+fn classify_visibility(value: vec2u) -> vec3u {
   if (eengine_visibility_key_is_empty(value)) {
     return vec3u(0u, 1u, 0u);
   }
@@ -39,7 +39,7 @@ fn count_visibility(
   let dimensions = textureDimensions(visibility_values);
   var pixel_counts = vec3u(0u);
   if (global_id.x < dimensions.x && global_id.y < dimensions.y) {
-    let value = textureLoad(visibility_values, vec2i(global_id.xy), 0).r;
+    let value = textureLoad(visibility_values, vec2i(global_id.xy), 0).xy;
     pixel_counts = classify_visibility(value);
   }
   local_counts[local_index] = pixel_counts;
@@ -202,7 +202,7 @@ function requireFullVisibilityTexture(value: unknown, width: number, height: num
     !texture ||
     texture.width !== width ||
     texture.height !== height ||
-    texture.format !== "r32uint" ||
+    texture.format !== "rg32uint" ||
     texture.dimension !== "2d" ||
     texture.depthOrArrayLayers !== 1 ||
     texture.mipLevelCount !== 1 ||

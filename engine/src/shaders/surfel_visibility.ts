@@ -3,7 +3,7 @@ import { PRIMARY_SURFACE_POSITION_WGSL } from "./native_resolved_position.js";
 
 /** Geometry-only Visibility consumer. No Appearance evaluator, albedo/normal
  * texture materialization, source pixel provenance or previous-field lookup. */
-export function surfelVisibilityWgsl(product: boolean): string {
+export function surfelVisibilityWgsl(): string {
   const needs = (1 << 5) | (1 << 7);
   return /* wgsl */ `
 struct SurfelVisibilityFrame {
@@ -20,23 +20,17 @@ struct SurfelVisibilityFrame {
   instance_count: u32,
 }
 @group(0) @binding(0) var<uniform> settings: SurfelVisibilityFrame;
-@group(0) @binding(1) var<storage, read> meshlet_work: EEngineMeshletWorkQueueRead;
+@group(0) @binding(1) var<storage, read> geometry_frame: ViewClusterQueueRead;
 @group(0) @binding(2) var<storage, read> source_heap: array<u32>;
-@group(0) @binding(3) var<storage, read> vertex_payload: array<u32>;
 @group(0) @binding(4) var<storage, read> frame_instances: array<EEngineFrameInstanceRecord>;
 @group(0) @binding(5) var visibility: texture_2d<u32>;
 @group(0) @binding(6) var<storage, read> visibility_identity: array<u32>;
-${
-  product
-    ? `@group(0) @binding(7) var<storage, read> product_heap: array<u32>;
 @group(0) @binding(8) var<storage, read> product_bank_0: array<u32>;
 @group(0) @binding(9) var<storage, read> product_bank_1: array<u32>;
 @group(0) @binding(10) var<storage, read> product_bank_2: array<u32>;
-@group(0) @binding(11) var<storage, read> product_bank_3: array<u32>;`
-    : ""
-}
+@group(0) @binding(11) var<storage, read> product_bank_3: array<u32>;
 const geometry_needs: u32 = ${needs}u;
-${surfaceGeometryCompletionWgsl(product, false, false, false, false, needs)}
+${surfaceGeometryCompletionWgsl(needs)}
 ${PRIMARY_SURFACE_POSITION_WGSL}
 struct SurfelReceiver {
   position: vec3f,
@@ -49,14 +43,14 @@ struct SurfelReceiver {
   if (any(pixel >= settings.dimensions.xy)) {
     return receiver;
   }
-  let key = textureLoad(visibility, vec2i(pixel), 0).x;
+  let key = textureLoad(visibility, vec2i(pixel), 0).xy;
   let decoded =
-      eengine_visibility_key_resolve(key, meshlet_work.header.generation, meshlet_work.header.written_count);
-  if (decoded.valid == 0u || meshlet_work.header.generation != settings.dimensions.w ||
-      decoded.meshlet_work_slot >= min(meshlet_work.header.capacity, arrayLength(&meshlet_work.elements))) {
+      eengine_visibility_key_decode(key);
+  if (decoded.valid == 0u || geometry_frame.control.generation != settings.dimensions.w || geometry_frame.control.status != 0u ||
+      !geometry_key_in_range(decoded)) {
     return receiver;
   }
-  let work = meshlet_work.elements[decoded.meshlet_work_slot];
+  let work = geometry_resolve_work(decoded, frame_instances[decoded.instance_slot]);
   if (work.instance_slot >= arrayLength(&frame_instances)) {
     return receiver;
   }

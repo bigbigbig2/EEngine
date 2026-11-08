@@ -18,6 +18,9 @@ export interface SceneChangeSnapshot {
   readonly revision: number;
   readonly fullResyncRequired: boolean;
   readonly instanceStructureChanged: boolean;
+  /** Exact spatial members whose render content/membership changed. CPU render
+   * source journals carry their own placement changes independently. */
+  readonly changedInstanceNodes: readonly Node3D[];
   readonly transformedNodes: readonly SceneTransformChange[];
   readonly changedMeshBounds: readonly Mesh[];
   readonly changedMeshMaterials: readonly Mesh[];
@@ -26,7 +29,7 @@ export interface SceneChangeSnapshot {
 }
 
 type SceneChangeEvent =
-  | { revision: number; kind: "instance-structure" }
+  | { revision: number; kind: "instance-structure"; nodes: readonly Node3D[] }
   | {
       revision: number;
       kind: "transform";
@@ -44,6 +47,7 @@ export class SceneChangeSet {
   private readonly events: SceneChangeEvent[] = [];
   private eventHead = 0;
   private currentRevision = 0;
+  private emptySnapshot: SceneChangeSnapshot | undefined;
   private historyFloorRevision = 0;
 
   constructor(private readonly historyCapacity = DEFAULT_HISTORY_CAPACITY) {
@@ -56,10 +60,11 @@ export class SceneChangeSet {
     return this.currentRevision;
   }
 
-  recordInstanceStructureChanged(): void {
+  recordInstanceStructureChanged(nodes: readonly Node3D[] = []): void {
     this.push({
       revision: ++this.currentRevision,
       kind: "instance-structure",
+      nodes: [...nodes]
     });
   }
 
@@ -69,7 +74,7 @@ export class SceneChangeSet {
       kind: "transform",
       node,
       previousGlobal: Float32Array.from(previousGlobal),
-      boundsChanged,
+      boundsChanged
     });
   }
 
@@ -77,7 +82,7 @@ export class SceneChangeSet {
     this.push({
       revision: ++this.currentRevision,
       kind: "light",
-      light,
+      light
     });
   }
 
@@ -85,7 +90,7 @@ export class SceneChangeSet {
     this.push({
       revision: ++this.currentRevision,
       kind: "material",
-      mesh,
+      mesh
     });
   }
   recordShadowSemantics(mesh: Mesh): void {
@@ -93,6 +98,19 @@ export class SceneChangeSet {
   }
 
   changesSince(lastRevision: number): SceneChangeSnapshot {
+    if (lastRevision === this.currentRevision) {
+      return (this.emptySnapshot ??= Object.freeze({
+        revision: this.currentRevision,
+        fullResyncRequired: false,
+        instanceStructureChanged: false,
+        changedInstanceNodes: Object.freeze([]),
+        transformedNodes: Object.freeze([]),
+        changedMeshBounds: Object.freeze([]),
+        changedMeshMaterials: Object.freeze([]),
+        changedMeshShadowSemantics: Object.freeze([]),
+        changedLights: Object.freeze([])
+      }));
+    }
     const fullResyncRequired =
       lastRevision < this.historyFloorRevision || lastRevision > this.currentRevision;
     const firstPreviousGlobal = new Map<Node3D, Float32Array>();
@@ -100,6 +118,7 @@ export class SceneChangeSet {
     const changedMeshMaterials = new Set<Mesh>();
     const changedMeshShadowSemantics = new Set<Mesh>();
     const changedLights = new Set<Light>();
+    const changedInstanceNodes = new Set<Node3D>();
     let instanceStructureChanged = fullResyncRequired;
 
     if (!fullResyncRequired) {
@@ -108,6 +127,7 @@ export class SceneChangeSet {
         if (event.revision <= lastRevision) continue;
         if (event.kind === "instance-structure") {
           instanceStructureChanged = true;
+          for (const node of event.nodes) changedInstanceNodes.add(node);
         } else if (event.kind === "transform") {
           if (!firstPreviousGlobal.has(event.node)) {
             firstPreviousGlobal.set(event.node, event.previousGlobal);
@@ -129,18 +149,20 @@ export class SceneChangeSet {
       revision: this.currentRevision,
       fullResyncRequired,
       instanceStructureChanged,
+      changedInstanceNodes: Array.from(changedInstanceNodes),
       transformedNodes: Array.from(firstPreviousGlobal, ([node, previousGlobal]) => ({
         node,
-        previousGlobal,
+        previousGlobal
       })),
       changedMeshBounds: Array.from(changedMeshBounds),
       changedMeshMaterials: Array.from(changedMeshMaterials),
       changedMeshShadowSemantics: Array.from(changedMeshShadowSemantics),
-      changedLights: Array.from(changedLights),
+      changedLights: Array.from(changedLights)
     };
   }
 
   private push(event: SceneChangeEvent): void {
+    this.emptySnapshot = undefined;
     this.events.push(event);
     while (this.events.length - this.eventHead > this.historyCapacity) {
       const removed = this.events[this.eventHead++]!;

@@ -30,7 +30,6 @@ const uniform = (binding: number, size: number): GPUBindGroupLayoutEntry => ({
 
 export function vsmGeometryProfile(
   publication: GpuNativeMaterialPublication,
-  product: boolean,
   clipDistances: boolean,
   pageWords: number
 ) {
@@ -40,9 +39,7 @@ export function vsmGeometryProfile(
     {
       entries: [
         uniform(0, 64),
-        ...[1, 2, 3, 7, ...(product ? [8, 9, 10, 11, 12] : [])].map((binding) =>
-          storage(binding, "read-only-storage")
-        ),
+        ...[1, 2, 3, 9, 10, 11, 12].map((binding) => storage(binding, "read-only-storage")),
         storage(13, "storage"),
         storage(14, "read-only-storage"),
         storage(15, "storage"),
@@ -68,7 +65,7 @@ export function vsmGeometryProfile(
     },
     { entries: [storage(0, "storage")] }
   ];
-  const sourceCode = vsmSourcePrepareWgsl(product, attributes);
+  const sourceCode = vsmSourcePrepareWgsl(attributes);
   const streamCode = vsmTriangleStreamWgsl(attributes.vectors, pageWords, clipDistances);
   const compute = (entryPoint: string): CachedComputePipelineDescriptor => ({
     label: `VSM geometry/${entryPoint}`,
@@ -120,12 +117,10 @@ export function vsmGeometryProfile(
 export async function prepareVsmGeometryProfile(
   graphics: GraphicsContext,
   publication: GpuNativeMaterialPublication,
-  product: boolean,
   pageCapacity = 64
 ): Promise<void> {
   const profile = vsmGeometryProfile(
     publication,
-    product,
     graphics.device.features.has("clip-distances"),
     Math.ceil(pageCapacity / 32)
   );
@@ -186,7 +181,6 @@ export class VsmGeometryRaster {
     const device = graphics.device;
     const profile = vsmGeometryProfile(
       input.publication,
-      !!input.geometry.productHeap,
       device.features.has("clip-distances"),
       Math.ceil(input.pageCapacity / 32)
     );
@@ -227,7 +221,7 @@ export class VsmGeometryRaster {
     if (
       plan.chunkSize > device.limits.maxComputeWorkgroupsPerDimension ||
       bins > device.limits.maxComputeWorkgroupsPerDimension ||
-      device.limits.maxStorageBuffersPerShaderStage < (input.geometry.productHeap ? 15 : 10) ||
+      device.limits.maxStorageBuffersPerShaderStage < 13 ||
       [plan.sourceBytes, plan.streamBytes, plan.indexBytes].some(
         (bytes) => bytes > device.limits.maxStorageBufferBindingSize || bytes > device.limits.maxBufferSize
       ) ||
@@ -331,8 +325,6 @@ export class VsmGeometryRaster {
           [chunk * this.plan.chunkSize, this.plan.chunkSize, input.pageCapacity, this.plan.pageWords],
           word
         );
-        chunkData.set(input.geometry.source, word + 4);
-        chunkData.set(input.geometry.sourcePayload, word + 8);
         chunkData.set([bins, input.workCapacity, 0, 0], word + 12);
       }
       const chunks = buffer(
@@ -377,15 +369,9 @@ export class VsmGeometryRaster {
           { binding: 0, resource: { buffer: chunks, offset: chunk * alignment, size: 64 } },
           ...entries([
             [1, input.geometry.instances],
-            [2, input.geometry.meshletWork],
-            [3, input.geometry.arena],
-            [7, input.geometry.vertexPayload],
-            ...(input.geometry.productHeap
-              ? [
-                  [8, input.geometry.productHeap] as const,
-                  ...input.geometry.productBanks!.map((bank, i) => [9 + i, bank] as const)
-                ]
-              : []),
+            [2, input.geometry.completion],
+            [3, input.geometry.residentClusters],
+            ...input.geometry.banks.map((bank, i) => [9 + i, bank] as const),
             [13, prepared],
             [14, input.publication.rasterDirectory],
             [15, input.status],
@@ -398,7 +384,7 @@ export class VsmGeometryRaster {
           { binding: 0, resource: { buffer: chunks, offset: chunk * alignment, size: 64 } },
           ...entries([
             [1, input.constants],
-            [2, input.geometry.meshletWork],
+            [2, input.geometry.completion],
             [3, prepared],
             [4, input.allocation],
             [5, input.status],
@@ -470,12 +456,13 @@ export class VsmGeometryRaster {
     command: GPUCommandContext,
     camera: GPUBuffer,
     beginRaster: () => GPURenderPassEncoder,
-    clear: (pass: GPURenderPassEncoder, indirect: GPUBuffer) => void
+    clear: (pass: GPURenderPassEncoder, indirect: GPUBuffer) => void,
+    firstBatch = true
   ): void {
     if (this.destroyed) {
       throw new Error("VSM geometry raster is destroyed");
     }
-    command.clearBuffer(this.input.status);
+    if (firstBatch) command.clearBuffer(this.input.status);
     command.copyBufferToBuffer(camera, 128, this.coverageView, 0, 64);
     command.copyBufferToBuffer(camera, 240, this.coverageView, 64, 12);
     let computePass = beginNativeComputePass(command, 205, {
@@ -506,14 +493,22 @@ export class VsmGeometryRaster {
     };
     dispatch("begin_frame", 0);
     computePass.end();
-    const clearPass = beginRaster();
-    clear(clearPass, this.indirect);
-    clearPass.end();
+    if (firstBatch) {
+      const clearPass = beginRaster();
+      clear(clearPass, this.indirect);
+      clearPass.end();
+    }
     for (let chunk = 0; chunk < this.plan.chunkCount; chunk++) {
       computePass = beginNativeComputePass(command, 206, {
         label: "VSM/source and triangle/page scheduling"
       });
       dispatch("begin_chunk", chunk);
+      computePass.end();
+      // begin_chunk writes the dispatch buffer. Subsequent indirect consumers
+      // must enter a separate usage scope without its writable binding.
+      computePass = beginNativeComputePass(command, 206, {
+        label: "VSM/prepare source and triangle-page stream"
+      });
       dispatch("prepare_source", chunk, 0);
       dispatch("emit_triangles", chunk, 16);
       dispatch("build_bins", chunk, 32);

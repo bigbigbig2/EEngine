@@ -26,7 +26,7 @@ if (resolve(process.argv[1] ?? "") === fileURLToPath(import.meta.url)) {
   const sdk = resolve(process.env.EMSDK ?? join(root, ".local/toolchains/emsdk"));
   process.env.EMSDK_PYTHON ??= join(sdk, "python/3.13.3_64bit/python.exe");
   process.env.EM_CONFIG ??= join(sdk, ".emscripten");
-  const compiler = join(sdk, "upstream/emscripten/emcc.exe");
+  const compiler = join(sdk, "upstream/emscripten/em++.exe");
   const out = join(root, "engine/src/assets/codec/vendor/geometry-zstd");
   const glue = join(root, "engine/tools/asset-core/src/GeometryZstdDecoder.c");
   const mesh = join(root, "engine/tools/asset-core/vendor/meshoptimizer");
@@ -43,8 +43,11 @@ if (resolve(process.argv[1] ?? "") === fileURLToPath(import.meta.url)) {
     `-I${source.include}`,
     glue,
     `-I${mesh}`,
+    `-I${join(root, "engine/tools/asset-core/include")}`,
     join(root, "engine/tools/asset-core/src/GeometryMeshDecoder.cpp"),
-    join(mesh, "vertexcodec.cpp"),
+    join(mesh, "meshletcodec.cpp"),
+    join(mesh, "indexgenerator.cpp"),
+    join(mesh, "allocator.cpp"),
     ...source.files,
     "-o",
     join(out, "geometry_zstd.js"),
@@ -55,7 +58,7 @@ if (resolve(process.argv[1] ?? "") === fileURLToPath(import.meta.url)) {
     "-sINITIAL_MEMORY=4194304",
     "-sSTACK_SIZE=1048576",
     "-sABORTING_MALLOC=0",
-    "-sEXPORTED_FUNCTIONS=['_malloc','_free','_geometry_zstd_decode','_geometry_mesh_zstd_decode']",
+    "-sEXPORTED_FUNCTIONS=['_malloc','_free','_geometry_zstd_decode','_geometry_mesh_zstd_decode','_geometry_provoking_indices']",
     "-sEXPORTED_RUNTIME_METHODS=['HEAPU8']"
   ];
   const result = spawnSync(compiler, args, { encoding: "utf8", windowsHide: true });
@@ -80,7 +83,7 @@ if (resolve(process.argv[1] ?? "") === fileURLToPath(import.meta.url)) {
         meshGlueHash: hash(await readFile(join(root, "engine/tools/asset-core/src/GeometryMeshDecoder.cpp"))),
         memoryBytes: 4194304,
         profile:
-          "one checksummed Zstd frame, no dictionary, decoded/window <=512KiB; optional byte-exact meshopt vertex v1 stride4",
+          "one checksummed Zstd frame, no dictionary, decoded/window <=512KiB; EML1 meshlet topology with exact corner restoration; donor provoking topology",
         hashes
       },
       null,
