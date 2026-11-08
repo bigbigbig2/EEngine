@@ -53,9 +53,13 @@
     "demo:surfel-gi": "vite --config modules/surfel-gi/vite.config.ts --host 127.0.0.1 --strictPort --open /modules/surfel-gi/index.html",
     "typecheck:surfel-gi": "tsc --noEmit -p modules/surfel-gi/tsconfig.json",
     "build:surfel-gi": "vite build --config modules/surfel-gi/vite.config.ts",
-    "demo:weather": "vite --config modules/weather-transparency/vite.config.ts --host 127.0.0.1 --strictPort --open /modules/weather-transparency/index.html",
-    "typecheck:weather": "tsc --noEmit -p modules/weather-transparency/tsconfig.json",
-    "build:weather": "vite build --config modules/weather-transparency/vite.config.ts"
+    "demo:weather": "npm run prepare:weather && vite --config modules/weather/vite.config.ts --host 127.0.0.1 --strictPort --open /modules/weather/index.html",
+    "typecheck:weather": "tsc --noEmit -p modules/weather/tsconfig.json",
+    "build:weather": "npm run prepare:weather && vite build --config modules/weather/vite.config.ts",
+    "prepare:weather": "node modules/weather/prepare.mjs",
+    "demo:transparency": "vite --config modules/transparency/vite.config.ts --host 127.0.0.1 --strictPort --open /modules/transparency/index.html",
+    "build:transparency": "vite build --config modules/transparency/vite.config.ts",
+    "typecheck:transparency": "tsc --noEmit -p modules/transparency/tsconfig.json"
   },
   "dependencies": {
     "astronomy-engine": "2.1.19",

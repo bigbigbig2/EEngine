@@ -3,6 +3,9 @@ import os from "node:os";
 /** Ordered results, bounded Native commit reservations, fail-and-drain cancellation. */
 export async function scheduleOfflineAssembly(items, options, build) {
   const { concurrency, memoryBudget, signal, weight, onWait } = options;
+  const systemReserveBytes = options.systemReserveBytes ?? Math.floor(os.totalmem() * 0.18);
+  if (!Number.isSafeInteger(systemReserveBytes) || systemReserveBytes < 0)
+    throw new Error("Invalid assembly system memory reserve");
   if (!Number.isInteger(concurrency) || concurrency < 1 || concurrency > 13 ||
       !Number.isSafeInteger(memoryBudget) || memoryBudget < 1)
     throw new Error("Invalid assembly concurrency/memory budget");
@@ -19,7 +22,7 @@ export async function scheduleOfflineAssembly(items, options, build) {
     while (active.size < concurrency && queue.length) {
       // System usage includes live tasks. Retaining their full reservations is
       // intentionally conservative and needs no per-process WMI polling.
-      const available = Math.max(0, Math.floor(os.freemem() - os.totalmem() * 0.18) - reserved);
+      const available = Math.max(0, Math.floor(os.freemem() - systemReserveBytes) - reserved);
       const index = queue.findIndex(job => reserved + job.bytes <= memoryBudget && job.bytes <= available);
       if (index < 0) break;
       const job = queue.splice(index, 1)[0];

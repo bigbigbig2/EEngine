@@ -1,6 +1,6 @@
 ---
 id: weather-transparency-diagnostics-2026-11-08
-state: current
+state: history
 verifies:
   files:
     - engine/src/devtools

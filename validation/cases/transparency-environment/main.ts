@@ -14,7 +14,7 @@ import {
   readDevToolsFrames,
   gpuFrameIntervals
 } from "../../../engine/src/devtools.ts";
-import { createWeatherScene, GALLERY_CAMERA } from "../../../examples/modules/weather-transparency/scene.ts";
+import { createWeatherScene, GALLERY_CAMERA } from "./combined-scene.ts";
 import {
   createValidationController,
   attachGpuErrorCollection,

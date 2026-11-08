@@ -12,20 +12,20 @@ export default defineConfig({
   plugins: [imageWorkerAssets()],
   publicDir: false,
   server: {
-    port: 5183,
+    port: 5188,
     headers: {
       "Cross-Origin-Opener-Policy": "same-origin",
-      "Cross-Origin-Embedder-Policy": "require-corp",
+      "Cross-Origin-Embedder-Policy": "require-corp"
     },
     fs: {
-      allow: [examplesRoot, resolve(examplesRoot, "../engine")],
-    },
+      allow: [examplesRoot, resolve(examplesRoot, "../engine")]
+    }
   },
   build: {
-    outDir: resolve(examplesRoot, "examples-static/weather-transparency"),
+    outDir: resolve(examplesRoot, "examples-static/transparency"),
     emptyOutDir: true,
     rollupOptions: {
-      input: fileURLToPath(new URL("./index.html", import.meta.url)),
-    },
-  },
+      input: fileURLToPath(new URL("./index.html", import.meta.url))
+    }
+  }
 });

@@ -1,0 +1,6 @@
+{
+  "id": "weather",
+  "title": "Atmospheric Valley",
+  "description": "电影感物理大气山谷，离线地形、云影、空间雾与太阳体积散射。",
+  "tags": ["module", "webgpu", "weather", "vsm", "gpu-driven"]
+}

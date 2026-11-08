@@ -544,7 +544,7 @@ flowchart TD
 
 ### 14.1 评审裁决与真实基线
 
-用户提供的《weather-transparency性能专项审查》与当前`bac2e4f9`生产源码的主判断一致：不是Geometry/VSM/透明主导，而是Cloud View、Solar、IBL及其全率消费者。其毫秒来自同一份[示例记录](../../examples/modules/weather-transparency/README.md)，不是独立复测。本文再次从逐帧JSON复算；没有新增GPU测量，以下预测不能写成已实现收益。
+用户提供的《weather-transparency性能专项审查》与当前`bac2e4f9`生产源码的主判断一致：不是Geometry/VSM/透明主导，而是Cloud View、Solar、IBL及其全率消费者。其毫秒来自同一份[示例记录](../performance/weather-transparency-demo-history-2026-11-08.md)，不是独立复测。本文再次从逐帧JSON复算；没有新增GPU测量，以下预测不能写成已实现收益。
 
 1080p、renderScale1、NVIDIA Turing、Chrome156、天气播放、90个实际提交帧：完整command均值68.03998ms，P50 70.98778ms、P95 74.18669ms，宿主14.67次提交/秒。关闭计时另一窗口14.84次/秒，CPU成功render P50 3.525ms。窗口串行、未锁GPU频率，天气相位变化；适合定位，不具正式同条件速度对比资格。
 

@@ -209,6 +209,7 @@ export async function compileOfflineGeometry(options) {
   const scheduling = {
     concurrency: assemblyConcurrency,
     memoryBudget: assemblyMemoryBudget,
+    systemReserveBytes: options.systemReserveBytes,
     signal: options.signal,
     weight: group => cachedGroups.get(group) ? Math.min(memoryLimit, 256 * 1024 ** 2) :
       options.assemblyConcurrency !== undefined || options.assemblyPilot ? offlineAssemblyCommit(group, memoryLimit) : memoryLimit,

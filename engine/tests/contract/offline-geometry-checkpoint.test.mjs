@@ -140,7 +140,11 @@ test("two Native assembly tasks overlap and preserve serial pack bytes and produ
     assert.deepEqual(await readFile(join(parallelOutput,pack.uri)),await readFile(join(serialOutput,pack.uri)));
 });
 
-test("assembly scheduler drains siblings on failure, preserves result order and enforces commit bounds", async () => {
+test("assembly scheduler drains siblings on failure, preserves result order and enforces commit bounds", async (t) => {
+  // Scheduler semantics are independent of this machine's current applications.
+  const os = (await import("node:os")).default;
+  t.mock.method(os, "freemem", () => 8 * 1024 ** 3);
+  t.mock.method(os, "totalmem", () => 16 * 1024 ** 3);
   let reserved=0,peak=0,drained=false;
   const result=await scheduleOfflineAssembly([3,1,2],{concurrency:2,memoryBudget:2,weight:()=>1},async(value)=>{
     reserved++;peak=Math.max(peak,reserved);

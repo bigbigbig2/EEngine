@@ -684,7 +684,7 @@ M3 prefix成本收口修复：同一256×192整屏透明/固定相机/固定time
 最终生产source SHA256 `449378f1bb0bb7c3c5b6c56fbdbb5ae0233906f463a83c3df0f4b6813a950693`；前面86d940记录为该次已通过身份，后续仅修复prefix早停并重跑受影响数值/Renderer与最终build/45合同，未重复未受影响的M2完整Renderer。M4未启动。M3基础生产闭包已存在，完整数值矩阵/长期画质/更新峰值和多层成本资格仍按本节未完成项处理。
 
 
-2026-11-08 提交保存：用户授权提交当前M3与Weather Valley示例，按生产实现/示例两个连贯意图分别保存。示例1080p完整command、CPU/准入、off/span/full与效果开关对照详见[示例README](../../examples/modules/weather-transparency/README.md)。该示例复现播放约14.7FPS、GPU command平均约68ms，未宣称M3达到最终性能目标；M4未开始。原始本地JSON/PNG/build日志不加入版本库。
+2026-11-08 提交保存：用户授权提交当前M3与Weather Valley示例，按生产实现/示例两个连贯意图分别保存。示例1080p完整command、CPU/准入、off/span/full与效果开关对照详见[示例README](../performance/weather-transparency-demo-history-2026-11-08.md)。该示例复现播放约14.7FPS、GPU command平均约68ms，未宣称M3达到最终性能目标；M4未开始。原始本地JSON/PNG/build日志不加入版本库。
 
 
 ## 2026-11-08 M4性能重构执行（A→B→C，已实施并集中验证）

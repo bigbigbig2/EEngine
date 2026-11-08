@@ -7,11 +7,13 @@ import {
   StandardMaterial,
   TransparencyMode
 } from "../../../engine/src/index.ts";
-import { createValleyMedia } from "./media.ts";
+import { createValleyMedia } from "./combined-media.ts";
 import { Attribute } from "../../../engine/src/geometry/Attribute.ts";
 import { GeometryBuilder } from "../../../engine/src/geometry/GeometryBuilder.ts";
 import { GeometryAttribute } from "../../../engine/src/geometry/GeometryAttribute.ts";
 
+// Historical full combined workload, now owned by this regression case.
+// The independent showcases do not import or construct this fixture.
 // Local deterministic value noise for the authored demonstration landscape.
 function noise(x: number, z: number): number {
   const hash = (a: number, b: number) => {

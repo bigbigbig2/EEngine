@@ -1,3 +1,9 @@
+---
+state: history
+---
+
+> 旧混合示例记录。展示入口已拆为 Weather 与 Transparency；联合回归场景迁至 validation/cases/transparency-environment/combined-scene.ts。以下数据保留原条件，不是新示例性能结果。
+
 # Weather Valley · 光与介质（M1–M4）
 
 M4已接到本示例。本轮性能重构把展示重点改为**太阳体积光柱与太阳光晕**：近场高度/局部雾消费共享的云太阳遮挡和VSM几何遮挡，展台后石肋柱提供真实透光缝隙；保留大气前向散射，并启用既有Bloom。没有发光圆锥或假光束mesh。Point/Spot仍可手动开启，但默认关闭，避免把局部灯束误作太阳体积光。
@@ -16,7 +22,7 @@ M4已接到本示例。本轮性能重构把展示重点改为**太阳体积光�
 
 复用 `ExampleDebugPanel` 和独立DevTools。顶部显示实际提交FPS；Diagnostics按需采90帧并等待准确GPU收据，提供full分项、command-only、diagnostics-off和work诊断变体。full使用正常shader，work才统计实际rays/steps/air/source与拒绝原因；work耗时不能代表正常性能。更新阶段同时给出发生频率、条件分布和全帧摊销；真实未执行帧可计0，缺失/失败绝不补0。整帧用command elapsed和区间并集对账，不能把owner的P50/P95相加。UI按raw GPU起止位置画时间线；提交FPS不是呈现FPS。首次shader/cook/LUT生成与稳定帧分开看。
 
-当前诊断与cloud版本/零几何接线修复读[2026-11-08详细性能报告](../../../docs/performance/weather-transparency-diagnostics-2026-11-08.md)。后面的早期窗口保留追溯，不代表修复后预算。最新1920×912实测：天空占比大、关闭SSSR/VSM/FSR、暂停天气仍43.81ms，cloud36.44ms、Solar/IBL没有更新；不能继续主要归因IBL。完整方法、长尾、实际工作量与未覆盖项以报告为准。
+当前诊断与cloud版本/零几何接线修复读[2026-11-08详细性能报告](./weather-transparency-diagnostics-2026-11-08.md)。后面的早期窗口保留追溯，不代表修复后预算。最新1920×912实测：天空占比大、关闭SSSR/VSM/FSR、暂停天气仍43.81ms，cloud36.44ms、Solar/IBL没有更新；不能继续主要归因IBL。完整方法、长尾、实际工作量与未覆盖项以报告为准。
 
 当前为M1–M4观察场景，已接入高度雾、两个RGB局部volume、Spot/Point体积散射、太阳雾阴影与透明联合消费。不含雨雪或物理折射；BLEND是覆盖混合，透明不作为SSSR hit。Surfel GI默认关闭。
 
@@ -73,12 +79,12 @@ CPU/队列：播放比例1时实际编码并提交的render call P50 3.525/P95 5
 面板新增完整分项采样、command-only、diagnostics-off实际FPS三种显式按钮以及JSON导出；采样结束恢复mode，平时不常驻GPU读回。逐帧JSON包含same-frame nativeSum/command/uncovered、有效状态、CPU scope与提交序号；span-only不猜IBL分类，不把整段当未覆盖差额。FPS为提交率，尚未取得浏览器displayed frames/compositor trace、跨GPU、GPU clocks/功耗与OS实际驻留，不能将此本机复现等同用户机器精确耗时。
 
 
-2026-11-08 P1～P3后续诊断：当前生产已改四相位/repair、200m空气macro与carry、地面total tau、current太阳供分帧IBL，上述“未修改生产算法”是前一轮记录。最终1080p90帧暂停GPU均值37.28ms/P95 38.39、26.72提交FPS；播放40.12ms/P95 41.77、24.86FPS，诊断off25.11FPS。IBL scope252～255分别capture/diffuse/mips/GGX，全部纳入逐帧统计；`iblUpdate`现在表示有IBL构建工作，不等于完整generation发布。实际完整更新约4.14Hz、非旧10Hz。边界画质修正前36.82ms不是最终结果。两轮天气相位/热状态和IBL频率不同，不作正式同质量速度对比。详细改造/失败/验证范围读[执行记录](../../../docs/implementation/transparency-environment-execution-plan.md#2026-11-08--p1p3实施与集中验证结果)，原始JSON/PNG在`.local/weather-m3/p123-*`；仍未达原生30FPS，不进入M4。
+2026-11-08 P1～P3后续诊断：当前生产已改四相位/repair、200m空气macro与carry、地面total tau、current太阳供分帧IBL，上述“未修改生产算法”是前一轮记录。最终1080p90帧暂停GPU均值37.28ms/P95 38.39、26.72提交FPS；播放40.12ms/P95 41.77、24.86FPS，诊断off25.11FPS。IBL scope252～255分别capture/diffuse/mips/GGX，全部纳入逐帧统计；`iblUpdate`现在表示有IBL构建工作，不等于完整generation发布。实际完整更新约4.14Hz、非旧10Hz。边界画质修正前36.82ms不是最终结果。两轮天气相位/热状态和IBL频率不同，不作正式同质量速度对比。详细改造/失败/验证范围读[执行记录](../implementation/transparency-environment-execution-plan.md#2026-11-08--p1p3实施与集中验证结果)，原始JSON/PNG在`.local/weather-m3/p123-*`；仍未达原生30FPS，不进入M4。
 
 
 2026-11-08 M4示例集成验证：`typecheck:weather`与`build:weather`通过；1280×800硬件WebGPU浏览器实际出图，晨光→通透→蓝调→晨光最终构图切换至39个submitted帧，两个local volume正确增删，错误列表为空。仅作接线/外观检查，没有采集正式FPS或GPU成本，不以短窗口面板FPS作为性能结果。测试进程限制两个逻辑CPU并单独运行，原始截图/JSON位于忽略目录`.local/weather-m3/example-m4-*`。
 
 
-2026-11-08 M4性能重构最终窗口：1080p输出/.67内部/细几何/VSM+SSSR+透明+Bloom，太阳光柱静止24.42ms/40.09提交FPS，晨雾26.45ms/34.34FPS，天气播放30.25ms/32.72FPS；恢复旧太阳/雾/局部灯并原生比例1为50.60ms/19.68FPS。各30帧GPUcommand，非正式同质量benchmark；新profile牺牲低频体积/反射精度，保太阳BSM/VSM遮挡、逐介质HG。首图约48秒，仍慢；runtime程序地形cook未改成离线包，不能称秒开。最终Shader与GPU验证、原失败详见[联合执行计划本轮收口](../../../docs/implementation/transparency-environment-execution-plan.md#2026-11-08-m4性能重构执行abc已实施并集中验证)。
+2026-11-08 M4性能重构最终窗口：1080p输出/.67内部/细几何/VSM+SSSR+透明+Bloom，太阳光柱静止24.42ms/40.09提交FPS，晨雾26.45ms/34.34FPS，天气播放30.25ms/32.72FPS；恢复旧太阳/雾/局部灯并原生比例1为50.60ms/19.68FPS。各30帧GPUcommand，非正式同质量benchmark；新profile牺牲低频体积/反射精度，保太阳BSM/VSM遮挡、逐介质HG。首图约48秒，仍慢；runtime程序地形cook未改成离线包，不能称秒开。最终Shader与GPU验证、原失败详见[联合执行计划本轮收口](../implementation/transparency-environment-execution-plan.md#2026-11-08-m4性能重构执行abc已实施并集中验证)。
 
-2026-11-08 M5：默认renderScale=1。完整24km/572966输入三角形/32实例生产case已加入`validation/cases/transparency-environment`，覆盖独立/联合、运动、prefix压力、多View/Scene、resize、abort/retry与真实device loss。修正共享SSSR准备、相机后方Fog、透明前缀需求/二分lookup、云内蓝色地平线。原生1080p静态GPU47.35/50.76ms(P50/P95)，运动58.64/62.83ms；diagnostic-off平均提交间隔47.76ms，不能称60FPS。源/数据/限制及未关闭资格读[执行计划M5记录](../../../docs/implementation/transparency-environment-execution-plan.md#2026-11-08-m5实施与联合验收结果)。
+2026-11-08 M5：默认renderScale=1。完整24km/572966输入三角形/32实例生产case已加入`validation/cases/transparency-environment`，覆盖独立/联合、运动、prefix压力、多View/Scene、resize、abort/retry与真实device loss。修正共享SSSR准备、相机后方Fog、透明前缀需求/二分lookup、云内蓝色地平线。原生1080p静态GPU47.35/50.76ms(P50/P95)，运动58.64/62.83ms；diagnostic-off平均提交间隔47.76ms，不能称60FPS。源/数据/限制及未关闭资格读[执行计划M5记录](../implementation/transparency-environment-execution-plan.md#2026-11-08-m5实施与联合验收结果)。

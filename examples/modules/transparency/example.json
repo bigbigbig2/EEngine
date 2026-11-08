@@ -1,0 +1,6 @@
+{
+  "id": "transparency",
+  "title": "Layered Transparency",
+  "description": "独立 Alpha Blend / K=4 OIT 材质展厅，层叠、交叉与高 alpha 压力观察。",
+  "tags": ["module", "webgpu", "transparency", "vsm", "gpu-driven"]
+}

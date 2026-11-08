@@ -16,6 +16,7 @@ export const DEMO_CAPTURE_BUDGET = Object.freeze({
 /** Shared launcher for manual examples and automation hosts. */
 function createDemoDevToolsUi(renderer: Renderer) {
   const host = document.createElement("div");
+  host.className = "example-devtools-launcher";
   host.style.cssText = "position:fixed;left:16px;bottom:16px;z-index:10000;pointer-events:none;";
   const toggle = document.createElement("button");
   toggle.type = "button";

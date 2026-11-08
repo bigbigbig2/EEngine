@@ -45,3 +45,5 @@ verifies:
 `state: current` 不证明实现或性能通过；`history` 仅供追溯。保留 frontmatter 作为阅读提示，但 Project OS、workstream/domain 路由、check registry 和文档治理 CLI 已退休，历史文档中的对应命令不再适用。不为这些旧元数据建立替代治理框架。
 
 浏览器 case registry 是仍在使用的验证配置：在 `validation/` 中运行 `npm run generate:registry` 显式生成，`npm run validate:registry` 只读检查。它不读取项目治理模型。
+
+示例拆分与本机画面验收见 [Weather / Transparency 展示实施记录](implementation/weather-transparency-showcases.md)；它记录示例事实与视觉欠项，不替代 Renderer 设计/执行 authority。
