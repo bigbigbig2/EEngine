@@ -1,3 +1,4 @@
+import { FOG_DENSITY_QUERY_WGSL } from "./fog.js";
 import { transparentReceiverBoundsWgsl } from "./transparent_receiver_bounds.js";
 import { VSM_MAX_CLIP_LEVELS } from "../gpu/GpuVsmProjectionAbi.js";
 import { GPU_INSTANCE_FLAGS, GPU_INSTANCE_RECORD_WGSL } from "../gpu/GpuInstanceAbi.js";
@@ -107,7 +108,9 @@ fn world_from_depth(pixel: vec2u, depth: f32) -> vec3f {
 
 var<private> receiver_light_xy: vec2f;
 fn project_pixel_depth_to_pages(pixel: vec2u, depth: f32) -> vec2u {
-  let world = world_from_depth(pixel, depth);
+  return project_world_to_pages(world_from_depth(pixel, depth));
+}
+fn project_world_to_pages(world:vec3f)->vec2u {
   if (any(world != world) || any(abs(world) > vec3f(3.4028234663852886e38))) {
     return vec2u(VSM_INVALID_SLOT);
   }
@@ -188,7 +191,21 @@ fn main(@builtin(global_invocation_id) id: vec3u,
   @builtin(local_invocation_index) lane: u32) {
   let pair = receiver_pages(id);
   record_receiver_footprint(id, pair);
+
   publish_receiver_pages(pair, lane);
+}
+${FOG_DENSITY_QUERY_WGSL}
+@compute @workgroup_size(8,8)
+fn media_receivers(@builtin(global_invocation_id) id:vec3u,@builtin(local_invocation_index) lane:u32){
+ let h=fog_header();var pair=vec2u(VSM_INVALID_SLOT);
+ if h.control.w>0u && h.domain.w>0.0 && all(id<h.grid.xyz){
+   let at=h.offsets.z+(id.x+(id.y+id.z*h.grid.y)*h.grid.x)*2u;
+   if any(fog_words[at].rgb>vec3f(0.0)){
+     let point=(fog_cell_point(id)-vec3f(0.0,6360000.0,0.0))/h.domain.z;
+     pair=project_world_to_pages(point);record_receiver_footprint(id,pair);
+   }
+ }
+ publish_receiver_pages(pair,lane);
 }
 // Conservative receiver bounds union before allocation. Every live transparent
 // meshlet reads its source AABB; the distance interval includes both clip

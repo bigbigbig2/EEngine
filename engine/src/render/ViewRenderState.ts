@@ -1,3 +1,4 @@
+import {FogView} from "./environment/FogView.js";
 import { CloudView } from "./environment/CloudView.js";
 import { CloudDemand } from "./environment/CloudDemand.js";
 import { NativeTransparency } from "./surface/NativeTransparency.js";
@@ -40,6 +41,7 @@ export class ViewRenderState {
   readonly surface: NativeSurface;
   readonly transparency: NativeTransparency;
   readonly clouds: CloudView;
+  readonly fog:FogView;
   readonly cloudDemand: CloudDemand;
   readonly lighting: FinalPixelLightingPublication;
   readonly localLights: LocalLightWorkGenerator;
@@ -99,6 +101,7 @@ export class ViewRenderState {
     this.surface = new NativeSurface(device, true, graphics, true, programs?.surface);
     this.transparency = new NativeTransparency(graphics);
     this.clouds = new CloudView(device);
+    this.fog=new FogView(device);
     this.cloudDemand = new CloudDemand(device);
     this.lighting = new FinalPixelLightingPublication(device, graphics);
     this.localLights = new LocalLightWorkGenerator(device, deviceEpoch, graphics, programs?.localLights);
@@ -152,6 +155,7 @@ export class ViewRenderState {
     this.surface.destroy();
     this.transparency.destroy();
     this.clouds.destroy();
+    this.fog.destroy();
     this.cloudDemand.destroy();
     this.exposure.destroy();
     this.lighting.destroy();

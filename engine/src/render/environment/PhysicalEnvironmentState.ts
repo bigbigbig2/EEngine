@@ -27,6 +27,7 @@ export interface PhysicalEnvironmentSnapshot {
   readonly source: EnvironmentSource;
   readonly timeSeconds: number;
   readonly weather?: PhysicalWeatherSnapshot;
+  readonly mediaEnabled?: boolean;
   readonly lutGeneration: number;
   readonly worldToUnit: number;
   /** Unit vector from a world point toward the sun, not light travel direction. */

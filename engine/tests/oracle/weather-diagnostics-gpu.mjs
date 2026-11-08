@@ -17,7 +17,7 @@ export async function runWeatherDiagnosticsGpu() {
       screenSpaceReflections: { enabled: false },
       ambientOcclusion: { enabled: false },
       surfelGi: { enabled: false },
-      imageTextureKernels: await evaluationImageKernels(),
+      imageTextureKernels: await evaluationImageKernels()
     });
   const errors = [];
   let target;
@@ -39,7 +39,7 @@ export async function runWeatherDiagnosticsGpu() {
     const box = Mesh.from(
       new BoxGeometry(500, 500, 500),
       material,
-      [1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 2300, -1800, 1],
+      [1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 2300, -1800, 1]
     );
     scene.add(box);
     const camera = new PerspectiveCamera({ aspect: width / height });
@@ -49,7 +49,7 @@ export async function runWeatherDiagnosticsGpu() {
     target = renderer.device.createTexture({
       size: [width, height],
       format: "rgba8unorm",
-      usage: GPUTextureUsage.RENDER_ATTACHMENT | GPUTextureUsage.COPY_SRC | GPUTextureUsage.TEXTURE_BINDING,
+      usage: GPUTextureUsage.RENDER_ATTACHMENT | GPUTextureUsage.COPY_SRC | GPUTextureUsage.TEXTURE_BINDING
     });
     const view = renderer.createView({ scene, camera, target, fixedExposure: 8 });
     await renderer.prepare(scene);
@@ -60,8 +60,8 @@ export async function runWeatherDiagnosticsGpu() {
           mode: "live",
           timestampEveryAttempts: 1,
           commandSpan: true,
-          producerGroups: work ? ["work", "weather"] : [],
-        }),
+          producerGroups: work ? ["work", "weather"] : []
+        })
       );
       r.setMode("live");
     };
@@ -79,7 +79,7 @@ export async function runWeatherDiagnosticsGpu() {
     const capture = async () => {
       const read = renderer.device.createBuffer({
         size: width * height * 4,
-        usage: GPUBufferUsage.COPY_DST | GPUBufferUsage.MAP_READ,
+        usage: GPUBufferUsage.COPY_DST | GPUBufferUsage.MAP_READ
       });
       const e = renderer.device.createCommandEncoder();
       e.copyTextureToBuffer({ texture: target }, { buffer: read, bytesPerRow: width * 4 }, [width, height]);
@@ -97,7 +97,7 @@ export async function runWeatherDiagnosticsGpu() {
       const m = Object.fromEntries(
         f.metrics
           .filter((m) => m.status === "available")
-          .map((m) => [m.metricId.replace("weather.", ""), m.value]),
+          .map((m) => [m.metricId.replace("weather.", ""), m.value])
       );
       const sum = (names) => names.reduce((a, n) => a + m[n], 0);
       assert.equal(
@@ -108,9 +108,9 @@ export async function runWeatherDiagnosticsGpu() {
           "projectionRejected",
           "ageRejected",
           "endpointRejected",
-          "representativeRejected",
+          "representativeRejected"
         ]),
-        m.gridPixels,
+        m.gridPixels
       );
       assert.equal(
         sum([
@@ -118,9 +118,9 @@ export async function runWeatherDiagnosticsGpu() {
           "repairTransmissionRange",
           "repairLuminanceRange",
           "repairLuminanceOutside",
-          "repairTransmissionOutside",
+          "repairTransmissionOutside"
         ]),
-        m.repairRays,
+        m.repairRays
       );
       assert.ok(m.initialRays + m.repairRays <= m.gridPixels);
       assert.equal(m.phaseRefresh, m.gridPixels / 4);
@@ -134,14 +134,17 @@ export async function runWeatherDiagnosticsGpu() {
         assert.equal(f.timings.filter((t) => t.scopeId === s).length, 1);
       assert.ok(
         f.metrics.every(
-          (m) => m.source.kind !== "frame" || m.source.key.attemptSerial === f.key.attemptSerial,
-        ),
+          (m) => m.source.kind !== "frame" || m.source.key.attemptSerial === f.key.attemptSerial
+        )
       );
-      const finish = f.timings.find(t => t.scopeId === 263);
-      const resolve = f.timings.find(t => t.scopeId === 164);
-      const transparent = f.timings.find(t => t.scopeId === 247);
+      const finish = f.timings.find((t) => t.scopeId === 263);
+      const resolve = f.timings.find((t) => t.scopeId === 164);
+      const transparent = f.timings.find((t) => t.scopeId === 247);
       assert.ok(BigInt(finish.rawEndNs) <= BigInt(resolve.rawStartNs), "current cloud precedes resolve");
-      assert.ok(BigInt(finish.rawEndNs) <= BigInt(transparent.rawStartNs), "current prefix precedes transparency");
+      assert.ok(
+        BigInt(finish.rawEndNs) <= BigInt(transparent.rawStartNs),
+        "current prefix precedes transparency"
+      );
       assert.equal(m.counterOverflow, 0);
       samples.push(m);
       return m;
@@ -172,7 +175,8 @@ export async function runWeatherDiagnosticsGpu() {
     camera.update();
     await draw(1);
     m = await verify();
-    assert.equal(m.cameraRejected, m.gridPixels);
+    assert.equal(m.cameraRejected, 0, "normal movement is qualified per pixel, not a global rejection");
+    assert.ok(m.historyAccepted > 0, "normal translation retains valid reprojection");
     const state = [...renderer.viewStates.values()].find((s) => s.clouds.products);
     const original = state.transparency.encode;
     state.transparency.encode = function (...args) {
@@ -206,24 +210,34 @@ export async function runWeatherDiagnosticsGpu() {
       const m = Object.fromEntries(
         f.metrics
           .filter((x) => x.status === "available")
-          .map((x) => [x.metricId.replace("weather.", ""), x.value]),
+          .map((x) => [x.metricId.replace("weather.", ""), x.value])
       );
       assert.equal(m.gridPixels, ((width * height) / 4) * 2);
       assert.ok(m.initialRays + m.repairRays <= m.gridPixels);
       return m;
     }
     const empty = new Scene();
-    empty.physical_environment.weather.configure({ enabled: true, coverage: .65 });
+    empty.physical_environment.weather.configure({ enabled: true, coverage: 0.65 });
     const emptyView = renderer.createView({ scene: empty, camera, target, fixedExposure: 8 });
     const emptyEnd = renderer.frame_count + 5;
     while (renderer.frame_count < emptyEnd) {
-      renderer.render(emptyView); await renderer.device.queue.onSubmittedWorkDone(); await new Promise(r => setTimeout(r,5));
+      renderer.render(emptyView);
+      await renderer.device.queue.onSubmittedWorkDone();
+      await new Promise((r) => setTimeout(r, 5));
     }
-    await new Promise(r => setTimeout(r,25));
-    const zeroFrame = readDevToolsFrames(renderer.devtools,1)[0];
-    assert.ok(BigInt(zeroFrame.timings.find(t => t.scopeId===263).rawEndNs) <= BigInt(zeroFrame.timings.find(t => t.scopeId===164).rawStartNs), "zero geometry current cloud precedes resolve");
+    await new Promise((r) => setTimeout(r, 25));
+    const zeroFrame = readDevToolsFrames(renderer.devtools, 1)[0];
+    assert.ok(
+      BigInt(zeroFrame.timings.find((t) => t.scopeId === 263).rawEndNs) <=
+        BigInt(zeroFrame.timings.find((t) => t.scopeId === 164).rawStartNs),
+      "zero geometry current cloud precedes resolve"
+    );
     const emptyState = renderer.viewStates.get(emptyView);
-    assert.notEqual(emptyState.clouds.output[0], emptyState.clouds.products.luminance, "zero geometry consumes reconstructed role, not sparse scratch");
+    assert.notEqual(
+      emptyState.clouds.output[0],
+      emptyState.clouds.products.luminance,
+      "zero geometry consumes reconstructed role, not sparse scratch"
+    );
     emptyView.dispose();
     renderer.devtoolsPort.control.mode("off");
     await draw();

@@ -2842,3 +2842,46 @@ source/time选择、immutable snapshot、多scope/admission、commit/abort/fence
 
 
 2026-11-08诊断闭环为 **Local integration**：复用WebGPU timestamp query与既有DevTools QuerySet/ring/receipt、Capture/Trace，新增同钟区间并集、真实timeline、云阶段和workgroup统计；没有引入第三方性能框架或新渲染算法移植。诊断WGSL从原生产body插入计数，42帧真实GPU检查输出byte equal/守恒/生命周期；988B统计ABI仅work模式消费。FrameProgram四个cloud写版本和零几何reconstructed role修复为本地接线，不改变Takram/Bruneton算法adoption。原始数据、测试失败与最终范围见[详细诊断报告](../performance/weather-transparency-diagnostics-2026-11-08.md)；不提升Performance Improved或整体忠实port资格。
+
+<a id="cloud-optimization-20261108"></a>
+## 2026-11-08 准确诊断后的云积分/空气/repair优化研究（Q1/Q2，未实施）
+
+状态：本轮只研究固定源码/许可与论文、修订[最终设计§15](../design/transparency-environment-final-design.md#15-准确诊断后的最终优化方案联合积分器与时域重建2026-11-08)和[执行计划§5.2](../implementation/transparency-environment-execution-plan.md#cloud-optimization-execution-20261108)。没有新生产移植、GPU结果、adoption或Performance Improved资格。既有P1～P3实现不撤销，原失败/验证保留；本轮不进入M4。
+
+| 固定来源 / revision / license / 实际读取入口 | 拟本地owner→产物→consumer / 采用类型 | 必须保留与明确差异 / 否决项 |
+| --- | --- | --- |
+| [Takram three-geospatial](https://github.com/takram-design-engineering/three-geospatial/tree/b012ad06d858fc035d88aacfd73f092f93c994e4)，`b012ad06d858fc035d88aacfd73f092f93c994e4`，[MIT](https://github.com/takram-design-engineering/three-geospatial/blob/b012ad06d858fc035d88aacfd73f092f93c994e4/LICENSE)，`packages/clouds/src/shaders/clouds.frag::{marchClouds,getCloudsSunSkyIrradiance}`、`clouds.vert::sampleSunSkyIrradiance`与`qualityPresets.ts` | Q1 `shaders/clouds.ts`→View/prefix/direct/反射/IBL的唯一transport；**复用既有具名density/lighting内核，Reference采样组织** | 保三层overlap、shape/detail、sun2/ground3、phase8、powder、解析step。非accurate sun/sky层高两端插值与单代表深度aerial只研究，不选入生产；不将medium/low删除阶段冒充high |
+| 同Takram pin/MIT，`packages/clouds/src/shaders/varianceClipping.glsl::{clipAABB,varianceClipping}`、`cloudsResolve.frag::{temporalUpscale,getClosestFragment,main}` | Q2 `CloudView`/`CloudTemporal`→当前reconstructed RGB L/T→普通/零几何Resolve与最终Temporal；**Pending scoped kernel port + Adapted profile** | 拟保一二阶moment、非负方差、mean±gamma·std、AABB ray clip、当前phase直出与projection有效性。稠密low-res输入适配到2×2四相位logical lattice，RGB T独立clip、opaque硬分离、age/wind/prefix/一次必要repair为Local；不称完整Bayer16/CloudsEffect移植。原本地源文件/逐文件hash在`engine/tests/oracle/reference/clouds/sources.json`；仍需新输入下独立oracle及真实GPU消费才能晋升采用 |
+| [WickedEngine](https://github.com/turanszkij/WickedEngine/tree/754848e403986314cf49a038793ae9b62aebb74a)，`754848e403986314cf49a038793ae9b62aebb74a`，[MIT](https://github.com/turanszkij/WickedEngine/blob/754848e403986314cf49a038793ae9b62aebb74a/LICENSE.txt)，`WickedEngine/shaders/volumetricCloud_renderCS.hlsl::{RenderClouds,main}`、`volumetricCloud_reprojectCS.hlsl::{main,cloudmap_fallback}`、`volumetricCloud_upsamplePS.hlsl`、`volumetricCloudsHF.hlsli` | Q2四相位与opaque终点校验的**Reference**，没有直接源码复制计划 | 当前sample/opaque depth/history/moment及四相位是实读依据；不移植bindless、cloudmap退路、灰度T、maxMarchingDistance截尾、代表深度aerial或整个宿主框架。源内第三方notice不能因顶层MIT遗漏，若未来复制须逐段保留 |
+| 同Wicked pin，`skyAtmosphere_cameraVolumeLutCS.hlsl::main`、`skyAtmosphere.hlsli::{SampleMediumRGB,IntegrateScatteredLuminance}` | 空气volume成本/可适配性**对照研究** | camera volume生产每slice完整求积并带地面修正/平方depth与多散射近似；本轮不选新3D volume，不把已积分AP当局部q，不采用scalar空气T替代本地RGB |
+| [UnrealEngineSkyAtmosphere](https://github.com/sebh/UnrealEngineSkyAtmosphere/tree/183ead5bdacc701b3b626347a680a2f3cd3d4fbd)，`183ead5bdacc701b3b626347a680a2f3cd3d4fbd`，[MIT / Epic Games 2020](https://github.com/sebh/UnrealEngineSkyAtmosphere/blob/183ead5bdacc701b3b626347a680a2f3cd3d4fbd/LICENSE)，`Resources/RenderSkyCommon.hlsl::sampleMediumRGB`、`RenderSkyRayMarching.hlsl::IntegrateScatteredLuminance`、`SkyAtmosphereCommon.hlsl` | Q1局部sigma/q与解析step组织的**Reference**；原本地Bruneton kernel继续直接复用 | 保留本地高阶散射/颜色/Mie/ground数学，不选择该donor另一套多散射拟合LUT与camera volume；没有“移植Hillaire大气完成”声明 |
+| [Frostbite 2016 PBS](https://media.contentapi.ea.com/content/dam/eacom/frostbite/files/s2016-pbs-frostbite-sky-clouds-new.pdf) §5.6.3/5.9.1；[Salvi GDC2016 Temporal Supersampling](https://developer.download.nvidia.com/gameworks/events/GDC2016/msalvi_temporal_supersampling.pdf)，variance clipping段 | **Paper Reference**：解析step、代表深度AP收益/局限、gamma与ghosting/薄特征闪烁取舍 | 论文不作为任意源码复制许可证。AP单深度不满足当前任意透明z/重叠联合光学；variance clip从已有许可Takram内核拟移植，非从PDF虚构源码port |
+
+Local/Original：strict-zero连续格空气合并、density cell与air/checkpoint子段脱钩、ray-local误差检查Bruneton macro、phase格opaque硬分离与真实缺口repair、WebGPU队列/间接参数/版本/提交退休。没有现成donor同时提供任意透明深度、32prefix、完整miss、RGB联合空气、高阶Bruneton与反射自身方向语义，因此只局部复用成熟内核并明确组合差异，不复制C++/D3D12/Vulkan宿主或借论文名掩盖原创。
+
+固定Wicked/Sky源与实际LICENSE、tree/revision JSON及论文原件留本地忽略目录`.local/research/cloud-optimization-2026-11-08/`；Takram原件已在既有reference目录。实施开始时依据上表固定commit逐段核对并保留notice，若实际复制新增源码，在已有reference清单补文件hash；本轮仅研究不增加一套未使用第三方production依赖。Q1/Q2的算法误差、动态画质、生产GPU消费与全部生命周期尚未运行，不能将候选参数/成本模型标成已采用/已加速。
+
+
+2026-11-08 Q1/Q2用户授权后的实际切换：上表“未实施”保留为研究时点记录。`clouds.ts::{cloud_advance_limit,cloud_select_air,cloud_next_boundary}`为Local联合求积/采样适配；同内核已生成到View/prefix/transparent miss/SSSR/IBL capture。Takram density、secondary sun2/ground3、phase8/powder仍复用既有固定版本；未移植Hillaire另一套多散射LUT或Wicked cloudmap/宿主。
+
+`CloudView::CLOUD_VARIANCE_CLIP_WGSL/cloud_clip_aabb`为固定Takram具名clip的RGB scoped port，独立double四case最大差约1e-7；一二阶moment按真实phase lattice统计，L/T独立。整体Temporal为Adapted profile：保四相位、age≤3、opaque端点/各tap资格、当前prefix，增加高对比空间权重/有界clip创新和真实运动视差repair。初版高密度最大T约.1003失败保留，未放宽.03/.01阈值；三组64帧（低密度、示例密度、低太阳）及真实Renderer/诊断GPU消费通过范围见执行收口。普通移动1m/.256°限制退休，单帧>5°为cut；投影jitter不能单独触发实体视差repair。
+
+没有完整Takram temporalUpscale或完整联合云算法的忠实adoption声明；新的macro层级未缓存整棵二分树端点，采用小局部状态并计被拒候选/未收敛叶。无新第三方生产依赖，无空气volume/新增全屏纹理/额外submit。跨GPU、完整资产/极值长期画质及正式同条件净提速资格未完成，不能因上述局部正确性提升为AAA或Performance Improved。
+
+
+Q1/Q2最终查漏补充：half-grid宽<128且有真实风/相机运动时采用同kernel全current，保原误差要求，不建立第二pipeline；65×49奇数格8帧L/T差0。最终source `96f209ada92e9a5b7b12cbd37e32008220ec2287134d278fbf1c354d96aa8a2a`的数值200帧/诊断42帧/Renderer97帧及68合同unit通过，采用边界仍为具名clip scoped port、整体Temporal/联合积分Local/Adapt。完整细化树端点复用、独立物理全域/长时质量/跨GPU不冒称覆盖。
+
+
+## 2026-11-08 M4 Fog / Local Media 来源映射
+
+固定 [Godot 4.5 stable](https://github.com/godotengine/godot/tree/876b290332ec6f2e6d173d08162a02aa7e6ca46d)，revision `876b290332ec6f2e6d173d08162a02aa7e6ca46d`，MIT（Godot Engine contributors、Juan Linietsky、Ariel Manzur）。读取 `servers/rendering/renderer_rd/shaders/environment/volumetric_fog_process.glsl::{henyey_greenstein,MODE_DENSITY,MODE_FOG}`、`volumetric_fog.glsl` 与 `fog.cpp`；原件/完整LICENSE留`.local/research/fog-m4/`，生产notice见`engine/src/render/assets/fog/LICENSE`。
+
+| 上游阶段 | 本地owner/实际consumer | 保留与适配 |
+| --- | --- | --- |
+| `henyey_greenstein`（约248行） | `shaders/fog.ts::fog_phase` → 每个高度/盒介质太阳和Point/Spot source | Scoped mathematical port：保留归一化HG，不把不同g平均；两方向GPU检查 |
+| `MODE_FOG`（约693～722行）Beer步与连续累积 | `fog_beer` / 现有`cloud_step,cloud_compose` → CloudView / transparent arbitrary depth / Resolve / SSSR | Scoped mathematical port：保留透射与前向source累积；RGB适配、sigma→0解析极限、实际ray ds。既有cloud_step相同数学直接复用，不再新增独立column prefix |
+| `MODE_DENSITY`光照组织、local shape注入 | Reference → `FogView` density先于共享receiver、q后于lights/VSM | 本地集成，不称忠实移植Godot的cluster/RD布局、scalar extinction/view-Z、Halton/reprojection/history、local shadows/filter/fullscatter profile |
+| 现有EEngine VSM point kernel | `fogShadowWgsl`命名隔离现有`vsmSamplingWgsl(false,"point")` → 相机注入和world/reflection solar | Direct reuse/adapt：固定生产数学与fine/coarse/missing/clip过渡；descriptor/常量打包在View同帧buffer、同atlas，无额外submit |
+| 现有Takram/Bruneton和LightDatabase | 复用sun transmittance、irradiance/BSM、Point/Spot衰减和锥角 → Fog source | 不复制Godot光照宿主；天空半球近似、current coefficient+联合光学history是明确本地profile |
+
+Local/Original：Scene media版本/快照、View三角色fence池、RGB盒边界和fade、有限球域、共享LocalLightWork/VSM占用扩展、world方向重求、多介质重叠、与Cloud深度前缀的单流联合积分。当前基础高度tau/Beer/RGB重叠与真实生产march有独立GPU解析对照；生产Renderer、动态和生命周期结果只以执行计划§6日期化收口为准，不凭源码或编译晋级完整AAA/Performance Improved。

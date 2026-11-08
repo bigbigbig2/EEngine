@@ -1,3 +1,4 @@
+import { PipelineCompilationQueue } from "../../../gpu/PipelineCompilationQueue.js";
 import { beginNativeComputePass } from "../../../devtools/NativeScopes.js";
 import type { GPUCommandContext } from "../../../framegraph/GPUCommandContext.js";
 import { surfelGridWgsl } from "../../../shaders/surfel_grid.js";
@@ -78,11 +79,11 @@ export class SurfelGiGrid {
       const pipelineLayout = device.createPipelineLayout({ bindGroupLayouts: [first, layout] });
       const pipelines = {} as Record<(typeof entries)[number], GPUComputePipeline>;
       for (const entryPoint of entries) {
-        pipelines[entryPoint] = await device.createComputePipelineAsync({
+        pipelines[entryPoint] = await PipelineCompilationQueue.forDevice(device).run(() => device.createComputePipelineAsync({
           label: `SurfelGI/${entryPoint}`,
           layout: pipelineLayout,
           compute: { module, entryPoint }
-        });
+        }));
       }
       const group = device.createBindGroup({
         layout,

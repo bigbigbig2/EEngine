@@ -1,3 +1,4 @@
+import { PipelineCompilationQueue } from "../../../gpu/PipelineCompilationQueue.js";
 import { cloudLayoutEntries, cloudEntries } from "../../environment/CloudResources.js";
 import { beginNativeComputePass } from "../../../devtools/NativeScopes.js";
 import type { GPUCommandContext } from "../../../framegraph/GPUCommandContext.js";
@@ -149,11 +150,11 @@ export class SurfelGiIntegrator {
         program = (async () => {
           const layouts = entries.map((entries) => device.createBindGroupLayout({ entries }));
           const module = device.createShaderModule({ label: "SurfelGI/donor guided integration", code });
-          const pipeline = await device.createComputePipelineAsync({
+          const pipeline = await PipelineCompilationQueue.forDevice(device).run(() => device.createComputePipelineAsync({
             label: "SurfelGI/donor guided integration",
             layout: device.createPipelineLayout({ bindGroupLayouts: layouts }),
             compute: { module, entryPoint: "surfel_integrate" },
-          });
+          }));
           return { pipeline, layouts };
         })();
         programs.set(key, program);

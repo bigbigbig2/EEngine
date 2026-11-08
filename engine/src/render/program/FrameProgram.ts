@@ -119,6 +119,7 @@ export type FrameProgramRequest = FrameProgramBase &
         shadowProfile?: FrameVsmProfile;
         physicalEnvironment: boolean;
         clouds?: boolean;
+        fog?: boolean;
         environmentSource: EnvironmentSource;
         /** Perf-host diagnostic: keep the semantic reconstruction edge but bypass FSR3 passes. */
         fsr3Enabled?: boolean;
@@ -846,6 +847,7 @@ function structuralKey(request: FrameProgramRequest): string {
     request.shadowProfile ?? "off",
     request.physicalEnvironment,
     !!request.clouds,
+    !!request.fog,
     request.environmentSource,
     request.fsr3Enabled !== false,
     request.bloomEnabled !== false,
@@ -941,7 +943,7 @@ function dependencies(product: FrameProduct, request: FrameProgramRequest): read
       return [
         "meshlet-work",
         "depth",
-        ...(request.hasLit ? ["local-light-work" as const] : []),
+        ...(request.hasLit || request.fog ? ["local-light-work" as const] : []),
         ...(request.physicalEnvironment &&
         (request.shadowProfile === "vsm-directional-high" ||
           request.shadowProfile === "vsm-directional-bounded")
@@ -990,7 +992,7 @@ function dependencies(product: FrameProduct, request: FrameProgramRequest): read
         "visibility",
         "meshlet-work",
         "depth",
-        ...(request.hasLit ? ["local-light-work" as const] : []),
+        ...(request.hasLit || request.fog ? ["local-light-work" as const] : []),
         ...(request.surfelGi ? ["indirect-diffuse" as const] : []),
         ...(request.physicalEnvironment &&
         (request.shadowProfile === "vsm-directional-high" ||
@@ -1074,7 +1076,7 @@ function createProgram(request: FrameProgramRequest, key: string): FrameProgram 
       buildHzb: false,
     });
   }
-  const directLighting = request.hasLit;
+  const directLighting = request.hasLit || !!request.fog;
   const buildHzb = request.previousHzb || request.currentHzbLateRecheck;
   const visiting = new Set<FrameProduct>();
   const visited = new Set<FrameProduct>();

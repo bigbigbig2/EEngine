@@ -13,7 +13,10 @@ import { GPUCameraState } from "../../.test-dist/render/GPUCameraState.js";
 import { PerspectiveCamera } from "../../.test-dist/camera/PerspectiveCamera.js";
 import { packCloudParameters } from "../../.test-dist/render/environment/PhysicalWeather.js";
 import { CLOUD_DENSITY_WGSL, CLOUD_TYPES_WGSL } from "../../.test-dist/shaders/clouds.js";
-import { CLOUD_PREFIX_QUERY_WGSL } from "../../.test-dist/render/environment/CloudView.js";
+import {
+  CLOUD_PREFIX_QUERY_WGSL,
+  CLOUD_VARIANCE_CLIP_WGSL
+} from "../../.test-dist/render/environment/CloudView.js";
 
 export async function runWeatherM3Gpu(device) {
   const environment = new PhysicalEnvironmentRuntime(device),
@@ -25,7 +28,7 @@ export async function runWeatherM3Gpu(device) {
   input.weather.configure({
     enabled: true,
     coverage: 0.65,
-    layers: base.map((l) => ({ ...l, density: l.density * 0.01 })),
+    layers: base.map((l) => ({ ...l, density: l.density * 0.01 }))
   });
   try {
     await environment.preparePipelines();
@@ -42,11 +45,11 @@ export async function runWeatherM3Gpu(device) {
     const timestamps = device.createQuerySet({ type: "timestamp", count: 2 });
     const solarTimes = device.createBuffer({
       size: 16,
-      usage: GPUBufferUsage.QUERY_RESOLVE | GPUBufferUsage.COPY_SRC,
+      usage: GPUBufferUsage.QUERY_RESOLVE | GPUBufferUsage.COPY_SRC
     });
     const solarRead = device.createBuffer({
       size: 16,
-      usage: GPUBufferUsage.COPY_DST | GPUBufferUsage.MAP_READ,
+      usage: GPUBufferUsage.COPY_DST | GPUBufferUsage.MAP_READ
     });
     command.gpu_encoder
       .beginComputePass({ timestampWrites: { querySet: timestamps, beginningOfPassWriteIndex: 0 } })
@@ -107,19 +110,19 @@ export async function runWeatherM3Gpu(device) {
  output[8]=vec4f(optics.luminance,0.0);output[9]=vec4f(optics.transmittance,0.0);
  let partial=cloud_partial(cloud_identity(),optics,.25);
  output[10]=vec4f(partial.luminance,0.0);output[11]=vec4f(partial.transmittance,0.0);
-}`,
+}`
     });
     const pipeline = await device.createComputePipelineAsync({
       layout: "auto",
-      compute: { module, entryPoint: "main" },
+      compute: { module, entryPoint: "main" }
     });
     const output = device.createBuffer({
       size: 14 * 16,
-      usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_SRC,
+      usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_SRC
     });
     const read = device.createBuffer({
       size: 14 * 16,
-      usage: GPUBufferUsage.COPY_DST | GPUBufferUsage.MAP_READ,
+      usage: GPUBufferUsage.COPY_DST | GPUBufferUsage.MAP_READ
     });
     const e = device.createCommandEncoder();
     const pass = e.beginComputePass();
@@ -132,7 +135,7 @@ export async function runWeatherM3Gpu(device) {
       { binding: 9, resource: environment.luts.views.scattering },
       { binding: 10, resource: environment.luts.views.higherOrderScattering },
       { binding: 11, resource: environment.luts.sampler },
-      { binding: 6, resource: selection.irradiance },
+      { binding: 6, resource: selection.irradiance }
     );
     pass.setBindGroup(0, device.createBindGroup({ layout: pipeline.getBindGroupLayout(0), entries }));
     pass.dispatchWorkgroups(1);
@@ -149,21 +152,21 @@ export async function runWeatherM3Gpu(device) {
         source = [0.3, 0.5, 0.7][i];
       assert.ok(
         Math.abs(values[32 + i] - (source * (1 - Math.exp(-sigma * 3))) / sigma) < 2e-6,
-        "step analytic",
+        "step analytic"
       );
       assert.ok(
         Math.abs(values[40 + i] - (source * (1 - Math.exp(-sigma * 0.75))) / sigma) < 2e-6,
-        "partial analytic",
+        "partial analytic"
       );
     }
     assert.ok(values.every(Number.isFinite));
     assert.ok(
       values[52] < 0.0001 && values[53] < 0.0001,
-      "carried atmosphere endpoints agree with existing interval mathematics",
+      "carried atmosphere endpoints agree with existing interval mathematics"
     );
     assert.ok(
       Math.abs(values[48] - values[49]) < 0.001,
-      "total solar agrees with full depth nodes below clouds",
+      "total solar agrees with full depth nodes below clouds"
     );
     const phase = (cosine, attenuation) =>
       [0.7, -0.2].reduce((sum, base) => {
@@ -181,11 +184,11 @@ export async function runWeatherM3Gpu(device) {
     }
     assert.ok(Math.abs(values[51] - multiple) < 1e-7, "independent eight-octave scattering");
     const transmissionErrors = Array.from({ length: 8 }, (_, i) =>
-      Math.abs(Math.exp(-values[i * 4 + 1]) - Math.exp(-values[i * 4 + 2])),
+      Math.abs(Math.exp(-values[i * 4 + 1]) - Math.exp(-values[i * 4 + 2]))
     );
     assert.ok(
       Math.max(...transmissionErrors) < 0.02,
-      `selected BSM profile transmission error at sampled depths ${JSON.stringify({ transmissionErrors, values: values.slice(0, 32) })}`,
+      `selected BSM profile transmission error at sampled depths ${JSON.stringify({ transmissionErrors, values: values.slice(0, 32) })}`
     );
     const lifecycle = [];
     for (const time of [0.01, 0.09, 0.1, 0.11, 0.12, 0.13, 0.14, 0.15, 0.16]) {
@@ -197,7 +200,7 @@ export async function runWeatherM3Gpu(device) {
       const qs = device.createQuerySet({ type: "timestamp", count: 2 });
       const qr = device.createBuffer({
         size: 16,
-        usage: GPUBufferUsage.QUERY_RESOLVE | GPUBufferUsage.COPY_SRC,
+        usage: GPUBufferUsage.QUERY_RESOLVE | GPUBufferUsage.COPY_SRC
       });
       const rb = device.createBuffer({ size: 16, usage: GPUBufferUsage.COPY_DST | GPUBufferUsage.MAP_READ });
       c.gpu_encoder
@@ -222,7 +225,7 @@ export async function runWeatherM3Gpu(device) {
         solarIblMs,
         time,
         sameIbl: next.ibl.specularTexture === selected.ibl.specularTexture,
-        resources: environment.clouds.evidence,
+        resources: environment.clouds.evidence
       });
     }
     assert.equal(lifecycle[0].sameIbl, true);
@@ -246,7 +249,7 @@ export async function runWeatherM3Gpu(device) {
     const depth = device.createTexture({
       size: [2, 2],
       format: "depth32float",
-      usage: GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.RENDER_ATTACHMENT,
+      usage: GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.RENDER_ATTACHMENT
     });
     const p = view.allocate(2, 2, true, 512);
     const c = GPUCommandContext.create(graphics, "Renderer/visibility-frame");
@@ -262,18 +265,18 @@ export async function runWeatherM3Gpu(device) {
           view: depth.createView(),
           depthLoadOp: "clear",
           depthStoreOp: "store",
-          depthClearValue: 0,
-        },
+          depthClearValue: 0
+        }
       })
       .end();
     const mark = await device.createComputePipelineAsync({
       layout: "auto",
       compute: {
         module: device.createShaderModule({
-          code: "@group(0) @binding(0) var<storage,read_write> table:array<u32>; @compute @workgroup_size(1) fn main(){table[0]=0x7f7fffffu;}",
+          code: "@group(0) @binding(0) var<storage,read_write> table:array<u32>; @compute @workgroup_size(1) fn main(){table[0]=0x7f7fffffu;}"
         }),
-        entryPoint: "main",
-      },
+        entryPoint: "main"
+      }
     });
     view.encode(
       c,
@@ -283,7 +286,7 @@ export async function runWeatherM3Gpu(device) {
       [
         environment.luts.views.transmittance,
         environment.luts.views.scattering,
-        environment.luts.views.higherOrderScattering,
+        environment.luts.views.higherOrderScattering
       ],
       environment.luts.sampler,
       (table) => {
@@ -293,15 +296,15 @@ export async function runWeatherM3Gpu(device) {
           0,
           device.createBindGroup({
             layout: mark.getBindGroupLayout(0),
-            entries: [{ binding: 0, resource: { buffer: table } }],
-          }),
+            entries: [{ binding: 0, resource: { buffer: table } }]
+          })
         );
         pass.dispatchWorkgroups(1);
         pass.end();
       },
       frame.timeSeconds,
       String(frame.weather.revision),
-      true,
+      true
     );
     c.finish();
     await c.gpuDone;
@@ -333,31 +336,34 @@ fn reference_span(origin:vec3f,direction:vec3f,low:f32,high:f32)->CloudOptics {
 }
 @compute @workgroup_size(1) fn main(){
  let origin=cloud_planet(vec3f(0.0),cloud_parameters);let direction=vec3f(0.0,1.0,0.0);
- for(var i=0u;i<6u;i++){
-  let distance=f32(i)*2000.0;
-  let value=cloud_to_depth(vec2u(0u),vec3f(0.0),direction*distance,air_t,air_s,air_h,air_sampler);
+ for(var i=0u;i<12u;i++){
+  let directions=array<vec3f,6>(vec3f(0.0,1.0,0.0),normalize(vec3f(1.0,.1,0.0)),normalize(vec3f(1.0,.025,0.0)),normalize(vec3f(-.4,.3,.1)),normalize(vec3f(.1,.6,.3)),vec3f(0.0,1.0,0.0));
+  let sample_direction=select(direction,directions[min(i-6u,5u)],i>=6u);
+  let distance=select(f32(i)*2000.0,120000.0,i>=6u);
+  var value=cloud_to_depth(vec2u(0u),vec3f(0.0),direction*distance,air_t,air_s,air_h,air_sampler);
+  if i>=6u {value=cloud_segment(origin,sample_direction,distance,air_t,air_s,air_h,air_sampler);}
   result[i*4u]=vec4f(value.luminance,0.0);result[i*4u+1u]=vec4f(value.transmittance,0.0);
-  let intervals=cloud_intervals(origin,direction,distance,cloud_parameters);var reference=cloud_identity();var last=0.0;
+  let intervals=cloud_intervals(origin,sample_direction,distance,cloud_parameters);var reference=cloud_identity();var last=0.0;
   for(var j=0u;j<intervals.count;j++){
-    let range=intervals.ranges[j];reference=cloud_compose(reference,cloud_air(origin+direction*last,origin+direction*range.x,air_t,air_s,air_h,air_sampler));
-    reference=cloud_compose(reference,reference_span(origin,direction,range.x,range.y));last=range.y;
+    let range=intervals.ranges[j];reference=cloud_compose(reference,cloud_air(origin+sample_direction*last,origin+sample_direction*range.x,air_t,air_s,air_h,air_sampler));
+    reference=cloud_compose(reference,reference_span(origin,sample_direction,range.x,range.y));last=range.y;
   }
-  reference=cloud_compose(reference,cloud_air(origin+direction*last,origin+direction*distance,air_t,air_s,air_h,air_sampler));
+  reference=cloud_compose(reference,cloud_air(origin+sample_direction*last,origin+sample_direction*distance,air_t,air_s,air_h,air_sampler));
   result[i*4u+2u]=vec4f(reference.luminance,0.0);result[i*4u+3u]=vec4f(reference.transmittance,0.0);
  }
-}`,
+}`
     });
     const query = await device.createComputePipelineAsync({
       layout: "auto",
-      compute: { module: queryModule, entryPoint: "main" },
+      compute: { module: queryModule, entryPoint: "main" }
     });
     const result = device.createBuffer({
-      size: 6 * 64,
-      usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_SRC,
+      size: 12 * 64,
+      usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_SRC
     });
     const readback = device.createBuffer({
-      size: 6 * 64,
-      usage: GPUBufferUsage.COPY_DST | GPUBufferUsage.MAP_READ,
+      size: 12 * 64,
+      usage: GPUBufferUsage.COPY_DST | GPUBufferUsage.MAP_READ
     });
     const encoder = device.createCommandEncoder();
     const queryPass = encoder.beginComputePass();
@@ -367,7 +373,7 @@ fn reference_span(origin:vec3f,direction:vec3f,low:f32,high:f32)->CloudOptics {
       device.createBindGroup({
         layout: query.getBindGroupLayout(0),
         entries: [
-          ...cloudEntries(cloud, 0),
+          ...cloudEntries(cloud, 0).filter(entry=>entry.binding!==36),
           { binding: 7, resource: environment.luts.views.transmittance },
           { binding: 8, resource: environment.luts.views.scattering },
           { binding: 9, resource: environment.luts.views.higherOrderScattering },
@@ -375,9 +381,9 @@ fn reference_span(origin:vec3f,direction:vec3f,low:f32,high:f32)->CloudOptics {
           { binding: 11, resource: { buffer: result } },
           { binding: 28, resource: { buffer: p.parameters } },
           { binding: 29, resource: { buffer: p.table } },
-          { binding: 30, resource: { buffer: p.prefix } },
-        ],
-      }),
+          { binding: 30, resource: { buffer: p.prefix } }
+        ]
+      })
     );
     queryPass.dispatchWorkgroups(1);
     queryPass.end();
@@ -390,32 +396,55 @@ fn reference_span(origin:vec3f,direction:vec3f,low:f32,high:f32)->CloudOptics {
     result.destroy();
 
     assert.ok(prefixValues.every(Number.isFinite));
-    const prefixErrors = Array.from({ length: 6 }, (_, i) => ({
-      distance: i * 2000,
+    const prefixErrors = Array.from({ length: 12 }, (_, i) => ({
+      distance: i < 6 ? i * 2000 : 120000,
+      route: i < 6 ? "prefix" : "direct-oblique",
       luminance: Math.max(
-        ...[0, 1, 2].map((k) => Math.abs(prefixValues[i * 16 + k] - prefixValues[i * 16 + 8 + k])),
+        ...[0, 1, 2].map((k) => Math.abs(prefixValues[i * 16 + k] - prefixValues[i * 16 + 8 + k]))
       ),
       transmission: Math.max(
-        ...[0, 1, 2].map((k) => Math.abs(prefixValues[i * 16 + 4 + k] - prefixValues[i * 16 + 12 + k])),
-      ),
+        ...[0, 1, 2].map((k) => Math.abs(prefixValues[i * 16 + 4 + k] - prefixValues[i * 16 + 12 + k]))
+      )
     }));
     assert.ok(
       Math.max(...prefixErrors.map((v) => v.transmission)) < 0.03,
-      `prefix high-step transmission ${JSON.stringify(prefixErrors)}`,
+      `prefix high-step transmission ${JSON.stringify(prefixErrors)}`
     );
+    const prefixAndJointBaseline = { luminance: .03, transmission: .03 };
+    assert.ok(Math.max(...prefixErrors.map(v=>v.luminance)) < prefixAndJointBaseline.luminance,
+      `joint high-step luminance ${JSON.stringify(prefixErrors)}`);
     for (let i = 1; i < 6; i++)
       for (let k = 0; k < 3; k++)
         assert.ok(
           prefixValues[i * 16 + 4 + k] <= prefixValues[(i - 1) * 16 + 4 + k] + 0.001,
-          "prefix transmission monotonic",
+          "prefix transmission monotonic"
         );
+    const clipOracle = await verifyVarianceClip(device);
     const densityOracle = await verifyDensity(device, input);
     const sparseClosure = await verifySparseClosure(device, environment, graphics, input);
+    input.weather.configure({
+      coverage: 0.45,
+      layers: base.map((l, i) => ({
+        ...l,
+        altitude: [3300, 7200, 11000][i],
+        thickness: [1600, 1300, 350][i],
+        density: [0.018, 0.008, 0.002][i]
+      }))
+    });
+    const exampleDensityClosure = await verifySparseClosure(device, environment, graphics, input);
+    const lowSunDirection = [0.9998, 0.02, 0];
+    input.setSun(lowSunDirection, [1.474, 1.8504, 1.91198]);
+    const lowSunClosure = await verifySparseClosure(device, environment, graphics, input);
+    const oddGridClosure = await verifySparseClosure(device, environment, graphics, input, 130, 98, 8);
     depth.destroy();
     gpuCamera.destroy();
     return {
+      clipOracle,
       densityOracle,
       sparseClosure,
+      exampleDensityClosure,
+      lowSunClosure,
+      oddGridClosure,
       initialSolarIblMs,
       prefixErrors,
       transmissionErrors,
@@ -427,10 +456,10 @@ fn reference_span(origin:vec3f,direction:vec3f,low:f32,high:f32)->CloudOptics {
         height: i * 1000,
         extinction: values[i * 4],
         bsmTau: values[i * 4 + 1],
-        directTau: values[i * 4 + 2],
+        directTau: values[i * 4 + 2]
       })),
       analytic: values.slice(32),
-      resources: environment.clouds.evidence,
+      resources: environment.clouds.evidence
     };
   } finally {
     view.destroy();
@@ -439,15 +468,13 @@ fn reference_span(origin:vec3f,direction:vec3f,low:f32,high:f32)->CloudOptics {
   }
 }
 
-async function verifySparseClosure(device, environment, graphics, input) {
+async function verifySparseClosure(device, environment, graphics, input, width = 512, height = 384, frameCount = 64) {
   const sparse = new CloudView(device),
     reference = new CloudView(device);
   await sparse.prepare();
   await reference.prepare();
-  const width = 512,
-    height = 384,
-    halfWidth = width / 2,
-    halfHeight = height / 2;
+  const halfWidth = Math.ceil(width / 2), halfHeight = Math.ceil(height / 2);
+  const rowBytes = Math.ceil(halfWidth * 8 / 256) * 256;
   const p = sparse.allocate(width, height, true, halfWidth * halfHeight * 512);
   reference.allocate(width, height, true, halfWidth * halfHeight * 512);
   const camera = new PerspectiveCamera({ aspect: width / height });
@@ -458,7 +485,7 @@ async function verifySparseClosure(device, environment, graphics, input) {
   const depth = device.createTexture({
     size: [width, height],
     format: "depth32float",
-    usage: GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.RENDER_ATTACHMENT,
+    usage: GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.RENDER_ATTACHMENT
   });
   const mark = await device.createComputePipelineAsync({
     layout: "auto",
@@ -468,9 +495,9 @@ async function verifySparseClosure(device, environment, graphics, input) {
         code: `
     @group(0) @binding(0) var<storage,read_write> table:array<u32>;
     @compute @workgroup_size(64) fn main(@builtin(global_invocation_id) id:vec3u) {if id.x<${halfWidth * halfHeight}u {table[id.x]=0x7f7fffffu;}}
-  `,
-      }),
-    },
+  `
+      })
+    }
   });
   const unpackHalf = (bits) => {
     const sign = bits & 32768 ? -1 : 1,
@@ -489,8 +516,13 @@ async function verifySparseClosure(device, environment, graphics, input) {
   };
   const rows = [];
   try {
-    for (let frame = 0; frame < 16; frame++) {
+    for (let frame = 0; frame < frameCount; frame++) {
       input.setTimeSeconds(0.3 + frame / 60);
+      if (frame >= 20 && frame < 44) {
+        camera.position.set((frame - 20) * 0.25, 0, 0);
+        camera.lookAt({ x: 100 + (frame - 20) * 0.5, y: 4000, z: 100 });
+        camera.update();
+      }
       if (frame >= 8 && frame < 12) {
         camera.position.set((frame - 7) * 3, 0, 0);
         camera.lookAt({ x: 100, y: 4000, z: 100 });
@@ -505,7 +537,7 @@ async function verifySparseClosure(device, environment, graphics, input) {
         command,
         snapshot,
         [camera.position.x, camera.position.y, camera.position.z],
-        false,
+        false
       ).clouds;
       gpu.update(command);
       command.gpu_encoder
@@ -515,14 +547,14 @@ async function verifySparseClosure(device, environment, graphics, input) {
             view: depth.createView(),
             depthLoadOp: "clear",
             depthStoreOp: "store",
-            depthClearValue: 0,
-          },
+            depthClearValue: 0
+          }
         })
         .end();
       const luts = [
         environment.luts.views.transmittance,
         environment.luts.views.scattering,
-        environment.luts.views.higherOrderScattering,
+        environment.luts.views.higherOrderScattering
       ];
       const forced = frame === 14;
       const demand = (table) => {
@@ -533,8 +565,8 @@ async function verifySparseClosure(device, environment, graphics, input) {
           0,
           device.createBindGroup({
             layout: mark.getBindGroupLayout(0),
-            entries: [{ binding: 0, resource: { buffer: table } }],
-          }),
+            entries: [{ binding: 0, resource: { buffer: table } }]
+          })
         );
         pass.dispatchWorkgroups(Math.ceil((halfWidth * halfHeight) / 64));
         pass.end();
@@ -549,7 +581,7 @@ async function verifySparseClosure(device, environment, graphics, input) {
         demand,
         snapshot.timeSeconds,
         String(snapshot.weather.revision),
-        frame === 0 || frame === 12,
+        frame === 0 || frame === 12
       );
       reference.encode(
         command,
@@ -561,21 +593,21 @@ async function verifySparseClosure(device, environment, graphics, input) {
         demand,
         snapshot.timeSeconds,
         String(snapshot.weather.revision),
-        true,
+        true
       );
       const images = [sparse.luminance, sparse.transmission, reference.luminance, reference.transmission];
-      const bytes = halfWidth * halfHeight * 8;
+      const bytes = rowBytes * halfHeight;
       const read = device.createBuffer({
         size: 16 + images.length * bytes,
-        usage: GPUBufferUsage.COPY_DST | GPUBufferUsage.MAP_READ,
+        usage: GPUBufferUsage.COPY_DST | GPUBufferUsage.MAP_READ
       });
       command.gpu_encoder.copyBufferToBuffer(p.queue, 0, read, 0, 16);
       images.forEach((texture, i) =>
         command.gpu_encoder.copyTextureToBuffer(
           { texture },
-          { buffer: read, offset: 16 + i * bytes, bytesPerRow: halfWidth * 8 },
-          [halfWidth, halfHeight],
-        ),
+          { buffer: read, offset: 16 + i * bytes, bytesPerRow: rowBytes },
+          [halfWidth, halfHeight]
+        )
       );
       command.finish();
       await command.gpuDone;
@@ -589,10 +621,12 @@ async function verifySparseClosure(device, environment, graphics, input) {
         maxT = 0,
         meanL = 0,
         meanT = 0;
+      const errorL = [],
+        errorT = [];
       for (let pixel = 0; pixel < halfWidth * halfHeight; pixel++)
         for (let k = 0; k < 3; k++) {
-          const index = pixel * 4 + k,
-            stride = halfWidth * halfHeight * 4;
+          const index = Math.floor(pixel / halfWidth) * (rowBytes / 2) + (pixel % halfWidth) * 4 + k,
+            stride = (rowBytes / 2) * halfHeight;
           const l = Math.abs(unpackHalf(values[index]) - unpackHalf(values[stride * 2 + index]));
           const t = Math.abs(unpackHalf(values[stride + index]) - unpackHalf(values[stride * 3 + index]));
           assert.ok(Number.isFinite(l) && Number.isFinite(t));
@@ -600,7 +634,12 @@ async function verifySparseClosure(device, environment, graphics, input) {
           maxT = Math.max(maxT, t);
           meanL += l;
           meanT += t;
+          errorL.push(l);
+          errorT.push(t);
         }
+      errorL.sort((a, b) => a - b);
+      errorT.sort((a, b) => a - b);
+      const percentile = (a, p) => a[Math.ceil(a.length * p) - 1];
       read.unmap();
       read.destroy();
       const row = {
@@ -610,9 +649,13 @@ async function verifySparseClosure(device, environment, graphics, input) {
         rays: halfWidth * halfHeight,
         maxL,
         maxT,
+        p95L: percentile(errorL, 0.95),
+        p99L: percentile(errorL, 0.99),
+        p95T: percentile(errorT, 0.95),
+        p99T: percentile(errorT, 0.99),
         meanL: meanL / (halfWidth * halfHeight * 3),
         meanT: meanT / (halfWidth * halfHeight * 3),
-        forced,
+        forced
       };
       rows.push(row);
       assert.ok(header[0] + header[1] <= halfWidth * halfHeight, "one current integration per ray");
@@ -621,13 +664,15 @@ async function verifySparseClosure(device, environment, graphics, input) {
       assert.ok(maxT < 0.03, `sparse transmission error ${JSON.stringify(row)}`);
       assert.ok(maxL < 0.01, `sparse luminance error ${JSON.stringify(row)}`);
     }
-    assert.ok(
-      rows.slice(1, 8).some((row) => row.initial + row.repair < row.rays * 0.75),
-      "stable cloud actually skips integration " + JSON.stringify(rows),
-    );
+    if (halfWidth >= 128) {
+      assert.ok(rows.slice(1, 8).some(row => row.initial + row.repair < row.rays * .75),
+        "stable cloud actually skips integration " + JSON.stringify(rows));
+    } else {
+      assert.ok(rows.every(row => row.initial === row.rays), "low resolution motion requires complete current support");
+    }
     assert.ok(
       environment.clouds.evidence.bytes < 5 * 1024 * 1024 * 10,
-      "solar pool remains bounded under repeated frames",
+      "solar pool remains bounded under repeated frames"
     );
     return rows;
   } finally {
@@ -645,14 +690,14 @@ async function verifyDensity(device, input) {
     altitude: 1000 + i * 250,
     thickness: 2500,
     density: 0.05 * (i + 1),
-    profile: [0.2, 0.3, 0.4, 0.5],
+    profile: [0.2, 0.3, 0.4, 0.5]
   }));
   const weather = { ...original, layers, coverage: 0.65 };
   const data = packCloudParameters(weather, 0, 0.001, [0, 1, 0], [1, 1, 1], [0, 0, 0]);
   const parameters = device.createBuffer({
     size: data.byteLength,
     usage: GPUBufferUsage.UNIFORM,
-    mappedAtCreation: true,
+    mappedAtCreation: true
   });
   new Float32Array(parameters.getMappedRange()).set(data);
   parameters.unmap();
@@ -661,13 +706,13 @@ async function verifyDensity(device, input) {
       size: [1, 1, 1],
       dimension,
       format: "rgba8unorm",
-      usage: GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_DST,
+      usage: GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_DST
     });
     device.queue.writeTexture(
       { texture: t },
       new Uint8Array(value),
       { bytesPerRow: 4, rowsPerImage: 1 },
-      [1, 1, 1],
+      [1, 1, 1]
     );
     return t;
   };
@@ -676,11 +721,11 @@ async function verifyDensity(device, input) {
     detail = texture("3d", [90, 0, 0, 255]);
   const output = device.createBuffer({
     size: 32 * 32,
-    usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_SRC,
+    usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_SRC
   });
   const read = device.createBuffer({
     size: output.size,
-    usage: GPUBufferUsage.COPY_DST | GPUBufferUsage.MAP_READ,
+    usage: GPUBufferUsage.COPY_DST | GPUBufferUsage.MAP_READ
   });
   try {
     const pipeline = await device.createComputePipelineAsync({
@@ -702,9 +747,9 @@ async function verifyDensity(device, input) {
     let media=cloud_media(point,0.0);var selected=vec3f(0.0);
     for(var layer=0u;layer<3u;layer++){selected[layer]=cloud_media_selected(point,0.0,layer).extinction;}
     output[id.x*2u]=vec4f(media.extinction,media.weight);output[id.x*2u+1u]=vec4f(selected,height);
-   }`,
-        }),
-      },
+   }`
+        })
+      }
     });
     const e = device.createCommandEncoder();
     const pass = e.beginComputePass();
@@ -719,9 +764,9 @@ async function verifyDensity(device, input) {
           { binding: 2, resource: shape.createView() },
           { binding: 3, resource: detail.createView() },
           { binding: 4, resource: device.createSampler({ minFilter: "linear", magFilter: "linear" }) },
-          { binding: 5, resource: { buffer: output } },
-        ],
-      }),
+          { binding: 5, resource: { buffer: output } }
+        ]
+      })
     );
     pass.dispatchWorkgroups(1);
     pass.end();
@@ -746,7 +791,7 @@ async function verifyDensity(device, input) {
         let d = remap(
           Math.pow(w, l.weatherExponent) * (1 - l.filterWidth) + l.filterWidth,
           factor,
-          factor + l.filterWidth,
+          factor + l.filterWidth
         );
         d = remap(d, (1 - 160 / 255) * l.shape, 1);
         const n = 90 / 255,
@@ -755,7 +800,7 @@ async function verifyDensity(device, input) {
         d = remap(d * 2, modifier * 0.5, 1);
         const profile = l.profile;
         return clamp(
-          d * l.density * (profile[0] * Math.exp(profile[1] * fraction) + profile[2] * fraction + profile[3]),
+          d * l.density * (profile[0] * Math.exp(profile[1] * fraction) + profile[2] * fraction + profile[3])
         );
       });
       const sigma = density.map((d) => d * (weather.scattering + weather.absorption)),
@@ -766,7 +811,7 @@ async function verifyDensity(device, input) {
     }
     assert.ok(
       error < 1e-6 && selectedError < 1e-6,
-      `independent overlapping density ${JSON.stringify({ error, selectedError })}`,
+      `independent overlapping density ${JSON.stringify({ error, selectedError })}`
     );
     return { samples: 32, error, selectedError };
   } finally {
@@ -774,6 +819,84 @@ async function verifyDensity(device, input) {
     field.destroy();
     shape.destroy();
     detail.destroy();
+    output.destroy();
+    read.destroy();
+  }
+}
+
+async function verifyVarianceClip(device) {
+  const cases = [
+    { history: [2, -0.5, 1], low: [0, 0, 0], high: [1, 1, 1] },
+    { history: [1000, 1, 0.25], low: [0.2, 0.1, 0], high: [4, 2, 0.5] },
+    { history: [0.5, 0.5, 0.5], low: [0.5, 0.5, 0.5], high: [0.5, 0.5, 0.5] },
+    { history: [0.2, 0.3, 0.4], low: [0, 0, 0], high: [1, 1, 1] }
+  ];
+  const pipeline = await device.createComputePipelineAsync({
+    layout: "auto",
+    compute: {
+      entryPoint: "main",
+      module: device.createShaderModule({
+        code: `${CLOUD_VARIANCE_CLIP_WGSL}
+@group(0) @binding(0) var<storage, read> data: array<vec4f>;
+@group(0) @binding(1) var<storage, read_write> output: array<vec4f>;
+@compute @workgroup_size(1) fn main(@builtin(global_invocation_id) id: vec3u) {
+  output[id.x] = vec4f(cloud_clip_aabb(data[id.x*3u].rgb,data[id.x*3u+1u].rgb,data[id.x*3u+2u].rgb),0.0);
+}`
+      })
+    }
+  });
+  const data = device.createBuffer({
+    size: cases.length * 48,
+    usage: GPUBufferUsage.STORAGE,
+    mappedAtCreation: true
+  });
+  new Float32Array(data.getMappedRange()).set(
+    cases.flatMap((c) => [...c.history, 0, ...c.low, 0, ...c.high, 0])
+  );
+  data.unmap();
+  const output = device.createBuffer({
+    size: cases.length * 16,
+    usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_SRC
+  });
+  const read = device.createBuffer({
+    size: output.size,
+    usage: GPUBufferUsage.MAP_READ | GPUBufferUsage.COPY_DST
+  });
+  try {
+    const e = device.createCommandEncoder(),
+      pass = e.beginComputePass();
+    pass.setPipeline(pipeline);
+    pass.setBindGroup(
+      0,
+      device.createBindGroup({
+        layout: pipeline.getBindGroupLayout(0),
+        entries: [
+          { binding: 0, resource: { buffer: data } },
+          { binding: 1, resource: { buffer: output } }
+        ]
+      })
+    );
+    pass.dispatchWorkgroups(cases.length);
+    pass.end();
+    e.copyBufferToBuffer(output, 0, read, 0, output.size);
+    device.queue.submit([e.finish()]);
+    await read.mapAsync(GPUMapMode.READ);
+    const values = [...new Float32Array(read.getMappedRange())];
+    read.unmap();
+    let maxError = 0;
+    cases.forEach((c, i) => {
+      const center = c.low.map((x, k) => (x + c.high[k]) * 0.5),
+        extent = c.low.map((x, k) => (c.high[k] - x) * 0.5 + 1e-7);
+      const delta = c.history.map((x, k) => x - center[k]),
+        scale = Math.max(1, ...delta.map((x, k) => Math.abs(x / extent[k])));
+      center.forEach((x, k) => {
+        maxError = Math.max(maxError, Math.abs(values[i * 4 + k] - (x + delta[k] / scale)));
+      });
+    });
+    assert.ok(maxError < 1e-6, `donor ray/AABB clip independent double ${maxError}`);
+    return { cases: cases.length, maxError };
+  } finally {
+    data.destroy();
     output.destroy();
     read.destroy();
   }

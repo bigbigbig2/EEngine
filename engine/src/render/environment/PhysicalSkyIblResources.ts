@@ -396,7 +396,7 @@ export class PhysicalSkyIblResources {
         entries: [
           ...resources.map((resource, binding) => ({ binding, resource })),
           ...(clouds && pipeline === this.cloudRadiancePipeline
-            ? [{ binding: 31, resource: clouds.totalTau }]
+            ? [{ binding: 31, resource: clouds.totalTau },{binding:34,resource:{buffer:clouds.fogBuffer}},{binding:35,resource:clouds.fogShadow}]
             : []),
         ],
       });
@@ -444,7 +444,7 @@ export class PhysicalSkyIblResources {
           set.source.createView({ baseMipLevel: 0, mipLevelCount: 1 }),
           ...(clouds
             ? cloudEntries(clouds, 6)
-                .filter((entry) => entry.binding !== 31)
+                .filter((entry) => entry.binding !== 31 && entry.binding !== 34 && entry.binding !== 35 && entry.binding !== 36)
                 .map((entry) => entry.resource)
             : []),
         ],

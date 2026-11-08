@@ -8,7 +8,7 @@ import {
   isSssrDebug,
   sssrDiagnosticMode,
   sssrSignalCaptureMode,
-  type SssrDebug,
+  type SssrDebug
 } from "../reflections/SssrDebug.js";
 import { addFinalPixelSolarPublication } from "../environment/FinalPixelSolarPublication.js";
 import { VSM_FILTER_NOISE_PHASES } from "../../gpu/GpuVsmFilterAbi.js";
@@ -75,7 +75,7 @@ function assertTextureProduct(
   plan: FrameProgram,
   graph: FrameGraph,
   product: FrameProduct,
-  resource: ResourceId,
+  resource: ResourceId
 ): void {
   const fact = plan.facts.find((entry) => entry.product === product);
   if (!fact) throw new Error(`Frame Program has no demand for ${product}`);
@@ -96,7 +96,7 @@ function assertTextureProduct(
 export function lowerFrameProgram(
   plan: FrameProgram,
   initial: FrameProgramBindings,
-  owners?: FrameProgramOwners,
+  owners?: FrameProgramOwners
 ): CompiledFrameGraph {
   if (plan.request.kind !== initial.kind) throw new Error("Frame Program and frame bindings disagree");
   if (initial.kind === "empty") return compileEmptyGraph(plan, initial);
@@ -111,7 +111,7 @@ function compileEmptyGraph(plan: FrameProgram, initial: EmptyFrameBindings): Com
   const swapchain = graph.import_resource(
     "swapchain",
     { kind: "imported", label: "swapchain" },
-    layout.slot("swapchain", initial, (bindings) => bindings.swapchain),
+    layout.slot("swapchain", initial, (bindings) => bindings.swapchain)
   );
   const clear = graph.withStage("clear-present", "Renderer", () =>
     graph.add("Renderer/empty present", {}, (_data, resources, context) => {
@@ -122,12 +122,12 @@ function compileEmptyGraph(plan: FrameProgram, initial: EmptyFrameBindings): Com
             view: resolveTextureView(resources.get(swapchain)),
             loadOp: "clear",
             storeOp: "store",
-            clearValue: { r: 0.025, g: 0.035, b: 0.05, a: 1 },
-          },
-        ],
+            clearValue: { r: 0.025, g: 0.035, b: 0.05, a: 1 }
+          }
+        ]
       });
       pass.end();
-    }),
+    })
   );
   clear.write(swapchain);
   return graph.compile();
@@ -136,7 +136,7 @@ function compileEmptyGraph(plan: FrameProgram, initial: EmptyFrameBindings): Com
 function compileSceneGraph(
   plan: FrameProgram,
   initial: SceneFrameBindings,
-  owners: FrameProgramOwners,
+  owners: FrameProgramOwners
 ): CompiledFrameGraph {
   if (plan.request.kind !== "scene") throw new Error("Scene graph requires a scene Frame Program");
   const request = plan.request;
@@ -151,6 +151,21 @@ function compileSceneGraph(
   graph.programKey = plan.key;
   graph.diagnosticLayoutKey = owners.diagnosticLayoutKey ?? "none";
   const { result, cameraBuffer, builtHzb } = lowerVisibility(plan, graph, bind, owners);
+  let fogResource: ResourceId | undefined = request.fog
+    ? graph.import_resource(
+        "Fog/current coefficient publication",
+        { kind: "imported" },
+        bind("fog-buffer", (b) => b.fog!.buffer)
+      )
+    : undefined;
+  if (fogResource !== undefined) {
+    const density = graph.add(
+      "Fog/media coefficients",
+      bind("fog-density", (b) => b),
+      (f, _r, c) => f.fogOwner!.encodeDensity(c.encoder as GPUCommandContext, f.fog!)
+    );
+    fogResource = density.write(fogResource);
+  }
   let cloudProducts:
     | {
         luminance: ResourceId;
@@ -160,92 +175,6 @@ function compileSceneGraph(
         parameters: ResourceId;
       }
     | undefined;
-  if (request.clouds) {
-    const owner = initial.clouds!;
-    const products = owner.allocate(
-      request.internalWidth,
-      request.internalHeight,
-      !!request.hasTransparency,
-      initial.environment!.clouds!.prefixBudgetBytes,
-    );
-    const imported = (name: string, select: (p: typeof products, owner: typeof initial.clouds) => GPUBuffer | GPUTexture): ResourceId =>
-      graph.import_resource(
-        name,
-        { kind: "imported" },
-        bind(name, (bindings) =>
-          select(
-            bindings.clouds!.allocate(
-              request.internalWidth,
-              request.internalHeight,
-              !!request.hasTransparency,
-              bindings.environment!.clouds!.prefixBudgetBytes,
-            ),
-            bindings.clouds,
-          ),
-        ),
-      );
-    cloudProducts = {
-      luminance: imported("Cloud/current L", (_p, owner) => owner!.output[0]),
-      transmission: imported("Cloud/current T", (_p, owner) => owner!.output[1]),
-      table: imported("Cloud/current ray pages", (p) => p.table),
-      prefix: imported("Cloud/current prefix", (p) => p.prefix),
-      parameters: imported("Cloud/view parameters", (p) => p.parameters),
-    };
-    const node = graph.add(
-      "Cloud/current integration and transparent prefix",
-      bind("cloud-frame", (bindings) => ({ bindings })),
-      (data, resources, context) => {
-        const f = data.bindings;
-        const command = context.encoder as GPUCommandContext;
-        const depth = resources.get(result.frame.depth) as GPUTexture & { gpu_texture?: GPUTexture };
-        const geometry = nativeWinnerGeometry(
-          f.job.assets,
-          f.job.prepared.workSet.frameVertices,
-          resources.get(result.frame.meshletWork.records) as GPUBuffer,
-          resources.get(result.frame.frameInstances) as GPUBuffer,
-          f.runtime,
-        );
-        f.clouds!.encode(
-          command,
-          f.environment!.clouds!,
-          resources.get(cameraBuffer) as GPUBuffer,
-          depth.gpu_texture ?? depth,
-          [
-            f.environment!.luts.views.transmittance,
-            f.environment!.luts.views.scattering,
-            f.environment!.luts.views.higherOrderScattering,
-          ],
-          f.environment!.luts.sampler,
-          (table) => {
-            if (request.hasTransparency)
-              f.cloudDemand!.encode(
-                command,
-                geometry,
-                f.job.prepared.workSet.meshletWorkCandidate!.capacity,
-                resources.get(cameraBuffer) as GPUBuffer,
-                table,
-                resources.get(cloudProducts!.parameters) as GPUBuffer,
-              );
-          },
-          f.environment!.clouds!.sampledTime,
-          String(f.environment!.clouds!.revision),
-          f.reflectionReset,
-        );
-      },
-    );
-    node.read(cameraBuffer);
-    node.read(result.frame.depth);
-    node.read(result.frame.meshletWork.records);
-    node.read(result.frame.frameInstances);
-    node.read(result.frame.frameGeometry);
-    node.read(cloudProducts.parameters);
-    // Consumers must read the published versions; imported writes otherwise
-    // order after old-version readers and expose stale optical products.
-    cloudProducts.luminance = node.write(cloudProducts.luminance);
-    cloudProducts.transmission = node.write(cloudProducts.transmission);
-    cloudProducts.table = node.write(cloudProducts.table);
-    cloudProducts.prefix = node.write(cloudProducts.prefix);
-  }
   if (owners.visibilityDiagnostics) {
     const counter = owners.visibilityCounter;
     if (!counter) throw new Error("Visibility diagnostic reducer owner is unavailable");
@@ -256,7 +185,7 @@ function compileSceneGraph(
         const buffer = bindings.diagnosticsCounterBuffer;
         if (!buffer) throw new Error("Visibility diagnostics buffer is not bound");
         return buffer;
-      }),
+      })
     );
     graph.withStage(
       "visibility",
@@ -265,9 +194,9 @@ function compileSceneGraph(
         counter.addToGraph(
           graph,
           { width: request.internalWidth, height: request.internalHeight },
-          { visibility: result.frame.visibilityKey, counters: visibilityCounters },
+          { visibility: result.frame.visibilityKey, counters: visibilityCounters }
         ),
-      "instrumentation",
+      "instrumentation"
     );
   }
   if (initial.runtime.nativeMaterials === null) {
@@ -277,7 +206,7 @@ function compileSceneGraph(
   const instances = graph.import_resource(
     "scene-instances",
     { kind: "imported", label: "published instance records" },
-    bind("scene-instances", (bindings) => bindings.job.scene.instances),
+    bind("scene-instances", (bindings) => bindings.job.scene.instances)
   );
   const transparentGeometryResources = request.hasTransparency
     ? [
@@ -292,14 +221,14 @@ function compileSceneGraph(
                 bindings.job.prepared.workSet.frameVertices,
                 bindings.job.prepared.workSet.meshletWorkCandidate!.queue,
                 bindings.job.prepared.workSet.frameInstances.records,
-                bindings.runtime,
+                bindings.runtime
               );
               return index === 0
                 ? (geometry.productHeap ?? geometry.arena)
                 : (geometry.productBanks?.[index - 1] ?? geometry.arena);
-            }),
-          ),
-        ),
+            })
+          )
+        )
       ]
     : [];
   const lightingFrame = initial.finalPixelLighting;
@@ -309,7 +238,7 @@ function compileSceneGraph(
       : graph.import_resource(
           "Final Pixel/lighting directory",
           { kind: "imported" },
-          bind("final-lighting-directory", (bindings) => bindings.finalPixelLighting!.buffer),
+          bind("final-lighting-directory", (bindings) => bindings.finalPixelLighting!.buffer)
         );
   const lightingRanges =
     lightingFrame === null
@@ -317,7 +246,7 @@ function compileSceneGraph(
       : graph.import_resource(
           "Final Pixel/lighting ranges",
           { kind: "imported" },
-          bind("final-lighting-ranges", (bindings) => bindings.finalPixelLighting!.ranges),
+          bind("final-lighting-ranges", (bindings) => bindings.finalPixelLighting!.ranges)
         );
   let vsmOwnerBinding: NonNullable<SceneFrameBindings["vsm"]> | null = null;
   let vsmFrameBinding: NonNullable<SceneFrameBindings["vsmFrame"]> | null = null;
@@ -348,9 +277,9 @@ function compileSceneGraph(
           resources: vsmOwner,
           state: bindings.vsmGeneration,
           frame: vsmFrame,
-          firstView: bindings.vsmFirstView,
-        })),
-      ),
+          firstView: bindings.vsmFirstView
+        }))
+      )
     );
     if (contentVersion === null) {
       throw new Error("Enabled VSM requires invalidation publication");
@@ -358,7 +287,7 @@ function compileSceneGraph(
     const activeSlots = graph.import_resource(
       "VSM/world active instance slots",
       { kind: "imported" },
-      bind("vsm-active-instance-slots", (bindings) => bindings.runtime.activeSlots),
+      bind("vsm-active-instance-slots", (bindings) => bindings.runtime.activeSlots)
     );
     const casterInvalidation = graph.withStage("vsm", "vsmDepthBounds", () =>
       owners.vsmDepthBounds.addToGraph(
@@ -370,9 +299,9 @@ function compileSceneGraph(
           instances,
           activeSlots,
           instanceCount: bindings.runtime.instanceCount,
-          contentVersion,
-        })),
-      ),
+          contentVersion
+        }))
+      )
     );
     const depthRange = casterInvalidation.depthRange;
     vsmDepthRange = depthRange;
@@ -380,6 +309,7 @@ function compileSceneGraph(
       owners.vsmReceiverDemand.addToGraph(
         graph,
         bind("vsm-receiver-job", (bindings) => ({
+          media: request.fog ? fogResource : undefined,
           transparentCapacity: request.hasTransparency
             ? bindings.job.prepared.workSet.meshletWorkCandidate!.capacity
             : undefined,
@@ -389,7 +319,7 @@ function compileSceneGraph(
                 bindings.job.prepared.workSet.frameVertices,
                 bindings.job.prepared.workSet.meshletWorkCandidate!.queue,
                 bindings.job.prepared.workSet.frameInstances.records,
-                bindings.runtime,
+                bindings.runtime
               )
             : undefined,
           transparentResources: transparentGeometryResources,
@@ -406,9 +336,9 @@ function compileSceneGraph(
           generation: bindings.vsmFrame!.generation,
           filterNoiseWordOffset: bindings.finalPixelLighting!.plan.filterNoiseOffset / 4,
           accumulate: !bindings.vsmFirstView,
-          filterPhase: temporalFilterEnabled ? bindings.frameIndex % VSM_FILTER_NOISE_PHASES : 0,
-        })),
-      ),
+          filterPhase: temporalFilterEnabled ? bindings.frameIndex % VSM_FILTER_NOISE_PHASES : 0
+        }))
+      )
     );
     vsmSamplingConstants = demand.samplingConstants;
     vsmRequested = demand.demand;
@@ -426,9 +356,9 @@ function compileSceneGraph(
             generation: bindings.vsmFrame!.generation,
             contentVersion: casterInvalidation.contentVersion,
             frameSerial: bindings.vsmGeneration.frameSerial,
-            frame: vsmFrame,
-          })),
-        ),
+            frame: vsmFrame
+          }))
+        )
       );
       vsmRequested = vsmAllocation.admitted;
     }
@@ -436,13 +366,13 @@ function compileSceneGraph(
   const materialRecords = graph.import_resource(
     "material-records",
     { kind: "imported", label: "published material records" },
-    bind("material-records", (bindings) => bindings.runtime.materialResources.materialRecords),
+    bind("material-records", (bindings) => bindings.runtime.materialResources.materialRecords)
   );
   const needsDirectLight = plan.stages.includes("local-light-work");
   const vertexPayload = graph.import_resource(
     "vertex-payload",
     { kind: "imported", label: "geometry vertex payload" },
-    bind("vertex-payload", (bindings) => bindings.job.assets.sparseShading.vertexPayloadHeap),
+    bind("vertex-payload", (bindings) => bindings.job.assets.sparseShading.vertexPayloadHeap)
   );
   const virtualMetadata = request.virtualGeometry
     ? graph.import_resource(
@@ -451,7 +381,7 @@ function compileSceneGraph(
         bind("virtual-geometry-metadata", (bindings) => {
           if (!bindings.runtime.virtualGeometry) throw new Error("Virtual geometry publication changed");
           return bindings.runtime.virtualGeometry.metadata;
-        }),
+        })
       )
     : undefined;
   const virtualBanks = request.virtualGeometry
@@ -463,35 +393,35 @@ function compileSceneGraph(
             const resource = bindings.runtime.virtualGeometry?.banks[bank];
             if (!resource) throw new Error(`Virtual geometry bank ${bank} is not resident`);
             return resource;
-          }),
-        ),
+          })
+        )
       )
     : undefined;
   if (vsmAllocation !== null && vsmOwnerBinding !== null && vsmFrameBinding !== null) {
     const geometryRecords = graph.import_resource(
       "vsm-geometry-records",
       { kind: "imported", label: "VSM geometry records" },
-      bind("vsm-geometry-records", (bindings) => bindings.job.assets.geometryRecords),
+      bind("vsm-geometry-records", (bindings) => bindings.job.assets.geometryRecords)
     );
     const meshletRecords = graph.import_resource(
       "vsm-meshlet-records",
       { kind: "imported", label: "VSM meshlet records" },
-      bind("vsm-meshlet-records", (bindings) => bindings.job.assets.meshletRecords),
+      bind("vsm-meshlet-records", (bindings) => bindings.job.assets.meshletRecords)
     );
     const meshletVertexIndices = graph.import_resource(
       "vsm-meshlet-vertex-indices",
       { kind: "imported", label: "VSM meshlet vertex indices" },
-      bind("vsm-meshlet-vertex-indices", (bindings) => bindings.job.assets.meshletVertexIndices),
+      bind("vsm-meshlet-vertex-indices", (bindings) => bindings.job.assets.meshletVertexIndices)
     );
     const meshletTriangleIndices = graph.import_resource(
       "vsm-meshlet-triangle-indices",
       { kind: "imported", label: "VSM meshlet triangle indices" },
-      bind("vsm-meshlet-triangle-indices", (bindings) => bindings.job.assets.meshletTriangleIndices),
+      bind("vsm-meshlet-triangle-indices", (bindings) => bindings.job.assets.meshletTriangleIndices)
     );
     const vertexStreamData = graph.import_resource(
       "vsm-vertex-stream-data",
       { kind: "imported", label: "VSM vertex stream data" },
-      bind("vsm-vertex-stream-data", (bindings) => bindings.job.assets.vertexStreamData),
+      bind("vsm-vertex-stream-data", (bindings) => bindings.job.assets.vertexStreamData)
     );
     const shadowWork = graph.import_resource(
       "shadow-meshlet-work",
@@ -500,7 +430,7 @@ function compileSceneGraph(
         const shadow = bindings.job.prepared.shadowGeometry;
         if (!shadow) throw new Error("VSM requires Shadow Geometry work publication");
         return shadow.work.queue;
-      }),
+      })
     );
     const shadowInstances = graph.import_resource(
       "shadow-frame-instances",
@@ -509,7 +439,7 @@ function compileSceneGraph(
         const shadow = bindings.job.prepared.shadowGeometry;
         if (!shadow) throw new Error("VSM requires Shadow Geometry instance publication");
         return shadow.instances.records;
-      }),
+      })
     );
     const shadow = graph.withStage("vsm", "visibility", () =>
       owners.visibility.addShadowToGraph(
@@ -523,7 +453,7 @@ function compileSceneGraph(
           meshletBounds: graph.import_resource(
             "shadow-meshlet-bounds",
             { kind: "imported" },
-            bind("shadow-meshlet-bounds", (bindings) => bindings.job.prepared.shadowGeometry!.bounds.records),
+            bind("shadow-meshlet-bounds", (bindings) => bindings.job.prepared.shadowGeometry!.bounds.records)
           ),
           frameInstances: shadowInstances,
           productHeap: virtualMetadata,
@@ -537,16 +467,16 @@ function compileSceneGraph(
             graph.import_resource(
               "shadow-cluster-records",
               { kind: "imported" },
-              bind("shadow-cluster-records", (bindings) => bindings.job.assets.clusterRecords),
+              bind("shadow-cluster-records", (bindings) => bindings.job.assets.clusterRecords)
             ),
             graph.import_resource(
               "shadow-cluster-children",
               { kind: "imported" },
-              bind("shadow-cluster-children", (bindings) => bindings.job.assets.clusterChildren),
-            ),
-          ],
-        },
-      ),
+              bind("shadow-cluster-children", (bindings) => bindings.job.assets.clusterChildren)
+            )
+          ]
+        }
+      )
     );
     const atlas = graph.withStage("vsm", "vsmAtlasRaster", () =>
       owners.vsmAtlasRaster.addToGraph(
@@ -559,14 +489,14 @@ function compileSceneGraph(
             runtime: bindings.runtime,
             assets: bindings.job.assets,
             vertices: bindings.job.prepared.workSet.frameVertices,
-            meshletWork: bindings.job.prepared.shadowGeometry!.work.queue,
+            meshletWork: bindings.job.prepared.shadowGeometry!.work.queue
           },
           camera: cameraBuffer,
           frameInstances: shadow.frameInstances,
           cameraPosition: [
             bindings.camera.worldMatrix[12]!,
             bindings.camera.worldMatrix[13]!,
-            bindings.camera.worldMatrix[14]!,
+            bindings.camera.worldMatrix[14]!
           ],
           viewMatrix: bindings.camera.viewMatrix,
           clipFromWorld: bindings.camera.viewProjectionMatrix,
@@ -586,7 +516,7 @@ function compileSceneGraph(
               : {
                   resource: finalLighting,
                   offset: bindings.finalPixelLighting!.plan.descriptorOffset,
-                  size: bindings.finalPixelLighting!.plan.descriptorBytes,
+                  size: bindings.finalPixelLighting!.plan.descriptorBytes
                 },
           instances,
           meshlets: meshletRecords,
@@ -596,9 +526,9 @@ function compileSceneGraph(
           geometries: geometryRecords,
           materials: materialRecords,
           productHeap: virtualMetadata,
-          productBanks: virtualBanks,
-        })),
-      ),
+          productBanks: virtualBanks
+        }))
+      )
     );
     vsmAtlasDepth = atlas.atlasDepth;
     vsmContentVersion = atlas.contentVersion;
@@ -620,7 +550,7 @@ function compileSceneGraph(
     ? graph.import_resource(
         "light-records",
         { kind: "imported", label: "scene light records" },
-        bind("light-records", (bindings) => bindings.view.environment.lights.buffer_data),
+        bind("light-records", (bindings) => bindings.view.environment.lights.buffer_data)
       )
     : undefined;
   const physicalEnvironmentSun = !request.physicalEnvironment
@@ -628,7 +558,7 @@ function compileSceneGraph(
     : graph.import_resource(
         "physical-environment-sun",
         { kind: "imported", label: "Physical Environment Sun" },
-        bind("physical-environment-sun", (bindings) => bindings.environment!.parameters),
+        bind("physical-environment-sun", (bindings) => bindings.environment!.parameters)
       );
   const atmosphereEnvironment = !request.physicalEnvironment
     ? undefined
@@ -637,36 +567,33 @@ function compileSceneGraph(
         { kind: "imported", label: "Physical Environment transmittance" },
         bind(
           "physical-environment-transmittance",
-          (bindings) => bindings.environment!.luts.views.transmittance,
-        ),
+          (bindings) => bindings.environment!.luts.views.transmittance
+        )
       );
   const opticalScattering = request.physicalEnvironment
     ? graph.import_resource(
         "environment-scattering",
         { kind: "imported" },
-        bind("environment-scattering", (bindings) => bindings.environment!.luts.views.scattering),
+        bind("environment-scattering", (bindings) => bindings.environment!.luts.views.scattering)
       )
     : undefined;
   const opticalHigher = request.physicalEnvironment
     ? graph.import_resource(
         "environment-higher-order",
         { kind: "imported" },
-        bind(
-          "environment-higher-order",
-          (bindings) => bindings.environment!.luts.views.higherOrderScattering,
-        ),
+        bind("environment-higher-order", (bindings) => bindings.environment!.luts.views.higherOrderScattering)
       )
     : undefined;
   if (finalLighting !== undefined && physicalEnvironmentSun !== undefined) {
     const solarSource = graph.import_resource(
       "Physical Sun/original transmittance",
       { kind: "imported" },
-      bind("final-solar-source", (bindings) => bindings.environment!.luts.transmittanceTexture),
+      bind("final-solar-source", (bindings) => bindings.environment!.luts.transmittanceTexture)
     );
     finalLighting = addFinalPixelSolarPublication(graph, {
       transmittance: solarSource,
       target: finalLighting,
-      plan: bind("final-lighting-plan", (bindings) => bindings.finalPixelLighting!.plan),
+      plan: bind("final-lighting-plan", (bindings) => bindings.finalPixelLighting!.plan)
     });
   }
   const localTransparentFrame = bind("transparent-local-frame", (bindings) => ({ bindings }));
@@ -680,13 +607,14 @@ function compileSceneGraph(
             {
               parameters: bind("local-light-parameters", (bindings) => bindings.localLightWork!.parameters),
               lookup: bind("local-light-lookup", (bindings) => bindings.localLightWork!.lookup),
-              data: bind("local-light-data", (bindings) => bindings.localLightWork!.data),
+              data: bind("local-light-data", (bindings) => bindings.localLightWork!.data)
             },
             {
               visibility: result.frame.visibilityKey,
               depth: result.frame.depth,
               database: lightRecords,
               lookup: finalLighting,
+              media: fogResource,
               transparent: request.hasTransparency
                 ? {
                     work: result.frame.meshletWork.records,
@@ -701,15 +629,146 @@ function compileSceneGraph(
                         frame.job.prepared.workSet.frameVertices,
                         frame.job.prepared.workSet.meshletWorkCandidate!.queue,
                         frame.job.prepared.workSet.frameInstances.records,
-                        frame.runtime,
+                        frame.runtime
                       );
                     },
-                    capacity: initial.job.prepared.workSet.meshletWorkCandidate!.capacity,
+                    capacity: initial.job.prepared.workSet.meshletWorkCandidate!.capacity
                   }
-                : undefined,
-            },
-          ),
+                : undefined
+            }
+          )
         );
+  if (clusters && finalLighting !== undefined) {
+    finalLighting = clusters.lookup;
+  }
+  if (request.clouds) {
+    const owner = initial.clouds!;
+    const products = owner.allocate(
+      request.internalWidth,
+      request.internalHeight,
+      !!request.hasTransparency,
+      initial.environment!.clouds!.prefixBudgetBytes
+    );
+    const imported = (
+      name: string,
+      select: (p: typeof products, owner: typeof initial.clouds) => GPUBuffer | GPUTexture
+    ): ResourceId =>
+      graph.import_resource(
+        name,
+        { kind: "imported" },
+        bind(name, (bindings) =>
+          select(
+            bindings.clouds!.allocate(
+              request.internalWidth,
+              request.internalHeight,
+              !!request.hasTransparency,
+              bindings.environment!.clouds!.prefixBudgetBytes
+            ),
+            bindings.clouds
+          )
+        )
+      );
+    cloudProducts = {
+      luminance: imported("Cloud/current L", (_p, owner) => owner!.output[0]),
+      transmission: imported("Cloud/current T", (_p, owner) => owner!.output[1]),
+      table: imported("Cloud/current ray pages", (p) => p.table),
+      prefix: imported("Cloud/current prefix", (p) => p.prefix),
+      parameters: imported("Cloud/view parameters", (p) => p.parameters)
+    };
+    const node = graph.add(
+      "Cloud/current integration and transparent prefix",
+      bind("cloud-frame", (bindings) => ({ bindings })),
+      (data, resources, context) => {
+        const f = data.bindings;
+        const command = context.encoder as GPUCommandContext;
+        const depth = resources.get(result.frame.depth) as GPUTexture & { gpu_texture?: GPUTexture };
+        const geometry = nativeWinnerGeometry(
+          f.job.assets,
+          f.job.prepared.workSet.frameVertices,
+          resources.get(result.frame.meshletWork.records) as GPUBuffer,
+          resources.get(result.frame.frameInstances) as GPUBuffer,
+          f.runtime
+        );
+        if (f.fog) {
+          f.fogOwner!.encode(
+            command,
+            f.fog,
+            f.environment!,
+            f.environment!.clouds!,
+            f.localLightWork,
+            vsmAtlasDepth !== null
+              ? {
+                  constants: resources.get(vsmSamplingConstants!) as GPUBuffer,
+                  descriptors: {
+                    buffer: resources.get(finalLighting!) as GPUBuffer,
+                    offset: f.finalPixelLighting!.plan.descriptorOffset,
+                    size: f.finalPixelLighting!.plan.descriptorBytes
+                  },
+                  atlas: resolveTextureView(resources.get(vsmAtlasDepth)),
+                  sampler: owners.surface.neutralLightingEntries.find((e) => e.binding === 16)!
+                    .resource as GPUSampler
+                }
+              : undefined
+          );
+        }
+        f.clouds!.encode(
+          command,
+          f.environment!.clouds!,
+          resources.get(cameraBuffer) as GPUBuffer,
+          depth.gpu_texture ?? depth,
+          [
+            f.environment!.luts.views.transmittance,
+            f.environment!.luts.views.scattering,
+            f.environment!.luts.views.higherOrderScattering
+          ],
+          f.environment!.luts.sampler,
+          (table) => {
+            if (request.hasTransparency)
+              f.cloudDemand!.encode(
+                command,
+                geometry,
+                f.job.prepared.workSet.meshletWorkCandidate!.capacity,
+                resources.get(cameraBuffer) as GPUBuffer,
+                table,
+                resources.get(cloudProducts!.parameters) as GPUBuffer
+              );
+          },
+          f.environment!.clouds!.sampledTime,
+          `${f.environment!.clouds!.revision}/fog-${f.fog?.revision ?? 0}/lights-${f.fog?.snapshot.height.localLighting ? f.localLightWork?.request.publication.revision : 0}`,
+          f.reflectionReset
+        );
+      }
+    );
+    if (clusters) {
+      node.read(clusters.data);
+      node.read(clusters.lookup);
+    }
+    if (finalLighting !== undefined) {
+      node.read(finalLighting);
+    }
+    if (vsmAtlasDepth !== null) {
+      node.read(vsmAtlasDepth);
+    }
+    if (vsmSamplingConstants !== null) {
+      node.read(vsmSamplingConstants);
+    }
+    if (fogResource !== undefined) {
+      node.read(fogResource);
+      fogResource = node.write(fogResource);
+    }
+    node.read(cameraBuffer);
+    node.read(result.frame.depth);
+    node.read(result.frame.meshletWork.records);
+    node.read(result.frame.frameInstances);
+    node.read(result.frame.frameGeometry);
+    node.read(cloudProducts.parameters);
+    // Consumers must read the published versions; imported writes otherwise
+    // order after old-version readers and expose stale optical products.
+    cloudProducts.luminance = node.write(cloudProducts.luminance);
+    cloudProducts.transmission = node.write(cloudProducts.transmission);
+    cloudProducts.table = node.write(cloudProducts.table);
+    cloudProducts.prefix = node.write(cloudProducts.prefix);
+  }
   const temporalAoConsumer =
     temporalFilterEnabled &&
     (request.debugView === undefined ||
@@ -735,16 +794,16 @@ function compileSceneGraph(
                 noiseIndex: xeGtaoNoiseIndex(
                   bindings.aoSampleIndex,
                   temporalAoConsumer,
-                  bindings.ambientOcclusion.mode,
-                ),
-              })),
-            }),
+                  bindings.ambientOcclusion.mode
+                )
+              }))
+            })
           );
           const main = graph.withStage("xe-gtao", "xeGtaoMain", () =>
             owners.xeGtaoMain.addToGraph(graph, {
               prepared,
-              mode: request.aoProfile === "off" ? "fast" : (request.aoProfile ?? "fast"),
-            }),
+              mode: request.aoProfile === "off" ? "fast" : (request.aoProfile ?? "fast")
+            })
           );
           const visibility = graph.withStage("xe-gtao", "xeGtaoFilter", () =>
             owners.xeGtaoFilter.addToGraph(graph, {
@@ -757,10 +816,10 @@ function compileSceneGraph(
                       bind(`ao-history/${name}`, (bindings) => resolve(bindings.aoTemporal)),
                     visibility: result.frame.visibilityKey,
                     instances,
-                    work: result.frame.meshletWork.records,
+                    work: result.frame.meshletWork.records
                   }
-                : undefined,
-            }),
+                : undefined
+            })
           );
           const descriptor = graph.getDescriptor(visibility.texture);
           if (
@@ -777,12 +836,12 @@ function compileSceneGraph(
   const directionalAo = aoProducts?.visibility.texture;
   const bindRadiometry = (
     name: string,
-    resolve: (runtime: import("../temporal/GpuRadiometryPass.js").GpuRadiometryPass) => GPUBuffer,
+    resolve: (runtime: import("../temporal/GpuRadiometryPass.js").GpuRadiometryPass) => GPUBuffer
   ): ResourceId =>
     graph.import_resource(
       `radiometry/${name}`,
       { kind: "imported", label: `Radiometry ${name}` },
-      bind(`radiometry/${name}`, (bindings) => resolve(bindings.radiometry)),
+      bind(`radiometry/${name}`, (bindings) => resolve(bindings.radiometry))
     );
   const gpuPreviousExposure = owners.radiometry.importPreviousExposure(graph, bindRadiometry);
   const gpuPriorExposure = owners.radiometry.importPriorExposure(graph, bindRadiometry);
@@ -795,25 +854,25 @@ function compileSceneGraph(
             { kind: "imported" },
             bind(
               "lighting-authored-diffuse",
-              (bindings) => bindings.view.environment.lights.authoredIbl.views.diffuse,
-            ),
+              (bindings) => bindings.view.environment.lights.authoredIbl.views.diffuse
+            )
           ),
           specular: graph.import_resource(
             "Lighting/authored filtered specular",
             { kind: "imported" },
             bind(
               "lighting-authored-specular",
-              (bindings) => bindings.view.environment.lights.authoredIbl.views.specular,
-            ),
+              (bindings) => bindings.view.environment.lights.authoredIbl.views.specular
+            )
           ),
           dfg: graph.import_resource(
             "Lighting/authored DFG",
             { kind: "imported" },
             bind(
               "lighting-authored-dfg",
-              (bindings) => bindings.view.environment.lights.authoredIbl.views.dfg,
-            ),
-          ),
+              (bindings) => bindings.view.environment.lights.authoredIbl.views.dfg
+            )
+          )
         }
       : request.environmentSource !== "physical"
         ? undefined
@@ -821,18 +880,18 @@ function compileSceneGraph(
             diffuse: graph.import_resource(
               "Lighting/sky diffuse irradiance",
               { kind: "imported" },
-              bind("lighting-sky-diffuse", (bindings) => bindings.environment!.ibl!.views.diffuse),
+              bind("lighting-sky-diffuse", (bindings) => bindings.environment!.ibl!.views.diffuse)
             ),
             specular: graph.import_resource(
               "Lighting/sky filtered specular",
               { kind: "imported" },
-              bind("lighting-sky-specular", (bindings) => bindings.environment!.ibl!.views.specular),
+              bind("lighting-sky-specular", (bindings) => bindings.environment!.ibl!.views.specular)
             ),
             dfg: graph.import_resource(
               "Lighting/DFG",
               { kind: "imported" },
-              bind("lighting-dfg", (bindings) => bindings.environment!.ibl!.views.dfg),
-            ),
+              bind("lighting-dfg", (bindings) => bindings.environment!.ibl!.views.dfg)
+            )
           };
   if (request.hasLit && (lightRecords === undefined || clusters === undefined)) {
     throw new Error("Native Surface requires LocalLightWork providers");
@@ -853,13 +912,13 @@ function compileSceneGraph(
     const upload = graph.withStage("surface", "VirtualTexture", () =>
       graph.add("VT/payload and atomic page publication", nativeFrame, (data, _resources, context) => {
         data.bindings.virtualTextures!.encodeUploads(context.encoder as GPUCommandContext);
-      }),
+      })
     );
     for (let index = 0; index < request.virtualTextureBanks; index++) {
       const resource = graph.import_resource(
         `VT/physical ${index}`,
         { kind: "imported" },
-        bind(`vt-physical-${index}`, (bindings) => bindings.virtualTextures!.resources[index]!),
+        bind(`vt-physical-${index}`, (bindings) => bindings.virtualTextures!.resources[index]!)
       );
       vtResources.push(upload.write(resource));
     }
@@ -867,8 +926,8 @@ function compileSceneGraph(
       graph.import_resource(
         "VT/feedback",
         { kind: "imported" },
-        bind("vt-feedback", (bindings) => bindings.virtualTextures!.frameFeedback),
-      ),
+        bind("vt-feedback", (bindings) => bindings.virtualTextures!.frameFeedback)
+      )
     );
   }
   let giField: ResourceId | undefined;
@@ -879,9 +938,9 @@ function compileSceneGraph(
         frame.surfelGi!.owner.encode(
           frame.surfelGi!,
           frame.job,
-          resolveTextureView(resources.get(result.frame.visibilityKey)),
+          resolveTextureView(resources.get(result.frame.visibilityKey))
         );
-      }),
+      })
     );
     for (const id of [
       cameraBuffer,
@@ -898,7 +957,7 @@ function compileSceneGraph(
       physicalEnvironmentSun,
       virtualMetadata,
       ...(virtualBanks ?? []),
-      ...vtResources,
+      ...vtResources
     ]) {
       if (id !== undefined) {
         gi.read(id);
@@ -910,7 +969,7 @@ function compileSceneGraph(
     const cache = graph.import_resource(
       "SurfelGI/persistent pool grid and lifecycle",
       { kind: "imported" },
-      bind("surfel-gi-cache", (bindings) => bindings.surfelGi!.state),
+      bind("surfel-gi-cache", (bindings) => bindings.surfelGi!.state)
     );
     gi.read(cache);
     gi.write(cache);
@@ -918,13 +977,13 @@ function compileSceneGraph(
       graph.import_resource(
         "SurfelGI/full-resolution indirect diffuse",
         { kind: "imported" },
-        bind("surfel-gi-diffuse", (bindings) => bindings.surfelGi!.diffuse),
-      ),
+        bind("surfel-gi-diffuse", (bindings) => bindings.surfelGi!.diffuse)
+      )
     );
   }
   const nativeLightingEntries = (
     frame: SceneFrameBindings,
-    resources: { get(id: ResourceId): unknown },
+    resources: { get(id: ResourceId): unknown }
   ): GPUBindGroupEntry[] => {
     const entries: GPUBindGroupEntry[] = [];
     if (request.kind !== "scene") {
@@ -937,8 +996,8 @@ function compileSceneGraph(
         {
           binding: 2,
           resource: {
-            buffer: resources.get(clusters!.lookup) as GPUBuffer,
-          },
+            buffer: resources.get(clusters!.lookup) as GPUBuffer
+          }
         },
         { binding: 9, resource: { buffer: resources.get(lightingRanges!) as GPUBuffer } },
         { binding: 3, resource: { buffer: resources.get(clusters!.data) as GPUBuffer } },
@@ -953,8 +1012,8 @@ function compileSceneGraph(
                 resource:
                   request.environmentSource === "authored"
                     ? frame.view.environment.lights.authoredIbl.sampler
-                    : frame.environment!.ibl!.sampler,
-              },
+                    : frame.environment!.ibl!.sampler
+              }
             ]),
         ...(directionalAo === undefined
           ? []
@@ -967,13 +1026,13 @@ function compileSceneGraph(
             return { binding: 10, resource: resolveTextureView(resources.get(vsmAtlasDepth)) };
           }
           return entry;
-        }),
+        })
       );
       if (frame.environment !== null) {
         entries.push(
           ...nativeSurfacePhysicalSunEntries({
-            parameters: frame.environment.parameters,
-          }),
+            parameters: frame.environment.parameters
+          })
         );
         if (request.clouds) entries.push(...cloudEntries(frame.environment.clouds!, 21, true));
       }
@@ -1004,7 +1063,7 @@ function compileSceneGraph(
         cameraPosition: [
           frame.camera.worldMatrix[12]!,
           frame.camera.worldMatrix[13]!,
-          frame.camera.worldMatrix[14]!,
+          frame.camera.worldMatrix[14]!
         ],
         preExposure: resources.get(gpuPreviousExposure) as GPUBuffer,
         viewMatrix: frame.camera.viewMatrix,
@@ -1016,7 +1075,7 @@ function compileSceneGraph(
             : {
                 receivers: resources.get(reflectionSurface) as GPUBuffer,
                 maxAlpha: frame.screenSpaceReflections.maxRoughness ** 2,
-                lobeCount: request.reflectionProfile === "base" ? 1 : 2,
+                lobeCount: request.reflectionProfile === "base" ? 1 : 2
               },
         visibility: texture(result.frame.visibilityKey),
         depth: frame.depth.gpu_texture,
@@ -1024,18 +1083,18 @@ function compileSceneGraph(
         temporal: {
           seed: texture(seed),
           identity: texture(identity),
-          view: frame.temporalSeed.frame.view,
+          view: frame.temporalSeed.frame.view
         },
         geometry: nativeWinnerGeometry(
           frame.job.assets,
           frame.job.prepared.workSet.frameVertices,
           resources.get(result.frame.meshletWork.records) as GPUBuffer,
           resources.get(result.frame.frameInstances) as GPUBuffer,
-          frame.runtime,
+          frame.runtime
         ),
         publication: material.publication,
         routes: material.routes,
-        lightingEntries: entries,
+        lightingEntries: entries
       });
       const command = context.encoder as GPUCommandContext;
       owners.surface.encode(command.gpu_encoder);
@@ -1043,10 +1102,10 @@ function compileSceneGraph(
         frame.temporalSeed.acceptSurfaceWrite(command, {
           seed: texture(seed),
           response: texture(reactive),
-          identity: texture(identity),
+          identity: texture(identity)
         });
       }
-    }),
+    })
   );
   for (const resource of vtResources) {
     native.read(resource);
@@ -1079,7 +1138,7 @@ function compileSceneGraph(
     physicalEnvironmentSun,
     atmosphereEnvironment,
     virtualMetadata,
-    ...(virtualBanks ?? []),
+    ...(virtualBanks ?? [])
   ]) {
     if (id !== undefined && id !== null) {
       native.read(id);
@@ -1096,7 +1155,7 @@ function compileSceneGraph(
       GPUTextureUsage.TEXTURE_BINDING |
       GPUTextureUsage.RENDER_ATTACHMENT |
       GPUTextureUsage.COPY_SRC |
-      GPUTextureUsage.COPY_DST,
+      GPUTextureUsage.COPY_DST
   });
   if (isSssrProfile(request.reflectionProfile)) {
     reflectionSurface = native.create("SSSR/Native receiver", {
@@ -1105,7 +1164,7 @@ function compileSceneGraph(
         request.internalWidth *
         request.internalHeight *
         sssrReceiverStride(request.reflectionProfile === "base" ? 1 : 2),
-      usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST | GPUBufferUsage.COPY_SRC,
+      usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST | GPUBufferUsage.COPY_SRC
     });
   }
   reactive = native.write(seedProducts.response);
@@ -1123,7 +1182,7 @@ function compileSceneGraph(
       ? graph.import_resource(
           "Temporal/previous identity",
           { kind: "imported", domain: "internal-full" },
-          bindSeed("previous-identity", (owner) => owner.frame.previousIdentity),
+          bindSeed("previous-identity", (owner) => owner.frame.previousIdentity)
         )
       : undefined;
   const temporalMask =
@@ -1133,8 +1192,8 @@ function compileSceneGraph(
             graph,
             { seed, response: reactive, identity, previousIdentity },
             bindSeed,
-            temporalPolicy === "bypass",
-          ),
+            temporalPolicy === "bypass"
+          )
         )
       : null;
   let reflectedHdr = nativeHdr;
@@ -1149,8 +1208,8 @@ function compileSceneGraph(
           ? bindings.view.environment.lights.authoredIbl.specularTexture
           : request.kind === "scene" && request.environmentSource === "physical"
             ? bindings.environment!.ibl!.specularTexture
-            : owners.surface.absentEnvironmentSpecular,
-      ),
+            : owners.surface.absentEnvironmentSpecular
+      )
     );
     // One macro owns depth, both lobe histories and shared scratch. Version its
     // actual owner together; debug must read the completed state, never infer
@@ -1158,7 +1217,7 @@ function compileSceneGraph(
     reflectionState = graph.import_resource(
       "SSSR/depth and two-lobe history",
       { kind: "imported" },
-      bind("sssr-owner-history", (bindings) => bindings.reflections!),
+      bind("sssr-owner-history", (bindings) => bindings.reflections!)
     );
     let corrected = -1;
     const reflectionPass = graph.withStage("sssr", "SSSR", () =>
@@ -1180,7 +1239,7 @@ function compileSceneGraph(
               : {
                   mode: sssrDiagnosticMode(request.debugView)!,
                   lobe: frame.reflectionDebugLobe,
-                  buffer: resources.get(reflectionDiagnostic) as GPUBuffer,
+                  buffer: resources.get(reflectionDiagnostic) as GPUBuffer
                 };
           if (
             !owner.prepare({
@@ -1205,7 +1264,7 @@ function compileSceneGraph(
                 view: frame.camera.viewMatrix,
                 inverseView: camera.view_matrix_inverse,
                 viewProjection: camera.viewProjectionMatrix,
-                inverseViewProjection: camera.view_projection_matrix_inverse,
+                inverseViewProjection: camera.view_projection_matrix_inverse
               },
               settings: frame.screenSpaceReflections,
               reset: frame.reflectionReset,
@@ -1216,8 +1275,8 @@ function compileSceneGraph(
                   : {
                       texture: texture(reflectionCapture),
                       mode: sssrSignalCaptureMode(request.debugView)!,
-                      lobe: frame.reflectionDebugLobe,
-                    },
+                      lobe: frame.reflectionDebugLobe
+                    }
             })
           ) {
             throw new Error("SSSR extent admission changed after frame preflight");
@@ -1225,8 +1284,8 @@ function compileSceneGraph(
           const command = context.encoder as GPUCommandContext;
           owner.attach(command);
           owner.encode(command.gpu_encoder);
-        },
-      ),
+        }
+      )
     );
     for (const id of [
       reflectionSurface,
@@ -1238,7 +1297,7 @@ function compileSceneGraph(
       previousIdentity!,
       gpuPreviousExposure,
       gpuPriorExposure,
-      reflectionEnvironment,
+      reflectionEnvironment
     ]) {
       reflectionPass.read(id);
     }
@@ -1246,6 +1305,9 @@ function compileSceneGraph(
       if (optical !== undefined) {
         reflectionPass.read(optical);
       }
+    }
+    if (fogResource !== undefined) {
+      reflectionPass.read(fogResource);
     }
     reflectionPass.read(reflectionState);
     reflectionState = reflectionPass.write(reflectionState);
@@ -1259,14 +1321,14 @@ function compileSceneGraph(
         GPUTextureUsage.TEXTURE_BINDING |
         GPUTextureUsage.STORAGE_BINDING |
         GPUTextureUsage.COPY_SRC |
-        GPUTextureUsage.RENDER_ATTACHMENT,
+        GPUTextureUsage.RENDER_ATTACHMENT
     });
     if (sssrDiagnosticMode(request.debugView) !== undefined) {
       if (!(request.reflectionProfile === "base" && request.reflectionDebugLobe === 1)) {
         reflectionDiagnostic = reflectionPass.create("SSSR/selected diagnostic", {
           kind: "transient_buffer",
           size: request.internalWidth * request.internalHeight * 4,
-          usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST,
+          usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST
         });
       }
     }
@@ -1280,7 +1342,7 @@ function compileSceneGraph(
         height: Math.ceil(request.internalHeight / (request.reflectionResolution === "full-rate" ? 1 : 2)),
         format: "rgba16float",
         domain: "internal-full",
-        usage: GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_DST | GPUTextureUsage.COPY_SRC,
+        usage: GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_DST | GPUTextureUsage.COPY_SRC
       });
     }
     reflectedHdr = corrected;
@@ -1302,7 +1364,7 @@ function compileSceneGraph(
             ...cloudEntries(frame.environment!.clouds!, 21),
             { binding: 28, resource: { buffer: resources.get(cloudProducts!.parameters) as GPUBuffer } },
             { binding: 29, resource: { buffer: resources.get(cloudProducts!.table) as GPUBuffer } },
-            { binding: 30, resource: { buffer: resources.get(cloudProducts!.prefix) as GPUBuffer } },
+            { binding: 30, resource: { buffer: resources.get(cloudProducts!.prefix) as GPUBuffer } }
           );
         }
         if (frame.environment) {
@@ -1311,7 +1373,7 @@ function compileSceneGraph(
             { binding: 14, resource: frame.environment.luts.views.transmittance },
             { binding: 18, resource: frame.environment.luts.views.scattering },
             { binding: 19, resource: frame.environment.luts.views.higherOrderScattering },
-            { binding: 20, resource: sampler },
+            { binding: 20, resource: sampler }
           );
           if (!request.hasLit) {
             entries.push({ binding: 12, resource: { buffer: frame.environment.parameters } });
@@ -1323,7 +1385,7 @@ function compileSceneGraph(
             frame.job.prepared.workSet.frameVertices,
             resources.get(result.frame.meshletWork.records) as GPUBuffer,
             resources.get(result.frame.frameInstances) as GPUBuffer,
-            frame.runtime,
+            frame.runtime
           ),
           capacity: frame.job.prepared.workSet.meshletWorkCandidate!.capacity,
           publication: frame.runtime.nativeMaterials!.publication,
@@ -1341,9 +1403,9 @@ function compileSceneGraph(
           nearColor: texture(oit!.nearColor),
           layers: resources.get(oit!.layers) as GPUBuffer,
           lightingEntries: entries,
-          virtualFeedback: frame.virtualTextures?.frameFeedback,
+          virtualFeedback: frame.virtualTextures?.frameFeedback
         });
-      }),
+      })
     );
     const target = (name: string, format: GPUTextureFormat): ResourceId =>
       transparent.create(name, {
@@ -1352,7 +1414,7 @@ function compileSceneGraph(
         height: request.internalHeight,
         format,
         domain: "internal-full",
-        usage: GPUTextureUsage.RENDER_ATTACHMENT | GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_SRC,
+        usage: GPUTextureUsage.RENDER_ATTACHMENT | GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_SRC
       });
     oit = {
       accumulation: target("Transparency/FP32 Accum", "rgba32float"),
@@ -1361,8 +1423,8 @@ function compileSceneGraph(
       layers: transparent.create("Transparency/nearest layers", {
         kind: "transient_buffer",
         size: request.internalWidth * request.internalHeight * 16,
-        usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_SRC,
-      }),
+        usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_SRC
+      })
     };
     for (const id of [
       cameraBuffer,
@@ -1391,6 +1453,7 @@ function compileSceneGraph(
       ...(virtualBanks ?? []),
       ...vtResources,
       ...(cloudProducts ? Object.values(cloudProducts) : []),
+      ...(fogResource === undefined ? [] : [fogResource])
     ]) {
       if (id !== undefined && id !== null) {
         transparent.read(id);
@@ -1409,7 +1472,7 @@ function compileSceneGraph(
           if (data.bindings.finalizeVirtualTexture) {
             data.bindings.virtualTextures!.finishFeedback(context.encoder as GPUCommandContext);
           }
-        }),
+        })
     );
     finish.write(vtFeedback);
     finish.make_side_effect();
@@ -1419,7 +1482,7 @@ function compileSceneGraph(
       ? {
           opaque: temporalMask,
           output: -1,
-          transparency: -1,
+          transparency: -1
         }
       : undefined;
   const finalHdr = !plan.stages.includes("environment-resolve")
@@ -1432,8 +1495,8 @@ function compileSceneGraph(
                 { kind: "imported" },
                 bind(
                   "authored-background-radiance-mips",
-                  (bindings) => bindings.view.environment.lights.authoredIbl.backgroundTexture,
-                ),
+                  (bindings) => bindings.view.environment.lights.authoredIbl.backgroundTexture
+                )
               )
             : undefined;
         return owners.environmentResolve.addToGraph(graph, {
@@ -1453,7 +1516,7 @@ function compileSceneGraph(
             ? { ...cloudProducts, selection: bind("cloud-selection", (f) => f.environment!.clouds!) }
             : undefined,
           temporal: finalTemporal,
-          settings: bind("environment-resolve-settings", (bindings) => bindings.authoredBackground!),
+          settings: bind("environment-resolve-settings", (bindings) => bindings.authoredBackground!)
         });
       });
   const aoTemporalPreview = request.debugView === RenderDebugViewValue.AmbientOcclusionTemporal;
@@ -1487,11 +1550,11 @@ function compileSceneGraph(
           temporalMask: null,
           indirectDiffuse: null,
           indirectSpecular: null,
-          linearHdr: null,
+          linearHdr: null
         },
         request.internalWidth,
-        request.internalHeight,
-      ),
+        request.internalHeight
+      )
     );
     const unit = graph.add("AO preview/unit exposure", {}, (_data, resources, context) => {
       (context.encoder as GPUCommandContext).writeBuffer(
@@ -1499,13 +1562,13 @@ function compileSceneGraph(
         0,
         new Float32Array([1]).buffer,
         0,
-        4,
+        4
       );
     });
     const unitExposure = unit.create("AO preview/unit exposure", {
       kind: "transient_buffer",
       size: 4,
-      usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST,
+      usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST
     });
     reconstructionExposure = unitExposure;
     reconstructionPriorExposure = unitExposure;
@@ -1528,10 +1591,10 @@ function compileSceneGraph(
           width: result.frame.domain.width,
           height: result.frame.domain.height,
           outputWidth: request.outputWidth,
-          outputHeight: request.outputHeight,
+          outputHeight: request.outputHeight
         },
-        (name, resolve) => bind(`fsr3/${name}`, (bindings) => resolve(bindings.fsr3)),
-      ),
+        (name, resolve) => bind(`fsr3/${name}`, (bindings) => resolve(bindings.fsr3))
+      )
     );
   }
   const radiometry = graph.withStage("radiometry", "radiometry", () =>
@@ -1542,10 +1605,10 @@ function compileSceneGraph(
         width: aoTemporalPreview ? request.internalWidth : request.outputWidth,
         height: aoTemporalPreview ? request.internalHeight : request.outputHeight,
         previousExposure: gpuPreviousExposure,
-        priorExposure: gpuPriorExposure,
+        priorExposure: gpuPriorExposure
       },
-      bindRadiometry,
-    ),
+      bindRadiometry
+    )
   );
   const bloom = graph.withStage("bloom", "bloom", () =>
     owners.bloom.addToGraph(graph, {
@@ -1553,13 +1616,13 @@ function compileSceneGraph(
       preExposure: gpuPreviousExposure,
       width: request.outputWidth,
       height: request.outputHeight,
-      enabled: request.bloomEnabled && !aoTemporalPreview,
-    }),
+      enabled: request.bloomEnabled && !aoTemporalPreview
+    })
   );
   const swapchain = graph.import_resource(
     "swapchain",
     { kind: "imported", label: "swapchain" },
-    bind("swapchain", (bindings) => bindings.swapchain),
+    bind("swapchain", (bindings) => bindings.swapchain)
   );
   let reflectionDebugColor: ResourceId | null = null;
   if (isSssrDebug(request.debugView)) {
@@ -1575,9 +1638,9 @@ function compileSceneGraph(
             request.kind === "scene" ? request.debugView! : "",
             data.bindings.reflectionDebugLobe,
             reflectionSurface < 0 ? null : data.bindings.reflections,
-            reflectionDiagnostic < 0 ? undefined : (resources.get(reflectionDiagnostic) as GPUBuffer),
-          ),
-      ),
+            reflectionDiagnostic < 0 ? undefined : (resources.get(reflectionDiagnostic) as GPUBuffer)
+          )
+      )
     );
     debug.read(reflectedHdr);
     if (reflectionSurface >= 0) debug.read(reflectionSurface);
@@ -1590,7 +1653,7 @@ function compileSceneGraph(
       width: request.outputWidth,
       height: request.outputHeight,
       format: "rgba16float",
-      usage: GPUTextureUsage.RENDER_ATTACHMENT | GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_SRC,
+      usage: GPUTextureUsage.RENDER_ATTACHMENT | GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_SRC
     });
     reflectionDebugColor = output;
   }
@@ -1623,11 +1686,11 @@ function compileSceneGraph(
               temporalMask: temporalMask,
               indirectDiffuse: null,
               indirectSpecular: null,
-              linearHdr: reconstructedRadiance,
+              linearHdr: reconstructedRadiance
             } satisfies RenderDebugViewResources,
             request.outputWidth,
-            request.outputHeight,
-          ),
+            request.outputHeight
+          )
         )
       : null);
   graph.withStage("present", "present", () =>
@@ -1640,8 +1703,8 @@ function compileSceneGraph(
       request.outputWidth,
       request.outputHeight,
       debugColor !== null,
-      initial.displayToneMapping ?? "engine",
-    ),
+      initial.displayToneMapping ?? "engine"
+    )
   );
   return graph.compile();
 }
@@ -1651,7 +1714,7 @@ function lowerVisibility(
   plan: FrameProgram,
   graph: FrameGraph,
   bind: SceneBind,
-  owners: FrameProgramOwners,
+  owners: FrameProgramOwners
 ): {
   result: PackedVisibilityOutputs;
   cameraBuffer: ResourceId;
@@ -1661,20 +1724,20 @@ function lowerVisibility(
   const depth = graph.import_resource(
     "depth",
     { kind: "imported", label: "depth32float" },
-    bind("depth", (bindings) => bindings.depth),
+    bind("depth", (bindings) => bindings.depth)
   );
   const cameraBuffer = graph.import_resource(
     "camera",
     { kind: "imported", label: "current camera" },
-    bind("camera", (bindings) => bindings.view.gpu_camera_state.buffer),
+    bind("camera", (bindings) => bindings.view.gpu_camera_state.buffer)
   );
   const counters = graph.import_resource(
     "visibility-counters",
     { kind: "imported", label: "counter sink" },
     bind(
       "counter-sink",
-      (bindings) => bindings.job.prepared.bindings?.counters ?? bindings.runtime.counterSink,
-    ),
+      (bindings) => bindings.job.prepared.bindings?.counters ?? bindings.runtime.counterSink
+    )
   );
   const work = graph.import_resource(
     "meshlet-work",
@@ -1683,25 +1746,25 @@ function lowerVisibility(
       const queue = bindings.job.prepared.workSet.meshletWorkCandidate;
       if (!queue) throw new Error("Visibility did not prepare MeshletWork");
       return queue.queue;
-    }),
+    })
   );
   const previousHzb =
     plan.request.previousHzb || plan.request.currentHzbLateRecheck
       ? graph.import_resource(
           "previous-hzb",
           { kind: "imported", label: "previous HZB" },
-          bind("previous-hzb", (bindings) => bindings.hzb.getPreviousTexture()),
+          bind("previous-hzb", (bindings) => bindings.hzb.getPreviousTexture())
         )
       : undefined;
   const frameInstances = graph.import_resource(
     "frame-instances",
     { kind: "imported", label: "GPU-selected frame instance transforms" },
-    bind("frame-instances", (bindings) => bindings.job.prepared.workSet.frameInstances.records),
+    bind("frame-instances", (bindings) => bindings.job.prepared.workSet.frameInstances.records)
   );
   const frameGeometry = graph.import_resource(
     "frame-geometry",
     { kind: "imported", label: "GPU-selected shared frame geometry" },
-    bind("frame-geometry", (bindings) => bindings.job.prepared.workSet.frameGeometry.buffer),
+    bind("frame-geometry", (bindings) => bindings.job.prepared.workSet.frameGeometry.buffer)
   );
   let result = graph.withStage("visibility", "visibility", () =>
     owners.visibility.addToGraph(
@@ -1714,15 +1777,15 @@ function lowerVisibility(
         frameInstances,
         frameGeometry,
         previousHzb,
-        depth,
-      },
-    ),
+        depth
+      }
+    )
   );
   const hzbCurrent = plan.stages.includes("hzb")
     ? graph.import_resource(
         "current-hzb",
         { kind: "imported", label: "current HZB" },
-        bind("current-hzb", (bindings) => bindings.hzb.getCurrentTexture()),
+        bind("current-hzb", (bindings) => bindings.hzb.getCurrentTexture())
       )
     : undefined;
   const hzbBuilder =
@@ -1734,8 +1797,8 @@ function lowerVisibility(
             bind("hzb-build", (bindings) => ({ hzb: bindings.hzb, depth: bindings.depth })),
             (data, _resources, context) => {
               data.hzb.build((context.encoder as GPUCommandContext).gpu_encoder, data.depth);
-            },
-          ),
+            }
+          )
         );
   hzbBuilder?.read(result.frame.depth);
   let builtHzb = hzbBuilder?.write(hzbCurrent!);
@@ -1752,17 +1815,17 @@ function lowerVisibility(
           sourceMeshletWork: result.frame.meshletWork.records,
           visibilityKey: result.frame.visibilityKey,
           depth: result.frame.depth,
-          sourceFrame: result.frame,
-        },
-      ),
+          sourceFrame: result.frame
+        }
+      )
     );
     const finalHzb = graph.withStage("hzb", "HZB", () =>
       graph.add(
         "Visibility/final HZB",
         bind("hzb-final", (bindings) => ({ hzb: bindings.hzb, depth: bindings.depth })),
         (data, _resources, context) =>
-          data.hzb.build((context.encoder as GPUCommandContext).gpu_encoder, data.depth),
-      ),
+          data.hzb.build((context.encoder as GPUCommandContext).gpu_encoder, data.depth)
+      )
     );
     finalHzb.read(result.frame.depth);
     builtHzb = finalHzb.write(builtHzb);

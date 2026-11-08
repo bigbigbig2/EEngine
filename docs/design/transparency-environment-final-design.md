@@ -24,12 +24,14 @@ verifies:
     - engine/src/gpu/GpuModelResidency.ts
     - engine/src/shaders/native_raster_partitions.ts
     - engine/src/shaders/virtual_texture.ts
+    - engine/src/shaders/fog.ts
+    - engine/src/shaders/clouds.ts
     - engine/src/shaders/atmosphere
 ---
 
 # Transparency × Physical Environment 最终推荐设计
 
-2026-11-07；性能目标修订于2026-11-08。本文是本轮联合项目的唯一目标设计，与[执行计划](../implementation/transparency-environment-execution-plan.md)配套。**M1 已按用户授权切换生产实现；其验证、失败和限制见执行计划的 M1 实施记录。M2 已实施并完成本轮画质修订；M3 已实施，具体通过范围与限制见执行记录；M4～M5 尚未实施，本设计不代表联合全效果已通过。§14固定M3性能优化目标，P1～P3现已实施，实际profile与验证边界见执行记录，覆盖前文作为初始profile的全half-grid积分、独立lighting solar和整代同步IBL更新安排。** 用户授权本轮独立修订原稿，包括其候选算法；原稿及附录供追溯，不再以其中“冻结”字样阻止本次纠正。
+2026-11-07；性能目标修订于2026-11-08。本文是本轮联合项目的唯一目标设计，与[执行计划](../implementation/transparency-environment-execution-plan.md)配套。**M1 已按用户授权切换生产实现；其验证、失败和限制见执行计划的 M1 实施记录。M2 已实施并完成本轮画质修订；M3 已实施，具体通过范围与限制见执行记录；M4已获授权实施，闭合状态与限制见执行计划；M5尚未开始，本设计不代表联合全效果已通过。§14的P1～P3现已实施；修复当前云产品接线后的诊断推翻了其中的旧瓶颈排序。后续云积分、空气和repair优化及本轮实际修订读§15；§14保留为前轮决策与实际profile记录。** 用户授权本轮独立修订原稿，包括其候选算法；原稿及附录供追溯，不再以其中“冻结”字样阻止本次纠正。
 
 ## 1. 结论、范围与证据边界
 
@@ -330,17 +332,38 @@ prefix 节点间用等效常系数 optical segment 重建，不能简单线性�
 
 **来源边界**：这是`Local integration / Original`，没有找到可直接移植的同产品donor。Takram输出终点/representative depth，不能直接回答透明任意z；Godot提供Fog列积分，但不包含GPU透明需求、cloud有效区间、完整ray页与超容量查询协议。复用它们的density/光照/积分内核，新增EEngine的demand、checkpoint和分页接线；这部分必须以独立数学、真实fragment consumer、满容量/abort/reset验证建立依据，不能借Takram项目名宣称成熟源码已覆盖。
 
-### 7.3 Fog/Local Media
+### 7.3 Fog/Local Media（2026-11-08 M4 修订）
 
-高度雾的 extinction 是现有 Atmosphere **额外**气溶胶，不能把同一基底再次计入。pure-height 模式用解析 tau、有限源项积分；多层相交先相加系数。Local media 保留现有 RGB scattering/extinction、g、volume transform/fade 的语义，禁止缩成标量白雾以节约格式。
+Fog 是现有 Atmosphere 之外的 RGB 参与介质，不能再次包含空气基底。Scene 提供高度雾、最多256个仿射盒 volume、每米 RGB scattering/extinction、各自 HG g、density 与 fade；约束 `0≤sigma_s≤sigma_t`、`abs(g)<.99`、可逆矩阵、有限参数。渲染 batch 冻结 media snapshot，add/update/remove 和直接 matrix/particle 修改都会发布新版本。
 
-复杂 Fog 使用初始 `ceil(W/8)×ceil(H/8)×64` View froxel domain，near 加密的显式深度映射、有限 max fog distance、边界和最后尾段定义清楚。local volume bounds 驱动注入，cluster light candidates 来自 §4.3 的同一 builder；每 cell 精确算各自位置/phase/VSM/BSM，不能消费 opaque 光照结果。先 coefficients，后每 column 顺序积分，复用 Godot 的解析积分内核与 stage 思路，适配 RGB sigma 和真实斜射线 ds；Godot 的 scalar extinction/alpha 与 view-Z 距离不能原样照搬。
+纯高度雾不分配3D网格：沿同一联合积分器使用指数高度密度的解析光学厚度，水平极限使用稳定展开；source 在当前段中点求积。复杂介质仍为 `ceil(W/8)×ceil(H/8)×64`、近端对数加密、以米计真实 ray distance 的 View 网格。当前采用完整当前帧 FP32 sigma/q 两个vec4，共32B/cell；精确世界盒边界、fade和多volume不同g保留。相机方向网格源项只有在域、方向、每个volume混合比例和RGBsigma匹配时可读，否则在实际位置重求；SSSR始终按自身方向重求source。网格是受光共享产品，不是截断世界查询的依据。
 
-先从volume bounds生产不依赖light lists的介质系数/activecells，作为共享receiver需求；再在light/VSM/BSM ready后求q并积分，避免“已受光Fog决定它自己的灯光需求”的图环。光学系数包含q.rgb与sigma_t.rgb，两个RGBA16F；前缀含L.rgb/T.rgb，也为两个RGBA16F。系数写/read与prefix写分开真实dependency；深度一维顺序loop可每column单invocation，XY大量并行。存储用2D-array slab或合法3D storage texture，按能力选择同一数值表示；partial-cell query对距离做指数重建，不能直接trilinear最终opacity当严格解。
+**删除独立 Fog 累计前缀。** 原计划两个RGBA16F系数+两个RGBA16F前缀共32B/cell；独立雾前缀无法在空气/云重叠时直接组合，还会成为无消费者资源。现在32B/cell用于FP32当前系数，累计L/T由现有CloudView的联合ray-prefix按真实透明需求产生，32节点、512B/page、既有预算及完整miss不变。边界/partial cell沿同一光学核完成，不三线性插值累计opacity。空气等效系数、云、Fog先相加sigma/q，再Beer解析步进；没有第二次Fog HDR后处理、额外全屏Fog颜色或嵌套Fog march。
 
-`sigma_t`、scattering/albedo与phase参数属于介质，可以跨路径复用；**q通常含视线相关phase，不能把camera-froxel q直接当任意反射方向的source**。Cloud重叠的相机march可读同方向q；SSSR反射段须在自己的位置/方向从介质、同源灯光/BSM/VSM重求phase/source。相机网格外直接查询world volumes，不能clamp网格边缘或当作无雾。需要保留多volume不同g的组合语义，不能为了通用网格把不同phase简单平均后称精确。
+```mermaid
+flowchart LR
+  S[Scene media batch snapshot] --> D[Fog current sigma / active cells]
+  D --> R[Shared LocalLightWork occupancy + VSM receiver demand]
+  R --> L[Final local-light list / VSM atlas and descriptors]
+  D --> Q[Fog current q injection]
+  L --> Q
+  B[Existing cloud BSM + atmosphere sun/sky] --> Q
+  Q --> C[Joint air + cloud + fog ray integration]
+  C --> P[Current background L/T + demanded joint depth prefix]
+  P --> T[Native transparent fragment arbitrary depth]
+  P --> E[Unified Environment Resolve]
+  L --> W[SSSR world position / direction queries]
+  S --> W
+  W --> E
+  E --> F[Existing FSR temporal response]
+```
 
-Fog effect-local history 只复用合法的 source/coefficient 信号；相机/volume motion、light change、局部 invalid、太阳/环境 source、cut/epoch/resize 均有 rejection，不能把旧累计 prefix 当新世界介质。关闭局部灯光/阴影时去掉它们的 bindings/work；pure-height 不是一套并行 renderer，是同一 optical helper 对可解析输入的 specialization。
+先生成与灯光无关的sigma，再把非零cell并入同一局部灯builder和VSM需求；灯和阴影就绪后注入q。相机注入读共享稀疏global/cluster列表，溢出沿既有完整DIRECT；反射与边界补偿使用完整admitted light记录，成本随实际query×lights增长。Point/Spot的衰减/锥角与LightDatabase相同，不增加本项目范围外的局部灯阴影。太阳用同源大气透射、cloud BSM和现有VSM point profile；天空为现有irradiance LUT的低频半球近似，不能称多次雾散射。世界查询复制当前最终VSM常量/descriptor段到View发布buffer，并读取同一个atlas，重用同一point采样内核；不使用相机方向q冒充反射source。无caster的零几何场景阴影自然中性，本地灯使用完整DIRECT列表。
+
+不增加Fog coefficient history：当前sigma/q每次完整写，既有联合光学history拥有输出时域；media/light版本变化失效，Fog相机运动强制current以避免把静态Fog和移动云的单代表深度混用。这是有意的成本/质量取舍，后续不能冒称实现Godot的完整temporal fog。无Fog时跳过incident、world density、light/shadow查询；不开weather的Fog载体跳过BSM dispatch且仅分配1×1中性太阳图。关闭Fog退休全部系数buffer；最多3个未完成角色，超容量明确拒绝，abort/retry和最后GPU fence控制复用。
+
+1080p：2,073,600cells×32B=66,355,200B=63.28125MiB/role；3角色仅系数上界189.84375MiB，另加336B头、112B/volume、64B/light、432B VSM常量+16B计数+16B/descriptor，以及已有联合prefix/history。相较初案不增加每cell常驻总量，删除独立column积分及额外coefficient history；FP32带宽仍高，不能宣称整个M4低成本。最坏成本是每cell多volume/受光注入、视线直接补偿、反射query×admitted lights、透明prefix miss及联合march。maxDistance是以当前View相机为中心的有限世界球域，域外没有该View的Fog；网格XY外、球域内依然直接查询world volumes。
+
 
 ## 8. 联合成像、SSSR 与 FSR3
 
@@ -410,7 +433,7 @@ miss 使用 cloud-aware IBL，IBL 已含 probe→天空云/空气，不再重复
 
 1080p：OIT44P=**87.01 MiB**，比原20P增加**47.46 MiB**；FinalHDR另15.82 MiB，final masks约9.89 MiB。4K OIT348.05 MiB，其中layer buffer126.56 MiB接近常见128MiB binding上限。Layers增加16P全屏clear、第一遍原子、第二遍随机层读取及Resolve16P读取；附件28B/fragment读改写为粗界，不能当实际DRAM流量。两render pass、一次clear compute，复用原partition。峰值另计frame pool、resize/in-flight/retiring，不把逻辑分配当OS实际VRAM驻留。
 
-1080p Cloud half rays=518,400；48 次有效主 density≈2488万，尚未计 sun/ground 二次取样。3×256²×48 的太阳图上界≈944万次 density。Fog 240×135×64=2,073,600 cells，coeff+prefix 约 **63.28 MiB**，每个双纹理 history role 再加31.64 MiB。初始格式不能被“低分辨率很小”掩盖。多 View、resizing、in-flight 和 retired epochs 加到同时峰值；不承诺4GB复杂全效果可运行。
+1080p Cloud half rays=518,400；48 次有效主 density≈2488万，尚未计 sun/ground 二次取样。3×256²×48 的太阳图上界≈944万次 density。Fog 240×135×64=2,073,600 cells，coeff+prefix 约 **63.28 MiB**，M4修订为当前FP32系数同为63.28MiB/role、删除独立Fog前缀及系数history，详细见§7.3。初始格式不能被“低分辨率很小”掩盖。多 View、resizing、in-flight 和 retired epochs 加到同时峰值；不承诺4GB复杂全效果可运行。
 
 优化项单独算盈亏：
 
@@ -656,3 +679,177 @@ P1～P3已实施，具体结果以[执行计划收口](../implementation/transpa
 太阳固定world light plane、各cascade texel-snapped anchor；总tau固定binding31，全部直接consumer同selection。单scope9.75MiB加368B参数；16角色总pool上界（4View准入），fence退休另依实际epoch，无每帧无限新建。IBL current太阳冻结代按4tile+diffuse/mips+GGX推进，pending不积累tick，启动最短100ms而实际完成受帧率约束；最终示例约4.14Hz，不再声称10Hz完整发布或≤100ms滞后。age>250ms同帧补完剩余stage；首代/不相容突变完整初始化；取消/离开View释放引用。
 
 最终示例播放GPU均值40.12ms、P95 41.77ms、24.86提交FPS；关闭诊断25.11。旧68.04ms窗口和本轮没有固定天气相位/热状态且更新profile不同，只作定位，非正式同质量收益资格，原生30/60均未承诺达到。后续瓶颈已转向Surface9.53、Cloud8.59及SSSR4.59/FSR4.83ms；M4不自动开始。
+
+## 15. 准确诊断后的最终优化方案：联合积分器与时域重建（2026-11-08）
+
+### 15.1 决策、源码基线与问题纠正
+
+本节基于`b6bc54c2`的生产源码和[修复后诊断报告](../performance/weather-transparency-diagnostics-2026-11-08.md)，替代§14对后续优化的判断。本节随后已获用户连续实施Q1/Q2授权；当前生产实现与集中验证见执行计划§5.2收口。以下初始参数由本节末实际profile修订覆盖；不提升跨设备/完整AAA/正式净提速资格，不进入M4。
+
+最终组合是：**密度优先的联合介质积分 + 零密度连续区间合并 + 与密度步独立的自适应空气宏区间 + 相位感知当前邻域/variance clipping + 仅针对真实失效的一轮repair**。保持现有World/View、FrameProgram、同encoder、32节点prefix、完整miss、Solar与IBL owner。无需新空气volume、全局光照cache、通用Temporal框架或第二套渲染路径。
+
+| 源码事实 | 为什么慢/为什么要改 | 裁决 |
+| --- | --- | --- |
+| `clouds.ts::cloud_advance`先`cloud_update_air`，再采`cloud_media` | 空云格也先付空气散射LUT、sun/sky开销；天空约872万air更新，而非空source约213万 | 密度先行，严格零云消光的连续格只做一段既有空气传输；不能将微小非零sigma当零 |
+| `ds=min(nominal,high-distance,air_end-distance)`；air宏区间通常200m | 名义透视步长到1000m，却被空气边界截断；边界还改变density/source采样位置与数量 | 密度采样格与空气子段独立。空气拆段复用当前格的density/source，不重新采云；独立记录两种步数 |
+| carry命中仍至少7条sampler指令/air更新 | 天空至少约6104万sampler指令调用，另含起点miss；carry消重远不够 | 非空区域沿ray共享更长、误差检查后的空气状态；保Bruneton完整RGB/高阶散射，不用单次aerial替代 |
+| `CloudView::reconstruct`因T/L邻域范围大直接repair | 越复杂的云边越贵；天空repair21.449ms，超过initial14.144ms | 高方差用于约束历史，不能单独当成重走整条光线的理由 |
+| sparse half-grid当前3×3只读本相位/强制当前像素，还要求代表深度接近 | 当前支持稀疏，不是成熟donor所用稠密low-res邻域；展示/天空各约2万无支持repair | 在实际相位采样格上收集完整邻域，区分opaque遮挡与云深度变化，不把云边当不透明深度边 |
+| 每帧位移≥1m或方向余弦≤.99999就完整当前 | 普通导航也可能失去全部四相位收益，且阈值不随距离/屏幕运动变化 | 保显式cut/不相容revision完整刷新；正常移动按重投影、端点、有效支持和年龄逐像素处理 |
+| Solar/IBL静止窗口均0；默认风动IBL仅1.636ms摊销 | 无法解释天空43.812ms，继续主攻IBL不可能大幅救帧 | 本轮不再改其质量/更新频率；共享积分器自然覆盖IBL capture，不把过滤时间一起打折 |
+
+`6104万`是源代码sampler调用模型，不是DRAM事务或硬件瓶颈结论。现有证据定位到算法工作；寄存器、纹理吞吐、ALU和外部抢占的占比仍需硬件profiler。提高球精度、prefix溢出和IBL都不是本例已证实的主要根因：meshlet约2千、prefix需求/分配为0、Resolve directCloud为0。
+
+### 15.2 成熟实现研究与选择理由
+
+本轮读取固定revision的实际shader、分支和许可，并读取Frostbite论文§5.6.3/5.9.1及Salvi的variance clipping原始说明。具体映射见[来源账本](../porting/renderer.md#cloud-optimization-20261108)。
+
+| 来源 | 实际机制与适用边界 | 本方案采用/拒绝 |
+| --- | --- | --- |
+| Takram `b012ad06d858fc035d88aacfd73f092f93c994e4`，MIT，`clouds.frag::marchClouds/getCloudsSunSkyIrradiance` | 云密度/光照、透视步长；非accurate sun/sky分支在层高端点插值；最终代表深度aerial | 继续复用现有density/sun2/ground3/phase8；借鉴平滑量分频，不直接采用全层两端辐照或代表深度aerial |
+| 同revision，`cloudsResolve.frag::temporalUpscale`、`varianceClipping.glsl` | 稠密low-res当前邻域→一二阶moment→mean±gamma·std→AABB ray clip；非当前相位使用受约束history，没有全光程repair | 拟移植具名moment/clip内核；适配四相位、RGB L/T、真实遮挡与当前prefix。不是原16帧Bayer完整移植 |
+| WickedEngine `754848e403986314cf49a038793ae9b62aebb74a`，MIT，`volumetricCloud_renderCS.hlsl::RenderClouds`与`volumetricCloud_reprojectCS.hlsl::main` | 四相位、current/history、opaque终点校验、邻域moment/clamp；也用代表深度空气，disocclusion可退cloudmap | 参考四相位数据组织和失败处理；不移植bindless/cloudmap替代当前结果、标量云T、硬距离截尾或全部宿主框架 |
+| Hillaire `UnrealEngineSkyAtmosphere` `183ead5bdacc701b3b626347a680a2f3cd3d4fbd`，MIT，`RenderSkyCommon.hlsl::sampleMediumRGB`、`RenderSkyRayMarching.hlsl::IntegrateScatteredLuminance` | 物理局部sigma/source与解析积分；另一套多散射LUT/近似和camera volume | 验证分离系数与联合Beer的组织依据；不更换现有Bruneton高阶散射成另一种模型，不复制camera volume |
+| [Frostbite 2016](https://media.contentapi.ea.com/content/dam/eacom/frostbite/files/s2016-pbs-frostbite-sky-clouds-new.pdf) §5.6.3/5.9.1；[Salvi GDC2016](https://developer.download.nvidia.com/gameworks/events/GDC2016/msalvi_temporal_supersampling.pdf) | 解析step；单深度aerial节省及近似；variance clipping的抗ghosting与细特征闪烁限制 | 论文Reference。使用已有许可内核；不把论文名称当作本地完整算法移植证明 |
+
+**不选择单一代表深度aerial**：它对独立背景云很省，但我们还要回答云前/云内/云后透明任意z、RGB空气与重叠层、SSSR真实反射段。一次后叠不能给出同一条可组合`L(z),T(z)`；按consumer各写近似会制造多套光学。保留联合系数积分的额外成本，以空区合并、低频状态复用和减少repair解决实际工作。该裁决不表示成熟实现错误，而是消费者语义不同。
+
+**不选择本轮增加3D光照/密度层级cache**：构建、更新、wind/多View、低太阳、范围外与任意反射查询的成本尚无break-even；当前已有明确可删除的重复工作。保守空区层级有潜力，但不是最终组合里的另一条候选实现。也不把Takram的非保守大跳步、低质量preset、删ground或减8阶散射作为隐藏收益。
+
+### 15.3 共享联合积分器：最终数值与调度组织
+
+仍输出未曝光Rec.709的`CloudOptics={L_RGB,T_RGB}`：
+
+`sigma = sigma_air_RGB + sigma_cloud`，`q = q_air_RGB + q_cloud_RGB`；
+
+`Tstep=exp(-sigma·ds)`，`Lstep=q·(1-Tstep)/sigma`，零sigma用连续极限；前到后组合`L+=Tprefix·Lstep`、`Tprefix*=Tstep`。
+
+#### A. 密度采样与空气拆段脱钩
+
+1. 保50m近处起点、透视增长、1000m名义上限、200km admitted边界和T全通道≤.001早停。所有真实shell交点（包括被旧interval合并隐藏的薄层/重叠层边界）、opaque终点和prefix发布深度仍是显式边界，不跨边界漏薄云。每段短于名义步长仍有样本；不能只检查合并区间中点。
+2. 每个density cell只在自己的中点按既有footprint/LOD求一次media；非零格再按现有sun2/ground3/phase8/powder求cloud source。空气macro边界穿过该格时，分段积分相同格值，不额外重采density或secondary。prefix checkpoint也只发布/积分partial cell，不能重启整个采样序列。
+3. 取消`air_end`作为density格生成条件；保其作为光学积分子段边界。因此减少的不是覆盖范围，而是旧空气边界人为增加的density/source位置。相较旧200m中点序列，云采样位置会变，属于明确`Adapted sampling profile`，必须与独立高步数reference核对薄层、银边、条带和风动。
+4. 远处density格的允许长度同时受实际层段宽度和屏幕footprint约束；不能因为1000m上限而把350m薄层丢成零样本。先按真实层边界分段，再以名义步长覆盖完整路径；需要更细以通过画质时在同一profile内调整，不能用多套生产旧/新开关。
+
+#### B. 严格零密度连续格合并
+
+先求media。只有`extinction==0`且cloud source为零，才把该格加入pending clear span；遇非零格、prefix checkpoint、终点或需要输出时，将整段用现有`cloud_air(start,end)`一次合成。sky尾部仍走`atmosphere_sky_transport`，不丢大气顶/ground分支。不得用`extinction<=1e-5`作零判断：当前source阈值与透射消光不同，微小sigma仍必须累计T。
+
+合并是在既定piecewise density采样模型下删除重复空气工作，不证明连续真实云在这些格之间一定为空；不能据此跳过后续density测试。只合并空气求值，不做未经保守证明的空间跳跃。cloud source恰为零但sigma非零仍走联合积分。既有LUT段里的clamp、Mie fade和浮点差会使多小段组合与一次长段略有不同，不能宣称逐bit等价，必须独立核对。最差零/非零交替可能不省甚至多付端点税，必须计数验证。
+
+#### C. 非空区域自适应空气macro
+
+保Bruneton端点散射、higher-order、Mie fade、RGB透射率、sun horizon与irradiance数学。将原固定200m起始macro改为**沿ray局部、无需持久纹理的误差检查macro**：
+
+* 初始最大候选1600m；按球面高度变化≤100m、shell/ground/大气边界和太阳有限盘horizon过渡进一步切分；最小100m，真实短段可更小。数值是待验证的单一生产profile起点，不是已证明画质或提速。
+* 对候选起点/中点/终点计算同源空气段，比较两半等效`RGB sigma/q`及sun/sky变化。**不能仅比较整段L/T与两半合成**：LUT端点差近似会望远镜相消，这种测试无法检出内部source变化。用两半source差×段长、光学厚度差和太阳过渡检查决定二分；端点状态留在ray局部，复用被二分的端点。
+* 初始细化准则：两半sigma/q/sun/sky相对变化超过5%就细化，接近零时使用绝对光学预算（该候选T差.002、未曝光L差.00025）避免除零。它们是细化策略参数，不是最终画质容差；100m为固定叶尺度，仍高变化则记录未收敛叶并完整积分，不能谎称局部误差已保证。若代表数值/画质不通过，在模块内统一收紧叶尺度/准则。有限1600→100m层级用有界局部状态，无WGSL递归/动态分配；真实边界可产生不足100m短段，不漏尾。
+* macro接受后使用其等效sigma/source；sun/sky按通过检查的局部状态插值，cloud source在density位置求值。跨macro分段继续同一个density cell。低太阳或强空气变化时可退到接近旧甚至更细的工作量，保画质；不承诺所有光线都获得8倍宏间距。
+* 空气端点、相函数和sun/sky求值分开计数，避免把“去掉7次中的某些读取”当作air update次数同比。被拒候选的端点与检查工作也计费。长macro增加局部状态/寄存器和分歧，必须测实际GPU，不假定ALU免费。
+
+这是现有Bruneton段数学的**Local/Adapted联合求积**，没有完全匹配任意prefix/反射消费者的现成donor。成熟代码支持解析积分与低高频分离；不能声称1600m自适应策略来自某个上游。若联合介质oracle表明该策略在强云密度变化下误差过大，收紧本策略，不用单深度后叠作为临时fallback。
+
+#### D. 所有直接消费者一次切换
+
+`CloudView`背景、32checkpoint、`cloud_to_depth`完整miss、`sssr_intersect`自身反射段、`physical_sky_ibl`capture全部生成同一新transport kernel。camera/IBL保原各自footprint；prefix/direct query保LOD0，不给任意透明深度借用模糊相机profile。近/远区采样精度有已声明差异，光学定义、单位和颜色基一致。
+
+prefix始终本帧生成；页满完整direct、不遗漏写域；早停后补写全部剩余节点。clear span在checkpoint正确flush，partial cell不得重复或漏积分。反射不读camera空气macro/history，IBL冻结本代solar/time并在各capture ray局部求空气。无额外FrameGraph产品或独立submit。
+
+### 15.4 四相位重建：消除“高变化即全光程补算”
+
+保half-grid光学输出和2×2四相位，不降全局render scale，不变成16帧更新。每个half-grid 2×2 block有一个当前phase样本；把这些样本视为**稠密逻辑sample lattice**，从相邻3×3个block读取真实phase坐标、L/T、opaque终点和代表深度。可继续用现有scratch纹理存放，直接按phase索引，避免先新增一张全half-grid空间重建图。reset/强制当前和prefix样本由status明确标记；不得读取未写scratch。
+
+1. **classify**只处理当前可知条件：全局cut/首次/resize/time reversal/不相容revision、有效投影、opaque端点、history age、真实透明需求。去掉全局1m/.99999普通移动硬门槛，按有效重投影逐像素判定；越屏/明确显露立即current。保年龄≤3次历史沿用，phase/age只提交后前进。
+2. **reproject/gather**使用上一代表深度投影，取得合法history taps；bilinear的四tap分别校验端点/标记/年龄，元数据不能盲目线性插值。云代表深度变化用于confidence和有效运动估计，不再因云前沿不同就拒掉所有云边邻居。opaque前后景是硬分离，不能跨建筑轮廓借云值。
+3. **current statistics**收集相位格的真实3×3当前样本，按真实sample位置做空间权重/opaque有效性过滤，生成当前估计及RGB L/T的一二阶moment。所有tap都是同一帧光学值；不同opaque端点不混。比较并统一`ray()`的half-cell中心与`endpoint()`的depth取样坐标语义，先修正采样合同，再评价边缘支持，不能用放宽阈值掩盖坐标不一致。
+4. **variance clipping**拟移植Takram具名moment与AABB ray clip，gamma起点1，统计box同时受当前有效min/max限制。L与T各自clip，T保[0,1]；不是把历史每通道简单夹在宽范围就永久接受。非当前相位以受约束history与当前空间估计混合，起点current权重.15，位移/confidence下降时提高current权重；不提高gamma来吞ghosting。当前phase与强制当前样本直接输出当帧积分，不引入额外时间延迟。
+5. **repair**只覆盖无合法history且当前空间支持不足、opaque端点/显露冲突无法重建、数值无效等真实缺口。**邻域range宽、history被clip、云代表深度差异本身不触发全ray repair**；有有效当前支持时输出当前空间估计或clip后的历史。cut/首次及明确真实需求仍完整current。repair仍一轮、每ray最多一次积分，不设丢工作配额，不允许待下帧再补洞。
+6. **透明/输出合同**不变：真实云交叉需求当帧强制current，prefix和背景同stream；hit/overflow均禁history，SSSR独立方向无camera history。保当前FrameProgram四个write版本、正常与零几何reconstructed角色、final temporal facts/FSR，不能回到修复前的消费顺序。
+
+**明确画质取舍**：旧方案在复杂边缘通过完整ray补算换取局部准确性；新方案更多采用当前邻域与有限历史，会使亚像素薄云/银边变软，可能增加风动残留或采样闪烁。3×3 logical lattice覆盖半率图约数个像素，比旧稀疏3×3更宽，这是实质滤波变化。不得宣称同profile无损。保4相位/年龄上限、gamma1、当前颜色反馈、遮挡硬拒绝和当前prefix，以限制风险；代表场景若出现明显拖尾/漏薄云，就在本模块修正重建和局部current判定，不永久回退为高range全ray补算。旧逐像素max-error断言保留原失败记录；空间/时域重建改profile须增加边缘/序列指标，不能只抬原阈值。
+
+无云像素的空气没有云风速度；重投影应区分实际cloud贡献与无cloud的方向/opaque端点。必要时复用现有R8 age空闲位携带cloud-hit标记（年龄仍独立解码），不把200km默认代表深度当真实云面。该元数据由真实积分写入，commit/abort与历史同生命周期；不新建全局history身份系统。
+
+### 15.5 FrameGraph、资源和生命周期
+
+```mermaid
+flowchart TD
+  W[World weather / noise / current solar snapshot / Bruneton LUT] --> K[唯一联合transport kernel]
+  D[Opaque depth + camera + current transparency demand] --> C[View classify + four-phase queue]
+  H[Committed view L/T + age/metadata + previous camera] --> C
+  C --> I[Initial integration: density cells / clear spans / adaptive air]
+  K --> I
+  I --> P[Current prefix + sparse phase samples]
+  P --> R[Phase-aware lattice gather + variance clip]
+  H --> R
+  R --> Q[Only unsupported / disoccluded repair queue]
+  Q --> J[One complete current integration + finish]
+  K --> J
+  J --> O[Current-version reconstructed L/T]
+  P --> T[Native transparent arbitrary-depth query]
+  O --> E[Unique Environment Resolve]
+  T --> E
+  E --> F[Existing FSR / Post]
+  K --> S[SSSR own reflection segment / prefix miss / frozen IBL capture]
+```
+
+不新增全屏HDR拷贝、空气体积纹理或历史回拷。复用现有current16Pc、history34Pc、queue4Pc、status8Pc、table4Pc等角色，prefix预算不扩大；新metadata优先利用age空闲位。期望新增持久全屏bytes=0；真实实现若增加资源必须先写对应cost，不以“复用owner”隐去容量。1600m候选细化状态只在ray局部；实现时限制同时存活endpoint，避免大private数组spill。
+
+World solar/IBL版本池、active/pending/retiring和冻结快照语义不动。View reset/resize/关闭/device epoch沿原owner退休；abort不发布纹理角色、phase、age、previous camera；同frame retry使用同输入，所有scratch完整覆盖。diagnostic work变体同步统计新算法，full仍原生产变体，无每步全局atomic。
+
+### 15.6 Cost Card与可核验收益
+
+用`N`表示density cells、`O`非零cells、`Z`连续零云runs、`A`接受air macro、`E`试算/细化端点、`Q`完整修补工作、`H`重建税。旧成本约`N·C_density + U·C_air7 + O·C_source + Q`；新成本约`N'·C_density + Z·C_air_segment + E·C_endpoint + A·C_light + O'·C_source + Q' + H'`。air endpoint与sun/sky拆开核算，不能再统一乘7；这些项在同shader里竞争资源，时间不是独立可加的硬件计数。
+
+| 改动 | 收益依据 | 固定税、最差情况与质量代价 |
+| --- | --- | --- |
+| 零密度合并 | 旧872万air vs213万source，存在大量非source工作；但两者差不全等于严格零sigma | 每run端点约10个既有LUT sampler调用，短交替run可能比carry单步更贵；sampler调用粗break-even为`7×被替代air更新>10×runs+边界miss税`，不是GPU时间break-even；记录严格零cells/runs才算节省 |
+| 密度/air解耦 | 旧远处nominal1000却经200截断；理想局部可少至原1/5 density位置 | 实际薄层、早停、near、宏预算、prefix限制；源项采样变化影响银边与薄云，不把1/5外推整帧 |
+| 自适应air | 平滑斜长路径候选可覆盖多个旧200m格 | 接受前中点/两半检查有税，低太阳/垂直高变化可无收益；更多局部状态、分歧、log/exp，不能承诺8倍 |
+| 相位格+variance clip | 天空T/L range原因约7.71万repair，占repair rays约70.7%；展示约2.60万，占52.7% | 分类原因是互斥首因，删除range判据后仍可能暴露其他失效；不能直接当70.7%耗时减少。更宽gather、合法history tap和moment增加采样/ALU |
+| 正常移动按像素有效性 | 不再每1m/约.256°转向强制整屏 | 大位移/显露仍全current；逐tap校验有税，不能从静止窗口推导移动收益 |
+
+**0/50/100%盈亏模型**：设本模块真正覆盖的旧工作时间为`X`、新固定/检查税`A_tax`，有效消除比例`s`，净收益为`s·X−A_tax`。0%纯亏税；50%须`A_tax<.5X`；100%理想上界`X−A_tax`。两个模块组合应使用`T_new=B+k_i·C_initial+k_r·(1-p)·C_repair+H_new`，其中`p`是旧repair工作按成本加权的消除比例，`k_i/k_r`已包含density/air/source变化。**不能把ray数、source数和air数的降幅再次相乘**，也不能把Q1的repair内核收益和Q2消掉同一repair重复扣费。
+
+天空窗口可作透明预算演示：`B=7.377ms`，`C_initial=14.144`，`C_repair=21.449`，旧其他云阶段`.844`。这是历史同窗均值，含波动；下表是代入未知量的敏感性，**不是预测或验收阈值**。
+
+| 假设 | 新command模型值 |
+| --- | ---: |
+| 不改善积分/repair，只新增.5ms税 | 44.312ms |
+| 两种积分成本均降25%，repair按工作量少25%，新增.5ms税 | 31.394ms |
+| 两种积分成本均降50%，repair按工作量少50%，新增.5ms税 | 21.155ms |
+
+实现目标是显著减少真实steps/air endpoints/repair加权工作，并把完整command改善转成证据；当前数据不能确定`k/p/A_tax`实际值。不能把“source占比低”解释为air占用全部时间，也不从6104万sampler指令直接编造毫秒。
+
+**整帧收益边界**，按修复后的合并full窗口：
+
+| 负载 | 旧command / 云八阶段 | 假设整个云阶段净降50% | 假设净降70% | 云全部免费理论剩余 |
+| --- | ---: | ---: | ---: | ---: |
+| 展示/关闭其他/静止 | 22.934 / 11.056 | 17.406 | 15.195 | 11.878 |
+| 天空/关闭其他/静止 | 43.812 / 36.436 | 25.594 | 18.307 | 7.377 |
+| 默认/静止 | 48.053 / 13.601 | 41.253 | 38.532 | 34.452 |
+| 默认/风动 | 59.725 / 15.812 | 51.819 | 48.657 | 43.913 |
+
+单位ms，除理论边界外没有实测新性能；50/70%是敏感性假设，不是宣称可达到的区间。风动IBL完成节拍、Solar/Surface缓存与热状态可能随实际FPS变化，真实改善必须重测，不能把本表当新FPS。共享积分器对IBL capture/SSSR也可能有收益，表内未预支，过滤/材质/FSR不能一起乘云系数。
+
+### 15.7 两个大模块、验证与后续预算
+
+**Q1共享联合积分器 → Q2四相位重建与repair，并在Q2完成后做联合复核**。Q1覆盖最贵的每ray成本，包括Q2无法消除的首帧/显露/透明/反射；先形成新单一transport闭包并验证，再让Q2在该内核上减少数量。两个算法可独立研究，修改同一CloudView/诊断ABI与验证输入，按此顺序实施，不并行维护两个production owner。每模块完整实现后集中数值/画质/生命周期/粗成本；中途只做必要静态与shader检查。
+
+验证必须同时保留：固定输入强制完整当前的新积分器→独立高步数联合reference（测Q1误差）；新稀疏→同新积分器完整当前序列（测Q2误差）；原生产reference输出与旧失败（识别profile质量变化）。测试reference只在验证侧，不做可切换旧生产路径。执行范围和完成条件见[执行计划§5.2](../implementation/transparency-environment-execution-plan.md#cloud-optimization-execution-20261108)。
+
+后续整体高帧率仍有真实工作：默认NativeSurface约12.09～13.50ms、FSR/seed约6.51～7.25ms、SSSR约4.75～5.41ms、风动Solar约4.13ms。**Q1/Q2完成后先按新报告决定下一独立优化模块，不自动进入M4，也不承诺本轮天气优化实现原生30/60FPS全效果。** Surface下一轮需区分VSM/云太阳/IBL/BRDF/材质，FSR区分各stage及1:1必要工作，SSSR看有效反射段，Solar看实际变化/覆盖；这些目前缺内部成本证据，不在本轮捏造具体替换算法或给出未知提速承诺。
+
+
+### 15.8 Q1/Q2实施后的实际profile修订
+
+用户随后授权一次完成Q1/Q2并查漏、集中验证。生产已切换，原profile不保留production开关。详细结果只维护执行计划§5.2收口；目标与实际差异如下：
+
+* 空气候选1600m、100m叶、100m球面高度变化约束、5%相对/绝对变化检查已实现；候选两半取同源Bruneton等效系数，接受后平均sun/sky，未实现端点辐照线性插值。被拒候选会重求部分端点，未缓存整个二分树，以保持小局部状态。检查次数/未收敛叶单独统计，不能宣称误差上界。
+* density cell与air/checkpoint子段分离；真实shell边界只在到达后更新，不每cell重复六球面求交。strict-zero连续run走既有LUT长段，微小非零sigma不省略。prefix按实际interval交集逐段积分，checkpoint不重启density序列，早停后所有节点仍写满。
+* 初版gamma1/current .15对示例密度的少量云边出现最大T约.1003的失败。原.03/.01阈值未放宽；修正为高对比降低空间均值权重、限制历史每帧clip更新幅度（未曝光L .001、T .005）。这是额外Local temporal profile adaptation，减少静止边缘软化，但可能保留有限历史残留；年龄≤3和四相位强制当前限制其持续时间，不称完整Takram temporalUpscale移植。
+* 运动高对比云边显示代表深度无法可靠解释视差，最终保留`T邻域跨度>.05 && 重投影位移>.05 half-grid pixel`的一次current repair，归因为parallax uncertainty；不是单凭range宽补算。仅真实相机位姿或真实风位移准入该repair，投影jitter不单独触发；快速风动仍可能增加工作，必须实测。单帧转向>5°视为cut，取消原1m/.256°普通移动门槛；端点/越屏/age/明确cut仍拒绝。
+* half-cell中心继续定义camera ray；opaque深度在同射线坐标重建。R8 age低2位年龄、高位cloud-hit；200km无云默认值与≤199km云代表深度区分，风只用于真实云。bilinear历史tap各自校验，prefix demand禁history。half-grid宽<128且存在风/相机运动时完整current；小网格实际支持不足，不强求四相位净收益。
+* 无新增全屏纹理/生产dispatch/空气volume；新增局部cell/air状态、候选求值、phase lattice moment/bilinear校验与work-only计数。diagnostic ABI1100B（原988B），新增112B；metric版本2说明旧range槽位，parallax另有新metric。queue/status分配前检查storage limit。
+
+以上是基于真实失败的模块内修正，没有减少云层数、散射阶数、sun/ground样本或截短200km路径。最终结果以执行记录的新鲜source身份为准，修正前快照只作调查过程，不追认为最终收益。

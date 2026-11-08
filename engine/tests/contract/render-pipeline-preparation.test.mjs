@@ -7,7 +7,7 @@ const descriptor = () => ({
   layout: { bindGroupLayouts: [] },
   vertex: { module: { code: "vertex" }, entryPoint: "main" },
   fragment: { module: { code: "fragment" }, entryPoint: "main", targets: [{ format: "r32uint" }] },
-  primitive: { cullMode: "none" },
+  primitive: { cullMode: "none" }
 });
 function fixture() {
   const jobs = [],
@@ -24,13 +24,13 @@ function fixture() {
       });
       jobs.push({ d, promise, resolve, reject });
       return promise;
-    },
+    }
   };
   const cache = new RenderPipelineCache(
     device,
     { obtainPipelineLayout: (d) => d },
     { obtain: (d) => d },
-    { onPipelineFirstUse: () => events.push("first-use"), onPipelineCreated: () => events.push("created") },
+    { onPipelineFirstUse: () => events.push("first-use"), onPipelineCreated: () => events.push("created") }
   );
   return { jobs, events, cache };
 }
@@ -54,7 +54,7 @@ test("scene preparation deduplicates structural descriptors and draw requires th
   assert.throws(
     () =>
       f.cache.requirePrepared({ ...d, depthStencil: { format: "depth32float", depthCompare: "greater" } }),
-    /completed scene preparation/,
+    /completed scene preparation/
   );
 });
 test("compiler failure is propagated, does not publish and permits an independent retry", async () => {
@@ -66,6 +66,7 @@ test("compiler failure is propagated, does not publish and permits an independen
   assert.throws(() => f.cache.requirePrepared(d), /completed scene preparation/);
   const next = f.cache.prepare(d),
     pipeline = {};
+  await new Promise((resolve) => setImmediate(resolve));
   f.jobs[1].resolve(pipeline);
   assert.equal(await next, pipeline);
   assert.equal(f.cache.requirePrepared(d), pipeline);
@@ -81,6 +82,7 @@ test("clear revokes an in-flight compile without deleting or publishing a replac
   assert.throws(() => f.cache.requirePrepared(d), /completed scene preparation/);
   assert.equal(f.cache.prepare(d), next);
   const pipeline = {};
+  await new Promise((resolve) => setImmediate(resolve));
   f.jobs[1].resolve(pipeline);
   await next;
   assert.equal(f.cache.requirePrepared(d), pipeline);

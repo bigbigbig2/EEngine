@@ -9,7 +9,7 @@ export class PreparedComputePipeline {
 
   constructor(
     private readonly device: GPUDevice,
-    private readonly descriptor: GPUComputePipelineDescriptor,
+    private readonly descriptor: GPUComputePipelineDescriptor
   ) {
     this.queue = PipelineCompilationQueue.forDevice(device);
   }
@@ -20,7 +20,10 @@ export class PreparedComputePipeline {
       return Promise.resolve();
     }
     return (this.pending ??= this.queue
-      .run(() => this.device.createComputePipelineAsync(this.descriptor))
+      .run(
+        () => this.device.createComputePipelineAsync(this.descriptor),
+        this.descriptor.label ?? this.descriptor.compute.entryPoint ?? "compute"
+      )
       .then((pipeline) => {
         this.queue.assertAlive();
         this.pipeline = pipeline;
@@ -34,7 +37,7 @@ export class PreparedComputePipeline {
     this.queue.assertAlive();
     if (!this.pipeline) {
       throw new Error(
-        `Compute pipeline requires completed owner preparation: ${this.descriptor.label ?? this.descriptor.compute.entryPoint ?? ""}`,
+        `Compute pipeline requires completed owner preparation: ${this.descriptor.label ?? this.descriptor.compute.entryPoint ?? ""}`
       );
     }
     return this.pipeline;
@@ -52,7 +55,7 @@ export class PreparedRenderPipeline {
 
   constructor(
     private readonly device: GPUDevice,
-    private readonly descriptor: GPURenderPipelineDescriptor,
+    private readonly descriptor: GPURenderPipelineDescriptor
   ) {
     this.queue = PipelineCompilationQueue.forDevice(device);
   }
@@ -63,7 +66,10 @@ export class PreparedRenderPipeline {
       return Promise.resolve();
     }
     return (this.pending ??= this.queue
-      .run(() => this.device.createRenderPipelineAsync(this.descriptor))
+      .run(
+        () => this.device.createRenderPipelineAsync(this.descriptor),
+        this.descriptor.label ?? this.descriptor.vertex.entryPoint ?? "render"
+      )
       .then((pipeline) => {
         this.queue.assertAlive();
         this.pipeline = pipeline;
@@ -77,7 +83,7 @@ export class PreparedRenderPipeline {
     this.queue.assertAlive();
     if (!this.pipeline) {
       throw new Error(
-        `Render pipeline requires completed owner preparation: ${this.descriptor.label ?? this.descriptor.vertex.entryPoint ?? ""}`,
+        `Render pipeline requires completed owner preparation: ${this.descriptor.label ?? this.descriptor.vertex.entryPoint ?? ""}`
       );
     }
     return this.pipeline;

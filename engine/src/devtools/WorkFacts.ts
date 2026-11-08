@@ -1,6 +1,8 @@
 import type { MetricDescriptor } from "./MetricCatalog.js";
 
 const FACTS = [
+  ["fog.cells","FogView","cell","Encoded complex media grid cells; simple height is zero"],
+  ["fog.bytes","FogView","byte","Encoded view media records and current coefficient/source bytes"],
   [
     "transparency.routes",
     "NativeTransparency",

@@ -254,7 +254,24 @@ fn main(@builtin(workgroup_id) group: vec3u, @builtin(num_workgroups) groups: ve
     }
 
   }
-  let environment_radiance = sample_native_environment_mip(environment, world_direction, 0u) * current_exposure[0];
+  var environment_radiance = sample_native_environment_mip(environment, world_direction, 0u) * current_exposure[0];
+  ${clouds ? `if fog_enabled() {
+    let start=(frame.inv_view*vec4f(view_origin,1.0)).xyz;
+    let origin=cloud_planet(start,cloud_parameters);
+    let maximum=fog_header().height.z*2.0;
+    var at=0.0;var optical=cloud_identity();
+    loop {
+      if at>=maximum || all(optical.transmittance<=vec3f(.001)){break;}
+      let boundary=fog_next_boundary(origin,world_direction,at,maximum);
+      let ds=min(max(.25,maximum/128.0),boundary-at);
+      if ds<=0.0 {break;}
+      let point=origin+world_direction*(at+.5*ds);
+      fog_update_incident(point,air_transmittance,air_sampler);
+      let fog=fog_world_value(point,world_direction);
+      optical=cloud_compose(optical,cloud_step(fog.sigma,fog.source,ds));at+=ds;
+    }
+    environment_radiance=optical.luminance*current_exposure[0]+optical.transmittance*environment_radiance;
+  }` : ""}
   let radiance = mix(environment_radiance, hit_radiance, confidence);
   sssr_store_ray(pixel, radiance, distance, confidence);
 }

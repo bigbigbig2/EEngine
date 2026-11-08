@@ -707,7 +707,7 @@ test("renderer geometry counter profiles are opt-in and bounded to one ABI readb
     assert.notEqual(productBytes.index, geometryBytes.index);
     assert.equal(counterByteOffset("geometryProductQueueBytes") + 4 <= 848, true);
     assert.equal(GEOMETRY_SHADOW_SAMPLE_OFFSET, 848);
-    assert.equal(GPU_DIAGNOSTIC_COUNTER_BYTE_SIZE, 988);
+    assert.equal(GPU_DIAGNOSTIC_COUNTER_BYTE_SIZE, 1100);
     for (const { id } of SHADOW_GEOMETRY_HEADER_FIELDS) {
       const descriptor = owner.runtime.catalog.metrics[owner.runtime.catalog.metricIndex(id)];
       assert.equal(descriptor.owner, "ShadowGeometryWork");

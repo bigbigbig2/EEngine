@@ -1,3 +1,4 @@
+import { fogBindingsWgsl } from "./fog.js";
 /** Adapted Takram three-geospatial b012ad06 (MIT). Original density/remap,
  * dual-HG / eight-octave scattering and local secondary integration preserved.
  * Coordinates are Y-up metres; spherical layer intersections retain curvature.
@@ -50,6 +51,7 @@ fn cloud_sphere(origin: vec3f, direction: vec3f, radius: f32) -> vec2f {
 struct CloudIntervals { ranges: array<vec2f, 6>, count: u32, length: f32 }
 fn cloud_intervals(origin: vec3f, direction: vec3f, maximum: f32, p: CloudParameters) -> CloudIntervals {
   var result: CloudIntervals;
+  if p.control.x == 0.0 { return result; }
   // Split shells by all sphere crossings, then classify the disjoint intervals.
   var endpoints: array<f32, 14>;
   endpoints[0] = 0.0; endpoints[1] = maximum;
@@ -98,6 +100,25 @@ fn cloud_path_distance(intervals: CloudIntervals, distance: f32) -> f32 {
 }
 `;
 
+export function fogAtmosphereWgsl(trans: string, sampler: string): string {
+  return `
+fn fog_sunlight(point: vec3f) -> vec3f {
+  let radius = clamp(length(point)*.001, ATMOSPHERE_BOTTOM_RADIUS, ATMOSPHERE_TOP_RADIUS);
+  let cosine = dot(normalize(point), cloud_parameters.sun_scattering.xyz);
+  let sine = ATMOSPHERE_BOTTOM_RADIUS/radius;
+  let horizon = smoothstep(-sine*.004675, sine*.004675, cosine+sqrt(max(1.0-sine*sine,0.0)));
+  return cloud_parameters.irradiance_absorption.rgb * textureSampleLevel(${trans}, ${sampler}, atmosphere_transmittance_uv(radius,cosine), 0.0).rgb *
+    horizon * vec3f(98242.786222,69954.398112,66475.012354) * ATMOSPHERE_LUMINANCE_SCALE;
+}
+fn fog_skylight(point: vec3f) -> vec3f {
+  let radius = clamp(length(point)*.001, ATMOSPHERE_BOTTOM_RADIUS, ATMOSPHERE_TOP_RADIUS);
+  let cosine = dot(normalize(point), cloud_parameters.sun_scattering.xyz);
+  let uv = vec2f(atmosphere_unit_coord(cosine*.5+.5,64.0), atmosphere_unit_coord((radius-6360.0)/60.0,16.0));
+  return textureSampleLevel(cloud_irradiance, ${sampler}, uv, 0.0).rgb * ATMOSPHERE_SKY_RADIANCE_TO_LUMINANCE * ATMOSPHERE_LUMINANCE_SCALE * .5;
+}
+`;
+}
+
 export function cloudBindingsWgsl(group: number, first: number, solarOnly = false): string {
   return /* wgsl */ `
 ${CLOUD_TYPES_WGSL}
@@ -116,7 +137,7 @@ ${
 }
 @group(${group}) @binding(31) var cloud_total_tau: texture_2d_array<f32>;
 ${CLOUD_SOLAR_WGSL}
-${solarOnly ? "" : CLOUD_DENSITY_WGSL + CLOUD_LIGHTING_WGSL}
+${solarOnly ? "" : CLOUD_DENSITY_WGSL + CLOUD_LIGHTING_WGSL + fogBindingsWgsl(group)}
 `;
 }
 
@@ -327,12 +348,60 @@ fn cloud_source(position: vec3f, phases: array<f32, 8>, media: CloudMedia, sun: 
 /** Local joint air/cloud coefficient integration. Clear spans call the existing
  * LUT exactly; cloud spans derive equivalent air coefficients before adding
  * cloud sigma/source. All results are unexposed linear Rec709. */
-export const CLOUD_TRANSPORT_WGSL = /* wgsl */ `
-fn cloud_air(start: vec3f, end: vec3f, trans: texture_2d<f32>, scattering: texture_3d<f32>,
+export const FOG_INCIDENT_WGSL = /* wgsl */ `
+var<private> fog_incident_sun: vec3f;
+var<private> fog_incident_sky: vec3f;
+fn fog_light_count()->u32{return fog_header().control.z;}
+fn fog_light_index(index:u32)->u32{return index;}
+fn fog_sunlight(point: vec3f) -> vec3f { return fog_incident_sun; }
+fn fog_skylight(point: vec3f) -> vec3f { return fog_incident_sky; }
+`;
+export const CLOUD_TRANSPORT_WGSL =
+  FOG_INCIDENT_WGSL +
+  /* wgsl */ `
+fn fog_update_incident(point: vec3f, trans: texture_2d<f32>, s: sampler) {
+  let radius = clamp(length(point)*.001, ATMOSPHERE_BOTTOM_RADIUS, ATMOSPHERE_TOP_RADIUS);
+  let cosine = dot(normalize(point), cloud_parameters.sun_scattering.xyz);
+  let sine = ATMOSPHERE_BOTTOM_RADIUS/radius;
+  fog_incident_sun = cloud_parameters.irradiance_absorption.rgb * textureSampleLevel(trans,s,atmosphere_transmittance_uv(radius,cosine),0.0).rgb *
+    smoothstep(-sine*.004675,sine*.004675,cosine+sqrt(max(1.0-sine*sine,0.0))) * vec3f(98242.786222,69954.398112,66475.012354)*ATMOSPHERE_LUMINANCE_SCALE;
+  let uv = vec2f(atmosphere_unit_coord(cosine*.5+.5,64.0),atmosphere_unit_coord((radius-6360.0)/60.0,16.0));
+  fog_incident_sky = textureSampleLevel(cloud_irradiance,s,uv,0.0).rgb*ATMOSPHERE_SKY_RADIANCE_TO_LUMINANCE*ATMOSPHERE_LUMINANCE_SCALE*.5;
+}
+
+// One joint prefix describes overlapping air/cloud/fog, never stacked fog HDR.
+fn cloud_transport_intervals(origin: vec3f, direction: vec3f, maximum: f32) -> CloudIntervals {
+  var result = cloud_intervals(origin, direction, maximum, cloud_parameters);
+  if !fog_enabled() { return result; }
+  let h = fog_header();
+  let camera = h.camera[3].xyz*h.domain.z+vec3f(0.0,6360000.0,0.0);
+  let delta = origin-camera;
+  let projection = dot(delta,direction);
+  let d = projection*projection-dot(delta,delta)+h.height.z*h.height.z;
+  if d <= 0.0 { return result; }
+  let low = clamp(-projection-sqrt(d),0.0,maximum);
+  let high = clamp(-projection+sqrt(d),0.0,maximum);
+  if high <= low { return result; }
+  // A single enclosing support avoids overflowing the six shell intervals.
+  // Empty spans inside it still use exact zero-run air transport.
+  var begin = low;
+  var end = high;
+  if result.count > 0u { begin=min(begin,result.ranges[0].x); end=max(end,result.ranges[result.count-1u].y); }
+  result.ranges[0]=vec2f(begin,end); result.count=1u; result.length=end-begin;
+  return result;
+}
+fn cloud_clear_air(start: vec3f, end: vec3f, trans: texture_2d<f32>, scattering: texture_3d<f32>,
   higher: texture_3d<f32>, s: sampler) -> CloudOptics {
   let p = cloud_parameters;
   let result = atmosphere_to_point(start * .001, end * .001, p.sun_scattering.xyz, trans, scattering, higher, s);
   return CloudOptics(max(result.inscattering, vec3f(0.0)), clamp(result.transmittance, vec3f(0.0), vec3f(1.0)));
+}
+// All fog supports enter cloud_transport_intervals. Gaps and tails therefore
+// contain only clear atmosphere; never nest a second fog march inside the joint
+// integrator (this also prevents exponential driver inlining).
+fn cloud_air(start: vec3f, end: vec3f, trans: texture_2d<f32>, scattering: texture_3d<f32>,
+  higher: texture_3d<f32>, s: sampler) -> CloudOptics {
+  return cloud_clear_air(start,end,trans,scattering,higher,s);
 }
 struct CloudRayState {
   optics: CloudOptics,
@@ -349,6 +418,14 @@ struct CloudRayState {
   air_endpoint: AtmosphereScatteringSample,
   air_transmission: vec3f,
   air_ground: bool,
+  cell_end: f32,
+  cell_boundary: f32,
+  cell_middle: f32,
+  cell_lod: f32,
+  cell_media: CloudMedia,
+  cell_source: vec3f,
+  cell_source_valid: bool,
+  cloud_hit: bool,
 }
 fn cloud_ray_state(direction: vec3f) -> CloudRayState {
   var state: CloudRayState;
@@ -413,33 +490,165 @@ fn cloud_update_air(state: ptr<function, CloudRayState>, origin: vec3f, directio
   (*state).skylight = textureSampleLevel(cloud_irradiance, s, uv, 0.0).rgb *
     ATMOSPHERE_SKY_RADIANCE_TO_LUMINANCE * ATMOSPHERE_LUMINANCE_SCALE * 6.283185307179586;
 }
-fn cloud_advance(state: ptr<function, CloudRayState>, origin: vec3f, direction: vec3f, low: f32, high: f32,
-  minimum_step: f32, footprint: f32, trans: texture_2d<f32>, scattering: texture_3d<f32>, higher: texture_3d<f32>, s: sampler) {
+// Air refinement is ray-local. Comparing half coefficients (not composed
+// endpoint L/T) detects internal variation that a telescoping LUT test misses.
+fn cloud_select_air(state: ptr<function, CloudRayState>, origin: vec3f, direction: vec3f,
+  low: f32, limit: f32, trans: texture_2d<f32>, scattering: texture_3d<f32>, higher: texture_3d<f32>, s: sampler) {
+  let radial = abs(dot(normalize(origin + direction * low), direction));
+  var width = min(1600.0, max(100.0, 100.0 / max(radial, .0625)));
+  for (var level = 0u; level < 5u; level++) {
+    let high = min(limit, low + width);
+    let middle = .5 * (low + high);
+    var first: CloudRayState;
+    first.air_valid = (*state).air_valid;
+    first.air_distance = (*state).air_distance;
+    first.air_endpoint = (*state).air_endpoint;
+    first.air_transmission = (*state).air_transmission;
+    first.air_ground = (*state).air_ground;
+    cloud_update_air(&first, origin, direction, low, middle, trans, scattering, higher, s);
+    var second: CloudRayState;
+    second.air_valid = first.air_valid;
+    second.air_distance = first.air_distance;
+    second.air_endpoint = first.air_endpoint;
+    second.air_transmission = first.air_transmission;
+    second.air_ground = first.air_ground;
+    cloud_update_air(&second, origin, direction, middle, high, trans, scattering, higher, s);
+    let length = high - low;
+    let sigma_scale = max(max(abs(first.sigma_air), abs(second.sigma_air)), vec3f(1e-12));
+    let source_scale = max(max(abs(first.air_source), abs(second.air_source)), vec3f(1e-12));
+    let sigma_error = abs(first.sigma_air - second.sigma_air);
+    let source_error = abs(first.air_source - second.air_source);
+    let sun_error = abs(first.sunlight - second.sunlight);
+    let sky_error = abs(first.skylight - second.skylight);
+    let needs_refinement = (any(sigma_error > .05 * sigma_scale) && any(sigma_error * length > vec3f(.002))) ||
+      (any(source_error > .05 * source_scale) && any(source_error * length > vec3f(.00025))) ||
+      any(sun_error > .05 * max(max(first.sunlight, second.sunlight), vec3f(1e-7))) ||
+      any(sky_error > .05 * max(max(first.skylight, second.skylight), vec3f(1e-7)));
+    // Diagnostic anchor: every attempted candidate includes both endpoints.
+    if needs_refinement && width > 100.0 && high - low > 100.0 {
+      width = max(100.0, width * .5);
+      continue;
+    }
+    let optics = cloud_compose(cloud_step(first.sigma_air, first.air_source, middle - low),
+      cloud_step(second.sigma_air, second.air_source, high - middle));
+    (*state).sigma_air = -log(max(optics.transmittance, vec3f(1e-20))) / max(length, 1e-5);
+    (*state).air_source = select(optics.luminance / max(length, 1e-5),
+      optics.luminance * (*state).sigma_air / max(1.0 - optics.transmittance, vec3f(1e-20)), (*state).sigma_air > vec3f(1e-7));
+    (*state).sunlight = .5 * (first.sunlight + second.sunlight);
+    (*state).skylight = .5 * (first.skylight + second.skylight);
+    (*state).air_end = high;
+    (*state).air_valid = second.air_valid;
+    (*state).air_distance = second.air_distance;
+    (*state).air_endpoint = second.air_endpoint;
+    (*state).air_transmission = second.air_transmission;
+    (*state).air_ground = second.air_ground;
+    // Diagnostic anchor: accepted macro; unconverged leaves remain explicit.
+    break;
+  }
+}
+// Preserve all physical shell crossings even when cloud_intervals merges
+// overlapping supports. A thin layer must receive its own density sample.
+fn cloud_next_boundary(origin: vec3f, direction: vec3f, low: f32, high: f32) -> f32 {
+  var result = high;
+  for (var layer = 0u; layer < 3u; layer++) {
+    for (var face = 0u; face < 2u; face++) {
+      let radius = 6360000.0 + select(cloud_parameters.layers[layer].x, cloud_parameters.layers[layer].y, face == 1u);
+      let hits = cloud_sphere(origin, direction, radius);
+      if hits.x > low + .01 { result = min(result, hits.x); }
+      if hits.y > low + .01 { result = min(result, hits.y); }
+    }
+  }
+  return fog_next_boundary(origin,direction,low,result);
+}
+fn cloud_advance_limit(state: ptr<function, CloudRayState>, origin: vec3f, direction: vec3f,
+  low: f32, high: f32, domain_end: f32, minimum_step: f32, footprint: f32,
+  trans: texture_2d<f32>, scattering: texture_3d<f32>, higher: texture_3d<f32>, s: sampler) {
   var distance = low;
-  // Complete interval: step size grows with distance/footprint, never discards
-  // the admitted tail. Macro boundaries keep the joint air coefficients local.
+  var clear_start = low;
+  var clear_pending = false;
   loop {
     if distance >= high || all((*state).optics.transmittance <= vec3f(.001)) { break; }
+    if distance >= (*state).cell_end {
+      var nominal = max(minimum_step, min(1000.0, 50.0 + .01 * distance));
+      if fog_enabled() {
+        let h=fog_header();
+        let camera=h.camera[3].xyz*h.domain.z+vec3f(0.0,6360000.0,0.0);
+        if length(origin+direction*distance-camera)<h.height.z {
+          nominal=min(nominal,max(.25,h.height.z/select(16.0,128.0,h.control.w>0u)));
+        }
+      }
+      if distance >= (*state).cell_boundary {
+        (*state).cell_boundary = cloud_next_boundary(origin, direction, distance, domain_end);
+      }
+      (*state).cell_end = min(distance + nominal, (*state).cell_boundary);
+      (*state).cell_middle = .5 * (distance + (*state).cell_end);
+      (*state).cell_lod = max(0.0, log2(max((*state).cell_middle * footprint / 100.0, 1.0)));
+      (*state).cell_media = cloud_media(origin + direction * (*state).cell_middle, (*state).cell_lod);
+      (*state).cloud_hit = (*state).cloud_hit || (*state).cell_media.extinction > 0.0;
+      (*state).cell_source_valid = false;
+      // Diagnostic anchor: one density cell, independent of optical splits.
+    }
+    let media = (*state).cell_media;
+    let end = min(high, (*state).cell_end);
+    let fog_point=origin+direction*(.5*(distance+end));
+    var fog=FogValue(vec3f(0.0),vec3f(0.0));
+    if fog_enabled() && any(fog_density(fog_point)>vec3f(0.0)) {
+      fog_update_incident(fog_point,trans,s);
+      fog=fog_world_value(fog_point,direction);
+    }
+    if media.extinction == 0.0 && all(fog.sigma==vec3f(0.0)) {
+      if !clear_pending { clear_start = distance; clear_pending = true; }
+      // Diagnostic anchor: strictly zero cells; never discard small nonzero tau.
+      distance = end;
+      (*state).air_end = -1.0;
+      continue;
+    }
+    if clear_pending {
+      (*state).optics = cloud_compose((*state).optics, cloud_air(origin + direction * clear_start, origin + direction * distance, trans, scattering, higher, s));
+      // Diagnostic anchor: clear run flush.
+      clear_pending = false;
+    }
     if distance >= (*state).air_end - .001 {
-      cloud_update_air(state, origin, direction, distance, min(high, distance + max(200.0, minimum_step)), trans, scattering, higher, s);
+      cloud_select_air(state, origin, direction, distance,
+        (*state).cell_boundary, trans, scattering, higher, s);
     }
-    let nominal = max(minimum_step, min(1000.0, 50.0 + .01 * distance));
-    let ds = min(min(nominal, high - distance), (*state).air_end - distance);
+    if !(*state).cell_source_valid {
+      (*state).cell_source = vec3f(0.0);
+      if media.extinction > 1e-5 {
+        (*state).cell_source = cloud_source(origin + direction * (*state).cell_middle, (*state).phases,
+          media, (*state).sunlight, (*state).skylight, (*state).cell_lod);
+        // Diagnostic anchor: one cloud source per nonempty density cell.
+      }
+      (*state).cell_source_valid = true;
+    }
+    let ds = min(end, (*state).air_end) - distance;
     if ds <= 0.0 { break; }
-    let middle = distance + .5 * ds;
-    let point = origin + direction * middle;
-    let lod = max(0.0, log2(max(middle * footprint / 100.0, 1.0)));
-    let media = cloud_media(point, lod);
-    var source = (*state).air_source;
-    if media.extinction > 1e-5 {
-      source += cloud_source(point, (*state).phases, media, (*state).sunlight, (*state).skylight, lod);
-      let weight = dot((*state).optics.transmittance, vec3f(.33333333)) * (1.0 - exp(-media.extinction * ds));
-      (*state).weighted_depth += middle * weight;
-      (*state).depth_weight += weight;
+    if fog_enabled() {
+      let h=fog_header();
+      if h.control.w==0u && h.scattering.w>0.0 && length(fog_point-(h.camera[3].xyz*h.domain.z+vec3f(0.0,6360000.0,0.0)))<h.height.z {
+        let y=(origin+direction*distance).y-6360000.0;
+        let average=fog_height_integral(y,direction.y,ds,h.height.x,h.height.y)/ds;
+        fog.sigma=h.extinction.rgb*average;
+        fog.source=h.scattering.rgb*average*fog_lighting(fog_point,direction,h.height.w);
+      }
     }
-    (*state).optics = cloud_compose((*state).optics, cloud_step((*state).sigma_air + vec3f(media.extinction), source, ds));
+    let middle = distance + .5 * ds;
+    let weight = dot((*state).optics.transmittance, vec3f(.33333333)) * (1.0 - exp(-media.extinction * ds));
+    (*state).weighted_depth += middle * weight;
+    (*state).depth_weight += weight;
+    (*state).optics = cloud_compose((*state).optics,
+      cloud_step((*state).sigma_air + vec3f(media.extinction) + fog.sigma, (*state).air_source + (*state).cell_source + fog.source, ds));
+    // Diagnostic anchor: joint optical substep.
     distance += ds;
   }
+  if clear_pending {
+    (*state).optics = cloud_compose((*state).optics, cloud_air(origin + direction * clear_start, origin + direction * distance, trans, scattering, higher, s));
+    // Diagnostic anchor: clear run flush.
+  }
+}
+fn cloud_advance(state: ptr<function, CloudRayState>, origin: vec3f, direction: vec3f, low: f32, high: f32,
+  minimum_step: f32, footprint: f32, trans: texture_2d<f32>, scattering: texture_3d<f32>, higher: texture_3d<f32>, s: sampler) {
+  cloud_advance_limit(state, origin, direction, low, high, high, minimum_step, footprint, trans, scattering, higher, s);
 }
 fn cloud_integrate_span(origin: vec3f, direction: vec3f, low: f32, high: f32, steps: u32,
   trans: texture_2d<f32>, scattering: texture_3d<f32>, higher: texture_3d<f32>, s: sampler) -> CloudOptics {
@@ -449,7 +658,7 @@ fn cloud_integrate_span(origin: vec3f, direction: vec3f, low: f32, high: f32, st
 }
 fn cloud_segment_footprint(origin: vec3f, direction: vec3f, maximum: f32, footprint: f32,
   trans: texture_2d<f32>, scattering: texture_3d<f32>, higher: texture_3d<f32>, s: sampler) -> CloudOptics {
-  let intervals = cloud_intervals(origin, direction, min(maximum, 200000.0), cloud_parameters);
+  let intervals = cloud_transport_intervals(origin, direction, min(maximum, 200000.0));
   var state = cloud_ray_state(direction);
   var last = 0.0;
   for (var i = 0u; i < intervals.count; i++) {

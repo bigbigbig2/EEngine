@@ -41,7 +41,8 @@ export {
 } from "./render/ao/AmbientOcclusionSettings.js";
 export { DEFAULT_EXPOSURE_SETTINGS } from "./render/temporal/ExposureSettings.js";
 export type { ExposureSettings, ExposureDiagnostics } from "./render/temporal/ExposureSettings.js";
-export { Scene } from "./scene/Scene.js";
+export { Scene, SceneVolumetrics } from "./scene/Scene.js";
+export type { HeightFogSettings, ParticipatingMediaVolume, ParticipatingMediaParticleSpec } from "./scene/Scene.js";
 export { PhysicalWeatherInput } from "./render/environment/PhysicalWeather.js";
 export type {
   CloudLayerInput,

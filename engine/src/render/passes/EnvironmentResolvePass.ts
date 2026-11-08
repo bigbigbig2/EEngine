@@ -376,26 +376,14 @@ export class EnvironmentResolvePass {
     return pipeline;
   }
 
-  async preparePipelines(): Promise<void> {
-    const jobs: Promise<unknown>[] = [];
-    for (const physical of [false, true]) {
-      if (physical)
-        for (const oit of [false, true])
-          for (const masks of [false, true]) {
-            jobs.push(
-              this.pipeline(true, oit, masks, true).prepare(),
-              this.pipeline(true, oit, masks, true, true).prepare(),
-            );
-          }
-      jobs.push(this.pipeline(physical, false, false).prepare());
-      if (this.device.features.has("float32-blendable")) {
-        jobs.push(
-          this.pipeline(physical, true, false).prepare(),
-          this.pipeline(physical, true, true).prepare(),
-        );
-      }
+  async preparePipelines(profile?:{physical:boolean;oit:boolean;masks:boolean;clouds:boolean;diagnostic?:boolean}):Promise<void> {
+    if(profile){
+      const {physical,oit,masks,clouds,diagnostic}=profile;
+      await this.pipeline(physical,oit,masks,clouds,false).prepare();
+      if(diagnostic&&clouds){await this.pipeline(physical,oit,masks,clouds,true).prepare();}
+      return;
     }
-    await Promise.all(jobs);
+    await Promise.all([this.pipeline(false,false,false).prepare(),this.pipeline(true,false,false).prepare()]);
   }
 
   addToGraph(

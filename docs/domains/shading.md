@@ -146,6 +146,16 @@ BLEND由`NativeTransparency`消费最终GPU MeshletWork独立route，硬件fragm
 
 ### Weather / Cloud当前生产链（2026-11-08）
 
-`Scene.physical_environment.weather`为显式输入，绝对时间只由用户推进。World `CloudResources`持Takram固定noise/field、3cascade256²分层太阳tau节点，current与10Hz IBL snapshot按相容time/anchor分别生产；太阳图与几何VSM相乘。`PhysicalSkyIblResources`一次完整捕获/卷积所有方向mip，View tick内保持自身实际capture anchor，cut/source/sun/weather变化换代，未曝光资源不串View曝光。
+`Scene.physical_environment.weather`为显式输入，绝对时间只由用户推进。World `CloudResources`持Takram固定noise/field、3cascade256²分层太阳tau节点，current太阳版本由分帧IBL capture冻结引用，不另造lighting太阳图；太阳图与几何VSM相乘。`PhysicalSkyIblResources`按4tile capture、diffuse/mips、GGX六stage完成整代后发布，100ms仅为最短启动间隔，View代内保持自身实际capture anchor，cut/source/sun/weather变化换代，未曝光资源不串View曝光。
 
 View `CloudDemand`消费最终GPU work保守bounds和最远receiver，`CloudView`发布half-grid联合air/cloud光学、opaque终点及32checkpoint完整ray页。页满走同内核完整query；hit及overflow demand区域不混旧history。`CloudTemporal`只持cloud光学，camera+wind重投影/variance clip/revision和终点拒绝，submit才切role。Native transparent按自身z消费prefix，SSSR hit沿反射线段查询，miss用cloud IBL；唯一Resolve复用opaque终点并输出FinalHDR/FSR masks。来源、误差和未完成资格见[执行记录](../implementation/transparency-environment-execution-plan.md#2026-11-08--m3-实施与集中验证)，不声称任意整屏多层miss已具备目标性能或完整donor/AAA资格。
+
+
+2026-11-08 Q1/Q2已切换：`clouds.ts`使用density cell独立于空气子段、strict-zero连续空气合并和ray-local自适应Bruneton macro；同kernel服务相机、prefix、透明miss、IBL capture与SSSR反射自身方向。`CloudView`使用phase lattice当前邻域、RGB L/T moment/clip和有界年龄；普通移动逐像素重投影，>5°单帧cut完整当前，运动高对比边界的代表深度视差不确定性保一次repair。R8 age携带cloud-hit，只有真实云历史补偿风。FrameProgram当前版本、零几何reconstructed角色、透明当前prefix和overflow完整miss保持原合同。无新增空气volume/全屏纹理或生产dispatch；结果与取舍只读[执行§5.2](../implementation/transparency-environment-execution-plan.md#cloud-optimization-execution-20261108)，不由本页提升AAA/跨设备资格。
+
+
+### Fog / Local Media 当前生产链（2026-11-08）
+
+`SceneVolumetrics`保留RGB每米介质、HG、仿射盒/fade，直接字段变化进入batch snapshot。View `FogView`按需完整生产当前sigma，再进入共享LocalLightWork/VSM receiver和受光q；复杂网格8×8×64、FP32 32B/cell，纯高度无网格。没有独立Fog prefix/history owner，现有CloudView联合air/cloud/fog积分发布background和需求深度prefix，transparent/Resolve消费同源产品；SSSR hit/miss按反射实际点/方向求Fog，几何太阳阴影复用同帧VSM point atlas/descriptor。最多3buffer角色、GPU fence退休、abort/retry，关闭Fog释放系数；GI可关闭。具体profile、来源、资源上界、失败与已通过范围见[联合设计§7.3](../design/transparency-environment-final-design.md)和[执行计划M4](../implementation/transparency-environment-execution-plan.md)，不由本页提升AAA/性能资格。
+
+GPU pipeline编译统一经现有device串行queue，Cloud诊断仅按实际profile准备，Resolve准备实际组合；冷编译可观测但不属于GPU frame毫秒。Windows GPU测试使用`tools/run-gpu-oracle.ps1`限制测试进程CPU，正式GPU性能仍按固定条件评估。

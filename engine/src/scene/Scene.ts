@@ -964,14 +964,93 @@ export interface ParticipatingMediaVolume {
   density: number;
 }
 
-export class SceneVolumetrics {
-  volumes: ParticipatingMediaVolume[] = [];
-  version = 0;
+export interface HeightFogSettings {
+  enabled: boolean;
+  /** RGB coefficients per metre at baseHeight. */
+  scattering: readonly [number, number, number];
+  extinction: readonly [number, number, number];
+  baseHeight: number;
+  heightFalloff: number;
+  g: number;
+  maxDistance: number;
+  solarLighting: boolean;
+  localLighting: boolean;
+  shadows: boolean;
+}
 
-  add(volume: ParticipatingMediaVolume): void {
-    this.volumes.push(volume);
-    this.version++;
+/** CPU inputs only. Mutators validate before publication; snapshot() also
+ * observes direct edits to legacy volume fields, including matrix contents. */
+export class SceneVolumetrics {
+  private readonly values: ParticipatingMediaVolume[] = [];
+  private revision = 0;
+  private signature = "";
+  private heightValue: Readonly<HeightFogSettings> = Object.freeze({
+    enabled: false, scattering: [0.00015, 0.00015, 0.00015] as const,
+    extinction: [0.0002, 0.0002, 0.0002] as const, baseHeight: 0,
+    heightFalloff: .001, g: .2, maxDistance: 10000,
+    solarLighting: true, localLighting: false, shadows: false,
+  });
+  get volumes(): readonly ParticipatingMediaVolume[] { return this.values; }
+  get version(): number { this.snapshot(); return this.revision; }
+  get enabled(): boolean { return this.heightValue.enabled || this.values.length > 0; }
+  get heightFog(): Readonly<HeightFogSettings> { return this.heightValue; }
+  configureHeight(input: Partial<HeightFogSettings>): void {
+    const next = {...this.heightValue, ...input};
+    validateMediaCoefficients(next.scattering, next.extinction, next.g);
+    if (![next.baseHeight, next.heightFalloff, next.maxDistance].every(Number.isFinite) ||
+        next.heightFalloff < 0 || next.maxDistance <= 0 || next.maxDistance > 200000 ||
+        [next.enabled,next.solarLighting,next.localLighting,next.shadows].some(v=>typeof v !== "boolean")) {
+      throw new RangeError("Invalid height fog profile");
+    }
+    this.heightValue = Object.freeze({...next, scattering: Object.freeze([...next.scattering]) as typeof next.scattering,
+      extinction: Object.freeze([...next.extinction]) as typeof next.extinction});
+    this.revision++;
   }
+  add(volume: ParticipatingMediaVolume): void {
+    validateMediaVolume(volume);
+    if (this.values.includes(volume)) { return; }
+    if (this.values.length >= 256) { throw new RangeError("Local media exceeds 256 admitted volumes"); }
+    this.values.push(volume); this.revision++;
+  }
+  remove(volume: ParticipatingMediaVolume): boolean {
+    const removed = arrayRemoveFirst(this.values, volume);
+    if (removed) { this.revision++; }
+    return removed;
+  }
+  update(volume: ParticipatingMediaVolume, update: Partial<ParticipatingMediaVolume>): void {
+    if (!this.values.includes(volume)) { throw new Error("Media volume is not registered"); }
+    validateMediaVolume({...volume,...update}); Object.assign(volume, update); this.revision++;
+  }
+  snapshot(): Readonly<{ revision: number; height: Readonly<HeightFogSettings>; volumes: readonly ParticipatingMediaVolume[] }> {
+    const volumes = this.values.map(v=>{
+      validateMediaVolume(v);
+      return Object.freeze({...v, particle_spec:Object.freeze({...v.particle_spec,
+        scattering: Array.from(v.particle_spec.scattering), extinction:Array.from(v.particle_spec.extinction)}),
+        transform:Object.freeze({matrix:new Float32Array(v.transform.matrix)})});
+    });
+    const signature = JSON.stringify([this.heightValue,volumes.map(v=>[v.density,v.fade_distance,v.particle_spec,Array.from(v.transform.matrix)])]);
+    if (signature !== this.signature) { this.signature=signature; this.revision++; }
+    return Object.freeze({revision:this.revision,height:this.heightValue,volumes:Object.freeze(volumes)});
+  }
+}
+function validateMediaCoefficients(scattering: ArrayLike<number>, extinction: ArrayLike<number>, g: number): void {
+  if (scattering.length!==3 || extinction.length!==3 || !Number.isFinite(g) || Math.abs(g)>=.99) {
+    throw new RangeError("Media requires RGB coefficients and abs(g)<.99");
+  }
+  for(let c=0;c<3;c++) {
+    if (!Number.isFinite(scattering[c]) || !Number.isFinite(extinction[c]) || scattering[c]!<0 || extinction[c]!<scattering[c]!) {
+      throw new RangeError("Media coefficients require 0 <= scattering <= extinction");
+    }
+  }
+}
+function validateMediaVolume(v: ParticipatingMediaVolume): void {
+  validateMediaCoefficients(v.particle_spec.scattering,v.particle_spec.extinction,v.particle_spec.g);
+  const m=v.transform.matrix;
+  if (m.length!==16 || Array.from(m).some(x=>!Number.isFinite(x)) || !Number.isFinite(v.density) || v.density<0 ||
+      !Number.isFinite(v.fade_distance) || v.fade_distance<0 || !Number.isFinite(v.particle_spec.radius) || v.particle_spec.radius<0 ||
+      m[3]!==0 || m[7]!==0 || m[11]!==0 || m[15]!==1) { throw new RangeError("Invalid local media transform/density"); }
+  const determinant=m[0]!*(m[5]!*m[10]!-m[9]!*m[6]!)-m[4]!*(m[1]!*m[10]!-m[9]!*m[2]!)+m[8]!*(m[1]!*m[6]!-m[5]!*m[2]!);
+  if(Math.abs(determinant)<1e-12) { throw new RangeError("Local media transform must be invertible"); }
 }
 
 class SceneRoot extends Node3D {

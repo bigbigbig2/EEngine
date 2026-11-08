@@ -91,8 +91,8 @@ export class AppearanceProgramRegistry {
       // driver-side compiler working set proportional to the whole scene.
       // Runtime rendering is unaffected after the publication is ready.
       maxConcurrentCompiles: 4,
-      maxSourceBytes: 512 * 1024,
-    },
+      maxSourceBytes: 512 * 1024
+    }
   ) {
     for (const [name, value] of Object.entries(budget)) {
       if (!Number.isSafeInteger(value) || value < 1) throw new RangeError(`Invalid Appearance ${name}`);
@@ -103,7 +103,7 @@ export class AppearanceProgramRegistry {
     this.budget = Object.freeze({ ...budget });
     void device.lost.then(
       (info) => this.stop(new Error(`Appearance GPUDevice lost: ${info.reason}: ${info.message}`)),
-      (cause) => this.stop(new Error("Appearance GPUDevice loss promise failed", { cause })),
+      (cause) => this.stop(new Error("Appearance GPUDevice loss promise failed", { cause }))
     );
   }
 
@@ -159,7 +159,7 @@ export class AppearanceProgramRegistry {
         reject,
         refs: 0,
         age: ++this.age,
-        state: "queued",
+        state: "queued"
       };
       this.entries.set(key, entry);
       this.queue.push(entry);
@@ -184,7 +184,7 @@ export class AppearanceProgramRegistry {
           owned.state = "failed";
           owned.reject(new Error("Appearance publication cancelled before compilation"));
         } else if (owned.refs === 0 && owned.state === "failed") this.entries.delete(key);
-      },
+      }
     });
   }
 
@@ -215,16 +215,17 @@ export class AppearanceProgramRegistry {
           throw new Error(
             errors
               .map(
-                (message) => `Native forward WGSL ${message.lineNum}:${message.linePos}: ${message.message}`,
+                (message) => `Native forward WGSL ${message.lineNum}:${message.linePos}: ${message.message}`
               )
-              .join("\n"),
+              .join("\n")
           );
         }
         const layouts = snapshot.groups.map((entries) => this.device.createBindGroupLayout({ entries }));
         const layout = this.device.createPipelineLayout({ bindGroupLayouts: layouts });
-        const pipelines = await Promise.all(
-          (["back", "none"] as const).map((cullMode) =>
-            this.device.createRenderPipelineAsync({
+        const pipelines: GPURenderPipeline[] = [];
+        for (const cullMode of ["back", "none"] as const) {
+          pipelines.push(
+            await this.device.createRenderPipelineAsync({
               label: "Native transparency",
               layout,
               vertex: { module, entryPoint: snapshot.vertexEntryPoint },
@@ -233,11 +234,11 @@ export class AppearanceProgramRegistry {
               depthStencil: {
                 format: "depth32float",
                 depthWriteEnabled: false,
-                depthCompare: "greater",
-              },
-            }),
-          ),
-        );
+                depthCompare: "greater"
+              }
+            })
+          );
+        }
         if (this.failure) {
           throw this.failure;
         }
@@ -263,7 +264,7 @@ export class AppearanceProgramRegistry {
             this.renderEntries.delete(key);
           }
         }
-      },
+      }
     });
   }
 
@@ -299,7 +300,7 @@ export class AppearanceProgramRegistry {
             entry.visibility === 0 ||
             (entry.visibility & ~3) !== 0 ||
             [entry.buffer, entry.texture, entry.sampler, entry.storageTexture].filter(
-              (kind) => kind !== undefined,
+              (kind) => kind !== undefined
             ).length !== 1
           ) {
             throw new RangeError("Native forward binding profile exceeds negotiated limits");
@@ -371,7 +372,7 @@ export class AppearanceProgramRegistry {
       compiling: this.compiling,
       stopped: this.failure !== null,
       renderPrograms: this.renderEntries.size,
-      referencedRenderPrograms: [...this.renderEntries.values()].filter((entry) => entry.refs > 0).length,
+      referencedRenderPrograms: [...this.renderEntries.values()].filter((entry) => entry.refs > 0).length
     });
   }
 
@@ -414,7 +415,7 @@ export class AppearanceProgramRegistry {
       entry.state = "compiling";
       this.compiling++;
       void PipelineCompilationQueue.forDevice(this.device)
-        .run(() => this.compile(entry))
+        .run(() => this.compile(entry), "Appearance/native compute")
         .then(
           (value) => {
             if (this.failure !== null) return;
@@ -425,7 +426,7 @@ export class AppearanceProgramRegistry {
             entry.state = "failed";
             entry.reject(error);
             if (entry.refs === 0) this.entries.delete(entry.key);
-          },
+          }
         )
         .finally(() => {
           this.compiling--;
@@ -454,13 +455,13 @@ export class AppearanceProgramRegistry {
       throw new Error(
         errors
           .map((message) => `Appearance WGSL ${message.lineNum}:${message.linePos}: ${message.message}`)
-          .join("\n"),
+          .join("\n")
       );
     if (this.failure !== null) throw this.failure;
     const pipeline = await this.device.createComputePipelineAsync({
       label: "Appearance/program",
       layout: pipelineLayout,
-      compute: { module, entryPoint: entry.descriptor.entryPoint },
+      compute: { module, entryPoint: entry.descriptor.entryPoint }
     });
     if (this.failure !== null) throw this.failure;
     return Object.freeze({ pipeline, layouts: Object.freeze(layouts) });
@@ -492,10 +493,10 @@ function snapshotDescriptor(value: AppearanceProgramDescriptor): AppearanceProgr
             ...(entry.texture === undefined ? {} : { texture: Object.freeze({ ...entry.texture }) }),
             ...(entry.storageTexture === undefined
               ? {}
-              : { storageTexture: Object.freeze({ ...entry.storageTexture }) }),
-          }),
-        ),
-    ),
+              : { storageTexture: Object.freeze({ ...entry.storageTexture }) })
+          })
+        )
+    )
   );
   return Object.freeze({
     source: value.source,
@@ -504,14 +505,14 @@ function snapshotDescriptor(value: AppearanceProgramDescriptor): AppearanceProgr
     ...(value.workgroupStorageBytes === undefined
       ? {}
       : { workgroupStorageBytes: value.workgroupStorageBytes }),
-    groups: Object.freeze(groups),
+    groups: Object.freeze(groups)
   });
 }
 
 function validateProfile(
   limits: GPUSupportedLimits,
   value: AppearanceProgramDescriptor,
-  maxSourceBytes: number,
+  maxSourceBytes: number
 ): void {
   if (new TextEncoder().encode(value.source).byteLength > maxSourceBytes)
     throw new RangeError("Appearance WGSL source budget exceeded");
@@ -567,7 +568,7 @@ function validateProfile(
         else storage++;
         const maximum = Math.min(
           Number(limits.maxBufferSize),
-          Number(isUniform ? limits.maxUniformBufferBindingSize : limits.maxStorageBufferBindingSize),
+          Number(isUniform ? limits.maxUniformBufferBindingSize : limits.maxStorageBufferBindingSize)
         );
         const minimum = entry.buffer.minBindingSize ?? 0;
         if (!Number.isSafeInteger(minimum) || minimum < 0 || minimum > maximum)
@@ -582,7 +583,7 @@ function validateProfile(
     [uniform, limits.maxUniformBuffersPerShaderStage, "uniform buffers"],
     [textures, limits.maxSampledTexturesPerShaderStage, "textures"],
     [samplers, limits.maxSamplersPerShaderStage, "samplers"],
-    [storageTextures, limits.maxStorageTexturesPerShaderStage, "storage textures"],
+    [storageTextures, limits.maxStorageTexturesPerShaderStage, "storage textures"]
   ] as const) {
     if (used > maximum)
       throw new RangeError(`Appearance ${name} exceed negotiated device limit (${used}/${maximum})`);

@@ -1,3 +1,4 @@
+import { PipelineCompilationQueue } from "../../../gpu/PipelineCompilationQueue.js";
 import { beginNativeComputePass } from "../../../devtools/NativeScopes.js";
 import type { GPUCommandContext } from "../../../framegraph/GPUCommandContext.js";
 import type { NativeSurfaceGeometry } from "../../surface/NativeSurface.js";
@@ -103,16 +104,16 @@ export class SurfelGiScreen {
       code: surfelResolveWgsl(pool.layout, grid.cascades, product)
     });
     const [findPipeline, resolvePipeline] = await Promise.all([
-      device.createComputePipelineAsync({
+      PipelineCompilationQueue.forDevice(device).run(() => device.createComputePipelineAsync({
         label: "SurfelGI/find missing",
         layout: device.createPipelineLayout({ bindGroupLayouts: [geometryLayout, findLayout] }),
         compute: { module: findModule, entryPoint: "surfel_find_missing" }
-      }),
-      device.createComputePipelineAsync({
+      })),
+      PipelineCompilationQueue.forDevice(device).run(() => device.createComputePipelineAsync({
         label: "SurfelGI/full-resolution resolve",
         layout: device.createPipelineLayout({ bindGroupLayouts: [geometryLayout, resolveLayout] }),
         compute: { module: resolveModule, entryPoint: "surfel_resolve" }
-      })
+      }))
     ]);
     const allocated: (GPUBuffer | GPUTexture)[] = [];
     try {

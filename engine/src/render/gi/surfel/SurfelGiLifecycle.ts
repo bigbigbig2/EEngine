@@ -1,3 +1,4 @@
+import { PipelineCompilationQueue } from "../../../gpu/PipelineCompilationQueue.js";
 import { beginNativeComputePass } from "../../../devtools/NativeScopes.js";
 import type { GPUCommandContext } from "../../../framegraph/GPUCommandContext.js";
 import { GPU_INSTANCE_RECORD_WGSL } from "../../../gpu/GpuInstanceAbi.js";
@@ -145,11 +146,11 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
 }
 `
     });
-    const pipeline = await device.createComputePipelineAsync({
+    const pipeline = await PipelineCompilationQueue.forDevice(device).run(() => device.createComputePipelineAsync({
       label: "SurfelGI/instance lifecycle",
       layout: "auto",
       compute: { module, entryPoint: "main" }
-    });
+    }));
     return new SurfelGiLifecycle(device, capacity, pipeline, accounting);
   }
 

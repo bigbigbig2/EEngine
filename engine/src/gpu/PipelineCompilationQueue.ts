@@ -1,4 +1,6 @@
-import type { DevToolsRuntime } from "../devtools/DevToolsRuntime.js";interface CompileJob {
+import type { DevToolsRuntime } from "../devtools/DevToolsRuntime.js";
+
+interface CompileJob {
   readonly start: () => void;
   readonly reject: (reason: Error) => void;
 }
@@ -13,6 +15,9 @@ export class PipelineCompilationQueue {
   private readonly waiting: CompileJob[] = [];
   private readonly activeRejections = new Set<(reason: Error) => void>();
   private active = 0;
+  private activeLabel: string | null = null;
+  private activeSince = 0;
+  private readonly concurrency = 1;
   private completed = 0;
   private failed = 0;
   private queueMs = 0;
@@ -23,7 +28,7 @@ export class PipelineCompilationQueue {
     void device.lost?.then(
       (info) =>
         this.stop(new Error(`Pipeline device lost: ${info?.reason ?? "unknown"}: ${info?.message ?? ""}`)),
-      (cause) => this.stop(new Error("Pipeline device loss promise failed", { cause })),
+      (cause) => this.stop(new Error("Pipeline device loss promise failed", { cause }))
     );
   }
 
@@ -36,7 +41,7 @@ export class PipelineCompilationQueue {
     return queue;
   }
 
-  run<T>(compile: () => Promise<T>): Promise<T> {
+  run<T>(compile: () => Promise<T>, label = "pipeline"): Promise<T> {
     if (this.failure) {
       return Promise.reject(this.failure);
     }
@@ -56,6 +61,8 @@ export class PipelineCompilationQueue {
           const startedAt = performance.now();
           this.queueMs += startedAt - queuedAt;
           this.active++;
+          this.activeLabel = label;
+          this.activeSince = startedAt;
           this.activeRejections.add(cancel);
           let result: Promise<T>;
           try {
@@ -88,6 +95,8 @@ export class PipelineCompilationQueue {
             .finally(() => {
               this.compileMs += performance.now() - startedAt;
               this.active--;
+              this.activeLabel = null;
+              this.activeSince = 0;
               this.activeRejections.delete(cancel);
               this.pump();
             });
@@ -105,7 +114,9 @@ export class PipelineCompilationQueue {
       failed: this.failed,
       queueMs: this.queueMs,
       compileMs: this.compileMs,
-      concurrency: 16,
+      concurrency: this.concurrency,
+      activeLabel: this.activeLabel,
+      activeElapsedMs: this.active ? performance.now() - this.activeSince : 0,
       stopped: this.failure !== null
     });
   }
@@ -117,7 +128,7 @@ export class PipelineCompilationQueue {
   }
 
   private pump(): void {
-    while (!this.failure && this.active < 16 && this.waiting.length) {
+    while (!this.failure && this.active < this.concurrency && this.waiting.length) {
       this.waiting.shift()!.start();
     }
   }

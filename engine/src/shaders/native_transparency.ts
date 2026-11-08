@@ -1,3 +1,4 @@
+import {fogBindingsWgsl} from "./fog.js";
 import type { NativeMaterialProgram } from "./native_material.js";
 import {
   cloudBindingsWgsl,
@@ -188,6 +189,7 @@ ${
 @group(1) @binding(27) var cloud_irradiance:texture_2d<f32>;
 ${CLOUD_DENSITY_WGSL}
 ${CLOUD_LIGHTING_WGSL}
+${fogBindingsWgsl(1)}
 `) +
       CLOUD_TRANSPORT_WGSL +
       CLOUD_PREFIX_QUERY_WGSL

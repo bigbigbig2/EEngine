@@ -6,7 +6,7 @@ import {
   VSM_DIMENSIONS_WORD,
   VSM_CONTROL_WORD,
   VSM_PARAMETERS_WORD,
-  VSM_FOOTPRINT_WORD,
+  VSM_FOOTPRINT_WORD
 } from "../../gpu/GpuVsmProjectionAbi.js";
 import { PreparedComputePipeline } from "../../gpu/PreparedPipeline.js";
 import {
@@ -15,7 +15,7 @@ import {
   VSM_DEPTH_RANGE_BYTE_OFFSET,
   VSM_DEPTH_RANGE_BYTES,
   VSM_IDENTITY_BYTE_OFFSET,
-  type VsmDirectionalFrameConstants,
+  type VsmDirectionalFrameConstants
 } from "./VsmProjection.js";
 export { buildVsmDirectionalFrameConstants, type VsmDirectionalFrameConstants } from "./VsmProjection.js";
 import type { FrameGraph } from "../../framegraph/FrameGraph.js";
@@ -27,12 +27,13 @@ import { VsmResources } from "./VsmResources.js";
 import {
   VSM_RECEIVER_DEMAND_WGSL,
   VSM_RESET_DEMAND_WGSL,
-  vsmReceiverDemandDiagnosticWgsl,
+  vsmReceiverDemandDiagnosticWgsl
 } from "../../shaders/vsm_receiver_demand.js";
 import { VSM_DEFAULT_SETTINGS, VSM_DEBUG_VIEWS, effectiveVsmFilterMode } from "./VsmSettings.js";
 import { VSM_FILTER_MODES, VSM_FILTER_NOISE_PHASES } from "../../gpu/GpuVsmFilterAbi.js";
 
 export interface VsmReceiverDemandInputs {
+  readonly media?: ResourceId;
   readonly transparentCapacity?: number;
   readonly transparentGeometry?: NativeSurfaceGeometry;
   readonly transparentResources?: readonly ResourceId[];
@@ -84,11 +85,11 @@ function packConstants(input: VsmReceiverDemandInputs, resources: VsmResources):
   const uints = new Uint32Array(data);
   uints.set(
     [input.width, input.height, resources.capabilities.pageSize, resources.capabilities.virtualPagesPerAxis],
-    VSM_DIMENSIONS_WORD,
+    VSM_DIMENSIONS_WORD
   );
   uints.set(
     [resources.capabilities.clipLevels, input.generation >>> 0, resources.capabilities.demandCapacity, 0],
-    VSM_CONTROL_WORD,
+    VSM_CONTROL_WORD
   );
   floats.set([1 / input.width, 1 / input.height, 1, 0], VSM_PARAMETERS_WORD);
   const settings = input.frame.settings ?? VSM_DEFAULT_SETTINGS;
@@ -105,7 +106,7 @@ function packConstants(input: VsmReceiverDemandInputs, resources: VsmResources):
   }
   floats.set(
     [radius, activeRadius, settings.clipTransitionRatio, resources.capabilities.border],
-    VSM_FOOTPRINT_WORD,
+    VSM_FOOTPRINT_WORD
   );
   return data;
 }
@@ -119,7 +120,7 @@ export function packVsmSamplingConstants(input: VsmReceiverDemandInputs): ArrayB
   const profile = input.resources.capabilities;
   uints.set(
     [profile.virtualPagesPerAxis, profile.pageSize, profile.border, profile.atlasPagesPerAxis],
-    VSM_DIMENSIONS_WORD,
+    VSM_DIMENSIONS_WORD
   );
   const settings = input.frame.settings ?? VSM_DEFAULT_SETTINGS;
   const filterMode = effectiveVsmFilterMode(settings);
@@ -128,16 +129,16 @@ export function packVsmSamplingConstants(input: VsmReceiverDemandInputs): ArrayB
   const temporal = input.temporal ?? (input.filterPhase !== undefined ? input.filterPhase !== 0 : true);
   uints.set(
     [profile.clipLevels, input.generation, VSM_FILTER_MODES[filterMode], temporal ? 1 : 0],
-    VSM_CONTROL_WORD,
+    VSM_CONTROL_WORD
   );
   floats.set(
     [
       settings.angularBiasTexels,
       settings.depthBiasTexels,
       settings.clipTransitionRatio,
-      settings.lightSize ?? settings.filterRadiusTexels,
+      settings.lightSize ?? settings.filterRadiusTexels
     ],
-    VSM_PARAMETERS_WORD,
+    VSM_PARAMETERS_WORD
   );
   uints[VSM_IDENTITY_BYTE_OFFSET / 4 + 2] = VSM_DEBUG_VIEWS[settings.debugView];
   uints[VSM_IDENTITY_BYTE_OFFSET / 4 + 3] = noiseOffset;
@@ -149,14 +150,16 @@ export class VsmReceiverDemandPass {
   async preparePipelines(): Promise<void> {
     await Promise.all([
       this.pipeline.prepare(),
+      this.mediaPipeline.prepare(),
       this.coarsePipeline.prepare(),
       this.transparentPipeline.prepare(),
       this.transparentPrepare.prepare(),
       this.resetPipeline.prepare(),
-      this.compactPipeline.prepare(),
+      this.compactPipeline.prepare()
     ]);
   }
 
+  private readonly mediaPipeline: PreparedComputePipeline;
   private readonly constants: GPUBuffer;
   private readonly layout: GPUBindGroupLayout;
   private readonly pipeline: PreparedComputePipeline;
@@ -173,7 +176,7 @@ export class VsmReceiverDemandPass {
 
   constructor(
     private readonly device: GPUDevice,
-    private readonly demandDiagnostics = false,
+    private readonly demandDiagnostics = false
   ) {
     this.constants = device.createBuffer({
       label: "VSM/receiver demand constants",
@@ -181,7 +184,7 @@ export class VsmReceiverDemandPass {
       usage:
         GPUBufferUsage.UNIFORM |
         GPUBufferUsage.COPY_DST |
-        (this.demandDiagnostics ? GPUBufferUsage.COPY_SRC : 0),
+        (this.demandDiagnostics ? GPUBufferUsage.COPY_SRC : 0)
     });
     this.layout = device.createBindGroupLayout({
       entries: [
@@ -196,79 +199,86 @@ export class VsmReceiverDemandPass {
         { binding: 9, visibility: GPUShaderStage.COMPUTE, buffer: { type: "storage" } },
         ...(this.demandDiagnostics
           ? [{ binding: 7, visibility: GPUShaderStage.COMPUTE, buffer: { type: "storage" as const } }]
-          : []),
-      ],
+          : [])
+      ]
     });
     this.pipeline = new PreparedComputePipeline(device, {
       label: "VSM/receiver demand",
       layout: device.createPipelineLayout({ bindGroupLayouts: [this.layout] }),
       compute: {
         module: device.createShaderModule({
-          code: this.demandDiagnostics ? vsmReceiverDemandDiagnosticWgsl() : VSM_RECEIVER_DEMAND_WGSL,
+          code: this.demandDiagnostics ? vsmReceiverDemandDiagnosticWgsl() : VSM_RECEIVER_DEMAND_WGSL
         }),
-        entryPoint: "main",
-      },
+        entryPoint: "main"
+      }
+    });
+    this.mediaPipeline = new PreparedComputePipeline(device, {
+      layout: "auto",
+      compute: {
+        module: device.createShaderModule({ code: VSM_RECEIVER_DEMAND_WGSL }),
+        entryPoint: "media_receivers"
+      }
     });
     this.transparentPrepare = new PreparedComputePipeline(device, {
       label: "VSM/transparent actual count",
       layout: "auto",
       compute: {
         module: device.createShaderModule({ code: VSM_RECEIVER_DEMAND_WGSL }),
-        entryPoint: "transparent_prepare",
-      },
+        entryPoint: "transparent_prepare"
+      }
     });
     this.transparentLayout = device.createBindGroupLayout({
       entries: [
         ...[0, 3, 16].map((binding): GPUBindGroupLayoutEntry => ({
           binding,
           visibility: 4,
-          buffer: { type: "uniform" },
+          buffer: { type: "uniform" }
         })),
         ...[4, 8, 9].map((binding): GPUBindGroupLayoutEntry => ({
           binding,
           visibility: 4,
-          buffer: { type: "storage" },
+          buffer: { type: "storage" }
         })),
         ...[5, 6, 10, 11, 12, 13, 14, 15].map((binding): GPUBindGroupLayoutEntry => ({
           binding,
           visibility: 4,
-          buffer: { type: "read-only-storage" },
-        })),
-      ],
+          buffer: { type: "read-only-storage" }
+        }))
+      ]
     });
     this.transparentPipeline = new PreparedComputePipeline(device, {
       label: "VSM/transparent receiver bounds",
       layout: device.createPipelineLayout({ bindGroupLayouts: [this.transparentLayout] }),
       compute: {
         module: device.createShaderModule({ code: VSM_RECEIVER_DEMAND_WGSL }),
-        entryPoint: "transparent_bounds",
-      },
+        entryPoint: "transparent_bounds"
+      }
     });
     this.compactConstants = device.createBuffer({
       label: "VSM/demand word dimensions",
       size: VSM_RESIDENCY_CONSTANT_BYTES,
-      usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST,
+      usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST
     });
     this.compactPipeline = new PreparedComputePipeline(device, {
       label: "VSM/compact active demand words",
       layout: "auto",
       compute: {
         module: device.createShaderModule({ code: VSM_COMPACT_DEMAND_WORDS_WGSL }),
-        entryPoint: "compact_words",
-      },
+        entryPoint: "compact_words"
+      }
     });
     this.resetPipeline = new PreparedComputePipeline(device, {
       label: "VSM/reset active demand",
       layout: "auto",
-      compute: { module: device.createShaderModule({ code: VSM_RESET_DEMAND_WGSL }), entryPoint: "main" },
+      compute: { module: device.createShaderModule({ code: VSM_RESET_DEMAND_WGSL }), entryPoint: "main" }
     });
     this.coarsePipeline = new PreparedComputePipeline(device, {
       label: "VSM/complete coarse coverage",
       layout: device.createPipelineLayout({ bindGroupLayouts: [this.layout] }),
       compute: {
         module: device.createShaderModule({ code: VSM_RECEIVER_DEMAND_WGSL }),
-        entryPoint: "mark_coarse",
-      },
+        entryPoint: "mark_coarse"
+      }
     });
   }
 
@@ -307,39 +317,39 @@ export class VsmReceiverDemandPass {
         this.diagnosticWorkgroups = this.device.createBuffer({
           label: "Diagnostic/VSM receiver workgroups",
           size,
-          usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_SRC,
+          usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_SRC
         });
       }
       diagnostic = graph.import_resource(
         "Diagnostic/VSM receiver workgroups",
         { kind: "imported" },
-        this.diagnosticWorkgroups,
+        this.diagnosticWorkgroups
       );
     }
     const constants = graph.import_resource(
       "VSM/receiver demand constants",
       { kind: "imported", label: "VSM receiver demand constants" },
-      this.constants,
+      this.constants
     );
     const demand = graph.import_resource(
       "VSM/demand",
       { kind: "imported", label: "VSM demand buffer" },
-      demandBuffer,
+      demandBuffer
     );
     const admitted = graph.import_resource(
       "VSM/previous admitted words",
       { kind: "imported" },
-      input.resources.getBuffer("admittedPages")!,
+      input.resources.getBuffer("admittedPages")!
     );
     const activeWords = graph.import_resource(
       "VSM/active demand words",
       { kind: "imported" },
-      input.resources.getBuffer("demandWords")!,
+      input.resources.getBuffer("demandWords")!
     );
     const priority = graph.import_resource(
       "VSM/receiver screen benefit",
       { kind: "imported" },
-      input.resources.getBuffer("receiverPriority")!,
+      input.resources.getBuffer("receiverPriority")!
     );
     if (!input.resources.pageConstants) {
       throw new Error("VSM sampling constants are unavailable");
@@ -347,7 +357,7 @@ export class VsmReceiverDemandPass {
     const sampling = graph.import_resource(
       "VSM/sampling constants",
       { kind: "imported" },
-      input.resources.pageConstants,
+      input.resources.pageConstants
     );
     const update = graph.add("VSM/update receiver demand constants", input, (data, _resources, context) => {
       (context.encoder as GPUCommandContext).writeBuffer(
@@ -355,28 +365,28 @@ export class VsmReceiverDemandPass {
         0,
         packConstants(data, input.resources),
         0,
-        CONSTANT_BYTES,
+        CONSTANT_BYTES
       );
       (context.encoder as GPUCommandContext).writeBuffer(
         data.resources.pageConstants!,
         0,
         packVsmSamplingConstants(data),
         0,
-        CONSTANT_BYTES,
+        CONSTANT_BYTES
       );
       (context.encoder as GPUCommandContext).copyBufferToBuffer(
         _resources.get(data.depthRange) as GPUBuffer,
         0,
         data.resources.pageConstants!,
         VSM_DEPTH_RANGE_BYTE_OFFSET,
-        VSM_DEPTH_RANGE_BYTES,
+        VSM_DEPTH_RANGE_BYTES
       );
       (context.encoder as GPUCommandContext).copyBufferToBuffer(
         _resources.get(data.depthRange) as GPUBuffer,
         0,
         this.constants,
         VSM_DEPTH_RANGE_BYTE_OFFSET,
-        VSM_DEPTH_RANGE_BYTES,
+        VSM_DEPTH_RANGE_BYTES
       );
     });
     update.read(input.depthRange);
@@ -396,9 +406,9 @@ export class VsmReceiverDemandPass {
           this.bindGroups.create(this.device, {
             layout: pipeline.getBindGroupLayout(0),
             entries: [activeBuffer, demandBuffer, priorityBuffer, resources.get(admitted) as GPUBuffer].map(
-              (buffer, binding) => ({ binding, resource: { buffer } }),
-            ),
-          }),
+              (buffer, binding) => ({ binding, resource: { buffer } })
+            )
+          })
         );
         reset.dispatchWorkgroupsIndirect(activeBuffer, 0);
         reset.end();
@@ -406,7 +416,7 @@ export class VsmReceiverDemandPass {
         command.clearBuffer(
           activeBuffer,
           0,
-          (4 + Math.ceil(Math.ceil(profile.virtualEntryCount / 32) / 32)) * 4,
+          (4 + Math.ceil(Math.ceil(profile.virtualEntryCount / 32) / 32)) * 4
         );
       }
       const group = this.bindGroups.create(this.device, {
@@ -423,14 +433,14 @@ export class VsmReceiverDemandPass {
           { binding: 9, resource: { buffer: resources.get(activeWords) as GPUBuffer } },
           ...(diagnostic === undefined
             ? []
-            : [{ binding: 7, resource: { buffer: resources.get(diagnostic) as GPUBuffer } }]),
-        ],
+            : [{ binding: 7, resource: { buffer: resources.get(diagnostic) as GPUBuffer } }])
+        ]
       });
       let transparentDispatch: GPUBuffer | undefined;
       if (input.transparentCapacity) {
         transparentDispatch = command.allocateTransientBuffer(
           GPUBufferUsage.STORAGE | GPUBufferUsage.INDIRECT,
-          16,
+          16
         );
         const pipeline = this.transparentPrepare.requirePrepared();
         const prepare = beginNativeComputePass(command, 209, { label: "VSM/transparent actual count" });
@@ -439,15 +449,15 @@ export class VsmReceiverDemandPass {
           0,
           this.bindGroups.create(this.device, {
             layout: pipeline.getBindGroupLayout(0),
-            entries: [{ binding: 5, resource: { buffer: resources.get(input.meshletWork) as GPUBuffer } }],
-          }),
+            entries: [{ binding: 5, resource: { buffer: resources.get(input.meshletWork) as GPUBuffer } }]
+          })
         );
         prepare.setBindGroup(
           1,
           this.bindGroups.create(this.device, {
             layout: pipeline.getBindGroupLayout(1),
-            entries: [{ binding: 0, resource: { buffer: transparentDispatch } }],
-          }),
+            entries: [{ binding: 0, resource: { buffer: transparentDispatch } }]
+          })
         );
         prepare.dispatchWorkgroups(1);
         prepare.end();
@@ -455,7 +465,7 @@ export class VsmReceiverDemandPass {
       const receiverSource = input.transparentGeometry
         ? command.allocateTransientBufferAndLoad(
             new Uint32Array([input.transparentGeometry.source[1], 0, 0, 0]).buffer,
-            GPUBufferUsage.UNIFORM,
+            GPUBufferUsage.UNIFORM
           )
         : undefined;
       const pass = beginNativeComputePass(command, 209, { label: "VSM/receiver demand" });
@@ -477,14 +487,32 @@ export class VsmReceiverDemandPass {
             ...[
               geometry.arena,
               geometry.productHeap ?? geometry.arena,
-              ...(geometry.productBanks ?? [geometry.arena, geometry.arena, geometry.arena, geometry.arena]),
+              ...(geometry.productBanks ?? [geometry.arena, geometry.arena, geometry.arena, geometry.arena])
             ].map((buffer, index) => ({ binding: 10 + index, resource: { buffer } })),
-            { binding: 16, resource: { buffer: receiverSource! } },
-          ],
+            { binding: 16, resource: { buffer: receiverSource! } }
+          ]
         });
         pass.setPipeline(this.transparentPipeline.requirePrepared());
         pass.setBindGroup(0, group);
         pass.dispatchWorkgroupsIndirect(transparentDispatch!, 0);
+      }
+      if (input.media !== undefined) {
+        const media = this.mediaPipeline.requirePrepared();
+        pass.setPipeline(media);
+        pass.setBindGroup(
+          0,
+          this.bindGroups.create(this.device, {
+            layout: media.getBindGroupLayout(0),
+            entries: [
+              { binding: 3, resource: { buffer: resources.get(currentConstants) as GPUBuffer } },
+              { binding: 4, resource: { buffer: demandBuffer } },
+              { binding: 8, resource: { buffer: priorityBuffer } },
+              { binding: 9, resource: { buffer: resources.get(activeWords) as GPUBuffer } },
+              { binding: 34, resource: { buffer: resources.get(input.media) as GPUBuffer } }
+            ]
+          })
+        );
+        pass.dispatchWorkgroups(Math.ceil(input.width / 64), Math.ceil(input.height / 64), 64);
       }
       pass.setBindGroup(0, group);
       pass.setPipeline(this.coarsePipeline.requirePrepared());
@@ -496,7 +524,7 @@ export class VsmReceiverDemandPass {
         0,
         this.compactWords.buffer,
         0,
-        this.compactWords.byteLength,
+        this.compactWords.byteLength
       );
       const compact = beginNativeComputePass(command, 209, { label: "VSM/compact active demand" });
       const pipeline = this.compactPipeline.requirePrepared();
@@ -507,9 +535,9 @@ export class VsmReceiverDemandPass {
           layout: pipeline.getBindGroupLayout(0),
           entries: [
             { binding: 0, resource: { buffer: this.compactConstants } },
-            { binding: 8, resource: { buffer: resources.get(activeWords) as GPUBuffer } },
-          ],
-        }),
+            { binding: 8, resource: { buffer: resources.get(activeWords) as GPUBuffer } }
+          ]
+        })
       );
       compact.dispatchWorkgroups(1);
       compact.end();
@@ -520,6 +548,9 @@ export class VsmReceiverDemandPass {
     produce.read(input.visibilityKey);
     produce.read(input.meshletWork);
     produce.read(input.instances);
+    if (input.media !== undefined) {
+      produce.read(input.media);
+    }
     for (const resource of input.transparentResources ?? []) {
       produce.read(resource);
     }
@@ -536,7 +567,7 @@ export class VsmReceiverDemandPass {
       priority: producedPriority,
       samplingConstants,
       generation: input.generation,
-      capacity: profile.demandCapacity,
+      capacity: profile.demandCapacity
     };
   }
 

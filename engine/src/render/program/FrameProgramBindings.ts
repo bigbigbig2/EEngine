@@ -67,6 +67,8 @@ export type SceneFrameBindings = Readonly<{
   localLightCounters: GPUBuffer;
   lightingSunRevision: number;
   environment: PhysicalEnvironmentView | null;
+  fog?: import("../environment/FogView.js").FogFrame | null;
+  fogOwner?: import("../environment/FogView.js").FogView;
   clouds?: import("../environment/CloudView.js").CloudView;
   cloudDemand?: import("../environment/CloudDemand.js").CloudDemand;
   /** Persistent VSM owner; null is valid for the explicit shadow-disabled profile. */
@@ -137,10 +139,10 @@ export function assertFrameProgramBindings(plan: FrameProgram, bindings: FramePr
   ) {
     throw new Error("Frame Program AO settings no longer match its structural profile");
   }
-  if (request.hasLit !== (bindings.localLightWork !== null)) {
+  if ((request.hasLit || !!request.fog) !== (bindings.localLightWork !== null)) {
     throw new Error("Frame Program LocalLightWork publication is missing or unexpected");
   }
-  if (request.hasLit !== (bindings.finalPixelLighting !== null)) {
+  if ((request.hasLit || !!request.fog) !== (bindings.finalPixelLighting !== null)) {
     throw new Error("Frame Program final lighting publication is missing or unexpected");
   }
   if (bindings.finalPixelLighting && bindings.localLightWork) {

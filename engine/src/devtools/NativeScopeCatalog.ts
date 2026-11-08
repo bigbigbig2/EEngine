@@ -709,6 +709,9 @@ export const NATIVE_SCOPE_CATALOG: readonly ScopeDescriptor[] = [
   { id: 254, owner: "CloudIBL", name: "CloudIBL/source mips", domain: "gpu", role: "production" },
   { id: 255, owner: "CloudIBL", name: "CloudIBL/GGX", domain: "gpu", role: "production" },
   { id: 251, owner: "Cloud", name: "Cloud/demand", domain: "gpu", role: "production" },
+  {id:265,owner:"Fog",name:"Fog/source injection",domain:"gpu",role:"production"},
+  {id:266,owner:"Fog",name:"Fog/media coefficients",domain:"gpu",role:"production"},
+  {id:267,owner:"Fog",name:"Fog/local light receiver union",domain:"gpu",role:"production"},
   ...[
     [256, "Cloud/demand reset"],
     [257, "Cloud/history classify"],
@@ -719,6 +722,7 @@ export const NATIVE_SCOPE_CATALOG: readonly ScopeDescriptor[] = [
     [262, "Cloud/repair integration"],
     [263, "Cloud/repair finish"],
     [264, "Environment/empty input clear"],
+
   ].map(([id, name]) => ({
     id: id as number,
     name: name as string,
