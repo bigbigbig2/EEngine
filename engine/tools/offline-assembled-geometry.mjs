@@ -1,10 +1,15 @@
 import { readFile, stat } from "node:fs/promises";
 import { join, resolve } from "node:path";
 import { AssetCompilerStore, canonicalJson, actionKey } from "./asset-compiler-store.mjs";
-import { loadOfflineGeometryCheckpoint } from "./offline-geometry-checkpoint.mjs";
+import {
+  createOfflineGeometryCheckpoint,
+  geometrySourceIndexDescriptor,
+  loadOfflineGeometryCheckpoint
+} from "./offline-geometry-checkpoint.mjs";
 import { offlineMaterialInputs } from "./offline-material-usage.mjs";
 import {
   groupOfflineGeometry,
+  cohortOfflineGeometry,
   mergeOfflineGeometryPrototype,
   offlineGeometryPlacements
 } from "./offline-geometry-products.mjs";
@@ -29,7 +34,7 @@ export async function readAssembledOfflineGeometry({
   output = resolve(output);
   const report = await json(join(output, "geometry-cook.json"));
   domainCapacityBytes ??= report.limits?.domainCapacityBytes;
-  prototypeTargetBytes ??= Math.min(domainCapacityBytes, 512 * 1024 ** 2);
+  prototypeTargetBytes ??= report.limits?.prototypeTargetBytes;
   if (
     !Number.isSafeInteger(domainCapacityBytes) ||
     domainCapacityBytes < 1 ||
@@ -42,6 +47,28 @@ export async function readAssembledOfflineGeometry({
     throw new Error("Assembled geometry capacity/grouping changed");
   const store = new AssetCompilerStore(cas, signal),
     materialInputs = offlineMaterialInputs(catalog.document);
+  const fromPipeline = checkpoint === undefined;
+  if (fromPipeline) {
+    // Recover only committed source-bound indexes. No Native producer or
+    // semanticInput fallback exists here; absent receipts abort publication.
+    const tasks = [];
+    for (const task of catalog.tasks) {
+      signal?.throwIfAborted();
+      const descriptor = geometrySourceIndexDescriptor(
+        task, materialInputs.usages[task.material], materialInputs.compatibility[task.material],
+        cookerHash, catalog.sourceSnapshot
+      );
+      const index = await store.actionMetadata(actionKey({ schema: "eengine-action-v1", ...descriptor }));
+      if (canonicalJson(index.descriptor) !== canonicalJson(descriptor))
+        throw new Error("Assembled source index recipe mismatch");
+      const lod = await store.actionMetadata(index.value.lodKey);
+      if (canonicalJson(index.value.imported) !== canonicalJson(lod.value?.imported))
+        throw new Error("Assembled source index imported identity mismatch");
+      tasks.push({ task, lodKey: lod.key, lodBlob: lod.outputs[0] });
+      onProgress?.({ phase: "restore-source-index", completed: tasks.length, total: catalog.tasks.length });
+    }
+    checkpoint = createOfflineGeometryCheckpoint({ sourceSnapshot: catalog.sourceSnapshot, cookerHash, tasks });
+  }
   const domains = await loadOfflineGeometryCheckpoint(checkpoint, {
     catalog,
     cookerHash,
@@ -51,12 +78,14 @@ export async function readAssembledOfflineGeometry({
     signal,
     onProgress
   });
-  const groups = groupOfflineGeometry(domains, prototypeTargetBytes);
+  const groups = fromPipeline
+    ? cohortOfflineGeometry(catalog.tasks, materialInputs).cohorts.flatMap((cohort) =>
+        groupOfflineGeometry(cohort.ordinals.map((ordinal) => domains[ordinal]), prototypeTargetBytes))
+    : groupOfflineGeometry(domains, prototypeTargetBytes);
   if (
     !Array.isArray(report.jobs) ||
     report.jobs.length !== domains.length ||
-    !Array.isArray(report.prototypes) ||
-    report.prototypes.length !== groups.length
+    !Array.isArray(report.prototypes)
   )
     throw new Error("Assembled geometry coverage mismatch");
   const state = { packs: [], assets: [], prototypes: [], packIds: new Map(), assetIds: new Map() };

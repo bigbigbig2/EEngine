@@ -3,6 +3,17 @@ import { canonicalJson, contentHash } from "./asset-compiler-store.mjs";
 const schema = "eengine-offline-geometry-checkpoint-v3";
 const digest = (value) => typeof value === "string" && /^[a-f0-9]{64}$/.test(value);
 
+export function geometrySourceIndexDescriptor(task, usage, compatibility, cookerHash, sourceSnapshot) {
+  return {
+    stage: "geometry-source-import-index-v1",
+    tools: { cooker: cookerHash },
+    profile: "exact",
+    inputs: [sourceSnapshot],
+    recipe: { mesh: task.mesh, primitive: task.primitive, geometry: usage.geometry, compatibility },
+    dependencies: []
+  };
+}
+
 export function geometryLiveMask(task, usage) {
   return (
     task.attributes.reduce(

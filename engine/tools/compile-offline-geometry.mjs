@@ -2,6 +2,7 @@ import { NativeCookerPool, NativeCookerMemory } from "./native-cooker-pool.mjs";
 import { availableParallelism } from "node:os";
 import {
   groupOfflineGeometry,
+  cohortOfflineGeometry,
   mergeOfflineGeometryPrototype,
   offlineGeometryPlacements
 } from "./offline-geometry-products.mjs";
@@ -27,7 +28,8 @@ import {
 import {
   createOfflineGeometryCheckpoint,
   loadOfflineGeometryCheckpoint,
-  geometryImportDescriptor
+  geometryImportDescriptor,
+  geometrySourceIndexDescriptor
 } from "./offline-geometry-checkpoint.mjs";
 
 const invalid = 0xffffffff;
@@ -202,19 +204,9 @@ export async function compileOfflineGeometry(options) {
                 ) & usage.geometry.attributeMask;
               // Transport snapshot + exact selection locates the semantic import
               // result. Canonical identity remains the native hash, never this key.
-              const importIndex = {
-                stage: "geometry-source-import-index-v1",
-                tools: { cooker: cookerHash },
-                profile: "exact",
-                inputs: [catalog.sourceSnapshot],
-                recipe: {
-                  mesh: task.mesh,
-                  primitive: task.primitive,
-                  geometry: usage.geometry,
-                  compatibility
-                },
-                dependencies: []
-              };
+              const importIndex = geometrySourceIndexDescriptor(
+                task, usage, compatibility, cookerHash, catalog.sourceSnapshot
+              );
               const importKey = actionKey({ schema: "eengine-action-v1", ...importIndex });
               if (await store.hasAction(importKey)) {
                 releaseCompute();
@@ -509,27 +501,7 @@ export async function compileOfflineGeometry(options) {
     // Cohorts use only authored task metadata, so arrival order cannot change
     // the product layout. Each ready cohort is split by actual LOD extents/bounds.
     const tasks = catalog.tasks.filter((task) => options.mesh === undefined || task.mesh === options.mesh);
-    const cohorts = [];
-    const pending = new Map();
-    const cohortByTask = new Map();
-    for (let ordinal = 0; ordinal < tasks.length; ordinal++) {
-      const task = tasks[ordinal],
-        usage = materialInputs.usages[task.material];
-      const key = canonicalJson({
-        compatibility: materialInputs.compatibility[task.material],
-        geometry: usage.geometry
-      });
-      const bytes = task.vertices * 96 + task.triangles * 12;
-      let cohort = pending.get(key);
-      if (!cohort || cohort.ordinals.length >= 64 || cohort.bytes + bytes > 32 * 1024 ** 2) {
-        cohort = { ordinal: cohorts.length, ordinals: [], bytes: 0, domains: [], ready: 0, groups: [] };
-        cohorts.push(cohort);
-        pending.set(key, cohort);
-      }
-      cohort.ordinals.push(ordinal);
-      cohort.bytes += bytes;
-      cohortByTask.set(ordinal, cohort);
-    }
+    const { cohorts, cohortByTask } = cohortOfflineGeometry(tasks, materialInputs);
     const actionByGroup = new Map();
     const assembly = new OfflineDependencyAssembly(
       assemblyConcurrency,

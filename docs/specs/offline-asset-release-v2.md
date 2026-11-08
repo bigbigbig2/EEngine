@@ -6,6 +6,7 @@ verifies:
     - engine/tools/compile-asset-release.mjs
     - engine/tools/compose-asset-releases.mjs
     - engine/tools/asset-package-planner.mjs
+    - engine/tools/package-access-units.mjs
     - engine/tools/repack-asset-release.mjs
     - engine/tools/asset-release-accounting.mjs
     - engine/tools/verify-offline-scene.mjs
@@ -30,7 +31,7 @@ verifies:
 
 唯一可变入口`release.json`采用`eengine-asset-release-v2`与profile `exact-soa4-query4-image5-scene1`，含scene BlobID、最多256个locator页、blobCount与qualityEvaluated。根≤128KiB。locator页由BlobID前2个hex分区，各≤4096项/512KiB。二进制页采用OELC1；解析后保持`id/bytes/decodedBytes/kind/kinds/priority/uri/offset/objectBytes`视图。页长为`32 + 40*shardCount + 64*blobCount`：32B头含magic/version/counts与保留零，40B shard行含完整SHA256与u64 objectBytes；64B blob行含SHA256、u64 offset、u32 shardIndex/encodedBytes/decodedBytes/kindMask、u16 primaryKind、u8 priority与保留零。shard表及blob表严格按hash排序、拒绝重复/越界/未知kind/非法保留位。URI由完整shard hash导出，不在每行重复。Runtime继续使用BigInt，不把u64身份域降为Number。旧V1 JSON locator重新发布或Cook，不提供生产兼容reader。每个shard无重叠、无未归属尾部，完整hash与typed依赖在root切换前验证。
 
-Planner先闭合显式first-use dependencies，再按bootstrap/stream与dependencyGroup（无则spatialKey/affinity）hash前1个hex形成最多32个桶；桶内构造affinity、dependency locality和可选trace三种bounded next-fit候选。trace按真实startedMs/first-use先排序，再以dependencyGroup/firstUseClass/affinity/order/BlobID作确定性fallback，不被dependencyGroup字典序覆盖。cost模式先比较同一需求批次的Range数和overfetch，再比较access runs/locality-shard references；不因trace非空强制选trace。Image成本复用生产imageRanges边界，G/Q先形成完整accessUnit再装箱。显式affinity/locality/trace模式只用于固定条件对照或调用方选择。形成默认≤16MiB、允许1KiB～64MiB的shard。G/Q通过accessUnit共同准入shard；重复Blob或不同urgency仍可能分离，reader保留独立读取。桶内插入可能重写本桶多个shard；不承诺严格O(1)更新。`repack-asset-release`只改物理位置，不调用Cook，产品/blob身份不变；composition也从typed graph恢复相同locality hints。
+Planner先闭合显式first-use dependencies，再按bootstrap/stream与dependencyGroup（无则spatialKey/affinity）hash前1个hex形成最多32个桶；桶内构造affinity、dependency locality和可选trace三种bounded next-fit候选。trace按真实startedMs/first-use先排序，再以dependencyGroup/firstUseClass/affinity/order/BlobID作确定性fallback，不被dependencyGroup字典序覆盖。cost模式先比较同一需求批次的Range数和overfetch，再比较access runs/locality-shard references；不因trace非空强制选trace。Image成本复用生产imageRanges边界，G/Q先形成完整accessUnit再装箱。显式affinity/locality/trace模式只用于固定条件对照或调用方选择。正常shard目标默认16MiB，可选1KiB～64MiB；超过目标但不超过64MiB硬上限的完整access unit独占一个shard，不拆Blob、不改内容或准入硬上限。超过64MiB则拒绝并报告unit身份、各Blob/kind/extent，归对应producer拆分。G/Q通过accessUnit共同准入shard；重复Blob或不同urgency仍可能分离，reader保留独立读取。桶内插入可能重写本桶多个shard；不承诺严格O(1)更新。`repack-asset-release`只改物理位置，不调用Cook，产品/blob身份不变；composition也从typed graph恢复相同locality hints。
 
 不可变依赖先完成，root最后rename。`publishScenePackage`只复制当前认证闭包；source、QA、commands、receipts、`.compiler-products`、Native `.oegpack`与JSON中间文件不发布。中断保留旧root。本地发布/GC由同一`.release-lock`互斥。GC需caller提供保留/在用roots与宽限期，不自动感知远端Runtime lease，也不自动清理全局构建CAS。
 

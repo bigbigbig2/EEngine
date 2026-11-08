@@ -8,6 +8,7 @@ import { ImageTexturePages } from "../.test-dist/assets/ImageTexturePages.js";
 import { imagePlaneConstant } from "../.test-dist/assets/ImageTextureProduct.js";
 import { imageRanges } from "../.test-dist/assets/codec/ImageTextureDelivery.js";
 import { OfflinePackageIO } from "./offline-package-io.mjs";
+import { packAssetAccessUnits } from "./package-access-units.mjs";
 import { verifyAssetRelease } from "./offline-release-verifier.mjs";
 export { verifyAssetRelease };
 
@@ -186,40 +187,7 @@ async function planUnlocked({
         (a.order ?? 0) - (b.order ?? 0) ||
         a.id.localeCompare(b.id)
     );
-    const pack = (ordered) => {
-      const batches = [];
-      let current = [],
-        bytes = 0;
-      const units = [],
-        byUnit = new Map();
-      // Form whole access units before packing; trace order cannot interleave G/Q.
-      for (const blob of ordered) {
-        const key = blob.accessUnit ?? blob.id;
-        let unit = byUnit.get(key);
-        if (!unit) {
-          unit = [];
-          byUnit.set(key, unit);
-          units.push(unit);
-        }
-        unit.push(blob);
-      }
-      for (const unit of units)
-        unit.sort((a, b) => (a.order ?? 0) - (b.order ?? 0) || a.id.localeCompare(b.id));
-      for (const unit of units) {
-        const unitBytes = unit.reduce((sum, blob) => sum + blob.bytes, 0);
-        if (unitBytes > shardBytes)
-          throw new RangeError("One access unit exceeds package shard capacity; split its producer domain");
-        if (bytes + unitBytes > shardBytes && current.length) {
-          batches.push(current);
-          current = [];
-          bytes = 0;
-        }
-        current.push(...unit);
-        bytes += unitBytes;
-      }
-      if (current.length) batches.push(current);
-      return batches;
-    };
+    const pack = (ordered) => packAssetAccessUnits(ordered, shardBytes);
     const cost = (batches) => {
       let runs = 0,
         encodedBytes = 0;

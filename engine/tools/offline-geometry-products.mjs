@@ -1,5 +1,28 @@
 import { canonicalJson } from "./asset-compiler-store.mjs";
 const invalid = 0xffffffff;
+
+/** Shared authored cohorts keep fresh assembly and resume independent of task
+ * readiness/completion order. Actual LOD extents split each ready cohort. */
+export function cohortOfflineGeometry(tasks, materialInputs) {
+  const cohorts = [], pending = new Map(), cohortByTask = new Map();
+  for (const [ordinal, task] of tasks.entries()) {
+    const usage = materialInputs.usages[task.material];
+    const key = canonicalJson({
+      compatibility: materialInputs.compatibility[task.material], geometry: usage.geometry
+    });
+    const bytes = task.vertices * 96 + task.triangles * 12;
+    let cohort = pending.get(key);
+    if (!cohort || cohort.ordinals.length >= 64 || cohort.bytes + bytes > 32 * 1024 ** 2) {
+      cohort = { ordinal: cohorts.length, ordinals: [], bytes: 0, domains: [], ready: 0, groups: [] };
+      cohorts.push(cohort);
+      pending.set(key, cohort);
+    }
+    cohort.ordinals.push(ordinal);
+    cohort.bytes += bytes;
+    cohortByTask.set(ordinal, cohort);
+  }
+  return { cohorts, cohortByTask };
+}
 export function groupOfflineGeometry(domains, prototypeTargetBytes) {
   const groups = [];
   const pending = new Map();

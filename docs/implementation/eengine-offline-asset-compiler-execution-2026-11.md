@@ -10,6 +10,9 @@ verifies:
     - engine/tools/offline-asset-catalog.mjs
     - engine/tools/compile-offline-geometry.mjs
     - engine/tools/offline-geometry-checkpoint.mjs
+    - engine/tools/offline-assembled-geometry.mjs
+    - engine/tools/offline-geometry-products.mjs
+    - engine/tools/package-access-units.mjs
     - engine/tools/offline-assembly-scheduler.mjs
     - engine/tests/contract/offline-geometry-checkpoint.test.mjs
     - engine/tools/asset-compiler-store.mjs
@@ -1083,3 +1086,13 @@ Release ID 为 `4040a784928c4ae97acd3cf53510cf69510ec19f6595f0c032c57d97474999a0
 此次完整运行证明发布与数据校验完成，不构成净提速或 GPU 画质/工作集资格。Model/Instance/Cell 等小产品写 CAS 的循环仍串行，曾造成长时间等待，不能称所有发布阶段均已并行。`qualityEvaluated=false`；没有重跑全 Renderer、场景加载/画面或 FPS 验证。
 
 合并验证（2026-11-06）：拉取远端 master `5f977cc0` 后，cook 代码逐文件恢复；唯一冲突为来源账本的并行追加，保留两边记录。使用与完整 Zorah 相同且 SHA 已核对的冻结 Native 程序，store/checkpoint/publication/semantic/Range 五个 contract 文件共 34/34 通过，0 fail/cancel/skip，46.47s；日志 `.local/git-sync-2026-11-06T01-16-18-928Z/merged-cook-tests-frozen-native.log`。首轮误用默认目录旧 Native，因不支持 `--domain-bytes` 失败，原日志保留为 `merged-cook-tests.log`，未修改断言或 production 行为规避。远端未更改资产/加载器及 Native 源码，本轮未重建或重新验证其无关 Renderer/GPU 改动。
+
+### 26.2 完整 Zorah 分片容量失败与恢复纠正（2026-11-09）
+
+原run `.local/zorah-full-20261108-01`于11月8日23:51在发布layout失败：3163个LOD、1246个assembly已经完成，237734页G/Q登记50942703117B；未写出完整release，不追认为成功。检查全部已组装pack，超过默认16MiB目标的metadata有3个：mesh2018/primitive0为20255488B，mesh1967/0为18962688B，mesh2023/0为17807872B，均小于64MiB真实硬界。不是页G/Q容量不足，不需要改变LOD/recipe、属性、Exact Query或场景成员。
+
+`package-access-units::packAssetAccessUnits`区分物理目标与硬容量：大unit独占有界shard，普通unit维持next-fit；超64MiB报告确切unit/blob extent并拒绝。planner所有cost/affinity/locality/trace候选及composition/repack共同消费；writer、locator、runtime ABI不变。`readAssembledOfflineGeometry`直接复用既有source-index/LOD receipt认证及prototype merge，补齐无checkpoint的pipeline恢复；authored cohort/helper与正常compile共享，不再假定一个pack等于一个Model prototype。Range入口`resumePublication`和CLI`--resume-publication`只恢复完整场景，不允许隐式Native rebuild；发布完整pack/页/shard验证及独立验证保留。来源为本地工程集成，无新增上游算法或许可变化。
+
+针对性首轮10/10通过：真实20255488B Blob写出、locator/完整hash验证；16MiB目标/64MiB边界/成对GQ；大unit前后普通unit不混装/无漏工作；旧root原子保留、失败drain/retry；无checkpoint多Model恢复、产品ReleaseID一致、source/tool/字典/placement变更拒绝和取消后retry。后续相关回归及真实续跑结果依据新run记录，不以这些小输入测试冒称完整Zorah已发布、画质或性能已通过。原失败、CAS、Native products及原source保留，无目录清理。
+
+相关回归22/23通过，另一次最终针对性10/10通过（resume用例两组重复，不重复计独立覆盖）。唯一失败为`asset-release-products`的replayable geometry运行时读取用例：Node宿主缺少Dedicated Worker初始化能力；未修改runtime或放宽断言。语法与diff检查通过。新后台run `.local/zorah-full-resume-20261109-01`于00:19:33启动（PID43504），`2026-11-08T16-19-36-202Z`输出日志于00:21:09确认1246/1246组装字典恢复，00:22最新心跳完成88个pack认证；尚未完成最终发布/独立验证。只执行现有pack认证和发布链，runner显式拒绝Native import/LOD/assembly compute租约；旧失败run未覆盖。原失败及当前验证分类保存于新run的`validation-results.json`，不是性能资格。

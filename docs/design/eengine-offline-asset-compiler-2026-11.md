@@ -8,6 +8,9 @@ verifies:
     - engine/tools/offline-asset-catalog.mjs
     - engine/tools/compile-offline-geometry.mjs
     - engine/tools/offline-geometry-checkpoint.mjs
+    - engine/tools/offline-assembled-geometry.mjs
+    - engine/tools/offline-geometry-products.mjs
+    - engine/tools/package-access-units.mjs
     - engine/tools/offline-assembly-scheduler.mjs
     - engine/tools/asset-compiler-store.mjs
     - engine/tools/asset-core/src/import/GltfImporter.cpp
@@ -324,6 +327,10 @@ Action输出先写临时文件、校验hash/完整长度再原子发布；同key
 Planner输入是immutable blob、encoded/decoded/scratch、codec、bootstrap priority、asset/spatial/material/query affinity与原子activation closure；输出shard/u64 offset/length、paged locator与bootstrap pack。`[G42][Q42]`、`[RGB][ExactAlpha]`只作邻近，不耦合逻辑身份。任何重新编排只产生ReleaseID，不改Product/Blob，不重跑LOD/mip/编码；有界Geometry bundle assembly与CDN package planning分开。
 
 Planner比较首屏请求与bytes、overfetch、更新放大、目录开销和工作集，采用稳定分组/局部重排，不能全局排序导致一个新增资产改写全部shard。不跨优先级等待凑range；单巨大压缩流/全局必须预取的字典不符合随机读取。directory自身分页，bootstrap不含全Query/全Image items/全instances。
+
+2026-11-09容量纠正：16MiB是常规物理分片目标；不可拆分access unit超过目标时独占shard，仍不得超过既有writer/locator的64MiB硬上限。不为物理目标重跑LOD或改变Product/Blob字节；实际超硬上限必须由producer拆分。完整组装后允许显式`resumePublication`：从当前source snapshot绑定的已提交import-index/LOD/assembly receipts恢复，复用正常pipeline的authored cohort分组、字典和placement逻辑，缺项/变更直接失败，不隐式调用Native producer。发布实际消费的pack完整SHA、每block/shard认证和root原子发布继续执行。
+
+成本：本地打包与恢复glue，无新上游算法/codec。普通unit的排序、打包和IO成本不变；大unit不再错误拒绝，单shard仍≤64MiB，既有两个prepare槽和durability背压不变，不扩大硬buffer上界。恢复只读receipt及prototype字典，省去未被发布消费的中间LOD重读/计算；pack读取、哈希、最终shard读写、coverage/独立验证不省略。实际0/50/100%缓存完整时，显式恢复分别拒绝/拒绝/复用；不以缺失缓存回退重算。
 
 保留206/Content-Range、identity Content-Encoding、长度/范围/hash验证、取消合并、先信用后allocation。Node publisher以流式hash/copy避免整blob反复readFile；Runtime仍沿既有Worker/lease/FrameGraph命令，不增加独立frame submit。发布顺序为全部immutable依赖→不可变Release root→最后切换小入口；中止保持旧成功root，回退只选择旧完整Release，不搭旧格式adapter。
 

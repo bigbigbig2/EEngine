@@ -3,10 +3,12 @@ import { resolve, join } from "node:path";
 import { pathToFileURL } from "node:url";
 import { readOfflineCatalog } from "./offline-asset-catalog.mjs";
 import { compileOfflineGeometry, prepareOfflineGeometry } from "./compile-offline-geometry.mjs";
+import { readAssembledOfflineGeometry } from "./offline-assembled-geometry.mjs";
 import { canonicalJson, hashFile } from "./asset-compiler-store.mjs";
 import { writeAssetSizeReport } from "./asset-size-accounting.mjs";
 import { compileAssetRelease } from "./compile-asset-release.mjs";
 import { OfflineReleaseVerificationSession } from "./offline-release-verifier.mjs";
+import { NATIVE_COOKER_PATH } from "./native-compiler.mjs";
 
 const GiB = 1024 ** 3;
 async function atomicJson(path, value) {
@@ -18,6 +20,8 @@ async function atomicJson(path, value) {
 export async function cookRangeScene(options) {
   if (options.checkpoint && options.prepareCheckpoint)
     throw new Error("Choose checkpoint assembly or preparation, not both");
+  if (options.resumePublication && (options.checkpoint || options.prepareCheckpoint || options.mesh !== undefined))
+    throw new Error("Publication resume requires the complete already assembled scene, without a checkpoint/mesh override");
   const input = resolve(options.input),
     output = resolve(options.output);
   await mkdir(output, { recursive: true });
@@ -52,7 +56,11 @@ export async function cookRangeScene(options) {
       };
     }
     let stageStarted = performance.now();
-    const compiled = await compileOfflineGeometry({ ...options, input, output, catalog, mesh });
+    const compiled = options.resumePublication
+      ? await readAssembledOfflineGeometry({
+          ...options, output, catalog, cookerHash: await hashFile(options.cooker ?? NATIVE_COOKER_PATH, options.signal)
+        })
+      : await compileOfflineGeometry({ ...options, input, output, catalog, mesh });
     stages.geometryPipelineMs = performance.now() - stageStarted;
     const tasks = catalog.tasks.filter((task) => mesh === undefined || task.mesh === mesh);
     const source = {
@@ -72,6 +80,7 @@ export async function cookRangeScene(options) {
     const report = {
       source,
       fullScene,
+      geometryPipelineMode: options.resumePublication ? "restore-assembled" : "compile",
       selection: [...new Set(tasks.map((task) => task.mesh))],
       instances: compiled.modelPlacements.length,
       jobs: compiled.jobs,
@@ -121,12 +130,16 @@ if (process.argv[1] && import.meta.url === pathToFileURL(resolve(process.argv[1]
   const [input, output, ...args] = process.argv.slice(2);
   if (!input || !output)
     throw new Error(
-      "Usage: node cook-range-gltf-scene.mjs <scene.gltf> <output> [--mesh largest|index] [--memory-gib N] [--domain-gib N] [--cas directory] [--prepare-checkpoint file | --checkpoint file]"
+      "Usage: node cook-range-gltf-scene.mjs <scene.gltf> <output> [--mesh largest|index] [--memory-gib N] [--domain-gib N] [--cas directory] [--prepare-checkpoint file | --checkpoint file | --resume-publication]"
     );
   const options = { input, output };
   for (let index = 0; index < args.length; index++) {
     const option = args[index],
-      value = args[++index];
+      value = option === "--resume-publication" ? undefined : args[++index];
+    if (option === "--resume-publication") {
+      options.resumePublication = true;
+      continue;
+    }
     if (value === undefined) throw new Error(`Missing value for ${option}`);
     if (option === "--mesh") options.mesh = value;
     else if (option === "--memory-gib") options.memoryLimit = Number(value) * GiB;

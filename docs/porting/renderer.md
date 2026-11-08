@@ -2752,6 +2752,8 @@ PBRT真实源码与LICENSE、Falcor两个stage及许可均在本轮核对，下�
 
 本轮直接复用固定Native OEGPACK5/Query4/Exact payload、原CAS SHA/receipt和现有Material/Instance/ReleaseLocator ABI；没有新增外部算法或更换其既有revision/license。改动属于本地I/O/调度glue。compile-asset-release::pack页范围→AssetCompilerStore::{admitPackedSource,registerSlice,blobSource}→asset-package-planner shard stream→offline-release-verifier；保留完整parent hash、实际slice length/SHA、shard所有权/整文件hash、全部typed依赖和root原子发布，只删除中间逐页文件往返及重复扫描。
 
+2026-11-09分片容量纠正仍为Local工程集成：`package-access-units::packAssetAccessUnits`区分正常16MiB目标与原64MiB硬界，超目标unit独占shard，绝不重编码或修改产品身份；`offline-assembled-geometry::readAssembledOfflineGeometry`用既有source index、checkpoint认证、prototype merge与placement算法恢复完整pipeline，`cohortOfflineGeometry`与fresh producer共享同一分组。没有新增上游算法、revision/license或adoption声明；原完整pack/block/shard/Query/源覆盖验证保留，真实续跑状态见既有执行§26.2。
+
 原verify-offline-scene的WASM decode→Query verify→resident属性→source primitive唯一性/完整性→placement stable IDs与实例总量，分别映射到offline-geometry-verifier、offline-geometry-worker-pool和唯一主线程汇总；独立产品拥有独立leafCoverage，无共享coverage竞争。asset-size-geometry::inspectGeometryPack原算法直接复用，经offline-geometry-inspector的有界range reader并行执行，全部numeric统计/remarks按原产品顺序合并。没有省略分支、降精度或用便宜检查代替decode。test-only offline-verifier-oracle保留原串行完整检查作为调度回归oracle，不作为生产fallback；原单文件SHA256为 f381fb0fa439f9b46cb1adfce6a506a6f6d24567d72c3c686142cba0ac5bf432。
 
 适配：最多13CPU workers、4路发布I/O、每worker最多128MiB/4MiB窗口、失效/异常时取消并排空；既有group/prototype/placement算法抽到offline-geometry-products供producer与发布恢复共同使用。格式/BlockID/逻辑产品与物理发布结果的小输入字节一致通过；完整Zorah发布与全页验证已于2026-11-06完成；没有同条件基线，不声明净提速。来源状态仍为Local集成，不晋级上游adoption，见[执行§26](../implementation/eengine-offline-asset-compiler-execution-2026-11.md#offline-parallel-publication-execution)。

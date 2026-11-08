@@ -82,6 +82,23 @@ test("small adjacent extents are aggregated, physical reordering preserves deplo
   assert.ok(!(await readdir(join(output, "shards"))).some((name) => name.endsWith(".partial")));
 });
 
+test("a Blob larger than the layout target survives publication, locator validation and full hash verification", async () => {
+  const root = await mkdtemp(join(tmpdir(), "package-large-unit-"));
+  const fixture = await records(root), output = join(root, "release");
+  const payload = Buffer.alloc(20255488, 37);
+  const large = await fixture.store.putBytes(payload);
+  fixture.blobs.push({ ...large, kind: "geometry", priority: 1, dependencyGroup: "large" });
+  const result = await planAssetRelease({ output, ...fixture });
+  const row = result.rows.find((row) => row.id === large.id);
+  assert.equal(row.bytes, payload.length);
+  assert.equal(BigInt(row.offset), 0n);
+  assert.equal(BigInt(row.objectBytes), BigInt(payload.length));
+  assert.deepEqual(await readFile(join(output, row.uri)), payload);
+  const verified = await verifyAssetRelease(output);
+  assert.equal(verified.root.releaseId, result.root.releaseId);
+  assert.equal(verified.rows.find((row) => row.id === large.id).bytes, payload.length);
+});
+
 test("failed late publication retains the old root, drains work and permits a full retry", async () => {
   const root = await mkdtemp(join(tmpdir(), "package-atomic-"));
   const fixture = await records(root),
