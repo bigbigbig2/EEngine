@@ -1,0 +1,1096 @@
+{
+  "marks": {
+    "begin": {
+      "args": {
+        "data": {
+          "callTime": 792288839414,
+          "navigationId": "89CAEBC21BD20D202B825C6D6D3A753C",
+          "sampleTraceId": 3108661041146043,
+          "startTime": 37917.22000002861
+        }
+      },
+      "cat": "blink.user_timing",
+      "name": "EEnginePerf/window-start",
+      "ph": "I",
+      "pid": 56460,
+      "s": "t",
+      "tid": 63928,
+      "ts": 792288839402,
+      "tts": 12497591
+    },
+    "end": {
+      "args": {
+        "data": {
+          "callTime": 792304924414,
+          "navigationId": "89CAEBC21BD20D202B825C6D6D3A753C",
+          "sampleTraceId": 3108661041069810,
+          "startTime": 54002.23000001907
+        }
+      },
+      "cat": "blink.user_timing",
+      "name": "EEnginePerf/window-end",
+      "ph": "I",
+      "pid": 56460,
+      "s": "t",
+      "tid": 63928,
+      "ts": 792304924412,
+      "tts": 16327182
+    }
+  },
+  "durationMs": 16085.01,
+  "sampleMs": 16084.973,
+  "top": [
+    {
+      "key": "(idle)||0",
+      "selfMs": 12089.061,
+      "percent": 75.15748394479742
+    },
+    {
+      "key": "(program)||0",
+      "selfMs": 1646.099,
+      "percent": 10.23376912102992
+    },
+    {
+      "key": "observe|http://localhost:5173/@fs/D:/code/EEngine%20-%20%E5%89%AF%E6%9C%AC/engine/src/gpu/VirtualTextureResidency.ts|592",
+      "selfMs": 269.772,
+      "percent": 1.677167875880177
+    },
+    {
+      "key": "reconcileDemand|http://localhost:5173/@fs/D:/code/EEngine%20-%20%E5%89%AF%E6%9C%AC/engine/src/gpu/VirtualTextureResidency.ts|667",
+      "selfMs": 184.061,
+      "percent": 1.1443040656642693
+    },
+    {
+      "key": "|http://localhost:5173/@fs/D:/code/EEngine%20-%20%E5%89%AF%E6%9C%AC/engine/src/gpu/VirtualTextureResidency.ts|704",
+      "selfMs": 96.797,
+      "percent": 0.6017852812062539
+    },
+    {
+      "key": "(garbage collector)||0",
+      "selfMs": 80.823,
+      "percent": 0.5024751984352104
+    },
+    {
+      "key": "beginComputePass||0",
+      "selfMs": 70.96,
+      "percent": 0.4411570973728088
+    },
+    {
+      "key": "encodeDescriptorValue|http://localhost:5173/@fs/D:/code/EEngine%20-%20%E5%89%AF%E6%9C%AC/engine/src/gpu/GPUDescriptorCaches.ts|629",
+      "selfMs": 69.364,
+      "percent": 0.4312347928715827
+    },
+    {
+      "key": "admit|http://localhost:5173/@fs/D:/code/EEngine%20-%20%E5%89%AF%E6%9C%AC/engine/src/gpu/VirtualTextureResidency.ts|713",
+      "selfMs": 56.381,
+      "percent": 0.3505197055661828
+    },
+    {
+      "key": "writeBuffer||0",
+      "selfMs": 54.966,
+      "percent": 0.34172267494636144
+    },
+    {
+      "key": "configureTraversal|http://localhost:5173/@fs/D:/code/EEngine%20-%20%E5%89%AF%E6%9C%AC/engine/src/render/ViewGeometryExecution.ts|417",
+      "selfMs": 52.598,
+      "percent": 0.3270008597465473
+    },
+    {
+      "key": "|http://localhost:5173/@fs/D:/code/EEngine%20-%20%E5%89%AF%E6%9C%AC/engine/src/gpu/VirtualTextureResidency.ts|48",
+      "selfMs": 50.664,
+      "percent": 0.3149772150689964
+    },
+    {
+      "key": "prepare|http://localhost:5173/@fs/D:/code/EEngine%20-%20%E5%89%AF%E6%9C%AC/engine/src/render/GeometryTraversalFrustum.ts|126",
+      "selfMs": 49.217,
+      "percent": 0.30598124100052887
+    },
+    {
+      "key": "geometryTraversalPlan|http://localhost:5173/@fs/D:/code/EEngine%20-%20%E5%89%AF%E6%9C%AC/engine/src/render/GeometryTraversalPlan.ts|87",
+      "selfMs": 44.249,
+      "percent": 0.27509527059821615
+    },
+    {
+      "key": "create|http://localhost:5173/@fs/D:/code/EEngine%20-%20%E5%89%AF%E6%9C%AC/engine/src/gpu/GpuBindGroupResourceCache.ts|9",
+      "selfMs": 40.891,
+      "percent": 0.2542186424559121
+    },
+    {
+      "key": "createBindGroup||0",
+      "selfMs": 40.026,
+      "percent": 0.24884095235969622
+    },
+    {
+      "key": "lowerBound|http://localhost:5173/@fs/D:/code/EEngine%20-%20%E5%89%AF%E6%9C%AC/engine/src/gpu/GPUTextureAllocator.ts|203",
+      "selfMs": 36.654,
+      "percent": 0.22787728645860955
+    },
+    {
+      "key": "setBindGroup||0",
+      "selfMs": 30.326,
+      "percent": 0.18853621948883595
+    },
+    {
+      "key": "state|http://localhost:5173/@fs/D:/code/EEngine%20-%20%E5%89%AF%E6%9C%AC/engine/src/gpu/VirtualTextureResidency.ts|1034",
+      "selfMs": 28.154,
+      "percent": 0.1750329329119794
+    },
+    {
+      "key": "executeCompiled|http://localhost:5173/@fs/D:/code/EEngine%20-%20%E5%89%AF%E6%9C%AC/engine/src/framegraph/FrameGraph.ts|929",
+      "selfMs": 27.476,
+      "percent": 0.17081781859378936
+    },
+    {
+      "key": "beginRenderPass||0",
+      "selfMs": 25.954,
+      "percent": 0.1613555708175575
+    },
+    {
+      "key": "mapCompletedSlot|http://localhost:5173/@fs/D:/code/EEngine%20-%20%E5%89%AF%E6%9C%AC/engine/src/gpu/GeometryDemandReadbackRing.ts|173",
+      "selfMs": 22.624,
+      "percent": 0.14065301819281883
+    },
+    {
+      "key": "DescriptorKey|http://localhost:5173/@fs/D:/code/EEngine%20-%20%E5%89%AF%E6%9C%AC/engine/src/gpu/GPUDescriptorCaches.ts|142",
+      "selfMs": 21.531,
+      "percent": 0.13385785602499925
+    },
+    {
+      "key": "validateProfiles|http://localhost:5173/@fs/D:/code/EEngine%20-%20%E5%89%AF%E6%9C%AC/engine/src/render/surface/NativeSurface.ts|443",
+      "selfMs": 20.481,
+      "percent": 0.12733002411629787
+    },
+    {
+      "key": "setPipeline||0",
+      "selfMs": 20.129,
+      "percent": 0.12514164618119036
+    },
+    {
+      "key": "|http://localhost:5173/@fs/D:/code/EEngine%20-%20%E5%89%AF%E6%9C%AC/engine/src/gpu/GeometryDemandReadbackRing.ts|89",
+      "selfMs": 20.036,
+      "percent": 0.12456346678356252
+    },
+    {
+      "key": "viewDescriptorKey|http://localhost:5173/@fs/D:/code/EEngine%20-%20%E5%89%AF%E6%9C%AC/engine/src/gpu/GPUTextureContext.ts|189",
+      "selfMs": 19.655,
+      "percent": 0.12219479634811944
+    },
+    {
+      "key": "outside|http://localhost:5173/@fs/D:/code/EEngine%20-%20%E5%89%AF%E6%9C%AC/engine/src/render/GeometryTraversalFrustum.ts|150",
+      "selfMs": 19.356,
+      "percent": 0.1203359184998321
+    },
+    {
+      "key": "renderFrame|http://localhost:5173/@fs/D:/code/EEngine%20-%20%E5%89%AF%E6%9C%AC/engine/src/render/pipeline/RendererCore.ts|2613",
+      "selfMs": 16.779,
+      "percent": 0.1043147539010479
+    },
+    {
+      "key": "begin|http://localhost:5173/@fs/D:/code/EEngine%20-%20%E5%89%AF%E6%9C%AC/engine/src/render/ViewGeometryExecution.ts|684",
+      "selfMs": 16.161,
+      "percent": 0.10047265854906938
+    },
+    {
+      "key": "now|http://localhost:5173/@fs/D:/code/EEngine%20-%20%E5%89%AF%E6%9C%AC/engine/src/gpu/GPUTextureAllocator.ts|287",
+      "selfMs": 15.952,
+      "percent": 0.09917330915009928
+    },
+    {
+      "key": "get|http://localhost:5173/@fs/D:/code/EEngine%20-%20%E5%89%AF%E6%9C%AC/engine/src/framegraph/FrameGraph.ts|283",
+      "selfMs": 15.228,
+      "percent": 0.09467221362448044
+    },
+    {
+      "key": "isGpuBufferBinding|http://localhost:5173/@fs/D:/code/EEngine%20-%20%E5%89%AF%E6%9C%AC/engine/src/gpu/GpuBindGroupResourceCache.ts|124",
+      "selfMs": 14.897,
+      "percent": 0.09261439232754695
+    },
+    {
+      "key": "submit||0",
+      "selfMs": 14.099,
+      "percent": 0.08765324007693392
+    },
+    {
+      "key": "getMappedRange||0",
+      "selfMs": 13.818,
+      "percent": 0.08590626791851003
+    },
+    {
+      "key": "|http://localhost:5173/@fs/D:/code/EEngine%20-%20%E5%89%AF%E6%9C%AC/engine/src/gpu/VirtualTextureResidency.ts|730",
+      "selfMs": 13.236,
+      "percent": 0.08228798394625841
+    },
+    {
+      "key": "unmap||0",
+      "selfMs": 13.231,
+      "percent": 0.08225689903240746
+    },
+    {
+      "key": "prepareFrameNow|http://localhost:5173/@fs/D:/code/EEngine%20-%20%E5%89%AF%E6%9C%AC/engine/src/render/surface/NativeSurface.ts|235",
+      "selfMs": 12.84,
+      "percent": 0.07982605876926246
+    },
+    {
+      "key": "getCurrentTexture||0",
+      "selfMs": 12.787,
+      "percent": 0.0794965586824423
+    },
+    {
+      "key": "poll|http://localhost:5173/@fs/D:/code/EEngine%20-%20%E5%89%AF%E6%9C%AC/engine/src/gpu/GeometryDemandReadbackRing.ts|80",
+      "selfMs": 12.109,
+      "percent": 0.07528144436425227
+    },
+    {
+      "key": "packVsmProjection|http://localhost:5173/@fs/D:/code/EEngine%20-%20%E5%89%AF%E6%9C%AC/engine/src/render/vsm/VsmProjection.ts|86",
+      "selfMs": 11.563,
+      "percent": 0.07188697177172756
+    },
+    {
+      "key": "createBuffer||0",
+      "selfMs": 11.48,
+      "percent": 0.07137096220180164
+    },
+    {
+      "key": "get|http://localhost:5173/@fs/D:/code/EEngine%20-%20%E5%89%AF%E6%9C%AC/engine/src/framegraph/FrameGraph.ts|184",
+      "selfMs": 11.149,
+      "percent": 0.06931314090486818
+    },
+    {
+      "key": "prepare|http://localhost:5173/@fs/D:/code/EEngine%20-%20%E5%89%AF%E6%9C%AC/engine/src/render/lighting/LocalLightWorkGenerator.ts|217",
+      "selfMs": 9.996,
+      "percent": 0.06214495977083704
+    },
+    {
+      "key": "mapAsync||0",
+      "selfMs": 9.707,
+      "percent": 0.06034825175025161
+    },
+    {
+      "key": "obtainView|http://localhost:5173/@fs/D:/code/EEngine%20-%20%E5%89%AF%E6%9C%AC/engine/src/gpu/GPUTextureContext.ts|89",
+      "selfMs": 9.615,
+      "percent": 0.05977628933539397
+    },
+    {
+      "key": "createNativeTextureView|http://localhost:5173/@fs/D:/code/EEngine%20-%20%E5%89%AF%E6%9C%AC/engine/src/gpu/GPUTextureDescriptors.ts|139",
+      "selfMs": 9.492,
+      "percent": 0.05901160045466039
+    },
+    {
+      "key": "evidence|http://localhost:5173/@fs/D:/code/EEngine%20-%20%E5%89%AF%E6%9C%AC/engine/src/gpu/VirtualTextureResidency.ts|1051",
+      "selfMs": 9.196,
+      "percent": 0.057171373554683616
+    },
+    {
+      "key": "renderEnvelope|http://localhost:5173/@fs/D:/code/EEngine%20-%20%E5%89%AF%E6%9C%AC/engine/src/render/GeometryTraversalFrustum.ts|9",
+      "selfMs": 9.088,
+      "percent": 0.05649993941550291
+    },
+    {
+      "key": "beginNativeComputePass|http://localhost:5173/@fs/D:/code/EEngine%20-%20%E5%89%AF%E6%9C%AC/engine/src/devtools/NativeScopes.ts|21",
+      "selfMs": 8.961,
+      "percent": 0.055710382603688546
+    },
+    {
+      "key": "|http://localhost:5173/@fs/D:/code/EEngine%20-%20%E5%89%AF%E6%9C%AC/engine/src/render/surface/NativeSurface.ts|479",
+      "selfMs": 8.536,
+      "percent": 0.05306816492635704
+    },
+    {
+      "key": "recordResidencyFeedback|http://localhost:5173/@fs/D:/code/EEngine%20-%20%E5%89%AF%E6%9C%AC/engine/src/gpu/GeometryPageStreamingRuntime.ts|885",
+      "selfMs": 8.324,
+      "percent": 0.051750164579076385
+    },
+    {
+      "key": "|http://localhost:5173/@fs/D:/code/EEngine%20-%20%E5%89%AF%E6%9C%AC/engine/src/gpu/VirtualTextureResidency.ts|703",
+      "selfMs": 8.212,
+      "percent": 0.051053862508814905
+    },
+    {
+      "key": "pump|http://localhost:5173/@fs/D:/code/EEngine%20-%20%E5%89%AF%E6%9C%AC/engine/src/gpu/VirtualTextureResidency.ts|747",
+      "selfMs": 8.064,
+      "percent": 0.050133749058826525
+    },
+    {
+      "key": "copyBufferToBuffer||0",
+      "selfMs": 8,
+      "percent": 0.04973586216153425
+    },
+    {
+      "key": "beginNativeRenderPass|http://localhost:5173/@fs/D:/code/EEngine%20-%20%E5%89%AF%E6%9C%AC/engine/src/devtools/NativeScopes.ts|26",
+      "selfMs": 7.556,
+      "percent": 0.046975521811569096
+    },
+    {
+      "key": "poll|http://localhost:5173/@fs/D:/code/EEngine%20-%20%E5%89%AF%E6%9C%AC/engine/src/gpu/GeometryDemandReadbackRing.ts|233",
+      "selfMs": 7.205,
+      "percent": 0.04479336085923178
+    },
+    {
+      "key": "validate|http://localhost:5173/@fs/D:/code/EEngine%20-%20%E5%89%AF%E6%9C%AC/engine/src/render/surface/NativeSurface.ts|345",
+      "selfMs": 7.153,
+      "percent": 0.04447007775518181
+    },
+    {
+      "key": "mat4Invert|http://localhost:5173/@fs/D:/code/EEngine%20-%20%E5%89%AF%E6%9C%AC/engine/src/core/math/Mat4.ts|10",
+      "selfMs": 7.122,
+      "percent": 0.044277351289305864
+    },
+    {
+      "key": "|http://localhost:5173/@fs/D:/code/EEngine%20-%20%E5%89%AF%E6%9C%AC/engine/src/render/pipeline/RendererCore.ts|3369",
+      "selfMs": 7.122,
+      "percent": 0.044277351289305864
+    }
+  ],
+  "displayProxy": {
+    "n": 510,
+    "p50": 27.785,
+    "p95": 41.678,
+    "p99": 41.74,
+    "max": 55.518
+  },
+  "displayNote": "Chrome compositor Display::FrameDisplayed; deduplicated timestamps; browser/display events, not exact EEngine frame scanout or input-to-photon",
+  "gc": [
+    {
+      "name": "V8.GC_MC_BACKGROUND_MARKING",
+      "pid": 56460,
+      "tid": 61884,
+      "ms": 22.602
+    },
+    {
+      "name": "V8.GC_MC_BACKGROUND_MARKING",
+      "pid": 56460,
+      "tid": 55200,
+      "ms": 22.247
+    },
+    {
+      "name": "V8.GC_MC_BACKGROUND_MARKING",
+      "pid": 56460,
+      "tid": 46052,
+      "ms": 22.07
+    },
+    {
+      "name": "V8.GC_MC_BACKGROUND_MARKING",
+      "pid": 56460,
+      "tid": 51012,
+      "ms": 22.033
+    },
+    {
+      "name": "V8.GC_MC_BACKGROUND_MARKING",
+      "pid": 56460,
+      "tid": 53980,
+      "ms": 22.002
+    },
+    {
+      "name": "V8.GC_MC_BACKGROUND_MARKING",
+      "pid": 56460,
+      "tid": 26500,
+      "ms": 21.66
+    },
+    {
+      "name": "V8.GC_MC_BACKGROUND_MARKING",
+      "pid": 56460,
+      "tid": 53980,
+      "ms": 14.572
+    },
+    {
+      "name": "V8.GC_MC_BACKGROUND_MARKING",
+      "pid": 56460,
+      "tid": 26500,
+      "ms": 14.555
+    },
+    {
+      "name": "V8.GC_MC_BACKGROUND_MARKING",
+      "pid": 56460,
+      "tid": 46052,
+      "ms": 14.528
+    },
+    {
+      "name": "V8.GC_MC_BACKGROUND_MARKING",
+      "pid": 56460,
+      "tid": 51012,
+      "ms": 14.515
+    },
+    {
+      "name": "V8.GC_MC_BACKGROUND_MARKING",
+      "pid": 56460,
+      "tid": 61884,
+      "ms": 14.282
+    },
+    {
+      "name": "V8.GC_MC_BACKGROUND_MARKING",
+      "pid": 56460,
+      "tid": 11184,
+      "ms": 12.8
+    },
+    {
+      "name": "MajorGC",
+      "pid": 56460,
+      "tid": 63928,
+      "ms": 12.574
+    },
+    {
+      "name": "V8.GCFinalizeMC",
+      "pid": 56460,
+      "tid": 63928,
+      "ms": 12.528
+    },
+    {
+      "name": "V8.GC_MC_BACKGROUND_MARKING",
+      "pid": 56460,
+      "tid": 9316,
+      "ms": 12.514
+    },
+    {
+      "name": "V8.GC_MARK_COMPACTOR",
+      "pid": 56460,
+      "tid": 63928,
+      "ms": 12.514
+    },
+    {
+      "name": "MajorGC",
+      "pid": 56460,
+      "tid": 63928,
+      "ms": 11.082
+    },
+    {
+      "name": "V8.GCFinalizeMC",
+      "pid": 56460,
+      "tid": 63928,
+      "ms": 11.04
+    },
+    {
+      "name": "V8.GC_MARK_COMPACTOR",
+      "pid": 56460,
+      "tid": 63928,
+      "ms": 11.028
+    },
+    {
+      "name": "V8.GC_MC_BACKGROUND_MARKING",
+      "pid": 56460,
+      "tid": 26464,
+      "ms": 8.655
+    },
+    {
+      "name": "V8.GC_MC_EVACUATE",
+      "pid": 56460,
+      "tid": 63928,
+      "ms": 4.312
+    },
+    {
+      "name": "V8.GC_MC_BACKGROUND_SWEEPING",
+      "pid": 56460,
+      "tid": 55200,
+      "ms": 4.285
+    },
+    {
+      "name": "V8.GC_MC_BACKGROUND_SWEEPING",
+      "pid": 56460,
+      "tid": 51012,
+      "ms": 4.284
+    },
+    {
+      "name": "V8.GC_MC_BACKGROUND_SWEEPING",
+      "pid": 56460,
+      "tid": 46052,
+      "ms": 4.27
+    },
+    {
+      "name": "V8.GC_MC_BACKGROUND_SWEEPING",
+      "pid": 56460,
+      "tid": 53980,
+      "ms": 4.252
+    },
+    {
+      "name": "V8.GC_MC_BACKGROUND_SWEEPING",
+      "pid": 56460,
+      "tid": 21404,
+      "ms": 4.169
+    },
+    {
+      "name": "V8.GC_MC_BACKGROUND_SWEEPING",
+      "pid": 56460,
+      "tid": 21404,
+      "ms": 3.383
+    },
+    {
+      "name": "V8.GC_MC_BACKGROUND_SWEEPING",
+      "pid": 56460,
+      "tid": 61884,
+      "ms": 3.37
+    },
+    {
+      "name": "V8.GC_MC_BACKGROUND_SWEEPING",
+      "pid": 56460,
+      "tid": 46052,
+      "ms": 3.359
+    },
+    {
+      "name": "V8.GC_MC_BACKGROUND_SWEEPING",
+      "pid": 56460,
+      "tid": 51012,
+      "ms": 3.344
+    }
+  ],
+  "tasks": [
+    {
+      "name": "ThreadControllerImpl::RunTask",
+      "pid": 56460,
+      "tid": 63928,
+      "ms": 165.519,
+      "at": 16084.533
+    },
+    {
+      "name": "ThreadPool_RunTask",
+      "pid": 56460,
+      "tid": 55200,
+      "ms": 44.996,
+      "at": 13311.776
+    },
+    {
+      "name": "ThreadPool_RunTask",
+      "pid": 56460,
+      "tid": 55200,
+      "ms": 38.248,
+      "at": 3266.928
+    },
+    {
+      "name": "ThreadPool_RunTask",
+      "pid": 56460,
+      "tid": 55200,
+      "ms": 38.077,
+      "at": 7630.24
+    },
+    {
+      "name": "ThreadPool_RunTask",
+      "pid": 56460,
+      "tid": 55200,
+      "ms": 30.803,
+      "at": 4460.583
+    },
+    {
+      "name": "ThreadPool_RunTask",
+      "pid": 56460,
+      "tid": 61884,
+      "ms": 22.612,
+      "at": 12978.695
+    },
+    {
+      "name": "ThreadPool_RunTask",
+      "pid": 56460,
+      "tid": 55200,
+      "ms": 22.264,
+      "at": 12978.681
+    },
+    {
+      "name": "ThreadPool_RunTask",
+      "pid": 56460,
+      "tid": 46052,
+      "ms": 22.081,
+      "at": 12978.702
+    },
+    {
+      "name": "ThreadPool_RunTask",
+      "pid": 56460,
+      "tid": 51012,
+      "ms": 22.042,
+      "at": 12978.71
+    },
+    {
+      "name": "ThreadPool_RunTask",
+      "pid": 56460,
+      "tid": 53980,
+      "ms": 22.012,
+      "at": 12978.701
+    },
+    {
+      "name": "ThreadPool_RunTask",
+      "pid": 56460,
+      "tid": 26500,
+      "ms": 21.669,
+      "at": 12979.113
+    },
+    {
+      "name": "ThreadPool_RunTask",
+      "pid": 13920,
+      "tid": 54088,
+      "ms": 17.09,
+      "at": 1849.553
+    },
+    {
+      "name": "ThreadPool_RunTask",
+      "pid": 13920,
+      "tid": 67532,
+      "ms": 16.524,
+      "at": 6853.858
+    },
+    {
+      "name": "ThreadPool_RunTask",
+      "pid": 56460,
+      "tid": 53980,
+      "ms": 14.59,
+      "at": 7674.969
+    },
+    {
+      "name": "ThreadPool_RunTask",
+      "pid": 56460,
+      "tid": 26500,
+      "ms": 14.572,
+      "at": 7674.999
+    },
+    {
+      "name": "ThreadPool_RunTask",
+      "pid": 56460,
+      "tid": 46052,
+      "ms": 14.549,
+      "at": 7674.978
+    },
+    {
+      "name": "ThreadPool_RunTask",
+      "pid": 56460,
+      "tid": 51012,
+      "ms": 14.537,
+      "at": 7674.979
+    },
+    {
+      "name": "ThreadPool_RunTask",
+      "pid": 56460,
+      "tid": 61884,
+      "ms": 14.287,
+      "at": 7675.245
+    },
+    {
+      "name": "ThreadControllerImpl::RunTask",
+      "pid": 46064,
+      "tid": 65032,
+      "ms": 14.161,
+      "at": 2961.135
+    },
+    {
+      "name": "ThreadControllerImpl::RunTask",
+      "pid": 46064,
+      "tid": 65032,
+      "ms": 14.137,
+      "at": 11665.016
+    }
+  ],
+  "threads": [
+    {
+      "args": {
+        "name": "swapper"
+      },
+      "cat": "__metadata",
+      "name": "thread_name",
+      "ph": "M",
+      "pid": 0,
+      "tid": 0,
+      "ts": 0
+    },
+    {
+      "args": {
+        "name": "Compositor"
+      },
+      "cat": "__metadata",
+      "name": "thread_name",
+      "ph": "M",
+      "pid": 56460,
+      "tid": 62612,
+      "ts": 0
+    },
+    {
+      "args": {
+        "name": "CrRendererMain"
+      },
+      "cat": "__metadata",
+      "name": "thread_name",
+      "ph": "M",
+      "pid": 56460,
+      "tid": 63928,
+      "ts": 0
+    },
+    {
+      "args": {
+        "name": "Chrome_IOThread"
+      },
+      "cat": "__metadata",
+      "name": "thread_name",
+      "ph": "M",
+      "pid": 13920,
+      "tid": 2400,
+      "ts": 0
+    },
+    {
+      "args": {
+        "name": "PerfettoTrace"
+      },
+      "cat": "__metadata",
+      "name": "thread_name",
+      "ph": "M",
+      "pid": 13920,
+      "tid": 63064,
+      "ts": 0
+    },
+    {
+      "args": {
+        "name": "ThreadPoolBackgroundWorker"
+      },
+      "cat": "__metadata",
+      "name": "thread_name",
+      "ph": "M",
+      "pid": 13920,
+      "tid": 27972,
+      "ts": 0
+    },
+    {
+      "args": {
+        "name": "CrBrowserMain"
+      },
+      "cat": "__metadata",
+      "name": "thread_name",
+      "ph": "M",
+      "pid": 13920,
+      "tid": 66624,
+      "ts": 0
+    },
+    {
+      "args": {
+        "name": "PerfettoTrace"
+      },
+      "cat": "__metadata",
+      "name": "thread_name",
+      "ph": "M",
+      "pid": 46064,
+      "tid": 66576,
+      "ts": 0
+    },
+    {
+      "args": {
+        "name": "Chrome_ChildIOThread"
+      },
+      "cat": "__metadata",
+      "name": "thread_name",
+      "ph": "M",
+      "pid": 46064,
+      "tid": 64952,
+      "ts": 0
+    },
+    {
+      "args": {
+        "name": "DedicatedWorker thread"
+      },
+      "cat": "__metadata",
+      "name": "thread_name",
+      "ph": "M",
+      "pid": 56460,
+      "tid": 62752,
+      "ts": 0
+    },
+    {
+      "args": {
+        "name": "DedicatedWorker thread"
+      },
+      "cat": "__metadata",
+      "name": "thread_name",
+      "ph": "M",
+      "pid": 56460,
+      "tid": 4428,
+      "ts": 0
+    },
+    {
+      "args": {
+        "name": "DedicatedWorker thread"
+      },
+      "cat": "__metadata",
+      "name": "thread_name",
+      "ph": "M",
+      "pid": 56460,
+      "tid": 41508,
+      "ts": 0
+    },
+    {
+      "args": {
+        "name": "Chrome_ChildIOThread"
+      },
+      "cat": "__metadata",
+      "name": "thread_name",
+      "ph": "M",
+      "pid": 56460,
+      "tid": 47640,
+      "ts": 0
+    },
+    {
+      "args": {
+        "name": "PerfettoTrace"
+      },
+      "cat": "__metadata",
+      "name": "thread_name",
+      "ph": "M",
+      "pid": 56460,
+      "tid": 43948,
+      "ts": 0
+    },
+    {
+      "args": {
+        "name": "DedicatedWorker thread"
+      },
+      "cat": "__metadata",
+      "name": "thread_name",
+      "ph": "M",
+      "pid": 56460,
+      "tid": 8968,
+      "ts": 0
+    },
+    {
+      "args": {
+        "name": "CrGpuMain"
+      },
+      "cat": "__metadata",
+      "name": "thread_name",
+      "ph": "M",
+      "pid": 46064,
+      "tid": 11212,
+      "ts": 0
+    },
+    {
+      "args": {
+        "name": "DevToolsPipeHandlerWriteThread"
+      },
+      "cat": "__metadata",
+      "name": "thread_name",
+      "ph": "M",
+      "pid": 13920,
+      "tid": 62124,
+      "ts": 0
+    },
+    {
+      "args": {
+        "name": "ThreadPoolForegroundWorker"
+      },
+      "cat": "__metadata",
+      "name": "thread_name",
+      "ph": "M",
+      "pid": 56460,
+      "tid": 53980,
+      "ts": 0
+    },
+    {
+      "args": {
+        "name": "ThreadPoolForegroundWorker"
+      },
+      "cat": "__metadata",
+      "name": "thread_name",
+      "ph": "M",
+      "pid": 56460,
+      "tid": 55200,
+      "ts": 0
+    },
+    {
+      "args": {
+        "name": "GpuVSyncThread"
+      },
+      "cat": "__metadata",
+      "name": "thread_name",
+      "ph": "M",
+      "pid": 46064,
+      "tid": 65032,
+      "ts": 0
+    },
+    {
+      "args": {
+        "name": "VizCompositorThread"
+      },
+      "cat": "__metadata",
+      "name": "thread_name",
+      "ph": "M",
+      "pid": 46064,
+      "tid": 63788,
+      "ts": 0
+    },
+    {
+      "args": {
+        "name": "ThreadPoolServiceThread"
+      },
+      "cat": "__metadata",
+      "name": "thread_name",
+      "ph": "M",
+      "pid": 56460,
+      "tid": 30728,
+      "ts": 0
+    },
+    {
+      "args": {
+        "name": "ThreadPoolForegroundWorker"
+      },
+      "cat": "__metadata",
+      "name": "thread_name",
+      "ph": "M",
+      "pid": 56460,
+      "tid": 61884,
+      "ts": 0
+    },
+    {
+      "args": {
+        "name": "ThreadPoolForegroundWorker"
+      },
+      "cat": "__metadata",
+      "name": "thread_name",
+      "ph": "M",
+      "pid": 56460,
+      "tid": 51012,
+      "ts": 0
+    },
+    {
+      "args": {
+        "name": "ThreadPoolForegroundWorker"
+      },
+      "cat": "__metadata",
+      "name": "thread_name",
+      "ph": "M",
+      "pid": 56460,
+      "tid": 21404,
+      "ts": 0
+    },
+    {
+      "args": {
+        "name": "ThreadPoolForegroundWorker"
+      },
+      "cat": "__metadata",
+      "name": "thread_name",
+      "ph": "M",
+      "pid": 56460,
+      "tid": 46052,
+      "ts": 0
+    },
+    {
+      "args": {
+        "name": "ThreadPoolForegroundWorker"
+      },
+      "cat": "__metadata",
+      "name": "thread_name",
+      "ph": "M",
+      "pid": 56460,
+      "tid": 26500,
+      "ts": 0
+    },
+    {
+      "args": {
+        "name": "ThreadPoolForegroundWorker"
+      },
+      "cat": "__metadata",
+      "name": "thread_name",
+      "ph": "M",
+      "pid": 56460,
+      "tid": 11184,
+      "ts": 0
+    },
+    {
+      "args": {
+        "name": "ThreadPoolForegroundWorker"
+      },
+      "cat": "__metadata",
+      "name": "thread_name",
+      "ph": "M",
+      "pid": 56460,
+      "tid": 9316,
+      "ts": 0
+    },
+    {
+      "args": {
+        "name": "ThreadPoolForegroundWorker"
+      },
+      "cat": "__metadata",
+      "name": "thread_name",
+      "ph": "M",
+      "pid": 56460,
+      "tid": 2288,
+      "ts": 0
+    },
+    {
+      "args": {
+        "name": "ThreadPoolForegroundWorker"
+      },
+      "cat": "__metadata",
+      "name": "thread_name",
+      "ph": "M",
+      "pid": 56460,
+      "tid": 26464,
+      "ts": 0
+    },
+    {
+      "args": {
+        "name": "ThreadPoolServiceThread"
+      },
+      "cat": "__metadata",
+      "name": "thread_name",
+      "ph": "M",
+      "pid": 13920,
+      "tid": 47468,
+      "ts": 0
+    },
+    {
+      "args": {
+        "name": "ThreadPoolForegroundWorker"
+      },
+      "cat": "__metadata",
+      "name": "thread_name",
+      "ph": "M",
+      "pid": 13920,
+      "tid": 54088,
+      "ts": 0
+    },
+    {
+      "args": {
+        "name": "GpuWatchdog"
+      },
+      "cat": "__metadata",
+      "name": "thread_name",
+      "ph": "M",
+      "pid": 46064,
+      "tid": 60384,
+      "ts": 0
+    },
+    {
+      "args": {
+        "name": "ThreadPoolSingleThreadCOMSTASharedBackgroundBlocking"
+      },
+      "cat": "__metadata",
+      "name": "thread_name",
+      "ph": "M",
+      "pid": 13920,
+      "tid": 67532,
+      "ts": 0
+    },
+    {
+      "args": {
+        "name": "Renderer"
+      },
+      "cat": "__metadata",
+      "name": "process_name",
+      "ph": "M",
+      "pid": 56460,
+      "tid": 0,
+      "ts": 0
+    },
+    {
+      "args": {
+        "name": "Browser"
+      },
+      "cat": "__metadata",
+      "name": "process_name",
+      "ph": "M",
+      "pid": 13920,
+      "tid": 0,
+      "ts": 0
+    },
+    {
+      "args": {
+        "name": "GPU Process"
+      },
+      "cat": "__metadata",
+      "name": "process_name",
+      "ph": "M",
+      "pid": 46064,
+      "tid": 0,
+      "ts": 0
+    }
+  ]
+}

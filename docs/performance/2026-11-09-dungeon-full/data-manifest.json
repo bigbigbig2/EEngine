@@ -1,0 +1,729 @@
+{
+  "schema": "eengine-performance-archive-v1",
+  "measuredRevision": "c1c524f8105dc94bca382fd70dde3d4cd39b1a3a",
+  "tracked": [
+    {
+      "path": "analyze-marked.mjs",
+      "bytes": 2307,
+      "sha256": "f28ddf966b7cedd25887facad410bb669bedb20d9da9b4ce5c179c8e31b84585"
+    },
+    {
+      "path": "analyze-trace.mjs",
+      "bytes": 1469,
+      "sha256": "3fc42fa4baeccb886bc2854b2fed5a3cfeec34bfd5fb8256b8b6c1c06b3d3e84"
+    },
+    {
+      "path": "analyze.mjs",
+      "bytes": 5994,
+      "sha256": "21e219a80bacebf8f82e4a0a8abf7b2a6e9595f77b943722f50cd0c7fd4d0743"
+    },
+    {
+      "path": "browser-probe.mjs",
+      "bytes": 8112,
+      "sha256": "c07aa54e9ccbfe3a535eda1be1f3931998c34faeb7a1f8c3de0dcb347178bef6"
+    },
+    {
+      "path": "check-report.mjs",
+      "bytes": 1054,
+      "sha256": "6399fd12d6848f5b31c85837227689df5f58ee01619a1381bb5386516861e154"
+    },
+    {
+      "path": "conditions.json",
+      "bytes": 7506,
+      "sha256": "c469403624849c5a37b2621530fd7508021e2e85d33ce4328d71d054867e6598"
+    },
+    {
+      "path": "coverage-preflight.json",
+      "bytes": 1660,
+      "sha256": "d3e3ee3d467aeabd45ce3aae8f62302cf4f3c429608b47ba8bbf5429acbea744"
+    },
+    {
+      "path": "coverage-preflight.mjs",
+      "bytes": 1299,
+      "sha256": "8abd7df39c08b9817e35dfa8b4683c554b687fc40d8ccca0ddf239a87509cd89"
+    },
+    {
+      "path": "coverage-trajectories.json",
+      "bytes": 33076,
+      "sha256": "9148d1b8394c068a0a1af9d93eff207cff300a8627425f884d42e3353c920980"
+    },
+    {
+      "path": "create-report.mjs",
+      "bytes": 19801,
+      "sha256": "bcc7ac3be482b3ffe79b624f84003493b732ddcc1c0988949db49a62c5e88478"
+    },
+    {
+      "path": "gpu-collector.mjs",
+      "bytes": 1330,
+      "sha256": "27227d03a8206c5abb9c0c58d46bd7feaebe421a5955c96ed41cec4a068a339d"
+    },
+    {
+      "path": "gpu-frames.csv",
+      "bytes": 3005550,
+      "sha256": "f833e5cbf1320e0ad85673017deaff63cf281565c5ba28bc1c960b2cbcfe833d"
+    },
+    {
+      "path": "host-intervals.csv",
+      "bytes": 1072265,
+      "sha256": "f4d8078504ef58f758f569148a59a731945d246c5acc5ca29902b62d8dbdc4ea"
+    },
+    {
+      "path": "independent-detailed-summary.json",
+      "bytes": 43214,
+      "sha256": "221bde5b992908b7886e9aff662320cf63802dc8067d21ee7b88deb8728e77e8"
+    },
+    {
+      "path": "independent-orbit-passes.csv",
+      "bytes": 8135,
+      "sha256": "469c8fe3f57b54a934ee95dca85a37f92c0942287f49afee3eafb0c03d603d96"
+    },
+    {
+      "path": "independent-static-passes.csv",
+      "bytes": 6571,
+      "sha256": "357109d487e4e770b68db7810b8b31d2c7e95af3cc4258907beed755e1bb1dc2"
+    },
+    {
+      "path": "independent-summary.json",
+      "bytes": 26301,
+      "sha256": "f47f498945098a354360ec00b79891ca1876bd304603a59c1c9628ed5caa6869"
+    },
+    {
+      "path": "independent-timer.mjs",
+      "bytes": 2961,
+      "sha256": "fd07b85f5c08277fb69a692f3cd3e91e86697daa7cece975efe843d5d1b9963f"
+    },
+    {
+      "path": "inspect.mjs",
+      "bytes": 1730,
+      "sha256": "9da3e000f97fa1d51fc5251cc2f39c96bb94abda84803224d88dcc16c9ad7792"
+    },
+    {
+      "path": "main-near-view.png",
+      "bytes": 1074649,
+      "sha256": "846d678b9c4275c765e4069c9df97830558799667a8a7252fe2885d13c175488"
+    },
+    {
+      "path": "marked-trace-summary.json",
+      "bytes": 26157,
+      "sha256": "de707c0b5f2abc756b8b708f5d6090884d391df6fd8ef5370c4896bdd6fa21c4"
+    },
+    {
+      "path": "overhead-summary.json",
+      "bytes": 3733,
+      "sha256": "b3d7176faa9fec1f44bed02e23cd987fcd21045411bfc09ebb62501dab32f4e1"
+    },
+    {
+      "path": "preflight.mjs",
+      "bytes": 2061,
+      "sha256": "3ebf4756600879222bf4ac2f538ee12e2e04514ee1e747be8c8fc26eaedeaa9e"
+    },
+    {
+      "path": "render-report.mjs",
+      "bytes": 6100,
+      "sha256": "98beb81848fbaef5d94b217527ac7cee06b9be721fd4a06328795ac56755336e"
+    },
+    {
+      "path": "REPORT.html",
+      "bytes": 41759,
+      "sha256": "334a19a814f6174570f65f384f46e6cf7da75e585e8e66752d5d2ffb7cfa795e"
+    },
+    {
+      "path": "REPORT.md",
+      "bytes": 21079,
+      "sha256": "661d63ec1ac4cc21dface62f767b66e1bc50ead5f476a374dea6126099b5cd4d"
+    },
+    {
+      "path": "REPORT.pdf",
+      "bytes": 1543800,
+      "sha256": "854f3ecf11a4603a8648d01ff87498480a2b212f1322813d410e735dec16b12e"
+    },
+    {
+      "path": "run-extra.mjs",
+      "bytes": 3682,
+      "sha256": "53e35d6baa7095b7ce9129dd14f7d3af0fe02285a25f0f1271ea6e7dcdc8995b"
+    },
+    {
+      "path": "run-independent.mjs",
+      "bytes": 1916,
+      "sha256": "c4e7ea33ba61cd49f073718c3a2edbea99a0425957a1430f0a9fcb756aa2faa6"
+    },
+    {
+      "path": "run-marked-trace.mjs",
+      "bytes": 6672,
+      "sha256": "11b37e3ebcafbb3d18910e5ac673c466fc8270a16ce1fb0a7205a2e070c36854"
+    },
+    {
+      "path": "run-overhead.mjs",
+      "bytes": 2272,
+      "sha256": "f2a16cd510ad7196fd38720d0a8a54a0f89a8179bdfe12ed500b68c756722330"
+    },
+    {
+      "path": "run-recovery.mjs",
+      "bytes": 2275,
+      "sha256": "7d30e59c7d083b3acaf9303732c52137ae4fb6dea802228897c0d58218591057"
+    },
+    {
+      "path": "run.mjs",
+      "bytes": 6624,
+      "sha256": "2869dc562a06cf60d791c04e190edf0efe8e2f3c8cb0eca547f6fbe24dcfaed7"
+    },
+    {
+      "path": "runtime-map.json",
+      "bytes": 52545,
+      "sha256": "fddfbd45f2e3f6562b3bfb8df45fe21f5f308c92601128cf7760aa40efc72ceb"
+    },
+    {
+      "path": "source-fingerprint.json",
+      "bytes": 80199,
+      "sha256": "637d4964956c993d7e1eb5c684a6cf9f01364c19a21f29e1225e7fbf43abf7e4"
+    },
+    {
+      "path": "summary.json",
+      "bytes": 5333714,
+      "sha256": "f33dbf783c419082d7bf1d49ab05abf8a8ad003c65fc1720ac24f5ad4c3713e2"
+    },
+    {
+      "path": "trace-summary.json",
+      "bytes": 81831,
+      "sha256": "3db06507e94c15c6953fcd16c2a145fea68051b34fc36d2750245b856cea523e"
+    },
+    {
+      "path": "worst-gpu-events.json",
+      "bytes": 66464,
+      "sha256": "d889e62814c6d92ad275b878bbb92a455617b332fe31e0e3513b506050eeb4c8"
+    }
+  ],
+  "localOnly": [
+    {
+      "path": ".local/validation/dungeon-full-performance-2026-11-09/analysis-progress.log",
+      "bytes": 28039,
+      "sha256": "15e1782314d3e6a36f3d1770d86643cf01dc207cf50de44daa86b7b42f853722"
+    },
+    {
+      "path": ".local/validation/dungeon-full-performance-2026-11-09/baseline-0-dolly.json",
+      "bytes": 1439345,
+      "sha256": "c0f4dece2c63366150ecd835041342dd5dd22ada0e98677fd061992ef0d267c7"
+    },
+    {
+      "path": ".local/validation/dungeon-full-performance-2026-11-09/baseline-0-large-turn.json",
+      "bytes": 1455277,
+      "sha256": "9a2f63731fa5b10c30475cdc952341753635849313a9d14638fc8309b1984ee6"
+    },
+    {
+      "path": ".local/validation/dungeon-full-performance-2026-11-09/baseline-0-orbit.json",
+      "bytes": 1434782,
+      "sha256": "9e63c48f376b647a0460cb3577b7926ca4e08b1ec951c98b35e4b9c4a3f13293"
+    },
+    {
+      "path": ".local/validation/dungeon-full-performance-2026-11-09/baseline-0-rapid-stop.json",
+      "bytes": 1433339,
+      "sha256": "cc7b4d69300b9a20c719e62cefd03c9b023d271baf44885d193512a4fe21e480"
+    },
+    {
+      "path": ".local/validation/dungeon-full-performance-2026-11-09/baseline-0-small-turn.json",
+      "bytes": 1457582,
+      "sha256": "773858cd5f2e89d9b1f1a256a2befcff61a92c6b98050dd58569ba47b4ebf496"
+    },
+    {
+      "path": ".local/validation/dungeon-full-performance-2026-11-09/baseline-0-static.json",
+      "bytes": 1405862,
+      "sha256": "45fb7c031b89f6b1087250e88d923c3a968acd4bcfe6492b9a1d7287905f00ed"
+    },
+    {
+      "path": ".local/validation/dungeon-full-performance-2026-11-09/baseline-1-dolly.json",
+      "bytes": 1443578,
+      "sha256": "b025d55f55e027d4dd87a83479f381502f99925112c880c5777238245e6601ed"
+    },
+    {
+      "path": ".local/validation/dungeon-full-performance-2026-11-09/baseline-1-large-turn.json",
+      "bytes": 1425006,
+      "sha256": "92bfa0bbbd357a38a665070ada424a04001491c1f82b5ce9b67aa65035db7cbc"
+    },
+    {
+      "path": ".local/validation/dungeon-full-performance-2026-11-09/baseline-1-orbit.json",
+      "bytes": 1412846,
+      "sha256": "74fb2af5c91a83ef424dabe5a9a5164cc8d688a4dcd116cd8991f075a3037f99"
+    },
+    {
+      "path": ".local/validation/dungeon-full-performance-2026-11-09/baseline-1-rapid-stop.json",
+      "bytes": 1437828,
+      "sha256": "1a8a71c18913e6aed51b2a8b3ccf0552ef8a2eba464822b0cf072d7f42284908"
+    },
+    {
+      "path": ".local/validation/dungeon-full-performance-2026-11-09/baseline-1-small-turn.json",
+      "bytes": 1412983,
+      "sha256": "3a947e1e2b7700bc41b49522de1b304a5f973c977691b59873245d63533ab731"
+    },
+    {
+      "path": ".local/validation/dungeon-full-performance-2026-11-09/baseline-1-static.json",
+      "bytes": 1387089,
+      "sha256": "fe45409da472618230a3046415bb5263b2a67f0535425949b16f970da7d8d884"
+    },
+    {
+      "path": ".local/validation/dungeon-full-performance-2026-11-09/baseline-2-dolly.json",
+      "bytes": 1429155,
+      "sha256": "49444530b13b6db5a97a82c2793557fdb119ff666d3e7f322ca7f3fe88018245"
+    },
+    {
+      "path": ".local/validation/dungeon-full-performance-2026-11-09/baseline-2-large-turn.json",
+      "bytes": 1439382,
+      "sha256": "2b17d30b65a3f1c53a3c7e221283c9f3ea5f64f2a9c4a49f554378a2af8a3412"
+    },
+    {
+      "path": ".local/validation/dungeon-full-performance-2026-11-09/baseline-2-orbit.json",
+      "bytes": 1428425,
+      "sha256": "98b88dbd1c2a6687d40ea3bdf38b173ee8991601400b85f76bd3faad4b14c3e8"
+    },
+    {
+      "path": ".local/validation/dungeon-full-performance-2026-11-09/baseline-2-rapid-stop.json",
+      "bytes": 1436822,
+      "sha256": "e2d7f0b3c6bb8a4ebb0b64b6457a75414521251fe16189878ee2dea33af89118"
+    },
+    {
+      "path": ".local/validation/dungeon-full-performance-2026-11-09/baseline-2-small-turn.json",
+      "bytes": 1414061,
+      "sha256": "c0e65d83eb185e1541ac30351e014996cc92fe6d8bbaa301ef2b23d702e10b02"
+    },
+    {
+      "path": ".local/validation/dungeon-full-performance-2026-11-09/baseline-2-static.json",
+      "bytes": 1386842,
+      "sha256": "59791e00a672be6c9045bef3d86822059949d654ea6e87b14f270d7afe855d4e"
+    },
+    {
+      "path": ".local/validation/dungeon-full-performance-2026-11-09/baseline-3-dolly.json",
+      "bytes": 1435867,
+      "sha256": "6459c3b095befa8b94b9fdd6f7ffa2193532154a430917d214f9b73d52ccb4f4"
+    },
+    {
+      "path": ".local/validation/dungeon-full-performance-2026-11-09/baseline-3-large-turn.json",
+      "bytes": 1431974,
+      "sha256": "8f903d25007d20d81a64e77a7841b8e162429b12e51201cde9296d30731f676d"
+    },
+    {
+      "path": ".local/validation/dungeon-full-performance-2026-11-09/baseline-3-orbit.json",
+      "bytes": 1423022,
+      "sha256": "209860fc1fca8b69f78a5b26657070b552a23e7fc9441160cf517a9c449e068f"
+    },
+    {
+      "path": ".local/validation/dungeon-full-performance-2026-11-09/baseline-3-rapid-stop.json",
+      "bytes": 1440267,
+      "sha256": "645ea86ba3df6dc29b36a715355f6bc5e58fbdddca7d8f2c9b970dd9e0b13356"
+    },
+    {
+      "path": ".local/validation/dungeon-full-performance-2026-11-09/baseline-3-small-turn.json",
+      "bytes": 1420209,
+      "sha256": "d03f32138cd4d7a454f537a505bd9f6db693b185f4403519e0aade7c14f761ab"
+    },
+    {
+      "path": ".local/validation/dungeon-full-performance-2026-11-09/baseline-3-static.json",
+      "bytes": 1401434,
+      "sha256": "be9f90af8bd0a4270acbe25708a784c6be0fe87022eb285185d78accab102aeb"
+    },
+    {
+      "path": ".local/validation/dungeon-full-performance-2026-11-09/baseline-4-dolly.json",
+      "bytes": 1433471,
+      "sha256": "08e413c27597c90a1911d7587f77de1262a474ae1691e38dffa93bf8869226f3"
+    },
+    {
+      "path": ".local/validation/dungeon-full-performance-2026-11-09/baseline-4-large-turn.json",
+      "bytes": 1437347,
+      "sha256": "3c6605d43f6c43dc95d525765912d2ee328f03138b62208d7a9c79212904f3ab"
+    },
+    {
+      "path": ".local/validation/dungeon-full-performance-2026-11-09/baseline-4-orbit.json",
+      "bytes": 1421405,
+      "sha256": "3e519b833489fac0e060a29fdc483d5121bce5fdd81a4ecabbd9c5802ec69196"
+    },
+    {
+      "path": ".local/validation/dungeon-full-performance-2026-11-09/baseline-4-rapid-stop.json",
+      "bytes": 1426512,
+      "sha256": "61ad87455a3cf5afa464f32efdaad9283b8fc976ac132e47913393031eefe8fb"
+    },
+    {
+      "path": ".local/validation/dungeon-full-performance-2026-11-09/baseline-4-small-turn.json",
+      "bytes": 1414701,
+      "sha256": "b8e37986e7f196cf7d7ca7afdd064d74c4b0d0138c31de8fdedfd2decaf0e750"
+    },
+    {
+      "path": ".local/validation/dungeon-full-performance-2026-11-09/baseline-4-static.json",
+      "bytes": 1389137,
+      "sha256": "fc41af0ee362eb909a520e0ca6aeec4062ac7b764d2deaf704d3cbf8c8832650"
+    },
+    {
+      "path": ".local/validation/dungeon-full-performance-2026-11-09/cold-0-large-turn.json",
+      "bytes": 1463775,
+      "sha256": "dc0241fbd60cc37edd4bdf52645b770aaea095b841ab843d541d7ee7944b938f"
+    },
+    {
+      "path": ".local/validation/dungeon-full-performance-2026-11-09/cold-1-large-turn.json",
+      "bytes": 1455305,
+      "sha256": "3d9ca471942cd05fdda54427f5d076a4769c9d3e00670d3d2722094dad62c77c"
+    },
+    {
+      "path": ".local/validation/dungeon-full-performance-2026-11-09/cold-2-large-turn.json",
+      "bytes": 1449998,
+      "sha256": "90dbf5e6cdd144623ab08347fe20124959bb6c8503708dc7dc08fe70722a0550"
+    },
+    {
+      "path": ".local/validation/dungeon-full-performance-2026-11-09/coverage-1.png",
+      "bytes": 1084020,
+      "sha256": "05f6ae6519ced11d760b7089e2e9d2605c94cefa4f09656601d624c62c9e8982"
+    },
+    {
+      "path": ".local/validation/dungeon-full-performance-2026-11-09/coverage-2.png",
+      "bytes": 763066,
+      "sha256": "c7cf775f3f7e89376b2c017d7c74df50338becdf9d621ee593c3e7d6efbfe96c"
+    },
+    {
+      "path": ".local/validation/dungeon-full-performance-2026-11-09/coverage-3.png",
+      "bytes": 876412,
+      "sha256": "99f7e038d11be80c1cc01258ddf3fd0c9c2b0dcaec188618a1d4be50685733b9"
+    },
+    {
+      "path": ".local/validation/dungeon-full-performance-2026-11-09/cpu-large-turn.cpuprofile",
+      "bytes": 528648,
+      "sha256": "f65f801315b67643b1ed741477bc541474d1140dbb9a5da846bab2a555a92e69"
+    },
+    {
+      "path": ".local/validation/dungeon-full-performance-2026-11-09/cpu-rapid-stop.cpuprofile",
+      "bytes": 512292,
+      "sha256": "268c1b562b4029ca08f6cec082d6289a43726b01142e6f1de5746508035c767f"
+    },
+    {
+      "path": ".local/validation/dungeon-full-performance-2026-11-09/cpu-static.cpuprofile",
+      "bytes": 680273,
+      "sha256": "e939d4505eea41ec90e6b78e5a97067b1eb13d14f57ec51ecdd02ac314780601"
+    },
+    {
+      "path": ".local/validation/dungeon-full-performance-2026-11-09/gpu-0-dolly-frames.json",
+      "bytes": 986703,
+      "sha256": "725833af88e37b5b2469dab431cb576d81d5c11bad436ba270e394eb9f4e6e59"
+    },
+    {
+      "path": ".local/validation/dungeon-full-performance-2026-11-09/gpu-0-dolly.json",
+      "bytes": 30071903,
+      "sha256": "ca9912b306ce8420b61b41a072e794645fc27eacd62258fecff2ff35d7ea13a7"
+    },
+    {
+      "path": ".local/validation/dungeon-full-performance-2026-11-09/gpu-0-large-turn-frames.json",
+      "bytes": 921398,
+      "sha256": "f0945c48243595b5c1494f5d3a6ae44318e16de02506f7c5b75f202e147b5bcf"
+    },
+    {
+      "path": ".local/validation/dungeon-full-performance-2026-11-09/gpu-0-large-turn.json",
+      "bytes": 27413590,
+      "sha256": "0c7d4489da7517df395c2ee5aa1b25927a36101755d8de6c34f3ff61e9353ccd"
+    },
+    {
+      "path": ".local/validation/dungeon-full-performance-2026-11-09/gpu-0-orbit-frames.json",
+      "bytes": 922773,
+      "sha256": "0f7dfd2f83f367402de2513c254ecd118df2ab31a2da4164397546d7539f1662"
+    },
+    {
+      "path": ".local/validation/dungeon-full-performance-2026-11-09/gpu-0-orbit.json",
+      "bytes": 28529958,
+      "sha256": "813a5838d0107366b25eec338cd9a0569f3f9fcca28d697bd6fccffa50185d3d"
+    },
+    {
+      "path": ".local/validation/dungeon-full-performance-2026-11-09/gpu-0-rapid-stop-frames.json",
+      "bytes": 967674,
+      "sha256": "0c2ec59393d2bfd9a6f2cd99206eb3ebd7c68583a3b7d067fe490bb42551f076"
+    },
+    {
+      "path": ".local/validation/dungeon-full-performance-2026-11-09/gpu-0-rapid-stop.json",
+      "bytes": 28665511,
+      "sha256": "e831f677489418a8c80eac4ca755e8d9dbd2c7a922d0d3eb4d996969ac909013"
+    },
+    {
+      "path": ".local/validation/dungeon-full-performance-2026-11-09/gpu-0-small-turn-frames.json",
+      "bytes": 896960,
+      "sha256": "caf86669b3eec9d392db141f16cee04e6fc3eb75cb34a69ac6894cbe074f2c5d"
+    },
+    {
+      "path": ".local/validation/dungeon-full-performance-2026-11-09/gpu-0-small-turn.json",
+      "bytes": 26561081,
+      "sha256": "ebbc4d4b7b73ee6138fe80ae518c7f155217b8c5df32344b0151469829c2800d"
+    },
+    {
+      "path": ".local/validation/dungeon-full-performance-2026-11-09/gpu-0-static-frames.json",
+      "bytes": 915230,
+      "sha256": "a8fc31fd76f6eed9fe5a451dd1a4ee3e9d2af1685417b0cf649fb4d710d16041"
+    },
+    {
+      "path": ".local/validation/dungeon-full-performance-2026-11-09/gpu-0-static.json",
+      "bytes": 27849684,
+      "sha256": "df7b208f34fbf12c18a580cb444ce26cb489a26ed0d4d8951f74f33a189b01c9"
+    },
+    {
+      "path": ".local/validation/dungeon-full-performance-2026-11-09/gpu-1-dolly-frames.json",
+      "bytes": 973644,
+      "sha256": "23826315eb28f1784c8d0dcfa0b53870a8cd927cc72e2160b89b837fd4008d37"
+    },
+    {
+      "path": ".local/validation/dungeon-full-performance-2026-11-09/gpu-1-dolly.json",
+      "bytes": 30020606,
+      "sha256": "c9fc6b33d04d08caab5c10b12a2258fa371ddadba6cff44a0df473ec20f43461"
+    },
+    {
+      "path": ".local/validation/dungeon-full-performance-2026-11-09/gpu-1-large-turn-frames.json",
+      "bytes": 956955,
+      "sha256": "df65067ec0cde713274cfcea1897d5e7f34bd3160691ff171f5a2505a19b2511"
+    },
+    {
+      "path": ".local/validation/dungeon-full-performance-2026-11-09/gpu-1-large-turn.json",
+      "bytes": 28194421,
+      "sha256": "a3ba2b5465e18be7e6482956a1ea0a18c44b60dfd7a740c0b80c6f8531a9a892"
+    },
+    {
+      "path": ".local/validation/dungeon-full-performance-2026-11-09/gpu-1-orbit-frames.json",
+      "bytes": 966400,
+      "sha256": "a3b9335abda890be7de5bcd91193bc2c136aef79724e82cf8e00c7d52829e13c"
+    },
+    {
+      "path": ".local/validation/dungeon-full-performance-2026-11-09/gpu-1-orbit.json",
+      "bytes": 29747241,
+      "sha256": "3809158b726b4d39b100a1ffd826907bc6385cdf39a72353c992ac67f2febff8"
+    },
+    {
+      "path": ".local/validation/dungeon-full-performance-2026-11-09/gpu-1-rapid-stop-frames.json",
+      "bytes": 992966,
+      "sha256": "6e9222619c070056998456612e55da5adb65121913e06f2d65cc58230efe1db4"
+    },
+    {
+      "path": ".local/validation/dungeon-full-performance-2026-11-09/gpu-1-rapid-stop.json",
+      "bytes": 29239866,
+      "sha256": "8c239796f354f97aca1471a2095dd59b44f858deac23aab26765fd51881dbf91"
+    },
+    {
+      "path": ".local/validation/dungeon-full-performance-2026-11-09/gpu-1-small-turn-frames.json",
+      "bytes": 921517,
+      "sha256": "b8f9f1734501528e33c3d04af7426e1c6eaac550abb383a48d675dd5bd9681de"
+    },
+    {
+      "path": ".local/validation/dungeon-full-performance-2026-11-09/gpu-1-small-turn.json",
+      "bytes": 27551467,
+      "sha256": "6af9f59e845fb0f8e08eb4495861e6607a05c3188d62e90ab371c51207933769"
+    },
+    {
+      "path": ".local/validation/dungeon-full-performance-2026-11-09/gpu-1-static-frames.json",
+      "bytes": 922818,
+      "sha256": "15908ce3e33adcea2e43463f612fb9c917dca537d6869bdfe369df1e52bf490f"
+    },
+    {
+      "path": ".local/validation/dungeon-full-performance-2026-11-09/gpu-1-static.json",
+      "bytes": 27203311,
+      "sha256": "f70010ef4724725adcb7bf1963e23f3216d3a806127fddfeb7161d7ce2604c39"
+    },
+    {
+      "path": ".local/validation/dungeon-full-performance-2026-11-09/independent-orbit.json",
+      "bytes": 8982983,
+      "sha256": "152f644fd4ab4b589247fad305ef7edc62b03366f3115d45138f8321ca457400"
+    },
+    {
+      "path": ".local/validation/dungeon-full-performance-2026-11-09/independent-static.json",
+      "bytes": 8801993,
+      "sha256": "4507089004d55cc51fa107198fa1b39cfad21cb1fcfbff88f969fed828d4f0f2"
+    },
+    {
+      "path": ".local/validation/dungeon-full-performance-2026-11-09/index-baseline.json",
+      "bytes": 87860,
+      "sha256": "5c8ec603232732b0e760ed31185bd11799006ecd71bc744aad0ffbe639cb9b0e"
+    },
+    {
+      "path": ".local/validation/dungeon-full-performance-2026-11-09/index-cold.json",
+      "bytes": 277,
+      "sha256": "013874f0ad13c572da9201a162e11ee22e979992c2be394689226a9e9c487acf"
+    },
+    {
+      "path": ".local/validation/dungeon-full-performance-2026-11-09/index-coverage.json",
+      "bytes": 77462,
+      "sha256": "ea4ba4f28f5219b8b198a4f2afe3b5090b897fce7bd43c8cf94b99204c95e8bd"
+    },
+    {
+      "path": ".local/validation/dungeon-full-performance-2026-11-09/index-gpu.json",
+      "bytes": 82313,
+      "sha256": "8e4afeaa241e53ea9111cd2fe93229da58a43d480872a7b929bfd0b912720796"
+    },
+    {
+      "path": ".local/validation/dungeon-full-performance-2026-11-09/index-input.json",
+      "bytes": 431,
+      "sha256": "8bc151a62a7a7c4ea34fba962dbd4397cc59533a2c23c7e6d5fab0a275e2b41b"
+    },
+    {
+      "path": ".local/validation/dungeon-full-performance-2026-11-09/index-resolution.json",
+      "bytes": 260,
+      "sha256": "ce338e2f6a8e29bc83a5c4d873bb095668f04fbb9c8e109251ecf9c2f3b7656f"
+    },
+    {
+      "path": ".local/validation/dungeon-full-performance-2026-11-09/index-trace.json",
+      "bytes": 77795,
+      "sha256": "5115f803ad13081dc256b8c6891f8e64369efe5b31eae765079e28a75e6600c1"
+    },
+    {
+      "path": ".local/validation/dungeon-full-performance-2026-11-09/index-work.json",
+      "bytes": 78621,
+      "sha256": "86f3e4cc19210bfb9394b5d94f334dcb9ab1e4695a47354ce5111b2430474111"
+    },
+    {
+      "path": ".local/validation/dungeon-full-performance-2026-11-09/initial-work-capacity-failure.json",
+      "bytes": 76655,
+      "sha256": "d29e42bcce6f1405a02788daa2c767c89dc527ba616c101a662bd4928ced86f0"
+    },
+    {
+      "path": ".local/validation/dungeon-full-performance-2026-11-09/input-0-mouse-drag.json",
+      "bytes": 1373647,
+      "sha256": "67cd51cf3bdadc4e149791193449613793e7ea0d8e3fb926c135164eacf0d8da"
+    },
+    {
+      "path": ".local/validation/dungeon-full-performance-2026-11-09/input-1-mouse-drag.json",
+      "bytes": 1366562,
+      "sha256": "2983865eba0b53b77b729408604cc21ed46faadf655f10d6e12f5ef3ef176fde"
+    },
+    {
+      "path": ".local/validation/dungeon-full-performance-2026-11-09/input-2-mouse-drag.json",
+      "bytes": 1370675,
+      "sha256": "95852c13389c9f6af65641998a718822957f16fa134f1dacd90116038f41dbb2"
+    },
+    {
+      "path": ".local/validation/dungeon-full-performance-2026-11-09/input-3-mouse-drag.json",
+      "bytes": 1369068,
+      "sha256": "05127c0bc3573af232142c7e6923bc7c855295a1005267080192851f323282c4"
+    },
+    {
+      "path": ".local/validation/dungeon-full-performance-2026-11-09/input-4-mouse-drag.json",
+      "bytes": 1375214,
+      "sha256": "dedaab18544f509cc704e8aab26ee4188eb74d829d7cb6e5861cf803014c8839"
+    },
+    {
+      "path": ".local/validation/dungeon-full-performance-2026-11-09/marked-cpu-orbit.cpuprofile",
+      "bytes": 510343,
+      "sha256": "b2019429f5634a3e94d0bcb516a187bcc15ee9111918f9d83362d328d98be9cd"
+    },
+    {
+      "path": ".local/validation/dungeon-full-performance-2026-11-09/marked-trace-orbit.json",
+      "bytes": 102146352,
+      "sha256": "9e59da55c6d50707ca8582a4ce431e381e1bb40344126646749669152d69a30e"
+    },
+    {
+      "path": ".local/validation/dungeon-full-performance-2026-11-09/overhead-calibration.json",
+      "bytes": 64777444,
+      "sha256": "8c7639f23f8275c41b1f19751874bb4d7da5c8f71b9bbc113d23349026882c3e"
+    },
+    {
+      "path": ".local/validation/dungeon-full-performance-2026-11-09/preflight-close.json",
+      "bytes": 70602,
+      "sha256": "917a79f81070db1d55a89786bf252aad9b324b885c05bff7f869e6c3bb5e8713"
+    },
+    {
+      "path": ".local/validation/dungeon-full-performance-2026-11-09/preflight-close.png",
+      "bytes": 1185296,
+      "sha256": "6c187b2fa000703d215970b560260f34f80c575ce726c9eb62986bebddc5b9c8"
+    },
+    {
+      "path": ".local/validation/dungeon-full-performance-2026-11-09/preflight-default.png",
+      "bytes": 721619,
+      "sha256": "f1411aa57daeaafdf9bd976e1d99a133596b3928f6dfe112a09370ef60875ef7"
+    },
+    {
+      "path": ".local/validation/dungeon-full-performance-2026-11-09/preflight.json",
+      "bytes": 79357,
+      "sha256": "f6430d4a4dffca6ce9ae09c0967e63e0d281c6bb61219373453e515bf45be1a6"
+    },
+    {
+      "path": ".local/validation/dungeon-full-performance-2026-11-09/recovery-cold.json",
+      "bytes": 2344528,
+      "sha256": "4e12c41cf28b93c7dba8179cc52df0718f91484339b7bee5bcc00455b6c15610"
+    },
+    {
+      "path": ".local/validation/dungeon-full-performance-2026-11-09/report-preview.png",
+      "bytes": 51539,
+      "sha256": "49f22a16835a53351f39390bb3197b79295c1b286d289ccf41e34a4792e227ae"
+    },
+    {
+      "path": ".local/validation/dungeon-full-performance-2026-11-09/resolution-0-large-turn-frames.json",
+      "bytes": 2086609,
+      "sha256": "a713c6a9ccfca51298ef63a2948c3fb15343d9b0cf0bdfd005c7d87dc6c7e7f4"
+    },
+    {
+      "path": ".local/validation/dungeon-full-performance-2026-11-09/resolution-0-large-turn.json",
+      "bytes": 60575874,
+      "sha256": "33caefe1b901142a477ca673efc71bdcd16ebf1584d4199fd5ee61ff3a6e4967"
+    },
+    {
+      "path": ".local/validation/dungeon-full-performance-2026-11-09/resolution-1-large-turn-frames.json",
+      "bytes": 2152894,
+      "sha256": "2db7e7559cd6943b7d561d7248442fb88158b54e969fa5b52a2722f1b964918d"
+    },
+    {
+      "path": ".local/validation/dungeon-full-performance-2026-11-09/resolution-1-large-turn.json",
+      "bytes": 61898140,
+      "sha256": "daa15b1fe74e5d641582d27eeaef7ca52ed66151feb6752457e25746e338301f"
+    },
+    {
+      "path": ".local/validation/dungeon-full-performance-2026-11-09/trace-0-large-turn.json",
+      "bytes": 1467335,
+      "sha256": "fd1a8971c47b3857e4f564cf4644b8954e45feb43429da557c82d822b252a7cc"
+    },
+    {
+      "path": ".local/validation/dungeon-full-performance-2026-11-09/trace-0-rapid-stop.json",
+      "bytes": 1473308,
+      "sha256": "c5ac08d1f552ac55771c79e03a8c626b60f2322b206c74941c5005a4da2776a7"
+    },
+    {
+      "path": ".local/validation/dungeon-full-performance-2026-11-09/trace-0-static.json",
+      "bytes": 1417022,
+      "sha256": "41f071b87c15a61aca5bd0c5795a4b1035dd4a9b07796201746d034243893ce5"
+    },
+    {
+      "path": ".local/validation/dungeon-full-performance-2026-11-09/trace-1-orbit.json",
+      "bytes": 1449717,
+      "sha256": "4cb6b1ea01105191104a77e41d7bd79512e6492da7bed3113f4038d9be998f10"
+    },
+    {
+      "path": ".local/validation/dungeon-full-performance-2026-11-09/trace-large-turn.json",
+      "bytes": 102249022,
+      "sha256": "ca689ec5a7e0fba43680a8268959f8140c86cb1dbadefce255f4cd23b24b6186"
+    },
+    {
+      "path": ".local/validation/dungeon-full-performance-2026-11-09/trace-rapid-stop.json",
+      "bytes": 102825499,
+      "sha256": "999df77408368c35dcbd7acc8de09373db279f453c4e266315bbe10209494c42"
+    },
+    {
+      "path": ".local/validation/dungeon-full-performance-2026-11-09/trace-static.json",
+      "bytes": 210959708,
+      "sha256": "f21d2565ac69abc03990f56f3670f3c77bd9833fab3a34b2c69db11c8a9c4a40"
+    },
+    {
+      "path": ".local/validation/dungeon-full-performance-2026-11-09/work-0-large-turn-frames.json",
+      "bytes": 595926,
+      "sha256": "fa46a5df5bcd378fbd5c0d8c215eb718b9cd108ba6ebdfb9c50d153e24dd3157"
+    },
+    {
+      "path": ".local/validation/dungeon-full-performance-2026-11-09/work-0-large-turn.json",
+      "bytes": 17407532,
+      "sha256": "83ab8fa78ed58e70b2292b6bc16e6e1efb30b144800caefb0a439cfbb948e875"
+    },
+    {
+      "path": ".local/validation/dungeon-full-performance-2026-11-09/work-0-rapid-stop-frames.json",
+      "bytes": 583588,
+      "sha256": "e91f7316d9dadac6730791f7da641c43b4d361a8ed975ba74f561f1448ef258e"
+    },
+    {
+      "path": ".local/validation/dungeon-full-performance-2026-11-09/work-0-rapid-stop.json",
+      "bytes": 17107952,
+      "sha256": "ddd0a25aa23c91e84bd708900f4170a95fcbe6aaa41391e6f7c7a13b6e1f4b66"
+    },
+    {
+      "path": ".local/validation/dungeon-full-performance-2026-11-09/work-0-static-frames.json",
+      "bytes": 576085,
+      "sha256": "766a5075acda54b98b2f7475b7fb557b265fc661e6ee8e6bf95be87a55b9ed64"
+    },
+    {
+      "path": ".local/validation/dungeon-full-performance-2026-11-09/work-0-static.json",
+      "bytes": 17009816,
+      "sha256": "643e954f0f7d9c20ce78510e70bd0e8896c801c7b4b45d4784225474ffceb3c5"
+    }
+  ],
+  "note": "Raw data stays ignored; no gzip raw archive is committed. This manifest excludes itself and README.md. Archived script trailing blank lines normalized; localOnly hashes retain original raw bytes."
+}

@@ -1,0 +1,101 @@
+[
+  {
+    "pose": {
+      "p": [
+        14,
+        5,
+        -12
+      ],
+      "t": [
+        5,
+        0,
+        -10
+      ]
+    },
+    "coverage": {
+      "counts": {
+        "background": 15613,
+        "dungeon": 1979329,
+        "ground": 40166,
+        "playground": 38492,
+        "invalid": 0
+      },
+      "dungeonRatio": 0.9545375192901234,
+      "geometryRatio": 0.9924705825617284,
+      "ground": [
+        {
+          "id": 816,
+          "slot": 817,
+          "scale": 294.60675048828125
+        }
+      ],
+      "frame": 176
+    }
+  },
+  {
+    "pose": {
+      "p": [
+        14,
+        2.5,
+        -11.8
+      ],
+      "t": [
+        15.7,
+        0.8,
+        -9.5
+      ]
+    },
+    "coverage": {
+      "counts": {
+        "background": 1494,
+        "dungeon": 1826657,
+        "ground": 161537,
+        "playground": 83912,
+        "invalid": 0
+      },
+      "dungeonRatio": 0.8809109760802469,
+      "geometryRatio": 0.9992795138888889,
+      "ground": [
+        {
+          "id": 816,
+          "slot": 817,
+          "scale": 294.60675048828125
+        }
+      ],
+      "frame": 337
+    }
+  },
+  {
+    "pose": {
+      "p": [
+        10,
+        4,
+        -10
+      ],
+      "t": [
+        5,
+        0,
+        -10
+      ]
+    },
+    "coverage": {
+      "counts": {
+        "background": 0,
+        "dungeon": 2070711,
+        "ground": 2889,
+        "playground": 0,
+        "invalid": 0
+      },
+      "dungeonRatio": 0.9986067708333334,
+      "geometryRatio": 1,
+      "ground": [
+        {
+          "id": 816,
+          "slot": 817,
+          "scale": 294.60675048828125
+        }
+      ],
+      "frame": 486
+    }
+  }
+]

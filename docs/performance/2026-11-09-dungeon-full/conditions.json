@@ -1,0 +1,311 @@
+{
+  "revision": "c1c524f8105dc94bca382fd70dde3d4cd39b1a3a",
+  "release": "75ac758e0e9275295c8328c93e9476ba6e22c1623858c797fc9fed3400882e97",
+  "asset": {
+    "bytes": 8033228,
+    "images": 24,
+    "materials": 33,
+    "meshes": 842,
+    "path": "R:\\examples\\integrated\\dungeon-warkarma-texture-compression\\assets\\dungeon_warkarma.glb + R:\\.local\\assets\\dungeon-playground\\.cook\\playground.glb",
+    "primitives": 842,
+    "sha256": "c46457ba4427a73d4901eacfc2589ac7267ca4691048720681a6011c85438c00",
+    "textures": 24,
+    "triangles": 86875
+  },
+  "state": {
+    "frame": 45,
+    "paused": false,
+    "view": "none",
+    "vsm": true,
+    "vsmSettings": {
+      "angularBiasTexels": 0.45,
+      "depthBiasTexels": 8,
+      "filterMode": "stable-pcf",
+      "filterRadiusTexels": 1.5,
+      "lightSize": 1,
+      "clipExtentScale": 0.25,
+      "clipSelectionBias": 1,
+      "clipTransitionRatio": 0.11,
+      "debugView": "none",
+      "shadowLodErrorTexels": 1,
+      "dirtyPageBudget": 1287
+    },
+    "gtao": true,
+    "ambientOcclusionSettings": {
+      "enabled": true,
+      "mode": "fast",
+      "radiusMeters": 1,
+      "metersPerWorldUnit": 1,
+      "strength": 1,
+      "finalValuePower": 2.2
+    },
+    "fsr3": true,
+    "bloom": false,
+    "jitter": true,
+    "hzb": true,
+    "sse": 4,
+    "renderScale": 1,
+    "controls": {
+      "damping": true,
+      "dampingFactor": 0.08,
+      "rotateSpeed": 1
+    },
+    "temporal": {
+      "submittedSamples": 45,
+      "inputHistoryValid": true,
+      "color": {
+        "name": "color",
+        "descriptor": {
+          "name": "color",
+          "semantic": "reconstructed-radiance",
+          "resolutionDomain": "output-full",
+          "format": "rgba16float",
+          "bufferCount": 2,
+          "preExposure": "working-linear-rescale",
+          "lightingDependent": false
+        },
+        "active": true,
+        "valid": true,
+        "readValid": true,
+        "readIndex": 1,
+        "writeIndex": 0,
+        "revision": 8,
+        "invalidationCount": 8,
+        "lastInvalidationReason": "internal-resize",
+        "preExposureScale": 1
+      },
+      "identity": {
+        "name": "identity",
+        "descriptor": {
+          "name": "identity",
+          "semantic": "temporal-surface-identity",
+          "resolutionDomain": "internal-full",
+          "format": "rgba32uint",
+          "bufferCount": 2,
+          "preExposure": "none",
+          "lightingDependent": false
+        },
+        "active": true,
+        "valid": true,
+        "readValid": true,
+        "readIndex": 1,
+        "writeIndex": 0,
+        "revision": 6,
+        "invalidationCount": 6,
+        "lastInvalidationReason": "initial",
+        "preExposureScale": 1
+      },
+      "fsr3Generation": 1,
+      "ao": {
+        "valid": true,
+        "inputValid": true,
+        "readIndex": 1,
+        "allocatedBytes": 41472416,
+        "retiredBytes": 0
+      },
+      "seedAllocatedBytes": 107827200,
+      "fsr3AllocatedBytes": 78797009,
+      "reconstruction": "fsr3",
+      "temporalPolicy": "native",
+      "jitter": {
+        "committed": [
+          0.125,
+          0.2777777777777777
+        ],
+        "pending": null,
+        "phaseCount": 8,
+        "committedFrame": 44
+      },
+      "phaseIndex": 4
+    },
+    "resolution": {
+      "css": [
+        1920,
+        1080
+      ],
+      "output": [
+        1920,
+        1080
+      ],
+      "internal": [
+        1920,
+        1080
+      ],
+      "pixelRatio": 1,
+      "renderScale": 1
+    },
+    "exposure": {
+      "autoExposure": false,
+      "fixedExposure": 5,
+      "settings": {
+        "lowPercentile": 0.6,
+        "highPercentile": 0.95,
+        "highlightHeadroom": 2
+      },
+      "lastRequestedGpuSample": null
+    },
+    "environment": {
+      "solarEnabled": true,
+      "source": "physical",
+      "timeSeconds": 0,
+      "weather": {
+        "enabled": false,
+        "revision": 0,
+        "coverage": 0.3,
+        "wind": [
+          10,
+          0
+        ],
+        "layers": [
+          {
+            "altitude": 1500,
+            "thickness": 2500,
+            "density": 0.2,
+            "shape": 1,
+            "detail": 1,
+            "weatherExponent": 1,
+            "heightBias": 0.35,
+            "filterWidth": 0.6,
+            "profile": [
+              0,
+              0,
+              0.75,
+              0.25
+            ]
+          },
+          {
+            "altitude": 5000,
+            "thickness": 2000,
+            "density": 0.12,
+            "shape": 1,
+            "detail": 1,
+            "weatherExponent": 1,
+            "heightBias": 0.35,
+            "filterWidth": 0.6,
+            "profile": [
+              0,
+              0,
+              0.75,
+              0.25
+            ]
+          },
+          {
+            "altitude": 9500,
+            "thickness": 500,
+            "density": 0.03,
+            "shape": 1,
+            "detail": 0.2,
+            "weatherExponent": 1,
+            "heightBias": 0.35,
+            "filterWidth": 0.6,
+            "profile": [
+              0,
+              0,
+              0.75,
+              0.25
+            ]
+          }
+        ],
+        "scattering": 1,
+        "absorption": 0,
+        "field": null,
+        "prefixBudgetBytes": 16777216
+      },
+      "lutGeneration": 1,
+      "worldToUnit": 0.001,
+      "sunDirectionWorld": [
+        -0.7348520704976378,
+        0.6500805660340715,
+        -0.19335897225149898
+      ],
+      "sunIrradiance": [
+        3.2428000000000003,
+        4.070880000000001,
+        4.206356
+      ],
+      "skyLuminanceScale": 3,
+      "lightingDiagnostic": "all",
+      "aerialPerspectiveEnabled": true,
+      "shadowLength": [
+        0,
+        0
+      ]
+    },
+    "sunCalendar": {
+      "enabled": true,
+      "year": 2026,
+      "dayOfYear": 44,
+      "timeOfDay": 13,
+      "latitude": 35,
+      "longitude": 0
+    },
+    "authoredLights": 0,
+    "authoredHdr": false,
+    "ssr": {
+      "enabled": true,
+      "strength": 1,
+      "reflectionResolution": "low-rate",
+      "maxRoughness": 0.6,
+      "thicknessMeters": 0.02,
+      "metersPerWorldUnit": 1,
+      "temporalStability": 0.7
+    },
+    "surfelGi": {
+      "enabled": false,
+      "capacity": 32768,
+      "cascades": 8,
+      "baseSamples": 4,
+      "guiding": true,
+      "guidingStrength": 0.9,
+      "radialDepth": true,
+      "diagnostics": false,
+      "multiBounce": true,
+      "environmentScale": 1,
+      "directScale": 1,
+      "indirectScale": 1,
+      "albedoBoost": 1,
+      "debug": "off"
+    },
+    "surfelGiEvidence": null,
+    "stages": [
+      "visibility",
+      "hzb",
+      "local-light-work",
+      "vsm",
+      "xe-gtao",
+      "surface",
+      "temporal-classification",
+      "sssr",
+      "environment-resolve",
+      "fsr3",
+      "radiometry",
+      "bloom",
+      "present"
+    ],
+    "camera": {
+      "position": [
+        81.3429669628814,
+        72.89780418053502,
+        81.7156035649337
+      ],
+      "near": 0.011757058987338751,
+      "far": 1175.705898733875,
+      "fov": 59.99999999999999,
+      "target": [
+        2.3355305679649696,
+        7.058273851438002,
+        -0.517943459206613
+      ]
+    },
+    "geometryActivity": "PENDING",
+    "geometryDelta": {
+      "uploadedBytes": 0,
+      "evicted": 0,
+      "reloads": 0
+    },
+    "streamingError": null,
+    "visualStability": "NOT VERIFIED: full texture mips do not establish geometry or lighting stability"
+  },
+  "chrome": "156.0.8078.82",
+  "timezone": "Asia/Hong_Kong"
+}
