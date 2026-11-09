@@ -60,6 +60,6 @@ const sections: ControlSection[] = [
 
 export const PANEL = {
   title: "Zorah · Virtual Geometry",
-  subtitle: "16.27 亿源面 / 16988 原始节点 / SSE 2 / 双方向光",
+  subtitle: "16.27 亿源面 / 默认 1920×1080 · SSE 2 / 双方向光",
   sections
 };

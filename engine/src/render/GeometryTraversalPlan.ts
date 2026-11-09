@@ -161,8 +161,8 @@ export function geometryTraversalPlan(
     maxDepth = 0;
   };
   const checkCounters = () => {
-    if (totalClusters * 128 > 0xffffffff || totalVisits * 2 > 0xffffffff)
-      throw new RangeError("Geometry frame certificate exceeds complete u32 vertex/triangle/traversal counters");
+    if (totalClusters > 0xffffffff || totalVisits * 2 > 0xffffffff)
+      throw new RangeError("Geometry frame certificate exceeds complete u32 cluster/traversal counters");
   };
   for (const input of instances) {
     const { descriptor, asset, hierarchyRelocation } = input.asset;

@@ -9,11 +9,11 @@ import {
   type GeometryAnalysisResult,
   type GeometryMetadataTask,
   type GeometryMetadataResult,
-  type GeometryPackDirectory
+  type GeometryPackDirectory,
 } from "../geometry-product/GeometryProductAnalysis.js";
 import {
   captureWorkerGeometryDescriptor,
-  type GeometryProductDescriptorV1
+  type GeometryProductDescriptorV1,
 } from "../geometry-product/GeometryProductV1.js";
 import { AssetWorkerPool, assertAssetWorkerResult } from "./AssetWorkerPool.js";
 import {
@@ -22,17 +22,17 @@ import {
   type CookedAssetResult,
   type CookedAssetTask,
   type CookedGeometryRegistration,
-  type CookedTaskHeader
+  type CookedTaskHeader,
 } from "./CookedAssetProtocol.js";
 import type { CookedGeometryBatch, CookedGeometryBatchResult } from "./CookedAssetProtocol.js";
 import { loadAssetBatch } from "../AssetLoadBatch.js";
 import {
   markPageIntegrityPreverifiedV1,
-  type GeometryPageProductV1
+  type GeometryPageProductV1,
 } from "../geometry-product/GeometryProductV1.js";
 import {
   importPreparedResidentPage,
-  releasePreparedPage
+  releasePreparedPage,
 } from "../geometry-product/GeometryProductResidentAttributes.js";
 import { CookedAssetCredit } from "./CookedAssetCredit.js";
 import {
@@ -42,7 +42,7 @@ import {
   imageTextureHash,
   readImageTextureDirectory,
   writeImageTextureDirectory,
-  type ImageTextureDirectory
+  type ImageTextureDirectory,
 } from "../ImageTextureProduct.js";
 import {
   ImageTextureLease,
@@ -51,13 +51,14 @@ import {
   imageTextureTask,
   registerImageDirectorySnapshot,
   type ImageTextureResult,
-  type ImageTextureTask
+  type ImageTextureTask,
 } from "./ImageTexturePreparation.js";
 import type { ImageTextureImportTask, ImageTextureImportResult } from "./ImageTextureImport.js";
 import { geometryQueryIndex } from "../geometry-product/GeometryQueryProduct.js";
 
 import { imageRanges, fetchImageRange } from "./ImageTextureDelivery.js";
 import type { AssetAccessObserver, AssetAccessEvent } from "../AssetRelease.js";
+import { HttpRangeReadablePackV6 } from "../OegPackV6.js";
 
 const MiB = 1024 * 1024;
 interface ImageDirectoryRegistration {
@@ -109,6 +110,8 @@ export class CookedAssetPreparation {
   #ioMs = 0;
   #busyMs = 0;
   #ranges = 0;
+  #geometryFetchedBytes = 0;
+  #geometryHttpRanges = 0;
   readonly #sessionMetrics = new Map<string, { encodedBytes: number; ranges: number }>();
   readonly #accessObservers = new Map<string, AssetAccessObserver>();
 
@@ -119,9 +122,11 @@ export class CookedAssetPreparation {
       maxTemporaryBytes?: number;
       createWorker?: () => Worker | Promise<Worker>;
       maxEncodedBytes?: number;
-    } = {}
+    } = {},
   ) {
-    const maxRanges = options.maxConcurrentRanges ?? 4;
+    // HTTP and decode are independent stages. Six permits the usual HTTP/1.1
+    // per-origin window while encoded/ready byte credit still bounds prefetch.
+    const maxRanges = options.maxConcurrentRanges ?? 6;
     const maxWorkers =
       options.maxWorkers ?? Math.max(1, Math.min(4, (globalThis.navigator?.hardwareConcurrency ?? 3) - 2));
     if (!Number.isSafeInteger(maxWorkers) || maxWorkers < 1 || maxWorkers > 4) {
@@ -147,14 +152,17 @@ export class CookedAssetPreparation {
     }
     if (!Number.isSafeInteger(temporaryBytes) || taskBytes < 4 * MiB) {
       throw new RangeError(
-        "Cooked budget cannot hold decoder reservations and one maximum resident fragment"
+        "Cooked budget cannot hold decoder reservations and one maximum resident fragment",
       );
     }
-    this.#credit = new CookedAssetCredit({
-      total: taskBytes,
-      encoded: options.maxEncodedBytes ?? 16 * MiB,
-      ready: 64 * MiB
-    }, () => this.#pool.releaseIdleRegistrations());
+    this.#credit = new CookedAssetCredit(
+      {
+        total: taskBytes,
+        encoded: options.maxEncodedBytes ?? 16 * MiB,
+        ready: 64 * MiB,
+      },
+      () => this.#pool.releaseIdleRegistrations(),
+    );
     this.#pool = new AssetWorkerPool({
       maxWorkers,
       maxInFlightEstimatedBytes: taskBytes,
@@ -179,7 +187,10 @@ export class CookedAssetPreparation {
           !Array.isArray(batch.results) ||
           batch.results.length !== input.tasks.length ||
           batch.results.length > 16 ||
-          batch.results.some((value) => !value || value.version !== COOKED_GEOMETRY_PROTOCOL_VERSION || typeof value.ok !== "boolean")
+          batch.results.some(
+            (value) =>
+              !value || value.version !== COOKED_GEOMETRY_PROTOCOL_VERSION || typeof value.ok !== "boolean",
+          )
         ) {
           throw new Error("Invalid geometry batch receipt");
         }
@@ -210,7 +221,7 @@ export class CookedAssetPreparation {
             throw new Error("Cooked assets require Dedicated Worker support");
           }
           return new Worker(new URL("./workers/cooked-asset-worker.js", import.meta.url), { type: "module" });
-        })
+        }),
     });
   }
 
@@ -218,7 +229,7 @@ export class CookedAssetPreparation {
    * UI thread. The caller retains input; only the admitted snapshot transfers. */
   async openGeometryMetadata(
     bytes: Uint8Array,
-    signal?: AbortSignal
+    signal?: AbortSignal,
   ): Promise<
     GeometryPackDirectory & {
       readonly descriptor: GeometryProductDescriptorV1;
@@ -238,7 +249,7 @@ export class CookedAssetPreparation {
         kind: "geometry-metadata",
         session,
         task: ++this.#task,
-        bytes: input
+        bytes: input,
       };
       const result = await this.#pool.submit<GeometryMetadataTask, GeometryMetadataResult>({
         request: task,
@@ -246,7 +257,6 @@ export class CookedAssetPreparation {
         estimatedPeakBytes: peak,
         priority: 0,
         signal: combined,
-        retireWorker: peak > 8 * MiB
       });
       this.#assertSession(session, combined);
       assertAssetWorkerResult(result);
@@ -273,7 +283,7 @@ export class CookedAssetPreparation {
    * waiter. The Worker is cancelled only when its last pending reader leaves. */
   async prepareGeometryDescriptor(
     descriptor: GeometryProductDescriptorV1,
-    signal?: AbortSignal
+    signal?: AbortSignal,
   ): Promise<void> {
     signal?.throwIfAborted();
     if (preparedGeometryAnalysis(descriptor)) return;
@@ -287,7 +297,7 @@ export class CookedAssetPreparation {
         kind: "geometry-analysis",
         session,
         task: ++this.#task,
-        descriptor
+        descriptor,
       };
       const peak = geometryAnalysisPeak(descriptor);
       const owned = { controller, readers: 0, settled: false, promise: Promise.resolve() };
@@ -301,9 +311,6 @@ export class CookedAssetPreparation {
             estimatedPeakBytes: peak,
             priority: 0,
             signal: combined,
-            // Small directories share persistent Workers; large cold analyses
-            // release their high-water JS heap instead of hiding retained RAM.
-            retireWorker: peak > 8 * MiB
           });
           this.#assertSession(session, combined);
           assertAssetWorkerResult(result);
@@ -389,7 +396,7 @@ export class CookedAssetPreparation {
     url: string,
     identity: string,
     byteLength: number,
-    signal?: AbortSignal
+    signal?: AbortSignal,
   ): Promise<ImageTextureDirectory> {
     checkedImageHash(identity);
     checkedImageInteger(byteLength, 1, IMAGE_TEXTURE_LIMITS.directoryBytes);
@@ -402,7 +409,7 @@ export class CookedAssetPreparation {
       release = await this.#credit.acquire(
         { total: byteLength * 5, encoded: byteLength, ready: 0 },
         0,
-        bounded
+        bounded,
       );
       releaseIo = await this.#io.acquire({ total: 1, encoded: 0, ready: 0 }, 0, bounded);
       return await this.#fetchImageDirectory(url, identity, byteLength, bounded);
@@ -417,7 +424,7 @@ export class CookedAssetPreparation {
     url: string,
     identity: string,
     byteLength: number,
-    signal: AbortSignal
+    signal: AbortSignal,
   ): Promise<ImageTextureDirectory> {
     checkedImageHash(identity);
     checkedImageInteger(byteLength, 1, IMAGE_TEXTURE_LIMITS.directoryBytes);
@@ -476,7 +483,7 @@ export class CookedAssetPreparation {
     itemId: number,
     baseUrl: string,
     signal?: AbortSignal,
-    priority: 0 | 1 | 2 = 1
+    priority: 0 | 1 | 2 = 1,
   ): Promise<ImageTextureLease> {
     const leases = await this.readImageItems(session, directory, [itemId], baseUrl, signal, priority);
     return leases[0]!;
@@ -509,7 +516,7 @@ export class CookedAssetPreparation {
     baseUrl: string,
     signal?: AbortSignal,
     priority: 0 | 1 | 2 = 1,
-    context?: Pick<AssetAccessEvent, "mip" | "plane" | "pageX" | "pageY">
+    context?: Pick<AssetAccessEvent, "mip" | "plane" | "pageX" | "pageY">,
   ): Promise<readonly ImageTextureLease[]> {
     this.#assertSession(session, signal);
     if (itemIds.length < 1 || itemIds.length > 16) {
@@ -551,7 +558,7 @@ export class CookedAssetPreparation {
           ranges: 0,
           mip: snapshot.items[id]!.mip,
           startedMs: performance.now(),
-          completedMs: performance.now()
+          completedMs: performance.now(),
         });
       }
     }
@@ -561,7 +568,7 @@ export class CookedAssetPreparation {
       this.#signal(session, signal),
       controller.signal,
       registration.controller.signal,
-      AbortSignal.timeout(30000)
+      AbortSignal.timeout(30000),
     ]);
     let peak = 0;
     let encoded = 0;
@@ -579,7 +586,7 @@ export class CookedAssetPreparation {
     const ranges = imageRanges(
       ids
         .filter((id) => !hits.has(id) && !this.#localImagePayloads.has(directory))
-        .map((id) => ({ ...locateImageItem(snapshot, snapshot.items[id]!), priority }))
+        .map((id) => ({ ...locateImageItem(snapshot, snapshot.items[id]!), priority })),
     ).filter((range) => range.items.length > 1);
     const rangeCharge = ranges.reduce((sum, range) => sum + range.fetchedBytes * 2, 0);
     peak += rangeCharge;
@@ -675,14 +682,14 @@ export class CookedAssetPreparation {
             combined,
             priority,
             (remaining) => shrink(id, remaining),
-            rangeInputs.get(id)
+            rangeInputs.get(id),
           );
         } catch (error) {
           if (!hits.has(id)) shrink(id);
           controller.abort(error);
           throw error;
         }
-      })
+      }),
     );
     // All child tasks settled; shared range buffers can now retire.
     rangeInputs.clear();
@@ -736,7 +743,7 @@ export class CookedAssetPreparation {
         ranges: rangeCount,
         mip: context?.mip ?? snapshot.items[misses[0]!]!.mip,
         startedMs,
-        completedMs: performance.now()
+        completedMs: performance.now(),
       });
     return Object.freeze(
       results.map((result) => {
@@ -744,7 +751,7 @@ export class CookedAssetPreparation {
           throw new Error("Image batch lost an admitted result");
         }
         return result.value;
-      })
+      }),
     );
   }
 
@@ -778,7 +785,7 @@ export class CookedAssetPreparation {
         controller: new AbortController(),
         leases: new Set(),
         charge,
-        indexBytes: 0
+        indexBytes: 0,
       };
       directories.set(directory, registration);
       this.#imageDirectoryBytes += charge;
@@ -794,7 +801,7 @@ export class CookedAssetPreparation {
     signal: AbortSignal,
     priority: 0 | 1 | 2,
     release: (remaining?: { total: number; encoded: number; ready: number }) => void,
-    sharedInput?: () => Promise<ArrayBuffer>
+    sharedInput?: () => Promise<ArrayBuffer>,
   ): Promise<ImageTextureLease> {
     this.#assertSession(session, signal);
     const registration = this.#registerImageDirectory(session, directory);
@@ -802,7 +809,7 @@ export class CookedAssetPreparation {
     const combined = AbortSignal.any([
       this.#signal(session, signal),
       registered.controller.signal,
-      AbortSignal.timeout(30000)
+      AbortSignal.timeout(30000),
     ]);
     const admittedDirectory = registered.directory;
     const cacheKey = `${session}/${registered.cacheIdentity}/${itemId}`;
@@ -821,7 +828,7 @@ export class CookedAssetPreparation {
         transfer: task.input ? [task.input] : [],
         estimatedPeakBytes: peak,
         priority,
-        signal: combined
+        signal: combined,
       });
       this.#assertSession(session, combined);
       assertAssetWorkerResult(result);
@@ -842,16 +849,16 @@ export class CookedAssetPreparation {
           task: task.task,
           sourceRevision: task.sourceRevision,
           recipe: task.recipe,
-          itemId
+          itemId,
         };
         const mismatches = Object.entries(expected)
           .filter(([key, value]) => (result as unknown as Record<string, unknown>)[key] !== value)
           .map(
             ([key, value]) =>
-              `${key}=${String((result as unknown as Record<string, unknown>)[key])}, expected ${String(value)}`
+              `${key}=${String((result as unknown as Record<string, unknown>)[key])}, expected ${String(value)}`,
           );
         throw new Error(
-          `Image texture receipt provenance/domain mismatch: ${mismatches.join("; ")}; decoder=${result.decoderMemoryBytes}`
+          `Image texture receipt provenance/domain mismatch: ${mismatches.join("; ")}; decoder=${result.decoderMemoryBytes}`,
         );
       }
       if (!result.ok) {
@@ -908,7 +915,7 @@ export class CookedAssetPreparation {
           lease: lease.retain(),
           bytes,
           session,
-          expires: performance.now() + 5000
+          expires: performance.now() + 5000,
         });
         this.#decodedImageBytes += bytes;
         this.#expireDecodedImages();
@@ -978,14 +985,14 @@ export class CookedAssetPreparation {
   async importImage(
     session: string,
     input: Omit<ImageTextureImportTask, "version" | "session" | "task">,
-    signal?: AbortSignal
+    signal?: AbortSignal,
   ): Promise<Extract<ImageTextureImportResult, { ok: true }> & { release(): void }> {
     const combined = this.#signal(session, signal);
     const peakBytes = input.mime === "image/ktx2" ? 384 * MiB : 256 * MiB;
     const release = await this.#credit.acquire(
       { total: peakBytes, encoded: input.input.byteLength, ready: 48 * MiB },
       0,
-      combined
+      combined,
     );
     let handedOff = false;
     try {
@@ -996,7 +1003,7 @@ export class CookedAssetPreparation {
         estimatedPeakBytes: peakBytes,
         priority: 0,
         signal: combined,
-        retireWorker: true
+        retireWorker: true,
       });
       this.#assertSession(session, combined);
       assertAssetWorkerResult(result);
@@ -1017,7 +1024,7 @@ export class CookedAssetPreparation {
   registerLocalImagePayloads(
     session: string,
     directory: ImageTextureDirectory,
-    payloads: ReadonlyMap<string, ArrayBuffer>
+    payloads: ReadonlyMap<string, ArrayBuffer>,
   ): void {
     this.#registerImageDirectory(session, directory);
     for (const item of directory.items) {
@@ -1039,9 +1046,9 @@ export class CookedAssetPreparation {
     signal?: AbortSignal,
     priority: 0 | 1 | 2 = 1,
     locations?: CookedAssetTask["span"]["locations"],
-    purpose: GeometryPageReadPurpose = "query"
+    purpose: GeometryPageReadPurpose = "query",
   ): Promise<readonly GeometryPageProductV1[]> {
-    const spans = cookedGeometrySpans(registration.pages, pageIds, 8 * MiB, purpose);
+    const spans = cookedGeometrySpans(registration.pages, pageIds, 8 * MiB, purpose, locations !== undefined);
     if (pageIds.length > 64) {
       throw new RangeError("Cooked geometry batch exceeds 64 complete pages");
     }
@@ -1060,14 +1067,16 @@ export class CookedAssetPreparation {
         page.decodedBytes +
         residentClusterPageByteBound(registration.descriptor, pageId) +
         (purpose === "query" ? page.query.decodedBytes + clusters * 40 : 0) +
-        page.groupCount * 24 + clusters * 8
+        page.groupCount * 24 +
+        clusters * 8
       );
     };
     const decodedBytes = spans.reduce(
       (bytes, span) => bytes + span.pageIds.reduce((sum, id) => sum + pageCharge(id), 0),
-      0
+      0,
     );
     const encodedBytes = spans.reduce((bytes, span) => bytes + span.bytes, 0);
+    const fetchedBound = locations ? Math.ceil(encodedBytes * 1.125) : encodedBytes;
     const readyBytes = decodedBytes * 2;
     // Admit the entire result domain atomically. Partial ready reservations can
     // otherwise deadlock two bootstrap batches waiting on each other's tails.
@@ -1076,16 +1085,16 @@ export class CookedAssetPreparation {
       4096 +
         registration.pages.length * 512 +
         registration.groups.length * 128 +
-        registration.formats.length * 128
+        registration.formats.length * 128,
     );
     const release = await this.#credit.acquire(
       {
-        total: encodedBytes * 3 + decodedBytes * 3 + registrationBytes * Math.min(4, spans.length),
-        encoded: encodedBytes,
-        ready: readyBytes
+        total: fetchedBound * 3 + decodedBytes * 3 + registrationBytes * Math.min(4, spans.length),
+        encoded: fetchedBound,
+        ready: readyBytes,
       },
       priority,
-      combined
+      combined,
     );
     const leases = this.#readyLeases.get(session);
     if (!leases || combined.aborted) {
@@ -1107,12 +1116,12 @@ export class CookedAssetPreparation {
             pages: span.pageIds.map((id) => registration.pages[id]!),
             span: locations
               ? { ...span, locations: locations.filter((location) => span.pageIds.includes(location.pageId)) }
-              : span
+              : span,
           },
           span.bytes * 2 + decodedBytes * 3,
           priority,
           batchSignal,
-          { key: session, value: registration }
+          { key: session, value: registration },
         );
         if (!result.ok || result.kind !== "geometry" || result.pages.length !== span.pageIds.length) {
           throw new Error("Cooked geometry receipt domain mismatch");
@@ -1140,17 +1149,17 @@ export class CookedAssetPreparation {
                 value.decodedPageHash128 === undefined
                   ? undefined
                   : Uint8Array.from(value.decodedPageHash128.slice(0, 32).match(/../gu)!, (s) =>
-                      parseInt(s, 16)
+                      parseInt(s, 16),
                     ),
               integrity: value.integrity,
               bytes: value.bytes,
-              queryBytes: value.queryBytes
-            })
+              queryBytes: value.queryBytes,
+            }),
           );
           const record = new DataView(
             descriptor.pageRecords.buffer,
             descriptor.pageRecords.byteOffset + pageId * 32,
-            32
+            32,
           );
           if (
             value.prepared.groupBegin !== record.getUint32(16, true) ||
@@ -1159,7 +1168,7 @@ export class CookedAssetPreparation {
             throw new Error("Cooked geometry prepared group domain mismatch");
           }
           importPreparedResidentPage(result, page, value.prepared, () =>
-            lease.releasePage(pageCharge(pageId))
+            lease.releasePage(pageCharge(pageId)),
           );
           pages.set(pageId, page);
         }
@@ -1187,6 +1196,8 @@ export class CookedAssetPreparation {
       ioMs: this.#ioMs,
       busyMs: this.#busyMs,
       ranges: this.#ranges,
+      geometryFetchedBytes: this.#geometryFetchedBytes,
+      geometryHttpRanges: this.#geometryHttpRanges,
       sessions: this.#sessions.size,
       credit: this.#credit.evidence(),
       imageDirectoryBytes: this.#imageDirectoryBytes,
@@ -1195,7 +1206,7 @@ export class CookedAssetPreparation {
       taskCapacityBytes: this.#credit.limits.total,
       decodedImageCacheBytes: this.#decodedImageBytes,
       decodedImageCacheHits: this.#decodedImageHits,
-      io: this.#io.evidence()
+      io: this.#io.evidence(),
     };
   }
 
@@ -1244,24 +1255,25 @@ export class CookedAssetPreparation {
     bytes: number,
     priority: 0 | 1 | 2,
     signal: AbortSignal,
-    registration?: { key: string; value: unknown }
+    registration?: { key: string; value: unknown },
   ): Promise<CookedAssetResult> {
     return new Promise((resolve, reject) => {
       const value = registration?.value as CookedGeometryRegistration | undefined;
       const metadataBytes = value
         ? Object.values(value.descriptor).reduce<number>(
             (sum, part) => sum + (ArrayBuffer.isView(part) ? part.byteLength : 0),
-            4096 + value.pages.length * 512 + value.groups.length * 128 + value.formats.length * 128
+            4096 + value.pages.length * 512 + value.groups.length * 128 + value.formats.length * 128,
           )
         : 0;
       this.#geometryFrontier.push({
         task,
-        registration: value && registration ? { key: registration.key, value, bytes: metadataBytes } : undefined,
+        registration:
+          value && registration ? { key: registration.key, value, bytes: metadataBytes } : undefined,
         bytes: bytes + metadataBytes,
         priority,
         signal,
         resolve,
-        reject
+        reject,
       });
       if (!this.#geometryScheduled) {
         this.#geometryScheduled = true;
@@ -1274,7 +1286,7 @@ export class CookedAssetPreparation {
 
   async #flushGeometry(): Promise<void> {
     this.#geometryScheduled = false;
-    const pending = this.#geometryFrontier.splice(0);
+    const pending = this.#geometryFrontier.splice(0).sort((a, b) => a.priority - b.priority);
     while (pending.length) {
       const first = pending.shift()!;
       const batch = [first];
@@ -1298,36 +1310,158 @@ export class CookedAssetPreparation {
       for (const entry of batch) entry.signal.addEventListener("abort", check, { once: true });
       check();
       const work = async () => {
-        let releaseIo: (() => void) | undefined;
-        try {
-          releaseIo = await this.#io.acquire(
+        const items: {
+          id: number;
+          uri: string;
+          offset: string;
+          bytes: number;
+          objectBytes: string;
+          priority: number;
+          init: CookedGeometryRegistration["init"];
+        }[] = [];
+        const keys: string[] = [];
+        const add = (
+          uri: string,
+          offset: string,
+          bytes: number,
+          init: CookedGeometryRegistration["init"],
+        ) => {
+          keys.push(`${uri}/${offset}/${bytes}`);
+          items.push({
+            id: items.length,
+            uri,
+            offset,
+            bytes,
+            objectBytes: uri,
+            priority: first.priority,
+            init,
+          });
+        };
+        for (const entry of batch) {
+          const init = entry.registration!.value.init;
+          if (entry.task.span.locations) {
+            for (const location of entry.task.span.locations) {
+              if (location.queryUrl) {
+                add(location.url, location.offset, location.geometryBytes!, init);
+                add(location.queryUrl, location.queryOffset!, location.bytes - location.geometryBytes!, init);
+              } else {
+                add(location.url, location.offset, location.bytes, init);
+              }
+            }
+          } else {
+            if (!entry.registration)
+              throw new Error("Geometry IO requires its immutable source registration");
+            add(entry.registration.value.url, String(entry.task.span.offset), entry.task.span.bytes, init);
+          }
+        }
+        const byInit = new Map<CookedGeometryRegistration["init"], typeof items>();
+        for (const item of items) {
+          // Separate sources commonly hold distinct empty RequestInit objects.
+          // Compare every own field; opaque bodies/options still require
+          // reference equality. Never merge different request semantics.
+          const initKeys = Object.keys(item.init) as (keyof typeof item.init)[];
+          const matching = [...byInit.keys()].find(
+            (init) =>
+              Object.keys(init).length === initKeys.length &&
+              initKeys.every((key) => Object.hasOwn(init, key) && Object.is(init[key], item.init[key])),
+          );
+          const init = matching ?? item.init;
+          let group = byInit.get(init);
+          if (!group) byInit.set(init, (group = []));
+          group.push(item);
+        }
+        const located = batch.every((entry) => entry.task.span.locations !== undefined);
+        const ranges = [...byInit].flatMap(([init, group]) =>
+          imageRanges(group, {
+            maxBytes: 8 * MiB,
+            maxGapBytes: 64 * 1024,
+            maxOverfetchRatio: located ? 0.125 : 0,
+          }).map((range) => ({ ...range, init })),
+        );
+        const logicalBytes = items.reduce((sum, item) => sum + item.bytes, 0);
+        if (
+          ranges.reduce((sum, range) => sum + range.fetchedBytes, 0) >
+          Math.ceil(logicalBytes * (located ? 1.125 : 1))
+        ) {
+          throw new RangeError("Geometry physical ranges exceed admitted encoded credit");
+        }
+        const inputs: { key: string; bytes: Uint8Array<ArrayBuffer> }[] = [];
+        const transfer = new Set<ArrayBuffer>();
+        const inputKeys = new Set<string>();
+        // Fetching holds IO credit, not a Worker. Encoded/result byte credit
+        // remains with readGeometry through decode, verification and import.
+        await loadAssetBatch(ranges, 4, abort.signal, async (range, _index, signal) => {
+          const releaseIo = await this.#io.acquire(
             { total: 1, encoded: 0, ready: 0 },
             first.priority,
-            abort.signal
+            signal,
           );
-          const result = await this.#pool.submit<CookedGeometryBatch, CookedGeometryBatchResult>({
-            request: { version: COOKED_GEOMETRY_PROTOCOL_VERSION, kind: "geometry-batch", tasks: batch.map((entry) => entry.task) },
-            registrations: [...new Map(batch.flatMap((entry) => {
-              if (!entry.registration) return [];
-              const { key, bytes, value } = entry.registration;
-              return [[key, { key, bytes, value: { descriptor: value.descriptor, url: value.url,
-                init: value.init, verifyPageSha256: value.verifyPageSha256 } }] as const];
-            })).values()],
-            transfer: [],
-            estimatedPeakBytes: bytes,
-            priority: first.priority,
-            signal: abort.signal
-          });
-          if (result.kind !== "geometry-batch" || result.results.length !== batch.length) {
-            throw new Error("Geometry batch receipt domain mismatch");
+          try {
+            const at = performance.now();
+            const payload = new Uint8Array(
+              await new HttpRangeReadablePackV6(range.uri, range.init).read(
+                BigInt(range.start),
+                range.fetchedBytes,
+                signal,
+              ),
+            );
+            this.#ioMs += performance.now() - at;
+            this.#geometryFetchedBytes += payload.byteLength;
+            this.#geometryHttpRanges++;
+            transfer.add(payload.buffer);
+            for (const id of range.items) {
+              if (inputKeys.has(keys[id]!)) continue;
+              inputKeys.add(keys[id]!);
+              const item = items[id]!;
+              const offset = Number(BigInt(item.offset) - BigInt(range.start));
+              inputs.push({ key: keys[id]!, bytes: payload.subarray(offset, offset + item.bytes) });
+            }
+          } finally {
+            releaseIo();
           }
-          for (let i = 0; i < batch.length; i++) {
-            const entry = batch[i]!;
-            if (entry.signal.aborted) entry.reject(entry.signal.reason);
-            else entry.resolve(result.results[i]!);
-          }
-        } finally {
-          releaseIo?.();
+        });
+        const result = await this.#pool.submit<CookedGeometryBatch, CookedGeometryBatchResult>({
+          request: {
+            version: COOKED_GEOMETRY_PROTOCOL_VERSION,
+            kind: "geometry-batch",
+            tasks: batch.map((entry) => entry.task),
+            inputs,
+          },
+          registrations: [
+            ...new Map(
+              batch.flatMap((entry) => {
+                if (!entry.registration) return [];
+                const { key, bytes, value } = entry.registration;
+                return [
+                  [
+                    key,
+                    {
+                      key,
+                      bytes,
+                      value: {
+                        descriptor: value.descriptor,
+                        url: value.url,
+                        init: value.init,
+                        verifyPageSha256: value.verifyPageSha256,
+                      },
+                    },
+                  ] as const,
+                ];
+              }),
+            ).values(),
+          ],
+          transfer: [...transfer],
+          estimatedPeakBytes: bytes,
+          priority: first.priority,
+          signal: abort.signal,
+        });
+        if (result.kind !== "geometry-batch" || result.results.length !== batch.length) {
+          throw new Error("Geometry batch receipt domain mismatch");
+        }
+        for (let i = 0; i < batch.length; i++) {
+          const entry = batch[i]!;
+          if (entry.signal.aborted) entry.reject(entry.signal.reason);
+          else entry.resolve(result.results[i]!);
         }
       };
       void work()
@@ -1344,7 +1478,7 @@ export class CookedAssetPreparation {
     estimatedPeakBytes: number,
     priority: 0 | 1 | 2,
     signal?: AbortSignal,
-    registration?: { key: string; value: unknown }
+    registration?: { key: string; value: unknown },
   ): Promise<CookedAssetResult> {
     const combined = this.#signal(task.session, signal);
     {
@@ -1380,7 +1514,7 @@ export class CookedAssetPreparation {
 function geometryReadyLease(
   release: (remaining?: { total: number; encoded: number; ready: number }) => void,
   decodedBytes: number,
-  finished: () => void
+  finished: () => void,
 ) {
   let remaining = decodedBytes;
   let imported = false;
@@ -1423,7 +1557,7 @@ function geometryReadyLease(
         shrink();
       }
     },
-    cancel
+    cancel,
   };
 }
 

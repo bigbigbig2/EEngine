@@ -3,6 +3,7 @@ import { createHash } from "node:crypto";
 import { webCookTransferFixture } from "../helpers/web-cook-transfer-fixture.mjs";
 import test from "node:test";
 import { Signal } from "../../.test-dist/core/Signal.js";
+import { VIEW_GEOMETRY_CONTROL_BYTES } from "../../.test-dist/gpu/ViewGeometryAbi.js";
 
 globalThis.GPUBufferUsage ??= Object.freeze({ MAP_READ: 1, COPY_DST: 2 });
 globalThis.GPUMapMode ??= Object.freeze({ READ: 1 });
@@ -84,6 +85,7 @@ function registerProduct(runtime, source, residency) {
   residency.workChanged ??= new Signal();
   residency.contentChanged ??= new Signal();
   residency.renderDependencyPages ??= () => [];
+  residency.preparePageForUpload ??= page => page;
   residency.sourceForStreaming = () => provider;
   runtime.registerProduct(provider, residency);
 }
@@ -305,6 +307,64 @@ test("resident feedback causes no IO and cannot authorize eviction without a com
   runtime.destroy();
 });
 
+test("multi-window usage preserves only completed convergence certificates and misses revoke them", async () => {
+  const { GeometryDemandSnapshot } = await import("../../.test-dist/gpu/GeometryDemandSnapshot.js");
+  const { SceneRefinement } = await import("../../.test-dist/render/SceneRefinement.js");
+  globalThis.GPUBufferUsage = { ...globalThis.GPUBufferUsage, STORAGE: 128, UNIFORM: 64, COPY_SRC: 4 };
+  globalThis.GPUShaderStage ??= { COMPUTE: 4 };
+  const gpu = device();
+  Object.assign(gpu, {
+    limits: { maxComputeWorkgroupsPerDimension: 65535 },
+    createBindGroupLayout: x => x, createPipelineLayout: x => x,
+    createShaderModule: x => x, createBindGroup: x => x,
+    createComputePipelineAsync: async x => x
+  });
+  gpu.queue.writeBuffer = (buffer, offset, data) => buffer.bytes.set(new Uint8Array(data.buffer, data.byteOffset, data.byteLength), offset);
+  const enc = encoder();
+  enc.clearBuffer = b => b.bytes.fill(0);
+  enc.beginComputePass = () => ({ setPipeline() {}, setBindGroup() {}, dispatchWorkgroups() {}, end() {} });
+  const snapshot = new GeometryDemandSnapshot(gpu, new FakeBuffer({ size: 128 }), new FakeBuffer({ size: 16 }), 4, 1, d => new FakeBuffer(d));
+  await snapshot.prepare();
+  const runtime = new GeometryPageStreamingRuntimeV1(gpu, { productGeneration: 1 }, { readback: { slotCount: 2, bytesPerSlot: 64 } });
+  const state = new SceneRefinement();
+  state.begin("fixed-view", "fixed-quality", 0);
+  let submitFrame = 0;
+  async function window(sourceFrame, remaining, activeMiss = false, extent = 3) {
+    const frame = ++submitFrame;
+    snapshot.begin(enc);
+    snapshot.encode(enc, frame);
+    snapshot.output.bytes.set(packGeometryPageDemandHeaderV1({ attempted: 0, capacity: 1, overflow: activeMiss ? 1 : 0, frameRevisionLow: sourceFrame, usageAttempted: 1, usageCapacity: 1, usageOverflow: remaining ? 1 : 0 }));
+    new DataView(snapshot.output.bytes.buffer).setUint32(28, extent, true);
+    snapshot.output.bytes.set(packGeometryPageDemandV1({ productTableSlot: 0, productGeneration: 1, pageId: 0, priority: 0, currentViewMissing: false, residentUsage: true }), 48);
+    runtime.encodeDemandReadback({ ...command(), gpu_encoder: enc }, snapshot.output, frame);
+    await runtime.consumeCompleted(frame + 1);
+    const r = runtime.refinementState();
+    state.completed({ frame, ...r, pendingGeometry: 0, stagedGeometry: 0, limited: false, shadowRequired: false, texturesFull: true, error: null }, frame);
+    return r;
+  }
+  assert.equal((await window(1, true)).mainComplete, false);
+  assert.equal((await window(1, true)).mainFrame, -1);
+  assert.equal((await window(1, false)).mainFrame, 1);
+  assert.equal(state.evidence().phase, "refining");
+  assert.equal((await window(4, true)).mainFrame, 1, "partial next observation cannot advance certificate");
+  assert.equal(state.evidence().phase, "refining");
+  await window(4, true);
+  await window(4, false);
+  assert.equal(state.evidence().phase, "view-settled");
+  assert.equal((await window(7, true)).mainComplete, true);
+  assert.equal(state.evidence().phase, "view-settled");
+  assert.equal((await window(7, true, true)).mainComplete, false, "active miss revokes immediately");
+  assert.equal(state.evidence().phase, "refining");
+  await window(7, false, true);
+  await window(10, false, false, 1);
+  assert.equal(state.evidence().phase, "refining");
+  await window(11, false, false, 1);
+  assert.equal(state.evidence().phase, "view-settled");
+  runtime.updatePressure({ cameraState: "cut" }, 20);
+  assert.equal(runtime.refinementState().mainComplete, false);
+  runtime.destroy();
+});
+
 test("GPU demand ring copies in-frame and maps only after a later completion", async () => {
   const ring = new GpuGeometryDemandReadbackRingV1({
     device: device(),
@@ -341,19 +401,19 @@ test("bounded work status reports a whole-cut failure even with optional counter
     }
   );
   const source = new FakeBuffer({ size: 128, usage: 0 });
-  // Finalize clears a rejected cut, while the reservation counters remain diagnostics.
-  source.bytes.set(new Uint8Array(new Uint32Array([2, 0, 0, 1, 1, 7, 0, 0]).buffer));
+  // Whole-cut status is mandatory even with optional counters disabled.
+  source.bytes.set(new Uint8Array(new Uint32Array([0, 1, 7]).buffer));
   runtime.encodeWorkStatusReadback(command(), source, 10);
   assert.equal(runtime.evidence().workStatus, undefined);
   await runtime.consumeCompleted(10);
   assert.equal(runtime.evidence().workStatus, undefined);
   await assert.rejects(
     runtime.consumeCompleted(11),
-    /Main MeshletWork frame 10 rejected.*attempted=2.*capacity=1.*overflow=1/
+    /Main View geometry frame 10 failed: status=1, generation=7/
   );
-  assert.equal(runtime.evidence().workStatus.header.writtenCount, 0);
-  assert.equal(runtime.evidence().workStatus.header.overflowCount, 1);
-  assert.match(runtime.evidence().lastError, /rejected/);
+  assert.equal(runtime.evidence().workStatus.header.count, 0);
+  assert.equal(runtime.evidence().workStatus.header.status, 1);
+  assert.match(runtime.evidence().lastError, /failed/);
   runtime.destroy();
 });
 
@@ -366,7 +426,7 @@ test("bounded work header copy obeys abort/retry and independent main/shadow fra
     }
   );
   const source = new FakeBuffer({ size: 128, usage: 0 });
-  source.bytes.set(new Uint8Array(new Uint32Array([1, 1, 0, 4, 0, 3, 0, 0]).buffer));
+  source.bytes.set(new Uint8Array(new Uint32Array([1, 0, 3]).buffer));
   const aborted = [];
   runtime.encodeWorkStatusReadback(
     {
@@ -387,7 +447,7 @@ test("bounded work header copy obeys abort/retry and independent main/shadow fra
   runtime.encodeWorkStatusReadback(command(), source, 3, true);
   await runtime.consumeCompleted(4);
   assert.equal(runtime.evidence().workStatus.shadow, true);
-  assert.equal(runtime.evidence().workStatus.header.writtenCount, 1);
+  assert.equal(runtime.evidence().workStatus.header.count, 1);
   assert.equal(runtime.evidence().lastError, null);
   runtime.destroy();
 });
@@ -578,8 +638,8 @@ test("a retired later context is not polled after an earlier context yields", as
   const first = {},
     second = {};
   try {
-    const status = new FakeBuffer({ size: 32, usage: 0 });
-    new DataView(status.bytes.buffer).setUint32(12, 1, true);
+    const status = new FakeBuffer({ size: VIEW_GEOMETRY_CONTROL_BYTES, usage: 0 });
+    new DataView(status.bytes.buffer).setUint32(8, 1, true);
     runtime.encodeWorkStatusReadback(command(), status, 1, false, first);
     runtime.encodeWorkStatusReadback(command(), status, 1, false, second);
     const poll = runtime.consumeCompleted(2);

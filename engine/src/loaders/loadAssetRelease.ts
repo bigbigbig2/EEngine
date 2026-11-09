@@ -82,6 +82,7 @@ type CellEntry = AssetReleaseCellEntry;
 export interface AssetReleaseSceneOptions {
   /** CPU metadata admission, including the loader's conservative expansion charge. */
   readonly geometryMetadataBytes?: number;
+  readonly locatorCacheBytes?: number;
 }
 export interface AssetReleaseAttachment {
   /** Removes only the CPU membership added by this attachment. Await
@@ -156,7 +157,9 @@ export class AssetReleaseScene {
     if (!Number.isSafeInteger(metadataLimit) || metadataLimit < 1 || metadataLimit > 8 * 1024 ** 3) {
       throw new RangeError("Release geometry CPU metadata budget must be in 1 byte..8 GiB");
     }
-    const release = await AssetRelease.open(url, signal, observeAccess);
+    const release = await AssetRelease.open(url, signal, observeAccess, {
+      locatorCacheBytes: options.locatorCacheBytes
+    });
     try {
       const scene = await release.json<SceneProduct>(release.root.scene, 8 * 1024 ** 2, signal);
       if (
@@ -624,6 +627,10 @@ export class AssetReleaseScene {
         };
         const asset = ModelAsset.from(definition, {
           store: new MemoryWebGeometryPageSpillStoreV1({ maxBytes: 32 * 1024 ** 2 }),
+          // Reusable metadata borrows this loader's already-accounted shared
+          // descriptor/analysis. Its small-model default must not reject a
+          // legal immutable Product after aggregate admission has succeeded.
+          geometryMetadataBytes: this.geometryMetadataLimit,
           task: createTask(),
           recreateTask: createTask,
           mapProduct: async (source) => {
@@ -1054,6 +1061,9 @@ export class AssetReleaseScene {
       cellDirectoryBytes: this.#cellDirectoryBytes,
       imageMetadataBytes: this.#imageMetadataBytes,
       retiringModels: this.#retirements.size,
+      // Device-independent shared worker owner, separate from this release's
+      // locator/metadata reader. Includes geometry IO performed in Workers.
+      sharedPreparation: cookedAssetPreparation().evidence(),
       instances: [...this.#active.values()].reduce(
         (sum, entry) => sum + entry.sets.reduce((n, set) => n + set.count, 0),
         0

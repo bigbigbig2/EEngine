@@ -107,7 +107,7 @@ export type {
   AssetReleaseAttachment
 } from "./loaders/loadAssetRelease.js";
 export { AssetRelease } from "./assets/AssetRelease.js";
-export type { AssetAccessEvent, AssetAccessObserver } from "./assets/AssetRelease.js";
+export type { AssetAccessEvent, AssetAccessObserver, AssetReleaseOptions } from "./assets/AssetRelease.js";
 export type { LoadProductModelOptions } from "./loaders/loadProductModel.js";
 export type { ModelContentSource, ModelProductTask, ModelProductAppearance } from "./assets/ModelAsset.js";
 export type {

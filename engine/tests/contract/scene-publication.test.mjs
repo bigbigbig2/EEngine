@@ -1,9 +1,10 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { mat4 } from "gl-matrix";
-import { ScenePublication } from "../../.test-dist/gpu/ScenePublication.js";
+import { ScenePublication, ScenePublicationSupersededError } from "../../.test-dist/gpu/ScenePublication.js";
 import { Scene } from "../../.test-dist/scene/Scene.js";
 import { InstanceSet } from "../../.test-dist/scene/InstanceSet.js";
+import { modelGeometryContent } from "../../.test-dist/scene/ModelInstance.js";
 import { ModelAsset } from "../../.test-dist/assets/ModelAsset.js";
 import { ModelDefinition } from "../../.test-dist/assets/ModelDefinition.js";
 import { StandardMaterial } from "../../.test-dist/material/StandardMaterial.js";
@@ -17,31 +18,6 @@ import { GPU_INSTANCE_FLAGS } from "../../.test-dist/gpu/GpuInstanceAbi.js";
 
 globalThis.GPUShaderStage ??= { VERTEX: 1, FRAGMENT: 2, COMPUTE: 4 };
 globalThis.GPUBufferUsage ??= { MAP_READ: 1, COPY_SRC: 4, COPY_DST: 8, UNIFORM: 64, STORAGE: 128 };
-
-// Encoded-resource fake only: tests below exercise publication transactions,
-// not GPU selection. The actual directory shader has separate GPU validation.
-function directoryDevice() {
-  return {
-    lost: new Promise(() => {}),
-    limits: { maxBufferSize: 1 << 27, maxStorageBufferBindingSize: 1 << 27 },
-    queue: { writeBuffer() {} },
-    createBuffer({ size, label }) {
-      return { size, label, destroy() {} };
-    },
-    createBindGroupLayout(value) {
-      return value;
-    },
-    createPipelineLayout(value) {
-      return value;
-    },
-    createShaderModule(value) {
-      return value;
-    },
-    async createComputePipelineAsync(value) {
-      return value;
-    }
-  };
-}
 
 test("publication columns repair moved rows from immutable scratch and undo only the candidate", () => {
   const owner = new GeometryPublicationColumns();
@@ -65,7 +41,7 @@ test("publication columns repair moved rows from immutable scratch and undo only
   const grow = owner.begin(
     65,
     Int32Array.from({ length: 65 }, (_, i) => (i < 2 ? i : -1)),
-    Uint8Array.from({ length: 65 }, (_, i) => Number(i >= 2))
+    Uint8Array.from({ length: 65 }, (_, i) => Number(i >= 2)),
   );
   assert.notEqual(grow.columns.geometryIndices.buffer, storage);
   grow.columns.geometryIndices[0] = 999;
@@ -75,17 +51,17 @@ test("publication columns repair moved rows from immutable scratch and undo only
   assert.equal(owner.evidence().bytes, 0);
 });
 
-function fixture() {
+function fixture(deferredReady = false) {
   const material = new StandardMaterial();
   const definition = new ModelDefinition({
     nodes: [{ id: 0, parentId: null, localMatrix: mat4.create() }],
     primitives: [{ nodeId: 0, geometryIndex: 0, materialSlot: 0 }],
-    materials: [{ materialIndex: 0, alphaMode: "OPAQUE", doubleSided: false }]
+    materials: [{ materialIndex: 0, alphaMode: "OPAQUE", doubleSided: false }],
   });
   const asset = ModelAsset.from(definition, {
     store: new MemoryWebGeometryPageSpillStoreV1({ maxBytes: 1024 }),
     task: { provider: { async *revisions() {} }, finish: async () => {}, release() {} },
-    release() {}
+    release() {},
   });
   const descriptor = triangleProductFixture().descriptor;
   const part = {
@@ -95,7 +71,7 @@ function fixture() {
       assetReferenceBegin: 0,
       productTableSlot: 1,
       productGeneration: 1,
-      residency: {}
+      residency: {},
     },
     geometryIndices: [0],
     localAssets: [0],
@@ -108,10 +84,10 @@ function fixture() {
           hasUv1: false,
           hasUv2: false,
           hasNormal: false,
-          hasTangent: false
-        }
-      ]
-    }
+          hasTangent: false,
+        },
+      ],
+    },
   };
   const leases = [];
   const content = {
@@ -137,22 +113,28 @@ function fixture() {
             released = true;
             release();
           }
-        }
+        },
       };
+      if (deferredReady) {
+        let finish;
+        lease.ready = new Promise(resolve => finish = resolve);
+        lease.complete = false;
+        lease.finishReady = () => { lease.complete = true; lease.onChanged.emit(); finish(); };
+      }
       leases.push(lease);
       return lease;
-    }
+    },
   };
   const scene = new Scene(),
     set = new InstanceSet(asset);
-  const publication = new ScenePublication(scene, content, directoryDevice());
+  const publication = new ScenePublication(scene, content);
   scene.add(set);
   const commit = (candidate, aborted = false) =>
     candidate.commit({
       gpuDone: Promise.resolve(),
       observeSubmission(observer) {
         aborted ? observer.aborted(new Error("abort")) : observer.submitted(Promise.resolve());
-      }
+      },
     });
   const fields = (frame, aborted = false, committedOnly = false) => {
     if (committedOnly) {
@@ -168,13 +150,13 @@ function fixture() {
         },
         encodePendingPatch() {
           return null;
-        }
+        },
       },
       {
         observeSubmission(observer) {
           aborted ? observer.aborted(new Error("abort")) : observer.submitted(Promise.resolve());
-        }
-      }
+        },
+      },
     );
     return batch ?? { frameId: frame };
   };
@@ -191,30 +173,31 @@ function fixture() {
       set.dispose();
       asset.release();
       await asset.released;
-    }
+    },
   };
 }
 
-test("view demand changes readiness without deleting known authored rows or physical lineage", async () => {
+test("incremental preparation retains complete coarse rows and leases across view changes", async () => {
   const f = fixture();
   try {
     f.set.addMany(new Float32Array([...mat4.create(), ...mat4.create(), ...mat4.create()]));
     await f.publication.prepare();
-    const first = await f.publication.build(() => 1);
-    f.commit(first);
-    await f.publication.prepare(false, false);
-    const dormant = await f.publication.build(() => 2);
-    assert.equal(dormant.source.count, 3);
-    assert.ok(dormant.source.flags.every((flags) => (flags & GPU_INSTANCE_FLAGS.GeometryPending) !== 0));
-    assert.deepEqual([...dormant.retained], [0, 1, 2]);
-    f.commit(dormant);
-    await f.publication.prepare();
-    const restored = await f.publication.build(() => 3);
-    assert.equal(restored.source.count, 3);
-    assert.ok(restored.source.flags.every((flags) => (flags & GPU_INSTANCE_FLAGS.GeometryPending) === 0));
-    assert.deepEqual([...restored.retained], [0, 1, 2]);
-    f.commit(restored);
-  } finally { await f.dispose(); }
+    f.commit(await f.publication.build(() => 1));
+    const acquired = f.leases.length;
+    for (let frame = 2; frame < 5; frame++) {
+      await f.publication.prepare(true, false);
+      const next = await f.publication.build(() => frame);
+      assert.equal(next.source.count, 3);
+      assert.ok(next.source.flags.every((flags) => !(flags & GPU_INSTANCE_FLAGS.GeometryPending)));
+      assert.deepEqual([...next.retained], [0, 1, 2]);
+      f.commit(next);
+    }
+    assert.equal(f.leases.length, acquired, "camera changes must not reacquire coarse Models");
+    assert.equal(f.publication.pendingModels, 0);
+    assert.equal(f.publication.dirty, false);
+  } finally {
+    await f.dispose();
+  }
 });
 
 test("a command abort is distinct from a newer authored publication", async () => {
@@ -238,74 +221,84 @@ test("a command abort is distinct from a newer authored publication", async () =
   }
 });
 
-test("recovery demand replays CPU identities within current membership without preloading the world", () => {
-  const directory = new WorldModelDirectory(directoryDevice(), () => {});
+test("a new directory epoch reconstructs the complete authored coarse membership", () => {
+  const directory = new WorldModelDirectory(() => {});
   const content = () => ({ identity: {}, retain: () => () => {} });
   const first = content(),
-    second = content(),
-    retired = content();
+    second = content();
   try {
-    directory.restoreDemand(new Set([second.identity, retired.identity]));
     directory.publish(
       [first, second].map((value, i) => ({
         key: String(i),
         content: value,
         transform: mat4.create(),
-        flags: 7
-      }))
+        flags: 7,
+      })),
     );
-    assert.equal(directory.explicitPreload, false);
-    assert.equal(directory.demandKnown, true);
-    assert.deepEqual([...directory.demandedContents()], [second]);
-    assert.throws(() => directory.restoreDemand(new Set()), /precede/);
+    assert.equal(directory.isReady, true);
+    assert.deepEqual(new Set(directory.coarseContents()), new Set([first, second]));
+    assert.equal(directory.coarseIdentities.size, 2);
   } finally {
     directory.destroy();
   }
 });
 
-test("directory deltas retain stable model slots and upload only changed or moved rows within capacity", async () => {
-  const gpu = directoryDevice(), writes = [], buffers = [];
-  const allocate = gpu.createBuffer;
-  gpu.createBuffer = descriptor => { const buffer = allocate(descriptor); buffers.push(buffer); return buffer; };
-  gpu.queue.writeBuffer = (buffer, offset, bytes) => writes.push({ buffer, offset, bytes: bytes.byteLength });
-  const directory = new WorldModelDirectory(gpu, () => {});
+test("CPU membership deltas retain shared content once and fail atomically before release", async () => {
   let retained = 0;
-  const content = () => ({ identity: {}, retain() { retained++; return () => retained--; } });
-  const first = content(), second = content();
-  const row = (key, value, x = 0) => ({ key, content: value, transform: mat4.fromTranslation(mat4.create(), [x, 0, 0]), flags: 7 });
+  const directory = new WorldModelDirectory(() => {});
+  const content = () => ({
+    identity: {},
+    retain() {
+      retained++;
+      return () => retained--;
+    },
+  });
+  const first = content(),
+    second = content();
+  const row = (key, content) => ({ key, content, transform: mat4.create(), flags: 7 });
   try {
-    directory.publish(Array.from({ length: 128 }, (_, index) => row(String(index), index % 2 ? first : second)));
+    directory.publish(Array.from({ length: 128 }, (_, i) => row(String(i), i % 2 ? first : second)));
     assert.equal(retained, 2);
-    const count = buffers.length, storage = buffers.at(-1);
-    writes.length = 0;
-    directory.patch([row("51", first, 10)], []);
-    assert.equal(buffers.length, count);
-    assert.equal(writes.reduce((sum, value) => sum + value.bytes, 0), 32);
-    assert.equal(writes[0].buffer, storage);
-    writes.length = 0;
-    directory.patch([], ["2"]);
-    assert.equal(writes.reduce((sum, value) => sum + value.bytes, 0), 32);
+    directory.patch([row("51", first)], ["2"]);
     assert.equal(directory.evidence().authoredRows, 127);
     assert.equal(directory.modelCount, 2);
-  } finally { directory.destroy(); }
-  await Promise.resolve();
+    const broken = {
+      identity: {},
+      retain() {
+        throw new Error("source retired");
+      },
+    };
+    assert.throws(() => directory.patch([row("1", broken)], ["0"]), /source retired/);
+    assert.equal(directory.evidence().authoredRows, 127);
+    assert.equal(retained, 2);
+    assert.equal(directory.contains(broken.identity), false);
+  } finally {
+    directory.destroy();
+  }
   assert.equal(retained, 0);
 });
 
 test("directory replacement at the model slot limit uses released slots without rejecting complete membership", () => {
-  const directory = new WorldModelDirectory(directoryDevice(), () => {});
+  const directory = new WorldModelDirectory(() => {});
   const contents = Array.from({ length: 65536 }, () => ({ identity: {}, retain: () => () => {} }));
   const matrix = mat4.create();
   try {
-    directory.publish(contents.map((content, index) => ({ key: String(index), content, transform: matrix, flags: 7 })));
+    directory.publish(
+      contents.map((content, index) => ({ key: String(index), content, transform: matrix, flags: 7 })),
+    );
     const replacement = { identity: {}, retain: () => () => {} };
     directory.patch([{ key: "0", content: replacement, transform: matrix, flags: 7 }], []);
     assert.equal(directory.modelCount, 65536);
     assert.equal(directory.contains(contents[0].identity), false);
     assert.equal(directory.contains(replacement.identity), true);
-    assert.throws(() => directory.patch([{ key: "extra", content: contents[0], transform: matrix, flags: 7 }], []), /slot capacity/);
+    assert.throws(
+      () => directory.patch([{ key: "extra", content: contents[0], transform: matrix, flags: 7 }], []),
+      /slot capacity/,
+    );
     assert.equal(directory.modelCount, 65536);
-  } finally { directory.destroy(); }
+  } finally {
+    directory.destroy();
+  }
 });
 
 test("one source owner publishes compact models and arbitrary typed producers with stable hole repair", async () => {
@@ -326,7 +319,7 @@ test("one source owner publishes compact models and arbitrary typed producers wi
         return f.set.disposed;
       },
       snapshot: () => f.set.snapshot(),
-      changesSince: (r) => f.set.changesSince(r)
+      changesSince: (r) => f.set.changesSince(r),
     };
     f.scene.remove(f.set);
     f.scene.add(external, model);
@@ -371,13 +364,17 @@ test("a middle removal has a complete sparse edit domain and abort restores rows
     assert.equal(removed.source.currentTransforms.buffer, storage);
     assert.equal(removed.source.materials, first.source.materials);
     assert.equal(removed.source.geometryProfiles, first.source.geometryProfiles);
-    assert.equal(delta.appearanceUnchanged, true, "instance membership does not invalidate native appearance");
+    assert.equal(
+      delta.appearanceUnchanged,
+      true,
+      "instance membership does not invalidate native appearance",
+    );
     assert.equal(removed.source.currentTransforms[2 * 16 + 12], 127);
     f.commit(removed, true);
     assert.deepEqual(
       first.source.currentTransforms,
       baseline,
-      "aborting must restore the aliased committed columns"
+      "aborting must restore the aliased committed columns",
     );
     await f.publication.prepare();
     const retry = await f.publication.build(() => 3);
@@ -389,7 +386,7 @@ test("a middle removal has a complete sparse edit domain and abort restores rows
     assert.equal(
       update.transforms.indices[0],
       50,
-      "unaffected dense ordinals must survive hole repair and retry"
+      "unaffected dense ordinals must survive hole repair and retry",
     );
     assert.equal(retry.source.currentTransforms[50 * 16 + 12], 500);
   } finally {
@@ -402,17 +399,17 @@ test("sparse column receipt rejects lost coverage, duplicate sources and implici
   const initial = owner.beginDelta(
     3,
     [0, 1, 2].map((index) => ({ index, previous: -1, changed: true })),
-    new Uint32Array()
+    new Uint32Array(),
   );
   initial.commit();
   assert.throws(
     () => owner.beginDelta(3, [{ index: 0, previous: 1, changed: false }], new Uint32Array()),
-    /collides/
+    /collides/,
   );
   assert.throws(() => owner.beginDelta(2, [], new Uint32Array([0])), /incomplete/);
   assert.throws(
     () => owner.beginDelta(4, [{ index: 0, previous: -1, changed: true }], new Uint32Array()),
-    /initialization/
+    /initialization/,
   );
   owner.clear();
 });
@@ -432,7 +429,7 @@ test("newborn and moved motion settle once on a later successful sample; abort p
     assert.equal(
       f.fields(8).transforms,
       undefined,
-      "a same-frame recapture must not zero the previous sample"
+      "a same-frame recapture must not zero the previous sample",
     );
     assert.equal(f.fields(9).transforms.transforms[12], 2);
     assert.equal(f.fields(10).transforms, undefined);
@@ -454,7 +451,7 @@ test("capture failure clears pending state and a corrected source can prepare wi
       },
       changesSince() {
         throw new Error("unused");
-      }
+      },
     };
     f.scene.add(external);
     await assert.rejects(f.publication.prepare(), /source capture failed/);
@@ -476,7 +473,8 @@ test("capture failure clears pending state and a corrected source can prepare wi
 });
 
 test("a node withdrawn during a prepared structural candidate cannot survive in the light directory after abort", async () => {
-  const f = fixture(), node = f.asset.instantiate();
+  const f = fixture(),
+    node = f.asset.instantiate();
   try {
     f.set.addMany(mat4.create());
     await f.publication.prepare();
@@ -492,7 +490,10 @@ test("a node withdrawn during a prepared structural candidate cannot survive in 
     assert.equal(retry.source.count, 1);
     assert.equal(f.publication.modelDirectory.evidence().authoredRows, 1);
     f.commit(retry);
-  } finally { node.dispose(); await f.dispose(); }
+  } finally {
+    node.dispose();
+    await f.dispose();
+  }
 });
 
 test("publication motion uses the submit frame after asynchronous preparation", async () => {
@@ -532,31 +533,144 @@ test("old-world motion settles without admitting a pending structural placement"
   }
 });
 
-test("loading intent does not starve complete arrivals, but returning demand cannot drop published coverage", async () => {
+test("complete arrival batches preserve previously published coarse coverage", async () => {
   const f = fixture();
   try {
     f.set.addMany(mat4.create());
     await f.publication.prepare();
-    const arrival = await f.publication.build(() => 1);
-    f.publication.modelDirectory.preloadAll(false);
-    assert.equal(arrival.isCurrent(), true,
-      "a view-demand change cannot invalidate an otherwise complete authored Model batch");
-    f.commit(arrival);
-    assert.equal(f.publication.dirty, true, "new intent must still be serviced after this commit");
-
+    f.commit(await f.publication.build(() => 1));
+    f.set.addMany(mat4.create());
     await f.publication.prepare(true, false);
-    const eviction = await f.publication.build(() => 2);
-    assert.equal(eviction.source.count, 1, "authored membership remains complete while readiness changes");
-    assert.ok(eviction.source.flags[0] & GPU_INSTANCE_FLAGS.GeometryPending);
-    f.publication.modelDirectory.preloadAll(true);
-    assert.equal(eviction.isCurrent(), false,
-      "a frozen eviction cannot remove an already drawn Model that becomes required again");
-    f.commit(eviction, true);
-    assert.equal(eviction.isSuperseded(), true,
-      "row rollback cannot erase the frozen demand supersession witness or stop automatic retry");
+    const arrival = await f.publication.build(() => 2);
+    assert.equal(arrival.source.count, 2);
+    assert.ok(arrival.source.flags.every((flags) => !(flags & GPU_INSTANCE_FLAGS.GeometryPending)));
+    assert.equal(arrival.isCurrent(), true);
+    f.commit(arrival);
+    assert.equal(f.publication.pendingModels, 0);
+  } finally {
+    await f.dispose();
+  }
+});
+
+test("source supersession during a yielded row build retains retry proof before a prepared result exists", async () => {
+  const f = fixture();
+  const clock = globalThis.performance;
+  let tick = 0;
+  try {
+    f.set.addMany(Float32Array.from(Array.from({ length: 129 }, () => [...mat4.create()]).flat()));
+    await f.publication.prepare();
+    // Force the existing CPU slice boundary, then change real Scene authoring
+    // while build has yielded. No prepared candidate has been returned yet.
+    globalThis.performance = { now: () => (tick += 3) };
+    const mutation = new Promise((resolve) =>
+      setTimeout(() => {
+        f.set.addMany(mat4.fromTranslation(mat4.create(), [7, 0, 0]));
+        resolve();
+      }, 0),
+    );
+    let failure;
+    await assert.rejects(
+      f.publication.build(() => 1),
+      (error) => {
+        failure = error;
+        return error instanceof ScenePublicationSupersededError && error.isSuperseded();
+      },
+    );
+    await mutation;
+    f.publication.candidate.release();
+    assert.equal(failure.isSuperseded(), true, "sparse rollback cannot erase the reason to retry");
+    assert.equal(f.publication.error, undefined, "source supersession is not a terminal publication failure");
+    globalThis.performance = clock;
+    await f.publication.prepare();
+    const retry = await f.publication.build(() => 2);
+    assert.equal(retry.source.count, 130, "retry includes the real mutation without dropping existing rows");
+    f.commit(retry);
+  } finally {
+    globalThis.performance = clock;
+    await f.dispose();
+  }
+});
+
+test("a newer source during yielded complete coarse arrival retries without terminal failure", async () => {
+  const f = fixture(),
+    other = fixture();
+  const clock = globalThis.performance;
+  let tick = 0;
+  try {
+    const matrices = Float32Array.from(Array.from({ length: 129 }, () => [...mat4.create()]).flat());
+    f.set.addMany(matrices);
+    await f.publication.prepare();
+    f.commit(await f.publication.build(() => 1));
+    other.set.addMany(matrices);
+    f.scene.add(other.set);
+    await f.publication.prepare(true, false);
+    globalThis.performance = { now: () => (tick += 3) };
+    const mutation = new Promise((resolve) =>
+      setTimeout(() => {
+        f.set.addMany(mat4.create());
+        resolve();
+      }, 0),
+    );
+    await assert.rejects(
+      f.publication.build(() => 2),
+      (error) => error instanceof ScenePublicationSupersededError && error.isSuperseded(),
+    );
+    await mutation;
+    f.publication.candidate.release();
+    assert.equal(f.publication.error, undefined);
+    globalThis.performance = clock;
     await f.publication.prepare();
     const retry = await f.publication.build(() => 3);
-    assert.equal(retry.source.count, 1);
+    assert.equal(retry.source.count, 259);
+    assert.ok([...retry.source.flags].every((flags) => !(flags & GPU_INSTANCE_FLAGS.GeometryPending)));
     f.commit(retry);
-  } finally { await f.dispose(); }
+  } finally {
+    globalThis.performance = clock;
+    f.scene.remove(other.set);
+    await f.dispose();
+    await other.dispose();
+  }
+});
+
+test("incremental arrival batching waits for complete Models and wakes on the final tail", async () => {
+  const f = fixture(true), siblings = Array.from({ length: 31 }, () => fixture());
+  try {
+    f.set.addMany(mat4.create());
+    for (const sibling of siblings) { sibling.set.addMany(mat4.create()); f.scene.add(sibling.set); }
+    const pending = f.publication.prepare(true, false);
+    assert.equal(f.leases.length, 32);
+    f.leases[0].finishReady();
+    await new Promise(resolve => setImmediate(resolve));
+    assert.equal(f.publication.preparing, true, "one arrival cannot force a whole-world preparation");
+    for (const lease of f.leases.slice(1)) lease.finishReady();
+    await pending;
+    const batch = await f.publication.build(() => 1);
+    assert.equal(batch.source.count, 32);
+    f.commit(batch);
+    assert.equal(f.publication.pendingModels, 0);
+    assert.equal(f.publication.arrivedModels.size, 0);
+    assert.equal(f.publication.arrivalsChanged, undefined);
+  } finally {
+    for (const sibling of siblings) f.scene.remove(sibling.set);
+    await f.dispose(); for (const sibling of siblings) await sibling.dispose();
+  }
+});
+
+test("a bounded arrival tail progresses without a full batch and withdrawal cancels its wait", async () => {
+  const f = fixture(true), sibling = fixture();
+  try {
+    f.set.addMany(mat4.create()); sibling.set.addMany(mat4.create()); f.scene.add(sibling.set);
+    const pending = f.publication.prepare(true, false);
+    f.leases[0].finishReady();
+    await pending;
+    const first = await f.publication.build(() => 1);
+    assert.equal(first.source.count, 1, "publish one complete Model, never its incomplete sibling");
+    f.commit(first);
+    assert.equal(f.publication.pendingModels, 1);
+    const waiting = f.publication.prepare(true, false);
+    f.publication.cancelPreparation(new Error("source withdrawn"));
+    await assert.rejects(waiting, /withdrawn/);
+    assert.equal(f.publication.arrivalsChanged, undefined);
+    assert.equal(f.publication.preparing, false);
+  } finally { f.scene.remove(sibling.set); await f.dispose(); await sibling.dispose(); }
 });

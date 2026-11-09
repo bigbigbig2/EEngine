@@ -5,7 +5,7 @@ import { StandardMaterial } from "../../.test-dist/material/StandardMaterial.js"
 import { TransparencyMode } from "../../.test-dist/material/enums.js";
 import {
   AppearanceGraphBuilder,
-  snapshotAppearanceTexture
+  snapshotAppearanceTexture,
 } from "../../.test-dist/material/AppearanceGraph.js";
 import { lowerStandardAppearanceGraph } from "../../.test-dist/material/StandardAppearanceGraph.js";
 import { compileAppearanceGraph } from "../../.test-dist/material/AppearanceGraphCompiler.js";
@@ -37,7 +37,7 @@ test("native GI snapshot survives scene retirement until its final fence", async
           valid = false;
           textureReferences--;
         }
-      }
+      },
     };
   };
   const material = new StandardMaterial();
@@ -50,8 +50,8 @@ test("native GI snapshot survives scene retirement until its final fence", async
         material,
         graph: compileAppearanceGraph(lowerStandardAppearanceGraph(material, [])),
         textureBindingSetId: 0,
-        textureRefs: new Map()
-      }
+        textureRefs: new Map(),
+      },
     ],
     () => [{ id: 0, generation: 1, textureBanks: [], bankDescriptors: [] }],
     new Map(),
@@ -59,7 +59,7 @@ test("native GI snapshot survives scene retirement until its final fence", async
     upload,
     true,
     "off",
-    true
+    true,
   );
   await scene.ready;
   assert.throws(() => scene.retainGi(f.command()), /prepared or committed/);
@@ -101,15 +101,15 @@ test("GI projection uses exact prepared values across late edits, abort and retr
         material,
         graph: compileAppearanceGraph(graph.build()),
         textureBindingSetId: 0,
-        textureRefs: new Map()
-      }
+        textureRefs: new Map(),
+      },
     ],
     () => [{ id: 0, generation: 1, textureBanks: [], bankDescriptors: [] }],
     new Map(),
     new Map(),
     upload,
     true,
-    "off"
+    "off",
   );
   await scene.ready;
   upload.onBeforeFinish.send1(upload);
@@ -124,7 +124,7 @@ test("GI projection uses exact prepared values across late edits, abort and retr
   assert.deepEqual(Object.keys(projected.binding.program.outputs), ["baseColor"]);
   assert.equal(
     projected.binding.program.inputs.some((input) => input.name === "ignoredEmission"),
-    false
+    false,
   );
   const slot = projected.binding.program.inputs.findIndex((input) => input.name === "diffuse");
   const offset = projected.binding.program.constants.length + slot * 4;
@@ -147,7 +147,7 @@ test("GI projection uses exact prepared values across late edits, abort and retr
   assert.deepEqual([...projected.constants.subarray(offset, offset + 3)], expected);
   assert.deepEqual(
     [...replacement.giMaterials[0].constants.subarray(offset, offset + 3)],
-    [0.7, 0.8, 0.9].map(Math.fround)
+    [0.7, 0.8, 0.9].map(Math.fround),
   );
   const commit = f.command();
   scene.prepareFrame(commit);
@@ -179,8 +179,8 @@ test("view-dependent coverage remains raster truth but is explicitly rejected by
         material,
         graph: compileAppearanceGraph(graph.build()),
         textureBindingSetId: 0,
-        textureRefs: new Map()
-      }
+        textureRefs: new Map(),
+      },
     ],
     () => [{ id: 0, generation: 1, textureBanks: [], bankDescriptors: [] }],
     new Map(),
@@ -188,7 +188,7 @@ test("view-dependent coverage remains raster truth but is explicitly rejected by
     upload,
     true,
     "off",
-    true
+    true,
   );
   await scene.ready;
   upload.onBeforeFinish.send1(upload);
@@ -213,15 +213,15 @@ test("initial native reflection output is ready without an off-to-on candidate r
         material,
         graph: compileAppearanceGraph(lowerStandardAppearanceGraph(material, [])),
         textureBindingSetId: 0,
-        textureRefs: new Map()
-      }
+        textureRefs: new Map(),
+      },
     ],
     () => [{ id: 0, generation: 1, textureBanks: [], bankDescriptors: [] }],
     new Map(),
     new Map(),
     upload,
     true,
-    "base-coat"
+    "base-coat",
   );
   try {
     await scene.ready;
@@ -257,15 +257,15 @@ test("Surface has no alpha evaluator while coverage-only edits remain atomic and
         material,
         graph: compileAppearanceGraph(graph.build()),
         textureBindingSetId: 0,
-        textureRefs: new Map()
-      }
+        textureRefs: new Map(),
+      },
     ],
     () => [set],
     new Map(),
     new Map(),
     upload,
     false,
-    "off"
+    "off",
   );
   await scene.ready;
   upload.onBeforeFinish.send1(upload);
@@ -283,7 +283,7 @@ test("Surface has no alpha evaluator while coverage-only edits remain atomic and
   assert.equal(reflectionCandidate.publication.entries[0].signature, active.publication.entries[0].signature);
   assert.equal(
     reflectionCandidate.publication.entries[0].valueRevision,
-    active.publication.entries[0].valueRevision
+    active.publication.entries[0].valueRevision,
   );
   const reflectionAbort = f.command();
   assert.equal(scene.prepareFrame(reflectionAbort), false, "profile alone cannot invalidate MASK/VSM");
@@ -299,7 +299,7 @@ test("Surface has no alpha evaluator while coverage-only edits remain atomic and
   assert.equal(bound.program.outputs.alpha, undefined);
   assert.equal(
     bound.program.inputs.some((input) => input.name === "opacity"),
-    false
+    false,
   );
   assert.deepEqual(Object.keys(bound.coverage.program.outputs), ["alpha"]);
   material.appearance_inputs.set("opacity", [0.2]);
@@ -343,7 +343,7 @@ function fixture() {
       maxUniformBuffersPerShaderStage: 12,
       maxSampledTexturesPerShaderStage: 16,
       maxSamplersPerShaderStage: 16,
-      maxStorageTexturesPerShaderStage: 4
+      maxStorageTexturesPerShaderStage: 4,
     },
     pushErrorScope() {},
     popErrorScope: async () => null,
@@ -362,11 +362,11 @@ function fixture() {
         unmap() {},
         destroy() {
           this.destroyed = true;
-        }
+        },
       };
       buffers.push(buffer);
       return buffer;
-    }
+    },
   };
   const registry = new AppearanceProgramRegistry(device);
   const samplers = new Map();
@@ -381,9 +381,9 @@ function fixture() {
         const key = JSON.stringify(descriptor);
         if (!samplers.has(key)) samplers.set(key, { descriptor });
         return samplers.get(key);
-      }
+      },
     },
-    render_pipelines: { prepare: async () => ({}) }
+    render_pipelines: { prepare: async () => ({}) },
   };
   const command = () => ({
     device,
@@ -391,7 +391,7 @@ function fixture() {
     gpuDone: Promise.resolve(),
     onBeforeFinish: new ChangeSignal(),
     onFinished: new ChangeSignal(),
-    onAborted: new ChangeSignal()
+    onAborted: new ChangeSignal(),
   });
   return { device, registry, graphics, buffers, command };
 }
@@ -410,7 +410,7 @@ test("stable native Scene keeps code/bindings; numeric edits remain atomic acros
     new Map(),
     upload,
     false,
-    "off"
+    "off",
   );
   await scene.ready;
   upload.onBeforeFinish.send1(upload);
@@ -470,7 +470,7 @@ test("stable native Scene keeps code/bindings; numeric edits remain atomic acros
     new Map(),
     replacementUpload,
     false,
-    "off"
+    "off",
   );
   await replacement.ready;
   replacementUpload.onBeforeFinish.send1(replacementUpload);
@@ -485,12 +485,16 @@ test("stable native Scene keeps code/bindings; numeric edits remain atomic acros
   scene.canPrepareFrame();
   await tick();
   assert.equal(scene.canPrepareFrame(), true);
-  assert.equal(scene.candidate, null, "texture-free materials have no dependency on unrelated bank publication");
+  assert.equal(
+    scene.candidate,
+    null,
+    "texture-free materials have no dependency on unrelated bank publication",
+  );
   assert.equal(scene.active.bindings[0], bindings);
   assert.equal(
     scene.active.publication.entries[0].valueRevision,
     previousResourceRevision,
-    "unused texture-bank generations do not change the actual material resource identity"
+    "unused texture-bank generations do not change the actual material resource identity",
   );
   const resources = f.command();
   scene.prepareFrame(resources);
@@ -545,7 +549,7 @@ test("binding reuse observes route values, physical bank identity, generation an
     materialBindings: [],
     materialProfiles: [{ unlit: false, masked: false, emissive: false }],
     mipRanges: new Map([[texture, [0, 4]]]),
-    texturePublications: new Map([[texture, publication]])
+    texturePublications: new Map([[texture, publication]]),
   });
   const source = { graph, textureRefs: refs, material: new StandardMaterial() };
   const obtain = () => scene.obtainMaterialBindings(0, source, set);
@@ -634,7 +638,7 @@ test("VSM filter profile publishes native code atomically and reuses cached mode
     new Map(),
     upload,
     false,
-    "off"
+    "off",
   );
   try {
     await scene.ready;
@@ -681,4 +685,59 @@ test("VSM filter profile publishes native code atomically and reuses cached mode
     assert.equal(body.includes("vsm_search_for_blockers"), mode === "soft-pcss");
     assert.equal(body.includes("vsm_sample_point("), mode === "point");
   }
+});
+
+test("new world reuses immutable material work but owns independent values and GPU lifetime", async () => {
+  const f = fixture();
+  const a = new StandardMaterial(),
+    b = new StandardMaterial();
+  const graph = compileAppearanceGraph(lowerStandardAppearanceGraph(a, []));
+  const set = { id: 0, generation: 1, textureBanks: [], bankDescriptors: [] };
+  const source = (material, materialSlot) => ({
+    materialSlot,
+    material,
+    graph,
+    textureBindingSetId: 0,
+    textureRefs: new Map(),
+  });
+  const create = async (sources, previous) => {
+    const upload = f.command();
+    const owner = new GpuNativeMaterialScene(
+      f.graphics,
+      sources,
+      () => [set],
+      new Map(),
+      new Map(),
+      upload,
+      false,
+      "off",
+      false,
+      true,
+      "stable-pcf",
+      "scalar",
+      false,
+      previous,
+    );
+    await owner.ready;
+    upload.onBeforeFinish.send1(upload);
+    upload.onFinished.send1(upload);
+    return owner;
+  };
+  const first = await create([source(a, 3)]);
+  const before = first.active.values[0].slice();
+  // Numeric changes and unrelated texture-directory generations must not erase
+  // valid CPU code/resource work, or mutate the old consumer's frozen values.
+  a.diffuse_color.r = 0.125;
+  set.generation++;
+  const second = await create([source(b, 7), source(a, 9)], first);
+  assert.equal(second.bindings[1], first.bindings[0]);
+  assert.equal(second.preparationEvidence().bindingReuses, 1);
+  assert.ok(second.preparationEvidence().descriptorReuses >= 1);
+  assert.deepEqual(first.active.values[0], before);
+  assert.notDeepEqual(second.active.values[1], before);
+  assert.notEqual(second.active.publication.data, first.active.publication.data);
+  first.destroy();
+  assert.equal(second.active.publication.data.destroyed, false);
+  assert.equal(second.canPrepareFrame(), true);
+  second.destroy();
 });

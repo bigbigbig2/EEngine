@@ -1,7 +1,17 @@
 /* Drawing-buffer resolution and the CSS viewport have independent sizes. */
 #viewport {
   position: fixed;
-  inset: 0;
-  width: 100vw !important;
-  height: 100vh !important;
+  left: 50%;
+  top: 50%;
+  transform: translate(-50%, -50%);
+  width: min(100vw, calc(100vh * 16 / 9)) !important;
+  height: min(100vh, calc(100vw * 9 / 16)) !important;
+}
+
+#phase.failed {
+  max-width: min(1000px, calc(100vw - 32px));
+  color: #fff;
+  background: #8c2020;
+  border: 1px solid #ff9898;
+  white-space: normal;
 }

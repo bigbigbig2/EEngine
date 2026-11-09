@@ -22,6 +22,7 @@ verifies:
     - engine/src/assets/geometry-product
     - engine/src/assets/web-cook
     - engine/src/assets/codec
+    - engine/src/assets/AssetRelease.ts
     - engine/src/loaders
     - engine/src/scene
     - engine/src/gpu
@@ -294,6 +295,16 @@ provoking topology 是按实际 capability 派生的地址产品，cache key 包
 
 ### 7.3 预算与 bindings
 
+完整场景自由移动还要求诊断计数不限制合法队列：`ViewGeometryControl`为80B，前64B的count/status/generation及u32 cluster/node计数偏移保持原义，追加四个u32进位字保存transformed/emitted/selected vertices与emitted triangles。GPU使用低字atomicAdd返回值决定进位，高低字只在普通frame fence后联合读取为精确JS整数；不是u64 atomic，不让本帧选择等待读回。CPU证书仍验证cluster/node的u32命名空间和每batch容量，但不再用`clusterBound*128 <= u32`这个诊断条件拒绝整帧。packet/ref窗口的头长、完整复制、reset、finish copy和主视图/恢复/Surface/MASK/VSM/Query直接WGSL读者由同一ABI更新。新增固定成本每control16B，vertex/triangle累加每次多一次进位比较，只有跨2^32时增加一次high atomic；不增加dispatch、长期owner、几何中间输出或产品字节。
+
+完整Zorah接线要求把CPU内容描述、device共享CPU描述、GPU页、resident descriptor和GPU控制表分别准入。Loader把其描述预算传给同一个`ModelAsset`/`ReusableGeometryProducts`，不在复用层再次用固定32MiB拒绝已通过加载预算的合法产品。`configuredResidentDescriptorBytes`在创建前按device buffer limits及16B对齐校验，进入唯一device pool的共享合同，所有owner存活期间不得变更；heap与产品控制表共用已协商的metadata ledger。描述符不足单独报告`resident-descriptors`，不误报页字节不足；失败创建必须释放此前页banks和metadata reservation，page reader/fence退休语义不变。
+
+64GiB RAM/8GiB显存示例使用Loader/shared CPU描述各8GiB、Query CPU缓存4GiB、descriptor256MiB、控制表稳态512MiB。当前2位bank＋30位字节偏移限制四bank各1GiB，页池峰值4GiB包括扩容新旧代；请求5GiB会协商回4GiB，必须报告实际值。不能把这些上限相加当RSS，或把页池上限当全卡显存；剩余显存继续供世界、帧、scratch、staging及桌面。此处为Local容量接线，不改变LOD/源/产品字节，也不声称提高预算本身就是性能提升。
+
+完整release的定位索引与几何payload分开计账。`AssetReleaseOptions.locatorCacheBytes`经`AssetReleaseSceneOptions`传给唯一认证定位表缓存；一般默认8MiB，完整Zorah示例配置64MiB以容纳45,429,288B表及每页512B缓存开销。只按需求读取，不预取几何；close仍清空缓存并取消等待者。增加上限不是几何驻留或画质变化，收益需按真实prefix复用测量；额外最大缓存税为56MiB，实际完整索引约43.45MiB。`locatorReads/Hits/Evictions`与已保留bytes分别报告。`AssetRelease.fetchedBytes`只覆盖locator/metadata/blob reader；Worker几何传输、累计IO/处理wall与共享credit由`sharedPreparation`另报，示例access事件bytes也另报，不能把单个reader停增判成全链停读。
+
+自动世界发布必须区分“候选尚未返回时被新源/需求取代”与真实数据失败。`ScenePublication.build`在分片行构造前冻结`contentRevisions`覆盖witness；若让出CPU后发现已取代，`ScenePublicationSupersededError`携同一`isSuperseded`判据交回Renderer，跨稀疏rollback仍有效。Renderer只在未提交、同device/Scene owner且未撤销时重建，不把普通abort/损坏数据/撤销强行重试。已提交世界仍可绘制，但`sourcePublicationEvidence`及`SceneRefinement`必须传播真实`ScenePublication.error`，不能只导出directory.error。显式成功retry替换已失败的refinement observer，旧waiter保持拒绝、旧回调不能完成新observer。无新GPU产品、提交、可见性读回或正常帧轮询税。
+
 按实际预算创建有限 payload banks，优先固定容量 bank + slot 分配，不先把全部显存填满。bank 数为能力协商参数，shader 不依赖 WebGPU bindless。descriptor/format/控制目录可放一个有明确 offset 的 resident heap；View control 与 packet payload/control 各有单一 buffer owner，按资源 limit 分批。
 
 预期准备阶段 storage bindings 为 `payload banks B + resident heap + instance columns + View control + packet payload + packet control = B+5`。在 8 storage bindings 档最多 B=3；B=4 要申请更高真实 limit。若某 consumer 还需要 coverage attrs/额外 buffer，必须在创建 pipeline 前重新计数或合并合法同 owner 列，不能以该估算代替实际布局。Surface、MASK、VSM、Query 分别做完整 binding/usage 验证。
@@ -510,7 +521,7 @@ CPU 容量证明保持原节点预算和全部 GPU roots，使用单个 frozen `
 
 材质纯编码允许在同一 `GpuMaterialStore` 内按 material/program 各保存一个 bounded CPU memo：canonical身份、binding set、sample texture refs、mip范围和surface slot/revision逐项核对；命中仍重新 patch 全部 material/route generation，资源/slot/publication不复用。abort不使纯函数结果变为committed state，field版本仍只在成功提交时更新。独立 fresh-owner byte comparison覆盖route/mip/residency/numeric/color/binding mutation；不是新旧owner桥或GPU history。实测同包反向material stage最大46.6→6.1ms，world stage61.3→19.0ms；新增持有量上限是一个material/program编码record+10routes，WeakMap随material释放。
 
-后续 CPU 定位还要求分开 demand 与 authored identity：新模型加载意图不取消已经完整准备的 arrival batch；源/材质撤回仍使 candidate 失效。若已发布模型重新被需求而 frozen rows 正准备将其标成 GeometryPending，必须取消该退驻 candidate 保覆盖。新需求保持 dirty/revision，下一 transaction 继续服务，不能以已提交旧 batch 冒充收敛。Native material 初次 snapshot 按约 2ms CPU slice 构建，bin/profile 消费者等待 `nativeReady`，既有 committed world 继续渲染。无纹理/非纹理 Product 依赖的材质不订阅无关 texture-directory 变更；带真实依赖的材质仍完整订阅。Worker directory 缓存使用与 input/ready 相同的 `CookedAssetCredit` 总额度，缓存可回收且不能阻塞最大冷任务；在途关闭 session 后须等 receipt 再 forget，避免异步认证重新安装已关闭目录。协议12仅复制 binary descriptor columns 和当前页的 block records，group/format object directory 在 Worker 从已认证列派生。
+后续 CPU 定位还要求分开 demand 与 authored identity：新模型加载意图不取消已经完整准备的 arrival batch；源/材质撤回仍使 candidate 失效。若已发布模型重新被需求而 frozen rows 正准备将其标成 GeometryPending，必须取消该退驻 candidate 保覆盖。新需求保持 dirty/revision，下一 transaction 继续服务，不能以已提交旧 batch 冒充收敛。Native material 初次 snapshot 按约 2ms CPU slice 构建，bin/profile 消费者等待 `nativeReady`，既有 committed world 继续渲染。无纹理/非纹理 Product 依赖的材质不订阅无关 texture-directory 变更；带真实依赖的材质仍完整订阅。Worker directory 缓存使用与 input/ready 相同的 `CookedAssetCredit` 总额度，缓存可回收且不能阻塞最大冷任务；在途关闭 session 后须等 receipt 再 forget，避免异步认证重新安装已关闭目录。当前协议13仅复制 binary descriptor columns、当前页的 block records 和已取得的Range views；group/format object directory 在 Worker 从已认证列派生，几何Worker不再发起HTTP。
 
 返回机位的细层历史还会放大视锥内部的空容量，故零输出证明延伸到空间节点的正常 GPU max-error 测试：使用同一 f32 当前投影与 admitted affine，对生产 shader 的保守像素误差表达式再取更宽上界；只有该上界严格小于冻结 SSE 才记零输出。不是用实际导数的较小界替代 shader 较宽的界。FLT_MAX terminal、near/w、非有限或没有对应投影矩阵时不证明；正交 shadow 没有主视图矩阵时只做空间证明。证明每 View 最多 32768 节点，按实际相交实例公平分摊，每实例最多 256；广度优先覆盖粗分支，剩余分支保完整 residency 上界。GPU 初始 root、所有正常谓词、缺页 demand、恢复与 overflow 状态不变。queue 仍计入需先 enqueue 后拒绝的兄弟。缓存 identity 含当前矩阵、frustum、SSE、viewport、near/orthographic size、instance mutation serial 与 readiness revision；abort 强制重新证明。这是有界 CPU 编码成本，不能称为免费；最终实测须同时报告移动 CPU 和减少的空窗口。
 
@@ -527,3 +538,17 @@ CPU 容量证明保持原节点预算和全部 GPU roots，使用单个 frozen `
 新旧 runtime depth 相同只证明没新增差异；新 recipe 的质量要对独立原始 glTF 数值/depth/覆盖/法线/UV/材质与 foliage 对照。旧源对照缺覆盖 0.2302%/1.3670%/1.7950% 不是通过阈值，仍需分类解释；黑细线/碎点不能默认都归 bounds，也不能靠 AO/AA 掩盖。没有完整图像资格就保持 `qualityEvaluated=false`。
 
 完成报告必须分开“新唯一链已接通”“正确性/生命周期通过”“性能实测”“画质资格”。如果新链工作量没下降、prepare 写带宽/empty commands 抵消收益、GPU 总成本没有达到目标，保留失败与对应计数，继续在同一 owner 内纠正；不能报告架构已解决而仅把性能留成一句风险。无可解释正确性问题时，不自动扩展到 SW raster、texture quantization 或完整效果重构。
+
+## 15. 完整场景粗层与加载流水线（2026-11-09）
+
+本节替换此前模型级GPU视锥需求控制粗层存活的策略。源成员 → CPU WorldModelDirectory → GpuModelResidency的有限opening credit → metadata/完整多terminal粗层 → 合并到达的ScenePublication → native world事务。所有成员的粗层租约维持至真实成员撤回/Scene退休，主视图、shadow/light-view、Query/GI共享相同完整基础；相机只驱动GPU的细节页，不再将模型改成GeometryPending。新加入成员仍可分批发布完整Model，不拿部分产品冒充完整Model。Renderer.prepare等待全部粗层；自动渲染允许既有世界继续绘制。没有GPU模型目录、模型bitset回读或恢复需求回放；设备恢复根据CPU成员重建粗层，GPU句柄不跨epoch。
+
+成本依据：完整release的1246产品/3163资产，4155启动页raw payload58,771,216B、编码几何41,417,756B，metadata输入1,161,521,152B；GPU控制列最低291,879,952B（不含余量/扩容旧代/descriptor）。完整根并非免费或最终精细LOD；派生拓扑/描述符、控制表余量和峰值仍进入原预算。示例4GiB页峰值/512MiB控制表/256MiBdescriptor不扩大；低内存配置不足明确失败，不截成员或改质量。根页固定税换取转向无模型退场、反复根页解码/世界材料发布；0%转向收益仍承担完整初始基线，50/100%重复区域省对应模型重新准备。最坏初始metadata/根工作必须完整做，细节依原SSE2补齐。
+
+ScenePublication仅在冷的未完成成员到达时合并到达：32个完整Model、全部尾项、失败/中止或最多128ms唤醒，减少每个完成模型重复整套native发布；初始全部prepare不加窗口，稳定/仅字段路径不付窗口。旧世界/提交语义不变，source撤回、generation、abort/retry和冻结witness仍生效。材质绑定memo按真实StandardMaterial身份继承，图/结构/资源/路由依赖逐项核对；无纹理图不依赖无关texture-set generation。shader descriptor按program/layout/完整profile只保留当前snapshot用到的项。只复用CPU不可变产物，新世界仍拥有自己的GPU publication、数值、引用与最后消费者fence；旧世界结构profile冻结，不能被新unlit/MASK状态污染。固定税为每material依赖核对及每唯一program/profile查找，避免重复lower/binding/约100KB shader compose；未变material0/50/100%对应0/部分/大部节省，GPU上传数值成本仍存在。
+
+几何I/O由CookedAssetPreparation共享信用拥有：先取得完整encoded/decoded/ready最坏额度 → 独立HTTP Range阶段 → 释放IO slot → transfer原buffer的有限views → Worker解码/CRC/SHA/源Query/属性与拓扑 → 有品牌ready receipt → GPU原有上传/地址发布。解码等待不占IO slot，HTTP等待不占Worker；已读但排队字节仍计父信用。located页按有效encoded大小组成逻辑任务，再按真实shard位置合并Range，单Range≤8MiB、gap≤64KiB、总overfetch≤12.5%，不同RequestInit不合并；原pack精确跨度保留。取消单消费者不能释放兄弟仍使用的共享输入，最后消费者取消才中止物理envelope；session/Worker epoch/late completion仍校验。根页与exact Query urgency0，当前细节1、预测2，正在执行的请求不强制抢占。协议13无Worker fetch fallback，不再每个大纯JS metadata任务销毁Worker；真正native冷image导入的退休规则保留。
+
+上游对应与验证证据见现有执行记录及来源账本；该调度为Local integration，持久完整粗层参考NVIDIA，不声称移植Vulkan队列/mmap或单terminal trick。现有产品字节/recipe/源误差/Exact Query不变，无需recook。
+
+主视图页发布不使用VSM的几何damage节流：没有活跃shadow demand context时，保留既有32页/frame、scheduler上传8MiB/frame及64MiB在途/ready背压，按实际物理供给发布；只有真实light-view消费者存在才施加既有64 damage/2M triangle×costScale的软目标。后者估计VSM dirty-page re-rasterization，不能当主视图新增传输成本；同一fine cut会在后续普通帧继续绘制，按全实例三角形数人为限制每页地址发布没有相应的节省。验证负例为已解码940页仍排队约数十秒；主视图取消无消费者的固定税，shadow仍保完整成本反馈/源覆盖/失败与退休。最坏每次正常submit最多32个物理页映射，非无限buffer、私有submit或细节截断；实际CPU/GPU及交互尾部另测，不能把该上限当性能证明。

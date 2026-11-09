@@ -238,6 +238,24 @@ test("compact locator eviction stays bounded and refreshes hits without retainin
     assert.equal(release.evidence().locatorRetainedBytes, capacity * pageCharge);
     release.close();
     assert.equal(release.evidence().locatorRetainedBytes, 0);
+    counts.clear();
+    release = await AssetRelease.open("https://eviction.test/release.json", undefined, undefined, {
+      locatorCacheBytes: 16 * 1024 ** 2
+    });
+    for (let round = 0; round < 2; round++) {
+      for (let prefix = 0; prefix < 136; prefix++) await lookup(prefix);
+    }
+    assert.ok([...counts.values()].every(count => count === 1),
+      "a negotiated cache that holds this release authenticates each prefix only once");
+    assert.equal(release.evidence().locatorRetainedBytes, 136 * pageCharge);
+    assert.equal(release.evidence().locatorReads, 136);
+    assert.equal(release.evidence().locatorEvictions, 0);
+    assert.equal(release.evidence().locatorHits, 136);
+    release.close();
+    assert.equal(release.evidence().locatorRetainedBytes, 0);
+    await assert.rejects(AssetRelease.open("https://eviction.test/release.json", undefined, undefined, {
+      locatorCacheBytes: Infinity
+    }), /locator cache/);
   } finally {
     release?.close();
     globalThis.fetch = fetch;

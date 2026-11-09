@@ -1,6 +1,6 @@
 import { GPU_INSTANCE_RECORD_WGSL, GPU_INSTANCE_FLAGS } from "../gpu/GpuInstanceAbi.js";
 import { GPU_FRAME_INSTANCE_WGSL } from "../gpu/GpuFrameInstanceAbi.js";
-import { VIEW_GEOMETRY_WGSL } from "../gpu/ViewGeometryAbi.js";
+import { VIEW_GEOMETRY_WGSL, viewGeometryWideCounterAdd } from "../gpu/ViewGeometryAbi.js";
 import { RESIDENT_GEOMETRY_WGSL, residentGeometryBanks } from "./resident_geometry.js";
 import { NATIVE_RASTER_DIRECTORY_WGSL } from "../gpu/GpuNativeMaterialPublication.js";
 
@@ -192,9 +192,9 @@ fn emit_indexed_packet(@builtin(workgroup_id) group: vec3u,
 fn finalize_packet(@builtin(global_invocation_id) id: vec3u, @builtin(num_workgroups) grid: vec3u) {
   if id.x == 0u {
     atomicOr(&source.control.status, atomicLoad(&control[0]));
-    atomicAdd(&source.control.transformed_vertices, atomicLoad(&control[1]));
-    atomicAdd(&source.control.emitted_vertices, atomicLoad(&control[2]));
-    atomicAdd(&source.control.emitted_triangles, atomicLoad(&control[3]));
+    ${viewGeometryWideCounterAdd("source", "transformed_vertices", "atomicLoad(&control[1])")}
+    ${viewGeometryWideCounterAdd("source", "emitted_vertices", "atomicLoad(&control[2])")}
+    ${viewGeometryWideCounterAdd("source", "emitted_triangles", "atomicLoad(&control[3])")}
     atomicAdd(&source.control.culled_triangles, atomicLoad(&control[4]));
   }
   let valid = atomicLoad(&control[0]) == 0u && atomicLoad(&source.control.status) == 0u;

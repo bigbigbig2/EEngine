@@ -27,7 +27,7 @@ test("adaptive scheduler stays within caps and throttles stable high-pressure fr
   assert.ok(scheduler.evidence().adaptive.throttledFrames >= 1);
 });
 
-test("camera cuts burst to declared caps and do not exceed them", () => {
+test("camera cuts preserve IO supply while GPU pressure independently limits uploads", () => {
   const scheduler = new GeometryPageSchedulerV1({
     maxConcurrentReads: 4,
     maxInFlightBytes: 2 * 1024 * 1024,
@@ -40,7 +40,10 @@ test("camera cuts burst to declared caps and do not exceed them", () => {
     frameTimeMs: 100,
     targetFrameTimeMs: 16.67,
   });
-  assert.deepEqual(cut, cap);
+  assert.equal(cut.maxConcurrentReads, cap.maxConcurrentReads);
+  assert.equal(cut.maxInFlightBytes, cap.maxInFlightBytes);
+  assert.ok(cut.maxUploadBytesPerFrame > 0);
+  assert.ok(cut.maxUploadBytesPerFrame < cap.maxUploadBytesPerFrame);
   assert.equal(scheduler.evidence().adaptive.cameraCutBursts, 1);
 });
 
@@ -56,8 +59,11 @@ test("pressure validation rejects invalid values", () => {
 });
 
 test("IO and GPU credits react independently and recover slowly", () => {
-  const options = { maxConcurrentReads: 4, maxInFlightBytes: 8 * 1024 * 1024,
-    maxUploadBytesPerFrame: 4 * 1024 * 1024 };
+  const options = {
+    maxConcurrentReads: 4,
+    maxInFlightBytes: 8 * 1024 * 1024,
+    maxUploadBytesPerFrame: 4 * 1024 * 1024,
+  };
   const scheduler = new GeometryPageSchedulerV1(options);
   const cap = scheduler.budget();
   const gpu = scheduler.setPressure({ gpuPressure: 1 });

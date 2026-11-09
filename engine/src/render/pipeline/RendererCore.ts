@@ -8,7 +8,7 @@ import { SssrRuntime } from "../reflections/SssrRuntime.js";
 import { SceneRefinement } from "../SceneRefinement.js";
 import { GeometryProductBytePool } from "../../gpu/GeometryProductBytePool.js";
 import { GpuModelResidency } from "../../gpu/GpuModelResidency.js";
-import { ScenePublication } from "../../gpu/ScenePublication.js";
+import { ScenePublication, ScenePublicationSupersededError } from "../../gpu/ScenePublication.js";
 
 import {
   SssrDebug,
@@ -44,7 +44,6 @@ import { ViewOutputPass } from "../ViewOutputPass.js";
 import { WorldRenderState } from "../WorldRenderState.js";
 import type { VsmGenerationState } from "../vsm/VsmGeneration.js";
 import type { VsmDirectionalFrameConstants } from "../vsm/VsmProjection.js";
-import { shadowGeometryView } from "../ShadowGeometryWork.js";
 import type { FrameEncoding } from "../FrameCoordinator.js";
 import { VisibilityFeature, type PackedVisibilityJob } from "../features/VisibilityFeature.js";
 import { XeGtaoPreparationPass } from "../ao/XeGtaoPreparationPass.js";
@@ -700,7 +699,7 @@ export class Renderer {
     return this.prepareScene(scene, true);
   }
 
-  /** Automatic frame preparation follows delayed directory demand. Explicit
+  /** Automatic frame preparation publishes complete coarse Models in arrival batches. Explicit
    * prepare(scene) retains its documented whole-scene preload request. */
   private prepareScene(scene: Scene, preload: boolean, frameOwned = !preload): Promise<void> {
     if (this._destroyed || this._deviceLost || scene.disposed)
@@ -710,10 +709,6 @@ export class Renderer {
     if (pending) return pending;
     this._modelResidency ??= new GpuModelResidency(this.device, this._initializationConfig?.geometryProducts);
     let publication = this._publications.get(scene);
-    if (publication) {
-      publication.modelDirectory.preloadAll(preload);
-      publication.modelDirectory.queryDemand(scene, this._surfelGiSettings.enabled);
-    }
     if (
       publication &&
       this._graphics.render_world.runtime(scene) &&
@@ -724,20 +719,26 @@ export class Renderer {
     if (!publication) {
       publication = new ScenePublication(
         scene,
-        this._modelResidency,
-        this.device,
-        this._graphics.resource_accounting
+        this._modelResidency
       );
-      const recovery = this._recoveryModelDemand.get(scene);
-      if (recovery) publication.modelDirectory.restoreDemand(recovery.identities);
-      publication.modelDirectory.queryDemand(scene, this._surfelGiSettings.enabled);
       this._publications.set(scene, publication);
     }
     const owner = publication;
+    const retryingFailure = owner.error !== undefined;
     const prepared = this.preparePublication(owner, preload, frameOwned);
     this._preparingScenes.set(scene, prepared);
     void prepared
       .finally(() => {
+        if (
+          retryingFailure &&
+          owner.error === undefined &&
+          this._publications.get(scene) === owner &&
+          this._sceneRefinement.get(scene)?.evidence().phase === "failed"
+        ) {
+          // Explicit successful recovery starts a fresh observer. Old failed
+          // waiters stay rejected; late callbacks cannot settle this owner.
+          this._sceneRefinement.set(scene, new SceneRefinement());
+        }
         if (this._preparingScenes.get(scene) === prepared) this._preparingScenes.delete(scene);
         this._frameCoordinator.onFrameAvailable.send0();
       })
@@ -888,7 +889,8 @@ export class Renderer {
         if (command && !command.closed) command.abort(error);
         if (
           !command?.wasSubmitted &&
-          publicationSuperseded?.() &&
+          (publicationSuperseded?.() ||
+            (error instanceof ScenePublicationSupersededError && error.isSuperseded())) &&
           this.deviceEpoch === epoch &&
           this._publications.get(owner.scene) === owner &&
           !owner.scene.disposed &&
@@ -995,6 +997,12 @@ export class Renderer {
           ...content,
           worlds: [...this._publications.values()].map((publication) => ({
             ...publication.modelDirectory.evidence(),
+            // A rejected world
+            // replacement remains drawable, but must expose its latched error.
+            error: publication.error instanceof Error
+              ? publication.error.message
+              : (publication.error ?? null),
+            preparation: this.scenePreparation(publication.scene).status,
             pendingModels: publication.pendingModels,
             preparing: publication.preparing,
             dirty: publication.dirty
@@ -1194,10 +1202,6 @@ export class Renderer {
   private _recoveryAttempts = 0;
   private _geometryStreamingError: string | null = null;
   private _recoveryScenes: readonly Scene[] | null = null;
-  private readonly _recoveryModelDemand = new Map<
-    Scene,
-    Readonly<{ identities: ReadonlySet<object>; preload: boolean }>
-  >();
   private readonly recoveryContentRetains: (() => void)[] = [];
   /** Last completed streaming frame whose publication volume was recorded, so
    * persistent `lastPoll` evidence is not re-counted on every render frame. No GPU
@@ -2350,7 +2354,6 @@ export class Renderer {
         if (context) {
           this._visibilityFeature.releaseView(context.camera.buffer, state.lastFence);
           this._modelResidency?.streaming?.releaseDemandContext(changed);
-          this._publications.get(changed.scene)?.modelDirectory.releaseView(changed);
           this._streamingCameraMatrices.delete(changed);
           this.worldStates.get(changed.scene)?.surfelGi?.releaseView(context);
         }
@@ -2786,7 +2789,6 @@ export class Renderer {
         continue;
       }
       const publication = this._publications.get(scene);
-      publication?.modelDirectory.queryDemand(scene, this._surfelGiSettings.enabled);
       if (publication?.error !== undefined) {
         if (!this._graphics.render_world.runtime(scene)) {
           throw publication.error;
@@ -3117,14 +3119,6 @@ export class Renderer {
   ): Generator<Promise<void>, boolean, void> {
     const { view: descriptor, scene, state, world } = observation;
     const camera = state.camera;
-    const directory = this._publications.get(scene)?.modelDirectory;
-    if (directory?.isReady)
-      directory.encode(
-        batch.frame.command,
-        descriptor,
-        createPackedHierarchyView(observation.authored, state.height),
-        this._frame_count
-      );
     const runtime = this._graphics.render_world_if_created?.runtime(scene);
     if (!runtime) {
       return this.renderEmptyScene(observation, batch, timeDeltaSeconds);
@@ -3497,12 +3491,6 @@ export class Renderer {
             this._vsmSettings
           )
         : null;
-      if (directory && !batch.devicePrepared.has(directory) && vsmPreview) {
-        directory.encode(command, scene, shadowGeometryView(vsmPreview), frameIndex, true);
-        batch.devicePrepared.add(directory);
-      } else if (directory && !vsmPreview) {
-        directory.releaseView(scene);
-      }
       const vsmSourceRevision = streaming?.contentRevision ?? 0;
       const bindings = this._graphics.render_world.bindings();
       let familyVsm = batch.vsm.get(scene);
@@ -4006,6 +3994,7 @@ export class Renderer {
               }
               const observed = streaming.refinementState(undefined, scene);
               const textureState = virtualTextures?.state();
+              const publicationError = this._publications.get(scene)?.error;
               refinement.completed(
                 {
                   frame: frameIndex,
@@ -4027,7 +4016,11 @@ export class Renderer {
                     observed.blockedUploads > 0 ||
                     (vsmEnabled && observed.vsmLimited) ||
                     (textureState?.limited ?? false),
-                  error: observed.error ?? textureState?.error ?? null
+                  error: publicationError instanceof Error
+                    ? publicationError.message
+                    : publicationError !== undefined
+                      ? String(publicationError)
+                      : observed.error ?? textureState?.error ?? null
                 },
                 performance.now()
               );
@@ -4406,7 +4399,6 @@ export class Renderer {
       view.dispose();
     }
     this._recoveryScenes = null;
-    this._recoveryModelDemand.clear();
     for (const release of this.recoveryContentRetains.splice(0)) release();
     this.shutdown();
   }
@@ -4522,7 +4514,6 @@ export class Renderer {
     const scenes = (this._recoveryScenes ??= [...this._publications.keys()]);
     if (!this.recoveryContentRetains.length) {
       for (const publication of this._publications.values()) {
-        this._recoveryModelDemand.set(publication.scene, publication.recoveryDemand());
         this.recoveryContentRetains.push(publication.retainContent());
       }
     }
@@ -4561,11 +4552,10 @@ export class Renderer {
         this.setResolutionScale(scale);
         for (const scene of scenes) {
           if (!scene.disposed)
-            await this.prepareScene(scene, this._recoveryModelDemand.get(scene)?.preload ?? false, false);
+            await this.prepareScene(scene, false, false);
         }
         if (this._explicitlyDestroyed) throw new Error("Renderer was destroyed during recovery");
         this._recoveryScenes = null;
-        this._recoveryModelDemand.clear();
         for (const release of this.recoveryContentRetains.splice(0)) release();
         return this;
       } catch (error) {

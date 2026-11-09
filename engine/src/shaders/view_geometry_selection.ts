@@ -1,6 +1,6 @@
 import { GPU_INSTANCE_RECORD_WGSL, GPU_INSTANCE_FLAGS } from "../gpu/GpuInstanceAbi.js";
 import { GPU_FRAME_INSTANCE_WGSL } from "../gpu/GpuFrameInstanceAbi.js";
-import { VIEW_GEOMETRY_WGSL } from "../gpu/ViewGeometryAbi.js";
+import { VIEW_GEOMETRY_WGSL, viewGeometryWideCounterAdd } from "../gpu/ViewGeometryAbi.js";
 import { VIRTUAL_GEOMETRY_PRODUCT_WGSL } from "./virtual_geometry_product.js";
 import { HIERARCHY_LOD_WGSL } from "./hierarchy_lod.js";
 import { HZB_FOOTPRINT_WGSL } from "./hzb_footprint.js";
@@ -379,7 +379,7 @@ fn select_groups(@builtin(workgroup_id) workgroup: vec3u, @builtin(num_workgroup
   if lane == 0u {
     let packed_count = atomicLoad(&local_count);
     let total = packed_count & 2047u;
-    atomicAdd(&output.control.selected_vertices, packed_count >> 11u);
+    ${viewGeometryWideCounterAdd("output", "selected_vertices", "packed_count >> 11u")}
     append_base = atomicAdd(&output.control.count, total);
     atomicAdd(&output.control.selected_clusters, total);
     if append_base + total > selection.batch.z { atomicOr(&output.control.status, 2u); }

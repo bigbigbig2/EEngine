@@ -34,6 +34,11 @@ export interface ModelContentSource {
   ): Promise<{ readonly bytes: ArrayBuffer; readonly mimeType?: string }>;
   release(): void;
   readonly maxVariants?: number;
+  /** CPU descriptor/analysis bytes retained by one content variant. Defaults to
+   * 32MiB for standalone sources. Offline sources forward their aggregate
+   * admission limit; this is a check, not a reservation or GPU allocation.
+   * Exhaustion rejects content readiness and remains observable by readers. */
+  readonly geometryMetadataBytes?: number;
   /** Device-independent material/image mapping, shared by every instance. */
   readonly mapProduct?: (source: GeometryProductRevisionSourceV1) => Promise<ModelProductAppearance>;
 }
@@ -182,7 +187,8 @@ class ModelContent {
       () => task.finish(),
       () => task.release(),
       false,
-      true
+      true,
+      this.source.geometryMetadataBytes
     );
   }
   retain(): () => void {

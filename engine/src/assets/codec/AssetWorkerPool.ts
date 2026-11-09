@@ -47,6 +47,8 @@ export interface AssetWorkerTask<TRequest> {
 }
 
 export interface AssetWorkerPoolEvidence {
+  readonly workersCreated: number;
+  readonly workersRetired: number;
   readonly activeWorkers: number;
   readonly peakActiveWorkers: number;
   readonly inFlightEstimatedBytes: number;
@@ -80,9 +82,11 @@ export class AssetWorkerPool {
   private readonly queues: [QueueEntry<any, any>[], QueueEntry<any, any>[], QueueEntry<any, any>[]] = [
     [],
     [],
-    []
+    [],
   ];
   private readonly workers: WorkerSlot[] = [];
+  private workersCreated = 0;
+  private workersRetired = 0;
   private creatingWorkers = 0;
   private activeWorkers = 0;
   private peakActiveWorkers = 0;
@@ -107,8 +111,8 @@ export class AssetWorkerPool {
     if (task.estimatedPeakBytes > this.options.maxInFlightEstimatedBytes) {
       return Promise.reject(
         new RangeError(
-          `Asset worker task requires ${task.estimatedPeakBytes} estimated bytes, budget is ${this.options.maxInFlightEstimatedBytes}`
-        )
+          `Asset worker task requires ${task.estimatedPeakBytes} estimated bytes, budget is ${this.options.maxInFlightEstimatedBytes}`,
+        ),
       );
     }
     if (task.priority !== 0 && task.priority !== 1 && task.priority !== 2) {
@@ -138,7 +142,7 @@ export class AssetWorkerPool {
         task,
         resolve,
         reject,
-        abort: () => this.cancelEntry(entry)
+        abort: () => this.cancelEntry(entry),
       };
       task.signal?.addEventListener("abort", entry.abort, { once: true });
       this.queues[task.priority].push(entry);
@@ -148,6 +152,8 @@ export class AssetWorkerPool {
 
   evidence(): AssetWorkerPoolEvidence {
     return Object.freeze({
+      workersCreated: this.workersCreated,
+      workersRetired: this.workersRetired,
       activeWorkers: this.activeWorkers,
       peakActiveWorkers: this.peakActiveWorkers,
       inFlightEstimatedBytes: this.inFlightEstimatedBytes,
@@ -157,7 +163,7 @@ export class AssetWorkerPool {
       retainedWorkerBytes: this.workers.reduce((sum, slot) => sum + slot.retainedBytes, 0),
       peakRetainedWorkerBytes: this.peakRetainedWorkerBytes,
       registeredBytes: this.registeredBytes(),
-      registrationClones: this.registrationClones
+      registrationClones: this.registrationClones,
     });
   }
 
@@ -228,7 +234,7 @@ export class AssetWorkerPool {
               retainedBytes: 0,
               directories: new Map(),
               forgotten: new Set(),
-              directoryCredits: new Map()
+              directoryCredits: new Map(),
             };
             worker.onmessage = (event: MessageEvent<unknown>) => this.finish(slot, event.data);
             worker.onerror = (event: ErrorEvent) => {
@@ -237,6 +243,7 @@ export class AssetWorkerPool {
             };
             worker.onmessageerror = () =>
               this.failWorker(slot, new Error("Asset codec Worker message deserialization failed"));
+            this.workersCreated++;
             this.workers.push(slot);
             this.assign(slot);
             this.pump();
@@ -247,12 +254,12 @@ export class AssetWorkerPool {
             this.consecutiveWorkerFailures++;
             if (this.consecutiveWorkerFailures >= (this.options.maxConsecutiveWorkerFailures ?? 3)) {
               this.rejectAll(
-                new Error(`Asset codec Worker initialization failed repeatedly: ${errorMessage(error)}`)
+                new Error(`Asset codec Worker initialization failed repeatedly: ${errorMessage(error)}`),
               );
             } else {
               this.pump();
             }
-          }
+          },
         );
     }
   }
@@ -279,10 +286,9 @@ export class AssetWorkerPool {
           slot.directories.set(directory.key, bytes);
         }
       }
-      slot.worker.postMessage(
-        entry.task.registrations ? { ...request, registrations: missing } : request,
-        [...entry.task.transfer]
-      );
+      slot.worker.postMessage(entry.task.registrations ? { ...request, registrations: missing } : request, [
+        ...entry.task.transfer,
+      ]);
       this.registrationClones += missing.length;
     } catch (error) {
       this.release(slot);
@@ -306,7 +312,7 @@ export class AssetWorkerPool {
       slot.retainedBytes = retainedBytes;
       this.peakRetainedWorkerBytes = Math.max(
         this.peakRetainedWorkerBytes,
-        this.workers.reduce((sum, worker) => sum + worker.retainedBytes, 0)
+        this.workers.reduce((sum, worker) => sum + worker.retainedBytes, 0),
       );
     } catch (error) {
       this.options.discardResult?.(result);
@@ -339,7 +345,10 @@ export class AssetWorkerPool {
       slot.worker.postMessage({ forget: key });
     }
     slot.forgotten.clear();
-    this.trimDirectories(slot, this.options.registrationPressure?.() ? 0 : this.options.maxRegistrationBytes ?? 0);
+    this.trimDirectories(
+      slot,
+      this.options.registrationPressure?.() ? 0 : (this.options.maxRegistrationBytes ?? 0),
+    );
     if (entry.task.retireWorker) this.removeWorker(slot, true);
     this.consecutiveWorkerFailures = 0;
     if (typeof result === "object" && result !== null) successfulResults.add(result);
@@ -397,6 +406,7 @@ export class AssetWorkerPool {
   }
 
   private removeWorker(slot: WorkerSlot, terminate: boolean): void {
+    this.workersRetired++;
     const index = this.workers.indexOf(slot);
     if (index >= 0) this.workers.splice(index, 1);
     if (terminate) slot.worker.terminate();
@@ -409,7 +419,8 @@ export class AssetWorkerPool {
     for (const queue of this.queues) {
       const entry = queue[0];
       if (entry === undefined) continue;
-      const available = this.options.maxInFlightEstimatedBytes - this.inFlightEstimatedBytes - entry.task.estimatedPeakBytes;
+      const available =
+        this.options.maxInFlightEstimatedBytes - this.inFlightEstimatedBytes - entry.task.estimatedPeakBytes;
       if (available >= 0 && this.registeredBytes() > available) {
         for (const slot of this.workers) {
           if (!slot.busy) this.trimDirectories(slot, 0);
@@ -430,7 +441,8 @@ export class AssetWorkerPool {
       const entry = queue[0];
       return (
         entry !== undefined &&
-        this.inFlightEstimatedBytes + this.registeredBytes() + entry.task.estimatedPeakBytes <= this.options.maxInFlightEstimatedBytes
+        this.inFlightEstimatedBytes + this.registeredBytes() + entry.task.estimatedPeakBytes <=
+          this.options.maxInFlightEstimatedBytes
       );
     });
   }

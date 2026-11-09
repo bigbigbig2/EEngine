@@ -4,7 +4,7 @@ import { triangleProductFixture, streamingProductFixture } from "../helpers/geom
 import { encodeVisibilityKey, decodeVisibilityKey } from "../../.test-dist/gpu/GpuVisibilityKeyAbi.js";
 import { GeometryGroupReadiness } from "../../.test-dist/gpu/GeometryGroupReadiness.js";
 import { geometryTraversalPlan } from "../../.test-dist/render/GeometryTraversalPlan.js";
-import { viewGeometryCapacity } from "../../.test-dist/gpu/ViewGeometryAbi.js";
+import { viewGeometryCapacity, VIEW_GEOMETRY_CONTROL_BYTES, VIEW_GEOMETRY_CONTROL_HIGH_OFFSETS, VIEW_GEOMETRY_CONTROL_OFFSETS, viewGeometryControlSnapshot } from "../../.test-dist/gpu/ViewGeometryAbi.js";
 import { GeometryTraversalBounds } from "../../.test-dist/assets/geometry-product/GeometryTraversalBounds.js";
 import { materialCoverageMode } from "../../.test-dist/material/CanonicalMaterial.js";
 import { StandardMaterial } from "../../.test-dist/material/StandardMaterial.js";
@@ -185,6 +185,35 @@ test("all execution bins partition one packet and optional topology has a separa
     "largest ref/alias remains an exact uint32 index independent of pixel identity");
   assert.throws(() => viewGeometryCapacity(65537, 6, false), RangeError);
   assert.equal(viewGeometryCapacity(16384, 100, false).payloadBytes, native.payloadBytes);
+});
+
+test("conservative multi-billion triangle certificates split complete queues without a diagnostic u32 veto", () => {
+  const { descriptor: base } = triangleProductFixture();
+  const assetRecords = base.assetRecords.slice();
+  const roots = 2;
+  new DataView(assetRecords.buffer).setUint32(72, 0, true);
+  new DataView(assetRecords.buffer).setUint32(76, roots, true);
+  const hierarchyNodes = new Uint8Array(roots * 48);
+  for (let root = 0; root < roots; root++) new DataView(hierarchyNodes.buffer).setUint32(root * 48 + 44, 1, true);
+  const descriptor = { ...base, assetRecords, hierarchyNodes, rootNodeIds: new Uint32Array([0, 1]) };
+  const perInstance = 900000;
+  const bounds = { counts: new Float64Array([perInstance / 2, perInstance / 2]), queueNodes: new Uint32Array([1, 1]), assetCutBounds: new Float64Array([perInstance]), revision: 1 };
+  const asset = { descriptor, bounds, asset: 0, hierarchyRelocation: 0 };
+  const inputs = Array.from({ length: 64 }, (_, instance) => ({ instance, geometry: 0, asset }));
+  const plan = geometryTraversalPlan(inputs, 1048576);
+  assert.equal(plan.clusterBound, 64 * perInstance);
+  assert.ok(plan.clusterBound * 128 > 2 ** 32);
+  assert.equal(plan.seeds.length / 4, 64 * roots);
+  assert.equal(plan.batches.reduce((n, b) => n + b.upperBound, 0), plan.clusterBound);
+  assert.ok(plan.batches.every(b => b.upperBound <= 1048576));
+  const bytes = new ArrayBuffer(VIEW_GEOMETRY_CONTROL_BYTES), view = new DataView(bytes);
+  const expected = 2 ** 32 + 987;
+  view.setUint32(VIEW_GEOMETRY_CONTROL_OFFSETS.emittedTriangles, 987, true);
+  view.setUint32(VIEW_GEOMETRY_CONTROL_HIGH_OFFSETS.emittedTriangles, 1, true);
+  view.setUint32(VIEW_GEOMETRY_CONTROL_OFFSETS.status, 8, true);
+  const snapshot = viewGeometryControlSnapshot(bytes);
+  assert.equal(snapshot.emittedTriangles, expected);
+  assert.equal(snapshot.status, 8, "failure status is never truncated or mixed with diagnostic carry");
 });
 
 test("control queues split a branching forest independently of packet scratch and retain every leaf", () => {

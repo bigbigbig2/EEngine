@@ -891,7 +891,7 @@ export class ViewGeometryExecution {
     this.#frame = frame;
     const encoder = command.gpu_encoder,
       device = this.graphics.device;
-    const words = new Uint32Array(16);
+    const words = new Uint32Array(VIEW_GEOMETRY_CONTROL_BYTES / 4);
     words[2] = frame.generation;
     device.queue.writeBuffer(this.refs, 0, words);
     device.queue.writeBuffer(this.#selected, 0, words);

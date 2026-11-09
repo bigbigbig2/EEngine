@@ -1,13 +1,13 @@
 import { GeometryOperationHeap } from "./GeometryOperationHeap.js";
 import {
   geometryQueryIndex,
-  verifyGeometryQueryPage
+  verifyGeometryQueryPage,
 } from "../assets/geometry-product/GeometryQueryProduct.js";
 import {
   GeometryPageDemandBatchV1,
   GEOMETRY_PAGE_DEMAND_FLAG_RESIDENT_USAGE,
   unpackGeometryPageDemandHeaderV1,
-  type GeometryPageDemandV1
+  type GeometryPageDemandV1,
 } from "./GeometryPageDemandAbiV1.js";
 import {
   GEOMETRY_PRODUCT_PAGE_RECORD_STRIDE,
@@ -15,7 +15,7 @@ import {
   isPageIntegrityPreverifiedV1,
   snapshotUnverifiedGeometryPageV1,
   type GeometryProductRevisionSourceV1,
-  type GeometryPageProductV1
+  type GeometryPageProductV1,
 } from "../assets/geometry-product/GeometryProductV1.js";
 import { releasePreparedPage } from "../assets/geometry-product/GeometryProductResidentAttributes.js";
 
@@ -61,8 +61,8 @@ export interface GeometryPagePublicationHintV1 {
 export interface GeometryPublicationSelectionV1 {
   readonly nowMs: number;
   readonly maxWaitMs: number;
-  readonly maxDamageUnits: number;
-  readonly maxTriangleWork: number;
+  readonly maxDamageUnits?: number;
+  readonly maxTriangleWork?: number;
   readonly hint: (generation: number, pageId: number) => GeometryPagePublicationHintV1;
 }
 
@@ -215,19 +215,19 @@ export class GeometryPageSchedulerV1 {
     (left, right) =>
       priority(right.queued.peek()!.demand) - priority(left.queued.peek()!.demand) ||
       left.readsServed - right.readsServed ||
-      compareOperation(left.queued.peek()!, right.queued.peek()!)
+      compareOperation(left.queued.peek()!, right.queued.peek()!),
   );
   readonly #delayed = new GeometryOperationHeap<Operation>(
-    (left, right) => left.nextRetryAt - right.nextRetryAt || left.sequence - right.sequence
+    (left, right) => left.nextRetryAt - right.nextRetryAt || left.sequence - right.sequence,
   );
   readonly #ready = new GeometryOperationHeap<RegisteredProduct>(
     (left, right) =>
       priority(right.ready.peek()!.demand) - priority(left.ready.peek()!.demand) ||
       left.uploadsServed - right.uploadsServed ||
-      compareOperation(left.ready.peek()!, right.ready.peek()!)
+      compareOperation(left.ready.peek()!, right.ready.peek()!),
   );
   readonly #expiry = new GeometryOperationHeap<Operation>(
-    (left, right) => left.lastSeen - right.lastSeen || left.sequence - right.sequence
+    (left, right) => left.lastSeen - right.lastSeen || left.sequence - right.sequence,
   );
   #nextSequence = 0;
   readonly #inFlight = new Set<Promise<void>>();
@@ -276,7 +276,7 @@ export class GeometryPageSchedulerV1 {
     cameraState: "moving",
     gpuPressure: 0,
     framePressure: 0,
-    ioPressure: 0
+    ioPressure: 0,
   });
 
   constructor(options: GeometryPageSchedulerOptionsV1) {
@@ -328,7 +328,7 @@ export class GeometryPageSchedulerV1 {
       minInFlightBytes,
       minUploadBytesPerFrame,
       targetIoThroughputBytesPerSecond,
-      maxReadBatchPages
+      maxReadBatchPages,
     });
     this.#budget = this.#makeBudget(1);
   }
@@ -337,7 +337,7 @@ export class GeometryPageSchedulerV1 {
     productTableSlot: number,
     generation: number,
     source: GeometryProductRevisionSourceV1,
-    options: GeometryPageRegistrationOptionsV1 = {}
+    options: GeometryPageRegistrationOptionsV1 = {},
   ): void {
     const pageCount = source.descriptor.pageRecords.byteLength / GEOMETRY_PRODUCT_PAGE_RECORD_STRIDE;
     const index = geometryQueryIndex(source.descriptor);
@@ -394,7 +394,7 @@ export class GeometryPageSchedulerV1 {
       queryReady: options.queryReady,
       preparePage: options.preparePage,
       readsServed: 0,
-      uploadsServed: 0
+      uploadsServed: 0,
     });
     this.#minimumPageBytes = Math.max(this.#minimumPageBytes, pageBytes);
     this.#minimumUploadBytes = Math.max(this.#minimumUploadBytes, maximumUploadBytes);
@@ -417,11 +417,11 @@ export class GeometryPageSchedulerV1 {
     this.#products.delete(generation);
     this.#minimumPageBytes = [...this.#products.values()].reduce(
       (max, candidate) => Math.max(max, candidate.maximumReadBytes),
-      0
+      0,
     );
     this.#minimumUploadBytes = [...this.#products.values()].reduce(
       (max, candidate) => Math.max(max, candidate.maximumUploadBytes),
-      0
+      0,
     );
     this.#budget = this.#makeBudget(this.#readScale, this.#uploadScale);
     if (product.ownsSource) product.source.release();
@@ -483,7 +483,7 @@ export class GeometryPageSchedulerV1 {
     bytes: ArrayBuffer | Uint8Array,
     nowMs = 0,
     frameIndex = this.#feedbackFrame,
-    consumer: object = DEFAULT_VIEW_CONSUMER
+    consumer: object = DEFAULT_VIEW_CONSUMER,
   ): GeometryPageDemandBatchV1 {
     const view = bytes instanceof Uint8Array ? bytes : new Uint8Array(bytes);
     try {
@@ -509,7 +509,7 @@ export class GeometryPageSchedulerV1 {
     batch: GeometryPageDemandBatchV1,
     nowMs: number,
     records?: readonly GeometryPageDemandV1[],
-    consumer: object = DEFAULT_VIEW_CONSUMER
+    consumer: object = DEFAULT_VIEW_CONSUMER,
   ): void {
     this.#clock = Math.max(this.#clock, nowMs);
     this.#requested += batch.requested;
@@ -541,7 +541,7 @@ export class GeometryPageSchedulerV1 {
             currentViewMissing: false,
             shadow: false,
             query: false,
-            predictive: false
+            predictive: false,
           };
         }
         existing.age++;
@@ -563,7 +563,7 @@ export class GeometryPageSchedulerV1 {
           currentViewMissing: existing.demand.currentViewMissing || next.currentViewMissing,
           shadow: existing.demand.shadow || next.shadow,
           query: existing.demand.query || next.query,
-          predictive: existing.demand.predictive && next.predictive
+          predictive: existing.demand.predictive && next.predictive,
         };
         this.indexOperation(existing);
         this.addRenderDependencies(existing, consumer, next);
@@ -583,7 +583,7 @@ export class GeometryPageSchedulerV1 {
         views: new Set(),
         shadows: new Set(),
         viewFrames: new Map(),
-        shadowFrames: new Map()
+        shadowFrames: new Map(),
       };
       product.operations.set(pageId, operation);
       this.#operations.add(operation);
@@ -613,7 +613,7 @@ export class GeometryPageSchedulerV1 {
         existing.demand = {
           ...existing.demand,
           currentViewMissing: existing.demand.currentViewMissing || operation.demand.currentViewMissing,
-          shadow: existing.demand.shadow || operation.demand.shadow
+          shadow: existing.demand.shadow || operation.demand.shadow,
         };
         this.indexOperation(existing);
         continue;
@@ -631,7 +631,7 @@ export class GeometryPageSchedulerV1 {
         stagedAt: undefined,
         attempts: 0,
         demand: { ...operation.demand, pageId: dependency, priority: 0xffff },
-        age: operation.age + 1
+        age: operation.age + 1,
       };
       product.operations.set(dependency, ancestor);
       this.#operations.add(ancestor);
@@ -706,7 +706,7 @@ export class GeometryPageSchedulerV1 {
       operation.consumers &= ~(shadow ? 2 : 1);
       operation.demand = {
         ...operation.demand,
-        ...(shadow ? { shadow: false } : { currentViewMissing: false })
+        ...(shadow ? { shadow: false } : { currentViewMissing: false }),
       };
       if (operation.consumers !== 0 || operation.state === "submitted") {
         this.indexOperation(operation);
@@ -760,7 +760,7 @@ export class GeometryPageSchedulerV1 {
       pending: state?.operations.size ?? 0,
       staged: state?.staged.size ?? 0,
       blockedUploads: this.#blockedUploads,
-      error: this.#lastError
+      error: this.#lastError,
     };
   }
 
@@ -849,7 +849,7 @@ export class GeometryPageSchedulerV1 {
           this.#inFlight.delete(task);
           this.#inFlightBytes -= heldBytes;
           this.pump(nowMs);
-        }
+        },
       );
     }
   }
@@ -927,7 +927,7 @@ export class GeometryPageSchedulerV1 {
    * Unselected staged pages keep their state and are offered again next frame. */
   selectPublicationCandidates(
     maxPages: number,
-    selection?: GeometryPublicationSelectionV1
+    selection?: GeometryPublicationSelectionV1,
   ): readonly GeometryPagePublicationBatchV1[] {
     if (!Number.isInteger(maxPages) || maxPages < 1) {
       throw new RangeError("Geometry page publication budget must be a positive integer");
@@ -942,7 +942,7 @@ export class GeometryPageSchedulerV1 {
         Number(expired(b)) - Number(expired(a)) ||
         (expired(a) ? (a.stagedAt ?? 0) - (b.stagedAt ?? 0) : 0) ||
         priority(b.demand) + b.age - priority(a.demand) - a.age ||
-        a.product.generation - b.product.generation
+        a.product.generation - b.product.generation,
     );
     const hints = new Map<Operation, GeometryPagePublicationHintV1>();
     const hint = (operation: Operation): GeometryPagePublicationHintV1 => {
@@ -983,15 +983,16 @@ export class GeometryPageSchedulerV1 {
         const overlaps = selectedHints.some(
           (selected) =>
             selected.generation === operation.product.generation &&
-            publicationRegionsOverlap(selected.hint, next)
+            publicationRegionsOverlap(selected.hint, next),
         );
         const extraDamage = overlaps ? 0 : next.damageUnits;
         const nextTriangles = next.triangleCount * Math.max(1, next.damageUnits);
         // At least one indivisible page progresses, including an over-budget page.
         if (
           count > 0 &&
-          (damage + extraDamage > selection.maxDamageUnits ||
-            triangleWork + nextTriangles > selection.maxTriangleWork)
+          ((selection.maxDamageUnits !== undefined && damage + extraDamage > selection.maxDamageUnits) ||
+            (selection.maxTriangleWork !== undefined &&
+              triangleWork + nextTriangles > selection.maxTriangleWork))
         )
           continue;
         damage += extraDamage;
@@ -1164,8 +1165,8 @@ export class GeometryPageSchedulerV1 {
         cameraCutBursts: this.#cameraCutBursts,
         throttledFrames: this.#throttledFrames,
         lastPressure: this.#lastPressure,
-        budget: this.#budget
-      })
+        budget: this.#budget,
+      }),
     });
   }
 
@@ -1306,20 +1307,20 @@ export class GeometryPageSchedulerV1 {
     const boundedUpload = Math.max(0.25, Math.min(1, uploadScale));
     const maxConcurrentReads = Math.max(
       this.#options.minConcurrentReads,
-      Math.min(this.#options.maxConcurrentReads, Math.ceil(this.#options.maxConcurrentReads * bounded))
+      Math.min(this.#options.maxConcurrentReads, Math.ceil(this.#options.maxConcurrentReads * bounded)),
     );
     const maxInFlightBytes = Math.max(
       this.#minimumPageBytes,
       this.#options.minInFlightBytes,
-      Math.min(this.#options.maxInFlightBytes, Math.floor(this.#options.maxInFlightBytes * bounded))
+      Math.min(this.#options.maxInFlightBytes, Math.floor(this.#options.maxInFlightBytes * bounded)),
     );
     const maxUploadBytesPerFrame = Math.max(
       this.#minimumUploadBytes,
       this.#options.minUploadBytesPerFrame,
       Math.min(
         this.#options.maxUploadBytesPerFrame,
-        Math.floor(this.#options.maxUploadBytesPerFrame * boundedUpload)
-      )
+        Math.floor(this.#options.maxUploadBytesPerFrame * boundedUpload),
+      ),
     );
     return Object.freeze({ maxConcurrentReads, maxInFlightBytes, maxUploadBytesPerFrame });
   }
@@ -1335,7 +1336,7 @@ export class GeometryPageSchedulerV1 {
   private async produceBatch(
     batch: readonly Operation[],
     nowMs: number,
-    transferReadyCredit: (bytes: number) => void
+    transferReadyCredit: (bytes: number) => void,
   ): Promise<void> {
     const first = batch[0]!;
     const startedAt = performance.now();
@@ -1352,22 +1353,21 @@ export class GeometryPageSchedulerV1 {
     }
     try {
       const source = first.product.source;
-      const urgency =
-        first.demand.currentViewMissing || first.demand.query ? 0 : first.demand.predictive ? 2 : 1;
+      const urgency = first.demand.query ? 0 : first.demand.predictive ? 2 : 1;
       pages = source.readPages
         ? await source.readPages(
             batch.map((operation) => operation.demand.pageId),
             controller.signal,
             urgency,
-            first.demand.query ? "query" : "render"
+            first.demand.query ? "query" : "render",
           )
         : [
             await source.readPage(
               first.demand.pageId,
               controller.signal,
               urgency,
-              first.demand.query ? "query" : "render"
-            )
+              first.demand.query ? "query" : "render",
+            ),
           ];
       if (pages.length !== batch.length) {
         throw new Error("Geometry batch returned a mismatched page domain");
@@ -1399,7 +1399,7 @@ export class GeometryPageSchedulerV1 {
     operation: Operation,
     nowMs: number,
     suppliedPage?: GeometryPageProductV1,
-    failure?: unknown
+    failure?: unknown,
   ): Promise<void> {
     try {
       if (failure !== undefined) {
@@ -1442,7 +1442,10 @@ export class GeometryPageSchedulerV1 {
         return;
       }
       await operation.product.preparePage?.(page);
-      if (operation.controller?.signal.aborted || this.#products.get(operation.product.generation) !== operation.product) {
+      if (
+        operation.controller?.signal.aborted ||
+        this.#products.get(operation.product.generation) !== operation.product
+      ) {
         releasePreparedPage(page);
         this.#lateResults++;
         operation.state = "failed";
@@ -1467,7 +1470,7 @@ export class GeometryPageSchedulerV1 {
       operation.attempts++;
       const deterministic =
         /hash|size|key|profile|corrupt|unsupported|identity|integrity|checksum|crc|layout|non.?finite|domain|invalid|section|offset|header|decode|descriptor|protocol/i.test(
-          error instanceof Error ? error.message : String(error)
+          error instanceof Error ? error.message : String(error),
         );
       if (!deterministic && operation.attempts <= this.#options.maxRetries) {
         this.#lastRetryError = message;
@@ -1497,7 +1500,7 @@ function priority(demand: GeometryPageDemandV1): number {
 
 function publicationRegionsOverlap(
   a: GeometryPagePublicationHintV1,
-  b: GeometryPagePublicationHintV1
+  b: GeometryPagePublicationHintV1,
 ): boolean {
   for (const left of a.regions) {
     for (const right of b.regions) {

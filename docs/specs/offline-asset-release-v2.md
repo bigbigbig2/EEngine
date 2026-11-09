@@ -11,6 +11,8 @@ verifies:
     - engine/tools/asset-release-accounting.mjs
     - engine/tools/verify-offline-scene.mjs
     - engine/src/assets/AssetRelease.ts
+    - engine/src/assets/ModelAsset.ts
+    - engine/src/assets/geometry-product/ReusableGeometryProducts.ts
     - engine/src/assets/ReleaseLocator.ts
     - engine/tools/exact-mask-transport.mjs
     - engine/src/assets/ImageTextureProduct.ts
@@ -56,6 +58,8 @@ Image interior不绑定sampler/address。`withAddress`恢复binding语义，resi
 ## Runtime与寿命
 
 `loadAssetRelease`返回CPU source/activation handle；`cells()`按需读取目录，`activateCell`原子构造并加入既有`ModelAsset/InstanceSet`。`placements(key)`映射稳定source ID到当前InstanceSet runtime handle；卸载重载后后者generation允许改变。取消/迟到cell不得重新挂回Scene。全局active ID唯一且≤1,048,576，Model/Image/Material只随需求加载并在末真实content lease后退休。
+
+离线CPU描述容量由`AssetReleaseSceneOptions.geometryMetadataBytes`整体计账，并通过`ModelContentSource.geometryMetadataBytes`传入同一`ReusableGeometryProducts`变体检查；该复用层借用已认证的共享descriptor/analysis，不应再以独立固定32MiB否决整体准入已接受的产品。普通独立模型未配置时仍默认32MiB。容量是检查上限，不预分配；成功、失败及最后reader退休继续使用原生命周期，GPU容量由device owner独立协商。
 
 Loader不创建长期GPU资源。`Renderer.prepare/render/releaseScene`继续使用原ScenePublication、GpuModelResidency、VG、VT与query。`GpuModelResidency`按ProductID/revision与逐字节descriptor一致性共享一次物理geometry admission，材质appearance独立；首个Range provider保留到全部共享消费者与publication/query fences退休。失败fence隔离到device teardown，不伪造退休成功。
 

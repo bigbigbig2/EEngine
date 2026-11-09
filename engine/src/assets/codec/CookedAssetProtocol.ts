@@ -1,15 +1,15 @@
 import type { OegPackPageV5 } from "../OegPackV6.js";
 import type {
   GeometryProductDescriptorV1,
-  GeometryPageReadPurpose
+  GeometryPageReadPurpose,
 } from "../geometry-product/GeometryProductV1.js";
 import type { ProductResidentPage } from "../geometry-product/GeometryProductResidentAttributes.js";
 import type {
   GeometryGroupDirectoryV4,
   GeometryPageDirectoryV4,
-  VertexFormatRecordV4
+  VertexFormatRecordV4,
 } from "../GeometryAbiV4.js";
-export const COOKED_GEOMETRY_PROTOCOL_VERSION = 12;
+export const COOKED_GEOMETRY_PROTOCOL_VERSION = 13;
 
 export interface CookedGeometryRegistration {
   readonly descriptor: GeometryProductDescriptorV1;
@@ -23,7 +23,10 @@ export interface CookedGeometryRegistration {
 
 /** Binary immutable descriptor columns cross the UI/Worker boundary once.
  * Large expanded page/group object directories stay off that boundary. */
-export type CookedGeometryWorkerRegistration = Omit<CookedGeometryRegistration, "pages" | "groups" | "formats">;
+export type CookedGeometryWorkerRegistration = Omit<
+  CookedGeometryRegistration,
+  "pages" | "groups" | "formats"
+>;
 
 export interface CookedRangeSpan {
   readonly offset: bigint;
@@ -59,6 +62,8 @@ export interface CookedGeometryBatch {
   readonly version: typeof COOKED_GEOMETRY_PROTOCOL_VERSION;
   readonly kind: "geometry-batch";
   readonly tasks: readonly CookedAssetTask[];
+  /** Already fetched under shared IO/encoded credit; views may share a range. */
+  readonly inputs: readonly { readonly key: string; readonly bytes: Uint8Array<ArrayBuffer> }[];
   readonly registrations?: readonly {
     readonly key: string;
     readonly value: CookedGeometryWorkerRegistration;
@@ -98,7 +103,8 @@ export function cookedGeometrySpans(
   pages: readonly OegPackPageV5[],
   pageIds: ArrayLike<number>,
   maxBytes = 16 * 1024 * 1024,
-  purpose: GeometryPageReadPurpose = "query"
+  purpose: GeometryPageReadPurpose = "query",
+  located = false,
 ): readonly CookedRangeSpan[] {
   const ids = [...new Set(Array.from(pageIds))];
   for (const id of ids) {
@@ -111,7 +117,7 @@ export function cookedGeometrySpans(
       ? -1
       : pages[a]!.compressedFileOffset > pages[b]!.compressedFileOffset
         ? 1
-        : a - b
+        : a - b,
   );
   const spans: { offset: bigint; bytes: number; pageIds: number[] }[] = [];
   for (const id of ids) {
@@ -119,7 +125,10 @@ export function cookedGeometrySpans(
     const encodedBytes = page.geometry.encodedBytes + (purpose === "query" ? page.query.encodedBytes : 0);
     const last = spans.at(-1);
     const mergedBytes = last ? Number(page.compressedFileOffset + BigInt(encodedBytes) - last.offset) : 0;
-    if (
+    if (located && last && last.bytes + encodedBytes <= maxBytes) {
+      last.bytes += encodedBytes;
+      last.pageIds.push(id);
+    } else if (
       last &&
       page.compressedFileOffset <= last.offset + BigInt(last.bytes + (purpose === "query" ? 64 * 1024 : 0)) &&
       mergedBytes <= maxBytes
@@ -133,7 +142,7 @@ export function cookedGeometrySpans(
       spans.push({
         offset: page.compressedFileOffset,
         bytes: encodedBytes,
-        pageIds: [id]
+        pageIds: [id],
       });
     }
   }

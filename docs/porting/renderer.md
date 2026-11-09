@@ -3,6 +3,7 @@ id: porting/renderer
 state: current
 verifies:
   files:
+    - engine/src/assets/AssetRelease.ts
     - engine/tools/asset-core/src/geometry/GeometryCoverageError.h
     - engine/src/devtools/WeatherMetrics.ts
     - engine/src/devtools/FrameQueries.ts
@@ -2747,6 +2748,10 @@ PBRT真实源码与LICENSE、Falcor两个stage及许可均在本轮核对，下�
 
 2026-11-09分片容量纠正仍为Local工程集成：`package-access-units::packAssetAccessUnits`区分正常16MiB目标与原64MiB硬界，超目标unit独占shard，绝不重编码或修改产品身份；`offline-assembled-geometry::readAssembledOfflineGeometry`用既有source index、checkpoint认证、prototype merge与placement算法恢复完整pipeline，`cohortOfflineGeometry`与fresh producer共享同一分组。没有新增上游算法、revision/license或adoption声明；原完整pack/block/shard/Query/源覆盖验证保留，真实续跑状态见既有执行§26.2。
 
+同日完整场景运行接线：`loadAssetRelease`将自身已有CPU描述准入预算经`ModelContentSource.geometryMetadataBytes`传给`ReusableGeometryProducts`，替换离线产品上错误叠加的固定32MiB检查；借用同一已捕获descriptor/analysis，不新增解码器、复制、GPU owner或降质路径。普通独立Model未配置时默认容量不变。属于Local生命周期/容量glue，meshoptimizer/NVIDIA算法及revision/license不变；真实Worker边界/失败退休检查与完整场景测量分开记录。
+
+同轮 **Local容量/反馈集成**：`GeometryProductResidencyProfile`显式descriptor容量→唯一`GeometryProductBytePool`/`ResidentClusterHeap`→已有device metadata ledger，记录实际used/失败domain，失败创建回滚banks和reservation。完整场景的resident usage超过一窗时，`GeometryPageStreamingRuntime::consumeCompleted`只在`GeometryDemandSnapshot::acknowledge`确认整份冻结观察后推进certificate；中间usage窗保留旧完整证明，miss/epoch/error立即失效，`SceneRefinement`仍要求两份独立完整观察。没有改compaction WGSL或省略窗口/usage/最后consumer fence，不是NVIDIA新算法port。真实NVIDIA Turing三页/单record窗口GPU compaction→map→certificate/miss撤销验证及直接合同由本轮执行记录承接；不据此提升完整场景性能/画质资格。
+
 原verify-offline-scene的WASM decode→Query verify→resident属性→source primitive唯一性/完整性→placement stable IDs与实例总量，分别映射到offline-geometry-verifier、offline-geometry-worker-pool和唯一主线程汇总；独立产品拥有独立leafCoverage，无共享coverage竞争。asset-size-geometry::inspectGeometryPack原算法直接复用，经offline-geometry-inspector的有界range reader并行执行，全部numeric统计/remarks按原产品顺序合并。没有省略分支、降精度或用便宜检查代替decode。test-only offline-verifier-oracle保留原串行完整检查作为调度回归oracle，不作为生产fallback；原单文件SHA256为 f381fb0fa439f9b46cb1adfce6a506a6f6d24567d72c3c686142cba0ac5bf432。
 
 适配：最多13CPU workers、4路发布I/O、每worker最多128MiB/4MiB窗口、失效/异常时取消并排空；既有group/prototype/placement算法抽到offline-geometry-products供producer与发布恢复共同使用。格式/BlockID/逻辑产品与物理发布结果的小输入字节一致通过；完整Zorah发布与全页验证已于2026-11-06完成；没有同条件基线，不声明净提速。来源状态仍为Local集成，不晋级上游adoption，见[执行§26](../implementation/eengine-offline-asset-compiler-execution-2026-11.md#offline-parallel-publication-execution)。
@@ -3010,3 +3015,15 @@ M5地平线数值修正：实读同一Takram pin `atmosphere/src/webgpu/common.t
 Adapt/Local：NativeTransparency/native_transparency的旧drawIndirect几何输入改为ViewGeometryExecution/native_packet_visibility的驻留indexed pulling；CloudDemand/LocalLight/VSM receiver读取当前resident bounds并逐窗口累积；BLEND在本地metadata-only后实际asset lease激活/idle恢复时完整pin，选择强制exact。必须全窗口near insertion后再全窗口shade。主/透明profile共享同一算法和产品owner，不恢复已退休arena/partition ABI，不使用兼容桥。forward常量复用NativePublicationAbi，MASK裸coverage常量保留；材质/实例分类沿本地alpha-one证明一致。
 
 本次stage复用的WGSL/CPU参考及真实production消费者已由独立数值、14项GPU oracle和1080p联合宿主复核，具体profile、固定source身份和失败见[本地移植收口](../implementation/transparency-environment-execution-plan.md#g5-weather-port-20261109)。130层多窗口覆盖有/无primitive-index；24级exact source lease覆盖fence/idle/reload；真实device loss与最终显式GPU资源归零。整体仍是上述既有具名来源+本地适配，不将同仓库移植或diagnostic-only运行晋升成完整上游算法adoption、AAA或Performance Improved。
+
+## 2026-11-09 完整Zorah交互停载与加载链对照
+
+沿用[Geometry设计](../design/eengine-virtual-geometry-reconstruction-2026-11.md)和[执行记录](../implementation/eengine-virtual-geometry-reconstruction-execution-2026-11.md)。再次核读NVIDIA固定`20352f04a5bce46938ca63871c1389b0fac921fa`（Apache-2.0）的`docs/streaming.md`、`src/scene_streaming.cpp::{initGeometries,handleCompletedRequest,cmdBeginFrame,cmdPreTraversal,cmdEndFrame}`及`src/scene_cache.cpp::{openCache,loadCached}`。初始化先上传所有geometry的最低组；`handleCompletedRequest`从`GeometryView.groupData`取缓存数据、解压/复制到transfer；完成后再patch地址、最后fence回收。`openCache`实际mmap，可能触发OS磁盘page fault，不能说所有输入总在物理RAM。上游persistent粗层不计dynamic字节预算（表项另计），不能照搬成免费显存、人工单terminal或WebGPU私有transfer queue。
+
+本地额外边界：CPU完整模型成员→8个Model opening credit→HTTP定位/metadata→Worker分析→多terminal完整粗层长期租约→ScenePublication合并到达/稀疏构造→native材质准备→普通frame提交；细节页另经GPU demand→scheduler→host HTTP/Worker解码流水线→地址/effective更新。整模型未发布与已发布模型缺细节是两种等待域。`AssetRelease`的定位表认证缓存、`ScenePublicationSupersededError`冻结重试witness、Renderer真实错误传播和交互只读trace均为**Local工程实现**，不称NVIDIA算法移植。NVIDIA group/地址patch参考不自动证明本地完整model/native publication成本合理。
+
+核心[文章](https://zeux.io/2026/09/30/billions-of-triangles-redux/)区分glTF源压缩、LOD/属性误差、meshlet transport和运行时工作集；作者解码吞吐不包含本地HTTP/structured clone/Worker生命周期/发布事务，3m45s为7950X处理而非本地初始流式目标。当前recipe已用ErrorClamped；本次没有用放大误差或删除属性处理加载问题。locator回放与完整交互证据、原失败和未证明的源画面对照均归上述执行记录，不提升整体来源adoption或画质资格。
+
+2026-11-09加载管线续修：固定NVIDIA revision/Apache-2.0沿上述映射，**Reference → Local integration**。initGeometries的全geometry持久最低组思想映射到CPU WorldModelDirectory → 全成员Model租约 → 原多terminal retainAssets，不复制人工单terminal，也不将persistent排除总预算；细节仍用现有group/page demand。handleCompletedRequest的读取/解码/transfer/patch边界参考到CookedAssetPreparation协议13 host Range→Worker decode→原GPU事务，HTTP/字节准入/合并/cancel属于本地浏览器调度，不称DirectStorage或mmap完整移植。meshoptimizer/Zstd内核和源Query认证步骤未改；本次只改变供给与CPU准备复用。完整粗层输入41.4MB encoded、58.8MB raw与291.9MB最低GPU控制表成本见设计§15；实际交互结果/剩余tail只由执行记录报告。
+
+当前本地发布策略按真实consumer取成本：仅主视图时不套VSM三角形×实例damage软目标，仍保物理32页/8MiB上传/64MiB在途背压与原提交；有shadow context时完整沿既有VSM cost feedback。此为Local cost correction，不是NVIDIA调度内核移植，也不删除任何LOD/HZB恢复、Query/材质步骤。

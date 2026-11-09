@@ -11,17 +11,123 @@ globalThis.GPUBufferUsage ??= {
   UNIFORM: 64,
   STORAGE: 128,
   INDIRECT: 256,
-  QUERY_RESOLVE: 512
+  QUERY_RESOLVE: 512,
 };
 globalThis.GPUTextureUsage ??= {
   COPY_SRC: 1,
   COPY_DST: 2,
   TEXTURE_BINDING: 4,
   STORAGE_BINDING: 8,
-  RENDER_ATTACHMENT: 16
+  RENDER_ATTACHMENT: 16,
 };
 const { Renderer } = await import("../../.test-dist/render/pipeline/RendererCore.js");
 const { GPUCommandContext } = await import("../../.test-dist/framegraph/GPUCommandContext.js");
+const { ScenePublicationSupersededError } = await import("../../.test-dist/gpu/ScenePublication.js");
+const { Signal } = await import("../../.test-dist/core/Signal.js");
+const { SceneRefinement } = await import("../../.test-dist/render/SceneRefinement.js");
+
+test("explicit successful publication retry replaces only its failed refinement observer", async () => {
+  const renderer = new Renderer(),
+    scene = { disposed: false };
+  const owner = {
+    error: new Error("previous publication failed"),
+    captureFields: () => false,
+  };
+  const failed = new SceneRefinement();
+  failed.fail(owner.error);
+  renderer._sceneRefinement.set(scene, failed);
+  renderer._publications.set(scene, owner);
+  renderer._modelResidency = {};
+  renderer._graphics = { render_world: { runtime: () => ({}) } };
+  renderer.observeScene = () => {};
+  renderer.preparePublication = async () => {
+    owner.error = undefined;
+  };
+  await renderer.prepareScene(scene, false);
+  const next = renderer._sceneRefinement.get(scene);
+  assert.notEqual(next, failed);
+  assert.equal(next.evidence().phase, "bootstrap-ready");
+  assert.equal(failed.evidence().phase, "failed", "old waiters cannot be revived by late completion");
+});
+
+test("rejected replacement diagnostics expose the same failure as scenePreparation while the old world remains", () => {
+  const renderer = new Renderer(),
+    scene = {};
+  const reason = new Error("replacement failed while committed world remains drawable");
+  renderer._modelResidency = { evidence: () => ({}) };
+  renderer._publications.set(scene, {
+    scene,
+    error: reason,
+    pendingModels: 579,
+    preparing: false,
+    dirty: true,
+    modelDirectory: { evidence: () => ({ error: null }) },
+  });
+  assert.equal(renderer.scenePreparation(scene).status, "error");
+  assert.equal(renderer.sourcePublicationEvidence().worlds[0].error, reason.message);
+});
+
+test("pre-build supersession retries on the same live owner; ordinary failure remains visible and terminal", async () => {
+  for (const mode of ["superseded", "ordinary", "withdrawn"]) {
+    const renderer = new Renderer();
+    const scene = { disposed: false };
+    const reason =
+      mode === "ordinary" ? new Error("bad source payload") : new ScenePublicationSupersededError(() => true);
+    let builds = 0,
+      committed = 0,
+      failed = 0;
+    const owner = {
+      scene,
+      signal: new AbortController().signal,
+      error: undefined,
+      pendingModels: 579,
+      preparing: false,
+      dirty: true,
+      modelDirectory: { evidence: () => ({ error: null }) },
+      async prepare() {},
+      async build() {
+        if (builds++ === 0) {
+          if (mode === "withdrawn") scene.disposed = true;
+          throw reason;
+        }
+        return {
+          source: { count: 0 },
+          isCurrent: () => true,
+          commitEmpty() {
+            committed++;
+          },
+        };
+      },
+      whenContentReady: () => Promise.resolve(),
+      fail(error) {
+        this.error = error;
+        failed++;
+      },
+    };
+    renderer._graphics = {};
+    renderer._modelResidency = { evidence: () => ({}) };
+    renderer._publications.set(scene, owner);
+    renderer.serviceContentCapacityUntil = (ready) => ready;
+    renderer.withdrawScene = async () => {};
+    const result = renderer.preparePublication(owner, false, true);
+    if (mode === "superseded") {
+      await result;
+      assert.equal(builds, 2);
+      assert.equal(committed, 1);
+      assert.equal(failed, 0);
+    } else {
+      await assert.rejects(result, (error) => error === reason);
+      assert.equal(builds, 1, "data failure or withdrawal cannot enter automatic infinite retries");
+      assert.equal(committed, 0);
+      assert.equal(failed, 1);
+      assert.equal(renderer.scenePreparation(scene).status, "error");
+      const evidence = renderer.sourcePublicationEvidence().worlds[0];
+      assert.equal(evidence.error, reason.message, "directory.error=null cannot hide publication failure");
+      assert.equal(evidence.preparation, "error");
+      assert.equal(evidence.pendingModels, 579);
+    }
+  }
+});
 
 test("shutdown aborts cold publication mutations before destroying graphics owners", () => {
   const renderer = new Renderer();
@@ -32,19 +138,19 @@ test("shutdown aborts cold publication mutations before destroying graphics owne
     abort() {
       pending = false;
       events.push("publication abort");
-    }
+    },
   };
   renderer.imagePreparationCommand = {
     closed: false,
     abort() {
       events.push("image abort");
-    }
+    },
   };
   renderer._graphics = {
     destroy() {
       assert.equal(pending, false);
       events.push("graphics destroy");
-    }
+    },
   };
   renderer.destroy();
   assert.deepEqual(events, ["publication abort", "image abort", "graphics destroy"]);
@@ -55,7 +161,7 @@ test("early publication keeps servicing late capacity without waiting on its own
   const ready = deferred();
   renderer._graphics = { device: {} };
   renderer._publicationTail = new Promise(() => {});
-  renderer._modelResidency = { capacityPending: false };
+  renderer._modelResidency = { capacityPending: false, capacityRequested: new Signal() };
   let growth = 0;
   renderer.prepareContentCapacity = (epoch) => {
     assert.equal(epoch, renderer.deviceEpoch);
@@ -63,8 +169,12 @@ test("early publication keeps servicing late capacity without waiting on its own
     renderer._modelResidency.capacityPending = false;
     ready.resolve();
   };
-  const waiting = renderer.waitForPublicationContent({ whenContentReady: () => ready.promise }, renderer.deviceEpoch);
+  const waiting = renderer.waitForPublicationContent(
+    { whenContentReady: () => ready.promise },
+    renderer.deviceEpoch,
+  );
   renderer._modelResidency.capacityPending = true;
+  renderer._modelResidency.capacityRequested.emit();
   await waiting;
   assert.equal(growth, 1);
 });
@@ -82,7 +192,7 @@ test("cold image recording batches sixteen inputs and drains scratch before retr
       },
       abort() {
         this.closed = true;
-      }
+      },
     };
     commands.push(command);
     return command;
@@ -97,11 +207,11 @@ test("cold image recording batches sixteen inputs and drains scratch before retr
     for (let i = 0; i < 17; i++) await renderer.recordImageBatch(record);
     assert.deepEqual(
       commands.map((command) => command.records),
-      [16, 1]
+      [16, 1],
     );
     assert.deepEqual(
       commands.map((command) => command.closed),
-      [true, false]
+      [true, false],
     );
     let calls = 0;
     await renderer.recordImageBatch((command) => {
@@ -114,7 +224,7 @@ test("cold image recording batches sixteen inputs and drains scratch before retr
     assert.equal(commands[2].closed, true);
     await assert.rejects(
       renderer.recordImageBatch(() => "needs-drain"),
-      /empty preparation batch/
+      /empty preparation batch/,
     );
     assert.equal(renderer.imagePreparationCommand, undefined);
   } finally {
@@ -133,7 +243,7 @@ test("an old image drain cannot create or clear a new device epoch's batch", asy
     },
     abort() {
       this.closed = true;
-    }
+    },
   };
   const renderer = new Renderer();
   renderer._graphics = {};
@@ -170,13 +280,14 @@ function fixture() {
   let runtime = {};
   let disposed = false;
   const publication = {
+    cancelPreparation() {},
     async dispose(fence) {
       await fence;
       if (!disposed) {
         disposed = true;
         events.push("content lease");
       }
-    }
+    },
   };
   renderer._publications.set(scene, publication);
   const world = {
@@ -184,7 +295,7 @@ function fixture() {
     release() {
       runtime = null;
       events.push("withdraw");
-    }
+    },
   };
   renderer._graphics = { render_world: world, render_world_if_created: world, destroy() {} };
   renderer._visibilityFeature = { release() {}, destroy() {} };
@@ -198,16 +309,16 @@ function fixture() {
         events.push("query fence");
         return query.promise;
       },
-      retire() {}
-    }
+      retire() {},
+    },
   });
   renderer.device = {
     queue: {
       onSubmittedWorkDone() {
         events.push("empty fence");
         return Promise.resolve();
-      }
-    }
+      },
+    },
   };
   const create = GPUCommandContext.create;
   GPUCommandContext.create = () => ({
@@ -219,7 +330,7 @@ function fixture() {
     },
     abort() {
       this.closed = true;
-    }
+    },
   });
   return {
     renderer,
@@ -230,14 +341,14 @@ function fixture() {
     query,
     restore() {
       GPUCommandContext.create = create;
-    }
+    },
   };
 }
 test("Scene withdrawal waits both raster and query fences before releasing the shared content lease", async () => {
   const f = fixture();
   try {
     const release = f.renderer.releaseScene(f.scene);
-    await Promise.resolve();
+    await new Promise((resolve) => setImmediate(resolve));
     assert.deepEqual(f.events, ["withdraw", "submit", "query fence"]);
     assert.equal(f.renderer._publications.size, 0);
     f.raster.resolve();
@@ -277,9 +388,10 @@ test("late old-world fences cannot release a replacement publication in the same
   try {
     const release = f.renderer.releaseScene(f.scene);
     const replacement = {
+      cancelPreparation() {},
       async dispose() {
         f.events.push("replacement lease");
-      }
+      },
     };
     f.renderer._publications.set(f.scene, replacement);
     f.raster.resolve();
@@ -311,7 +423,7 @@ test("a retired asynchronous frame cannot settle a new epoch's pending Surfel GI
       sources: [],
       authored: { worldMatrix: new Float32Array(16), projectionMatrix: new Float32Array(16) },
       worldMatrix: new Float32Array(16),
-      projection: new Float32Array(16)
+      projection: new Float32Array(16),
     });
     renderer.canRenderObservation = () => true;
     renderer.observationsCurrent = () => true;

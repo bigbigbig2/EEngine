@@ -3,29 +3,33 @@ import { geometryDemandSnapshot, type GeometryDemandSnapshot } from "./GeometryD
 import { VSM_RASTER_STATUS_LIVE_BYTES } from "./GpuVsmGeometryAbi.js";
 import type { GeometryQueryCut } from "./GeometryQueryCut.js";
 import type { GeometryProductRevisionSourceV1 } from "../assets/geometry-product/GeometryProductV1.js";
-import { VIEW_GEOMETRY_CONTROL_BYTES, viewGeometryControlSnapshot, type ViewGeometryControlSnapshot } from "./ViewGeometryAbi.js";
+import {
+  VIEW_GEOMETRY_CONTROL_BYTES,
+  viewGeometryControlSnapshot,
+  type ViewGeometryControlSnapshot,
+} from "./ViewGeometryAbi.js";
 import {
   GpuGeometryDemandReadbackRingV1,
-  type GpuGeometryDemandReadbackRingOptionsV1
+  type GpuGeometryDemandReadbackRingOptionsV1,
 } from "./GeometryDemandReadbackRing.js";
 import {
   GeometryPageSchedulerV1,
   type GeometryPageSchedulerEvidenceV1,
   type GeometryPageSchedulerOptionsV1,
   type GeometryPageSchedulerPressureV1,
-  type GeometryPageSchedulerBudgetV1
+  type GeometryPageSchedulerBudgetV1,
 } from "./GeometryPageScheduler.js";
 import {
   GEOMETRY_PAGE_LOCATION_PINNED,
   VirtualGeometryResidency,
-  type VirtualGeometryResidencyEvidenceV1
+  type VirtualGeometryResidencyEvidenceV1,
 } from "./VirtualGeometryResidency.js";
 import {
   GEOMETRY_PAGE_DEMAND_FLAG_CURRENT_VIEW_MISSING,
   GEOMETRY_PAGE_DEMAND_FLAG_SHADOW,
   GEOMETRY_PAGE_DEMAND_FLAG_PREDICTIVE,
   GEOMETRY_PAGE_DEMAND_FLAG_RESIDENT_USAGE,
-  type GeometryPageDemandBatchV1
+  type GeometryPageDemandBatchV1,
 } from "./GeometryPageDemandAbiV1.js";
 
 export interface GeometryPageStreamingRuntimeOptionsV1 {
@@ -240,7 +244,7 @@ export class GeometryPageStreamingRuntimeV1 {
       shadowComplete: shadowCount > 0 && shadowComplete,
       vsmFrame: shadowCount ? vsmFrame : -1,
       vsmValid: shadowCount > 0 && vsmValid,
-      vsmLimited
+      vsmLimited,
     };
   }
   #contentRevision = 0;
@@ -255,7 +259,7 @@ export class GeometryPageStreamingRuntimeV1 {
   constructor(
     device: GPUDevice,
     residency: VirtualGeometryResidency,
-    options: GeometryPageStreamingRuntimeOptionsV1 = {}
+    options: GeometryPageStreamingRuntimeOptionsV1 = {},
   ) {
     this.#device = device;
     this.#residency = residency;
@@ -278,9 +282,12 @@ export class GeometryPageStreamingRuntimeV1 {
       options.scheduler ??
       new GeometryPageSchedulerV1(
         options.schedulerOptions ?? {
-          maxConcurrentReads: 4,
-          maxInFlightBytes: 64 * 1024 * 1024
-        }
+          // A reservation covers fetch + decode; leave more logical slots
+          // than decoder Workers so IO can run while earlier work decodes.
+          // The same 64MiB byte cap remains the actual admission bound.
+          maxConcurrentReads: 8,
+          maxInFlightBytes: 64 * 1024 * 1024,
+        },
       );
     this.#readbackOptions = options.readback;
     this.#maxFeedbackBytes = options.maxFeedbackBytes ?? 16 * 1024 ** 2;
@@ -312,7 +319,7 @@ export class GeometryPageStreamingRuntimeV1 {
     pressure: GeometryPageSchedulerPressureV1,
     frameIndex = 0,
     consumer: object = DEFAULT_MAIN_CONTEXT,
-    world?: object
+    world?: object,
   ): GeometryPageSchedulerBudgetV1 {
     this.assertAlive();
     const context = this.context(consumer, false, world);
@@ -346,8 +353,8 @@ export class GeometryPageStreamingRuntimeV1 {
       this.#scheduler.registerProduct(residency.productTableSlot, generation, source, {
         sourceOwnership: "external",
         renderDependencies: (pageId) => residency.renderDependencyPages(pageId),
-        queryReady: (pageId) => residency.queryPageReady(pageId)
-        ,preparePage: (page) => residency.preparePageForUpload(page)
+        queryReady: (pageId) => residency.queryPageReady(pageId),
+        preparePage: (page) => residency.preparePageForUpload(page),
       });
     };
     // Validate IO budgets before publication, including dormant/candidate sources.
@@ -384,7 +391,7 @@ export class GeometryPageStreamingRuntimeV1 {
           this.#workSubscriptions.delete(generation);
           this.#dirtyResidencies.delete(residency);
         }
-      })
+      }),
     );
   }
 
@@ -434,7 +441,7 @@ export class GeometryPageStreamingRuntimeV1 {
     residency: VirtualGeometryResidency,
     cut: GeometryQueryCut,
     nowMs = performance.now(),
-    consumer: object = residency
+    consumer: object = residency,
   ): number {
     if (cut.descriptor !== residency.descriptor) {
       throw new Error("Query streaming cut belongs to a different Product");
@@ -477,7 +484,7 @@ export class GeometryPageStreamingRuntimeV1 {
     residency: VirtualGeometryResidency,
     pages: readonly number[],
     nowMs: number,
-    consumer: object = residency
+    consumer: object = residency,
   ): number {
     this.assertAlive();
     if (this.#residencies.get(residency.productGeneration) !== residency || !residency.publicationActive) {
@@ -493,7 +500,7 @@ export class GeometryPageStreamingRuntimeV1 {
     const next = new Set(pages);
     this.releaseQueryPages(
       generation,
-      [...previous].filter((page) => !next.has(page))
+      [...previous].filter((page) => !next.has(page)),
     );
     let references = this.#queryReferences.get(generation);
     if (!references) this.#queryReferences.set(generation, (references = new Map()));
@@ -512,7 +519,7 @@ export class GeometryPageStreamingRuntimeV1 {
         currentViewMissing: false,
         shadow: false,
         predictive: false,
-        query: true
+        query: true,
       });
     }
     this.#scheduler.ingestDemands(demands, nowMs);
@@ -583,7 +590,7 @@ export class GeometryPageStreamingRuntimeV1 {
       costFrame: -1,
       costScale: 1,
       shadowValid: false,
-      shadowLimited: false
+      shadowLimited: false,
     };
     this.#contexts.set(identity, context);
     if (world) this.#scheduler.registerContextWorld(identity, world);
@@ -605,7 +612,7 @@ export class GeometryPageStreamingRuntimeV1 {
       aborted: release,
       failed: (error) => {
         this.#lastError = String(error);
-      }
+      },
     });
   }
 
@@ -656,7 +663,7 @@ export class GeometryPageStreamingRuntimeV1 {
     command: GPUCommandContext,
     demandBuffer: GPUBuffer,
     frameIndex: number,
-    consumer: object = DEFAULT_MAIN_CONTEXT
+    consumer: object = DEFAULT_MAIN_CONTEXT,
   ): number | undefined {
     this.assertAlive();
     const context = this.context(consumer, false);
@@ -669,7 +676,7 @@ export class GeometryPageStreamingRuntimeV1 {
     context: GeometryFeedbackContext,
     command: GPUCommandContext,
     demandBuffer: GPUBuffer,
-    frameIndex: number
+    frameIndex: number,
   ): number | undefined {
     const snapshot = geometryDemandSnapshot(demandBuffer);
     if (snapshot) {
@@ -705,7 +712,7 @@ export class GeometryPageStreamingRuntimeV1 {
     work: GPUBuffer,
     frameIndex: number,
     shadow = false,
-    consumer: object = shadow ? DEFAULT_SHADOW_CONTEXT : DEFAULT_MAIN_CONTEXT
+    consumer: object = shadow ? DEFAULT_SHADOW_CONTEXT : DEFAULT_MAIN_CONTEXT,
   ): void {
     this.assertAlive();
     const context = this.context(consumer, shadow, shadow ? consumer : undefined);
@@ -716,7 +723,7 @@ export class GeometryPageStreamingRuntimeV1 {
         throw new RangeError("Geometry work feedback exceeds capacity");
       context.work = new GpuGeometryDemandReadbackRingV1({
         device: this.#device,
-        bytesPerSlot: VIEW_GEOMETRY_CONTROL_BYTES
+        bytesPerSlot: VIEW_GEOMETRY_CONTROL_BYTES,
       });
       context.bytes += bytes;
       this.#feedbackBytes += bytes;
@@ -733,7 +740,7 @@ export class GeometryPageStreamingRuntimeV1 {
     command: GPUCommandContext,
     demandBuffer: GPUBuffer,
     frameIndex: number,
-    consumer: object = DEFAULT_SHADOW_CONTEXT
+    consumer: object = DEFAULT_SHADOW_CONTEXT,
   ): number | undefined {
     this.assertAlive();
     const context = this.context(consumer, true, consumer);
@@ -748,7 +755,7 @@ export class GeometryPageStreamingRuntimeV1 {
     const shadow = [...this.#contexts.values()].filter((context) => context.shadow);
     const summary = (contexts: readonly GeometryFeedbackContext[]) => ({
       frame: contexts.length ? Math.min(...contexts.map((context) => context.frame)) : -1,
-      complete: contexts.length > 0 && contexts.every((context) => context.complete)
+      complete: contexts.length > 0 && contexts.every((context) => context.complete),
     });
     const mains = summary(main),
       shadows = summary(shadow);
@@ -783,17 +790,23 @@ export class GeometryPageStreamingRuntimeV1 {
       directExpired ||
       nowMs - this.#lastPublicationAt >= this.#publicationIntervalMs ||
       this.#scheduler.publicationUrgent(nowMs, this.#maxPublicationWaitMs);
+    // Multiplicity/triangle damage predicts VSM dirty-page re-rasterization,
+    // not physical geometry transfer or the normal main-view cut. Applying it
+    // without that consumer leaves decoded pages waiting for hundreds of frames.
+    // Main-only publications retain the same page and upload-byte bounds.
+    let shadowCost = false;
+    for (const context of this.#contexts.values()) shadowCost ||= context.shadow;
     const batches = opportunity
       ? this.#scheduler.selectPublicationCandidates(this.#publicationBatchPages, {
           nowMs,
           maxWaitMs: this.#maxPublicationWaitMs,
-          maxDamageUnits: Math.max(1, 64 * this.#costScale),
-          maxTriangleWork: Math.max(1, 2_000_000 * this.#costScale),
+          maxDamageUnits: shadowCost ? Math.max(1, 64 * this.#costScale) : undefined,
+          maxTriangleWork: shadowCost ? Math.max(1, 2_000_000 * this.#costScale) : undefined,
           hint: (generation, pageId) => {
             const residency = this.#residencies.get(generation);
             if (!residency) throw new Error("Geometry publication source disappeared");
             return residency.publicationHint(pageId);
-          }
+          },
         })
       : [];
     const selected = new Map(batches.map((batch) => [batch.productGeneration, batch.pageIds]));
@@ -822,7 +835,7 @@ export class GeometryPageStreamingRuntimeV1 {
       publishedPages += encoded.length;
       const retiring = residency.candidateRetiringPageIds;
       const scheduled = pages.filter(
-        (page) => encoded.includes(page) || residency.pageLocation(page) !== undefined
+        (page) => encoded.includes(page) || residency.pageLocation(page) !== undefined,
       );
       if (scheduled.length === 0 && retiring.length === 0) {
         if (residency.stagedPageIds.length === 0) this.#dirtyResidencies.delete(residency);
@@ -845,7 +858,7 @@ export class GeometryPageStreamingRuntimeV1 {
             },
             (error: unknown) => {
               this.#lastError = String(error);
-            }
+            },
           );
         }
       });
@@ -865,7 +878,7 @@ export class GeometryPageStreamingRuntimeV1 {
     rasterStatus: GPUBuffer,
     frameIndex: number,
     failures: GPUBuffer,
-    consumer: object = DEFAULT_SHADOW_CONTEXT
+    consumer: object = DEFAULT_SHADOW_CONTEXT,
   ): void {
     if (
       frameIndex % 8 !== 0 ||
@@ -887,7 +900,7 @@ export class GeometryPageStreamingRuntimeV1 {
     const slot = ring.encodeRegions(command.gpu_encoder, frameIndex, [
       { source: allocation, sourceOffset: 0, byteLength: 8 },
       { source: rasterStatus, sourceOffset: 0, byteLength: VSM_RASTER_STATUS_LIVE_BYTES },
-      { source: failures, sourceOffset: 0, byteLength: 32 }
+      { source: failures, sourceOffset: 0, byteLength: 32 },
     ]);
     if (slot !== undefined) {
       command.onFinished.addOne(() => ring.commit(slot));
@@ -930,29 +943,38 @@ export class GeometryPageStreamingRuntimeV1 {
       if (context.retired) continue;
       mappedSlots += results.length;
       for (const result of results) {
-        context.complete = false;
         try {
           const low = new DataView(result.bytes).getUint32(12, true);
           // Export time cannot rejuvenate usage from an older frozen snapshot.
           const sourceFrame = result.frameIndex - ((result.frameIndex - low) >>> 0);
           if (sourceFrame < context.epoch) continue;
-          context.frame = sourceFrame;
           const batch = this.#scheduler.ingestDemandReadback(
             result.bytes,
             nowMs,
             sourceFrame,
-            context.identity
+            context.identity,
           );
-          context.complete = this.recordResidencyFeedback(batch, sourceFrame);
-          const completedSnapshot = context.receipts
-            .get(result.frameIndex)
-            ?.acknowledge(result.frameIndex, result.bytes);
+          const windowComplete = this.recordResidencyFeedback(batch, sourceFrame);
+          const snapshot = context.receipts.get(result.frameIndex);
+          const completedSnapshot = snapshot?.acknowledge(result.frameIndex, result.bytes);
+          if (!snapshot || completedSnapshot) {
+            // Only a complete frozen observation advances the certificate.
+            // Large usage snapshots span several exports; their intermediate
+            // windows neither revoke a prior certificate nor certify a new one.
+            context.frame = sourceFrame;
+            context.complete = windowComplete;
+          } else if (batch.header!.overflow !== 0 || batch.header!.attempted !== 0) {
+            // New/frozen misses invalidate immediately, including active misses
+            // encoded by the producer while an older snapshot is exporting.
+            context.complete = false;
+          }
           if (completedSnapshot) {
             context.evictionFrame = sourceFrame;
             this.#scheduler.finishDemandSnapshot(context.identity, sourceFrame, context.shadow);
           }
           consumedReadbacks++;
         } catch (error) {
+          context.complete = false;
           this.#lastError = error instanceof Error ? error.message : String(error);
           malformedReadbacks++;
         } finally {
@@ -981,11 +1003,11 @@ export class GeometryPageStreamingRuntimeV1 {
     const sink = {
       uploadCost: (
         page: import("../assets/geometry-product/GeometryProductV1.js").GeometryPageProductV1,
-        identity: import("./GeometryPageDemandAbiV1.js").GeometryPageDemandV1
+        identity: import("./GeometryPageDemandAbiV1.js").GeometryPageDemandV1,
       ) => pageResidency(identity).uploadCost(page),
       stagePage: (
         page: import("../assets/geometry-product/GeometryProductV1.js").GeometryPageProductV1,
-        identity: import("./GeometryPageDemandAbiV1.js").GeometryPageDemandV1
+        identity: import("./GeometryPageDemandAbiV1.js").GeometryPageDemandV1,
       ) => {
         const residency = pageResidency(identity);
         const resident = residency.pageLocation(page.pageId) !== undefined;
@@ -998,7 +1020,7 @@ export class GeometryPageStreamingRuntimeV1 {
           blockedAllocationPages++;
         }
         return staged;
-      }
+      },
     };
     let uploadedBytes = this.#scheduler.drainStageBudget(sink);
     const feedbackFrame = this.evictionFeedbackFrame();
@@ -1018,7 +1040,7 @@ export class GeometryPageStreamingRuntimeV1 {
           evictionBytesRemaining,
           2,
           evictionPagesRemaining,
-          this.#queryReferences.get(residency.productGeneration)
+          this.#queryReferences.get(residency.productGeneration),
         );
         if (pages.length > 0) {
           candidates.push({ residency, pages });
@@ -1051,7 +1073,7 @@ export class GeometryPageStreamingRuntimeV1 {
       consumedReadbacks,
       malformedReadbacks,
       uploadedBytes,
-      stagedPages
+      stagedPages,
     });
     return this.#lastPoll;
   }
@@ -1089,7 +1111,7 @@ export class GeometryPageStreamingRuntimeV1 {
           sourceTriangles: words[10]!,
           expectedChunks: words[3]!,
           completedChunks: words[4]!,
-          rejectedTriangles: words[12]!
+          rejectedTriangles: words[12]!,
         });
         this.#shadowLimited = words[14] !== 0 || words[15] !== 0 || words[17] !== 0;
         this.#shadowValid = words[0] === 0 && words[1] === 0 && !this.#shadowLimited && words[2] === 0;
@@ -1104,7 +1126,7 @@ export class GeometryPageStreamingRuntimeV1 {
           this.#dirtyPages / selected,
           words[9]! / (selected * 4096 * 256),
           words[10]! / (selected * 4096 * 128),
-          this.#trianglePageIncidences / (selected * 4096 * 128)
+          this.#trianglePageIncidences / (selected * 4096 * 128),
         );
         const target = Math.max(0.125, 1 / Math.sqrt(load));
         // Fast decrease, slow recovery. Missing samples retain the CPU model.
@@ -1130,7 +1152,7 @@ export class GeometryPageStreamingRuntimeV1 {
         if (status.frameIndex >= context.epoch) context.qualityTargetUnmet = false;
         if (header.status !== 0 || header.generation === 0) {
           failure ??= new Error(
-            `${shadow ? "Shadow" : "Main"} View geometry frame ${status.frameIndex} failed: status=${header.status}, generation=${header.generation}`
+            `${shadow ? "Shadow" : "Main"} View geometry frame ${status.frameIndex} failed: status=${header.status}, generation=${header.generation}`,
           );
         }
       } catch (error) {
@@ -1168,7 +1190,7 @@ export class GeometryPageStreamingRuntimeV1 {
         pageId,
         frameIndex,
         (flags & (GEOMETRY_PAGE_DEMAND_FLAG_CURRENT_VIEW_MISSING | GEOMETRY_PAGE_DEMAND_FLAG_SHADOW)) !== 0,
-        (flags & GEOMETRY_PAGE_DEMAND_FLAG_PREDICTIVE) !== 0
+        (flags & GEOMETRY_PAGE_DEMAND_FLAG_PREDICTIVE) !== 0,
       );
     }
     return (
@@ -1183,7 +1205,7 @@ export class GeometryPageStreamingRuntimeV1 {
   consumeAfterCompletion(
     frameIndex: number,
     completion: PromiseLike<void>,
-    nowMs?: number
+    nowMs?: number,
   ): Promise<GeometryPageStreamingPollEvidenceV1> {
     if (!Number.isSafeInteger(frameIndex) || frameIndex < 0) {
       throw new RangeError("Geometry page streaming frame index must be non-negative");
@@ -1200,7 +1222,7 @@ export class GeometryPageStreamingRuntimeV1 {
         const consume = this.#pollTail.then(() =>
           this.#destroyed
             ? this.cancelledPoll(frameIndex + 1)
-            : this.consumeCompleted(frameIndex + 1, nowMs ?? performance.now())
+            : this.consumeCompleted(frameIndex + 1, nowMs ?? performance.now()),
         );
         this.#pollTail = consume.catch((error) => {
           this.#lastError = String(error);
@@ -1220,7 +1242,7 @@ export class GeometryPageStreamingRuntimeV1 {
           if (frame < frameIndex - 3) this.#completionPolls.delete(frame);
         }
       },
-      () => undefined
+      () => undefined,
     );
     return poll;
   }
@@ -1233,7 +1255,7 @@ export class GeometryPageStreamingRuntimeV1 {
       consumedReadbacks: 0,
       malformedReadbacks: 0,
       uploadedBytes: 0,
-      stagedPages: 0
+      stagedPages: 0,
     });
   }
 
@@ -1248,7 +1270,7 @@ export class GeometryPageStreamingRuntimeV1 {
         allocatedBytes: this.#feedbackBytes,
         limitBytes: this.#maxFeedbackBytes,
         activeContexts: this.#contexts.size,
-        retiringContexts: this.#retiredContexts.size
+        retiringContexts: this.#retiredContexts.size,
       }),
       readback: this.feedbackEvidence(false),
       shadowReadback: this.feedbackEvidence(true),
@@ -1268,7 +1290,7 @@ export class GeometryPageStreamingRuntimeV1 {
         trianglePageIncidences: this.#trianglePageIncidences,
         shadowValid: this.#shadowValid,
         shadowLimited: this.#shadowLimited,
-        shadowStatus: this.#shadowStatus
+        shadowStatus: this.#shadowStatus,
       }),
       feedback: Object.freeze({
         mainFrame: this.#mainFeedbackFrame,
@@ -1276,8 +1298,8 @@ export class GeometryPageStreamingRuntimeV1 {
         shadowFrame: this.#shadowFeedbackFrame,
         shadowComplete: this.#shadowFeedbackComplete,
         lastShadowAttemptedFrame: this.#lastShadowAttemptedFrame,
-        evictionSafeFrame: this.evictionFeedbackFrame()
-      })
+        evictionSafeFrame: this.evictionFeedbackFrame(),
+      }),
     });
   }
 

@@ -10,7 +10,7 @@ import type {
   GpuRenderWorld,
   PackedScenePatchBatch,
   VirtualGeometrySceneSource,
-  VirtualGeometryGeometryProfile
+  VirtualGeometryGeometryProfile,
 } from "./GpuRenderWorld.js";
 import type { GPUCommandContext } from "../framegraph/GPUCommandContext.js";
 import type { VirtualGeometryResidency } from "./VirtualGeometryResidency.js";
@@ -19,7 +19,7 @@ import { Mesh } from "../scene/Mesh.js";
 import {
   captureRenderSource,
   validatePlacementFlags,
-  validatePlacementMatrix
+  validatePlacementMatrix,
 } from "../scene/RenderSource.js";
 import { mat4Multiply } from "../core/math/Mat4.js";
 import { StandardMaterial } from "../material/StandardMaterial.js";
@@ -29,7 +29,6 @@ import { GpuModelResidency } from "./GpuModelResidency.js";
 import type { Texture } from "../texture/Texture.js";
 import { publishGeometrySceneDelta, type GeometryRowEdit } from "./GeometrySceneDelta.js";
 import { WorldModelDirectory } from "./WorldModelDirectory.js";
-import type { ResourceAccounting } from "./ResourceAccounting.js";
 
 interface MaterialCapture {
   readonly revision: number;
@@ -39,7 +38,7 @@ interface MaterialCapture {
 function captureMaterial(material: StandardMaterial): MaterialCapture {
   return {
     revision: material.onStructureChanged.generation,
-    textures: new Map(material.textures.map((texture) => [texture, texture.onChanged.generation]))
+    textures: new Map(material.textures.map((texture) => [texture, texture.onChanged.generation])),
   };
 }
 
@@ -96,7 +95,7 @@ interface Candidate {
   readonly admitted: Map<object, ModelInstanceContent>;
   readonly cancel: AbortController;
   released: boolean;
-  demandRevision: number;
+  membershipRevision: number;
   rollbackAuthoring?: () => void;
   rollbackColumns?: () => void;
   rollbackRows?: () => void;
@@ -111,6 +110,15 @@ interface PreparedPublication {
   commit(command: GPUCommandContext, retirement?: Promise<void>): void;
 }
 const DEFAULT_FLAGS = 7;
+/** A source change while row construction yields is retryable even
+ * before build returns its prepared transaction. Preserve the frozen witness
+ * across row rollback; ordinary command or data failures remain terminal. */
+export class ScenePublicationSupersededError extends Error {
+  constructor(readonly isSuperseded: () => boolean) {
+    super("Publication was superseded during row construction");
+    this.name = "ScenePublicationSupersededError";
+  }
+}
 /** CPU truth/cursors for exactly one Scene. Content residency is device-shared;
  * membership, placement keys and committed motion remain world-local. */
 export class ScenePublication {
@@ -169,17 +177,19 @@ export class ScenePublication {
   private readonly dirtyMaterials = new Set<StandardMaterial>();
   private readonly dirtySources = new Set<RenderSource>();
   private contentDirty = false;
+  private readonly arrivedModels = new Set<object>();
+  private arrivalsChanged: (() => void) | undefined;
   readonly modelDirectory: WorldModelDirectory;
-  private demandRevision = 0;
-  private publishedDemandRevision = -1;
+  private membershipRevision = 0;
+  private publishedMembershipRevision = -1;
   private publishedModels = new Set<object>();
   private directoryPlacements = new Map<string, Placement>();
   private readonly placementsByContent = new Map<object, Set<Placement>>();
   private readonly directoryNodes = new Map<Mesh | ModelInstance, Placement>();
   private readonly directorySourceKeys = new Map<RenderSource, Set<string>>();
   get pendingModels(): number {
-    let pending = this.modelDirectory.demandKnown ? 0 : 1;
-    for (const identity of this.modelDirectory.demandedIdentities)
+    let pending = this.modelDirectory.isReady ? 0 : 1;
+    for (const identity of this.modelDirectory.coarseIdentities)
       if (!this.publishedModels.has(identity)) pending++;
     return pending;
   }
@@ -192,45 +202,30 @@ export class ScenePublication {
   };
   private trackLease(identity: object, lease: ResidentModelLease): void {
     this.leases.set(identity, lease);
+    if (lease.complete) this.arrivedModels.add(identity);
     this.leaseSubscriptions.set(
       identity,
       lease.onChanged.subscribe(() => {
         this.contentDirty = true;
+        if (lease.complete) this.arrivedModels.add(identity);
         if (lease.error !== undefined) this.failure = lease.error;
-      })
+        this.arrivalsChanged?.();
+      }),
     );
   }
-  constructor(scene: Scene, content: GpuModelResidency, device: GPUDevice, accounting?: ResourceAccounting) {
+  constructor(scene: Scene, content: GpuModelResidency) {
     this.scene = scene;
     this.content = content;
-    this.modelDirectory = new WorldModelDirectory(
-      device,
-      () => {
-        this.demandRevision++;
-        this.contentDirty = true;
-        const candidate = this.candidate;
-        if (candidate && !candidate.released) {
-          for (const content of this.modelDirectory.demandedContents()) {
-            if (!this.publishedModels.has(content.identity) || candidate.wanted.has(content.identity)) continue;
-            if (this.rowsPending) {
-              // A previously drawn model became needed again after rows froze.
-              // It cannot disappear in a stale candidate: rebuild that source.
-              candidate.cancel.abort(new Error("Model demand requires retained published coverage"));
-              break;
-            }
-            candidate.wanted.set(content.identity, content);
-            if (this.leases.get(content.identity)?.complete) candidate.admitted.set(content.identity, content);
-          }
-        }
-        this.cancelUnpublishedModels();
-      },
-      accounting
-    );
+    this.modelDirectory = new WorldModelDirectory(() => {
+      this.membershipRevision++;
+      this.contentDirty = true;
+      this.cancelUnpublishedModels();
+    });
     this.content.registerWorld(this, (identity) => this.modelDirectory.contains(identity));
     this.scene.onRenderSourceChanged.add(this.sourceChanged);
   }
   get error() {
-    return this.failure ?? this.modelDirectory.error;
+    return this.failure;
   }
   fail(error: unknown, fence: Promise<void> = Promise.resolve()): void {
     this.failure = error;
@@ -239,6 +234,7 @@ export class ScenePublication {
     for (const [identity, lease] of this.leases) {
       if (!this.contentRevisions.has(identity)) {
         this.leases.delete(identity);
+        this.arrivedModels.delete(identity);
         this.leaseSubscriptions.get(identity)?.();
         this.leaseSubscriptions.delete(identity);
         void lease.release(fence).catch((releaseError) => {
@@ -259,16 +255,13 @@ export class ScenePublication {
       }
     };
   }
-  recoveryDemand(): Readonly<{ identities: ReadonlySet<object>; preload: boolean }> {
-    return { identities: new Set(this.publishedModels), preload: this.modelDirectory.explicitPreload };
-  }
   get dirty() {
     return (
       this.revision !== this.scene.changeRevision ||
       this.dirtySources.size !== 0 ||
       this.dirtyMaterials.size !== 0 ||
       this.contentDirty ||
-      this.publishedDemandRevision !== this.demandRevision
+      this.publishedMembershipRevision !== this.membershipRevision
     );
   }
 
@@ -305,7 +298,7 @@ export class ScenePublication {
         frameId,
         transforms: indices.length
           ? { indices: Uint32Array.from(indices), transforms: Float32Array.from(transforms) }
-          : undefined
+          : undefined,
       },
       commit: () => {
         for (const [key, changedFrame] of settled) {
@@ -313,7 +306,7 @@ export class ScenePublication {
             this.unsettledMotion.delete(key);
           }
         }
-      }
+      },
     };
   }
   /** Hot path reads only journal deltas. New identities/content/visibility
@@ -333,7 +326,7 @@ export class ScenePublication {
     if (change.fullResyncRequired || change.instanceStructureChanged || change.changedMeshMaterials.length) {
       return false;
     }
-    if (this.contentDirty || this.publishedDemandRevision !== this.demandRevision) {
+    if (this.contentDirty || this.publishedMembershipRevision !== this.membershipRevision) {
       return false;
     }
     if (
@@ -377,7 +370,7 @@ export class ScenePublication {
         this.prefix(source) + ":" + source.generation,
         delta.upserts,
         () => {},
-        source
+        source,
       );
       for (const [id, value] of values) {
         const old = cursor.placements.get(id);
@@ -389,7 +382,7 @@ export class ScenePublication {
             (p, i) =>
               p.geometry !== value.primitives[i]!.geometry ||
               p.material !== value.primitives[i]!.material ||
-              (p.flags & 1) !== (value.primitives[i]!.flags & 1)
+              (p.flags & 1) !== (value.primitives[i]!.flags & 1),
           )
         ) {
           return false;
@@ -423,9 +416,9 @@ export class ScenePublication {
             {
               ...old.primitives[0]!,
               transform: Float32Array.from(node.worldMatrix),
-              flags: 1 | (node.castShadow ? 2 : 0) | (node.receiveShadow ? 4 : 0)
-            }
-          ]
+              flags: 1 | (node.castShadow ? 2 : 0) | (node.receiveShadow ? 4 : 0),
+            },
+          ],
         };
       } else {
         const primitives: Primitive[] = [];
@@ -437,8 +430,8 @@ export class ScenePublication {
             transform: transform.slice(),
             flags,
             content: node._primitiveRenderContent(id, material),
-            boundsSphere: node.definition.primitives[id]!.boundsSphere
-          })
+            boundsSphere: node.definition.primitives[id]!.boundsSphere,
+          }),
         );
         if (
           primitives.length !== old.primitives.length ||
@@ -447,7 +440,7 @@ export class ScenePublication {
               p.id !== old.primitives[i]!.id ||
               p.geometry !== old.primitives[i]!.geometry ||
               p.material !== old.primitives[i]!.material ||
-              p.content?.identity !== old.primitives[i]!.content?.identity
+              p.content?.identity !== old.primitives[i]!.content?.identity,
           )
         ) {
           return false;
@@ -499,7 +492,7 @@ export class ScenePublication {
         : undefined,
       visibility: flagIndices.length
         ? { indices: Uint32Array.from(flagIndices), flags: Uint32Array.from(flags) }
-        : undefined
+        : undefined,
     };
     this.fields = {
       batch,
@@ -537,30 +530,17 @@ export class ScenePublication {
           if (prior) {
             this.rowsByPlacement.set(
               placement.key,
-              prior.map((row) => this.rows[this.rowByKey.get(row.key)!]!)
+              prior.map((row) => this.rows[this.rowByKey.get(row.key)!]!),
             );
           }
         }
-        // Membership is unchanged on this path. Update only the authored rows
-        // in the field journal, including models which are not prepared yet.
-        this.modelDirectory.updateRows(
-          changedPlacements.flatMap((placement) =>
-            placement.primitives.map((primitive) => ({
-              key: `${placement.key}:${primitive.id}`,
-              content: primitive.content ?? placement.content,
-              transform: primitive.transform,
-              sphere: primitive.boundsSphere,
-              flags: primitive.flags
-            }))
-          )
-        );
         for (const placement of changedPlacements) {
           const old = this.directoryPlacements.get(placement.key);
           if (old) this.indexDirectoryPlacement(old, false);
           this.indexDirectoryPlacement(placement, true);
           this.directoryPlacements.set(placement.key, placement);
         }
-      }
+      },
     };
     return true;
   }
@@ -581,7 +561,7 @@ export class ScenePublication {
       aborted: () => {},
       failed: (error) => {
         this.failure = error;
-      }
+      },
     });
     return result;
   }
@@ -600,7 +580,7 @@ export class ScenePublication {
   private capture(): Candidate {
     this.scene.updateMatrices();
     const changes = this.scene.changesSince(this.revision);
-    // View demand is not an authored world mutation. The committed maps are
+    // Model arrivals are not authored world mutations. The committed maps are
     // private snapshots, and the light directory already retains every content
     // incarnation. No Node/source Map copy or all-placement retain on a turn.
     if (changes.revision === this.revision && !this.dirtySources.size && !this.dirtyMaterials.size) {
@@ -613,9 +593,9 @@ export class ScenePublication {
             source,
             {
               generation: cursor.generation,
-              revision: cursor.revision
-            }
-          ])
+              revision: cursor.revision,
+            },
+          ]),
         ),
         nodes: this.nodes,
         retained: [],
@@ -627,7 +607,7 @@ export class ScenePublication {
         cancel: new AbortController(),
         released: false,
         materials: new Map(),
-        demandRevision: this.demandRevision,
+        membershipRevision: this.membershipRevision,
         release: () => {
           if (candidate.released) return;
           candidate.released = true;
@@ -637,7 +617,7 @@ export class ScenePublication {
           candidate.rollbackRows?.();
           candidate.rollbackRows = undefined;
           this.cancelUnpublishedModels();
-        }
+        },
       };
       return candidate;
     }
@@ -697,7 +677,7 @@ export class ScenePublication {
       admitted: new Map(),
       cancel: new AbortController(),
       released: false,
-      demandRevision: this.demandRevision,
+      membershipRevision: this.membershipRevision,
       release: () => {
         if (candidate.released) return;
         candidate.released = true;
@@ -712,7 +692,7 @@ export class ScenePublication {
           release();
         }
         this.cancelUnpublishedModels();
-      }
+      },
     };
     try {
       const liveSources = this.scene.sources;
@@ -746,7 +726,7 @@ export class ScenePublication {
           sources.set(source, {
             generation: capture.snapshot.generation,
             revision: capture.snapshot.revision,
-            placements
+            placements,
           });
         } else if (old.revision === source.revision) {
           sources.set(source, old);
@@ -761,7 +741,7 @@ export class ScenePublication {
             sources.set(source, {
               generation: capture.snapshot.generation,
               revision: capture.snapshot.revision,
-              placements
+              placements,
             });
           } else {
             if (
@@ -827,7 +807,7 @@ export class ScenePublication {
         for (const mesh of [
           ...changes.changedMeshBounds,
           ...changes.changedMeshMaterials,
-          ...changes.changedMeshShadowSemantics
+          ...changes.changedMeshShadowSemantics,
         ]) {
           changed.add(mesh);
         }
@@ -861,7 +841,7 @@ export class ScenePublication {
               transform: transform.slice(),
               flags,
               content: primitiveContent,
-              boundsSphere: node.definition.primitives[id]!.boundsSphere
+              boundsSphere: node.definition.primitives[id]!.boundsSphere,
             });
           });
           nodes.set(node, { key, content, primitives });
@@ -891,9 +871,9 @@ export class ScenePublication {
                 material: 0,
                 transform: Float32Array.from(node.worldMatrix),
                 flags: 1 | (node.castShadow ? 2 : 0) | (node.receiveShadow ? 4 : 0),
-                boundsSphere: [...node.geometry.bounds.sphere] as [number, number, number, number]
-              }
-            ]
+                boundsSphere: [...node.geometry.bounds.sphere] as [number, number, number, number],
+              },
+            ],
           });
         }
       }
@@ -925,7 +905,7 @@ export class ScenePublication {
     prefix: string,
     records: RenderSourceRecords,
     retain: (content: ModelInstanceContent) => void,
-    source: RenderSource
+    source: RenderSource,
   ): Map<number, Placement> {
     if (
       !(records.ids instanceof Float64Array) ||
@@ -963,9 +943,9 @@ export class ScenePublication {
           mat4Multiply(
             new Float32Array(16),
             definition.node(primitive.nodeId).defaultWorldMatrix,
-            primitive.localMatrix
-          )
-        )
+            primitive.localMatrix,
+          ),
+        ),
       }));
       placements.set(id, { key: `${prefix}:${id}`, content, primitives, source });
     }
@@ -987,11 +967,9 @@ export class ScenePublication {
         const candidate = this.capture();
         this.candidate = candidate;
         this.publishDirectory(candidate);
-        this.modelDirectory.preloadAll(preload);
-        candidate.demandRevision = this.demandRevision;
-        await this.modelDirectory.ready;
+        candidate.membershipRevision = this.membershipRevision;
         const wanted = candidate.wanted;
-        for (const content of this.modelDirectory.demandedContents()) wanted.set(content.identity, content);
+        for (const content of this.modelDirectory.coarseContents()) wanted.set(content.identity, content);
         for (const [identity, content] of wanted) {
           if (!this.leases.has(identity)) this.trackLease(identity, this.content.acquire(content));
         }
@@ -1003,12 +981,12 @@ export class ScenePublication {
           candidate.revision !== this.revision ||
           this.dirtySources.size > 0 ||
           this.dirtyMaterials.size > 0 ||
-          candidate.demandRevision !== this.publishedDemandRevision ||
+          candidate.membershipRevision !== this.publishedMembershipRevision ||
           ready.some((lease) => this.contentRevisions.get(lease.content.identity) !== lease.revision);
         const settle = (lease: ResidentModelLease): Promise<PromiseSettledResult<void>> =>
           lease.ready.then(
             (value) => ({ status: "fulfilled" as const, value }),
-            (reason) => ({ status: "rejected" as const, reason })
+            (reason) => ({ status: "rejected" as const, reason }),
           );
         // Publish complete Models in arrival batches. A first spatial shard is
         // never substituted for its Model's complete authored source coverage.
@@ -1035,6 +1013,38 @@ export class ScenePublication {
           continue;
         }
         for (const result of results) if (result.status === "rejected") throw result.reason;
+        if (metadataOnly && !preload && waiting.length) {
+          // Amortize whole-world native preparation over real Model arrivals.
+          // Wake on enough complete Models, the final tail, failure or abort;
+          // never wait to fill a batch indefinitely or delay stable frames.
+          await new Promise<void>((resolve) => {
+            let timer: ReturnType<typeof setTimeout> | undefined;
+            const finish = () => {
+              clearTimeout(timer);
+              candidate.cancel.signal.removeEventListener("abort", finish);
+              this.arrivalsChanged = undefined;
+              resolve();
+            };
+            const changed = () => {
+              if (
+                this.failure !== undefined ||
+                this.arrivedModels.size >= 32 ||
+                leases.every((lease) => lease.complete)
+              )
+                finish();
+            };
+            this.arrivalsChanged = changed;
+            candidate.cancel.signal.addEventListener("abort", finish, { once: true });
+            timer = setTimeout(finish, 128);
+            if (candidate.cancel.signal.aborted) finish();
+            else changed();
+          });
+          if (!this.isCurrent(candidate)) {
+            candidate.release();
+            continue;
+          }
+          for (const lease of leases) if (lease.error !== undefined) throw lease.error;
+        }
         for (const [identity, content] of wanted)
           if (this.leases.get(identity)!.complete) candidate.admitted.set(identity, content);
         return;
@@ -1050,8 +1060,10 @@ export class ScenePublication {
   private cancelUnpublishedModels(): void {
     for (const [identity, lease] of this.leases) {
       if (this.candidate && !this.candidate.released && this.candidate.wanted.has(identity)) continue;
-      if (this.contentRevisions.has(identity) || this.modelDirectory.wants(lease.content)) continue;
+      if (this.contentRevisions.has(identity) || this.modelDirectory.contains(lease.content.identity))
+        continue;
       this.leases.delete(identity);
+      this.arrivedModels.delete(identity);
       this.leaseSubscriptions.get(identity)?.();
       this.leaseSubscriptions.delete(identity);
       void lease.release(Promise.resolve()).catch((error) => {
@@ -1064,9 +1076,11 @@ export class ScenePublication {
     await Promise.all(
       [...this.leases.values()]
         .filter((lease) =>
-          admitted ? admitted.has(lease.content.identity) : this.modelDirectory.wants(lease.content)
+          admitted
+            ? admitted.has(lease.content.identity)
+            : this.modelDirectory.contains(lease.content.identity),
         )
-        .map((lease) => lease.ready)
+        .map((lease) => lease.ready),
     );
   }
   private isCurrent(candidate: Candidate): boolean {
@@ -1078,17 +1092,18 @@ export class ScenePublication {
     return (
       !this.disposed &&
       !this.scene.disposed &&
-      // Loading intent is not authoring identity. New, unprepared demand is
-      // served by the next transaction rather than starving a complete Model
-      // arrival batch. Never remove currently demanded, already drawn models.
-      [...this.modelDirectory.demandedIdentities].every((identity) =>
-        !this.publishedModels.has(identity) ||
-        (this.rowsPending ? candidate.admitted.has(identity) : candidate.wanted.has(identity))) &&
+      // Freeze complete published coarse coverage while additional Models
+      // arrive. Only real source withdrawal may remove an existing member.
+      [...this.modelDirectory.coarseIdentities].every(
+        (identity) =>
+          !this.publishedModels.has(identity) ||
+          (this.rowsPending ? candidate.admitted.has(identity) : candidate.wanted.has(identity)),
+      ) &&
       this.scene.changeRevision === candidate.revision &&
       this.appearanceRevision === candidate.appearanceRevision &&
       [...candidate.materials].every(
         ([material, capture]) =>
-          this.materialSubscriptions.has(material) || materialIsCurrent(material, capture)
+          this.materialSubscriptions.has(material) || materialIsCurrent(material, capture),
       ) &&
       this.scene.sources.length === candidate.sourceRevisions.size &&
       this.scene.sources.every((source) => {
@@ -1121,9 +1136,6 @@ export class ScenePublication {
         upserts.push({
           key: key + ":" + primitive.id,
           content: primitive.content ?? next!.content,
-          transform: primitive.transform,
-          sphere: primitive.boundsSphere,
-          flags: primitive.flags
         });
     }
     this.modelDirectory.patch(upserts, removed);
@@ -1189,13 +1201,17 @@ export class ScenePublication {
     }
     if (this.rowsPending) throw new Error("Publication rows already have a candidate owner");
     const contentRevisions = new Map(
-      [...this.leases].filter(([id]) => candidate.admitted.has(id)).map(([id, lease]) => [id, lease.revision])
+      [...this.leases]
+        .filter(([id]) => candidate.admitted.has(id))
+        .map(([id, lease]) => [id, lease.revision]),
     );
     // Freeze this witness before row construction. Abort restores rowsPending,
     // but cannot turn a withdrawn ready model into a valid frozen publication.
-    const preservesPublishedDemand = () =>
-      [...this.modelDirectory.demandedIdentities].every((identity) =>
-        !this.publishedModels.has(identity) || contentRevisions.has(identity));
+    const preservesPublishedCoverage = () =>
+      [...this.modelDirectory.coarseIdentities].every(
+        (identity) => !this.publishedModels.has(identity) || contentRevisions.has(identity),
+      );
+    const isSuperseded = () => !this.isSourceCurrent(candidate) || !preservesPublishedCoverage();
     const affected = new Set(this.directoryDirty);
     for (const identity of new Set([...this.contentRevisions.keys(), ...contentRevisions.keys()])) {
       if (this.contentRevisions.get(identity) === contentRevisions.get(identity)) continue;
@@ -1227,7 +1243,12 @@ export class ScenePublication {
       const index = previousIndex(key);
       return index === undefined ? undefined : (rowUndo.get(index) ?? rows[index]);
     };
-    const adjustCount = <T>(map: Map<T, number>, key: T, delta: number, undo: Map<T, number | undefined>) => {
+    const adjustCount = <T,>(
+      map: Map<T, number>,
+      key: T,
+      delta: number,
+      undo: Map<T, number | undefined>,
+    ) => {
       if (!undo.has(key)) undo.set(key, map.get(key));
       const count = (map.get(key) ?? 0) + delta;
       if (count < 0) throw new Error("Publication contribution reference count underflow");
@@ -1368,7 +1389,7 @@ export class ScenePublication {
                 part,
                 localAsset: asset,
                 profile: part.appearance.profiles[asset]!,
-                material
+                material,
               };
               expanded.push(row);
               update(row);
@@ -1377,8 +1398,9 @@ export class ScenePublication {
           if (++visited % 128 === 0 && performance.now() - sliceAt >= 2) {
             await new Promise<void>((resolve) => setTimeout(resolve, 0));
             sliceAt = performance.now();
-            if (!this.isCurrent(candidate))
-              throw new Error("Publication was superseded during row construction");
+            if (!this.isCurrent(candidate)) {
+              throw new ScenePublicationSupersededError(isSuperseded);
+            }
           }
         }
       const kept = new Set(expanded.map((row) => row.key));
@@ -1389,13 +1411,13 @@ export class ScenePublication {
     const materialDomainChanged =
       !previousSource ||
       materialUndo.some(
-        ({ material }) => this.materialIndices.has(material) !== this.rowsByMaterial.has(material)
+        ({ material }) => this.materialIndices.has(material) !== this.rowsByMaterial.has(material),
       );
     // At most 64 immutable attribute combinations; GPU asset references may
     // recycle independently without invalidating a pending row's appearance.
     let profiles = previousSource?.geometryProfiles ?? [];
     const profileIndices = new Map(
-      profiles.map((profile, index) => [shadingGeometryProfileKey(profile), index])
+      profiles.map((profile, index) => [shadingGeometryProfileKey(profile), index]),
     );
     let nextProfiles: VirtualGeometryGeometryProfile[] | undefined;
     for (const key of changedKeys) {
@@ -1439,7 +1461,7 @@ export class ScenePublication {
             material,
             !this.dirtyMaterials.has(material) && this.materialSubscriptionCaptures.has(material)
               ? this.materialSubscriptionCaptures.get(material)!
-              : captureMaterial(material)
+              : captureMaterial(material),
           );
       }
       const previousMaterials = this.materialIndices;
@@ -1458,7 +1480,7 @@ export class ScenePublication {
             material,
             !this.dirtyMaterials.has(material) && this.materialSubscriptionCaptures.has(material)
               ? this.materialSubscriptionCaptures.get(material)!
-              : captureMaterial(material)
+              : captureMaterial(material),
           );
       }
     const count = rows.length;
@@ -1474,7 +1496,7 @@ export class ScenePublication {
       edits.push({ index, previous: previousIndex(row.key) ?? -1, changed: changedKeys.has(row.key) });
     }
     const removed = Uint32Array.from(
-      [...keyUndo].flatMap(([key, old]) => (old !== undefined && !this.rowByKey.has(key) ? [old] : []))
+      [...keyUndo].flatMap(([key, old]) => (old !== undefined && !this.rowByKey.has(key) ? [old] : [])),
     );
     const changedIndices = Uint32Array.from(changed);
     const maxDepth = depths.size ? Math.max(...depths.keys()) : 0;
@@ -1492,7 +1514,7 @@ export class ScenePublication {
       flags,
       boundsSpheres,
       boundsMin,
-      boundsMax
+      boundsMax,
     } = columnTransaction.columns;
     for (const i of changed) {
       const row = rows[i]!;
@@ -1514,7 +1536,7 @@ export class ScenePublication {
       const record = new DataView(
         shard.descriptor.assetRecords.buffer,
         shard.descriptor.assetRecords.byteOffset + row.localAsset * 128,
-        128
+        128,
       );
       for (let k = 0; k < 4; k++) {
         boundsSpheres[i * 4 + k] = record.getFloat32(32 + k * 4, true);
@@ -1540,7 +1562,7 @@ export class ScenePublication {
         previousSource?.assetCount ?? 0,
         ...[...partUndo.keys()]
           .filter((part) => parts.has(part))
-          .map((part) => part.shard.assetReferenceBegin + part.shard.assetCount)
+          .map((part) => part.shard.assetReferenceBegin + part.shard.assetCount),
       ),
       hierarchyMaxDepth: maxDepth,
       hierarchyTraversalCapacity: Math.max(1, traversal),
@@ -1556,7 +1578,7 @@ export class ScenePublication {
       flags,
       boundsSpheres,
       boundsMin,
-      boundsMax
+      boundsMax,
     };
     if (previousSource)
       publishGeometrySceneDelta(source, {
@@ -1564,7 +1586,7 @@ export class ScenePublication {
         changed: changedIndices,
         edits,
         removed,
-        ...(appearanceUnchanged ? { appearanceUnchanged: true as const } : {})
+        ...(appearanceUnchanged ? { appearanceUnchanged: true as const } : {}),
       });
     const publish = (fence: Promise<void>) => {
       columnTransaction.commit();
@@ -1588,7 +1610,7 @@ export class ScenePublication {
       this.workTotals = totals;
       for (const key of affected) this.directoryDirty.delete(key);
       this.revision = candidate.revision;
-      this.publishedDemandRevision = candidate.demandRevision;
+      this.publishedMembershipRevision = candidate.membershipRevision;
       this.publishedModels = new Set(contentRevisions.keys());
       candidate.rollbackAuthoring = undefined;
       this.nodes = candidate.nodes;
@@ -1634,6 +1656,9 @@ export class ScenePublication {
         [...contentRevisions].some(([id, revision]) => this.leases.get(id)?.revision !== revision) ||
         [...candidate.wanted.keys()].some((id) => !candidate.admitted.has(id));
       this.contentRevisions = contentRevisions;
+      for (const [identity, revision] of contentRevisions) {
+        if (this.leases.get(identity)?.revision === revision) this.arrivedModels.delete(identity);
+      }
       for (const [id, lease] of this.leases) {
         const revision = contentRevisions.get(id);
         if (revision !== undefined) lease.publish(revision, fence);
@@ -1650,8 +1675,9 @@ export class ScenePublication {
         }
       }
       for (const [id, lease] of this.leases) {
-        if (!this.modelDirectory.contains(id) || !this.modelDirectory.demandedIdentities.has(id)) {
+        if (!this.modelDirectory.contains(id)) {
           this.leases.delete(id);
+          this.arrivedModels.delete(id);
           this.leaseSubscriptions.get(id)?.();
           this.leaseSubscriptions.delete(id);
           void lease.release(fence).catch((error) => {
@@ -1669,9 +1695,9 @@ export class ScenePublication {
       retained: retainedIndices,
       isCurrent: () =>
         this.isCurrent(candidate) &&
-        preservesPublishedDemand() &&
+        preservesPublishedCoverage() &&
         [...contentRevisions].every(([id, revision]) => this.leases.get(id)?.revision === revision),
-      isSuperseded: () => !this.isSourceCurrent(candidate) || !preservesPublishedDemand(),
+      isSuperseded,
       commitEmpty: (retirement) => {
         if (source.count) {
           throw new Error("Nonempty publication requires a GPU transaction");
@@ -1691,9 +1717,9 @@ export class ScenePublication {
           },
           failed: (error) => {
             this.failure = error;
-          }
+          },
         });
-      }
+      },
     };
   }
   async dispose(fence: Promise<void>): Promise<void> {
@@ -1711,6 +1737,7 @@ export class ScenePublication {
     this.candidate = undefined;
     const leases = [...this.leases.values()];
     this.leases.clear();
+    this.arrivedModels.clear();
     this.nodes.clear();
     this.sources.clear();
     this.rows = [];

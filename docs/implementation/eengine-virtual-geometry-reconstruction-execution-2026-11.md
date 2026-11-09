@@ -24,6 +24,82 @@ verifies:
 
 # 虚拟几何重构执行计划：统一性能纠正、唯一生产 owner、集中验证
 
+## 2026-11-09 完整粗层、发布复用与读取解码流水线续修
+
+本次只改变运行时供给和CPU准备，继续使用完整ReleaseId `86dc8ba458ffee4fbf64126a9c4eab8efdb4d33177501d9f7d5b285baeda424c`，未cook/改recipe/缩成员/SSE或输出。证据根`.local/zorah-loading-pipeline-20261109/`。HEAD仍`1119e6872f599ba9913164bf9a2c66d333bedb8c`；保留开始时已有未提交重构，不把它们全部归成本次新增。设计§15和来源账本记录当前唯一策略。
+
+**实际切换。** WorldModelDirectory现在只持CPU authored membership，模型级GPU视锥扫描/bitset/readback、query/preload demand切换、device恢复需求回放和字段GPU目录上传全部删除。ScenePublication保留每成员完整多terminal粗层Model租约至成员撤回/Scene最后消费者退休；设备恢复从完整CPU成员重建，不回放GPU地址。主视图、light-view/VSM、Query/GI不再依赖相机重新准备Model。细节页仍由GPU demand和原effective/page owner驱动；不preload52GB产品。
+
+完整成本只读实际包：1246产品、3163资产、4155唯一粗层页，raw58,771,216B、encoded41,417,756B、metadata输入1,161,521,152B，最低GPU控制列291,879,952B；派生拓扑/descriptor及控制表余量/扩容峰仍入原ledger。示例4GiB页峰值、256MiBdescriptor、512MiB控制表、CPU各既有准入不变。Model opening仍8 credit，低预算明确失败不截断覆盖。
+
+**重复准备与流水线。** ScenePublication用32个完整到达/全部尾项/失败取消/128ms有界合并，既有世界继续draw；稳定帧和全量prepare不付该窗口。新Native世界按真实material身份继承纯CPU绑定memo，逐项核对graph/冻结结构/资源/路由，shader descriptor按program/layout/完整profile复用并只保留当前snapshot项。GPU数值/资源/publication/query lease仍独立；旧世界unlit/透明/MASK结构不能被新编辑污染，clouds纳入world profile。协议13将host Range和Worker解码分开；原页认证、源primitive/Query、属性和拓扑仍完整。跨源相同RequestInit逐字段比较后合并，单Range8MiB/gap64KiB/overfetch12.5%；父encoded/ready/总信用覆盖排队input，单源取消不释放兄弟输入。host默认6个HTTP槽，scheduler8个逻辑准备槽，4个decode Worker，既有16MiB encoded/64MiB ready/64MiB scheduler在途和总临时预算不扩大。纯JS metadata/analysis不再因输入大而销毁Worker，冷native image进口原退休规则保留。
+
+**真实consumer成本纠正。** runtime-03返回已解码待发布页峰998、尾部约40秒；旧2M triangle×instance/64damage软目标实际用于shadow脏页重栅格，无shadow也付其固定税。现在仅真实shadow context启用，主视图保原32页/8MiB上传/64MiB在途背压与普通提交；无私有submit、读回控制本帧可见性或半模型发布。runtime-04返回staged峰213、约31秒，改善但未消除细节长尾；不能将粗层完整或内部收敛当速度达标。
+
+**集中验证。** engine/Zorah targeted typecheck、新鲜build:test、116项直接合同通过：全成员/多Model到达与有界尾项、原子稀疏patch/撤回/失败重试、完整root生命周期、共享Model/多world/query fence/device loss/迟到、material/MASK/GI/冻结profile/CPU memo与各自数值缓冲、真实transferable Worker/协议认证/腐败input/共享取消/HTTP与busy decoder重叠、range/ready/credit、refinement及shadow/main成本边界。原夹具缺capacityRequested/cancelPreparation、取消HTTP旧期待销毁Worker等失败保存在初始tests文件，再按实际owner迁移；另尝试的旧native-material-bindings测试因退休createNativeDiffuseBindings导入失败，未恢复旧API，重要当前绑定/资源/数值由native-material-scene合同覆盖。未扫全库或重跑无关离线产品测试。
+
+runtime-01/02常规与03/04快速路径全部完成；每个完成停靠点3163 coarse Models/4155 root pages，missingRoots/unpinnedRoots/GeometryPending均0。快速六次1.2秒预设切换也逐次检查实际映射/pin，未复现579模型停载；不追认旧02唯一异常或证明所有时序。r04 native准备184次/累计异步wall32.10秒，初始之后到返回不再增加；旧07约363次/45.94秒（不同缓存/供给策略，非严格CPU对照）。初始只4个Worker/0退休，rapid取消后累计16创建/12退休、Worker失败0；不是所有取消都不需要终止正在解码的Worker。
+
+|路径|旧07常规wall秒|r04最终完整路径wall秒|
+|---|---:|---:|
+|初始|156.728|110.656|
+|近景|34.571|20.235|
+|六次快速往返后|未运行|9.339|
+|鼠标转向后|36.129|16.109|
+|WASD后|41.018|22.335|
+|恢复|4.761|4.549|
+|返回|31.051|30.665|
+
+r04包含额外rapid历史，OS/driver缓存不隔离，不能称严格同路径冷盘PERF。返回仍约30秒/累计7939细页淘汰，数据不支持声称所有长尾解决。r04全程longtask105/总6.774秒/max140ms；初始CDP主线程TaskDuration99.886秒、renderer进程CPU261.739秒/约110秒wall，返回12.577/43.330秒/约30秒wall。异步native累计wall不是上述CPU；Chrome GPU进程CPU不当GPU硬件时间。render同步平滑采样初始P50约6.17ms/返回5.59ms，不当原始逐帧分布；本lab未重取GPU timestamp、present或正式FPS资格。
+
+最终r04构建source SHA `a83d8028d132a81df53f95d2a6d62d3cbe8c098661b4c73b35583de87dd49df0`、output `ab58fae5520c694941dc99d6bd2134b12975c30035361bf221ec1b39a3313f9e`，测量前后完全一致。GPU geometry总峰4,779,297,360B（含旧代/metadata），返回resident payload3,340,014,288B，非全driver VRAM。卸载1246产品全部退休，content/sharedCPU/world/IO归零，最终device destroy后页/metadata/总字节/分配计数全0。无目录清理、提交或push。
+
+r05同build附加4机位正常frame depth/key，交互部分完成后原始源参考的Playwright大payload桥接关闭浏览器，失败原样保留，不能标整个r05成功；采样不丢弃。独立reference.mjs改用现有node:http Range流式服务，读取保存的冻结depth再对原glTF栅格，不重复cook/加载。4站基本key检查nonfinite/foreground-empty/invalid-bits/background-nonempty全0；完整源对照结果如下，qualityEvaluated仍false。r05大base64读取引入的诊断longtask不能拿来当正常交互开销，成本以无readback的r04为主。
+
+
+独立源对照最终完成：`source-02` wall281.463秒，从原始glTF读取5728个Range/13,207,759,554返回字节，解码累计37,003,254,024B/2864 primitives/1,558,749,546唯一源三角形（299 primitives可证明在四个冻结frustum外，源成员不变）。四站missing/extra分别初始23/27、转向0/0、行走1/0、返回23/27，超2px missing全0；行走仍有1个内部缺像素，不能把0个超2px当逐像素覆盖通过。reverse depth相对误差P95约0.000218/0.0000242/0.000289/0.000218；初始和返回2073600个depth逐字节一致。face-normal源色不是完整材质参考，极薄轮廓/depth discontinuity仍会有大max误差，逐pixelprimitive/法线/motion与photometric未资格，qualityEvaluated=false。两次参考失败原样保留，不追认为通过。
+
+## 2026-11-09 完整 Zorah 示例、资源档位与实际验证
+
+后续用户自由漫游反馈及本机交互复现保存于`.local/zorah-interaction-20261109-01/`、`-02/`、`-03/`，不能被下文固定机位结果代替。01在真实新机位捕获`Geometry frame certificate exceeds complete u32 vertex/triangle/traversal counters`：全场保守cluster上界乘128超u32，实际队列已有有限分批，却因诊断计数拒绝整帧，示例停止后画面未完成。这不是显存满；现改80B control＋四个进位字，CPU仍检查真实cluster/node队列命名空间。主/恢复/packet窗口reset/finish及共享WGSL消费者同步切换，无产品recook。34项直接容量/streaming/refinement合同通过；真实GPU窗口满载/尾部与跨u32并发进位、cluster current-HZB/source coverage通过，原样`window-gpu.json`/`recovery-gpu.json`。另运行的旧geometry-budgeted-residency被退休模块404挡住，native-surface multi-product被旧固定pipeline concurrency=16断言挡住，均原样保留为失败，不称生命周期全通过。
+
+新增`validation/labs/zorah-interaction/run.mjs`使用真实示例鼠标/WASD、松键驻留、暂停恢复与返回；固定1920×1080/DPR1/SSE2/完整成员，按秒记录相机矩阵、模型/page/CPU/GPU账与只读事务状态，无头硬件GPU避免前台输入污染。内部收敛必须与模型/page清空同时持续成立，超时失败，不能拿加载中高FPS验收。示例现显示实际SSE/输出、模型待准备、页待服务、容量/错误状态；致命错误直接显示可见alert，不只留console。
+
+02转向后模型pending579、页面pending0、无IO/分配错误、仍渲染且dirty，持续至300秒超时，证明存在独立的偶发模型发布停滞，尚未定位最终原因或修复。03带只读owner观测的同路径完成：初始205.928秒、近景38.429秒、转向47.021秒、WASD后56.762秒、暂停恢复4.474秒、返回36.490秒；相机释放输入后矩阵稳定，Mouse只旋转、WASD实际移动，卸载完成且无pageerror。一次成功复跑不能追认02已修；只读观测也可能改变时序。新停靠机位尚未重做原glTF depth/key对照与正式GPU性能窗口，这轮没有宣称全交互画质资格或加载速度优化达标。后续优先冻结失活时的Renderer准备/ScenePublication candidate/lease与capacity事务链，独立计读回需求、已准备内容与已提交发布，不能靠扩大显存或隐藏实例处理。
+
+2026-11-09后续源码与来源对照纠正上述观测边界：02的`world.error=null`来自`WorldModelDirectory`，并未覆盖实际`ScenePublication.error`；272秒reader bytes未增加只证明`AssetRelease` reader未增，不包含Worker直接几何IO，不能追认为全链无IO或排除发布错误。确认并修复两处缺陷：`build`分片让出后被取代可能在返回`PreparedPublication`之前抛异常，Renderer原重试判据此时尚未赋值，误锁存为终止失败；该失败又被diagnostic漏报，而旧世界继续提交。现在预返回supersession携冻结覆盖witness，仅同活跃owner/未提交可重试，普通数据失败/withdraw仍终止；公开错误及refinement传播真实失败，显式成功retry开启新observer。独立受控129→130行构造、回滚后witness、Renderer重试/普通失败/撤销、旧世界存活时错误传播回归覆盖这条路径；原错误漏报负例保存在07/publication-error-before.txt。02未保存实际内部异常，不能断言这就是当时唯一触发异常。
+
+完整包45.43MB定位表固定8MiB导致哈希prefix LRU反复换入，已接通独立可配置locator预算；本示例64MiB，不改SSE/输出/几何页或descriptor预算。实际包1024次相同查找，8MiB读取181,717,152B/978淘汰/2332.8ms，64MiB读取45,429,288B/0淘汰/606.8ms；此为HTTP/认证/解析回放，不是物理HDD读取或整场景3.8倍提升。对应reader认证/取消/回收等7项通过。
+
+05相同完整场景常规交互初始225.146秒、转向47.286秒、行走后47.917秒；06增加快速往返也完成，不能据成功复跑抹去02。07仅locator预算/读取口径修正后相同路径156.728/34.571/36.129/41.018/4.761/31.051秒（初始/近景/转向/行走后/恢复/返回）；初始模型ready约132.38→88.07秒，最终内部收敛仍需约156秒。初始常规发布约498→363次，native准备累计等待约74.66→45.94秒，这不是CPU秒或独立可相加的耗时。05/07无头硬件、同成员/分辨率/SSE，OS缓存/时序未隔离，属本机交互对照，非严格冷盘PERF。07晚于完整模型发布仍持续Worker细节读取；内部收敛/截图不等于完整source coverage资格。发布重试修复之后的快速往返验证单独记录，不能拿07充当其GPU接线验证。未recook/改release字节或清理目录。
+
+最终build:test source SHA `8f2e2b64dc104db945a5a0d7a63b4152d237a0ae166f568e84ec9799cce8ed47`、output SHA `078d2fb6ce620826661116134d3055b6eea667cd05ab498a789cb687fb7229a8`；engine及Zorah targeted typecheck通过。Scene/reader/locator共24项独立合同（含单独补跑的纯view demand、258行mixed arrival/eviction分片返回用例），3项新增Renderer retry/error/observer回归通过。该mixed用例确认源revision完全不变时，返回需求仍会在build尚未返回时触发取消，重试后258行均非GeometryPending；没有用作者场景变更代替相机需求语义。
+
+08为发布修复后的新硬件交互运行：从近景冷加载160.431秒，六次1.2秒快速近景/另一侧切换后驻留5.497秒、鼠标转向38.432秒、WASD后37.219秒、恢复4.489秒、返回57.838秒。与07不同的路径/缓存历史不能相互冒充同条件提速；返回仍近58秒，加载长尾未完成优化。全部停靠点pendingModels0、公开publication.error空、准备ready，无pageerror；最终GPU geometry账allocated/metadata/total/allocations均0。期间捕获`AbortError`与`Model content cache retired`，原`failedPages`累计字段在部分站为6，未吞掉或改成0；它混入了激活取消，不能把该字段当终止失败或本轮全零资格。`scene.build`本次浏览器trace无失败，故只由独立受控用例证明预返回重试分支，不能谎称08再次触发02同一错误。所有原失败和08 raw JSON保留；原glTF覆盖/画面对照、GPU timestamp/正式FPS/OS物理磁盘与VRAM仍未在此lab重新测量。
+
+用户授权完整public v2场景。证据根`.local/zorah-full-20261108-01/`，最终`report.md`和`zorah-runtime-20261109-06/`，ReleaseId `86dc8ba458ffee4fbf64126a9c4eab8efdb4d33177501d9f7d5b285baeda424c`。1,627,207,159唯一/18,937,042,387展开源面、16988原节点、19144 primitive/19067聚合placements、1246 Products/237734页；独立placement审计逐16个Float32字一致无遗漏重复。完整产品已发布并逐blob/page独立验证，运行时修复不改产品字节，没有重新做LOD。runtime闭包52,126,122,437B；原发布失败＋恢复累计active wall18,919.163秒，独立验证1,475.653秒，重叠Native任务wall/CPU及存储阶段另见`complete-cook-accounting.json`，不与旧子场景作同条件算法A/B。
+
+完整场景暴露三个真实容量/观察问题：共享CPU描述1GiB不足；复用层固定32MiB错误拒绝三项合法大domain（43.31/40.79/38.08MB descriptor+analysis）；resident descriptor固定64MiB约838859 slot，在页池仅约1.43GB时已不足。Loader预算贯通同一ModelAsset/Reusable owner；descriptor显式按device limit协商、共享pool合同固定、进入原metadata ledger，失败区分`resident-descriptors`并回滚创建资源。最终机器档位Loader/shared CPU各8GiB、Query CPU4GiB、descriptor256MiB/3355442 slots、控制表稳态512MiB。四bank/30位字节偏移仍为各1GiB/总4GiB页峰值（包括增长新旧代），5GiB请求实际会被夹回4GiB，示例改报实际值。无质量/成员/SSE变化，无新owner或fallback。
+
+另修大usage反馈多窗口的consumer错误：中间窗原先撤销上份完整观察，造成无缺页仍永久跳变。现在完整snapshot末窗才推进certificate，中间usage不推进也不撤旧证明；miss、epoch、错误仍立即失效；两份独立完整观察才可收敛。31项streaming/refinement/descriptor测试通过，旧MeshletWork/缺preparePageForUpload的假residency迁当前合同，不恢复旧生产ABI。2项真实Worker预算/失败退休测试通过；RTX2060 SUPER真实compaction→异步map→三页/单record窗口→certificate→active miss撤销oracle通过，见`feedback-convergence-gpu.json`。属于Local容量/生命周期glue，既有meshoptimizer/NVIDIA pin/license和采用范围不变。
+
+最终测试fresh build前后source SHA `cbaf3fc6c5a17470a2be1391666922a1d85509527779a87f8385717daea6e2c4`、output SHA `094ac5b555361fbbf8e651a086b8b9e0144930cdb252f6a416debcb925db4191`。固定1920×1080/DPR1/100%/SSE2/双方向光、基础效果关闭、全部成员挂接、无preload。六站各收敛后30秒正常提交完成窗口，三组独立32帧timestamp：
+
+|机位|正常完成FPS|帧间隔P50/P95 ms|GPU command P50 ms（traversal组）|
+|---|---:|---|---:|
+|建筑|29.56|33.3/34.0|27.872|
+|庭院|39.79|32.0/33.8|23.683|
+|植被|59.98|16.7/17.2|11.701|
+|反向|40.03|18.8/34.2|21.189|
+|返回|29.96|33.3/34.7|29.372|
+|全景|37.85|32.2/34.3|23.593|
+
+表中GPU各组分位数不能相加当一帧；详细最终数字以原JSON/report为准。建筑约341043 clusters/35837014面，4batch/49最坏预编码windows；返回约341048/35837156面、4/51。CPU render同步P50建筑2.5ms/返回3.5ms，不是OS CPU。移动完成约5.25–21.07FPS、最大间隔166.6–401.1ms，world publication max约37–80ms、material stage max约9.5–24.1ms及configureTraversal变化视图成本仍明显。未达60FPS目标，也不把200ms级移动长尾追认为已修。正常GPU已有20–28ms超16.67ms预算；同document空rAF P50 16.7ms（无GPU提交）只能解释快视角刷新上限。
+
+建筑descriptor used1004728，转向后约210万，无descriptor失败；几何页allocated最终3.547GB、geometry总峰4.780GB（含metadata），全卡nvidia-smi另有用户应用及driver，反向采样约7.1GiB使用，不将geometry账冒充全卡显存。源HTTP Range返回量不当物理HDD读量；OS/driver缓存保留。正式性能窗之后，对全部六个冻结矩阵独立从原始glTF解码并硬件光栅，不用cook LOD自证：建筑/庭院/植被/反向/返回/全景missing为23/507/794/201/23/0，超2px为0/6/0/0/0/0，所有基本depth/key/world非法计数0。返回截图3像素不同、最大通道差74。参考色图为face-normal，未资格完整材质/法线/motion或逐pixel身份；qualityEvaluated=false。
+
+完整运行卸载后1246产品全部退休、contents/lease/sharedCPU描述/worlds/Loader实例/在途读取归零；device空容量留至destroy。另实测示例partial-load 328产品关闭后，device destroy几何页/metadata ledger及allocation计数全0，见`example-unload-after-destroy.json`，不冒称全driver heap trace。01/02预算失败、03实际allocation失败、04用户切档中止、05反馈收敛错误与06最终完整结果分别保存，不覆盖或追认。最后仅示例增加destroy后账本观测，不改已测引擎build。未删除目录、未提交/推送，源/旧release/CAS/历史证据保留；未运行全库无关测试或全材质photometric资格。
+
 ## 2026-11-08 移动 CPU/发布长尾与覆盖残差续修：最终实际结果
 
 证据根 `.local/virtual-geometry-motion-20261108-01/`，最终 `report.md`、`zorah-runtime-03/analysis.json`、`comparison.json`、`coverage-analysis.json` 与 `small-runtime-02/analysis.json`。本次未全部验收：CPU与发布显著改善，庭院残差仍16像素，移动尚未60FPS，返回稳态另有未定因completion/RAF长尾。下面旧节结果保持历史快照，不覆盖成当前通过。

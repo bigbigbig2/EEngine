@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import { VIEW_GEOMETRY_WINDOW_WGSL } from "../../.test-dist/shaders/view_geometry_window.js";
+import { VIEW_GEOMETRY_CONTROL_BYTES, VIEW_GEOMETRY_WGSL, viewGeometryWideCounterAdd, viewGeometryControlSnapshot } from "../../.test-dist/gpu/ViewGeometryAbi.js";
 
 /** Independent patterned references exercise the real bounded-copy loop at
  * full packet and control-queue capacity, including non-multiple tails. */
@@ -11,8 +12,9 @@ export async function runViewGeometryWindowGpuOracle(device) {
     return buffer;
   };
   const storage = GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST | GPUBufferUsage.COPY_SRC;
-  const source = make(64 + 1048576 * 8, storage);
-  const packet = make(64 + 65536 * 8, storage);
+  const headerWords = VIEW_GEOMETRY_CONTROL_BYTES / 4;
+  const source = make(VIEW_GEOMETRY_CONTROL_BYTES + 1048576 * 8, storage);
+  const packet = make(VIEW_GEOMETRY_CONTROL_BYTES + 65536 * 8, storage);
   const settings = make(16, GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST);
   const read = make(packet.size, GPUBufferUsage.COPY_DST | GPUBufferUsage.MAP_READ);
   const module = device.createShaderModule({ code: VIEW_GEOMETRY_WINDOW_WGSL });
@@ -26,9 +28,10 @@ export async function runViewGeometryWindowGpuOracle(device) {
   const input = new Uint32Array(source.size / 4);
   input[2] = 97;
   input[10] = 1234567;
+  input[18] = 3;
   for (let index = 0; index < 1048576; index++) {
-    input[16 + index * 2] = (index * 17 + 3) >>> 0;
-    input[17 + index * 2] = (index * 31 + 7) >>> 0;
+    input[headerWords + index * 2] = (index * 17 + 3) >>> 0;
+    input[headerWords + 1 + index * 2] = (index * 31 + 7) >>> 0;
   }
   let windows = 0, checkedRefs = 0;
   try {
@@ -52,9 +55,10 @@ export async function runViewGeometryWindowGpuOracle(device) {
         assert.equal(actual[0], expected);
         assert.equal(actual[2], 97);
         assert.equal(actual[10], 1234567, "window publication must retain cumulative completion facts");
+        assert.equal(actual[18], 3, "wide diagnostics must survive every window including empty tails");
         for (let local = 0; local < expected; local++) {
-          assert.equal(actual[16 + local * 2], ((first + local) * 17 + 3) >>> 0);
-          assert.equal(actual[17 + local * 2], ((first + local) * 31 + 7) >>> 0);
+          assert.equal(actual[headerWords + local * 2], ((first + local) * 17 + 3) >>> 0);
+          assert.equal(actual[headerWords + 1 + local * 2], ((first + local) * 31 + 7) >>> 0);
         }
         checkedRefs += expected;
         windows++;
@@ -62,7 +66,32 @@ export async function runViewGeometryWindowGpuOracle(device) {
       }
     }
     }
-    return { pass: true, windows, checkedRefs, packetCapacities: [16384, 65536], queueCapacity: 1048576 };
+    const wideModule = device.createShaderModule({ code: `${VIEW_GEOMETRY_WGSL}
+      @group(0) @binding(0) var<storage, read_write> output: ViewClusterQueue;
+      @compute @workgroup_size(64) fn carry() {
+        ${viewGeometryWideCounterAdd("output", "emitted_triangles", "127u")}
+        ${viewGeometryWideCounterAdd("output", "selected_vertices", "256u")}
+      }` });
+    const widePipeline = await device.createComputePipelineAsync({ layout: "auto", compute: { module: wideModule, entryPoint: "carry" } });
+    const initial = new Uint32Array(headerWords);
+    initial[2] = 97;
+    initial[10] = initial[15] = 0xfffffff0;
+    initial[18] = 3;
+    initial[19] = 2;
+    device.queue.writeBuffer(packet, 0, initial);
+    const wideGroup = device.createBindGroup({ layout: widePipeline.getBindGroupLayout(0), entries: [{ binding: 0, resource: { buffer: packet } }] });
+    const encoder = device.createCommandEncoder();
+    const pass = encoder.beginComputePass();
+    pass.setPipeline(widePipeline); pass.setBindGroup(0, wideGroup); pass.dispatchWorkgroups(1); pass.end();
+    encoder.copyBufferToBuffer(packet, 0, read, 0, VIEW_GEOMETRY_CONTROL_BYTES);
+    device.queue.submit([encoder.finish()]);
+    await read.mapAsync(GPUMapMode.READ);
+    const wide = viewGeometryControlSnapshot(read.getMappedRange(0, VIEW_GEOMETRY_CONTROL_BYTES).slice(0));
+    read.unmap();
+    assert.equal(wide.emittedTriangles, 3 * 2 ** 32 + 0xfffffff0 + 64 * 127);
+    assert.equal(wide.selectedVertices, 2 * 2 ** 32 + 0xfffffff0 + 64 * 256);
+    assert.equal(wide.generation, 97);
+    return { pass: true, windows, checkedRefs, wideCounters: wide, packetCapacities: [16384, 65536], queueCapacity: 1048576 };
   } finally {
     for (const buffer of owned) buffer.destroy();
   }

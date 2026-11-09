@@ -5,17 +5,24 @@ import test, { after } from "node:test";
 import { createServer } from "node:http";
 import { Worker } from "node:worker_threads";
 import { streamingProductFixture } from "../helpers/geometry-product-fixture.mjs";
-import { CookedAssetPreparation, cookedAssetPreparation } from "../../.test-dist/assets/codec/CookedAssetPreparation.js";
+import {
+  CookedAssetPreparation,
+  cookedAssetPreparation,
+} from "../../.test-dist/assets/codec/CookedAssetPreparation.js";
 import { cookedGeometrySpans } from "../../.test-dist/assets/codec/CookedAssetProtocol.js";
 import {
   releasePreparedPage,
-  preparedResidentPage
+  preparedResidentPage,
 } from "../../.test-dist/assets/geometry-product/GeometryProductResidentAttributes.js";
 import { isPageIntegrityPreverifiedV1 } from "../../.test-dist/assets/geometry-product/GeometryProductV1.js";
 import { VirtualGeometryResidency } from "../../.test-dist/gpu/VirtualGeometryResidency.js";
 import { CookedAssetCredit } from "../../.test-dist/assets/codec/CookedAssetCredit.js";
 import { ReusableGeometryProducts } from "../../.test-dist/assets/geometry-product/ReusableGeometryProducts.js";
 import { MemoryWebGeometryPageSpillStoreV1 } from "../../.test-dist/assets/geometry-product/WebGeometryPageSpillStoreV1.js";
+import { geometryAnalysisResidentBytes } from "../../.test-dist/assets/geometry-product/GeometryProductAnalysis.js";
+import { cloneGeometryProductDescriptorV1 } from "../../.test-dist/assets/geometry-product/GeometryProductV1.js";
+import { ModelAsset } from "../../.test-dist/assets/ModelAsset.js";
+import { ModelDefinition } from "../../.test-dist/assets/ModelDefinition.js";
 
 globalThis.GPUBufferUsage ??= { STORAGE: 128, COPY_DST: 8 };
 
@@ -25,12 +32,12 @@ function device() {
     limits: {
       maxBufferSize: 256 * 1024 * 1024,
       maxStorageBufferBindingSize: 256 * 1024 * 1024,
-      maxStorageBuffersPerShaderStage: 16
+      maxStorageBuffersPerShaderStage: 16,
     },
     createBuffer(descriptor) {
       return { ...descriptor, destroy() {} };
     },
-    queue: { writeBuffer() {}, async onSubmittedWorkDone() {} }
+    queue: { writeBuffer() {}, async onSubmittedWorkDone() {} },
   };
 }
 
@@ -66,6 +73,77 @@ class DedicatedWorker {
 globalThis.Worker = DedicatedWorker;
 after(() => cookedAssetPreparation().dispose());
 
+test("model content forwards explicit CPU metadata admission, rejects exhaustion and retires failed sources", async () => {
+  const fixture = await streamingProductFixture(1);
+  const descriptor = cloneGeometryProductDescriptorV1(fixture.source.descriptor);
+  await cookedAssetPreparation().prepareGeometryDescriptor(descriptor);
+  const bytes = geometryAnalysisResidentBytes(descriptor);
+  const material = {
+    materialIndex: 0,
+    alphaMode: "OPAQUE",
+    doubleSided: false,
+    baseColorFactor: [1, 1, 1, 1],
+    metallicFactor: 1,
+    roughnessFactor: 1,
+    emissiveFactor: [0, 0, 0],
+    alphaCutoff: 0.5,
+    unlit: false,
+  };
+  const definition = new ModelDefinition({
+    nodes: [
+      {
+        id: 0,
+        parentId: null,
+        name: "root",
+        localMatrix: new Float32Array([1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1]),
+      },
+    ],
+    primitives: [{ nodeId: 0, geometryIndex: 0, materialSlot: 0 }],
+    materials: [material],
+    animations: [],
+  });
+  for (const capacity of [bytes - 1, bytes]) {
+    let releases = 0;
+    const asset = ModelAsset.from(definition, {
+      geometryMetadataBytes: capacity,
+      store: new MemoryWebGeometryPageSpillStoreV1({ maxBytes: 1024 }),
+      task: {
+        provider: {
+          async *revisions() {
+            yield {
+              ...fixture.source,
+              descriptor,
+              replayable: true,
+              release() {
+                releases++;
+              },
+            };
+          },
+        },
+        finish: async () => {},
+        release() {},
+      },
+      release() {},
+    });
+    const lease = asset.acquireGeometry();
+    if (capacity < bytes) {
+      await assert.rejects(lease.settled, /metadata capacity exceeded/);
+      await assert.rejects(lease.revisions().next(), /metadata capacity exceeded/);
+    } else {
+      await lease.settled;
+      assert.equal((await lease.revisions().next()).value.descriptor, descriptor);
+    }
+    lease.release();
+    asset.release();
+    await asset.released;
+    assert.equal(
+      releases,
+      1,
+      "the final consumer releases successful and failed metadata sources exactly once",
+    );
+  }
+});
+
 function crc32(bytes) {
   let crc = 0xffffffff;
   for (const byte of bytes) {
@@ -92,7 +170,7 @@ async function fixture() {
       codec: 0,
       checksum: crc32(bytes),
       kind,
-      logicalId: id
+      logicalId: id,
     });
     return {
       compressedFileOffset: BigInt(id * 260),
@@ -104,7 +182,7 @@ async function fixture() {
       compressedChecksum: crc32(geometry),
       decodedContentHash128: "00".repeat(16),
       geometry: block(geometry, 0, id * 260),
-      query: block(query, 1, id * 260 + 176)
+      query: block(query, 1, id * 260 + 176),
     };
   });
   const registration = {
@@ -113,7 +191,7 @@ async function fixture() {
     groups: [0, 1].map((pageId) => ({ pageId, offsetInDecodedPage: 0, payloadBytes: 176, meshletCount: 1 })),
     formats: [geometryVertexFormat(3, 0)],
     init: {},
-    verifyPageSha256: true
+    verifyPageSha256: true,
   };
   return { payload, registration };
 }
@@ -146,7 +224,7 @@ test("Cooked Worker batch validates, transfers, cancels, re-registers and releas
         end = Number(match[2]);
       response.writeHead(206, {
         "content-range": "bytes " + start + "-" + end + "/" + data.length,
-        "content-length": end - start + 1
+        "content-length": end - start + 1,
       });
       response.end(data.subarray(start, end + 1));
     } else {
@@ -157,13 +235,22 @@ test("Cooked Worker batch validates, transfers, cancels, re-registers and releas
   await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
   const url = "http://127.0.0.1:" + server.address().port;
   const workers = [];
+  let crashNext = false;
   const preparation = new CookedAssetPreparation({
     maxWorkers: 1,
     createWorker: () => {
       const worker = new DedicatedWorker();
       workers.push(worker);
+      const post = worker.postMessage.bind(worker);
+      worker.postMessage = (message, transfer) => {
+        if (crashNext && message.kind === "geometry-batch") {
+          crashNext = false;
+          worker.crash();
+        }
+        post(message, transfer);
+      };
       return worker;
-    }
+    },
   });
   const session = preparation.openSession();
   const registration = { ...f.registration, url: url + "/geometry" };
@@ -171,7 +258,7 @@ test("Cooked Worker batch validates, transfers, cancels, re-registers and releas
     const pages = await preparation.readGeometry(session, registration, [1, 0]);
     assert.deepEqual(
       pages.map((page) => page.pageId),
-      [1, 0]
+      [1, 0],
     );
     assert.equal(requests.length, 1, "adjacent pages share one HTTP range");
     assert.ok(pages.every(isPageIntegrityPreverifiedV1));
@@ -186,12 +273,20 @@ test("Cooked Worker batch validates, transfers, cancels, re-registers and releas
     await waitUntil(() => workers[0].detached.length >= 1);
     assert.ok(
       workers[0].detached.flat().every((length) => length === 0),
-      "sender buffers really detach"
+      "sender buffers really detach",
     );
     assert.equal(workers[0].registrations.length, 1);
 
     requests = [];
-    const renderPages = await preparation.readGeometry(session, registration, [0, 1], undefined, 0, undefined, "render");
+    const renderPages = await preparation.readGeometry(
+      session,
+      registration,
+      [0, 1],
+      undefined,
+      0,
+      undefined,
+      "render",
+    );
     assert.deepEqual(requests.sort(), ["bytes=0-175", "bytes=260-435"]);
     for (const page of renderPages) {
       assert.equal(page.queryBytes, undefined);
@@ -199,8 +294,11 @@ test("Cooked Worker batch validates, transfers, cancels, re-registers and releas
       assert.equal(preparedResidentPage(page).triangleCount, 1);
       releasePreparedPage(page);
     }
-    assert.equal(workers[0].registrations.length, 1,
-      "render and Query batches share one authenticated directory in the actual Worker");
+    assert.equal(
+      workers[0].registrations.length,
+      1,
+      "render and Query batches share one authenticated directory in the actual Worker",
+    );
     assert.ok(preparation.evidence().registeredBytes > 0);
     assert.equal(preparation.evidence().credit.used.total, preparation.evidence().registeredBytes);
 
@@ -209,7 +307,7 @@ test("Cooked Worker batch validates, transfers, cancels, re-registers and releas
     for (const [offset, value, pattern, updateCrc] of [
       [12, 1, /identity mismatch/, false],
       [48, 0, /offset|section|header/, true],
-      [116, 0x7f800000, /nonfinite/, true]
+      [116, 0x7f800000, /nonfinite/, true],
     ]) {
       bytes = f.payload.slice();
       new DataView(bytes.buffer).setUint32(offset, value, true);
@@ -238,34 +336,35 @@ test("Cooked Worker batch validates, transfers, cancels, re-registers and releas
     delayed = false;
     const afterCancel = await preparation.readGeometry(session, registration, [0]);
     afterCancel.forEach(releasePreparedPage);
-    assert.equal(workers.length, 2);
-    assert.equal(workers[1].registrations.length, 1, "replacement Worker receives the descriptor again");
+    assert.equal(workers.length, 1, "HTTP cancellation must not kill a reusable decoder Worker");
+    assert.equal(workers[0].registrations.filter((key) => key === session).length, 1);
 
-    delayed = true;
-    const beforeCrash = requests.length;
+    crashNext = true;
     const crashed = preparation.readGeometry(session, registration, [1]);
-    await waitUntil(() => requests.length > beforeCrash);
-    workers[1].crash();
     await assert.rejects(crashed, /deliberate Worker crash/);
     delayed = false;
     const recovered = await preparation.readGeometry(session, registration, [1]);
     recovered.forEach(releasePreparedPage);
-    assert.equal(workers[2].registrations.length, 1);
+    assert.equal(workers[1].registrations.length, 1, "a crashed decoder reauthenticates its registration");
     assert.equal(preparation.evidence().credit.used.total, preparation.evidence().registeredBytes);
     assert.equal(preparation.evidence().activeWorkers, 0);
     const source = {
       descriptor: registration.descriptor,
       readPages: (ids) => preparation.readGeometry(session, registration, ids),
       readPage: async (id) => (await preparation.readGeometry(session, registration, [id]))[0],
-      release: () => preparation.closeSession(session)
+      release: () => preparation.closeSession(session),
     };
     const owner = await VirtualGeometryResidency.create(device(), source, 9, 0, undefined, {
-      configuredCapacityBytes: 2 * 1024 * 1024
+      configuredCapacityBytes: 2 * 1024 * 1024,
     });
-    assert.equal(preparation.evidence().credit.used.total, preparation.evidence().registeredBytes, "bootstrap consumes the ready lease");
+    assert.equal(
+      preparation.evidence().credit.used.total,
+      preparation.evidence().registeredBytes,
+      "bootstrap consumes the ready lease",
+    );
     const checkpoint = owner.checkpointForDeviceLoss();
     const replay = await VirtualGeometryResidency.create(device(), checkpoint, 10, 0, undefined, {
-      configuredCapacityBytes: 2 * 1024 * 1024
+      configuredCapacityBytes: 2 * 1024 * 1024,
     });
     assert.ok(replay.pageLocation(0), "device-independent Worker source replays into the replacement device");
     replay.destroy();
@@ -277,7 +376,7 @@ test("Cooked Worker batch validates, transfers, cancels, re-registers and releas
     assert.equal(
       preparation.evidence().credit.used.total,
       0,
-      "source release revokes outstanding ready credit"
+      "source release revokes outstanding ready credit",
     );
     discarded.forEach(releasePreparedPage);
     preparation.closeSession(session);
@@ -290,27 +389,30 @@ test("Cooked Worker batch validates, transfers, cancels, re-registers and releas
 });
 
 test("Worker creation failure is explicit and releases Cooked task credit", async () => {
-  const { registration } = await fixture();
+  const { registration, payload } = await fixture();
+  const server = await payloadServer(payload);
   const preparation = new CookedAssetPreparation({
     createWorker() {
       throw new Error("Dedicated Worker unavailable");
-    }
+    },
   });
   try {
     const session = preparation.openSession();
     await assert.rejects(
-      preparation.readGeometry(session, { ...registration, url: "http://unused/" }, [0]),
-      /Dedicated Worker unavailable/
+      preparation.readGeometry(session, { ...registration, url: server.url }, [0]),
+      /Dedicated Worker unavailable/,
     );
     assert.equal(preparation.evidence().credit.used.total, preparation.evidence().registeredBytes);
     assert.equal(preparation.evidence().inFlightEstimatedBytes, 0);
   } finally {
     preparation.dispose();
+    await server.close();
   }
 });
 
 test("a delivered result with the wrong session epoch cannot gain a prepared-page brand", async () => {
-  const { registration } = await fixture();
+  const { registration, payload } = await fixture();
+  const server = await payloadServer(payload);
   const preparation = new CookedAssetPreparation({
     createWorker: () => ({
       onmessage: null,
@@ -336,25 +438,26 @@ test("a delivered result with the wrong session epoch cannot gain a prepared-pag
                   pages: [],
                   encodedBytes: 0,
                   ioMs: 0,
-                  busyMs: 0
-                }
-              ]
-            }
-          })
+                  busyMs: 0,
+                },
+              ],
+            },
+          }),
         );
       },
-      terminate() {}
-    })
+      terminate() {},
+    }),
   });
   try {
     const session = preparation.openSession();
     await assert.rejects(
-      preparation.readGeometry(session, { ...registration, url: "http://unused/" }, [0]),
-      /protocol\/session\/task epoch mismatch/
+      preparation.readGeometry(session, { ...registration, url: server.url }, [0]),
+      /protocol\/session\/task epoch mismatch/,
     );
     assert.equal(preparation.evidence().credit.used.total, preparation.evidence().registeredBytes);
   } finally {
     preparation.dispose();
+    await server.close();
   }
 });
 
@@ -373,7 +476,7 @@ test("cross-Product envelope retains cancelled input credit until its sibling dr
     const [, begin, end] = /bytes=(\d+)-(\d+)/.exec(request.headers.range).map(Number);
     response.writeHead(206, {
       "Content-Range": `bytes ${begin}-${end}/${f.payload.length}`,
-      "Content-Length": end - begin + 1
+      "Content-Length": end - begin + 1,
     });
     response.end(f.payload.subarray(begin, end + 1));
   });
@@ -390,24 +493,30 @@ test("cross-Product envelope retains cancelled input credit until its sibling dr
         post(message, transfer);
       };
       return worker;
-    }
+    },
   });
   const a = preparation.openSession(),
     b = preparation.openSession();
   const registration = { ...f.registration, url };
   try {
-    const first = preparation.readGeometry(a, registration, [0]);
+    const first = preparation.readGeometry(a, { ...registration, init: {} }, [0]);
     const rejected = assert.rejects(first, /closed|abort/i);
-    const second = preparation.readGeometry(b, registration, [0]);
+    const second = preparation.readGeometry(b, { ...registration, init: {} }, [0]);
     await waiting;
-    assert.equal(envelopes.length, 1);
-    assert.equal(envelopes[0].tasks.length, 2);
+    assert.equal(envelopes.length, 0, "HTTP waits must not occupy a Worker");
     const held = preparation.evidence().credit.used.total;
     preparation.closeSession(a);
     assert.equal(preparation.evidence().credit.used.total, held, "cancel cannot release live compound input");
     unblock();
     await rejected;
     const pages = await second;
+    assert.equal(envelopes.length, 1);
+    assert.equal(envelopes[0].tasks.length, 2);
+    assert.equal(
+      preparation.evidence().geometryHttpRanges,
+      1,
+      "equal request options coalesce across Products",
+    );
     assert.equal(preparedResidentPage(pages[0]).triangleCount, 1);
     pages.forEach(releasePreparedPage);
     preparation.closeSession(b);
@@ -433,7 +542,7 @@ test("decoder heaps are reserved before task admission, not hidden in per-task c
   const MiB = 1024 * 1024;
   assert.throws(
     () => new CookedAssetPreparation({ maxWorkers: 4, maxTemporaryBytes: 19 * MiB }),
-    /decoder reservations/
+    /decoder reservations/,
   );
   const preparation = new CookedAssetPreparation({ maxWorkers: 4 });
   try {
@@ -478,14 +587,14 @@ test("reusable content releases real Worker ready pages after durable put, failu
       end = Number(match[2]);
     response.writeHead(206, {
       "content-length": end - start + 1,
-      "content-range": `bytes ${start}-${end}/${f.payload.length}`
+      "content-range": `bytes ${start}-${end}/${f.payload.length}`,
     });
     response.end(f.payload.subarray(start, end + 1));
   });
   await new Promise((done) => server.listen(0, "127.0.0.1", done));
   const preparation = new CookedAssetPreparation({
     maxWorkers: 1,
-    createWorker: () => new DedicatedWorker()
+    createWorker: () => new DedicatedWorker(),
   });
   const session = preparation.openSession();
   const registration = { ...f.registration, url: `http://127.0.0.1:${server.address().port}/geometry` };
@@ -498,7 +607,7 @@ test("reusable content releases real Worker ready pages after durable put, failu
       store.put = async (page) => {
         assert(
           preparation.evidence().credit.used.ready > 0,
-          "ready credit remains held throughout storage IO"
+          "ready credit remains held throughout storage IO",
         );
         if (mode === "storage-failure") throw new Error("deliberate storage failure");
         if (mode === "cancel") products.release();
@@ -516,11 +625,11 @@ test("reusable content releases real Worker ready pages after durable put, failu
               },
               release() {
                 released++;
-              }
+              },
             };
-          }
+          },
         },
-        store
+        store,
       );
       if (mode === "success") await products.settled;
       else
@@ -530,13 +639,13 @@ test("reusable content releases real Worker ready pages after durable put, failu
             ? /storage failure/
             : mode === "identity-failure"
               ? /identity/
-              : /lease released/
+              : /lease released/,
         );
       assert.equal(released, 1);
       assert.equal(
         preparation.evidence().credit.used.ready,
         0,
-        `${mode} must retire the producer page lease`
+        `${mode} must retire the producer page lease`,
       );
       assert.equal(preparation.evidence().credit.used.total, preparation.evidence().registeredBytes);
       products.release();
@@ -547,5 +656,73 @@ test("reusable content releases real Worker ready pages after durable put, failu
     preparation.dispose();
     server.closeAllConnections();
     await new Promise((done) => server.close(done));
+  }
+});
+
+async function payloadServer(payload) {
+  const server = createServer((request, response) => {
+    const [, start, end] = /bytes=(\d+)-(\d+)/.exec(request.headers.range).map(Number);
+    response.writeHead(206, {
+      "Content-Range": `bytes ${start}-${end}/${payload.length}`,
+      "Content-Length": end - start + 1,
+    });
+    response.end(payload.subarray(start, end + 1));
+  });
+  await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+  return {
+    url: `http://127.0.0.1:${server.address().port}/geometry`,
+    async close() {
+      server.closeAllConnections();
+      await new Promise((resolve) => server.close(resolve));
+    },
+  };
+}
+
+test("admitted HTTP input overlaps an occupied decoder without holding IO credit through decode", async () => {
+  const f = await fixture(),
+    server = await payloadServer(f.payload);
+  let started, unblock;
+  const entered = new Promise((resolve) => (started = resolve));
+  const gate = new Promise((resolve) => (unblock = resolve));
+  let held = false;
+  const preparation = new CookedAssetPreparation({
+    maxWorkers: 1,
+    createWorker: () => {
+      const worker = new DedicatedWorker(),
+        post = worker.postMessage.bind(worker);
+      worker.postMessage = (message, transfer) => {
+        if (!held && message.kind === "geometry-batch") {
+          held = true;
+          started();
+          void gate.then(() => post(message, transfer));
+        } else post(message, transfer);
+      };
+      return worker;
+    },
+  });
+  const a = preparation.openSession(),
+    b = preparation.openSession();
+  const registration = { ...f.registration, url: server.url };
+  try {
+    const first = preparation.readGeometry(a, registration, [0]);
+    await entered;
+    const second = preparation.readGeometry(b, registration, [1]);
+    await waitUntil(() => preparation.evidence().geometryHttpRanges === 2);
+    assert.equal(preparation.evidence().activeWorkers, 1);
+    assert.equal(preparation.evidence().io.used.total, 0);
+    assert.ok(preparation.evidence().credit.used.encoded > 0);
+    unblock();
+    for (const pages of await Promise.all([first, second])) {
+      assert.equal(preparedResidentPage(pages[0]).triangleCount, 1);
+      pages.forEach(releasePreparedPage);
+    }
+    preparation.closeSession(a);
+    preparation.closeSession(b);
+    assert.equal(preparation.evidence().credit.used.total, 0);
+    assert.equal(preparation.evidence().workersCreated, 1);
+  } finally {
+    unblock();
+    preparation.dispose();
+    await server.close();
   }
 });

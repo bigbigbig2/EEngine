@@ -1,5 +1,8 @@
 import { OffsetAllocator, type OffsetAllocation } from "./OffsetAllocator.js";
-import { reserveGeometryProductMetadataBytes } from "./GeometryProductGpuBudget.js";
+import {
+  geometryProductGpuBudgetEvidence,
+  reserveGeometryProductMetadataBytes
+} from "./GeometryProductGpuBudget.js";
 import { RESIDENT_CLUSTER_BYTES } from "./ResidentClusterAbi.js";
 import type { ResidentClusterPage } from "../assets/geometry-product/ResidentClusterPage.js";
 
@@ -25,6 +28,9 @@ export class ResidentClusterHeap {
   readonly #releaseBudget: () => void;
   #generation = 0;
   #destroyed = false;
+  #usedDescriptors = 0;
+  #allocationFailures = 0;
+  #lastFailure: "none" | "descriptors" | "descriptor-nodes" | "topology" | "topology-nodes" = "none";
 
   constructor(
     readonly device: GPUDevice,
@@ -50,19 +56,29 @@ export class ResidentClusterHeap {
     this.#descriptors = new OffsetAllocator(this.descriptorCapacity - 1, this.descriptorCapacity * 2 + 1);
     const topologyWords = bytes / 4 - this.topologyWordBase;
     this.#topology = new OffsetAllocator(topologyWords, Math.min(topologyWords * 2 + 1, 262145));
-    this.#releaseBudget = reserveGeometryProductMetadataBytes(device, bytes);
+    // Share the device's negotiated metadata ledger with the product tables.
+    // Falling back to the default here would reject a legal larger heap after
+    // those tables have already reserved part of an explicit application budget.
+    this.#releaseBudget = reserveGeometryProductMetadataBytes(
+      device,
+      bytes,
+      geometryProductGpuBudgetEvidence(device).metadataLimitBytes
+    );
+    let buffer: GPUBuffer | undefined;
     try {
-      this.buffer = device.createBuffer({
+      buffer = device.createBuffer({
         label: "Geometry resident descriptors and derived draw topology",
         size: bytes,
         usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST | GPUBufferUsage.COPY_SRC
       });
+      this.buffer = buffer;
       device.queue.writeBuffer(
         this.buffer,
         0,
         new Uint32Array([this.descriptorCapacity, this.topologyWordBase, 0, 0])
       );
     } catch (error) {
+      buffer?.destroy();
       this.#releaseBudget();
       throw error;
     }
@@ -84,12 +100,16 @@ export class ResidentClusterHeap {
     }
     const descriptors = this.#descriptors.allocate(count);
     if (!descriptors) {
+      this.#allocationFailures++;
+      this.#lastFailure = this.#descriptors.availableNodes < 2 ? "descriptor-nodes" : "descriptors";
       return undefined;
     }
     const topology =
       provoking && page.topology.length ? this.#topology.allocate(page.topology.length) : undefined;
     if (provoking && !topology) {
       this.#descriptors.free(descriptors);
+      this.#allocationFailures++;
+      this.#lastFailure = this.#topology.availableNodes < 2 ? "topology-nodes" : "topology";
       return undefined;
     }
     if (this.#generation === 0xfffffffe) {
@@ -125,6 +145,8 @@ export class ResidentClusterHeap {
       }
       this.device.queue.writeBuffer(this.buffer, allocation.first * RESIDENT_CLUSTER_BYTES, rows);
       this.#live.add(allocation);
+      this.#usedDescriptors += count;
+      this.#lastFailure = "none";
       return allocation;
     } catch (error) {
       this.#descriptors.free(descriptors);
@@ -138,6 +160,7 @@ export class ResidentClusterHeap {
       throw new Error("Resident descriptor allocation released twice");
     }
     this.#descriptors.free(allocation.descriptors);
+    this.#usedDescriptors -= allocation.count;
     if (allocation.topology) {
       this.#topology.free(allocation.topology);
     }
@@ -151,5 +174,19 @@ export class ResidentClusterHeap {
     this.#destroyed = true;
     this.buffer.destroy();
     this.#releaseBudget();
+  }
+
+  evidence() {
+    return Object.freeze({
+      allocatedBytes: this.buffer.size,
+      descriptorCapacity: this.descriptorCapacity - 1,
+      usedDescriptors: this.#usedDescriptors,
+      freeDescriptorUnits: this.#descriptors.freeUnits,
+      freeTopologyWords: this.#topology.freeUnits,
+      allocatorCpuBytes: this.#descriptors.cpuBytes + this.#topology.cpuBytes,
+      pages: this.#live.size,
+      allocationFailures: this.#allocationFailures,
+      lastFailure: this.#lastFailure
+    });
   }
 }

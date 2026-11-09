@@ -198,6 +198,7 @@ export interface VirtualGeometryResidencyEvidenceV1 {
   readonly leaseCapacity: number;
   readonly allocatorCpuBytes: number;
   readonly allocationFailure: string;
+  readonly residentClusters?: ReturnType<import("./ResidentClusterHeap.js").ResidentClusterHeap["evidence"]>;
   readonly invalidGeneration: number;
   readonly failedPages: number;
   readonly retiringPages: number;
@@ -1861,6 +1862,7 @@ export class VirtualGeometryResidency {
       leaseCapacity: this.#residencyProfile.maxPageLeases,
       allocatorCpuBytes: this.#bytePool?.evidence().allocatorCpuBytes ?? 0,
       allocationFailure: this.#bytePool?.evidence().lastFailure ?? "none",
+      residentClusters: this.#bytePool?.residentClusters.evidence(),
       allocatedCapacityBytes:
         (this.#metadata === undefined ? 0 : this.#metadataLayout.byteLength) +
         (this.#bytePool?.allocatedBankBytes ?? 0),

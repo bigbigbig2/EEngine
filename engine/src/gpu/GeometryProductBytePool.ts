@@ -67,7 +67,7 @@ export class GeometryProductBytePool {
   #destroyed = false;
   #bindingsExposed = false;
   #waiters: Array<{ resolve: () => void; reject: (error: unknown) => void }> = [];
-  #lastFailure: "none" | "frozen" | "lease-capacity" | "nodes" | "bytes-or-fragmentation" | "growth-budget" =
+  #lastFailure: "none" | "frozen" | "lease-capacity" | "nodes" | "bytes-or-fragmentation" | "growth-budget" | "resident-descriptors" =
     "none";
   #retirementError: string | null = null;
 
@@ -87,10 +87,15 @@ export class GeometryProductBytePool {
     );
     this.#active = this.#createBanks(profile.initialBankBytes);
     const provoking = !device.features.has("primitive-index" as GPUFeatureName);
-    const descriptorBytes = Math.max(4 * 1024 ** 2, Math.min(
+    const descriptorBytes = profile.residentDescriptorBytes ?? Math.max(4 * 1024 ** 2, Math.min(
       provoking ? 128 * 1024 ** 2 : 64 * 1024 ** 2,
       profile.capacityBytes / (provoking ? 2 : 16)));
-    this.residentClusters = new ResidentClusterHeap(device, descriptorBytes);
+    try {
+      this.residentClusters = new ResidentClusterHeap(device, descriptorBytes);
+    } catch (error) {
+      this.#active.release();
+      throw error;
+    }
   }
 
   static retain(device: GPUDevice, profile: GeometryProductResidencyProfilePlanV1): GeometryProductBytePool {
@@ -100,6 +105,7 @@ export class GeometryProductBytePool {
       pools.set(device, pool);
     } else if (
       pool.profile.bankBytes !== profile.bankBytes ||
+      pool.profile.residentDescriptorBytes !== profile.residentDescriptorBytes ||
       pool.profile.maxPageLeases !== profile.maxPageLeases
     ) {
       throw new Error("Geometry shared pool capacity contract cannot change while owners are alive");
@@ -224,6 +230,7 @@ export class GeometryProductBytePool {
     const allocation = this.residentClusters.allocate(page, product, lease.bankIndex, lease.byteOffset,
       !this.device.features.has("primitive-index" as GPUFeatureName));
     if (allocation) this.#clusterAllocations.set(lease, allocation);
+    else this.#lastFailure = "resident-descriptors";
     return allocation;
   }
 
@@ -438,6 +445,7 @@ export class GeometryProductBytePool {
       allocatorCpuBytes,
       bindingEpoch: this.bindingEpoch,
       lastFailure: this.#lastFailure,
+      residentClusters: this.residentClusters.evidence(),
       retirementError: this.#retirementError
     });
   }

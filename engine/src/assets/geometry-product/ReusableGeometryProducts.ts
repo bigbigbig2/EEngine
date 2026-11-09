@@ -48,8 +48,12 @@ export class ReusableGeometryProducts {
     readonly onSettled: () => Promise<void> = async () => {},
     readonly onRelease: () => void | Promise<void> = () => {},
     readonly ownsStore = true,
-    deferred = false
+    deferred = false,
+    readonly metadataCapacityBytes = 32 * 1024 ** 2
   ) {
+    if (!Number.isSafeInteger(metadataCapacityBytes) || metadataCapacityBytes < 1) {
+      throw new RangeError("Model Product metadata capacity must be a positive byte count");
+    }
     this.#settled = new Promise<void>((resolve, reject) => {
       this.#resolve = resolve;
       this.#reject = reject;
@@ -318,8 +322,11 @@ export class ReusableGeometryProducts {
           await cookedAssetPreparation().prepareGeometryDescriptor(descriptor, this.#cancel.signal);
           check(this.#cancel.signal);
           const metadataBytes = geometryAnalysisResidentBytes(descriptor);
-          if (this.#metadataBytes + metadataBytes > 32 * 1024 * 1024)
-            throw new RangeError("Model Product metadata capacity exceeded");
+          if (this.#metadataBytes + metadataBytes > this.metadataCapacityBytes) {
+            throw new RangeError(
+              `Model Product metadata capacity exceeded: ${this.#metadataBytes + metadataBytes} > ${this.metadataCapacityBytes}`
+            );
+          }
           this.#metadataBytes += metadataBytes;
           const count = descriptor.pageRecords.byteLength / 32;
           stored = {

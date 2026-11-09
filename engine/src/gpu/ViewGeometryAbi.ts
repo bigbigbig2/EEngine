@@ -4,7 +4,15 @@ export interface ViewGeometryBudget {
 export const DEFAULT_VIEW_GEOMETRY_MAX_BYTES = 128 * 1024 ** 2;
 export const DEFAULT_VIEW_GEOMETRY_OWNER_MAX_BYTES = 1024 * 1024 ** 2;
 export const VIEW_CLUSTER_REF_BYTES = 8;
-export const VIEW_GEOMETRY_CONTROL_BYTES = 64;
+// Control/queue addresses remain u32. Vertex/triangle diagnostics use carry
+// words so a conservative full-scene bound cannot reject otherwise legal work.
+export const VIEW_GEOMETRY_CONTROL_BYTES = 80;
+export const VIEW_GEOMETRY_CONTROL_HIGH_OFFSETS = Object.freeze({
+  transformedVertices: 64,
+  emittedVertices: 68,
+  emittedTriangles: 72,
+  selectedVertices: 76
+});
 // Separate bounded control working set (~14MiB), not geometry vertex scratch.
 // Larger worlds retain complete batch splitting at these portable limits.
 export const VIEW_GEOMETRY_NODE_CAPACITY = 131072;
@@ -38,7 +46,10 @@ export function viewGeometryControlSnapshot(bytes: ArrayBuffer): ViewGeometryCon
     Object.fromEntries(
       Object.entries(VIEW_GEOMETRY_CONTROL_OFFSETS).map(([name, offset]) => [
         name,
-        view.getUint32(offset, true)
+        view.getUint32(offset, true) +
+          (name in VIEW_GEOMETRY_CONTROL_HIGH_OFFSETS
+            ? view.getUint32(VIEW_GEOMETRY_CONTROL_HIGH_OFFSETS[name as keyof typeof VIEW_GEOMETRY_CONTROL_HIGH_OFFSETS], true) * 2 ** 32
+            : 0)
       ])
     )
   ) as ViewGeometryControlSnapshot;
@@ -79,6 +90,10 @@ struct ViewGeometryControl {
   current_cluster_tests: atomic<u32>,
   reject_pressure: atomic<u32>,
   selected_vertices: atomic<u32>,
+  transformed_vertices_high: atomic<u32>,
+  emitted_vertices_high: atomic<u32>,
+  emitted_triangles_high: atomic<u32>,
+  selected_vertices_high: atomic<u32>,
 }
 struct ViewClusterQueue {
   control: ViewGeometryControl,
@@ -89,6 +104,7 @@ struct ViewGeometryControlRead {
   visited_nodes: u32, selected_clusters: u32, predicted_nodes: u32, recovered_nodes: u32,
   transformed_vertices: u32, emitted_vertices: u32, emitted_triangles: u32, culled_triangles: u32,
   predicted_clusters: u32, current_cluster_tests: u32, reject_pressure: u32, selected_vertices: u32,
+  transformed_vertices_high: u32, emitted_vertices_high: u32, emitted_triangles_high: u32, selected_vertices_high: u32,
 }
 struct ViewClusterQueueRead {
   control: ViewGeometryControlRead,
@@ -123,6 +139,18 @@ fn view_geometry_key_decode(key: vec2u) -> ViewGeometryKey {
     empty);
 }
 `;
+
+/** Carry is counted by the invocation whose low-word atomic crosses 2^32.
+ * Readers consume only after the normal frame fence, never between the words. */
+export function viewGeometryWideCounterAdd(owner: string, field: string, value: string): string {
+  return /* wgsl */ `{
+    let counter_increment = ${value};
+    let counter_previous = atomicAdd(&${owner}.control.${field}, counter_increment);
+    if counter_previous > 0xffffffffu - counter_increment {
+      atomicAdd(&${owner}.control.${field}_high, 1u);
+    }
+  }`;
+}
 
 export interface ViewGeometryCapacity {
   readonly refs: number;

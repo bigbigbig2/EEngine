@@ -42,6 +42,9 @@ export interface GeometryProductResidencyProfileOptionsV1 {
   /** Explicit per-bank target for an application working set. Defaults retain
    * the profile tier; device limits and configuredCapacityBytes remain caps. */
   readonly configuredBankBytes?: number;
+  /** Independent device descriptor/topology capacity, charged to the existing
+   * metadata ledger. It does not raise page bytes, lease count or LOD error. */
+  readonly configuredResidentDescriptorBytes?: number;
   /** Initial allocation, independent of the negotiated capacity ceiling. */
   readonly initialBankBytes?: number;
   readonly maxPageLeases?: number;
@@ -58,6 +61,7 @@ export interface GeometryProductResidencyProfilePlanV1 {
   readonly initialBankBytes: number;
   readonly maxPageLeases: number;
   readonly capacityBytes: number;
+  readonly residentDescriptorBytes?: number;
   readonly negotiatedLimits: Readonly<GeometryProductResidencyLimitsV1>;
   readonly runtimeEvidence: Readonly<GeometryProductResidencyRuntimeEvidenceV1>;
   readonly fallbackFrom?: GeometryProductResidencyProfileIdV1;
@@ -104,6 +108,13 @@ export function selectGeometryProductResidencyProfileV1(
   }
   if (options.configuredBankBytes !== undefined && !Number.isFinite(options.configuredCapacityBytes)) {
     throw new RangeError("Geometry Product explicit bank target requires finite configuredCapacityBytes");
+  }
+  const descriptorBytes = options.configuredResidentDescriptorBytes;
+  if (descriptorBytes !== undefined && (
+    !Number.isSafeInteger(descriptorBytes) || descriptorBytes < 1024 ** 2 || descriptorBytes % 16 !== 0 ||
+    descriptorBytes > Math.min(normalizedLimits.maxBufferSize, normalizedLimits.maxStorageBufferBindingSize)
+  )) {
+    throw new RangeError("Resident descriptor capacity exceeds negotiated buffer limits or alignment");
   }
   if (!featureEnabled) return disabledPlan(normalizedLimits, requestedProfile, evidence, "feature-off");
   if (normalizedLimits.maxStorageBuffersPerShaderStage < 16) {
@@ -160,6 +171,7 @@ export function selectGeometryProductResidencyProfileV1(
     initialBankBytes: initialBankBytes(options.initialBankBytes, bankBytes),
     maxPageLeases: pageLeases(options.maxPageLeases),
     capacityBytes,
+    ...(descriptorBytes === undefined ? {} : { residentDescriptorBytes: descriptorBytes }),
     negotiatedLimits: normalizedLimits,
     runtimeEvidence: evidence,
     ...(profile === requested ? {} : { fallbackFrom: requested }),

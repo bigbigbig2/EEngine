@@ -127,6 +127,12 @@ test("publication groups overlapping damage, admits a heavy oldest page and expi
     }
   };
   assert.deepEqual(scheduler.selectPublicationCandidates(3, selection)[0].pageIds, [0, 2]);
+  const physicalOnly = { ...selection, maxDamageUnits: undefined, maxTriangleWork: undefined,
+    hint: () => ({ regions: [], triangleCount: 100000, damageUnits: 10000 }) };
+  assert.deepEqual(new Set(scheduler.selectPublicationCandidates(3, physicalOnly)[0].pageIds), new Set([0, 1, 2]),
+    "without a shadow consumer, instance multiplicity is not physical transfer work");
+  assert.equal(scheduler.selectPublicationCandidates(2, physicalOnly)[0].pageIds.length, 2,
+    "the physical page budget is still enforced");
   scheduler.commitPublication(9, [0, 2]);
   assert.equal(scheduler.publicationUrgent(started + 101, 100), true);
   assert.deepEqual(

@@ -39,6 +39,10 @@ export interface ReleaseRoot {
   readonly blobCount: number;
   readonly qualityEvaluated: boolean;
 }
+export interface AssetReleaseOptions {
+  /** Authenticated locator working set, independent of payload/IO credit. */
+  readonly locatorCacheBytes?: number;
+}
 
 /** CPU range/source owner, no GPU ownership. Bounded locator cache and four
  * independent in-flight metadata/blob reads. Closing cancels every waiter/IO. */
@@ -47,6 +51,10 @@ export class AssetRelease {
   readonly #pages = new Map<string, ReleaseLocatorPage>();
   readonly #pending = new Map<string, Promise<ReleaseLocatorPage>>();
   #metadataBytes = 0;
+  readonly #locatorCacheBytes: number;
+  #locatorReads = 0;
+  #locatorHits = 0;
+  #locatorEvictions = 0;
   #active = 0;
   #encodedBytes = 0;
   #peakEncodedBytes = 0;
@@ -56,13 +64,20 @@ export class AssetRelease {
   private constructor(
     readonly url: string,
     readonly root: ReleaseRoot,
-    readonly observeAccess?: AssetAccessObserver
-  ) {}
+    readonly observeAccess?: AssetAccessObserver,
+    options: AssetReleaseOptions = {}
+  ) {
+    this.#locatorCacheBytes = options.locatorCacheBytes ?? 8 * 1024 ** 2;
+    if (!Number.isSafeInteger(this.#locatorCacheBytes) || this.#locatorCacheBytes < 512 * 1024) {
+      throw new RangeError("Release locator cache must be a finite byte count of at least 512 KiB");
+    }
+  }
 
   static async open(
     url: string,
     signal?: AbortSignal,
-    observeAccess?: AssetAccessObserver
+    observeAccess?: AssetAccessObserver,
+    options?: AssetReleaseOptions
   ): Promise<AssetRelease> {
     const target = new URL(url, globalThis.location?.href).href;
     const response = await fetch(target, { signal });
@@ -94,7 +109,7 @@ export class AssetRelease {
         throw new Error("Invalid locator page extent");
       relativeUri(page.uri);
     }
-    const release = new AssetRelease(target, root, observeAccess);
+    const release = new AssetRelease(target, root, observeAccess, options);
     if (signal) {
       signal.throwIfAborted();
       signal.addEventListener("abort", () => release.close(signal.reason), { once: true });
@@ -164,10 +179,12 @@ export class AssetRelease {
             throw new Error("Release locator page hash mismatch");
           const records = new ReleaseLocatorPage(bytes, prefix);
           this.#abort.signal.throwIfAborted();
-          while (this.#pages.size && this.#metadataBytes + records.retainedBytes > 8 * 1024 ** 2) {
+          this.#locatorReads++;
+          while (this.#pages.size && this.#metadataBytes + records.retainedBytes > this.#locatorCacheBytes) {
             const key = this.#pages.keys().next().value!;
             this.#metadataBytes -= this.#pages.get(key)!.retainedBytes;
             this.#pages.delete(key);
+            this.#locatorEvictions++;
           }
           this.#metadataBytes += records.retainedBytes;
           this.#pages.set(prefix, records);
@@ -177,6 +194,7 @@ export class AssetRelease {
       }
       page = await waitFor(pending, AbortSignal.any([this.#abort.signal, ...(signal ? [signal] : [])]));
     } else {
+      this.#locatorHits++;
       this.#pages.delete(prefix);
       this.#pages.set(prefix, page);
     }
@@ -344,6 +362,10 @@ export class AssetRelease {
       reads: this.#reads,
       fetchedBytes: this.#fetchedBytes,
       locatorRetainedBytes: this.#metadataBytes,
+      locatorCacheBytes: this.#locatorCacheBytes,
+      locatorReads: this.#locatorReads,
+      locatorHits: this.#locatorHits,
+      locatorEvictions: this.#locatorEvictions,
       inFlight: this.#active,
       inFlightEncodedBytes: this.#encodedBytes,
       peakEncodedBytes: this.#peakEncodedBytes
