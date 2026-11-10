@@ -3908,7 +3908,7 @@ export class Renderer {
         : null;
       feedbackJob =
         streaming && (this.devtools.mode === "capture" || frameIndex % 30 === 0)
-          ? this.devtools.beginObservedJob("GeometryPageStreamingRuntime", "feedback-consume")
+          ? this.devtools.beginObservedJob("GeometryPageStreamingRuntime", "feedback-consume", command.diagnostics?.frame ?? null)
           : null;
       batch.commits.push((fence) => {
         state.resetPending = false;

@@ -490,15 +490,26 @@ export class GPUCommandContext {
         context.onBeforeFinish.send1Checked(context);
         context.diagnostics?.resolve(context.#encoder!);
         const started = performance.now();
-        buffers.push(context.#encoder!.finish());
+        const finishScope = context.diagnostics?.beginCpu(16);
+        try {
+          buffers.push(context.#encoder!.finish());
+        } finally {
+          if (finishScope) context.diagnostics!.endCpu(finishScope);
+        }
         context.#finishCpuMs = performance.now() - started;
       }
       const submittedAt = performance.now();
-      const issued = submitGpuCommands(
-        this.#graphics.device!,
-        this.#label || "unlabeled-command-context",
-        buffers
-      );
+      const submitScope = this.diagnostics?.beginCpu(17);
+      let issued;
+      try {
+        issued = submitGpuCommands(
+          this.#graphics.device!,
+          this.#label || "unlabeled-command-context",
+          buffers
+        );
+      } finally {
+        if (submitScope) this.diagnostics!.endCpu(submitScope);
+      }
       // Mark every owner before requesting the fence: failure after submit can
       // never turn a member of this batch into an abortable transaction.
       for (const context of contexts) {

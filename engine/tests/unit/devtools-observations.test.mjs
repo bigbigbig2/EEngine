@@ -161,6 +161,33 @@ test("Capture pins auxiliary records, exposes drops, waits for admitted jobs and
   runtime.dispose();
 });
 
+test("Capture starts with fresh auxiliary capacity after a full Live observation tail", () => {
+  const { runtime, observations } = fixture();
+  runtime.setMode("live");
+  for (let i = 0; i < 4; i++) {
+    const job = runtime.beginObservedJob("feedback", "consume");
+    runtime.endObservedJob(job, "succeeded");
+  }
+  for (let i = 0; i < 10; i++) observations.facts("VT", i, facts, i);
+  assert.equal(runtime.observationRecords().length, 3);
+  // Live's existing one-row reclaimer also runs when inserting observations.
+  assert.equal(runtime.jobRecords().length, 3);
+  capture(runtime);
+  assert.deepEqual(runtime.observationRecords().map(row => row.sourceRevision), [9]);
+  assert.equal(runtime.jobRecords().length, 0);
+  observations.facts("VT", 10, facts, 10);
+  observations.facts("VT", 11, facts, 11);
+  for (let i = 0; i < 4; i++) {
+    const job = runtime.beginObservedJob("feedback", "consume");
+    assert.ok(job);
+    runtime.endObservedJob(job, "succeeded");
+  }
+  runtime.stopCapture();
+  assert.equal(runtime.captureDocument().capture.auxiliaryDroppedRecords, 0);
+  runtime.releaseCapture();
+  runtime.dispose();
+});
+
 test("job failure, timeout, device loss and late callbacks cannot revive terminal or old epoch records", () => {
   const { runtime, advance } = fixture();
   runtime.setMode("live");

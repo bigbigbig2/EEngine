@@ -764,7 +764,9 @@ async function start(): Promise<void> {
     },
     devtoolsBudget:
       query.get("devtools") === "1" || query.get("performanceCapture") === "1"
-        ? DEMO_CAPTURE_BUDGET
+        ? query.get("performanceCapture") === "1"
+          ? { ...DEMO_CAPTURE_BUDGET, liveFrames: 32, captureFrames: 128, spansPerFrame: 512, metricsPerFrame: 512, maxJobs: 256, maxObservations: 512 }
+          : DEMO_CAPTURE_BUDGET
         : undefined,
     diagnosticExperiment:
       query.get("devtools") === "1" || query.get("performanceCapture") === "1"

@@ -1,6 +1,9 @@
 import type { ScopeDescriptor } from "./MetricCatalog.js";
 /** Static source call-site identities; labels and runtime strings never classify work. */
 export const NATIVE_SCOPE_CATALOG: readonly ScopeDescriptor[] = [
+  { id: 16, owner: "Command", name: "Encoder finish (CPU synchronous)", domain: "cpu", role: "production" },
+  { id: 17, owner: "Command", name: "Queue submit call (CPU synchronous)", domain: "cpu", role: "production" },
+  { id: 296, owner: "SurfaceAudit", name: "Surface tile census", domain: "gpu", role: "instrumentation" },
   {
     id: 1,
     owner: "Command",

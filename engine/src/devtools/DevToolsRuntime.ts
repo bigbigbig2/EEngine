@@ -797,6 +797,37 @@ export class DevToolsRuntime {
     }
   }
 
+  /** Cold capture boundary: retain referenced rows and the latest owner facts,
+   * rather than pinning a full Live tail before any capture work is recorded. */
+  private prepareCaptureAuxiliary(): void {
+    const references = this.store?.directoryReferences();
+    const observationKey = (value: CapturedObservation): string =>
+      JSON.stringify([value.kind, value.provenance?.owner ?? null]);
+    const latest = new Map<string, number>();
+    for (const [id, value] of this.observations) latest.set(observationKey(value), id);
+    for (const [id, value] of this.observations) {
+      if (!references?.observations.has(id) && latest.get(observationKey(value)) !== id) {
+        this.observations.delete(id);
+      }
+    }
+    // Remove successful leaves first. Failures, cancellations, active jobs and
+    // their parent chains remain evidence for lifecycle and device-loss review.
+    let removed: boolean;
+    do {
+      removed = false;
+      for (const [id, job] of this.jobs) {
+        if (
+          !references?.jobs.has(id) &&
+          job.state === "succeeded" &&
+          ![...this.jobs.values()].some((child) => child.parentJobId === id)
+        ) {
+          this.jobs.delete(id);
+          removed = true;
+        }
+      }
+    } while (removed);
+  }
+
   allocateJobId(): number {
     this.assertAlive();
     return (this.jobSequence = incrementSerial(this.jobSequence));
@@ -877,6 +908,7 @@ export class DevToolsRuntime {
     ) {
       throw new RangeError("Capture limits exceed prepared capacity");
     }
+    this.prepareCaptureAuxiliary();
     const capture = new CaptureSession(incrementSerial(this.captureId), options, this.now());
     this.checkCaptureByteReservation(capture);
     this.prepareInstrumentation?.(profile.descriptor);
