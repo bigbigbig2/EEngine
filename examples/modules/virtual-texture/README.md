@@ -1,6 +1,6 @@
 # Virtual Texture · Island Tree
 
-复制自 `sky-atmosphere`。保留地面、Physical Sky、太阳/VSM、FSR3 和原控制面板，场景几何替换为一棵 Island Tree。树使用已验证的官方连续 alpha、BLEND 和九张 8K VT；地面沿用原示例的网格与材质设置。
+保留 `sky-atmosphere` 的地面、Physical Sky、太阳/VSM、FSR3 和控制面板。Island Tree 使用显式双面 MASK 分类下的 Hashed Alpha Testing（默认 hashScale=0.3，alpha最大LOD=6），RGB/normal/ORM 使用九张 8K VT；独立 resident R8 保存官方连续 alpha 的未缩放平均 mip。叶片颜色在线性空间预乘后过滤，运行时用同一次 VT RGBA 样本的 alpha 还原 RGB。普通 MASK 材质继续固定阈值语义。薄叶透光使用既有材质着色项（weight=0.35），不通过 BLEND 模拟叶肉透光。
 
 在仓库根目录运行：
 
@@ -11,6 +11,26 @@ npm run dev --prefix examples
 
 打开 `http://localhost:5173/modules/virtual-texture/index.html`。独立启动使用 `npm run demo:vt --prefix examples`，端口 5189。
 
-`cook:vt` 从 `sky-atmosphere/assets/cooked/` 提取现有地面的几何、网格纹理与实例块，再通过生产离线 composer 合并已完成的树 release。所有几何和图片都按原哈希复用，不调用 Native cooker 或纹理编码器。默认读取 `.local/island-tree/release/`，也可用 `--tree-release <directory>` 指定树资产包。合并产物存放于 `.local/assets/virtual-texture/`，开发服务器仅挂载该目录，构建时只导出认证的 release 闭包。
+`cook:vt` 默认从当前 `.local/assets/virtual-texture/` 发布包定向更新叶片图像；复用原树其余 8 张图、地面图及全部 G5/Query 几何。候选产物在 `.local/island-tree/hashed-composed/`；完整核验并复制不可变对象后，最后原子切换 `release.json`。认证源和 recipe 未变时直接复用，不重新编码。
 
-树模型来自 Poly Haven 的 `island_tree_01`（CC0）；官方 alpha 来源与转换记录见 `.local/island-tree/official-source/source-report.json`。该固定 High 资产没有完成候选质量搜索，不代表正式画质或 FPS 资格。
+底层入口也可直接运行：
+
+```powershell
+node engine/tools/replace-foliage-image.mjs .local/assets/virtual-texture .local/island-tree/foliage-source/island-tree-mask.glb .local/island-tree/hashed-composed 0.3 6
+```
+
+`--tree-release <directory>` 会与既有天空地面重新合成再更新叶片 profile。首次 `--source` 会先制作完整基线树，再定向更新叶片；它有完整 CPU cook 成本，不等同于日常单图增量更新。开发服务器挂载本地发布目录；构建只导出认证 release 闭包。
+
+首次从源制作（CPU 8K 编码可能耗时较长）：
+
+```powershell
+npm run cook:vt --prefix examples -- --source "D:\data\opensourceModel\island_tree_01_8k.gltf"
+```
+
+`--source` 接受 glTF 文件或其目录。准备脚本保留原文件与几何字节，核验 Poly Haven 官方 alpha 后合成无损 PNG，并写出显式 MASK GLB，再调用生产 cooker。树模型及 alpha 来自 Poly Haven 的 `island_tree_01`（CC0）；来源/hash 记录见 `.local/island-tree/foliage-source/source-report.json`。
+
+Hash 内核移植固定 Godot 两尺度/CDF 算法；面板可比较 0.05/0.3/0.5，参数改变不重 cook。主可见性、VSM 和点射线使用同一平均 alpha 与对象域；FSR3 保留现有 motion/depth/identity 与边界 reactive。固定阈值资产的 NVTT 拟合工具仍可独立使用，当前树不对平均 alpha 再做 cutoff 放大。
+
+此树显式设置`StandardMaterial.alpha_hash_max_lod=6`，限制alpha最粗采到128×128，避免全atlas透明区过度稀释已经由几何裁剪的叶片。颜色仍正常选mip；主可见性、VSM和GI使用同一alpha约束。其它材质默认32/全链。这是资产参数，可通过普通材质publication修改，无需重新编码纹理。
+
+8K R8 完整链逻辑约 85.3 MiB，现有 bank 两层约 170.7 MiB；此方案不声称省显存或净提速，也不保证任意距离树冠不变薄。设计与实际证据见[专项方案 §10/§11](../../../docs/design/eengine-foliage-coverage-2026-11.md#foliage-hash-design)和[执行记录](../../../docs/implementation/transparency-environment-execution-plan.md#foliage-hash-20261111)。固定 High/speed4 cook 未执行候选质量搜索；短时 GPU 采样不代表正式画质或 FPS 资格。

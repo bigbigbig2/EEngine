@@ -1,3 +1,4 @@
+import { sameAlphaHash } from "../material/AlphaHash.js";
 import { nativeTransparencyDescriptor } from "../shaders/native_transparency.js";
 import type { AmbientOcclusionConsumer } from "../render/ao/AmbientOcclusionSettings.js";
 import type { VsmFilterMode } from "./GpuVsmFilterAbi.js";
@@ -95,6 +96,7 @@ export interface NativeSceneGiMaterial {
   readonly unlit: boolean;
   readonly viewDependent: boolean;
   readonly alphaCutoff?: number;
+  readonly alphaHash?: import("../material/AlphaHash.js").AlphaHashProfile;
 }
 
 interface MaterialBindingSnapshot {
@@ -705,6 +707,10 @@ export class GpuNativeMaterialScene {
         }
         return nativeMaterialDynamicInputs(target, dynamic);
       };
+      const alphaHash = source.material.alpha_method === "hashed"
+        ? { scale: source.material.alpha_hash_scale, domain: [...source.material.alpha_hash_domain] as [number, number, number, number],
+            maxLod: source.material.alpha_hash_max_lod }
+        : undefined;
       const parameters = parametersFor(program);
       const inputs = inputsFor(program);
       const constants = nativeMaterialParameters(program, parameters);
@@ -718,6 +724,7 @@ export class GpuNativeMaterialScene {
             textureRoutingRefs: source.textureRefs,
             textureMipRanges: this.mipRanges,
             texturePublications: this.texturePublications,
+            alphaMaxLod: alphaHash?.maxLod,
             ...(this.products ? { packedProducts: this.products } : {}),
             obtainSampler: (descriptor) => this.graphics.samplers.obtain(descriptor),
           },
@@ -736,6 +743,7 @@ export class GpuNativeMaterialScene {
             unlit: this.materialProfiles[sourceIndex]!.unlit,
             viewDependent: binding.program.inputs.some((input) => input.domain === "view"),
             ...(masked ? { alphaCutoff: source.material.alpha_cutoff } : {}),
+            ...(alphaHash ? { alphaHash } : {}),
           }),
         );
       }
@@ -745,7 +753,7 @@ export class GpuNativeMaterialScene {
         ? nativeMaterialParameters(bound.coverage.program, coverageParameters)
         : new Float32Array(0);
       const mainLength = constants.length + 2 + inputs.length;
-      const dataLength = mainLength + coverageConstants.length + (coverageInputs?.length ?? 0);
+      const dataLength = mainLength + coverageConstants.length + (coverageInputs?.length ?? 0) + (alphaHash ? 5 : 0);
       const data = new Float32Array(dataLength);
       data.set(constants);
       data[constants.length] = Math.max(0, Math.min(1, source.material.alpha_cutoff));
@@ -755,6 +763,7 @@ export class GpuNativeMaterialScene {
       data.set(inputs, constants.length + 2);
       data.set(coverageConstants, mainLength);
       if (coverageInputs) data.set(coverageInputs, mainLength + coverageConstants.length);
+      if (alphaHash) data.set([alphaHash.scale, ...alphaHash.domain], dataLength - 5);
       if (!data.every(Number.isFinite)) {
         throw new RangeError("Native instance publication requires finite material data");
       }
@@ -774,6 +783,7 @@ export class GpuNativeMaterialScene {
           : previousGi !== undefined &&
             gi.binding.program.key === previousGi.binding.program.key &&
             gi.alphaCutoff === previousGi.alphaCutoff &&
+            sameAlphaHash(gi.alphaHash, previousGi.alphaHash) &&
             gi.constants.length === previousGi.constants.length &&
             gi.constants.every((value, i) => Object.is(value, previousGi.constants[i])) &&
             gi.binding.entries.length === previousGi.binding.entries.length &&
@@ -809,6 +819,7 @@ export class GpuNativeMaterialScene {
           : {}),
         raster: {
           alphaCutoff: data[constants.length]!,
+          ...(alphaHash ? { alphaHash } : {}),
           alphaMask: this.materialProfiles[sourceIndex]!.masked,
           hasEmissiveTexture: this.materialProfiles[sourceIndex]!.emissive,
         },
@@ -839,6 +850,7 @@ export class GpuNativeMaterialScene {
           old !== undefined &&
           old.binding.program.key === material.binding.program.key &&
           old.alphaCutoff === material.alphaCutoff &&
+          sameAlphaHash(old.alphaHash, material.alphaHash) &&
           old.constants.length === material.constants.length &&
           old.constants.every((value, word) => Object.is(value, material.constants[word])) &&
           old.binding.entries.length === material.binding.entries.length &&
@@ -1026,6 +1038,7 @@ export class GpuNativeMaterialScene {
     const identity: unknown[] = [
       source.graph,
       mask,
+      source.material.alpha_method === "hashed" ? source.material.alpha_hash_max_lod : undefined,
       this.materialProfiles[index]!.transparent,
       this.materialProfiles[index]!.unlit,
       ...(source.graph.samples.length || this.products ? [set.id, set.generation] : []),
@@ -1070,6 +1083,7 @@ export class GpuNativeMaterialScene {
       textureRoutingRefs: source.textureRefs,
       textureMipRanges: this.mipRanges,
       texturePublications: this.texturePublications,
+      alphaMaxLod: source.material.alpha_method === "hashed" ? source.material.alpha_hash_max_lod : undefined,
       ...(this.products ? { packedProducts: this.products } : {}),
       obtainSampler: (descriptor: GPUSamplerDescriptor) => this.graphics.samplers.obtain(descriptor),
     };
@@ -1235,6 +1249,7 @@ export function nativeCoverageChanged(
     !a ||
     !b ||
     previous?.raster?.alphaCutoff !== next.raster.alphaCutoff ||
+    !sameAlphaHash(previous?.raster?.alphaHash, next.raster.alphaHash) ||
     a.program.key !== b.program.key ||
     a.program.resourceRevision !== b.program.resourceRevision ||
     a.materialEntries.length !== b.materialEntries.length ||

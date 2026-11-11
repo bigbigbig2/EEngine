@@ -37,7 +37,9 @@ export async function prepareNativePacketPipelines(
       route.program,
       route.layoutEntries,
       4,
-      !graphics.device.features.has("primitive-index" as GPUFeatureName)
+      !graphics.device.features.has("primitive-index" as GPUFeatureName),
+      undefined,
+      route.hashed
     );
     for (const cull of ["back", "none"] as const) {
       jobs.push(graphics.render_pipelines.prepare(nativePacketPipelineDescriptor(shader, cull)));

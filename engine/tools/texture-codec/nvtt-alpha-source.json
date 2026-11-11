@@ -1,0 +1,12 @@
+{
+  "repository": "https://github.com/castano/nvidia-texture-tools",
+  "revision": "aeddd65f81d36d8cb7b169b469ef25156666077e",
+  "license": "MIT",
+  "upstream": "src/nvimage/FloatImage.cpp",
+  "functions": ["FloatImage::alphaTestCoverage", "FloatImage::scaleAlphaToCoverage"],
+  "local": "engine/tools/texture-codec/AlphaCoverage.cpp",
+  "profile": "nvtt-bilinear-coverage-v1",
+  "preserved": ["bilinear corner clamp", "4x4 quadrature", "10-step bounded scale search", "best-error scale", "final scale and clamp"],
+  "adapted": ["full addressed texel boundary domain", "degenerate dimensions", "u64 weighted accumulation", "greater-or-equal local cutoff", "R8 rounding", "additional 16x16 quantized refinement"],
+  "reference": "engine/tests/oracle/reference/foliage/nvtt/FloatImage.cpp"
+}

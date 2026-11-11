@@ -33,7 +33,7 @@ export function vsmGeometryProfile(
   clipDistances: boolean,
   pageWords: number
 ) {
-  const flags = publication.rasterClasses.map((route) => vsmCoverageAttributes(route.program));
+  const flags = publication.rasterClasses.map((route) => vsmCoverageAttributes(route.program, route.hashed));
   const attributes = vsmAttributeLayout(flags.reduce((all, mask) => all | mask, 0));
   const sourceLayouts = [
     {
@@ -90,7 +90,8 @@ export function vsmGeometryProfile(
       route.layoutEntries,
       attributes,
       pageWords,
-      clipDistances
+      clipDistances,
+      route.hashed
     );
     return (["back", "none"] as const).map(
       (cullMode): CachedRenderPipelineDescriptor => ({

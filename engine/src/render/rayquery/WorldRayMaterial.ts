@@ -1,3 +1,5 @@
+import { ALPHA_HASH_WGSL } from "../../shaders/alpha_hash.js";
+import { validateAlphaHash, type AlphaHashProfile } from "../../material/AlphaHash.js";
 import type { NativeMaterialBindings } from "../../gpu/NativeMaterialBindings.js";
 import { nativeGiMaterialEvaluationWgsl } from "../../gpu/NativeGiMaterial.js";
 
@@ -6,6 +8,7 @@ export interface WorldRayMaterialSource {
   readonly binding: NativeMaterialBindings;
   readonly constants: Float32Array<ArrayBuffer>;
   readonly alphaCutoff?: number;
+  readonly alphaHash?: AlphaHashProfile;
 }
 
 export interface WorldRayMaterialPlan {
@@ -43,10 +46,11 @@ export function planWorldRayMaterials(
   const layoutEntries: GPUBindGroupLayoutEntry[] = [];
   const definitions: string[] = [];
   const functions: string[] = [];
-  const programs: { key: string; signature: string; index: number }[] = [];
+  const programs: { key: string; signature: string; index: number; hashed: boolean }[] = [];
   const constants: number[] = [];
   const slots = new Set<number>();
-  const directoryRows: { slot: number; program: number; base: number; cutoff?: number }[] = [];
+  const directoryRows: { slot: number; program: number; base: number; cutoff?: number; hashed: boolean }[] =
+    [];
   let virtualTextures = false;
 
   for (const material of materials) {
@@ -80,13 +84,14 @@ export function planWorldRayMaterials(
       mapped.push(index);
       resourceNames.set(`native_material_resource_${layout.binding}`, `world_ray_material_resource_${index}`);
     }
-    const signature = mapped.join(",");
+    const signature =
+      mapped.join(",") + (material.alphaHash ? `/hashed/${material.constants.length}` : "/threshold");
     let program = programs.find(
       (value) => value.key === binding.program.key && value.signature === signature
     );
     if (program === undefined) {
       const index = programs.length;
-      program = { key: binding.program.key, signature, index };
+      program = { key: binding.program.key, signature, index, hashed: !!material.alphaHash };
       programs.push(program);
       let code = binding.program.source + nativeGiMaterialEvaluationWgsl(binding.program);
       const declarations =
@@ -131,6 +136,7 @@ export function planWorldRayMaterials(
         }
         return `inputs.center[${slot}u] = ${value}; inputs.x[${slot}u] = ${value}; inputs.y[${slot}u] = ${value};`;
       });
+      const hashOffset = material.constants.length;
       functions.push(/* wgsl */ `
 fn world_ray_gi_${index}(base: u32, hit: WorldRayMaterialInputs) -> vec3f {
   var inputs: world_ray_gi_${index}_NativeMaterialInputs;
@@ -141,6 +147,14 @@ fn world_ray_alpha_${index}(base: u32, hit: WorldRayMaterialInputs) -> f32 {
   var inputs: world_ray_gi_${index}_NativeMaterialInputs;
   ${inputs.join("\n  ")}
   return world_ray_gi_${index}_native_gi_alpha(base, inputs);
+}
+${
+  material.alphaHash
+    ? `fn world_ray_hash_${index}(base: u32, hit: WorldRayMaterialInputs) -> f32 {
+  let domain = vec4f(${[0, 1, 2, 3].map((lane) => `native_material_constant(base, ${hashOffset + lane}u)`).join(", ")});
+  return alpha_hash_point_threshold(hit.object_position, domain, hit.hash_seed);
+}`
+    : ""
 }`);
     }
     if (
@@ -157,26 +171,40 @@ fn world_ray_alpha_${index}(base: u32, hit: WorldRayMaterialInputs) -> f32 {
       slot: material.materialSlot,
       program: program.index,
       base: constants.length,
-      cutoff: material.alphaCutoff
+      cutoff: material.alphaCutoff,
+      hashed: !!material.alphaHash
     });
     for (const value of material.constants) {
       constants.push(value);
+    }
+    if (material.alphaHash) {
+      validateAlphaHash(material.alphaHash);
+      if (material.alphaCutoff === undefined) {
+        throw new Error("WorldRay hashed material requires MASK routing");
+      }
+      constants.push(...material.alphaHash.domain);
     }
     virtualTextures ||= binding.program.virtualTextures === true;
   }
   const directory = new Uint32Array(Math.max(1, ...directoryRows.map((row) => row.slot + 1)) * 4);
   for (const row of directoryRows) {
     const cutoff = new Uint32Array(new Float32Array([row.cutoff ?? 0]).buffer)[0]!;
-    directory.set([row.program, row.base, cutoff, row.cutoff === undefined ? 1 : 3], row.slot * 4);
+    directory.set(
+      [row.program, row.base, cutoff, row.hashed ? 7 : row.cutoff === undefined ? 1 : 3],
+      row.slot * 4
+    );
   }
   const cases = programs.map(
     (program) => `case ${program.index}u: { return world_ray_gi_${program.index}(route.y, hit); }`
   );
   const coverageCases = programs.map(
     (program) =>
-      `case ${program.index}u: { return world_ray_alpha_${program.index}(route.y, hit) >= bitcast<f32>(route.z); }`
+      `case ${program.index}u: { return world_ray_alpha_${program.index}(route.y, hit) >= ${
+        program.hashed ? `world_ray_hash_${program.index}(route.y, hit)` : "bitcast<f32>(route.z)"
+      }; }`
   );
   const source = /* wgsl */ `
+${ALPHA_HASH_WGSL}
 struct WorldRayMaterialInputs {
   position: vec3f,
   normal: vec3f,
@@ -185,6 +213,7 @@ struct WorldRayMaterialInputs {
   color: vec4f,
   object_position: vec3f,
   object_normal: vec3f,
+  hash_seed: u32,
 }
 ${definitions.join("\n")}
 ${functions.join("\n")}

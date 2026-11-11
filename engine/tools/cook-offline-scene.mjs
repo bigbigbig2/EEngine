@@ -1,5 +1,6 @@
 import { NATIVE_COOKER_PATH } from "./native-compiler.mjs";
 import { OfflineTextureWorker } from "./offline-texture-worker.mjs";
+import { fitAlphaCoverage } from "./offline-alpha-coverage.mjs";
 import { writeAssetSizeReport } from "./asset-size-accounting.mjs";
 import { readOfflineCatalog } from "./offline-asset-catalog.mjs";
 import { OfflineReleaseVerificationSession } from "./offline-release-verifier.mjs";
@@ -73,6 +74,7 @@ async function textureTask(taskPath) {
   const sourceReadMs = performance.now() - started;
   const canonicalStarted = performance.now();
   const { inputs, semantic, provided, canonicalToolHash } = await prepareOfflineImage(task, encoded);
+  const fitted = task.options.coverageProfile?.method === "nvtt-bilinear-coverage-v1" ? await fitAlphaCoverage(inputs, task.options.coverageProfile) : null;
   const canonicalMs = performance.now() - canonicalStarted;
   const request = {
     semantic,
@@ -80,10 +82,12 @@ async function textureTask(taskPath) {
     mode: task.virtual ? "virtual" : "resident",
     mips: provided ? "provided" : "runtime",
     inputs,
-    addressU: "clamp-to-edge",
-    addressV: "clamp-to-edge",
+    addressU: task.options.coverageProfile?.addressU ?? "clamp-to-edge",
+    addressV: task.options.coverageProfile?.addressV ?? "clamp-to-edge",
     canonicalToolHash,
-    ...(task.options.exactAlpha ? { exactCoverage: inputs } : {}),
+    ...(task.options.exactAlpha ? { exactCoverage: fitted?.coverage ?? inputs } : {}),
+    ...(task.options.coverageProfile ? { coverageProfile: task.options.coverageProfile } : {}),
+    ...(task.options.colorEncoding ? { colorEncoding: task.options.colorEncoding } : {}),
     channelMask: task.options.channelMask,
     cellSize: 512
   };
@@ -119,6 +123,7 @@ async function textureTask(taskPath) {
     canonicalMs,
     encodeMs: performance.now() - encodeStarted,
     wallMs: performance.now() - started,
+    ...(fitted ? { coverage: { action: fitted.action, profile: task.options.coverageProfile, mips: fitted.reports } } : {}),
     ...(fixed
       ? {
           cookMode: "fixed",
@@ -223,10 +228,17 @@ async function cookScene(
         addressU: ["clamp-to-edge", "repeat", "mirror-repeat"][texture.wrapS],
         addressV: ["clamp-to-edge", "repeat", "mirror-repeat"][texture.wrapT]
       };
+      if (exact.has(texture) && property === "texture_albedo" &&
+          sourceMaterials[index].extras?.eengineFoliage?.preserveCoverage === true) {
+        if (material.diffuse_color.a !== 1) throw new Error("Foliage coverage requires alpha factor one");
+        options.coverageProfile = { method: "nvtt-bilinear-coverage-v1", cutoff: material.alpha_cutoff,
+          alphaFactor: 1, addressU: options.addressU, addressV: options.addressV };
+      }
       const key = hash(
         JSON.stringify([
           imageIndex,
-          { semantic: options.semantic, exactAlpha: options.exactAlpha, channelMask: options.channelMask }
+          { semantic: options.semantic, exactAlpha: options.exactAlpha, channelMask: options.channelMask,
+            ...(options.coverageProfile ? { coverageProfile: options.coverageProfile } : {}) }
         ])
       );
       const uri = `textures/${key}/directory.json`;

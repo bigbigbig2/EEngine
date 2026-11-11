@@ -1,0 +1,12 @@
+{
+  "repository": "https://github.com/godotengine/godot",
+  "revision": "876b290332ec6f2e6d173d08162a02aa7e6ca46d",
+  "license": "MIT",
+  "file": "servers/rendering/renderer_rd/shaders/scene_forward_aa_inc.glsl",
+  "functions": ["hash_2d", "hash_3d", "compute_alpha_hash_threshold"],
+  "local": "engine/src/shaders/alpha_hash.ts",
+  "preserved": ["two nested-sine 3D hashes", "adjacent power-of-two grids", "scale interpolation", "complete three-branch CDF", "1e-5 threshold clamp"],
+  "adapted": ["FP32 threshold instead of half return", "explicit integer-scale endpoint", "finite grid exponent [-20,20]", "fixed normalized rest domain", "stable scene slot/lifetime phase", "finest finite single-scale point-query profile"],
+  "consumers": ["native_packet_visibility", "vsm_prepared_raster", "WorldRayMaterial"],
+  "excluded": ["ALPHA_ANTIALIASING_EDGE_USED", "optional paper near-distance fade", "ray cone/differential", "deformation/rest-pose animation"]
+}

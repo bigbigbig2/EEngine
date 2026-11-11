@@ -53,6 +53,15 @@ export interface ImageTextureDirectory {
   readonly height: number;
   readonly mipCount: number;
   readonly quality: "high" | "extreme";
+  /** Cutoff-specific derived alpha, preserved losslessly in the exact R8 plane. */
+  readonly coverageProfile?: {
+    readonly method: "nvtt-bilinear-coverage-v1" | "mean-alpha-v1";
+    readonly cutoff?: number;
+    readonly alphaFactor: 1;
+    readonly addressU: ImageTexturePlane["addressU"];
+    readonly addressV: ImageTexturePlane["addressV"];
+  };
+  readonly colorEncoding?: "premultiplied-linear-v1";
   /** Logical source channels retained by this product; physical remapping is cold compiler work. */
   readonly channelMask?: number;
   readonly channelMap?: readonly number[];
@@ -137,6 +146,25 @@ export function validateImageTextureDirectory(directory: ImageTextureDirectory):
   }
   checkedImageInteger(directory.planes.length, 1, 16);
   checkedImageInteger(directory.items.length, 0, IMAGE_TEXTURE_LIMITS.items);
+  const coverage = directory.coverageProfile;
+  if (coverage && (
+    !["nvtt-bilinear-coverage-v1", "mean-alpha-v1"].includes(coverage.method) ||
+    (coverage.method === "nvtt-bilinear-coverage-v1" &&
+      (coverage.cutoff === undefined || !Number.isFinite(coverage.cutoff) || coverage.cutoff <= 0 || coverage.cutoff > 1)) ||
+    (coverage.method === "mean-alpha-v1" && (coverage.cutoff !== undefined || directory.colorEncoding !== "premultiplied-linear-v1")) ||
+    coverage.alphaFactor !== 1 ||
+    !directory.planes.some(plane => plane.semantic === "exact-r" && plane.mode === "resident" &&
+      plane.mips === "provided" && plane.alphaScales.length === 0 &&
+      plane.addressU === coverage.addressU && plane.addressV === coverage.addressV)
+  )) {
+    throw new Error("Derived coverage profile requires its complete resident exact alpha product");
+  }
+  if (directory.colorEncoding !== undefined && (directory.colorEncoding !== "premultiplied-linear-v1" ||
+      directory.logicalSemantic !== "color-rgba" || coverage?.method !== "mean-alpha-v1" ||
+      directory.planes[0]?.semantic !== "color-rgba" || directory.planes[0]?.target !== "bc7-rgba" ||
+      (directory.channelMask !== undefined && directory.channelMask !== 15))) {
+    throw new Error("Premultiplied color requires the mean-alpha RGBA product profile");
+  }
   let metadataUpperBound = 512 + directory.planes.length * 512;
   const domains = new Map<string, ImageTextureItem[]>();
 

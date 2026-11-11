@@ -68,6 +68,9 @@ export class ImageTexturePages {
   ) {
     validateImageTextureDirectory(directory);
     this.directory = structuredClone(directory);
+    if (this.directory.coverageProfile) {
+      Object.freeze(this.directory.coverageProfile);
+    }
     copyImagePayloadBinding(directory, this.directory);
     for (const plane of this.directory.planes) {
       Object.freeze(plane.constants);

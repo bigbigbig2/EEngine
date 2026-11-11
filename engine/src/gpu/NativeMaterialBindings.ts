@@ -6,7 +6,7 @@ import type { AppearanceStaticLease } from "./AppearanceStaticResidency.js";
 import type { NativeMaterialProducts } from "./NativeMaterialProducts.js";
 import { NATIVE_PACKED_PRODUCT_WGSL } from "../shaders/native_material_products.js";
 import { VIRTUAL_TEXTURE_SAMPLE_WGSL } from "../shaders/virtual_texture.js";
-import { IMAGE_TEXTURE_SAMPLE_WGSL } from "../shaders/image_texture_sampling.js";
+import { IMAGE_TEXTURE_SAMPLE_WGSL, IMAGE_TEXTURE_CAPPED_SAMPLE_WGSL } from "../shaders/image_texture_sampling.js";
 import { VT_MAX_MIP_LEVELS } from "./VirtualTextureAbi.js";
 import type { TextureBindingSet } from "./TextureResidency.js";
 import type { TextureSurfacePublication } from "./TextureSurfacePublication.js";
@@ -42,6 +42,8 @@ export interface NativeMaterialBindingSource {
   readonly group?: number;
   readonly visibility?: GPUShaderStageFlags;
   readonly sharedTextureAbi?: boolean;
+  /** Authored hashed foliage alpha ceiling. No effect on RGB or normal maps. */
+  readonly alphaMaxLod?: number;
 }
 
 export interface NativeMaterialBindings {
@@ -99,6 +101,12 @@ export function createNativeMaterialBindings(source: NativeMaterialBindingSource
   let productTextureCount = 0;
   let packedProductHelpers = "";
   let virtualTextures = false;
+  const alphaMaxLod = source.alphaMaxLod;
+  if (alphaMaxLod !== undefined && (!Number.isFinite(alphaMaxLod) || alphaMaxLod < 0 || alphaMaxLod > 32)) {
+    throw new RangeError("Native alpha maximum LOD must be finite and in [0, 32]");
+  }
+  let cappedSampling = false;
+  revisions.push(alphaMaxLod ?? 32);
   const constant = (value: number): string => {
     if (!Number.isFinite(Math.fround(value))) {
       throw new RangeError("Native material route constants must be finite f32");
@@ -160,15 +168,19 @@ export function createNativeMaterialBindings(source: NativeMaterialBindingSource
     bankMask |= 1 << slot;
     return slot;
   };
-  const bankSample = (sampler: string): string => {
-    let name = bankSelectors.get(sampler);
+  const bankSample = (sampler: string, maximumLod?: number): string => {
+    const key = `${sampler}/${maximumLod ?? "full"}`;
+    let name = bankSelectors.get(key);
     if (name !== undefined) return name;
     name = `native_material_bank_sample_${bankSelectors.size}`;
-    bankSelectors.set(sampler, name);
+    bankSelectors.set(key, name);
+    const limited = maximumLod !== undefined && maximumLod < 32;
+    cappedSampling ||= limited;
+    const ceiling = limited ? ", maximum_lod" : "";
     callbacks.push(`
-fn ${name}(reference: u32, sampler_class: u32, uv: vec2f, layer: i32, dx: vec2f, dy: vec2f, logical: vec2f, anisotropy: f32) -> vec4f {
+fn ${name}(reference: u32, sampler_class: u32, uv: vec2f, layer: i32, dx: vec2f, dy: vec2f, logical: vec2f, anisotropy: f32${limited ? ", maximum_lod: f32" : ""}) -> vec4f {
   switch eengine_texture_ref_bank(reference) {
-${bankTextures.map((texture, slot) => `    case ${slot}u: { return image_texture_sample(${texture}, ${sampler}, reference, sampler_class, uv, layer, dx, dy, logical, anisotropy); }`).join("\n")}
+${bankTextures.map((texture, slot) => `    case ${slot}u: { return image_texture_sample${limited ? "_capped" : ""}(${texture}, ${sampler}, reference, sampler_class, uv, layer, dx, dy, logical, anisotropy${ceiling}); }`).join("\n")}
     default: { return vec4f(0.0); }
   }
 }`);
@@ -231,9 +243,9 @@ ${bankTextures.map((texture, slot) => `    case ${slot}u: { return image_texture
     const wrapU = wrap(samplerClass.value & S.AddressMask);
     const wrapV = wrap((samplerClass.value >> S.AddressVBits) & S.AddressMask);
     const filter = (samplerClass.value & S.LinearBit) !== 0 ? "linear" : "nearest";
-    const obtainMaterialSampler = (anisotropy: number): string =>
+    const obtainMaterialSampler = (anisotropy: number, maximumLod?: number): string =>
       resource(
-        `sampler/${wrapU}/${wrapV}/${filter}/${anisotropy}`,
+        `sampler/${wrapU}/${wrapV}/${filter}/${anisotropy}/${maximumLod ?? 32}`,
         `${wrapU}/${wrapV} ${filter} anisotropy ${anisotropy}`,
         { sampler: { type: "filtering" } },
         () =>
@@ -243,16 +255,17 @@ ${bankTextures.map((texture, slot) => `    case ${slot}u: { return image_texture
             minFilter: filter,
             magFilter: filter,
             mipmapFilter: filter,
-            maxAnisotropy: anisotropy
+            maxAnisotropy: anisotropy,
+            ...(maximumLod !== undefined ? { lodMaxClamp: maximumLod } : {})
           }),
         "sampler"
       );
     const sampler =
-      (!virtual && needsColor) || needsAlpha
+      !virtual && needsColor
         ? obtainMaterialSampler(needsColor && filter === "linear" && !virtual ? 8 : 1)
         : "";
     // Exact alpha must match Visibility/VSM sampling; only RGB gets anisotropy.
-    const alphaSampler = needsAlpha ? obtainMaterialSampler(1) : sampler;
+    const alphaSampler = needsAlpha ? obtainMaterialSampler(1, alphaMaxLod) : sampler;
     const metadata = binding.texture.image_source?.directory;
     const logical = `vec2f(${constant(metadata?.width ?? 1)}, ${constant(metadata?.height ?? 1)})`;
     let primarySample =
@@ -327,9 +340,10 @@ ${bankTextures.map((texture, slot) => `    case ${slot}u: { return image_texture
       const alphaLow = constant(alphaReference & 0xffff);
       const alphaHigh = constant(alphaReference >>> 16);
       const alphaLayer = constant(coverage?.layer ?? 0);
+      const alphaCeiling = alphaMaxLod !== undefined && alphaMaxLod < 32 ? `, ${constant(alphaMaxLod)}` : "";
       alphaSample = `let alpha_reference = u32(${alphaLow}) | (u32(${alphaHigh}) << 16u);
   if alpha_reference != EENGINE_TEXTURE_REF_INVALID {
-    let alpha = ${bankSample(alphaSampler)}(alpha_reference, u32(${samplerValue}), uv, i32(${alphaLayer}), dx, dy, ${logical}, 1.0).r;
+    let alpha = ${bankSample(alphaSampler, alphaMaxLod)}(alpha_reference, u32(${samplerValue}), uv, i32(${alphaLayer}), dx, dy, ${logical}, 1.0${alphaCeiling}).r;
     return vec4f((${valueExpression}).rgb, alpha);
   }
   return ${valueExpression};`;
@@ -340,7 +354,12 @@ fn native_material_sample_${index}(material_base: u32, uv: vec2f, dx: vec2f, dy:
   if ${virtual || (!needsColor && coverage) ? "false" : "reference == EENGINE_TEXTURE_REF_INVALID"} {
     return vec4f(${fallback.join(", ")});
   }
-  let value = ${primarySample};
+  var value = ${primarySample};
+  ${needsColor && metadata?.colorEncoding === "premultiplied-linear-v1" ? `if value.a > 0.0 {
+    value = vec4f(value.rgb / value.a, value.a);
+  } else {
+    value = vec4f(0.0);
+  }` : ""}
   ${alphaSample}
 }`);
   });
@@ -460,6 +479,7 @@ const EENGINE_MATERIAL_SAMPLER_MIP_SHIFT: u32 = ${S.MipShift}u;
 const EENGINE_MATERIAL_SAMPLER_FULL_MIP_CODE: u32 = ${S.FullMipCode}u;
 ${GPU_TEXTURE_CLAMPED_SAMPLE_WGSL}
 ${IMAGE_TEXTURE_SAMPLE_WGSL}
+${cappedSampling ? IMAGE_TEXTURE_CAPPED_SAMPLE_WGSL : ""}
 `;
   const shader = `${declarations.join("\n")}\n${sampling}\n${virtualTextures ? VIRTUAL_TEXTURE_SAMPLE_WGSL : ""}\n${packedProductHelpers}\n${callbacks.join("\n")}\n${program.source}`;
   const boundProgram: NativeMaterialProgram = Object.freeze({

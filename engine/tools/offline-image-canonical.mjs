@@ -137,7 +137,7 @@ export async function prepareOfflineImage(task, encoded) {
         ),
         wrapper: hash(await readFile(new URL("./offline-image-resample.mjs", import.meta.url)))
       },
-      recipe: { semantic: task.options.semantic, virtual: task.virtual, exactAlpha: task.options.exactAlpha },
+      recipe: { semantic: task.options.semantic, virtual: task.virtual, exactAlpha: task.options.exactAlpha, colorEncoding: task.options.colorEncoding ?? null },
       inputs: decoded.value.mips.map((mip) => ({
         width: mip.width,
         height: mip.height,
@@ -150,6 +150,17 @@ export async function prepareOfflineImage(task, encoded) {
       const inputs = await readMips(decoded);
       let canonicalToolHash = decoded.value.canonicalToolHash;
       const base = inputs[0];
+      if (task.options.colorEncoding === "premultiplied-linear-v1") {
+        if (!color || inputs.length !== 1) throw new Error("Premultiplied import requires one straight color source");
+        const decode = value => value <= 0.04045 ? value / 12.92 : ((value + 0.055) / 1.055) ** 2.4;
+        const encode = value => value <= 0.0031308 ? value * 12.92 : 1.055 * value ** (1 / 2.4) - 0.055;
+        for (let at = 0; at < base.rgba.length; at += 4) {
+          const alpha = base.rgba[at + 3] / 255;
+          for (let channel = 0; channel < 3; channel++) {
+            base.rgba[at + channel] = Math.round(255 * encode(decode(base.rgba[at + channel] / 255) * alpha));
+          }
+        }
+      }
       let semantic = task.options.semantic;
       if (semantic === "normal-xy") {
         for (let at = 2; at < base.rgba.length; at += 4) {

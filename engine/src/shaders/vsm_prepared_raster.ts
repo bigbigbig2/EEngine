@@ -11,11 +11,11 @@ import {
   type VsmAttributeLayout
 } from "./vsm_geometry.js";
 
-export function vsmCoverageAttributes(program: NativeMaterialProgram | null): number {
+export function vsmCoverageAttributes(program: NativeMaterialProgram | null, hashed = false): number {
   if (program === null) {
     return 0;
   }
-  let mask = 0;
+  let mask = hashed ? 64 : 0;
   const names = new Set(
     program.inputs
       .filter((input) => input.domain !== "dynamic" && input.domain !== "nonlocal")
@@ -56,6 +56,7 @@ export function vsmAttributeLayout(mask: number): VsmAttributeLayout {
     uv01: field(8),
     uv2: field(16),
     color: field(32),
+    object: field(64),
     get vectors() {
       return vectors;
     }
@@ -70,9 +71,10 @@ export function vsmPreparedRasterShader(
   materialLayout: readonly GPUBindGroupLayoutEntry[],
   attributes: VsmAttributeLayout,
   pageWords: number,
-  clipDistances: boolean
+  clipDistances: boolean,
+  hashed = false
 ): NativeVisibilityShader {
-  const mask = vsmCoverageAttributes(program);
+  const mask = vsmCoverageAttributes(program, hashed);
   const attribute = (slot: number) => `vsm_attribute(record.meshlet, ids, weights, ${slot}u)`;
   const world = (mask & 1) !== 0 ? attribute(attributes.world) : "vec4f(0.0)";
   const expressions: Record<string, string> = {
@@ -202,7 +204,7 @@ struct CoverageView { view_matrix: mat4x4f, camera_position: vec4f, }
 @group(1) @binding(3) var<uniform> coverage_view: CoverageView;
 fn native_material_constant(base: u32, slot: u32) -> f32 { return material_constants[base + slot]; }
 ${program.source.replaceAll("@group(3)", "@group(2)")}
-${nativeCoverageEvaluationWgsl(program)}
+${nativeCoverageEvaluationWgsl(program, hashed)}
 fn vsm_normal(value: vec3f, fallback: vec3f) -> vec3f {
   let squared = dot(value, value);
   if squared > 1e-20 { return value * inverseSqrt(squared); }
@@ -252,7 +254,15 @@ fn native_visibility_fragment(fragment: Fragment) {
   var inputs: NativeMaterialInputs;
   ${inputs}
   let alpha = native_coverage_alpha(entry.x, inputs);
-  if alpha < native_coverage_cutoff(entry.x) { discard; }
+  ${
+    hashed
+      ? `let object_position = ${attribute(attributes.object)}.xyz;
+  let hash_seed = u32(prepared[record.meshlet].vertices[ids.x][${attributes.object}u].w);
+  let threshold = native_coverage_hash_threshold(entry.x, object_position,
+    dpdx(object_position), dpdy(object_position), hash_seed);
+  if alpha < threshold { discard; }`
+      : "if alpha < native_coverage_cutoff(entry.x) { discard; }"
+  }
 }
 `
 }

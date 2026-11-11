@@ -38,7 +38,7 @@ export function planVsmGeometryChunks(
     pageCapacity > 2048 ||
     maxBytes < 1 ||
     vertexVectors < 1 ||
-    vertexVectors > 7 ||
+    vertexVectors > 8 ||
     bins < 1 ||
     bins > 65535
   ) {

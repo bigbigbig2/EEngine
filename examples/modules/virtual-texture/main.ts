@@ -10,7 +10,7 @@ import {
   type RenderDebugViewName,
   type VsmSettings
 } from "../../../engine/src/index.ts";
-import { mountDemoDevTools } from "../../shared/devtools-host.ts";
+import { createDevToolsHost } from "../../shared/devtools-host.ts";
 import { loadCookedScene } from "../../lib/cooked-scene.ts";
 import {
   createSkyScene,
@@ -30,7 +30,9 @@ declare global {
   interface Window {
     virtualTextureDemo: {
       report: () => Record<string, unknown>;
+      setHashScale: (scale: number) => void;
     };
+    rendererDevTools: ReturnType<typeof createDevToolsHost>;
   }
 }
 
@@ -93,6 +95,7 @@ let closing: Promise<void> | undefined;
 let groundGridSpacingMeters: GroundGridSpacingMeters = 1;
 let disposed = false;
 let running = false;
+let devtoolsHost: ReturnType<typeof createDevToolsHost> | undefined;
 let lastTime = performance.now();
 let frameCount = 0;
 let cpuMs = 0;
@@ -244,9 +247,16 @@ function report(): Record<string, unknown> {
     refinement: skyScene ? renderer?.sceneRefinementEvidence(skyScene.scene) ?? null : null,
     materials: cookedScene?.materials.map((material) => ({
       transparencyMode: material.transparency_mode,
+      coverageMethod: material.alpha_method,
+      alphaCutoff: material.alpha_method === "threshold" ? material.alpha_cutoff : null,
+      hashScale: material.alpha_method === "hashed" ? material.alpha_hash_scale : null,
+      alphaMaxLod: material.alpha_method === "hashed" ? material.alpha_hash_max_lod : null,
+      hashDomain: material.alpha_method === "hashed" ? [...material.alpha_hash_domain] : null,
+      thinTransmissionWeight: material.translucency_weight,
       image: material.texture_albedo?.image_source ? {
         width: material.texture_albedo.image_source.directory.width,
         height: material.texture_albedo.image_source.directory.height,
+        coverageProfile: material.texture_albedo.image_source.directory.coverageProfile ?? null,
         planes: material.texture_albedo.image_source.directory.planes.map((plane) => ({
           mode: plane.mode,
           target: plane.target,
@@ -366,6 +376,7 @@ function wireControls(): void {
   ui.onChange("vsm", () => {
     syncRendererSettings();
   });
+  ui.onChange("foliage-hash-scale", () => setHashScale(ui.number("foliage-hash-scale")));
   ui.onChange("fsr3", () => setQuality("antiAliasing", ui.flag("fsr3")));
   ui.onChange("jitter", () => setQuality("cameraJitter", ui.flag("jitter")));
   ui.watch("vsm-radius", () => ui.disable("vsm-radius", renderer?.vsmSettings.filterMode !== "soft-pcss"));
@@ -439,7 +450,7 @@ function wireControls(): void {
     "material-summary",
     "hzb",
     () =>
-      "Island Tree · 8K virtual textures · continuous-alpha leaves · original grid ground"
+      "Island Tree · 8K virtual textures · hashed alpha leaves · original grid ground"
   );
   ui.status("ibl-summary", "ibl-updates", () => {
     const [horizontalStepMeters, verticalStepMeters] = renderer?.physical_clear_sky_probe_spacing_meters ?? [
@@ -492,8 +503,25 @@ async function start(): Promise<void> {
   renderer.packed_visibility_sse_threshold = geometry.sse;
   renderer.bloom_enabled = false;
   await renderer.initialize({ context });
-  const disposeTools = await mountDemoDevTools(renderer);
-  ui.panel.onDispose(disposeTools);
+  const setCamera = (position: readonly [number, number, number], target: readonly [number, number, number], cut = true): void => {
+    orbit.reset();
+    camera.position.set(...position);
+    orbit.target.set(...target);
+    camera.lookAt(orbit.target);
+    camera.update();
+    orbit.update(0);
+    camera.update();
+    if (cut) renderer?.invalidateTemporalHistory();
+  };
+  devtoolsHost = createDevToolsHost({
+    renderer: () => renderer,
+    report,
+    release: dispose,
+    setCamera,
+    closeView: () => setCamera([2, 3, 2], [0, 2.45, 0])
+  });
+  window.rendererDevTools = devtoolsHost;
+  ui.panel.onDispose(() => devtoolsHost?.disposeUi());
   resize();
   applySettings();
   setPhase("加载离线 Cook 资产…");
@@ -518,8 +546,19 @@ async function start(): Promise<void> {
   running = true;
   setPhase(`就绪 · ${skyScene.metadata.instances} 个实例 / ${skyScene.metadata.triangles} 三角形`);
   refreshDiagnostics();
-  window.virtualTextureDemo = { report };
+  const leaf = cookedScene.materials.find(material => material.alpha_method === "hashed");
+  if (leaf) ui.set("foliage-hash-scale", String(leaf.alpha_hash_scale));
+  window.virtualTextureDemo = { report, setHashScale };
   requestAnimationFrame(frame);
+}
+
+function setHashScale(scale: number): void {
+  if (![0.05, 0.3, 0.5].includes(scale)) throw new RangeError("Unsupported foliage hash scale");
+  for (const material of cookedScene?.materials ?? []) {
+    if (material.alpha_method === "hashed") material.alpha_hash_scale = scale;
+  }
+  ui.set("foliage-hash-scale", String(scale));
+  renderer?.invalidateTemporalHistory();
 }
 
 function dispose(): Promise<void> {

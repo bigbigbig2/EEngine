@@ -1,3 +1,4 @@
+import { validateAlphaHash, type AlphaHashProfile } from "../material/AlphaHash.js";
 import type { ResourceAccounting, ResourceHandle } from "./ResourceAccounting.js";
 import type { NativeMaterialProgram } from "../shaders/native_material.js";
 import { nativeMaterialParameters } from "../shaders/native_material.js";
@@ -44,6 +45,7 @@ export interface NativeMaterialPublicationSource {
   /** Raster and shading share these two instance constants immediately after program.constants. */
   readonly raster?: Readonly<{
     alphaCutoff: number;
+    alphaHash?: AlphaHashProfile;
     alphaMask: boolean;
     hasEmissiveTexture?: boolean;
   }>;
@@ -66,6 +68,7 @@ export interface NativeMaterialExecutionBin {
 }
 
 export interface NativeRasterClass {
+  readonly hashed?: boolean;
   /** Class zero is universal OPAQUE and has no material evaluator/resources. */
   readonly program: NativeMaterialProgram | null;
   readonly layoutEntries: readonly GPUBindGroupLayoutEntry[];
@@ -216,6 +219,11 @@ export class GpuNativeMaterialPublication {
       ) {
         throw new RangeError("Native material raster requires a finite cutoff and boolean flags");
       }
+      const alphaHash = source.raster?.alphaHash;
+      if (alphaHash) {
+        validateAlphaHash(alphaHash);
+        if (!source.raster?.alphaMask) throw new Error("Alpha hash requires MASK classification");
+      }
       const instanceInputs = source.program.instanceInputs ? source.inputs : undefined;
       if (
         source.program.instanceInputs &&
@@ -258,6 +266,7 @@ export class GpuNativeMaterialPublication {
         }
         rasterClass = rasterClasses.findIndex(
           (candidate) =>
+            !!candidate.hashed === !!alphaHash &&
             candidate.program?.key === coverage.program.key &&
             candidate.materialEntries.length === coverage.materialEntries.length &&
             candidate.materialEntries.every(
@@ -272,6 +281,7 @@ export class GpuNativeMaterialPublication {
           rasterClass = rasterClasses.length;
           rasterClasses.push(
             Object.freeze({
+              hashed: !!alphaHash,
               program: coverage.program,
               layoutEntries: Object.freeze(
                 coverage.layoutEntries.map((entry) => Object.freeze(structuredClone(entry)))
@@ -293,6 +303,7 @@ export class GpuNativeMaterialPublication {
           1
         );
         if (coverage.program.instanceInputs) rasterValues.push(...inputs);
+        if (alphaHash) rasterValues.push(alphaHash.scale, ...alphaHash.domain);
       }
       rasterEntries.push([rasterBase, rasterClass, Number(source.raster?.alphaMask ?? false), 1]);
       const bits = new Uint32Array(data.buffer, data.byteOffset, data.length);

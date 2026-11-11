@@ -31,6 +31,8 @@ export interface ImageTextureCookRequest {
   readonly channelMask?: number;
   readonly scalarChannel?: 0 | 1 | 2 | 3;
   readonly exactCoverage?: readonly CanonicalImageMip[];
+  readonly colorEncoding?: ImageTextureDirectory["colorEncoding"];
+  readonly coverageProfile?: ImageTextureDirectory["coverageProfile"];
   /** Production alpha dependencies stay resident even when RGB is virtual.
    * Explicit virtual exact planes are available for non-coverage data consumers. */
   readonly exactMode?: "resident" | "virtual";
@@ -193,8 +195,8 @@ export async function cookImageTexture(
     target: imageTarget(semantic),
     mode: request.mode,
     mips: request.mips,
-    addressU: "clamp-to-edge",
-    addressV: "clamp-to-edge",
+    addressU: request.coverageProfile?.addressU ?? "clamp-to-edge",
+    addressV: request.coverageProfile?.addressV ?? "clamp-to-edge",
     alphaScales: request.alphaScales ?? [],
     constants
   };
@@ -318,6 +320,8 @@ export async function cookImageTexture(
     height: base.height,
     mipCount,
     quality: request.quality,
+    ...(request.colorEncoding ? { colorEncoding: request.colorEncoding } : {}),
+    ...(request.coverageProfile ? { coverageProfile: request.coverageProfile } : {}),
     channelMask: mask,
     channelMap: [0, 1, 2, 3].map((channel) =>
       scalar && channel === scalarChannel

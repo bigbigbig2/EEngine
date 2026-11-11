@@ -30,6 +30,12 @@ export class StandardMaterial extends Material {
   texture_albedo: Texture | undefined = undefined;
   diffuse_color = new Color(1, 1, 1, 1);
   alpha_cutoff = 0.5;
+  alpha_method: "threshold" | "hashed" = "threshold";
+  alpha_hash_scale = 0.3;
+  /** Alpha-only mip ceiling for authored foliage; 32 keeps the full chain.
+   * Publication rebuilds cached sampling bindings; no per-frame allocation. */
+  alpha_hash_max_lod = 32;
+  alpha_hash_domain: [number, number, number, number] = [0, 0, 0, 1];
   base_color_uv_set = 0;
   base_color_uv_offset: [number, number] = [0, 0];
   base_color_uv_scale: [number, number] = [1, 1];
@@ -116,6 +122,7 @@ export class StandardMaterial extends Material {
     // Install once on authored fields, preserving direct assignment semantics.
     // Stable rendering observes this signal, never a full numeric snapshot.
     const resources = new Set([
+      "alpha_method",
       "clearcoat_factor",
       "appearance_definition",
       "draw_side",
@@ -219,6 +226,10 @@ export class StandardMaterial extends Material {
       hashOptional(this.texture_emissive),
       this.is_unlit ? 1 : 0,
       hashFloat(this.alpha_cutoff),
+      this.alpha_method === "hashed" ? 1 : 0,
+      hashFloat(this.alpha_hash_scale),
+      hashFloat(this.alpha_hash_max_lod),
+      ...this.alpha_hash_domain.map(hashFloat),
       this.base_color_uv_set,
       hashFloat(this.base_color_uv_offset[0]),
       hashFloat(this.base_color_uv_offset[1]),
@@ -293,6 +304,10 @@ export class StandardMaterial extends Material {
       refOrDeepEquals(this.texture_clearcoat_roughness, other.texture_clearcoat_roughness) &&
       refOrDeepEquals(this.texture_clearcoat_normal, other.texture_clearcoat_normal) &&
       this.alpha_cutoff === other.alpha_cutoff &&
+      this.alpha_method === other.alpha_method &&
+      this.alpha_hash_scale === other.alpha_hash_scale &&
+      this.alpha_hash_max_lod === other.alpha_hash_max_lod &&
+      this.alpha_hash_domain.every((value, i) => value === other.alpha_hash_domain[i]) &&
       this.base_color_uv_set === other.base_color_uv_set &&
       this.base_color_uv_offset[0] === other.base_color_uv_offset[0] &&
       this.base_color_uv_offset[1] === other.base_color_uv_offset[1] &&

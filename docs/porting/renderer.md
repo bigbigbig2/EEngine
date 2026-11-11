@@ -3,6 +3,14 @@ id: porting/renderer
 state: current
 verifies:
   files:
+    - engine/src/shaders/alpha_hash.ts
+    - engine/src/shaders/alpha_hash-LICENSE.txt
+    - engine/tests/oracle/reference/foliage/godot/source.json
+    - engine/tools/replace-foliage-image.mjs
+    - engine/tools/texture-codec/AlphaCoverage.cpp
+    - engine/tools/texture-codec/nvtt-alpha-source.json
+    - engine/tools/offline-alpha-coverage.mjs
+    - examples/modules/virtual-texture/prepare-tree.mjs
     - engine/src/assets/AssetRelease.ts
     - engine/tools/asset-core/src/geometry/GeometryCoverageError.h
     - engine/src/devtools/WeatherMetrics.ts
@@ -180,6 +188,26 @@ verifies:
 ---
 
 # EEngine Next：开源迁移来源与采用边界
+
+<a id="foliage-research-20261111"></a>
+
+## 2026-11-11 植被覆盖来源与适配
+
+对应[专项方案](../design/eengine-foliage-coverage-2026-11.md)及[执行入口](../implementation/transparency-environment-execution-plan.md#foliage-research-20261111)。用户提供源模型后授权实施MASK资产；以下区分已适配内核、仅参考与既有复用，实际GPU/画面范围见执行记录。
+
+- **Adapted scoped kernel**：[NVTT `aeddd65f81d36d8cb7b169b469ef25156666077e`](https://github.com/castano/nvidia-texture-tools/tree/aeddd65f81d36d8cb7b169b469ef25156666077e)，[MIT](https://github.com/castano/nvidia-texture-tools/blob/aeddd65f81d36d8cb7b169b469ef25156666077e/LICENSE)，`src/nvimage/FloatImage.cpp::alphaTestCoverage/scaleAlphaToCoverage` → `AlphaCoverage.cpp::{coverage,scaleAlphaToCoverage}` / `offline-alpha-coverage.mjs` → `cook-offline-scene` exact-R8 → 既有native coverage/VSM/query。保留有效4×4双线性子采样、逐角clamp、0..4/10步搜索、best-error及最终scale/clamp；适配完整sampler地址域/半texel边界、1×N/1×1、>=比较、u64计数和R8量化。追加16×16量化精化保留全部donor搜索之后执行；min/max确定格子精确早退。固定原文件与许可/映射分别留在`engine/tests/oracle/reference/foliage/nvtt/FloatImage.cpp`、`engine/tools/texture-codec/nvtt-alpha-LICENSE.txt`和`nvtt-alpha-source.json`。独立密采样与真实writer检查通过，GPU字节与画面结果归执行记录；不称完整NVTT框架移植、任意trilinear覆盖精确保持或任意自定义alpha拟合。
+- **Reference / hash候选**：[Godot 4.5-stable `876b290332ec6f2e6d173d08162a02aa7e6ca46d`](https://github.com/godotengine/godot/tree/876b290332ec6f2e6d173d08162a02aa7e6ca46d)，[MIT](https://github.com/godotengine/godot/blob/876b290332ec6f2e6d173d08162a02aa7e6ca46d/LICENSE.txt)，`servers/rendering/renderer_rd/shaders/scene_forward_aa_inc.glsl::{hash_2d,hash_3d,compute_alpha_hash_threshold}`、`forward_clustered/scene_forward_clustered.glsl`的scissor/hash调用。保object anchor、导数尺度、双尺度hash、分布校正与clamp；零导数/整数尺度及WGSL精度须验证。尚未选择默认；不和fixed-cutoff校正mip叠加，不以无屏幕导数的ray/query假冒相同footprint。
+- **Reference only / 不作移植donor**：[Unity Graphics `0efc28ea742b1966b9dd9cc4489e58b986a13faf`](https://github.com/Unity-Technologies/Graphics/tree/0efc28ea742b1966b9dd9cc4489e58b986a13faf)，[Unity Companion License](https://github.com/Unity-Technologies/Graphics/blob/0efc28ea742b1966b9dd9cc4489e58b986a13faf/LICENSE.md)，URP `Shaders/Nature/SpeedTree8.shader/SpeedTree8Passes.hlsl` → 核查AlphaTest、双面、A2C、PBR前AlphaDiscard及Depth/Shadow行为，不复制受Unity-dependent许可约束的代码。
+- **Reuse / 已有内核，不新增adoption**：meshoptimizer MIT `9e1f07b159d3cb777f1c67ed31fc11fd117986f4`，`clusterlod.h::boundaryArea/dilateBorders/clodBuild` → 已有 `GeometryCooker::CookDomain` / G5 bounds/error。保原边界面积接受拒绝、锁边、miter、wedge与bounds更新；本轮MASK源重cook使用当前G5，不改简化参数。
+- **文档/数学Reference**：UE5.6 Preserve Area、当前实验Nanite Foliage、Unity6000.0 coverage mip、NVIDIA2017 Hashed Alpha Testing与SpeedTree章节、AMD FSR3.1.4指南，URL见专项方案。用于选择算法与核对consumer，不证明本项目性能，不复制闭源引擎实现，不迁移既有FSR SDK。
+
+Local integration为显式资产制作、coverage派生产物身份与publication校验、既有资源/材质和consumer接线。Poly Haven官方alpha为CC0，固定URL/MD5/源文件hash进入制作记录；薄叶透光.35/白色为本地制作参数，复用既有Standard图/BRDF，不称UE完整Two Sided Foliage移植。其他连续BLEND仍遵循原OIT语义。固定阈值1×1残差、全atlas与局部分区覆盖差异及任意远距离/长时动态仍受方案边界约束，不因内核采用宣称AAA或正式Performance Improved。
+
+本轮具名离线kernel适配已由独立CPU采样/真实writer、生产R8全部14级GPU字节读回和实际MASK示例消费验证；new release与生命周期归执行记录。采用声明限定为该cutoff/address/Standard-alpha-one离线派生profile及现有GPU资源消费，不包含任意三线性覆盖保持、完整NVTT或Godot hash。远景截图仍有子像素稀疏，未晋升“远景完全修复”。显式release后资源账本归零、重载成功；本轮未注入device loss或验证全部Query/VSM独立footprint，不借既有consumer源码补称已测。
+
+同日远景续查为**Local diagnostic + Reference only**：生产粗mip读回后的独立三线性采样发现LOD12.25覆盖塌陷、12.5全UV拒绝；material-id分辨率/最细几何对照与源UV足迹估算见专项方案§9及执行记录。参考NVIDIA Hashed Alpha Testing 2017原论文、GPU Gems3 SpeedTree §4.6、Unity树LOD官方说明、Epic当前Nanite植被/实验voxels说明、AMD当前FSR mipmap-biasing说明；只作问题与候选行为证据，没有新代码复制、hash/A2C/voxel采用或FSR SDK版本切换。既有Godot固定revision/MIT候选内核及必要步骤不变，未来若实施须覆盖全部consumer并使用匹配的未校正平均alpha链；不能把这些诊断称为已修复远景。
+
+同日hashed设计轮仍为**Proposal / 未实施未Adopt**，详见[专项方案§10](../design/eengine-foliage-coverage-2026-11.md#10-hashed-alpha-testing-设计提案未授权实施)：Godot `876b290332ec6f2e6d173d08162a02aa7e6ca46d` / MIT的`scene_forward_aa_inc.glsl::{hash_2d,hash_3d,compute_alpha_hash_threshold}`拟映射到共享native coverage helper→主可见性/VSM，保双尺度、插值/CDF/clamp和原sin hash；本地对象域/instance phase、f32/端点、point Query有限格为显式Adapt，不称其与raster导数profile逐位相同。three.js `011d3c8d632cbe7c61f094f8daf35af4761521ae` / MIT的`src/nodes/functions/material/getAlphaHashThreshold.js`、`src/materials/nodes/NodeMaterial.js`及`src/nodes/accessors/Position.js`为Reference only；核对相同数学、.05经验尺度及坐标接线，不移植TSL框架。Wyman/McGuire 2017 §5.5.2为premultiplied过滤数学参考，拟本地接入leaf offline image→VT同sample归一化；论文不替代代码许可。所贴Shade论坛只有效果/作者说明，不是可直接复制的源代码donor。源码/许可核读完成不代表GPU验证、性能或来源采用晋级。
 
 > 当前SCGI来源决定只读[2026-10-17记录](#surface-cache-gi-2026-10-17)。本文较早的Atlas DDGI、独立Screen GI、Surface C缓存研究保留原始来源与采用身份，不再作为当前GI施工顺序。研究记录与生产adoption分开，不能据历史候选恢复旧owner。
 
@@ -3037,3 +3065,16 @@ Adapt/Local：NativeTransparency/native_transparency的旧drawIndirect几何输�
 - **Local**：`native_transparency` receiver specialization→独立RGBA32F/Depth32F→FSR inputs/validity；复用本地 `GpuInstanceAbi` previous-from-current 与 `NativeTemporalSeed` previous camera。`EnvironmentResolvePass` 的 C(1−C) 来自二成分Bernoulli混合方差，不伪称AMD推荐公式或物理透光。`VsmReceiverDemandPass/vsm_receiver_demand` 的完整phase union+max单帧贡献、精确依赖快照和submit/abort生命周期为Local；没有借上游名义改变原细页容量、粗层回退和完整当前请求。
 
 真实18组既有透明颜色/HDR/跨窗口/运动语义扩展为19组（含93帧receiver接线、jitter和实际1080p64WH），新GPU support reset/peak/unsubmitted oracle与树场景静止/相机/强制重置证据归[执行记录](../implementation/transparency-environment-execution-plan.md#island-tree-temporal-vsm-20261111)。不提升任意多层独立运动精确性、透明阴影、跨GPU AAA或净性能adoption声明。
+
+
+<a id="foliage-hash-20261111"></a>
+## 2026-11-11 · Hashed foliage basic profile
+
+- **忠实移植内核 / Local 数值边界**：Godot MIT `876b290332ec6f2e6d173d08162a02aa7e6ca46d`，`servers/rendering/renderer_rd/shaders/scene_forward_aa_inc.glsl::{hash_2d,hash_3d,compute_alpha_hash_threshold}` → `engine/src/shaders/alpha_hash.ts`。原文件、MIT notice、阶段映射在 `engine/tests/oracle/reference/foliage/godot/`，运行内核旁保留 `alpha_hash-LICENSE.txt`。保留嵌套 sin 3D hash、相邻二次幂两尺度、尺度插值、完整三段 CDF 与 1e-5 clamp。返回 half→FP32、端点显式分支、零导数有限最细格、[-20,20] exponent、root rest 域与稳定 slot/lifetime phase 均为明确 Local 适配，不称 donor 原有机制。
+- **生产消费者**：`native_coverage.ts` 生成同一常量 ABI；`native_packet_visibility.ts` 在 key/depth 前测试；`vsm_geometry.ts` 携带原 object position/phase，`vsm_prepared_raster.ts` 在原三角形平面重建并取光域导数。`WorldRayMaterial.ts`/`world_ray_inline.ts` 只采用已批准的 finest-grid point profile，不伪装 raster footprint，也不改变拒绝后继续遍历。
+- **论文参考、本地集成**：[Wyman/McGuire 2017 §5.5.2](https://research.nvidia.com/sites/default/files/pubs/2017-02_Hashed-Alpha-Testing/Wyman2017Hashed.pdf) → `offline-image-canonical.mjs` 在线性 RGB 中预乘后走既有 canonical resampler；未缩放 mean alpha → resident R8；`NativeMaterialBindings.ts` 用同一次 VT RGBA 样本的 alpha 还原颜色，再独立覆盖 exact R8 alpha。不是移植论文全部可选扩展。原 Basis resampler 来源/许可沿用，不改其内核。
+- **Reference only**：three.js MIT `011d3c8d632cbe7c61f094f8daf35af4761521ae`，`src/nodes/functions/material/getAlphaHashThreshold.js` 作核心及 .05 经验值交叉核对；未移植其 NodeMaterial 框架。用户论坛的 Shade 截图不作为本地 adoption/画质证明。
+- **Local glue**：`StandardMaterial`/MaterialProduct 的显式 method/scale/domain、native publication 的5个 coverage 参数、Query 的4个域参数、VSM bit64/8vec4容量、`replace-foliage-image.mjs` 的单图替换与已认证 shard slice 复用。几何 G5/Query 和其他图像保持原 hash，不重新声明 meshoptimizer adoption。
+- **核对资格**：已读取固定 donor 全函数；独立卷积 CDF oracle 与真实 GPU 数值/统计通过，实际主视图和 VSM 消费 hashed publication，完整三层点射线拒绝/继续 GPU oracle通过。因此仅将上述 basic kernel 与明确适配后的消费者记为已采用。详细输出和限制见[执行记录](../implementation/transparency-environment-execution-plan.md#foliage-hash-20261111)。不覆盖近景 fade、ray cones、风/蒙皮 rest semantics、impostor/voxel，也不声明跨GPU bit-exact 或 AAA/正式 FPS 资格。
+
+- **同日追加 / Reference + Local integration**：[Wyman/McGuire 2017固定发表版§3](https://research.nvidia.com/sites/default/files/pubs/2017-02_Hashed-Alpha-Testing/Wyman2017Hashed.pdf)的“maximum mipmap lod i_max”概念 → `StandardMaterial.alpha_hash_max_lod` / MaterialProduct `alphaHash.maxLod` → `NativeMaterialBindings` alpha-only sampler `lodMaxClamp`及`image_texture_sampling` capped逻辑域过滤。没有复制论文受版权保护的代码，不是Godot hash内核变更；硬件sampler采用WebGPU原生语义，本地padded路径保留地址/过滤/分数LOD步骤。选6是Island Tree实测的资产参数，非论文常数。原文关于cache压力和temporal细节稳定性警告仍适用；不修改RGB/VT/FSR，不改变point query既有LOD0。具体实施与GPU验证归上述执行记录。

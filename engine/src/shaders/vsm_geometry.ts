@@ -6,6 +6,7 @@ import { NATIVE_RASTER_DIRECTORY_WGSL } from "../gpu/GpuNativeMaterialPublicatio
 import { RESIDENT_SURFACE_READER_WGSL } from "./resident_surface_reader.js";
 import { VSM_PAGE_TABLE_WGSL } from "./vsm_page_table.js";
 import { SHADOW_BOUNDS_WGSL } from "../gpu/GpuShadowBoundsAbi.js";
+import { ALPHA_HASH_WGSL } from "./alpha_hash.js";
 import { VSM_MAX_CLIP_LEVELS } from "../gpu/GpuVsmProjectionAbi.js";
 
 export interface VsmAttributeLayout {
@@ -15,6 +16,7 @@ export interface VsmAttributeLayout {
   readonly uv01: number;
   readonly uv2: number;
   readonly color: number;
+  readonly object: number;
   readonly vectors: number;
 }
 
@@ -82,6 +84,7 @@ export function vsmSourcePrepareWgsl(attributes: VsmAttributeLayout): string {
       ? ""
       : `if (active_attributes & ${bit}u) != 0u { prepared.elements[local].vertices[vertex][${attributes[field]}u] = ${expression}; }`;
   return /* wgsl */ `requires unrestricted_pointer_parameters;
+${attributes.object < 0 ? "" : ALPHA_HASH_WGSL}
 ${GPU_INSTANCE_RECORD_WGSL}
 ${GPU_FRAME_INSTANCE_WGSL}
 ${GPU_VISIBILITY_KEY_WGSL}
@@ -120,6 +123,7 @@ fn vsm_source_hits_dirty(slot: u32) -> bool {
 ${RESIDENT_SURFACE_READER_WGSL}
 var<workgroup> counts: vec2u;
 var<workgroup> active_attributes: u32;
+${attributes.object < 0 ? "" : "var<workgroup> hash_seed: f32;"}
 var<workgroup> source_transform: mat4x4f;
 var<workgroup> source_normal: mat3x3f;
 var<workgroup> determinant: f32;
@@ -166,6 +170,7 @@ fn prepare_source(@builtin(workgroup_id) group: vec3u, @builtin(local_invocation
           determinant = sign(instance.normal_x.w);
           source_normal = mat3x3f(instance.normal_x.xyz, instance.normal_y, instance.normal_z.xyz) * determinant;
           active_attributes = bin_attributes[material.raster_class];
+          ${attributes.object < 0 ? "" : "hash_seed = f32(alpha_hash_instance_seed(work.instance_slot, instance.source.instance_lifetime_generation));"}
           prepared.elements[local].counts = counts;
           prepared.elements[local].material = work.material_slot_or_range;
           prepared.elements[local].raster_bin = material.raster_class * 2u + select(0u, 1u, (work.packed_raster_flags & 16u) != 0u);
@@ -191,6 +196,7 @@ fn prepare_source(@builtin(workgroup_id) group: vec3u, @builtin(local_invocation
     ${store("uv01", 8, "vec4f(surface_source_vertex_uv(vertex, 0u), surface_source_vertex_uv(vertex, 1u))")}
     ${store("uv2", 16, "vec4f(surface_source_vertex_uv(vertex, 2u), 0.0, 0.0)")}
     ${store("color", 32, "surface_source_vertex_color(vertex)")}
+    ${store("object", 64, "vec4f(surface_source_vertex_position(vertex), hash_seed)")}
   }
   if lane < counts.y {
     var ids = vec3u(surface_source_triangle_corner(lane, 0u), surface_source_triangle_corner(lane, 1u), surface_source_triangle_corner(lane, 2u));

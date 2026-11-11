@@ -62,6 +62,17 @@ export const PANEL = {
       expanded: true,
       controls: [
         control("debug-view", { choices: [] }),
+        {
+          key: "foliage-hash-scale",
+          label: "Hashed alpha scale",
+          kind: "select",
+          value: "0.3",
+          choices: [
+            { value: "0.05", label: "0.05" },
+            { value: "0.3", label: "0.3" },
+            { value: "0.5", label: "0.5" }
+          ]
+        },
         control("hzb"),
         control("sse", { value: 0.5, min: 0.1, max: 8, step: 0.1 })
       ]

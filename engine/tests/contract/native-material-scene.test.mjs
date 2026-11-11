@@ -741,3 +741,52 @@ test("new world reuses immutable material work but owns independent values and G
   assert.equal(second.canPrepareFrame(), true);
   second.destroy();
 });
+
+
+test("hashed coverage parameters publish atomically across abort/retry and retain query domain", async () => {
+  const f = fixture();
+  const material = new StandardMaterial();
+  material.transparency_mode = 1;
+  material.alpha_method = "hashed";
+  material.alpha_hash_domain = [1, 2, 3, 0.25];
+  const graph = new AppearanceGraphBuilder();
+  graph.output("baseColor", graph.constant([0.2, 0.3, 0.4]));
+  graph.output("alpha", graph.constant(0.25));
+  const upload = f.command();
+  const scene = new GpuNativeMaterialScene(f.graphics,
+    [{ materialSlot: 0, material, graph: compileAppearanceGraph(graph.build()), textureBindingSetId: 0, textureRefs: new Map() }],
+    () => [{ id: 0, generation: 1, textureBanks: [], bankDescriptors: [] }], new Map(), new Map(), upload, false, "off", true);
+  await scene.ready;
+  upload.onBeforeFinish.send1(upload);
+  upload.onFinished.send1(upload);
+  const active = scene.active;
+  assert.equal(active.publication.rasterClasses[1].hashed, true);
+  const original = new Float32Array(active.publication.rasterConstants.bytes);
+  assert.deepEqual([...original.slice(-5)], [Math.fround(0.3), 1, 2, 3, 0.25]);
+  material.alpha_hash_scale = 0.5;
+  material.alpha_hash_max_lod = 6;
+  scene.canPrepareFrame();
+  await tick();
+  assert.equal(scene.canPrepareFrame(), true);
+  const candidate = scene.candidate;
+  assert.deepEqual([...new Float32Array(candidate.publication.rasterConstants.bytes).slice(-5)], [0.5, 1, 2, 3, 0.25]);
+  assert.notEqual(candidate.publication.entries[0].valueRevision, active.publication.entries[0].valueRevision);
+  assert.equal(candidate.giMaterials[0].alphaHash.maxLod, 6);
+  assert.equal(active.giMaterials[0].alphaHash.maxLod, 32, "old query snapshot keeps its sampling ceiling");
+  const abort = f.command();
+  assert.equal(scene.prepareFrame(abort), true, "scale change damages VSM coverage");
+  abort.onAborted.send1(abort);
+  assert.equal(scene.active, active);
+  assert.deepEqual([...original.slice(-5)], [Math.fround(0.3), 1, 2, 3, 0.25]);
+  const retry = f.command();
+  scene.prepareFrame(retry);
+  retry.onFinished.send1(retry);
+  assert.equal(scene.active, candidate);
+  const ray = planWorldRayMaterials(candidate.giMaterials);
+  assert.equal(ray.directory[3], 7);
+  assert.deepEqual([...ray.constants.slice(-4)], [1, 2, 3, 0.25]);
+  scene.destroy();
+  await tick();
+  assert.ok(f.buffers.every(buffer => buffer.destroyed));
+  f.registry.destroy();
+});

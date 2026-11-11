@@ -1,4 +1,5 @@
 import { StandardMaterial } from "../material/StandardMaterial.js";
+import { validateAlphaHash } from "../material/AlphaHash.js";
 import { compileCanonicalMaterial } from "../material/CanonicalMaterial.js";
 import { lowerStandardAppearanceGraph } from "../material/StandardAppearanceGraph.js";
 import { AppearanceMaterialDefinition } from "../material/AppearanceMaterialDefinition.js";
@@ -49,6 +50,7 @@ export interface MaterialProduct {
     readonly parameters: number;
     readonly bindings: number;
     readonly alphaCutoff: number;
+    readonly alphaHash?: import("../material/AlphaHash.js").AlphaHashProfile;
   }[];
 }
 
@@ -206,6 +208,10 @@ export function compileMaterialProduct(
       }),
       parameters: intern(parameters, values),
       bindings: intern(bindings, textures),
+      ...(material.alpha_method === "hashed" ? {
+        alphaHash: { scale: material.alpha_hash_scale, domain: [...material.alpha_hash_domain] as [number, number, number, number],
+          ...(material.alpha_hash_max_lod < 32 ? { maxLod: material.alpha_hash_max_lod } : {}) }
+      } : {}),
       alphaCutoff: material.alpha_cutoff
     };
   });
@@ -253,6 +259,13 @@ export function instantiateMaterialProduct(
     material.draw_side = definition.side;
     if (!Number.isFinite(instance.alphaCutoff)) throw new Error("Invalid material coverage cutoff");
     material.alpha_cutoff = instance.alphaCutoff;
+    if (instance.alphaHash) {
+      validateAlphaHash(instance.alphaHash);
+      material.alpha_method = "hashed";
+      material.alpha_hash_scale = instance.alphaHash.scale;
+      material.alpha_hash_max_lod = instance.alphaHash.maxLod ?? 32;
+      material.alpha_hash_domain = [...instance.alphaHash.domain];
+    }
     const nodes: AppearanceNode[] = definition.nodes.map((node, index) => {
       if (node.kind === "parameter") return { ...node, value: values[index]!.map(bitsFloat) };
       if (node.kind === "constant") return { ...node, value: node.value.map(bitsFloat) };

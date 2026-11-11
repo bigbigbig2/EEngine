@@ -360,6 +360,7 @@ fn worldRayMaterialHit(ray: WorldRay, result: WorldRayResult) -> WorldRayMateria
   inputs.uv0 = uv0;
   inputs.uv1 = uv1;
   inputs.color = color;
+  inputs.hash_seed = alpha_hash_instance_seed(instances[slot].slotSetLifetimeRoot[0], instances[slot].slotSetLifetimeRoot[2]);
   inputs.object_position = triangle.p0 * weights.x + triangle.p1 * weights.y + triangle.p2 * weights.z;
   inputs.object_normal = normalize(cross(triangle.p1 - triangle.p0, triangle.p2 - triangle.p0));
   world_ray_material_valid = true;

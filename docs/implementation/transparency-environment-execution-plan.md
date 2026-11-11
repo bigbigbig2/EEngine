@@ -20,9 +20,51 @@ verifies:
     - engine/src/shaders
     - engine/tests
     - validation
+    - engine/tools/offline-alpha-coverage.mjs
+    - engine/tools/texture-codec/AlphaCoverage.cpp
+    - engine/tools/cook-offline-scene.mjs
+    - examples/modules/virtual-texture
 ---
 
 # Transparency × Physical Environment 执行计划
+
+<a id="foliage-research-20261111"></a>
+
+## 2026-11-11 植被覆盖与远景保持
+
+用户先要求研究成熟引擎，随后提供源模型并明确授权开始实施。[专项方案](../design/eengine-foliage-coverage-2026-11.md)与[来源账本](../porting/renderer.md#foliage-research-20261111)记录固定源码、复用点、适配差异及Cost Card。以下保留切换前诊断，后面的实施记录替代此前仅研究的状态；原连续BLEND结果仍保留其历史边界。
+
+源码复核确认：叶片当前为BLEND，三轮OIT；透明遍历设SSE=0且不使用previous HZB，VSM caster排除Transparent。因此撤回聊天中“调SSE后截图变化证明透明叶片被LOD删掉”的归因，原图树影也不能证明叶片投影完整。MASK已有独立alpha程序和resident exact-R8要求；当前offline mip链没有cutoff覆盖拟合，已有G5 cooker则已经启用双面边界膨胀。不能把现有能力记为本轮新实现。
+
+推荐候选为显式叶片Cutout制作、NVTT有效覆盖保持内核的受记录适配、复用G5面积保持和现有FSR3/Visibility/Surface/VSM/Query。Godot完整hash为已研究候选，不混入固定阈值mip校正；MSAA/A2C与植被体素不在本轮方案默认范围。8K R8约85.3MiB及新增叶片阴影必须计入成本，不能预报净内存或FPS收益。
+
+实施：`prepare-tree.mjs`读取用户目录内的glTF与完整bin/JPG，保持原几何字节；从Poly Haven取得并核验CC0官方alpha（MD5 `b18449bc7013da8db121b585fa70ec7f`），合成为无损PNG，生成显式双面MASK/cutoff=.5/thin-transmission=.35的GLB。GLB SHA256为`b5864e544fab2a0800e9a06ab3bc4ba1866bcf3ef4b236b14a5cc2fedef4ed6f`。原文件未修改，制作记录见`.local/island-tree/foliage-source/source-report.json`。
+
+`AlphaCoverage.cpp`保留NVTT具名kernel的4×4双线性、clamp、10步0..4搜索/best-error，适配完整地址域、退化维度、>=比较/u64计数/R8量化；追加16×16量化精化。独立密采样曾检出原4×4平台12.5%残差；修正精度而未放宽断言。`offline-alpha-coverage.mjs`按source/binary/profile/mip hash缓存独立派生链，保留原RGB和base alpha；`ImageTextureDirectory.coverageProfile`进入产品身份并约束resident exact-R8。`compileCanonicalMaterial`在缓存前阻止不匹配的模式/cutoff/factor/address/filter或自定义图发布，非本profile明确拒绝。
+
+当前G5 cooker重做三个几何产品，未变simplifier参数；九张8K纹理按既有High/speed4 AVIF制作，RGB/normal/ORM仍VT。最终一次cook耗时1,185,875ms，9/9成功，tree release `37087981ffc94b9f5008cadd910faf3510dc5ec936fbf9c74e66e173b1291d4a`，3,876 blobs/26 shards/165,098,580 physical bytes；固定High未做质量候选搜索。编码时间占主要等待；修改图像compiler身份使缓存失效导致扩大重编码范围，早先地址错误又造成重启，不能称为一次无失败cook。
+
+保留失败：覆盖平台精度问题；request地址与产品plane硬编码clamp导致repeat产品校验失败（两处均修复）；原始日志见`.local/island-tree/mask-cook.pre-address-fix.log`及`mask-cook.address-product-failure.log`。叶片派生产品`76dba3d30af80991c199707f570a37cfbd6f76da9dbe64539ff338beb170ed7d`完整14级：目标覆盖.2505474383，8×8=.2507324、4×4=.25、2×2=.24609375、1×1=0。最后一级无法表达分数覆盖，残差明确保留。
+
+验证：引擎typecheck、新鲜build:test与示例typecheck:vt通过；`foliage-coverage.test.mjs`4/4通过，包含独立dense sampler、空/实/退化地址域、真实writer往返及cutoff/factor/address编辑拦截。既有image-texture-product测试有一项缺`.local/extreme-web-asset/e1-fixtures/normal-xy-high/directory.json`外部输入，未将该套冒称全通过，也未修补无关fixture。最终生产画面/GPU/容量检查结果接下段记录。
+
+最终发布的示例release为`3360ca816f2f82d5e89433d7c937dae624bee6224db71097f5c2ed54c83465f5`：4 instances、1,599,405源三角形、329 geometry/query pages、3,885 blobs、284 files，完整包与WASM几何/Query核验通过。Composer约13分钟，主要逐块复用落盘/校验，未再次调用图像或几何编码器。浏览器确认模式`[0,0,1,0]`、cutoff=.5、双面叶片薄透光约.35；没有BLEND实例，沿现有MASK主可见性、Surface、VSM、Query/Temporal合约，不改变通用OIT实现。
+
+真实GPU读回：`foliage-coverage-readback.mjs`复制生产owner的R8分配全部14级（89,521,920 staging bytes），逐级SHA256与独立读取cook CAS所得派生字节相等；结果`.local/island-tree/coverage-gpu.json`。这证明实际上传字节，不冒称已单独验证所有VSM/query footprint。R8逻辑89,478,485 B，bank两层实际178,956,970 B≈170.7MiB；含地面resident纹理的分配为183,326,250 B，不能称净显存下降。
+
+诊断对照：Chrome156/NVIDIA Turing，1280×800输出、896×560内部、FSR3+jitter/VSM/HZB开启、SSE=.5；近景camera`[2,3,2]`、远景`[-17.29729724,5.62569278,-19.90987608]`，target均`[0,2.45,0]`。每组在view-settled/missing=0后抓24帧，P50取两中位数平均，P95 nearest-rank；GPU command近景旧BLEND46.96/48.76ms→MASK6.29/7.08ms，远景8.49/9.24ms→6.42/7.27ms。旧近景三轮OIT每帧求和后P50/P95为37.72/39.98ms，新场景无此route，不能把缺少scope样本记为测得0ms。旧样本期间CPU编码在运行，且新profile新增叶片阴影/改变覆盖表达，这些是顺序诊断数据，不是同画质ABBA正式性能资格。原始`baseline-{near,far}`、`mask-{near,far}`的JSON/PNG及`comparison.json`均在`.local/island-tree/`。
+
+画面结论：近景轮廓与颜色完整、叶片加入投影；远景相对旧图更密，但仍有明显细碎/子像素丢失，**远景目标尚未全部达到**。另检查100%内部原生分辨率下SSE=.5与SSE=0的远景截图（`mask-far-native.png`、`mask-far-native-leaf.png`）：提高采样能改善细节，最细几何仍保留稀疏外观，不能将剩余现象单独归因于LOD删叶，也不把重新cook或降低cutoff当完整修复。下一边界为§5的子像素覆盖/时域profile选择与完整consumer设计；本轮没有暗开hash/A2C、新impostor或常驻提高分辨率。当前默认恢复70%/SSE=.5，未以全树最细几何换默认成绩。全atlas覆盖不证明分区/小数LOD/任意远距覆盖恒定，长时运动与源高采样轮廓参考尚未闭合，不宣称远景完全修复或AAA。
+
+生命周期：near→far→native1.0与SSE0/.5→near/.7均重新收敛，pending/retiring=0、VT missing=0、feedback overflow=0；过程中记录一次异步feedback gap，未伪称零gap。主/影子实际写队列与attempt数一致；旧overflow/invalid counter为not-instrumented，不能记作GPU零值。device-monitor uncapturedError/deviceLost均0。显式release后账本2,651个资源created/destroyed相等、total/live/retired bytes均0，随后重新加载新release成功；结果`mask-lifecycle.json`。本轮未注入device loss/abort重试，不继承旧模块结果冒称新测。最终引擎typecheck/build:test、4项定向检查、示例typecheck:vt及新鲜build:vt通过；构建保留既有WASM node:module外置与大chunk警告。正式跨GPU/长期画质/同条件性能资格未运行。
+
+2026-11-11用户继续要求分析远景，结果见[专项方案§9](../design/eengine-foliage-coverage-2026-11.md#9-2026-11-11-远景继续诊断与方案缺口)。本轮没有重cook或修改production代码。真实material-id无jitter覆盖诊断：70%/SSE.5=1713，100%/SSE.5=2363，100%/SSE0=2484，2倍采样/SSE0除4=3129.5像素当量；camera/ROI/色码及GPU最粗3级R8字节、独立512²三线性采样结果保存`.local/island-tree/far-analysis.json`，对应截图`far-material-{native,70,leaf,2x}.png`。LOD12.25覆盖由目标约25%跌至3.14%，12.5最大alpha<.5导致全拒；**整数mip通过未覆盖三线性过渡，是上一轮方案缺口**。源投影/UV质心导数估算与脚本`source-leaf-projection.json`、`project-source-leaves.mjs`只用于触发条件分析，不冒称测得GPU实际LOD或完整叶片尺寸分布。
+
+保留诊断失败：在70%关闭FSR被`Temporal bypass requires equal internal and output extents`拒绝，恢复FSR并只关闭jitter后完成70%材质视图；同时关闭previous/current两种HZB被`Frame Program visibility shape changed`拒绝，恢复两者后完成SSE0诊断，**没有通过HZB-off排除实验**。日志`far-analysis-console.log`保留，不吞断言、不把拒绝组合的数据记为成功，也未在本轮分析中扩修该接线错误。一次CAS元数据读取未及时完成，取消该诊断脚本，改为直接读回生产GPU粗mip并独立采样；没有纹理编码进程。设备无validation/loss错误；最终刷新页面恢复默认70%/SSE.5/FSR+jitter/HZB，新页面console零error。没有跑编译/GPU性能抓帧或完整测试，因为本轮只有只读诊断及文档；原有性能结果未重测。
+
+2026-11-11 Hashed Alpha Testing设计轮：用户明确“先别动手，给我设计方案”。已核对所贴论坛（Shade采用hash与three.js普通mask对照）、Wyman/McGuire原论文§2/§5/§5.5及Godot固定MIT内核，交叉读取three.js MIT `011d3c8d632cbe7c61f094f8daf35af4761521ae`的完整threshold函数/NodeMaterial。提案、producer→消费者、点射线适配、VSM属性上限/stride、颜色预乘过滤、定向资产替换和Cost Card集中记录于[专项方案§10](../design/eengine-foliage-coverage-2026-11.md#10-hashed-alpha-testing-设计提案未授权实施)。拟复用Godot两尺度/CDF完整内核，本地适配对象坐标域/instance phase、f32端点/零导数与无ray differential的point Query；当前仍未实现、未选最终hashScale、未获得真实hash性能/画质结果。现有产品/渲染代码未因本设计轮修改，未cook或启动GPU作业；只核对文档直接链接/源码路径与diff。用户后续若授权实施，按§10.6闭合单元推进，不把本设计记录视为实施授权。
+
+## 原有实施记录
 
 2026-11-09 当前本地 G5/Q5 移植与新鲜验证见[本轮收口](#g5-weather-port-20261109)。此前远端 M1–M5 的数据保留其 revision 边界，不直接继承为当前本地通过证据。
 
@@ -878,3 +920,99 @@ work另8帧仅用于计数：58282 rays，第一帧initial16246/repair6072/histo
 - 曾试验phase union上用workgroup max替代像素score，审查后撤回；最终保exact单帧加总，再以独立peak合并。尝试caster footprint裁页未获完整自遮挡证明，全部撤回，不存在地面尺寸/距离启发式或漏阴影优化。
 - `vsm-quality-contract`旧oracle导入已退休 `hierarchical_work_generation/virtual_geometry_work/native_visibility` 404，未恢复旧owner；以新support GPU oracle和真实新主链camera/reset验证本次新增语义。额外运行的两条既有contract出现无关旧fake host/编译并发假设失败（native publication期望并行2个，实际有界1个；resize fake无discardFrameScratch），未改无关测试或宣称全套通过。
 - 当前最近receiver仍不能精确代表不同速度多层透明的全部运动；Cloud masks保持原策略，本次不称Cloud质量修复。VT atlas小场景固定税、alpha-weighted mip、叶片thin diffuse与BLEND投影阴影仍为已知独立事项。整Renderer正式跨设备/同条件ABBA/完整集成资格没有运行，不能升级为完成。
+
+
+<a id="foliage-hash-20261111"></a>
+## 2026-11-11 · Island Tree Hashed Alpha Testing 实施
+
+**授权与边界**：用户批准[植被设计 §10](../design/eengine-foliage-coverage-2026-11.md#foliage-hash-design)后，完成 basic pixel-scaled hash、明确的 point-query 适配、平均 alpha/premultiplied 颜色和示例发布。没有启动 voxel/impostor、风动画、ray cones、MSAA/A2C 或新时域 owner。来源逐阶段映射及许可见[来源账本](../porting/renderer.md#foliage-hash-20261111)。
+
+### 实现闭包
+
+- `StandardMaterial.alpha_method` 显式区分 threshold/hashed；`alpha_hash_scale` 为数值参数，`alpha_hash_domain` 为 root object origin+二次幂 reciprocal extent。MaterialProduct 保持普通产品默认语义，hashed 元数据独立序列化，不改变旧 Standard 数字块长度。Canonical 拒绝 hashed+NVTT scale 链、缺失 mean/premultiplied 认证、自定义 alpha 图、非法域及过滤/地址/factor 不匹配。
+- 完整两尺度 3D sin hash→插值→三段 CDF→clamp 内核，FP32/整数端点/零导数有限格/稳定 slot+lifetime phase 按设计实现。原始 donor 和 MIT notice 固定保存；notice 也位于 WGSL 字符串，随运行 bundle 保留。
+- 主可见性额外 object vec3+flat seed，alpha-only 通过后才写已有 key/depth；opaque 和普通 threshold 无 hash 路径。VSM bit64 携带原 unique vertex object 坐标，seed 存新增 vec4.w；光像素在原三角形平面重建，不以 atlas/page/meshlet 作锚。容量上限7→8vec4，所有 producer/layout/chunk/raster 一起切换。
+- Query 冻结同一域并用 finest finite point hash；保原 LOD0 无 differential 采样与拒绝后继续遍历。明确不声称 raster/point 的阈值逐位相同。Surface 只对 winner 着色，VT 同次 RGBA 的 alpha 用于颜色归一化，再独立返回 exact R8 覆盖；没有第二遍 hash。
+- `offline-image-canonical.mjs` 在线性 RGB 预乘后，用原 canonical resampler 分别过滤预乘 RGB 与 alpha，不再应用 NVTT cutoff scale。`replace-foliage-image.mjs` 只重建一张叶片图；其余8张树图、地面图及 G5/Query几何全部保原 hash。复用既有认证 shard extent/slice 与 planner，避免旧 composer 逐 blob CAS 写入；失败不改 active release，成功经普通不可变复制+最后 root rename 发布。
+- `nativeCoverageChanged`、value revision、GI snapshot 和 raster class 包含 method/scale/domain；数值变更仍走原 prepare/commit/abort/retry/fence。保现有 FSR3 winner depth/motion/identity/camera jitter 与边界 reactive=.1，不新增附件、history、pass、随机纹理或 production submit。面板显示 hashed scale，隐藏此材质无效的 cutoff。
+
+### 资产与真实 GPU
+
+本轮 `engine typecheck`、fresh `build:test`、`examples typecheck:vt`/`build:vt` 通过；两个直接contract文件17/17通过，包含新profile认证、VSM容量与hash参数abort/retry。既有publication测试另有一条已分类的编译并发假设失败，见下文，不称全套测试通过。
+
+当前 composed release `53074d69f8905e6a18c467b1f8cf33da513ed66c5dd13706bf4d91e9819a7140`，叶片 Image Product `937bd29c97572a69080c5caaf924f9c12bc4df1e9995a4c429b5dcab3667ede5`；默认 scale=.3，root域 `[0.033129096031188965,2.4933954011648893,-0.17469823360443115,0.25]`。4 placements/1,599,405 source triangles 经完整 release/geometry 校验，示例实际加载的是 mean-alpha-v1。默认 `cook:vt` 再运行返回 reused=true，nativeCook=0；本轮首次实际只调用一次叶片 nativeCook，High/speed4，不做全图候选质量搜索。旧 fixed release 留在本地供对照。
+
+- **数值**：65,536输入、独立卷积 CDF 参考最大误差 `1.34922e-7`；整数端点和三段分支均有限，alpha0全拒绝/alpha1全通过；raster alpha=.25 的4档分数尺度接受率 `.24837..24930`。同设备两次输出一致，变 lifetime 后99.963%采样阈值不同，不把有限 seed 当资源身份。
+- **生产纹理**：实际 GPU R8全部14级SHA256与 canonical alpha一致，readback89,521,920B。mean mip12 `[99,58,89,12]`，mip13 `[65]`；生产 R8+相同 hash 的65,536采样在LOD12/12.25/12.5/12.75/13接受率 `.25586/.25618/.25688/.25734/.25731`，相应平均alpha `.25294..25490`。原fixed profile的12.5/13全拒绝已被消除。
+- **Query**：真实新 WorldRay/Query 几何及 closest/any-hit，两次查询共用原 traversal；16,384射线穿过三层alpha=.25和opaque backing，全部保留有效命中，四层最终命中比例 `.23511/.18671/.13623/.44196`；平均closest候选3.156/射线。覆盖拒绝没有截断后方命中。此为局部 diffuse/coverage闭包，未声称完整森林GI收敛无偏。
+- **VSM**：真实树 producer→prepared→raster 已运行。8vec4全属性组合的prepare WGSL和fan/clip-distances两个raster PSO都编译通过；CPU容量检查保全部source，未截断。相机48帧慢移、停止、VSM强制重建后重新 view-settled，稳定采样dirty/selected/pending全0。没有用关闭阴影换收敛。
+- **颜色**：真实生产 VT atlas/绑定/decoder，4096 UV×4footprints包括粗tail、低alpha与缺细页时的resident选择，输出均有限且非负；最粗颜色约 `[.11770,.13716,.01751]`。同次RGBA分母接线核对通过。High AVIF→BC7相对误差仍存在，低alpha位置观察到归一化RGB峰值1.162；没有静默clamp或冒称无损能量/全压缩画质合格。不同亮暗背景/HDR的正式误差资格尚未完成。
+- **生命周期**：新增contract验证scale变化同时损伤VSM并更新immutable query domain，abort保旧值、retry提交新值，最后资源全部销毁。实际示例显式release后记账639,572,767→0B，3514资源创建/销毁相等，重载同release成功且无uncaptured error/device loss。设备丢失继承既有owner；本轮运行既有mock loss contract，未在实际树上强制丢设备再恢复。
+
+详细机器产物：`.local/island-tree/hash-{gpu-final,coverage-expected,cost-summary,visual-analysis,motion-shadow,lifecycle,publication}.json`、`hash-hashed-{near,far}-{005,03,05}.json` 和对应PNG。GPU oracle 作业串行；诊断 readback/submit 不参与生产控制。最终诊断浏览器已关闭，保留用户原有开发服务器。
+
+### 成本、画质残差与停止边界
+
+同一1280×800输出、896×560内部、FSR3/jitter/VSM/HZB开启、SSE=.5；每组24帧，顺序采样而非ABBA。默认.3：GPU command近景P50/P95为6.947/7.274ms，当前fixed对照5.964/6.488ms；远景5.374/5.505ms，对照5.112/5.636ms。near Surface P50约1.769→2.425ms，VSM scheduling约.459→.590ms。差值包括颜色decode、更多/不同winner、阴影scratch/chunks与状态变化，不能称纯hash函数成本；没有继承旧OIT47ms结果冒充hash收益。
+
+实际VSM union为light+UV+object共3vec4，source stride8736→12832B；固定约32MiB预算下当前chunkSize2324、capacity chunkCount29。新增属性会增同publication其他caster的stride，现有按capacity编码的chunk循环也受影响；不能只计片元sin或宣称零dispatch增量。总体VSM ledger33,547,792B，预算未突破；8vec4最坏组合仍有完整容量检查。主coverage每hashed实例多5f32；ray域4f32；没有新全屏附件。R8逻辑89,478,485B、bank两层178,956,970B，VT/ordinary texture容量档沿用，不宣称省显存。实际hot swap新旧重叠峰值没有单独量化，本例通过reload边界发布。
+
+静止同ROI `[550,320,170,120]`，32帧间隔两截图的>4码值变化比例：.05=11.99%、.3=10.20%、.5=10.33%；RGB8 MAE分别1.552/1.434/1.372。这是有限截图，不是逐帧truth；选择.3作为本例近远景成本/噪声折中，面板保留三档。
+
+**远景仍偏稀疏，不称本轮彻底解决树冠表示。** 无jitter material-ID：70% hash叶片1775像素，对照fixed1713；native hash1905，对照fixed2363；2×分辨率且SSE0的hash为9927/4=2481.75等效像素。Hash保统计覆盖不等于比经放大的fixed链更黑/更密；平均alpha也不会让未光栅化三角形出现。残差与高采样参考、场景微小几何/FSR细特征重建有关，现有数据不能精确拆分每项占比。本轮未完成真实主视图逐fragment LOD/拒绝直方图、全部NPOT/UV seam/极端变形和跨设备正式画质/性能资格；不将这些未测项写成通过。算法和全部生产consumer已接通，停止在设计允许的树冠聚合表示下一模块边界，不自动做voxel/impostor或阈值调暗补密。
+
+### 原失败分类
+
+- GPU数值oracle最初把JS双精度`1e-5`当FP32下限，误拒绝正确FP32端点；改为`Math.fround(1e-5)`，未修改shader/tolerance。VSM新测试最初误用不存在的`plan.chunks`，改为真实`chunkCount`。
+- Target pack首次新directory为Uint8Array，locality JSON reader要求Buffer，已修正spool类型；成功cook由认证receipt复用，没有重编码整套图。射线oracle首次teardown误调不存在的destroy，改为await owner.retire。颜色oracle首次漏VT feedback函数，补真实既有feedback helper和有界独立feedback buffer后重跑，未加production fallback。
+- 首轮把依赖`.test-dist`的example build与会替换该目录的fresh build:test并行，造成配置导入缺失；之后顺序运行。既有native-publication一条测试依赖两次compile同时开始，但全局`PipelineCompilationQueue`只放行一个，重复失败1!=2；与既有执行记录相同，不改并发owner/无关测试来掩盖。其他针对publication/fence/abort/loss检查分别保留实际结果。
+- 完整全Renderer/跨GPU资格、所有设计列举的场景矩阵未运行；不能以这次模块闭包与局部checks替代正式验收。
+
+### 同日追查：远景 alpha 过滤造成的覆盖损失，尚未生产修复
+
+用户反馈远景仍完全不达标后，新增 [Island Tree 主视图诊断重放](../../engine/tests/oracle/foliage-main-view.mjs)。它在生产 indexed packet raster 结束后、同一 encoder 中立即重放实际 GPU packet/绑定，写私有 key/depth 和有限直方图；生产消费者不读诊断结果。实际 GPU 作业串行。最初把重放放到整帧完成后，packet scratch 已被后续生产阶段复用，得到了错误的2个片元；该结果作废，改为逐 pass 立即重放。首次诊断 shader 把 storage 声明插在 enable 指令前，编译拒绝，已改到声明区；错误 scope 和临时资源在 finally 清理。没有用错误结果支持结论。
+
+1280×800输出、896×560内部、同一远景相机 `[-17.29729724,5.62569278,-19.90987608]`、目标 `[0,2.45,0]`、SSE=.5、HZB开启。下表关闭 jitter，保相同几何与深度，统计全内部分辨率内最终胜出的叶片像素；不是前轮170×120输出ROI统计，不能与1713/1775直接相减。诊断加入storage副作用，片元调用总量不是未插桩生产路径的early-depth性能计数。
+
+| 仅在诊断重放中改变的 alpha 采样 | 叶片胜出像素 | 通过alpha的片元/5216 | 输入平均alpha（256桶量化估计） |
+| --- | ---: | ---: | ---: |
+| 当前 mean mip + hash | 879 | 1550 | .29847 |
+| alpha mip bias -1 | 1039 | 1956 | .37414 |
+| alpha mip bias -2 | 1252 | 2606 | .50043 |
+| alpha最粗限制mip8 | 1658 | 4192 | .80282 |
+| alpha最粗限制mip6 | 1738 | 4607 | .88389 |
+| alpha最粗限制mip4 | 1751 | 4648 | .89083 |
+| alpha只采mip0 | 1751 | 4652 | .89186 |
+| 不做alpha丢弃，仅作几何上界对照 | 1836 | 5216 | .29847 |
+
+最终版本oracle再次运行hash/cap-6/lod0，逐项复现879/1738/1751、片元总量5216和通过数1550/4607/4652。当前hash接受率.29716接近输入alpha .29847；数值内核在服从其偏低输入，不能继续仅用uniform alpha oracle宣称最终覆盖正确。
+
+实际片元的原始各向同性UV footprint主要落在mip11～13；独立源三角形投影估算亦如此，暂未发现导数/UV接线异常。另用原glTF的1,060,032个叶片三角形、固定官方alpha PNG，每三角形4个内部重心样本、按远景投影面积加权，共4,240,128个样本，无遮挡的LOD0平均alpha估计.91761；alpha≥.99的面积比例.91171，而整张atlas平均alpha仅.25076。它是有限求积，不冒称精确积分；与主视图GPU的LOD0 .89186互相支持：本资产的实际几何支持域大多已落在叶片不透明内部，粗atlas mip把该支持域外透明区混入，随后hash进一步降低已被几何裁剪的叶片覆盖。剩余子像素几何误差仍存在，但把当前残差直接全归于几何表示/TAA缺少证据。
+
+最终颜色对照保持当前FSR/70%/jitter：临时只把主可见性alpha改采mip0，树冠明显恢复；单独清零Seed边界.1标记没有相同恢复。均等待至少96个成功帧后截图。这是局部诊断，没有同时改变VSM/Query，不能作为完整产品发布或动画稳定性资格；也未完整排除FSR其它历史处理误差。截图的独立jitter相位不同，不以截图阈值像素数当时间积分覆盖率。
+
+来源补核：[Wyman/McGuire论文§3](https://research.nvidia.com/sites/default/files/pubs/2017-02_Hashed-Alpha-Testing/Wyman2017Hashed.pdf)明确描述alpha采finest LOD和限制最大LOD两种办法，并警告纹理cache与时域稳定性代价。当前cap6结果只使**显式、按资产设定的alpha最大LOD**成为下一修复候选；未将其冒称原hash算法自带功能，也没有偷偷把所有植被改成LOD0/opaque。正式落地需明确profile、主视图/Surface/VSM/Query一致采样、近景轮廓/运动/多距离和成本，不能凭单个远景数字宣布修复。没有重新cook或更改生产采样、FSR与release。
+
+本地原始产物：`main-view-alpha-diagnosis.json`、`main-view-alpha-lod-cap-probes.json`、`main-view-final-oracle-rerun.json`、`source-leaf-alpha-domain.json`；可视对照`main-view-alpha-comparison.png`、`main-view-final-comparison.png`。本轮只新增诊断与此记录，运行JS语法检查和以上真实GPU重放；没有因诊断代码重新跑整引擎build/test或宣称正式性能通过。
+
+### 同日追加授权：alpha 最大 LOD 正式接入
+
+用户明确要求“把这个修复正式接进去”后，按[专项设计§11](../design/eengine-foliage-coverage-2026-11.md#foliage-alpha-lod-design)完成材质→MaterialProduct→native Surface/coverage/GI绑定→主视图/VSM/point query一致约束。`alpha_hash_max_lod`默认32，Island Tree为6；maxLod比较与绑定memo、GI不可变快照、value revision/VSM damage一起更新。它是普通publication输入，不触发模型/场景结构重建，不增加生产pass/submit/纹理。对齐R8由sampler lodMaxClamp处理，padded逻辑域filter显式clamp，整数/小数上限、地址及原过滤阶段均保留；RGB/VT导数、hash对象导数/CDF、FSR没有改动。来源为论文§3的概念参考，本地集成见既有[来源映射](../porting/renderer.md#foliage-hash-20261111)。固定发表版PDF SHA256 `a4cdf63c9d4d52102507fe08eefbdf6f2ceb1d7c513217b8729097d76fc39cdf`。
+
+**发布**：新release `77543f661903bacf871cfb92968466f79a5358324720029ad6e43631bd39e75e`；叶片Image仍为`937bd29c97572a69080c5caaf924f9c12bc4df1e9995a4c429b5dcab3667ede5`，几何/纹理内容未重新编码。实际仅重打包并发布材质元数据；首次及随后`cook:vt`均`nativeCookInvocations=0`，随后1秒左右返回`reused=true`。底层工具与首次source/合成入口均写maxLod6，旧未声明profile仍按32解释。示例report显示alphaMaxLod6；不再只靠临时替换shader。
+
+**真实GPU/画面**：
+
+- 1280×800/896×560、同一远景、SSE.5/HZB，关闭jitter，使用正式材质参数在32/6间切换并通过普通publication提交。私有诊断重放只加统计、不改变alpha函数：上限32为879叶片像素、5216候选/1550通过、平均alpha .29847；上限6为1738像素、5192候选/4588通过、平均alpha .88388。胜出叶片像素增加97.72%；片元候选量受更新后真实HZB影响，不能把两组候选差异当hash工作量净变化。
+- 独立采样GPU oracle共2160 cases：padded logical7×5、clamp/repeat/mirror九组合、nearest/bilinear/trilinear、footprint LOD0/.37/1.21/3、上限0/.75/1.25/2，CPU texel参考最大误差`7.90428e-8`；对齐8×8常量mip信号验证硬件sampler clamp，最大误差`.000853466`，在预先声明UNORM硬件过滤容差1/255内。未放宽旧手动过滤2e-5容差。
+- 主coverage最终绑定实际sampler是repeat/linear/anisotropy1/lodMaxClamp6；它由VSM与主可见性共用，不只改主视图。既有Query/GI生产callback在独立GPU投影4096UV×4footprints运行，cap6得到粗域平均alpha .250843（原全链tail约.25490），RGB归一化保持同次VT样本分母且有限非负；point query仍用LOD0。未重复未受影响的完整Query遍历oracle，不称森林GI收敛资格。
+- 开启原FSR/jitter，近景[2,3,2]与远景均保存真实最终画面。48步慢移、停96帧、强制VSM重建后再128帧，dirty/selected/pending都0，device uncaptured error/device loss均0。未改history参数。静止远景两个截图间至少32成功帧，ROI[550,320,170,120]变化>4RGB8比例7.583%、MAE1.110；附加rAF帧未固定，不能与旧10.2%宣布严格时域改善，仍有子像素/随机覆盖噪声，不宣称无闪烁或任意距离不稀疏。
+- 显式release：记账639,570,799→0B、创建3409/销毁3409；重载同release和cap6成功。未强制device loss，旧owner恢复语义未扩展。
+
+**粗成本**：GPU command每组24成功帧，先等待96帧及8warmup，固定FSR/jitter/VSM/HZB/70%；先32后6，非ABBA、仅当前设备/场景，不作正式性能claim。远景P50/P95 `4.9152/5.832704 → 5.57056/6.094848 ms`；近景 `6.750208/7.667712 → 7.012352/7.733248 ms`。更多叶片/阴影片元是修复必要ADD，不宣称净提速；没有新增全屏产品或显存链。此次测量通过诊断宿主串行手动驱动成功帧并等待completion，页面rAF可能额外提交；截图FPS为0的面板值不能作为运行性能结论。
+
+**集中检查**：最终engine typecheck、fresh build:test、examples typecheck:vt/build:vt通过；foliage-coverage/native-material-scene两文件18/18通过，覆盖材质产品往返/非法LOD、6/8共program且RGB sampler独立、abort/retry/旧GI snapshot/资源退休。`git diff --check`通过。新增采样oracle和真实树GPU作业如上；未跑整Renderer全套/跨GPU/正式ABBA。
+
+**失败保留与分类**：新增产品往返fixture最初用全常量图，Standard lowering已折叠纹理，缺少hashed认证源；改用有真实alpha payload locator的非恒定fixture，不降低生产guard。新增binding测试首次uv0漏surface coordinateDomain/误用geometry域，按实际输入合同修正。小数上限+.nearest的padded oracle发现round-before-clamp再转i32导致选错mip，修为先clamp后round，并重跑全部受影响oracle。额外点名运行`native-material-bindings.test.mjs`在加载时引用已退休`createNativeDiffuseBindings`失败；未恢复退休API或改无关测试，此文件不记通过。开发Vite在fresh build:test清空输出时重启失败，之后顺序重启独立验证server；原用户5173仍可HTTP200。浏览器中首次等待rAF成功帧超时并非GPU错误，改为显式驱动同一renderer的实际scene/camera，所有有效GPU结果来自成功提交；没有忽略失败后冒称原等待通过。
+
+本地证据为`alpha-lod-production-comparison.json`、`alpha-lod-sampling-oracle.json`、`alpha-lod-{far,near}-{32,6}-cost.json`、`alpha-lod-published-samplers.json`、`alpha-lod-color-query-sampling.json`、`alpha-lod-motion-shadow.json`、`alpha-lod-lifecycle.json`、`alpha-lod-static-analysis.json`；对照图`alpha-lod-final-comparison.png`及near/far/motion PNG。功能修复与本次集成已完成，不将未运行的正式质量/性能矩阵写为通过，不自动进入impostor/voxel模块。

@@ -1,3 +1,4 @@
+import { nativeCoverageEvaluationWgsl } from "./native_coverage.js";
 import type { NativeMaterialProgram } from "./native_material.js";
 import { GPU_INSTANCE_RECORD_WGSL } from "../gpu/GpuInstanceAbi.js";
 import { GPU_FRAME_INSTANCE_WGSL } from "../gpu/GpuFrameInstanceAbi.js";
@@ -25,7 +26,8 @@ export function nativePacketVisibilityShader(
   materialLayout: readonly GPUBindGroupLayoutEntry[],
   banks: number,
   provoking: boolean,
-  forward?: NativePacketForwardFragment
+  forward?: NativePacketForwardFragment,
+  hashed = false
 ): NativePacketVisibilityShader {
   if (program === null && materialLayout.length !== 0) {
     throw new RangeError("OPAQUE visibility cannot bind material textures");
@@ -96,6 +98,11 @@ export function nativePacketVisibilityShader(
     output.tangent = vec4f((transform * vec4f(authored_tangent.xyz, 0.0)).xyz,
       authored_tangent.w * sign(instance.normal_x.w));`);
   }
+  if (hashed) {
+    fields.push("@location(11) object_position: vec3f,", "@location(12) @interpolate(flat) hash_seed: u32,");
+    vertexInputs.push(`output.object_position = surface_source_vertex_position(local_vertex);
+    output.hash_seed = alpha_hash_instance_seed(cluster_ref.instance_slot, instance.source.instance_lifetime_generation);`);
+  }
   const inputs =
     program?.inputs
       .map((input, slot) => {
@@ -143,12 +150,7 @@ ${
 @group(2) @binding(4) var<uniform> native_frame_inputs: array<vec4f, ${Math.max(program.inputCount, 1)}>;
 ${forward ? nativePublicationConstantAccessor("native_constants") : "fn native_material_constant(base: u32, slot: u32) -> f32 { return native_constants[base + slot]; }"}
 ${program.source}
-fn native_coverage_alpha(material_base: u32, inputs: NativeMaterialInputs) -> f32 {
-  return native_material_evaluate(material_base, inputs)[${program.outputs.alpha![0]}u];
-}
-fn native_coverage_cutoff(material_base: u32) -> f32 {
-  return native_material_constant(material_base, ${program.constants.length}u);
-}`
+${nativeCoverageEvaluationWgsl(program, hashed)}`
 }
 ${forward?.declarations ?? ""}
 var<private> raster_cluster: ResidentCluster;
@@ -221,7 +223,13 @@ fn native_visibility_fragment(fragment: NativeVisibilityVertex${provoking ? "" :
     forward
       ? ""
       : `let alpha = native_coverage_alpha(entry.constant_base, inputs);
-  if alpha < native_coverage_cutoff(entry.constant_base) { discard; }`
+  ${
+    hashed
+      ? `let threshold = native_coverage_hash_threshold(entry.constant_base, fragment.object_position,
+    dpdx(fragment.object_position), dpdy(fragment.object_position), fragment.hash_seed);
+  if alpha < threshold { discard; }`
+      : "if alpha < native_coverage_cutoff(entry.constant_base) { discard; }"
+  }`
   }`
   }
   ${

@@ -1,6 +1,8 @@
+import { validateAlphaHash } from "./AlphaHash.js";
 import { TransparencyMode } from "./enums.js";
 import type { StandardMaterial } from "./StandardMaterial.js";
 import type { Texture } from "../texture/Texture.js";
+import { TextureFilterType } from "../texture/TextureFilterType.js";
 import { compileAppearanceGraph } from "./AppearanceGraphCompiler.js";
 import type { CompiledAppearanceGraph } from "./AppearanceGraphCompiler.js";
 import { lowerStandardAppearanceGraph } from "./StandardAppearanceGraph.js";
@@ -81,6 +83,7 @@ interface CachedCanonicalMaterialEntry {
 }
 
 const canonicalMaterialCache = new WeakMap<StandardMaterial, CachedCanonicalMaterialEntry>();
+const coverageAddresses = ["clamp-to-edge", "repeat", "mirror-repeat"] as const;
 
 /** The fixed Standard graph multiplies only base-texture alpha and the alpha
  * factor; vertex color is RGB. Constant alpha-one BLEND is exactly opaque.
@@ -124,6 +127,10 @@ function snapshotMaterialInputs(material: StandardMaterial): readonly unknown[] 
     material.metallic_factor,
     material.normal_scale,
     material.alpha_cutoff,
+    material.alpha_method,
+    material.alpha_hash_scale,
+    material.alpha_hash_max_lod,
+    ...material.alpha_hash_domain,
     material.diffuse_color.r,
     material.diffuse_color.g,
     material.diffuse_color.b,
@@ -166,6 +173,33 @@ function snapshotMaterialInputs(material: StandardMaterial): readonly unknown[] 
 
 /** Publication-time lowering of the fixed Standard/Coated material graph. */
 export function compileCanonicalMaterial(material: StandardMaterial): CanonicalMaterial {
+  if (material.alpha_method !== "threshold" && material.alpha_method !== "hashed") {
+    throw new Error("Unknown material coverage method");
+  }
+  const coverageProfile = material.texture_albedo?.image_source?.directory.coverageProfile;
+  if (coverageProfile && (
+    material.transparency_mode !== TransparencyMode.AlphaTested ||
+    material.appearance_definition !== undefined ||
+    (coverageProfile.method === "nvtt-bilinear-coverage-v1"
+      ? material.alpha_method !== "threshold" || material.alpha_cutoff !== coverageProfile.cutoff
+      : material.alpha_method !== "hashed" || material.texture_albedo!.image_source!.directory.colorEncoding !== "premultiplied-linear-v1") ||
+    material.diffuse_color.a !== coverageProfile.alphaFactor ||
+    coverageAddresses[material.texture_albedo!.wrapS] !== coverageProfile.addressU ||
+    coverageAddresses[material.texture_albedo!.wrapT] !== coverageProfile.addressV ||
+    material.texture_albedo!.minFilter !== TextureFilterType.Linear ||
+    material.texture_albedo!.magFilter !== TextureFilterType.Linear ||
+    material.texture_albedo!.mipmapFilter !== TextureFilterType.Linear
+  )) {
+    throw new Error("Material coverage differs from its cooked alpha profile; recook before publication");
+  }
+  if (material.alpha_method === "hashed") {
+    validateAlphaHash({ scale: material.alpha_hash_scale, domain: material.alpha_hash_domain,
+      maxLod: material.alpha_hash_max_lod });
+    if (material.transparency_mode !== TransparencyMode.AlphaTested || !coverageProfile ||
+        coverageProfile.method !== "mean-alpha-v1" || material.appearance_definition) {
+      throw new Error("Hashed coverage requires the Standard mean-alpha product profile");
+    }
+  }
   const cached = canonicalMaterialCache.get(material);
   // Authored material fields, Color components and UV tuple edits notify the
   // existing material signal. Textures own sampler notifications separately;

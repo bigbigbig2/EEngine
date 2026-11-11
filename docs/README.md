@@ -25,6 +25,7 @@ verifies:
 - 统一 Offline Asset Compiler：[设计](design/eengine-offline-asset-compiler-2026-11.md) / [执行计划](implementation/eengine-offline-asset-compiler-execution-2026-11.md)。Exact 优先，统一 Geometry/Query/Image/Material/Instance 编译、增量 CAS 与 Range 发布，吸收原局部 Cook 方案；不替换 Native Shading 算法母稿。
 - 虚拟几何产品、层次可见性与几何执行重构：[详细设计](design/eengine-virtual-geometry-reconstruction-2026-11.md) / [执行计划](implementation/eengine-virtual-geometry-reconstruction-execution-2026-11.md)。统一 LOD/Render/Exact Query 三范围、属性约束、G5/Q5 产品、驻留描述符、层次遮挡恢复与有界 packet/key，覆盖离线到全部消费者及回收；六类性能纠正连续实施、唯一生产owner、接通后集中验证。旧包和缓存保留，完整 Zorah 不自动运行。当前目标以新设计为准，实际状态只读执行计划；既有 Offline/User World 的其他职责继续有效。[上一版设计](design/eengine-geometry-cook-runtime-reconstruction-2026-11.md)与[执行实测](implementation/eengine-geometry-cook-runtime-reconstruction-execution-2026-11.md)转历史追溯。
 - Transparency × Physical Environment：[最终设计](design/transparency-environment-final-design.md) / [执行计划](implementation/transparency-environment-execution-plan.md)。环境成像、GPU透明与天气介质联合项目；详细模块状态与验证只读执行计划。
+- 植被覆盖与远景保持：[专项方案](design/eengine-foliage-coverage-2026-11.md) / [实施入口](implementation/transparency-environment-execution-plan.md#foliage-hash-20261111)。衔接叶片 hashed coverage/平均 alpha、premultiplied 颜色、已有 G5 面积保持与 native 消费者，不替换透明和几何总体设计。
 - [实现与 owner 边界](domains/README.md)、[合同](contracts/README.md)、[验证要求](VALIDATION.md)、[来源与移植](porting/README.md)。
 
 详细单元状态、原失败和未完成验证保留在对应执行记录，不由导航页重复维护。其他模块按用户授权启动；暂停不撤销已有实现，也不把未完成资格改写为通过。新模块从当时源码和成熟实现出发，只维护其实际需要的一对设计/执行文档。

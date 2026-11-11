@@ -815,7 +815,9 @@ export class ViewGeometryExecution {
         route.program,
         route.layoutEntries,
         banks.length,
-        this.capacity.provoking
+        this.capacity.provoking,
+        undefined,
+        route.hashed
       );
       const layouts = shader.groups.map((entries) =>
         this.graphics.pipeline_layouts.obtainBindGroupLayout({ entries })

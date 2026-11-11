@@ -14,6 +14,17 @@ export function offlineMaterialInputs(document) {
     textureFromGltf(value, images, document.samplers ?? [])
   );
   const materials = sourceMaterials.map((value) => parseGltfMaterial(value, textures));
+  for (let index = 0; index < materials.length; index++) {
+    const foliage = sourceMaterials[index].extras?.eengineFoliage;
+    if (!foliage) continue;
+    if (sourceMaterials[index].alphaMode !== "MASK" || foliage.preserveCoverage !== true ||
+        !Number.isFinite(foliage.translucencyWeight) || foliage.translucencyWeight < 0 ||
+        foliage.translucencyWeight > 1) {
+      throw new Error("Explicit foliage source requires MASK, coverage preservation and finite thin transmission");
+    }
+    materials[index].translucency_weight = foliage.translucencyWeight;
+    materials[index].translucency_color.set(1, 1, 1);
+  }
   const ids = new Map(textures.map((texture, index) => [texture, index]));
   // A glTF texture/sampler may feed unrelated material roles. Keep authored
   // sampling identity, but give each role its own typed product binding.

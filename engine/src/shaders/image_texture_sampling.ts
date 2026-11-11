@@ -78,3 +78,16 @@ fn image_texture_sample(image: texture_2d_array<f32>, image_sampler: sampler,
   return value / f32(taps);
 }
 `;
+
+/** Same padded-domain filter with an explicit alpha-only ceiling. The aligned
+ * hardware path uses the matching sampler lodMaxClamp; textureLoad filtering
+ * must clamp explicitly because sampler state does not apply to textureLoad. */
+export const IMAGE_TEXTURE_CAPPED_SAMPLE_WGSL = IMAGE_TEXTURE_SAMPLE_WGSL
+  .slice(IMAGE_TEXTURE_SAMPLE_WGSL.indexOf("fn image_texture_sample("))
+  .replace("fn image_texture_sample(", "fn image_texture_sample_capped(")
+  .replace("logical: vec2f, anisotropy: f32)", "logical: vec2f, anisotropy: f32, maximum_lod: f32)")
+  .replace("let max_mip = f32(textureNumLevels(image) - 1u);",
+    "let max_mip = min(f32(textureNumLevels(image) - 1u), maximum_lod);")
+  .replace("i32(clamp(round(log2(max(1.0, major))), 0.0, max_mip))",
+    "i32(round(clamp(log2(max(1.0, major)), 0.0, max_mip)))")
+  .replace("i32(max_mip)", "i32(ceil(max_mip))");
