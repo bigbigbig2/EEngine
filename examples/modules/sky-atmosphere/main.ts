@@ -2,6 +2,7 @@ import { observeRendererControls } from "../../shared/renderer-control-observati
 import { PANEL } from "./panel.ts";
 import { ExampleControls } from "../../shared/example-controls.ts";
 import { exampleImageKernels } from "../../shared/image-kernels";
+import { MESA_CAMERA, MESA_RENDER_SETTINGS } from "../../shared/mesa-scene.ts";
 import {
   OrbitControls,
   PerspectiveCamera,
@@ -51,29 +52,33 @@ ui.output("dirty");
 const sceneState: Mutable<SkySceneSettings> = { ...SKY_SCENE_DEFAULTS };
 const groundState: Mutable<GroundSceneSettings> = { ...GROUND_SCENE_DEFAULTS };
 const vsmState: Mutable<VsmSettings> = { ...VSM_DEFAULT_SETTINGS };
-const quality = {
-  antiAliasing: true,
-  cameraJitter: true
+const quality: { antiAliasing: boolean; cameraJitter: boolean } = {
+  antiAliasing: MESA_RENDER_SETTINGS.antiAliasing,
+  cameraJitter: MESA_RENDER_SETTINGS.cameraJitter
 };
-const geometry = {
-  hzb: true,
-  sse: 0.5
+const geometry: { hzb: boolean; sse: number } = {
+  hzb: MESA_RENDER_SETTINGS.hzb,
+  sse: MESA_RENDER_SETTINGS.sse
 };
-const environment = {
-  dynamicClearSkyIblUpdates: true,
-  clearSkyProbeHorizontalStepMeters: 400,
-  clearSkyProbeVerticalStepMeters: 20
+const environment: {
+  dynamicClearSkyIblUpdates: boolean;
+  clearSkyProbeHorizontalStepMeters: number;
+  clearSkyProbeVerticalStepMeters: number;
+} = {
+  dynamicClearSkyIblUpdates: MESA_RENDER_SETTINGS.dynamicClearSkyIblUpdates,
+  clearSkyProbeHorizontalStepMeters: MESA_RENDER_SETTINGS.clearSkyProbeHorizontalStepMeters,
+  clearSkyProbeVerticalStepMeters: MESA_RENDER_SETTINGS.clearSkyProbeVerticalStepMeters
 };
-let renderScale = 0.7;
+let renderScale: number = MESA_RENDER_SETTINGS.renderScale;
 const query = new URLSearchParams(location.search);
 const autoExposure = query.get("exposure") === "auto";
-const fixedExposure = Number(query.get("fixedExposure") ?? 3.2);
-const DEFAULT_CAMERA_POSITION = Object.freeze({ x: 4.4, y: 2.6, z: 7.2 });
-const DEFAULT_CAMERA_TARGET = Object.freeze({ x: 0, y: 0.5, z: 0.25 });
+const fixedExposure = Number(query.get("fixedExposure") ?? MESA_RENDER_SETTINGS.fixedExposure);
+const DEFAULT_CAMERA_POSITION = MESA_CAMERA.position;
+const DEFAULT_CAMERA_TARGET = MESA_CAMERA.target;
 const camera = new PerspectiveCamera();
-camera.fovDegrees = 60;
-camera.near = 0.1;
-camera.far = 500;
+camera.fovDegrees = MESA_CAMERA.fovDegrees;
+camera.near = MESA_CAMERA.near;
+camera.far = MESA_CAMERA.far;
 camera.position.set(DEFAULT_CAMERA_POSITION.x, DEFAULT_CAMERA_POSITION.y, DEFAULT_CAMERA_POSITION.z);
 camera.lookAt(DEFAULT_CAMERA_TARGET);
 const orbit = new OrbitControls(camera, canvas);
