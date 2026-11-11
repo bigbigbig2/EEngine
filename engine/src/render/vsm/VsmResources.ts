@@ -14,6 +14,7 @@ export type VsmBufferKey =
   | "pageConstants"
   | "requestedPages"
   | "receiverPriority"
+  | "receiverPeakPriority"
   | "admittedPages"
   | "admissionStatistics"
   | "missingPages"
@@ -164,6 +165,11 @@ export class VsmResources {
       "receiverPriority",
       capabilities.receiverPriorityBytes,
       GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST | GPUBufferUsage.COPY_SRC
+    );
+    this.createBuffer(
+      "receiverPeakPriority",
+      capabilities.receiverPriorityBytes,
+      GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST
     );
     this.createBuffer(
       "admissionStatistics",

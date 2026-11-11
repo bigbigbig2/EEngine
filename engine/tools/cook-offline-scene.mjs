@@ -141,7 +141,15 @@ async function textureTask(taskPath) {
   log({ phase: "image", image: task.imageIndex, bytes: result.bytes.length });
 }
 
-async function cookScene(input, output, workers, tiled = false, publishOnly = false, cookMode = "search") {
+async function cookScene(
+  input,
+  output,
+  workers,
+  tiled = false,
+  publishOnly = false,
+  cookMode = "search",
+  geometryBudgets = {}
+) {
   await verifyTestBuild(root);
   const started = performance.now();
   await mkdir(output, { recursive: true });
@@ -248,7 +256,13 @@ async function cookScene(input, output, workers, tiled = false, publishOnly = fa
   // actual coverage closure to ImageTextureCook, rather than infer it from names.
   await mkdir(join(output, "textures"), { recursive: true });
 
-  const geometryReceipt = await compileOfflineGeometry({ input, output, catalog, materialInputs });
+  const geometryReceipt = await compileOfflineGeometry({
+    input,
+    output,
+    catalog,
+    materialInputs,
+    ...geometryBudgets
+  });
   log({ phase: "geometry", state: "ready", jobs: geometryReceipt.jobs.length });
   const list = [...tasks.entries()];
   let next = 0,
@@ -482,6 +496,46 @@ try {
     );
     const output = resolve(process.argv[3] ?? resolve(root, ".local/assets/bistro/.cook"));
     const workers = Number(process.argv[4] ?? 4);
+    const optionValue = (name) => {
+      const index = process.argv.indexOf(name);
+      if (index < 0) return undefined;
+      const value = process.argv[index + 1];
+      if (!value || value.startsWith("--")) throw new Error(`${name} requires a value`);
+      return Number(value);
+    };
+    const memoryMiB = optionValue("--memory-mib");
+    const systemReserveMiB = optionValue("--system-reserve-mib");
+    const geometryConcurrency = optionValue("--geometry-concurrency");
+    for (const [name, value] of [
+      ["--memory-mib", memoryMiB],
+      ["--system-reserve-mib", systemReserveMiB],
+      ["--geometry-concurrency", geometryConcurrency]
+    ]) {
+      if (value !== undefined && (!Number.isSafeInteger(value) || value < 1)) {
+        throw new Error(`${name} must be a positive integer`);
+      }
+    }
+    const geometryBudgets =
+      memoryMiB === undefined && systemReserveMiB === undefined && geometryConcurrency === undefined
+        ? {}
+        : {
+            ...(memoryMiB === undefined
+              ? {}
+              : {
+                  memoryLimit: memoryMiB * 1024 ** 2,
+                  assemblyMemoryBudget: memoryMiB * 1024 ** 2
+                }),
+            ...(systemReserveMiB === undefined
+              ? {}
+              : { systemReserveBytes: systemReserveMiB * 1024 ** 2 }),
+            ...(geometryConcurrency === undefined
+              ? {}
+              : {
+                  prepareConcurrency: geometryConcurrency,
+                  assemblyConcurrency: geometryConcurrency,
+                  compressionConcurrency: geometryConcurrency
+                })
+          };
     if (!Number.isInteger(workers) || workers < 1 || workers > 8) throw new Error("Workers must be 1..8");
     await cookScene(
       input,
@@ -489,7 +543,8 @@ try {
       workers,
       process.argv.includes("--vt"),
       process.argv.includes("--publish-only"),
-      process.argv.includes("--fixed") ? "fixed" : "search"
+      process.argv.includes("--fixed") ? "fixed" : "search",
+      geometryBudgets
     );
   }
 } catch (error) {

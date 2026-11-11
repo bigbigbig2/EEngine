@@ -3027,3 +3027,13 @@ Adapt/Local：NativeTransparency/native_transparency的旧drawIndirect几何输�
 2026-11-09加载管线续修：固定NVIDIA revision/Apache-2.0沿上述映射，**Reference → Local integration**。initGeometries的全geometry持久最低组思想映射到CPU WorldModelDirectory → 全成员Model租约 → 原多terminal retainAssets，不复制人工单terminal，也不将persistent排除总预算；细节仍用现有group/page demand。handleCompletedRequest的读取/解码/transfer/patch边界参考到CookedAssetPreparation协议13 host Range→Worker decode→原GPU事务，HTTP/字节准入/合并/cancel属于本地浏览器调度，不称DirectStorage或mmap完整移植。meshoptimizer/Zstd内核和源Query认证步骤未改；本次只改变供给与CPU准备复用。完整粗层输入41.4MB encoded、58.8MB raw与291.9MB最低GPU控制表成本见设计§15；实际交互结果/剩余tail只由执行记录报告。
 
 当前本地发布策略按真实consumer取成本：仅主视图时不套VSM三角形×实例damage软目标，仍保物理32页/8MiB上传/64MiB在途背压与原提交；有shadow context时完整沿既有VSM cost feedback。此为Local cost correction，不是NVIDIA调度内核移植，也不删除任何LOD/HZB恢复、Query/材质步骤。
+
+<a id="island-tree-temporal-vsm-20261111"></a>
+### 2026-11-11 · Island Tree 连续透明时域 / VSM support 修正
+
+- **Reuse / AMD**：FidelityFX SDK1.1.4，MIT子集，`c6efa6bf7f2027b3ec94f28578bb5965eabb9e55`；重读 `ffx_fsr3upscaler_prepare_inputs.h`、`prepare_reactivity.h`、`accumulate.h` 及[集成说明](https://gpuopen.com/manuals/fidelityfx_sdk/techniques/super-resolution-upscaler/)。本地 `Fsr3PrepareInputsPass/PrepareReactivityPass` 继续完整SDK dilation、depth reconstruction、jitter cancellation、accumulation/lock；新增receiver选择在其输入边界，不删算法阶段。没有采用FSR2、不拼接其autogen。
+- **Reuse / Diligent**：Apache-2.0 `41fdf49f7a11a2424794f47ae16281a3fef377b7`，Tutorial29 `update_oit_layers.psh/layered_oit_blend.psh/oit.fxh`：保既有四近层atomicMin、Reveal和weighted tail。新增最近透明receiver不是donor OIT阶段，不把三遍receiver改造称完整Tutorial移植。
+- **Reference / Timberdoodle**：Apache-2.0 `1987cf3b8ddda42585d2470bb5806efbc96c6cae`，`find_free_pages.glsl::count_pages_and_reserve_buffer_slots`、`allocate_pages.hlsl::main` 已复读free优先/未访问缓存回收原则；本地原 `vsm_admission` 的screen-benefit选择仍为Local，未改成源Vulkan/wave/64位原子实现。
+- **Local**：`native_transparency` receiver specialization→独立RGBA32F/Depth32F→FSR inputs/validity；复用本地 `GpuInstanceAbi` previous-from-current 与 `NativeTemporalSeed` previous camera。`EnvironmentResolvePass` 的 C(1−C) 来自二成分Bernoulli混合方差，不伪称AMD推荐公式或物理透光。`VsmReceiverDemandPass/vsm_receiver_demand` 的完整phase union+max单帧贡献、精确依赖快照和submit/abort生命周期为Local；没有借上游名义改变原细页容量、粗层回退和完整当前请求。
+
+真实18组既有透明颜色/HDR/跨窗口/运动语义扩展为19组（含93帧receiver接线、jitter和实际1080p64WH），新GPU support reset/peak/unsubmitted oracle与树场景静止/相机/强制重置证据归[执行记录](../implementation/transparency-environment-execution-plan.md#island-tree-temporal-vsm-20261111)。不提升任意多层独立运动精确性、透明阴影、跨GPU AAA或净性能adoption声明。

@@ -1,0 +1,17 @@
+{
+  "identity": "8e78a684d4e9becb97f39bd28a046e11d360901fc7a92ddf3131dfaf8349bef0",
+  "releaseId": "c7888c20b5998d137762ba68edd91d4f098e70f9be44d4dc418f38399ebc51d0",
+  "sourceSha256": "0e1aa2d7e6ba05a2ad883de9a570fe2d63ce8026241b9df2978539d91bab14fd",
+  "sourceTriangles": 18522,
+  "sourceMeshes": 21,
+  "sourceMaterials": 21,
+  "sourceImages": 1,
+  "textureProducts": 1,
+  "cookMode": "fixed",
+  "runtimeTextureEncoding": "Spark BC7/BC5/BC4, exact R8",
+  "publication": {
+    "products": 71,
+    "files": 83,
+    "bytes": 134427
+  }
+}

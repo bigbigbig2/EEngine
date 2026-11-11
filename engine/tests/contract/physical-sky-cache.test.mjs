@@ -1,9 +1,25 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { PhysicalSkyIblResources } from "../../.test-dist/render/environment/PhysicalSkyIblResources.js";
+import { stableClearSkyProbeAnchor } from "../../.test-dist/render/environment/PhysicalEnvironmentRuntime.js";
 
 globalThis.GPUTextureUsage = { STORAGE_BINDING: 1, TEXTURE_BINDING: 2 };
 globalThis.GPUBufferUsage = { UNIFORM: 1 };
+
+test("clear-sky probe anchor absorbs sub-cell camera jitter without hiding real movement", () => {
+  const a = stableClearSkyProbeAnchor([72.000001, 50.000002, 92.000003], 0.001);
+  const b = stableClearSkyProbeAnchor([72.000004, 50.000005, 92.000006], 0.001);
+  assert.deepEqual(a, b);
+  assert.deepEqual(a, [100, 50, 100]);
+  assert.notDeepEqual(stableClearSkyProbeAnchor([151, 50, 92], 0.001), a);
+  assert.notDeepEqual(stableClearSkyProbeAnchor([72, 55, 92], 0.001), a);
+  assert.deepEqual(stableClearSkyProbeAnchor([72, 50, 120], 0.0005), [0, 50, 200]);
+  assert.deepEqual(stableClearSkyProbeAnchor([210, 13, 0], 0.001, 400, 20), [400, 20, 0]);
+  assert.throws(() => stableClearSkyProbeAnchor([0, 0, 0], 0), /positive world scale/);
+  assert.throws(() => stableClearSkyProbeAnchor([Infinity, 0, 0], 0.001), /finite/);
+  assert.throws(() => stableClearSkyProbeAnchor([0, 0, 0], 0.001, 0, 5), /positive/);
+  assert.throws(() => stableClearSkyProbeAnchor([0, 0, 0], 0.001, 100, 0), /positive/);
+});
 
 async function fixture() {
   const textures = [];
@@ -92,6 +108,28 @@ test("sky revisit publishes immutable output without re-encoding; aborted hits p
   f.owner.destroy();
   await Promise.resolve();
   assert.ok(f.textures.every((texture) => texture.destroyCalls === 1));
+});
+
+test("clear-sky IBL freeze reuses the last committed probe until updates resume", async () => {
+  const f = await fixture();
+  f.owner.clearSkyUpdatesEnabled = false;
+  assert.equal(f.record([0, 0, 0]), 18, "the first probe still initializes the frozen path");
+  const active = f.owner.views;
+  f.owner.commit(Promise.resolve());
+
+  assert.equal(
+    f.record([100, 0, 0], { ...f.snapshot, skyLuminanceScale: 2 }),
+    0,
+  );
+  assert.equal(f.owner.views.specular, active.specular);
+  assert.equal(f.owner.views.diffuse, active.diffuse);
+  f.owner.commit(Promise.resolve());
+
+  f.owner.clearSkyUpdatesEnabled = true;
+  assert.equal(f.record([100, 0, 0]), 17);
+  assert.notEqual(f.owner.views.specular, active.specular);
+  f.owner.abort();
+  f.owner.destroy();
 });
 
 test("sky cache is four-entry LRU; eviction waits for the covering submission fence", async () => {

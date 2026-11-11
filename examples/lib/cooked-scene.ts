@@ -41,6 +41,7 @@ export async function loadCookedScene(
     const ready = performance.now();
     return {
       manifest,
+      releaseId: source.release.root.releaseId,
       materials: source.materials,
       framing,
       dispose: async () => {

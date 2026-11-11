@@ -33,6 +33,7 @@ export type SceneFrameBindings = Readonly<{
   frameIndex: number;
   cameraRevision: number;
   sceneRevision: number;
+  instanceRevision: number;
   job: PackedVisibilityJob;
   camera: PerspectiveCamera;
   view: GPUViewContext;
@@ -78,6 +79,7 @@ export type SceneFrameBindings = Readonly<{
   /** CPU lifecycle facts consumed by the graph-local VSM invalidation pass. */
   vsmGeneration: VsmGenerationState;
   vsmFirstView: boolean;
+  vsmAccumulateViews: boolean;
   finalizeVirtualTexture: boolean;
 }>;
 

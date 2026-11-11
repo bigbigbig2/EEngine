@@ -29,6 +29,7 @@ export interface AppearanceRenderDescriptor {
   readonly fragmentEntryPoint: string;
   readonly groups: readonly (readonly GPUBindGroupLayoutEntry[])[];
   readonly targets: readonly GPUColorTargetState[];
+  readonly depthWrite?: boolean;
 }
 export interface AppearanceRenderLease {
   readonly key: string;
@@ -233,7 +234,7 @@ export class AppearanceProgramRegistry {
               primitive: { topology: "triangle-list", frontFace: "ccw", cullMode },
               depthStencil: {
                 format: "depth32float",
-                depthWriteEnabled: false,
+                depthWriteEnabled: snapshot.depthWrite ?? false,
                 depthCompare: "greater"
               }
             })
@@ -276,6 +277,7 @@ export class AppearanceProgramRegistry {
     if (
       !this.device.features.has("float32-blendable") ||
       limits.maxColorAttachments < value.targets.length ||
+      (value.depthWrite === true && value.targets.some((target) => target.blend !== undefined)) ||
       limits.maxColorAttachmentBytesPerSample < (value.targets.length === 3 ? 32 : 20) ||
       value.targets.length < 1 ||
       value.targets.length > 3 ||

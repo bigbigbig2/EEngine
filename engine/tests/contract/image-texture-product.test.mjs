@@ -230,7 +230,7 @@ test("native generated AVIF metadata is admitted; malformed size, CICP and trans
   const path = new URL("../../../.local/extreme-web-asset/e1-fixtures/normal-xy-high/", import.meta.url);
   const d = JSON.parse(await readFile(new URL("directory.json", path), "utf8"));
   const item = d.items[0];
-  const bytes = new Uint8Array(await readFile(new URL(item.uri, path)));
+  const bytes = new Uint8Array(await readFile(new URL(item.sha256 + ".blob", path)));
   validateImageAvif(bytes, item, "normal-xy");
   // Larger legal pictures can select a different AV1 level without changing 444/depth/profile.
   const largerLevel = bytes.slice();

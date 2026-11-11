@@ -38,7 +38,8 @@ async function readMips(action) {
     const expected = mip.width * mip.height * 4;
     if (!Number.isSafeInteger(expected) || blob.bytes !== expected)
       throw new Error("Canonical mip domain mismatch");
-    const rgba = new Uint8Array(await store.readBlob(blob.id, blob.bytes, { maxBytes: 1024 ** 3 }));
+    const bytes = await store.readBlob(blob.id, blob.bytes, { maxBytes: 1024 ** 3 });
+    const rgba = new Uint8Array(bytes.buffer, bytes.byteOffset, bytes.byteLength);
     if (rgba.length !== mip.width * mip.height * 4) throw new Error("Canonical mip domain mismatch");
     inputs.push({ width: mip.width, height: mip.height, rgba });
   }
@@ -103,7 +104,7 @@ export async function prepareOfflineImage(task, encoded) {
         if (color) decoder = decoder.toColourspace("srgb");
         const { data, info } = await decoder.ensureAlpha().raw().toBuffer({ resolveWithObject: true });
         if (info.channels !== 4) throw new Error("Canonical image must have straight RGBA");
-        inputs = [{ width: info.width, height: info.height, rgba: new Uint8Array(data) }];
+        inputs = [{ width: info.width, height: info.height, rgba: new Uint8Array(data.buffer, data.byteOffset, data.byteLength) }];
       }
 
       const stored = await storeMips(work, inputs);
@@ -113,18 +114,18 @@ export async function prepareOfflineImage(task, encoded) {
       };
     }
   );
-  const decodedMips = await readMips(decoded);
-  const baseMip = decodedMips[0];
+  const baseMip = decoded.value.mips[0];
   const needsFilter =
     task.virtual ||
     task.options.exactAlpha ||
     task.options.semantic === "normal-xy" ||
     task.options.semantic === "moment-xyz" ||
-    decodedMips.length > 1 ||
+    decoded.value.mips.length > 1 ||
     Math.max(baseMip.width, baseMip.height) > 2048;
   const filterBuild = needsFilter ? await json(executable + ".json") : null;
   if (filterBuild && filterBuild.binaryHash !== hash(await readFile(executable)))
     throw new Error("Canonical filter binary mismatch");
+  let producedInputs;
   const filtered = await store.action(
     {
       stage: "image-canonical-mips-v1",
@@ -146,7 +147,7 @@ export async function prepareOfflineImage(task, encoded) {
     },
     async (work) => {
       const color = task.options.semantic.startsWith("color-");
-      const inputs = decodedMips;
+      const inputs = await readMips(decoded);
       let canonicalToolHash = decoded.value.canonicalToolHash;
       const base = inputs[0];
       let semantic = task.options.semantic;
@@ -199,6 +200,7 @@ export async function prepareOfflineImage(task, encoded) {
       }
 
       if (!provided) {
+        producedInputs = inputs;
         return {
           files: [],
           references: decoded.outputs,
@@ -211,6 +213,7 @@ export async function prepareOfflineImage(task, encoded) {
         };
       }
       const stored = await storeMips(work, inputs);
+      producedInputs = inputs;
       return {
         files: stored.files,
         value: { mips: stored.mips, semantic, provided, canonicalToolHash: canonicalToolHash ?? null }
@@ -218,7 +221,7 @@ export async function prepareOfflineImage(task, encoded) {
     }
   );
   return {
-    inputs: !filtered.reused && !filtered.value.provided ? decodedMips : await readMips(filtered),
+    inputs: producedInputs ?? await readMips(filtered),
     ...filtered.value,
     canonicalToolHash: filtered.value.canonicalToolHash ?? undefined,
     canonicalAction: filtered.key

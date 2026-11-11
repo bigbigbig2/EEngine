@@ -26,6 +26,11 @@ export interface NativeTransparencyFrame {
   readonly reveal: GPUTexture;
   readonly nearColor: GPUTexture;
   readonly layers: GPUBuffer;
+  readonly temporal?: {
+    readonly receiver: GPUTexture;
+    readonly depth: GPUTexture;
+    readonly view: Uint8Array<ArrayBuffer>;
+  };
   readonly lightingEntries: readonly GPUBindGroupEntry[];
   readonly virtualFeedback?: GPUBuffer;
 }
@@ -100,6 +105,16 @@ export class NativeTransparency {
     ) {
       throw new RangeError("Native transparency requires matched FP32 targets, depth and world scale");
     }
+    if (frame.temporal && (
+      frame.temporal.receiver.format !== "rgba32float" ||
+      frame.temporal.depth.format !== "depth32float" ||
+      frame.temporal.receiver.width !== frame.depth.width ||
+      frame.temporal.receiver.height !== frame.depth.height ||
+      frame.temporal.depth.width !== frame.depth.width ||
+      frame.temporal.depth.height !== frame.depth.height
+    )) {
+      throw new RangeError("Native transparent receiver requires matched motion/depth domains");
+    }
     if (
       frame.publication.transparentRoutes.some((route) => route.program.virtualTextures) &&
       !frame.virtualFeedback
@@ -146,6 +161,9 @@ export class NativeTransparency {
     encoder.copyBufferToBuffer(frame.camera, 384, state.view, 0, 64);
     encoder.copyBufferToBuffer(frame.camera, 128, state.view, 64, 64);
     encoder.copyBufferToBuffer(frame.camera, 240, state.view, 128, 12);
+    const temporalView = frame.temporal
+      ? command.allocateTransientBufferAndLoad(frame.temporal.view.buffer, GPUBufferUsage.UNIFORM)
+      : undefined;
     const clear = encoder.beginComputePass({ label: "Transparency/clear bounded layers" });
     const clearPipeline = this.clearLayers.requirePrepared();
     clear.setPipeline(clearPipeline);
@@ -160,11 +178,23 @@ export class NativeTransparency {
     clear.dispatchWorkgroups(Math.min(groups, 65535), Math.ceil(groups / 65535));
     clear.end();
     let indirectDraws = 0;
-    for (const insertion of [true, false]) {
+    const phases = frame.temporal ? ["insert", "shade", "temporal"] : ["insert", "shade"];
+    for (const phase of phases) {
+      const insertion = phase === "insert";
+      const temporal = phase === "temporal";
       frame.execution.encodePackets(command, (first) => {
         const pass = beginNativeRenderPass(command, 287, {
-          label: insertion ? "Transparency/near layer insertion" : "Transparency/native layered shading",
-          ...(insertion
+          label: temporal ? "Transparency/temporal receiver" : insertion ? "Transparency/near layer insertion" : "Transparency/native layered shading",
+          ...(temporal
+            ? {
+                colorAttachments: [{
+                  view: createNativeTextureView(frame.temporal!.receiver),
+                  loadOp: first ? ("clear" as const) : ("load" as const),
+                  storeOp: "store" as const,
+                  clearValue: [0, 0, 0, 0]
+                }]
+              }
+            : insertion
             ? {
                 colorAttachments: [
                   {
@@ -197,17 +227,25 @@ export class NativeTransparency {
                   }
                 ]
               }),
-          depthStencilAttachment: { view: createNativeTextureView(frame.depth), depthReadOnly: true }
+          depthStencilAttachment: temporal
+            ? {
+                view: createNativeTextureView(frame.temporal!.depth),
+                depthLoadOp: first ? "clear" : "load",
+                depthStoreOp: "store",
+                depthClearValue: 0
+              }
+            : { view: createNativeTextureView(frame.depth), depthReadOnly: true }
         });
         for (const [bin, route] of frame.publication.transparentRoutes.entries()) {
-          const compiled = insertion
+          const compiled = temporal ? frame.publication.temporalPipeline(bin) : insertion
             ? frame.publication.insertionPipeline(bin)
             : frame.publication.forwardPipeline(bin);
           const lightingEntries = [
             ...frame.lightingEntries,
             { binding: 4, resource: { buffer: state.shadingView } }
           ];
-          const lighting = (insertion ? route.insertion! : route.descriptor).groups[1]!.map((layout) => {
+          const descriptor = temporal ? route.temporal : insertion ? route.insertion : route.descriptor;
+          const lighting = descriptor.groups[1]!.map((layout) => {
             const entry = lightingEntries.find((entry) => entry.binding === layout.binding);
             if (!entry) {
               throw new Error(`Native transparency missing lighting binding ${layout.binding}`);
@@ -251,7 +289,8 @@ export class NativeTransparency {
               ...geometry.banks.map((buffer, bank) => ({ binding: 7 + bank, resource: { buffer } })),
               { binding: 13, resource: createNativeTextureView(frame.depth) },
               { binding: 14, resource: { buffer: state.parameters } },
-              { binding: 15, resource: { buffer: frame.layers } }
+              { binding: 15, resource: { buffer: frame.layers } },
+              ...(temporal ? [{ binding: 16, resource: { buffer: temporalView! } }] : [])
             ];
             pass.setBindGroup(0, this.groups.create(device, { layout: compiled.layouts[0]!, entries }));
             pass.setIndexBuffer(
@@ -275,7 +314,7 @@ export class NativeTransparency {
     recordNativeFact(
       encoder,
       "transparency.attachmentBytes",
-      frame.depth.width * frame.depth.height * (28 + NATIVE_OIT_LAYER_COUNT * 4)
+      frame.depth.width * frame.depth.height * (28 + NATIVE_OIT_LAYER_COUNT * 4 + (frame.temporal ? 20 : 0))
     );
   }
 

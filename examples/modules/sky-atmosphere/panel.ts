@@ -13,7 +13,59 @@ export const PANEL = {
         control("export", { label: "Export screenshot" })
       ]
     },
-    { title: "Display", expanded: true, controls: [control("debug-view", { choices: [] })] },
+    {
+      title: "Ground",
+      expanded: true,
+      controls: [
+        { key: "ground-base-color", label: "Base color", kind: "color", value: "#d8d8ce" },
+        {
+          key: "ground-roughness",
+          label: "Roughness",
+          kind: "number",
+          value: 0.87,
+          min: 0,
+          max: 1,
+          step: 0.01
+        },
+        {
+          key: "ground-metallic",
+          label: "Metallic",
+          kind: "number",
+          value: 0.07,
+          min: 0,
+          max: 1,
+          step: 0.01
+        },
+        {
+          key: "ground-grid-spacing",
+          label: "Grid spacing",
+          kind: "select",
+          value: "1",
+          choices: [
+            { value: "10", label: "10 m" },
+            { value: "1", label: "1 m" }
+          ]
+        },
+        {
+          key: "grid-background-color",
+          label: "Grid background",
+          kind: "color",
+          value: "#fcfdfe"
+        },
+        { key: "grid-minor-color", label: "Minor line", kind: "color", value: "#c9c9c9" },
+        { key: "grid-major-color", label: "Major line", kind: "color", value: "#000000" },
+        { key: "apply-grid-colors", label: "Apply grid colors", kind: "action" }
+      ]
+    },
+    {
+      title: "Geometry / visibility",
+      expanded: true,
+      controls: [
+        control("debug-view", { choices: [] }),
+        control("hzb"),
+        control("sse", { value: 0.5, min: 0.1, max: 8, step: 0.1 })
+      ]
+    },
     {
       title: "VSM",
       expanded: false,
@@ -42,10 +94,29 @@ export const PANEL = {
       title: "Sun / sky",
       expanded: false,
       controls: [
+        { key: "ibl-updates", label: "Dynamic clear-sky IBL", kind: "boolean", value: true },
+        {
+          key: "ibl-horizontal-step",
+          label: "Horizontal probe step (m)",
+          kind: "number",
+          value: 400,
+          min: 100,
+          max: 2_000,
+          step: 100
+        },
+        {
+          key: "ibl-vertical-step",
+          label: "Vertical probe step (m)",
+          kind: "number",
+          value: 20,
+          min: 5,
+          max: 200,
+          step: 5
+        },
         { key: "sun-azimuth", label: "Azimuth (°)", kind: "number", value: 125, min: 0, max: 360, step: 1 },
         { key: "sun-elevation", label: "Elevation (°)", kind: "number", value: 42, min: 5, max: 85, step: 1 },
-        control("sun", { value: 1.6, max: 3 }),
-        control("sky", { value: 1.8 }),
+        control("sun", { value: 2, max: 3 }),
+        control("sky", { value: 2.5 }),
         control("lighting-contribution", {
           choices: [
             { value: "all", label: "All lighting" },

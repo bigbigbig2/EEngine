@@ -450,6 +450,7 @@ export class Fsr3UpscalerRuntime {
       validityMask: ResourceId;
       /** Independent T&C signal; null is the constant-zero M1 specialization. */
       transparencyMask: ResourceId | null;
+      transparentReceiver?: ResourceId;
       preExposure: ResourceId;
       priorExposure: ResourceId;
       width: number;
@@ -536,6 +537,7 @@ export class Fsr3UpscalerRuntime {
       depth: input.depth,
       motion: input.motion,
       validityMask: input.validityMask,
+      transparentReceiver: input.transparentReceiver ?? defaultMask,
       constants,
       currentLuma,
       width: input.width,
@@ -592,6 +594,7 @@ export class Fsr3UpscalerRuntime {
       reactiveMask: input.reactiveMask,
       validityMask: input.validityMask,
       transparencyMask: input.transparencyMask ?? defaultMask,
+      transparentReceiver: input.transparentReceiver ?? defaultMask,
       previousAccumulation,
       currentAccumulation,
       shadingChange,

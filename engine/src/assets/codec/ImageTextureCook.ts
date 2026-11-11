@@ -155,10 +155,14 @@ export async function cookImageTexture(
       }
     }
   }
-  const sourceHashes = await Promise.all(canonical.map((input) => imageTextureHash(input.rgba)));
-  const coverageHashes = request.exactCoverage
-    ? await Promise.all(request.exactCoverage.map((input) => imageTextureHash(input.rgba)))
-    : [];
+  const sourceHashes: string[] = [];
+  for (const input of canonical) {
+    sourceHashes.push(await imageTextureHash(input.rgba));
+  }
+  const coverageHashes: string[] = [];
+  for (const input of request.exactCoverage ?? []) {
+    coverageHashes.push(await imageTextureHash(input.rgba));
+  }
   const sourceRevision = await imageTextureHash(
     new TextEncoder().encode(
       JSON.stringify({

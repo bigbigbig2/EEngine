@@ -16,6 +16,53 @@ export type PhysicalEnvironmentView = Readonly<{
   clouds: CloudSelection | null;
 }>;
 
+export const DEFAULT_CLEAR_SKY_PROBE_HORIZONTAL_STEP_METERS = 100;
+export const DEFAULT_CLEAR_SKY_PROBE_VERTICAL_STEP_METERS = 5;
+
+export function validateClearSkyProbeSpacingMeters(
+  horizontalStepMeters: number,
+  verticalStepMeters: number
+): void {
+  if (
+    !Number.isFinite(horizontalStepMeters) ||
+    horizontalStepMeters <= 0 ||
+    !Number.isFinite(verticalStepMeters) ||
+    verticalStepMeters <= 0
+  ) {
+    throw new RangeError("Clear-sky probe spacing must be positive and finite");
+  }
+}
+
+/** Stable clear-sky anchor. Horizontal planet-scale movement and a few metres
+ * of altitude do not justify rebuilding the complete IBL field. Cloud probes
+ * continue to use their exact captured camera anchor. */
+export function stableClearSkyProbeAnchor(
+  cameraPosition: readonly [number, number, number],
+  worldToUnit: number,
+  horizontalStepMeters = DEFAULT_CLEAR_SKY_PROBE_HORIZONTAL_STEP_METERS,
+  verticalStepMeters = DEFAULT_CLEAR_SKY_PROBE_VERTICAL_STEP_METERS
+): readonly [number, number, number] {
+  if (!Number.isFinite(worldToUnit) || worldToUnit <= 0) {
+    throw new RangeError("Clear-sky probe requires a positive world scale");
+  }
+  if (!cameraPosition.every(Number.isFinite)) {
+    throw new RangeError("Clear-sky probe position must be finite");
+  }
+  validateClearSkyProbeSpacingMeters(horizontalStepMeters, verticalStepMeters);
+  const metersPerWorldUnit = worldToUnit * 1000;
+  const horizontalStep = horizontalStepMeters / metersPerWorldUnit;
+  const verticalStep = verticalStepMeters / metersPerWorldUnit;
+  const quantize = (value: number, step: number): number => {
+    const result = Math.round(value / step) * step;
+    return Object.is(result, -0) ? 0 : result;
+  };
+  return [
+    quantize(cameraPosition[0], horizontalStep),
+    quantize(cameraPosition[1], verticalStep),
+    quantize(cameraPosition[2], horizontalStep)
+  ];
+}
+
 /** Production owner for the pinned Takram Earth profile. It never submits. */
 export class PhysicalEnvironmentRuntime {
   async preparePipelines(): Promise<void> {
@@ -30,9 +77,30 @@ export class PhysicalEnvironmentRuntime {
   private pendingGeneration: number | null = null;
   private pendingParameters: ArrayBuffer | null = null;
   private destroyed = false;
+  private _clearSkyProbeHorizontalStepMeters =
+    DEFAULT_CLEAR_SKY_PROBE_HORIZONTAL_STEP_METERS;
+  private _clearSkyProbeVerticalStepMeters = DEFAULT_CLEAR_SKY_PROBE_VERTICAL_STEP_METERS;
   /** Current same-encoder generation, usable before the frame commits. */
   get queryGeneration(): number {
     return this.pendingGeneration ?? this.state.active?.generation ?? 0;
+  }
+
+  get clearSkyIblUpdatesEnabled(): boolean {
+    return this.ibl.clearSkyUpdatesEnabled;
+  }
+
+  set clearSkyIblUpdatesEnabled(enabled: boolean) {
+    this.ibl.clearSkyUpdatesEnabled = enabled;
+  }
+
+  get clearSkyProbeSpacingMeters(): readonly [number, number] {
+    return [this._clearSkyProbeHorizontalStepMeters, this._clearSkyProbeVerticalStepMeters];
+  }
+
+  setClearSkyProbeSpacingMeters(horizontalStepMeters: number, verticalStepMeters: number): void {
+    validateClearSkyProbeSpacingMeters(horizontalStepMeters, verticalStepMeters);
+    this._clearSkyProbeHorizontalStepMeters = horizontalStepMeters;
+    this._clearSkyProbeVerticalStepMeters = verticalStepMeters;
   }
 
   constructor(private readonly device: GPUDevice) {
@@ -107,13 +175,22 @@ export class PhysicalEnvironmentRuntime {
       snapshot.timeSeconds,
       this.luts.views.irradiance,
     );
+    const probeAnchor =
+      clouds === null
+        ? stableClearSkyProbeAnchor(
+            cameraPosition,
+            snapshot.worldToUnit,
+            this._clearSkyProbeHorizontalStepMeters,
+            this._clearSkyProbeVerticalStepMeters
+          )
+        : cameraPosition;
     const ibl = physicalSky
       ? this.ibl.record(
           encoder,
           this.luts.views,
           this.luts.sampler,
           snapshot,
-          cameraPosition,
+          probeAnchor,
           clouds,
           scope,
           this.clouds,

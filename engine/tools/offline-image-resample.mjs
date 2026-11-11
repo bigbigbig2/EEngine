@@ -21,5 +21,5 @@ export function resampleOfflineImage(executable, scratch, input, srgb, normal) {
   }
   const output = readFileSync(target);
   if (output.length !== width * height * 4) throw new Error("Canonical resampler output size mismatch");
-  return { width, height, rgba: new Uint8Array(output) };
+  return { width, height, rgba: new Uint8Array(output.buffer, output.byteOffset, output.byteLength) };
 }

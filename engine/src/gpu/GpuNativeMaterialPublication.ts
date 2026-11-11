@@ -23,6 +23,7 @@ export interface NativeMaterialPublicationSource {
   readonly forward?: Readonly<{
     descriptor: AppearanceRenderDescriptor;
     insertion: AppearanceRenderDescriptor;
+    temporal: AppearanceRenderDescriptor;
     materialEntries: readonly GPUBindGroupEntry[];
     unlit: boolean;
   }>;
@@ -79,6 +80,7 @@ export interface NativeTransparentRoute {
   readonly unlit: boolean;
   readonly lease: AppearanceRenderLease;
   readonly insertion: AppearanceRenderDescriptor;
+  readonly temporal: AppearanceRenderDescriptor;
 }
 
 /** Pins immutable constants/programs while an already encoded query finishes.
@@ -184,6 +186,7 @@ export class GpuNativeMaterialPublication {
       if (source.forward) {
         registry.preflightRender(source.forward.descriptor);
         registry.preflightRender(source.forward.insertion);
+        registry.preflightRender(source.forward.temporal);
       } else {
         if (!source.descriptor) {
           throw new Error("Opaque publication requires its compute descriptor");
@@ -356,6 +359,7 @@ export class GpuNativeMaterialPublication {
             (candidate) =>
               JSON.stringify(candidate.descriptor) === JSON.stringify(forward.descriptor) &&
               JSON.stringify(candidate.insertion) === JSON.stringify(forward.insertion) &&
+              JSON.stringify(candidate.temporal) === JSON.stringify(forward.temporal) &&
               candidate.materialEntries.length === forward.materialEntries.length &&
               candidate.materialEntries.every(
                 (entry, i) => entry.resource === forward.materialEntries[i]!.resource
@@ -370,12 +374,14 @@ export class GpuNativeMaterialPublication {
             this.renderRouteIndices.push(this.renderLeases.length);
             this.renderLeases.push(lease);
             this.renderLeases.push(registry.acquireRender(forward.insertion));
+            this.renderLeases.push(registry.acquireRender(forward.temporal));
             transparentRoutes.push(
               Object.freeze({
                 program: source.program,
                 ...forward,
                 descriptor: structuredClone(forward.descriptor),
                 insertion: structuredClone(forward.insertion),
+                temporal: structuredClone(forward.temporal),
                 materialEntries: Object.freeze([...forward.materialEntries]),
                 lease
               })
@@ -580,6 +586,15 @@ export class GpuNativeMaterialPublication {
     const result = this.renderPipelines[index + 1];
     if (!this.transparentRoutes[route]?.insertion || !result) {
       throw new Error("Native transparency requires a complete insertion publication");
+    }
+    return result;
+  }
+
+  temporalPipeline(route: number): Awaited<AppearanceRenderLease["ready"]> {
+    this.forwardPipeline(route);
+    const result = this.renderPipelines[this.renderRouteIndices[route]! + 2];
+    if (!this.transparentRoutes[route]?.temporal || !result) {
+      throw new Error("Native transparency temporal pipeline is not ready");
     }
     return result;
   }

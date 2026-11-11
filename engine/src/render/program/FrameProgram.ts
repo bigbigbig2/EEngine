@@ -267,7 +267,7 @@ const PRODUCT_SPEC: Readonly<
     producer: "environment-resolve",
     domain: "internal-full",
     format: "r8unorm",
-    value: "final transparency and composition coverage",
+    value: "mixed receiver transparency and composition uncertainty",
     coverage: "full internal",
     invalid: "zero",
     version: "frame",
@@ -553,7 +553,7 @@ const INPUT_CONTRACTS: Readonly<
     },
     "final-transparency-mask": {
       domain: "internal-full",
-      value: "final transparency and composition coverage",
+      value: "mixed receiver transparency and composition uncertainty",
     },
     "ao-preview-radiance": {
       domain: "internal-full",

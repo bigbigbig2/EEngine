@@ -356,6 +356,7 @@ export const VSM_RESET_DEMAND_WGSL = /* wgsl */ `
 @group(0) @binding(1) var<storage, read_write> requested: array<u32>;
 @group(0) @binding(2) var<storage, read_write> priority: array<u32>;
 @group(0) @binding(3) var<storage, read_write> admitted: array<u32>;
+@group(0) @binding(4) var<storage, read_write> peak_priority: array<u32>;
 @compute @workgroup_size(64)
 fn main(@builtin(global_invocation_id) id: vec3u) {
   if (id.x >= active_words[3]) { return; }
@@ -368,6 +369,34 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
     let bit = firstTrailingBit(bits);
     bits &= bits - 1u;
     priority[word * 32u + bit] = 0u;
+    peak_priority[word * 32u + bit] = 0u;
+  }
+}
+@compute @workgroup_size(64)
+fn reset_scores(@builtin(global_invocation_id) id: vec3u) {
+  if (id.x >= active_words[3]) { return; }
+  let summaries = (arrayLength(&requested) + 31u) / 32u;
+  let word = active_words[4u + summaries + id.x];
+  var bits = requested[word];
+  while (bits != 0u) {
+    let bit = firstTrailingBit(bits);
+    bits &= bits - 1u;
+    priority[word * 32u + bit] = 0u;
+  }
+}
+@compute @workgroup_size(64)
+fn merge_scores(@builtin(global_invocation_id) id: vec3u) {
+  if (id.x >= active_words[3]) { return; }
+  let summaries = (arrayLength(&requested) + 31u) / 32u;
+  let word = active_words[4u + summaries + id.x];
+  var bits = requested[word];
+  while (bits != 0u) {
+    let bit = firstTrailingBit(bits);
+    bits &= bits - 1u;
+    let page = word * 32u + bit;
+    let score = max(peak_priority[page], priority[page]);
+    peak_priority[page] = score;
+    priority[page] = score;
   }
 }
 `;

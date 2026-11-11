@@ -36,3 +36,34 @@ test("different source image encodings/indices converge after canonical decode w
   assert.equal(exact.inputs.length, 2);
   assert.equal(exact.inputs[1].width, 1);
 });
+
+test("cold and cached provided mips preserve fractional alpha, normals and independent caller bytes", async () => {
+  for (const semantic of ["color-rgba", "normal-xy", "data-rgb"]) {
+    const width = 17;
+    const height = 9;
+    const rgba = Buffer.alloc(width * height * 4);
+    for (let pixel = 0; pixel < width * height; pixel++) {
+      rgba.set([96 + pixel % 65, 112 + pixel % 33, semantic === "normal-xy" ? 240 : pixel % 256, pixel % 256], pixel * 4);
+    }
+    const encoded = await sharp(rgba, { raw: { width, height, channels: 4 } }).png().toBuffer();
+    const task = { mimeType: "image/png", virtual: true, options: { semantic, exactAlpha: false } };
+    const cold = await prepareOfflineImage(task, encoded);
+    const expected = cold.inputs.map((input) => ({ width: input.width, height: input.height, rgba: input.rgba.slice() }));
+    assert.equal(cold.inputs.length, 5);
+    assert.equal(cold.inputs.at(-1).width, 1);
+    assert.equal(cold.inputs.at(-1).height, 1);
+    if (semantic === "color-rgba") assert.deepEqual(cold.inputs[0].rgba, new Uint8Array(rgba));
+    for (let index = 0; index < cold.inputs.length; index++) {
+      const input = cold.inputs[index];
+      assert.equal(Buffer.isBuffer(input.rgba), false);
+      const independent = input.rgba.slice();
+      independent[0] ^= 255;
+      assert.equal(input.rgba[0], expected[index].rgba[0]);
+      input.rgba.fill(0);
+    }
+    const cached = await prepareOfflineImage(task, encoded);
+    assert.equal(cached.canonicalAction, cold.canonicalAction);
+    assert.deepEqual(cached.inputs, expected);
+    assert.equal(cached.canonicalToolHash, cold.canonicalToolHash);
+  }
+});

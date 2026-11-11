@@ -916,6 +916,13 @@ export class GpuNativeMaterialScene {
               vsmFilter: this.vsmFilter,
               layers: "insert",
             }),
+            temporal: nativeTransparencyDescriptor(source.program, bindings[index]!.layoutEntries, {
+              provoking: !this.graphics.device.features.has("primitive-index" as GPUFeatureName),
+              unlit: true,
+              physical: false,
+              vsmFilter: this.vsmFilter,
+              layers: "temporal",
+            }),
             materialEntries: bindings[index]!.entries,
             unlit: this.materialProfiles[index]!.unlit,
           },

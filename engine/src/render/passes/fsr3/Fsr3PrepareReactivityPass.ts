@@ -27,6 +27,7 @@ ${FSR3_UPSCALER_CONSTANTS_WGSL}
 @group(0) @binding(12) var new_locks: texture_storage_2d<r8unorm, write>;
 @group(0) @binding(13) var current_accumulation: texture_storage_2d<r8unorm, write>;
 @group(0) @binding(14) var temporal_mask: texture_2d<f32>;
+@group(0) @binding(15) var transparent_receiver: texture_2d<f32>;
 
 fn clamp_load(pixel: vec2i, offset: vec2i, size: vec2i) -> vec2i {
   return clamp(pixel + offset, vec2i(0), size - vec2i(1));
@@ -188,7 +189,9 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
   // Hard replacement/invalid motion is local disocclusion, never a dilated
   // shading-change signal. Native mask G/B carries these separate contracts.
   let temporal_facts = textureLoad(temporal_mask, pixel, 0);
-  let hard_invalid = temporal_facts.y < 0.5 || temporal_facts.z > 0.5;
+  let foreground = textureLoad(transparent_receiver, pixel, 0);
+  let hard_invalid = select(temporal_facts.y < 0.5 || temporal_facts.z > 0.5,
+    (foreground.w < 0.0), foreground.z > 0.0 && abs(foreground.w) > 0.0);
   let disocclusion = max(compute_disocclusion(uv, motion, view_depth(depth)), select(0.0, 1.0, hard_invalid));
   let shading_uv = clamp_uv(uv - constants.jitter_offset / vec2f(constants.render_size),
     constants.render_size / 2, textureDimensions(shading_change));
@@ -266,6 +269,7 @@ export class Fsr3PrepareReactivityPass {
           storageTexture: { access: "write-only", format: "r8unorm" },
         },
         { binding: 14, visibility: GPUShaderStage.COMPUTE, texture: { sampleType: "float" } },
+        { binding: 15, visibility: GPUShaderStage.COMPUTE, texture: { sampleType: "unfilterable-float" } },
       ],
     });
     this.pipeline = new PreparedComputePipeline(device, {
@@ -283,6 +287,7 @@ export class Fsr3PrepareReactivityPass {
       dilatedDepth: ResourceId;
       reactiveMask: ResourceId;
       validityMask: ResourceId;
+      transparentReceiver: ResourceId;
       transparencyMask: ResourceId;
       previousAccumulation: ResourceId;
       currentAccumulation: ResourceId;
@@ -324,6 +329,7 @@ export class Fsr3PrepareReactivityPass {
           { binding: 12, resource: locks },
           { binding: 13, resource: resolveTextureView(resources.get(data.currentAccumulation)) },
           { binding: 14, resource: resolveTextureView(resources.get(data.validityMask)) },
+          { binding: 15, resource: resolveTextureView(resources.get(data.transparentReceiver)) },
         ],
       });
       const pass = beginNativeComputePass(command, 177, { label: "FSR3 Prepare Reactivity" });
@@ -355,6 +361,7 @@ export class Fsr3PrepareReactivityPass {
       input.dilatedDepth,
       input.reactiveMask,
       input.validityMask,
+      input.transparentReceiver,
       input.transparencyMask,
       input.previousAccumulation,
       input.shadingChange,

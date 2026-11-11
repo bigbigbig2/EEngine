@@ -35,6 +35,8 @@ import { VSM_DEFAULT_SETTINGS, VSM_DEBUG_VIEWS, effectiveVsmFilterMode } from ".
 import { VSM_FILTER_MODES, VSM_FILTER_NOISE_PHASES } from "../../gpu/GpuVsmFilterAbi.js";
 
 export interface VsmReceiverDemandInputs {
+  readonly viewIdentity?: object;
+  readonly viewState?: readonly number[];
   readonly media?: ResourceId;
   readonly transparentCapacity?: number;
   readonly transparentExecution?: ViewGeometryExecution;
@@ -158,6 +160,8 @@ export class VsmReceiverDemandPass {
       this.transparentPipeline.prepare(),
       this.transparentPrepare.prepare(),
       this.resetPipeline.prepare(),
+      this.resetScores.prepare(),
+      this.mergeScores.prepare(),
       this.compactPipeline.prepare()
     ]);
   }
@@ -171,11 +175,17 @@ export class VsmReceiverDemandPass {
   private readonly transparentPipeline: PreparedComputePipeline;
   private readonly coarsePipeline: PreparedComputePipeline;
   private readonly resetPipeline: PreparedComputePipeline;
+  private readonly resetScores: PreparedComputePipeline;
+  private readonly mergeScores: PreparedComputePipeline;
   private readonly compactPipeline: PreparedComputePipeline;
   private readonly compactConstants: GPUBuffer;
   private readonly compactWords = new Uint32Array(VSM_RESIDENCY_CONSTANT_BYTES / 4);
   private readonly bindGroups = new GpuBindGroupCache(8);
   private diagnosticWorkgroups: GPUBuffer | null = null;
+  private readonly submittedViews = new WeakMap<VsmResources, {
+    readonly view: object;
+    readonly state: readonly number[];
+  }>();
 
   constructor(
     private readonly device: GPUDevice,
@@ -281,6 +291,16 @@ export class VsmReceiverDemandPass {
       layout: "auto",
       compute: { module: device.createShaderModule({ code: VSM_RESET_DEMAND_WGSL }), entryPoint: "main" }
     });
+    this.resetScores = new PreparedComputePipeline(device, {
+      label: "VSM/reset current receiver scores",
+      layout: "auto",
+      compute: { module: device.createShaderModule({ code: VSM_RESET_DEMAND_WGSL }), entryPoint: "reset_scores" }
+    });
+    this.mergeScores = new PreparedComputePipeline(device, {
+      label: "VSM/merge complete receiver support",
+      layout: "auto",
+      compute: { module: device.createShaderModule({ code: VSM_RESET_DEMAND_WGSL }), entryPoint: "merge_scores" }
+    });
     this.coarsePipeline = new PreparedComputePipeline(device, {
       label: "VSM/complete coarse coverage",
       layout: device.createPipelineLayout({ bindGroupLayouts: [this.layout] }),
@@ -360,6 +380,11 @@ export class VsmReceiverDemandPass {
       { kind: "imported" },
       input.resources.getBuffer("receiverPriority")!
     );
+    const peakPriority = graph.import_resource(
+      "VSM/receiver phase peak priority",
+      { kind: "imported" },
+      input.resources.getBuffer("receiverPeakPriority")!
+    );
     if (!input.resources.pageConstants) {
       throw new Error("VSM sampling constants are unavailable");
     }
@@ -405,7 +430,12 @@ export class VsmReceiverDemandPass {
       const command = context.encoder as GPUCommandContext;
       const demandBuffer = resources.get(demand) as GPUBuffer;
       const priorityBuffer = resources.get(priority) as GPUBuffer;
-      if (!input.accumulate) {
+      const view = input.viewIdentity;
+      const state = input.viewState;
+      const submitted = this.submittedViews.get(input.resources);
+      const unchanged = state !== undefined && submitted !== undefined && submitted.view === view &&
+        state.length === submitted.state.length && state.every((value, index) => value === submitted.state[index]);
+      if (!input.accumulate && !unchanged) {
         const activeBuffer = resources.get(activeWords) as GPUBuffer;
         const reset = beginNativeComputePass(command, 209, { label: "VSM/reset previous demand" });
         const pipeline = this.resetPipeline.requirePrepared();
@@ -414,7 +444,8 @@ export class VsmReceiverDemandPass {
           0,
           this.bindGroups.create(this.device, {
             layout: pipeline.getBindGroupLayout(0),
-            entries: [activeBuffer, demandBuffer, priorityBuffer, resources.get(admitted) as GPUBuffer].map(
+            entries: [activeBuffer, demandBuffer, priorityBuffer, resources.get(admitted) as GPUBuffer,
+              resources.get(peakPriority) as GPUBuffer].map(
               (buffer, binding) => ({ binding, resource: { buffer } })
             )
           })
@@ -427,6 +458,18 @@ export class VsmReceiverDemandPass {
           0,
           (4 + Math.ceil(Math.ceil(profile.virtualEntryCount / 32) / 32)) * 4
         );
+      } else if (!input.accumulate) {
+        const pipeline = this.resetScores.requirePrepared();
+        const activeBuffer = resources.get(activeWords) as GPUBuffer;
+        const reset = beginNativeComputePass(command, 209, { label: "VSM/reset current scores" });
+        reset.setPipeline(pipeline);
+        reset.setBindGroup(0, this.bindGroups.create(this.device, {
+          layout: pipeline.getBindGroupLayout(0),
+          entries: [activeBuffer, demandBuffer, priorityBuffer].map((buffer, binding) =>
+            ({ binding, resource: { buffer } }))
+        }));
+        reset.dispatchWorkgroupsIndirect(activeBuffer, 0);
+        reset.end();
       }
       const group = this.bindGroups.create(this.device, {
         layout: this.layout,
@@ -549,6 +592,28 @@ export class VsmReceiverDemandPass {
       );
       compact.dispatchWorkgroups(1);
       compact.end();
+      const mergePipeline = this.mergeScores.requirePrepared();
+      const merge = beginNativeComputePass(command, 209, { label: "VSM/stable receiver score support" });
+      merge.setPipeline(mergePipeline);
+      merge.setBindGroup(0, this.bindGroups.create(this.device, {
+        layout: mergePipeline.getBindGroupLayout(0),
+        entries: [
+          { binding: 0, resource: { buffer: resources.get(activeWords) as GPUBuffer } },
+          { binding: 1, resource: { buffer: demandBuffer } },
+          { binding: 2, resource: { buffer: priorityBuffer } },
+          { binding: 4, resource: { buffer: resources.get(peakPriority) as GPUBuffer } }
+        ]
+      }));
+      merge.dispatchWorkgroupsIndirect(resources.get(activeWords) as GPUBuffer, 0);
+      merge.end();
+      const owner = input.resources;
+      command.onFinished.addOne(() => {
+        if (view !== undefined && state !== undefined) {
+          this.submittedViews.set(owner, { view, state });
+        } else {
+          this.submittedViews.delete(owner);
+        }
+      });
     });
     produce.read(currentConstants);
     produce.read(input.camera);
@@ -564,6 +629,7 @@ export class VsmReceiverDemandPass {
     }
     produce.write(activeWords);
     produce.write(admitted);
+    produce.write(peakPriority);
     const producedDemand = produce.write(demand);
     const producedPriority = produce.write(priority);
     if (diagnostic !== undefined) {

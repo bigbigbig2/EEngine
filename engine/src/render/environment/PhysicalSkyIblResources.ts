@@ -108,16 +108,29 @@ export class PhysicalSkyIblResources {
   private readonly selectedScopes = new Set<object>();
   private cloudOwner: CloudResources | null = null;
   private lastDone: Promise<unknown> = Promise.resolve();
+  private _clearSkyUpdatesEnabled = true;
   get evidence() {
     return {
       scopes: this.scopes.size,
       pending: [...this.scopes.values()].filter((s) => s.job).length,
+      clearSkyUpdatesEnabled: this._clearSkyUpdatesEnabled,
       generations: [...this.scopes.values()].map((s) => ({
         time: s.time,
         stage: s.job?.stage ?? null,
         sampledTime: s.job?.time ?? null
       }))
     };
+  }
+
+  get clearSkyUpdatesEnabled(): boolean {
+    return this._clearSkyUpdatesEnabled;
+  }
+
+  set clearSkyUpdatesEnabled(enabled: boolean) {
+    if (this._clearSkyUpdatesEnabled === enabled) {
+      return;
+    }
+    this._clearSkyUpdatesEnabled = enabled;
   }
 
   get ready(): boolean {
@@ -232,6 +245,15 @@ export class PhysicalSkyIblResources {
       );
     if (this.destroyed) {
       throw new Error("Physical sky IBL resources are destroyed");
+    }
+    if (!this._clearSkyUpdatesEnabled && this.active !== null) {
+      if (!this.pending.includes(this.active)) {
+        if (this.pending.length >= SKY_CACHE_CAPACITY) {
+          throw new RangeError("Physical sky batch exceeds four admitted probe scopes");
+        }
+        this.pending.push(this.active);
+      }
+      return this.selection(this.active);
     }
     const probeData = new Float32Array([
       ...snapshot.sunDirectionWorld,

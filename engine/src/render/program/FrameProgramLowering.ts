@@ -304,6 +304,23 @@ function compileSceneGraph(
       owners.vsmReceiverDemand.addToGraph(
         graph,
         bind("vsm-receiver-job", (bindings) => ({
+          viewIdentity: bindings.view,
+          viewState: request.fog || bindings.vsmAccumulateViews ? undefined : [
+            ...bindings.camera.viewMatrix,
+            bindings.camera.fovRadians, bindings.camera.aspect, bindings.camera.near, bindings.camera.far,
+            bindings.sceneRevision, bindings.instanceRevision,
+            bindings.vsmGeneration.generation, bindings.vsmGeneration.projectionEpoch,
+            bindings.vsmGeneration.casterRevision,
+            bindings.view.environment.scene.renderSourceRevision,
+            ...vsmFrame.lightView, ...vsmFrame.clipOriginExtent.flat(),
+            vsmFrame.settings?.filterMode === "point" ? 0 :
+              vsmFrame.settings?.filterMode === "soft-pcss" ? 2 : 1,
+            vsmFrame.settings?.lightSize ?? 1,
+            vsmFrame.settings?.clipSelectionBias ?? 1,
+            vsmFrame.settings?.clipTransitionRatio ?? 0.16,
+            vsmFrame.settings?.filterRadiusTexels ?? 1.5,
+            result.frame.domain.width, result.frame.domain.height
+          ],
           media: request.fog ? fogResource : undefined,
           transparentExecution: request.hasTransparency
             ? bindings.job.prepared.execution.transparent!
@@ -1341,7 +1358,14 @@ function compileSceneGraph(
     reflectedHdr = corrected;
   }
   let oit:
-    | { accumulation: ResourceId; reveal: ResourceId; nearColor: ResourceId; layers: ResourceId }
+    | {
+        accumulation: ResourceId;
+        reveal: ResourceId;
+        nearColor: ResourceId;
+        layers: ResourceId;
+        receiver?: ResourceId;
+        receiverDepth?: ResourceId;
+      }
     | undefined;
   if (request.hasTransparency) {
     const transparent = graph.withStage("transparency", "NativeTransparency", () =>
@@ -1394,6 +1418,11 @@ function compileSceneGraph(
           reveal: texture(oit!.reveal),
           nearColor: texture(oit!.nearColor),
           layers: resources.get(oit!.layers) as GPUBuffer,
+          temporal: temporalPolicy === "bypass" ? undefined : {
+            receiver: texture(oit!.receiver!),
+            depth: texture(oit!.receiverDepth!),
+            view: frame.temporalSeed.frame.view
+          },
           lightingEntries: entries,
           virtualFeedback: frame.virtualTextures?.frameFeedback
         });
@@ -1418,6 +1447,17 @@ function compileSceneGraph(
         usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_SRC
       })
     };
+    if (temporalPolicy !== "bypass") {
+      oit.receiver = target("Transparency/temporal receiver", "rgba32float");
+      oit.receiverDepth = transparent.create("Transparency/temporal receiver depth", {
+        kind: "transient_texture",
+        width: request.internalWidth,
+        height: request.internalHeight,
+        format: "depth32float",
+        domain: "internal-full",
+        usage: GPUTextureUsage.RENDER_ATTACHMENT
+      });
+    }
     for (const id of [
       cameraBuffer,
       result.frame.depth,
@@ -1579,6 +1619,7 @@ function compileSceneGraph(
           reactiveMask: finalTemporal?.output ?? temporalMask!,
           validityMask: finalTemporal?.output ?? temporalMask!,
           transparencyMask: finalTemporal?.transparency ?? null,
+          transparentReceiver: oit?.receiver,
           preExposure: reconstructionExposure,
           priorExposure: reconstructionPriorExposure,
           width: result.frame.domain.width,

@@ -246,7 +246,7 @@ fn native_visibility_fragment(fragment: NativeVisibilityVertex${provoking ? "" :
     read(0, provoking ? 1 : 3),
     read(1, 1),
     read(2, 1),
-    read(3, 1),
+    read(3, forward ? 3 : 1),
     uniform(4, 3, 160),
     uniform(5, 3, 16),
     read(6, provoking ? 1 : 3)

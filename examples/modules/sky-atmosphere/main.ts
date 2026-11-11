@@ -1,6 +1,7 @@
 import { observeRendererControls } from "../../shared/renderer-control-observation.ts";
 import { PANEL } from "./panel.ts";
 import { ExampleControls } from "../../shared/example-controls.ts";
+import { exampleImageKernels } from "../../shared/image-kernels";
 import {
   OrbitControls,
   PerspectiveCamera,
@@ -10,9 +11,13 @@ import {
   type VsmSettings
 } from "../../../engine/src/index.ts";
 import { mountDemoDevTools } from "../../shared/devtools-host.ts";
+import { loadCookedScene } from "../../lib/cooked-scene.ts";
 import {
   createSkyScene,
+  GROUND_SCENE_DEFAULTS,
   SKY_SCENE_DEFAULTS,
+  type GroundGridSpacingMeters,
+  type GroundSceneSettings,
   type LightingDiagnostic,
   type SkySceneSettings
 } from "./scene.ts";
@@ -43,32 +48,49 @@ ui.output("diagnostics");
 ui.output("dirty");
 
 const sceneState: Mutable<SkySceneSettings> = { ...SKY_SCENE_DEFAULTS };
+const groundState: Mutable<GroundSceneSettings> = { ...GROUND_SCENE_DEFAULTS };
 const vsmState: Mutable<VsmSettings> = { ...VSM_DEFAULT_SETTINGS };
 const quality = {
   antiAliasing: true,
   cameraJitter: true
 };
+const geometry = {
+  hzb: true,
+  sse: 0.5
+};
+const environment = {
+  dynamicClearSkyIblUpdates: true,
+  clearSkyProbeHorizontalStepMeters: 400,
+  clearSkyProbeVerticalStepMeters: 20
+};
 let renderScale = 0.7;
 const query = new URLSearchParams(location.search);
 const autoExposure = query.get("exposure") === "auto";
 const fixedExposure = Number(query.get("fixedExposure") ?? 3.2);
+const DEFAULT_CAMERA_POSITION = Object.freeze({ x: 4.4, y: 2.6, z: 7.2 });
+const DEFAULT_CAMERA_TARGET = Object.freeze({ x: 0, y: 0.5, z: 0.25 });
 const camera = new PerspectiveCamera();
-camera.fovDegrees = 55;
-camera.near = 0.25;
-camera.far = 1_000;
-camera.position.set(72, 38, 92);
-camera.lookAt({ x: 0, y: 12, z: 0 });
+camera.fovDegrees = 60;
+camera.near = 0.1;
+camera.far = 500;
+camera.position.set(DEFAULT_CAMERA_POSITION.x, DEFAULT_CAMERA_POSITION.y, DEFAULT_CAMERA_POSITION.z);
+camera.lookAt(DEFAULT_CAMERA_TARGET);
 const orbit = new OrbitControls(camera, canvas);
-orbit.target.set(0, 12, 0);
-orbit.minDistance = 8;
-orbit.maxDistance = 600;
+orbit.target.copy(DEFAULT_CAMERA_TARGET);
+orbit.minDistance = 1.5;
+orbit.maxDistance = 80;
 orbit.maxPolarAngle = Math.PI * 0.49;
 orbit.enableDamping = true;
 orbit.dampingFactor = 0.08;
+orbit.reset();
 orbit.stopListenToKeyEvents();
 
 let renderer: Renderer | undefined;
 let skyScene: ReturnType<typeof createSkyScene> | undefined;
+let cookedScene: Awaited<ReturnType<typeof loadCookedScene>> | undefined;
+const abort = new AbortController();
+let closing: Promise<void> | undefined;
+let groundGridSpacingMeters: GroundGridSpacingMeters = 1;
 let disposed = false;
 let running = false;
 let lastTime = performance.now();
@@ -82,6 +104,7 @@ function setPhase(text: string): void {
 }
 
 function fail(reason: unknown): void {
+  if (disposed) return;
   const message = reason instanceof Error ? reason.message : String(reason);
   running = false;
   ui.text("error", message);
@@ -127,11 +150,24 @@ function syncRendererSettings(): void {
   renderer.fsr3_enabled = quality.antiAliasing;
   renderer.temporal_jitter_enabled = quality.cameraJitter;
   renderer.render_debug_view = ui.value("debug-view") as RenderDebugViewName;
+  renderer.packed_visibility_hzb_enabled = geometry.hzb;
+  renderer.packed_visibility_sse_threshold = geometry.sse;
+  renderer.physical_clear_sky_ibl_updates_enabled = environment.dynamicClearSkyIblUpdates;
+  renderer.setPhysicalClearSkyProbeSpacingMeters(
+    environment.clearSkyProbeHorizontalStepMeters,
+    environment.clearSkyProbeVerticalStepMeters
+  );
 }
 
 function applySettings(): void {
   skyScene?.apply(sceneState);
   syncRendererSettings();
+  ui.text("dirty", "已应用");
+}
+
+function applyGroundMaterial(): void {
+  skyScene?.setGroundMaterial(groundState);
+  renderer?.invalidateTemporalHistory();
   ui.text("dirty", "已应用");
 }
 
@@ -160,10 +196,21 @@ function setQuality(key: keyof typeof quality, checked: boolean): void {
 function report(): Record<string, unknown> {
   return {
     example: "sky-atmosphere",
-    design: "Mesa Commons / new module scene",
+    design: "Mesa Commons / material study",
     source: import.meta.url,
-    scene: sceneState,
+    scene: {
+      ...sceneState,
+      groundGridSpacingMeters,
+      ground: { ...groundState }
+    },
     metadata: skyScene?.metadata ?? null,
+    assetRelease: cookedScene
+      ? {
+          releaseId: cookedScene.releaseId,
+          framing: cookedScene.framing,
+          initialization: cookedScene.initialization
+        }
+      : null,
     camera: {
       position: { x: camera.position.x, y: camera.position.y, z: camera.position.z },
       target: { x: orbit.target.x, y: orbit.target.y, z: orbit.target.z }
@@ -177,6 +224,21 @@ function report(): Record<string, unknown> {
       ...quality,
       renderScale,
       jitterActive: renderer?.temporalJitterActive ?? false
+    },
+    geometry: {
+      hzb: renderer?.packed_visibility_hzb_enabled ?? geometry.hzb,
+      sse: renderer?.packed_visibility_sse_threshold ?? geometry.sse,
+      debugView: renderer?.render_debug_view ?? "none",
+      instances: skyScene?.metadata.instances ?? null,
+      triangles: skyScene?.metadata.triangles ?? null
+    },
+    environment: {
+      dynamicClearSkyIblUpdates:
+        renderer?.physical_clear_sky_ibl_updates_enabled ?? environment.dynamicClearSkyIblUpdates,
+      clearSkyProbeSpacingMeters: renderer?.physical_clear_sky_probe_spacing_meters ?? [
+        environment.clearSkyProbeHorizontalStepMeters,
+        environment.clearSkyProbeVerticalStepMeters
+      ]
     },
     resolution: renderer?.resolutionEvidence() ?? null,
     submission: renderer?.frameSubmissionEvidence() ?? null,
@@ -205,6 +267,41 @@ function frame(time: number): void {
 }
 
 function wireControls(): void {
+  ui.onChange("ground-grid-spacing", () => {
+    groundGridSpacingMeters = Number(ui.value("ground-grid-spacing")) as GroundGridSpacingMeters;
+    skyScene?.setGroundGridSpacing(groundGridSpacingMeters);
+    renderer?.invalidateTemporalHistory();
+    ui.text("dirty", "已应用");
+  });
+  ui.onChange("ground-base-color", () => {
+    groundState.baseColor = ui.value("ground-base-color");
+    applyGroundMaterial();
+  });
+  ui.onChange("ground-roughness", () => {
+    if (!ui.validate("ground-roughness")) return;
+    groundState.roughness = ui.number("ground-roughness");
+    applyGroundMaterial();
+  });
+  ui.onChange("ground-metallic", () => {
+    if (!ui.validate("ground-metallic")) return;
+    groundState.metallic = ui.number("ground-metallic");
+    applyGroundMaterial();
+  });
+  for (const [controlId, property] of [
+    ["grid-background-color", "gridBackgroundColor"],
+    ["grid-minor-color", "gridMinorColor"],
+    ["grid-major-color", "gridMajorColor"]
+  ] as const) {
+    ui.onChange(controlId, () => {
+      groundState[property] = ui.value(controlId);
+      ui.text("dirty", "网格颜色待应用");
+    });
+  }
+  ui.onAction("apply-grid-colors", () => {
+    skyScene?.setGroundGridColors(groundState);
+    renderer?.invalidateTemporalHistory();
+    ui.text("dirty", "已应用");
+  });
   bindRange("sun-azimuth", sceneState, "sunAzimuth", 1);
   bindRange("sun-elevation", sceneState, "sunElevation", 1);
   bindRange("sun", sceneState, "sunScale");
@@ -222,6 +319,36 @@ function wireControls(): void {
     applySettings();
   });
   ui.onChange("debug-view", syncRendererSettings);
+  ui.onChange("hzb", () => {
+    geometry.hzb = ui.flag("hzb");
+    syncRendererSettings();
+    renderer?.invalidateTemporalHistory();
+    ui.text("dirty", "已应用");
+  });
+  ui.onChange("sse", () => {
+    if (!ui.validate("sse")) return;
+    geometry.sse = ui.number("sse");
+    syncRendererSettings();
+    renderer?.invalidateTemporalHistory();
+    ui.text("dirty", "已应用");
+  });
+  ui.onChange("ibl-updates", () => {
+    environment.dynamicClearSkyIblUpdates = ui.flag("ibl-updates");
+    syncRendererSettings();
+    ui.text("dirty", "已应用");
+  });
+  ui.onChange("ibl-horizontal-step", () => {
+    if (!ui.validate("ibl-horizontal-step")) return;
+    environment.clearSkyProbeHorizontalStepMeters = ui.number("ibl-horizontal-step");
+    syncRendererSettings();
+    ui.text("dirty", "已应用");
+  });
+  ui.onChange("ibl-vertical-step", () => {
+    if (!ui.validate("ibl-vertical-step")) return;
+    environment.clearSkyProbeVerticalStepMeters = ui.number("ibl-vertical-step");
+    syncRendererSettings();
+    ui.text("dirty", "已应用");
+  });
   ui.onChange("vsm", () => {
     syncRendererSettings();
   });
@@ -251,9 +378,10 @@ function wireControls(): void {
     syncRendererSettings();
   });
   ui.onAction("frame-scene", () => {
-    camera.position.set(72, 38, 92);
-    camera.lookAt({ x: 0, y: 12, z: 0 });
-    orbit.target.set(0, 12, 0);
+    camera.position.set(DEFAULT_CAMERA_POSITION.x, DEFAULT_CAMERA_POSITION.y, DEFAULT_CAMERA_POSITION.z);
+    camera.lookAt(DEFAULT_CAMERA_TARGET);
+    orbit.target.copy(DEFAULT_CAMERA_TARGET);
+    orbit.reset();
     renderer?.invalidateTemporalHistory();
   });
   ui.onAction("fullscreen", () => {
@@ -285,6 +413,29 @@ function wireControls(): void {
     location.assign(next.href);
   });
   window.addEventListener("resize", resize);
+  ui.status(
+    "geometry-summary",
+    "sse",
+    () =>
+      `${skyScene?.metadata.instances ?? "--"} instances · ${skyScene?.metadata.triangles ?? "--"} triangles · HZB ${
+        (renderer?.packed_visibility_hzb_enabled ?? geometry.hzb) ? "on" : "off"
+      } · LOD SSE ${(renderer?.packed_visibility_sse_threshold ?? geometry.sse).toFixed(1)} px`
+  );
+  ui.status(
+    "material-summary",
+    "hzb",
+    () =>
+      "Ground texture: offline PNG transport → Spark BC7 GPU · Spheres: roughness 0.03→0.92 · metallic 0→1"
+  );
+  ui.status("ibl-summary", "ibl-updates", () => {
+    const [horizontalStepMeters, verticalStepMeters] = renderer?.physical_clear_sky_probe_spacing_meters ?? [
+      environment.clearSkyProbeHorizontalStepMeters,
+      environment.clearSkyProbeVerticalStepMeters
+    ];
+    return (renderer?.physical_clear_sky_ibl_updates_enabled ?? environment.dynamicClearSkyIblUpdates)
+      ? `Dynamic clear-sky IBL: on · ${horizontalStepMeters}m × ${verticalStepMeters}m probe grid`
+      : "Dynamic clear-sky IBL: frozen · reuses the last committed probe";
+  });
 }
 
 function syncVsmInputs(): void {
@@ -307,10 +458,14 @@ async function start(): Promise<void> {
   if (!context) throw new Error("无法创建 WebGPU canvas context");
   skyScene = createSkyScene();
   wireControls();
+  setPhase("准备图像编码内核…");
+  const imageTextureKernels = await exampleImageKernels();
+  if (disposed) return;
   setPhase("初始化 WebGPU…");
   renderer = new Renderer({
     autoExposure,
     fixedExposure,
+    imageTextureKernels,
     enableVsm: true,
     enablePhysicalEnvironment: true,
     ambientOcclusion: {
@@ -319,14 +474,33 @@ async function start(): Promise<void> {
     renderScale,
     requiredLimits: { maxStorageBuffersPerShaderStage: 16 }
   });
+  renderer.packed_visibility_hzb_enabled = geometry.hzb;
+  renderer.packed_visibility_sse_threshold = geometry.sse;
   renderer.bloom_enabled = false;
   await renderer.initialize({ context });
   const disposeTools = await mountDemoDevTools(renderer);
   ui.panel.onDispose(disposeTools);
   resize();
   applySettings();
-  setPhase("准备程序化场景…");
-  await renderer.prepare(skyScene.scene);
+  setPhase("加载离线 Cook 资产…");
+  cookedScene = await loadCookedScene(
+    renderer,
+    skyScene.scene,
+    new URL("./assets/cooked/", location.href).href,
+    abort.signal,
+    setPhase,
+    1024 ** 3
+  );
+  if (disposed) {
+    await cookedScene.dispose();
+    return;
+  }
+  skyScene.attachMaterials(cookedScene.materials);
+  renderer.invalidateTemporalHistory();
+  skyScene.setOfflineMetadata({
+    instances: cookedScene.manifest.placements,
+    triangles: cookedScene.manifest.sourceTriangles
+  });
   running = true;
   setPhase(`就绪 · ${skyScene.metadata.instances} 个实例 / ${skyScene.metadata.triangles} 三角形`);
   refreshDiagnostics();
@@ -334,16 +508,20 @@ async function start(): Promise<void> {
   requestAnimationFrame(frame);
 }
 
-window.addEventListener(
-  "pagehide",
-  () => {
-    disposed = true;
-    running = false;
-    orbit.dispose();
+function dispose(): Promise<void> {
+  if (closing) return closing;
+  disposed = true;
+  running = false;
+  abort.abort();
+  orbit.dispose();
+  closing = (async () => {
+    await cookedScene?.dispose();
     renderer?.destroy();
-  },
-  { once: true }
-);
+  })();
+  return closing;
+}
+
+window.addEventListener("pagehide", () => void dispose(), { once: true });
 
 void start()
   .then(() => observeRendererControls(ui, () => renderer))

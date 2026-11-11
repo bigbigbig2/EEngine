@@ -26,6 +26,15 @@ ${FSR3_UPSCALER_CONSTANTS_WGSL}
 @group(0) @binding(7) var current_luma: texture_storage_2d<r16float, write>;
 @group(0) @binding(8) var<storage, read_write> reconstructed_depth: array<atomic<u32>>;
 @group(0) @binding(9) var input_validity: texture_2d<f32>;
+@group(0) @binding(10) var transparent_receiver: texture_2d<f32>;
+
+fn receiver(pixel: vec2i) -> vec4f {
+  let opaque = vec4f(textureLoad(input_motion, pixel, 0).xy, textureLoad(input_depth, pixel, 0),
+    textureLoad(input_validity, pixel, 0).y);
+  let foreground = textureLoad(transparent_receiver, pixel, 0);
+  return select(opaque, vec4f(foreground.xyz, select(0.0, 1.0, foreground.w > 0.0)),
+    abs(foreground.w) > 0.0 && foreground.z > opaque.z);
+}
 
 fn on_screen(p: vec2i) -> bool {
   return all(p >= vec2i(0)) && all(p < constants.render_size);
@@ -50,13 +59,13 @@ fn find_depth_extents(pixel: vec2i) -> DepthExtents {
     vec2i(-1, 0), vec2i(-1, 1), vec2i(1, 1),
     vec2i(-1, -1), vec2i(1, -1));
   var extents: DepthExtents;
-  extents.nearest = textureLoad(input_depth, pixel, 0);
+  extents.nearest = receiver(pixel).z;
   extents.farthest = extents.nearest;
   extents.nearest_coord = pixel;
   for (var i = 1; i < 9; i++) {
     let sample_pos = pixel + offsets[i];
     if (on_screen(sample_pos)) {
-      let sample_depth = textureLoad(input_depth, sample_pos, 0);
+      let sample_depth = receiver(sample_pos).z;
       if (sample_depth > extents.nearest) {
         extents.farthest = min(extents.farthest, sample_depth);
         extents.nearest = sample_depth;
@@ -98,8 +107,9 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
   let pixel = vec2i(id.xy);
   if (!on_screen(pixel)) { return; }
   let extents = find_depth_extents(pixel);
-  let motion_valid = textureLoad(input_validity, extents.nearest_coord, 0).y > 0.5;
-  var motion = textureLoad(input_motion, extents.nearest_coord, 0).xy *
+  let selected = receiver(extents.nearest_coord);
+  let motion_valid = selected.w > 0.5;
+  var motion = selected.xy *
     constants.motion_vector_scale - constants.motion_vector_jitter_cancellation;
   if (!motion_valid) { motion = vec2f(0.0); }
   if (motion_valid) { reconstruct_previous_depth(pixel, extents.nearest, motion); }
@@ -164,6 +174,7 @@ export class Fsr3PrepareInputsPass {
         },
         { binding: 8, visibility: GPUShaderStage.COMPUTE, buffer: { type: "storage" } },
         { binding: 9, visibility: GPUShaderStage.COMPUTE, texture: { sampleType: "float" } },
+        { binding: 10, visibility: GPUShaderStage.COMPUTE, texture: { sampleType: "unfilterable-float" } },
       ],
     });
     this.pipeline = new PreparedComputePipeline(device, {
@@ -180,6 +191,7 @@ export class Fsr3PrepareInputsPass {
       depth: ResourceId;
       motion: ResourceId;
       validityMask: ResourceId;
+      transparentReceiver: ResourceId;
       constants: ResourceId;
       currentLuma?: ResourceId;
       width: number;
@@ -212,6 +224,7 @@ export class Fsr3PrepareInputsPass {
           { binding: 7, resource: resolveTextureView(resources.get(output.currentLuma)) },
           { binding: 8, resource: { buffer: reconstructed } },
           { binding: 9, resource: resolveTextureView(resources.get(data.validityMask)) },
+          { binding: 10, resource: resolveTextureView(resources.get(data.transparentReceiver)) },
         ],
       });
       const pass = beginNativeComputePass(command, 175, { label: "FSR3 Prepare Inputs" });
@@ -247,6 +260,7 @@ export class Fsr3PrepareInputsPass {
     builder.read(input.depth);
     builder.read(input.motion);
     builder.read(input.validityMask);
+    builder.read(input.transparentReceiver);
     builder.read(input.constants);
     return output;
   }

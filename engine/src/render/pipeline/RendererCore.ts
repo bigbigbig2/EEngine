@@ -103,8 +103,11 @@ import { prepareMaterialTextureProducts } from "../../assets/PcMaterialTextures.
 import { compileCanonicalMaterial, materialCoverageMode } from "../../material/CanonicalMaterial.js";
 import type { GraphicsMemoryEvidence, GraphicsOwnerCreationEvidence } from "../../gpu/GraphicsContext.js";
 import {
+  DEFAULT_CLEAR_SKY_PROBE_HORIZONTAL_STEP_METERS,
+  DEFAULT_CLEAR_SKY_PROBE_VERTICAL_STEP_METERS,
   PhysicalEnvironmentRuntime,
-  type PhysicalEnvironmentView
+  type PhysicalEnvironmentView,
+  validateClearSkyProbeSpacingMeters
 } from "../environment/PhysicalEnvironmentRuntime.js";
 import { type PreExposureContract } from "../RadiometryContract.js";
 import { negotiateVsmCapabilities, type VsmResourceBudget } from "../vsm/VsmCapabilities.js";
@@ -523,6 +526,11 @@ export class Renderer {
   private _screenSpaceReflectionsSettings = SCREEN_SPACE_REFLECTIONS_DEFAULT_SETTINGS;
   private _reflectionDebugLobe: 0 | 1 = 0;
   private _environmentRuntime: PhysicalEnvironmentRuntime | null = null;
+  private _physicalClearSkyIblUpdatesEnabled = true;
+  private _physicalClearSkyProbeHorizontalStepMeters =
+    DEFAULT_CLEAR_SKY_PROBE_HORIZONTAL_STEP_METERS;
+  private _physicalClearSkyProbeVerticalStepMeters =
+    DEFAULT_CLEAR_SKY_PROBE_VERTICAL_STEP_METERS;
   private _bloom!: BloomPass;
   private _renderDebugViewPass!: RenderDebugViewPass;
   private _instrumentation: RendererInstrumentation;
@@ -937,6 +945,9 @@ export class Renderer {
     try {
       GeometryProductBytePool.prepareDeviceFrame(this.device, command);
       command.finish();
+      // Retired banks return their budget at this fence. Retrying while that
+      // credit is pending would submit repeatedly and starve completion events.
+      await command.gpuDone;
     } catch (error) {
       if (!command.closed) command.abort(error);
       throw error;
@@ -1253,6 +1264,60 @@ export class Renderer {
     );
   }
   packed_visibility_hzb_enabled = true;
+  /** Diagnostic host override. Disabling freezes the last committed clear-sky
+   * IBL probe; cloud IBL, camera, visibility, VSM and temporal processing
+   * continue. Enabling resumes the normal key path on the next frame. */
+  get physical_clear_sky_ibl_updates_enabled(): boolean {
+    return this._physicalClearSkyIblUpdatesEnabled;
+  }
+  set physical_clear_sky_ibl_updates_enabled(enabled: boolean) {
+    if (this._physicalClearSkyIblUpdatesEnabled === enabled) {
+      return;
+    }
+    this._physicalClearSkyIblUpdatesEnabled = enabled;
+    for (const runtime of this.physicalEnvironmentRuntimes()) {
+      runtime.clearSkyIblUpdatesEnabled = enabled;
+    }
+    if (enabled) {
+      this.invalidateTemporalHistory();
+    }
+  }
+  get physical_clear_sky_probe_spacing_meters(): readonly [number, number] {
+    return [
+      this._physicalClearSkyProbeHorizontalStepMeters,
+      this._physicalClearSkyProbeVerticalStepMeters
+    ];
+  }
+  setPhysicalClearSkyProbeSpacingMeters(
+    horizontalStepMeters: number,
+    verticalStepMeters: number
+  ): void {
+    validateClearSkyProbeSpacingMeters(horizontalStepMeters, verticalStepMeters);
+    if (
+      this._physicalClearSkyProbeHorizontalStepMeters === horizontalStepMeters &&
+      this._physicalClearSkyProbeVerticalStepMeters === verticalStepMeters
+    ) {
+      return;
+    }
+    this._physicalClearSkyProbeHorizontalStepMeters = horizontalStepMeters;
+    this._physicalClearSkyProbeVerticalStepMeters = verticalStepMeters;
+    for (const runtime of this.physicalEnvironmentRuntimes()) {
+      runtime.setClearSkyProbeSpacingMeters(horizontalStepMeters, verticalStepMeters);
+    }
+    this.invalidateTemporalHistory();
+  }
+  private physicalEnvironmentRuntimes(): Set<PhysicalEnvironmentRuntime> {
+    const runtimes = new Set<PhysicalEnvironmentRuntime>();
+    if (this._environmentRuntime) {
+      runtimes.add(this._environmentRuntime);
+    }
+    for (const world of this.worldStates.values()) {
+      if (world.physical) {
+        runtimes.add(world.physical);
+      }
+    }
+    return runtimes;
+  }
   /** Perf-host diagnostic profile; production keeps both post stages enabled. */
   private _fsr3Enabled = true;
   get fsr3_enabled(): boolean {
@@ -2096,6 +2161,12 @@ export class Renderer {
     // generation without owning the LUT lifetime.
     if (config.enablePhysicalEnvironment !== false) {
       this._environmentRuntime = new PhysicalEnvironmentRuntime(device);
+      this._environmentRuntime.clearSkyIblUpdatesEnabled =
+        this._physicalClearSkyIblUpdatesEnabled;
+      this._environmentRuntime.setClearSkyProbeSpacingMeters(
+        this._physicalClearSkyProbeHorizontalStepMeters,
+        this._physicalClearSkyProbeVerticalStepMeters
+      );
     }
 
     this.resize(this._width, this._height, true);
@@ -2396,10 +2467,18 @@ export class Renderer {
         );
         this.worldTemplateTaken = true;
       } else {
+        const physical = this._environmentRuntime ? new PhysicalEnvironmentRuntime(this.device) : null;
+        if (physical) {
+          physical.clearSkyIblUpdatesEnabled = this._physicalClearSkyIblUpdatesEnabled;
+          physical.setClearSkyProbeSpacingMeters(
+            this._physicalClearSkyProbeHorizontalStepMeters,
+            this._physicalClearSkyProbeVerticalStepMeters
+          );
+        }
         world = new WorldRenderState(
           this._vsm ? VsmResources.create(this.device, this._vsm.capabilities) : null,
           this._vsm ? new VsmDepthBoundsPass(this.device) : null,
-          this._environmentRuntime ? new PhysicalEnvironmentRuntime(this.device) : null
+          physical
         );
       }
       this.worldStates.set(scene, world);
@@ -3736,6 +3815,7 @@ export class Renderer {
         frameIndex,
         cameraRevision: state.cameraRevision,
         sceneRevision: runtime.shadingPublication.revision,
+        instanceRevision: bindings.scene.contentRevision,
         job,
         camera,
         view,
@@ -3786,7 +3866,8 @@ export class Renderer {
               ?.runtime(next.scene)
               ?.nativeMaterials?.bindings.some((binding) => binding.program.virtualTextures)
           ),
-        vsmFirstView: firstWorldView
+        vsmFirstView: firstWorldView,
+        vsmAccumulateViews: family.length > 1
       };
       if (viewPrepare) {
         command.diagnostics!.endCpu(viewPrepare);

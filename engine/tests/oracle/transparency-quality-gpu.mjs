@@ -469,6 +469,18 @@ async function runQualityGpu(initializeOptions = {}) {
     panels[0].setLocalMatrix(matrix(-0.5, 0.2));
     await renderer.prepare(scene);
     renderer.fsr3_enabled = true;
+    renderer.temporal_jitter_enabled = true;
+    let receiverChecks = 0;
+    const temporalOwner = [...renderer.viewStates.values()].find((state) => !state.stopped).transparency;
+    const originalTemporalEncode = temporalOwner.encode;
+    temporalOwner.encode = function (command, frame) {
+      assert.ok(frame.temporal, "BLEND temporal reconstruction requires its independent receiver");
+      assert.equal(frame.temporal.receiver.format, "rgba32float");
+      assert.equal(frame.temporal.depth.format, "depth32float");
+      assert.notEqual(frame.temporal.depth, frame.depth, "transparent selection must not overwrite opaque depth");
+      receiverChecks++;
+      return originalTemporalEncode.call(this, command, frame);
+    };
     await draw(32);
     const before = await capture();
     await image("motion-before", before.display);
@@ -531,6 +543,9 @@ async function runQualityGpu(initializeOptions = {}) {
       cameraSequence.push({ frame: step, maxRedExcess: max });
     }
     cases.push({ cameraPan: cameraSequence });
+    assert.ok(receiverChecks >= 36, "moving BLEND/camera must consume the temporal receiver");
+    cases.push({ independentTransparentReceiver: receiverChecks, jitterEnabled: renderer.temporal_jitter_enabled });
+    temporalOwner.encode = originalTemporalEncode;
     renderer.devtoolsPort.control.mode("live");
     await draw(12);
     const { readDevToolsFrames } = await import("../../.test-dist/devtools/FrameQueries.js");
@@ -540,7 +555,7 @@ async function runQualityGpu(initializeOptions = {}) {
           .filter((t) => t.status === "available" && [287, 164].includes(t.scopeId))
           .map((t) => ({ scope: t.scopeId, ms: t.durationMs }))
       ),
-      note: "256x192 functional input, no speedup claim; scope287 includes both global OIT phases"
+      note: "256x192 functional input, no speedup claim; scope287 includes OIT and temporal receiver raster"
     });
     const resources = renderer._graphics.resource_accounting.snapshot(true);
     const large = renderer.device.createTexture({
@@ -558,13 +573,14 @@ async function runQualityGpu(initializeOptions = {}) {
         height: frame.depth.height,
         layers: frame.layers.size,
         attachments: frame.accumulation.width * frame.accumulation.height * 28,
-        total: frame.layers.size + frame.accumulation.width * frame.accumulation.height * 28
+        receiver: frame.temporal ? frame.temporal.receiver.width * frame.temporal.receiver.height * 20 : 0,
+        total: frame.layers.size + frame.accumulation.width * frame.accumulation.height * (frame.temporal ? 48 : 28)
       };
     };
     view.configure({ target: large });
     await draw(3);
     largeOwner.transparency.encode = originalEncode;
-    assert.equal(actualBytes.total, 1920 * 1080 * 44, "1080p actual OIT resources");
+    assert.equal(actualBytes.total, 1920 * 1080 * 64, "1080p actual OIT and receiver resources");
     const largeResources = renderer._graphics.resource_accounting.snapshot(true);
     cases.push({
       workingSet1080p: actualBytes,

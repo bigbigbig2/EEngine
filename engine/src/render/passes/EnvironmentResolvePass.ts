@@ -264,10 +264,9 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
     masks
       ? `
   let prior = textureLoad(opaque_mask, pixel, 0);
-  // Opaque depth/motion stay paired. Coverage reduces accumulation and boosts
-  // reactivity; no fictitious blended transparent motion/average depth.
-  textureStore(final_mask, pixel, vec4f(${clouds ? "max(prior.r,max(coverage,clamp(1.0-dot(optical_t,vec3f(.333333)),0.0,1.0)))" : "max(prior.r,coverage)"}, prior.g, prior.ba));
-  textureStore(final_transparency, pixel, vec4f(${clouds ? "max(coverage,clamp(1.0-dot(optical_t,vec3f(.333333)),0.0,1.0))" : "coverage"}));
+  let mixed_coverage = coverage * (1.0 - coverage);
+  textureStore(final_mask, pixel, vec4f(${clouds ? "max(prior.r,max(mixed_coverage,clamp(1.0-dot(optical_t,vec3f(.333333)),0.0,1.0)))" : "max(prior.r,mixed_coverage)"}, prior.g, prior.ba));
+  textureStore(final_transparency, pixel, vec4f(${clouds ? "max(mixed_coverage,clamp(1.0-dot(optical_t,vec3f(.333333)),0.0,1.0))" : "mixed_coverage"}));
   `
       : ""
   }

@@ -297,7 +297,7 @@ Atmosphere LUT 保留当前固定 Earth profile 和 stage/commit/abort。World �
 
 Surface/Transparent/SSSR miss/已启用 GI 共同绑定该完整 lighting publication。View background cloud 用当前 t，因此存在最多一个照明 tick 的动态反射滞后；这是明确的时间采样近似，快风/镜面场景必须验证。sun/source/天气突变触发即时完整更新，不能等待 tick。需要更低延迟时提高同一方案 update rate，并核算全部成本；不通过减少 GGX 样本冒充同画质。低 alpha/低 coverage 的连续风不触发每 View 全局 temporal reset。
 
-Atmosphere-only IBL 按已有实际依赖重用，不因 wind 更新。cloud probe scope 按View在该10Hz tick首个成功提交的实际 capture anchor选择（tick内保持；cut/source/sun/weather变化即时更新）；clear-sky仍按实际anchor选择，基底空间共享须证明 radiance 误差；不继续把“25 m round + 第一 View”当普遍正确的共享规则。World cache 辐射未曝光，消费时使用各 View 自己的 P。
+Atmosphere-only IBL 按已有实际依赖重用，不因 wind 更新。cloud probe scope 按View在该10Hz tick首个成功提交的实际 capture anchor选择（tick内保持；cut/source/sun direction/weather变化即时更新）。clear-sky 使用确定性 stable probe anchor：按实际 `worldToUnit` 换算后，水平量化为 100 m、垂直量化为 5 m；同一格内相机浮点抖动不重建完整 IBL，跨格才生成新 probe。source、sun direction、sky scale、world scale 或 LUT 变化仍立即失效；direct sun irradiance 不属于无太阳盘 sky radiance 的输入。该 profile 的最大水平偏移为 50 m、最大高度偏移为 2.5 m，对 local Earth-sky radiance 是有界近似；cloud probe 继续使用精确 capture anchor，不能借用该 clear-sky 近似。World cache 辐射未曝光，消费时使用各 View 自己的 P。
 
 ## 7. 统一光学、MediaToDepth 与 Fog
 
@@ -482,7 +482,7 @@ miss 使用 cloud-aware IBL，IBL 已含 probe→天空云/空气，不再重复
 
 M1使用 `scene.physical_environment.source`（`physical | authored | none`，默认physical）作为唯一背景/IBL选择；`setSource()`与赋值同义并递增revision。authored必须先提供`scene.lights.environment`，不再凭纹理是否存在暗中覆盖physical。`solarEnabled`与`aerialPerspectiveEnabled`独立；选择authored/none不会隐式关太阳/空气。`timeSeconds`是应用绝对时间，render/abort/retry不推进，snapshot冻结source/time/solar/vector事实；M1没有天气时间消费者。
 
-`PhysicalEnvironmentRuntime.record`只stage一批World参数/LUT；每个受光View用`selectView`取得具名不可变IBL产品。最多4个不同capture anchor/snapshot scope在同batch借用，创建候选前拒绝超过容量；不round到25 m，不按first View共享。无受光消费者的empty/unlit场景不生产IBL，只求可见sky。已有4-entry缓存仍可持有旧scope，pending与retiring另计，不能宣称总容量只有4条。
+`PhysicalEnvironmentRuntime.record`只stage一批World参数/LUT；每个受光View用`selectView`取得具名不可变IBL产品。cloud scope最多4个不同精确capture anchor/snapshot scope在同batch借用，创建候选前拒绝超过容量；clear-sky只对100 m水平/5 m垂直stable anchor量化，不按first View共享。无受光消费者的empty/unlit场景不生产IBL，只求可见sky。已有4-entry缓存仍可持有旧scope，pending与retiring另计，不能宣称总容量只有4条。
 
 无几何World不伪造GPU RenderWorld。`ZeroGeometryEnvironment`仅是现有FrameGraph recipe对零几何的specialization：clear opaque/depth→同EnvironmentResolve→同sky Seed/classification→FSR/bypass→Radiometry/Bloom/Present。图缓存与每Viewhistory使用late binding，shader/资源owner与正常Scene共用；不是第二套环境算法。普通几何仍由FrameProgram声明唯一`environment-resolved-hdr`产品。两个入口共享同一Resolve数学和最终消费者，零几何无需固定Earth IBL。
 
@@ -561,7 +561,7 @@ flowchart TD
 | Transparency / Resolve | 1.18812 / 1.21893 | 当前示例低于主云成本，不能外推整屏N层 |
 | 其余已计时及未覆盖 | 5.97756 | 含几何/VSM/seed/present；未覆盖部分1.80392ms |
 
-外部评审的低频计算方向采纳；不采纳直接新增3D光照缓存、散射拟合LUT、独立原生TAA作为本轮必做。它们缺少采样占比、生产成本与break-even，且地面遮蔽、银边与原生AA能力不能无依据删减。相函数常量提取与散射LUT不是同一优化；前者可保持公式，后者会引入插值误差和纹理依赖。稳定anchor只消除相机微移重建；持续风动仍需更新。IBL分帧只削峰；不减少总工作时，不计平均提速。
+外部评审的低频计算方向采纳；不采纳直接新增3D光照缓存、散射拟合LUT、独立原生TAA作为本轮必做。它们缺少采样占比、生产成本与break-even，且地面遮蔽、银边与原生AA能力不能无依据删减。相函数常量提取与散射LUT不是同一优化；前者可保持公式，后者会引入插值误差和纹理依赖。clear-sky stable anchor只消除相机浮点微移和亚格移动重建；cloud/weather动态输入仍需更新。IBL分帧只削峰；不减少总工作时，不计平均提速。
 
 ### 14.2 最终选择与GPU数据流
 
@@ -904,3 +904,27 @@ Cost Card：仅真实有 BLEND publication 才创建透明 View profile；有界
 本地准入是 metadata-only 后由 asset lease 激活，不能仅修改 `activationPageIds` 就声称完整驻留；首次激活、增量 revision 与 idle 恢复都由 `VirtualGeometryResidency.retainAssets(..., exact)` 取得完整 group 页 pin，最后租约在覆盖的 fence 后释放。含真实 BLEND 时，主/透明各有一个受 `maxBytes` 限制的 packet，共同受既有 owner 总预算约束；`allocatedBytes` 包含透明子 profile。透明的 CPU 容量证明只允许保守 frustum 剔除，禁止按 SSE 排除零误差节点。
 
 实例分类与材质发布统一使用现有 `materialCoverageMode`，保留可证明 alpha 恒为 1 的 Standard BLEND→OPAQUE 化简及对应结构变更。透明 forward 常量使用 `NativePublicationAbi` 的 header 偏移读取，MASK 保留裸 coverage 常量；两者不共享错误的地址规则。完整插层/着色和 130 层跨窗口的独立颜色参考同时验证有/无 `primitive-index` 路径，退休 partition oracle 的存活语义迁至当前 packet 生产链。实际结果归[本轮执行](../implementation/transparency-environment-execution-plan.md#g5-weather-port-20261109)。
+
+## 2026-11-11 · 连续透明时域与 VSM jitter 收敛修正
+
+本轮只修用户授权的两个问题，保持连续 BLEND、VT、FSR3 和 jitter；不改变材质 alpha、不切 MASK、不修改地面或重新 cook。OIT 的完整插层、近层、weighted tail 与 FP32 Reveal 保留，图像 mip/透光材质/透明投影阴影不在本次范围。
+
+### 透明 receiver 与时域输入
+
+有 BLEND 且启用时域时，在原有两遍 OIT 后增加独立 receiver raster。RGBA32F 写入最近非零 alpha 前景的 current-minus-previous UV motion、真实 Reverse-Z 深度与带有效性符号的原连续 alpha；独立 Depth32F 只用于选择 receiver，不覆盖 opaque depth，不参与最终颜色遮挡。所有非零 alpha 都保留，不增加猜测 cutoff。通过已提交的 Temporal Seed 前相机矩阵和 instance previous-from-current affine 计算真实运动；首帧、cut、不可逆 motion 和越界按无效处理。
+
+FSR PrepareInputs 在前景存在且位于 opaque 前方时成对选择它的 motion/depth，沿原 SDK 3×3 dilation、重建深度与 jitter cancellation 消费；PrepareReactivity 同步采用前景有效性，避免把 opaque 的身份不连续错误套给前景。未改造 FSR 的累积/锁/亮度/拒绝阶段，也不生成跨层平均 depth 或 motion。单个 receiver 是多层颜色的显式代表，不宣称任意多层各自运动都能由一个向量精确表达。
+
+Resolve 将原来直接灌入两个 masks 的 `C=1-Reveal` 改为 `C(1-C)` 混合 receiver 不确定性。依据为两个覆盖成分的 Bernoulli 混合方差：完全覆盖和完全背景不因覆盖率本身持续摧毁历史，最不确定的混合区域为 C=0.5；最大0.25。此为 **Local 输入策略**，不是 AMD 常数或完整 auto-reactive port；真实着色变化仍由完整 FSR shading-change、运动/深度拒绝和原 opaque facts 处理。Cloud optical masks 保持原行为。
+
+Cost Card：开启透明时域额外20WH bytes（16B receiver+4B独立深度），OIT+receiver共64WH；本例896×560新增约9.57MiB，1920×1080新增约39.55MiB。额外一次完整透明 selection/packet/raster，增加材质/VT反馈及motion ALU；理想无 BLEND 或 bypass 为0，期望随透明可见集合，最坏随完整透明窗口/overdraw增长。publication 一次预编译第三对 cull pipeline；资源由同一FrameGraph寿命和普通帧提交管理。此成本用于修正确性，不宣称等价性能优化；第三遍复用/alpha-only优化留后续授权。
+
+### VSM 有界 jitter support
+
+原来每帧只保护当前 jitter 采样到的页。本例每帧约2820细页，16phase并集4070细页，超过3046细页容量；前一phase暂未请求的页反复被逐出，dirty budget64永远追不上。不能把这误称为每帧caster全失效或靠增大budget解决。
+
+单View静态观察采用原完整 requested bitset 的单调 phase union，另加每页最大**单帧**屏幕贡献表；每帧清当前score、生成完整当前请求、合并max，不累加帧数。原log2 benefit admission、页key tie、容量限制与完整coarse保障保持。相机 view/projection参数、尺寸、实例/材质/scene source、sun/clip窗口/epoch、影响footprint的设置变化重置support；仅 successful submit 更新CPU依赖快照，abort不提交它。多View合成或Fog动态receiver按原逐帧完整路径，不错误复用单View资格。只保一个当前owner/view快照，切走再返回也必须重置。
+
+Cost Card：已有bitset/score复用，新增每virtual entry 4B peak；默认10clip为164480B（约160.63KiB），无新全率纹理。每帧新增active-word score reset与max merge各一次dispatch，仅访问完整活动页，保原精确单帧聚合；无GPU→CPU→GPU工作控制、独立frame submit或扩大atlas。有限域内support与peak单调且有界，稳定观察收敛到有限quality admission；超出细页容量仍使用既有coarse回退，**不表示4070页全部细精度驻留**。移动持续新需求时仍可出现有界必要工作，不承诺所有动态场景零换页。
+
+来源复核与本地映射见[来源账本](../porting/renderer.md#island-tree-temporal-vsm-20261111)，实际验证和已知限制见[执行记录](../implementation/transparency-environment-execution-plan.md#island-tree-temporal-vsm-20261111)。

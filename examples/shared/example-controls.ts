@@ -6,7 +6,7 @@ export type ControlChoice = { value: string; label: string; disabled?: boolean }
 export type ControlDefinition = {
   key: string;
   label: string;
-  kind: "boolean" | "number" | "select" | "action" | "file";
+  kind: "boolean" | "number" | "select" | "color" | "action" | "file";
   value?: ControlValue;
   min?: number;
   max?: number;
@@ -102,6 +102,7 @@ export class ExampleControls {
               ...(field.min !== undefined ? { min: field.min } : {}),
               ...(field.max !== undefined ? { max: field.max } : {}),
               ...(field.step !== undefined ? { step: field.step } : {}),
+              ...(field.kind === "color" ? { view: "color" } : {}),
               ...(field.kind === "select"
                 ? {
                     options: Object.fromEntries(

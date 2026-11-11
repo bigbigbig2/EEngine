@@ -3,6 +3,12 @@ id: eengine-offline-asset-compiler-execution-2026-11
 state: current
 verifies:
   files:
+    - engine/tools/offline-image-canonical.mjs
+    - engine/tools/offline-image-resample.mjs
+    - engine/tests/contract/offline-image-actions.test.mjs
+    - engine/src/assets/codec/ImageTextureCook.ts
+    - engine/tests/contract/image-texture-product.test.mjs
+    - engine/tests/contract/renderer-content-capacity.test.mjs
     - docs/design/eengine-offline-asset-compiler-2026-11.md
     - docs/porting/renderer.md
     - engine/tools/cook-offline-scene.mjs
@@ -1096,3 +1102,29 @@ Release ID 为 `4040a784928c4ae97acd3cf53510cf69510ec19f6595f0c032c57d97474999a0
 针对性首轮10/10通过：真实20255488B Blob写出、locator/完整hash验证；16MiB目标/64MiB边界/成对GQ；大unit前后普通unit不混装/无漏工作；旧root原子保留、失败drain/retry；无checkpoint多Model恢复、产品ReleaseID一致、source/tool/字典/placement变更拒绝和取消后retry。后续相关回归及真实续跑结果依据新run记录，不以这些小输入测试冒称完整Zorah已发布、画质或性能已通过。原失败、CAS、Native products及原source保留，无目录清理。
 
 相关回归22/23通过，另一次最终针对性10/10通过（resume用例两组重复，不重复计独立覆盖）。唯一失败为`asset-release-products`的replayable geometry运行时读取用例：Node宿主缺少Dedicated Worker初始化能力；未修改runtime或放宽断言。语法与diff检查通过。新后台run `.local/zorah-full-resume-20261109-01`于00:19:33启动（PID43504），`2026-11-08T16-19-36-202Z`输出日志于00:21:09确认1246/1246组装字典恢复，00:22最新心跳完成88个pack认证；尚未完成最终发布/独立验证。只执行现有pack认证和发布链，runner显式拒绝Native import/LOD/assembly compute租约；旧失败run未覆盖。原失败及当前验证分类保存于新run的`validation-results.json`，不是性能资格。
+
+### 26.3 8K 离线图片的重复内存纠正（2026-11-10）
+
+Island Tree 完整输入的 VT fixed cook 在第五张图触发真实物理内存压力停止，原记录保留于 `.local/island-tree/official-pressure-failure.json`，不追认为通过。更早试验的伪内存探针和推测 alpha 已拒绝；新源使用 Poly Haven 同名资产的官方 8K `leaves_alpha` PNG，固定 MD5/SHA256，数值 UNORM16→UNORM8 后保留 BLEND，没有阈值或颜色推断。独立流式 PNG16 解码与几何/全部图片 extents 对照记录在同目录；这是本地资产准备，不是新的渲染算法采用。
+
+修复只在既有 Offline Image owner：`prepareOfflineImage` 从缓存元数据决定是否需要加载 decoded pixels；仅在 mip action 实际执行时读取原图，fresh 生成的完整输入直接交给原 consumer，不再重读。CAS/Sharp/Native resampler 返回的独占 Buffer 用普通 Uint8Array view 持有，去掉整图复制，同时保留 Uint8Array.slice 的复制语义，不把 Buffer.slice 的别名行为带入 canonical cooker。原 Native resampler、AVIF、Image5、全部 mip/normal/alpha/通道、source hashes 和缓存失效规则保留；没有新 codec、Runtime owner 或来源 adoption。
+
+Cost Card：8K RGBA base 为 256MiB、完整链约 341.33MiB。缓存命中不再额外加载 base；每次 readMips 不再复制完整链；fresh 路径不再重读该链。Native 半尺寸 RGBA 输出不再额外复制 64MiB（第一层）。这些减少项在不同生命周期重叠，不能相加当作实测峰值；新增仅固定大小 view/引用，GPU 与稳定帧新增成本为零。实际任务仍单图、真实内存准入与压力停止，不能把显式调低系统保留量当作减少工作集。
+
+随后真实压力停止在 5/9，原始失败保留为 `official-pressure-failure-2.json`。`ImageTextureCook` 对 source/coverage mip 的 WebCrypto SHA-256 改为逐层等待，避免整链同时复制进入 WebCrypto；输入 snapshot、摘要、顺序、recipe 与编码不变。本地单图 worker 在 canonical 返回后回收可达域外的暂存，并在每张图后退出；没有替换内存提供者、削减 mip 或放宽危险水位。
+
+`build:test` 通过；`offline-image-actions.test.mjs` 与 `image-texture-product.test.mjs` 合计 10/10 通过：source 编码/transfer 身份、NPOT 全 mip、连续 alpha、normal，以及 fresh/cache 内容一致；调用方修改返回像素不会污染下一次缓存读取，slice 保持独立。AVIF 测试 fixture 用当前 Native 生成，并将旧测试的 uri 访问迁到现行 schema5 的 sha256 blob 名，保留真实 AVIF 元数据及损坏拒绝断言。完整资产后续结果见下节。
+
+### 26.4 Island Tree 完整离线发布与 GPU 容量等待修复（2026-11-11）
+
+真实续跑已完成 9/9 张 8192² 图片及全部 mip；Release ID 为 `85f21120830b2dd74a1cfcd5cb9b210c2a7a7bd2a8a528f679a55f60d531deb0`，可加载入口 `.local/island-tree/release/release.json`。完整不可变运行闭包 164417188 B / 285 文件：geometry 51602721 B、query 13526928 B、image 97996135 B、material 18870 B、instance 396 B、metadata 1271002 B、packaging 1136 B。CAS、原图、Native 中间文件和报告不计入运行包。官方 alpha 对照保留 500599 个部分透明 UNORM8 像素，未推断 RGB alpha、改成 MASK 或改变材质 opacity。
+
+独立 `verify-offline-scene` 完整核对全部内容哈希，固定 WASM/生产 resident validator 解码全部 3 个 Geometry Products、328 页 geometry/query、1599403 个源叶三角形、3 个实例 placement 与 1 个 cell；3150 个图像 item 完整性通过。本地发布再次校验实际复制闭包和原子 root。真实 os.freemem 准入，显式系统保留量 1GiB，危险水位 512MiB；本轮 cook/verify/publish 最低采样可用内存 1170472960 B，没有触发压力停止。原先两轮内存失败不追认为通过。
+
+首次完整 GPU 加载超时，随后诊断运行触发真实 512MiB 停止，分别保留 `official-gpu-failure-1.json`、`official-gpu-memory-failure.json`。两次 debugger 栈均落在 `prepareContentCapacity → GPUCommandContext.finish`；几何 bank 扩容在旧代 fence 尚未归还预算时继续保持 capacityPending，而显式 preload 提交后立即重试，产生连续提交并饥饿完成事件。Local integration 修复仅让 `Renderer.prepareContentCapacity` 的显式加载路径等待已提交命令的 `gpuDone` 再返回；沿用原 GeometryProductBytePool 的预算、拷贝、submission commit、fence retirement、abort/retry 与 device-loss 规则。普通帧路径不变，没有新增 submit、CPU 可见集反馈或预算例外。
+
+Cost Card：此处没有新增 GPU bytes/ALU/samples/dispatch/pipeline，也没有新算法或上游采用；已有容量命令新增一次冷路径 fence 等待，删除 fence 未完成期间无界的重试提交。代价是显式加载期间串行等待该容量事务，普通稳定帧无新增等待；不将这次活性修复宣称为正式 FPS 改善。
+
+修复后新鲜 `build:test` 通过；新增 `renderer-content-capacity.test.mjs` 2/2 验证已提交命令必须等待 GPU 退休信用，以及 fence 失败必须拒绝加载且不得 abort 已提交事务。此前尝试旧 `geometry-compact-capacity` 套件为 1/16，通过项之外的 15 项均在 mock device 缺失 `features.has` 处失败，分类为过期测试夹具，未降低断言、修改 production 能力协商或冒称通过；新测试最初 Node 宿主缺 GPU 常量的失败也未计入通过，补齐宿主常量后重跑上述 2 项。
+
+真实 GTX 1650 Ti / Chrome 156 加载完整同一 release，约 10s 完成 prepare，86 帧内达到当前视角 view-settled；9 个 VT source、193 个 resident 页、需求缺页 0、feedback overflow 0、geometryTarget/texturesFull 均 true。叶片材质 transparencyMode=2、8192²、virtual、bc7-rgba、alphaConstant=null；Frame Program 确认 transparency 阶段，VT 实际上传非零。detach→releaseScene→source.close 后 contents/leases/shared products 为 0；三个 GPU error scope 均无错误，无 uncaptured GPU/page error。报告 `official-gpu-verification.json`、截图 `official-model.png`；console 留有一条未定位具体 URL 的 403 资源错误，原文保留，未将其伪报为 GPU error scope 失败或宣称所有 console 均无错误。截图使用关闭额外环境效果的聚焦加载宿主，不构成最终组合画质或性能验收。固定 High Q80/speed4，`qualityEvaluated=false`，没有完成候选质量搜索或 FPS/P50/P95 资格。

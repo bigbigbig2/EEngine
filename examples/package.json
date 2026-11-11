@@ -28,6 +28,7 @@
     "typecheck:hello-hdr-gltf": "tsc --noEmit -p modules/hello-hdr-gltf/tsconfig.json",
     "build:hello-hdr-gltf": "vite build --config modules/hello-hdr-gltf/vite.config.ts",
     "demo:sky": "vite --config modules/sky-atmosphere/vite.config.ts --host 127.0.0.1 --strictPort --open /modules/sky-atmosphere/index.html",
+    "cook:sky": "node modules/sky-atmosphere/cook-assets.mjs",
     "typecheck:sky": "tsc --noEmit -p modules/sky-atmosphere/tsconfig.json",
     "build:sky": "vite build --config modules/sky-atmosphere/vite.config.ts",
     "demo:ao": "vite --config integrated/xegtao-lab/vite.config.ts --host 127.0.0.1 --strictPort --open /integrated/xegtao-lab/",
@@ -60,7 +61,11 @@
     "prepare:weather": "node modules/weather/prepare.mjs",
     "demo:transparency": "vite --config modules/transparency/vite.config.ts --host 127.0.0.1 --strictPort --open /modules/transparency/index.html",
     "build:transparency": "vite build --config modules/transparency/vite.config.ts",
-    "typecheck:transparency": "tsc --noEmit -p modules/transparency/tsconfig.json"
+    "typecheck:transparency": "tsc --noEmit -p modules/transparency/tsconfig.json",
+    "cook:vt": "node modules/virtual-texture/cook-assets.mjs",
+    "demo:vt": "vite --config modules/virtual-texture/vite.config.ts --host 127.0.0.1 --strictPort --open /modules/virtual-texture/index.html",
+    "typecheck:vt": "tsc --noEmit -p modules/virtual-texture/tsconfig.json",
+    "build:vt": "vite build --config modules/virtual-texture/vite.config.ts"
   },
   "dependencies": {
     "astronomy-engine": "2.1.19",

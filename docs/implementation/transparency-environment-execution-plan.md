@@ -118,7 +118,7 @@ flowchart LR
 
 **生产切换**：新增`EnvironmentResolvePass`，替换并删除`PhysicalSkyPass/AerialPerspectivePass/AuthoredEnvironmentBackgroundPass`及其stage/product/prepare/dispose/诊断scope。FrameProgram仅声明`environment-resolved-hdr`，Opaque/SSSR→一次Resolve→FSR3/Radiometry/Bloom/Present。RGB T在Rec.709 optical基作用，非零Reverse-Z一律视为几何，不再按0.0001漏远处像素；infinite Reverse-Z用近面有限点重建ray。
 
-**来源/World/View**：公开`EnvironmentSource`、`source/setSource`、独立`solarEnabled/setSolarEnabled`与绝对`timeSeconds/setTimeSeconds`，snapshot冻结数组/source/time。固定Earth LUT依赖不扩大；每batch一份snapshot/参数，逐View按精确f32 capture anchor选不可变IBL，不使用25m舍入或firstView产品。已有4-entry cache扩为最多4个同批借用scope，全部commit/abort；借用项不得LRU驱逐，五scope在候选创建/编码前拒绝。物理World之间共享同device DFG；authored已有owner/DFG保持原实现。无受光consumer时不生产物理IBL。临时settings/uniform走command-local upload，cached graph late bind曝光/identity/LUT/目标，避免后一View覆盖前一View数值。IBL/fixed LUT按原queue完成fence退休。
+**来源/World/View**：公开`EnvironmentSource`、`source/setSource`、独立`solarEnabled/setSolarEnabled`与绝对`timeSeconds/setTimeSeconds`，snapshot冻结数组/source/time。固定Earth LUT依赖不扩大；每batch一份snapshot/参数。cloud View继续按精确f32 capture anchor选不可变IBL；clear-sky按`worldToUnit`换算后使用100m水平/5m垂直stable anchor，吸收OrbitControls浮点抖动和无视觉意义的亚格移动，sun direction/sky scale/world scale/LUT identity变化仍即时失效。已有4-entry cache扩为最多4个同批借用scope，全部commit/abort；借用项不得LRU驱逐，五scope在候选创建/编码前拒绝。物理World之间共享同device DFG；authored已有owner/DFG保持原实现。无受光consumer时不生产物理IBL。临时settings/uniform走command-local upload，cached graph late bind曝光/identity/LUT/目标，避免后一View覆盖前一View数值。IBL/fixed LUT按原queue完成fence退休。
 
 **消费者闭合**：SSSR新增同owner的air specialization，在confidence融合前，仅hit用真实receiver→endpoint空气LUT；miss读完整选定IBL，不重复空气。原VNDF/trace/history/filter/composite保持。FSR3增加独立T&C输入，M1明确null=常量零，没有凭空分配全屏mask；reactive/validity沿现有分类。Surfel GI仅迁移到选定IBL/太阳binding，不成为运行前置。零几何通过`ZeroGeometryEnvironment`复用同Resolve/sky motion Seed/FSR/Post与缓存，不伪造Geometry owner；empty→geometry、unlit-only和关闭GI均可出图。
 
@@ -136,11 +136,21 @@ flowchart LR
 
 **原失败与修正**：原日志留`.local/transparency-environment-m1/`。build:test尚在运行/源码更新后提前启动的两次oracle被新鲜度闸门拒绝，为tooling时序，不算GPU失败；新测试最初使用host不支持的assert.throws、缓存后在build-time注入无法触发、WASM/SSSR asset allowPrefix缺项，分别修正oracle并重跑原场景。新增hit覆盖fixture最初检查最后lobe raw但未提供有效coat，得到0hit；补齐镜面地面/coat的真实输入后103个有效hit，未放宽断言或生产数学。综合`native-surface-production`在既有AO `quality`退休参数处失败，发生前GPU errors为空；记为retired ABI test，不恢复旧AO、不宣称该综合oracle通过。实际M1主链由新专用Renderer oracle独立验证。
 
-**架构/成本复核**：一queue、原frame submit；无本帧visible回读、无额外production submit、无BaselineHDR、无Cloud/Fog/BLEND占位。物理Sky+Aerial原两步变一次全屏read/write，消除其中间HDR读写；1080p可避免约8P read+8P write的逻辑访问，是否转为DRAM/时间收益未测。新FinalHDR为8P=15.82MiB；zero-geometry clear输入HDR+depth另12P，生命周期由FrameGraph池管理。每IBL set source+specular完整128²八mip与diffuse约357712B，4cached约1.365MiB，另加pending/retiring；初始LUT约16.164MiB，替换时active+pending另计。DFG32KiB在物理World间共用。最终component timestamp首次LUT+IBL约16.92ms，新probe完整IBL约2.05–2.07ms、命中0producer pass；仅短component测量，**不是Renderer P50/P95或提速证据**，移动相机连续新probe仍可能频繁更新，是本方案明确成本。
+**架构/成本复核**：一queue、原frame submit；无本帧visible回读、无额外production submit、无BaselineHDR、无Cloud/Fog/BLEND占位。物理Sky+Aerial原两步变一次全屏read/write，消除其中间HDR读写；1080p可避免约8P read+8P write的逻辑访问，是否转为DRAM/时间收益未测。新FinalHDR为8P=15.82MiB；zero-geometry clear输入HDR+depth另12P，生命周期由FrameGraph池管理。每IBL set source+specular完整128²八mip与diffuse约357712B，4cached约1.365MiB，另加pending/retiring；初始LUT约16.164MiB，替换时active+pending另计。DFG32KiB在物理World间共用。最终component timestamp首次LUT+IBL约16.92ms，新probe完整IBL约2.05–2.07ms、命中0producer pass；仅短component测量，**不是Renderer P50/P95或提速证据**。clear-sky stable anchor后，相机微移命中现有完整 generation；跨100m/5m格仍按完整probe成本更新。
 
 **最终收尾身份**：最终`build:test` source SHA256 `6d7912e5b392adff4e3b7934b57bfd30b9f15e6a8acc284d262d51bf54e7c1d3`，六个GPU oracle均以此生产输入身份通过；完整JSON/PNG/Node输出保存在`.local/transparency-environment-m1/`。最终`npm --prefix engine run build`成功；一次默认Windows TEMP下esbuild删除临时文件被拒绝，归类environment/tooling，改为本workspace临时目录后原完整build成功，未改源码或构建算法。Vite既有vendor `node:module` browser-external提示保留。`git diff --check`通过，未创建commit，未进入M2。
 
 **边界**：M1功能/资源闭环已切换并通过以上集中检查。未做大场景全Renderer画质序列/同条件benchmark、跨GPU资格或新启用GI完整场景；M5仍负责最终组合，不把M1数值/画面结果提升为AAA全效果/性能资格。M2未开始；本轮停在其边界。
+
+### 2026-11-10 — Clear-sky IBL stable anchor
+
+**根因**：sky-atmosphere 连续相机移动时，`PhysicalSkyIblResources` 的 clear-sky key 直接包含精确 f32 camera position。实测相邻 4 个 cache key 的相机位置只差约 `1e-6`～`4e-6` 世界单位，OrbitControls/damping 的浮点抖动仍导致每帧重新生成完整 128² radiance、32² diffuse、source mips 与 8 级 GGX，并持续创建/退休 texture generation。
+
+**生产修订**：`PhysicalEnvironmentRuntime.selectView` 仅对无 cloud 的 clear-sky IBL 使用 stable anchor，按 `worldToUnit` 换算为水平 100 m、垂直 5 m 网格；cloud scope 保持精确 capture anchor。source、sun direction、sky scale、world scale 与 LUT identity 变化仍进入 key 并立即失效；direct sun irradiance 不属于无太阳盘 sky radiance 的输入。最大 anchor 偏移为水平 50 m、垂直 2.5 m，不删除任何 IBL 滤波阶段。
+
+**诊断冻结与间距**：示例面板的 `Dynamic clear-sky IBL` 开关映射到 Renderer 诊断属性与同一 `PhysicalSkyIblResources` owner。关闭后若已有 active generation，`record` 只借用该完整纹理集合并参与原 commit/fence 流程，不创建探针纹理、不编码 radiance/mips/diffuse/GGX；首次无 active 时仍生成一代，重新开启后下一帧恢复原 key 路径。该开关不影响 cloud IBL、相机、HZB、VSM、可见性或时域处理，不新增 GPU 资源、pass、submit 或 CPU readback。面板同时暴露水平/垂直 stable anchor 间距；引擎生产默认保持 100 m/5 m，示例诊断初始使用 400 m/20 m。修改间距只改变下一次 anchor key 选择，不改变 cache 容量或 IBL 生成算法；这些控制用于交互 A/B 定位，不作为正式质量/性能 profile。
+
+**验证**：`physical-sky-cache` targeted contract 11/11通过，新增覆盖浮点抖动命中、跨格失效、`worldToUnit` 换算、非法输入和 clear-sky 冻结借用；`typecheck:sky`与`build:sky`通过。本机 GTX 1650 Ti 4GB、1920×842 output/0.7 internal、VSM+FSR3保持开启，同一连续拖动脚本由约41提交FPS提升到约62；这是示例交互定位结果，不升级为正式Renderer P50/P95、跨GPU或画质资格。尚未运行大场景固定条件性能序列与clear-sky anchor误差图像对照；当前只能证明探针位置误差有界，不能宣称地平线、低太阳角、镜面反射或跨格突变画质已通过。后续不得把本次结果外推为AAA全效果资格。
 
 **稳定边界**：M1 完成即停止，等待 M2 授权。没有天气字段/云纹理占位分配。
 
@@ -840,3 +850,31 @@ work另8帧仅用于计数：58282 rays，第一帧initial16246/repair6072/histo
 粗成本只记录本次条件：60帧work诊断的static GPU command P50/P95约21.26/22.33ms，motion约24.56/25.97ms；仅command-span的static约19.84/20.48ms；layer-tail-pressure约56.64/57.83ms。启动到12帧约20.61s。未做同条件远端/本地前后ABBA，不宣称提速、60FPS或秒开；高overdraw与完整source驻留仍是后续优化边界。
 
 全validation目录typecheck仍有本地HEAD已存在的`renderer-cpu-host/measure.ts`两处退休`HierarchicalWorkGenerator/FrameGeometryArena`导入错误；本轮未改无关旧宿主或恢复其ABI。当前联合宿主真实运行、engine包与三个相关示例编译结果分别保留，不能把这个全目录检查称为通过。最终停在本次移植边界，VT方案研究/重构等待后续讨论。
+
+<a id="island-tree-temporal-vsm-20261111"></a>
+## 2026-11-11 · Island Tree 透明时域与 VSM 不收敛修复
+
+**授权范围**：保留真连续BLEND、VT、FSR3与jitter；修透明时域和VSM收敛，验证效果/成本；未重cook地面或树，未改alpha/mip/材质外观、透明投影阴影，也未开始第三遍枚举/alpha-only等后续优化。实现合同与Cost Card见[设计增补](../design/transparency-environment-final-design.md#2026-11-11--连续透明时域与-vsm-jitter-收敛修正)，来源见[账本](../porting/renderer.md#island-tree-temporal-vsm-20261111)。
+
+### 实现
+
+1. 同一immutable材质publication新增receiver shader/cull pipeline pair，与原插层/着色共同ready/失败/退休；独立Depth32F选择最近非零alpha，不修改opaque depth、OIT颜色或Reveal。RGBA32F motion/depth/signed-alpha通过同一FrameGraph和FSR输入接通；不混合多层depth/motion。bypass无receiver纹理/工作。
+2. Resolve的覆盖信号改为C(1−C)混合不确定性，保原opaque facts与Cloud optical signal。FSR的前景receiver有效性、opaque fallback与原完整上采样数学同时接通，不靠关jitter/FSR或threshold修抖动。
+3. VSM静态单View完整phase union与peak单帧贡献保有限域/原admission/完整coarse；camera/scene/instance/sun/窗口/尺寸/采样footprint变更重置；同owner换View重置；Fog/multiView不复用静态资格。原单帧请求集合不截断，未扩大4096 atlas或64 dirty budget。额外164480B/默认owner，不引入新CPU可见控制回路。
+
+### 验证与实测
+
+- `engine typecheck`、`examples typecheck:vt`、fresh `build:test` 和 `build:vt` 通过；本例build约19.94s。两个直接contract文件13/13通过，含publication第三pair原子性/失败/设备丢失与原FSR提交、abort/retry、resize、物理记账。
+- `transparency-quality` 真GPU通过：原强色source-over/HDR/相交/130层跨窗口保留；增加jitter显式开启、93帧独立receiver接线、不覆盖opaque depth、1080p OIT+receiver实际132710400B=64WH。独立移动面片、连续移动、相机平移vacated区域均按原最大2码值断言通过，不放宽容差。`vsm-receiver-aggregation` 真GPU通过，保原每帧exact bits/scores、collision/exhaustion。新增 `vsm-jitter-support` 真GPU通过max非跨帧求和、reset及未提交reset不污染。
+- 实际树例1280×800输出/896×560内部、4placements/1599405源三角形；BLEND叶片仍一份、9VT源，missing=0；全部测量jitter/shadow/FSR/VT开启。新稳定段100帧GPU command P50/P95约14.877/15.794ms；上一轮同配置诊断474帧15.401/16.253ms，仅顺序采样而非ABBA，不宣称正式净提速。OIT+receiver raster约4.063ms（旧两遍约3.473ms），VSM geometry scope约0.393ms（旧约1.311ms）。新增receiver约9.57MiB/本例，性能收益不能掩盖正确性ADD。
+- 原树冠ROI两截图明显变化比例21.63%（关闭阴影仍22.47%）；修后同ROI约1.195%，RGB8 MAE约0.685（旧约6.231），约94%比例下降。间隔截图、非逐帧/高采样truth，不称零闪烁或AAA质量合格；仍可见细边采样变化。
+- VSM原每帧dirty360..394、pending296..330、选64且持续逐出；修后稳定段及相机换位→返回/强制VSM重置后三组各两次诊断均dirty=selected=pending=eviction=0。phase union4070细页，admitted3046，仍使用既有coarse保障，不冒称所有细页驻留；`view-settled`表示当前有界质量profile收敛。相机/reset后generation2→3真实重建并再次收敛，未仅改状态机。
+
+本机详细产物在 `.local/island-tree/fix-performance.json`、`fix-summary.json`、`fix-vsm-camera-reset.json`、`fix-vsm-support-final.json`、`fix-transparency-final.json`、`fix-targeted-tests.txt` 和 `isolation-fixed-*.png`。诊断浏览器全部关闭，没有停止用户程序。
+
+### 原失败与限制
+
+- 第一轮第三receiver fragment读取instance的binding仅vertex可见，真实GPU拒绝；修visibility后重跑。一次onFinished读取已退出执行域的FrameGraph slot失败，改为encode阶段捕获物理owner；一次WGSL比较表达式被解析成template，括号修正后真GPU通过。失败原件保留本地 `analysis-profile-failure.json`、`fix-transparency-oracle.json` 等。
+- 曾试验phase union上用workgroup max替代像素score，审查后撤回；最终保exact单帧加总，再以独立peak合并。尝试caster footprint裁页未获完整自遮挡证明，全部撤回，不存在地面尺寸/距离启发式或漏阴影优化。
+- `vsm-quality-contract`旧oracle导入已退休 `hierarchical_work_generation/virtual_geometry_work/native_visibility` 404，未恢复旧owner；以新support GPU oracle和真实新主链camera/reset验证本次新增语义。额外运行的两条既有contract出现无关旧fake host/编译并发假设失败（native publication期望并行2个，实际有界1个；resize fake无discardFrameScratch），未改无关测试或宣称全套通过。
+- 当前最近receiver仍不能精确代表不同速度多层透明的全部运动；Cloud masks保持原策略，本次不称Cloud质量修复。VT atlas小场景固定税、alpha-weighted mip、叶片thin diffuse与BLEND投影阴影仍为已知独立事项。整Renderer正式跨设备/同条件ABBA/完整集成资格没有运行，不能升级为完成。

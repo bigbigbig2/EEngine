@@ -12,6 +12,7 @@ import { fileURLToPath } from "node:url";
 import { defineConfig } from "vite";
 import { bistroLocalModel } from "./lib/bistro-local-model";
 import { dungeonLocalModel } from "./integrated/dungeon-warkarma-texture-compression/local-model";
+import { skyAtmosphereAssets } from "./modules/sky-atmosphere/assets-plugin";
 
 const examplesRoot = fileURLToPath(new URL(".", import.meta.url));
 const integratedRoot = resolve(examplesRoot, "integrated");
@@ -38,7 +39,7 @@ function collectExamplePages(directory: string): Record<string, string> {
 export default defineConfig({
   root: examplesRoot,
   worker: { format: "es", plugins: () => [imageWorkerAssets()] },
-  plugins: [localCookedAssets(examplesRoot, ["weather"]), zorahAssets(), sponzaAssets(examplesRoot), imageWorkerAssets(), imageKernelsPlugin(examplesRoot), helloImageAssetsPlugin(examplesRoot), livingRoomAssets(examplesRoot), bistroLocalModel(examplesRoot), dungeonLocalModel(examplesRoot)],
+  plugins: [localCookedAssets(examplesRoot, ["weather", "virtual-texture"]), skyAtmosphereAssets(examplesRoot), zorahAssets(), sponzaAssets(examplesRoot), imageWorkerAssets(), imageKernelsPlugin(examplesRoot), helloImageAssetsPlugin(examplesRoot), livingRoomAssets(examplesRoot), bistroLocalModel(examplesRoot), dungeonLocalModel(examplesRoot)],
   server: {
     port: 5173,
     headers: {

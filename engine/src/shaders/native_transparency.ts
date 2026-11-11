@@ -16,6 +16,7 @@ import { ATMOSPHERE_RUNTIME_WGSL } from "./atmosphere/runtime.js";
 import { VIRTUAL_TEXTURE_FRAGMENT_FEEDBACK_WGSL } from "./virtual_texture.js";
 import type { VsmFilterMode } from "../gpu/GpuVsmFilterAbi.js";
 import type { AppearanceRenderDescriptor } from "../gpu/AppearanceProgramRegistry.js";
+import { NATIVE_TEMPORAL_SEED_VIEW_WGSL } from "../gpu/FinalPixelAbi.js";
 
 /** McGuire/Bavoil corrected 2014 paper, equations (6)/(9). Mathematical
  * expression, not copied listing code. worldToUnit converts world units to km. */
@@ -83,7 +84,7 @@ export function nativeTransparencyDescriptor(
     unlit: boolean;
     physical: boolean;
     vsmFilter: VsmFilterMode;
-    layers: "insert" | "shade";
+    layers: "insert" | "shade" | "temporal";
     clouds?: boolean;
     provoking?: boolean;
   }
@@ -129,7 +130,7 @@ export function nativeTransparencyDescriptor(
   const scalar = (name: string, fallback: string): string =>
     program.outputs[name] ? `values[${program.outputs[name]![0]}u]` : fallback;
   const shader = nativePacketVisibilityShader(program, materialLayout, 4, profile.provoking ?? true, {
-    lit: profile.layers !== "insert" && !profile.unlit,
+    lit: profile.layers === "shade" && !profile.unlit,
     feedback: !!program.virtualTextures,
     lightingLayout: [
       ...layout,
@@ -146,6 +147,9 @@ export function nativeTransparencyDescriptor(
     geometryLayout: [
       { binding: 13, visibility: 2, texture: { sampleType: "depth" } },
       { binding: 14, visibility: 2, buffer: { type: "uniform", minBindingSize: 16 } },
+      ...(profile.layers === "temporal"
+        ? [{ binding: 16, visibility: 2, buffer: { type: "uniform" as const } }]
+        : []),
       ...[
         {
           binding: 15,
@@ -206,7 +210,8 @@ fn native_safe_normal(value: vec3f, fallback: vec3f) -> vec3f {
   if squared > 1e-20 { return value * inverseSqrt(squared); }
   return fallback;
 }
-${profile.layers === "insert" ? "alias NativeOitOutput = vec4f;" : `struct NativeOitOutput { @location(0) accumulation: vec4f, @location(1) reveal: f32, @location(2) near_color: vec4f }`}
+${profile.layers === "temporal" ? NATIVE_TEMPORAL_SEED_VIEW_WGSL + "\n@group(0) @binding(16) var<uniform> temporal_view: NativeTemporalSeedView;" : ""}
+${profile.layers !== "shade" ? "alias NativeOitOutput = vec4f;" : `struct NativeOitOutput { @location(0) accumulation: vec4f, @location(1) reveal: f32, @location(2) near_color: vec4f }`}
 `,
     body: /* wgsl */ `
   // All C/X/Y derivatives above precede discard. Reject occluded fragments
@@ -219,7 +224,21 @@ ${profile.layers === "insert" ? "alias NativeOitOutput = vec4f;" : `struct Nativ
   let alpha = clamp(${scalar("alpha", "1.0")}, 0.0, 1.0);
   if alpha == 0.0 { discard; }
 ${
-  profile.layers === "insert"
+  profile.layers === "temporal"
+    ? `
+  let instance = frame_instances[fragment.identity.x].source;
+  let previous_world = eengine_instance_previous_from_current(instance) * fragment.world_position;
+  let previous_clip = temporal_view.previous_projection * temporal_view.previous_view * previous_world;
+  let previous_uv = previous_clip.xy / previous_clip.w * vec2f(0.5, -0.5) + vec2f(0.5);
+  let current_uv = fragment.position.xy / vec2f(temporal_view.control.xy);
+  let valid = temporal_view.control.z != 0u && eengine_instance_motion_valid(instance) &&
+    previous_clip.w > 1e-6 && previous_clip.z >= 0.0 && previous_clip.z <= previous_clip.w &&
+    all(previous_uv >= vec2f(0.0)) && all(previous_uv < vec2f(1.0)) &&
+    all(abs(previous_clip) < vec4f(3.402823466e38));
+  return vec4f(select(vec2f(0.0), current_uv - previous_uv, valid), fragment.position.z,
+    select(-alpha, alpha, valid));
+`
+    : profile.layers === "insert"
     ? `
   {
     let offset = (pixel.y * textureDimensions(opaque_depth).x + pixel.x) * NATIVE_OIT_LAYERS;
@@ -302,7 +321,7 @@ ${shared.material}
     source:
       shader.source.replace(
         "-> NativeOitOutput {",
-        profile.layers === "insert" ? "-> @location(0) NativeOitOutput {" : "-> NativeOitOutput {"
+        profile.layers !== "shade" ? "-> @location(0) NativeOitOutput {" : "-> NativeOitOutput {"
       ) +
       `
 struct NativeForwardReceiver { flags: u32 }
@@ -311,7 +330,10 @@ struct NativeForwardPlane { world_plane: vec4f }
     groups: shader.groups,
     vertexEntryPoint: shader.vertexEntryPoint,
     fragmentEntryPoint: shader.fragmentEntryPoint,
+    depthWrite: profile.layers === "temporal",
     targets:
-      profile.layers === "insert" ? [{ format: "rgba16float", writeMask: 0 }] : NATIVE_LAYERED_OIT_TARGETS
+      profile.layers === "temporal"
+        ? [{ format: "rgba32float" }]
+        : profile.layers === "insert" ? [{ format: "rgba16float", writeMask: 0 }] : NATIVE_LAYERED_OIT_TARGETS
   };
 }

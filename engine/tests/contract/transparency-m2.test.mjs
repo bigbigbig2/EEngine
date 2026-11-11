@@ -90,6 +90,12 @@ function fixture() {
         vsmFilter: "stable-pcf",
         layers: "insert",
       }),
+      temporal: nativeTransparencyDescriptor(program, [], {
+        unlit: true,
+        physical: false,
+        vsmFilter: "stable-pcf",
+        layers: "temporal",
+      }),
       materialEntries: [],
       unlit: true,
     },
@@ -100,7 +106,7 @@ const tick = () => new Promise((resolve) => setImmediate(resolve));
 // The device queue admits one compile at a time. Complete every required variant,
 // retaining the atomicity assertions between stages instead of assuming parallel calls.
 async function completeCompiles(f, start = 0, fail = -1, message = "compile failed") {
-  for (let index = start; index < start + 4; index++) {
+  for (let index = start; index < start + 6; index++) {
     for (let attempt = 0; f.compiles.length <= index && attempt < 100; attempt++) await tick();
     if (fail >= 0 && index > fail && !f.compiles[index]) return;
     assert.ok(f.compiles[index], `missing required pipeline variant ${index}`);
@@ -125,13 +131,17 @@ test("forward publication is atomic, deduplicates material instances and retires
   f.compiles[0].resolve({ cull: "back" });
   await tick();
   assert.throws(() => p.commit(), /complete/);
-  for (let index = 1; index < 4; index++) {
+  for (let index = 1; index < 6; index++) {
     assert.ok(f.compiles[index]);
     f.compiles[index].resolve({});
     await tick();
   }
   await p.ready;
   p.commit();
+  assert.ok(p.temporalPipeline(0));
+  assert.equal(p.transparentRoutes[0].temporal.depthWrite, true);
+  assert.equal(p.transparentRoutes[0].descriptor.depthWrite, false);
+  assert.deepEqual(p.transparentRoutes[0].temporal.targets, [{ format: "rgba32float" }]);
   const q = p.retainQuery();
   await p.retire(Promise.resolve());
   assert.ok(f.buffers.every((b) => !b.destroyed));
@@ -206,7 +216,7 @@ test("forward route capacity rejects before allocating another candidate", async
   const f = fixture();
   const registry = new AppearanceProgramRegistry(f.device, {
     maxPrograms: 1,
-    maxRenderPrograms: 2,
+    maxRenderPrograms: 3,
     maxConcurrentCompiles: 1,
     maxSourceBytes: 512 * 1024,
   });
