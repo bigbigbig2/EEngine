@@ -12,6 +12,7 @@ globalThis.GPUTextureUsage = {
 };
 const { NativeSurface } = await import("../../.test-dist/render/surface/NativeSurface.js");
 const { nativeSurfaceDescriptor } = await import("../../.test-dist/shaders/native_surface.js");
+const { nativeGeometryInputsWgsl } = await import("../../.test-dist/shaders/native_geometry_inputs.js");
 const { AppearanceGraphBuilder } = await import("../../.test-dist/material/AppearanceGraph.js");
 const { compileAppearanceGraph } = await import("../../.test-dist/material/AppearanceGraphCompiler.js");
 const { lowerNativeMaterial } = await import("../../.test-dist/shaders/native_material.js");
@@ -498,4 +499,41 @@ test("Product native programs close only their geometry and enabled GI consumers
   assert.doesNotMatch(noLocal.source, /fn shade_standard_material_direct/);
   assert.match(noLocal.source, /struct GpuPrimitiveTypeTable/);
   assert.ok(noLocal.groups[1].some((entry) => entry.binding === 2));
+});
+
+test("Native CXY geometry inputs share one sample per interpolation point", () => {
+  const sampled = nativeGeometryInputsWgsl(new Set([1, 5, 6]));
+  assert.equal((sampled.match(/fn native_geometry_sample/g) ?? []).length, 1);
+  assert.equal((sampled.match(/fn native_geometry_neighbor_sample/g) ?? []).length, 1);
+  assert.match(sampled, /fn native_geometry_input_1\(\n  sample: NativeGeometrySample/);
+  assert.match(sampled, /fn native_geometry_input_5\(\n  sample: NativeGeometrySample/);
+  assert.doesNotMatch(sampled, /fn native_geometry_input_5\(\n  corners: GeometryCompletion/);
+
+  const split = nativeGeometryInputsWgsl(new Set([1, 5, 6]), new Set([1, 4]));
+  assert.doesNotMatch(split, /native_geometry_neighbor_sample/);
+  assert.match(split, /fn native_geometry_input_neighbor_1\(\n  corners: GeometryCompletion/);
+  assert.match(split, /fn native_geometry_input_neighbor_4\(\n  corners: GeometryCompletion/);
+
+  const direct = nativeGeometryInputsWgsl(new Set([1, 2]));
+  assert.doesNotMatch(direct, /NativeGeometrySample/);
+  assert.match(direct, /fn native_geometry_input_1\(\n  corners: GeometryCompletion/);
+});
+
+test("Native CXY keeps neighbor points light when material inputs are direct", () => {
+  const builder = new AppearanceGraphBuilder();
+  builder.output("baseColor", builder.input("vertexColor", 3, "geometry"));
+  const program = lowerNativeMaterial(compileAppearanceGraph(builder.build()));
+  const source = nativeSurfaceDescriptor(program, [], {
+    compact: true,
+    productGeometry: true,
+    unlit: false,
+    reactive: true,
+    physicalSun: true
+  }).source;
+  assert.match(source, /let geometry_center = native_geometry_sample\(corners, interpolation\.weights\);/);
+  assert.doesNotMatch(source, /let geometry_[xy] = native_geometry_neighbor_sample/);
+  assert.equal((source.match(/surface_source_triangle\(decoded\.local_primitive\)/g) ?? []).length, 1);
+  assert.doesNotMatch(source, /surface_source_triangle_corner\(decoded\.local_primitive/);
+  assert.match(source, /inputs\.x\[0u\] = native_geometry_input_neighbor_4\(corners, interpolation\.weights \+ interpolation\.dx\);/);
+  assert.match(source, /inputs\.y\[0u\] = native_geometry_input_neighbor_4\(corners, interpolation\.weights \+ interpolation\.dy\);/);
 });

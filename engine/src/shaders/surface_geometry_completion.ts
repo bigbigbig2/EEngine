@@ -32,7 +32,7 @@ export function surfaceGeometryCompletionWgsl(needs?: number): string {
     ${required(1 << 4) ? `if (geometry_needs & (1u << 4u)) != 0u { result.color.p${corner} = surface_source_vertex_color(vertex_${corner}); }` : ""}
 `;
   const corners = [0, 1, 2].map((corner) => /* wgsl */ `
-  let vertex_${corner} = surface_source_triangle_corner(decoded.local_primitive, ${corner}u);
+  let vertex_${corner} = triangle[${corner}u];
   if vertex_${corner} >= count.x { return result; }
   let position_${corner} = surface_source_vertex_position(vertex_${corner});
   if world_needed { result.position.p${corner} = transform * vec4f(position_${corner}, 1.0); }
@@ -86,6 +86,7 @@ fn geometry_complete_resolved(decoded: EEngineVisibilityKeyResolveResult,
   var result: ${staged ? "GeometryResolved" : "GeometryCompletion"};
   let count = surface_source_load(work);
   if decoded.local_primitive >= count.y { return result; }
+  let triangle = surface_source_triangle(decoded.local_primitive);
   result.flags = instance.source.flags;
   let transform = eengine_instance_current_object_to_world(instance.source);
   let normals = mat3x3f(instance.normal_x.xyz, instance.normal_y, instance.normal_z.xyz) * sign(instance.normal_x.w);

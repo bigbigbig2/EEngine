@@ -2,7 +2,7 @@ import type { AmbientOcclusionConsumer } from "../render/ao/AmbientOcclusionSett
 import { cloudLayoutEntries } from "../render/environment/CloudResources.js";
 import { XE_GTAO_DIRECTIONAL_WGSL } from "../render/ao/XeGtaoDirectionalAbi.js";
 import { NATIVE_DIFFUSE_AO_WGSL } from "./ambient_occlusion_composition.js";
-import { nativeGeometryInputsWgsl } from "./native_geometry_inputs.js";
+import { nativeGeometryInputsWgsl, nativeGeometryUsesSample } from "./native_geometry_inputs.js";
 import { nativePublicationAccessors } from "../gpu/NativePublicationAbi.js";
 import { VIRTUAL_TEXTURE_FEEDBACK_WGSL } from "./virtual_texture.js";
 import { VT_FEEDBACK_MAILBOX_WORDS } from "../gpu/VirtualTextureAbi.js";
@@ -568,35 +568,66 @@ export function nativeSurfaceWgsl(
     throw new RangeError("Native cost slice must be A through G, B0 or K (Resolve query keys)");
   }
   let needs = profile.unlit ? (profile.finalPixel ? 1 << 7 : 0) : (1 << 7) | (1 << 5) | (1 << 6);
-  const inputs: string[] = [];
-  const geometryKinds = new Set<number>([5, 6]);
+  const geometryKinds = new Set<number>();
+  const centerGeometryKinds = new Set<number>([5, 6]);
+  const inputKinds: Array<number | undefined> = [];
+  const inputExpressions: string[] = [];
   program.inputs.forEach((input, index) => {
-    let expression: string;
     if (input.domain === "dynamic" || input.domain === "nonlocal") {
-      expression = program.instanceInputs
-        ? `vec4f(${Array.from(
-            { length: 4 },
-            (_, channel) =>
-              `native_material_constant(entry.constant_base, ${program.constants.length + 2 + index * 4 + channel}u)`
-          ).join(", ")})`
-        : `native_frame_inputs[${index}u]`;
-    } else {
-      const kind = GEOMETRY_INPUTS[input.name];
-      if (kind === undefined) {
-        throw new Error(`Native Surface input '${input.name}' requires an explicit geometry semantic`);
-      }
-      needs |= 1 << kind;
-      geometryKinds.add(kind);
-      expression = `native_geometry_input_${kind}(corners, weights)`;
+      inputKinds.push(undefined);
+      inputExpressions.push(
+        program.instanceInputs
+          ? `vec4f(${Array.from(
+              { length: 4 },
+              (_, channel) =>
+                `native_material_constant(entry.constant_base, ${program.constants.length + 2 + index * 4 + channel}u)`
+            ).join(", ")})`
+          : `native_frame_inputs[${index}u]`
+      );
+      return;
     }
+    const kind = GEOMETRY_INPUTS[input.name];
+    if (kind === undefined) {
+      throw new Error(`Native Surface input '${input.name}' requires an explicit geometry semantic`);
+    }
+    inputKinds.push(kind);
+    inputExpressions.push("");
+    needs |= 1 << kind;
+    geometryKinds.add(kind);
+    centerGeometryKinds.add(kind);
+  });
+  const geometrySample = nativeGeometryUsesSample(centerGeometryKinds);
+  const neighborGeometrySample = nativeGeometryUsesSample(geometryKinds);
+  const geometrySampleDeclarations = [
+    ...(geometrySample
+      ? ["  let geometry_center = native_geometry_sample(corners, interpolation.weights);"]
+      : []),
+    ...(neighborGeometrySample
+      ? [
+          "  let geometry_x = native_geometry_neighbor_sample(corners, interpolation.weights + interpolation.dx);",
+          "  let geometry_y = native_geometry_neighbor_sample(corners, interpolation.weights + interpolation.dy);"
+        ]
+      : [])
+  ].join("\n");
+  const geometryCenter = geometrySample ? "geometry_center" : "corners, interpolation.weights";
+  const inputs: string[] = [];
+  program.inputs.forEach((input, index) => {
+    const kind = inputKinds[index];
     for (const [point, weights] of [
       ["center", "interpolation.weights"],
       ["x", "interpolation.weights + interpolation.dx"],
       ["y", "interpolation.weights + interpolation.dy"]
     ]) {
-      inputs.push(
-        `  inputs.${point}[${index}u] = ${expression.replace("corners, weights", `corners, ${weights}`)};`
-      );
+      let pointExpression = inputExpressions[index]!;
+      if (kind !== undefined) {
+        const neighbor = point !== "center";
+        const inputFunction = `native_geometry_input_${neighbor ? "neighbor_" : ""}${kind}`;
+        const usesSample = neighbor ? neighborGeometrySample : geometrySample;
+        pointExpression = usesSample
+          ? `${inputFunction}(geometry_${point})`
+          : `${inputFunction}(corners, ${weights})`;
+      }
+      inputs.push(`  inputs.${point}[${index}u] = ${pointExpression};`);
     }
   });
   // Tangent orthogonalization, normal orientation and view-direction fallback
@@ -717,13 +748,14 @@ ${sharedCachePopulate}
 `;
   const rasterFlags = `  let raster_flags = u32(native_material_constant(entry.constant_base, ${program.constants.length + 1}u));`;
   let evaluation = /* wgsl */ `
+${geometrySampleDeclarations}
   var inputs: NativeMaterialInputs;
 ${inputs.join("\n")}
   let values = native_material_evaluate(entry.constant_base, inputs);
 ${fusedSun ? "" : rasterFlags}
   let position = resolved_position;
-  let normal = native_geometry_input_5(corners, interpolation.weights).xyz;
-  let tangent = native_geometry_input_6(corners, interpolation.weights);
+  let normal = native_geometry_input_5(${geometryCenter}).xyz;
+  let tangent = native_geometry_input_6(${geometryCenter});
   let basis = mat3x3f(tangent.xyz, cross(normal, tangent.xyz) * tangent.w, normal);
 ${material}
 `;
@@ -822,7 +854,7 @@ const geometry_needs: u32 = ${needs}u;
 ${nativePublicationAccessors("native_publication")}
 ${program.virtualTextures ? VIRTUAL_TEXTURE_FEEDBACK_WGSL : ""}
 ${program.source}
-${nativeGeometryInputsWgsl(geometryKinds)}
+${nativeGeometryInputsWgsl(centerGeometryKinds, geometryKinds)}
 ${
   fusedSun
     ? `fn native_face_normal(value: vec3f, position: vec3f) -> vec3f {

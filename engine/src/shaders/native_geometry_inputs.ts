@@ -37,13 +37,122 @@ fn native_geometry_input(corners: GeometryCompletion, weights: vec3f, kind: u32)
 }
 `;
 
-/** Specialize semantic access before WGSL compilation, rather than passing a
- * complete corner aggregate through a switch at every C/X/Y call site. */
-export function nativeGeometryInputsWgsl(kinds: ReadonlySet<number>): string {
+const SAMPLE_KINDS = new Set([5, 6, 7, 8, 10, 11, 12, 13, 14]);
+const NORMAL_KINDS = new Set([5, 6, 8, 11, 12, 14]);
+const TANGENT_KINDS = new Set([6, 12]);
+
+/** Whether the generated kind functions consume a shared per-point sample. */
+export function nativeGeometryUsesSample(kinds: ReadonlySet<number>): boolean {
+  for (const kind of kinds) {
+    if (SAMPLE_KINDS.has(kind)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function hasAny(kinds: ReadonlySet<number>, values: ReadonlySet<number>): boolean {
+  for (const value of values) {
+    if (kinds.has(value)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+interface SamplePlan {
+  readonly fields: readonly string[];
+  readonly prelude: string;
+  readonly arguments: readonly string[];
+}
+
+function samplePlan(kinds: ReadonlySet<number>): SamplePlan {
+  const needNormal = hasAny(kinds, NORMAL_KINDS);
+  const needTangent = hasAny(kinds, TANGENT_KINDS);
+  const needUV = kinds.has(1) || kinds.has(2);
+  const needUV2 = kinds.has(3);
+  const needColor = kinds.has(4);
+  const normalPrelude = needNormal
+    ? `  let geometric = native_safe_normal(corners.world_plane.xyz, vec3f(0.0, 0.0, 1.0));
+  let raw = native_attribute(corners.normal, weights);
+  let unflipped = native_safe_normal(raw.xyz, geometric);
+  let flip = (corners.flags & 16u) != 0u &&
+    dot(unflipped, settings.camera_position_exposure.xyz - position.xyz) < 0.0;
+  let normal = select(unflipped, -unflipped, flip);
+  let normal_w = raw.w;
+`
+    : "";
+  const tangentPrelude = needTangent
+    ? `  let raw_tangent = native_attribute(corners.tangent, weights);
+  let fallback = native_safe_normal(cross(select(vec3f(0.0, 0.0, 1.0),
+    vec3f(0.0, 1.0, 0.0), abs(unflipped.z) > 0.99), unflipped), vec3f(1.0, 0.0, 0.0));
+  let tangent = native_safe_normal(raw_tangent.xyz - unflipped * dot(unflipped, raw_tangent.xyz), fallback);
+  let oriented_tangent = select(tangent, -tangent, flip);
+  let tangent_w = raw_tangent.w;
+`
+    : "";
+  const uvPrelude = needUV ? "  let uv = native_attribute(corners.uv, weights);\n" : "";
+  const uv2Prelude = needUV2 ? "  let uv2 = native_attribute(corners.uv2, weights);\n" : "";
+  const colorPrelude = needColor ? "  let color = native_attribute(corners.color, weights);\n" : "";
+  return {
+    fields: [
+      "  position: vec4f,",
+      ...(needNormal ? ["  normal: vec3f,", "  normal_w: f32,"] : []),
+      ...(needTangent ? ["  tangent: vec3f,", "  tangent_w: f32,"] : []),
+      ...(needUV ? ["  uv: vec4f,"] : []),
+      ...(needUV2 ? ["  uv2: vec4f,"] : []),
+      ...(needColor ? ["  color: vec4f,"] : [])
+    ],
+    prelude: normalPrelude + tangentPrelude + uvPrelude + uv2Prelude + colorPrelude,
+    arguments: [
+      "    position,",
+      ...(needNormal ? ["    normal,", "    normal_w,"] : []),
+      ...(needTangent ? ["    oriented_tangent,", "    tangent_w,"] : []),
+      ...(needUV ? ["    uv,"] : []),
+      ...(needUV2 ? ["    uv2,"] : []),
+      ...(needColor ? ["    color,"] : [])
+    ]
+  };
+}
+
+function sampleDeclaration(typeName: string, functionName: string, kinds: ReadonlySet<number>): string {
+  const plan = samplePlan(kinds);
+  return `struct ${typeName} {
+${plan.fields.join("\n")}
+}
+fn ${functionName}(corners: GeometryCompletion, weights: vec3f) -> ${typeName} {
+  let position = native_attribute(corners.position, weights);
+${plan.prelude}  return ${typeName}(
+${plan.arguments.join("\n")}
+  );
+}`;
+}
+
+function directInputFunction(name: string, expression: string): string {
+  return `fn ${name}(
+  corners: GeometryCompletion,
+  weights: vec3f
+) -> vec4f {
+  return ${expression};
+}`;
+}
+
+function inputExpression(expressions: Record<number, string>, kind: number): string {
+  const expression = expressions[kind];
+  if (expression === undefined) {
+    throw new Error(`Unsupported native geometry input kind ${kind}`);
+  }
+  return expression;
+}
+
+/** Specialize semantic access before WGSL compilation. Center and neighbor
+ * points use separate demand sets; a point builds only the fields it needs. */
+export function nativeGeometryInputsWgsl(
+  centerKinds: ReadonlySet<number>,
+  neighborKinds: ReadonlySet<number> = centerKinds
+): string {
   const prefix = NATIVE_GEOMETRY_INPUTS_WGSL.slice(0, NATIVE_GEOMETRY_INPUTS_WGSL.indexOf("fn native_geometry_input("));
-  const body = NATIVE_GEOMETRY_INPUTS_WGSL.slice(NATIVE_GEOMETRY_INPUTS_WGSL.indexOf("  let position ="),
-    NATIVE_GEOMETRY_INPUTS_WGSL.indexOf("  switch kind"));
-  const expressions: Record<number, string> = {
+  const directExpressions: Record<number, string> = {
     1: "vec4f(native_attribute(corners.uv, weights).xy, 0.0, 0.0)",
     2: "vec4f(native_attribute(corners.uv, weights).zw, 0.0, 0.0)",
     3: "native_attribute(corners.uv2, weights)",
@@ -59,11 +168,56 @@ export function nativeGeometryInputsWgsl(kinds: ReadonlySet<number>): string {
     13: "settings.view_matrix * position",
     14: "vec4f((settings.view_matrix * vec4f(normal, 0.0)).xyz, raw.w)",
   };
-  return prefix + [...kinds].map((kind) => {
-    const prelude = kind <= 4 || kind === 9 ? "" : body;
-    return `fn native_geometry_input_${kind}(corners: GeometryCompletion, weights: vec3f) -> vec4f {
-${prelude}
-  return ${expressions[kind]};
-}`;
-  }).join("\n");
+
+  const sampleExpressions: Record<number, string> = {
+    1: "vec4f(sample.uv.xy, 0.0, 0.0)",
+    2: "vec4f(sample.uv.zw, 0.0, 0.0)",
+    3: "sample.uv2",
+    4: "sample.color",
+    5: "vec4f(sample.normal, sample.normal_w)",
+    6: "vec4f(sample.tangent, sample.tangent_w)",
+    7: "sample.position",
+    8: "vec4f(native_safe_normal(settings.camera_position_exposure.xyz - sample.position.xyz, sample.normal), 0.0)",
+    9: "vec4f(settings.camera_position_exposure.xyz, 1.0)",
+    10: "sample.position",
+    11: "vec4f(sample.normal, sample.normal_w)",
+    12: "vec4f(sample.tangent, sample.tangent_w)",
+    13: "settings.view_matrix * sample.position",
+    14: "vec4f((settings.view_matrix * vec4f(sample.normal, 0.0)).xyz, sample.normal_w)"
+  };
+  const parts = [prefix];
+  const centerSample = nativeGeometryUsesSample(centerKinds);
+  const neighborSample = nativeGeometryUsesSample(neighborKinds);
+  if (centerSample) {
+    parts.push(sampleDeclaration("NativeGeometrySample", "native_geometry_sample", centerKinds));
+    parts.push([...centerKinds].map((kind) => `fn native_geometry_input_${kind}(
+  sample: NativeGeometrySample
+) -> vec4f {
+  return ${inputExpression(sampleExpressions, kind)};
+}`).join("\n"));
+  } else {
+    parts.push([...centerKinds].map((kind) =>
+      directInputFunction(`native_geometry_input_${kind}`, inputExpression(directExpressions, kind))
+    ).join("\n"));
+  }
+  if (neighborSample) {
+    parts.push(sampleDeclaration(
+      "NativeGeometryNeighborSample",
+      "native_geometry_neighbor_sample",
+      neighborKinds
+    ));
+    parts.push([...neighborKinds].map((kind) => `fn native_geometry_input_neighbor_${kind}(
+  sample: NativeGeometryNeighborSample
+) -> vec4f {
+  return ${inputExpression(sampleExpressions, kind)};
+}`).join("\n"));
+  } else {
+    parts.push([...neighborKinds].map((kind) =>
+      directInputFunction(
+        `native_geometry_input_neighbor_${kind}`,
+        inputExpression(directExpressions, kind)
+      )
+    ).join("\n"));
+  }
+  return parts.filter((part) => part.length > 0).join("\n");
 }
