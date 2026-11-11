@@ -3,6 +3,8 @@ state: generated
 ---
 # RTX 2060 SUPER / 完整 Bistro 性能审计
 
+**适用范围：本目录的主基线是原始 `frameScene()` 远景，C-near 仍为俯视前移，不是酒馆门前人眼视角。** 门前补测及独立瓶颈判断见 [酒馆门前补测](../2026-11-11-bistro-tavern-front/README.md)，不能用本目录的热点排序替代近景结论。
+
 本次工作只修改诊断和验证入口，没有实施 NativeSurface、VSM、SSSR 或其他生产算法重构。
 
 - [成本与架构分析](bottleneck-analysis.md)

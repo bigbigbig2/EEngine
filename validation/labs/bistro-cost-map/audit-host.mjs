@@ -1,3 +1,4 @@
+import { roadTrajectory } from "./road-trajectory.mjs";
 import { prepareRendererProfile } from "../../../engine/src/devtools/RendererInstrumentation.ts";
 import { gpuFrameIntervals } from "../../../engine/src/devtools/FrameQueries.ts";
 import { FirstPersonControls } from "../../../engine/src/camera/FirstPersonControls.ts";
@@ -34,7 +35,7 @@ export async function installAudit() {
   const stamp = () => ({
     frame: renderer.frame_count,
     cameraRevision: renderer._defaultViewState.cameraRevision,
-    key: command?.diagnostics?.frame ? { ...command.diagnostics.frame } : null,
+    key: command?.diagnostics?.frame ? { ...command.diagnostics.frame } : null
   });
   let controlsMs = 0;
   hook(
@@ -49,7 +50,7 @@ export async function installAudit() {
         } finally {
           controlsMs += performance.now() - start;
         }
-      },
+      }
   );
   hook(
     renderer,
@@ -57,10 +58,10 @@ export async function installAudit() {
     (original) =>
       function (...args) {
         if (paused) return false;
-        if (trajectory) {
-          const pose = trajectory(trajectoryStep);
-          host.setCamera(pose.position, pose.target, false);
-        }
+        const trajectoryAt = performance.now();
+        const trajectoryPose = trajectory?.(trajectoryStep);
+        if (trajectoryPose) host.setCamera(trajectoryPose.position, trajectoryPose.target, false);
+        const trajectoryCpuMs = trajectoryPose ? performance.now() - trajectoryAt : 0;
         if (!active) return original.apply(this, args);
         if (active.attempts.length >= 200000) throw Error("Host attempt capacity exceeded");
         command = null;
@@ -68,7 +69,7 @@ export async function installAudit() {
           before = renderer.frame_count;
         const pose = {
           position: [camera.position.x, camera.position.y, camera.position.z],
-          forward: [camera.forward.x, camera.forward.y, camera.forward.z],
+          forward: [camera.forward.x, camera.forward.y, camera.forward.z]
         };
         try {
           return original.apply(this, args);
@@ -78,15 +79,24 @@ export async function installAudit() {
             at: start,
             end: performance.now(),
             controlsMs,
+            trajectoryCpuMs,
+            trajectorySample: trajectoryPose
+              ? {
+                  step: trajectoryPose.step ?? trajectoryStep,
+                  phase: trajectoryPose.phase ?? null,
+                  distance: trajectoryPose.distance ?? null,
+                  cycle: trajectoryPose.cycle ?? null
+                }
+              : null,
             before,
             after: renderer.frame_count,
             ...stamp(),
             deferral: renderer.frame_count === before ? renderer._lastFrameDeferral : null,
-            pose,
+            pose
           });
           controlsMs = 0;
         }
-      },
+      }
   );
   hook(
     renderer._frameCoordinator,
@@ -96,7 +106,7 @@ export async function installAudit() {
         const f = original.apply(this, args);
         command = f.command;
         return f;
-      },
+      }
   );
   hook(
     renderer._frameCoordinator,
@@ -117,19 +127,19 @@ export async function installAudit() {
           key: key ? { ...key } : null,
           finishCpuMs: c.finishCpuMs,
           submitCpuMs: c.submitCpuMs,
-          completionAt: null,
+          completionAt: null
         };
         window.submits.push(row);
         const completion = c.gpuDone.then(
           () => {
             row.completionAt = performance.now();
           },
-          (e) => window.errors.push(String(e)),
+          (e) => window.errors.push(String(e))
         );
         pending.add(completion);
         void completion.finally(() => pending.delete(completion));
         return result;
-      },
+      }
   );
   const surface = renderer._defaultViewState.surface;
   hook(
@@ -145,7 +155,7 @@ export async function installAudit() {
         } finally {
           active.preparations.push({ at: start, ms: performance.now() - start, ...stamp() });
         }
-      },
+      }
   );
   hook(
     surface,
@@ -155,7 +165,7 @@ export async function installAudit() {
         const result = original.apply(this, args);
         if (active?.kind === "workload" && command && input) census.encode(command, input);
         return result;
-      },
+      }
   );
   for (const name of ["dispatch", "dispatchCommon"]) {
     hook(
@@ -184,7 +194,7 @@ export async function installAudit() {
                   ? [Math.ceil(args[3] / (args[5] ?? 8)), Math.ceil(args[4] / (args[5] ?? 8)), 1]
                   : args[6]
                     ? null
-                    : [args[4], args[5], 1],
+                    : [args[4], args[5], 1]
             });
             if (stage === "intersect" || stage === "intersectAir" || stage === "intersectCloud") {
               if (active.kind === "workload" && census)
@@ -192,13 +202,13 @@ export async function installAudit() {
                   args[0],
                   args[3].find(([binding]) => binding === 1)[1].buffer,
                   args[6],
-                  sssrLobe,
+                  sssrLobe
                 );
             }
             if (stage === "spatial") sssrLobe++;
           }
           return result;
-        },
+        }
     );
   }
   const observer = new PerformanceObserver((list) => {
@@ -217,7 +227,7 @@ export async function installAudit() {
     admission: renderer.frameSubmissionEvidence(),
     pipelines: renderer.pipelinePreparationEvidence(),
     resources: host.resources(),
-    retention: host.retention(),
+    retention: host.retention()
   });
   function conditions() {
     const report = host.report();
@@ -228,23 +238,23 @@ export async function installAudit() {
       resolution: renderer.resolutionEvidence(),
       cone: {
         enabled: false,
-        source: "ViewGeometryExecution.beginFrame omits coneEnabled; GeometryViewUniform defaults false",
+        source: "ViewGeometryExecution.beginFrame omits coneEnabled; GeometryViewUniform defaults false"
       },
       hzbRecovery: renderer.packed_visibility_current_hzb_late_recheck_enabled,
       screen: {
         width: screen.width,
         height: screen.height,
         dpr: devicePixelRatio,
-        visibility: document.visibilityState,
+        visibility: document.visibilityState
       },
       features: [...renderer.device.features],
       limits: Object.fromEntries(
         Object.keys(Object.getPrototypeOf(renderer.device.limits))
           .filter((k) => typeof renderer.device.limits[k] === "number")
-          .map((k) => [k, renderer.device.limits[k]]),
+          .map((k) => [k, renderer.device.limits[k]])
       ),
       graph: renderer.mainFrameGraphEvidence(),
-      pipeline: renderer.pipelinePreparationEvidence(),
+      pipeline: renderer.pipelinePreparationEvidence()
     };
   }
   async function settle(minimum = 120) {
@@ -263,7 +273,7 @@ export async function installAudit() {
         s.texture?.uploadBytes,
         s.texture?.virtual?.uploadBytes,
         s.streaming?.scheduler.pending,
-        s.streaming?.scheduler.inFlightBytes,
+        s.streaming?.scheduler.inFlightBytes
       ]);
       const ready =
         s.load.fullGeometrySettled &&
@@ -284,6 +294,7 @@ export async function installAudit() {
     frames = 128,
     motion = null,
     continueMotion = false,
+    cameraLabel = "original frameScene"
   }) {
     if (active) throw Error("An audit window is already open");
     if (kind === "workload" && !census) census = await prepareSurfaceAudit(renderer);
@@ -299,7 +310,7 @@ export async function installAudit() {
         geometryHeaders: kind === "workload",
         vsmHeaders: kind === "workload",
         visibilityCounters: kind === "workload",
-        producerGroups: kind === "workload" ? ["work", "surface-audit"] : [],
+        producerGroups: kind === "workload" ? ["work", "surface-audit"] : []
       });
       if (kind === "workload") {
         const base = runtime.profile(profileId),
@@ -312,9 +323,9 @@ export async function installAudit() {
                 metric: index,
                 capability: "supported",
                 everyAttempts: 1,
-                reason: null,
+                reason: null
               }))
-              .filter((s) => base.groups.includes(runtime.catalog.metrics[s.metric].group)),
+              .filter((s) => base.groups.includes(runtime.catalog.metrics[s.metric].group))
           );
         profileId = id;
       }
@@ -324,9 +335,9 @@ export async function installAudit() {
         warmupSuccessfulFrames: 0,
         conditions: {
           scene: "Full cooked Bistro release",
-          camera: motion ?? "original frameScene",
+          camera: motion ? (typeof motion === "string" ? motion : JSON.stringify(motion)) : cameraLabel,
           residency: "settled before static windows; see before/after",
-          thermal: "external nvidia-smi",
+          thermal: "external nvidia-smi"
         },
         limits: {
           maxFrames: frames,
@@ -340,8 +351,8 @@ export async function installAudit() {
           prepareTimeoutMs: 120000,
           warmupTimeoutMs: 120000,
           maxRecordDurationMs: 120000,
-          drainTimeoutMs: 10000,
-        },
+          drainTimeoutMs: 10000
+        }
       });
       runtime.capturePrepared();
     } else runtime.setMode("off");
@@ -357,7 +368,7 @@ export async function installAudit() {
       raf: [],
       longtasks: [],
       samples: [],
-      errors: [],
+      errors: []
     };
     const window = active;
     let nextSample = window.started;
@@ -375,7 +386,7 @@ export async function installAudit() {
           geometry: renderer.geometryStreamingEvidence(scene),
           texture: renderer.graphics.texture_residency_if_created?.evidence(),
           temporal: renderer.temporalHistoryEvidence(),
-          pipelines: renderer.pipelinePreparationEvidence(),
+          pipelines: renderer.pipelinePreparationEvidence()
         });
       }
       if (performance.now() - window.started > 150000) throw Error("Audit window timed out");
@@ -418,13 +429,13 @@ export async function installAudit() {
         submitted: renderer.frame_count - first,
         before,
         after: detail(),
-        conditions: conditions(),
+        conditions: conditions()
       };
     },
     postRelease() {
       return {
         geometry: geometryProductGpuBudgetEvidence(renderer.device),
-        resources: renderer.graphics.resource_accounting.snapshot(),
+        resources: renderer.graphics.resource_accounting.snapshot()
       };
     },
     resize(width, height) {
@@ -457,22 +468,23 @@ export async function installAudit() {
               bindingSet: entry.bindingSet,
               inputs: entry.program.inputs,
               textureQueries: entry.program.textureQueries,
-              constants: entry.program.constants,
+              constants: entry.program.constants
             })),
             plan: surface.state?.bins.plan,
             routes: input.routes.map(({ programIndex, bindingSet, unlit }) => ({
               programIndex,
               bindingSet,
-              unlit,
+              unlit
             })),
-            reflection: renderer._defaultViewState.reflection?.active?.capacity ?? null,
+            reflection: renderer._defaultViewState.reflection?.active?.capacity ?? null
           }
         : null;
-    },
+    }
   };
 }
 
 function makeTrajectory(name, start, camera) {
+  if (typeof name === "object" && name.kind === "road") return roadTrajectory(name, camera);
   const p = [camera.position.x, camera.position.y, camera.position.z],
     f = [camera.forward.x, camera.forward.y, camera.forward.z];
   const distance = Math.hypot(...p),
@@ -497,7 +509,7 @@ function makeTrajectory(name, start, camera) {
     const direction = [
       f[0] * Math.cos(angle) - f[2] * Math.sin(angle),
       f[1],
-      f[0] * Math.sin(angle) + f[2] * Math.cos(angle),
+      f[0] * Math.sin(angle) + f[2] * Math.cos(angle)
     ];
     return { position, target: position.map((v, i) => v + direction[i] * distance) };
   };

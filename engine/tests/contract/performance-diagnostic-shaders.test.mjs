@@ -9,6 +9,7 @@ import { nativeExecutionClassifyWgsl } from "../../.test-dist/shaders/native_exe
 import { vsmShadowResolveWgsl } from "../oracle/reference/s3/vsm_shadow_resolve.mjs";
 import {
   VSM_RECEIVER_DEMAND_WGSL,
+  VSM_RECEIVER_AGGREGATION_WGSL,
   vsmReceiverDemandDiagnosticWgsl,
 } from "../../.test-dist/shaders/vsm_receiver_demand.js";
 
@@ -27,6 +28,8 @@ test("Native diagnostic specializations retain winner predicates and G is the so
   const main = (source) => source.slice(source.lastIndexOf("@compute @workgroup_size("));
   for (const source of Object.values(generated)) {
     const body = main(source);
+    assert.equal((body.match(/let raster_flags =/g) ?? []).length, 1,
+      "Every specialization must declare the shared raster flags exactly once");
     assert.match(body, /mask & \(1u << \(lane % 32u\)\)/);
     const recover = source.slice(
       source.indexOf("fn native_recover_winner("), source.lastIndexOf("@compute @workgroup_size("));
@@ -82,14 +85,17 @@ test("Native diagnostic specializations retain winner predicates and G is the so
 
 test("VSM aggregation keeps barriers uniform and diagnostics count actual publications", () => {
   const source = vsmReceiverDemandDiagnosticWgsl();
-  const main = source.slice(source.indexOf("fn main("), source.indexOf("fn mark_coarse("));
+  const start = source.indexOf("fn main(");
+  const main = source.slice(start, source.indexOf("\n@compute", start));
   assert.doesNotMatch(main, /return;/);
   assert.equal(main.match(/workgroupBarrier\(\)/g).length, 2);
   assert.match(main, /publish_receiver_pages\(pair, lane\)/);
   assert.match(main, /diagnostic_workgroups\[index \+ 1u\]/);
   assert.doesNotMatch(VSM_RECEIVER_DEMAND_WGSL, /diagnostic_/);
   assert.equal(VSM_RECEIVER_DEMAND_WGSL.match(/workgroupBarrier\(\)/g).length, 1);
-  assert.equal(source.match(/atomicAdd\(&diagnostic_totals\[3\]/g).length, 2);
+  // Both exhausted probes and normal slots now call one shared publication helper.
+  assert.equal(VSM_RECEIVER_AGGREGATION_WGSL.match(/mark_requested_page\(page\);/g).length, 2);
+  assert.equal(source.match(/atomicAdd\(&diagnostic_totals\[3\]/g).length, 1);
   assert.match(VSM_RECEIVER_DEMAND_WGSL, /attempt < 128u/);
   assert.match(VSM_RECEIVER_DEMAND_WGSL, /atomicAdd\(&receiver_priority\[page\], weight\)/);
   assert.doesNotMatch(VSM_RECEIVER_DEMAND_WGSL, /wg_tile_corner_pages/);

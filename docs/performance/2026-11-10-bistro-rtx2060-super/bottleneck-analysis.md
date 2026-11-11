@@ -3,6 +3,8 @@ state: generated
 ---
 # RTX 2060 SUPER / Bistro 全链路性能与架构审计
 
+本文以下结论限于原始默认远景；旧 C-near 是俯视前移，未覆盖酒馆门前人眼视角。门前近景使用新的锁定输入、三轮计时/工作量和独立 Slice，见 [门前补测报告](../2026-11-11-bistro-tavern-front/bottleneck-analysis.md)。
+
 本轮最重要的结论是：**原始默认 Bistro 的 GPU 工作分散在 VSM Producer、Surface、FSR3、SSSR 和 Geometry；正常提交节奏与 GPU Command Span 之间另有明显的浏览器/完成回调/Admission 间隔。NativeSurface 不是可以单独解释全部帧率的唯一热点。** 先重构 Surface 稳定帧 CPU preparation 和 VSM 固定组织有明确证据；Multi-Primitive Cache、SSSR 稀疏邻域和 Shader fusion 问题有潜力，但不能以恢复次数或 Slice 差值冒充已经确认的毫秒净收益。
 
 本报告不实施生产算法优化。正式主证据是 `.local/validation/bistro-audit-2026-11-10-r4/`；所有 JSON 原始数据、Canonical FrameKey、timestamp ns 字符串、每 attempt pose、驻留/资源采样与温度/时钟记录均保存。小型机器可读汇总见 [audit-summary.json](audit-summary.json)。测量定义与接线图见 [measurement-contract.md](measurement-contract.md)，后续 Cost Card 见 [optimization-roadmap.md](optimization-roadmap.md)。

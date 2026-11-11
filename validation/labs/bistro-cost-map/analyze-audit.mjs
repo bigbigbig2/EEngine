@@ -1,11 +1,25 @@
-import { readFile, writeFile, readdir, mkdir } from "node:fs/promises";
+import { readFile, writeFile, readdir, mkdir, open } from "node:fs/promises";
 import { resolve } from "node:path";
 import { gpuFrameIntervals } from "../../../engine/.test-dist/devtools/FrameQueries.js";
 import { exportCaptureTraces } from "../../../engine/.test-dist/devtools/TraceExport.js";
 const root = resolve(process.argv[2] ?? ".local/validation/bistro-audit-2026-11-10-r4");
 await mkdir(resolve(root, "traces"), { recursive: true });
+await mkdir(resolve(root, "gpu-pass-windows"), { recursive: true });
 const read = async (f) => JSON.parse(await readFile(resolve(root, f), "utf8"));
-const save = (f, x) => writeFile(resolve(root, f), JSON.stringify(x, null, 2));
+async function save(f, value) {
+  if (!Array.isArray(value)) return writeFile(resolve(root, f), JSON.stringify(value, null, 2));
+  // Long road sessions exceed V8's single-string limit even though each
+  // bounded capture window fits. Preserve the full array without one giant string.
+  const file = await open(resolve(root, f), "w");
+  try {
+    await file.write("[\n");
+    for (let i = 0; i < value.length; i++)
+      await file.write((i ? ",\n" : "") + JSON.stringify(value[i], null, 2));
+    await file.write("\n]\n");
+  } finally {
+    await file.close();
+  }
+}
 export function stats(values) {
   const a = values.filter((x) => typeof x === "number" && Number.isFinite(x)).sort((a, b) => a - b),
     n = a.length;
@@ -19,7 +33,7 @@ export function stats(values) {
     p99: q(0.99),
     mean: n ? a.reduce((s, x) => s + x, 0) / n : null,
     max: q(1),
-    min: q(0),
+    min: q(0)
   };
 }
 const key = (k) => (k ? `${k.sessionId}/${k.deviceEpoch}/${k.attemptSerial}` : null);
@@ -65,7 +79,7 @@ const files = (await readdir(root)).filter(
   (x) =>
     /^(A\d-|B-|C-|E-|slice-|precheck-|smoke-)/.test(x) &&
     x.endsWith(".json") &&
-    !x.includes("minimal-control"),
+    !x.includes("minimal-control")
 );
 for (const file of files) {
   const x = await read(file);
@@ -97,8 +111,8 @@ for (const file of files) {
     deferrals: Object.fromEntries(
       [...new Set(attempts.filter((x) => x.before === x.after).map((x) => x.deferral))].map((k) => [
         k,
-        attempts.filter((x) => x.before === x.after && x.deferral === k).length,
-      ]),
+        attempts.filter((x) => x.before === x.after && x.deferral === k).length
+      ])
     ),
     longtasks: x.longtasks,
     longtaskMs: x.longtasks.reduce((a, b) => a + b.duration, 0),
@@ -107,7 +121,7 @@ for (const file of files) {
     retentionBefore: x.before.retention,
     retentionAfter: x.after.retention,
     errors: x.errors,
-    canonicalRetainedOnly: !!x.canonical?.retainedOnly,
+    canonicalRetainedOnly: !!x.canonical?.retainedOnly
   };
   timeline.push({
     window: x.name,
@@ -118,13 +132,13 @@ for (const file of files) {
     submits,
     raf: x.raf,
     longtasks: x.longtasks,
-    preparations: x.preparations,
+    preparations: x.preparations
   });
   memory.push({
     window: x.name,
     before: { report: x.before.report, resources: x.before.resources, retention: x.before.retention },
     after: { report: x.after.report, resources: x.after.resources, retention: x.after.retention },
-    samples: x.samples,
+    samples: x.samples
   });
   if (x.canonical?.catalogs) {
     const c = x.canonical,
@@ -139,7 +153,7 @@ for (const file of files) {
           ...i,
           stage:
             tops.get(i.timing.topologyId)?.passes.find((p) => p.id === i.timing.passId)?.stage ??
-            scopes.get(i.timing.scopeId).owner,
+            scopes.get(i.timing.scopeId).owner
         }));
       const ownerIntervals = {},
         scopeIntervals = {},
@@ -154,7 +168,7 @@ for (const file of files) {
         counts[d.id] = (counts[d.id] ?? 0) + 1;
         if ([184, 185].includes(d.id)) {
           const call = x.dispatches.find(
-            (q) => key(q.key) === key(f.key) && q.scopeId === d.id && q.occurrence === i.timing.occurrence,
+            (q) => key(q.key) === key(f.key) && q.scopeId === d.id && q.occurrence === i.timing.occurrence
           );
           const stage = call ? `${call.stage}/${call.lobe}` : "unmapped";
           sssrStage[stage] = (sssrStage[stage] ?? 0) + i.endMs - i.startMs;
@@ -180,7 +194,7 @@ for (const file of files) {
       }
       const host = submits.find((s) => key(s.key) === key(f.key)),
         metrics = Object.fromEntries(
-          f.metrics.filter((m) => m.status === "available").map((m) => [m.metricId, m.value]),
+          f.metrics.filter((m) => m.status === "available").map((m) => [m.metricId, m.value])
         );
       const asyncJobs = c.jobs
         .filter((j) => key(j.sourceFrame) === key(f.key))
@@ -195,7 +209,7 @@ for (const file of files) {
           wallMs:
             j.endedAtHostMs === null || j.startedAtHostMs === null
               ? null
-              : j.endedAtHostMs - j.startedAtHostMs,
+              : j.endedAtHostMs - j.startedAtHostMs
         }));
       const fr = {
         key: f.key,
@@ -226,8 +240,8 @@ for (const file of files) {
           passId: timing.passId,
           occurrence: timing.occurrence,
           rawStartNs: timing.rawStartNs,
-          rawEndNs: timing.rawEndNs,
-        })),
+          rawEndNs: timing.rawEndNs
+        }))
       };
       frows.push(fr);
       if (x.kind === "workload") {
@@ -248,14 +262,14 @@ for (const file of files) {
           "predictedClusters",
           "currentClusterTests",
           "rejectPressure",
-          "selectedVertices",
+          "selectedVertices"
         ];
         for (let i = 0; i < 16; i++) geo[names[i]] = metrics[`surface.audit.geometryControlWord${i}`] ?? null;
         for (const [low, hi] of [
           [8, 16],
           [9, 17],
           [10, 18],
-          [15, 19],
+          [15, 19]
         ])
           if (geo[names[low]] !== null)
             geo[names[low]] += (metrics[`surface.audit.geometryControlWord${hi}`] ?? 0) * 2 ** 32;
@@ -268,7 +282,7 @@ for (const file of files) {
           context: f.context,
           metrics,
           geometryControl: geo,
-          unavailable: invalid,
+          unavailable: invalid
         });
       }
     }
@@ -293,16 +307,17 @@ for (const file of files) {
       identityMissing: frows.filter((f) => !f.submission).length,
       feedbackJobFrames: frows.filter((f) => f.asyncJobs.some((j) => j.kind === "feedback-consume")).length,
       feedbackAsyncWall: stats(
-        frows.flatMap((f) => f.asyncJobs.filter((j) => j.kind === "feedback-consume").map((j) => j.wallMs)),
+        frows.flatMap((f) => f.asyncJobs.filter((j) => j.kind === "feedback-consume").map((j) => j.wallMs))
       ),
       pairedCompletion: stats(
-        frows.map((f) => (f.submission ? f.submission.completionAt - f.submission.at : null)),
+        frows.map((f) => (f.submission ? f.submission.completionAt - f.submission.at : null))
       ),
       canonicalSubmissionIntervals: stats(
-        delta(frows.map((f) => f.submission?.at).filter((x) => x !== undefined)),
-      ),
+        delta(frows.map((f) => f.submission?.at).filter((x) => x !== undefined))
+      )
     };
     gpuProfiles.push({ window: x.name, frames: frows });
+    await save(`gpu-pass-windows/${x.name}.json`, { window: x.name, frames: frows });
     // A representative canonical capture exports through the existing validated exporter.
     if (["A0-capture", "C-near", "E-1280x720-capture"].includes(x.name)) {
       try {
@@ -334,7 +349,7 @@ for (let i = 0; i < 3; i++) {
     minimalControl: {
       submitted: control.submitted,
       elapsedMs: control.ended - control.started,
-      fps: (control.submitted * 1000) / (control.ended - control.started),
+      fps: (control.submitted * 1000) / (control.ended - control.started)
     },
     normalIntervalMs: normalMs,
     normalRenderCpuMs: normalCpu,
@@ -343,23 +358,31 @@ for (let i = 0; i < 3; i++) {
     captureDeltaIntervalMs: capture ? capture.gpu.canonicalSubmissionIntervals.mean - normalMs : null,
     captureDeltaRenderCpuMs: capture ? capture.renderSyncSubmitted.mean - normalCpu : null,
     caveat:
-      "Interleaved observations; browser-vsync-capped throughput, frequency, pipeline preparation and runtime Store costs confound deltas. Capture GPU absolute includes timestamp overhead; workload includes additional census passes.",
+      "Interleaved observations; browser-vsync-capped throughput, frequency, pipeline preparation and runtime Store costs confound deltas. Capture GPU absolute includes timestamp overhead; workload includes additional census passes."
   });
 }
 await save("summary.json", summary);
 await save("frame-timeline.json", timeline);
 await save("gpu-pass-profile.json", gpuProfiles);
+await save(
+  "gpu-pass-profile-index.json",
+  gpuProfiles.map((x) => ({
+    window: x.window,
+    file: `gpu-pass-windows/${x.window}.json`,
+    frames: x.frames.length
+  }))
+);
 await save("workload-counters.json", workloads);
 await save("memory-residency.json", memory);
 await save("telemetry-overhead.json", overhead);
 await save("traces/index.json", traces);
-const baseWork = workloads.filter((x) => /^A\d-workload$/.test(x.window));
+const baseWork = workloads.filter((x) => /^A\d-workload(?:-part\d+)?$/.test(x.window));
 const workloadSummary = {
   baseline: aggregates(
     baseWork.map((x) => ({
       ...x.metrics,
-      ...Object.fromEntries(Object.entries(x.geometryControl).map(([k, v]) => ["geometryControl." + k, v])),
-    })),
+      ...Object.fromEntries(Object.entries(x.geometryControl).map(([k, v]) => ["geometryControl." + k, v]))
+    }))
   ),
   byWindow: Object.fromEntries(
     [...new Set(workloads.map((x) => x.window))].map((w) => [
@@ -370,12 +393,12 @@ const workloadSummary = {
           .map((x) => ({
             ...x.metrics,
             ...Object.fromEntries(
-              Object.entries(x.geometryControl).map(([k, v]) => ["geometryControl." + k, v]),
-            ),
-          })),
-      ),
-    ]),
-  ),
+              Object.entries(x.geometryControl).map(([k, v]) => ["geometryControl." + k, v])
+            )
+          }))
+      )
+    ])
+  )
 };
 await save("workload-summary.json", workloadSummary);
 try {
@@ -391,7 +414,7 @@ try {
       tiles: b[`surface.audit.bin${bin}Tiles`]?.mean ?? null,
       inputs: e?.inputs.map((i) => i.name) ?? [],
       textureQueries: e?.textureQueries ?? [],
-      staticQueryInvocations: e?.textureQueries.reduce((s, n) => s + n, 0) ?? 0,
+      staticQueryInvocations: e?.textureQueries.reduce((s, n) => s + n, 0) ?? 0
     };
   });
   await save("material-program-coverage.json", {
@@ -400,7 +423,7 @@ try {
       materialRows.reduce((s, r) => s + (r.pixels ?? 0) * r.staticQueryInvocations, 0) /
       (b["surface.audit.validPixels"]?.mean ?? 1),
     caveat:
-      "Static native material query calls weighted by exact bin coverage; not texture instructions, cache misses or unconditional dynamic branch execution. Physical texture route/hardwareDomain per visible material is not instrumented.",
+      "Static native material query calls weighted by exact bin coverage; not texture instructions, cache misses or unconditional dynamic branch execution. Physical texture route/hardwareDomain per visible material is not instrumented."
   });
 } catch (e) {
   if (e.code !== "ENOENT") throw e;
@@ -422,10 +445,10 @@ const sensorSummary = {
       [9, "temperatureC"],
       [10, "powerW"],
       [11, "gpuUtilizationPercent"],
-      [12, "memoryUtilizationPercent"],
-    ].map(([i, k]) => [k, stats(sensorRows.map((r) => parseFloat(r[i])))]),
+      [12, "memoryUtilizationPercent"]
+    ].map(([i, k]) => [k, stats(sensorRows.map((r) => parseFloat(r[i])))])
   ),
-  pstates: [...new Set(sensorRows.map((r) => r[6]))],
+  pstates: [...new Set(sensorRows.map((r) => r[6]))]
 };
 await save("sensor-summary.json", sensorSummary);
 const resolutionRows = summary.filter((x) => /^E-\d+x\d+-capture$/.test(x.name));
@@ -446,15 +469,15 @@ const fit = (points) => {
     interceptMs: intercept,
     r2: total ? 1 - residual / total : null,
     warning:
-      "Three ordered resolutions, one capture each; exploratory, correlated geometry/thermal/history work, not a causal bandwidth or ALU measurement",
+      "Three ordered resolutions, one capture each; exploratory, correlated geometry/thermal/history work, not a causal bandwidth or ALU measurement"
   };
 };
 const models = {
   command: fit(
     resolutionRows.map((x) => [
       (x.resolution.internal[0] * x.resolution.internal[1]) / 1e6,
-      x.gpu.command.mean,
-    ]),
+      x.gpu.command.mean
+    ])
   ),
   stages: Object.fromEntries(
     [...new Set(resolutionRows.flatMap((x) => Object.keys(x.gpu.stages)))].map((k) => [
@@ -462,10 +485,10 @@ const models = {
       fit(
         resolutionRows
           .filter((x) => x.gpu.stages[k])
-          .map((x) => [(x.resolution.internal[0] * x.resolution.internal[1]) / 1e6, x.gpu.stages[k].mean]),
-      ),
-    ]),
-  ),
+          .map((x) => [(x.resolution.internal[0] * x.resolution.internal[1]) / 1e6, x.gpu.stages[k].mean])
+      )
+    ])
+  )
 };
 await save("resolution-models.json", models);
 try {
@@ -480,7 +503,7 @@ try {
     .map(([id, us]) => ({
       microseconds: us,
       samples: p.samples.filter((x) => x === Number(id)).length,
-      ...nodes.get(Number(id)).callFrame,
+      ...nodes.get(Number(id)).callFrame
     }))
     .sort((a, b) => b.microseconds - a.microseconds);
   await save("CPU-profile-summary.json", {
@@ -488,7 +511,7 @@ try {
     samplingIntervalUs: 1000,
     ranked,
     caveat:
-      "Statistical main-thread self samples in a separate 5s profiler window, not per-frame deterministic CPU duration or multi-thread GPU-service attribution",
+      "Statistical main-thread self samples in a separate 5s profiler window, not per-frame deterministic CPU duration or multi-thread GPU-service attribution"
   });
 } catch (e) {
   if (e.code !== "ENOENT") throw e;
@@ -500,8 +523,8 @@ console.log(
     cpu: x.renderSyncSubmitted.p50,
     gpu: x.gpu?.command.p50,
     complete: x.gpu?.complete,
-    frames: x.gpu?.frames,
-  })),
+    frames: x.gpu?.frames
+  }))
 );
 console.log("Overhead", overhead);
 console.log("Sensors", sensorSummary);

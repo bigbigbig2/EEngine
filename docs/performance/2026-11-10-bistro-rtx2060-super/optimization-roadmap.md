@@ -3,6 +3,8 @@ state: generated
 ---
 # 后续优化路线图与 Cost Card
 
+本表优先级与收益预算依据原始默认远景。酒馆门前近景的独立证据与重排见 [门前路线图](../2026-11-11-bistro-tavern-front/optimization-roadmap.md)；不要把这里的低覆盖 Surface 估计直接用于近景。
+
 本轮没有实施以下优化。正式实测值见 [成本报告](bottleneck-analysis.md) 和 `audit-summary.json`；本文件中的目标区间是后续候选的实验预算，均标为【合理推断】或【尚未验证】，不是性能承诺。主基线保持完整 Bistro 原始相机、全部默认质量与 latency/2 admission。
 
 优先级首先看已确认的成本与语义闭包。P0 表示热点和工作组织问题已确认，仍须验证具体新方案的净收益。GPU 工作缩短后，当前约 57/s 的 RAF/提交节奏未必提高；不得把 `1000 / commandSpan` 当作优化后 FPS。
