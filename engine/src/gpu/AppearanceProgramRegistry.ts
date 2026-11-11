@@ -1,4 +1,7 @@
-import { PipelineCompilationQueue } from "./PipelineCompilationQueue.js";
+import {
+  PipelineCompilationPriority,
+  PipelineCompilationQueue
+} from "./PipelineCompilationQueue.js";
 
 /** Explicit compute resource profile; no implicit/auto pipeline layouts. */
 export interface AppearanceProgramDescriptor {
@@ -417,7 +420,11 @@ export class AppearanceProgramRegistry {
       entry.state = "compiling";
       this.compiling++;
       void PipelineCompilationQueue.forDevice(this.device)
-        .run(() => this.compile(entry), "Appearance/native compute")
+        .run(
+          () => this.compile(entry),
+          "Appearance/native compute",
+          PipelineCompilationPriority.Material
+        )
         .then(
           (value) => {
             if (this.failure !== null) return;

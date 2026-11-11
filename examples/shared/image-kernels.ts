@@ -16,15 +16,19 @@ export async function exampleImageKernels(): Promise<ImageKernelSource> {
     throw new Error("Example image kernel profile mismatch");
   }
   const shaders = {} as Record<keyof ImageKernelSource["shaders"], string>;
-  for (const name of ["bc7-rgb", "bc7-rgba", "bc5-rg", "bc4-r", "utils"] as const) {
-    const source = await fetch(`/__image-kernels/${name}.wgsl`);
-    if (!source.ok) throw new Error(`Missing explicitly configured image kernel ${name}`);
-    const bytes = await source.arrayBuffer();
-    const digest = await crypto.subtle.digest("SHA-256", bytes);
-    const hash = [...new Uint8Array(digest)].map((value) => value.toString(16).padStart(2, "0")).join("");
-    if (hash !== identity.hashes[name]) throw new Error("Example image kernel hash mismatch");
-    shaders[name] = new TextDecoder().decode(bytes);
-  }
+  await Promise.all(
+    (["bc7-rgb", "bc7-rgba", "bc5-rg", "bc4-r", "utils"] as const).map(async (name) => {
+      const source = await fetch(`/__image-kernels/${name}.wgsl`);
+      if (!source.ok) throw new Error(`Missing explicitly configured image kernel ${name}`);
+      const bytes = await source.arrayBuffer();
+      const digest = await crypto.subtle.digest("SHA-256", bytes);
+      const hash = [...new Uint8Array(digest)]
+        .map((value) => value.toString(16).padStart(2, "0"))
+        .join("");
+      if (hash !== identity.hashes[name]) throw new Error("Example image kernel hash mismatch");
+      shaders[name] = new TextDecoder().decode(bytes);
+    })
+  );
   const attribution = document.createElement("small");
   attribution.textContent = "Powered by spark.js - https://ludicon.com/sparkjs/eula.html";
   attribution.style.cssText = "position:fixed;bottom:4px;left:6px;font-size:10px;z-index:10";

@@ -284,10 +284,7 @@ export class Renderer {
       this._screenSpaceReflectionsSettings.strength > 0;
     const compact = native.publication.bins.length > 1;
     const lightRecords = lit && scene.lights.elements.length > 0;
-    const localLightRecords = lit && scene.lights.elements.some(
-      (light) => (light as import("../../light/PointLight.js").PointLight).isPointLight ||
-        (light as import("../../light/SpotLight.js").SpotLight).isSpotLight
-    );
+    const localLightRecords = lit && this.sceneHasLocalLights(scene);
     const visibilityDiagnostics = this._instrumentation.visibilityDiagnostics;
     // Native code and bindings have their own complete ready publication.
     // Generic View pipelines depend on empty/compact/lighting profiles, not
@@ -416,7 +413,10 @@ export class Renderer {
             Math.min(world.vsm!.capabilities.residentSlots, this._vsmSettings.dirtyPageBudget)
           ),
           world.depthBounds!.preparePipelines(),
-          this._vsmReceiverDemand.preparePipelines(),
+          this._vsmReceiverDemand.preparePipelines({
+            transparent: native.hasTransparency,
+            media: scene.volumetrics.enabled
+          }),
           this._vsmAllocatePages.preparePipelines(),
           this._vsmAtlasRaster.preparePipelines(),
           this._vsmInvalidation.preparePipelines()
@@ -463,6 +463,14 @@ export class Renderer {
       throw error;
     }
     return false;
+  }
+
+  private sceneHasLocalLights(scene: Scene): boolean {
+    return scene.lights.elements.some(
+      (light) =>
+        (light as import("../../light/PointLight.js").PointLight).isPointLight ||
+        (light as import("../../light/SpotLight.js").SpotLight).isSpotLight
+    );
   }
 
   pipelinePreparationEvidence() {
@@ -805,6 +813,24 @@ export class Renderer {
           candidate.commitEmpty(Promise.resolve());
           return true;
         }
+        const transparent = candidate.source.materials.some(
+          (material) => materialCoverageMode(material) === "transparent"
+        );
+        // Geometry and VSM programs do not consume material bindings or image
+        // pixels. Compile them while texture products and native material
+        // programs are still preparing instead of serializing them at the
+        // first-frame readiness gate.
+        const geometryPipelinePreparation = this.prepareVirtualGeometryPipelines(
+          {
+            product: candidate.source.count > 0,
+            hierarchyMaxDepth: candidate.source.hierarchyMaxDepth
+          },
+          {
+            transparent,
+            media: owner.scene.volumetrics.enabled
+          }
+        );
+        void geometryPipelinePreparation.catch(() => undefined);
         await this.prepareTextureProducts(candidate.source.materials);
         if (this.deviceEpoch !== epoch || this._publications.get(owner.scene) !== owner)
           throw new Error("Device/source epoch changed during material preparation");
@@ -823,7 +849,9 @@ export class Renderer {
         const nativeReady = this.prepareNativeScenePipelines(
           handle,
           command,
-          owner.scene.physical_environment.weather.snapshot().enabled || owner.scene.volumetrics.enabled
+          owner.scene.physical_environment.weather.snapshot().enabled || owner.scene.volumetrics.enabled,
+          candidate.source.materials.some((material) => !material.is_unlit) &&
+            this.sceneHasLocalLights(owner.scene)
         );
         void nativeReady.catch(() => undefined);
         const contentReady = this.waitForPublicationContent(owner, epoch, frameOwned);
@@ -850,7 +878,11 @@ export class Renderer {
         }
         // Only binding-independent compilers start before Product activation.
         // Instance/GPU geometry ownership is attached at the final commit.
-        const results = await Promise.allSettled([nativeReady, contentReady]);
+        const results = await Promise.allSettled([
+          nativeReady,
+          contentReady,
+          geometryPipelinePreparation
+        ]);
         if (this._publications.get(owner.scene) !== owner || owner.scene.disposed)
           throw new Error("Scene was withdrawn during publication");
         if (!candidate.isCurrent()) {
@@ -1601,6 +1633,8 @@ export class Renderer {
     if (!this._frameCoordinator) return null;
     return Object.freeze({
       ...this._frameCoordinator.evidence(),
+      /** Real View render submissions, excluding publication/preparation frames. */
+      renderedFrameCount: this._defaultViewState?.frameCount ?? 0,
       lastDeferral: this._lastFrameDeferral,
       completionDeferredTicks: this._completionDeferredTicks,
       publicationDeferredTicks: this._publicationDeferredTicks,
@@ -1718,7 +1752,8 @@ export class Renderer {
   /** Compile geometry/effect programs from admitted Product metadata while
    * material programs and image pixels prepare. Does not publish or submit. */
   async prepareVirtualGeometryPipelines(
-    geometry: Readonly<{ product: boolean; hierarchyMaxDepth: number }>
+    geometry: Readonly<{ product: boolean; hierarchyMaxDepth: number }>,
+    vsmPreparation: Readonly<{ transparent?: boolean; media?: boolean }> = {}
   ): Promise<void> {
     const shadow =
       this._environmentRuntime !== null &&
@@ -1739,7 +1774,7 @@ export class Renderer {
       ...(shadow
         ? [
             this._vsmDepthBounds.preparePipelines(),
-            this._vsmReceiverDemand.preparePipelines(),
+            this._vsmReceiverDemand.preparePipelines(vsmPreparation),
             this._vsmAllocatePages.preparePipelines(),
             this._vsmAtlasRaster.preparePipelines(),
             this._vsmInvalidation.preparePipelines()
@@ -1790,7 +1825,8 @@ export class Renderer {
   private async prepareNativeScenePipelines(
     handle: GpuRenderWorldHandle,
     command: GPUCommandContext,
-    clouds: boolean
+    clouds: boolean,
+    localLights: boolean
   ): Promise<void> {
     const world = this._graphics.render_world;
     const runtime = world.previewStagedRuntime(handle);
@@ -1804,7 +1840,7 @@ export class Renderer {
         reflectionProfile,
         this.recordImageBatch,
         this._surfelGiSettings.enabled,
-        true,
+        localLights,
         this._vsmSettings.filterMode,
         ambientOcclusionConsumer(this._ambientOcclusionSettings),
         clouds
@@ -2184,8 +2220,10 @@ export class Renderer {
       this._present.preparePipelines(this._render_debug_view !== RenderDebugViewValue.None),
       this._defaultViewState.exposure.preparePipelines(),
       ...(this.bloom_enabled ? [this._bloom.preparePipelines()] : []),
+      // Environment Resolve depends on the scene physical/OIT/mask/cloud
+      // profile; its exact variant is prepared at the scene gate below.
       ...(this._environmentRuntime
-        ? [this._environmentRuntime.preparePipelines(), this._environmentResolve.preparePipelines()]
+        ? [this._environmentRuntime.preparePipelines()]
         : []),
       ...(initialPolicy !== "bypass"
         ? [
@@ -3087,6 +3125,9 @@ export class Renderer {
     runtime.nativeMaterials!.setSurfelGiEnabled(this._surfelGiSettings.enabled);
     runtime.nativeMaterials!.setCloudProfile(
       scene.physical_environment.weather.snapshot().enabled || scene.volumetrics.enabled
+    );
+    runtime.nativeMaterials!.setLocalLights(
+      runtime.nativeMaterials!.hasLit && this.sceneHasLocalLights(scene)
     );
     runtime.nativeMaterials!.setVsmFilterProfile(this._vsmSettings.filterMode);
     runtime.nativeMaterials!.setAmbientOcclusionProfile(

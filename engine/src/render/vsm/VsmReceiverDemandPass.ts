@@ -150,20 +150,32 @@ export function packVsmSamplingConstants(input: VsmReceiverDemandInputs): ArrayB
   return data;
 }
 
+export interface VsmReceiverDemandPreparation {
+  /** Transparent receiver windows are compiled only for scenes with an
+   * admitted transparency route. */
+  readonly transparent?: boolean;
+  /** Media receivers are consumed only when volumetrics publish a fog grid. */
+  readonly media?: boolean;
+}
+
 /** GPU receiver demand producer. It never reads demand back or chooses work on CPU. */
 export class VsmReceiverDemandPass {
-  async preparePipelines(): Promise<void> {
-    await Promise.all([
+  async preparePipelines(options: VsmReceiverDemandPreparation = {}): Promise<void> {
+    const jobs = [
       this.pipeline.prepare(),
-      this.mediaPipeline.prepare(),
       this.coarsePipeline.prepare(),
-      this.transparentPipeline.prepare(),
-      this.transparentPrepare.prepare(),
       this.resetPipeline.prepare(),
       this.resetScores.prepare(),
       this.mergeScores.prepare(),
       this.compactPipeline.prepare()
-    ]);
+    ];
+    if (options.transparent ?? true) {
+      jobs.push(this.transparentPrepare.prepare(), this.transparentPipeline.prepare());
+    }
+    if (options.media ?? true) {
+      jobs.push(this.mediaPipeline.prepare());
+    }
+    await Promise.all(jobs);
   }
 
   private readonly mediaPipeline: PreparedComputePipeline;

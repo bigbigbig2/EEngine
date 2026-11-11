@@ -18,6 +18,7 @@ export function imageKernelsPlugin(examplesRoot: string): Plugin {
   const directory = configured ? resolve(configured)
     : (existsSync(defaultDir) ? defaultDir : fallbackDir);
   const scope = configured ? process.env.EENGINE_IMAGE_KERNELS_SCOPE : "local-evaluation";
+  let cachedAssets: Promise<Record<string, Buffer>> | null = null;
   async function assets() {
     if (!["local-evaluation", "authorized-production"].includes(scope ?? "")) {
       throw new Error("Explicit EENGINE_IMAGE_KERNELS_SCOPE is required with a kernel directory");
@@ -49,15 +50,28 @@ export function imageKernelsPlugin(examplesRoot: string): Plugin {
     }));
     return files;
   }
+  function cached() {
+    cachedAssets ??= assets().catch((error) => {
+      cachedAssets = null;
+      throw error;
+    });
+    return cachedAssets;
+  }
   return {
     name: "explicit-image-kernels",
     configureServer(server) {
+      server.watcher.add(directory);
+      server.watcher.on("change", (file) => {
+        if (file.startsWith(directory)) {
+          cachedAssets = null;
+        }
+      });
       server.middlewares.use(async (request, response, next) => {
         const key = request.url?.split("?")[0]?.replace(/^\/__image-kernels\//, "");
         if (!request.url?.startsWith("/__image-kernels/") ||
             !key || !["identity.json", ...Object.keys(names).map((name) => name + ".wgsl")].includes(key)) return next();
         try {
-          const file = (await assets())[key]!;
+          const file = (await cached())[key]!;
           response.writeHead(200, { "Content-Length": file.length, "Cache-Control": "no-store" });
           response.end(file);
         } catch (error) {
@@ -69,7 +83,7 @@ export function imageKernelsPlugin(examplesRoot: string): Plugin {
     async generateBundle() {
       // Do not copy local evaluation shaders into public example builds.
       if (!configured || scope !== "authorized-production") return;
-      for (const [name, source] of Object.entries(await assets())) {
+      for (const [name, source] of Object.entries(await cached())) {
         this.emitFile({ type: "asset", fileName: "__image-kernels/" + name, source });
       }
     }

@@ -69,6 +69,7 @@ export interface NativeSceneMaterialSource {
 
 interface Snapshot {
   readonly clouds: boolean;
+  readonly localLights: boolean;
   readonly reflections: SssrProfile;
   readonly vsmFilter: VsmFilterMode;
   readonly ambientOcclusion: AmbientOcclusionConsumer;
@@ -143,6 +144,12 @@ export class GpuNativeMaterialScene {
       this.dirty = true;
     }
   }
+  setLocalLights(enabled: boolean): void {
+    if (enabled !== this.localLights) {
+      this.localLights = enabled;
+      this.dirty = true;
+    }
+  }
   private active: Snapshot | null = null;
   private candidate: Snapshot | null = null;
   private prepared: Snapshot | null = null;
@@ -201,7 +208,7 @@ export class GpuNativeMaterialScene {
     private readonly physicalSun: boolean,
     initialReflectionProfile: SssrProfile = "off",
     surfelGi = false,
-    private readonly localLights = true,
+    private localLights = true,
     initialVsmFilter: VsmFilterMode = "stable-pcf",
     initialAmbientOcclusion: AmbientOcclusionConsumer = "scalar",
     initialClouds = false,
@@ -843,6 +850,7 @@ export class GpuNativeMaterialScene {
     if (
       previous !== undefined &&
       previous.clouds === this.clouds &&
+      previous.localLights === this.localLights &&
       previous.surfelGiEnabled === this.surfelGiEnabled &&
       giMaterials.every((material, index) => {
         const old = previous.giMaterials[index];
@@ -996,6 +1004,7 @@ export class GpuNativeMaterialScene {
     return {
       revision: this.nextRevision++,
       clouds: this.clouds,
+      localLights: this.localLights,
       surfelGiEnabled: this.surfelGiEnabled,
       giMaterials: Object.freeze(giMaterials),
       reflections,

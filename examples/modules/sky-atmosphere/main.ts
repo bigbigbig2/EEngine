@@ -43,6 +43,7 @@ const element = <T extends HTMLElement>(id: string): T => {
 const canvas = element<HTMLCanvasElement>("viewport");
 const phase = element("phase");
 const elapsed = element("elapsed");
+const loading = element("loading");
 
 ui.output("diagnostics");
 ui.output("dirty");
@@ -97,10 +98,12 @@ let lastTime = performance.now();
 let frameCount = 0;
 let cpuMs = 0;
 const startTime = performance.now();
+let readyAt: number | null = null;
+let firstRenderedAtMs: number | null = null;
 
 function setPhase(text: string): void {
   phase.textContent = text;
-  elapsed.textContent = `${((performance.now() - startTime) / 1000).toFixed(1)} s`;
+  elapsed.textContent = `${(((readyAt ?? performance.now()) - startTime) / 1000).toFixed(1)} s`;
 }
 
 function fail(reason: unknown): void {
@@ -211,6 +214,17 @@ function report(): Record<string, unknown> {
           initialization: cookedScene.initialization
         }
       : null,
+    startup: {
+      firstRenderedFrameAtMs: firstRenderedAtMs,
+      timeToFirstRenderedFrameMs:
+        firstRenderedAtMs === null ? null : firstRenderedAtMs - startTime,
+      renderedFrameCount: renderer?.frameSubmissionEvidence()?.renderedFrameCount ?? 0
+    },
+    rendererInitialization:
+      renderer?.device !== undefined && skyScene
+        ? renderer.initializationEvidence(skyScene.scene)
+        : null,
+    texturePreparation: renderer?.device !== undefined ? renderer.texturePreparationEvidence() : null,
     camera: {
       position: { x: camera.position.x, y: camera.position.y, z: camera.position.z },
       target: { x: orbit.target.x, y: orbit.target.y, z: orbit.target.z }
@@ -264,6 +278,16 @@ function frame(time: number): void {
   renderer.render(skyScene.scene, camera, delta);
   cpuMs = performance.now() - started;
   frameCount += 1;
+  if (
+    firstRenderedAtMs === null &&
+    (renderer.frameSubmissionEvidence()?.renderedFrameCount ?? 0) > 0
+  ) {
+    firstRenderedAtMs = performance.now();
+    readyAt = firstRenderedAtMs;
+    setPhase(`就绪 · ${skyScene.metadata.instances} 个实例 / ${skyScene.metadata.triangles} 三角形`);
+    loading.classList.add("complete");
+    refreshDiagnostics();
+  }
 }
 
 function wireControls(): void {
@@ -502,7 +526,7 @@ async function start(): Promise<void> {
     triangles: cookedScene.manifest.sourceTriangles
   });
   running = true;
-  setPhase(`就绪 · ${skyScene.metadata.instances} 个实例 / ${skyScene.metadata.triangles} 三角形`);
+  setPhase("准备首帧渲染管线…");
   refreshDiagnostics();
   window.skyModuleDemo = { report };
   requestAnimationFrame(frame);
@@ -533,7 +557,9 @@ ui.panel.onRefresh(refreshDiagnostics, { folder: ui.section("Diagnostics"), inte
 
 ui.panel.onRefresh(
   () => {
-    elapsed.textContent = `${((performance.now() - startTime) / 1000).toFixed(1)} s`;
+    if (readyAt === null) {
+      elapsed.textContent = `${((performance.now() - startTime) / 1000).toFixed(1)} s`;
+    }
   },
   { intervalMs: 1000 }
 );

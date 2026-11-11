@@ -39,6 +39,9 @@ body {
   font-size: 12px;
   pointer-events: none;
 }
+#loading.complete {
+  display: none;
+}
 #phase {
   font-weight: 500;
   overflow-wrap: anywhere;

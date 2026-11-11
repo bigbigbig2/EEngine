@@ -3,9 +3,16 @@ import type { DevToolsRuntime } from "../devtools/DevToolsRuntime.js";
 interface CompileJob {
   readonly start: () => void;
   readonly reject: (reason: Error) => void;
+  readonly priority: number;
 }
 
 const deviceQueues = new WeakMap<GPUDevice, PipelineCompilationQueue>();
+
+export enum PipelineCompilationPriority {
+  Normal = 0,
+  /** Large material programs dominate first-frame readiness once published. */
+  Material = 100
+}
 
 /** One credit pool per real device, shared by material and fixed-function owners.
  * Cache/material jobs also create modules/layouts inside their credit. Pass-owned
@@ -17,7 +24,11 @@ export class PipelineCompilationQueue {
   private active = 0;
   private activeLabel: string | null = null;
   private activeSince = 0;
-  private readonly concurrency = 1;
+  /** Bounded startup credits. One credit serialized the two ~100KB Native
+   * material programs behind the whole fixed-function queue; sixteen saturated
+   * the CPU. Four is the measured balance for cold startup and retains a
+   * bounded CPU/driver working set. */
+  private readonly concurrency = 4;
   private completed = 0;
   private failed = 0;
   private queueMs = 0;
@@ -41,7 +52,11 @@ export class PipelineCompilationQueue {
     return queue;
   }
 
-  run<T>(compile: () => Promise<T>, label = "pipeline"): Promise<T> {
+  run<T>(
+    compile: () => Promise<T>,
+    label = "pipeline",
+    priority = PipelineCompilationPriority.Normal
+  ): Promise<T> {
     if (this.failure) {
       return Promise.reject(this.failure);
     }
@@ -56,6 +71,7 @@ export class PipelineCompilationQueue {
       };
       this.waiting.push({
         reject: cancel,
+        priority,
         start: () => {
           diagnostics?.startObservedJob(receipt);
           const startedAt = performance.now();
@@ -129,7 +145,13 @@ export class PipelineCompilationQueue {
 
   private pump(): void {
     while (!this.failure && this.active < this.concurrency && this.waiting.length) {
-      this.waiting.shift()!.start();
+      let selected = 0;
+      for (let index = 1; index < this.waiting.length; index++) {
+        if (this.waiting[index]!.priority > this.waiting[selected]!.priority) {
+          selected = index;
+        }
+      }
+      this.waiting.splice(selected, 1)[0]!.start();
     }
   }
 
