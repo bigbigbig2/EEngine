@@ -97,6 +97,9 @@ export async function buildTests(root = REPO_ROOT) {
   await cp(resolve(engine, "src/render/assets/surfel-gi"), resolve(output, "render/assets/surfel-gi"), {
     recursive: true
   });
+  await cp(resolve(engine, "src/render/assets/foliage"), resolve(output, "render/assets/foliage"), {
+    recursive: true
+  });
   await mkdir(filterAssets, { recursive: true });
   await cp(
     resolve(engine, "src/render/assets/textures/stbn_vec1.bin"),

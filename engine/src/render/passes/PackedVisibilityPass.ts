@@ -46,6 +46,8 @@ export interface PackedVisibilityPrepareJob {
   readonly demandContext?: object;
   readonly streamingRuntime?: GeometryPageStreamingRuntimeV1;
   readonly demandFrameIndex?: number;
+  readonly coverageTemporal?: boolean;
+  readonly coverageFrameIndex?: number;
   readonly currentHzbLateRecheck?: Readonly<{ width: number; height: number; mipLevelCount: number }> | null;
 }
 export interface PackedVisibilityJob extends PackedVisibilityPrepareJob {
@@ -258,6 +260,8 @@ export class PackedVisibilityPass {
         sse: data.sseThreshold,
         generation,
         feedbackFrame: data.demandFrameIndex ?? generation,
+        coverageTemporal: data.coverageTemporal,
+        coverageFrameIndex: data.coverageFrameIndex,
         previousHzb: data.prepared.currentHzbLateRecheck ? data.previousHzb : null
       });
       execution.encode(

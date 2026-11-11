@@ -73,7 +73,7 @@ fn seed_view() -> NativeTemporalSeedView { return view; }
 fn main(@builtin(global_invocation_id) id: vec3u) {
   let uv = (vec2f(id.xy) + vec2f(0.5)) / vec2f(8.0, 1.0);
   seed_store(id.xy, vec4f(uv * vec2f(2.0, -2.0) + vec2f(-1.0, 1.0), 0.5, 1.0),
-    1.0, 1.0, identities[id.x], true, 0.0, false);
+    1.0, 1.0, identities[id.x], true, 0.0, 0.0);
 }`,
   });
   const classifier = device.createShaderModule({

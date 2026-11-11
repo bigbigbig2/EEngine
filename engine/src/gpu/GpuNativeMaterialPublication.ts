@@ -11,7 +11,7 @@ import type {
 } from "./AppearanceProgramRegistry.js";
 import { nativeMaterialRevision } from "./NativeMaterialBindings.js";
 import { FINAL_PIXEL_DIRECTORY_WORDS, FINAL_PIXEL_DIRECTORY_WGSL } from "./FinalPixelAbi.js";
-import { NATIVE_PUBLICATION_HEADER_WORDS } from "./NativePublicationAbi.js";
+import { NATIVE_PUBLICATION_HEADER_WORDS, NATIVE_MATERIAL_HASHED_ALPHA_FLAG } from "./NativePublicationAbi.js";
 
 export interface NativeMaterialPublicationSource {
   readonly materialSlot: number;
@@ -239,7 +239,8 @@ export class GpuNativeMaterialPublication {
       data.set(parameters);
       data[parameters.length] = Math.max(0, Math.min(1, alphaCutoff));
       data[parameters.length + 1] =
-        Number(source.raster?.alphaMask ?? false) | (Number(source.raster?.hasEmissiveTexture ?? false) << 1);
+        Number(source.raster?.alphaMask ?? false) | (Number(source.raster?.hasEmissiveTexture ?? false) << 1) |
+        (alphaHash ? NATIVE_MATERIAL_HASHED_ALPHA_FLAG : 0);
       if (instanceInputs !== undefined) {
         data.set(instanceInputs, parameters.length + NATIVE_MATERIAL_RASTER_CONSTANT_WORDS);
       }

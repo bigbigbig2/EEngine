@@ -12,6 +12,7 @@ import type { StandardMaterial } from "../material/StandardMaterial.js";
 import { observeNativeMaterial } from "../material/NativeMaterialMutation.js";
 import { TransparencyMode } from "../material/enums.js";
 import { materialCoverageMode } from "../material/CanonicalMaterial.js";
+import { NATIVE_MATERIAL_HASHED_ALPHA_FLAG } from "./NativePublicationAbi.js";
 import {
   lowerNativeMaterial,
   nativeMaterialDynamicInputs,
@@ -766,7 +767,8 @@ export class GpuNativeMaterialScene {
       data[constants.length] = Math.max(0, Math.min(1, source.material.alpha_cutoff));
       data[constants.length + 1] =
         Number(this.materialProfiles[sourceIndex]!.masked) |
-        (Number(this.materialProfiles[sourceIndex]!.emissive) << 1);
+        (Number(this.materialProfiles[sourceIndex]!.emissive) << 1) |
+        (alphaHash ? NATIVE_MATERIAL_HASHED_ALPHA_FLAG : 0);
       data.set(inputs, constants.length + 2);
       data.set(coverageConstants, mainLength);
       if (coverageInputs) data.set(coverageInputs, mainLength + coverageConstants.length);

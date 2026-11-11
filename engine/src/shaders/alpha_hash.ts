@@ -78,4 +78,11 @@ fn alpha_hash_point_threshold(position: vec3f, domain: vec4f, seed: u32) -> f32 
   let grid = floor(1048576.0 * alpha_hash_position(position, domain));
   return clamp(alpha_hash_3d(grid + alpha_hash_phase(seed)), 1e-5, 1.0);
 }
+// Wyman/McGuire extended paper, section 7.2.3. A 16-sample, bit-reversed
+// stratification is progressive at 2/4/8/16 samples, unlike ascending i/n.
+// The full object hash/CDF above remains the spatial random rotation.
+fn alpha_hash_temporal_threshold(threshold: f32, frame: u32) -> f32 {
+  let index = reverseBits(frame & 15u) >> 28u;
+  return clamp(fract(threshold + f32(index) / 16.0), 1e-5, 1.0);
+}
 `;

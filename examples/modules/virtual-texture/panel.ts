@@ -63,6 +63,18 @@ export const PANEL = {
       controls: [
         control("debug-view", { choices: [] }),
         {
+          key: "foliage-sampling",
+          label: "Foliage sampling",
+          kind: "select",
+          value: "stratified",
+          choices: [
+            { value: "stratified", label: "Temporal stratified" },
+            { value: "fast", label: "EA FAST" },
+            { value: "stable", label: "Stable object hash" }
+          ]
+        },
+        { key: "foliage-history", label: "Foliage history protection", kind: "boolean", value: true },
+        {
           key: "foliage-hash-scale",
           label: "Hashed alpha scale",
           kind: "select",

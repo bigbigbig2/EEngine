@@ -27,6 +27,8 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
 }`);
   const accumulate = new Fsr3AccumulatePass(device);
   const rcas = new Fsr3RcasPass(device);
+  await accumulate.preparePipelines();
+  await rcas.preparePipelines();
   const sampler = device.createSampler({ minFilter: "linear", magFilter: "linear" });
   const cases = [];
   // 1:1, true upscaling and non-integral ratios; partial workgroups/edge clamps.
@@ -70,6 +72,7 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
         const locks = texture(outputWidth, outputHeight, "r16float");
         const previous = texture(outputWidth, outputHeight, "rgba16float");
         const exposure = texture(1, 1, "r32float");
+        const noFoliage = texture(1, 1, "r16float");
         const history = texture(outputWidth, outputHeight, "rgba16float", true);
         const expectedHistory = texture(outputWidth, outputHeight, "rgba16float", true);
         const expectedColor = texture(outputWidth, outputHeight, "rgba16float", true);
@@ -120,6 +123,7 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
         const imported = (name, resource) => graph.import_resource(name, { kind: "imported" }, resource);
         const exposureId = imported("exposure", exposure);
         const written = accumulate.addToGraph(graph, {
+          foliageRelaxation: imported("neutral foliage", noFoliage),
           color: imported("input", color), dilatedMotion: imported("motion", motion),
           lumaInstability: imported("instability", instability), farthestDepthMip1: imported("depth", farthest),
           dilatedReactive: imported("masks", masks), newLocks: imported("locks", locks),

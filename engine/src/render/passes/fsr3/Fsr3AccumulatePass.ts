@@ -5,7 +5,7 @@ import type { FrameGraph } from "../../../framegraph/FrameGraph.js";
 import type { ResourceId } from "../../../framegraph/ResourceHandle.js";
 import type { GPUCommandContext } from "../../../framegraph/GPUCommandContext.js";
 import { resolveTextureView } from "../../RenderTargetViews.js";
-import { FSR3_ACCUMULATE_WGSL } from "./Fsr3AccumulateShader.js";
+import { fsr3AccumulateShader } from "./Fsr3AccumulateShader.js";
 
 export class Fsr3AccumulatePass {
   async preparePipelines(): Promise<void> {
@@ -17,15 +17,21 @@ export class Fsr3AccumulatePass {
   private readonly pipeline: PreparedComputePipeline;
   private readonly sampler: GPUSampler;
 
-  constructor(private readonly device: GPUDevice) {
+  constructor(
+    private readonly device: GPUDevice,
+    private readonly foliage = false
+  ) {
     this.sampler = device.createSampler({ minFilter: "linear", magFilter: "linear" });
-    const module = device.createShaderModule({ label: "FSR3 Accumulate", code: FSR3_ACCUMULATE_WGSL });
+    const module = device.createShaderModule({
+      label: "FSR3 Accumulate",
+      code: fsr3AccumulateShader(foliage)
+    });
     this.layout = device.createBindGroupLayout({
       entries: [
         ...[0, 1, 2, 3, 4, 5, 6].map((binding) => ({
           binding,
           visibility: GPUShaderStage.COMPUTE,
-          texture: { sampleType: "float" as const },
+          texture: { sampleType: "float" as const }
         })),
         { binding: 7, visibility: GPUShaderStage.COMPUTE, texture: { sampleType: "unfilterable-float" } },
         { binding: 8, visibility: GPUShaderStage.COMPUTE, sampler: { type: "filtering" } },
@@ -33,14 +39,17 @@ export class Fsr3AccumulatePass {
         {
           binding: 10,
           visibility: GPUShaderStage.COMPUTE,
-          storageTexture: { access: "write-only", format: "rgba16float" },
+          storageTexture: { access: "write-only", format: "rgba16float" }
         },
-      ],
+        ...(foliage
+          ? [{ binding: 11, visibility: GPUShaderStage.COMPUTE, texture: { sampleType: "float" as const } }]
+          : [])
+      ]
     });
     this.pipeline = new PreparedComputePipeline(device, {
       label: "FSR3 Accumulate",
       layout: device.createPipelineLayout({ bindGroupLayouts: [this.layout] }),
-      compute: { module, entryPoint: "main" },
+      compute: { module, entryPoint: "main" }
     });
   }
 
@@ -53,14 +62,18 @@ export class Fsr3AccumulatePass {
       farthestDepthMip1: ResourceId;
       dilatedReactive: ResourceId;
       newLocks: ResourceId;
+      foliageRelaxation?: ResourceId;
       previousHistory: ResourceId;
       currentHistory: ResourceId;
       exposure: ResourceId;
       constants: ResourceId;
       width: number;
       height: number;
-    },
+    }
   ): ResourceId {
+    if (this.foliage && input.foliageRelaxation === undefined) {
+      throw new Error("FSR3 foliage rectification requires its coverage producer");
+    }
     const builder = graph.add("FSR3/Accumulate", input, (data, resources, context) => {
       const command = context.encoder as GPUCommandContext;
       const bind = this.bindGroups.create(this.device, {
@@ -77,7 +90,10 @@ export class Fsr3AccumulatePass {
           { binding: 8, resource: this.sampler },
           { binding: 9, resource: { buffer: resources.get(data.constants) as GPUBuffer } },
           { binding: 10, resource: resolveTextureView(resources.get(currentHistory)) },
-        ],
+          ...(this.foliage
+            ? [{ binding: 11, resource: resolveTextureView(resources.get(data.foliageRelaxation!)) }]
+            : [])
+        ]
       });
       const pass = beginNativeComputePass(command, 172, { label: "FSR3 Accumulate" });
       pass.setPipeline(this.pipeline.requirePrepared());
@@ -94,9 +110,12 @@ export class Fsr3AccumulatePass {
       input.newLocks,
       input.previousHistory,
       input.exposure,
-      input.constants,
+      input.constants
     ]) {
       builder.read(resource);
+    }
+    if (this.foliage) {
+      builder.read(input.foliageRelaxation!);
     }
     // RCAS reads only RGB. Keep lock in alpha and return the written version,
     // so the graph orders its consumer after this frame's accumulation.

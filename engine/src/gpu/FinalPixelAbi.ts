@@ -19,6 +19,9 @@ struct NativeMaterialDirectoryEntry {
 
 export const NATIVE_TEMPORAL_SEED_BYTES = 16;
 export const NATIVE_TEMPORAL_RESPONSE_BYTES = 4;
+/** Response.z: 0 opaque, 1 threshold MASK, 0.5 hashed MASK. Mask.w stores
+ * reason bits 0..4 plus this independent coverage class in normalized u8. */
+export const NATIVE_TEMPORAL_HASHED_COVERAGE_BIT = 32;
 export const NATIVE_TEMPORAL_IDENTITY_BYTES = 16;
 export const NATIVE_TEMPORAL_ALLOCATION_BYTES =
   NATIVE_TEMPORAL_SEED_BYTES + NATIVE_TEMPORAL_RESPONSE_BYTES + 2 * NATIVE_TEMPORAL_IDENTITY_BYTES;

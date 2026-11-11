@@ -3,7 +3,7 @@ import { cloudLayoutEntries } from "../render/environment/CloudResources.js";
 import { XE_GTAO_DIRECTIONAL_WGSL } from "../render/ao/XeGtaoDirectionalAbi.js";
 import { NATIVE_DIFFUSE_AO_WGSL } from "./ambient_occlusion_composition.js";
 import { nativeGeometryInputsWgsl, nativeGeometryUsesSample } from "./native_geometry_inputs.js";
-import { nativePublicationAccessors } from "../gpu/NativePublicationAbi.js";
+import { nativePublicationAccessors, NATIVE_MATERIAL_HASHED_ALPHA_FLAG } from "../gpu/NativePublicationAbi.js";
 import { VIRTUAL_TEXTURE_FEEDBACK_WGSL } from "./virtual_texture.js";
 import { VT_FEEDBACK_MAILBOX_WORDS } from "../gpu/VirtualTextureAbi.js";
 import type { NativeMaterialProgram } from "./native_material.js";
@@ -807,7 +807,8 @@ ${material}
   }
   const seedSurfaceBlock = profile.finalPixel
     ? /* wgsl */ `seed_surface(pixel, resolved_position, settings.view_matrix, instance_source,
-    work, entry, (raster_flags & 1u) != 0u);`
+    work, entry, select(select(0.0, 1.0, (raster_flags & 1u) != 0u), 0.5,
+      (raster_flags & ${NATIVE_MATERIAL_HASHED_ALPHA_FLAG}u) != 0u));`
     : "";
   return /* wgsl */ `
 // Native cost slice: ${costSlice}

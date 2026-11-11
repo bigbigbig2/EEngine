@@ -14,6 +14,7 @@ import {
   DEFAULT_VIEW_GEOMETRY_MAX_BYTES,
   DEFAULT_VIEW_GEOMETRY_OWNER_MAX_BYTES
 } from "../gpu/ViewGeometryAbi.js";
+import { foliageSettings, type FoliageSettings } from "./foliage/FoliageSettings.js";
 import { virtualTextureSettings, type VirtualTextureSettings } from "../gpu/VirtualTextureAbi.js";
 import { surfelGiSettings, type SurfelGiSettings } from "./gi/surfel/SurfelGiSettings.js";
 import type { ImageKernelSource } from "../gpu/ImageTextureTranscoder.js";
@@ -28,6 +29,8 @@ export interface RendererDiagnosticExperiment {
 
 /** Immutable Renderer capability and execution configuration. */
 export interface RendererConfig {
+  /** Immutable main-view foliage sampling and temporal protection. No recook. */
+  readonly foliage?: Partial<FoliageSettings>;
   /** Shared across every source/world in this device epoch, never per instance. */
   readonly geometryProducts?: Readonly<{
     readonly residency?: VirtualGeometryResidencyOptionsV1;
@@ -92,6 +95,7 @@ export function mergeRendererConfig(base: RendererConfig, override?: RendererCon
   return Object.freeze({
     ...base,
     ...override,
+    foliage: Object.freeze({ ...base.foliage, ...override.foliage }),
     diagnosticExperiment: Object.freeze({ ...base.diagnosticExperiment, ...override.diagnosticExperiment }),
     devtoolsBudget: override.devtoolsBudget
       ? Object.freeze({ ...override.devtoolsBudget })
@@ -123,6 +127,7 @@ export function mergeRendererConfig(base: RendererConfig, override?: RendererCon
 }
 
 export function validateRendererConfig(config: RendererConfig): void {
+  foliageSettings(config.foliage);
   for (const [name, bytes] of Object.entries({
     cpuMetadataBytes: config.geometryProducts?.cpuMetadataBytes,
     queryCpuBytes: config.geometryProducts?.residency?.queryCpuBytes

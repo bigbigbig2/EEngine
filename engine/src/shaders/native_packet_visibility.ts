@@ -6,6 +6,8 @@ import { VIEW_GEOMETRY_WGSL } from "../gpu/ViewGeometryAbi.js";
 import { RESIDENT_GEOMETRY_WGSL, residentGeometryBanks } from "./resident_geometry.js";
 import { NATIVE_RASTER_DIRECTORY_WGSL } from "../gpu/GpuNativeMaterialPublication.js";
 import { nativePublicationConstantAccessor } from "../gpu/NativePublicationAbi.js";
+import type { FoliageSettings } from "../render/foliage/FoliageSettings.js";
+import { FOLIAGE_FAST_SAMPLING_WGSL } from "./foliage_sampling.js";
 
 export interface NativePacketForwardFragment {
   readonly lit: boolean;
@@ -27,7 +29,8 @@ export function nativePacketVisibilityShader(
   banks: number,
   provoking: boolean,
   forward?: NativePacketForwardFragment,
-  hashed = false
+  hashed = false,
+  foliageSampling: FoliageSettings["sampling"] = "stratified"
 ): NativePacketVisibilityShader {
   if (program === null && materialLayout.length !== 0) {
     throw new RangeError("OPAQUE visibility cannot bind material textures");
@@ -132,7 +135,7 @@ struct NativeVisibilityView {
   clip_from_world: mat4x4f,
   view_matrix: mat4x4f,
   camera_position: vec4f,
-  // index and original primitive word offsets, reserved
+  // index/original primitive offsets, committed coverage phase, temporal enabled
   payload: vec4u,
 }
 @group(0) @binding(0) var<storage, read> packet: array<u32>;
@@ -142,6 +145,7 @@ struct NativeVisibilityView {
 @group(0) @binding(4) var<uniform> view: NativeVisibilityView;
 @group(0) @binding(5) var<uniform> route: vec4u;
 @group(0) @binding(6) var<storage, read> packet_control: array<u32>;
+${hashed && foliageSampling === "fast" ? "@group(1) @binding(0) var foliage_noise: texture_2d_array<f32>;" : ""}
 @group(2) @binding(${forward ? 5 : 1}) var<storage, read> native_directory: array<NativeRasterDirectoryEntry>;
 ${
   program === null
@@ -150,7 +154,8 @@ ${
 @group(2) @binding(4) var<uniform> native_frame_inputs: array<vec4f, ${Math.max(program.inputCount, 1)}>;
 ${forward ? nativePublicationConstantAccessor("native_constants") : "fn native_material_constant(base: u32, slot: u32) -> f32 { return native_constants[base + slot]; }"}
 ${program.source}
-${nativeCoverageEvaluationWgsl(program, hashed)}`
+${nativeCoverageEvaluationWgsl(program, hashed)}
+${hashed && foliageSampling === "fast" ? FOLIAGE_FAST_SAMPLING_WGSL : ""}`
 }
 ${forward?.declarations ?? ""}
 var<private> raster_cluster: ResidentCluster;
@@ -225,9 +230,29 @@ fn native_visibility_fragment(fragment: NativeVisibilityVertex${provoking ? "" :
       : `let alpha = native_coverage_alpha(entry.constant_base, inputs);
   ${
     hashed
-      ? `let threshold = native_coverage_hash_threshold(entry.constant_base, fragment.object_position,
-    dpdx(fragment.object_position), dpdy(fragment.object_position), fragment.hash_seed);
-  if alpha < threshold { discard; }`
+      ? `let hash_dx = dpdx(fragment.object_position);
+  let hash_dy = dpdy(fragment.object_position);
+  if alpha <= 0.0 {
+    discard;
+  }
+  if alpha < 1.0 {
+    var threshold: f32;
+    ${foliageSampling === "fast" ? `if view.payload.w != 0u {
+      // Separate overlapping surfaces, including leaves in the same instance.
+      // This is a sampling phase, never a truncated visibility identity.
+      let primitive = ${provoking ? "fragment.primitive" : "packet[view.payload.y + packet_control[16u + route.y * 12u + 3u] + primitive_index]"};
+      threshold = foliage_fast_threshold(vec2u(fragment.position.xy), fragment.hash_seed,
+        fragment.identity.y, primitive, view.payload.z);
+    } else {
+      threshold = native_coverage_hash_threshold(entry.constant_base, fragment.object_position,
+        hash_dx, hash_dy, fragment.hash_seed);
+    }` : `threshold = native_coverage_hash_threshold(entry.constant_base, fragment.object_position,
+      hash_dx, hash_dy, fragment.hash_seed);
+    ${foliageSampling === "stratified" ? "if view.payload.w != 0u { threshold = alpha_hash_temporal_threshold(threshold, view.payload.z); }" : ""}`}
+    if alpha < threshold {
+      discard;
+    }
+  }`
       : "if alpha < native_coverage_cutoff(entry.constant_base) { discard; }"
   }`
   }`
@@ -263,7 +288,9 @@ fn native_visibility_fragment(fragment: NativeVisibilityVertex${provoking ? "" :
   geometry.push(...(forward?.geometryLayout ?? []));
   const groups = [
     geometry,
-    [...(forward?.lightingLayout ?? [])],
+    [...(forward?.lightingLayout ?? []), ...(hashed && foliageSampling === "fast" ? [{
+      binding: 0, visibility: 2, texture: { sampleType: "float" as const, viewDimension: "2d-array" as const }
+    }] : [])],
     [
       read(forward ? 5 : 1, program === null ? 1 : 3),
       ...(forward?.feedback ? [{ binding: 1, visibility: 2, buffer: { type: "storage" as const } }] : []),

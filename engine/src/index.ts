@@ -33,6 +33,7 @@ export {
   validateRendererConfig,
 } from "./render/RendererConfig.js";
 export type { RendererConfig } from "./render/RendererConfig.js";
+export type { FoliageSettings } from "./render/foliage/FoliageSettings.js";
 export {
   AMBIENT_OCCLUSION_DEFAULT_SETTINGS,
   resolveAmbientOcclusionSettings,

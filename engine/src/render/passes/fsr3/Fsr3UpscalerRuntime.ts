@@ -15,6 +15,7 @@ import { Fsr3AccumulatePass } from "./Fsr3AccumulatePass.js";
 import { Fsr3RcasPass, packFsr3RcasConstants } from "./Fsr3RcasPass.js";
 import { FSR3_UPSCALER_CONSTANTS_BYTES, packFsr3UpscalerConstants } from "./Fsr3UpscalerConstants.js";
 import { fsr3JitterPhaseCount } from "../../TemporalJitterController.js";
+import { Fsr3FoliagePass } from "./Fsr3FoliagePass.js";
 
 // P_t and P_(t-1) remain on the GPU. The SDK constant is updated before any
 // FSR stage reads it, in the same frame command encoder.
@@ -40,6 +41,7 @@ interface Fsr3HistoryTextures {
   readonly lumaHistory: [GPUTexture, GPUTexture];
   readonly accumulation: [GPUTexture, GPUTexture];
   readonly frameInfo: [GPUTexture, GPUTexture];
+  readonly foliage?: [GPUTexture, GPUTexture];
 }
 type TemporalHistoryName = Exclude<keyof Fsr3HistoryTextures, "policy">;
 
@@ -55,6 +57,7 @@ export interface Fsr3FrameInput {
   readonly cameraInfiniteFar: boolean;
   readonly frameTimeMs: number;
   readonly reset: boolean;
+  readonly foliage?: boolean;
   /** TemporalFabric's committed physical color role; supplied by production. */
   readonly historyReadIndex?: 0 | 1;
 }
@@ -77,7 +80,9 @@ export class Fsr3UpscalerRuntime {
         this.shadingChange,
         this.prepareReactivity,
         this.lumaInstability,
+        this.foliage,
         this.accumulate,
+        this.accumulateFoliage,
         this.rcas
       ].map((owner) => owner.preparePipelines())
     );
@@ -92,7 +97,9 @@ export class Fsr3UpscalerRuntime {
   private readonly prepareReactivity: Fsr3PrepareReactivityPass;
   private readonly lumaInstability: Fsr3LumaInstabilityPass;
   private readonly accumulate: Fsr3AccumulatePass;
+  private readonly accumulateFoliage: Fsr3AccumulatePass;
   private readonly rcas: Fsr3RcasPass;
+  private readonly foliage: Fsr3FoliagePass;
   private readonly constants: GPUBuffer;
   private readonly ratioLayout: GPUBindGroupLayout;
   private readonly ratioPipeline: PreparedComputePipeline;
@@ -136,7 +143,8 @@ export class Fsr3UpscalerRuntime {
   constructor(
     private readonly device: GPUDevice,
     private readonly accounting?: ResourceAccounting,
-    programs?: Fsr3UpscalerRuntime
+    programs?: Fsr3UpscalerRuntime,
+    private readonly foliageHistoryProtection = true
   ) {
     this.prepareInputs = programs?.prepareInputs ?? new Fsr3PrepareInputsPass(device);
     this.lumaPyramid = programs?.lumaPyramid ?? new Fsr3LumaPyramidPass(device);
@@ -145,7 +153,9 @@ export class Fsr3UpscalerRuntime {
     this.prepareReactivity = programs?.prepareReactivity ?? new Fsr3PrepareReactivityPass(device);
     this.lumaInstability = programs?.lumaInstability ?? new Fsr3LumaInstabilityPass(device);
     this.accumulate = programs?.accumulate ?? new Fsr3AccumulatePass(device);
+    this.accumulateFoliage = programs?.accumulateFoliage ?? new Fsr3AccumulatePass(device, true);
     this.rcas = programs?.rcas ?? new Fsr3RcasPass(device);
+    this.foliage = programs?.foliage ?? new Fsr3FoliagePass(device);
     const created: Array<GPUBuffer | GPUTexture> = [];
     try {
       this.constants = device.createBuffer({
@@ -249,6 +259,10 @@ export class Fsr3UpscalerRuntime {
   get readIndex(): 0 | 1 {
     return this.index;
   }
+  /** Per-view successful-frame clock; an aborted prepare does not advance it. */
+  get preparedFrameIndex(): number {
+    return this.pending?.frameIndex ?? 0;
+  }
   get writeIndex(): 0 | 1 {
     return (1 - this.index) as 0 | 1;
   }
@@ -294,7 +308,7 @@ export class Fsr3UpscalerRuntime {
       const width = name === "color" ? outputWidth : name === "frameInfo" ? 1 : this.internalCapacity[0];
       const height = name === "color" ? outputHeight : name === "frameInfo" ? 1 : this.internalCapacity[1];
       const format: GPUTextureFormat =
-        name === "color" || name === "lumaHistory"
+        name === "color" || name === "lumaHistory" || name === "foliage"
           ? "rgba16float"
           : name === "luma"
             ? "r16float"
@@ -364,8 +378,13 @@ export class Fsr3UpscalerRuntime {
       frame.renderWidth > this.internalCapacity[0] || frame.renderHeight > this.internalCapacity[1];
     const outputChanged = frame.outputWidth !== previousSize[2] || frame.outputHeight !== previousSize[3];
     const policyChanged = this.histories === null;
-    if (capacityExceeded || outputChanged || frame.reset || this.histories === null) this.allocate(size);
-    else this.size = size;
+    const foliageEnabled = this.foliageHistoryProtection && (frame.foliage ?? false);
+    const foliageChanged = (this.histories?.foliage !== undefined) !== foliageEnabled;
+    if (capacityExceeded || outputChanged || frame.reset || foliageChanged || this.histories === null) {
+      this.allocate(size, foliageEnabled);
+    } else {
+      this.size = size;
+    }
     if (frame.historyReadIndex !== undefined) {
       if (
         !capacityExceeded &&
@@ -618,13 +637,28 @@ export class Fsr3UpscalerRuntime {
       width: input.width,
       height: input.height
     });
-    const accumulatedHistory = this.accumulate.addToGraph(graph, {
+    let foliageRelaxation = defaultMask;
+    if (this.histories.foliage) {
+      const previousFoliage = imported("FSR3/previous foliage coverage",
+        (runtime) => runtime.graphHistory("foliage", "read"), "internal-full");
+      const currentFoliage = imported("FSR3/current foliage coverage",
+        (runtime) => runtime.graphHistory("foliage", "write"), "internal-full");
+      foliageRelaxation = this.foliage.addToGraph(graph, {
+        mask: input.validityMask, depth: input.depth, motion: prepared.dilatedMotion,
+        luma: prepared.currentLuma, receiver: input.transparentReceiver ?? defaultMask,
+        transparency: input.transparencyMask ?? defaultMask,
+        previous: previousFoliage, current: currentFoliage, reactive: reactivity.masks,
+        constants, width: input.width, height: input.height
+      });
+    }
+    const accumulatedHistory = (this.histories.foliage ? this.accumulateFoliage : this.accumulate).addToGraph(graph, {
       color: input.color,
       dilatedMotion: prepared.dilatedMotion,
       lumaInstability: instability.instability,
       farthestDepthMip1: luma.farthestDepthMip1,
       dilatedReactive: reactivity.masks,
       newLocks: reactivity.newLocks,
+      foliageRelaxation,
       previousHistory: previousColor,
       currentHistory: currentColor,
       exposure: luma.frameInfo,
@@ -682,7 +716,11 @@ export class Fsr3UpscalerRuntime {
   private graphHistory(name: TemporalHistoryName, role: "read" | "write"): GPUTexture {
     if (!this.pending || !this.histories)
       throw new Error("FSR3 history binding requires an active prepared frame");
-    return this.histories[name][role === "read" ? this.readIndex : this.writeIndex];
+    const pair = this.histories[name];
+    if (!pair) {
+      throw new Error(`FSR3 ${name} has no active consumer`);
+    }
+    return pair[role === "read" ? this.readIndex : this.writeIndex];
   }
 
   destroy(): void {
@@ -707,7 +745,7 @@ export class Fsr3UpscalerRuntime {
     else release();
   }
 
-  private allocate(size: readonly [number, number, number, number]): void {
+  private allocate(size: readonly [number, number, number, number], foliageEnabled: boolean): void {
     const [width, height, outputWidth, outputHeight] = size;
     if (
       width < 8 ||
@@ -744,7 +782,8 @@ export class Fsr3UpscalerRuntime {
         luma: pair("luma", "r16float", width, height),
         lumaHistory: pair("luma history", "rgba16float", width, height),
         accumulation: pair("accumulation", "r8unorm", width, height),
-        frameInfo: pair("frame info", "rgba32float", 1, 1)
+        frameInfo: pair("frame info", "rgba32float", 1, 1),
+        ...(foliageEnabled ? { foliage: pair("foliage coverage", "rgba16float", width, height) } : {})
       };
       for (const texture of histories.frameInfo) {
         this.device.queue.writeTexture(

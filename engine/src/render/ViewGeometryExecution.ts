@@ -208,6 +208,8 @@ export interface ViewGeometryFrame {
   readonly sse: number;
   readonly generation: number;
   readonly feedbackFrame: number;
+  readonly coverageTemporal?: boolean;
+  readonly coverageFrameIndex?: number;
   readonly previousHzb: Readonly<{
     view: GPUTextureView;
     width: number;
@@ -817,7 +819,8 @@ export class ViewGeometryExecution {
         banks.length,
         this.capacity.provoking,
         undefined,
-        route.hashed
+        route.hashed,
+        this.graphics.foliage.sampling
       );
       const layouts = shader.groups.map((entries) =>
         this.graphics.pipeline_layouts.obtainBindGroupLayout({ entries })
@@ -831,7 +834,9 @@ export class ViewGeometryExecution {
         : undefined;
       if (inputs) device.queue.writeBuffer(inputs, 0, route.frameInputs);
       const common = [
-        device.createBindGroup({ layout: layouts[1]!, entries: [] }),
+        device.createBindGroup({ layout: layouts[1]!, entries:
+          route.hashed && this.graphics.foliage.sampling === "fast"
+            ? [{ binding: 0, resource: this.graphics.foliageNoise.view }] : [] }),
         device.createBindGroup({
           layout: layouts[2]!,
           entries: [
@@ -942,7 +947,8 @@ export class ViewGeometryExecution {
     device.queue.writeBuffer(
       this.#rasterView,
       144,
-      new Uint32Array([this.capacity.indexWord, this.capacity.primitiveWord, 0, 0])
+      new Uint32Array([this.capacity.indexWord, this.capacity.primitiveWord,
+        frame.coverageFrameIndex ?? 0, Number(frame.coverageTemporal ?? false)])
     );
     const settings = new DataView(this.#settingsBytes.buffer);
     for (let index = 0; index < this.#batches.length; index++) {

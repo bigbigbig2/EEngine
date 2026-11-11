@@ -29,7 +29,11 @@ npm run cook:vt --prefix examples -- --source "D:\data\opensourceModel\island_tr
 
 `--source` 接受 glTF 文件或其目录。准备脚本保留原文件与几何字节，核验 Poly Haven 官方 alpha 后合成无损 PNG，并写出显式 MASK GLB，再调用生产 cooker。树模型及 alpha 来自 Poly Haven 的 `island_tree_01`（CC0）；来源/hash 记录见 `.local/island-tree/foliage-source/source-report.json`。
 
-Hash 内核移植固定 Godot 两尺度/CDF 算法；面板可比较 0.05/0.3/0.5，参数改变不重 cook。主可见性、VSM 和点射线使用同一平均 alpha 与对象域；FSR3 保留现有 motion/depth/identity 与边界 reactive。固定阈值资产的 NVTT 拟合工具仍可独立使用，当前树不对平均 alpha 再做 cutoff 放大。
+Hash 内核移植固定 Godot 两尺度/CDF 算法；面板可比较 0.05/0.3/0.5，参数改变不重 cook。主可见性、VSM 和点射线使用同一平均 alpha 与对象域；FSR3 保留现有 motion/depth/identity，hashed轮廓不再无条件写边缘reactive。固定阈值资产的 NVTT 拟合工具仍可独立使用，当前树不对平均 alpha 再做 cutoff 放大。
+
+默认主视图使用16相位时间分层，FSR开启植被cluster覆盖历史保护。面板的Foliage sampling可切换Temporal stratified / EA FAST / Stable object hash；Foliage history protection可独立比较，切换会重载Renderer，无需cook。对应URL参数为`?foliageSampling=stratified&foliageHistory=on`（默认）、`fast`或`stable`，以及`foliageHistory=off`。FAST与时间分层是两种可选采样器，不叠加改变接受分布；本树时间分层实测更稳定，FAST不是默认。VSM和点Query保持静态profile，不随主视图phase逐帧重画阴影。
+
+覆盖历史在896×560时增加约7.66MiB，另有两张R8临时纹理和两个compute pass；只对含hashed植被且开启保护的视图分配。FAST在选择且存在consumer时额外加载512KiB GPU噪声纹理。具体画质、成本、device loss和残余限制见[时域实施记录](../../../docs/implementation/transparency-environment-execution-plan.md#foliage-temporal-noise-20261111)。
 
 此树显式设置`StandardMaterial.alpha_hash_max_lod=6`，限制alpha最粗采到128×128，避免全atlas透明区过度稀释已经由几何裁剪的叶片。颜色仍正常选mip；主可见性、VSM和GI使用同一alpha约束。其它材质默认32/全链。这是资产参数，可通过普通材质publication修改，无需重新编码纹理。
 

@@ -36,6 +36,8 @@ import { geometryProductGpuBudgetEvidence } from "./GeometryProductGpuBudget.js"
 import type { VirtualTextureSettings } from "./VirtualTextureAbi.js";
 import { GPU_MATERIAL_VISIBILITY_RECORD_STRIDE } from "./GpuMaterialVisibilityAbi.js";
 import { ResourceAccounting, type ResourceAccountingSnapshot } from "./ResourceAccounting.js";
+import { FoliageNoise } from "../render/foliage/FoliageNoise.js";
+import { foliageSettings, type FoliageSettings } from "../render/foliage/FoliageSettings.js";
 
 export interface GraphicsMemoryEvidence {
   readonly schemaVersion: 1;
@@ -81,6 +83,8 @@ export class GraphicsContext {
   readonly samplers: GPUSamplerCache;
   readonly instrumentation: RendererInstrumentation;
   readonly resource_accounting = new ResourceAccounting();
+  readonly foliage: Readonly<FoliageSettings>;
+  readonly foliageNoise: FoliageNoise;
   private assetStoreValue: GpuAssetStore | undefined;
   private gpuSceneValue: GpuScene | undefined;
   private renderWorldValue: GpuRenderWorld | undefined;
@@ -101,9 +105,12 @@ export class GraphicsContext {
     private readonly frameGeometryOwnerMaxBytes?: number,
     private readonly virtualTextureSettings?: Partial<VirtualTextureSettings>,
     private readonly imageKernelSource?: ImageKernelSource,
-    readonly diagnosticExperiment: RendererDiagnosticExperiment = {}
+    readonly diagnosticExperiment: RendererDiagnosticExperiment = {},
+    foliage?: Partial<FoliageSettings>
   ) {
     this.device = device;
+    this.foliage = foliageSettings(foliage);
+    this.foliageNoise = new FoliageNoise(device, this.resource_accounting);
     this.instrumentation = instrumentation;
     this.assetStoreOptions = assetStoreOptions;
     instrumentation.attach(device, this.resource_accounting);
@@ -330,6 +337,7 @@ export class GraphicsContext {
 
   get gpu_memory_usage(): number {
     return (
+      this.foliageNoise.allocatedBytes +
       this.viewGeometryBytes +
       geometryProductGpuBudgetEvidence(this.device).totalBytes +
       (this.assetStoreValue?.evidence().allocatedBytes ?? 0) +
@@ -510,6 +518,7 @@ export class GraphicsContext {
   destroy(): void {
     if (this.destroyed) return;
     this.destroyed = true;
+    this.foliageNoise.destroy();
     this.instrumentation.destroy();
     this.renderWorldValue?.destroy();
     this.renderWorldValue = undefined;

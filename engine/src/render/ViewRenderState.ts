@@ -97,7 +97,8 @@ export class ViewRenderState {
       config.exposure,
       programs?.exposure,
     );
-    this.fsr3 = new Fsr3UpscalerRuntime(device, graphics.resource_accounting, programs?.fsr3);
+    this.fsr3 = new Fsr3UpscalerRuntime(device, graphics.resource_accounting, programs?.fsr3,
+      graphics.foliage.historyProtection);
     this.surface = new NativeSurface(device, true, graphics, true, programs?.surface);
     this.transparency = new NativeTransparency(graphics);
     this.clouds = new CloudView(device);

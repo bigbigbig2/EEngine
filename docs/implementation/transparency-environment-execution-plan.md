@@ -1016,3 +1016,47 @@ work另8帧仅用于计数：58282 rays，第一帧initial16246/repair6072/histo
 **失败保留与分类**：新增产品往返fixture最初用全常量图，Standard lowering已折叠纹理，缺少hashed认证源；改用有真实alpha payload locator的非恒定fixture，不降低生产guard。新增binding测试首次uv0漏surface coordinateDomain/误用geometry域，按实际输入合同修正。小数上限+.nearest的padded oracle发现round-before-clamp再转i32导致选错mip，修为先clamp后round，并重跑全部受影响oracle。额外点名运行`native-material-bindings.test.mjs`在加载时引用已退休`createNativeDiffuseBindings`失败；未恢复退休API或改无关测试，此文件不记通过。开发Vite在fresh build:test清空输出时重启失败，之后顺序重启独立验证server；原用户5173仍可HTTP200。浏览器中首次等待rAF成功帧超时并非GPU错误，改为显式驱动同一renderer的实际scene/camera，所有有效GPU结果来自成功提交；没有忽略失败后冒称原等待通过。
 
 本地证据为`alpha-lod-production-comparison.json`、`alpha-lod-sampling-oracle.json`、`alpha-lod-{far,near}-{32,6}-cost.json`、`alpha-lod-published-samplers.json`、`alpha-lod-color-query-sampling.json`、`alpha-lod-motion-shadow.json`、`alpha-lod-lifecycle.json`、`alpha-lod-static-analysis.json`；对照图`alpha-lod-final-comparison.png`及near/far/motion PNG。功能修复与本次集成已完成，不将未运行的正式质量/性能矩阵写为通过，不自动进入impostor/voxel模块。
+
+<a id="foliage-temporal-noise-20261111"></a>
+## 2026-11-11 · 远景叶片闪烁与噪点四项接入
+
+用户明确授权四项接入并验证，要求不损失叶片密度。已完成[最终profile §12.5](../design/eengine-foliage-coverage-2026-11.md#foliage-temporal-noise-design)：hashed边缘输入修正、16相位时间分层、EA FAST数据采样、限定植被cluster覆盖历史/FSR裁剪保护。时间分层和FAST为可选采样器；**默认stratified + historyProtection=true**，FAST保留可选，未将两种随机阈值混合。新增示例面板与URL设置，普通RendererConfig可选择。没有cook，release仍为`77543f661903bacf871cfb92968466f79a5358324720029ad6e43631bd39e75e`，alphaMaxLod6、mean-alpha、premultiplied颜色和全部几何保持原产品。
+
+**实际闭包**：initial与numeric native publication都携带hashed flag；Surface response→Seed分类→最终mask→FSR coverage producer→深度门控扩散→Accumulate新specialization实际消费。每View新增optional rgba16f覆盖历史对，prepare/commit/abort/resize/cut/device epoch与原FSR一起回滚和退休；没有hashed消费者或关闭保护时不分配、不运行新pass，普通Accumulate没有新binding/sample。主visibility从同View FSR成功提交时钟取phase，现有raster uniform提供phase/enabled；无temporal/jitter时稳定basic，VSM与Query不动画。FAST数据已固定BSD来源、全部PNG hash和最终binary hash，GraphicsContext是唯一GPU owner；测试build与Vite资产闭包均包含。来源资格见[追加账本](../porting/renderer.md#foliage-temporal-noise-adoption-20261111)，本地历史算法不冒称完整TSR移植。
+
+### 同条件画面与覆盖
+
+对照基线为已提交`6a19f64e133012b4c61e816a74239c8b3c652340`，另外提取其engine源到`.local/island-tree/noise-baseline-workspace/`只读运行，加载同一资产release。主视角`[-17.29729724,5.62569278,-19.90987608]`、target `[0,2.45,0]`、FOV60；输出1280×800，70%内部896×560，SSE.5/HZB/VSM/完整光照，fixed exposure3.2。两边先192成功帧收敛，再各128连续成功帧。暂停示例的常规rAF render，仅用显式step驱动成功帧；每帧呈现前从canvas GPU copy取得ROI `[550,320,170,120]`，诊断copy独立submit，不进入生产。128帧覆盖完整噪声和jitter周期。RGB8平均作为亮度代理，不冒充线性HDR方差；以下是有限场景结果。
+
+| 静止ROI指标 | 基线70% | 最终默认70% | 改善 |
+| --- | --- | --- | --- |
+| 每像素时间标准差的ROI均值 | .870327 | .633678 | 27.19%下降 |
+| 时间标准差P95 | 3.656382 | 2.580421 | 29.43%下降 |
+| 相邻帧RGB绝对差均值 | .463939 | .332396 | 28.35%下降 |
+| 相邻帧任一RGB通道差>4的像素比例 | 1.96499% | .889455% | 54.73%下降 |
+| 固定树冠子区时间标准差均值 | 1.342335 | .968590 | 27.84%下降 |
+
+**密度独立检查**读取实际生产Seed四字identity的叶片材质slot6 winner（不是以图变黑计算密度），32成功帧：基线均值1739.5625、min1699/max1770；最终时间分层1738.5、min1701/max1765，均值变化-0.0611%；FAST1740.71875、min1694/max1777。时间分层未使用降低alpha或丢geometry换稳定性。最终ROI平均亮度150.479 vs150.908，约-0.28%，不是明显加黑树冠的方案。此前无jitter1738与当前多帧均值接近但测试定义不同，不混算。
+
+**原生100%**同输出/相机/128成功帧：标准差均值.685726→.545681（-20.42%），帧差.621755→.502178（-19.23%），差>4比例2.96167%→1.62761%（-45.04%）。原生与70%的绝对指标不互相比优劣，各自只比较相同分辨率基线。
+
+**拆分与选择**：时间分层但关闭coverage history时标准差.653904，最终.633678额外降低约3.09%，额外帧差收益较小；第四项在此资产不是主要收益，不能把全部27%归给它。FAST最终完整接线后标准差.675129、帧差.334262、差>4比例.900957%，较基线改善但不及默认时间分层。保留显式可选FAST，不宣称“换蓝噪声保证更好”。早期FAST历史/栅格接线版本曾有1.021916标准差；不把早期图与最终版本混比。
+
+**运动/停下**：48步camera每步x+.025/z+.012，随后固定64成功帧，两版同路径。与最后16帧均值的RGB MAE，每8帧分块：基线 `[3.527,2.450,1.841,1.410,1.136,.917,.794,.796]`；最终 `[3.490,2.609,1.969,1.441,1.048,.738,.543,.551]`。停下最初几块并非全部更好，后段残差较低；没有证明任意运动下无拖影或全部动作改善。实际近景[2,3,2]保留叶片轮廓/细节，近/远及motion end/settled截图已保存；没有通过调暗、全局模糊、降低alpha/cutoff伪造成功。树冠仍有颗粒残差，不声明完全消除噪声。
+
+### GPU语义、生命周期与成本
+
+- `foliage-temporal-gpu.mjs`：真实Godot输出后的时间分层，4096独立rotation×16phase，alpha0/1精确；各alpha覆盖误差不超过数学1/16，最大.0375；phase16重复精确。FAST65,536次真实lookup与独立原字节索引零误差，前/后两层alpha.5接受率.500366/.499817，joint=.251404（未共用一个屏幕阈值）。
+- 新production覆盖/扩散kernels，16²独立checkerboard输入：EMA=.4375/.5625；partial confidence到达consumer；无foliage、hard-invalid、opaque foreground receiver、快速motion、depth突变和shading-change均输出零relaxation。非线性profile仍需更广资产验证，不据此声明完整植被运动资格。
+- 生产response读回：该帧1713个hashed winner被区间编码正确标识，reactive非零0；R8 .5在该设备量化127，诊断初次错误按128精确比较得到0，改为与production相同区间识别后通过。生产从开始即使用区间，不是GPU修复。
+- 原FSR普通specialization：`fsr3-accumulate-products`真实24组HDR/RGB/lock/RCAS、partial extent、jitter和多比例与冻结原数学零误差通过；`native-temporal-identity`真实GPU完整四字身份通过。没有放宽比较容差。
+- VSM静止每隔16成功帧读回4组，dirty/selected/pending均0；主视图phase没有触发缓存阴影逐帧重画。未改VSM/Query hash，未重复不受影响的完整多层Query遍历。
+- 真实FAST Renderer设备destroy→`recoverAfterDeviceLoss`→deviceEpoch2：512KiB noise重建、配置fast/true保持、FSR新历史正常提交；旧accounting最终0。随后完整卸载/Renderer销毁，648,219,363 B→0，798 created/destroyed相等；不是只mock device-loss。
+- 新鲜`build:test`、engine typecheck、示例typecheck:vt/build:vt通过；新profile/数据认证、FSR历史事务、native publication合计21项通过，另与hash相关的mean-alpha/VSM union/maxLod三项通过。没有运行整仓全套或跨GPU正式性能验收。
+- 短时GPU command计时为诊断首pass到末pass，用相同camera/能力，24样本；远景两次基线P50/P95为5.767/6.095与5.112/6.029ms，默认两次4.588/5.308与5.308/5.767ms。采样跨较长开发时间，存在频率/热状态差异，不称正式ABBA或净提速。近景基线6.291/6.619ms，最终6.619/6.881ms（P50约+.328ms）；加入两个pass及恢复更多有效FSR分支是有界画质成本。历史16P=7.65625MiB、transient逻辑2P≈.957MiB；FAST可选另512KiB，原resident alpha显存保持。
+
+结果文件位于`.local/island-tree/`：`noise-final-summary.json`及其源frame JSON、`noise-{baseline,final,fast}-coverage.json`、`noise-kernels-gpu-final.json`、`noise-{fsr3-products,native-identity}-gpu.json`、`noise-shadow-stability.json`、`noise-device-loss.json`、`noise-lifecycle.json`。截图是画面证据，数值/phase语义由上述输入输出检查支撑。
+
+**保留原失败及修正**：初次Canvas2D跨异步读取GPU canvas得到透明0，不计入结果；一次工具重新打开浏览器后viewport变929×861，采到的错误ROI不作比较，改1280×800重采。native resize重配canvas移除了诊断COPY_SRC，首轮native读回无效并有validation warning，保留`noise-final-native-frames-invalid-copy-usage.json`，修正诊断配置后原生两版重采，生产没有新增COPY_SRC。旧FSR GPU oracle遗漏显式prepare，失败保留`noise-fsr3-products-gpu-initial-failure.json`，补正确宿主prepare后通过。初次native scope选号重复已有296，初始化被明确拒绝，改唯一297/298后新宿主通过；native scene mock补完整新配置，不加生产兼容fallback。完整旧coverage CPU套件曾长时间等待并中止，最后只重跑与本轮直接相关的三项，不声称全套通过。
+
+收口：已实现四项并取得本树同条件明显改善与密度不退化证据。残余极远景、森林高overdraw、风/蒙皮、多GPU/多资产、快速运动定量ghosting参考和完整线性HDR频谱/高采样真值尚无正式资格；不自动启动下一几何表示模块。

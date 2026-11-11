@@ -58,6 +58,36 @@ const frame = {
   reset: true,
 };
 
+test("foliage history is consumer-bound, transactional, and advances only on commit", async () => {
+  const h = harness();
+  const accounting = new ResourceAccounting();
+  const runtime = new Fsr3UpscalerRuntime(h.device, accounting);
+  runtime.prepareFrame(h.command, frame);
+  const without = runtime.allocatedBytes;
+  runtime.commit(Promise.resolve());
+  const generation = runtime.generation;
+  runtime.prepareFrame(h.command, { ...frame, reset: false, foliage: true });
+  assert.equal(runtime.allocatedBytes, 2 * without - (160 + 17) + frame.renderWidth * frame.renderHeight * 16);
+  assert.equal(runtime.preparedFrameIndex, 0);
+  runtime.abort();
+  assert.equal(runtime.generation, generation);
+  assert.equal(runtime.allocatedBytes, without);
+  runtime.prepareFrame(h.command, { ...frame, reset: false, foliage: true });
+  runtime.commit(Promise.resolve());
+  await Promise.resolve();
+  assert.equal(runtime.allocatedBytes, without + frame.renderWidth * frame.renderHeight * 16);
+  runtime.prepareFrame(h.command, { ...frame, reset: false, foliage: true });
+  assert.equal(runtime.preparedFrameIndex, 1);
+  runtime.abort();
+  runtime.prepareFrame(h.command, { ...frame, reset: false, foliage: true });
+  assert.equal(runtime.preparedFrameIndex, 1);
+  runtime.abort();
+  runtime.destroy();
+  await Promise.resolve();
+  await Promise.resolve();
+  assert.equal(accounting.snapshot().totalBytes, 0);
+});
+
 test("upscale allocation upload failure rolls back physical ledger; last-use fence owns domain release", async () => {
   const h = harness();
   const accounting = new ResourceAccounting();

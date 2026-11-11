@@ -2101,7 +2101,8 @@ export class Renderer {
       config.frameGeometry?.ownerMaxBytes,
       config.virtualTextures,
       config.imageTextureKernels,
-      config.diagnosticExperiment
+      config.diagnosticExperiment,
+      config.foliage
     );
     await this._graphics.initialize();
     this.devtools.setCaptureMetadata({
@@ -3719,6 +3720,7 @@ export class Renderer {
           cameraInfiniteFar: camera.isInfiniteFar,
           frameTimeMs: Math.max(0, timeDeltaSeconds * 1000),
           reset: !colorHistory.readValid || !state.seed.frame.previousValid,
+          foliage: runtime.nativeMaterials!.publication.rasterClasses.some((route) => route.hashed),
           historyReadIndex: state.seed.frame.historyReadIndex
         });
       }
@@ -3754,6 +3756,8 @@ export class Renderer {
         demandContext: descriptor,
         streamingRuntime: streaming ?? undefined,
         demandFrameIndex: frameIndex,
+        coverageTemporal: temporalPolicy !== "bypass" && this.temporal_jitter_enabled,
+        coverageFrameIndex: state.fsr3.preparedFrameIndex,
         currentHzbLateRecheck:
           this.packed_visibility_current_hzb_late_recheck_enabled && runtime.virtualGeometry !== null
             ? {

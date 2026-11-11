@@ -33,6 +33,15 @@ verifies:
     - engine/src/shaders/vsm_geometry.ts
     - engine/src/shaders/vsm_prepared_raster.ts
     - engine/src/shaders/native_temporal_seed.ts
+    - engine/src/render/TemporalJitterController.ts
+    - engine/src/render/passes/fsr3/Fsr3PrepareReactivityPass.ts
+    - engine/src/render/passes/fsr3/Fsr3LumaInstabilityPass.ts
+    - engine/src/render/passes/fsr3/Fsr3AccumulateShader.ts
+    - engine/src/render/passes/fsr3/Fsr3UpscalerRuntime.ts
+    - engine/src/render/passes/fsr3/Fsr3FoliagePass.ts
+    - engine/src/render/foliage
+    - engine/src/render/assets/foliage
+    - engine/src/shaders/foliage_sampling.ts
     - engine/src/shaders/lighting_brdf.ts
     - engine/src/render/rayquery/WorldRayMaterial.ts
     - engine/src/shaders/world_ray_inline.ts
@@ -303,3 +312,78 @@ VSM不加入frame随机性；静态相机/材质/光源时不因hash逐帧dirty�
 - 主可见性与VSM共用coverage绑定，Surface/GI独立alpha读取用同约束；point query仍取LOD0，天然位于上限以内，不伪造ray differential。maxLod参与CPU精确绑定身份、hash profile比较、数值revision与不可变GI快照，沿既有prepare/commit/abort/retry/fence失效VSM与temporal。上限数值不写进shader文字，6/8共用program；有/无手动cap辅助函数仅为有界采样profile specialization。
 - 资源/Cost Card：不增加纹理、附件、pass、history、GPU submit或readback；每个有cap的alpha采样route新增一个f32上限常量及有界sampler状态，沿现有缓存/fence退休。对齐纹理走硬件LOD上限，没有额外alpha fetch；手动padded路径新增LOD min，沿原至多8 taps/两mip/每级四loads上界。8K R8完整链和现有双层bank显存不变。远景此树限制到128×128级，但增加存活像素、winner shading与阴影work，不能把修复说成净提速；ideal/expected/worst分别为原请求已≤6（画面不变）、粗请求受限且恢复覆盖、更多可见/阴影片元与较细R8访问。真实成本归实施记录。
 - 验证边界：实际发布版本主视图覆盖应接近已测1738，而非只核参数；独立常量mip信号测试硬件cap，独立CPU texel oracle测试padded/clamp/repeat/mirror和分数上限；验证材质产品往返、数值上限不乘program、abort/retry、旧query snapshot、近/远相机、静止/移动、VSM和资源回收。没有证据前不宣称任意距离保持或跨GPU正式性能。
+
+<a id="foliage-temporal-noise-design"></a>
+## 12. 远景闪烁与噪点：研究与实施设计
+
+2026-11-11，先研究并给方案，随后用户明确授权四项接入与同条件画面验证。§12.1～12.4保留研究时的推导和候选取舍，**最终实现profile由§12.5定义，实际验证归执行记录**；不将早期计划冒称已运行。§10/§11资产alpha、几何和maxLod6继续生效。
+
+### 12.1 源码确认的问题与尚未确认的归因
+
+- 当前`alpha_hash.ts`只有稳定对象域、两尺度插值/CDF与实例phase，没有时间分层或逐帧STBN。hashScale=.3依靠相机jitter间接取得不同样本。896×560→1280×800的FSR Halton周期为16；固定对象噪声不等于这些帧的阈值恰好均匀分布。
+- `native_temporal_seed::NATIVE_TEMPORAL_SEED_CLASSIFY_WGSL`对MASK的四邻域instance边缘固定写reactive≥.1；经`FrameProgramLowering`传入FSR，`Fsr3PrepareReactivityPass`做3×3最大值膨胀，并把它并入shading change。`update_accumulation`返回的是衰减后、加1/3之前的值，`Fsr3LumaInstabilityPass`要求此值>.9才运行抗闪烁检测。
+- **确定的条件冲突**：若静止边缘区域持续change≥.1，即使无disocclusion、前帧已存满1，返回值也≤.9，无法跨过严格>.9门槛。按最近值RGBA8量化，.1→26/255，返回值为229/255≈.898039。独立标量递推16帧验证了这个条件；不是生产GPU覆盖比例测量。实际mask的逐帧变化、抖动UV处双线性混合和其他信号会改变受影响范围，需要读回确认。AMD固定donor也保留这个门槛；问题优先指向本地输入含义，不能先删除上游接受/拒绝条件。
+- 当前FSR已经有亮度四帧历史、细特征locks、YCoCg/perceptual历史裁剪。不能把它描述成缺少抗闪烁；需要确认这些机制在叶片上有多少时间真的生效。winner深度在前后叶片/背景间切换，也可能触发真实深度拒绝，单修上述条件未必足够。
+- alpha最大LOD6恢复轮廓的同时，过滤footprint比原请求细很多。论文明确警告细alpha采样的cache与时域代价。这是另一个候选，尚无新鲜频谱/运动数据证明其占比；不能通过重新丢掉叶片让画面显得稳定。
+- RCAS现为固定sharpness=.2，且已使用donor的denoised permutation；锐化可能放大残留噪点，需要比较accumulate前后与RCAS前后，不能直接认定它是根因。已有静止两图ROI变动比例7.58%仅供追查，采集含额外rAF，不能当精确帧序列基准。
+
+### 12.2 成熟方案及取舍
+
+| 来源 | 核心方法与本地适用性 | 本轮决定 |
+| --- | --- | --- |
+| [Wyman/McGuire扩展论文§7.2](https://cwyman.org/papers/tvcg17_hashedAlphaExtended.pdf) | 明确指出稳定hash直接交给TAA仍可能形成块状噪声；比较缩小噪声尺度、独立逐帧hash和时间分层，推荐后者。已读完整§7.2.1～7.2.3 | **首选低增量候选**，保留当前内核，再加论文明确的时间采样阶段 |
+| [NVIDIA STBN论文/SDK](https://github.com/NVIDIA-RTX/STBN/tree/48b2839e4d8b7f0202ac72c6b0ae720d235a5b8b)、[直接alpha测试演示](https://developer.nvidia.com/blog/rendering-in-real-time-with-spatiotemporal-blue-noise-textures-part-1/) | 噪声在空间和时间都更容易滤掉；演示50%随机透明+TAA，直接相关。运动重投影会失去固定像素时间序列的优势，不能保证移动中同样收益 | 数学/行为参照。SDK是自定义非商用与RTX商用双许可文本，不标MIT/CC0，不直接把其数据并入新产品 |
+| [EA FAST论文](https://arxiv.org/abs/2310.15364)、[固定源码](https://github.com/electronicarts/fastnoise/tree/2cf53e4bb510d07511fe63a312556d2a2e108c70) | 离线生成针对指定空间/时间滤波的随机数；运行时查小纹理。BSD-3-Clause；设计指南提供标量uniform、EMA及历史中断建模 | **后续主要开源候选**。FSR的重投影/裁剪是非线性的，论文也承认线性滤波模型的局限；不能承诺比STBN或原hash更好 |
+| [Epic TSR Thin Geometry Detection](https://dev.epicgames.com/documentation/unreal-engine/thin-geometry-detection-with-temporal-super-resolution) | 官方直接解释子像素前景/背景交替导致邻域裁剪反复拒绝。完整方案包含覆盖历史、统计重置、门控扩散、边缘/线检测和透明覆盖保护 | 重要行为参照；若FSR历史裁剪仍主导再另行设计。会新增历史及compute工作，不能简化成全局放宽clamp后称同一算法 |
+| [Intel Graphics Optimized TAA](https://github.com/GameTechDev/TAA/tree/39786709cf70a1e0906196c600f6079571a33ceb) | MIT，源shader具备运动/深度置信度与variance clipping；README强调稳定性与拖影的取舍 | 对照已有FSR功能，不替换现有重建器，不把其DX12/fp16/共享内存成绩外推WebGPU |
+
+论文扩展版SHA256：`12cecefc4eb900e39ebbb47826c31f4d2e7fa86a62b192eba50721b2358f30cb`。FAST所读arXiv v1 PDF SHA256：`6a6215efa6ea1f1c7ea139af125912fb0e97a35cb4dd6f9087aba916aa7a81f4`。候选来源、许可证与本地owner映射见[来源账本](../porting/renderer.md#foliage-temporal-noise-20261111)；没有新的adoption声明。
+
+### 12.3 分阶段方案与完整语义
+
+**第一阶段：观测及修正FSR输入。** 在固定相机、固定成功提交帧序列、资源收敛后采集：实际coverage/winner、输入HDR、FSR accumulate结果、RCAS结果，以及change/disocclusion/accumulation/instability/lock/历史裁剪幅度。用诊断恒定叶片颜色隔离覆盖，与正常光照/阴影对照；诊断开关不成为生产降质路径。对照临时取消hashed MASK无条件边缘.1，保留真实材质/几何版本、无效motion、深度反遮挡、透明覆盖和实际shading change。观察抗闪烁检测恢复率及残差；不改FSR>.9门槛，不加全局history权重，不把随机winner变化一律豁免为有效历史。
+
+若验证收益成立，正式修正`NativeTemporalSeed`的输入语义：**MASK轮廓边缘本身不持续代表着色变化**。hashed标识来自生产材质/分类语义，禁止特判树模型或slot。沿现有response与FSR资源传递；保留普通材质行为，方法切换仍使历史失效。仅诊断时计数/读回，生产不新增GPU→CPU控制。
+
+**第二阶段：论文时间分层profile。** 设当前完整hash结果为χ，采用`threshold=fract(χ+j/n)`。保留对象域、两尺度、完整CDF、实例去相关与精确alpha0/1。必须实现论文的顺序重排：偶数n时`j=floor(i/2)+(i mod 2)*n/2`，或论文允许的二进制van der Corput顺序；不使用顺序i/n或独立随机frame seed来冒充分层方案。当前16相位场景先验证完整16帧，其他档使用明确定义的8/16/32有限序列，不能对任意奇数n套偶数重排式。
+
+这一阶段是basic profile的显式扩展。比较hashScale=.3与像素尺度1.0，检验相机jitter使χ变化及两个周期相关后的实际收益；论文在固定χ上的分层性质并不自动保证实际移动像素收敛。phase来自View的成功提交时钟，与FSR/jitter同事务推进，prepare/abort不消耗phase；camera cut、方法切换、reset和device epoch沿现有历史失效。逐帧phase是View常量，不是材质revision，不能每帧重新publication或触发VSM dirty。
+
+主视图coverage执行一次随机测试后交给现有winner Surface；不在Surface再次随机化。VSM继续静态光域hash，Query继续既有稳定point profile，三者共享资产alpha/域/版本但不要求不同footprint的阈值逐位相同；不能把主视图时间phase传播到缓存阴影，制造全页每帧重画。无时域重建时继续使用已定义的稳定basic策略，不单独动画阈值。发布、缓存身份与资源退休需覆盖新的profile含义，最终不保留诊断A/B接线。
+
+**第三阶段：仅在第二阶段不足时比较FAST。** 优先使用其BSD生成器离线产出uniform scalar、针对EMA并含历史中断的纹理；核验原生成器的初始化、loss/filter组合、交换与输出完整步骤，不在线生成。先比较指南的separate空间/时间模式；FSR实际不是固定线性EMA，参数从测到的有效积累/重置选择，不照抄README示例.2。读取`(pixel.xy mod size, committedPhase mod depth)`，用nearest/textureLoad保持分布；不能双线性过滤随机数后直接当uniform。
+
+同像素前后叶片必须有足够去相关的稳定取样偏移；仅按instance偏移不足以区分一棵树的重叠层。使用稳定表面/primitive信息的候选索引，并检查跨三角形接缝及空间频谱损伤。若去相关破坏FAST所需结构或产生多层覆盖偏差则否决，不能所有层共用屏幕阈值。这是明确的另一种屏幕时域stochastic coverage profile，不能随便把FAST加到Godot的两尺度/CDF里仍称原算法。完整consumer/reset/capacity设计在选中前补齐，不提前切生产。
+
+**非首选项。** 扩展论文§6的各向异性hash可改善斜视长条噪声，只有诊断显示方向性残差时再评估，不能以更复杂ALU默认解决全部时域问题。4×MSAA/alpha-to-coverage涉及多采样可见性、深度、winner和resolve；不会作为一个免费开关接入。近景fade只降低近景随机性，不解决本次远景问题。动态alpha LOD/更粗cap只能在覆盖参考不退化时评估，不用模糊、变稀掩盖噪声；几何聚合/impostor仍停在后续模块边界。
+
+### 12.4 增量成本与验证
+
+记F为主视图参与覆盖的片元数（包括overdraw），P为内部像素数。以下为预计工作量，不是已测时间：
+
+| 候选 | 新增资源/读写/运算 | ideal / expected / worst |
+| --- | --- | --- |
+| 边缘信号修正 | 目标无新附件/history/pass；在现有response分类中调整输入。抗闪烁分支可能因此执行更多既有采样 | 只去除误响应 / 增加有效历史 / 真实反遮挡主导而收益有限，或历史过宽产生拖影 |
+| 时间分层hash | 每View少量常量；每非0/1候选在现有hash后增加加法/fract，序列索引在host或uniform端准备；无新纹理、atomics、barrier、dispatch或submit | 同样coverage均值且更均匀 / 部分运动仍保留噪声 / F很高且历史反复拒绝，新增运算无画质收益。原两尺度hash的sin成本仍在 |
+| FAST候选 | 128×128×64 R8约1MiB，或R16约2MiB；每参与候选一次非过滤noise load及索引/去相关ALU，新增绑定；无生成器逐帧GPU工作 | 小纹理缓存命中 / 以读取替代原hash计算 / 高overdraw、绑定压力或layer偏移损害局部性。不能承诺1MiB工作集等于1MiB/帧带宽 |
+| RCAS参数调整 | 现有常量或明确bypass；无新pass/history | 减少噪点放大 / 对源闪烁作用有限 / 细节变软而根因仍在。sharpness=0仍执行RCAS，不能称完全关闭 |
+| TSR式完整覆盖历史 | 新增覆盖/统计历史、邻域分析及放宽拒绝消费者，规模至少随P增长 | 可处理未生成fragment的几何闪烁 / 显著工程与带宽增量 / 动态光照和透明叠加导致拖影；不纳入前两阶段 |
+
+本轮目标是有界的画质ADD，不承诺净提速。FAST若作为省hash计算优化，还需在有效替换比例g=0/.5/1时比较`g*T_hash(F)-T_noiseLoad(F)-T_index(F)-ΔT_bindings`；理想条件仍不赚钱则不以性能优化名义推广。新增可见叶片、FSR实际执行分支、VSM dirty与winner work都计入成本，不只测随机数函数。
+
+验证以新鲜同条件序列为准：静止覆盖参考及空间分区不退化、连续128～256成功帧的时间方差/帧差/周期峰、静止收敛速度、慢移/快速转动/停下后的拖影与收敛。分别测70%和原生，保留实际阴影/光照最终组合；恒色/关闭单效果只作归因。多层恒alpha、实例重复、primitive接缝、alpha0/1、相位wrap、abort/retry、卸载重载及device loss需覆盖；分层公式理想固定χ测试不能代替真实jitter/运动GPU结果。
+
+成本用串行ABBA对照，记录coverage、FSR及总GPU P50/P95、显存与VSM重画量。不用目前两张非精确间隔截图的7.58%作为通过门槛；质量目标从高采样参考和可见残差确定。若第一阶段已满足目标，停在该边界；如仍由历史裁剪/几何亚像素缺样主导，另行完成所需覆盖历史方案设计，不把删掉FSR保护条件当作完成。
+
+### 12.5 用户授权后的最终接入profile
+
+四项均接入；**时间分层与FAST是两个完整可选采样器，不把两个阈值叠加或平均而改变alpha接受分布**。`RendererConfig.foliage`为不可变设置：`sampling=stable|stratified|fast`、`historyProtection:boolean`；默认stratified/true。示例面板切换时重载Renderer，普通资产不需要重cook。真实能力、数值、生命周期及有限画面结果归[执行记录](../implementation/transparency-environment-execution-plan.md#foliage-temporal-noise-20261111)。
+
+1. **输入修正**：native publication raster flags新增bit4的hashed分类，初次/数值事务两个producer均写；Native Surface沿原response.z编码0/1/.5，分类器对中间区间辨认为hashed（不依赖UNORM把.5量化到127还是128）。普通threshold MASK保留边缘reactive，hashed不再因轮廓永久写.1；最终mask.w的bit32携带coverage类别，既有reason低五位、hard-invalid、几何/材质revision、motion和环境透明保护保留。`FinalPixelAbi`/`NativePublicationAbi`为位定义owner。
+2. **时间分层**：完整Godot两尺度/CDF输出χ后按扩展论文允许的二进制radical-inverse重排固定16相位，`fract(χ+j/16)`；alpha0精确拒绝、alpha1精确接受。`Fsr3UpscalerRuntime.preparedFrameIndex`来自每View成功commit时钟，abort不推进。`ViewGeometryFrame`的coverage phase/enabled沿现有raster uniform的两个reserved u32进入主visibility；不改材质revision，不发新submit。没有时域或关闭jitter时使用稳定basic采样。点Query和VSM保持静态对象域profile。
+3. **FAST数据直接复用**：使用EA固定revision官方`noise.zip`中的32张`real_uniform_binomial3x3_exp0101_separate05_N.png`，128²、uniform scalar、EMA alpha=.1/beta=.1、separate空间权重.5。离线解码灰度红通道并按数字帧序拼接R8，不重采样、不自行再生成；原archive、各PNG和最终binary均认证，BSD notice随资产分发。`FoliageNoise`仅在真实hashed FAST consumer准备时按能力创建一次512KiB 2D array，失败重试无随机fallback，GraphicsContext拥有销毁/device epoch重建。采样采用无过滤textureLoad，以`(byte+.5)/256`解码量化bin中心；实例/cluster/primitive导出的稳定phase/像素偏移去相关同树重叠层。此偏移是Local适配，会损伤同一屏幕采样图的理想空间频谱；不声称任意资产都优于稳定hash。basic hash仍保留给无temporal主视图和其他consumer，FAST不再经过两尺度混合/CDF。
+4. **本地植被cluster覆盖历史**：选用**明确的Local foliage-only profile，非完整TSR移植**。参考Epic关于coverage history/拒绝放宽的行为，保留完整本地闭包：9邻域hashed覆盖/最近叶片深度 → 像素coverage及cluster coverage的EMA（当前权重1/8）→ 3sigma局部统计与深度2%/曝光校正亮度重置 → motion/材质hard-invalid/前景透明receiver/T&C保护 → 深度门控3×3扩散 → 既有FSR history rectification消费者。历史rgba16f为`[pixelCoverage,clusterCoverage,nearestLeafMeters,meanLuma]`；按前后jitter栅格与unjittered motion重投影，resize/cut/abort/retire遵守原FSR事务。confidence取像素/cluster `4p(1-p)`最大值，超过2内部像素/帧运动逐渐退到零；前景完全覆盖也由receiver拒绝，不只看C(1-C)。实际FSR的disocclusion/reactivity/shading-change继续限制放宽；没有取消donor反遮挡或全局扩大clamp。没有实现TSR通用对比线/毛发/stochastic OR/完整透明调度，不能称完整TSR。普通未出现hashed材质的视图不分配coverage history或运行两个pass，使用无额外binding/sample的原FSR Accumulate specialization。
+
+最终成本模型：覆盖历史双缓冲`16P` B（896×560为8,028,160 B=7.65625MiB），两张R8 transient为`2P`逻辑B，另有受限FrameGraph纹理池与候选/退休峰值；两个8×8 compute dispatch，无原子、barrier、单独生产submit或readback。coverage pass一般像素读一次mask/receiver/depth/T&C、9次mask及只在命中叶片时读depth，候选cluster再读9次luma、motion及一个双线性history；diffusion对有效cluster读最多9个state/confidence，其它位置早退分支仍写完整输出域；最终只对需裁剪的output样本读一个relaxation。ideal无hashed consumer零新增附件/pass；expected稀疏树冠cluster有工作而其余像素执行有限分类；worst满屏植被有完整邻域访存，不能以小树收益预测森林成本。FAST额外512KiB CPU已认证字节缓存及512KiB GPU纹理；默认stratified不加载该GPU资源。RCAS=.2保持。
+
+实际来源映射和采用范围见[账本追加](../porting/renderer.md#foliage-temporal-noise-adoption-20261111)。本轮不进入impostor/voxel、normal-map抗闪烁或风/蒙皮新模块，不声明任意距离无噪声或完整AAA资格。

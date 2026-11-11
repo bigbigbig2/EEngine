@@ -371,6 +371,7 @@ function fixture() {
   const registry = new AppearanceProgramRegistry(device);
   const samplers = new Map();
   const graphics = {
+    foliage: { sampling: "stratified", historyProtection: true },
     diagnosticExperiment: { nativeCostSlice: "G" },
     texture_residency: { onPublicationChanged: new Signal() },
     device,
@@ -761,6 +762,8 @@ test("hashed coverage parameters publish atomically across abort/retry and retai
   upload.onFinished.send1(upload);
   const active = scene.active;
   assert.equal(active.publication.rasterClasses[1].hashed, true);
+  assert.equal(active.values[0][active.bindings[0].program.constants.length + 1] & 4, 4,
+    "Surface receives hashed coverage classification through ordinary numeric publication");
   const original = new Float32Array(active.publication.rasterConstants.bytes);
   assert.deepEqual([...original.slice(-5)], [Math.fround(0.3), 1, 2, 3, 0.25]);
   material.alpha_hash_scale = 0.5;

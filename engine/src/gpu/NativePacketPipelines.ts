@@ -32,6 +32,9 @@ export async function prepareNativePacketPipelines(
   publication: GpuNativeMaterialPublication
 ): Promise<void> {
   const jobs: Promise<unknown>[] = [];
+  if (graphics.foliage.sampling === "fast" && publication.rasterClasses.some((route) => route.hashed)) {
+    await graphics.foliageNoise.prepare();
+  }
   for (const route of publication.rasterClasses) {
     const shader = nativePacketVisibilityShader(
       route.program,
@@ -39,7 +42,8 @@ export async function prepareNativePacketPipelines(
       4,
       !graphics.device.features.has("primitive-index" as GPUFeatureName),
       undefined,
-      route.hashed
+      route.hashed,
+      graphics.foliage.sampling
     );
     for (const cull of ["back", "none"] as const) {
       jobs.push(graphics.render_pipelines.prepare(nativePacketPipelineDescriptor(shader, cull)));

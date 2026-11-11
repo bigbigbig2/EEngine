@@ -1,0 +1,143 @@
+{
+  "repository": "https://github.com/electronicarts/fastnoise",
+  "revision": "2cf53e4bb510d07511fe63a312556d2a2e108c70",
+  "license": "BSD-3-Clause",
+  "sourceArchiveSha256": "35fe2ce496a837186931acc5afedcdf53ef22d1aaf6d01ad1dcd416c5ff68cea",
+  "width": 128,
+  "height": 128,
+  "frames": 32,
+  "format": "r8unorm",
+  "filter": "real uniform binomial3x3 exponential alpha=0.1 beta=0.1 separate spatialWeight=0.5",
+  "conversion": "PNG scalar red channel, numeric frame order; no resampling, histogram transformation or regeneration",
+  "sha256": "f0625b9d869ac09e6f916ba54a56dfb94b0f717960251f55b62a994064f0f245",
+  "sources": [
+    {
+      "path": "noise/real/temporal/exp/real_uniform_binomial3x3_exp0101_separate05_0.png",
+      "sha256": "7861a46d4210c765df6ae38c8a624a4e4d12d5f725f3fcd97c365165dedfe683"
+    },
+    {
+      "path": "noise/real/temporal/exp/real_uniform_binomial3x3_exp0101_separate05_1.png",
+      "sha256": "8f1c8bc88aab8fd6ec929ecc3271a517c1d74c33d4af7c303462b50965fc3261"
+    },
+    {
+      "path": "noise/real/temporal/exp/real_uniform_binomial3x3_exp0101_separate05_2.png",
+      "sha256": "3d96011cfe97429b865ac461843d8a62484c592fab9a7a2fd8871ac116601026"
+    },
+    {
+      "path": "noise/real/temporal/exp/real_uniform_binomial3x3_exp0101_separate05_3.png",
+      "sha256": "2a9b4ddc91bf422d217b579513f8066bc93ecc16932eeb830befaf476991c425"
+    },
+    {
+      "path": "noise/real/temporal/exp/real_uniform_binomial3x3_exp0101_separate05_4.png",
+      "sha256": "9dc8e80f148caf523e92081ad87c0d147c40a7e070837ae32379d3a0ef5a633c"
+    },
+    {
+      "path": "noise/real/temporal/exp/real_uniform_binomial3x3_exp0101_separate05_5.png",
+      "sha256": "9b9e059c807e75ee135cd716275f3b66655a4265d243cc8d45ecfb2b680f0b58"
+    },
+    {
+      "path": "noise/real/temporal/exp/real_uniform_binomial3x3_exp0101_separate05_6.png",
+      "sha256": "70a1895659054a4477a6a2a7b2bd7b38b6a7a11e56c7800c251aa108d7ac9fc1"
+    },
+    {
+      "path": "noise/real/temporal/exp/real_uniform_binomial3x3_exp0101_separate05_7.png",
+      "sha256": "8d02e520525cb45cfa5e5fc5b8d97579079193c8ac49f21e24c6568c35a7ce27"
+    },
+    {
+      "path": "noise/real/temporal/exp/real_uniform_binomial3x3_exp0101_separate05_8.png",
+      "sha256": "8e040b64e18b2ad399786f5dc0889e0c553811cc3db7da5fa8160507fe7da1b4"
+    },
+    {
+      "path": "noise/real/temporal/exp/real_uniform_binomial3x3_exp0101_separate05_9.png",
+      "sha256": "24bbe163bf5f902d19fed5d36599f1c95f6f14ede5eafa23b40315c80b669d2c"
+    },
+    {
+      "path": "noise/real/temporal/exp/real_uniform_binomial3x3_exp0101_separate05_10.png",
+      "sha256": "df4d62d17dde12617a58231dc72771fc5fa400524f042cefae9734730a3ff17b"
+    },
+    {
+      "path": "noise/real/temporal/exp/real_uniform_binomial3x3_exp0101_separate05_11.png",
+      "sha256": "19556b8de222d8586a6cda4fbaeea70971bd5a689f9374aa0dea2c46ba7faa6f"
+    },
+    {
+      "path": "noise/real/temporal/exp/real_uniform_binomial3x3_exp0101_separate05_12.png",
+      "sha256": "0b3f4f88f2fced57fc7e3f7b71a21c34b292209b4568581de3572999674c32d8"
+    },
+    {
+      "path": "noise/real/temporal/exp/real_uniform_binomial3x3_exp0101_separate05_13.png",
+      "sha256": "49bde08470f203e203dbb49353f7fbb34536cd36cdee132f41f200dcf18fa2fb"
+    },
+    {
+      "path": "noise/real/temporal/exp/real_uniform_binomial3x3_exp0101_separate05_14.png",
+      "sha256": "d0761ac799b3f78e054038fdc31646d8adbfe6970e88baa72d21b4c523addea2"
+    },
+    {
+      "path": "noise/real/temporal/exp/real_uniform_binomial3x3_exp0101_separate05_15.png",
+      "sha256": "31cd56cb43f4744c397a072c907adc3f2e3fd2f149d32046d55c9315921793f1"
+    },
+    {
+      "path": "noise/real/temporal/exp/real_uniform_binomial3x3_exp0101_separate05_16.png",
+      "sha256": "29b5d2d25abf0de0c0212ebe9f1269a5d217d02fc35a7056a9e1da94fb111f09"
+    },
+    {
+      "path": "noise/real/temporal/exp/real_uniform_binomial3x3_exp0101_separate05_17.png",
+      "sha256": "50a851bb1576a1cef98af0113e10cc8304868e7228ec00743f45a3237d6ac865"
+    },
+    {
+      "path": "noise/real/temporal/exp/real_uniform_binomial3x3_exp0101_separate05_18.png",
+      "sha256": "e55b214e29fe01e32138960a5e0401c93a0ce2253eaba2393f386eccaa1c37cb"
+    },
+    {
+      "path": "noise/real/temporal/exp/real_uniform_binomial3x3_exp0101_separate05_19.png",
+      "sha256": "ae7207549e9509cd508a513a8ff9367c344301ba882753debd0f4fefe19b03ed"
+    },
+    {
+      "path": "noise/real/temporal/exp/real_uniform_binomial3x3_exp0101_separate05_20.png",
+      "sha256": "2bea5088d94129aed9418bdb009215e6af12619c91437149837fe63c516da9ce"
+    },
+    {
+      "path": "noise/real/temporal/exp/real_uniform_binomial3x3_exp0101_separate05_21.png",
+      "sha256": "7f5c7cab4f7900ac275491e23b7fd80a4932c873a649b1d6451731bb61b82281"
+    },
+    {
+      "path": "noise/real/temporal/exp/real_uniform_binomial3x3_exp0101_separate05_22.png",
+      "sha256": "52e7bf1280a7293a5384a123bfe8fd33f6d7dfb5145839373314ecdb08b9015b"
+    },
+    {
+      "path": "noise/real/temporal/exp/real_uniform_binomial3x3_exp0101_separate05_23.png",
+      "sha256": "491d3a95b9a7e9dfcfaff1178a0db0aad78fc9a809a4641b8502c1ff89c06826"
+    },
+    {
+      "path": "noise/real/temporal/exp/real_uniform_binomial3x3_exp0101_separate05_24.png",
+      "sha256": "8a9302a86a7e9ed8cc0a1f7284b29a53904140d9eab99dc1a5b78c0c81784433"
+    },
+    {
+      "path": "noise/real/temporal/exp/real_uniform_binomial3x3_exp0101_separate05_25.png",
+      "sha256": "69d2ab6cc065d5fa11c4dd9e49b438464224565d637f2ceb4ad513ce5dee9a46"
+    },
+    {
+      "path": "noise/real/temporal/exp/real_uniform_binomial3x3_exp0101_separate05_26.png",
+      "sha256": "e862febdc336b2996f54a56ed27548dd97b36e6d7754b1742df81a498932ace3"
+    },
+    {
+      "path": "noise/real/temporal/exp/real_uniform_binomial3x3_exp0101_separate05_27.png",
+      "sha256": "a0e32ad07d2cb770812467eb8ae7031ae62fbdc6a6dced725c819477913cb914"
+    },
+    {
+      "path": "noise/real/temporal/exp/real_uniform_binomial3x3_exp0101_separate05_28.png",
+      "sha256": "10526630abc76c372488c2ac4d71ea41fe526ad4a5e1c52d59a61da2cfd434cf"
+    },
+    {
+      "path": "noise/real/temporal/exp/real_uniform_binomial3x3_exp0101_separate05_29.png",
+      "sha256": "810ebf86487d1f0d8e781024343b3728759cc26db369e28c8295ffb1ff8bfc6d"
+    },
+    {
+      "path": "noise/real/temporal/exp/real_uniform_binomial3x3_exp0101_separate05_30.png",
+      "sha256": "a116b3ffe0b6ed6a83d9530a783f801d26d0e7780e0edfbcfde37fada025e6f8"
+    },
+    {
+      "path": "noise/real/temporal/exp/real_uniform_binomial3x3_exp0101_separate05_31.png",
+      "sha256": "eec3107f51f7507a8f9a0b6b872b437771f5f3e2c555a60eded98e2f5560025a"
+    }
+  ]
+}

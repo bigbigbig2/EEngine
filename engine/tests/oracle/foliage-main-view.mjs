@@ -110,9 +110,34 @@ export async function replayMainView(capture, mode = "hash") {
               `$1 + ${factor} * $2`);
           }
           const marker = "  if alpha < threshold { discard; }";
-          if (!code.includes(marker)) throw new Error("Hash discard marker not found");
+          const newStart = code.indexOf("let hash_dx = dpdx(fragment.object_position);");
+          const returnAt = code.indexOf("  return view_geometry_key_encode(", newStart);
+          const newEnd = code.lastIndexOf("  let primitive =", returnAt);
+          const newProfile = newStart >= 0;
+          if (!newProfile && !code.includes(marker)) throw new Error("Hash discard marker not found");
+          const fast = code.includes("fn foliage_fast_threshold(");
+          let threshold = `let threshold = native_coverage_hash_threshold(entry.constant_base, fragment.object_position,
+    dpdx(fragment.object_position), dpdy(fragment.object_position), fragment.hash_seed);`;
+          if (newProfile) {
+            threshold = `var threshold = native_coverage_hash_threshold(entry.constant_base, fragment.object_position,
+    dpdx(fragment.object_position), dpdy(fragment.object_position), fragment.hash_seed);`;
+            if (fast) {
+              const primitive = code.includes("@builtin(primitive_index) primitive_index")
+                ? "packet[view.payload.y + packet_control[16u + route.y * 12u + 3u] + primitive_index]"
+                : "fragment.primitive";
+              threshold += `
+  if view.payload.w != 0u {
+    threshold = foliage_fast_threshold(vec2u(fragment.position.xy), fragment.hash_seed,
+      fragment.identity.y, ${primitive}, view.payload.z);
+  }`;
+            } else if (code.includes("threshold = alpha_hash_temporal_threshold(threshold, view.payload.z)")) {
+              threshold += `
+  if view.payload.w != 0u { threshold = alpha_hash_temporal_threshold(threshold, view.payload.z); }`;
+            }
+          }
           const test = mode === "solid" ? "false" : mode === "threshold" ? "alpha < 0.5" : "alpha < threshold";
-          code = code.replace(marker, `
+          const diagnostic = `
+  ${newProfile ? threshold : ""}
   let footprint = max(length(dpdx(fragment.uv0) * 8192.0), length(dpdy(fragment.uv0) * 8192.0));
   let diagnostic_lod = clamp(log2(max(footprint, 1.0)), 0.0, 13.0);
   let alpha_bin = u32(clamp(alpha, 0.0, 1.0) * 255.0);
@@ -123,16 +148,25 @@ export async function replayMainView(capture, mode = "hash") {
   atomicAdd(&foliage_histogram[768u + u32(diagnostic_lod * 16.0)], 1u);
   if ${test} { discard; }
   atomicAdd(&foliage_histogram[1u], 1u);
-  atomicAdd(&foliage_histogram[1024u + alpha_bin], 1u);`);
+  atomicAdd(&foliage_histogram[1024u + alpha_bin], 1u);`;
+          if (newProfile) {
+            if (newEnd <= newStart) throw new Error("Coverage decision scope marker not found");
+            code = code.slice(0, newStart) + diagnostic + "\n" + code.slice(newEnd);
+          } else {
+            code = code.replace(marker, diagnostic);
+          }
           code = code.replace(/return view_geometry_key_encode\([^;]+;/,
             "return vec2u(pack2x16unorm(vec2f(alpha, threshold)), 0x80000000u | u32(diagnostic_lod * 65536.0));");
-          code += "\n@group(1) @binding(0) var<storage, read_write> foliage_histogram: array<atomic<u32>>;\n";
+          code += "\n@group(1) @binding(1) var<storage, read_write> foliage_histogram: array<atomic<u32>>;\n";
           const layouts = source.layout.bindGroupLayouts.map(layout =>
             renderer.graphics.render_pipelines.layouts.obtainBindGroupLayout(layout));
-          layouts[1] = device.createBindGroupLayout({ entries: [{ binding: 0, visibility: 2,
-            buffer: { type: "storage" } }] });
+          layouts[1] = device.createBindGroupLayout({ entries: [
+            ...(fast ? [{ binding: 0, visibility: 2, texture: { sampleType: "float", viewDimension: "2d-array" } }] : []),
+            { binding: 1, visibility: 2, buffer: { type: "storage" } }] });
           native.layout = device.createPipelineLayout({ bindGroupLayouts: layouts });
-          group = device.createBindGroup({ layout: layouts[1], entries: [{ binding: 0, resource: { buffer: histogram } }] });
+          group = device.createBindGroup({ layout: layouts[1], entries: [
+            ...(fast ? [{ binding: 0, resource: renderer.graphics.foliageNoise.view }] : []),
+            { binding: 1, resource: { buffer: histogram } }] });
         } else {
           code = code.replace(/return view_geometry_key_encode\([^;]+;/,
             "return vec2u(0xffffffffu);");

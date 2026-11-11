@@ -67,6 +67,8 @@ const environment = {
 };
 let renderScale = 0.7;
 const query = new URLSearchParams(location.search);
+const foliageSampling = (query.get("foliageSampling") ?? "stratified") as "stable" | "stratified" | "fast";
+const foliageHistory = query.get("foliageHistory") !== "off";
 const autoExposure = query.get("exposure") === "auto";
 const fixedExposure = Number(query.get("fixedExposure") ?? 3.2);
 const DEFAULT_CAMERA_POSITION = Object.freeze({ x: 7, y: 4.5, z: 8 });
@@ -291,6 +293,16 @@ function frame(time: number): void {
 }
 
 function wireControls(): void {
+  ui.set("foliage-sampling", foliageSampling);
+  ui.set("foliage-history", foliageHistory);
+  for (const id of ["foliage-sampling", "foliage-history"]) {
+    ui.onChange(id, () => {
+      const next = new URL(location.href);
+      next.searchParams.set("foliageSampling", ui.value("foliage-sampling"));
+      next.searchParams.set("foliageHistory", ui.flag("foliage-history") ? "on" : "off");
+      location.assign(next.href);
+    });
+  }
   ui.onChange("ground-grid-spacing", () => {
     groundGridSpacingMeters = Number(ui.value("ground-grid-spacing")) as GroundGridSpacingMeters;
     skyScene?.setGroundGridSpacing(groundGridSpacingMeters);
@@ -497,6 +509,10 @@ async function start(): Promise<void> {
       enabled: false
     },
     renderScale,
+    foliage: {
+      sampling: foliageSampling,
+      historyProtection: foliageHistory
+    },
     requiredLimits: { maxStorageBuffersPerShaderStage: 16 }
   });
   renderer.packed_visibility_hzb_enabled = geometry.hzb;
