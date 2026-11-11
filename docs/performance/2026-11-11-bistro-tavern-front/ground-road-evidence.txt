@@ -1,0 +1,50 @@
+{
+  "x": 9,
+  "z": 17,
+  "hits": [
+    {
+      "name": "Bistro_Research_Exterior_Paris_Street_6225",
+      "y": 0.32038411750819795
+    }
+  ]
+}
+{
+  "x": 7.514437294583585,
+  "z": 16.405774917833433,
+  "hits": [
+    {
+      "name": "Bistro_Research_Exterior_Paris_Street_6225",
+      "y": 0.3265675535167004
+    }
+  ]
+}
+{
+  "x": 6.02887458916717,
+  "z": 15.811549835666868,
+  "hits": [
+    {
+      "name": "Bistro_Research_Exterior_Paris_Street_6225",
+      "y": 0.3268444303640028
+    }
+  ]
+}
+{
+  "x": 4.543311883750756,
+  "z": 15.217324753500304,
+  "hits": [
+    {
+      "name": "Bistro_Research_Exterior_Paris_Street_6225",
+      "y": 0.32882692601479147
+    }
+  ]
+}
+{
+  "x": 3.0577491783343413,
+  "z": 14.623099671333737,
+  "hits": [
+    {
+      "name": "Bistro_Research_Exterior_Paris_Street_6225",
+      "y": 0.3294667574065416
+    }
+  ]
+}

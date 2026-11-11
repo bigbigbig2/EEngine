@@ -1,0 +1,59 @@
+{
+  "status": "source-derived; replay of current pure capability/settings functions using captured actual device limits, not a new GPU measurement",
+  "vsm": {
+    "profile": "vsm-directional-high",
+    "reason": "device limits satisfy directional high profile",
+    "clipLevels": 10,
+    "virtualPagesPerAxis": 64,
+    "virtualEntryCount": 41120,
+    "pageSize": 64,
+    "border": 4,
+    "atlasDimension": 4096,
+    "atlasPagesPerAxis": 56,
+    "residentSlots": 3136,
+    "demandCapacity": 3296,
+    "pageTableBytes": 1973760,
+    "metaTableBytes": 100352,
+    "demandBytes": 52752,
+    "requestedPagesBytes": 5140,
+    "receiverPriorityBytes": 164480,
+    "demandScanBytes": 75648,
+    "demandWordsBytes": 5320,
+    "slotCandidatesBytes": 25104,
+    "coarseReservedSlots": 90,
+    "allocationBytes": 100368,
+    "limits": {
+      "maxTextureDimension2D": 8192,
+      "maxStorageBufferBindingSize": 2147483644,
+      "maxBufferSize": 2147483648,
+      "maxUniformBufferBindingSize": 65536,
+      "maxStorageBuffersPerShaderStage": 16,
+      "maxComputeWorkgroupsPerDimension": 65535,
+      "maxComputeWorkgroupSizeX": 256,
+      "maxComputeInvocationsPerWorkgroup": 256,
+      "maxComputeWorkgroupStorageSize": 16384
+    }
+  },
+  "vsmRasterPageCapacity": 1287,
+  "vt": {
+    "settings": {
+      "colorBytes": 134217728,
+      "linearBytes": 100663296,
+      "scalarBytes": 33554432,
+      "metadataBytes": 33554432,
+      "uploadBytes": 4194304,
+      "copies": 128
+    },
+    "atlasSize": 2304,
+    "tileSize": 144,
+    "tilesPerAxis": 16,
+    "pageCapacity": 1048576,
+    "feedbackCapacity": 65536
+  },
+  "source": [
+    "engine/src/render/vsm/VsmCapabilities.ts:negotiateVsmCapabilities",
+    "engine/src/render/vsm/VsmAtlasRasterPass.ts:pageCapacity",
+    "engine/src/gpu/VirtualTextureAbi.ts:virtualTextureSettings",
+    "engine/src/render/pipeline/RendererCore.ts:Renderer initializes default VSM/VT resource settings; Bistro supplies no resource override"
+  ]
+}

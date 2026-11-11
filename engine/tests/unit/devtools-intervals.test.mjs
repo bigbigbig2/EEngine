@@ -62,3 +62,13 @@ test("Partial or aborted attempts cannot qualify as elapsed production frames", 
     }).complete, false);
   }
 });
+test("A reversed command interval cannot qualify even if its production list is empty", () => {
+  const result = gpuFrameIntervals(catalog, {
+    outcome: "submitted", finalization: "complete", incompleteReasons: [],
+    timings: [timing(227, 10, 0)],
+  });
+  assert.equal(result.invalidIntervals, 1);
+  assert.equal(result.commandMs, null);
+  assert.equal(result.unattributedMs, null);
+  assert.equal(result.complete, false);
+});

@@ -1,4 +1,5 @@
 import { WEATHER_METRICS, WEATHER_FIELDS, WEATHER_SAMPLE_OFFSET } from "./WeatherMetrics.js";
+import { SURFACE_AUDIT_METRICS } from "./SurfaceAuditMetrics.js";
 import { DevToolsRuntime } from "./DevToolsRuntime.js";
 import { RendererObservations, OBSERVATION_METRICS } from "./RendererObservations.js";
 import { WORK_FACTS } from "./WorkFacts.js";
@@ -476,6 +477,7 @@ export class RendererInstrumentation {
       ...OBSERVATION_METRICS,
       ...WORK_FACTS,
       ...WEATHER_METRICS,
+      ...SURFACE_AUDIT_METRICS,
     ];
     const catalog = new MetricCatalog(metrics, NATIVE_SCOPE_CATALOG);
     assertRendererMetricCatalogOrder(catalog);

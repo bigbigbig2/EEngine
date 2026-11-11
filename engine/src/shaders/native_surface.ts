@@ -739,7 +739,8 @@ ${material}
       "dot(corners.world_plane, vec4f(0.31, 0.37, 0.41, 0.43))",
       "dot(interpolation.weights, vec3f(0.47, 0.53, 0.59))"
     );
-    evaluation = `${rasterFlags}\n  var diagnostic_anchor = ${cornerTerms.join(" +\n    ")};\n`;
+    // The fused entry already declares raster_flags before evaluation.
+    evaluation = `${fusedSun ? "" : rasterFlags}\n  var diagnostic_anchor = ${cornerTerms.join(" +\n    ")};\n`;
     if (costSlice !== "A") {
       // B0 shares A's reconstruction anchor, but consumes only center inputs.
       // B additionally keeps finite one-pixel footprints and neighbour inputs live.

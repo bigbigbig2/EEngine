@@ -1,0 +1,224 @@
+{
+  "command": {
+    "points": [
+      [
+        0.9216,
+        7.485440000000008
+      ],
+      [
+        1.44,
+        8.516095999999994
+      ],
+      [
+        2.0736,
+        10.056704000000003
+      ]
+    ],
+    "msPerMegapixel": 2.2392912513842718,
+    "interceptMs": 5.375511813953495,
+    "r2": 0.99682951923956,
+    "warning": "Three ordered resolutions, one capture each; exploratory, correlated geometry/thermal/history work, not a causal bandwidth or ALU measurement"
+  },
+  "stages": {
+    "visibility": {
+      "points": [
+        [
+          0.9216,
+          0.9477120000000004
+        ],
+        [
+          1.44,
+          0.974848000000001
+        ],
+        [
+          2.0736,
+          1.0347520000000003
+        ]
+      ],
+      "msPerMegapixel": 0.07624953857511986,
+      "interceptMs": 0.87304334883721,
+      "r2": 0.9757515625185267,
+      "warning": "Three ordered resolutions, one capture each; exploratory, correlated geometry/thermal/history work, not a causal bandwidth or ALU measurement"
+    },
+    "hzb": {
+      "points": [
+        [
+          0.9216,
+          0.26111999999999996
+        ],
+        [
+          1.44,
+          0.3783679999999996
+        ],
+        [
+          2.0736,
+          0.35123199999999966
+        ]
+      ],
+      "msPerMegapixel": 0.07379844961240285,
+      "interceptMs": 0.2211363720930234,
+      "r2": 0.4812356279522876,
+      "warning": "Three ordered resolutions, one capture each; exploratory, correlated geometry/thermal/history work, not a causal bandwidth or ALU measurement"
+    },
+    "vsm": {
+      "points": [
+        [
+          0.9216,
+          2.0838400000000004
+        ],
+        [
+          1.44,
+          1.9850240000000003
+        ],
+        [
+          2.0736,
+          1.9921920000000015
+        ]
+      ],
+      "msPerMegapixel": -0.07623477297895799,
+      "interceptMs": 2.133057488372092,
+      "r2": 0.6372508843531854,
+      "warning": "Three ordered resolutions, one capture each; exploratory, correlated geometry/thermal/history work, not a causal bandwidth or ALU measurement"
+    },
+    "xe-gtao": {
+      "points": [
+        [
+          0.9216,
+          0.17407999999999996
+        ],
+        [
+          1.44,
+          0.2268159999999997
+        ],
+        [
+          2.0736,
+          0.3005440000000002
+        ]
+      ],
+      "msPerMegapixel": 0.11001845699520144,
+      "interceptMs": 0.0711620465116275,
+      "r2": 0.9985663462926883,
+      "warning": "Three ordered resolutions, one capture each; exploratory, correlated geometry/thermal/history work, not a causal bandwidth or ALU measurement"
+    },
+    "surface": {
+      "points": [
+        [
+          0.9216,
+          1.4254079999999973
+        ],
+        [
+          1.44,
+          1.5400960000000015
+        ],
+        [
+          2.0736,
+          1.7541120000000014
+        ]
+      ],
+      "msPerMegapixel": 0.28724990771502745,
+      "interceptMs": 1.1485350697674368,
+      "r2": 0.9868207382263163,
+      "warning": "Three ordered resolutions, one capture each; exploratory, correlated geometry/thermal/history work, not a causal bandwidth or ALU measurement"
+    },
+    "temporal-classification": {
+      "points": [
+        [
+          0.9216,
+          0.13158399999999965
+        ],
+        [
+          1.44,
+          0.19968000000000025
+        ],
+        [
+          2.0736,
+          0.2887679999999999
+        ]
+      ],
+      "msPerMegapixel": 0.13659653008490238,
+      "interceptMs": 0.004733023255813595,
+      "r2": 0.9996282449634769,
+      "warning": "Three ordered resolutions, one capture each; exploratory, correlated geometry/thermal/history work, not a causal bandwidth or ALU measurement"
+    },
+    "sssr": {
+      "points": [
+        [
+          0.9216,
+          0.7459840000000019
+        ],
+        [
+          1.44,
+          1.0224639999999985
+        ],
+        [
+          2.0736,
+          1.3885440000000007
+        ]
+      ],
+      "msPerMegapixel": 0.5585086747877438,
+      "interceptMs": 0.22663144186046658,
+      "r2": 0.9994864878704391,
+      "warning": "Three ordered resolutions, one capture each; exploratory, correlated geometry/thermal/history work, not a causal bandwidth or ALU measurement"
+    },
+    "environment-resolve": {
+      "points": [
+        [
+          0.9216,
+          0.08038399999999987
+        ],
+        [
+          1.44,
+          0.11724799999999969
+        ],
+        [
+          2.0736,
+          0.16588800000000012
+        ]
+      ],
+      "msPerMegapixel": 0.07431524547803642,
+      "interceptMs": 0.011305674418604195,
+      "r2": 0.9995301660466661,
+      "warning": "Three ordered resolutions, one capture each; exploratory, correlated geometry/thermal/history work, not a causal bandwidth or ALU measurement"
+    },
+    "fsr3": {
+      "points": [
+        [
+          0.9216,
+          0.795136
+        ],
+        [
+          1.44,
+          1.1796479999999998
+        ],
+        [
+          2.0736,
+          1.6665599999999987
+        ]
+      ],
+      "msPerMegapixel": 0.7568844592100397,
+      "interceptMs": 0.0948033488372102,
+      "r2": 0.9998986199390135,
+      "warning": "Three ordered resolutions, one capture each; exploratory, correlated geometry/thermal/history work, not a causal bandwidth or ALU measurement"
+    },
+    "present": {
+      "points": [
+        [
+          0.9216,
+          0.06553600000000002
+        ],
+        [
+          1.44,
+          0.07628799999999991
+        ],
+        [
+          2.0736,
+          0.10291199999999984
+        ]
+      ],
+      "msPerMegapixel": 0.032794389073458684,
+      "interceptMs": 0.03309544186046527,
+      "r2": 0.966968142538011,
+      "warning": "Three ordered resolutions, one capture each; exploratory, correlated geometry/thermal/history work, not a causal bandwidth or ALU measurement"
+    }
+  }
+}

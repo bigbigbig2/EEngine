@@ -85,6 +85,9 @@ export function gpuFrameIntervals(catalog: Pick<DevToolsRuntime["catalog"], "sco
     (t) =>
       t.status === "available" && t.rawStartNs !== null && t.rawEndNs !== null && t.clockDomain === domain,
   );
+  const invalidIntervals = available.filter(
+    (t) => BigInt(t.rawEndNs!) < BigInt(t.rawStartNs!),
+  ).length;
   const origin = command
     ? BigInt(command.rawStartNs!)
     : available.reduce<bigint | null>(
@@ -133,17 +136,19 @@ export function gpuFrameIntervals(catalog: Pick<DevToolsRuntime["catalog"], "sco
     missing === 0 &&
     !outside &&
     !mixedClocks &&
+    invalidIntervals === 0 &&
     frame.incompleteReasons.length === 0;
   return {
     intervals,
     clockDomain: domain ?? null,
-    commandMs: command ? span : null,
+    commandMs: command && BigInt(command.rawEndNs!) >= BigInt(command.rawStartNs!) ? span : null,
     observedSpanMs: span,
     productionUnionMs: covered,
-    unattributedMs: command && !outside && !mixedClocks ? Math.max(0, span! - covered) : null,
+    unattributedMs: command && !outside && !mixedClocks && invalidIntervals === 0 ? Math.max(0, span! - covered) : null,
     overlapMs: Math.max(0, sum - covered),
     missing,
     mixedClocks,
+    invalidIntervals,
     outside,
     complete,
   };

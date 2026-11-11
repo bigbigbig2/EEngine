@@ -1,0 +1,261 @@
+{
+  "totalFrames": 9024,
+  "sessions": [
+    {
+      "directory": ".local/validation/bistro-front-2026-11-11-r2",
+      "windows": 21,
+      "head": "552595008ff4a1b2bdd2a4b168d3d774e77610b7",
+      "engineSourceChanges": [],
+      "completeFrames": 960,
+      "frames": 960,
+      "missing": 0,
+      "invalid": 0,
+      "identityMissing": 0,
+      "auxiliaryDrops": 0,
+      "overlapMax": 0,
+      "censusMs": {
+        "n": 448,
+        "min": 2.359296,
+        "p50": 2.424832,
+        "max": 5.8982399999999995,
+        "mean": 2.5459565714285817
+      },
+      "qualityFailures": [],
+      "errors": [],
+      "sourceChanged": [],
+      "failure": null,
+      "textureOwnerZero": true,
+      "finalGeometryBytes": 0,
+      "finalResourceBytes": 0
+    },
+    {
+      "directory": ".local/validation/bistro-front-2026-11-11-r2-slice-G",
+      "windows": 6,
+      "head": "552595008ff4a1b2bdd2a4b168d3d774e77610b7",
+      "engineSourceChanges": [],
+      "completeFrames": 384,
+      "frames": 384,
+      "missing": 0,
+      "invalid": 0,
+      "identityMissing": 0,
+      "auxiliaryDrops": 0,
+      "overlapMax": 0,
+      "censusMs": {
+        "n": 0,
+        "min": null,
+        "p50": null,
+        "max": null,
+        "mean": null
+      },
+      "qualityFailures": [],
+      "errors": [],
+      "sourceChanged": [],
+      "failure": null,
+      "textureOwnerZero": true,
+      "finalGeometryBytes": 0,
+      "finalResourceBytes": 0
+    },
+    {
+      "directory": ".local/validation/bistro-front-2026-11-11-r2-slice-F",
+      "windows": 6,
+      "head": "552595008ff4a1b2bdd2a4b168d3d774e77610b7",
+      "engineSourceChanges": [],
+      "completeFrames": 384,
+      "frames": 384,
+      "missing": 0,
+      "invalid": 0,
+      "identityMissing": 0,
+      "auxiliaryDrops": 0,
+      "overlapMax": 0,
+      "censusMs": {
+        "n": 0,
+        "min": null,
+        "p50": null,
+        "max": null,
+        "mean": null
+      },
+      "qualityFailures": [],
+      "errors": [],
+      "sourceChanged": [],
+      "failure": null,
+      "textureOwnerZero": true,
+      "finalGeometryBytes": 0,
+      "finalResourceBytes": 0
+    },
+    {
+      "directory": ".local/validation/bistro-front-2026-11-11-r2-slice-E",
+      "windows": 6,
+      "head": "552595008ff4a1b2bdd2a4b168d3d774e77610b7",
+      "engineSourceChanges": [],
+      "completeFrames": 384,
+      "frames": 384,
+      "missing": 0,
+      "invalid": 0,
+      "identityMissing": 0,
+      "auxiliaryDrops": 0,
+      "overlapMax": 0,
+      "censusMs": {
+        "n": 0,
+        "min": null,
+        "p50": null,
+        "max": null,
+        "mean": null
+      },
+      "qualityFailures": [],
+      "errors": [],
+      "sourceChanged": [],
+      "failure": null,
+      "textureOwnerZero": true,
+      "finalGeometryBytes": 0,
+      "finalResourceBytes": 0
+    },
+    {
+      "directory": ".local/validation/bistro-front-2026-11-11-r2-slice-D",
+      "windows": 6,
+      "head": "552595008ff4a1b2bdd2a4b168d3d774e77610b7",
+      "engineSourceChanges": [],
+      "completeFrames": 384,
+      "frames": 384,
+      "missing": 0,
+      "invalid": 0,
+      "identityMissing": 0,
+      "auxiliaryDrops": 0,
+      "overlapMax": 0,
+      "censusMs": {
+        "n": 0,
+        "min": null,
+        "p50": null,
+        "max": null,
+        "mean": null
+      },
+      "qualityFailures": [],
+      "errors": [],
+      "sourceChanged": [],
+      "failure": null,
+      "textureOwnerZero": true,
+      "finalGeometryBytes": 0,
+      "finalResourceBytes": 0
+    },
+    {
+      "directory": ".local/validation/bistro-front-2026-11-11-r2-slice-A-fixed",
+      "windows": 6,
+      "head": "552595008ff4a1b2bdd2a4b168d3d774e77610b7",
+      "engineSourceChanges": [
+        "engine/src/shaders/native_surface.ts"
+      ],
+      "completeFrames": 384,
+      "frames": 384,
+      "missing": 0,
+      "invalid": 0,
+      "identityMissing": 0,
+      "auxiliaryDrops": 0,
+      "overlapMax": 0,
+      "censusMs": {
+        "n": 0,
+        "min": null,
+        "p50": null,
+        "max": null,
+        "mean": null
+      },
+      "qualityFailures": [],
+      "errors": [],
+      "sourceChanged": [],
+      "failure": null,
+      "textureOwnerZero": true,
+      "finalGeometryBytes": 0,
+      "finalResourceBytes": 0
+    },
+    {
+      "directory": ".local/validation/bistro-front-2026-11-11-r2-slice-B-fixed",
+      "windows": 6,
+      "head": "552595008ff4a1b2bdd2a4b168d3d774e77610b7",
+      "engineSourceChanges": [
+        "engine/src/shaders/native_surface.ts"
+      ],
+      "completeFrames": 384,
+      "frames": 384,
+      "missing": 0,
+      "invalid": 0,
+      "identityMissing": 0,
+      "auxiliaryDrops": 0,
+      "overlapMax": 0,
+      "censusMs": {
+        "n": 0,
+        "min": null,
+        "p50": null,
+        "max": null,
+        "mean": null
+      },
+      "qualityFailures": [],
+      "errors": [],
+      "sourceChanged": [],
+      "failure": null,
+      "textureOwnerZero": true,
+      "finalGeometryBytes": 0,
+      "finalResourceBytes": 0
+    },
+    {
+      "directory": ".local/validation/bistro-front-2026-11-11-r2-slice-C-fixed",
+      "windows": 6,
+      "head": "552595008ff4a1b2bdd2a4b168d3d774e77610b7",
+      "engineSourceChanges": [
+        "engine/src/shaders/native_surface.ts"
+      ],
+      "completeFrames": 384,
+      "frames": 384,
+      "missing": 0,
+      "invalid": 0,
+      "identityMissing": 0,
+      "auxiliaryDrops": 0,
+      "overlapMax": 0,
+      "censusMs": {
+        "n": 0,
+        "min": null,
+        "p50": null,
+        "max": null,
+        "mean": null
+      },
+      "qualityFailures": [],
+      "errors": [],
+      "sourceChanged": [],
+      "failure": null,
+      "textureOwnerZero": true,
+      "finalGeometryBytes": 0,
+      "finalResourceBytes": 0
+    },
+    {
+      "directory": ".local/validation/bistro-road-2026-11-11",
+      "windows": 75,
+      "head": "552595008ff4a1b2bdd2a4b168d3d774e77610b7",
+      "engineSourceChanges": [
+        "engine/src/shaders/native_surface.ts"
+      ],
+      "completeFrames": 5376,
+      "frames": 5376,
+      "missing": 0,
+      "invalid": 0,
+      "identityMissing": 0,
+      "auxiliaryDrops": 0,
+      "overlapMax": 0,
+      "censusMs": {
+        "n": 2688,
+        "min": 2.359296,
+        "p50": 2.424832,
+        "max": 5.767168,
+        "mean": 2.516016761904722
+      },
+      "qualityFailures": [],
+      "errors": [],
+      "sourceChanged": [],
+      "failure": null,
+      "textureOwnerZero": true,
+      "finalGeometryBytes": 0,
+      "finalResourceBytes": 0
+    }
+  ],
+  "notes": [
+    "Live retained tail excluded from complete capture counts",
+    "A/B/C diagnostic raster_flags repair changes engine source hash; 80 production/sun/IBL variants had identical generated shader text",
+    "Offline export repaired after GPU sampling; all runtime sourceChanged arrays empty"
+  ]
+}
