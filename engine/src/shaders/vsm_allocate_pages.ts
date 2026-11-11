@@ -105,6 +105,7 @@ fn touch(@builtin(global_invocation_id) id: vec3u,
       metas[slot].last_visited = constants.dimensions.w;
       atomicAdd(&telemetry[2], 1u);
     } else {
+      requests.records[id.x].slot = VSM_INVALID_SLOT;
       if (mapped && metas[slot].virtual_page == request.virtual_page) {
         metas[slot].flags = 0u;
         atomicStore(&content[1], 1u);

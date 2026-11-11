@@ -1,16 +1,24 @@
-/** VSM-owned immutable STBN bytes and a shared rotation table. No new binding,
- * pass, atomics or history. Disk4: 16 -> 4 depth loads + two coherent u32
- * rotation loads and one spatially coherent packed-noise load per receiver.
- * Worst case adds 3 * 1,050,624 bytes in fenced lighting allocations; stable
- * reuse uploads zero bytes. Point/gather demand allocates zero filter bytes.
- * Receiver-plane correction adds one normal transform/divide per valid
- * receiver and four small dot products; shares slot/receiver address setup.
- * Removing 12 depth instructions is not a claim about DRAM traffic or FPS. */
+/** VSM filter profiles, exact blocker pattern and temporal encoding.
+ * Legacy immutable STBN packing remains available to diagnostic consumers. */
 export const VSM_FILTER_MODES = { point: 0, "stable-pcf": 1, "soft-pcss": 2 } as const;
 export type VsmFilterMode = keyof typeof VSM_FILTER_MODES;
 export const VSM_FILTER_NOISE_WIDTH = 128;
 export const VSM_FILTER_NOISE_HEIGHT = 128;
 export const VSM_FILTER_NOISE_PHASES = 64;
+export const VSM_BLOCKER_OFFSETS_WGSL = /* wgsl */ `
+const D3D_SAMPLE_POINT_POSITIONS = array<vec2f, 8>(
+  vec2f( 0.125, -0.375), vec2f(-0.125, 0.375),
+  vec2f( 0.625, 0.125), vec2f(-0.375, -0.625),
+  vec2f(-0.625, 0.625), vec2f(-0.875, -0.125),
+  vec2f( 0.375, 0.875), vec2f( 0.875, -0.875),
+);
+`;
+export function packVsmTemporalControl(phase: number, temporal: boolean): number {
+  if (!Number.isSafeInteger(phase) || phase < 0) {
+    throw new RangeError("VSM filter phase must be a nonnegative safe integer");
+  }
+  return temporal ? 1 + phase % VSM_FILTER_NOISE_PHASES : 0;
+}
 export const VSM_FILTER_NOISE_BYTES =
   VSM_FILTER_NOISE_WIDTH * VSM_FILTER_NOISE_HEIGHT * VSM_FILTER_NOISE_PHASES;
 export const VSM_FILTER_ROTATIONS = 256;

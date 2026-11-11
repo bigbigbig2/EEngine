@@ -1,5 +1,6 @@
 import { VSM_MAX_CLIP_LEVELS } from "../gpu/GpuVsmProjectionAbi.js";
 import { VSM_SAMPLING_TYPES_WGSL } from "./vsm_sampling.js";
+import { VSM_SPATIAL_FLAGS_WGSL } from "./vsm_spatial_coverage.js";
 
 /** Initialize the complete domain once; atomic mutation words maintain the
  * persistent 16B descriptors after raster/content commit. Window rejection is
@@ -11,7 +12,10 @@ ${VSM_SAMPLING_TYPES_WGSL}
 @group(0) @binding(2) var<storage, read_write> descriptors: array<VsmSamplingDescriptor>;
 
 @group(0) @binding(3) var<storage, read_write> mutations: array<atomic<u32>>;
+@group(0) @binding(4) var<storage, read> spatial_coverage: array<u32>;
+${VSM_SPATIAL_FLAGS_WGSL}
 override initialize: bool = false;
+override refresh_spatial: bool = false;
 
 fn vsm_publish_descriptor(index: u32) {
   let pages = max(1u, constants.dimensions.x);
@@ -50,12 +54,13 @@ fn vsm_publish_descriptor(index: u32) {
       }
     }
   }
+  result.reserved = vsm_spatial_flags(index, count);
   descriptors[index] = result;
 }
 @compute @workgroup_size(64)
 fn main(@builtin(global_invocation_id) id: vec3u) {
-  if initialize {
-    if atomicLoad(&mutations[0]) == 0u { vsm_publish_descriptor(id.x); }
+  if initialize || refresh_spatial {
+    if refresh_spatial || atomicLoad(&mutations[0]) == 0u { vsm_publish_descriptor(id.x); }
   } else {
     let word = id.x + 4u;
     let words = (min(${VSM_MAX_CLIP_LEVELS}u, constants.control.x) *

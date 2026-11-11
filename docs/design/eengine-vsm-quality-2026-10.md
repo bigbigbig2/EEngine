@@ -22,12 +22,151 @@ verifies:
     - engine/src/shaders/native_visibility.ts
     - engine/src/shaders/vsm_geometry.ts
     - engine/src/shaders/vsm_sampling.ts
+    - engine/src/shaders/vsm_spatial_coverage.ts
+    - engine/src/shaders/vsm_filter_support.ts
     - engine/src/shaders/vsm_page_table.ts
     - engine/src/gpu/GpuNativeMaterialScene.ts
     - engine/src/render/passes/fsr3/Fsr3UpscalerRuntime.ts
 ---
 
 # Directional VSM：源算法对齐与硬件光栅重构
+
+## 2026-11-11：授权后的空间资格与半影域切换
+
+本节取代同日逐项修复中“全局caster union+最远clip余量”的采样提前退出，以及以缓存reverse-Z
+直接作PCSS分母的实现。用户明确授权按设计集中实施后测试，不继续局部patch→benchmark循环。
+
+### 半影域
+
+继续采用固定Bevy `fd98063564218bd210308675602a3e9643014c31` 的8个linear blocker、
+8个Jimenez spiral、min blur0.5与IGN相位；不改为角半径光源、不减少tap。
+Bevy `crates/bevy_light/src/cascade.rs::calculate_cascade` 把阴影相机原点移到cascade的max Z，
+该域与本地world-fixed light view/全caster缓存Z域不同，不能直接代入缓存深度分母。
+本地明确选择统一view shadow reference profile：`D=2*cameraFar`，
+`O=lightView(camera).z+D/2`，`epsilon=.001D`，frame内固定，与caster数量、clipExtentScale、
+缓存扩张及远处caster无关。对于unbiased-to-biased receiver Z保持原bias约定：
+`gapWorld=(storedDepth-referenceDepth)/inverseCacheRange`，
+`receiverZ=zMax-referenceDepth/inverseCacheRange`，
+`blur=max(gapWorld*lightSize/max(O-receiverZ,epsilon),.5)`。
+这与源公式在该显式正距离域中的代数变换等价；统一reference profile是Local integration，
+不声称与Bevy逐cascade near plane相同，也不把lightSize改名为物理太阳角直径。
+因此相对旧错误参数化半影会变，按此次设计授权修正，旧漏影图片不作为精确半影真值。
+
+### 保守空间产品
+
+VSM-owned `spatialCoverage`：header4words+两份complete virtual-entry bitset，分别表示
+“该页的深度支持可能非空”与“该页的搜索/最小filter支持可能有caster”。默认10clip为10296B。
+GPU读取全部active authored caster affine AABB，逐clip/mip0/5标记；过滤支持扩张涵盖
+完整world搜索半径、Castano核、Jimenez最小旋转圆盘、bilinear与coarse实际texel余量。
+无效AABB/slot将两份bitset全部置1，使资格保守失效，不吞错误、不声称空页。
+新增/移动/删除caster、sun/projection、window roll、lightSize改变触发重建；只改变geometry
+residency但authored bounds不变时不重建。构建和发布分dispatch，不依赖跨workgroup barrier。
+
+publication在已验证descriptor的reserved word发布VALID/EMPTY_DEPTH/EMPTY_FILTER；
+空资格可以覆盖未驻留页，属于真实scene空间证明，不是missing→空depth。
+有资格的receiver在lookup后直接lit；无资格/unknown仍完整8+8及既有missing/coarse链。
+receiver producer也读取同一产品，只对可能有影响的receiver发需求，support扩张只请求
+可能含depth的fine邻页。coarse完整保留，raw完整覆盖非空工作，容量准入不变。
+空间改变时刷新完整descriptor域，即使本帧无dirty depth也撤销旧empty资格；正常静态mutation发布保持。
+FrameGraph顺序：bounds/coverage→receiver/support→allocation/raster/commit→descriptor→lighting。
+abort不提交GPU写和CPU资格；重试重建，原owner资源退休/device loss销毁，无独立submit/readback。
+
+### 地址与成本
+
+沿用已验证的每endpoint地址context、单页gather快路和统一tap lookup；不加每tap缓存表，
+避免在尚未证明break-even时扩大private数组和寄存器压力。空域沿descriptor加载顺带获得，
+不新增Surface binding。receiver新增一个read-only storage binding，实际能力在既有profile内。
+空间构建64lane，最坏每caster×clip×两mip×两支持矩形；每行32bit OR，完整域上界明确。
+新增2dispatch只在真实空间变化时执行，最大额外descriptor刷新41120×16B/change；静态0dispatch。
+相比原432/448B常量新增至480B，depthRange32→48B存真实caster Z，不改变atlas64MiB。
+新增工作是保守几何资格ADD：0/50/100%空域时不省/省半数/省全部该域完整8+8，
+最坏密集场景增建设成本，不能由Lab结果宣称Bistro净提速。预算模型沿此前讨论，不预保证毫秒。
+不引入独立shadow resolve、screen history、降采样或新兼容owner。
+
+## 2026-11-11：审计后逐项修复边界
+
+后续闭包实施 Cost Card：PCSS receiver先记录中心/过渡endpoint与每页最坏penumbra比例，
+再用独立seed bitset页级扩张，不能在每个receiver循环上百邻页。最坏blur按存储depth≤1、
+`max(reference,0.001)`与正bias上界求得；支持域是8个固定blocker偏移的完整bilinear矩形与
+Jimenez全相位旋转圆盘的并集，另加一个world texel覆盖bilinear支撑。
+8 blocker offsets由共享GPU ABI生成到producer/consumer，不再把8稀疏点之间的整块方形都请求。
+seed页整页扩张为保守上界，不裁tap。
+新增每virtual entry 4B比例原子与每页1bit seed，10clip约166KiB；一份seed copy、一个64lane
+dispatch、每有效receiver最多2次atomicMax；扩张沿32bit行掩码发布，最多覆盖每clip完整64²页。
+静态无需重做时复用已提交完整需求，动态最坏仍可能全域需求，allocator保完整raw并按既有容量准入。
+缺fine邻页按同一world位置读ready coarse链；仍无ready内容标记unqualified，禁止把缺页等同有效空depth。
+移除最终核越界时改Castano的质量降级，8+8核与最小blur保留；lightSize沿现有world搜索语义，未重定义为texel。
+
+深度滞后为Local encoding policy：padding后span向上取2幂quantum，首次两侧各保留一个quantum；
+仅越界侧重新量化并留一个quantum，不收缩另一侧。没有限速/延期发布：真实越界立即全域失效，
+域内仍逐caster旧/新包围盒局部失效。跨度最多约4倍当前pow2quantum，通常2–4个quantum，
+depth32float精度变化须以现有bias/低太阳/局部GPU输入验证，不宣称来源算法移植或零质量代价。
+新增bytes/dispatch/atomics为0，range publication增加log2/ceil/exp2及两端floor/ceil，非每pixel工作。
+
+固定税候选：仅单View、无fog/transparent、无temporal jitter且完整camera/projection、scene/instance、
+material/streaming publication、SSE、VSM projection/settings/domain均未变时复用上一提交需求。
+onFinished发布资格，abort不前进；多View与fog走完整路径，不缓存阴影结果、不CPU读回可见性。
+0/50/100%可复用帧分别省0/半数/全部receiver+reset/compact/merge GPU工作；新增逐帧小CPU状态比较，
+最坏动态无GPU节省。几何streaming/refinement变化须撤销资格，不能仅看相机静止。
+
+Surface采样Cost Card：一个private invocation context保存receiver.xy/atlas base.xy/world texel，
+每endpoint构建一次，替代各8/9tap重复fract/div/slot arithmetic；最多5个scalar存活，需实际GPU验收。
+页内保持gather；完整2×2落在同一ready邻页内时一次query+gather代替4×query/load，
+跨边界保原四角路径，coarse重建按实际texel比例调整plane gradient。
+缺fine时查同级起的coarse链，不采dirty/stale；真正缺全部覆盖时signal不qualified。
+blocker改为上游linear depth语义（一次gather或四角load插值），非比较后的PCF插值。
+0/50/100%单页可合并跨页tap分别节省0/半数/全部该tap的3次query与3次texture指令；
+最坏跨边角增加一次尝试查询，故不由指令数宣称净提速。没有新buffer/history/dispatch。
+
+后续空域资格：复用caster bounds reduction增加light-space XY union，depthRange owner 16→32B，
+scratch每64实例16→32B，projection uniform末尾增加16B，CPU/WGSL共享offset。
+归约保64lane及原6层barrier，只增加min/max；不新增dispatch/submit或per-instance pass。
+采样仅在完整blocker/min-filter支撑域离开XY union，另保最大clip coarse双texel边界余量时返回lit，
+保证它不是“没搜到blocker直接lit”的旧错误。empty/invalid union禁用该资格；caster变更时同一GPU
+publication更新。0/50/100%空域可省0/半数/全部8+8卷积工作，域内增加少量uniform比较与ALU，
+最坏全大场景不保证获益。物理shader sample/tap质量与coarse缺页语义不裁减。
+
+空chunk按现有完整geometry traversal plan的`min(capacity.refs, clusterBound)`容量证明规划，
+不读取实际GPU visible count，不遗漏source，仍有shader source_count上界失败检查；
+geometry publication/capacity变化沿原owner重建与GPU fence退休，不创建第二调度体系。
+新增GPU bytes/dispatch=0，source/chunk settings按有效证明上界减少，动态证明变化可能重建owner。
+不能用本次tiny Lab证明Bistro所有容量chunk已消除。
+
+目录copy本轮否决直接改为compute全域compare/copy：现约0.627MiB/frame顺序copy，
+增加每entry版本判断、旧目标版本storage、binding及dispatch在100%变更时只增税，
+旧fenced directory复用也需与VSM实际content版本对齐，不能只看CPU scene静止。
+目前留原copy，优先处理数十ms采样；后续若证实copy显著，再原子切换独立descriptor绑定/目录ABI，
+不为消除一个copy现在混接两套生产owner或降低身份检查。
+
+[VSM Lab 审计](../performance/vsm-lab-audit-2026-11-11.md)推翻此前“完整 PCSS”的实现完成表述：
+blocker 搜索、最终过滤与 receiver demand 的支持域没有闭合，不能由已有 GPU 检查通过推定完整。
+保留原失败和既有测量，依次处理采样错误、完整支持域、运动深度编码、receiver/residency 固定成本。
+禁止以减 lightSize、裁 blocker 半径、减 taps 或换成 Point 来通过原失败场景。
+
+第一可独立关闭子单元仅修复三个确定的采样错误，不改变 lightSize/profile：
+
+- 无 blocker 时按固定 Bevy 源返回 blocker depth=0，继续原 `min blur=0.5` 与现有 bounded-filter 分支，
+  不直接返回全亮。保留完整 8 blocker / 8 spiral、Castano9、plane correction 和 reverse-Z。
+- sampling `control.w` 改为 `0=static / phase+1=temporal`，携带完整 0..63 相位；
+  `control.y` 仍是 generation，identity、投影、目录和 buffer 大小不变。FrameProgram 显式传 temporal，
+  phase=0 不再每64帧关掉 temporal。静态 IGN 仍固定 donor phase=1。
+- 跨页世界坐标按 `extent / (max(1, pages >> mip) * pageSize)` 换算，
+  coarse mip5 不再错用 fine texel；本页 gutter 与跨页地址使用同一 mip 页尺度。
+
+Cost Card：不新增 GPU bytes、工作集、binding、pipeline、dispatch、原子、barrier 或生产 submit/readback。
+时域仅增加 phase 解码的整数运算；coarse 地址换算增加移位/max，texture instructions 数不变。
+无 blocker 分支恢复原来被漏掉的必要过滤工作：每 endpoint 原0次过滤，现 Castano9 bilinear taps
+或 Jimenez8 bilinear taps，常规 gutter 内各一次 gather，跨页每tap最多4次load及lookup；
+有 blocker 路径保原采样数。因此无 blocker 占比0/50/100%时额外过滤调用为0/0.5/1次每endpoint，
+clip transition 最多两个 endpoint。它是 correctness ADD，不是净提速优化，没有收益 break-even 声明。
+剩余 PCSS 支持域问题不在本子单元伪称完成；最终过滤超过当前 footprint 时仍走旧 Castano 分支，
+后续必须整体修复 producer→采样闭包，不能将本次“阴影恢复”解释为完整软阴影质量通过。
+
+来源：Bevy `fd98063564218bd210308675602a3e9643014c31`（MIT/Apache-2.0），
+`crates/bevy_pbr/src/render/shadow_sampling.wesl` 的
+`search_for_blockers_in_shadow_map/sample_shadow_map_pcss/random_rotation_matrix`；
+保留其无 blocker=0、最小 blur、8+8样本与静态/时域 IGN。VSM 跨页和 temporal control 编码是本地集成，
+不是声称移植 Bevy 整套阴影系统。实际出口见[执行记录](../implementation/eengine-vsm-quality-execution-2026-10.md#2026-11-11采样错误修复第一子单元)。
 
 ## 2026-11-05：过滤 profile 与实际需求驱动
 

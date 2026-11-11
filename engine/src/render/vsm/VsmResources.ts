@@ -13,6 +13,9 @@ export type VsmBufferKey =
   | "overflowCounters"
   | "pageConstants"
   | "requestedPages"
+  | "receiverSeeds"
+  | "receiverMinimumDepth"
+  | "spatialCoverage"
   | "receiverPriority"
   | "receiverPeakPriority"
   | "admittedPages"
@@ -70,6 +73,20 @@ export class VsmResources {
   readonly atlasDepthView: GPUTextureView | null;
   private readonly buffers = new Map<VsmBufferKey, GPUBuffer>();
   private destroyed = false;
+  private readonly demandReuse = new WeakMap<object, boolean>();
+  private readonly spatialUpdates = new WeakSet<object>();
+
+  noteSpatialUpdate(command: object): void { this.spatialUpdates.add(command); }
+  spatialUpdated(command: object): boolean { return this.spatialUpdates.has(command); }
+
+  recordDemandReuse(command: object, reused: boolean): void {
+    this.demandReuse.set(command, reused);
+  }
+
+  reusesDemand(command: object): boolean {
+    return this.demandReuse.get(command) === true;
+  }
+
 
   private constructor(
     private readonly device: GPUDevice,
@@ -108,6 +125,12 @@ export class VsmResources {
       capabilities.virtualEntryCount * 16,
       GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_SRC | GPUBufferUsage.COPY_DST
     );
+    this.createBuffer("receiverSeeds", capabilities.requestedPagesBytes,
+      GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST);
+    this.createBuffer("receiverMinimumDepth", capabilities.virtualEntryCount * 4,
+      GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST);
+    this.createBuffer("spatialCoverage", 16 + capabilities.requestedPagesBytes * 2,
+      GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST | GPUBufferUsage.COPY_SRC);
     this.createBuffer(
       "descriptorMutations",
       16 + capabilities.requestedPagesBytes + Math.ceil(capabilities.residentSlots / 32) * 4,
@@ -141,7 +164,7 @@ export class VsmResources {
     );
     this.createBuffer(
       "depthRange",
-      16,
+      48,
       GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_SRC | GPUBufferUsage.COPY_DST
     );
     this.createBuffer(

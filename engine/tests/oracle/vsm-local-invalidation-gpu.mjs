@@ -142,7 +142,7 @@ export async function runVsmLocalInvalidationGpuOracle(device) {
       command.finish();
       await command.gpuDone;
     }
-    return new Float32Array(await inspect(resources.depthRange));
+    return new Float32Array(await inspect(resources.depthRange)).slice(0, 4);
   };
   const caps = resources.capabilities;
   // All negotiated clips and stored mips; negative world coordinates and
@@ -206,6 +206,40 @@ export async function runVsmLocalInvalidationGpuOracle(device) {
       Math.max(...points.map((p) => p[1]))
     ];
   };
+  const verifyCoverage = async () => {
+    const actual = new Uint32Array(await inspect(resources.getBuffer("spatialCoverage")));
+    const words = Math.ceil(caps.virtualEntryCount / 32);
+    const expected = new Uint32Array(actual.length);
+    for (const record of records) {
+      if ((record.flags & (GPU_INSTANCE_FLAGS.Active | GPU_INSTANCE_FLAGS.CastsShadow)) !==
+        (GPU_INSTANCE_FLAGS.Active | GPU_INSTANCE_FLAGS.CastsShadow) || (record.flags & GPU_INSTANCE_FLAGS.Transparent)) continue;
+      const bounds = cornerXY(record);
+      for (let level = 0; level < clips.length; level++) for (const mip of [0, 5]) {
+        const clip = clips[level];
+        const axis = Math.max(1, caps.virtualPagesPerAxis >> mip);
+        const pageWorld = clip[2] / axis;
+        const texel = pageWorld / caps.pageSize;
+        const finePage = clip[2] / caps.virtualPagesPerAxis;
+        const fineMinimum = clip.slice(0, 2).map((value) => Math.floor((value + clip[2] * 0.5) / finePage) - caps.virtualPagesPerAxis / 2);
+        const window = mip === 5 ? fineMinimum.map((value) => Math.floor(value / 32)) : fineMinimum;
+        const lastWindow = mip === 5 ? fineMinimum.map((value) => Math.floor((value + caps.virtualPagesPerAxis - 1) / 32)) : window.map((value) => value + axis - 1);
+        const supportTexel = mip === 0 ? Math.max(texel, clips[Math.min(level + 1, clips.length - 1)][2] / (caps.virtualPagesPerAxis * caps.pageSize)) : texel;
+        const spacing = 0.015 + (supportTexel - 0.00390625) * (0.035 - 0.015) / (0.022949219 - 0.00390625);
+        for (const filter of [false, true]) {
+          const support = filter ? Math.max(1, Math.max(spacing * 0.5, supportTexel * 3) + supportTexel * 2) : 0;
+          const margin = [0, 1].map((axis) => (Math.max(Math.abs(bounds[axis]), Math.abs(bounds[axis + 2])) + 1) * 0.000004 + texel * 2 + support);
+          const low = [0, 1].map((axis) => Math.max(window[axis], Math.floor((bounds[axis] - margin[axis]) / pageWorld)));
+          const high = [0, 1].map((axis) => Math.min(lastWindow[axis], Math.floor((bounds[axis + 2] + margin[axis]) / pageWorld)));
+          for (let row = low[1]; row <= high[1]; row++) for (let column = low[0]; column <= high[0]; column++) {
+            const page = vsmWorldPageEntryIndex(level, mip, column, row, caps.virtualPagesPerAxis);
+            expected[4 + (filter ? words : 0) + (page >>> 5)] |= 1 << (page & 31);
+          }
+        }
+      }
+    }
+    const mismatch = actual.findIndex((value, index) => value !== expected[index]);
+    check(mismatch < 0, `VSM spatial coverage differs at word ${mismatch}: ${actual[mismatch]} != ${expected[mismatch]}`);
+  };
   let assertions = 0;
   const compare = async (seeded, damaged) => {
     const pages = new Uint32Array(await inspect(resources.pageTable));
@@ -232,10 +266,15 @@ export async function runVsmLocalInvalidationGpuOracle(device) {
   };
   try {
     const initial = await submit();
+    await verifyCoverage();
+    const casterBounds = new Float32Array(await inspect(resources.depthRange)).slice(4, 8);
+    check(casterBounds[0] < 0.4 && casterBounds[1] < -0.5 &&
+      casterBounds[2] > 31.5 && casterBounds[3] > 1.5, "caster XY union failed to enclose all authored bounds");
     const seeded = seed();
     const previous = records[0];
     records[0] = caster(1.5);
     const moved = await submit();
+    await verifyCoverage();
     check(
       [...moved].every((v, i) => v === initial[i]),
       "enclosed movement changed depth encoding"
@@ -284,11 +323,13 @@ export async function runVsmLocalInvalidationGpuOracle(device) {
     };
     await submit();
     await compare(seeded, [cornerXY(old), cornerXY(records[0])]);
+    await verifyCoverage();
     seed();
     const removed = records[0];
     records[0] = { ...removed, flags: GPU_INSTANCE_FLAGS.Active };
     await submit();
     await compare(seeded, [cornerXY(removed)]);
+    await verifyCoverage();
 
     records[1] = { ...records[1], flags: records[1].flags | GPU_INSTANCE_FLAGS.AlphaTested };
     await submit();
@@ -302,17 +343,23 @@ export async function runVsmLocalInvalidationGpuOracle(device) {
 
     seed();
     const beforeAbort = records[1];
+    const priorCoverage = new Uint32Array(await inspect(resources.getBuffer("spatialCoverage")));
     records[1] = { ...beforeAbort, currentObjectToWorld: [...identity.slice(0, 12), -2.5, 0.5, 0, 1] };
     await submit({ abort: true });
     await compare(seeded, []);
+    const abortedCoverage = new Uint32Array(await inspect(resources.getBuffer("spatialCoverage")));
+    check(abortedCoverage.every((value, index) => value === priorCoverage[index]), "aborted spatial publication changed submitted coverage");
     await submit();
     await compare(seeded, [cornerXY(beforeAbort), cornerXY(records[1])]);
+    await verifyCoverage();
 
     seed();
-    records[2] = { ...records[2], currentObjectToWorld: [...identity.slice(0, 12), 30.5, 0.5, 50, 1] };
+    const priorDepthMaximum = initial[1];
+    const outsideDepth = priorDepthMaximum + 20;
+    records[2] = { ...records[2], currentObjectToWorld: [...identity.slice(0, 12), 30.5, 0.5, outsideDepth, 1] };
     const expanded = await submit();
     check(
-      expanded[1] > 59 && expanded[0] === initial[0],
+      expanded[1] > outsideDepth + 9 && expanded[0] === initial[0],
       "expanded depth must retain old minimum and include new caster"
     );
     const allPages = new Uint32Array(await inspect(resources.pageTable));

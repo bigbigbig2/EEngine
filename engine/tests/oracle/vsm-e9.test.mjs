@@ -60,6 +60,16 @@ function device(overrides = {}) {
   };
 }
 
+test("VSM demand reuse is command-local and cannot leak into an aborted candidate", () => {
+  const gpu = device();
+  const resources = VsmResources.create(gpu, negotiateVsmCapabilities(gpu));
+  const first = {}, aborted = {};
+  resources.recordDemandReuse(first, true);
+  assert.equal(resources.reusesDemand(first), true);
+  assert.equal(resources.reusesDemand(aborted), false);
+  resources.destroy();
+});
+
 test("VSM page table has disjoint mip planes and full 48-byte world entries", () => {
   const pages = 64;
   const perLevel = vsmEntriesPerClipLevel(pages);

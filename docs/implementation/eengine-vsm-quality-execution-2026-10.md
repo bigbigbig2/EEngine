@@ -23,6 +23,8 @@ verifies:
     - engine/src/shaders/native_visibility.ts
     - engine/src/shaders/vsm_geometry.ts
     - engine/src/shaders/vsm_sampling.ts
+    - engine/src/shaders/vsm_spatial_coverage.ts
+    - engine/src/shaders/vsm_filter_support.ts
     - engine/src/gpu/GpuNativeMaterialScene.ts
     - engine/src/render/passes/fsr3/Fsr3UpscalerRuntime.ts
     - engine/tests/oracle/vsm-quality-contract-gpu.mjs
@@ -47,6 +49,205 @@ verifies:
 | 3. 两档过滤、集成与调优交接 | completed；两档过滤与交接完成 | stable PCF、完整PCSS及Temporal消费；集中正确性/接线/容量/粗成本检查；用户手动调参入口与诊断 |
 
 设计不替代实现结果；source adopted、实际性能提升、整Renderer画质均不因设计被勾选。
+
+## 2026-11-11：设计集中落实与验证
+
+同日远端集成：先fetch并快进合并`7165eeb0e`（植被时域覆盖/FSR保护），再完整恢复本地VSM改动。
+仅`docs/porting/renderer.md`同时修改且自动合并，源码无文本冲突。逻辑核对：远端主visibility
+coverageTemporal/coverageFrameIndex沿View成功提交时钟，VSM prepared raster保原stable hash；
+本地需求复用在temporal或有coverage program时禁用，未将随机主视图覆盖误作静态需求。
+远端NativeTemporalSeed/FinalPixel flags与本地VSM projection/descriptor ABI分属不同产品，均保留。
+合并后engine/examples typecheck、新鲜build:test、39项引擎targeted tests（含foliage/FSR lifetime/
+native-material atomicity）、5项VSM示例测试、VSM filter/local-invalidation真实GPU均通过。
+`merge-quality/`五组原场景内部falseLit/falseShadow均0且无page/console错误，parity相位正常。
+VSM独立build通过；Vite保留vendor node:module externalization与大chunk warning，未当作错误吞掉。
+未重跑完整树木资产时域画质或整Renderer性能，未将远端此前测量追认为合并后的新结果。
+
+本节为最后一次用户授权后的交付，取代下方逐项修复的临时全局XY提前退出与缓存Z域半影分母。
+按[空间资格与半影域设计](../design/eengine-vsm-quality-2026-10.md#2026-11-11授权后的空间资格与半影域切换)
+先实现producer→需求→descriptor→opaque/transparent共享consumer，再集中检查；未调用skill/子agent，
+未提高budget、减tap、降分辨率、关闭效果或新增production submit/readback。
+
+### 已实现闭包
+
+- `vsm_filter_support`与projection ABI：缓存深度仅用于存储/比较和反解world gap，
+  PCSS使用独立view shadow正距离profile；保Bevy8linear blocker+8Jimenez、min blur、IGN。
+  新projection字段由CPU单源offset配置，uniform480B；真实caster Z由原bounds归约发布，depthRange48B。
+- `vsm_spatial_coverage`：全部active caster affine AABB，细页/粗页两份完整bitset，
+  depth支持、blocker/minimum-filter支持包含bilinear与相邻clip过渡上界；10clip新增10296B。
+  64lane构建/发布两dispatch仅在空间/window/lightSize变化时运行。未知/非法输入全域potential，
+  只读geometry residency不改变authored bounds时不重复构建。
+- receiver读取同一产品；真正非空区域保原8+8需求，已证明空的页不消耗fine槽。
+  support扩张只去除证明空depth的页，完整coarse保留。publication使用reserved flags，
+  未驻留但有空资格的receiver可跳过过滤，普通missing/dirty/stale仍走原资格与coarse恢复。
+- 空间变化刷新全部descriptor，不依赖depth mutation碰巧覆盖，避免移动/删除后资格陈旧；
+  CPU状态仅onFinished更新，abort保持原GPU内容且重试重建，buffer由原VsmResources销毁。
+  所有工作沿原FrameGraph/submit，opaque和transparent共用唯一sampler，没有第二阴影结果owner。
+- 保留原endpoint地址复用/单页gather，未增加private tap缓存表或独立shadow resolve/history。
+
+### 集中出口
+
+- typecheck、新鲜build:test与18项targeted CPU检查通过：含reference projection不随clipExtentScale，
+  descriptor空间变更全域刷新、phase0/63/回卷、CPU ABI/capacity/lifecycle。
+- `design-filter-closure.json`真实NVIDIA/Turing GPU通过：315输入、13230比较，最大误差
+  `1.4722092089858307e-7`；三种缓存深度编码反解同world receiver/gap得到相同blur，
+  missing fine→coarse、dirty coarse unqualified、非32bit对齐clip的negative row wrap、
+  未驻留certified-empty页绕过filter均验证。不是只对着旧shader抄预期值。
+- `design-spatial-closure.json`通过：独立CPU逐角affine AABB→clip/mip页union与真实GPU位图逐word相等；
+  包含初始/移动/镜像shear/移除、abort后位图byte保持、retry，以及原2889局部失效/真实Z越界检查。
+- `design-quality-final/`真实Lab固定原artifact机位/完整caster transform/settings：thin size1
+  falseLit0/1015、contact size4 0/2178、Stable PCF控制0/12526、overlap0/41515、offscreen0/23221；
+  falseShadow均0，无生产错误。检查是排除2px边界的独立ground hard visibility，不冒称精确PCSS半影真值。
+  parity phase变化且generation恒2。最终相邻clip support保守加宽后数值oracle再通过。
+- `design-cost-final/`32warmup+120帧，native/DPR1/AO-SSSR-Bloom off，同默认sun/ground、budget64：
+
+| 场景 | Command P50/P95 ms | Surface P50/P95 ms | receiver P50/P95 ms |
+| --- | --- | --- | --- |
+| 静态720p PCF | 3.612 / 5.447 | 1.876 / 3.500 | 确认不派发，不填0 |
+| 新轨迹运动720p PCF | 4.448 / 4.547 | 1.901 / 2.108 | .219 / .222 |
+| 静态1080p PCSS | 11.809 / 13.556 | 8.792 / 10.472 | 确认不派发，不填0 |
+
+第一集中窗口`design-cost/`1080p PCSS command13.308/16.093、Surface9.941/12.300；
+最终窗口有系统波动，不挑低值冒称严格ABBA。相对改前正确完整路径`repair-cost-bounds/`
+command25.024/26.813、Surface21.626/23.226，观察降幅约53%/59%，**包含半影参数化正确性变化**，
+不能作完全同数值半影的纯微优化或正式跨设备性能资格。原错误PCSS15.861ms更不是等画质基线。
+raw fine请求31607→153，实际ready fine3046→153，coarse69保留；空间为空不再消耗fine缓存。
+运动invalidated P50/P95=86/95，仍局部而非3115；dirty121/145、pending57/81，
+相对上一阶段pending21/27有回退，未隐藏，空间支持改变请求集合且预算不变，不宣称所有动态调度更好。
+追加独立release检查`design-release/`：1080p PCSS120帧command10.657/12.205ms、Surface8.033/9.490ms，
+正常release后observer实际liveBufferBytes=0。不同窗口波动如实保留，不选择该较低窗口替代主表。
+
+### 原失败与范围
+
+- `design-spatial-1.json`为WGSL保留字filter编译失败，重命名filtered。
+- `design-spatial-2.json`独立位图检查失败：oracle clip.w人为不等于实际clip.z/(pages*size)，
+  producer改按dimensions计算真实texel，未放宽断言，`design-spatial-3/closure`通过。
+- 未跑全套或旧quality-contract retired imports；未以恢复旧owner换测试通过。
+  当前实验不能证明Bistro密集场景、多View/fog/transparent组合全画质/性能资格，
+  虽共享采样与完整接线已完成。密集caster空间可能全potential，新增构建成本按Cost Card保留。
+  没有承诺复杂场景/全效果在4GB设备可运行。源映射见porting同日新增条目。
+
+## 2026-11-11：采样错误修复第一子单元
+
+### 同日续修：完整支持域、稳定深度与静态固定税
+
+用户再次要求连续修复1–5项。当前完成下面生产修改与有界检查，**不是声明五项全部性能达标**。
+Cost Card/来源边界见当前设计本日小节与porting同日补充；没有加budget、减lightSize/taps、
+关闭效果、当前帧GPU→CPU→GPU控制或新生产submit。
+
+1. **PCSS闭包**：blocker恢复donor linear-depth gather/插值，8 blocker固定offset由GPU ABI单源生成。
+   receiver按页atomicMax记录最坏penumbra比例，seed snapshot后完整扩张8个blocker矩形与
+   全phase旋转过滤圆盘，64lane页级dispatch、行bitmask atomics；删除超footprint换Castano。
+   ready fine邻页缺失时按world位置读coarse链；dirty/stale不当有效空depth，完全缺覆盖不qualified。
+   无blocker最小blur和phase接线保留。新增169620B（10clip），正常资源owner释放，无history/cache。
+2. **深度编码**：span向上2幂quantum，初始两侧保留一quantum，越界侧再量化，不收缩另一侧。
+   域内仍逐caster old/new XY局部失效，真越界立即全域revocation；未用延迟发布或漏工作。
+3. **固定税**：单View/static/no-fog/no-transparent/no-temporal并且完整camera、projection、scene、
+   instance、shading/material、streaming content、SSE、VSM domain/settings未变时复用已提交raw/score。
+   实际GPUBuffer作为提交状态key，onFinished才推进，abort不更新；多View/动态路径完整执行。
+   同一command的需求复用资格只用于省admission前5阶段，touch/miss处理/dirty发布继续运行。
+   touch现在每次验证失败显式重置slot为INVALID，不能复用上次hit的陈旧slot。
+4. **Surface局部优化**：receiver/atlas base/world texel每endpoint准备一次，统一tap lookup；
+   完整bilinear tap落一个ready页内时一次query+gather，边角保四角路径，coarse使用实际texel梯度。
+   ring floor_mod从两次余数简化为一次余数加负数校正，负world仍正确。
+5. **空chunk**：按现有完整traversal plan clusterBound与queue capacity较小值规划，
+   shader继续检查source_count、全部chunk completion、failure与原子commit；不是读取GPU实际数。
+   目录约0.627MiB顺序copy保留：compute compare/copy在全变更情况下增税，未贸然改全部lighting ABI。
+   dirty budget64、coarse-first/oldest/完整准入策略保持，未用提高budget掩盖问题。
+
+#### 集中检查与真实结果
+
+- 新鲜build:test、typecheck及17项targeted CPU检查通过。独立GPU `vsm-filter-loop`：
+  315输入/13230比较，最大误差`2.177013452842047e-7`，141组无blocker，其中24仍有过滤阴影；
+  0/1/63phase、动态/特化、fine/gutter/缺页、coarse跨页、missing fine→ready coarse、dirty coarse
+  unqualified及非32bit对齐clip的negative row-wrap完整支持域均检查。
+- `vsm-local-invalidation`真实GPU 2889断言通过：old/new、MASK、source stamp、tight influence、
+  abort/resize/retry、真实越界全域失效。夹具原“移动到z50一定越界”的假设因新增reserve不成立，
+  改为读取初始max再移到max+20，仍要求全部旧页撤销，未放宽输出语义。
+- 真实production Lab `repair-complete/`：同原机位/transform/settings，150提交后检查pendingPages0，
+  thin PCSS size1 `falseLit=0/1015`、hero size4 `0/2178`、PCF控制`0/12526`，falseShadow均0。
+  最终三组view-settled、raster failure0、coarse allocation failure0；完整raw请求可超过fine容量，
+  仅准入3046 fine，其余真实coarse回退，不宣称全部fine驻留或精确半影真值。
+  parity读回phase control44/64/14/27、generation恒2，无生产page/console/GPU错误。
+- `repair-cost-closure/`各32warmup+120帧：新设备motion budget64 invalidated P50/P95/max=82/90/90页，
+  dirty85/91/92、pending21/27/28，observer额外瞬时damage也小于256且all_dirty0。
+  相比原新轨迹3115页连续全域失效，局部路径已恢复；不等于GPU提速97%。
+- 静态720p PCF：receiver scope确实未派发（不是缺样填0），allocation P50/P95=.045/.051ms；
+  command4.488/5.063ms。静态1080p PCSS：receiver同样省略、allocation .055/.066ms，
+  Surface22.838/25.053ms，command26.243/28.839ms。运动720p command5.719/7.406ms，
+  receiver .630/.736ms、allocation .232/.412ms。无错误、原始120帧全部保留。
+
+**未达标事实**：正确完整PCSS 1080p仍超60Hz预算，不能拿原错误15.861ms作等画质优化基线。
+补回linear blocker、完整最小filter与coarse恢复是必要ADD。早期同完整路径Surface约26.2ms，
+gather快路约22.5ms、最终22.8ms，但有时钟/系统波动，非严格clean ABBA资格。
+动态receiver固定税未全消除，temporal路径因jitter按完整需求处理，不能将isolated静态收益泛化。
+目录copy未删除，Bistro大量chunk没有本轮实景验证，不声称所有5项性能问题已解决。
+
+#### 本轮失败保留与修复
+
+- `repair-filter-fast-1.json`：优化错误地把源gutter与邻页不同fixture深度合成一次gather，
+  数值不等；加“2×2完全离开源gutter且落在同一目标页内部”资格后独立oracle通过。
+- `repair-filter-gather.json`：WGSL保留字target编译失败，改target_query后通过，未吞shader错误。
+- `repair-complete/result-*.json`保留HMR中断、旧收敛等待超时与FrameGraph proxy生命周期失败。
+  原onFinished捕获代理owner的做法在移到owner方法后非法；改为执行时取真实GPUBuffer作为WeakMap key，
+  submit callback只消费实际buffer/view/state快照，不在执行域外解析binding。
+- 完整support最初bitmask一次跨过环形行尾，在非32bit对齐clip offset污染coarse plane，导致
+  虚假coarse需求105/110超过保留90、limited不收敛；新增clip1(row wrap)独立GPU逐bit比较，
+  每段同时受word尾/环形行尾限制。修后thin/contact coarse实际59/69，miss/eviction/coarse failure0，
+  view-settled；未通过放宽limited断言解决。
+
+原始产物位于`.local/validation/vsm-audit-2026-11-11/`，新子目录和每次oracle JSON不覆盖原审计。
+
+同日晚补充：VsmDepthBounds复用原归约发布保守caster XY union，depthRange16→32B、
+partial每组16→32B、projection ABI432→448B（新增尾16B），采样常量按共享offset复制。
+只在完整搜索/最小滤波支撑域离开caster union且保最大clip coarse边界余量时跳过卷积，
+invalid/empty union不启用资格，无新dispatch。额外独立GPU确认所有caster XY union被包含，
+原Z域byte-stable检查只比较其真实四个Z产品字段，不把新增可变XY误作Z编码失效。
+`repair-bounds-filter.json/repair-bounds-closure.json`数值与生产bounds检查通过；最新实景三组仍
+view-settled、falseLit/falseShadow均0，parity phase control44/38/38/40正常且generation恒2。
+`repair-cost-bounds/`1080p PCSS120帧：Surface P50/P95=21.626/23.226ms，command25.024/26.813ms。
+相对正确完整初版Surface26.237ms下降，但仍明显超预算，不能与原错误PCSS宣称等质量提速。
+17项targeted CPU与typecheck再次通过，未跑全套或恢复旧quality-contract退休导入。
+
+用户授权依据 [Lab审计](../performance/vsm-lab-audit-2026-11-11.md)逐项修复。本子单元已关闭；
+**整个 PCSS/VSM 修复未完成**，此前表格“完整PCSS”被新审计否定，不再代表当前完整质量资格。
+支持域一致性、深度域扩展失效、receiver/residency 成本依次留后续单元，未偷偷改 profile 或减画质。
+设计与 Cost Card 见[当前设计](../design/eengine-vsm-quality-2026-10.md#2026-11-11审计后逐项修复边界)。
+
+实现与 architecture review：`vsm_sampling` 无 blocker 使用平均深度0而非全亮；
+`GpuVsmFilterAbi::packVsmTemporalControl`→`packVsmSamplingConstants`→共享采样 shader 携带phase+1；
+`FrameProgramLowering`显式传 temporal，generation/publication身份不挪用。
+ABI字节数、目录、shadow content版本、资源寿命、submit/abort/retire不变；所有实际 shader消费者
+共用同一 `VsmSamplingConstants` 与采样函数，没有兼容桥或第二 owner。
+跨页读取按实际 mip 页尺度换算，独立 coarse shader 检查 mip5 跨页真实texture数据。
+
+集中验证：
+
+- `npm --prefix engine run typecheck`、新鲜 `build:test`、`node --test engine/tests/unit/vsm-settings.test.mjs`
+  7/7通过，含phase0/1/63/64/127/128、static、非法phase与generation/namespace保留。
+- `node tools/gpu-oracle.mjs vsm-filter-loop --json`：NVIDIA/Turing、Chrome156真实GPU通过。
+  315输入、13230数值比较，最大误差 `2.327570233218168e-7`；115组无blocker，
+  其中9组仍有可见阴影，确保不会把“未搜到blocker”再次误判全亮；动态/特化shader一致，
+  phase0/1/63独立CPU参考、fine gutter/缺页与coarse跨页结果0.46875均通过。
+- `node validation/labs/vsm-audit/repair-sampling.mjs`：独立新浏览器/设备按原artifact重建
+  720p isolated机位、caster transform、settings，先收敛再读HDR。CPU ray/AABB相同ROI与排边规则：
+  thin PCSS size1的falseLit `256/1015 → 0/1015`；hero contact size4 `2178/2178 → 0/2178`；
+  contact Stable PCF控制组 `0/12526 → 0/12526`，三组falseShadow均0。
+  Stable PCF控制组整张原始HDR与原artifact逐byte相等，非只比较统计值。
+  这是相对硬可见性的内部漏影回归，不是完整PCSS卷积/半影真值，不把原fallback修复冒称软阴影质量通过。
+- parity生产常量四次读回 `control.w=24/39/40/37`，generation恒2，证明phase变化而非generation旋转；
+  phase0与64回卷的精确语义由CPU和独立GPU输入验证。实景无page/console/GPU错误。
+- 额外尝试 `vsm-quality-contract` 未进入GPU检查：旧oracle导入已删除的
+  `hierarchical_work_generation.js/virtual_geometry_work.js/native_visibility.js` 返回404。
+  分类为旧夹具未迁移，不为运行它恢复退休生产实现，也不冒称通过；完整替代owner集成资格仍待后续验证。
+- 新实景脚本初跑错误：debug视图被性能capture正常拒绝；修正为等待收敛后直接HDR观察。
+  第二次按baseline caster一致性断言发现原size4 artifact的box x=-0.024110805而非原点；
+  按原transform精确重建后通过，未放宽断言。原两个失败分别保存在
+  `.local/validation/vsm-audit-2026-11-11/repair-sampling-attempt-1.json` 与 `repair-sampling-attempt-2.json`。
+
+产物：`.local/validation/vsm-audit-2026-11-11/repair-sampling/` 的raw HDR/PNG/GPU buffers、
+`result.json/analysis.json`，以及同级 `repair-filter-oracle.json/repair-quality-contract.json`。
+本子单元未跑全套、未做性能A/B，不宣称毫秒/FPS改善；无blocker不再漏做过滤可能增加必要GPU成本。
 
 ## 2026-11-03：Bistro chunk 调度局部优化
 

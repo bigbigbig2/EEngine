@@ -4,7 +4,7 @@ export type { VsmFilterMode } from "../../gpu/GpuVsmFilterAbi.js";
 export const VSM_DEBUG_VIEWS = { none: 0, visibility: 1, "clip-level": 2, "page-state": 3 } as const;
 export type VsmDebugView = keyof typeof VSM_DEBUG_VIEWS;
 
-/** Device-independent tuning. Bias/radius use actual shadow texels, not world units.
+/** Device-independent tuning. Bias/legacy radius use shadow texels; PCSS size uses world units.
  * Changes apply on the next ordinary frame. Filtering never changes depth content;
  * extent changes use the existing projection epoch transaction and rebuild pages.
  * Device-negotiated capacities, page size and border stay fixed. */
@@ -15,7 +15,7 @@ export interface VsmSettings {
   readonly filterMode: VsmFilterMode;
   /** Diagnostic/legacy radius in shadow texels. */
   readonly filterRadiusTexels: number;
-  /** Directional light source size for soft-pcss penumbra scaling. */
+  /** World-space blocker search size and donor penumbra scale in the independent view shadow projection. */
   readonly lightSize: number;
   readonly clipExtentScale: number;
   /** Donor distance multiplier. >=1 retains the window containment guarantee. */

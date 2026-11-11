@@ -1,6 +1,8 @@
 import { FOG_DENSITY_QUERY_WGSL } from "./fog.js";
 import { transparentReceiverBoundsWgsl } from "./transparent_receiver_bounds.js";
-import { VSM_MAX_CLIP_LEVELS } from "../gpu/GpuVsmProjectionAbi.js";
+import { VSM_MAX_CLIP_LEVELS, VSM_SPATIAL_HEADER_WORDS } from "../gpu/GpuVsmProjectionAbi.js";
+import { VSM_FILTER_SUPPORT_WGSL } from "./vsm_filter_support.js";
+import { VSM_BLOCKER_OFFSETS_WGSL } from "../gpu/GpuVsmFilterAbi.js";
 import { GPU_INSTANCE_FLAGS, GPU_INSTANCE_RECORD_WGSL } from "../gpu/GpuInstanceAbi.js";
 import { GPU_VISIBILITY_KEY_WGSL } from "../gpu/GpuVisibilityKeyAbi.js";
 import { VSM_PAGE_TABLE_WGSL } from "./vsm_page_table.js";
@@ -57,6 +59,8 @@ fn publish_receiver_pages(pair: vec2u, lane: u32) {
 /** Receiver-driven directional VSM demand. GPU allocation consumes this bounded buffer next. */
 export const VSM_RECEIVER_DEMAND_WGSL = /* wgsl */ `
 ${VSM_PAGE_TABLE_WGSL}
+${VSM_BLOCKER_OFFSETS_WGSL}
+${VSM_FILTER_SUPPORT_WGSL}
 ${GPU_INSTANCE_RECORD_WGSL}
 ${GPU_VISIBILITY_KEY_WGSL}
 ${transparentReceiverBoundsWgsl(10)}
@@ -85,6 +89,9 @@ struct Constants {
   identity: vec4u,
   selector: vec4f, // camera world position, distance multiplier
   footprint: vec4f, // bounded maximum filter radius (texels), reserved
+  caster_bounds: vec4f,
+  pcss_projection: vec4f,
+  caster_depth: vec4f,
 };
 
 @group(0) @binding(0) var<uniform> camera: Camera;
@@ -96,6 +103,16 @@ struct Constants {
 @group(0) @binding(6) var<storage, read> instances: array<EEngineInstanceRecord>;
 @group(0) @binding(8) var<storage, read_write> receiver_priority: array<atomic<u32>>;
 @group(0) @binding(9) var<storage, read_write> demand_words: array<atomic<u32>>;
+@group(0) @binding(11) var<storage, read_write> receiver_minimum_depth: array<atomic<u32>>;
+@group(0) @binding(12) var<storage, read> receiver_seeds: array<u32>;
+@group(0) @binding(13) var<storage, read> spatial_coverage: array<u32>;
+
+fn receiver_page_may_filter(page: u32) -> bool {
+  let entries = constants.control.x * vsm_entries_per_clip_level(constants.dimensions.w);
+  let words = (entries + 31u) / 32u;
+  let at = ${VSM_SPATIAL_HEADER_WORDS}u + words + page / 32u;
+  return at >= arrayLength(&spatial_coverage) || (spatial_coverage[at] & (1u << (page % 32u))) != 0u;
+}
 
 fn world_from_depth(pixel: vec2u, depth: f32) -> vec3f {
   let uv = (vec2f(pixel) + vec2f(0.5)) * constants.viewport.xy;
@@ -105,6 +122,7 @@ fn world_from_depth(pixel: vec2u, depth: f32) -> vec3f {
 }
 
 var<private> receiver_light_xy: vec2f;
+var<private> receiver_depth_inverse: u32;
 fn project_pixel_depth_to_pages(pixel: vec2u, depth: f32) -> vec2u {
   return project_world_to_pages(world_from_depth(pixel, depth));
 }
@@ -114,6 +132,9 @@ fn project_world_to_pages(world:vec3f)->vec2u {
   }
   let light = constants.light_view * vec4f(world, 1.0);
   receiver_light_xy = light.xy;
+  let caster_minimum = select(constants.depth_range.x, constants.caster_depth.x, constants.caster_depth.w != 0.0);
+  let blur = vsm_pcss_blur(light.z - caster_minimum, light.z, constants.viewport.z, constants.pcss_projection);
+  receiver_depth_inverse = bitcast<u32>(blur);
   let selected = vsm_select_clip(length(world - constants.selector.xyz),
     constants.clip_origin_extent[0].z, constants.selector.w, constants.control.x, constants.dimensions.w);
   var result = vec2u(VSM_INVALID_SLOT);
@@ -123,7 +144,8 @@ fn project_world_to_pages(world:vec3f)->vec2u {
     let clip = constants.clip_origin_extent[level];
     let page = vsm_world_page(light.xy, clip, 0u, constants.dimensions.w);
     if (vsm_world_in_window(page, clip, 0u, constants.dimensions.w)) {
-      result[endpoint] = vsm_world_page_entry_index(level, 0u, page, constants.dimensions.w);
+      let index = vsm_world_page_entry_index(level, 0u, page, constants.dimensions.w);
+      if (receiver_page_may_filter(index)) { result[endpoint] = index; }
     }
   }
   return result;
@@ -163,6 +185,14 @@ ${VSM_RECEIVER_AGGREGATION_WGSL}
 // Bound is negotiated by the CPU before encoding; each endpoint visits <= 3x3
 // pages. Gutter-covered taps need no neighbour residency; larger kernels expand demand.
 fn record_receiver_footprint(id: vec3u, pair: vec2u) {
+  if (constants.viewport.w != 0.0) {
+    for (var endpoint = 0u; endpoint < 2u; endpoint++) {
+      if (pair[endpoint] != VSM_INVALID_SLOT) {
+        atomicMax(&receiver_minimum_depth[pair[endpoint]], receiver_depth_inverse);
+      }
+    }
+    return;
+  }
   if (all(pair == vec2u(VSM_INVALID_SLOT)) || constants.footprint.x <= constants.footprint.w) { return; }
   let light = receiver_light_xy;
   let pages = constants.dimensions.w;
@@ -229,12 +259,14 @@ fn transparent_bounds(@builtin(global_invocation_id) id: vec3u) {
   let transform = constants.light_view * eengine_instance_current_object_to_world(instance);
   var minimum = vec2f(1e30);
   var maximum = vec2f(-1e30);
+  var maximum_z = -1e30;
   for (var corner = 0u; corner < 8u; corner++) {
     let point = vec3f(select(bound.low.x, bound.high.x, (corner & 1u) != 0u),
       select(bound.low.y, bound.high.y, (corner & 2u) != 0u),
       select(bound.low.z, bound.high.z, (corner & 4u) != 0u));
-    let light = (transform * vec4f(point, 1.0)).xy;
-    minimum = min(minimum, light); maximum = max(maximum, light);
+    let light = (transform * vec4f(point, 1.0)).xyz;
+    minimum = min(minimum, light.xy); maximum = max(maximum, light.xy);
+    maximum_z = max(maximum_z, light.z);
   }
   let margin = (max(abs(minimum), abs(maximum)) + vec2f(1.0)) * 0.000004;
   minimum -= margin; maximum += margin;
@@ -258,10 +290,76 @@ fn transparent_bounds(@builtin(global_invocation_id) id: vec3u) {
     for (var y = lo.y; y <= hi.y; y++) {
       for (var x = lo.x; x <= hi.x; x++) {
         let page = vsm_world_page_entry_index(level, 0u, vec2i(x, y), pages);
+        if (!receiver_page_may_filter(page)) { continue; }
         mark_requested_page(page);
+        if (constants.viewport.w != 0.0) {
+          let caster_minimum = select(constants.depth_range.x, constants.caster_depth.x, constants.caster_depth.w != 0.0);
+          let blur = vsm_pcss_blur(maximum_z - caster_minimum, maximum_z, constants.viewport.z, constants.pcss_projection);
+          atomicMax(&receiver_minimum_depth[page], bitcast<u32>(blur));
+        }
         // Saturating benefit avoids wrap from repeated bounds on huge meshes.
         atomicMax(&receiver_priority[page], 1u);
       }
+    }
+  }
+}
+
+fn mark_support_row(level: u32, first: i32, last: i32, row: i32, pages: u32) {
+  var column = first;
+  while (column <= last) {
+    let page = vsm_world_page_entry_index(level, 0u, vec2i(column, row), pages);
+    let count = min(min(u32(last - column + 1), 32u - page % 32u), pages - vsm_floor_mod(column, pages));
+    let mask = (0xffffffffu >> (32u - count)) << (page % 32u);
+    let word = page / 32u;
+    let depth_word = ${VSM_SPATIAL_HEADER_WORDS}u + word;
+    var qualified_mask = mask;
+    if (depth_word < arrayLength(&spatial_coverage)) { qualified_mask &= spatial_coverage[depth_word]; }
+    let prior = atomicOr(&requested[word], qualified_mask);
+    if (prior == 0u && qualified_mask != 0u) { atomicOr(&demand_words[4u + word / 32u], 1u << (word % 32u)); }
+    column += i32(count);
+  }
+}
+
+fn mark_support_rectangle(level: u32, minimum: vec2i, maximum: vec2i, pages: u32) {
+  let window = vsm_window_minimum(constants.clip_origin_extent[level], 0u, pages);
+  let lo = max(window, minimum);
+  let hi = min(window + vec2i(i32(pages) - 1), maximum);
+  for (var row = lo.y; row <= hi.y; row++) {
+    mark_support_row(level, lo.x, hi.x, row, pages);
+  }
+}
+
+@compute @workgroup_size(64)
+fn expand_support(@builtin(global_invocation_id) id: vec3u) {
+  if (constants.viewport.w == 0.0 || id.x >= arrayLength(&receiver_seeds)) { return; }
+  var bits = receiver_seeds[id.x];
+  let pages = constants.dimensions.w;
+  while (bits != 0u) {
+    let bit = firstTrailingBit(bits);
+    bits &= bits - 1u;
+    let page = id.x * 32u + bit;
+    let coordinates = vsm_page_entry_coordinates(page, pages);
+    if (coordinates.y != 0u || coordinates.x >= constants.control.x) { continue; }
+    let blur = bitcast<f32>(atomicLoad(&receiver_minimum_depth[page]));
+    if (!(blur > 0.0)) { continue; }
+    let clip = constants.clip_origin_extent[coordinates.x];
+    let texel = clip.z / f32(pages * constants.dimensions.z);
+    let light_size = constants.viewport.z;
+    let spacing = 0.015 + (texel - 0.00390625) * (0.035 - 0.015) / (0.022949219 - 0.00390625);
+    let radius = spacing * blur + texel;
+    let window = vsm_window_minimum(clip, 0u, pages);
+    let world = window + vec2i(
+      i32(vsm_floor_mod(i32(coordinates.z) - window.x, pages)),
+      i32(vsm_floor_mod(i32(coordinates.w) - window.y, pages)));
+    let expansion = i32(min(ceil(radius / (clip.z / f32(pages))), f32(pages)));
+    mark_support_rectangle(coordinates.x, world - vec2i(expansion), world + vec2i(expansion), pages);
+    let page_world = clip.z / f32(pages);
+    for (var tap = 0u; tap < 8u; tap++) {
+      let offset = D3D_SAMPLE_POINT_POSITIONS[tap] * light_size / page_world;
+      let margin = texel / page_world;
+      let first = world + vec2i(floor(offset - vec2f(margin)));
+      let last = world + vec2i(ceil(offset + vec2f(margin)));
+      mark_support_rectangle(coordinates.x, first, last, pages);
     }
   }
 }

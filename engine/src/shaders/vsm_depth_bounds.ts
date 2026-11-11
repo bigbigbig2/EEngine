@@ -57,6 +57,7 @@ struct LightBounds {
 @group(0) @binding(6) var<storage, read_write> damages: CasterDamages;
 @group(0) @binding(7) var<storage, read> influences: array<u32>;
 var<workgroup> partial: array<vec4f, 64>;
+var<workgroup> partial_xy: array<vec4f, 64>;
 
 /** Global asset-reference index this instance's source stamp lives at. */
 fn source_index(instance: EEngineInstanceRecord) -> u32 {
@@ -145,6 +146,8 @@ fn reduce(lane: u32) {
   for (var stride = 32u; stride > 0u; stride /= 2u) {
     if (lane < stride) {
       partial[lane] = combine(partial[lane], partial[lane + stride]);
+      partial_xy[lane] = vec4f(min(partial_xy[lane].xy, partial_xy[lane + stride].xy),
+        max(partial_xy[lane].zw, partial_xy[lane + stride].zw));
     }
     workgroupBarrier();
   }
@@ -153,6 +156,7 @@ fn reduce(lane: u32) {
 fn instance_bounds(@builtin(global_invocation_id) id: vec3u,
   @builtin(local_invocation_index) lane: u32, @builtin(workgroup_id) group: vec3u) {
   var bounds = vec4f(1e20, -1e20, 0.0, 0.0);
+  var bounds_xy = vec4f(1e20, 1e20, -1e20, -1e20);
   if (id.x < constants.domain.y) {
     let slot = active_slots[id.x];
     if (slot >= arrayLength(&instances) || id.x >= arrayLength(&snapshots)) {
@@ -166,6 +170,7 @@ fn instance_bounds(@builtin(global_invocation_id) id: vec3u,
         atomicOr(&damages.invalid, 1u);
       } else if (current.caster_enabled != 0u) {
         bounds = vec4f(current.z, 0.0, 1.0);
+        bounds_xy = current.xy;
       }
       let stamp = source_stamp(instance);
       if (constants.domain.w == 0u) {
@@ -199,22 +204,32 @@ fn instance_bounds(@builtin(global_invocation_id) id: vec3u,
   }
   if (constants.control.z != 0u) {
     partial[lane] = bounds;
+    partial_xy[lane] = bounds_xy;
     reduce(lane);
     if (lane == 0u) {
-      scratch[group.x] = partial[0];
+      scratch[group.x * 2u] = partial[0];
+      scratch[group.x * 2u + 1u] = partial_xy[0];
     }
   }
 }
 @compute @workgroup_size(64)
 fn publish_depth(@builtin(local_invocation_index) lane: u32) {
   var bounds = vec4f(1e20, -1e20, 0.0, 0.0);
+  var bounds_xy = vec4f(1e20, 1e20, -1e20, -1e20);
   for (var index = lane; index < constants.domain.z; index += 64u) {
-    bounds = combine(bounds, scratch[index]);
+    bounds = combine(bounds, scratch[index * 2u]);
+    let xy = scratch[index * 2u + 1u];
+    bounds_xy = vec4f(min(bounds_xy.xy, xy.xy), max(bounds_xy.zw, xy.zw));
   }
   partial[lane] = bounds;
+  partial_xy[lane] = bounds_xy;
   reduce(lane);
   if (lane == 0u) {
     let total = partial[0];
+    depth_range[2] = vec4f(total.xy, total.w, select(1.0, 0.0, total.z != 0.0));
+    let extent_xy = partial_xy[0];
+    let margin_xy = (max(abs(extent_xy.xy), abs(extent_xy.zw)) + vec2f(1.0)) * 0.000004;
+    depth_range[1] = vec4f(extent_xy.xy - margin_xy, extent_xy.zw + margin_xy);
     var minimum = select(-0.5, total.x, total.w > 0.0);
     var maximum = select(0.5, total.y, total.w > 0.0);
     let padding = max(0.01, max(abs(minimum), abs(maximum)) * 1e-5);
@@ -229,6 +244,13 @@ fn publish_depth(@builtin(local_invocation_index) lane: u32) {
       if (!reset && prior.w != 0.0) {
         minimum = min(minimum, prior.x);
         maximum = max(maximum, prior.y);
+      }
+      let quantum = exp2(ceil(log2(max(maximum - minimum, 0.02))));
+      if (reset || prior.w == 0.0 || minimum < prior.x) {
+        minimum = (floor(minimum / quantum) - 1.0) * quantum;
+      }
+      if (reset || prior.w == 0.0 || maximum > prior.y) {
+        maximum = (ceil(maximum / quantum) + 1.0) * quantum;
       }
       depth_range[0] = vec4f(minimum, maximum, 1.0 / max(maximum - minimum, 1e-5), select(1.0, 0.0, invalid));
       atomicStore(&damages.all_dirty, 1u);

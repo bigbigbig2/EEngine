@@ -8,7 +8,9 @@ import {
   VSM_DIMENSIONS_WORD,
   VSM_CONTROL_WORD,
   VSM_PARAMETERS_WORD,
-  VSM_FOOTPRINT_WORD
+  VSM_FOOTPRINT_WORD,
+  VSM_CASTER_BOUNDS_BYTE_OFFSET,
+  VSM_CASTER_DEPTH_BYTE_OFFSET
 } from "../../gpu/GpuVsmProjectionAbi.js";
 import { PreparedComputePipeline } from "../../gpu/PreparedPipeline.js";
 import {
@@ -32,7 +34,7 @@ import {
   vsmReceiverDemandDiagnosticWgsl
 } from "../../shaders/vsm_receiver_demand.js";
 import { VSM_DEFAULT_SETTINGS, VSM_DEBUG_VIEWS, effectiveVsmFilterMode } from "./VsmSettings.js";
-import { VSM_FILTER_MODES, VSM_FILTER_NOISE_PHASES } from "../../gpu/GpuVsmFilterAbi.js";
+import { VSM_FILTER_MODES, packVsmTemporalControl } from "../../gpu/GpuVsmFilterAbi.js";
 
 export interface VsmReceiverDemandInputs {
   readonly viewIdentity?: object;
@@ -57,8 +59,7 @@ export interface VsmReceiverDemandInputs {
   readonly filterPhase?: number;
   readonly temporal?: boolean;
   readonly accumulate?: boolean;
-  /** Future cross-page filters must declare their finite worst-case radius.
-   * This expands demand only; it does not enable an unimplemented filter. */
+  /** Optional additional fixed support. PCSS also publishes depth-dependent page support. */
   readonly boundedFilterFootprintRadiusTexels?: number;
 }
 
@@ -104,7 +105,7 @@ function packConstants(input: VsmReceiverDemandInputs, resources: VsmResources):
       ? 0
       : mode === "stable-pcf"
         ? 3
-        : Math.min(Math.ceil((settings.lightSize ?? 1) * 2.5 + 4), resources.capabilities.pageSize);
+        : 0;
   const radius = input.boundedFilterFootprintRadiusTexels ?? activeRadius;
   if (!Number.isFinite(radius) || radius < activeRadius || radius > resources.capabilities.pageSize) {
     throw new RangeError("VSM footprint must include all active taps and be at most one page in radius");
@@ -113,6 +114,8 @@ function packConstants(input: VsmReceiverDemandInputs, resources: VsmResources):
     [radius, activeRadius, settings.clipTransitionRatio, resources.capabilities.border],
     VSM_FOOTPRINT_WORD
   );
+  floats[VSM_PARAMETERS_WORD + 2] = settings.lightSize;
+  floats[VSM_PARAMETERS_WORD + 3] = mode === "soft-pcss" ? 1 : 0;
   return data;
 }
 
@@ -131,9 +134,9 @@ export function packVsmSamplingConstants(input: VsmReceiverDemandInputs): ArrayB
   const filterMode = effectiveVsmFilterMode(settings);
   const phase = input.filterPhase ?? 0;
   const noiseOffset = input.filterNoiseWordOffset ?? 0;
-  const temporal = input.temporal ?? (input.filterPhase !== undefined ? input.filterPhase !== 0 : true);
+  const temporal = input.temporal ?? true;
   uints.set(
-    [profile.clipLevels, input.generation, VSM_FILTER_MODES[filterMode], temporal ? 1 : 0],
+    [profile.clipLevels, input.generation, VSM_FILTER_MODES[filterMode], packVsmTemporalControl(phase, temporal)],
     VSM_CONTROL_WORD
   );
   floats.set(
@@ -164,6 +167,7 @@ export class VsmReceiverDemandPass {
     const jobs = [
       this.pipeline.prepare(),
       this.coarsePipeline.prepare(),
+      this.supportPipeline.prepare(),
       this.resetPipeline.prepare(),
       this.resetScores.prepare(),
       this.mergeScores.prepare(),
@@ -186,6 +190,7 @@ export class VsmReceiverDemandPass {
   private readonly transparentLayout: GPUBindGroupLayout;
   private readonly transparentPipeline: PreparedComputePipeline;
   private readonly coarsePipeline: PreparedComputePipeline;
+  private readonly supportPipeline: PreparedComputePipeline;
   private readonly resetPipeline: PreparedComputePipeline;
   private readonly resetScores: PreparedComputePipeline;
   private readonly mergeScores: PreparedComputePipeline;
@@ -194,10 +199,6 @@ export class VsmReceiverDemandPass {
   private readonly compactWords = new Uint32Array(VSM_RESIDENCY_CONSTANT_BYTES / 4);
   private readonly bindGroups = new GpuBindGroupCache(8);
   private diagnosticWorkgroups: GPUBuffer | null = null;
-  private readonly submittedViews = new WeakMap<VsmResources, {
-    readonly view: object;
-    readonly state: readonly number[];
-  }>();
 
   constructor(
     private readonly device: GPUDevice,
@@ -222,6 +223,8 @@ export class VsmReceiverDemandPass {
         { binding: 6, visibility: GPUShaderStage.COMPUTE, buffer: { type: "read-only-storage" } },
         { binding: 8, visibility: GPUShaderStage.COMPUTE, buffer: { type: "storage" } },
         { binding: 9, visibility: GPUShaderStage.COMPUTE, buffer: { type: "storage" } },
+        { binding: 11, visibility: GPUShaderStage.COMPUTE, buffer: { type: "storage" } },
+        { binding: 13, visibility: GPUShaderStage.COMPUTE, buffer: { type: "read-only-storage" } },
         ...(this.demandDiagnostics
           ? [{ binding: 7, visibility: GPUShaderStage.COMPUTE, buffer: { type: "storage" as const } }]
           : [])
@@ -261,14 +264,14 @@ export class VsmReceiverDemandPass {
             buffer: { type: "uniform" }
           })
         ),
-        ...[4, 8, 9].map(
+        ...[4, 8, 9, 11].map(
           (binding): GPUBindGroupLayoutEntry => ({
             binding,
             visibility: 4,
             buffer: { type: "storage" }
           })
         ),
-        ...[5, 6, 10].map(
+        ...[5, 6, 10, 13].map(
           (binding): GPUBindGroupLayoutEntry => ({
             binding,
             visibility: 4,
@@ -320,6 +323,11 @@ export class VsmReceiverDemandPass {
         module: device.createShaderModule({ code: VSM_RECEIVER_DEMAND_WGSL }),
         entryPoint: "mark_coarse"
       }
+    });
+    this.supportPipeline = new PreparedComputePipeline(device, {
+      label: "VSM/complete PCSS page support",
+      layout: "auto",
+      compute: { module: device.createShaderModule({ code: VSM_RECEIVER_DEMAND_WGSL }), entryPoint: "expand_support" }
     });
   }
 
@@ -392,6 +400,10 @@ export class VsmReceiverDemandPass {
       { kind: "imported" },
       input.resources.getBuffer("receiverPriority")!
     );
+    const receiverSeeds = graph.import_resource("VSM/receiver seed pages", { kind: "imported" },
+      input.resources.getBuffer("receiverSeeds")!);
+    const minimumDepth = graph.import_resource("VSM/receiver minimum depth", { kind: "imported" },
+      input.resources.getBuffer("receiverMinimumDepth")!);
     const peakPriority = graph.import_resource(
       "VSM/receiver phase peak priority",
       { kind: "imported" },
@@ -405,6 +417,7 @@ export class VsmReceiverDemandPass {
       { kind: "imported" },
       input.resources.pageConstants
     );
+    const spatialCoverage = graph.import_resource("VSM/receiver spatial coverage", { kind: "imported" }, input.resources.getBuffer("spatialCoverage")!);
     const update = graph.add("VSM/update receiver demand constants", input, (data, _resources, context) => {
       (context.encoder as GPUCommandContext).writeBuffer(
         this.constants,
@@ -428,6 +441,16 @@ export class VsmReceiverDemandPass {
         VSM_DEPTH_RANGE_BYTES
       );
       (context.encoder as GPUCommandContext).copyBufferToBuffer(
+        _resources.get(data.depthRange) as GPUBuffer, 16, data.resources.pageConstants!,
+        VSM_CASTER_BOUNDS_BYTE_OFFSET, 16
+      );
+      (context.encoder as GPUCommandContext).copyBufferToBuffer(
+        _resources.get(data.depthRange) as GPUBuffer, 32, data.resources.pageConstants!, VSM_CASTER_DEPTH_BYTE_OFFSET, 16
+      );
+      (context.encoder as GPUCommandContext).copyBufferToBuffer(
+        _resources.get(data.depthRange) as GPUBuffer, 32, this.constants, VSM_CASTER_DEPTH_BYTE_OFFSET, 16
+      );
+      (context.encoder as GPUCommandContext).copyBufferToBuffer(
         _resources.get(data.depthRange) as GPUBuffer,
         0,
         this.constants,
@@ -444,9 +467,16 @@ export class VsmReceiverDemandPass {
       const priorityBuffer = resources.get(priority) as GPUBuffer;
       const view = input.viewIdentity;
       const state = input.viewState;
-      const submitted = this.submittedViews.get(input.resources);
-      const unchanged = state !== undefined && submitted !== undefined && submitted.view === view &&
-        state.length === submitted.state.length && state.every((value, index) => value === submitted.state[index]);
+      const priorDemand = this.committedDemand.get(demandBuffer);
+      const unchanged = state !== undefined && priorDemand !== undefined && priorDemand.view === view &&
+        state.length === priorDemand.state.length && state.every((value, index) => value === priorDemand.state[index]);
+      const reusable = unchanged && !input.accumulate && input.media === undefined &&
+        !input.transparentExecution && !this.demandDiagnostics;
+      input.resources.recordDemandReuse(command, reusable);
+      if (reusable) { return; }
+      if (effectiveVsmFilterMode(input.frame.settings ?? VSM_DEFAULT_SETTINGS) === "soft-pcss") {
+        command.clearBuffer(resources.get(minimumDepth) as GPUBuffer);
+      }
       if (!input.accumulate && !unchanged) {
         const activeBuffer = resources.get(activeWords) as GPUBuffer;
         const reset = beginNativeComputePass(command, 209, { label: "VSM/reset previous demand" });
@@ -495,6 +525,8 @@ export class VsmReceiverDemandPass {
           { binding: 6, resource: { buffer: resources.get(input.instances) as GPUBuffer } },
           { binding: 8, resource: { buffer: priorityBuffer } },
           { binding: 9, resource: { buffer: resources.get(activeWords) as GPUBuffer } },
+          { binding: 11, resource: { buffer: resources.get(minimumDepth) as GPUBuffer } },
+          { binding: 13, resource: { buffer: resources.get(spatialCoverage) as GPUBuffer } },
           ...(diagnostic === undefined
             ? []
             : [{ binding: 7, resource: { buffer: resources.get(diagnostic) as GPUBuffer } }])
@@ -546,7 +578,9 @@ export class VsmReceiverDemandPass {
                 { binding: 6, resource: { buffer: resources.get(input.instances) as GPUBuffer } },
                 { binding: 8, resource: { buffer: priorityBuffer } },
                 { binding: 9, resource: { buffer: resources.get(activeWords) as GPUBuffer } },
-                { binding: 10, resource: { buffer: geometry.residentClusters } }
+                { binding: 10, resource: { buffer: geometry.residentClusters } },
+                { binding: 11, resource: { buffer: resources.get(minimumDepth) as GPUBuffer } },
+                { binding: 13, resource: { buffer: resources.get(spatialCoverage) as GPUBuffer } }
               ]
             })
           );
@@ -567,6 +601,8 @@ export class VsmReceiverDemandPass {
               { binding: 4, resource: { buffer: demandBuffer } },
               { binding: 8, resource: { buffer: priorityBuffer } },
               { binding: 9, resource: { buffer: resources.get(activeWords) as GPUBuffer } },
+              { binding: 11, resource: { buffer: resources.get(minimumDepth) as GPUBuffer } },
+              { binding: 13, resource: { buffer: resources.get(spatialCoverage) as GPUBuffer } },
               { binding: 34, resource: { buffer: resources.get(input.media) as GPUBuffer } }
             ]
           })
@@ -581,6 +617,25 @@ export class VsmReceiverDemandPass {
       pass.setPipeline(this.coarsePipeline.requirePrepared());
       pass.dispatchWorkgroups(profile.clipLevels);
       pass.end();
+      if (effectiveVsmFilterMode(input.frame.settings ?? VSM_DEFAULT_SETTINGS) === "soft-pcss") {
+        command.copyBufferToBuffer(demandBuffer, 0, resources.get(receiverSeeds) as GPUBuffer, 0, demandBuffer.size);
+        const supportPipeline = this.supportPipeline.requirePrepared();
+        const support = beginNativeComputePass(command, 209, { label: "VSM/PCSS support dilation" });
+        support.setPipeline(supportPipeline);
+        support.setBindGroup(0, this.bindGroups.create(this.device, {
+          layout: supportPipeline.getBindGroupLayout(0),
+          entries: [
+            { binding: 3, resource: { buffer: resources.get(currentConstants) as GPUBuffer } },
+            { binding: 4, resource: { buffer: demandBuffer } },
+            { binding: 9, resource: { buffer: resources.get(activeWords) as GPUBuffer } },
+            { binding: 11, resource: { buffer: resources.get(minimumDepth) as GPUBuffer } },
+              { binding: 12, resource: { buffer: resources.get(receiverSeeds) as GPUBuffer } },
+              { binding: 13, resource: { buffer: resources.get(spatialCoverage) as GPUBuffer } }
+          ]
+        }));
+        support.dispatchWorkgroups(Math.ceil(profile.requestedPagesBytes / 4 / 64));
+        support.end();
+      }
       this.compactWords[6] = profile.virtualEntryCount;
       command.writeBuffer(
         this.compactConstants,
@@ -618,16 +673,14 @@ export class VsmReceiverDemandPass {
       }));
       merge.dispatchWorkgroupsIndirect(resources.get(activeWords) as GPUBuffer, 0);
       merge.end();
-      const owner = input.resources;
+      const owner = demandBuffer;
+      const committedState = state?.slice();
       command.onFinished.addOne(() => {
-        if (view !== undefined && state !== undefined) {
-          this.submittedViews.set(owner, { view, state });
-        } else {
-          this.submittedViews.delete(owner);
-        }
+        this.commitDemand(owner, view, committedState);
       });
     });
     produce.read(currentConstants);
+    produce.read(spatialCoverage);
     produce.read(input.camera);
     produce.read(input.depth);
     produce.read(input.visibilityKey);
@@ -640,6 +693,8 @@ export class VsmReceiverDemandPass {
       produce.read(resource);
     }
     produce.write(activeWords);
+    produce.write(receiverSeeds);
+    produce.write(minimumDepth);
     produce.write(admitted);
     produce.write(peakPriority);
     const producedDemand = produce.write(demand);
@@ -662,5 +717,13 @@ export class VsmReceiverDemandPass {
     this.constants.destroy();
     this.compactConstants.destroy();
     this.diagnosticWorkgroups?.destroy();
+  }
+
+  private readonly committedDemand = new WeakMap<GPUBuffer, { view: object; state: readonly number[] }>();
+
+  private commitDemand(buffer: GPUBuffer | null, view: object | undefined, state: readonly number[] | undefined): void {
+    if (!buffer) return;
+    if (view !== undefined && state !== undefined) this.committedDemand.set(buffer, { view, state });
+    else this.committedDemand.delete(buffer);
   }
 }

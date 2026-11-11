@@ -305,13 +305,20 @@ function compileSceneGraph(
         graph,
         bind("vsm-receiver-job", (bindings) => ({
           viewIdentity: bindings.view,
-          viewState: request.fog || bindings.vsmAccumulateViews ? undefined : [
+          viewState: request.fog || bindings.vsmAccumulateViews || temporalFilterEnabled ||
+            bindings.runtime.nativeMaterials?.publication.rasterClasses.some((route) => route.program !== null)
+            ? undefined : [
             ...bindings.camera.viewMatrix,
             bindings.camera.fovRadians, bindings.camera.aspect, bindings.camera.near, bindings.camera.far,
             bindings.sceneRevision, bindings.instanceRevision,
             bindings.vsmGeneration.generation, bindings.vsmGeneration.projectionEpoch,
             bindings.vsmGeneration.casterRevision,
             bindings.view.environment.scene.renderSourceRevision,
+            bindings.runtime.shadingPublication.revision,
+            bindings.runtime.materialPublicationRevision,
+            bindings.job.streamingRuntime?.contentRevision ?? 0,
+            bindings.job.sseThreshold,
+            ...bindings.camera.projectionMatrix,
             ...vsmFrame.lightView, ...vsmFrame.clipOriginExtent.flat(),
             vsmFrame.settings?.filterMode === "point" ? 0 :
               vsmFrame.settings?.filterMode === "soft-pcss" ? 2 : 1,
@@ -348,6 +355,7 @@ function compileSceneGraph(
           generation: bindings.vsmFrame!.generation,
           filterNoiseWordOffset: bindings.finalPixelLighting!.plan.filterNoiseOffset / 4,
           accumulate: !bindings.vsmFirstView,
+          temporal: temporalFilterEnabled,
           filterPhase: temporalFilterEnabled ? bindings.frameIndex % VSM_FILTER_NOISE_PHASES : 0
         }))
       )
@@ -496,7 +504,10 @@ function compileSceneGraph(
         bind("vsm-atlas-job", (bindings) => ({
           meshletWork: shadow.meshletWork,
           meshletBounds: shadow.meshletBounds,
-          workCapacity: bindings.job.prepared.shadowGeometry!.execution.capacity.refs,
+          workCapacity: Math.max(1, Math.min(
+            bindings.job.prepared.shadowGeometry!.execution.capacity.refs,
+            bindings.job.prepared.shadowGeometry!.execution.plan.clusterBound
+          )),
           publication: {
             runtime: bindings.runtime,
             assets: bindings.job.assets,

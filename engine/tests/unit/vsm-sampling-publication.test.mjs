@@ -31,6 +31,7 @@ function fixture() {
     imports = [],
     callbacks = [];
   const descriptorBuffer = { size: 1579008 };
+  const spatialBuffer = { size: 32768 };
   const buffers = new Map([
     [1, { size: 512 }],
     [2, { size: 1579008 }],
@@ -62,9 +63,10 @@ function fixture() {
   const resources = {
     samplingDescriptorEpoch: 1,
     getBuffer(name) {
-      assert.equal(name, "samplingDescriptors");
-      return descriptorBuffer;
+      assert.ok(["samplingDescriptors", "spatialCoverage"].includes(name));
+      return name === "samplingDescriptors" ? descriptorBuffer : spatialBuffer;
     },
+    spatialUpdated() { return false; },
   };
   const input = {
     resources,
@@ -109,8 +111,8 @@ test("sampling publication updates the persistent descriptor owner after content
   assert.equal(vsmSamplingDescriptorCount(128, 6), 98688);
   assert.equal(vsmSamplingDescriptorCount(17, 2), 2 * (17 * 17 + 4));
   const result = owner.addToGraph(f.graph, f.input);
-  assert.deepEqual(f.reads, [1, 2, 3]);
-  assert.equal(f.imports.length, 1);
+  assert.deepEqual(f.reads, [1, f.imports[1].id, 2, 3]);
+  assert.equal(f.imports.length, 2);
   assert.equal(f.imports[0].buffer.size, 1579008);
   assert.deepEqual(
     f.writes.map((write) => write.id),
@@ -125,6 +127,9 @@ test("sampling publication updates the persistent descriptor owner after content
   assert.deepEqual(retry.dispatches, [1542, 49, 1], "an unsubmitted initialization must retry");
   retry.submit();
   assert.deepEqual(f.encode().dispatches, [49], "submitted descriptors only process mutations");
+  f.resources.spatialUpdated = () => true;
+  assert.deepEqual(f.encode().dispatches, [1542, 49], "spatial changes refresh descriptors even without depth mutations");
+  f.resources.spatialUpdated = () => false;
   f.resources.samplingDescriptorEpoch++;
   assert.deepEqual(f.encode().dispatches, [1542, 49, 1], "a new resource epoch must initialize completely");
   owner.destroy();

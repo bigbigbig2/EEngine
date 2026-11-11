@@ -30,12 +30,13 @@ export function vsmSamplingDescriptorCount(pages: number, levels: number): numbe
  * CPU initialization bookkeeping advances only on submit, never on abort. */
 export class VsmSamplingPublicationPass {
   async preparePipelines(): Promise<void> {
-    await Promise.all([this.pipeline.prepare(), this.initialize.prepare(), this.finish.prepare()]);
+    await Promise.all([this.pipeline.prepare(), this.initialize.prepare(), this.refresh.prepare(), this.finish.prepare()]);
   }
 
   private readonly layout: GPUBindGroupLayout;
   private readonly pipeline: PreparedComputePipeline;
   private readonly initialize: PreparedComputePipeline;
+  private readonly refresh: PreparedComputePipeline;
   private readonly finish: PreparedComputePipeline;
   private readonly groups = new GpuBindGroupCache();
   private destroyed = false;
@@ -51,7 +52,8 @@ export class VsmSamplingPublicationPass {
         },
         { binding: 1, visibility: GPUShaderStage.COMPUTE, buffer: { type: "read-only-storage" } },
         { binding: 2, visibility: GPUShaderStage.COMPUTE, buffer: { type: "storage" } },
-        { binding: 3, visibility: GPUShaderStage.COMPUTE, buffer: { type: "storage" } }
+        { binding: 3, visibility: GPUShaderStage.COMPUTE, buffer: { type: "storage" } },
+        { binding: 4, visibility: GPUShaderStage.COMPUTE, buffer: { type: "read-only-storage" } }
       ]
     });
     this.pipeline = new PreparedComputePipeline(device, {
@@ -68,6 +70,10 @@ export class VsmSamplingPublicationPass {
       label: "VSM/initialize persistent descriptors",
       layout,
       compute: { module, entryPoint: "main", constants: { initialize: 1 } }
+    });
+    this.refresh = new PreparedComputePipeline(device, {
+      label: "VSM/refresh spatial descriptor flags", layout,
+      compute: { module, entryPoint: "main", constants: { refresh_spatial: 1 } }
     });
     this.finish = new PreparedComputePipeline(device, {
       label: "VSM/finish descriptor initialization",
@@ -120,6 +126,7 @@ export class VsmSamplingPublicationPass {
       input.resources.getBuffer("samplingDescriptors")!
     );
     let output = persistent;
+    const spatial = graph.import_resource("VSM/descriptor spatial coverage", { kind: "imported" }, input.resources.getBuffer("spatialCoverage")!);
     const publish = graph.add("VSM/sampling descriptor publication", input, (data, resources, context) => {
       if (this.destroyed) {
         throw new Error("VSM sampling publication was destroyed before encoding");
@@ -135,7 +142,8 @@ export class VsmSamplingPublicationPass {
               buffer: resources.get(output) as GPUBuffer
             }
           },
-          { binding: 3, resource: { buffer: resources.get(data.mutations) as GPUBuffer } }
+          { binding: 3, resource: { buffer: resources.get(data.mutations) as GPUBuffer } },
+          { binding: 4, resource: { buffer: resources.get(spatial) as GPUBuffer } }
         ]
       });
       const pass = beginNativeComputePass((context.encoder as GPUCommandContext), 210, {
@@ -146,6 +154,10 @@ export class VsmSamplingPublicationPass {
       const initialize = this.initializedEpochs.get(descriptorBuffer) !== epoch;
       if (initialize) {
         pass.setPipeline(this.initialize.requirePrepared());
+        pass.setBindGroup(0, group);
+        pass.dispatchWorkgroups(groups);
+      } else if (data.resources.spatialUpdated(context.encoder as GPUCommandContext)) {
+        pass.setPipeline(this.refresh.requirePrepared());
         pass.setBindGroup(0, group);
         pass.dispatchWorkgroups(groups);
       }
@@ -162,6 +174,7 @@ export class VsmSamplingPublicationPass {
       pass.end();
     });
     publish.read(input.constants);
+    publish.read(spatial);
     publish.read(input.pageTable);
     // The version is an ordering product: never use allocation as content-ready.
     publish.read(input.contentVersion);

@@ -254,7 +254,8 @@ export class VsmAllocatePagesPass {
           0,
           VSM_RESIDENCY_CONSTANT_BYTES
         );
-        command.clearBuffer(owner.getBuffer("admissionStatistics")!);
+        const reuseAdmission = owner.reusesDemand(command);
+        if (!reuseAdmission) command.clearBuffer(owner.getBuffer("admissionStatistics")!);
         command.clearBuffer(owner.overflowCounters!, 0, 16);
         const pass = beginNativeComputePass(command, 198, {
           label: "VSM/complete demand and ordered residency"
@@ -271,11 +272,13 @@ export class VsmAllocatePagesPass {
             pass.dispatchWorkgroups(groups);
           }
         };
-        encode("histogram", 1, 0, true);
-        encode("cutoff");
-        encode("count_admitted", 1, 0, true);
-        encode("prefix_admitted");
-        encode("admit", 1, 0, true);
+        if (!reuseAdmission) {
+          encode("histogram", 1, 0, true);
+          encode("cutoff");
+          encode("count_admitted", 1, 0, true);
+          encode("prefix_admitted");
+          encode("admit", 1, 0, true);
+        }
         encode("touch", 1, VSM_RESIDENCY_INDIRECT.requests);
         encode("prefix_misses");
         encode("collect_slots", 1, VSM_RESIDENCY_INDIRECT.collectSlots);

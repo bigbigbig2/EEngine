@@ -1,11 +1,12 @@
 import { VSM_PARAMETERS_WORD, VSM_CONTROL_WORD, VSM_IDENTITY_BYTE_OFFSET, VSM_DEPTH_RANGE_BYTE_OFFSET,
-  VSM_PROJECTION_CONSTANT_BYTES, VSM_SELECTOR_WORD } from "../../.test-dist/gpu/GpuVsmProjectionAbi.js";
+  VSM_PROJECTION_CONSTANT_BYTES, VSM_SELECTOR_WORD, VSM_PCSS_PROJECTION_WORD } from "../../.test-dist/gpu/GpuVsmProjectionAbi.js";
 import test from "node:test";
 import assert from "node:assert/strict";
 import { VSM_DEFAULT_SETTINGS, resolveVsmSettings } from "../../.test-dist/render/vsm/VsmSettings.js";
 import { buildVsmDirectionalFrameConstants } from "../../.test-dist/render/vsm/VsmProjection.js";
 import { packVsmSamplingConstants } from "../../.test-dist/render/vsm/VsmReceiverDemandPass.js";
 import { VsmGeneration } from "../../.test-dist/render/vsm/VsmGeneration.js";
+import { packVsmTemporalControl } from "../../.test-dist/gpu/GpuVsmFilterAbi.js";
 
 const resources = {
   profile: "vsm-directional-high",
@@ -40,7 +41,7 @@ test("default stable-pcf has 9-tap Castano kernel, a bounded level transition an
     words = new Uint32Array(bytes);
   assert.deepEqual(Array.from(floats.subarray(VSM_PARAMETERS_WORD, VSM_PARAMETERS_WORD + 4)), [1, 1, Math.fround(0.16), 1]);
   assert.equal(words[VSM_CONTROL_WORD + 2], 1);
-  assert.equal(words[VSM_CONTROL_WORD + 3], 1);
+  assert.equal(words[VSM_CONTROL_WORD + 3], 64);
   assert.deepEqual(Array.from(words.subarray(VSM_IDENTITY_BYTE_OFFSET / 4, VSM_IDENTITY_BYTE_OFFSET / 4 + 4)), [43, 19, 0, 2048]);
   assert.equal(bytes.byteLength, VSM_PROJECTION_CONSTANT_BYTES);
   assert.equal(frame().clipOriginExtent[0][2], 4);
@@ -52,6 +53,15 @@ test("distance profile is camera-centered and preserves effective finest texel",
   assert.equal(value.clipOriginExtent[1][3], 32/16384);
   assert.ok(value.clipOriginExtent.at(-1)[2] >= 32*32);
   assert.deepEqual(Array.from(new Float32Array(packed(VSM_DEFAULT_SETTINGS)).subarray(VSM_SELECTOR_WORD,VSM_SELECTOR_WORD+4)),[0,0,0,1]);
+});
+
+test("PCSS reference projection is explicit and independent of cache depth and clip extent scale", () => {
+  const initial = new Float32Array(packed(VSM_DEFAULT_SETTINGS));
+  const resized = new Float32Array(packed(resolveVsmSettings(VSM_DEFAULT_SETTINGS, { clipExtentScale: 2 })));
+  assert.deepEqual(Array.from(initial.slice(VSM_PCSS_PROJECTION_WORD, VSM_PCSS_PROJECTION_WORD + 4)),
+    [256, Math.fround(0.512), 512, 1]);
+  assert.deepEqual(Array.from(initial.slice(VSM_PCSS_PROJECTION_WORD, VSM_PCSS_PROJECTION_WORD + 4)),
+    Array.from(resized.slice(VSM_PCSS_PROJECTION_WORD, VSM_PCSS_PROJECTION_WORD + 4)));
 });
 
 test("all kernels retain projection/depth identity and disk offsets stay within rasterized gutter", () => {
@@ -91,6 +101,26 @@ test("stable-pcf and soft-pcss operate without requiring an external noise publi
   });
   assert.equal(new Uint32Array(bytes)[VSM_CONTROL_WORD + 2], 1);
   assert.equal(new Uint32Array(bytes)[VSM_IDENTITY_BYTE_OFFSET / 4 + 3], 0);
+});
+
+test("temporal phase zero stays temporal and wraps independently of generation and publication identity", () => {
+  for (const phase of [0, 1, 63, 64, 127, 128]) {
+    for (const temporal of [false, true]) {
+      const data = packVsmSamplingConstants({
+        resources, frame: frame(), width: 16, height: 16,
+        generation: 7, filterPhase: phase, temporal,
+      });
+      const words = new Uint32Array(data);
+      assert.equal(words[VSM_CONTROL_WORD + 3], temporal ? 1 + phase % 64 : 0);
+      assert.equal(words[VSM_CONTROL_WORD + 1], 7);
+      assert.deepEqual(Array.from(words.subarray(VSM_IDENTITY_BYTE_OFFSET / 4, VSM_IDENTITY_BYTE_OFFSET / 4 + 2)), [43, 19]);
+    }
+  }
+  const data = packVsmSamplingConstants({ resources, frame: frame(), width: 16, height: 16, generation: 7, filterPhase: 0 });
+  assert.equal(new Uint32Array(data)[VSM_CONTROL_WORD + 3], 1);
+  for (const phase of [-1, 0.5, NaN, Infinity, Number.MAX_SAFE_INTEGER + 1]) {
+    assert.throws(() => packVsmTemporalControl(phase, true), RangeError);
+  }
 });
 
 test("coverage changes rebuild transactionally while sampling changes do not redraw depth", () => {

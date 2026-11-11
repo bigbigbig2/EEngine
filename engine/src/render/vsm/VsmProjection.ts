@@ -8,6 +8,7 @@ import {
   VSM_IDENTITY_BYTE_OFFSET,
   VSM_SELECTOR_WORD,
   VSM_FOOTPRINT_WORD,
+  VSM_PCSS_PROJECTION_WORD,
 } from "../../gpu/GpuVsmProjectionAbi.js";
 export { VSM_PROJECTION_CONSTANT_BYTES, VSM_DEPTH_RANGE_BYTE_OFFSET, VSM_IDENTITY_BYTE_OFFSET };
 export const VSM_DEPTH_RANGE_BYTES = 16;
@@ -20,6 +21,7 @@ export interface VsmDirectionalFrameConstants {
   readonly clipOriginExtent: readonly (readonly [number, number, number, number])[];
   readonly settings?: Readonly<VsmSettings>;
   readonly cameraPosition: readonly [number, number, number];
+  readonly shadowDepthExtent?: number;
 }
 
 function normalize3(x: number, y: number, z: number): [number, number, number] {
@@ -105,6 +107,7 @@ export function buildVsmDirectionalFrameConstants(
     namespace: resources.namespace,
     settings,
     cameraPosition,
+    shadowDepthExtent: cameraFar * 2,
     lightView,
     clipOriginExtent: Object.freeze(levels)
   });
@@ -126,8 +129,14 @@ export function packVsmProjection(frame: VsmDirectionalFrameConstants): ArrayBuf
     f.set(frame.clipOriginExtent[level] ?? [0, 0, 0, 0], 16 + level * 4);
   }
   f.set([...frame.cameraPosition, (frame.settings ?? VSM_DEFAULT_SETTINGS).clipSelectionBias], VSM_SELECTOR_WORD);
-  // Future PCSS must publish its maximum footprint here before enabling taps.
   f.set([0, 0, 0, 0], VSM_FOOTPRINT_WORD);
+  const depthExtent = frame.shadowDepthExtent ?? 1000;
+  if (!Number.isFinite(depthExtent) || depthExtent <= 0) {
+    throw new RangeError("VSM PCSS projection extent must be finite and positive");
+  }
+  const lightCameraZ = frame.lightView[2]! * frame.cameraPosition[0] +
+    frame.lightView[6]! * frame.cameraPosition[1] + frame.lightView[10]! * frame.cameraPosition[2];
+  f.set([lightCameraZ + depthExtent * 0.5, depthExtent * 0.001, depthExtent, 1], VSM_PCSS_PROJECTION_WORD);
   u.set([frame.projectionEpoch, frame.namespace, 0, 0], VSM_IDENTITY_BYTE_OFFSET / 4);
   return data;
 }

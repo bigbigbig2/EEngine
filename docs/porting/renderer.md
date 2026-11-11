@@ -2702,6 +2702,52 @@ readback独立映射。不复制其框架或源码，不声称算法port/adoptio
 
 ## 2026-11-05 VSM Pipeline 优化
 
+2026-11-11后续授权实现：`vsm_filter_support`显式转换缓存reverse-Z→world gap→独立view shadow
+正距离域，保Bevy `fd98063564218bd210308675602a3e9643014c31`（MIT/Apache2）的
+`shadow_sampling.wesl::sample_shadow_map_pcss/search_for_blockers_in_shadow_map`完整8+8、最小blur与IGN。
+重新核对`crates/bevy_light/src/cascade.rs::calculate_cascade`及`bevy_pbr/src/render/shadows.wesl`
+world_to_directional_light_local输入：源near-plane原点随cascade定义，本地不冒称相同projection。
+本地统一`O=lightCameraZ+cameraFar,D=2cameraFar,epsilon=.001D`为此次授权的显式reference profile，
+半影不再依赖缓存Z边界；独立三种编码GPU输入核对同一gap/receiver得到相同blur。
+曾读取Filament固定`d45158c6f175726a33b1236858fa3948c5d8dbb5` Apache2
+`shaders/src/surface_shadowing.fs` physical distance/projectionParam处理作为边界参考；
+没有采用其PCSS样本、mip/penumbra cap或改成本地角半径算法。
+
+`vsm_spatial_coverage`是Local VSM几何产品，不是上游port或Surface history：全部authored caster
+affine AABB→每clip/mip0/5 depth/filter-support双位图→receiver非空需求、descriptor reserved资格→
+opaque/transparent共享sampler。在缺驻留但可证明为空的页跳过完整采样，未知/错误保守执行；
+新增/移除/移动/窗口/lightSize刷新、abort不发布、同submit顺序与原owner销毁。
+双位图与原子行mask是本地WebGPU glue，保完整输入/容量，不声称大密集场景保证加速。
+源许可证仍沿既有Bevy/Timberdoodle notice，当前执行记录明确独立oracle与生产结果范围。
+
+2026-11-11勘误：Lab审计发现此前本地PCSS适配增加了上游没有的“无blocker直接全亮”分支，
+且frame phase未送入IGN。重新核对下列固定Bevy revision的
+`search_for_blockers_in_shadow_map/sample_shadow_map_pcss/random_rotation_matrix` 后，
+本地 `vsm_sampling` 恢复 blocker depth0→最小blur→既有有界过滤，
+`GpuVsmFilterAbi/FrameProgramLowering/VsmReceiverDemandPass`携带phase+1；静态仍phase1。
+保8blocker+8spiral，未声称解决完整PCSS支持域；既有bounded Castano fallback仍是本地差异。
+coarse mip跨页世界texel修正是Local地址集成。独立CPU/GPU核与生产Lab消费结果见
+[修复执行](../implementation/eengine-vsm-quality-execution-2026-10.md#2026-11-11采样错误修复第一子单元)，
+不晋级整PCSS移植完成或性能资格。
+
+后续同日修复：固定Bevy上述revision的blocker `textureSampleLevel` 是linear depth，
+本地改为gather四深度插值后按receiver-plane接受/拒绝，保8 blocker与8 Jimenez旋转样本、
+min blur0.5和静态phase1；删除超过旧footprint改Castano的非donor分支。
+`GpuVsmFilterAbi::VSM_BLOCKER_OFFSETS_WGSL` 单源到receiver seed support与采样。
+Local WebGPU适配：receiver page记录最坏blur比例→8个blocker偏移矩形与全phase filter support
+→完整raw bitset→原benefit admission/coarse保留→ready跨页采样；fine缺页取实际coarse，
+没有把稀疏缺页当作有效空depth。coarse在原不同分辨率world texel上重建，非donor dense CSM数值等价声明。
+NVIDIA/Turing CPU/GPU filter数值核、negative ring/non-word-aligned clip支持域与ready coarse读取已验证，
+Lab生产接线及容量边界见当前VSM执行新增记录；不授予全场景PCSS画质/FPS资格。
+
+深度滞后是Local policy，不冒称移植：已研究固定Timberdoodle revision的
+`src/rendering/virtual_shadow_maps/vsm_state.hpp`、`vsm.inl`、`invalidate_pages.hlsl`与
+`src/shader_lib/vsm_sampling.hlsl`：其page-height-offset/原生Vulkan资源模型不同，
+未直接采用其camera/depth-offset ABI或照搬64位原子。当前保单一global reverse-Z编码与完整越界失效，
+按2幂span量化/一quantum reserve减少连续扩张；source geometry/native深度精度规则不变。
+需求复用、admission前五阶段省略、每endpoint地址复用与geometry plan chunk上界均Local工程集成，
+不伪称Bevy/Timberdoodle算法移植，也不把它们的性能作为本机结果。
+
 **Local integration / direct reuse**：固定本地基线`ca994897`。完整receiver raw bitset/score→
 `demandWords`摘要/排序list→`vsm_admission` parallel stable ranking/direct request→
 `vsm_allocate_pages::touch`融合miss counts→`vsm_demand_scan` actual admitted prefix/scatter→

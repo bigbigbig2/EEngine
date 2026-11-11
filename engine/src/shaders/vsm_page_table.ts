@@ -65,7 +65,8 @@ fn vsm_page_is_current(entry: VsmPageEntry, generation: u32) -> bool {
 
 fn vsm_floor_mod(value: i32, axis: u32) -> u32 {
   let divisor = i32(axis);
-  return u32(((value % divisor) + divisor) % divisor);
+  let remainder = value % divisor;
+  return u32(remainder + select(0, divisor, remainder < 0));
 }
 fn vsm_world_page_entry_index(level: u32, mip: u32, world: vec2i, pages: u32) -> u32 {
   let axis = vsm_storage_axis(pages, mip);

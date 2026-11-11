@@ -1,6 +1,8 @@
-import { VSM_MAX_CLIP_LEVELS } from "../gpu/GpuVsmProjectionAbi.js";
+import { VSM_MAX_CLIP_LEVELS, VSM_SPATIAL_VALID, VSM_SPATIAL_EMPTY_DEPTH, VSM_SPATIAL_EMPTY_FILTER } from "../gpu/GpuVsmProjectionAbi.js";
+import { VSM_FILTER_SUPPORT_WGSL } from "./vsm_filter_support.js";
 import {
   VSM_FILTER_MODES,
+  VSM_BLOCKER_OFFSETS_WGSL,
   type VsmFilterMode,
   VSM_FILTER_NOISE_BYTES,
   VSM_FILTER_NOISE_WIDTH,
@@ -22,12 +24,15 @@ struct VsmSamplingConstants {
   light_view: mat4x4f,
   clip_origin_extent: array<vec4f, ${VSM_MAX_CLIP_LEVELS}>,
   dimensions: vec4u, // virtual pages/axis, page size, border, atlas pages/axis
-  control: vec4u,    // clip levels, generation, filter mode, temporal flag (0=off/static, 1=on)
-  filter_params: vec4f, // angular/depth bias, clip transition ratio, light size in shadow texels
+  control: vec4u,    // clip levels, generation, filter mode, temporal control (0=static, phase+1 otherwise)
+  filter_params: vec4f, // angular/depth bias, clip transition ratio, world-space PCSS search size
   depth_range: vec4f, // GPU caster min/max Z, inverse range, validity
   identity: vec4u, // projection epoch, owner namespace, debug view, filter data word offset
   selector: vec4f, // camera world position, distance multiplier
   footprint: vec4f, // bounded maximum filter radius (texels), active radius, clip transition ratio, border
+  caster_bounds: vec4f,
+  pcss_projection: vec4f,
+  caster_depth: vec4f,
 };
 
 const VSM_QUERY_FINE: u32 = 0u;
@@ -36,6 +41,7 @@ const VSM_QUERY_MISSING: u32 = 2u;
 const VSM_QUERY_STALE: u32 = 3u;
 const VSM_QUERY_DIRTY: u32 = 4u;
 const VSM_QUERY_OUTSIDE: u32 = 5u;
+const VSM_QUERY_EMPTY: u32 = 6u;
 
 // Full identities are checked by the post-content-commit producer against the
 // current frame. Only these fields have a sampling/debug consumer (16 bytes).
@@ -65,18 +71,16 @@ export function vsmSamplingWgsl(finalPixel = false, filterMode?: VsmFilterMode):
   const stable = "return vsm_sample_castano_thirteen(query, light_xy, reference, plane_gradient);";
   const soft = /* wgsl */ `
     let light_size = vsm_constants.filter_params.w;
+    let minimum_radius = vsm_calculate_uv_offset_scale_jimenez(texel_size, 0.5);
+    let reference_margin = (abs(plane_gradient.x) + abs(plane_gradient.y)) *
+      (max(light_size / max(texel_size, 1e-5), minimum_radius) + 1.0);
+    if (reference - reference_margin >= 1.0) { return 1.0; }
     let blocker_info = vsm_search_for_blockers(query, light_xy, reference, plane_gradient, texel_size, light_size);
-    if (blocker_info.y == 0.0) {
-      return 1.0;
-    }
-    let z_blocker = blocker_info.x / blocker_info.y;
-    let safe_depth = max(reference, 1e-3);
-    let blur_size = max((z_blocker - reference) * light_size / safe_depth, 0.5);
-    let filter_radius_texels = vsm_calculate_uv_offset_scale_jimenez(texel_size, blur_size);
-    if (!(filter_radius_texels > vsm_constants.footprint.x && vsm_constants.footprint.x > 0.0)) {
-      return vsm_sample_jimenez_fourteen(query, light_xy, reference, plane_gradient,
-        pixel_xy, texel_size, blur_size, temporal);
-    }
+    let gap_world = blocker_info.x / max(blocker_info.y, 1.0);
+    let light_z = vsm_constants.depth_range.y - reference / vsm_constants.depth_range.z;
+    let blur_size = vsm_pcss_blur(gap_world, light_z, light_size, vsm_constants.pcss_projection);
+    return vsm_sample_jimenez_fourteen(query, light_xy, reference, plane_gradient,
+      pixel_xy, texel_size, blur_size, temporal);
 `;
   const filter =
     filterMode === "point"
@@ -84,7 +88,7 @@ export function vsmSamplingWgsl(finalPixel = false, filterMode?: VsmFilterMode):
       : filterMode === "stable-pcf"
         ? stable
         : filterMode === "soft-pcss"
-          ? soft + stable
+          ? soft
           : `let mode = vsm_constants.control.z;
   if (mode == ${VSM_FILTER_MODES.point}u) { ${point} }
   if (mode == ${VSM_FILTER_MODES["soft-pcss"]}u) { ${soft} }
@@ -93,6 +97,7 @@ export function vsmSamplingWgsl(finalPixel = false, filterMode?: VsmFilterMode):
   const descriptor = finalPixel ? "final_pixel_vsm_descriptor(index)" : "vsm_sampling_descriptors[index]";
   return /* wgsl */ `
 ${VSM_SAMPLING_TYPES_WGSL}
+${VSM_FILTER_SUPPORT_WGSL}
 
 struct VsmPageQuery {
   entry: VsmPageEntry,
@@ -100,6 +105,24 @@ struct VsmPageQuery {
   status: u32,
   target_status: u32,
 };
+
+struct VsmFilterContext {
+  receiver: vec2f,
+  base: vec2i,
+  world_texel: f32,
+};
+var<private> vsm_filter_context: VsmFilterContext;
+
+fn vsm_prepare_filter_context(query: VsmPageQuery, light_xy: vec2f) {
+  let size = vsm_constants.dimensions.y;
+  let stride = size + 2u * vsm_constants.dimensions.z;
+  let texel = vsm_constants.clip_origin_extent[query.level].z /
+    f32(max(1u, vsm_constants.dimensions.x >> query.entry.mip) * size);
+  vsm_filter_context = VsmFilterContext(
+    vsm_page_local_uv(light_xy, query.level, query.entry.mip) * f32(size),
+    vec2i(vec2u(query.entry.slot_x * stride + vsm_constants.dimensions.z,
+      query.entry.slot_y * stride + vsm_constants.dimensions.z)), texel);
+}
 
 fn vsm_zero_entry() -> VsmPageEntry {
   return VsmPageEntry(0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0, 0, 0u, 0u);
@@ -123,9 +146,21 @@ fn vsm_lookup(level: u32, light_xy: vec2f, mip: u32) -> VsmPageQuery {
   }
   let descriptor = ${descriptor};
   let entry = VsmPageEntry(descriptor.slot_x, descriptor.slot_y, mip, 0u,
-    0u, 0u, 0u, 0u, 0, 0, 0u, 0u);
-  let status = descriptor.status;
+    0u, 0u, 0u, 0u, 0, 0, 0u, descriptor.reserved);
+  let empty = (descriptor.reserved & ${VSM_SPATIAL_VALID | VSM_SPATIAL_EMPTY_FILTER}u) == ${VSM_SPATIAL_VALID | VSM_SPATIAL_EMPTY_FILTER}u;
+  let status = select(descriptor.status, VSM_QUERY_EMPTY, empty);
   return VsmPageQuery(entry, level, status, status);
+}
+
+fn vsm_lookup_tap(query: VsmPageQuery, light_xy: vec2f) -> VsmPageQuery {
+  let direct = vsm_lookup(query.level, light_xy, query.entry.mip);
+  if ((direct.entry.reserved_2 & ${VSM_SPATIAL_VALID | VSM_SPATIAL_EMPTY_DEPTH}u) == ${VSM_SPATIAL_VALID | VSM_SPATIAL_EMPTY_DEPTH}u) { return direct; }
+  if (direct.status == VSM_QUERY_FINE || direct.status == VSM_QUERY_COARSE) { return direct; }
+  for (var level = query.level; level < vsm_constants.control.x; level++) {
+    let coarse = vsm_lookup(level, light_xy, 5u);
+    if (coarse.status == VSM_QUERY_COARSE) { return coarse; }
+  }
+  return direct;
 }
 
 fn vsm_query_directional(light_xy: vec2f, distance: f32) -> VsmPageQuery {
@@ -134,7 +169,7 @@ fn vsm_query_directional(light_xy: vec2f, distance: f32) -> VsmPageQuery {
     return VsmPageQuery(vsm_zero_entry(), 0u, VSM_QUERY_OUTSIDE, VSM_QUERY_OUTSIDE);
   }
   let fine = vsm_lookup(selected, light_xy, 0u);
-  if (fine.status == VSM_QUERY_FINE) {
+  if (fine.status == VSM_QUERY_FINE || fine.status == VSM_QUERY_EMPTY) {
     return fine;
   }
   for (var level = selected + 1u; level < min(VSM_CLIP_LEVELS, vsm_constants.control.x); level++) {
@@ -179,16 +214,7 @@ fn vsm_depth_visibility(stored: f32, reference: f32) -> f32 {
   return select(1.0, 0.0, stored > 0.0 && stored > reference);
 }
 
-const D3D_SAMPLE_POINT_POSITIONS = array<vec2f, 8>(
-  vec2f( 0.125, -0.375),
-  vec2f(-0.125,  0.375),
-  vec2f( 0.625,  0.125),
-  vec2f(-0.375, -0.625),
-  vec2f(-0.625,  0.625),
-  vec2f(-0.875, -0.125),
-  vec2f( 0.375,  0.875),
-  vec2f( 0.875, -0.875),
-);
+${VSM_BLOCKER_OFFSETS_WGSL}
 
 const SPIRAL_OFFSETS = array<vec2f, 8>(
   vec2f(-0.7071,  0.7071),
@@ -220,20 +246,20 @@ fn vsm_sample_depth_offset(query: VsmPageQuery, light_xy: vec2f, offset_texels: 
   let size = vsm_constants.dimensions.y;
   let border = vsm_constants.dimensions.z;
   let stride = size + border * 2u;
-  let local_uv = vsm_page_local_uv(light_xy, query.level, query.entry.mip);
-  let receiver = local_uv * f32(size);
+  let receiver = vsm_filter_context.receiver;
   let tap_texel = receiver + offset_texels;
   if (tap_texel.x >= -f32(border) && tap_texel.x < f32(size + border) &&
       tap_texel.y >= -f32(border) && tap_texel.y < f32(size + border)) {
-    let base = vec2i(vec2u(query.entry.slot_x * stride + border, query.entry.slot_y * stride + border));
+    let base = vsm_filter_context.base;
     let coord = vec2i(floor(tap_texel));
     return textureLoad(vsm_atlas_depth, base + coord, 0);
   }
-  let extent = vsm_constants.clip_origin_extent[query.level].z;
-  let world_texel = extent / f32(vsm_constants.dimensions.x * size);
+  let world_texel = vsm_filter_context.world_texel;
   let tap_light = light_xy + offset_texels * world_texel;
-  let cross_query = vsm_lookup(query.level, tap_light, query.entry.mip);
+  let cross_query = vsm_lookup_tap(query, tap_light);
+  if ((cross_query.entry.reserved_2 & ${VSM_SPATIAL_VALID | VSM_SPATIAL_EMPTY_DEPTH}u) == ${VSM_SPATIAL_VALID | VSM_SPATIAL_EMPTY_DEPTH}u) { return 0.0; }
   if (cross_query.status != VSM_QUERY_FINE && cross_query.status != VSM_QUERY_COARSE) {
+    vsm_sampling_complete = false;
     return 0.0;
   }
   let target_uv = vsm_page_local_uv(tap_light, cross_query.level, cross_query.entry.mip);
@@ -251,7 +277,7 @@ fn vsm_bilinear_tap(query: VsmPageQuery, light_xy: vec2f, tap_texels: vec2f,
   let point = tap_texels - vec2f(0.5);
   if (point.x >= -f32(border) && point.x <= f32(size + border) - 2.0 &&
       point.y >= -f32(border) && point.y <= f32(size + border) - 2.0) {
-    let base = vec2i(vec2u(query.entry.slot_x * stride + border, query.entry.slot_y * stride + border));
+    let base = vsm_filter_context.base;
     let lower = floor(point);
     let fraction = fract(point);
     let uv = (vec2f(base) + lower + vec2f(1.0)) / vec2f(textureDimensions(vsm_atlas_depth));
@@ -270,6 +296,34 @@ fn vsm_bilinear_tap(query: VsmPageQuery, light_xy: vec2f, tap_texels: vec2f,
   }
   let lower = floor(point);
   let fraction = fract(point);
+  let outside_source = any(lower >= vec2f(f32(size + border))) ||
+    any(lower + vec2f(1.0) < vec2f(-f32(border)));
+  if (outside_source) {
+    let offset = tap_texels - receiver;
+    let tap_light = light_xy + offset * vsm_filter_context.world_texel;
+    let target_query = vsm_lookup_tap(query, tap_light);
+    if ((target_query.entry.reserved_2 & ${VSM_SPATIAL_VALID | VSM_SPATIAL_EMPTY_FILTER}u) == ${VSM_SPATIAL_VALID | VSM_SPATIAL_EMPTY_FILTER}u) { return 1.0; }
+    if (target_query.status == VSM_QUERY_FINE || target_query.status == VSM_QUERY_COARSE) {
+      let target_receiver = vsm_page_local_uv(tap_light, target_query.level, target_query.entry.mip) * f32(size);
+      let target_point = target_receiver - vec2f(0.5);
+      if (all(target_point >= vec2f(0.0)) && all(target_point <= vec2f(f32(size) - 2.0))) {
+        let base = vec2u(target_query.entry.slot_x, target_query.entry.slot_y) * stride + vec2u(border);
+        let target_lower = floor(target_point);
+        let uv = (vec2f(base) + target_lower + vec2f(1.0)) / vec2f(textureDimensions(vsm_atlas_depth));
+        let depths = textureGather(vsm_atlas_depth, vsm_atlas_sampler, uv).wzxy;
+        let target_world_texel = vsm_constants.clip_origin_extent[target_query.level].z /
+          f32(max(1u, vsm_constants.dimensions.x >> target_query.entry.mip) * size);
+        let gradient = plane_gradient * (target_world_texel / vsm_filter_context.world_texel);
+        let lower_reference = reference + dot(offset, plane_gradient) +
+          dot(target_lower + vec2f(0.5) - target_receiver, gradient);
+        let references = lower_reference + vec4f(0.0, gradient.x, gradient.y, gradient.x + gradient.y);
+        let visible = vec4f(vsm_depth_visibility(depths.x, references.x), vsm_depth_visibility(depths.y, references.y),
+          vsm_depth_visibility(depths.z, references.z), vsm_depth_visibility(depths.w, references.w));
+        let target_fraction = fract(target_point);
+        return mix(mix(visible.x, visible.y, target_fraction.x), mix(visible.z, visible.w, target_fraction.x), target_fraction.y);
+      }
+    }
+  }
   var depths: vec4f;
   for (var corner = 0u; corner < 4u; corner++) {
     let offset = vec2f(f32(corner & 1u), f32(corner >> 1u)) + vec2f(0.5);
@@ -290,9 +344,7 @@ fn vsm_bilinear_tap(query: VsmPageQuery, light_xy: vec2f, tap_texels: vec2f,
 
 fn vsm_sample_castano_thirteen(query: VsmPageQuery, light_xy: vec2f,
   reference: f32, plane_gradient: vec2f) -> f32 {
-  let size = vsm_constants.dimensions.y;
-  let local_uv = vsm_page_local_uv(light_xy, query.level, query.entry.mip);
-  let receiver = local_uv * f32(size);
+  let receiver = vsm_filter_context.receiver;
   var base_uv = floor(receiver + vec2f(0.5));
   let s = receiver.x + 0.5 - base_uv.x;
   let t = receiver.y + 0.5 - base_uv.y;
@@ -338,14 +390,48 @@ fn vsm_search_for_blockers(query: VsmPageQuery, light_xy: vec2f,
   var sum = vec2f(0.0);
   for (var i = 0u; i < 8u; i++) {
     let offset = D3D_SAMPLE_POINT_POSITIONS[i] * search_radius_texels;
-    let stored = vsm_sample_depth_offset(query, light_xy, offset);
+    let stored = vsm_bilinear_depth(query, light_xy, offset);
     let sample_ref = reference + dot(offset, plane_gradient);
     if (stored > 0.0 && stored > sample_ref) {
-      sum.x += stored;
+      sum.x += (stored - reference) / vsm_constants.depth_range.z;
       sum.y += 1.0;
     }
   }
   return sum;
+}
+
+fn vsm_bilinear_depth(query: VsmPageQuery, light_xy: vec2f, offset: vec2f) -> f32 {
+  let point = vsm_filter_context.receiver + offset - vec2f(0.5);
+  let lower = floor(point);
+  let fraction = fract(point);
+  let size = vsm_constants.dimensions.y;
+  let border = f32(vsm_constants.dimensions.z);
+  var depths: vec4f;
+  if (all(point >= vec2f(-border)) && all(point <= vec2f(f32(size) + border - 2.0))) {
+    let uv = (vec2f(vsm_filter_context.base) + lower + vec2f(1.0)) / vec2f(textureDimensions(vsm_atlas_depth));
+    depths = textureGather(vsm_atlas_depth, vsm_atlas_sampler, uv).wzxy;
+  } else {
+    let tap_light = light_xy + offset * vsm_filter_context.world_texel;
+    let cross = vsm_lookup_tap(query, tap_light);
+    let outside_source = any(lower >= vec2f(f32(size) + border)) || any(lower + vec2f(1.0) < vec2f(-border));
+    if (outside_source && (cross.entry.reserved_2 & ${VSM_SPATIAL_VALID | VSM_SPATIAL_EMPTY_FILTER}u) == ${VSM_SPATIAL_VALID | VSM_SPATIAL_EMPTY_FILTER}u) { return 0.0; }
+    if (outside_source && (cross.status == VSM_QUERY_FINE || cross.status == VSM_QUERY_COARSE)) {
+      let target_point = vsm_page_local_uv(tap_light, cross.level, cross.entry.mip) * f32(size) - vec2f(0.5);
+      if (all(target_point >= vec2f(0.0)) && all(target_point <= vec2f(f32(size) - 2.0))) {
+        let stride = size + 2u * vsm_constants.dimensions.z;
+        let base = vec2u(cross.entry.slot_x, cross.entry.slot_y) * stride + vec2u(vsm_constants.dimensions.z);
+        let uv = (vec2f(base) + floor(target_point) + vec2f(1.0)) / vec2f(textureDimensions(vsm_atlas_depth));
+        let gathered = textureGather(vsm_atlas_depth, vsm_atlas_sampler, uv).wzxy;
+        let target_fraction = fract(target_point);
+        return mix(mix(gathered.x, gathered.y, target_fraction.x), mix(gathered.z, gathered.w, target_fraction.x), target_fraction.y);
+      }
+    }
+    for (var corner = 0u; corner < 4u; corner++) {
+      let center = lower + vec2f(f32(corner & 1u), f32(corner >> 1u)) + vec2f(0.5);
+      depths[corner] = vsm_sample_depth_offset(query, light_xy, center - vsm_filter_context.receiver);
+    }
+  }
+  return mix(mix(depths.x, depths.y, fraction.x), mix(depths.z, depths.w, fraction.x), fraction.y);
 }
 
 fn vsm_calculate_uv_offset_scale_jimenez(texel_size: f32, blur_size: f32) -> f32 {
@@ -356,12 +442,11 @@ fn vsm_calculate_uv_offset_scale_jimenez(texel_size: f32, blur_size: f32) -> f32
 fn vsm_sample_jimenez_fourteen(query: VsmPageQuery, light_xy: vec2f,
   reference: f32, plane_gradient: vec2f, pixel_xy: vec2f, texel_size: f32,
   blur_size: f32, temporal: bool) -> f32 {
-  let rotation_matrix = vsm_random_rotation_matrix(pixel_xy, vsm_constants.control.y, temporal);
+  let phase = vsm_constants.control.w - min(vsm_constants.control.w, 1u);
+  let rotation_matrix = vsm_random_rotation_matrix(pixel_xy, phase, temporal);
   let filter_radius_texels = vsm_calculate_uv_offset_scale_jimenez(texel_size, blur_size);
 
-  let size = vsm_constants.dimensions.y;
-  let local_uv = vsm_page_local_uv(light_xy, query.level, query.entry.mip);
-  let receiver = local_uv * f32(size);
+  let receiver = vsm_filter_context.receiver;
 
   var sum = 0.0;
   for (var i = 0u; i < 8u; i++) {
@@ -391,6 +476,8 @@ fn vsm_clip_transition_weight(distance: f32, level: u32) -> f32 {
 
 fn vsm_sample_query(query: VsmPageQuery, light_xy: vec2f, normal_ws: vec3f,
   reference_depth: f32, angular_bias: f32, pixel_xy: vec2f, temporal: bool) -> f32 {
+  if (query.status == VSM_QUERY_EMPTY) { return 1.0; }
+  vsm_prepare_filter_context(query, light_xy);
   let extent = vsm_constants.clip_origin_extent[query.level].z;
   let texel_size = extent / f32(vsm_constants.dimensions.x * vsm_constants.dimensions.y) *
     exp2(f32(query.entry.mip));
@@ -401,15 +488,18 @@ fn vsm_sample_query(query: VsmPageQuery, light_xy: vec2f, normal_ws: vec3f,
 }
 
 var<private> vsm_visibility_qualified: bool;
+var<private> vsm_sampling_complete: bool;
 fn vsm_sample_directional(position_ws: vec3f, normal_ws: vec3f,
   incident: GpuPrimitiveTypeTable, receiver: ${finalPixel ? "vec2u" : "vec2f"}) -> f32 {
   vsm_visibility_qualified = false;
+  vsm_sampling_complete = true;
   if (vsm_constants.depth_range.w == 0.0) {
     return 1.0;
   }
   let light = (vsm_constants.light_view * vec4f(position_ws, 1.0)).xyz;
   let distance = length(position_ws - vsm_constants.selector.xyz);
   let query = vsm_query_directional(light.xy, distance);
+  if (query.status == VSM_QUERY_EMPTY) { vsm_visibility_qualified = true; return 1.0; }
   if (query.status != VSM_QUERY_FINE && query.status != VSM_QUERY_COARSE) {
     return 1.0;
   }
@@ -427,6 +517,7 @@ fn vsm_sample_directional(position_ws: vec3f, normal_ws: vec3f,
   for (var endpoint = 0u; endpoint < 2u; endpoint++) {
     let filtered = vsm_sample_query(endpoint_query, light.xy, normal_ws,
       reference_depth, angular_bias, pixel_xy, temporal);
+    vsm_visibility_qualified = vsm_visibility_qualified && vsm_sampling_complete;
     if (endpoint != 0u) {
       return mix(current, filtered, blend);
     }
@@ -439,7 +530,7 @@ fn vsm_sample_directional(position_ws: vec3f, normal_ws: vec3f,
       return current;
     }
     endpoint_query = vsm_lookup(query.level + 1u, light.xy, 0u);
-    if (endpoint_query.status != VSM_QUERY_FINE) {
+    if (endpoint_query.status != VSM_QUERY_FINE && endpoint_query.status != VSM_QUERY_EMPTY) {
       return current;
     }
   }
@@ -454,6 +545,9 @@ fn vsm_debug_color(position_ws: vec3f, receives_shadow: bool, visibility: f32) -
   let distance = length(position_ws - vsm_constants.selector.xyz);
   let query = vsm_query_directional(light.xy, distance);
   let mode = vsm_constants.identity.z;
+  if (query.status == VSM_QUERY_EMPTY) {
+    return select(vec3f(0.0, 0.6, 0.6), vec3f(visibility), mode == 1u);
+  }
   if (mode == 3u) {
     switch query.status {
       case VSM_QUERY_FINE: { return vec3f(0.05, 0.85, 0.15); }
