@@ -3,6 +3,7 @@ import { join, resolve, relative } from "node:path";
 import { fileURLToPath } from "node:url";
 import { randomUUID } from "node:crypto";
 import { nativeCook } from "./cook.mjs";
+import { copyImagePayloads } from "../image-payloads.mjs";
 import { readImageTextureDirectory } from "../../.test-dist/assets/ImageTextureProduct.js";
 import {
   contentHash,
@@ -18,7 +19,7 @@ import { retireSuccessfulImageJob } from "./scratch.mjs";
 /** The evaluator is the actual offline GPU/metric host, never runtime code.
  * It must evaluate all mips, exact bytes, neighboring cells and final material
  * probes and expose a full immutable environment identity before any cache hit. */
-export async function optimizeImage(request, output, evaluator, { trace = null, signal, onCandidate } = {}) {
+export async function optimizeImage(request, output, evaluator, { trace = null, signal, onCandidate, execution } = {}) {
   const environment = await evaluator.identity();
   const canonical = contentHash(
     stableJson(
@@ -63,7 +64,8 @@ export async function optimizeImage(request, output, evaluator, { trace = null, 
       const product = await nativeCook(
         { ...request, cellSize: candidate.cell ?? request.cellSize },
         directory,
-        { quality: candidate.quality, speed: candidate.speed }
+        { quality: candidate.quality, speed: candidate.speed },
+        execution
       );
       const encodeMs = performance.now() - started;
       const commands = await readFile(join(directory, "commands.json"));
@@ -129,14 +131,7 @@ export async function optimizeImage(request, output, evaluator, { trace = null, 
   // published; candidates remain local search artifacts, never extra downloads.
   const chosen = join(root, report.selected.directory);
   const product = readImageTextureDirectory(await readFile(join(chosen, "directory.json")));
-  for (const item of product.items) {
-    const bytes = await readFile(join(chosen, `${item.sha256}.blob`));
-    if (bytes.length !== item.bytes || contentHash(bytes) !== item.sha256)
-      throw new Error("Chosen payload changed before publication");
-    const pending = join(root, `${item.sha256}-${randomUUID()}.tmp`);
-    await writeFile(pending, bytes, { flag: "wx" });
-    await rename(pending, join(root, `${item.sha256}.blob`));
-  }
+  await copyImagePayloads(chosen, root);
   const summary = JSON.parse(
     JSON.stringify({
       schemaVersion: 1,

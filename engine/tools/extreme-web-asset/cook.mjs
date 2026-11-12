@@ -1,10 +1,11 @@
 import { spawn } from "node:child_process";
 import { availableParallelism } from "node:os";
 import { createHash, randomUUID } from "node:crypto";
-import { mkdir, open, readFile, rm, writeFile, rename } from "node:fs/promises";
+import { mkdir, open, readFile, rm, writeFile, rename, stat } from "node:fs/promises";
 import { join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { encodeExactMask } from "../exact-mask-transport.mjs";
+import { createImagePayloadWriter } from "../image-payloads.mjs";
 import { deflateSync } from "node:zlib";
 import { cookImageTexture } from "../../.test-dist/assets/codec/ImageTextureCook.js";
 import { validateImageAvif } from "../../.test-dist/assets/codec/ImageTextureAvif.js";
@@ -145,17 +146,17 @@ function buildBcJobBuffer(spec, bcAnchor, mipsPath, offsets, threads) {
 }
 
 function parseBcResultBuffer(bytes) {
-  if (bytes.byteLength < 20 || bytes.readUInt32LE(0) !== BC_RESULT_MAGIC || bytes.readUInt32LE(4) !== 1) {
+  if (bytes.byteLength < 20 || bytes.readUInt32LE(0) !== BC_RESULT_MAGIC || bytes.readUInt32LE(4) !== 2) {
     throw new Error("Unsupported BcPageEncoder result header");
   }
   const count = bytes.readUInt32LE(8);
   const encodeMs = bytes.readDoubleLE(12);
-  if (bytes.byteLength !== 20 + count * 48) {
+  if (bytes.byteLength !== 20 + count * 56) {
     throw new Error("BcPageEncoder result extent mismatch");
   }
   const outputs = new Array(count);
   for (let i = 0; i < count; i++) {
-    const at = 20 + i * 48;
+    const at = 20 + i * 56;
     const codec = BC_CODEC[bytes[at + 6]];
     if (!codec) {
       throw new Error("BcPageEncoder output codec out of range");
@@ -167,7 +168,8 @@ function parseBcResultBuffer(bytes) {
       codec,
       bytes: bytes.readUInt32LE(at + 8),
       decodedBytes: bytes.readUInt32LE(at + 12),
-      sha256: Buffer.from(bytes.subarray(at + 16, at + 48)).toString("hex")
+      sha256: Buffer.from(bytes.subarray(at + 16, at + 48)).toString("hex"),
+      offset: Number(bytes.readBigUInt64LE(at + 48))
     };
   }
   return { encodeMs, outputs };
@@ -176,9 +178,18 @@ function parseBcResultBuffer(bytes) {
 export async function nativeCook(
   request,
   output,
-  candidate = { quality: qualityAnchors[request.quality], speed: 4 }
+  candidate = { quality: qualityAnchors[request.quality], speed: 4 },
+  execution = {}
 ) {
   const virtual = request.mode === "virtual" || request.exactMode === "virtual";
+  const normalized = {
+    ...request,
+    ...(virtual ? {
+      addressU: request.coverageProfile?.addressU ?? request.addressU ?? "clamp-to-edge",
+      addressV: request.coverageProfile?.addressV ?? request.addressV ?? "clamp-to-edge"
+    } : {})
+  };
+  request = Object.fromEntries(Object.entries(normalized).sort(([a], [b]) => a < b ? -1 : a > b ? 1 : 0));
   const residentAvif = request.mode === "resident";
   const bcEncoder = virtual ? await (bcEncoderIdentity ??= prepareBcEncoder()) : null;
   const avifEncoder = residentAvif ? await (encoderIdentity ??= prepareAvifEncoder()) : null;
@@ -196,30 +207,9 @@ export async function nativeCook(
   );
   await mkdir(output, { recursive: true });
   const invocations = [];
-  const payloadWrites = new Map();
-  const publishBlob = (identity, readPayload) => {
-    const name = `${identity}.blob`;
-    let pending = payloadWrites.get(name);
-    if (!pending) {
-      pending = (async () => {
-        const path = join(output, name);
-        try {
-          const existing = await readFile(path);
-          if (hash(existing) !== identity) throw new Error("Immutable image payload conflict");
-          return;
-        } catch (error) {
-          if (error.code !== "ENOENT") throw error;
-        }
-        const bytes = await readPayload();
-        if (hash(bytes) !== identity) throw new Error("Immutable image payload digest mismatch");
-        const temporary = `${path}.${randomUUID()}.tmp`;
-        await writeFile(temporary, bytes, { flag: "wx" });
-        await rename(temporary, path);
-      })();
-      payloadWrites.set(name, pending);
-    }
-    return pending.then(() => name);
-  };
+  const payloadWriter = await createImagePayloadWriter(output);
+  const publishBlob = async (identity, readPayload) => payloadWriter.put(identity, await readPayload());
+  try {
   const concurrency = Number(
     process.env.EENGINE_AVIF_CONCURRENCY ?? Math.min(8, Math.max(1, Math.floor(availableParallelism() / 2)))
   );
@@ -289,7 +279,7 @@ export async function nativeCook(
         const { encoder } = bcEncoder ?? (await (bcEncoderIdentity ??= prepareBcEncoder()));
         const anchor = bcPageAnchors[spec.quality];
         if (!anchor) throw new Error(`Unsupported virtual BC quality tier: ${spec.quality}`);
-        const threads = Number(process.env.EENGINE_BC_THREADS ?? 0);
+        const threads = Number(execution.bcThreads ?? process.env.EENGINE_BC_THREADS ?? 0);
         if (!Number.isInteger(threads) || threads < 0 || threads > 64) {
           throw new RangeError("EENGINE_BC_THREADS must be an integer in 0..64");
         }
@@ -300,7 +290,7 @@ export async function nativeCook(
         }));
         const action = await store.action(
           {
-            stage: "bc-page-encode-v1",
+            stage: "bc-page-encode-v2",
             tools: { bcEncoder: toolHash, version: 1 },
             target: spec.target,
             recipe: {
@@ -323,10 +313,8 @@ export async function nativeCook(
           async (work) => {
             const mipsPath = join(work, "mips.rgba");
             const jobPath = join(work, "job.bin");
-            const blobsDir = join(work, "blobs");
             const resultPath = join(work, "result.bin");
             const pagesPath = join(work, "pages.bin");
-            await mkdir(blobsDir, { recursive: true });
             const offsets = new Array(spec.inputs.length);
             const mipsFile = await open(mipsPath, "wx");
             try {
@@ -347,43 +335,23 @@ export async function nativeCook(
             }
             await writeFile(jobPath, buildBcJobBuffer(spec, anchor, mipsPath, offsets, threads));
             const encoderStarted = performance.now();
-            const run = await runBoundedBinary(encoder, [jobPath, blobsDir, resultPath], "Native BC encoder");
+            const run = await runBoundedBinary(encoder, [jobPath, work, resultPath], "Native BC encoder");
             const encoderMs = performance.now() - encoderStarted;
             if (run.status !== 0) {
               throw new Error(`Native BC encoder failed (${run.status}): ${run.stderr || run.stdout}`);
             }
             const resultBytes = await readFile(resultPath);
             const { encodeMs, outputs } = parseBcResultBuffer(resultBytes);
-            const pagesFile = await open(pagesPath, "wx");
+            const pagesBytes = (await stat(pagesPath)).size;
             const packed = new Set();
-            let pagesBytes = 0;
-            try {
-              for (const item of outputs) {
-                if (packed.has(item.sha256)) continue;
-                packed.add(item.sha256);
-                const blob = await readFile(join(blobsDir, `${item.sha256}.blob`));
-                if (blob.byteLength !== item.bytes || hash(blob) !== item.sha256) {
-                  throw new Error("Native BC encoder emitted corrupt blob");
-                }
-                let written = 0;
-                while (written < blob.byteLength) {
-                  const part = await pagesFile.write(
-                    blob,
-                    written,
-                    blob.byteLength - written,
-                    pagesBytes + written
-                  );
-                  if (!part.bytesWritten) throw new Error("Short packed BC pages write");
-                  written += part.bytesWritten;
-                }
-                pagesBytes += blob.byteLength;
+            for (const item of outputs) {
+              if (!Number.isSafeInteger(item.offset) || item.offset < 0 || item.offset + item.bytes > pagesBytes) {
+                throw new Error("Native BC page escapes its packed output");
               }
-            } finally {
-              await pagesFile.close();
+              packed.add(item.sha256);
             }
             await rm(mipsPath, { force: true });
             await rm(jobPath, { force: true });
-            await rm(blobsDir, { recursive: true, force: true });
             return {
               files: ["pages.bin", "result.bin"],
               value: {
@@ -410,30 +378,7 @@ export async function nativeCook(
         const resultBytes = await store.readBlob(resultOut.id, resultOut.bytes);
         const { outputs } = parseBcResultBuffer(resultBytes);
         const pagesSource = await store.extent(pagesOut.id, pagesOut.bytes);
-        const pagesHandle = await open(pagesSource.path, "r");
-        try {
-          let cursor = 0;
-          const seen = new Set();
-          for (const item of outputs) {
-            if (seen.has(item.sha256)) continue;
-            seen.add(item.sha256);
-            const blobOffset = cursor;
-            cursor += item.bytes;
-            await publishBlob(item.sha256, async () => {
-              const buf = Buffer.allocUnsafe(item.bytes);
-              let used = 0;
-              while (used < item.bytes) {
-                const part = await pagesHandle.read(buf, used, item.bytes - used, Number(pagesSource.offset) + blobOffset + used);
-                if (!part.bytesRead) throw new Error("Short read from packed BC pages");
-                used += part.bytesRead;
-              }
-              return buf;
-            });
-          }
-          if (cursor !== pagesOut.bytes) throw new Error("Packed BC pages extent mismatch");
-        } finally {
-          await pagesHandle.close();
-        }
+        await payloadWriter.appendPlane(pagesSource, outputs);
         invocations.push({ ...action.value.invocation, cacheHit: action.reused });
         return outputs;
       },
@@ -442,11 +387,15 @@ export async function nativeCook(
       }
     }
   );
+  await payloadWriter.finish();
   await writeFile(join(output, "commands.json"), JSON.stringify(invocations, null, 2));
   const temporary = join(output, `directory-${randomUUID()}.tmp`);
   await writeFile(temporary, result.bytes, { flag: "wx" });
   await rename(temporary, join(output, "directory.json"));
   return result;
+  } finally {
+    await payloadWriter.close();
+  }
 }
 
 function crc32(bytes) {

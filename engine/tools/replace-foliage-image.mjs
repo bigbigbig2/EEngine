@@ -13,6 +13,8 @@ import { readBlob } from "./asset-release-accounting.mjs";
 import { assignReleaseLocality } from "./repack-asset-release.mjs";
 import { prepareOfflineImage } from "./offline-image-canonical.mjs";
 import { nativeCook } from "./extreme-web-asset/cook.mjs";
+import { readImagePayloadIndex } from "./image-payloads.mjs";
+import { foliageHashDomain } from "./offline-foliage-profile.mjs";
 import { readImageTextureDirectory } from "../.test-dist/assets/ImageTextureProduct.js";
 
 /** Targeted Standard foliage update. Only one image is encoded; authenticated
@@ -71,19 +73,7 @@ export async function replaceFoliageImage(input, sourceGlb, output, hashScale = 
   } finally {
     await source.close();
   }
-  // All primitives share the original mesh rest frame, including future LODs.
-  const bounds = [Infinity, Infinity, Infinity, -Infinity, -Infinity, -Infinity];
-  for (const mesh of document.meshes)
-    for (const primitive of mesh.primitives) {
-      const accessor = document.accessors[primitive.attributes.POSITION];
-      for (let axis = 0; axis < 3; axis++) {
-        bounds[axis] = Math.min(bounds[axis], accessor.min[axis]);
-        bounds[axis + 3] = Math.max(bounds[axis + 3], accessor.max[axis]);
-      }
-    }
-  const origin = bounds.slice(0, 3).map((value, axis) => (value + bounds[axis + 3]) * 0.5);
-  const extent = Math.max(...origin.map((value, axis) => bounds[axis + 3] - value));
-  const domain = [...origin, 2 ** -Math.ceil(Math.log2(extent))];
+  const domain = foliageHashDomain(document);
   const coverageProfile = {
     method: "mean-alpha-v1",
     alphaFactor: 1,
@@ -207,11 +197,13 @@ export async function replaceFoliageImage(input, sourceGlb, output, hashScale = 
     blobs.push({ ...row, ...store.registerSlice(source, row.id, row.bytes, BigInt(row.offset)) });
   }
   assert.equal(await put(newImageBytes, "image-product"), newImageId);
+  const payloads = await readImagePayloadIndex(imageOutput);
+  const payloadSource = newImage.items.length ? await store.openFileSlices(payloads.path, payloads.bytes) : null;
   for (const item of newImage.items) {
-    const path = join(imageOutput, `${item.sha256}.blob`);
-    const source = await store.openFileSlices(path, item.bytes);
+    const extent = payloads.items.get(item.sha256);
+    if (!extent || extent.bytes !== item.bytes) throw new Error("Foliage payload extent changed");
     blobs.push({
-      ...store.registerSlice(source, item.sha256, item.bytes, 0n),
+      ...store.registerSlice(payloadSource, item.sha256, item.bytes, BigInt(extent.offset)),
       kind: item.kind === "exact" ? "exact-alpha" : "image",
       priority: 1
     });

@@ -16,6 +16,7 @@ import { verifyTestBuild } from "../../tools/test-build.mjs";
 import { prepareOfflineImage } from "./offline-image-canonical.mjs";
 import { optimizeImage } from "./extreme-web-asset/optimize.mjs";
 import { nativeCook } from "./extreme-web-asset/cook.mjs";
+import { offlineCookBudget } from "./offline-cook-budget.mjs";
 import { bcPageAnchors, qualityAnchors } from "./extreme-web-asset/native-profiles.mjs";
 import { createOfflineEvaluator } from "./extreme-web-asset/evaluation-host.mjs";
 import {
@@ -103,9 +104,10 @@ async function textureTask(taskPath) {
   const encodeStarted = performance.now();
   try {
     result = fixed
-      ? await nativeCook(request, dirname(task.output))
+      ? await nativeCook(request, dirname(task.output), undefined, { bcThreads: task.bcThreads })
       : await optimizeImage(request, dirname(task.output), evaluator, {
           trace: task.trace ?? null,
+          execution: { bcThreads: task.bcThreads },
           onCandidate: (value) => log({ phase: "candidate", image: task.imageIndex, ...value })
         });
   } finally {
@@ -159,6 +161,7 @@ async function cookScene(
 ) {
   await verifyTestBuild(root);
   const started = performance.now();
+  const budget = offlineCookBudget(workers);
   await mkdir(output, { recursive: true });
   const header = await range(input, 0, 20);
   if (
@@ -233,15 +236,20 @@ async function cookScene(
       if (exact.has(texture) && property === "texture_albedo" &&
           sourceMaterials[index].extras?.eengineFoliage?.preserveCoverage === true) {
         if (material.diffuse_color.a !== 1) throw new Error("Foliage coverage requires alpha factor one");
-        options.coverageProfile = { method: "nvtt-bilinear-coverage-v1", cutoff: material.alpha_cutoff,
-          alphaFactor: 1, addressU: options.addressU, addressV: options.addressV };
+        const finalFoliage = materialInputs.foliageProfiles[index];
+        options.coverageProfile = finalFoliage
+          ? { method: "mean-alpha-v1", alphaFactor: 1, addressU: options.addressU, addressV: options.addressV }
+          : { method: "nvtt-bilinear-coverage-v1", cutoff: material.alpha_cutoff,
+              alphaFactor: 1, addressU: options.addressU, addressV: options.addressV };
+        if (finalFoliage) options.colorEncoding = "premultiplied-linear-v1";
       }
       const key = hash(
         JSON.stringify([
           imageIndex,
           { semantic: options.semantic, exactAlpha: options.exactAlpha, channelMask: options.channelMask,
             ...(tiled ? { addressU: options.addressU, addressV: options.addressV } : {}),
-            ...(options.coverageProfile ? { coverageProfile: options.coverageProfile } : {}) }
+            ...(options.coverageProfile ? { coverageProfile: options.coverageProfile } : {}),
+            ...(options.colorEncoding ? { colorEncoding: options.colorEncoding } : {}) }
         ])
       );
       const uri = `textures/${key}/directory.json`;
@@ -259,6 +267,7 @@ async function cookScene(
           virtual: tiled,
           quality: process.env.EENGINE_IMAGE_QUALITY ?? "high",
           cookMode,
+          bcThreads: budget.bcThreads,
           trace: demandTraces[key] ?? null
         });
       }
@@ -282,7 +291,7 @@ async function cookScene(
   const list = [...tasks.entries()];
   let next = 0,
     completed = 0;
-  log({ phase: "textures", state: "cooking", tasks: list.length, sourceImages: cookedImages.size, workers });
+  log({ phase: "textures", state: "cooking", tasks: list.length, sourceImages: cookedImages.size, workers, budget });
   let textureFailure;
   if (!publishOnly)
     await Promise.all(

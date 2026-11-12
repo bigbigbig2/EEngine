@@ -1,5 +1,5 @@
 import { CookedAssetPreparation } from "../../.test-dist/assets/codec/CookedAssetPreparation.js";
-import { ImageTextureSource } from "../../.test-dist/assets/ImageTextureSource.js";
+import { openPackedImageSource } from "./packed-source.mjs";
 import { ImageTextureTranscoder, imageGpuFormat } from "../../.test-dist/gpu/ImageTextureTranscoder.js";
 import { imagePlaneConstant, imageTailFirst, imageTextureHash } from "../../.test-dist/assets/ImageTextureProduct.js";
 import { LIGHTING_BRDF_TYPES_WGSL, LIGHTING_BRDF_MATH_WGSL } from "../../.test-dist/shaders/lighting_brdf.js";
@@ -191,7 +191,7 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
      * is explicitly not a GPU timestamp; dimensions and every mip are intact. */
     async delivery(url, hash, length, maximumMip = Infinity) {
       const started = performance.now();
-      const source = await ImageTextureSource.open(url, hash, length, undefined, preparation);
+      const source = await openPackedImageSource(url, hash, length, undefined, preparation);
       const prepareStart = performance.now();
       const needsTranscoder = source.directory.items.some((item) => item.kind === "image");
       if (needsTranscoder) await transcoder.prepare(source.directory.planes);
@@ -421,7 +421,7 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
     async evaluate(url, hash, length, emit, canonical = false, maximumMip = Infinity) {
       const started = performance.now();
       const before = transcoder.evidence();
-      const source = await ImageTextureSource.open(url, hash, length, undefined, preparation);
+      const source = await openPackedImageSource(url, hash, length, undefined, preparation);
       const prepareStart = performance.now();
       const needsTranscoder = source.directory.items.some((item) => item.kind === "image");
       if (needsTranscoder) await transcoder.prepare(source.directory.planes);

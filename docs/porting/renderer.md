@@ -3,6 +3,9 @@ id: porting/renderer
 state: current
 verifies:
   files:
+    - engine/tools/image-payloads.mjs
+    - engine/tools/offline-cook-budget.mjs
+    - engine/tools/texture-codec/CanonicalResampleNative.cpp
     - engine/src/shaders/alpha_hash.ts
     - engine/src/shaders/alpha_hash-LICENSE.txt
     - engine/tests/oracle/reference/foliage/godot/source.json
@@ -3156,3 +3159,13 @@ Adapt/Local：NativeTransparency/native_transparency的旧drawIndirect几何输�
 - **Reuse / Zstd 1.5.7**：`facebook/zstd` 固定 `f8745da6ff1ad1e7bab384bd1f9d742439278e99`（BSD-3-Clause，`engine/tools/asset-core/vendor/zstd`）。离线页压缩复用既有 `IsGeometryZstdFrame` 合同（levels 9/15/19、`windowLog<=19`、`checksumFlag=1`、`contentSizeFlag=1`、`dictIDFlag=0`，无字典与多帧串联）；运行时 Worker 复用既有 `GeometryZstd.ts::decodeGeometryZstd`（4 MiB 固定 WASM 堆）。
 - **Reference → Local Adaptation (`LibVT` Baked Fallback)**: 保留既有 [LibVT `464397d9e2c655f72ad59cd1166b14e29e1bad3a`](https://github.com/core-code/LibVT/tree/464397d9e2c655f72ad59cd1166b14e29e1bad3a) MIT 固定源，将其 `FALLBACK_ENTRIES` 思路适配到本地 `VirtualTextureResidency` + `virtual_texture.ts`：`entry.rg` 在高 8 位编码 `effectiveLevel` 与 `0x80000000u` NPOT straddle 标志。POT 与单父 NPOT 回退在 shader 侧直接 O(1) 单次 `textureLoad` 命中并向反馈同时上报 `wanted(target)` 与 `used(fallback)`；仅跨多父 NPOT 非驻留页触发有界逐级下探，不照搬上游 POT-only 与 OpenGL 导数假设。
 - **Local Glue**：`ImageTextureProduct` `OEIM` v6 二进制目录编解码、`VirtualTextureFeedback` 64B header 池化、`VirtualTextureResidency` `bc-page` 聚合上传与 `tableShadow` 脏区合并拷贝、`RendererCore` 稳定 `viewKey`、无 `var<private>` 缓存的 `native_vt_coord` + `NativeMaterialBindings` Normal/ORM `maxAnisotropy: 1`、`WorldRayMaterial` `var<private>` 命名空间化、`native_surface`/`native_transparency` `2×2` 帧旋转稀疏反馈，以及 `engine/tools/asset-core` Windows UTF-8 宽路径转换（`NativePath.h` / `GetCommandLineW`）。未迁移的 `resident` 路径、Spark EULA 边界与未测跨硬件矩阵如实保留不外推。
+
+
+<a id="offline-packed-cook-20261112"></a>
+## 2026-11-12 · 离线 packed 数据流与有界 CPU 调度
+
+**Local integration，沿用既有内核**：bc7enc_rdo MIT/Unlicense（bc7e.ispc Apache-2.0）固定 b9438627eef73a1157e84201b6fa6eb2ffd6d9f0 的块编码/compute_block_mse_scales/ert::reduce_entropy → BcPageEncoder.cpp::EncodePageRaw；Zstd 1.5.7 BSD-3-Clause 固定 f8745da6ff1ad1e7bab384bd1f9d742439278e99 → 同文件 CompressBestZstd，保留全部 9/15/19 候选、原接受条件及帧参数；Basis resampler Apache-2.0 固定 99f52d63aa6799cbdaecfe977111dc5ec3b31d47 → CanonicalResampleNative.cpp 的 image_resample。许可证与原集成账本沿用[既有 VT 记录](#vt-rdo-bc-streaming-20261112)，不新增来源 adoption。
+
+本轮只改变页级线程调度/计时、pages.bin + v2 offset 索引、image-payloads.mjs 自包含图片 packed handoff、最终 shard slice 消费与完整 mip 链单进程调用。全部页仍执行原编码/RDO/Zstd，全部 mip 仍逐级原滤波和量化；每页 SHA、最终 shard 内容校验与原子 root 发布保留。树木最终 profile 复用原 mean-alpha/premultiplied producer 与 MaterialProduct，通过真实完成的 ImageTextureSource 绑定，不先发布未满足产品约束的 hashed material。
+
+独立冻结旧工具逐字节 oracle 覆盖15组BC和9组mip；真实GPU packed page/resident转码验证、直接foliage与targeted producer产品相同的完整cook验证通过。此为既有算法的I/O与调用边界验证，不扩大压缩内核/renderer画质或跨硬件性能资格。目标和成本见[设计追加](../design/eengine-offline-asset-compiler-2026-11.md)，完整场景结果见[执行追加](../implementation/eengine-offline-asset-compiler-execution-2026-11.md#offline-packed-cook-20261112)。

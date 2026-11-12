@@ -562,7 +562,7 @@ export const oracles = Object.freeze([
     url: "/engine/tests/oracle/image-texture-page-gpu.mjs",
     entry: "runImageTexturePageGpuF16",
     requiredFeatures: ["texture-compression-bc", "shader-f16"],
-    allowPrefixes: [".local/extreme-web-asset/"],
+    allowPrefixes: [".local/extreme-web-asset/", "engine/tools/extreme-web-asset/packed-source.mjs", "engine/tools/image-payload-index.mjs"],
     timeoutMs: 180000,
     description: "E2 same complete unique-owner assembly and stock donor BC with original f16 kernels.",
     note: "Local evaluation only; run serially with other GPU jobs."
@@ -573,7 +573,7 @@ export const oracles = Object.freeze([
     url: "/engine/tests/oracle/image-texture-page-gpu.mjs",
     entry: "runImageTexturePageGpu",
     requiredFeatures: ["texture-compression-bc"],
-    allowPrefixes: [".local/extreme-web-asset/"],
+    allowPrefixes: [".local/extreme-web-asset/", "engine/tools/extreme-web-asset/packed-source.mjs", "engine/tools/image-payload-index.mjs"],
     timeoutMs: 180000,
     description:
       "E2 unique AVIF owners, complete reservation, NPOT/mirror/repeat GPU assembly and stock donor BC.",
@@ -585,7 +585,7 @@ export const oracles = Object.freeze([
     url: "/engine/tests/oracle/image-texture-transcode-gpu.mjs",
     entry: "runImageTextureTranscodeGpuF16",
     requiredFeatures: ["texture-compression-bc", "shader-f16"],
-    allowPrefixes: [".local/extreme-web-asset/"],
+    allowPrefixes: [".local/extreme-web-asset/", "engine/tools/extreme-web-asset/packed-source.mjs", "engine/tools/image-payload-index.mjs"],
     timeoutMs: 180000,
     description: "E1 same complete local evaluation closure with faithful f16 upstream kernels.",
     note: "No production shader redistribution/adoption. Run serially with f32."
@@ -596,7 +596,7 @@ export const oracles = Object.freeze([
     url: "/engine/tests/oracle/image-texture-transcode-gpu.mjs",
     entry: "runImageTextureTranscodeGpu",
     requiredFeatures: ["texture-compression-bc"],
-    allowPrefixes: [".local/extreme-web-asset/"],
+    allowPrefixes: [".local/extreme-web-asset/", "engine/tools/extreme-web-asset/packed-source.mjs", "engine/tools/image-payload-index.mjs"],
     timeoutMs: 180000,
     description:
       "E1 schema4 native AVIF, real shared Worker leases, faithful Spark BC7/BC5/BC4 and mip/abort/fence.",

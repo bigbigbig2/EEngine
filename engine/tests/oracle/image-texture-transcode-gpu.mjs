@@ -1,10 +1,17 @@
 import assert from "node:assert/strict";
 import { ImageTextureTranscoder, imageGpuFormat } from "../../.test-dist/gpu/ImageTextureTranscoder.js";
 import { CookedAssetPreparation } from "../../.test-dist/assets/codec/CookedAssetPreparation.js";
-import { readImageTextureDirectory } from "../../.test-dist/assets/ImageTextureProduct.js";
 import { imageTextureHash } from "../../.test-dist/assets/ImageTextureProduct.js";
+import { bindImagePayloads } from "../../.test-dist/assets/ImageTexturePayload.js";
+import { readPackedImage } from "../../tools/extreme-web-asset/packed-source.mjs";
 
 const local = "/.local/extreme-web-asset/";
+async function packedDirectory(url) {
+  const bytes = new Uint8Array(await (await fetch(url)).arrayBuffer());
+  const { directory, locations } = await readPackedImage(url, await imageTextureHash(bytes), bytes.length);
+  bindImagePayloads(directory, locations);
+  return directory;
+}
 const shaderNames = {
   "bc7-rgb": "spark_bc7_rgb.wgsl",
   "bc7-rgba": "spark_bc7_rgba.wgsl",
@@ -137,7 +144,8 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
   return values;
 }
 async function bitmapPixels(url) {
-  const bitmap = await createImageBitmap(await (await fetch(url)).blob(), {
+  const blob = url instanceof Blob ? url : await (await fetch(url)).blob();
+  const bitmap = await createImageBitmap(blob, {
     colorSpaceConversion: "none",
     premultiplyAlpha: "none"
   });
@@ -191,7 +199,9 @@ export async function runImageTextureTranscodeGpu(device, precision = "f32") {
     exactChecks = 0;
   for (const fixture of cases) {
     const baseUrl = new URL(local + "e1-fixtures/" + fixture.name + "/directory.json", location.href).href;
-    const directory = readImageTextureDirectory(new Uint8Array(await (await fetch(baseUrl)).arrayBuffer()));
+    const rawDirectory = new Uint8Array(await (await fetch(baseUrl)).arrayBuffer());
+    const { directory, locations } = await readPackedImage(baseUrl, await imageTextureHash(rawDirectory), rawDirectory.length);
+    bindImagePayloads(directory, locations);
     await transcoder.prepare(directory.planes);
     for (const item of directory.items) {
       const plane = directory.planes[item.plane];
@@ -229,7 +239,15 @@ export async function runImageTextureTranscodeGpu(device, precision = "f32") {
       }
       const destinations = targets(device, directory, item);
       let readUpload, readCanonical;
-      const decoded = await bitmapPixels(new URL(item.sha256 + ".blob", baseUrl));
+      const location = locations.get(item.sha256);
+      const start = BigInt(location.offset), end = start + BigInt(item.bytes) - 1n;
+      const response = await fetch(new URL(location.uri, baseUrl), { headers: { Range: `bytes=${start}-${end}` } });
+      assert.equal(response.status, 206);
+      assert.equal(response.headers.get("Content-Range"), `bytes ${start}-${end}/${location.objectBytes}`);
+      const encoded = new Uint8Array(await response.arrayBuffer());
+      assert.equal(encoded.length, item.bytes);
+      assert.equal(await imageTextureHash(encoded), item.sha256);
+      const decoded = await bitmapPixels(new Blob([encoded]));
       check(
         transcoder.record(cmd, lease, destinations, (encoder, upload, mips) => {
           readUpload = textureRead(device, encoder, upload);
@@ -375,7 +393,7 @@ export async function runImageTextureTranscodeGpu(device, precision = "f32") {
   }
   // Actual parallel preparation and scratch held by two unsubmitted commands cannot overwrite one another.
   const url = new URL(local + "e1-fixtures/data-rgb-high/directory.json", location.href).href;
-  const directory = readImageTextureDirectory(new Uint8Array(await (await fetch(url)).arrayBuffer()));
+  const directory = await packedDirectory(url);
   const [a, b] = await Promise.all([
     preparation.readImageItem(session, directory, 0, url),
     preparation.readImageItem(session, directory, 0, url)
@@ -393,7 +411,7 @@ export async function runImageTextureTranscodeGpu(device, precision = "f32") {
   check(transcoder.evidence().busySlots === 0, "Submission fence retires remaining slot");
   for (const d of [...da, ...db]) d.texture.destroy();
   const scalarUrl = new URL(local + "e1-fixtures/scalar-r-high/directory.json", location.href).href;
-  const scalarDir = readImageTextureDirectory(new Uint8Array(await (await fetch(scalarUrl)).arrayBuffer()));
+  const scalarDir = await packedDirectory(scalarUrl);
   const [rgbLease, scalarLease] = await Promise.all([
     preparation.readImageItem(session, directory, 0, url),
     preparation.readImageItem(session, scalarDir, 0, scalarUrl)
@@ -494,7 +512,7 @@ export async function runImageTextureTranscodeGpu(device, precision = "f32") {
   for (const d of tooDest) d.texture.destroy();
   // Independent constant-image alpha test: no lossy-RGB tolerance and transparent RGB is not zeroed.
   const alphaDirUrl = new URL(local + "e1-fixtures/alpha-constant/directory.json", location.href).href;
-  const alphaDir = readImageTextureDirectory(new Uint8Array(await (await fetch(alphaDirUrl)).arrayBuffer()));
+  const alphaDir = await packedDirectory(alphaDirUrl);
   assert.equal(alphaDir.items.length, 0, "Constant alpha-128 texture folds into plane constants");
   assert.deepEqual(
     alphaDir.planes[0].constants,
@@ -515,10 +533,7 @@ export async function runImageTextureTranscodeGpu(device, precision = "f32") {
   fragment.dispose();
   for (const d of fragmentDest) d.texture.destroy();
   const colorRgbaUrl = new URL(local + "e1-fixtures/color-rgba-high/directory.json", location.href).href;
-  const colorRgbaDir = readImageTextureDirectory(
-    new Uint8Array(await (await fetch(colorRgbaUrl)).arrayBuffer())
-  );
-  const alphaRejected = await preparation.readImageItem(session, colorRgbaDir, 0, colorRgbaUrl),
+  const colorRgbaDir = await packedDirectory(colorRgbaUrl);  const alphaRejected = await preparation.readImageItem(session, colorRgbaDir, 0, colorRgbaUrl),
     alphaRejectCmd = command(device),
     alphaRejectDest = targets(device, colorRgbaDir, colorRgbaDir.items[0]);
   const fragmentReject = await ImageTextureTranscoder.create(device, source, {

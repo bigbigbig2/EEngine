@@ -9,7 +9,7 @@ import {
 } from "./asset-compiler-store.mjs";
 import { importCanonicalKtx } from "../.test-dist/assets/codec/ImageTextureKtxImport.js";
 import { imageMipCount } from "../.test-dist/assets/ImageTextureProduct.js";
-import { resampleOfflineImage } from "./offline-image-resample.mjs";
+import { resampleOfflineMipChain } from "./offline-image-resample.mjs";
 
 const root = fileURLToPath(new URL("../../", import.meta.url));
 const executable = resolve(root, ".local/image-resample-build/image-resample.exe");
@@ -201,9 +201,9 @@ export async function prepareOfflineImage(task, encoded) {
             wrapper: hash(await readFile(new URL("./offline-image-resample.mjs", import.meta.url)))
           })
         );
-        for (let level = inputs.length; level < imageMipCount(base.width, base.height); level++) {
-          const previous = inputs.at(-1);
-          inputs.push(resampleOfflineImage(executable, scratch, previous, color, semantic === "normal-xy"));
+        const previous = inputs.at(-1);
+        if (inputs.length < imageMipCount(base.width, base.height)) {
+          inputs.push(...resampleOfflineMipChain(executable, scratch, previous, color, semantic === "normal-xy"));
         }
       }
       // Provided XY chains retain the canonical normal direction at each level.

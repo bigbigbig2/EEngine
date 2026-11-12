@@ -35,6 +35,6 @@ const inputs = {};
 for (const path of sources) inputs[path] = hash(await readFile(path));
 await writeFile(output + ".json", JSON.stringify({
   revision, compiler: probe.compiler, recipe: "canonical-tent-no-bc",
-  binaryHash: hash(await readFile(output)), inputs
+  binaryHash: hash(await readFile(output)), inputs, interface: "complete-mip-chain-v1"
 }, null, 2) + "\n");
 console.log(output);

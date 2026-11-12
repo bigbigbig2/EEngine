@@ -1,4 +1,3 @@
-import { replaceFoliageImage } from "../../../engine/tools/replace-foliage-image.mjs";
 import assert from "node:assert/strict";
 import { mkdir, readFile, writeFile } from "node:fs/promises";
 import { join, resolve } from "node:path";
@@ -22,20 +21,13 @@ const sourceOption = process.argv.indexOf("--source");
 if (sourceOption >= 0 && (!process.argv[sourceOption + 1] || option >= 0)) {
   throw new Error("--source requires a source glTF/directory and cannot combine with --tree-release");
 }
-if (option < 0 && sourceOption < 0) {
-  const replacement = await replaceFoliageImage(paths.root,
-    join(root, ".local/island-tree/foliage-source/island-tree-mask.glb"),
-    join(root, ".local/island-tree/hashed-composed"), 0.3, 6);
-  if (!replacement.reused) await publishScenePackage(join(root, ".local/island-tree/hashed-composed"), paths.root);
-  await writeFile(join(paths.root, "cook-assets-receipt.json"), JSON.stringify({
-    ...replacement, coverageMethod: "hashed", sourceTriangles: 1599405,
-    reusedGeometry: true, nativeCookInvocations: replacement.nativeCookInvocations
-  }, null, 2) + "\n");
-  console.log(JSON.stringify(replacement));
-  process.exit(0);
-}
-const tree = resolve(option >= 0 ? process.argv[option + 1] : join(root, ".local/island-tree/mask-cook"));
-if (sourceOption >= 0) {
+const sourcePath = sourceOption >= 0
+  ? resolve(process.argv[sourceOption + 1])
+  : option < 0
+    ? JSON.parse(await readFile(join(root, ".local/island-tree/foliage-source/source-report.json"), "utf8")).input
+    : null;
+const tree = option >= 0 ? resolve(process.argv[option + 1]) : join(paths.cook, "tree");
+if (sourcePath) {
   const run = args => new Promise((accept, reject) => {
     const child = spawn(process.execPath, args, { cwd: root, stdio: "inherit", windowsHide: true });
     child.once("error", reject);
@@ -49,7 +41,7 @@ if (sourceOption >= 0) {
       forwarded.push(flag, process.argv[at + 1]);
     }
   }
-  await run(["examples/modules/virtual-texture/prepare-tree.mjs", resolve(process.argv[sourceOption + 1])]);
+  await run(["examples/modules/virtual-texture/prepare-tree.mjs", sourcePath]);
   await run(["engine/tools/cook-offline-scene.mjs", join(root, ".local/island-tree/foliage-source/island-tree-mask.glb"),
     tree, "1", "--vt", "--fixed", "--geometry-concurrency", "1", ...forwarded]);
 }
@@ -69,12 +61,9 @@ for (const binding of treeMaterials.bindings[leafInstance.bindings]) {
   if (image.coverageProfile) coverageProducts.push(image);
 }
 assert.equal(coverageProducts.length, 1, "Leaf MASK requires its authenticated derived alpha product");
-if (leafInstance.alphaHash) {
-  assert.equal(coverageProducts[0].coverageProfile.method, "mean-alpha-v1");
-  assert.equal(coverageProducts[0].colorEncoding, "premultiplied-linear-v1");
-} else {
-  assert.equal(coverageProducts[0].coverageProfile.cutoff, leafInstance.alphaCutoff);
-}
+assert.ok(leafInstance.alphaHash, "Cook the final hashed foliage profile before composition");
+assert.equal(coverageProducts[0].coverageProfile.method, "mean-alpha-v1");
+assert.equal(coverageProducts[0].colorEncoding, "premultiplied-linear-v1");
 const identity = contentHash(Buffer.concat([
   await readFile(fileURLToPath(import.meta.url)),
   Buffer.from(skyClosure.root.releaseId + treeRoot.releaseId)
@@ -179,14 +168,11 @@ if (!process.argv.includes("--force") && prior?.identity === identity) {
   const verification = await verifyOfflineScene(composed, { workers: 1, ioConcurrency: 1 });
   assert.equal(verification.leafTriangles, 1599405);
   assert.equal(verification.instances, 4);
-  const hashed = join(paths.cook, "hashed");
-  const replacement = await replaceFoliageImage(composed,
-    join(root, ".local/island-tree/foliage-source/island-tree-mask.glb"), hashed, 0.3, 6);
-  const publication = await publishScenePackage(replacement.reused ? composed : hashed, paths.root);
+  const publication = await publishScenePackage(composed, paths.root);
   const release = JSON.parse(await readFile(join(paths.root, "release.json"), "utf8"));
   const receipt = { identity, releaseId: release.releaseId, skyReleaseId: skyClosure.root.releaseId,
     treeReleaseId: treeRoot.releaseId, groundTriangles: 2, sourceTriangles: verification.leafTriangles,
-    reusedGeometry: true, reusedImages: true, nativeCookInvocations: replacement.nativeCookInvocations, verification, publication };
+    reusedGeometry: true, reusedImages: true, nativeCookInvocations: 0, verification, publication };
   await writeFile(receiptPath, JSON.stringify(receipt, null, 2) + "\n");
   console.log(JSON.stringify(receipt, null, 2));
 }

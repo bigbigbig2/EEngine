@@ -105,6 +105,7 @@ export async function createOfflineEvaluator({ signal, moduleInventory = null } 
       allowPrefixes: [
         ...defaultAllowPrefixes,
         ".local/extreme-web-asset/",
+        "engine/tools/image-payload-index.mjs",
         "engine/tools/extreme-web-asset/"
       ],
       vendorRoots: [join(root, "engine/node_modules")]

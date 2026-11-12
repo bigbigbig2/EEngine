@@ -1,4 +1,4 @@
-import { mkdir, open, writeFile, readFile } from "node:fs/promises";
+import { mkdir, writeFile } from "node:fs/promises";
 import { resolve, join } from "node:path";
 import {
   AssetCompilerStore,
@@ -18,13 +18,16 @@ export async function composeAssetReleases(inputs, output, extras = {}) {
   if (!inputs.length || inputs.length > 16) throw new Error("Release composition requires 1..16 sources");
   const store = new AssetCompilerStore(DEFAULT_ASSET_COMPILER_STORE),
     scratch = join(output, ".compiler-products"),
-    blobs = [];
+    blobs = [],
+    derived = new Map(),
+    retained = new Map();
   await mkdir(scratch, { recursive: true });
   const put = async (bytes, kind, priority = 0, affinity = kind) => {
     const path = join(scratch, contentHash(bytes));
     await writeFile(path, bytes);
     const blob = await store.put(path);
     blobs.push({ ...blob, kind, priority, affinity });
+    derived.set(blob.id, bytes);
     return blob.id;
   };
   const json = (value, kind, priority, affinity) =>
@@ -90,6 +93,7 @@ export async function composeAssetReleases(inputs, output, extras = {}) {
         bindings: bindings[value.bindings]
       }))
     );
+    const shardSources = new Map();
     for (const row of closure.rows) {
       if (
         ![
@@ -104,21 +108,23 @@ export async function composeAssetReleases(inputs, output, extras = {}) {
       )
         continue;
       if (row.bytes > 64 * 1024 ** 2) throw new Error("Composition blob exceeds read budget");
-      const file = await open(join(input, row.uri), "r");
-      try {
-        const bytes = Buffer.alloc(row.bytes);
-        let used = 0;
-        while (used < bytes.length) {
-          const next = await file.read(bytes, used, bytes.length - used, Number(BigInt(row.offset)) + used);
-          if (!next.bytesRead) throw new Error("Short composition read");
-          used += next.bytesRead;
-        }
-        const id = await put(bytes, row.kind, row.priority ?? 1, row.id);
-        blobs.at(-1).kinds = row.kinds;
-        if (id !== row.id) throw new Error("Composition source changed");
-      } finally {
-        await file.close();
+      let source = shardSources.get(row.uri);
+      if (!source) {
+        source = await store.openFileSlices(join(input, row.uri), Number(row.objectBytes));
+        shardSources.set(row.uri, source);
       }
+      // As in release-only repack, the planner authenticates each retained
+      // extent while writing its destination shard; no per-blob CAS commit.
+      const blob = store.registerSlice(source, row.id, row.bytes, BigInt(row.offset));
+      blobs.push({
+        ...blob,
+        kind: row.kind,
+        kinds: row.kinds,
+        priority: row.priority ?? 1,
+        affinity: row.id,
+        decodedBytes: row.decodedBytes
+      });
+      retained.set(row.id, { input, row });
     }
     for (const id of scene.images) images.add(id);
     for (const id of scene.models) {
@@ -192,7 +198,12 @@ export async function composeAssetReleases(inputs, output, extras = {}) {
     "scene"
   );
   await assignReleaseLocality(blobs, scene, async (id, limit = 8 * 1024 ** 2) => {
-    const bytes = await readFile(join(scratch, id));
+    let bytes = derived.get(id);
+    if (!bytes) {
+      const source = retained.get(id);
+      if (!source) throw new Error("Composition metadata dependency is missing");
+      bytes = await readBlob(source.input, [source.row], id, limit);
+    }
     if (bytes.length > limit) throw new RangeError("Composition metadata exceeds locality read budget");
     return bytes;
   });

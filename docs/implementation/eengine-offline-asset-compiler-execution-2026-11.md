@@ -3,6 +3,13 @@ id: eengine-offline-asset-compiler-execution-2026-11
 state: current
 verifies:
   files:
+    - engine/tools/image-payload-index.mjs
+    - engine/tools/image-payloads.mjs
+    - engine/tools/offline-cook-budget.mjs
+    - engine/tools/offline-foliage-profile.mjs
+    - engine/tests/contract/offline-packed-images.test.mjs
+    - engine/tools/texture-codec/BcPageEncoder.cpp
+    - engine/tools/texture-codec/CanonicalResampleNative.cpp
     - engine/tools/offline-image-canonical.mjs
     - engine/tools/offline-image-resample.mjs
     - engine/tests/contract/offline-image-actions.test.mjs
@@ -1128,3 +1135,23 @@ Cost Card：此处没有新增 GPU bytes/ALU/samples/dispatch/pipeline，也没�
 修复后新鲜 `build:test` 通过；新增 `renderer-content-capacity.test.mjs` 2/2 验证已提交命令必须等待 GPU 退休信用，以及 fence 失败必须拒绝加载且不得 abort 已提交事务。此前尝试旧 `geometry-compact-capacity` 套件为 1/16，通过项之外的 15 项均在 mock device 缺失 `features.has` 处失败，分类为过期测试夹具，未降低断言、修改 production 能力协商或冒称通过；新测试最初 Node 宿主缺 GPU 常量的失败也未计入通过，补齐宿主常量后重跑上述 2 项。
 
 真实 GTX 1650 Ti / Chrome 156 加载完整同一 release，约 10s 完成 prepare，86 帧内达到当前视角 view-settled；9 个 VT source、193 个 resident 页、需求缺页 0、feedback overflow 0、geometryTarget/texturesFull 均 true。叶片材质 transparencyMode=2、8192²、virtual、bc7-rgba、alphaConstant=null；Frame Program 确认 transparency 阶段，VT 实际上传非零。detach→releaseScene→source.close 后 contents/leases/shared products 为 0；三个 GPU error scope 均无错误，无 uncaptured GPU/page error。报告 `official-gpu-verification.json`、截图 `official-model.png`；console 留有一条未定位具体 URL 的 403 资源错误，原文保留，未将其伪报为 GPU error scope 失败或宣称所有 console 均无错误。截图使用关闭额外环境效果的聚焦加载宿主，不构成最终组合画质或性能验收。固定 High Q80/speed4，`qualityEvaluated=false`，没有完成候选质量搜索或 FPS/P50/P95 资格。
+
+
+<a id="offline-packed-cook-20261112"></a>
+## 28. 离线 Cook 五项优化与完整 Bistro（2026-11-12）
+
+本轮已完成NVMe工作区/总CPU准入、原生与图片packed全链路、树木首次最终profile、完整mip链批处理、真实测量选择2×8并发五项。生产与诊断全部直接消费者统一packed owner，无loose-VT兼容桥；真实ImageTextureSource在mean-alpha/premultiplied产品完成后才启用hashed MaterialProduct，并在finally关闭CPU源。未改engine/src/runtime ABI，算法与质量参数保留。来源见[本轮账本](../porting/renderer.md#offline-packed-cook-20261112)，成本见[设计追加](../design/eengine-offline-asset-compiler-2026-11.md)。
+
+原生15组BC和9组mip与冻结旧工具逐字节一致，直接contract 14/14通过；真实小型foliage完整cook与targeted最终producer得到相同产品（reused=true），独立验证通过。真实GPU packed页18项及resident/transcode14产品/20图像项/56 donor comparisons/682 exact checks通过，原失败日志保留，不追认为通过。局部真实Bistro纹理2轮冷CAS测量：1×16/2×8/4×4中位数11.490/10.085/11.292秒，产品身份相同，选2×8；不授予全场speedup。
+
+完整输入D:/data/opensourceModel/Bistro_v5_2/Bistro_v5_2/glb/BistroExterior_static_fixed_occlusion.glb，1,035,637,812B，SHA256 fd2e08c41da4d89bba1b04f4bd8df4824c6937bbe53a17edd4e278f7e3b5f641；1,296 meshes、2,829,226 authored triangles、132 materials、405图像任务全部保留。源顺序复制C:NVMe 8.112秒；本轮CAS全新隔离。High --vt --fixed、qualityEvaluated=false，BC uber4/lambda.75/lookback64、Zstd9/15/19全保留；图像2×BC8，总预算16；几何并发4，admission8192MiB、系统reserve4096MiB。
+
+11:47:50～12:04:01总run970.727秒，含身份记录和阶段间检查；源复制和实现/调度测量不计入。cook897.179秒，其中catalog1.590、geometry46.702、textures761.505、组包/验证84.374、大小分析2.854秒；发布17.532秒，独立最终验证34.952秒。
+
+Release 0cdefe8ea4c060f0a6e1e3ba07eac3cbca96ec6989817d1877575c8b365a8b29，665,355,458B（634.53MiB，源的64.25%），60 shards+256 locator pages+1 root，317活动文件、65,629去重blob。完整图片任务去重成203个唯一OEIMv6产品；Native217记录中172实际执行、45场内命中，其余可由恒值不调用Native。发布旧不可达immutable337,896,608B保留，不计入活动闭包；compiler output1,473,808,297B、CAS7,725,680,916B另计，不当包大小。
+
+独立验证同source SHA与全source leaf/placement coverage，通过33 Geometry Products、4,137几何/Query页、2,807,094物理去重leaf triangles、59,166图片items、55,924,050解码exact bytes、1,331 placements和9 cells。物理去重leaf数不是authored triangle数。15秒采样cook进程树Working Set峰值783,466,496B，可能遗漏瞬时峰值，不代表commit/VRAM；最小采样NVMe余量47,937,921,024B，8GiB保护未触发。
+
+Architecture review已核对唯一packed append writer、index在完整payload持久化后原子切换、最终slice内容摘要、source/preparation finally释放与全部直接消费者；容量8GiB/65536项/4MiB每项保留。来源内核未改，GPU新增资源/pass/submit为0。未进行Bistro整Renderer画面/FPS/跨硬件资格，无同条件旧Bistro全场基线。
+
+报告与JSON/日志在C:/eengine-cook/20261112/bistro/report/；原run在.local/cook-runs/bistro-optimized-20261112-01/。producer-source-identity.json记录30个相关修改/新增源码及SHA，cook完成后重核未变化。结果已完整生成；收尾D:小文件写入阻塞单独记录，不计入cook主run，未停止其他用户进程。未自动提交。

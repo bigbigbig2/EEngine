@@ -3,6 +3,7 @@ import { dirname, join, resolve } from "node:path";
 import { createHash } from "node:crypto";
 import { createRequire } from "node:module";
 import { fileURLToPath } from "node:url";
+import { foliageHashDomain } from "../../../engine/tools/offline-foliage-profile.mjs";
 
 const root = fileURLToPath(new URL("../../../", import.meta.url));
 const require = createRequire(join(root, ".local/offline-cook-deps/package.json"));
@@ -67,7 +68,11 @@ for (let index = 0; index < document.images.length; index++) {
 }
 leaf.alphaMode = "MASK";
 leaf.alphaCutoff = 0.5;
-leaf.extras = { ...leaf.extras, eengineFoliage: { preserveCoverage: true, translucencyWeight: 0.35 } };
+leaf.extras = { ...leaf.extras, eengineFoliage: {
+  preserveCoverage: true,
+  translucencyWeight: 0.35,
+  alphaHash: { scale: 0.3, maxLod: 6, domain: foliageHashDomain(document) }
+} };
 document.buffers = [{ byteLength: offset }];
 const json = Buffer.from(JSON.stringify(document));
 const paddedJson = Buffer.alloc((json.length + 3) & ~3, 0x20);

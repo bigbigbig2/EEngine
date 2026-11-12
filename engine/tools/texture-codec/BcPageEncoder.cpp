@@ -19,6 +19,7 @@
 #include <string>
 #include <thread>
 #include <unordered_set>
+#include <unordered_map>
 #include <vector>
 
 #ifdef _WIN32
@@ -109,6 +110,7 @@ struct PageOutput {
     std::uint8_t reserved = 0;
     std::uint32_t bytes = 0;
     std::uint32_t decodedBytes = 0;
+    std::uint64_t offset = 0;
     eengine::asset::Hash256 sha256{};
 };
 
@@ -552,15 +554,26 @@ bool UnpackBc4Block(const void* pBlock, ert::color_rgba* pPixels, std::uint32_t,
     return true;
 }
 
+struct PageEncodeTiming {
+    std::uint64_t bcNs = 0;
+    std::uint64_t rdoNs = 0;
+};
+
 std::vector<std::uint8_t> EncodePageRaw(
     const JobSpec& spec,
     const std::uint8_t pageRgba[kPageSize * kPageSize * 4u],
-    const ispc::bc7e_compress_block_params& bc7eParams) {
+    const ispc::bc7e_compress_block_params& bc7eParams,
+    PageEncodeTiming& timing) {
+    const auto started = std::chrono::steady_clock::now();
+    const auto elapsed = [](auto a, auto b) {
+        return static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(b - a).count());
+    };
     if (spec.target == TargetFormat::R8) {
         std::vector<std::uint8_t> r8(kPageSize * kPageSize);
         for (std::uint32_t i = 0; i < kPageSize * kPageSize; ++i) {
             r8[i] = pageRgba[i * 4u + 3u];
         }
+        timing.bcNs = elapsed(started, std::chrono::steady_clock::now());
         return r8;
     }
 
@@ -585,6 +598,8 @@ std::vector<std::uint8_t> EncodePageRaw(
             reinterpret_cast<const std::uint32_t*>(blockPixels.data()),
             &bc7eParams);
 
+        const auto rdoStarted = std::chrono::steady_clock::now();
+        timing.bcNs = elapsed(started, rdoStarted);
         if (spec.lambda > 0.0f) {
             ert::reduce_entropy_params ertParams;
             ertParams.m_lambda = spec.lambda;
@@ -619,6 +634,7 @@ std::vector<std::uint8_t> EncodePageRaw(
                 throw std::runtime_error("ert::reduce_entropy failed on BC7 page");
             }
         }
+        timing.rdoNs = elapsed(rdoStarted, std::chrono::steady_clock::now());
         return blocks;
     }
 
@@ -633,6 +649,8 @@ std::vector<std::uint8_t> EncodePageRaw(
                 5u,
                 rgbcx::BC4_USE_ALL_MODES);
         }
+        const auto rdoStarted = std::chrono::steady_clock::now();
+        timing.bcNs = elapsed(started, rdoStarted);
         const float bc5Lambda = spec.lambda * 0.5f;
         if (bc5Lambda > 0.0f) {
             std::vector<ert::color_rgba> pixelsR(kBlocksPerPage * 16u);
@@ -685,6 +703,7 @@ std::vector<std::uint8_t> EncodePageRaw(
                 throw std::runtime_error("ert::reduce_entropy failed on BC5 page");
             }
         }
+        timing.rdoNs = elapsed(rdoStarted, std::chrono::steady_clock::now());
         return blocks;
     }
 
@@ -696,6 +715,8 @@ std::vector<std::uint8_t> EncodePageRaw(
             5u,
             rgbcx::BC4_USE_ALL_MODES);
     }
+    const auto rdoStarted = std::chrono::steady_clock::now();
+    timing.bcNs = elapsed(started, rdoStarted);
     if (spec.lambda > 0.0f) {
         ert::reduce_entropy_params ertParams;
         ertParams.m_lambda = spec.lambda;
@@ -727,6 +748,7 @@ std::vector<std::uint8_t> EncodePageRaw(
             throw std::runtime_error("ert::reduce_entropy failed on BC4 page");
         }
     }
+    timing.rdoNs = elapsed(rdoStarted, std::chrono::steady_clock::now());
     return blocks;
 }
 
@@ -840,7 +862,13 @@ int main(int argc, char** argv) {
         std::vector<PageOutput> outputs(jobs.size());
         std::atomic<std::size_t> nextIndex{0u};
         std::mutex writeMutex;
-        std::unordered_set<std::string> writtenBlobs;
+        std::unordered_map<std::string, std::uint64_t> writtenBlobs;
+        std::uint64_t packedBytes = 0;
+        const std::string packedPath = JoinPath(outDir, "pages.bin");
+        const std::string pendingPacked = packedPath + ".partial";
+        ScopedFile packed(OpenWriteBinary(pendingPacked));
+        if (!packed.handle) throw std::runtime_error("Cannot create packed BC output");
+        std::atomic<std::uint64_t> extractNs{0}, bcNs{0}, rdoNs{0}, zstdNs{0}, writeNs{0};
         std::mutex errMutex;
         std::string failure;
 
@@ -857,7 +885,7 @@ int main(int argc, char** argv) {
         std::vector<std::thread> workers;
         workers.reserve(threadCount);
         for (std::size_t t = 0; t < threadCount; ++t) {
-            workers.emplace_back([&, t]() {
+            workers.emplace_back([&]() {
                 try {
                     ZstdCtxOwner zstdOwner;
                     std::vector<std::uint8_t> pageRgba(kPageSize * kPageSize * 4u);
@@ -865,30 +893,40 @@ int main(int argc, char** argv) {
                         const std::size_t idx = nextIndex.fetch_add(1u, std::memory_order_relaxed);
                         if (idx >= jobs.size()) break;
                         const PageJob& job = jobs[idx];
+                        const auto extractStart = std::chrono::steady_clock::now();
                         ExtractPageRgba(spec, job, pageRgba.data());
-                        const std::vector<std::uint8_t> raw = EncodePageRaw(spec, pageRgba.data(), bc7eParams);
+                        const auto bcStart = std::chrono::steady_clock::now();
+                        PageEncodeTiming pageTiming;
+                        const std::vector<std::uint8_t> raw = EncodePageRaw(spec, pageRgba.data(), bc7eParams, pageTiming);
+                        const auto zstdStart = std::chrono::steady_clock::now();
                         std::uint8_t codec = 2u;
                         const std::vector<std::uint8_t> blob = CompressBestZstd(raw, codec, zstdOwner.ctx);
                         const eengine::asset::Hash256 digest = eengine::asset::Sha256(blob);
                         const std::string hex = eengine::asset::Hex(digest);
 
-                        bool shouldWrite = false;
+                        const auto writeStart = std::chrono::steady_clock::now();
+                        std::uint64_t packedOffset = 0;
                         {
                             std::lock_guard<std::mutex> lock(writeMutex);
-                            shouldWrite = writtenBlobs.insert(hex).second;
-                        }
-                        if (shouldWrite) {
-                            const std::string finalBlob = JoinPath(outDir, hex + ".blob");
-                            const std::string tempBlob = JoinPath(
-                                outDir, hex + "." + std::to_string(pid) + "." + std::to_string(t) + ".tmp");
-                            {
-                                ScopedFile out(OpenWriteBinary(tempBlob));
-                                if (!out.handle) throw std::runtime_error("Failed creating blob " + tempBlob);
-                                WriteExact(out.handle, blob.data(), blob.size());
-                                std::fflush(out.handle);
+                            const auto prior = writtenBlobs.find(hex);
+                            if (prior != writtenBlobs.end()) {
+                                packedOffset = prior->second;
+                            } else {
+                                packedOffset = packedBytes;
+                                WriteExact(packed.handle, blob.data(), blob.size());
+                                packedBytes += blob.size();
+                                writtenBlobs.emplace(hex, packedOffset);
                             }
-                            AtomicReplaceFile(tempBlob, finalBlob);
                         }
+                        const auto writeEnd = std::chrono::steady_clock::now();
+                        const auto nanos = [](auto a, auto b) {
+                            return static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(b - a).count());
+                        };
+                        extractNs.fetch_add(nanos(extractStart, bcStart), std::memory_order_relaxed);
+                        bcNs.fetch_add(pageTiming.bcNs, std::memory_order_relaxed);
+                        rdoNs.fetch_add(pageTiming.rdoNs, std::memory_order_relaxed);
+                        zstdNs.fetch_add(nanos(zstdStart, writeStart), std::memory_order_relaxed);
+                        writeNs.fetch_add(nanos(writeStart, writeEnd), std::memory_order_relaxed);
 
                         PageOutput out{};
                         out.mip = job.mip;
@@ -897,6 +935,7 @@ int main(int argc, char** argv) {
                         out.codec = codec;
                         out.bytes = static_cast<std::uint32_t>(blob.size());
                         out.decodedBytes = static_cast<std::uint32_t>(raw.size());
+                        out.offset = packedOffset;
                         out.sha256 = digest;
                         outputs[idx] = out;
                     }
@@ -911,16 +950,23 @@ int main(int argc, char** argv) {
         }
         for (auto& worker : workers) worker.join();
         if (!failure.empty()) throw std::runtime_error(failure);
+        if (std::fflush(packed.handle) != 0) throw std::runtime_error("Packed BC flush failed");
+        if (std::fclose(packed.handle) != 0) {
+            packed.handle = nullptr;
+            throw std::runtime_error("Packed BC close failed");
+        }
+        packed.handle = nullptr;
+        AtomicReplaceFile(pendingPacked, packedPath);
 
         const double encodeMs = std::chrono::duration<double, std::milli>(
             std::chrono::steady_clock::now() - started).count();
-        std::vector<std::uint8_t> resultBuf(20u + outputs.size() * 48u);
+        std::vector<std::uint8_t> resultBuf(20u + outputs.size() * 56u);
         WriteU32(resultBuf.data(), kResultMagic);
-        WriteU32(resultBuf.data() + 4u, 1u);
+        WriteU32(resultBuf.data() + 4u, 2u);
         WriteU32(resultBuf.data() + 8u, static_cast<std::uint32_t>(outputs.size()));
         WriteF64(resultBuf.data() + 12u, encodeMs);
         for (std::size_t i = 0; i < outputs.size(); ++i) {
-            std::uint8_t* rec = resultBuf.data() + 20u + i * 48u;
+            std::uint8_t* rec = resultBuf.data() + 20u + i * 56u;
             WriteU16(rec, outputs[i].mip);
             WriteU16(rec + 2u, outputs[i].x);
             WriteU16(rec + 4u, outputs[i].y);
@@ -929,6 +975,8 @@ int main(int argc, char** argv) {
             WriteU32(rec + 8u, outputs[i].bytes);
             WriteU32(rec + 12u, outputs[i].decodedBytes);
             std::memcpy(rec + 16u, outputs[i].sha256.data(), 32u);
+            WriteU32(rec + 48u, static_cast<std::uint32_t>(outputs[i].offset));
+            WriteU32(rec + 52u, static_cast<std::uint32_t>(outputs[i].offset >> 32u));
         }
         const std::string tempResult = resultPath + "." + std::to_string(pid) + ".tmp";
         {
@@ -938,6 +986,12 @@ int main(int argc, char** argv) {
             std::fflush(out.handle);
         }
         AtomicReplaceFile(tempResult, resultPath);
+        std::printf("{\"pages\":%zu,\"uniqueBlobs\":%zu,\"threads\":%zu,\"packedBytes\":%llu,"
+                    "\"wallMs\":%.6f,\"extractThreadMs\":%.6f,\"bcThreadMs\":%.6f,\"rdoThreadMs\":%.6f,"
+                    "\"zstdHashThreadMs\":%.6f,\"writeWaitThreadMs\":%.6f}\n",
+                    jobs.size(), writtenBlobs.size(), threadCount, static_cast<unsigned long long>(packedBytes),
+                    encodeMs, extractNs.load() / 1e6, bcNs.load() / 1e6, rdoNs.load() / 1e6,
+                    zstdNs.load() / 1e6, writeNs.load() / 1e6);
         return 0;
     } catch (const std::exception& ex) {
         std::fprintf(stderr, "eengine-bc-encoder: %s\n", ex.what());

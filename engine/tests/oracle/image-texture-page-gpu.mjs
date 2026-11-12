@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { CookedAssetPreparation } from "../../.test-dist/assets/codec/CookedAssetPreparation.js";
 import { imageTextureHash } from "../../.test-dist/assets/ImageTextureProduct.js";
 import { IMAGE_TAIL_ORIGINS } from "../../.test-dist/assets/ImageTexturePages.js";
-import { ImageTextureSource } from "../../.test-dist/assets/ImageTextureSource.js";
+import { openPackedImageSource } from "../../tools/extreme-web-asset/packed-source.mjs";
 
 const local = "/.local/extreme-web-asset/";
 const address = (value, size, mode) => {
@@ -104,7 +104,7 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
     for (const fixture of fixtures) {
       const url = new URL(local + "e2-page-fixtures/" + fixture.name + "/directory.json", location.href).href;
       const directoryBytes = new Uint8Array(await (await fetch(url)).arrayBuffer());
-      const imageSource = await ImageTextureSource.open(
+      const imageSource = await openPackedImageSource(
         url,
         await imageTextureHash(directoryBytes),
         directoryBytes.length,

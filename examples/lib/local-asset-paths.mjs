@@ -8,7 +8,9 @@ export function localAssetPaths(repositoryRoot, scene) {
   const root = resolve(repositoryRoot, ".local/assets", scene);
   return {
     root,
-    cook: resolve(root, ".cook")
+    cook: process.env.EENGINE_COOK_WORKSPACE
+      ? resolve(process.env.EENGINE_COOK_WORKSPACE, scene)
+      : resolve(root, ".cook")
   };
 }
 

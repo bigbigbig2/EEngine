@@ -4,6 +4,7 @@ import { textureFromGltf } from "../.test-dist/loaders/gltf/gltfTextures.js";
 import { TextureImage } from "../.test-dist/texture/TextureImage.js";
 import { Texture } from "../.test-dist/texture/Texture.js";
 import { MATERIAL_TEXTURE_PROPERTIES } from "../.test-dist/assets/PcMaterialTextures.js";
+import { validateAlphaHash } from "../.test-dist/material/AlphaHash.js";
 
 export function offlineMaterialInputs(document) {
   const sourceMaterials = [...(document.materials ?? []), {}];
@@ -24,6 +25,7 @@ export function offlineMaterialInputs(document) {
     }
     materials[index].translucency_weight = foliage.translucencyWeight;
     materials[index].translucency_color.set(1, 1, 1);
+    if (foliage.alphaHash) validateAlphaHash(foliage.alphaHash);
   }
   const ids = new Map(textures.map((texture, index) => [texture, index]));
   // A glTF texture/sampler may feed unrelated material roles. Keep authored
@@ -62,5 +64,6 @@ export function offlineMaterialInputs(document) {
   // the actual appended default binding. The compatibility itself has no ID.
   usages[0xffffffff] = usages.at(-1);
   compatibility[0xffffffff] = compatibility.at(-1);
-  return { sourceMaterials, textures, materials, usages, compatibility, textureIndices: ids };
+  const foliageProfiles = sourceMaterials.map((material) => material.extras?.eengineFoliage?.alphaHash);
+  return { sourceMaterials, textures, materials, usages, compatibility, textureIndices: ids, foliageProfiles };
 }

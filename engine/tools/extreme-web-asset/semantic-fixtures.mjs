@@ -5,6 +5,7 @@ import { spawnSync } from "node:child_process";
 import { resolve, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { nativeCook } from "./cook.mjs";
+import { readImagePayload } from "../image-payloads.mjs";
 
 // Small, reproducible P0-2 oracle input. The independent pinned libavif decoder
 // supplies the encoded image's alpha reference; final BC sampling runs on GPU.
@@ -20,7 +21,9 @@ const build = JSON.parse(await readFile(join(root,".local/extreme-web-asset/nati
 const record = build.binaries["avifdec.exe"], decoder = resolve(root,record.path);
 if (hash(await readFile(decoder)) !== record.sha256) throw new Error("Independent decoder identity mismatch");
 const png = join(output,"reference.png");
-const decoded = spawnSync(decoder,[join(output,`${product.directory.items[0].sha256}.blob`),png],{encoding:"utf8",windowsHide:true});
+const avif = join(output, "independent-reference.avif");
+await writeFile(avif, await readImagePayload(output, product.directory.items[0].sha256));
+const decoded = spawnSync(decoder,[avif,png],{encoding:"utf8",windowsHide:true});
 if (decoded.status !== 0) throw new Error(decoded.stderr);
 const sharp = createRequire(join(root,".local/offline-cook-deps/package.json"))("sharp");
 const { data,info } = await sharp(await readFile(png)).ensureAlpha().raw().toBuffer({resolveWithObject:true});

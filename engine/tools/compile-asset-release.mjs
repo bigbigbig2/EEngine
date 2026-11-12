@@ -15,6 +15,11 @@ import { readImageTextureDirectory } from "../.test-dist/assets/ImageTextureProd
 import { MemoryRangeReadablePackV6, openOegPackV6 } from "../.test-dist/assets/OegPackV6.js";
 import { offlineMaterialInputs } from "./offline-material-usage.mjs";
 import { mapOfflineWork } from "./offline-work.mjs";
+import { readImagePayloadIndex } from "./image-payloads.mjs";
+import { ImageTextureSource } from "../.test-dist/assets/ImageTextureSource.js";
+import { CookedAssetPreparation } from "../.test-dist/assets/codec/CookedAssetPreparation.js";
+import { Texture } from "../.test-dist/texture/Texture.js";
+import { pathToFileURL } from "node:url";
 
 /** Whole-scene products and global package assembly. Geometry and image Cook
  * outputs are compiler intermediates, never another deployment layout. */
@@ -41,6 +46,9 @@ export async function compileAssetRelease({
   output = resolve(output);
   const store = new AssetCompilerStore(cas, signal),
     blobs = [];
+  const imageProductsById = new Map();
+  const sourceOwners = [];
+  let imagePreparation;
   if (!Number.isInteger(publicationConcurrency) || publicationConcurrency < 1 || publicationConcurrency > 13)
     throw new Error("Invalid publication concurrency");
   await mkdir(output, { recursive: true });
@@ -243,23 +251,29 @@ export async function compileAssetRelease({
       if (directory.schemaVersion !== 6 || contentHash(bytes) !== product.identity)
         throw new Error("Image compiler product changed");
       const id = await put(bytes, "image-product", 0);
+      const payloadIndex = await readImagePayloadIndex(product.directory);
+      imageProductsById.set(id, { directory, payloadIndex, path: product.path });
+      const payloadSource = directory.items.length
+        ? await store.openFileSlices(payloadIndex.path, payloadIndex.bytes)
+        : null;
       const dependencyGroup = `image/${id}`,
         bootstrap = [],
         firstUse = imageBootstrapPayloads(directory);
       images.push(id);
       for (const item of directory.items) {
         const isBootstrap = firstUse.has(item.sha256);
-        const payload = await readFile(join(product.directory, `${item.sha256}.blob`));
-        if (payload.length !== item.bytes || contentHash(payload) !== item.sha256)
-          throw new Error("Image compiler payload changed");
-        const payloadId = await put(
-          payload,
-          item.kind === "exact" ? "exact-alpha" : "image",
-          isBootstrap ? 0 : 1,
-          `${id}/${item.mip}/${item.x}/${item.y}`,
-          item.kind === "exact" ? 1 : 0,
-          item.decodedBytes
-        );
+        const payload = payloadIndex.items.get(item.sha256);
+        if (!payload || payload.bytes !== item.bytes) throw new Error("Image compiler payload changed");
+        const blob = store.registerSlice(payloadSource, item.sha256, item.bytes, BigInt(payload.offset));
+        blobs.push({
+          ...blob,
+          kind: item.kind === "exact" ? "exact-alpha" : "image",
+          priority: isBootstrap ? 0 : 1,
+          affinity: `${id}/${item.mip}/${item.x}/${item.y}`,
+          order: item.kind === "exact" ? 1 : 0,
+          decodedBytes: item.decodedBytes
+        });
+        const payloadId = blob.id;
         layout(payloadId, { dependencyGroup, firstUseClass: isBootstrap ? 2 : 5 });
         if (isBootstrap) bootstrap.push(payloadId);
       }
@@ -274,6 +288,38 @@ export async function compileAssetRelease({
     ].sort((a, b) => a - b);
     const materialMap = new Map(liveMaterials.map((index, slot) => [index, slot]));
     const materials = liveMaterials.map((index) => sourceMaterials[index]);
+    for (const index of liveMaterials) {
+      const profile = catalog.document.materials?.[index]?.extras?.eengineFoliage?.alphaHash;
+      if (!profile) continue;
+      const owner = sourceMaterials[index];
+      const original = owner.texture_albedo;
+      const products = textureProducts.get(original);
+      const imageId = typeof products === "string" ? products : products?.get("srgb-rgb");
+      const product = imageProductsById.get(imageId);
+      if (!product || product.directory.coverageProfile?.method !== "mean-alpha-v1" ||
+          product.directory.colorEncoding !== "premultiplied-linear-v1") {
+        throw new Error("Final hashed material requires its completed mean-alpha image product");
+      }
+      const locations = new Map(product.directory.items.map((item) => {
+        const extent = product.payloadIndex.items.get(item.sha256);
+        if (!extent || extent.bytes !== item.bytes) throw new Error("Final foliage extent missing");
+        return [item.sha256, { uri: product.payloadIndex.uri, offset: String(extent.offset), objectBytes: String(product.payloadIndex.bytes) }];
+      }));
+      imagePreparation ??= new CookedAssetPreparation({ maxWorkers: 1 });
+      const source = ImageTextureSource.fromDirectory(imageId, pathToFileURL(product.path).href,
+        product.directory, locations, imagePreparation);
+      sourceOwners.push(source);
+      const texture = Texture.fromImageSource(source);
+      for (const key of ["flags", "minFilter", "magFilter", "mipmapFilter", "wrapS", "wrapT", "wrapR", "dimensions", "mipmapGenerationFilter"]) {
+        texture[key] = original[key];
+      }
+      textureProducts.set(texture, products);
+      owner.texture_albedo = texture;
+      owner.alpha_method = "hashed";
+      owner.alpha_hash_scale = profile.scale;
+      owner.alpha_hash_max_lod = profile.maxLod ?? 32;
+      owner.alpha_hash_domain = [...profile.domain];
+    }
     const material = compileMaterialProduct(materials, (texture, decode) => {
       const id = textureProducts.get(texture);
       if (!id) throw new Error("Material texture has no compiled Image Product");
@@ -522,6 +568,8 @@ export async function compileAssetRelease({
     await writeFile(join(output, "compiler-release.json"), canonicalJson({ sceneProduct, ...result }) + "\n");
     return result;
   } finally {
+    for (const source of sourceOwners) source.close();
+    imagePreparation?.dispose();
     await metadataFile.close();
   }
 }

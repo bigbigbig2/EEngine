@@ -3,6 +3,12 @@ id: eengine-offline-asset-compiler-2026-11
 state: current
 verifies:
   files:
+    - engine/tools/image-payload-index.mjs
+    - engine/tools/image-payloads.mjs
+    - engine/tools/offline-cook-budget.mjs
+    - engine/tools/offline-foliage-profile.mjs
+    - engine/tools/texture-codec/BcPageEncoder.cpp
+    - engine/tools/texture-codec/CanonicalResampleNative.cpp
     - engine/tools/cook-offline-scene.mjs
     - engine/tools/cook-range-gltf-scene.mjs
     - engine/tools/offline-asset-catalog.mjs
@@ -480,3 +486,21 @@ Native geometry assembly、发布 I/O 和解码/统计是三个独立执行域�
 Cost Card：N为逻辑页数，L为G/Q编码字节，P为已有Native pack字节。Zorah当前记录N=254235，L=42049877297B，2N=508470次逻辑页入库调用；独立页物理文件数受去重影响，不能把调用数当文件数。删除全部逐页scratch写入及最多L的独立页CAS副本；0/50/100%页CAS已命中时，分别最多省去L/0.5L/0的新增CAS payload写入，三种情况都省去L的scratch写入。父pack认证仍读P，最终shard payload读写L和所有必需SHA/解码/coverage保留；发布前检查由多次随机block读取改为每shard一次完整顺序读取，同时维护所有block/whole哈希。同步次数从逐个新页文件转为既有durable pack与最终shard/metadata，不通过删持久化保证获得收益。
 
 新增内存为O(unique page references)元数据（最多100万条）和最多4路有界shard读写buffer（每路4MiB），另有每CPU worker最多128MiB编码窗口与其原完整decoder/coverage工作集；本模型最大primitive约3205万source triangles。新调度不保证CPU保持80%，I/O并发不等于吞吐提升。GPU bytes/ALU/samples/dispatch/submit新增为0；Native压缩、布局、Query/数值和runtime ABI不变。实际完整Zorah耗时、峰值与完成资格只读[执行§26](../implementation/eengine-offline-asset-compiler-execution-2026-11.md#offline-parallel-publication-execution)，不以小输入或开启13 workers冒称净提速。
+
+
+## 2026-11-12：离线数据流与 CPU 调度优化
+
+目标是减少相同 High/profile 的文件中转和重复产品。BC7E slow、BC5/BC4 HQ、RDO 分支、三档 Zstd、mip 滤波和 alpha/normal 语义全部保留。此处为已有算法的本地 I/O 与调度集成，不新增压缩算法或 renderer owner。
+
+1. 高频目录由调用者显式指定：场景工作区使用 EENGINE_COOK_WORKSPACE，CAS 使用 EENGINE_ASSET_COMPILER_STORE；TEMP/TMP 独立配置。发布根仍归本地 asset 路径。磁盘容量在真实运行前按完整源和工作集估算，实际运行跟踪剩余空间。
+2. BcPageEncoder 输出 pages.bin 与 v2 result 索引，每条记录携带 u64 物理 offset。唯一页在一个顺序文件内去重；不再创建逐页原生临时文件。编码算法与独立每页身份不变。
+3. image-payloads.mjs 为每个图片产品发布一个内容寻址 packed 文件及 image-payloads.json。BC packed CAS extent 顺序复制到自包含图片包；exact R8/AVIF 负载追加到同一文件。仍有一次 portable packed handoff，不宣称零复制。compileAssetRelease/targeted foliage 直接 registerSlice，图片负载不再进入 publication metadata spool。最终 shard writer 验证每个内容摘要，完成持久化后发布 root；新格式不提供旧 loose-VT 的兼容读取。
+4. 树木 source preparation 声明最终 alphaHash。离线 usage 阶段只保存 authoring recipe；完成真实 mean-alpha/premultiplied 产品后，发布编译器用真实 ImageTextureSource 绑定给 MaterialProduct，再启用 hashed 材质。VT 示例只组合已完成的 final profile，不在 composed 后重新烘焙叶片。普通 threshold MASK 的独立语义继续保留。
+5. canonical mip 链单次调用原生 --chain，逐级调用原有 image_resample，保持每级 UNORM8 量化和顺序依赖。保留基础层和全部 mip；不引入另一套滤波公式。
+6. offlineCookBudget 对场景的 imageWorkers×bcThreads 总量作显式 CPU 准入，默认按总预算分配，不让每个 Worker 独占 hardware_concurrency。并发选择使用独立冷 CAS、真实纹理角色、相同质量并核对产品身份；不把 CPU 调度测量当 Renderer 性能资格。
+
+Cost Card：删除约 O(unique pages) 个 native 散文件、packed 后再次拆页、图片 publication spool 副本，以及每 mip 的输入文件往返和子进程启动；新开销为每产品一个 payload 文件、一个 bounded 索引和一次 packed handoff，索引容量 65536、总 payload 上界 8 GiB、单 item 上界 4 MiB。Native 写入临界区只保护顺序 packed append；编码/RDO/Zstd 保持页级并行。内存增加每个 writer 最多 4 MiB 顺序拷贝 buffer 和 O(items) 索引，仍保留完整 canonical mip 工作集。GPU ADD=0，不新增 pass、submit、readback 或运行时资源。ideal/expected 收益来自省去文件系统操作；worst 为小产品无明显收益但仍增加有限索引开销。没有对最终 FPS 或固定加速倍数作承诺。
+
+来源复用：沿用 bc7enc_rdo b9438627eef73a1157e84201b6fa6eb2ffd6d9f0、Basis canonical resampler 99f52d63aa6799cbdaecfe977111dc5ec3b31d47 和 Zstd 1.5.7 已有固定来源与许可证。EncodePageRaw/CompressBestZstd、image_resample 数学内核未删改；调整线程调度、输出布局、调用边界和计时。Native BC/RDO/Zstd 分段为各工作线程耗时累计，不能相加当作 Wall time。
+
+优化 break-even：令旧散文件创建/持久化/拆包/额外复制可删除成本为 T，新索引、packed append 临界区与 portable handoff 相对成本为 H；删除 0/50/100% 的 T 时收益分别为 -H、0.5T-H、T-H，必须由实测满足删除比例×T>H 才能宣称收益。100% 只指可删中转，BC/RDO/Zstd、必要哈希、最终 shard 和完整验证仍计费。恒值/小图 T 很小可能不获益，格式闭包仍要求统一 packed owner；未测完整旧场景基线时不给总加速倍数。

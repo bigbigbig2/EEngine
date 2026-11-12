@@ -274,7 +274,9 @@ test("native generated AVIF metadata is admitted; malformed size, CICP and trans
   const rawDir = await readFile(new URL("directory.json", path));
   const d = rawDir[0] === 0x7b ? JSON.parse(rawDir.toString("utf8")) : readImageTextureDirectory(new Uint8Array(rawDir));
   const item = d.items[0];
-  const bytes = new Uint8Array(await readFile(new URL(item.sha256 + ".blob", path)));
+  const { readImagePayload } = await import("../../tools/image-payloads.mjs");
+  const { fileURLToPath } = await import("node:url");
+  const bytes = new Uint8Array(await readImagePayload(fileURLToPath(path), item.sha256));
   validateImageAvif(bytes, item, "normal-xy");
   // Larger legal pictures can select a different AV1 level without changing 444/depth/profile.
   const largerLevel = bytes.slice();
