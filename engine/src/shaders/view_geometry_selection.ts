@@ -7,7 +7,7 @@ import { HZB_FOOTPRINT_WGSL } from "./hzb_footprint.js";
 import { RESIDENT_GEOMETRY_WGSL, residentGeometryBanks } from "./resident_geometry.js";
 import { GEOMETRY_PAGE_DEMAND_WGSL } from "../gpu/GeometryPageDemandAbiV1.js";
 
-/** Finite multipass node wavefront and packed group/cluster tasks.
+/** Finite dispatch-ordered node wavefront and packed group/cluster tasks.
  * Eight group ranges share each 64-lane cluster tile. No global polling, device address
  * or wave-width assumption. Each group reserves its compact 8B refs once.
  * Predicted rejections retain disjoint node continuations for same-frame HZB.
@@ -40,7 +40,7 @@ struct SelectionSettings {
 @group(0) @binding(3) var<storage, read> resident_heap: array<u32>;
 @group(0) @binding(4) var<storage, read> instances: array<EEngineFrameInstanceRecord>;
 struct TraversalTasks {
-  // node counts[2], group count, ping-pong phase; node/group indirect args
+  // node counts[2], group count, ping-pong phase; twelve reserved words
   header: array<atomic<u32>, 16>,
   records: array<vec4u>,
 }
@@ -51,6 +51,9 @@ struct TraversalTasks {
 @group(1) @binding(0) var hzb: texture_2d<f32>;
 @group(1) @binding(1) var<storage, read_write> demand: array<atomic<u32>>;
 @group(1) @binding(2) var<storage, read_write> demand_mask: EEngineGeometryPageDemandMaskV1;
+// Only begin/advance bind this group. Indirect consumers have a two-group
+// pipeline layout, so storage and indirect never overlap in one dispatch.
+@group(2) @binding(0) var<storage, read_write> dispatch_arguments: array<u32>;
 
 var<workgroup> node_prefix: array<vec2u, 64>;
 var<workgroup> node_base: vec2u;
@@ -117,19 +120,13 @@ fn selection_group_error(asset: EEngineGeometryProductResolvedAssetV1, global_gr
   return hierarchy_projected_error_pixels(bitcast<f32>(metadata[at + 7u]),
     hierarchy_transform_sphere(sphere, transform), hierarchy_conservative_scale(transform), &view);
 }
-fn selection_demand(asset: EEngineGeometryProductResolvedAssetV1, page: u32, usage: bool) {
-  let global = asset.page_begin + page;
-  let at = 8u + global * 8u + select(0u, 4u, usage);
-  if at + 4u > arrayLength(&demand) {
-    atomicOr(&output.control.status, 2u); return;
+fn selection_demand(asset: EEngineGeometryProductResolvedAssetV1, page: u32, usage: bool, error_pixels: f32) {
+  let priority = eengine_geometry_demand_priority(error_pixels, view.sse.x, view.limits.z);
+  if !eengine_geometry_page_demand_accumulate(&demand, &demand_mask, view.limits.w,
+    asset.page_begin + page, asset.product_table_slot, asset.product_generation, page,
+    priority, view.limits.z, usage) {
+    atomicOr(&output.control.status, 2u);
   }
-  let flags = view.limits.z | select(0u, 0x80000u, usage);
-  if !eengine_geometry_page_demand_mask_try_mark(&demand_mask, global * 2u + select(0u, 1u, usage), view.limits.w) { return; }
-  atomicAdd(&demand[select(0u, 4u, usage)], 1u);
-  atomicStore(&demand[at], asset.product_table_slot);
-  atomicStore(&demand[at + 1u], asset.product_generation);
-  atomicStore(&demand[at + 2u], page);
-  atomicOr(&demand[at + 3u], flags);
 }
 // Optimization pressure is fail-open. A refused continuation stays in the
 // first pass; rejected work is never discarded to satisfy an arena budget.
@@ -151,9 +148,9 @@ fn selection_reject(instance_slot: u32, geometry: u32, node: u32, mask: vec4u, k
 fn selection_dispatch(at: u32, count: u32, width: u32) {
   let groups = (count + width - 1u) / width;
   let x = min(groups, view.limits.x);
-  atomicStore(&tasks.header[at], x);
-  atomicStore(&tasks.header[at + 1u], (groups + max(x, 1u) - 1u) / max(x, 1u));
-  atomicStore(&tasks.header[at + 2u], 1u);
+  dispatch_arguments[at] = x;
+  dispatch_arguments[at + 1u] = (groups + max(x, 1u) - 1u) / max(x, 1u);
+  dispatch_arguments[at + 2u] = 1u;
 }
 @compute @workgroup_size(1)
 fn begin_packet_selection() {
@@ -164,8 +161,8 @@ fn begin_packet_selection() {
   atomicStore(&tasks.header[1], 0u);
   atomicStore(&tasks.header[2], 0u);
   atomicStore(&tasks.header[3], 0u);
-  selection_dispatch(4u, count, 64u);
-  selection_dispatch(8u, 0u, 8u);
+  selection_dispatch(0u, count, 64u);
+  selection_dispatch(4u, 0u, 8u);
 }
 @compute @workgroup_size(64)
 fn seed_tasks(@builtin(global_invocation_id) id: vec3u, @builtin(num_workgroups) grid: vec3u) {
@@ -188,8 +185,8 @@ fn advance_wave() {
   let next = old ^ 1u;
   atomicStore(&tasks.header[old], 0u);
   atomicStore(&tasks.header[3], next);
-  selection_dispatch(4u, atomicLoad(&tasks.header[next]), 64u);
-  selection_dispatch(8u, atomicLoad(&tasks.header[2]), 8u);
+  selection_dispatch(0u, atomicLoad(&tasks.header[next]), 64u);
+  selection_dispatch(4u, atomicLoad(&tasks.header[2]), 8u);
 }
 @compute @workgroup_size(64)
 fn select_nodes(@builtin(workgroup_id) workgroup: vec3u, @builtin(num_workgroups) grid: vec3u,
@@ -222,12 +219,18 @@ fn select_nodes(@builtin(workgroup_id) workgroup: vec3u, @builtin(num_workgroups
           let group_id = eengine_virtual_node_group_id_v1(node);
           let group = eengine_virtual_group_v1(&metadata, asset, group_id);
           if !group.valid { atomicOr(&output.control.status, 1u); }
-          else if (instance.source.flags & 64u) != 0u || selection_group_error(asset, group_id, transform) > view.sse.x {
-            let location = eengine_geometry_product_lookup_page_heap_v1(&metadata, asset, group.page_id);
-            if (group.flags & EENGINE_VIRTUAL_GROUP_EFFECTIVE) != 0u && location.valid {
-              group_task = 1u;
-              selection_demand(asset, group.page_id, true);
-            } else { selection_demand(asset, group.page_id, false); }
+          else {
+            let error_pixels = select(selection_group_error(asset, group_id, transform),
+              3.402823466e38, (instance.source.flags & 64u) != 0u);
+            if error_pixels > view.sse.x {
+              let location = eengine_geometry_product_lookup_page_heap_v1(&metadata, asset, group.page_id);
+              if (group.flags & EENGINE_VIRTUAL_GROUP_EFFECTIVE) != 0u && location.valid {
+                group_task = 1u;
+                selection_demand(asset, group.page_id, true, error_pixels);
+              } else {
+                selection_demand(asset, group.page_id, false, error_pixels);
+              }
+            }
           }
         } else {
           children = eengine_virtual_node_child_count_v1(node);

@@ -3,6 +3,14 @@ id: porting/renderer
 state: current
 verifies:
   files:
+    - engine/src/framegraph/BufferUploadPlan.ts
+    - engine/src/gpu/GeometryPageStreamingRuntime.ts
+    - engine/src/gpu/GeometryResidencyPolicy.ts
+    - engine/src/gpu/GeometryPageDemandAbiV1.ts
+    - engine/src/gpu/VirtualGeometryResidency.ts
+    - engine/src/gpu/OffsetAllocator.ts
+    - engine/src/shaders/view_geometry_selection.ts
+    - engine/src/render/ViewGeometryExecution.ts
     - engine/tools/image-payloads.mjs
     - engine/tools/offline-cook-budget.mjs
     - engine/tools/texture-codec/CanonicalResampleNative.cpp
@@ -191,6 +199,34 @@ verifies:
 ---
 
 # EEngine Next：开源迁移来源与采用边界
+
+<a id="geometry-execution-c-20261112"></a>
+
+## Geometry Execution C：同 pass 逐层间接执行参考（2026-11-12）
+
+Reference / Local：Solstice MIT `c6338e110ad08c8287496fc00428355b224b02fa`，本地 HEAD/LICENSE 与实际文件已核对。[`culling.rs::CullPipelines::record`](https://github.com/SamG-Coder/solstice/blob/c6338e110ad08c8287496fc00428355b224b02fa/crates/solstice-render/src/vg/culling.rs) 的单 compute pass、有限深度 seed/advance/process indirect/finish → 本地 `ViewGeometryExecution.selectBatches` 的 seed/select_nodes/advance_wave/finish/select_groups indirect；[`cull_control.wgsl::advance`](https://github.com/SamG-Coder/solstice/blob/c6338e110ad08c8287496fc00428355b224b02fa/crates/solstice-render/shaders/vg/cull_control.wgsl) 与独立 `Args` binding → 本地 `view_geometry_selection.ts::selection_dispatch` 和 producer 专用 group 2。保留完整有限迭代和每次 dispatch 的数据依赖；indirect consumer layout 排除 writable args，同 pass 的合法性依据 [WebGPU usage scopes](https://www.w3.org/TR/webgpu/#resource-usages)。未复制其框架或 shader 内核，不声明完整移植/adoption。
+
+Adapt / 本地差异：EEngine 继续采用双队列 phase、原 64-lane prefix、每 8 lane 一个 Group、二维间接网格、完整 frame/generation/demand、HZB 拒绝 mask/恢复及 arena 压力 fail-open；上游 32-lane process、单 append 队列、SW/HW/speck 分流不进入本地。只写 node/group 两条参数，复用原 48B scratch；没有删必要节点测试或以 dispatch 融合改变算法。packet 全阶段与独立 pass 保留。研究 `cull.wgsl` 的 per-cluster atomic 后，Group lane/聚合/私有 mask 及 packet hash/packed loads 作为 Local 测试候选，因完整组回退或整链小收益未进生产；不是移植失败后的近似替代。
+
+来源闭包核对：producer 参数、真实 indirect consumer、完整输出/计数、二维与空网格/未完成遍历、当前 HZB 和拒绝压力、透明/light-view、abort/retry/device loss/Query/fence 均有本轮直接验证。局部 GPU timestamp 及 CPU 编码结果归[执行记录](../implementation/eengine-virtual-geometry-reconstruction-execution-2026-11.md#geometry-c-20261112)，[设计与 Cost Card](../design/eengine-virtual-geometry-reconstruction-2026-11.md#geometry-c-20261112)；不是整 Zorah/Bistro FPS 或完整画质资格。
+
+<a id="geometry-residency-a-20261112"></a>
+
+## Geometry Residency A：需求与竞价替换参考（2026-11-12）
+
+Reference / Local，Solstice MIT `c6338e110ad08c8287496fc00428355b224b02fa`（本地HEAD和LICENSE核对）：[`shaders/vg/cull.wgsl`](https://github.com/SamG-Coder/solstice/blob/c6338e110ad08c8287496fc00428355b224b02fa/crates/solstice-render/shaders/vg/cull.wgsl)的parent_pixels线性request与atomicMax→EEngine `view_geometry_selection.ts::selection_demand`及`GeometryPageDemandAbiV1`投影比例/packed max+flags；[`streaming/residency.rs`](https://github.com/SamG-Coder/solstice/blob/c6338e110ad08c8287496fc00428355b224b02fa/crates/solstice-render/src/streaming/residency.rs)的`ask/asked`双span峰值、`find_outbid`2倍迟滞及predictive不得竞价、`find_victims`不再使用优先→`GeometryResidencyPolicy`与`VirtualGeometryResidency`；`streaming/mod.rs::update`60Hz elapsed→`advanceStreamingTime`，保留帧身份用于反馈与fence。
+
+未宣称忠实移植整个Residency：上游固定slot与LOD band/借用、kept-view redrawn/held/awaited profile不适配本地多View、变长Lease和Query租约。EEngine保留完整依赖/根/Query保护、冻结快照和延迟提交/abort/fence；本地额外计算全部牺牲页同类别bid之和与allocator真实fit，避免按一页换一页。对OffsetAllocator新增只读压力预检是Local adaptation，不修改其固定MIT donor revision及正常allocate/free路径；descriptor/topology全部纳入。生产接线与验证资格分别见[设计](../design/eengine-virtual-geometry-reconstruction-2026-11.md#residency-a-20261112)和[执行](../implementation/eengine-virtual-geometry-reconstruction-execution-2026-11.md)，不由本条提升为完整上游adoption。
+
+2026-11-13完整Zorah纠正：同revision `residency.rs::install_ready(frame, limit)`一轮处理多个可安装到达页，`find_outbid/find_victims`不要求所有不用的slot逐帧释放。本地此前“单exact plan/延迟pump”过度串行化unused回收，补充`GeometryResidencyPolicy.extendGeometryUnusedReclamation`→StreamingRuntime普通publication→原fence→原Stage。它是Local bounded reclaim组织，不是上游fixed-slot即时覆盖移植；只追加已通过root/Query/DAG/cooldown筛选且category0/priority0的stale页，限定真实blocked raw payload和原8MiB/128页目标，没有pending retirement才扩展，活跃/预测bid不额外消费。上游许可/内核不新增复制，独立多Product abort/fence合同、真实production Zorah计数与成本见执行记录；不以这项修正升级为完整residency adoption。
+
+<a id="geometry-publication-b-20261112"></a>
+
+## Geometry Publication B：连续 metadata 更新参考（2026-11-12）
+
+Reference / Local：Solstice `c6338e110ad08c8287496fc00428355b224b02fa`，MIT，[streaming/mod.rs](https://github.com/SamG-Coder/solstice/blob/c6338e110ad08c8287496fc00428355b224b02fa/crates/solstice-render/src/streaming/mod.rs)的`merged_runs`及安装后dirty record上传 → 本地`framegraph/BufferUploadPlan.ts::planBufferUpload`和`GPUCommandContext.uploadRegions` → `GeometryPageStreamingRuntime.preparePublication`收集Product patch → 同一普通帧GPU metadata消费者。研究其排序、连续范围合并和无工作不写的组织；非代码内核移植，不声明完整Solstice算法adoption。
+
+适配：EEngine无可覆盖全部间隙的CPU shadow，因此只合并准确相邻字节；有重叠时保留caller原写序，稀疏4B Effective flags不扩成96B整记录。保留EEngine staging、Readiness、observer提交/回滚、Query与fence生命周期；不采用Solstice直接queue写地址、192页阈值、OUTBID、反馈或软光栅。联合预算、hidden Stage credit、实际Readiness缩批与统计属于Local普通工程集成。Cost Card和实际验证见[设计](../design/eengine-virtual-geometry-reconstruction-2026-11.md#publication-b-20261112)与[执行](../implementation/eengine-virtual-geometry-reconstruction-execution-2026-11.md)。
 
 <a id="foliage-research-20261111"></a>
 

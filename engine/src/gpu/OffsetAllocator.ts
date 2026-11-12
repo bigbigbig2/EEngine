@@ -108,6 +108,47 @@ export class OffsetAllocator {
     return offsetClassSize(top * 8 + leaf);
   }
 
+  /** Pressure-only preview. Uses the same rounded size class and physical
+   * neighbours as allocate/free, without mutating live leases or GPU offsets. */
+  canAllocateAfterFree(size: number, releases: readonly OffsetAllocation[]): boolean {
+    if (!Number.isSafeInteger(size) || size <= 0 || size > this.#size) {
+      return false;
+    }
+    const released = new Set<number>();
+    for (const allocation of releases) {
+      const node = allocation.node;
+      if (this.#used[node] !== 1 || this.#generations[node] !== allocation.generation ||
+          this.#offsets[node] !== allocation.offset || this.#sizes[node] !== allocation.size) {
+        throw new Error("Offset allocation preview contains a stale or foreign lease");
+      }
+      released.add(node);
+    }
+    const required = offsetClassSize(offsetSizeClass(size, true));
+    let largest = this.largestFreeRegionLowerBound;
+    let availableNodes = this.#freeCount;
+    const visited = new Set<number>();
+    const free = (node: number) => node !== UNUSED && (this.#used[node] === 0 || released.has(node));
+    for (const node of released) {
+      if (visited.has(node)) {
+        continue;
+      }
+      let first = node;
+      while (free(this.#prev[first]!)) {
+        first = this.#prev[first]!;
+      }
+      let count = 0;
+      let length = 0;
+      for (let current = first; free(current); current = this.#next[current]!) {
+        visited.add(current);
+        length += this.#sizes[current]!;
+        count++;
+      }
+      largest = Math.max(largest, length);
+      availableNodes += count - 1;
+    }
+    return availableNodes >= 2 && largest >= required;
+  }
+
   allocate(size: number): OffsetAllocation | undefined {
     if (!Number.isSafeInteger(size) || size <= 0 || size > this.#size) {
       return undefined;

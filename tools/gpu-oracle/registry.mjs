@@ -10,6 +10,15 @@
 //   note         provenance, or the exact observed blocker, shown in reports
 
 export const oracles = Object.freeze([
+  Object.freeze({ name: "authored-directional", file: "engine/tests/oracle/authored-directional-gpu.mjs",
+    url: "/engine/tests/oracle/authored-directional-gpu.mjs", entry: "runAuthoredDirectionalGpu",
+    requiredLimits: { maxStorageBuffersPerShaderStage: 16 },
+    allowPrefixes: ["engine/src/render/assets/", "engine/src/assets/web-cook/wasm/vendor/"],
+    description: "Lit authored-directional-only HDR without physical environment, intensity edits and last-light removal." }),
+  Object.freeze({ name: "view-geometry-c", file: "engine/tests/oracle/view-geometry-c-gpu.mjs",
+    url: "/engine/tests/oracle/view-geometry-c-gpu.mjs", entry: "runViewGeometryCGpu",
+    requiredLimits: { maxStorageBuffersPerShaderStage: 16 }, requiredFeatures: ["timestamp-query"],
+    timeoutMs: 180000, description: "Pre-C baseline and complete Group/packet execution candidates with independent outputs and GPU timestamps." }),
  Object.freeze({name:"fog-m4-renderer",file:"engine/tests/oracle/fog-m4-renderer-gpu.mjs",url:"/engine/tests/oracle/fog-m4-renderer-gpu.mjs",entry:"runFogM4RendererGpu",allowPrefixes:["engine/src/render/assets/","engine/src/assets/web-cook/wasm/vendor/",".local/extreme-web-asset/"],requiredLimits:{maxStorageBuffersPerShaderStage:16},requiredFeatures:["texture-formats-tier1"],timeoutMs:480000,description:"Fog M4 production Renderer closure"}),
  Object.freeze({name:"fog-m4",file:"engine/tests/oracle/fog-m4-gpu.mjs",url:"/engine/tests/oracle/fog-m4-gpu.mjs",entry:"runFogM4Gpu",requiredLimits:{maxStorageBuffersPerShaderStage:16},requiredFeatures:["texture-formats-tier1"],timeoutMs:240000,description:"Fog M4 production coefficient and transport closure"}),
   Object.freeze({name:"weather-diagnostics",file:"engine/tests/oracle/weather-diagnostics-gpu.mjs",url:"/engine/tests/oracle/weather-diagnostics-gpu.mjs",entry:"runWeatherDiagnosticsGpu", allowPrefixes:["engine/src/render/assets/","engine/src/assets/web-cook/wasm/vendor/",".local/extreme-web-asset/"], requiredLimits:{maxStorageBuffersPerShaderStage:16}, requiredFeatures:["float32-blendable","timestamp-query","texture-formats-tier1","texture-compression-bc"], timeoutMs:240000, description:"Weather diagnostic variants preserve output and reconcile real GPU work/lifecycle"}),
@@ -1398,6 +1407,36 @@ export const oracles = Object.freeze([
       "HierarchicalWorkGenerator root/hierarchy kernels over 20 camera frames, with the old double-transform false rejection as negative control.",
     timeoutMs: 180_000,
     note: "Drives the production owner HierarchicalWorkGenerator from engine/.test-dist."
+  }),
+  Object.freeze({
+    name: "geometry-publication-batch",
+    file: "engine/tests/oracle/geometry-publication-batch-gpu.mjs",
+    url: "/engine/tests/oracle/geometry-publication-batch-gpu.mjs",
+    entry: "runGeometryPublicationBatchGpu",
+    requiredLimits: { maxStorageBuffersPerShaderStage: 16 },
+    allowPrefixes: ["engine/src/assets/web-cook/wasm/vendor/"],
+    timeoutMs: 120000,
+    description: "Production bounded metadata publication, abort/retry and contiguous/sparse GPU copies."
+  }),
+  Object.freeze({
+    name: "geometry-residency-priority",
+    file: "engine/tests/oracle/geometry-residency-priority-gpu.mjs",
+    url: "/engine/tests/oracle/geometry-residency-priority-gpu.mjs",
+    entry: "runGeometryResidencyPriorityGpu",
+    requiredFeatures: ["timestamp-query"],
+    requiredLimits: { maxStorageBuffersPerShaderStage: 16 },
+    timeoutMs: 120000,
+    description: "Projected-error priorities, competing packed atomic updates and actual frozen feedback export."
+  }),
+  Object.freeze({
+    name: "geometry-residency-replacement",
+    file: "engine/tests/oracle/geometry-residency-replacement-gpu.mjs",
+    url: "/engine/tests/oracle/geometry-residency-replacement-gpu.mjs",
+    entry: "runGeometryResidencyReplacementGpu",
+    requiredLimits: { maxStorageBuffersPerShaderStage: 16 },
+    allowPrefixes: ["engine/src/assets/web-cook/wasm/vendor/"],
+    timeoutMs: 120000,
+    description: "Real feedback to shared-pool outbid replacement, pending retirement, publication abort and fenced reuse."
   }),
   Object.freeze({
     name: "self-test-wrong-kernel",

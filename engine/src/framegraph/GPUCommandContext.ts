@@ -2,6 +2,7 @@ import { beginNativeComputePass, beginNativeRenderPass } from "../devtools/Nativ
 import { CommandDiagnostics } from "../devtools/CommandDiagnostics.js";
 import { RendererMetric } from "../devtools/RendererInstrumentation.js";
 import type { FrameHandle } from "../devtools/FrameIdentity.js";
+import { planBufferUpload, type BufferUploadRegion, type BufferUploadStatistics } from "./BufferUploadPlan.js";
 /**
  * GPU 命令上下文：封装命令编码器、渲染/计算通道和调试计时，作为帧图执行层的统一入口。
  */
@@ -411,51 +412,37 @@ export class GPUCommandContext {
 
   /**
    * One pooled upload buffer for many small destinations, then one ordered copy
-   * per region inside this frame's encoder. Used by transactional address
+   * per contiguous destination run inside this frame's encoder. Overlapping
+   * writes retain their original order. Used by transactional address
    * publication: nothing becomes visible before the submission that carries it,
    * and an aborted command drops every copy with its encoder.
    */
-  uploadRegions(
-    regions: readonly {
-      readonly destination: GPUBuffer;
-      readonly destinationOffset: number;
-      readonly bytes: Uint8Array;
-    }[]
-  ): void {
+  uploadRegions(regions: readonly BufferUploadRegion[]): BufferUploadStatistics {
     if (regions.length === 0) {
-      return;
+      return { regions: 0, copies: 0, bytes: 0 };
     }
-    let total = 0;
-    for (const region of regions) {
-      if (region.bytes.byteLength === 0 || region.bytes.byteLength % 4 !== 0) {
-        throw new RangeError("uploadRegions requires non-empty 4-byte-aligned regions");
-      }
-      if (region.destinationOffset % 4 !== 0) {
-        throw new RangeError("uploadRegions requires 4-byte-aligned destination offsets");
-      }
-      total += region.bytes.byteLength;
-    }
+    const plan = planBufferUpload(regions);
+    const total = plan.bytes;
     const staging = this.#graphics.buffer_allocator_staging.get(total);
     const packed = new Uint8Array(total);
     let offset = 0;
-    for (const region of regions) {
+    for (const region of plan.regions) {
       packed.set(region.bytes, offset);
       offset += region.bytes.byteLength;
     }
     this.device.queue.writeBuffer(staging, 0, packed);
     this.#stagingBuffers.push(staging);
     this.diagnostics?.add(RendererMetric.BufferUploadBytes, total);
-    let source = 0;
-    for (const region of regions) {
+    for (const copy of plan.copies) {
       this.copyBufferToBuffer(
         staging,
-        source,
-        region.destination,
-        region.destinationOffset,
-        region.bytes.byteLength
+        copy.sourceOffset,
+        copy.destination,
+        copy.destinationOffset,
+        copy.byteLength
       );
-      source += region.bytes.byteLength;
     }
+    return { regions: regions.length, copies: plan.copies.length, bytes: total };
   }
 
   /** One pooled upload buffer, then direct buffer-to-texture copy; no intermediate buffer copy. */

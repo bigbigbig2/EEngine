@@ -85,6 +85,9 @@ function registerProduct(runtime, source, residency) {
   residency.workChanged ??= new Signal();
   residency.contentChanged ??= new Signal();
   residency.renderDependencyPages ??= () => [];
+  residency.stagedUploadBytes ??= 0;
+  residency.advanceStreamingTime ??= () => {};
+  residency.recordStreamingBid ??= () => {};
   residency.preparePageForUpload ??= page => page;
   residency.sourceForStreaming = () => provider;
   runtime.registerProduct(provider, residency);
@@ -210,6 +213,9 @@ test("resident feedback causes no IO and cannot authorize eviction without a com
       },
       uploadCost() {
         return 262144;
+      },
+      allocationRequest() {
+        return { bytes: 262144, descriptors: 1, topologyWords: 0 };
       },
       descriptor: {
         productId: new Uint8Array(32),

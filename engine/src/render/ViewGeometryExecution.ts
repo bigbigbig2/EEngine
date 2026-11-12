@@ -48,6 +48,7 @@ interface PipelinePack {
   readonly instanceLayout: GPUBindGroupLayout;
   readonly selectionLayout: GPUBindGroupLayout;
   readonly hzbLayout: GPUBindGroupLayout;
+  readonly dispatchLayout: GPUBindGroupLayout;
   readonly packetLayout: GPUBindGroupLayout;
   readonly windowLayout: GPUBindGroupLayout;
   readonly instance: PreparedComputePipeline;
@@ -70,7 +71,7 @@ function pipelinePack(graphics: GraphicsContext): PipelinePack {
   const cached = profiles.get(key);
   if (cached) return cached;
   if (
-    device.limits.maxStorageBuffersPerShaderStage < banks + 8 ||
+    device.limits.maxStorageBuffersPerShaderStage < banks + 9 ||
     device.limits.maxBindGroups < 4 ||
     device.limits.maxComputeInvocationsPerWorkgroup < 64 ||
     device.limits.maxComputeWorkgroupStorageSize < 12288
@@ -114,6 +115,7 @@ function pipelinePack(graphics: GraphicsContext): PipelinePack {
       write(2)
     ]
   });
+  const dispatchLayout = device.createBindGroupLayout({ entries: [write(0)] });
   const packetEntries = [uniform(0, 32), write(1), read(2), read(3), read(4), write(5), write(6)];
   for (let i = 0; i < banks; i++) packetEntries.push(read(7 + i));
   const packetLayout = device.createBindGroupLayout({ entries: packetEntries });
@@ -149,7 +151,13 @@ function pipelinePack(graphics: GraphicsContext): PipelinePack {
     "advance_wave",
     "select_groups",
     "finish_traversal"
-  ].map((entry) => compute(`Geometry/${entry}`, selectionModule, entry, [selectionLayout, hzbLayout]));
+  ].map((entry) => {
+    const layouts = [selectionLayout, hzbLayout];
+    if (entry === "begin_packet_selection" || entry === "advance_wave") {
+      layouts.push(dispatchLayout);
+    }
+    return compute(`Geometry/${entry}`, selectionModule, entry, layouts);
+  });
   const windowModule = device.createShaderModule({ code: VIEW_GEOMETRY_WINDOW_WGSL });
   const window = ["publish_window", "finish_window"].map((entry) =>
     compute(`Geometry/${entry}`, windowModule, entry, [windowLayout])
@@ -172,6 +180,7 @@ function pipelinePack(graphics: GraphicsContext): PipelinePack {
     instanceLayout,
     selectionLayout,
     hzbLayout,
+    dispatchLayout,
     packetLayout,
     windowLayout,
     instance,
@@ -265,6 +274,7 @@ export class ViewGeometryExecution {
   readonly packetControl: GPUBuffer;
   readonly transparent: ViewGeometryExecution | null;
   readonly #dispatchArguments: GPUBuffer;
+  readonly #dispatchGroup: GPUBindGroup;
   readonly demand: GeometryDemandSnapshot;
   readonly feedback: GPUBuffer;
   get allocatedBytes(): number {
@@ -458,13 +468,18 @@ export class ViewGeometryExecution {
         this.capacity.controlBytes,
         storage | GPUBufferUsage.INDIRECT
       );
-      // Writable storage and indirect usage cannot share a compute usage scope.
-      // Selection uses two records; packet preparation adds a nonempty gate.
+      // Selection writes these two records in begin/advance dispatches only.
+      // Consumer pipeline layouts exclude the writable argument binding.
+      // Packet preparation later overwrites the same scratch with a copy.
       this.#dispatchArguments = buffer(
-        "View geometry immutable dispatch arguments",
+        "View geometry ordered dispatch arguments",
         48,
-        GPUBufferUsage.COPY_DST | GPUBufferUsage.INDIRECT
+        GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST | GPUBufferUsage.INDIRECT
       );
+      this.#dispatchGroup = device.createBindGroup({
+        layout: this.#pack.dispatchLayout,
+        entries: [{ binding: 0, resource: { buffer: this.#dispatchArguments } }]
+      });
       this.#view = buffer("View LOD/frustum snapshot", 256, GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST);
       this.#rasterView = buffer(
         "View raster snapshot",
@@ -1087,36 +1102,22 @@ export class ViewGeometryExecution {
     for (const batch of this.#batches) {
       if (recovery && (!frame.previousHzb || batch.rejectionCapacity === 0)) continue;
       const selectionGroup = recovery ? batch.recoveryGroup : batch.firstGroup;
-      let pass = beginNativeComputePass(encoder, 246, {
-        label: recovery ? "Geometry/seed recovery wavefront" : "Geometry/seed node wavefront"
+      let pass = beginNativeComputePass(encoder, recovery ? 248 : 247, {
+        label: recovery ? "Geometry/ordered recovery traversal" : "Geometry/ordered first traversal"
       });
       pass.setBindGroup(0, selectionGroup);
       pass.setBindGroup(1, hzbGroup);
+      pass.setBindGroup(2, this.#dispatchGroup);
       pass.setPipeline(this.#pack.selection[0]!.requirePrepared());
       pass.dispatchWorkgroups(1);
       pass.setPipeline(this.#pack.selection[1]!.requirePrepared());
       pass.dispatchWorkgroups(Math.ceil((recovery ? batch.rejectionCapacity : batch.count) / 64));
-      pass.end();
-      encoder.copyBufferToBuffer(this.#seeds, 16, this.#dispatchArguments, 0, 12);
       for (let wave = 0; wave < batch.maxDepth; wave++) {
-        pass = beginNativeComputePass(encoder, recovery ? 248 : 247, {
-          label: "Geometry/parallel node wave"
-        });
-        pass.setBindGroup(0, selectionGroup);
-        pass.setBindGroup(1, hzbGroup);
         pass.setPipeline(this.#pack.selection[2]!.requirePrepared());
         pass.dispatchWorkgroupsIndirect(this.#dispatchArguments, 0);
         pass.setPipeline(this.#pack.selection[3]!.requirePrepared());
         pass.dispatchWorkgroups(1);
-        pass.end();
-        encoder.copyBufferToBuffer(this.#seeds, 16, this.#dispatchArguments, 0, 12);
       }
-      encoder.copyBufferToBuffer(this.#seeds, 32, this.#dispatchArguments, 16, 12);
-      pass = beginNativeComputePass(encoder, recovery ? 248 : 247, {
-        label: "Geometry/parallel group clusters"
-      });
-      pass.setBindGroup(0, selectionGroup);
-      pass.setBindGroup(1, hzbGroup);
       pass.setPipeline(this.#pack.selection[5]!.requirePrepared());
       pass.dispatchWorkgroups(1);
       pass.setPipeline(this.#pack.selection[4]!.requirePrepared());

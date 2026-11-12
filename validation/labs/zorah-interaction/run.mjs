@@ -15,6 +15,9 @@ const save = (name, data) => fs.writeFile(resolve(output, name + ".json"), JSON.
 const errors = [];
 const stress = process.env.ZORAH_STRESS === "1";
 const quality = process.env.ZORAH_QUALITY === "1";
+const performanceRun = process.env.ZORAH_PERF === "1";
+const maxHoldSeconds = Number(process.env.ZORAH_MAX_HOLD_SECONDS ?? 300);
+assert.ok(Number.isFinite(maxHoldSeconds) && maxHoldSeconds >= 30 && maxHoldSeconds <= 1200);
 const rapid = stress || process.env.ZORAH_RAPID === "1";
 let browser;
 let phase = "launch";
@@ -50,6 +53,8 @@ async function sample() {
       sharedCpuMetadata: r.publication?.sharedGeometryMetadataBytes,
       source: r.activation?.source,
       scheduler: s?.scheduler,
+      replacement: s?.replacement,
+      pagePublication: s?.publication,
       feedback: s?.feedback,
       delivery: { observedBytes: r.observedAssetBytes, observedRanges: r.completedRanges },
       preparation: window.testInspect?.(),
@@ -66,6 +71,9 @@ async function sample() {
         failedPages: sum("failedPages"),
       },
       longTasks: window.testLongTasks,
+      submission: window.__zorahFrameEvidence?.(),
+      gpuErrors: r.gpuErrors,
+      effects: r.effects,
       cpuFrameMs: r.cpuFrameMs,
       events: window.testInputs.splice(0),
     };
@@ -81,8 +89,9 @@ function check(r) {
   assert.equal(r.resolution.pixelRatio, 1);
   assert.equal(r.sourceTriangles, 1627207159);
   assert.equal(r.placements, 19067);
+  assert.deepEqual(r.gpuErrors, []);
 }
-async function hold(name, maxSeconds = 300) {
+async function hold(name, maxSeconds = maxHoldSeconds) {
   phase = name;
   const cpuBefore = await cpuSnapshot();
   const started = Date.now(),
@@ -145,6 +154,27 @@ async function hold(name, maxSeconds = 300) {
     await fs.writeFile(resolve(output, name + "-key.u32x2"), Buffer.from(capture.keyBase64, "base64"));
   }
   assert.ok(consecutive >= 5, `${name}: incomplete loading; see pending/model/feedback timeline`);
+  if (performanceRun) {
+    await page.evaluate(name => window.testPerfBegin(name), name);
+    await page.waitForTimeout(15000);
+    await save(name + "-performance", await page.evaluate(() => window.testPerfEnd()));
+    await save(name + "-gpu", await page.evaluate(name => window.testGpuCapture(name), name));
+    const pixels = await page.evaluate(name => window.testCapture(name), name);
+    const hdr = Buffer.from(pixels.hdrBase64, "base64");
+    let positive = 0, nonfinite = 0, maximum = 0;
+    for (let at = 0; at < hdr.length; at += 2) {
+      if ((at / 2 & 3) === 3) continue;
+      const half = hdr.readUInt16LE(at), exponent = half >> 10 & 31, mantissa = half & 1023;
+      const value = exponent === 0 ? mantissa * 2 ** -24 : exponent === 31 ? NaN : (1 + mantissa / 1024) * 2 ** (exponent - 15);
+      nonfinite += Number(!Number.isFinite(value));
+      positive += Number((half & 32768) === 0 && value > 0);
+      if (Number.isFinite(value) && (half & 32768) === 0) maximum = Math.max(maximum, value);
+    }
+    await fs.writeFile(resolve(output, name + "-hdr.f16"), hdr);
+    await save(name + "-pixels", { positiveRgbChannels: positive, nonfiniteRgbChannels: nonfinite,
+      maximumPositiveHdr: maximum, station: pixels.station, viewProjection: pixels.viewProjection });
+    check(await sample());
+  }
   console.log(
     JSON.stringify({
       phase,
@@ -226,6 +256,15 @@ try {
       }).outputText,
     }),
   );
+  if (performanceRun) {
+    const performanceSource = (await fs.readFile(new URL("./performance.ts", import.meta.url), "utf8")).replaceAll(
+      "../../../engine/", "/@fs/" + resolve("engine").replaceAll("\\", "/") + "/"
+    );
+    await page.route("**/__lab_performance.js", route => route.fulfill({ contentType: "application/javascript",
+      body: ts.transpileModule(performanceSource, {
+        compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.ESNext }
+      }).outputText }));
+  }
   await page.route("**/integrated/zorah-virtual-geometry/main.ts*", async (route) => {
     const response = await route.fetch();
     const body = await response.text();
@@ -233,8 +272,11 @@ try {
       response,
       body:
         'import "/__lab_observe.js";\n' +
+        (performanceRun ? 'import { installZorahPerformanceObserver } from "/__lab_performance.js";\n' : '') +
         body +
         `\nwindow.testInspect = () => {
+      ${performanceRun ? 'if (renderer) installZorahPerformanceObserver(renderer);' : ''}
+      window.__zorahFrameEvidence = () => renderer?.frameSubmissionEvidence();
       if (renderer && !window.testCapture) {
         const surface = renderer._defaultViewState.surface;
         let currentFrame, request;
@@ -244,10 +286,11 @@ try {
           encode(encoder);
           if (!request || request.read) return;
           const make = size => renderer.device.createBuffer({ size, usage: GPUBufferUsage.COPY_DST | GPUBufferUsage.MAP_READ });
-          const depth = make(1920 * 1080 * 4), key = make(1920 * 1080 * 8);
+          const depth = make(1920 * 1080 * 4), key = make(1920 * 1080 * 8), hdr = make(1920 * 1080 * 8);
           encoder.copyTextureToBuffer({ texture: currentFrame.depth, aspect: "depth-only" }, { buffer: depth, bytesPerRow: 1920 * 4 }, [1920, 1080]);
           encoder.copyTextureToBuffer({ texture: currentFrame.visibility }, { buffer: key, bytesPerRow: 1920 * 8 }, [1920, 1080]);
-          request.read = { depth, key };
+          encoder.copyTextureToBuffer({ texture: surface.hdr }, { buffer: hdr, bytesPerRow: 1920 * 8 }, [1920, 1080]);
+          request.read = { depth, key, hdr };
         };
         window.testCapture = async name => {
           request = {};
@@ -354,10 +397,12 @@ try {
     await hold("rapid-return");
   }
   phase = "pointer-drag";
+  if (performanceRun) await page.evaluate(() => window.testPerfBegin("pointer-drag"));
   await page.mouse.move(650, 500);
   await page.mouse.down();
   await page.mouse.move(1250, 500, { steps: 30 });
   await page.mouse.up();
+  if (performanceRun) await save("pointer-drag-performance", await page.evaluate(() => window.testPerfEnd()));
   const turn = await hold("turn-stop");
   assert.ok(
     distance(turn.camera.position, detail.camera.position) < 0.001,
@@ -365,9 +410,11 @@ try {
   );
   assert.notDeepEqual(turn.camera.viewProjectionMatrix, detail.camera.viewProjectionMatrix);
   phase = "wasd";
+  if (performanceRun) await page.evaluate(() => window.testPerfBegin("wasd"));
   await page.keyboard.down("KeyW");
   await page.waitForTimeout(2000);
   await page.keyboard.up("KeyW");
+  if (performanceRun) await save("wasd-performance", await page.evaluate(() => window.testPerfEnd()));
   const walked = await hold("walk-stop");
   assert.ok(distance(walked.camera.position, turn.camera.position) > 1, "Real WASD must move the camera");
   phase = "park";

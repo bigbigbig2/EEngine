@@ -56,6 +56,9 @@ export interface GeometryPagePublicationHintV1 {
   }[];
   readonly triangleCount: number;
   readonly damageUnits: number;
+  readonly payloadBytes?: number;
+  readonly metadataBytes?: number;
+  readonly metadataRegions?: number;
 }
 
 export interface GeometryPublicationSelectionV1 {
@@ -63,6 +66,9 @@ export interface GeometryPublicationSelectionV1 {
   readonly maxWaitMs: number;
   readonly maxDamageUnits?: number;
   readonly maxTriangleWork?: number;
+  readonly maxPayloadBytes?: number;
+  readonly maxMetadataBytes?: number;
+  readonly maxMetadataRegions?: number;
   readonly hint: (generation: number, pageId: number) => GeometryPagePublicationHintV1;
 }
 
@@ -87,6 +93,7 @@ export interface GeometryPageSchedulerOptionsV1 {
   readonly maxInFlightBytes: number;
   /** Hard upper bound for page uploads in one frame. */
   readonly maxUploadBytesPerFrame?: number;
+  readonly maxStagedBytes?: number;
   readonly maxRetries?: number;
   readonly retryBaseDelayMs?: number;
   readonly adaptive?: boolean;
@@ -121,6 +128,13 @@ export interface GeometryPageSchedulerEvidenceV1 {
   readonly resident: number;
   /** Staged pages whose mapping publication is still pending a frame commit. */
   readonly staged: number;
+  readonly stagedBytes: number;
+  readonly peakStagedBytes: number;
+  readonly stagingBackpressure: number;
+  readonly stageBudgetDeferrals: number;
+  readonly allocationWaitP95Ms: number;
+  readonly verifiedWaitP95Ms: number;
+  readonly publicationWaitP95Ms: number;
   readonly uploadedBytes: number;
   readonly verifiedBytes: number;
   readonly peakBufferedBytes: number;
@@ -186,6 +200,12 @@ interface Operation {
   readonly viewFrames: Map<object, number>;
   readonly shadowFrames: Map<object, number>;
   stagedAt?: number;
+  verifiedAt?: number;
+  stagedCost?: number;
+  allocationBlockedAt?: number;
+  prioritySpan: number;
+  currentPriority: number;
+  previousPriority: number;
   controller?: AbortController;
   readPurpose?: "render" | "query";
 }
@@ -195,7 +215,7 @@ export class GeometryPageSchedulerV1 {
   readonly #options: Required<
     Pick<
       GeometryPageSchedulerOptionsV1,
-      "maxConcurrentReads" | "maxInFlightBytes" | "maxUploadBytesPerFrame" | "maxRetries" | "retryBaseDelayMs"
+      "maxConcurrentReads" | "maxInFlightBytes" | "maxUploadBytesPerFrame" | "maxStagedBytes" | "maxRetries" | "retryBaseDelayMs"
     >
   > & {
     adaptive: boolean;
@@ -259,6 +279,13 @@ export class GeometryPageSchedulerV1 {
   #lastError: string | null = null;
   #lastRetryError: string | null = null;
   readonly #readLatencies: number[] = [];
+  readonly #verifiedWaits: number[] = [];
+  readonly #publicationWaits: number[] = [];
+  readonly #allocationWaits: number[] = [];
+  #stagedBytes = 0;
+  #peakStagedBytes = 0;
+  #stagingBackpressure = 0;
+  #stageBudgetDeferrals = 0;
   #peakInFlightBytes = 0;
   #retries = 0;
   #cancelled = 0;
@@ -281,6 +308,10 @@ export class GeometryPageSchedulerV1 {
 
   constructor(options: GeometryPageSchedulerOptionsV1) {
     const maxUploadBytesPerFrame = options.maxUploadBytesPerFrame ?? 8 * 1024 * 1024;
+    const maxStagedBytes = options.maxStagedBytes ?? maxUploadBytesPerFrame * 2;
+    if (!Number.isSafeInteger(maxStagedBytes) || maxStagedBytes < maxUploadBytesPerFrame) {
+      throw new RangeError("Geometry staged budget must admit one complete upload budget");
+    }
     const maxRetries = options.maxRetries ?? 3;
     const retryBaseDelayMs = options.retryBaseDelayMs ?? 100;
     const adaptive = options.adaptive ?? true;
@@ -321,6 +352,7 @@ export class GeometryPageSchedulerV1 {
       maxConcurrentReads: options.maxConcurrentReads,
       maxInFlightBytes: options.maxInFlightBytes,
       maxUploadBytesPerFrame,
+      maxStagedBytes,
       maxRetries,
       retryBaseDelayMs,
       adaptive,
@@ -559,7 +591,7 @@ export class GeometryPageSchedulerV1 {
         if (next.shadow) this.trackView(existing, consumer, true);
         existing.demand = {
           ...existing.demand,
-          priority: Math.max(next.priority, existing.demand.priority),
+          priority: this.updatePriority(existing, next.priority, nowMs),
           currentViewMissing: existing.demand.currentViewMissing || next.currentViewMissing,
           shadow: existing.demand.shadow || next.shadow,
           query: existing.demand.query || next.query,
@@ -584,6 +616,9 @@ export class GeometryPageSchedulerV1 {
         shadows: new Set(),
         viewFrames: new Map(),
         shadowFrames: new Map(),
+        prioritySpan: Math.floor(nowMs / 2000),
+        currentPriority: (records?.[index] ?? batch.materialize(index)).priority,
+        previousPriority: 0,
       };
       product.operations.set(pageId, operation);
       this.#operations.add(operation);
@@ -629,6 +664,12 @@ export class GeometryPageSchedulerV1 {
         viewFrames: new Map(),
         shadowFrames: new Map(),
         stagedAt: undefined,
+        verifiedAt: undefined,
+        stagedCost: undefined,
+        allocationBlockedAt: undefined,
+        prioritySpan: Math.floor(this.#clock / 2000),
+        currentPriority: 0xffff,
+        previousPriority: 0,
         attempts: 0,
         demand: { ...operation.demand, pageId: dependency, priority: 0xffff },
         age: operation.age + 1,
@@ -862,8 +903,9 @@ export class GeometryPageSchedulerV1 {
 
   drainStageBudget(sink: GeometryPageUploadSinkV1, availableBytes?: number): number {
     this.#blockedUploads = 0;
-    let remaining = availableBytes ?? this.#budget.maxUploadBytesPerFrame,
-      uploaded = 0;
+    let remaining = this.#budget.maxUploadBytesPerFrame;
+    let stageCredit = availableBytes ?? this.#options.maxStagedBytes;
+    let uploaded = 0;
     // Pop only live ready records; blocked records return after this bounded
     // attempt so one allocation failure cannot spin or hide other products.
     const deferred: Operation[] = [];
@@ -881,13 +923,19 @@ export class GeometryPageSchedulerV1 {
           this.#lastError = "Geometry page expanded upload exceeds the hard per-frame budget";
           throw new RangeError(this.#lastError);
         }
+        if (this.#stagedBytes + cost > this.#options.maxStagedBytes || cost > stageCredit) {
+          this.#stagingBackpressure++;
+          continue;
+        }
         // One indivisible page may exceed the adaptive target, never the hard cap.
-        if (cost > remaining && (uploaded !== 0 || availableBytes !== undefined)) {
+        if (cost > remaining && uploaded !== 0) {
           this.#uploadBudgetExhausted++;
+          this.#stageBudgetDeferrals++;
           continue;
         }
         const staged = sink.stagePage(page, operation.demand);
         if (staged === false) {
+          operation.allocationBlockedAt ??= performance.now();
           this.#blockedUploads++;
           this.#uploadBudgetExhausted++;
           continue;
@@ -903,6 +951,20 @@ export class GeometryPageSchedulerV1 {
         // frame publication, so the payload stays hidden until then.
         operation.state = "submitted";
         operation.stagedAt = performance.now();
+        if (operation.allocationBlockedAt !== undefined) {
+          this.#allocationWaits.push(operation.stagedAt - operation.allocationBlockedAt);
+          if (this.#allocationWaits.length > 64) {
+            this.#allocationWaits.shift();
+          }
+          operation.allocationBlockedAt = undefined;
+        }
+        operation.stagedCost = cost;
+        this.#stagedBytes += cost;
+        this.#peakStagedBytes = Math.max(this.#peakStagedBytes, this.#stagedBytes);
+        this.#verifiedWaits.push(Math.max(0, operation.stagedAt - (operation.verifiedAt ?? operation.stagedAt)));
+        if (this.#verifiedWaits.length > 64) {
+          this.#verifiedWaits.shift();
+        }
         this.indexOperation(operation);
         this.dropVerified(operation);
         operation.product.uploadsServed++;
@@ -911,6 +973,7 @@ export class GeometryPageSchedulerV1 {
         this.#uploadedBytes += cost;
         uploaded += cost;
         remaining -= cost;
+        stageCredit -= cost;
       }
     } finally {
       for (const operation of deferred)
@@ -931,6 +994,11 @@ export class GeometryPageSchedulerV1 {
   ): readonly GeometryPagePublicationBatchV1[] {
     if (!Number.isInteger(maxPages) || maxPages < 1) {
       throw new RangeError("Geometry page publication budget must be a positive integer");
+    }
+    for (const limit of [selection?.maxPayloadBytes, selection?.maxMetadataBytes, selection?.maxMetadataRegions]) {
+      if (limit !== undefined && (!Number.isSafeInteger(limit) || limit < 1)) {
+        throw new RangeError("Geometry publication byte/region targets must be positive integers");
+      }
     }
     const ranked: Operation[] = [];
     for (const operation of this.#submitted) ranked.push(operation);
@@ -975,6 +1043,9 @@ export class GeometryPageSchedulerV1 {
     let count = 0;
     let damage = 0;
     let triangleWork = 0;
+    let payloadBytes = 0;
+    let metadataBytes = 0;
+    let metadataRegions = 0;
     const selectedHints: { generation: number; hint: GeometryPagePublicationHintV1 }[] = [];
     for (const operation of ranked) {
       if (count >= maxPages) break;
@@ -987,16 +1058,25 @@ export class GeometryPageSchedulerV1 {
         );
         const extraDamage = overlaps ? 0 : next.damageUnits;
         const nextTriangles = next.triangleCount * Math.max(1, next.damageUnits);
+        const nextPayload = next.payloadBytes ?? operation.stagedCost ?? 0;
+        const nextMetadata = next.metadataBytes ?? 0;
+        const nextRegions = next.metadataRegions ?? 0;
         // At least one indivisible page progresses, including an over-budget page.
         if (
           count > 0 &&
           ((selection.maxDamageUnits !== undefined && damage + extraDamage > selection.maxDamageUnits) ||
             (selection.maxTriangleWork !== undefined &&
-              triangleWork + nextTriangles > selection.maxTriangleWork))
+              triangleWork + nextTriangles > selection.maxTriangleWork) ||
+            (selection.maxPayloadBytes !== undefined && payloadBytes + nextPayload > selection.maxPayloadBytes) ||
+            (selection.maxMetadataBytes !== undefined && metadataBytes + nextMetadata > selection.maxMetadataBytes) ||
+            (selection.maxMetadataRegions !== undefined && metadataRegions + nextRegions > selection.maxMetadataRegions))
         )
           continue;
         damage += extraDamage;
         triangleWork += nextTriangles;
+        payloadBytes += nextPayload;
+        metadataBytes += nextMetadata;
+        metadataRegions += nextRegions;
         selectedHints.push({ generation: operation.product.generation, hint: next });
       }
       const pages = grouped.get(operation.product.generation) ?? [];
@@ -1031,6 +1111,10 @@ export class GeometryPageSchedulerV1 {
     for (const pageId of pageIds) {
       const operation = product.operations.get(pageId);
       if (operation?.state !== "submitted") continue;
+      this.#publicationWaits.push(Math.max(0, performance.now() - (operation.stagedAt ?? performance.now())));
+      if (this.#publicationWaits.length > 64) {
+        this.#publicationWaits.shift();
+      }
       operation.state = "resident";
       this.deactivate(operation);
       this.#staged--;
@@ -1121,6 +1205,9 @@ export class GeometryPageSchedulerV1 {
   get blockedUploads(): number {
     return this.#blockedUploads;
   }
+  get stagingCapacityBytes(): number {
+    return this.#options.maxStagedBytes;
+  }
 
   evidence(): GeometryPageSchedulerEvidenceV1 {
     let pending = 0;
@@ -1141,6 +1228,13 @@ export class GeometryPageSchedulerV1 {
       failed: this.#failed,
       resident: this.#resident,
       staged: this.#staged,
+      stagedBytes: this.#stagedBytes,
+      peakStagedBytes: this.#peakStagedBytes,
+      stagingBackpressure: this.#stagingBackpressure,
+      stageBudgetDeferrals: this.#stageBudgetDeferrals,
+      allocationWaitP95Ms: percentile(this.#allocationWaits, 0.95),
+      verifiedWaitP95Ms: percentile(this.#verifiedWaits, 0.95),
+      publicationWaitP95Ms: percentile(this.#publicationWaits, 0.95),
       uploadedBytes: this.#uploadedBytes,
       blockedUploads: this.#blockedUploads,
       verifiedBytes: this.#verifiedBytes,
@@ -1201,6 +1295,10 @@ export class GeometryPageSchedulerV1 {
   }
 
   private deactivate(operation: Operation): void {
+    if (operation.stagedCost !== undefined) {
+      this.#stagedBytes -= operation.stagedCost;
+      operation.stagedCost = undefined;
+    }
     this.#operations.delete(operation);
     this.#submitted.delete(operation);
     operation.product.staged.delete(operation);
@@ -1285,6 +1383,17 @@ export class GeometryPageSchedulerV1 {
     } else this.#expiry.delete(operation);
     this.refreshSource(product);
     this.refreshReady(product);
+  }
+
+  private updatePriority(operation: Operation, priority: number, nowMs: number): number {
+    const span = Math.floor(nowMs / 2000);
+    if (span !== operation.prioritySpan) {
+      operation.previousPriority = span === operation.prioritySpan + 1 ? operation.currentPriority : 0;
+      operation.currentPriority = 0;
+      operation.prioritySpan = span;
+    }
+    operation.currentPriority = Math.max(operation.currentPriority, priority);
+    return Math.max(operation.currentPriority, operation.previousPriority);
   }
 
   private updateWorldStage(operation: Operation, consumer: object): void {
@@ -1453,6 +1562,7 @@ export class GeometryPageSchedulerV1 {
         return;
       }
       operation.page = page;
+      operation.verifiedAt = performance.now();
       this.#verifiedBytes += operation.page.bytes.byteLength + (operation.page.queryBytes?.byteLength ?? 0);
       operation.state = "verified";
       operation.state = "upload-queued";

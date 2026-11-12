@@ -20,6 +20,10 @@ node validation/labs/zorah-interaction/run.mjs .local/zorah-interaction-new
 
 这是交互/加载/活性验证。截图和 `view-settled` 都不是完整源覆盖证明，不把加载中 FPS 作为稳态性能。正式性能需正常提交完成窗口和 GPU timestamp；新停靠机位的画质需要冻结矩阵后的原始 glTF depth/coverage/identity 对照。无头环境也不提供 present 证据。
 
+`ZORAH_PERF=1` 在每个成功收敛的停靠点增加 15 秒正常提交窗口和独立的 32 帧 timestamp capture（8 帧 warmup）。`performance.ts` 仅在隔离验证页面包装 Render call/提交事件，沿用真实 `frameSubmissionEvidence` 完成计数；同步调用耗时分别保留全部尝试与实际提交调用，异步准备不伪装成同步 CPU。GPU 使用现有 DevTools capture，限定 scope 227（完整 command）和 247/248（first/recovery traversal），不收整屏诊断 counters，也不增加生产提交；command span 有两个显式 timestamp marker pass，其成本不混称完全无观测开销。保存原始每帧/每次调用与资源账，不相加分位数。移动窗口另存真实鼠标/WASD期间的提交与 CPU。当前产品无纹理，不能由此评价 VT。
+
+可设置 `ZORAH_MAX_HOLD_SECONDS=600` 给每站最多 600 秒完成原收敛断言；范围 30～1200 秒，只改变测试等待期限，不改变质量或 pending 判定。默认仍为 300 秒。完成后运行 `node validation/labs/zorah-interaction/analyze.mjs <运行目录>`，它要求 32 帧完整、timestamp available、capture finalized 且没有 partial 原因，并检查卸载后几何账归零。首轮和重试目录必须分开；不清 OS/driver cache，不能将新浏览器启动时间称为严格冷盘时间。
+
 2026-11-09加载流水线验证还核对完整3163个粗层成员、4155个多terminal启动页的实际GPU地址/pins，逐次快速转向均不缺失，所有停靠点无GeometryPending。`ZORAH_RAPID=1`保留初始站再加六次1.2秒快速往返；`ZORAH_STRESS=1`仍从近景冷加载开始。保存测量前后build身份、CDP主线程累计TaskDuration/进程CPU、longtask累计/最大值，均不把异步函数累计wall当CPU秒。observer对已包装的方法去重；旧记录的scene/model方法可能被prototype与instance双重包装，跨版本的这些累计调用数不能直接当真实publication数。Renderer native准备的方法只包装一次，可单独对照。根页地址检查是完整粗层结构证明，仍不是原glTF逐pixel源覆盖或全部材质资格。
 
 设`ZORAH_QUALITY=1`在初始、转向、行走、返回时，把depth32和ABI5两字key的拷贝附加到同一个正常frame encoder，随后异步map，不新增生产submit。大base64导出是诊断成本，不能混入正式性能。源对照单独运行：

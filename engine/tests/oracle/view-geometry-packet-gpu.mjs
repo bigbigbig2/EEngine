@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { viewGeometryPacketWgsl } from "../../.test-dist/shaders/view_geometry_packet.js";
-import { viewGeometryCapacity } from "../../.test-dist/gpu/ViewGeometryAbi.js";
+import { viewGeometryCapacity, VIEW_GEOMETRY_CONTROL_BYTES } from "../../.test-dist/gpu/ViewGeometryAbi.js";
 import { GPU_FRAME_INSTANCE_STRIDE, GPU_FRAME_INSTANCE_OFFSETS as FRAME } from "../../.test-dist/gpu/GpuFrameInstanceAbi.js";
 import { GPU_INSTANCE_RECORD_OFFSETS as INSTANCE } from "../../.test-dist/gpu/GpuInstanceAbi.js";
 import { geometryProvokingTopology } from "../../.test-dist/assets/codec/GeometryZstd.js";
@@ -56,9 +56,10 @@ export async function runViewGeometryPacketGpuOracle(device) {
         frozenView.setFloat32(at + FRAME.normalX + 12, i % 2 ? -1 : 1, true);
         frozenView.setUint32(at + FRAME.generation, 7, true);
       }
-      const refs = new Uint32Array(16 + counts.length * 2);
+      const headerWords = VIEW_GEOMETRY_CONTROL_BYTES / 4;
+      const refs = new Uint32Array(headerWords + counts.length * 2);
       refs.set([counts.length, 0, 7, 0, 0, counts.length]);
-      for (let i = 0; i < counts.length; i++) refs.set([i, i + 1], 16 + i * 2);
+      for (let i = 0; i < counts.length; i++) refs.set([i, i + 1], headerWords + i * 2);
       const source = storage(refs, "Oracle/exact selected references");
       const heap = storage(descriptors, "Oracle/resident descriptors and donor topology");
       const instances = storage(frozen, "Oracle/frozen mirrored instances");

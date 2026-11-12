@@ -1,5 +1,7 @@
 /** Frame seam for CPU contracts. Copies and callbacks belong to one command;
  * nothing commits at encode time. A controlled fence exercises failed reuse. */
+import { planBufferUpload } from "../../.test-dist/framegraph/BufferUploadPlan.js";
+
 export function geometryPublicationCommand(completion = Promise.resolve()) {
   const submitted = [];
   const aborted = [];
@@ -11,6 +13,7 @@ export function geometryPublicationCommand(completion = Promise.resolve()) {
       return closed;
     },
     regions: [],
+    uploadCalls: 0,
     copies: [],
     gpuDone: completion,
     onFinished: {
@@ -28,12 +31,15 @@ export function geometryPublicationCommand(completion = Promise.resolve()) {
       observers.push(observer);
     },
     uploadRegions(regions) {
+      this.uploadCalls++;
+      const plan = planBufferUpload(regions);
       this.regions.push(...regions);
       for (const region of regions)
         operations.push(() => {
           if (region.destination.bytes)
             region.destination.bytes.set(region.bytes, region.destinationOffset);
         });
+      return { regions: regions.length, copies: plan.copies.length, bytes: plan.bytes };
     },
     copyBufferToBuffer(source, sourceOffset, destination, destinationOffset, size) {
       this.copies.push({ source, sourceOffset, destination, destinationOffset, size });

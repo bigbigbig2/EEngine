@@ -15,6 +15,8 @@ verifies:
     - engine/src/loaders
     - engine/src/scene
     - engine/src/gpu
+    - engine/src/framegraph/BufferUploadPlan.ts
+    - engine/src/framegraph/GPUCommandContext.ts
     - engine/src/render
     - engine/src/shaders
     - engine/src/material
@@ -23,6 +25,137 @@ verifies:
 ---
 
 # 虚拟几何重构执行计划：统一性能纠正、唯一生产 owner、集中验证
+
+## 2026-11-13 长尾与方向光接线修复及完整复测
+
+用户追问逆向优化与黑屏后，继续定位并修复直接原因。以下是后续状态，保留下面04黑屏/长尾和全部历史失败，不追认旧测量为正确画面性能。小检查证据[`.local/validation/zorah-fix-20261113`](../../.local/validation/zorah-fix-20261113/)，完整复测[`.local/validation/zorah-current-20261113-06-fixed`](../../.local/validation/zorah-current-20261113-06-fixed/)；同原完整release、成员、SSE2/1920×1080、预算、方向光/效果配置与交互脚本，未recook、清缓存或改为unlit/开启不同环境。
+
+**实际原因与修复。** 04返回前约70余个已验证页反复Stage失败，却通常只留0～2个staged、每秒个位数至十来页回收。源码A为避免重复竞价，把全部回收都限制为一个进入页的exact-fit/延迟pump；同一普通帧/fence边界被逐页支付，页面准备/上传能力用不满。这个Local限制由本轮A引入，之前单进入页夹具只验证安全性，漏了大工作集吞吐。现保留单active bid exact-fit，但无pending retirement且多个verified请求受阻时，按真实blocked raw payload、原publication bytes/page界追加**已过期category0/priority0** unused reserve，让多页共用普通发布/fence。活跃predictive虽category0但bid非0，明确排除；根/Query/DAG/冷却保护不变。没有复用同一未来空间做多份分配承诺、即时物理释放或扩预算；按现有规则等待fence再重试Stage。新增helper只是Local有界列表组织，来源与Cost Card在既有设计/账本。
+
+黑屏来自`RendererCore.sceneHasLocalLights`仅Point/Spot，却用其布尔值关闭包含authored DirectionalLight的整个`shade_standard_material_direct`。改为`sceneHasDirectLights`包含Directional/Point/Spot，全部四个profile/准备/动态consumer同时切换；局部工作product仍只有Point/Spot IDs，directional-only为0个局部ID且合法，shader保留方向光迭代。不是把方向光改成Physical Sun或恢复旧light owner。新增能力成本为实际消费原方向光记录/BRDF及原有界零局部列表，属于必需照明工作；新增GPU持久bytes=0，不以黑屏更低GPU耗时拒绝修复。
+
+**独立检查。** 最终fresh build:test、production build（含typecheck）、28项policy/真实Residency/Streaming直接测试通过。新增多Product批量退休合同覆盖三个unused页共用command：abort全部旧映射保留，commit撤销后物理lease至同一fence前仍不可复用，fence后Stage可重试，全部activation roots保留，最终账0；policy检查reserve bytes/page界、无exact-fit不回收、不能追加活跃/预测bid。硬件`authored-directional` oracle在无Physical Environment/IBL/点聚光的真正lit材质上，强度0 HDR和0、强度1总和1866.046875、强度2总和3732.09375，正好2倍，5808个RGB通道非0；移除最后一盏方向光后正确回零。原`geometry-residency-replacement`的39/40 bid、重复pending pump、abort/retry、fence/根与最后账0仍通过，未放松阈值。
+
+**同当前脚本修复前后观测。** 最终06不注入debugger，六站均完成原收敛断言、15秒正常提交、32帧GPU capture、正常frame HDR捕获和卸载。与04同原交互路径/工作规模，OS/driver cache及正常输入时序未隔离，因此不能把全部差值称严格因果A/B；但实际回收计划多页化和分配等待下降直接支持串行瓶颈归因。
+
+|停靠点|04收敛秒→06|06完成FPS|06同步提交Render P50 ms|06GPU command P50/P95 ms|
+|---|---|---:|---:|---|
+|总览|93.55→82.09|35.53|2.69|27.64 / 29.77|
+|近景|19.72→18.53|43.65|2.71|22.25 / 25.06|
+|转向|16.67→15.70|56.85|2.53|9.40 / 10.62|
+|行走后|72.30→25.86|56.89|2.34|12.66 / 15.04|
+|恢复|4.13→4.16|56.87|2.26|12.90 / 14.37|
+|返回|165.43→20.95|33.52|3.02|28.08 / 33.39|
+
+返回末replacement累计170 plans/3961 pages，行走末118/2461；返回阶段约52次计划回收1500页，约28.8页/计划，不再为每个不用的页单独支付一轮。行走末allocationWait有界样本P95由49.8s降5.48s，返回由148.8s降10.36s；仍非0，不能宣称全部长尾消失。累计evictions3659→3961，约增加8.3%，记录reserve额外回收的真实取舍，不称免费；未来重新需求仍可能额外IO。完整六站3163模型/4155粗层页、missing/unpinned/pendingRows全0，所有页最终收敛，销毁后geometry bytes及分配计数0。06六站HDR有约484万～599万个正RGB通道、nonfinite0；实际截图建筑恢复。`analysis.json`的passed只表示此脚本断言、完整capture/生命周期通过，rendering状态明确为nonblack-numeric-check-only，不当完整source逐像素或材质/法线质量认证。
+
+最终engine source SHA `df229fe9e8c73e88de07ebd12a97635082c78dcc1c94285897a6f7b8b7e9e8a0`，完整运行前后verifyTestBuild一致；最终output身份见verified-build-before/after。GPU照明恢复后较04增加约0.3～0.6ms是必要真实工作，不能拿黑屏当同质量净提速基准。总览约27.6ms/35.5FPS、返回28.1ms/33.5FPS仍未达60FPS；VG完整大工作量、移动CPU和剩余容量等待尚需后续有依据优化。本轮未扩大为新allocator/多活跃bid虚拟reservation架构。
+
+05在加载初段主动中止以收紧category0还需priority0的reserve条件，保存aborted.json，不作为测量或生产失败；06为固定最终源码完整复测。首次directional与replacement oracle在前一份仅reserve predicate不同的build通过，最终两oracle已在上述fresh最终build重跑。所有旧failure/04/05保留，未删除源、产品、缓存或证据，未commit/push。
+
+## 2026-11-13 当前 A/B/C 组合：完整 Zorah 实跑，画面失败与流式长尾
+
+用户明确要求直接运行当前代码，不与旧版作对照。本轮没有修改 engine 或示例生产代码、质量/预算/成员或产品字节。最终证据根[`.local/validation/zorah-current-20261113-04`](../../.local/validation/zorah-current-20261113-04/)，原始每秒状态、15秒正常提交窗口、32帧 GPU capture、HDR raw、截图、CPU进程与卸载均保存；`analysis.json`状态为 **measured-with-rendering-failure**，不能报告完整 Renderer/画质验收通过。
+
+**条件与身份。** 完整 ReleaseId `86dc8ba458ffee4fbf64126a9c4eab8efdb4d33177501d9f7d5b285baeda424c`，1,627,207,159 唯一源面、19067 聚合实例、3163 模型身份、1246 Products，原始16988节点。源产品没有纹理或图像，因此本轮不评价 VT 流式。RTX2060 SUPER 8GiB / NVIDIA Turing、Chrome156无头硬件、1920×1080/DPR1/SSE2；示例原配置关闭 VSM/AO/SSSR/GI/FSR3/jitter/bloom/Physical Environment，保留两个 authored DirectionalLight。页峰值4GiB、descriptor256MiB、GPU控制表512MiB、原CPU准入不变。新浏览器，OS/driver cache未清，不能称严格冷盘；无display present证据。Vite直接读取当前engine/src，运行前后`verifyTestBuild`核对源码SHA `9e6b40a1ccafeb9cadf293958854a06f6b9a70e0b77ce370316916f7f9b097fd`、输出`d2eca504b4f731d358eae5c508d4c6d07ee30e7db57e60334fb11476f7f3e35a`未变。
+
+**当前测量，不作提速声明。** 每站先满足原view-settled、model/page pending与staged=0及连续5次完整检查，再记录15秒正常提交/已有fence完成数。GPU另用现有DevTools capture的scope227完整command和247/248 first/recovery，8帧warmup+32帧；六站全部finalized、32个submitted/complete、timestamp available，正常结束原因max-frames，无GPU错误。GPU command含原生产工作和两条timestamp marker，CPU是实际提交调用的同步wall，不把低成本未提交尝试混入该P50。收敛秒数从本站首个取样到第五个连续成功取样，不含随后15秒性能窗口/capture；首站不含页面启动到首样本的约数秒，不能当精确navigation→ready。
+
+| 当前停靠点 | 收敛等待秒 | 完成提交FPS | 同步提交Render P50 ms | GPU command P50/P95 ms |
+| --- | --- | --- | --- | --- |
+| 初始总览 | 93.55 | 36.05 | 2.69 | 27.22 / 29.68 |
+| 近景 | 19.72 | 44.44 | 2.38 | 21.81 / 23.97 |
+| 鼠标转向后 | 16.67 | 56.96 | 2.38 | 8.86 / 10.37 |
+| WASD行走后 | 72.30 | 56.75 | 2.18 | 12.33 / 14.61 |
+| 暂停恢复 | 4.13 | 56.81 | 2.14 | 12.29 / 13.76 |
+| 返回总览 | 165.43 | 32.97 | 2.72 | 27.48 / 30.19 |
+
+实际鼠标drag0.789秒、完成21.56FPS/max提交间隔101.55ms；WASD2.016秒、30.76FPS/max85.54ms，窗口短且正常输入时长固定，不当正式移动P95资格。总览实际输出35,837,401 triangles/341050 clusters，返回35,837,493/341054；这是几何工作计数，不是完整source覆盖证明。首遍遍历scope P50总览3.792ms、返回3.813ms，恢复分别1.997/2.028ms；分位数不能相加作为整帧分解。
+
+**实发现画面错误。** 六站截图黑色，正常frame encoder内附加Surface HDR/depth/key copy后异步map；六站Surface HDR的所有RGB均0、nonfinite0，原工作计数非空；03的独立depth读回2,073,600像素均>0且finite。不是仅浏览器截图问题。源码确认`RendererCore.sceneHasLocalLights`仅检查Point/Spot，用于`prepareNativeScenePipelines`的localLights profile；`native_surface.ts`在profile=false时用emissive替代整个`shade_standard_material_direct`，后者`native_local_lighting.ts`原本同时承担authored DirectionalLight迭代。因此只有DirectionalLight、Physical Environment关闭的当前示例错误地关闭方向光消费。这里是接线错误，不是声称引擎规范不支持authored方向光，也不归咎A/B/C几何算法。此轮用户授权是当前实跑，保留现场与原配置，未以开启不同照明或修改production来掩盖；**该错误尚未修复，黑色输出下的FPS不能当完整正确画面的性能资格。**
+
+**实际流式与容量。** 六站全部3163粗层模型/4155 roots、missingRoots/unpinnedRoots/pendingRows均0；无GeometryPending退场，所有页最终可收敛，但行走/返回长尾仍明显。行走末分配等待样本P95约49.8秒，返回末约148.8秒；对应publication等待P95约41/92ms，不能把数十秒归结为metadata copy。字段来自各owner有界滚动样本，不是独立全链同一组页的可加分解，readLatency亦含owner排队，不宣称物理HDD耗时。累计淘汰到返回3659页，驻留payload约3.008GiB；Device geometry总账稳态约3.921GiB、全程峰4.522GiB，页bank峰约3.904GiB符合4GiB预算；另有View/纹理/驱动资源，不把geometry账当总VRAM。最终release1246 Products，content/lease/used metadata全部0，Device销毁后payload/metadata/total/分配计数全0。
+
+**原失败与范围。** 01在初始收敛后被新测试profile的group外metric拒绝；02因capture conditions遗漏thermal被拒绝；03正常完成前五站后，临时注入的HDR观测没有触发，未处理的观测等待超时中断Node，返回未完成。三次原log/数据保留，不算引擎失败或正式完整运行；最终04仅用固定正常帧捕获，未做debugger注入，完整六站和卸载完成。新增代码只在`validation/labs/zorah-interaction`的性能/像素观测与分析，engine无改动。本轮没有原始glTF像素对照、VT、全部效果或修复后重测，未commit/push。A/B/C局部实施证据仍有效，完整组合的画面错误和实际长尾不能再表述为“只缺性能数字”。
+
+**用户追加的历史报告对照。** 结果保存在同证据根`historical-comparison.json/md`。旧原始runtime/report目录当前工作区未找到，历史数字使用本执行记录保留的完整Zorah报告，不伪称已重新逐字核对旧原始JSON。11-09加载流水线r04的初始/近景/转向/行走/恢复/返回为110.656/20.235/16.109/22.335/4.549/30.665秒；当前为93.550/19.720/16.673/72.298/4.134/165.432秒。描述性变化为初始约少15.5%、近景近似持平、转向约多3.5%，行走耗时为旧3.24倍、返回5.39倍。旧常规07返回31.051秒也明显更低，不能仅以rapid历史差异忽略本轮长尾。
+
+旧完整固定机位runtime06建筑/返回GPU command P50为27.872/29.372ms，当前总览/返回27.220/27.477ms，低约2.3%/6.5%；完成FPS29.56/29.96→36.05/32.97。工作量旧建筑35,837,014面/341043clusters、返回35,837,156/341048，当前分别35,837,401/341050与35,837,493/341054，近似相同，不能把358M子场景8ms结果混入完整16.27亿场景比较。旧固定矩阵原始文件当前缺失，没有宣称逐Float32相等；中间站点/移动路径不对应，不硬配帧时间。旧30秒窗口/3组32帧，当前15秒/1组32帧；旧加载r04含额外快速往返，当前每站额外性能/像素采样也改变后续驻留历史，OS/driver缓存未隔离，加载计时边界略不同，以上不是受控算法A/B或A/B/C单独归因。
+
+进一步用`git show HEAD`确认pre-A/B/C基线`96f01890`已包含相同`sceneHasLocalLights`条件、shader direct gate及示例关闭Physical Environment的配置；三份文件本轮无diff。故方向光接线错误在A/B/C之前已经存在，旧报告HDR未重新验证，不能将其标为此次A/B/C新回归，也不能忽略当前画面失败。当前可支持的结论是稳态GPU数值小幅下降、行走/返回流式长尾显著更大；应优先定位真实容量替换/退休/重新Stage及delayed pump进度，尚无充分证据将长尾定因为A或宣称三闭包整体性能改善。
+
+<a id="geometry-c-20261112"></a>
+
+## 2026-11-12 闭包 C：GPU 前端有序执行与候选筛选
+
+用户在 A/B 之后授权继续 C，保留全部 A/B 未提交工作。[设计与 Cost Card](../design/eengine-virtual-geometry-reconstruction-2026-11.md#geometry-c-20261112)、[固定来源映射](../porting/renderer.md#geometry-execution-c-20261112)，证据根[`.local/geometry-c-20261112`](../../.local/geometry-c-20261112/)。C 的实现、直接消费者/生命周期与局部成本验证完成；同 Zorah/Bistro 大场景整 Renderer 性能和完整画质资格尚未运行，不由这里的 synthetic timestamp 提升。没有 commit/push、recook、第二生产 owner、额外生产 submit 或同帧 GPU→CPU→GPU 可见性控制。
+
+**唯一生产切换。** `ViewGeometryExecution` 每批 first/recovery 的 seed→有限层 node/advance→finish→group 现在共用 1 个 compute pass。begin/advance 专用 layout 包含 group 2 writable args；所有间接消费者 layout 完全排除该组。GPU 直接写原 48B scratch 中的 node/group 参数，删除原 tasks header 参数写入与每层 12B copy；原 64B header 的保留区不重排。深度 D 时 selection pass 和 copy 原来均为 D+2，现为 1/0；2D+4 个 dispatch、全部 node/Group/Cluster 判据及完整输出工作保持。packet 随后仍按原独立阶段和 44B copy 覆盖同一 scratch，其索引/拓扑 ABI 不变。预算和最后消费者 fence 仍归原 View owner；storage binding producer 上界从 12 到 13，创建前检查且仍属原 16 档。
+
+**被否决候选。** 第一轮仅合并 shared reserve 在满 128 Cluster 组上从 0.104224 增至 0.116948ms；8→16/32 lane 也较慢。第二轮私有 mask 去掉约 8KiB keep/rank 后，小 Group 更快但满组从 0.086768 增至 0.098640ms；最终独立回放为 0.109180→0.123512ms，保留这一约 13% 回退。16 lane mask 满组偶有接近持平，但小 Group 明显更慢；不引入分类动态双 kernel。生产保留原 8 lane/Group 和 keep/rank，仅测试保存基线/被否决 mask。packet 8193 refs×128T、1/2/16/64/128 bins 的 hash 统计最终整链 P50 为 0.169628/0.145972/0.142356/0.140672/0.139912ms，旧为 0.168852/0.148080/0.144064/0.144036/0.143100ms，即约 -0.5% 到 2.3% 收益；packed triangle loads 无稳定整链收益。此时不以小样本 2–3µs 改动成熟 packet，生产 shader 未改；测试候选和全部原始样本保留。
+
+**局部成本结果。** Chrome 156 / NVIDIA Turing 硬件，固定 pre-C（含 A/B）shader 与当前生产 shader 在同一 device/数据上交替顺序。1025 个独立实例各走完整实际 D 层 chain，输出每实例恰好一个 Cluster；不同深度改变真实工作，不拿空层数量假冒节点工作。最终测量用正常最大网格维度 65535；另以维度 2 验证完整二维输出。GPU 每 command 重复 8 次，5 轮 warmup、16 个样本，跨首/末 pass timestamp 包含旧 copy 和边界；CPU 单独 32 次未提交 encode+finish 归一、5 轮 warmup/21 样本，不含提交、GPU、fence，时钟粒度约 0.1ms。完整 raw samples、P95 与身份见 `final-c-gpu.json`。
+
+| 实际层数 | selection pass 旧→新 | copy 旧→新 | GPU P50 旧→新 ms | GPU P50 降幅 | CPU encode P50 旧→新 ms |
+| --- | --- | --- | --- | --- | --- |
+| 1 | 3→1 | 3→0 | 0.190992→0.184608 | 3.3% | 0.003125→0.003125 |
+| 4 | 6→1 | 6→0 | 0.434660→0.416380 | 4.2% | 0.012500→0.003125 |
+| 12 | 14→1 | 14→0 | 0.700460→0.578644 | 17.4% | 0.015625→0.003125 |
+| 24 | 26→1 | 26→0 | 0.914540→0.839788 | 8.2% | 0.034375→0.006250 |
+
+原 `wave-gpu-02.json` 的维度 2 初轮 P50 降幅约 2.1%/7.0%/7.9%/7.5%，不是同配置重复资格；未覆盖它，不能跨不同网格/clock 条件挑最佳数字。最终 P95 旧/新为 0.561832/0.192592、0.798512/0.713720、0.813268/0.807428、1.269000/1.018164ms；存在宿主/时钟长尾，不把这些少量样本外推大场景 P95。上述数字只覆盖选择与编码，不代表包生成、光栅、着色、streaming 收敛或整帧提速。
+
+**集中验证。** 新鲜 build:test、engine typecheck/production build、9 项 `view-geometry-products` 直接合同通过。9 个硬件 GPU oracle 通过：C 候选/完整 node 输出与计数、普通 source coverage、cluster recovery、one-record reject pressure、geometry-shadow-view、native-raster-triangle-count、source-lifecycle、transparency-working-set、transparency-quality-portable。C 独立核对全部 `(instance,descriptor)` 集合/顶点和、1/4/12/24 层、二维网格、同 command 连续 full→empty 参数复用和少执行一层必须显式报错。Renderer coverage 三组转向/返回均 missing=extra=0、最大 depth 差=0；HZB predicted/recovered 真实工作存在，压力下仍完整覆盖。阴影含 off-camera caster、MASK 和 abort/retry。packet 两个 native/provoking profile 各独立检查 426 个源三角形、mirror/原 primitive identity/完整 bin draw，stale 输入整包拒绝。透明实际 130 层、多窗口、交叉平面、HDR 与运动检查通过；没有用 alpha=1 被归并 opaque 的场景冒充 BLEND。source-lifecycle 的 publication/frame abort、retry、late withdrawal、Query 隔离、同 facade device 恢复、scratch 共享及最后 geometry bytes=0 通过。无 GPU validation/OOM/internal 错误。
+
+**失败分类与身份。** `candidates-timestamp-before.json` 是新测试错误地给中间阶段空 timestampWrites，已修测试而非生产；`wave-gpu.json` 是新 synthetic fixture 的 Group error=0，按真实 SSE 合法选出 0，已给真实非零 error，并保留计数/完整集合断言及原失败。较慢候选不追认为通过。最终源码 SHA256 `9e6b40a1ccafeb9cadf293958854a06f6b9a70e0b77ce370316916f7f9b097fd`、输出 `d2eca504b4f731d358eae5c508d4c6d07ee30e7db57e60334fb11476f7f3e35a`，最终 C oracle 及消费者 GPU 运行前后构建身份一致。既有 vendor 的 node:module browser externalization 提示保留；不改无关 vendor。未重跑未受影响的 A/B 整套、离线 cook、完整 Zorah/Bistro、全库或 present/driver VRAM 资格。停在 C 边界。
+
+## 2026-11-12 闭包 A：需求优先级与共享池替换
+
+用户在B结束后授权启动A，保留B全部未提交改动；不把B实现归为A新增，不启动C。[设计与Cost Card](../design/eengine-virtual-geometry-reconstruction-2026-11.md#residency-a-20261112)，证据根[`.local/residency-a-20261112`](../../.local/residency-a-20261112/)。A实现、直接语义/生命周期、最小真实GPU、实际Renderer覆盖/阴影接线及局部成本检查完成；大场景同条件性能资格留最终集成。当前生产owner为原Selection/Feedback/Scheduler/Residency/BytePool；`GeometryResidencyPolicy`只提供纯CPU压力决策，未增加长期GPU owner、额外submit、recook或同帧读回控制。
+
+**实际改变。** 主视图不再统一最高priority：复用真实group projected error，按256单位/SSE线性编码，保留类别和16bit ceiling。packed CAS保证低16bit取max且高flags取OR，first-writer只拥有身份/count，Snapshot保留冻结、多窗口、abort与epoch规则。待处理priority和驻留bid的峰值采用两个2秒span；不把历史最高近景需求永久留到操作结束。容量不足时按进入价值与完整资源fit决定是否替换，跨Product选择，避免注册顺序偏置和“缺一页最多只淘汰一页”。完整依赖/activation root/Query/预测与reload保护继续有效；保留时间归一60Hz，反馈/fence仍用真实frame身份。新增replacement与毫秒寿命诊断，thrashBytes按实际raw payload统计。
+
+只读分配预检检查bank碎片、size-class、node、Lease、descriptor及topology，原allocate/free donor路径未改。规划先跳过单页已不可能负担的候选，从1、2、4…页探测能fit的区间，再二分最小前缀；任何退休之前必须证明完整进入请求可分配。已请求/在途退休lease计入未来空间，重复poll只等待，不能重复花同一bid继续退休页。正常竞价拒绝或未提交退休等待不再被累计成120次终止分配错误；报告limited/qualityTargetUnmet并保留pending，不伪称收敛。
+
+**集中验证。** 新鲜build:test、engine typecheck、68项直接unit/contract及2项B发布回归共70项通过，`git diff --check`通过。覆盖2倍阈值及全部牺牲页求和、predictive/secondary不能越级竞价、总字节足够却无法连续分配时整批拒绝、160条随机碎片/node预检与真实free/allocate判等、固定donor12000步trace不变、共享池根/Query/进入页resident祖先保护、descriptor/topology独立容量、abort/fence未完成不可复用、30/60/240FPS同elapsed time保护与实际176B重读统计、历史priority峰值到期，以及B信用/提交/回滚回归。`unit-tests.txt`保存首次42通过/1失败：旧fake residency缺新增allocationRequest seam，仅为该夹具补足数据合同，没有生产fallback。
+
+四项硬件Chrome156/NVIDIA Turing oracle最终同一fresh build通过，GPU validation/OOM/internal均0：
+
+- `priority-gpu.json`：4096个竞争者/4页，刻意先低后高、混合main/shadow flags、缺页/usage两类，连续3次freeze/export逐字相同；完整generation `0xfedcba98`保留。3/24/120/24px在SSE2下得到384/3072/15360/3072；真实Scheduler读取及Stage顺序均为2→1→3→0。编译实际4-bank Selection WGSL，未用测试替代生产优先级内核。
+- `replacement-gpu.json`：真实MultiRuntime+GPU producer→Snapshot→异步readback→Scheduler→Stage失败→共享池替换。20分驻留页面对39分进入页连续126次拒绝，显式limited但无终止错误；40分后只规划1页176B。未提交退休又等待126次，仍只退休1页；abort保留旧映射，普通帧重试、真实fence后新页才能Stage/提交。根保留，销毁后geometry allocated/metadata/total及allocation计数均0；小fixture总账峰值6294240B，不是整浏览器显存。
+- `coverage-gpu.json`：真实Renderer、130实例、128-ref packet、四个机位（包含反向及返回）、原始source独立栅格；missing/extra/maximumDepthError四站均0，最终key/HDR检查通过，无同帧readback工作控制。
+- `shadow-gpu.json`：真实主视图/独立light view、off-camera caster、native alpha与publication abort/retry通过。首轮`shadow-gpu-before.json`报caster `[0]`非`[2]`，定位为旧oracle固定64B控制头把当前80B头中的诊断字当ref；改为读取现有`VIEW_GEOMETRY_CONTROL_BYTES`后原例与最终build通过，未改生产选择或断言容差。
+
+**实际成本与限制。** 4096竞争者同时写4页的GPU timestamp回放，每命令8个独立清空/dispatch，5轮warmup、16个交替样本，按dispatch归一：旧first-writer P50/P95为0.011592/0.015436ms，当前优先级汇总0.021848/0.021988ms。约增加0.0103ms P50；它购买有效排序能力，不是GPU kernel净提速，不能外推成大场景同样固定成本。两种内核只在oracle回放并存，生产只有新owner。
+
+压力CPU局部回放（6次warmup/12样本，原始脚本和全部样本见planning-cost文件）：候选16384、仅需相邻2页，初版全候选预检P50/P95约7.36/9.54ms；改探测区间后最后一次串行回放0.43/1.06ms。128/2048候选同类P50约0.02/0.08ms；8192候选全部隔页碎片、无法fit时拒绝的P50/P95约2.11/3.02ms，税仍存在，没有强制淘汰来制造成功。`planning-cost-before.json`、`planning-cost-first.json`、`planning-cost.json`全部保留；不同进程局部micro结果不算同条件整Renderer PERF。
+
+当前一次delayed pump至多为一个进入页规划完整替换，可以牺牲多个小页；这一保守边界避免多个进入请求重复预支同一片未来空间，但在大量缺页且池满时也可能受pump频率限制，未声称最优批量替换吞吐。保守贪心prefix也不搜索全局最优碎片组合。完整Zorah/Bistro的同轨迹前1/3/10秒画质恢复、Demand→Effective P50/P95、重复IO/返回收敛、CPU总成本和FPS尚未重测；不能把小scene正确性、先服务高bid或局部规划耗时下降当作这些资格。B信用口径核对也明确为raw payload，descriptor/topology容量独立，已纠正旧“全部展开上传”表述。
+
+最终source SHA256 `83580d40e8c454ba5304b7a3b7b04121770b6446f6ce41386cca8a540ef8b35a`、output `329a8945be8f31a05e6bf51aa4b3a7701e4dd386214f7e43a18dd98df23c872e`，四个GPU运行均前后身份一致。开发中一次完成后又改动源码的build被fresh检查拒绝，未拿过期结果验收；最终已重新fresh构建并验证。无commit/push，停在A边界。
+
+## 2026-11-12 闭包 B：联合预算与批量 metadata 发布
+
+用户授权仅完成B，后续A/C不自动启动。基线HEAD `96f01890dcca0e1ff9cbedf0f6ccbfe17899cffb`。设计、成本与范围见[设计追加](../design/eengine-virtual-geometry-reconstruction-2026-11.md#publication-b-20261112)。B的实现、直接生命周期、最小真实GPU及局部成本验证完成；大场景同条件性能资格仍属最终集成。证据根[`.local/publication-b-20261112`](../../.local/publication-b-20261112/)。未新增scatter GPU算法、recook或额外生产submit。
+
+**实际切换。** Scheduler按原紧急度/超时/空间排序联合payload、metadata和region目标，默认128页/8MiB/64KiB/2048regions；shadow仍使用原damage/triangle限流。隐藏Stage默认16MiB raw payload信用，含公共直接Stage占用对后续Scheduler信用的抵扣；提交或取消释放，abort保留重试。A核对时纠正旧“展开上传”表述：`uploadCost`当前未包含独立descriptor/topology写入，其内存由共享heap单独限额，不把raw信用冒称完整上传流量。Residency用完整Readiness规划并搜索可容纳的最大prefix，不截断依赖传播；不可拆首项和退休允许超过软目标。Runtime按选中Product顺序收集patch，一次uploadRegions；32B地址记录相邻合并，稀疏4B flags不覆盖间隙，重叠写序不变。CPU候选通知前先安装rollback observer；后续Product或上传失败中止整个command，已准备候选全部撤销。累计指标只把已提交批次计为有效发布，payloadBytes是解锁数据而非该帧重新上传的payload；记录metadata字节/regions/copies、Effective groups、abort、编码CPU耗时及有界等待样本。
+
+**审查与验证。** 新鲜build:test、engine typecheck、48项直接unit/command/fence合同，以及2项新增publication合同通过。覆盖隐藏信用在未提交/commit/cancel下的释放、完整generation隔离、主/阴影读回和loss/迟到、重叠/乱序区域、实际预算最大prefix、跨Product通知失败的整批rollback及单次上传retry、不可拆项/退休进展和Query可用性。没有重扫无关测试；首轮整个compact-capacity文件的旧假device缺features导致失败，未修改其余旧夹具或冒称全文件通过。新增用例最初还遗漏当前descriptor准备，修正仅限新增测试，原失败见`publication-contracts-before.txt`。
+
+硬件Chrome 156 / NVIDIA Turing的`geometry-publication-batch`使用真实MultiRuntime、Residency、StreamingRuntime和GPUCommandContext：8个隐藏页先abort，再按72B/4regions连续4批各2页提交；逐批读取真实metadata字节，Query在覆盖不足时拒绝、完整提交后有效。8192个乱序连续/稀疏区域变成4096次copy、147456B上传，完整524288B目标逐字节相同，含未写间隙。销毁后geometry allocated/metadata/totalBytes及两类allocation计数全0；本小fixture几何总账峰值8393168B，不代表大场景VRAM或浏览器总显存。无GPU validation/OOM/internal错误。
+
+原失败均不追认为通过：`publication-gpu-before.json`是oracle使用未分类submit label；`publication-gpu-prefix-before.json`是真实实现减半缩批导致应发布2页却只1页，已改最大prefix并重跑原例；`publication-gpu-copy-expectation-before.json`的4097预期忽略首flag紧邻末地址记录，按实际区间修正为4096，并保留完整字节判等；`publication-gpu-shim-before.json`是browser assert shim不支持throws，改为显式捕获并检查指定错误。最初build期间源码变化被身份校验拒绝，最终fresh build及GPU前后身份检查通过。
+
+**收益边界。** 同硬件交替运行旧逐region编码回放与当前路径，共6次warmup/31个样本；两者共用生产staging allocator、相同packed字节和普通command，CPU计时含打包/规划，completion wall含排队与fence通知，未取GPU timestamp。2048个连续/离散/1024+1024混合区域，以及128+128混合区域分别测量；最后一种每command重复8次再按调用归一，不能当单帧耗时。原始样本与最终build身份见`publication-gpu.json`；首轮成本成功结果另存`publication-gpu-cost-first.json`，不择优取样。连续与混合更新减少copy已被真实GPU字节验证；完全离散更新copy不减，CPU P50受计时分辨率约束，没有证明净收益。此处不升级Zorah/Bistro加载时间、Demand→Effective大场景P95、FPS、纯GPU耗时或完整main+VSM画质资格；这些按最终整Renderer集成同成员/轨迹/SSE/缓存条件测量。本单元停止在B边界。
+
+| 最终回放 | 旧/新copy次数 | 旧/新CPU encode P50 ms | 旧/新completion wall P50 ms |
+| --- | --- | --- | --- |
+| 2048个连续32B区域 | 2048 / 1 | 0.300 / 0.200 | 4.800 / 3.500 |
+| 2048个离散4B区域 | 2048 / 2048 | 0.200 / 0.300 | 4.500 / 4.500 |
+| 1024个32B + 1024个4B | 2048 / 1024 | 0.200 / 0.200 | 4.500 / 3.700 |
+| 128个32B + 128个4B，8次归一 | 256 / 128 | 0.025 / 0.025 | 0.5875 / 0.5125 |
+
+离散case实测多约0.1ms CPU规划成本且无完成wall收益，保留这一负结果；不为此把稀疏flag扩成整记录或启用尚无break-even的scatter。最后一次fresh build source SHA256 `6fffb9e544dd16859b5cc00a22b9f97bbd19276f2fa2e7fceadcbe2bfc2b74b3`、output `ac58f98bcac07f14d071001b429d251c68a2984a6c72bc602296063e5e428b5d`；真实GPU执行前后相同。该source上最终typecheck、48+2项直接测试及GPU oracle全部通过。闭包只涉及运行时发布；SSE、源页集合、产品字节和原渲染算法不变，无commit/push。
 
 ## 2026-11-09 完整粗层、发布复用与读取解码流水线续修
 

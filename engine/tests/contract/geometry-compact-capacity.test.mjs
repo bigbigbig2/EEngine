@@ -5,6 +5,7 @@ import { GeometryProductMultiRuntimeV1 } from "../../.test-dist/gpu/GeometryProd
 import { geometryProductGpuBudgetEvidence } from "../../.test-dist/gpu/GeometryProductGpuBudget.js";
 import { selectGeometryProductResidencyProfileV1 } from "../../.test-dist/gpu/GeometryProductResidencyProfile.js";
 import { streamingProductFixture } from "../helpers/geometry-product-fixture.mjs";
+import { GeometryPageStreamingRuntimeV1 } from "../../.test-dist/gpu/GeometryPageStreamingRuntime.js";
 import { geometryPublicationCommand } from "../helpers/geometry-publication.mjs";
 
 globalThis.GPUBufferUsage ??= { STORAGE: 128, COPY_DST: 8, COPY_SRC: 4 };
@@ -42,6 +43,59 @@ function device() {
   };
 }
 const tick = () => new Promise((resolve) => setImmediate(resolve));
+
+test("publication budgets use actual readiness patches and retry all pages after abort", async () => {
+  const fixture = await streamingProductFixture(7);
+  const gpu = device();
+  gpu.lost = new Promise(() => {});
+  gpu.features = new Set(["primitive-index"]);
+  const runtime = new GeometryProductMultiRuntimeV1(gpu, {
+    metadataBytes: 64 * 1024,
+    residency: { configuredCapacityBytes: 2 * 1024 * 1024 }
+  });
+  let streaming;
+  try {
+    const asset = await runtime.load(fixture.source);
+    const residency = asset.residency;
+    streaming = new GeometryPageStreamingRuntimeV1(gpu, residency, {
+      publicationMetadataRegions: 4,
+      publicationMetadataBytes: 72,
+      publicationIntervalMs: 0
+    });
+    streaming.registerProduct(fixture.source, residency);
+    for (const page of [1, 2, 3, 4, 5, 6]) {
+      const product = await fixture.source.readPage(page);
+      await residency.preparePageForUpload(product);
+      residency.stagePage(product);
+    }
+    const abort = geometryPublicationCommand();
+    assert.equal(streaming.preparePublication(abort), 2);
+    assert.equal(abort.uploadCalls, 1);
+    assert.equal(abort.regions.length, 4);
+    assert.equal(residency.pageLocation(1), undefined);
+    abort.abort();
+    assert.equal(residency.stagedPageIds.length, 6);
+    assert.throws(() => residency.retainQueryGeometry(), /not available/);
+    assert.equal(streaming.evidence().publication.committedPages, 0);
+    for (let count = 0; count < 3; count++) {
+      const command = geometryPublicationCommand();
+      assert.equal(streaming.preparePublication(command), 2);
+      assert.equal(command.uploadCalls, 1);
+      command.submit();
+    }
+    assert.equal(residency.stagedPageIds.length, 0);
+    const evidence = streaming.evidence().publication;
+    assert.equal(evidence.committedPages, 6);
+    assert.equal(evidence.abortedBatches, 1);
+    assert.equal(evidence.effectiveGroups, 6);
+    const query = residency.retainQueryGeometry();
+    assert.equal(query.valid, true);
+    query.release();
+  } finally {
+    streaming?.destroy();
+    runtime.destroy();
+  }
+});
 async function waitForCapacityRequest(runtime) {
   const deadline = performance.now() + 5000;
   while (!runtime.evidence().capacityPending) {
@@ -49,6 +103,86 @@ async function waitForCapacityRequest(runtime) {
     await tick();
   }
 }
+
+test("publication batch rolls back all Products on preparation failure and retries one shared upload", async () => {
+  const gpu = device();
+  gpu.lost = new Promise(() => {});
+  gpu.features = new Set(["primitive-index"]);
+  const runtime = new GeometryProductMultiRuntimeV1(gpu, {
+    metadataBytes: 64 * 1024,
+    residency: { configuredCapacityBytes: 2 * 1024 * 1024 }
+  });
+  let streaming;
+  try {
+    const fixtures = await Promise.all([streamingProductFixture(2), streamingProductFixture(2)]);
+    fixtures[1].descriptor.productId[0] = 7;
+    const residencies = [];
+    for (const fixture of fixtures) {
+      const asset = await runtime.load(fixture.source);
+      residencies.push(asset.residency);
+    }
+    streaming = new GeometryPageStreamingRuntimeV1(gpu, residencies[0], { publicationIntervalMs: 0 });
+    for (let index = 0; index < fixtures.length; index++) {
+      streaming.registerProduct(fixtures[index].source, residencies[index]);
+      const page = await fixtures[index].source.readPage(1);
+      await residencies[index].preparePageForUpload(page);
+      residencies[index].stagePage(page);
+    }
+    const second = residencies[1];
+    let injectFailure = true;
+    const unsubscribe = second.contentChanged.subscribe(() => {
+      if (injectFailure && second.candidatePublicationCost) {
+        injectFailure = false;
+        throw new Error("Second Product preparation failed");
+      }
+    });
+    const failed = geometryPublicationCommand();
+    assert.throws(() => streaming.preparePublication(failed), /Second Product preparation failed/);
+    assert.equal(failed.closed, true);
+    assert.equal(failed.uploadCalls, 0);
+    assert.equal(streaming.evidence().publication.abortedBatches, 1);
+    for (const residency of residencies) {
+      assert.equal(residency.candidatePublicationCost, undefined);
+      assert.equal(residency.pageLocation(1), undefined);
+      assert.deepEqual(residency.stagedPageIds, [1]);
+    }
+    unsubscribe();
+    const retry = geometryPublicationCommand();
+    assert.equal(streaming.preparePublication(retry), 2);
+    assert.equal(retry.uploadCalls, 1);
+    retry.submit();
+    assert.equal(streaming.evidence().publication.committedPages, 2);
+    for (const residency of residencies) assert.ok(residency.pageLocation(1));
+    streaming.destroy();
+    streaming = undefined;
+
+    // A single indivisible update can exceed a soft target and still retire.
+    const limited = new GeometryPageStreamingRuntimeV1(gpu, residencies[0], {
+      publicationIntervalMs: 0, publicationMetadataBytes: 1, publicationMetadataRegions: 1
+    });
+    try {
+      limited.registerProduct(fixtures[0].source, residencies[0]);
+      limited.retirePages([1]);
+      const revoke = geometryPublicationCommand();
+      assert.equal(limited.preparePublication(revoke), 0);
+      assert.equal(revoke.regions.length, 2);
+      revoke.submit();
+      await revoke.gpuDone;
+      const page = await fixtures[0].source.readPage(1);
+      await residencies[0].preparePageForUpload(page);
+      residencies[0].stagePage(page);
+      const oversize = geometryPublicationCommand();
+      assert.equal(limited.preparePublication(oversize), 1);
+      assert.equal(oversize.regions.length, 2);
+      oversize.submit();
+    } finally {
+      limited.destroy();
+    }
+  } finally {
+    streaming?.destroy();
+    runtime.destroy();
+  }
+});
 
 test("query geometry snapshots require complete offscreen coverage and own immutable directories", async () => {
   const gpu = device();

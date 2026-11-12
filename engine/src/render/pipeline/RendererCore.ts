@@ -284,7 +284,7 @@ export class Renderer {
       this._screenSpaceReflectionsSettings.strength > 0;
     const compact = native.publication.bins.length > 1;
     const lightRecords = lit && scene.lights.elements.length > 0;
-    const localLightRecords = lit && this.sceneHasLocalLights(scene);
+    const localLightRecords = lit && this.sceneHasDirectLights(scene);
     const visibilityDiagnostics = this._instrumentation.visibilityDiagnostics;
     // Native code and bindings have their own complete ready publication.
     // Generic View pipelines depend on empty/compact/lighting profiles, not
@@ -465,9 +465,13 @@ export class Renderer {
     return false;
   }
 
-  private sceneHasLocalLights(scene: Scene): boolean {
+  // The native direct-light function consumes authored directional records as
+  // well as the bounded point/spot work product. Its code profile must retain
+  // directional-only scenes even when the local work product has zero IDs.
+  private sceneHasDirectLights(scene: Scene): boolean {
     return scene.lights.elements.some(
       (light) =>
+        (light as import("../../light/DirectionalLight.js").DirectionalLight).isDirectionalLight ||
         (light as import("../../light/PointLight.js").PointLight).isPointLight ||
         (light as import("../../light/SpotLight.js").SpotLight).isSpotLight
     );
@@ -851,7 +855,7 @@ export class Renderer {
           command,
           owner.scene.physical_environment.weather.snapshot().enabled || owner.scene.volumetrics.enabled,
           candidate.source.materials.some((material) => !material.is_unlit) &&
-            this.sceneHasLocalLights(owner.scene)
+            this.sceneHasDirectLights(owner.scene)
         );
         void nativeReady.catch(() => undefined);
         const contentReady = this.waitForPublicationContent(owner, epoch, frameOwned);
@@ -3128,7 +3132,7 @@ export class Renderer {
       scene.physical_environment.weather.snapshot().enabled || scene.volumetrics.enabled
     );
     runtime.nativeMaterials!.setLocalLights(
-      runtime.nativeMaterials!.hasLit && this.sceneHasLocalLights(scene)
+      runtime.nativeMaterials!.hasLit && this.sceneHasDirectLights(scene)
     );
     runtime.nativeMaterials!.setVsmFilterProfile(this._vsmSettings.filterMode);
     runtime.nativeMaterials!.setAmbientOcclusionProfile(

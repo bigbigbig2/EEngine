@@ -155,6 +155,13 @@ export class ResidentClusterHeap {
     }
   }
 
+  canAllocateAfterFree(count: number, topologyWords: number, releases: readonly ResidentClusterAllocation[]): boolean {
+    return this.#descriptors.canAllocateAfterFree(count, releases.map(value => value.descriptors)) &&
+      (topologyWords === 0 || this.#topology.canAllocateAfterFree(
+        topologyWords, releases.flatMap(value => value.topology ? [value.topology] : [])
+      ));
+  }
+
   release(allocation: ResidentClusterAllocation): void {
     if (!this.#live.delete(allocation)) {
       throw new Error("Resident descriptor allocation released twice");

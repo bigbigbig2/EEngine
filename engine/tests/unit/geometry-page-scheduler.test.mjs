@@ -168,6 +168,47 @@ test("page scheduler rejects unbounded retry and upload budgets", () => {
   );
 });
 
+test("hidden stage credit survives uncommitted publication and releases on commit or cancel", async () => {
+  const original = fixture(4);
+  const scheduler = new GeometryPageSchedulerV1({
+    maxConcurrentReads: 1, maxInFlightBytes: 1048576, maxUploadBytesPerFrame: 352,
+    maxStagedBytes: 352, adaptive: false
+  });
+  scheduler.registerProduct(3, 9, {
+    descriptor: original.descriptor,
+    async readPage(pageId) {
+      return { productId: original.productId, revision: 0, pageId,
+        decodedHash128: original.hashes[pageId].subarray(0, 16),
+        decodedPageHash128: original.hashes[pageId].subarray(0, 16),
+        bytes: original.pages[pageId].slice().buffer,
+        queryBytes: original.descriptor.queryPages[pageId].slice().buffer };
+    }, release() {}
+  });
+  scheduler.ingestDemands([0, 1, 2, 3].map(pageId => demand({ pageId, currentViewMissing: true })));
+  await scheduler.drainReads();
+  const sink = { stagePage() {} };
+  assert.equal(scheduler.drainStageBudget(sink), 352);
+  assert.equal(scheduler.drainStageBudget(sink), 0);
+  assert.equal(scheduler.evidence().stagedBytes, 352);
+  const selection = {
+    nowMs: performance.now(), maxWaitMs: 100,
+    maxPayloadBytes: 176, maxMetadataBytes: 36, maxMetadataRegions: 2,
+    hint: () => ({ regions: [], triangleCount: 1, damageUnits: 1,
+      payloadBytes: 176, metadataBytes: 36, metadataRegions: 2 })
+  };
+  const batch = scheduler.selectPublicationCandidates(128, selection);
+  assert.equal(batch[0].pageIds.length, 1);
+  assert.equal(scheduler.evidence().stagedBytes, 352, "selection does not release hidden leases");
+  scheduler.commitPublication(9, batch[0].pageIds);
+  assert.equal(scheduler.evidence().stagedBytes, 176);
+  assert.equal(scheduler.drainStageBudget(sink), 176);
+  scheduler.cancelGeneration(9);
+  assert.equal(scheduler.evidence().stagedBytes, 0);
+  assert.equal(scheduler.evidence().peakStagedBytes, 352);
+  assert.ok(scheduler.evidence().stagingBackpressure > 0);
+  scheduler.unregisterProduct(9);
+});
+
 test("page scheduler rejects a Product whose page cannot fit the configured budgets", () => {
   const { descriptor } = fixture();
   const source = {
@@ -183,6 +224,27 @@ test("page scheduler rejects a Product whose page cannot fit the configured budg
     maxUploadBytesPerFrame: 88
   });
   assert.throws(() => scheduler.registerProduct(3, 9, source), /page budget/);
+});
+
+test("new projected demand replaces an expired priority peak instead of retaining it for the operation lifetime", async () => {
+  const original = fixture(2);
+  const scheduler = new GeometryPageSchedulerV1({ maxConcurrentReads: 1, maxInFlightBytes: 1048576,
+    maxUploadBytesPerFrame: 176, adaptive: false });
+  scheduler.registerProduct(3, 9, { descriptor: original.descriptor,
+    async readPage(pageId) {
+      return { productId: original.productId, revision: 0, pageId,
+        decodedHash128: original.hashes[pageId].subarray(0, 16), decodedPageHash128: original.hashes[pageId].subarray(0, 16),
+        bytes: original.pages[pageId].slice().buffer, queryBytes: original.descriptor.queryPages[pageId].slice().buffer };
+    }, release() {} });
+  scheduler.ingestDemands([demand({ pageId: 0, priority: 60000, currentViewMissing: true }),
+    demand({ pageId: 1, priority: 100, currentViewMissing: true })], 0);
+  await scheduler.drainReads();
+  scheduler.ingestDemands([demand({ pageId: 0, priority: 10, currentViewMissing: true }),
+    demand({ pageId: 1, priority: 100, currentViewMissing: true })], 4001);
+  const staged = [];
+  scheduler.drainStageBudget({ stagePage(page) { staged.push(page.pageId); } });
+  assert.deepEqual(staged, [1]);
+  scheduler.unregisterProduct(9);
 });
 
 test("page scheduler verifies identity/hash, retries transient source errors, and batches uploads", async () => {

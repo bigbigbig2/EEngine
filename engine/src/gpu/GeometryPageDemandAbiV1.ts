@@ -65,6 +65,13 @@ export interface GeometryPageDemandMaskStateV1 {
 }
 
 export const GEOMETRY_PAGE_DEMAND_WGSL = /* wgsl */ `
+// Linear normalized projected error, 1/256 SSE precision. Saturation is an
+// explicit transport limit; consumer class stays in separate flag bits.
+fn eengine_geometry_demand_priority(error_pixels: f32, target_pixels: f32, ceiling: u32) -> u32 {
+  let maximum = max(1u, ceiling & 0xffffu);
+  let normalized = error_pixels / max(target_pixels, 0.000001);
+  return u32(clamp(ceil(normalized * 256.0), 1.0, f32(maximum)));
+}
 struct EEngineGeometryPageDemandQueueHeaderV1 {
   attempted: atomic<u32>,
   capacity: u32,
@@ -105,6 +112,41 @@ fn eengine_geometry_page_demand_mask_try_mark(
     return false;
   }
   atomicAdd(&(*mask).header.unique, 1u);
+  return true;
+}
+// Dense addresses already uniquely identify a Product page and request class.
+// Every contender raises priority/flags; only the first writes identity and
+// count. No lock or cross-workgroup publication is required: export is a later
+// pass. A low-priority first writer cannot suppress a later high-priority one.
+fn eengine_geometry_page_demand_accumulate(
+  records: ptr<storage, array<atomic<u32>>, read_write>,
+  mask: ptr<storage, EEngineGeometryPageDemandMaskV1, read_write>,
+  mask_words: u32, global_page: u32, slot: u32, generation: u32, page: u32,
+  priority: u32, flags: u32, usage: bool
+) -> bool {
+  let key = global_page * 2u + select(0u, 1u, usage);
+  let at = 8u + key * 4u;
+  if at + 4u > arrayLength(records) || (key >> 5u) >= mask_words {
+    atomicStore(&(*mask).header.overflow, 1u);
+    return false;
+  }
+  let wanted_flags = (flags & 0xffff0000u) | select(0u, 0x80000u, usage);
+  // Flags share this word with priority. atomicMax on the whole packed word
+  // would discard low-bit updates whenever an earlier request set more flags.
+  var previous = atomicLoad(&(*records)[at + 3u]);
+  loop {
+    let next = (previous & 0xffff0000u) | wanted_flags | max(previous & 0xffffu, priority & 0xffffu);
+    if next == previous { break; }
+    let exchanged = atomicCompareExchangeWeak(&(*records)[at + 3u], previous, next);
+    if exchanged.exchanged { break; }
+    previous = exchanged.old_value;
+  }
+  if eengine_geometry_page_demand_mask_try_mark(mask, key, mask_words) {
+    atomicAdd(&(*records)[select(0u, 4u, usage)], 1u);
+    atomicStore(&(*records)[at], slot);
+    atomicStore(&(*records)[at + 1u], generation);
+    atomicStore(&(*records)[at + 2u], page);
+  }
   return true;
 }
 fn eengine_geometry_page_demand_try_reserve(

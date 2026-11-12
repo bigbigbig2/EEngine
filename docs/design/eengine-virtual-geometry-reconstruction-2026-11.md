@@ -26,12 +26,68 @@ verifies:
     - engine/src/loaders
     - engine/src/scene
     - engine/src/gpu
+    - engine/src/framegraph/BufferUploadPlan.ts
+    - engine/src/framegraph/GPUCommandContext.ts
     - engine/src/render
     - engine/src/shaders
     - engine/src/material
 ---
 
 # 虚拟几何重构：产品语义、层次可见性与有界几何执行
+
+<a id="geometry-c-20261112"></a>
+
+## 2026-11-12：闭包 C，GPU 前端的有序执行
+
+C 在 A/B 之后仅优化既有 View selection/packet 执行。保持 SSE、完整 node/group/cluster 集合、缺页 demand、预测 HZB/当前帧恢复、拒绝 arena 溢出 fail-open、透明/light-view/Query、原提交/中止/fence 生命周期。无 recook、额外 submit、同帧读回控制或软件光栅。只在测试保留 pre-C 基线及被否决候选。
+
+**来源与边界。** Solstice MIT `c6338e110ad08c8287496fc00428355b224b02fa` 的 `crates/solstice-render/src/vg/culling.rs::CullPipelines::record` 在一个 compute pass 内编码 seed/advance/indirect process/finish，`shaders/vg/cull_control.wgsl::advance` 生成独立间接参数；本地仅 Reference 其执行组织，保留 EEngine 原节点 scan、Group 分工、HZB 与完整产品语义，不声明整个算法移植。依据 [WebGPU usage scopes](https://www.w3.org/TR/webgpu/#resource-usages)，compute 的 usage scope 是单次 dispatch；begin/advance 的三组 pipeline layout 包含 writable args，indirect consumer 的两组 layout 完全排除该绑定。同一 dispatch 不同时 writable storage 与 indirect，跨 dispatch 有序依赖由 WebGPU 实现。
+
+**Cost Card。** 每个 batch、每次 first/recovery、D 层遍历：原 D+2 个 selection compute pass 与 D+2 次 12B copy，候选变 1 个 pass/0 次 copy；dispatch 仍为 2D+4 个，访问节点和输出工作不减少。复用原 48B 参数 scratch，新增 persistent GPU bytes=0、ALU/samples/atomics/barriers=0；写参数由原 tasks header 转到 scratch，不额外写两份。新增一个稳定 bind group/producer layout；producer layout 的 storage binding 上界从 12 到 13，仍在既有 device 16 档内，创建资源前显式检查。queue/header 保留原保留区及全部计数，scratch 在有序 packet copy 后复用，最后 reader/fence 退休不变。
+
+0/50/100% 有效 node 工作时，省的编码 pass/copy 数相同，但收益只来自编码/验证/执行边界；计算占比高时趋近零收益，不能推导整 Renderer FPS。工作组大小、lane 数、原子聚合、共享位掩码和 packet hash/packed loads 都先比较完整输出和 timestamp；满 Group 回退或没有足够整链收益的候选不接生产。packet 的 count/prefix/emit/finalize 原阶段与独立 pass 保留，不能把旧同 pass 负结果覆盖为成功。实际取舍和测量见[执行记录](../implementation/eengine-virtual-geometry-reconstruction-execution-2026-11.md)，来源映射见[账本](../porting/renderer.md)。
+
+<a id="residency-a-20261112"></a>
+
+## 2026-11-12：闭包 A，误差需求与按资源替换
+
+范围：在B现有事务、Product/Query/反馈布局上，改变需求排序和容量压力下的替换；不改SSE、选中页面集合、源页、cook或C的GPU前端执行模型。生产链为`selection_group_error`→dense request/usage→原Snapshot冻结/多窗口→延迟CPU Scheduler→真实Stage失败→共享池候选/分配预检→普通帧撤销→原fence→原Stage/发布重试。
+
+优先级采用成熟来源的线性投影误差比例：`ceil(256 * projectedError / max(targetSSE,1e-6))`，夹在1和调用方16bit ceiling之间，强制完整实例饱和至ceiling。本文不采用附件建议的log编码：log值的2倍并非误差收益的2倍，不适合后续OUTBID比较。main/shadow/query/predictive类别仍独立于16bit数值，原flags低16bit现在是优先级上限；默认仍65535。只复用已计算的Group error，不改变LOD接受条件。FLT_MAX/近面及饱和意味着高于约256倍SSE的请求会并列，这属于16bit传输表达边界，不代表完整收益无损排序。
+
+first-writer mask仅决定身份和count的唯一writer，所有竞争者仍可提高同一记录的priority。原32B/page缺页+usage布局及frozen bank不加列；packed字用CAS合并`max(low16)`与`OR(high flags)`，避免直接atomicMax整个packed字被高位flags挡住数值更新。无需workgroup/subgroup/global barrier，也不增加dispatch；后续pass才读取身份。Snapshot abort/reset/epoch/完整性沿用原owner，未用CPU控制本帧可见性。Scheduler待处理页与Residency驻留bid使用两个2秒span的最大值，不将某次近景高峰保留到操作终身；这是保守的2～4秒窗口，非精确滑窗。
+
+共享池替换先排除activation/pinned、Query lease/intent、仍有resident依赖的祖先、requested retirement与进入页的全部resident祖先。先取无当前使用的旧页，再考虑严格较低类别或同类别显著较低bid的页；predictive不能竞价换出活跃视图。同类别进入bid必须至少为**全部被替换页bid之和的2倍**，避免一个高bid被重复花在多个小页上；低类别仍按类别优先，让步行为与原Scheduler一致。候选在类别/bid后以保留成本每字节排序，最后按完整generation/page身份稳定打破平局，不再按Product注册顺序分配牺牲页。
+
+只有真实Stage失败且已有完整反馈cert时才执行规划。分配预检复用OffsetAllocator的size-class、物理邻接、node余量及free合并规则，检查四个bank是否至少有一个连续区间能放下raw payload、Lease数上限，以及resident descriptor/topology两个域；总字节足够不等于可分配。不在GPU使用中试分配/释放真实lease；预检是只读CPU计算。若整个可负担候选集合仍不能使完整请求可分配，则不退休任何候选；否则用单调prefix搜索只释放足够完成本次分配的前缀。这里是保守贪心前缀，不是寻找全局最优组合的knapsack算法；碎片分布不合适时可能拒绝另有组合可行的请求，不以扩大CPU搜索或强制淘汰来隐藏这一边界。已请求/在途退休lease也计入未来空间，一次delayed pump至多执行一个完整计划，后续轮询先等原fence，不预占可见地址。没有足够价值或资源时明确limited/qualityTargetUnmet，保持pending，不冒充收敛，也不把正常竞争拒绝或未提交退休等待变成120次分配失败的终止错误。
+
+**2026-11-13 完整Zorah后的吞吐纠正。** 上述单进入请求的exact-fit仍控制所有活跃bid竞争，但不再让已经确认不用的旧页也逐页跨普通帧/fence回收。若至少一个进入请求已证明完整可分配、没有任何pending retirement，且有多个verified blocked请求，可把exact plan扩展为有界unused reserve：只追加`category=0 && priority=0`的stale页，活跃predictive的category虽为0但bid非0，不能混入。root/Query/依赖/时间保护及`canRetire`先过滤；按既有keepScore/byte和完整身份排序。目标bytes为本轮blocked真实raw payload和，夹在原publicationPayloadBytes内，页数受publicationBatchPages及blocked数量约束；单个不可拆exact plan仍保留原边界。已有pending capacity时不扩展；pending释放后先由原Stage尝试消费，空间够则不再回收。不是多次花同一bid，也没有为并行进入页虚构allocator reservation。
+
+这一reserve为原未使用空间回收的Local吞吐组织修正，fixed-slot donor可在`install_ready(limit)`一轮处理多个到达页，本地变长lease/fence不能照搬其即时slot覆盖。Cost Card：GPU持久bytes/ALU/samples/dispatch新增0，额外退休mapping/Readiness和后续重新需求的IO是真实成本；一次压力规划额外O(U log U)排序及O(U)临时引用，仅追加到原8MiB/128页与实际blocked需求内，不在正常无压力帧执行。0%unused时不改善活跃竞价吞吐且多一次有界检查；50/100%unused时多个页共享一次发布/fence，不能从页数推导线性加载倍数。不是全局最优批量分配，活跃页竞争仍保守逐计划；实际Zorah与fence语义结果归执行记录。
+
+保留时间单独按monotonic elapsed time归一到60Hz tick：2 tick最小安装/空闲保护、8 tick预测与reload迟滞、60 tick短期重读、32 tick频率半衰期。frame index仍负责已完成反馈证书和最近使用的身份比较，epoch、View身份和GPU fence不换成时间。取样时间为延迟消费时，尚无每条GPU请求的独立时间戳，保守延长保护；不把completion frame伪装成GPU源使用时间。thrashBytes纠正为实际refetch raw payload，旧固定262144B不再用于变长页的字节统计。
+
+Cost Card：新增每个活跃operation三个number、每个既有history五个number；无新增持久GPU bytes/dispatch/submit。每次selection竞争多一个atomicLoad及仅值上升时的packed CAS循环，first-writer统计原子仍在；其最坏竞争成本需真实GPU观察，不称免费。无分配压力时不建替换候选或预检。压力下设R为驻留候选，K为可负担前缀：CPU O(R log R)排序、O(log K)次只读预检，临时O(R+K)引用/Set，预检只遍历释放区间及其空闲邻接，不扫描整产品页域；既有heap/allocator/leases继续唯一ownership。0%可替换为额外规划税且明确denied，50%/100%收益取决于进入页真实画质价值、重复IO及释放后fit，不能从2倍阈值推导加载速度或FPS。新增replacement attempts/denied/waiting/plans/pages/bytes/limited和毫秒驻留寿命用于区分这些情况。
+
+来源固定Solstice MIT `c6338e110ad08c8287496fc00428355b224b02fa`的`shaders/vg/cull.wgsl`、`streaming/residency.rs::{ask,asked,find_outbid,find_victims}`、`streaming/mod.rs`60Hz clock；属于Reference加本地变长池适配，未声明完整Solstice residency移植。其固定slot、band借用及kept-view专用语义不适用于EEngine，不能省略这些后声称忠实移植。来源与本地映射见[账本](../porting/renderer.md#geometry-residency-a-20261112)，测试与局限见执行记录。
+
+<a id="publication-b-20261112"></a>
+
+## 2026-11-12：闭包 B，Stage 到 Effective 的批量发布
+
+范围是既有 Product/Query/GPU ABI 上的发布组织，不改 cooked bytes、SSE、需求优先级或淘汰算法。`GeometryPageScheduler` 已认证页面 → 受上传和隐藏字节信用限制的 Stage → 同一 runtime 的联合预算选择 → `VirtualGeometryResidency` 精确 Readiness 规划 → 所有 Product 的 metadata 一次 staging 上传 → 普通帧提交/中止 → 原 fence 退休。payload 在 Stage 已写入不可见 Lease；发布统计的 payloadBytes 是本批解锁的有效 payload，不能作为本批 metadata 上传流量。
+
+默认联合软目标为128页、8MiB解锁payload、64KiB metadata、2048个metadata region，仍受真实shadow context的damage/triangle work预算约束；主视图missing、camera cut及超时沿用原urgent规则，50ms不是主视图固定限速。单个不可拆页可以超软目标，不能截断Readiness传播；退休撤销也不能被软预算阻断。完整Readiness展开后超目标，用二分搜索选择能容纳的最大page prefix并重算，不用减半后留下可用额度。增加映射只能增加可生效组，已退休页仍物理不可用，因此此处patch数量对prefix单调。上界是已准入的Product图与当前受保护的resident集合，不承诺单页最多2048 patches。
+
+Scheduler隐藏Stage默认上限为两个硬上传预算，按`uploadCost`计信用；核对A时明确其当前值是raw payload，未包含独立resident descriptor/topology写入，不能将16MiB称为全部GPU上传流量上限。后两者由原共享heap固定容量限制，A的替换预检也逐域核对。反复poll而没有普通帧提交不再无限Stage。公共直接Stage保留既有显式物理准入，其已隐藏字节也抵扣后续scheduler信用。提交/撤回/generation取消释放scheduler Stage信用；abort保留隐藏页与信用供重试。metadata归同一runtime收集，所有resource observer在copy编码前安装；编码失败中止整帧，CPU/GPU地址不能半提交。
+
+`BufferUploadPlan`按buffer分组；无重叠时按地址排序，仅拼接完全相邻的真实字节，重叠buffer保留原写序。Page Location的32B连续记录可合并；96B控制记录中的4B flags保持离散，禁止补写间隙。单次uploadRegions仍一次queue.writeBuffer，跨Product则从各自一次变成整个批次一次；相同metadata字节下减少连续区域的copy次数。没有新shader/pass、全表重写或私有submit。
+
+Cost Card：R regions、U upload bytes、P待提交页。新增CPU O(R)引用/region plan及无重叠时O(R log R)地址排序，仍只分配一份U字节packed数组；GPU bytes增量0、dispatch增量0，copy由R变成连续run数C。理想全部连续C=1，完全离散C=R；0/50/100%可合并收益分别为`-H / .5*(R-1)*copyEncodeCost-H / (R-1)*copyEncodeCost-H`，H包括分组/排序。复杂scatter不采用：4B flag加offset至少双倍传输且新增dispatch/synchronization，当前没有足以证明break-even的真实成本。发布更大不是必然更快：actual metadata bytes/region和shadow damage共同限流，集中验证观察吞吐与长尾。
+
+无预算溢出时只做一次Readiness规划；溢出时额外O(log P)次候选图遍历和最终prefix规划，临时状态逐次rollback，未扩成持久cache。隐藏Stage信用限制尚未提交的展开上传工作，不等于整个GPU bank/metadata预留容量；公共显式Stage仍按原物理预算准入。新增等待统计使用最近64个已完成样本：verified到Stage、首次分配失败到Stage、Stage到提交；这些区间存在重叠，不能相加成总加载时间。readLatency仍包含读取、验证和准备，不能当独立物理IO/解码时间。
+
+来源：Solstice MIT固定`c6338e110ad08c8287496fc00428355b224b02fa`的`streaming/mod.rs::merged_runs`为连续更新参考；本地不移植其吞间隙写法（无完整CPU shadow bytes）、直接queue写和192页默认值。具体映射见[来源账本](../porting/renderer.md#geometry-publication-b-20261112)。实施与实际验证只见执行记录。
 
 ## 1. 决定与适用范围
 

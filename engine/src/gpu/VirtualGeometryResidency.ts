@@ -56,7 +56,13 @@ import {
   geometryProductGpuBudgetEvidence,
   reserveGeometryProductMetadataBytes
 } from "./GeometryProductGpuBudget.js";
-import { GeometryProductBytePool, type GeometryPageLease } from "./GeometryProductBytePool.js";
+import { GeometryProductBytePool, type GeometryPageLease, type GeometryPageAllocationRequest } from "./GeometryProductBytePool.js";
+import type { GeometryReplacementCandidate } from "./GeometryResidencyPolicy.js";
+import {
+  GEOMETRY_PAGE_DEMAND_FLAG_CURRENT_VIEW_MISSING,
+  GEOMETRY_PAGE_DEMAND_FLAG_SHADOW,
+  GEOMETRY_PAGE_DEMAND_FLAG_PREDICTIVE
+} from "./GeometryPageDemandAbiV1.js";
 import { geometryPagePayloadBytes } from "../assets/geometry-product/GeometryPagePayload.js";
 import {
   validateGeometryQueryIndex,
@@ -72,6 +78,7 @@ import {
   GEOMETRY_REFINE_INFLUENCE_FLOATS
 } from "../assets/geometry-product/GeometryRefineInfluenceV1.js";
 import type { GPUCommandContext } from "../framegraph/GPUCommandContext.js";
+import type { BufferUploadRegion } from "../framegraph/BufferUploadPlan.js";
 import type { GeometryPagePublicationHintV1 } from "./GeometryPageScheduler.js";
 import {
   selectGeometryProductResidencyProfileV1,
@@ -155,6 +162,21 @@ interface GeometryPublication {
   readonly nextRevision: number;
   readonly candidateAssetRevisions: Uint32Array;
   readonly influences: readonly GeometryResidencyInfluenceV1[];
+  readonly cost: GeometryMetadataPublicationCost;
+}
+
+export interface GeometryMetadataPublicationCost {
+  readonly payloadBytes: number;
+  readonly metadataBytes: number;
+  readonly metadataRegions: number;
+  readonly effectiveGroups: number;
+  readonly retiredPages: number;
+}
+
+export interface GeometryMetadataPublicationBudget {
+  readonly maxBytes: number;
+  readonly maxRegions: number;
+  readonly allowOversize: boolean;
 }
 
 export interface VirtualGeometryResidencyEvidenceV1 {
@@ -213,6 +235,7 @@ export interface VirtualGeometryResidencyEvidenceV1 {
   readonly globalCapacityLimitBytes: number;
   readonly globalMetadataLimitBytes: number;
   readonly averagePageLifetimeFrames: number;
+  readonly averagePageLifetimeMs: number;
   readonly reloads: number;
   readonly shortTermRerequests: number;
   readonly thrashBytes: number;
@@ -288,7 +311,9 @@ interface MetadataLayout {
 }
 interface PageEvictionHistory {
   residentSince: number;
+  residentSinceFrame: number;
   lastUsed: number;
+  lastUsedFrame: number;
   demandFrequency: number;
   visibleFrequency: number;
   lastFeedbackFrame: number;
@@ -297,9 +322,20 @@ interface PageEvictionHistory {
   lastEvicted: number;
   rerequestNoted: boolean;
   reloads: number;
+  bidSpan: number;
+  currentBid: number;
+  previousBid: number;
 }
+// Policy time is normalized to 60 Hz. Frame identities below still certify
+// completed feedback and submission ownership; they are never policy clocks.
 const EVICTION_HYSTERESIS_FRAMES = 8;
 const EVICTION_THRASH_WINDOW_FRAMES = 60;
+const RESIDENCY_BID_SPAN_TICKS = 120;
+
+export interface GeometryResidencyReplacementCandidate extends GeometryReplacementCandidate {
+  readonly residency: VirtualGeometryResidency;
+  readonly lease: GeometryPageLease;
+}
 
 /** Product-owned bootstrap admission and decoded-page heap. Later demand/eviction extends this owner. */
 export class VirtualGeometryResidency {
@@ -338,6 +374,7 @@ export class VirtualGeometryResidency {
       readonly page: GeometryPageProductV1;
       readonly location: GeometryPageLocationV1;
       readonly stagedAtMs: number;
+      readonly uploadBytes: number;
     }
   >();
   readonly #retiringLocations = new Map<number, GeometryPageLocationV1>();
@@ -385,6 +422,9 @@ export class VirtualGeometryResidency {
   #activePublication = false;
   #frameClock = 0;
   #lifetimeFrames = 0;
+  #lifetimeTicks = 0;
+  #policyTick = 0;
+  #policyOriginMs: number | undefined;
   #reloads = 0;
   #shortTermRerequests = 0;
   #thrashBytes = 0;
@@ -1333,6 +1373,14 @@ export class VirtualGeometryResidency {
     return this.#source;
   }
   /** Records a consumer use for age-aware eviction; it never changes GPU state. */
+  advanceStreamingTime(nowMs: number): void {
+    if (!Number.isFinite(nowMs) || nowMs < 0) {
+      throw new RangeError("Geometry residency time must be finite and nonnegative");
+    }
+    this.#policyOriginMs ??= nowMs;
+    this.#policyTick = Math.max(this.#policyTick, Math.floor((nowMs - this.#policyOriginMs) * 0.06));
+  }
+
   touchPage(pageId: number, frameIndex: number): boolean {
     if (this.#destroyed) throw new Error("VirtualGeometryResidency is destroyed");
     this.#assertPageId(pageId);
@@ -1343,8 +1391,9 @@ export class VirtualGeometryResidency {
     this.#frameClock = Math.max(this.#frameClock, frameIndex);
     this.#pageLastUsed.set(pageId, Math.max(this.#pageLastUsed.get(pageId) ?? 0, frameIndex));
     const history = this.#pageHistory.get(pageId);
-    if (history) {
-      history.lastUsed = Math.max(history.lastUsed, frameIndex);
+    if (history && frameIndex > history.lastUsedFrame) {
+      history.lastUsed = this.#policyTick;
+      history.lastUsedFrame = frameIndex;
       history.visibleFrequency = Math.min(255, history.visibleFrequency + 1);
     }
     return true;
@@ -1367,23 +1416,89 @@ export class VirtualGeometryResidency {
       throw new RangeError("Geometry Product demand feedback is invalid");
     this.#frameClock = Math.max(this.#frameClock, frameIndex);
     const history = this.#history(pageId);
-    const elapsed = Math.max(0, frameIndex - history.lastFeedbackFrame);
+    const elapsed = Math.max(0, this.#policyTick - history.lastFeedbackFrame);
     const decay = 2 ** (-elapsed / 32);
     history.demandFrequency = Math.min(255, history.demandFrequency * decay + 1);
     history.visibleFrequency = Math.min(255, history.visibleFrequency * decay + (visible ? 1 : 0));
-    history.lastFeedbackFrame = frameIndex;
+    history.lastFeedbackFrame = this.#policyTick;
     history.refetchCost = refetchCost;
     if (predictive)
-      history.predictedUntil = Math.max(history.predictedUntil, frameIndex + EVICTION_HYSTERESIS_FRAMES);
+      history.predictedUntil = Math.max(history.predictedUntil, this.#policyTick + EVICTION_HYSTERESIS_FRAMES);
     if (
       !history.rerequestNoted &&
       history.lastEvicted >= 0 &&
-      frameIndex - history.lastEvicted <= EVICTION_THRASH_WINDOW_FRAMES
+      this.#policyTick - history.lastEvicted <= EVICTION_THRASH_WINDOW_FRAMES
     ) {
       this.#shortTermRerequests++;
       history.rerequestNoted = true;
     }
     if (this.#pageLocations.has(pageId)) this.touchPage(pageId, frameIndex);
+  }
+
+  /** Usage and misses carry the same projected-error bid, but usage never
+   * creates scheduler IO. Two time spans retain max bids across alternating
+   * consumers; no permanent lifetime maximum is used for replacement. */
+  recordStreamingBid(pageId: number, packed: number): void {
+    const history = this.#history(pageId);
+    const category = (packed & GEOMETRY_PAGE_DEMAND_FLAG_CURRENT_VIEW_MISSING) !== 0 ? 3 :
+      (packed & GEOMETRY_PAGE_DEMAND_FLAG_SHADOW) !== 0 ? 2 :
+      (packed & GEOMETRY_PAGE_DEMAND_FLAG_PREDICTIVE) !== 0 ? 0 : 1;
+    const value = category * 65536 + Math.max(1, packed & 0xffff);
+    const span = Math.floor(this.#policyTick / RESIDENCY_BID_SPAN_TICKS);
+    if (span !== history.bidSpan) {
+      history.previousBid = span === history.bidSpan + 1 ? history.currentBid : 0;
+      history.currentBid = 0;
+      history.bidSpan = span;
+    }
+    history.currentBid = Math.max(history.currentBid, value);
+  }
+
+  replacementCandidates(frameIndex: number, protectedPages?: ReadonlyMap<number, unknown>): GeometryResidencyReplacementCandidate[] {
+    const candidates: GeometryResidencyReplacementCandidate[] = [];
+    for (const pageId of this.#pageLocations.keys()) {
+      if (this.#activationRefs.has(pageId) || this.#requestedRetirements.has(pageId) ||
+          this.#queryPages.has(pageId) || protectedPages?.has(pageId) || !this.#canRetire(pageId)) {
+        continue;
+      }
+      const history = this.#history(pageId);
+      if (this.#policyTick - history.residentSince < 2 || this.#policyTick < history.predictedUntil ||
+          (history.reloads > 0 && this.#policyTick - history.residentSince < EVICTION_HYSTERESIS_FRAMES)) {
+        continue;
+      }
+      const stale = frameIndex - (this.#pageLastUsed.get(pageId) ?? 0) >= 2 &&
+        this.#policyTick - history.lastUsed >= 2;
+      const span = Math.floor(this.#policyTick / RESIDENCY_BID_SPAN_TICKS);
+      const value = span === history.bidSpan ? Math.max(history.currentBid, history.previousBid) :
+        span === history.bidSpan + 1 ? history.currentBid : 0;
+      // A recently used page with no numeric receipt is conservatively main.
+      const category = stale ? 0 : value === 0 ? 3 : Math.floor(value / 65536);
+      const lease = this.#pageLeases.get(pageId)!;
+      candidates.push({ residency: this, lease, pageId, productGeneration: this.#productGeneration,
+        bytes: lease.allocatedBytes, category, priority: stale ? 0 : Math.max(1, value % 65536),
+        keepScore: this.#evictionKeepScore(pageId, this.#policyTick) });
+    }
+    return candidates;
+  }
+
+  get pendingRetirementLeases(): readonly GeometryPageLease[] {
+    const leases: GeometryPageLease[] = [];
+    for (const page of this.#requestedRetirements) leases.push(this.#pageLeases.get(page)!);
+    for (const page of this.#retiringLocations.keys()) leases.push(this.#pageLeases.get(page)!);
+    return leases;
+  }
+
+  allocationRequest(page: GeometryPageProductV1): GeometryPageAllocationRequest {
+    const prepared = this.#prepareResidentPage(page);
+    if (!prepared.draw) throw new Error("Geometry replacement requires prepared descriptors");
+    return {
+      bytes: prepared.rawPayloadBytes,
+      descriptors: prepared.draw.rows.length / 20,
+      topologyWords: this.device.features.has("primitive-index" as GPUFeatureName) ? 0 : prepared.draw.topology.length
+    };
+  }
+
+  canAllocateAfterRetiring(request: GeometryPageAllocationRequest, leases: readonly GeometryPageLease[]): boolean {
+    return this.#bytePool!.canAllocateAfterRetiring(request, leases);
   }
   /**
    * Selects non-pinned pages using age and a minimum residency cooldown. The
@@ -1420,15 +1535,16 @@ export class VirtualGeometryResidency {
       .filter(([pageId]) => {
         const history = this.#history(pageId);
         return (
-          frameIndex - history.residentSince >= minimumAge &&
-          frameIndex - history.lastUsed >= minimumAge &&
-          frameIndex >= history.predictedUntil &&
-          (history.reloads === 0 || frameIndex - history.residentSince >= EVICTION_HYSTERESIS_FRAMES)
+          this.#policyTick - history.residentSince >= minimumAge &&
+          this.#policyTick - history.lastUsed >= minimumAge &&
+          frameIndex - (this.#pageLastUsed.get(pageId) ?? 0) >= minimumAge &&
+          this.#policyTick >= history.predictedUntil &&
+          (history.reloads === 0 || this.#policyTick - history.residentSince >= EVICTION_HYSTERESIS_FRAMES)
         );
       })
       .sort(
         (a, b) =>
-          this.#evictionKeepScore(a[0], frameIndex) - this.#evictionKeepScore(b[0], frameIndex) || a[0] - b[0]
+          this.#evictionKeepScore(a[0], this.#policyTick) - this.#evictionKeepScore(b[0], this.#policyTick) || a[0] - b[0]
       );
     const selected: number[] = [];
     let bytes = 0;
@@ -1455,6 +1571,9 @@ export class VirtualGeometryResidency {
   }
   renderDependencyPages(pageId: number): readonly number[] {
     return this.#readiness.ancestorPages(pageId);
+  }
+  replacementDependencyPages(pageId: number): readonly number[] {
+    return this.#readiness.ancestorPages(pageId, true);
   }
   groupAddress(groupId: number): (GeometryPageLocationV1 & { readonly byteOffset: number }) | undefined {
     if (this.#destroyed) throw new Error("VirtualGeometryResidency is destroyed");
@@ -1529,7 +1648,9 @@ export class VirtualGeometryResidency {
       this.#bytePool!.release(lease);
       throw error;
     }
-    this.#stagedPages.set(page.pageId, Object.freeze({ page, location, stagedAtMs: performance.now() }));
+    this.#stagedPages.set(page.pageId, Object.freeze({
+      page, location, stagedAtMs: performance.now(), uploadBytes: this.uploadCost(page)
+    }));
     this.workChanged.emit();
     return true;
   }
@@ -1541,33 +1662,68 @@ export class VirtualGeometryResidency {
   /** Encodes pending mapping publications into the caller's frame encoder and
    * returns exactly the page ids whose copies were encoded. Staged pages without
    * a current directory address stay staged and are retried by a later frame. */
-  preparePublication(command: GPUCommandContext, pageIds: readonly number[]): readonly number[] {
+  preparePublication(
+    command: GPUCommandContext,
+    pageIds: readonly number[],
+    budget?: GeometryMetadataPublicationBudget,
+    uploads?: BufferUploadRegion[]
+  ): readonly number[] {
     if (this.#destroyed) throw new Error("VirtualGeometryResidency is destroyed");
     if (this.#candidateState !== undefined) {
       throw new Error("Geometry residency already has a pending frame publication");
     }
-    const encoded: number[] = [];
+    let encoded: number[] = [];
     const retiring: number[] = [];
-    const regions: Array<{
-      readonly destination: GPUBuffer;
-      readonly destinationOffset: number;
-      readonly bytes: Uint8Array;
-    }> = [];
+    const regions: BufferUploadRegion[] = [];
     for (const pageId of pageIds) {
       const staged = this.#stagedPages.get(pageId);
       if (staged === undefined) continue;
       const address = this.#pageLocationAddress(pageId);
       if (address === undefined) continue;
-      regions.push({
-        destination: address.buffer,
-        destinationOffset: address.byteOffset,
-        bytes: encodeGeometryProductGpuLocationV1(staged.location)
-      });
       encoded.push(pageId);
     }
     for (const pageId of this.#requestedRetirements) {
       const address = this.#pageLocationAddress(pageId);
       if (address === undefined) continue;
+      retiring.push(pageId);
+    }
+    let readiness = this.#readiness.plan(encoded, retiring, (page) => this.#inactivePage(page));
+    if (budget && encoded.length > 0 &&
+        ((encoded.length + retiring.length) * GEOMETRY_PAGE_LOCATION_STRIDE + readiness.changed.size * 4 > budget.maxBytes ||
+         encoded.length + retiring.length + readiness.changed.size > budget.maxRegions)) {
+      const candidates = encoded;
+      // Mapping additional pages can only add effective groups: every parent
+      // is required, and retired pages remain physically absent. Find the
+      // largest fitting prefix instead of discarding half the usable budget.
+      let lower = budget.allowOversize && retiring.length === 0 ? 1 : 0;
+      let upper = candidates.length - 1;
+      readiness.rollback();
+      while (lower < upper) {
+        const count = Math.ceil((lower + upper) / 2);
+        const trial = this.#readiness.plan(candidates.slice(0, count), retiring, (page) => this.#inactivePage(page));
+        const fits =
+          (count + retiring.length) * GEOMETRY_PAGE_LOCATION_STRIDE + trial.changed.size * 4 <= budget.maxBytes &&
+          count + retiring.length + trial.changed.size <= budget.maxRegions;
+        trial.rollback();
+        if (fits) {
+          lower = count;
+        } else {
+          upper = count - 1;
+        }
+      }
+      encoded = candidates.slice(0, lower);
+      readiness = this.#readiness.plan(encoded, retiring, (page) => this.#inactivePage(page));
+    }
+    let payloadBytes = 0;
+    for (const pageId of encoded) {
+      const staged = this.#stagedPages.get(pageId)!;
+      const address = this.#pageLocationAddress(pageId)!;
+      payloadBytes += staged.page.bytes.byteLength;
+      regions.push({ destination: address.buffer, destinationOffset: address.byteOffset,
+        bytes: encodeGeometryProductGpuLocationV1(staged.location) });
+    }
+    for (const pageId of retiring) {
+      const address = this.#pageLocationAddress(pageId)!;
       const bytes = new Uint8Array(GEOMETRY_PAGE_LOCATION_STRIDE);
       new Uint32Array(bytes.buffer).set([
         GEOMETRY_PAGE_LOCATION_NON_RESIDENT,
@@ -1576,9 +1732,7 @@ export class VirtualGeometryResidency {
         0
       ]);
       regions.push({ destination: address.buffer, destinationOffset: address.byteOffset, bytes });
-      retiring.push(pageId);
     }
-    const readiness = this.#readiness.plan(encoded, retiring, (page) => this.#inactivePage(page));
     const directory = new DataView(
       this.#descriptor.groupDirectory.buffer,
       this.#descriptor.groupDirectory.byteOffset,
@@ -1598,7 +1752,10 @@ export class VirtualGeometryResidency {
         bytes: new Uint8Array(new Uint32Array([flags]).buffer)
       });
     }
-    if (regions.length === 0) return Object.freeze([]);
+    if (regions.length === 0) {
+      readiness.rollback();
+      return Object.freeze([]);
+    }
     if (this.#contentRevision >= 0xfffffffe) {
       throw new RangeError("Geometry content revision exhausted");
     }
@@ -1642,10 +1799,16 @@ export class VirtualGeometryResidency {
       retiringPageIds: retiring,
       nextRevision,
       candidateAssetRevisions,
-      influences: [...influences.values()]
+      influences: [...influences.values()],
+      cost: {
+        payloadBytes,
+        metadataBytes: regions.reduce((bytes, region) => bytes + region.bytes.byteLength, 0),
+        metadataRegions: regions.length,
+        effectiveGroups: [...readiness.changed.values()].filter(Boolean).length,
+        retiredPages: retiring.length
+      }
     };
     this.#candidateState = candidate;
-    this.contentChanged.emit();
     command.observeSubmission({
       aborted: () => {
         readiness.rollback();
@@ -1675,10 +1838,20 @@ export class VirtualGeometryResidency {
         }
       }
     });
+    this.contentChanged.emit();
     // Hooks already own rollback if encoding throws after some copies.
     readiness.activate();
-    command.uploadRegions(regions);
+    if (uploads) {
+      for (const region of regions) {
+        uploads.push(region);
+      }
+    } else {
+      command.uploadRegions(regions);
+    }
     return Object.freeze(encoded);
+  }
+  get candidatePublicationCost(): GeometryMetadataPublicationCost | undefined {
+    return this.#candidateState?.cost;
   }
   /** Only the exact command that encoded the candidate may commit it. */
   #commitPublication(candidate: GeometryPublication): void {
@@ -1745,6 +1918,13 @@ export class VirtualGeometryResidency {
   get stagedPageIds(): readonly number[] {
     return Object.freeze([...this.#stagedPages.keys()]);
   }
+  get stagedUploadBytes(): number {
+    let bytes = 0;
+    for (const staged of this.#stagedPages.values()) {
+      bytes += staged.uploadBytes;
+    }
+    return bytes;
+  }
   stagedAtMs(pageId: number): number | undefined {
     return this.#stagedPages.get(pageId)?.stagedAtMs;
   }
@@ -1799,8 +1979,9 @@ export class VirtualGeometryResidency {
     this.#pageLeases.delete(pageId);
     this.#pagePayloadBytes.delete(pageId);
     const history = this.#history(pageId);
-    this.#lifetimeFrames += Math.max(0, this.#frameClock - history.residentSince);
-    history.lastEvicted = this.#frameClock;
+    this.#lifetimeFrames += Math.max(0, this.#frameClock - history.residentSinceFrame);
+    this.#lifetimeTicks += Math.max(0, this.#policyTick - history.residentSince);
+    history.lastEvicted = this.#policyTick;
     history.rerequestNoted = false;
     this.#evictedPages++;
     this.#retirementWaiters.get(pageId)?.resolve();
@@ -1874,6 +2055,7 @@ export class VirtualGeometryResidency {
       globalCapacityLimitBytes: global.limitBytes,
       globalMetadataLimitBytes: global.metadataLimitBytes,
       averagePageLifetimeFrames: this.#evictedPages === 0 ? 0 : this.#lifetimeFrames / this.#evictedPages,
+      averagePageLifetimeMs: this.#evictedPages === 0 ? 0 : this.#lifetimeTicks * (1000 / 60) / this.#evictedPages,
       reloads: this.#reloads,
       shortTermRerequests: this.#shortTermRerequests,
       thrashBytes: this.#thrashBytes,
@@ -2011,9 +2193,13 @@ export class VirtualGeometryResidency {
     for (const [assetIndex, bounds] of influence.bounds) {
       regions.push({ assetIndex, min: bounds.subarray(0, 3), max: bounds.subarray(3, 6) });
     }
+    const record = decodeGeometryProductPageRecordV1(this.#descriptor, pageId);
     return {
       regions,
       triangleCount: prepared.triangleCount,
+      payloadBytes: geometryPagePayloadBytes(this.#descriptor, pageId),
+      metadataBytes: GEOMETRY_PAGE_LOCATION_STRIDE + record.groupCount * 4,
+      metadataRegions: 1 + record.groupCount,
       // A scheduling estimate only. GPU projection remains the authoritative union.
       damageUnits: influence.fallbackAssets.size > 0 ? 64 : Math.max(1, regions.length * 4)
     };
@@ -2095,16 +2281,21 @@ export class VirtualGeometryResidency {
     let history = this.#pageHistory.get(pageId);
     if (!history) {
       history = {
-        residentSince: this.#frameClock,
-        lastUsed: this.#frameClock,
+        residentSince: this.#policyTick,
+        residentSinceFrame: this.#frameClock,
+        lastUsed: this.#policyTick,
+        lastUsedFrame: this.#frameClock,
         demandFrequency: 0,
         visibleFrequency: 0,
-        lastFeedbackFrame: this.#frameClock,
+        lastFeedbackFrame: this.#policyTick,
         predictedUntil: 0,
         refetchCost: 1,
         lastEvicted: -1,
         rerequestNoted: false,
-        reloads: 0
+        reloads: 0,
+        bidSpan: Math.floor(this.#policyTick / RESIDENCY_BID_SPAN_TICKS),
+        currentBid: 0,
+        previousBid: 0
       };
       this.#pageHistory.set(pageId, history);
     }
@@ -2115,11 +2306,13 @@ export class VirtualGeometryResidency {
     if (history.lastEvicted >= 0) {
       history.reloads++;
       this.#reloads++;
-      if (this.#frameClock - history.lastEvicted <= EVICTION_THRASH_WINDOW_FRAMES)
-        this.#thrashBytes += OEGPACK_V4_PAGE_BYTES;
+      if (this.#policyTick - history.lastEvicted <= EVICTION_THRASH_WINDOW_FRAMES)
+        this.#thrashBytes += this.#pagePayloadBytes.get(pageId) ?? 0;
     }
-    history.residentSince = this.#frameClock;
-    history.lastUsed = this.#frameClock;
+    history.residentSince = this.#policyTick;
+    history.residentSinceFrame = this.#frameClock;
+    history.lastUsed = this.#policyTick;
+    history.lastUsedFrame = this.#frameClock;
     history.lastEvicted = -1;
     history.rerequestNoted = false;
   }

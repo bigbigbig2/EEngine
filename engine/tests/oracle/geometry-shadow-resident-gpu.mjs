@@ -7,6 +7,7 @@ import { StandardMaterial } from "../../.test-dist/material/StandardMaterial.js"
 import { TransparencyMode } from "../../.test-dist/material/enums.js";
 import { PerspectiveCamera } from "../../.test-dist/camera/PerspectiveCamera.js";
 import { decodeFloat16 } from "../../.test-dist/core/Float16.js";
+import { VIEW_GEOMETRY_CONTROL_BYTES } from "../../.test-dist/gpu/ViewGeometryAbi.js";
 import { fixtureTexture, evaluationImageKernels, releaseFixtureTexture } from "./texture-fixture.mjs";
 
 /** Independent light-view caster selection through the actual VSM/Surface chain.
@@ -89,7 +90,7 @@ export async function runGeometryShadowViewGpuOracle() {
       const selected = (bytes) => {
         const words = new Uint32Array(bytes);
         assert.equal(words[1], 0, `${name}: complete cut`);
-        return [...new Set(Array.from({ length: words[0] }, (_, i) => words[16 + i * 2]))].sort();
+        return [...new Set(Array.from({ length: words[0] }, (_, i) => words[VIEW_GEOMETRY_CONTROL_BYTES / 4 + i * 2]))].sort();
       };
       const status = new Uint32Array(data.status);
       assert.equal(status[0], 0, `${name}: VSM raster failure`);

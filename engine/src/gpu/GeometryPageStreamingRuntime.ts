@@ -1,4 +1,9 @@
 import type { GPUCommandContext } from "../framegraph/GPUCommandContext.js";
+import type { BufferUploadRegion } from "../framegraph/BufferUploadPlan.js";
+import { extendGeometryUnusedReclamation, geometryResidencyBid, planGeometryReplacement } from "./GeometryResidencyPolicy.js";
+import type { GeometryPageAllocationRequest, GeometryPageLease } from "./GeometryProductBytePool.js";
+import type { GeometryPageProductV1 } from "../assets/geometry-product/GeometryProductV1.js";
+import type { GeometryPageDemandV1 } from "./GeometryPageDemandAbiV1.js";
 import { geometryDemandSnapshot, type GeometryDemandSnapshot } from "./GeometryDemandSnapshot.js";
 import { VSM_RASTER_STATUS_LIVE_BYTES } from "./GpuVsmGeometryAbi.js";
 import type { GeometryQueryCut } from "./GeometryQueryCut.js";
@@ -41,6 +46,9 @@ export interface GeometryPageStreamingRuntimeOptionsV1 {
   readonly publicationBatchPages?: number;
   readonly publicationIntervalMs?: number;
   readonly maxPublicationWaitMs?: number;
+  readonly publicationPayloadBytes?: number;
+  readonly publicationMetadataBytes?: number;
+  readonly publicationMetadataRegions?: number;
   /** All View/world feedback rings on this device-local controller. */
   readonly maxFeedbackBytes?: number;
 }
@@ -69,6 +77,15 @@ export interface GeometryPageStreamingRuntimeEvidenceV1 {
   readonly residency: VirtualGeometryResidencyEvidenceV1;
   readonly lastPoll: GeometryPageStreamingPollEvidenceV1 | null;
   readonly lastError: string | null;
+  readonly replacement: Readonly<{
+    attempts: number;
+    denied: number;
+    waitingForRetirement: number;
+    plans: number;
+    pages: number;
+    bytes: number;
+    limited: boolean;
+  }>;
   readonly workStatus?: Readonly<{
     frameIndex: number;
     shadow: boolean;
@@ -87,6 +104,18 @@ export interface GeometryPageStreamingRuntimeEvidenceV1 {
     trianglePageIncidences: number;
     shadowValid: boolean;
     shadowLimited: boolean;
+    committedBatches: number;
+    committedPages: number;
+    payloadBytes: number;
+    metadataBytes: number;
+    metadataRegions: number;
+    metadataCopies: number;
+    effectiveGroups: number;
+    abortedBatches: number;
+    lastEncodeMs: number;
+    lastPages: number;
+    lastMetadataRegions: number;
+    lastMetadataCopies: number;
     /** Delayed counters from the existing 88-byte publication receipt. */
     shadowStatus: Readonly<{
       allocationMisses: number;
@@ -169,6 +198,13 @@ export class GeometryPageStreamingRuntimeV1 {
   #lastError: string | null = null;
   #allocationBlockedPumps = 0;
   #allocationPressure: string | null = null;
+  #replacementAttempts = 0;
+  #replacementDenied = 0;
+  #replacementWaiting = 0;
+  #replacementPlans = 0;
+  #replacementPages = 0;
+  #replacementBytes = 0;
+  #replacementLimited = false;
   #lastPoll: GeometryPageStreamingPollEvidenceV1 | null = null;
   #mainFeedbackFrame = -1;
   #shadowFeedbackFrame = -1;
@@ -179,6 +215,21 @@ export class GeometryPageStreamingRuntimeV1 {
   #publicationBatchPages: number;
   readonly #publicationIntervalMs: number;
   readonly #maxPublicationWaitMs: number;
+  readonly #publicationPayloadBytes: number;
+  readonly #publicationMetadataBytes: number;
+  readonly #publicationMetadataRegions: number;
+  #publicationCommittedBatches = 0;
+  #publicationCommittedPages = 0;
+  #publicationPayloadTotal = 0;
+  #publicationMetadataTotal = 0;
+  #publicationRegionTotal = 0;
+  #publicationCopyTotal = 0;
+  #publicationEffectiveGroups = 0;
+  #publicationAbortedBatches = 0;
+  #publicationLastEncodeMs = 0;
+  #publicationLastPages = 0;
+  #publicationLastRegions = 0;
+  #publicationLastCopies = 0;
   #lastPublicationAt = -Infinity;
   #costScale = 1;
   #costFrame = -1;
@@ -237,7 +288,7 @@ export class GeometryPageStreamingRuntimeV1 {
     return {
       ...scheduler,
       error: this.#lastError ?? scheduler.error ?? this.#allocationPressure,
-      qualityTargetUnmet,
+      qualityTargetUnmet: qualityTargetUnmet || this.#replacementLimited,
       mainFrame: mainCount ? mainFrame : -1,
       mainComplete: mainCount > 0 && mainComplete,
       shadowFrame: shadowCount ? shadowFrame : -1,
@@ -263,11 +314,19 @@ export class GeometryPageStreamingRuntimeV1 {
   ) {
     this.#device = device;
     this.#residency = residency;
-    const publicationBatchPages = options.publicationBatchPages ?? 32;
+    const publicationBatchPages = options.publicationBatchPages ?? 128;
     if (!Number.isInteger(publicationBatchPages) || publicationBatchPages < 1) {
       throw new RangeError("publicationBatchPages must be a positive integer");
     }
     this.#publicationBatchPages = publicationBatchPages;
+    this.#publicationPayloadBytes = options.publicationPayloadBytes ?? 8 * 1024 * 1024;
+    this.#publicationMetadataBytes = options.publicationMetadataBytes ?? 64 * 1024;
+    this.#publicationMetadataRegions = options.publicationMetadataRegions ?? 2048;
+    for (const limit of [this.#publicationPayloadBytes, this.#publicationMetadataBytes, this.#publicationMetadataRegions]) {
+      if (!Number.isSafeInteger(limit) || limit < 1) {
+        throw new RangeError("Geometry publication byte/region targets must be positive integers");
+      }
+    }
     this.#publicationIntervalMs = options.publicationIntervalMs ?? 50;
     this.#maxPublicationWaitMs = options.maxPublicationWaitMs ?? 100;
     if (
@@ -776,6 +835,21 @@ export class GeometryPageStreamingRuntimeV1 {
    */
   preparePublication(command: GPUCommandContext, nowMs = performance.now()): number {
     this.assertAlive();
+    try {
+      return this.encodePublication(command, nowMs);
+    } catch (error) {
+      // A later Product can fail after earlier Products installed candidates.
+      // Roll back the whole encoder; none of those mappings may be submitted.
+      command.abort(error);
+      throw error;
+    }
+  }
+
+  private encodePublication(command: GPUCommandContext, nowMs: number): number {
+    if (this.#dirtyResidencies.size === 0) {
+      return 0;
+    }
+    const encodeStarted = performance.now();
     let directExpired = false;
     for (const residency of this.#dirtyResidencies) {
       for (const page of residency.stagedPageIds) {
@@ -800,6 +874,9 @@ export class GeometryPageStreamingRuntimeV1 {
       ? this.#scheduler.selectPublicationCandidates(this.#publicationBatchPages, {
           nowMs,
           maxWaitMs: this.#maxPublicationWaitMs,
+          maxPayloadBytes: this.#publicationPayloadBytes,
+          maxMetadataBytes: this.#publicationMetadataBytes,
+          maxMetadataRegions: this.#publicationMetadataRegions,
           maxDamageUnits: shadowCost ? Math.max(1, 64 * this.#costScale) : undefined,
           maxTriangleWork: shadowCost ? Math.max(1, 2_000_000 * this.#costScale) : undefined,
           hint: (generation, pageId) => {
@@ -815,7 +892,24 @@ export class GeometryPageStreamingRuntimeV1 {
       directRemaining -= batch.pageIds.length;
     }
     let publishedPages = 0;
+    let payloadBytes = 0;
+    let metadataBytes = 0;
+    let effectiveGroups = 0;
+    const uploads: BufferUploadRegion[] = [];
+    command.onAborted.addOne(() => {
+      if (uploads.length > 0) {
+        this.#publicationAbortedBatches++;
+      }
+    });
+    let remainingPayload = this.#publicationPayloadBytes;
+    const orderedResidencies = new Set<VirtualGeometryResidency>();
+    for (const batch of batches) {
+      orderedResidencies.add(this.#residencies.get(batch.productGeneration)!);
+    }
     for (const residency of this.#dirtyResidencies) {
+      orderedResidencies.add(residency);
+    }
+    for (const residency of orderedResidencies) {
       if (!residency.publicationActive) {
         continue;
       }
@@ -831,8 +925,29 @@ export class GeometryPageStreamingRuntimeV1 {
           directRemaining--;
         }
       }
-      const encoded = residency.preparePublication(command, pages);
+      let admittedPayload = 0;
+      const admitted: number[] = [];
+      for (const page of pages) {
+        const bytes = residency.publicationHint(page).payloadBytes ?? 0;
+        if (admittedPayload + bytes > remainingPayload && (publishedPages > 0 || admitted.length > 0)) {
+          continue;
+        }
+        admitted.push(page);
+        admittedPayload += bytes;
+      }
+      const encoded = residency.preparePublication(command, admitted, {
+        maxBytes: Math.max(0, this.#publicationMetadataBytes - metadataBytes),
+        maxRegions: Math.max(0, this.#publicationMetadataRegions - uploads.length),
+        allowOversize: uploads.length === 0
+      }, uploads);
       publishedPages += encoded.length;
+      const cost = residency.candidatePublicationCost;
+      if (cost) {
+        payloadBytes += cost.payloadBytes;
+        remainingPayload = Math.max(0, remainingPayload - cost.payloadBytes);
+        metadataBytes += cost.metadataBytes;
+        effectiveGroups += cost.effectiveGroups;
+      }
       const retiring = residency.candidateRetiringPageIds;
       const scheduled = pages.filter(
         (page) => encoded.includes(page) || residency.pageLocation(page) !== undefined,
@@ -863,11 +978,24 @@ export class GeometryPageStreamingRuntimeV1 {
         }
       });
     }
-    if (publishedPages > 0) {
+    if (uploads.length > 0) {
+      const upload = command.uploadRegions(uploads);
+      const copies = upload.copies;
+      this.#publicationLastPages = publishedPages;
+      this.#publicationLastRegions = uploads.length;
+      this.#publicationLastCopies = copies;
       command.onFinished.addOne(() => {
         this.#lastPublicationAt = nowMs;
+        this.#publicationCommittedBatches++;
+        this.#publicationCommittedPages += publishedPages;
+        this.#publicationPayloadTotal += payloadBytes;
+        this.#publicationMetadataTotal += metadataBytes;
+        this.#publicationRegionTotal += uploads.length;
+        this.#publicationCopyTotal += copies;
+        this.#publicationEffectiveGroups += effectiveGroups;
       });
     }
+    this.#publicationLastEncodeMs = performance.now() - encodeStarted;
     return publishedPages;
   }
 
@@ -910,6 +1038,10 @@ export class GeometryPageStreamingRuntimeV1 {
 
   async consumeCompleted(completedFrame: number, nowMs = 0): Promise<GeometryPageStreamingPollEvidenceV1> {
     this.assertAlive();
+    this.#replacementLimited = false;
+    for (const residency of this.#residencies.values()) {
+      residency.advanceStreamingTime(nowMs);
+    }
     // A frame completion is also the scheduler clock. This advances delayed
     // retries even when the GPU produced no new demand this frame.
     this.#scheduler.tick(nowMs);
@@ -998,16 +1130,21 @@ export class GeometryPageStreamingRuntimeV1 {
       return residency;
     };
     let stagedPages = 0;
-    let blockedAllocationBytes = 0;
     let blockedAllocationPages = 0;
+    let awaitingRetirement = false;
+    const blocked: Array<{
+      residency: VirtualGeometryResidency;
+      demand: GeometryPageDemandV1;
+      request: GeometryPageAllocationRequest;
+    }> = [];
     const sink = {
       uploadCost: (
-        page: import("../assets/geometry-product/GeometryProductV1.js").GeometryPageProductV1,
-        identity: import("./GeometryPageDemandAbiV1.js").GeometryPageDemandV1,
+        page: GeometryPageProductV1,
+        identity: GeometryPageDemandV1,
       ) => pageResidency(identity).uploadCost(page),
       stagePage: (
-        page: import("../assets/geometry-product/GeometryProductV1.js").GeometryPageProductV1,
-        identity: import("./GeometryPageDemandAbiV1.js").GeometryPageDemandV1,
+        page: GeometryPageProductV1,
+        identity: GeometryPageDemandV1,
       ) => {
         const residency = pageResidency(identity);
         const resident = residency.pageLocation(page.pageId) !== undefined;
@@ -1016,45 +1153,105 @@ export class GeometryPageStreamingRuntimeV1 {
         if (staged) {
           stagedPages++;
         } else if (!residency.allocationFrozen) {
-          blockedAllocationBytes += Math.ceil(residency.uploadCost(page) / 16) * 16;
+          const request = residency.allocationRequest(page);
+          blocked.push({ residency, demand: identity, request });
           blockedAllocationPages++;
         }
         return staged;
       },
     };
-    let uploadedBytes = this.#scheduler.drainStageBudget(sink);
+    let hiddenBytes = 0;
+    for (const residency of this.#dirtyResidencies) {
+      hiddenBytes += residency.stagedUploadBytes;
+    }
+    let uploadedBytes = this.#scheduler.drainStageBudget(
+      sink,
+      Math.max(0, this.#scheduler.stagingCapacityBytes - hiddenBytes)
+    );
     const feedbackFrame = this.evictionFeedbackFrame();
     if (blockedAllocationPages > 0 && feedbackFrame >= 0) {
       // This is a frame-between pump, never a current-frame control round trip.
       // The next ordinary frame revokes mappings before its consumers run.
       // Its completion fence also covers every earlier submitted consumer.
-      const candidates: Array<{ residency: VirtualGeometryResidency; pages: readonly number[] }> = [];
-      let evictionBytesRemaining = blockedAllocationBytes;
-      let evictionPagesRemaining = blockedAllocationPages;
+      const pending: GeometryPageLease[] = [];
+      const protectedPages = new Map<number, Map<number, unknown>>();
+      for (const [generation, references] of this.#queryReferences) {
+        protectedPages.set(generation, new Map(references));
+      }
+      // A requested fine page must not buy its slot by evicting its own
+      // resident ancestors, including siblings waiting in this Stage batch.
+      for (const entry of blocked) {
+        const generation = entry.residency.productGeneration;
+        let pages = protectedPages.get(generation);
+        if (!pages) protectedPages.set(generation, (pages = new Map()));
+        for (const page of entry.residency.replacementDependencyPages(entry.demand.pageId)) pages.set(page, true);
+      }
+      const candidates = [];
       for (const residency of this.#residencies.values()) {
-        if (!residency.publicationActive || evictionBytesRemaining <= 0 || evictionPagesRemaining <= 0) {
+        if (!residency.publicationActive) {
           continue;
         }
-        const pages = residency.selectEvictionCandidates(
-          feedbackFrame,
-          evictionBytesRemaining,
-          2,
-          evictionPagesRemaining,
-          this.#queryReferences.get(residency.productGeneration),
-        );
-        if (pages.length > 0) {
-          candidates.push({ residency, pages });
-          for (const pageId of pages) {
-            evictionBytesRemaining -= residency.residentPagePhysicalBytes(pageId);
-            evictionPagesRemaining--;
-          }
+        for (const lease of residency.pendingRetirementLeases) {
+          pending.push(lease);
+        }
+        for (const candidate of residency.replacementCandidates(feedbackFrame, protectedPages.get(residency.productGeneration))) {
+          candidates.push(candidate);
         }
       }
-      for (const { residency, pages } of candidates) {
-        this.retirePages(pages, residency);
+      blocked.sort((left, right) => {
+        const a = geometryResidencyBid(left.demand), b = geometryResidencyBid(right.demand);
+        return b.category - a.category || b.priority - a.priority;
+      });
+      for (const entry of blocked) {
+        this.#replacementAttempts++;
+        const plan = planGeometryReplacement(geometryResidencyBid(entry.demand), candidates,
+          pages => entry.residency.canAllocateAfterRetiring(entry.request, [...pending, ...pages.map(page => page.lease)]));
+        if (plan === undefined) {
+          this.#replacementDenied++;
+          this.#replacementLimited = true;
+          continue;
+        }
+        this.#replacementLimited = false;
+        if (plan.length === 0) {
+          this.#replacementWaiting++;
+          awaitingRetirement = true;
+        } else {
+          this.#replacementPlans++;
+          // Pending retirement is already future capacity. Never extend it on
+          // another pump or spend an active incoming bid on multiple plans.
+          // With no pending release, reclaim a bounded reserve of *unused*
+          // pages for the verified blocked working set. All root/query/DAG and
+          // usage protection was applied when candidates were constructed.
+          let retire = plan;
+          if (pending.length === 0 && blocked.length > 1) {
+            let bytes = 0;
+            let pages = 0;
+            for (const request of blocked) {
+              if (pages >= this.#publicationBatchPages || bytes >= this.#publicationPayloadBytes) {
+                break;
+              }
+              bytes = Math.min(this.#publicationPayloadBytes, bytes + request.request.bytes);
+              pages++;
+            }
+            retire = extendGeometryUnusedReclamation(plan, candidates, bytes, pages);
+          }
+          for (const page of retire) {
+            this.retirePages([page.pageId], page.residency);
+            this.#replacementPages++;
+            this.#replacementBytes += page.bytes;
+          }
+        }
+        // One active bid per pump; a bounded unused reserve shares its fence.
+        // Later pumps count pending capacity and cannot reclaim it repeatedly.
+        break;
       }
     }
     if (stagedPages > 0) {
+      this.#allocationBlockedPumps = 0;
+      this.#allocationPressure = null;
+    } else if (this.#replacementLimited || awaitingRetirement) {
+      // A rejected bid or protected working set is an explicit quality/capacity
+      // limit, not a corrupt allocator or terminal streaming failure.
       this.#allocationBlockedPumps = 0;
       this.#allocationPressure = null;
     } else if (blockedAllocationPages > 0) {
@@ -1182,6 +1379,7 @@ export class GeometryPageStreamingRuntimeV1 {
         pageId >= residency.descriptor.pageRecords.byteLength / 32
       )
         continue;
+      residency.recordStreamingBid(pageId, flags);
       if ((flags & GEOMETRY_PAGE_DEMAND_FLAG_RESIDENT_USAGE) !== 0) {
         residency.touchPage(pageId, frameIndex);
         continue;
@@ -1278,6 +1476,15 @@ export class GeometryPageStreamingRuntimeV1 {
       residency: this.#residency.evidence(),
       lastPoll: this.#lastPoll,
       lastError: this.#lastError,
+      replacement: Object.freeze({
+        attempts: this.#replacementAttempts,
+        denied: this.#replacementDenied,
+        waitingForRetirement: this.#replacementWaiting,
+        plans: this.#replacementPlans,
+        pages: this.#replacementPages,
+        bytes: this.#replacementBytes,
+        limited: this.#replacementLimited
+      }),
       ...(this.#workStatus === undefined ? {} : { workStatus: this.#workStatus }),
       products: Object.freeze([...this.#residencies.values()].map((residency) => residency.evidence())),
       contentRevision: this.#contentRevision,
@@ -1290,6 +1497,18 @@ export class GeometryPageStreamingRuntimeV1 {
         trianglePageIncidences: this.#trianglePageIncidences,
         shadowValid: this.#shadowValid,
         shadowLimited: this.#shadowLimited,
+        committedBatches: this.#publicationCommittedBatches,
+        committedPages: this.#publicationCommittedPages,
+        payloadBytes: this.#publicationPayloadTotal,
+        metadataBytes: this.#publicationMetadataTotal,
+        metadataRegions: this.#publicationRegionTotal,
+        metadataCopies: this.#publicationCopyTotal,
+        effectiveGroups: this.#publicationEffectiveGroups,
+        abortedBatches: this.#publicationAbortedBatches,
+        lastEncodeMs: this.#publicationLastEncodeMs,
+        lastPages: this.#publicationLastPages,
+        lastMetadataRegions: this.#publicationLastRegions,
+        lastMetadataCopies: this.#publicationLastCopies,
         shadowStatus: this.#shadowStatus,
       }),
       feedback: Object.freeze({

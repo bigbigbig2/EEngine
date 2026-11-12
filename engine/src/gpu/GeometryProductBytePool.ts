@@ -21,6 +21,12 @@ export interface GeometryPageLease {
   readonly allocation: OffsetAllocation;
 }
 
+export interface GeometryPageAllocationRequest {
+  readonly bytes: number;
+  readonly descriptors: number;
+  readonly topologyWords: number;
+}
+
 interface BankResource {
   readonly buffer: GPUBuffer;
   readonly bytes: number;
@@ -219,6 +225,29 @@ export class GeometryProductBytePool {
       this.#clusterAllocations.delete(lease);
       this.residentClusters.release(clusters);
     }
+  }
+
+  /** Checks payload fragmentation, lease capacity, descriptors and topology
+   * together. Used only after a failed Stage; retirement still needs its fence. */
+  canAllocateAfterRetiring(request: GeometryPageAllocationRequest, releases: readonly GeometryPageLease[]): boolean {
+    if (this.frozen || this.#leases.size - releases.length >= this.profile.maxPageLeases) {
+      return false;
+    }
+    const clusters: ResidentClusterAllocation[] = [];
+    for (const lease of releases) {
+      if (!this.#leases.has(lease)) {
+        throw new Error("Geometry replacement preview contains a foreign lease");
+      }
+      const allocation = this.#clusterAllocations.get(lease);
+      if (allocation) {
+        clusters.push(allocation);
+      }
+    }
+    const payloadFits = this.#allocators.some((allocator, bank) => allocator.canAllocateAfterFree(
+      Math.ceil(request.bytes / UNIT_BYTES),
+      releases.filter(lease => lease.bankIndex === bank).map(lease => lease.allocation)
+    ));
+    return payloadFits && this.residentClusters.canAllocateAfterFree(request.descriptors, request.topologyWords, clusters);
   }
 
   prepareClusters(lease: GeometryPageLease, page: ResidentClusterPage, product: number): ResidentClusterAllocation | undefined {

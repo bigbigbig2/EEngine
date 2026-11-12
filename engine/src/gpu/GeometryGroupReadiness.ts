@@ -40,7 +40,7 @@ export class GeometryGroupReadiness {
   }
 
   /** Ancestor pages needed before these pages can participate in render cuts. */
-  ancestorPages(pageId: number): readonly number[] {
+  ancestorPages(pageId: number, includeResident = false): readonly number[] {
     const result = new Set<number>(),
       seen = new Set<number>(),
       stack: number[] = [];
@@ -57,7 +57,7 @@ export class GeometryGroupReadiness {
       ) {
         const parent = this.topology.parents[edge]!;
         const page = this.topology.pages[parent]!;
-        if (page !== pageId && !this.physical.has(page)) result.add(page);
+        if (page !== pageId && (includeResident || !this.physical.has(page))) result.add(page);
         if (!this.effective[parent]) stack.push(parent);
       }
     }
