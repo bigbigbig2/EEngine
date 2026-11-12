@@ -1154,4 +1154,4 @@ Release 0cdefe8ea4c060f0a6e1e3ba07eac3cbca96ec6989817d1877575c8b365a8b29，665,3
 
 Architecture review已核对唯一packed append writer、index在完整payload持久化后原子切换、最终slice内容摘要、source/preparation finally释放与全部直接消费者；容量8GiB/65536项/4MiB每项保留。来源内核未改，GPU新增资源/pass/submit为0。未进行Bistro整Renderer画面/FPS/跨硬件资格，无同条件旧Bistro全场基线。
 
-报告与JSON/日志在C:/eengine-cook/20261112/bistro/report/；原run在.local/cook-runs/bistro-optimized-20261112-01/。producer-source-identity.json记录30个相关修改/新增源码及SHA，cook完成后重核未变化。结果已完整生成；收尾D:小文件写入阻塞单独记录，不计入cook主run，未停止其他用户进程。未自动提交。
+精简后的报告、摘要、收据、大小统计、验证结果及必要日志保存在 `.local/cook-runs/bistro-optimized-20261112-01/`；源码已提交，重复源码快照、C: cook/CAS工作区和发布目录旧不可达immutable均已清理。当前约665,355,458 B活动运行闭包保留，清理后独立验证再次通过。收尾D:小文件写入阻塞单独记录，不计入cook主run，未停止其他用户进程。
