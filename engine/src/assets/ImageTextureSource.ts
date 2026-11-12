@@ -4,7 +4,7 @@ import type { ImageTextureDirectory } from "./ImageTextureProduct.js";
 import { ImageTexturePages, imagePageSource, type ImagePagePlan } from "./ImageTexturePages.js";
 import { cookedAssetPreparation, type CookedAssetPreparation } from "./codec/CookedAssetPreparation.js";
 import type { ImageTextureLease } from "./codec/ImageTexturePreparation.js";
-import { imageTextureHash, writeImageTextureDirectory } from "./ImageTextureProduct.js";
+import { imagePlaneConstant, imageTextureHash, writeImageTextureDirectory } from "./ImageTextureProduct.js";
 import type { ImageTextureImportTask } from "./codec/ImageTextureImport.js";
 import type { AssetAccessObserver } from "./AssetRelease.js";
 
@@ -79,6 +79,16 @@ export class ImageTextureSource {
     if (this.#closed) throw new Error("Image source closed");
     if (this.directory.planes.every((plane) => plane.addressU === addressU && plane.addressV === addressV))
       return this;
+    if (
+      this.directory.planes.some(
+        (plane) =>
+          plane.mode === "virtual" &&
+          !imagePlaneConstant(plane) &&
+          (plane.addressU !== addressU || plane.addressV !== addressV)
+      )
+    ) {
+      throw new Error("Virtual bc-page address mode cannot change after offline gutter baking");
+    }
     const key = `${addressU}/${addressV}`;
     let source = this.#views.get(key);
     if (!source) {

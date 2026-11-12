@@ -1,5 +1,6 @@
 import {
   imageMipCount,
+  imageTailFirst,
   imagePlaneConstant,
   checkedImageHash,
   checkedImageInteger,
@@ -11,12 +12,37 @@ import {
   type ImageTexturePlane,
   type ImageTextureSemantic
 } from "../ImageTextureProduct.js";
+import { IMAGE_PAGE_GUTTER, IMAGE_PAGE_INTERIOR, IMAGE_PAGE_SIZE, IMAGE_TAIL_ORIGINS } from "../ImageTexturePages.js";
 
 export interface CanonicalImageMip {
   readonly width: number;
   readonly height: number;
   /** Already oriented, straight alpha, sRGB color or unchanged linear data UNORM8. */
   readonly rgba: Uint8Array;
+}
+
+export interface BcPageCookSpec {
+  readonly width: number;
+  readonly height: number;
+  readonly mipCount: number;
+  readonly tailFirst: number;
+  readonly target: ImageTexturePlane["target"];
+  readonly addressU: ImageTexturePlane["addressU"];
+  readonly addressV: ImageTexturePlane["addressV"];
+  readonly quality: "high" | "extreme";
+  readonly perceptual: boolean;
+  readonly constants: readonly (number | null)[];
+  readonly inputs: readonly CanonicalImageMip[];
+}
+
+export interface BcPageCookOutput {
+  readonly mip: number;
+  readonly x: number;
+  readonly y: number;
+  readonly codec: "raw" | "zstd";
+  readonly bytes: number;
+  readonly decodedBytes: number;
+  readonly sha256: string;
 }
 
 export interface ImageTextureCookRequest {
@@ -47,14 +73,19 @@ export interface ImageTextureCookSink {
   /** Offline-only independent encodes. Item order and the recipe are unchanged. */
   readonly encodeConcurrency?: number;
   /** Complete pinned native encoder; no BC intermediate, no internal image resize. */
-  encodeAvif(
+  encodeAvif?(
     input: CanonicalImageMip,
     semantic: ImageTextureSemantic,
     quality: "high" | "extreme"
   ): Promise<Uint8Array>;
   encodeExact?(input: Uint8Array): Promise<{ codec: "raw" | "zstd"; bytes: Uint8Array }>;
+  encodeBcPlane?(spec: BcPageCookSpec): Promise<readonly BcPageCookOutput[]>;
+  encodeBcPage?(
+    input: CanonicalImageMip,
+    target: ImageTexturePlane["target"]
+  ): Promise<{ codec: "raw" | "zstd"; bytes: Uint8Array }>;
   /** Persist content-addressed immutable bytes before the directory can be published. */
-  put(hash: string, bytes: Uint8Array, kind: "image" | "exact"): Promise<string>;
+  put(hash: string, bytes: Uint8Array, kind: "image" | "exact" | "bc-page"): Promise<string>;
 }
 
 /** Cold-only canonical producer. The caller applies source ICC/orientation first; this function
@@ -112,6 +143,13 @@ export async function cookImageTexture(
       throw new Error("Exact coverage requires all canonical mip levels");
     }
     request.exactCoverage.forEach(validateInput);
+  }
+  if (
+    request.coverageProfile &&
+    ((request.addressU !== undefined && request.addressU !== request.coverageProfile.addressU) ||
+      (request.addressV !== undefined && request.addressV !== request.coverageProfile.addressV))
+  ) {
+    throw new Error("Coverage profile address modes differ from texture address modes");
   }
   let semantic = request.semantic;
   const mask = request.channelMask ?? (request.semantic === "data-rgb" ? 7 : 15);
@@ -178,25 +216,36 @@ export async function cookImageTexture(
   const recipe = await imageTextureHash(
     new TextEncoder().encode(
       JSON.stringify({
-        version: 5,
+        version: 6,
         canonical: "unorm8-oriented-straight-v1",
         sourceRevision,
         ...Object.fromEntries(
           Object.entries(request).filter(
-            ([key]) => !["inputs", "exactCoverage", "addressU", "addressV"].includes(key)
+            ([key]) =>
+              ![
+                "inputs",
+                "exactCoverage",
+                ...(request.mode === "virtual" ? [] : ["addressU", "addressV"])
+              ].includes(key)
           )
         )
       })
     )
   );
   const constants = exactConstants(canonical);
+  const addressU =
+    request.coverageProfile?.addressU ??
+    (request.mode === "virtual" ? (request.addressU ?? "clamp-to-edge") : "clamp-to-edge");
+  const addressV =
+    request.coverageProfile?.addressV ??
+    (request.mode === "virtual" ? (request.addressV ?? "clamp-to-edge") : "clamp-to-edge");
   const plane: ImageTexturePlane = {
     semantic,
     target: imageTarget(semantic),
     mode: request.mode,
     mips: request.mips,
-    addressU: request.coverageProfile?.addressU ?? "clamp-to-edge",
-    addressV: request.coverageProfile?.addressV ?? "clamp-to-edge",
+    addressU,
+    addressV,
     alphaScales: request.alphaScales ?? [],
     constants
   };
@@ -204,6 +253,133 @@ export async function cookImageTexture(
   const items: ImageTextureItem[] = [];
   const emit = async (inputs: readonly CanonicalImageMip[], planeIndex: number, exact: boolean) => {
     if (imagePlaneConstant(planes[planeIndex]!)) return;
+    const targetPlane = planes[planeIndex]!;
+    const mode = targetPlane.mode;
+    if (mode === "virtual") {
+      const tailFirst = imageTailFirst(base.width, base.height);
+      const expectedDecodedBytes = targetPlane.target === "bc4-r" ? 10368 : 20736;
+      if (sink.encodeBcPlane) {
+        const encoded = await sink.encodeBcPlane({
+          width: base.width,
+          height: base.height,
+          mipCount,
+          tailFirst,
+          target: targetPlane.target,
+          addressU: targetPlane.addressU,
+          addressV: targetPlane.addressV,
+          quality: request.quality,
+          perceptual: false,
+          constants: exact ? [null, null, null, null] : targetPlane.constants,
+          inputs
+        });
+        if (items.length + encoded.length >= 65536) {
+          throw new RangeError("Cooked image item count exceeds capacity");
+        }
+        const baseId = items.length;
+        for (let index = 0; index < encoded.length; index++) {
+          const page = encoded[index]!;
+          if (
+            page.decodedBytes !== expectedDecodedBytes ||
+            page.bytes < 1 ||
+            page.bytes > 4 * 1024 * 1024 ||
+            !["raw", "zstd"].includes(page.codec)
+          ) {
+            throw new Error("Cooked BC page receipt violates virtual page contract");
+          }
+          checkedImageHash(page.sha256);
+          items.push({
+            id: baseId + index,
+            plane: planeIndex,
+            mip: page.mip,
+            x: page.x,
+            y: page.y,
+            width: IMAGE_PAGE_SIZE,
+            height: IMAGE_PAGE_SIZE,
+            kind: "bc-page",
+            codec: page.codec,
+            bytes: page.bytes,
+            decodedBytes: page.decodedBytes,
+            sha256: page.sha256
+          });
+        }
+        return;
+      }
+      if (!sink.encodeBcPage) {
+        throw new Error("Virtual BC page cooking requires encodeBcPlane or encodeBcPage");
+      }
+      const jobs: { mip: number; x: number; y: number; tail: boolean }[] = [];
+      for (let mip = 0; mip < tailFirst; mip++) {
+        const mw = inputs[mip]!.width;
+        const mh = inputs[mip]!.height;
+        for (let y = 0; y < mh; y += IMAGE_PAGE_INTERIOR) {
+          for (let x = 0; x < mw; x += IMAGE_PAGE_INTERIOR) {
+            if (items.length + jobs.length >= 65536) {
+              throw new RangeError("Cooked image item count exceeds capacity");
+            }
+            jobs.push({ mip, x, y, tail: false });
+          }
+        }
+      }
+      jobs.push({ mip: tailFirst, x: 0, y: 0, tail: true });
+      const baseId = items.length;
+      const results = new Array<ImageTextureItem>(jobs.length);
+      let next = 0;
+      let failure: unknown;
+      let failed = false;
+      const consume = async (): Promise<void> => {
+        while (!failed && next < jobs.length) {
+          const index = next++;
+          const job = jobs[index]!;
+          try {
+            const pageRgba = extractVirtualPageRgba(
+              inputs,
+              job.mip,
+              job.x,
+              job.y,
+              job.tail,
+              tailFirst,
+              targetPlane.addressU,
+              targetPlane.addressV,
+              exact ? [null, null, null, null] : targetPlane.constants
+            );
+            const encoded = await sink.encodeBcPage!(
+              { width: IMAGE_PAGE_SIZE, height: IMAGE_PAGE_SIZE, rgba: pageRgba },
+              targetPlane.target
+            );
+            if (
+              encoded.bytes.byteLength < 1 ||
+              encoded.bytes.byteLength > 4 * 1024 * 1024 ||
+              !["raw", "zstd"].includes(encoded.codec)
+            ) {
+              throw new RangeError("Cooked BC page exceeds capacity or uses invalid codec");
+            }
+            const sha256 = await imageTextureHash(encoded.bytes);
+            await sink.put(sha256, encoded.bytes, "bc-page");
+            results[index] = {
+              id: baseId + index,
+              plane: planeIndex,
+              mip: job.mip,
+              x: job.x,
+              y: job.y,
+              width: IMAGE_PAGE_SIZE,
+              height: IMAGE_PAGE_SIZE,
+              kind: "bc-page",
+              codec: encoded.codec,
+              bytes: encoded.bytes.byteLength,
+              decodedBytes: expectedDecodedBytes,
+              sha256
+            };
+          } catch (error) {
+            if (!failed) failure = error;
+            failed = true;
+          }
+        }
+      };
+      await Promise.all(Array.from({ length: Math.min(concurrency, jobs.length) }, consume));
+      if (failed) throw failure;
+      for (const item of results) items.push(item);
+      return;
+    }
     const jobs: {
       input: CanonicalImageMip;
       mip: number;
@@ -212,17 +388,7 @@ export async function cookImageTexture(
       width: number;
       height: number;
     }[] = [];
-    const mode = planes[planeIndex]!.mode;
-    const cell = exact
-      ? mode === "virtual"
-        ? (request.cellSize ?? 512)
-        : 512
-      : mode === "virtual"
-        ? (request.cellSize ?? 512)
-        : 2048;
-    if (![128, 256, 512, 2048].includes(cell)) {
-      throw new Error("Unsupported canonical owner grid");
-    }
+    const cell = exact ? 512 : 2048;
     for (let mip = 0; mip < inputs.length; mip++) {
       const input = inputs[mip]!;
       if (request.mips === "runtime" && (input.width > cell || input.height > cell)) {
@@ -269,6 +435,9 @@ export async function cookImageTexture(
               }
             }
           } else {
+            if (!sink.encodeAvif) {
+              throw new Error("Resident image cooking requires encodeAvif");
+            }
             payload = await sink.encodeAvif({ width, height, rgba }, semantic, request.quality);
           }
           if (payload.byteLength < 1 || payload.byteLength > 4 * 1024 * 1024) {
@@ -313,7 +482,7 @@ export async function cookImageTexture(
     await emit(request.exactCoverage, 1, true);
   }
   const directory: ImageTextureDirectory = {
-    schemaVersion: 5,
+    schemaVersion: 6,
     sourceRevision,
     recipe,
     width: base.width,
@@ -335,6 +504,75 @@ export async function cookImageTexture(
     items
   };
   return { directory, bytes: writeImageTextureDirectory(directory) };
+}
+
+function addressedCoord(
+  value: number,
+  size: number,
+  mode: ImageTexturePlane["addressU"]
+): number {
+  if (mode === "clamp-to-edge") {
+    return Math.max(0, Math.min(size - 1, value));
+  }
+  const period = mode === "repeat" ? size : size * 2;
+  const wrapped = ((value % period) + period) % period;
+  return wrapped < size ? wrapped : period - 1 - wrapped;
+}
+
+function extractVirtualPageRgba(
+  inputs: readonly CanonicalImageMip[],
+  mipIndex: number,
+  x: number,
+  y: number,
+  tail: boolean,
+  tailFirst: number,
+  addressU: ImageTexturePlane["addressU"],
+  addressV: ImageTexturePlane["addressV"],
+  constants: readonly (number | null)[]
+): Uint8Array {
+  const out = new Uint8Array(IMAGE_PAGE_SIZE * IMAGE_PAGE_SIZE * 4);
+  const sampleInto = (
+    mip: CanonicalImageMip,
+    sxRaw: number,
+    syRaw: number,
+    dstOffset: number
+  ): void => {
+    const sx = addressedCoord(sxRaw, mip.width, addressU);
+    const sy = addressedCoord(syRaw, mip.height, addressV);
+    const srcOffset = (sy * mip.width + sx) * 4;
+    for (let c = 0; c < 4; c++) {
+      const cst = constants[c];
+      out[dstOffset + c] = cst !== null && cst !== undefined ? cst : mip.rgba[srcOffset + c]!;
+    }
+  };
+  if (!tail) {
+    const mip = inputs[mipIndex]!;
+    const ox = x - IMAGE_PAGE_GUTTER;
+    const oy = y - IMAGE_PAGE_GUTTER;
+    for (let dy = 0; dy < IMAGE_PAGE_SIZE; dy++) {
+      for (let dx = 0; dx < IMAGE_PAGE_SIZE; dx++) {
+        sampleInto(mip, ox + dx, oy + dy, (dy * IMAGE_PAGE_SIZE + dx) * 4);
+      }
+    }
+    return out;
+  }
+  for (let m = tailFirst; m < inputs.length; m++) {
+    const mip = inputs[m]!;
+    const [ox, oy] = IMAGE_TAIL_ORIGINS[m - tailFirst]!;
+    const pw = Math.ceil((mip.width + 16) / 4) * 4;
+    const ph = Math.ceil((mip.height + 16) / 4) * 4;
+    for (let dy = 0; dy < ph; dy++) {
+      for (let dx = 0; dx < pw; dx++) {
+        sampleInto(
+          mip,
+          dx - IMAGE_PAGE_GUTTER,
+          dy - IMAGE_PAGE_GUTTER,
+          ((oy + dy) * IMAGE_PAGE_SIZE + (ox + dx)) * 4
+        );
+      }
+    }
+  }
+  return out;
 }
 
 function canonicalize(

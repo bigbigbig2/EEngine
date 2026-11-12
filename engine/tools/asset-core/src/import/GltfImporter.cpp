@@ -1,4 +1,5 @@
 #include "eengine_asset/GeometryCooker.h"
+#include "eengine_asset/NativePath.h"
 
 #define CGLTF_IMPLEMENTATION
 #include "cgltf.h"
@@ -74,7 +75,7 @@ std::vector<unsigned char> ReadBufferRange(
     }
     if (!buffer.uri) {
         if (&buffer != data.buffers) throw std::runtime_error("glTF has no embedded buffer");
-        std::ifstream input(path, std::ios::binary);
+        std::ifstream input(NativePath(path), std::ios::binary);
         std::uint32_t header[5]{};
         input.read(reinterpret_cast<char*>(header), sizeof(header));
         if (!input || header[0] != 0x46546c67u || header[1] != 2u || header[4] != 0x4e4f534au)
@@ -97,11 +98,12 @@ std::vector<unsigned char> ReadBufferRange(
     }
     cgltf_decode_uri(uri.data());
     uri.resize(std::strlen(uri.c_str()));
-    if (std::filesystem::path(uri).is_absolute() || uri.find(':') != std::string::npos)
+    const auto uriPath = NativePath(uri);
+    if (uriPath.is_absolute() || uri.find(':') != std::string::npos)
         throw std::runtime_error("Offline buffer URI must be a local relative path");
-    const auto source = std::filesystem::path(path).parent_path() / std::filesystem::path(uri);
+    const auto source = NativePath(path).parent_path() / uriPath;
     std::ifstream input(source, std::ios::binary | std::ios::ate);
-    if (!input) throw std::runtime_error("cannot open glTF buffer: " + source.string());
+    if (!input) throw std::runtime_error("cannot open glTF buffer: " + uri);
     const auto length = input.tellg();
     if (length < 0 || std::uint64_t(length) != buffer.size) {
         throw std::runtime_error("glTF external buffer size differs from descriptor");
@@ -358,7 +360,7 @@ struct ParsedSource {
 };
 
 ParsedSource ParseSource(const std::string& path) {
-    std::ifstream input(path, std::ios::binary | std::ios::ate);
+    std::ifstream input(NativePath(path), std::ios::binary | std::ios::ate);
     if (!input) throw std::runtime_error("cannot open glTF source");
     const auto bytes = input.tellg();
     input.seekg(0);

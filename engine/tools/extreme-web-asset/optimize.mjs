@@ -3,6 +3,7 @@ import { join, resolve, relative } from "node:path";
 import { fileURLToPath } from "node:url";
 import { randomUUID } from "node:crypto";
 import { nativeCook } from "./cook.mjs";
+import { readImageTextureDirectory } from "../../.test-dist/assets/ImageTextureProduct.js";
 import {
   contentHash,
   stableJson,
@@ -127,7 +128,7 @@ export async function optimizeImage(request, output, evaluator, { trace = null, 
   // Re-open/hash the chosen actual product. Only the final root directory is
   // published; candidates remain local search artifacts, never extra downloads.
   const chosen = join(root, report.selected.directory);
-  const product = JSON.parse(await readFile(join(chosen, "directory.json"), "utf8"));
+  const product = readImageTextureDirectory(await readFile(join(chosen, "directory.json")));
   for (const item of product.items) {
     const bytes = await readFile(join(chosen, `${item.sha256}.blob`));
     if (bytes.length !== item.bytes || contentHash(bytes) !== item.sha256)

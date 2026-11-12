@@ -1,6 +1,7 @@
 #include "eengine_asset/OegPackWriter.h"
 #include "eengine_asset/CanonicalGeometry.h"
 #include "eengine_asset/CookedGeometryDomain.h"
+#include "eengine_asset/NativePath.h"
 #include <chrono>
 
 #include <algorithm>
@@ -281,7 +282,7 @@ int main(int argc, char** argv) {
                 std::string path(length, '\0');
                 if (!std::cin.read(path.data(), length) || path.find('\0') != std::string::npos)
                     throw std::runtime_error("Invalid source lease path");
-                const auto file = CreateFileW(std::filesystem::u8path(path).c_str(), GENERIC_READ,
+                const auto file = CreateFileW(eengine::asset::NativePath(path).c_str(), GENERIC_READ,
                     FILE_SHARE_READ, nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
                 if (file == INVALID_HANDLE_VALUE)
                     throw std::runtime_error("Cannot acquire immutable source lease: " + std::to_string(GetLastError()));
@@ -296,7 +297,23 @@ int main(int argc, char** argv) {
             return 1;
         }
     }
-    if (argc != 2 || std::string(argv[1]) != "--worker") return RunCommand(argc, argv);
+    if (argc != 2 || std::string(argv[1]) != "--worker") {
+#ifdef _WIN32
+        int wargc = 0;
+        LPWSTR* argvW = CommandLineToArgvW(GetCommandLineW(), &wargc);
+        if (!argvW) return 1;
+        std::vector<std::string> utf8Args;
+        utf8Args.reserve(static_cast<std::size_t>(wargc));
+        for (int i = 0; i < wargc; ++i) utf8Args.push_back(eengine::asset::WideToUtf8(argvW[i]));
+        LocalFree(argvW);
+        std::vector<char*> ptrs;
+        ptrs.reserve(utf8Args.size());
+        for (auto& value : utf8Args) ptrs.push_back(value.data());
+        return RunCommand(int(ptrs.size()), ptrs.data());
+#else
+        return RunCommand(argc, argv);
+#endif
+    }
     _setmode(_fileno(stdin), _O_BINARY);
     _setmode(_fileno(stdout), _O_BINARY);
     // Length-prefixed argv, never shell text. One in-flight command per worker.

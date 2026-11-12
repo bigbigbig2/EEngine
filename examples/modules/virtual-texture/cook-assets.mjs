@@ -10,6 +10,7 @@ import { readBlob } from "../../../engine/tools/asset-release-accounting.mjs";
 import { composeAssetReleases } from "../../../engine/tools/compose-asset-releases.mjs";
 import { publishScenePackage } from "../../../engine/tools/extreme-web-asset/scene-package.mjs";
 import { verifyOfflineScene } from "../../../engine/tools/verify-offline-scene.mjs";
+import { readImageTextureDirectory } from "../../../engine/.test-dist/assets/ImageTextureProduct.js";
 import { localAssetPaths } from "../../lib/local-asset-paths.mjs";
 
 const root = fileURLToPath(new URL("../../../", import.meta.url));
@@ -40,9 +41,17 @@ if (sourceOption >= 0) {
     child.once("error", reject);
     child.once("exit", code => code === 0 ? accept() : reject(new Error(`Tree preparation/cook exited ${code}`)));
   });
+  const forwarded = [];
+  for (const flag of ["--memory-mib", "--system-reserve-mib"]) {
+    const at = process.argv.indexOf(flag);
+    if (at >= 0) {
+      if (!process.argv[at + 1]) throw new Error(`${flag} requires a value`);
+      forwarded.push(flag, process.argv[at + 1]);
+    }
+  }
   await run(["examples/modules/virtual-texture/prepare-tree.mjs", resolve(process.argv[sourceOption + 1])]);
   await run(["engine/tools/cook-offline-scene.mjs", join(root, ".local/island-tree/foliage-source/island-tree-mask.glb"),
-    tree, "1", "--vt", "--fixed", "--geometry-concurrency", "1"]);
+    tree, "1", "--vt", "--fixed", "--geometry-concurrency", "1", ...forwarded]);
 }
 const skyClosure = await verifyAssetRelease(sky);
 const treeClosure = await verifyAssetRelease(tree);
@@ -56,7 +65,7 @@ const leafInstance = treeMaterials.instances[modes.indexOf(1)];
 const coverageProducts = [];
 for (const binding of treeMaterials.bindings[leafInstance.bindings]) {
   if (binding.image === null) continue;
-  const image = JSON.parse(await readBlob(tree, treeClosure.rows, binding.image));
+  const image = readImageTextureDirectory(await readBlob(tree, treeClosure.rows, binding.image));
   if (image.coverageProfile) coverageProducts.push(image);
 }
 assert.equal(coverageProducts.length, 1, "Leaf MASK requires its authenticated derived alpha product");
@@ -120,7 +129,7 @@ if (!process.argv.includes("--force") && prior?.identity === identity) {
     ...geometry.pages.flatMap(page => [page.geometry, page.query])]) await retain(id);
   for (const id of images) {
     await retain(id);
-    for (const item of (await json(id)).items) await retain(item.sha256);
+    for (const item of readImageTextureDirectory(await read(id)).items) await retain(item.sha256);
   }
 
   const cells = [];
@@ -177,7 +186,7 @@ if (!process.argv.includes("--force") && prior?.identity === identity) {
   const release = JSON.parse(await readFile(join(paths.root, "release.json"), "utf8"));
   const receipt = { identity, releaseId: release.releaseId, skyReleaseId: skyClosure.root.releaseId,
     treeReleaseId: treeRoot.releaseId, groundTriangles: 2, sourceTriangles: verification.leafTriangles,
-    reusedGeometry: true, reusedImages: true, nativeCookInvocations: 0, verification, publication };
+    reusedGeometry: true, reusedImages: true, nativeCookInvocations: replacement.nativeCookInvocations, verification, publication };
   await writeFile(receiptPath, JSON.stringify(receipt, null, 2) + "\n");
   console.log(JSON.stringify(receipt, null, 2));
 }

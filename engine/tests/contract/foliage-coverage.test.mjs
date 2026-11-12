@@ -5,7 +5,10 @@ import { compileCanonicalMaterial } from "../../.test-dist/material/CanonicalMat
 import { StandardMaterial } from "../../.test-dist/material/StandardMaterial.js";
 import { Texture } from "../../.test-dist/texture/Texture.js";
 import { ImageTextureSource } from "../../.test-dist/assets/ImageTextureSource.js";
-import { validateImageTextureDirectory } from "../../.test-dist/assets/ImageTextureProduct.js";
+import {
+  readImageTextureDirectory,
+  validateImageTextureDirectory
+} from "../../.test-dist/assets/ImageTextureProduct.js";
 import { cookImageTexture } from "../../.test-dist/assets/codec/ImageTextureCook.js";
 
 const profile = { method: "nvtt-bilinear-coverage-v1", cutoff: 0.5, alphaFactor: 1,
@@ -70,7 +73,7 @@ test("cooked coverage profile survives the real product writer and requires exac
   const sink = { encodeAvif() { throw new Error("Constant channels need no encoder"); },
     put() { throw new Error("Constant channels need no payload"); } };
   const result = await cookImageTexture(request, sink);
-  assert.deepEqual(JSON.parse(new TextDecoder().decode(result.bytes)).coverageProfile, profile);
+  assert.deepEqual(readImageTextureDirectory(result.bytes).coverageProfile, profile);
   assert.equal(result.directory.planes[1].target, "r8");
   await assert.rejects(cookImageTexture({ ...request, exactCoverage: undefined }, sink), /complete resident/);
 });
@@ -78,7 +81,7 @@ test("cooked coverage profile survives the real product writer and requires exac
 test("derived alpha publication rejects cutoff/factor/address edits and remains valid after restoring them", () => {
   const plane = { semantic: "color-rgb", target: "bc7-rgb", mode: "resident", mips: "provided",
     addressU: "repeat", addressV: "repeat", alphaScales: [], constants: [255, 255, 255, 255] };
-  const directory = { schemaVersion: 5, width: 1, height: 1, mipCount: 1, quality: "high",
+  const directory = { schemaVersion: 6, width: 1, height: 1, mipCount: 1, quality: "high",
     sourceRevision: "a".repeat(64), recipe: "b".repeat(64), coverageProfile: profile,
     planes: [plane, { ...plane, semantic: "exact-r", target: "r8", constants: [128, 0, 0, 255] }], items: [] };
   validateImageTextureDirectory(directory);
@@ -112,7 +115,7 @@ test("mean-alpha products authenticate color encoding and independently publish 
   const mean = { method: "mean-alpha-v1", alphaFactor: 1, addressU: "repeat", addressV: "repeat" };
   const plane = { semantic: "color-rgba", target: "bc7-rgba", mode: "virtual", mips: "provided",
     addressU: "repeat", addressV: "repeat", alphaScales: [], constants: [64, 64, 64, 128] };
-  const directory = { schemaVersion: 5, width: 1, height: 1, mipCount: 1, quality: "high",
+  const directory = { schemaVersion: 6, width: 1, height: 1, mipCount: 1, quality: "high",
     sourceRevision: "a".repeat(64), recipe: "b".repeat(64), coverageProfile: mean,
     colorEncoding: "premultiplied-linear-v1", logicalSemantic: "color-rgba",
     planes: [plane, { ...plane, semantic: "exact-r", target: "r8", mode: "resident", constants: [128, 0, 0, 255] }], items: [] };

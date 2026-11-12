@@ -108,7 +108,7 @@ export function planWorldRayMaterials(
         return "";
       });
       const namespace = new Map(resourceNames);
-      for (const match of code.matchAll(/\b(?:fn|struct|alias|const)\s+(\w+)/g)) {
+      for (const match of code.matchAll(/\b(?:fn|struct|alias|const|var(?:<[^>]+>)?)\s+(\w+)/g)) {
         namespace.set(match[1]!, `world_ray_gi_${index}_${match[1]}`);
       }
       code = code.replace(/\b[A-Za-z_]\w*\b/g, (token) => namespace.get(token) ?? token);

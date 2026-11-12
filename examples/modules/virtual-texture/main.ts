@@ -61,7 +61,7 @@ const geometry = {
   sse: 0.5
 };
 const environment = {
-  dynamicClearSkyIblUpdates: true,
+  dynamicClearSkyIblUpdates: false,
   clearSkyProbeHorizontalStepMeters: 400,
   clearSkyProbeVerticalStepMeters: 20
 };

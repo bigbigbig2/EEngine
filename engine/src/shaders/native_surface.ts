@@ -979,6 +979,11 @@ ${
 `
     : ""
 }
+${
+  program.virtualTextures
+    ? `  native_vt_feedback_active = ((pixel.x ^ settings.dimensions.z) & 1u) == 0u && ((pixel.y ^ (settings.dimensions.z >> 1u)) & 1u) == 0u;\n`
+    : ""
+}
 ${evaluation}
 ${
   lateSun

@@ -165,7 +165,7 @@ export class TextureResidency {
   }
   private source(texture: Texture): ResidentSource {
     const image = texture.image_source;
-    if (!image) throw new Error("Material texture requires a schema5 image source before staging");
+    if (!image) throw new Error("Material texture requires a schema6 image source before staging");
     let product = this.imageSources.get(image);
     if (!product) {
       const planes = image.directory.planes.flatMap((plane, index) =>
@@ -231,8 +231,15 @@ export class TextureResidency {
     const owners = this.publicationOwners(materials);
     const entries = new Set(materials.flatMap((material) => owners.get(material)!.entries));
     if (entries.size === 0) return;
-    await this.prepare();
-    await this.transcoder!.prepare([...entries].flatMap((entry) => entry.product.source.directory.planes));
+    const residentPlanes = [...entries].flatMap((entry) =>
+      entry.product.source.directory.planes.filter(
+        (plane) => plane.mode === "resident" && !imagePlaneConstant(plane)
+      )
+    );
+    if (residentPlanes.length > 0) {
+      await this.prepare();
+      await this.transcoder!.prepare(residentPlanes);
+    }
     this.assertCommand(command);
     const abort = new AbortController();
     command.onAborted.addOne(() => abort.abort());
@@ -252,7 +259,7 @@ export class TextureResidency {
       bootstrap.ready = (async () => {
         const source = entry.product.source;
         if (entry.virtual) {
-          await this.virtualValue!.bootstrap(source, command, batch, abort.signal);
+          await this.virtualValue!.bootstrap(source, command, abort.signal);
         }
         for (const allocation of entry.planes) {
           const layout = allocation.layout;
@@ -625,13 +632,14 @@ export class TextureResidency {
             throw new Error("Texture reservation changed after admission");
           }
         }
-        if (!this.transcoder) throw new Error("Prepare image pipelines before staging scene resources");
+        if (planes.length > 0 && !this.transcoder) {
+          throw new Error("Prepare image pipelines before staging scene resources");
+        }
         const virtual = product.source.directory.planes.some(
           (plane) => plane.mode === "virtual" && !imagePlaneConstant(plane)
         )
           ? (this.virtualValue ??= new VirtualTextureResidency(
               this.graphics,
-              this.transcoder,
               this.virtualSettings
             )).stage(product.source, command)
           : undefined;

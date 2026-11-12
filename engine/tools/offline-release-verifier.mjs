@@ -5,6 +5,7 @@ import { resolve, join, relative, isAbsolute } from "node:path";
 import { contentHash, canonicalJson } from "./asset-compiler-store.mjs";
 import { readReleaseLocators } from "../.test-dist/assets/ReleaseLocator.js";
 import { readInstanceProduct } from "../.test-dist/assets/InstanceProduct.js";
+import { readImageTextureDirectory } from "../.test-dist/assets/ImageTextureProduct.js";
 import { mapOfflineWork } from "./offline-work.mjs";
 import { acquireOfflineSourceLease } from "./offline-source-lease.mjs";
 import { NATIVE_COOKER_PATH } from "./native-compiler.mjs";
@@ -212,6 +213,13 @@ export async function verifyAssetRelease(
         readInstanceProduct(bytes);
         return;
       }
+      if (row.kind === "image-product") {
+        const value = readImageTextureDirectory(bytes);
+        if (value.schemaVersion !== 6) throw new Error("Invalid Image Product schema");
+        for (const item of value.items)
+          requireBlob(item.sha256, item.kind === "exact" ? "exact-alpha" : "image");
+        return;
+      }
       const value = JSON.parse(bytes);
       if (row.kind === "scene") {
         if (value.schema !== "eengine-scene-product-v1") throw new Error("Invalid Scene Product schema");
@@ -257,10 +265,6 @@ export async function verifyAssetRelease(
         for (const table of value.bindings)
           for (const binding of table)
             if (binding.image !== null) requireBlob(binding.image, "image-product");
-      } else if (row.kind === "image-product") {
-        if (value.schemaVersion !== 5) throw new Error("Invalid Image Product schema");
-        for (const item of value.items)
-          requireBlob(item.sha256, item.kind === "exact" ? "exact-alpha" : "image");
       } else if (row.kind === "cell") {
         if (value.schema !== "eengine-cell-product-v1") throw new Error("Invalid Cell Product schema");
         value.blocks.forEach((block) => requireBlob(block.blob, "instance"));

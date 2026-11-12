@@ -7,18 +7,9 @@ import {
 } from "../assets/ImageTextureProduct.js";
 import {
   assertImageTextureLease,
-  imageLeaseSource,
   type ImageTextureLease
 } from "../assets/codec/ImageTexturePreparation.js";
 import type { CommandSubmissionObserver } from "../framegraph/GPUCommandContext.js";
-import {
-  IMAGE_PAGE_SIZE,
-  imagePageSource,
-  assertImageTailLevel,
-  type ImagePagePlan,
-  type ImageTailLevel
-} from "../assets/ImageTexturePages.js";
-import { imagePageAssemblySource, imagePageExactSource } from "./ImageTexturePageAssembly.js";
 
 import { PreparedComputePipeline, PreparedRenderPipeline } from "./PreparedPipeline.js";
 
@@ -54,7 +45,6 @@ interface InputSlot {
   readonly key: string;
   readonly textures: GPUTexture[];
   readonly upload: GPUTexture;
-  readonly owners: readonly GPUTexture[];
   readonly blocks: GPUBuffer;
   readonly params: GPUBuffer;
   readonly rgbaBytes: number;
@@ -128,8 +118,6 @@ export class ImageTextureTranscoder {
   readonly #encoders: Readonly<Record<ImageEncoderVariant, PreparedComputePipeline>>;
   readonly #mips: Readonly<Record<"magic" | "box", PreparedComputePipeline>>;
   readonly #restore: PreparedComputePipeline;
-  readonly #assembly: PreparedComputePipeline;
-  readonly #pageExact: PreparedComputePipeline;
   readonly #sampler: GPUSampler;
   readonly #fragmentMips: Readonly<Record<"rgba8unorm" | "rgba8unorm-srgb", PreparedRenderPipeline>>;
   readonly #mipProfile: "compute" | "fragment";
@@ -146,8 +134,6 @@ export class ImageTextureTranscoder {
   #mipDispatches = 0;
   #encodeDispatches = 0;
   #needsDrain = 0;
-  #assemblyDispatches = 0;
-  #ownerUploads = 0;
 
   private constructor(
     device: GPUDevice,
@@ -155,8 +141,6 @@ export class ImageTextureTranscoder {
     encoders: Record<ImageEncoderVariant, PreparedComputePipeline>,
     mips: Record<"magic" | "box", PreparedComputePipeline>,
     restore: PreparedComputePipeline,
-    assembly: PreparedComputePipeline,
-    pageExact: PreparedComputePipeline,
     precision: "f16" | "f32",
     rgbaLimit: number,
     blockLimit: number,
@@ -167,8 +151,6 @@ export class ImageTextureTranscoder {
     this.#encoders = encoders;
     this.#mips = mips;
     this.#restore = restore;
-    this.#assembly = assembly;
-    this.#pageExact = pageExact;
     this.precision = precision;
     this.sourceScope = source.scope;
     this.#rgbaLimit = rgbaLimit;
@@ -245,8 +227,6 @@ export class ImageTextureTranscoder {
       box: compile(source.shaders.utils, "mipmap", "Spark alpha box mip")
     };
     const restore = compile(restoreSource, "main", "Canonical channel restore");
-    const assembly = compile(imagePageAssemblySource, "main", "Image owner page assembly");
-    const pageExact = compile(imagePageExactSource, "main", "Image exact page packing");
     const fragmentModule = device.createShaderModule({
       code: source.shaders.utils,
       label: "Spark fragment mip"
@@ -267,8 +247,6 @@ export class ImageTextureTranscoder {
       encoders,
       mips,
       restore,
-      assembly,
-      pageExact,
       precision,
       rgbaLimit,
       blockLimit,
@@ -282,9 +260,9 @@ export class ImageTextureTranscoder {
     const jobs = new Set<PreparedComputePipeline | PreparedRenderPipeline>();
     for (const plane of planes) {
       if (plane.mode === "virtual") {
-        jobs.add(this.#assembly);
-        jobs.add(plane.target === "r8" ? this.#pageExact : this.#encoders[plane.target]);
-      } else if (plane.target !== "r8") {
+        continue;
+      }
+      if (plane.target !== "r8") {
         jobs.add(this.#restore);
         jobs.add(this.#encoders[plane.target]);
       }
@@ -313,86 +291,13 @@ export class ImageTextureTranscoder {
     destinations: readonly ImageEncodeDestination[],
     inspect?: (encoder: GPUCommandEncoder, upload: GPUTexture, logicalMips: readonly GPUTexture[]) => void
   ): "recorded" | "needs-drain" {
-    return this.#recordInputs(command, [lease], destinations, undefined, inspect);
-  }
-
-  /** Assemble one provided VT mip from its complete unique decoded owner set, then
-   * run the unchanged selected Spark encoder. No CPU RGBA mirror or private submit. */
-  recordPage(
-    command: ImageRecordCommand,
-    leases: readonly ImageTextureLease[],
-    page: ImagePagePlan,
-    destination: ImageEncodeDestination,
-    inspect?: (encoder: GPUCommandEncoder, upload: GPUTexture, logicalMips: readonly GPUTexture[]) => void
-  ): "recorded" | "needs-drain" {
-    return this.#recordInputs(command, leases, [destination], page, inspect);
-  }
-
-  recordTailLevel(
-    command: ImageRecordCommand,
-    leases: readonly ImageTextureLease[],
-    level: ImageTailLevel,
-    slot: ImageEncodeDestination
-  ): "recorded" | "needs-drain" {
-    assertImageTailLevel(level);
-    return this.#recordInputs(
-      command,
-      leases,
-      [{ ...slot, x: slot.x + level.origin[0], y: slot.y + level.origin[1] }],
-      level.page,
-      undefined,
-      [level.width, level.height]
-    );
-  }
-
-  #recordInputs(
-    command: ImageRecordCommand,
-    leases: readonly ImageTextureLease[],
-    destinations: readonly ImageEncodeDestination[],
-    page?: ImagePagePlan,
-    inspect?: (encoder: GPUCommandEncoder, upload: GPUTexture, logicalMips: readonly GPUTexture[]) => void,
-    pageExtent: readonly [number, number] = [IMAGE_PAGE_SIZE, IMAGE_PAGE_SIZE]
-  ): "recorded" | "needs-drain" {
-    if (!leases.length) {
-      throw new Error("Image encoder requires live input owners");
-    }
-    for (const input of leases) {
-      assertImageTextureLease(input);
-    }
-    const lease = leases[0]!;
+    assertImageTextureLease(lease);
     if (this.#disposed) {
       throw new Error("Image transcoder is disposed/device lost");
     }
     const { item, directory, result } = lease;
     const plane = directory.planes[item.plane]!;
-    if (page) {
-      const source = imagePageSource(page);
-      if (
-        plane.mode !== "virtual" ||
-        plane.mips !== "provided" ||
-        imageLeaseSource(lease) !== source ||
-        source.recipe !== directory.recipe ||
-        source.sourceRevision !== directory.sourceRevision ||
-        page.owners.length !== leases.length ||
-        new Set(page.owners).size !== leases.length ||
-        new Set(leases.map((input) => input.item.id)).size !== leases.length ||
-        leases.some(
-          (input) =>
-            input.directory !== directory ||
-            input.item.plane !== page.plane ||
-            input.item.mip !== page.mip ||
-            !page.owners.includes(input.item.id) ||
-            input.result.representation !== (plane.target === "r8" ? "exact-bytes" : "decoded-image")
-        )
-      ) {
-        throw new Error("Image page inputs do not cover the same provided source generation");
-      }
-      checkedImageInteger(page.logicalWidth, 1, 65536);
-      checkedImageInteger(page.logicalHeight, 1, 65536);
-      checkedImageInteger(page.x, 0, Math.ceil(page.logicalWidth / 128) - 1);
-      checkedImageInteger(page.y, 0, Math.ceil(page.logicalHeight / 128) - 1);
-    }
-    if (!page && (result.representation !== "decoded-image" || plane.target === "r8")) {
+    if (result.representation !== "decoded-image" || plane.target === "r8") {
       throw new Error("BC recorder requires a decoded image receipt");
     }
     const mipCount = plane.mips === "runtime" ? directory.mipCount : 1;
@@ -408,40 +313,25 @@ export class ImageTextureTranscoder {
     if (destinations.length !== mipCount) {
       throw new Error("Image encode destinations must cover the complete admitted domain");
     }
-    const exactPage = page !== undefined && plane.target === "r8";
-    const levels = exactPage
-      ? [
-          {
-            width: pageExtent[0],
-            height: pageExtent[1],
-            offset: 0,
-            bytesPerRow: Math.ceil(pageExtent[0] / 256) * 256,
-            bytes: Math.ceil(pageExtent[0] / 256) * 256 * pageExtent[1]
-          }
-        ]
-      : layoutLevels(
-          page ? pageExtent[0] : item.width,
-          page ? pageExtent[1] : item.height,
-          mipCount,
-          plane.target === "bc4-r" ? 8 : 16,
-          this.#device.limits.minStorageBufferOffsetAlignment
-        );
+    const levels = layoutLevels(
+      item.width,
+      item.height,
+      mipCount,
+      plane.target === "bc4-r" ? 8 : 16,
+      this.#device.limits.minStorageBufferOffsetAlignment
+    );
     for (let mip = 0; mip < levels.length; mip++) {
       this.#validateDestination(destinations[mip]!, levels[mip]!, plane);
     }
     const width = levels[0]!.width;
     const height = levels[0]!.height;
-    const ownerDimensions = page ? leases.map((input) => [input.item.width, input.item.height] as const) : [];
-    const key = `${width}/${height}/${mipCount}/${plane.target}/${ownerDimensions.join(";")}`;
+    const key = `${width}/${height}/${mipCount}/${plane.target}`;
     let slot = this.#slots.find((candidate) => !candidate.busy && candidate.key === key);
     if (!slot) {
       const rgbaBytes =
-        4 *
-          ((page ? 0 : width * height) + levels.reduce((sum, level) => sum + level.width * level.height, 0)) +
-        ownerDimensions.reduce((sum, [w, h]) => sum + w * h * (exactPage ? 1 : 4), 0);
+        4 * (width * height + levels.reduce((sum, level) => sum + level.width * level.height, 0));
       const uniformBytes =
-        Math.max(256, this.#device.limits.minUniformBufferOffsetAlignment) *
-        Math.max(mipCount + 1, ownerDimensions.length + 1);
+        Math.max(256, this.#device.limits.minUniformBufferOffsetAlignment) * (mipCount + 1);
       const last = levels.at(-1)!;
       const blockBytes = last.offset + last.bytes + uniformBytes;
       if (
@@ -449,7 +339,6 @@ export class ImageTextureTranscoder {
         blockBytes > this.#blockLimit ||
         width > this.#device.limits.maxTextureDimension2D ||
         height > this.#device.limits.maxTextureDimension2D ||
-        ownerDimensions.some(([w, h]) => Math.max(w, h) > this.#device.limits.maxTextureDimension2D) ||
         last.offset + last.bytes > this.#device.limits.maxBufferSize ||
         levels.some((level) => level.bytes > this.#device.limits.maxStorageBufferBindingSize)
       ) {
@@ -470,7 +359,7 @@ export class ImageTextureTranscoder {
         this.#needsDrain++;
         return "needs-drain";
       }
-      slot = this.#createSlot(key, levels, rgbaBytes, blockBytes, uniformBytes, ownerDimensions, exactPage);
+      slot = this.#createSlot(key, levels, rgbaBytes, blockBytes, uniformBytes);
     }
     slot.busy = true;
     const held = slot;
@@ -504,37 +393,12 @@ export class ImageTextureTranscoder {
       throw error;
     }
     try {
-      if (!page) {
-        if (result.representation !== "decoded-image") {
-          throw new Error("BC input requires decoded image backing");
-        }
-        this.#device.queue.copyExternalImageToTexture(
-          { source: result.image, flipY: false },
-          { texture: held.upload, colorSpace: "srgb", premultipliedAlpha: false },
-          { width: item.width, height: item.height }
-        );
-        lease.close();
-      } else {
-        for (let index = 0; index < leases.length; index++) {
-          const input = leases[index]!;
-          if (input.result.representation === "decoded-image") {
-            this.#device.queue.copyExternalImageToTexture(
-              { source: input.result.image, flipY: false },
-              { texture: held.owners[index]!, colorSpace: "srgb", premultipliedAlpha: false },
-              { width: input.item.width, height: input.item.height }
-            );
-          } else {
-            this.#device.queue.writeTexture(
-              { texture: held.owners[index]! },
-              input.result.bytes,
-              { bytesPerRow: input.item.width },
-              { width: input.item.width, height: input.item.height }
-            );
-          }
-          input.close();
-          this.#ownerUploads++;
-        }
-      }
+      this.#device.queue.copyExternalImageToTexture(
+        { source: result.image, flipY: false },
+        { texture: held.upload, colorSpace: "srgb", premultipliedAlpha: false },
+        { width: item.width, height: item.height }
+      );
+      lease.close();
       const stride = Math.max(256, this.#device.limits.minUniformBufferOffsetAlignment);
       const params = new ArrayBuffer(held.params.size);
       const values = new DataView(params);
@@ -553,73 +417,27 @@ export class ImageTextureTranscoder {
           true
         );
       }
-      if (page) {
-        const address = (mode: ImageTexturePlane["addressU"]) =>
-          mode === "repeat" ? 1 : mode === "mirror-repeat" ? 2 : 0;
-        for (let index = 0; index < leases.length; index++) {
-          const owner = leases[index]!.item;
-          const offset = (index + 1) * stride;
-          for (const [word, value] of [
-            page.logicalWidth,
-            page.logicalHeight,
-            page.x * 128 - 8,
-            page.y * 128 - 8,
-            owner.x,
-            owner.y,
-            address(plane.addressU),
-            address(plane.addressV),
-            ...plane.constants.map((constant) => constant ?? -1)
-          ].entries()) {
-            values.setInt32(offset + word * 4, value, true);
-          }
-        }
-      }
       this.#device.queue.writeBuffer(held.params, 0, params);
       const encoder = command.gpu_encoder;
-      if (page) {
-        const assembly = beginNativeComputePass(encoder, 104, { label: "Image unique-owner page assembly" });
-        const assemblyPipeline = this.#assembly.requirePrepared();
-        assembly.setPipeline(assemblyPipeline);
-        for (let index = 0; index < leases.length; index++) {
-          assembly.setBindGroup(
-            0,
-            this.#device.createBindGroup({
-              layout: assemblyPipeline.getBindGroupLayout(0),
-              entries: [
-                { binding: 0, resource: held.owners[index]!.createView() },
-                {
-                  binding: 1,
-                  resource: held.textures[0]!.createView({ usage: GPUTextureUsage.STORAGE_BINDING })
-                },
-                { binding: 2, resource: { buffer: held.params, offset: (index + 1) * stride, size: 48 } }
-              ]
-            })
-          );
-          assembly.dispatchWorkgroups(Math.ceil(width / 8), Math.ceil(height / 8));
-          this.#assemblyDispatches++;
-        }
-        assembly.end();
-      } else {
-        const restore = beginNativeComputePass(encoder, 105, { label: "Image canonical restore" });
-        const restorePipeline = this.#restore.requirePrepared();
-        restore.setPipeline(restorePipeline);
-        restore.setBindGroup(
-          0,
-          this.#device.createBindGroup({
-            layout: restorePipeline.getBindGroupLayout(0),
-            entries: [
-              { binding: 0, resource: held.upload.createView() },
-              {
-                binding: 1,
-                resource: held.textures[0]!.createView({ usage: GPUTextureUsage.STORAGE_BINDING })
-              },
-              { binding: 2, resource: { buffer: held.params, offset: 0, size: 16 } }
-            ]
-          })
-        );
-        restore.dispatchWorkgroups(Math.ceil(item.width / 8), Math.ceil(item.height / 8));
-        restore.end();
-      }
+      const restore = beginNativeComputePass(encoder, 105, { label: "Image canonical restore" });
+      const restorePipeline = this.#restore.requirePrepared();
+      restore.setPipeline(restorePipeline);
+      restore.setBindGroup(
+        0,
+        this.#device.createBindGroup({
+          layout: restorePipeline.getBindGroupLayout(0),
+          entries: [
+            { binding: 0, resource: held.upload.createView() },
+            {
+              binding: 1,
+              resource: held.textures[0]!.createView({ usage: GPUTextureUsage.STORAGE_BINDING })
+            },
+            { binding: 2, resource: { buffer: held.params, offset: 0, size: 16 } }
+          ]
+        })
+      );
+      restore.dispatchWorkgroups(Math.ceil(item.width / 8), Math.ceil(item.height / 8));
+      restore.end();
       for (let level = 1; level < mipCount; level++) {
         const layout = levels[level]!;
         if (this.#mipProfile === "fragment") {
@@ -688,10 +506,10 @@ export class ImageTextureTranscoder {
         this.#mipDispatches++;
       }
       const pipeline = (
-        exactPage ? this.#pageExact : this.#encoders[plane.target as ImageEncoderVariant]
+        this.#encoders[plane.target as ImageEncoderVariant]
       ).requirePrepared();
       const pass = beginNativeComputePass(encoder, 108, {
-        label: exactPage ? "Image exact page packing" : `Spark ${plane.target}/${this.precision}`
+        label: `Spark ${plane.target}/${this.precision}`
       });
       pass.setPipeline(pipeline);
       for (let level = 0; level < mipCount; level++) {
@@ -705,26 +523,17 @@ export class ImageTextureTranscoder {
                 binding: 0,
                 resource: held.textures[level]!.createView({ usage: GPUTextureUsage.TEXTURE_BINDING })
               },
-              ...(exactPage
-                ? [
-                    {
-                      binding: 1,
-                      resource: { buffer: held.blocks, offset: layout.offset, size: layout.bytes }
-                    }
-                  ]
-                : [
-                    { binding: 1, resource: this.#sampler },
-                    {
-                      binding: 2,
-                      resource: { buffer: held.blocks, offset: layout.offset, size: layout.bytes }
-                    }
-                  ])
+              { binding: 1, resource: this.#sampler },
+              {
+                binding: 2,
+                resource: { buffer: held.blocks, offset: layout.offset, size: layout.bytes }
+              }
             ]
           })
         );
         pass.dispatchWorkgroups(
-          Math.ceil(layout.width / (exactPage ? 32 : 64)),
-          Math.ceil(layout.height / (exactPage ? 8 : 32))
+          Math.ceil(layout.width / 64),
+          Math.ceil(layout.height / 32)
         );
         this.#encodeDispatches++;
       }
@@ -747,9 +556,7 @@ export class ImageTextureTranscoder {
       return "recorded";
     } catch (error) {
       // Caller must abort this command; never recycle partially recorded resources here.
-      for (const input of leases) {
-        input.close();
-      }
+      lease.close();
       throw error;
     }
   }
@@ -881,29 +688,13 @@ export class ImageTextureTranscoder {
     levels: readonly Level[],
     rgbaBytes: number,
     blockBytes: number,
-    uniformBytes: number,
-    ownerDimensions: readonly (readonly [number, number])[] = [],
-    exactPage = false
+    uniformBytes: number
   ): InputSlot {
     const textures: GPUTexture[] = [];
-    const owners: GPUTexture[] = [];
     let upload: GPUTexture | undefined;
     let blocks: GPUBuffer | undefined;
     let params: GPUBuffer | undefined;
     try {
-      for (const [width, height] of ownerDimensions) {
-        owners.push(
-          this.#device.createTexture({
-            label: "Image unique owner upload",
-            size: [width, height],
-            format: exactPage ? "r8unorm" : "rgba8unorm",
-            usage:
-              GPUTextureUsage.COPY_DST |
-              GPUTextureUsage.TEXTURE_BINDING |
-              (exactPage ? 0 : GPUTextureUsage.RENDER_ATTACHMENT)
-          })
-        );
-      }
       for (const level of levels) {
         textures.push(
           this.#device.createTexture({
@@ -920,18 +711,16 @@ export class ImageTextureTranscoder {
         );
       }
       upload =
-        ownerDimensions.length > 0
-          ? textures[0]!
-          : this.#device.createTexture({
-              label: "Image external upload",
-              size: [levels[0]!.width, levels[0]!.height],
-              format: "rgba8unorm",
-              usage:
-                GPUTextureUsage.COPY_DST |
-                GPUTextureUsage.COPY_SRC |
-                GPUTextureUsage.RENDER_ATTACHMENT |
-                GPUTextureUsage.TEXTURE_BINDING
-            });
+        this.#device.createTexture({
+          label: "Image external upload",
+          size: [levels[0]!.width, levels[0]!.height],
+          format: "rgba8unorm",
+          usage:
+            GPUTextureUsage.COPY_DST |
+            GPUTextureUsage.COPY_SRC |
+            GPUTextureUsage.RENDER_ATTACHMENT |
+            GPUTextureUsage.TEXTURE_BINDING
+        });
       blocks = this.#device.createBuffer({
         label: "Image padded blocks",
         size: blockBytes - uniformBytes,
@@ -946,7 +735,6 @@ export class ImageTextureTranscoder {
         key,
         textures,
         upload,
-        owners,
         blocks,
         params,
         rgbaBytes,
@@ -964,9 +752,6 @@ export class ImageTextureTranscoder {
       }
       if (upload && !textures.includes(upload)) {
         upload.destroy();
-      }
-      for (const owner of owners) {
-        owner.destroy();
       }
       blocks?.destroy();
       params?.destroy();
@@ -986,9 +771,6 @@ export class ImageTextureTranscoder {
     if (!slot.textures.includes(slot.upload)) {
       slot.upload.destroy();
     }
-    for (const owner of slot.owners) {
-      owner.destroy();
-    }
     slot.blocks.destroy();
     slot.params.destroy();
     this.#rgbaBytes -= slot.rgbaBytes;
@@ -1004,9 +786,7 @@ export class ImageTextureTranscoder {
       records: this.#records,
       mipDispatches: this.#mipDispatches,
       encodeDispatches: this.#encodeDispatches,
-      needsDrain: this.#needsDrain,
-      assemblyDispatches: this.#assemblyDispatches,
-      ownerUploads: this.#ownerUploads
+      needsDrain: this.#needsDrain
     };
   }
 

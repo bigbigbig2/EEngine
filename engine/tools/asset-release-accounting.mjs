@@ -3,7 +3,7 @@ import { join } from "node:path";
 import { verifyAssetRelease } from "./asset-package-planner.mjs";
 import { inspectGeometryPack, geometryCounts, addCounts } from "./asset-size-geometry.mjs";
 import { openOegPackV6, MemoryRangeReadablePackV6 } from "../.test-dist/assets/OegPackV6.js";
-import { imagePlaneConstant } from "../.test-dist/assets/ImageTextureProduct.js";
+import { imagePlaneConstant, readImageTextureDirectory } from "../.test-dist/assets/ImageTextureProduct.js";
 import { runGeometryWorkers } from "./offline-geometry-worker-pool.mjs";
 
 /** Mutually exclusive physical accounting of the release, never compiler scratch. */
@@ -97,7 +97,7 @@ export async function accountAssetRelease(directory, { signal, producerEvidence,
     logicalPayloadBytes: 0
   };
   for (const row of rows.filter((row) => row.kind === "image-product")) {
-    const directoryProduct = JSON.parse(await readBlob(directory, entries, row.id));
+    const directoryProduct = readImageTextureDirectory(await readBlob(directory, entries, row.id));
     for (const plane of directoryProduct.planes)
       if (imagePlaneConstant(plane)) {
         image.constants++;

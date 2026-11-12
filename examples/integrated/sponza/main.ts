@@ -116,7 +116,7 @@ function quality() {
     fullMips: [...leaves].every((texture) => {
       const d = texture.image_source?.directory;
       return (
-        !!d && d.schemaVersion === 5 && d.mipCount === Math.floor(Math.log2(Math.max(d.width, d.height))) + 1
+        !!d && d.schemaVersion === 6 && d.mipCount === Math.floor(Math.log2(Math.max(d.width, d.height))) + 1
       );
     }),
     maskMaterials: masks.length,

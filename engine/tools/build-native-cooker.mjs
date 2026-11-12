@@ -87,7 +87,11 @@ const args = [
   `-I${zstd.include}`,
   `-I${join(upstreamGeometryRoot, "MiniEngine", "ThirdParty", "cgltf")}`,
   ...sources,
-  ...(msvcTarget ? ["-Xlinker", "/defaultlib:psapi.lib"] : process.platform === "win32" ? ["-lpsapi"] : []),
+  ...(msvcTarget
+    ? ["-Xlinker", "/defaultlib:psapi.lib", "-Xlinker", "/defaultlib:shell32.lib"]
+    : process.platform === "win32"
+      ? ["-lpsapi", "-lshell32"]
+      : []),
   "-o",
   output
 ];

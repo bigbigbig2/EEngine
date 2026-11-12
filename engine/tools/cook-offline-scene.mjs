@@ -16,7 +16,7 @@ import { verifyTestBuild } from "../../tools/test-build.mjs";
 import { prepareOfflineImage } from "./offline-image-canonical.mjs";
 import { optimizeImage } from "./extreme-web-asset/optimize.mjs";
 import { nativeCook } from "./extreme-web-asset/cook.mjs";
-import { qualityAnchors } from "./extreme-web-asset/native-profiles.mjs";
+import { bcPageAnchors, qualityAnchors } from "./extreme-web-asset/native-profiles.mjs";
 import { createOfflineEvaluator } from "./extreme-web-asset/evaluation-host.mjs";
 import {
   MATERIAL_TEXTURE_PROPERTIES,
@@ -82,8 +82,8 @@ async function textureTask(taskPath) {
     mode: task.virtual ? "virtual" : "resident",
     mips: provided ? "provided" : "runtime",
     inputs,
-    addressU: task.options.coverageProfile?.addressU ?? "clamp-to-edge",
-    addressV: task.options.coverageProfile?.addressV ?? "clamp-to-edge",
+    addressU: task.options.coverageProfile?.addressU ?? task.options.addressU ?? "clamp-to-edge",
+    addressV: task.options.coverageProfile?.addressV ?? task.options.addressV ?? "clamp-to-edge",
     canonicalToolHash,
     ...(task.options.exactAlpha ? { exactCoverage: fitted?.coverage ?? inputs } : {}),
     ...(task.options.coverageProfile ? { coverageProfile: task.options.coverageProfile } : {}),
@@ -127,7 +127,9 @@ async function textureTask(taskPath) {
     ...(fixed
       ? {
           cookMode: "fixed",
-          candidate: { quality: qualityAnchors[task.quality], speed: 4, cellSize: request.cellSize },
+          candidate: task.virtual
+            ? bcPageAnchors[task.quality]
+            : { quality: qualityAnchors[task.quality], speed: 4, cellSize: request.cellSize },
           qualityEvaluated: false,
           commands: "commands.json",
           commandsHash: hash(await readFile(join(dirname(task.output), "commands.json")))
@@ -238,6 +240,7 @@ async function cookScene(
         JSON.stringify([
           imageIndex,
           { semantic: options.semantic, exactAlpha: options.exactAlpha, channelMask: options.channelMask,
+            ...(tiled ? { addressU: options.addressU, addressV: options.addressV } : {}),
             ...(options.coverageProfile ? { coverageProfile: options.coverageProfile } : {}) }
         ])
       );
@@ -335,11 +338,16 @@ async function cookScene(
       throw new Error("Completed image checkpoint differs from the requested source/profile");
     }
     if (cookMode === "fixed") {
+      const bcAnchor = bcPageAnchors[task.quality];
       if (
         receipt.cookMode !== "fixed" ||
         receipt.qualityEvaluated !== false ||
-        receipt.candidate.quality !== qualityAnchors[task.quality] ||
-        receipt.candidate.speed !== 4 ||
+        (task.virtual
+          ? receipt.candidate.uber !== bcAnchor.uber ||
+            receipt.candidate.lambda !== bcAnchor.lambda ||
+            receipt.candidate.lookbackBytes !== bcAnchor.lookbackBytes
+          : receipt.candidate.quality !== qualityAnchors[task.quality] ||
+            receipt.candidate.speed !== 4) ||
         hash(await readFile(join(dirname(task.output), receipt.commands))) !== receipt.commandsHash
       ) {
         throw new Error("Fixed cook checkpoint differs from its actual encoder receipt");
@@ -419,8 +427,12 @@ async function cookScene(
       products: receipts.length,
       directoryBytes: receipts.reduce((sum, value) => sum + value.byteLength, 0),
       payloadBytes: receipts.reduce((sum, value) => sum + value.payloadBytes, 0),
-      imageCodec: `native-avif-10bit-444-${process.env.EENGINE_IMAGE_QUALITY ?? "high"}`,
-      runtimeTextureEncoding: "Spark BC7/BC5/BC4, exact R8",
+      imageCodec: tiled
+        ? `native-rdo-bc-zstd-${process.env.EENGINE_IMAGE_QUALITY ?? "high"}`
+        : `native-avif-10bit-444-${process.env.EENGINE_IMAGE_QUALITY ?? "high"}`,
+      runtimeTextureEncoding: tiled
+        ? "Offline BC7/BC5/BC4/R8 pages + Zstd (no runtime VT Spark)"
+        : "Spark BC7/BC5/BC4, exact R8",
       runtimeMipGeneration: "GPU for runtime profile, canonical provided otherwise",
       wallMs: performance.now() - started
     }

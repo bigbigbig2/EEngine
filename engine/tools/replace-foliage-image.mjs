@@ -13,6 +13,7 @@ import { readBlob } from "./asset-release-accounting.mjs";
 import { assignReleaseLocality } from "./repack-asset-release.mjs";
 import { prepareOfflineImage } from "./offline-image-canonical.mjs";
 import { nativeCook } from "./extreme-web-asset/cook.mjs";
+import { readImageTextureDirectory } from "../.test-dist/assets/ImageTextureProduct.js";
 
 /** Targeted Standard foliage update. Only one image is encoded; authenticated
  * original shard extents feed the existing planner without per-blob CAS writes.
@@ -35,7 +36,9 @@ export async function replaceFoliageImage(input, sourceGlb, output, hashScale = 
   );
   assert.equal(leaf.length, 1, "Target release must identify exactly one leaf MASK");
   const instance = leaf[0];
-  const images = await Promise.all(scene.images.map(async (id) => [id, JSON.parse(await read(id))]));
+  const images = await Promise.all(
+    scene.images.map(async (id) => [id, readImageTextureDirectory(await read(id))])
+  );
   const selected = images.filter(([, image]) => image.coverageProfile);
   assert.equal(selected.length, 1);
   const [oldImageId, oldImage] = selected[0];
@@ -97,7 +100,8 @@ export async function replaceFoliageImage(input, sourceGlb, output, hashScale = 
       canonical: contentHash(await readFile(new URL("./offline-image-canonical.mjs", import.meta.url))),
       cooker: contentHash(
         await readFile(new URL("../.test-dist/assets/codec/ImageTextureCook.js", import.meta.url))
-      )
+      ),
+      nativeCook: contentHash(await readFile(new URL("./extreme-web-asset/cook.mjs", import.meta.url)))
     })
   );
   const receiptPath = join(imageOutput, "receipt.json");
@@ -110,7 +114,7 @@ export async function replaceFoliageImage(input, sourceGlb, output, hashScale = 
   if (prior?.identity === identity) {
     newImageBytes = await readFile(join(imageOutput, "directory.json"));
     assert.equal(contentHash(newImageBytes), prior.imageId);
-    newImage = JSON.parse(newImageBytes);
+    newImage = readImageTextureDirectory(newImageBytes);
   } else {
     nativeCookInvocations++;
     console.log(

@@ -1,4 +1,5 @@
 #include "eengine_asset/CookedGeometryDomain.h"
+#include "eengine_asset/NativePath.h"
 #include "eengine_asset/OegPackCodec.h"
 
 #include <cstring>
@@ -45,7 +46,7 @@ struct DomainWriter {
     std::uint64_t written = 0u;
     const std::uint64_t capacity;
     DomainWriter(const std::string& path, std::uint64_t capacityBytes)
-        : output(path, std::ios::binary | std::ios::trunc), capacity(capacityBytes) {}
+        : output(NativePath(path), std::ios::binary | std::ios::trunc), capacity(capacityBytes) {}
     void Bytes(const void* bytes, std::size_t count) {
         if (count > capacity - written) throw std::runtime_error("Cooked domain exceeds capacity");
         output.write(static_cast<const char*>(bytes), count);
@@ -74,8 +75,8 @@ struct DomainReader {
     std::ifstream input;
     std::uint64_t remaining;
     DomainReader(const std::string& path, std::uint64_t capacityBytes, std::uint64_t offset, std::uint64_t length)
-        : input(path, std::ios::binary), remaining(length) {
-        const auto size = std::filesystem::file_size(path);
+        : input(NativePath(path), std::ios::binary), remaining(length) {
+        const auto size = std::filesystem::file_size(NativePath(path));
         if (offset > size) throw std::runtime_error("Cooked domain offset exceeds source");
         if (length == UINT64_MAX) remaining = size - offset;
         if (remaining > size - offset || remaining > capacityBytes ||

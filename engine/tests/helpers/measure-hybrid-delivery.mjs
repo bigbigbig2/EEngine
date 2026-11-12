@@ -3,6 +3,7 @@ import { resolve, join } from "node:path";
 import { createOfflineEvaluator } from "../../tools/extreme-web-asset/evaluation-host.mjs";
 import { donorRelativeAccept } from "../../tools/extreme-web-asset/search.mjs";
 import { contentHash } from "../../tools/asset-compiler-store.mjs";
+import { readImageTextureDirectory } from "../../.test-dist/assets/ImageTextureProduct.js";
 
 // Reuse authenticated full-domain GPU metric receipts. Their per-mip vectors
 // qualify exactly the disjoint union; cold delivery is measured separately.
@@ -13,7 +14,7 @@ try {
   for (const name of process.argv.slice(2)) {
     const path = join(root, name),
       directory = await readFile(join(path, "directory.json"));
-    const product = { directory: JSON.parse(directory), bytes: directory };
+    const product = { directory: readImageTextureDirectory(directory), bytes: directory };
     const receipt = JSON.parse(
       await readFile(
         join(root, `results-${name}${name === "dungeon-metallic-roughness" ? "" : "-bc-zstd"}.json`)

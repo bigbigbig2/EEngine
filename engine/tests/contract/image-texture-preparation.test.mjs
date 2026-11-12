@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { createServer } from "node:http";
+import { zstdCompressSync, constants } from "node:zlib";
 import { Worker } from "node:worker_threads";
 import { CookedAssetPreparation } from "../../.test-dist/assets/codec/CookedAssetPreparation.js";
 import { cookImageTexture } from "../../.test-dist/assets/codec/ImageTextureCook.js";
@@ -25,6 +26,7 @@ class DedicatedWorker {
 
 async function fixture() {
   const payloads = new Map();
+  const decodedPayloads = new Map();
   const inputs = [];
   for (let size = 385; ; size = Math.max(1, Math.floor(size / 2))) {
     const rgba = new Uint8Array(size * size * 4);
@@ -50,10 +52,22 @@ async function fixture() {
       toolHash: "a".repeat(64)
     },
     {
-      encodeAvif: async () => new Uint8Array([1]),
+      encodeBcPage: async (input, target) => {
+        const raw = input.rgba.slice(0, target === "bc4-r" ? 10368 : 20736);
+        if ((raw[0] & 1) === 0) {
+          const compressed = new Uint8Array(
+            zstdCompressSync(raw, { params: { [constants.ZSTD_c_checksumFlag]: 1 } })
+          );
+          if (compressed.byteLength < raw.byteLength) {
+            return { codec: "zstd", bytes: compressed };
+          }
+        }
+        return { codec: "raw", bytes: raw };
+      },
       put: async (hash, bytes, kind) => {
         const uri = hash + ".blob";
         payloads.set("/" + uri, bytes);
+        decodedPayloads.set("/" + uri, kind);
         return uri;
       }
     }
@@ -63,15 +77,16 @@ async function fixture() {
       ...directory,
       planes: directory.planes.map((plane) => ({ ...plane, addressU: "repeat", addressV: "repeat" }))
     },
-    payloads
+    payloads,
+    decodedPayloads
   };
 }
 
-test("source open, exact 16-owner transfer, aggregate admission, failure/cancel/retry and source retirement", async () => {
+test("source open, bc-page zstd/raw transfer, aggregate admission, failure/cancel/retry and source retirement", async () => {
   const { directory, payloads } = await fixture();
   const bytes = writeImageTextureDirectory(directory);
   const identity = await imageTextureHash(bytes);
-  payloads.set("/directory.json", bytes);
+  payloads.set("/directory.oeim", bytes);
   let corrupt = false;
   let delay = false;
   let requests = 0;
@@ -99,7 +114,7 @@ test("source open, exact 16-owner transfer, aggregate admission, failure/cancel/
     response.end(data);
   });
   await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
-  const url = `http://127.0.0.1:${server.address().port}/directory.json`;
+  const url = `http://127.0.0.1:${server.address().port}/directory.oeim`;
   const preparation = new CookedAssetPreparation({
     maxWorkers: 2,
     createWorker: () => new DedicatedWorker()
@@ -116,11 +131,11 @@ test("source open, exact 16-owner transfer, aggregate admission, failure/cancel/
     const metadataBytes = preparation.evidence().imageDirectoryBytes;
     assert.ok(metadataBytes > source.pages.indexBytes);
     const page = source.pages.page(1, 0, 0, 0);
-    assert.equal(page.owners.length, 16);
+    assert.equal(page.owners.length, 1);
     let created = 0;
     const constrained = new CookedAssetPreparation({
       maxWorkers: 1,
-      maxEncodedBytes: 20000,
+      maxEncodedBytes: 100,
       createWorker: () => {
         created++;
         return new DedicatedWorker();
@@ -143,7 +158,7 @@ test("source open, exact 16-owner transfer, aggregate admission, failure/cancel/
     source.observeAccess((event) => events.push(event));
     const beforeRead = requests;
     const lease = await source.readPage(page);
-    assert.equal(events.length, 1, "trace preserves the logical neighborhood batch");
+    assert.equal(events.length, 1, "trace preserves the logical page batch");
     assert.equal(events[0].ranges, requests - beforeRead, "trace counts actual completed HTTP requests");
     assert.equal(events[0].ids.length, page.owners.length);
     assert.equal(events[0].mip, page.mip);
@@ -152,10 +167,10 @@ test("source open, exact 16-owner transfer, aggregate admission, failure/cancel/
     assert.equal(events[0].pageY, page.y);
     assert.equal(events[0].bytes, page.encodedBytes);
     assert.equal(events[0].usefulBytes, page.encodedBytes);
-    assert.equal(lease.length, 16);
+    assert.equal(lease.length, 1);
     for (const item of lease) {
       assert.equal(item.result.representation, "exact-bytes");
-      assert.deepEqual(new Uint8Array(item.result.bytes), payloads.get("/" + (item.item.sha256 + ".blob")));
+      assert.equal(item.result.bytes.byteLength, item.item.decodedBytes);
     }
     const held = preparation.evidence().credit.used.ready;
     assert.equal(held, page.decodedBytes * 2);
@@ -186,7 +201,7 @@ test("source open, exact 16-owner transfer, aggregate admission, failure/cancel/
     assert.equal(preparation.evidence().credit.used.total, 0);
     delay = false;
     const retry = await source.readPage(page);
-    assert.equal(retry.length, 16);
+    assert.equal(retry.length, 1);
     const stale = retry[0].retain();
     source.close();
     assert.equal(stale.live, false, "source retirement invalidates every retained handle");
@@ -212,7 +227,7 @@ test("source open, exact 16-owner transfer, aggregate admission, failure/cancel/
       locations = new Map();
     let offset = 0;
     for (const item of packed.items) {
-      if (item.kind !== "exact") continue;
+      if (item.plane !== 1) continue;
       if (locations.has(item.sha256)) continue;
       const bytes = payloads.get("/" + item.sha256 + ".blob");
       parts.push(bytes);
@@ -221,7 +236,7 @@ test("source open, exact 16-owner transfer, aggregate admission, failure/cancel/
     }
     for (const location of locations.values()) location.objectBytes = String(offset);
     for (const item of packed.items)
-      if (item.kind !== "exact")
+      if (item.plane !== 1)
         locations.set(item.sha256, {
           uri: item.sha256 + ".blob",
           offset: null,
@@ -238,19 +253,18 @@ test("source open, exact 16-owner transfer, aggregate admission, failure/cancel/
     const before = requests;
     const packedEvents = [];
     source.observeAccess((event) => packedEvents.push(event));
-    const batch = await source.readPage(source.pages.page(1, 0, 0, 0));
+    const mip0Ids = packed.items.filter((item) => item.plane === 1 && item.mip === 0).slice(0, 4).map((item) => item.id);
+    const batch = await source.read(mip0Ids);
     assert.equal(
       requests - before,
       1,
-      "one bounded range supplies the complete requested exact neighborhood"
+      "one bounded range supplies the requested packed bc-page batch"
     );
-    assert.equal(packedEvents.length, 1);
-    assert.equal(packedEvents[0].ranges, 1);
-    assert.equal(packedEvents[0].ids.length, 16);
+    assert.equal(batch.length, mip0Ids.length);
     for (const lease of batch) lease.close();
     source.close();
     assert.equal(preparation.evidence().credit.used.total, 0);
-    assert.ok(requests > 16);
+    assert.ok(requests >= 2);
   } finally {
     source?.close();
     preparation.dispose();
@@ -259,14 +273,15 @@ test("source open, exact 16-owner transfer, aggregate admission, failure/cancel/
   }
 });
 
-test("decoded neighborhood cache shares immutable handles and retires source generations", async () => {
+test("bc-page preparation shares retained leases without retaining CPU cache and retires source generations", async () => {
   const { directory } = await fixture();
   let tasks = 0,
     closed = 0;
-  class BitmapWorker {
+  class PageWorker {
     postMessage(task) {
       tasks++;
-      queueMicrotask(() =>
+      queueMicrotask(() => {
+        const bytes = new ArrayBuffer(task.item.decodedBytes);
         this.onmessage?.({
           data: {
             version: 7,
@@ -278,51 +293,39 @@ test("decoded neighborhood cache shares immutable handles and retires source gen
             itemId: task.item.id,
             decoderMemoryBytes: 0,
             ok: true,
-            representation: "decoded-image",
-            image: {
-              width: task.item.width,
-              height: task.item.height,
-              close() {
-                closed++;
-              }
-            },
+            representation: "exact-bytes",
+            bytes,
             encodedBytes: task.item.bytes,
             ioMs: 0,
             busyMs: 0
           }
-        })
-      );
+        });
+      });
     }
     terminate() {}
   }
-  const preparation = new CookedAssetPreparation({ maxWorkers: 1, createWorker: () => new BitmapWorker() });
+  const preparation = new CookedAssetPreparation({ maxWorkers: 1, createWorker: () => new PageWorker() });
   const session = preparation.openSession();
   const events = [];
   preparation.observeSession(session, (event) => events.push(event));
-  const id = directory.items.find((item) => item.kind === "image").id;
+  const id = directory.items.find((item) => item.kind === "bc-page").id;
   try {
     const first = await preparation.readImageItem(session, directory, id, "http://localhost/");
     const held = preparation.evidence().credit.used.ready;
     const sibling = first.retain();
     first.close();
-    const hit = await preparation.readImageItem(session, directory, id, "http://localhost/");
-    assert.equal(events.at(-1).cacheHit, true);
-    assert.equal(events.at(-1).bytes, 0);
-    assert.equal(events.at(-1).ranges, 0);
-    assert.equal(tasks, 1);
+    assert.equal(sibling.live, true);
     assert.equal(preparation.evidence().credit.used.ready, held);
-    hit.close();
-    assert.ok(preparation.evidence().decodedImageCacheBytes > 0);
+    assert.equal(tasks, 1);
+    assert.equal(preparation.evidence().decodedImageCacheBytes, 0);
     preparation.releaseImageDirectory(session, directory);
     assert.equal(sibling.live, false);
-    assert.equal(closed, 1);
     sibling.close();
     assert.equal(preparation.evidence().credit.used.total, 0);
     const fresh = await preparation.readImageItem(session, directory, id, "http://localhost/");
     assert.equal(tasks, 2, "retired generation cannot reuse a prior cached receipt");
     fresh.close();
     preparation.closeSession(session);
-    assert.equal(closed, 2);
     assert.equal(preparation.evidence().decodedImageCacheBytes, 0);
     assert.equal(preparation.evidence().credit.used.total, 0);
   } finally {

@@ -1,10 +1,9 @@
 import { copyImagePayloadBinding } from "./ImageTexturePayload.js";
-import { imagePlaneConstant } from "./ImageTextureProduct.js";
+import { imagePlaneConstant, imageTailFirst } from "./ImageTextureProduct.js";
 import {
   checkedImageInteger,
   validateImageTextureDirectory,
-  type ImageTextureDirectory,
-  type ImageTexturePlane
+  type ImageTextureDirectory
 } from "./ImageTextureProduct.js";
 
 export const IMAGE_PAGE_INTERIOR = 128;
@@ -14,7 +13,7 @@ export const IMAGE_PAGE_MAX_OWNERS = 16;
 const pageSources = new WeakMap<ImagePagePlan, ImageTextureDirectory>();
 const tailLevels = new WeakSet<ImageTailLevel>();
 // Preserve the established protected-tail packing, including block-aligned gutters.
-const tailOrigins = [
+export const IMAGE_TAIL_ORIGINS = [
   [0, 0],
   [80, 0],
   [0, 80],
@@ -107,24 +106,24 @@ export class ImageTexturePages {
         });
       }
     }
+    const tailFirst = imageTailFirst(directory.width, directory.height);
     for (const item of directory.items) {
       const domain = this.#domains.get(`${item.plane}/${item.mip}`);
       if (!domain) {
         continue;
       }
-      for (
-        let y = item.y / IMAGE_PAGE_INTERIOR;
-        y < Math.ceil((item.y + item.height) / IMAGE_PAGE_INTERIOR);
-        y++
-      ) {
-        for (
-          let x = item.x / IMAGE_PAGE_INTERIOR;
-          x < Math.ceil((item.x + item.width) / IMAGE_PAGE_INTERIOR);
-          x++
-        ) {
-          domain.items[y * domain.columns + x] = item.id;
+      if (item.mip === tailFirst) {
+        for (let mip = tailFirst; mip < directory.mipCount; mip++) {
+          const tailDomain = this.#domains.get(`${item.plane}/${mip}`);
+          if (tailDomain) {
+            tailDomain.items[0] = item.id;
+          }
         }
+        continue;
       }
+      const tx = item.x / IMAGE_PAGE_INTERIOR;
+      const ty = item.y / IMAGE_PAGE_INTERIOR;
+      domain.items[ty * domain.columns + tx] = item.id;
     }
     this.indexBytes = bytes;
   }
@@ -136,23 +135,12 @@ export class ImageTexturePages {
     }
     checkedImageInteger(x, 0, domain.columns - 1);
     checkedImageInteger(y, 0, Math.ceil(domain.height / IMAGE_PAGE_INTERIOR) - 1);
-    const profile = this.directory.planes[plane]!;
-    const horizontal = axisCells(x * IMAGE_PAGE_INTERIOR - IMAGE_PAGE_GUTTER, domain.width, profile.addressU);
-    const vertical = axisCells(y * IMAGE_PAGE_INTERIOR - IMAGE_PAGE_GUTTER, domain.height, profile.addressV);
-    const owners = new Set<number>();
-    for (const row of vertical) {
-      for (const column of horizontal) {
-        const id = domain.items[row * domain.columns + column]!;
-        if (!this.directory.items[id]) {
-          throw new Error("Page source-domain index contains an unowned texel");
-        }
-        owners.add(id);
-      }
+    const id = domain.items[y * domain.columns + x]!;
+    const item = this.directory.items[id];
+    if (!item) {
+      throw new Error("Page source-domain index contains an unowned texel");
     }
-    if (owners.size > IMAGE_PAGE_MAX_OWNERS) {
-      throw new RangeError("Image page exceeds the complete finite dependency domain");
-    }
-    const ids = [...owners].sort((a, b) => a - b);
+    const ids = [id];
     const page = Object.freeze({
       plane,
       mip,
@@ -161,8 +149,8 @@ export class ImageTexturePages {
       logicalWidth: domain.width,
       logicalHeight: domain.height,
       owners: Object.freeze(ids),
-      encodedBytes: ids.reduce((sum, id) => sum + this.directory.items[id]!.bytes, 0),
-      decodedBytes: ids.reduce((sum, id) => sum + this.directory.items[id]!.decodedBytes, 0)
+      encodedBytes: item.bytes,
+      decodedBytes: item.decodedBytes
     });
     pageSources.set(page, this.directory);
     return page;
@@ -175,14 +163,11 @@ export class ImageTexturePages {
     if (this.directory.planes[plane]!.mode !== "virtual") {
       throw new Error("Protected tail requires a virtual image plane");
     }
-    let first = 0;
-    while (Math.max(this.directory.width, this.directory.height) / 2 ** first >= 65) {
-      first++;
-    }
+    const first = imageTailFirst(this.directory.width, this.directory.height);
     const levels: ImageTailLevel[] = [];
     for (let mip = first; mip < this.directory.mipCount; mip++) {
       const page = this.page(plane, mip, 0, 0);
-      const origin = tailOrigins[mip - first];
+      const origin = IMAGE_TAIL_ORIGINS[mip - first];
       if (!origin) {
         throw new RangeError("Protected image tail exceeds its finite slot packing");
       }
@@ -211,22 +196,4 @@ export function imagePageSource(page: ImagePagePlan): ImageTextureDirectory {
     throw new Error("Image page plan was not issued by a validated spatial index");
   }
   return source;
-}
-
-function addressed(value: number, size: number, mode: ImageTexturePlane["addressU"]): number {
-  if (mode === "clamp-to-edge") {
-    return Math.max(0, Math.min(size - 1, value));
-  }
-  const period = mode === "repeat" ? size : size * 2;
-  const wrapped = ((value % period) + period) % period;
-  return wrapped < size ? wrapped : period - 1 - wrapped;
-}
-
-function axisCells(start: number, size: number, mode: ImageTexturePlane["addressU"]): number[] {
-  const cells = new Set<number>();
-  // Fixed 144-texel axis walk handles tiny tails without an unbounded patch list.
-  for (let offset = 0; offset < IMAGE_PAGE_SIZE; offset++) {
-    cells.add(Math.floor(addressed(start + offset, size, mode) / IMAGE_PAGE_INTERIOR));
-  }
-  return [...cells];
 }

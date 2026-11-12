@@ -27,7 +27,10 @@ function fixture(read) {
   const materials = [0, 1, 2, 3].map((id) => {
     const material = {};
     const source = {
-      directory: { planes: [{ target: "bc7-rgb", mips: "runtime" }], items: [{ id, plane: 0, x: 0, y: 0 }] },
+      directory: {
+        planes: [{ mode: "resident", target: "bc7-rgb", mips: "runtime", constants: [null, null, null, 255] }],
+        items: [{ id, plane: 0, x: 0, y: 0 }]
+      },
       async read(ids, signal) {
         await read(id, signal);
         return [

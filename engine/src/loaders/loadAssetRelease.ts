@@ -215,9 +215,10 @@ export class AssetReleaseScene {
                   const directory = readImageTextureDirectory(
                     await this.release.read(id, 8 * 1024 ** 2, this.#abort.signal)
                   );
-                  const locations = new Map();
-                  for (const item of directory.items)
-                    locations.set(item.sha256, await this.release.location(item.sha256, this.#abort.signal));
+                  const locations = await this.release.locations(
+                    directory.items.map((item) => item.sha256),
+                    this.#abort.signal
+                  );
                   this.#abort.signal.throwIfAborted();
                   const source = ImageTextureSource.fromDirectory(id, this.release.url, directory, locations);
                   if (this.release.observeAccess) source.observeAccess(this.release.observeAccess);

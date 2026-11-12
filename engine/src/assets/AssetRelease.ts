@@ -205,6 +205,82 @@ export class AssetRelease {
     return Object.freeze({ ...location, uri: new URL(location.uri, this.url).href });
   }
 
+  async locations(
+    ids: readonly string[],
+    signal?: AbortSignal
+  ): Promise<Map<string, ReleaseBlobLocation>> {
+    this.#abort.signal.throwIfAborted();
+    signal?.throwIfAborted();
+    const byPrefix = new Map<string, string[]>();
+    const seen = new Set<string>();
+    for (const id of ids) {
+      checkedImageHash(id);
+      if (seen.has(id)) {
+        continue;
+      }
+      seen.add(id);
+      const prefix = id.slice(0, 2);
+      let group = byPrefix.get(prefix);
+      if (!group) {
+        group = [];
+        byPrefix.set(prefix, group);
+      }
+      group.push(id);
+    }
+    const result = new Map<string, ReleaseBlobLocation>();
+    const combined = AbortSignal.any([this.#abort.signal, ...(signal ? [signal] : [])]);
+    await Promise.all(
+      [...byPrefix].map(async ([prefix, group]) => {
+        let page = this.#pages.get(prefix);
+        if (!page) {
+          const entry = this.root.locatorPages[prefix];
+          if (!entry) throw new Error("Missing release blob prefix");
+          let pending = this.#pending.get(prefix);
+          if (!pending) {
+            pending = this.#io(async (bounded) => {
+              const response = await fetch(new URL(relativeUri(entry.uri), this.url), {
+                signal: bounded
+              });
+              const bytes = await boundedResponse(response, entry.bytes, entry.bytes);
+              this.#reads++;
+              this.#fetchedBytes += bytes.length;
+              if ((await imageTextureHash(bytes)) !== entry.id)
+                throw new Error("Release locator page hash mismatch");
+              const records = new ReleaseLocatorPage(bytes, prefix);
+              this.#abort.signal.throwIfAborted();
+              this.#locatorReads++;
+              while (
+                this.#pages.size &&
+                this.#metadataBytes + records.retainedBytes > this.#locatorCacheBytes
+              ) {
+                const key = this.#pages.keys().next().value!;
+                this.#metadataBytes -= this.#pages.get(key)!.retainedBytes;
+                this.#pages.delete(key);
+                this.#locatorEvictions++;
+              }
+              this.#metadataBytes += records.retainedBytes;
+              this.#pages.set(prefix, records);
+              return records;
+            }).finally(() => this.#pending.delete(prefix));
+            this.#pending.set(prefix, pending);
+          }
+          page = await waitFor(pending, combined);
+        } else {
+          this.#locatorHits++;
+          this.#pages.delete(prefix);
+          this.#pages.set(prefix, page);
+        }
+        combined.throwIfAborted();
+        for (const id of group) {
+          const location = page.get(id);
+          if (!location) throw new Error("Release dependency blob is missing");
+          result.set(id, Object.freeze({ ...location, uri: new URL(location.uri, this.url).href }));
+        }
+      })
+    );
+    return result;
+  }
+
   async read(
     id: string,
     maxBytes = 8 * 1024 ** 2,

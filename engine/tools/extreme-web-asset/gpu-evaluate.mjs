@@ -1,7 +1,7 @@
 import { CookedAssetPreparation } from "../../.test-dist/assets/codec/CookedAssetPreparation.js";
 import { ImageTextureSource } from "../../.test-dist/assets/ImageTextureSource.js";
 import { ImageTextureTranscoder, imageGpuFormat } from "../../.test-dist/gpu/ImageTextureTranscoder.js";
-import { imagePlaneConstant, imageTextureHash } from "../../.test-dist/assets/ImageTextureProduct.js";
+import { imagePlaneConstant, imageTailFirst, imageTextureHash } from "../../.test-dist/assets/ImageTextureProduct.js";
 import { LIGHTING_BRDF_TYPES_WGSL, LIGHTING_BRDF_MATH_WGSL } from "../../.test-dist/shaders/lighting_brdf.js";
 import { APPEARANCE_NORMAL_FILTER_WGSL } from "../../.test-dist/shaders/appearance_normal_filter.js";
 import { encodeMetricValues, MetricStripeEmitter } from "./metric-transport.mjs";
@@ -193,7 +193,8 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
       const started = performance.now();
       const source = await ImageTextureSource.open(url, hash, length, undefined, preparation);
       const prepareStart = performance.now();
-      await transcoder.prepare(source.directory.planes);
+      const needsTranscoder = source.directory.items.some((item) => item.kind === "image");
+      if (needsTranscoder) await transcoder.prepare(source.directory.planes);
       const pipelineWallMs = performance.now() - prepareStart;
       let firstResidentMipMs = null,
         gpuPreparationFenceWallMs = 0,
@@ -208,34 +209,39 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
           const plane = source.directory.planes[item.plane];
           if (plane.mips === "runtime")
             throw new Error("Delivery qualification requires the complete provided mip chain");
-          const pages = [];
-          if (plane.mode === "virtual") {
-            for (let y = item.y; y < item.y + item.height; y += 128)
-              for (let x = item.x; x < item.x + item.width; x += 128)
-                pages.push(source.pages.page(item.plane, item.mip, x / 128, y / 128));
-          } else pages.push(null);
-          for (const page of pages) {
-            const leases = page ? await source.readPage(page) : await source.read([item.id]);
-            const width = page ? 144 : item.width,
-              height = page ? 144 : item.height;
-            const block = plane.target === "r8" ? 1 : 4;
-            const size = [Math.ceil(width / block) * block, Math.ceil(height / block) * block];
-            const bytes =
-              (size[0] / block) *
-              (size[1] / block) *
-              (plane.target === "r8" ? 1 : plane.target === "bc4-r" ? 8 : 16);
-            const texture = device.createTexture({
-              size,
-              format: imageGpuFormat(plane.semantic),
-              usage: GPUTextureUsage.COPY_DST | GPUTextureUsage.TEXTURE_BINDING
-            });
+          const leases = await source.read([item.id]);
+          const width = item.width;
+          const height = item.height;
+          const block = plane.target === "r8" ? 1 : 4;
+          const size = [Math.ceil(width / block) * block, Math.ceil(height / block) * block];
+          const blockBytes = plane.target === "r8" ? 1 : plane.target === "bc4-r" ? 8 : 16;
+          const bytes = (size[0] / block) * (size[1] / block) * blockBytes;
+          const texture = device.createTexture({
+            size,
+            format: imageGpuFormat(plane.semantic),
+            usage: GPUTextureUsage.COPY_DST | GPUTextureUsage.TEXTURE_BINDING
+          });
+          if (item.kind === "bc-page") {
+            const fenceStart = performance.now();
+            try {
+              const payload = new Uint8Array(leases[0].result.bytes);
+              device.queue.writeTexture({ texture }, payload, { bytesPerRow: (size[0] / block) * blockBytes }, size);
+              await device.queue.onSubmittedWorkDone();
+              gpuPreparationFenceWallMs += performance.now() - fenceStart;
+              firstResidentMipMs ??= performance.now() - started;
+              uploadBytes += payload.byteLength;
+              finalVram += bytes;
+            } finally {
+              leases.forEach((lease) => lease.close());
+              texture.destroy();
+            }
+          } else {
             const cmd = command(device);
             const fenceStart = performance.now();
             try {
               const destination = { texture, mip: 0, layer: 0, x: 0, y: 0 };
-              const status = page
-                ? transcoder.recordPage(cmd, leases, page, destination)
-                : plane.target === "r8"
+              const status =
+                plane.target === "r8"
                   ? (transcoder.recordExact(cmd, leases[0], destination), "recorded")
                   : transcoder.record(cmd, leases[0], [destination]);
               if (status !== "recorded") throw new Error("Delivery cannot record one bounded owner");
@@ -417,9 +423,11 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
       const before = transcoder.evidence();
       const source = await ImageTextureSource.open(url, hash, length, undefined, preparation);
       const prepareStart = performance.now();
-      await transcoder.prepare(source.directory.planes);
+      const needsTranscoder = source.directory.items.some((item) => item.kind === "image");
+      if (needsTranscoder) await transcoder.prepare(source.directory.planes);
       const prepareMs = performance.now() - prepareStart;
       device.pushErrorScope("validation");
+      const tailFirst = imageTailFirst(source.directory.width, source.directory.height);
       let chunks = 0;
       const transport = new MetricStripeEmitter(emit);
       try {
@@ -483,25 +491,59 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
         for (const item of source.directory.items) {
           if (item.mip >= maximumMip) continue;
           const plane = source.directory.planes[item.plane];
-          const plan =
-            plane.mode === "virtual"
-              ? source.pages.page(item.plane, item.mip, Math.floor(item.x / 128), Math.floor(item.y / 128))
-              : null;
-          // Every VT page is evaluated, not merely each owner's top-left page.
-          const pages = plan ? [] : [null];
-          if (plan) {
-            for (let y = item.y; y < item.y + item.height; y += 128) {
-              for (let x = item.x; x < item.x + item.width; x += 128)
-                pages.push(source.pages.page(item.plane, item.mip, x / 128, y / 128));
+          const leases = await source.read([item.id]);
+          if (item.kind === "bc-page") {
+            const block = plane.target === "r8" ? 1 : 4;
+            const blockBytes = plane.target === "r8" ? 1 : plane.target === "bc4-r" ? 8 : 16;
+            const texture = device.createTexture({
+              size: [144, 144],
+              format: imageGpuFormat(plane.semantic),
+              usage: GPUTextureUsage.COPY_DST | GPUTextureUsage.TEXTURE_BINDING
+            });
+            try {
+              const payload = new Uint8Array(leases[0].result.bytes);
+              device.queue.writeTexture({ texture }, payload, { bytesPerRow: (144 / block) * blockBytes }, [144, 144]);
+              await device.queue.onSubmittedWorkDone();
+              const logicalSemantic =
+                item.plane === 0 ? (source.directory.logicalSemantic ?? plane.semantic) : plane.semantic;
+              const pageX = item.mip === tailFirst ? 0 : item.x - 8;
+              const pageY = item.mip === tailFirst ? 0 : item.y - 8;
+              for (let row = 0; row < 144; row += 32) {
+                const rows = Math.min(32, 144 - row);
+                const values = await sample(
+                  texture,
+                  144,
+                  144,
+                  logicalSemantic,
+                  0,
+                  row,
+                  rows,
+                  item.plane === 0 ? source.directory.channelMap : null,
+                  item.plane === 0 ? source.directory.channelMask : 15
+                );
+                if (!values.every(Number.isFinite)) throw new Error("Nonfinite final GPU material output");
+                await transport.add({
+                  plane: item.plane,
+                  mip: item.mip,
+                  x: pageX,
+                  y: pageY + row,
+                  width: 144,
+                  height: rows,
+                  semantic: logicalSemantic,
+                  valuesBase64: encodeMetricValues(values)
+                });
+                chunks++;
+              }
+            } finally {
+              for (const lease of leases) lease.close();
+              texture.destroy();
             }
-          }
-          for (const page of pages) {
-            const leases = page ? await source.readPage(page) : await source.read([item.id]);
+          } else {
             const cmd = command(device);
-            const count = !page && plane.mips === "runtime" ? source.directory.mipCount : 1;
+            const count = plane.mips === "runtime" ? source.directory.mipCount : 1;
             const textures = [];
-            let width = page ? 144 : item.width,
-              height = page ? 144 : item.height;
+            let width = item.width,
+              height = item.height;
             for (let mip = 0; mip < count; mip++) {
               textures.push({
                 width,
@@ -524,9 +566,8 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
               const inspect = (_encoder, _upload, mips) => {
                 logical = mips;
               };
-              const status = page
-                ? transcoder.recordPage(cmd, leases, page, destinations[0], inspect)
-                : plane.target === "r8"
+              const status =
+                plane.target === "r8"
                   ? (transcoder.recordExact(cmd, leases[0], destinations[0]), "recorded")
                   : transcoder.record(cmd, leases[0], destinations, inspect);
               if (status !== "recorded") throw new Error("Serial evaluator cannot fit a single image job");
@@ -551,9 +592,9 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
                   if (!values.every(Number.isFinite)) throw new Error("Nonfinite final GPU material output");
                   await transport.add({
                     plane: item.plane,
-                    mip: page ? item.mip : item.mip + mip,
-                    x: page ? page.x * 128 - 8 : item.x,
-                    y: (page ? page.y * 128 - 8 : item.y) + row,
+                    mip: item.mip + mip,
+                    x: item.x,
+                    y: item.y + row,
                     width: texture.width,
                     height: rows,
                     semantic: logicalSemantic,
@@ -590,8 +631,8 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
             },
             encodeDispatches: after.encodeDispatches - before.encodeDispatches,
             mipDispatches: after.mipDispatches - before.mipDispatches,
-            assemblyDispatches: after.assemblyDispatches - before.assemblyDispatches,
-            ownerUploads: after.ownerUploads - before.ownerUploads,
+            assemblyDispatches: 0,
+            ownerUploads: 0,
             scope:
               "offline host wall time including metric readback/RPC; shared slot retention is not GPU duration or whole-browser RSS"
           }

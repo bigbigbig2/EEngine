@@ -6,6 +6,7 @@ import { AssetCompilerStore, DEFAULT_ASSET_COMPILER_STORE } from "../../tools/as
 import { planAssetRelease } from "../../tools/asset-package-planner.mjs";
 import { writeReleaseLocators } from "../../.test-dist/assets/ReleaseLocator.js";
 import { imageRanges } from "../../.test-dist/assets/codec/ImageTextureDelivery.js";
+import { readImageTextureDirectory } from "../../.test-dist/assets/ImageTextureProduct.js";
 import { writeAssetSizeReport } from "../../tools/asset-size-accounting.mjs";
 
 const source = resolve(process.argv[2]),
@@ -23,6 +24,16 @@ const metadata = async (row) => {
   }
   return JSON.parse(bytes);
 };
+const readBinary = async (row) => {
+  const file = await open(join(source, row.uri), "r"),
+    bytes = Buffer.alloc(row.bytes);
+  try {
+    assert.equal((await file.read(bytes, 0, bytes.length, Number(row.offset))).bytesRead, bytes.length);
+  } finally {
+    await file.close();
+  }
+  return bytes;
+};
 const blobs = receipt.rows.map((row) => ({ ...row, affinity: row.id, order: 0 }));
 const inputs = new Map(blobs.map((blob) => [blob.id, blob]));
 for (const row of receipt.rows) {
@@ -36,7 +47,7 @@ for (const row of receipt.rows) {
       }
     });
   } else if (row.kind === "image-product") {
-    const product = await metadata(row);
+    const product = readImageTextureDirectory(await readBinary(row));
     for (const item of product.items) {
       const blob = inputs.get(item.sha256);
       blob.affinity = `${row.id}/${item.mip}/${item.x}/${item.y}`;

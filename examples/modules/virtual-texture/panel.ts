@@ -93,7 +93,7 @@ export const PANEL = {
       title: "VSM",
       expanded: false,
       controls: [
-        control("vsm"),
+        control("vsm", { value: false }),
         control("vsm-debug-view"),
         control("vsm-filter"),
         control("vsm-radius", { disabled: false }),
@@ -117,7 +117,7 @@ export const PANEL = {
       title: "Sun / sky",
       expanded: false,
       controls: [
-        { key: "ibl-updates", label: "Dynamic clear-sky IBL", kind: "boolean", value: true },
+        { key: "ibl-updates", label: "Dynamic clear-sky IBL", kind: "boolean", value: false },
         {
           key: "ibl-horizontal-step",
           label: "Horizontal probe step (m)",

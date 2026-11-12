@@ -1,11 +1,12 @@
 import { createHash } from "node:crypto";
 import { spawn } from "node:child_process";
-import { mkdir, mkdtemp, readFile, stat, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readdir, readFile, rm, stat, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { join, resolve } from "node:path";
+import { join, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 import { deflateSync } from "node:zlib";
 import { publishScenePackage } from "../../../engine/tools/extreme-web-asset/scene-package.mjs";
+import { verifyAssetRelease } from "../../../engine/tools/asset-package-planner.mjs";
 import { localAssetPaths } from "../../lib/local-asset-paths.mjs";
 
 const root = fileURLToPath(new URL("../../../", import.meta.url));
@@ -380,9 +381,6 @@ if (
   const source = createSceneGlb();
   await writeFile(sourcePath, source);
   const nativeWorkspace = await mkdtemp(join(tmpdir(), "eengine-sky-atmosphere-"));
-  if (/[^\x20-\x7e]/u.test(nativeWorkspace)) {
-    throw new Error(`Native Cook requires an ASCII temporary path; received ${nativeWorkspace}`);
-  }
   const nativeSource = join(nativeWorkspace, "mesa-commons.glb");
   const nativeCook = join(nativeWorkspace, "cook");
   const nativeStore = join(nativeWorkspace, "compiler-store");
@@ -407,6 +405,17 @@ if (
     }
   );
   const publication = await publishScenePackage(nativeCook, cookedAssets);
+  const { files: activeFiles } = await verifyAssetRelease(cookedAssets);
+  for (const subdirectory of ["locators", "shards"]) {
+    const directory = resolve(cookedAssets, subdirectory);
+    for (const entry of await readdir(directory, { withFileTypes: true })) {
+      if (!entry.isFile()) continue;
+      if (!activeFiles.has(`${subdirectory}/${entry.name}`)) {
+        const target = resolve(directory, entry.name);
+        if (target.startsWith(directory + sep)) await rm(target);
+      }
+    }
+  }
   const cooked = JSON.parse(await readFile(join(nativeCook, "cook-receipt.json"), "utf8"));
   const releaseRoot = JSON.parse(await readFile(join(cookedAssets, "release.json"), "utf8"));
   await writeFile(

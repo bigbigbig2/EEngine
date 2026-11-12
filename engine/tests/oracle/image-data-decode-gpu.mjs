@@ -38,7 +38,7 @@ export async function runImageDataDecodeGpu(device) {
     for (const semantic of ["data-rgb", "moment-xyz", "normal-xy"]) {
       const bytes = Uint8Array.from(atob(fixture), (value) => value.charCodeAt(0));
       const result = await decode({
-        version: 4, kind: "image-item", session: "numeric-decode", epoch: 1, task: 1,
+        version: 7, kind: "image-item", session: "numeric-decode", epoch: 1, task: 1,
         sourceRevision: "0".repeat(64), recipe: "1".repeat(64), baseUrl: location.href,
         item: {
           id: 0, plane: 0, mip: 0, x: 0, y: 0, width: 32, height: 16,

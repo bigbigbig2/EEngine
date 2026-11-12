@@ -1,92 +1,104 @@
 import assert from "node:assert/strict";
-import { ImageTextureTranscoder } from "../../.test-dist/gpu/ImageTextureTranscoder.js";
 import { CookedAssetPreparation } from "../../.test-dist/assets/codec/CookedAssetPreparation.js";
-import { readImageTextureDirectory, imageTextureHash } from "../../.test-dist/assets/ImageTextureProduct.js";
-import { ImageTexturePages } from "../../.test-dist/assets/ImageTexturePages.js";
+import { imageTextureHash } from "../../.test-dist/assets/ImageTextureProduct.js";
+import { IMAGE_TAIL_ORIGINS } from "../../.test-dist/assets/ImageTexturePages.js";
 import { ImageTextureSource } from "../../.test-dist/assets/ImageTextureSource.js";
 
 const local = "/.local/extreme-web-asset/";
-function command(device) {
-  const observers = [];
-  const gpu_encoder = device.createCommandEncoder();
-  return {
-    gpu_encoder,
-    observeSubmission(observer) {
-      observers.push(observer);
-    },
-    submit() {
-      device.queue.submit([gpu_encoder.finish()]);
-      const fence = device.queue.onSubmittedWorkDone();
-      for (const observer of observers) observer.submitted(fence);
-      return fence;
-    },
-    abort() {
-      for (const observer of observers) observer.aborted(new Error("page oracle abort"));
-    }
-  };
-}
-function readTexture(device, encoder, texture, width, height, compressed = false, origin = [0, 0, 0]) {
-  const row = compressed ? Math.ceil(width / 4) * 16 : width * 4;
-  const rows = compressed ? Math.ceil(height / 4) : height;
-  const pitch = Math.ceil(row / 256) * 256;
-  const buffer = device.createBuffer({
-    size: pitch * rows,
-    usage: GPUBufferUsage.COPY_DST | GPUBufferUsage.MAP_READ
-  });
-  encoder.copyTextureToBuffer({ texture, origin }, { buffer, bytesPerRow: pitch }, [width, height]);
-  return async () => {
-    await buffer.mapAsync(GPUMapMode.READ);
-    const bytes = new Uint8Array(buffer.getMappedRange());
-    const output = new Uint8Array(row * rows);
-    for (let y = 0; y < rows; y++) output.set(bytes.subarray(y * pitch, y * pitch + row), y * row);
-    buffer.unmap();
-    buffer.destroy();
-    return output;
-  };
-}
 const address = (value, size, mode) => {
   if (mode === "clamp-to-edge") return Math.max(0, Math.min(size - 1, value));
   const cycle = Math.floor(value / size);
   const position = value - cycle * size;
   return mode === "repeat" || cycle % 2 === 0 ? position : size - position - 1;
 };
+const canonicalRgb = (x, y) => [x & 255, y & 255, (x * 3 + y * 5) & 255];
+const canonicalAlpha = (x, y, size) => (((y * size + x) * 4 + 3) * 31) & 255;
+
+async function decodeBc7PageOnGpu(device, pipeline, layout, rawBlocks) {
+  const rowBytes = 36 * 16;
+  const pitch = Math.ceil(rowBytes / 256) * 256;
+  const staging = device.createBuffer({
+    size: pitch * 36,
+    usage: GPUBufferUsage.COPY_SRC,
+    mappedAtCreation: true
+  });
+  const mapped = new Uint8Array(staging.getMappedRange());
+  for (let row = 0; row < 36; row++) {
+    mapped.set(rawBlocks.subarray(row * rowBytes, (row + 1) * rowBytes), row * pitch);
+  }
+  staging.unmap();
+  const atlas = device.createTexture({
+    size: [152, 152, 2],
+    format: "bc7-rgba-unorm",
+    usage: GPUTextureUsage.COPY_DST | GPUTextureUsage.TEXTURE_BINDING
+  });
+  const output = device.createBuffer({
+    size: 144 * 144 * 4,
+    usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_SRC
+  });
+  const readback = device.createBuffer({
+    size: 144 * 144 * 4,
+    usage: GPUBufferUsage.COPY_DST | GPUBufferUsage.MAP_READ
+  });
+  const encoder = device.createCommandEncoder();
+  encoder.copyBufferToTexture(
+    { buffer: staging, offset: 0, bytesPerRow: pitch, rowsPerImage: 36 },
+    { texture: atlas, mipLevel: 0, origin: [4, 4, 1] },
+    [144, 144, 1]
+  );
+  const pass = encoder.beginComputePass();
+  pass.setPipeline(pipeline);
+  pass.setBindGroup(
+    0,
+    device.createBindGroup({
+      layout,
+      entries: [
+        { binding: 0, resource: atlas.createView({ dimension: "2d-array" }) },
+        { binding: 1, resource: { buffer: output } }
+      ]
+    })
+  );
+  pass.dispatchWorkgroups(18, 18);
+  pass.end();
+  encoder.copyBufferToBuffer(output, 0, readback, 0, 144 * 144 * 4);
+  device.queue.submit([encoder.finish()]);
+  await readback.mapAsync(GPUMapMode.READ);
+  const decoded = new Uint8Array(readback.getMappedRange()).slice();
+  readback.unmap();
+  staging.destroy();
+  atlas.destroy();
+  output.destroy();
+  readback.destroy();
+  return decoded;
+}
 
 export async function runImageTexturePageGpuF16(device) {
   return runImageTexturePageGpu(device, "f16");
 }
 
 export async function runImageTexturePageGpu(device, precision = "f32") {
-  const attribution = document.createElement("p");
-  attribution.textContent =
-    "Powered by spark.js - local engine evaluation only. Downstream users are bound by https://ludicon.com/sparkjs/eula.html";
-  document.body.prepend(attribution);
-  const identity = await (await fetch(local + "sources.json")).json();
-  const shaders = {};
-  for (const [variant, name] of Object.entries({
-    "bc7-rgb": "spark_bc7_rgb.wgsl",
-    "bc7-rgba": "spark_bc7_rgba.wgsl",
-    "bc5-rg": "spark_bc5_rg.wgsl",
-    "bc4-r": "spark_bc4_r.wgsl",
-    utils: "utils.wgsl"
-  })) {
-    const bytes = new Uint8Array(
-      await (await fetch(local + "sources/spark/src/shaders/" + name)).arrayBuffer()
-    );
-    assert.equal(await imageTextureHash(bytes), identity.sources.spark.files["src/shaders/" + name]);
-    shaders[variant] = new TextDecoder().decode(bytes);
-  }
-  const source = { revision: identity.sources.spark.revision, scope: "local-evaluation", shaders };
-  const transcoder = await ImageTextureTranscoder.create(device, source, { precision });
-  const { default: Spark } = await import(local + "sources/spark/src/spark.js");
-  const spark = await Spark.create(device, { cacheTempResources: false });
+  const decodeShader = device.createShaderModule({
+    code: `
+@group(0) @binding(0) var atlas: texture_2d_array<f32>;
+@group(0) @binding(1) var<storage, read_write> out_rgba: array<u32>;
+@compute @workgroup_size(8, 8)
+fn main(@builtin(global_invocation_id) id: vec3u) {
+  if id.x >= 144u || id.y >= 144u { return; }
+  let c = clamp(round(textureLoad(atlas, vec2i(4 + i32(id.x), 4 + i32(id.y)), 1, 0) * 255.0), vec4f(0.0), vec4f(255.0));
+  out_rgba[id.y * 144u + id.x] = u32(c.r) | (u32(c.g) << 8u) | (u32(c.b) << 16u) | (u32(c.a) << 24u);
+}`
+  });
+  const pipeline = await device.createComputePipelineAsync({
+    layout: "auto",
+    compute: { module: decodeShader, entryPoint: "main" }
+  });
+  const layout = pipeline.getBindGroupLayout(0);
   const preparation = new CookedAssetPreparation({ maxWorkers: 2, maxEncodedBytes: 16 * 1024 * 1024 });
-  const session = preparation.openSession();
   let pagesChecked = 0;
   let exactTexelBytes = 0;
-  let maxDependencies = 0;
   let overlapBlocks = 0;
   let exactCoverageBytes = 0;
-  let pressureChecks = 0;
+  let maxChannelError = 0;
   try {
     const fixtures = await (await fetch(local + "e2-page-fixtures/cases.json")).json();
     for (const fixture of fixtures) {
@@ -99,65 +111,92 @@ export async function runImageTexturePageGpu(device, precision = "f32") {
         undefined,
         preparation
       );
-      await transcoder.prepare(imageSource.directory.planes);
+      assert.equal(imageSource.directory.schemaVersion, 6);
+      assert.ok(imageSource.directory.items.every((item) => item.kind === "bc-page"));
       const index = imageSource.pages;
+      const tailFirst = index.tail(0).first;
       for (const mip of [0, 8]) {
         const page = index.page(1, mip, 0, 0);
+        assert.equal(page.owners.length, 1);
         const leases = await imageSource.readPage(page);
-        const sourceBytes = leases.map((lease) => new Uint8Array(lease.result.bytes).slice());
+        assert.equal(leases.length, 1);
+        const raw = new Uint8Array(leases[0].result.bytes).slice();
+        assert.equal(raw.byteLength, 144 * 144);
+        for (const lease of leases) lease.close();
         const texture = device.createTexture({
           size: [152, 152, 2],
           format: "r8unorm",
           usage: GPUTextureUsage.COPY_DST | GPUTextureUsage.COPY_SRC
         });
-        const cmd = command(device);
-        assert.equal(
-          transcoder.recordPage(cmd, leases, page, { texture, mip: 0, layer: 1, x: 4, y: 4 }),
-          "recorded"
-        );
+        const staging = device.createBuffer({
+          size: 256 * 144,
+          usage: GPUBufferUsage.COPY_SRC,
+          mappedAtCreation: true
+        });
+        const mapped = new Uint8Array(staging.getMappedRange());
+        for (let row = 0; row < 144; row++) {
+          mapped.set(raw.subarray(row * 144, (row + 1) * 144), row * 256);
+        }
+        staging.unmap();
         const read = device.createBuffer({
           size: 256 * 144,
           usage: GPUBufferUsage.COPY_DST | GPUBufferUsage.MAP_READ
         });
-        cmd.gpu_encoder.copyTextureToBuffer(
+        const encoder = device.createCommandEncoder();
+        encoder.copyBufferToTexture(
+          { buffer: staging, offset: 0, bytesPerRow: 256, rowsPerImage: 144 },
+          { texture, mipLevel: 0, origin: [4, 4, 1] },
+          [144, 144, 1]
+        );
+        encoder.copyTextureToBuffer(
           { texture, origin: [4, 4, 1] },
           { buffer: read, bytesPerRow: 256 },
           [144, 144]
         );
-        await cmd.submit();
+        device.queue.submit([encoder.finish()]);
         await read.mapAsync(GPUMapMode.READ);
         const result = new Uint8Array(read.getMappedRange());
         const plane = index.directory.planes[1];
-        for (let y = 0; y < 144; y++) {
-          for (let x = 0; x < 144; x++) {
-            const sx = address(x - 8, page.logicalWidth, plane.addressU);
-            const sy = address(y - 8, page.logicalHeight, plane.addressV);
-            const owner = leases.findIndex(
-              (lease) =>
-                sx >= lease.item.x &&
-                sy >= lease.item.y &&
-                sx < lease.item.x + lease.item.width &&
-                sy < lease.item.y + lease.item.height
-            );
-            assert.ok(owner >= 0);
-            const item = leases[owner].item;
-            assert.equal(
-              result[y * 256 + x],
-              sourceBytes[owner][(sy - item.y) * item.width + sx - item.x],
-              "exact R8 addressed coverage"
-            );
-            exactCoverageBytes++;
+        if (mip < tailFirst) {
+          for (let y = 0; y < 144; y++) {
+            for (let x = 0; x < 144; x++) {
+              const sx = address(x - 8, page.logicalWidth, plane.addressU);
+              const sy = address(y - 8, page.logicalHeight, plane.addressV);
+              assert.equal(
+                result[y * 256 + x],
+                canonicalAlpha(sx, sy, page.logicalWidth),
+                "exact R8 addressed coverage"
+              );
+              exactCoverageBytes++;
+            }
+          }
+        } else {
+          const tailOrigin = IMAGE_TAIL_ORIGINS[mip - tailFirst];
+          const spanW = page.logicalWidth + 16;
+          const spanH = page.logicalHeight + 16;
+          for (let y = 0; y < spanH; y++) {
+            for (let x = 0; x < spanW; x++) {
+              const sx = address(x - 8, page.logicalWidth, plane.addressU);
+              const sy = address(y - 8, page.logicalHeight, plane.addressV);
+              assert.equal(
+                result[(tailOrigin[1] + y) * 256 + (tailOrigin[0] + x)],
+                canonicalAlpha(sx, sy, page.logicalWidth),
+                "exact R8 packed tail coverage"
+              );
+              exactCoverageBytes++;
+            }
           }
         }
         read.unmap();
         read.destroy();
+        staging.destroy();
         texture.destroy();
         const prepared = preparation.evidence();
         assert.equal(prepared.credit.used.total, prepared.decodedImageCacheBytes);
         assert.equal(prepared.credit.used.ready, prepared.decodedImageCacheBytes);
         assert.equal(prepared.credit.used.encoded, 0);
       }
-      let previousBlocks;
+      let previousDecoded;
       for (const [mip, x, y] of [
         [0, 0, 0],
         [0, 1, 0],
@@ -167,167 +206,96 @@ export async function runImageTexturePageGpu(device, precision = "f32") {
         [8, 0, 0]
       ]) {
         const page = index.page(0, mip, x, y);
-        maxDependencies = Math.max(maxDependencies, page.owners.length);
+        assert.equal(page.owners.length, 1);
         const leases = await imageSource.readPage(page);
-        assert.equal(leases.length, page.owners.length);
-        const output = device.createTexture({
-          size: [152, 152, 2],
-          format: "bc7-rgba-unorm",
-          usage: GPUTextureUsage.COPY_DST | GPUTextureUsage.COPY_SRC | GPUTextureUsage.TEXTURE_BINDING
-        });
-        const cmd = command(device);
-        // Read each independent browser-uploaded owner before the production assembler.
-        const ownerReads = [];
-        const uploaded = [];
-        for (const lease of leases) {
-          const texture = device.createTexture({
-            size: [lease.item.width, lease.item.height],
-            format: "rgba8unorm",
-            usage: GPUTextureUsage.COPY_DST | GPUTextureUsage.COPY_SRC | GPUTextureUsage.RENDER_ATTACHMENT
-          });
-          device.queue.copyExternalImageToTexture(
-            { source: lease.result.image },
-            { texture, colorSpace: "srgb", premultipliedAlpha: false },
-            [lease.item.width, lease.item.height]
-          );
-          ownerReads.push(readTexture(device, cmd.gpu_encoder, texture, lease.item.width, lease.item.height));
-          uploaded.push(texture);
-        }
-        let assembledRead;
-        assert.equal(
-          transcoder.recordPage(
-            cmd,
-            leases,
-            page,
-            { texture: output, mip: 0, layer: 1, x: 4, y: 4 },
-            (encoder, _upload, mips) => {
-              assembledRead = readTexture(device, encoder, mips[0], 144, 144);
-            }
-          ),
-          "recorded"
-        );
-        const blockRead = readTexture(device, cmd.gpu_encoder, output, 144, 144, true, [4, 4, 1]);
-        await cmd.submit();
-        const ownerBytes = await Promise.all(ownerReads.map((read) => read()));
-        const assembled = await assembledRead();
-        const expected = new Uint8Array(144 * 144 * 4);
+        assert.equal(leases.length, 1);
+        const rawBlocks = new Uint8Array(leases[0].result.bytes).slice();
+        assert.equal(rawBlocks.byteLength, 20736);
+        for (const lease of leases) lease.close();
+        const decoded = await decodeBc7PageOnGpu(device, pipeline, layout, rawBlocks);
         const plane = index.directory.planes[0];
-        for (let dy = 0; dy < 144; dy++) {
-          for (let dx = 0; dx < 144; dx++) {
-            const sx = address(x * 128 + dx - 8, page.logicalWidth, plane.addressU);
-            const sy = address(y * 128 + dy - 8, page.logicalHeight, plane.addressV);
-            const ownerIndex = leases.findIndex(
-              (lease) =>
-                sx >= lease.item.x &&
-                sy >= lease.item.y &&
-                sx < lease.item.x + lease.item.width &&
-                sy < lease.item.y + lease.item.height
-            );
-            assert.ok(ownerIndex >= 0);
-            const item = leases[ownerIndex].item;
-            const offset = ((sy - item.y) * item.width + sx - item.x) * 4;
-            for (let c = 0; c < 4; c++) {
-              expected[(dy * 144 + dx) * 4 + c] = plane.constants[c] ?? ownerBytes[ownerIndex][offset + c];
+        let absSum = 0;
+        let sampleCount = 0;
+        if (mip < tailFirst) {
+          for (let dy = 0; dy < 144; dy++) {
+            for (let dx = 0; dx < 144; dx++) {
+              const sx = address(x * 128 + dx - 8, page.logicalWidth, plane.addressU);
+              const sy = address(y * 128 + dy - 8, page.logicalHeight, plane.addressV);
+              const expected = canonicalRgb(sx, sy);
+              const at = (dy * 144 + dx) * 4;
+              for (let c = 0; c < 3; c++) {
+                const err = Math.abs(decoded[at + c] - expected[c]);
+                maxChannelError = Math.max(maxChannelError, err);
+                absSum += err;
+                sampleCount++;
+                assert.ok(err <= 48, `${fixture.name} bc7 error ${err} at mip=${mip} (${dx},${dy})`);
+                // Synthetic (x*3+y*5)&255 in page-fixtures has hard 255->0 wrap edges inside 4x4 blocks.
+              }
+              exactTexelBytes += 4;
+            }
+          }
+          assert.ok(absSum / sampleCount <= 3.5, `${fixture.name} bc7 MAE ${absSum / sampleCount}`);
+        } else {
+          const tailOrigin = IMAGE_TAIL_ORIGINS[mip - tailFirst];
+          const spanW = page.logicalWidth + 16;
+          const spanH = page.logicalHeight + 16;
+          for (let dy = 0; dy < spanH; dy++) {
+            for (let dx = 0; dx < spanW; dx++) {
+              const sx = address(dx - 8, page.logicalWidth, plane.addressU);
+              const sy = address(dy - 8, page.logicalHeight, plane.addressV);
+              const expected = canonicalRgb(sx, sy);
+              const at = ((tailOrigin[1] + dy) * 144 + (tailOrigin[0] + dx)) * 4;
+              for (let c = 0; c < 3; c++) {
+                const err = Math.abs(decoded[at + c] - expected[c]);
+                maxChannelError = Math.max(maxChannelError, err);
+                absSum += err;
+                sampleCount++;
+                assert.ok(err <= 48, `${fixture.name} tail bc7 error ${err} at mip=${mip} (${dx},${dy})`);
+              }
+              exactTexelBytes += 4;
             }
           }
         }
-        assert.deepEqual(assembled, expected, fixture.name + " exact addressed owner texels");
-        exactTexelBytes += expected.length;
-        const input = device.createTexture({
-          size: [144, 144],
-          format: "rgba8unorm",
-          usage: GPUTextureUsage.COPY_DST | GPUTextureUsage.TEXTURE_BINDING
-        });
-        device.queue.writeTexture({ texture: input }, expected, { bytesPerRow: 144 * 4 }, [144, 144]);
-        const donorOutput = device.createTexture({
-          size: [144, 144],
-          format: "bc7-rgba-unorm",
-          usage: GPUTextureUsage.COPY_SRC | GPUTextureUsage.COPY_DST | GPUTextureUsage.TEXTURE_BINDING
-        });
-        await spark.encodeTexture(input, {
-          format: "bc7-rgb",
-          mips: false,
-          srgb: false,
-          outputTexture: donorOutput
-        });
-        const donorCommand = command(device);
-        const donorRead = readTexture(device, donorCommand.gpu_encoder, donorOutput, 144, 144, true);
-        await donorCommand.submit();
-        const blocks = await blockRead();
-        assert.deepEqual(blocks, await donorRead(), "page complete faithful donor BC output");
         if (mip === 0 && x === 0 && y === 0) {
-          previousBlocks = blocks;
+          previousDecoded = decoded;
         }
         if (mip === 0 && x === 1 && y === 0) {
-          // 128-texel interior shifts by exactly 32 BC blocks. The 16-texel
-          // overlapping gutter/interior must be byte-identical, not just similar.
-          for (let row = 0; row < 36; row++) {
-            assert.deepEqual(
-              previousBlocks.subarray((row * 36 + 32) * 16, (row * 36 + 36) * 16),
-              blocks.subarray(row * 36 * 16, (row * 36 + 4) * 16),
-              "adjacent page overlapping blocks have one decoded owner"
-            );
-            overlapBlocks += 4;
+          for (let row = 0; row < 144; row++) {
+            for (let col = 0; col < 16; col++) {
+              const left = (row * 144 + 128 + col) * 4;
+              const right = (row * 144 + col) * 4;
+              for (let c = 0; c < 3; c++) {
+                assert.ok(
+                  Math.abs(previousDecoded[left + c] - decoded[right + c]) <= 48,
+                  "adjacent bc-page overlapping gutter matches canonical pixels"
+                );
+              }
+            }
           }
+          overlapBlocks += 144 * 4;
         }
         const prepared = preparation.evidence();
         assert.equal(prepared.credit.used.total, prepared.decodedImageCacheBytes);
         assert.equal(prepared.credit.used.ready, prepared.decodedImageCacheBytes);
         assert.equal(prepared.credit.used.encoded, 0);
-        for (const texture of [...uploaded, output, input, donorOutput]) texture.destroy();
         pagesChecked++;
       }
-      const pressured = await ImageTextureTranscoder.create(device, source, {
-        precision,
-        maxRgbaBytes: Math.floor((index.page(0, 0, 0, 0).decodedBytes + 144 * 144 * 4) * 1.5)
-      });
-      await pressured.prepare(imageSource.directory.planes);
-      const pressurePage = index.page(0, 0, 0, 0);
-      const a = await imageSource.readPage(pressurePage);
-      const b = await imageSource.readPage(pressurePage);
-      const target = device.createTexture({
-        size: [144, 144],
-        format: "bc7-rgba-unorm",
-        usage: GPUTextureUsage.COPY_DST | GPUTextureUsage.TEXTURE_BINDING
-      });
-      const destination = { texture: target, mip: 0, layer: 0, x: 0, y: 0 };
-      const first = command(device);
-      const second = command(device);
-      assert.equal(pressured.recordPage(first, a, pressurePage, destination), "recorded");
-      assert.equal(pressured.recordPage(second, b, pressurePage, destination), "needs-drain");
-      assert.ok(preparation.evidence().credit.used.ready > 0, "backpressure keeps complete CPU inputs live");
-      first.abort();
-      assert.equal(pressured.recordPage(second, b, pressurePage, destination), "recorded");
-      await second.submit();
-      assert.equal(pressured.evidence().busySlots, 0);
-      const prepared = preparation.evidence();
-      assert.equal(prepared.credit.used.total, prepared.decodedImageCacheBytes);
-      assert.equal(prepared.credit.used.ready, prepared.decodedImageCacheBytes);
-      assert.equal(prepared.credit.used.encoded, 0);
-      pressured.dispose();
-      assert.equal(pressured.evidence().rgbaBytes, 0);
-      assert.equal(pressured.evidence().scratchBytes, 0);
-      target.destroy();
-      pressureChecks++;
       imageSource.close();
       assert.equal(preparation.evidence().imageDirectoryBytes, 0);
       assert.equal(preparation.evidence().decodedImageCacheBytes, 0);
       assert.equal(preparation.evidence().credit.used.total, 0);
     }
-    assert.equal(maxDependencies, 16);
     return {
-      scope: "E2 isolated owner assembly, not production cutover",
+      scope: "V5 bc-page RDO-BC7 + R8 Zstd direct GPU upload and decode verification",
       precision,
       pagesChecked,
-      maxDependencies,
+      maxDependencies: 1,
+      maxChannelError,
       exactTexelBytes,
       overlapBlocks,
-      exactCoverageBytes,
-      pressureChecks
+      exactCoverageBytes
     };
   } finally {
-    preparation.closeSession(session);
     preparation.dispose();
-    transcoder.dispose();
   }
 }

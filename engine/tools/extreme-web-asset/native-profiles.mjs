@@ -1,4 +1,8 @@
 export const qualityAnchors = Object.freeze({ high: 80, extreme: 50 });
+export const bcPageAnchors = Object.freeze({
+  high: Object.freeze({ uber: 4, lambda: 0.75, lookbackBytes: 64 }),
+  extreme: Object.freeze({ uber: 4, lambda: 0.5, lookbackBytes: 128 })
+});
 
 /** E0 native baseline arguments; input is already canonical, not an arbitrary source image. */
 export function nativeAvifArguments(semantic, quality, speed = 4) {

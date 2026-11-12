@@ -288,8 +288,10 @@ ${bankTextures.map((texture, slot) => `    case ${slot}u: { return image_texture
         () => virtual.atlasView,
         "texture_2d_array<f32>"
       );
+      const isColor = metadata?.planes[0]?.semantic.startsWith("color-") ?? false;
+      const maxAniso = filter === "linear" && isColor ? 8 : 1;
       const atlasSampler = resource(
-        `vt-sampler/${filter}`,
+        `vt-sampler/${filter}/${maxAniso}`,
         "VT clamped physical footprint",
         { sampler: { type: "filtering" } },
         () =>
@@ -299,7 +301,7 @@ ${bankTextures.map((texture, slot) => `    case ${slot}u: { return image_texture
             minFilter: filter,
             magFilter: filter,
             mipmapFilter: filter,
-            maxAnisotropy: filter === "linear" ? 8 : 1
+            maxAnisotropy: maxAniso
           }),
         "sampler"
       );
@@ -325,7 +327,7 @@ ${bankTextures.map((texture, slot) => `    case ${slot}u: { return image_texture
       }
       primarySample = `native_vt_sample(${table}, ${atlas}, ${atlasSampler}, material_base,
         ${offset + 2}u, u32(${levels}), u32(${tail}), ${samplerClass.value & 15}u,
-        ${filter === "linear"}, uv, dx, dy)`;
+        ${filter === "linear"}, ${maxAniso.toFixed(1)}, uv, dx, dy)`;
     }
     let valueExpression = "eengine_texture_ref_apply_routing(reference, value)";
     if (virtual) {

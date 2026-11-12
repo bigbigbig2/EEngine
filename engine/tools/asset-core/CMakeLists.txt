@@ -59,5 +59,5 @@ else()
 endif()
 
 if(WIN32)
-    target_link_libraries(eengine-asset-cooker PRIVATE Psapi)
+    target_link_libraries(eengine-asset-cooker PRIVATE Psapi Shell32)
 endif()

@@ -29,7 +29,7 @@ fn main() {
   // Odd/outside-domain coordinates exercise cooked repeat gutters as well as demand.
   let uv = vec2f(constants[${uvOffset}u], constants[${uvOffset + 1}u]);
   output[0] = native_vt_sample(page_table, atlas, filtering, 0u, 0u,
-    ${route.mips.length}u, ${route.tailFirst}u, 5u, true,
+    ${route.mips.length}u, ${route.tailFirst}u, 5u, true, 8.0,
     uv, vec2f(0.0001, 0.0), vec2f(0.0, 0.0001));
   let lookup = native_vt_lookup(page_table, 0u, 0u, ${route.mips.length}u,
     ${route.tailFirst}u, 0u, fract(uv));

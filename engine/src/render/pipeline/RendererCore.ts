@@ -3550,7 +3550,6 @@ export class Renderer {
           JSON.stringify(
             batch.observations.map((o) => [
               o.view.id,
-              ...o.state.camera.viewProjectionMatrix,
               o.scene.changeRevision,
               o.state.width,
               o.state.height,

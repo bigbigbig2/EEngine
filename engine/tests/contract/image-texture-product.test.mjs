@@ -31,14 +31,14 @@ test("bounded parallel canonical encoding preserves serial product bytes and set
   let active = 0,
     peak = 0;
   const sink = {
-    async encodeAvif(input) {
+    async encodeBcPage(input) {
       peak = Math.max(peak, ++active);
-      await new Promise((resolve) => setTimeout(resolve, input.width % 3));
+      await new Promise((resolve) => setTimeout(resolve, 2 + ((input.rgba[0] ?? 0) % 3)));
       active--;
-      return input.rgba.subarray(0, 4);
+      return { codec: "raw", bytes: input.rgba.slice(0, 20736) };
     },
     async put(identity) {
-      return `${identity}.avif`;
+      return `${identity}.blob`;
     }
   };
   const serial = await cookImageTexture(request, sink);
@@ -53,10 +53,10 @@ test("bounded parallel canonical encoding preserves serial product bytes and set
     cookImageTexture(request, {
       ...sink,
       encodeConcurrency: 4,
-      async encodeAvif(input) {
+      async encodeBcPage(input, target) {
         calls++;
         if (calls === 1) throw new Error("injected encode failure");
-        return sink.encodeAvif(input);
+        return sink.encodeBcPage(input, target);
       }
     }),
     /injected encode failure/
@@ -82,7 +82,7 @@ test("canonical tool identity invalidates a source recipe without changing decod
   await assert.rejects(cookImageTexture({ ...request, canonicalToolHash: "invalid" }, sink));
 });
 const base = {
-  schemaVersion: 5,
+  schemaVersion: 6,
   sourceRevision: hash,
   recipe: hash,
   width: 4,
@@ -118,9 +118,47 @@ const base = {
     }
   ]
 };
-test("schema5 roundtrip; rejects old product, holes, overlap, u64 wrap, and wrong semantic target", () => {
-  assert.deepEqual(readImageTextureDirectory(writeImageTextureDirectory(base)), base);
+test("schema6 OEIM binary roundtrip; rejects schema 5, holes, overlap, padding, u64 wrap, and wrong semantic target", () => {
+  const encoded = writeImageTextureDirectory(base);
+  assert.equal(new DataView(encoded.buffer, encoded.byteOffset, encoded.byteLength).getUint32(0, true), 0x4d49454f);
+  assert.equal(new DataView(encoded.buffer, encoded.byteOffset, encoded.byteLength).getUint32(4, true), 6);
+  assert.deepEqual(readImageTextureDirectory(encoded), base);
+  const virtualDir = {
+    schemaVersion: 6,
+    sourceRevision: hash,
+    recipe: hash,
+    width: 129,
+    height: 129,
+    mipCount: 8,
+    quality: "high",
+    planes: [
+      {
+        semantic: "color-rgb",
+        mode: "virtual",
+        mips: "provided",
+        target: "bc7-rgb",
+        addressU: "repeat",
+        addressV: "mirror-repeat",
+        alphaScales: [],
+        constants: [null, null, null, 255]
+      }
+    ],
+    items: [
+      { id: 0, plane: 0, mip: 0, x: 0, y: 0, width: 144, height: 144, kind: "bc-page", codec: "zstd", bytes: 4200, decodedBytes: 20736, sha256: hash },
+      { id: 1, plane: 0, mip: 0, x: 128, y: 0, width: 144, height: 144, kind: "bc-page", codec: "zstd", bytes: 4200, decodedBytes: 20736, sha256: hash },
+      { id: 2, plane: 0, mip: 0, x: 0, y: 128, width: 144, height: 144, kind: "bc-page", codec: "zstd", bytes: 4200, decodedBytes: 20736, sha256: hash },
+      { id: 3, plane: 0, mip: 0, x: 128, y: 128, width: 144, height: 144, kind: "bc-page", codec: "zstd", bytes: 4200, decodedBytes: 20736, sha256: hash },
+      { id: 4, plane: 0, mip: 1, x: 0, y: 0, width: 144, height: 144, kind: "bc-page", codec: "raw", bytes: 20736, decodedBytes: 20736, sha256: hash }
+    ]
+  };
+  assert.deepEqual(readImageTextureDirectory(writeImageTextureDirectory(virtualDir)), virtualDir);
+  assert.throws(() => validateImageTextureDirectory({ ...virtualDir, items: virtualDir.items.slice(0, 4) }), /tail/);
+  assert.throws(
+    () => validateImageTextureDirectory({ ...virtualDir, items: [virtualDir.items[0], virtualDir.items[0], ...virtualDir.items.slice(2)] }),
+    /item IDs|grid/
+  );
   for (const mutate of [
+    (d) => (d.schemaVersion = 5),
     (d) => (d.schemaVersion = 3),
     (d) => (d.planes[0].target = "bc7-rgb"),
     (d) => (d.planes[0].constants[2] = 1),
@@ -211,7 +249,10 @@ test("provided canonical owner domains split without overlap; exact coverage byt
       exactCoverage: inputs
     },
     {
-      encodeAvif: async () => new Uint8Array([1]),
+      encodeBcPage: async (input, target) => ({
+        codec: "raw",
+        bytes: input.rgba.slice(0, target === "bc4-r" ? 10368 : 20736)
+      }),
       put: async (h, b, k) => {
         payloads.push({ bytes: b, kind: k });
         return h;
@@ -219,7 +260,9 @@ test("provided canonical owner domains split without overlap; exact coverage byt
     }
   );
   validateImageTextureDirectory(result.directory);
-  assert.equal(result.directory.items.filter((i) => i.mip === 0 && i.plane === 0).length, 2);
+  const mip0 = result.directory.items.filter((i) => i.mip === 0 && i.plane === 0);
+  assert.equal(mip0.length, 2);
+  assert.ok(mip0.every((i) => i.kind === "bc-page" && i.width === 144 && i.height === 144));
   assert.equal(result.directory.planes[1].mode, "resident");
   assert.deepEqual(
     [...payloads.find((p) => p.kind === "exact").bytes],
@@ -228,7 +271,8 @@ test("provided canonical owner domains split without overlap; exact coverage byt
 });
 test("native generated AVIF metadata is admitted; malformed size, CICP and transform rejected", async () => {
   const path = new URL("../../../.local/extreme-web-asset/e1-fixtures/normal-xy-high/", import.meta.url);
-  const d = JSON.parse(await readFile(new URL("directory.json", path), "utf8"));
+  const rawDir = await readFile(new URL("directory.json", path));
+  const d = rawDir[0] === 0x7b ? JSON.parse(rawDir.toString("utf8")) : readImageTextureDirectory(new Uint8Array(rawDir));
   const item = d.items[0];
   const bytes = new Uint8Array(await readFile(new URL(item.sha256 + ".blob", path)));
   validateImageAvif(bytes, item, "normal-xy");

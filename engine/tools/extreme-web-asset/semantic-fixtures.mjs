@@ -20,7 +20,7 @@ const build = JSON.parse(await readFile(join(root,".local/extreme-web-asset/nati
 const record = build.binaries["avifdec.exe"], decoder = resolve(root,record.path);
 if (hash(await readFile(decoder)) !== record.sha256) throw new Error("Independent decoder identity mismatch");
 const png = join(output,"reference.png");
-const decoded = spawnSync(decoder,[join(output,product.directory.items[0].uri),png],{encoding:"utf8",windowsHide:true});
+const decoded = spawnSync(decoder,[join(output,`${product.directory.items[0].sha256}.blob`),png],{encoding:"utf8",windowsHide:true});
 if (decoded.status !== 0) throw new Error(decoded.stderr);
 const sharp = createRequire(join(root,".local/offline-cook-deps/package.json"))("sharp");
 const { data,info } = await sharp(await readFile(png)).ensureAlpha().raw().toBuffer({resolveWithObject:true});

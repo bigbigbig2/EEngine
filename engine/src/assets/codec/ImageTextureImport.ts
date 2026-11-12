@@ -111,12 +111,23 @@ export async function importImageTexture(task: ImageTextureImportTask): Promise<
     }
     const decodeMs = performance.now() - started;
     const inputs: CanonicalImageMip[] = imported ?? [{ width, height, rgba }];
-    let semantic = task.semantic;
+    const semantic = task.semantic;
     if (semantic === "normal-xy") {
-      for (let at = 2; at < rgba.length; at += 4) {
-        if (rgba[at]! < 128) {
-          semantic = "moment-xyz";
-          break;
+      for (const mip of inputs) {
+        for (let at = 0; at < mip.rgba.length; at += 4) {
+          const x = (mip.rgba[at]! * 2) / 255 - 1;
+          const y = (mip.rgba[at + 1]! * 2) / 255 - 1;
+          const z = Math.max(0, (mip.rgba[at + 2]! * 2) / 255 - 1);
+          const length = Math.hypot(x, y, z);
+          if (length <= 1e-12) {
+            mip.rgba[at] = 128;
+            mip.rgba[at + 1] = 128;
+            mip.rgba[at + 2] = 255;
+          } else {
+            mip.rgba[at] = Math.round(((x / length) * 0.5 + 0.5) * 255);
+            mip.rgba[at + 1] = Math.round(((y / length) * 0.5 + 0.5) * 255);
+            mip.rgba[at + 2] = Math.round(((z / length) * 0.5 + 0.5) * 255);
+          }
         }
       }
     }
@@ -137,11 +148,15 @@ export async function importImageTexture(task: ImageTextureImportTask): Promise<
         for (let at = 0; at < input.rgba.length; at += 4) {
           const x = (input.rgba[at]! * 2) / 255 - 1;
           const y = (input.rgba[at + 1]! * 2) / 255 - 1;
-          const z = (input.rgba[at + 2]! * 2) / 255 - 1;
+          const z = Math.max(0, (input.rgba[at + 2]! * 2) / 255 - 1);
           const length = Math.hypot(x, y, z);
-          if (z < 0 || length === 0) throw new Error("Normal XY cannot discard this hemisphere/direction");
-          input.rgba[at] = Math.round(((x / length) * 0.5 + 0.5) * 255);
-          input.rgba[at + 1] = Math.round(((y / length) * 0.5 + 0.5) * 255);
+          if (length <= 1e-12) {
+            input.rgba[at] = 128;
+            input.rgba[at + 1] = 128;
+          } else {
+            input.rgba[at] = Math.round(((x / length) * 0.5 + 0.5) * 255);
+            input.rgba[at + 1] = Math.round(((y / length) * 0.5 + 0.5) * 255);
+          }
           input.rgba[at + 2] = 0;
         }
       }

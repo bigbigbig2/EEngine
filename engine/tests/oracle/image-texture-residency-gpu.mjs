@@ -2,7 +2,6 @@ import assert from "node:assert/strict";
 import { ImageTextureSource } from "../../.test-dist/assets/ImageTextureSource.js";
 import { imageTextureHash } from "../../.test-dist/assets/ImageTextureProduct.js";
 import { CookedAssetPreparation } from "../../.test-dist/assets/codec/CookedAssetPreparation.js";
-import { ImageTextureTranscoder } from "../../.test-dist/gpu/ImageTextureTranscoder.js";
 import { TextureResidency } from "../../.test-dist/gpu/TextureResidency.js";
 import { VirtualTextureResidency } from "../../.test-dist/gpu/VirtualTextureResidency.js";
 import { GraphicsContext } from "../../.test-dist/gpu/GraphicsContext.js";
@@ -166,7 +165,9 @@ export async function runImageTextureResidencyGpu(device) {
       sources.push(source);
       const texture = Texture.fromImageSource(source);
       const material = new StandardMaterial();
-      material.texture_albedo = texture;
+      if (source.directory.logicalSemantic === "data-rgb") material.texture_orm = texture;
+      else if (source.directory.logicalSemantic === "normal-xy") material.texture_normal = texture;
+      else material.texture_albedo = texture;
       const publication = GPUCommandContext.create(graphics, "Renderer/GpuRenderWorld/residency-transaction");
       const stage = residency.stage([material], publication);
       await residency.uploadImages(stage.materials, publication, batch);
@@ -175,7 +176,12 @@ export async function runImageTextureResidencyGpu(device) {
       const builder = new AppearanceGraphBuilder();
       const uv = builder.input("uv0", 2, "surface", undefined, "uv0");
       const sampled = builder.texture(snapshotAppearanceTexture(texture, "linear-rgb"), uv);
-      builder.output("value", sampled);
+      builder.output(
+        "value",
+        source.directory.logicalSemantic === "data-rgb"
+          ? builder.combine(builder.swizzle(sampled, [0, 1, 2]), builder.constant(1))
+          : sampled
+      );
       const graph = compileAppearanceGraph(builder.build());
       const bindings = createNativeMaterialBindings({
         graph,
@@ -275,9 +281,9 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
     }
     const virtualSource = await openSource(preparation, "e2-page-fixtures/npot-385-repeat");
     sources.push(virtualSource);
-    // Abort while a hidden writer owns a tail destination. The reservation must
-    // remain unavailable until that callback exits, even if no submit occurred.
-    const cancelledOwner = new VirtualTextureResidency(graphics, await graphics.prepareImageTranscoder());
+    // Abort while bootstrap awaits source.readPage. The reservation must
+    // remain unavailable until that IO exits, even if no submit occurred.
+    const cancelledOwner = new VirtualTextureResidency(graphics);
     await cancelledOwner.ready;
     const cancelledPublication = GPUCommandContext.create(
       graphics,
@@ -292,21 +298,19 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
     const resumed = new Promise((resolve) => {
       resume = resolve;
     });
-    const cancelledBootstrap = cancelledOwner.bootstrap(
-      virtualSource,
-      cancelledPublication,
-      async (record) => {
-        enter();
-        await resumed;
-        await batch(record);
-      }
-    );
+    const origReadPage = virtualSource.readPage.bind(virtualSource);
+    virtualSource.readPage = async (plan, signal, priority) => {
+      enter();
+      await resumed;
+      return origReadPage(plan, signal, priority);
+    };
+    const cancelledBootstrap = cancelledOwner.bootstrap(virtualSource, cancelledPublication);
     const cancelled = cancelledBootstrap.then(
       () => {
         throw new Error("Cancelled bootstrap unexpectedly published");
       },
       (error) => {
-        assert.ok(/cancelled/.test(String(error)));
+        assert.ok(/cancelled|abort/i.test(String(error)));
       }
     );
     await entered;
@@ -314,6 +318,7 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
     assert.equal(cancelledOwner.sourceCount, 1, "in-flight tail destination remains quarantined");
     resume();
     await cancelled;
+    virtualSource.readPage = origReadPage;
     await cancelledOwner.release(virtualSource, Promise.resolve());
     assert.equal(cancelledOwner.sourceCount, 0);
     const retryPublication = GPUCommandContext.create(
@@ -321,7 +326,7 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
       "Renderer/GpuRenderWorld/residency-transaction"
     );
     cancelledOwner.stage(virtualSource, retryPublication);
-    await cancelledOwner.bootstrap(virtualSource, retryPublication, batch);
+    await cancelledOwner.bootstrap(virtualSource, retryPublication);
     retryPublication.finish();
     await retryPublication.gpuDone;
     assert.equal(cancelledOwner.evidence().pinned, 2);

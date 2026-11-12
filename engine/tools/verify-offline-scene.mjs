@@ -6,6 +6,7 @@ import { verifyAssetRelease } from "./asset-package-planner.mjs";
 import { runGeometryWorkers, offlineWorkerCount } from "./offline-geometry-worker-pool.mjs";
 import { readReleaseExtent } from "./offline-release-reader.mjs";
 import { readInstanceProduct } from "../.test-dist/assets/InstanceProduct.js";
+import { readImageTextureDirectory } from "../.test-dist/assets/ImageTextureProduct.js";
 
 export async function verifyOfflineScene(directory, { workers, ioConcurrency = 4, onProgress, signal } = {}) {
   directory = resolve(directory);
@@ -54,13 +55,14 @@ export async function verifyOfflineScene(directory, { workers, ioConcurrency = 4
     }
   }
   for (const row of rows.filter((row) => row.kind === "image-product")) {
-    const product = await json(row.id);
+    const product = readImageTextureDirectory(await read(row.id, 8 * 1024 ** 2));
     for (const item of product.items) {
       const encoded = await read(item.sha256, 4 * 1024 ** 2);
-      if (item.kind === "exact") {
+      if (item.kind === "exact" || item.kind === "bc-page") {
         const bytes = item.codec === "zstd" ? zstdDecompressSync(encoded) : encoded;
         assert.equal(bytes.length, item.decodedBytes);
-        counts.exactBytes += bytes.length;
+        if (item.kind === "exact") counts.exactBytes += bytes.length;
+        else counts.imageItems++;
       } else counts.imageItems++;
     }
   }

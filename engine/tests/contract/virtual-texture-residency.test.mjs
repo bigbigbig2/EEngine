@@ -22,6 +22,7 @@ async function source(width = 1045, height = 133) {
     inputs.push({ width: w, height: h, rgba: Uint8Array.from({ length: w * h * 4 }, (_, at) => at % 251) });
     if (w === 1 && h === 1) break;
   }
+  const payloads = new Map();
   const { directory } = await cookImageTexture(
     {
       semantic: "scalar-r",
@@ -34,25 +35,39 @@ async function source(width = 1045, height = 133) {
       addressU: "repeat",
       addressV: "repeat"
     },
-    { encodeAvif: async () => new Uint8Array([1]), put: async (hash) => hash + ".avif" }
+    {
+      encodeBcPage: async (input, target) => ({
+        codec: "raw",
+        bytes: input.rgba.slice(0, target === "bc4-r" ? 10368 : 20736)
+      }),
+      put: async (hash, bytes) => {
+        payloads.set(hash, bytes.slice());
+        return hash + ".blob";
+      }
+    }
   );
   const pages = new ImageTexturePages({
     ...directory,
     planes: directory.planes.map((plane) => ({ ...plane, addressU: "repeat", addressV: "repeat" }))
   });
   const reads = [],
+    readBatches = [],
     leases = [];
   return {
     directory: pages.directory,
     pages,
     reads,
+    readBatches,
     leases,
-    async readPage(plan, signal) {
+    async read(itemIds, signal) {
       signal?.throwIfAborted();
-      reads.push(plan);
-      const result = plan.owners.map((id) => {
+      readBatches.push([...itemIds]);
+      return itemIds.map((id) => {
+        const item = directory.items[id];
+        const bytes = payloads.get(item.sha256).slice().buffer;
         const lease = {
-          item: directory.items[id],
+          item,
+          result: { representation: "exact-bytes", bytes },
           closed: false,
           close() {
             this.closed = true;
@@ -61,21 +76,16 @@ async function source(width = 1045, height = 133) {
         leases.push(lease);
         return lease;
       });
-      return result;
+    },
+    async readPage(plan, signal) {
+      signal?.throwIfAborted();
+      reads.push(plan);
+      return this.read(plan.owners, signal);
     }
   };
 }
 function fixture(cold) {
   const loss = deferred();
-  const transcoder = {
-    async prepare() {},
-    recordTailLevel() {
-      return "recorded";
-    },
-    recordPage() {
-      return "recorded";
-    }
-  };
   const textures = [];
   const graphics = {
     instrumentation: new RendererInstrumentation(),
@@ -133,6 +143,7 @@ function fixture(cold) {
       createShaderModule: () => ({ getCompilationInfo: async () => ({ messages: [] }) }),
       createComputePipelineAsync: async () => ({}),
       queue: {
+        writeBuffer() {},
         writeTexture({ texture }, values) {
           texture.words?.set(values);
         },
@@ -165,8 +176,9 @@ function fixture(cold) {
           if (to.texture.words) {
             const [width, height] = extent;
             const [x, y] = to.origin;
+            const offset = from.offset ?? 0;
             for (let row = 0; row < height; row++) {
-              const source = new Uint32Array(from.buffer.bytes, row * from.bytesPerRow, width * 2);
+              const source = new Uint32Array(from.buffer.bytes, offset + row * from.bytesPerRow, width * 2);
               to.texture.words.set(source, ((y + row) * 1024 + x) * 2);
             }
           }
@@ -204,22 +216,19 @@ function fixture(cold) {
     graphics,
     command,
     textures,
-    source: cold,
-    transcoder,
-    batch: async (record) => record(command())
+    source: cold
   };
 }
 
-// Structural scheduler checks only. Real image assembly/BC sampling stays in the
-// new image GPU oracles, run as a complete matrix in E5.
+// Structural scheduler, Baked Fallback page table, and batching checks.
 test("new image VT keeps query demand fair under primary pressure", async () => {
   const cold = await source(2048, 2048);
   const f = fixture(cold);
-  const vt = new VirtualTextureResidency(f.graphics, f.transcoder, { scalarBytes: 2654208 });
+  const vt = new VirtualTextureResidency(f.graphics, { scalarBytes: 2654208 });
   try {
     const command = f.command();
     vt.stage(cold, command);
-    await vt.bootstrap(cold, command, f.batch);
+    await vt.bootstrap(cold, command);
     command.finish();
     command.complete();
     const pages = vt.snapshot.filter((page) => page && !page.pinned);
@@ -253,16 +262,19 @@ test("new image VT keeps query demand fair under primary pressure", async () => 
 test("new image VT hidden tail abort waits for its producer and retires ready leases", async () => {
   const cold = await source();
   const f = fixture(cold);
-  const vt = new VirtualTextureResidency(f.graphics, f.transcoder);
+  const vt = new VirtualTextureResidency(f.graphics);
   const entered = deferred(),
     finish = deferred();
   try {
     const command = f.command();
     vt.stage(cold, command);
-    const pending = vt.bootstrap(cold, command, async () => {
+    const readPage = cold.readPage.bind(cold);
+    cold.readPage = async (plan, signal, priority) => {
       entered.resolve();
       await finish.promise;
-    });
+      return readPage(plan, signal, priority);
+    };
+    const pending = vt.bootstrap(cold, command);
     await entered.promise;
     command.abort();
     await tick();
@@ -281,37 +293,62 @@ test("new image VT hidden tail abort waits for its producer and retires ready le
   }
 });
 
-test("new image VT NPOT parent closure and failed encoder return free slots", async () => {
+test("new image VT NPOT baked fallback straddle, coalesced table propagation, and abort rollback", async () => {
   const cold = await source();
   const f = fixture(cold);
-  const vt = new VirtualTextureResidency(f.graphics, f.transcoder);
+  const vt = new VirtualTextureResidency(f.graphics);
   try {
     const boot = f.command();
     const route = vt.stage(cold, boot).get(0);
-    await vt.bootstrap(cold, boot, f.batch);
+    await vt.bootstrap(cold, boot);
     boot.finish();
     boot.complete();
     await tick();
     const page = vt.snapshot[route.mips[2].base + 2];
+    const fineLeft = vt.snapshot[route.mips[2].base];
+    const coarseLeft = vt.snapshot[route.mips[3].base];
+    const tail = vt.snapshot[route.mips[5].base];
     assert.deepEqual(page.parents, [
       route.mips[3].base,
       route.mips[3].base + 1,
       route.mips[4].base,
       route.mips[5].base
     ]);
-    vt.observe({ frame: 1, view: 0, snapshot: vt.snapshot, wanted: [page.id], used: [] });
+    assert.equal(vt.table.words[page.id * 2], tail.slot);
+    assert.equal((vt.table.words[page.id * 2 + 1] >>> 24) & 0x7f, 5);
+    assert.equal(vt.table.words[page.id * 2 + 1] >>> 31, 0);
+    // Upload coarseLeft (mip 3, x=0): fineLeft gets direct fallback to coarseLeft (straddle=0),
+    // while page (mip 2, x=2) straddles coarseLeft + coarseRight so it retains tail with straddle=1.
+    vt.observe({ frame: 1, view: 0, snapshot: vt.snapshot, wanted: [coarseLeft.id], used: [] });
+    await tick();
+    const uploadCoarse = f.command();
+    vt.prepareFrame(uploadCoarse, 2, "");
+    vt.encodeUploads(uploadCoarse);
+    uploadCoarse.finish();
+    uploadCoarse.complete();
+    await tick();
+    assert.equal(vt.table.words[fineLeft.id * 2], coarseLeft.slot);
+    assert.equal((vt.table.words[fineLeft.id * 2 + 1] >>> 24) & 0x7f, 3);
+    assert.equal(vt.table.words[fineLeft.id * 2 + 1] >>> 31, 0);
+    assert.equal(vt.table.words[page.id * 2], tail.slot);
+    assert.equal(vt.table.words[page.id * 2 + 1] >>> 31, 1);
+    const shadowBeforeAbort = vt.table.words.slice();
+    // Now observe fine page and verify abort rolls back slot, mappingGeneration, and tableShadow.
+    vt.observe({ frame: 3, view: 0, snapshot: vt.snapshot, wanted: [page.id], used: [] });
     await tick();
     const command = f.command();
-    vt.prepareFrame(command, 2, "");
+    vt.prepareFrame(command, 4, "");
     const pool = [...vt.pools.values()][0];
     const before = pool.free.length;
-    f.transcoder.recordPage = () => {
-      throw new Error("controlled image encoding failure");
-    };
-    assert.throws(() => vt.encodeUploads(command), /controlled image/);
+    const revisionBefore = vt.mappingGeneration();
+    vt.encodeUploads(command);
+    assert.equal(vt.mappingGeneration(command), revisionBefore + 1);
     command.abort();
     assert.equal(pool.free.length, before);
-    assert.equal(vt.mappingGeneration(), 1);
+    assert.equal(vt.mappingGeneration(), revisionBefore);
+    assert.equal(vt.tableShadow[page.id * 2], shadowBeforeAbort[page.id * 2]);
+    assert.equal(vt.tableShadow[page.id * 2 + 1], shadowBeforeAbort[page.id * 2 + 1]);
+    assert.equal(page.slot, 0xffffffff);
   } finally {
     vt.destroy();
     f.graphics.instrumentation.destroy();
@@ -319,22 +356,22 @@ test("new image VT NPOT parent closure and failed encoder return free slots", as
   }
 });
 
-test("dispatched image loads survive transient feedback and cancel on a new view", async () => {
+test("dispatched image loads survive transient feedback, batch up to 16, and cancel on a new view", async () => {
   const cold = await source(2048, 2048);
   const f = fixture(cold);
-  const vt = new VirtualTextureResidency(f.graphics, f.transcoder);
+  const vt = new VirtualTextureResidency(f.graphics);
   const requests = [];
   try {
     const boot = f.command();
     vt.stage(cold, boot);
-    await vt.bootstrap(cold, boot, f.batch);
+    await vt.bootstrap(cold, boot);
     boot.finish();
     boot.complete();
-    const read = cold.readPage.bind(cold);
-    cold.readPage = (plan, signal) => {
+    const read = cold.read.bind(cold);
+    cold.read = (itemIds, signal) => {
       const gate = deferred();
-      requests.push({ gate, signal });
-      return gate.promise.then(() => read(plan, signal));
+      requests.push({ gate, signal, itemIds });
+      return gate.promise.then(() => read(itemIds, signal));
     };
     const pages = vt.snapshot.filter(
       (page) => page && !page.pinned && page.parents.every((id) => vt.snapshot[id].pinned)
@@ -376,6 +413,144 @@ test("dispatched image loads survive transient feedback and cancel on a new view
     assert.equal(vt.batches.size, 0);
   } finally {
     requests.forEach(({ gate }) => gate.resolve());
+    vt.destroy();
+    f.graphics.instrumentation.destroy();
+    await tick();
+    assert.ok(cold.leases.every((lease) => lease.closed));
+  }
+});
+
+test("virtual r8 exactMode uses r8unorm staging, skips constant virtual planes, and tracks eviction/reload", async () => {
+  const inputs = [];
+  const exactCoverage = [];
+  for (let w = 256, h = 256; ; w = Math.max(1, w >> 1), h = Math.max(1, h >> 1)) {
+    inputs.push({
+      width: w,
+      height: h,
+      rgba: Uint8Array.from({ length: w * h * 4 }, (_, at) => (at % 4 === 3 ? 255 : 42))
+    });
+    exactCoverage.push({
+      width: w,
+      height: h,
+      rgba: Uint8Array.from({ length: w * h * 4 }, (_, at) => (at % 4 === 3 ? (at >> 2) % 251 : 0))
+    });
+    if (w === 1 && h === 1) break;
+  }
+  const payloads = new Map();
+  const { directory } = await cookImageTexture(
+    {
+      semantic: "color-rgba",
+      quality: "high",
+      mode: "virtual",
+      exactMode: "virtual",
+      mips: "provided",
+      inputs,
+      exactCoverage,
+      toolHash: "b".repeat(64),
+      addressU: "repeat",
+      addressV: "repeat"
+    },
+    {
+      encodeBcPage: async (input, target) => {
+        const bytes =
+          target === "r8"
+            ? Uint8Array.from({ length: 144 * 144 }, (_, i) => input.rgba[i * 4 + 3])
+            : input.rgba.slice(0, 20736);
+        return { codec: "raw", bytes };
+      },
+      put: async (hash, bytes) => {
+        payloads.set(hash, bytes.slice());
+        return hash + ".blob";
+      }
+    }
+  );
+  const pages = new ImageTexturePages(directory);
+  const cold = {
+    directory: pages.directory,
+    pages,
+    leases: [],
+    async read(itemIds, signal) {
+      signal?.throwIfAborted();
+      return itemIds.map((id) => {
+        const item = directory.items[id];
+        const lease = {
+          item,
+          result: { representation: "exact-bytes", bytes: payloads.get(item.sha256).slice().buffer },
+          closed: false,
+          close() {
+            this.closed = true;
+          }
+        };
+        this.leases.push(lease);
+        return lease;
+      });
+    },
+    async readPage(plan, signal) {
+      signal?.throwIfAborted();
+      return this.read(plan.owners, signal);
+    },
+    evidence() {
+      return null;
+    }
+  };
+  const f = fixture(cold);
+  // Tight scalar budget allows 1 layer (256 slots) of r8unorm; test staging + constant plane skip.
+  const vt = new VirtualTextureResidency(f.graphics, { scalarBytes: 16 * 16 * 144 * 144 * 2 });
+  try {
+    const boot = f.command();
+    const routes = vt.stage(cold, boot);
+    assert.equal(routes.has(0), false, "constant virtual plane 0 has no route");
+    assert.equal(routes.has(1), true, "non-constant virtual r8 plane 1 has a route");
+    await vt.bootstrap(cold, boot);
+    boot.finish();
+    boot.complete();
+    await tick();
+    const route = routes.get(1);
+    assert.equal(route.atlas.format, "r8unorm");
+    const copy = boot.copies.find((entry) => entry.to.texture === route.atlas);
+    assert.ok(copy);
+    assert.equal(copy.from.bytesPerRow, 256);
+    assert.equal(copy.from.rowsPerImage, 144);
+    const fine = [0, 1, 2, 3].map((i) => vt.snapshot[route.mips[0].base + i]);
+    vt.observe({ frame: 1, view: 0, snapshot: vt.snapshot, wanted: [fine[0].id], used: [] });
+    await tick();
+    const up1 = f.command();
+    vt.prepareFrame(up1, 2, "");
+    vt.encodeUploads(up1);
+    up1.finish();
+    up1.complete();
+    await tick();
+    assert.notEqual(fine[0].slot, 0xffffffff);
+    // Frame 4 is within the 6-frame protection window (lastUsed=2, observed=4 -> 2 < 4-6 false).
+    vt.observe({ frame: 4, view: 0, snapshot: vt.snapshot, wanted: [], used: [] });
+    assert.equal(vt.canEvict(fine[0]), false);
+    // Frame 10 expires protection (2 < 10 - 6 = 4).
+    vt.observe({ frame: 10, view: 0, snapshot: vt.snapshot, wanted: [], used: [] });
+    assert.equal(vt.canEvict(fine[0]), true);
+    // Force eviction by exhausting free slots on the r8 pool.
+    const pool = [...vt.pools.values()][0];
+    const savedFree = pool.free.splice(0);
+    vt.observe({ frame: 11, view: 0, snapshot: vt.snapshot, wanted: [fine[1].id], used: [] });
+    await tick();
+    const up2 = f.command();
+    vt.prepareFrame(up2, 12, "");
+    vt.encodeUploads(up2);
+    up2.finish();
+    up2.complete();
+    await tick();
+    assert.equal(vt.evidence().evictions, 1);
+    assert.equal(fine[0].slot, 0xffffffff);
+    pool.free.push(...savedFree);
+    vt.observe({ frame: 13, view: 0, snapshot: vt.snapshot, wanted: [fine[0].id], used: [] });
+    await tick();
+    const up3 = f.command();
+    vt.prepareFrame(up3, 14, "");
+    vt.encodeUploads(up3);
+    up3.finish();
+    up3.complete();
+    await tick();
+    assert.equal(vt.evidence().reloads, 1);
+  } finally {
     vt.destroy();
     f.graphics.instrumentation.destroy();
     await tick();

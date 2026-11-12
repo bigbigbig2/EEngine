@@ -148,7 +148,7 @@ export async function createOfflineEvaluator({ signal, moduleInventory = null } 
       encoder: encoder.binaries["avifenc.exe"].sha256,
       argv: encodingSource,
       target: contentHash(
-        stableJson({ profile: "schema5-logical-channels-constant-mips-material-probes-v1", build })
+        stableJson({ profile: "schema6-logical-channels-constant-mips-material-probes-v1", build })
       ),
       metrics: contentHash(stableJson({ metricBinary, version: metricsVersion.stdout, evaluatorSource })),
       device: contentHash(stableJson(device))

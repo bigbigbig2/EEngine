@@ -67,6 +67,55 @@ const semantics = {
   "normal-linear": "moment-xyz", "orm-linear": "data-rgb", "occlusion-linear": "data-rgb"
 };
 
+function encodeTestBcPage(input, target) {
+  const w = input.width;
+  const h = input.height;
+  const rgba = input.rgba;
+  if (target === "r8") {
+    const out = new Uint8Array(w * h);
+    for (let i = 0; i < out.length; i++) out[i] = rgba[i * 4 + 3];
+    return { codec: "raw", bytes: out };
+  }
+  const bxCount = w >> 2;
+  const byCount = h >> 2;
+  const blockBytes = target === "bc4-r" ? 8 : 16;
+  const out = new Uint8Array(bxCount * byCount * blockBytes);
+  const writeBits = (dst, dstOffset, bitPos, value, bitCount) => {
+    for (let b = 0; b < bitCount; b++) {
+      if ((value >>> b) & 1) {
+        const pos = bitPos + b;
+        dst[dstOffset + (pos >> 3)] |= 1 << (pos & 7);
+      }
+    }
+    return bitPos + bitCount;
+  };
+  for (let by = 0; by < byCount; by++) {
+    for (let bx = 0; bx < bxCount; bx++) {
+      const at = (by * bxCount + bx) * blockBytes;
+      const px = ((by * 4) * w + (bx * 4)) * 4;
+      const r = rgba[px];
+      const g = rgba[px + 1];
+      const b = rgba[px + 2];
+      const a = rgba[px + 3];
+      if (target === "bc4-r") {
+        out[at] = r;
+        out[at + 1] = r;
+      } else if (target === "bc5-rg") {
+        out[at] = r;
+        out[at + 1] = r;
+        out[at + 8] = g;
+        out[at + 9] = g;
+      } else {
+        let bit = writeBits(out, at, 0, 0x40, 7);
+        for (const c of [r, r, g, g, b, b, a, a]) bit = writeBits(out, at, bit, c >>> 1, 7);
+        bit = writeBits(out, at, bit, r & 1, 1);
+        writeBits(out, at, bit, r & 1, 1);
+      }
+    }
+  }
+  return { codec: "raw", bytes: out };
+}
+
 /** Authored mips become lossless image items, never CPU BC blocks. Only the
  * cold producer is injected; source registration, Worker decode, ready leases
  * and GPU encoding remain production code. Dispose after the final GPU fence. */
@@ -79,9 +128,10 @@ export async function fixtureImageSource(semantic, inputs, { exactAlpha = false,
     toolHash: await imageTextureHash(new TextEncoder().encode("oracle-lossless-png-v1"))
   }, {
     imageCodec: "png", encodeAvif: encodeCanonicalPng,
+    encodeBcPage: async (input, target) => encodeTestBcPage(input, target),
     async put(hash, bytes, kind) {
       payloads.set(hash, bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength));
-      return hash + (kind === "exact" ? ".bin" : ".png");
+      return hash + (kind === "exact" || kind === "bc-page" ? ".bin" : ".png");
     }
   });
   const preparation = new CookedAssetPreparation({ maxWorkers: 1 });

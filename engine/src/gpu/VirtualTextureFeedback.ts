@@ -17,6 +17,7 @@ interface Slot<T> {
   readonly readback: GPUBuffer;
   readonly group: GPUBindGroup;
   readonly indirect: GPUBuffer;
+  readonly header: GPUBuffer;
   state: "free" | "encoded" | "submitted" | "mapping" | "recovery" | "recovering";
   frame: number;
   view: number;
@@ -48,6 +49,7 @@ export class VirtualTextureFeedback<T> {
   private lastGapFrame = -1;
   private lastFrame = -1;
   private readonly accountingHandles: ResourceHandle[] = [];
+  private readonly headerWords = new Uint32Array(VT_FEEDBACK_HEADER_WORDS);
   /** Cold pipeline/binding preparation only; frame selection stays in begin. */
   get gpuBuffers(): readonly GPUBuffer[] {
     return [this.disabled, ...this.slots.map((slot) => slot.gpu)];
@@ -96,11 +98,16 @@ export class VirtualTextureFeedback<T> {
         size: 12,
         usage: GPUBufferUsage.INDIRECT | GPUBufferUsage.COPY_DST
       });
-      this.slots.push({ gpu, readback, group, indirect, state: "free", frame: -1, view: -1, snapshot: null });
+      const header = device.createBuffer({
+        label: `VT/feedback header ${i}`,
+        size: VT_FEEDBACK_HEADER_WORDS * 4,
+        usage: GPUBufferUsage.COPY_SRC | GPUBufferUsage.COPY_DST
+      });
+      this.slots.push({ gpu, readback, group, indirect, header, state: "free", frame: -1, view: -1, snapshot: null });
     }
     for (const buffer of [
       this.disabled,
-      ...this.slots.flatMap((slot) => [slot.gpu, slot.readback, slot.indirect])
+      ...this.slots.flatMap((slot) => [slot.gpu, slot.readback, slot.indirect, slot.header])
     ]) {
       const handle = accounting?.created(
         {
@@ -183,28 +190,18 @@ export class VirtualTextureFeedback<T> {
     slot.view = view;
     slot.snapshot = snapshot;
     command.clearBuffer(slot.gpu);
-    const header = this.device.createBuffer({
-      label: "VT/feedback frame header",
-      size: VT_FEEDBACK_HEADER_WORDS * 4,
-      usage: GPUBufferUsage.COPY_SRC,
-      mappedAtCreation: true
-    });
-    new Uint32Array(header.getMappedRange()).set([
-      1,
-      pages,
-      this.layout.words,
-      this.layout.capacity,
-      0,
-      0,
-      this.layout.wanted,
-      this.layout.used,
-      this.layout.union,
-      this.layout.queue
-    ]);
-    header.unmap();
-    command.copyBufferToBuffer(header, 0, slot.gpu, 0, header.size);
+    this.headerWords.fill(0);
+    this.headerWords[0] = 1;
+    this.headerWords[1] = pages;
+    this.headerWords[2] = this.layout.words;
+    this.headerWords[3] = this.layout.capacity;
+    this.headerWords[6] = this.layout.wanted;
+    this.headerWords[7] = this.layout.used;
+    this.headerWords[8] = this.layout.union;
+    this.headerWords[9] = this.layout.queue;
+    this.device.queue.writeBuffer(slot.header, 0, this.headerWords);
+    command.copyBufferToBuffer(slot.header, 0, slot.gpu, 0, slot.header.size);
     command.onAborted.addOne(() => {
-      header.destroy();
       this.active = undefined;
       slot.state = "free";
       slot.snapshot = null;
@@ -213,10 +210,6 @@ export class VirtualTextureFeedback<T> {
       this.active = undefined;
       slot.state = "submitted";
       void command.gpuDone.then(() => this.map(slot, false)).catch((error) => this.report(error));
-      void command.gpuDone.then(
-        () => header.destroy(),
-        () => header.destroy()
-      );
     });
     return slot.gpu;
   }
@@ -317,7 +310,10 @@ export class VirtualTextureFeedback<T> {
       oldestOutstandingAgeFrames: this.lastFrame - oldestFrame,
       allocatedBytes:
         this.disabled.size +
-        this.slots.reduce((sum, slot) => sum + slot.gpu.size + slot.readback.size + slot.indirect.size, 0)
+        this.slots.reduce(
+          (sum, slot) => sum + slot.gpu.size + slot.readback.size + slot.indirect.size + slot.header.size,
+          0
+        )
     };
   }
   private report(error: unknown): void {
@@ -334,6 +330,7 @@ export class VirtualTextureFeedback<T> {
       slot.gpu.destroy();
       slot.readback.destroy();
       slot.indirect.destroy();
+      slot.header.destroy();
     }
     this.active = undefined;
     for (const handle of this.accountingHandles) {

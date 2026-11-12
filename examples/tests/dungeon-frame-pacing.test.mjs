@@ -143,7 +143,7 @@ test("quality reads immutable published samples once, invalidates on publication
     image_source: {
       identity: "base-color-product",
       directory: {
-        schemaVersion: 5,
+        schemaVersion: 6,
         width: 4,
         height: 4,
         mipCount: 3,

@@ -229,7 +229,7 @@ export async function runImageTextureTranscodeGpu(device, precision = "f32") {
       }
       const destinations = targets(device, directory, item);
       let readUpload, readCanonical;
-      const decoded = await bitmapPixels(new URL(item.uri, baseUrl));
+      const decoded = await bitmapPixels(new URL(item.sha256 + ".blob", baseUrl));
       check(
         transcoder.record(cmd, lease, destinations, (encoder, upload, mips) => {
           readUpload = textureRead(device, encoder, upload);
@@ -495,23 +495,12 @@ export async function runImageTextureTranscodeGpu(device, precision = "f32") {
   // Independent constant-image alpha test: no lossy-RGB tolerance and transparent RGB is not zeroed.
   const alphaDirUrl = new URL(local + "e1-fixtures/alpha-constant/directory.json", location.href).href;
   const alphaDir = readImageTextureDirectory(new Uint8Array(await (await fetch(alphaDirUrl)).arrayBuffer()));
-  await transcoder.prepare(alphaDir.planes);
-  const alphaLease = await preparation.readImageItem(session, alphaDir, 0, alphaDirUrl),
-    alphaCmd = command(device),
-    alphaDest = targets(device, alphaDir, alphaDir.items[0]);
-  let alphaRead;
-  transcoder.record(alphaCmd, alphaLease, alphaDest, (encoder, upload) => {
-    alphaRead = textureRead(device, encoder, upload);
-  });
-  await alphaCmd.submit();
-  const alphaPixels = await alphaRead();
-  for (let i = 0; i < alphaPixels.length; i += 4)
-    assert.deepEqual(
-      [...alphaPixels.subarray(i, i + 4)],
-      [255, 0, 0, 128],
-      "Straight transparent RGB/alpha retained"
-    );
-  for (const d of alphaDest) d.texture.destroy();
+  assert.equal(alphaDir.items.length, 0, "Constant alpha-128 texture folds into plane constants");
+  assert.deepEqual(
+    alphaDir.planes[0].constants,
+    [255, 0, 0, 128],
+    "Straight transparent RGB/alpha retained"
+  );
   const fragment = await ImageTextureTranscoder.create(device, source, { precision, mipProfile: "fragment" });
   await fragment.prepare(directory.planes);
   const fragmentLease = await preparation.readImageItem(session, directory, 0, url),
@@ -525,9 +514,13 @@ export async function runImageTextureTranscodeGpu(device, precision = "f32") {
   await sampled(device, fragmentDest[0]);
   fragment.dispose();
   for (const d of fragmentDest) d.texture.destroy();
-  const alphaRejected = await preparation.readImageItem(session, alphaDir, 0, alphaDirUrl),
+  const colorRgbaUrl = new URL(local + "e1-fixtures/color-rgba-high/directory.json", location.href).href;
+  const colorRgbaDir = readImageTextureDirectory(
+    new Uint8Array(await (await fetch(colorRgbaUrl)).arrayBuffer())
+  );
+  const alphaRejected = await preparation.readImageItem(session, colorRgbaDir, 0, colorRgbaUrl),
     alphaRejectCmd = command(device),
-    alphaRejectDest = targets(device, alphaDir, alphaDir.items[0]);
+    alphaRejectDest = targets(device, colorRgbaDir, colorRgbaDir.items[0]);
   const fragmentReject = await ImageTextureTranscoder.create(device, source, {
     precision,
     mipProfile: "fragment"

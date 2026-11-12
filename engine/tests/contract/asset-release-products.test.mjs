@@ -133,7 +133,7 @@ test("Material definitions intern independently of mutable parameters and preser
   assert.equal(rb.roughness_factor, 1);
 });
 
-test("Image5 folds only whole mip constants, extracts live G, and exact grayscale masks roundtrip without raw padding", async () => {
+test("Image6 folds only whole mip constants, extracts live G, and exact grayscale masks roundtrip without raw padding", async () => {
   const payloads = new Map(),
     encodes = [];
   const sink = {
@@ -170,7 +170,7 @@ test("Image5 folds only whole mip constants, extracts live G, and exact grayscal
     },
     sink
   );
-  assert.equal(result.directory.schemaVersion, 5);
+  assert.equal(result.directory.schemaVersion, 6);
   assert.equal(result.directory.planes[0].target, "bc4-r");
   assert.deepEqual(result.directory.channelMap, [0, 0, 2, 3]);
   assert.deepEqual(
@@ -437,6 +437,10 @@ test("image bootstrap closure covers the actual complete protected NPOT tail and
     {
       imageCodec: "png",
       encodeAvif: async (input) => input.rgba,
+      encodeBcPage: async (input, target) => ({
+        codec: "raw",
+        bytes: input.rgba.slice(0, target === "bc4-r" ? 10368 : 20736)
+      }),
       put: async (id) => id
     }
   );

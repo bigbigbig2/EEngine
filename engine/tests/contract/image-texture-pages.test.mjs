@@ -32,25 +32,19 @@ async function product(width, height, cellSize, addressU, addressV) {
         toolHash: "a".repeat(64)
       },
       {
-        encodeAvif: async () => new Uint8Array([1]),
-        put: async () => "test.avif"
+        encodeBcPage: async (input, target) => ({
+          codec: "raw",
+          bytes: input.rgba.slice(0, target === "bc4-r" ? 10368 : 20736)
+        }),
+        put: async (hash) => `${hash}.blob`
       }
     )
   ).directory;
   return { ...directory, planes: directory.planes.map((plane) => ({ ...plane, addressU, addressV })) };
 }
 
-test("unique owner index covers every NPOT page texel including 16-owner repeat and tiny tails", async () => {
-  let maxOwners = 0;
+test("1-to-1 bc-page index covers every NPOT page coordinate and packed tail domain", async () => {
   let checked = 0;
-  // Independent per-texel brute force versus the production spatial lookup.
-  const coordinate = (value, size, mode) => {
-    if (mode === "clamp-to-edge") return Math.min(size - 1, Math.max(0, value));
-    if (mode === "repeat") return value - Math.floor(value / size) * size;
-    const cycle = Math.floor(value / size);
-    const local = value - cycle * size;
-    return cycle % 2 === 0 ? local : size - local - 1;
-  };
   for (const [w, h, cell] of [
     [385, 385, 128],
     [513, 259, 256],
@@ -61,36 +55,30 @@ test("unique owner index covers every NPOT page texel including 16-owner repeat 
       for (const v of ["repeat", "mirror-repeat", "clamp-to-edge"]) {
         const directory = await product(w, h, cell, u, v);
         const pages = new ImageTexturePages(directory);
+        const tailFirst = pages.tail(0).first;
         for (let mip = 0; mip < directory.mipCount; mip++) {
           const width = Math.max(1, Math.floor(w / 2 ** mip));
           const height = Math.max(1, Math.floor(h / 2 ** mip));
-          const items = directory.items.filter((item) => item.mip === mip);
           for (const x of new Set([0, Math.ceil(width / 128) - 1])) {
             for (const y of new Set([0, Math.ceil(height / 128) - 1])) {
-              const expected = new Set();
-              for (let dy = 0; dy < 144; dy++) {
-                for (let dx = 0; dx < 144; dx++) {
-                  const sx = coordinate(x * 128 + dx - 8, width, u);
-                  const sy = coordinate(y * 128 + dy - 8, height, v);
-                  const owner = items.find(
-                    (item) =>
-                      sx >= item.x && sy >= item.y && sx < item.x + item.width && sy < item.y + item.height
-                  );
-                  assert.ok(owner);
-                  expected.add(owner.id);
-                }
-              }
               const plan = pages.page(0, mip, x, y);
-              assert.deepEqual(
-                plan.owners,
-                [...expected].sort((a, b) => a - b)
-              );
-              assert.equal(
-                plan.decodedBytes,
-                plan.owners.reduce((n, id) => n + directory.items[id].decodedBytes, 0)
-              );
+              assert.equal(plan.owners.length, 1);
+              const item = directory.items[plan.owners[0]];
+              assert.equal(item.kind, "bc-page");
+              assert.equal(item.width, 144);
+              assert.equal(item.height, 144);
+              if (mip < tailFirst) {
+                assert.equal(item.mip, mip);
+                assert.equal(item.x, x * 128);
+                assert.equal(item.y, y * 128);
+              } else {
+                assert.equal(item.mip, tailFirst);
+                assert.equal(item.x, 0);
+                assert.equal(item.y, 0);
+              }
+              assert.equal(plan.decodedBytes, item.decodedBytes);
+              assert.equal(plan.encodedBytes, item.bytes);
               assert.equal(imagePageSource(plan), pages.directory);
-              maxOwners = Math.max(maxOwners, plan.owners.length);
               checked++;
             }
           }
@@ -98,7 +86,6 @@ test("unique owner index covers every NPOT page texel including 16-owner repeat 
       }
     }
   }
-  assert.equal(maxOwners, 16);
   assert.ok(checked > 300);
 });
 

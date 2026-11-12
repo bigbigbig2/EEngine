@@ -218,6 +218,12 @@ ${profile.layers !== "shade" ? "alias NativeOitOutput = vec4f;" : `struct Native
   // before evaluating material/VT, since writable feedback disables early-Z.
   let pixel = vec2u(fragment.position.xy);
   if fragment.position.z <= textureLoad(opaque_depth, vec2i(pixel), 0) { discard; }
+  ${
+    program.virtualTextures
+      ? `let vt_frame = u32(forward_parameters.z);
+  native_vt_feedback_active = ((pixel.x ^ vt_frame) & 1u) == 0u && ((pixel.y ^ (vt_frame >> 1u)) & 1u) == 0u;`
+      : ""
+  }
   settings.camera_position_exposure = vec4f(view.camera_position.xyz, forward_parameters.x);
   settings.view_matrix = view.view_matrix;
   let values = native_material_evaluate(entry.constant_base, inputs);

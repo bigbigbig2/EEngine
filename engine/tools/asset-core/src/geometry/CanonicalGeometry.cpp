@@ -1,4 +1,5 @@
 #include "eengine_asset/CanonicalGeometry.h"
+#include "eengine_asset/NativePath.h"
 
 #include <algorithm>
 #include <cmath>
@@ -44,7 +45,7 @@ void WriteCanonicalPrototype(const std::string& path, const CanonicalGeometryAss
     StoreCanonicalWord(header, 44u, std::uint32_t(domain.indices.size()));
     std::copy(asset.sourceHash.begin(), asset.sourceHash.end(), header.begin() + 48u);
     StoreCanonicalWord(header, 80u, domain.generatedAttributeMask);
-    std::ofstream output(path, std::ios::binary | std::ios::trunc);
+    std::ofstream output(NativePath(path), std::ios::binary | std::ios::trunc);
     output.write(reinterpret_cast<const char*>(header.data()), header.size());
     output.write(reinterpret_cast<const char*>(domain.vertices.data()), domain.vertices.size() * sizeof(CanonicalVertex));
     output.write(reinterpret_cast<const char*>(domain.indices.data()), domain.indices.size() * 4u);
@@ -63,9 +64,10 @@ void WriteCanonicalPrototype(const std::string& path, const CanonicalGeometryAss
 
 CanonicalGeometryAsset ReadCanonicalPrototype(const std::string& path) {
     RequireCanonicalHost();
-    const auto bytes = std::filesystem::file_size(path);
+    const auto nativePath = NativePath(path);
+    const auto bytes = std::filesystem::file_size(nativePath);
     if (bytes < kCanonicalHeaderBytes || bytes > 2ull * 1024u * 1024u * 1024u) throw std::runtime_error("Canonical intermediate exceeds capacity");
-    std::ifstream input(path, std::ios::binary);
+    std::ifstream input(nativePath, std::ios::binary);
     CanonicalHeader header{};
     input.read(reinterpret_cast<char*>(header.data()), header.size());
     if (!input || std::memcmp(header.data(), "OECAN003", 8u)) throw std::runtime_error("Invalid canonical intermediate version");

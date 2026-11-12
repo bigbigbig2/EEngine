@@ -12,8 +12,18 @@ const recipes = {
   "bistro-smoke": "validation/public/assets/eengine/glb-web-product-v1.glb"
 };
 const scene = process.argv[2];
-if (process.argv.length !== 3 || !Object.hasOwn(recipes, scene)) {
-  throw new Error("Usage: node tools/cook-scene.mjs dungeon|hello-hdr-gltf|bistro|bistro-smoke");
+if (!scene || !Object.hasOwn(recipes, scene)) {
+  throw new Error("Usage: node tools/cook-scene.mjs dungeon|hello-hdr-gltf|bistro|bistro-smoke [cook-offline-scene flags...]");
+}
+const extraFlags = [];
+for (let i = 3; i < process.argv.length; i++) {
+  const arg = process.argv[i];
+  if (["--memory-mib", "--system-reserve-mib", "--geometry-concurrency"].includes(arg)) {
+    if (!process.argv[i + 1]) throw new Error(`${arg} requires a value`);
+    extraFlags.push(arg, process.argv[++i]);
+  } else {
+    throw new Error(`Unsupported cook-scene option: ${arg}`);
+  }
 }
 const paths = localAssetPaths(root, scene);
 await new Promise((accept, reject) => {
@@ -25,7 +35,8 @@ await new Promise((accept, reject) => {
       paths.cook,
       "4",
       "--vt",
-      "--fixed"
+      "--fixed",
+      ...extraFlags
     ],
     { cwd: root, windowsHide: true, stdio: "inherit" }
   );

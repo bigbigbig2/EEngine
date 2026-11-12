@@ -164,6 +164,9 @@ export function closeImageTextureResult(result: ImageTextureResult): void {
 }
 
 export function imageTaskPeak(item: ImageTextureItem): number {
+  if (item.kind === "bc-page" || item.kind === "exact") {
+    return item.bytes * 2 + item.decodedBytes * 2;
+  }
   // Encoded fetch + Blob ownership, decoder/backing + VideoFrame/Bitmap overlap + ready.
   return item.bytes * 2 + item.decodedBytes * 4;
 }
@@ -277,15 +280,25 @@ export async function prepareImageTextureTask(task: ImageTextureTask): Promise<I
     }
     const ioMs = performance.now() - started;
     const busy = performance.now();
-    if (item.kind === "exact") {
+    if (item.kind === "exact" || item.kind === "bc-page") {
       const decoded = item.codec === "zstd" ? await decodeGeometryZstd(encoded, item.decodedBytes) : encoded;
-      if (decoded.length !== item.decodedBytes) throw new Error("Exact plane decoded length mismatch");
+      if (decoded.length !== item.decodedBytes) {
+        throw new Error(
+          item.kind === "bc-page"
+            ? "BC page decoded length mismatch"
+            : "Exact plane decoded length mismatch"
+        );
+      }
+      const bytes =
+        decoded.byteOffset === 0 && decoded.byteLength === decoded.buffer.byteLength
+          ? (decoded.buffer as ArrayBuffer)
+          : decoded.slice().buffer;
       return {
         ...header,
         decoderMemoryBytes: item.codec === "zstd" ? geometryZstdMemoryBytes() : 0,
         ok: true,
         representation: "exact-bytes",
-        bytes: decoded.buffer as ArrayBuffer,
+        bytes,
         encodedBytes: item.bytes,
         ioMs,
         busyMs: performance.now() - busy

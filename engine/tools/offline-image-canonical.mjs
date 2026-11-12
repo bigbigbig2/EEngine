@@ -161,12 +161,24 @@ export async function prepareOfflineImage(task, encoded) {
           }
         }
       }
-      let semantic = task.options.semantic;
+      const semantic = task.options.semantic;
       if (semantic === "normal-xy") {
-        for (let at = 2; at < base.rgba.length; at += 4) {
-          if (base.rgba[at] < 128) {
-            semantic = "moment-xyz";
-            break;
+        for (const mip of inputs) {
+          for (let at = 0; at < mip.rgba.length; at += 4) {
+            const x = (mip.rgba[at] * 2) / 255 - 1;
+            const y = (mip.rgba[at + 1] * 2) / 255 - 1;
+            const z = Math.max(0, (mip.rgba[at + 2] * 2) / 255 - 1);
+            const length = Math.hypot(x, y, z);
+            if (length <= 1e-12) {
+              mip.rgba[at] = 128;
+              mip.rgba[at + 1] = 128;
+              mip.rgba[at + 2] = 255;
+            } else {
+              mip.rgba[at] = Math.round(((x / length) * 0.5 + 0.5) * 255);
+              mip.rgba[at + 1] = Math.round(((y / length) * 0.5 + 0.5) * 255);
+              mip.rgba[at + 2] = Math.round(((z / length) * 0.5 + 0.5) * 255);
+            }
+            mip.rgba[at + 3] = 255;
           }
         }
       }
@@ -200,17 +212,24 @@ export async function prepareOfflineImage(task, encoded) {
           for (let i = 0; i < input.rgba.length; i += 4) {
             const x = (input.rgba[i] * 2) / 255 - 1;
             const y = (input.rgba[i + 1] * 2) / 255 - 1;
-            const z = (input.rgba[i + 2] * 2) / 255 - 1;
+            const z = Math.max(0, (input.rgba[i + 2] * 2) / 255 - 1);
             const length = Math.hypot(x, y, z);
-            if (z < 0 || length === 0) throw new Error("Normal XY cannot discard this hemisphere/direction");
-            input.rgba[i] = Math.round(((x / length) * 0.5 + 0.5) * 255);
-            input.rgba[i + 1] = Math.round(((y / length) * 0.5 + 0.5) * 255);
+            if (length <= 1e-12) {
+              input.rgba[i] = 128;
+              input.rgba[i + 1] = 128;
+            } else {
+              input.rgba[i] = Math.round(((x / length) * 0.5 + 0.5) * 255);
+              input.rgba[i + 1] = Math.round(((y / length) * 0.5 + 0.5) * 255);
+            }
             input.rgba[i + 2] = 0;
+            input.rgba[i + 3] = 255;
           }
         }
       }
 
-      if (!provided) {
+      const modifiedInPlace =
+        semantic === "normal-xy" || task.options.colorEncoding === "premultiplied-linear-v1";
+      if (!provided && !modifiedInPlace) {
         producedInputs = inputs;
         return {
           files: [],

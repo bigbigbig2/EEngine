@@ -1,6 +1,7 @@
 #include "eengine_asset/OegPackWriter.h"
 #include "eengine_asset/CanonicalGeometry.h"
 #include "eengine_asset/CookedGeometryDomain.h"
+#include "eengine_asset/NativePath.h"
 #include <filesystem>
 #include "eengine_asset/DecodedGeometryProduct.h"
 #include "eengine_asset/OegPackCodec.h"
@@ -27,8 +28,6 @@
 #include <unordered_map>
 #include <sstream>
 #include <stdexcept>
-#include <cerrno>
-#include <direct.h>
 #include <windows.h>
 #include <psapi.h>
 
@@ -191,20 +190,12 @@ std::string FileName(const std::string& path) {
 }
 
 void CreateDirectories(const std::string& path) {
-    std::string current;
-    current.reserve(path.size());
-    for (std::size_t i = 0; i < path.size(); ++i) {
-        const char c = path[i];
-        current.push_back(c);
-        if ((c == '/' || c == '\\') && current.size() > 3u) {
-            if (_mkdir(current.c_str()) != 0 && errno != EEXIST) throw std::runtime_error("cannot create directory: " + current + ": " + std::strerror(errno));
-        }
-    }
-    if (_mkdir(current.c_str()) != 0 && errno != EEXIST) throw std::runtime_error("cannot create directory: " + current + ": " + std::strerror(errno));
+    if (path.empty()) return;
+    std::filesystem::create_directories(NativePath(path));
 }
 
 std::uint64_t FileSize(const std::string& path) {
-    std::ifstream input(path, std::ios::binary | std::ios::ate);
+    std::ifstream input(NativePath(path), std::ios::binary | std::ios::ate);
     if (!input) throw std::runtime_error("cannot open file: " + path);
     const std::streamoff size = input.tellg();
     if (size < 0) throw std::runtime_error("cannot size file: " + path);
@@ -288,11 +279,11 @@ WrittenPackV4 WritePack(
     const std::string pending = JoinPath(outputDirectory,
         "geometry-" + std::to_string(GetCurrentProcessId()) + ".partial");
     struct PendingFile {
-        std::string path;
+        std::filesystem::path path;
         bool committed = false;
         ~PendingFile() { if (!committed) { std::error_code ignored; std::filesystem::remove(path, ignored); } }
-    } pendingFile{pending};
-    std::ofstream stream(pending, std::ios::binary | std::ios::trunc);
+    } pendingFile{NativePath(pending)};
+    std::ofstream stream(pendingFile.path, std::ios::binary | std::ios::trunc);
     if (!stream) throw std::runtime_error("Cannot create pack stream");
     const std::vector<char> zeros(64u * 1024u, 0);
     for (std::uint64_t at = 0u; at < header.pageBlobOffset;) {
@@ -396,7 +387,7 @@ WrittenPackV4 WritePack(
     if (!stream) throw std::runtime_error("Cannot finalize pack metadata");
     stream.close();
     if (!stream) throw std::runtime_error("Cannot close pack stream");
-    if (!MoveFileExA(pending.c_str(), path.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH))
+    if (!MoveFileExW(pendingFile.path.c_str(), NativePath(path).c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH))
         throw std::runtime_error("Cannot commit pack stream");
     pendingFile.committed = true;
     ValidateOegPackV4File(path, true);
@@ -427,7 +418,7 @@ void WriteSceneManifest(
     struct Location { std::uint32_t pack = 0u; std::uint32_t record = 0u; };
     std::vector<Location> locations(cooked.size());
     for (std::uint32_t packIndex = 0; packIndex < packs.size(); ++packIndex) for (std::uint32_t record = 0; record < packs[packIndex].sourceAssetIndices.size(); ++record) locations[packs[packIndex].sourceAssetIndices[record]] = {packIndex, record};
-    std::ofstream output(path, std::ios::binary | std::ios::trunc);
+    std::ofstream output(NativePath(path), std::ios::binary | std::ios::trunc);
     if (!output) throw std::runtime_error("cannot create scene manifest");
     output << std::setprecision(9) << "{\n  \"schema\": " << (prototype ? "\"eengine-geometry-prototype-v1\"" : "\"eengine-scene-v4\"") << ",\n";
     if (!prototype) output << "  \"instanceSemantics\": \"cast-receive-explicit-v1\",\n";
@@ -468,7 +459,7 @@ WriteSceneResultV4 CookAndWriteSceneV4(
     struct DomainExtent { std::string path; std::uint64_t offset, bytes; };
     std::vector<DomainExtent> domainPaths;
     if (selection.domainList) {
-        std::ifstream list(inputPath);
+        std::ifstream list(NativePath(inputPath));
         std::string path;
         std::uint64_t domainBytes = 0u;
         while (std::getline(list, path)) {
@@ -483,7 +474,7 @@ WriteSceneResultV4 CookAndWriteSceneV4(
             };
             const auto offset = parse(path.substr(0, first)), bytes = parse(path.substr(first + 1u, second - first - 1u));
             path = path.substr(second + 1u);
-            if (!std::filesystem::path(path).is_absolute()) throw std::runtime_error("Domain extent path must be absolute");
+            if (!NativePath(path).is_absolute()) throw std::runtime_error("Domain extent path must be absolute");
             const auto sourceBytes = FileSize(path);
             if (offset > sourceBytes || bytes > sourceBytes - offset) throw std::runtime_error("Domain extent exceeds source");
             if (bytes > selection.cookedDomainCapacityBytes - domainBytes)
@@ -582,7 +573,7 @@ WriteSceneResultV4 CookAndWriteSceneV4(
     WriteSceneManifest(result.scenePath, imported, cooked, result.packs, selection.domainList);
     // Provenance is compiler metadata, separate from the strict Runtime root.
     if (!selection.domainList) {
-        std::ofstream sourceMap(JoinPath(outputDirectory, "source-map.json"), std::ios::binary | std::ios::trunc);
+        std::ofstream sourceMap(NativePath(JoinPath(outputDirectory, "source-map.json")), std::ios::binary | std::ios::trunc);
         sourceMap << "{\"instances\":[";
         for (std::size_t i = 0; i < imported.instances.size(); ++i) {
             const auto& instance = imported.instances[i];
@@ -610,7 +601,7 @@ WriteSceneResultV4 CookAndWriteSceneV4(
 void ValidateOegPackV4File(const std::string& path, bool verifyPages) {
     RequireLittleEndian();
     const auto fileBytes = FileSize(path);
-    std::ifstream input(path, std::ios::binary);
+    std::ifstream input(NativePath(path), std::ios::binary);
     std::vector<std::uint8_t> bytes(sizeof(OegPackHeaderV4));
     input.read(reinterpret_cast<char*>(bytes.data()), bytes.size());
     if (!input || fileBytes < sizeof(OegPackHeaderV4)) throw std::runtime_error("pack is shorter than V3 header");

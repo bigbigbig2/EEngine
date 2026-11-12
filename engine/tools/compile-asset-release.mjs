@@ -11,6 +11,7 @@ import { planAssetRelease, imageBootstrapPayloads } from "./asset-package-planne
 import { assignReleaseLocality } from "./repack-asset-release.mjs";
 import { compileMaterialProduct, productBytes } from "../.test-dist/assets/MaterialProduct.js";
 import { writeInstanceProduct } from "../.test-dist/assets/InstanceProduct.js";
+import { readImageTextureDirectory } from "../.test-dist/assets/ImageTextureProduct.js";
 import { MemoryRangeReadablePackV6, openOegPackV6 } from "../.test-dist/assets/OegPackV6.js";
 import { offlineMaterialInputs } from "./offline-material-usage.mjs";
 import { mapOfflineWork } from "./offline-work.mjs";
@@ -238,8 +239,8 @@ export async function compileAssetRelease({
     const images = [];
     for (const product of imageProducts) {
       const bytes = await readFile(product.path),
-        directory = JSON.parse(bytes);
-      if (directory.schemaVersion !== 5 || contentHash(bytes) !== product.identity)
+        directory = readImageTextureDirectory(bytes);
+      if (directory.schemaVersion !== 6 || contentHash(bytes) !== product.identity)
         throw new Error("Image compiler product changed");
       const id = await put(bytes, "image-product", 0);
       const dependencyGroup = `image/${id}`,

@@ -5,6 +5,7 @@ import { AssetCompilerStore, DEFAULT_ASSET_COMPILER_STORE, canonicalJson } from 
 import { planAssetRelease, verifyAssetRelease, imageBootstrapPayloads } from "./asset-package-planner.mjs";
 import { readBlob } from "./asset-release-accounting.mjs";
 import { openOegPackV6, MemoryRangeReadablePackV6 } from "../.test-dist/assets/OegPackV6.js";
+import { readImageTextureDirectory } from "../.test-dist/assets/ImageTextureProduct.js";
 
 /** Release-only physical repack. No catalog, source, compiler or codec input. */
 export async function repackAssetRelease(
@@ -164,7 +165,7 @@ export async function assignReleaseLocality(blobs, sceneId, read) {
       }
       hint(blob.id, { dependencyGroup, firstUseClass: 0, dependencies });
     } else if (blob.kind === "image-product") {
-      const product = await json(blob.id),
+      const product = readImageTextureDirectory(await read(blob.id)),
         dependencyGroup = `image/${blob.id}`,
         dependencies = [],
         firstUse = imageBootstrapPayloads(product);
