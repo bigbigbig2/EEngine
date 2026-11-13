@@ -168,7 +168,10 @@ function pipelinePack(graphics: GraphicsContext): PipelinePack {
     "prefix_packet_bins",
     "emit_indexed_packet",
     "finalize_packet"
-  ].map((entry) => compute(`Geometry/${entry}`, packetModule, entry, [packetLayout]));
+  ].map((entry, index) =>
+    compute(`Geometry/${entry}`, packetModule, entry,
+      index === 0 ? [packetLayout, dispatchLayout] : [packetLayout])
+  );
   const ready = Promise.all([
     instance.prepare(),
     ...selection.map((pipeline) => pipeline.prepare()),
@@ -470,7 +473,8 @@ export class ViewGeometryExecution {
       );
       // Selection writes these two records in begin/advance dispatches only.
       // Consumer pipeline layouts exclude the writable argument binding.
-      // Packet preparation later overwrites the same scratch with a copy.
+      // Packet preparation later writes its independent records into the same
+      // scratch. Its indirect consumer layouts also exclude writable args.
       this.#dispatchArguments = buffer(
         "View geometry ordered dispatch arguments",
         48,
@@ -1158,26 +1162,18 @@ export class ViewGeometryExecution {
   }
 
   private encodePacket(encoder: GPUCommandEncoder): void {
-    encoder.clearBuffer(this.packetControl);
     const pipelines = this.#pack.packet;
-    let pass = beginNativeComputePass(encoder, 249, { label: pipelines[0]!.label });
+    const pass = beginNativeComputePass(encoder, 249, { label: "Geometry/ordered indexed packet" });
     pass.setPipeline(pipelines[0]!.requirePrepared());
     pass.setBindGroup(0, this.#packetGroup);
+    pass.setBindGroup(1, this.#dispatchGroup);
     pass.dispatchWorkgroups(1);
-    pass.end();
-    // Keep stages in separate passes: the measured D3D12 fused-pass candidate
-    // increased GPU time despite fewer API passes. Arguments stay immutable.
-    encoder.copyBufferToBuffer(this.packetControl, 20, this.#dispatchArguments, 0, 44);
     for (let stage = 1; stage < pipelines.length; stage++) {
-      pass = beginNativeComputePass(encoder, [249, 250, 251, 252, 254][stage]!, {
-        label: pipelines[stage]!.label
-      });
-      pass.setBindGroup(0, this.#packetGroup);
       pass.setPipeline(pipelines[stage]!.requirePrepared());
       const offset = stage === 1 ? 12 : stage === 3 ? 28 : 0;
       pass.dispatchWorkgroupsIndirect(this.#dispatchArguments, offset);
-      pass.end();
     }
+    pass.end();
   }
 
   private hzbGroup(hzb: GPUTextureView): GPUBindGroup {

@@ -30,6 +30,8 @@ struct PacketSettings {
 // 16-word header, then 12 words/bin: certified V/T, V/T base, actual V/T,
 // drawIndexed(5 words), reserved. CPU never reads counts to encode this frame.
 @group(0) @binding(6) var<storage, read_write> control: array<atomic<u32>>;
+// Only preparation binds this group. Indirect consumer layouts exclude it.
+@group(1) @binding(0) var<storage, read_write> dispatch_arguments: array<u32>;
 var<workgroup> bin_ids: array<u32, 64>;
 var<workgroup> bin_triangles: array<u32, 64>;
 var<workgroup> triangle_base: u32;
@@ -56,22 +58,28 @@ fn packet_alias_triangle(cluster: ResidentCluster, primitive: u32) -> vec3u {
     (b >> (((corner + 1u) & 1u) * 16u)) & 65535u,
     (c >> (((corner + 2u) & 1u) * 16u)) & 65535u);` : "return resident_triangle(cluster, primitive);"}
 }
-@compute @workgroup_size(1)
-fn prepare_packet_dispatch() {
+@compute @workgroup_size(64)
+fn prepare_packet_dispatch(@builtin(local_invocation_index) lane: u32) {
+  for (var word = lane; word < arrayLength(&control); word += 64u) {
+    atomicStore(&control[word], 0u);
+  }
+  storageBarrier();
+  if lane != 0u { return; }
   let count = select(0u, atomicLoad(&source.control.count), atomicLoad(&source.control.status) == 0u && atomicLoad(&source.control.count) <= settings.capacity.x);
-  // clearBuffer supplies complete zero draw records for empty packets.
-  atomicStore(&control[5], select(0u, 1u, count != 0u));
-  atomicStore(&control[6], 1u);
-  atomicStore(&control[7], 1u);
+  // Complete records overwrite the previous full/empty/failed packet. These
+  // three independent argument records are immutable until the next packet.
+  dispatch_arguments[0] = select(0u, 1u, count != 0u);
+  dispatch_arguments[1] = 1u;
+  dispatch_arguments[2] = 1u;
   let groups = (count + 63u) / 64u;
   let x = min(groups, settings.capacity.z);
-  atomicStore(&control[8], x);
-  atomicStore(&control[9], (groups + max(x, 1u) - 1u) / max(x, 1u));
-  atomicStore(&control[10], 1u);
+  dispatch_arguments[3] = x;
+  dispatch_arguments[4] = (groups + max(x, 1u) - 1u) / max(x, 1u);
+  dispatch_arguments[5] = 1u;
   let emit_x = min(count, settings.capacity.z);
-  atomicStore(&control[12], emit_x);
-  atomicStore(&control[13], (count + max(emit_x, 1u) - 1u) / max(emit_x, 1u));
-  atomicStore(&control[14], 1u);
+  dispatch_arguments[7] = emit_x;
+  dispatch_arguments[8] = (count + max(emit_x, 1u) - 1u) / max(emit_x, 1u);
+  dispatch_arguments[9] = 1u;
   if atomicLoad(&source.control.count) > settings.capacity.x || atomicLoad(&source.control.status) != 0u {
     atomicOr(&control[0], atomicLoad(&source.control.status) | 2u);
   }
