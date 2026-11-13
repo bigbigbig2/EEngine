@@ -3211,3 +3211,15 @@ Adapt/Local：NativeTransparency/native_transparency的旧drawIndirect几何输�
 本轮只改变页级线程调度/计时、pages.bin + v2 offset 索引、image-payloads.mjs 自包含图片 packed handoff、最终 shard slice 消费与完整 mip 链单进程调用。全部页仍执行原编码/RDO/Zstd，全部 mip 仍逐级原滤波和量化；每页 SHA、最终 shard 内容校验与原子 root 发布保留。树木最终 profile 复用原 mean-alpha/premultiplied producer 与 MaterialProduct，通过真实完成的 ImageTextureSource 绑定，不先发布未满足产品约束的 hashed material。
 
 独立冻结旧工具逐字节 oracle 覆盖15组BC和9组mip；真实GPU packed page/resident转码验证、直接foliage与targeted producer产品相同的完整cook验证通过。此为既有算法的I/O与调用边界验证，不扩大压缩内核/renderer画质或跨硬件性能资格。目标和成本见[设计追加](../design/eengine-offline-asset-compiler-2026-11.md)，完整场景结果见[执行追加](../implementation/eengine-offline-asset-compiler-execution-2026-11.md#offline-packed-cook-20261112)。
+
+<a id="native-scale1-performance-design-20261114"></a>
+## 2026-11-14 · 原生比例 1.0 性能重构的来源安排（设计，未新增 adoption）
+
+目标与单元见[设计](../design/eengine-native-scale1-performance-reconstruction-2026-11.md#10-来源与复用安排) / [执行](../implementation/eengine-native-scale1-performance-reconstruction-execution-2026-11.md)。本轮未复制上游代码进生产、未切换 renderer、未取得新 GPU 消费证据。以下区分实际研究与拟移植；快照/许可证/SHA-256 保存在 `.local/native-performance-design-2026-11-14/reference/manifest.json`。
+
+- **Reference / Local**：重新读取 Wicked MIT `df44c3db4c4927492bc9c791eac715d98d7ed091` 的 `visibility_resolveCS.hlsl/main`、`visibility_shadeCS.hlsl/main` 与根 `LICENSE.txt`；用于 NativeExecutionBins 提前发布、uniform/divergent Tile 与 native 材质消费比较。16 槽完整 key→representative-lane 字典是拟议 Local 组织；既有 `winner_interpolation` 沿用 Forge/DAIS 本地扩展来源，不恢复退休全局 setup/history。
+- **Reuse planned，沿用已核内核**：当前 Bevy `fd98063564218bd210308675602a3e9643014c31` / MIT OR Apache-2.0 的 PCF/PCSS 本地内核 → 新 opaque lighting 阶段，不恢复旧 S3 owner。Takram `b012ad06d858fc035d88aacfd73f092f93c994e4` / 既有 MIT/BSD 来源 → 太阳 transmission/horizon 与当前 cloud_solar_world → 联合方向光 RGB/A 产品。HDR 光度与 BRDF 留在材质消费；fp16 存储/硬件滤波差异独立验证。具体新函数映射在 N1 实施时补齐。
+- **Reference only**：本轮读取 Timberdoodle Apache-2.0 `1987cf3b8ddda42585d2470bb5806efbc96c6cae` 的 `virtual_shadow_maps/invalidate_pages.hlsl`，仅支持局部页影响域研究；没有据孤立函数声称 dirty hierarchy/stream 调度已完成移植。N3 开工须补完整 producer/raster/容量闭包。
+- **Proposed port**：读取 Godot MIT `876b290332ec6f2e6d173d08162a02aa7e6ca46d` 的 `volumetric_fog_process.glsl` 及 `MODE_FOG` 前向 Beer 累积、根许可 → 拟议 FogView camera-ray RGB L/T prefix。保留本地 RGB、有限体积/高度、相函数和大气重叠语义；不能将 camera prefix 用于任意反射线，也不宣称移植整个 Godot fog 系统。
+- **Proposed port / Reference**：读取 AMD MIT `c6efa6bf7f2027b3ec94f28578bb5965eabb9e55` 的 FSR3 `reproject.h/sample.h`（Reference/LUT/Approx permutations）及 host LUT 创建代码、SSSR `classify_tiles.h` 的 base-ray/variance/copy/mirror/fallback 条件。FSR 拟选完整 LUT permutation；现有 trace 保留，SSSR 窄候选与 Base 分类融合为 Local。新的 variance-guided profile 单独设计完整 copy/denoiser/identity 适配，不冒称当前 fixed-rate 已采用。
+- **Reference only**：Unity 官方 Screen Space Shadows 原理用于全率方向光产品的结构比较，不复制 Unity 源码或扩大许可声明。硬件 gutter oct 过滤采用当前 oct 边界数学的本地数据布局适配，不借外部引擎的性能结论代替 EEngine Cost Card。

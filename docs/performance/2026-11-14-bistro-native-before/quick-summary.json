@@ -1,0 +1,1923 @@
+{
+  "scope": "One round per static/motion input selected for report; already recorded extra rounds retained but not merged. Remaining seven shader slices cancelled by user. Road runner interrupted: no verified release ledger for road.",
+  "generatedAt": "2026-11-13T18:57:21.215Z",
+  "sessions": [
+    {
+      "name": "default-full",
+      "groups": {
+        "static": {
+          "gpu": {
+            "n": 128,
+            "p50": 17.498112,
+            "p95": 17.956864,
+            "mean": 17.64096000000001,
+            "min": 17.104896,
+            "max": 30.998528
+          },
+          "stages": {
+            "visibility": {
+              "n": 128,
+              "p50": 1.2451840000000005,
+              "p95": 1.5728639999999998,
+              "mean": 1.3061120000000004,
+              "min": 1.048576,
+              "max": 1.8350080000000002
+            },
+            "hzb": {
+              "n": 128,
+              "p50": 0.32767999999999997,
+              "p95": 0.5242879999999994,
+              "mean": 0.3302400000000001,
+              "min": 0.1966079999999999,
+              "max": 0.5898240000000003
+            },
+            "vsm": {
+              "n": 128,
+              "p50": 2.0316159999999996,
+              "p95": 2.359295999999996,
+              "mean": 2.087423999999997,
+              "min": 1.7694719999999973,
+              "max": 3.1457279999999956
+            },
+            "xe-gtao": {
+              "n": 128,
+              "p50": 0.6553599999999999,
+              "p95": 0.7864320000000005,
+              "mean": 0.6584320000000013,
+              "min": 0.5898239999999992,
+              "max": 1.1141119999999995
+            },
+            "surface": {
+              "n": 128,
+              "p50": 2.3592959999999996,
+              "p95": 2.6214399999999998,
+              "mean": 2.4668160000000015,
+              "min": 2.228223999999999,
+              "max": 14.876672000000003
+            },
+            "temporal-classification": {
+              "n": 128,
+              "p50": 0.6553599999999999,
+              "p95": 0.8519679999999994,
+              "mean": 0.6737920000000004,
+              "min": 0.5898240000000001,
+              "max": 1.0485760000000006
+            },
+            "sssr": {
+              "n": 128,
+              "p50": 4.259839999999997,
+              "p95": 4.521984,
+              "mean": 4.271616,
+              "min": 4.128767999999999,
+              "max": 4.653056000000005
+            },
+            "environment-resolve": {
+              "n": 128,
+              "p50": 0.32768000000000086,
+              "p95": 0.3932160000000007,
+              "mean": 0.33894400000000013,
+              "min": 0.26214399999999927,
+              "max": 0.7208959999999998
+            },
+            "fsr3": {
+              "n": 128,
+              "p50": 3.801088,
+              "p95": 4.063231999999999,
+              "mean": 3.838463999999999,
+              "min": 3.670015999999997,
+              "max": 4.2598400000000005
+            },
+            "present": {
+              "n": 128,
+              "p50": 0.19660800000000123,
+              "p95": 0.2621440000000028,
+              "mean": 0.2222080000000002,
+              "min": 0.19660799999999767,
+              "max": 0.2621440000000028
+            },
+            "unattributed": {
+              "n": 128,
+              "p50": 1.4417919999999995,
+              "p95": 1.7694720000000022,
+              "mean": 1.4469119999999995,
+              "min": 1.1141120000000004,
+              "max": 1.9005440000000018
+            }
+          },
+          "cpu": {
+            "n": 1309,
+            "p50": 3.355000000447035,
+            "p95": 4.525000000372529,
+            "mean": 3.4938158900117697,
+            "min": 2.705000000074506,
+            "max": 7.794999999925494
+          },
+          "preparation": {
+            "n": 1309,
+            "p50": 1.1599999982863665,
+            "p95": 1.674999998882413,
+            "mean": 1.223663101620215,
+            "min": 0.9800000004470348,
+            "max": 2.849999999627471
+          },
+          "completionLatency": {
+            "n": 1309,
+            "p50": 32.19500000029802,
+            "p95": 34.96499999985099,
+            "mean": 33.1292551566069,
+            "min": 29.980000000447035,
+            "max": 295.0800000000745
+          },
+          "submittedPerSecond": 54.49645731395719,
+          "submitted": 1309,
+          "actualMetersPerSecond": {
+            "n": 0,
+            "p50": null,
+            "p95": null,
+            "mean": null,
+            "min": null,
+            "max": null
+          },
+          "missingPoseJoins": 0,
+          "workload": {
+            "surface.audit.validPixels": {
+              "n": 8,
+              "p50": 113263,
+              "p95": 113305,
+              "mean": 113270.875,
+              "min": 113253,
+              "max": 113305
+            },
+            "surface.audit.recoveryEvaluations": {
+              "n": 8,
+              "p50": 97226,
+              "p95": 97656,
+              "mean": 97289.375,
+              "min": 96832,
+              "max": 97656
+            },
+            "surface.audit.primitiveTileOccurrences": {
+              "n": 8,
+              "p50": 18157,
+              "p95": 18234,
+              "mean": 18160.625,
+              "min": 18108,
+              "max": 18234
+            },
+            "surface.audit.sssrBaseRays": {
+              "n": 8,
+              "p50": 28650,
+              "p95": 28676,
+              "mean": 28654.25,
+              "min": 28633,
+              "max": 28676
+            },
+            "surface.audit.sssrCoatRays": {
+              "n": 8,
+              "p50": 0,
+              "p95": 0,
+              "mean": 0,
+              "min": 0,
+              "max": 0
+            },
+            "vsm.dirtyPages": {
+              "n": 8,
+              "p50": 0,
+              "p95": 0,
+              "mean": 0,
+              "min": 0,
+              "max": 0
+            }
+          },
+          "windows": [
+            "A0-capture",
+            "A0-normal-before",
+            "A0-normal-after",
+            "A0-workload"
+          ]
+        }
+      },
+      "conditions": {
+        "resolution": {
+          "css": [
+            1920,
+            1080
+          ],
+          "output": [
+            1920,
+            1080
+          ],
+          "internal": [
+            1920,
+            1080
+          ],
+          "pixelRatio": 1,
+          "renderScale": 1
+        },
+        "camera": {
+          "position": [
+            198.26577287291752,
+            162.7944584826143,
+            185.14379808761575
+          ],
+          "near": 0.025858788505588814,
+          "far": 2585.8788505588814,
+          "fov": 59.99999999999999,
+          "forward": [
+            -0.6000000160152309,
+            -0.4999999934778111,
+            -0.6244997896748337
+          ]
+        },
+        "renderState": {
+          "frame": 498,
+          "paused": false,
+          "view": "none",
+          "vsm": true,
+          "vsmSettings": {
+            "angularBiasTexels": 0.45,
+            "depthBiasTexels": 8,
+            "filterMode": "stable-pcf",
+            "filterRadiusTexels": 1.5,
+            "lightSize": 1,
+            "clipExtentScale": 0.25,
+            "clipSelectionBias": 1,
+            "clipTransitionRatio": 0.11,
+            "debugView": "none",
+            "shadowLodErrorTexels": 1,
+            "dirtyPageBudget": 1287
+          },
+          "gtao": true,
+          "ambientOcclusionSettings": {
+            "enabled": true,
+            "mode": "fast",
+            "radiusMeters": 1,
+            "metersPerWorldUnit": 1,
+            "strength": 1,
+            "finalValuePower": 2.2
+          },
+          "fsr3": true,
+          "bloom": false,
+          "jitter": true,
+          "hzb": true,
+          "sse": 4,
+          "renderScale": 1,
+          "controls": {
+            "movementSpeed": 3,
+            "dampingFactor": 0.35,
+            "lookSpeed": 0.15,
+            "autoForward": false
+          },
+          "temporal": {
+            "submittedSamples": 498,
+            "inputHistoryValid": true,
+            "color": {
+              "name": "color",
+              "descriptor": {
+                "name": "color",
+                "semantic": "reconstructed-radiance",
+                "resolutionDomain": "output-full",
+                "format": "rgba16float",
+                "bufferCount": 2,
+                "preExposure": "working-linear-rescale",
+                "lightingDependent": false
+              },
+              "active": true,
+              "valid": true,
+              "readValid": true,
+              "readIndex": 0,
+              "writeIndex": 1,
+              "revision": 8,
+              "invalidationCount": 8,
+              "lastInvalidationReason": "internal-resize",
+              "preExposureScale": 1
+            },
+            "identity": {
+              "name": "identity",
+              "descriptor": {
+                "name": "identity",
+                "semantic": "temporal-surface-identity",
+                "resolutionDomain": "internal-full",
+                "format": "rgba32uint",
+                "bufferCount": 2,
+                "preExposure": "none",
+                "lightingDependent": false
+              },
+              "active": true,
+              "valid": true,
+              "readValid": true,
+              "readIndex": 0,
+              "writeIndex": 1,
+              "revision": 6,
+              "invalidationCount": 6,
+              "lastInvalidationReason": "initial",
+              "preExposureScale": 1
+            },
+            "fsr3Generation": 1,
+            "ao": {
+              "valid": true,
+              "inputValid": true,
+              "readIndex": 0,
+              "allocatedBytes": 41472416,
+              "retiredBytes": 0
+            },
+            "seedAllocatedBytes": 107827200,
+            "fsr3AllocatedBytes": 78797009,
+            "reconstruction": "fsr3",
+            "temporalPolicy": "native",
+            "jitter": {
+              "committed": [
+                -0.25,
+                0.16666666666666663
+              ],
+              "pending": null,
+              "phaseCount": 8,
+              "committedFrame": 497
+            },
+            "phaseIndex": 1
+          },
+          "resolution": {
+            "css": [
+              1920,
+              1080
+            ],
+            "output": [
+              1920,
+              1080
+            ],
+            "internal": [
+              1920,
+              1080
+            ],
+            "pixelRatio": 1,
+            "renderScale": 1
+          },
+          "exposure": {
+            "autoExposure": false,
+            "fixedExposure": 5,
+            "settings": {
+              "lowPercentile": 0.6,
+              "highPercentile": 0.95,
+              "highlightHeadroom": 2
+            },
+            "lastRequestedGpuSample": null
+          },
+          "environment": {
+            "solarEnabled": true,
+            "source": "physical",
+            "timeSeconds": 0,
+            "weather": {
+              "enabled": false,
+              "revision": 0,
+              "coverage": 0.3,
+              "wind": [
+                10,
+                0
+              ],
+              "layers": [
+                {
+                  "altitude": 1500,
+                  "thickness": 2500,
+                  "density": 0.2,
+                  "shape": 1,
+                  "detail": 1,
+                  "weatherExponent": 1,
+                  "heightBias": 0.35,
+                  "filterWidth": 0.6,
+                  "profile": [
+                    0,
+                    0,
+                    0.75,
+                    0.25
+                  ]
+                },
+                {
+                  "altitude": 5000,
+                  "thickness": 2000,
+                  "density": 0.12,
+                  "shape": 1,
+                  "detail": 1,
+                  "weatherExponent": 1,
+                  "heightBias": 0.35,
+                  "filterWidth": 0.6,
+                  "profile": [
+                    0,
+                    0,
+                    0.75,
+                    0.25
+                  ]
+                },
+                {
+                  "altitude": 9500,
+                  "thickness": 500,
+                  "density": 0.03,
+                  "shape": 1,
+                  "detail": 0.2,
+                  "weatherExponent": 1,
+                  "heightBias": 0.35,
+                  "filterWidth": 0.6,
+                  "profile": [
+                    0,
+                    0,
+                    0.75,
+                    0.25
+                  ]
+                }
+              ],
+              "scattering": 1,
+              "absorption": 0,
+              "field": null,
+              "prefixBudgetBytes": 16777216
+            },
+            "lutGeneration": 1,
+            "worldToUnit": 0.001,
+            "sunDirectionWorld": [
+              -0.7348520704976378,
+              0.6500805660340715,
+              -0.19335897225149898
+            ],
+            "sunIrradiance": [
+              3.2428000000000003,
+              4.070880000000001,
+              4.206356
+            ],
+            "skyLuminanceScale": 3,
+            "lightingDiagnostic": "all",
+            "aerialPerspectiveEnabled": true,
+            "shadowLength": [
+              0,
+              0
+            ]
+          },
+          "sunCalendar": {
+            "enabled": true,
+            "year": 2026,
+            "dayOfYear": 44,
+            "timeOfDay": 13,
+            "latitude": 35,
+            "longitude": 0
+          },
+          "authoredLights": 0,
+          "authoredHdr": false,
+          "ssr": {
+            "enabled": true,
+            "strength": 1,
+            "reflectionResolution": "low-rate",
+            "maxRoughness": 0.6,
+            "thicknessMeters": 0.02,
+            "metersPerWorldUnit": 1,
+            "temporalStability": 0.7
+          },
+          "stages": [
+            "visibility",
+            "hzb",
+            "local-light-work",
+            "vsm",
+            "xe-gtao",
+            "surface",
+            "temporal-classification",
+            "sssr",
+            "environment-resolve",
+            "fsr3",
+            "radiometry",
+            "bloom",
+            "present"
+          ],
+          "camera": {
+            "position": [
+              198.26577287291752,
+              162.7944584826143,
+              185.14379808761575
+            ],
+            "near": 0.025858788505588814,
+            "far": 2585.8788505588814,
+            "fov": 59.99999999999999,
+            "forward": [
+              -0.6000000160152309,
+              -0.4999999934778111,
+              -0.6244997896748337
+            ]
+          },
+          "geometryActivity": "PENDING",
+          "geometryDelta": {
+            "uploadedBytes": 0,
+            "evicted": 0,
+            "reloads": 0
+          },
+          "streamingError": null,
+          "visualStability": "NOT VERIFIED: full texture mips do not establish geometry or lighting stability"
+        },
+        "asset": {
+          "bytes": 1035637812,
+          "images": 405,
+          "materials": 132,
+          "meshes": 1296,
+          "path": "C:\\eengine-cook\\20261112\\source\\BistroExterior_static_fixed_occlusion.glb",
+          "primitives": 1591,
+          "sha256": "fd2e08c41da4d89bba1b04f4bd8df4824c6937bbe53a17edd4e278f7e3b5f641",
+          "textures": 405,
+          "triangles": 2829226
+        }
+      },
+      "sourceHead": "1c8fce3691c810c999f83f799551c8e9a59bac13",
+      "sourceChanged": [],
+      "errors": [],
+      "savedWindows": 51,
+      "savedCaptureFrames": 3056,
+      "lifecycle": {
+        "geometry": {
+          "allocatedBytes": 0,
+          "metadataBytes": 0,
+          "totalBytes": 0,
+          "peakBytes": 221709312,
+          "metadataPeakBytes": 70707968,
+          "totalPeakBytes": 290620912,
+          "allocations": 0,
+          "metadataAllocations": 0,
+          "limitBytes": 536870912,
+          "metadataLimitBytes": 268435456
+        },
+        "resources": {
+          "revision": 13501,
+          "resources": [],
+          "totalBytes": 0,
+          "peakBytes": 1066615796,
+          "liveBytes": 0,
+          "retiredBytes": 0,
+          "livePeakBytes": 1066615796,
+          "retiredPeakBytes": 555248428,
+          "createdCount": 6412,
+          "destroyedCount": 6412,
+          "counts": {
+            "buffer": 0,
+            "texture": 0,
+            "sampler": 0,
+            "bindGroup": 0,
+            "pipeline": 0
+          },
+          "categories": {
+            "history": {
+              "bytes": 0,
+              "peakBytes": 283520569,
+              "count": 0
+            },
+            "upload": {
+              "bytes": 0,
+              "peakBytes": 985000,
+              "count": 0
+            },
+            "resident": {
+              "bytes": 0,
+              "peakBytes": 361429535,
+              "count": 0
+            },
+            "transient": {
+              "bytes": 0,
+              "peakBytes": 454927564,
+              "count": 0
+            },
+            "profiler": {
+              "bytes": 0,
+              "peakBytes": 39432,
+              "count": 0
+            },
+            "readback": {
+              "bytes": 0,
+              "peakBytes": 7704,
+              "count": 0
+            }
+          },
+          "owners": {}
+        }
+      },
+      "finished": "2026-11-13T18:29:46.834Z",
+      "stoppedByUser": false
+    },
+    {
+      "name": "tavern-front",
+      "groups": {
+        "static": {
+          "gpu": {
+            "n": 128,
+            "p50": 40.63232,
+            "p95": 41.156608,
+            "mean": 40.620544,
+            "min": 39.583743999999996,
+            "max": 41.680896
+          },
+          "stages": {
+            "visibility": {
+              "n": 128,
+              "p50": 2.162688,
+              "p95": 2.555904,
+              "mean": 2.194432000000004,
+              "min": 1.769472,
+              "max": 2.818048
+            },
+            "hzb": {
+              "n": 128,
+              "p50": 0.32767999999999997,
+              "p95": 0.3276800000000004,
+              "mean": 0.32153600000000054,
+              "min": 0.19660800000000034,
+              "max": 0.5898240000000001
+            },
+            "vsm": {
+              "n": 128,
+              "p50": 2.9491199999999997,
+              "p95": 3.3423359999999978,
+              "mean": 2.998271999999999,
+              "min": 2.6869760000000005,
+              "max": 3.8010879999999956
+            },
+            "xe-gtao": {
+              "n": 128,
+              "p50": 2.0316160000000005,
+              "p95": 2.228223999999999,
+              "mean": 2.0377600000000053,
+              "min": 1.966079999999998,
+              "max": 2.3592959999999996
+            },
+            "surface": {
+              "n": 128,
+              "p50": 15.466495999999992,
+              "p95": 15.72864,
+              "mean": 15.430655999999997,
+              "min": 14.942207999999999,
+              "max": 15.925248000000003
+            },
+            "temporal-classification": {
+              "n": 128,
+              "p50": 0.6553599999999982,
+              "p95": 0.7208960000000033,
+              "mean": 0.6543360000000005,
+              "min": 0.5898240000000001,
+              "max": 0.917504000000001
+            },
+            "sssr": {
+              "n": 128,
+              "p50": 10.42022399999999,
+              "p95": 10.682367999999997,
+              "mean": 10.431488000000007,
+              "min": 10.158079999999998,
+              "max": 11.010047999999998
+            },
+            "environment-resolve": {
+              "n": 128,
+              "p50": 0.5242879999999985,
+              "p95": 0.5242880000000056,
+              "mean": 0.4981759999999996,
+              "min": 0.45875199999999694,
+              "max": 0.8519679999999994
+            },
+            "fsr3": {
+              "n": 128,
+              "p50": 4.325376000000006,
+              "p95": 4.653055999999999,
+              "mean": 4.383744000000004,
+              "min": 4.259839999999997,
+              "max": 4.980736
+            },
+            "present": {
+              "n": 128,
+              "p50": 0.26214399999999927,
+              "p95": 0.26214400000000637,
+              "mean": 0.23500799999999955,
+              "min": 0.19660799999999767,
+              "max": 0.26214400000000637
+            },
+            "unattributed": {
+              "n": 128,
+              "p50": 1.4417919999999924,
+              "p95": 1.7694720000000004,
+              "mean": 1.4351360000000002,
+              "min": 1.1796479999999931,
+              "max": 1.9005439999999965
+            }
+          },
+          "cpu": {
+            "n": 741,
+            "p50": 3.3799999989569187,
+            "p95": 8,
+            "mean": 3.9883535762999944,
+            "min": 2.7799999993294477,
+            "max": 11.220000000670552
+          },
+          "preparation": {
+            "n": 741,
+            "p50": 1.0800000000745058,
+            "p95": 2.6150000002235174,
+            "mean": 1.2982321188039827,
+            "min": 0.9700000006705523,
+            "max": 4.269999999552965
+          },
+          "completionLatency": {
+            "n": 741,
+            "p50": 76.76500000059605,
+            "p95": 78.92500000074506,
+            "mean": 76.17944669364556,
+            "min": 65.59999999962747,
+            "max": 85.01500000059605
+          },
+          "submittedPerSecond": 24.692147896969498,
+          "submitted": 741,
+          "actualMetersPerSecond": {
+            "n": 0,
+            "p50": null,
+            "p95": null,
+            "mean": null,
+            "min": null,
+            "max": null
+          },
+          "missingPoseJoins": 0,
+          "workload": {
+            "surface.audit.validPixels": {
+              "n": 128,
+              "p50": 2045300,
+              "p95": 2045536,
+              "mean": 2045356.125,
+              "min": 2045164,
+              "max": 2045536
+            },
+            "surface.audit.recoveryEvaluations": {
+              "n": 128,
+              "p50": 1399170,
+              "p95": 1401101,
+              "mean": 1399525.890625,
+              "min": 1398481,
+              "max": 1401101
+            },
+            "surface.audit.primitiveTileOccurrences": {
+              "n": 128,
+              "p50": 182080,
+              "p95": 182412,
+              "mean": 182171.703125,
+              "min": 181931,
+              "max": 182412
+            },
+            "surface.audit.sssrBaseRays": {
+              "n": 128,
+              "p50": 511530,
+              "p95": 511590,
+              "mean": 511538.375,
+              "min": 511473,
+              "max": 511590
+            },
+            "surface.audit.sssrCoatRays": {
+              "n": 128,
+              "p50": 0,
+              "p95": 0,
+              "mean": 0,
+              "min": 0,
+              "max": 0
+            },
+            "vsm.dirtyPages": {
+              "n": 128,
+              "p50": 0,
+              "p95": 0,
+              "mean": 0,
+              "min": 0,
+              "max": 0
+            }
+          },
+          "windows": [
+            "A0-capture",
+            "A0-normal-before",
+            "A0-normal-after",
+            "A0-workload-part0",
+            "A0-workload-part1"
+          ]
+        }
+      },
+      "conditions": {
+        "resolution": {
+          "css": [
+            1920,
+            1080
+          ],
+          "output": [
+            1920,
+            1080
+          ],
+          "internal": [
+            1920,
+            1080
+          ],
+          "pixelRatio": 1,
+          "renderScale": 1
+        },
+        "camera": {
+          "position": [
+            9,
+            2.020384117508198,
+            17
+          ],
+          "near": 0.025858788505588814,
+          "far": 2585.8788505588814,
+          "fov": 59.99999999999999,
+          "forward": [
+            -0.27472111608891064,
+            0,
+            -0.9615239510146709
+          ]
+        },
+        "renderState": {
+          "frame": 421,
+          "paused": false,
+          "view": "none",
+          "vsm": true,
+          "vsmSettings": {
+            "angularBiasTexels": 0.45,
+            "depthBiasTexels": 8,
+            "filterMode": "stable-pcf",
+            "filterRadiusTexels": 1.5,
+            "lightSize": 1,
+            "clipExtentScale": 0.25,
+            "clipSelectionBias": 1,
+            "clipTransitionRatio": 0.11,
+            "debugView": "none",
+            "shadowLodErrorTexels": 1,
+            "dirtyPageBudget": 1287
+          },
+          "gtao": true,
+          "ambientOcclusionSettings": {
+            "enabled": true,
+            "mode": "fast",
+            "radiusMeters": 1,
+            "metersPerWorldUnit": 1,
+            "strength": 1,
+            "finalValuePower": 2.2
+          },
+          "fsr3": true,
+          "bloom": false,
+          "jitter": true,
+          "hzb": true,
+          "sse": 4,
+          "renderScale": 1,
+          "controls": {
+            "movementSpeed": 3,
+            "dampingFactor": 0.35,
+            "lookSpeed": 0.15,
+            "autoForward": false
+          },
+          "temporal": {
+            "submittedSamples": 421,
+            "inputHistoryValid": true,
+            "color": {
+              "name": "color",
+              "descriptor": {
+                "name": "color",
+                "semantic": "reconstructed-radiance",
+                "resolutionDomain": "output-full",
+                "format": "rgba16float",
+                "bufferCount": 2,
+                "preExposure": "working-linear-rescale",
+                "lightingDependent": false
+              },
+              "active": true,
+              "valid": true,
+              "readValid": true,
+              "readIndex": 1,
+              "writeIndex": 0,
+              "revision": 9,
+              "invalidationCount": 9,
+              "lastInvalidationReason": "explicit",
+              "preExposureScale": 1
+            },
+            "identity": {
+              "name": "identity",
+              "descriptor": {
+                "name": "identity",
+                "semantic": "temporal-surface-identity",
+                "resolutionDomain": "internal-full",
+                "format": "rgba32uint",
+                "bufferCount": 2,
+                "preExposure": "none",
+                "lightingDependent": false
+              },
+              "active": true,
+              "valid": true,
+              "readValid": true,
+              "readIndex": 1,
+              "writeIndex": 0,
+              "revision": 7,
+              "invalidationCount": 7,
+              "lastInvalidationReason": "explicit",
+              "preExposureScale": 1
+            },
+            "fsr3Generation": 2,
+            "ao": {
+              "valid": true,
+              "inputValid": true,
+              "readIndex": 1,
+              "allocatedBytes": 41472416,
+              "retiredBytes": 0
+            },
+            "seedAllocatedBytes": 107827200,
+            "fsr3AllocatedBytes": 78797009,
+            "reconstruction": "fsr3",
+            "temporalPolicy": "native",
+            "jitter": {
+              "committed": [
+                0.125,
+                0.2777777777777777
+              ],
+              "pending": null,
+              "phaseCount": 8,
+              "committedFrame": 160
+            },
+            "phaseIndex": 4
+          },
+          "resolution": {
+            "css": [
+              1920,
+              1080
+            ],
+            "output": [
+              1920,
+              1080
+            ],
+            "internal": [
+              1920,
+              1080
+            ],
+            "pixelRatio": 1,
+            "renderScale": 1
+          },
+          "exposure": {
+            "autoExposure": false,
+            "fixedExposure": 5,
+            "settings": {
+              "lowPercentile": 0.6,
+              "highPercentile": 0.95,
+              "highlightHeadroom": 2
+            },
+            "lastRequestedGpuSample": null
+          },
+          "environment": {
+            "solarEnabled": true,
+            "source": "physical",
+            "timeSeconds": 0,
+            "weather": {
+              "enabled": false,
+              "revision": 0,
+              "coverage": 0.3,
+              "wind": [
+                10,
+                0
+              ],
+              "layers": [
+                {
+                  "altitude": 1500,
+                  "thickness": 2500,
+                  "density": 0.2,
+                  "shape": 1,
+                  "detail": 1,
+                  "weatherExponent": 1,
+                  "heightBias": 0.35,
+                  "filterWidth": 0.6,
+                  "profile": [
+                    0,
+                    0,
+                    0.75,
+                    0.25
+                  ]
+                },
+                {
+                  "altitude": 5000,
+                  "thickness": 2000,
+                  "density": 0.12,
+                  "shape": 1,
+                  "detail": 1,
+                  "weatherExponent": 1,
+                  "heightBias": 0.35,
+                  "filterWidth": 0.6,
+                  "profile": [
+                    0,
+                    0,
+                    0.75,
+                    0.25
+                  ]
+                },
+                {
+                  "altitude": 9500,
+                  "thickness": 500,
+                  "density": 0.03,
+                  "shape": 1,
+                  "detail": 0.2,
+                  "weatherExponent": 1,
+                  "heightBias": 0.35,
+                  "filterWidth": 0.6,
+                  "profile": [
+                    0,
+                    0,
+                    0.75,
+                    0.25
+                  ]
+                }
+              ],
+              "scattering": 1,
+              "absorption": 0,
+              "field": null,
+              "prefixBudgetBytes": 16777216
+            },
+            "lutGeneration": 1,
+            "worldToUnit": 0.001,
+            "sunDirectionWorld": [
+              -0.7348520704976378,
+              0.6500805660340715,
+              -0.19335897225149898
+            ],
+            "sunIrradiance": [
+              3.2428000000000003,
+              4.070880000000001,
+              4.206356
+            ],
+            "skyLuminanceScale": 3,
+            "lightingDiagnostic": "all",
+            "aerialPerspectiveEnabled": true,
+            "shadowLength": [
+              0,
+              0
+            ]
+          },
+          "sunCalendar": {
+            "enabled": true,
+            "year": 2026,
+            "dayOfYear": 44,
+            "timeOfDay": 13,
+            "latitude": 35,
+            "longitude": 0
+          },
+          "authoredLights": 0,
+          "authoredHdr": false,
+          "ssr": {
+            "enabled": true,
+            "strength": 1,
+            "reflectionResolution": "low-rate",
+            "maxRoughness": 0.6,
+            "thicknessMeters": 0.02,
+            "metersPerWorldUnit": 1,
+            "temporalStability": 0.7
+          },
+          "stages": [
+            "visibility",
+            "hzb",
+            "local-light-work",
+            "vsm",
+            "xe-gtao",
+            "surface",
+            "temporal-classification",
+            "sssr",
+            "environment-resolve",
+            "fsr3",
+            "radiometry",
+            "bloom",
+            "present"
+          ],
+          "camera": {
+            "position": [
+              9,
+              2.020384117508198,
+              17
+            ],
+            "near": 0.025858788505588814,
+            "far": 2585.8788505588814,
+            "fov": 59.99999999999999,
+            "forward": [
+              -0.27472111608891064,
+              0,
+              -0.9615239510146709
+            ]
+          },
+          "geometryActivity": "PENDING",
+          "geometryDelta": {
+            "uploadedBytes": 0,
+            "evicted": 0,
+            "reloads": 0
+          },
+          "streamingError": null,
+          "visualStability": "NOT VERIFIED: full texture mips do not establish geometry or lighting stability"
+        },
+        "asset": {
+          "bytes": 1035637812,
+          "images": 405,
+          "materials": 132,
+          "meshes": 1296,
+          "path": "C:\\eengine-cook\\20261112\\source\\BistroExterior_static_fixed_occlusion.glb",
+          "primitives": 1591,
+          "sha256": "fd2e08c41da4d89bba1b04f4bd8df4824c6937bbe53a17edd4e278f7e3b5f641",
+          "textures": 405,
+          "triangles": 2829226
+        }
+      },
+      "sourceHead": "1c8fce3691c810c999f83f799551c8e9a59bac13",
+      "sourceChanged": [],
+      "errors": [],
+      "savedWindows": 21,
+      "savedCaptureFrames": 960,
+      "lifecycle": {
+        "geometry": {
+          "allocatedBytes": 0,
+          "metadataBytes": 0,
+          "totalBytes": 0,
+          "peakBytes": 221709312,
+          "metadataPeakBytes": 70707968,
+          "totalPeakBytes": 290620912,
+          "allocations": 0,
+          "metadataAllocations": 0,
+          "limitBytes": 536870912,
+          "metadataLimitBytes": 268435456
+        },
+        "resources": {
+          "revision": 11679,
+          "resources": [],
+          "totalBytes": 0,
+          "peakBytes": 1066092100,
+          "liveBytes": 0,
+          "retiredBytes": 0,
+          "livePeakBytes": 1066092100,
+          "retiredPeakBytes": 321454305,
+          "createdCount": 5781,
+          "destroyedCount": 5781,
+          "counts": {
+            "buffer": 0,
+            "texture": 0,
+            "sampler": 0,
+            "bindGroup": 0,
+            "pipeline": 0
+          },
+          "categories": {
+            "history": {
+              "bytes": 0,
+              "peakBytes": 283520569,
+              "count": 0
+            },
+            "upload": {
+              "bytes": 0,
+              "peakBytes": 985000,
+              "count": 0
+            },
+            "resident": {
+              "bytes": 0,
+              "peakBytes": 361429535,
+              "count": 0
+            },
+            "transient": {
+              "bytes": 0,
+              "peakBytes": 454568428,
+              "count": 0
+            },
+            "profiler": {
+              "bytes": 0,
+              "peakBytes": 39432,
+              "count": 0
+            },
+            "readback": {
+              "bytes": 0,
+              "peakBytes": 7704,
+              "count": 0
+            }
+          },
+          "owners": {}
+        }
+      },
+      "finished": "2026-11-13T18:36:33.750Z",
+      "stoppedByUser": false
+    },
+    {
+      "name": "road",
+      "groups": {
+        "slow": {
+          "gpu": {
+            "n": 640,
+            "p50": 40.828928,
+            "p95": 42.205183999999996,
+            "mean": 40.95723520000027,
+            "min": 39.452672,
+            "max": 45.54752
+          },
+          "stages": {
+            "visibility": {
+              "n": 640,
+              "p50": 2.2937600000000002,
+              "p95": 2.818048,
+              "mean": 2.338918399999995,
+              "min": 1.7039360000000001,
+              "max": 3.4078720000000002
+            },
+            "hzb": {
+              "n": 640,
+              "p50": 0.32767999999999997,
+              "p95": 0.39321599999999934,
+              "mean": 0.32266239999999635,
+              "min": 0.1966079999999999,
+              "max": 0.6553599999999995
+            },
+            "vsm": {
+              "n": 640,
+              "p50": 3.0146560000000004,
+              "p95": 4.521983999999993,
+              "mean": 3.2593919999999827,
+              "min": 2.621439999999999,
+              "max": 7.798784000000005
+            },
+            "xe-gtao": {
+              "n": 640,
+              "p50": 2.0316160000000005,
+              "p95": 2.293759999999999,
+              "mean": 2.065612799999998,
+              "min": 1.966079999999998,
+              "max": 2.6214400000000024
+            },
+            "surface": {
+              "n": 640,
+              "p50": 15.204352,
+              "p95": 15.663104,
+              "mean": 15.239782399999857,
+              "min": 14.614528000000002,
+              "max": 16.580607999999998
+            },
+            "temporal-classification": {
+              "n": 640,
+              "p50": 0.6553599999999982,
+              "p95": 0.6553600000000017,
+              "mean": 0.6551551999999919,
+              "min": 0.5898239999999966,
+              "max": 1.1141119999999987
+            },
+            "sssr": {
+              "n": 640,
+              "p50": 10.354687999999996,
+              "p95": 10.68236799999999,
+              "mean": 10.366156799999862,
+              "min": 9.961472,
+              "max": 11.862016000000004
+            },
+            "environment-resolve": {
+              "n": 640,
+              "p50": 0.5242879999999985,
+              "p95": 0.5242880000000056,
+              "mean": 0.5005312000000063,
+              "min": 0.45875199999999694,
+              "max": 1.0485760000000042
+            },
+            "fsr3": {
+              "n": 640,
+              "p50": 4.456448000000002,
+              "p95": 4.784128000000003,
+              "mean": 4.4875775999999625,
+              "min": 4.19430400000001,
+              "max": 5.505024000000006
+            },
+            "present": {
+              "n": 640,
+              "p50": 0.26214399999999927,
+              "p95": 0.26214400000000637,
+              "mean": 0.24412160000000332,
+              "min": 0.19660799999999767,
+              "max": 0.5898240000000001
+            },
+            "unattributed": {
+              "n": 640,
+              "p50": 1.4417919999999995,
+              "p95": 1.835008000000002,
+              "mean": 1.4773248000000039,
+              "min": 1.1141119999999987,
+              "max": 2.293759999999992
+            }
+          },
+          "cpu": {
+            "n": 487,
+            "p50": 4.445000000298023,
+            "p95": 9.745000001043081,
+            "mean": 5.120215605753159,
+            "min": 2.7450000010430813,
+            "max": 14.794999999925494
+          },
+          "preparation": {
+            "n": 487,
+            "p50": 1.0899999998509884,
+            "p95": 2.580000000074506,
+            "mean": 1.324414784444431,
+            "min": 1,
+            "max": 4.400000000372529
+          },
+          "completionLatency": {
+            "n": 487,
+            "p50": 76.80000000074506,
+            "p95": 79.9550000000745,
+            "mean": 76.16069815200763,
+            "min": 62.92999999970198,
+            "max": 81.875
+          },
+          "submittedPerSecond": 24.34438253373007,
+          "submitted": 487,
+          "actualMetersPerSecond": {
+            "n": 453,
+            "p50": 0.6073858114652497,
+            "p95": 0.6585012511549624,
+            "mean": 0.6084162409265261,
+            "min": 0.5268703898923792,
+            "max": 0.7980845969862667
+          },
+          "missingPoseJoins": 0,
+          "workload": {
+            "surface.audit.validPixels": {
+              "n": 640,
+              "p50": 2053616,
+              "p95": 2073600,
+              "mean": 2055750.2,
+              "min": 2045164,
+              "max": 2073600
+            },
+            "surface.audit.recoveryEvaluations": {
+              "n": 640,
+              "p50": 1369942,
+              "p95": 1403429,
+              "mean": 1378232.4390625,
+              "min": 1348370,
+              "max": 1410667
+            },
+            "surface.audit.primitiveTileOccurrences": {
+              "n": 640,
+              "p50": 173211,
+              "p95": 182059,
+              "mean": 171411.7640625,
+              "min": 150541,
+              "max": 182412
+            },
+            "surface.audit.sssrBaseRays": {
+              "n": 640,
+              "p50": 513543,
+              "p95": 518400,
+              "mean": 514083.1609375,
+              "min": 511473,
+              "max": 518400
+            },
+            "surface.audit.sssrCoatRays": {
+              "n": 640,
+              "p50": 0,
+              "p95": 0,
+              "mean": 0,
+              "min": 0,
+              "max": 0
+            },
+            "vsm.dirtyPages": {
+              "n": 640,
+              "p50": 0,
+              "p95": 1,
+              "mean": 0.1359375,
+              "min": 0,
+              "max": 6
+            }
+          },
+          "windows": [
+            "C-road-slow-0-capture-0",
+            "C-road-slow-0-capture-1",
+            "C-road-slow-0-capture-2",
+            "C-road-slow-0-capture-3",
+            "C-road-slow-0-capture-4",
+            "C-road-slow-0-normal",
+            "C-road-slow-0-stop",
+            "C-road-slow-0-workload-0-part0",
+            "C-road-slow-0-workload-0-part1",
+            "C-road-slow-0-workload-1-part0",
+            "C-road-slow-0-workload-1-part1",
+            "C-road-slow-0-workload-2-part0",
+            "C-road-slow-0-workload-2-part1",
+            "C-road-slow-0-workload-3-part0",
+            "C-road-slow-0-workload-3-part1",
+            "C-road-slow-0-workload-4-part0",
+            "C-road-slow-0-workload-4-part1"
+          ]
+        },
+        "fast": {
+          "gpu": {
+            "n": 256,
+            "p50": 41.287679999999995,
+            "p95": 43.188224,
+            "mean": 41.462016000000055,
+            "min": 39.387136,
+            "max": 46.53056
+          },
+          "stages": {
+            "visibility": {
+              "n": 256,
+              "p50": 2.228224,
+              "p95": 2.8180479999999997,
+              "mean": 2.301440000000001,
+              "min": 1.6383999999999996,
+              "max": 3.276800000000001
+            },
+            "hzb": {
+              "n": 256,
+              "p50": 0.32767999999999997,
+              "p95": 0.39321599999999934,
+              "mean": 0.3274240000000004,
+              "min": 0.19660799999999945,
+              "max": 0.6553600000000004
+            },
+            "vsm": {
+              "n": 256,
+              "p50": 3.4734079999999983,
+              "p95": 5.308415999999998,
+              "mean": 3.745792000000001,
+              "min": 2.6214399999999998,
+              "max": 8.519679999999996
+            },
+            "xe-gtao": {
+              "n": 256,
+              "p50": 2.0316159999999996,
+              "p95": 2.3592959999999987,
+              "mean": 2.072063999999993,
+              "min": 1.966079999999998,
+              "max": 2.6214399999999998
+            },
+            "surface": {
+              "n": 256,
+              "p50": 15.269888,
+              "p95": 15.794176,
+              "mean": 15.28755199999998,
+              "min": 14.41792,
+              "max": 17.03936
+            },
+            "temporal-classification": {
+              "n": 256,
+              "p50": 0.6553600000000017,
+              "p95": 0.6553600000000017,
+              "mean": 0.6515200000000012,
+              "min": 0.5898239999999966,
+              "max": 1.0485760000000006
+            },
+            "sssr": {
+              "n": 256,
+              "p50": 10.289152000000009,
+              "p95": 10.747904000000005,
+              "mean": 10.353408000000009,
+              "min": 9.961471999999993,
+              "max": 11.141120000000015
+            },
+            "environment-resolve": {
+              "n": 256,
+              "p50": 0.5242879999999985,
+              "p95": 0.5242880000000056,
+              "mean": 0.5007360000000006,
+              "min": 0.45875199999999694,
+              "max": 1.0485760000000042
+            },
+            "fsr3": {
+              "n": 256,
+              "p50": 4.456447999999995,
+              "p95": 4.7841279999999955,
+              "mean": 4.468224000000009,
+              "min": 4.259839999999997,
+              "max": 5.439488000000004
+            },
+            "present": {
+              "n": 256,
+              "p50": 0.26214399999999927,
+              "p95": 0.26214400000000637,
+              "mean": 0.24166399999999988,
+              "min": 0.19660799999999767,
+              "max": 0.45875199999999694
+            },
+            "unattributed": {
+              "n": 256,
+              "p50": 1.5073280000000011,
+              "p95": 1.8350079999999949,
+              "mean": 1.5121919999999998,
+              "min": 1.1141119999999987,
+              "max": 2.0971520000000012
+            }
+          },
+          "cpu": {
+            "n": 491,
+            "p50": 4.244999999180436,
+            "p95": 8.240000000223517,
+            "mean": 4.621283095770054,
+            "min": 2.6899999994784594,
+            "max": 12.894999999552965
+          },
+          "preparation": {
+            "n": 491,
+            "p50": 1.1050000004470348,
+            "p95": 2.425000000745058,
+            "mean": 1.2779429735209937,
+            "min": 0.9949999991804361,
+            "max": 5.0400000009685755
+          },
+          "completionLatency": {
+            "n": 491,
+            "p50": 76.25,
+            "p95": 79.6699999999255,
+            "mean": 76.07224032593143,
+            "min": 64.17999999970198,
+            "max": 83.28500000014901
+          },
+          "submittedPerSecond": 24.545035766516314,
+          "submitted": 491,
+          "actualMetersPerSecond": {
+            "n": 325,
+            "p50": 2.4304289707397513,
+            "p95": 2.6322716504188484,
+            "mean": 2.43694786059188,
+            "min": 2.0362451639424446,
+            "max": 2.836879432624125
+          },
+          "missingPoseJoins": 0,
+          "workload": {
+            "surface.audit.validPixels": {
+              "n": 256,
+              "p50": 2055158,
+              "p95": 2073600,
+              "mean": 2057459.6015625,
+              "min": 2045164,
+              "max": 2073600
+            },
+            "surface.audit.recoveryEvaluations": {
+              "n": 256,
+              "p50": 1366797,
+              "p95": 1403057,
+              "mean": 1375348.9453125,
+              "min": 1348435,
+              "max": 1405843
+            },
+            "surface.audit.primitiveTileOccurrences": {
+              "n": 256,
+              "p50": 170898,
+              "p95": 182232,
+              "mean": 169175.46875,
+              "min": 150542,
+              "max": 182412
+            },
+            "surface.audit.sssrBaseRays": {
+              "n": 256,
+              "p50": 513931,
+              "p95": 518400,
+              "mean": 514493.6171875,
+              "min": 511473,
+              "max": 518400
+            },
+            "surface.audit.sssrCoatRays": {
+              "n": 256,
+              "p50": 0,
+              "p95": 0,
+              "mean": 0,
+              "min": 0,
+              "max": 0
+            },
+            "vsm.dirtyPages": {
+              "n": 256,
+              "p50": 0,
+              "p95": 4,
+              "mean": 0.61328125,
+              "min": 0,
+              "max": 8
+            }
+          },
+          "windows": [
+            "C-road-fast-0-capture-0",
+            "C-road-fast-0-capture-1",
+            "C-road-fast-0-normal",
+            "C-road-fast-0-stop",
+            "C-road-fast-0-workload-0-part0",
+            "C-road-fast-0-workload-0-part1",
+            "C-road-fast-0-workload-1-part0",
+            "C-road-fast-0-workload-1-part1"
+          ]
+        }
+      },
+      "conditions": {
+        "resolution": {
+          "css": [
+            1920,
+            1080
+          ],
+          "output": [
+            1920,
+            1080
+          ],
+          "internal": [
+            1920,
+            1080
+          ],
+          "pixelRatio": 1,
+          "renderScale": 1
+        },
+        "camera": {
+          "position": [
+            9,
+            2.020384117508198,
+            17
+          ],
+          "near": 0.025858788505588814,
+          "far": 2585.8788505588814,
+          "fov": 59.99999999999999,
+          "forward": [
+            -0.27472111608891064,
+            0,
+            -0.9615239510146709
+          ]
+        },
+        "renderState": {
+          "frame": 430,
+          "paused": false,
+          "view": "none",
+          "vsm": true,
+          "vsmSettings": {
+            "angularBiasTexels": 0.45,
+            "depthBiasTexels": 8,
+            "filterMode": "stable-pcf",
+            "filterRadiusTexels": 1.5,
+            "lightSize": 1,
+            "clipExtentScale": 0.25,
+            "clipSelectionBias": 1,
+            "clipTransitionRatio": 0.11,
+            "debugView": "none",
+            "shadowLodErrorTexels": 1,
+            "dirtyPageBudget": 1287
+          },
+          "gtao": true,
+          "ambientOcclusionSettings": {
+            "enabled": true,
+            "mode": "fast",
+            "radiusMeters": 1,
+            "metersPerWorldUnit": 1,
+            "strength": 1,
+            "finalValuePower": 2.2
+          },
+          "fsr3": true,
+          "bloom": false,
+          "jitter": true,
+          "hzb": true,
+          "sse": 4,
+          "renderScale": 1,
+          "controls": {
+            "movementSpeed": 3,
+            "dampingFactor": 0.35,
+            "lookSpeed": 0.15,
+            "autoForward": false
+          },
+          "temporal": {
+            "submittedSamples": 430,
+            "inputHistoryValid": true,
+            "color": {
+              "name": "color",
+              "descriptor": {
+                "name": "color",
+                "semantic": "reconstructed-radiance",
+                "resolutionDomain": "output-full",
+                "format": "rgba16float",
+                "bufferCount": 2,
+                "preExposure": "working-linear-rescale",
+                "lightingDependent": false
+              },
+              "active": true,
+              "valid": true,
+              "readValid": true,
+              "readIndex": 0,
+              "writeIndex": 1,
+              "revision": 9,
+              "invalidationCount": 9,
+              "lastInvalidationReason": "explicit",
+              "preExposureScale": 1
+            },
+            "identity": {
+              "name": "identity",
+              "descriptor": {
+                "name": "identity",
+                "semantic": "temporal-surface-identity",
+                "resolutionDomain": "internal-full",
+                "format": "rgba32uint",
+                "bufferCount": 2,
+                "preExposure": "none",
+                "lightingDependent": false
+              },
+              "active": true,
+              "valid": true,
+              "readValid": true,
+              "readIndex": 0,
+              "writeIndex": 1,
+              "revision": 7,
+              "invalidationCount": 7,
+              "lastInvalidationReason": "explicit",
+              "preExposureScale": 1
+            },
+            "fsr3Generation": 2,
+            "ao": {
+              "valid": true,
+              "inputValid": true,
+              "readIndex": 0,
+              "allocatedBytes": 41472416,
+              "retiredBytes": 0
+            },
+            "seedAllocatedBytes": 107827200,
+            "fsr3AllocatedBytes": 78797009,
+            "reconstruction": "fsr3",
+            "temporalPolicy": "native",
+            "jitter": {
+              "committed": [
+                -0.125,
+                -0.2777777777777778
+              ],
+              "pending": null,
+              "phaseCount": 8,
+              "committedFrame": 160
+            },
+            "phaseIndex": 5
+          },
+          "resolution": {
+            "css": [
+              1920,
+              1080
+            ],
+            "output": [
+              1920,
+              1080
+            ],
+            "internal": [
+              1920,
+              1080
+            ],
+            "pixelRatio": 1,
+            "renderScale": 1
+          },
+          "exposure": {
+            "autoExposure": false,
+            "fixedExposure": 5,
+            "settings": {
+              "lowPercentile": 0.6,
+              "highPercentile": 0.95,
+              "highlightHeadroom": 2
+            },
+            "lastRequestedGpuSample": null
+          },
+          "environment": {
+            "solarEnabled": true,
+            "source": "physical",
+            "timeSeconds": 0,
+            "weather": {
+              "enabled": false,
+              "revision": 0,
+              "coverage": 0.3,
+              "wind": [
+                10,
+                0
+              ],
+              "layers": [
+                {
+                  "altitude": 1500,
+                  "thickness": 2500,
+                  "density": 0.2,
+                  "shape": 1,
+                  "detail": 1,
+                  "weatherExponent": 1,
+                  "heightBias": 0.35,
+                  "filterWidth": 0.6,
+                  "profile": [
+                    0,
+                    0,
+                    0.75,
+                    0.25
+                  ]
+                },
+                {
+                  "altitude": 5000,
+                  "thickness": 2000,
+                  "density": 0.12,
+                  "shape": 1,
+                  "detail": 1,
+                  "weatherExponent": 1,
+                  "heightBias": 0.35,
+                  "filterWidth": 0.6,
+                  "profile": [
+                    0,
+                    0,
+                    0.75,
+                    0.25
+                  ]
+                },
+                {
+                  "altitude": 9500,
+                  "thickness": 500,
+                  "density": 0.03,
+                  "shape": 1,
+                  "detail": 0.2,
+                  "weatherExponent": 1,
+                  "heightBias": 0.35,
+                  "filterWidth": 0.6,
+                  "profile": [
+                    0,
+                    0,
+                    0.75,
+                    0.25
+                  ]
+                }
+              ],
+              "scattering": 1,
+              "absorption": 0,
+              "field": null,
+              "prefixBudgetBytes": 16777216
+            },
+            "lutGeneration": 1,
+            "worldToUnit": 0.001,
+            "sunDirectionWorld": [
+              -0.7348520704976378,
+              0.6500805660340715,
+              -0.19335897225149898
+            ],
+            "sunIrradiance": [
+              3.2428000000000003,
+              4.070880000000001,
+              4.206356
+            ],
+            "skyLuminanceScale": 3,
+            "lightingDiagnostic": "all",
+            "aerialPerspectiveEnabled": true,
+            "shadowLength": [
+              0,
+              0
+            ]
+          },
+          "sunCalendar": {
+            "enabled": true,
+            "year": 2026,
+            "dayOfYear": 44,
+            "timeOfDay": 13,
+            "latitude": 35,
+            "longitude": 0
+          },
+          "authoredLights": 0,
+          "authoredHdr": false,
+          "ssr": {
+            "enabled": true,
+            "strength": 1,
+            "reflectionResolution": "low-rate",
+            "maxRoughness": 0.6,
+            "thicknessMeters": 0.02,
+            "metersPerWorldUnit": 1,
+            "temporalStability": 0.7
+          },
+          "stages": [
+            "visibility",
+            "hzb",
+            "local-light-work",
+            "vsm",
+            "xe-gtao",
+            "surface",
+            "temporal-classification",
+            "sssr",
+            "environment-resolve",
+            "fsr3",
+            "radiometry",
+            "bloom",
+            "present"
+          ],
+          "camera": {
+            "position": [
+              9,
+              2.020384117508198,
+              17
+            ],
+            "near": 0.025858788505588814,
+            "far": 2585.8788505588814,
+            "fov": 59.99999999999999,
+            "forward": [
+              -0.27472111608891064,
+              0,
+              -0.9615239510146709
+            ]
+          },
+          "geometryActivity": "PENDING",
+          "geometryDelta": {
+            "uploadedBytes": 0,
+            "evicted": 0,
+            "reloads": 0
+          },
+          "streamingError": null,
+          "visualStability": "NOT VERIFIED: full texture mips do not establish geometry or lighting stability"
+        },
+        "asset": {
+          "bytes": 1035637812,
+          "images": 405,
+          "materials": 132,
+          "meshes": 1296,
+          "path": "C:\\eengine-cook\\20261112\\source\\BistroExterior_static_fixed_occlusion.glb",
+          "primitives": 1591,
+          "sha256": "fd2e08c41da4d89bba1b04f4bd8df4824c6937bbe53a17edd4e278f7e3b5f641",
+          "textures": 405,
+          "triangles": 2829226
+        }
+      },
+      "sourceHead": "1c8fce3691c810c999f83f799551c8e9a59bac13",
+      "sourceChanged": [],
+      "errors": [],
+      "savedWindows": 69,
+      "savedCaptureFrames": 4864,
+      "lifecycle": null,
+      "finished": null,
+      "stoppedByUser": true
+    }
+  ]
+}

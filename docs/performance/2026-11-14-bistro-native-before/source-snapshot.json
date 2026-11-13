@@ -1,0 +1,14 @@
+{
+  "head": "1c8fce3691c810c999f83f799551c8e9a59bac13",
+  "archive": "before-source.zip",
+  "sha256": "f98828874bbcd4941a1b639122487b9681e0aed395153f3e261c86a593228088",
+  "build": {
+    "schemaVersion": 1,
+    "recipe": "tsc -p tsconfig.test.json + pinned codec vendor + exact VSM, SSSR and Surfel GI assets",
+    "node": "v24.14.0",
+    "dependencyScope": "conservative: engine src, configs, lock and compiler identity",
+    "sourceSha256": "5e55f27361f19ffc170df8c0a6658ebb168230d85262d04ba721165921c69a96",
+    "outputSha256": "7c5d801ef8042280bba8a3722f72e314259bb3bae8d783bf27a08522a0d8a381",
+    "completedAt": "2026-11-13T15:51:05.271Z"
+  }
+}

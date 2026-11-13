@@ -1,0 +1,261 @@
+---
+state: current
+verifies:
+  files:
+    - engine/src/shaders/native_surface.ts
+    - engine/src/shaders/surface_geometry_completion.ts
+    - engine/src/render/surface/NativeSurface.ts
+    - engine/src/render/surface/NativeExecutionBins.ts
+    - engine/src/render/program/FrameProgramLowering.ts
+    - engine/src/render/reflections/SssrRuntime.ts
+    - engine/src/render/vsm
+    - engine/src/render/environment
+    - engine/src/render/ao
+    - engine/src/render/passes/fsr3
+    - engine/src/gpu/GpuAuthoredEnvironment.ts
+---
+
+# 原生比例 1.0 的性能重构设计
+
+2026-11-14，设计基于 HEAD `1c8fce3691c810c999f83f799551c8e9a59bac13`。本文定义本轮性能模块的目标；实现状态只读[执行计划](../implementation/eengine-native-scale1-performance-reconstruction-execution-2026-11.md)。生产代码尚未切换。全局约束继续使用 [Native Shading 母稿](../architecture/native-shading.md)；其他效果模块的算法语义和已发现失败继续归其原 owner。
+
+## 1. 本轮决策
+
+用户明确要求：先在 **render scale=1.0** 下重构引擎，之后再建立 0.7/0.5 性能档位。内部几何/材质着色分辨率与输出分辨率一致；原有 AO/SSSR/Cloud 的效果工作率保留为各自当前选定 profile，不偷换成新的低率。关闭效果、降低全局比例、缩小场景、改变 SSE/阴影页预算不计作本轮结构收益。
+
+这轮的主要交付是改变昂贵工作如何生成和消费：
+
+1. **Surface 从 mixed Tile 逐像素完整恢复，转为 Tile 内唯一 primitive 恢复复用。** 普通材质仍编译为 native code；material/BRDF/局部光照继续 fused。
+2. **主视图 opaque 的 VSM 查询转移到独立全率方向光阶段。** 它同时产生阴影与太阳透射率，Surface 用一个纹理读取结果；阴影核和页面访问退出材质热入口。
+3. **环境光照改为可硬件过滤的有 gutter oct mip atlas；太阳 LUT 由方向光阶段采样原纹理。** 改真实数据产品与绑定，删除对应手工采样/复制工作。
+4. **SSSR 重组候选数据和工作生成。** 四候选各取一次必要字段，Base 分类并入准备，无 Coat 能力的场景选择现有 base 布局。
+5. **VSM 将 opaque receiver 和已有 Tile 分类合流，caster 选择绑定实际 dirty 影响域。** 不用简单删除复用条件代替调度设计。
+6. **天气主视线采用 Froxel 累积传输，远云保留独立需求与时域；全率 Resolve 成为便宜的消费者。** 反射线仍由自己的介质 owner 求值。
+7. **FSR、AO 和输出链随后重组存取与调度。** 保留效果，消掉实际重复字段和中间交通。
+
+这些是计划实施的架构方向，不统一标成“待研究候选”。具体实现仍须通过单元正确性、生命周期和真实 GPU 成本检查；出现负收益时，修正该单元的布局/调度，或明确记录该结构在目标设备不成立，不用降低 scale 掩盖结果。
+
+## 2. 成本依据与投入顺序
+
+两份用户报告提供问题线索；下面只采用已经对照当前实现核实的机制。历史测量用于找大头，数值不能当成新 HEAD 的基线。
+
+| 主线 | 代码/历史依据 | 本轮改变的工作 |
+| --- | --- | --- |
+| Surface | `native_surface.ts::native_recover_winner/main`；Bistro 约 9 ms，Dungeon 约 11 ms 的历史热入口 | 重复的三角形属性解码、变换、齐次系数构造，以及材质内的全局阴影访问 |
+| SSSR | `sssr_work_prepare.ts` 的四候选×四支持；Dungeon 历史 workPrepare 约 2.64 ms | 相同候选反复读、过早解码字段、准备后再次全域分类、无能力 lobe 的分配/调度 |
+| VSM | `FrameProgramLowering.ts:309`、`VsmGeometryRaster::encode`、`ShadowGeometryWork` | receiver 独立全域读取、无关 caster 进入后段、capacity chunk 的空命令与重复展开 |
+| Weather | `FogView` 只有 incident 场；`EnvironmentResolvePass` 无合格邻域时调用 `cloud_to_depth` | 多消费者的主视线重积分、近雾拖慢远云、快速转向整域刷新 |
+| FSR/AO | FSR history 权重重复表达、实际三层 Shading SPD；AO temporal/resolve 是显著工作 | 短寿命中间值写回、重复变换和邻域读取、全率重建后的再次读取 |
+| IBL/输出/CPU | oct 每层四 load；Bloom terminal 写读；Surface 身份包含轮换 temporal 纹理 | 热入口手工过滤、全率中间图、轮换资源导致的整组状态重建 |
+
+主要研发顺序为 **Surface → SSSR → VSM → Weather → FSR/AO/输出收敛**。小范围 SSSR/FSR 数学整理可以提前完成，但不能因此把 Surface/Weather 大改一直后置。近期产品需要 Full Weather 时，Weather 在 Surface 模块结束后提前，不要求先清完所有小优化。
+
+这轮研发目标是 scale 1 下获得整帧数毫秒、约 25%–35% 量级的结构改善；高重复覆盖场景争取更大收益。这是投入目标，不是测得收益、测试阈值或对设备的帧率承诺。Surface 的投入目标为包含新增 Shadow Resolve 在内的组合成本下降约 30%–45%，而不是只让原 Surface 计时标签变小。第一版组合后仍主要只省零点几毫秒，就应报告主要目标未达成并定位剩余大头。
+
+## 3. 目标数据流
+
+```mermaid
+flowchart TD
+  Vis[现有两阶段 Visibility / 最终深度与 Key] --> Tiles[提前发布 NativeExecutionBins / Tile masks]
+  Tiles --> Demand[opaque receiver demand 与 Tile 分类合流]
+  Demand --> Vsm[VSM 准入 / dirty-aware caster work / 内容发布]
+  Vis --> Ao[AO 既有工作率 / 低率 history]
+  Vsm --> Shadow[全率 opaque 方向光：VSM 与太阳透射率]
+  Shadow --> Surface[Native Surface：Tile primitive cache / 材质与 BRDF / 硬件 IBL / Seed]
+  Ao --> Surface
+  Tiles --> Surface
+  Surface --> Sssr[SSSR：候选准备与 Base 分类合流 / trace / history]
+  Vsm --> Fog[Fog 系数与 incident / 主视线 prefix]
+  Vis --> Cloud[远云时域 / 真正介质终点 prefix demand]
+  Fog --> Resolve[环境与透明光学合成]
+  Cloud --> Resolve
+  Sssr --> Resolve
+  Resolve --> Fsr[FSR3 Native AA：scale 1]
+  Fsr --> Post[原测光 / Bloom / Present 终端融合]
+```
+
+图表示宏依赖，WebGPU 同一 queue 不因两条边就自动并行。Shadow 必须消费已发布的 VSM 内容；它不能与产生这些内容所依赖的 receiver demand 合成同一个普通 dispatch。可融合的是前面的 opaque receiver 与已有 Tile 分类。
+
+不建立 Universal SurfaceRecord、全局 Surface history 或强制所有效果共用的时域身份。共享产品只覆盖图中真实消费者；局部图元缓存不写回持久全屏记录。
+
+## 4. N1：Surface 主链重构
+
+### N1.1 将执行 Tile 产品从 late Surface state 中拆出
+
+当前 `NativeSurface::prepareFrameNow/createState` 同时处理 extent/bin 分配、四组 binding、轮换 temporal 纹理和数值上传；`encode` 内再执行 bins。目标是让 `NativeExecutionBins` 按 extent+publication 拥有自己的稳定资源及提交事务，最终 Visibility 后即可编码分类/定稿，Surface 只读取 Tile 队列。
+
+保留现有 12 B Tile record、64-bit mask 和 32 B bin indirect metadata；第一步不为每个 Tile 新增 primitive 列表到显存。背景/无效 winner 的 Seed writer 跟随分类移动，dense/empty 路径也有唯一且完整的背景写域。生产 `Surface.encode` 删除重复 bins 调度，所有直接消费者在同一单元切换。
+
+CPU 状态随后分为稳定 program/material/extent 资源和按已提交角色变化的 frame bindings。使用按资源元组缓存的少量 frame binding 组合；不因 identity 双缓冲轮换重新收集所有材质 profile。实际不同 layout 的组仍分别绑定，不能假设所有 PSO 共用一个 Group 0。
+
+### N1.2 16 槽 workgroup primitive cache
+
+初始生产目标是 16 槽，64 invocation 对应一个 8×8 bin/Tile。采用下面的有界算法，而不是全局 sort/hash cache：
+
+1. 64 lane 将各自的完整 `vec2u VisibilityKey` 放入只读的 workgroup key 数组，统一 barrier 后再寻址。
+2. 16 槽字典保存 **representative lane index**，用 u32 CAS 认领；对已占槽，读取已经发布的两字 key 完整比较。有界线性探测，弱 CAS 重试也有明确上限，不等待其他 lane 发布两字 key。
+3. 至多 16 个 loader lane 分别恢复槽对应 primitive 的 work、entry、instance 与 GeometryCompletion；所有 lane 到达 barrier 后再消费。
+4. 命中字典的像素只插值；容量或探测未命中的像素调用同一个当前几何恢复函数完整求值，不截断像素，也不转交退休实现。
+5. 现有 uniform primitive Tile 的直接广播保留为该算法的低成本特例，避免简单 Tile 承担完整字典构建。
+
+字典完整 key 包含 instance/descriptor/local primitive 语义；不能仅用 instance 加 local primitive。所有 generation、entry route、invalid geometry、近裁剪/W=0、负尺度和显式导数条件沿用现有真实语义。
+
+按当前布局，16 槽 work/entry/instance/corners 约 9,984 B；key staging 512 B，槽表、valid、lane 映射等另计，VT mailbox 也计入同一入口的 workgroup bytes。创建 pipeline 前从生成结果计算完整上界。16 槽是初始布局目标；若某 program 的实际布局/能力不允许，使用相同算法的较小有限容量，不能谎报 2 KB 或先保证 occupancy 不变。
+
+GeometryCompletion 的 fields 可按 program needs 生成窄结构；完整语义先闭合，再删确实无消费者的 UV/color/tangent 字段，不靠压低所有属性精度达到预算。缓存生命只到当前 workgroup；新增 persistent bytes、GPU pass、submit 均为 0。
+
+**复用边界：** 现有 winner/interpolation 和 resident reader 原样复用；字典组织是 Local，复用现有 bin classifier 的 u32 原子与完整 mask 思路。Wicked 的 uniform/divergent Tile 组织和 Forge 的插值是 Reference，不宣称该 16 槽字典是上游移植。
+
+### N1.3 独立 opaque 方向光求值
+
+新增目标 owner `render/lighting/OpaqueDirectionalLightPass.ts` 与 shader `shaders/opaque_directional_light.ts`。输入为最终 Key/depth、FrameInstance、resident position reader、VSM sampling publication/常量与真实 filter phase；N1.3 先采用 **r32float，全内部原生分辨率**的 visibility，闭合现有 f32 阴影数值；N1.4 接着将它替换为下面的方向光联合产品。无 history。
+
+选择 r32float 是为了第一版直接承接现有 f32 visibility 数值，不先把 mask 降到 R8 再混入结构收益。1080p 新增临时约 8.29 MB，逻辑写+读约 16.59 MB/帧；N1.3 关闭 VSM 时没有这个临时 mask。N1.4 的联合方向光产品按实际 lit+VSM/Physical Sun consumer 启停：只有 Physical Sun 时 A=1，只有几何阴影时 RGB=1，没有 consumer 时不分配。
+
+shader 只恢复面位置/面法线和接收资格，不解码 UV、材质贴图、切线或完整 PBR 属性。使用 N1.2 的 position-only 局部复用组织。天空、无效 winner、unlit、明确不接收阴影等像素写定义好的 neutral 值；合法有贡献像素执行当前完整 PCF/PCSS profile。材质相关的 micro visibility、BRDF 和贡献门控留在 Surface，不能一起烘成几何 mask。
+
+当前按 `direct_physical_can_contribute` 才运行的 VSM，在独立 pass 中只能使用可提前证明的贡献门控；因此可能新增少量“结果最终未被使用”的阴影查询。这笔工作必须计入组合成本，不用减少 shader 文本量冒充动态采样次数减少。
+
+切换后，opaque 材质入口删除内联 VSM sampler、atlas/page table/noise 所需绑定和调试依赖。VSM debug 使用新阶段发布的调试/visibility 产品，按需求物化；透明、fog、GI 等真正从其他位置查询阴影的 consumer 继续使用 VSM owner 的当前采样内核，不读取 opaque 屏幕结果。新 lighting pass 只拥有当帧光照查询产物；VSM 与 Atmosphere 继续各自拥有算法、资源和长期生命周期，没有第二个 VSM 缓存 owner。
+
+历史 S3 的独立 Shadow owner 已退休，本轮不恢复其 pass/shader/packed decoder。它过去重复 depth 邻域 receiver recovery、写一次性 mask，未取得稳定净收益；历史后续 fused C0 又因合法 M=10 材质的 17 sampled textures 超过 16 上限，被 C1 buffer Solar 方案替换。此次设计针对当前代码采用精确 winner 几何面、局部 position reuse 和联合方向光产品；成本假设与旧 S3 不同。历史失败继续保留，不能以新名字把同一失败路径重新声明成功。[旧切换记录](../performance/2026-10-12-final-pixel-phase2-cutover.md)。
+
+### N1.4 环境采样产品重构
+
+保留 oct 方向映射、GGX 预滤波与 roughness→LOD 规律，选用 **每级有一圈折叠 gutter 的 mip atlas**，而不是把 128² oct 随意换成低密度 cube：
+
+- 每个 logical mip 的 interior 和 border 放入一个 mipless atlas 的独立矩形；布局元数据由环境 owner 持有。
+- 在各 logical mip 内用一次硬件双线性，lower/upper 两次 sample 后仍用原 LOD 权重混合；diffuse 使用一次硬件双线性。
+- gutter 采用当前 oct neighbor 的完整折叠语义；1×1/NPOT/四角都覆盖。预过滤或 gutter 发布全部完成后再切换可见 generation。
+- 同一单元切换 PhysicalSky、AuthoredIBL、Surface、SSSR 的真实采样 consumer。供背景成像的 source radiance 若有独立 consumer，继续由环境 owner 持有，不重复制造一套采样 owner。
+- Cloud IBL completed set 做有界 fenced pool；active/job/pending/retiring 都纳入总预算，未完成 job 与 abort 不得进入可复用池。
+
+每 mip gutter 额外面积是 `4N+4` texel；未含 atlas packing 空洞，不能仅报 perimeter 作为实际峰值。采用硬件滤波会引入插值精度差异，明确按相同逻辑过滤核的数值适配验证，不标成逐比特一致，也不减少预滤波样本。
+
+太阳项在新的方向光阶段直接采样物理环境已有 transmittance 纹理，沿用 Takram 的高度、太阳盘/horizon、光度和世界尺度。N1.4 将临时 R32 阴影产品一次替换为 **RGBA16float 方向光场**：
+
+- RGB=`atmosphere transmission × finite-disk horizon × cloud solar transmission`，都是当前算法的无量纲衰减；A=当前 VSM visibility。无太阳/天空/invalid 的完整写域明确。
+- Surface 读取一次，RGB 乘原 `sun_irradiance`、光度系数与 luminance scale，再按原 ReceivesShadow 与材质 micro visibility 语义使用 A。未接收 VSM 的材质仍保留原来的云太阳透射率。
+- 场中不存未经曝光的 HDR irradiance，避免 fp16 溢出；不为了压范围给大值 clamp。有效 [0,1] 信号的 fp16 舍入误差上界约 2.45e-4，硬件 LUT 过滤还有其独立误差，按明确数值适配验证。
+- 1080p 最终产品约 16.59 MB、逻辑写+读约 33.18 MB/帧，**替换**前面的 R32 mask，不同时保留两张常态产品。该带宽比单 mask 更高，组合收益必须承担它。
+- 材质阶段只增加一个方向光纹理，替换原 atlas 查询纹理，不再为了 Solar 额外增加一个 sampled texture；高贴图材质仍完整可用。cloud/atmosphere 重核和其查询绑定同时退出 opaque 材质 shader。
+
+删除不再有消费者的 `FinalPixelSolarPublication` LUT→buffer copy 与手工四 half texel 解码；先逐一核清 `FinalPixelAbi` 直接消费者，再收缩 directory，不影响仍由其他模块使用的噪声或 lighting 数据。新 lighting pass 的绑定单独协商，不携带整套材质纹理。**不采用每 Tile 单一高度透射率广播作为默认优化。** 这里的 fp16 写出是明确的数值适配，不是偷偷降低全局分辨率或删减 PCF/PCSS 采样。
+
+## 5. N2：SSSR 工作与数据重构
+
+保持本轮对照 profile 的 reflectionResolution、maxRoughness、完整 trace/hit validation、时域和空间条件。
+
+1. `sssr_work_prepare.ts` 新增窄 candidate reader，仅加载选择所需的 base normal/alpha、coat alpha、flags、depth、完整 identity。四个候选只读一次，在局部固定槽内完成原 support 与 tie-break；选中后再加载最终 receiver 所需其他字段。
+2. Base 的 classify/queue compaction 并入准备 kernel：已有局部选中值直接产生 ray/list/count，避免再读一遍 work surface。保留完整 raw/endpoint 写域及 uniform barrier；GPU args 在后续必要边界发布。
+3. Material compiler/publication 输出 `mayUseClearCoat` 能力。只有整个活跃 publication 的编译图与输入语义能证明不产生 coat，才选择现有 base profile；任意动态/未知图保留 base-coat。不是读回 coatRays 后切换。
+4. 动态 coat 保留完整清理/历史退出；后续按 active-or-history Tile 和所需 halo 生成 temporal/spatial 工作。零新 ray 的 Tile 不能直接遗漏仍存活的旧历史或输出。
+5. spatial/temporal 重复读取的 guide/identity 进入有界 workgroup halo；不增加全局中间 Surface 产品。数据布局按照实际同时读取的字段拆开，减少不使用字段的带宽。
+
+这是优先实施的完整 N2。进一步采用 AMD variance-guided tracing 是 **另一个算法单元 N2-A**：可以在 scale 1 下减少粗糙稳定区域的 ray，但需要完整保留选定 donor 的 base ray、variance upgrade、copy flags、mirror 与环境 fallback，并适配身份边界及 denoiser，明确与当前 fixed-rate 的输出差异。N2-A 的节省不混入上述同 profile 结构收益；本轮不直接将 maxRoughness 改到 0.55。
+
+## 6. N3：VSM 需求和 dirty 工作重构
+
+当前已有 blocker support、正确 temporal control、深度范围量化和零 dirty 间接参数，全部保留。新单元针对剩余工作，不重复修复历史快照。
+
+### N3.1 opaque receiver 与 Tile 分类合流
+
+N1.1 的早期分类是天然合流点：同一组读取最终 key/depth，完成 material Tile masks，并调用当前完整 receiver demand 支持计算与 workgroup 去重。保留 PCSS blocker/filter、clip endpoints、border、优先级和 depth range 依赖，最终仍由 VSM receiver owner 定稿/扩张。
+
+fog、透明、多 view 累积有额外 producer，仍显式加入需求。融合不是让 NativeExecutionBins 接管 VSM 长期资源；由 lowering composition 把 VSM frame job 及写域传入一次共享宏 pass，两个产品各归原 owner。关闭 VSM 时不引入其 bindings；single-bin/dense 也按真实需要选择工作，不强制为了形式上的“统一”新增一次分类。
+
+静态 demand reuse 作为这个模块的补充：逐依赖判定，不再以“temporal 总是安全”作假设。jitter/hashed coverage 支持域需要完整保守覆盖后才能复用；不能用页大、相机没动或 dirty=0 代替证明。融合路径本身可以先消独立全域扫描，不等待跨帧复用成为所有场景前置。
+
+### N3.2 dirty 影响域进入 caster 选择前段
+
+把已准入待更新页的 XY/window/clip 支持域做有界层次索引，传给 `ShadowGeometryWork` 的 GPU hierarchy selection。在 node/group/meshlet 级保守拒绝与所有 dirty 支持都不相交的 caster，再进入 source attribute 解码和 triangle/page 工作。
+
+保留光源方向的离屏 caster、coarse/fine、gutter、MASK/双面与缺页请求；不得套主相机 HZB 或主视图 SSE。零 dirty 仍需必要 source/residency 生命管理，但不进入几何展开。
+
+### N3.3 chunk 命令组织作为独立子单元闭合
+
+目标是移除“按总 source capacity 反复 compute→render”的常态组织，采用 **resident geometry vertex pulling + compact source/page work ranges + 少量有界 stream segments**，同一 atlas render pass 消费多个间接 draw。复用当前 native coverage evaluator/纹理身份，不保留全场景展开后的顶点属性副本。
+
+这是新调度设计，不能声称一个 atomic counter 就能从 181 scopes 变成 3 scopes。WebGPU 没有普通生产 draw/dispatch-count 机制来随 GPU 数量创建任意命令；固定 segment 数和 PSO draw slot 必须在 CPU 编码时有界，GPU 填写各 slot 参数。
+
+开工此子单元时，先从当前 source/page incidence 上界确定完整 stream bytes、segment 数和每页完成策略。必须保留现有每帧页准入/待完成语义；若需要新增按字节准入/延期完整页，则单独声明更新时延变化和公平保底，不能作为完全等价调度偷偷启用。过大页/容量不足的完整处理规则未闭合前，不切换生产，也不靠截断 incidence 做出漂亮计时。
+
+N3.1/N3.2 不等待 N3.3 结束才实现；N3.3 的详细数据 ABI 留该子单元开工时依据实际代码设计，避免现在编造可容纳任意场景的全局 append 容量。
+
+## 7. N4：主视线介质传输重构
+
+保留 RGB extinction/source、真实 fog volume 和 cloud shell 支持、太阳相函数、局部光与 VSM、光学合成顺序，不将同域雾/云分别独立积分后简单相加。
+
+1. 在现有 FogView 系数/incident 后新增主相机射线 prefix。按当前网格深度边界积分 RGB L/T，每列一次前向遍历；使用两个 rgba16float 3D 产品分别表示 RGB L 与 RGB T，避免将彩色透射率压成单 alpha。
+2. 1080p、16px 网格、48 切片时 120×68×48=391,680 cell；两个产品约 6.27 MB，新增完整 prefix 写入与消费流量单列。HDR L 的存储尺度/有限范围在模块详细设计时确定，不能把未曝光的大值直接塞进 fp16。
+3. opaque 与沿相机 ray 的透明终点查询 prefix，加所在 cell 的 partial segment。网格外远高度雾和局部 box 边界有完整有界求值，不能夹成最后一层漏掉剩余介质。
+4. 云与雾按真实相交区间组织工作；先判断当前 opaque/透明终点是否穿过云区间，真正需要云内深度的终点进入现有按需 prefix。不能用 endpoint distance 与云底海拔直接比较。
+5. 深度边界不在普通 full-rate Resolve 内联 heavy marcher。将确有需求的云内细化放入显式紧凑任务，先发布结果再轻量合成；prefix 溢出、全屏在云内等 worst case 必须定义完整能力与成本，而不是静默选择最近天空颜色。
+6. 云时域使用可靠的 per-pixel reprojection/当前深度资格代替 5° 全局拒绝；保留真实 disocclusion、wind/cloud-hit 和无支持 repair。先提高有效历史覆盖，再考虑合并队列，不能只删 repair。
+7. SSSR/折射 ray 共享系数与 incident，保留自身方向下的有界积分。相机 prefix 不能代替任意反射线。消重复 incident 查询、共享节点变换是第一步，选择更低反射介质采样率属于显式新算法 profile。
+
+Godot `MODE_FOG` 的前向积分是拟移植内核；Godot 标量 extinction 适配本地 RGB、球壳/高度/有限 box 及大气联合域，需要保留本地多介质语义。不能将本地原有 incident reuse 称作已移植整个 Godot 体积雾。
+
+## 8. N5：FSR/AO/深度与输出收敛
+
+### FSR
+
+- 首先提取 history 四个 wx/wy，保留当前精确 Lanczos 核、中心 min/max deringing 与求和语义。
+- 三层存活的 Shading SPD 在一个 bounded workgroup reduction 中生成；保留 FP32 scratch→下一层的数值路径，避免意外改成使用量化 rg16 输出继续累计。跨工作组依赖使用必要 dispatch 边界，不用全局 spin barrier。
+- 再按固定 AMD revision 选择真实的 **Lanczos LUT permutation** 作为完整独立数值适配单元，包含 LUT 生成/采样、clamp、deringing 和 history invalidation。比直接拿 upsample 的 polynomial 填 history 更有明确来源；不会称它与精确 sin bitwise 一致。
+- shader-f16 只用于已有 donor 支持的颜色/权重路径；坐标、深度、motion 和需要范围的累计保留正确精度。没有 shader-f16 的设备继续同一算法的 f32 能力实现。
+
+### AO
+
+- `xegtao_temporal` 的 affine normal inverse-transpose 不再每个半率像素做一遍。现有 `view_geometry_instances` 按实际消费者增加所需当前→上一帧 normal transform/有效性，AO 从 FrameInstance 读取；按需分配/增量 field，不无条件扩大所有全局 Instance 记录。
+- temporal 3×3 current signal/guide 使用一次 10×10 workgroup halo，保留原几何资格、四相位和完整 lineage。
+- 完整单元目标是将 scalar AO 全率 reconstruction 移入真实 Surface consumer，删除 full AO intermediate 和独立 resolve。第一步复用原 resolve 数学；再利用已有几何位置/法线简化权重时，明确它是重建算法变化，单列轮廓与薄物体质量检查。Directional/debug 若有实际跨 pass consumer，才保留相应显式输出。
+- 不直接读取 Surface 之后产生的 Seed，不压缩 lineage 为单 hash，不省掉 motion/previous plane 语义。
+
+### 深度与输出
+
+不直接把 rg16float 主 HZB 绑定给需要 r32float 的 SSSR，也不把 AO view-Z 加权预滤波视为 max-Z。只在实际格式/坐标/归约相同处共享读取和归约；二次 HZB 已有条件 dispatch，继续保留。
+
+Bloom composite 融入 Present，保留色彩、曝光与 tone-map 顺序；参考实现若有 fp16 中间量化，等价路径显式模拟该数值边界。RCAS 不能跨过曝光/Bloom 随意换序；要融合时仍处理原来作用的 HDR 信号。
+
+CPU 配套处理在各模块同步完成，不另建巨大“全引擎缓存层”：稳定 binding 元组、预置 mip uniform、移除 steady-state 小数组和无效 validate。反馈 wanted/used、退休与上传的职责保留，不以“本帧没 miss”暂停驻留保护。
+
+## 9. Cost Card 与结果边界
+
+| 单元 | 新增成本 | 主要删除成本 | 0/50/100% 情景 |
+| --- | --- | --- | --- |
+| Tile cache | 约 10 KiB+ shared、有限 CAS/probe、uniform barriers | mixed Tile 重复恢复；0 persistent bytes/新 pass | 以可复用恢复工作 S、管理税 H 计：`-H / .5S-H / S-H`；uniform Tile 使用低成本特例 |
+| 方向光阶段 | N1.3 r32 校核，N1.4 最终 rgba16 8 B/pixel；1080p 最终临时 16.59 MB、写读 33.18 MB；position-only 恢复、一个 pass | opaque 材质内 VSM/大气/云太阳查询核与绑定、Solar buffer copy/half 解码 | 仅按变化后的整个方向光+Surface 组合核算；低贡献场景可能增加查询，不能预付 occupancy 收益 |
+| IBL atlas | gutter、packing 空洞、元数据；发布时额外 border 计算 | 每 logical mip 四 load→一次过滤；太阳 buffer copy/half 解码 | 无 coat/有 coat/多次环境 consumer 分别算；硬件 sample 不是零带宽 |
+| SSSR | 小固定候选临时值、必要 compaction；能力元数据 | 重复 metadata/identity read，Base 二次分类，不可能出现的 coat 工作 | 全 dense Base 仍保留必要 trace；稀疏收益不强套到 98.68% 覆盖场景 |
+| VSM | shared receiver/job bindings、dirty 索引与压缩 | 独立 opaque receiver 读、无关 caster 展开、部分空命令 | dirty=0/稀疏/全域更新均覆盖，不能只有静态赢家 |
+| Fog prefix | 两个 RGB 光学产品，当前网格约 6.27 MB，前向积分 | 主视线多个消费者的重复长程积分 | 雾弱/少 consumer 可能不赚；关闭雾时无产品，强天气测 worst case 和边缘 |
+| AO/output | 有界 halo、按需 transform field、Surface 局部重建 | 重复矩阵/邻域加载、full AO 中间图、Bloom terminal 写读 | 不能将减少一次写读等同整个效果消失；合并后检查 Surface 寄存器净成本 |
+
+各模块实际 bytes、samples、ALU、atomics、barriers、pipeline/dispatch、peak/retired working set 写在实施记录。这里的 25%–35%、30%–45% 是研发目标，不是 source 推导的保证区间。最终收益不按卡片相加。
+
+原生 Bistro/Dungeon 主基线固定全部可复现参数；Bloom/天气/透明按实际开关另列组合。历史 Dungeon 的温控异常、M4 老版本和不同硬件数据不混成一条 before。不同 scale 的结果留后续，不参加本轮赢面解释。
+
+## 10. 来源与复用安排
+
+本轮已搜索并阅读下列固定源码相关阶段；本地研究快照在 `.local/native-performance-design-2026-11-14/reference/`。这里只记录设计用途，不提升新 adoption。
+
+| 来源 | 固定 revision / license | 本地使用与边界 |
+| --- | --- | --- |
+| Wicked Visibility | `df44c3db4c4927492bc9c791eac715d98d7ed091` / MIT；`visibility_resolveCS.hlsl`、`visibility_shadeCS.hlsl` | Reference：uniform/divergent Tile、材质 bin 与几何/光照消费；不照搬 bindless/Wave，不宣称 16 槽缓存来自该文件 |
+| Forge / DAIS | 已有 ledger 的 Forge `cd5046893faba2dc7869243873bf01f02a6f0df9` / Apache-2.0 | Reuse 本地 `winner_interpolation`；仍是本地 HomogeneousWinnerInterpolation，不恢复旧全局字典 |
+| Bevy VSM | `fd98063564218bd210308675602a3e9643014c31` / MIT OR Apache-2.0 | Reuse 当前采样内核、PCSS/PCF 支持与 phase；新 Shadow Resolve 只是新调用位置/owner |
+| Timberdoodle VSM | `1987cf3b8ddda42585d2470bb5806efbc96c6cae` / Apache-2.0；已读 `invalidate_pages.hlsl` | Reference only：局部页影响域；dirty 层次选择/stream 开工前再读完整对应 producer/raster 闭包，不从孤立失效函数声称已移植调度 |
+| Godot fog | `876b290332ec6f2e6d173d08162a02aa7e6ca46d` / MIT；`volumetric_fog_process.glsl::MODE_FOG` | 拟移植前向 Beer 积分；RGB、有限体积和联合大气由本地适配明确覆盖 |
+| AMD FSR3 / SSSR | `c6efa6bf7f2027b3ec94f28578bb5965eabb9e55` / MIT；`ffx_fsr3upscaler_reproject.h`、`sample.h`、host LUT、`ffx_sssr_classify_tiles.h` | FSR 拟复用完整 LUT permutation；SSSR 当前 trace 继续复用，candidate/合并分类为 Local；variance-guided 单元需要完整 copy/variance/denoiser 适配 |
+| Unity Screen Space Shadows | [官方原理说明](https://docs.unity3d.com/cn/6000.0/Manual/urp/renderer-feature-screen-space-shadows.html) | 架构 Reference only，不复制 Unity 源码/不声明 license adoption；性能由 EEngine 的新增产品净成本决定 |
+
+每个大模块开工再固定完整移植文件/函数和实际本地映射，选择的 profile 不暗中删步骤。设计时尚未实施的 future 子模块不提前制造完整 ABI、oracle 或 adoption 状态。
+
+## 11. 实施纪律
+
+按执行计划逐单元闭合：新 producer→全部直接 consumer→bindings/reset/capacity→submit/abort/retry/retirement→原子切换→删除旧 production 依赖。可以用 Git revision 做同场景比较，不在 production 长期保留 A/B owner。
+
+小改期间只做相关编译和必要的局部语义检查；大单元连通后集中做新鲜 build、最小真实 GPU 数值/生命周期、画面与粗成本。正式规模、组合 P50/P95 和 peak 在集成阶段集中验证。既不能每个 patch 重跑全 Renderer 拖慢重构，也不能把已发现的画面错误/容量漏工作留给“最终集成”。
+
+完成这轮原生重构并给出同条件结果后，再建立 0.7/0.5 档位；该后续阶段重新评估瓶颈和质量，不改写本轮的 1.0 成果。
