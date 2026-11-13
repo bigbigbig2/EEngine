@@ -5,13 +5,38 @@ import {
   VT_FEEDBACK_MAILBOX_WORDS,
   VT_PAGE_CAPACITY,
 } from "../gpu/VirtualTextureAbi.js";
+import { NATIVE_SURFACE_DEBUG_MODE, NATIVE_SURFACE_DEBUG_SIGNAL } from "../debug/NativeSurfaceDebug.js";
 
 /** LibVT 464397d9 (MIT), renderVT.frag::mipmapLevel and non-fallback-entry
  * lookup/physical gradients; Wicked 54518f2c (MIT), ShaderTextureSlot::SampleVirtual
  * dual-mip interpolation. Explicit source gradients, NPOT integer mip records
  * and a complete protected tail replace GL derivatives/POT/bindless assumptions.
  * Notices and unchanged donor source: tests/oracle/reference/vt/. */
-export const VIRTUAL_TEXTURE_SAMPLE_WGSL = /* wgsl */ `
+export function virtualTextureSampleWgsl(diagnostic = false): string {
+  return /* wgsl */ `
+${
+  diagnostic
+    ? `var<private> native_vt_debug_value: f32 = ${NATIVE_SURFACE_DEBUG_SIGNAL.absent}.0;
+var<private> native_vt_debug_edge: bool = false;
+fn native_vt_debug_capture(material: u32, metadata: u32) -> bool {
+  let selected = settings.source_payload.w;
+  return native_vt_debug_value < 0.0 && (selected == 0xffffffffu || native_vt_u32(material, metadata + 3u) == selected);
+}
+fn native_vt_debug_hit(wanted: u32, lambda: f32, a: NativeVtLookup, b: NativeVtLookup, blend: f32) -> f32 {
+  if a.generation == 0u || (blend > 0.0 && b.generation == 0u) { return ${NATIVE_SURFACE_DEBUG_SIGNAL.invalid}.0; }
+  switch settings.source_payload.z {
+    case ${NATIVE_SURFACE_DEBUG_MODE.wantedMip}u: { return lambda; }
+    case ${NATIVE_SURFACE_DEBUG_MODE.actualMip}u: { return mix(f32(a.level), f32(b.level), blend); }
+    default: {
+      let first = f32(a.level) - f32(wanted);
+      let second = select(0.0, f32(b.level) - f32(wanted + 1u), blend > 0.0);
+      return max(0.0, max(first, second));
+    }
+  }
+}
+`
+    : ""
+}
 struct NativeVtLookup {
   slot: u32,
   generation: u32,
@@ -204,6 +229,21 @@ fn native_vt_sample(
     native_material_constant(material, metadata + 1u)
   );
   let coord = native_vt_coord(extent, address, original_uv, source_dx, source_dy);
+  return native_vt_sample_coord(table, atlas, filtering, material, metadata, levels, tail, linear, max_aniso, coord);
+}
+fn native_vt_sample_coord(
+  table: texture_2d_array<u32>,
+  atlas: texture_2d_array<f32>,
+  filtering: sampler,
+  material: u32,
+  metadata: u32,
+  levels: u32,
+  tail: u32,
+  linear: bool,
+  max_aniso: f32,
+  coord: NativeVtCoord
+) -> vec4f {
+  let extent = coord.extent;
   let anisotropy = select(
     1.0,
     min(ceil(coord.pmax / max(coord.pmin, 1e-30)), max_aniso),
@@ -212,20 +252,38 @@ fn native_vt_sample(
   let lambda = clamp(0.5 * log2(max(coord.pmax / max(anisotropy, 1.0), 1e-30)), 0.0, f32(levels - 1u));
   let first = u32(select(floor(lambda + 0.5), floor(lambda), linear));
   let a = native_vt_lookup(table, material, metadata, levels, tail, first, coord.uv);
+${
+  diagnostic
+    ? `  let capture = native_vt_debug_capture(material, metadata);
+  if capture {
+    native_vt_debug_value = native_vt_debug_hit(first, lambda, a, a, 0.0);
+    let mip_extent = max(floor(extent / exp2(f32(first))), vec2f(1.0));
+    let within = fract(coord.uv * mip_extent / 128.0) * 128.0;
+    let footprint = max((abs(coord.dx) + abs(coord.dy)) * mip_extent, vec2f(1e-5));
+    let distance = min(within, vec2f(128.0) - within) / footprint;
+    native_vt_debug_edge = first < tail && min(distance.x, distance.y) < 0.8;
+  }`
+    : ""
+}
   let color = native_vt_physical(atlas, filtering, a, coord.dx, coord.dy, linear);
   let blend = fract(lambda);
   if !linear || first + 1u >= levels || blend <= 0.001 {
     return color;
   }
   let b = native_vt_lookup(table, material, metadata, levels, tail, first + 1u, coord.uv);
+${diagnostic ? `  if capture { native_vt_debug_value = native_vt_debug_hit(first, lambda, a, b, blend); }` : ""}
   if a.page == b.page && a.level == b.level { return color; }
   return mix(color, native_vt_physical(atlas, filtering, b, coord.dx, coord.dy, true), blend);
 }
 `;
+}
+
+export const VIRTUAL_TEXTURE_SAMPLE_WGSL = virtualTextureSampleWgsl();
 
 export const VIRTUAL_TEXTURE_FEEDBACK_WGSL = /* wgsl */ `
 @group(2) @binding(1) var<storage, read_write> native_vt_feedback: array<atomic<u32>>;
 var<private> native_vt_feedback_active: bool = true;
+var<private> native_vt_important: bool = false;
 // Direct-mapped workgroup mailbox, zero-initialized by WebGPU. Every occupied
 // key owns a global record operation in this dispatch. Collisions only replace
 // keys and cause extra records; they can never suppress a different page/kind.
@@ -234,13 +292,21 @@ var<workgroup> native_vt_mailbox: array<atomic<u32>, ${VT_FEEDBACK_MAILBOX_WORDS
 fn native_vt_record(page: u32, kind: u32) {
   // Reject out-of-domain IDs before forming a nonzero, nonwrapping key.
   if !native_vt_feedback_active || page >= ${VT_PAGE_CAPACITY}u { return; }
-  let key = page * 2u + select(1u, 2u, kind == 2u);
+  let key = page * 4u + select(1u, 2u, kind == 2u) + select(0u, 2u, kind == 1u && native_vt_important);
   let bucket = (page ^ (page >> 8u) ^ (page >> 16u)) & 127u;
   let cell = bucket * 2u + select(0u, 1u, kind == 2u);
   if atomicExchange(&native_vt_mailbox[cell], key) == key { return; }
   if atomicLoad(&native_vt_feedback[0u]) == 0u || page >= atomicLoad(&native_vt_feedback[1u]) { return; }
   let word = page >> 5u;
   let mask = 1u << (page & 31u);
+  // One additional importance bit, only after workgroup dedup. Distinct
+  // mailbox keys let a later central hit promote an earlier peripheral hit.
+  if kind == 1u && native_vt_important && atomicLoad(&native_vt_feedback[11u]) != 0u {
+    let priority = atomicLoad(&native_vt_feedback[10u]) + word;
+    if (atomicLoad(&native_vt_feedback[priority]) & mask) == 0u {
+      atomicOr(&native_vt_feedback[priority], mask);
+    }
+  }
   let bits = atomicLoad(&native_vt_feedback[select(6u, 7u, kind == 2u)]);
   // Bits only grow until all Surface readers complete. A repeated texel can
   // skip the contended RMW; racing first writers still merge without loss.
@@ -261,12 +327,19 @@ fn native_vt_record(page: u32, kind: u32) {
 export const VIRTUAL_TEXTURE_FRAGMENT_FEEDBACK_WGSL = /* wgsl */ `
 @group(2) @binding(1) var<storage, read_write> native_vt_feedback: array<atomic<u32>>;
 var<private> native_vt_feedback_active: bool = true;
+var<private> native_vt_important: bool = false;
 fn native_vt_record(page: u32, kind: u32) {
   // Reject out-of-domain IDs before forming a nonzero, nonwrapping key.
   if !native_vt_feedback_active || page >= ${VT_PAGE_CAPACITY}u { return; }
   if atomicLoad(&native_vt_feedback[0u]) == 0u || page >= atomicLoad(&native_vt_feedback[1u]) { return; }
   let word = page >> 5u;
   let mask = 1u << (page & 31u);
+  if kind == 1u && native_vt_important && atomicLoad(&native_vt_feedback[11u]) != 0u {
+    let priority = atomicLoad(&native_vt_feedback[10u]) + word;
+    if (atomicLoad(&native_vt_feedback[priority]) & mask) == 0u {
+      atomicOr(&native_vt_feedback[priority], mask);
+    }
+  }
   let bits = atomicLoad(&native_vt_feedback[select(6u, 7u, kind == 2u)]);
   // Bits only grow until all Surface readers complete. A repeated texel can
   // skip the contended RMW; racing first writers still merge without loss.
@@ -303,6 +376,7 @@ fn finalize(@builtin(global_invocation_id) id: vec3u) {
   let mask = 1u << (page & 31u);
   let wanted = (atomicLoad(&data[atomicLoad(&data[6u]) + word]) & mask) != 0u;
   let used = (atomicLoad(&data[atomicLoad(&data[7u]) + word]) & mask) != 0u;
-  atomicStore(&data[index], page | select(0u, 0x40000000u, wanted) | select(0u, 0x80000000u, used));
+  let important = atomicLoad(&data[11u]) != 0u && (atomicLoad(&data[atomicLoad(&data[10u]) + word]) & mask) != 0u;
+  atomicStore(&data[index], page | select(0u, 0x40000000u, wanted) | select(0u, 0x80000000u, used) | select(0u, 0x20000000u, wanted && important));
 }
 `;

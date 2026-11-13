@@ -1,4 +1,5 @@
 import type { EnvironmentSource } from "../environment/PhysicalEnvironmentState.js";
+import { nativeSurfaceDebugMode } from "../../debug/NativeSurfaceDebug.js";
 import { AO_PROFILES, type AmbientOcclusionMode } from "../ao/AmbientOcclusionSettings.js";
 import { isSssrProfile, type SssrProfile } from "../reflections/SssrAbi.js";
 /** The finite set of products with real Module A producers and consumers. */
@@ -594,6 +595,7 @@ const INPUT_CONTRACTS: Readonly<
   },
   "debug-color": {
     "reconstructed-color": { domain: "output-full", value: "working-linear pre-exposed" },
+    "surface-radiance": { domain: "internal-full", value: "working-linear pre-exposed" },
     "indirect-specular": {
       domain: "internal-full",
       value: "two lobe incident radiance in pre-exposed working color",
@@ -890,6 +892,7 @@ function dependencies(product: FrameProduct, request: FrameProgramRequest): read
     case "ao-preview-radiance":
       return ["depth", ...(request.aoProfile !== "off" ? ["indirect-visibility" as const] : [])];
     case "debug-color":
+      if (nativeSurfaceDebugMode(request.debugView) !== 0) return ["surface-radiance", "depth"];
       if (request.debugView === RenderDebugViewValue.AmbientOcclusionTemporal) {
         return ["reconstructed-color"];
       }

@@ -1,4 +1,5 @@
 import { XE_GTAO_DIRECTIONAL_WGSL } from "../render/ao/XeGtaoDirectionalAbi.js";
+import { NATIVE_SURFACE_DEBUG_MODE as DEBUG_MODE, NATIVE_SURFACE_DEBUG_SIGNAL as DEBUG_SIGNAL } from "../debug/NativeSurfaceDebug.js";
 /**
  * 统一 Render Debug View 的 authored WGSL。
  *
@@ -20,6 +21,33 @@ import {
 import { GPU_VISIBILITY_KEY_WGSL } from "../gpu/GpuVisibilityKeyAbi.js";
 import { VIS_MESH_CLEAR_SENTINEL } from "../render/VisibilityBufferContract.js";
 import { FULLSCREEN_PASS_VERTEX_WGSL } from "./fullscreen_triangle.js";
+
+export function nativeSurfaceDebugWgsl(mode: number): string {
+  return /* wgsl */ `
+${FULLSCREEN_PASS_VERTEX_WGSL}
+@group(0) @binding(0) var source: texture_2d<f32>;
+@group(0) @binding(1) var depth: texture_depth_2d;
+@group(0) @binding(2) var<uniform> settings: vec4u;
+fn mip_color(level: f32) -> vec3f {
+  return clamp(abs(fract(vec3f(0.0, 0.666667, 0.333333) + clamp(level, 0.0, 16.0) / 24.0) * 6.0 - 3.0) - 1.0, vec3f(0.0), vec3f(1.0));
+}
+@fragment fn fs_main(@builtin(position) position: vec4f) -> @location(0) vec4f {
+  let extent = textureDimensions(source);
+  let pixel = min(vec2u(position.xy) * extent / max(settings.xy, vec2u(1u)), extent - vec2u(1u));
+  if textureLoad(depth, vec2i(pixel), 0) <= 0.0 { return vec4f(0.0); }
+  let sample = textureLoad(source, vec2i(pixel), 0);
+  ${mode >= DEBUG_MODE.baseColor && mode <= DEBUG_MODE.roughness ? "return vec4f(sample.rgb, 1.0);" : `
+  if sample.a <= 0.0 { return vec4f(vec3f(0.08), ${mode === DEBUG_MODE.fallbackOverlay || mode === DEBUG_MODE.pageOverlay ? "0.0" : "1.0"}); }
+  let edge = sample.a >= ${DEBUG_SIGNAL.border}.0;
+  let value = sample.a - select(0.0, ${DEBUG_SIGNAL.border}.0, edge) - ${DEBUG_SIGNAL.bias}.0;
+  if value >= ${DEBUG_SIGNAL.invalid - 1}.0 { return vec4f(1.0, 0.0, 1.0, 1.0); }
+  ${mode === DEBUG_MODE.wantedMip || mode === DEBUG_MODE.actualMip ? "return vec4f(select(mip_color(value), vec3f(1.0), edge), 1.0);" : mode === DEBUG_MODE.pages ? "return vec4f(select(vec3f(0.08, 0.18, 0.24), vec3f(0.8, 1.0, 1.0), edge), 1.0);" : mode === DEBUG_MODE.pageOverlay ? "return vec4f(vec3f(1.0), select(0.0, 0.85, edge));" : `
+  let color = select(select(vec3f(0.1, 0.75, 0.35), vec3f(1.0, 0.75, 0.0), value > 0.0), vec3f(1.0, 0.12, 0.05), value > 1.0);
+  return vec4f(select(color, vec3f(1.0), edge), ${mode === DEBUG_MODE.fallbackOverlay ? "select(select(0.0, 0.6, value > 0.0), 0.85, edge)" : "1.0"});`}
+  `}
+}
+`;
+}
 
 export const LINEAR_HDR_DEBUG_WGSL = /* wgsl */ `
 ${FULLSCREEN_PASS_VERTEX_WGSL}

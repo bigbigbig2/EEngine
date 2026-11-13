@@ -85,14 +85,15 @@ export const SURFACE_PRESENT_DEBUG_WGSL = /* wgsl */ `
 
 /** Presents the completed Surface/FSR3 radiance; queue overflow is resolved in Surface. */
 export class SurfacePresentPass {
-  async preparePipelines(debug = false): Promise<void> {
-    await (debug ? this.debugPipeline : this.pipeline).prepare();
+  async preparePipelines(debug = false, overlay = false): Promise<void> {
+    await Promise.all([(debug ? this.debugPipeline : this.pipeline).prepare(), ...(overlay ? [this.prepareOverlay().prepare()] : [])]);
   }
 
   private readonly layout: GPUBindGroupLayout;
   private readonly pipeline: PreparedRenderPipeline;
   private readonly debugLayout: GPUBindGroupLayout;
   private readonly debugPipeline: PreparedRenderPipeline;
+  private overlayPipeline: PreparedRenderPipeline | null = null;
   private readonly lutTexture: GPUTexture;
   private readonly lutView: GPUTextureView;
   private readonly lutSampler: GPUSampler;
@@ -106,7 +107,7 @@ export class SurfacePresentPass {
 
   constructor(
     private readonly device: GPUDevice,
-    format: GPUTextureFormat,
+    private readonly format: GPUTextureFormat,
     profile: "sdr" | "hdr" = "sdr",
   ) {
     this.profile = profile;
@@ -184,6 +185,26 @@ export class SurfacePresentPass {
     });
   }
 
+  private prepareOverlay(): PreparedRenderPipeline {
+    if (this.overlayPipeline) return this.overlayPipeline;
+    const device = this.device;
+    const overlayModule = device.createShaderModule({
+      label: "Surface/diagnostic overlay",
+      code: SURFACE_PRESENT_DEBUG_WGSL.replace("vec3f(0.0),vec3f(1.0)),1.0);", "vec3f(0.0),vec3f(1.0)),clamp(textureLoad(debug_color,vec2i(pixel),0).a,0.0,1.0));")
+    });
+    this.overlayPipeline = new PreparedRenderPipeline(device, {
+      label: "Surface/diagnostic overlay",
+      layout: device.createPipelineLayout({ bindGroupLayouts: [this.debugLayout] }),
+      vertex: { module: overlayModule, entryPoint: "vs" },
+      fragment: { module: overlayModule, entryPoint: "fs", targets: [{ format: this.format, blend: {
+        color: { srcFactor: "src-alpha", dstFactor: "one-minus-src-alpha" },
+        alpha: { srcFactor: "one", dstFactor: "one-minus-src-alpha" }
+      } }] },
+      primitive: { topology: "triangle-list" }
+    });
+    return this.overlayPipeline;
+  }
+
   setToneMapping(mode: "engine" | "neutral" | "aces" | "reinhard"): void {
     this.toneMapping = mode;
     this.uploadDisplayLut({ toneMapping: mode });
@@ -221,6 +242,7 @@ export class SurfacePresentPass {
     height: number,
     debug = false,
     toneMapping: "engine" | "neutral" | "aces" | "reinhard" = this.toneMapping,
+    overlay?: ResourceId,
   ): ResourceId {
     if (toneMapping !== this.toneMapping) this.setToneMapping(toneMapping);
     const present = graph.add(
@@ -263,10 +285,21 @@ export class SurfacePresentPass {
         pass.setPipeline((debug ? this.debugPipeline : this.pipeline).requirePrepared());
         pass.setBindGroup(0, bind);
         pass.draw(3);
+        if (overlay !== undefined) {
+          const overlayEntries: GPUBindGroupEntry[] = [
+            { binding: 0, resource: resolveTextureView(resources.get(overlay)) },
+            { binding: 1, resource: { buffer: size } }
+          ];
+          const overlayBind = this.debugBindings.obtain(overlayEntries.map((entry) => entry.resource), () => this.device.createBindGroup({ layout: this.debugLayout, entries: overlayEntries }));
+          pass.setPipeline(this.overlayPipeline!.requirePrepared());
+          pass.setBindGroup(0, overlayBind);
+          pass.draw(3);
+        }
         pass.end();
       },
     );
     present.read(input);
+    if (overlay !== undefined) present.read(overlay);
     if (!debug) {
       present.read(exposure);
       present.read(preExposure);

@@ -1,4 +1,5 @@
 import { beginNativeComputePass, beginNativeRenderPass } from "../../devtools/NativeScopes.js";
+import { NATIVE_SURFACE_DEBUG_WORDS } from "../../debug/NativeSurfaceDebug.js";
 import {
   PHYSICAL_LIGHTING_DIAGNOSTICS,
   type PhysicalLightingDiagnostic
@@ -45,6 +46,7 @@ export interface NativeSurfaceRoute {
 }
 
 export interface NativeSurfaceFrame {
+  readonly diagnostic?: { readonly mode: number; readonly source: number; readonly borders: boolean };
   readonly giDebug?: boolean;
   readonly virtualFeedback?: GPUBuffer;
   readonly reflections?: {
@@ -462,7 +464,10 @@ export class NativeSurface {
       );
       const words = new Uint32Array(data);
       const floats = new Float32Array(data);
+      words[NATIVE_SURFACE_DEBUG_WORDS.borders] = Number(frame.diagnostic?.borders ?? false);
       words[5] = Number(frame.giDebug ?? false);
+      words[NATIVE_SURFACE_DEBUG_WORDS.mode] = frame.diagnostic?.mode ?? 0;
+      words[NATIVE_SURFACE_DEBUG_WORDS.source] = frame.diagnostic?.source ?? 0xffffffff;
       words.set([frame.width, frame.height, frame.frameIndex, frame.generation], 8);
       floats.set([...frame.cameraPosition, 1], 12);
       for (let index = 0; index < 16; index++) {

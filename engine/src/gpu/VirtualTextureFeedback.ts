@@ -7,7 +7,8 @@ import {
   VT_FEEDBACK_HEADER_WORDS,
   VT_WANTED,
   VT_USED,
-  VT_PAGE_MASK
+  VT_IMPORTANT,
+  VT_PAGE_MASK,
 } from "./VirtualTextureAbi.js";
 import { VIRTUAL_TEXTURE_FINALIZE_WGSL } from "../shaders/virtual_texture.js";
 import type { ResourceAccounting, ResourceHandle } from "./ResourceAccounting.js";
@@ -22,6 +23,7 @@ interface Slot<T> {
   frame: number;
   view: number;
   snapshot: T | null;
+  pages: number;
 }
 export interface VirtualTextureObservation<T> {
   readonly frame: number;
@@ -29,6 +31,8 @@ export interface VirtualTextureObservation<T> {
   readonly snapshot: T;
   readonly wanted: readonly number[];
   readonly used: readonly number[];
+  /** Approximate central-screen importance; never replaces wanted/used. */
+  readonly important?: readonly number[];
 }
 
 /** Three exclusive GPU/CPU slots. Mirrored geometry's first-union-hit append,
@@ -36,7 +40,7 @@ export interface VirtualTextureObservation<T> {
 export class VirtualTextureFeedback<T> {
   readonly ready: Promise<void>;
   readonly disabled: GPUBuffer;
-  readonly layout = virtualTextureFeedbackLayout(VT_PAGE_CAPACITY);
+  readonly layout: ReturnType<typeof virtualTextureFeedbackLayout>;
   private readonly slots: Slot<T>[] = [];
   private readonly bindLayout: GPUBindGroupLayout;
   private prepare!: GPUComputePipeline;
@@ -58,56 +62,69 @@ export class VirtualTextureFeedback<T> {
     private readonly device: GPUDevice,
     private readonly observe: (value: VirtualTextureObservation<T>) => void,
     private readonly fail: (error: unknown) => void,
-    private readonly accounting?: ResourceAccounting
+    private readonly accounting?: ResourceAccounting,
+    private readonly importance = false,
   ) {
+    this.layout = virtualTextureFeedbackLayout(VT_PAGE_CAPACITY, undefined, importance);
     const maximum = Math.min(device.limits.maxBufferSize, device.limits.maxStorageBufferBindingSize);
     if (this.layout.bytes > maximum) {
       throw new RangeError("VT feedback exceeds negotiated buffer limits");
     }
     this.bindLayout = device.createBindGroupLayout({
       label: "VT/feedback finalize layout",
-      entries: [{ binding: 0, visibility: GPUShaderStage.COMPUTE, buffer: { type: "storage" } }]
+      entries: [{ binding: 0, visibility: GPUShaderStage.COMPUTE, buffer: { type: "storage" } }],
     });
     this.disabled = device.createBuffer({
       label: "VT/disabled feedback",
       size: VT_FEEDBACK_HEADER_WORDS * 4,
-      usage: GPUBufferUsage.STORAGE
+      usage: GPUBufferUsage.STORAGE,
     });
     const readbackBytes = Math.max(
       VT_FEEDBACK_HEADER_WORDS * 4 + this.layout.capacity * 4,
-      this.layout.words * 8
+      this.layout.words * (importance ? 12 : 8),
     );
     for (let i = 0; i < 3; i++) {
       const gpu = device.createBuffer({
         label: `VT/feedback ${i}`,
         size: this.layout.bytes,
-        usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_SRC | GPUBufferUsage.COPY_DST
+        usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_SRC | GPUBufferUsage.COPY_DST,
       });
       const readback = device.createBuffer({
         label: `VT/feedback readback ${i}`,
         size: readbackBytes,
-        usage: GPUBufferUsage.COPY_DST | GPUBufferUsage.MAP_READ
+        usage: GPUBufferUsage.COPY_DST | GPUBufferUsage.MAP_READ,
       });
       const group = device.createBindGroup({
         label: `VT/feedback finalize ${i}`,
         layout: this.bindLayout,
-        entries: [{ binding: 0, resource: { buffer: gpu } }]
+        entries: [{ binding: 0, resource: { buffer: gpu } }],
       });
       const indirect = device.createBuffer({
         label: `VT/feedback indirect ${i}`,
         size: 12,
-        usage: GPUBufferUsage.INDIRECT | GPUBufferUsage.COPY_DST
+        usage: GPUBufferUsage.INDIRECT | GPUBufferUsage.COPY_DST,
       });
       const header = device.createBuffer({
         label: `VT/feedback header ${i}`,
         size: VT_FEEDBACK_HEADER_WORDS * 4,
-        usage: GPUBufferUsage.COPY_SRC | GPUBufferUsage.COPY_DST
+        usage: GPUBufferUsage.COPY_SRC | GPUBufferUsage.COPY_DST,
       });
-      this.slots.push({ gpu, readback, group, indirect, header, state: "free", frame: -1, view: -1, snapshot: null });
+      this.slots.push({
+        gpu,
+        readback,
+        group,
+        indirect,
+        header,
+        state: "free",
+        frame: -1,
+        view: -1,
+        snapshot: null,
+        pages: 0,
+      });
     }
     for (const buffer of [
       this.disabled,
-      ...this.slots.flatMap((slot) => [slot.gpu, slot.readback, slot.indirect, slot.header])
+      ...this.slots.flatMap((slot) => [slot.gpu, slot.readback, slot.indirect, slot.header]),
     ]) {
       const handle = accounting?.created(
         {
@@ -115,9 +132,9 @@ export class VirtualTextureFeedback<T> {
           category: "resident",
           owner: "VirtualTextureFeedback",
           bytes: buffer.size,
-          label: buffer.label
+          label: buffer.label,
         },
-        buffer
+        buffer,
       );
       if (handle) {
         this.accountingHandles.push(handle);
@@ -125,33 +142,33 @@ export class VirtualTextureFeedback<T> {
     }
     const module = device.createShaderModule({
       label: "VT/feedback finalize",
-      code: VIRTUAL_TEXTURE_FINALIZE_WGSL
+      code: VIRTUAL_TEXTURE_FINALIZE_WGSL,
     });
     const layout = device.createPipelineLayout({
       label: "VT/feedback pipeline layout",
-      bindGroupLayouts: [this.bindLayout]
+      bindGroupLayouts: [this.bindLayout],
     });
     this.ready = Promise.all([
       PipelineCompilationQueue.forDevice(device).run(() =>
         device.createComputePipelineAsync({
           label: "VT/feedback arguments",
           layout,
-          compute: { module, entryPoint: "prepare" }
-        })
+          compute: { module, entryPoint: "prepare" },
+        }),
       ),
       PipelineCompilationQueue.forDevice(device).run(() =>
         device.createComputePipelineAsync({
           label: "VT/feedback flags",
           layout,
-          compute: { module, entryPoint: "finalize" }
-        })
+          compute: { module, entryPoint: "finalize" },
+        }),
       ),
       module.getCompilationInfo().then((info) => {
         const errors = info.messages.filter((message) => message.type === "error");
         if (errors.length) {
           throw new Error(errors.map((message) => message.message).join("\n"));
         }
-      })
+      }),
     ]).then(([prepare, finalize]) => {
       this.prepare = prepare;
       this.finalize = finalize;
@@ -169,13 +186,19 @@ export class VirtualTextureFeedback<T> {
         continue;
       }
       slot.state = "recovering";
-      command.copyBufferToBuffer(slot.gpu, this.layout.wanted * 4, slot.readback, 0, this.layout.words * 8);
+      const words = Math.ceil(slot.pages / 32);
+      const offsets = [this.layout.wanted, this.layout.used];
+      if (this.importance) offsets.push(this.layout.important);
+      for (const [index, offset] of offsets.entries())
+        command.copyBufferToBuffer(slot.gpu, offset * 4, slot.readback, index * words * 4, words * 4);
       command.onAborted.addOne(() => {
         slot.state = "recovery";
       });
       command.onFinished.addOne(() => {
         slot.state = "submitted";
-        void command.gpuDone.then(() => this.map(slot, true)).catch((error) => this.report(error));
+        // onFinished runs after submit. mapAsync waits for this buffer's GPU
+        // users; a preceding queue-wide completion promise adds no ownership.
+        void this.map(slot, true).catch((error) => this.report(error));
       });
     }
     const slot = this.slots.find((value) => value.state === "free");
@@ -189,7 +212,13 @@ export class VirtualTextureFeedback<T> {
     slot.frame = frame;
     slot.view = view;
     slot.snapshot = snapshot;
-    command.clearBuffer(slot.gpu);
+    slot.pages = pages;
+    // The page identities/offsets stay fixed for all live slots. Only the live
+    // domain needs clearing/copying; stale queue entries are outside count.
+    const words = Math.ceil(pages / 32);
+    const offsets = [this.layout.wanted, this.layout.used, this.layout.union];
+    if (this.importance) offsets.push(this.layout.important);
+    for (const offset of offsets) if (words) command.clearBuffer(slot.gpu, offset * 4, words * 4);
     this.headerWords.fill(0);
     this.headerWords[0] = 1;
     this.headerWords[1] = pages;
@@ -199,6 +228,8 @@ export class VirtualTextureFeedback<T> {
     this.headerWords[7] = this.layout.used;
     this.headerWords[8] = this.layout.union;
     this.headerWords[9] = this.layout.queue;
+    this.headerWords[10] = this.layout.important;
+    this.headerWords[11] = Number(this.importance);
     this.device.queue.writeBuffer(slot.header, 0, this.headerWords);
     command.copyBufferToBuffer(slot.header, 0, slot.gpu, 0, slot.header.size);
     command.onAborted.addOne(() => {
@@ -209,7 +240,7 @@ export class VirtualTextureFeedback<T> {
     command.onFinished.addOne(() => {
       this.active = undefined;
       slot.state = "submitted";
-      void command.gpuDone.then(() => this.map(slot, false)).catch((error) => this.report(error));
+      void this.map(slot, false).catch((error) => this.report(error));
     });
     return slot.gpu;
   }
@@ -219,7 +250,9 @@ export class VirtualTextureFeedback<T> {
     if (!slot) {
       return;
     }
-    const argumentsPass = beginNativeComputePass(command.gpu_encoder, 112, { label: "VT/feedback actual count" });
+    const argumentsPass = beginNativeComputePass(command.gpu_encoder, 112, {
+      label: "VT/feedback actual count",
+    });
     argumentsPass.setPipeline(this.prepare);
     argumentsPass.setBindGroup(0, slot.group);
     argumentsPass.dispatchWorkgroups(1);
@@ -227,7 +260,9 @@ export class VirtualTextureFeedback<T> {
     // A writable-storage buffer cannot also be an indirect source in the
     // same usage scope. Keep arguments in a separate 12-byte resource.
     command.copyBufferToBuffer(slot.gpu, 12 * 4, slot.indirect, 0, 12);
-    const flagPass = beginNativeComputePass(command.gpu_encoder, 113, { label: "VT/feedback wanted and used" });
+    const flagPass = beginNativeComputePass(command.gpu_encoder, 113, {
+      label: "VT/feedback wanted and used",
+    });
     flagPass.setPipeline(this.finalize);
     flagPass.setBindGroup(0, slot.group);
     flagPass.dispatchWorkgroupsIndirect(slot.indirect, 0);
@@ -238,7 +273,7 @@ export class VirtualTextureFeedback<T> {
       this.layout.queue * 4,
       slot.readback,
       VT_FEEDBACK_HEADER_WORDS * 4,
-      this.layout.capacity * 4
+      Math.min(slot.pages, this.layout.capacity) * 4,
     );
   }
 
@@ -247,24 +282,30 @@ export class VirtualTextureFeedback<T> {
       return;
     }
     slot.state = "mapping";
-    await slot.readback.mapAsync(GPUMapMode.READ);
+    const mappedBytes = recovery
+      ? Math.ceil(slot.pages / 32) * (this.importance ? 12 : 8)
+      : VT_FEEDBACK_HEADER_WORDS * 4 + Math.min(slot.pages, this.layout.capacity) * 4;
+    await slot.readback.mapAsync(GPUMapMode.READ, 0, mappedBytes);
     let wanted: number[] = [],
-      used: number[] = [];
+      used: number[] = [],
+      important: number[] = [];
     let overflow = false;
     try {
       if (this.stopped) {
         return;
       }
-      const words = new Uint32Array(slot.readback.getMappedRange());
+      const words = new Uint32Array(slot.readback.getMappedRange(0, mappedBytes));
       if (recovery) {
-        for (let word = 0; word < this.layout.words; word++) {
-          let remaining = (words[word]! | words[this.layout.words + word]!) >>> 0;
+        const count = Math.ceil(slot.pages / 32);
+        for (let word = 0; word < count; word++) {
+          let remaining = (words[word]! | words[count + word]!) >>> 0;
           while (remaining) {
             const bit = 31 - Math.clz32(remaining & -remaining);
             const mask = 1 << bit;
             const id = word * 32 + bit;
             if (words[word]! & mask) wanted.push(id);
-            if (words[this.layout.words + word]! & mask) used.push(id);
+            if (words[count + word]! & mask) used.push(id);
+            if (this.importance && words[word]! & mask && words[count * 2 + word]! & mask) important.push(id);
             remaining = (remaining & ~mask) >>> 0;
           }
         }
@@ -277,6 +318,8 @@ export class VirtualTextureFeedback<T> {
             const item = words[VT_FEEDBACK_HEADER_WORDS + i]!;
             if (item & VT_WANTED) wanted.push(item & VT_PAGE_MASK);
             if (item & VT_USED) used.push(item & VT_PAGE_MASK);
+            if (this.importance && item & VT_WANTED && item & VT_IMPORTANT)
+              important.push(item & VT_PAGE_MASK);
           }
         }
       }
@@ -290,7 +333,7 @@ export class VirtualTextureFeedback<T> {
     }
     const snapshot = slot.snapshot!;
     slot.snapshot = null;
-    this.observe({ frame: slot.frame, view: slot.view, snapshot, wanted, used });
+    this.observe({ frame: slot.frame, view: slot.view, snapshot, wanted, used, important });
   }
   evidence() {
     let oldestFrame = this.lastFrame;
@@ -312,8 +355,8 @@ export class VirtualTextureFeedback<T> {
         this.disabled.size +
         this.slots.reduce(
           (sum, slot) => sum + slot.gpu.size + slot.readback.size + slot.indirect.size + slot.header.size,
-          0
-        )
+          0,
+        ),
     };
   }
   private report(error: unknown): void {

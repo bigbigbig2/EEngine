@@ -15,6 +15,7 @@ export function localAssetPaths(repositoryRoot, scene) {
 }
 
 export const localAssetScenes = {
+  "virtual-texture-terrain": { route: "modules/virtual-texture-terrain/assets/cooked/", command: "cook:vt-terrain" },
   "virtual-texture": { route: "modules/virtual-texture/assets/cooked/", command: "cook:vt" },
   weather: { route: "modules/weather/assets/cooked/", command: "prepare:weather" },
   "hello-hdr-gltf": { route: "modules/hello-hdr-gltf/assets/cooked/", command: "cook:hello-hdr-gltf" },

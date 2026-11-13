@@ -18,6 +18,12 @@ export const RenderDebugView = {
   RasterClassification: "raster-classification",
   MaterialId: "material-id",
   BaseColor: "base-color",
+  VirtualTextureWantedMip: "vt-wanted-mip",
+  VirtualTextureActualMip: "vt-actual-mip",
+  VirtualTextureFallback: "vt-fallback",
+  VirtualTextureFallbackOverlay: "vt-fallback-overlay",
+  VirtualTexturePages: "vt-pages",
+  VirtualTexturePageOverlay: "vt-page-overlay",
   ShadingNormal: "shading-normal",
   Roughness: "roughness",
   Metallic: "metallic",
@@ -66,6 +72,14 @@ export type RenderDebugViewStatus = {
 };
 
 export const RENDER_DEBUG_VIEW_OPTIONS: readonly RenderDebugViewStatus[] = [
+  ...[
+    [RenderDebugView.VirtualTextureWantedMip, "VT · Requested mip"],
+    [RenderDebugView.VirtualTextureActualMip, "VT · Sampled mip"],
+    [RenderDebugView.VirtualTextureFallback, "VT · Fallback levels"],
+    [RenderDebugView.VirtualTextureFallbackOverlay, "VT · Material + fallback"],
+    [RenderDebugView.VirtualTexturePages, "VT · Virtual pages"],
+    [RenderDebugView.VirtualTexturePageOverlay, "VT · Material + page borders"]
+  ].map(([view, label]) => descriptor(view as RenderDebugView, label!, "supported", "Opaque native sample diagnostics for the selected VT source; actual participating trilinear lookups, before temporal reconstruction")),
   descriptor(RenderDebugView.None, "关闭", "disabled", "不添加调试 Pass 或资源"),
   descriptor(
     RenderDebugView.VisibilityKey,
@@ -120,20 +134,20 @@ export const RENDER_DEBUG_VIEW_OPTIONS: readonly RenderDebugViewStatus[] = [
   descriptor(
     RenderDebugView.BaseColor,
     "Base color",
-    "unsupported",
-    "当前 fused native path 未产生此独立产品；Stage 5 接入真实 debug-only producer 后开放"
+    "supported",
+    "Opaque native base color, without lighting or exposure"
   ),
   descriptor(
     RenderDebugView.ShadingNormal,
     "Shading normal",
-    "unsupported",
-    "当前 fused native path 未产生此独立产品；Stage 5 接入真实 debug-only producer 后开放"
+    "supported",
+    "Opaque native world shading normal after the actual normal map"
   ),
   descriptor(
     RenderDebugView.Roughness,
     "Roughness",
-    "unsupported",
-    "当前 fused native path 未产生此独立产品；Stage 5 接入真实 debug-only producer 后开放"
+    "supported",
+    "Opaque native perceptual roughness from the material graph"
   ),
   descriptor(
     RenderDebugView.Metallic,

@@ -1,4 +1,5 @@
 import type { AmbientOcclusionConsumer } from "../ao/AmbientOcclusionSettings.js";
+import { nativeSurfaceDebugMode } from "../../debug/NativeSurfaceDebug.js";
 /** 将统一的 Render Debug View 覆盖写入主管线最终 HDR 输入。 */
 
 import type { RenderDebugView } from "../../debug/RenderDebugView.js";
@@ -33,11 +34,13 @@ import {
   SURFACE_PBR_DEBUG_WGSL,
   VELOCITY_DEBUG_WGSL,
   VISIBILITY_KEY_DEBUG_WGSL,
-  LINEAR_HDR_DEBUG_WGSL
+  LINEAR_HDR_DEBUG_WGSL,
+  nativeSurfaceDebugWgsl
 } from "../../shaders/render_debug_view.js";
 import { resolveTextureView } from "../RenderTargetViews.js";
 
 export type RenderDebugViewResources = {
+  nativeSurface?: ResourceId;
   visibilityKey: ResourceId;
   packedVisibility: PackedVisibilityDebugSource | null;
   depth: ResourceId;
@@ -61,6 +64,7 @@ export type RenderDebugViewResources = {
 };
 
 export class RenderDebugViewPass {
+  private readonly nativeSurfacePipelines = new Map<number, CachedRenderPipelineDescriptor>();
   async preparePipelines(
     view: RenderDebugView,
     ambientOcclusion: boolean,
@@ -77,6 +81,15 @@ export class RenderDebugViewPass {
     packed: boolean,
     aoConsumer: AmbientOcclusionConsumer = "scalar"
   ): CachedRenderPipelineDescriptor {
+    const nativeMode = nativeSurfaceDebugMode(view);
+    if (nativeMode !== 0) {
+      let pipeline = this.nativeSurfacePipelines.get(nativeMode);
+      if (!pipeline) {
+        pipeline = createPipeline(`Render debug/Native Surface ${nativeMode}`, nativeSurfaceDebugWgsl(nativeMode), [floatTextureEntry(0), depthTextureEntry(1), uniformEntry(2)]);
+        this.nativeSurfacePipelines.set(nativeMode, pipeline);
+      }
+      return pipeline;
+    }
     if (aoConsumer !== "directional" && ambientOcclusion && this.scalarAoPipelines.has(view)) {
       return this.scalarAoPipelines.get(view)!;
     }
@@ -379,7 +392,7 @@ export class RenderDebugViewPass {
         }
         bindings.push({ buffer: settings });
         if (lookup && !data.meshletId) bindings.push({ buffer: lookup.instances }, { buffer: lookup.meshletWork });
-        const mode = debugMode(view);
+        const mode = nativeSurfaceDebugMode(view) === 0 ? debugMode(view) : null;
         if (mode !== null) {
           const modeBuffer = command.allocateTransientBufferAndLoad(
             new Uint32Array([mode, 0, 0, 0]).buffer,
@@ -428,6 +441,10 @@ function inputResourceIds(
   resources: RenderDebugViewResources,
   packedVisibility: boolean
 ): ResourceId[] {
+  if (nativeSurfaceDebugMode(view) !== 0) {
+    if (resources.nativeSurface === undefined) throw new Error("Native debug requires the real opaque Surface output");
+    return [resources.nativeSurface, resources.depth];
+  }
   const diagnostic = aoDiagnosticModes.find((entry) => entry.view === view);
   if (diagnostic) {
     const products = resources.aoIntermediates;

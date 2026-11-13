@@ -10,6 +10,8 @@
 //   note         provenance, or the exact observed blocker, shown in reports
 
 export const oracles = Object.freeze([
+  Object.freeze({ name: "virtual-texture-terrain-debug", file: "engine/tests/oracle/virtual-texture-debug-gpu.mjs", url: "/engine/tests/oracle/virtual-texture-debug-gpu.mjs", entry: "runVirtualTextureTerrainDebugGpu", requiredFeatures: ["texture-compression-bc", "float32-blendable", "texture-formats-tier1", "indirect-first-instance"], requiredLimits: { maxStorageBuffersPerShaderStage: 16 }, allowPrefixes: ["engine/src/assets/web-cook/wasm/vendor/", "engine/src/render/assets/", ".local/extreme-web-asset/", ".local/assets/virtual-texture-terrain/"], timeoutMs: 240000, description: "Actual complete cooked terrain through Renderer, physical sky, temporal reconstruction and native VT/material diagnostic modes." }),
+  Object.freeze({ name: "virtual-texture-debug", file: "engine/tests/oracle/virtual-texture-debug-gpu.mjs", url: "/engine/tests/oracle/virtual-texture-debug-gpu.mjs", entry: "runVirtualTextureDebugGpu", requiredLimits: { maxStorageBuffersPerShaderStage: 16 }, timeoutMs: 120000, description: "Real VT trilinear diagnostics, unchanged sampling/feedback, native shader profiles, heatmaps and preview abort/retry/retirement." }),
   Object.freeze({ name: "authored-directional", file: "engine/tests/oracle/authored-directional-gpu.mjs",
     url: "/engine/tests/oracle/authored-directional-gpu.mjs", entry: "runAuthoredDirectionalGpu",
     requiredLimits: { maxStorageBuffersPerShaderStage: 16 },

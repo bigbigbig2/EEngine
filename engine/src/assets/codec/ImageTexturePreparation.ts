@@ -1,7 +1,7 @@
 import { locateImageItem, type LocatedImageItem } from "../ImageTexturePayload.js";
 import { decodeGeometryZstd, geometryZstdMemoryBytes } from "./GeometryZstd.js";
 import type { ImageTextureDirectory, ImageTextureItem, ImageTexturePlane } from "../ImageTextureProduct.js";
-import { checkedImageU64, imageTextureHash, validateImageTextureDirectory } from "../ImageTextureProduct.js";
+import { imageTextureHash, validateImageTextureDirectory } from "../ImageTextureProduct.js";
 import { validateImageAvif } from "./ImageTextureAvif.js";
 import { assertAssetWorkerResult } from "./AssetWorkerPool.js";
 const validatedDirectories = new WeakSet<ImageTextureDirectory>();
@@ -18,7 +18,8 @@ export interface ImageTextureTask {
   /** Bounded per-item records avoid transferring the complete product directory. */
   readonly item: LocatedImageItem;
   readonly plane: ImageTexturePlane;
-  /** Local Web import only; exclusive task copy, never a second replay cache. */
+  /** Exclusive admitted encoded input. Fetch is owned by CPU preparation,
+   * independent of decode Worker admission; never a second replay cache. */
   readonly input?: ArrayBuffer;
 }
 
@@ -221,60 +222,9 @@ export async function prepareImageTextureTask(task: ImageTextureTask): Promise<I
     }
     const started = performance.now();
     const item = task.item;
-    const offset = item.offset === null ? null : checkedImageU64(item.offset);
-    let encoded: Uint8Array<ArrayBuffer>;
-    if (task.input) {
-      if (task.input.byteLength !== item.bytes) throw new Error("Local image item length mismatch");
-      encoded = new Uint8Array(task.input);
-    } else {
-      const headers =
-        offset === null ? undefined : { Range: `bytes=${offset}-${offset + BigInt(item.bytes) - 1n}` };
-      const url = new URL(item.uri, task.baseUrl);
-      if (!["http:", "https:"].includes(url.protocol)) {
-        throw new Error("Image item requires bounded HTTP transport");
-      }
-      const response = await fetch(url, { headers });
-      if (
-        response.status !== (offset === null ? 200 : 206) ||
-        (response.headers.get("content-encoding") ?? "identity") !== "identity" ||
-        (response.headers.has("content-length") &&
-          response.headers.get("content-length") !== String(item.bytes)) ||
-        (offset !== null &&
-          response.headers.get("content-range") !==
-            `bytes ${offset}-${offset + BigInt(item.bytes) - 1n}/${item.objectBytes}`)
-      ) {
-        await response.body?.cancel();
-        throw new Error("Image item transport range/length/encoding mismatch");
-      }
-      const reader = response.body?.getReader();
-      if (!reader) {
-        throw new Error("Image item body is missing");
-      }
-      encoded = new Uint8Array(item.bytes);
-      let used = 0;
-      try {
-        while (true) {
-          const part = await reader.read();
-          if (part.done) {
-            break;
-          }
-          if (part.value.byteLength > encoded.length - used) {
-            throw new RangeError("Image item response exceeds reservation");
-          }
-          encoded.set(part.value, used);
-          used += part.value.byteLength;
-        }
-      } finally {
-        try {
-          await reader.cancel();
-        } finally {
-          reader.releaseLock();
-        }
-      }
-      if (used !== item.bytes) {
-        throw new Error("Image item length mismatch");
-      }
-    }
+    if (!task.input || task.input.byteLength !== item.bytes)
+      throw new Error("Image decode requires complete admitted encoded input");
+    const encoded = new Uint8Array(task.input);
     if ((await imageTextureHash(encoded)) !== item.sha256) {
       throw new Error("Image item length/SHA256 mismatch");
     }

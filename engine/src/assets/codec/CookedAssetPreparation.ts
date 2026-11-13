@@ -56,7 +56,14 @@ import {
 import type { ImageTextureImportTask, ImageTextureImportResult } from "./ImageTextureImport.js";
 import { geometryQueryIndex } from "../geometry-product/GeometryQueryProduct.js";
 
-import { imageRanges, fetchImageRange } from "./ImageTextureDelivery.js";
+import { imageRanges, fetchImageRange, fetchImageItem } from "./ImageTextureDelivery.js";
+
+/** Each successful callback takes the exclusive lease. Unrelated page failures
+ * do not revoke an already delivered lease; the consumer owns its retirement. */
+export interface ImagePageDelivery {
+  ready(id: number, lease: ImageTextureLease): void;
+  failed(id: number, error: unknown): void;
+}
 import type { AssetAccessObserver, AssetAccessEvent } from "../AssetRelease.js";
 import { HttpRangeReadablePackV6 } from "../OegPackV6.js";
 
@@ -517,6 +524,7 @@ export class CookedAssetPreparation {
     signal?: AbortSignal,
     priority: 0 | 1 | 2 = 1,
     context?: Pick<AssetAccessEvent, "mip" | "plane" | "pageX" | "pageY">,
+    delivery?: ImagePageDelivery,
   ): Promise<readonly ImageTextureLease[]> {
     this.#assertSession(session, signal);
     if (itemIds.length < 1 || itemIds.length > 16) {
@@ -534,6 +542,9 @@ export class CookedAssetPreparation {
     for (const id of ids) {
       if (!Number.isSafeInteger(id) || id < 0 || !snapshot.items[id]) {
         throw new RangeError("Image dependency ID is outside its directory");
+      }
+      if (delivery && snapshot.items[id]!.kind !== "bc-page") {
+        throw new Error("Independent page delivery requires immutable BC pages");
       }
     }
     // Cache identities belong to source registrations, not just identical recipes.
@@ -642,7 +653,9 @@ export class CookedAssetPreparation {
         (pending ??= (async () => {
           const releaseIo = await this.#io.acquire({ total: 1, encoded: 0, ready: 0 }, priority, combined);
           try {
+            const started = performance.now();
             const bytes = await fetchImageRange(range, baseUrl, combined);
+            this.#ioMs += performance.now() - started;
             if (observer) {
               fetchedBytes += bytes.length;
               usefulBytes += range.usefulBytes;
@@ -671,10 +684,11 @@ export class CookedAssetPreparation {
     }
     const results = await Promise.allSettled(
       ids.map(async (id) => {
+        let lease: ImageTextureLease | undefined;
+        let handingOff = false;
         try {
           const hit = hits.get(id);
-          if (hit) return hit;
-          return await this.#readImageItem(
+          lease = hit ?? await this.#readImageItem(
             session,
             directory,
             id,
@@ -684,9 +698,21 @@ export class CookedAssetPreparation {
             (remaining) => shrink(id, remaining),
             rangeInputs.get(id),
           );
+          if (!delivery) return lease;
+          combined.throwIfAborted();
+          handingOff = true;
+          delivery.ready(id, lease);
+          handingOff = false;
+          lease = undefined;
+          return undefined;
         } catch (error) {
+          lease?.close();
           if (!hits.has(id)) shrink(id);
-          controller.abort(error);
+          if (!delivery || handingOff) controller.abort(error);
+          if (delivery) {
+            try { delivery.failed(id, error); }
+            catch (callbackError) { controller.abort(callbackError); throw callbackError; }
+          }
           throw error;
         }
       }),
@@ -697,9 +723,9 @@ export class CookedAssetPreparation {
     encoded -= rangeCharge;
     release({ total: peak, encoded, ready });
     const failure = results.find((result) => result.status === "rejected");
-    if (failure?.status === "rejected" || combined.aborted) {
+    if ((!delivery && failure?.status === "rejected") || combined.aborted) {
       for (const result of results) {
-        if (result.status === "fulfilled") {
+        if (result.status === "fulfilled" && result.value) {
           result.value.close();
         }
       }
@@ -723,7 +749,8 @@ export class CookedAssetPreparation {
           : new Error("Image batch failed without an observable cause");
     }
     const misses = observer
-      ? ids.filter((id) => !hits.has(id) && !this.#localImagePayloads.has(directory))
+      ? ids.filter((id, index) => results[index]!.status === "fulfilled" &&
+          !hits.has(id) && !this.#localImagePayloads.has(directory))
       : [];
     for (const id of misses)
       if (!ranges.some((range) => range.items.includes(id))) {
@@ -745,9 +772,10 @@ export class CookedAssetPreparation {
         startedMs,
         completedMs: performance.now(),
       });
+    if (delivery) return [];
     return Object.freeze(
       results.map((result) => {
-        if (result.status !== "fulfilled") {
+        if (result.status !== "fulfilled" || !result.value) {
           throw new Error("Image batch lost an admitted result");
         }
         return result.value;
@@ -819,10 +847,25 @@ export class CookedAssetPreparation {
     const peak = imageTaskPeak(task.item);
     const ready = task.item.decodedBytes * 2;
     let result: ImageTextureResult | undefined;
-    let releaseIo: (() => void) | undefined;
     try {
       if (sharedInput) task = { ...task, input: await sharedInput() };
-      releaseIo = await this.#io.acquire({ total: 1, encoded: 0, ready: 0 }, priority, combined);
+      if (!task.input) {
+        const releaseIo = await this.#io.acquire({ total: 1, encoded: 0, ready: 0 }, priority, combined);
+        try {
+          const started = performance.now();
+          const encoded = await fetchImageItem(task.item, task.baseUrl, combined);
+          this.#ioMs += performance.now() - started;
+          this.#ranges++;
+          this.#encodedBytes += encoded.byteLength;
+          const metrics = this.#sessionMetrics.get(session)!;
+          metrics.ranges++;
+          metrics.encodedBytes += encoded.byteLength;
+          task = { ...task, input: encoded.buffer };
+        } finally {
+          releaseIo();
+        }
+      }
+      combined.throwIfAborted();
       result = await this.#pool.submit<ImageTextureTask, ImageTextureResult>({
         request: task,
         transfer: task.input ? [task.input] : [],
@@ -927,8 +970,6 @@ export class CookedAssetPreparation {
       }
       release();
       throw error;
-    } finally {
-      releaseIo?.();
     }
   }
 

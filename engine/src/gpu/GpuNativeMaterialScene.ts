@@ -69,6 +69,7 @@ export interface NativeSceneMaterialSource {
 }
 
 interface Snapshot {
+  readonly surfaceDiagnostic: boolean;
   readonly clouds: boolean;
   readonly localLights: boolean;
   readonly reflections: SssrProfile;
@@ -128,6 +129,14 @@ interface NativeSceneResourceLease {
  * Pipeline readiness is polled before the synchronous production frame begins.
  */
 export class GpuNativeMaterialScene {
+  private surfaceDiagnostic = false;
+  setSurfaceDiagnostic(enabled: boolean): void {
+    if (this.prepared !== null || this.stopped) throw new Error("Surface diagnostics require a live frame boundary");
+    if (enabled !== this.surfaceDiagnostic) {
+      this.surfaceDiagnostic = enabled;
+      this.dirty = true;
+    }
+  }
   private static nextIdentity = 1;
   readonly identity = GpuNativeMaterialScene.allocateIdentity();
   private static allocateIdentity(): number {
@@ -851,6 +860,7 @@ export class GpuNativeMaterialScene {
           : "base";
     if (
       previous !== undefined &&
+      previous.surfaceDiagnostic === this.surfaceDiagnostic &&
       previous.clouds === this.clouds &&
       previous.localLights === this.localLights &&
       previous.surfelGiEnabled === this.surfelGiEnabled &&
@@ -951,6 +961,7 @@ export class GpuNativeMaterialScene {
         };
       }
       const profile: NativeSurfaceShaderProfile = {
+        diagnostic: this.surfaceDiagnostic,
         compact: binKeys.size > 1,
         clouds: this.clouds,
         reflections,
@@ -1005,6 +1016,7 @@ export class GpuNativeMaterialScene {
     });
     return {
       revision: this.nextRevision++,
+      surfaceDiagnostic: this.surfaceDiagnostic,
       clouds: this.clouds,
       localLights: this.localLights,
       surfelGiEnabled: this.surfelGiEnabled,

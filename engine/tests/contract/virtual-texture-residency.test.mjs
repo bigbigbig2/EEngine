@@ -6,6 +6,7 @@ import { ImageTexturePages } from "../../.test-dist/assets/ImageTexturePages.js"
 import { VirtualTextureResidency } from "../../.test-dist/gpu/VirtualTextureResidency.js";
 import { ResourceAccounting } from "../../.test-dist/gpu/ResourceAccounting.js";
 import { RendererInstrumentation } from "../../.test-dist/devtools/RendererInstrumentation.js";
+import { predictVirtualTextureMotion } from "../../.test-dist/gpu/VirtualTexturePrediction.js";
 globalThis.GPUBufferUsage ??= { COPY_SRC: 1, COPY_DST: 2, STORAGE: 4, MAP_READ: 8, INDIRECT: 16 };
 globalThis.GPUMapMode ??= { READ: 1, WRITE: 2 };
 const tick = () => new Promise((resolve) => setImmediate(resolve));
@@ -16,6 +17,138 @@ function deferred() {
   });
   return { promise, resolve };
 }
+
+test("UV motion prediction requires coherence, resets on reversal/cuts and stays within one tile", () => {
+  let previous;
+  const sample = (frame, x, time = frame * 16) => {
+    const result = predictVirtualTextureMotion(previous, { frame, time, x, y: 2 }, 200);
+    previous = result.motion;
+    return [result.dx, result.dy];
+  };
+  assert.deepEqual(sample(0, 0), [0, 0]);
+  assert.deepEqual(sample(4, 0.25), [0, 0]);
+  assert.deepEqual(sample(8, 0.5), [1, 0]);
+  assert.deepEqual(sample(12, 0.25), [0, 0], "a reversal invalidates confidence immediately");
+  assert.deepEqual(sample(16, 0), [-1, 0]);
+  assert.deepEqual(sample(20, 12), [0, 0], "UV discontinuities cannot become arbitrary prefetch regions");
+  assert.deepEqual(sample(24, 12), [0, 0], "stationary views do not speculate");
+  assert.deepEqual(sample(28, 12.25, 2000), [0, 0], "stale feedback resets motion");
+});
+
+test("central fine demand precedes same-mip peripheral IO without changing complete ancestor demand", async () => {
+  const cold = await source(2048, 2048),
+    f = fixture(cold),
+    vt = new VirtualTextureResidency(f.graphics, { screenPriority: true, copies: 2 });
+  try {
+    const boot = f.command();
+    vt.stage(cold, boot);
+    await vt.bootstrap(cold, boot);
+    boot.finish();
+    boot.complete();
+    await tick();
+    const fine = vt.snapshot.filter((page) => page.level === 0),
+      first = fine[0],
+      last = fine.at(-1);
+    vt.observe({
+      frame: 1,
+      view: 0,
+      snapshot: vt.snapshot,
+      wanted: [first.id, last.id],
+      used: [],
+      important: [last.id],
+    });
+    for (let frame = 2; frame < 40; frame++) {
+      await tick();
+      const upload = f.command();
+      vt.prepareFrame(upload, frame, "");
+      vt.encodeUploads(upload);
+      upload.finish();
+      upload.complete();
+      if (first.slot !== 0xffffffff || last.slot !== 0xffffffff) break;
+    }
+    const earliest = cold.readBatches.find(
+      (ids) => ids.includes(first.plan.owners[0]) || ids.includes(last.plan.owners[0]),
+    );
+    assert.ok(earliest.includes(last.plan.owners[0]), "central page goes first at equal mip");
+    assert.notEqual(last.slot, 0xffffffff, "central page publishes first under a one-page upload quota");
+    assert.equal(first.slot, 0xffffffff, "peripheral page remains demanded and queued");
+    const expected = new Set([first, last]);
+    for (const page of [first, last])
+      for (const parents of page.parentLevels) for (const parent of parents) expected.add(parent);
+    assert.deepEqual(new Set(vt.desired), expected, "priority cannot omit parents or peripheral demand");
+    assert.equal(vt.evidence().prefetch.issued, 0, "unproven speculation is off by default");
+  } finally {
+    vt.destroy();
+    f.graphics.instrumentation.destroy();
+    await tick();
+  }
+});
+
+test("speculative IO is bounded, uses lowest priority and yields to actual demand", async () => {
+  const cold = await source(2048, 2048),
+    f = fixture(cold);
+  const vt = new VirtualTextureResidency(f.graphics, { prefetch: true });
+  const gate = deferred(),
+    requests = [];
+  try {
+    const boot = f.command();
+    vt.stage(cold, boot);
+    await vt.bootstrap(cold, boot);
+    boot.finish();
+    boot.complete();
+    await tick();
+    const original = cold.readPages.bind(cold);
+    cold.readPages = async (ids, delivery, signal, priority) => {
+      requests.push({ ids, signal, priority });
+      await gate.promise;
+      // Deliver even after cancellation to exercise actual late lease ownership.
+      await original(ids, delivery);
+    };
+    const pages = vt.snapshot.filter((page) => page.level === 0).slice(0, 32);
+    for (const page of pages) vt.predicted.add(page);
+    vt.prefetchByteTokens = 0;
+    vt.prefetchPageTokens = 0;
+    vt.prefetchBudgetAt = performance.now();
+    vt.pumpPrefetch();
+    assert.equal(requests.length, 0, "speculation cannot bypass its byte/page rate budget");
+    vt.prefetchByteTokens = 256 * 1024;
+    vt.prefetchPageTokens = 32;
+    vt.pumpPrefetch();
+    assert.equal(requests.length, 1);
+    assert.equal(requests[0].priority, 2);
+    assert.ok(vt.prefetchPageTokens <= 32 - requests[0].ids.length);
+    assert.ok(requests[0].ids.length <= 8);
+    assert.ok([...vt.batches][0].pages.reduce((n, page) => n + page.plan.encodedBytes, 0) <= 256 * 1024);
+    vt.pumpPrefetch();
+    assert.equal(requests.length, 1, "at most one speculative batch");
+    const wanted = vt.snapshot.find((page) => page.level === 0 && !pages.includes(page));
+    const promoted = pages[0];
+    vt.observe({ frame: 4, view: 0, snapshot: vt.snapshot, wanted: [wanted.id, promoted.id], used: [] });
+    assert.equal(requests[0].signal.aborted, true, "actual demand preempts unrelated speculation");
+    assert.ok(requests.slice(1).every((request) => request.priority === 1));
+    assert.ok(
+      requests.slice(1).some((request) => request.ids.includes(promoted.plan.owners[0])),
+      "an actual miss cannot stay queued with speculative priority",
+    );
+    gate.resolve();
+    await tick();
+    assert.ok(pages.slice(1).every((page) => page.slot === 0xffffffff && !page.pending && !page.ready));
+    assert.ok(promoted.ready, "only the new foreground owner accepts the promoted page receipt");
+    assert.equal(vt.evidence().evictions, 0);
+    const reset = f.command();
+    vt.prepareFrame(reset, 5, "cut");
+    reset.abort();
+    assert.equal(vt.predicted.size, 0);
+    assert.equal(vt.prediction.size, 0);
+    assert.equal(vt.prefetched.size, 0);
+  } finally {
+    gate.resolve();
+    vt.destroy();
+    f.graphics.instrumentation.destroy();
+    await tick();
+    assert.ok(cold.leases.every((lease) => lease.closed));
+  }
+});
 async function source(width = 1045, height = 133) {
   const inputs = [];
   for (let w = width, h = height; ; w = Math.max(1, Math.floor(w / 2)), h = Math.max(1, Math.floor(h / 2))) {
@@ -33,22 +166,22 @@ async function source(width = 1045, height = 133) {
       toolHash: "a".repeat(64),
       cellSize: 128,
       addressU: "repeat",
-      addressV: "repeat"
+      addressV: "repeat",
     },
     {
       encodeBcPage: async (input, target) => ({
         codec: "raw",
-        bytes: input.rgba.slice(0, target === "bc4-r" ? 10368 : 20736)
+        bytes: input.rgba.slice(0, target === "bc4-r" ? 10368 : 20736),
       }),
       put: async (hash, bytes) => {
         payloads.set(hash, bytes.slice());
         return hash + ".blob";
-      }
-    }
+      },
+    },
   );
   const pages = new ImageTexturePages({
     ...directory,
-    planes: directory.planes.map((plane) => ({ ...plane, addressU: "repeat", addressV: "repeat" }))
+    planes: directory.planes.map((plane) => ({ ...plane, addressU: "repeat", addressV: "repeat" })),
   });
   const reads = [],
     readBatches = [],
@@ -59,6 +192,16 @@ async function source(width = 1045, height = 133) {
     reads,
     readBatches,
     leases,
+    evidence() {
+      return null;
+    },
+    deliveryOrder(id) {
+      return id;
+    },
+    async readPages(itemIds, delivery, signal) {
+      const ready = await this.read(itemIds, signal);
+      ready.forEach((lease, index) => delivery.ready(itemIds[index], lease));
+    },
     async read(itemIds, signal) {
       signal?.throwIfAborted();
       readBatches.push([...itemIds]);
@@ -71,7 +214,7 @@ async function source(width = 1045, height = 133) {
           closed: false,
           close() {
             this.closed = true;
-          }
+          },
         };
         leases.push(lease);
         return lease;
@@ -81,7 +224,7 @@ async function source(width = 1045, height = 133) {
       signal?.throwIfAborted();
       reads.push(plan);
       return this.read(plan.owners, signal);
-    }
+    },
   };
 }
 function fixture(cold) {
@@ -99,7 +242,7 @@ function fixture(cold) {
         maxSampledTexturesPerShaderStage: 19,
         maxSamplersPerShaderStage: 16,
         maxBufferSize: 256 * 1024 ** 2,
-        maxStorageBufferBindingSize: 128 * 1024 ** 2
+        maxStorageBufferBindingSize: 128 * 1024 ** 2,
       },
       lost: loss.promise,
       createTexture(descriptor) {
@@ -114,7 +257,7 @@ function fixture(cold) {
           },
           destroy() {
             this.destroyed = true;
-          }
+          },
         };
         if (descriptor.format === "rg32uint") {
           texture.words = new Uint32Array(descriptor.size[0] * descriptor.size[1] * 2);
@@ -134,7 +277,7 @@ function fixture(cold) {
           mapAsync: () => new Promise(() => {}),
           destroy() {
             this.destroyed = true;
-          }
+          },
         };
       },
       createBindGroupLayout: (value) => value,
@@ -147,9 +290,9 @@ function fixture(cold) {
         writeTexture({ texture }, values) {
           texture.words?.set(values);
         },
-        onSubmittedWorkDone: async () => {}
-      }
-    }
+        onSubmittedWorkDone: async () => {},
+      },
+    },
   };
   const command = () => {
     const finished = [],
@@ -192,8 +335,8 @@ function fixture(cold) {
           setBindGroup() {},
           dispatchWorkgroups() {},
           dispatchWorkgroupsIndirect() {},
-          end() {}
-        })
+          end() {},
+        }),
       },
       finish() {
         before.forEach((fn) => fn());
@@ -209,14 +352,14 @@ function fixture(cold) {
       },
       complete() {
         done.resolve();
-      }
+      },
     };
   };
   return {
     graphics,
     command,
     textures,
-    source: cold
+    source: cold,
   };
 }
 
@@ -237,7 +380,7 @@ test("new image VT keeps query demand fair under primary pressure", async () => 
     const observe = (wanted, frame, low = false) =>
       vt.observe(
         { frame, view: 0, snapshot: vt.snapshot, wanted: wanted.map((page) => page.id), used: [] },
-        low
+        low,
       );
     observe(primary, 1);
     observe(query, 1, true);
@@ -312,7 +455,7 @@ test("new image VT NPOT baked fallback straddle, coalesced table propagation, an
       route.mips[3].base,
       route.mips[3].base + 1,
       route.mips[4].base,
-      route.mips[5].base
+      route.mips[5].base,
     ]);
     assert.equal(vt.table.words[page.id * 2], tail.slot);
     assert.equal((vt.table.words[page.id * 2 + 1] >>> 24) & 0x7f, 5);
@@ -356,6 +499,100 @@ test("new image VT NPOT baked fallback straddle, coalesced table propagation, an
   }
 });
 
+test("wanted differences preserve the complete ancestor oracle and reuse unchanged primary admission", async () => {
+  const cold = await source();
+  const f = fixture(cold);
+  const vt = new VirtualTextureResidency(f.graphics);
+  try {
+    const boot = f.command();
+    vt.stage(cold, boot);
+    await vt.bootstrap(cold, boot);
+    boot.finish();
+    boot.complete();
+    const fine = vt.snapshot.filter((page) => page && page.level === 0);
+    const cases = [[fine[0], fine[1]], [fine[1]], [fine[1]], [], [fine[2], fine[0]]];
+    for (let index = 0; index < cases.length; index++) {
+      const pages = cases[index];
+      const before = vt.evidence().demandReconciliations;
+      vt.observe({
+        frame: index + 1,
+        view: 0,
+        snapshot: vt.snapshot,
+        wanted: pages.map((page) => page.id),
+        used: [fine[1].id],
+      });
+      const expected = new Map();
+      const window = new Set(cases.slice(Math.max(0, index - 3), index + 1).flat());
+      for (const page of window)
+        for (const id of [page.id, ...page.parents]) expected.set(id, (expected.get(id) ?? 0) + 1);
+      assert.deepEqual(
+        [...vt.primaryDemand].map(([page, refs]) => [page.id, refs]).sort((a, b) => a[0] - b[0]),
+        [...expected].sort((a, b) => a[0] - b[0]),
+      );
+      assert.equal(fine[1].lastUsed, index + 1);
+      if (index === 2) assert.equal(vt.evidence().demandReconciliations, before);
+    }
+    vt.observe({ frame: 9, view: 0, snapshot: vt.snapshot, wanted: [], used: [] });
+    assert.equal(vt.primaryDemand.size, 0, "expired phases cannot retain stale demand forever");
+  } finally {
+    vt.destroy();
+    f.graphics.instrumentation.destroy();
+    await tick();
+  }
+});
+
+test("a delivered page uploads while its sibling waits and late receipts retire after a view reset", async () => {
+  const cold = await source(2048, 2048);
+  const f = fixture(cold);
+  const vt = new VirtualTextureResidency(f.graphics);
+  const gate = deferred();
+  try {
+    const boot = f.command();
+    vt.stage(cold, boot);
+    await vt.bootstrap(cold, boot);
+    boot.finish();
+    boot.complete();
+    const tail = vt.snapshot.find((page) => page.pinned);
+    const parent = vt.snapshot.find((page) => page.level === tail.level - 1);
+    vt.observe({ frame: 1, view: 0, snapshot: vt.snapshot, wanted: [parent.id], used: [] });
+    await tick();
+    const prepare = f.command();
+    vt.prepareFrame(prepare, 2, "");
+    vt.encodeUploads(prepare);
+    prepare.finish();
+    prepare.complete();
+    const pages = vt.snapshot.filter((page) => page.level === tail.level - 2).slice(0, 2);
+    cold.readPages = async (ids, delivery, signal) => {
+      const leases = await cold.read(ids, signal);
+      delivery.ready(ids[0], leases[0]);
+      await gate.promise;
+      for (let index = 1; index < ids.length; index++) delivery.ready(ids[index], leases[index]);
+    };
+    vt.observe({ frame: 3, view: 0, snapshot: vt.snapshot, wanted: pages.map((page) => page.id), used: [] });
+    await tick();
+    const upload = f.command();
+    vt.prepareFrame(upload, 4, "");
+    vt.encodeUploads(upload);
+    upload.finish();
+    upload.complete();
+    assert.notEqual(pages[0].slot, 0xffffffff);
+    assert.equal(pages[1].slot, 0xffffffff);
+    const reset = f.command();
+    vt.prepareFrame(reset, 5, "cut");
+    reset.abort();
+    gate.resolve();
+    await tick();
+    assert.equal(vt.batches.size, 0);
+    assert.equal(vt.readyPages.size, 0);
+    assert.ok(cold.leases.every((lease) => lease.closed));
+  } finally {
+    gate.resolve();
+    vt.destroy();
+    f.graphics.instrumentation.destroy();
+    await tick();
+  }
+});
+
 test("dispatched image loads survive transient feedback, batch up to 16, and cancel on a new view", async () => {
   const cold = await source(2048, 2048);
   const f = fixture(cold);
@@ -374,7 +611,7 @@ test("dispatched image loads survive transient feedback, batch up to 16, and can
       return gate.promise.then(() => read(itemIds, signal));
     };
     const pages = vt.snapshot.filter(
-      (page) => page && !page.pinned && page.parents.every((id) => vt.snapshot[id].pinned)
+      (page) => page && !page.pinned && page.parents.every((id) => vt.snapshot[id].pinned),
     );
     assert.ok(pages.length >= 1);
     const observe = (wanted, frame) =>
@@ -398,7 +635,7 @@ test("dispatched image loads survive transient feedback, batch up to 16, and can
         page &&
         !page.pinned &&
         page.slot === 0xffffffff &&
-        page.parents.every((id) => vt.snapshot[id].slot !== 0xffffffff)
+        page.parents.every((id) => vt.snapshot[id].slot !== 0xffffffff),
     );
     assert.ok(next);
     observe([next], 4);
@@ -427,12 +664,12 @@ test("virtual r8 exactMode uses r8unorm staging, skips constant virtual planes, 
     inputs.push({
       width: w,
       height: h,
-      rgba: Uint8Array.from({ length: w * h * 4 }, (_, at) => (at % 4 === 3 ? 255 : 42))
+      rgba: Uint8Array.from({ length: w * h * 4 }, (_, at) => (at % 4 === 3 ? 255 : 42)),
     });
     exactCoverage.push({
       width: w,
       height: h,
-      rgba: Uint8Array.from({ length: w * h * 4 }, (_, at) => (at % 4 === 3 ? (at >> 2) % 251 : 0))
+      rgba: Uint8Array.from({ length: w * h * 4 }, (_, at) => (at % 4 === 3 ? (at >> 2) % 251 : 0)),
     });
     if (w === 1 && h === 1) break;
   }
@@ -448,7 +685,7 @@ test("virtual r8 exactMode uses r8unorm staging, skips constant virtual planes, 
       exactCoverage,
       toolHash: "b".repeat(64),
       addressU: "repeat",
-      addressV: "repeat"
+      addressV: "repeat",
     },
     {
       encodeBcPage: async (input, target) => {
@@ -461,14 +698,21 @@ test("virtual r8 exactMode uses r8unorm staging, skips constant virtual planes, 
       put: async (hash, bytes) => {
         payloads.set(hash, bytes.slice());
         return hash + ".blob";
-      }
-    }
+      },
+    },
   );
   const pages = new ImageTexturePages(directory);
   const cold = {
     directory: pages.directory,
     pages,
     leases: [],
+    deliveryOrder(id) {
+      return id;
+    },
+    async readPages(itemIds, delivery, signal) {
+      const ready = await this.read(itemIds, signal);
+      ready.forEach((lease, index) => delivery.ready(itemIds[index], lease));
+    },
     async read(itemIds, signal) {
       signal?.throwIfAborted();
       return itemIds.map((id) => {
@@ -479,7 +723,7 @@ test("virtual r8 exactMode uses r8unorm staging, skips constant virtual planes, 
           closed: false,
           close() {
             this.closed = true;
-          }
+          },
         };
         this.leases.push(lease);
         return lease;
@@ -491,7 +735,7 @@ test("virtual r8 exactMode uses r8unorm staging, skips constant virtual planes, 
     },
     evidence() {
       return null;
-    }
+    },
   };
   const f = fixture(cold);
   // Tight scalar budget allows 1 layer (256 slots) of r8unorm; test staging + constant plane skip.

@@ -68,7 +68,12 @@
     "cook:vt": "node modules/virtual-texture/cook-assets.mjs",
     "demo:vt": "vite --config modules/virtual-texture/vite.config.ts --host 127.0.0.1 --strictPort --open /modules/virtual-texture/index.html",
     "typecheck:vt": "tsc --noEmit -p modules/virtual-texture/tsconfig.json",
-    "build:vt": "vite build --config modules/virtual-texture/vite.config.ts"
+    "build:vt": "vite build --config modules/virtual-texture/vite.config.ts",
+    "cook:vt-terrain": "node modules/virtual-texture-terrain/cook-assets.mjs",
+    "demo:vt-terrain": "vite --config modules/virtual-texture-terrain/vite.config.ts --host 127.0.0.1 --strictPort --open /modules/virtual-texture-terrain/index.html",
+    "typecheck:vt-terrain": "tsc --noEmit -p modules/virtual-texture-terrain/tsconfig.json",
+    "build:vt-terrain": "vite build --config modules/virtual-texture-terrain/vite.config.ts",
+    "test:vt-terrain-browser": "node tests/virtual-texture-terrain-browser.mjs"
   },
   "dependencies": {
     "astronomy-engine": "2.1.19",

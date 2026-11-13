@@ -274,7 +274,14 @@ test("source open, bc-page zstd/raw transfer, aggregate admission, failure/cance
 });
 
 test("bc-page preparation shares retained leases without retaining CPU cache and retires source generations", async () => {
-  const { directory } = await fixture();
+  const { directory, payloads } = await fixture();
+  const server = createServer((request, response) => {
+    const bytes = payloads.get(request.url);
+    if (!bytes) { response.writeHead(404); response.end(); return; }
+    response.writeHead(200, { "content-length": bytes.length }); response.end(bytes);
+  });
+  await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+  const url = `http://127.0.0.1:${server.address().port}/`;
   let tasks = 0,
     closed = 0;
   class PageWorker {
@@ -310,7 +317,7 @@ test("bc-page preparation shares retained leases without retaining CPU cache and
   preparation.observeSession(session, (event) => events.push(event));
   const id = directory.items.find((item) => item.kind === "bc-page").id;
   try {
-    const first = await preparation.readImageItem(session, directory, id, "http://localhost/");
+    const first = await preparation.readImageItem(session, directory, id, url);
     const held = preparation.evidence().credit.used.ready;
     const sibling = first.retain();
     first.close();
@@ -322,7 +329,7 @@ test("bc-page preparation shares retained leases without retaining CPU cache and
     assert.equal(sibling.live, false);
     sibling.close();
     assert.equal(preparation.evidence().credit.used.total, 0);
-    const fresh = await preparation.readImageItem(session, directory, id, "http://localhost/");
+    const fresh = await preparation.readImageItem(session, directory, id, url);
     assert.equal(tasks, 2, "retired generation cannot reuse a prior cached receipt");
     fresh.close();
     preparation.closeSession(session);
@@ -330,5 +337,61 @@ test("bc-page preparation shares retained leases without retaining CPU cache and
     assert.equal(preparation.evidence().credit.used.total, 0);
   } finally {
     preparation.dispose();
+    server.closeAllConnections();
+    await new Promise((resolve) => server.close(resolve));
+  }
+});
+
+test("independent BC receipts publish before a slow sibling and survive another page's integrity failure", async () => {
+  const { directory, payloads } = await fixture();
+  const unique = [...new Map(directory.items.filter((item) => item.kind === "bc-page")
+    .map((item) => [item.sha256, item])).values()];
+  assert.ok(unique.length >= 3);
+  const [fast, slow, bad] = unique;
+  let releaseSlow;
+  const slowGate = new Promise((resolve) => { releaseSlow = resolve; });
+  const server = createServer(async (request, response) => {
+    const original = payloads.get(request.url);
+    if (!original) { response.writeHead(404); response.end(); return; }
+    if (request.url === `/${slow.sha256}.blob`) await slowGate;
+    const bytes = original.slice();
+    if (request.url === `/${bad.sha256}.blob`) bytes[0] ^= 1;
+    response.writeHead(200, { "content-length": bytes.length }); response.end(bytes);
+  });
+  await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+  const preparation = new CookedAssetPreparation({ maxWorkers: 1, createWorker: () => new DedicatedWorker() });
+  const source = ImageTextureSource.fromDirectory("f".repeat(64),
+    `http://127.0.0.1:${server.address().port}/`, directory, undefined, preparation);
+  const leases = new Map(), failures = new Map();
+  let resolveFast;
+  const fastReady = new Promise((resolve) => { resolveFast = resolve; });
+  let settled = false;
+  const pending = source.readPages([slow.id, fast.id, bad.id], {
+    ready(id, lease) { leases.set(id, lease); if (id === fast.id) resolveFast(); },
+    failed(id, error) { failures.set(id, error); }
+  }).finally(() => { settled = true; });
+  try {
+    await Promise.race([fastReady, new Promise((_, reject) => {
+      const timer = setTimeout(() => reject(new Error("fast page blocked behind slow IO")), 5000);
+      timer.unref();
+    })]);
+    assert.equal(settled, false);
+    assert.equal(leases.get(fast.id).live, true);
+    releaseSlow();
+    await pending;
+    assert.deepEqual([...failures.keys()], [bad.id]);
+    assert.match(String(failures.get(bad.id)), /SHA256/);
+    assert.equal(leases.size, 2);
+    assert.ok([...leases.values()].every((lease) => lease.live));
+    for (const lease of leases.values()) lease.close();
+    assert.equal(preparation.evidence().credit.used.total, 0);
+    assert.equal(preparation.evidence().io.used.total, 0);
+  } finally {
+    releaseSlow();
+    source.close();
+    await pending;
+    preparation.dispose();
+    server.closeAllConnections();
+    await new Promise((resolve) => server.close(resolve));
   }
 });

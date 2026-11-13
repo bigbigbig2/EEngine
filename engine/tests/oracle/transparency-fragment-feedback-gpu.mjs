@@ -4,7 +4,7 @@ import { virtualTextureFeedbackLayout } from "../../.test-dist/gpu/VirtualTextur
 
 export async function runTransparencyFragmentFeedbackGpu(device) {
   const pages = 65537,
-    layout = virtualTextureFeedbackLayout(pages, 65536);
+    layout = virtualTextureFeedbackLayout(pages, 65536, true);
   const feedback = device.createBuffer({
     size: layout.bytes,
     usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST | GPUBufferUsage.COPY_SRC,
@@ -26,7 +26,9 @@ export async function runTransparencyFragmentFeedbackGpu(device) {
     layout.used,
     layout.union,
     layout.queue,
+    layout.important,
   ]);
+  header[11] = 1;
   device.queue.writeBuffer(feedback, 0, header);
   const shader = device.createShaderModule({
     code: `${VIRTUAL_TEXTURE_FRAGMENT_FEEDBACK_WGSL}
@@ -35,6 +37,7 @@ export async function runTransparencyFragmentFeedbackGpu(device) {
 }
 @fragment fn fragment(@builtin(position) p:vec4f)->@location(0) u32 {
  let page=u32(p.x)+u32(p.y)*257u;
+ native_vt_important=page%3u==0u;
  native_vt_record(page,1u);native_vt_record(page,1u);
  if page%2u==0u {native_vt_record(page,2u);native_vt_record(page,2u);}
  native_vt_record(0xffffffffu,1u);return page;
@@ -81,6 +84,8 @@ export async function runTransparencyFragmentFeedbackGpu(device) {
         page % 2 === 0 ? 1 : 0,
         `used ${page}`,
       );
+      assert.equal((actual[layout.important + (page >>> 5)] >>> (page & 31)) & 1,
+        page % 3 === 0 ? 1 : 0, `screen importance ${page}`);
     }
     const unique = new Set(actual.slice(layout.queue, layout.queue + layout.capacity));
     assert.equal(unique.size, layout.capacity);

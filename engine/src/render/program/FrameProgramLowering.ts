@@ -1,4 +1,5 @@
 import type { NativeTransparency } from "../surface/NativeTransparency.js";
+import { nativeSurfaceDebugMode, isNativeSurfaceOverlay } from "../../debug/NativeSurfaceDebug.js";
 import { cloudEntries } from "../environment/CloudResources.js";
 import { PHYSICAL_LIGHTING_DIAGNOSTICS } from "../environment/PhysicalEnvironmentState.js";
 import { AO_PROFILES } from "../ao/AmbientOcclusionSettings.js";
@@ -1079,6 +1080,11 @@ function compileSceneGraph(
         entries.push({ binding: 17, resource: frame.surfelGi!.screen.diffuseView });
       }
       owners.surface.prepareFrameNow({
+        diagnostic: {
+          mode: nativeSurfaceDebugMode(request.debugView),
+          source: frame.virtualTextures?.debugSelection.source ?? 0xffffffff,
+          borders: frame.virtualTextures?.debugSelection.borders ?? false
+        },
         giDebug: frame.surfelGi != null && frame.surfelGi.settings.debug !== "off",
         virtualFeedback: frame.virtualTextures?.frameFeedback,
         width: request.internalWidth,
@@ -1518,6 +1524,7 @@ function compileSceneGraph(
           }
         })
     );
+    for (const resource of vtResources) finish.read(resource);
     finish.write(vtFeedback);
     finish.make_side_effect();
   }
@@ -1712,6 +1719,7 @@ function compileSceneGraph(
             request.debugView!,
             {
               visibilityKey: result.frame.visibilityKey,
+              nativeSurface: nativeHdr,
               packedVisibility: result.debugResolve,
               depth: result.frame.depth,
               ambientOcclusion: directionalAo ?? null,
@@ -1741,14 +1749,15 @@ function compileSceneGraph(
   graph.withStage("present", "present", () =>
     owners.present.addToGraph(
       graph,
-      debugColor ?? bloom,
+      isNativeSurfaceOverlay(request.debugView) ? bloom : debugColor ?? bloom,
       swapchain,
       radiometry.adaptedExposure,
       gpuPreviousExposure,
       request.outputWidth,
       request.outputHeight,
-      debugColor !== null,
-      initial.displayToneMapping ?? "engine"
+      debugColor !== null && !isNativeSurfaceOverlay(request.debugView),
+      initial.displayToneMapping ?? "engine",
+      isNativeSurfaceOverlay(request.debugView) ? debugColor ?? undefined : undefined
     )
   );
   return graph.compile();

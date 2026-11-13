@@ -885,6 +885,8 @@ const definitions: Record<string, ControlDefinition> = {
 };
 
 export function control(key: string, overrides: Partial<ControlDefinition> = {}): ControlDefinition {
-  const definition = { ...definitions[key]!, ...overrides };
+  const shared = definitions[key];
+  if (!shared) throw new Error(`Unknown shared example control '${key}'; define custom controls with an explicit key, label and kind`);
+  const definition = { ...shared, ...overrides };
   return { ...definition, choices: definition.choices?.map((choice) => ({ ...choice })) };
 }

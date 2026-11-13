@@ -23,6 +23,10 @@ verifies:
     - engine/tools/offline-alpha-coverage.mjs
     - examples/modules/virtual-texture/prepare-tree.mjs
     - engine/src/assets/AssetRelease.ts
+    - engine/src/assets/ImageTextureSource.ts
+    - engine/src/assets/codec/CookedAssetPreparation.ts
+    - engine/src/assets/codec/ImageTextureDelivery.ts
+    - engine/src/gpu/VirtualTextureResidency.ts
     - engine/tools/asset-core/src/geometry/GeometryCoverageError.h
     - engine/src/devtools/WeatherMetrics.ts
     - engine/src/devtools/FrameQueries.ts
@@ -3188,6 +3192,8 @@ Adapt/Local：NativeTransparency/native_transparency的旧drawIndirect几何输�
 
 <a id="vt-rdo-bc-streaming-20261112"></a>
 ## 2026-11-12 · 流式 VT RDO-BCn + Zstd 与 Baked Fallback Page Table
+
+2026-11-13 调度补充：继续参考 Intel MIT `714e144df957336fa36022acabaa19e826f9850c` 的 `TileUpdateManagerBase::ProcessFeedbackThread` / `FileStreamerDS` 分阶段执行方式；本地 `ImageTextureSource.deliveryOrder/readPages` → `CookedAssetPreparation` 的 fetch credit / decode Worker / 独占逐页 lease → `VirtualTextureResidency.pump/encodeUploads`，不移植其 DirectStorage/多队列代码。已有 desired/ref、loading admission、尾页、abort/退休与延迟淘汰保留；本地新增 physical locator 排序、逐页 ready/failed、按 mip/y/x 发布，未声称移植屏幕优先级、预测预取或硬件反馈。成本和实际验证归 [V5 设计](../design/eengine-v5-vt-rdo-bc-streaming-2026-11.md)与[执行记录](../implementation/eengine-v5-vt-rdo-bc-streaming-execution-2026-11.md)。
 
 对应[V5 VT RDO-BC 设计](../design/eengine-v5-vt-rdo-bc-streaming-2026-11.md)与[执行记录](../implementation/eengine-v5-vt-rdo-bc-streaming-execution-2026-11.md)。普通 `resident` 纹理保留既定 `AVIF + Spark` 来源与范围边界；以下仅记录流式 `virtual` (`bc-page`) 离线编码与页表查表路径：
 

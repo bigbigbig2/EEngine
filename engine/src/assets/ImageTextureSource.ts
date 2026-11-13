@@ -1,4 +1,4 @@
-import { bindImagePayloads, type ImagePayloadLocation } from "./ImageTexturePayload.js";
+import { bindImagePayloads, locateImageItem, type ImagePayloadLocation } from "./ImageTexturePayload.js";
 import { copyImagePayloadBinding } from "./ImageTexturePayload.js";
 import type { ImageTextureDirectory } from "./ImageTextureProduct.js";
 import { ImageTexturePages, imagePageSource, type ImagePagePlan } from "./ImageTexturePages.js";
@@ -7,6 +7,7 @@ import type { ImageTextureLease } from "./codec/ImageTexturePreparation.js";
 import { imagePlaneConstant, imageTextureHash, writeImageTextureDirectory } from "./ImageTextureProduct.js";
 import type { ImageTextureImportTask } from "./codec/ImageTextureImport.js";
 import type { AssetAccessObserver } from "./AssetRelease.js";
+import type { ImagePageDelivery } from "./codec/CookedAssetPreparation.js";
 
 /** Device-independent immutable ordinary/VT source. Owns one session in the existing
  * CPU preparation owner, never a GPU object or a second Worker pool. close retires
@@ -20,6 +21,7 @@ export class ImageTextureSource {
   readonly directory: ImageTextureDirectory;
   readonly pages: ImageTexturePages;
   readonly #session: string;
+  readonly #deliveryOrder: Uint32Array;
   #closed = false;
   #observeAccess: AssetAccessObserver | undefined;
 
@@ -33,9 +35,17 @@ export class ImageTextureSource {
     if (locations) bindImagePayloads(directory, locations);
     this.pages = new ImageTexturePages(directory);
     this.directory = this.pages.directory;
+    this.#deliveryOrder = new Uint32Array(directory.items.length);
+    const locationsByOrder = directory.items.map((item) => {
+      const location = locateImageItem(this.directory, item);
+      return { id: item.id, uri: location.uri, offset: BigInt(location.offset ?? 0) };
+    }).sort((a, b) => a.uri.localeCompare(b.uri) ||
+      (a.offset < b.offset ? -1 : a.offset > b.offset ? 1 : a.id - b.id));
+    locationsByOrder.forEach((item, rank) => { this.#deliveryOrder[item.id] = rank; });
     this.#session = this.preparation.openSession();
     try {
-      this.preparation.registerImageSource(this.#session, this.directory, this.pages.indexBytes);
+      this.preparation.registerImageSource(this.#session, this.directory,
+        this.pages.indexBytes + this.#deliveryOrder.byteLength);
     } catch (error) {
       this.preparation.closeSession(this.#session);
       throw error;
@@ -156,6 +166,24 @@ export class ImageTextureSource {
     }
     if (this.#localOwner) return this.#localOwner.read(items, signal, priority);
     return this.preparation.readImageItems(this.#session, this.directory, items, this.url, signal, priority);
+  }
+
+  /** Stable physical locality within a source; urgency is decided by residency. */
+  deliveryOrder(item: number): number {
+    if (!Number.isSafeInteger(item) || item < 0 || item >= this.#deliveryOrder.length)
+      throw new RangeError("Image delivery item is outside its source");
+    return this.#deliveryOrder[item]!;
+  }
+
+  /** Independent immutable BC receipts. The sink owns each delivered lease,
+   * including while sibling pages are loading or fail. Rejection means batch
+   * admission/cancellation failed; per-page failures are reported to the sink. */
+  async readPages(items: readonly number[], delivery: ImagePageDelivery,
+    signal?: AbortSignal, priority: 0 | 1 | 2 = 1): Promise<void> {
+    if (this.#closed) throw new Error("Image texture source is closed");
+    if (this.#localOwner) return this.#localOwner.readPages(items, delivery, signal, priority);
+    await this.preparation.readImageItems(this.#session, this.directory, items, this.url,
+      signal, priority, undefined, delivery);
   }
 
   readPage(

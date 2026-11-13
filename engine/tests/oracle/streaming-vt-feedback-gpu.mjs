@@ -15,7 +15,10 @@ export async function runStreamingVtFeedbackGpuOracle(device) {
     device,
     (value) => observations.push(value),
     (error) => errors.push(String(error)),
+    undefined,
+    true,
   );
+  let defaultFeedback;
   try {
     await feedback.ready;
     const module = device.createShaderModule({
@@ -24,6 +27,7 @@ export async function runStreamingVtFeedbackGpuOracle(device) {
 @compute @workgroup_size(64)
 fn main(@builtin(global_invocation_id) id: vec3u) {
   if id.x >= atomicLoad(&native_vt_feedback[1u]) { return; }
+  native_vt_important = id.x % 3u == 0u;
   native_vt_record(id.x, 1u); native_vt_record(id.x, 1u);
   if id.x % 2u == 0u { native_vt_record(id.x, 2u); native_vt_record(id.x, 2u); }
 }
@@ -40,8 +44,16 @@ fn collision(@builtin(global_invocation_id) id: vec3u) {
   let page = pages[id.x % 4u];
   native_vt_record(0x80000000u, 1u);
   native_vt_record(page, 1u);
+  native_vt_important = true;
+  native_vt_record(page, 1u);
   native_vt_record(page, 2u);
   native_vt_record(0xffffffffu, 1u);
+}
+@compute @workgroup_size(1)
+fn boundary() {
+  native_vt_important = true;
+  native_vt_record(1048575u, 1u);
+  native_vt_record(1048575u, 2u);
 }`,
     });
     const empty = device.createBindGroupLayout({ entries: [] });
@@ -60,7 +72,11 @@ fn collision(@builtin(global_invocation_id) id: vec3u) {
       layout: device.createPipelineLayout({ bindGroupLayouts: [empty, empty, layout] }),
       compute: { module, entryPoint: "collision" },
     });
-    const encode = (command, buffer, pages, selected = pipeline) => {
+    const boundary = await device.createComputePipelineAsync({
+      layout: device.createPipelineLayout({ bindGroupLayouts: [empty, empty, layout] }),
+      compute: { module, entryPoint: "boundary" },
+    });
+    const encode = (command, buffer, pages, selected = pipeline, owner = feedback) => {
       const pass = command.gpu_encoder.beginComputePass();
       pass.setPipeline(selected);
       const emptyGroup = device.createBindGroup({ layout: empty, entries: [] });
@@ -72,7 +88,7 @@ fn collision(@builtin(global_invocation_id) id: vec3u) {
       );
       pass.dispatchWorkgroups(Math.ceil(pages / 64));
       pass.end();
-      feedback.end(command);
+      owner.end(command);
     };
     const drain = async (condition) => {
       for (let i = 0; i < 200 && !condition(); i++) await tick();
@@ -103,6 +119,8 @@ fn collision(@builtin(global_invocation_id) id: vec3u) {
       "overflow snapshot identity survives delayed recovery",
     );
     check(result.wanted.length === 65537 && result.used.length === 32769, "lossless wanted and used domains");
+    check(result.important.length === 21846 && result.important.every(id => id % 3 === 0),
+      "overflow retains complete screen importance without changing identity or demand");
     check(
       new Set(result.wanted).size === 65537 && result.wanted[65536] === 65536,
       "duplicate queries do not lose or append duplicate pages",
@@ -112,7 +130,7 @@ fn collision(@builtin(global_invocation_id) id: vec3u) {
       "wanted plus used survives queue union deduplication",
     );
 
-    // Three submitted/mapping slots held by a delayed completion future. The
+    // Three mapping slots held by delayed readback delivery. The
     // fourth frame must disable feedback and mark freshness, then slots recover.
     await drain(() => feedback.evidence().outstanding === 0);
     const pending = [];
@@ -122,15 +140,11 @@ fn collision(@builtin(global_invocation_id) id: vec3u) {
       const held = new Promise((resolve) => {
         complete = resolve;
       });
-      const delayed = new Proxy(frame, {
-        get(target, key) {
-          if (key === "gpuDone") return held;
-          const value = Reflect.get(target, key, target);
-          return typeof value === "function" ? value.bind(target) : value;
-        },
-      });
-      const buffer = feedback.begin(delayed, 20 + index, 9, snapshot, 17);
-      encode(delayed, buffer, 17);
+      const buffer = feedback.begin(frame, 20 + index, 9, snapshot, 17);
+      const slot = feedback.slots.find((value) => value.gpu === buffer);
+      const map = slot.readback.mapAsync.bind(slot.readback);
+      slot.readback.mapAsync = (...args) => map(...args).then(() => held);
+      encode(frame, buffer, 17);
       frame.finish();
       pending.push({ frame, complete });
     }
@@ -175,6 +189,44 @@ fn collision(@builtin(global_invocation_id) id: vec3u) {
       ),
       "mailbox collisions and invalid page IDs preserve the complete valid identity domain",
     );
+    check(collisionResult.important.length === 4, "central hits promote already recorded peripheral pages");
+    const high = GPUCommandContext.create(graphics, "Renderer/visibility-frame");
+    encode(high, feedback.begin(high, 32, 10, snapshot, 1048576), 1, boundary);
+    high.finish(); await high.gpuDone;
+    await drain(() => observations.some(value => value.frame === 32));
+    const highResult = observations.find(value => value.frame === 32);
+    check(["wanted", "used", "important"].every(kind => JSON.stringify(highResult[kind]) === "[1048575]"),
+      "highest admitted page survives transport alongside all flags");
+    const low = GPUCommandContext.create(graphics, "Renderer/visibility-frame");
+    encode(low, feedback.begin(low, 33, 10, snapshot, 1), 1);
+    low.finish(); await low.gpuDone;
+    await drain(() => observations.some(value => value.frame === 33));
+    const grown = GPUCommandContext.create(graphics, "Renderer/visibility-frame");
+    encode(grown, feedback.begin(grown, 34, 10, snapshot, 1048576), 1, boundary);
+    grown.finish(); await grown.gpuDone;
+    await drain(() => observations.some(value => value.frame === 34));
+    check(JSON.stringify(observations.find(value => value.frame === 34).wanted) === "[1048575]",
+      "domain shrink/growth clears high stale bits before reuse without changing slot layout");
+    const emptyFrame = GPUCommandContext.create(graphics, "Renderer/visibility-frame");
+    feedback.begin(emptyFrame, 35, 10, snapshot, 0); feedback.end(emptyFrame);
+    emptyFrame.finish(); await emptyFrame.gpuDone;
+    await drain(() => observations.some(value => value.frame === 35));
+    check(observations.find(value => value.frame === 35).wanted.length === 0,
+      "empty domains map only the header without inventing or retaining page demand");
+    const defaultObservations=[];
+    defaultFeedback=new VirtualTextureFeedback(device,value=>defaultObservations.push(value),error=>errors.push(String(error)));
+    await defaultFeedback.ready;
+    const defaultFrame=GPUCommandContext.create(graphics,"Renderer/visibility-frame");
+    encode(defaultFrame,defaultFeedback.begin(defaultFrame,40,10,snapshot,65537),65537,pipeline,defaultFeedback);
+    defaultFrame.finish();await defaultFrame.gpuDone;
+    await drain(()=>defaultFeedback.evidence().overflows===1);
+    const defaultRecovery=GPUCommandContext.create(graphics,"Renderer/visibility-frame");
+    defaultFeedback.begin(defaultRecovery,41,10,snapshot,1);defaultFeedback.end(defaultRecovery);
+    defaultRecovery.finish();await defaultRecovery.gpuDone;
+    await drain(()=>defaultFeedback.evidence().recoveries===1);
+    const defaultResult=defaultObservations.find(value=>value.frame===40);
+    check(defaultResult.wanted.length===65537&&defaultResult.used.length===32769&&defaultResult.important.length===0,
+      "the default two-bitset recovery remains lossless with no importance allocation or accidental queue writes");
     return {
       ok: true,
       overflowWanted: result.wanted.length,
@@ -183,6 +235,7 @@ fn collision(@builtin(global_invocation_id) id: vec3u) {
       ...feedback.evidence(),
     };
   } finally {
+    defaultFeedback?.destroy();
     feedback.destroy();
     graphics.destroy();
   }

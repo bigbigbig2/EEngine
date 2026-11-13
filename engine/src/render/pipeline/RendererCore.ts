@@ -66,6 +66,7 @@ import type { CapturedConfiguration } from "../../devtools/CaptureSchema.js";
 import { frameTemporalPolicy } from "../program/FrameProgram.js";
 import { BloomPass } from "../passes/BloomPass.js";
 import { RenderDebugViewPass } from "../passes/RenderDebugViewPass.js";
+import { nativeSurfaceDebugMode, isNativeSurfaceOverlay } from "../../debug/NativeSurfaceDebug.js";
 import {
   RenderDebugView as RenderDebugViewValue,
   type RenderDebugView
@@ -317,7 +318,7 @@ export class Renderer {
           shadow
         ),
         state.surface.preparePipelines(native.publication.bins.length === 0),
-        this.presentFor(state.format).preparePipelines(debug !== RenderDebugViewValue.None),
+        this.presentFor(state.format).preparePipelines(debug !== RenderDebugViewValue.None && !isNativeSurfaceOverlay(debug), isNativeSurfaceOverlay(debug)),
         state.exposure.preparePipelines()
       );
       if (visibilityDiagnostics) {
@@ -2222,7 +2223,7 @@ export class Renderer {
       fsr3Enabled: this.fsr3_enabled
     });
     this.initialPipelinePreparation = Promise.all([
-      this._present.preparePipelines(this._render_debug_view !== RenderDebugViewValue.None),
+      this._present.preparePipelines(this._render_debug_view !== RenderDebugViewValue.None && !isNativeSurfaceOverlay(this._render_debug_view), isNativeSurfaceOverlay(this._render_debug_view)),
       this._defaultViewState.exposure.preparePipelines(),
       ...(this.bloom_enabled ? [this._bloom.preparePipelines()] : []),
       // Environment Resolve depends on the scene physical/OIT/mask/cloud
@@ -3128,6 +3129,7 @@ export class Renderer {
     // Resolve pending material edits before deciding whether any lit receiver
     // still exists. The second readiness check includes the resulting profile.
     runtime.nativeMaterials!.setSurfelGiEnabled(this._surfelGiSettings.enabled);
+    runtime.nativeMaterials!.setSurfaceDiagnostic(nativeSurfaceDebugMode(this._render_debug_view) !== 0);
     runtime.nativeMaterials!.setCloudProfile(
       scene.physical_environment.weather.snapshot().enabled || scene.volumetrics.enabled
     );

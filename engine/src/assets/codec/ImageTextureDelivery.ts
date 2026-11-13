@@ -1,4 +1,5 @@
 import type { LocatedImageItem } from "../ImageTexturePayload.js";
+import { checkedImageU64 } from "../ImageTextureProduct.js";
 
 export interface ImageDeliveryRange {
   uri: string;
@@ -107,18 +108,41 @@ export async function fetchImageRange(
   if (!range.ranged || range.fetchedBytes > 256 * 1024 || range.items.length < 2) {
     throw new RangeError("Only bounded coalesced ranges use shared fetch");
   }
-  const url = new URL(range.uri, baseUrl);
+  return fetchImageBytes(range.uri, baseUrl, range.fetchedBytes, BigInt(range.start), range.objectBytes, signal);
+}
+
+/** Network-only stage. Decode tasks receive the admitted exclusive bytes. */
+export function fetchImageItem(
+  item: LocatedImageItem,
+  baseUrl: string,
+  signal?: AbortSignal
+): Promise<Uint8Array<ArrayBuffer>> {
+  return fetchImageBytes(item.uri, baseUrl, item.bytes,
+    item.offset === null ? null : checkedImageU64(item.offset), item.objectBytes, signal);
+}
+
+async function fetchImageBytes(
+  uri: string,
+  baseUrl: string,
+  length: number,
+  offset: bigint | null,
+  objectBytes: string,
+  signal?: AbortSignal
+): Promise<Uint8Array<ArrayBuffer>> {
+  signal?.throwIfAborted();
+  const url = new URL(uri, baseUrl);
   if (!["http:", "https:"].includes(url.protocol)) {
     throw new Error("Image range requires HTTP transport");
   }
-  const end = BigInt(range.end) - 1n;
-  const response = await fetch(url, { signal, headers: { Range: `bytes=${range.start}-${end}` } });
+  const end = offset === null ? null : offset + BigInt(length) - 1n;
+  const response = await fetch(url, { signal,
+    headers: offset === null ? undefined : { Range: `bytes=${offset}-${end}` } });
   if (
-    response.status !== 206 ||
+    response.status !== (offset === null ? 200 : 206) ||
     (response.headers.get("content-encoding") ?? "identity") !== "identity" ||
-    response.headers.get("content-range") !== `bytes ${range.start}-${end}/${range.objectBytes}` ||
+    (offset !== null && response.headers.get("content-range") !== `bytes ${offset}-${end}/${objectBytes}`) ||
     (response.headers.has("content-length") &&
-      response.headers.get("content-length") !== String(range.fetchedBytes))
+      response.headers.get("content-length") !== String(length))
   ) {
     await response.body?.cancel();
     throw new Error("Image coalesced range status/extent/encoding mismatch");
@@ -127,7 +151,7 @@ export async function fetchImageRange(
   if (!reader) {
     throw new Error("Image coalesced range body missing");
   }
-  const bytes = new Uint8Array(range.fetchedBytes);
+  const bytes = new Uint8Array(length);
   let used = 0;
   try {
     while (true) {
@@ -144,7 +168,7 @@ export async function fetchImageRange(
     if (used !== bytes.length) {
       throw new Error("Image coalesced range truncated");
     }
-    signal.throwIfAborted();
+    signal?.throwIfAborted();
     return bytes;
   } finally {
     try {

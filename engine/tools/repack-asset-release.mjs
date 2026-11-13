@@ -173,7 +173,7 @@ export async function assignReleaseLocality(blobs, sceneId, read) {
         const bootstrap = firstUse.has(item.sha256);
         hint(item.sha256, {
           dependencyGroup,
-          affinity: `${blob.id}/${item.mip}/${item.x}/${item.y}`,
+          affinity: `${blob.id}/${item.mip}/${item.y}/${item.x}`,
           order: item.kind === "exact" ? 1 : 0,
           firstUseClass: bootstrap ? 2 : 5
         });

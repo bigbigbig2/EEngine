@@ -33,6 +33,15 @@ const scene = {
   environmentSource: "physical",
 };
 
+test("native material and VT diagnostics consume the actual Surface before reconstruction", () => {
+  for (const debugView of ["base-color", "shading-normal", "roughness", "vt-wanted-mip", "vt-actual-mip", "vt-fallback", "vt-fallback-overlay", "vt-pages", "vt-page-overlay"]) {
+    const program = buildFrameProgram({ ...scene, debugView });
+    const surface = program.facts.find((fact) => fact.product === "surface-radiance");
+    assert.ok(surface.consumers.includes("debug-view"), debugView);
+    assert.ok(program.stages.indexOf("surface") < program.stages.indexOf("debug-view"));
+  }
+});
+
 test("Surfel GI publishes one full-rate diffuse product before Surface", () => {
   const program = buildFrameProgram({ ...scene, surfelGi: true });
   assert.ok(program.stages.indexOf("surfel-gi") < program.stages.indexOf("surface"));

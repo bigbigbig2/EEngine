@@ -269,7 +269,7 @@ export async function compileAssetRelease({
           ...blob,
           kind: item.kind === "exact" ? "exact-alpha" : "image",
           priority: isBootstrap ? 0 : 1,
-          affinity: `${id}/${item.mip}/${item.x}/${item.y}`,
+          affinity: `${id}/${item.mip}/${item.y}/${item.x}`,
           order: item.kind === "exact" ? 1 : 0,
           decodedBytes: item.decodedBytes
         });
