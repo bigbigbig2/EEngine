@@ -588,6 +588,7 @@ fn cloud_advance_limit(state: ptr<function, CloudRayState>, origin: vec3f, direc
     let end = min(high, (*state).cell_end);
     let fog_point=origin+direction*(.5*(distance+end));
     var fog=FogValue(vec3f(0.0),vec3f(0.0));
+    var incident: FogIncident;
     if fog_enabled() {
       // The current incident grid already contains BSM, VSM and local lights.
       // Only the analytic far-height domain needs a low-frequency LUT update.
@@ -595,8 +596,13 @@ fn cloud_advance_limit(state: ptr<function, CloudRayState>, origin: vec3f, direc
       if fog_header().control.w == 0u || projected.z < 0.0 || projected.z >= fog_header().domain.y ||
           any(projected.xy < vec2f(0.0)) || any(projected.xy > vec2f(1.0)) {
         fog_update_incident(fog_point, trans, s);
+        let h = fog_header();
+        let solar = cloud_solar_world((fog_point - vec3f(0.0, 6360000.0, 0.0)) / h.domain.z);
+        incident = FogIncident(fog_incident_sun * solar * h.sun.w, fog_incident_sky, vec3f(0.0));
+      } else {
+        incident = fog_incident_at(projected);
       }
-      fog = fog_world_value(fog_point, direction);
+      fog = fog_world_value_incident(fog_point, direction, incident);
     }
     if media.extinction == 0.0 && all(fog.sigma==vec3f(0.0)) {
       if !clear_pending { clear_start = distance; clear_pending = true; }
@@ -632,7 +638,6 @@ fn cloud_advance_limit(state: ptr<function, CloudRayState>, origin: vec3f, direc
         let y = (origin + direction * distance).y - 6360000.0;
         let sampled = exp(clamp(-h.height.y * (fog_point.y - 6360000.0 - h.height.x), -60.0, 60.0));
         let average = fog_height_integral(y, direction.y, ds, h.height.x, h.height.y) / ds;
-        let incident = fog_incident(fog_point);
         let height_light = incident.sky + incident.local + incident.sun * fog_phase(dot(direction, h.sun.xyz), h.height.w);
         fog.sigma += h.extinction.rgb * (average - sampled);
         fog.source += h.scattering.rgb * (average - sampled) * height_light;

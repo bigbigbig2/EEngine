@@ -275,7 +275,7 @@ export async function runFogM4RendererGpu() {
     const timings = readDevToolsFrames(renderer.devtools, 32).map((frame) => ({
       outcome: frame.outcome,
       timings: frame.timings
-        .filter((t) => t.status === "available" && [227, 265, 266, 267, 259, 262, 247].includes(t.scopeId))
+        .filter((t) => t.status === "available" && [227, 265, 266, 267, 259, 262, 247, 301, 302, 303, 164].includes(t.scopeId))
         .map((t) => ({ scope: t.scopeId, ms: t.durationMs })),
       metrics: frame.metrics.filter((m) => m.status === "available" && m.metricId.startsWith("fog."))
     }));

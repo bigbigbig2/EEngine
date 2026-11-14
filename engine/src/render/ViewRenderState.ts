@@ -102,7 +102,7 @@ export class ViewRenderState {
     this.surface = new NativeSurface(device, true, graphics, true, programs?.surface);
     this.transparency = new NativeTransparency(graphics);
     this.clouds = new CloudView(device);
-    this.fog=new FogView(device);
+    this.fog=new FogView(device, graphics.resource_accounting);
     this.cloudDemand = new CloudDemand(device);
     this.lighting = new FinalPixelLightingPublication(device, graphics);
     this.localLights = new LocalLightWorkGenerator(device, deviceEpoch, graphics, programs?.localLights);

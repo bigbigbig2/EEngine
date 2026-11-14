@@ -444,6 +444,7 @@ fn reference_span(origin:vec3f,direction:vec3f,low:f32,high:f32)->CloudOptics {
     input.setSun(lowSunDirection, [1.474, 1.8504, 1.91198]);
     const lowSunClosure = await verifySparseClosure(device, environment, graphics, input);
     const oddGridClosure = await verifySparseClosure(device, environment, graphics, input, 130, 98, 8);
+    const fastRotationClosure = await verifySparseClosure(device, environment, graphics, input, 512, 384, 12, true);
     const horizon = await verifyHorizon(device,environment,graphics,input);
     depth.destroy();
     gpuCamera.destroy();
@@ -454,6 +455,7 @@ fn reference_span(origin:vec3f,direction:vec3f,low:f32,high:f32)->CloudOptics {
       exampleDensityClosure,
       lowSunClosure,
       oddGridClosure,
+      fastRotationClosure,
       horizon,
       initialSolarIblMs,
       prefixErrors,
@@ -541,7 +543,7 @@ async function verifyHorizon(device, environment, graphics, input) {
   return rows;
 }
 
-async function verifySparseClosure(device, environment, graphics, input, width = 512, height = 384, frameCount = 64) {
+async function verifySparseClosure(device, environment, graphics, input, width = 512, height = 384, frameCount = 64, fastRotation = false) {
   const sparse = new CloudView(device),
     reference = new CloudView(device);
   await sparse.prepare();
@@ -591,6 +593,11 @@ async function verifySparseClosure(device, environment, graphics, input, width =
   try {
     for (let frame = 0; frame < frameCount; frame++) {
       input.setTimeSeconds(0.3 + frame / 60);
+      if (fastRotation && frame >= 5 && frame < 8) {
+        const angle = (frame - 4) * 8 * Math.PI / 180;
+        camera.lookAt({ x: .3 * Math.cos(angle) + Math.sin(angle), y: Math.cos(angle) - .3 * Math.sin(angle), z: .1 });
+        camera.update();
+      }
       if (frame >= 20 && frame < 44) {
         camera.position.set((frame - 20) * 0.25, 0, 0);
         camera.lookAt({ x: 100 + (frame - 20) * 0.5, y: 4000, z: 100 });

@@ -36,6 +36,11 @@ fn cloud_to_depth(pixel:vec2u,origin:vec3f,endpoint:vec3f,
   let delta=(endpoint-origin)*scale;let maximum=length(delta);
   if maximum<=1e-5 { return cloud_identity(); }
   let direction=delta/maximum;
+  if fog_camera_prefix_available(maximum) {
+    let uv = fog_project(start + delta).xy;
+    let optics = fog_camera_prefix(uv, maximum);
+    return CloudOptics(optics[0], optics[1]);
+  }
   let ray=min(pixel / cloud_view.size.w,cloud_view.size.xy-1u);
   let page=cloud_page_table[ray.y*cloud_view.size.x+ray.x];
   var stored_direction = direction;
@@ -196,6 +201,20 @@ fn integrate_pixel(pixel: vec2u) {
   var state = cloud_ray_state(direction);
   var result = cloud_identity();
   var previous_distance = 0.0;
+  if page == 0xffffffffu && fog_enabled() {
+    let h = fog_header();
+    let prefix_end = min(maximum, h.domain.y);
+    let cloud_support = cloud_intervals(origin, direction, prefix_end, cloud_parameters);
+    if cloud_support.count == 0u && fog_camera_prefix_available(prefix_end) {
+      let optical = fog_camera_prefix(cloud_pixel_center(id.xy) / vec2f(textureDimensions(depth)), prefix_end);
+      result = CloudOptics(optical[0], optical[1]);
+      previous_distance = prefix_end;
+      state.optics = result;
+      let representative = fog_camera_prefix_depth(cloud_pixel_center(id.xy) / vec2f(textureDimensions(depth)), prefix_end);
+      state.weighted_depth = representative.x;
+      state.depth_weight = representative.y;
+    }
+  }
   let checkpoint_count = select(1u, 32u, page < view.size.z);
   // Prefix consumers only request the farthest transparent endpoint. Do not
   // force full-detail prefix work through distant clouds to shade a near pane.
@@ -271,12 +290,30 @@ fn endpoint(pixel: vec2u) -> f32 {
   if any(id.xy >= view.size.xy) { return; }
   let index = id.y * view.size.x + id.x;
   let current_endpoint = endpoint(id.xy);
-  let angular_cut = dot(normalize(camera.transform[2].xyz), normalize(previous.transform[2].xyz)) < .9961947;
   var history_index = 0xffffffffu;
-  if settings.x > 0.0 && !angular_cut {
-    let estimate = textureLoad(previous_l, vec2i(id.xy), 0).a;
+  if settings.x > 0.0 {
+    var estimate = textureLoad(previous_l, vec2i(id.xy), 0).a;
+    var estimate_flags = textureLoad(previous_age, vec2i(id.xy), 0).x;
+    for (var iteration = 0u; iteration < 2u; iteration++) {
+      let candidate = camera.transform[3].xyz + ray(id.xy) * estimate / cloud_parameters.control.w;
+      let candidate_wind = vec3f(cloud_parameters.wind.x, 0.0, cloud_parameters.wind.y) * settings.y * select(0.0, 1.0, (estimate_flags & 128u) != 0u) / (cloud_parameters.control.w * 1000.0);
+      let projected = previous.view_projection_matrix * vec4f(candidate - candidate_wind, 1.0);
+      let projected_uv = projected.xy / projected.w * vec2f(.5, -.5) + .5;
+      if !(projected.w > 0.0) || any(projected_uv != projected_uv) || any(projected_uv < vec2f(0.0)) || any(projected_uv >= vec2f(1.0)) { break; }
+      let coordinate = vec2i(min(vec2u(projected_uv * vec2f(view.size.xy)), view.size.xy - 1u));
+      let depth = textureLoad(previous_l, coordinate, 0).a;
+      if !(depth > 0.0) { break; }
+      let direction = ray(id.xy);
+      let offset = camera.transform[3].xyz - previous.transform[3].xyz - candidate_wind;
+      let projection = dot(offset, direction);
+      let radius = depth / cloud_parameters.control.w;
+      let discriminant = projection * projection - dot(offset, offset) + radius * radius;
+      if discriminant <= 0.0 { break; }
+      estimate = (-projection + sqrt(discriminant)) * cloud_parameters.control.w;
+      estimate_flags = textureLoad(previous_age, coordinate, 0).x;
+    }
     let world = camera.transform[3].xyz + ray(id.xy) * estimate / cloud_parameters.control.w;
-    let cloud_hit = (textureLoad(previous_age, vec2i(id.xy), 0).x & 128u) != 0u;
+    let cloud_hit = (estimate_flags & 128u) != 0u;
     let wind = vec3f(cloud_parameters.wind.x, 0.0, cloud_parameters.wind.y) * settings.y * select(0.0, 1.0, cloud_hit) / (cloud_parameters.control.w * 1000.0);
     let old = previous.view_projection_matrix * vec4f(world - wind, 1.0);
     let uv = old.xy / old.w * vec2f(.5, -.5) + .5;
@@ -386,10 +423,16 @@ fn cloud_same_endpoint(a: f32, b: f32) -> bool {
   // History bilinear taps are individually qualified; never interpolate opaque
   // endpoint metadata or a prefix-demand marker across a disocclusion.
   let previous_flags = textureLoad(previous_age, at, 0).x;
-  let estimate = textureLoad(previous_l, pixel, 0).a;
   let cloud_hit = (previous_flags & 128u) != 0u;
-  let world = camera.transform[3].xyz + ray(id.xy) * estimate / cloud_parameters.control.w;
   let wind = vec3f(cloud_parameters.wind.x, 0.0, cloud_parameters.wind.y) * settings.y * select(0.0, 1.0, cloud_hit) / (cloud_parameters.control.w * 1000.0);
+  let current_ray = ray(id.xy);
+  let camera_offset = camera.transform[3].xyz - previous.transform[3].xyz - wind;
+  let camera_projection = dot(camera_offset, current_ray);
+  let history_radius = nearest_l.a / cloud_parameters.control.w;
+  let history_discriminant = camera_projection * camera_projection - dot(camera_offset, camera_offset) + history_radius * history_radius;
+  if history_discriminant <= 0.0 { enqueue(index); return; }
+  let estimate = -camera_projection + sqrt(history_discriminant);
+  let world = camera.transform[3].xyz + current_ray * estimate;
   let old = previous.view_projection_matrix * vec4f(world - wind, 1.0);
   let uv = old.xy / old.w * vec2f(.5, -.5) + .5;
   let position = uv * vec2f(view.size.xy) - .5;
@@ -522,7 +565,7 @@ var<private> parallax_work: vec4u;
       "  var history_index = 0xffffffffu;",
       "  var history_index = 0xffffffffu;\n  var reason = select(1u, 2u, settings.x > 0.0);"
     );
-    instrument("    let estimate = textureLoad", "    reason = 3u;\n    let estimate = textureLoad");
+    instrument("    var estimate = textureLoad", "    reason = 3u;\n    var estimate = textureLoad");
     instrument(
       "      if (textureLoad(previous_age, vec2i(coord), 0).x & 3u) < 3u",
       "      reason = select(select(6u, 5u, !same_endpoint), 4u, (textureLoad(previous_age, vec2i(coord), 0).x & 3u) >= 3u);\n      if (textureLoad(previous_age, vec2i(coord), 0).x & 3u) < 3u"

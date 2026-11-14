@@ -41,6 +41,13 @@ verifies:
     - engine/src/render/surface/NativeTransparency.ts
     - engine/src/gpu/GpuModelResidency.ts
     - engine/src/render/passes/EnvironmentResolvePass.ts
+    - engine/src/render/environment/FogView.ts
+    - engine/src/render/environment/WeatherEndpoints.ts
+    - engine/src/render/environment/CloudView.ts
+    - engine/src/shaders/fog.ts
+    - engine/src/shaders/clouds.ts
+    - engine/src/shaders/weather_endpoints.ts
+    - engine/src/shaders/sssr_intersect.ts
     - engine/src/render/program/ZeroGeometryEnvironment.ts
     - engine/src/render/environment/PhysicalSkyIblResources.ts
     - engine/src/render/environment/OctahedralAtlas.ts
@@ -3231,7 +3238,8 @@ Adapt/Local：NativeTransparency/native_transparency的旧drawIndirect几何输�
 - **Reference / Local**：Wicked MIT `df44c3db4c4927492bc9c791eac715d98d7ed091` 的`visibility_resolveCS.hlsl/main`、`visibility_shadeCS.hlsl/main` → Local `NativeExecutionTiles`提前产品、uniform/divergent组织与有限role复用。16槽代表扫描/直接hash试验经过完整key/溢出GPU检查，但完整着色负收益后移除，不声称Wicked移植完成。既有Forge/DAIS插值核不变，needs窄化只删无消费者属性；最终真实Renderer覆盖/HDR及绑定fence合同独立验证。
 - **N1.3/N1.4 Local调度／既有内核Reuse**：Bevy `fd98063564218bd210308675602a3e9643014c31` / MIT OR Apache-2.0 原`vsm_sampling::vsm_sample_directional`及PCF/PCSS → `opaque_directional_light::main` A通道；保留descriptor/gutter、receiver面、phase、clip blend/缺页、bias与完整tap。Takram `b012ad06d858fc035d88aacfd73f092f93c994e4` / MIT/BSD `common.getTransmittanceToSun`、`AtmosphereLightNode.setupDirect`与已采用cloud太阳采样 → 原`atmosphere_sun_irradiance`和`cloud_solar_world` → FP32 RGB。原太阳纹理硬件bilinear替代LUT buffer，保留世界尺度、有限太阳盘及光度乘法；材质consumer保留`min(shadow,micro)`和BRDF次序，透明原世界采样。Wicked同pin `visibility_shadeCS` shadow-mask消费为Reference，不复用光追、bindless或half。R32同帧、太阳独立对照与真实透明/天气验证见执行第3节；不扩大上游adoption声明。
 - **Reference only**：本轮读取 Timberdoodle Apache-2.0 `1987cf3b8ddda42585d2470bb5806efbc96c6cae` 的 `virtual_shadow_maps/invalidate_pages.hlsl`，仅支持局部页影响域研究；没有据孤立函数声称 dirty hierarchy/stream 调度已完成移植。N3 开工须补完整 producer/raster/容量闭包。
-- **Proposed port**：读取 Godot MIT `876b290332ec6f2e6d173d08162a02aa7e6ca46d` 的 `volumetric_fog_process.glsl` 及 `MODE_FOG` 前向 Beer 累积、根许可 → 拟议 FogView camera-ray RGB L/T prefix。保留本地 RGB、有限体积/高度、相函数和大气重叠语义；不能将 camera prefix 用于任意反射线，也不宣称移植整个 Godot fog 系统。
+- **N4 Scoped recurrence reuse / Local integration（2026-11-14）**：Godot MIT `876b290332ec6f2e6d173d08162a02aa7e6ca46d` `servers/rendering/renderer_rd/shaders/environment/volumetric_fog_process.glsl::MODE_FOG`前向Beer递推→`FogView::encodePrefix`相机列联合RGB L/T→`fog_camera_prefix`→opaque `WeatherEndpoints`、透明`cloud_to_depth`和无云近场`CloudView`。重新在线读取完整shader SHA256 `ce8ddb633fc3823836bcccbf486c3a8b6f518db484237bdca501f8351f63a196`与根MIT许可，生产既有`render/assets/fog/LICENSE`保留。Godot scalar/view-Z/opacity packing不照搬：使用既有Takram/Bruneton完整joint kernel、实际ray距离、FP32 RGB、sigma→0极限、ground/shell/height边界与48-node前缀；含有限box不走粗prefix，仍用原精确joint transport。均匀GPU解析7查询最大误差`5.58e-7`，真实fog/cloud/transparent/SSSR/multi-view/abort/disable消费通过；未完成复杂高度/云边界逐像素误差与同条件净收益，不晋升完整Godot port或Performance Improved。
+- **N4 Existing Takram clip reuse / Local reprojection**：同MIT `b012ad06d858fc035d88aacfd73f092f93c994e4` `cloudsResolve.frag::{temporalUpscale,temporalAntialiasing}`完整复读SHA256 `ed36ccbf85ac017f3e220bd89ed65cfc73a74c40f2e2013439360eaf9421f67c`；保当前phase直出、投影拒绝、moment/variance/AABB clip。本地四相位age/wind/opaque逐tap资格及repair保持，5°全域cut替换为两次sphere代表深度迭代定位与逐像素资格；不是Takram Bayer16/closest-fragment宿主的整体port。200+12帧生产oracle未放宽原`.03 T/.01 L`阈值，新增快转仍低于阈值，实际新生域进入current/repair。SSSR和joint marcher投影→incident→各介质HG复用一次，反射保原16步和自身方向；不查询相机累计L/T。局部queue/Resolve拆分为Local，不新增来源adoption声明。
 - **Proposed port / Reference**：读取 AMD MIT `c6efa6bf7f2027b3ec94f28578bb5965eabb9e55` 的 FSR3 `reproject.h/sample.h`（Reference/LUT/Approx permutations）及 host LUT 创建代码、SSSR `classify_tiles.h` 的 base-ray/variance/copy/mirror/fallback 条件。FSR 拟选完整 LUT permutation；现有 trace 保留，SSSR 窄候选与 Base 分类融合为 Local。新的 variance-guided profile 单独设计完整 copy/denoiser/identity 适配，不冒称当前 fixed-rate 已采用。
 - **Reference only**：Unity 官方 Screen Space Shadows 原理用于全率方向光产品的结构比较，不复制 Unity 源码或扩大许可声明。硬件 gutter oct 过滤采用当前 oct 边界数学的本地数据布局适配，不借外部引擎的性能结论代替 EEngine Cost Card。
 

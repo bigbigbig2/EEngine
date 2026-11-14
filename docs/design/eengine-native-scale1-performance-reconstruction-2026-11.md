@@ -12,6 +12,11 @@ verifies:
     - engine/src/render/reflections/SssrRuntime.ts
     - engine/src/render/vsm
     - engine/src/render/environment
+    - engine/src/render/passes/EnvironmentResolvePass.ts
+    - engine/src/shaders/fog.ts
+    - engine/src/shaders/clouds.ts
+    - engine/src/shaders/weather_endpoints.ts
+    - engine/src/shaders/sssr_intersect.ts
     - engine/src/render/ao
     - engine/src/render/passes/fsr3
     - engine/src/gpu/GpuAuthoredEnvironment.ts
@@ -262,10 +267,25 @@ N3.1/N3.2 不等待 N3.3 结束才实现；N3.3 的详细数据 ABI 留该子单
 
 ## 7. N4：主视线介质传输重构
 
+### 2026-11-14 开工细化：联合传输而非独立雾层叠加
+
+源码核对：`FogView`现有4×vec4/cell只是sigma与solar/sky/local incident；`CloudView`已经按真实球壳相交生成32节点透明prefix，但opaque边界在`EnvironmentResolvePass`仍会调用完整`cloud_to_depth/cloud_segment`。classify的5°全域cut与SSSR离屏incident二次查询均仍存在。以下细化覆盖本节原先“两张fp16雾图”的存储假设，不改变现有云density/secondary/phase/air宏步预算或render scale 1.0。
+
+| 单元 | 生产切换与完整语义 | 不采用的简化 |
+| --- | --- | --- |
+| N4.1 相机联合prefix | FogView当前incident完成后，用现有Takram/Bruneton/Godot本地联合transport原核沿16px相机列前向积分，48个对数距离节点发布RGB L/T；云/雾/空气重叠在同一Beer步，不相乘两套已累计HDR。零雾不分配；near首段从0开始，far之后仍走原真实区间。含local box的profile不分配/查询列prefix，保留精确box边界的既有joint积分。 | 不把已积分fog叠到含cloud/air的结果，不把沿ray距离当海拔，不对任意反射方向查询相机prefix；不让16px列漏过薄box |
+| N4.2 终点消费者 | 相机终点优先消费prefix加节点内partial；opaque无邻域支持的像素由GPU compact队列在独立compute完成原完整终点transport，Resolve只合成。透明保留既有32节点完整页与overflow direct路径，先接相机prefix，超范围不截断。 | 不在普通Resolve内嵌heavy marcher；不把prefix容量不足替换成最近天空；不降低透明层数或删overlap |
+| N4.3 逐像素时域 | 移除5°统一拒绝，沿实际投影/代表深度迭代定位历史；保留age≤3、wind仅cloud、opaque端点、prefix-current、逐tap资格、L/T独立variance clip与parallax repair；真正cut仍由View reset控制。 | 不只删除angle条件便声称正确；无效UV/W/深度与新生域必须current/repair |
+| N4.4 反射 | 合并incident投影/查询，太阳与sky只在离屏更新一次；每介质HG与原16步/box边界/height support保留，沿反射自身方向积分。 | 不复用相机累计L/T，不降ray/介质采样数，不将本地profile称完整Godot fog移植 |
+
+存储/成本：prefix使用现有Fog frame buffer尾部的FP32 2×vec4/node，而非未曝光fp16；1080p为120×68×48×32=12,533,760B/role（最多3个真实在途角色），消除HDR溢出且不增加全消费者binding；weighted-depth/weight存原有w通道。node内partial与16px列重建是明确froxel离散适配，不称原逐像素积分bitwise等价。终点repair两张全率rgba32float临时L/T（66,355,200B@1080p）和4B/pixel有界queue（8,294,400B+32B保留header），FP32避免相对原Resolve的未曝光结果新增half量化/溢出，无新增history/readback/submit；最坏全屏repair可合法执行，不能靠缩队列漏像素。0/50/100%repair均支付分类、两次产品写读与临时容量，只有真正修复工作indirect；若实测不赚需公开裁决，不用降scale或减少画质掩盖。prefix理想节省重复near积分，far/全云工作不凭空消失；零雾与含local box不收prefix分配/dispatch税。含box的旧near重复积分、全云天空路径仍是明确剩余成本，不写成已轻量化。
+
+来源：Godot MIT `876b290332ec6f2e6d173d08162a02aa7e6ca46d`完整`volumetric_fog_process.glsl::MODE_FOG`的按列Beer前向递推；Takram MIT `b012ad06d858fc035d88aacfd73f092f93c994e4`的`cloudsResolve.frag::{getClosestFragment,temporalUpscale,temporalAntialiasing}`和既有variance核。2026-11-14重新在线读取完整shader，原件在`.local/research/n4-weather-2026-11-14/`。Godot scalar extinction/view-Z/整个RD宿主不适配本项目RGB/实际ray/重叠云；忠实复用其Beer递推内核、既有完整joint transport与Takram具名clip，队列/相机prefix寻址/迭代重投影为Local adaptation，不伪称上游整体port。
+
 保留 RGB extinction/source、真实 fog volume 和 cloud shell 支持、太阳相函数、局部光与 VSM、光学合成顺序，不将同域雾/云分别独立积分后简单相加。
 
-1. 在现有 FogView 系数/incident 后新增主相机射线 prefix。按当前网格深度边界积分 RGB L/T，每列一次前向遍历；使用两个 rgba16float 3D 产品分别表示 RGB L 与 RGB T，避免将彩色透射率压成单 alpha。
-2. 1080p、16px 网格、48 切片时 120×68×48=391,680 cell；两个产品约 6.27 MB，新增完整 prefix 写入与消费流量单列。HDR L 的存储尺度/有限范围在模块详细设计时确定，不能把未曝光的大值直接塞进 fp16。
+1. 在现有 FogView 系数/incident 后新增主相机射线 prefix。按当前网格深度边界积分 RGB L/T，每列一次前向遍历；本轮选两个FP32 vec4/node存于buffer，避免将彩色透射率压成单alpha或未曝光HDR溢出。
+2. 1080p、16px 网格、48 切片时 120×68×48=391,680 cell；本轮约12.53MB/role，完整prefix写入与消费流量单列；不再按已撤销的6.27MB half假设记账。
 3. opaque 与沿相机 ray 的透明终点查询 prefix，加所在 cell 的 partial segment。网格外远高度雾和局部 box 边界有完整有界求值，不能夹成最后一层漏掉剩余介质。
 4. 云与雾按真实相交区间组织工作；先判断当前 opaque/透明终点是否穿过云区间，真正需要云内深度的终点进入现有按需 prefix。不能用 endpoint distance 与云底海拔直接比较。
 5. 深度边界不在普通 full-rate Resolve 内联 heavy marcher。将确有需求的云内细化放入显式紧凑任务，先发布结果再轻量合成；prefix 溢出、全屏在云内等 worst case 必须定义完整能力与成本，而不是静默选择最近天空颜色。

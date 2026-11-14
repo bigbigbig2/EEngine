@@ -17,7 +17,7 @@ verifies:
 
 # 原生比例 1.0 性能重构：执行计划
 
-2026-11-14；设计与源码基线见[设计](../design/eengine-native-scale1-performance-reconstruction-2026-11.md)。N1已提交`8b64b761`，N2裁决已提交`f56b2a90`；当前新授权连续实施N3，结束停在N4边界。P编号只作报告映射，阶段结果不得混淆正确性与收益；N2负收益不追认为成功。
+2026-11-14；设计与源码基线见[设计](../design/eengine-native-scale1-performance-reconstruction-2026-11.md)。N1已提交`8b64b761`，N2裁决`f56b2a90`，N3代码`16f1556c`；当前授权先细设计、再连续实施N4.1→N4.2→N4.3→N4.4，结束停在N5边界。P编号只作报告映射，阶段结果不得混淆正确性与收益。
 
 ## 1. 执行顺序与模块边界
 
@@ -33,12 +33,12 @@ verifies:
 | 5 | N1 集中关闭 | Surface＋方向光组合、生命周期、资源上界与一轮同条件成本 | 已按修订范围收口；Bistro原生整帧32.229ms，相比直接before降4.2%，相对B0累计降20.7%。性能目标未全达成；停在N2，不开启新缓存试验 |
 | 6 | N2 SSSR（P07） | N2.1/2已提前完成；N2.3稀疏history/几何halo完整接通并验证后因成本失败撤出 | N2.3已否决本次具体机制，不冒称整个N2达成；生产保持N1提交时的有效SSSR，不改ray预算、不自动N2-A或开启第三轮试错。结果见第4节 |
 | 7 | N3 VSM（P03、P04） | N3.1 receiver/Tile合流、N3.2 selected-dirty层次拒绝、N3.3 resident pulling已切换；完整CSR incidence、MASK/PCSS/fog/透明语义保持。N3已完成并停在N4边界 | 不采用错误的triangle/page union压缩；chunk仍按完整incidence预算分段，后续只在新N4授权后继续 |
-| 8 | N4 Weather（P05、P06） | 尚未开始；已有incident/云产品保持 | 相机prefix→实际终点/逐像素时域→反射介质消费；否决反射任意方向直接复用相机prefix |
+| 8 | N4 Weather（P05、P06） | 四个子单元主体已接通并集中检查；local box保留精确积分、不走粗prefix，未宣告N4全量完成或净加速 | 相机联合prefix→显式终点repair/轻Resolve→逐像素时域→反射incident；scale1，停在N4剩余交付，不跨N5 |
 | 9 | N5 FSR/AO/输出（P08～P11） | 精确权重与三层SPD已提前完成 | LUT/f16为待验证profile，非已实施；剩AO transform/halo/重建、联合深度交通、terminal与CPU。不同语义的HZB/SSSR/AO深度不能直接共绑 |
 | 10 | I0 原生组合资格 | 同条件 scale 1 GPU/CPU P50/P95、图像、峰值和运动 | 最终集中运行 |
 | 后续 | S0 分辨率档位 | 依据新基线设计 0.7/0.5，不记入前面收益 | 延后，未设计细案 |
 
-本次新授权N3.1→N3.2→N3.3连续实施，接通后集中验证；不自动跨Weather，不再追加P阶段、Q阶段或第三种局部机制。N2空域全扫目标仍未达成，不因启动N3追认为完成。
+N3代码已提交，当前授权N4.1→N4.2→N4.3→N4.4连续实施，接通后集中验证；不自动跨N5，不再追加P阶段、Q阶段或局部缓存试验。N2空域全扫目标仍未达成，不因后续阶段追认为完成。
 
 ### N1当前决策与剩余交付
 
@@ -335,3 +335,28 @@ Surface scope193静态Mean13.404→10.857ms（-19.0%），慢速13.280→10.853�
 - **实际成本口径：** 本轮没有把 resident pull、dirty hierarchy 或融合的局部正确性证据冒称 Bistro 净 FPS；scale=1、页预算、jitter、MASK、PCF/PCSS 未下调。N3 阶段没有重复长 benchmark，最终整机 P50/P95 与资源峰值留 I0。下一边界为 N4，不自动继续。
 
 **N3 集中验证命令：** `npm run build:test --prefix engine`；`node --test engine/tests/oracle/vsm-e9.test.mjs`；`node tools/gpu-oracle.mjs vsm-n3 --json`；`node tools/gpu-oracle.mjs geometry-shadow-view --json`；`node tools/gpu-oracle.mjs native-surface-frontend-production --json`；固定 Bistro `scale=1`、pose `[9,2.020384117508198,17]` 的一轮 front capture/workload 已完成，输出在`.local/validation/bistro-n3-closure-2026-11-14/front/`。上述命令均以本轮 fresh `.test-dist` 执行；403 仅为 harness 静态资源噪声，未出现 page error 或 WebGPU uncaptured error。
+
+## 10. N4 连续实施记录（2026-11-14）
+
+本轮先按[设计第7节](../design/eengine-native-scale1-performance-reconstruction-2026-11.md#7-n4主视线介质传输重构)核读源码与固定Godot/Takram完整shader，再连续接通四个子单元，集中typecheck/build与直接GPU检查；未运行全库、Bistro长矩阵、N5或0.7/0.5性能档。host oracle自身包含旧0.75→1 resize生命周期输入，仅用于尺寸变化，不将该输入计作性能优化。
+
+| 子单元 | 实际切换 | 已否决／保留的边界 | 剩余交付 |
+| --- | --- | --- | --- |
+| N4.1 | FogView incident后48节点相机列joint prefix，FP32 RGB L/T＋weighted depth；opaque/透明消费，无云近场CloudView跳过重复积分；资源进入原最多3个fenced角色与ResourceAccounting | 不独立叠雾HDR，不用fp16存未曝光L。local box存在时不分配/dispatch粗prefix，原精确有限边界joint积分保持 | 复杂高度/云内边界与高频shadow的逐像素误差、box独立加速方案未完成；不把保留精确路径当作全域prefix完成 |
+| N4.2 | WeatherEndpoints分类→GPU全像素容量queue→indirect原核repair→FP32 endpoint L/T；Resolve只有光学产品/太阳/OIT合成，不再包含cloud_segment/cloud_to_depth/fog_world_value | 透明原32节点页/overflow direct保留；最坏全屏repair不截断，near/far不夹成天空；FP32端点额外66,355,200B@1080p，queue8,294,432B，不能隐去 | 当前分类与临时全率写读有固定税；未做相同天气pose的新旧整链净收益比较，不宣称轻Resolve等于净加速 |
+| N4.3 | 5°全域cut删除；两次代表深度sphere迭代找历史；reconstruct用同一几何解，保age/wind/端点/逐tap、variance clip与parallax repair，显式reset仍完整刷新 | 不删repair或放宽误差；小尺寸保留已有current-support规则。当前8°快转中仍有大量真实repair，不说“几乎零成本” | 跨设备、剧烈平移/云内快速风与更高频边界正式资格归I0 |
+| N4.4 | fog_incident_at和fog_world_value_incident分离共享投影/incident；joint marcher高度积分复用同incident，SSSR离屏太阳/sky只更新一次 | 反射原16步、边界/各g/HG/自身方向与离屏lighting保持，未把相机prefix接给反射 | 单独反射成本配对未运行；不宣称反射介质整体变为O(1) |
+
+### 集中验证与原失败
+
+- `typecheck`、fresh `build:test`与Fog/Weather 6项直接合同通过。`fog-m4` 33项原RGB/Beer/height/薄box/双HG/incident边界保持；simple height原`cells=0`表示断言迁移为`complex=false、cells=4×4×48`，不删除任何数值断言。
+- 新`weather-n4`：生产prefix→query对独立解析7距离（0.05～900m）RGB L/T，最大绝对误差`5.570943701904696e-7`，原容差`2e-5`；37×21 NPOT全777像素强制队列repair，唯一像素writer、clear transmission逐f32=1，未截断；源码检查Resolve不嵌heavy核。原件`.local/n4-prefix-endpoints-fp32.json`。
+- `weather-m3`：既有200帧三密度/低太阳/NPOT/overflow/abort/monotonic prefix与新12帧快转检查通过，未改原maxT<.03/maxL<.01。最终将近仰视camera的yaw输入纠正为每帧约8°实际方向变化，帧5～7总12,288 ray，initial分别6,854/5,390/5,206，repair3,492/4,388/4,621，maxT .009277/.009277/.029297、maxL .000610/.000786/.001152；最坏T接近原阈值，不能外推更激烈输入。相比旧5°必全current确实保留有效历史，但没有据此算FPS。最终原件`.local/n4-temporal-fast-actual8.json`，较小真实角度的先前输入原件保留`.local/n4-temporal-fast.json`，不混称两次都8°。
+- 真实`fog-m4-renderer`32次提交通过：高度天空、局部透明、VSM太阳遮挡field min0/max1、Point/Spot、体积变化、cloud overlap、SSSR+FSR、encode abort/retry、显式cut、multi-view、resize、关闭释放。最后Fog角色1/inFlight0，关闭后bytes0。`weather-m3-renderer`与`weather-diagnostics`通过；后者42帧普通/诊断输出byte equal、counter守恒、overflow/reset/abort/multi-view，最终FP32复核原件`.local/n4-diagnostics-fp32.json`；counter语义升级v3，原Resolve fallback四项改由WeatherEndpoints记录，原保留word记录相机prefix命中。
+- 原失败保留：`.local/n4-fog-first.json`为simple cells旧表示断言，`.local/n4-diagnostics.json`为新diagnostic helper仍带compute attribute；修真实fixture/entry属性后原例通过，不恢复旧owner、不放宽数值。harness静态403与WebGPU validation分开；最终作业没有page/uncaptured GPU错误。
+
+### 粗成本与不作的结论
+
+256×192真实host混合32帧输入的scope原始均值：轻Resolve164为0.046921ms；endpoint classify/args302每scope均值0.021673ms、repair303为0.718746ms；云initial259为2.167361ms、repair262为0.306500ms；prefix301仅2个无box输入scope均值0.405424ms。输入包含不同材质/天气/灯/相机，**不能拼成同条件before/after，也不能外推1080p净帧收益**。local box输入未运行prefix，符合能力边界。原件`.local/n4-fog-renderer-fp32.json`，画面PNG已检查height/overlap，非完整画质资格。
+
+N4主体实现已接通，但当前剩余是复杂边界prefix/同条件天气成本，不标成N4全量关闭；停在这里，不以N5转移未完成工作，不追加局部缓存或反复benchmark调参。用户随后要求提交本版，作为N4主体实现检查点，不将提交等同于阶段关闭或净收益通过。
