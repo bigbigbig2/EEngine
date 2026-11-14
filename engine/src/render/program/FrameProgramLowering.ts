@@ -211,8 +211,7 @@ function compileSceneGraph(
     const texture = resource as GPUTexture & { gpu_texture?: GPUTexture };
     return texture.gpu_texture ?? texture;
   };
-  const executionTiles = graph.withStage("visibility", "NativeExecutionBins", () =>
-    graph.add("NativeExecutionTiles/classify and publish", tileFrame, (data, resources, context) => {
+  const prepareExecutionTiles = (data: { bindings: SceneFrameBindings }, resources: { get(id: ResourceId): unknown }) => {
       const frame = data.bindings;
       owners.surface.tiles.prepareNow({
         width: request.internalWidth,
@@ -230,15 +229,24 @@ function compileSceneGraph(
           view: frame.temporalSeed.frame.view
         }
       });
-      owners.surface.tiles.encode((context.encoder as GPUCommandContext).gpu_encoder);
-    })
-  );
-  executionTiles.read(result.frame.visibilityKey);
-  executionTiles.read(result.frame.meshletWork.records);
-  executionTiles.read(result.frame.frameInstances);
-  const tileSeed = executionTiles.write(seedProducts.seed);
-  const tileResponse = executionTiles.write(seedProducts.response);
-  const tileIdentity = executionTiles.write(seedProducts.identity);
+  };
+  let tileSeed = seedProducts.seed;
+  let tileResponse = seedProducts.response;
+  let tileIdentity = seedProducts.identity;
+  if (!plan.products.includes("shadow-demand")) {
+    const executionTiles = graph.withStage("visibility", "NativeExecutionBins", () =>
+      graph.add("NativeExecutionTiles/classify and publish", tileFrame, (data, resources, context) => {
+        prepareExecutionTiles(data, resources);
+        owners.surface.tiles.encode((context.encoder as GPUCommandContext).gpu_encoder);
+      })
+    );
+    executionTiles.read(result.frame.visibilityKey);
+    executionTiles.read(result.frame.meshletWork.records);
+    executionTiles.read(result.frame.frameInstances);
+    tileSeed = executionTiles.write(seedProducts.seed);
+    tileResponse = executionTiles.write(seedProducts.response);
+    tileIdentity = executionTiles.write(seedProducts.identity);
+  }
   const instances = graph.import_resource(
     "scene-instances",
     { kind: "imported", label: "published instance records" },
@@ -408,11 +416,20 @@ function compileSceneGraph(
           filterNoiseWordOffset: bindings.finalPixelLighting!.plan.filterNoiseOffset / 4,
           accumulate: !bindings.vsmFirstView,
           temporal: temporalFilterEnabled,
-          filterPhase: temporalFilterEnabled ? bindings.frameIndex % VSM_FILTER_NOISE_PHASES : 0
+          filterPhase: temporalFilterEnabled ? bindings.frameIndex % VSM_FILTER_NOISE_PHASES : 0,
+          executionTiles: {
+            owner: owners.surface.tiles,
+            prepare: (resources: { get(id: ResourceId): unknown }) => prepareExecutionTiles({ bindings }, resources),
+            dependencies: [result.frame.visibilityKey, result.frame.meshletWork.records, result.frame.frameInstances],
+            outputs: [tileSeed, tileResponse, tileIdentity]
+          }
         }))
       )
     );
     vsmSamplingConstants = demand.samplingConstants;
+    if (demand.executionOutputs) {
+      [tileSeed, tileResponse, tileIdentity] = demand.executionOutputs as [ResourceId, ResourceId, ResourceId];
+    }
     vsmRequested = demand.demand;
     if (plan.products.includes("shadow-allocation")) {
       if (contentVersion === null) {

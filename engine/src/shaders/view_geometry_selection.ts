@@ -6,6 +6,7 @@ import { HIERARCHY_LOD_WGSL } from "./hierarchy_lod.js";
 import { HZB_FOOTPRINT_WGSL } from "./hzb_footprint.js";
 import { RESIDENT_GEOMETRY_WGSL, residentGeometryBanks } from "./resident_geometry.js";
 import { GEOMETRY_PAGE_DEMAND_WGSL } from "../gpu/GeometryPageDemandAbiV1.js";
+import { SHADOW_TILE_QUERY_WGSL } from "./shadow_tile_domain.js";
 
 /** Finite dispatch-ordered node wavefront and packed group/cluster tasks.
  * Eight group ranges share each 64-lane cluster tile. No global polling, device address
@@ -23,6 +24,7 @@ ${HZB_FOOTPRINT_WGSL}
 ${residentGeometryBanks(0, 8, banks)}
 ${RESIDENT_GEOMETRY_WGSL}
 ${GEOMETRY_PAGE_DEMAND_WGSL}
+${SHADOW_TILE_QUERY_WGSL.replace("@group(2) @binding(15)", "@group(1) @binding(3)")}
 struct SelectionSettings {
   // seed first/count, ref capacity, mode (0 first, 1 recovery)
   batch: vec4u,
@@ -78,6 +80,9 @@ fn selection_bounds_visible(low: vec3f, high: vec3f, transform: mat4x4f) -> bool
     abs(transform[2].xyz) * abs(center.z) + abs(transform[3].xyz);
   let radius = abs(transform[0].xyz) * extent.x + abs(transform[1].xyz) * extent.y +
     abs(transform[2].xyz) * extent.z + absolute * 0.0000019073486328125;
+  if (view.orthographic.w != 0.0 && !hierarchy_shadow_requested(EEngineWorldSphere(world, length(radius)))) {
+    return false;
+  }
   for (var i = 0u; i < 6u; i++) {
     let plane = view.frustum_planes[i];
     let guard = (dot(abs(plane.xyz), abs(world)) + abs(plane.w)) * 0.0000019073486328125;

@@ -1,7 +1,7 @@
 /** Bounded frame-local source chunks; no persistent geometry cache. */
 export const VSM_SOURCE_VERTICES = 256;
 export const VSM_SOURCE_TRIANGLES = 128;
-export const VSM_SOURCE_MESHLET_WORDS = 8;
+export const VSM_SOURCE_MESHLET_WORDS = 10;
 export const VSM_RASTER_STATUS_BYTES = 256;
 export const VSM_RASTER_STATUS_LIVE_BYTES = 48;
 export const VSM_CHUNK_SETTINGS_BYTES = 64;
@@ -45,8 +45,7 @@ export function planVsmGeometryChunks(
     throw new RangeError("VSM geometry requires bounded source/page/attribute capacities");
   }
   const pageWords = Math.ceil(pageCapacity / 32);
-  const sourceStride =
-    (VSM_SOURCE_MESHLET_WORDS + VSM_SOURCE_VERTICES * vertexVectors * 4 + VSM_SOURCE_TRIANGLES) * 4;
+  const sourceStride = VSM_SOURCE_MESHLET_WORDS * 4;
   // CSR masks preserve all triangle/page hits without materializing 16/80B per
   // incidence. Independent bin segments remove the cross-bin prefix dispatch;
   // each segment holds every source, irrespective of incidence count.
@@ -84,8 +83,8 @@ struct VsmPreparedMeshlet {
   attributes: u32,
   source_slot: u32,
   reserved: u32,
-  vertices: array<array<vec4f, ${vertexVectors}>, ${VSM_SOURCE_VERTICES}>,
-  triangles: array<u32, ${VSM_SOURCE_TRIANGLES}>,
+  instance_slot: u32,
+  descriptor_slot: u32,
 }
 struct VsmTrianglePages {
   end: u32,

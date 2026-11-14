@@ -13,7 +13,7 @@ import {
 } from "../../shaders/native_execution_bins.js";
 import { NATIVE_TEMPORAL_SEED_VIEW_BYTES } from "../../gpu/FinalPixelAbi.js";
 
-function executionLayouts(device: GPUDevice, finalPixel: boolean) {
+export function executionLayouts(device: GPUDevice, finalPixel: boolean) {
   const classifyDescriptor: GPUBindGroupLayoutDescriptor = {
     label: "NativeSurface/bins classify layout",
     entries: [
@@ -548,7 +548,10 @@ export class NativeExecutionBins {
     }
   }
 
-  encode(encoder: GPUCommandEncoder, bindings?: NativeExecutionBinsBindings): void {
+  encode(encoder: GPUCommandEncoder, bindings?: NativeExecutionBinsBindings, fused?: {
+    readonly pipeline: GPUComputePipeline;
+    readonly receiver: GPUBindGroup;
+  }): void {
     if (this.state !== "ready") {
       throw new Error("Native execution bins are not ready");
     }
@@ -573,7 +576,16 @@ export class NativeExecutionBins {
       pass.dispatchWorkgroups(dimensions[0], dimensions[1]);
       pass.end();
     };
-    dispatch(this.countPipeline!, bindings.group, this.plan.tiles, "classify");
+    if (fused) {
+      const pass = beginNativeComputePass(encoder, 186, { label: "NativeSurface/bins and VSM receivers" });
+      pass.setPipeline(fused.pipeline);
+      pass.setBindGroup(0, fused.receiver);
+      pass.setBindGroup(1, bindings.group);
+      pass.dispatchWorkgroups(...this.plan.tiles);
+      pass.end();
+    } else {
+      dispatch(this.countPipeline!, bindings.group, this.plan.tiles, "classify");
+    }
     dispatch(
       this.finalizePipeline!,
       this.finalizeGroup!,

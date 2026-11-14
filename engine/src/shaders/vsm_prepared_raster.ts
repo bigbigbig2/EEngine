@@ -8,8 +8,11 @@ import {
   VSM_GEOMETRY_CONSTANTS_WGSL,
   VSM_TRIANGLE_PAGE_MATH_WGSL,
   VSM_POLYGON_CLIP_WGSL,
+  VSM_RESIDENT_PULL_WGSL,
   type VsmAttributeLayout
 } from "./vsm_geometry.js";
+import { residentGeometryBanks } from "./resident_geometry.js";
+import { ALPHA_HASH_WGSL } from "./alpha_hash.js";
 
 export function vsmCoverageAttributes(program: NativeMaterialProgram | null, hashed = false): number {
   if (program === null) {
@@ -122,6 +125,11 @@ ${VSM_GEOMETRY_CONSTANTS_WGSL}
 @group(0) @binding(4) var<storage, read> allocation: VsmAllocation;
 @group(0) @binding(5) var<uniform> constants: VsmGeometryConstants;
 @group(0) @binding(6) var<uniform> route: vec4u;
+@group(0) @binding(7) var<storage, read> frame_instances: array<EEngineFrameInstanceRecord>;
+@group(0) @binding(8) var<storage, read> source_heap: array<u32>;
+${residentGeometryBanks(0, 9, 4)}
+${VSM_RESIDENT_PULL_WGSL}
+${hashed ? ALPHA_HASH_WGSL : ""}
 ${VSM_TRIANGLE_PAGE_MATH_WGSL}
 ${clipDistances ? "" : VSM_POLYGON_CLIP_WGSL}
 // Compact source ranges, triangle prefixes, then rank/select in the page mask.
@@ -155,7 +163,8 @@ fn vsm_resolve_incidence(instance: u32, state: vec4u) -> VsmTrianglePage {
     page = word * 32u + firstTrailingBit(bits);
     break;
   }
-  return VsmTrianglePage(source_range.meshlet, prepared[source_range.meshlet].triangles[triangle], page);
+  let ids = vsm_triangle_ids(source_range.meshlet, triangle);
+  return VsmTrianglePage(source_range.meshlet, ids.x | (ids.y << 8u) | (ids.z << 16u), page);
 }
 struct Vertex {
   @builtin(position) position: vec4f,
@@ -171,9 +180,9 @@ fn native_visibility_vertex(@builtin(vertex_index) vertex: u32, @builtin(instanc
   if instance >= state.x { return output; }
   let record = vsm_resolve_incidence(instance, state);
   let ids = vec3u(record.triangle & 255u, (record.triangle >> 8u) & 255u, (record.triangle >> 16u) & 255u);
-  let a = prepared[record.meshlet].vertices[ids.x][0].xyz;
-  let b = prepared[record.meshlet].vertices[ids.y][0].xyz;
-  let c = prepared[record.meshlet].vertices[ids.z][0].xyz;
+  let a = vsm_light_vertex(record.meshlet, ids.x);
+  let b = vsm_light_vertex(record.meshlet, ids.y);
+  let c = vsm_light_vertex(record.meshlet, ids.z);
   let page = allocation.records[record.page];
   let rect = vsm_page_rect(page);
   var light: vec3f;
@@ -211,17 +220,32 @@ fn vsm_normal(value: vec3f, fallback: vec3f) -> vec3f {
   return fallback;
 }
 fn vsm_attribute(meshlet: u32, ids: vec3u, weights: vec3f, slot: u32) -> vec4f {
-  return prepared[meshlet].vertices[ids.x][slot] * weights.x +
-    prepared[meshlet].vertices[ids.y][slot] * weights.y + prepared[meshlet].vertices[ids.z][slot] * weights.z;
+  return vsm_resident_attribute(meshlet, ids.x, slot) * weights.x +
+    vsm_resident_attribute(meshlet, ids.y, slot) * weights.y + vsm_resident_attribute(meshlet, ids.z, slot) * weights.z;
+}
+fn vsm_resident_attribute(meshlet: u32, vertex: u32, slot: u32) -> vec4f {
+  let header = prepared[meshlet];
+  let instance = frame_instances[header.instance_slot];
+  let cluster = resident_cluster_read(&source_heap, header.descriptor_slot);
+  let transform = eengine_instance_current_object_to_world(instance.source);
+  let determinant = sign(instance.normal_x.w);
+  ${attributes.world < 0 ? "" : `if (slot == ${attributes.world}u) { return transform * vec4f(resident_position(cluster, vertex), 1.0); }`}
+  ${attributes.normal < 0 ? "" : `if (slot == ${attributes.normal}u) { return vec4f(mat3x3f(instance.normal_x.xyz, instance.normal_y, instance.normal_z.xyz) * determinant * resident_normal(cluster, vertex), 0.0); }`}
+  ${attributes.tangent < 0 ? "" : `if (slot == ${attributes.tangent}u) { let tangent = resident_tangent(cluster, vertex); return vec4f((transform * vec4f(tangent.xyz, 0.0)).xyz, tangent.w * determinant); }`}
+  ${attributes.uv01 < 0 ? "" : `if (slot == ${attributes.uv01}u) { return vec4f(resident_uv(cluster, vertex, 0u), resident_uv(cluster, vertex, 1u)); }`}
+  ${attributes.uv2 < 0 ? "" : `if (slot == ${attributes.uv2}u) { return vec4f(resident_uv(cluster, vertex, 2u), 0.0, 0.0); }`}
+  ${attributes.color < 0 ? "" : `if (slot == ${attributes.color}u) { return resident_color(cluster, vertex); }`}
+  ${attributes.object < 0 ? "" : `if (slot == ${attributes.object}u) { return vec4f(resident_position(cluster, vertex), f32(alpha_hash_instance_seed(header.instance_slot, instance.source.instance_lifetime_generation))); }`}
+  return vec4f(0.0);
 }
 struct Fragment { @builtin(position) position: vec4f, @location(0) @interpolate(flat) record: vec3u, }
 @fragment
 fn native_visibility_fragment(fragment: Fragment) {
   let record = VsmTrianglePage(fragment.record.x, fragment.record.y, fragment.record.z);
   let ids = vec3u(record.triangle & 255u, (record.triangle >> 8u) & 255u, (record.triangle >> 16u) & 255u);
-  let a = vsm_atlas_position(prepared[record.meshlet].vertices[ids.x][0].xyz, allocation.records[record.page]);
-  let b = vsm_atlas_position(prepared[record.meshlet].vertices[ids.y][0].xyz, allocation.records[record.page]);
-  let c = vsm_atlas_position(prepared[record.meshlet].vertices[ids.z][0].xyz, allocation.records[record.page]);
+  let a = vsm_atlas_position(vsm_light_vertex(record.meshlet, ids.x), allocation.records[record.page]);
+  let b = vsm_atlas_position(vsm_light_vertex(record.meshlet, ids.y), allocation.records[record.page]);
+  let c = vsm_atlas_position(vsm_light_vertex(record.meshlet, ids.z), allocation.records[record.page]);
   let extent = f32(constants.dimensions.w);
   let p = vec2f(fragment.position.x / extent * 2.0 - 1.0, 1.0 - fragment.position.y / extent * 2.0);
   let ab = b.xy - a.xy;
@@ -257,7 +281,7 @@ fn native_visibility_fragment(fragment: Fragment) {
   ${
     hashed
       ? `let object_position = ${attribute(attributes.object)}.xyz;
-  let hash_seed = u32(prepared[record.meshlet].vertices[ids.x][${attributes.object}u].w);
+  let hash_seed = u32(vsm_resident_attribute(record.meshlet, ids.x, ${attributes.object}u).w);
   let threshold = native_coverage_hash_threshold(entry.x, object_position,
     dpdx(object_position), dpdy(object_position), hash_seed);
   if alpha < threshold { discard; }`
@@ -287,7 +311,8 @@ fn native_visibility_fragment(fragment: Fragment) {
         read(3, 1),
         read(4, program ? 3 : 1),
         uniform(5, program ? 3 : 1, VSM_PROJECTION_CONSTANT_BYTES),
-        uniform(6, 1, 16)
+        uniform(6, 1, 16),
+        ...[7, 8, 9, 10, 11, 12].map((binding) => read(binding, program ? 3 : 1))
       ],
       program
         ? [read(0, 2), read(1, 2), uniform(2, 2, Math.max(1, program.inputCount) * 16), uniform(3, 2, 80)]

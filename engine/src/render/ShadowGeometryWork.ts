@@ -12,6 +12,7 @@ import type { PackedVisibilityPrepareJob } from "./passes/PackedVisibilityPass.j
 import type { VsmDirectionalFrameConstants } from "./vsm/VsmReceiverDemandPass.js";
 import { ShadowMeshletBounds } from "./ShadowMeshletBounds.js";
 import { ViewGeometryExecution } from "./ViewGeometryExecution.js";
+import { ShadowDirtyDomain } from "./vsm/ShadowDirtyDomain.js";
 
 /** Union of clipmap XY coverage, extruded along the directional light.
  * No camera occlusion/cone test or camera SSE is valid for this caster view. */
@@ -57,6 +58,7 @@ export interface PreparedShadowGeometry {
   readonly main: ViewGeometryExecution;
   readonly execution: ViewGeometryExecution;
   readonly bounds: ShadowMeshletBounds;
+  readonly dirty: ShadowDirtyDomain;
 }
 
 /** Light-view selection shares the resident product and bounded execution ABI.
@@ -71,7 +73,8 @@ export class ShadowGeometryWork {
   async preparePipelines(_runtime: Readonly<{ product: boolean; hierarchyMaxDepth: number }>): Promise<void> {
     await Promise.all([
       ViewGeometryExecution.preparePipelines(this.graphics),
-      ShadowMeshletBounds.preparePipelines(this.graphics.device)
+      ShadowMeshletBounds.preparePipelines(this.graphics.device),
+      ShadowDirtyDomain.prepare(this.graphics.device)
     ]);
   }
 
@@ -104,7 +107,15 @@ export class ShadowGeometryWork {
       execution.destroy();
       throw error;
     }
-    const next = Object.freeze({ main, execution, bounds });
+    let dirty: ShadowDirtyDomain;
+    try {
+      dirty = new ShadowDirtyDomain(this.graphics.device, this.graphics.resource_accounting);
+    } catch (error) {
+      bounds.destroy();
+      execution.destroy();
+      throw error;
+    }
+    const next = Object.freeze({ main, execution, bounds, dirty });
     this.states.set(camera, next);
     this.allocations.add(next);
     if (existing) command.destroyAfterGpuDone({ destroy: () => this.dispose(existing) });
@@ -115,17 +126,19 @@ export class ShadowGeometryWork {
     job: PackedVisibilityPrepareJob,
     prepared: PreparedShadowGeometry,
     command: GPUCommandContext,
-    _allocation: GPUBuffer
+    allocation: GPUBuffer
   ): void {
     if (!job.shadowFrame || this.generation >= 0xfffffffe)
       throw new Error("Invalid light-view geometry lifetime");
     const frame = job.shadowFrame;
+    prepared.dirty.encode(command, frame, allocation);
     const texelWorld = Math.min(
       ...frame.clipOriginExtent.map((clip) => clip[2] / (VSM_VIRTUAL_PAGES_PER_AXIS * VSM_PAGE_SIZE))
     );
     const view = { ...shadowGeometryView(frame), viewportHeight: 1, verticalWorldSize: texelWorld };
     prepared.execution.begin(command, {
       hierarchyView: view,
+      shadowTiles: prepared.dirty.buffer,
       viewportWidth: 1,
       sse: frame.settings?.shadowLodErrorTexels ?? 1,
       generation: ++this.generation,
@@ -156,6 +169,7 @@ export class ShadowGeometryWork {
   private dispose(state: PreparedShadowGeometry): void {
     if (!this.allocations.delete(state)) return;
     state.bounds.destroy();
+    state.dirty.destroy();
     state.execution.destroy();
   }
   destroy(): void {

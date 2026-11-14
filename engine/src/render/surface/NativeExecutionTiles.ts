@@ -256,7 +256,10 @@ export class NativeExecutionTiles {
     }
   }
 
-  encode(encoder: GPUCommandEncoder): void {
+  encode(encoder: GPUCommandEncoder, fused?: {
+    readonly pipeline: GPUComputePipeline;
+    readonly receiver: GPUBindGroup;
+  }): void {
     if (!this.pending || this.encoded) {
       throw new Error("Execution Tiles require exactly one encoding");
     }
@@ -271,7 +274,7 @@ export class NativeExecutionTiles {
           4
         );
       }
-      allocation.bins.encode(encoder, bindings);
+      allocation.bins.encode(encoder, bindings, fused);
     }
     if (emptyGroup) {
       const pass = beginNativeComputePass(encoder, 191, { label: "NativeExecutionTiles/empty Seed" });

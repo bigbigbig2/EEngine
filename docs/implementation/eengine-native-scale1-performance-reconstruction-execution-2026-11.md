@@ -17,7 +17,7 @@ verifies:
 
 # 原生比例 1.0 性能重构：执行计划
 
-2026-11-14；设计与源码基线见[设计](../design/eengine-native-scale1-performance-reconstruction-2026-11.md)。N1已提交`8b64b761`，新授权进入N2；N2.3完整实现通过正确性但成本失败，已撤出，不声明N2优化全部成功。P编号只作报告映射。当前状态只读第1节，N2裁决见第4节；第7～9节保留历次实测和失败，不作为第二套施工指令。
+2026-11-14；设计与源码基线见[设计](../design/eengine-native-scale1-performance-reconstruction-2026-11.md)。N1已提交`8b64b761`，N2裁决已提交`f56b2a90`；当前新授权连续实施N3，结束停在N4边界。P编号只作报告映射，阶段结果不得混淆正确性与收益；N2负收益不追认为成功。
 
 ## 1. 执行顺序与模块边界
 
@@ -32,13 +32,13 @@ verifies:
 | 4 | N1.4 环境采样与太阳产品 | gutter atlas、fenced SkySet pool、原太阳LUT纹理、旧复制和目录段退休 | 已切换；旧Solar copy/软件采样已删除，透明保留世界查询。硬件过滤误差单列 |
 | 5 | N1 集中关闭 | Surface＋方向光组合、生命周期、资源上界与一轮同条件成本 | 已按修订范围收口；Bistro原生整帧32.229ms，相比直接before降4.2%，相对B0累计降20.7%。性能目标未全达成；停在N2，不开启新缓存试验 |
 | 6 | N2 SSSR（P07） | N2.1/2已提前完成；N2.3稀疏history/几何halo完整接通并验证后因成本失败撤出 | N2.3已否决本次具体机制，不冒称整个N2达成；生产保持N1提交时的有效SSSR，不改ray预算、不自动N2-A或开启第三轮试错。结果见第4节 |
-| 7 | N3 VSM（P03、P04） | 尚未开始；当前页缓存、采样支持扩张和完整深度编码保持 | receiver与Tile合流→dirty前置→有界stream/chunk；不通过删除jitter/MASK/fog资格或all-dirty保护冒称复用 |
+| 7 | N3 VSM（P03、P04） | N3.1 receiver/Tile合流、N3.2 selected-dirty层次拒绝、N3.3 resident pulling已切换；完整CSR incidence、MASK/PCSS/fog/透明语义保持。N3已完成并停在N4边界 | 不采用错误的triangle/page union压缩；chunk仍按完整incidence预算分段，后续只在新N4授权后继续 |
 | 8 | N4 Weather（P05、P06） | 尚未开始；已有incident/云产品保持 | 相机prefix→实际终点/逐像素时域→反射介质消费；否决反射任意方向直接复用相机prefix |
 | 9 | N5 FSR/AO/输出（P08～P11） | 精确权重与三层SPD已提前完成 | LUT/f16为待验证profile，非已实施；剩AO transform/halo/重建、联合深度交通、terminal与CPU。不同语义的HZB/SSSR/AO深度不能直接共绑 |
 | 10 | I0 原生组合资格 | 同条件 scale 1 GPU/CPU P50/P95、图像、峰值和运动 | 最终集中运行 |
 | 后续 | S0 分辨率档位 | 依据新基线设计 0.7/0.5，不记入前面收益 | 延后，未设计细案 |
 
-N1已提交`8b64b761`；本次授权执行N2，N2.3经成本裁决失败撤出后停止，不自动提前VSM/Weather，不再追加P阶段、Q阶段或第三种局部机制。N2的空域全扫成本目标仍未达成，不能靠“试验结束”重命名为“优化完成”；后续按N阶段决定N3，不恢复已否决实现。
+本次新授权N3.1→N3.2→N3.3连续实施，接通后集中验证；不自动跨Weather，不再追加P阶段、Q阶段或第三种局部机制。N2空域全扫目标仍未达成，不因启动N3追认为完成。
 
 ### N1当前决策与剩余交付
 
@@ -152,9 +152,9 @@ N1已提交`8b64b761`；本次授权执行N2，N2.3经成本裁决失败撤出�
 | N2.1 candidate | 窄 candidate reader→四个固定槽→同 support/tie-break→最终 receiver | 嵌套重复 receiver/identity 加载 | NPOT、等深 tie、异 identity/法线、base/coat threshold，独立穷举小块 |
 | N2.2 workload | 准备+Base classify→indirect args；program coat 能力→既有 base 布局 | Base 独立二次分类；无 Coat 能力的分配/链 | 动态图保守能力、完整输出、abort/profile 切换与旧 history 退休 |
 | N2.3 sparse history | 已完整施工/验证；稀疏队列＋geometry halo及删除halo后均成本失败 | 已撤出全部试验production与失效表示测试；空work全域成本仍在 | 20帧精确新旧GPU对照、Coat退出/新生/halo/abort，生产闭包与原生一轮；没有第三轮重设计 |
-| N3.1 demand | opaque receiver 数学合入早期 bins→原 VSM 扩张/准入 | standalone opaque 全域扫描 | 支持域逐页对照、temporal/jitter/hashed、fog/透明、多 view、提交回滚 |
-| N3.2 dirty work | dirty 影响索引→hierarchy 保守拒绝→source/page producer | 无关 caster 的 source 展开 | 离屏 caster、薄物体、coarse/gutter、零/稀疏/全 dirty、缺页与公平更新 |
-| N3.3 stream | 详细上界设计→resident pulling→分段 stream/draw→完整页 publication | capacity source chunk 的重复展开/多 render scopes | 最坏 incidence、MASK attributes、segment/大页、integer overflow；不漏工作 |
+| N3.1 demand | opaque receiver 数学合入早期 bins→原 VSM 扩张/准入；fused/standalone逐值等价 | standalone opaque 全域扫描（仅compact、非诊断路径融合） | N3独立GPU：PCF/PCSS、weighted score/minimum depth、malformed generation、Tile histogram |
+| N3.2 dirty work | selected allocation构建fine/coarse pyramid，node/group/cluster fail-open reject | 无关 caster 的 source 展开 | N3独立GPU 2056球体含空dirty、gutter边界；实际离屏caster/alpha/abort/retry通过 |
+| N3.3 stream | 40B驻留header、resident vertex/triangle/attribute pulling，完整triangle/page CSR与间接draw | 256×attributeVec4/source payload副本 | resident VSM geometry fixture：MASK/mirror/gradient/product/clip-distance/polygon/abort/invalid/chunk边界；GPU证据仍为局部闭包，不宣称大场景净FPS |
 | N4.1 prefix | 固定 Godot 积分核→RGB/本地域适配→发布 L/T | 主视线重复长积分 | 独立均匀/分层/重叠介质解析对照、HDR 范围、near/far、局部边界 |
 | N4.2 consumers | opaque/透明 camera ray 查询→云终点真实 demand→轻 Resolve | 普通 Resolve 内联 heavy fallback | 云下/云内/云外、不同高度、透明多终点、prefix 溢出与全云 worst case |
 | N4.3 temporal | per-pixel reprojection→必要 repair→有界队列 | 一刀切 5° reject | 快转、平移、wind、disocclusion、history 有效覆盖与 P95 |
@@ -162,6 +162,14 @@ N1已提交`8b64b761`；本次授权执行N2，N2.3经成本裁决失败撤出�
 | N5.1 FSR | 精确权重预算→三层 SPD 融合→独立 donor LUT profile | 循环冗余、确实存活的中间写回 | 常量/冲激/HDR/边界、phase、deringing、reset/pre-exposure，真实 GPU |
 | N5.2 AO | 每 instance motion-normal 预计算→shared halo→Surface reconstruction | 重复 inverse-transpose、邻域 read、无 consumer 的 full AO intermediate | 四相位、affine、lineage、薄物体/轮廓、directional/debug 真 consumer |
 | N5.3 output/CPU | Bloom terminal→Present、稳定 mip uniforms/bindings、frame role 组合复用 | terminal 中间图、小瞬态与重复 prepare | HDR/exposure/色彩/量化顺序、resize、capture、abort、steady-state CPU |
+
+### N3 当前连续施工边界
+
+1. Native compact bins classifier与完整opaque receiver数学合流，原64lane→8×8坐标映射精确保留；同一次Key读取，VSM reset/支持扩张/coarse/transparent/media/score与reuse仍归原owner。dense/empty或显式诊断保持实际必要的独立receiver，不为融合新增全屏bins。VSM关闭无新增绑定。FrameGraph以新Seed版本连接consumer，不允许双writer或漏执行。
+2. ShadowGeometry在实际selected dirty allocation后构建已有fine/coarse pyramid，GPU node/group/cluster保守拒绝，沿光源轴挤出，不用main HZB/SSE；空dirty不进source展开，但保留既有需求/驻留生命处理。原逐source精确dirty AABB测试仍作为更紧后段，非两个owner。约11.5KiB/domain＋336B constants，一个64lane dispatch，零新像素产品/history/submit。
+3. 将source完整属性准备改为40B驻留source header，triangle/page CSR保留完整page mask与prefix；vertex/coverage按原resident地址、原矩阵/normal/导数数学读取。scratch上界仍为`sourceCapacity × (header + 128 × maskStride + bins × 16)`按预算分segment，页在全部segment完成后才commit，不改变页预算/延期语义。去掉256×attributeVec4/source副本，不以遗漏incidence或限大三角换成本；逐segment所有draw均GPU indirect。WebGPU无draw-count，不宣称任意工作只剩一个命令。
+
+来源研究固定Timberdoodle Apache2 `1987cf3b8ddda42585d2470bb5806efbc96c6cae`，完整核读`gen_dirty_bit_hiz.hlsl`、`cull_and_draw_directional_pages.hlsl`、`cull_and_draw_pages_shared.hlsl`，研究原件`.local/n3-sources/`。沿用已有selected-domain/query和SAT，不移植task/mesh/wave/Vulkan执行模型、不引入micro/large triangle裁剪。Sundial MIT `c262b6f16bc1cf9ee41ac9c796d29fa5053e0d3d`原page clip组织与本地完整polygon fallback保持；绑定/CSR/segments属于Local，收口再记录实际consumer与成本，不预宣告adoption/收益。
 
 ### N2 实施与成本否决
 
@@ -318,3 +326,12 @@ Surface scope193静态Mean13.404→10.857ms（-19.0%），慢速13.280→10.853�
 相对最初40.621ms，累计静态整帧下降17.2%，仍未到总体25%～35%目标。静止/道路均errors与sourceChanged为空，1024个timestamp帧完整、相机FrameKey缺失0，去/返/两端停留覆盖；释放后Geometry/resources均0。两会话资源账本peak约1.022GB，与上版同量级，不将小幅峰值波动解释为新内存优化。截图端点已看，无明显缺几何/黑块；截图不替代运动差分。全部原件和离线`summary.json`位于`.local/validation/bistro-p0102-2026-11-14/`。
 
 本节对应已提交`f4ebd2f3`，不是独立P阶段。mixed重复位置恢复与opaque内联查询仍存在；后续唯一施工入口为第3节N1.3→N1.4→N1集中关闭，不在本记录后追加新局部试验顺序。
+
+### N3 实施收口与验证
+
+- **N3.1：** compact NativeExecutionBins 与 opaque receiver 共用一次 VisibilityKey 读取；VSM standalone、fog、透明、multi-view、reset、support、minimumDepth、score、commit 和 reuse 仍由原 owner 负责。`.local/n3-independent-final.json` 对 stable-PCF/soft-PCSS、malformed generation、weighted score、minimum depth 与 Tile histogram 逐值通过；`.local/n3-production-final2.json` 的真实 Renderer physical Sun/VSM/Seed/abort/retry/resize 闭包通过。
+- **N3.2：** selected allocation 在 ShadowGeometry 前端构建 16-clip fine/coarse selected pyramid；ViewGeometry node/group/cluster 查询只做保守 fail-open reject，保留光源轴离屏覆盖、gutter、coarse 与 source AABB 精确检查。独立 2056 球体随机/边界样本含零 dirty 通过；`.local/n3-shadow-view-final.json` 的离屏 caster、MASK、可见接收、abort/retry 通过。domain 为 11,776B，constants 为 336B，资源纳入 `ResourceAccounting`，device loss/异常构造有清理路径。
+- **N3.3：** `VsmPreparedMeshlet` 固定 40B header；triangle/page CSR mask、prefix、incidence completion 与间接 draw 均保留，raster 从 resident cluster/bank 拉取 position/triangle/normal/tangent/UV/color/object hash，不复制 256×attributeVec4 source payload。绑定上限按真实 15 storage bindings 协商。局部真实 VSM fixture、production shadow fixture 与 build/test 通过；此前尝试把每源 triangle/page mask union 成单 mask 因会丢失 incidence，已撤回，不计作实现或收益。
+- **实际成本口径：** 本轮没有把 resident pull、dirty hierarchy 或融合的局部正确性证据冒称 Bistro 净 FPS；scale=1、页预算、jitter、MASK、PCF/PCSS 未下调。N3 阶段没有重复长 benchmark，最终整机 P50/P95 与资源峰值留 I0。下一边界为 N4，不自动继续。
+
+**N3 集中验证命令：** `npm run build:test --prefix engine`；`node --test engine/tests/oracle/vsm-e9.test.mjs`；`node tools/gpu-oracle.mjs vsm-n3 --json`；`node tools/gpu-oracle.mjs geometry-shadow-view --json`；`node tools/gpu-oracle.mjs native-surface-frontend-production --json`；固定 Bistro `scale=1`、pose `[9,2.020384117508198,17]` 的一轮 front capture/workload 已完成，输出在`.local/validation/bistro-n3-closure-2026-11-14/front/`。上述命令均以本轮 fresh `.test-dist` 执行；403 仅为 harness 静态资源噪声，未出现 page error 或 WebGPU uncaptured error。

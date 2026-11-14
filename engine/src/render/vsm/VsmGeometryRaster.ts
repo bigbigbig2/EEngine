@@ -59,7 +59,7 @@ export function vsmGeometryProfile(
       entries: [
         uniform(0, 64),
         uniform(1, VSM_PROJECTION_CONSTANT_BYTES),
-        ...[2, 4].map((binding) => storage(binding, "read-only-storage")),
+        ...[2, 4, 9, 10, 11, 12, 13, 14].map((binding) => storage(binding, "read-only-storage")),
         ...[3, 5, 6, 7, 8].map((binding) => storage(binding, "storage"))
       ]
     },
@@ -222,7 +222,7 @@ export class VsmGeometryRaster {
     if (
       plan.chunkSize > device.limits.maxComputeWorkgroupsPerDimension ||
       bins > device.limits.maxComputeWorkgroupsPerDimension ||
-      device.limits.maxStorageBuffersPerShaderStage < 13 ||
+      device.limits.maxStorageBuffersPerShaderStage < 15 ||
       [plan.sourceBytes, plan.streamBytes, plan.indexBytes].some(
         (bytes) => bytes > device.limits.maxStorageBufferBindingSize || bytes > device.limits.maxBufferSize
       ) ||
@@ -289,7 +289,7 @@ export class VsmGeometryRaster {
         return result;
       };
       const prepared = buffer(
-        "shared light vertices and active coverage",
+        "resident source headers",
         this.plan.sourceBytes,
         undefined,
         undefined,
@@ -326,7 +326,7 @@ export class VsmGeometryRaster {
           [chunk * this.plan.chunkSize, this.plan.chunkSize, input.pageCapacity, this.plan.pageWords],
           word
         );
-        chunkData.set([bins, input.workCapacity, 0, 0], word + 12);
+        chunkData.set([bins, input.workCapacity, device.limits.maxComputeWorkgroupsPerDimension, 0], word + 12);
       }
       const chunks = buffer(
         "immutable chunk settings",
@@ -391,7 +391,10 @@ export class VsmGeometryRaster {
             [5, input.status],
             [6, records],
             [7, states],
-            [8, indices]
+            [8, indices],
+            [9, input.geometry.instances],
+            [10, input.geometry.residentClusters],
+            ...input.geometry.banks.map((bank, index) => [11 + index, bank] as const)
           ])
         ])
       );
@@ -413,7 +416,10 @@ export class VsmGeometryRaster {
             [3, states],
             [4, input.allocation],
             [5, input.constants],
-            [6, routeBuffer]
+            [6, routeBuffer],
+            [7, input.geometry.instances],
+            [8, input.geometry.residentClusters],
+            ...input.geometry.banks.map((bank, index) => [9 + index, bank] as const)
           ])
         );
         const frameInputs = route.program
@@ -494,11 +500,6 @@ export class VsmGeometryRaster {
     };
     dispatch("begin_frame", 0);
     computePass.end();
-    if (firstBatch) {
-      const clearPass = beginRaster();
-      clear(clearPass, this.indirect);
-      clearPass.end();
-    }
     for (let chunk = 0; chunk < this.plan.chunkCount; chunk++) {
       computePass = beginNativeComputePass(command, 206, {
         label: "VSM/source and triangle/page scheduling"
@@ -515,6 +516,9 @@ export class VsmGeometryRaster {
       dispatch("build_bins", chunk, 32);
       computePass.end();
       const pass = beginRaster();
+      if (firstBatch && chunk === 0) {
+        clear(pass, this.indirect);
+      }
       pass.executeBundles(this.rasterBundles);
       pass.end();
     }
