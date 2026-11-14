@@ -1,6 +1,7 @@
 import { decodeDirectional, encodeDirectional, sourceSpecularCone } from "./xegtao-reference.mjs";
 import { referenceSssrReceiver } from "./sssr-reference.mjs";
 import { SssrRuntime } from "../../.test-dist/render/reflections/SssrRuntime.js";
+import { screenSpaceReflectionsMaxAlpha } from "../../.test-dist/render/reflections/ScreenSpaceReflectionsSettings.js";
 import { NativeSurface } from "../../.test-dist/render/surface/NativeSurface.js";
 import { Renderer } from "../../.test-dist/render/pipeline/RendererCore.js";
 import { Scene } from "../../.test-dist/scene/Scene.js";
@@ -515,7 +516,7 @@ export async function runSssrProductionGpuOracle(options = {}) {
         const eligible =
           flags & 1 &&
           flags & (2 << queue.lobe) &&
-          alpha < Math.fround(renderer.screenSpaceReflectionsSettings.maxRoughness ** 2) &&
+          alpha < screenSpaceReflectionsMaxAlpha(renderer.screenSpaceReflectionsSettings) &&
           queueDepth[pixel] > 0;
         check(
           coverage[pixel] === Number(Boolean(eligible)),
@@ -578,6 +579,103 @@ export async function runSssrProductionGpuOracle(options = {}) {
       energy: await inspectEnergy()
     });
     if (options.phase12) {
+      ground.roughness_factor = 0.5;
+      renderer.setScreenSpaceReflectionsSettings({ maxRoughness: 0.6, roughnessFadeEnd: 1 });
+      await tick();
+      const referenceRouting = await receiver();
+      renderer.setScreenSpaceReflectionsSettings({ roughnessFadeEnd: 0.55 });
+      await tick();
+      const fadedRouting = await receiver();
+      const routeWeight = (alpha, maximum) => {
+        const first = maximum * maximum * 81 / 121;
+        const fraction = Math.max(0, Math.min(1, (alpha - first) / (maximum * maximum - first)));
+        return 1 - fraction * fraction * (3 - 2 * fraction);
+      };
+      let fadeChecks = 0;
+      for (let pixel = 0; pixel < fadedRouting.length / 16; pixel++) {
+        const offset = pixel * 16;
+        if ((fadedRouting[offset + 15] & 6) !== 6) continue;
+        for (let lobe = 0; lobe < 2; lobe++) {
+          const alpha = fadedRouting[offset + lobe * 4 + 3];
+          const ratio = routeWeight(alpha, 0.55) / routeWeight(alpha, 0.6);
+          for (let channel = 0; channel < (lobe === 0 ? 3 : 1); channel++) {
+            const at = offset + 8 + (lobe === 0 ? channel : 3);
+            const expected = referenceRouting[at] * ratio;
+            check(Math.abs(fadedRouting[at] - expected) <= Math.max(2 ** -20, Math.abs(expected) * 0.004),
+              "independent per-lobe roughness fade response");
+            fadeChecks++;
+          }
+        }
+      }
+      check(fadeChecks > 100, "roughness fade has real material consumers");
+      await inspectEnergy();
+      ground.roughness_factor = 0.58;
+      captureQueues = true;
+      await tick();
+      captureQueues = false;
+      for (const queue of queueReads) {
+        await queue.counts.mapAsync(GPUMapMode.READ);
+        const count = new Uint32Array(queue.counts.getMappedRange())[0];
+        queue.counts.unmap();
+        check(queue.lobe === 0 ? count === 0 : count > 0, "Base emits zero rays while smooth Coat continues");
+        queue.counts.destroy();
+        queue.rays.destroy();
+      }
+      check(queueReads.length === 2, "both lobe queues observed on Base exit");
+      queueReads.length = 0;
+      const coatOnly = await receiver();
+      const exitedBase = await read("filteredBase");
+      let exitChecks = 0;
+      for (let pixel = 0; pixel < coatOnly.length / 16; pixel++) {
+        if ((coatOnly[pixel * 16 + 15] & 6) !== 4) continue;
+        check(exitedBase.slice(pixel * 4, pixel * 4 + 4).every(value => value === 0),
+          "exited Base history is zero while Coat remains active");
+        exitChecks++;
+      }
+      check(exitChecks > 100, "independent Base exit with live Coat");
+      await inspectEnergy();
+      ground.clearcoat_roughness_factor = 0.7;
+      captureQueues = true;
+      await tick();
+      captureQueues = false;
+      for (const queue of queueReads) {
+        await queue.counts.mapAsync(GPUMapMode.READ);
+        const counts = new Uint32Array(queue.counts.getMappedRange());
+        check(counts[0] === 0 && counts[1] === 0, "IBL-only lobes emit no rays or active tiles");
+        queue.counts.unmap();
+        queue.counts.destroy();
+        queue.rays.destroy();
+      }
+      check(queueReads.length === 2, "both lobe queues observed on full exit");
+      queueReads.length = 0;
+      const zeroRouting = await receiver();
+      const zeroHdr = await read("H");
+      const zeroCorrected = await read("corrected");
+      const zeroBase = await read("filteredBase");
+      const zeroCoat = await read("filteredCoat");
+      let baselineChecks = 0;
+      for (let pixel = 0; pixel < zeroRouting.length / 16; pixel++) {
+        if (zeroRouting[pixel * 16 + 15] !== 1) continue;
+        check(zeroRouting.slice(pixel * 16 + 8, pixel * 16 + 15).every(value => value === 0),
+          "fully routed IBL publishes no SSR response or subtractable baseline");
+        for (let channel = 0; channel < 4; channel++) {
+          const at = pixel * 4 + channel;
+          check(zeroHdr[at] === zeroCorrected[at], "IBL-only HDR remains exact");
+          check(zeroBase[at] === 0 && zeroCoat[at] === 0, "exited Base and Coat histories are zero");
+        }
+        baselineChecks++;
+      }
+      check(baselineChecks > 100, "fully routed IBL domain is nonempty");
+      ground.roughness_factor = 0.13;
+      ground.clearcoat_roughness_factor = 0.22;
+      await tick();
+      await inspectEnergy();
+      renderer.setScreenSpaceReflectionsSettings({ reflectionResolution: "low-rate" });
+      await tick();
+      check((await read("corrected")).every(Number.isFinite), "low-rate routing is finite");
+      renderer.setScreenSpaceReflectionsSettings({ reflectionResolution: "full-rate" });
+      await tick();
+      results.push({ name: "roughness-fade-base-coat-exit-reentry-IBL-energy", fadeChecks, exitChecks, baselineChecks });
       ground.clearcoat_factor = 0;
       await tick();
       check(

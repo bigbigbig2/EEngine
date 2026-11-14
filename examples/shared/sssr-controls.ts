@@ -66,7 +66,7 @@ export function setupSssrControls(
   ui.status("ssr-runtime", "ssr-strength", () => {
     const s = getRenderer()?.screenSpaceReflectionsSettings;
     return s
-      ? `${s.enabled && s.strength > 0 ? "SSSR on" : "SSSR off"} · ${s.reflectionResolution} · roughness < ${s.maxRoughness.toFixed(2)}`
+      ? `${s.enabled && s.strength > 0 ? "SSSR on" : "SSSR off"} · ${s.reflectionResolution} · roughness < ${Math.min(s.maxRoughness, s.roughnessFadeEnd).toFixed(2)}`
       : "Waiting for Renderer";
   });
   ui.status("ssr-world-thickness", "ssr-thickness", () => {

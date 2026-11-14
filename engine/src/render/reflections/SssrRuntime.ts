@@ -36,6 +36,7 @@ import {
 import {
   resolveScreenSpaceReflectionsSettings,
   screenSpaceReflectionsHistoryKey,
+  screenSpaceReflectionsMaxAlpha,
   type ScreenSpaceReflectionsSettings
 } from "./ScreenSpaceReflectionsSettings.js";
 
@@ -683,7 +684,7 @@ export class SssrRuntime {
     uints.set([input.width, input.height, set.capacity.mipCount - 1, lobe], 0);
     floats.set(
       [
-        input.settings.maxRoughness ** 2,
+        screenSpaceReflectionsMaxAlpha(input.settings),
         input.settings.thicknessMeters / input.settings.metersPerWorldUnit,
         input.settings.temporalStability,
         input.settings.strength

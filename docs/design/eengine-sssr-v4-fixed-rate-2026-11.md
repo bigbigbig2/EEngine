@@ -20,6 +20,8 @@ verifies:
 
 ## 决策与产品闭包
 
+2026-11-14续作：固定low/full工作率不变，增加显式Q1粗糙度路由。有效截止为`min(maxRoughness,roughnessFadeEnd)`，后者默认0.55；各lobe在有效感知粗糙度的9/11到1区间平滑退出，Native同步加权response与可扣除IBL baseline，HDR仍含完整原IBL。没有新增adaptive/variance/copy或稀疏denoiser。当前设计与收益状态见[原生性能重构N2](eengine-native-scale1-performance-reconstruction-2026-11.md#5-n2sssr真实工作路由)及其执行记录，不由本文件复制阶段状态。
+
 公开设置只有 `reflectionResolution: "low-rate" | "full-rate"`，默认 low-rate，取内部渲染尺寸 `ceil(W/2) × ceil(H/2)`；full-rate 使用 W×H。设置固定生效，不读取 GPU 时间、帧率、方差决定工作率。不保留旧 quality/varianceThreshold 转发、不实现 Adaptive、例外队列或第二套降噪器。两档各有效工作像素最多一条 GGX 主射线；只有无需求裁剪。
 
 Native Receiver 继续全率生产半精度 base/coat guide、材质 response 和已选择环境 baseline。SSSR 不重新求 BRDF，不借用 FSR3 color history。完整流水线：

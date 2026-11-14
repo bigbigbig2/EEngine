@@ -22,6 +22,8 @@ verifies:
 
 唯一设计：[Fixed-Rate V4](../design/eengine-sssr-v4-fixed-rate-2026-11.md)。源码是实现事实；下列测试不提升为旧FidelityFX denoiser同值或完整donor adoption。
 
+2026-11-14粗糙度Q1续作由[原生性能重构执行计划](eengine-native-scale1-performance-reconstruction-execution-2026-11.md#11-步骤一n2粗糙度工作路由实施)记录当前实现、数值/生命周期检查及实际收益；下文为V4初次切换记录，不覆盖新profile。
+
 ## 工作块1：合同与资源
 
 - 设置一次性迁移至默认`reflectionResolution: low-rate`，手动`full-rate`；旧quality/varianceThreshold从公开API、preset、Dungeon/Bistro/Sponza/Kitchen控件和活跃测试删除，无转发兼容。

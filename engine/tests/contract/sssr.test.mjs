@@ -10,7 +10,8 @@ import {
 import {
   SCREEN_SPACE_REFLECTIONS_DEFAULT_SETTINGS as defaults,
   resolveScreenSpaceReflectionsSettings as resolve,
-  screenSpaceReflectionsHistoryKey as key
+  screenSpaceReflectionsHistoryKey as key,
+  screenSpaceReflectionsMaxAlpha
 } from "../../.test-dist/render/reflections/ScreenSpaceReflectionsSettings.js";
 import {
   planSssrCapacity,
@@ -87,6 +88,10 @@ test("SSSR settings are atomic, f32 safe and do not mix strength with signal his
     { varianceThreshold: 0 },
     { reflectionResolution: "adaptive" },
     { maxRoughness: 0 },
+    { roughnessFadeEnd: 0 },
+    { roughnessFadeEnd: 1.01 },
+    { roughnessFadeEnd: NaN },
+    { roughnessFadeEnd: 1e-30 },
     { quality: "low" },
     { enabled: 1 },
     { unknown: 0 },
@@ -100,6 +105,11 @@ test("SSSR settings are atomic, f32 safe and do not mix strength with signal his
   assert.equal(key(defaults), key(resolve(defaults, { strength: 0.5 })));
   assert.notEqual(key(defaults), key(resolve(defaults, { reflectionResolution: "full-rate" })));
   assert.notEqual(key(defaults), key(resolve(defaults, { thicknessMeters: 0.03, metersPerWorldUnit: 2 })));
+  const routed = resolve(defaults, { maxRoughness: 0.6 });
+  assert.equal(screenSpaceReflectionsMaxAlpha(routed), Math.fround(0.55 ** 2));
+  assert.equal(key(routed), key(resolve(routed, { maxRoughness: 0.8 })));
+  assert.notEqual(key(routed), key(resolve(routed, { roughnessFadeEnd: 0.5 })));
+  assert.equal(screenSpaceReflectionsMaxAlpha(resolve(routed, { roughnessFadeEnd: 1 })), Math.fround(0.6 ** 2));
 });
 
 test("SSSR complete viewport capacities include both lobes and skinny mip chains", () => {

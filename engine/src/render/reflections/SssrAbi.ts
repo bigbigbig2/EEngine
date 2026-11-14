@@ -24,6 +24,12 @@ export const SSSR_RAY_BYTES = 8;
 export const SSSR_NOISE_BYTES = 819200;
 export const SSSR_SOURCE_REVISION = "c6efa6bf7f2027b3ec94f28578bb5965eabb9e55";
 
+export const SSSR_ROUGHNESS_ROUTING_WGSL = /* wgsl */ `
+fn sssr_roughness_weight(alpha: f32, maximum_alpha: f32) -> f32 {
+  return 1.0 - smoothstep(maximum_alpha * (81.0 / 121.0), maximum_alpha, alpha);
+}
+`;
+
 export interface SssrMemorySettings {
   readonly maxBytes?: number;
   readonly ownerMaxBytes?: number;
@@ -269,6 +275,7 @@ fn sssr_receiver_flags(index: u32) -> u32 {
 /** Shared Native writer for the four packed vec4 blocks consumed above. */
 export function sssrReceiverWriteWgsl(lobes: SssrLobeCount): string {
   return /* wgsl */ `
+${SSSR_ROUGHNESS_ROUTING_WGSL}
 fn sssr_write_receiver(index: u32, base: vec4f, coat: vec4f, response: vec4f, baseline: vec4f) {
   let pixels = settings.dimensions.x * settings.dimensions.y;
   let offset = index * 2u;

@@ -462,8 +462,10 @@ fn native_environment(material: StandardMaterial, normal: vec3f, direction: vec3
   let base_response = environment_dfg_single_scatter(dfg, material.specularF0) * base_attenuation * base_specular_ao;
   let coat_response_ao = coat_response * coat_specular_ao;
   let coat_radiance_ao = coat_radiance * coat_specular_ao;
-  reflection_response = vec4f(select(vec3f(0.0), base_response, selected_base), select(0.0, coat_response_ao, selected_coat));
-  reflection_baseline = select(vec3f(0.0), radiance * base_response, selected_base) + select(vec3f(0.0), coat_radiance_ao, selected_coat);
+  let base_route_weight = sssr_roughness_weight(alpha.x, bitcast<f32>(route.w));
+  let coat_route_weight = sssr_roughness_weight(alpha.y, bitcast<f32>(route.w));
+  reflection_response = vec4f(select(vec3f(0.0), base_response * base_route_weight, selected_base), select(0.0, coat_response_ao * coat_route_weight, selected_coat));
+  reflection_baseline = select(vec3f(0.0), radiance * base_response * base_route_weight, selected_base) + select(vec3f(0.0), coat_radiance_ao * coat_route_weight, selected_coat);
   reflection_flags = 1u | select(0u, 2u, selected_base) | select(0u, 4u, selected_coat);
   if (lighting_mode == 2u) {
     reflection_response = vec4f(0.0);

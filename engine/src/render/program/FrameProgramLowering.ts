@@ -5,6 +5,7 @@ import { PHYSICAL_LIGHTING_DIAGNOSTICS } from "../environment/PhysicalEnvironmen
 import { AO_PROFILES } from "../ao/AmbientOcclusionSettings.js";
 import { beginNativeRenderPass } from "../../devtools/NativeScopes.js";
 import { isSssrProfile, sssrReceiverStride } from "../reflections/SssrAbi.js";
+import { screenSpaceReflectionsMaxAlpha } from "../reflections/ScreenSpaceReflectionsSettings.js";
 import {
   isSssrDebug,
   sssrDiagnosticMode,
@@ -1169,7 +1170,7 @@ function compileSceneGraph(
             ? undefined
             : {
                 receivers: resources.get(reflectionSurface) as GPUBuffer,
-                maxAlpha: frame.screenSpaceReflections.maxRoughness ** 2,
+                maxAlpha: screenSpaceReflectionsMaxAlpha(frame.screenSpaceReflections),
                 lobeCount: request.reflectionProfile === "base" ? 1 : 2
               },
         visibility: texture(result.frame.visibilityKey),
