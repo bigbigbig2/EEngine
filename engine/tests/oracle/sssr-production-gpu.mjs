@@ -47,7 +47,11 @@ const microVisibility = (bent, light, visibility) =>
           0.1) /
           Math.sqrt(1.0000001 - visibility)
       );
-export async function runSssrProductionGpuOracle() {
+export async function runSssrPhase12ProductionGpuOracle() {
+  return runSssrProductionGpuOracle({ phase12: true });
+}
+
+export async function runSssrProductionGpuOracle(options = {}) {
   const adapter = await navigator.gpu.requestAdapter({
     powerPreference: "high-performance",
     featureLevel: "core"
@@ -115,6 +119,7 @@ export async function runSssrProductionGpuOracle() {
   for (let i = 0; i < 49; i++) env.set([0.4, 0.2, 0.1, 1], i * 4);
   image.source = env.buffer;
   scene.lights.environment = Texture.from(image);
+  scene.physical_environment.setSource("authored");
   const camera = new PerspectiveCamera();
   let currentScene = scene,
     captured,
@@ -230,7 +235,7 @@ export async function runSssrProductionGpuOracle() {
       let lobe = 0;
       owner.dispatchCommon = function (...args) {
         originalCommon.apply(owner, args);
-        if (captureQueues && args[1] === "classify") {
+        if (captureQueues && ["intersect", "intersectAir", "intersectCloud"].includes(args[1])) {
           const set = owner.pending.set;
           const rays = device.createBuffer({
             size: set.capacity.rayBytes,
@@ -357,7 +362,7 @@ export async function runSssrProductionGpuOracle() {
           const error = Math.abs(r[12 + c] - expected[c]);
           check(
             error < Math.max(2 ** -14, Math.abs(expected[c]) * 0.004),
-            "authored baseline differs from selected W"
+            `authored baseline differs from selected W at ${p}/${c}: ${r[12 + c]} expected ${expected[c]}`
           );
           maxBaselineError = Math.max(maxBaselineError, error);
         }
@@ -572,6 +577,38 @@ export async function runSssrProductionGpuOracle() {
       background,
       energy: await inspectEnergy()
     });
+    if (options.phase12) {
+      ground.clearcoat_factor = 0;
+      await tick();
+      check(
+        reflectionInput.lobeCount === 1 && captured.reflections.lobeCount === 1,
+        "zero publication removes the Coat resource domain"
+      );
+      await inspectEnergy();
+      ground.clearcoat_factor = 0.7;
+      abortAfter = true;
+      let rejected = false;
+      try {
+        await tick();
+      } catch (error) {
+        rejected = String(error).includes("SSSR after-encode abort");
+      }
+      check(
+        rejected && renderer._defaultViewState.reflection.active.capacity.lobeCount === 1,
+        "aborted Coat expansion retains the submitted base-only owner"
+      );
+      await tick();
+      check(
+        reflectionInput.lobeCount === 2 && captured.reflections.lobeCount === 2,
+        "retry publishes the complete Coat owner"
+      );
+      await inspectEnergy();
+      renderer.resize(67, 51);
+      await tick();
+      check((await read("corrected")).every(Number.isFinite), "resized complete HDR is finite");
+      results.push({ name: "publication-zero-coat-expand-abort-retry-resize", passed: true });
+      return { ok: true, results, errors };
+    }
     const previewH = await read("H"),
       previewFinal = await read("corrected");
     const preview = new OffscreenCanvas(130, 49),
@@ -1227,8 +1264,8 @@ export async function runSssrProductionGpuOracle() {
     observation.staging.unmap();
     check(counters[0] <= 1920 * 1080 && counters[1] <= 240 * 135, "1080p full work capacity");
     check(
-      observation.dispatches === 20,
-      "two fixed-rate lobe chains plus full depth/noise/work prepare/finish"
+      observation.dispatches === 19,
+      "two fixed-rate lobe chains with Base classification fused into work prepare"
     );
     check(
       reflectionOwner.allocatedBytes < reflectionOwner.reservedBytes,

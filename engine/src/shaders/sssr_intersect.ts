@@ -112,6 +112,7 @@ fn sssr_media_segment(origin: vec3f, direction: vec3f, maximum: f32) -> CloudOpt
 @group(1) @binding(5) var raw: texture_storage_2d<rgba16float, write>;
 @group(1) @binding(6) var ray_length: texture_storage_2d<r32float, write>;
 @group(1) @binding(7) var<storage, read_write> debug_values: array<f32>;
+@group(1) @binding(20) var environment_sampler: sampler;
 ${
   air
     ? `
@@ -312,7 +313,7 @@ fn main(@builtin(workgroup_id) group: vec3u, @builtin(num_workgroups) groups: ve
     }
 
   }
-  var environment_radiance = sample_native_environment_mip(environment, world_direction, 0u) * current_exposure[0];
+  var environment_radiance = sample_native_environment_atlas_mip(environment, environment_sampler, world_direction, 0u) * current_exposure[0];
   ${
     clouds
       ? `if confidence < 1.0 && fog_enabled() {

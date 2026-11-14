@@ -56,7 +56,7 @@ ${
 @group(0) @binding(10) var higher_order: texture_3d<f32>;
 @group(0) @binding(11) var lut_sampler: sampler;
 `
-    : ""
+    : "@group(0) @binding(11) var lut_sampler: sampler;"
 }
 ${
   oit
@@ -102,12 +102,12 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
     if (settings.x == 2.0) {
       let roughness = clamp(settings.z, 0.0, 1.0);
       let lod = (1.0 - (1.0 - roughness) * (1.0 - roughness)) *
-        f32(textureNumLevels(source_environment) - 1u);
+        f32(native_environment_max_mip(source_environment));
       let low = u32(floor(lod));
-      let high = min(low + 1u, textureNumLevels(source_environment) - 1u);
+      let high = min(low + 1u, native_environment_max_mip(source_environment));
       // Authored texture and current native environment are linear Rec.709.
-      let radiance = mix(sample_native_environment_mip(source_environment, direction, low),
-        sample_native_environment_mip(source_environment, direction, high), fract(lod));
+      let radiance = mix(sample_native_environment_atlas_mip(source_environment, lut_sampler, direction, low),
+        sample_native_environment_atlas_mip(source_environment, lut_sampler, direction, high), fract(lod));
       result = eengine_linear_rec709_to_rec2020(radiance * settings.y * exposure);
     }
     ${
@@ -377,9 +377,12 @@ export class EnvironmentResolvePass {
       buffer(2, "uniform"),
       buffer(3, "uniform"),
       buffer(4, "read-only-storage"),
-      texture(5, "unfilterable-float"),
+      texture(5, "float"),
       { binding: 6, visibility: 4, storageTexture: { format: "rgba16float", access: "write-only" } }
     ];
+    if (!physical) {
+      entries.push({ binding: 11, visibility: 4, sampler: { type: "filtering" } });
+    }
     if (physical) {
       entries.push(
         buffer(7, "uniform"),
@@ -514,6 +517,8 @@ export class EnvironmentResolvePass {
           { binding: 10, resource: resolveTextureView(resources.get(data.higherOrder!)) },
           { binding: 11, resource: this.sampler }
         );
+      } else {
+        entries.push({ binding: 11, resource: this.sampler });
       }
       if (data.clouds)
         entries.push(

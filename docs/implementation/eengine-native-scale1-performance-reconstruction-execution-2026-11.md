@@ -15,22 +15,22 @@ verifies:
 
 # 原生比例 1.0 性能重构：执行计划
 
-2026-11-14；设计与源码基线见[设计](../design/eengine-native-scale1-performance-reconstruction-2026-11.md)。本轮用户请求为设计重构方案和执行步骤，**生产实现尚未启动，各单元均未通过**。本文不把规划写成完成状态，不自动连续实施多个大模块。
+2026-11-14；设计与源码基线见[设计](../design/eengine-native-scale1-performance-reconstruction-2026-11.md)。用户授权重新设计并连续实施第一、二阶段；已完成有效子范围与集中验证，P01局部缓存经过两种具体实现负收益后撤出生产，第一阶段不能宣称完整关闭。实际近期结果以本文第8节为准；停在下一VSM/Weather大模块边界，不把正确性通过等同全部性能目标达成。
 
 ## 1. 执行顺序与模块边界
 
 | 顺序 | 单元 | 实际交付/切换 | 状态 |
 | --- | --- | --- | --- |
 | 0 | B0 原生基线 | 固定 scale 1、完整场景与真实效果；保存当前图、参数、资源与短 GPU 样本 | Bistro已采集，按用户要求缩减并停止；见本机报告，非全部场景/生命周期资格 |
-| 1 | N1.1 提前 Tile 产品 | 从 NativeSurface 的 late binding state 分离 bins；最终 Visibility 后发布，Surface 不再重编码 | 已设计，未实施 |
-| 2 | N1.2 16 槽局部恢复 | 完整 key 字典、一次/槽几何恢复、完整 overflow 求值、needs 窄化 | 已设计，未实施 |
-| 3 | N1.3 opaque 方向光阶段 | 先以全率 r32 校核完整 VSM kernel、Surface 删除 opaque 内联阴影绑定 | 已设计，未实施 |
-| 4 | N1.4 环境采样与方向光场 | gutter mip atlas、全部直接 consumer、联合 rgba16 方向光产品/太阳原纹理采样、有界 SkySet pool | 已设计，未实施 |
-| 5 | N1 集中关闭 | Surface+Shadow+IBL 组合完整数值/生命周期/原生成本；给出实际剩余瓶颈 | 未运行；第一个大模块边界 |
-| 6 | N2 SSSR | 窄候选一次加载、Base classify 融合、编译能力选择 base、动态 lobe 生命周期 | 目标已定，开工时细化资源 ABI |
+| 1 | N1.1 提前 Tile 产品 | 从 NativeSurface late binding分离bins；最终Visibility后发布，Surface不重复编码 | 已切换；每extent/publication至多8个真实资源角色bindings，fence/abort/retry/device loss合同与真实Renderer通过 |
+| 2 | N1.2 16 槽局部恢复 | 完整key、完整miss、能力缩容、needs窄化 | 代表扫描/hash均正确但完整着色负收益，已删除生产缓存及容量变体；needs窄化保留；P01未完成，禁止将撤回称作优化成功 |
+| 3 | N1.3 opaque 方向光阶段 | 先以全率 r32 校核完整 VSM kernel、Surface 删除 opaque 内联阴影绑定 | 实现尝试后撤回生产切换；跳过独立r32校核，不能据此否决所有mask方案 |
+| 4 | N1.4 环境采样与方向光场 | gutter mip atlas、全部直接consumer、fenced SkySet pool | atlas实际producer/consumer、旧图scratch退休、有界pool完成；联合方向光未重启，Solar buffer保留；过滤适配非bitwise，见数值边界 |
+| 5 | N1 集中关闭 | Surface/IBL成本、生命周期、原生画面与剩余瓶颈 | 本机最终Surface降10.8%，但P01/P02未关闭；不能称原N1全完成 |
+| 6 | N2 SSSR | 窄候选一次加载、Base classify融合、publication能力选择base、动态lobe生命周期 | 两阶段授权范围完成；真实packed数值、队列/HDR、参数0→非0、abort/retry/resize通过，静态SSSR降27.1% |
 | 7 | N3 VSM | opaque receiver 合流→dirty 层次选择→独立关闭 stream/chunk 重组 | 目标已定；N3.3 stream 上界需开工设计 |
 | 8 | N4 Weather | prefix→主视线消费者→云终点细化与时域→反射介质消费 | 目标已定；独立大模块 |
-| 9 | N5 FSR/AO/输出 | 权重/SPD/LUT、AO transform+halo+consumer reconstruction、terminal fusion | 子单元分别关闭 |
+| 9 | N5 FSR/AO/输出 | 权重/SPD/LUT、AO transform+halo+consumer reconstruction、terminal fusion | 精确权重与三层SPD提前完成；LUT/f16、AO和output未实施 |
 | 10 | I0 原生组合资格 | 同条件 scale 1 GPU/CPU P50/P95、图像、峰值和运动 | 最终集中运行 |
 | 后续 | S0 分辨率档位 | 依据新基线设计 0.7/0.5，不记入前面收益 | 延后，未设计细案 |
 
@@ -38,7 +38,7 @@ verifies:
 
 ## 2. B0：有界建立基线，随后连续实现
 
-2026-11-14实际结果见[Bistro本机重构前基线](../performance/2026-11-14-bistro-native-before/README.md)。用户要求一轮并停止长测：报告只使用各输入第0轮；七组切片取消，道路中断缺最终释放账本，不冒称通过。N1生产实现仍未开始。后续性能对比使用该报告的本机Release与相机，不自动重复三轮完整矩阵。
+2026-11-14实际结果见[Bistro本机重构前基线](../performance/2026-11-14-bistro-native-before/README.md)。用户要求一轮并停止长测：报告只使用各输入第0轮；七组切片取消，道路中断缺最终释放账本，不冒称通过。后续性能对比使用该报告的本机Release与相机，不自动重复三轮完整矩阵。
 
 使用已有 performance/validation 工具，不新建 profiling framework：
 
@@ -164,4 +164,76 @@ N1.4 的方向光场 fp16/硬件过滤是本设计已明确的数值适配，先
 - 已重新核对当前相关 producer/consumer 和 NativeSurface/SSSR/VSM/Fog/FSR 热路径。
 - 已研究固定 Wicked、Godot、AMD 源码及当前本地算法闭包；研究快照与 SHA-256 位于 `.local/native-performance-design-2026-11-14/reference/manifest.json`。来源声明见设计和既有 porting ledger 的本轮条目。
 - 已将 scale 1 优先、主要结构改动、单元切换及删除范围落实为本设计/执行对。
-- 尚未修改生产 renderer、运行新 GPU benchmark 或宣称任何净提速。后续源代码 implementation 从 B0/N1 开始。
+- 上述条目是设计轮事实；后续实现与失败状态以第7节和第1节状态表为准，不能继续引用为“当前未开工”。
+
+## 7. N1首次实现与负收益（2026-11-14）
+
+基线提交为`fca96b17`；本节保留第一轮失败，不代表最终生产状态。GPU采集保持同Release、1920×1080、scale1、门前固定pose；每个revision仅一轮，不是多轮统计资格。
+
+| 状态 | Command Mean/P95 ms | Surface kernel mean ms | 新方向光 mean ms | 普通提交/s |
+| --- | ---: | ---: | ---: | ---: |
+| 优化前第0轮 |40.621 /41.157|15.023（Surface stage含bins为15.431）|无|24.69|
+| 联合方向光+缩窄局部缓存+atlas尝试 front-r3 |41.370 /41.943|13.569|2.434|约24.08|
+| 首次撤回方向光后的旧组合 front-final |42.778 /43.254|17.453|无|约23.52|
+
+原始数据在`.local/validation/bistro-n1-after-2026-11-14/`；`front`与`front-r3`、`front-final`保留完整窗口，`front-r2`的scope ID冲突失败保留。当前组合比基线Command均值约增加5.3%，没有达到研发目标。不能将联合尝试中的Surface下降单独作为收益，也不能用不同revision的差值当严格孤立方向光A/B。当前组合errors/sourceChanged为空，资源与Geometry释放账本为0，但不证明完整图像或算法数值等价。
+
+本次执行偏离：未先完成N1.3的r32独立数值校核就接RGBA16联合场；没有完成N1.2要求的16/17/64-key独立GPU验证、无收益成本卡和能力缩容；N1.1仍每帧构造bindings，Surface轮换身份仍重建state；atlas保留中间filtered/diffuse资源；pool只覆盖部分回收，mapped uniforms仍分配。上述属于实际未完成，不归为“只欠最终集成”。
+
+该旧revision的11项Surface合同通过、typecheck/build:test通过不提升性能资格。旧`native-surface-resource-profile`因退休ABI模块缺失未进入执行；`native-surface-product-production`进入真实生产绘制后停在历史硬编码concurrency16断言（当前队列4），未改生产并发或放宽断言冒称通过。此后已获第一、二阶段连续实施授权，实际新结果如下；旧失败不追认为已修复。
+
+## 8. 第一、二阶段连续实施（重新授权）
+
+### 8.1 实际生产切换
+
+- `NativeExecutionTiles`独立拥有bins/Seed settings与提前编码，lowering在最终Visibility后发布，Surface只读。每allocation有限8组bindings、Surface有限8组资源角色；role复用不重建pipeline/profile，settings只上传新值。多次复用同一snapshot的退休由逐次fence计数保留，abort不发布、resize/scene release/device loss按真实owner清理。
+- `surface_geometry_completion`只移除program无需求的UV/color/uv2字段；position/normal/tangent及所有插值、显式导数保持现有精度。**mixed Tile缓存的两种实现已移除**，只有既有uniform primitive广播；没有保留隐藏开关、旧新owner混接或测试专用fallback。
+- `PhysicalSkyIblResources`直接运行完整GGX/diffuse核写gutter atlas；authored原filtered/diffuse图在pack后只作scratch，GPU完成退休。Surface、SSSR intersect、EnvironmentResolve全部filtered consumer硬件过滤；raw radiance仍为SurfelGI真实产品。SkySet总角色上界16、完成fence后pool最多4，未完成/取消job销毁；每set各mip/stage uniform复用，urgent多分块不会别名覆盖。
+- SSSR候选四个窄读后局部support/tie-break，最终receiver只读一次；Base分类/完整初始化/队列compaction并入prepare。publication输入能证明Coat为0才选择base24B/pixel；参数非0重建相应profile，未知图保留Coat，非GPU读回控制。Coat真实存在时保留完整独立分类/trace/history链。
+- FSR精确4横/4纵Lanczos权重提取；真实消费三层Shading SPD一个dispatch、5120B shared，FP32归约留片上，删除三层FP32 scratch纹理与后续无消费者层。保留原加法次序/NPOT clamp/half输出边界；未开启polynomial/LUT/f16。
+
+### 8.2 集中验证与失败保留
+
+- `npm run typecheck --prefix engine`、fresh `build:test`通过；Surface/SSSR 18项合同通过，包含同一role重复退休的未完成fence、abort/resize/release/device loss。
+- `native-phase12`最终14项真实GPU检查通过：rate1/2、base/base-coat、空/混合NPOT候选packed Surface逐word一致，Base rays/counts与独立CPU选择一致；atlas1×1/7×7/16×16每组1024方向和fractionalLOD；物理GGX roughness0/0.4/1的interior/gutter逐half一致。此前缓存16项完整key/碰撞/17/64-key溢出控制通过，但该代码已因性能失败删除，不再计入最终14项。
+- `sssr-algorithm`8组通过（时域身份/曝光、abort/rate切换、skinny resize、能量、GGX/depth/hit）；`sssr-phase12-production`短真实Renderer通过：6370个Base/Coat队列像素精确覆盖、HDR replacement、Coat参数0→0.7、encode后abort、retry及resize。原完整`sssr-production`暴露了关闭physical环境却准备air变体的问题，已修复实际profile接线；fixture补显式authored source并把Base队列观测迁至intersect入口，不放宽画质断言。完整长oracle未重跑，不声称全项通过。
+- FSR frozen GPU products：SPD12组所有3层RG16误差0；accumulate24组误差0。`view-geometry-coverage`最终真实Renderer130实例/4视图覆盖、镜像尺度、depth/HDR通过。`weather-m3`完整IBL发布、分阶段未完成不可见、历史/abort通过。未为之后不影响这些内核的修改反复重跑全部GPU检查，各原件保留source/build identity。
+- atlas硬件bilinear不是bitwise：0～约8 HDR测试范围，最大绝对误差1×1为2.98e-8、NPOT7为0.016581、16为0.021787；oracle以0.04作该fixture的绝对误差预算，不是任意HDR/跨设备的解析误差保证。固定Bistro前后及道路端点截图目视无明显缺几何/黑块/接缝；不是完整运动差分或全材质画质资格。
+- 原始失败与短测保存在`.local/phase12-*.json`；WGSL hash表达式首次缺括号编译失败保留，修复后真实GPU通过；hash最终仍负收益，不以编译通过留热路径。
+
+### 8.3 一轮原生结果：有净收益，但未达总体目标
+
+保持与[B0](../performance/2026-11-14-bistro-native-before/README.md)相同机器、Release `0cdefe8e…a8b29`、1920×1080/DPR1/renderScale1、固定pose/6.4m道路、FSR+jitter、AO Fast、SSSR low-rate/maxRoughness0.6、Stable-PCF/SSE4/曝光5；没有关闭额外效果或改ray预算。每revision每输入一轮；为处理真实负收益发生了两次局部纠偏，不是三轮统计采样。最终道路只做timestamp replay，不重复已验证不变的重型census或20s普通移动窗口；因此没有新道路normal FPS/CPU，不能用capture开销窗口替代。
+
+| 输入 | 原GPU Mean/P95 ms | 最终GPU Mean/P95 ms | Mean变化 |
+| --- | ---: | ---: | ---: |
+| 门前静止，128帧 |40.621 /41.157|35.753 /36.045|-12.0%（-4.868ms）|
+| 道路慢速，640帧 |40.957 /42.205|36.334 /37.749|-11.3%|
+| 道路快速，256帧 |41.462 /43.188|36.399 /38.076|-12.2%|
+
+| 门前owner/host | 原值 | 最终值 | 解释 |
+| --- | ---: | ---: | --- |
+| Surface kernel |15.023ms|13.404ms|-10.8%；没有P01 mixed cache收益；atlas/needs/数据流联合结果，不分摊为单项因果 |
+| SSSR完整stage |10.431ms|7.609ms|-27.1%；真实Base ray数均511538.375、Coat=0，不是减少反射预算 |
+| FSR3完整stage |4.384ms|4.228ms|-3.6%；权重/SPD子范围小收益，不宣称整个FSR减半 |
+| render同步CPU P50/P95 |3.380 /8.000ms|2.115 /5.730ms|角色状态/绑定联合结果，不等于全部CPU busy或单独prepare函数 |
+| 普通提交/s |24.69|28.15|不是display FPS；+约14.0% |
+| 资源账本整会话peak |1066092100B|1022344016B|约-41.72MiB；包含startup/profiler/readback，非纯稳定显存，driver数字另看原件 |
+
+早期bins现归visibility stage，不能用Surface stage从15.431→13.421简单当纯Surface同口径下降；表内采用kernel scope193。有效覆盖均2045356.125，约98.64%，静止dirty=0。旧`surface.audit.recoveryEvaluations`是广播预测器，不是缓存实际counter；最终缓存已移除，不拿试验期间相同计数冒称减少恢复。
+
+最终静止/道路errors与sourceChanged均空，1024个timestamp帧完整，camera FrameKey join缺失0，outbound/return/两端stop均覆盖。两会话release后的Geometry/resources均0；道路before缺释放账本的旧事实仍保留。采集源指纹、条件、温度/时钟/driver、截图与最小离线summary在`.local/validation/bistro-phase12-2026-11-14/{front-final,road-final}/`和`summary.json`，不将原始大JSON提交。
+
+### 8.4 P01明确失败与下一边界
+
+| 同输入试验 | Command Mean ms | Surface Mean ms | 处理 |
+| --- | ---: | ---: | --- |
+| 代表lane线性寻找完整key |39.651|17.383|正确，但Surface慢于B0；管理/共享live state不能忽略 |
+| 单次hash/atomicMin直接映射 |50.250|28.158|更差；没有自旋/线性扫描仍慢，不能只怪O(64)查找 |
+| 删除mixed缓存后的最终生产 |35.753|13.404|保留early Tile/role/needs/atlas与第二阶段，缓存代码移除 |
+
+两种缓存负收益是本机完整kernel事实；没有register counter，原因只限定为需要进一步隔离的shared/private payload复制、barrier、分歧与大核live-state/编译器调度，不虚构精确spill。试验patch保存在`.local/phase12-rejected-hash-cache.patch`；Git只保留最终单一生产路径，不新建生产A/B。
+
+**结论不是“报告大部分被pass”**：十二项逐条裁决已写设计第2节；P01/P02仍是真实未关闭，P03/P04、P05/P06、P08/P10/P11剩余继续保留。此次约12%未达到25%～35%总体研发目标。下一优先级是重新按当前13.4ms Surface拆明恢复/属性/内联光照live-state的原子闭包，同时启动授权后的VSM receiver/dirty工作生成；天气主视线prefix与云逐像素时域独立大改，AO/联合深度/终端随后。Q1粗糙反射淡出或donor LUT/f16仍可在scale1独立授权，不必等0.7/0.5，不混入本次同条件成绩。本轮停止，不自动开N3/N4。
+
+本轮复用：Wicked固定df44c3d/MIT的uniform/divergent Tile组织为Reference，已移除的代表lane缓存为Local试验；AMD固定c6efa6bf/MIT的SSSR classify压缩和完整边界为Reference，保留本地fixed-rate选中语义，不冒称启用variance donor；FSR沿用已移植SDK1.1.4的SpdReduce4与精确Lanczos表达，片上调度/不变量提取为Local适配。既有Forge/DAIS插值、Filament预滤波和oct折叠来源不变。实际source→owner→consumer及未覆盖项见[既有来源账本](../porting/renderer.md#native-scale1-performance-design-20261114)，不扩大donor adoption或跨硬件声明。

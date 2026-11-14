@@ -157,6 +157,7 @@ export class SssrRuntime {
   private readonly noiseTables: GPUBuffer;
   private readonly noise: GPUTexture;
   private readonly dummyDiagnostic: GPUBuffer;
+  private readonly environmentSampler: GPUSampler;
   private readonly commonLayout: GPUBindGroupLayout;
   private readonly initializationFence: Promise<void>;
   private pipelines!: Record<Stage, GPUComputePipeline>;
@@ -195,6 +196,7 @@ export class SssrRuntime {
       this.pipelines = programs.pipelines;
     }
     this.memory = resolveSssrMemorySettings(memory);
+    this.environmentSampler = device.createSampler({ minFilter: "linear", magFilter: "linear" });
     void device.lost.then(() => {
       this.lost = true;
       this.abort();
@@ -307,7 +309,12 @@ export class SssrRuntime {
           storage(1, false),
           sampled(2, "unfilterable-float"),
           sampled(3, "uint"),
-          storage(4, true)
+          storage(4, true),
+          storage(5, true),
+          storage(6, true),
+          output(7, "rgba16float"),
+          output(8, "r32float"),
+          storage(9, true)
         ],
         false
       ],
@@ -334,7 +341,8 @@ export class SssrRuntime {
           sampled(4),
           output(5, "rgba16float"),
           output(6, "r32float"),
-          storage(7, true)
+          storage(7, true),
+          { binding: 20, visibility: GPUShaderStage.COMPUTE, sampler: { type: "filtering" } }
         ],
         true
       ],
@@ -350,6 +358,7 @@ export class SssrRuntime {
           output(5, "rgba16float"),
           output(6, "r32float"),
           storage(7, true),
+          { binding: 20, visibility: GPUShaderStage.COMPUTE, sampler: { type: "filtering" } },
           uniform(8),
           sampled(9),
           sampled(10, "float", "3d"),
@@ -370,6 +379,7 @@ export class SssrRuntime {
           output(5, "rgba16float"),
           output(6, "r32float"),
           storage(7, true),
+          { binding: 20, visibility: GPUShaderStage.COMPUTE, sampler: { type: "filtering" } },
           uniform(8),
           sampled(9),
           sampled(10, "float", "3d"),
@@ -419,7 +429,8 @@ export class SssrRuntime {
           let pending = this.stagePreparation.get(stage);
           if (!pending) {
             const layout = this.device.createBindGroupLayout({
-              label: `SSSR/${stage} products`, entries: bindings
+              label: `SSSR/${stage} products`,
+              entries: bindings
             });
             this.stageLayouts.set(stage, layout);
             pending = PipelineCompilationQueue.forDevice(this.device).run(() =>
@@ -429,7 +440,7 @@ export class SssrRuntime {
                   bindGroupLayouts: common ? [this.commonLayout, layout] : [layout]
                 }),
                 compute: {
-                  module: this.device.createShaderModule({label: `SSSR/${stage}`, code}),
+                  module: this.device.createShaderModule({ label: `SSSR/${stage}`, code }),
                   entryPoint: "main"
                 }
               })
@@ -589,7 +600,6 @@ export class SssrRuntime {
     if (
       input.environment.format !== "rgba16float" ||
       input.environment.sampleCount !== 1 ||
-      input.environment.width !== input.environment.height ||
       input.environment.depthOrArrayLayers !== 1 ||
       (input.environment.usage & GPUTextureUsage.TEXTURE_BINDING) === 0
     ) {
@@ -910,6 +920,9 @@ export class SssrRuntime {
       // The graph consumer owns this transient output; initialize all pixels.
       encoder.clearBuffer(input.diagnostic.buffer, 0, set.capacity.pixels * 4);
     }
+    const diagnostic = input.diagnostic?.buffer ?? this.dummyDiagnostic;
+    const debug = { buffer: diagnostic, size: input.diagnostic ? set.capacity.pixels * 4 : 4 };
+    encoder.clearBuffer(set.counts);
     this.dispatch(
       encoder,
       "workPrepare",
@@ -918,31 +931,36 @@ export class SssrRuntime {
         { buffer: input.receivers, size: set.capacity.receiverBytes },
         set.depthViews[0]!,
         this.view(input.identity),
-        { buffer: set.surfaces[write] }
+        { buffer: set.surfaces[write] },
+        { buffer: set.rays },
+        { buffer: set.counts },
+        this.view(set.raw),
+        this.view(set.rayLength),
+        debug
       ],
       set.capacity.workWidth,
       set.capacity.workHeight
     );
-    const diagnostic = input.diagnostic?.buffer ?? this.dummyDiagnostic;
-    const debug = { buffer: diagnostic, size: input.diagnostic ? set.capacity.pixels * 4 : 4 };
     for (let lobe = 0; lobe < set.capacity.lobeCount; lobe++) {
       const resources = set.lobes[lobe]!;
       const common = this.commonGroup(set, input, lobe);
-      encoder.clearBuffer(set.counts);
-      this.dispatchCommon(
-        encoder,
-        "classify",
-        common,
-        [
-          [0, { buffer: set.rays }],
-          [1, { buffer: set.counts }],
-          [2, this.view(set.raw)],
-          [3, this.view(set.rayLength)],
-          [4, debug]
-        ],
-        set.capacity.tilesX,
-        set.capacity.tilesY
-      );
+      if (lobe !== 0) {
+        encoder.clearBuffer(set.counts);
+        this.dispatchCommon(
+          encoder,
+          "classify",
+          common,
+          [
+            [0, { buffer: set.rays }],
+            [1, { buffer: set.counts }],
+            [2, this.view(set.raw)],
+            [3, this.view(set.rayLength)],
+            [4, debug]
+          ],
+          set.capacity.tilesX,
+          set.capacity.tilesY
+        );
+      }
       this.dispatch(
         encoder,
         "args",
@@ -964,6 +982,7 @@ export class SssrRuntime {
           [5, this.view(set.raw)],
           [6, this.view(set.rayLength)],
           [7, debug],
+          [20, this.environmentSampler],
           ...(input.atmosphere?.clouds
             ? [
                 ...cloudEntries(input.atmosphere.clouds, 13, true),
@@ -1083,8 +1102,14 @@ export class SssrRuntime {
     workgroupSize = 8
   ): void {
     const pipeline = this.pipelines[stage];
+    const layout = this.stageLayouts.get(stage);
+    if (!pipeline || !layout) {
+      throw new Error(
+        `SSSR stage ${stage} was not prepared; available: ${[...this.stageLayouts.keys()].join(",")}`
+      );
+    }
     const group = this.groups.create(this.device, {
-      layout: this.stageLayouts.get(stage)!,
+      layout,
       entries: resources.map((resource, binding) => ({ binding, resource }))
     });
     const pass = beginNativeComputePass(encoder, 184, { label: `SSSR/${stage}` });
@@ -1105,8 +1130,14 @@ export class SssrRuntime {
     offset = 0
   ): void {
     const pipeline = this.pipelines[stage];
+    const layout = this.stageLayouts.get(stage);
+    if (!pipeline || !layout) {
+      throw new Error(
+        `SSSR stage ${stage} was not prepared; available: ${[...this.stageLayouts.keys()].join(",")}`
+      );
+    }
     const group = this.groups.create(this.device, {
-      layout: this.stageLayouts.get(stage)!,
+      layout,
       entries: bindings.map(([binding, resource]) => ({ binding, resource }))
     });
     const pass = beginNativeComputePass(encoder, 185, { label: `SSSR/${stage}` });

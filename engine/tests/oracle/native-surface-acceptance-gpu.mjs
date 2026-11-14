@@ -360,6 +360,7 @@ export async function runCase({
               : entry
         )
       });
+      referenceSurface.tiles.encode(encoder);
       referenceSurface.encode(encoder);
       reference = make(hdrPitch * frame.height);
       encoder.copyTextureToBuffer({ texture: referenceHdr }, { buffer: reference, bytesPerRow: hdrPitch }, [
@@ -417,7 +418,7 @@ export async function runCase({
       const decoded = decodeVisibilityKey([winner[offset], winner[offset + 1]]);
       check(decoded.kind !== "invalid", "Actual Surface emitted an invalid ABI5 winner");
       if (decoded.kind === "empty") return null;
-      const row = decoded.instanceSlot * GPU_FRAME_INSTANCE_STRIDE / 4;
+      const row = (decoded.instanceSlot * GPU_FRAME_INSTANCE_STRIDE) / 4;
       check(row + GPU_FRAME_INSTANCE_STRIDE / 4 <= instanceWords.length, "Winner instance is out of range");
       return {
         instance: decoded.instanceSlot,

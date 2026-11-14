@@ -56,6 +56,28 @@ test("SSSR coat capability uses immutable graph/range proof and retains live zer
   }
 });
 
+test("SSSR publication parameter proof switches zero and nonzero coat without assuming unknown inputs", () => {
+  const graph = new AppearanceGraphBuilder();
+  graph.output(
+    "coatWeight",
+    graph.operation(
+      "multiply",
+      graph.parameter("coat weight", 1, { low: 0, high: 1 }),
+      graph.input("coat map", 1, "geometry", { low: 0, high: 1 })
+    )
+  );
+  const compiled = compileAppearanceGraph(graph.build());
+  assert.equal(appearanceCoatIsAbsent(compiled), false);
+  assert.equal(
+    appearanceCoatIsAbsent(compiled, () => 0),
+    true
+  );
+  assert.equal(
+    appearanceCoatIsAbsent(compiled, () => 0.25),
+    false
+  );
+});
+
 test("SSSR settings are atomic, f32 safe and do not mix strength with signal history", () => {
   assert.equal(defaults.enabled, false);
   assert.equal(defaults.reflectionResolution, "low-rate");

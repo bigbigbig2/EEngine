@@ -1796,13 +1796,16 @@ export class Renderer {
     }
     const initialization = ++state.reflectionInitialization;
     const device = this.device;
+    const physical = this._initializationConfig?.enablePhysicalEnvironment !== false;
     state.reflectionReady = SssrRuntime.create(
       device,
       this._initializationConfig?.screenSpaceReflectionsMemory,
       this._graphics.resource_accounting,
-      scene && (scene.physical_environment.weather.snapshot().enabled || scene.volumetrics.enabled)
+      physical &&
+        scene &&
+        (scene.physical_environment.weather.snapshot().enabled || scene.volumetrics.enabled)
         ? "cloud"
-        : scene && scene.physical_environment.source === "physical"
+        : physical && scene && scene.physical_environment.source === "physical"
           ? "air"
           : "none"
     ).then(

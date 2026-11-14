@@ -8,37 +8,53 @@ import { RESIDENT_SURFACE_READER_WGSL } from "./resident_surface_reader.js";
  * addressing only; shading attributes come from immutable resident geometry,
  * after a winner has been resolved. Named corners avoid private dynamic arrays.
  * geometry_needs is a compile-time consumer dependency mask. */
-export function surfaceGeometryCompletionWgsl(needs?: number): string {
+export function surfaceGeometryCompletionWgsl(needs?: number, narrow = false): string {
   const staged = false;
   const required = (mask: number) => needs === undefined || (needs & mask) !== 0;
   const attributes = (corner: number): string => /* wgsl */ `
-    ${required((1 << 5) | (1 << 11) | (1 << 14)) ? `if (geometry_needs & ((1u << 5u) | (1u << 11u) | (1u << 14u))) != 0u {
+    ${
+      required((1 << 5) | (1 << 11) | (1 << 14))
+        ? `if (geometry_needs & ((1u << 5u) | (1u << 11u) | (1u << 14u))) != 0u {
       let normal = surface_source_vertex_normal(vertex_${corner});
       result.normal.p${corner} = vec4f(normals * normal.xyz, normal.w);
-    }` : ""}
-    ${required((1 << 6) | (1 << 12)) ? `if (geometry_needs & ((1u << 6u) | (1u << 12u))) != 0u {
+    }`
+        : ""
+    }
+    ${
+      required((1 << 6) | (1 << 12))
+        ? `if (geometry_needs & ((1u << 6u) | (1u << 12u))) != 0u {
       let tangent = surface_source_vertex_tangent(vertex_${corner});
       result.tangent.p${corner} = vec4f((transform * vec4f(tangent.xyz, 0.0)).xyz,
         tangent.w * sign(instance.normal_x.w));
-    }` : ""}
+    }`
+        : ""
+    }
     var uv0 = vec2f(0.0);
     var uv1 = vec2f(0.0);
     ${required(1 << 1) ? `if (geometry_needs & (1u << 1u)) != 0u { uv0 = surface_source_vertex_uv(vertex_${corner}, 0u); }` : ""}
     ${required(1 << 2) ? `if (geometry_needs & (1u << 2u)) != 0u { uv1 = surface_source_vertex_uv(vertex_${corner}, 1u); }` : ""}
-    result.uv.p${corner} = vec4f(uv0, uv1);
-    ${required(1 << 3) ? `if (geometry_needs & (1u << 3u)) != 0u {
+    ${!narrow || required((1 << 1) | (1 << 2)) ? `result.uv.p${corner} = vec4f(uv0, uv1);` : ""}
+    ${
+      required(1 << 3)
+        ? `if (geometry_needs & (1u << 3u)) != 0u {
       result.uv2.p${corner} = vec4f(surface_source_vertex_uv(vertex_${corner}, 2u), 0.0, 0.0);
-    }` : ""}
+    }`
+        : ""
+    }
     ${required(1 << 4) ? `if (geometry_needs & (1u << 4u)) != 0u { result.color.p${corner} = surface_source_vertex_color(vertex_${corner}); }` : ""}
 `;
-  const corners = [0, 1, 2].map((corner) => /* wgsl */ `
+  const corners = [0, 1, 2]
+    .map(
+      (corner) => /* wgsl */ `
   let vertex_${corner} = triangle[${corner}u];
   if vertex_${corner} >= count.x { return result; }
   let position_${corner} = surface_source_vertex_position(vertex_${corner});
   if world_needed { result.position.p${corner} = transform * vec4f(position_${corner}, 1.0); }
   let clip_${corner} = instance.object_to_clip * vec4f(position_${corner}, 1.0);
   { ${attributes(corner)} }
-`).join("\n");
+`
+    )
+    .join("\n");
   return /* wgsl */ `
 ${GPU_INSTANCE_RECORD_WGSL}
 ${GPU_FRAME_INSTANCE_WGSL}
@@ -51,9 +67,9 @@ struct GeometryCompletion {
   coefficients: WinnerCoefficients,
   normal: GeometryCorners,
   tangent: GeometryCorners,
-  uv: GeometryCorners,
-  color: GeometryCorners,
-  uv2: GeometryCorners,
+  ${!narrow || required((1 << 1) | (1 << 2)) ? "uv: GeometryCorners," : ""}
+  ${!narrow || required(1 << 4) ? "color: GeometryCorners," : ""}
+  ${!narrow || required(1 << 3) ? "uv2: GeometryCorners," : ""}
   position: GeometryCorners,
   world_plane: vec4f,
 }

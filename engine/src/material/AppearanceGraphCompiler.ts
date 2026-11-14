@@ -65,11 +65,7 @@ export interface AppearanceProductRoot {
   readonly coordinateDomains: readonly string[];
   readonly filter: "constant" | "affine" | "nonlinear";
   readonly kind:
-    | "constant"
-    | "source-program"
-    | "static-bake-candidate"
-    | "dynamic-cache-program"
-    | "per-target";
+    "constant" | "source-program" | "static-bake-candidate" | "dynamic-cache-program" | "per-target";
   readonly operationCost: number;
   readonly parameters: readonly string[];
   readonly dynamicInputs: readonly string[];
@@ -87,9 +83,12 @@ export interface CompiledAppearanceGraph {
   readonly products: readonly AppearanceProductRoot[];
 }
 
-/** Immutable code/range proof only. A currently zero live parameter remains
- * coat-capable; numeric edits must not silently outgrow a base-only PSO. */
-export function appearanceCoatIsAbsent(graph: CompiledAppearanceGraph): boolean {
+/** Code/range proof, optionally specialized to an immutable publication's
+ * parameters. Parameter edits must publish the matching physical profile. */
+export function appearanceCoatIsAbsent(
+  graph: CompiledAppearanceGraph,
+  parameter?: (name: string) => number | undefined
+): boolean {
   const output = graph.outputs.coatWeight;
   if (output === undefined) {
     return true;
@@ -97,8 +96,40 @@ export function appearanceCoatIsAbsent(graph: CompiledAppearanceGraph): boolean 
   if (output.length !== 1) {
     return false;
   }
-  const root = graph.instructions[output[0]!]!;
-  return (root.kind === "constant" && root.value === 0) || (root.range?.low === 0 && root.range.high === 0);
+  const known = new Map<number, number | undefined>();
+  const evaluate = (slot: number): number | undefined => {
+    if (known.has(slot)) {
+      return known.get(slot);
+    }
+    const instruction = graph.instructions[slot]!;
+    let value: number | undefined;
+    if (instruction.kind === "constant") {
+      value = instruction.value;
+    } else if (instruction.kind === "parameter" && parameter) {
+      value = parameter(instruction.parameter!) ?? instruction.value;
+    } else if (instruction.range?.low === 0 && instruction.range.high === 0) {
+      value = 0;
+    } else if (instruction.kind === "operation") {
+      const argumentsKnown = instruction.args.map(evaluate);
+      if (argumentsKnown.every((argument) => argument !== undefined)) {
+        value = evaluateAppearanceOperation(instruction.op!, argumentsKnown as number[]);
+      } else if (instruction.op === "multiply" && argumentsKnown.some((argument) => argument === 0)) {
+        const bounded = instruction.args.every((argument) => {
+          const range = graph.instructions[argument]!.range;
+          return (
+            known.get(argument) !== undefined ||
+            (range !== undefined && Number.isFinite(range.low) && Number.isFinite(range.high))
+          );
+        });
+        if (bounded) {
+          value = 0;
+        }
+      }
+    }
+    known.set(slot, value);
+    return value;
+  };
+  return evaluate(output[0]!) === 0;
 }
 
 export interface CompiledAppearanceProductRead {

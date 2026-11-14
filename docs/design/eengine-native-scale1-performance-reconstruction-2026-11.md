@@ -17,17 +17,32 @@ verifies:
 
 # 原生比例 1.0 的性能重构设计
 
-2026-11-14，设计基于 HEAD `1c8fce3691c810c999f83f799551c8e9a59bac13`。本文定义本轮性能模块的目标；实现状态只读[执行计划](../implementation/eengine-native-scale1-performance-reconstruction-execution-2026-11.md)。生产代码尚未切换。全局约束继续使用 [Native Shading 母稿](../architecture/native-shading.md)；其他效果模块的算法语义和已发现失败继续归其原 owner。
+2026-11-14，最初设计基于 HEAD `1c8fce3691c810c999f83f799551c8e9a59bac13`。本文定义本轮性能模块的目标；当前生产切换、负收益及验证状态只读[执行计划](../implementation/eengine-native-scale1-performance-reconstruction-execution-2026-11.md)。全局约束继续使用 [Native Shading 母稿](../architecture/native-shading.md)；其他效果模块的算法语义和已发现失败继续归其原 owner。
 
 ## 1. 本轮决策
+
+### 2026-11-14修订：第一、二阶段的实际授权边界
+
+以本节替换下文旧施工顺序的近期优先级，不将原N1各子项机械作为后续SSSR的启动前置。用户已连续授权实施以下两个阶段，完成后停在VSM/Weather下一大模块边界。内部与输出保持scale1；原负收益样本保留，不将接线量当成绩。
+
+| 阶段 | 生产闭包 | 对应报告 | 质量与验收 |
+| --- | --- | --- | --- |
+| 第一阶段：Surface与环境数据流纠偏 | 早期Tile生产和唯一背景Seed writer；稳定extent与有限资源角色bindings复用；完整key局部恢复实际施工与完整着色成本审查；gutter atlas全部真实消费者/中间资源退休与fenced pool | P01、P11的Surface部分、P12 | 保留恢复/插值/材质数学；硬件双线性为明确数值适配。P01两种组织均真实负收益，已撤出生产，不能称阶段全部完成；Surface/VSM内联仍为唯一生产路径 |
+| 第二阶段：SSSR准备/工作生成与FSR热核 | 四个窄候选一次加载；同support/tie-break；Base分类融合准备；编译可证明无coat时base物理布局；精确history横纵权重提取；实际消费三层Shading SPD片上归约 | P07、P09 | 不删trace/hit/reprojection/denoiser；相同roughness预算的结构结果先独立报告，不以降低scale或SSR阈值充数 |
+
+本轮允许的数值适配是IBL硬件双线性；尚未闭合donor数值与画面对照的Lanczos LUT/f16、粗糙反射淡出、AO新权重不以“Q0”偷偷开启。它们不被否决：列为紧接第二阶段的显式Q1单元，可独立于未来大模块启动。粗糙反射淡出需要同步修订receiver选择与最终correction混合，不能只减ray留下原baseline扣减。
+
+原N1.3独立方向光没有按r32独立校核施工，本轮先消掉局部恢复、软件过滤和CPU组装税；不重复搬一次全率产品就声称register问题已解决。N3的receiver合流/dirty前置/stream、N4的主视线prefix/逐像素云时域、N5的AO/输出继续保留。P10单列联合深度生产研究：主HZB的RG16保守界、SSSR的R32 nearest与AO加权view-Z不同，目标是合并生成交通而非原样绑定。P03不直接删jitter/MASK/fog资格；保守支持域与唯一writer仍需闭合。P04的当前PCSS支持扩张/量化已存在，不重复修复历史快照。
+
+成本卡：第一阶段局部缓存试验不新增persistent像素产品或submit，最大16槽，0%复用时管理税计入完整kernel，实测负收益已删除；50%/100%复用只减少恢复，材质与光照不按比例减少。role缓存每extent有限8个snapshot，旧提交只由真实fence释放。atlas新增约O(2N²)采样产品，但生产完成后旧filtered/diffuse仅作scratch退休，不能常驻两套；SkySet active/job/pending/retired/pool总数上界16。第二阶段每低率像素候选完整读取由至多20次receiver降到4次窄读取+1次选中读取；不声称DRAM字节必降75%。Base融合去掉一次全域分类dispatch/读取，Coat仍有真实独立域与历史。FSR仅生成被消费的三层，FP32中间留片上，保留原加法顺序和NPOT边界，删除对应scratch纹理与跨pass读写。收益只以集中同条件实测说明。
 
 用户明确要求：先在 **render scale=1.0** 下重构引擎，之后再建立 0.7/0.5 性能档位。内部几何/材质着色分辨率与输出分辨率一致；原有 AO/SSSR/Cloud 的效果工作率保留为各自当前选定 profile，不偷换成新的低率。关闭效果、降低全局比例、缩小场景、改变 SSE/阴影页预算不计作本轮结构收益。
 
 这轮的主要交付是改变昂贵工作如何生成和消费：
 
-1. **Surface 从 mixed Tile 逐像素完整恢复，转为 Tile 内唯一 primitive 恢复复用。** 普通材质仍编译为 native code；material/BRDF/局部光照继续 fused。
-2. **主视图 opaque 的 VSM 查询转移到独立全率方向光阶段。** 它同时产生阴影与太阳透射率，Surface 用一个纹理读取结果；阴影核和页面访问退出材质热入口。
-3. **环境光照改为可硬件过滤的有 gutter oct mip atlas；太阳 LUT 由方向光阶段采样原纹理。** 改真实数据产品与绑定，删除对应手工采样/复制工作。
+1. **Surface 消除重复恢复仍是目标，但不保留经实测负收益的 mixed Tile LDS 缓存。** 本轮窄化无消费者属性并改环境产品；后续恢复复用须先改变大核中完整corners的存活/共享方式，再谈局部命中率。普通材质仍编译为native code。
+2. **重新隔离评估主视图 opaque 的 VSM 查询与材质热核。** 独立全率方向光仍是后续结构候选，但首次联合产品负收益，不作为本轮两阶段已完成项；保留准确的采样与贡献门控，而不是宣布内联已轻量化。
+3. **环境光照改为可硬件过滤的有 gutter oct mip atlas。** 改真实数据产品与绑定，删除过滤热点与旧产品常驻；太阳 LUT 原纹理消费和 Solar buffer 退休跟随后续方向光单元，不混记为本轮收益。
 4. **SSSR 重组候选数据和工作生成。** 四候选各取一次必要字段，Base 分类并入准备，无 Coat 能力的场景选择现有 base 布局。
 5. **VSM 将 opaque receiver 和已有 Tile 分类合流，caster 选择绑定实际 dirty 影响域。** 不用简单删除复用条件代替调度设计。
 6. **天气主视线采用 Froxel 累积传输，远云保留独立需求与时域；全率 Resolve 成为便宜的消费者。** 反射线仍由自己的介质 owner 求值。
@@ -51,6 +66,27 @@ verifies:
 主要研发顺序为 **Surface → SSSR → VSM → Weather → FSR/AO/输出收敛**。小范围 SSSR/FSR 数学整理可以提前完成，但不能因此把 Surface/Weather 大改一直后置。近期产品需要 Full Weather 时，Weather 在 Surface 模块结束后提前，不要求先清完所有小优化。
 
 这轮研发目标是 scale 1 下获得整帧数毫秒、约 25%–35% 量级的结构改善；高重复覆盖场景争取更大收益。这是投入目标，不是测得收益、测试阈值或对设备的帧率承诺。Surface 的投入目标为包含新增 Shadow Resolve 在内的组合成本下降约 30%–45%，而不是只让原 Surface 计时标签变小。第一版组合后仍主要只省零点几毫秒，就应报告主要目标未达成并定位剩余大头。
+
+### 报告十二项的源码裁决与施工归属
+
+“机制确实存在”“能省多少”“本轮做完”是三件事。报告的毫秒预测和硬件寄存器数没有本机独立计数证明，不用它们否定方向，也不把它们直接写成验收结论。
+
+| 报告 | 当前源码判断 | 决策与边界 |
+| --- | --- | --- |
+| P01 局部图元恢复 | mixed Tile 的重复恢复是真热点，完整 key 复用值得优先；重复次数下降不等于 Surface 等比例下降 | 第一阶段，完整缓存/miss/能力缩容一起切换；包括管理税和完整着色计时，负收益不隐藏 |
+| P02 内联阴影/大 shader | 内联 VSM/太阳核存在，寄存器压力假说合理；源码体积不能证明 spill/occupancy，独立 pass 还会失去材质贡献门控 | 首次联合场失败保留；后续重新隔离 position-only/R32 或 light/material 调度，不为接线方便直接重做 RGBA16 全率搬运。不是原理否决，也不是已完成 |
+| P03 VSM 静态复用 | `viewState` 在 temporal/MASK/fog 下确实被禁用；但本机静止 dirty=0，不能据此说“所有页缓存100%失效” | N3，恢复的是有支持域证明的 receiver work reuse；区分 demand 重扫与 page reraster，不能直接删资格条件 |
+| P04 PCSS/深度/Chunk | 当前已有 `expand_support` 和扩张量化；`all_dirty` 只在实际深度编码域失效时触发，删除会读旧编码深度。capacity chunk 重复工作仍值得重构 | N3 receiver 合流→dirty 前置→完整页 stream；保留离屏 caster 与完整最坏 incidence，旧报告的缺邻域结论不作为当前 Bug 重修 |
+| P05 主视线雾积分 | incident froxel 不等于已累计的 L/T；边界重积分和反射线重复介质查询真实存在，494 是特定最坏路径而非每像素固定次数 | N4 大改：相机列 prefix、终点紧凑细化、轻量 resolve；任意反射线不能错误复用相机 prefix |
+| P06 云时域 | 5° `angular_cut` 当前存在；全域拒绝历史可能引起尖峰 | N4，用逐像素资格+真实 repair 代替全局拒绝。只删条件不能证明快转无拖影；pass 合并按依赖而不是数字决定 |
+| P07 SSSR | 四候选重复读取成立；“满屏发射”受 low-rate 与 roughness 选择限制，基线约51万 Base rays，不是207万全率 rays。零 Coat 与无 Coat 能力不同 | 第二阶段先窄加载+Base 合流+不可出现 Coat 的物理裁剪；动态零射线还保留必要历史失效。粗糙反射淡出为紧接着可授权 Q1，不是被否决 |
+| P08 AO | temporal 逐像素矩阵、全率 reconstruction/中间图真实存在 | N5，以 instance transform/halo/真实 consumer reconstruction 原子闭包落地，不先删几何资格或方向性输出 |
+| P09 FSR | 精确权重循环冗余与多级跨 pass 交通成立；编译器是否已提升不变量由 GPU 计时裁决；history polynomial/f16 不自动属于 Q0 | 第二阶段精确权重提取+实际消费三层单 dispatch SPD；保留 FP32 归约顺序。后续完整 donor LUT/f16 profile 独立报告数值差异 |
+| P10 深度金字塔 | 多套结构存在，但主 HZB RG16 保守区间、SSSR R32 nearest、AO 加权 view-Z 不同，第二次 HZB 还有条件执行 | 保留联合深度 producer 目标，先消共同读取/调度而非强绑一种错误数据。不开工时不编造统一 ABI |
+| P11 CPU/细 pass | 轮换 temporal 角色触发 Surface bindings/state 重建真实存在；“Group0永远单次绑定”不适用于多个真实 pipeline layout | 第一阶段有限角色元组复用，SkySet mip uniforms 复用；Bloom/其他小瞬态和 CPU scratch 仍有剩余，不能称全引擎零分配 |
+| P12 环境过滤/IBL | 软件 oct 每层四 load、SkySet 动态分配真实存在，适合改变产品，不应仅微调 modulo | 第一阶段所有 filtered consumer 切 gutter atlas，物理天空直接生产，authored 中间图按 fence 退休；完整 GGX/漫反射样本不减少，硬件过滤误差单列 |
+
+第一、二阶段只关闭上述真实子范围，并非报告十二项全部完成。后续重头是 P03/P04 的 VSM 实际工作生成与 P05/P06 的天气数据流，再合入 P02/P08/P10/P11 剩余；Q1 可以在 scale1 下独立推进，不必等到 0.7/0.5。若两阶段完整着色仍无显著下降，应继续缩短大核的 live state/采样依赖与实际 ray/dirty 工作，不能再以“已缓存/少了 pass”作为成功理由。
 
 ## 3. 目标数据流
 
@@ -80,6 +116,8 @@ flowchart TD
 
 ## 4. N1：Surface 主链重构
 
+本章描述完整目标及已实际尝试的组织，不代表全项仍在生产。2026-11-14集中验证后，mixed Tile的代表扫描和直接映射hash缓存都已因完整kernel负收益移除；最终生产只保留原有uniform primitive广播与精确逐像素恢复，needs窄化、Tile提前发布、role复用与atlas已切换。未完成的P01不以“方向错误”永久否决；下一次必须先处理完整GeometryCompletion在大着色核中的live state，而非再次增大槽数或更换认领原子。
+
 ### N1.1 将执行 Tile 产品从 late Surface state 中拆出
 
 当前 `NativeSurface::prepareFrameNow/createState` 同时处理 extent/bin 分配、四组 binding、轮换 temporal 纹理和数值上传；`encode` 内再执行 bins。目标是让 `NativeExecutionBins` 按 extent+publication 拥有自己的稳定资源及提交事务，最终 Visibility 后即可编码分类/定稿，Surface 只读取 Tile 队列。
@@ -88,19 +126,21 @@ flowchart TD
 
 CPU 状态随后分为稳定 program/material/extent 资源和按已提交角色变化的 frame bindings。使用按资源元组缓存的少量 frame binding 组合；不因 identity 双缓冲轮换重新收集所有材质 profile。实际不同 layout 的组仍分别绑定，不能假设所有 PSO 共用一个 Group 0。
 
-### N1.2 16 槽 workgroup primitive cache
+### N1.2 局部恢复目标与本次失败边界
 
-初始生产目标是 16 槽，64 invocation 对应一个 8×8 bin/Tile。采用下面的有界算法，而不是全局 sort/hash cache：
+本次试验目标是16槽，64 invocation对应一个8×8 bin/Tile。以下算法已完成数值检查但未通过完整成本验收，不再作为生产常规hot path：
 
 1. 64 lane 将各自的完整 `vec2u VisibilityKey` 放入只读的 workgroup key 数组，统一 barrier 后再寻址。
-2. 16 槽字典保存 **representative lane index**，用 u32 CAS 认领；对已占槽，读取已经发布的两字 key 完整比较。有界线性探测，弱 CAS 重试也有明确上限，不等待其他 lane 发布两字 key。
-3. 至多 16 个 loader lane 分别恢复槽对应 primitive 的 work、entry、instance 与 GeometryCompletion；所有 lane 到达 barrier 后再消费。
+2. 每个有效 lane 将完整 key 的 hash 映射到一个槽，`atomicMin(lane)`选出该槽唯一代表；统一barrier后比较代表的两字key，只有完整相等才命中。直接映射无CAS重试/自旋/逐lane线性搜索；hash碰撞只导致同一恢复函数的正常miss，不截断身份。
+3. 至多16个代表 lane 各自恢复自己的 work、entry 与 GeometryCompletion，instance source 在消费时读取；不限制为编号0..15的固定 loader，所有 lane 到达 barrier 后再消费。
 4. 命中字典的像素只插值；容量或探测未命中的像素调用同一个当前几何恢复函数完整求值，不截断像素，也不转交退休实现。
 5. 现有 uniform primitive Tile 的直接广播保留为该算法的低成本特例，避免简单 Tile 承担完整字典构建。
 
 字典完整 key 包含 instance/descriptor/local primitive 语义；不能仅用 instance 加 local primitive。所有 generation、entry route、invalid geometry、近裁剪/W=0、负尺度和显式导数条件沿用现有真实语义。
 
-按当前布局，16 槽 work/entry/instance/corners 约 9,984 B；key staging 512 B，槽表、valid、lane 映射等另计，VT mailbox 也计入同一入口的 workgroup bytes。创建 pipeline 前从生成结果计算完整上界。16 槽是初始布局目标；若某 program 的实际布局/能力不允许，使用相同算法的较小有限容量，不能谎报 2 KB 或先保证 occupancy 不变。
+试验布局按生成后的corners fields计算shared bytes：每槽work24 B、entry32 B、completion=`80+48×cornerFields` B、valid4 B、代表atomic4 B，各独立workgroup变量按16 B向上取整，再加key staging512 B、广播标量32 B；dense额外528 B，VT mailbox另加。K16约5.03～6.53 KiB（compact、无VT），试验具备16/8/4/1能力缩容。最终生产删除该容量变体及申请/读取路径，恢复仅1个uniform广播payload，descriptor仍保留按生成fields统计完整shared上界与创建前检查。没有第二套可切换生产owner。
+
+执行结果：代表扫描Surface17.383 ms、直接映射hash28.158 ms；撤掉mixed缓存后的同条件Surface13.404 ms。这些完整kernel数据否定的是这两种**具体物理组织**，不证明几何恢复本身便宜，也不能归因于某个未测的精确register数。数据依赖和多份完整corners的shared/private复制、barrier、分支存活以及编译器调度是后续必须隔离的原因；没有硬件counter时不伪称已定位spill。下一次P01应先拆明position/coefficient与material attributes的真正消费者频率，并把复用放在不会扩张完整shader live state的位置，Cost Card承担新的交通与调度；新闭包完整后再原子替换，不复活本次缓存或建立A/B桥。
 
 GeometryCompletion 的 fields 可按 program needs 生成窄结构；完整语义先闭合，再删确实无消费者的 UV/color/tangent 字段，不靠压低所有属性精度达到预算。缓存生命只到当前 workgroup；新增 persistent bytes、GPU pass、submit 均为 0。
 
@@ -224,7 +264,7 @@ CPU 配套处理在各模块同步完成，不另建巨大“全引擎缓存层�
 
 | 单元 | 新增成本 | 主要删除成本 | 0/50/100% 情景 |
 | --- | --- | --- | --- |
-| Tile cache | 约 10 KiB+ shared、有限 CAS/probe、uniform barriers | mixed Tile 重复恢复；0 persistent bytes/新 pass | 以可复用恢复工作 S、管理税 H 计：`-H / .5S-H / S-H`；uniform Tile 使用低成本特例 |
+| Tile cache | descriptor精确shared、每有效lane一次hash/atomicMin与完整key比较、uniform barriers | mixed Tile 重复恢复；0 persistent bytes/新 pass | 以可复用恢复工作 S、管理税 H 计：`-H / .5S-H / S-H`；uniform Tile 使用低成本特例；碰撞完整miss，零复用税必须进完整kernel |
 | 方向光阶段 | N1.3 r32 校核，N1.4 最终 rgba16 8 B/pixel；1080p 最终临时 16.59 MB、写读 33.18 MB；position-only 恢复、一个 pass | opaque 材质内 VSM/大气/云太阳查询核与绑定、Solar buffer copy/half 解码 | 仅按变化后的整个方向光+Surface 组合核算；低贡献场景可能增加查询，不能预付 occupancy 收益 |
 | IBL atlas | gutter、packing 空洞、元数据；发布时额外 border 计算 | 每 logical mip 四 load→一次过滤；太阳 buffer copy/half 解码 | 无 coat/有 coat/多次环境 consumer 分别算；硬件 sample 不是零带宽 |
 | SSSR | 小固定候选临时值、必要 compaction；能力元数据 | 重复 metadata/identity read，Base 二次分类，不可能出现的 coat 工作 | 全 dense Base 仍保留必要 trace；稀疏收益不强套到 98.68% 覆盖场景 |

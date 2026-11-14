@@ -8,7 +8,7 @@ globalThis.GPUTextureUsage = {
   COPY_DST: 2,
   TEXTURE_BINDING: 4,
   STORAGE_BINDING: 8,
-  RENDER_ATTACHMENT: 16,
+  RENDER_ATTACHMENT: 16
 };
 const { NativeSurface } = await import("../../.test-dist/render/surface/NativeSurface.js");
 const { nativeSurfaceDescriptor } = await import("../../.test-dist/shaders/native_surface.js");
@@ -47,14 +47,14 @@ function fixture({ reactive = false, compact = false, costSlice = "G" } = {}) {
       maxComputeWorkgroupSizeX: 256,
       maxComputeInvocationsPerWorkgroup: 256,
       maxComputeWorkgroupStorageSize: 32768,
-      maxComputeWorkgroupsPerDimension: 65535,
+      maxComputeWorkgroupsPerDimension: 65535
     },
     lost: loss.promise,
     pushErrorScope() {},
     popErrorScope: async () => null,
     createShaderModule: (descriptor) => ({
       ...descriptor,
-      getCompilationInfo: async () => ({ messages: [] }),
+      getCompilationInfo: async () => ({ messages: [] })
     }),
     createBindGroupLayout: (descriptor) => descriptor,
     createPipelineLayout: (descriptor) => descriptor,
@@ -73,7 +73,7 @@ function fixture({ reactive = false, compact = false, costSlice = "G" } = {}) {
         unmap() {},
         destroy() {
           this.destroyed = true;
-        },
+        }
       };
       resources.push(buffer);
       return buffer;
@@ -91,7 +91,7 @@ function fixture({ reactive = false, compact = false, costSlice = "G" } = {}) {
         },
         destroy() {
           this.destroyed = true;
-        },
+        }
       };
       resources.push(texture);
       return texture;
@@ -104,8 +104,8 @@ function fixture({ reactive = false, compact = false, costSlice = "G" } = {}) {
             ? new Uint8Array(value)
             : new Uint8Array(value.buffer, value.byteOffset, value.byteLength);
         new Uint8Array(buffer.bytes, offset, bytes.length).set(bytes);
-      },
-    },
+      }
+    }
   };
   const builder = new AppearanceGraphBuilder();
   builder.output("baseColor", builder.constant([0.1, 0.2, 0.3]));
@@ -117,16 +117,16 @@ function fixture({ reactive = false, compact = false, costSlice = "G" } = {}) {
 
     unlit: true,
     reactive,
-    costSlice,
+    costSlice
   });
   const publication = new GpuNativeMaterialPublication(device, registry, [
     { materialSlot: 0, bindingSet: 0, program, descriptor },
-    ...(compact === "two" ? [{ materialSlot: 1, bindingSet: 1, program, descriptor }] : []),
+    ...(compact === "two" ? [{ materialSlot: 1, bindingSet: 1, program, descriptor }] : [])
   ]);
   const buffer = (size) =>
     device.createBuffer({
       size,
-      usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_SRC | GPUBufferUsage.COPY_DST,
+      usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_SRC | GPUBufferUsage.COPY_DST
     });
   const images = (width, height) => ({
     visibility: device.createTexture({ size: [width, height], format: "rg32uint", usage: 20 }),
@@ -134,7 +134,7 @@ function fixture({ reactive = false, compact = false, costSlice = "G" } = {}) {
     background: device.createTexture({ size: [width, height], format: "rgba16float", usage: 5 }),
     ...(reactive
       ? { reactive: device.createTexture({ size: [width, height], format: "rgba8unorm", usage: 28 }) }
-      : {}),
+      : {})
   });
   const frame = {
     width: 16,
@@ -150,7 +150,7 @@ function fixture({ reactive = false, compact = false, costSlice = "G" } = {}) {
       completion: buffer(256),
       residentClusters: buffer(256),
       instances: buffer(512),
-      banks: [buffer(256), buffer(256), buffer(256), buffer(256)],
+      banks: [buffer(256), buffer(256), buffer(256), buffer(256)]
     },
     publication,
     lightingEntries: [],
@@ -163,11 +163,11 @@ function fixture({ reactive = false, compact = false, costSlice = "G" } = {}) {
               bindingSet: 1,
               materialEntries: [],
               frameInputs: new Float32Array(4),
-              unlit: true,
-            },
+              unlit: true
+            }
           ]
-        : []),
-    ],
+        : [])
+    ]
   };
   const pass = {
     setPipeline() {},
@@ -181,7 +181,7 @@ function fixture({ reactive = false, compact = false, costSlice = "G" } = {}) {
     drawIndirect(...args) {
       calls.push(["drawIndirect", ...args]);
     },
-    end() {},
+    end() {}
   };
   const encoder = {
     clearBuffer(...args) {
@@ -199,7 +199,7 @@ function fixture({ reactive = false, compact = false, costSlice = "G" } = {}) {
     beginRenderPass(descriptor) {
       calls.push(["renderPass", descriptor]);
       return pass;
-    },
+    }
   };
   return { device, loss, resources, calls, frame, publication, registry, images, encoder };
 }
@@ -213,6 +213,7 @@ test("NativeSurface dense frame reuses resources across generations, has one HDR
   const hdr = surface.hdr,
     bytes = surface.allocatedBytes;
   assert.equal(surface.executionBins.plan.mode, "dense");
+  surface.tiles.encode(f.encoder);
   surface.encode(f.encoder);
   assert.equal(f.calls[0][1], f.frame.preExposure);
   assert.equal(f.calls[0][4], 60);
@@ -245,13 +246,14 @@ test("NativeSurface rotates borrowed frame products without reallocating executi
       ...f.frame,
       ...f.images(16, 8),
       output: output(),
-      preExposure: f.device.createBuffer({ size: 16, usage: 4 }),
-    },
+      preExposure: f.device.createBuffer({ size: 16, usage: 4 })
+    }
   ];
   const borrowed = new Set(f.resources);
   await surface.prepareFrame(frames[0]);
   const owned = f.resources.filter((resource) => !borrowed.has(resource));
   const bins = surface.executionBins;
+  surface.tiles.encode(f.encoder);
   surface.encode(f.encoder);
   const first = deferred();
   surface.commit(first.promise);
@@ -264,16 +266,17 @@ test("NativeSurface rotates borrowed frame products without reallocating executi
     assert.equal(
       f.resources.filter((resource) => resource.bytes).length,
       buffers.length,
-      "steady frames must not allocate buffers",
+      "steady frames must not allocate buffers"
     );
     if (frameIndex === 3) {
       surface.abort();
       assert.ok(
         buffers.every((buffer) => !buffer.destroyed),
-        "abort must keep shared execution storage alive",
+        "abort must keep shared execution storage alive"
       );
       await surface.prepareFrame(frame);
     }
+    surface.tiles.encode(f.encoder);
     surface.encode(f.encoder);
     surface.commit(Promise.resolve());
   }
@@ -281,18 +284,18 @@ test("NativeSurface rotates borrowed frame products without reallocating executi
   await Promise.resolve();
   assert.ok(
     owned.some((resource) => !resource.destroyed),
-    "the first pending fence still owns execution storage",
+    "the first pending fence still owns execution storage"
   );
   first.resolve();
   await first.promise;
   await Promise.resolve();
   assert.ok(
     owned.every((resource) => resource.destroyed),
-    "all owned storage must retire after its last use",
+    "all owned storage must retire after its last use"
   );
   assert.ok(
     frames.every((frame) => !frame.output.destroyed),
-    "borrowed outputs must not be destroyed",
+    "borrowed outputs must not be destroyed"
   );
   await f.publication.retire(Promise.resolve());
   f.registry.destroy();
@@ -306,6 +309,7 @@ test("NativeSurface resize abort keeps committed extent and resize commit retire
   const fence = deferred();
   await surface.prepareFrame(f.frame);
   const original = surface.hdr;
+  surface.tiles.encode(f.encoder);
   surface.encode(f.encoder);
   surface.commit(fence.promise);
   const resized = { ...f.frame, width: 32, height: 16, ...f.images(32, 16) };
@@ -318,6 +322,7 @@ test("NativeSurface resize abort keeps committed extent and resize commit retire
   assert.equal(surface.hdr, original);
   surface.abort();
   await surface.prepareFrame(resized);
+  surface.tiles.encode(f.encoder);
   surface.encode(f.encoder);
   surface.commit(Promise.resolve());
   assert.equal(original.destroyed, false);
@@ -330,6 +335,39 @@ test("NativeSurface resize abort keeps committed extent and resize commit retire
   f.registry.destroy();
 });
 
+test("NativeSurface role reuse retains every unresolved use of the same snapshot", async () => {
+  const f = fixture({ compact: "two" }),
+    surface = new NativeSurface(f.device);
+  await f.publication.ready;
+  f.publication.commit();
+  const frames = [f.frame, { ...f.frame, ...f.images(16, 8) }];
+  const fences = Array.from({ length: 5 }, deferred);
+  let firstState;
+  for (let index = 0; index < fences.length; index++) {
+    await surface.prepareFrame(frames[index % 2]);
+    if (index === 0) firstState = surface.preparedState;
+    if (index === 2) assert.equal(surface.preparedState, firstState);
+    surface.tiles.encode(f.encoder);
+    surface.encode(f.encoder);
+    surface.commit(fences[index].promise);
+  }
+  const queue = firstState.bins.queue;
+  assert.equal(surface.retired.get(firstState), 2);
+  fences[0].resolve();
+  await fences[0].promise;
+  await Promise.resolve();
+  assert.equal(surface.retired.get(firstState), 1);
+  surface.destroy();
+  assert.equal(queue.destroyed, false);
+  for (const fence of fences.slice(1)) fence.resolve();
+  await Promise.all(fences.map((fence) => fence.promise));
+  await Promise.resolve();
+  assert.equal(queue.destroyed, true);
+  assert.equal(surface.retired.size, 0);
+  await f.publication.retire(Promise.resolve());
+  f.registry.destroy();
+});
+
 test("empty replacement retires Surface working set at its last fence and returning scene rebuilds it", async () => {
   const f = fixture();
   const surface = new NativeSurface(f.device);
@@ -338,6 +376,7 @@ test("empty replacement retires Surface working set at its last fence and return
   await surface.prepareFrame(f.frame);
   assert.throws(() => surface.releaseFrameResources(), /frame boundary/);
   const hdr = surface.hdr;
+  surface.tiles.encode(f.encoder);
   surface.encode(f.encoder);
   const fence = deferred();
   surface.commit(fence.promise);
@@ -357,14 +396,21 @@ test("empty replacement retires Surface working set at its last fence and return
 });
 
 test("Native K no longer owns shadow queries or a diagnostic full-screen allocation", async () => {
-  const f = fixture({ costSlice: "K" }), surface = new NativeSurface(f.device);
+  const f = fixture({ costSlice: "K" }),
+    surface = new NativeSurface(f.device);
   await f.publication.ready;
   f.publication.commit();
   await surface.prepareFrame(f.frame);
   assert.equal(surface.preparedState.allocation.queryKeys, undefined);
+  surface.tiles.encode(f.encoder);
   surface.encode(f.encoder);
-  assert.equal(f.calls.filter(([kind, descriptor]) => kind === "renderPass" &&
-    descriptor.label === "Diagnostic/Native VSM query initialization").length, 0);
+  assert.equal(
+    f.calls.filter(
+      ([kind, descriptor]) =>
+        kind === "renderPass" && descriptor.label === "Diagnostic/Native VSM query initialization"
+    ).length,
+    0
+  );
   surface.abort();
   surface.destroy();
   f.registry.destroy();
@@ -381,35 +427,47 @@ test("attachment rotation shares allocation storage and retires binding referenc
   const bins = surface.executionBins;
   assert.ok(bins.queue);
   const original = surface.preparedState;
+  const originalTiles = surface.tiles.pending;
+  surface.tiles.encode(f.encoder);
   surface.encode(f.encoder);
   surface.commit(a.promise);
   await surface.prepareFrame({ ...f.frame, ...f.images(16, 8), frameIndex: 1 });
   assert.equal(surface.executionBins, bins);
   const replacement = surface.preparedState;
+  const replacementTiles = surface.tiles.pending;
   assert.equal(replacement.allocation, original.allocation);
-  assert.equal(replacement.binBindings.settings, original.binBindings.settings);
+  assert.equal(replacementTiles.bindings.settings, originalTiles.bindings.settings);
+  surface.tiles.encode(f.encoder);
   surface.encode(f.encoder);
   surface.commit(b.promise);
-  assert.equal(original.binBindings.settings.destroyed, false);
+  assert.equal(originalTiles.bindings.settings.destroyed, false);
   a.resolve();
   await a.promise;
   await Promise.resolve();
-  assert.equal(bins.bindings.has(original.binBindings), false, "old binding retires at its fence");
-  assert.equal(bins.bindings.has(replacement.binBindings), true);
-  assert.equal(original.binBindings.settings.destroyed, false, "shared settings retain the live reference");
+  assert.equal(
+    bins.bindings.has(originalTiles.bindings),
+    true,
+    "bounded role cache retains reusable bindings"
+  );
+  assert.equal(bins.bindings.has(replacementTiles.bindings), true);
+  assert.equal(originalTiles.bindings.settings.destroyed, false, "shared settings retain the live reference");
   assert.equal(bins.queue.destroyed, false, "old attachment must not destroy shared queue");
   await surface.prepareFrame({ ...f.frame, ...f.images(16, 8), frameIndex: 2 });
-  const aborted = surface.preparedState;
+  const aborted = surface.tiles.pending;
   surface.abort();
-  assert.equal(bins.bindings.has(aborted.binBindings), false, "abort releases only its binding reference");
-  assert.equal(aborted.binBindings.settings.destroyed, false);
+  assert.equal(
+    bins.bindings.has(aborted.bindings),
+    true,
+    "abort retains bounded reusable binding without publishing it"
+  );
+  assert.equal(aborted.bindings.settings.destroyed, false);
   assert.equal(bins.queue.destroyed, false);
   surface.destroy();
   assert.equal(bins.queue.destroyed, false);
   b.resolve();
   await b.promise;
   await Promise.resolve();
-  assert.equal(replacement.binBindings.settings.destroyed, true);
+  assert.equal(replacementTiles.bindings.settings.destroyed, true);
   assert.equal(bins.queue.destroyed, true);
   assert.equal(surface.allocatedBytes, 0);
   await f.publication.retire(Promise.resolve());
@@ -431,14 +489,14 @@ test("NativeSurface rejects concurrent prepare, profile mismatch and invalid inp
   assert.equal(surface.allocatedBytes, 0);
   await assert.rejects(
     surface.prepareFrame({ ...f.frame, preExposure: { size: 16, usage: 0 } }),
-    /GPU pre-exposure/,
+    /GPU pre-exposure/
   );
   await assert.rejects(
     surface.prepareFrame({
       ...f.frame,
-      routes: [{ ...f.frame.routes[0], frameInputs: new Float32Array([NaN, 0, 0, 0]) }],
+      routes: [{ ...f.frame.routes[0], frameInputs: new Float32Array([NaN, 0, 0, 0]) }]
     }),
-    /finite/,
+    /finite/
   );
   const wrong = fixture({ compact: true });
   await wrong.publication.ready;
@@ -463,12 +521,13 @@ test("NativeSurface declares reactive new version and device loss destroys activ
     reactive = graph.import_resource(
       "reactive",
       { kind: "imported", domain: "internal-full" },
-      f.frame.reactive,
+      f.frame.reactive
     );
   assert.throws(() => surface.addToGraph(graph, []), /declare every/);
   const products = surface.addToGraph(graph, [], reactive);
   assert.equal(graph.getResourceNode(products.reactive).version, 1);
   const hdr = surface.hdr;
+  surface.tiles.encode(f.encoder);
   surface.encode(f.encoder);
   surface.commit(Promise.resolve());
   f.loss.resolve({ reason: "destroyed", message: "controlled loss" });
@@ -483,8 +542,7 @@ test("Product native programs close only their geometry and enabled GI consumers
   const builder = new AppearanceGraphBuilder();
   builder.output("baseColor", builder.constant([0.2, 0.3, 0.4]));
   const program = lowerNativeMaterial(compileAppearanceGraph(builder.build()));
-  const profile = { compact: true,  unlit: false,
-    reactive: true, finalPixel: true, physicalSun: false };
+  const profile = { compact: true, unlit: false, reactive: true, finalPixel: true, physicalSun: false };
   const native = nativeSurfaceDescriptor(program, [], profile).source;
   assert.doesNotMatch(native, /source_geometry: GpuGeometryRecord/);
   assert.doesNotMatch(native, /fn scgi_native_irradiance/);
@@ -534,6 +592,12 @@ test("Native CXY keeps neighbor points light when material inputs are direct", (
   assert.doesNotMatch(source, /let geometry_[xy] = native_geometry_neighbor_sample/);
   assert.equal((source.match(/surface_source_triangle\(decoded\.local_primitive\)/g) ?? []).length, 1);
   assert.doesNotMatch(source, /surface_source_triangle_corner\(decoded\.local_primitive/);
-  assert.match(source, /inputs\.x\[0u\] = native_geometry_input_neighbor_4\(corners, interpolation\.weights \+ interpolation\.dx\);/);
-  assert.match(source, /inputs\.y\[0u\] = native_geometry_input_neighbor_4\(corners, interpolation\.weights \+ interpolation\.dy\);/);
+  assert.match(
+    source,
+    /inputs\.x\[0u\] = native_geometry_input_neighbor_4\(corners, interpolation\.weights \+ interpolation\.dx\);/
+  );
+  assert.match(
+    source,
+    /inputs\.y\[0u\] = native_geometry_input_neighbor_4\(corners, interpolation\.weights \+ interpolation\.dy\);/
+  );
 });
