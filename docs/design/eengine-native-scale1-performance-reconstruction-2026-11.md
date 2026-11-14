@@ -228,6 +228,8 @@ shader只恢复面位置/面法线/接收资格，不解码UV、材质贴图、�
 4. 动态 coat 保留完整清理/历史退出；后续按 active-or-history Tile 和所需 halo 生成 temporal/spatial 工作。零新 ray 的 Tile 不能直接遗漏仍存活的旧历史或输出。
 5. spatial/temporal 重复读取的 guide/identity 进入有界 workgroup halo；不增加全局中间 Surface 产品。数据布局按照实际同时读取的字段拆开，减少不使用字段的带宽。
 
+N2.3本轮成本裁决：上述active/history队列＋guide/identity halo已完整接通并正确性验证；随后删除halo但保留队列也验证。两种具体组织在本机100%/25%有效覆盖均负收益，仅全空域获益，已全部撤出production，不保留隐藏选项或第三种局部试验。当前仍是既有dense Temporal/Spatial与color halo；“避免空域全扫”目标尚未实现，不因正确性通过或本轮停止就声明完成。原始数值、资源代价、原因边界与源码回退依据只读[执行N2](../implementation/eengine-native-scale1-performance-reconstruction-execution-2026-11.md#n2-实施与成本否决)。这是否决本机具体物理组织，不是报告问题或上游算法无价值的证明。
+
 这是优先实施的完整 N2。进一步采用 AMD variance-guided tracing 是 **另一个算法单元 N2-A**：可以在 scale 1 下减少粗糙稳定区域的 ray，但需要完整保留选定 donor 的 base ray、variance upgrade、copy flags、mirror 与环境 fallback，并适配身份边界及 denoiser，明确与当前 fixed-rate 的输出差异。N2-A 的节省不混入上述同 profile 结构收益；本轮不直接将 maxRoughness 改到 0.55。
 
 ## 6. N3：VSM 需求和 dirty 工作重构

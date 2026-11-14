@@ -17,7 +17,7 @@ verifies:
 
 # 原生比例 1.0 性能重构：执行计划
 
-2026-11-14；设计与源码基线见[设计](../design/eengine-native-scale1-performance-reconstruction-2026-11.md)。本次授权统一N阶段并连续完成N1，结束停在N2边界；P编号只作报告映射。当前状态只读第1节；第7～9节保留历次实测和失败，不作为第二套施工指令。正确性通过不等于性能目标达成。
+2026-11-14；设计与源码基线见[设计](../design/eengine-native-scale1-performance-reconstruction-2026-11.md)。N1已提交`8b64b761`，新授权进入N2；N2.3完整实现通过正确性但成本失败，已撤出，不声明N2优化全部成功。P编号只作报告映射。当前状态只读第1节，N2裁决见第4节；第7～9节保留历次实测和失败，不作为第二套施工指令。
 
 ## 1. 执行顺序与模块边界
 
@@ -31,14 +31,14 @@ verifies:
 | 3 | N1.3 opaque方向光解耦 | position-only独立producer、全率产品、全部opaque材质与debug切换 | 已切换；R32对照和真实宿主验证见第3节。没有跨入N3 VSM工作生成 |
 | 4 | N1.4 环境采样与太阳产品 | gutter atlas、fenced SkySet pool、原太阳LUT纹理、旧复制和目录段退休 | 已切换；旧Solar copy/软件采样已删除，透明保留世界查询。硬件过滤误差单列 |
 | 5 | N1 集中关闭 | Surface＋方向光组合、生命周期、资源上界与一轮同条件成本 | 已按修订范围收口；Bistro原生整帧32.229ms，相比直接before降4.2%，相对B0累计降20.7%。性能目标未全达成；停在N2，不开启新缓存试验 |
-| 6 | N2 SSSR（P07） | 窄候选、Base合流、按能力裁剪Coat已提前完成并实测 | 剩稀疏history及完整生命周期/成本；不把零Coat当无Coat能力，不以减ray或粗糙淡出替代等预算优化 |
+| 6 | N2 SSSR（P07） | N2.1/2已提前完成；N2.3稀疏history/几何halo完整接通并验证后因成本失败撤出 | N2.3已否决本次具体机制，不冒称整个N2达成；生产保持N1提交时的有效SSSR，不改ray预算、不自动N2-A或开启第三轮试错。结果见第4节 |
 | 7 | N3 VSM（P03、P04） | 尚未开始；当前页缓存、采样支持扩张和完整深度编码保持 | receiver与Tile合流→dirty前置→有界stream/chunk；不通过删除jitter/MASK/fog资格或all-dirty保护冒称复用 |
 | 8 | N4 Weather（P05、P06） | 尚未开始；已有incident/云产品保持 | 相机prefix→实际终点/逐像素时域→反射介质消费；否决反射任意方向直接复用相机prefix |
 | 9 | N5 FSR/AO/输出（P08～P11） | 精确权重与三层SPD已提前完成 | LUT/f16为待验证profile，非已实施；剩AO transform/halo/重建、联合深度交通、terminal与CPU。不同语义的HZB/SSSR/AO深度不能直接共绑 |
 | 10 | I0 原生组合资格 | 同条件 scale 1 GPU/CPU P50/P95、图像、峰值和运动 | 最终集中运行 |
 | 后续 | S0 分辨率档位 | 依据新基线设计 0.7/0.5，不记入前面收益 | 延后，未设计细案 |
 
-本次授权只连续完成N1，结束停在N2边界；不自动提前N3/N4，不再追加P阶段或新的Q阶段。已否决的是具体机制，不是报告指出的成本问题；未实现目标必须明确保留，不能靠重命名关闭。
+N1已提交`8b64b761`；本次授权执行N2，N2.3经成本裁决失败撤出后停止，不自动提前VSM/Weather，不再追加P阶段、Q阶段或第三种局部机制。N2的空域全扫成本目标仍未达成，不能靠“试验结束”重命名为“优化完成”；后续按N阶段决定N3，不恢复已否决实现。
 
 ### N1当前决策与剩余交付
 
@@ -151,7 +151,7 @@ verifies:
 | --- | --- | --- | --- |
 | N2.1 candidate | 窄 candidate reader→四个固定槽→同 support/tie-break→最终 receiver | 嵌套重复 receiver/identity 加载 | NPOT、等深 tie、异 identity/法线、base/coat threshold，独立穷举小块 |
 | N2.2 workload | 准备+Base classify→indirect args；program coat 能力→既有 base 布局 | Base 独立二次分类；无 Coat 能力的分配/链 | 动态图保守能力、完整输出、abort/profile 切换与旧 history 退休 |
-| N2.3 sparse history | active-or-history/halo Tile→temporal/spatial | 空 work 的全域重算 | 上帧 coat 本帧零、新出现、边界 halo、旧信号清理、全密集成本 |
+| N2.3 sparse history | 已完整施工/验证；稀疏队列＋geometry halo及删除halo后均成本失败 | 已撤出全部试验production与失效表示测试；空work全域成本仍在 | 20帧精确新旧GPU对照、Coat退出/新生/halo/abort，生产闭包与原生一轮；没有第三轮重设计 |
 | N3.1 demand | opaque receiver 数学合入早期 bins→原 VSM 扩张/准入 | standalone opaque 全域扫描 | 支持域逐页对照、temporal/jitter/hashed、fog/透明、多 view、提交回滚 |
 | N3.2 dirty work | dirty 影响索引→hierarchy 保守拒绝→source/page producer | 无关 caster 的 source 展开 | 离屏 caster、薄物体、coarse/gutter、零/稀疏/全 dirty、缺页与公平更新 |
 | N3.3 stream | 详细上界设计→resident pulling→分段 stream/draw→完整页 publication | capacity source chunk 的重复展开/多 render scopes | 最坏 incidence、MASK attributes、segment/大页、integer overflow；不漏工作 |
@@ -162,6 +162,32 @@ verifies:
 | N5.1 FSR | 精确权重预算→三层 SPD 融合→独立 donor LUT profile | 循环冗余、确实存活的中间写回 | 常量/冲激/HDR/边界、phase、deringing、reset/pre-exposure，真实 GPU |
 | N5.2 AO | 每 instance motion-normal 预计算→shared halo→Surface reconstruction | 重复 inverse-transpose、邻域 read、无 consumer 的 full AO intermediate | 四相位、affine、lineage、薄物体/轮廓、directional/debug 真 consumer |
 | N5.3 output/CPU | Bloom terminal→Present、稳定 mip uniforms/bindings、frame role 组合复用 | terminal 中间图、小瞬态与重复 prepare | HDR/exposure/色彩/量化顺序、resize、capture、abort、steady-state CPU |
+
+### N2 实施与成本否决
+
+N2.1候选窄读取、N2.2 Base合流与Coat能力范围已完成，不重做。N2.3曾完整实现分类→actual denoise队列→indirect Temporal/Spatial→history/退出清理。每Tile角色mask包含各lobe双缓冲history和共享Temporal scratch，队列覆盖当前active、旧history与旧scratch并集，空域退出最终零dispatch；mask只随真实GPU提交执行，abort不推进，不能遗漏上一帧Coat。args同时发布trace/denoise二维indirect，没有新pass/submit。这是**已撤出的试验**，当前生产不保留mask、队列、额外counts/args或A/B开关。
+
+第一版额外协作加载100个24B Surface＋16B identity halo，共5608B shared（含已有color/归约），保持tap顺序/完整identity/曝光/候选接受；previous任意坐标独立查询。第二版删除geometry halo，并将active标记放入队列高位，去掉consumer每像素原子归约及其barrier，仍是同一稀疏调度。两版均通过冻结`8b64b761`的完整runtime/ABI/classify/prepare/temporal/spatial/composite/intersect独立GPU对照；共享未改数学helper与noise资产，不称所有依赖完全冻结。
+
+Cost Card：试验新增8B/Tile＋4B队列count、counts＋4B、args＋12B，1080p low-rate共65300B，无新增像素history。0/50/100%存活并集只省去噪workgroup，不省分类/trace/finish；全密集仍支付queue/mask、原子、indirect寻址。几何邻域576→100次共享预取在理论带宽上有利，不代表真实kernel便宜。所有新增资源和协商能力随撤出删除，当前不收零收益管理税。
+
+集中结果：6项SSSR合同、`native-phase12`候选/数值、真实`sssr-phase12-production`（材质0→非0 Coat、abort/retry/resize）通过；新旧20帧HDR、Base/Coat radiance/statistics逐值一致，包含低/全率、曝光、identity、NPOT、跨Tile薄覆盖、空域、移动需求、Coat退出及重现。第一轮WGSL保留字`active`编译失败、缺feature与增加counter后的旧fixture断言失败均保留，修根因后原例通过，没有放宽容差。未跑全套或重复不受影响GPU作业。
+
+同机1025×513、low-rate、双lobe、同ray预算，一窗口8timestamp帧的Temporal＋Spatial合计：
+
+| 当前有效覆盖 | 原dense ms | geometry halo版 ms | 删除geometry halo版 ms | 裁决 |
+| --- | ---: | ---: | ---: | --- |
+| 100% | 1.628／1.627 | 1.944 | 2.009 | 两版均负收益，不能留常态热路径 |
+| 25% | 0.468／0.495 | 0.554 | 0.579 | 两版仍慢，不能泛称“稀疏就快” |
+| 0% | 0.199／0.201 | 0.125 | 0.128 | 空域有收益，但不足覆盖常见非零成本 |
+
+两列原dense分别为对应窗口，不将跨窗口细差作因果。原因只可确认队列/consumer寻址及共享/存活组织的完整成本超过收益，没有硬件register/spill证据，不猜精确瓶颈。不为保留优化再加GPU/CPU模式选择器或第三种变体。
+
+Bistro geometry-halo版同pose、1920×1080/scale1一轮：整帧32.229→32.291ms（+0.2%，无净提升），SSSR两scope合计7.725→7.727ms（基本不变），P95整帧32.899→32.834ms，不拿单轮P95变好掩盖mean。有效2045356.125像素、Base511538.375 rays/Coat0不变；释放后Geometry/resources均0。这个数字只属于已否决revision，撤出后production源码逐文件回到`8b64b761`，不为相同源码再跑Bistro或运动一轮。N2此次**没有新增生产性能收益**，N2.3目标未实现；保留既有N2.1/2成果，停止本次试验，不跨N3。
+
+原件`.local/n2-*.json`、Bistro`.local/validation/bistro-n2-2026-11-14/front/`及试验patch`.local/n2-rejected-sparse-denoise.patch`保留；patch不包含未跟踪新增文件，关键shader另存`.local/n2-rejected-denoise-work.ts`，冻结reference在`.local/sssr-n2-reference/`。试验专用入口/测试随已否决ABI删除，不恢复retired owner；生产仍由现有fixed-rate owner承担HDR、history、abort/retry/resize和精确身份语义。撤出后fresh build:test、6项合同及8项真实GPU算法检查通过；生产源码与`8b64b761`逐文件无diff。
+
+来源：复读固定AMD MIT `c6efa6bf7f2027b3ec94f28578bb5965eabb9e55`的`ffx_sssr_classify_tiles.h::ClassifyTiles` denoiser Tile compaction和`ffx_denoiser_reflections_reproject.h::Reproject/InitializeGroupSharedMemory` queue/halo组织；本地快照SHA与已有来源账本不变。Reference＋Local试验已撤出，不提升AMD adoption，也不因失败否决上游完整算法。N2-A variance/copy是不同profile，未授权切换。
 
 N1.4 的方向光场 fp16/硬件过滤是本设计已明确的数值适配，先由 N1.3 f32 核对算法，再单独报告适配误差及组合成本。N2-A variance-guided tracing、AO 新权重、反射介质低率、进一步压 R8 等改变采样/质量的方案单独形成 profile 单元，再按实际授权实施；不提前混入同条件结构成绩。它们也都可以在 scale 1 下工作，但不因分辨率相同就自动等质量。
 
