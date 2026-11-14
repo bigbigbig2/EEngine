@@ -30,6 +30,7 @@ export type FrameProduct =
   | "indirect-specular"
   | "opaque-reflected-radiance"
   | "surface-radiance"
+  | "opaque-directional"
   | "temporal-response"
   | "ao-preview-radiance"
   | "debug-color"
@@ -111,6 +112,7 @@ export type FrameProgramRequest = FrameProgramBase &
         /** Union of the texture banks referenced by the active resident sets. */
         textureBankMask?: number;
         hasLit: boolean;
+        hasOpaqueLit?: boolean;
         hasTransparency?: boolean;
         surfelGi?: boolean;
         reflectionProfile?: SssrProfile;
@@ -334,6 +336,15 @@ const PRODUCT_SPEC: Readonly<
     value: "working-linear pre-exposed",
     coverage: "full internal",
     invalid: "clear color",
+    version: "frame",
+  },
+  "opaque-directional": {
+    producer: "surface",
+    domain: "internal-full",
+    format: "rgba32float",
+    value: "unexposed Rec709 solar irradiance and VSM visibility",
+    coverage: "full internal opaque winners",
+    invalid: "zero irradiance and unit visibility",
     version: "frame",
   },
   "ao-preview-radiance": {
@@ -663,6 +674,7 @@ const INPUT_CONTRACTS: Readonly<
     depth: { domain: "internal-full", value: "reverse depth" },
   },
   "surface-radiance": {
+    "opaque-directional": { domain: "internal-full", value: "unexposed Rec709 solar irradiance and VSM visibility" },
     "indirect-diffuse": {
       domain: "internal-full",
       value: "unexposed linear Rec709 diffuse irradiance over pi",
@@ -681,6 +693,11 @@ const INPUT_CONTRACTS: Readonly<
     "meshlet-work": { domain: "gpu-work", value: "bounded GPU MeshletWork" },
     visibility: { domain: "internal-full", value: "packed VisibilityKey" },
     depth: { domain: "internal-full", value: "reverse depth" },
+  },
+  "opaque-directional": {
+    visibility: { domain: "internal-full", value: "packed VisibilityKey" },
+    "meshlet-work": { domain: "gpu-work", value: "bounded GPU MeshletWork" },
+    "shadow-sampling": { domain: "gpu-work", value: "post-content VSM sampling contract" },
   },
   "shadow-sampling": {
     "shadow-geometry-work": {
@@ -840,6 +857,7 @@ function structuralKey(request: FrameProgramRequest): string {
     request.activeSets,
     request.textureBankMask ?? 0xffff,
     request.hasLit,
+    request.hasOpaqueLit ?? request.hasLit,
     !!request.hasTransparency,
     request.surfelGi === true,
     request.reflectionProfile ?? "off",
@@ -995,6 +1013,7 @@ function dependencies(product: FrameProduct, request: FrameProgramRequest): read
         "visibility",
         "meshlet-work",
         "depth",
+        ...(request.physicalEnvironment && (request.hasOpaqueLit ?? request.hasLit) ? ["opaque-directional" as const] : []),
         ...(request.hasLit || request.fog ? ["local-light-work" as const] : []),
         ...(request.surfelGi ? ["indirect-diffuse" as const] : []),
         ...(request.physicalEnvironment &&
@@ -1006,6 +1025,8 @@ function dependencies(product: FrameProduct, request: FrameProgramRequest): read
       ];
     case "indirect-visibility":
       return ["visibility", "depth", "meshlet-work"];
+    case "opaque-directional":
+      return ["visibility", "meshlet-work", ...(request.shadowProfile === "vsm-directional-high" || request.shadowProfile === "vsm-directional-bounded" ? ["shadow-sampling" as const] : [])];
     case "shadow-demand":
       return [];
     case "shadow-allocation":

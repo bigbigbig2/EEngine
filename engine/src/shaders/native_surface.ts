@@ -163,6 +163,9 @@ export function nativeSurfaceDescriptor(
   }
   const cornerFields = completion ? [...completion[1]!.matchAll(/: GeometryCorners,/g)].length : 0;
   return {
+    ...(profile.finalPixel && profile.physicalSun && !profile.unlit && !profile.forward
+      ? { opaqueDirectional: { filter: profile.vsmFilter ?? "stable-pcf", clouds: !!profile.clouds } }
+      : {}),
     source,
     entryPoint: "main",
     workgroupSize: 64,
@@ -186,6 +189,7 @@ export function nativeSurfaceBindingGroups(
   profile: NativeSurfaceShaderProfile
 ): readonly (readonly GPUBindGroupLayoutEntry[])[] {
   const fusedSun = true;
+  const directionalProduct = !!profile.finalPixel && !!profile.physicalSun && !profile.forward;
   if (profile.finalPixel && !profile.reactive) {
     throw new RangeError("Final Pixel requires all three Temporal outputs");
   }
@@ -235,8 +239,7 @@ export function nativeSurfaceBindingGroups(
       texture(5, "float"),
       texture(6, "float"),
       texture(7, "float"),
-      uniform(8),
-      texture(10, "depth"),
+      ...(directionalProduct ? [texture(13, "unfilterable-float")] : [uniform(8), texture(10, "depth")]),
       ...((profile.ambientOcclusion ?? "off") === "off"
         ? []
         : [texture(11, profile.ambientOcclusion === "directional" ? "uint" : "float")])
@@ -256,7 +259,10 @@ export function nativeSurfaceBindingGroups(
     // filtering; oct radiance keeps exact f32 interpolation and seam support.
     lighting.push({ binding: 15, visibility: COMPUTE, sampler: { type: "filtering" } });
     if (fusedSun) {
-      lighting.push(uniform(9), { binding: 16, visibility: COMPUTE, sampler: { type: "non-filtering" } });
+      lighting.push(uniform(9));
+      if (!directionalProduct) {
+        lighting.push({ binding: 16, visibility: COMPUTE, sampler: { type: "non-filtering" } });
+      }
     }
   }
   const material: GPUBindGroupLayoutEntry[] = [read(0), uniform(3), uniform(4)];
@@ -265,7 +271,10 @@ export function nativeSurfaceBindingGroups(
   }
   if (!profile.unlit && profile.physicalSun) {
     lighting.push(...nativeSurfacePhysicalSunLayoutEntries());
-    if (profile.clouds) lighting.push(...cloudLayoutEntries(21, 4, true));
+    if (!directionalProduct) {
+      lighting.push(texture(14, "float"), { binding: 20, visibility: COMPUTE, sampler: { type: "filtering" } });
+      if (profile.clouds) lighting.push(...cloudLayoutEntries(21, 4, true));
+    }
   }
   if (profile.compact) {
     material.push(read(2));
@@ -319,6 +328,7 @@ export function nativeSurfaceShadingWgsl(
 ): { lighting: string; material: string } {
   const costSlice = profile.costSlice ?? "G";
   const fusedSun = true;
+  const directionalProduct = !!profile.finalPixel && !!profile.physicalSun && !profile.forward;
   const scalar = (name: string, fallback: string): string => {
     const output = program.outputs[name];
     return output === undefined ? fallback : `values[${output[0]}u]`;
@@ -347,8 +357,8 @@ export function nativeSurfaceShadingWgsl(
       : ""
     : /* wgsl */ `
 ${localLighting.source}
-${vsmSamplingWgsl(true, profile.vsmFilter ?? "stable-pcf")}
-${profile.physicalSun ? nativeSurfacePhysicalSunWgsl(costSlice === "G" || costSlice === "K", profile.clouds) : ""}
+${directionalProduct ? "" : vsmSamplingWgsl(true, profile.vsmFilter ?? "stable-pcf")}
+${profile.physicalSun ? nativeSurfacePhysicalSunWgsl(costSlice === "G" || costSlice === "K", profile.clouds, directionalProduct) : ""}
 ${NATIVE_ENVIRONMENT_SAMPLE_WGSL}
 ${ENVIRONMENT_BRDF_WGSL}
 struct NativeShadingView {
@@ -361,11 +371,14 @@ struct NativeShadingView {
 ${localLighting.declarations}
 ${
   fusedSun
-    ? `${profile.finalPixel ? FINAL_PIXEL_LIGHTING_DIRECTORY_WGSL.replace("var<storage, read> lighting_directory", "var<storage, read_write> lighting_directory") : FINAL_PIXEL_LIGHTING_DIRECTORY_WGSL}
+    ? `${directionalProduct
+      ? FINAL_PIXEL_LIGHTING_DIRECTORY_WGSL.split("fn final_pixel_vsm_descriptor_count")[0]!.replace("var<storage, read> lighting_directory", "var<storage, read_write> lighting_directory")
+      : profile.finalPixel ? FINAL_PIXEL_LIGHTING_DIRECTORY_WGSL.replace("var<storage, read> lighting_directory", "var<storage, read_write> lighting_directory") : FINAL_PIXEL_LIGHTING_DIRECTORY_WGSL}
 ${vsmFilterNoiseWgsl("lighting_ranges.segments.y")}
+${directionalProduct ? "@group(1) @binding(13) var opaque_directional: texture_2d<f32>;" : `
 @group(1) @binding(8) var<uniform> vsm_constants: VsmSamplingConstants;
 @group(1) @binding(10) var vsm_atlas_depth: texture_depth_2d;
-@group(1) @binding(16) var vsm_atlas_sampler: sampler;`
+@group(1) @binding(16) var vsm_atlas_sampler: sampler;`}`
     : ""
 }
 @group(1) @binding(4) var<uniform> shading_view: NativeShadingView;
@@ -474,8 +487,9 @@ fn native_environment(material: StandardMaterial, normal: vec3f, direction: vec3
   return (diffuse + specular) * base_attenuation + coat_radiance * coat_specular_ao;
 }
 `;
-  const sunLighting =
-    "native_surface_physical_sun(prepare_direct_physical(normalize(native_physical_sun.sun_direction_world), geometry, material), resolved_position, resolved.flags, native_light_visibility(sun_visibility, native_micro_visibility(normalize(native_physical_sun.sun_direction_world), occlusion)))";
+  const sunLighting = directionalProduct
+    ? "native_surface_product_sun(prepare_direct_physical(normalize(native_physical_sun.sun_direction_world), geometry, material), pixel, native_micro_visibility(normalize(native_physical_sun.sun_direction_world), occlusion))"
+    : "native_surface_physical_sun(prepare_direct_physical(normalize(native_physical_sun.sun_direction_world), geometry, material), resolved_position, resolved.flags, native_light_visibility(sun_visibility, native_micro_visibility(normalize(native_physical_sun.sun_direction_world), occlusion)))";
   const localDirect =
     profile.localLights === false
       ? "select(material.emissive, vec3f(0.0), shading_view.lighting_mode == 4u)"
@@ -578,6 +592,7 @@ export function nativeSurfaceWgsl(
 ): string {
   const costSlice = profile.costSlice ?? "G";
   const fusedSun = true;
+  const directionalProduct = !!profile.finalPixel && !!profile.physicalSun && !profile.forward;
   const streamed = !["A", "B0", "B", "C"].includes(costSlice);
   if (costSlice === "Q0") {
     throw new RangeError("Q0 embedded VSM query slice is retired; use the Native Sun consumer timing");
@@ -681,7 +696,12 @@ export function nativeSurfaceWgsl(
   // Debug sampling uses the existing invocation facts; no cross-pass mask.
   const vsmDebug =
     costSlice === "G" && profile.physicalSun && !profile.unlit
-      ? /* wgsl */ `
+      ? directionalProduct ? /* wgsl */ `
+  let directional_debug = textureLoad(opaque_directional, vec2i(pixel), 0);
+  if (directional_debug.a < 0.0) {
+    output_radiance = eengine_linear_rec709_to_rec2020(directional_debug.rgb);
+  }
+` : /* wgsl */ `
   if (vsm_constants.identity.z != 0u) {
     output_radiance = eengine_linear_rec709_to_rec2020(vsm_debug_color(resolved_position,
       (resolved.flags & ${GPU_INSTANCE_FLAGS.ReceivesShadow}u) != 0u, sun_visibility));
@@ -1004,7 +1024,7 @@ ${
       : ""
   }
   ${
-    profile.physicalSun && !profile.unlit && ["G", "K"].includes(costSlice)
+    profile.physicalSun && !profile.unlit && !directionalProduct && ["G", "K"].includes(costSlice)
       ? `if ((${directEnabled} || vsm_constants.identity.z == 1u) &&
       (resolved.flags & ${GPU_INSTANCE_FLAGS.ReceivesShadow}u) != 0u) {
     var incident: GpuPrimitiveTypeTable;

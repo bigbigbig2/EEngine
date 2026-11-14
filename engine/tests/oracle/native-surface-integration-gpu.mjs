@@ -32,7 +32,6 @@ import { PACKED_CAMERA_TYPE } from "../../.test-dist/shaders/packed_camera.js";
 import { LocalLightWorkGenerator } from "../../.test-dist/render/lighting/LocalLightWorkGenerator.js";
 import { FinalPixelLightingPublication } from "../../.test-dist/render/lighting/FinalPixelLightingPublication.js";
 import { VsmSamplingPublicationPass } from "../../.test-dist/render/vsm/VsmSamplingPublicationPass.js";
-import { addFinalPixelSolarPublication } from "../../.test-dist/render/environment/FinalPixelSolarPublication.js";
 
 const check = (condition, message) => {
   if (!condition) throw new Error(message);
@@ -171,11 +170,11 @@ export async function runNativeSurfaceIntegrationGpuOracle(
     const lut = new Uint16Array(256 * 64 * 4);
     for (let i = 0; i < lut.length; i += 4) lut.set([...sunTransmission, encodeFloat16(1)], i);
     device.queue.writeTexture({ texture: sunTexture }, lut, { bytesPerRow: 256 * 8 }, [256, 64]);
-    const sunEntries = nativeSurfacePhysicalSunEntries({
-      parameters: sunParameters,
-      transmittance: sunTexture.createView(),
-      sampler: graphics.samplers.obtain({ minFilter: "linear", magFilter: "linear" })
-    });
+    const sunEntries = [
+      ...nativeSurfacePhysicalSunEntries({ parameters: sunParameters }),
+      { binding: 14, resource: sunTexture.createView() },
+      { binding: 20, resource: graphics.samplers.obtain({ minFilter: "linear", magFilter: "linear" }) }
+    ];
     let exposureValue = 1.25;
     const priorExposure = fixture.storage(new Float32Array([1.25, 0, 0, 0]), "S1/prior GPU exposure");
     const exposureParameters = fixture.uniform(
@@ -629,7 +628,7 @@ export async function runNativeSurfaceIntegrationGpuOracle(
       for (const id of dependencies) winner.read(id);
       const winnerVis = winner.write(vis),
         winnerDepth = winner.write(depth);
-      let lightingProduct = samplingOwner.addToGraph(graph, {
+      const lightingProduct = samplingOwner.addToGraph(graph, {
         pages: 16,
         levels: 1,
         constants: imported("VSM constants", fixture.vsm.constants),
@@ -641,13 +640,6 @@ export async function runNativeSurfaceIntegrationGpuOracle(
           size: finalLighting.plan.descriptorBytes
         }
       });
-      if (physicalSun) {
-        lightingProduct = addFinalPixelSolarPublication(graph, {
-          transmittance: imported("Sun transmittance provider", sunTexture),
-          target: lightingProduct,
-          plan: finalLighting.plan
-        });
-      }
       const localProducts = localFrame
         ? localOwner.addToGraph(graph, { frame: localFrame }, localFrame, {
             visibility: winnerVis,
@@ -669,6 +661,7 @@ export async function runNativeSurfaceIntegrationGpuOracle(
           winnerDepth,
           exposure,
           background,
+          lightingProduct,
           ...dependencies,
           ...(localProducts ? [localProducts.data, localProducts.lookup] : [])
         ],

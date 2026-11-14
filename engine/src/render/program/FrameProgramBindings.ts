@@ -112,6 +112,9 @@ export function assertFrameProgramBindings(plan: FrameProgram, bindings: FramePr
   if (!!request.hasTransparency !== (bindings.runtime.nativeMaterials?.hasTransparency ?? false)) {
     throw new Error("Frame Program transparency publication changed");
   }
+  if (request.hasOpaqueLit !== undefined && request.hasOpaqueLit !== bindings.runtime.nativeMaterials?.hasOpaqueLit) {
+    throw new Error("Frame Program opaque directional consumer publication changed");
+  }
   const reflections = bindings.screenSpaceReflections;
   const reflectionProfile =
     reflections.enabled && reflections.strength > 0 && request.hasLit && request.activeSets.length > 0

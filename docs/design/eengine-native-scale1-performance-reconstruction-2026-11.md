@@ -23,7 +23,19 @@ verifies:
 
 ## 1. 本轮决策
 
-### P01＋P02联合重构，2026-11-14再次授权
+### 当前执行合同：N1收口后才进入N2
+
+当前唯一顺序为B0→N1→N2→N3→N4→N5→I0，后续再建S0分辨率档。P编号只用于第2节报告映射；下列同日修订为设计沿革，不创建并行执行阶段。实际状态、否决与剩余交付统一读[执行第1节](../implementation/eengine-native-scale1-performance-reconstruction-execution-2026-11.md#1-执行顺序与模块边界)。
+
+N1.2以已验证流式前端替代负收益mixed字典，不再围绕缓存做第三轮试错。mixed重复position/coefficient成本明确保留，不能宣称全量消除。N1剩余固定为N1.3独立完整方向光producer→N1.4太阳纹理消费和旧buffer退休→N1组合验证；不再在其后追加报告编号单元。
+
+N1.3/N1.4采用position-only全率方向光产品，RGB为原大气太阳/云incident irradiance，A为原PCF/PCSS visibility；材质仍按原顺序计算`incident * min(shadow,micro)`和BRDF，不在producer合并微遮挡。背景/无效winner明确写neutral，debug颜色通过同一产品传递；透明保留自身世界空间查询，不读取opaque屏幕产品。先保持FP32产品校核，最终存储精度及实际成本按集中结果记录，不把新全率交通藏在Surface标签外。
+
+Cost Card：FP32产品16B/pixel，1080p约31.64MiB，加一次8×8 dispatch。无有效覆盖时只写neutral（16B/pixel），50%／100%有效覆盖且可贡献时按neutral＋覆盖写与材质/debug读最坏计40／64B/pixel；不是DRAM测量。producer另做原位置/plane恢复，无跨像素复用时不能假装这笔工作免费。删除opaque材质内VSM/太阳/云采样树及绑定；太阳原LUT硬件bilinear替代buffer四texel解码，directory每allocation减少128KiB及每帧128KiB copy。0/50/100%重复几何均支付producer位置恢复/产品交通；break-even取决于省下的原材质核时间能否覆盖独立producer＋消费增量，不是命中率承诺。无新增submit、history或持久cache。组合成本若负收益，保留并明确判为未达目标，不继续局部试错也不宣告性能完成。
+
+来源沿用既有Bevy `fd98063564218bd210308675602a3e9643014c31`的完整PCF/PCSS核和Takram `b012ad06d858fc035d88aacfd73f092f93c994e4`太阳/云核；本轮只Local拆分调度和LUT传输，未变采样数/phase/支持域/clip/缺页/地平线/光度。原固定Wicked的shadow-mask独立消费组织仅为Reference，不移植其硬件光追/half/bindless假设。精度差异区分太阳硬件过滤与采样算法，不能用最终half量化掩盖错误。
+
+### N1流式前端与同核早查询的同日设计沿革
 
 上一有效版本已提交`af6d2925`，本单元以35.753ms整帧/13.404ms Surface为直接before，不重用最初40.621ms来夸大新增收益。用户授权提交后连续设计实施；不重启16槽、全局triangle cache或独立RGBA16方向光场。
 
@@ -47,7 +59,7 @@ Cost Card：新增persistent/transient GPU bytes、pass/dispatch/submit均0；un
 
 ### 2026-11-14修订：第一、二阶段的实际授权边界
 
-以本节替换下文旧施工顺序的近期优先级，不将原N1各子项机械作为后续SSSR的启动前置。用户已连续授权实施以下两个阶段，完成后停在VSM/Weather下一大模块边界。内部与输出保持scale1；原负收益样本保留，不将接线量当成绩。
+本节记录此前已授权并实施的提前子范围，不再覆盖本文开头N阶段顺序。内部与输出保持scale1；原负收益样本保留，不将接线量当成绩。
 
 | 阶段 | 生产闭包 | 对应报告 | 质量与验收 |
 | --- | --- | --- | --- |
@@ -97,7 +109,7 @@ Cost Card：新增persistent/transient GPU bytes、pass/dispatch/submit均0；un
 
 | 报告 | 当前源码判断 | 决策与边界 |
 | --- | --- | --- |
-| P01 局部图元恢复 | mixed Tile 的重复恢复是真热点，完整 key 复用值得优先；重复次数下降不等于 Surface 等比例下降 | 第一阶段，完整缓存/miss/能力缩容一起切换；包括管理税和完整着色计时，负收益不隐藏 |
+| P01 局部图元恢复 | mixed Tile重复恢复存在；两种完整key缓存均正确但负收益 | N1.1/N1.2：Tile与流式属性已实施，mixed字典已否决；重复位置恢复仍未消除，不追加第三轮缓存试验 |
 | P02 内联阴影/大 shader | 内联 VSM/太阳核存在，寄存器压力假说合理；源码体积不能证明 spill/occupancy，独立 pass 还会失去材质贡献门控 | 首次联合场失败保留；后续重新隔离 position-only/R32 或 light/material 调度，不为接线方便直接重做 RGBA16 全率搬运。不是原理否决，也不是已完成 |
 | P03 VSM 静态复用 | `viewState` 在 temporal/MASK/fog 下确实被禁用；但本机静止 dirty=0，不能据此说“所有页缓存100%失效” | N3，恢复的是有支持域证明的 receiver work reuse；区分 demand 重扫与 page reraster，不能直接删资格条件 |
 | P04 PCSS/深度/Chunk | 当前已有 `expand_support` 和扩张量化；`all_dirty` 只在实际深度编码域失效时触发，删除会读旧编码深度。capacity chunk 重复工作仍值得重构 | N3 receiver 合流→dirty 前置→完整页 stream；保留离屏 caster 与完整最坏 incidence，旧报告的缺邻域结论不作为当前 Bug 重修 |
@@ -121,7 +133,7 @@ flowchart TD
   Demand --> Vsm[VSM 准入 / dirty-aware caster work / 内容发布]
   Vis --> Ao[AO 既有工作率 / 低率 history]
   Vsm --> Shadow[全率 opaque 方向光：VSM 与太阳透射率]
-  Shadow --> Surface[Native Surface：Tile primitive cache / 材质与 BRDF / 硬件 IBL / Seed]
+  Shadow --> Surface[Native Surface：流式属性 / 材质与 BRDF / 硬件 IBL / Seed]
   Ao --> Surface
   Tiles --> Surface
   Surface --> Sssr[SSSR：候选准备与 Base 分类合流 / trace / history]
@@ -140,11 +152,11 @@ flowchart TD
 
 ## 4. N1：Surface 主链重构
 
-本章描述完整目标及已实际尝试的组织，不代表全项仍在生产。2026-11-14集中验证后，mixed Tile的代表扫描和直接映射hash缓存都已因完整kernel负收益移除；最终生产只保留原有uniform primitive广播与精确逐像素恢复，needs窄化、Tile提前发布、role复用与atlas已切换。未完成的P01不以“方向错误”永久否决；下一次必须先处理完整GeometryCompletion在大着色核中的live state，而非再次增大槽数或更换认领原子。
+本章以N1.1～N1.4组织目标。N1.2的字典描述仅保留为已否决机制的成本依据，不是待办；其替代为已实施流式前端。当前连续工作为N1.3方向光解耦→N1.4太阳纹理与旧产品退休→组合关闭；详细状态只读执行主表。
 
 ### N1.1 将执行 Tile 产品从 late Surface state 中拆出
 
-当前 `NativeSurface::prepareFrameNow/createState` 同时处理 extent/bin 分配、四组 binding、轮换 temporal 纹理和数值上传；`encode` 内再执行 bins。目标是让 `NativeExecutionBins` 按 extent+publication 拥有自己的稳定资源及提交事务，最终 Visibility 后即可编码分类/定稿，Surface 只读取 Tile 队列。
+原实现`NativeSurface::prepareFrameNow/createState`同时处理extent/bin分配、四组binding、轮换temporal纹理和数值上传，`encode`内再执行bins。目标是让`NativeExecutionTiles`按extent+publication拥有稳定资源与提交事务，最终Visibility后编码分类/定稿，Surface只读取队列。
 
 保留现有 12 B Tile record、64-bit mask 和 32 B bin indirect metadata；第一步不为每个 Tile 新增 primitive 列表到显存。背景/无效 winner 的 Seed writer 跟随分类移动，dense/empty 路径也有唯一且完整的背景写域。生产 `Surface.encode` 删除重复 bins 调度，所有直接消费者在同一单元切换。
 
@@ -164,7 +176,7 @@ CPU 状态随后分为稳定 program/material/extent 资源和按已提交角色
 
 试验布局按生成后的corners fields计算shared bytes：每槽work24 B、entry32 B、completion=`80+48×cornerFields` B、valid4 B、代表atomic4 B，各独立workgroup变量按16 B向上取整，再加key staging512 B、广播标量32 B；dense额外528 B，VT mailbox另加。K16约5.03～6.53 KiB（compact、无VT），试验具备16/8/4/1能力缩容。最终生产删除该容量变体及申请/读取路径，恢复仅1个uniform广播payload，descriptor仍保留按生成fields统计完整shared上界与创建前检查。没有第二套可切换生产owner。
 
-执行结果：代表扫描Surface17.383 ms、直接映射hash28.158 ms；撤掉mixed缓存后的同条件Surface13.404 ms。这些完整kernel数据否定的是这两种**具体物理组织**，不证明几何恢复本身便宜，也不能归因于某个未测的精确register数。数据依赖和多份完整corners的shared/private复制、barrier、分支存活以及编译器调度是后续必须隔离的原因；没有硬件counter时不伪称已定位spill。下一次P01应先拆明position/coefficient与material attributes的真正消费者频率，并把复用放在不会扩张完整shader live state的位置，Cost Card承担新的交通与调度；新闭包完整后再原子替换，不复活本次缓存或建立A/B桥。
+执行结果：代表扫描Surface17.383ms、hash28.158ms；撤掉mixed缓存后13.404ms。否定的是两种具体物理组织，不证明恢复便宜，也不证明精确spill。其后流式前端已实施，当前不发出“下一次P01”或第三轮缓存指令；未消除的mixed位置/系数重复在N1结果中公开保留。
 
 GeometryCompletion 的 fields 可按 program needs 生成窄结构；完整语义先闭合，再删确实无消费者的 UV/color/tangent 字段，不靠压低所有属性精度达到预算。缓存生命只到当前 workgroup；新增 persistent bytes、GPU pass、submit 均为 0。
 
@@ -172,11 +184,11 @@ GeometryCompletion 的 fields 可按 program needs 生成窄结构；完整语�
 
 ### N1.3 独立 opaque 方向光求值
 
-新增目标 owner `render/lighting/OpaqueDirectionalLightPass.ts` 与 shader `shaders/opaque_directional_light.ts`。输入为最终 Key/depth、FrameInstance、resident position reader、VSM sampling publication/常量与真实 filter phase；N1.3 先采用 **r32float，全内部原生分辨率**的 visibility，闭合现有 f32 阴影数值；N1.4 接着将它替换为下面的方向光联合产品。无 history。
+目标owner `render/lighting/OpaqueDirectionalLightPass.ts`与shader `shaders/opaque_directional_light.ts`输入最终Key、FrameInstance、resident position reader、VSM sampling publication/常量与真实phase。最终产品为N1.4定义的RGBA32float；N1.3数值校核由测试专用冻结入口独立写R32，与产品A逐f32比较。没有production R32中间mask、history或额外submit。
 
-选择 r32float 是为了第一版直接承接现有 f32 visibility 数值，不先把 mask 降到 R8 再混入结构收益。1080p 新增临时约 8.29 MB，逻辑写+读约 16.59 MB/帧；N1.3 关闭 VSM 时没有这个临时 mask。N1.4 的联合方向光产品按实际 lit+VSM/Physical Sun consumer 启停：只有 Physical Sun 时 A=1，只有几何阴影时 RGB=1，没有 consumer 时不分配。
+保留f32 visibility，不先压R8。完整产品按opaque Physical Sun consumer启停：阴影关闭时A=1但太阳仍有RGB消费者；无opaque lit consumer时不分配。VSM-only而无Physical Sun的独立模式不在当前生产能力内，不为假想consumer保留产品。
 
-shader 只恢复面位置/面法线和接收资格，不解码 UV、材质贴图、切线或完整 PBR 属性。使用 N1.2 的 position-only 局部复用组织。天空、无效 winner、unlit、明确不接收阴影等像素写定义好的 neutral 值；合法有贡献像素执行当前完整 PCF/PCSS profile。材质相关的 micro visibility、BRDF 和贡献门控留在 Surface，不能一起烘成几何 mask。
+shader只恢复面位置/面法线/接收资格，不解码UV、材质贴图、切线或PBR属性；不引入mixed字典。天空/无效winner写neutral，不接收阴影的有效winner仍生产太阳RGB、A=1。unlit像素可能被几何producer额外查询但没有材质消费者，这笔成本计入。合法receiving像素执行完整PCF/PCSS；micro、BRDF和材质贡献门控留在Surface。
 
 当前按 `direct_physical_can_contribute` 才运行的 VSM，在独立 pass 中只能使用可提前证明的贡献门控；因此可能新增少量“结果最终未被使用”的阴影查询。这笔工作必须计入组合成本，不用减少 shader 文本量冒充动态采样次数减少。
 
@@ -196,15 +208,15 @@ shader 只恢复面位置/面法线和接收资格，不解码 UV、材质贴图
 
 每 mip gutter 额外面积是 `4N+4` texel；未含 atlas packing 空洞，不能仅报 perimeter 作为实际峰值。采用硬件滤波会引入插值精度差异，明确按相同逻辑过滤核的数值适配验证，不标成逐比特一致，也不减少预滤波样本。
 
-太阳项在新的方向光阶段直接采样物理环境已有 transmittance 纹理，沿用 Takram 的高度、太阳盘/horizon、光度和世界尺度。N1.4 将临时 R32 阴影产品一次替换为 **RGBA16float 方向光场**：
+太阳项在新的方向光阶段直接采样物理环境已有transmittance纹理，沿用Takram的高度、太阳盘/horizon、光度和世界尺度。当前N1.4替代原RGBA16量化设计为 **RGBA32float方向光产品**：
 
-- RGB=`atmosphere transmission × finite-disk horizon × cloud solar transmission`，都是当前算法的无量纲衰减；A=当前 VSM visibility。无太阳/天空/invalid 的完整写域明确。
-- Surface 读取一次，RGB 乘原 `sun_irradiance`、光度系数与 luminance scale，再按原 ReceivesShadow 与材质 micro visibility 语义使用 A。未接收 VSM 的材质仍保留原来的云太阳透射率。
-- 场中不存未经曝光的 HDR irradiance，避免 fp16 溢出；不为了压范围给大值 clamp。有效 [0,1] 信号的 fp16 舍入误差上界约 2.45e-4，硬件 LUT 过滤还有其独立误差，按明确数值适配验证。
-- 1080p 最终产品约 16.59 MB、逻辑写+读约 33.18 MB/帧，**替换**前面的 R32 mask，不同时保留两张常态产品。该带宽比单 mask 更高，组合收益必须承担它。
+- RGB为原`atmosphere_sun_irradiance`完整光度结果，再按原顺序乘`cloud_solar_world`；A为原f32 VSM。背景/invalid写RGB0/A1，debug写RGB原调试值/A-1。
+- Surface读取一次，保留原`incident * min(shadow,micro)`后再应用BRDF的运算次序；不将几何阴影和micro分别相乘。未接收VSM仍保留云太阳透射率。
+- HDR irradiance保持f32，不half量化、不clamp大值。原LUT硬件过滤相对buffer软件插值的数值差异单列，不以最终half输出掩盖。
+- 1080p最终产品33.18MB、逻辑写+读66.36MB/frame；替换测试中的R32校核mask，不保留两张production产品。相对原RGBA16方案带宽加倍，是保持光度/运算顺序的明确代价，组合成本裁决。
 - 材质阶段只增加一个方向光纹理，替换原 atlas 查询纹理，不再为了 Solar 额外增加一个 sampled texture；高贴图材质仍完整可用。cloud/atmosphere 重核和其查询绑定同时退出 opaque 材质 shader。
 
-删除不再有消费者的 `FinalPixelSolarPublication` LUT→buffer copy 与手工四 half texel 解码；先逐一核清 `FinalPixelAbi` 直接消费者，再收缩 directory，不影响仍由其他模块使用的噪声或 lighting 数据。新 lighting pass 的绑定单独协商，不携带整套材质纹理。**不采用每 Tile 单一高度透射率广播作为默认优化。** 这里的 fp16 写出是明确的数值适配，不是偷偷降低全局分辨率或删减 PCF/PCSS 采样。
+删除不再有消费者的`FinalPixelSolarPublication` LUT→buffer copy与手工四half texel解码；收缩directory但保留其他模块的完整noise/lighting段。透明直接用原大气纹理，不恢复buffer。新lighting绑定独立协商，不携带材质纹理；不采用Tile单高度透射率广播，不改变原生比例或PCF/PCSS采样。
 
 ## 5. N2：SSSR 工作与数据重构
 

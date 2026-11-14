@@ -27,6 +27,8 @@ import {
 import { PACKED_CAMERA_TYPE } from "../../shaders/packed_camera.js";
 import { NativeExecutionBins } from "./NativeExecutionBins.js";
 import { NativeExecutionTiles, type NativeExecutionTileFrame } from "./NativeExecutionTiles.js";
+import { OpaqueDirectionalLightPass } from "../lighting/OpaqueDirectionalLightPass.js";
+import type { AppearanceProgramDescriptor } from "../../gpu/AppearanceProgramRegistry.js";
 
 export interface NativeSurfaceGeometry {
   readonly completion: GPUBuffer;
@@ -69,6 +71,7 @@ export interface NativeSurfaceFrame {
   readonly camera: GPUBuffer;
   /** Optional FrameGraph-owned final HDR. Surface never destroys a borrowed output. */
   readonly output?: GPUTexture;
+  readonly directional?: GPUTexture;
   readonly visibility: GPUTexture;
   readonly depth: GPUTexture;
   /** Optional provider-owned pre-exposed HDR initialization image. Default is black. */
@@ -106,6 +109,11 @@ interface RouteState {
 }
 
 interface ExtentState {
+  readonly geometry: NativeSurfaceGeometry;
+  readonly visibility: GPUTexture;
+  readonly directional?: GPUTexture;
+  readonly directionalProfile?: NonNullable<AppearanceProgramDescriptor["opaqueDirectional"]>;
+  readonly directionalLighting: readonly GPUBindGroupEntry[];
   readonly allocation: ExtentAllocation;
   readonly width: number;
   readonly height: number;
@@ -130,6 +138,8 @@ interface ExtentState {
 /** Storage depends on extent/code, while frame products are late-bound. References
  * include submitted binding snapshots until their actual completion fences. */
 interface ExtentAllocation {
+  readonly directionalSettings?: GPUBuffer;
+  readonly ownedDirectional?: GPUTexture;
   readonly width: number;
   readonly height: number;
   readonly publication: GpuNativeMaterialPublication;
@@ -154,12 +164,22 @@ interface ExtentAllocation {
 export class NativeSurface {
   private readonly bindGroups = new GpuBindGroupCache();
   readonly tiles: NativeExecutionTiles;
+  readonly directional: OpaqueDirectionalLightPass;
+  private directionalEncoded = false;
   get ready(): Promise<void> {
     return this.tiles.ready;
   }
-  async preparePipelines(background: boolean): Promise<void> {
+  async preparePipelines(background: boolean, publication?: GpuNativeMaterialPublication): Promise<void> {
     if (background) {
       await this.ready;
+    }
+    if (publication) {
+      await this.prepareDirectionalPipelines(publication);
+    }
+  }
+  private async prepareDirectionalPipelines(publication: GpuNativeMaterialPublication): Promise<void> {
+    for (const profile of publication.opaqueDirectionalProfiles) {
+      await this.directional.prepare(profile.filter, profile.clouds);
     }
   }
   private neutralEntries: readonly GPUBindGroupEntry[] | null = null;
@@ -196,6 +216,7 @@ export class NativeSurface {
       }
     }
     this.tiles = new NativeExecutionTiles(device, finalPixel, graphics, programs?.tiles);
+    this.directional = new OpaqueDirectionalLightPass(device);
     void device.lost.then(() => this.destroy());
   }
 
@@ -300,6 +321,7 @@ export class NativeSurface {
       (this.neutralEnvironmentTexture === null ? 0 : 8);
     for (const allocation of allocations) {
       total += allocation.width * allocation.height * Number(allocation.ownedHdr !== null) * 8;
+      total += allocation.ownedDirectional ? allocation.width * allocation.height * 16 : 0;
       total += allocation.resources.reduce((bytes, buffer) => bytes + buffer.size, 0);
     }
     return total + this.tiles.allocatedBytes;
@@ -350,6 +372,7 @@ export class NativeSurface {
     try {
       await this.ready;
       await frame.publication.ready;
+      await this.prepareDirectionalPipelines(frame.publication);
       await this.tiles.prepare(this.executionFrame(frame));
       if (this.destroyed || epoch !== this.prepareEpoch) {
         throw new Error("NativeSurface prepare was superseded");
@@ -408,6 +431,7 @@ export class NativeSurface {
         frame.width,
         frame.height,
         frame.output,
+        frame.directional,
         frame.reflections?.receivers,
         frame.publication,
         frame.visibility,
@@ -490,6 +514,15 @@ export class NativeSurface {
           PHYSICAL_LIGHTING_DIAGNOSTICS[frame.lightingDiagnostic ?? "all"]
         ])
       );
+      if (state.allocation.directionalSettings) {
+        const directionalData = new ArrayBuffer(96);
+        new Uint32Array(directionalData).set([
+          frame.width, frame.height, frame.frameIndex,
+          PHYSICAL_LIGHTING_DIAGNOSTICS[frame.lightingDiagnostic ?? "all"]
+        ]);
+        new Float32Array(directionalData).set(frame.cameraPosition, 4);
+        this.device.queue.writeBuffer(state.allocation.directionalSettings, 0, directionalData);
+      }
       state.routes.forEach((route, index) => {
         if (frame.reflections) {
           this.device.queue.writeBuffer(route.constants, 12, new Float32Array([frame.reflections.maxAlpha]));
@@ -504,6 +537,7 @@ export class NativeSurface {
       candidate = null;
       this.prepared = true;
       this.encoded = false;
+      this.directionalEncoded = frame.directional !== undefined;
     } catch (error) {
       if (candidate !== null) {
         this.release(candidate);
@@ -515,6 +549,13 @@ export class NativeSurface {
   }
 
   private validate(frame: NativeSurfaceFrame): void {
+    if (frame.directional && (
+      frame.directional.format !== "rgba32float" || frame.directional.width !== frame.width ||
+      frame.directional.height !== frame.height || frame.directional.depthOrArrayLayers !== 1 ||
+      (frame.directional.usage & GPUTextureUsage.TEXTURE_BINDING) === 0
+    )) {
+      throw new RangeError("Native Surface directional product must cover the complete native extent");
+    }
     if (frame.output !== undefined) {
       const required =
         GPUTextureUsage.STORAGE_BINDING | GPUTextureUsage.COPY_DST | GPUTextureUsage.RENDER_ATTACHMENT;
@@ -823,9 +864,9 @@ export class NativeSurface {
         throw new RangeError("NativeSurface frame inputs must cover the compiled dynamic input profile");
       }
       this.validateEntries(
-        lighting.filter((entry) => entry.binding !== 4),
+        lighting.filter((entry) => entry.binding !== 4 && !(descriptor.opaqueDirectional && entry.binding === 13)),
         frame.lightingEntries.filter(
-          (entry) => entry.binding !== 4 && lighting.some((expected) => expected.binding === entry.binding)
+          (entry) => entry.binding !== 4 && entry.binding !== 13 && lighting.some((expected) => expected.binding === entry.binding)
         )
       );
       this.validateEntries(descriptor.groups[3]!, route.materialEntries);
@@ -901,6 +942,7 @@ export class NativeSurface {
     const resources: GPUBuffer[] = previous?.resources ?? [];
     let allocation: ExtentAllocation | null = previous;
     let hdr: GPUTexture | null = null;
+    let ownedDirectional: GPUTexture | undefined;
     const buffer = (size: number, values?: Uint32Array): GPUBuffer => {
       const result = this.device.createBuffer({
         label: "NativeSurface/frame uniforms",
@@ -921,6 +963,21 @@ export class NativeSurface {
         previous?.settings ??
         buffer(this.finalPixel ? FINAL_PIXEL_SURFACE_SETTINGS_BYTES : NATIVE_SURFACE_SETTINGS_BYTES);
       const shadingView = previous?.shadingView ?? buffer(16);
+      const directionalProfile = frame.routes
+        .map((route) => frame.publication.descriptor(route.programIndex).opaqueDirectional)
+        .find((profile) => profile !== undefined);
+      const directionalSettings = previous?.directionalSettings ?? (directionalProfile && !frame.directional ? buffer(96) : undefined);
+      ownedDirectional = previous?.ownedDirectional;
+      if (directionalProfile && !frame.directional && !ownedDirectional) {
+        ownedDirectional = this.device.createTexture({
+          label: "NativeSurface/opaque directional product",
+          size: [frame.width, frame.height],
+          format: "rgba32float",
+          usage: GPUTextureUsage.STORAGE_BINDING | GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_SRC
+        });
+        this.track(ownedDirectional, "texture", frame.width * frame.height * 16);
+      }
+      const directional = frame.directional ?? ownedDirectional;
       hdr =
         previous?.ownedHdr ??
         frame.output ??
@@ -969,7 +1026,8 @@ export class NativeSurface {
       }
       const lightingEntries = [
         ...frame.lightingEntries.filter((entry) => entry.binding !== 4),
-        { binding: 4, resource: { buffer: shadingView } }
+        { binding: 4, resource: { buffer: shadingView } },
+        ...(directional ? [{ binding: 13, resource: createNativeTextureView(directional) }] : [])
       ];
       const routes: RouteState[] = [];
       frame.routes.forEach((route, bin) => {
@@ -1025,6 +1083,8 @@ export class NativeSurface {
         });
       });
       allocation ??= {
+        directionalSettings,
+        ownedDirectional,
         width: frame.width,
         height: frame.height,
         publication: frame.publication,
@@ -1039,6 +1099,11 @@ export class NativeSurface {
       };
       allocation.references++;
       return {
+        geometry: frame.geometry,
+        visibility: frame.visibility,
+        directional,
+        directionalProfile,
+        directionalLighting: frame.lightingEntries,
         allocation,
         width: frame.width,
         height: frame.height,
@@ -1071,8 +1136,30 @@ export class NativeSurface {
         }
       }
       resources.forEach((resource) => this.releaseResource(resource));
+      if (ownedDirectional) {
+        this.releaseResource(ownedDirectional);
+      }
       throw error;
     }
+  }
+
+  encodeDirectional(encoder: GPUCommandEncoder): void {
+    const state = this.preparedState;
+    if (!this.prepared || !state || this.directionalEncoded) {
+      throw new Error("Opaque directional requires one encoding of a prepared frame");
+    }
+    if (state.directional && state.directionalProfile) {
+      this.directional.encode(encoder, {
+        ...state.directionalProfile,
+        settings: state.allocation.directionalSettings!,
+        camera: state.camera,
+        geometry: state.geometry,
+        visibility: state.visibility,
+        output: state.directional,
+        lighting: state.directionalLighting
+      });
+    }
+    this.directionalEncoded = true;
   }
 
   encode(encoder: GPUCommandEncoder): void {
@@ -1081,6 +1168,9 @@ export class NativeSurface {
     }
     const state = this.preparedState;
     this.tiles.assertEncoded();
+    if (state.directionalProfile && !this.directionalEncoded) {
+      this.encodeDirectional(encoder);
+    }
     if (state.reflectionReceivers) {
       encoder.clearBuffer(state.reflectionReceivers, 0, state.reflectionBytes);
     }
@@ -1250,6 +1340,7 @@ export class NativeSurface {
       throw new Error("NativeSurface release requires a live frame boundary");
     }
     this.bindGroups.clear();
+    this.directional.releaseFrameResources();
     this.tiles.releaseFrameResources();
     for (const state of this.roleStates.splice(0)) {
       this.release(state);
@@ -1287,6 +1378,9 @@ export class NativeSurface {
       if (allocation.ownedHdr !== null) {
         this.releaseResource(allocation.ownedHdr);
       }
+      if (allocation.ownedDirectional) {
+        this.releaseResource(allocation.ownedDirectional);
+      }
       allocation.resources.forEach((resource) => this.releaseResource(resource));
     }
   }
@@ -1296,6 +1390,9 @@ export class NativeSurface {
     const resources: (GPUBuffer | GPUTexture)[] = [...state.resources];
     if (state.ownsHdr) {
       resources.push(state.hdr);
+    }
+    if (state.allocation.ownedDirectional) {
+      resources.push(state.allocation.ownedDirectional);
     }
     for (const resource of this.state?.allocation === state.allocation ? [] : resources) {
       const handle = this.accountingHandles.get(resource);
@@ -1318,6 +1415,7 @@ export class NativeSurface {
   destroy(): void {
     this.bindGroups.clear();
     this.tiles.destroy();
+    this.directional.destroy();
     for (const state of this.roleStates.splice(0)) {
       this.release(state);
     }

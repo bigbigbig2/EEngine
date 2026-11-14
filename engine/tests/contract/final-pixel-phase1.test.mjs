@@ -1,5 +1,4 @@
 import "../webgpu-test-globals.mjs";
-import { nativeSurfacePublicationDescriptors as s3Descriptors } from "../oracle/reference/s3/native_surface.mjs";
 import assert from "node:assert/strict";
 import test from "node:test";
 import "../webgpu-test-globals.mjs";
@@ -86,24 +85,18 @@ test("lost-device lighting allocation cannot be resurrected by a late successful
   }
 });
 
-test("complete Final Pixel removes the sampled-limit counterexample without a continuation", () => {
+test("complete Final Pixel directional consumer fits the sampled limit without a continuation", () => {
   const builder = new AppearanceGraphBuilder();
   builder.output("baseColor", builder.constant([0.4, 0.25, 0.1]));
   const program = lowerNativeMaterial(compileAppearanceGraph(builder.build()));
   const profile = { compact: true, productGeometry: true, unlit: false, reactive: true, physicalSun: true };
   const sampled = (descriptor) => descriptor.groups.flat().filter((entry) => entry.texture).length;
   for (const limit of [16, 19]) {
-    const material = Array.from({ length: limit - 6 }, (_, binding) => ({
+    const material = Array.from({ length: limit - 5 }, (_, binding) => ({
       binding,
       visibility: 4,
       texture: { sampleType: "float" },
     }));
-    const old = s3Descriptors(program, material, profile, {
-      maxSampledTexturesPerShaderStage: limit,
-    });
-    assert.ok(old.continuation, "current supported layout requires its explicit continuation");
-    assert.equal(sampled(old.descriptor), limit);
-    assert.ok(sampled(old.continuation) <= limit);
     const target = nativeSurfaceBindingGroups(material, { ...profile, finalPixel: true });
     assert.equal(target.flat().filter((entry) => entry.texture).length, limit);
     const fused = nativeSurfacePublicationDescriptors(
@@ -113,6 +106,8 @@ test("complete Final Pixel removes the sampled-limit counterexample without a co
       { maxSampledTexturesPerShaderStage: limit },
     );
     assert.equal(fused.continuation, undefined);
+    assert.equal(sampled(fused.descriptor), limit);
+    assert.doesNotMatch(fused.descriptor.source, /fn vsm_sample_directional/);
   }
 });
 
@@ -120,14 +115,14 @@ test("directory retains complete producer domains and rejects capacity overflow 
   for (const lookupCount of [1, 24, 48, 48 * 17 * 24]) {
     const plan = planFinalPixelLightingDirectory(limits, lookupCount, 98688);
     assert.equal(plan.descriptorOffset % 256, 0);
-    assert.equal(plan.solarOffset, 98688 * 16);
-    assert.equal(plan.solarBytes, 131072);
-    assert.ok(plan.lookupOffset >= plan.solarOffset + plan.solarBytes);
-    assert.ok(plan.lookupOffset - plan.solarOffset - plan.solarBytes + 16 <= 256);
+    assert.equal(plan.solarOffset, undefined);
+    assert.equal(plan.solarBytes, undefined);
+    assert.ok(plan.lookupOffset >= 98688 * 16);
+    assert.ok(plan.lookupOffset - 98688 * 16 + 16 <= 256);
     assert.equal(plan.bytes, plan.lookupOffset + lookupCount * 8);
     assert.equal(plan.words.byteLength, FINAL_PIXEL_LIGHTING_RANGES_BYTES);
     assert.deepEqual([...plan.words.subarray(0, 4)], [plan.lookupOffset / 4, lookupCount, 0, 98688]);
-    assert.equal(plan.words[4], plan.solarOffset / 4);
+    assert.equal(plan.words[4], 0);
     assert.equal(plan.words[7], 0, "disabled GI has no directory segment");
   }
   for (const count of [0, -1, NaN, Infinity, 1.5, 0x100000000]) {

@@ -291,7 +291,7 @@ export class Renderer {
     // Generic View pipelines depend on empty/compact/lighting profiles, not
     // the identity of every streamed material directory. VSM retains its
     // actual publication dependency because it prepares caster classes here.
-    const nativeProfile = shadow ? `${native.identity}/${native.revision}` : String(native.publication.bins.length === 0);
+    const nativeProfile = `${shadow ? `${native.identity}/${native.revision}` : String(native.publication.bins.length === 0)}/${native.publication.opaqueDirectionalProfiles.map((profile) => `${profile.filter}/${profile.clouds}`).join(",")}`;
     const key = `${scene.physical_environment.weather.snapshot().enabled || scene.volumetrics.enabled}/${scene.physical_environment.source}/${native.hasTransparency}/${scene.volumetrics.enabled}/${this.weatherDiagnosticsEnabled()}/${world.identity}/${nativeProfile}/${state.format}/${state.width}x${state.height}/${lit}/${shadow}/${this._vsmSettings.dirtyPageBudget}/${aoEnabled ? `${ao.mode}` : "off"}/${policy}/${this.bloom_enabled}/${debug}/${reflectionEnabled}/${compact}/${this.packed_visibility_hzb_enabled}/${this.packed_visibility_current_hzb_late_recheck_enabled}/${Boolean(scene.lights.environment)}/native/${lightRecords}/${localLightRecords}/visibility-${visibilityDiagnostics}`;
     const current = this.pipelineReadiness.get(state);
     if (current?.key === key) {
@@ -317,7 +317,7 @@ export class Renderer {
           this.packed_visibility_current_hzb_late_recheck_enabled,
           shadow
         ),
-        state.surface.preparePipelines(native.publication.bins.length === 0),
+        state.surface.preparePipelines(native.publication.bins.length === 0, native.publication),
         this.presentFor(state.format).preparePipelines(debug !== RenderDebugViewValue.None && !isNativeSurfaceOverlay(debug), isNativeSurfaceOverlay(debug)),
         state.exposure.preparePipelines()
       );
@@ -3947,6 +3947,7 @@ export class Renderer {
         activeSets,
         textureBankMask,
         hasLit,
+        hasOpaqueLit: runtime.nativeMaterials!.hasOpaqueLit,
         hasTransparency: runtime.nativeMaterials?.hasTransparency ?? false,
         surfelGi: surfelGiFrame !== null,
         reflectionProfile,

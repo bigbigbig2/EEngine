@@ -32,6 +32,8 @@ verifies:
     - engine/src/devtools/FrameQueries.ts
     - engine/src/shaders/native_transparency.ts
     - engine/src/shaders/native_surface_frontend.ts
+    - engine/src/shaders/opaque_directional_light.ts
+    - engine/src/render/lighting/OpaqueDirectionalLightPass.ts
     - engine/src/shaders/native_surface.ts
     - engine/src/shaders/native_material.ts
     - engine/src/shaders/native_packet_visibility.ts
@@ -3227,7 +3229,7 @@ Adapt/Local：NativeTransparency/native_transparency的旧drawIndirect几何输�
 目标与单元见[设计](../design/eengine-native-scale1-performance-reconstruction-2026-11.md#10-来源与复用安排) / [执行](../implementation/eengine-native-scale1-performance-reconstruction-execution-2026-11.md)。本轮未复制新的上游算法，已经切换下列Local数据流与调度，保留既有算法内核与来源；实际GPU检查不提升整个donor算法adoption。研究快照/许可证/SHA-256保存在`.local/native-performance-design-2026-11-14/reference/manifest.json`。
 
 - **Reference / Local**：Wicked MIT `df44c3db4c4927492bc9c791eac715d98d7ed091` 的`visibility_resolveCS.hlsl/main`、`visibility_shadeCS.hlsl/main` → Local `NativeExecutionTiles`提前产品、uniform/divergent组织与有限role复用。16槽代表扫描/直接hash试验经过完整key/溢出GPU检查，但完整着色负收益后移除，不声称Wicked移植完成。既有Forge/DAIS插值核不变，needs窄化只删无消费者属性；最终真实Renderer覆盖/HDR及绑定fence合同独立验证。
-- **Reuse planned，沿用已核内核**：当前 Bevy `fd98063564218bd210308675602a3e9643014c31` / MIT OR Apache-2.0 的 PCF/PCSS 本地内核 → 新 opaque lighting 阶段，不恢复旧 S3 owner。Takram `b012ad06d858fc035d88aacfd73f092f93c994e4` / 既有 MIT/BSD 来源 → 太阳 transmission/horizon 与当前 cloud_solar_world → 联合方向光 RGB/A 产品。HDR 光度与 BRDF 留在材质消费；fp16 存储/硬件滤波差异独立验证。具体新函数映射在 N1 实施时补齐。
+- **N1.3/N1.4 Local调度／既有内核Reuse**：Bevy `fd98063564218bd210308675602a3e9643014c31` / MIT OR Apache-2.0 原`vsm_sampling::vsm_sample_directional`及PCF/PCSS → `opaque_directional_light::main` A通道；保留descriptor/gutter、receiver面、phase、clip blend/缺页、bias与完整tap。Takram `b012ad06d858fc035d88aacfd73f092f93c994e4` / MIT/BSD `common.getTransmittanceToSun`、`AtmosphereLightNode.setupDirect`与已采用cloud太阳采样 → 原`atmosphere_sun_irradiance`和`cloud_solar_world` → FP32 RGB。原太阳纹理硬件bilinear替代LUT buffer，保留世界尺度、有限太阳盘及光度乘法；材质consumer保留`min(shadow,micro)`和BRDF次序，透明原世界采样。Wicked同pin `visibility_shadeCS` shadow-mask消费为Reference，不复用光追、bindless或half。R32同帧、太阳独立对照与真实透明/天气验证见执行第3节；不扩大上游adoption声明。
 - **Reference only**：本轮读取 Timberdoodle Apache-2.0 `1987cf3b8ddda42585d2470bb5806efbc96c6cae` 的 `virtual_shadow_maps/invalidate_pages.hlsl`，仅支持局部页影响域研究；没有据孤立函数声称 dirty hierarchy/stream 调度已完成移植。N3 开工须补完整 producer/raster/容量闭包。
 - **Proposed port**：读取 Godot MIT `876b290332ec6f2e6d173d08162a02aa7e6ca46d` 的 `volumetric_fog_process.glsl` 及 `MODE_FOG` 前向 Beer 累积、根许可 → 拟议 FogView camera-ray RGB L/T prefix。保留本地 RGB、有限体积/高度、相函数和大气重叠语义；不能将 camera prefix 用于任意反射线，也不宣称移植整个 Godot fog 系统。
 - **Proposed port / Reference**：读取 AMD MIT `c6efa6bf7f2027b3ec94f28578bb5965eabb9e55` 的 FSR3 `reproject.h/sample.h`（Reference/LUT/Approx permutations）及 host LUT 创建代码、SSSR `classify_tiles.h` 的 base-ray/variance/copy/mirror/fallback 条件。FSR 拟选完整 LUT permutation；现有 trace 保留，SSSR 窄候选与 Base 分类融合为 Local。新的 variance-guided profile 单独设计完整 copy/denoiser/identity 适配，不冒称当前 fixed-rate 已采用。

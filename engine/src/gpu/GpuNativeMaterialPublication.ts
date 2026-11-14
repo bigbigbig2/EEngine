@@ -611,6 +611,10 @@ export class GpuNativeMaterialPublication {
     return result;
   }
 
+  get opaqueDirectionalProfiles(): readonly NonNullable<AppearanceProgramDescriptor["opaqueDirectional"]>[] {
+    return this.descriptors.flatMap((descriptor) => descriptor.opaqueDirectional ? [descriptor.opaqueDirectional] : []);
+  }
+
   /** Immutable publication-time layout/source snapshot, with the same encoding availability as pipeline(). */
   descriptor(programIndex: number): AppearanceProgramDescriptor {
     this.pipeline(programIndex);

@@ -12,7 +12,6 @@ import {
   type SssrDebug
 } from "../reflections/SssrDebug.js";
 import { VSM_FILTER_NOISE_PHASES } from "../../gpu/GpuVsmFilterAbi.js";
-import { addFinalPixelSolarPublication } from "../environment/FinalPixelSolarPublication.js";
 import { nativeWinnerGeometry } from "../ResidentWinnerGeometry.js";
 import { nativeSurfacePhysicalSunEntries } from "../../shaders/native_surface_lighting.js";
 import { FrameGraph, FrameGraphBindingLayout, type CompiledFrameGraph } from "../../framegraph/FrameGraph.js";
@@ -21,7 +20,7 @@ import { GPUCommandContext } from "../../framegraph/GPUCommandContext.js";
 import { resolveTextureView } from "../RenderTargetViews.js";
 import type { VisibilityFeature, PackedVisibilityOutputs } from "../features/VisibilityFeature.js";
 import type { SurfacePresentPass } from "../surface/SurfacePresentPass.js";
-import type { NativeSurface } from "../surface/NativeSurface.js";
+import type { NativeSurface, NativeSurfaceFrame } from "../surface/NativeSurface.js";
 import type { RenderDebugViewPass } from "../passes/RenderDebugViewPass.js";
 import type { RenderDebugViewResources } from "../passes/RenderDebugViewPass.js";
 import { RenderDebugView as RenderDebugViewValue } from "../../debug/RenderDebugView.js";
@@ -665,18 +664,6 @@ function compileSceneGraph(
         bind("environment-higher-order", (bindings) => bindings.environment!.luts.views.higherOrderScattering)
       )
     : undefined;
-  if (finalLighting !== undefined && physicalEnvironmentSun !== undefined) {
-    const solarSource = graph.import_resource(
-      "Physical Sun/original transmittance",
-      { kind: "imported" },
-      bind("final-solar-source", (bindings) => bindings.environment!.luts.transmittanceTexture)
-    );
-    finalLighting = addFinalPixelSolarPublication(graph, {
-      transmittance: solarSource,
-      target: finalLighting,
-      plan: bind("final-lighting-plan", (bindings) => bindings.finalPixelLighting!.plan)
-    });
-  }
   const localTransparentFrame = bind("transparent-local-frame", (bindings) => ({ bindings }));
   const clusters =
     lightRecords === undefined
@@ -1110,6 +1097,8 @@ function compileSceneGraph(
       );
       if (frame.environment !== null) {
         entries.push(
+          { binding: 14, resource: frame.environment.luts.views.transmittance },
+          { binding: 20, resource: owners.surface.directional.solarSampler },
           ...nativeSurfacePhysicalSunEntries({
             parameters: frame.environment.parameters
           })
@@ -1119,8 +1108,11 @@ function compileSceneGraph(
     }
     return entries;
   };
-  const native = graph.withStage("surface", "NativeSurface", () =>
-    graph.add("NativeSurface/native opaque", nativeFrame, (data, resources, context) => {
+  let directional: ResourceId | undefined;
+  const prepareNative = (
+    data: { bindings: SceneFrameBindings },
+    resources: { get(id: ResourceId): unknown }
+  ): NativeSurfaceFrame => {
       const frame = data.bindings;
       const material = frame.runtime.nativeMaterials!;
       const texture = (id: ResourceId): GPUTexture => {
@@ -1131,7 +1123,7 @@ function compileSceneGraph(
       if (giField !== undefined) {
         entries.push({ binding: 17, resource: frame.surfelGi!.screen.diffuseView });
       }
-      owners.surface.prepareFrameNow({
+      const surfaceFrame: NativeSurfaceFrame = {
         diagnostic: {
           mode: nativeSurfaceDebugMode(request.debugView),
           source: frame.virtualTextures?.debugSelection.source ?? 0xffffffff,
@@ -1154,6 +1146,7 @@ function compileSceneGraph(
         viewMatrix: frame.camera.viewMatrix,
         camera: frame.view.gpu_camera_state.buffer,
         output: texture(nativeHdr),
+        directional: directional === undefined ? undefined : texture(directional),
         reflections:
           reflectionSurface < 0
             ? undefined
@@ -1174,7 +1167,82 @@ function compileSceneGraph(
         publication: material.publication,
         routes: material.routes,
         lightingEntries: entries
-      });
+      };
+      owners.surface.prepareFrameNow(surfaceFrame);
+      return surfaceFrame;
+  };
+  if (plan.products.includes("opaque-directional")) {
+    let directionalSettings = -1;
+    const producer = graph.withStage("surface", "OpaqueDirectionalLight", () =>
+      graph.add("Opaque directional/position-only resolve", nativeFrame, (data, resources, context) => {
+        const frame = data.bindings;
+        const settings = resources.get(directionalSettings) as GPUBuffer;
+        const values = new ArrayBuffer(96);
+        new Uint32Array(values).set([
+          request.internalWidth, request.internalHeight, frame.frameIndex,
+          PHYSICAL_LIGHTING_DIAGNOSTICS[frame.view.environment.scene.physical_environment.lightingDiagnostic]
+        ]);
+        new Float32Array(values).set([
+          frame.camera.worldMatrix[12]!, frame.camera.worldMatrix[13]!, frame.camera.worldMatrix[14]!
+        ], 4);
+        const command = context.encoder as GPUCommandContext;
+        command.device.queue.writeBuffer(settings, 0, values);
+        const output = resources.get(directional!) as GPUTexture & { gpu_texture?: GPUTexture };
+        const visibility = resources.get(result.frame.visibilityKey) as GPUTexture & { gpu_texture?: GPUTexture };
+        const publication = frame.runtime.nativeMaterials!.publication;
+        const profile = publication.bins.map((bin) => publication.descriptor(bin.programIndex).opaqueDirectional)
+          .find((candidate) => candidate !== undefined);
+        if (!profile) {
+          throw new Error("Opaque directional demand requires a complete native publication profile");
+        }
+        owners.surface.directional.encode(command.gpu_encoder, {
+          filter: profile.filter,
+          clouds: !!request.clouds,
+          settings,
+          camera: frame.view.gpu_camera_state.buffer,
+          geometry: nativeWinnerGeometry(frame.job.prepared.execution, frame.runtime),
+          visibility: visibility.gpu_texture ?? visibility,
+          output: output.gpu_texture ?? output,
+          lighting: nativeLightingEntries(frame, resources)
+        });
+      })
+    );
+    for (const resource of [
+      cameraBuffer, result.frame.visibilityKey, result.frame.meshletWork.records,
+      result.frame.frameInstances, result.frame.frameGeometry, vertexPayload,
+      vsmSamplingConstants, vsmAtlasDepth, vsmContentVersion, physicalEnvironmentSun,
+      atmosphereEnvironment, finalLighting, lightingRanges,
+      cloudProducts?.parameters, lightRecords, clusters?.parameters, clusters?.lookup,
+      clusters?.data, surfaceEnvironment?.diffuse, surfaceEnvironment?.specular,
+      surfaceEnvironment?.dfg, directionalAo
+    ]) {
+      if (resource !== undefined && resource !== null) {
+        producer.read(resource);
+      }
+    }
+    directional = producer.create("Opaque directional/irradiance and visibility", {
+      kind: "transient_texture",
+      width: request.internalWidth,
+      height: request.internalHeight,
+      format: "rgba32float",
+      domain: "internal-full",
+      usage: GPUTextureUsage.STORAGE_BINDING | GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_SRC
+    });
+    assertTextureProduct(plan, graph, "opaque-directional", directional);
+    directionalSettings = producer.create("Opaque directional/view", {
+      kind: "transient_buffer",
+      size: 96,
+      usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST
+    });
+  }
+  const native = graph.withStage("surface", "NativeSurface", () =>
+    graph.add("NativeSurface/native opaque", nativeFrame, (data, resources, context) => {
+      const frame = data.bindings;
+      const texture = (id: ResourceId): GPUTexture => {
+        const resource = resources.get(id) as GPUTexture & { gpu_texture?: GPUTexture };
+        return resource.gpu_texture ?? resource;
+      };
+      prepareNative(data, resources);
       const command = context.encoder as GPUCommandContext;
       owners.surface.encode(command.gpu_encoder);
       if (frameTemporalPolicy(request) === "bypass") {
@@ -1209,6 +1277,7 @@ function compileSceneGraph(
     surfaceEnvironment?.specular,
     surfaceEnvironment?.dfg,
     directionalAo,
+    directional,
     vsmSamplingConstants,
     vsmAtlasDepth,
     vsmContentVersion,
@@ -1447,7 +1516,7 @@ function compileSceneGraph(
           const value = resources.get(id) as GPUTexture & { gpu_texture?: GPUTexture };
           return value.gpu_texture ?? value;
         };
-        const entries = nativeLightingEntries(frame, resources).filter((entry) => entry.binding !== 11);
+        const entries = nativeLightingEntries(frame, resources).filter((entry) => ![11, 14, 20].includes(entry.binding));
         if (request.clouds) {
           entries.splice(0, entries.length, ...entries.filter((e) => e.binding < 21));
           entries.push(

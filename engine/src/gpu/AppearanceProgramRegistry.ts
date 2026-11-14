@@ -5,6 +5,10 @@ import {
 
 /** Explicit compute resource profile; no implicit/auto pipeline layouts. */
 export interface AppearanceProgramDescriptor {
+  readonly opaqueDirectional?: {
+    readonly filter: "point" | "stable-pcf" | "soft-pcss";
+    readonly clouds: boolean;
+  };
   readonly source: string;
   readonly entryPoint: string;
   readonly workgroupSize: number;
@@ -509,6 +513,7 @@ function snapshotDescriptor(value: AppearanceProgramDescriptor): AppearanceProgr
   );
   return Object.freeze({
     source: value.source,
+    ...(value.opaqueDirectional ? { opaqueDirectional: Object.freeze({ ...value.opaqueDirectional }) } : {}),
     entryPoint: value.entryPoint,
     workgroupSize: value.workgroupSize,
     ...(value.workgroupStorageBytes === undefined

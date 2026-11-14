@@ -49,10 +49,12 @@ test("directional AO is decoded once in material scope and shared by IBL and SSS
     shader,
     /incident\.color \*= native_light_visibility\(1\.0, native_micro_visibility\(incident\.direction, occlusion\)\)/
   );
-  assert.match(shader, /native_light_visibility\(sun_visibility, native_micro_visibility/);
+  assert.match(shader, /native_light_visibility\(product.a, micro_visibility\)/);
   const main = shader.slice(shader.indexOf("fn main("));
-  assert.ok(main.indexOf("vsm_sample_directional(") < main.indexOf("native_surface_attributes("));
-  assert.ok(main.indexOf("seed_surface(") < main.indexOf("vsm_sample_directional("));
+  assert.doesNotMatch(shader, /fn vsm_sample_directional|fn atmosphere_sun_irradiance|fn cloud_solar_world/);
+  assert.ok(main.indexOf("seed_surface(") < main.indexOf("native_surface_attributes("));
+  assert.equal(descriptor.groups[1].find((entry) => entry.binding === 13).texture.sampleType, "unfilterable-float");
+  assert.ok(!descriptor.groups[1].some((entry) => [8, 10, 14, 16, 20, 21, 22, 31].includes(entry.binding)));
   assert.doesNotMatch(main, /sun_response|local_color|environment_color/);
   const environment = shader.slice(shader.indexOf("fn native_environment(material"), shader.indexOf("struct NativeSurfaceSettings"));
   assert.doesNotMatch(environment, /eengine_specular_ao_lagarde\(/);
@@ -110,6 +112,7 @@ test("full ten-material-texture profile retains all providers in one legal Nativ
     unlit: false,
     reactive: true,
     physicalSun: true,
+    finalPixel: true,
     ambientOcclusion: "directional"
   };
   const plan = nativeSurfacePublicationDescriptors(program, material, profile, {

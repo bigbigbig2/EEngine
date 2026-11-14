@@ -96,6 +96,7 @@ export function nativeTransparencyDescriptor(
     finalPixel: false,
     vsmFilter: profile.vsmFilter,
     physicalSun: profile.physical && !profile.unlit,
+    forward: true,
     clouds: profile.clouds,
     ambientOcclusion: "off" as const,
     reflections: "off" as const,
@@ -105,7 +106,7 @@ export function nativeTransparencyDescriptor(
   // without compute diagnostic, screen AO/GI, SSSR or temporal side effects.
   const shared = nativeSurfaceShadingWgsl(program, { ...shading, forward: true });
   const layout = nativeSurfaceBindingGroups([], shading)[1]!
-    .filter((entry) => !profile.clouds || entry.binding < 21)
+    .filter((entry) => entry.binding !== 14 && entry.binding !== 20 && (!profile.clouds || entry.binding < 21))
     .map((entry) => ({
       ...entry,
       visibility: GPUShaderStage.FRAGMENT,
@@ -169,10 +170,10 @@ ${
   profile.physical && profile.layers !== "insert"
     ? `
 ${profile.unlit ? ATMOSPHERE_RUNTIME_WGSL + "@group(1) @binding(12) var<uniform> native_physical_sun: PhysicalEnvironmentParameters;" : ""}
-@group(1) @binding(14) var air_transmittance: texture_2d<f32>;
+${profile.unlit ? "@group(1) @binding(14) var air_transmittance: texture_2d<f32>;" : ""}
 @group(1) @binding(18) var air_scattering: texture_3d<f32>;
 @group(1) @binding(19) var air_higher: texture_3d<f32>;
-@group(1) @binding(20) var air_sampler: sampler;
+${profile.unlit ? "@group(1) @binding(20) var air_sampler: sampler;" : ""}
 `
     : ""
 }

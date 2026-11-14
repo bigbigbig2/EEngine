@@ -929,7 +929,7 @@ export const oracles = Object.freeze([
     url: "/engine/tests/oracle/final-pixel-solar-gpu.mjs",
     entry: "runFinalPixelSolarGpuOracle",
     description:
-      "Unchanged half LUT publication and linear clamp samples against independent numeric and filtered provider references.",
+      "Original half LUT with the production directional sampler against independent CPU linear clamp.",
     timeoutMs: 120000
   }),
   Object.freeze({

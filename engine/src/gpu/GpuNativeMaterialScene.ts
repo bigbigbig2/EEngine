@@ -636,6 +636,7 @@ export class GpuNativeMaterialScene {
         finalPixel: true,
         unlit: this.materialProfiles[sourceIndex]!.unlit,
         physicalSun: this.physicalSun && !this.materialProfiles[sourceIndex]!.unlit,
+        forward: this.materialProfiles[sourceIndex]!.transparent,
         clouds: this.clouds
       });
       const providers = groups.reduce((sum, group) => sum + group.filter((entry) => entry.texture).length, 0);
