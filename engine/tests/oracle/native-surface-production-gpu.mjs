@@ -9,7 +9,10 @@ import { nativeScopeSummary } from "../../.test-dist/devtools/FrameQueries.js";
 
 import { GeometryProductBytePool } from "../../.test-dist/gpu/GeometryProductBytePool.js";
 import { selectGeometryProductResidencyProfileV1 } from "../../.test-dist/gpu/GeometryProductResidencyProfile.js";
-import { VIEW_GEOMETRY_CONTROL_BYTES, VIEW_GEOMETRY_CONTROL_OFFSETS } from "../../.test-dist/gpu/ViewGeometryAbi.js";
+import {
+  VIEW_GEOMETRY_CONTROL_BYTES,
+  VIEW_GEOMETRY_CONTROL_OFFSETS
+} from "../../.test-dist/gpu/ViewGeometryAbi.js";
 import { GPU_FRAME_INSTANCE_STRIDE } from "../../.test-dist/gpu/GpuFrameInstanceAbi.js";
 
 import { geometryProductGpuBudgetEvidence } from "../../.test-dist/gpu/GeometryProductGpuBudget.js";
@@ -284,7 +287,8 @@ export async function runNativeSurfaceProductionGpuOracle(
   _device,
   productGeometry = false,
   authoredEnvironment = false,
-  filterPerformance = false
+  filterPerformance = false,
+  frontendClosure = false
 ) {
   const phase = (name) => console.info(`native-surface-production: ${name}`);
   phase("initialize");
@@ -384,6 +388,7 @@ export async function runNativeSurfaceProductionGpuOracle(
   camera.update();
   const buffers = [];
   let capture = null;
+  let counterfactual = null;
   let fail = false;
   let actualFrame = null;
   let hdrSnapshot = null;
@@ -416,6 +421,7 @@ export async function runNativeSurfaceProductionGpuOracle(
     surface.encode = (encoder) => {
       encode(encoder);
       const frame = actualFrame;
+      counterfactual?.encode(encoder, frame);
       const pitch = Math.ceil((frame.width * 8) / 256) * 256;
       const keyPitch = Math.ceil((frame.width * 8) / 256) * 256;
       const make = (size) => {
@@ -585,8 +591,11 @@ export async function runNativeSurfaceProductionGpuOracle(
         if (key.kind === "empty") {
           continue;
         }
-        const row = key.instanceSlot * GPU_FRAME_INSTANCE_STRIDE / 4;
-        check(row + GPU_FRAME_INSTANCE_STRIDE / 4 <= instanceWords.length, "Winner instance exceeds frozen input");
+        const row = (key.instanceSlot * GPU_FRAME_INSTANCE_STRIDE) / 4;
+        check(
+          row + GPU_FRAME_INSTANCE_STRIDE / 4 <= instanceWords.length,
+          "Winner instance exceeds frozen input"
+        );
         const materialSlot = instanceWords[row + GPU_INSTANCE_RECORD_OFFSETS.material_handle / 4];
         const material = sourceBySlot.get(materialSlot);
         check(material !== undefined, "Winner refers to unpublished native material");
@@ -634,9 +643,7 @@ export async function runNativeSurfaceProductionGpuOracle(
     const selectedClusters = completion[VIEW_GEOMETRY_CONTROL_OFFSETS.selectedClusters / 4];
     const preparedVertices = completion[VIEW_GEOMETRY_CONTROL_OFFSETS.transformedVertices / 4];
     const preparedTriangles = completion[VIEW_GEOMETRY_CONTROL_OFFSETS.emittedTriangles / 4];
-    [current.hdr, current.winner, current.completion, current.instances].forEach((buffer) =>
-      buffer.unmap()
-    );
+    [current.hdr, current.winner, current.completion, current.instances].forEach((buffer) => buffer.unmap());
     return {
       visiblePixels: [...counts.values()].reduce((a, b) => a + b, 0),
       maximumError,
@@ -671,6 +678,73 @@ export async function runNativeSurfaceProductionGpuOracle(
     await tick();
     const first = await inspect();
     phase("first inspected");
+    if (frontendClosure) {
+      const { createNativeSurfaceCounterfactual } = await import("./native-surface-counterfactual.mjs");
+      counterfactual = await createNativeSurfaceCounterfactual(renderer, scene);
+      await tick();
+      const exactProducts = await counterfactual.compare();
+      camera.position.x += 0.1;
+      camera.update();
+      await tick();
+      exactProducts.push(...(await counterfactual.compare()));
+      await counterfactual.destroy();
+      counterfactual = null;
+      renderer.setVsmSettings({ filterMode: "soft-pcss" });
+      await tick();
+      counterfactual = await createNativeSurfaceCounterfactual(renderer, scene);
+      await tick();
+      const pcssExactProducts = await counterfactual.compare();
+      await counterfactual.destroy();
+      counterfactual = null;
+      renderer.worldStates.get(scene).generation.invalidate();
+      await tick();
+      const shadow = await inspectVsm();
+      const physical = await inspect();
+      materials[4].roughness_factor = 0.27;
+      await tick();
+      const edited = await inspect();
+      camera.position.x += 0.2;
+      camera.update();
+      await tick();
+      const moved = await inspect();
+      const before = { frame: renderer.frame_count, seed: renderer._defaultViewState.seed.readIndex };
+      fail = true;
+      let aborted = false;
+      try {
+        await tick();
+      } catch (error) {
+        aborted = String(error).includes("injected native production abort");
+      }
+      fail = false;
+      check(
+        aborted &&
+          renderer.frame_count === before.frame &&
+          renderer._defaultViewState.seed.readIndex === before.seed,
+        "aborted early Seed does not publish or advance the frame"
+      );
+      await tick();
+      const retried = await inspect();
+      renderer.resize(193, 129);
+      camera.aspect = 193 / 129;
+      camera.update();
+      await tick();
+      const resized = await inspect();
+      return {
+        passed: true,
+        actualRenderer: true,
+        first,
+        shadow,
+        physical,
+        edited,
+        moved,
+        retried,
+        resized,
+        exactProducts,
+        pcssExactProducts,
+        abortRetainedSeed: true,
+        errors
+      };
+    }
     if (filterPerformance) {
       renderer.resize(1920, 1080);
       camera.aspect = 1920 / 1080;
@@ -847,8 +921,10 @@ export async function runNativeSurfaceProductionGpuOracle(
     await tick();
     const stable = await inspect();
     check(stable.preparedVertices === 0, "Resident pulling must not materialize transformed vertex scratch");
-    check(stable.preparedTriangles > 0 && stable.selectedClusters > 0,
-      "Resident indexed pulling must emit real source triangles for the independently checked material winners");
+    check(
+      stable.preparedTriangles > 0 && stable.selectedClusters > 0,
+      "Resident indexed pulling must emit real source triangles for the independently checked material winners"
+    );
     renderer.temporal_jitter_enabled = false;
     const fsrBeforeGeometryComparison = renderer.fsr3_enabled;
     renderer.fsr3_enabled = false;
@@ -1534,12 +1610,11 @@ export async function runNativeSurfaceProductionGpuOracle(
       actualFrame.lightingEntries.some((entry) => entry.binding === 9),
       "Production Native omitted final lighting range contract"
     );
-    const scratchBytes = nativeScratchOwners
-      .reduce(
-        (total, owner) =>
-          total + (beforeDestroy.owners[owner]?.buffer ?? 0) + (beforeDestroy.owners[owner]?.texture ?? 0),
-        0
-      );
+    const scratchBytes = nativeScratchOwners.reduce(
+      (total, owner) =>
+        total + (beforeDestroy.owners[owner]?.buffer ?? 0) + (beforeDestroy.owners[owner]?.texture ?? 0),
+      0
+    );
     check(
       memory.owners.nativeSurfaceScratch.allocatedBytes === scratchBytes,
       "Memory evidence omitted or double-counted native scratch"
@@ -1561,10 +1636,15 @@ export async function runNativeSurfaceProductionGpuOracle(
       await renderer.releaseScene(scene);
       const released = renderer.sourcePublicationEvidence();
       check(
-        released.contents === 0 && released.leases === 0 && released.cachedContents === 0 &&
-          released.sharedGeometryProducts === 0 && released.sharedGeometryMetadataBytes === 0 &&
-          released.products.active === 0 && released.products.loading === 0 &&
-          released.products.retiring === 0 && released.products.dormant === 0 &&
+        released.contents === 0 &&
+          released.leases === 0 &&
+          released.cachedContents === 0 &&
+          released.sharedGeometryProducts === 0 &&
+          released.sharedGeometryMetadataBytes === 0 &&
+          released.products.active === 0 &&
+          released.products.loading === 0 &&
+          released.products.retiring === 0 &&
+          released.products.dormant === 0 &&
           Object.values(released.products.metadataSections).every((section) => section.usedRecords === 0),
         "Recovered Scene unload retained Product content, cache eligibility or metadata references"
       );
@@ -1664,6 +1744,7 @@ export async function runNativeSurfaceProductionGpuOracle(
     };
   } finally {
     globalThis.Worker = WorkerClass;
+    await counterfactual?.destroy();
     renderer.destroy();
     await device.queue.onSubmittedWorkDone();
     buffers.forEach((buffer) => buffer.destroy());
@@ -1674,6 +1755,9 @@ export async function runNativeSurfaceProductionGpuOracle(
 export async function runNativeSurfaceProductProductionGpuOracle(device) {
   return runNativeSurfaceProductionGpuOracle(device, true);
 }
+
+export const runNativeSurfaceFrontendProductionGpuOracle = (device) =>
+  runNativeSurfaceProductionGpuOracle(device, false, false, false, true);
 
 export async function runNativeSurfaceAuthoredIblProductionGpuOracle(device) {
   return runNativeSurfaceProductionGpuOracle(device, false, true);

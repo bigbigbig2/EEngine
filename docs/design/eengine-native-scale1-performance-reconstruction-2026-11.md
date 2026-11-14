@@ -3,6 +3,8 @@ state: current
 verifies:
   files:
     - engine/src/shaders/native_surface.ts
+    - engine/src/shaders/native_surface_frontend.ts
+    - engine/src/shaders/native_material.ts
     - engine/src/shaders/surface_geometry_completion.ts
     - engine/src/render/surface/NativeSurface.ts
     - engine/src/render/surface/NativeExecutionBins.ts
@@ -20,6 +22,28 @@ verifies:
 2026-11-14，最初设计基于 HEAD `1c8fce3691c810c999f83f799551c8e9a59bac13`。本文定义本轮性能模块的目标；当前生产切换、负收益及验证状态只读[执行计划](../implementation/eengine-native-scale1-performance-reconstruction-execution-2026-11.md)。全局约束继续使用 [Native Shading 母稿](../architecture/native-shading.md)；其他效果模块的算法语义和已发现失败继续归其原 owner。
 
 ## 1. 本轮决策
+
+### P01＋P02联合重构，2026-11-14再次授权
+
+上一有效版本已提交`af6d2925`，本单元以35.753ms整帧/13.404ms Surface为直接before，不重用最初40.621ms来夸大新增收益。用户授权提交后连续设计实施；不重启16槽、全局triangle cache或独立RGBA16方向光场。
+
+联合决定是**position-only setup → 原阴影查询 → 流式属性/CXY → 原材质/光照/Seed**，同一native dispatch内完成。它不是只加一个helper：opaque入口删除完整`GeometryCompletion`和完整instance的workgroup传递；setup只含三角形索引、原48B系数、world position corners与plane。属性解码后立即计算真实需要的C/X/Y值，不先构造所有属性corners再逐个helper按值传递。最终receiver只携带position/plane/flags与必要身份，Seed在属性求值前完成，避免完整instance跨过材质/IBL/PCF。
+
+P02选择早查询而不是新增跨pass mask：当前`direct_physical_can_contribute`同时接受`no_l!=0`和`translucency_no_l!=0`，即使translucency为0也不剔除背面，所以普通有限非垂直法线几乎都查询；先运行原VSM核，材质仅在自己的完整贡献门控内消费。极端双垂直/零贡献像素可能新增查询，结果不影响颜色；这笔额外成本明确计入。完整PCF/PCSS、phase、receiver面法线、ReceivesShadow、debug、太阳/云与微遮挡数学不改变。没有把normal map的贡献门控误换成几何NdotL。此调度消除DirectPhysicalResponse、local/IBL RGB和reflection私有结果跨PCF的活跃依赖，不保证编译器register数，整核实测裁决。
+
+| 实际值 | 消费阶段 | 生命周期 |
+| --- | --- | --- |
+| 完整key/work/entry | winner合法性、route、Seed/材质常量基址 | invocation；不建slot字典 |
+| vertices、coefficients、position corners/plane | 同一winner的position/原CXY权重 | setup只在当前workgroup/属性前端存活；单primitive广播只复用setup，不共享normal/UV/tangent/color |
+| normal/tangent/UV/color | program真正使用的center或neighbor | 按属性流式解码→插值；不形成全属性triangle结构；normal/tangent变换/normalize次序不改 |
+| position/face、flags | 早VSM/太阳/局部光、最终调试 | f32紧凑receiver；motion/identity由原Seed函数先写，不改变Temporal owner |
+| 材质/BRDF/IBL | native code与原光照求和 | fused，不物化GBuffer、太阳response或HDR中间图 |
+
+Cost Card：新增persistent/transient GPU bytes、pass/dispatch/submit均0；uniform Tile广播payload从176B instance＋所有属性corners改为128B setup（依最终WGSL layout统计），mixed Tile没有缓存/atomics/额外barrier。完整setup的三位置/系数ALU保留，P01这版主要消除属性包构造/搬运及无消费者neighbor求值，不冒称消掉mixed重复位置恢复。0/50/100%重复覆盖均只有已有uniform广播特例；没有零命中管理税。潜在新增早shadow查询为0～完整receiving-pixel数量，按整kernel承担；不以预测occupancy或源码行数宣称收益。若真实整核负收益，保留原数据并定位新前端/早shadow的具体成本，不恢复LDS cache。
+
+来源：重新读取Wicked MIT `df44c3db4c4927492bc9c791eac715d98d7ed091`完整`surfaceHF.hlsli::{preload_internal,load_internal,load}`及`visibility_shadeCS/main`，采用其setup→按属性立即插值→shade的执行组织作为Reference；其bindless、ray bary、顶点normalize/half/tangent差异不移植，沿用本地固定Forge/DAIS homogeneous winner/有限差分与精度，故明确为Local重排，不声称忠实移植Wicked shading。VSM继续既有Bevy固定内核，太阳沿用Takram，不改算法profile。独立验证要比原GPU的normal/tangent/UV/CXY/plane/primary position、近裁剪W=0/镜像、Seed与最终HDR；之后同条件静止一轮、必要运动短窗，仍不跑全套。
+
+本单元已实施上述边界：生产opaque不再构造完整GeometryCompletion；A/B/C诊断切片和GI的真实完整属性消费者仍使用原数学，不能据此称为生产双owner。独立属性对照与同帧HDR/Seed对照已通过，完整成本和剩余P01职责见执行第9节。P01的mixed重复position/coefficient恢复仍存在；P02也没有变成独立阴影pass或证明register spill消除，不能把本轮19%的Surface改善写成报告两项全量完成。
 
 ### 2026-11-14修订：第一、二阶段的实际授权边界
 

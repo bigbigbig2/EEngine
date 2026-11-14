@@ -19,6 +19,8 @@ verifies:
 
 ## 1. 执行顺序与模块边界
 
+当前新授权优先第9节P01＋P02联合单元；第8节是已提交`af6d2925`的对照点，P01/P02当时未关闭，不因新模块开始追认为完成。
+
 | 顺序 | 单元 | 实际交付/切换 | 状态 |
 | --- | --- | --- | --- |
 | 0 | B0 原生基线 | 固定 scale 1、完整场景与真实效果；保存当前图、参数、资源与短 GPU 样本 | Bistro已采集，按用户要求缩减并停止；见本机报告，非全部场景/生命周期资格 |
@@ -237,3 +239,39 @@ N1.4 的方向光场 fp16/硬件过滤是本设计已明确的数值适配，先
 **结论不是“报告大部分被pass”**：十二项逐条裁决已写设计第2节；P01/P02仍是真实未关闭，P03/P04、P05/P06、P08/P10/P11剩余继续保留。此次约12%未达到25%～35%总体研发目标。下一优先级是重新按当前13.4ms Surface拆明恢复/属性/内联光照live-state的原子闭包，同时启动授权后的VSM receiver/dirty工作生成；天气主视线prefix与云逐像素时域独立大改，AO/联合深度/终端随后。Q1粗糙反射淡出或donor LUT/f16仍可在scale1独立授权，不必等0.7/0.5，不混入本次同条件成绩。本轮停止，不自动开N3/N4。
 
 本轮复用：Wicked固定df44c3d/MIT的uniform/divergent Tile组织为Reference，已移除的代表lane缓存为Local试验；AMD固定c6efa6bf/MIT的SSSR classify压缩和完整边界为Reference，保留本地fixed-rate选中语义，不冒称启用variance donor；FSR沿用已移植SDK1.1.4的SpdReduce4与精确Lanczos表达，片上调度/不变量提取为Local适配。既有Forge/DAIS插值、Filament预滤波和oct折叠来源不变。实际source→owner→consumer及未覆盖项见[既有来源账本](../porting/renderer.md#native-scale1-performance-design-20261114)，不扩大donor adoption或跨硬件声明。
+
+## 9. P01＋P02联合重设计与实施
+
+授权：提交当前有效版后连续实施。before为`af6d2925`、本机固定Bistro35.753ms/Surface13.404ms；不更改scale/反射预算/画质。设计见第1节新修订。本轮新前端/早阴影单元已接通并完成下列集中短验证，不代表P01/P02报告全量目标关闭；没有跨到VSM producer/天气。
+
+1. 提交有效版：完成`af6d2925`，动机/范围/实际验证/未测项目已写commit正文。
+2. 新opaque前端：position-only setup、属性流式插值、真实neighbor需求、轻量广播，删除生产完整corners/instance传递；所有opaque直接消费者同步切换。GI的完整corners是自身真实consumer，非生产compatibility bridge。
+3. 阴影早查询＋Seed早消费：保留原query/光照算法与精度，完整receiver资格/debug/invalid写域；native材质核不再携带大包或BRDF response跨PCF。
+4. 前端原数值独立GPU对照、少量合同/真实Renderer画面与生命周期集中检查；最后静止一轮与必要运动短窗，比较Surface完整kernel和整帧，不每patch跑全库/benchmark。
+
+本单元不增加独立阴影mask、RGBA16方向光场、不启用16槽/全局缓存、poly/f16或低比例；不跨入VSM producer/天气大模块。完整来源核读本地副本`.local/surface-p0102-2026-11-14/wicked-surfaceHF.hlsli`，SHA256 `a29e88a82b91e35337f49c976d4cf30decfffc98144389c14b47338ef847a3ab`；MIT pin与路径见设计，状态保持Reference/Local。
+
+### 9.1 代码切换与验证
+
+- `native_surface_frontend.ts`：128B position/triangle setup、逐属性解码/原次序变换与CXY插值。`native_material.ts`从原IR coordinate ancestry发布`inputPointCounts`，只删除未被evaluator读取的neighbor输入，不改变非线性/texture-driven坐标的三点需求。uniform广播只共享setup，不共享完整instance/全属性corners；没有mixed字典/原子/新增dispatch。
+- `native_surface.ts`：原VSM核移到material attributes/evaluator之前；完整contribution gate仍在太阳BRDF消费者内，额外无贡献查询不会写颜色。Seed在同一有效winner路径提前写，提交/abort仍归原Temporal owner。原late-sun分支删除；透明共享shading调用同步改为真实receiver plane，不恢复第二生产路径。Solar buffer、VSM/太阳数学、材质/IBL与half最终输出均保留。
+- typecheck与fresh build:test通过。30项直接Surface/光照/材质publication合同通过，新增coordinate ancestry和center-only隔离；原`native-material-scene`另有旧测试期待默认零Coat为base-coat而失败，属于上一版能力裁剪的旧断言；`native-material-bindings`因退休`createNativeDiffuseBindings`导入失败，未恢复API或改无关测试，原失败保留。没有声称全库通过。
+- `native-surface-frontend`：24组、4320个scalar与原完整geometry/CXY GPU输出一致，最大误差0；覆盖normal/tangent/UV0/UV1/UV2/color/全部几何语义、mirror/shear、W=0/负W、plane与primary position。首次报告在unmap后读取typed-array length导致scalarChecks错误显示0，随后修复报告，真实比较循环已执行，原件保留。
+- `native-surface-frontend-production`：真实Renderer有normal/ORM、MASK、镜像材质与实际VSM页；同帧测试专用`af6d2925`冻结入口对照，stable-PCF静止/移动与soft-PCSS各比较HDR688128B、Seed1376256B、response344064B、identity1376256B逐字节一致。旧入口通过`node engine/tests/oracle/prepare-native-surface-reference.mjs`从Git固定revision生成，仅oracle导入，仍共享未改的数学helpers，不冒称冻结了全部依赖。无production A/B开关或旧owner。还覆盖材质修改、encode后abort不推进Seed、retry及NPOT193×129resize。`sssr-phase12-production`与真实透明M2回归通过；透明覆盖Sun/VSM、normal/coat、VT feedback、abort/resize。
+- 测试原件`.local/surface-p0102-2026-11-14/{frontend-02,physical-production-03,sssr-production,transparency}.json`。独立前端/小场景同帧对照不替代全Bistro逐像素运动差分、全天气或跨设备资格；这些未运行。用户指出耗时后停止追加采集，没有重跑三轮/全库。
+
+### 9.2 本机一轮结果
+
+与第8节相同Release、pose、DPR1、1920×1080/scale1、AO/SSSR/VSM/曝光等预算，静止128帧，道路慢640/快256帧，每输入仅一轮。本轮静止覆盖2045356.125、Base rays511538.375、Coat0、dirty0，与before一致；不是少画像素或少射线。GPU时钟/温度/后台干扰记录在原CSV，一轮数字不具备置信区间。
+
+| 输入 | 上版GPU Mean/P95 ms | 本轮GPU Mean/P95 ms | 新增Mean下降 |
+| --- | ---: | ---: | ---: |
+| 门前静止 |35.753 /36.045|33.645 /34.210|5.9%（-2.108ms）|
+| 道路慢速 |36.334 /37.749|34.502 /36.176|5.0%|
+| 道路快速 |36.399 /38.076|34.454 /36.569|5.3%|
+
+Surface scope193静态Mean13.404→10.857ms（-19.0%），慢速13.280→10.853、快速13.237→10.791ms；完整Surface下降大于整帧净降，其余阶段单轮略有上升，不能把2.547ms全当净帧收益。SSSR7.609→7.722、FSR4.228→4.304ms，本轮未修改它们；不继续采多轮来挑数。普通静态提交28.147→29.785/s，非显示FPS；render同步P50/P95由2.115/5.730→2.280/3.360ms，P50未改善。没有新道路normal FPS/CPU，不从capture反推。
+
+相对最初40.621ms，累计静态整帧下降17.2%，仍未到总体25%～35%目标。静止/道路均errors与sourceChanged为空，1024个timestamp帧完整、相机FrameKey缺失0，去/返/两端停留覆盖；释放后Geometry/resources均0。两会话资源账本peak约1.022GB，与上版同量级，不将小幅峰值波动解释为新内存优化。截图端点已看，无明显缺几何/黑块；截图不替代运动差分。全部原件和离线`summary.json`位于`.local/validation/bistro-p0102-2026-11-14/`。
+
+本轮把联合前端/live-state重排作为一个可独立交付的真实闭包，不再围绕16槽试错；剩余P01重复position/coefficient恢复、P02内联查询成本明确未关闭。下一设计仍应基于当前10.86ms Surface和7.72ms SSSR实际大头，不自动宣告Surface完成后跳过，也不跨模块。本轮代码、验证入口与本文随同一提交归档；上版检查点为`af6d2925`。

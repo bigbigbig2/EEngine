@@ -14,6 +14,8 @@ const { NativeSurface } = await import("../../.test-dist/render/surface/NativeSu
 const { nativeSurfaceDescriptor } = await import("../../.test-dist/shaders/native_surface.js");
 const { nativeGeometryInputsWgsl } = await import("../../.test-dist/shaders/native_geometry_inputs.js");
 const { AppearanceGraphBuilder } = await import("../../.test-dist/material/AppearanceGraph.js");
+const { snapshotAppearanceTexture } = await import("../../.test-dist/material/AppearanceGraph.js");
+const { Texture } = await import("../../.test-dist/texture/Texture.js");
 const { compileAppearanceGraph } = await import("../../.test-dist/material/AppearanceGraphCompiler.js");
 const { lowerNativeMaterial } = await import("../../.test-dist/shaders/native_material.js");
 const { AppearanceProgramRegistry } = await import("../../.test-dist/gpu/AppearanceProgramRegistry.js");
@@ -547,7 +549,8 @@ test("Product native programs close only their geometry and enabled GI consumers
   assert.doesNotMatch(native, /source_geometry: GpuGeometryRecord/);
   assert.doesNotMatch(native, /fn scgi_native_irradiance/);
   assert.doesNotMatch(native, /fn native_geometry_input\(/);
-  assert.equal((native.match(/geometry_complete_resolved\(decoded, work, instance\)/g) ?? []).length, 1);
+  assert.equal((native.match(/native_geometry_setup\(decoded, work, instance\)/g) ?? []).length, 1);
+  assert.doesNotMatch(native, /struct GeometryCompletion|wg_cache_corners|wg_cache_instance_source/);
   assert.match(native, /fn native_recover_winner/);
   assert.doesNotMatch(native, /fn geometry_complete_attributes/);
   const gi = nativeSurfaceDescriptor(program, [], { ...profile, surfelGi: true }).source;
@@ -588,16 +591,43 @@ test("Native CXY keeps neighbor points light when material inputs are direct", (
     reactive: true,
     physicalSun: true
   }).source;
-  assert.match(source, /let geometry_center = native_geometry_sample\(corners, interpolation\.weights\);/);
+  assert.match(
+    source,
+    /let attributes = native_surface_attributes\(setup, work.instance_slot, interpolation\);/
+  );
   assert.doesNotMatch(source, /let geometry_[xy] = native_geometry_neighbor_sample/);
   assert.equal((source.match(/surface_source_triangle\(decoded\.local_primitive\)/g) ?? []).length, 1);
   assert.doesNotMatch(source, /surface_source_triangle_corner\(decoded\.local_primitive/);
-  assert.match(
-    source,
-    /inputs\.x\[0u\] = native_geometry_input_neighbor_4\(corners, interpolation\.weights \+ interpolation\.dx\);/
+  assert.deepEqual(program.inputPointCounts, [1]);
+  assert.match(source, /inputs\.center\[0u\] = attributes.center.input_4/);
+  assert.doesNotMatch(source, /inputs\.[xy]\[0u\] =|result\.[xy]\.input_4/);
+});
+
+test("Native frontend keeps nonlinear coordinate ancestry and center-only outputs separate", () => {
+  const builder = new AppearanceGraphBuilder();
+  const uv = builder.input("uv0", 2, "surface", undefined, "uv0");
+  const color = builder.input("vertexColor", 3, "geometry");
+  const coordinate = builder.operation(
+    "add",
+    uv,
+    builder.operation(
+      "multiply",
+      builder.operation("sin", builder.swizzle(color, [0, 1])),
+      builder.constant(0.1)
+    )
   );
-  assert.match(
-    source,
-    /inputs\.y\[0u\] = native_geometry_input_neighbor_4\(corners, interpolation\.weights \+ interpolation\.dy\);/
+  const sampled = builder.texture(snapshotAppearanceTexture(new Texture(), "linear-rgb"), coordinate);
+  builder.output("baseColor", builder.swizzle(sampled, [0, 1, 2]));
+  builder.output("roughness", builder.input("roughness", 1, "dynamic"));
+  const program = lowerNativeMaterial(compileAppearanceGraph(builder.build()));
+  assert.equal(program.inputPointCounts[program.inputs.findIndex((input) => input.name === "uv0")], 3);
+  assert.equal(
+    program.inputPointCounts[program.inputs.findIndex((input) => input.name === "vertexColor")],
+    3
   );
+  assert.equal(program.inputPointCounts[program.inputs.findIndex((input) => input.name === "roughness")], 1);
+  const source = nativeSurfaceDescriptor(program, [], { compact: true, unlit: false, reactive: true }).source;
+  assert.match(source, /result.x.input_1 =|result.y.input_1 =/);
+  assert.match(source, /result.x.input_4 =|result.y.input_4 =/);
+  assert.doesNotMatch(source, /GeometryCompletion|atomicMin|wg_cache_representatives/);
 });

@@ -24,6 +24,11 @@ import {
 import type { AppearanceProgramDescriptor } from "../gpu/AppearanceProgramRegistry.js";
 import { NATIVE_MATERIAL_DIRECTORY_WGSL } from "../gpu/GpuNativeMaterialPublication.js";
 import { surfaceGeometryCompletionWgsl } from "./surface_geometry_completion.js";
+import {
+  NATIVE_SURFACE_SETUP_BYTES,
+  NATIVE_SURFACE_SETUP_WGSL,
+  nativeSurfaceAttributeWgsl
+} from "./native_surface_frontend.js";
 import { NATIVE_RESOLVED_POSITION_WGSL } from "./native_resolved_position.js";
 import { nativeLocalLighting, nativeLightingCoreWgsl } from "./native_local_lighting.js";
 import {
@@ -152,10 +157,11 @@ export function nativeSurfaceDescriptor(
 ): AppearanceProgramDescriptor {
   const source = nativeSurfaceWgsl(program, profile);
   const completion = /struct GeometryCompletion \{([^}]+)\}/.exec(source);
-  if (!completion) {
+  const streamed = source.includes("struct NativeGeometrySetup");
+  if (!completion && !streamed) {
     throw new Error("Native Surface requires its generated GeometryCompletion layout");
   }
-  const cornerFields = [...completion[1]!.matchAll(/: GeometryCorners,/g)].length;
+  const cornerFields = completion ? [...completion[1]!.matchAll(/: GeometryCorners,/g)].length : 0;
   return {
     source,
     entryPoint: "main",
@@ -164,9 +170,7 @@ export function nativeSurfaceDescriptor(
       32 +
       32 +
       32 +
-      GPU_INSTANCE_RECORD_STRIDE +
-      80 +
-      cornerFields * 48 +
+      (streamed ? NATIVE_SURFACE_SETUP_BYTES : GPU_INSTANCE_RECORD_STRIDE + 80 + cornerFields * 48) +
       (profile.compact ? 0 : 512 + 16) +
       (program.virtualTextures ? VT_FEEDBACK_MAILBOX_WORDS * 4 : 0),
     groups: nativeSurfaceBindingGroups(materialLayout, {
@@ -315,11 +319,6 @@ export function nativeSurfaceShadingWgsl(
 ): { lighting: string; material: string } {
   const costSlice = profile.costSlice ?? "G";
   const fusedSun = true;
-  const lateSun =
-    !profile.forward &&
-    profile.physicalSun &&
-    !profile.unlit &&
-    (costSlice === "F" || costSlice === "G" || costSlice === "K");
   const scalar = (name: string, fallback: string): string => {
     const output = program.outputs[name];
     return output === undefined ? fallback : `values[${output[0]}u]`;
@@ -491,19 +490,6 @@ fn native_environment(material: StandardMaterial, normal: vec3f, direction: vec3
     direct = material.emissive;
   }
   let color = direct + native_environment(material, mapped_normal, direction, pixel, occlusion);`;
-  if (lateSun) {
-    // End attributes/material/local/IBL before PCF. Only separate local/IBL
-    // RGB and the BRDF response survive; preserve (local + Sun) + environment.
-    materialLighting = `  if (${directEnabled}) {
-    local_color = ${localDirect};
-    sun_response = prepare_direct_physical(normalize(native_physical_sun.sun_direction_world), geometry, material);
-    sun_micro_visibility = native_micro_visibility(normalize(native_physical_sun.sun_direction_world), occlusion);
-  }
-  if (shading_view.lighting_mode == 8u) {
-    local_color = material.emissive;
-  }
-  environment_color = native_environment(material, mapped_normal, direction, pixel, occlusion);`;
-  }
   if (!profile.forward && (costSlice === "D" || costSlice === "E") && !profile.unlit) {
     // One real shared BRDF evaluation under unit irradiance. F replaces this
     // incident with the actual atmosphere Sun; it does not add a second BRDF.
@@ -569,7 +555,7 @@ fn native_environment(material: StandardMaterial, normal: vec3f, direction: vec3
       : ""
   }
   let direction = native_safe_normal(settings.camera_position_exposure.xyz - position, mapped_normal);
-  let geometry = SurfaceGeometry(mapped_normal, native_safe_normal(corners.world_plane.xyz, normal), position, direction);
+  let geometry = SurfaceGeometry(mapped_normal, native_safe_normal(resolved.world_plane.xyz, normal), position, direction);
   let view_depth = max(-(settings.view_matrix * vec4f(position, 1.0)).z, 1e-4);
   let occlusion = native_surface_occlusion(pixel, mapped_normal, material.occlusion);
 ${materialLighting}
@@ -592,8 +578,7 @@ export function nativeSurfaceWgsl(
 ): string {
   const costSlice = profile.costSlice ?? "G";
   const fusedSun = true;
-  const lateSun =
-    profile.physicalSun && !profile.unlit && (costSlice === "F" || costSlice === "G" || costSlice === "K");
+  const streamed = !["A", "B0", "B", "C"].includes(costSlice);
   if (costSlice === "Q0") {
     throw new RangeError("Q0 embedded VSM query slice is retired; use the Native Sun consumer timing");
   }
@@ -627,22 +612,26 @@ export function nativeSurfaceWgsl(
     inputKinds.push(kind);
     inputExpressions.push("");
     needs |= 1 << kind;
-    geometryKinds.add(kind);
+    if (!streamed || program.inputPointCounts[index] === 3) {
+      geometryKinds.add(kind);
+    }
     centerGeometryKinds.add(kind);
   });
   const geometrySample = nativeGeometryUsesSample(centerGeometryKinds);
   const neighborGeometrySample = nativeGeometryUsesSample(geometryKinds);
-  const geometrySampleDeclarations = [
-    ...(geometrySample
-      ? ["  let geometry_center = native_geometry_sample(corners, interpolation.weights);"]
-      : []),
-    ...(neighborGeometrySample
-      ? [
-          "  let geometry_x = native_geometry_neighbor_sample(corners, interpolation.weights + interpolation.dx);",
-          "  let geometry_y = native_geometry_neighbor_sample(corners, interpolation.weights + interpolation.dy);"
-        ]
-      : [])
-  ].join("\n");
+  const geometrySampleDeclarations = streamed
+    ? "  let attributes = native_surface_attributes(setup, work.instance_slot, interpolation);"
+    : [
+        ...(geometrySample
+          ? ["  let geometry_center = native_geometry_sample(corners, interpolation.weights);"]
+          : []),
+        ...(neighborGeometrySample
+          ? [
+              "  let geometry_x = native_geometry_neighbor_sample(corners, interpolation.weights + interpolation.dx);",
+              "  let geometry_y = native_geometry_neighbor_sample(corners, interpolation.weights + interpolation.dy);"
+            ]
+          : [])
+      ].join("\n");
   const geometryCenter = geometrySample ? "geometry_center" : "corners, interpolation.weights";
   const inputs: string[] = [];
   program.inputs.forEach((input, index) => {
@@ -657,9 +646,14 @@ export function nativeSurfaceWgsl(
         const neighbor = point !== "center";
         const inputFunction = `native_geometry_input_${neighbor ? "neighbor_" : ""}${kind}`;
         const usesSample = neighbor ? neighborGeometrySample : geometrySample;
-        pointExpression = usesSample
-          ? `${inputFunction}(geometry_${point})`
-          : `${inputFunction}(corners, ${weights})`;
+        pointExpression = streamed
+          ? `attributes.${neighbor ? point : "center"}.input_${kind}`
+          : usesSample
+            ? `${inputFunction}(geometry_${point})`
+            : `${inputFunction}(corners, ${weights})`;
+      }
+      if (streamed && point !== "center" && program.inputPointCounts[index] !== 3) {
+        continue;
       }
       inputs.push(`  inputs.${point}[${index}u] = ${pointExpression};`);
     }
@@ -788,8 +782,8 @@ ${inputs.join("\n")}
   let values = native_material_evaluate(entry.constant_base, inputs);
 ${fusedSun ? "" : rasterFlags}
   let position = resolved_position;
-  let normal = native_geometry_input_5(${geometryCenter}).xyz;
-  let tangent = native_geometry_input_6(${geometryCenter});
+  let normal = ${streamed ? "attributes.center.input_5" : `native_geometry_input_5(${geometryCenter})`}.xyz;
+  let tangent = ${streamed ? "attributes.center.input_6" : `native_geometry_input_6(${geometryCenter})`};
   let basis = mat3x3f(tangent.xyz, cross(normal, tangent.xyz) * tangent.w, normal);
 ${material}
 `;
@@ -846,8 +840,8 @@ ${material}
     : "";
   return /* wgsl */ `
 // Native cost slice: ${costSlice}
-${surfaceGeometryCompletionWgsl(needs, !["A", "B0", "B", "C"].includes(costSlice))}
-${NATIVE_RESOLVED_POSITION_WGSL.replace("resolved: GeometryResolved", "resolved: GeometryCompletion")}
+${streamed ? NATIVE_SURFACE_SETUP_WGSL : surfaceGeometryCompletionWgsl(needs)}
+${NATIVE_RESOLVED_POSITION_WGSL.replace("resolved: GeometryResolved", `resolved: ${streamed ? "NativeGeometrySetup" : "GeometryCompletion"}`)}
 ${lighting}
 ${NATIVE_DIFFUSE_AO_WGSL}
 ${LINEAR_REC709_TO_REC2020_WGSL}
@@ -890,7 +884,7 @@ ${nativePublicationAccessors("native_publication")}
 ${program.virtualTextures ? VIRTUAL_TEXTURE_FEEDBACK_WGSL : ""}
 ${profile.diagnostic ? "var<private> native_surface_debug_rgb: vec3f;" : ""}
 ${profile.diagnostic && program.virtualTextures ? program.source.replace(VIRTUAL_TEXTURE_SAMPLE_WGSL, virtualTextureSampleWgsl(true)) : program.source}
-${nativeGeometryInputsWgsl(centerGeometryKinds, geometryKinds)}
+${streamed ? nativeSurfaceAttributeWgsl(centerGeometryKinds, geometryKinds) : nativeGeometryInputsWgsl(centerGeometryKinds, geometryKinds)}
 ${
   fusedSun
     ? `fn native_face_normal(value: vec3f, position: vec3f) -> vec3f {
@@ -903,8 +897,12 @@ var<workgroup> wg_tile_broadcast: u32;
 var<workgroup> wg_representative_key: vec2u;
 var<workgroup> wg_cache_work: array<EEngineResolvedGeometryWork, 1>;
 var<workgroup> wg_cache_entry: array<NativeMaterialDirectoryEntry, 1>;
-var<workgroup> wg_cache_instance_source: array<EEngineInstanceRecord, 1>;
-var<workgroup> wg_cache_corners: array<GeometryCompletion, 1>;
+${
+  streamed
+    ? "var<workgroup> wg_cache_setup: NativeGeometrySetup;"
+    : `var<workgroup> wg_cache_instance_source: array<EEngineInstanceRecord, 1>;
+var<workgroup> wg_cache_corners: array<GeometryCompletion, 1>;`
+}
 ${
   profile.compact
     ? ""
@@ -915,8 +913,7 @@ var<workgroup> wg_dense_mixed: atomic<u32>;`
 struct NativeWinner {
   work: EEngineResolvedGeometryWork,
   entry: NativeMaterialDirectoryEntry,
-  instance_source: EEngineInstanceRecord,
-  corners: GeometryCompletion,
+  ${streamed ? "setup: NativeGeometrySetup," : "instance_source: EEngineInstanceRecord,\n  corners: GeometryCompletion,"}
   valid: bool,
 }
 fn native_recover_winner(key: vec2u) -> NativeWinner {
@@ -950,8 +947,7 @@ fn native_recover_winner(key: vec2u) -> NativeWinner {
   let instance = frame_instances[work.instance_slot];
   result.work = work;
   result.entry = entry;
-  result.instance_source = instance.source;
-  result.corners = geometry_complete_resolved(decoded, work, instance);
+  ${streamed ? "result.setup = native_geometry_setup(decoded, work, instance);" : "result.instance_source = instance.source;\n  result.corners = geometry_complete_resolved(decoded, work, instance);"}
   result.valid = true;
   return result;
 }
@@ -967,43 +963,57 @@ ${pixelSelection}
   if (tile_broadcast && lane == 0u) {
     wg_cache_work[0] = winner.work;
     wg_cache_entry[0] = winner.entry;
-    wg_cache_instance_source[0] = winner.instance_source;
-    wg_cache_corners[0] = winner.corners;
+    ${streamed ? "wg_cache_setup = winner.setup;" : "wg_cache_instance_source[0] = winner.instance_source;\n    wg_cache_corners[0] = winner.corners;"}
   }
   workgroupBarrier();
   if (!lane_active) { return; }
   let cache_hit = cache_slot == 0u;
   var work = winner.work;
   var entry = winner.entry;
-  var corners = winner.corners;
-  var instance_source = winner.instance_source;
+  ${streamed ? "var setup = winner.setup;" : "var corners = winner.corners;\n  var instance_source = winner.instance_source;"}
   if (cache_hit) {
     work = wg_cache_work[0];
     entry = wg_cache_entry[0];
-    corners = wg_cache_corners[0];
-    instance_source = wg_cache_instance_source[0];
+    ${streamed ? "setup = wg_cache_setup;" : "corners = wg_cache_corners[0];\n    instance_source = wg_cache_instance_source[0];"}
   } else if (!winner.valid) {
     ${profile.finalPixel ? "seed_unassigned(pixel, all(lane_key == EENGINE_VISIBILITY_KEY_EMPTY));" : ""}
     return;
   }
-  let resolved = corners;
+  ${
+    streamed
+      ? `let resolved = setup;
+  _ = surface_source_load(work);`
+      : "let resolved = corners;"
+  }
 ${
   fusedSun
     ? `${rasterFlags}
   let resolved_position = native_resolved_position(resolved, pixel);
-  ${
-    lateSun
-      ? `var local_color = vec3f(0.0);
-  var environment_color = vec3f(0.0);
-  var sun_response: DirectPhysicalResponse;
-  var sun_micro_visibility = 1.0;
-  {`
-      : "var sun_visibility = 1.0;"
-  }
+  var sun_visibility = 1.0;
   let interpolation = winner_interpolate(resolved.coefficients, vec2f(pixel) + vec2f(0.5), vec2f(settings.dimensions.xy));
   if ((interpolation.flags & WINNER_VALUE_VALID) == 0u) {
     ${profile.finalPixel ? "seed_unassigned(pixel, false);" : ""}
     return;
+  }
+  ${
+    streamed && profile.finalPixel
+      ? `{
+    let instance_source = frame_instances[work.instance_slot].source;
+    ${seedSurfaceBlock}
+  }`
+      : ""
+  }
+  ${
+    profile.physicalSun && !profile.unlit && ["G", "K"].includes(costSlice)
+      ? `if ((${directEnabled} || vsm_constants.identity.z == 1u) &&
+      (resolved.flags & ${GPU_INSTANCE_FLAGS.ReceivesShadow}u) != 0u) {
+    var incident: GpuPrimitiveTypeTable;
+    incident.direction = normalize(native_physical_sun.sun_direction_world);
+    incident.color = vec3f(1.0);
+    sun_visibility = vsm_sample_directional(resolved_position,
+      native_face_normal(resolved.world_plane.xyz, resolved_position), incident, pixel);
+  }`
+      : ""
   }
   ${
     profile.finalPixel && !profile.unlit
@@ -1021,31 +1031,6 @@ ${
     : ""
 }
 ${evaluation}
-${
-  lateSun
-    ? `  }
-  // The resolved receiver is reused; no second geometry or material load.
-  var sun_visibility = 1.0;
-  ${
-    costSlice === "G" || costSlice === "K"
-      ? `if ((((${directEnabled}) && direct_physical_can_contribute(sun_response)) ||
-      vsm_constants.identity.z == 1u) &&
-      (resolved.flags & ${GPU_INSTANCE_FLAGS.ReceivesShadow}u) != 0u) {
-    let face = native_face_normal(resolved.world_plane.xyz, resolved_position);
-    var incident: GpuPrimitiveTypeTable;
-    incident.direction = normalize(native_physical_sun.sun_direction_world);
-    incident.color = vec3f(1.0);
-    sun_visibility = vsm_sample_directional(resolved_position, face, incident, pixel);
-  }`
-      : ""
-  }
-  var sun_color = vec3f(0.0);
-  if (${directEnabled}) {
-    sun_color = native_surface_physical_sun(sun_response, resolved_position, resolved.flags, native_light_visibility(sun_visibility, sun_micro_visibility));
-  }
-  let color = (local_color + sun_color) + environment_color;`
-    : ""
-}
   // P is the positive GPU exposure published by radiometry. An artistic lower
   // floor here would disagree with Sky/Aerial and HDR metering above L=1800.
   let contribution = eengine_linear_rec709_to_rec2020(color) * settings.camera_position_exposure.w;
@@ -1072,7 +1057,7 @@ ${vsmDebug}
   textureStore(hdr, vec2i(pixel), vec4f(output_radiance, diagnostic_alpha));`
       : "textureStore(hdr, vec2i(pixel), vec4f(output_radiance, 1.0));"
   }
-  ${seedSurfaceBlock}
+  ${streamed ? "" : seedSurfaceBlock}
   ${reactiveWrite}
 }
 `;

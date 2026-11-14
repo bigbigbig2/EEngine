@@ -31,6 +31,9 @@ verifies:
     - engine/src/devtools/WeatherMetrics.ts
     - engine/src/devtools/FrameQueries.ts
     - engine/src/shaders/native_transparency.ts
+    - engine/src/shaders/native_surface_frontend.ts
+    - engine/src/shaders/native_surface.ts
+    - engine/src/shaders/native_material.ts
     - engine/src/shaders/native_packet_visibility.ts
     - engine/src/shaders/transparent_receiver_bounds.ts
     - engine/src/render/surface/NativeTransparency.ts
@@ -3235,3 +3238,5 @@ Adapt/Local：NativeTransparency/native_transparency的旧drawIndirect几何输�
 - **Local / 既有内核Reuse**：`PhysicalSkyIblResources`/`GpuAuthoredEnvironment`原完整GGX与diffuse卷积 → `OctahedralAtlas`的折叠gutter布局；物理天空直接写atlas，authored过滤旧图只作fenced scratch。`native_environment_sample` → Surface、SSSR intersect、EnvironmentResolve的全部filtered consumer；SurfelGI仍消费真实raw radiance。原sample count、roughness→LOD、折叠边界保留，硬件bilinear数值差异单列。GPU验证覆盖NPOT/1×1、1024方向、0/0.4/1 roughness直接producer逐half一致，weather-m3完整publication/abort通过；未完成跨设备过滤资格。
 - **Reference / Local**：AMD MIT `c6efa6bf7f2027b3ec94f28578bb5965eabb9e55` `classify_tiles.h`的ray/tile压缩组织 → 本地`sssr_work_prepare`窄候选与Base分类合流，Coat仍由原分类owner消费；保留本地support/tie-break、完整write域、fixed-rate1spp、trace/hit/temporal/spatial，没有采用variance/copy donor profile。真实GPU CPU-independent packed output、精确队列、生产HDR、无Coat能力参数publication/abort/retry/resize通过。
 - **既有FSR Reuse / Local调度**：同revision已采用SDK1.1.4的`SpdReduce4`与精确Lanczos核 → `Fsr3ShadingChangePyramidPass`三层片上FP32归约、`Fsr3AccumulateShader`四横/四纵权重提取。保持求和顺序、NPOT clamp、deringing/pre-exposure/history资格，实际消费RG16的三个层级逐值一致；没有采用尚拟议LUT/polynomial/f16。GPU12组SPD/24组accumulate frozen products误差0；来源adoption范围不扩大。
+
+P01＋P02联合单元追加：**Reference / Local**，在线读取Wicked MIT `df44c3db4c4927492bc9c791eac715d98d7ed091/WickedEngine/shaders/surfaceHF.hlsli::{preload_internal,load_internal,load}`完整文件，与同pin`visibility_shadeCS.hlsl/main`；SHA256 `a29e88a82b91e35337f49c976d4cf30decfffc98144389c14b47338ef847a3ab`。setup→attribute立即插值→shade组织映射到`native_surface_frontend::{native_geometry_setup,native_surface_attributes}`；不移植bindless/ray-bary/half/per-vertex normalize，沿用Forge/DAIS本地homogeneous coefficient/finite CXY、G5读者与原normal/tangent算术，因此不称Wicked算法port/adoption。既有Bevy PCF/PCSS、Takram太阳与Seed/BRDF原核不变，只把query和Seed消费前移；新增早查询的成本进入整核。24组4320个属性/位置GPU数值误差0，stable-PCF静止/移动与soft-PCSS同帧旧入口HDR/Seed/response/identity逐字节一致，真实透明/SSSR/abort/resize通过。本机scale1静态Surface13.404→10.857ms、整帧35.753→33.645ms；不外推跨设备或宣称P01/P02全量目标完成，详情见执行第9节。
