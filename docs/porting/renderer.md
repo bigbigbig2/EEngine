@@ -222,6 +222,10 @@ verifies:
 
 # EEngine Next：开源迁移来源与采用边界
 
+步骤二清理追加（2026-11-14试验，后续授权清理）：Tile bitonic共享setup与resident物体空间basis/逆投影均为已否决Local试验，生产源码/ABI/Worker尾部已撤出，不提升Wicked或Forge/DAIS的adoption。失败、恢复基线与新讨论边界见[原生性能执行第12节](../implementation/eengine-native-scale1-performance-reconstruction-execution-2026-11.md#12-步骤二n1失败记录清理与重设计)；原有正向homogeneous/CXY、Bevy PCF/PCSS与Takram太阳来源保持。
+
+新低tap候选仅Research：核读Unity Graphics `0efc28ea742b1966b9dd9cc4489e58b986a13faf` `Packages/com.unity.render-pipelines.core/ShaderLibrary/Shadow/ShadowSamplingTent.hlsl::{SampleShadow_GetTexelAreas_Tent_3x3,SampleShadow_GetTexelWeights_Tent_3x3,SampleShadow_ComputeSamples_Tent_3x3}`，完整4双线性fetch配重/offset不是截短现有9tap。该revision根`LICENSE.md`是Unity Companion License（Unity-dependent projects），不满足本地直接移植前提，**不复制源码、不宣称port**。若讨论采纳3×3 tent，实施前固定许可兼容实现或由三角核面积积分独立推导并验证全部权重/offset，再适配既有逐角receiver bias、页边/coarse/missing/transition。当前没有新算法接入或收益声明；设计入口[4.1](../design/eengine-native-scale1-performance-reconstruction-2026-11.md#41-步骤二重设计讨论先减执行工作不再默认建setup缓存)。
+
 <a id="geometry-execution-c-20261112"></a>
 
 ## Geometry Execution C：同 pass 逐层间接执行参考（2026-11-12）

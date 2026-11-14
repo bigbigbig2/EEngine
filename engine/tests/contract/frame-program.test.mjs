@@ -587,6 +587,7 @@ test("Frame Program lowering wires owner resource contracts through Present", ()
     dump.executablePassOrder.map((id) => dump.passes[id].name),
     [
       "test/Visibility",
+      "NativeExecutionTiles/classify and publish",
       "NativeSurface/native opaque",
       "test/Seed classification",
       "test/FSR3",
@@ -646,6 +647,7 @@ test("Frame Program lowering wires owner resource contracts through Present", ()
     withEnvironment.executablePassOrder.map((id) => withEnvironment.passes[id].name),
     [
       "test/Visibility",
+      "NativeExecutionTiles/classify and publish",
       "NativeSurface/native opaque",
       "test/Seed classification",
       "test/Environment Resolve",

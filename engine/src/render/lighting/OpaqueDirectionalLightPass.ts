@@ -71,7 +71,8 @@ export class OpaqueDirectionalLightPass {
     ];
     const storage = groups.flat().filter((entry) => entry.buffer?.type === "read-only-storage").length;
     const sampled = groups.flat().filter((entry) => entry.texture).length;
-    if (storage > this.device.limits.maxStorageBuffersPerShaderStage ||
+    if (this.device.limits.maxStorageTexturesPerShaderStage < 1 ||
+        storage > this.device.limits.maxStorageBuffersPerShaderStage ||
         sampled > this.device.limits.maxSampledTexturesPerShaderStage ||
         groups.some((group) => group.length > this.device.limits.maxBindingsPerBindGroup)) {
       throw new RangeError("Opaque directional footprint exceeds negotiated device limits");

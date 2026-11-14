@@ -138,6 +138,7 @@ interface ExtentState {
 /** Storage depends on extent/code, while frame products are late-bound. References
  * include submitted binding snapshots until their actual completion fences. */
 interface ExtentAllocation {
+  readonly borrowedDirectional: boolean;
   readonly directionalSettings?: GPUBuffer;
   readonly ownedDirectional?: GPUTexture;
   readonly width: number;
@@ -929,6 +930,7 @@ export class NativeSurface {
       allocation.bins.plan.windowTiles[0] === Math.ceil(frame.width / 8) &&
       allocation.bins.plan.windowTiles[1] === Math.ceil(frame.height / 8) &&
       allocation.publication === frame.publication &&
+      allocation.borrowedDirectional === (frame.directional !== undefined) &&
       allocation.borrowedOutput === (frame.output !== undefined)
     ) {
       return allocation;
@@ -1054,7 +1056,10 @@ export class NativeSurface {
           entries.push({ binding: 2, resource: { buffer: bins.queue } });
         }
         const groups = [
-          this.bindGroups.create(this.device, { layout: pipeline.layouts[0]!, entries: geometryEntries }),
+          this.bindGroups.create(this.device, {
+            layout: pipeline.layouts[0]!,
+            entries: geometryEntries.filter((entry) => descriptor.groups[0]!.some((expected) => expected.binding === entry.binding))
+          }),
           this.bindGroups.create(this.device, {
             layout: pipeline.layouts[1]!,
             entries: lightingEntries.filter((entry) =>
@@ -1083,6 +1088,7 @@ export class NativeSurface {
         });
       });
       allocation ??= {
+        borrowedDirectional: frame.directional !== undefined,
         directionalSettings,
         ownedDirectional,
         width: frame.width,

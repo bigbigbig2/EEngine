@@ -8,6 +8,13 @@ verifies:
     - engine/src/render/surface
     - engine/src/render/lighting/OpaqueDirectionalLightPass.ts
     - engine/src/render/program/FrameProgramLowering.ts
+    - engine/src/render/ViewGeometryExecution.ts
+    - engine/src/render/GeometryTraversalPlan.ts
+    - engine/src/assets/geometry-product/GeometryProductV1.ts
+    - engine/src/assets/geometry-product/GeometryTraversalBounds.ts
+    - engine/src/shaders/view_geometry_selection.ts
+    - engine/src/shaders/view_geometry_packet.ts
+    - engine/src/shaders/winner_interpolation.ts
     - engine/src/render/reflections
     - engine/src/render/vsm
     - engine/src/render/environment
@@ -28,7 +35,7 @@ verifies:
 
 ### 当前执行合同：按授权逐步完成续作
 
-文档纠偏之后，用户已授权完成续作步骤一N2；具体结果只读执行计划，不自动跨入步骤二N1。原先线性的“B0→N1→N2→N3→N4→N5，提交即向后走”撤销；既有实现保留，但未解决的父目标重新进入主计划，不因某个机制失败或子范围提交而消失。
+步骤一N2检查点为`db59c28f`。步骤二Tile共享与resident逆投影候选已否决并清理，路线B重放的本轮开工提案也已否决（§4.2），结果只读执行第12节。当前授权只做静态裁决，不实施新候选，不跨步骤三；恢复正确基线不是性能成果。既有父目标继续追踪，不因机制失败或子范围提交而消失。
 
 - **主目标是原生scale 1.0下减少真正执行的工作和存取。** 0.7/0.5在本轮之后；不把缩全局分辨率当内部架构成果。AO/SSSR/Cloud当前低率profile也必须如实注明，不称所有pass都是输出全分辨率。
 - **Q0和Q1共同组成主计划。** 用户接受有依据的画质取舍，不再只做精确等价的小整理。Q1不是等待全部Q0完成后的附录；具体改变及质量预算必须显式记录，不能伪称bitwise等价。
@@ -49,7 +56,7 @@ verifies:
 | 5（Full Weather时前移至1） | N4：P-05/P-06 / Arch-02 | 常规相机终点走便宜系数prefix与低率边缘保持重建，实际削减heavy repair；反射用自身有界低成本介质profile；缩全率L/T交通 | 当前队列搬家和昂贵joint prefix没有证明净省。必须以所有天气owner总量、repair比例和全云/box上界裁决 |
 | 6 | N5后处理：P-09/P-11/P-12 / Arch-06 | donor LUT/f16局部热核、Bloom末级/Present终端交通、稳定uniform/bindings和小瞬态分配 | 保留已有效atlas/SPD，不重复施工；在同一输出闭包实施，不为少一个pass引入更贵大核 |
 
-此表定义续作顺序，当前实施授权到步骤一N2。跨owner共享产品由实际依赖决定先后，不能为遵守编号先建一个无人消费的全屏产品。每个大单元完成即集中一次检查与短配对，最终I0再验完整组合，不每个patch跑全套。
+此表定义续作顺序，当前步骤二停在重设计讨论。跨owner共享产品由实际依赖决定先后，不能为遵守编号先建一个无人消费的全屏产品。每个大单元完成即集中一次检查与短配对，最终I0再验完整组合，不每个patch跑全套。
 
 ### 报告十二项的目标与替代设计
 
@@ -128,6 +135,63 @@ flowchart TD
 下一闭包联合设计：unique winner/triangle窄setup生产→方向光与材质真实消费者→多材质Tile利用率→紧凑光照产品→旧重复恢复/通道退休。先比较Tile局部共用、按unique工作生产等成熟组织；不能只换字典hash，不能先分配全屏完整corners再找用途。setup身份包含完整instance/descriptor/primitive与generation；插值、导数/LOD、近裁剪、镜像及完整写域不缩水。
 
 当前方向光为RGBA32F，不是假想RGBA16或R8。候选Q1将visibility量化和太阳缓变采样分开评估；sun HDR不能塞R8，debug/透明保留自身真实语义。报告提出的低tap/蓝噪声阴影也纳入本单元Q1候选，须选择完整成熟采样profile并检查接触边缘、噪声、半影与运动稳定性；不是直接删PCF/PCSS必要步骤后仍称原核。要减少字节的同时消除无用查询与重复恢复，而非只为寄存器分核。选择最终表示前给出低/高覆盖、多材质、零复用的完整Cost Card；无理想净收益的产品不建。
+
+### 4.1 步骤二重设计讨论：先减执行工作，不再默认建setup缓存
+
+以下是待用户讨论的候选，不是已实施或收益承诺。保留原正向homogeneous/CXY、完整VisibilityKey和页/实例ABI。拒绝恢复16槽缓存、bitonic共享图、resident逆投影、无上界全帧triangle arena；不加启用开关保存失败owner。失败史与原件留执行第12节。
+
+| 选择 | 实际删除项 | 新成本与风险 | 本轮建议 |
+| --- | --- | --- | --- |
+| 实际winner全局去重＋正向setup arena | 同一instance/descriptor/primitive只算一次 | 64-bit去重、原子竞争、prefix/scatter、map与容量；最坏unique=有效像素，64B窄记录仍126.56MiB，且属性仍读顶点 | 不选作默认下一实现；需另证完整低税索引，不能说“算一次”就开工 |
+| 方向光融合回Native | 删除独立setup、方向光pass及16B/pixel产品 | 太阳/VSM重进材质核，早先解耦正为降低活跃包与核复杂度；无寄存器counter不能推断净收益 | 保留架构备选，非这轮再试一次的理由 |
+| 硬件原生opaque forward（路线B） | 目标是删除逐像素属性恢复与屏幕分桶 | 已静态核查最终winner重放、唯一refs、有限CXY、几何平面和净成本 | 本轮否决开工；具体机制与重启条件见§4.2 |
+| 专用方向光receiver＋显式低tap Q1＋真实属性需求 | 不再为阴影做材质CXY/相邻差分；减少真正filter taps；无normal-map消费者不解码/插值tangent | 保留必要正向资格/几何平面；低tap边缘更硬，专用receiver不是“零恢复”；须避免编译器已DCE的工作被重复计收益 | 推荐讨论主线，不依赖复用率，不新增setup产品 |
+
+推荐主线的边界：`OpaqueDirectionalLightPass`仍是唯一opaque太阳/VSM owner，Native仍是唯一材质/Seed writer。以现有world corners/plane与原正向clip资格设计窄receiver，只求中心必要位置，不执行完整`winner_interpolate`的CXY；只有证明等价才能删中心资格/clip计算。不能将depth反投影后加屏幕差分法线当Q0，因为`vsm_receiver_plane_gradient`和angular bias真实消费几何法线。depth路径若采用须是另一个显式Q1，保留轮廓/薄面/坡度接收质量预算，不能从本次批准中推定。
+
+低tap另增显式`compact-pcf`候选，保持旧`stable-pcf`/`soft-pcss`真实语义，不把9次过滤截成4次后还称同profile。目标是完整3×3 tent的4次双线性PCF，通过现有`vsm_bilinear_tap`保留4深度逐角receiver bias、跨页/coarse/missing与clip transition。普通单endpoint内页从9 gather/36比较减到4/16；两endpoint从18/72减到8/32。不是4次单点PCF，也不是保证整pass快55.6%。可复用算法必须许可证兼容：核读Unity Graphics `0efc28ea742b1966b9dd9cc4489e58b986a13faf` `ShadowSamplingTent.hlsl::SampleShadow_ComputeSamples_Tent_3x3`完整配重/offset；根LICENSE为Unity Companion License，不直接移植到本引擎。讨论若选tent，再固定许可兼容实现或以三角核积分公式独立推导并对独立texel权重oracle验证；未获得可复用许可前不称port。既有Bevy MIT/Apache固定pin的page sampler/完整PCSS不动。
+
+材质需求来自`NativeMaterialProgram.outputs/inputs/inputPointCounts`和完整graph依赖，不按材质实例造pipeline，不把动态normal输入误裁。normal/coat-normal/自定义tangent消费者均保留；只有无消费者的真实attribute load与basis声明删除。跨pass方向光half压缩、太阳低率/时域暂不与本候选捆绑；原FP32产品恢复不是否决未来紧凑光照目标。
+
+成本卡：N为viewport像素，P为有效lit receiver，q为其中实际filter比例，e为平均1～2个endpoint。新增持久GPU bytes、map、arena、history、pass、submit、barrier均0；原方向光容量仍16N bytes，1080p31.64MiB，不宣称显存下降。shader只用原bank/instance/visibility/VSM绑定；CPU新增有限profile/结构需求key。tap调用删除`5Pqe`，普通内页比较删除`20Pqe`；q=0/0.5/1时分别0/2.5Pe/5Pe，q=0仍支付新增profile算术差值，跨页最坏按每tap4角lookup而非gather估算。中心receiver净省需扣除保留的资格与位置fallback；编译器已DCE的dx/dy/tangent不重复算收益。整帧可省时间上限受原方向光约2.13ms约束，绝非把9→4映射成整帧55.6%；Surface真实needs收益另测，不能预报毫秒。若期待大幅删除Surface几何恢复，必须明确另选上表的架构级路线，而不是用小范围profile宣告P-01完成。
+
+讨论确认后才固化索引/接口与实施：需求和Q1范围→source/license与完整成本→producer/全部consumer一次接通→集中独立数值、近裁剪/镜像/MASK、页边/双endpoint、abort/retry/resize/fenced退役→一次scale1同pose配对。Q0沿用原容差与Seed/identity精确要求；Q1对独立新filter数学比对，另看接触/斜面/薄物与运动，不和旧PCF逐像素相等混为一谈。未过则保留失败并停止，不换一批微参数再跑。
+
+### 4.2 路线B静态裁决：不作为步骤二实施方案
+
+2026-11-15。本轮只核对现有代码、规范和既有采集，不造生产变体。评估对象是**首遍＋当前HZB recovery 冻结后，按实际提交过的几何重放，硬件插值/着色**。不评估首遍直接重着色或只用depth相等判身份。结论：**refs 可构造且静态唯一；硬件CXY未满足原数值合同；用原数学补齐后没有可证的净省2ms预算。否决这版开工，不等同于证明硬件opaque永远不能盈利。**
+
+#### 门槛一：完整性和唯一性成立，但当前只留最后一个窗口
+
+- **空间树不是LOD DAG。** `GeometryProductV1::validateGeometryProductDescriptorV1`从该asset所有roots遍历，重复root、root与后代重叠或重复访问节点均报`tree-cycle`；`GeometryTraversalBounds`拒绝重复child和同group多个空间owner。`GpuScene::geometryTraversalMembers`按分配的唯一physical instance slot发布；`geometryTraversalPlan`在一个根或其拆出的子树之间二选一，各batch只是切分这组种子。共享LOD fine group只为`select_groups`的替换/SSE判断提供元数据，不作为另一条路径重新入队；DAG共享后代可能让容量统计更松，不等于重复遍历同一leaf。
+- **首遍与recovery是同一资格集的互斥划分。** 冻结instance、frontier、驻留/descriptor generation、当前frustum与SSE、材质资格不变。首遍节点拒绝只有`selection_reject`成功时才停止下钻，失败则原地继续；成功的子树不再访问其子节点，因而不同时登记下游group mask。部分group拒绝只存本group的互斥bitmask；若日志满，`fail_open_group`将这些位还给首遍，超额记录不会被`seed_tasks`读取。recovery只展开已承诺拒绝的子树/位，再用当前HZB过滤，不再添加reject。无previous HZB或零reject容量时没有recovery，不缺另一半。故在合法publication、status为0的同一View/frame，同一`(instanceSlot, descriptorSlot)`最多被输出一次，且凡实际画出final key的ref一定来自某个合法packet。结论不要求所有已选refs都最终可见，也不声称已做独立全域GPU验收。
+- **存留的是ref，不是最后一次`refs` buffer的内容。** `publish_window`按非重叠区间切`#selected`，`begin_packet_selection`重置batch输出计数，下一batch/phase覆写，`finish_window`只合回状态/计数。在每个合法batch/window最后覆写前留存8B ref，或在完整batch选择后保存同一段并统一检验packet/final status。初始化实际count，失败整域不产生可信产品；不能把非零status当作空窗口跳过再继续提交有效颜色。重放用同一冻结世代，按原索引/alias与镜像交换顺序恢复primitive，final `VisibilityKey`两字全相等才允许Seed、SSR、VT及HDR写入。`depthReadOnly + equal`只加速；仍须用相同clip表达式/`@invariant`、拓扑、viewport与裁剪，单采样共面和MASK覆盖由Key裁决，不用depth epsilon，不靠早深度压制storage副作用。
+- **收紧上界，但别把容量与命令混算。** `B_i = plan.batches[i].upperBound`；在上述共同冻结输入与合法资格下，两阶段的并集都只是无HZB资格集的子集，同batch可共享`B_i`个slots，故逻辑ref存储为`8 × Σ B_i`加每段计数/对齐，**无须为同一范围默认预留两倍**。它不是现有已分配资源，也不是`65536`或`1048576`的单个工作队列上限。实现若用独立固定区段，则应诚实计`8 × Σ(Bfirst_i + Brecovery_i)`；若共享并保留每batch连续范围，replay窗口上界为`Σ ceil(B_i/R)`（按需要计空窗命令）；分别重放则是两阶段的窗口和。binding超过设备上限按完整区段分配，不截尾。若保持相位间packet顺序需要更多命令，不能拿共享ref容量抵消。重放复用现有索引scratch须在FrameGraph/command中真实串行，页、material、ref和参数至少冻结到最后consumer与fence，不能CPU复用在途数据。
+
+#### 门槛二：原平面可保，硬件CXY没有原精度保证
+
+当前`winner_build_coefficients`使用三原始clip顶点的齐次余子式、共同缩放和原始corner顺序（兼容W=0/负W）；`winner_interpolate`在同一原三角形求中心、正向右/下一像素，有独立轴失效。`native_material::emitQuery`在这些输入上分别求非线性/texture-driven坐标，再把差值交给显式采样。`dpdxFine`在一对lane上返回同一个差，右lane看到的是`C−L`，不是一般透视下的`R−C`。换成`q=fragment.position.w, N=A×q`再对`N/q`外推只在精确数学下成立；硬件插值舍入、`A×q`再舍入、helper/裁剪外的差分及`q+Δq`接近零都会影响结果。以`A_X=(N+ΔN)/(q+Δq)`为例，分母扰动的误差项按`|N+ΔN|·|δq|/|q+Δq|²`放大；当前代码对这个分母无统一远离零的下界，也没有硬件插值误差到原规范FP32余子式的全域界。`@invariant`只能约束clip位置计算，不约束这些数值。**不能承诺原`max(2e-6, |ref|×2e-6)`、轴flags、纹理LOD/VT和同帧产品合同；不采用默认导数替换或侧视阈值回退。** 简单常量属性可以静态删除导数，不能外推全材质。WGSL导数还必须在非一致Key拒绝前求；近边helper开销不能计成只触发于最终赢家。
+
+能够保留原合同的保守实现是**继续使用原正向核**：从原三顶点按原顺序计算world corners和plane，保留退化normal、`primary_surface_position`射线/平面求交与非有限/奇异时的原corners＋原weights fallback；不以depth反投影、`front_facing`或`cross(dpdx,dpdy)`偷换原position/plane。只复用plane至少16B/triangle；要用同一个原核一次生产系数，再加48B；若还希望regular消费不重新变换world corners，再加48B（合112B；未含索引和vertex IDs）。可以不存corners但须计重构成本，尤其fallback和使用world position的材质。**仅保存plane不能修CXY；保存原系数也不能令硬件varying自动等价于原FP32属性加权**。严格路径须保留实际需要的原属性拉取、变换、CXY权重点积、归一化/切线和合法性；这最多把原setup工作从像素移到窗口producer，不能称硬件已经删掉完整恢复。镜像packet的交换只用于绕序，求plane仍用原始source角序。精确texture/VT路径、Seed/identity、R32 shadow和完整写域不放宽。
+
+若用窗口记录，`primitive_index`路径可用draw的triangle base＋primitive编号；provoking路径只提供原local primitive，若要直接索引紧凑记录，还须发布`ref→triangleBase`并以flat ref索引（例如额外4B/ref及一次读取），或用按128条定长槽的容量并计相同最坏空间。两者都不能把临时编号写回最终VisibilityKey，不能免费假定可读取本draw编号或可按最终像素直接寻址。该附加索引是未实施的成本项。
+
+若未来重审，输出最低代价仍为HDR颜色附件＋原精度Seed/Response/Identity fragment storage（旧四输出即使按存储字节也44B/sample，高于本机32B附件预算），SSSR buffer和clear、VT fragment-safe反馈及原去重/溢出、背景/非法像素中性写入全部保留。方向光原FP32与VSM lookup、AO/GI/Weather/OIT不在本文删减。点位/normal语义改变、硬件quad近似属于单独Q1授权，不是本裁决的补丁。
+
+#### 门槛三：量化盈亏与显存，不支持净省2ms开工
+
+既有同机Bistro front、1920×1080/DPR1/scale1无窗口128帧：GPU mean 25.714688ms、P95 26.935296ms，旧Surface scope193 7.416832ms，索引生成249 0.323584ms、光栅255 1.023488ms，方向光299 2.130432ms不变。scope186 1.361920ms**同时含VSM receiver demand和bins**（`VsmReceiverDemandPass`确有fused分支），背景/非法Seed初始化也要留；因此不能把1.362ms全记净省。另一次相同机位workload census约5925 refs、558658已发射tri、642705 selected vertices、2045356有效像素；`3.66`有效像素/发射tri是工作密度比，不是每tri可见面积，也不是fragment/VS真实invocation数。
+
+| 成本 | 账面结果，不是实测新方案 |
+| --- | --- |
+| 重放ref | census仅约46.3KiB有效数据；实际分配用`8Σ B_i`，按View/并存代数计。`Σ B_i=65536`仅示例为0.5MiB，不以实测5925分配 |
+| 索引和draw | 同样全量重放每次新发约6.39–8.52MiB索引/primitive数据（12/16B/tri），再供GPU读；窗口`R=8192`的索引scratch 12–16MiB，`R=65536`为96–128MiB。只在独占串行时可复用；以25个主材质bins，每窗25–50条draw（按实际单双面），2窗50–100、8窗200–400；按认证窗口数而非平均refs。旧25个计算dispatch和新draw数量不能等价换算成毫秒。保留不同步提交、空窗/空bin的CPU命令、布局检查和首用编译账 |
+| 原数值数据 | plane16B：8.52MiB逻辑写＋31.21MiB逻辑读（按每有效像素一次）；plane＋coeff64B：34.10＋124.84MiB；再带corners112B：59.67＋218.47MiB。这些是按census推算的有效记录流量，不是DRAM实测，属性、几何、输出、非winner gate另计。`R=8192`依次16/64/112MiB新scratch；`R=65536`依次128/512/896MiB。若必须把单binding/总预算压低，就必须缩窗、增加命令或改变数据表示，不能用硬件缓存当容量保证 |
+| 相抵 | 旧25-bin队列实际capacity 9.27MiB可删，原SSSR/Seed/方向光产品不删。同一role假设索引scratch复用，`R=8192`、原系数+plane路径单独已净增至少54.73MiB（未计ref/schema/对齐/在途），只存plane也至少6.73MiB却不闭合CXY；不宣称这会等额增加驱动显存 |
+
+令`f`为**真正删掉且不在新增侧重复扣除**的旧Surface时间比例，`D`为去bins后减去保留receiver/背景代价的净省，`Rcost`为全部重放税：capture/窗口发布、重分桶/索引、平面/系数producer及读取、attribute vertex/raster、Key gate/失配/助手、输出/VT变化与GPU调度。净省为`7.416832×f + D − Rcost`，CPU draw时间另看提交/P95，不从GPU公式减两次。取讨论假设`D=0.75ms`（未测，不是权益），**Rcost=1.347/2/2.5/3ms时，要净省2ms需删35.0%/43.8%/50.6%/57.3%的旧Surface**。`1.347ms`只是已有位置/覆盖较窄的索引＋光栅参照，不是新方案严格下界；新路径可以避掉部分工作，也会新增属性/平面/旁路流量。反算若`f=30%`，重放总税必须≤0.975ms才能净省2ms；若税2ms，则仅净省0.975ms。旧1.40M次setup只是预测次数，不是时长份额。没有实际可归因的`f`或可信全闭包重放预算；保留原FP32算术/属性和新增重放后，2ms只存在于有利假设，并非本代码已证明有空间。
+
+**裁决与重启条件。** 门槛一静态通过不构成实施授权。门槛二：硬件替代分支未证原容差，保守分支保真但留原插值/属性成本。门槛三：严格分支无足够净省2ms依据，不建立对应shader、plane/coeff scratch、replay owner或实验开关。只有出现能保留原合同且不用逐像素重跑整套属性的具体表示、同时给出低重放税与可归因删除量的成本根据，或用户另行明确批准Q1语义变更，才重审B。既有Wicked MIT `df44c3d…`的read-only EQUAL与重放一致性、Bevy MIT/Apache `fd980635…`的varying/前帧语义仅作Reference；保留本地Forge/DAIS正向核。没有新移植或性能声明。专用方向光/低tap/真实需求仍是独立候选，不能用它关闭P-01，也不自动开始步骤三。
 
 ## 5. N2：SSSR真实工作路由
 

@@ -6,6 +6,8 @@ import {
 import { NATIVE_GEOMETRY_INPUTS_WGSL } from "../../.test-dist/shaders/native_geometry_inputs.js";
 import { surfaceGeometryCompletionWgsl } from "../../.test-dist/shaders/surface_geometry_completion.js";
 import { PRIMARY_SURFACE_POSITION_WGSL } from "../../.test-dist/shaders/native_resolved_position.js";
+import { GPU_FRAME_INSTANCE_STRIDE } from "../../.test-dist/gpu/GpuFrameInstanceAbi.js";
+import { mat4 } from "/__gpu-oracle/vendor/gl-matrix/esm/index.js";
 
 export async function runNativeSurfaceFrontendGpu(device) {
   const kinds = new Set(Array.from({ length: 14 }, (_, index) => index + 1));
@@ -97,11 +99,13 @@ ${stores.join("\n")}
   const heap = new Uint32Array(40);
   heap[0] = 2;
   heap.set([0, 0, 104, 3 | (2 << 8), 60 | (1 << 6)], 20);
-  const instances = new ArrayBuffer(288 * 4),
+  const cross = (left, right) => [left[1]*right[2]-left[2]*right[1], left[2]*right[0]-left[0]*right[2], left[0]*right[1]-left[1]*right[0]];
+  const dot = (left, right) => left.reduce((sum, value, axis) => sum+value*right[axis],0);
+  const instances = new ArrayBuffer(GPU_FRAME_INSTANCE_STRIDE * 4),
     floats = new Float32Array(instances),
     words = new Uint32Array(instances);
   for (let index = 0; index < 4; index++) {
-    const at = index * 72,
+    const at = index * GPU_FRAME_INSTANCE_STRIDE / 4,
       mirror = index === 1 ? -1 : 1;
     words[at + 2] = 16;
     floats.set([mirror, 0.1, 0, 0.2, 0, 1.3, 0.2, -0.1, 0.1, 0, 0.8, 0.3], at + 16);
@@ -117,9 +121,13 @@ ${stores.join("\n")}
       floats[at + 47] = -1;
       floats[at + 59] = -0.1;
     }
-    floats.set([mirror, 0.05, 0, mirror, 0, 0.8, 0.1], at + 60);
+    const model = mat4.fromValues(mirror,0.1,0,0, 0,1.3,0.2,0, 0.1,0,0.8,0, 0.2,-0.1,0.3,1);
+    const cofactor0 = cross(Array.from(model.subarray(4,7)),Array.from(model.subarray(8,11)));
+    const cofactor1 = cross(Array.from(model.subarray(8,11)),Array.from(model.subarray(0,3)));
+    const cofactor2 = cross(Array.from(model.subarray(0,3)),Array.from(model.subarray(4,7)));
+    floats.set([...cofactor0,dot(Array.from(model.subarray(0,3)),cofactor0),...cofactor1], at + 60);
     words[at + 67] = 7;
-    floats.set([0.1, 0, 1.2, 0], at + 68);
+    floats.set([...cofactor2, 0], at + 68);
   }
   const cases = [];
   for (let instance = 0; instance < 4; instance++)

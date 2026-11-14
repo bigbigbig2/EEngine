@@ -707,6 +707,16 @@ export async function runNativeSurfaceProductionGpuOracle(
       camera.update();
       await tick();
       const moved = await inspect();
+      const originalNear = camera.near;
+      camera.near = 6.4;
+      camera.update();
+      await tick();
+      const nearClip = await inspect(true, [0, 3, 4]);
+      check(nearClip.visiblePixels > 100 && nearClip.visiblePixels < moved.visiblePixels,
+        "native frontend near-plane fixture must clip real source triangles");
+      camera.near = originalNear;
+      camera.update();
+      await tick();
       const before = { frame: renderer.frame_count, seed: renderer._defaultViewState.seed.readIndex };
       fail = true;
       let aborted = false;
@@ -741,6 +751,7 @@ export async function runNativeSurfaceProductionGpuOracle(
         resized,
         exactProducts,
         pcssExactProducts,
+        nearClip,
         abortRetainedSeed: true,
         errors
       };

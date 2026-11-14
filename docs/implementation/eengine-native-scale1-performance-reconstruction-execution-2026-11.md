@@ -17,7 +17,7 @@ verifies:
 
 # 原生比例 1.0 性能重构：执行计划
 
-2026-11-14纠偏与续作版，开工检查点`8230e2c4`；目标与质量合同见[设计](../design/eengine-native-scale1-performance-reconstruction-2026-11.md)。N1提交`8b64b761`，N2机制裁决`f56b2a90`，N3部分实现`16f1556c`，N4主体`8230e2c4`。**用户随后授权的续作步骤一N2已实施并集中检查，结果见第11节；当前停在步骤二N1边界。** 不将本轮局部结果当当前全引擎资格。
+2026-11-14纠偏与续作版，开工检查点`8230e2c4`；目标与质量合同见[设计](../design/eengine-native-scale1-performance-reconstruction-2026-11.md)。N1提交`8b64b761`，N2机制裁决`f56b2a90`，N3部分实现`16f1556c`，N4主体`8230e2c4`。步骤一N2结果见第11节，检查点`db59c28f`；**步骤二前两种候选失败撤出，路线B重放经静态审查否决开工，未完成优化**。2026-11-15裁决见§12.7；不实施新候选，不跨步骤三。
 
 ## 1. 执行顺序与模块边界
 
@@ -80,12 +80,12 @@ verifies:
 
 ### 续作步骤与主计划Q1
 
-以下是纠偏后的施工入口。**步骤一已按随后授权完成，步骤二及以后尚未启动。** 每行是一个连续闭包，不每个小步跑整机。
+以下是纠偏后的施工入口。**步骤一已交付；步骤二失败候选已清理，路线B静态否决，下一机制未选择；步骤三未启动。** 每行是一个连续闭包，不每个小步跑整机。
 
 | 顺序／单元 | 连续执行步骤 | 真正删除的工作／出口 |
 | --- | --- | --- |
 | 1 N2（已交付） | 固定路由/能量规则→统一Native/SSSR截止→原compact/indirect→退出/重入/Coat→组合检查/一次配对及分布核对；第11节 | 本机位Base射线归零，明确IBL质量取舍；R=0.55时[0.45,0.55]，保留公开截止控制。短移动仅局部观察，非完整运动资格 |
-| 2 N1 | 统计实际重复setup/consumer→成熟执行组织和零/半/全复用Cost Card→窄unique producer→方向光/材质全部consumer→紧凑visibility/太阳消费→旧产品/重复恢复退休 | 恢复次数与产品读写减少，Surface＋方向光总成本下降；无第三轮16槽试错，不只把时间移到producer |
+| 2 N1（待选机制） | 先证原数值/容量和可归因净减工作，再选择完整producer/consumer闭包；不预设必须有unique setup产品。Tile、逆投影和本版B重放不实施，见§12 | 实际恢复与产品成本下降，Surface＋方向光总成本下降；不只把时间移到producer，不以失败子机制关闭父目标 |
 | 3 N5 AO/共享 | 核对成熟XeGTAO重建及Guide语义→固定Q1边权重profile→AO全部scalar consumer→必要instance motion-normal→联合深度生产/Seed消费者→可证明重复资源退休 | 删全率5-depth重建及重复生成；斜面/轮廓/薄物Q1差异明确，identity和directional能力完整；共享产品不预建空壳 |
 | 4 N3 | 当前ABI独立resident fixture→支持域/失效设计→dirty incidence与完整容量→少segment stream/光栅→页commit/abort/延期闭环→旧chunk组织退休 | 少demand重扫、无关source、CPU命令和compute/raster切换；最终raster独立正确性与VSM/整帧成本不可留空 |
 | 5 N4 | 固定天气case→系数prefix与重叠语义→相机低率终点重建/有限repair→local box边界→反射自身profile→云initial/repair依赖合并→全率产品压缩/退休 | 实际march steps、repair覆盖和bytes下降；单列无天气/常规/云内/box最坏，不能只测Resolve或再搬一次队列 |
@@ -490,4 +490,91 @@ N4主体实现已接通，但剩余不只是复杂边界检查或补测：便宜
 
 ### 收口与剩余
 
-续作步骤一的路由、能量、实际工作减少、历史退出/重入和必要生命周期已交付；保留Q1质量差异及上述资格边界。P-07未采用的完整variance/copy、动态GPU零Coat物理裁剪不追认为完成；Arch-05的轻AO仍欠步骤三。**停在步骤二N1边界**，不将本场景收益当整个原生重构或所有SSSR目标完成。
+续作步骤一的路由、能量、实际工作减少、历史退出/重入和必要生命周期已交付；保留Q1质量差异及上述资格边界。P-07未采用的完整variance/copy、动态GPU零Coat物理裁剪不追认为完成；Arch-05的轻AO仍欠步骤三。该检查点之后用户授权步骤二，见第12节，不将本场景收益当整个原生重构或所有SSSR目标完成。
+
+## 12. 步骤二N1失败记录、清理与重设计
+
+**当前状态覆盖本节旧候选施工措辞：** Tile共享与resident逆投影均已否决。12.2/12.3只保留失败设计原推算，不再是实施指令；原裁决与清理见12.4/12.5。本轮仅对路线B做静态裁决，见12.7；不实施新候选，不跨步骤三。
+
+### 12.1 已否决：Tile排序＋跨pass全屏setup产品
+
+首次实现保留完整64-bit key，8×8组内bitonic排序，唯一lane生产64B coefficients/plane及4B像素map；方向光使用约8968B LDS的完整128B setup，材质读取共享系数后仍解码三个position并做三个world变换。独立GPU完整key排序、同帧原恢复系数/plane逐位、PCF/PCSS同硬件half存储、Seed/response/identity检查通过，不代表性能通过；后来补充的owned宿主/near-plane新断言尚未运行，不合并冒称通过。
+
+同一GTX1650Ti、1920×1080/DPR1/scale1、固定front pose、SSSR步骤一profile，前后各一轮128帧，无窗口硬件WebGPU：
+
+| 指标 | before | 失败方案 | 裁决 |
+| --- | ---: | ---: | --- |
+| command mean / P95 |25.714688 /26.935296ms|27.552768 /28.442624ms|mean慢7.15%，失败 |
+| 方向光299 |2.130432ms|4.109824ms|+1.979392ms |
+| Surface193 |7.416832ms|7.430144ms|持平，不证明材质获得净收益 |
+
+原件`.local/validation/surface-step2-{before,after}-headless/front/`。Vite只覆写被比较的owner，外部RendererCore/示例冻结为同一快照；`effective-source-overrides.json`及`served-overrides.json`记录实际加载，sourceChanged/errors空。此前有窗口中断由用户手动关闭，不能列为浏览器崩溃或引擎故障。此前资产准备停滞与外部启动代码并行变化的会话没有after计时，保留失败记录、不拼入这组配对。
+
+失败机制：每个mixed Tile21轮排序／42次barrier，另有分类、发布、二分；64×128B setup LDS；lane重排后进行逐像素VSM；材质引入map→四层纹理依赖，但保留position解码/world变换。快照2045289有效像素、182411唯一(Tile,key)，91.08%是方向光setup次数减少，未减少逐像素VSM/太阳/BRDF/纹理工作。至少22394个多key Tile付排序税。新增记录126.5625MiB、map7.9102MiB，方向光压缩省15.8203MiB，单角色净增118.6523MiB；实际记录写约11.13MiB，容量与DRAM流量不能混同。不能从这些数字精确分摊排序、occupancy、缓存损失毫秒；无硬件counter不声明spill或寄存器实测。
+
+**否决具体机制**：不继续bitonic/subgroup/hash小变体试跑，不保留该全屏setup图或双owner桥。P-01/P-02父目标保留。当前方向光half压缩与共享setup共同测量，没有独立压缩收益，不单独追认压缩已获益。
+
+### 12.2 已否决resident候选：当时索引与容量裁决
+
+核读`ViewGeometryExecution.selectBatches/encode`、`view_geometry_window`、`view_geometry_packet`后确认：packet refs/payload跨batch/window复用，first/recovery也可能改写。临时packet下标不能当最终Surface索引。完整per-view triangle arena若按实测558657.625条分配不能覆盖合法最坏值；即使每个cluster只按128条、每条128B，65536 refs的一个packet就需1GiB，且最终像素可能引用多个已覆盖窗口。此候选在容量设计阶段否决，不先编码再测。
+
+替代索引采用**resident descriptor→该页三角形物体空间基＋冻结instance→view/object变换**。Visibility ABI5的instance32/descriptor24/primitive8保持；descriptor中的冗余`source_map`字段经全部消费者核查当前无读取，迁移为物体空间基的bank内word地址。`basisWord + primitive×12`直接寻址48B基，不用hash、像素map、compact索引或全帧append。bank沿用descriptor.bank。页lease与完整descriptor generation同步发布、替换与fence退休；相同源页的多个实例／多个view共享immutable基，动态变换只影响frame instance。
+
+每个三角形基保存两条affine重心row及原点／平面数据共12个f32；由解码后的原始三个f32 position构建，原顶点索引仍用于属性。每页按实际triangleCount追加，不按descriptor容量×128预建。容量为`align16(authenticatedRawBytes)+48×实际页三角形数`，bootstrap和streaming在reserve之前从已验证G5 control计数得出完全相同值；最大单页扩张、bank cap、GPU预算、Worker ready credit与uploadBytes均计入。原authenticated page与hash不改；derived尾部不伪称离线传输字节。缺容量沿用整页延期／退休策略，不能只上传部分基或缺像素。基和原payload同一lease，bank增长按既有整bank复制保留地址，无新增长期GPU owner。
+
+每个活跃instance附加FP32 clip→object变换和有效标记，按原highWaterCount完整覆盖；shader端按原冻结generation检查，旧实例洞不成为可读有效条目。采用原有归一化cofactor affine inverse数学；不可逆／退化／非有限输入用原homogeneous恢复的数学例外，不能对普通有效输入常规回退；例外不得恢复失败的Tile owner。中心与CXY仍是同一三角形上相邻一像素投影点的有限差分，禁止以局部解析导数替代；mirror/nearclip/negative W/normal/tangent顺序交独立oracle核对，若误差超原预算即修数学或撤销该候选，不扩大数值容差。
+
+### 12.3 已撤回的成本假设与实施顺序
+
+令R为设备所有实际驻留页三角形数、F为活跃instance数、M为材质setup执行数、P为方向光有效像素数。新增持久源数据48R bytes，随页lease预算有界；每view instance新增约80×highWaterCount bytes（最终ABI对齐以代码常量为准）。新增稳态pass／dispatch／submit／原子／barrier均0；驻留Worker一次生成基与一次追加上传。consumer新增最多48B基读取与frame inverse读取，删除每次三个clip变换、homogeneous cross/scale/normalize构建、三个world变换及world-plane叉乘；属性顶点读取和normal/tangent仍按真实needs保留。方向光不再做Tile排序，回到屏幕顺序原64lane，无8KiB LDS。保留必要插值/平面相交、原VSM与太阳消费，不能把它们算作已删除。
+
+0／50／100%像素复用不改变48R容量；该方案收益依赖**跨帧源复用与M+P真实消费次数**，而非Tile命中率。零消费页仍占其驻留基，必须记录；初次加载付Worker/上传，稳定帧不重建。break-even：删除的(M+P)次变换/系数成本，大于(M+P)次基读取/逆投影成本＋摊销加载成本；该式明确删除项，不能先承诺毫秒。最坏微三角、高驻留低覆盖可能不赚；在实施之前检查页内扩张比和budget，不改LOD／覆盖／scale换预算。
+
+连续实施顺序：①resident页基及容量／Worker／页替换回收；②frame instance逆变换／直接consumer数学；③方向光和Native全部接通，原Tile共享图/排序/容量/绑定一次退休；④确认真实删除后，再按P-02选择成熟低tap或太阳采样Q1，不能偷偷改变stable-PCF原profile。当前先闭合前三项，第四项若未实施必须留主目标明确欠项，不以压缩代替。集中fresh build、直接GPU数学/producer-consumer、abort/retry/resize/页lease与一轮同条件scale1对比；不每patch全套。若组合负收益，保留原件并回到成本设计，不跨入步骤三。
+
+来源边界：Wicked MIT `df44c3db4c4927492bc9c791eac715d98d7ed091` `surfaceHF.hlsli::load(prim,rayOrigin,rayDirection,rayDirection_quad_x,rayDirection_quad_y)`提供射线/相邻点重心参考；现有Forge/DAIS齐次核是独立数值reference，原gl-matrix cofactor逆数学及本地`geometry_query_instances`作inverse来源。物体空间基、页尾布局及本地接线属Local，不称Wicked完整算法port。退化例外与原profile必要步骤保持，最终adoption/性能以真实检查为准。
+
+### 12.4 正式否决与诊断澄清
+
+否决当前48B resident basis＋80B instance inverse替代公式，不是一般数学等价性，也不否决P-01/P-02父目标。该候选未完成正确性闭包，未采集新版性能，无净收益资格。试验发生于2026-11-14，本轮记录按随后清理授权更新。
+
+| 原件（均位于`.local/`） | 实际结果 | 裁决 |
+| --- | --- | --- |
+| `surface-resident-production-full-diagnostic.json` | 9628有效像素，21个原CXY容差超标；完整首坏权重/差分/矩阵已记录 | 侧视/镜像/剪切投影的逆变换与消元数值敏感；独立24用例不代表生产通过 |
+| `surface-resident-production-screen-ray.json` | 改屏幕射线仍8个超标 | 不再调inverse/Newton/FMA参数救此机制 |
+| `surface-resident-production-incidence.json` | 条件回退后CXY通过，HDR失败1.435546875对1.44140625 | 阈值无全域误差证明；0.4065%超过原0.390625%预算，不放宽容差 |
+| `surface-resident-production-plane.json` | 恢复原world-plane算术，同一HDR失败 | 不仅是平面变换；恢复world corners也使原成本删除项失效 |
+| `surface-resident-production-forward-diagnostic.json` | 原正向coefficients覆盖新结果后前面比较通过，停在destroy后立即核算737716非零 | 仅隔离诊断，不是优化成功；fence异步退休下立即零断言不能单独证明泄漏，未宣称生命周期通过 |
+
+12.3的“删除三个world变换/plane叉乘”撤回：原position仍读，每consumer仍做视图基底变换/点积/消元/归一化；新增48R驻留与80×instance highWater bytes、加载/上传、dependent reads和branch。Surface/方向光没有共享已经完成的view setup。为一致性重新加入原正向核后，新产品无必要consumer或收益依据，不能因编译DCE部分算术就保留其容量/ABI。
+
+half方向光只有与Tile组合负收益测量，无单独资格；本次一并恢复RGBA32F原未曝光irradiance，保留未来显式Q1紧凑产品目标，不追认独立收益。
+
+### 12.5 清理范围与实际验证
+
+- 删除失败shader/disabled profile开关、Worker basis生成/transfer、页尾上传、descriptor word18地址改义、页4MiB容量放大与instance inverse；实例回288B，页恢复authenticated payload与256KiB上界。恢复原正向homogeneous/CXY/世界属性，无诊断性原计算覆盖或生产新旧桥。
+- 删除320B诊断counter/readback、half专用对照与错误时点owned销毁检查；保留独立完整CXY/normal oracle、近裁剪、Seed/HDR/identity精确对照及abort/retry/resize。测试专用冻结inline reference保留，production不导入；未删除数值合同换绿。
+- 初始化publication/admission、pipeline queue、缓存、Renderer/示例改动与Worker原descriptor/topology准备路径未回滚；没有整文件checkout/reset。失败JSON/日志和旧性能原件全部保留，不批量清理`.local`。
+- typecheck、fresh build:test通过；直接FrameProgram/shadow cutover/residency replacement合同23/23通过。独立前端24组4320 scalar最大误差0；生产oracle通过stable-PCF静止/移动与soft-PCSS的同帧精确HDR/Seed/response/identity、原R32 shadow、近裁剪、abort/retry和193×129 resize，无GPU/page错误。原件`.local/surface-step2-cleanup-{frontend,production}.json`及`surface-step2-cleanup-{typecheck,build,contract}.log`。这只证明清理后的正确基线，不是优化验收；未跑全库、全Bistro画面或性能配对。
+
+### 12.6 新第二步讨论边界
+
+本节保留进入路线B深入设计前的备选，当前B裁决以§12.7为准，路线A仍是独立讨论项、未获实施授权。
+
+新入口为设计4.1：对比全局unique arena、融合回Native、硬件opaque forward与专用receiver/真实needs/低tap Q1。推荐最后一项作有界主线，但主要影响方向光约2.13ms范围，不能宣告P-01 mixed恢复或Arch-01完成。若要求显著消除Surface几何主耗时，应讨论架构级路线并扩展授权，不让小profile替代父目标。
+
+尚未固定新ABI或移植新filter；核读Unity Graphics `0efc28ea742b1966b9dd9cc4489e58b986a13faf`发现Unity Companion License，不直接移植。新方案必须列编译器已DCE项、真实consumer、零收益税、0/50/100%覆盖、最坏页边/transition、命令/容量；用户讨论确认后才实施一个闭包并集中验证、一次scale1配对。当前停止，不跨步骤三。
+
+### 12.7 路线B三门槛静态裁决（2026-11-15）
+
+**否决本版硬件opaque重放作为步骤二的实施方案。** 是开工裁决，不是新的实测性能失败，也不否决所有硬件opaque路线。详细证明、容量和反推见[设计§4.2](../design/eengine-native-scale1-performance-reconstruction-2026-11.md#42-路线b静态裁决不作为步骤二实施方案)。
+
+| 门槛 | 结论 | 证据及边界 |
+| --- | --- | --- |
+| 首遍＋recovery refs 完整且唯一 | **静态通过** | 合法Product校验拒绝重复根/child/group owner；`geometryTraversalPlan`按非重叠空间子树分批；`selection_reject`成功才转移范围，失败留首遍，recovery只走已记录子树/位。LOD DAG不重新排入空间节点。合法冻结世代/status=0下无需全局去重，并集容量按`8Σ B_i`加头/对齐；现有窗口会覆写，本轮没有新增retention，也没有宣称已验证重放片元逐像素完整 |
+| 原CXY、几何平面及输出 | **硬件替代不通过设计门槛** | 正向一像素与quad差分不同，FP32有理外推无原容差/奇点/轴资格保证。原平面与原position可保持，但须同原角序、原余子式与奇异fallback；保守版本仍须原属性CXY，不能按“硬件替代全部恢复”算。原容差与HDR/Seed/identity/LOD/VT合同不放宽 |
+| 净省2ms、容量及draw | **无足够开工依据** | 25.715ms基线中旧Surface 7.417ms；1.362ms还含不能删的VSM receiver。假设净去桶0.75ms、全重放税2/2.5ms，则需真正删除旧Surface的43.8%/50.6%。原索引＋光栅1.347ms只是参照；严格路径还要承担新增系数/plane、属性、Key/helper、VT/输出和命令。8192-ref示例的64B数据已64MiB，扣旧队列净增至少54.73MiB，未计refs/在途；缩窗增加draw。任何情景不是新实测或禁止未来优化的数学上界 |
+
+原件：`.local/validation/surface-step2-before-headless/front/{summary,surface-directory}.json`提供时间与队列；`.local/validation/surface-step2-before/front/workload-summary.json`仅为另一轮同机位工作量，不与headless拼汇时长。没有本轮性能采集、质量复测或代码修改。初始化优化不动；不新增实验开关、缓存、replay图或以别的Q1替代此失败边界。
+
+**执行停止点：** 步骤二仍未交付；P-01 mixed恢复、P-02真实采样/中间交通、Arch-01父目标继续追踪。重启B须给出不同的原合同可证明/低税表示及净成本根据，或新的明确Q1授权；不是增加容差、试换窗口参数或先写完再量。路线A未自动获批，步骤三未启动。
