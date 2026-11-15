@@ -24,6 +24,9 @@ import type { ResourceAccounting, ResourceHandle as AccountingResourceHandle } f
 
 declare const INSTANCE_SET_HANDLE_BRAND: unique symbol;
 
+// Keep staging objects bounded while preserving one-copy sparse patches.
+const TRANSFORM_UPLOAD_RECORDS = 32768;
+
 /** Opaque world domain over independently fenced physical instance slots. */
 export interface InstanceSetHandle {
   readonly [INSTANCE_SET_HANDLE_BRAND]: true;
@@ -1286,25 +1289,37 @@ export class GpuScene {
           uploadCalls++;
         }
       }
-      for (const order of transformOrders) {
-        const localIndex = transformIndices![order]!;
-        const localByteOffset =
-          localIndex * GPU_INSTANCE_RECORD_STRIDE + GPU_INSTANCE_RECORD_OFFSETS.current_affine;
+      let transformUploadedBytes = 0;
+      for (let first = 0; first < transformOrders.length; ) {
+        const localIndex = transformIndices![transformOrders[first]!]!;
+        const firstSlot = entry.physicalSlots[localIndex]!;
+        let end = first + 1;
+        while (end < transformOrders.length && end - first < TRANSFORM_UPLOAD_RECORDS) {
+          const at = transformIndices![transformOrders[end]!]!;
+          if (at !== localIndex + end - first || entry.physicalSlots[at] !== firstSlot + end - first) {
+            break;
+          }
+          end++;
+        }
+        // The CPU mirror owns every byte of these live records. Include the
+        // intervening static fields only within a fully patched contiguous run;
+        // neither neighboring instances nor their lineage are uploaded.
+        const dynamicOffset = GPU_INSTANCE_RECORD_OFFSETS.current_affine;
+        const byteLength = (end - first - 1) * GPU_INSTANCE_RECORD_STRIDE + GPU_INSTANCE_DYNAMIC_RECORD_STRIDE;
         command.writeBuffer(
           this.buffer,
-          entry.physicalSlots[localIndex]! * GPU_INSTANCE_RECORD_STRIDE +
-            GPU_INSTANCE_RECORD_OFFSETS.current_affine,
+          firstSlot * GPU_INSTANCE_RECORD_STRIDE + dynamicOffset,
           entry.bytes.buffer,
-          entry.bytes.byteOffset + localByteOffset,
-          GPU_INSTANCE_DYNAMIC_RECORD_STRIDE
+          entry.bytes.byteOffset + localIndex * GPU_INSTANCE_RECORD_STRIDE + dynamicOffset,
+          byteLength
         );
-        recordGpuQueueUpload(
-          this.device.queue,
-          "GpuScene/patch-transform",
-          GPU_INSTANCE_DYNAMIC_RECORD_STRIDE
-        );
-        uploadedBytes += GPU_INSTANCE_DYNAMIC_RECORD_STRIDE;
+        transformUploadedBytes += byteLength;
         uploadCalls++;
+        first = end;
+      }
+      if (transformUploadedBytes) {
+        recordGpuQueueUpload(this.device.queue, "GpuScene/patch-transform", transformUploadedBytes);
+        uploadedBytes += transformUploadedBytes;
       }
       for (const order of materialOrders) {
         const localIndex = materialIndices![order]!;
@@ -1367,7 +1382,7 @@ export class GpuScene {
           this.patchedStaticCount += result.staticCount;
           this.patchedVisibilityCount += result.visibilityCount;
           this.staticPatchBytes += staticUploadedBytes;
-          this.transformPatchBytes += result.transformCount * GPU_INSTANCE_DYNAMIC_RECORD_STRIDE;
+          this.transformPatchBytes += transformUploadedBytes;
           this.materialPatchBytes += result.materialCount * (materialFlags === undefined ? 4 : 8);
           this.visibilityPatchBytes += result.visibilityCount * 4;
           this.dirtySpanCount += result.dirtySpanCount;

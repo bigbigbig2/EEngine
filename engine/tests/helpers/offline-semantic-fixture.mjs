@@ -1,4 +1,4 @@
-import { modelGlbFixture } from "./model-glb-fixture.mjs";
+import { modelGlbFixture, opaquePixelPng } from "./model-glb-fixture.mjs";
 
 /** Shared node plus EXT placements, distinct material slots and source domains. */
 export function offlineSemanticFixture({
@@ -44,5 +44,5 @@ export function offlineSemanticFixture({
       material
     }));
     edit(document, accessor);
-  });
+  }, opaquePixelPng);
 }

@@ -65,23 +65,25 @@ for (const cellSize of [128, 256, 512]) {
 const catalog = await readOfflineCatalog(
   "examples/integrated/dungeon-warkarma-texture-compression/assets/dungeon_warkarma.glb"
 );
-const cells = [32, 64, 128, 256].map((size) => {
+const cells = [];
+for (const size of [32, 64, 128, 256]) {
   const counts = new Map();
-  for (const placement of catalog.placements) {
+  for await (const placement of catalog.placements) {
     const key = placement.transform
       .slice(12, 15)
       .map((value) => Math.floor(value / size))
       .join(",");
     counts.set(key, (counts.get(key) ?? 0) + 1);
   }
-  return {
+  cells.push({
     size,
     cells: counts.size,
     placements: catalog.placements.length,
     maxPlacementsPerCell: Math.max(...counts.values()),
     scope: "complete source placement partition; no invented camera visibility"
-  };
-});
+  });
+}
+await catalog.close();
 // Physical atlas bounds: 128 plus both gutters already fills a 144 slot;
 // 64 leaves room for the entire smaller mip chain. 32 adds a separate 64 page.
 const tail = [32, 64, 128].map((first) => ({

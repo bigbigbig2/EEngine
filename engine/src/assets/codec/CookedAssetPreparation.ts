@@ -575,11 +575,10 @@ export class CookedAssetPreparation {
     }
     const controller = new AbortController();
     const registration = this.#imageDirectories.get(session)!.get(directory)!;
-    const combined = AbortSignal.any([
+    const lifetime = AbortSignal.any([
       this.#signal(session, signal),
       controller.signal,
       registration.controller.signal,
-      AbortSignal.timeout(30000),
     ]);
     let peak = 0;
     let encoded = 0;
@@ -627,11 +626,15 @@ export class CookedAssetPreparation {
     }
     let release;
     try {
-      release = await this.#credit.acquire({ total: peak, encoded, ready }, priority, combined);
+      release = await this.#credit.acquire({ total: peak, encoded, ready }, priority, lifetime);
     } catch (error) {
       for (const lease of hits.values()) lease.close();
       throw error;
     }
+    // Waiting for the consumer to release ready bytes is backpressure, not
+    // stalled IO. It is cancellable by the batch/source/session lifetime;
+    // give the admitted transfer and decode their own finite deadline.
+    const combined = AbortSignal.any([lifetime, AbortSignal.timeout(30000)]);
     const charges = new Map<number, { total: number; encoded: number; ready: number }>();
     for (const id of ids) {
       const item = snapshot.items[id]!;

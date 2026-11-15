@@ -428,9 +428,24 @@ export function compileCanonicalMaterial(material: StandardMaterial): CanonicalM
     if (graph.nodes[graph.outputs[name]!]?.width !== width) {
       throw new RangeError(`Appearance '${material.name}' requires ${name} width ${width}`);
     }
+  // NativeSurface consumes these optional thin-diffuse outputs. Include them in
+  // demand before DCE; otherwise the Standard foliage branch silently vanishes.
+  // Custom graphs can omit them and retain the native zero-transmission default.
+  const demanded = { ...expected };
+  if (!material.is_unlit) {
+    for (const [name, width] of Object.entries({ translucencyColor: 3, translucencyWeight: 1 })) {
+      if (graph.outputs[name] === undefined) {
+        continue;
+      }
+      if (graph.nodes[graph.outputs[name]!]?.width !== width) {
+        throw new RangeError(`Appearance '${material.name}' requires ${name} width ${width}`);
+      }
+      demanded[name] = width;
+    }
+  }
   const source = compileAppearanceGraph(
     graph,
-    Object.fromEntries(Object.entries(expected).map(([name, width]) => [name, (1 << width) - 1]))
+    Object.fromEntries(Object.entries(demanded).map(([name, width]) => [name, (1 << width) - 1]))
   );
   for (const [name, width] of Object.entries(expected))
     if (source.outputs[name]?.length !== width) {

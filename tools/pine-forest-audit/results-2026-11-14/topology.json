@@ -1,0 +1,4517 @@
+[
+  {
+    "object": "fir_needle_a",
+    "scope": "raw representative mesh; exact-position welding",
+    "triangles": 6,
+    "vertices": 8,
+    "polygons": 3,
+    "materials": {
+      "fir_twig": 6
+    },
+    "uv_layers": [
+      "UVMap"
+    ],
+    "attributes": [
+      {
+        "name": ".select_vert",
+        "type": "BOOLEAN",
+        "domain": "POINT"
+      },
+      {
+        "name": ".select_edge",
+        "type": "BOOLEAN",
+        "domain": "EDGE"
+      },
+      {
+        "name": "position",
+        "type": "FLOAT_VECTOR",
+        "domain": "POINT"
+      },
+      {
+        "name": ".edge_verts",
+        "type": "INT32_2D",
+        "domain": "EDGE"
+      },
+      {
+        "name": ".corner_vert",
+        "type": "INT",
+        "domain": "CORNER"
+      },
+      {
+        "name": ".corner_edge",
+        "type": "INT",
+        "domain": "CORNER"
+      },
+      {
+        "name": "UVMap",
+        "type": "FLOAT2",
+        "domain": "CORNER"
+      }
+    ],
+    "component_count": 1,
+    "triangle_count_histogram": {
+      "6": 1
+    },
+    "max_component_triangles": 6
+  },
+  {
+    "object": "fir_needle_a.001",
+    "scope": "raw representative mesh; exact-position welding",
+    "triangles": 8,
+    "vertices": 10,
+    "polygons": 4,
+    "materials": {
+      "fir_twig": 8
+    },
+    "uv_layers": [
+      "UVMap"
+    ],
+    "attributes": [
+      {
+        "name": "position",
+        "type": "FLOAT_VECTOR",
+        "domain": "POINT"
+      },
+      {
+        "name": ".edge_verts",
+        "type": "INT32_2D",
+        "domain": "EDGE"
+      },
+      {
+        "name": ".corner_vert",
+        "type": "INT",
+        "domain": "CORNER"
+      },
+      {
+        "name": ".corner_edge",
+        "type": "INT",
+        "domain": "CORNER"
+      },
+      {
+        "name": "UVMap",
+        "type": "FLOAT2",
+        "domain": "CORNER"
+      }
+    ],
+    "component_count": 1,
+    "triangle_count_histogram": {
+      "8": 1
+    },
+    "max_component_triangles": 8
+  },
+  {
+    "object": "fir_needle_b",
+    "scope": "raw representative mesh; exact-position welding",
+    "triangles": 6,
+    "vertices": 8,
+    "polygons": 3,
+    "materials": {
+      "fir_twig": 6
+    },
+    "uv_layers": [
+      "UVMap"
+    ],
+    "attributes": [
+      {
+        "name": ".select_vert",
+        "type": "BOOLEAN",
+        "domain": "POINT"
+      },
+      {
+        "name": ".select_edge",
+        "type": "BOOLEAN",
+        "domain": "EDGE"
+      },
+      {
+        "name": "position",
+        "type": "FLOAT_VECTOR",
+        "domain": "POINT"
+      },
+      {
+        "name": ".edge_verts",
+        "type": "INT32_2D",
+        "domain": "EDGE"
+      },
+      {
+        "name": ".corner_vert",
+        "type": "INT",
+        "domain": "CORNER"
+      },
+      {
+        "name": ".corner_edge",
+        "type": "INT",
+        "domain": "CORNER"
+      },
+      {
+        "name": "UVMap",
+        "type": "FLOAT2",
+        "domain": "CORNER"
+      }
+    ],
+    "component_count": 1,
+    "triangle_count_histogram": {
+      "6": 1
+    },
+    "max_component_triangles": 6
+  },
+  {
+    "object": "fir_needle_b.001",
+    "scope": "raw representative mesh; exact-position welding",
+    "triangles": 8,
+    "vertices": 10,
+    "polygons": 4,
+    "materials": {
+      "fir_twig": 8
+    },
+    "uv_layers": [
+      "UVMap"
+    ],
+    "attributes": [
+      {
+        "name": "position",
+        "type": "FLOAT_VECTOR",
+        "domain": "POINT"
+      },
+      {
+        "name": ".edge_verts",
+        "type": "INT32_2D",
+        "domain": "EDGE"
+      },
+      {
+        "name": ".corner_vert",
+        "type": "INT",
+        "domain": "CORNER"
+      },
+      {
+        "name": ".corner_edge",
+        "type": "INT",
+        "domain": "CORNER"
+      },
+      {
+        "name": "UVMap",
+        "type": "FLOAT2",
+        "domain": "CORNER"
+      }
+    ],
+    "component_count": 1,
+    "triangle_count_histogram": {
+      "8": 1
+    },
+    "max_component_triangles": 8
+  },
+  {
+    "object": "fir_needle_c",
+    "scope": "raw representative mesh; exact-position welding",
+    "triangles": 6,
+    "vertices": 8,
+    "polygons": 3,
+    "materials": {
+      "fir_twig": 6
+    },
+    "uv_layers": [
+      "UVMap"
+    ],
+    "attributes": [
+      {
+        "name": ".select_vert",
+        "type": "BOOLEAN",
+        "domain": "POINT"
+      },
+      {
+        "name": ".select_edge",
+        "type": "BOOLEAN",
+        "domain": "EDGE"
+      },
+      {
+        "name": "position",
+        "type": "FLOAT_VECTOR",
+        "domain": "POINT"
+      },
+      {
+        "name": ".edge_verts",
+        "type": "INT32_2D",
+        "domain": "EDGE"
+      },
+      {
+        "name": ".corner_vert",
+        "type": "INT",
+        "domain": "CORNER"
+      },
+      {
+        "name": ".corner_edge",
+        "type": "INT",
+        "domain": "CORNER"
+      },
+      {
+        "name": "UVMap",
+        "type": "FLOAT2",
+        "domain": "CORNER"
+      }
+    ],
+    "component_count": 1,
+    "triangle_count_histogram": {
+      "6": 1
+    },
+    "max_component_triangles": 6
+  },
+  {
+    "object": "fir_needle_c.001",
+    "scope": "raw representative mesh; exact-position welding",
+    "triangles": 8,
+    "vertices": 10,
+    "polygons": 4,
+    "materials": {
+      "fir_twig": 8
+    },
+    "uv_layers": [
+      "UVMap"
+    ],
+    "attributes": [
+      {
+        "name": "position",
+        "type": "FLOAT_VECTOR",
+        "domain": "POINT"
+      },
+      {
+        "name": ".edge_verts",
+        "type": "INT32_2D",
+        "domain": "EDGE"
+      },
+      {
+        "name": ".corner_vert",
+        "type": "INT",
+        "domain": "CORNER"
+      },
+      {
+        "name": ".corner_edge",
+        "type": "INT",
+        "domain": "CORNER"
+      },
+      {
+        "name": "UVMap",
+        "type": "FLOAT2",
+        "domain": "CORNER"
+      }
+    ],
+    "component_count": 1,
+    "triangle_count_histogram": {
+      "8": 1
+    },
+    "max_component_triangles": 8
+  },
+  {
+    "object": "fir_needle_d",
+    "scope": "raw representative mesh; exact-position welding",
+    "triangles": 6,
+    "vertices": 8,
+    "polygons": 3,
+    "materials": {
+      "fir_twig": 6
+    },
+    "uv_layers": [
+      "UVMap"
+    ],
+    "attributes": [
+      {
+        "name": ".select_vert",
+        "type": "BOOLEAN",
+        "domain": "POINT"
+      },
+      {
+        "name": ".select_edge",
+        "type": "BOOLEAN",
+        "domain": "EDGE"
+      },
+      {
+        "name": "position",
+        "type": "FLOAT_VECTOR",
+        "domain": "POINT"
+      },
+      {
+        "name": ".edge_verts",
+        "type": "INT32_2D",
+        "domain": "EDGE"
+      },
+      {
+        "name": ".corner_vert",
+        "type": "INT",
+        "domain": "CORNER"
+      },
+      {
+        "name": ".corner_edge",
+        "type": "INT",
+        "domain": "CORNER"
+      },
+      {
+        "name": "UVMap",
+        "type": "FLOAT2",
+        "domain": "CORNER"
+      }
+    ],
+    "component_count": 1,
+    "triangle_count_histogram": {
+      "6": 1
+    },
+    "max_component_triangles": 6
+  },
+  {
+    "object": "fir_needle_d.001",
+    "scope": "raw representative mesh; exact-position welding",
+    "triangles": 8,
+    "vertices": 10,
+    "polygons": 4,
+    "materials": {
+      "fir_twig": 8
+    },
+    "uv_layers": [
+      "UVMap"
+    ],
+    "attributes": [
+      {
+        "name": "position",
+        "type": "FLOAT_VECTOR",
+        "domain": "POINT"
+      },
+      {
+        "name": ".edge_verts",
+        "type": "INT32_2D",
+        "domain": "EDGE"
+      },
+      {
+        "name": ".corner_vert",
+        "type": "INT",
+        "domain": "CORNER"
+      },
+      {
+        "name": ".corner_edge",
+        "type": "INT",
+        "domain": "CORNER"
+      },
+      {
+        "name": "UVMap",
+        "type": "FLOAT2",
+        "domain": "CORNER"
+      }
+    ],
+    "component_count": 1,
+    "triangle_count_histogram": {
+      "8": 1
+    },
+    "max_component_triangles": 8
+  },
+  {
+    "object": "fir_twig_main_a",
+    "scope": "raw representative mesh; exact-position welding",
+    "triangles": 6596,
+    "vertices": 7598,
+    "polygons": 3318,
+    "materials": {
+      "fir_twig": 6596
+    },
+    "uv_layers": [
+      "UVMap"
+    ],
+    "attributes": [
+      {
+        "name": ".select_vert",
+        "type": "BOOLEAN",
+        "domain": "POINT"
+      },
+      {
+        "name": ".select_edge",
+        "type": "BOOLEAN",
+        "domain": "EDGE"
+      },
+      {
+        "name": ".select_poly",
+        "type": "BOOLEAN",
+        "domain": "FACE"
+      },
+      {
+        "name": "uv_seam",
+        "type": "BOOLEAN",
+        "domain": "EDGE"
+      },
+      {
+        "name": "position",
+        "type": "FLOAT_VECTOR",
+        "domain": "POINT"
+      },
+      {
+        "name": ".edge_verts",
+        "type": "INT32_2D",
+        "domain": "EDGE"
+      },
+      {
+        "name": ".corner_vert",
+        "type": "INT",
+        "domain": "CORNER"
+      },
+      {
+        "name": ".corner_edge",
+        "type": "INT",
+        "domain": "CORNER"
+      },
+      {
+        "name": "UVMap",
+        "type": "FLOAT2",
+        "domain": "CORNER"
+      }
+    ],
+    "component_count": 720,
+    "triangle_count_histogram": {
+      "8": 712,
+      "45": 1,
+      "75": 1,
+      "105": 2,
+      "115": 2,
+      "135": 1,
+      "205": 1
+    },
+    "max_component_triangles": 205
+  },
+  {
+    "object": "fir_twig_main_a.001",
+    "scope": "raw representative mesh; exact-position welding",
+    "triangles": 4708,
+    "vertices": 5238,
+    "polygons": 2374,
+    "materials": {
+      "fir_twig": 4708
+    },
+    "uv_layers": [
+      "UVMap"
+    ],
+    "attributes": [
+      {
+        "name": ".select_vert",
+        "type": "BOOLEAN",
+        "domain": "POINT"
+      },
+      {
+        "name": ".select_edge",
+        "type": "BOOLEAN",
+        "domain": "EDGE"
+      },
+      {
+        "name": ".select_poly",
+        "type": "BOOLEAN",
+        "domain": "FACE"
+      },
+      {
+        "name": "uv_seam",
+        "type": "BOOLEAN",
+        "domain": "EDGE"
+      },
+      {
+        "name": "position",
+        "type": "FLOAT_VECTOR",
+        "domain": "POINT"
+      },
+      {
+        "name": ".edge_verts",
+        "type": "INT32_2D",
+        "domain": "EDGE"
+      },
+      {
+        "name": ".corner_vert",
+        "type": "INT",
+        "domain": "CORNER"
+      },
+      {
+        "name": ".corner_edge",
+        "type": "INT",
+        "domain": "CORNER"
+      },
+      {
+        "name": "UVMap",
+        "type": "FLOAT2",
+        "domain": "CORNER"
+      }
+    ],
+    "component_count": 484,
+    "triangle_count_histogram": {
+      "8": 476,
+      "45": 1,
+      "75": 1,
+      "105": 2,
+      "115": 2,
+      "135": 1,
+      "205": 1
+    },
+    "max_component_triangles": 205
+  },
+  {
+    "object": "fir_twig_main_b",
+    "scope": "raw representative mesh; exact-position welding",
+    "triangles": 2335,
+    "vertices": 2768,
+    "polygons": 1175,
+    "materials": {
+      "fir_twig": 2335
+    },
+    "uv_layers": [
+      "UVMap"
+    ],
+    "attributes": [
+      {
+        "name": ".select_vert",
+        "type": "BOOLEAN",
+        "domain": "POINT"
+      },
+      {
+        "name": ".select_edge",
+        "type": "BOOLEAN",
+        "domain": "EDGE"
+      },
+      {
+        "name": ".select_poly",
+        "type": "BOOLEAN",
+        "domain": "FACE"
+      },
+      {
+        "name": "uv_seam",
+        "type": "BOOLEAN",
+        "domain": "EDGE"
+      },
+      {
+        "name": "position",
+        "type": "FLOAT_VECTOR",
+        "domain": "POINT"
+      },
+      {
+        "name": ".edge_verts",
+        "type": "INT32_2D",
+        "domain": "EDGE"
+      },
+      {
+        "name": ".corner_vert",
+        "type": "INT",
+        "domain": "CORNER"
+      },
+      {
+        "name": ".corner_edge",
+        "type": "INT",
+        "domain": "CORNER"
+      },
+      {
+        "name": "UVMap",
+        "type": "FLOAT2",
+        "domain": "CORNER"
+      }
+    ],
+    "component_count": 268,
+    "triangle_count_histogram": {
+      "8": 265,
+      "55": 1,
+      "65": 1,
+      "95": 1
+    },
+    "max_component_triangles": 95
+  },
+  {
+    "object": "fir_twig_main_b.001",
+    "scope": "raw representative mesh; exact-position welding",
+    "triangles": 1631,
+    "vertices": 1888,
+    "polygons": 823,
+    "materials": {
+      "fir_twig": 1631
+    },
+    "uv_layers": [
+      "UVMap"
+    ],
+    "attributes": [
+      {
+        "name": ".select_vert",
+        "type": "BOOLEAN",
+        "domain": "POINT"
+      },
+      {
+        "name": ".select_edge",
+        "type": "BOOLEAN",
+        "domain": "EDGE"
+      },
+      {
+        "name": ".select_poly",
+        "type": "BOOLEAN",
+        "domain": "FACE"
+      },
+      {
+        "name": "uv_seam",
+        "type": "BOOLEAN",
+        "domain": "EDGE"
+      },
+      {
+        "name": "position",
+        "type": "FLOAT_VECTOR",
+        "domain": "POINT"
+      },
+      {
+        "name": ".edge_verts",
+        "type": "INT32_2D",
+        "domain": "EDGE"
+      },
+      {
+        "name": ".corner_vert",
+        "type": "INT",
+        "domain": "CORNER"
+      },
+      {
+        "name": ".corner_edge",
+        "type": "INT",
+        "domain": "CORNER"
+      },
+      {
+        "name": "UVMap",
+        "type": "FLOAT2",
+        "domain": "CORNER"
+      }
+    ],
+    "component_count": 180,
+    "triangle_count_histogram": {
+      "8": 177,
+      "55": 1,
+      "65": 1,
+      "95": 1
+    },
+    "max_component_triangles": 95
+  },
+  {
+    "object": "fir_twig_main_c",
+    "scope": "raw representative mesh; exact-position welding",
+    "triangles": 4920,
+    "vertices": 5749,
+    "polygons": 2470,
+    "materials": {
+      "fir_twig": 4920
+    },
+    "uv_layers": [
+      "UVMap"
+    ],
+    "attributes": [
+      {
+        "name": ".select_vert",
+        "type": "BOOLEAN",
+        "domain": "POINT"
+      },
+      {
+        "name": ".select_edge",
+        "type": "BOOLEAN",
+        "domain": "EDGE"
+      },
+      {
+        "name": ".select_poly",
+        "type": "BOOLEAN",
+        "domain": "FACE"
+      },
+      {
+        "name": "uv_seam",
+        "type": "BOOLEAN",
+        "domain": "EDGE"
+      },
+      {
+        "name": "position",
+        "type": "FLOAT_VECTOR",
+        "domain": "POINT"
+      },
+      {
+        "name": ".edge_verts",
+        "type": "INT32_2D",
+        "domain": "EDGE"
+      },
+      {
+        "name": ".corner_vert",
+        "type": "INT",
+        "domain": "CORNER"
+      },
+      {
+        "name": ".corner_edge",
+        "type": "INT",
+        "domain": "CORNER"
+      },
+      {
+        "name": "UVMap",
+        "type": "FLOAT2",
+        "domain": "CORNER"
+      }
+    ],
+    "component_count": 549,
+    "triangle_count_histogram": {
+      "8": 545,
+      "125": 2,
+      "135": 1,
+      "175": 1
+    },
+    "max_component_triangles": 175
+  },
+  {
+    "object": "fir_twig_main_c.001",
+    "scope": "raw representative mesh; exact-position welding",
+    "triangles": 3480,
+    "vertices": 3949,
+    "polygons": 1750,
+    "materials": {
+      "fir_twig": 3480
+    },
+    "uv_layers": [
+      "UVMap"
+    ],
+    "attributes": [
+      {
+        "name": ".select_vert",
+        "type": "BOOLEAN",
+        "domain": "POINT"
+      },
+      {
+        "name": ".select_edge",
+        "type": "BOOLEAN",
+        "domain": "EDGE"
+      },
+      {
+        "name": ".select_poly",
+        "type": "BOOLEAN",
+        "domain": "FACE"
+      },
+      {
+        "name": "uv_seam",
+        "type": "BOOLEAN",
+        "domain": "EDGE"
+      },
+      {
+        "name": "position",
+        "type": "FLOAT_VECTOR",
+        "domain": "POINT"
+      },
+      {
+        "name": ".edge_verts",
+        "type": "INT32_2D",
+        "domain": "EDGE"
+      },
+      {
+        "name": ".corner_vert",
+        "type": "INT",
+        "domain": "CORNER"
+      },
+      {
+        "name": ".corner_edge",
+        "type": "INT",
+        "domain": "CORNER"
+      },
+      {
+        "name": "UVMap",
+        "type": "FLOAT2",
+        "domain": "CORNER"
+      }
+    ],
+    "component_count": 369,
+    "triangle_count_histogram": {
+      "8": 365,
+      "125": 2,
+      "135": 1,
+      "175": 1
+    },
+    "max_component_triangles": 175
+  },
+  {
+    "object": "fir_twig_tip_a",
+    "scope": "raw representative mesh; exact-position welding",
+    "triangles": 574,
+    "vertices": 672,
+    "polygons": 292,
+    "materials": {
+      "fir_twig": 574
+    },
+    "uv_layers": [
+      "UVMap"
+    ],
+    "attributes": [
+      {
+        "name": ".select_vert",
+        "type": "BOOLEAN",
+        "domain": "POINT"
+      },
+      {
+        "name": ".select_edge",
+        "type": "BOOLEAN",
+        "domain": "EDGE"
+      },
+      {
+        "name": ".select_poly",
+        "type": "BOOLEAN",
+        "domain": "FACE"
+      },
+      {
+        "name": "uv_seam",
+        "type": "BOOLEAN",
+        "domain": "EDGE"
+      },
+      {
+        "name": "position",
+        "type": "FLOAT_VECTOR",
+        "domain": "POINT"
+      },
+      {
+        "name": ".edge_verts",
+        "type": "INT32_2D",
+        "domain": "EDGE"
+      },
+      {
+        "name": ".corner_vert",
+        "type": "INT",
+        "domain": "CORNER"
+      },
+      {
+        "name": ".corner_edge",
+        "type": "INT",
+        "domain": "CORNER"
+      },
+      {
+        "name": "UVMap",
+        "type": "FLOAT2",
+        "domain": "CORNER"
+      }
+    ],
+    "component_count": 65,
+    "triangle_count_histogram": {
+      "8": 63,
+      "35": 2
+    },
+    "max_component_triangles": 35
+  },
+  {
+    "object": "fir_twig_tip_a.001",
+    "scope": "raw representative mesh; exact-position welding",
+    "triangles": 414,
+    "vertices": 472,
+    "polygons": 212,
+    "materials": {
+      "fir_twig": 414
+    },
+    "uv_layers": [
+      "UVMap"
+    ],
+    "attributes": [
+      {
+        "name": ".select_vert",
+        "type": "BOOLEAN",
+        "domain": "POINT"
+      },
+      {
+        "name": ".select_edge",
+        "type": "BOOLEAN",
+        "domain": "EDGE"
+      },
+      {
+        "name": ".select_poly",
+        "type": "BOOLEAN",
+        "domain": "FACE"
+      },
+      {
+        "name": "uv_seam",
+        "type": "BOOLEAN",
+        "domain": "EDGE"
+      },
+      {
+        "name": "position",
+        "type": "FLOAT_VECTOR",
+        "domain": "POINT"
+      },
+      {
+        "name": ".edge_verts",
+        "type": "INT32_2D",
+        "domain": "EDGE"
+      },
+      {
+        "name": ".corner_vert",
+        "type": "INT",
+        "domain": "CORNER"
+      },
+      {
+        "name": ".corner_edge",
+        "type": "INT",
+        "domain": "CORNER"
+      },
+      {
+        "name": "UVMap",
+        "type": "FLOAT2",
+        "domain": "CORNER"
+      }
+    ],
+    "component_count": 45,
+    "triangle_count_histogram": {
+      "8": 43,
+      "35": 2
+    },
+    "max_component_triangles": 35
+  },
+  {
+    "object": "fir_twig_tip_b",
+    "scope": "raw representative mesh; exact-position welding",
+    "triangles": 1515,
+    "vertices": 1728,
+    "polygons": 765,
+    "materials": {
+      "fir_twig": 1515
+    },
+    "uv_layers": [
+      "UVMap"
+    ],
+    "attributes": [
+      {
+        "name": ".select_vert",
+        "type": "BOOLEAN",
+        "domain": "POINT"
+      },
+      {
+        "name": ".select_edge",
+        "type": "BOOLEAN",
+        "domain": "EDGE"
+      },
+      {
+        "name": ".select_poly",
+        "type": "BOOLEAN",
+        "domain": "FACE"
+      },
+      {
+        "name": "uv_seam",
+        "type": "BOOLEAN",
+        "domain": "EDGE"
+      },
+      {
+        "name": "position",
+        "type": "FLOAT_VECTOR",
+        "domain": "POINT"
+      },
+      {
+        "name": ".edge_verts",
+        "type": "INT32_2D",
+        "domain": "EDGE"
+      },
+      {
+        "name": ".corner_vert",
+        "type": "INT",
+        "domain": "CORNER"
+      },
+      {
+        "name": ".corner_edge",
+        "type": "INT",
+        "domain": "CORNER"
+      },
+      {
+        "name": "UVMap",
+        "type": "FLOAT2",
+        "domain": "CORNER"
+      }
+    ],
+    "component_count": 163,
+    "triangle_count_histogram": {
+      "8": 160,
+      "65": 1,
+      "75": 1,
+      "95": 1
+    },
+    "max_component_triangles": 95
+  },
+  {
+    "object": "fir_twig_tip_b.001",
+    "scope": "raw representative mesh; exact-position welding",
+    "triangles": 1091,
+    "vertices": 1198,
+    "polygons": 553,
+    "materials": {
+      "fir_twig": 1091
+    },
+    "uv_layers": [
+      "UVMap"
+    ],
+    "attributes": [
+      {
+        "name": ".select_vert",
+        "type": "BOOLEAN",
+        "domain": "POINT"
+      },
+      {
+        "name": ".select_edge",
+        "type": "BOOLEAN",
+        "domain": "EDGE"
+      },
+      {
+        "name": ".select_poly",
+        "type": "BOOLEAN",
+        "domain": "FACE"
+      },
+      {
+        "name": "uv_seam",
+        "type": "BOOLEAN",
+        "domain": "EDGE"
+      },
+      {
+        "name": "position",
+        "type": "FLOAT_VECTOR",
+        "domain": "POINT"
+      },
+      {
+        "name": ".edge_verts",
+        "type": "INT32_2D",
+        "domain": "EDGE"
+      },
+      {
+        "name": ".corner_vert",
+        "type": "INT",
+        "domain": "CORNER"
+      },
+      {
+        "name": ".corner_edge",
+        "type": "INT",
+        "domain": "CORNER"
+      },
+      {
+        "name": "UVMap",
+        "type": "FLOAT2",
+        "domain": "CORNER"
+      }
+    ],
+    "component_count": 110,
+    "triangle_count_histogram": {
+      "8": 107,
+      "65": 1,
+      "75": 1,
+      "95": 1
+    },
+    "max_component_triangles": 95
+  },
+  {
+    "object": "fir_twig_tip_c",
+    "scope": "raw representative mesh; exact-position welding",
+    "triangles": 539,
+    "vertices": 621,
+    "polygons": 272,
+    "materials": {
+      "fir_twig": 539
+    },
+    "uv_layers": [
+      "UVMap"
+    ],
+    "attributes": [
+      {
+        "name": ".select_vert",
+        "type": "BOOLEAN",
+        "domain": "POINT"
+      },
+      {
+        "name": ".select_edge",
+        "type": "BOOLEAN",
+        "domain": "EDGE"
+      },
+      {
+        "name": ".select_poly",
+        "type": "BOOLEAN",
+        "domain": "FACE"
+      },
+      {
+        "name": "uv_seam",
+        "type": "BOOLEAN",
+        "domain": "EDGE"
+      },
+      {
+        "name": "position",
+        "type": "FLOAT_VECTOR",
+        "domain": "POINT"
+      },
+      {
+        "name": ".edge_verts",
+        "type": "INT32_2D",
+        "domain": "EDGE"
+      },
+      {
+        "name": ".corner_vert",
+        "type": "INT",
+        "domain": "CORNER"
+      },
+      {
+        "name": ".corner_edge",
+        "type": "INT",
+        "domain": "CORNER"
+      },
+      {
+        "name": "UVMap",
+        "type": "FLOAT2",
+        "domain": "CORNER"
+      }
+    ],
+    "component_count": 59,
+    "triangle_count_histogram": {
+      "8": 58,
+      "75": 1
+    },
+    "max_component_triangles": 75
+  },
+  {
+    "object": "fir_twig_tip_c.001",
+    "scope": "raw representative mesh; exact-position welding",
+    "triangles": 387,
+    "vertices": 431,
+    "polygons": 196,
+    "materials": {
+      "fir_twig": 387
+    },
+    "uv_layers": [
+      "UVMap"
+    ],
+    "attributes": [
+      {
+        "name": ".select_vert",
+        "type": "BOOLEAN",
+        "domain": "POINT"
+      },
+      {
+        "name": ".select_edge",
+        "type": "BOOLEAN",
+        "domain": "EDGE"
+      },
+      {
+        "name": ".select_poly",
+        "type": "BOOLEAN",
+        "domain": "FACE"
+      },
+      {
+        "name": "uv_seam",
+        "type": "BOOLEAN",
+        "domain": "EDGE"
+      },
+      {
+        "name": "position",
+        "type": "FLOAT_VECTOR",
+        "domain": "POINT"
+      },
+      {
+        "name": ".edge_verts",
+        "type": "INT32_2D",
+        "domain": "EDGE"
+      },
+      {
+        "name": ".corner_vert",
+        "type": "INT",
+        "domain": "CORNER"
+      },
+      {
+        "name": ".corner_edge",
+        "type": "INT",
+        "domain": "CORNER"
+      },
+      {
+        "name": "UVMap",
+        "type": "FLOAT2",
+        "domain": "CORNER"
+      }
+    ],
+    "component_count": 40,
+    "triangle_count_histogram": {
+      "8": 39,
+      "75": 1
+    },
+    "max_component_triangles": 75
+  },
+  {
+    "object": "fir_twig_tip_d",
+    "scope": "raw representative mesh; exact-position welding",
+    "triangles": 3501,
+    "vertices": 4113,
+    "polygons": 1758,
+    "materials": {
+      "fir_twig": 3501
+    },
+    "uv_layers": [
+      "UVMap"
+    ],
+    "attributes": [
+      {
+        "name": ".select_vert",
+        "type": "BOOLEAN",
+        "domain": "POINT"
+      },
+      {
+        "name": ".select_edge",
+        "type": "BOOLEAN",
+        "domain": "EDGE"
+      },
+      {
+        "name": ".select_poly",
+        "type": "BOOLEAN",
+        "domain": "FACE"
+      },
+      {
+        "name": "uv_seam",
+        "type": "BOOLEAN",
+        "domain": "EDGE"
+      },
+      {
+        "name": "position",
+        "type": "FLOAT_VECTOR",
+        "domain": "POINT"
+      },
+      {
+        "name": ".edge_verts",
+        "type": "INT32_2D",
+        "domain": "EDGE"
+      },
+      {
+        "name": ".corner_vert",
+        "type": "INT",
+        "domain": "CORNER"
+      },
+      {
+        "name": ".corner_edge",
+        "type": "INT",
+        "domain": "CORNER"
+      },
+      {
+        "name": "UVMap",
+        "type": "FLOAT2",
+        "domain": "CORNER"
+      }
+    ],
+    "component_count": 395,
+    "triangle_count_histogram": {
+      "8": 392,
+      "105": 1,
+      "115": 1,
+      "145": 1
+    },
+    "max_component_triangles": 145
+  },
+  {
+    "object": "fir_twig_tip_d.001",
+    "scope": "raw representative mesh; exact-position welding",
+    "triangles": 2461,
+    "vertices": 2813,
+    "polygons": 1238,
+    "materials": {
+      "fir_twig": 2461
+    },
+    "uv_layers": [
+      "UVMap"
+    ],
+    "attributes": [
+      {
+        "name": ".select_vert",
+        "type": "BOOLEAN",
+        "domain": "POINT"
+      },
+      {
+        "name": ".select_edge",
+        "type": "BOOLEAN",
+        "domain": "EDGE"
+      },
+      {
+        "name": ".select_poly",
+        "type": "BOOLEAN",
+        "domain": "FACE"
+      },
+      {
+        "name": "uv_seam",
+        "type": "BOOLEAN",
+        "domain": "EDGE"
+      },
+      {
+        "name": "position",
+        "type": "FLOAT_VECTOR",
+        "domain": "POINT"
+      },
+      {
+        "name": ".edge_verts",
+        "type": "INT32_2D",
+        "domain": "EDGE"
+      },
+      {
+        "name": ".corner_vert",
+        "type": "INT",
+        "domain": "CORNER"
+      },
+      {
+        "name": ".corner_edge",
+        "type": "INT",
+        "domain": "CORNER"
+      },
+      {
+        "name": "UVMap",
+        "type": "FLOAT2",
+        "domain": "CORNER"
+      }
+    ],
+    "component_count": 265,
+    "triangle_count_histogram": {
+      "8": 262,
+      "105": 1,
+      "115": 1,
+      "145": 1
+    },
+    "max_component_triangles": 145
+  },
+  {
+    "object": "grass_medium_01_large_a_lod0",
+    "scope": "raw representative mesh; exact-position welding",
+    "triangles": 6422,
+    "vertices": 7044,
+    "polygons": 3277,
+    "materials": {
+      "grass_medium_01": 6422
+    },
+    "uv_layers": [
+      "UVMap"
+    ],
+    "attributes": [
+      {
+        "name": ".select_vert",
+        "type": "BOOLEAN",
+        "domain": "POINT"
+      },
+      {
+        "name": ".select_edge",
+        "type": "BOOLEAN",
+        "domain": "EDGE"
+      },
+      {
+        "name": ".select_poly",
+        "type": "BOOLEAN",
+        "domain": "FACE"
+      },
+      {
+        "name": "position",
+        "type": "FLOAT_VECTOR",
+        "domain": "POINT"
+      },
+      {
+        "name": ".edge_verts",
+        "type": "INT32_2D",
+        "domain": "EDGE"
+      },
+      {
+        "name": ".sculpt_face_set",
+        "type": "INT",
+        "domain": "FACE"
+      },
+      {
+        "name": ".corner_vert",
+        "type": "INT",
+        "domain": "CORNER"
+      },
+      {
+        "name": ".corner_edge",
+        "type": "INT",
+        "domain": "CORNER"
+      },
+      {
+        "name": "UVMap",
+        "type": "FLOAT2",
+        "domain": "CORNER"
+      }
+    ],
+    "component_count": 311,
+    "triangle_count_histogram": {
+      "17": 60,
+      "18": 84,
+      "22": 131,
+      "28": 36
+    },
+    "max_component_triangles": 28
+  },
+  {
+    "object": "grass_medium_01_large_a_lod1",
+    "scope": "raw representative mesh; exact-position welding",
+    "triangles": 2301,
+    "vertices": 2601,
+    "polygons": 1181,
+    "materials": {
+      "grass_medium_01": 2301
+    },
+    "uv_layers": [
+      "UVMap"
+    ],
+    "attributes": [
+      {
+        "name": ".select_vert",
+        "type": "BOOLEAN",
+        "domain": "POINT"
+      },
+      {
+        "name": ".select_edge",
+        "type": "BOOLEAN",
+        "domain": "EDGE"
+      },
+      {
+        "name": ".select_poly",
+        "type": "BOOLEAN",
+        "domain": "FACE"
+      },
+      {
+        "name": "sharp_face",
+        "type": "BOOLEAN",
+        "domain": "FACE"
+      },
+      {
+        "name": "position",
+        "type": "FLOAT_VECTOR",
+        "domain": "POINT"
+      },
+      {
+        "name": ".edge_verts",
+        "type": "INT32_2D",
+        "domain": "EDGE"
+      },
+      {
+        "name": ".sculpt_face_set",
+        "type": "INT",
+        "domain": "FACE"
+      },
+      {
+        "name": ".corner_vert",
+        "type": "INT",
+        "domain": "CORNER"
+      },
+      {
+        "name": ".corner_edge",
+        "type": "INT",
+        "domain": "CORNER"
+      },
+      {
+        "name": "UVMap",
+        "type": "FLOAT2",
+        "domain": "CORNER"
+      }
+    ],
+    "component_count": 150,
+    "triangle_count_histogram": {
+      "5": 2,
+      "13": 31,
+      "14": 40,
+      "16": 65,
+      "24": 12
+    },
+    "max_component_triangles": 24
+  },
+  {
+    "object": "grass_medium_01_large_b_lod0",
+    "scope": "raw representative mesh; exact-position welding",
+    "triangles": 4626,
+    "vertices": 4823,
+    "polygons": 2399,
+    "materials": {
+      "grass_medium_01": 4626
+    },
+    "uv_layers": [
+      "UVMap"
+    ],
+    "attributes": [
+      {
+        "name": ".select_vert",
+        "type": "BOOLEAN",
+        "domain": "POINT"
+      },
+      {
+        "name": ".select_edge",
+        "type": "BOOLEAN",
+        "domain": "EDGE"
+      },
+      {
+        "name": ".select_poly",
+        "type": "BOOLEAN",
+        "domain": "FACE"
+      },
+      {
+        "name": "position",
+        "type": "FLOAT_VECTOR",
+        "domain": "POINT"
+      },
+      {
+        "name": ".edge_verts",
+        "type": "INT32_2D",
+        "domain": "EDGE"
+      },
+      {
+        "name": ".corner_vert",
+        "type": "INT",
+        "domain": "CORNER"
+      },
+      {
+        "name": ".corner_edge",
+        "type": "INT",
+        "domain": "CORNER"
+      },
+      {
+        "name": "UVMap",
+        "type": "FLOAT2",
+        "domain": "CORNER"
+      }
+    ],
+    "component_count": 122,
+    "triangle_count_histogram": {
+      "15": 10,
+      "18": 37,
+      "21": 19,
+      "22": 7,
+      "24": 7,
+      "28": 7,
+      "60": 6,
+      "62": 1,
+      "86": 2,
+      "88": 15,
+      "89": 11
+    },
+    "max_component_triangles": 89
+  },
+  {
+    "object": "grass_medium_01_large_b_lod1",
+    "scope": "raw representative mesh; exact-position welding",
+    "triangles": 2447,
+    "vertices": 2592,
+    "polygons": 1282,
+    "materials": {
+      "grass_medium_01": 2447
+    },
+    "uv_layers": [
+      "UVMap"
+    ],
+    "attributes": [
+      {
+        "name": ".select_vert",
+        "type": "BOOLEAN",
+        "domain": "POINT"
+      },
+      {
+        "name": ".select_edge",
+        "type": "BOOLEAN",
+        "domain": "EDGE"
+      },
+      {
+        "name": ".select_poly",
+        "type": "BOOLEAN",
+        "domain": "FACE"
+      },
+      {
+        "name": "sharp_face",
+        "type": "BOOLEAN",
+        "domain": "FACE"
+      },
+      {
+        "name": "position",
+        "type": "FLOAT_VECTOR",
+        "domain": "POINT"
+      },
+      {
+        "name": ".edge_verts",
+        "type": "INT32_2D",
+        "domain": "EDGE"
+      },
+      {
+        "name": ".corner_vert",
+        "type": "INT",
+        "domain": "CORNER"
+      },
+      {
+        "name": ".corner_edge",
+        "type": "INT",
+        "domain": "CORNER"
+      },
+      {
+        "name": "UVMap",
+        "type": "FLOAT2",
+        "domain": "CORNER"
+      }
+    ],
+    "component_count": 87,
+    "triangle_count_histogram": {
+      "3": 2,
+      "11": 9,
+      "14": 25,
+      "16": 6,
+      "17": 13,
+      "18": 5,
+      "24": 6,
+      "48": 3,
+      "50": 1,
+      "72": 2,
+      "73": 7,
+      "74": 8
+    },
+    "max_component_triangles": 74
+  },
+  {
+    "object": "grass_medium_01_large_c_lod0",
+    "scope": "raw representative mesh; exact-position welding",
+    "triangles": 5945,
+    "vertices": 6405,
+    "polygons": 3048,
+    "materials": {
+      "grass_medium_01": 5945
+    },
+    "uv_layers": [
+      "UVMap"
+    ],
+    "attributes": [
+      {
+        "name": ".select_vert",
+        "type": "BOOLEAN",
+        "domain": "POINT"
+      },
+      {
+        "name": ".select_edge",
+        "type": "BOOLEAN",
+        "domain": "EDGE"
+      },
+      {
+        "name": ".select_poly",
+        "type": "BOOLEAN",
+        "domain": "FACE"
+      },
+      {
+        "name": ".sculpt_mask",
+        "type": "FLOAT",
+        "domain": "POINT"
+      },
+      {
+        "name": "position",
+        "type": "FLOAT_VECTOR",
+        "domain": "POINT"
+      },
+      {
+        "name": ".edge_verts",
+        "type": "INT32_2D",
+        "domain": "EDGE"
+      },
+      {
+        "name": ".sculpt_face_set",
+        "type": "INT",
+        "domain": "FACE"
+      },
+      {
+        "name": ".corner_vert",
+        "type": "INT",
+        "domain": "CORNER"
+      },
+      {
+        "name": ".corner_edge",
+        "type": "INT",
+        "domain": "CORNER"
+      },
+      {
+        "name": "UVMap",
+        "type": "FLOAT2",
+        "domain": "CORNER"
+      }
+    ],
+    "component_count": 247,
+    "triangle_count_histogram": {
+      "17": 49,
+      "18": 49,
+      "22": 98,
+      "30": 17,
+      "32": 17,
+      "60": 17
+    },
+    "max_component_triangles": 60
+  },
+  {
+    "object": "grass_medium_01_large_c_lod1",
+    "scope": "raw representative mesh; exact-position welding",
+    "triangles": 2336,
+    "vertices": 2596,
+    "polygons": 1205,
+    "materials": {
+      "grass_medium_01": 2336
+    },
+    "uv_layers": [
+      "UVMap"
+    ],
+    "attributes": [
+      {
+        "name": ".select_vert",
+        "type": "BOOLEAN",
+        "domain": "POINT"
+      },
+      {
+        "name": ".select_edge",
+        "type": "BOOLEAN",
+        "domain": "EDGE"
+      },
+      {
+        "name": ".select_poly",
+        "type": "BOOLEAN",
+        "domain": "FACE"
+      },
+      {
+        "name": "sharp_face",
+        "type": "BOOLEAN",
+        "domain": "FACE"
+      },
+      {
+        "name": ".sculpt_mask",
+        "type": "FLOAT",
+        "domain": "POINT"
+      },
+      {
+        "name": "position",
+        "type": "FLOAT_VECTOR",
+        "domain": "POINT"
+      },
+      {
+        "name": ".edge_verts",
+        "type": "INT32_2D",
+        "domain": "EDGE"
+      },
+      {
+        "name": ".sculpt_face_set",
+        "type": "INT",
+        "domain": "FACE"
+      },
+      {
+        "name": ".corner_vert",
+        "type": "INT",
+        "domain": "CORNER"
+      },
+      {
+        "name": ".corner_edge",
+        "type": "INT",
+        "domain": "CORNER"
+      },
+      {
+        "name": "UVMap",
+        "type": "FLOAT2",
+        "domain": "CORNER"
+      }
+    ],
+    "component_count": 136,
+    "triangle_count_histogram": {
+      "5": 2,
+      "13": 28,
+      "14": 27,
+      "16": 59,
+      "26": 14,
+      "46": 6
+    },
+    "max_component_triangles": 46
+  },
+  {
+    "object": "grass_medium_01_mid_a_lod0",
+    "scope": "raw representative mesh; exact-position welding",
+    "triangles": 2287,
+    "vertices": 2593,
+    "polygons": 1148,
+    "materials": {
+      "grass_medium_01": 2287
+    },
+    "uv_layers": [
+      "UVMap"
+    ],
+    "attributes": [
+      {
+        "name": ".select_vert",
+        "type": "BOOLEAN",
+        "domain": "POINT"
+      },
+      {
+        "name": ".select_edge",
+        "type": "BOOLEAN",
+        "domain": "EDGE"
+      },
+      {
+        "name": ".select_poly",
+        "type": "BOOLEAN",
+        "domain": "FACE"
+      },
+      {
+        "name": ".sculpt_mask",
+        "type": "FLOAT",
+        "domain": "POINT"
+      },
+      {
+        "name": "position",
+        "type": "FLOAT_VECTOR",
+        "domain": "POINT"
+      },
+      {
+        "name": ".edge_verts",
+        "type": "INT32_2D",
+        "domain": "EDGE"
+      },
+      {
+        "name": ".sculpt_face_set",
+        "type": "INT",
+        "domain": "FACE"
+      },
+      {
+        "name": ".corner_vert",
+        "type": "INT",
+        "domain": "CORNER"
+      },
+      {
+        "name": ".corner_edge",
+        "type": "INT",
+        "domain": "CORNER"
+      },
+      {
+        "name": "UVMap",
+        "type": "FLOAT2",
+        "domain": "CORNER"
+      }
+    ],
+    "component_count": 154,
+    "triangle_count_histogram": {
+      "8": 6,
+      "10": 6,
+      "13": 3,
+      "14": 42,
+      "16": 97
+    },
+    "max_component_triangles": 16
+  },
+  {
+    "object": "grass_medium_01_mid_a_lod1",
+    "scope": "raw representative mesh; exact-position welding",
+    "triangles": 1309,
+    "vertices": 1493,
+    "polygons": 664,
+    "materials": {
+      "grass_medium_01": 1309
+    },
+    "uv_layers": [
+      "UVMap"
+    ],
+    "attributes": [
+      {
+        "name": ".select_vert",
+        "type": "BOOLEAN",
+        "domain": "POINT"
+      },
+      {
+        "name": ".select_edge",
+        "type": "BOOLEAN",
+        "domain": "EDGE"
+      },
+      {
+        "name": ".select_poly",
+        "type": "BOOLEAN",
+        "domain": "FACE"
+      },
+      {
+        "name": "sharp_face",
+        "type": "BOOLEAN",
+        "domain": "FACE"
+      },
+      {
+        "name": ".sculpt_mask",
+        "type": "FLOAT",
+        "domain": "POINT"
+      },
+      {
+        "name": "position",
+        "type": "FLOAT_VECTOR",
+        "domain": "POINT"
+      },
+      {
+        "name": ".edge_verts",
+        "type": "INT32_2D",
+        "domain": "EDGE"
+      },
+      {
+        "name": ".sculpt_face_set",
+        "type": "INT",
+        "domain": "FACE"
+      },
+      {
+        "name": ".corner_vert",
+        "type": "INT",
+        "domain": "CORNER"
+      },
+      {
+        "name": ".corner_edge",
+        "type": "INT",
+        "domain": "CORNER"
+      },
+      {
+        "name": "UVMap",
+        "type": "FLOAT2",
+        "domain": "CORNER"
+      }
+    ],
+    "component_count": 92,
+    "triangle_count_histogram": {
+      "5": 2,
+      "8": 6,
+      "10": 7,
+      "12": 1,
+      "13": 3,
+      "14": 25,
+      "16": 47,
+      "28": 1
+    },
+    "max_component_triangles": 28
+  },
+  {
+    "object": "grass_medium_01_mid_b_lod0",
+    "scope": "raw representative mesh; exact-position welding",
+    "triangles": 1257,
+    "vertices": 1386,
+    "polygons": 637,
+    "materials": {
+      "grass_medium_01": 1257
+    },
+    "uv_layers": [
+      "UVMap"
+    ],
+    "attributes": [
+      {
+        "name": ".select_vert",
+        "type": "BOOLEAN",
+        "domain": "POINT"
+      },
+      {
+        "name": ".select_edge",
+        "type": "BOOLEAN",
+        "domain": "EDGE"
+      },
+      {
+        "name": ".select_poly",
+        "type": "BOOLEAN",
+        "domain": "FACE"
+      },
+      {
+        "name": ".sculpt_mask",
+        "type": "FLOAT",
+        "domain": "POINT"
+      },
+      {
+        "name": "position",
+        "type": "FLOAT_VECTOR",
+        "domain": "POINT"
+      },
+      {
+        "name": ".edge_verts",
+        "type": "INT32_2D",
+        "domain": "EDGE"
+      },
+      {
+        "name": ".sculpt_face_set",
+        "type": "INT",
+        "domain": "FACE"
+      },
+      {
+        "name": ".corner_vert",
+        "type": "INT",
+        "domain": "CORNER"
+      },
+      {
+        "name": ".corner_edge",
+        "type": "INT",
+        "domain": "CORNER"
+      },
+      {
+        "name": "UVMap",
+        "type": "FLOAT2",
+        "domain": "CORNER"
+      }
+    ],
+    "component_count": 65,
+    "triangle_count_histogram": {
+      "8": 1,
+      "13": 1,
+      "14": 4,
+      "15": 3,
+      "17": 7,
+      "18": 10,
+      "20": 14,
+      "22": 24,
+      "28": 1
+    },
+    "max_component_triangles": 28
+  },
+  {
+    "object": "grass_medium_01_mid_b_lod1",
+    "scope": "raw representative mesh; exact-position welding",
+    "triangles": 662,
+    "vertices": 755,
+    "polygons": 342,
+    "materials": {
+      "grass_medium_01": 662
+    },
+    "uv_layers": [
+      "UVMap"
+    ],
+    "attributes": [
+      {
+        "name": ".select_vert",
+        "type": "BOOLEAN",
+        "domain": "POINT"
+      },
+      {
+        "name": ".select_edge",
+        "type": "BOOLEAN",
+        "domain": "EDGE"
+      },
+      {
+        "name": ".select_poly",
+        "type": "BOOLEAN",
+        "domain": "FACE"
+      },
+      {
+        "name": "sharp_face",
+        "type": "BOOLEAN",
+        "domain": "FACE"
+      },
+      {
+        "name": ".sculpt_mask",
+        "type": "FLOAT",
+        "domain": "POINT"
+      },
+      {
+        "name": "position",
+        "type": "FLOAT_VECTOR",
+        "domain": "POINT"
+      },
+      {
+        "name": ".edge_verts",
+        "type": "INT32_2D",
+        "domain": "EDGE"
+      },
+      {
+        "name": ".sculpt_face_set",
+        "type": "INT",
+        "domain": "FACE"
+      },
+      {
+        "name": ".corner_vert",
+        "type": "INT",
+        "domain": "CORNER"
+      },
+      {
+        "name": ".corner_edge",
+        "type": "INT",
+        "domain": "CORNER"
+      },
+      {
+        "name": "UVMap",
+        "type": "FLOAT2",
+        "domain": "CORNER"
+      }
+    ],
+    "component_count": 47,
+    "triangle_count_histogram": {
+      "5": 2,
+      "8": 1,
+      "13": 3,
+      "14": 30,
+      "15": 3,
+      "16": 5,
+      "18": 2,
+      "24": 1
+    },
+    "max_component_triangles": 24
+  },
+  {
+    "object": "grass_medium_01_mid_c_lod0",
+    "scope": "raw representative mesh; exact-position welding",
+    "triangles": 1466,
+    "vertices": 1580,
+    "polygons": 752,
+    "materials": {
+      "grass_medium_01": 1466
+    },
+    "uv_layers": [
+      "UVMap"
+    ],
+    "attributes": [
+      {
+        "name": ".select_vert",
+        "type": "BOOLEAN",
+        "domain": "POINT"
+      },
+      {
+        "name": ".select_edge",
+        "type": "BOOLEAN",
+        "domain": "EDGE"
+      },
+      {
+        "name": ".select_poly",
+        "type": "BOOLEAN",
+        "domain": "FACE"
+      },
+      {
+        "name": ".sculpt_mask",
+        "type": "FLOAT",
+        "domain": "POINT"
+      },
+      {
+        "name": "position",
+        "type": "FLOAT_VECTOR",
+        "domain": "POINT"
+      },
+      {
+        "name": ".edge_verts",
+        "type": "INT32_2D",
+        "domain": "EDGE"
+      },
+      {
+        "name": ".sculpt_face_set",
+        "type": "INT",
+        "domain": "FACE"
+      },
+      {
+        "name": ".corner_vert",
+        "type": "INT",
+        "domain": "CORNER"
+      },
+      {
+        "name": ".corner_edge",
+        "type": "INT",
+        "domain": "CORNER"
+      },
+      {
+        "name": "UVMap",
+        "type": "FLOAT2",
+        "domain": "CORNER"
+      }
+    ],
+    "component_count": 61,
+    "triangle_count_histogram": {
+      "17": 12,
+      "18": 12,
+      "22": 24,
+      "30": 5,
+      "32": 4,
+      "60": 4
+    },
+    "max_component_triangles": 60
+  },
+  {
+    "object": "grass_medium_01_mid_c_lod1",
+    "scope": "raw representative mesh; exact-position welding",
+    "triangles": 655,
+    "vertices": 737,
+    "polygons": 338,
+    "materials": {
+      "grass_medium_01": 655
+    },
+    "uv_layers": [
+      "UVMap"
+    ],
+    "attributes": [
+      {
+        "name": ".select_vert",
+        "type": "BOOLEAN",
+        "domain": "POINT"
+      },
+      {
+        "name": ".select_edge",
+        "type": "BOOLEAN",
+        "domain": "EDGE"
+      },
+      {
+        "name": ".select_poly",
+        "type": "BOOLEAN",
+        "domain": "FACE"
+      },
+      {
+        "name": "sharp_face",
+        "type": "BOOLEAN",
+        "domain": "FACE"
+      },
+      {
+        "name": ".sculpt_mask",
+        "type": "FLOAT",
+        "domain": "POINT"
+      },
+      {
+        "name": "position",
+        "type": "FLOAT_VECTOR",
+        "domain": "POINT"
+      },
+      {
+        "name": ".edge_verts",
+        "type": "INT32_2D",
+        "domain": "EDGE"
+      },
+      {
+        "name": ".sculpt_face_set",
+        "type": "INT",
+        "domain": "FACE"
+      },
+      {
+        "name": ".corner_vert",
+        "type": "INT",
+        "domain": "CORNER"
+      },
+      {
+        "name": ".corner_edge",
+        "type": "INT",
+        "domain": "CORNER"
+      },
+      {
+        "name": "UVMap",
+        "type": "FLOAT2",
+        "domain": "CORNER"
+      }
+    ],
+    "component_count": 41,
+    "triangle_count_histogram": {
+      "5": 2,
+      "13": 7,
+      "14": 9,
+      "16": 17,
+      "26": 6
+    },
+    "max_component_triangles": 26
+  },
+  {
+    "object": "grass_medium_01_small_a_lod0",
+    "scope": "raw representative mesh; exact-position welding",
+    "triangles": 833,
+    "vertices": 888,
+    "polygons": 433,
+    "materials": {
+      "grass_medium_01": 833
+    },
+    "uv_layers": [
+      "UVMap"
+    ],
+    "attributes": [
+      {
+        "name": ".select_vert",
+        "type": "BOOLEAN",
+        "domain": "POINT"
+      },
+      {
+        "name": ".select_edge",
+        "type": "BOOLEAN",
+        "domain": "EDGE"
+      },
+      {
+        "name": ".select_poly",
+        "type": "BOOLEAN",
+        "domain": "FACE"
+      },
+      {
+        "name": "position",
+        "type": "FLOAT_VECTOR",
+        "domain": "POINT"
+      },
+      {
+        "name": ".edge_verts",
+        "type": "INT32_2D",
+        "domain": "EDGE"
+      },
+      {
+        "name": ".sculpt_face_set",
+        "type": "INT",
+        "domain": "FACE"
+      },
+      {
+        "name": ".corner_vert",
+        "type": "INT",
+        "domain": "CORNER"
+      },
+      {
+        "name": ".corner_edge",
+        "type": "INT",
+        "domain": "CORNER"
+      },
+      {
+        "name": "UVMap",
+        "type": "FLOAT2",
+        "domain": "CORNER"
+      }
+    ],
+    "component_count": 30,
+    "triangle_count_histogram": {
+      "12": 5,
+      "17": 5,
+      "19": 1,
+      "22": 6,
+      "28": 4,
+      "30": 4,
+      "32": 2,
+      "60": 1,
+      "88": 1,
+      "93": 1
+    },
+    "max_component_triangles": 93
+  },
+  {
+    "object": "grass_medium_01_small_a_lod1",
+    "scope": "raw representative mesh; exact-position welding",
+    "triangles": 661,
+    "vertices": 716,
+    "polygons": 347,
+    "materials": {
+      "grass_medium_01": 661
+    },
+    "uv_layers": [
+      "UVMap"
+    ],
+    "attributes": [
+      {
+        "name": ".select_vert",
+        "type": "BOOLEAN",
+        "domain": "POINT"
+      },
+      {
+        "name": ".select_edge",
+        "type": "BOOLEAN",
+        "domain": "EDGE"
+      },
+      {
+        "name": ".select_poly",
+        "type": "BOOLEAN",
+        "domain": "FACE"
+      },
+      {
+        "name": "position",
+        "type": "FLOAT_VECTOR",
+        "domain": "POINT"
+      },
+      {
+        "name": ".edge_verts",
+        "type": "INT32_2D",
+        "domain": "EDGE"
+      },
+      {
+        "name": ".sculpt_face_set",
+        "type": "INT",
+        "domain": "FACE"
+      },
+      {
+        "name": ".corner_vert",
+        "type": "INT",
+        "domain": "CORNER"
+      },
+      {
+        "name": ".corner_edge",
+        "type": "INT",
+        "domain": "CORNER"
+      },
+      {
+        "name": "UVMap",
+        "type": "FLOAT2",
+        "domain": "CORNER"
+      }
+    ],
+    "component_count": 30,
+    "triangle_count_histogram": {
+      "10": 5,
+      "14": 6,
+      "15": 6,
+      "24": 10,
+      "52": 1,
+      "72": 1,
+      "73": 1
+    },
+    "max_component_triangles": 73
+  },
+  {
+    "object": "grass_medium_01_small_b_lod0",
+    "scope": "raw representative mesh; exact-position welding",
+    "triangles": 653,
+    "vertices": 700,
+    "polygons": 338,
+    "materials": {
+      "grass_medium_01": 653
+    },
+    "uv_layers": [
+      "UVMap"
+    ],
+    "attributes": [
+      {
+        "name": ".select_vert",
+        "type": "BOOLEAN",
+        "domain": "POINT"
+      },
+      {
+        "name": ".select_edge",
+        "type": "BOOLEAN",
+        "domain": "EDGE"
+      },
+      {
+        "name": ".select_poly",
+        "type": "BOOLEAN",
+        "domain": "FACE"
+      },
+      {
+        "name": ".sculpt_mask",
+        "type": "FLOAT",
+        "domain": "POINT"
+      },
+      {
+        "name": "position",
+        "type": "FLOAT_VECTOR",
+        "domain": "POINT"
+      },
+      {
+        "name": ".edge_verts",
+        "type": "INT32_2D",
+        "domain": "EDGE"
+      },
+      {
+        "name": ".sculpt_face_set",
+        "type": "INT",
+        "domain": "FACE"
+      },
+      {
+        "name": ".corner_vert",
+        "type": "INT",
+        "domain": "CORNER"
+      },
+      {
+        "name": ".corner_edge",
+        "type": "INT",
+        "domain": "CORNER"
+      },
+      {
+        "name": "UVMap",
+        "type": "FLOAT2",
+        "domain": "CORNER"
+      }
+    ],
+    "component_count": 26,
+    "triangle_count_histogram": {
+      "12": 5,
+      "17": 5,
+      "19": 1,
+      "22": 6,
+      "28": 1,
+      "30": 4,
+      "32": 2,
+      "60": 1,
+      "85": 1
+    },
+    "max_component_triangles": 85
+  },
+  {
+    "object": "grass_medium_01_small_b_lod1",
+    "scope": "raw representative mesh; exact-position welding",
+    "triangles": 403,
+    "vertices": 444,
+    "polygons": 211,
+    "materials": {
+      "grass_medium_01": 403
+    },
+    "uv_layers": [
+      "UVMap"
+    ],
+    "attributes": [
+      {
+        "name": ".select_vert",
+        "type": "BOOLEAN",
+        "domain": "POINT"
+      },
+      {
+        "name": ".select_edge",
+        "type": "BOOLEAN",
+        "domain": "EDGE"
+      },
+      {
+        "name": ".select_poly",
+        "type": "BOOLEAN",
+        "domain": "FACE"
+      },
+      {
+        "name": ".sculpt_mask",
+        "type": "FLOAT",
+        "domain": "POINT"
+      },
+      {
+        "name": "position",
+        "type": "FLOAT_VECTOR",
+        "domain": "POINT"
+      },
+      {
+        "name": ".edge_verts",
+        "type": "INT32_2D",
+        "domain": "EDGE"
+      },
+      {
+        "name": ".sculpt_face_set",
+        "type": "INT",
+        "domain": "FACE"
+      },
+      {
+        "name": ".corner_vert",
+        "type": "INT",
+        "domain": "CORNER"
+      },
+      {
+        "name": ".corner_edge",
+        "type": "INT",
+        "domain": "CORNER"
+      },
+      {
+        "name": "UVMap",
+        "type": "FLOAT2",
+        "domain": "CORNER"
+      }
+    ],
+    "component_count": 22,
+    "triangle_count_histogram": {
+      "10": 4,
+      "14": 5,
+      "15": 6,
+      "20": 3,
+      "22": 1,
+      "24": 1,
+      "26": 1,
+      "71": 1
+    },
+    "max_component_triangles": 71
+  },
+  {
+    "object": "moss_patch_01_lod0",
+    "scope": "raw representative mesh; exact-position welding",
+    "triangles": 5608,
+    "vertices": 7010,
+    "polygons": 2804,
+    "materials": {
+      "moss_01": 5608
+    },
+    "uv_layers": [
+      "UVMap"
+    ],
+    "attributes": [
+      {
+        "name": "sharp_face",
+        "type": "BOOLEAN",
+        "domain": "FACE"
+      },
+      {
+        "name": "moss",
+        "type": "FLOAT",
+        "domain": "POINT"
+      },
+      {
+        "name": "id",
+        "type": "INT",
+        "domain": "POINT"
+      },
+      {
+        "name": "position",
+        "type": "FLOAT_VECTOR",
+        "domain": "POINT"
+      },
+      {
+        "name": ".edge_verts",
+        "type": "INT32_2D",
+        "domain": "EDGE"
+      },
+      {
+        "name": ".corner_vert",
+        "type": "INT",
+        "domain": "CORNER"
+      },
+      {
+        "name": ".corner_edge",
+        "type": "INT",
+        "domain": "CORNER"
+      },
+      {
+        "name": "UVMap",
+        "type": "FLOAT2",
+        "domain": "CORNER"
+      }
+    ],
+    "component_count": 701,
+    "triangle_count_histogram": {
+      "8": 701
+    },
+    "max_component_triangles": 8
+  },
+  {
+    "object": "moss_patch_01_lod1",
+    "scope": "raw representative mesh; exact-position welding",
+    "triangles": 560,
+    "vertices": 1680,
+    "polygons": 560,
+    "materials": {
+      "moss_01": 560
+    },
+    "uv_layers": [
+      "UVMap"
+    ],
+    "attributes": [
+      {
+        "name": ".select_vert",
+        "type": "BOOLEAN",
+        "domain": "POINT"
+      },
+      {
+        "name": ".select_edge",
+        "type": "BOOLEAN",
+        "domain": "EDGE"
+      },
+      {
+        "name": ".select_poly",
+        "type": "BOOLEAN",
+        "domain": "FACE"
+      },
+      {
+        "name": "sharp_face",
+        "type": "BOOLEAN",
+        "domain": "FACE"
+      },
+      {
+        "name": "moss",
+        "type": "FLOAT",
+        "domain": "POINT"
+      },
+      {
+        "name": "id",
+        "type": "INT",
+        "domain": "POINT"
+      },
+      {
+        "name": "position",
+        "type": "FLOAT_VECTOR",
+        "domain": "POINT"
+      },
+      {
+        "name": ".edge_verts",
+        "type": "INT32_2D",
+        "domain": "EDGE"
+      },
+      {
+        "name": ".corner_vert",
+        "type": "INT",
+        "domain": "CORNER"
+      },
+      {
+        "name": ".corner_edge",
+        "type": "INT",
+        "domain": "CORNER"
+      },
+      {
+        "name": "UVMap",
+        "type": "FLOAT2",
+        "domain": "CORNER"
+      }
+    ],
+    "component_count": 560,
+    "triangle_count_histogram": {
+      "1": 560
+    },
+    "max_component_triangles": 1
+  },
+  {
+    "object": "moss_patch_02_lod0",
+    "scope": "raw representative mesh; exact-position welding",
+    "triangles": 5296,
+    "vertices": 6620,
+    "polygons": 2648,
+    "materials": {
+      "moss_01": 5296
+    },
+    "uv_layers": [
+      "UVMap"
+    ],
+    "attributes": [
+      {
+        "name": "sharp_face",
+        "type": "BOOLEAN",
+        "domain": "FACE"
+      },
+      {
+        "name": "moss",
+        "type": "FLOAT",
+        "domain": "POINT"
+      },
+      {
+        "name": "id",
+        "type": "INT",
+        "domain": "POINT"
+      },
+      {
+        "name": "position",
+        "type": "FLOAT_VECTOR",
+        "domain": "POINT"
+      },
+      {
+        "name": ".edge_verts",
+        "type": "INT32_2D",
+        "domain": "EDGE"
+      },
+      {
+        "name": ".corner_vert",
+        "type": "INT",
+        "domain": "CORNER"
+      },
+      {
+        "name": ".corner_edge",
+        "type": "INT",
+        "domain": "CORNER"
+      },
+      {
+        "name": "UVMap",
+        "type": "FLOAT2",
+        "domain": "CORNER"
+      }
+    ],
+    "component_count": 662,
+    "triangle_count_histogram": {
+      "8": 662
+    },
+    "max_component_triangles": 8
+  },
+  {
+    "object": "moss_patch_02_lod1",
+    "scope": "raw representative mesh; exact-position welding",
+    "triangles": 529,
+    "vertices": 1567,
+    "polygons": 529,
+    "materials": {
+      "moss_01": 529
+    },
+    "uv_layers": [
+      "UVMap"
+    ],
+    "attributes": [
+      {
+        "name": ".select_vert",
+        "type": "BOOLEAN",
+        "domain": "POINT"
+      },
+      {
+        "name": ".select_edge",
+        "type": "BOOLEAN",
+        "domain": "EDGE"
+      },
+      {
+        "name": ".select_poly",
+        "type": "BOOLEAN",
+        "domain": "FACE"
+      },
+      {
+        "name": "sharp_face",
+        "type": "BOOLEAN",
+        "domain": "FACE"
+      },
+      {
+        "name": "moss",
+        "type": "FLOAT",
+        "domain": "POINT"
+      },
+      {
+        "name": "id",
+        "type": "INT",
+        "domain": "POINT"
+      },
+      {
+        "name": "position",
+        "type": "FLOAT_VECTOR",
+        "domain": "POINT"
+      },
+      {
+        "name": ".edge_verts",
+        "type": "INT32_2D",
+        "domain": "EDGE"
+      },
+      {
+        "name": ".corner_vert",
+        "type": "INT",
+        "domain": "CORNER"
+      },
+      {
+        "name": ".corner_edge",
+        "type": "INT",
+        "domain": "CORNER"
+      },
+      {
+        "name": "UVMap",
+        "type": "FLOAT2",
+        "domain": "CORNER"
+      }
+    ],
+    "component_count": 519,
+    "triangle_count_histogram": {
+      "1": 509,
+      "2": 10
+    },
+    "max_component_triangles": 2
+  },
+  {
+    "object": "moss_patch_03_lod0",
+    "scope": "raw representative mesh; exact-position welding",
+    "triangles": 4728,
+    "vertices": 5910,
+    "polygons": 2364,
+    "materials": {
+      "moss_01": 4728
+    },
+    "uv_layers": [
+      "UVMap"
+    ],
+    "attributes": [
+      {
+        "name": ".select_vert",
+        "type": "BOOLEAN",
+        "domain": "POINT"
+      },
+      {
+        "name": ".select_edge",
+        "type": "BOOLEAN",
+        "domain": "EDGE"
+      },
+      {
+        "name": ".select_poly",
+        "type": "BOOLEAN",
+        "domain": "FACE"
+      },
+      {
+        "name": "sharp_face",
+        "type": "BOOLEAN",
+        "domain": "FACE"
+      },
+      {
+        "name": "moss",
+        "type": "FLOAT",
+        "domain": "POINT"
+      },
+      {
+        "name": "id",
+        "type": "INT",
+        "domain": "POINT"
+      },
+      {
+        "name": "position",
+        "type": "FLOAT_VECTOR",
+        "domain": "POINT"
+      },
+      {
+        "name": ".edge_verts",
+        "type": "INT32_2D",
+        "domain": "EDGE"
+      },
+      {
+        "name": ".corner_vert",
+        "type": "INT",
+        "domain": "CORNER"
+      },
+      {
+        "name": ".corner_edge",
+        "type": "INT",
+        "domain": "CORNER"
+      },
+      {
+        "name": "UVMap",
+        "type": "FLOAT2",
+        "domain": "CORNER"
+      }
+    ],
+    "component_count": 591,
+    "triangle_count_histogram": {
+      "8": 591
+    },
+    "max_component_triangles": 8
+  },
+  {
+    "object": "moss_patch_03_lod1",
+    "scope": "raw representative mesh; exact-position welding",
+    "triangles": 472,
+    "vertices": 1414,
+    "polygons": 472,
+    "materials": {
+      "moss_01": 472
+    },
+    "uv_layers": [
+      "UVMap"
+    ],
+    "attributes": [
+      {
+        "name": ".select_vert",
+        "type": "BOOLEAN",
+        "domain": "POINT"
+      },
+      {
+        "name": ".select_edge",
+        "type": "BOOLEAN",
+        "domain": "EDGE"
+      },
+      {
+        "name": ".select_poly",
+        "type": "BOOLEAN",
+        "domain": "FACE"
+      },
+      {
+        "name": "sharp_face",
+        "type": "BOOLEAN",
+        "domain": "FACE"
+      },
+      {
+        "name": "moss",
+        "type": "FLOAT",
+        "domain": "POINT"
+      },
+      {
+        "name": "id",
+        "type": "INT",
+        "domain": "POINT"
+      },
+      {
+        "name": "position",
+        "type": "FLOAT_VECTOR",
+        "domain": "POINT"
+      },
+      {
+        "name": ".edge_verts",
+        "type": "INT32_2D",
+        "domain": "EDGE"
+      },
+      {
+        "name": ".corner_vert",
+        "type": "INT",
+        "domain": "CORNER"
+      },
+      {
+        "name": ".corner_edge",
+        "type": "INT",
+        "domain": "CORNER"
+      },
+      {
+        "name": "UVMap",
+        "type": "FLOAT2",
+        "domain": "CORNER"
+      }
+    ],
+    "component_count": 471,
+    "triangle_count_histogram": {
+      "1": 470,
+      "2": 1
+    },
+    "max_component_triangles": 2
+  },
+  {
+    "object": "pine_needle_01",
+    "scope": "raw representative mesh; exact-position welding",
+    "triangles": 18,
+    "vertices": 19,
+    "polygons": 10,
+    "materials": {
+      "pine_twig": 18
+    },
+    "uv_layers": [
+      "UVMap"
+    ],
+    "attributes": [
+      {
+        "name": "position",
+        "type": "FLOAT_VECTOR",
+        "domain": "POINT"
+      },
+      {
+        "name": ".edge_verts",
+        "type": "INT32_2D",
+        "domain": "EDGE"
+      },
+      {
+        "name": ".corner_vert",
+        "type": "INT",
+        "domain": "CORNER"
+      },
+      {
+        "name": ".corner_edge",
+        "type": "INT",
+        "domain": "CORNER"
+      },
+      {
+        "name": "UVMap",
+        "type": "FLOAT2",
+        "domain": "CORNER"
+      }
+    ],
+    "component_count": 1,
+    "triangle_count_histogram": {
+      "18": 1
+    },
+    "max_component_triangles": 18
+  },
+  {
+    "object": "pine_needle_01.001",
+    "scope": "raw representative mesh; exact-position welding",
+    "triangles": 26,
+    "vertices": 26,
+    "polygons": 14,
+    "materials": {
+      "pine_twig": 26
+    },
+    "uv_layers": [
+      "UVMap"
+    ],
+    "attributes": [
+      {
+        "name": "position",
+        "type": "FLOAT_VECTOR",
+        "domain": "POINT"
+      },
+      {
+        "name": ".edge_verts",
+        "type": "INT32_2D",
+        "domain": "EDGE"
+      },
+      {
+        "name": ".corner_vert",
+        "type": "INT",
+        "domain": "CORNER"
+      },
+      {
+        "name": ".corner_edge",
+        "type": "INT",
+        "domain": "CORNER"
+      },
+      {
+        "name": "UVMap",
+        "type": "FLOAT2",
+        "domain": "CORNER"
+      }
+    ],
+    "component_count": 1,
+    "triangle_count_histogram": {
+      "26": 1
+    },
+    "max_component_triangles": 26
+  },
+  {
+    "object": "pine_needle_02",
+    "scope": "raw representative mesh; exact-position welding",
+    "triangles": 15,
+    "vertices": 17,
+    "polygons": 8,
+    "materials": {
+      "pine_twig": 15
+    },
+    "uv_layers": [
+      "UVMap"
+    ],
+    "attributes": [
+      {
+        "name": "position",
+        "type": "FLOAT_VECTOR",
+        "domain": "POINT"
+      },
+      {
+        "name": ".edge_verts",
+        "type": "INT32_2D",
+        "domain": "EDGE"
+      },
+      {
+        "name": ".corner_vert",
+        "type": "INT",
+        "domain": "CORNER"
+      },
+      {
+        "name": ".corner_edge",
+        "type": "INT",
+        "domain": "CORNER"
+      },
+      {
+        "name": "UVMap",
+        "type": "FLOAT2",
+        "domain": "CORNER"
+      }
+    ],
+    "component_count": 1,
+    "triangle_count_histogram": {
+      "15": 1
+    },
+    "max_component_triangles": 15
+  },
+  {
+    "object": "pine_needle_02.001",
+    "scope": "raw representative mesh; exact-position welding",
+    "triangles": 23,
+    "vertices": 25,
+    "polygons": 12,
+    "materials": {
+      "pine_twig": 23
+    },
+    "uv_layers": [
+      "UVMap"
+    ],
+    "attributes": [
+      {
+        "name": ".select_vert",
+        "type": "BOOLEAN",
+        "domain": "POINT"
+      },
+      {
+        "name": ".select_edge",
+        "type": "BOOLEAN",
+        "domain": "EDGE"
+      },
+      {
+        "name": "position",
+        "type": "FLOAT_VECTOR",
+        "domain": "POINT"
+      },
+      {
+        "name": ".edge_verts",
+        "type": "INT32_2D",
+        "domain": "EDGE"
+      },
+      {
+        "name": ".corner_vert",
+        "type": "INT",
+        "domain": "CORNER"
+      },
+      {
+        "name": ".corner_edge",
+        "type": "INT",
+        "domain": "CORNER"
+      },
+      {
+        "name": "UVMap",
+        "type": "FLOAT2",
+        "domain": "CORNER"
+      }
+    ],
+    "component_count": 1,
+    "triangle_count_histogram": {
+      "23": 1
+    },
+    "max_component_triangles": 23
+  },
+  {
+    "object": "pine_needle_03",
+    "scope": "raw representative mesh; exact-position welding",
+    "triangles": 13,
+    "vertices": 15,
+    "polygons": 8,
+    "materials": {
+      "pine_twig": 13
+    },
+    "uv_layers": [
+      "UVMap"
+    ],
+    "attributes": [
+      {
+        "name": "position",
+        "type": "FLOAT_VECTOR",
+        "domain": "POINT"
+      },
+      {
+        "name": ".edge_verts",
+        "type": "INT32_2D",
+        "domain": "EDGE"
+      },
+      {
+        "name": ".corner_vert",
+        "type": "INT",
+        "domain": "CORNER"
+      },
+      {
+        "name": ".corner_edge",
+        "type": "INT",
+        "domain": "CORNER"
+      },
+      {
+        "name": "UVMap",
+        "type": "FLOAT2",
+        "domain": "CORNER"
+      }
+    ],
+    "component_count": 1,
+    "triangle_count_histogram": {
+      "13": 1
+    },
+    "max_component_triangles": 13
+  },
+  {
+    "object": "pine_needle_03.001",
+    "scope": "raw representative mesh; exact-position welding",
+    "triangles": 19,
+    "vertices": 21,
+    "polygons": 11,
+    "materials": {
+      "pine_twig": 19
+    },
+    "uv_layers": [
+      "UVMap"
+    ],
+    "attributes": [
+      {
+        "name": "position",
+        "type": "FLOAT_VECTOR",
+        "domain": "POINT"
+      },
+      {
+        "name": ".edge_verts",
+        "type": "INT32_2D",
+        "domain": "EDGE"
+      },
+      {
+        "name": ".corner_vert",
+        "type": "INT",
+        "domain": "CORNER"
+      },
+      {
+        "name": ".corner_edge",
+        "type": "INT",
+        "domain": "CORNER"
+      },
+      {
+        "name": "UVMap",
+        "type": "FLOAT2",
+        "domain": "CORNER"
+      }
+    ],
+    "component_count": 1,
+    "triangle_count_histogram": {
+      "19": 1
+    },
+    "max_component_triangles": 19
+  },
+  {
+    "object": "pine_needle_04",
+    "scope": "raw representative mesh; exact-position welding",
+    "triangles": 7,
+    "vertices": 9,
+    "polygons": 4,
+    "materials": {
+      "pine_twig": 7
+    },
+    "uv_layers": [
+      "UVMap"
+    ],
+    "attributes": [
+      {
+        "name": ".select_vert",
+        "type": "BOOLEAN",
+        "domain": "POINT"
+      },
+      {
+        "name": ".select_edge",
+        "type": "BOOLEAN",
+        "domain": "EDGE"
+      },
+      {
+        "name": "position",
+        "type": "FLOAT_VECTOR",
+        "domain": "POINT"
+      },
+      {
+        "name": ".edge_verts",
+        "type": "INT32_2D",
+        "domain": "EDGE"
+      },
+      {
+        "name": "sharp_edge",
+        "type": "BOOLEAN",
+        "domain": "EDGE"
+      },
+      {
+        "name": ".corner_vert",
+        "type": "INT",
+        "domain": "CORNER"
+      },
+      {
+        "name": ".corner_edge",
+        "type": "INT",
+        "domain": "CORNER"
+      },
+      {
+        "name": "UVMap",
+        "type": "FLOAT2",
+        "domain": "CORNER"
+      }
+    ],
+    "component_count": 1,
+    "triangle_count_histogram": {
+      "7": 1
+    },
+    "max_component_triangles": 7
+  },
+  {
+    "object": "pine_needle_04.001",
+    "scope": "raw representative mesh; exact-position welding",
+    "triangles": 22,
+    "vertices": 22,
+    "polygons": 12,
+    "materials": {
+      "pine_twig": 22
+    },
+    "uv_layers": [
+      "UVMap"
+    ],
+    "attributes": [
+      {
+        "name": "position",
+        "type": "FLOAT_VECTOR",
+        "domain": "POINT"
+      },
+      {
+        "name": ".edge_verts",
+        "type": "INT32_2D",
+        "domain": "EDGE"
+      },
+      {
+        "name": ".corner_vert",
+        "type": "INT",
+        "domain": "CORNER"
+      },
+      {
+        "name": ".corner_edge",
+        "type": "INT",
+        "domain": "CORNER"
+      },
+      {
+        "name": "UVMap",
+        "type": "FLOAT2",
+        "domain": "CORNER"
+      }
+    ],
+    "component_count": 1,
+    "triangle_count_histogram": {
+      "22": 1
+    },
+    "max_component_triangles": 22
+  },
+  {
+    "object": "pine_needle_05",
+    "scope": "raw representative mesh; exact-position welding",
+    "triangles": 8,
+    "vertices": 10,
+    "polygons": 5,
+    "materials": {
+      "pine_twig": 8
+    },
+    "uv_layers": [
+      "UVMap"
+    ],
+    "attributes": [
+      {
+        "name": ".select_vert",
+        "type": "BOOLEAN",
+        "domain": "POINT"
+      },
+      {
+        "name": ".select_edge",
+        "type": "BOOLEAN",
+        "domain": "EDGE"
+      },
+      {
+        "name": "position",
+        "type": "FLOAT_VECTOR",
+        "domain": "POINT"
+      },
+      {
+        "name": ".edge_verts",
+        "type": "INT32_2D",
+        "domain": "EDGE"
+      },
+      {
+        "name": "sharp_edge",
+        "type": "BOOLEAN",
+        "domain": "EDGE"
+      },
+      {
+        "name": ".corner_vert",
+        "type": "INT",
+        "domain": "CORNER"
+      },
+      {
+        "name": ".corner_edge",
+        "type": "INT",
+        "domain": "CORNER"
+      },
+      {
+        "name": "UVMap",
+        "type": "FLOAT2",
+        "domain": "CORNER"
+      }
+    ],
+    "component_count": 1,
+    "triangle_count_histogram": {
+      "8": 1
+    },
+    "max_component_triangles": 8
+  },
+  {
+    "object": "pine_needle_05.001",
+    "scope": "raw representative mesh; exact-position welding",
+    "triangles": 35,
+    "vertices": 33,
+    "polygons": 18,
+    "materials": {
+      "pine_twig": 35
+    },
+    "uv_layers": [
+      "UVMap"
+    ],
+    "attributes": [
+      {
+        "name": "position",
+        "type": "FLOAT_VECTOR",
+        "domain": "POINT"
+      },
+      {
+        "name": ".edge_verts",
+        "type": "INT32_2D",
+        "domain": "EDGE"
+      },
+      {
+        "name": ".corner_vert",
+        "type": "INT",
+        "domain": "CORNER"
+      },
+      {
+        "name": ".corner_edge",
+        "type": "INT",
+        "domain": "CORNER"
+      },
+      {
+        "name": "UVMap",
+        "type": "FLOAT2",
+        "domain": "CORNER"
+      }
+    ],
+    "component_count": 1,
+    "triangle_count_histogram": {
+      "35": 1
+    },
+    "max_component_triangles": 35
+  },
+  {
+    "object": "pine_needle_06",
+    "scope": "raw representative mesh; exact-position welding",
+    "triangles": 4,
+    "vertices": 6,
+    "polygons": 2,
+    "materials": {
+      "pine_twig": 4
+    },
+    "uv_layers": [
+      "UVMap"
+    ],
+    "attributes": [
+      {
+        "name": "position",
+        "type": "FLOAT_VECTOR",
+        "domain": "POINT"
+      },
+      {
+        "name": ".edge_verts",
+        "type": "INT32_2D",
+        "domain": "EDGE"
+      },
+      {
+        "name": "sharp_edge",
+        "type": "BOOLEAN",
+        "domain": "EDGE"
+      },
+      {
+        "name": ".corner_vert",
+        "type": "INT",
+        "domain": "CORNER"
+      },
+      {
+        "name": ".corner_edge",
+        "type": "INT",
+        "domain": "CORNER"
+      },
+      {
+        "name": "UVMap",
+        "type": "FLOAT2",
+        "domain": "CORNER"
+      }
+    ],
+    "component_count": 1,
+    "triangle_count_histogram": {
+      "4": 1
+    },
+    "max_component_triangles": 4
+  },
+  {
+    "object": "pine_needle_06.001",
+    "scope": "raw representative mesh; exact-position welding",
+    "triangles": 14,
+    "vertices": 16,
+    "polygons": 7,
+    "materials": {
+      "pine_twig": 14
+    },
+    "uv_layers": [
+      "UVMap"
+    ],
+    "attributes": [
+      {
+        "name": "position",
+        "type": "FLOAT_VECTOR",
+        "domain": "POINT"
+      },
+      {
+        "name": ".edge_verts",
+        "type": "INT32_2D",
+        "domain": "EDGE"
+      },
+      {
+        "name": ".corner_vert",
+        "type": "INT",
+        "domain": "CORNER"
+      },
+      {
+        "name": ".corner_edge",
+        "type": "INT",
+        "domain": "CORNER"
+      },
+      {
+        "name": "UVMap",
+        "type": "FLOAT2",
+        "domain": "CORNER"
+      }
+    ],
+    "component_count": 1,
+    "triangle_count_histogram": {
+      "14": 1
+    },
+    "max_component_triangles": 14
+  },
+  {
+    "object": "pine_needle_07",
+    "scope": "raw representative mesh; exact-position welding",
+    "triangles": 9,
+    "vertices": 11,
+    "polygons": 6,
+    "materials": {
+      "pine_twig": 9
+    },
+    "uv_layers": [
+      "UVMap"
+    ],
+    "attributes": [
+      {
+        "name": "position",
+        "type": "FLOAT_VECTOR",
+        "domain": "POINT"
+      },
+      {
+        "name": ".edge_verts",
+        "type": "INT32_2D",
+        "domain": "EDGE"
+      },
+      {
+        "name": "sharp_edge",
+        "type": "BOOLEAN",
+        "domain": "EDGE"
+      },
+      {
+        "name": ".corner_vert",
+        "type": "INT",
+        "domain": "CORNER"
+      },
+      {
+        "name": ".corner_edge",
+        "type": "INT",
+        "domain": "CORNER"
+      },
+      {
+        "name": "UVMap",
+        "type": "FLOAT2",
+        "domain": "CORNER"
+      }
+    ],
+    "component_count": 1,
+    "triangle_count_histogram": {
+      "9": 1
+    },
+    "max_component_triangles": 9
+  },
+  {
+    "object": "pine_needle_07.001",
+    "scope": "raw representative mesh; exact-position welding",
+    "triangles": 30,
+    "vertices": 31,
+    "polygons": 15,
+    "materials": {
+      "pine_twig": 30
+    },
+    "uv_layers": [
+      "UVMap"
+    ],
+    "attributes": [
+      {
+        "name": "position",
+        "type": "FLOAT_VECTOR",
+        "domain": "POINT"
+      },
+      {
+        "name": ".edge_verts",
+        "type": "INT32_2D",
+        "domain": "EDGE"
+      },
+      {
+        "name": ".corner_vert",
+        "type": "INT",
+        "domain": "CORNER"
+      },
+      {
+        "name": ".corner_edge",
+        "type": "INT",
+        "domain": "CORNER"
+      },
+      {
+        "name": "UVMap",
+        "type": "FLOAT2",
+        "domain": "CORNER"
+      }
+    ],
+    "component_count": 1,
+    "triangle_count_histogram": {
+      "30": 1
+    },
+    "max_component_triangles": 30
+  },
+  {
+    "object": "pine_needle_08",
+    "scope": "raw representative mesh; exact-position welding",
+    "triangles": 17,
+    "vertices": 19,
+    "polygons": 9,
+    "materials": {
+      "pine_twig": 17
+    },
+    "uv_layers": [
+      "UVMap"
+    ],
+    "attributes": [
+      {
+        "name": ".select_vert",
+        "type": "BOOLEAN",
+        "domain": "POINT"
+      },
+      {
+        "name": ".select_edge",
+        "type": "BOOLEAN",
+        "domain": "EDGE"
+      },
+      {
+        "name": "position",
+        "type": "FLOAT_VECTOR",
+        "domain": "POINT"
+      },
+      {
+        "name": ".edge_verts",
+        "type": "INT32_2D",
+        "domain": "EDGE"
+      },
+      {
+        "name": ".corner_vert",
+        "type": "INT",
+        "domain": "CORNER"
+      },
+      {
+        "name": ".corner_edge",
+        "type": "INT",
+        "domain": "CORNER"
+      },
+      {
+        "name": "UVMap",
+        "type": "FLOAT2",
+        "domain": "CORNER"
+      }
+    ],
+    "component_count": 1,
+    "triangle_count_histogram": {
+      "17": 1
+    },
+    "max_component_triangles": 17
+  },
+  {
+    "object": "pine_needle_08.001",
+    "scope": "raw representative mesh; exact-position welding",
+    "triangles": 34,
+    "vertices": 33,
+    "polygons": 17,
+    "materials": {
+      "pine_twig": 34
+    },
+    "uv_layers": [
+      "UVMap"
+    ],
+    "attributes": [
+      {
+        "name": ".select_vert",
+        "type": "BOOLEAN",
+        "domain": "POINT"
+      },
+      {
+        "name": ".select_edge",
+        "type": "BOOLEAN",
+        "domain": "EDGE"
+      },
+      {
+        "name": ".select_poly",
+        "type": "BOOLEAN",
+        "domain": "FACE"
+      },
+      {
+        "name": "position",
+        "type": "FLOAT_VECTOR",
+        "domain": "POINT"
+      },
+      {
+        "name": ".edge_verts",
+        "type": "INT32_2D",
+        "domain": "EDGE"
+      },
+      {
+        "name": ".corner_vert",
+        "type": "INT",
+        "domain": "CORNER"
+      },
+      {
+        "name": ".corner_edge",
+        "type": "INT",
+        "domain": "CORNER"
+      },
+      {
+        "name": "UVMap",
+        "type": "FLOAT2",
+        "domain": "CORNER"
+      }
+    ],
+    "component_count": 1,
+    "triangle_count_histogram": {
+      "34": 1
+    },
+    "max_component_triangles": 34
+  },
+  {
+    "object": "pine_needle_09",
+    "scope": "raw representative mesh; exact-position welding",
+    "triangles": 9,
+    "vertices": 11,
+    "polygons": 6,
+    "materials": {
+      "pine_twig": 9
+    },
+    "uv_layers": [
+      "UVMap"
+    ],
+    "attributes": [
+      {
+        "name": ".select_vert",
+        "type": "BOOLEAN",
+        "domain": "POINT"
+      },
+      {
+        "name": ".select_edge",
+        "type": "BOOLEAN",
+        "domain": "EDGE"
+      },
+      {
+        "name": "position",
+        "type": "FLOAT_VECTOR",
+        "domain": "POINT"
+      },
+      {
+        "name": ".edge_verts",
+        "type": "INT32_2D",
+        "domain": "EDGE"
+      },
+      {
+        "name": "sharp_edge",
+        "type": "BOOLEAN",
+        "domain": "EDGE"
+      },
+      {
+        "name": ".corner_vert",
+        "type": "INT",
+        "domain": "CORNER"
+      },
+      {
+        "name": ".corner_edge",
+        "type": "INT",
+        "domain": "CORNER"
+      },
+      {
+        "name": "UVMap",
+        "type": "FLOAT2",
+        "domain": "CORNER"
+      }
+    ],
+    "component_count": 1,
+    "triangle_count_histogram": {
+      "9": 1
+    },
+    "max_component_triangles": 9
+  },
+  {
+    "object": "pine_needle_09.001",
+    "scope": "raw representative mesh; exact-position welding",
+    "triangles": 40,
+    "vertices": 37,
+    "polygons": 21,
+    "materials": {
+      "pine_twig": 40
+    },
+    "uv_layers": [
+      "UVMap"
+    ],
+    "attributes": [
+      {
+        "name": "position",
+        "type": "FLOAT_VECTOR",
+        "domain": "POINT"
+      },
+      {
+        "name": ".edge_verts",
+        "type": "INT32_2D",
+        "domain": "EDGE"
+      },
+      {
+        "name": ".corner_vert",
+        "type": "INT",
+        "domain": "CORNER"
+      },
+      {
+        "name": ".corner_edge",
+        "type": "INT",
+        "domain": "CORNER"
+      },
+      {
+        "name": "UVMap",
+        "type": "FLOAT2",
+        "domain": "CORNER"
+      }
+    ],
+    "component_count": 1,
+    "triangle_count_histogram": {
+      "40": 1
+    },
+    "max_component_triangles": 40
+  },
+  {
+    "object": "pine_needle_10",
+    "scope": "raw representative mesh; exact-position welding",
+    "triangles": 4,
+    "vertices": 6,
+    "polygons": 4,
+    "materials": {
+      "pine_twig": 4
+    },
+    "uv_layers": [
+      "UVMap"
+    ],
+    "attributes": [
+      {
+        "name": "position",
+        "type": "FLOAT_VECTOR",
+        "domain": "POINT"
+      },
+      {
+        "name": ".edge_verts",
+        "type": "INT32_2D",
+        "domain": "EDGE"
+      },
+      {
+        "name": "sharp_edge",
+        "type": "BOOLEAN",
+        "domain": "EDGE"
+      },
+      {
+        "name": ".corner_vert",
+        "type": "INT",
+        "domain": "CORNER"
+      },
+      {
+        "name": ".corner_edge",
+        "type": "INT",
+        "domain": "CORNER"
+      },
+      {
+        "name": "UVMap",
+        "type": "FLOAT2",
+        "domain": "CORNER"
+      }
+    ],
+    "component_count": 1,
+    "triangle_count_histogram": {
+      "4": 1
+    },
+    "max_component_triangles": 4
+  },
+  {
+    "object": "pine_needle_10.001",
+    "scope": "raw representative mesh; exact-position welding",
+    "triangles": 16,
+    "vertices": 18,
+    "polygons": 8,
+    "materials": {
+      "pine_twig": 16
+    },
+    "uv_layers": [
+      "UVMap"
+    ],
+    "attributes": [
+      {
+        "name": "position",
+        "type": "FLOAT_VECTOR",
+        "domain": "POINT"
+      },
+      {
+        "name": ".edge_verts",
+        "type": "INT32_2D",
+        "domain": "EDGE"
+      },
+      {
+        "name": ".corner_vert",
+        "type": "INT",
+        "domain": "CORNER"
+      },
+      {
+        "name": ".corner_edge",
+        "type": "INT",
+        "domain": "CORNER"
+      },
+      {
+        "name": "UVMap",
+        "type": "FLOAT2",
+        "domain": "CORNER"
+      }
+    ],
+    "component_count": 1,
+    "triangle_count_histogram": {
+      "16": 1
+    },
+    "max_component_triangles": 16
+  },
+  {
+    "object": "pine_needle_11",
+    "scope": "raw representative mesh; exact-position welding",
+    "triangles": 5,
+    "vertices": 7,
+    "polygons": 3,
+    "materials": {
+      "pine_twig": 5
+    },
+    "uv_layers": [
+      "UVMap"
+    ],
+    "attributes": [
+      {
+        "name": "position",
+        "type": "FLOAT_VECTOR",
+        "domain": "POINT"
+      },
+      {
+        "name": ".edge_verts",
+        "type": "INT32_2D",
+        "domain": "EDGE"
+      },
+      {
+        "name": "sharp_edge",
+        "type": "BOOLEAN",
+        "domain": "EDGE"
+      },
+      {
+        "name": ".corner_vert",
+        "type": "INT",
+        "domain": "CORNER"
+      },
+      {
+        "name": ".corner_edge",
+        "type": "INT",
+        "domain": "CORNER"
+      },
+      {
+        "name": "UVMap",
+        "type": "FLOAT2",
+        "domain": "CORNER"
+      }
+    ],
+    "component_count": 1,
+    "triangle_count_histogram": {
+      "5": 1
+    },
+    "max_component_triangles": 5
+  },
+  {
+    "object": "pine_needle_11.001",
+    "scope": "raw representative mesh; exact-position welding",
+    "triangles": 18,
+    "vertices": 20,
+    "polygons": 9,
+    "materials": {
+      "pine_twig": 18
+    },
+    "uv_layers": [
+      "UVMap"
+    ],
+    "attributes": [
+      {
+        "name": ".select_vert",
+        "type": "BOOLEAN",
+        "domain": "POINT"
+      },
+      {
+        "name": ".select_edge",
+        "type": "BOOLEAN",
+        "domain": "EDGE"
+      },
+      {
+        "name": ".select_poly",
+        "type": "BOOLEAN",
+        "domain": "FACE"
+      },
+      {
+        "name": "position",
+        "type": "FLOAT_VECTOR",
+        "domain": "POINT"
+      },
+      {
+        "name": ".edge_verts",
+        "type": "INT32_2D",
+        "domain": "EDGE"
+      },
+      {
+        "name": ".corner_vert",
+        "type": "INT",
+        "domain": "CORNER"
+      },
+      {
+        "name": ".corner_edge",
+        "type": "INT",
+        "domain": "CORNER"
+      },
+      {
+        "name": "UVMap",
+        "type": "FLOAT2",
+        "domain": "CORNER"
+      }
+    ],
+    "component_count": 1,
+    "triangle_count_histogram": {
+      "18": 1
+    },
+    "max_component_triangles": 18
+  },
+  {
+    "object": "pine_twig_02",
+    "scope": "raw representative mesh; exact-position welding",
+    "triangles": 4312,
+    "vertices": 4324,
+    "polygons": 3554,
+    "materials": {
+      "pine_twig": 4312
+    },
+    "uv_layers": [
+      "UVMap"
+    ],
+    "attributes": [
+      {
+        "name": ".select_vert",
+        "type": "BOOLEAN",
+        "domain": "POINT"
+      },
+      {
+        "name": ".select_edge",
+        "type": "BOOLEAN",
+        "domain": "EDGE"
+      },
+      {
+        "name": ".select_poly",
+        "type": "BOOLEAN",
+        "domain": "FACE"
+      },
+      {
+        "name": "position",
+        "type": "FLOAT_VECTOR",
+        "domain": "POINT"
+      },
+      {
+        "name": ".edge_verts",
+        "type": "INT32_2D",
+        "domain": "EDGE"
+      },
+      {
+        "name": ".corner_vert",
+        "type": "INT",
+        "domain": "CORNER"
+      },
+      {
+        "name": ".corner_edge",
+        "type": "INT",
+        "domain": "CORNER"
+      },
+      {
+        "name": "UVMap",
+        "type": "FLOAT2",
+        "domain": "CORNER"
+      }
+    ],
+    "component_count": 266,
+    "triangle_count_histogram": {
+      "7": 26,
+      "8": 26,
+      "9": 42,
+      "11": 53,
+      "13": 26,
+      "15": 25,
+      "17": 40,
+      "20": 26,
+      "62": 1,
+      "986": 1
+    },
+    "max_component_triangles": 986
+  },
+  {
+    "object": "pine_twig_03",
+    "scope": "raw representative mesh; exact-position welding",
+    "triangles": 4721,
+    "vertices": 4795,
+    "polygons": 3882,
+    "materials": {
+      "pine_twig": 4721
+    },
+    "uv_layers": [
+      "UVMap"
+    ],
+    "attributes": [
+      {
+        "name": ".select_vert",
+        "type": "BOOLEAN",
+        "domain": "POINT"
+      },
+      {
+        "name": ".select_edge",
+        "type": "BOOLEAN",
+        "domain": "EDGE"
+      },
+      {
+        "name": ".select_poly",
+        "type": "BOOLEAN",
+        "domain": "FACE"
+      },
+      {
+        "name": "position",
+        "type": "FLOAT_VECTOR",
+        "domain": "POINT"
+      },
+      {
+        "name": ".edge_verts",
+        "type": "INT32_2D",
+        "domain": "EDGE"
+      },
+      {
+        "name": ".corner_vert",
+        "type": "INT",
+        "domain": "CORNER"
+      },
+      {
+        "name": ".corner_edge",
+        "type": "INT",
+        "domain": "CORNER"
+      },
+      {
+        "name": "UVMap",
+        "type": "FLOAT2",
+        "domain": "CORNER"
+      }
+    ],
+    "component_count": 300,
+    "triangle_count_histogram": {
+      "7": 29,
+      "8": 29,
+      "9": 48,
+      "11": 58,
+      "13": 31,
+      "15": 28,
+      "17": 45,
+      "20": 28,
+      "108": 1,
+      "208": 1,
+      "276": 1,
+      "476": 1
+    },
+    "max_component_triangles": 476
+  },
+  {
+    "object": "pine_twig_04",
+    "scope": "raw representative mesh; exact-position welding",
+    "triangles": 1426,
+    "vertices": 1521,
+    "polygons": 1141,
+    "materials": {
+      "pine_twig": 1426
+    },
+    "uv_layers": [
+      "UVMap"
+    ],
+    "attributes": [
+      {
+        "name": ".select_vert",
+        "type": "BOOLEAN",
+        "domain": "POINT"
+      },
+      {
+        "name": ".select_edge",
+        "type": "BOOLEAN",
+        "domain": "EDGE"
+      },
+      {
+        "name": ".select_poly",
+        "type": "BOOLEAN",
+        "domain": "FACE"
+      },
+      {
+        "name": "position",
+        "type": "FLOAT_VECTOR",
+        "domain": "POINT"
+      },
+      {
+        "name": ".edge_verts",
+        "type": "INT32_2D",
+        "domain": "EDGE"
+      },
+      {
+        "name": ".corner_vert",
+        "type": "INT",
+        "domain": "CORNER"
+      },
+      {
+        "name": ".corner_edge",
+        "type": "INT",
+        "domain": "CORNER"
+      },
+      {
+        "name": "UVMap",
+        "type": "FLOAT2",
+        "domain": "CORNER"
+      }
+    ],
+    "component_count": 99,
+    "triangle_count_histogram": {
+      "7": 8,
+      "8": 8,
+      "9": 20,
+      "11": 19,
+      "13": 8,
+      "15": 8,
+      "17": 19,
+      "20": 8,
+      "210": 1
+    },
+    "max_component_triangles": 210
+  },
+  {
+    "object": "pine_twig_05",
+    "scope": "raw representative mesh; exact-position welding",
+    "triangles": 1356,
+    "vertices": 1373,
+    "polygons": 1142,
+    "materials": {
+      "pine_twig": 1356
+    },
+    "uv_layers": [
+      "UVMap"
+    ],
+    "attributes": [
+      {
+        "name": ".select_vert",
+        "type": "BOOLEAN",
+        "domain": "POINT"
+      },
+      {
+        "name": ".select_edge",
+        "type": "BOOLEAN",
+        "domain": "EDGE"
+      },
+      {
+        "name": "position",
+        "type": "FLOAT_VECTOR",
+        "domain": "POINT"
+      },
+      {
+        "name": ".edge_verts",
+        "type": "INT32_2D",
+        "domain": "EDGE"
+      },
+      {
+        "name": ".corner_vert",
+        "type": "INT",
+        "domain": "CORNER"
+      },
+      {
+        "name": ".corner_edge",
+        "type": "INT",
+        "domain": "CORNER"
+      },
+      {
+        "name": "UVMap",
+        "type": "FLOAT2",
+        "domain": "CORNER"
+      }
+    ],
+    "component_count": 85,
+    "triangle_count_histogram": {
+      "7": 6,
+      "8": 8,
+      "9": 18,
+      "11": 14,
+      "13": 8,
+      "15": 7,
+      "17": 15,
+      "20": 8,
+      "310": 1
+    },
+    "max_component_triangles": 310
+  },
+  {
+    "object": "pine_twig_06",
+    "scope": "raw representative mesh; exact-position welding",
+    "triangles": 5076,
+    "vertices": 4710,
+    "polygons": 4320,
+    "materials": {
+      "pine_twig": 5076
+    },
+    "uv_layers": [
+      "UVMap"
+    ],
+    "attributes": [
+      {
+        "name": ".select_vert",
+        "type": "BOOLEAN",
+        "domain": "POINT"
+      },
+      {
+        "name": ".select_edge",
+        "type": "BOOLEAN",
+        "domain": "EDGE"
+      },
+      {
+        "name": ".select_poly",
+        "type": "BOOLEAN",
+        "domain": "FACE"
+      },
+      {
+        "name": "uv_seam",
+        "type": "BOOLEAN",
+        "domain": "EDGE"
+      },
+      {
+        "name": "position",
+        "type": "FLOAT_VECTOR",
+        "domain": "POINT"
+      },
+      {
+        "name": ".edge_verts",
+        "type": "INT32_2D",
+        "domain": "EDGE"
+      },
+      {
+        "name": ".corner_vert",
+        "type": "INT",
+        "domain": "CORNER"
+      },
+      {
+        "name": ".corner_edge",
+        "type": "INT",
+        "domain": "CORNER"
+      },
+      {
+        "name": "UVMap",
+        "type": "FLOAT2",
+        "domain": "CORNER"
+      }
+    ],
+    "component_count": 268,
+    "triangle_count_histogram": {
+      "7": 26,
+      "8": 26,
+      "9": 42,
+      "11": 53,
+      "13": 26,
+      "15": 25,
+      "17": 40,
+      "20": 26,
+      "62": 1,
+      "382": 1,
+      "506": 1,
+      "862": 1
+    },
+    "max_component_triangles": 862
+  },
+  {
+    "object": "pine_twig_07",
+    "scope": "raw representative mesh; exact-position welding",
+    "triangles": 5633,
+    "vertices": 5255,
+    "polygons": 4793,
+    "materials": {
+      "pine_twig": 5633
+    },
+    "uv_layers": [
+      "UVMap"
+    ],
+    "attributes": [
+      {
+        "name": ".select_vert",
+        "type": "BOOLEAN",
+        "domain": "POINT"
+      },
+      {
+        "name": ".select_edge",
+        "type": "BOOLEAN",
+        "domain": "EDGE"
+      },
+      {
+        "name": ".select_poly",
+        "type": "BOOLEAN",
+        "domain": "FACE"
+      },
+      {
+        "name": "uv_seam",
+        "type": "BOOLEAN",
+        "domain": "EDGE"
+      },
+      {
+        "name": "position",
+        "type": "FLOAT_VECTOR",
+        "domain": "POINT"
+      },
+      {
+        "name": ".edge_verts",
+        "type": "INT32_2D",
+        "domain": "EDGE"
+      },
+      {
+        "name": ".corner_vert",
+        "type": "INT",
+        "domain": "CORNER"
+      },
+      {
+        "name": ".corner_edge",
+        "type": "INT",
+        "domain": "CORNER"
+      },
+      {
+        "name": "UVMap",
+        "type": "FLOAT2",
+        "domain": "CORNER"
+      }
+    ],
+    "component_count": 302,
+    "triangle_count_histogram": {
+      "7": 29,
+      "8": 29,
+      "9": 48,
+      "11": 58,
+      "13": 31,
+      "15": 28,
+      "17": 45,
+      "20": 28,
+      "106": 1,
+      "206": 1,
+      "274": 1,
+      "372": 1,
+      "466": 1,
+      "556": 1
+    },
+    "max_component_triangles": 556
+  }
+]

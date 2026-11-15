@@ -18,6 +18,7 @@ import {
 import { readOfflineCatalog } from "./offline-asset-catalog.mjs";
 import { acquireOfflineSourceLease } from "./offline-source-lease.mjs";
 import { NATIVE_COOKER_PATH } from "./native-compiler.mjs";
+import { writeOfflineSourceMap, snapshotOfflinePlacements } from "./offline-placement-store.mjs";
 import { offlineMaterialInputs } from "./offline-material-usage.mjs";
 import {
   scheduleOfflineAssembly,
@@ -629,7 +630,9 @@ export async function compileOfflineGeometry(options) {
         });
       }
     }
-    const modelPlacements = offlineGeometryPlacements(prototypes, catalog.placements);
+    const placementSource = options.catalog ? catalog.placements :
+      await snapshotOfflinePlacements(output, catalog.placements, options.signal);
+    const modelPlacements = offlineGeometryPlacements(prototypes, placementSource, options.mesh);
     await catalog.assertSnapshot();
     const result = {
       packs,
@@ -648,15 +651,7 @@ export async function compileOfflineGeometry(options) {
       sourceTriangles: result.sourceTriangles,
       peakWorkingBytes: result.peakWorkingBytes
     });
-    await atomicJson(join(output, "source-map.json"), {
-      schema: "eengine-offline-source-map-v1",
-      placements: modelPlacements.map(({ prototype, node, ordinal }, id) => ({
-        id,
-        prototype,
-        node,
-        ordinal
-      }))
-    });
+    await writeOfflineSourceMap(output, modelPlacements, options.signal);
     geometrySucceeded = true;
     return result;
   } finally {

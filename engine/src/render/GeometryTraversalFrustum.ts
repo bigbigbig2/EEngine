@@ -153,6 +153,16 @@ export class GeometryTraversalCertificateBuilder {
     );
   }
 
+  /** A View may reuse this mutable workspace for another placement. Retained
+   * certificates own their pairs, since prove() recycles both Map and values. */
+  snapshot(): GeometryFrustumCertificate {
+    const nodes = new Map<number, readonly [number, number]>();
+    for (const [node, value] of this.nodes) {
+      nodes.set(node, [value[0], value[1]]);
+    }
+    return { nodes, revision: this.revision };
+  }
+
   prepare(records: DataView, ordinal: number, context: GeometryTraversalCertificateView): void {
     this.context = context;
     const at = ordinal * GPU_INSTANCE_RECORD_STRIDE + GPU_INSTANCE_RECORD_OFFSETS.current_affine;

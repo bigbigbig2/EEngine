@@ -48,6 +48,13 @@ export class AppearanceRuntimeInputs {
  * publication names. Values are read once at the frame boundary. */
 export function standardAppearanceParameters(material: StandardMaterial): ReadonlyMap<string, number> {
   const p = new Map<string, number>();
+  // An explicit graph owns its authored parameter defaults, including names
+  // also used by Standard. Material Product restores such graphs independently
+  // of Standard fields; applying those fields would overwrite saved parameters.
+  // appearance_inputs remains the explicit runtime override for either graph.
+  if (material.appearance_definition?.graph) {
+    return p;
+  }
   [material.diffuse_color.r, material.diffuse_color.g, material.diffuse_color.b].forEach((v, i) =>
     p.set(`base color ${i}`, v),
   );

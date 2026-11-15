@@ -1,0 +1,56 @@
+{
+  "schema": "pine-importer-fixture-v1",
+  "status": "passed",
+  "binary": "D:\\shu\\engine\\.local\\bin\\eengine-asset-cooker.exe",
+  "binary_sha256": "effb9371c1256aa47143a62606881c8ff71e9ae86ffb7b910bc1bba805c49216",
+  "verified_source": [
+    "GltfImporter.cpp",
+    "cli/main.cpp",
+    "GeometryCooker.h"
+  ],
+  "scope": "Synthetic external-buffer glTF Catalog only; no geometry/texture Cook or forest export",
+  "cases": [
+    {
+      "name": "small",
+      "count": 3,
+      "expected": "accept",
+      "exit_code": 0,
+      "signal": null,
+      "wall_seconds": 0.1037345,
+      "input_bytes": 786,
+      "stdout_bytes": 661,
+      "stderr": "",
+      "status": "passed expected diagnostic",
+      "gltf_sha256": "413821aefcc6096c3122672633ef082f58f3e6fe5c21e19c163656cf7b2aded4",
+      "buffer_sha256": "94f52aae49ad6b7352ead9c5b7a02b41608b15923a8ef2ca832b1df1d1e852c6"
+    },
+    {
+      "name": "custom",
+      "count": 3,
+      "expected": "reject",
+      "exit_code": 1,
+      "signal": null,
+      "wall_seconds": 0.0694487,
+      "input_bytes": 795,
+      "stdout_bytes": 0,
+      "stderr": "eengine-asset-cooker: Unsupported instance custom attribute: _ID\r\npeakWorkingBytes=12906496 peakCommitBytes=4022272",
+      "status": "passed expected diagnostic",
+      "gltf_sha256": "d8134304aa562bca13464771f7d2e307ae9aa0e8d98d058f25a63759e97bcded",
+      "buffer_sha256": "94f52aae49ad6b7352ead9c5b7a02b41608b15923a8ef2ca832b1df1d1e852c6"
+    },
+    {
+      "name": "capacity",
+      "count": 524289,
+      "expected": "reject",
+      "exit_code": 1,
+      "signal": null,
+      "wall_seconds": 0.09700469999999996,
+      "input_bytes": 6292236,
+      "stdout_bytes": 0,
+      "stderr": "eengine-asset-cooker: Catalog placement capacity exceeded\r\npeakWorkingBytes=55885824 peakCommitBytes=45658112",
+      "status": "passed expected diagnostic",
+      "gltf_sha256": "2375b10c20fb77d3daefced2d8393c1fedac457a31620178fa978e58f8c41873",
+      "buffer_sha256": "712725ca8ca742a08361ad7dbcc5f9b6ae7462163249e3cb04d0329fe30ea56b"
+    }
+  ]
+}

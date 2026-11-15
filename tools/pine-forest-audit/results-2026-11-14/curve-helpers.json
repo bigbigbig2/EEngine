@@ -1,0 +1,16 @@
+[
+  {
+    "object": "path",
+    "modifiers": 0,
+    "bevel_depth": 0,
+    "extrude": 0,
+    "triangles": 0
+  },
+  {
+    "object": "river_bed",
+    "modifiers": 0,
+    "bevel_depth": 0,
+    "extrude": 0,
+    "triangles": 0
+  }
+]

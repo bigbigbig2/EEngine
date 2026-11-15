@@ -280,6 +280,45 @@ test("GpuScene appends to a non-tail world, removes middle ordinals and never re
   f.scene.destroy();
 });
 
+test("dense motion settlement coalesces bounded ranges and abort preserves committed records", () => {
+  const f = instanceSceneFixture();
+  const count = 32772;
+  const source = instanceSource(count);
+  source.debugIds = Uint32Array.from({ length: count }, (_, i) => 93 + i);
+  source.motionFrameId = 0;
+  source.deformationMotionValid = new Uint8Array(count);
+  const create = f.command();
+  const handle = f.scene.instantiate(source, create);
+  create.finish();
+  create.complete();
+  const snapshot = f.scene.queryBindings().instances.bytes.slice();
+  const batch = { frameId: 1, transforms: {
+    indices: Uint32Array.from({ length: count - 2 }, (_, i) => i + 1),
+    transforms: source.currentTransforms.subarray(16, (count - 1) * 16)
+  } };
+  const aborted = f.command();
+  const pending = f.scene.patch(handle, batch, aborted);
+  assert.equal(pending.dirtySpanCount, 2);
+  assert(aborted.writes.every(write => write.size <= 6 * 1024 ** 2));
+  aborted.abort();
+  assert.deepEqual(f.scene.queryBindings().instances.bytes, snapshot);
+  const retry = f.command();
+  f.scene.patch(handle, batch, retry);
+  retry.finish();
+  retry.complete();
+  const bytes = f.scene.queryBindings().instances.bytes;
+  const view = new DataView(bytes.buffer);
+  const slots = f.scene.domain(handle).physicalSlots;
+  for (let index = 0; index < count; index++) {
+    const at = slots[index] * GPU_INSTANCE_RECORD_STRIDE;
+    assert.equal(view.getUint32(at + GPU_INSTANCE_RECORD_OFFSETS.debug_id, true), 93 + index);
+    const untouched = index === 0 || index === count - 1;
+    assert.equal(Boolean(view.getUint32(at + GPU_INSTANCE_RECORD_OFFSETS.motion_flags, true) &
+      GPU_INSTANCE_FLAGS.MotionInvalid), untouched);
+  }
+  f.scene.destroy();
+});
+
 test("GpuScene 100k records, 100 dirty transforms and a middle 10k region use bounded writes", async () => {
   const f = instanceSceneFixture();
   const create = f.command();

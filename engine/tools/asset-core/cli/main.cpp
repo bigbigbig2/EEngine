@@ -92,8 +92,8 @@ int RunCommand(int argc, char** argv) {
             return 0;
         }
         if (std::string(argv[1]) == "catalog") {
-            if (argc != 3) throw std::runtime_error("catalog requires one source path");
-            std::cout << eengine::asset::InspectGltfCatalog(argv[2]) << "\n";
+            if (argc != 4) throw std::runtime_error("catalog requires source and placement spool paths");
+            std::cout << eengine::asset::InspectGltfCatalog(argv[2], argv[3]) << "\n";
             return 0;
         }
         if (std::string(argv[1]) == "validate") {

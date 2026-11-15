@@ -31,6 +31,46 @@ async function fixture(placements = 3) {
   return { output, release };
 }
 
+test("explicit active placement capacity rejects atomically and admits the exact complete domain", async () => {
+  for (const activePlacementCapacity of [0, -1, 1.5, 0xffffffff]) {
+    await assert.rejects(AssetReleaseScene.open('https://capacity.test/release.json', undefined, undefined,
+      { activePlacementCapacity }), /active placement capacity/);
+  }
+  const { output } = await fixture();
+  const previousFetch = globalThis.fetch;
+  globalThis.fetch = async (input, init) => {
+    const bytes = await readFile(join(output, new URL(input).pathname));
+    const range = new Headers(init?.headers).get('Range');
+    if (!range) return new Response(bytes);
+    const [, begin, end] = /bytes=(\d+)-(\d+)/.exec(range).map(Number);
+    return new Response(bytes.subarray(begin, end + 1), { status: 206, headers: {
+      'Content-Range': `bytes ${begin}-${end}/${bytes.length}`, 'Content-Length': String(end - begin + 1)
+    } });
+  };
+  const scene = new Scene();
+  let source;
+  try {
+    source = await AssetReleaseScene.open('https://capacity.test/release.json', undefined, undefined,
+      { activePlacementCapacity: 8 });
+    await assert.rejects(source.attach(scene), /placement capacity/);
+    assert.equal(scene.sources.length, 0);
+    assert.equal(source.evidence().instances, 0);
+    assert.equal(source.evidence().loading, 0);
+    await source.close();
+    source = await AssetReleaseScene.open('https://capacity.test/release.json', undefined, undefined,
+      { activePlacementCapacity: 9 });
+    const attachment = await source.attach(scene);
+    assert.equal(attachment.placements, 9);
+    assert.equal(source.evidence().activePlacementCapacity, 9);
+    attachment.detach();
+    await source.close();
+    assert.equal(scene.sources.length, 0);
+  } finally {
+    await source?.close();
+    globalThis.fetch = previousFetch;
+  }
+});
+
 test("activation frontier preserves complete atomic cells across corruption, cancellation, retirement and retry", async () => {
   const { output, release } = await fixture();
   const fetch = globalThis.fetch;

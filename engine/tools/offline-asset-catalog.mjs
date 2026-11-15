@@ -1,9 +1,12 @@
-import { open, readFile, stat } from "node:fs/promises";
-import { resolve, dirname, isAbsolute } from "node:path";
+import { open, readFile, stat, mkdtemp, rm } from "node:fs/promises";
+import { resolve, join, dirname } from "node:path";
+import { tmpdir } from "node:os";
 import { spawn } from "node:child_process";
 import { NATIVE_COOKER_PATH } from "./native-compiler.mjs";
 import { contentHash, canonicalJson, hashFile } from "./asset-compiler-store.mjs";
 import { acquireOfflineSourceLease } from "./offline-source-lease.mjs";
+import { offlineRelativeSourcePath, offlineImageDependencyPaths, describeOfflineSourceImages } from "./offline-source-image.mjs";
+import { OfflinePlacementStore } from "./offline-placement-store.mjs";
 
 export async function runNative(executable, args, { signal, log } = {}) {
   signal?.throwIfAborted();
@@ -71,27 +74,6 @@ async function metadata(input) {
   }
 }
 
-function sourceSpan(input, source, view) {
-  const buffer = source.document.buffers?.[view.buffer];
-  if (!buffer) throw new Error("Catalog view references a missing buffer");
-  const offset = BigInt(view.offset),
-    bytes = BigInt(view.bytes);
-  if (offset < 0n || bytes < 1n || offset + bytes > BigInt(buffer.byteLength))
-    throw new Error("Catalog range exceeds buffer");
-  if (buffer.uri?.startsWith("data:")) {
-    // Metadata already admits a <=64 MiB JSON domain; inline bytes are content.
-    return { inline: buffer.uri, offset, bytes };
-  }
-  if (!buffer.uri) {
-    if (!source.binOffset || view.buffer !== 0) throw new Error("Missing embedded source buffer");
-    return { path: input, offset: source.binOffset + offset, bytes };
-  }
-  const uri = decodeURIComponent(buffer.uri);
-  if (uri.includes(":") || uri.includes("\0") || isAbsolute(uri))
-    throw new Error("Offline buffer URI must be a local relative path");
-  return { path: resolve(dirname(input), uri), offset, bytes };
-}
-
 /** The Native inspector is the sole mesh/primitive/instance membership owner. */
 export async function readOfflineCatalog(input, { cooker = NATIVE_COOKER_PATH, signal, onProgress } = {}) {
   input = resolve(input);
@@ -99,14 +81,28 @@ export async function readOfflineCatalog(input, { cooker = NATIVE_COOKER_PATH, s
   const sourcePaths = new Set([input]);
   for (const buffer of source.document.buffers ?? []) {
     if (buffer.uri && !buffer.uri.startsWith("data:")) {
-      const uri = decodeURIComponent(buffer.uri);
-      if (uri.includes(":") || uri.includes("\0") || isAbsolute(uri))
-        throw new Error("Invalid source buffer URI");
-      sourcePaths.add(resolve(dirname(input), uri));
+      sourcePaths.add(offlineRelativeSourcePath(input, buffer.uri));
     }
   }
+  for (const path of offlineImageDependencyPaths(input, source.document)) sourcePaths.add(path);
   const snapshots = new Map();
   const lease = await acquireOfflineSourceLease(cooker, [...sourcePaths], signal);
+  let placementDirectory;
+  let closed = false;
+  const close = async () => {
+    if (closed) return;
+    closed = true;
+    try { await lease.close(); }
+    finally {
+      if (placementDirectory) {
+        // Only this newly created, resolved task directory is disposable.
+        if (dirname(placementDirectory) !== resolve(tmpdir()) ||
+            !placementDirectory.startsWith(join(resolve(tmpdir()), "eengine-placement-")))
+          throw new Error("Invalid task placement directory");
+        await rm(placementDirectory, { recursive: true, force: true });
+      }
+    }
+  };
   try {
     let closureBytes = 0;
     const metrics = {
@@ -138,10 +134,20 @@ export async function readOfflineCatalog(input, { cooker = NATIVE_COOKER_PATH, s
     // not to an earlier version read before hashing the source closure.
     if ((await metadata(input)).metadataHash !== source.metadataHash)
       throw new Error("Source metadata changed during catalog construction");
+    const imageSources = await describeOfflineSourceImages(input, source);
     onProgress?.({ phase: "native-catalog", complete: false });
-    const catalog = JSON.parse(await runNative(cooker, ["catalog", input], { signal }));
+    placementDirectory = await mkdtemp(join(resolve(tmpdir()), "eengine-placement-"));
+    const placementPath = join(placementDirectory, "placements.bin");
+    const catalog = JSON.parse(await runNative(cooker, ["catalog", input, placementPath], { signal }));
     onProgress?.({ phase: "native-catalog", complete: true });
-    if (catalog.schema !== "eengine-offline-catalog-v1") throw new Error("Unsupported Offline Catalog");
+    if (catalog.schema !== "eengine-offline-catalog-v2") throw new Error("Unsupported Offline Catalog");
+    const placements = new OfflinePlacementStore(placementPath, catalog.placements, () => {
+      if (closed) throw new Error("Catalog placement session is closed");
+      lease.assert();
+      signal?.throwIfAborted();
+    });
+    if (await hashFile(placementPath, signal) !== placements.sha256)
+      throw new Error("Native Catalog placement digest mismatch");
     for (const task of catalog.tasks) {
       if (
         source.document.meshes?.[task.mesh]?.primitives?.[task.primitive]?.extensions?.KHR_materials_variants
@@ -171,19 +177,21 @@ export async function readOfflineCatalog(input, { cooker = NATIVE_COOKER_PATH, s
     await assertUnchanged();
     return {
       ...catalog,
+      placements,
       ...source,
       rootBytes: source.sourceBytes,
       sourceBytes: closureBytes,
       input,
       sourceSnapshot,
       sourceHash: snapshots.get(input).hash,
+      imageSources,
       metrics,
       assertUnchanged,
       assertSnapshot,
-      close: () => lease.close()
+      close
     };
   } catch (error) {
-    await lease.close();
+    await close();
     throw error;
   }
 }

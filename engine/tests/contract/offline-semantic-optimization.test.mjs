@@ -6,7 +6,7 @@ import { CookedDedicatedWorker } from "../helpers/cooked-dedicated-worker.mjs";
 import { cookedAssetPreparation } from "../../.test-dist/assets/codec/CookedAssetPreparation.js";
 globalThis.Worker = CookedDedicatedWorker;
 after(() => cookedAssetPreparation().dispose());
-import { mkdtemp, readFile, writeFile, stat } from "node:fs/promises";
+import { mkdtemp, readFile, writeFile, stat, open } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { offlineSemanticFixture } from "../helpers/offline-semantic-fixture.mjs";
@@ -306,7 +306,7 @@ test("concrete material changes do not recook geometry and identical domains pre
     [0, 1, 2]
   );
   assert.deepEqual(model.materials, [0, 1, 2]);
-  const conflict = structuredClone(b.compiled);
+  const conflict = { ...b.compiled, prototypes: structuredClone(b.compiled.prototypes) };
   conflict.prototypes[0].domains[1].materialSlot = 0;
   await assert.rejects(
     compileAssetRelease({ output: b.output, compiled: conflict, catalog: b.catalog, cas: join(root, "cas") }),
@@ -370,13 +370,14 @@ test("domain capacity admits oversized singletons without changing LOD bytes and
   assert.equal(b.prototypes.length, 3, "domains above the grouping target remain complete singleton prototypes");
   assert.equal(b.sourceTriangles, a.compiled.sourceTriangles);
   assert.deepEqual(b.jobs.map((job) => job.lodBlob), a.compiled.jobs.map((job) => job.lodBlob));
-  assert.ok(b.jobs.every((job) => job.importExecutions === 1 && job.lodExecutions === 0));
+  assert.ok(b.jobs.every((job) => job.importExecutions === 0 && job.lodExecutions === 0),
+    "identical immutable source restores authenticated import indexes without Native work");
   for (const pack of b.packs) {
     await openOegPackV6(new MemoryRangeReadablePackV6(await new AssetCompilerStore(join(root, "cas")).readBlob(pack.blob.id, pack.blob.bytes)));
   }
   await assert.rejects(
     compileOfflineGeometry({ ...common, output: join(root, "capacity-cache-reject"), domainCapacityBytes: smallest - 1 }),
-    /Cooked domain exceeds capacity/
+    /Indexed LOD output exceeds its declared domain/
   );
   const exact = join(root, "domain-exact.oelod"), rejected = join(root, "domain-writer-rejected.oelod");
   const sourceArgs = [a.input, "--mesh", "0", "--primitive", "0", "--prototype", "1"];
@@ -420,7 +421,8 @@ test("semantic import keys ignore placements while full snapshots detect dead da
       (job) => job.reused && job.importExecutions === 1 && job.lodExecutions === 0
     )
   );
-  assert.notDeepEqual(a.compiled.modelPlacements[0].transform, b.compiled.modelPlacements[0].transform);
+  assert.notDeepEqual((await Array.fromAsync(a.compiled.modelPlacements))[0].transform,
+    (await Array.fromAsync(b.compiled.modelPlacements))[0].transform);
   const release = await compileAssetRelease({
     output: a.output,
     compiled: a.compiled,
@@ -440,6 +442,23 @@ test("semantic import keys ignore placements while full snapshots detect dead da
   const original = await readFile(a.input),
     mutated = Buffer.from(original);
   mutated[mutated.length - 1] ^= 1;
+  if (process.platform === "win32") {
+    await assert.rejects(writeFile(a.input, mutated), { code: "EBUSY" });
+    await a.catalog.assertSnapshot();
+    let checks = 0;
+    const race = { ...a.catalog, assertSnapshot: async () => {
+      if (++checks === 2) {
+        await assert.rejects(open(a.input, "r+"), { code: "EBUSY" });
+        throw new Error("source writer denied before root publication");
+      }
+      await a.catalog.assertSnapshot();
+    } };
+    await assert.rejects(compileAssetRelease({ output: a.output, compiled: a.compiled,
+      catalog: race, cas: join(root, "cas") }), /source writer denied/);
+    assert.equal(checks, 2);
+    assert.equal(JSON.parse(await readFile(join(a.output, "release.json"))).releaseId, release.root.releaseId);
+    return;
+  }
   await writeFile(a.input, mutated);
   await assert.rejects(a.catalog.assertSnapshot(), /dependency changed/);
   await assert.rejects(

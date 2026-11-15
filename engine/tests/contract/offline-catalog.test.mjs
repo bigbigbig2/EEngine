@@ -121,7 +121,7 @@ async function fixture(mode = "stride", rotationBits = 8) {
   return { root, input, document };
 }
 
-test("one Catalog preserves shared nodes, extension TRS, shear, sparse, stride and meshopt instance views", async () => {
+test("one Catalog preserves shared nodes, extension TRS, shear, sparse, stride and meshopt instance views", async (t) => {
   for (const [mode, bits] of [
     ["stride", 8],
     ["sparse", 16],
@@ -129,14 +129,16 @@ test("one Catalog preserves shared nodes, extension TRS, shear, sparse, stride a
   ]) {
     const source = await fixture(mode, bits),
       catalog = await readOfflineCatalog(source.input);
+    t.after(() => catalog.close());
+    const placements = await Array.fromAsync(catalog.placements);
     assert.equal(catalog.tasks.length, 2);
     assert.equal(catalog.placements.length, 3);
     assert.deepEqual(
-      catalog.placements.map((value) => value.node),
+      placements.map((value) => value.node),
       [1, 1, 2]
     );
     assert.deepEqual(
-      catalog.placements.map((value) => value.transform.slice(12, 15)),
+      placements.map((value) => value.transform.slice(12, 15)),
       [
         [10, 20, 30],
         [12.75, 23, 34],
@@ -144,7 +146,7 @@ test("one Catalog preserves shared nodes, extension TRS, shear, sparse, stride a
       ]
     );
     assert.deepEqual(
-      catalog.placements[1].transform.slice(0, 12).map((value) => (value === 0 ? 0 : value)),
+      placements[1].transform.slice(0, 12).map((value) => (value === 0 ? 0 : value)),
       [-1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2, 0]
     );
     const compiled = await compileOfflineGeometry({
@@ -169,9 +171,20 @@ test("one Catalog preserves shared nodes, extension TRS, shear, sparse, stride a
   }
 });
 
-test("snapshots authenticate geometry spans and instance source dependencies before publication", async () => {
+test("snapshots authenticate geometry spans and instance source dependencies before publication", async (t) => {
   const source = await fixture(),
     catalog = await readOfflineCatalog(source.input);
+  t.after(() => catalog.close());
+  if (process.platform === "win32") {
+    await assert.rejects(open(join(source.root, "data.bin"), "r+"), { code: "EBUSY" });
+    await assert.rejects(open(source.input, "r+"), { code: "EBUSY" });
+    await catalog.assertSnapshot();
+    await catalog.close();
+    source.document.accessors[4].count = 1;
+    await writeFile(source.input, JSON.stringify(source.document));
+    await assert.rejects(readOfflineCatalog(source.input), /count|cgltf_validate/i);
+    return;
+  }
   const binary = await open(join(source.root, "data.bin"), "r+");
   try {
     await binary.write(Buffer.from([1]), 0, 1, 0);

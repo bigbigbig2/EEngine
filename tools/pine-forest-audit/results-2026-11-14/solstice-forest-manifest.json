@@ -1,0 +1,38 @@
+{
+  "url": "https://samg-coder.github.io/solstice-scene-forest/forest.solstice",
+  "version": 4,
+  "headerBytes": 32,
+  "manifestEncodedBytes": 2299347,
+  "manifestDecodedBytes": 4789960,
+  "manifestSha256": "1e414324ef9173229b15a30e85f015291d589a33fff55c66343e29075435341b",
+  "clusters": 58098,
+  "nodes": 14027,
+  "sets": 10525,
+  "generated": 31044,
+  "pages": 1427,
+  "pinnedPages": 1,
+  "pinnedRawBytes": 63380,
+  "meshes": 21,
+  "instances": 2276,
+  "materials": 10,
+  "lights": 0,
+  "viewpoint": {
+    "present": 1,
+    "values": [
+      0,
+      1.8603922128677368,
+      12,
+      0,
+      -0.11999999731779099
+    ]
+  },
+  "hierarchyDepth": 6,
+  "logicalTriangles": 287763636,
+  "uniqueTriangles": 3041306,
+  "textureSize": 1024,
+  "textureEncoding": 1,
+  "textureLayers": 9,
+  "parsedPrefixBytes": 4197428,
+  "sourceRevision": "cf9b382e90d7da65563841f4b75203c228c2a499",
+  "scope": "header + manifest prefix only; full-file SHA from official release metadata, not independently hashed; no GPU benchmark"
+}

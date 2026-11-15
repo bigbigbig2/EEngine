@@ -1,0 +1,477 @@
+{
+  "schema": "pine-bark-normal-selection-v1",
+  "status": "offline_visual_spec_selected_native_import_verified",
+  "qualityDecision": "Moderate simplification: preserve bark structure and grazing response; accept softer frontal shading than Cycles. No source-equivalence claim.",
+  "scope": "pine01 pine_bark component only; other bark/trunk materials and native GPU/BC/mip visuals remain unqualified",
+  "selection": {
+    "selected_candidate": "height-0_25",
+    "screen": "D:\\data\\opensourceModel\\forest\\pipeline-2026-11-14\\bark-normal-tile-v3",
+    "screen_sha256": "06fbf048cbd2e4b58e2aa2d3dee94416862f0e5ff63c0cb9ee848ee3f9d52980",
+    "normal": {
+      "candidate": "height-0_25",
+      "seconds": 45.38670450000063,
+      "size": 2048,
+      "height_distance_m": 0.20000000298023224,
+      "height_strength": 0.25,
+      "decoded_normal_length_q01_q50_q99": [
+        0.9999896287918091,
+        1.0000184774398804,
+        1.0000429153442383
+      ],
+      "minimum_tangent_z": 0.6747081279754639,
+      "nonpositive_tangent_z_texels": 0,
+      "png_bytes": 23185902,
+      "png_sha256": "e69a6665a837110c88328d0fd611ba8e5d10c0b4a8407a37fcf9b1c64d5b7ad7"
+    },
+    "scope": "pine01 pine_bark only; offline visual selection, not native GPU qualification",
+    "close_crop_m": 0.35,
+    "size": 768,
+    "samples": 96,
+    "seed": 0,
+    "close_images_reused_from": "D:/data/opensourceModel/forest/pipeline-2026-11-14/bark-normal-selected-v1",
+    "close_results": [
+      {
+        "material": "source",
+        "case": "close-near",
+        "seconds": null,
+        "linear_rgb_mae_support": 0,
+        "linear_rgb_relative_l1": 0,
+        "alpha_mae": 0,
+        "coverage_relative_error": 0,
+        "silhouette_iou": 1,
+        "finite": true
+      },
+      {
+        "material": "source",
+        "case": "close-grazing",
+        "seconds": null,
+        "linear_rgb_mae_support": 0,
+        "linear_rgb_relative_l1": 0,
+        "alpha_mae": 0,
+        "coverage_relative_error": 0,
+        "silhouette_iou": 1,
+        "finite": true
+      },
+      {
+        "material": "selected",
+        "case": "close-near",
+        "seconds": null,
+        "linear_rgb_mae_support": 0.006212132517248392,
+        "linear_rgb_relative_l1": 0.5095474123954773,
+        "alpha_mae": 0,
+        "coverage_relative_error": 0,
+        "silhouette_iou": 1,
+        "finite": true
+      },
+      {
+        "material": "selected",
+        "case": "close-grazing",
+        "seconds": null,
+        "linear_rgb_mae_support": 0.003402977716177702,
+        "linear_rgb_relative_l1": 0.7015813589096069,
+        "alpha_mae": 0,
+        "coverage_relative_error": 0,
+        "silhouette_iou": 1,
+        "finite": true
+      }
+    ],
+    "triangles": 23170,
+    "gltf_sha256": "7be9ba2f08d062e5f06d36ad07e08184d24b2b3524997bd0ffb1f5a0e4b764b1",
+    "exported_material": {
+      "doubleSided": true,
+      "extensions": {
+        "KHR_materials_specular": {
+          "specularFactor": 0.03999999910593033
+        },
+        "KHR_materials_ior": {
+          "ior": 1.4500000476837158
+        }
+      },
+      "name": "PineBarkCombinedNormal",
+      "normalTexture": {
+        "extensions": {
+          "KHR_texture_transform": {
+            "offset": [
+              0,
+              0.9000000655651093
+            ],
+            "scale": [
+              1.2000000476837158,
+              0.09999993443489075
+            ]
+          }
+        },
+        "index": 0
+      },
+      "pbrMetallicRoughness": {
+        "baseColorTexture": {
+          "extensions": {
+            "KHR_texture_transform": {
+              "offset": [
+                0,
+                0.9000000655651093
+              ],
+              "scale": [
+                1.2000000476837158,
+                0.09999993443489075
+              ]
+            }
+          },
+          "index": 1
+        },
+        "metallicFactor": 0,
+        "metallicRoughnessTexture": {
+          "extensions": {
+            "KHR_texture_transform": {
+              "offset": [
+                0,
+                0.9000000655651093
+              ],
+              "scale": [
+                1.2000000476837158,
+                0.09999993443489075
+              ]
+            }
+          },
+          "index": 2
+        }
+      }
+    },
+    "images": [
+      {
+        "uri": "combined-normal.png",
+        "bytes": 23185902,
+        "sha256": "e69a6665a837110c88328d0fd611ba8e5d10c0b4a8407a37fcf9b1c64d5b7ad7"
+      },
+      {
+        "uri": "pine_bark_diff.png",
+        "bytes": 28163202,
+        "sha256": "899aa3f47cbd08b74eeab5a8560bc4ae4188add9826f87675837758410712efb"
+      },
+      {
+        "uri": "pine_bark_rough.png",
+        "bytes": 13041328,
+        "sha256": "ac018e6e12fb25996143a8cdc347d39d8f4c9899be8083de46cc10df72a9be85"
+      }
+    ],
+    "active_nodes": [
+      "ShaderNodeTexImage",
+      "ShaderNodeNormalMap",
+      "ShaderNodeMapping",
+      "NodeReroute",
+      "ShaderNodeAttribute",
+      "ShaderNodeTexImage",
+      "ShaderNodeBsdfPrincipled",
+      "ShaderNodeOutputMaterial",
+      "ShaderNodeTexImage"
+    ],
+    "normal_space": "OpenGL tangent +X/+Y/+Z, Non-Color, strength 1",
+    "runtime_height_texture": false,
+    "geometry_changed": false,
+    "cost": {
+      "source_height_bytes": 8072423,
+      "source_normal_bytes": 40553622,
+      "combined_png_bytes": 23185902,
+      "bc5_2048_full_mip_bytes_before_pages": 5592432,
+      "native_image_release_bytes": "unknown",
+      "gpu_residency_bytes": "unknown"
+    }
+  },
+  "native": {
+    "placements": 1,
+    "primitives": 1,
+    "triangles": 23170,
+    "attributes": [
+      "POSITION",
+      "NORMAL",
+      "TEXCOORD_0",
+      "TANGENT"
+    ],
+    "normalUvSet": 0,
+    "normalUvScale": [
+      1.2000000476837158,
+      0.09999993443489075
+    ],
+    "normalUvOffset": [
+      0,
+      0.9000000655651093
+    ],
+    "normalStrength": 1,
+    "ior": 1.4500000476837158,
+    "specularFactor": 0.03999999910593033
+  },
+  "normalCheck": {
+    "candidate": "height-0_25",
+    "degrees_q50_q95_q99": [
+      1.1153978109359741,
+      6.066071724891652,
+      18.25937105178821
+    ],
+    "over_90_degrees": 0,
+    "pixels": 565504
+  },
+  "screenResource": {
+    "exit_code": 0,
+    "failure": null,
+    "wall_seconds": 181.7634679,
+    "peak_private_bytes": 2333229056,
+    "peak_working_set_bytes": 1536806912,
+    "memory_limit_bytes": 8589934592,
+    "timeout_seconds": 600,
+    "script_sha256": "d2d0c91b92fba282c6f5852fb8f3e1df4032770d9a9c9104d301d27804da3678",
+    "script_sha256_at_exit": "d2d0c91b92fba282c6f5852fb8f3e1df4032770d9a9c9104d301d27804da3678",
+    "startup_sha256": "60e9cf5e58ef0e0aa5cf768264ea8a375b86744115dbeaae0a10371e129f431e",
+    "arguments": [
+      "--background",
+      "--factory-startup",
+      "--disable-autoexec",
+      "--python-use-system-env",
+      "--python-exit-code",
+      "1",
+      "--python",
+      "D:\\shu\\engine\\tools\\pine-forest-pipeline\\bark-normal-pilot.py",
+      "--",
+      "--out",
+      "D:\\data\\opensourceModel\\forest\\pipeline-2026-11-14\\bark-normal-tile-v3",
+      "--snapshot",
+      "D:/data/opensourceModel/forest/pipeline-2026-11-14/prototype-pine01-components/prototype.blend",
+      "--size",
+      "768",
+      "--samples",
+      "96",
+      "--bake-size",
+      "2048",
+      "--height-fractions",
+      ".125,.25"
+    ],
+    "artifact_bytes": 308540413
+  },
+  "exportResource": {
+    "exit_code": 0,
+    "failure": null,
+    "wall_seconds": 5.2066964,
+    "peak_private_bytes": 1822085120,
+    "peak_working_set_bytes": 1213739008,
+    "memory_limit_bytes": 8589934592,
+    "timeout_seconds": 180,
+    "script_sha256": "e72f678eefa05fa797dc468aa24f180875089d90f4b4b39fec463808072058ab",
+    "script_sha256_at_exit": "e72f678eefa05fa797dc468aa24f180875089d90f4b4b39fec463808072058ab",
+    "startup_sha256": "60e9cf5e58ef0e0aa5cf768264ea8a375b86744115dbeaae0a10371e129f431e",
+    "arguments": [
+      "--background",
+      "--factory-startup",
+      "--disable-autoexec",
+      "--python-use-system-env",
+      "--python-exit-code",
+      "1",
+      "--python",
+      "D:\\shu\\engine\\tools\\pine-forest-pipeline\\finalize-bark-normal.py",
+      "--",
+      "--out",
+      "D:\\data\\opensourceModel\\forest\\pipeline-2026-11-14\\bark-normal-selected-v2",
+      "--snapshot",
+      "D:/data/opensourceModel/forest/pipeline-2026-11-14/prototype-pine01-components/prototype.blend",
+      "--screen",
+      "D:/data/opensourceModel/forest/pipeline-2026-11-14/bark-normal-tile-v3",
+      "--candidate",
+      "height-0_25",
+      "--reuse-close",
+      "D:/data/opensourceModel/forest/pipeline-2026-11-14/bark-normal-selected-v1"
+    ],
+    "artifact_bytes": 66552811
+  },
+  "renders": [
+    {
+      "path": "D:\\data\\opensourceModel\\forest\\pipeline-2026-11-14\\bark-normal-tile-v3\\source\\near.png",
+      "sha256": "27f8a6e3b5b5f6e8855adfa647966c48a81eb6e17628b3d8ac365f5a54b55b30"
+    },
+    {
+      "path": "D:\\data\\opensourceModel\\forest\\pipeline-2026-11-14\\bark-normal-tile-v3\\height-0_25\\near.png",
+      "sha256": "06082b5d4cb8518d7293dc83879a1a58327da852c1fc85af2c63a08dfad0a65f"
+    },
+    {
+      "path": "D:\\data\\opensourceModel\\forest\\pipeline-2026-11-14\\bark-normal-tile-v3\\source\\grazing.png",
+      "sha256": "8d96932fd3135fcf90a0a0dbcdebfac0e260dc9c7c4c0a8d93632694214b445a"
+    },
+    {
+      "path": "D:\\data\\opensourceModel\\forest\\pipeline-2026-11-14\\bark-normal-tile-v3\\height-0_25\\grazing.png",
+      "sha256": "847ea260d8cea25911272c671a3631060d301ef01f07bf71552b0a15279b9144"
+    },
+    {
+      "path": "D:\\data\\opensourceModel\\forest\\pipeline-2026-11-14\\bark-normal-tile-v3\\source\\shadow.png",
+      "sha256": "7bd27299d46b1b9e68dde5cff0c8d7ccccbf5c42c48e8d8cdfa0979a69bf7af6"
+    },
+    {
+      "path": "D:\\data\\opensourceModel\\forest\\pipeline-2026-11-14\\bark-normal-tile-v3\\height-0_25\\shadow.png",
+      "sha256": "8ca8420c12a5c5c135478787a4895a71e3b10072e8b3d737b974afcd06dff576"
+    },
+    {
+      "path": "D:\\data\\opensourceModel\\forest\\pipeline-2026-11-14\\bark-normal-selected-v1\\source\\close-near.png",
+      "sha256": "da15ff073044564e94448ba69d43a38757f52e0e64dd42ce12bed9eb091bc065",
+      "exr": "D:\\data\\opensourceModel\\forest\\pipeline-2026-11-14\\bark-normal-selected-v1\\source\\close-near.exr",
+      "exr_sha256": "c8696f2a1ae8d05bce20ac5607f52a02325189c30aa162871fd0987dcfa7cb37"
+    },
+    {
+      "path": "D:\\data\\opensourceModel\\forest\\pipeline-2026-11-14\\bark-normal-selected-v1\\source\\close-grazing.png",
+      "sha256": "7c218abd5ecc57f0121c1728ec6850852abb6d681cf0d4230a0285ba06954537",
+      "exr": "D:\\data\\opensourceModel\\forest\\pipeline-2026-11-14\\bark-normal-selected-v1\\source\\close-grazing.exr",
+      "exr_sha256": "1d083492f1936bf3cacaece5ea5eb1f7cf519769e78bc449f3d8de29281e63c6"
+    },
+    {
+      "path": "D:\\data\\opensourceModel\\forest\\pipeline-2026-11-14\\bark-normal-selected-v1\\selected\\close-near.png",
+      "sha256": "19c9ac29d57952ca309b36bf4b04d54fc9bc03fc39a8a177f09d6e13a35a9d4e",
+      "exr": "D:\\data\\opensourceModel\\forest\\pipeline-2026-11-14\\bark-normal-selected-v1\\selected\\close-near.exr",
+      "exr_sha256": "172843f7254dbcde8a4e5a41b4959d941453dcdb0a9edf92fa1c71c767c1f97c"
+    },
+    {
+      "path": "D:\\data\\opensourceModel\\forest\\pipeline-2026-11-14\\bark-normal-selected-v1\\selected\\close-grazing.png",
+      "sha256": "db1bf975ad1b99aeae0cced43d0a37fc30cfdecc42e45c8844357d5d659d89f9",
+      "exr": "D:\\data\\opensourceModel\\forest\\pipeline-2026-11-14\\bark-normal-selected-v1\\selected\\close-grazing.exr",
+      "exr_sha256": "ebeea4003e2d802a8a09f7f0a08a4a9b47741a893ef40982dd7613af545566c3"
+    }
+  ],
+  "failures": [
+    {
+      "folder": "bark-normal-tile-v1",
+      "reason": "Local Python module filename mismatch; no bake executed",
+      "resources": {
+        "exit_code": 1,
+        "failure": null,
+        "wall_seconds": 7.6877318,
+        "peak_private_bytes": 772902912,
+        "peak_working_set_bytes": 291647488,
+        "memory_limit_bytes": 8589934592,
+        "timeout_seconds": 600,
+        "script_sha256": "fbdd6f8ed1b6f47b1eab3e660f04009f5256b780aad9e63292c5f30ac694d7f9",
+        "script_sha256_at_exit": "fbdd6f8ed1b6f47b1eab3e660f04009f5256b780aad9e63292c5f30ac694d7f9",
+        "startup_sha256": "60e9cf5e58ef0e0aa5cf768264ea8a375b86744115dbeaae0a10371e129f431e",
+        "arguments": [
+          "--background",
+          "--factory-startup",
+          "--disable-autoexec",
+          "--python-use-system-env",
+          "--python-exit-code",
+          "1",
+          "--python",
+          "D:\\shu\\engine\\tools\\pine-forest-pipeline\\bark-normal-pilot.py",
+          "--",
+          "--out",
+          "D:\\data\\opensourceModel\\forest\\pipeline-2026-11-14\\bark-normal-tile-v1",
+          "--snapshot",
+          "D:/data/opensourceModel/forest/pipeline-2026-11-14/prototype-pine01-components/prototype.blend",
+          "--size",
+          "768",
+          "--samples",
+          "96",
+          "--bake-size",
+          "2048",
+          "--height-fractions",
+          ".25,.5"
+        ],
+        "artifact_bytes": 559
+      }
+    },
+    {
+      "folder": "bark-normal-tile-v2",
+      "reason": "Distance-only height reduction still produced back-facing normals; rejected before visual selection",
+      "resources": {
+        "exit_code": 1,
+        "failure": null,
+        "wall_seconds": 48.3333263,
+        "peak_private_bytes": 2103074816,
+        "peak_working_set_bytes": 1319305216,
+        "memory_limit_bytes": 8589934592,
+        "timeout_seconds": 600,
+        "script_sha256": "5dd905eaf0b4b864e1424fa8d7e9144e97a93d8e2e5a04fc1137c118f086f65b",
+        "script_sha256_at_exit": "5dd905eaf0b4b864e1424fa8d7e9144e97a93d8e2e5a04fc1137c118f086f65b",
+        "startup_sha256": "60e9cf5e58ef0e0aa5cf768264ea8a375b86744115dbeaae0a10371e129f431e",
+        "arguments": [
+          "--background",
+          "--factory-startup",
+          "--disable-autoexec",
+          "--python-use-system-env",
+          "--python-exit-code",
+          "1",
+          "--python",
+          "D:\\shu\\engine\\tools\\pine-forest-pipeline\\bark-normal-pilot.py",
+          "--",
+          "--out",
+          "D:\\data\\opensourceModel\\forest\\pipeline-2026-11-14\\bark-normal-tile-v2",
+          "--snapshot",
+          "D:/data/opensourceModel/forest/pipeline-2026-11-14/prototype-pine01-components/prototype.blend",
+          "--size",
+          "768",
+          "--samples",
+          "96",
+          "--bake-size",
+          "2048",
+          "--height-fractions",
+          ".25,.5"
+        ],
+        "artifact_bytes": 74240150
+      }
+    },
+    {
+      "folder": "bark-normal-selected-v1",
+      "reason": "Close renders completed; exporter also included factory scene. Fixed active-scene selection, reused close EXRs without rerendering",
+      "resources": {
+        "exit_code": 1,
+        "failure": null,
+        "wall_seconds": 29.5318001,
+        "peak_private_bytes": 1922424832,
+        "peak_working_set_bytes": 1315106816,
+        "memory_limit_bytes": 8589934592,
+        "timeout_seconds": 300,
+        "script_sha256": "9263728372f5fb3c45368965f115866573afd81681c36c7fbe125bdb41ec4302",
+        "script_sha256_at_exit": "9263728372f5fb3c45368965f115866573afd81681c36c7fbe125bdb41ec4302",
+        "startup_sha256": "60e9cf5e58ef0e0aa5cf768264ea8a375b86744115dbeaae0a10371e129f431e",
+        "arguments": [
+          "--background",
+          "--factory-startup",
+          "--disable-autoexec",
+          "--python-use-system-env",
+          "--python-exit-code",
+          "1",
+          "--python",
+          "D:\\shu\\engine\\tools\\pine-forest-pipeline\\finalize-bark-normal.py",
+          "--",
+          "--out",
+          "D:\\data\\opensourceModel\\forest\\pipeline-2026-11-14\\bark-normal-selected-v1",
+          "--snapshot",
+          "D:/data/opensourceModel/forest/pipeline-2026-11-14/prototype-pine01-components/prototype.blend",
+          "--screen",
+          "D:/data/opensourceModel/forest/pipeline-2026-11-14/bark-normal-tile-v3",
+          "--candidate",
+          "height-0_25"
+        ],
+        "artifact_bytes": 108342860
+      }
+    }
+  ],
+  "sourceFiles": [
+    {
+      "path": "D:\\shu\\engine\\tools\\pine-forest-pipeline\\bark-normal-pilot.py",
+      "sha256": "d2d0c91b92fba282c6f5852fb8f3e1df4032770d9a9c9104d301d27804da3678"
+    },
+    {
+      "path": "D:\\shu\\engine\\tools\\pine-forest-pipeline\\finalize-bark-normal.py",
+      "sha256": "e72f678eefa05fa797dc468aa24f180875089d90f4b4b39fec463808072058ab"
+    },
+    {
+      "path": "D:\\shu\\engine\\tools\\pine-forest-pipeline\\material-prototype-pilot.py",
+      "sha256": "a8dac8c9647d2ba7823f1126d7987209f8da86498ae5cfae5e6e234c1da7e4ab"
+    },
+    {
+      "path": "D:\\shu\\engine\\tools\\pine-forest-pipeline\\verify-bark-normal.mjs",
+      "sha256": "a6cff2e0a0b473bee60ec845199f1e71ccd2766a1d5759e93a0b9b737f9863ab"
+    },
+    {
+      "path": "D:\\shu\\engine\\engine\\tools\\asset-core\\src\\import\\GltfImporter.cpp",
+      "sha256": "8576dae7fe527c7d4fd96ac88aea53423b240ae2759d2ea3e41d20fc4ca3b569"
+    },
+    {
+      "path": "D:\\shu\\engine\\engine\\src\\loaders\\gltf\\gltfMaterials.ts",
+      "sha256": "26899cd9d896d8e426796d19b6fefa2a9b8769d94cb7fd371d7819f83f6eed21"
+    }
+  ]
+}

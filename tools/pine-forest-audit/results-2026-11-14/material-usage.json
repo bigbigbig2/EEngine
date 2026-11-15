@@ -1,0 +1,1733 @@
+[
+  {
+    "name": "branch_proxy",
+    "surface": [],
+    "displacement": [],
+    "volume": [],
+    "backface": false
+  },
+  {
+    "name": "branch_proxy_lod1",
+    "surface": [],
+    "displacement": [],
+    "volume": [],
+    "backface": false
+  },
+  {
+    "name": "dead_tree",
+    "surface": [
+      {
+        "image": "dead_tree_rough.png",
+        "outputs": [
+          "Color"
+        ],
+        "nodes": [
+          "Shader Nodetree/Image Texture.002"
+        ]
+      },
+      {
+        "image": "dead_tree_diff.png",
+        "outputs": [
+          "Color"
+        ],
+        "nodes": [
+          "Shader Nodetree/Image Texture"
+        ]
+      },
+      {
+        "image": "dead_tree_disp.png",
+        "outputs": [
+          "Color"
+        ],
+        "nodes": [
+          "Shader Nodetree/Image Texture.006"
+        ]
+      },
+      {
+        "image": "dead_tree_nor_gl.png",
+        "outputs": [
+          "Color"
+        ],
+        "nodes": [
+          "Shader Nodetree/Image Texture.001"
+        ]
+      },
+      {
+        "image": "dead_tree_tiled_rough.png",
+        "outputs": [
+          "Color"
+        ],
+        "nodes": [
+          "Shader Nodetree/Image Texture.004"
+        ]
+      },
+      {
+        "image": "dead_tree_tiled_diff.png",
+        "outputs": [
+          "Color"
+        ],
+        "nodes": [
+          "Shader Nodetree/Image Texture.003"
+        ]
+      },
+      {
+        "image": "dead_tree_tiled_nor_gl.png",
+        "outputs": [
+          "Color"
+        ],
+        "nodes": [
+          "Shader Nodetree/Image Texture.005"
+        ]
+      },
+      {
+        "image": "dead_tree_tiled_disp.png",
+        "outputs": [
+          "Color"
+        ],
+        "nodes": [
+          "Shader Nodetree/Image Texture.007"
+        ]
+      }
+    ],
+    "displacement": [],
+    "volume": [],
+    "backface": false
+  },
+  {
+    "name": "dead_tree_proxy",
+    "surface": [],
+    "displacement": [],
+    "volume": [],
+    "backface": false
+  },
+  {
+    "name": "dead_tree_proxy_lod1",
+    "surface": [],
+    "displacement": [],
+    "volume": [],
+    "backface": false
+  },
+  {
+    "name": "dry_branches_medium_01",
+    "surface": [
+      {
+        "image": "dry_branches_medium_01_diff.png",
+        "outputs": [
+          "Color"
+        ],
+        "nodes": [
+          "Shader Nodetree/Image Texture"
+        ]
+      },
+      {
+        "image": "dry_branches_medium_01_rough.png",
+        "outputs": [
+          "Color"
+        ],
+        "nodes": [
+          "Shader Nodetree/Image Texture.001"
+        ]
+      },
+      {
+        "image": "dry_branches_medium_01_nor_gl.png",
+        "outputs": [
+          "Color"
+        ],
+        "nodes": [
+          "Shader Nodetree/Image Texture.002"
+        ]
+      }
+    ],
+    "displacement": [],
+    "volume": [],
+    "backface": false
+  },
+  {
+    "name": "fern_02",
+    "surface": [
+      {
+        "image": "fern_02_diff.png",
+        "outputs": [
+          "Color"
+        ],
+        "nodes": [
+          "Shader Nodetree/Image Texture"
+        ]
+      },
+      {
+        "image": "fern_02_rough.png",
+        "outputs": [
+          "Color"
+        ],
+        "nodes": [
+          "Shader Nodetree/Image Texture.001"
+        ]
+      },
+      {
+        "image": "fern_02_nor_gl.png",
+        "outputs": [
+          "Color"
+        ],
+        "nodes": [
+          "Shader Nodetree/Image Texture.002"
+        ]
+      },
+      {
+        "image": "fern_02_alpha.png",
+        "outputs": [
+          "Color"
+        ],
+        "nodes": [
+          "Shader Nodetree/Image Texture.003"
+        ]
+      }
+    ],
+    "displacement": [],
+    "volume": [],
+    "backface": false
+  },
+  {
+    "name": "fern_proxy",
+    "surface": [],
+    "displacement": [],
+    "volume": [],
+    "backface": false
+  },
+  {
+    "name": "fir_bark",
+    "surface": [
+      {
+        "image": "fir_bark_diff.png.003",
+        "outputs": [
+          "Color"
+        ],
+        "nodes": [
+          "Shader Nodetree/Image Texture.001"
+        ]
+      },
+      {
+        "image": "fir_bark_rough.png.003",
+        "outputs": [
+          "Color"
+        ],
+        "nodes": [
+          "Shader Nodetree/Image Texture.002"
+        ]
+      },
+      {
+        "image": "fir_bark_nor_gl.png.003",
+        "outputs": [
+          "Color"
+        ],
+        "nodes": [
+          "Shader Nodetree/Image Texture.003"
+        ]
+      }
+    ],
+    "displacement": [
+      {
+        "image": "fir_bark_disp.png.003",
+        "outputs": [
+          "Color"
+        ],
+        "nodes": [
+          "Shader Nodetree/Image Texture"
+        ]
+      }
+    ],
+    "volume": [],
+    "backface": false
+  },
+  {
+    "name": "fir_dead_branches",
+    "surface": [
+      {
+        "image": "fir_bark_diff.png.001",
+        "outputs": [
+          "Color"
+        ],
+        "nodes": [
+          "Shader Nodetree/Image Texture.001"
+        ]
+      },
+      {
+        "image": "fir_bark_rough.png.001",
+        "outputs": [
+          "Color"
+        ],
+        "nodes": [
+          "Shader Nodetree/Image Texture.002"
+        ]
+      },
+      {
+        "image": "fir_bark_nor_gl.png.001",
+        "outputs": [
+          "Color"
+        ],
+        "nodes": [
+          "Shader Nodetree/Image Texture.003"
+        ]
+      }
+    ],
+    "displacement": [
+      {
+        "image": "fir_bark_disp.png.001",
+        "outputs": [
+          "Color"
+        ],
+        "nodes": [
+          "Shader Nodetree/Image Texture"
+        ]
+      }
+    ],
+    "volume": [],
+    "backface": false
+  },
+  {
+    "name": "fir_sapling_branches",
+    "surface": [
+      {
+        "image": "fir_bark_diff.png",
+        "outputs": [
+          "Color"
+        ],
+        "nodes": [
+          "Shader Nodetree/Image Texture.001"
+        ]
+      },
+      {
+        "image": "fir_bark_rough.png",
+        "outputs": [
+          "Color"
+        ],
+        "nodes": [
+          "Shader Nodetree/Image Texture.002"
+        ]
+      },
+      {
+        "image": "fir_bark_nor_gl.png",
+        "outputs": [
+          "Color"
+        ],
+        "nodes": [
+          "Shader Nodetree/Image Texture.003"
+        ]
+      }
+    ],
+    "displacement": [
+      {
+        "image": "fir_bark_disp.png",
+        "outputs": [
+          "Color"
+        ],
+        "nodes": [
+          "Shader Nodetree/Image Texture"
+        ]
+      }
+    ],
+    "volume": [],
+    "backface": false
+  },
+  {
+    "name": "fir_trunk_01",
+    "surface": [
+      {
+        "image": "fir_bark_diff.png.002",
+        "outputs": [
+          "Color"
+        ],
+        "nodes": [
+          "Shader Nodetree/Image Texture.004"
+        ]
+      },
+      {
+        "image": "fir_bark_rough.png.002",
+        "outputs": [
+          "Color"
+        ],
+        "nodes": [
+          "Shader Nodetree/Image Texture.005"
+        ]
+      },
+      {
+        "image": "fir_bark_nor_gl.png.002",
+        "outputs": [
+          "Color"
+        ],
+        "nodes": [
+          "Shader Nodetree/Image Texture.006"
+        ]
+      },
+      {
+        "image": "fir_trunk_01_diff.png",
+        "outputs": [
+          "Color"
+        ],
+        "nodes": [
+          "Shader Nodetree/Image Texture"
+        ]
+      },
+      {
+        "image": "fir_trunk_01_rough.png",
+        "outputs": [
+          "Color"
+        ],
+        "nodes": [
+          "Shader Nodetree/Image Texture.001"
+        ]
+      },
+      {
+        "image": "fir_trunk_01_nor_gl.png",
+        "outputs": [
+          "Color"
+        ],
+        "nodes": [
+          "Shader Nodetree/Image Texture.002"
+        ]
+      }
+    ],
+    "displacement": [],
+    "volume": [],
+    "backface": false
+  },
+  {
+    "name": "fir_trunk_03",
+    "surface": [
+      {
+        "image": "fir_bark_diff.png.002",
+        "outputs": [
+          "Color"
+        ],
+        "nodes": [
+          "Shader Nodetree/Image Texture.004"
+        ]
+      },
+      {
+        "image": "fir_bark_rough.png.002",
+        "outputs": [
+          "Color"
+        ],
+        "nodes": [
+          "Shader Nodetree/Image Texture.005"
+        ]
+      },
+      {
+        "image": "fir_bark_nor_gl.png.002",
+        "outputs": [
+          "Color"
+        ],
+        "nodes": [
+          "Shader Nodetree/Image Texture.006"
+        ]
+      },
+      {
+        "image": "fir_trunk_03_diff.png",
+        "outputs": [
+          "Color"
+        ],
+        "nodes": [
+          "Shader Nodetree/Image Texture"
+        ]
+      },
+      {
+        "image": "fir_trunk_03_rough.png",
+        "outputs": [
+          "Color"
+        ],
+        "nodes": [
+          "Shader Nodetree/Image Texture.001"
+        ]
+      },
+      {
+        "image": "fir_trunk_03_nor_gl.png",
+        "outputs": [
+          "Color"
+        ],
+        "nodes": [
+          "Shader Nodetree/Image Texture.002"
+        ]
+      }
+    ],
+    "displacement": [],
+    "volume": [],
+    "backface": false
+  },
+  {
+    "name": "fir_twig",
+    "surface": [
+      {
+        "image": "fir_twig_alpha.png.001",
+        "outputs": [
+          "Color"
+        ],
+        "nodes": [
+          "Shader Nodetree/Image Texture.003"
+        ]
+      },
+      {
+        "image": "fir_twig_rough.png.001",
+        "outputs": [
+          "Color"
+        ],
+        "nodes": [
+          "Shader Nodetree/Image Texture.001"
+        ]
+      },
+      {
+        "image": "fir_twig_nor_gl.png.001",
+        "outputs": [
+          "Color"
+        ],
+        "nodes": [
+          "Shader Nodetree/Image Texture.002"
+        ]
+      },
+      {
+        "image": "fir_twig_diff.png.001",
+        "outputs": [
+          "Color"
+        ],
+        "nodes": [
+          "Shader Nodetree/Image Texture"
+        ]
+      },
+      {
+        "image": "fir_twig_mask01.png.001",
+        "outputs": [
+          "Color"
+        ],
+        "nodes": [
+          "Shader Nodetree/Image Texture.004"
+        ]
+      }
+    ],
+    "displacement": [],
+    "volume": [],
+    "backface": false
+  },
+  {
+    "name": "grass_medium_01",
+    "surface": [
+      {
+        "image": "grass_medium_01_alpha.png",
+        "outputs": [
+          "Color"
+        ],
+        "nodes": [
+          "Shader Nodetree/Image Texture.003"
+        ]
+      },
+      {
+        "image": "grass_medium_01_rough.png",
+        "outputs": [
+          "Color"
+        ],
+        "nodes": [
+          "Shader Nodetree/Image Texture.001"
+        ]
+      },
+      {
+        "image": "grass_medium_01_nor_gl.png",
+        "outputs": [
+          "Color"
+        ],
+        "nodes": [
+          "Shader Nodetree/Image Texture.002"
+        ]
+      },
+      {
+        "image": "grass_medium_01_diff.png",
+        "outputs": [
+          "Color"
+        ],
+        "nodes": [
+          "Shader Nodetree/Image Texture"
+        ]
+      },
+      {
+        "image": "grass_medium_01_dry_diff.png",
+        "outputs": [
+          "Color"
+        ],
+        "nodes": [
+          "Shader Nodetree/Image Texture.004"
+        ]
+      }
+    ],
+    "displacement": [],
+    "volume": [],
+    "backface": false
+  },
+  {
+    "name": "grass_proxy",
+    "surface": [],
+    "displacement": [],
+    "volume": [],
+    "backface": false
+  },
+  {
+    "name": "grass_proxy_lod1",
+    "surface": [],
+    "displacement": [],
+    "volume": [],
+    "backface": false
+  },
+  {
+    "name": "leaves",
+    "surface": [],
+    "displacement": [],
+    "volume": [],
+    "backface": false
+  },
+  {
+    "name": "main_terrain",
+    "surface": [
+      {
+        "image": "forest_leaves_04_rough.png",
+        "outputs": [
+          "Color"
+        ],
+        "nodes": [
+          "NodeGroup.024/Image Texture.001"
+        ]
+      },
+      {
+        "image": "forest_leaves_04_diff.png",
+        "outputs": [
+          "Color"
+        ],
+        "nodes": [
+          "NodeGroup.024/Image Texture"
+        ]
+      },
+      {
+        "image": "forest_leaves_04_nor_gl.png",
+        "outputs": [
+          "Color"
+        ],
+        "nodes": [
+          "NodeGroup.024/Image Texture.002"
+        ]
+      },
+      {
+        "image": "forest_ground_04_nor_gl.png",
+        "outputs": [
+          "Color"
+        ],
+        "nodes": [
+          "NodeGroup.025/Image Texture.006"
+        ]
+      },
+      {
+        "image": "forest_ground_04_rough.png",
+        "outputs": [
+          "Color"
+        ],
+        "nodes": [
+          "NodeGroup.025/Image Texture.005"
+        ]
+      },
+      {
+        "image": "forest_ground_04_diff.png",
+        "outputs": [
+          "Color"
+        ],
+        "nodes": [
+          "NodeGroup.025/Image Texture.004"
+        ]
+      },
+      {
+        "image": "rocky_trail_rough.png",
+        "outputs": [
+          "Color"
+        ],
+        "nodes": [
+          "NodeGroup.026/Image Texture.009"
+        ]
+      },
+      {
+        "image": "rocky_trail_nor_gl.png",
+        "outputs": [
+          "Color"
+        ],
+        "nodes": [
+          "NodeGroup.026/Image Texture.010"
+        ]
+      },
+      {
+        "image": "rocky_trail_diff.png",
+        "outputs": [
+          "Color"
+        ],
+        "nodes": [
+          "NodeGroup.026/Image Texture.008"
+        ]
+      }
+    ],
+    "displacement": [
+      {
+        "image": "forest_leaves_04_disp.png",
+        "outputs": [
+          "Color"
+        ],
+        "nodes": [
+          "NodeGroup.024/Image Texture.003"
+        ]
+      },
+      {
+        "image": "forest_ground_04_disp.png",
+        "outputs": [
+          "Color"
+        ],
+        "nodes": [
+          "NodeGroup.025/Image Texture.007"
+        ]
+      },
+      {
+        "image": "rocky_trail_disp.png",
+        "outputs": [
+          "Color"
+        ],
+        "nodes": [
+          "NodeGroup.026/Image Texture.011"
+        ]
+      }
+    ],
+    "volume": [],
+    "backface": false
+  },
+  {
+    "name": "Material",
+    "surface": [],
+    "displacement": [],
+    "volume": [],
+    "backface": false
+  },
+  {
+    "name": "Material.001",
+    "surface": [],
+    "displacement": [],
+    "volume": [],
+    "backface": false
+  },
+  {
+    "name": "montaigle_ruins_01",
+    "surface": [
+      {
+        "image": "montaigle_ruins_01_diff.jpg",
+        "outputs": [
+          "Color"
+        ],
+        "nodes": [
+          "Shader Nodetree/Image Texture"
+        ]
+      },
+      {
+        "image": "montaigle_ruins_01_rough.jpg",
+        "outputs": [
+          "Color"
+        ],
+        "nodes": [
+          "Shader Nodetree/Image Texture.001"
+        ]
+      },
+      {
+        "image": "montaigle_ruins_01_nor_gl.jpg",
+        "outputs": [
+          "Color"
+        ],
+        "nodes": [
+          "Shader Nodetree/Image Texture.002"
+        ]
+      }
+    ],
+    "displacement": [],
+    "volume": [],
+    "backface": false
+  },
+  {
+    "name": "montaigle_ruins_02",
+    "surface": [
+      {
+        "image": "montaigle_ruins_02_nor_gl.jpg",
+        "outputs": [
+          "Color"
+        ],
+        "nodes": [
+          "Shader Nodetree/Image Texture"
+        ]
+      },
+      {
+        "image": "montaigle_ruins_02_diff.jpg",
+        "outputs": [
+          "Color"
+        ],
+        "nodes": [
+          "Shader Nodetree/Image Texture.001"
+        ]
+      },
+      {
+        "image": "montaigle_ruins_02_rough.jpg",
+        "outputs": [
+          "Color"
+        ],
+        "nodes": [
+          "Shader Nodetree/Image Texture.002"
+        ]
+      }
+    ],
+    "displacement": [],
+    "volume": [],
+    "backface": false
+  },
+  {
+    "name": "montaigle_ruins_03",
+    "surface": [
+      {
+        "image": "montaigle_ruins_03_diff.jpg",
+        "outputs": [
+          "Color"
+        ],
+        "nodes": [
+          "Shader Nodetree/Image Texture"
+        ]
+      },
+      {
+        "image": "montaigle_ruins_03_rough.jpg",
+        "outputs": [
+          "Color"
+        ],
+        "nodes": [
+          "Shader Nodetree/Image Texture.001"
+        ]
+      },
+      {
+        "image": "montaigle_ruins_03_nor_gl.jpg",
+        "outputs": [
+          "Color"
+        ],
+        "nodes": [
+          "Shader Nodetree/Image Texture.002"
+        ]
+      }
+    ],
+    "displacement": [],
+    "volume": [],
+    "backface": false
+  },
+  {
+    "name": "moss_01",
+    "surface": [
+      {
+        "image": "moss_diff.png",
+        "outputs": [
+          "Color"
+        ],
+        "nodes": [
+          "Shader Nodetree/Image Texture"
+        ]
+      },
+      {
+        "image": "moss_mask.png",
+        "outputs": [
+          "Color"
+        ],
+        "nodes": [
+          "Shader Nodetree/Image Texture.002"
+        ]
+      },
+      {
+        "image": "moss_rough.png",
+        "outputs": [
+          "Color"
+        ],
+        "nodes": [
+          "Shader Nodetree/Image Texture.001"
+        ]
+      }
+    ],
+    "displacement": [],
+    "volume": [],
+    "backface": false
+  },
+  {
+    "name": "moss_proxy",
+    "surface": [],
+    "displacement": [],
+    "volume": [],
+    "backface": false
+  },
+  {
+    "name": "moss_proxy_lod1",
+    "surface": [],
+    "displacement": [],
+    "volume": [],
+    "backface": false
+  },
+  {
+    "name": "pine_bark",
+    "surface": [
+      {
+        "image": "pine_bark_diff.png.002",
+        "outputs": [
+          "Color"
+        ],
+        "nodes": [
+          "Shader Nodetree/Image Texture.001"
+        ]
+      },
+      {
+        "image": "pine_bark_rough.png.002",
+        "outputs": [
+          "Color"
+        ],
+        "nodes": [
+          "Shader Nodetree/Image Texture.002"
+        ]
+      },
+      {
+        "image": "pine_bark_nor_gl.png.002",
+        "outputs": [
+          "Color"
+        ],
+        "nodes": [
+          "Shader Nodetree/Image Texture.003"
+        ]
+      }
+    ],
+    "displacement": [
+      {
+        "image": "pine_bark_disp.png.002",
+        "outputs": [
+          "Color"
+        ],
+        "nodes": [
+          "Shader Nodetree/Image Texture"
+        ]
+      }
+    ],
+    "volume": [],
+    "backface": false
+  },
+  {
+    "name": "pine_cover",
+    "surface": [
+      {
+        "image": "pine_cover_01_diffuse.png",
+        "outputs": [
+          "Color"
+        ],
+        "nodes": [
+          "Shader Nodetree/Image Texture"
+        ]
+      },
+      {
+        "image": "pine_cover_01_rough.png",
+        "outputs": [
+          "Color"
+        ],
+        "nodes": [
+          "Shader Nodetree/Image Texture.001"
+        ]
+      },
+      {
+        "image": "pine_cover_01_diffuse_normal.png",
+        "outputs": [
+          "Color"
+        ],
+        "nodes": [
+          "Shader Nodetree/Image Texture.002"
+        ]
+      },
+      {
+        "image": "pine_cover_01_mask.png",
+        "outputs": [
+          "Color"
+        ],
+        "nodes": [
+          "Shader Nodetree/Image Texture.003"
+        ]
+      }
+    ],
+    "displacement": [],
+    "volume": [],
+    "backface": false
+  },
+  {
+    "name": "pine_dead_branches",
+    "surface": [
+      {
+        "image": "pine_bark_diff.png.001",
+        "outputs": [
+          "Color"
+        ],
+        "nodes": [
+          "Shader Nodetree/Image Texture.001"
+        ]
+      },
+      {
+        "image": "pine_bark_rough.png.001",
+        "outputs": [
+          "Color"
+        ],
+        "nodes": [
+          "Shader Nodetree/Image Texture.002"
+        ]
+      },
+      {
+        "image": "pine_bark_nor_gl.png.001",
+        "outputs": [
+          "Color"
+        ],
+        "nodes": [
+          "Shader Nodetree/Image Texture.003"
+        ]
+      }
+    ],
+    "displacement": [
+      {
+        "image": "pine_bark_disp.png.001",
+        "outputs": [
+          "Color"
+        ],
+        "nodes": [
+          "Shader Nodetree/Image Texture"
+        ]
+      }
+    ],
+    "volume": [],
+    "backface": false
+  },
+  {
+    "name": "pine_trunk_01",
+    "surface": [
+      {
+        "image": "pine_trunk_01_diff.png.001",
+        "outputs": [
+          "Color"
+        ],
+        "nodes": [
+          "Shader Nodetree/Image Texture"
+        ]
+      },
+      {
+        "image": "pine_trunk_01_rough.png.001",
+        "outputs": [
+          "Color"
+        ],
+        "nodes": [
+          "Shader Nodetree/Image Texture.001"
+        ]
+      },
+      {
+        "image": "pine_trunk_01_nor_gl.png.001",
+        "outputs": [
+          "Color"
+        ],
+        "nodes": [
+          "Shader Nodetree/Image Texture.002"
+        ]
+      },
+      {
+        "image": "pine_bark_diff.png",
+        "outputs": [
+          "Color"
+        ],
+        "nodes": [
+          "Shader Nodetree/Image Texture.004"
+        ]
+      },
+      {
+        "image": "pine_bark_nor_gl.png.003",
+        "outputs": [
+          "Color"
+        ],
+        "nodes": [
+          "Shader Nodetree/Image Texture.006"
+        ]
+      },
+      {
+        "image": "pine_bark_rough.png.003",
+        "outputs": [
+          "Color"
+        ],
+        "nodes": [
+          "Shader Nodetree/Image Texture.005"
+        ]
+      }
+    ],
+    "displacement": [],
+    "volume": [],
+    "backface": false
+  },
+  {
+    "name": "pine_trunk_01.001",
+    "surface": [
+      {
+        "image": "pine_trunk_01_diff.png",
+        "outputs": [
+          "Color"
+        ],
+        "nodes": [
+          "Shader Nodetree/Image Texture"
+        ]
+      },
+      {
+        "image": "pine_trunk_01_rough.png",
+        "outputs": [
+          "Color"
+        ],
+        "nodes": [
+          "Shader Nodetree/Image Texture.001"
+        ]
+      },
+      {
+        "image": "pine_trunk_01_nor_gl.png",
+        "outputs": [
+          "Color"
+        ],
+        "nodes": [
+          "Shader Nodetree/Image Texture.002"
+        ]
+      },
+      {
+        "image": "fir_bark_diff.png.002",
+        "outputs": [
+          "Color"
+        ],
+        "nodes": [
+          "Shader Nodetree/Image Texture.004"
+        ]
+      },
+      {
+        "image": "fir_bark_rough.png.002",
+        "outputs": [
+          "Color"
+        ],
+        "nodes": [
+          "Shader Nodetree/Image Texture.005"
+        ]
+      },
+      {
+        "image": "fir_bark_nor_gl.png.002",
+        "outputs": [
+          "Color"
+        ],
+        "nodes": [
+          "Shader Nodetree/Image Texture.006"
+        ]
+      }
+    ],
+    "displacement": [],
+    "volume": [],
+    "backface": false
+  },
+  {
+    "name": "pine_trunk_02",
+    "surface": [
+      {
+        "image": "pine_bark_diff.png.002",
+        "outputs": [
+          "Color"
+        ],
+        "nodes": [
+          "Shader Nodetree/Image Texture.004"
+        ]
+      },
+      {
+        "image": "pine_bark_rough.png.003",
+        "outputs": [
+          "Color"
+        ],
+        "nodes": [
+          "Shader Nodetree/Image Texture.005"
+        ]
+      },
+      {
+        "image": "pine_bark_nor_gl.png.003",
+        "outputs": [
+          "Color"
+        ],
+        "nodes": [
+          "Shader Nodetree/Image Texture.006"
+        ]
+      },
+      {
+        "image": "pine_trunk_02_diff.png",
+        "outputs": [
+          "Color"
+        ],
+        "nodes": [
+          "Shader Nodetree/Image Texture"
+        ]
+      },
+      {
+        "image": "pine_trunk_02_rough.png",
+        "outputs": [
+          "Color"
+        ],
+        "nodes": [
+          "Shader Nodetree/Image Texture.001"
+        ]
+      },
+      {
+        "image": "pine_trunk_02_nor_gl.png",
+        "outputs": [
+          "Color"
+        ],
+        "nodes": [
+          "Shader Nodetree/Image Texture.002"
+        ]
+      }
+    ],
+    "displacement": [],
+    "volume": [],
+    "backface": false
+  },
+  {
+    "name": "pine_trunk_02.001",
+    "surface": [
+      {
+        "image": "pine_trunk_01_diff.png",
+        "outputs": [
+          "Color"
+        ],
+        "nodes": [
+          "Shader Nodetree/Image Texture"
+        ]
+      },
+      {
+        "image": "pine_trunk_01_rough.png",
+        "outputs": [
+          "Color"
+        ],
+        "nodes": [
+          "Shader Nodetree/Image Texture.001"
+        ]
+      },
+      {
+        "image": "pine_trunk_01_nor_gl.png",
+        "outputs": [
+          "Color"
+        ],
+        "nodes": [
+          "Shader Nodetree/Image Texture.002"
+        ]
+      },
+      {
+        "image": "fir_bark_diff.png.002",
+        "outputs": [
+          "Color"
+        ],
+        "nodes": [
+          "Shader Nodetree/Image Texture.004"
+        ]
+      },
+      {
+        "image": "fir_bark_rough.png.002",
+        "outputs": [
+          "Color"
+        ],
+        "nodes": [
+          "Shader Nodetree/Image Texture.005"
+        ]
+      },
+      {
+        "image": "fir_bark_nor_gl.png.002",
+        "outputs": [
+          "Color"
+        ],
+        "nodes": [
+          "Shader Nodetree/Image Texture.006"
+        ]
+      }
+    ],
+    "displacement": [],
+    "volume": [],
+    "backface": false
+  },
+  {
+    "name": "pine_trunk_03",
+    "surface": [
+      {
+        "image": "pine_bark_diff.png",
+        "outputs": [
+          "Color"
+        ],
+        "nodes": [
+          "Shader Nodetree/Image Texture.004"
+        ]
+      },
+      {
+        "image": "pine_bark_rough.png.003",
+        "outputs": [
+          "Color"
+        ],
+        "nodes": [
+          "Shader Nodetree/Image Texture.005"
+        ]
+      },
+      {
+        "image": "pine_bark_nor_gl.png.003",
+        "outputs": [
+          "Color"
+        ],
+        "nodes": [
+          "Shader Nodetree/Image Texture.006"
+        ]
+      },
+      {
+        "image": "pine_trunk_03_diff.png",
+        "outputs": [
+          "Color"
+        ],
+        "nodes": [
+          "Shader Nodetree/Image Texture"
+        ]
+      },
+      {
+        "image": "pine_trunk_03_rough.png",
+        "outputs": [
+          "Color"
+        ],
+        "nodes": [
+          "Shader Nodetree/Image Texture.001"
+        ]
+      },
+      {
+        "image": "pine_trunk_03_nor_gl.png",
+        "outputs": [
+          "Color"
+        ],
+        "nodes": [
+          "Shader Nodetree/Image Texture.002"
+        ]
+      }
+    ],
+    "displacement": [],
+    "volume": [],
+    "backface": false
+  },
+  {
+    "name": "pine_trunk_04",
+    "surface": [
+      {
+        "image": "pine_trunk_01_diff.png.001",
+        "outputs": [
+          "Color"
+        ],
+        "nodes": [
+          "Shader Nodetree/Image Texture"
+        ]
+      },
+      {
+        "image": "pine_trunk_01_rough.png.001",
+        "outputs": [
+          "Color"
+        ],
+        "nodes": [
+          "Shader Nodetree/Image Texture.001"
+        ]
+      },
+      {
+        "image": "pine_trunk_01_nor_gl.png.001",
+        "outputs": [
+          "Color"
+        ],
+        "nodes": [
+          "Shader Nodetree/Image Texture.002"
+        ]
+      },
+      {
+        "image": "pine_bark_diff.png",
+        "outputs": [
+          "Color"
+        ],
+        "nodes": [
+          "Shader Nodetree/Image Texture.004"
+        ]
+      },
+      {
+        "image": "pine_bark_rough.png.003",
+        "outputs": [
+          "Color"
+        ],
+        "nodes": [
+          "Shader Nodetree/Image Texture.005"
+        ]
+      },
+      {
+        "image": "pine_bark_nor_gl.png.003",
+        "outputs": [
+          "Color"
+        ],
+        "nodes": [
+          "Shader Nodetree/Image Texture.006"
+        ]
+      }
+    ],
+    "displacement": [],
+    "volume": [],
+    "backface": false
+  },
+  {
+    "name": "pine_twig",
+    "surface": [
+      {
+        "image": "pine_twig_diff.png.001",
+        "outputs": [
+          "Color"
+        ],
+        "nodes": [
+          "Shader Nodetree/Image Texture.001"
+        ]
+      },
+      {
+        "image": "pine_twig_rough.png.001",
+        "outputs": [
+          "Color"
+        ],
+        "nodes": [
+          "Shader Nodetree/Image Texture.002"
+        ]
+      },
+      {
+        "image": "pine_twig_nor_gl.png.001",
+        "outputs": [
+          "Color"
+        ],
+        "nodes": [
+          "Shader Nodetree/Image Texture.003"
+        ]
+      },
+      {
+        "image": "pine_twig_alpha.png.001",
+        "outputs": [
+          "Color"
+        ],
+        "nodes": [
+          "Shader Nodetree/Image Texture.004"
+        ]
+      },
+      {
+        "image": "pine_twig_mask.png.001",
+        "outputs": [
+          "Color"
+        ],
+        "nodes": [
+          "Shader Nodetree/Image Texture.005"
+        ]
+      }
+    ],
+    "displacement": [],
+    "volume": [],
+    "backface": false
+  },
+  {
+    "name": "pine_twig.001",
+    "surface": [
+      {
+        "image": "pine_twig_diff.png",
+        "outputs": [
+          "Color"
+        ],
+        "nodes": [
+          "Shader Nodetree/Image Texture.001"
+        ]
+      },
+      {
+        "image": "pine_twig_rough.png",
+        "outputs": [
+          "Color"
+        ],
+        "nodes": [
+          "Shader Nodetree/Image Texture.002"
+        ]
+      },
+      {
+        "image": "pine_twig_nor_gl.png",
+        "outputs": [
+          "Color"
+        ],
+        "nodes": [
+          "Shader Nodetree/Image Texture.003"
+        ]
+      },
+      {
+        "image": "pine_twig_alpha.png",
+        "outputs": [
+          "Color"
+        ],
+        "nodes": [
+          "Shader Nodetree/Image Texture.004"
+        ]
+      },
+      {
+        "image": "pine_twig_mask.png",
+        "outputs": [
+          "Color"
+        ],
+        "nodes": [
+          "Shader Nodetree/Image Texture.005"
+        ]
+      }
+    ],
+    "displacement": [],
+    "volume": [],
+    "backface": false
+  },
+  {
+    "name": "proxy_bark",
+    "surface": [],
+    "displacement": [],
+    "volume": [],
+    "backface": false
+  },
+  {
+    "name": "proxy_leaves_fir",
+    "surface": [],
+    "displacement": [],
+    "volume": [],
+    "backface": false
+  },
+  {
+    "name": "proxy_leaves_pine",
+    "surface": [],
+    "displacement": [],
+    "volume": [],
+    "backface": false
+  },
+  {
+    "name": "river_flow",
+    "surface": [],
+    "displacement": [],
+    "volume": [],
+    "backface": false
+  },
+  {
+    "name": "rock_moss_set_01",
+    "surface": [
+      {
+        "image": "rock_moss_set_01_diff.png",
+        "outputs": [
+          "Color"
+        ],
+        "nodes": [
+          "Shader Nodetree/Image Texture"
+        ]
+      },
+      {
+        "image": "rock_moss_set_01_rough.png",
+        "outputs": [
+          "Color"
+        ],
+        "nodes": [
+          "Shader Nodetree/Image Texture.001"
+        ]
+      },
+      {
+        "image": "rock_moss_set_01_nor_gl.png",
+        "outputs": [
+          "Color"
+        ],
+        "nodes": [
+          "Shader Nodetree/Image Texture.002"
+        ]
+      }
+    ],
+    "displacement": [],
+    "volume": [],
+    "backface": false
+  },
+  {
+    "name": "rock_moss_set_02",
+    "surface": [
+      {
+        "image": "rock_moss_set_02_diff.png",
+        "outputs": [
+          "Color"
+        ],
+        "nodes": [
+          "Shader Nodetree/Image Texture.001"
+        ]
+      },
+      {
+        "image": "rock_moss_set_02_rough.png",
+        "outputs": [
+          "Color"
+        ],
+        "nodes": [
+          "Shader Nodetree/Image Texture.002"
+        ]
+      },
+      {
+        "image": "rock_moss_set_02_nor_gl.png",
+        "outputs": [
+          "Color"
+        ],
+        "nodes": [
+          "Shader Nodetree/Image Texture.003"
+        ]
+      }
+    ],
+    "displacement": [],
+    "volume": [],
+    "backface": false
+  },
+  {
+    "name": "rock_proxy",
+    "surface": [],
+    "displacement": [],
+    "volume": [],
+    "backface": false
+  },
+  {
+    "name": "rock_proxy_lod1",
+    "surface": [],
+    "displacement": [],
+    "volume": [],
+    "backface": false
+  },
+  {
+    "name": "tree_roots_01",
+    "surface": [
+      {
+        "image": "tree_roots_01_diff.png",
+        "outputs": [
+          "Color"
+        ],
+        "nodes": [
+          "Shader Nodetree/Image Texture"
+        ]
+      },
+      {
+        "image": "tree_roots_01_nor_gl.png",
+        "outputs": [
+          "Color"
+        ],
+        "nodes": [
+          "Shader Nodetree/Image Texture.001"
+        ]
+      },
+      {
+        "image": "tree_roots_01_rough.png",
+        "outputs": [
+          "Color"
+        ],
+        "nodes": [
+          "Shader Nodetree/Image Texture.002"
+        ]
+      }
+    ],
+    "displacement": [],
+    "volume": [],
+    "backface": false
+  },
+  {
+    "name": "tree_roots_02",
+    "surface": [
+      {
+        "image": "tree_roots_02_diff.png",
+        "outputs": [
+          "Color"
+        ],
+        "nodes": [
+          "Shader Nodetree/Image Texture"
+        ]
+      },
+      {
+        "image": "tree_roots_02_nor_gl.png",
+        "outputs": [
+          "Color"
+        ],
+        "nodes": [
+          "Shader Nodetree/Image Texture.001"
+        ]
+      },
+      {
+        "image": "tree_roots_02_rough.png",
+        "outputs": [
+          "Color"
+        ],
+        "nodes": [
+          "Shader Nodetree/Image Texture.002"
+        ]
+      }
+    ],
+    "displacement": [],
+    "volume": [],
+    "backface": false
+  },
+  {
+    "name": "tree_trunk.001",
+    "surface": [],
+    "displacement": [],
+    "volume": [],
+    "backface": false
+  },
+  {
+    "name": "tree_trunk_lod_0",
+    "surface": [],
+    "displacement": [],
+    "volume": [],
+    "backface": false
+  },
+  {
+    "name": "tree_trunk_lod_1",
+    "surface": [],
+    "displacement": [],
+    "volume": [],
+    "backface": false
+  },
+  {
+    "name": "tree_trunk_proxy_lod1",
+    "surface": [],
+    "displacement": [],
+    "volume": [],
+    "backface": false
+  },
+  {
+    "name": "tree_trunk",
+    "surface": [
+      {
+        "image": "tree_trunk_diff.png",
+        "outputs": [
+          "Color"
+        ],
+        "nodes": [
+          "Shader Nodetree/Image Texture"
+        ]
+      },
+      {
+        "image": "tree_trunk_rough.png",
+        "outputs": [
+          "Color"
+        ],
+        "nodes": [
+          "Shader Nodetree/Image Texture.002"
+        ]
+      },
+      {
+        "image": "tree_trunk_nor_gl.png",
+        "outputs": [
+          "Color"
+        ],
+        "nodes": [
+          "Shader Nodetree/Image Texture.001"
+        ]
+      },
+      {
+        "image": "tree_trunk_disp.png",
+        "outputs": [
+          "Color"
+        ],
+        "nodes": [
+          "Shader Nodetree/Image Texture.003"
+        ]
+      }
+    ],
+    "displacement": [],
+    "volume": [],
+    "backface": false
+  }
+]

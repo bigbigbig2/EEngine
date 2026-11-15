@@ -3,6 +3,17 @@ id: porting/renderer
 state: current
 verifies:
   files:
+    - tools/pine-forest-pipeline/bark-normal-pilot.py
+    - tools/pine-forest-pipeline/finalize-bark-normal.py
+    - tools/pine-forest-pipeline/results-2026-11-14/bark-normal-selection-v1.json
+    - tools/pine-forest-pipeline/material-prototype-pilot.py
+    - tools/pine-forest-pipeline/needle-material.mjs
+    - engine/src/material/CanonicalMaterial.ts
+    - engine/src/material/AppearanceRuntimeInputs.ts
+    - engine/tools/offline-placement-store.mjs
+    - engine/tools/offline-instance-spool.mjs
+    - engine/tools/offline-source-image.mjs
+    - engine/tools/asset-core/src/import/GltfImporter.cpp
     - engine/src/framegraph/BufferUploadPlan.ts
     - engine/src/gpu/GeometryPageStreamingRuntime.ts
     - engine/src/gpu/GeometryResidencyPolicy.ts
@@ -3223,3 +3234,34 @@ Adapt/Local：NativeTransparency/native_transparency的旧drawIndirect几何输�
 - **Proposed port**：读取 Godot MIT `876b290332ec6f2e6d173d08162a02aa7e6ca46d` 的 `volumetric_fog_process.glsl` 及 `MODE_FOG` 前向 Beer 累积、根许可 → 拟议 FogView camera-ray RGB L/T prefix。保留本地 RGB、有限体积/高度、相函数和大气重叠语义；不能将 camera prefix 用于任意反射线，也不宣称移植整个 Godot fog 系统。
 - **Proposed port / Reference**：读取 AMD MIT `c6efa6bf7f2027b3ec94f28578bb5965eabb9e55` 的 FSR3 `reproject.h/sample.h`（Reference/LUT/Approx permutations）及 host LUT 创建代码、SSSR `classify_tiles.h` 的 base-ray/variance/copy/mirror/fallback 条件。FSR 拟选完整 LUT permutation；现有 trace 保留，SSSR 窄候选与 Base 分类融合为 Local。新的 variance-guided profile 单独设计完整 copy/denoiser/identity 适配，不冒称当前 fixed-rate 已采用。
 - **Reference only**：Unity 官方 Screen Space Shadows 原理用于全率方向光产品的结构比较，不复制 Unity 源码或扩大许可声明。硬件 gutter oct 过滤采用当前 oct 边界数学的本地数据布局适配，不借外部引擎的性能结论代替 EEngine Cost Card。
+
+<a id="pine-offline-thin-kernel-20261114"></a>
+## 2026-11-14 · Pine Forest 离线 thinning 内核实验
+
+**历史离线内核实验，未接入生产 Runtime/DAG，未纳入本次提交。** Solstice MIT，固定 `cf9b382e90d7da65563841f4b75203c228c2a499` 的 `crates/solstice-builder/src/thin.rs` 原文件（含全部6项上游测试）曾直接用于 `tools/pine-forest-pipeline/foliage-kernel/src/thin.rs`。2026-11-15 将整个实验与调用脚本移至 `.local/pine-forest/precommit-archive-2026-11-15/`，正式导出与 Cook 不依赖它。原始MIT通知随 `LICENSE-SOLSTICE` 在归档中保留；源文件经固定revision官方raw响应与本地SHA逐字节核对，身份见归档同目录source.json。Attribute/Corner/Triangle边界类型从同revision simplify.rs提取，字段和derive保持，未引入另写的简化内核。Cargo.lock冻结glam0.33.12、rustc-hash2.1.3及序列化依赖。下述调用和测试均指实验发生时的结果。
+
+实际调用闭包：`foliage_candidates.py`提取精确位置weld、每corner normal/UV和材质边界锁→本地CLI→原find_pieces（锁/8片/1/8）→原set_aside_wide_pieces（中位宽度3倍与不足8片回退）→原thin（质心bit hash、目标面累计、平面16次主轴/先短轴放大、管半径/法线径向、source映射和存活顶点位移）→保留rest、保source corner属性的候选Mesh→原型Cycles透明film alpha八方向→Native Catalog几何验收。donor6测试实际全部通过，真实草/松twig/冷杉twig已生成五档；画质结论归[Pine执行记录](../implementation/pine-forest-eengine-execution-2026-11.md)。
+
+本地适配仅序列化/容量/属性边界和源码原型工具。输入JSON限64MiB、Blender pilot顶点限262144；完整树不塞此JSON接口。rest原样保留，不执行Solstice simplify_skinned、DAG partition/quantization/0.9/0.75/target接受与累计LOD误差，因此**不是完整Solstice DAG profile或可直接发布的source优化**。target扣除保留rest且thinned目标至少1；达不到请求比例如实报告。donor error仅存活点位移，未当作删片双向距离或EEngine G5误差，也未接Exact Query。未作GPU adoption或性能提升声明；草实验不达画质门槛即否决，不凭总面积保留宣称覆盖等价。
+
+Blender调用属于既有GPL软件的外部工具调用；未复制Blender C/C++算法代码进引擎。传统B候选使用Blender5.2.2 Decimate COLLAPSE，仅作可否决对照；尚未替代既有meshoptimizer生产简化路径。
+
+## 2026-11-14 · Pine Offline输入与实例分页集成
+
+**Local glue，复用既有内核，无新算法adoption。** `GltfImporter.cpp::VisitInstanceMatrices/InspectGltfCatalog`继续直接调用已固定Nyx `bc7e5b1e51f6b3b8af4771db81ffaa714fcbe64b` 中MIT cgltf的accessor读取和world TRS/matrix组合；修改为逐行80B磁盘spool，不改稀疏/stride/meshopt视图、单位quat检查或F32矩阵规则。`offline-placement-store`→Model view→JSONL source-map→`offline-instance-spool`→既有Instance Product/Scene Release V2为本地有界I/O编排；没有引入新Runtime owner。
+
+外部图像URI/bufferView描述、源hash/lease和Range入口编排共用既有Image6 producer；原meshoptimizer MIT `9e1f07b159d3cb777f1c67ed31fc11fd117986f4`、Zstd BSD-3-Clause `f8745da6ff1ad1e7bab384bd1f9d742439278e99`、BC/RDO/coverage内核及profile保持。完整来源沿[离线数据流记录](#offline-packed-cook-20261112)与既有geometry账本，不以普通分页glue冒称算法移植。
+
+实际验收：1,114,999单EXT放置发布273块，逐F32、ID、flags核对；多Model展开、页/摘要损坏拒绝、Windows源写拒绝、恢复/取消和旧root保留合计36项不同检查最终通过。结果、原失败分类与未覆盖项归[Pine执行§8](../implementation/pine-forest-eengine-execution-2026-11.md#8-offline实例分页闭包执行结果)；不作为完整森林Cook、GPU资源或性能资格。
+
+**Pine材质试验，外部工具与现有内核复用。** Blender 5.2.2 LTS `d13f752e3b9c` / glTF I/O 5.2.40（GPL外部工具调用）的`export_ior`、`export_specular`行为由本机源码核对 → `normalize_materials.py`在JSON阶段保留明确IOR并验证镜面因子；未把其代码移植到引擎。树根数值分析参考同build Cycles `kernel/svm/hsv.h::svm_node_hsv`（Apache-2.0），只使用实测输入及简单线性增益，不移植shader。`pack-fern-material.mjs`为本地候选封装，使用既有`offline-image-resample.mjs` → Basis resampler `99f52d63aa6799cbdaecfe977111dc5ec3b31d47`（Apache-2.0）；NVTT coverage与mean-alpha、RDO BCn、Zstd均沿既有生产路径，没有新算法adoption。期望覆盖近似不等同于Cycles的完整BSDF或实际GPU hash分布，验证范围见[Pine执行§9](../implementation/pine-forest-eengine-execution-2026-11.md#9-真实材质转换与蕨类发布试验)。
+
+**2026-11-14 Pine height/normal与独立透光：Reference + Local integration，未移植Cycles BRDF。** 固定本机对应完整revision [`d13f752e3b9c4f8c261cda552b1021f8bcc0382c`](https://github.com/blender/blender/tree/d13f752e3b9c4f8c261cda552b1021f8bcc0382c)，实际读取Apache-2.0的[`scene/shader_graph.cpp::ShaderGraph::bump_from_displacement`](https://github.com/blender/blender/blob/d13f752e3b9c4f8c261cda552b1021f8bcc0382c/intern/cycles/scene/shader_graph.cpp)、[`kernel/svm/tex_coord.h::svm_node_normal_map`](https://github.com/blender/blender/blob/d13f752e3b9c4f8c261cda552b1021f8bcc0382c/intern/cycles/kernel/svm/tex_coord.h)、[`kernel/closure/bsdf.h::bump_shadowing_term`](https://github.com/blender/blender/blob/d13f752e3b9c4f8c261cda552b1021f8bcc0382c/intern/cycles/kernel/closure/bsdf.h)及`bsdf_microfacet.h`。源码原件留数据pipeline的`material-source-reference/`，只用于解释三点bump基础normal、closure normal、半球拒绝和GGX遮蔽之间的区别；**没有复制或省略其中阶段后称为EEngine移植**。普通Bump串接与NORMAL bake已实际否决，后续profile仍需独立设计。
+
+松针实际节点关系→`needle-material.mjs`的`0.4*m/max(a,1/255)`覆盖补偿候选→既有Material Product v1→原native evaluator/BRDF/VT/VSM，为本地代数转换与集成；sRGB mask、Non-Color Alpha、除法下限、clamp及6个零覆盖残差均公开。真实原型五条件Cycles对照、4,096原texel GPU数值与512²完整产品Renderer已验证，未覆盖全mip/运动、跨引擎同条件辐亮度或最终森林。源码遗漏透光demand、显式图被Standard默认参数覆盖两项属本地bugfix，不是新材质VM、Scene owner或新的图像编码器。现有native BC7/BC5、Exact Alpha、Basis、Zstd沿原固定来源；Renderer初始化使用既有明确限定的pinned Spark evaluation kernels，不改变授权边界。结果与失败归[Pine执行§10](../implementation/pine-forest-eengine-execution-2026-11.md#10-树皮与松针材质执行结果2026-11-14本模块尚未整体闭合)。
+
+**2026-11-14 Pine树皮收敛：外部工具直接复用＋本地标定，不移植Cycles。** 后续用户明确允许适度视觉简化，取消完整Cycles遮蔽复现目标。仍固定上述Blender revision：实际调用现成Bump节点（`scene/shader_nodes.cpp::BumpNode::compile`）、NormalMap节点与`bpy.ops.object.bake(type='NORMAL', uv_layer='UVMap')`，以GPL Blender外部工具执行完整选定节点／烘焙功能；本地`bark-normal-pilot.py`只负责从真实UV导数计算面积加权标定尺度、选择温和Strength及调用、存储与原型比较。`finalize-bark-normal.py`只保单张普通tangent Normal，通过现有官方glTF exporter发布；没有拷贝Blender算法进引擎，也没有宣称其bump-shadow correction被采用。读取的Cycles内核源文件仍按文件内Apache-2.0标识留参考；不混淆外部程序许可证和源码文件许可证。
+
+选定的是共享2K法线／Bump Strength=0.25的本地近似profile，接受不同枝条物理UV尺度和原Cycles亮暗响应差异；无atlas、无Runtime Height/双法线扩展。完整source-closure等价不是该profile目标。真实`pine_bark`近景／掠射／阴影及Native导入证据见[Pine执行§11](../implementation/pine-forest-eengine-execution-2026-11.md#11-树皮离线合成法线收敛结果)，不转授其它树皮、原生GPU或BC后全mip质量。BC5与VT后续仍走既有固定来源路径，本轮没有新增编码器或GPU adoption声明。
+
+**2026-11-14 Pine无水源交付：本地转换/编排及既有依赖直接调用。** 外部Blender5.2.2固定`d13f752e3b9c4f8c261cda552b1021f8bcc0382c`和随附io_scene_gltf2 5.2.40，GPL程序直接执行Render组件提取、Bump/Normal bake、曲线/染色EMIT bake和glTF exporter；没有复制Cycles内核。`extract-forest-library.py`/`export-forest-geometry.py`/`bake-forest-material-aux.py`→共享几何、2K普通normal/lookup→`assemble-forest-source.mjs`与既有Native Catalog。meshoptimizer固定`9e1f07b159d3cb777f1c67ed31fc11fd117986f4`、MIT，直接调用既有候选wrapper的`meshopt_simplifyWithAttributes`，保normal/UV权重、PreserveFolds|ErrorClamped，只选实测岩石50%；不称Solstice thinning移植。canonical filtering继续直接调用既有pinned Basis resampler（`99f52d63aa6799cbdaecfe977111dc5ec3b31d47`，Apache-2.0）完整mip链；BC/Zstd沿现有Image6 native owner。Blender图→Appearance为本地数值转换，层次BRDF单PBR混合、BOX有限UV、2D世界染色和温和normal是明确适配差异，未采用Cycles完整bump遮蔽；不会以“参考”掩盖这些质量差异。实际源输入、全部矩阵、三primitive产品→真Renderer结果及限制见[Pine执行§12](../implementation/pine-forest-eengine-execution-2026-11.md#12-无水森林cook输入交付)。VT池计数与RGB覆盖常驻修正均为本地集成缺口，不是新的来源算法adoption声明。

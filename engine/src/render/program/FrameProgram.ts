@@ -731,9 +731,11 @@ function normalizeRequest(request: FrameProgramRequest): FrameProgramRequest {
   if (
     !Number.isInteger(request.virtualTextureBanks ?? 0) ||
     (request.virtualTextureBanks ?? 0) < 0 ||
-    (request.virtualTextureBanks ?? 0) > 4
+    // One page table plus the five formats supported by imageGpuFormat:
+    // BC7 sRGB, BC7 linear, BC5, BC4 and exact R8.
+    (request.virtualTextureBanks ?? 0) > 6
   ) {
-    throw new RangeError("VT requires at most one page table and three format pools");
+    throw new RangeError("VT requires at most one page table and five format pools");
   }
   if (
     !Number.isSafeInteger(request.virtualBankCount) ||

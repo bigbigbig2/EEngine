@@ -1,0 +1,38 @@
+[
+  {
+    "edge": 4096,
+    "bc7_or_bc5_full_mips_bytes": 22369621,
+    "bc4_full_mips_bytes": 11184811,
+    "exact_r8_full_mips_bytes": 22369621,
+    "rgba8_canonical_full_mips_bytes": 89478485,
+    "vt_inner_128_page_144_area_ratio": 1.265625,
+    "note": "analytical square image before min-block padding, tail, fallback, pools, compression transport and bank spare layers"
+  },
+  {
+    "edge": 2048,
+    "bc7_or_bc5_full_mips_bytes": 5592405,
+    "bc4_full_mips_bytes": 2796203,
+    "exact_r8_full_mips_bytes": 5592405,
+    "rgba8_canonical_full_mips_bytes": 22369621,
+    "vt_inner_128_page_144_area_ratio": 1.265625,
+    "note": "analytical square image before min-block padding, tail, fallback, pools, compression transport and bank spare layers"
+  },
+  {
+    "edge": 1024,
+    "bc7_or_bc5_full_mips_bytes": 1398101,
+    "bc4_full_mips_bytes": 699051,
+    "exact_r8_full_mips_bytes": 1398101,
+    "rgba8_canonical_full_mips_bytes": 5592405,
+    "vt_inner_128_page_144_area_ratio": 1.265625,
+    "note": "analytical square image before min-block padding, tail, fallback, pools, compression transport and bank spare layers"
+  },
+  {
+    "edge": 512,
+    "bc7_or_bc5_full_mips_bytes": 349525,
+    "bc4_full_mips_bytes": 174763,
+    "exact_r8_full_mips_bytes": 349525,
+    "rgba8_canonical_full_mips_bytes": 1398101,
+    "vt_inner_128_page_144_area_ratio": 1.265625,
+    "note": "analytical square image before min-block padding, tail, fallback, pools, compression transport and bank spare layers"
+  }
+]

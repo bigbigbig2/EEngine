@@ -46,7 +46,7 @@ test("completed pipeline restores without a checkpoint or LOD reads and publishe
     await assert.rejects(readAssembledOfflineGeometry(restore), /mismatch/);
     await writeFile(join(output, "geometry-cook.json"), saved);
     const mapPath = join(output, "source-map.json"), mapSaved = await readFile(mapPath);
-    const map = JSON.parse(mapSaved); map.placements.pop();
+    const map = JSON.parse(mapSaved); map.count--;
     await writeFile(mapPath, JSON.stringify(map));
     await assert.rejects(readAssembledOfflineGeometry(restore), /placement coverage/);
     await writeFile(mapPath, mapSaved);

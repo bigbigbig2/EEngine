@@ -7,6 +7,7 @@ import {
   loadOfflineGeometryCheckpoint
 } from "./offline-geometry-checkpoint.mjs";
 import { offlineMaterialInputs } from "./offline-material-usage.mjs";
+import { verifyOfflineSourceMap } from "./offline-placement-store.mjs";
 import {
   groupOfflineGeometry,
   cohortOfflineGeometry,
@@ -151,17 +152,7 @@ export async function readAssembledOfflineGeometry({
     throw new Error("Assembled material/source dictionary mismatch");
   const modelPlacements = offlineGeometryPlacements(state.prototypes, catalog.placements);
   const sourceMap = await json(join(output, "source-map.json"));
-  const expectedMap = modelPlacements.map(({ prototype, node, ordinal }, id) => ({
-    id,
-    prototype,
-    node,
-    ordinal
-  }));
-  if (
-    sourceMap.schema !== "eengine-offline-source-map-v1" ||
-    canonicalJson(sourceMap.placements) !== canonicalJson(expectedMap)
-  )
-    throw new Error("Assembled placement coverage mismatch");
+  await verifyOfflineSourceMap(output, modelPlacements, sourceMap, signal);
   const sourceTriangles = domains.reduce((sum, d) => sum + d.task.triangles, 0);
   if (report.sourceTriangles !== sourceTriangles)
     throw new Error("Assembled source triangle coverage mismatch");

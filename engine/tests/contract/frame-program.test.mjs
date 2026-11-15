@@ -33,6 +33,16 @@ const scene = {
   environmentSource: "physical",
 };
 
+test("VT FrameGraph admits the complete image format set and rejects impossible counts", () => {
+  for (const virtualTextureBanks of [0, 4, 5, 6]) {
+    const program = buildFrameProgram({ ...scene, virtualTextureBanks });
+    assert.equal(program.request.virtualTextureBanks, virtualTextureBanks);
+  }
+  for (const virtualTextureBanks of [-1, 7, 1.5]) {
+    assert.throws(() => buildFrameProgram({ ...scene, virtualTextureBanks }), /five format pools/);
+  }
+});
+
 test("native material and VT diagnostics consume the actual Surface before reconstruction", () => {
   for (const debugView of ["base-color", "shading-normal", "roughness", "vt-wanted-mip", "vt-actual-mip", "vt-fallback", "vt-fallback-overlay", "vt-pages", "vt-page-overlay"]) {
     const program = buildFrameProgram({ ...scene, debugView });

@@ -1,0 +1,35 @@
+{
+  "status": "passed",
+  "checks": {
+    "assets": 299,
+    "prototypes": 23,
+    "prototype_component_sums_matching_main": 23,
+    "root_identity_and_f32_matrices": 881649,
+    "external_files": 98,
+    "doc_local_links": 46,
+    "frontmatter_references": 70,
+    "material_parameter_records": 31,
+    "ordinary_members": 140,
+    "alias_groups": 16,
+    "synthetic_exporter": "Attribute UV present; Apply uses VIEWPORT",
+    "synthetic_catalog": "Historical pre-fix fixture: TRS accepted; custom/capacity rejected; current pagination evidence belongs to pipeline offline-integration.json",
+    "source_blend_unchanged": true
+  },
+  "diagnostic_source_sha256": {
+    "audit_v2.py": "b58cde83e58ae674d6aecba96843d714adde7058c6166ddfaf7e65625440b6f1",
+    "inspect_render_semantics.py": "313cf1d7cfa00a98ab4f4f8d03788b18e4f3346f0ac827e236454d2616b13bd3",
+    "summarize_v2.mjs": "dd6f451a38b0c8cb3c8dc61c7f4da93da3ac0886cbd7e9ff4bc242bfe3cdfdca",
+    "summarize_semantics.mjs": "6935a91a929e987b40640e06660f866a36f11fdfb1ad8cd8d33cb3e6514a9f92",
+    "check_exporter_fixture.py": "92d3bd3de59c26ef97ea74b38a60eb7c3d3cb3620083387893f86858658d9620",
+    "inspect_importer_fixture.mjs": "f2561e8ddc2e61c279367cf628207771c0bac459dd7a085a39e0c7e15f5f7309",
+    "verify_v2.mjs": "4c4d4db4cf832605c487f6e127a668117b400349e4e352bad1dc0aaf0453f489"
+  },
+  "source_revision": "fca96b1795665dfc54b461f80f31d71f861caa90",
+  "not_run": [
+    "complete quality-selected forest conversion",
+    "whole forest Cook/export",
+    "forest WebGPU rendering",
+    "RTX2060SUPER performance"
+  ],
+  "note": "Independent audit arithmetic and documentation references; retains historical pre-fix Catalog evidence. Current prototype/reference/Offline execution is recorded separately in pipeline results; not GPU/visual qualification"
+}

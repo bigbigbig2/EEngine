@@ -7,11 +7,12 @@ import { OfflineReleaseVerificationSession } from "./offline-release-verifier.mj
 import { compileOfflineGeometry } from "./compile-offline-geometry.mjs";
 import { offlineMaterialInputs } from "./offline-material-usage.mjs";
 import { compileAssetRelease } from "./compile-asset-release.mjs";
-import { open, readFile, writeFile, mkdir, rename, unlink } from "node:fs/promises";
+import { readFile, writeFile, mkdir, rename, unlink } from "node:fs/promises";
 import { createHash } from "node:crypto";
 import { spawn } from "node:child_process";
 import { resolve, relative, dirname, join } from "node:path";
-import { fileURLToPath } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
+import { readOfflineSourceImage } from "./offline-source-image.mjs";
 import { verifyTestBuild } from "../../tools/test-build.mjs";
 import { prepareOfflineImage } from "./offline-image-canonical.mjs";
 import { optimizeImage } from "./extreme-web-asset/optimize.mjs";
@@ -20,8 +21,6 @@ import { offlineCookBudget } from "./offline-cook-budget.mjs";
 import { bcPageAnchors, qualityAnchors } from "./extreme-web-asset/native-profiles.mjs";
 import { createOfflineEvaluator } from "./extreme-web-asset/evaluation-host.mjs";
 import {
-  MATERIAL_TEXTURE_PROPERTIES,
-  materialTextureSemantic,
   materialTextureLeaves,
   materialExactAlphaLeaves
 } from "../.test-dist/assets/PcMaterialTextures.js";
@@ -52,26 +51,10 @@ const run = (command, args, onLine = () => {}) =>
   });
 const log = (value) => console.log(JSON.stringify({ time: new Date().toISOString(), ...value }));
 
-async function range(path, offset, length) {
-  const file = await open(path, "r");
-  try {
-    const bytes = Buffer.alloc(length);
-    let read = 0;
-    while (read < length) {
-      const result = await file.read(bytes, read, length - read, offset + read);
-      if (!result.bytesRead) throw new Error("Unexpected GLB EOF");
-      read += result.bytesRead;
-    }
-    return bytes;
-  } finally {
-    await file.close();
-  }
-}
-
 async function textureTask(taskPath) {
   const task = await json(taskPath);
   const started = performance.now();
-  const encoded = await range(task.source, task.offset, task.length);
+  const encoded = await readOfflineSourceImage(task.imageSource);
   const sourceReadMs = performance.now() - started;
   const canonicalStarted = performance.now();
   const { inputs, semantic, provided, canonicalToolHash } = await prepareOfflineImage(task, encoded);
@@ -150,43 +133,25 @@ async function textureTask(taskPath) {
   log({ phase: "image", image: task.imageIndex, bytes: result.bytes.length });
 }
 
-async function cookScene(
-  input,
-  output,
-  workers,
-  tiled = false,
-  publishOnly = false,
-  cookMode = "search",
-  geometryBudgets = {}
-) {
+export async function cookOfflineScene(options) {
+  const input = resolve(options.input), output = resolve(options.output);
+  const { workers = 4, tiled = false, publishOnly = false, cookMode = "search", signal,
+    catalog: borrowedCatalog, ...geometryBudgets } = options;
+  if (!["fixed", "search"].includes(cookMode)) throw new Error("Offline image Cook mode must be fixed or search");
+  signal?.throwIfAborted();
   await verifyTestBuild(root);
   const started = performance.now();
   const budget = offlineCookBudget(workers);
   await mkdir(output, { recursive: true });
-  const header = await range(input, 0, 20);
-  if (
-    header.readUInt32LE(0) !== 0x46546c67 ||
-    header.readUInt32LE(4) !== 2 ||
-    header.readUInt32LE(16) !== 0x4e4f534a
-  ) {
-    throw new Error("Expected GLB2 JSON chunk");
-  }
-  const sourceBytes = header.readUInt32LE(8);
-  const jsonLength = header.readUInt32LE(12);
-  const catalog = await readOfflineCatalog(input);
-  const verificationSession = new OfflineReleaseVerificationSession();
+  const catalog = borrowedCatalog ?? await readOfflineCatalog(input, options);
+  const verificationSession = new OfflineReleaseVerificationSession(options.cooker);
   try {
   const document = catalog.document;
-  if (header.readUInt32LE(8) !== catalog.sourceBytes)
-    throw new Error("Source changed before catalog admission");
+  const sourceBytes = catalog.sourceBytes;
   const selected = {
     sceneIndex: catalog.scene,
     meshes: [...new Set(catalog.tasks.map((task) => task.mesh))]
   };
-  const binHeader = await range(input, 20 + jsonLength, 8);
-  if (binHeader.readUInt32LE(4) !== 0x004e4942 || document.buffers?.length !== 1)
-    throw new Error("Expected one embedded GLB buffer");
-  const binOffset = 28 + jsonLength;
   const sourceHash = catalog.sourceHash;
   log({ phase: "catalog", sourceBytes, sourceHash });
 
@@ -210,19 +175,15 @@ async function cookScene(
     const result = {};
     const live = new Set(materialTextureLeaves(material));
     const exact = new Set(materialExactAlphaLeaves(material));
-    for (const property of MATERIAL_TEXTURE_PROPERTIES) {
-      const texture = material[property];
+    for (const sourceBinding of materialInputs.textureBindings[index]) {
+      const { key: property, texture, semantic } = sourceBinding;
       if (!texture || !live.has(texture)) continue;
       const textureIndex = textureIndices.get(texture);
       const imageIndex = gltfTextureSourceIndex(document.textures[textureIndex], sourceImages.length);
-      const image = document.images[imageIndex];
-      if (document.textures[textureIndex].extensions?.KHR_texture_basisu && image.mimeType !== "image/ktx2")
+      const imageSource = catalog.imageSources[imageIndex];
+      if (!imageSource) throw new Error("Texture references a missing source image");
+      if (document.textures[textureIndex].extensions?.KHR_texture_basisu && imageSource.mimeType !== "image/ktx2")
         throw new Error("KHR_texture_basisu source must use image/ktx2");
-      if (!["image/png", "image/jpeg", "image/webp", "image/ktx2"].includes(image.mimeType))
-        throw new Error(`Unsupported offline image decoder: ${image.mimeType}`);
-      if (image.bufferView === undefined) throw new Error("Expected embedded image");
-      const view = document.bufferViews[image.bufferView];
-      const semantic = materialTextureSemantic(property);
 
       const options = {
         semantic,
@@ -233,6 +194,7 @@ async function cookScene(
         addressU: ["clamp-to-edge", "repeat", "mirror-repeat"][texture.wrapS],
         addressV: ["clamp-to-edge", "repeat", "mirror-repeat"][texture.wrapT]
       };
+      const virtual = tiled && !sourceBinding.residentPrimary;
       if (exact.has(texture) && property === "texture_albedo" &&
           sourceMaterials[index].extras?.eengineFoliage?.preserveCoverage === true) {
         if (material.diffuse_color.a !== 1) throw new Error("Foliage coverage requires alpha factor one");
@@ -247,6 +209,7 @@ async function cookScene(
         JSON.stringify([
           imageIndex,
           { semantic: options.semantic, exactAlpha: options.exactAlpha, channelMask: options.channelMask,
+            virtual,
             ...(tiled ? { addressU: options.addressU, addressV: options.addressV } : {}),
             ...(options.coverageProfile ? { coverageProfile: options.coverageProfile } : {}),
             ...(options.colorEncoding ? { colorEncoding: options.colorEncoding } : {}) }
@@ -255,23 +218,21 @@ async function cookScene(
       const uri = `textures/${key}/directory.json`;
       if (!tasks.has(key)) {
         tasks.set(key, {
-          source: input,
-          offset: binOffset + (view.byteOffset ?? 0),
-          length: view.byteLength,
+          imageSource,
           imageIndex,
-          mimeType: image.mimeType,
+          mimeType: imageSource.mimeType,
           options,
           output: join(output, uri),
-          // The canonical glTF graph reads alpha independently: RGB may be
-          // virtual while its exact alpha plane remains fully resident.
-          virtual: tiled,
+          // RGB dependencies of coverage/UV require the primary plane;
+          // alpha-only dependencies continue to use the exact resident R8.
+          virtual,
           quality: process.env.EENGINE_IMAGE_QUALITY ?? "high",
           cookMode,
           bcThreads: budget.bcThreads,
           trace: demandTraces[key] ?? null
         });
       }
-      result[property] = { textureIndex, uri };
+      result[property] = { textureIndex, uri, decode: sourceBinding.decode };
     }
     return result;
   });
@@ -285,7 +246,8 @@ async function cookScene(
     output,
     catalog,
     materialInputs,
-    ...geometryBudgets
+    ...geometryBudgets,
+    signal
   });
   log({ phase: "geometry", state: "ready", jobs: geometryReceipt.jobs.length });
   const list = [...tasks.entries()];
@@ -293,20 +255,22 @@ async function cookScene(
     completed = 0;
   log({ phase: "textures", state: "cooking", tasks: list.length, sourceImages: cookedImages.size, workers, budget });
   let textureFailure;
-  if (!publishOnly)
-    await Promise.all(
+  if (!publishOnly) {
+    const outcomes = await Promise.allSettled(
       Array.from({ length: workers }, async (_, slot) => {
         const worker = new OfflineTextureWorker(self);
         try {
           const scratch = join(output, ".scratch", String(process.pid), String(slot));
           await mkdir(scratch, { recursive: true });
           while (!textureFailure && next < list.length) {
+            signal?.throwIfAborted();
             const [key, task] = list[next++];
             const path = join(scratch, "task.json");
             await mkdir(dirname(task.output), { recursive: true });
             await writeJson(path, task);
             try {
               await worker.run(path);
+              signal?.throwIfAborted();
             } catch (error) {
               textureFailure ??= error;
               return;
@@ -334,13 +298,20 @@ async function cookScene(
         }
       })
     );
+    // Drain every admitted worker before the task closes its immutable source
+    // lease. An aborted/failed sibling cannot leave another worker reading a
+    // source that has already become writable again.
+    for (const outcome of outcomes)
+      if (outcome.status === "rejected") textureFailure ??= outcome.reason;
+  }
   if (textureFailure) throw textureFailure;
+  signal?.throwIfAborted();
   const receipts = await Promise.all([...tasks.values()].map((task) => json(task.output + ".receipt.json")));
   for (let index = 0; index < list.length; index++) {
     const task = list[index][1],
       receipt = receipts[index];
     if (
-      receipt.encodedHash !== hash(await range(input, task.offset, task.length)) ||
+      receipt.encodedHash !== hash(await readOfflineSourceImage(task.imageSource)) ||
       receipt.directory.quality !== task.quality ||
       receipt.directory.planes[0].mode !== (task.virtual ? "virtual" : "resident")
     ) {
@@ -408,6 +379,8 @@ async function cookScene(
     source: {
       path: input,
       bytes: sourceBytes,
+      rootBytes: catalog.rootBytes,
+      snapshot: catalog.sourceSnapshot,
       sha256: sourceHash,
       triangles,
       scene: selected.sceneIndex,
@@ -456,17 +429,10 @@ async function cookScene(
       const index = list.findIndex(
         ([, task]) => relative(output, task.output).replaceAll("\\", "/") === binding.uri
       );
-      const texture = materials[materialIndex][property];
+      const texture = materialInputs.textureBindings[materialIndex].find((source) => source.key === property).texture;
       let images = textureProducts.get(texture);
       if (!images) textureProducts.set(texture, (images = new Map()));
-      const decode =
-        property === "texture_albedo" ||
-        property === "texture_specular_color" ||
-        property === "texture_emissive"
-          ? "srgb-rgb"
-          : property === "texture_specular"
-            ? "linear-alpha"
-            : "linear-rgb";
+      const decode = binding.decode;
       const existing = images.get(decode);
       if (existing && existing !== receipts[index].identity)
         throw new Error("Same source/decode requires an explicit union image profile");
@@ -475,6 +441,11 @@ async function cookScene(
   }
   const release = await compileAssetRelease({
     verificationSession,
+    signal,
+    cas: options.cas,
+    layout: options.layout,
+    publicationConcurrency: options.publicationConcurrency,
+    onProgress: options.onProgress,
     output,
     compiled: geometryReceipt,
     catalog,
@@ -494,7 +465,7 @@ async function cookScene(
     blobs: release.rows.length,
     shards: release.shards.length
   });
-  const size = await writeAssetSizeReport(output, { producerEvidence: geometryReceipt, verificationSession });
+  const size = await writeAssetSizeReport(output, { producerEvidence: geometryReceipt, verificationSession, signal });
   log({
     phase: "complete",
     output,
@@ -504,10 +475,11 @@ async function cookScene(
   });
   } finally {
     await verificationSession.close();
-    await catalog.close();
+    if (!borrowedCatalog) await catalog.close();
   }
 }
 
+if (process.argv[1] && import.meta.url === pathToFileURL(resolve(process.argv[1])).href) {
 try {
   if (process.argv[2] === "--texture-worker") {
     let busy = false;
@@ -570,17 +542,16 @@ try {
                 })
           };
     if (!Number.isInteger(workers) || workers < 1 || workers > 8) throw new Error("Workers must be 1..8");
-    await cookScene(
-      input,
-      output,
-      workers,
-      process.argv.includes("--vt"),
-      process.argv.includes("--publish-only"),
-      process.argv.includes("--fixed") ? "fixed" : "search",
-      geometryBudgets
-    );
+    const abort = new AbortController();
+    process.once("SIGINT", () => abort.abort());
+    process.once("SIGTERM", () => abort.abort());
+    await cookOfflineScene({ input, output, workers,
+      tiled: process.argv.includes("--vt"), publishOnly: process.argv.includes("--publish-only"),
+      cookMode: process.argv.includes("--fixed") ? "fixed" : "search", signal: abort.signal,
+      ...geometryBudgets });
   }
 } catch (error) {
   console.error(error.stack ?? error);
   process.exitCode = 1;
+}
 }

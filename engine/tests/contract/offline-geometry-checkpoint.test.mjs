@@ -89,7 +89,7 @@ test("checkpoint assembly matches fresh native packs without source semantic reh
   });
   assert.deepEqual(resumed.packs, baseline.packs);
   assert.deepEqual(resumed.prototypes, baseline.prototypes);
-  assert.deepEqual(resumed.modelPlacements, baseline.modelPlacements);
+  assert.deepEqual(await Array.fromAsync(resumed.modelPlacements), await Array.fromAsync(baseline.modelPlacements));
   assert.ok(resumed.jobs.every((job) => job.importExecutions === 0 && job.lodExecutions === 0));
   assert.ok(events.some((event) => event.stage === "verify-lod" && event.complete));
   assert.ok(events.some((event) => event.phase === "assemble" && event.completed === event.total));
@@ -223,7 +223,7 @@ test("two Native assembly tasks overlap and preserve serial pack bytes and produ
   assert.ok(maxActive >= 2, "Native assembly work must actually overlap");
   assert.deepEqual(parallel.packs, serial.packs);
   assert.deepEqual(parallel.prototypes, serial.prototypes);
-  assert.deepEqual(parallel.modelPlacements, serial.modelPlacements);
+  assert.deepEqual(await Array.fromAsync(parallel.modelPlacements), await Array.fromAsync(serial.modelPlacements));
   const parallelStore = new AssetCompilerStore(parallelCas), serialStore = new AssetCompilerStore(cas);
   for (const pack of parallel.packs)
     assert.deepEqual(

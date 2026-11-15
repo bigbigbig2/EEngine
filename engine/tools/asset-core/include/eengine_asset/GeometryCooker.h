@@ -184,7 +184,7 @@ struct GltfImportSelection {
 };
 
 /** Metadata and instance accessors only; geometry views are described as spans. */
-std::string InspectGltfCatalog(const std::string& path);
+std::string InspectGltfCatalog(const std::string& path, const std::string& placementPath);
 ImportedSceneV4 ImportGltfPlacements(const std::string& path);
 /** Between-task trim; no accessor may hold a view while this runs. */
 void TrimGltfSourceSession(const std::string& path);

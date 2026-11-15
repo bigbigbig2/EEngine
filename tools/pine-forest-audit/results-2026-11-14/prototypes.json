@@ -1,0 +1,656 @@
+[
+  {
+    "object": "fir_sapling_medium_a",
+    "placements": 257,
+    "triangles": 966964,
+    "vertices": 1116507,
+    "materials": [
+      "fir_bark",
+      "fir_twig",
+      "fir_dead_branches"
+    ],
+    "texture_bytes": 99871281,
+    "bounds_metres": [
+      4.945972204208374,
+      5.75092887878418,
+      8.978325560688972
+    ],
+    "pre_final_realize_mesh_placements": 281,
+    "pre_final_realize_unique_component_triangles": 34568,
+    "independently_evaluated_component_sum": 966964,
+    "matches_main_scene": true,
+    "material_triangles": {
+      "fir_bark": 14086,
+      "fir_twig": 951986,
+      "fir_dead_branches": 892
+    },
+    "needle_vs_twig_geometry_split": "unknown_materials_combine_both",
+    "source_profile": "Render; component diagnostic only bypasses final Realize; source file never saved"
+  },
+  {
+    "object": "fir_sapling_medium_b",
+    "placements": 228,
+    "triangles": 594144,
+    "vertices": 687056,
+    "materials": [
+      "fir_bark",
+      "fir_twig",
+      "fir_dead_branches"
+    ],
+    "texture_bytes": 99871281,
+    "bounds_metres": [
+      4.088578581809998,
+      4.661808013916016,
+      7.977866321802139
+    ],
+    "pre_final_realize_mesh_placements": 181,
+    "pre_final_realize_unique_component_triangles": 27648,
+    "independently_evaluated_component_sum": 594144,
+    "matches_main_scene": true,
+    "material_triangles": {
+      "fir_bark": 7166,
+      "fir_twig": 586086,
+      "fir_dead_branches": 892
+    },
+    "needle_vs_twig_geometry_split": "unknown_materials_combine_both",
+    "source_profile": "Render; component diagnostic only bypasses final Realize; source file never saved"
+  },
+  {
+    "object": "fir_sapling_medium_c",
+    "placements": 263,
+    "triangles": 603791,
+    "vertices": 698173,
+    "materials": [
+      "fir_bark",
+      "fir_twig",
+      "fir_dead_branches"
+    ],
+    "texture_bytes": 99871281,
+    "bounds_metres": [
+      4.028678894042969,
+      4.738341331481934,
+      6.070135071873665
+    ],
+    "pre_final_realize_mesh_placements": 184,
+    "pre_final_realize_unique_component_triangles": 27790,
+    "independently_evaluated_component_sum": 603791,
+    "matches_main_scene": true,
+    "material_triangles": {
+      "fir_bark": 7308,
+      "fir_twig": 595591,
+      "fir_dead_branches": 892
+    },
+    "needle_vs_twig_geometry_split": "unknown_materials_combine_both",
+    "source_profile": "Render; component diagnostic only bypasses final Realize; source file never saved"
+  },
+  {
+    "object": "fir_sapling_small_01",
+    "placements": 268,
+    "triangles": 157402,
+    "vertices": 185662,
+    "materials": [
+      "fir_sapling_branches",
+      "fir_twig"
+    ],
+    "texture_bytes": 99871281,
+    "bounds_metres": [
+      0.8611465692520142,
+      0.8222370147705078,
+      1.300737977027893
+    ],
+    "pre_final_realize_mesh_placements": 1,
+    "pre_final_realize_unique_component_triangles": 157402,
+    "independently_evaluated_component_sum": 157402,
+    "matches_main_scene": true,
+    "material_triangles": {
+      "fir_sapling_branches": 546,
+      "fir_twig": 156856
+    },
+    "needle_vs_twig_geometry_split": "unknown_materials_combine_both",
+    "source_profile": "Render; component diagnostic only bypasses final Realize; source file never saved"
+  },
+  {
+    "object": "fir_sapling_small_02",
+    "placements": 292,
+    "triangles": 150876,
+    "vertices": 178013,
+    "materials": [
+      "fir_sapling_branches",
+      "fir_twig"
+    ],
+    "texture_bytes": 99871281,
+    "bounds_metres": [
+      0.6399109959602356,
+      0.8175601959228516,
+      0.9515935136005282
+    ],
+    "pre_final_realize_mesh_placements": 1,
+    "pre_final_realize_unique_component_triangles": 150876,
+    "independently_evaluated_component_sum": 150876,
+    "matches_main_scene": true,
+    "material_triangles": {
+      "fir_sapling_branches": 510,
+      "fir_twig": 150366
+    },
+    "needle_vs_twig_geometry_split": "unknown_materials_combine_both",
+    "source_profile": "Render; component diagnostic only bypasses final Realize; source file never saved"
+  },
+  {
+    "object": "fir_sapling_small_03",
+    "placements": 296,
+    "triangles": 124743,
+    "vertices": 147109,
+    "materials": [
+      "fir_sapling_branches",
+      "fir_twig"
+    ],
+    "texture_bytes": 99871281,
+    "bounds_metres": [
+      0.6221894025802612,
+      0.6340045928955078,
+      0.7357000019401312
+    ],
+    "pre_final_realize_mesh_placements": 1,
+    "pre_final_realize_unique_component_triangles": 124743,
+    "independently_evaluated_component_sum": 124743,
+    "matches_main_scene": true,
+    "material_triangles": {
+      "fir_sapling_branches": 384,
+      "fir_twig": 124359
+    },
+    "needle_vs_twig_geometry_split": "unknown_materials_combine_both",
+    "source_profile": "Render; component diagnostic only bypasses final Realize; source file never saved"
+  },
+  {
+    "object": "pine_01",
+    "placements": 51,
+    "triangles": 6436161,
+    "vertices": 6268823,
+    "materials": [
+      "pine_bark",
+      "pine_trunk_01",
+      "pine_twig",
+      "pine_dead_branches"
+    ],
+    "texture_bytes": 196812725,
+    "bounds_metres": [
+      8.485389471054077,
+      8.807207107543945,
+      20.826359823346138
+    ],
+    "pre_final_realize_mesh_placements": 1773,
+    "pre_final_realize_unique_component_triangles": 133568,
+    "independently_evaluated_component_sum": 6436161,
+    "matches_main_scene": true,
+    "material_triangles": {
+      "pine_bark": 23170,
+      "pine_trunk_01": 84308,
+      "pine_twig": 6326377,
+      "pine_dead_branches": 2306
+    },
+    "needle_vs_twig_geometry_split": "unknown_materials_combine_both",
+    "source_profile": "Render; component diagnostic only bypasses final Realize; source file never saved"
+  },
+  {
+    "object": "pine_02",
+    "placements": 52,
+    "triangles": 4112440,
+    "vertices": 3993937,
+    "materials": [
+      "pine_bark",
+      "pine_trunk_02",
+      "pine_twig",
+      "pine_dead_branches"
+    ],
+    "texture_bytes": 190991551,
+    "bounds_metres": [
+      7.412644386291504,
+      6.961843490600586,
+      14.30927312374115
+    ],
+    "pre_final_realize_mesh_placements": 1138,
+    "pre_final_realize_unique_component_triangles": 119104,
+    "independently_evaluated_component_sum": 4112440,
+    "matches_main_scene": true,
+    "material_triangles": {
+      "pine_bark": 14238,
+      "pine_trunk_02": 78776,
+      "pine_twig": 4017120,
+      "pine_dead_branches": 2306
+    },
+    "needle_vs_twig_geometry_split": "unknown_materials_combine_both",
+    "source_profile": "Render; component diagnostic only bypasses final Realize; source file never saved"
+  },
+  {
+    "object": "pine_03",
+    "placements": 52,
+    "triangles": 5698270,
+    "vertices": 5563987,
+    "materials": [
+      "pine_bark",
+      "pine_trunk_03",
+      "pine_twig",
+      "pine_dead_branches"
+    ],
+    "texture_bytes": 198401438,
+    "bounds_metres": [
+      7.3702216148376465,
+      7.630619049072266,
+      17.545574247837067
+    ],
+    "pre_final_realize_mesh_placements": 1583,
+    "pre_final_realize_unique_component_triangles": 92748,
+    "independently_evaluated_component_sum": 5698270,
+    "matches_main_scene": true,
+    "material_triangles": {
+      "pine_bark": 20390,
+      "pine_trunk_03": 46268,
+      "pine_twig": 5629306,
+      "pine_dead_branches": 2306
+    },
+    "needle_vs_twig_geometry_split": "unknown_materials_combine_both",
+    "source_profile": "Render; component diagnostic only bypasses final Realize; source file never saved"
+  },
+  {
+    "object": "pine_04",
+    "placements": 59,
+    "triangles": 6689675,
+    "vertices": 6518252,
+    "materials": [
+      "pine_bark",
+      "pine_trunk_04",
+      "pine_twig",
+      "pine_dead_branches"
+    ],
+    "texture_bytes": 196812725,
+    "bounds_metres": [
+      8.341439247131348,
+      8.50918960571289,
+      17.222229078412056
+    ],
+    "pre_final_realize_mesh_placements": 1843,
+    "pre_final_realize_unique_component_triangles": 132642,
+    "independently_evaluated_component_sum": 6689675,
+    "matches_main_scene": true,
+    "material_triangles": {
+      "pine_bark": 23740,
+      "pine_trunk_04": 82812,
+      "pine_twig": 6580817,
+      "pine_dead_branches": 2306
+    },
+    "needle_vs_twig_geometry_split": "unknown_materials_combine_both",
+    "source_profile": "Render; component diagnostic only bypasses final Realize; source file never saved"
+  },
+  {
+    "object": "pine_05",
+    "placements": 52,
+    "triangles": 7758811,
+    "vertices": 7567905,
+    "materials": [
+      "pine_bark",
+      "pine_trunk_02",
+      "pine_twig",
+      "pine_dead_branches"
+    ],
+    "texture_bytes": 190991551,
+    "bounds_metres": [
+      8.467540740966797,
+      8.002239227294922,
+      20.19392102956772
+    ],
+    "pre_final_realize_mesh_placements": 2138,
+    "pre_final_realize_unique_component_triangles": 132504,
+    "independently_evaluated_component_sum": 7758811,
+    "matches_main_scene": true,
+    "material_triangles": {
+      "pine_bark": 27638,
+      "pine_trunk_02": 78776,
+      "pine_twig": 7650091,
+      "pine_dead_branches": 2306
+    },
+    "needle_vs_twig_geometry_split": "unknown_materials_combine_both",
+    "source_profile": "Render; component diagnostic only bypasses final Realize; source file never saved"
+  },
+  {
+    "object": "pine_sapling_medium_a",
+    "placements": 158,
+    "triangles": 2566218,
+    "vertices": 2516093,
+    "materials": [
+      "pine_bark",
+      "pine_twig",
+      "pine_dead_branches"
+    ],
+    "texture_bytes": 122064537,
+    "bounds_metres": [
+      5.442337274551392,
+      5.174217224121094,
+      11.82392255961895
+    ],
+    "pre_final_realize_mesh_placements": 691,
+    "pre_final_realize_unique_component_triangles": 39098,
+    "independently_evaluated_component_sum": 2566218,
+    "matches_main_scene": true,
+    "material_triangles": {
+      "pine_bark": 11390,
+      "pine_twig": 2552441,
+      "pine_dead_branches": 2387
+    },
+    "needle_vs_twig_geometry_split": "unknown_materials_combine_both",
+    "source_profile": "Render; component diagnostic only bypasses final Realize; source file never saved"
+  },
+  {
+    "object": "pine_sapling_medium_b",
+    "placements": 178,
+    "triangles": 1822953,
+    "vertices": 1787435,
+    "materials": [
+      "pine_bark",
+      "pine_twig",
+      "pine_dead_branches"
+    ],
+    "texture_bytes": 122064537,
+    "bounds_metres": [
+      5.023766994476318,
+      4.848369598388672,
+      9.694063872098923
+    ],
+    "pre_final_realize_mesh_placements": 496,
+    "pre_final_realize_unique_component_triangles": 36386,
+    "independently_evaluated_component_sum": 1822953,
+    "matches_main_scene": true,
+    "material_triangles": {
+      "pine_bark": 8678,
+      "pine_twig": 1811888,
+      "pine_dead_branches": 2387
+    },
+    "needle_vs_twig_geometry_split": "unknown_materials_combine_both",
+    "source_profile": "Render; component diagnostic only bypasses final Realize; source file never saved"
+  },
+  {
+    "object": "pine_sapling_medium_c",
+    "placements": 155,
+    "triangles": 1480781,
+    "vertices": 1451328,
+    "materials": [
+      "pine_bark",
+      "pine_twig",
+      "pine_dead_branches"
+    ],
+    "texture_bytes": 122064537,
+    "bounds_metres": [
+      4.044949531555176,
+      3.7248992919921875,
+      6.983651280403137
+    ],
+    "pre_final_realize_mesh_placements": 426,
+    "pre_final_realize_unique_component_triangles": 32828,
+    "independently_evaluated_component_sum": 1480781,
+    "matches_main_scene": true,
+    "material_triangles": {
+      "pine_bark": 6882,
+      "pine_twig": 1472720,
+      "pine_dead_branches": 1179
+    },
+    "needle_vs_twig_geometry_split": "unknown_materials_combine_both",
+    "source_profile": "Render; component diagnostic only bypasses final Realize; source file never saved"
+  },
+  {
+    "object": "pine_sapling_small_a",
+    "placements": 71,
+    "triangles": 142506,
+    "vertices": 145446,
+    "materials": [
+      "pine_bark",
+      "pine_twig"
+    ],
+    "texture_bytes": 122064537,
+    "bounds_metres": [
+      0.7876737117767334,
+      0.7274208068847656,
+      1.2989574084058404
+    ],
+    "pre_final_realize_mesh_placements": 1,
+    "pre_final_realize_unique_component_triangles": 142506,
+    "independently_evaluated_component_sum": 142506,
+    "matches_main_scene": true,
+    "material_triangles": {
+      "pine_bark": 540,
+      "pine_twig": 141966
+    },
+    "needle_vs_twig_geometry_split": "unknown_materials_combine_both",
+    "source_profile": "Render; component diagnostic only bypasses final Realize; source file never saved"
+  },
+  {
+    "object": "pine_sapling_small_b",
+    "placements": 99,
+    "triangles": 122235,
+    "vertices": 124752,
+    "materials": [
+      "pine_bark",
+      "pine_twig"
+    ],
+    "texture_bytes": 122064537,
+    "bounds_metres": [
+      0.5287612676620483,
+      0.7303466796875,
+      1.0456083105527796
+    ],
+    "pre_final_realize_mesh_placements": 1,
+    "pre_final_realize_unique_component_triangles": 122235,
+    "independently_evaluated_component_sum": 122235,
+    "matches_main_scene": true,
+    "material_triangles": {
+      "pine_bark": 486,
+      "pine_twig": 121749
+    },
+    "needle_vs_twig_geometry_split": "unknown_materials_combine_both",
+    "source_profile": "Render; component diagnostic only bypasses final Realize; source file never saved"
+  },
+  {
+    "object": "pine_sapling_small_c",
+    "placements": 73,
+    "triangles": 133403,
+    "vertices": 136017,
+    "materials": [
+      "pine_bark",
+      "pine_twig"
+    ],
+    "texture_bytes": 122064537,
+    "bounds_metres": [
+      0.5127859115600586,
+      0.5799655914306641,
+      0.9613255789154209
+    ],
+    "pre_final_realize_mesh_placements": 1,
+    "pre_final_realize_unique_component_triangles": 133403,
+    "independently_evaluated_component_sum": 133403,
+    "matches_main_scene": true,
+    "material_triangles": {
+      "pine_bark": 528,
+      "pine_twig": 132875
+    },
+    "needle_vs_twig_geometry_split": "unknown_materials_combine_both",
+    "source_profile": "Render; component diagnostic only bypasses final Realize; source file never saved"
+  },
+  {
+    "object": "silver_fir_01",
+    "placements": 45,
+    "triangles": 7278064,
+    "vertices": 8421054,
+    "materials": [
+      "fir_bark",
+      "pine_trunk_01.001",
+      "fir_twig",
+      "fir_dead_branches"
+    ],
+    "texture_bytes": 174619469,
+    "bounds_metres": [
+      6.575859546661377,
+      6.736198425292969,
+      19.283572107553482
+    ],
+    "pre_final_realize_mesh_placements": 1726,
+    "pre_final_realize_unique_component_triangles": 123498,
+    "independently_evaluated_component_sum": 7278064,
+    "matches_main_scene": true,
+    "material_triangles": {
+      "fir_bark": 21192,
+      "pine_trunk_01.001": 84308,
+      "fir_twig": 7170108,
+      "fir_dead_branches": 2456
+    },
+    "needle_vs_twig_geometry_split": "unknown_materials_combine_both",
+    "source_profile": "Render; component diagnostic only bypasses final Realize; source file never saved"
+  },
+  {
+    "object": "silver_fir_02",
+    "placements": 54,
+    "triangles": 3920129,
+    "vertices": 4502274,
+    "materials": [
+      "fir_bark",
+      "fir_trunk_01",
+      "fir_twig",
+      "fir_dead_branches"
+    ],
+    "texture_bytes": 168798295,
+    "bounds_metres": [
+      6.0144007205963135,
+      6.041279077529907,
+      14.516803354024887
+    ],
+    "pre_final_realize_mesh_placements": 1033,
+    "pre_final_realize_unique_component_triangles": 108828,
+    "independently_evaluated_component_sum": 3920129,
+    "matches_main_scene": true,
+    "material_triangles": {
+      "fir_bark": 9426,
+      "fir_trunk_01": 78776,
+      "fir_twig": 3829471,
+      "fir_dead_branches": 2456
+    },
+    "needle_vs_twig_geometry_split": "unknown_materials_combine_both",
+    "source_profile": "Render; component diagnostic only bypasses final Realize; source file never saved"
+  },
+  {
+    "object": "silver_fir_03",
+    "placements": 53,
+    "triangles": 4349198,
+    "vertices": 5022432,
+    "materials": [
+      "fir_bark",
+      "fir_trunk_03",
+      "fir_twig",
+      "fir_dead_branches"
+    ],
+    "texture_bytes": 176208182,
+    "bounds_metres": [
+      5.4859724044799805,
+      5.967400789260864,
+      16.83197173476219
+    ],
+    "pre_final_realize_mesh_placements": 1153,
+    "pre_final_realize_unique_component_triangles": 77410,
+    "independently_evaluated_component_sum": 4349198,
+    "matches_main_scene": true,
+    "material_triangles": {
+      "fir_bark": 10516,
+      "fir_trunk_03": 46268,
+      "fir_twig": 4289958,
+      "fir_dead_branches": 2456
+    },
+    "needle_vs_twig_geometry_split": "unknown_materials_combine_both",
+    "source_profile": "Render; component diagnostic only bypasses final Realize; source file never saved"
+  },
+  {
+    "object": "silver_fir_04",
+    "placements": 66,
+    "triangles": 3985750,
+    "vertices": 4576003,
+    "materials": [
+      "fir_bark",
+      "pine_trunk_02.001",
+      "fir_twig",
+      "fir_dead_branches"
+    ],
+    "texture_bytes": 174619469,
+    "bounds_metres": [
+      5.72686767578125,
+      6.164774417877197,
+      15.589152306318283
+    ],
+    "pre_final_realize_mesh_placements": 1037,
+    "pre_final_realize_unique_component_triangles": 113757,
+    "independently_evaluated_component_sum": 3985750,
+    "matches_main_scene": true,
+    "material_triangles": {
+      "fir_bark": 10360,
+      "pine_trunk_02.001": 82812,
+      "fir_twig": 3891004,
+      "fir_dead_branches": 1574
+    },
+    "needle_vs_twig_geometry_split": "unknown_materials_combine_both",
+    "source_profile": "Render; component diagnostic only bypasses final Realize; source file never saved"
+  },
+  {
+    "object": "silver_fir_05",
+    "placements": 50,
+    "triangles": 1013621,
+    "vertices": 1130862,
+    "materials": [
+      "fir_bark",
+      "fir_trunk_01",
+      "fir_twig",
+      "fir_dead_branches"
+    ],
+    "texture_bytes": 168798295,
+    "bounds_metres": [
+      6.056591033935547,
+      5.382101535797119,
+      18.507222831249237
+    ],
+    "pre_final_realize_mesh_placements": 504,
+    "pre_final_realize_unique_component_triangles": 101548,
+    "independently_evaluated_component_sum": 1013621,
+    "matches_main_scene": true,
+    "material_triangles": {
+      "fir_bark": 13662,
+      "fir_trunk_01": 78776,
+      "fir_twig": 919395,
+      "fir_dead_branches": 1788
+    },
+    "needle_vs_twig_geometry_split": "unknown_materials_combine_both",
+    "source_profile": "Render; component diagnostic only bypasses final Realize; source file never saved"
+  },
+  {
+    "object": "silver_fir_06",
+    "placements": 51,
+    "triangles": 873671,
+    "vertices": 990540,
+    "materials": [
+      "fir_bark",
+      "fir_trunk_03",
+      "fir_twig",
+      "fir_dead_branches"
+    ],
+    "texture_bytes": 176208182,
+    "bounds_metres": [
+      5.803773880004883,
+      5.926737070083618,
+      14.982950299978256
+    ],
+    "pre_final_realize_mesh_placements": 450,
+    "pre_final_realize_unique_component_triangles": 64986,
+    "independently_evaluated_component_sum": 873671,
+    "matches_main_scene": true,
+    "material_triangles": {
+      "fir_bark": 9608,
+      "fir_trunk_03": 46268,
+      "fir_twig": 816007,
+      "fir_dead_branches": 1788
+    },
+    "needle_vs_twig_geometry_split": "unknown_materials_combine_both",
+    "source_profile": "Render; component diagnostic only bypasses final Realize; source file never saved"
+  }
+]

@@ -1,0 +1,942 @@
+[
+  {
+    "path": "D:\\data\\opensourceModel\\forest\\textures\\dead_tree_diff.png",
+    "width": 4096,
+    "height": 4096,
+    "channels": 4,
+    "depth": 24,
+    "alpha_min": 1,
+    "alpha_max": 1,
+    "alpha_below_one": 0,
+    "texels": 16777216,
+    "seconds": 0.8196869000021252
+  },
+  {
+    "path": "D:\\data\\opensourceModel\\forest\\textures\\dead_tree_disp.png",
+    "width": 4096,
+    "height": 4096,
+    "channels": 4,
+    "depth": 24,
+    "seconds": 0.09275619999971241
+  },
+  {
+    "path": "D:\\data\\opensourceModel\\forest\\textures\\dead_tree_nor_gl.png",
+    "width": 4096,
+    "height": 4096,
+    "channels": 4,
+    "depth": 32,
+    "seconds": 0.38241890000062995
+  },
+  {
+    "path": "D:\\data\\opensourceModel\\forest\\textures\\dead_tree_rough.png",
+    "width": 4096,
+    "height": 4096,
+    "channels": 4,
+    "depth": 24,
+    "seconds": 0.11139600000024075
+  },
+  {
+    "path": "D:\\data\\opensourceModel\\forest\\textures\\dead_tree_tiled_diff.png",
+    "width": 4096,
+    "height": 4096,
+    "channels": 4,
+    "depth": 24,
+    "alpha_min": 1,
+    "alpha_max": 1,
+    "alpha_below_one": 0,
+    "texels": 16777216,
+    "seconds": 0.324418299998797
+  },
+  {
+    "path": "D:\\data\\opensourceModel\\forest\\textures\\dead_tree_tiled_disp.png",
+    "width": 4096,
+    "height": 4096,
+    "channels": 4,
+    "depth": 24,
+    "seconds": 0.06753640000533778
+  },
+  {
+    "path": "D:\\data\\opensourceModel\\forest\\textures\\dead_tree_tiled_nor_gl.png",
+    "width": 4096,
+    "height": 4096,
+    "channels": 4,
+    "depth": 24,
+    "seconds": 0.27083119999588234
+  },
+  {
+    "path": "D:\\data\\opensourceModel\\forest\\textures\\dead_tree_tiled_rough.png",
+    "width": 4096,
+    "height": 4096,
+    "channels": 4,
+    "depth": 24,
+    "seconds": 0.10346079999726498
+  },
+  {
+    "path": "D:\\data\\opensourceModel\\forest\\textures\\dry_branches_medium_01_diff.png",
+    "width": 4096,
+    "height": 4096,
+    "channels": 4,
+    "depth": 96,
+    "alpha_min": 1,
+    "alpha_max": 1,
+    "alpha_below_one": 0,
+    "texels": 16777216,
+    "seconds": 0.6623741000003065
+  },
+  {
+    "path": "D:\\data\\opensourceModel\\forest\\textures\\dry_branches_medium_01_nor_gl.png",
+    "width": 4096,
+    "height": 4096,
+    "channels": 4,
+    "depth": 96,
+    "seconds": 0.5204234999982873
+  },
+  {
+    "path": "D:\\data\\opensourceModel\\forest\\textures\\dry_branches_medium_01_rough.png",
+    "width": 4096,
+    "height": 4096,
+    "channels": 4,
+    "depth": 32,
+    "seconds": 0.2423752999966382
+  },
+  {
+    "path": "D:\\data\\opensourceModel\\forest\\textures\\evening_road_01_puresky_8k.exr",
+    "width": 8192,
+    "height": 4096,
+    "channels": 4,
+    "depth": 128,
+    "seconds": 0.3114452000008896
+  },
+  {
+    "path": "D:\\data\\opensourceModel\\forest\\textures\\fern_02_alpha.png",
+    "width": 4096,
+    "height": 4096,
+    "channels": 4,
+    "depth": 32,
+    "alpha_min": 1,
+    "alpha_max": 1,
+    "alpha_below_one": 0,
+    "texels": 16777216,
+    "red_mean": 0.15391379594802856,
+    "red_coverage": {
+      "0.3333": 0.15495479106903076,
+      "0.5": 0.15335088968276978,
+      "0.6667": 0.15263259410858154
+    },
+    "seconds": 0.2671018999972148
+  },
+  {
+    "path": "D:\\data\\opensourceModel\\forest\\textures\\fern_02_diff.png",
+    "width": 4096,
+    "height": 4096,
+    "channels": 4,
+    "depth": 96,
+    "alpha_min": 1,
+    "alpha_max": 1,
+    "alpha_below_one": 0,
+    "texels": 16777216,
+    "seconds": 0.40929119999782415
+  },
+  {
+    "path": "D:\\data\\opensourceModel\\forest\\textures\\fern_02_nor_gl.png",
+    "width": 4096,
+    "height": 4096,
+    "channels": 4,
+    "depth": 96,
+    "seconds": 0.43563130000256933
+  },
+  {
+    "path": "D:\\data\\opensourceModel\\forest\\textures\\fern_02_rough.png",
+    "width": 4096,
+    "height": 4096,
+    "channels": 4,
+    "depth": 32,
+    "seconds": 0.14037020000250777
+  },
+  {
+    "path": "D:\\data\\opensourceModel\\forest\\textures\\fir_bark_diff.png",
+    "width": 4096,
+    "height": 4096,
+    "channels": 4,
+    "depth": 24,
+    "alpha_min": 1,
+    "alpha_max": 1,
+    "alpha_below_one": 0,
+    "texels": 16777216,
+    "seconds": 0.3730331999977352
+  },
+  {
+    "path": "D:\\data\\opensourceModel\\forest\\textures\\fir_bark_disp.png",
+    "width": 4096,
+    "height": 4096,
+    "channels": 4,
+    "depth": 24,
+    "seconds": 0.09678079999866895
+  },
+  {
+    "path": "D:\\data\\opensourceModel\\forest\\textures\\fir_bark_nor_gl.png",
+    "width": 4096,
+    "height": 4096,
+    "channels": 4,
+    "depth": 24,
+    "seconds": 0.26030969999555964
+  },
+  {
+    "path": "D:\\data\\opensourceModel\\forest\\textures\\fir_bark_rough.png",
+    "width": 4096,
+    "height": 4096,
+    "channels": 4,
+    "depth": 24,
+    "seconds": 0.1122514999951818
+  },
+  {
+    "path": "D:\\data\\opensourceModel\\forest\\textures\\fir_trunk_01_diff.png",
+    "width": 4096,
+    "height": 4096,
+    "channels": 4,
+    "depth": 24,
+    "alpha_min": 1,
+    "alpha_max": 1,
+    "alpha_below_one": 0,
+    "texels": 16777216,
+    "seconds": 0.3052005999998073
+  },
+  {
+    "path": "D:\\data\\opensourceModel\\forest\\textures\\fir_trunk_01_nor_gl.png",
+    "width": 4096,
+    "height": 4096,
+    "channels": 4,
+    "depth": 24,
+    "seconds": 0.1808452999975998
+  },
+  {
+    "path": "D:\\data\\opensourceModel\\forest\\textures\\fir_trunk_01_rough.png",
+    "width": 4096,
+    "height": 4096,
+    "channels": 4,
+    "depth": 24,
+    "seconds": 0.1332436000011512
+  },
+  {
+    "path": "D:\\data\\opensourceModel\\forest\\textures\\fir_trunk_03_diff.png",
+    "width": 4096,
+    "height": 4096,
+    "channels": 4,
+    "depth": 24,
+    "alpha_min": 1,
+    "alpha_max": 1,
+    "alpha_below_one": 0,
+    "texels": 16777216,
+    "seconds": 0.3210244000001694
+  },
+  {
+    "path": "D:\\data\\opensourceModel\\forest\\textures\\fir_trunk_03_nor_gl.png",
+    "width": 4096,
+    "height": 4096,
+    "channels": 4,
+    "depth": 24,
+    "seconds": 0.1878452000019024
+  },
+  {
+    "path": "D:\\data\\opensourceModel\\forest\\textures\\fir_trunk_03_rough.png",
+    "width": 4096,
+    "height": 4096,
+    "channels": 4,
+    "depth": 24,
+    "seconds": 0.1282842000000528
+  },
+  {
+    "path": "D:\\data\\opensourceModel\\forest\\textures\\fir_twig_alpha.png",
+    "width": 4096,
+    "height": 4096,
+    "channels": 4,
+    "depth": 24,
+    "alpha_min": 1,
+    "alpha_max": 1,
+    "alpha_below_one": 0,
+    "texels": 16777216,
+    "red_mean": 0.48500970005989075,
+    "red_coverage": {
+      "0.3333": 0.4833883047103882,
+      "0.5": 0.4780923128128052,
+      "0.6667": 0.4735413193702698
+    },
+    "seconds": 0.23372250000102213
+  },
+  {
+    "path": "D:\\data\\opensourceModel\\forest\\textures\\fir_twig_diff.png",
+    "width": 4096,
+    "height": 4096,
+    "channels": 4,
+    "depth": 24,
+    "alpha_min": 1,
+    "alpha_max": 1,
+    "alpha_below_one": 0,
+    "texels": 16777216,
+    "seconds": 0.16007299999910174
+  },
+  {
+    "path": "D:\\data\\opensourceModel\\forest\\textures\\fir_twig_mask01.png",
+    "width": 4096,
+    "height": 4096,
+    "channels": 4,
+    "depth": 24,
+    "seconds": 0.05185930000152439
+  },
+  {
+    "path": "D:\\data\\opensourceModel\\forest\\textures\\fir_twig_nor_gl.png",
+    "width": 4096,
+    "height": 4096,
+    "channels": 4,
+    "depth": 24,
+    "seconds": 0.06332600000314415
+  },
+  {
+    "path": "D:\\data\\opensourceModel\\forest\\textures\\fir_twig_rough.png",
+    "width": 4096,
+    "height": 4096,
+    "channels": 4,
+    "depth": 24,
+    "seconds": 0.0595541999937268
+  },
+  {
+    "path": "D:\\data\\opensourceModel\\forest\\textures\\forest_ground_04_diff.png",
+    "width": 4096,
+    "height": 4096,
+    "channels": 4,
+    "depth": 24,
+    "alpha_min": 1,
+    "alpha_max": 1,
+    "alpha_below_one": 0,
+    "texels": 16777216,
+    "seconds": 0.38281609999830835
+  },
+  {
+    "path": "D:\\data\\opensourceModel\\forest\\textures\\forest_ground_04_disp.png",
+    "width": 4096,
+    "height": 4096,
+    "channels": 4,
+    "depth": 32,
+    "seconds": 0.2631020999979228
+  },
+  {
+    "path": "D:\\data\\opensourceModel\\forest\\textures\\forest_ground_04_nor_gl.png",
+    "width": 4096,
+    "height": 4096,
+    "channels": 4,
+    "depth": 24,
+    "seconds": 0.30350329999782844
+  },
+  {
+    "path": "D:\\data\\opensourceModel\\forest\\textures\\forest_ground_04_rough.png",
+    "width": 4096,
+    "height": 4096,
+    "channels": 4,
+    "depth": 8,
+    "seconds": 0.12124390000099083
+  },
+  {
+    "path": "D:\\data\\opensourceModel\\forest\\textures\\forest_leaves_04_diff.png",
+    "width": 4096,
+    "height": 4096,
+    "channels": 4,
+    "depth": 96,
+    "alpha_min": 1,
+    "alpha_max": 1,
+    "alpha_below_one": 0,
+    "texels": 16777216,
+    "seconds": 0.6867821000050753
+  },
+  {
+    "path": "D:\\data\\opensourceModel\\forest\\textures\\forest_leaves_04_disp.png",
+    "width": 4096,
+    "height": 4096,
+    "channels": 4,
+    "depth": 32,
+    "seconds": 0.2674522999950568
+  },
+  {
+    "path": "D:\\data\\opensourceModel\\forest\\textures\\forest_leaves_04_nor_gl.png",
+    "width": 4096,
+    "height": 4096,
+    "channels": 4,
+    "depth": 96,
+    "seconds": 0.5473087999998825
+  },
+  {
+    "path": "D:\\data\\opensourceModel\\forest\\textures\\forest_leaves_04_rough.png",
+    "width": 4096,
+    "height": 4096,
+    "channels": 4,
+    "depth": 32,
+    "seconds": 0.23434160000033444
+  },
+  {
+    "path": "D:\\data\\opensourceModel\\forest\\textures\\grass_medium_01_alpha.png",
+    "width": 4096,
+    "height": 4096,
+    "channels": 4,
+    "depth": 32,
+    "alpha_min": 1,
+    "alpha_max": 1,
+    "alpha_below_one": 0,
+    "texels": 16777216,
+    "red_mean": 0.17846442759037018,
+    "red_coverage": {
+      "0.3333": 0.18920564651489258,
+      "0.5": 0.16117680072784424,
+      "0.6667": 0.13869822025299072
+    },
+    "seconds": 0.3055951999995159
+  },
+  {
+    "path": "D:\\data\\opensourceModel\\forest\\textures\\grass_medium_01_diff.png",
+    "width": 4096,
+    "height": 4096,
+    "channels": 4,
+    "depth": 96,
+    "alpha_min": 1,
+    "alpha_max": 1,
+    "alpha_below_one": 0,
+    "texels": 16777216,
+    "seconds": 0.4241686000023037
+  },
+  {
+    "path": "D:\\data\\opensourceModel\\forest\\textures\\grass_medium_01_dry_diff.png",
+    "width": 4096,
+    "height": 4096,
+    "channels": 4,
+    "depth": 96,
+    "alpha_min": 1,
+    "alpha_max": 1,
+    "alpha_below_one": 0,
+    "texels": 16777216,
+    "seconds": 0.42665710000437684
+  },
+  {
+    "path": "D:\\data\\opensourceModel\\forest\\textures\\grass_medium_01_nor_gl.png",
+    "width": 4096,
+    "height": 4096,
+    "channels": 4,
+    "depth": 96,
+    "seconds": 0.36879120000230614
+  },
+  {
+    "path": "D:\\data\\opensourceModel\\forest\\textures\\grass_medium_01_rough.png",
+    "width": 4096,
+    "height": 4096,
+    "channels": 4,
+    "depth": 32,
+    "seconds": 0.1493387000009534
+  },
+  {
+    "path": "D:\\data\\opensourceModel\\forest\\textures\\montaigle_ruins_01_diff.jpg",
+    "width": 4096,
+    "height": 4096,
+    "channels": 4,
+    "depth": 24,
+    "alpha_min": 1,
+    "alpha_max": 1,
+    "alpha_below_one": 0,
+    "texels": 16777216,
+    "seconds": 0.25838719999592286
+  },
+  {
+    "path": "D:\\data\\opensourceModel\\forest\\textures\\montaigle_ruins_01_nor_gl.jpg",
+    "width": 4096,
+    "height": 4096,
+    "channels": 4,
+    "depth": 24,
+    "seconds": 0.15167910000309348
+  },
+  {
+    "path": "D:\\data\\opensourceModel\\forest\\textures\\montaigle_ruins_01_rough.jpg",
+    "width": 4096,
+    "height": 4096,
+    "channels": 4,
+    "depth": 8,
+    "seconds": 0.06272209999588085
+  },
+  {
+    "path": "D:\\data\\opensourceModel\\forest\\textures\\montaigle_ruins_02_diff.jpg",
+    "width": 4096,
+    "height": 4096,
+    "channels": 4,
+    "depth": 24,
+    "alpha_min": 1,
+    "alpha_max": 1,
+    "alpha_below_one": 0,
+    "texels": 16777216,
+    "seconds": 0.22831410000071628
+  },
+  {
+    "path": "D:\\data\\opensourceModel\\forest\\textures\\montaigle_ruins_02_nor_gl.jpg",
+    "width": 4096,
+    "height": 4096,
+    "channels": 4,
+    "depth": 24,
+    "seconds": 0.15606839999963995
+  },
+  {
+    "path": "D:\\data\\opensourceModel\\forest\\textures\\montaigle_ruins_02_rough.jpg",
+    "width": 4096,
+    "height": 4096,
+    "channels": 4,
+    "depth": 8,
+    "seconds": 0.05192939999687951
+  },
+  {
+    "path": "D:\\data\\opensourceModel\\forest\\textures\\montaigle_ruins_03_diff.jpg",
+    "width": 4096,
+    "height": 4096,
+    "channels": 4,
+    "depth": 24,
+    "alpha_min": 1,
+    "alpha_max": 1,
+    "alpha_below_one": 0,
+    "texels": 16777216,
+    "seconds": 0.21146649999718647
+  },
+  {
+    "path": "D:\\data\\opensourceModel\\forest\\textures\\montaigle_ruins_03_nor_gl.jpg",
+    "width": 4096,
+    "height": 4096,
+    "channels": 4,
+    "depth": 24,
+    "seconds": 0.1683368000012706
+  },
+  {
+    "path": "D:\\data\\opensourceModel\\forest\\textures\\montaigle_ruins_03_rough.jpg",
+    "width": 4096,
+    "height": 4096,
+    "channels": 4,
+    "depth": 8,
+    "seconds": 0.05846890000248095
+  },
+  {
+    "path": "D:\\data\\opensourceModel\\forest\\textures\\moss_diff.png",
+    "width": 3854,
+    "height": 4096,
+    "channels": 4,
+    "depth": 24,
+    "alpha_min": 1,
+    "alpha_max": 1,
+    "alpha_below_one": 0,
+    "texels": 15785984,
+    "seconds": 0.1602082999961567
+  },
+  {
+    "path": "D:\\data\\opensourceModel\\forest\\textures\\moss_mask.png",
+    "width": 3854,
+    "height": 4096,
+    "channels": 4,
+    "depth": 24,
+    "seconds": 0.058153799996944144
+  },
+  {
+    "path": "D:\\data\\opensourceModel\\forest\\textures\\moss_rough.png",
+    "width": 3854,
+    "height": 4096,
+    "channels": 4,
+    "depth": 24,
+    "seconds": 0.07295249999879161
+  },
+  {
+    "path": "D:\\data\\opensourceModel\\forest\\textures\\pine_bark_diff.png",
+    "width": 4096,
+    "height": 4096,
+    "channels": 4,
+    "depth": 24,
+    "alpha_min": 1,
+    "alpha_max": 1,
+    "alpha_below_one": 0,
+    "texels": 16777216,
+    "seconds": 0.35673790000146255
+  },
+  {
+    "path": "D:\\data\\opensourceModel\\forest\\textures\\pine_bark_disp.png",
+    "width": 4096,
+    "height": 4096,
+    "channels": 4,
+    "depth": 24,
+    "seconds": 0.1141392999998061
+  },
+  {
+    "path": "D:\\data\\opensourceModel\\forest\\textures\\pine_bark_nor_gl.png",
+    "width": 4096,
+    "height": 4096,
+    "channels": 4,
+    "depth": 24,
+    "seconds": 0.25488519999635173
+  },
+  {
+    "path": "D:\\data\\opensourceModel\\forest\\textures\\pine_bark_rough.png",
+    "width": 4096,
+    "height": 4096,
+    "channels": 4,
+    "depth": 24,
+    "seconds": 0.12441850000323029
+  },
+  {
+    "path": "D:\\data\\opensourceModel\\forest\\textures\\pine_cover_01_diffuse.png",
+    "width": 4096,
+    "height": 4096,
+    "channels": 4,
+    "depth": 32,
+    "alpha_min": 0,
+    "alpha_max": 1,
+    "alpha_below_one": 14969109,
+    "texels": 16777216,
+    "seconds": 0.22450630000093952
+  },
+  {
+    "path": "D:\\data\\opensourceModel\\forest\\textures\\pine_cover_01_diffuse_normal.png",
+    "width": 4096,
+    "height": 4096,
+    "channels": 4,
+    "depth": 24,
+    "alpha_min": 1,
+    "alpha_max": 1,
+    "alpha_below_one": 0,
+    "texels": 16777216,
+    "seconds": 0.2701011000026483
+  },
+  {
+    "path": "D:\\data\\opensourceModel\\forest\\textures\\pine_cover_01_mask.png",
+    "width": 4096,
+    "height": 4096,
+    "channels": 4,
+    "depth": 24,
+    "seconds": 0.08755410000594566
+  },
+  {
+    "path": "D:\\data\\opensourceModel\\forest\\textures\\pine_cover_01_rough.png",
+    "width": 4096,
+    "height": 4096,
+    "channels": 4,
+    "depth": 24,
+    "seconds": 0.08003850000386592
+  },
+  {
+    "path": "D:\\data\\opensourceModel\\forest\\textures\\pine_trunk_01_diff.png",
+    "width": 4096,
+    "height": 4096,
+    "channels": 4,
+    "depth": 24,
+    "alpha_min": 1,
+    "alpha_max": 1,
+    "alpha_below_one": 0,
+    "texels": 16777216,
+    "seconds": 0.2922051999994437
+  },
+  {
+    "path": "D:\\data\\opensourceModel\\forest\\textures\\pine_trunk_01_nor_gl.png",
+    "width": 4096,
+    "height": 4096,
+    "channels": 4,
+    "depth": 24,
+    "seconds": 0.18791090000013355
+  },
+  {
+    "path": "D:\\data\\opensourceModel\\forest\\textures\\pine_trunk_01_rough.png",
+    "width": 4096,
+    "height": 4096,
+    "channels": 4,
+    "depth": 24,
+    "seconds": 0.12916309999855002
+  },
+  {
+    "path": "D:\\data\\opensourceModel\\forest\\textures\\pine_trunk_02_diff.png",
+    "width": 4096,
+    "height": 4096,
+    "channels": 4,
+    "depth": 24,
+    "alpha_min": 1,
+    "alpha_max": 1,
+    "alpha_below_one": 0,
+    "texels": 16777216,
+    "seconds": 0.30387530000007246
+  },
+  {
+    "path": "D:\\data\\opensourceModel\\forest\\textures\\pine_trunk_02_nor_gl.png",
+    "width": 4096,
+    "height": 4096,
+    "channels": 4,
+    "depth": 24,
+    "seconds": 0.1764298999987659
+  },
+  {
+    "path": "D:\\data\\opensourceModel\\forest\\textures\\pine_trunk_02_rough.png",
+    "width": 4096,
+    "height": 4096,
+    "channels": 4,
+    "depth": 24,
+    "seconds": 0.12286560000211466
+  },
+  {
+    "path": "D:\\data\\opensourceModel\\forest\\textures\\pine_trunk_03_diff.png",
+    "width": 4096,
+    "height": 4096,
+    "channels": 4,
+    "depth": 24,
+    "alpha_min": 1,
+    "alpha_max": 1,
+    "alpha_below_one": 0,
+    "texels": 16777216,
+    "seconds": 0.31578950000402983
+  },
+  {
+    "path": "D:\\data\\opensourceModel\\forest\\textures\\pine_trunk_03_nor_gl.png",
+    "width": 4096,
+    "height": 4096,
+    "channels": 4,
+    "depth": 24,
+    "seconds": 0.17934009999589762
+  },
+  {
+    "path": "D:\\data\\opensourceModel\\forest\\textures\\pine_trunk_03_rough.png",
+    "width": 4096,
+    "height": 4096,
+    "channels": 4,
+    "depth": 24,
+    "seconds": 0.1283333000028506
+  },
+  {
+    "path": "D:\\data\\opensourceModel\\forest\\textures\\pine_twig_alpha.png",
+    "width": 4096,
+    "height": 4096,
+    "channels": 4,
+    "depth": 24,
+    "alpha_min": 1,
+    "alpha_max": 1,
+    "alpha_below_one": 0,
+    "texels": 16777216,
+    "red_mean": 0.7850861549377441,
+    "red_coverage": {
+      "0.3333": 0.788792073726654,
+      "0.5": 0.776737630367279,
+      "0.6667": 0.7672067284584045
+    },
+    "seconds": 0.22037870000349358
+  },
+  {
+    "path": "D:\\data\\opensourceModel\\forest\\textures\\pine_twig_diff.png",
+    "width": 4096,
+    "height": 4096,
+    "channels": 4,
+    "depth": 24,
+    "alpha_min": 1,
+    "alpha_max": 1,
+    "alpha_below_one": 0,
+    "texels": 16777216,
+    "seconds": 0.19598930000211112
+  },
+  {
+    "path": "D:\\data\\opensourceModel\\forest\\textures\\pine_twig_mask.png",
+    "width": 4096,
+    "height": 4096,
+    "channels": 4,
+    "depth": 24,
+    "seconds": 0.057279900000139605
+  },
+  {
+    "path": "D:\\data\\opensourceModel\\forest\\textures\\pine_twig_nor_gl.png",
+    "width": 4096,
+    "height": 4096,
+    "channels": 4,
+    "depth": 24,
+    "seconds": 0.12048560000403086
+  },
+  {
+    "path": "D:\\data\\opensourceModel\\forest\\textures\\pine_twig_rough.png",
+    "width": 4096,
+    "height": 4096,
+    "channels": 4,
+    "depth": 24,
+    "seconds": 0.08516429999872344
+  },
+  {
+    "path": "D:\\data\\opensourceModel\\forest\\textures\\rock_moss_set_01_diff.png",
+    "width": 4096,
+    "height": 4096,
+    "channels": 4,
+    "depth": 24,
+    "alpha_min": 1,
+    "alpha_max": 1,
+    "alpha_below_one": 0,
+    "texels": 16777216,
+    "seconds": 0.28243079999811016
+  },
+  {
+    "path": "D:\\data\\opensourceModel\\forest\\textures\\rock_moss_set_01_nor_gl.png",
+    "width": 4096,
+    "height": 4096,
+    "channels": 4,
+    "depth": 128,
+    "seconds": 0.7639266999976826
+  },
+  {
+    "path": "D:\\data\\opensourceModel\\forest\\textures\\rock_moss_set_01_rough.png",
+    "width": 4096,
+    "height": 4096,
+    "channels": 4,
+    "depth": 24,
+    "seconds": 0.11973069999658037
+  },
+  {
+    "path": "D:\\data\\opensourceModel\\forest\\textures\\rock_moss_set_02_diff.png",
+    "width": 4096,
+    "height": 4096,
+    "channels": 4,
+    "depth": 32,
+    "alpha_min": 0.20000001788139343,
+    "alpha_max": 1,
+    "alpha_below_one": 3753744,
+    "texels": 16777216,
+    "seconds": 0.33602280000195606
+  },
+  {
+    "path": "D:\\data\\opensourceModel\\forest\\textures\\rock_moss_set_02_nor_gl.png",
+    "width": 4096,
+    "height": 4096,
+    "channels": 4,
+    "depth": 128,
+    "seconds": 0.795613800000865
+  },
+  {
+    "path": "D:\\data\\opensourceModel\\forest\\textures\\rock_moss_set_02_rough.png",
+    "width": 4096,
+    "height": 4096,
+    "channels": 4,
+    "depth": 8,
+    "seconds": 0.09267369999724906
+  },
+  {
+    "path": "D:\\data\\opensourceModel\\forest\\textures\\rocky_trail_diff.png",
+    "width": 4096,
+    "height": 4096,
+    "channels": 4,
+    "depth": 128,
+    "alpha_min": 1,
+    "alpha_max": 1,
+    "alpha_below_one": 0,
+    "texels": 16777216,
+    "seconds": 0.880500100000063
+  },
+  {
+    "path": "D:\\data\\opensourceModel\\forest\\textures\\rocky_trail_disp.png",
+    "width": 4096,
+    "height": 4096,
+    "channels": 4,
+    "depth": 32,
+    "seconds": 0.2792983999970602
+  },
+  {
+    "path": "D:\\data\\opensourceModel\\forest\\textures\\rocky_trail_nor_gl.png",
+    "width": 4096,
+    "height": 4096,
+    "channels": 4,
+    "depth": 128,
+    "seconds": 0.7529997999954503
+  },
+  {
+    "path": "D:\\data\\opensourceModel\\forest\\textures\\rocky_trail_rough.png",
+    "width": 4096,
+    "height": 4096,
+    "channels": 4,
+    "depth": 32,
+    "seconds": 0.23059220000141067
+  },
+  {
+    "path": "D:\\data\\opensourceModel\\forest\\textures\\tree_roots_01_diff.png",
+    "width": 4096,
+    "height": 4096,
+    "channels": 4,
+    "depth": 24,
+    "alpha_min": 1,
+    "alpha_max": 1,
+    "alpha_below_one": 0,
+    "texels": 16777216,
+    "seconds": 0.31894499999907566
+  },
+  {
+    "path": "D:\\data\\opensourceModel\\forest\\textures\\tree_roots_01_nor_gl.png",
+    "width": 4096,
+    "height": 4096,
+    "channels": 4,
+    "depth": 32,
+    "seconds": 0.32069059999776073
+  },
+  {
+    "path": "D:\\data\\opensourceModel\\forest\\textures\\tree_roots_01_rough.png",
+    "width": 4096,
+    "height": 4096,
+    "channels": 4,
+    "depth": 24,
+    "seconds": 0.11999410000134958
+  },
+  {
+    "path": "D:\\data\\opensourceModel\\forest\\textures\\tree_roots_02_diff.png",
+    "width": 4096,
+    "height": 4096,
+    "channels": 4,
+    "depth": 24,
+    "alpha_min": 1,
+    "alpha_max": 1,
+    "alpha_below_one": 0,
+    "texels": 16777216,
+    "seconds": 0.3107065000003786
+  },
+  {
+    "path": "D:\\data\\opensourceModel\\forest\\textures\\tree_roots_02_nor_gl.png",
+    "width": 4096,
+    "height": 4096,
+    "channels": 4,
+    "depth": 32,
+    "seconds": 0.30796050000208197
+  },
+  {
+    "path": "D:\\data\\opensourceModel\\forest\\textures\\tree_roots_02_rough.png",
+    "width": 4096,
+    "height": 4096,
+    "channels": 4,
+    "depth": 24,
+    "seconds": 0.11821310000232188
+  },
+  {
+    "path": "D:\\data\\opensourceModel\\forest\\textures\\tree_trunk_diff.png",
+    "width": 4096,
+    "height": 4096,
+    "channels": 4,
+    "depth": 24,
+    "alpha_min": 1,
+    "alpha_max": 1,
+    "alpha_below_one": 0,
+    "texels": 16777216,
+    "seconds": 0.34374709999974584
+  },
+  {
+    "path": "D:\\data\\opensourceModel\\forest\\textures\\tree_trunk_disp.png",
+    "width": 4096,
+    "height": 4096,
+    "channels": 4,
+    "depth": 24,
+    "seconds": 0.094790599992848
+  },
+  {
+    "path": "D:\\data\\opensourceModel\\forest\\textures\\tree_trunk_nor_gl.png",
+    "width": 4096,
+    "height": 4096,
+    "channels": 4,
+    "depth": 32,
+    "seconds": 0.3927602999974624
+  },
+  {
+    "path": "D:\\data\\opensourceModel\\forest\\textures\\tree_trunk_rough.png",
+    "width": 4096,
+    "height": 4096,
+    "channels": 4,
+    "depth": 24,
+    "seconds": 0.1353118999977596
+  }
+]

@@ -9,6 +9,7 @@ import { writeAssetSizeReport } from "./asset-size-accounting.mjs";
 import { compileAssetRelease } from "./compile-asset-release.mjs";
 import { OfflineReleaseVerificationSession } from "./offline-release-verifier.mjs";
 import { NATIVE_COOKER_PATH } from "./native-compiler.mjs";
+import { cookOfflineScene } from "./cook-offline-scene.mjs";
 
 const GiB = 1024 ** 3;
 async function atomicJson(path, value) {
@@ -31,7 +32,9 @@ export async function cookRangeScene(options) {
   const verificationSession = new OfflineReleaseVerificationSession(options.cooker);
   try {
     if ((catalog.document.images?.length ?? 0) || (catalog.document.textures?.length ?? 0)) {
-      throw new Error("Range geometry entry requires the Image producer for textured scenes");
+      if (options.checkpoint || options.prepareCheckpoint || options.resumePublication || options.mesh !== undefined)
+        throw new Error("Textured source requires complete scene Image/Geometry publication; geometry-only checkpoint/mesh selection is not valid");
+      return await cookOfflineScene({ ...options, input, output, catalog });
     }
     let mesh = options.mesh;
     const meshes = [...new Set(catalog.tasks.map((task) => task.mesh))];
@@ -135,13 +138,17 @@ if (process.argv[1] && import.meta.url === pathToFileURL(resolve(process.argv[1]
   const options = { input, output };
   for (let index = 0; index < args.length; index++) {
     const option = args[index],
-      value = option === "--resume-publication" ? undefined : args[++index];
-    if (option === "--resume-publication") {
-      options.resumePublication = true;
+      value = ["--resume-publication", "--vt", "--fixed", "--publish-only"].includes(option) ? undefined : args[++index];
+    if (["--resume-publication", "--vt", "--fixed", "--publish-only"].includes(option)) {
+      if (option === "--resume-publication") options.resumePublication = true;
+      if (option === "--vt") options.tiled = true;
+      if (option === "--fixed") options.cookMode = "fixed";
+      if (option === "--publish-only") options.publishOnly = true;
       continue;
     }
     if (value === undefined) throw new Error(`Missing value for ${option}`);
     if (option === "--mesh") options.mesh = value;
+    else if (option === "--image-workers") options.workers = Number(value);
     else if (option === "--memory-gib") options.memoryLimit = Number(value) * GiB;
     else if (option === "--domain-gib") options.domainCapacityBytes = Number(value) * GiB;
     else if (option === "--prepare-checkpoint") options.prepareCheckpoint = value;

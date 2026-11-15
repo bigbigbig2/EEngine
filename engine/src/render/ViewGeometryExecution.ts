@@ -256,10 +256,12 @@ export class ViewGeometryExecution {
     geometry: number;
     ordinal: number;
     asset: GeometryTraversalAsset;
-    proof: GeometryTraversalCertificateBuilder;
     certifiedEmpty?: boolean;
     certificate?: GeometryFrustumCertificate;
   }>;
+  // The affine/plane arrays and traversal stacks are sequential CPU scratch,
+  // not instance state. Only immutable nonempty proof results belong to rows.
+  readonly #certificateBuilders = new Map<GeometryTraversalAsset, GeometryTraversalCertificateBuilder>();
   readonly #certificatePlanes = new Float64Array(24).fill(NaN);
   readonly #certificateProjection = new Float64Array(21).fill(NaN);
   #certificateRevision = -1;
@@ -343,9 +345,6 @@ export class ViewGeometryExecution {
       (role === "transparent" ? publication.transparentRoutes.length : publication.rasterClasses.length) * 2;
     const members = graphics.gpu_scene.geometryTraversalMembers(runtime.instanceHandle);
     this.#planInputs = [];
-    const previousProofs = new Map(
-      previous ? previous.#planInputs.map((input) => [input.instance, input]) : []
-    );
     const traversalAssets = new Map<number, GeometryTraversalAsset>();
     let potentialRefs = 0,
       potentialNodes = 0;
@@ -356,17 +355,9 @@ export class ViewGeometryExecution {
         if (asset) traversalAssets.set(member.geometry, asset);
       }
       if (!asset) throw new Error("Admitted instance is missing G5 traversal metadata");
-      const prior = previousProofs.get(member.instance);
-      const reusable =
-        prior?.geometry === member.geometry &&
-        prior.asset.descriptor === asset.descriptor &&
-        prior.asset.asset === asset.asset &&
-        prior.asset.bounds === asset.bounds &&
-        prior.asset.hierarchyRelocation === asset.hierarchyRelocation;
       this.#planInputs.push({
         ...member,
-        asset,
-        proof: reusable ? prior.proof : new GeometryTraversalCertificateBuilder(asset)
+        asset
       });
       if (potentialRefs < VIEW_GEOMETRY_REF_QUEUE_CAPACITY) {
         potentialRefs += geometryTraversalClusterUpperBound(asset);
@@ -609,8 +600,9 @@ export class ViewGeometryExecution {
         // instance envelope here. GPU roots, selection and demand are intact.
         const certificateView = new GeometryTraversalCertificateView(view);
         for (const input of this.#planInputs) {
-          input.proof.prepare(records, input.ordinal, certificateView);
-          input.certifiedEmpty = input.proof.outside();
+          const proof = this.certificateBuilder(input.asset);
+          proof.prepare(records, input.ordinal, certificateView);
+          input.certifiedEmpty = proof.outside();
           input.certificate = undefined;
         }
         this.#certificateRefinement = 0;
@@ -636,8 +628,9 @@ export class ViewGeometryExecution {
         while (this.#certificateRefinement < this.#planInputs.length && budget.remaining > 0) {
           const input = this.#planInputs[this.#certificateRefinement++]!;
           if (input.certifiedEmpty) continue;
-          input.proof.prepare(records, input.ordinal, certificateView);
-          input.certificate = input.proof.prove(budget, 4096);
+          const proof = this.certificateBuilder(input.asset);
+          proof.prepare(records, input.ordinal, certificateView);
+          input.certificate = proof.prove(budget, 4096) ? proof.snapshot() : undefined;
           changed = true;
         }
         command?.onAborted.addOne(() => {
@@ -782,6 +775,15 @@ export class ViewGeometryExecution {
     for (const input of this.#planInputs) {
       this.#boundsRevisions.set(input.asset.bounds, input.asset.bounds.revision);
     }
+  }
+
+  private certificateBuilder(asset: GeometryTraversalAsset): GeometryTraversalCertificateBuilder {
+    let proof = this.#certificateBuilders.get(asset);
+    if (!proof) {
+      proof = new GeometryTraversalCertificateBuilder(asset);
+      this.#certificateBuilders.set(asset, proof);
+    }
+    return proof;
   }
 
   private releaseBuffer(buffer: GPUBuffer): void {

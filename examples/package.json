@@ -4,6 +4,11 @@
   "version": "0.0.0",
   "type": "module",
   "scripts": {
+    "cook:pine-forest": "node integrated/pine-forest/cook.mjs",
+    "prepare:pine-forest": "node integrated/pine-forest/prepare.mjs",
+    "demo:pine-forest": "vite --config integrated/pine-forest/vite.config.ts --host 127.0.0.1 --strictPort --open /integrated/pine-forest/index.html",
+    "typecheck:pine-forest": "tsc --noEmit -p integrated/pine-forest/tsconfig.json",
+    "build:pine-forest": "npm run typecheck:pine-forest && vite build --config integrated/pine-forest/vite.config.ts",
     "demo:vsm": "vite --config modules/vsm-lab/vite.config.ts --host 127.0.0.1 --strictPort --open /modules/vsm-lab/index.html",
     "typecheck:vsm": "tsc --noEmit -p modules/vsm-lab/tsconfig.json",
     "build:vsm": "npm run typecheck:vsm && vite build --config modules/vsm-lab/vite.config.ts",

@@ -205,7 +205,7 @@ test('assembled publication restore reproduces the full compiler dictionary with
   const bad = JSON.parse(original); bad.jobs[0].lodBlob = '0'.repeat(64); await writeFile(path, JSON.stringify(bad));
   try { await assert.rejects(readAssembledOfflineGeometry(options), /mismatch/); }
   finally { await writeFile(path, original); }
-  const sourceMap = join(f.output, 'source-map.json'), saved = await readFile(sourceMap), wrong = JSON.parse(saved); wrong.placements.pop(); await writeFile(sourceMap, JSON.stringify(wrong));
+  const sourceMap = join(f.output, 'source-map.json'), saved = await readFile(sourceMap), wrong = JSON.parse(saved); wrong.count--; await writeFile(sourceMap, JSON.stringify(wrong));
   try { await assert.rejects(readAssembledOfflineGeometry(options), /placement coverage/); }
   finally { await writeFile(sourceMap, saved); }
 });

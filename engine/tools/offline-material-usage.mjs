@@ -2,9 +2,12 @@ import { compileMaterialUsage } from "../.test-dist/assets/MaterialUsage.js";
 import { parseGltfMaterial } from "../.test-dist/loaders/gltf/gltfMaterials.js";
 import { textureFromGltf } from "../.test-dist/loaders/gltf/gltfTextures.js";
 import { TextureImage } from "../.test-dist/texture/TextureImage.js";
-import { Texture } from "../.test-dist/texture/Texture.js";
-import { MATERIAL_TEXTURE_PROPERTIES } from "../.test-dist/assets/PcMaterialTextures.js";
+import { MATERIAL_TEXTURE_PROPERTIES, materialTextureSemantic } from "../.test-dist/assets/PcMaterialTextures.js";
 import { validateAlphaHash } from "../.test-dist/material/AlphaHash.js";
+import { cloneOfflineTexture, hydrateOfflineAppearance } from "./offline-appearance-source.mjs";
+import { TransparencyMode } from "../.test-dist/material/enums.js";
+import { compileCanonicalMaterial } from "../.test-dist/material/CanonicalMaterial.js";
+import { selectAppearanceProductProgram } from "../.test-dist/material/AppearanceGraphCompiler.js";
 
 export function offlineMaterialInputs(document) {
   const sourceMaterials = [...(document.materials ?? []), {}];
@@ -34,23 +37,51 @@ export function offlineMaterialInputs(document) {
     for (const property of MATERIAL_TEXTURE_PROPERTIES) {
       const original = material[property];
       if (!original) continue;
-      const copy = Texture.from(original.image);
-      for (const key of [
-        "flags",
-        "minFilter",
-        "magFilter",
-        "mipmapFilter",
-        "wrapS",
-        "wrapT",
-        "wrapR",
-        "dimensions",
-        "mipmapGenerationFilter"
-      ])
-        copy[key] = original[key];
+      const copy = cloneOfflineTexture(original);
       ids.set(copy, ids.get(original));
       material[property] = copy;
     }
+  const textureBindings = materials.map((material, index) => {
+    const custom = hydrateOfflineAppearance(sourceMaterials[index].extras?.eengineAppearance,
+      material, textures, ids);
+    if (sourceMaterials[index].extras?.eengineAppearance) {
+      // Standard alpha inference has no knowledge of explicit graph leaves.
+      // Restore the authored source route after graph hydration, before usage.
+      material.transparency_mode = sourceMaterials[index].alphaMode === "MASK"
+        ? TransparencyMode.AlphaTested : sourceMaterials[index].alphaMode === "BLEND"
+          ? TransparencyMode.Transparent : TransparencyMode.Opaque;
+    }
+    if (custom.length || sourceMaterials[index].extras?.eengineAppearance) return custom;
+    return MATERIAL_TEXTURE_PROPERTIES.filter((property) => material[property]).map((property) => ({
+      key: property, texture: material[property], textureIndex: ids.get(material[property]),
+      semantic: materialTextureSemantic(property),
+      decode: ["texture_albedo", "texture_specular_color", "texture_emissive"].includes(property)
+        ? "srgb-rgb" : property === "texture_specular" ? "linear-alpha" : "linear-rgb"
+    }));
+  });
   const usages = materials.map((material) => compileMaterialUsage([material], (texture) => ids.get(texture)));
+  // Exact R8 preserves the sampled alpha channel, not RGB used to calculate
+  // coverage or its UVs. Those primary samples must remain resident so the
+  // visibility/query consumer never depends on a missing virtual page.
+  for (let index = 0; index < materials.length; index++) {
+    const material = materials[index];
+    if (material.transparency_mode !== TransparencyMode.AlphaTested) continue;
+    const program = compileCanonicalMaterial(material).appearance;
+    const coverage = selectAppearanceProductProgram(program, { alpha: program.outputs.alpha });
+    const resident = new Set(coverage.samples.filter(sample => (sample.readMask & 7) !== 0)
+      .map(sample => sample.binding.texture));
+    for (const binding of textureBindings[index]) binding.residentPrimary = resident.has(binding.texture);
+  }
+  for (let index = 0; index < sourceMaterials.length; index++) {
+    const basis = sourceMaterials[index].extras?.eengineAppearance?.normalUvSet;
+    if (basis !== undefined) {
+      if (basis !== 0 && basis !== 1) throw new Error("Offline appearance normal basis must name UV0 or UV1");
+      // Sampling coordinates and the authored normal basis can differ (e.g.
+      // a box-projected texture evaluated by a UV0 tangent Normal Map).
+      usages[index] = { ...usages[index], geometry: { ...usages[index].geometry,
+        normalUvSet: basis, attributeMask: usages[index].geometry.attributeMask | 4 | (basis === 0 ? 8 : 16) } };
+    }
+  }
   const compatibility = sourceMaterials.map((material, index) => ({
     alphaMode: material.alphaMode ?? "OPAQUE",
     twoSided: material.doubleSided === true,
@@ -65,5 +96,5 @@ export function offlineMaterialInputs(document) {
   usages[0xffffffff] = usages.at(-1);
   compatibility[0xffffffff] = compatibility.at(-1);
   const foliageProfiles = sourceMaterials.map((material) => material.extras?.eengineFoliage?.alphaHash);
-  return { sourceMaterials, textures, materials, usages, compatibility, textureIndices: ids, foliageProfiles };
+  return { sourceMaterials, textures, materials, usages, compatibility, textureIndices: ids, textureBindings, foliageProfiles };
 }

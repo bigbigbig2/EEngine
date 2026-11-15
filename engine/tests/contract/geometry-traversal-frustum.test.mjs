@@ -69,6 +69,37 @@ test("reused proof scratch invalidates a cached plan when the same instance retu
   assert.equal(geometryTraversalPlan([input], 128, 16).clusterBound, 1);
 });
 
+test("shared builder snapshots retain independent affine proofs after workspace reuse", () => {
+  const asset = fixture();
+  const scratch = new GeometryTraversalCertificateBuilder(asset);
+  const context = new GeometryTraversalCertificateView(view);
+  const outside = records([1, 0, 0, 4, 0, 1, 0, 0, 0, 0, 1, 0]);
+  const inside = records([1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0]);
+  scratch.prepare(outside, 0, context);
+  assert(scratch.prove({ remaining: 1 }));
+  const outsideProof = scratch.snapshot();
+  const frozen = [...outsideProof.nodes].map(([node, pair]) => [node, [...pair]]);
+  // Prove that pairs as well as the Map are detached; a shallow Map copy
+  // would retain the builder's pooled mutable pair values.
+  for (const pair of scratch.nodes.values()) pair[0] = 12345;
+  assert.deepEqual([...outsideProof.nodes], frozen);
+  scratch.prepare(inside, 0, context);
+  const insideProof = scratch.prove({ remaining: 1 }) ? scratch.snapshot() : undefined;
+  assert.deepEqual([...outsideProof.nodes], frozen);
+  assert.notEqual(outsideProof.nodes, scratch.nodes);
+  const inputs = [{ instance: 0, geometry: 0, asset, certificate: outsideProof },
+    { instance: 1, geometry: 0, asset, certificate: insideProof }];
+  const shared = geometryTraversalPlan(inputs, 128, 16);
+  const independent = geometryTraversalPlan([
+    { ...inputs[0], certificate: geometryTraversalFrustumCertificate(asset, outside, 0, view, { remaining: 1 }) },
+    { ...inputs[1], certificate: geometryTraversalFrustumCertificate(asset, inside, 0, view, { remaining: 1 }) }
+  ], 128, 16);
+  assert.deepEqual(shared, independent);
+  scratch.prepare(outside, 0, context);
+  scratch.prove({ remaining: 1 });
+  assert.deepEqual(geometryTraversalPlan(inputs, 128, 16), independent);
+});
+
 test("view certificate preserves every root seed and only removes proven zero output credit", () => {
   const asset = fixture();
   const input = Array.from({ length: 40 }, (_, instance) => ({

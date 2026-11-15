@@ -83,6 +83,9 @@ export interface AssetReleaseSceneOptions {
   /** CPU metadata admission, including the loader's conservative expansion charge. */
   readonly geometryMetadataBytes?: number;
   readonly locatorCacheBytes?: number;
+  /** Maximum simultaneously active authored placements. CPU membership only;
+   * device buffers still negotiate their own limits before GPU publication. */
+  readonly activePlacementCapacity?: number;
 }
 export interface AssetReleaseAttachment {
   /** Removes only the CPU membership added by this attachment. Await
@@ -141,7 +144,8 @@ export class AssetReleaseScene {
     readonly release: AssetRelease,
     readonly product: SceneProduct,
     readonly materialProduct: MaterialProduct,
-    private readonly geometryMetadataLimit: number
+    private readonly geometryMetadataLimit: number,
+    private readonly activePlacementCapacity: number
   ) {}
   get materials(): readonly StandardMaterial[] {
     return [...this.#materialInstances].sort(([a], [b]) => a - b).map(([, material]) => material);
@@ -154,6 +158,10 @@ export class AssetReleaseScene {
     options: AssetReleaseSceneOptions = {}
   ): Promise<AssetReleaseScene> {
     const metadataLimit = options.geometryMetadataBytes ?? 64 * 1024 ** 2;
+    const activePlacementCapacity = options.activePlacementCapacity ?? 1_048_576;
+    if (!Number.isSafeInteger(activePlacementCapacity) || activePlacementCapacity < 1 || activePlacementCapacity > 0xfffffffe) {
+      throw new RangeError("Release active placement capacity must be a positive u32 count");
+    }
     if (!Number.isSafeInteger(metadataLimit) || metadataLimit < 1 || metadataLimit > 8 * 1024 ** 3) {
       throw new RangeError("Release geometry CPU metadata budget must be in 1 byte..8 GiB");
     }
@@ -178,7 +186,7 @@ export class AssetReleaseScene {
       const material = await release.json<MaterialProduct>(scene.material, 8 * 1024 ** 2, signal);
       if (material.schema !== "eengine-material-product-v1" || material.instances.length > 65536)
         throw new Error("Invalid Material Product");
-      return new AssetReleaseScene(release, scene, material, metadataLimit);
+      return new AssetReleaseScene(release, scene, material, metadataLimit, activePlacementCapacity);
     } catch (error) {
       release.close();
       throw error;
@@ -812,6 +820,10 @@ export class AssetReleaseScene {
           });
         }
       }
+      const requestedPlacements = blocks.reduce((sum, block) => sum + block.count, 0);
+      if (this.#activeIds.size + requestedPlacements > this.activePlacementCapacity) {
+        throw new RangeError("Active cell placement capacity exceeded");
+      }
       const sets: InstanceSet[] = [],
         ids: Uint32Array[] = [],
         runtimeIds: Float64Array[] = [],
@@ -913,7 +925,7 @@ export class AssetReleaseScene {
         if (this.#closed || this.#epochs.get(activationKey) !== epoch)
           throw new Error("Cell activation retired during IO");
         if (
-          this.#activeIds.size + identities.size > 1_048_576 ||
+          this.#activeIds.size + identities.size > this.activePlacementCapacity ||
           [...identities].some((id) => this.#activeIds.has(id))
         )
           throw new RangeError("Active cell placement capacity/collision");
@@ -1059,6 +1071,7 @@ export class AssetReleaseScene {
       geometryMetadataBytes: this.#metadataBytes,
       modelDirectoryBytes: this.#modelDirectoryBytes,
       geometryMetadataLimit: this.geometryMetadataLimit,
+      activePlacementCapacity: this.activePlacementCapacity,
       cellDirectoryBytes: this.#cellDirectoryBytes,
       imageMetadataBytes: this.#imageMetadataBytes,
       retiringModels: this.#retirements.size,

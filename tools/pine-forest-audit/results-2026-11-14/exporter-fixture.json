@@ -1,0 +1,23 @@
+{
+  "scope": "synthetic scene only; no forest conversion or render pixels",
+  "blender": "5.2.2 LTS",
+  "uv_layers": [],
+  "generic_uv_export": {
+    "triangles": 2,
+    "attributes": [
+      {
+        "POSITION": 0,
+        "NORMAL": 1,
+        "TEXCOORD_0": 2
+      }
+    ],
+    "material_count": 1
+  },
+  "viewport_mode": "VIEWPORT",
+  "viewport_triangles": 2,
+  "render_mode": "RENDER",
+  "render_triangles": 12,
+  "apply_modifiers_export_triangles": 2,
+  "status": "passed",
+  "seconds": 2.990894299997308
+}

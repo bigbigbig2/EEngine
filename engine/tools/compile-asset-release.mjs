@@ -20,6 +20,7 @@ import { ImageTextureSource } from "../.test-dist/assets/ImageTextureSource.js";
 import { CookedAssetPreparation } from "../.test-dist/assets/codec/CookedAssetPreparation.js";
 import { Texture } from "../.test-dist/texture/Texture.js";
 import { pathToFileURL } from "node:url";
+import { OfflineInstanceSpool } from "./offline-instance-spool.mjs";
 
 /** Whole-scene products and global package assembly. Geometry and image Cook
  * outputs are compiler intermediates, never another deployment layout. */
@@ -58,6 +59,7 @@ export async function compileAssetRelease({
   const metadataFile = await open(metadataPath, "wx+");
   const metadataSlices = new Map();
   let metadataOffset = 0;
+  const instanceSpool = new OfflineInstanceSpool(join(output, `.publication-instances-${randomUUID()}`), signal);
   try {
     const record = async (
       bytes,
@@ -329,7 +331,6 @@ export async function compileAssetRelease({
     layout(materialId, { dependencyGroup: "scene-root", firstUseClass: 1, dependencies: images });
     const models = [],
       modelIds = new Map(),
-      groups = new Map(),
       bounds = [Infinity, Infinity, Infinity, -Infinity, -Infinity, -Infinity];
     const modelPrototypes = compiled.prototypes.map((prototype) => {
       const references = prototype.domains.map((domain) => compiled.assets[domain.asset]);
@@ -397,9 +398,10 @@ export async function compileAssetRelease({
       }
       prototypeModels.push(modelIndex);
     }
-    for (let index = 0; index < compiled.modelPlacements.length; index++) {
-      const instance = compiled.modelPlacements[index],
-        modelIndex = prototypeModels[instance.prototype],
+    let instanceIndex = 0;
+    for await (const instance of compiled.modelPlacements) {
+      signal?.throwIfAborted();
+      const modelIndex = prototypeModels[instance.prototype],
         { localBounds } = modelPrototypes[instance.prototype];
       // Spatial partition affects directory/locality only, never source matrix bits.
       const coords = instance.transform.slice(12, 15).map((value) => Math.floor(value / 64));
@@ -407,8 +409,6 @@ export async function compileAssetRelease({
         ? coords.join(",")
         : "global";
       const groupKey = `${cell}/${modelIndex}`;
-      let group = groups.get(groupKey);
-      if (!group) groups.set(groupKey, (group = { key: cell, model: modelIndex, rows: [] }));
       const worldBounds = [Infinity, Infinity, Infinity, -Infinity, -Infinity, -Infinity];
       const m = instance.transform;
       for (let corner = 0; corner < 8; corner++) {
@@ -421,16 +421,17 @@ export async function compileAssetRelease({
           bounds[axis + 3] = Math.max(bounds[axis + 3], value);
         }
       }
-      group.rows.push({
-        id: index,
+      await instanceSpool.append(groupKey, cell, modelIndex, {
+        id: instanceIndex++,
         matrix: instance.transform,
-        flags: instance.flags | 1,
-        bounds: worldBounds
-      });
+        flags: instance.flags | 1
+      }, worldBounds);
     }
+    if (instanceIndex !== compiled.modelPlacements.length) throw new Error("Model placement coverage mismatch");
+    await instanceSpool.finish();
     const cells = new Map(),
       cellBounds = new Map();
-    for (const group of groups.values()) {
+    for (const group of instanceSpool.groups.values()) {
       let blocks = cells.get(group.key);
       if (!blocks) cells.set(group.key, (blocks = []));
       const bound = cellBounds.get(group.key) ?? [
@@ -441,26 +442,19 @@ export async function compileAssetRelease({
         -Infinity,
         -Infinity
       ];
-      for (const row of group.rows)
-        for (let axis = 0; axis < 3; axis++) {
-          bound[axis] = Math.min(bound[axis], row.bounds[axis]);
-          bound[axis + 3] = Math.max(bound[axis + 3], row.bounds[axis + 3]);
-        }
+      for (let axis = 0; axis < 3; axis++) {
+        bound[axis] = Math.min(bound[axis], group.bounds[axis]);
+        bound[axis + 3] = Math.max(bound[axis + 3], group.bounds[axis + 3]);
+      }
       cellBounds.set(group.key, bound);
-      for (let start = 0; start < group.rows.length; start += 4096) {
-        const rows = group.rows.slice(start, start + 4096),
-          matrices = Float32Array.from(rows.flatMap((row) => row.matrix));
-        const bytes = writeInstanceProduct({
-          ids: Uint32Array.from(rows, (row) => row.id),
-          matrices,
-          flags: Uint32Array.from(rows, (row) => row.flags)
-        });
+      for await (const page of instanceSpool.pages(group)) {
+        const bytes = writeInstanceProduct(page);
         const blob = await put(bytes, "instance", 1, `cell/${group.key}`);
         layout(blob, { spatialKey: group.key, dependencyGroup: `cell/${group.key}`, firstUseClass: 4 });
         blocks.push({
           model: group.model,
           blob,
-          count: rows.length
+          count: page.count
         });
       }
     }
@@ -570,6 +564,7 @@ export async function compileAssetRelease({
   } finally {
     for (const source of sourceOwners) source.close();
     imagePreparation?.dispose();
-    await metadataFile.close();
+    try { await instanceSpool.close(); }
+    finally { await metadataFile.close(); }
   }
 }

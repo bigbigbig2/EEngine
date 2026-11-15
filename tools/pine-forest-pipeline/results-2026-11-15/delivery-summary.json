@@ -1,0 +1,161 @@
+{
+  "schema": "pine-forest-delivery-summary-v1",
+  "date": "2026-11-15",
+  "source": {
+    "directory": "D:\\data\\opensourceModel\\forest\\pipeline-2026-11-14\\forest-cook-source-v2",
+    "gltf": "D:\\data\\opensourceModel\\forest\\pipeline-2026-11-14\\forest-cook-source-v2\\forest.gltf",
+    "gltfSha256": "8df5cbce53112182c35f4dac27da5c9ac4d7220b2ae5b7a4957189585dfc42e0",
+    "cookInputsChecked": 90,
+    "cookInputBytes": 966637136,
+    "allFolderBytes": 1182028557,
+    "geometryBytes": 409141452,
+    "placementBytes": 82727600,
+    "textureBytes": 474033422,
+    "gltfBytes": 734662,
+    "images": 87,
+    "materials": 30,
+    "rootPrototypes": 131,
+    "ordinaryObjects": 11,
+    "sourceObjects": 142,
+    "sharedMeshes": 177,
+    "primitives": 194,
+    "uniquePrimitiveTriangles": 6569461,
+    "logicalTriangles": 4894771306,
+    "authoredRoots": 881649,
+    "componentPlacements": 2068190,
+    "categories": {
+      "ground_cover": 156104,
+      "dead_tree_stump": 758,
+      "dead_branch": 7296,
+      "fern": 14518,
+      "sapling": 2338,
+      "grass": 2180,
+      "moss": 653902,
+      "large_tree": 585,
+      "rock": 43641,
+      "roots": 327
+    },
+    "water": false,
+    "sourceSealIsHistorical": true
+  },
+  "cook": {
+    "directory": "D:\\data\\opensourceModel\\forest\\pipeline-2026-11-14\\forest-full-cook-v1",
+    "releaseDirectory": "D:/shu/engine/.local/assets/pine-forest",
+    "releaseId": "862b92c3189db3fcddf17945fa5872fd509352d2860709e06ccdcec6755fcd30",
+    "compilerWallSeconds": 725.1991424,
+    "monitoredWallSeconds": 726.1591241,
+    "resources": {
+      "orchestratorPeakPrivateBytes": 1465454592,
+      "wallSeconds": 726.1591241,
+      "scope": "Node orchestrator only; native child costs are recorded in cooker checkpoints",
+      "exitCode": 0,
+      "input": "forest-cook-source-v2/forest.gltf",
+      "budgetMiB": 16384
+    },
+    "peakNativeJobWorkingBytes": 671805440,
+    "physicalRelease": {
+      "geometry": 227159324,
+      "query": 49469724,
+      "image": 307630750,
+      "material": 184927,
+      "instance": 195712964,
+      "metadata": 6616380,
+      "packaging": 6940,
+      "physicalBytes": 786781009,
+      "files": 327
+    },
+    "verification": {
+      "releaseId": "862b92c3189db3fcddf17945fa5872fd509352d2860709e06ccdcec6755fcd30",
+      "source": {
+        "bytes": 966637136,
+        "images": 97,
+        "materials": 30,
+        "meshes": 177,
+        "path": "D:\\data\\opensourceModel\\forest\\pipeline-2026-11-14\\forest-cook-source-v2\\forest.gltf",
+        "primitives": 194,
+        "sha256": "8df5cbce53112182c35f4dac27da5c9ac4d7220b2ae5b7a4957189585dfc42e0",
+        "textures": 130,
+        "triangles": 6569461
+      },
+      "qualityEvaluated": false,
+      "geometryProducts": 17,
+      "pages": 2435,
+      "decodedGeometryBytes": 389530832,
+      "decodedQueryBytes": 79354880,
+      "leafTriangles": 6568959,
+      "exactBytes": 132894880,
+      "imageItems": 29908,
+      "instances": 2069874,
+      "cells": 32,
+      "contract": "All release blobs + all geometry/query pages through pinned WASM and resident validation; complete source leaf and placement coverage"
+    },
+    "uniqueInternedGeometryAssets": 186
+  },
+  "quality": {
+    "basicLighting": {
+      "status": "passed",
+      "frame": 206,
+      "refinement": {
+        "epoch": 2,
+        "phase": "view-settled",
+        "firstCompletedAtMs": 123411.08499999344,
+        "settledAtMs": 203616.5300000012,
+        "completedFrame": 201,
+        "texturesFull": true,
+        "geometryTarget": true,
+        "vsmValid": true,
+        "error": null
+      },
+      "effects": {
+        "vsm": false,
+        "ao": false,
+        "gi": false,
+        "ssr": false
+      }
+    },
+    "foliageCandidate": {
+      "status": "passed",
+      "scope": "Complete no-water Pine Forest at 1920x1080 DPR1; basic lighting; no altered SSE or membership; diagnostic candidate only: six foliage alpha cutoffs 0.5 -> 0.25; immutable Release unchanged",
+      "productionAdopted": false,
+      "refinement": {
+        "epoch": 2,
+        "phase": "view-settled",
+        "firstCompletedAtMs": 119670.25,
+        "settledAtMs": 217619.29999999702,
+        "completedFrame": 218,
+        "texturesFull": true,
+        "geometryTarget": true,
+        "vsmValid": true,
+        "error": null
+      }
+    },
+    "visualAccepted": false,
+    "open": "Foliage coverage/filtering and near/far visual qualification; original Release cutoff remains 0.5",
+    "precommitBasicLighting": {
+      "status": "passed",
+      "frame": 219,
+      "refinement": {
+        "epoch": 2,
+        "phase": "view-settled",
+        "firstCompletedAtMs": 126370.95499999821,
+        "settledAtMs": 222619.8900000006,
+        "completedFrame": 213,
+        "texturesFull": true,
+        "geometryTarget": true,
+        "vsmValid": true,
+        "error": null
+      },
+      "effects": {
+        "vsm": false,
+        "ao": false,
+        "gi": false,
+        "ssr": false
+      },
+      "attachedPlacements": 2069874,
+      "pageErrors": [],
+      "artifactDirectory": ".local/pine-forest/precommit-showcase-capture",
+      "visualAccepted": false
+    }
+  },
+  "scope": "Rehashed all 90 frozen Cook inputs; read existing successful Cook receipts; captured current cleaned Showcase with complete placement membership; no recook or asset mutation"
+}

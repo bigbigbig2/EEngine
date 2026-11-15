@@ -10,6 +10,22 @@
 //   note         provenance, or the exact observed blocker, shown in reports
 
 export const oracles = Object.freeze([
+  Object.freeze({ name: "pine-forest-material-release", file: "engine/tests/oracle/pine-forest-material-release-gpu.mjs",
+    url: "/engine/tests/oracle/pine-forest-material-release-gpu.mjs", entry: "runPineForestMaterialReleaseGpu",
+    requiredFeatures: ["texture-compression-bc", "float32-blendable", "texture-formats-tier1"],
+    requiredLimits: { maxStorageBuffersPerShaderStage: 16 }, timeoutMs: 240000,
+    allowPrefixes: [".local/pine-forest/cooked-material-pilot-v2/", ".local/extreme-web-asset/", "engine/src/assets/web-cook/wasm/vendor/", "engine/src/render/assets/"],
+    description: "Three real forest prototypes from cooked Scene Release, custom material graphs and 11 Image6 products through native renderer." }),
+  Object.freeze({ name: "pine-needle-renderer", file: "engine/tests/oracle/pine-needle-renderer-gpu.mjs",
+    url: "/engine/tests/oracle/pine-needle-renderer-gpu.mjs", entry: "runPineNeedleRendererGpu",
+    requiredFeatures: ["texture-compression-bc", "float32-blendable", "texture-formats-tier1"],
+    requiredLimits: { maxStorageBuffersPerShaderStage: 16 }, timeoutMs: 240000,
+    allowPrefixes: ["tools/pine-forest-pipeline/", ".local/pine-needle-native-v2/", ".local/extreme-web-asset/", "engine/src/assets/web-cook/wasm/vendor/", "engine/src/render/assets/"],
+    description: "4312-triangle real pine twig + native 4K BC products through actual NativeVisibility/NativeSurface, near and backlit." }),
+  Object.freeze({ name: "pine-material", file: "engine/tests/oracle/pine-material-gpu.mjs",
+    url: "/engine/tests/oracle/pine-material-gpu.mjs", entry: "runPineMaterialGpu",
+    allowPrefixes: ["tools/pine-forest-pipeline/", ".local/pine-material-pilot/"],
+    description: "Actual pine_twig image probes through native independent transmission and direct BRDF; separate exact coverage." }),
   Object.freeze({ name: "virtual-texture-terrain-debug", file: "engine/tests/oracle/virtual-texture-debug-gpu.mjs", url: "/engine/tests/oracle/virtual-texture-debug-gpu.mjs", entry: "runVirtualTextureTerrainDebugGpu", requiredFeatures: ["texture-compression-bc", "float32-blendable", "texture-formats-tier1", "indirect-first-instance"], requiredLimits: { maxStorageBuffersPerShaderStage: 16 }, allowPrefixes: ["engine/src/assets/web-cook/wasm/vendor/", "engine/src/render/assets/", ".local/extreme-web-asset/", ".local/assets/virtual-texture-terrain/"], timeoutMs: 240000, description: "Actual complete cooked terrain through Renderer, physical sky, temporal reconstruction and native VT/material diagnostic modes." }),
   Object.freeze({ name: "virtual-texture-debug", file: "engine/tests/oracle/virtual-texture-debug-gpu.mjs", url: "/engine/tests/oracle/virtual-texture-debug-gpu.mjs", entry: "runVirtualTextureDebugGpu", requiredLimits: { maxStorageBuffersPerShaderStage: 16 }, timeoutMs: 120000, description: "Real VT trilinear diagnostics, unchanged sampling/feedback, native shader profiles, heatmaps and preview abort/retry/retirement." }),
   Object.freeze({ name: "authored-directional", file: "engine/tests/oracle/authored-directional-gpu.mjs",

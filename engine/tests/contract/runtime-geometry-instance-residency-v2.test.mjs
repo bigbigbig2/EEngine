@@ -385,14 +385,16 @@ test("Instance V2 narrows stable, small, large, static, material, and visibility
     },
     largeCommand
   );
-  assert.equal(large.uploadedBytes, 4 * GPU_INSTANCE_DYNAMIC_RECORD_STRIDE);
-  const largeUploads = writes.slice(-source.count);
+  const largeBytes = 3 * GPU_INSTANCE_RECORD_STRIDE + GPU_INSTANCE_DYNAMIC_RECORD_STRIDE;
+  assert.equal(large.uploadedBytes, largeBytes);
+  const upload = writes.at(-1);
+  assert.equal(upload.size, largeBytes, "one complete span for adjacent live slots");
+  const largeView = new DataView(upload.data, upload.dataOffset, upload.size);
   for (let index = 0; index < source.count; index++) {
-    const upload = largeUploads[index];
-    const largeView = new DataView(upload.data, upload.dataOffset, upload.size);
     assert.equal(
       largeView.getUint32(
-        GPU_INSTANCE_RECORD_OFFSETS.dynamic_revision - GPU_INSTANCE_STATIC_RECORD_STRIDE,
+        index * GPU_INSTANCE_RECORD_STRIDE +
+          GPU_INSTANCE_RECORD_OFFSETS.dynamic_revision - GPU_INSTANCE_STATIC_RECORD_STRIDE,
         true
       ),
       source.deformationRevisions[index],
@@ -441,7 +443,7 @@ test("Instance V2 narrows stable, small, large, static, material, and visibility
   assert.equal(scene.evidence().visibilityPatchBytes, 4);
   assert.deepEqual(scene.profilePatchByteDeltas(), {
     staticPatchBytes: 20,
-    transformPatchBytes: 5 * GPU_INSTANCE_DYNAMIC_RECORD_STRIDE,
+    transformPatchBytes: GPU_INSTANCE_DYNAMIC_RECORD_STRIDE + largeBytes,
     materialPatchBytes: 8,
     visibilityPatchBytes: 4
   });

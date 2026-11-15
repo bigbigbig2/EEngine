@@ -1,0 +1,3859 @@
+{
+  "schema": "pine-material-prototypes-v1",
+  "source": {
+    "path": "D:\\data\\opensourceModel\\forest\\polyhaven_pine_fir_forest.blend",
+    "bytes": 437538814,
+    "sha256": "fdce77741081f462f11e5cefe8bf79a0bc796727dbb6e51d12fc6cf20e9c9cfb"
+  },
+  "experiments": {
+    "bark": {
+      "kind": "bark",
+      "triangles": 23170,
+      "source_snapshot": "D:/data/opensourceModel/forest/pipeline-2026-11-14/prototype-pine01-components/prototype.blend",
+      "source_sha256": "e68ceeb11770bbedb061590f27435bcf703fbcf57ee330c0ca1e5be38dd71e64",
+      "size": 512,
+      "samples": 64,
+      "seed": 0,
+      "sun_energy": 3,
+      "world_strength": 0.03,
+      "exposure": 2,
+      "bake": {
+        "size": 2048,
+        "seconds": 1.8143577000009827,
+        "atlas": "BarkNormalAtlas",
+        "uv_layers": [
+          {
+            "name": "UVMap",
+            "active_render": true
+          },
+          {
+            "name": "BarkNormalAtlas",
+            "active_render": false
+          }
+        ],
+        "source_height_scale": 0.20000000298023224,
+        "source_midlevel": 0.5,
+        "profile": "Cycles NORMAL bake of source BUMP output; visual test decides acceptance"
+      },
+      "cameras": {
+        "near": {
+          "camera_matrix": [
+            [
+              0.7381919622421265,
+              0.39669591188430786,
+              -0.5456234216690063,
+              -14.250354766845703
+            ],
+            [
+              -0.6745907068252563,
+              0.43409690260887146,
+              -0.5970655679702759,
+              -15.780881881713867
+            ],
+            [
+              -2.5439350181954978e-8,
+              0.8088214993476868,
+              0.5880542397499084,
+              21.878345489501953
+            ],
+            [
+              0,
+              0,
+              0,
+              1
+            ]
+          ],
+          "light_direction": [
+            -0.5456234812736511,
+            -0.5970655679702759,
+            0.5880542993545532
+          ],
+          "ortho_scale": 1.2
+        },
+        "grazing": {
+          "camera_matrix": [
+            [
+              0.7381919622421265,
+              0.39669591188430786,
+              -0.5456234216690063,
+              -14.250354766845703
+            ],
+            [
+              -0.6745907068252563,
+              0.43409690260887146,
+              -0.5970655679702759,
+              -15.780881881713867
+            ],
+            [
+              -2.5439350181954978e-8,
+              0.8088214993476868,
+              0.5880542397499084,
+              21.878345489501953
+            ],
+            [
+              0,
+              0,
+              0,
+              1
+            ]
+          ],
+          "light_direction": [
+            0.6679252982139587,
+            -0.7409229874610901,
+            0.07006382942199707
+          ],
+          "ortho_scale": 1.2
+        },
+        "backlit": {
+          "camera_matrix": [
+            [
+              0.7381919622421265,
+              0.39669591188430786,
+              -0.5456234216690063,
+              -14.250354766845703
+            ],
+            [
+              -0.6745907068252563,
+              0.43409690260887146,
+              -0.5970655679702759,
+              -15.780881881713867
+            ],
+            [
+              -2.5439350181954978e-8,
+              0.8088214993476868,
+              0.5880542397499084,
+              21.878345489501953
+            ],
+            [
+              0,
+              0,
+              0,
+              1
+            ]
+          ],
+          "light_direction": [
+            0.6797991394996643,
+            0.4531727731227875,
+            -0.5766346454620361
+          ],
+          "ortho_scale": 1.2
+        },
+        "shadow": {
+          "camera_matrix": [
+            [
+              0.7381919622421265,
+              0.39669591188430786,
+              -0.5456234216690063,
+              -14.250354766845703
+            ],
+            [
+              -0.6745907068252563,
+              0.43409690260887146,
+              -0.5970655679702759,
+              -15.780881881713867
+            ],
+            [
+              -2.5439350181954978e-8,
+              0.8088214993476868,
+              0.5880542397499084,
+              21.878345489501953
+            ],
+            [
+              0,
+              0,
+              0,
+              1
+            ]
+          ],
+          "light_direction": [
+            -0.19283849000930786,
+            -0.6922256350517273,
+            0.6954399943351746
+          ],
+          "ortho_scale": 1.2
+        }
+      },
+      "scope": "isolated real prototype Cycles conversion screen; no EEngine qualification",
+      "results": [
+        {
+          "candidate": "source",
+          "case": "near",
+          "seconds": 1.7293136000007507,
+          "linear_rgb_mae_support": 0,
+          "linear_rgb_relative_l1": 0,
+          "alpha_mae": 0,
+          "coverage_relative_error": 0,
+          "silhouette_iou": 1,
+          "finite": true
+        },
+        {
+          "candidate": "source",
+          "case": "grazing",
+          "seconds": 1.5468203999989782,
+          "linear_rgb_mae_support": 0,
+          "linear_rgb_relative_l1": 0,
+          "alpha_mae": 0,
+          "coverage_relative_error": 0,
+          "silhouette_iou": 1,
+          "finite": true
+        },
+        {
+          "candidate": "source",
+          "case": "backlit",
+          "seconds": 1.501651500002481,
+          "linear_rgb_mae_support": 0,
+          "linear_rgb_relative_l1": 0,
+          "alpha_mae": 0,
+          "coverage_relative_error": 0,
+          "silhouette_iou": 1,
+          "finite": true
+        },
+        {
+          "candidate": "source",
+          "case": "shadow",
+          "seconds": 3.5292726999978186,
+          "linear_rgb_mae_support": 0,
+          "linear_rgb_relative_l1": 0,
+          "alpha_mae": 0,
+          "coverage_relative_error": 0,
+          "silhouette_iou": 1,
+          "finite": true,
+          "receiver_shadow_iou": 1,
+          "receiver_shadow_relative_l1": 0,
+          "receiver_shadow_pixels": 71294
+        },
+        {
+          "candidate": "source-no-bump-correction",
+          "case": "near",
+          "seconds": 1.554708199997549,
+          "linear_rgb_mae_support": 0.003535406431183219,
+          "linear_rgb_relative_l1": 0.2919939458370209,
+          "alpha_mae": 0,
+          "coverage_relative_error": 0,
+          "silhouette_iou": 1,
+          "finite": true
+        },
+        {
+          "candidate": "source-no-bump-correction",
+          "case": "grazing",
+          "seconds": 1.5036293000011938,
+          "linear_rgb_mae_support": 0.000982282916083932,
+          "linear_rgb_relative_l1": 0.22389203310012817,
+          "alpha_mae": 0,
+          "coverage_relative_error": 0,
+          "silhouette_iou": 1,
+          "finite": true
+        },
+        {
+          "candidate": "source-no-bump-correction",
+          "case": "backlit",
+          "seconds": 1.4291255999996793,
+          "linear_rgb_mae_support": 0.00936193484812975,
+          "linear_rgb_relative_l1": 0.9819688200950623,
+          "alpha_mae": 0,
+          "coverage_relative_error": 0,
+          "silhouette_iou": 1,
+          "finite": true
+        },
+        {
+          "candidate": "source-no-bump-correction",
+          "case": "shadow",
+          "seconds": 3.502915799996117,
+          "linear_rgb_mae_support": 0.0009749026503413916,
+          "linear_rgb_relative_l1": 0.0022893024142831564,
+          "alpha_mae": 0,
+          "coverage_relative_error": 0,
+          "silhouette_iou": 1,
+          "finite": true,
+          "receiver_shadow_iou": 1,
+          "receiver_shadow_relative_l1": 0.0004278948181308806,
+          "receiver_shadow_pixels": 71294
+        },
+        {
+          "candidate": "normal-only-control",
+          "case": "near",
+          "seconds": 1.8069402999972226,
+          "linear_rgb_mae_support": 0.0063201491720974445,
+          "linear_rgb_relative_l1": 0.5219895839691162,
+          "alpha_mae": 0,
+          "coverage_relative_error": 0,
+          "silhouette_iou": 1,
+          "finite": true
+        },
+        {
+          "candidate": "normal-only-control",
+          "case": "grazing",
+          "seconds": 1.4238301000004867,
+          "linear_rgb_mae_support": 0.0028180074878036976,
+          "linear_rgb_relative_l1": 0.642309308052063,
+          "alpha_mae": 0,
+          "coverage_relative_error": 0,
+          "silhouette_iou": 1,
+          "finite": true
+        },
+        {
+          "candidate": "normal-only-control",
+          "case": "backlit",
+          "seconds": 1.288988000000245,
+          "linear_rgb_mae_support": 0.009228949435055256,
+          "linear_rgb_relative_l1": 0.968019962310791,
+          "alpha_mae": 0,
+          "coverage_relative_error": 0,
+          "silhouette_iou": 1,
+          "finite": true
+        },
+        {
+          "candidate": "normal-only-control",
+          "case": "shadow",
+          "seconds": 3.3253939999995055,
+          "linear_rgb_mae_support": 0.0015360425459221005,
+          "linear_rgb_relative_l1": 0.0036069918423891068,
+          "alpha_mae": 0,
+          "coverage_relative_error": 0,
+          "silhouette_iou": 1,
+          "finite": true,
+          "receiver_shadow_iou": 1,
+          "receiver_shadow_relative_l1": 0.00010754130926216021,
+          "receiver_shadow_pixels": 71294
+        },
+        {
+          "candidate": "explicit-bump-after-normal",
+          "case": "near",
+          "seconds": 1.4906563999975333,
+          "linear_rgb_mae_support": 0.005007184110581875,
+          "linear_rgb_relative_l1": 0.4135500490665436,
+          "alpha_mae": 0,
+          "coverage_relative_error": 0,
+          "silhouette_iou": 1,
+          "finite": true
+        },
+        {
+          "candidate": "explicit-bump-after-normal",
+          "case": "grazing",
+          "seconds": 1.4467708000011044,
+          "linear_rgb_mae_support": 0.0017046878347173333,
+          "linear_rgb_relative_l1": 0.3885500133037567,
+          "alpha_mae": 0,
+          "coverage_relative_error": 0,
+          "silhouette_iou": 1,
+          "finite": true
+        },
+        {
+          "candidate": "explicit-bump-after-normal",
+          "case": "backlit",
+          "seconds": 1.3701308000017889,
+          "linear_rgb_mae_support": 0.008192848414182663,
+          "linear_rgb_relative_l1": 0.8593438863754272,
+          "alpha_mae": 0,
+          "coverage_relative_error": 0,
+          "silhouette_iou": 1,
+          "finite": true
+        },
+        {
+          "candidate": "explicit-bump-after-normal",
+          "case": "shadow",
+          "seconds": 3.429314000000886,
+          "linear_rgb_mae_support": 0.0015366346342489123,
+          "linear_rgb_relative_l1": 0.0036083818413317204,
+          "alpha_mae": 0,
+          "coverage_relative_error": 0,
+          "silhouette_iou": 1,
+          "finite": true,
+          "receiver_shadow_iou": 0.9999859735742138,
+          "receiver_shadow_relative_l1": 0.0012298163492232561,
+          "receiver_shadow_pixels": 71294
+        },
+        {
+          "candidate": "baked-source-final-normal",
+          "case": "near",
+          "seconds": 1.4640509999953792,
+          "linear_rgb_mae_support": 0.007120445370674133,
+          "linear_rgb_relative_l1": 0.5880871415138245,
+          "alpha_mae": 0,
+          "coverage_relative_error": 0,
+          "silhouette_iou": 1,
+          "finite": true
+        },
+        {
+          "candidate": "baked-source-final-normal",
+          "case": "grazing",
+          "seconds": 1.3692643999966094,
+          "linear_rgb_mae_support": 0.003535703755915165,
+          "linear_rgb_relative_l1": 0.8058940172195435,
+          "alpha_mae": 0,
+          "coverage_relative_error": 0,
+          "silhouette_iou": 1,
+          "finite": true
+        },
+        {
+          "candidate": "baked-source-final-normal",
+          "case": "backlit",
+          "seconds": 1.3409720999989077,
+          "linear_rgb_mae_support": 0.009649892337620258,
+          "linear_rgb_relative_l1": 1.0121724605560303,
+          "alpha_mae": 0,
+          "coverage_relative_error": 0,
+          "silhouette_iou": 1,
+          "finite": true
+        },
+        {
+          "candidate": "baked-source-final-normal",
+          "case": "shadow",
+          "seconds": 3.3290361000035773,
+          "linear_rgb_mae_support": 0.0020638436544686556,
+          "linear_rgb_relative_l1": 0.004846394062042236,
+          "alpha_mae": 0,
+          "coverage_relative_error": 0,
+          "silhouette_iou": 1,
+          "finite": true,
+          "receiver_shadow_iou": 1,
+          "receiver_shadow_relative_l1": 0.0013260311679914594,
+          "receiver_shadow_pixels": 71294
+        }
+      ],
+      "resources": {
+        "exit_code": 0,
+        "failure": null,
+        "wall_seconds": 46.9520869,
+        "peak_private_bytes": 1971314688,
+        "peak_working_set_bytes": 1225117696,
+        "memory_limit_bytes": 17179869184,
+        "timeout_seconds": 1200,
+        "script_sha256": "4dea32d72638d7018f664de44c5d24c4d6fae83174a978dc903e21616c65f759",
+        "script_sha256_at_exit": "4dea32d72638d7018f664de44c5d24c4d6fae83174a978dc903e21616c65f759",
+        "startup_sha256": "60e9cf5e58ef0e0aa5cf768264ea8a375b86744115dbeaae0a10371e129f431e",
+        "arguments": [
+          "--background",
+          "--factory-startup",
+          "--disable-autoexec",
+          "--python-use-system-env",
+          "--python-exit-code",
+          "1",
+          "--python",
+          "D:\\shu\\engine\\tools\\pine-forest-pipeline\\material-prototype-pilot.py",
+          "--",
+          "--out",
+          "D:\\data\\opensourceModel\\forest\\pipeline-2026-11-14\\bark-material-screen-v6",
+          "--snapshot",
+          "D:/data/opensourceModel/forest/pipeline-2026-11-14/prototype-pine01-components/prototype.blend",
+          "--kind",
+          "bark"
+        ],
+        "artifact_bytes": 152519575
+      },
+      "screens": {
+        "source": {
+          "maxLinearRgbRelativeL1": 0,
+          "minIou": 1,
+          "maxAbsCoverageError": 0,
+          "shadow": {
+            "candidate": "source",
+            "case": "shadow",
+            "seconds": 3.5292726999978186,
+            "linear_rgb_mae_support": 0,
+            "linear_rgb_relative_l1": 0,
+            "alpha_mae": 0,
+            "coverage_relative_error": 0,
+            "silhouette_iou": 1,
+            "finite": true,
+            "receiver_shadow_iou": 1,
+            "receiver_shadow_relative_l1": 0,
+            "receiver_shadow_pixels": 71294
+          }
+        },
+        "source-no-bump-correction": {
+          "maxLinearRgbRelativeL1": 0.9819688200950623,
+          "minIou": 1,
+          "maxAbsCoverageError": 0,
+          "shadow": {
+            "candidate": "source-no-bump-correction",
+            "case": "shadow",
+            "seconds": 3.502915799996117,
+            "linear_rgb_mae_support": 0.0009749026503413916,
+            "linear_rgb_relative_l1": 0.0022893024142831564,
+            "alpha_mae": 0,
+            "coverage_relative_error": 0,
+            "silhouette_iou": 1,
+            "finite": true,
+            "receiver_shadow_iou": 1,
+            "receiver_shadow_relative_l1": 0.0004278948181308806,
+            "receiver_shadow_pixels": 71294
+          }
+        },
+        "normal-only-control": {
+          "maxLinearRgbRelativeL1": 0.968019962310791,
+          "minIou": 1,
+          "maxAbsCoverageError": 0,
+          "shadow": {
+            "candidate": "normal-only-control",
+            "case": "shadow",
+            "seconds": 3.3253939999995055,
+            "linear_rgb_mae_support": 0.0015360425459221005,
+            "linear_rgb_relative_l1": 0.0036069918423891068,
+            "alpha_mae": 0,
+            "coverage_relative_error": 0,
+            "silhouette_iou": 1,
+            "finite": true,
+            "receiver_shadow_iou": 1,
+            "receiver_shadow_relative_l1": 0.00010754130926216021,
+            "receiver_shadow_pixels": 71294
+          }
+        },
+        "explicit-bump-after-normal": {
+          "maxLinearRgbRelativeL1": 0.8593438863754272,
+          "minIou": 1,
+          "maxAbsCoverageError": 0,
+          "shadow": {
+            "candidate": "explicit-bump-after-normal",
+            "case": "shadow",
+            "seconds": 3.429314000000886,
+            "linear_rgb_mae_support": 0.0015366346342489123,
+            "linear_rgb_relative_l1": 0.0036083818413317204,
+            "alpha_mae": 0,
+            "coverage_relative_error": 0,
+            "silhouette_iou": 1,
+            "finite": true,
+            "receiver_shadow_iou": 0.9999859735742138,
+            "receiver_shadow_relative_l1": 0.0012298163492232561,
+            "receiver_shadow_pixels": 71294
+          }
+        },
+        "baked-source-final-normal": {
+          "maxLinearRgbRelativeL1": 1.0121724605560303,
+          "minIou": 1,
+          "maxAbsCoverageError": 0,
+          "shadow": {
+            "candidate": "baked-source-final-normal",
+            "case": "shadow",
+            "seconds": 3.3290361000035773,
+            "linear_rgb_mae_support": 0.0020638436544686556,
+            "linear_rgb_relative_l1": 0.004846394062042236,
+            "alpha_mae": 0,
+            "coverage_relative_error": 0,
+            "silhouette_iou": 1,
+            "finite": true,
+            "receiver_shadow_iou": 1,
+            "receiver_shadow_relative_l1": 0.0013260311679914594,
+            "receiver_shadow_pixels": 71294
+          }
+        }
+      },
+      "reference": {
+        "path": "D:\\data\\opensourceModel\\forest\\pipeline-2026-11-14\\bark-material-screen-v6\\comparison.json",
+        "bytes": 11443,
+        "sha256": "426a3088872680a6cbdc6604b0a9b720873782f09f440194547780dadb0ebea3"
+      }
+    },
+    "needle": {
+      "kind": "needle",
+      "triangles": 4312,
+      "source_snapshot": "D:/data/opensourceModel/forest/pipeline-2026-11-14/prototype-pine_twig_02/prototype.blend",
+      "source_sha256": "b8937acab9075b9db72087343c0992f8b3e801aae619cdf5b60743463ce9b5ab",
+      "size": 1024,
+      "samples": 128,
+      "seed": 0,
+      "sun_energy": 3,
+      "world_strength": 0.03,
+      "exposure": 2,
+      "bake": null,
+      "cameras": {
+        "near": {
+          "camera_matrix": [
+            [
+              -0.9965677261352539,
+              -0.08188140392303467,
+              0.012172754853963852,
+              0.05621073395013809
+            ],
+            [
+              0.08278127759695053,
+              -0.9857345223426819,
+              0.1465425193309784,
+              0.8370733261108398
+            ],
+            [
+              -2.682992716884769e-9,
+              0.147047221660614,
+              0.9891294836997986,
+              2.892681360244751
+            ],
+            [
+              0,
+              0,
+              0,
+              1
+            ]
+          ],
+          "light_direction": [
+            0.012172780930995941,
+            0.14654266834259033,
+            0.9891294240951538
+          ],
+          "ortho_scale": 1.1225346495238446
+        },
+        "backlit": {
+          "camera_matrix": [
+            [
+              -0.9965677261352539,
+              -0.08188140392303467,
+              0.012172754853963852,
+              0.05621073395013809
+            ],
+            [
+              0.08278127759695053,
+              -0.9857345223426819,
+              0.1465425193309784,
+              0.8370733261108398
+            ],
+            [
+              -2.682992716884769e-9,
+              0.147047221660614,
+              0.9891294836997986,
+              2.892681360244751
+            ],
+            [
+              0,
+              0,
+              0,
+              1
+            ]
+          ],
+          "light_direction": [
+            -0.20737941563129425,
+            -0.12746216356754303,
+            -0.9699212312698364
+          ],
+          "ortho_scale": 1.1225346495238446
+        },
+        "back-face": {
+          "camera_matrix": [
+            [
+              -0.9965677261352539,
+              -0.08188140392303467,
+              0.012172754853963852,
+              0.05621073395013809
+            ],
+            [
+              0.08278127759695053,
+              -0.9857345223426819,
+              0.1465425193309784,
+              0.8370733261108398
+            ],
+            [
+              -2.682992716884769e-9,
+              0.147047221660614,
+              0.9891294836997986,
+              2.892681360244751
+            ],
+            [
+              0,
+              0,
+              0,
+              1
+            ]
+          ],
+          "light_direction": [
+            0.012172780930995941,
+            0.14654266834259033,
+            0.9891294240951538
+          ],
+          "ortho_scale": 1.1225346495238446
+        },
+        "grazing": {
+          "camera_matrix": [
+            [
+              0.9965677261352539,
+              -0.08188148587942123,
+              -0.01217278279364109,
+              -0.016825951635837555
+            ],
+            [
+              -0.0827813670039177,
+              -0.9857344627380371,
+              -0.14654281735420227,
+              -0.042182713747024536
+            ],
+            [
+              1.2419782535744162e-8,
+              0.1470475196838379,
+              -0.9891294240951538,
+              -3.0420949459075928
+            ],
+            [
+              0,
+              0,
+              0,
+              1
+            ]
+          ],
+          "light_direction": [
+            -0.9880186915397644,
+            0.09965147078037262,
+            0.11785003542900085
+          ],
+          "ortho_scale": 1.1225346495238446
+        },
+        "shadow": {
+          "camera_matrix": [
+            [
+              -0.9965677261352539,
+              -0.08188140392303467,
+              0.012172754853963852,
+              0.05621073395013809
+            ],
+            [
+              0.08278127759695053,
+              -0.9857345223426819,
+              0.1465425193309784,
+              0.8370733261108398
+            ],
+            [
+              -2.682992716884769e-9,
+              0.147047221660614,
+              0.9891294836997986,
+              2.892681360244751
+            ],
+            [
+              0,
+              0,
+              0,
+              1
+            ]
+          ],
+          "light_direction": [
+            -0.327401727437973,
+            -0.02006208337843418,
+            0.9446722269058228
+          ],
+          "ortho_scale": 1.1225346495238446
+        }
+      },
+      "scope": "isolated real prototype Cycles conversion screen; no EEngine qualification",
+      "results": [
+        {
+          "candidate": "source",
+          "case": "near",
+          "seconds": 4.548959899999318,
+          "linear_rgb_mae_support": 0,
+          "linear_rgb_relative_l1": 0,
+          "alpha_mae": 0,
+          "coverage_relative_error": 0,
+          "silhouette_iou": 1,
+          "finite": true
+        },
+        {
+          "candidate": "source",
+          "case": "backlit",
+          "seconds": 5.044768300002033,
+          "linear_rgb_mae_support": 0,
+          "linear_rgb_relative_l1": 0,
+          "alpha_mae": 0,
+          "coverage_relative_error": 0,
+          "silhouette_iou": 1,
+          "finite": true
+        },
+        {
+          "candidate": "source",
+          "case": "back-face",
+          "seconds": 4.406727400004456,
+          "linear_rgb_mae_support": 0,
+          "linear_rgb_relative_l1": 0,
+          "alpha_mae": 0,
+          "coverage_relative_error": 0,
+          "silhouette_iou": 1,
+          "finite": true
+        },
+        {
+          "candidate": "source",
+          "case": "grazing",
+          "seconds": 4.576591500001086,
+          "linear_rgb_mae_support": 0,
+          "linear_rgb_relative_l1": 0,
+          "alpha_mae": 0,
+          "coverage_relative_error": 0,
+          "silhouette_iou": 1,
+          "finite": true
+        },
+        {
+          "candidate": "source",
+          "case": "shadow",
+          "seconds": 21.608161199997994,
+          "linear_rgb_mae_support": 0,
+          "linear_rgb_relative_l1": 0,
+          "alpha_mae": 0,
+          "coverage_relative_error": 0,
+          "silhouette_iou": 1,
+          "finite": true,
+          "receiver_shadow_iou": 1,
+          "receiver_shadow_relative_l1": 0,
+          "receiver_shadow_pixels": 68306
+        },
+        {
+          "candidate": "contracted-additive",
+          "case": "near",
+          "seconds": 4.649043299999903,
+          "linear_rgb_mae_support": 2.744922900088653e-10,
+          "linear_rgb_relative_l1": 9.804174361249807e-9,
+          "alpha_mae": 2.3641177904210053e-10,
+          "coverage_relative_error": 0,
+          "silhouette_iou": 1,
+          "finite": true
+        },
+        {
+          "candidate": "contracted-additive",
+          "case": "backlit",
+          "seconds": 4.596273700000893,
+          "linear_rgb_mae_support": 3.977376650254882e-9,
+          "linear_rgb_relative_l1": 3.948379685425607e-7,
+          "alpha_mae": 2.3641177904210053e-10,
+          "coverage_relative_error": 0,
+          "silhouette_iou": 1,
+          "finite": true
+        },
+        {
+          "candidate": "contracted-additive",
+          "case": "back-face",
+          "seconds": 5.7164363999982015,
+          "linear_rgb_mae_support": 4.501527151035134e-9,
+          "linear_rgb_relative_l1": 5.856621783095761e-7,
+          "alpha_mae": 5.974357009108644e-9,
+          "coverage_relative_error": 1.5981783008101047e-7,
+          "silhouette_iou": 1,
+          "finite": true
+        },
+        {
+          "candidate": "contracted-additive",
+          "case": "grazing",
+          "seconds": 6.941169400000945,
+          "linear_rgb_mae_support": 1.5187771040814368e-9,
+          "linear_rgb_relative_l1": 1.4546714055541088e-7,
+          "alpha_mae": 2.3641177904210053e-10,
+          "coverage_relative_error": 0,
+          "silhouette_iou": 1,
+          "finite": true
+        },
+        {
+          "candidate": "contracted-additive",
+          "case": "shadow",
+          "seconds": 23.65321530000074,
+          "linear_rgb_mae_support": 3.674994475399984e-10,
+          "linear_rgb_relative_l1": 5.341431186245416e-10,
+          "alpha_mae": 0,
+          "coverage_relative_error": 0,
+          "silhouette_iou": 1,
+          "finite": true,
+          "receiver_shadow_iou": 1,
+          "receiver_shadow_relative_l1": 1.4165316697400954e-9,
+          "receiver_shadow_pixels": 68306
+        },
+        {
+          "candidate": "coverage-gated",
+          "case": "near",
+          "seconds": 4.497746199995163,
+          "linear_rgb_mae_support": 0.00001179310947918566,
+          "linear_rgb_relative_l1": 0.000421225733589381,
+          "alpha_mae": 0.000023333604985964485,
+          "coverage_relative_error": 0.0000022377462300937623,
+          "silhouette_iou": 0.9994722633811679,
+          "finite": true
+        },
+        {
+          "candidate": "coverage-gated",
+          "case": "backlit",
+          "seconds": 4.682237599998189,
+          "linear_rgb_mae_support": 0.00019841000903397799,
+          "linear_rgb_relative_l1": 0.019696608185768127,
+          "alpha_mae": 0.000023333604985964485,
+          "coverage_relative_error": 0.0000022377462300937623,
+          "silhouette_iou": 0.9994722633811679,
+          "finite": true
+        },
+        {
+          "candidate": "coverage-gated",
+          "case": "back-face",
+          "seconds": 4.58349709999311,
+          "linear_rgb_mae_support": 0.00019502168288454413,
+          "linear_rgb_relative_l1": 0.02537357248365879,
+          "alpha_mae": 0.000023356085876002908,
+          "coverage_relative_error": -4.794534902430314e-7,
+          "silhouette_iou": 0.9994520770339104,
+          "finite": true
+        },
+        {
+          "candidate": "coverage-gated",
+          "case": "grazing",
+          "seconds": 4.939129000005778,
+          "linear_rgb_mae_support": 0.00007095734326867387,
+          "linear_rgb_relative_l1": 0.006796322297304869,
+          "alpha_mae": 0.000023333604985964485,
+          "coverage_relative_error": 0.0000022377462300937623,
+          "silhouette_iou": 0.9994722633811679,
+          "finite": true
+        },
+        {
+          "candidate": "coverage-gated",
+          "case": "shadow",
+          "seconds": 23.37454109999817,
+          "linear_rgb_mae_support": 0.000045801280066370964,
+          "linear_rgb_relative_l1": 0.00006656999903498217,
+          "alpha_mae": 0,
+          "coverage_relative_error": 0,
+          "silhouette_iou": 1,
+          "finite": true,
+          "receiver_shadow_iou": 0.9998828902681813,
+          "receiver_shadow_relative_l1": 0.0001397944870404899,
+          "receiver_shadow_pixels": 68306
+        },
+        {
+          "candidate": "coverage-compensated",
+          "case": "near",
+          "seconds": 5.043694500003767,
+          "linear_rgb_mae_support": 3.0966176844948734e-10,
+          "linear_rgb_relative_l1": 1.1060339311086409e-8,
+          "alpha_mae": 3.0456703825620934e-10,
+          "coverage_relative_error": 0,
+          "silhouette_iou": 1,
+          "finite": true
+        },
+        {
+          "candidate": "coverage-compensated",
+          "case": "backlit",
+          "seconds": 5.021334300006856,
+          "linear_rgb_mae_support": 4.4810151145213695e-9,
+          "linear_rgb_relative_l1": 4.448345976015844e-7,
+          "alpha_mae": 3.0456703825620934e-10,
+          "coverage_relative_error": 0,
+          "silhouette_iou": 1,
+          "finite": true
+        },
+        {
+          "candidate": "coverage-compensated",
+          "case": "back-face",
+          "seconds": 4.951334899997164,
+          "linear_rgb_mae_support": 5.053307106095417e-9,
+          "linear_rgb_relative_l1": 6.574504141099169e-7,
+          "alpha_mae": 6.041034339432372e-9,
+          "coverage_relative_error": 1.5981783008101047e-7,
+          "silhouette_iou": 1,
+          "finite": true
+        },
+        {
+          "candidate": "coverage-compensated",
+          "case": "grazing",
+          "seconds": 5.106015999997908,
+          "linear_rgb_mae_support": 1.6886958498218974e-9,
+          "linear_rgb_relative_l1": 1.6174180927919224e-7,
+          "alpha_mae": 3.0456703825620934e-10,
+          "coverage_relative_error": 0,
+          "silhouette_iou": 1,
+          "finite": true
+        },
+        {
+          "candidate": "coverage-compensated",
+          "case": "shadow",
+          "seconds": 23.837417599999753,
+          "linear_rgb_mae_support": 4.949918253061014e-10,
+          "linear_rgb_relative_l1": 7.194472795291063e-10,
+          "alpha_mae": 0,
+          "coverage_relative_error": 0,
+          "silhouette_iou": 1,
+          "finite": true,
+          "receiver_shadow_iou": 1,
+          "receiver_shadow_relative_l1": 1.958146755853818e-9,
+          "receiver_shadow_pixels": 68306
+        }
+      ],
+      "resources": {
+        "exit_code": 0,
+        "failure": null,
+        "wall_seconds": 191.067548,
+        "peak_private_bytes": 2003484672,
+        "peak_working_set_bytes": 913047552,
+        "memory_limit_bytes": 17179869184,
+        "timeout_seconds": 1200,
+        "script_sha256": "a8dac8c9647d2ba7823f1126d7987209f8da86498ae5cfae5e6e234c1da7e4ab",
+        "script_sha256_at_exit": "a8dac8c9647d2ba7823f1126d7987209f8da86498ae5cfae5e6e234c1da7e4ab",
+        "startup_sha256": "60e9cf5e58ef0e0aa5cf768264ea8a375b86744115dbeaae0a10371e129f431e",
+        "arguments": [
+          "--background",
+          "--factory-startup",
+          "--disable-autoexec",
+          "--python-use-system-env",
+          "--python-exit-code",
+          "1",
+          "--python",
+          "D:\\shu\\engine\\tools\\pine-forest-pipeline\\material-prototype-pilot.py",
+          "--",
+          "--out",
+          "D:\\data\\opensourceModel\\forest\\pipeline-2026-11-14\\needle-material-screen-v3",
+          "--snapshot",
+          "D:/data/opensourceModel/forest/pipeline-2026-11-14/prototype-pine_twig_02/prototype.blend",
+          "--kind",
+          "needle",
+          "--size",
+          "1024",
+          "--samples",
+          "128"
+        ],
+        "artifact_bytes": 378831320
+      },
+      "screens": {
+        "source": {
+          "maxLinearRgbRelativeL1": 0,
+          "minIou": 1,
+          "maxAbsCoverageError": 0,
+          "shadow": {
+            "candidate": "source",
+            "case": "shadow",
+            "seconds": 21.608161199997994,
+            "linear_rgb_mae_support": 0,
+            "linear_rgb_relative_l1": 0,
+            "alpha_mae": 0,
+            "coverage_relative_error": 0,
+            "silhouette_iou": 1,
+            "finite": true,
+            "receiver_shadow_iou": 1,
+            "receiver_shadow_relative_l1": 0,
+            "receiver_shadow_pixels": 68306
+          }
+        },
+        "contracted-additive": {
+          "maxLinearRgbRelativeL1": 5.856621783095761e-7,
+          "minIou": 1,
+          "maxAbsCoverageError": 1.5981783008101047e-7,
+          "shadow": {
+            "candidate": "contracted-additive",
+            "case": "shadow",
+            "seconds": 23.65321530000074,
+            "linear_rgb_mae_support": 3.674994475399984e-10,
+            "linear_rgb_relative_l1": 5.341431186245416e-10,
+            "alpha_mae": 0,
+            "coverage_relative_error": 0,
+            "silhouette_iou": 1,
+            "finite": true,
+            "receiver_shadow_iou": 1,
+            "receiver_shadow_relative_l1": 1.4165316697400954e-9,
+            "receiver_shadow_pixels": 68306
+          }
+        },
+        "coverage-gated": {
+          "maxLinearRgbRelativeL1": 0.02537357248365879,
+          "minIou": 0.9994520770339104,
+          "maxAbsCoverageError": 0.0000022377462300937623,
+          "shadow": {
+            "candidate": "coverage-gated",
+            "case": "shadow",
+            "seconds": 23.37454109999817,
+            "linear_rgb_mae_support": 0.000045801280066370964,
+            "linear_rgb_relative_l1": 0.00006656999903498217,
+            "alpha_mae": 0,
+            "coverage_relative_error": 0,
+            "silhouette_iou": 1,
+            "finite": true,
+            "receiver_shadow_iou": 0.9998828902681813,
+            "receiver_shadow_relative_l1": 0.0001397944870404899,
+            "receiver_shadow_pixels": 68306
+          }
+        },
+        "coverage-compensated": {
+          "maxLinearRgbRelativeL1": 6.574504141099169e-7,
+          "minIou": 1,
+          "maxAbsCoverageError": 1.5981783008101047e-7,
+          "shadow": {
+            "candidate": "coverage-compensated",
+            "case": "shadow",
+            "seconds": 23.837417599999753,
+            "linear_rgb_mae_support": 4.949918253061014e-10,
+            "linear_rgb_relative_l1": 7.194472795291063e-10,
+            "alpha_mae": 0,
+            "coverage_relative_error": 0,
+            "silhouette_iou": 1,
+            "finite": true,
+            "receiver_shadow_iou": 1,
+            "receiver_shadow_relative_l1": 1.958146755853818e-9,
+            "receiver_shadow_pixels": 68306
+          }
+        }
+      },
+      "reference": {
+        "path": "D:\\data\\opensourceModel\\forest\\pipeline-2026-11-14\\needle-material-screen-v3\\comparison.json",
+        "bytes": 11995,
+        "sha256": "a5b4ce5afdf0baca3077599e62ecce5c3e55de581f202aeccd74ba1a4037b454"
+      }
+    }
+  },
+  "gpu": [
+    {
+      "passed": true,
+      "count": 4096,
+      "maximum": 4.817611642948805e-8,
+      "alphaMaximum": 0,
+      "negativeControl": 0.21276640129459204,
+      "lit": 1647,
+      "coverageCompensation": true,
+      "scope": "real-image sparse texels, production Canonical/native evaluator/direct BRDF; not full prototype Raster/VSM/BC qualification",
+      "images": [],
+      "inputImages": {
+        "base": {
+          "path": "D:\\data\\opensourceModel\\forest\\textures\\pine_twig_diff.png",
+          "size": [
+            4096,
+            4096
+          ],
+          "colorspace": "sRGB",
+          "sha256": "e79ab68ede42e8f39d068760ed18ceacb5fcf2ea8e725884de796e33dc555b87",
+          "sourceDepth": "uchar",
+          "width": 4096,
+          "height": 4096,
+          "probePolicy": "nearest original texel at grid-center; no filtering/resolution candidate"
+        },
+        "roughness": {
+          "path": "D:\\data\\opensourceModel\\forest\\textures\\pine_twig_rough.png",
+          "size": [
+            4096,
+            4096
+          ],
+          "colorspace": "Non-Color",
+          "sha256": "3dfc9ab97406ca7e80658c74d61f493da4ae8d75696de4f9c57acd07fcaae5b2",
+          "sourceDepth": "uchar",
+          "width": 4096,
+          "height": 4096,
+          "probePolicy": "nearest original texel at grid-center; no filtering/resolution candidate"
+        },
+        "normal": {
+          "path": "D:\\data\\opensourceModel\\forest\\textures\\pine_twig_nor_gl.png",
+          "size": [
+            4096,
+            4096
+          ],
+          "colorspace": "Non-Color",
+          "sha256": "6c64d9db99796de65f8c1563050e194285b23b16f32159742d0ddc9fb824371d",
+          "sourceDepth": "uchar",
+          "width": 4096,
+          "height": 4096,
+          "probePolicy": "nearest original texel at grid-center; no filtering/resolution candidate"
+        },
+        "alpha": {
+          "path": "D:\\data\\opensourceModel\\forest\\textures\\pine_twig_alpha.png",
+          "size": [
+            4096,
+            4096
+          ],
+          "colorspace": "Non-Color",
+          "sha256": "3f7a726f4b9d733de6be7884053726be28771e08e2148de14f9500c1415fd667",
+          "sourceDepth": "uchar",
+          "width": 4096,
+          "height": 4096,
+          "probePolicy": "nearest original texel at grid-center; no filtering/resolution candidate"
+        },
+        "mask": {
+          "path": "D:\\data\\opensourceModel\\forest\\textures\\pine_twig_mask.png",
+          "size": [
+            4096,
+            4096
+          ],
+          "colorspace": "sRGB",
+          "sha256": "4e7adcfd1196c88652264be2facc2fb8b33f250f894e6d005b84d9cf3f9f32bf",
+          "sourceDepth": "uchar",
+          "width": 4096,
+          "height": 4096,
+          "probePolicy": "nearest original texel at grid-center; no filtering/resolution candidate"
+        }
+      },
+      "source": {
+        "path": "D:\\shu\\engine\\.local\\pine-material-pilot\\gpu-result-compensated.json",
+        "bytes": 8073,
+        "sha256": "160253af971a992fe1ecaa65a860fc33316e6a4c6e0eead4ce314bc1a105c9a2"
+      },
+      "build": {
+        "schemaVersion": 1,
+        "recipe": "tsc -p tsconfig.test.json + pinned codec vendor + exact VSM, SSSR and Surfel GI assets",
+        "node": "v24.1.0",
+        "dependencyScope": "conservative: engine src, configs, lock and compiler identity",
+        "sourceSha256": "f5383ed624029885d46b77d8c4182c85a5bdd9370a398b24d8e9d9d4f21c8cc2",
+        "outputSha256": "8507722e473b7a2086b158a1171d53b24d6694ed74f867cc67f7cc3fc7c219b0",
+        "completedAt": "2026-11-14T08:02:54.244Z"
+      },
+      "oracleSha256": "5957c88fe30452e13fdffea1725ed94e034663f937b101154b9929e7b314085f",
+      "adapter": {
+        "vendor": "nvidia",
+        "architecture": "turing",
+        "device": "",
+        "description": "",
+        "isFallbackAdapter": false,
+        "subgroupMinSize": 32,
+        "subgroupMaxSize": 32
+      },
+      "chrome": "157.0.8103.51"
+    },
+    {
+      "passed": true,
+      "triangles": 4312,
+      "results": [
+        {
+          "name": "near-front",
+          "sum": 1546520,
+          "nonzero": 8341
+        },
+        {
+          "name": "backlit-independent-mask",
+          "sum": 764416,
+          "nonzero": 7462
+        },
+        {
+          "name": "backlit-transmission-disabled",
+          "sum": 16446,
+          "nonzero": 36
+        },
+        {
+          "name": "vsm-alpha-shadow",
+          "sum": 153742399,
+          "nonzero": 261096
+        },
+        {
+          "name": "vsm-caster-disabled",
+          "sum": 156733715,
+          "nonzero": 261537
+        },
+        {
+          "name": "vsm-shadow-restored",
+          "sum": 153742399,
+          "nonzero": 261096
+        },
+        {
+          "name": "vsm-point-alpha-control",
+          "sum": 152172924,
+          "nonzero": 253338
+        }
+      ],
+      "changed": 7465,
+      "difference": 755294,
+      "shadow": {
+        "shadowPixels": 16750,
+        "receiverDifference": 2803767,
+        "restoreDifference": 0,
+        "filter": "stable-pcf",
+        "lightSizeWorld": 0.002,
+        "cameraFar": 10,
+        "shadowLodErrorTexels": 1
+      },
+      "materialProduct": {
+        "schema": "eengine-material-product-v1",
+        "definitions": 1,
+        "bindings": 4,
+        "independentGraph": true,
+        "coverageCompensation": true
+      },
+      "textureResidency": {
+        "schemaVersion": 8,
+        "virtual": {
+          "frame": 55,
+          "complete": true,
+          "pending": 0,
+          "limited": false,
+          "error": null,
+          "residencyRevision": 10,
+          "sources": 4,
+          "pages": 5464,
+          "resident": 114,
+          "pinned": 4,
+          "residentBytes": 2363904,
+          "pinnedBytes": 82944,
+          "routeBytes": 1456,
+          "allocatedBytes": 239403684,
+          "stagingBytes": 0,
+          "cpuMetadataAdmissionBytes": 4498496,
+          "stagingPeakBytes": 1647360,
+          "uploadBytes": 2363904,
+          "physicalCopyBytes": 2363904,
+          "evictions": 0,
+          "reloads": 0,
+          "rescued": 378,
+          "demandReconciliations": 17,
+          "unchangedFeedbacks": 44,
+          "prefetch": {
+            "issued": 0,
+            "useful": 0,
+            "late": 0,
+            "unused": 0,
+            "retained": 0,
+            "encodedBytes": 0,
+            "reservedEncodedBytes": 0,
+            "candidates": 0
+          },
+          "demand": {
+            "wanted": 112,
+            "used": 112,
+            "missing": 0,
+            "targetMip": [
+              2,
+              6
+            ],
+            "actualMip": [
+              2,
+              6
+            ]
+          },
+          "receiptBytes": 964173,
+          "provider": {
+            "workersCreated": 8,
+            "workersRetired": 4,
+            "activeWorkers": 0,
+            "peakActiveWorkers": 4,
+            "inFlightEstimatedBytes": 0,
+            "peakInFlightEstimatedBytes": 2126104,
+            "queuedTasks": 0,
+            "workerFailures": 0,
+            "retainedWorkerBytes": 16777216,
+            "peakRetainedWorkerBytes": 16777216,
+            "registeredBytes": 0,
+            "registrationClones": 0,
+            "encodedBytes": 1763868,
+            "ioMs": 2386.399999976158,
+            "busyMs": 183.29999987781048,
+            "ranges": 221,
+            "geometryFetchedBytes": 0,
+            "geometryHttpRanges": 0,
+            "sessions": 4,
+            "credit": {
+              "used": {
+                "total": 0,
+                "encoded": 0,
+                "ready": 0
+              },
+              "peak": {
+                "total": 3197092,
+                "encoded": 478802,
+                "ready": 2239488
+              },
+              "waiting": 0
+            },
+            "imageDirectoryBytes": 1920328,
+            "localImageReplayBytes": 0,
+            "decoderReservedBytes": 16777216,
+            "taskCapacityBytes": 402653184,
+            "decodedImageCacheBytes": 0,
+            "decodedImageCacheHits": 0,
+            "io": {
+              "used": {
+                "total": 0,
+                "encoded": 0,
+                "ready": 0
+              },
+              "peak": {
+                "total": 6,
+                "encoded": 0,
+                "ready": 0
+              },
+              "waiting": 0
+            }
+          },
+          "feedback": {
+            "gaps": 0,
+            "overflows": 0,
+            "recoveries": 0,
+            "lastGapFrame": -1,
+            "outstanding": 0,
+            "oldestOutstandingAgeFrames": 0,
+            "allocatedBytes": 2753188
+          },
+          "queryFeedback": null
+        },
+        "textureCapacity": 4095,
+        "residentTextureCount": 4,
+        "retiringTextureCount": 0,
+        "pendingTextureCount": 0,
+        "imageEncoding": {
+          "rgbaBytes": 0,
+          "scratchBytes": 0,
+          "slots": 0,
+          "busySlots": 0,
+          "records": 94,
+          "mipDispatches": 0,
+          "encodeDispatches": 0,
+          "needsDrain": 0
+        },
+        "uploadCopyOperations": 94,
+        "physicalCopyBytes": 22369621,
+        "committedUploadBytes": 22369621,
+        "quarantinedTextureCount": 0,
+        "allocatedBytes": 44739242,
+        "allocatedPeakBytes": 44739242,
+        "physicalAllocatedBytes": 44739242,
+        "transactionPeakBytes": 44739242,
+        "descriptorBytes": 0,
+        "residentTextureBytes": 22369621,
+        "retiringTextureBytes": 0,
+        "retiringBytes": 0,
+        "logicalResidentBytes": 22369621,
+        "rgbaEquivalentResidentBytes": 357913941.3333333,
+        "uploadBytes": 22369621,
+        "copyBytes": 22369621,
+        "formatDistribution": [
+          {
+            "format": "r8unorm",
+            "residentTextureCount": 1,
+            "residentBytes": 22369621
+          }
+        ],
+        "bankGrowCount": 1,
+        "cookedResidentTextureCount": 4,
+        "compressedResidentTextureCount": 0,
+        "segmentCount": 1,
+        "bindingSetCount": 2,
+        "bindingSlotUtilization": 0.03125,
+        "bindingSetPreflightFailures": 0,
+        "highResolutionArrayAllocated": true,
+        "banks": [],
+        "packageSegments": [
+          {
+            "segment": 1,
+            "format": "r8unorm",
+            "width": 4096,
+            "height": 4096,
+            "mipLevelCount": 13,
+            "allocatedCapacity": 2,
+            "residentTextureCount": 1,
+            "retiringTextureCount": 0,
+            "freeLayerCount": 0,
+            "allocatedBytes": 44739242
+          }
+        ],
+        "textureLedger": [
+          {
+            "assetIdentity": "3f4789b0fa2f6c9e99acfa602d5e4cb81204d975773115478b1b388a5b0c53df",
+            "sourceUri": "http://127.0.0.1:12644/.local/pine-needle-native-v2/base/directory.json",
+            "state": "resident",
+            "refCount": 1,
+            "bankClass": 0,
+            "segment": 1,
+            "layer": 1,
+            "sourceWidth": 4096,
+            "sourceHeight": 4096,
+            "decodedWidth": 4096,
+            "decodedHeight": 4096,
+            "gpuWidth": 4096,
+            "gpuHeight": 4096,
+            "format": "r8unorm",
+            "mipLevelCount": 13,
+            "minimumResidentMip": 0,
+            "logicalBytes": 67108864,
+            "residentBytes": 22369621,
+            "allocatedBytes": 22369621
+          }
+        ],
+        "privateSubmitCount": 0,
+        "mipUploadCount": 94
+      },
+      "sourceProducts": {
+        "base": {
+          "directory": "base/directory.json",
+          "identity": "3f4789b0fa2f6c9e99acfa602d5e4cb81204d975773115478b1b388a5b0c53df",
+          "byteLength": 76584,
+          "payloadBytes": 9496761,
+          "wallMs": 28353.1638,
+          "logicalSemantic": "color-rgba",
+          "planes": [
+            [
+              "color-rgba",
+              "bc7-rgba",
+              "virtual"
+            ],
+            [
+              "exact-r",
+              "r8",
+              "resident"
+            ]
+          ],
+          "sourceSha256": "c1c32d5294aa8972861f4f1f4eb175e685fe5280fb58252f48140bf509b09573"
+        },
+        "normal": {
+          "directory": "normal/directory.json",
+          "identity": "457632303969469357e1f18dd877a0c9a371c3b2084f5d261d525f305d8fe463",
+          "byteLength": 71532,
+          "payloadBytes": 10826364,
+          "wallMs": 16941.0194,
+          "logicalSemantic": "normal-xy",
+          "planes": [
+            [
+              "normal-xy",
+              "bc5-rg",
+              "virtual"
+            ]
+          ],
+          "sourceSha256": "6c64d9db99796de65f8c1563050e194285b23b16f32159742d0ddc9fb824371d"
+        },
+        "orm": {
+          "directory": "orm/directory.json",
+          "identity": "efb6ded56cf9931db0d8d03d1254a552362d26085ceeb7e0547ab1b019518233",
+          "byteLength": 71528,
+          "payloadBytes": 4080283,
+          "wallMs": 21461.164900000003,
+          "logicalSemantic": "data-rgb",
+          "planes": [
+            [
+              "data-rgb",
+              "bc7-rgb",
+              "virtual"
+            ]
+          ],
+          "sourceSha256": "429da4bb3eff452806a821c3aab87a3e2376b957e0bf5fb26b44173d1c53f86b"
+        },
+        "mask": {
+          "directory": "mask/directory.json",
+          "identity": "ad31d8f6b044f7dbf348b041de5c25b07761296a4fd37e01c2afb351c457c54e",
+          "byteLength": 71536,
+          "payloadBytes": 1029268,
+          "wallMs": 12000.968300000008,
+          "logicalSemantic": "color-rgb",
+          "planes": [
+            [
+              "color-rgb",
+              "bc7-rgb",
+              "virtual"
+            ]
+          ],
+          "sourceSha256": "4e7adcfd1196c88652264be2facc2fb8b33f250f894e6d005b84d9cf3f9f32bf"
+        }
+      },
+      "frameGraph": {
+        "cacheKey": "view:1/2|[4,\"scene\",\"present\",\"main\",512,512,\"rgba8unorm\",\"1\",512,512,true,4,4,true,true,[0,1],1,true,false,false,\"off\",\"low-rate\",false,\"off\",\"vsm-directional-high\",true,false,false,\"none\",false,false,\"none\"]|appearance:2/2|geometry:0/2|diagnostics:none/visibility-off",
+        "program": {
+          "products": [
+            "meshlet-work",
+            "depth",
+            "visibility",
+            "local-light-work",
+            "shadow-demand",
+            "shadow-allocation",
+            "shadow-geometry-work",
+            "shadow-sampling",
+            "surface-radiance",
+            "environment-resolved-hdr",
+            "reconstructed-color",
+            "bloom-hdr",
+            "adapted-exposure",
+            "display-color",
+            "swapchain",
+            "temporal-seed",
+            "temporal-response",
+            "temporal-identity",
+            "hzb"
+          ],
+          "facts": [
+            {
+              "producer": "visibility",
+              "domain": "gpu-work",
+              "format": "structured-buffer",
+              "value": "bounded GPU MeshletWork",
+              "coverage": "candidate geometry",
+              "invalid": "queue count zero",
+              "version": "frame",
+              "product": "meshlet-work",
+              "consumers": [
+                "visibility",
+                "surface"
+              ],
+              "extent": null
+            },
+            {
+              "producer": "visibility",
+              "domain": "internal-full",
+              "format": "depth32float",
+              "value": "reverse depth",
+              "coverage": "visible geometry",
+              "invalid": "depth clear",
+              "version": "frame",
+              "product": "depth",
+              "consumers": [
+                "visibility",
+                "local-light-work",
+                "surface",
+                "environment-resolve",
+                "hzb"
+              ],
+              "extent": [
+                512,
+                512
+              ]
+            },
+            {
+              "producer": "visibility",
+              "domain": "internal-full",
+              "format": "rg32uint",
+              "value": "packed VisibilityKey",
+              "coverage": "visible geometry",
+              "invalid": "background sentinel",
+              "version": "frame",
+              "product": "visibility",
+              "consumers": [
+                "local-light-work",
+                "surface"
+              ],
+              "extent": [
+                512,
+                512
+              ]
+            },
+            {
+              "producer": "local-light-work",
+              "domain": "gpu-work",
+              "format": "structured-buffer",
+              "value": "finalized bounded local-light work",
+              "coverage": "lit surface",
+              "invalid": "zero lights",
+              "version": "frame",
+              "product": "local-light-work",
+              "consumers": [
+                "surface"
+              ],
+              "extent": null
+            },
+            {
+              "producer": "vsm",
+              "domain": "gpu-work",
+              "format": "structured-buffer",
+              "value": "bounded directional VSM receiver demand",
+              "coverage": "visible opaque receivers",
+              "invalid": "zero demand header",
+              "version": "frame",
+              "product": "shadow-demand",
+              "consumers": [
+                "vsm"
+              ],
+              "extent": null
+            },
+            {
+              "producer": "vsm",
+              "domain": "gpu-work",
+              "format": "structured-buffer",
+              "value": "bounded directional VSM page allocation and work records",
+              "coverage": "requested directional pages",
+              "invalid": "allocation overflow with coarse fallback",
+              "version": "frame",
+              "product": "shadow-allocation",
+              "consumers": [
+                "vsm"
+              ],
+              "extent": null
+            },
+            {
+              "producer": "visibility",
+              "domain": "gpu-work",
+              "format": "structured-buffer",
+              "value": "independent light-view MeshletWork and instance transforms",
+              "coverage": "conservative directional clipmap caster volume",
+              "invalid": "observable overflow; never complete partial caster coverage",
+              "version": "frame",
+              "product": "shadow-geometry-work",
+              "consumers": [
+                "vsm"
+              ],
+              "extent": null
+            },
+            {
+              "producer": "vsm",
+              "domain": "gpu-work",
+              "format": "structured-buffer",
+              "value": "post-content VSM sampling contract",
+              "coverage": "complete fine/coarse page domain",
+              "invalid": "unavailable content is neutral visibility",
+              "version": "frame",
+              "product": "shadow-sampling",
+              "consumers": [
+                "surface"
+              ],
+              "extent": null
+            },
+            {
+              "producer": "surface",
+              "domain": "internal-full",
+              "format": "rgba16float",
+              "value": "working-linear pre-exposed",
+              "coverage": "full internal",
+              "invalid": "clear color",
+              "version": "frame",
+              "product": "surface-radiance",
+              "consumers": [
+                "environment-resolve"
+              ],
+              "extent": [
+                512,
+                512
+              ]
+            },
+            {
+              "producer": "environment-resolve",
+              "domain": "internal-full",
+              "format": "rgba16float",
+              "value": "working-linear pre-exposed",
+              "coverage": "full internal including background",
+              "invalid": "opaque radiance preserved",
+              "version": "frame",
+              "product": "environment-resolved-hdr",
+              "consumers": [
+                "temporal-bypass"
+              ],
+              "extent": [
+                512,
+                512
+              ]
+            },
+            {
+              "producer": "temporal-bypass",
+              "domain": "output-full",
+              "format": "rgba16float",
+              "value": "working-linear pre-exposed",
+              "coverage": "full output",
+              "invalid": "history reset",
+              "version": "frame",
+              "product": "reconstructed-color",
+              "consumers": [
+                "bloom",
+                "radiometry"
+              ],
+              "extent": [
+                512,
+                512
+              ]
+            },
+            {
+              "producer": "bloom",
+              "domain": "output-full",
+              "format": "rgba16float",
+              "value": "scene HDR plus Filament-profile bloom",
+              "coverage": "full output",
+              "invalid": "scene HDR",
+              "version": "frame",
+              "product": "bloom-hdr",
+              "consumers": [
+                "present"
+              ],
+              "extent": [
+                512,
+                512
+              ]
+            },
+            {
+              "producer": "radiometry",
+              "domain": "gpu-work",
+              "format": "structured-buffer",
+              "value": "GPU adapted exposure E_t",
+              "coverage": "one scalar",
+              "invalid": "bootstrap 1",
+              "version": "history-role",
+              "product": "adapted-exposure",
+              "consumers": [
+                "present"
+              ],
+              "extent": null
+            },
+            {
+              "producer": "present",
+              "domain": "output-full",
+              "format": "bgra8unorm",
+              "value": "tone-mapped display color",
+              "coverage": "full output",
+              "invalid": "clear color",
+              "version": "frame",
+              "product": "display-color",
+              "consumers": [
+                "present"
+              ],
+              "extent": [
+                512,
+                512
+              ]
+            },
+            {
+              "producer": "present",
+              "domain": "output-full",
+              "format": "rgba8unorm",
+              "value": "display color",
+              "coverage": "full output",
+              "invalid": "clear color",
+              "version": "frame",
+              "product": "swapchain",
+              "consumers": [
+                "canvas"
+              ],
+              "extent": [
+                512,
+                512
+              ]
+            },
+            {
+              "producer": "surface",
+              "domain": "internal-full",
+              "format": "rgba32float",
+              "value": "jittered current-minus-previous UV, expected previous and current positive view depth",
+              "coverage": "full internal",
+              "invalid": "zero motion and response validity; retain view depths when known",
+              "version": "frame",
+              "product": "temporal-seed",
+              "consumers": [],
+              "extent": [
+                512,
+                512
+              ]
+            },
+            {
+              "producer": "surface",
+              "domain": "internal-full",
+              "format": "rgba8unorm",
+              "value": "native reactive, motion validity, coverage, invalid byte",
+              "coverage": "full internal",
+              "invalid": "sky rotation validity or invalid byte16",
+              "version": "frame",
+              "product": "temporal-response",
+              "consumers": [],
+              "extent": [
+                512,
+                512
+              ]
+            },
+            {
+              "producer": "surface",
+              "domain": "internal-full",
+              "format": "rgba32uint",
+              "value": "instance slot+1, geometry change signature, material change signature, material slot+1",
+              "coverage": "full internal",
+              "invalid": "zero unresolved identity; sky instance marker 0xffffffff",
+              "version": "history-role",
+              "product": "temporal-identity",
+              "consumers": [],
+              "extent": [
+                512,
+                512
+              ]
+            },
+            {
+              "producer": "hzb",
+              "domain": "internal-half",
+              "format": "rg16float",
+              "value": "hierarchical depth range",
+              "coverage": "full internal pyramid",
+              "invalid": "history invalid",
+              "version": "history-role",
+              "product": "hzb",
+              "consumers": [
+                "visibility"
+              ],
+              "extent": [
+                256,
+                256
+              ]
+            }
+          ],
+          "stages": [
+            "visibility",
+            "hzb",
+            "local-light-work",
+            "vsm",
+            "surface",
+            "environment-resolve",
+            "temporal-bypass",
+            "radiometry",
+            "bloom",
+            "present"
+          ],
+          "bindingRoles": [
+            "job",
+            "camera",
+            "view",
+            "local-light-work",
+            "depth",
+            "swapchain",
+            "temporal-seed-history",
+            "hzb",
+            "vsm",
+            "environment"
+          ]
+        },
+        "dump": {
+          "name": "Renderer/visibility-frame",
+          "executablePassOrder": [
+            0,
+            1,
+            2,
+            3,
+            4,
+            5,
+            6,
+            7,
+            8,
+            9,
+            10,
+            11,
+            12,
+            13,
+            14,
+            15,
+            16,
+            17,
+            18,
+            19,
+            20,
+            21,
+            22
+          ],
+          "passes": [
+            {
+              "id": 0,
+              "name": "Geometry/select and draw indexed packets",
+              "stage": "visibility",
+              "owner": "visibility",
+              "role": "production",
+              "culled": false,
+              "reads": [
+                1,
+                2,
+                4,
+                0,
+                5,
+                6,
+                3
+              ],
+              "writes": [
+                7,
+                8,
+                9,
+                10,
+                11,
+                12
+              ],
+              "dependencies": [],
+              "resourceSlots": [
+                7,
+                1,
+                2,
+                4,
+                0,
+                5,
+                6,
+                3
+              ],
+              "acquireBefore": [
+                7
+              ],
+              "releaseAfter": [],
+              "scheduleIndex": 0
+            },
+            {
+              "id": 1,
+              "name": "Visibility/build HZB",
+              "stage": "hzb",
+              "owner": "HZB",
+              "role": "production",
+              "culled": false,
+              "reads": [
+                7,
+                13
+              ],
+              "writes": [
+                14
+              ],
+              "dependencies": [
+                0
+              ],
+              "resourceSlots": [
+                0,
+                8
+              ],
+              "acquireBefore": [],
+              "releaseAfter": [],
+              "scheduleIndex": 1
+            },
+            {
+              "id": 2,
+              "name": "Geometry/current-HZB frontier recovery",
+              "stage": "visibility",
+              "owner": "visibility",
+              "role": "production",
+              "culled": false,
+              "reads": [
+                1,
+                14,
+                8,
+                9,
+                10,
+                11,
+                12,
+                7
+              ],
+              "writes": [
+                15,
+                16,
+                17,
+                18
+              ],
+              "dependencies": [
+                0,
+                1
+              ],
+              "resourceSlots": [
+                1,
+                8,
+                5,
+                6,
+                3,
+                2,
+                7,
+                0
+              ],
+              "acquireBefore": [],
+              "releaseAfter": [],
+              "scheduleIndex": 2
+            },
+            {
+              "id": 3,
+              "name": "Visibility/final HZB",
+              "stage": "hzb",
+              "owner": "HZB",
+              "role": "production",
+              "culled": false,
+              "reads": [
+                18,
+                14
+              ],
+              "writes": [
+                19
+              ],
+              "dependencies": [
+                1,
+                2
+              ],
+              "resourceSlots": [
+                0,
+                8
+              ],
+              "acquireBefore": [],
+              "releaseAfter": [],
+              "scheduleIndex": 3
+            },
+            {
+              "id": 4,
+              "name": "VSM/publish invalidation facts",
+              "stage": "vsm",
+              "owner": "vsmInvalidation",
+              "role": "production",
+              "culled": false,
+              "reads": [
+                28,
+                23,
+                24,
+                26,
+                27,
+                25
+              ],
+              "writes": [
+                29,
+                30,
+                31,
+                32,
+                33,
+                34
+              ],
+              "dependencies": [],
+              "resourceSlots": [
+                17,
+                12,
+                13,
+                15,
+                16,
+                14
+              ],
+              "acquireBefore": [],
+              "releaseAfter": [],
+              "scheduleIndex": 4
+            },
+            {
+              "id": 5,
+              "name": "VSM/caster content invalidation",
+              "stage": "vsm",
+              "owner": "vsmDepthBounds",
+              "role": "production",
+              "culled": false,
+              "reads": [
+                20,
+                35,
+                39,
+                40,
+                37,
+                38,
+                36,
+                34
+              ],
+              "writes": [
+                41,
+                42,
+                43,
+                44,
+                45,
+                46
+              ],
+              "dependencies": [
+                4
+              ],
+              "resourceSlots": [
+                9,
+                18,
+                17,
+                20,
+                15,
+                16,
+                19,
+                14
+              ],
+              "acquireBefore": [],
+              "releaseAfter": [],
+              "scheduleIndex": 5
+            },
+            {
+              "id": 6,
+              "name": "VSM/update receiver demand constants",
+              "stage": "vsm",
+              "owner": "vsmReceiverDemand",
+              "role": "production",
+              "culled": false,
+              "reads": [
+                45,
+                47,
+                55
+              ],
+              "writes": [
+                57,
+                58
+              ],
+              "dependencies": [
+                5
+              ],
+              "resourceSlots": [
+                19,
+                21,
+                29
+              ],
+              "acquireBefore": [],
+              "releaseAfter": [],
+              "scheduleIndex": 6
+            },
+            {
+              "id": 7,
+              "name": "VSM/receiver demand",
+              "stage": "vsm",
+              "owner": "vsmReceiverDemand",
+              "role": "production",
+              "culled": false,
+              "reads": [
+                57,
+                56,
+                1,
+                18,
+                17,
+                15,
+                20,
+                50,
+                52,
+                53,
+                49,
+                54,
+                48,
+                51
+              ],
+              "writes": [
+                59,
+                60,
+                61,
+                62,
+                63,
+                64,
+                65
+              ],
+              "dependencies": [
+                2,
+                5,
+                6
+              ],
+              "resourceSlots": [
+                21,
+                20,
+                1,
+                0,
+                7,
+                3,
+                9,
+                24,
+                26,
+                27,
+                23,
+                28,
+                22,
+                25
+              ],
+              "acquireBefore": [],
+              "releaseAfter": [],
+              "scheduleIndex": 7
+            },
+            {
+              "id": 8,
+              "name": "VSM/complete demand and ordered residency",
+              "stage": "vsm",
+              "owner": "vsmAllocatePages",
+              "role": "production",
+              "culled": false,
+              "reads": [
+                64,
+                65,
+                66,
+                67,
+                68,
+                69,
+                70,
+                71,
+                72,
+                73,
+                74,
+                75,
+                76,
+                77,
+                78,
+                46
+              ],
+              "writes": [
+                79,
+                80,
+                81,
+                82,
+                83,
+                84,
+                85,
+                86,
+                87,
+                88,
+                89,
+                90,
+                91,
+                92
+              ],
+              "dependencies": [
+                4,
+                5,
+                7
+              ],
+              "resourceSlots": [
+                22,
+                25,
+                15,
+                16,
+                30,
+                31,
+                24,
+                32,
+                33,
+                34,
+                23,
+                35,
+                17,
+                36,
+                13,
+                14
+              ],
+              "acquireBefore": [],
+              "releaseAfter": [],
+              "scheduleIndex": 8
+            },
+            {
+              "id": 9,
+              "name": "Geometry/shadow view work",
+              "stage": "vsm",
+              "owner": "visibility",
+              "role": "production",
+              "culled": false,
+              "reads": [
+                1,
+                20,
+                90,
+                100,
+                101,
+                102,
+                103,
+                104,
+                108,
+                109,
+                95,
+                96,
+                97,
+                98,
+                99,
+                105,
+                106,
+                107
+              ],
+              "writes": [
+                110,
+                111,
+                112
+              ],
+              "dependencies": [
+                8
+              ],
+              "resourceSlots": [
+                1,
+                9,
+                36,
+                44,
+                45,
+                46,
+                47,
+                48,
+                52,
+                53,
+                39,
+                40,
+                41,
+                42,
+                43,
+                49,
+                50,
+                51
+              ],
+              "acquireBefore": [],
+              "releaseAfter": [],
+              "scheduleIndex": 9
+            },
+            {
+              "id": 10,
+              "name": "VSM/update atlas constants",
+              "stage": "vsm",
+              "owner": "vsmAtlasRaster",
+              "role": "production",
+              "culled": false,
+              "reads": [
+                45,
+                113
+              ],
+              "writes": [
+                117
+              ],
+              "dependencies": [
+                5
+              ],
+              "resourceSlots": [
+                19,
+                54
+              ],
+              "acquireBefore": [],
+              "releaseAfter": [],
+              "scheduleIndex": 10
+            },
+            {
+              "id": 11,
+              "name": "VSM/partitioned compiled caster raster",
+              "stage": "vsm",
+              "owner": "vsmAtlasRaster",
+              "role": "production",
+              "culled": false,
+              "reads": [
+                117,
+                90,
+                110,
+                112,
+                79,
+                20,
+                101,
+                102,
+                103,
+                104,
+                100,
+                93,
+                111,
+                9,
+                1,
+                95,
+                96,
+                97,
+                98,
+                99,
+                114,
+                116
+              ],
+              "writes": [
+                118,
+                119
+              ],
+              "dependencies": [
+                0,
+                8,
+                9,
+                10
+              ],
+              "resourceSlots": [
+                54,
+                36,
+                49,
+                51,
+                15,
+                9,
+                45,
+                46,
+                47,
+                48,
+                44,
+                37,
+                50,
+                6,
+                1,
+                39,
+                40,
+                41,
+                42,
+                43,
+                55,
+                56
+              ],
+              "acquireBefore": [],
+              "releaseAfter": [],
+              "scheduleIndex": 11
+            },
+            {
+              "id": 12,
+              "name": "VSM/commit complete dirty pages",
+              "stage": "vsm",
+              "owner": "vsmAtlasRaster",
+              "role": "production",
+              "culled": false,
+              "reads": [
+                115,
+                119,
+                118,
+                120,
+                79,
+                80,
+                92,
+                90,
+                121
+              ],
+              "writes": [
+                122,
+                123,
+                124,
+                125
+              ],
+              "dependencies": [
+                8,
+                11
+              ],
+              "resourceSlots": [
+                17,
+                56,
+                55,
+                57,
+                15,
+                16,
+                14,
+                36,
+                33
+              ],
+              "acquireBefore": [],
+              "releaseAfter": [],
+              "scheduleIndex": 12
+            },
+            {
+              "id": 13,
+              "name": "VSM/publish sampled content version",
+              "stage": "vsm",
+              "owner": "vsmAtlasRaster",
+              "role": "production",
+              "culled": false,
+              "reads": [
+                125,
+                123,
+                124,
+                118
+              ],
+              "writes": [
+                126
+              ],
+              "dependencies": [
+                11,
+                12
+              ],
+              "resourceSlots": [
+                14,
+                15,
+                16,
+                55
+              ],
+              "acquireBefore": [],
+              "releaseAfter": [],
+              "scheduleIndex": 13
+            },
+            {
+              "id": 14,
+              "name": "VSM/sampling descriptor publication",
+              "stage": "vsm",
+              "owner": "vsmAtlasRaster",
+              "role": "production",
+              "culled": false,
+              "reads": [
+                58,
+                128,
+                123,
+                126,
+                122,
+                127
+              ],
+              "writes": [
+                129,
+                130
+              ],
+              "dependencies": [
+                5,
+                6,
+                12,
+                13
+              ],
+              "resourceSlots": [
+                29,
+                20,
+                15,
+                14,
+                17,
+                58
+              ],
+              "acquireBefore": [],
+              "releaseAfter": [],
+              "scheduleIndex": 14
+            },
+            {
+              "id": 15,
+              "name": "VSM/copy descriptors into final lighting directory",
+              "stage": "vsm",
+              "owner": "vsmAtlasRaster",
+              "role": "production",
+              "culled": false,
+              "reads": [
+                130,
+                21
+              ],
+              "writes": [
+                131
+              ],
+              "dependencies": [
+                14
+              ],
+              "resourceSlots": [
+                58,
+                10
+              ],
+              "acquireBefore": [],
+              "releaseAfter": [],
+              "scheduleIndex": 15
+            },
+            {
+              "id": 16,
+              "name": "Physical Sun/final lighting publication",
+              "stage": "external",
+              "owner": "external",
+              "role": "production",
+              "culled": false,
+              "reads": [
+                137,
+                131
+              ],
+              "writes": [
+                138
+              ],
+              "dependencies": [
+                15
+              ],
+              "resourceSlots": [
+                64,
+                10
+              ],
+              "acquireBefore": [],
+              "releaseAfter": [],
+              "scheduleIndex": 16
+            },
+            {
+              "id": 17,
+              "name": "LocalLightWork/generate",
+              "stage": "local-light-work",
+              "owner": "localLightWork",
+              "role": "production",
+              "culled": false,
+              "reads": [
+                17,
+                18,
+                132,
+                139,
+                138,
+                140
+              ],
+              "writes": [
+                141,
+                142
+              ],
+              "dependencies": [
+                2,
+                16
+              ],
+              "resourceSlots": [
+                7,
+                0,
+                59,
+                65,
+                10,
+                66
+              ],
+              "acquireBefore": [],
+              "releaseAfter": [],
+              "scheduleIndex": 17
+            },
+            {
+              "id": 18,
+              "name": "VT/payload and atomic page publication",
+              "stage": "surface",
+              "owner": "VirtualTexture",
+              "role": "production",
+              "culled": false,
+              "reads": [
+                148,
+                150,
+                152,
+                154,
+                156
+              ],
+              "writes": [
+                149,
+                151,
+                153,
+                155,
+                157
+              ],
+              "dependencies": [],
+              "resourceSlots": [
+                72,
+                73,
+                74,
+                75,
+                76
+              ],
+              "acquireBefore": [],
+              "releaseAfter": [],
+              "scheduleIndex": 18
+            },
+            {
+              "id": 19,
+              "name": "NativeSurface/native opaque",
+              "stage": "surface",
+              "owner": "NativeSurface",
+              "role": "production",
+              "culled": false,
+              "reads": [
+                149,
+                151,
+                153,
+                155,
+                157,
+                1,
+                17,
+                18,
+                15,
+                8,
+                9,
+                94,
+                143,
+                132,
+                139,
+                141,
+                142,
+                58,
+                118,
+                126,
+                22,
+                133,
+                134,
+                95,
+                96,
+                97,
+                98,
+                99,
+                146,
+                145,
+                147
+              ],
+              "writes": [
+                158,
+                159,
+                160,
+                161,
+                162
+              ],
+              "dependencies": [
+                0,
+                2,
+                6,
+                11,
+                13,
+                17,
+                18
+              ],
+              "resourceSlots": [
+                77,
+                72,
+                73,
+                74,
+                75,
+                76,
+                1,
+                7,
+                0,
+                3,
+                5,
+                6,
+                38,
+                67,
+                59,
+                65,
+                10,
+                66,
+                29,
+                55,
+                14,
+                11,
+                60,
+                61,
+                39,
+                40,
+                41,
+                42,
+                43,
+                70,
+                69,
+                71
+              ],
+              "acquireBefore": [
+                77
+              ],
+              "releaseAfter": [
+                7
+              ],
+              "scheduleIndex": 19
+            },
+            {
+              "id": 20,
+              "name": "VT/feedback finalize and delayed readback",
+              "stage": "surface",
+              "owner": "VirtualTexture",
+              "role": "production",
+              "culled": false,
+              "reads": [
+                149,
+                151,
+                153,
+                155,
+                158
+              ],
+              "writes": [
+                163
+              ],
+              "dependencies": [
+                18,
+                19
+              ],
+              "resourceSlots": [
+                72,
+                73,
+                74,
+                75,
+                76
+              ],
+              "acquireBefore": [],
+              "releaseAfter": [],
+              "scheduleIndex": 20
+            },
+            {
+              "id": 21,
+              "name": "Environment/Unified Resolve",
+              "stage": "environment-resolve",
+              "owner": "environment",
+              "role": "production",
+              "culled": false,
+              "reads": [
+                159,
+                18,
+                1,
+                143,
+                133,
+                134,
+                135,
+                136
+              ],
+              "writes": [
+                164
+              ],
+              "dependencies": [
+                2,
+                19
+              ],
+              "resourceSlots": [
+                78,
+                77,
+                0,
+                1,
+                67,
+                60,
+                61,
+                62,
+                63
+              ],
+              "acquireBefore": [
+                78
+              ],
+              "releaseAfter": [
+                77
+              ],
+              "scheduleIndex": 21
+            },
+            {
+              "id": 22,
+              "name": "Surface/present radiance",
+              "stage": "present",
+              "owner": "present",
+              "role": "production",
+              "culled": false,
+              "reads": [
+                164,
+                143,
+                165
+              ],
+              "writes": [
+                166
+              ],
+              "dependencies": [
+                21
+              ],
+              "resourceSlots": [
+                78,
+                67,
+                79
+              ],
+              "acquireBefore": [],
+              "releaseAfter": [
+                78
+              ],
+              "scheduleIndex": 22
+            }
+          ],
+          "resources": [
+            {
+              "logicalSlot": 0,
+              "name": "depth",
+              "imported": true,
+              "transient": false,
+              "binding": "depth",
+              "firstUsePass": 0,
+              "lastUsePass": 21,
+              "description": "{\"kind\":\"imported\",\"label\":\"depth32float\"}"
+            },
+            {
+              "logicalSlot": 1,
+              "name": "camera",
+              "imported": true,
+              "transient": false,
+              "binding": "camera",
+              "firstUsePass": 0,
+              "lastUsePass": 21,
+              "description": "{\"kind\":\"imported\",\"label\":\"current camera\"}"
+            },
+            {
+              "logicalSlot": 2,
+              "name": "visibility-counters",
+              "imported": true,
+              "transient": false,
+              "binding": "counter-sink",
+              "firstUsePass": 0,
+              "lastUsePass": 2,
+              "description": "{\"kind\":\"imported\",\"label\":\"counter sink\"}"
+            },
+            {
+              "logicalSlot": 3,
+              "name": "meshlet-work",
+              "imported": true,
+              "transient": false,
+              "binding": "meshlet-work",
+              "firstUsePass": 0,
+              "lastUsePass": 19,
+              "description": "{\"kind\":\"imported\",\"label\":\"GPU MeshletWork\"}"
+            },
+            {
+              "logicalSlot": 4,
+              "name": "previous-hzb",
+              "imported": true,
+              "transient": false,
+              "binding": "previous-hzb",
+              "firstUsePass": 0,
+              "lastUsePass": 0,
+              "description": "{\"kind\":\"imported\",\"label\":\"previous HZB\"}"
+            },
+            {
+              "logicalSlot": 5,
+              "name": "frame-instances",
+              "imported": true,
+              "transient": false,
+              "binding": "frame-instances",
+              "firstUsePass": 0,
+              "lastUsePass": 19,
+              "description": "{\"kind\":\"imported\",\"label\":\"GPU-selected frame instance transforms\"}"
+            },
+            {
+              "logicalSlot": 6,
+              "name": "frame-geometry",
+              "imported": true,
+              "transient": false,
+              "binding": "frame-geometry",
+              "firstUsePass": 0,
+              "lastUsePass": 19,
+              "description": "{\"kind\":\"imported\",\"label\":\"GPU-selected shared frame geometry\"}"
+            },
+            {
+              "logicalSlot": 7,
+              "name": "Geometry ABI5 VisibilityKey",
+              "imported": false,
+              "transient": true,
+              "firstUsePass": 0,
+              "lastUsePass": 19,
+              "description": "{\"kind\":\"transient_texture\",\"width\":512,\"height\":512,\"format\":\"rg32uint\",\"usage\":21}"
+            },
+            {
+              "logicalSlot": 8,
+              "name": "current-hzb",
+              "imported": true,
+              "transient": false,
+              "binding": "current-hzb",
+              "firstUsePass": 1,
+              "lastUsePass": 3,
+              "description": "{\"kind\":\"imported\",\"label\":\"current HZB\"}"
+            },
+            {
+              "logicalSlot": 9,
+              "name": "scene-instances",
+              "imported": true,
+              "transient": false,
+              "binding": "scene-instances",
+              "firstUsePass": 5,
+              "lastUsePass": 11,
+              "description": "{\"kind\":\"imported\",\"label\":\"published instance records\"}"
+            },
+            {
+              "logicalSlot": 10,
+              "name": "Final Pixel/lighting directory",
+              "imported": true,
+              "transient": false,
+              "binding": "final-lighting-directory",
+              "firstUsePass": 15,
+              "lastUsePass": 19,
+              "description": "{\"kind\":\"imported\"}"
+            },
+            {
+              "logicalSlot": 11,
+              "name": "Final Pixel/lighting ranges",
+              "imported": true,
+              "transient": false,
+              "binding": "final-lighting-ranges",
+              "firstUsePass": 19,
+              "lastUsePass": 19,
+              "description": "{\"kind\":\"imported\"}"
+            },
+            {
+              "logicalSlot": 12,
+              "name": "VSM/generation facts",
+              "imported": true,
+              "transient": false,
+              "firstUsePass": 4,
+              "lastUsePass": 4,
+              "description": "{\"kind\":\"imported\",\"label\":\"VSM generation facts\"}"
+            },
+            {
+              "logicalSlot": 13,
+              "name": "VSM/invalidation telemetry",
+              "imported": true,
+              "transient": false,
+              "firstUsePass": 4,
+              "lastUsePass": 8,
+              "description": "{\"kind\":\"imported\",\"label\":\"VSM overflow telemetry\"}"
+            },
+            {
+              "logicalSlot": 14,
+              "name": "VSM/content publication",
+              "imported": true,
+              "transient": false,
+              "firstUsePass": 4,
+              "lastUsePass": 19,
+              "description": "{\"kind\":\"imported\",\"label\":\"VSM content version\"}"
+            },
+            {
+              "logicalSlot": 15,
+              "name": "VSM/window pages",
+              "imported": true,
+              "transient": false,
+              "firstUsePass": 4,
+              "lastUsePass": 14,
+              "description": "{\"kind\":\"imported\"}"
+            },
+            {
+              "logicalSlot": 16,
+              "name": "VSM/window slots",
+              "imported": true,
+              "transient": false,
+              "firstUsePass": 4,
+              "lastUsePass": 13,
+              "description": "{\"kind\":\"imported\"}"
+            },
+            {
+              "logicalSlot": 17,
+              "name": "VSM/window descriptor mutations",
+              "imported": true,
+              "transient": false,
+              "firstUsePass": 4,
+              "lastUsePass": 14,
+              "description": "{\"kind\":\"imported\"}"
+            },
+            {
+              "logicalSlot": 18,
+              "name": "VSM/world active instance slots",
+              "imported": true,
+              "transient": false,
+              "binding": "vsm-active-instance-slots",
+              "firstUsePass": 5,
+              "lastUsePass": 5,
+              "description": "{\"kind\":\"imported\"}"
+            },
+            {
+              "logicalSlot": 19,
+              "name": "VSM/stable depth range",
+              "imported": true,
+              "transient": false,
+              "firstUsePass": 5,
+              "lastUsePass": 10,
+              "description": "{\"kind\":\"imported\"}"
+            },
+            {
+              "logicalSlot": 20,
+              "name": "VSM/spatial coverage",
+              "imported": true,
+              "transient": false,
+              "firstUsePass": 5,
+              "lastUsePass": 14,
+              "description": "{\"kind\":\"imported\"}"
+            },
+            {
+              "logicalSlot": 21,
+              "name": "VSM/receiver demand constants",
+              "imported": true,
+              "transient": false,
+              "firstUsePass": 6,
+              "lastUsePass": 7,
+              "description": "{\"kind\":\"imported\",\"label\":\"VSM receiver demand constants\"}"
+            },
+            {
+              "logicalSlot": 22,
+              "name": "VSM/demand",
+              "imported": true,
+              "transient": false,
+              "firstUsePass": 7,
+              "lastUsePass": 8,
+              "description": "{\"kind\":\"imported\",\"label\":\"VSM demand buffer\"}"
+            },
+            {
+              "logicalSlot": 23,
+              "name": "VSM/previous admitted words",
+              "imported": true,
+              "transient": false,
+              "firstUsePass": 7,
+              "lastUsePass": 8,
+              "description": "{\"kind\":\"imported\"}"
+            },
+            {
+              "logicalSlot": 24,
+              "name": "VSM/active demand words",
+              "imported": true,
+              "transient": false,
+              "firstUsePass": 7,
+              "lastUsePass": 8,
+              "description": "{\"kind\":\"imported\"}"
+            },
+            {
+              "logicalSlot": 25,
+              "name": "VSM/receiver screen benefit",
+              "imported": true,
+              "transient": false,
+              "firstUsePass": 7,
+              "lastUsePass": 8,
+              "description": "{\"kind\":\"imported\"}"
+            },
+            {
+              "logicalSlot": 26,
+              "name": "VSM/receiver seed pages",
+              "imported": true,
+              "transient": false,
+              "firstUsePass": 7,
+              "lastUsePass": 7,
+              "description": "{\"kind\":\"imported\"}"
+            },
+            {
+              "logicalSlot": 27,
+              "name": "VSM/receiver minimum depth",
+              "imported": true,
+              "transient": false,
+              "firstUsePass": 7,
+              "lastUsePass": 7,
+              "description": "{\"kind\":\"imported\"}"
+            },
+            {
+              "logicalSlot": 28,
+              "name": "VSM/receiver phase peak priority",
+              "imported": true,
+              "transient": false,
+              "firstUsePass": 7,
+              "lastUsePass": 7,
+              "description": "{\"kind\":\"imported\"}"
+            },
+            {
+              "logicalSlot": 29,
+              "name": "VSM/sampling constants",
+              "imported": true,
+              "transient": false,
+              "firstUsePass": 6,
+              "lastUsePass": 19,
+              "description": "{\"kind\":\"imported\"}"
+            },
+            {
+              "logicalSlot": 30,
+              "name": "VSM/residency demand",
+              "imported": true,
+              "transient": false,
+              "firstUsePass": 8,
+              "lastUsePass": 8,
+              "description": "{\"kind\":\"imported\"}"
+            },
+            {
+              "logicalSlot": 31,
+              "name": "VSM/residency missingPages",
+              "imported": true,
+              "transient": false,
+              "firstUsePass": 8,
+              "lastUsePass": 8,
+              "description": "{\"kind\":\"imported\"}"
+            },
+            {
+              "logicalSlot": 32,
+              "name": "VSM/residency demandScan",
+              "imported": true,
+              "transient": false,
+              "firstUsePass": 8,
+              "lastUsePass": 8,
+              "description": "{\"kind\":\"imported\"}"
+            },
+            {
+              "logicalSlot": 33,
+              "name": "VSM/residency demandIndirect",
+              "imported": true,
+              "transient": false,
+              "firstUsePass": 8,
+              "lastUsePass": 12,
+              "description": "{\"kind\":\"imported\"}"
+            },
+            {
+              "logicalSlot": 34,
+              "name": "VSM/residency slotCandidates",
+              "imported": true,
+              "transient": false,
+              "firstUsePass": 8,
+              "lastUsePass": 8,
+              "description": "{\"kind\":\"imported\"}"
+            },
+            {
+              "logicalSlot": 35,
+              "name": "VSM/residency admissionStatistics",
+              "imported": true,
+              "transient": false,
+              "firstUsePass": 8,
+              "lastUsePass": 8,
+              "description": "{\"kind\":\"imported\"}"
+            },
+            {
+              "logicalSlot": 36,
+              "name": "VSM/residency allocation",
+              "imported": true,
+              "transient": false,
+              "firstUsePass": 8,
+              "lastUsePass": 12,
+              "description": "{\"kind\":\"imported\"}"
+            },
+            {
+              "logicalSlot": 37,
+              "name": "material-records",
+              "imported": true,
+              "transient": false,
+              "binding": "material-records",
+              "firstUsePass": 11,
+              "lastUsePass": 11,
+              "description": "{\"kind\":\"imported\",\"label\":\"published material records\"}"
+            },
+            {
+              "logicalSlot": 38,
+              "name": "vertex-payload",
+              "imported": true,
+              "transient": false,
+              "binding": "vertex-payload",
+              "firstUsePass": 19,
+              "lastUsePass": 19,
+              "description": "{\"kind\":\"imported\",\"label\":\"geometry vertex payload\"}"
+            },
+            {
+              "logicalSlot": 39,
+              "name": "virtual-geometry-metadata",
+              "imported": true,
+              "transient": false,
+              "binding": "virtual-geometry-metadata",
+              "firstUsePass": 9,
+              "lastUsePass": 19,
+              "description": "{\"kind\":\"imported\",\"label\":\"virtual geometry metadata\"}"
+            },
+            {
+              "logicalSlot": 40,
+              "name": "virtual-geometry-bank-0",
+              "imported": true,
+              "transient": false,
+              "binding": "virtual-geometry-bank-0",
+              "firstUsePass": 9,
+              "lastUsePass": 19,
+              "description": "{\"kind\":\"imported\",\"label\":\"virtual geometry bank 0\"}"
+            },
+            {
+              "logicalSlot": 41,
+              "name": "virtual-geometry-bank-1",
+              "imported": true,
+              "transient": false,
+              "binding": "virtual-geometry-bank-1",
+              "firstUsePass": 9,
+              "lastUsePass": 19,
+              "description": "{\"kind\":\"imported\",\"label\":\"virtual geometry bank 1\"}"
+            },
+            {
+              "logicalSlot": 42,
+              "name": "virtual-geometry-bank-2",
+              "imported": true,
+              "transient": false,
+              "binding": "virtual-geometry-bank-2",
+              "firstUsePass": 9,
+              "lastUsePass": 19,
+              "description": "{\"kind\":\"imported\",\"label\":\"virtual geometry bank 2\"}"
+            },
+            {
+              "logicalSlot": 43,
+              "name": "virtual-geometry-bank-3",
+              "imported": true,
+              "transient": false,
+              "binding": "virtual-geometry-bank-3",
+              "firstUsePass": 9,
+              "lastUsePass": 19,
+              "description": "{\"kind\":\"imported\",\"label\":\"virtual geometry bank 3\"}"
+            },
+            {
+              "logicalSlot": 44,
+              "name": "vsm-geometry-records",
+              "imported": true,
+              "transient": false,
+              "binding": "vsm-geometry-records",
+              "firstUsePass": 9,
+              "lastUsePass": 11,
+              "description": "{\"kind\":\"imported\",\"label\":\"VSM geometry records\"}"
+            },
+            {
+              "logicalSlot": 45,
+              "name": "vsm-meshlet-records",
+              "imported": true,
+              "transient": false,
+              "binding": "vsm-meshlet-records",
+              "firstUsePass": 9,
+              "lastUsePass": 11,
+              "description": "{\"kind\":\"imported\",\"label\":\"VSM meshlet records\"}"
+            },
+            {
+              "logicalSlot": 46,
+              "name": "vsm-meshlet-vertex-indices",
+              "imported": true,
+              "transient": false,
+              "binding": "vsm-meshlet-vertex-indices",
+              "firstUsePass": 9,
+              "lastUsePass": 11,
+              "description": "{\"kind\":\"imported\",\"label\":\"VSM meshlet vertex indices\"}"
+            },
+            {
+              "logicalSlot": 47,
+              "name": "vsm-meshlet-triangle-indices",
+              "imported": true,
+              "transient": false,
+              "binding": "vsm-meshlet-triangle-indices",
+              "firstUsePass": 9,
+              "lastUsePass": 11,
+              "description": "{\"kind\":\"imported\",\"label\":\"VSM meshlet triangle indices\"}"
+            },
+            {
+              "logicalSlot": 48,
+              "name": "vsm-vertex-stream-data",
+              "imported": true,
+              "transient": false,
+              "binding": "vsm-vertex-stream-data",
+              "firstUsePass": 9,
+              "lastUsePass": 11,
+              "description": "{\"kind\":\"imported\",\"label\":\"VSM vertex stream data\"}"
+            },
+            {
+              "logicalSlot": 49,
+              "name": "shadow-meshlet-work",
+              "imported": true,
+              "transient": false,
+              "binding": "shadow-meshlet-work",
+              "firstUsePass": 9,
+              "lastUsePass": 11,
+              "description": "{\"kind\":\"imported\"}"
+            },
+            {
+              "logicalSlot": 50,
+              "name": "shadow-frame-instances",
+              "imported": true,
+              "transient": false,
+              "binding": "shadow-frame-instances",
+              "firstUsePass": 9,
+              "lastUsePass": 11,
+              "description": "{\"kind\":\"imported\"}"
+            },
+            {
+              "logicalSlot": 51,
+              "name": "shadow-meshlet-bounds",
+              "imported": true,
+              "transient": false,
+              "binding": "shadow-meshlet-bounds",
+              "firstUsePass": 9,
+              "lastUsePass": 11,
+              "description": "{\"kind\":\"imported\"}"
+            },
+            {
+              "logicalSlot": 52,
+              "name": "shadow-cluster-records",
+              "imported": true,
+              "transient": false,
+              "binding": "shadow-cluster-records",
+              "firstUsePass": 9,
+              "lastUsePass": 9,
+              "description": "{\"kind\":\"imported\"}"
+            },
+            {
+              "logicalSlot": 53,
+              "name": "shadow-cluster-children",
+              "imported": true,
+              "transient": false,
+              "binding": "shadow-cluster-children",
+              "firstUsePass": 9,
+              "lastUsePass": 9,
+              "description": "{\"kind\":\"imported\"}"
+            },
+            {
+              "logicalSlot": 54,
+              "name": "VSM/atlas constants",
+              "imported": true,
+              "transient": false,
+              "firstUsePass": 10,
+              "lastUsePass": 11,
+              "description": "{\"kind\":\"imported\",\"label\":\"VSM atlas constants\"}"
+            },
+            {
+              "logicalSlot": 55,
+              "name": "VSM/depth atlas",
+              "imported": true,
+              "transient": false,
+              "firstUsePass": 11,
+              "lastUsePass": 19,
+              "description": "{\"kind\":\"imported\",\"label\":\"VSM depth atlas\"}"
+            },
+            {
+              "logicalSlot": 56,
+              "name": "VSM/raster completion and work",
+              "imported": true,
+              "transient": false,
+              "firstUsePass": 11,
+              "lastUsePass": 12,
+              "description": "{\"kind\":\"imported\"}"
+            },
+            {
+              "logicalSlot": 57,
+              "name": "VSM/content commit constants",
+              "imported": true,
+              "transient": false,
+              "firstUsePass": 12,
+              "lastUsePass": 12,
+              "description": "{\"kind\":\"imported\",\"label\":\"VSM content commit constants\"}"
+            },
+            {
+              "logicalSlot": 58,
+              "name": "VSM/persistent sampling descriptors",
+              "imported": true,
+              "transient": false,
+              "firstUsePass": 14,
+              "lastUsePass": 15,
+              "description": "{\"kind\":\"imported\"}"
+            },
+            {
+              "logicalSlot": 59,
+              "name": "light-records",
+              "imported": true,
+              "transient": false,
+              "binding": "light-records",
+              "firstUsePass": 17,
+              "lastUsePass": 19,
+              "description": "{\"kind\":\"imported\",\"label\":\"scene light records\"}"
+            },
+            {
+              "logicalSlot": 60,
+              "name": "physical-environment-sun",
+              "imported": true,
+              "transient": false,
+              "binding": "physical-environment-sun",
+              "firstUsePass": 19,
+              "lastUsePass": 21,
+              "description": "{\"kind\":\"imported\",\"label\":\"Physical Environment Sun\"}"
+            },
+            {
+              "logicalSlot": 61,
+              "name": "physical-environment-transmittance",
+              "imported": true,
+              "transient": false,
+              "binding": "physical-environment-transmittance",
+              "firstUsePass": 19,
+              "lastUsePass": 21,
+              "description": "{\"kind\":\"imported\",\"label\":\"Physical Environment transmittance\"}"
+            },
+            {
+              "logicalSlot": 62,
+              "name": "environment-scattering",
+              "imported": true,
+              "transient": false,
+              "binding": "environment-scattering",
+              "firstUsePass": 21,
+              "lastUsePass": 21,
+              "description": "{\"kind\":\"imported\"}"
+            },
+            {
+              "logicalSlot": 63,
+              "name": "environment-higher-order",
+              "imported": true,
+              "transient": false,
+              "binding": "environment-higher-order",
+              "firstUsePass": 21,
+              "lastUsePass": 21,
+              "description": "{\"kind\":\"imported\"}"
+            },
+            {
+              "logicalSlot": 64,
+              "name": "Physical Sun/original transmittance",
+              "imported": true,
+              "transient": false,
+              "binding": "final-solar-source",
+              "firstUsePass": 16,
+              "lastUsePass": 16,
+              "description": "{\"kind\":\"imported\"}"
+            },
+            {
+              "logicalSlot": 65,
+              "name": "LocalLightWork/parameters",
+              "imported": true,
+              "transient": false,
+              "binding": "local-light-parameters",
+              "firstUsePass": 17,
+              "lastUsePass": 19,
+              "description": "{\"kind\":\"imported\"}"
+            },
+            {
+              "logicalSlot": 66,
+              "name": "LocalLightWork/data",
+              "imported": true,
+              "transient": false,
+              "binding": "local-light-data",
+              "firstUsePass": 17,
+              "lastUsePass": 19,
+              "description": "{\"kind\":\"imported\"}"
+            },
+            {
+              "logicalSlot": 67,
+              "name": "radiometry/previous-exposure",
+              "imported": true,
+              "transient": false,
+              "binding": "radiometry/previous-exposure",
+              "firstUsePass": 19,
+              "lastUsePass": 22,
+              "description": "{\"kind\":\"imported\",\"label\":\"Radiometry previous-exposure\"}"
+            },
+            {
+              "logicalSlot": 68,
+              "name": "radiometry/prior-exposure",
+              "imported": true,
+              "transient": false,
+              "binding": "radiometry/prior-exposure",
+              "description": "{\"kind\":\"imported\",\"label\":\"Radiometry prior-exposure\"}"
+            },
+            {
+              "logicalSlot": 69,
+              "name": "Temporal/Seed",
+              "imported": true,
+              "transient": false,
+              "binding": "native-temporal/seed",
+              "firstUsePass": 19,
+              "lastUsePass": 19,
+              "description": "{\"kind\":\"imported\",\"domain\":\"internal-full\"}",
+              "domain": "internal-full"
+            },
+            {
+              "logicalSlot": 70,
+              "name": "Temporal/Native response",
+              "imported": true,
+              "transient": false,
+              "binding": "native-temporal/response",
+              "firstUsePass": 19,
+              "lastUsePass": 19,
+              "description": "{\"kind\":\"imported\",\"domain\":\"internal-full\"}",
+              "domain": "internal-full"
+            },
+            {
+              "logicalSlot": 71,
+              "name": "Temporal/current identity",
+              "imported": true,
+              "transient": false,
+              "binding": "native-temporal/identity",
+              "firstUsePass": 19,
+              "lastUsePass": 19,
+              "description": "{\"kind\":\"imported\",\"domain\":\"internal-full\"}",
+              "domain": "internal-full"
+            },
+            {
+              "logicalSlot": 72,
+              "name": "VT/physical 0",
+              "imported": true,
+              "transient": false,
+              "binding": "vt-physical-0",
+              "firstUsePass": 18,
+              "lastUsePass": 20,
+              "description": "{\"kind\":\"imported\"}"
+            },
+            {
+              "logicalSlot": 73,
+              "name": "VT/physical 1",
+              "imported": true,
+              "transient": false,
+              "binding": "vt-physical-1",
+              "firstUsePass": 18,
+              "lastUsePass": 20,
+              "description": "{\"kind\":\"imported\"}"
+            },
+            {
+              "logicalSlot": 74,
+              "name": "VT/physical 2",
+              "imported": true,
+              "transient": false,
+              "binding": "vt-physical-2",
+              "firstUsePass": 18,
+              "lastUsePass": 20,
+              "description": "{\"kind\":\"imported\"}"
+            },
+            {
+              "logicalSlot": 75,
+              "name": "VT/physical 3",
+              "imported": true,
+              "transient": false,
+              "binding": "vt-physical-3",
+              "firstUsePass": 18,
+              "lastUsePass": 20,
+              "description": "{\"kind\":\"imported\"}"
+            },
+            {
+              "logicalSlot": 76,
+              "name": "VT/feedback",
+              "imported": true,
+              "transient": false,
+              "binding": "vt-feedback",
+              "firstUsePass": 18,
+              "lastUsePass": 20,
+              "description": "{\"kind\":\"imported\"}"
+            },
+            {
+              "logicalSlot": 77,
+              "name": "NativeSurface/HDR",
+              "imported": false,
+              "transient": true,
+              "firstUsePass": 19,
+              "lastUsePass": 21,
+              "description": "{\"kind\":\"transient_texture\",\"width\":512,\"height\":512,\"format\":\"rgba16float\",\"domain\":\"internal-full\",\"usage\":31}",
+              "domain": "internal-full"
+            },
+            {
+              "logicalSlot": 78,
+              "name": "Environment/FinalHDR",
+              "imported": false,
+              "transient": true,
+              "firstUsePass": 21,
+              "lastUsePass": 22,
+              "description": "{\"kind\":\"transient_texture\",\"width\":512,\"height\":512,\"format\":\"rgba16float\",\"domain\":\"internal-full\",\"usage\":13}",
+              "domain": "internal-full"
+            },
+            {
+              "logicalSlot": 79,
+              "name": "swapchain",
+              "imported": true,
+              "transient": false,
+              "binding": "swapchain",
+              "firstUsePass": 22,
+              "lastUsePass": 22,
+              "description": "{\"kind\":\"imported\",\"label\":\"swapchain\"}"
+            }
+          ]
+        },
+        "resources": {
+          "imported": 77,
+          "transient": 3,
+          "transientTextures": 3,
+          "transientBuffers": 0,
+          "liveImported": 76,
+          "liveTransient": 3,
+          "liveTransientTextures": 3,
+          "liveTransientBuffers": 0,
+          "culledResources": 1
+        }
+      },
+      "scope": "512x512 real prototype/native Image6 BC products/Renderer NativeVisibility + NativeSurface + Physical Sun VSM caster control; no cross-engine match/temporal/full forest qualification",
+      "images": [
+        {
+          "name": "near-front",
+          "path": "D:\\shu\\engine\\.local\\pine-needle-native-v2\\near-front.png",
+          "bytes": 47713,
+          "sha256": "fc0407cbd613233cc96acd2ace34fa210be5a945563a363f226fa9714b5ff625"
+        },
+        {
+          "name": "backlit-independent-mask",
+          "path": "D:\\shu\\engine\\.local\\pine-needle-native-v2\\backlit-independent-mask.png",
+          "bytes": 47291,
+          "sha256": "e4f884c83742f2296b1a3d38454e5d4a94117ea89c252b92fd4b1bb3d724177e"
+        },
+        {
+          "name": "backlit-transmission-disabled",
+          "path": "D:\\shu\\engine\\.local\\pine-needle-native-v2\\backlit-transmission-disabled.png",
+          "bytes": 7744,
+          "sha256": "137d149e33f052037cb752dadeb27107f208d97a10236715549bcd1681939cfe"
+        },
+        {
+          "name": "vsm-alpha-shadow",
+          "path": "D:\\shu\\engine\\.local\\pine-needle-native-v2\\vsm-alpha-shadow.png",
+          "bytes": 100531,
+          "sha256": "d78836b928c811e5ca7637d06f7054ee2ca55e381c995d6e97e8280df5aa1328"
+        },
+        {
+          "name": "vsm-caster-disabled",
+          "path": "D:\\shu\\engine\\.local\\pine-needle-native-v2\\vsm-caster-disabled.png",
+          "bytes": 57604,
+          "sha256": "766489a14f3bf011a7a6a85548c8e5baa86d329453860d3961ee83916c4dcccb"
+        },
+        {
+          "name": "vsm-shadow-restored",
+          "path": "D:\\shu\\engine\\.local\\pine-needle-native-v2\\vsm-shadow-restored.png",
+          "bytes": 100531,
+          "sha256": "d78836b928c811e5ca7637d06f7054ee2ca55e381c995d6e97e8280df5aa1328"
+        },
+        {
+          "name": "vsm-point-alpha-control",
+          "path": "D:\\shu\\engine\\.local\\pine-needle-native-v2\\vsm-point-alpha-control.png",
+          "bytes": 64710,
+          "sha256": "fecbf1be79eaa46cd360ab72f4276f159577da7f25cc9d3d834c5a89cc30e49a"
+        }
+      ],
+      "source": {
+        "path": "D:\\shu\\engine\\.local\\pine-needle-native-v2\\renderer-result-v8.json",
+        "bytes": 695688,
+        "sha256": "5c4aeae533b44ce4d6ed5811f64d8ec5b64e2fb70d6b011c1cbfd06e71f6e4fc"
+      },
+      "build": {
+        "schemaVersion": 1,
+        "recipe": "tsc -p tsconfig.test.json + pinned codec vendor + exact VSM, SSSR and Surfel GI assets",
+        "node": "v24.1.0",
+        "dependencyScope": "conservative: engine src, configs, lock and compiler identity",
+        "sourceSha256": "f5383ed624029885d46b77d8c4182c85a5bdd9370a398b24d8e9d9d4f21c8cc2",
+        "outputSha256": "8507722e473b7a2086b158a1171d53b24d6694ed74f867cc67f7cc3fc7c219b0",
+        "completedAt": "2026-11-14T08:02:54.244Z"
+      },
+      "oracleSha256": "602ca5d7571e5c3a2f2626a5e56a97b4c94f01179b8ba1a9d438192ebc925d75",
+      "adapter": {
+        "vendor": "nvidia",
+        "architecture": "turing",
+        "device": "",
+        "description": "",
+        "isFallbackAdapter": false,
+        "subgroupMinSize": 32,
+        "subgroupMaxSize": 32
+      },
+      "chrome": "157.0.8103.51"
+    }
+  ],
+  "products": [
+    {
+      "role": "base",
+      "directory": "base/directory.json",
+      "identity": "3f4789b0fa2f6c9e99acfa602d5e4cb81204d975773115478b1b388a5b0c53df",
+      "byteLength": 76584,
+      "payloadBytes": 9496761,
+      "wallMs": 28353.1638,
+      "logicalSemantic": "color-rgba",
+      "planes": [
+        [
+          "color-rgba",
+          "bc7-rgba",
+          "virtual"
+        ],
+        [
+          "exact-r",
+          "r8",
+          "resident"
+        ]
+      ],
+      "sourceSha256": "c1c32d5294aa8972861f4f1f4eb175e685fe5280fb58252f48140bf509b09573",
+      "uniquePackedPayloadBytes": 9493148,
+      "uniquePackedPayloads": 1380,
+      "exactR8DecodedBytes": 22369621
+    },
+    {
+      "role": "normal",
+      "directory": "normal/directory.json",
+      "identity": "457632303969469357e1f18dd877a0c9a371c3b2084f5d261d525f305d8fe463",
+      "byteLength": 71532,
+      "payloadBytes": 10826364,
+      "wallMs": 16941.0194,
+      "logicalSemantic": "normal-xy",
+      "planes": [
+        [
+          "normal-xy",
+          "bc5-rg",
+          "virtual"
+        ]
+      ],
+      "sourceSha256": "6c64d9db99796de65f8c1563050e194285b23b16f32159742d0ddc9fb824371d",
+      "uniquePackedPayloadBytes": 10824330,
+      "uniquePackedPayloads": 1334,
+      "exactR8DecodedBytes": 0
+    },
+    {
+      "role": "orm",
+      "directory": "orm/directory.json",
+      "identity": "efb6ded56cf9931db0d8d03d1254a552362d26085ceeb7e0547ab1b019518233",
+      "byteLength": 71528,
+      "payloadBytes": 4080283,
+      "wallMs": 21461.164900000003,
+      "logicalSemantic": "data-rgb",
+      "planes": [
+        [
+          "data-rgb",
+          "bc7-rgb",
+          "virtual"
+        ]
+      ],
+      "sourceSha256": "429da4bb3eff452806a821c3aab87a3e2376b957e0bf5fb26b44173d1c53f86b",
+      "uniquePackedPayloadBytes": 4078303,
+      "uniquePackedPayloads": 1325,
+      "exactR8DecodedBytes": 0
+    },
+    {
+      "role": "mask",
+      "directory": "mask/directory.json",
+      "identity": "ad31d8f6b044f7dbf348b041de5c25b07761296a4fd37e01c2afb351c457c54e",
+      "byteLength": 71536,
+      "payloadBytes": 1029268,
+      "wallMs": 12000.968300000008,
+      "logicalSemantic": "color-rgb",
+      "planes": [
+        [
+          "color-rgb",
+          "bc7-rgb",
+          "virtual"
+        ]
+      ],
+      "sourceSha256": "4e7adcfd1196c88652264be2facc2fb8b33f250f894e6d005b84d9cf3f9f32bf",
+      "uniquePackedPayloadBytes": 995230,
+      "uniquePackedPayloads": 365,
+      "exactR8DecodedBytes": 0
+    }
+  ],
+  "residual": {
+    "zeroAlphaNonzeroMaskTexels": 6,
+    "maximumLinearMaskOutsideAlpha": 0.0003035269835488375,
+    "maximumCompensatedWeightOnVisibleTexels": 0.4049300299803928,
+    "denominatorFloor": 0.00392156862745098
+  },
+  "currentFiles": [
+    {
+      "path": "D:\\shu\\engine\\engine\\src\\material\\CanonicalMaterial.ts",
+      "bytes": 18743,
+      "sha256": "326f8acd51f021f45895643388ee94e2215aa06d7411df673b28f03eb068457d"
+    },
+    {
+      "path": "D:\\shu\\engine\\engine\\src\\material\\AppearanceRuntimeInputs.ts",
+      "bytes": 3756,
+      "sha256": "2e05775a15012b7fba750092cbb8e30cbd7025fa58a89eee0b4eee06d2795d52"
+    },
+    {
+      "path": "D:\\shu\\engine\\tools\\pine-forest-pipeline\\needle-material.mjs",
+      "bytes": 2780,
+      "sha256": "bc8679bef9f5a5eff366e22839dae2f4f7fece16f8f48f808149aaf05bc93701"
+    },
+    {
+      "path": "D:\\shu\\engine\\tools\\pine-forest-pipeline\\material-prototype-pilot.py",
+      "bytes": 19835,
+      "sha256": "a8dac8c9647d2ba7823f1126d7987209f8da86498ae5cfae5e6e234c1da7e4ab"
+    },
+    {
+      "path": "D:\\shu\\engine\\engine\\tests\\contract\\material-translucency.test.mjs",
+      "bytes": 6597,
+      "sha256": "350b6033b8e5715ec9837d784654968071d4d12c67830d1b7a2bb86594558df4"
+    },
+    {
+      "path": "D:\\shu\\engine\\engine\\tests\\oracle\\pine-material-gpu.mjs",
+      "bytes": 8967,
+      "sha256": "5957c88fe30452e13fdffea1725ed94e034663f937b101154b9929e7b314085f"
+    },
+    {
+      "path": "D:\\shu\\engine\\engine\\tests\\oracle\\pine-needle-renderer-gpu.mjs",
+      "bytes": 11370,
+      "sha256": "602ca5d7571e5c3a2f2626a5e56a97b4c94f01179b8ba1a9d438192ebc925d75"
+    }
+  ],
+  "architectureReview": {
+    "result": "needle independent graph/product/native surface/VSM chain verified; bark conversion rejected; specification remains open",
+    "fixes": [
+      "Canonical demanded outputs must include thin transmission",
+      "explicit graph defaults must not be overwritten by Standard fields"
+    ],
+    "preserved": [
+      "Material Product v1",
+      "Image6 and existing BC/VT owners",
+      "source triangles/placements",
+      "independent exact coverage",
+      "Exact Query semantics",
+      "native frame lifecycle"
+    ],
+    "limits": [
+      "Cycles screenshots compare closure conversion, not EEngine vs Cycles radiance",
+      "Renderer captures are 512 square and one actual twig",
+      "No native bark visual acceptance",
+      "No temporal or all-mip fidelity acceptance",
+      "No full forest Cook or final material specification"
+    ]
+  }
+}

@@ -1,4 +1,4 @@
-import { modelGlbFixture } from "./model-glb-fixture.mjs";
+import { modelGlbFixture, opaquePixelPng } from "./model-glb-fixture.mjs";
 
 /** Wedge-heavy surface: dead per-face UV/tangent must not constrain LOD; color stays live. */
 export function geometryLivenessFixture(variant = 0, liveUv1 = false, allLive = false, edit = () => {}) {
@@ -67,5 +67,5 @@ export function geometryLivenessFixture(variant = 0, liveUv1 = false, allLive = 
       document.textures = [{ source: 0 }];
     }
     edit(document, accessor);
-  });
+  }, opaquePixelPng);
 }

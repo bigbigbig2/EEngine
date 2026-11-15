@@ -452,11 +452,17 @@ ParsedSource& SourceSession(const std::string& path) {
     return *current;
 }
 
-std::vector<std::array<float, 16>> InstanceMatrices(cgltf_data& data, const cgltf_node& node, const std::string& path) {
-    std::vector<std::array<float, 16>> matrices;
+template<class Visitor>
+void VisitInstanceMatrices(cgltf_data& data, const cgltf_node& node, const std::string& path, Visitor&& visit) {
+    const auto emit = [&](std::size_t index, const std::array<float, 16>& matrix) {
+        for (float value : matrix) if (!std::isfinite(value))
+            throw std::runtime_error("Nonfinite instance world transform");
+        visit(index, matrix);
+    };
     if (!node.has_mesh_gpu_instancing) {
-        matrices.resize(1u);
-        cgltf_node_transform_world(&node, matrices[0].data());
+        std::array<float, 16> matrix{};
+        cgltf_node_transform_world(&node, matrix.data());
+        emit(0u, matrix);
     } else {
         const auto& extension = node.mesh_gpu_instancing;
         if (extension.attributes_count == 0u) throw std::runtime_error("Instancing requires attributes");
@@ -467,7 +473,7 @@ std::vector<std::array<float, 16>> InstanceMatrices(cgltf_data& data, const cglt
             const std::string name(attribute.name ? attribute.name : "");
             const auto* accessor = attribute.data;
             if (!accessor || accessor->count == 0u || (count && count != accessor->count)) throw std::runtime_error("Instancing count mismatch");
-            if (accessor->count > (64u * 1024u * 1024u) / sizeof(std::array<float, 16>)) throw std::runtime_error("Instancing metadata exceeds capacity");
+            if (accessor->count >= kInvalidId) throw std::runtime_error("Instance ordinal exceeds u32");
             const bool quaternion = name == "ROTATION";
             if (name != "TRANSLATION" && name != "ROTATION" && name != "SCALE")
                 throw std::runtime_error("Unsupported instance custom attribute: " + name);
@@ -490,9 +496,7 @@ std::vector<std::array<float, 16>> InstanceMatrices(cgltf_data& data, const cglt
             if (retained > 64u * 1024u * 1024u) throw std::runtime_error("Instance view working set exceeds metadata capacity");
             LoadAccessor(data, accessor, path);
         }
-        // This is an admitted metadata block, not an unbounded scene allocation.
-        if (count > (64u * 1024u * 1024u) / sizeof(std::array<float, 16>)) throw std::runtime_error("Instancing metadata exceeds capacity");
-        matrices.resize(count);
+        // Accessor views are admitted above; emit without a count-sized matrix array.
         for (std::size_t index = 0u; index < count; ++index) {
             cgltf_node local{};
             local.parent = const_cast<cgltf_node*>(&node);
@@ -505,11 +509,20 @@ std::vector<std::array<float, 16>> InstanceMatrices(cgltf_data& data, const cglt
             const float* q = local.rotation;
             if (std::abs(std::sqrt(q[0]*q[0]+q[1]*q[1]+q[2]*q[2]+q[3]*q[3])-1.0f) > 1e-4f)
                 throw std::runtime_error("Instance rotation is not a unit quaternion");
-            cgltf_node_transform_world(&local, matrices[index].data());
+            std::array<float, 16> matrix{};
+            cgltf_node_transform_world(&local, matrix.data());
+            emit(index, matrix);
         }
     }
-    for (const auto& matrix : matrices) for (float value : matrix)
-        if (!std::isfinite(value)) throw std::runtime_error("Nonfinite instance world transform");
+}
+
+std::vector<std::array<float, 16>> InstanceMatrices(cgltf_data& data, const cgltf_node& node, const std::string& path) {
+    std::vector<std::array<float, 16>> matrices;
+    VisitInstanceMatrices(data, node, path, [&](std::size_t, const std::array<float, 16>& matrix) {
+        if (matrices.size() >= (64u * 1024u * 1024u) / sizeof(matrix))
+            throw std::runtime_error("Canonical instance metadata exceeds capacity");
+        matrices.push_back(matrix);
+    });
     return matrices;
 }
 
@@ -542,14 +555,14 @@ void TrimGltfSourceSession(const std::string& path) {
     (void)SourceSession(path);
 }
 
-std::string InspectGltfCatalog(const std::string& path) {
+std::string InspectGltfCatalog(const std::string& path, const std::string& placementPath) {
     auto& source = SourceSession(path);
     auto& data = *source.data;
     std::vector<std::uint8_t> used(data.meshes_count, 0u);
     for (std::size_t i = 0u; i < data.nodes_count; ++i)
         if (source.reachable[i] && data.nodes[i].mesh) used[data.nodes[i].mesh - data.meshes] = 1u;
     std::ostringstream out;
-    out << std::setprecision(9) << "{\"schema\":\"eengine-offline-catalog-v1\",\"scene\":" << source.sceneIndex << ",\"tasks\":[";
+    out << std::setprecision(9) << "{\"schema\":\"eengine-offline-catalog-v2\",\"scene\":" << source.sceneIndex << ",\"tasks\":[";
     bool comma = false;
     for (std::uint32_t m = 0u; m < data.meshes_count; ++m) if (used[m]) {
         const auto& mesh = data.meshes[m];
@@ -621,24 +634,60 @@ std::string InspectGltfCatalog(const std::string& path) {
             out << "]}";
         }
     }
-    out << "],\"placements\":[";
-    comma = false;
-    std::uint64_t placementBytes = 0u;
+    if (std::filesystem::exists(NativePath(placementPath))) throw std::runtime_error("Catalog placement spool must be new");
+    std::ofstream placementFile(NativePath(placementPath), std::ios::binary);
+    if (!placementFile) throw std::runtime_error("Cannot create Catalog placement spool");
+    Sha256Builder placementHash;
+    std::uint64_t placementCount = 0u;
+    std::map<std::uint32_t, std::uint64_t> meshCounts;
     for (std::uint32_t n = 0u; n < data.nodes_count; ++n) {
         const auto& node = data.nodes[n];
         if (!source.reachable[n] || !node.mesh) continue;
-        const auto matrices = InstanceMatrices(data, node, path);
-        if ((placementBytes += matrices.size() * 128u) > 64u*1024u*1024u) throw std::runtime_error("Catalog placement capacity exceeded");
-        for (std::uint32_t i = 0u; i < matrices.size(); ++i) {
-            if (comma) out << ',';
-            comma = true;
-            out << "{\"node\":" << n << ",\"mesh\":" << (node.mesh-data.meshes) << ",\"ordinal\":"
-                << (node.has_mesh_gpu_instancing ? i : kInvalidId) << ",\"flags\":" << InstanceShadowFlags(node.extras) << ",\"transform\":[";
-            for (std::size_t axis = 0u; axis < 16u; ++axis) out << (axis ? "," : "") << matrices[i][axis];
-            out << "]}";
+        VisitInstanceMatrices(data, node, path, [&](std::size_t i, const std::array<float, 16>& matrix) {
+            if (placementCount >= kInvalidId)
+                throw std::runtime_error("Catalog placement source identity exceeds u32");
+            std::array<std::uint8_t, 80> row{};
+            const auto word = [&](std::size_t offset, std::uint32_t value) {
+                for (std::size_t byte = 0u; byte < 4u; ++byte) row[offset + byte] = std::uint8_t(value >> (byte * 8u));
+            };
+            word(0u, n); word(4u, std::uint32_t(node.mesh-data.meshes));
+            word(8u, node.has_mesh_gpu_instancing ? i : kInvalidId);
+            word(12u, InstanceShadowFlags(node.extras));
+            for (std::size_t axis = 0u; axis < 16u; ++axis) {
+                std::uint32_t bits{};
+                std::memcpy(&bits, &matrix[axis], sizeof(bits));
+                word(16u + axis * 4u, bits);
+            }
+            placementFile.write(reinterpret_cast<const char*>(row.data()), std::streamsize(row.size()));
+            if (!placementFile) throw std::runtime_error("Cannot write Catalog placement spool");
+            placementHash.Add(row.data(), row.size());
+            ++placementCount;
+            ++meshCounts[std::uint32_t(node.mesh-data.meshes)];
+        });
+        // Catalog holds no live accessor readers across nodes. Retire decoded
+        // views so total scene count cannot inflate the next node's admission.
+        for (cgltf_size v = 0u; v < data.buffer_views_count; ++v) {
+            auto& view = data.buffer_views[v];
+            if (view.data) {
+                data.memory.free_func(data.memory.user_data, view.data);
+                view.data = nullptr;
+            }
         }
     }
-    out << "]}";
+    placementFile.flush();
+    if (!placementFile) throw std::runtime_error("Cannot flush Catalog placement spool");
+    placementFile.close();
+    if (!placementFile) throw std::runtime_error("Cannot close Catalog placement spool");
+    out << "],\"placements\":{\"schema\":\"eengine-placement-spool-v1\",\"count\":" << placementCount
+        << ",\"stride\":80,\"bytes\":" << JsonString(std::to_string(placementCount * 80u))
+        << ",\"sha256\":" << JsonString(Hex(placementHash.Finish())) << ",\"meshCounts\":[";
+    comma = false;
+    for (const auto& pair : meshCounts) {
+        if (comma) out << ',';
+        comma = true;
+        out << '[' << pair.first << ',' << pair.second << ']';
+    }
+    out << "]}}";
     return out.str();
 }
 

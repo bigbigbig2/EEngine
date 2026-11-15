@@ -1,0 +1,8 @@
+{
+  "performance_tested": false,
+  "chrome_version": "157.0.8103.51",
+  "gpu_driver": "NVIDIA GeForce RTX 2060 SUPER, 8192 MiB, 610.88",
+  "ram_bytes": 68548898816,
+  "schema": "pine-observed-host-v1",
+  "cpu": "11th Gen Intel(R) Core(TM) i7-11700 @ 2.50GHz"
+}

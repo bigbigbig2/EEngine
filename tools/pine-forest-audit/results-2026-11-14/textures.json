@@ -1,0 +1,1764 @@
+[
+  {
+    "path": "D:\\data\\opensourceModel\\forest\\textures\\dead_tree_diff.png",
+    "bytes": 25209778,
+    "sha256": "fef93a92d6815bc1573b7fa5212c57424ef5a68047ab289ad8771bf3edf85fe9",
+    "dimensions": [
+      4096,
+      4096
+    ],
+    "datablocks": [
+      "dead_tree_diff.png"
+    ],
+    "source_semantics": [
+      "sRGB"
+    ],
+    "literal_render_shader_dependency": true,
+    "forest_shader_dependency": true,
+    "forest_surface_dependency": true
+  },
+  {
+    "path": "D:\\data\\opensourceModel\\forest\\textures\\dead_tree_disp.png",
+    "bytes": 2758306,
+    "sha256": "9be068052e29d8ba4565e41197257d15d01394057df9c32ee8aa2776d9c1fe7f",
+    "dimensions": [
+      4096,
+      4096
+    ],
+    "datablocks": [
+      "dead_tree_disp.png"
+    ],
+    "source_semantics": [
+      "Non-Color"
+    ],
+    "literal_render_shader_dependency": true,
+    "forest_shader_dependency": true,
+    "forest_surface_dependency": true
+  },
+  {
+    "path": "D:\\data\\opensourceModel\\forest\\textures\\dead_tree_nor_gl.png",
+    "bytes": 43635112,
+    "sha256": "fa3762098e92874082f25cecfe3ab3e3f90fa3396234449d327da083aae943eb",
+    "dimensions": [
+      4096,
+      4096
+    ],
+    "datablocks": [
+      "dead_tree_nor_gl.png"
+    ],
+    "source_semantics": [
+      "Non-Color"
+    ],
+    "literal_render_shader_dependency": true,
+    "forest_shader_dependency": true,
+    "forest_surface_dependency": true
+  },
+  {
+    "path": "D:\\data\\opensourceModel\\forest\\textures\\dead_tree_rough.png",
+    "bytes": 8546808,
+    "sha256": "81dee1f8b0bbf4c902af481897a0d95446f9471ea11e7903b4f04d998d221a41",
+    "dimensions": [
+      4096,
+      4096
+    ],
+    "datablocks": [
+      "dead_tree_rough.png"
+    ],
+    "source_semantics": [
+      "Non-Color"
+    ],
+    "literal_render_shader_dependency": true,
+    "forest_shader_dependency": true,
+    "forest_surface_dependency": true
+  },
+  {
+    "path": "D:\\data\\opensourceModel\\forest\\textures\\dead_tree_tiled_diff.png",
+    "bytes": 25166156,
+    "sha256": "73ab11bf93493503942c6277b259685edc25b97c88c9b5bef71cfe4e8063c567",
+    "dimensions": [
+      4096,
+      4096
+    ],
+    "datablocks": [
+      "dead_tree_tiled_diff.png"
+    ],
+    "source_semantics": [
+      "sRGB"
+    ],
+    "literal_render_shader_dependency": true,
+    "forest_shader_dependency": true,
+    "forest_surface_dependency": true
+  },
+  {
+    "path": "D:\\data\\opensourceModel\\forest\\textures\\dead_tree_tiled_disp.png",
+    "bytes": 3142768,
+    "sha256": "c3787001c5eca62061bd1cbab9c77d071adbe62d00a44844620ca4089062c132",
+    "dimensions": [
+      4096,
+      4096
+    ],
+    "datablocks": [
+      "dead_tree_tiled_disp.png"
+    ],
+    "source_semantics": [
+      "Non-Color"
+    ],
+    "literal_render_shader_dependency": true,
+    "forest_shader_dependency": true,
+    "forest_surface_dependency": true
+  },
+  {
+    "path": "D:\\data\\opensourceModel\\forest\\textures\\dead_tree_tiled_nor_gl.png",
+    "bytes": 39484146,
+    "sha256": "a563462ab242ea6c698787e70d2641186258bc9a1c941e57b7da2973319971e4",
+    "dimensions": [
+      4096,
+      4096
+    ],
+    "datablocks": [
+      "dead_tree_tiled_nor_gl.png"
+    ],
+    "source_semantics": [
+      "Non-Color"
+    ],
+    "literal_render_shader_dependency": true,
+    "forest_shader_dependency": true,
+    "forest_surface_dependency": true
+  },
+  {
+    "path": "D:\\data\\opensourceModel\\forest\\textures\\dead_tree_tiled_rough.png",
+    "bytes": 8206917,
+    "sha256": "f4c92ac3eabb6f3a19264021517e9dae163790d8e09949011ddd00b399695b2b",
+    "dimensions": [
+      4096,
+      4096
+    ],
+    "datablocks": [
+      "dead_tree_tiled_rough.png"
+    ],
+    "source_semantics": [
+      "Non-Color"
+    ],
+    "literal_render_shader_dependency": true,
+    "forest_shader_dependency": true,
+    "forest_surface_dependency": true
+  },
+  {
+    "path": "D:\\data\\opensourceModel\\forest\\textures\\dry_branches_medium_01_diff.png",
+    "bytes": 68090069,
+    "sha256": "3709e767644369e8ebb2ebcde54abcd43d3a816c248dbb00764f70a88ef7c7d5",
+    "dimensions": [
+      4096,
+      4096
+    ],
+    "datablocks": [
+      "dry_branches_medium_01_diff.png"
+    ],
+    "source_semantics": [
+      "sRGB"
+    ],
+    "literal_render_shader_dependency": true,
+    "forest_shader_dependency": true,
+    "forest_surface_dependency": true
+  },
+  {
+    "path": "D:\\data\\opensourceModel\\forest\\textures\\dry_branches_medium_01_nor_gl.png",
+    "bytes": 74653482,
+    "sha256": "52fcfca3d7db702b3b425a8b247e857378cffcce892e3ef7d1eb5ea311a336f7",
+    "dimensions": [
+      4096,
+      4096
+    ],
+    "datablocks": [
+      "dry_branches_medium_01_nor_gl.png"
+    ],
+    "source_semantics": [
+      "Non-Color"
+    ],
+    "literal_render_shader_dependency": true,
+    "forest_shader_dependency": true,
+    "forest_surface_dependency": true
+  },
+  {
+    "path": "D:\\data\\opensourceModel\\forest\\textures\\dry_branches_medium_01_rough.png",
+    "bytes": 17831120,
+    "sha256": "3fc0d30ed7c38708fe45fc96f5f169926e64d9c46f09b3d1c27e42a93d901966",
+    "dimensions": [
+      4096,
+      4096
+    ],
+    "datablocks": [
+      "dry_branches_medium_01_rough.png"
+    ],
+    "source_semantics": [
+      "Non-Color"
+    ],
+    "literal_render_shader_dependency": true,
+    "forest_shader_dependency": true,
+    "forest_surface_dependency": true
+  },
+  {
+    "path": "D:\\data\\opensourceModel\\forest\\textures\\evening_road_01_puresky_8k.exr",
+    "bytes": 287480666,
+    "sha256": "e57654257584cf93f7de0037f4a591ec05cec4c8c8381ff5203ab0c0b0751fb5",
+    "dimensions": "unknown",
+    "datablocks": [
+      "evening_road_01_puresky_8k.exr"
+    ],
+    "source_semantics": [
+      "Linear Rec.709"
+    ],
+    "literal_render_shader_dependency": false,
+    "forest_shader_dependency": false,
+    "forest_surface_dependency": false
+  },
+  {
+    "path": "D:\\data\\opensourceModel\\forest\\textures\\fern_02_alpha.png",
+    "bytes": 470827,
+    "sha256": "50dd262282e9787ae8abf4475b5d2071df8a88f5242f480602a0672347bd7ff9",
+    "dimensions": [
+      4096,
+      4096
+    ],
+    "datablocks": [
+      "fern_02_alpha.png"
+    ],
+    "source_semantics": [
+      "Non-Color"
+    ],
+    "literal_render_shader_dependency": true,
+    "forest_shader_dependency": true,
+    "forest_surface_dependency": true
+  },
+  {
+    "path": "D:\\data\\opensourceModel\\forest\\textures\\fern_02_diff.png",
+    "bytes": 19511414,
+    "sha256": "dc7431dfa4f51bd286890e491340a78e8489d2ccfe0108041b56b4db924a7451",
+    "dimensions": [
+      4096,
+      4096
+    ],
+    "datablocks": [
+      "fern_02_diff.png"
+    ],
+    "source_semantics": [
+      "sRGB"
+    ],
+    "literal_render_shader_dependency": true,
+    "forest_shader_dependency": true,
+    "forest_surface_dependency": true
+  },
+  {
+    "path": "D:\\data\\opensourceModel\\forest\\textures\\fern_02_nor_gl.png",
+    "bytes": 34360282,
+    "sha256": "a67f2742adba0ce2358823e73b7514a1dde04c950fe38f3637e660d3f750b308",
+    "dimensions": [
+      4096,
+      4096
+    ],
+    "datablocks": [
+      "fern_02_nor_gl.png"
+    ],
+    "source_semantics": [
+      "Non-Color"
+    ],
+    "literal_render_shader_dependency": true,
+    "forest_shader_dependency": true,
+    "forest_surface_dependency": true
+  },
+  {
+    "path": "D:\\data\\opensourceModel\\forest\\textures\\fern_02_rough.png",
+    "bytes": 4284932,
+    "sha256": "b750260425f3b8f3fbb2b3ea0736017cb3c77e21777ea5f05c5cce6a6164e1b3",
+    "dimensions": [
+      4096,
+      4096
+    ],
+    "datablocks": [
+      "fern_02_rough.png"
+    ],
+    "source_semantics": [
+      "Non-Color"
+    ],
+    "literal_render_shader_dependency": true,
+    "forest_shader_dependency": true,
+    "forest_surface_dependency": true
+  },
+  {
+    "path": "D:\\data\\opensourceModel\\forest\\textures\\fir_bark_diff.png",
+    "bytes": 31860802,
+    "sha256": "e84609c8d62e2ef4ab35247ee42b4bb69089aa3a6c1758a36ee0faf3770f4295",
+    "dimensions": [
+      4096,
+      4096
+    ],
+    "datablocks": [
+      "fir_bark_diff.png.001",
+      "fir_bark_diff.png.002",
+      "fir_bark_diff.png.003",
+      "fir_bark_diff.png"
+    ],
+    "source_semantics": [
+      "sRGB"
+    ],
+    "literal_render_shader_dependency": true,
+    "forest_shader_dependency": true,
+    "forest_surface_dependency": true
+  },
+  {
+    "path": "D:\\data\\opensourceModel\\forest\\textures\\fir_bark_disp.png",
+    "bytes": 6923536,
+    "sha256": "3592dc8852faf1db8addcf829234b18564b30e97ce21d19a3796e038378fb9c1",
+    "dimensions": [
+      4096,
+      4096
+    ],
+    "datablocks": [
+      "fir_bark_disp.png.001",
+      "fir_bark_disp.png.002",
+      "fir_bark_disp.png.003",
+      "fir_bark_disp.png"
+    ],
+    "source_semantics": [
+      "Non-Color"
+    ],
+    "literal_render_shader_dependency": true,
+    "forest_shader_dependency": true,
+    "forest_surface_dependency": false
+  },
+  {
+    "path": "D:\\data\\opensourceModel\\forest\\textures\\fir_bark_nor_gl.png",
+    "bytes": 44556630,
+    "sha256": "b40683161ff13e1f1c3d6960882a62b2f864863701617b7df623cec846bc0dc0",
+    "dimensions": [
+      4096,
+      4096
+    ],
+    "datablocks": [
+      "fir_bark_nor_gl.png.001",
+      "fir_bark_nor_gl.png.002",
+      "fir_bark_nor_gl.png.003",
+      "fir_bark_nor_gl.png"
+    ],
+    "source_semantics": [
+      "Non-Color"
+    ],
+    "literal_render_shader_dependency": true,
+    "forest_shader_dependency": true,
+    "forest_surface_dependency": true
+  },
+  {
+    "path": "D:\\data\\opensourceModel\\forest\\textures\\fir_bark_rough.png",
+    "bytes": 9312346,
+    "sha256": "96453b31b4755c7731a3e7f36c3a6c54248a9037e5cb4598f8dd4585d4eade7a",
+    "dimensions": [
+      4096,
+      4096
+    ],
+    "datablocks": [
+      "fir_bark_rough.png.001",
+      "fir_bark_rough.png.002",
+      "fir_bark_rough.png.003",
+      "fir_bark_rough.png"
+    ],
+    "source_semantics": [
+      "Non-Color"
+    ],
+    "literal_render_shader_dependency": true,
+    "forest_shader_dependency": true,
+    "forest_surface_dependency": true
+  },
+  {
+    "path": "D:\\data\\opensourceModel\\forest\\textures\\fir_trunk_01_diff.png",
+    "bytes": 27336802,
+    "sha256": "a3b59ab3886a43603c0800bbf29d328e720871c5ad34793aa93223213ac8cbd2",
+    "dimensions": [
+      4096,
+      4096
+    ],
+    "datablocks": [
+      "fir_trunk_01_diff.png"
+    ],
+    "source_semantics": [
+      "sRGB"
+    ],
+    "literal_render_shader_dependency": true,
+    "forest_shader_dependency": true,
+    "forest_surface_dependency": true
+  },
+  {
+    "path": "D:\\data\\opensourceModel\\forest\\textures\\fir_trunk_01_nor_gl.png",
+    "bytes": 30100978,
+    "sha256": "e6502a44704a9457a3d0017ee06f6a15eee4444a86e7e5bca7fbed456b619b13",
+    "dimensions": [
+      4096,
+      4096
+    ],
+    "datablocks": [
+      "fir_trunk_01_nor_gl.png"
+    ],
+    "source_semantics": [
+      "Non-Color"
+    ],
+    "literal_render_shader_dependency": true,
+    "forest_shader_dependency": true,
+    "forest_surface_dependency": true
+  },
+  {
+    "path": "D:\\data\\opensourceModel\\forest\\textures\\fir_trunk_01_rough.png",
+    "bytes": 11489234,
+    "sha256": "c3cc508b2733348676b0179f13366a3f3b7d65692ffc69b82601a40ea7cda0a3",
+    "dimensions": [
+      4096,
+      4096
+    ],
+    "datablocks": [
+      "fir_trunk_01_rough.png"
+    ],
+    "source_semantics": [
+      "Non-Color"
+    ],
+    "literal_render_shader_dependency": true,
+    "forest_shader_dependency": true,
+    "forest_surface_dependency": true
+  },
+  {
+    "path": "D:\\data\\opensourceModel\\forest\\textures\\fir_trunk_03_diff.png",
+    "bytes": 30276182,
+    "sha256": "e39ec4dbef894eb0d27294af0f3cfb64d1cb8725f9dc495d6a99a15f01d2df47",
+    "dimensions": [
+      4096,
+      4096
+    ],
+    "datablocks": [
+      "fir_trunk_03_diff.png"
+    ],
+    "source_semantics": [
+      "sRGB"
+    ],
+    "literal_render_shader_dependency": true,
+    "forest_shader_dependency": true,
+    "forest_surface_dependency": true
+  },
+  {
+    "path": "D:\\data\\opensourceModel\\forest\\textures\\fir_trunk_03_nor_gl.png",
+    "bytes": 33057029,
+    "sha256": "6c2013b2a3aeed9c95176f5c23e7f808dd513889062472882234f641f14269e5",
+    "dimensions": [
+      4096,
+      4096
+    ],
+    "datablocks": [
+      "fir_trunk_03_nor_gl.png"
+    ],
+    "source_semantics": [
+      "Non-Color"
+    ],
+    "literal_render_shader_dependency": true,
+    "forest_shader_dependency": true,
+    "forest_surface_dependency": true
+  },
+  {
+    "path": "D:\\data\\opensourceModel\\forest\\textures\\fir_trunk_03_rough.png",
+    "bytes": 13003690,
+    "sha256": "bd3c8c3090252e8106658170c5025074d34bd20c852e840f7b99bce1c4359f9e",
+    "dimensions": [
+      4096,
+      4096
+    ],
+    "datablocks": [
+      "fir_trunk_03_rough.png"
+    ],
+    "source_semantics": [
+      "Non-Color"
+    ],
+    "literal_render_shader_dependency": true,
+    "forest_shader_dependency": true,
+    "forest_surface_dependency": true
+  },
+  {
+    "path": "D:\\data\\opensourceModel\\forest\\textures\\fir_twig_alpha.png",
+    "bytes": 312314,
+    "sha256": "0333a4b43672fb6d9fec95358fde9fd1d73b96a1bd270734c7284695bb96e81d",
+    "dimensions": [
+      4096,
+      4096
+    ],
+    "datablocks": [
+      "fir_twig_alpha.png.001"
+    ],
+    "source_semantics": [
+      "Non-Color"
+    ],
+    "literal_render_shader_dependency": true,
+    "forest_shader_dependency": true,
+    "forest_surface_dependency": true
+  },
+  {
+    "path": "D:\\data\\opensourceModel\\forest\\textures\\fir_twig_diff.png",
+    "bytes": 2312612,
+    "sha256": "d65405869494eb2fcb220f8668e03d3b1fc6644e6aab8c41e19c398f364cfb9d",
+    "dimensions": [
+      4096,
+      4096
+    ],
+    "datablocks": [
+      "fir_twig_diff.png.001"
+    ],
+    "source_semantics": [
+      "sRGB"
+    ],
+    "literal_render_shader_dependency": true,
+    "forest_shader_dependency": true,
+    "forest_surface_dependency": true
+  },
+  {
+    "path": "D:\\data\\opensourceModel\\forest\\textures\\fir_twig_mask01.png",
+    "bytes": 224848,
+    "sha256": "f78187695385cdfd0d350f7c6f47cde7cd68754ad9f59c51d78fa7655ca01e28",
+    "dimensions": [
+      4096,
+      4096
+    ],
+    "datablocks": [
+      "fir_twig_mask01.png.001"
+    ],
+    "source_semantics": [
+      "Non-Color"
+    ],
+    "literal_render_shader_dependency": true,
+    "forest_shader_dependency": true,
+    "forest_surface_dependency": true
+  },
+  {
+    "path": "D:\\data\\opensourceModel\\forest\\textures\\fir_twig_nor_gl.png",
+    "bytes": 3040601,
+    "sha256": "5edb618579c0f4382c363b227658bb24a48f4477a83c195ebc0312629508094d",
+    "dimensions": [
+      4096,
+      4096
+    ],
+    "datablocks": [
+      "fir_twig_nor_gl.png.001"
+    ],
+    "source_semantics": [
+      "Non-Color"
+    ],
+    "literal_render_shader_dependency": true,
+    "forest_shader_dependency": true,
+    "forest_surface_dependency": true
+  },
+  {
+    "path": "D:\\data\\opensourceModel\\forest\\textures\\fir_twig_rough.png",
+    "bytes": 1327592,
+    "sha256": "716d10a74752c594b4055e708969dd06bb629146e1fa64aaa93f34d0d7fdb41a",
+    "dimensions": [
+      4096,
+      4096
+    ],
+    "datablocks": [
+      "fir_twig_rough.png.001"
+    ],
+    "source_semantics": [
+      "Non-Color"
+    ],
+    "literal_render_shader_dependency": true,
+    "forest_shader_dependency": true,
+    "forest_surface_dependency": true
+  },
+  {
+    "path": "D:\\data\\opensourceModel\\forest\\textures\\forest_ground_04_diff.png",
+    "bytes": 34352704,
+    "sha256": "513e883ddbc02560a3c1f14bc371b4bf08bfde1c7359c80acae585484b53306a",
+    "dimensions": [
+      4096,
+      4096
+    ],
+    "datablocks": [
+      "forest_ground_04_diff.png"
+    ],
+    "source_semantics": [
+      "sRGB"
+    ],
+    "literal_render_shader_dependency": true,
+    "forest_shader_dependency": true,
+    "forest_surface_dependency": true
+  },
+  {
+    "path": "D:\\data\\opensourceModel\\forest\\textures\\forest_ground_04_disp.png",
+    "bytes": 20789218,
+    "sha256": "190bdb770451274bf6a1307994c40034b2b76f22c5ff17746f5b9c75d64d63df",
+    "dimensions": [
+      4096,
+      4096
+    ],
+    "datablocks": [
+      "forest_ground_04_disp.png"
+    ],
+    "source_semantics": [
+      "Non-Color"
+    ],
+    "literal_render_shader_dependency": true,
+    "forest_shader_dependency": true,
+    "forest_surface_dependency": false
+  },
+  {
+    "path": "D:\\data\\opensourceModel\\forest\\textures\\forest_ground_04_nor_gl.png",
+    "bytes": 37822518,
+    "sha256": "ae4eabed90f201ce809df53cc534b0539a7bbba51c5253cd9ec3f5b5df274a2c",
+    "dimensions": [
+      4096,
+      4096
+    ],
+    "datablocks": [
+      "forest_ground_04_nor_gl.png"
+    ],
+    "source_semantics": [
+      "Non-Color"
+    ],
+    "literal_render_shader_dependency": true,
+    "forest_shader_dependency": true,
+    "forest_surface_dependency": true
+  },
+  {
+    "path": "D:\\data\\opensourceModel\\forest\\textures\\forest_ground_04_rough.png",
+    "bytes": 9552055,
+    "sha256": "0374e3d76340097e66e6579f513329a5e183775a5b1376d4b773ac9a0c097213",
+    "dimensions": [
+      4096,
+      4096
+    ],
+    "datablocks": [
+      "forest_ground_04_rough.png"
+    ],
+    "source_semantics": [
+      "Non-Color"
+    ],
+    "literal_render_shader_dependency": true,
+    "forest_shader_dependency": true,
+    "forest_surface_dependency": true
+  },
+  {
+    "path": "D:\\data\\opensourceModel\\forest\\textures\\forest_leaves_04_diff.png",
+    "bytes": 91492189,
+    "sha256": "08dd99205c44e6bcd61cda072b2524b97f5c445ff428f42fbd78463368d6900a",
+    "dimensions": [
+      4096,
+      4096
+    ],
+    "datablocks": [
+      "forest_leaves_04_diff.png"
+    ],
+    "source_semantics": [
+      "sRGB"
+    ],
+    "literal_render_shader_dependency": true,
+    "forest_shader_dependency": true,
+    "forest_surface_dependency": true
+  },
+  {
+    "path": "D:\\data\\opensourceModel\\forest\\textures\\forest_leaves_04_disp.png",
+    "bytes": 25135067,
+    "sha256": "3e0a069f1438b66b31485f39d7142b193b5a7afd2fa09a54893d2d9a3f8ec7f5",
+    "dimensions": [
+      4096,
+      4096
+    ],
+    "datablocks": [
+      "forest_leaves_04_disp.png"
+    ],
+    "source_semantics": [
+      "Non-Color"
+    ],
+    "literal_render_shader_dependency": true,
+    "forest_shader_dependency": true,
+    "forest_surface_dependency": false
+  },
+  {
+    "path": "D:\\data\\opensourceModel\\forest\\textures\\forest_leaves_04_nor_gl.png",
+    "bytes": 94929182,
+    "sha256": "892cefc697aab39e301f8266bd14e115566c571492bbe7e150b9f0bc7d4b1506",
+    "dimensions": [
+      4096,
+      4096
+    ],
+    "datablocks": [
+      "forest_leaves_04_nor_gl.png"
+    ],
+    "source_semantics": [
+      "Non-Color"
+    ],
+    "literal_render_shader_dependency": true,
+    "forest_shader_dependency": true,
+    "forest_surface_dependency": true
+  },
+  {
+    "path": "D:\\data\\opensourceModel\\forest\\textures\\forest_leaves_04_rough.png",
+    "bytes": 30151213,
+    "sha256": "0e12b901172bc01c615b7c4ff8904b1a82599298f4e81f0859bdf9c10cf377bf",
+    "dimensions": [
+      4096,
+      4096
+    ],
+    "datablocks": [
+      "forest_leaves_04_rough.png"
+    ],
+    "source_semantics": [
+      "Non-Color"
+    ],
+    "literal_render_shader_dependency": true,
+    "forest_shader_dependency": true,
+    "forest_surface_dependency": true
+  },
+  {
+    "path": "D:\\data\\opensourceModel\\forest\\textures\\grass_medium_01_alpha.png",
+    "bytes": 3285674,
+    "sha256": "d78b5c4c99dde0b1fa4af08a7071fbe91ef0e49f0951715e66f28353c5869cc7",
+    "dimensions": [
+      4096,
+      4096
+    ],
+    "datablocks": [
+      "grass_medium_01_alpha.png"
+    ],
+    "source_semantics": [
+      "Non-Color"
+    ],
+    "literal_render_shader_dependency": true,
+    "forest_shader_dependency": true,
+    "forest_surface_dependency": true
+  },
+  {
+    "path": "D:\\data\\opensourceModel\\forest\\textures\\grass_medium_01_diff.png",
+    "bytes": 26809419,
+    "sha256": "3fcc0424242f27aa4072c91f82b2689e7c3514a08a387e34a0b99a670dbf3b3c",
+    "dimensions": [
+      4096,
+      4096
+    ],
+    "datablocks": [
+      "grass_medium_01_diff.png"
+    ],
+    "source_semantics": [
+      "sRGB"
+    ],
+    "literal_render_shader_dependency": true,
+    "forest_shader_dependency": true,
+    "forest_surface_dependency": true
+  },
+  {
+    "path": "D:\\data\\opensourceModel\\forest\\textures\\grass_medium_01_dry_diff.png",
+    "bytes": 26850133,
+    "sha256": "7d838c2df9a1e41bf130654c3d5421d3324e88df013c2453a72d4a0380d9e7d5",
+    "dimensions": [
+      4096,
+      4096
+    ],
+    "datablocks": [
+      "grass_medium_01_dry_diff.png"
+    ],
+    "source_semantics": [
+      "sRGB"
+    ],
+    "literal_render_shader_dependency": true,
+    "forest_shader_dependency": true,
+    "forest_surface_dependency": true
+  },
+  {
+    "path": "D:\\data\\opensourceModel\\forest\\textures\\grass_medium_01_nor_gl.png",
+    "bytes": 36533662,
+    "sha256": "60a3ea296866874cb652323e05d5b87ae5ff23b33a5a259aefc5f1a68429159c",
+    "dimensions": [
+      4096,
+      4096
+    ],
+    "datablocks": [
+      "grass_medium_01_nor_gl.png"
+    ],
+    "source_semantics": [
+      "Non-Color"
+    ],
+    "literal_render_shader_dependency": true,
+    "forest_shader_dependency": true,
+    "forest_surface_dependency": true
+  },
+  {
+    "path": "D:\\data\\opensourceModel\\forest\\textures\\grass_medium_01_rough.png",
+    "bytes": 8242160,
+    "sha256": "a84425fb4b6acc8569be390241ad95007370513192957e42645e1a324c49e0cd",
+    "dimensions": [
+      4096,
+      4096
+    ],
+    "datablocks": [
+      "grass_medium_01_rough.png"
+    ],
+    "source_semantics": [
+      "Non-Color"
+    ],
+    "literal_render_shader_dependency": true,
+    "forest_shader_dependency": true,
+    "forest_surface_dependency": true
+  },
+  {
+    "path": "D:\\data\\opensourceModel\\forest\\textures\\montaigle_ruins_01_diff.jpg",
+    "bytes": 3509332,
+    "sha256": "d6c341c6eb94456bf6dc37f244b41ae36693d81c1b305b232dee1ec6fd290800",
+    "dimensions": "unknown",
+    "datablocks": [
+      "montaigle_ruins_01_diff.jpg"
+    ],
+    "source_semantics": [
+      "sRGB"
+    ],
+    "literal_render_shader_dependency": true,
+    "forest_shader_dependency": true,
+    "forest_surface_dependency": true
+  },
+  {
+    "path": "D:\\data\\opensourceModel\\forest\\textures\\montaigle_ruins_01_nor_gl.jpg",
+    "bytes": 5030915,
+    "sha256": "0d11dba3d25a25080372a92750d086b6e9c71e469dabc59da2c5ffff542586bf",
+    "dimensions": "unknown",
+    "datablocks": [
+      "montaigle_ruins_01_nor_gl.jpg"
+    ],
+    "source_semantics": [
+      "Non-Color"
+    ],
+    "literal_render_shader_dependency": true,
+    "forest_shader_dependency": true,
+    "forest_surface_dependency": true
+  },
+  {
+    "path": "D:\\data\\opensourceModel\\forest\\textures\\montaigle_ruins_01_rough.jpg",
+    "bytes": 1405745,
+    "sha256": "447569a3fd89eecfba09f4bc006992340d7cb72638efc052accb7eff442222a2",
+    "dimensions": "unknown",
+    "datablocks": [
+      "montaigle_ruins_01_rough.jpg"
+    ],
+    "source_semantics": [
+      "Non-Color"
+    ],
+    "literal_render_shader_dependency": true,
+    "forest_shader_dependency": true,
+    "forest_surface_dependency": true
+  },
+  {
+    "path": "D:\\data\\opensourceModel\\forest\\textures\\montaigle_ruins_02_diff.jpg",
+    "bytes": 2085232,
+    "sha256": "619ce352055f9fc66aea9459852381237d733c26aa608615667082cca03664bf",
+    "dimensions": "unknown",
+    "datablocks": [
+      "montaigle_ruins_02_diff.jpg"
+    ],
+    "source_semantics": [
+      "sRGB"
+    ],
+    "literal_render_shader_dependency": true,
+    "forest_shader_dependency": true,
+    "forest_surface_dependency": true
+  },
+  {
+    "path": "D:\\data\\opensourceModel\\forest\\textures\\montaigle_ruins_02_nor_gl.jpg",
+    "bytes": 4784904,
+    "sha256": "6b0063159e5568fd5f655a79de9285f624da00991d23e238719a1e73c4036a71",
+    "dimensions": "unknown",
+    "datablocks": [
+      "montaigle_ruins_02_nor_gl.jpg"
+    ],
+    "source_semantics": [
+      "Non-Color"
+    ],
+    "literal_render_shader_dependency": true,
+    "forest_shader_dependency": true,
+    "forest_surface_dependency": true
+  },
+  {
+    "path": "D:\\data\\opensourceModel\\forest\\textures\\montaigle_ruins_02_rough.jpg",
+    "bytes": 923849,
+    "sha256": "4cbc096fd627e76765c8ac32e28450e6d11bc95f2db60aa60b31af78de614830",
+    "dimensions": "unknown",
+    "datablocks": [
+      "montaigle_ruins_02_rough.jpg"
+    ],
+    "source_semantics": [
+      "Non-Color"
+    ],
+    "literal_render_shader_dependency": true,
+    "forest_shader_dependency": true,
+    "forest_surface_dependency": true
+  },
+  {
+    "path": "D:\\data\\opensourceModel\\forest\\textures\\montaigle_ruins_03_diff.jpg",
+    "bytes": 3247564,
+    "sha256": "b59ce9cb205a610cc44343734a06650d96893f7fa81332d386b0a7ca22fec113",
+    "dimensions": "unknown",
+    "datablocks": [
+      "montaigle_ruins_03_diff.jpg"
+    ],
+    "source_semantics": [
+      "sRGB"
+    ],
+    "literal_render_shader_dependency": true,
+    "forest_shader_dependency": true,
+    "forest_surface_dependency": true
+  },
+  {
+    "path": "D:\\data\\opensourceModel\\forest\\textures\\montaigle_ruins_03_nor_gl.jpg",
+    "bytes": 5866083,
+    "sha256": "cdcc429fabeb491db9778d852c8fac38f6b1e630ee8105cf0f5769e25f2c55a0",
+    "dimensions": "unknown",
+    "datablocks": [
+      "montaigle_ruins_03_nor_gl.jpg"
+    ],
+    "source_semantics": [
+      "Non-Color"
+    ],
+    "literal_render_shader_dependency": true,
+    "forest_shader_dependency": true,
+    "forest_surface_dependency": true
+  },
+  {
+    "path": "D:\\data\\opensourceModel\\forest\\textures\\montaigle_ruins_03_rough.jpg",
+    "bytes": 1429532,
+    "sha256": "2cf54ae16e3d1b734d2f38c339162b1bccaa415667a9775a9af714c5a494cb7d",
+    "dimensions": "unknown",
+    "datablocks": [
+      "montaigle_ruins_03_rough.jpg"
+    ],
+    "source_semantics": [
+      "Non-Color"
+    ],
+    "literal_render_shader_dependency": true,
+    "forest_shader_dependency": true,
+    "forest_surface_dependency": true
+  },
+  {
+    "path": "D:\\data\\opensourceModel\\forest\\textures\\moss_diff.png",
+    "bytes": 5762723,
+    "sha256": "c27d46fb3ad43de2660a7746551f0853d11b71c630f709d9dfa410685bc57609",
+    "dimensions": [
+      3854,
+      4096
+    ],
+    "datablocks": [
+      "moss_diff.png"
+    ],
+    "source_semantics": [
+      "sRGB"
+    ],
+    "literal_render_shader_dependency": true,
+    "forest_shader_dependency": true,
+    "forest_surface_dependency": true
+  },
+  {
+    "path": "D:\\data\\opensourceModel\\forest\\textures\\moss_mask.png",
+    "bytes": 1426155,
+    "sha256": "a055b59617129075699cd08b255fa28469391bc6a7db70052da49a2f2249e5f2",
+    "dimensions": [
+      3854,
+      4096
+    ],
+    "datablocks": [
+      "moss_mask.png"
+    ],
+    "source_semantics": [
+      "Non-Color"
+    ],
+    "literal_render_shader_dependency": true,
+    "forest_shader_dependency": true,
+    "forest_surface_dependency": true
+  },
+  {
+    "path": "D:\\data\\opensourceModel\\forest\\textures\\moss_rough.png",
+    "bytes": 3530051,
+    "sha256": "d40a9d43e3b56233d3ff6bf4e3fd6a3113e5acf424dd518d650e2711ee608b0f",
+    "dimensions": [
+      3854,
+      4096
+    ],
+    "datablocks": [
+      "moss_rough.png"
+    ],
+    "source_semantics": [
+      "Non-Color"
+    ],
+    "literal_render_shader_dependency": true,
+    "forest_shader_dependency": true,
+    "forest_surface_dependency": true
+  },
+  {
+    "path": "D:\\data\\opensourceModel\\forest\\textures\\pine_bark_diff.png",
+    "bytes": 28163202,
+    "sha256": "899aa3f47cbd08b74eeab5a8560bc4ae4188add9826f87675837758410712efb",
+    "dimensions": [
+      4096,
+      4096
+    ],
+    "datablocks": [
+      "pine_bark_diff.png.001",
+      "pine_bark_diff.png.002",
+      "pine_bark_diff.png"
+    ],
+    "source_semantics": [
+      "sRGB"
+    ],
+    "literal_render_shader_dependency": true,
+    "forest_shader_dependency": true,
+    "forest_surface_dependency": true
+  },
+  {
+    "path": "D:\\data\\opensourceModel\\forest\\textures\\pine_bark_disp.png",
+    "bytes": 8072423,
+    "sha256": "03b47f072222af15cb1b82489cb3974b281928edac81e11b335da8de65229caf",
+    "dimensions": [
+      4096,
+      4096
+    ],
+    "datablocks": [
+      "pine_bark_disp.png.001",
+      "pine_bark_disp.png.002",
+      "pine_bark_disp.png.003"
+    ],
+    "source_semantics": [
+      "Non-Color"
+    ],
+    "literal_render_shader_dependency": true,
+    "forest_shader_dependency": true,
+    "forest_surface_dependency": false
+  },
+  {
+    "path": "D:\\data\\opensourceModel\\forest\\textures\\pine_bark_nor_gl.png",
+    "bytes": 40553622,
+    "sha256": "531e4ed9838dccd1b80c5f94285ffd6b5195f045dd4e24ff98f6421489b26c21",
+    "dimensions": [
+      4096,
+      4096
+    ],
+    "datablocks": [
+      "pine_bark_nor_gl.png.001",
+      "pine_bark_nor_gl.png.002",
+      "pine_bark_nor_gl.png.003"
+    ],
+    "source_semantics": [
+      "Non-Color"
+    ],
+    "literal_render_shader_dependency": true,
+    "forest_shader_dependency": true,
+    "forest_surface_dependency": true
+  },
+  {
+    "path": "D:\\data\\opensourceModel\\forest\\textures\\pine_bark_rough.png",
+    "bytes": 11178518,
+    "sha256": "5133f3894c310cc3d5558f3ab9074085dc3be71f658f1ddc3aa0b8d4c238f41c",
+    "dimensions": [
+      4096,
+      4096
+    ],
+    "datablocks": [
+      "pine_bark_rough.png.001",
+      "pine_bark_rough.png.002",
+      "pine_bark_rough.png.003"
+    ],
+    "source_semantics": [
+      "Non-Color"
+    ],
+    "literal_render_shader_dependency": true,
+    "forest_shader_dependency": true,
+    "forest_surface_dependency": true
+  },
+  {
+    "path": "D:\\data\\opensourceModel\\forest\\textures\\pine_cover_01_diffuse.png",
+    "bytes": 15234770,
+    "sha256": "b59e1d31fa805733ec7e658fefcda73137fc98f4d4e2ab1fd756cfe599fecb69",
+    "dimensions": [
+      4096,
+      4096
+    ],
+    "datablocks": [
+      "pine_cover_01_diffuse.png"
+    ],
+    "source_semantics": [
+      "sRGB"
+    ],
+    "literal_render_shader_dependency": true,
+    "forest_shader_dependency": true,
+    "forest_surface_dependency": true
+  },
+  {
+    "path": "D:\\data\\opensourceModel\\forest\\textures\\pine_cover_01_diffuse_normal.png",
+    "bytes": 22351469,
+    "sha256": "0c8f12a94256920a9da28b7b2374101ce0a7df357dac3caa428dc0cce57e4f2f",
+    "dimensions": [
+      4096,
+      4096
+    ],
+    "datablocks": [
+      "pine_cover_01_diffuse_normal.png"
+    ],
+    "source_semantics": [
+      "Non-Color"
+    ],
+    "literal_render_shader_dependency": true,
+    "forest_shader_dependency": true,
+    "forest_surface_dependency": true
+  },
+  {
+    "path": "D:\\data\\opensourceModel\\forest\\textures\\pine_cover_01_mask.png",
+    "bytes": 4067162,
+    "sha256": "7faf6b7f7ccd4e09d0be9aea5adaf9aaa7a53e379149fd33d67fe24bbda1c7ca",
+    "dimensions": [
+      4096,
+      4096
+    ],
+    "datablocks": [
+      "pine_cover_01_mask.png"
+    ],
+    "source_semantics": [
+      "Non-Color"
+    ],
+    "literal_render_shader_dependency": true,
+    "forest_shader_dependency": true,
+    "forest_surface_dependency": true
+  },
+  {
+    "path": "D:\\data\\opensourceModel\\forest\\textures\\pine_cover_01_rough.png",
+    "bytes": 2918731,
+    "sha256": "ecf5f2e37ac9e4f008a5ef9ceac72c5406ccf0f03b305f57e3d1e277c6da2b93",
+    "dimensions": [
+      4096,
+      4096
+    ],
+    "datablocks": [
+      "pine_cover_01_rough.png"
+    ],
+    "source_semantics": [
+      "Non-Color"
+    ],
+    "literal_render_shader_dependency": true,
+    "forest_shader_dependency": true,
+    "forest_surface_dependency": true
+  },
+  {
+    "path": "D:\\data\\opensourceModel\\forest\\textures\\pine_trunk_01_diff.png",
+    "bytes": 31192978,
+    "sha256": "06289ca7af2a9403afaba0f4b7678bc33321486455d1e34296ab714c824c01ba",
+    "dimensions": [
+      4096,
+      4096
+    ],
+    "datablocks": [
+      "pine_trunk_01_diff.png",
+      "pine_trunk_01_diff.png.001"
+    ],
+    "source_semantics": [
+      "sRGB"
+    ],
+    "literal_render_shader_dependency": true,
+    "forest_shader_dependency": true,
+    "forest_surface_dependency": true
+  },
+  {
+    "path": "D:\\data\\opensourceModel\\forest\\textures\\pine_trunk_01_nor_gl.png",
+    "bytes": 31115213,
+    "sha256": "15c59d0681a098a050433ebbcfe3f73aeed2cc87b4783c17aff7bf8d20b8050b",
+    "dimensions": [
+      4096,
+      4096
+    ],
+    "datablocks": [
+      "pine_trunk_01_nor_gl.png",
+      "pine_trunk_01_nor_gl.png.001"
+    ],
+    "source_semantics": [
+      "Non-Color"
+    ],
+    "literal_render_shader_dependency": true,
+    "forest_shader_dependency": true,
+    "forest_surface_dependency": true
+  },
+  {
+    "path": "D:\\data\\opensourceModel\\forest\\textures\\pine_trunk_01_rough.png",
+    "bytes": 12439997,
+    "sha256": "d25177dd8c447d960f9503370302f1ffcdb8d6668c8f07b8b4ccff6f05ce7e8d",
+    "dimensions": [
+      4096,
+      4096
+    ],
+    "datablocks": [
+      "pine_trunk_01_rough.png",
+      "pine_trunk_01_rough.png.001"
+    ],
+    "source_semantics": [
+      "Non-Color"
+    ],
+    "literal_render_shader_dependency": true,
+    "forest_shader_dependency": true,
+    "forest_surface_dependency": true
+  },
+  {
+    "path": "D:\\data\\opensourceModel\\forest\\textures\\pine_trunk_02_diff.png",
+    "bytes": 27336802,
+    "sha256": "a3b59ab3886a43603c0800bbf29d328e720871c5ad34793aa93223213ac8cbd2",
+    "dimensions": [
+      4096,
+      4096
+    ],
+    "datablocks": [
+      "pine_trunk_02_diff.png"
+    ],
+    "source_semantics": [
+      "sRGB"
+    ],
+    "literal_render_shader_dependency": true,
+    "forest_shader_dependency": true,
+    "forest_surface_dependency": true
+  },
+  {
+    "path": "D:\\data\\opensourceModel\\forest\\textures\\pine_trunk_02_nor_gl.png",
+    "bytes": 30100978,
+    "sha256": "e6502a44704a9457a3d0017ee06f6a15eee4444a86e7e5bca7fbed456b619b13",
+    "dimensions": [
+      4096,
+      4096
+    ],
+    "datablocks": [
+      "pine_trunk_02_nor_gl.png"
+    ],
+    "source_semantics": [
+      "Non-Color"
+    ],
+    "literal_render_shader_dependency": true,
+    "forest_shader_dependency": true,
+    "forest_surface_dependency": true
+  },
+  {
+    "path": "D:\\data\\opensourceModel\\forest\\textures\\pine_trunk_02_rough.png",
+    "bytes": 11489234,
+    "sha256": "c3cc508b2733348676b0179f13366a3f3b7d65692ffc69b82601a40ea7cda0a3",
+    "dimensions": [
+      4096,
+      4096
+    ],
+    "datablocks": [
+      "pine_trunk_02_rough.png"
+    ],
+    "source_semantics": [
+      "Non-Color"
+    ],
+    "literal_render_shader_dependency": true,
+    "forest_shader_dependency": true,
+    "forest_surface_dependency": true
+  },
+  {
+    "path": "D:\\data\\opensourceModel\\forest\\textures\\pine_trunk_03_diff.png",
+    "bytes": 30276182,
+    "sha256": "e39ec4dbef894eb0d27294af0f3cfb64d1cb8725f9dc495d6a99a15f01d2df47",
+    "dimensions": [
+      4096,
+      4096
+    ],
+    "datablocks": [
+      "pine_trunk_03_diff.png"
+    ],
+    "source_semantics": [
+      "sRGB"
+    ],
+    "literal_render_shader_dependency": true,
+    "forest_shader_dependency": true,
+    "forest_surface_dependency": true
+  },
+  {
+    "path": "D:\\data\\opensourceModel\\forest\\textures\\pine_trunk_03_nor_gl.png",
+    "bytes": 33057029,
+    "sha256": "6c2013b2a3aeed9c95176f5c23e7f808dd513889062472882234f641f14269e5",
+    "dimensions": [
+      4096,
+      4096
+    ],
+    "datablocks": [
+      "pine_trunk_03_nor_gl.png"
+    ],
+    "source_semantics": [
+      "Non-Color"
+    ],
+    "literal_render_shader_dependency": true,
+    "forest_shader_dependency": true,
+    "forest_surface_dependency": true
+  },
+  {
+    "path": "D:\\data\\opensourceModel\\forest\\textures\\pine_trunk_03_rough.png",
+    "bytes": 13003690,
+    "sha256": "bd3c8c3090252e8106658170c5025074d34bd20c852e840f7b99bce1c4359f9e",
+    "dimensions": [
+      4096,
+      4096
+    ],
+    "datablocks": [
+      "pine_trunk_03_rough.png"
+    ],
+    "source_semantics": [
+      "Non-Color"
+    ],
+    "literal_render_shader_dependency": true,
+    "forest_shader_dependency": true,
+    "forest_surface_dependency": true
+  },
+  {
+    "path": "D:\\data\\opensourceModel\\forest\\textures\\pine_twig_alpha.png",
+    "bytes": 1048299,
+    "sha256": "3f7a726f4b9d733de6be7884053726be28771e08e2148de14f9500c1415fd667",
+    "dimensions": [
+      4096,
+      4096
+    ],
+    "datablocks": [
+      "pine_twig_alpha.png",
+      "pine_twig_alpha.png.001"
+    ],
+    "source_semantics": [
+      "Non-Color"
+    ],
+    "literal_render_shader_dependency": true,
+    "forest_shader_dependency": true,
+    "forest_surface_dependency": true
+  },
+  {
+    "path": "D:\\data\\opensourceModel\\forest\\textures\\pine_twig_diff.png",
+    "bytes": 11537749,
+    "sha256": "e79ab68ede42e8f39d068760ed18ceacb5fcf2ea8e725884de796e33dc555b87",
+    "dimensions": [
+      4096,
+      4096
+    ],
+    "datablocks": [
+      "pine_twig_diff.png",
+      "pine_twig_diff.png.001"
+    ],
+    "source_semantics": [
+      "sRGB"
+    ],
+    "literal_render_shader_dependency": true,
+    "forest_shader_dependency": true,
+    "forest_surface_dependency": true
+  },
+  {
+    "path": "D:\\data\\opensourceModel\\forest\\textures\\pine_twig_mask.png",
+    "bytes": 983934,
+    "sha256": "4e7adcfd1196c88652264be2facc2fb8b33f250f894e6d005b84d9cf3f9f32bf",
+    "dimensions": [
+      4096,
+      4096
+    ],
+    "datablocks": [
+      "pine_twig_mask.png",
+      "pine_twig_mask.png.001"
+    ],
+    "source_semantics": [
+      "sRGB"
+    ],
+    "literal_render_shader_dependency": true,
+    "forest_shader_dependency": true,
+    "forest_surface_dependency": true
+  },
+  {
+    "path": "D:\\data\\opensourceModel\\forest\\textures\\pine_twig_nor_gl.png",
+    "bytes": 15497095,
+    "sha256": "6c64d9db99796de65f8c1563050e194285b23b16f32159742d0ddc9fb824371d",
+    "dimensions": [
+      4096,
+      4096
+    ],
+    "datablocks": [
+      "pine_twig_nor_gl.png",
+      "pine_twig_nor_gl.png.001"
+    ],
+    "source_semantics": [
+      "Non-Color"
+    ],
+    "literal_render_shader_dependency": true,
+    "forest_shader_dependency": true,
+    "forest_surface_dependency": true
+  },
+  {
+    "path": "D:\\data\\opensourceModel\\forest\\textures\\pine_twig_rough.png",
+    "bytes": 5029695,
+    "sha256": "3dfc9ab97406ca7e80658c74d61f493da4ae8d75696de4f9c57acd07fcaae5b2",
+    "dimensions": [
+      4096,
+      4096
+    ],
+    "datablocks": [
+      "pine_twig_rough.png",
+      "pine_twig_rough.png.001"
+    ],
+    "source_semantics": [
+      "Non-Color"
+    ],
+    "literal_render_shader_dependency": true,
+    "forest_shader_dependency": true,
+    "forest_surface_dependency": true
+  },
+  {
+    "path": "D:\\data\\opensourceModel\\forest\\textures\\rock_moss_set_01_diff.png",
+    "bytes": 19279701,
+    "sha256": "4059b26e8522956491dec01aed070a5bf5328796db63be5f7375753da1d9a973",
+    "dimensions": [
+      4096,
+      4096
+    ],
+    "datablocks": [
+      "rock_moss_set_01_diff.png"
+    ],
+    "source_semantics": [
+      "sRGB"
+    ],
+    "literal_render_shader_dependency": true,
+    "forest_shader_dependency": true,
+    "forest_surface_dependency": true
+  },
+  {
+    "path": "D:\\data\\opensourceModel\\forest\\textures\\rock_moss_set_01_nor_gl.png",
+    "bytes": 97934041,
+    "sha256": "47967d5b37cbedd3dafc6605066b11d2ced8fbc0f50550b9e51aac9e77c62ee5",
+    "dimensions": [
+      4096,
+      4096
+    ],
+    "datablocks": [
+      "rock_moss_set_01_nor_gl.png"
+    ],
+    "source_semantics": [
+      "Non-Color"
+    ],
+    "literal_render_shader_dependency": true,
+    "forest_shader_dependency": true,
+    "forest_surface_dependency": true
+  },
+  {
+    "path": "D:\\data\\opensourceModel\\forest\\textures\\rock_moss_set_01_rough.png",
+    "bytes": 5398059,
+    "sha256": "d0f04398620a89f44d366011f333a037a7c919c1fe21a1e9e81da2601b73e658",
+    "dimensions": [
+      4096,
+      4096
+    ],
+    "datablocks": [
+      "rock_moss_set_01_rough.png"
+    ],
+    "source_semantics": [
+      "Non-Color"
+    ],
+    "literal_render_shader_dependency": true,
+    "forest_shader_dependency": true,
+    "forest_surface_dependency": true
+  },
+  {
+    "path": "D:\\data\\opensourceModel\\forest\\textures\\rock_moss_set_02_diff.png",
+    "bytes": 23624403,
+    "sha256": "035ed243091f021d7b6f879204b3b1d1dc1f363bd77a84612df366ec455ecc34",
+    "dimensions": [
+      4096,
+      4096
+    ],
+    "datablocks": [
+      "rock_moss_set_02_diff.png"
+    ],
+    "source_semantics": [
+      "sRGB"
+    ],
+    "literal_render_shader_dependency": true,
+    "forest_shader_dependency": true,
+    "forest_surface_dependency": true
+  },
+  {
+    "path": "D:\\data\\opensourceModel\\forest\\textures\\rock_moss_set_02_nor_gl.png",
+    "bytes": 101221050,
+    "sha256": "94cd62a2ff9d2499ef9b1025e02d611dbe403308a574251147db1efa4c1f3101",
+    "dimensions": [
+      4096,
+      4096
+    ],
+    "datablocks": [
+      "rock_moss_set_02_nor_gl.png"
+    ],
+    "source_semantics": [
+      "Non-Color"
+    ],
+    "literal_render_shader_dependency": true,
+    "forest_shader_dependency": true,
+    "forest_surface_dependency": true
+  },
+  {
+    "path": "D:\\data\\opensourceModel\\forest\\textures\\rock_moss_set_02_rough.png",
+    "bytes": 5343137,
+    "sha256": "45a2675c5864c61045ca0701362b558c876282bf9d38458981212c409d589e40",
+    "dimensions": [
+      4096,
+      4096
+    ],
+    "datablocks": [
+      "rock_moss_set_02_rough.png"
+    ],
+    "source_semantics": [
+      "Non-Color"
+    ],
+    "literal_render_shader_dependency": true,
+    "forest_shader_dependency": true,
+    "forest_surface_dependency": true
+  },
+  {
+    "path": "D:\\data\\opensourceModel\\forest\\textures\\rocky_trail_diff.png",
+    "bytes": 105402677,
+    "sha256": "c779752f68a6d5dd4930b4036f6c4ceef679c86870f921652523967b9d1a460c",
+    "dimensions": [
+      4096,
+      4096
+    ],
+    "datablocks": [
+      "rocky_trail_diff.png"
+    ],
+    "source_semantics": [
+      "sRGB"
+    ],
+    "literal_render_shader_dependency": true,
+    "forest_shader_dependency": true,
+    "forest_surface_dependency": true
+  },
+  {
+    "path": "D:\\data\\opensourceModel\\forest\\textures\\rocky_trail_disp.png",
+    "bytes": 24716897,
+    "sha256": "ba0117dce6f0c651b40f3ff6d855fab91d6c00a23dd3456a45b284453860679a",
+    "dimensions": [
+      4096,
+      4096
+    ],
+    "datablocks": [
+      "rocky_trail_disp.png"
+    ],
+    "source_semantics": [
+      "sRGB"
+    ],
+    "literal_render_shader_dependency": true,
+    "forest_shader_dependency": true,
+    "forest_surface_dependency": false
+  },
+  {
+    "path": "D:\\data\\opensourceModel\\forest\\textures\\rocky_trail_nor_gl.png",
+    "bytes": 111341163,
+    "sha256": "b176d423b2f61d013869d2d928b466f0a4e500430770db806768fbcb6003b9ef",
+    "dimensions": [
+      4096,
+      4096
+    ],
+    "datablocks": [
+      "rocky_trail_nor_gl.png"
+    ],
+    "source_semantics": [
+      "Non-Color"
+    ],
+    "literal_render_shader_dependency": true,
+    "forest_shader_dependency": true,
+    "forest_surface_dependency": true
+  },
+  {
+    "path": "D:\\data\\opensourceModel\\forest\\textures\\rocky_trail_rough.png",
+    "bytes": 29166541,
+    "sha256": "cab941c520fb7d281c0e4fbc7b58eb7e9b1187dd95f533bbfdf133adbe80771d",
+    "dimensions": [
+      4096,
+      4096
+    ],
+    "datablocks": [
+      "rocky_trail_rough.png"
+    ],
+    "source_semantics": [
+      "Non-Color"
+    ],
+    "literal_render_shader_dependency": true,
+    "forest_shader_dependency": true,
+    "forest_surface_dependency": true
+  },
+  {
+    "path": "D:\\data\\opensourceModel\\forest\\textures\\tree_roots_01_diff.png",
+    "bytes": 30036820,
+    "sha256": "5d22a2e3d18cd323fd42e29228ecace743f44036766e417fd52b5e962289381e",
+    "dimensions": [
+      4096,
+      4096
+    ],
+    "datablocks": [
+      "tree_roots_01_diff.png"
+    ],
+    "source_semantics": [
+      "sRGB"
+    ],
+    "literal_render_shader_dependency": true,
+    "forest_shader_dependency": true,
+    "forest_surface_dependency": true
+  },
+  {
+    "path": "D:\\data\\opensourceModel\\forest\\textures\\tree_roots_01_nor_gl.png",
+    "bytes": 46132398,
+    "sha256": "c5922c2b747a0addcacad9cf1a3e31f9289c10dc5de8247eb183b818329fa790",
+    "dimensions": [
+      4096,
+      4096
+    ],
+    "datablocks": [
+      "tree_roots_01_nor_gl.png"
+    ],
+    "source_semantics": [
+      "Non-Color"
+    ],
+    "literal_render_shader_dependency": true,
+    "forest_shader_dependency": true,
+    "forest_surface_dependency": true
+  },
+  {
+    "path": "D:\\data\\opensourceModel\\forest\\textures\\tree_roots_01_rough.png",
+    "bytes": 9889800,
+    "sha256": "5cee4e4b247a5940afdd03406a6d421cb20541a00127fed3a674b537822e2e96",
+    "dimensions": [
+      4096,
+      4096
+    ],
+    "datablocks": [
+      "tree_roots_01_rough.png"
+    ],
+    "source_semantics": [
+      "Non-Color"
+    ],
+    "literal_render_shader_dependency": true,
+    "forest_shader_dependency": true,
+    "forest_surface_dependency": true
+  },
+  {
+    "path": "D:\\data\\opensourceModel\\forest\\textures\\tree_roots_02_diff.png",
+    "bytes": 29177544,
+    "sha256": "c3e6efea4dc4a4a599adaa00f6067be422110179b312f3b63fe43fcb93697a2e",
+    "dimensions": [
+      4096,
+      4096
+    ],
+    "datablocks": [
+      "tree_roots_02_diff.png"
+    ],
+    "source_semantics": [
+      "sRGB"
+    ],
+    "literal_render_shader_dependency": true,
+    "forest_shader_dependency": true,
+    "forest_surface_dependency": true
+  },
+  {
+    "path": "D:\\data\\opensourceModel\\forest\\textures\\tree_roots_02_nor_gl.png",
+    "bytes": 44222518,
+    "sha256": "28800bfc8e989f0d9c0b4b0f7187ffc7902242b7be14a37d8b435e1deb239126",
+    "dimensions": [
+      4096,
+      4096
+    ],
+    "datablocks": [
+      "tree_roots_02_nor_gl.png"
+    ],
+    "source_semantics": [
+      "Non-Color"
+    ],
+    "literal_render_shader_dependency": true,
+    "forest_shader_dependency": true,
+    "forest_surface_dependency": true
+  },
+  {
+    "path": "D:\\data\\opensourceModel\\forest\\textures\\tree_roots_02_rough.png",
+    "bytes": 9539591,
+    "sha256": "9f3ea5088e6ed734e0323369cbfe8574632123928ded9a6b447e322f04728c96",
+    "dimensions": [
+      4096,
+      4096
+    ],
+    "datablocks": [
+      "tree_roots_02_rough.png"
+    ],
+    "source_semantics": [
+      "Non-Color"
+    ],
+    "literal_render_shader_dependency": true,
+    "forest_shader_dependency": true,
+    "forest_surface_dependency": true
+  },
+  {
+    "path": "D:\\data\\opensourceModel\\forest\\textures\\tree_trunk_diff.png",
+    "bytes": 37752432,
+    "sha256": "9d76732eeb592903513fdae1fab1dd6dc4ae753430a414b6004aa899ef26cbc9",
+    "dimensions": [
+      4096,
+      4096
+    ],
+    "datablocks": [
+      "tree_trunk_diff.png"
+    ],
+    "source_semantics": [
+      "sRGB"
+    ],
+    "literal_render_shader_dependency": true,
+    "forest_shader_dependency": true,
+    "forest_surface_dependency": true
+  },
+  {
+    "path": "D:\\data\\opensourceModel\\forest\\textures\\tree_trunk_disp.png",
+    "bytes": 5200638,
+    "sha256": "c6b4b55971c72285f16737b52def19e925c887d07f9a7d43e1ab164c003d365e",
+    "dimensions": [
+      4096,
+      4096
+    ],
+    "datablocks": [
+      "tree_trunk_disp.png"
+    ],
+    "source_semantics": [
+      "Non-Color"
+    ],
+    "literal_render_shader_dependency": true,
+    "forest_shader_dependency": true,
+    "forest_surface_dependency": true
+  },
+  {
+    "path": "D:\\data\\opensourceModel\\forest\\textures\\tree_trunk_nor_gl.png",
+    "bytes": 50822346,
+    "sha256": "9aee3940e42fba2d17c9c80a34865b9402c52d8344d1d0f74994d2aeb6f51026",
+    "dimensions": [
+      4096,
+      4096
+    ],
+    "datablocks": [
+      "tree_trunk_nor_gl.png"
+    ],
+    "source_semantics": [
+      "Non-Color"
+    ],
+    "literal_render_shader_dependency": true,
+    "forest_shader_dependency": true,
+    "forest_surface_dependency": true
+  },
+  {
+    "path": "D:\\data\\opensourceModel\\forest\\textures\\tree_trunk_rough.png",
+    "bytes": 12297401,
+    "sha256": "b8b9d35e0a7617c97cb07740820b3c3433f87d6397722105a76719ea567f4a52",
+    "dimensions": [
+      4096,
+      4096
+    ],
+    "datablocks": [
+      "tree_trunk_rough.png"
+    ],
+    "source_semantics": [
+      "Non-Color"
+    ],
+    "literal_render_shader_dependency": true,
+    "forest_shader_dependency": true,
+    "forest_surface_dependency": true
+  }
+]

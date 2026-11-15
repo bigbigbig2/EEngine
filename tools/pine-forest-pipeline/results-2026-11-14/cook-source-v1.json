@@ -1,0 +1,789 @@
+{
+  "schema": "pine-cook-source-delivery-v1",
+  "sourceRoot": "D:/data/opensourceModel/forest/pipeline-2026-11-14/forest-cook-source-v2",
+  "seal": {
+    "schema": "pine-forest-cook-source-v1",
+    "status": "cook_input_ready",
+    "scope": "Complete no-water source; bounded native product checks passed. Full forest Cook and Showcase not executed.",
+    "gltf": "D:\\data\\opensourceModel\\forest\\pipeline-2026-11-14\\forest-cook-source-v2\\forest.gltf",
+    "authoredRoots": 881649,
+    "ordinaryObjects": 11,
+    "componentPlacements": 2068190,
+    "sharedMeshes": 177,
+    "primitiveCount": 194,
+    "uniqueTriangles": 6569461,
+    "logicalTriangles": 4894771306,
+    "materials": 30,
+    "textureBindings": 97,
+    "uniqueImageFiles": 87,
+    "textureSourceBytes": 474033422,
+    "cookSourceBytes": 966637136,
+    "geometryBytes": 409141452,
+    "placementBytes": 82727600,
+    "metadataBytes": 734662,
+    "textureProfile": {
+      "colorAndNormal": "2048 maximum",
+      "roughness": "1024 maximum",
+      "coverageAndMask": "4096 maximum",
+      "basis": "Existing canonical resampler; content dedup by bytes, semantic bindings distinct. Signed-Z normals use linear XYZ."
+    },
+    "geometryProfile": {
+      "replacements": [
+        {
+          "object": "rock_moss_set_01_a_lod0",
+          "gltf": "D:/data/opensourceModel/forest/pipeline-2026-11-14/forest-geometry-selected-v1/rock-half.gltf",
+          "sha256": "17808c1e85cb4ffd5cafa41ccfa1177840e3b0e0fac3cdef8ea11d5705a20e5c",
+          "triangles": 5500
+        }
+      ],
+      "profile": "Only the measured 50% rock candidate; retain source foliage, trunks, terrain and other prototypes. No density or root removal.",
+      "evidence": "D:/data/opensourceModel/forest/pipeline-2026-11-14/rock_moss_set_01_a_lod0-meshopt-comparison/comparison.json"
+    },
+    "waterExcluded": {
+      "object": "river_water",
+      "material": "river_flow",
+      "reason": "Explicit user instruction: 水体可以不要"
+    },
+    "immutableSource": {
+      "path": "D:\\data\\opensourceModel\\forest\\polyhaven_pine_fir_forest.blend",
+      "sha256": "fdce77741081f462f11e5cefe8bf79a0bc796727dbb6e51d12fc6cf20e9c9cfb",
+      "bytes": 437538814
+    },
+    "selectedRockScreen": {
+      "path": "D:\\data\\opensourceModel\\forest\\pipeline-2026-11-14\\rock-selected-screen-v1\\comparison.json",
+      "sha256": "c0e64e173e2014f0a441d2a74e4192d6b6fc3ffbc81e2450c0a69fed9c85e5d0"
+    },
+    "materialsKnownDifferences": [
+      {
+        "material": "main_terrain",
+        "differences": [
+          "Terrain keeps 150x/22x/20x texture tiling and independent path/river masks; mixed BRDF parameters are an approximation"
+        ]
+      },
+      {
+        "material": "fir_trunk_03",
+        "differences": [
+          "BOX uses finite dominant-axis UV1 charts; smooth transition and blend=1 require visual qualification",
+          "Mixed BSDF lobes use a single PBR parameter mixture; not a BRDF-mixture identity"
+        ]
+      },
+      {
+        "material": "fir_twig",
+        "differences": [
+          "Fir source 3D world tint uses a declared 8m-height 2D lookup slice; vertical noise variation approximated",
+          "Fir outer alpha and inner mixed opacity contracted before filtering; world tint uses the explicit 2D field approximation"
+        ]
+      },
+      {
+        "material": "pine_trunk_02.001",
+        "differences": [
+          "BOX uses finite dominant-axis UV1 charts; smooth transition and blend=1 require visual qualification",
+          "Mixed BSDF lobes use a single PBR parameter mixture; not a BRDF-mixture identity"
+        ]
+      },
+      {
+        "material": "fir_trunk_01",
+        "differences": [
+          "BOX uses finite dominant-axis UV1 charts; smooth transition and blend=1 require visual qualification",
+          "Mixed BSDF lobes use a single PBR parameter mixture; not a BRDF-mixture identity"
+        ]
+      },
+      {
+        "material": "pine_trunk_01.001",
+        "differences": [
+          "BOX uses finite dominant-axis UV1 charts; smooth transition and blend=1 require visual qualification",
+          "Mixed BSDF lobes use a single PBR parameter mixture; not a BRDF-mixture identity"
+        ]
+      },
+      {
+        "material": "fern_02",
+        "differences": [
+          "Closure mean opacity and reflected/translucent energy contract before mip filtering; source stochastic paths are not reproduced"
+        ]
+      },
+      {
+        "material": "grass_medium_01",
+        "differences": [
+          "Closure mean opacity and reflected/translucent energy contract before mip filtering; source stochastic paths are not reproduced"
+        ]
+      },
+      {
+        "material": "pine_trunk_04",
+        "differences": [
+          "BOX uses finite dominant-axis UV1 charts; smooth transition and blend=1 require visual qualification",
+          "Mixed BSDF lobes use a single PBR parameter mixture; not a BRDF-mixture identity"
+        ]
+      },
+      {
+        "material": "pine_trunk_02",
+        "differences": [
+          "BOX uses finite dominant-axis UV1 charts; smooth transition and blend=1 require visual qualification",
+          "Mixed BSDF lobes use a single PBR parameter mixture; not a BRDF-mixture identity"
+        ]
+      },
+      {
+        "material": "pine_trunk_03",
+        "differences": [
+          "BOX uses finite dominant-axis UV1 charts; smooth transition and blend=1 require visual qualification",
+          "Mixed BSDF lobes use a single PBR parameter mixture; not a BRDF-mixture identity"
+        ]
+      },
+      {
+        "material": "pine_trunk_01",
+        "differences": [
+          "BOX uses finite dominant-axis UV1 charts; smooth transition and blend=1 require visual qualification",
+          "Mixed BSDF lobes use a single PBR parameter mixture; not a BRDF-mixture identity"
+        ]
+      },
+      {
+        "material": "dead_tree",
+        "differences": [
+          "BOX uses finite dominant-axis UV1 charts; smooth transition and blend=1 require visual qualification",
+          "Mixed BSDF lobes use a single PBR parameter mixture; not a BRDF-mixture identity"
+        ]
+      }
+    ],
+    "visualNotes": [
+      "Pine bark uses the previously selected softer offline normal.",
+      "Tree trunk source extreme bump and dead tree BOX blend have visible differences; simplified normal/parameter mixture is explicit, not Cycles parity.",
+      "Fir tint uses a 2D world slice; pine cover fixed cutoff changes soft coverage. Inspect these in Showcase.",
+      "Terrain shader displacement baked to existing grid; final riverbank/root contact remains integration qualification."
+    ],
+    "localCook": {
+      "schema": "pine-forest-local-cook-v1",
+      "releaseId": "9e802ab2b60e3ed01b45bc4704ac1aec75c05c8a382d2d0d663e8937139d0ca9",
+      "materialInstances": 3,
+      "images": 11,
+      "checked": {
+        "releaseId": "9e802ab2b60e3ed01b45bc4704ac1aec75c05c8a382d2d0d663e8937139d0ca9",
+        "source": {
+          "bytes": 983196261,
+          "images": 11,
+          "materials": 3,
+          "meshes": 3,
+          "path": "D:\\data\\opensourceModel\\forest\\pipeline-2026-11-14\\forest-cook-pilot-source-v1\\pilot.gltf",
+          "primitives": 3,
+          "sha256": "be9b595e2aa4198811d52138258688fb6cb3f8dde06ab97d417af0c5c64b9533",
+          "textures": 11,
+          "triangles": 9185
+        },
+        "qualityEvaluated": false,
+        "geometryProducts": 2,
+        "pages": 13,
+        "decodedGeometryBytes": 634704,
+        "decodedQueryBytes": 135172,
+        "leafTriangles": 9185,
+        "exactBytes": 22369621,
+        "imageItems": 3436,
+        "instances": 3,
+        "cells": 1,
+        "contract": "All release blobs + all geometry/query pages through pinned WASM and resident validation; complete source leaf and placement coverage"
+      },
+      "size": {
+        "geometry": 438252,
+        "query": 78964,
+        "image": 23821115,
+        "material": 22551,
+        "instance": 420,
+        "metadata": 291743,
+        "packaging": 968,
+        "physicalBytes": 24654013,
+        "files": 275
+      },
+      "scope": "Three real primitives, 9185 triangles and 11 image products; not full forest Cook"
+    },
+    "gpu": {
+      "path": "D:\\shu\\engine\\.local\\pine-forest\\cooked-material-pilot-gpu-summary.json",
+      "sha256": "594d401ed5966993d89ce006e7d6b15e74155dc32489da8e4dd539e3527f3242",
+      "status": "passed",
+      "results": [
+        {
+          "material": "fir_twig",
+          "case": "near",
+          "nonzero": 8688,
+          "sum": 759871
+        },
+        {
+          "material": "fir_twig",
+          "case": "grazing",
+          "nonzero": 8805,
+          "sum": 403296
+        },
+        {
+          "material": "fir_twig",
+          "case": "backlit",
+          "nonzero": 5844,
+          "sum": 141790
+        },
+        {
+          "material": "tree_roots_01",
+          "case": "near",
+          "nonzero": 13134,
+          "sum": 1762303
+        },
+        {
+          "material": "tree_roots_01",
+          "case": "grazing",
+          "nonzero": 7512,
+          "sum": 283031
+        },
+        {
+          "material": "tree_roots_01",
+          "case": "backlit",
+          "nonzero": 501,
+          "sum": 40413
+        },
+        {
+          "material": "pine_bark",
+          "case": "near",
+          "nonzero": 2449,
+          "sum": 238528
+        },
+        {
+          "material": "pine_bark",
+          "case": "grazing",
+          "nonzero": 1257,
+          "sum": 53616
+        },
+        {
+          "material": "pine_bark",
+          "case": "backlit",
+          "nonzero": 40,
+          "sum": 6690
+        }
+      ]
+    },
+    "sourceVerificationSha256": "901c15bc9c77639f7f3c83524d333e50d19555ae5fed56c43e709557176c8994",
+    "files": [
+      {
+        "path": "forest.gltf",
+        "bytes": 734662,
+        "sha256": "8df5cbce53112182c35f4dac27da5c9ac4d7220b2ae5b7a4957189585dfc42e0"
+      },
+      {
+        "path": "geometry.bin",
+        "bytes": 409141452,
+        "sha256": "cbb88bd180de899c2bc20c61563c45c7f568eb9bfaab7360e7dfc3ae89ecda71"
+      },
+      {
+        "path": "placements.bin",
+        "bytes": 82727600,
+        "sha256": "b322e9f49c1c38fdf9581eb2905927f7e7e1b4134e03e302d5b9b7788b0ed074"
+      },
+      {
+        "path": "images/87a20266d9d44a580ee4df7e44a8787afd2548ffc62aa725dd1a670cea7eef4b.png",
+        "bytes": 13317141,
+        "sha256": "87a20266d9d44a580ee4df7e44a8787afd2548ffc62aa725dd1a670cea7eef4b"
+      },
+      {
+        "path": "images/19e063f18791d9a56131a7059635dbd399805e1394047e9899e2b0510e6a0e81.png",
+        "bytes": 1168994,
+        "sha256": "19e063f18791d9a56131a7059635dbd399805e1394047e9899e2b0510e6a0e81"
+      },
+      {
+        "path": "images/e9c5299e23fb6ed8f555ec828efb7b5616fb0588f07ed801be2b2e5c3fed2aa8.png",
+        "bytes": 13555267,
+        "sha256": "e9c5299e23fb6ed8f555ec828efb7b5616fb0588f07ed801be2b2e5c3fed2aa8"
+      },
+      {
+        "path": "images/46e448afb1fbf2f508e6ccb321fa8a7ea86b55bd543c6770d1139774b8e4db4b.png",
+        "bytes": 11506924,
+        "sha256": "46e448afb1fbf2f508e6ccb321fa8a7ea86b55bd543c6770d1139774b8e4db4b"
+      },
+      {
+        "path": "images/4f20bad88c1e2fa5166ee60ed5167ec5a3f4a573a23570aeda55b4896c5d540e.png",
+        "bytes": 891822,
+        "sha256": "4f20bad88c1e2fa5166ee60ed5167ec5a3f4a573a23570aeda55b4896c5d540e"
+      },
+      {
+        "path": "images/ba6d4de8acb342ac8d387246b1dc3797e42b625eb93dd493bb2df86a2839296b.png",
+        "bytes": 12505144,
+        "sha256": "ba6d4de8acb342ac8d387246b1dc3797e42b625eb93dd493bb2df86a2839296b"
+      },
+      {
+        "path": "images/d7306d0c11888fc762781bfb3fc6d2cf8fed24cf455b4ef62640fde9a4dbce29.png",
+        "bytes": 11230641,
+        "sha256": "d7306d0c11888fc762781bfb3fc6d2cf8fed24cf455b4ef62640fde9a4dbce29"
+      },
+      {
+        "path": "images/ec0b913191c49547b5385e9b674c99d7b9d73f88c8ca5c5cb95225a37cc467cd.png",
+        "bytes": 1076352,
+        "sha256": "ec0b913191c49547b5385e9b674c99d7b9d73f88c8ca5c5cb95225a37cc467cd"
+      },
+      {
+        "path": "images/0828bde0e16deb88b0db72288d8dca038174c61503a14c6130ba68bbda9e14a0.png",
+        "bytes": 13383158,
+        "sha256": "0828bde0e16deb88b0db72288d8dca038174c61503a14c6130ba68bbda9e14a0"
+      },
+      {
+        "path": "images/281457ed4df8f3ed7bcffa53a9aa54539f674400710710386654d23f335552f6.png",
+        "bytes": 7626506,
+        "sha256": "281457ed4df8f3ed7bcffa53a9aa54539f674400710710386654d23f335552f6"
+      },
+      {
+        "path": "images/e29037205715d86d691b1927f2f608c7feb9c7f3961e5a27e1cf7ffb7218d936.png",
+        "bytes": 628726,
+        "sha256": "e29037205715d86d691b1927f2f608c7feb9c7f3961e5a27e1cf7ffb7218d936"
+      },
+      {
+        "path": "images/40f2a2801faa9c76f8040e18cafc67b519f13e3e0ca2e8d20ede6a54a70e8c78.png",
+        "bytes": 9456059,
+        "sha256": "40f2a2801faa9c76f8040e18cafc67b519f13e3e0ca2e8d20ede6a54a70e8c78"
+      },
+      {
+        "path": "images/e3c894208eb5897de897c82913d71c6be81a5badd5ccd3f5492810ddad9cd1ee.png",
+        "bytes": 1596882,
+        "sha256": "e3c894208eb5897de897c82913d71c6be81a5badd5ccd3f5492810ddad9cd1ee"
+      },
+      {
+        "path": "images/b2a68981f404e12c3ae4697cb504213de091e7725220713e2b0594a34ea5c758.png",
+        "bytes": 233305,
+        "sha256": "b2a68981f404e12c3ae4697cb504213de091e7725220713e2b0594a34ea5c758"
+      },
+      {
+        "path": "images/3a919da9b298cd80d27ce3c5e116664bdd3fb12a02300bc0373f2563471c5591.png",
+        "bytes": 1066271,
+        "sha256": "3a919da9b298cd80d27ce3c5e116664bdd3fb12a02300bc0373f2563471c5591"
+      },
+      {
+        "path": "images/91c87dc88495ff5c16989b2df3b63da79aea3b89d0586e715f590c09fb604211.png",
+        "bytes": 3883056,
+        "sha256": "91c87dc88495ff5c16989b2df3b63da79aea3b89d0586e715f590c09fb604211"
+      },
+      {
+        "path": "images/14021940a6c2a1a75cdba5f2913151898a5316bbc6832283058fda2af38b64b8.png",
+        "bytes": 260465,
+        "sha256": "14021940a6c2a1a75cdba5f2913151898a5316bbc6832283058fda2af38b64b8"
+      },
+      {
+        "path": "images/6b08b56ee2063bb2f3e66114a42c934835755d090f81ce8d2dc12043cc79cf04.png",
+        "bytes": 6183797,
+        "sha256": "6b08b56ee2063bb2f3e66114a42c934835755d090f81ce8d2dc12043cc79cf04"
+      },
+      {
+        "path": "images/3ad9e00ca7250503e037244322757515bfba056c2744ffdbe5d1e2c89e51ede7.png",
+        "bytes": 3284821,
+        "sha256": "3ad9e00ca7250503e037244322757515bfba056c2744ffdbe5d1e2c89e51ede7"
+      },
+      {
+        "path": "images/df4a687fcc2f1c1593b75e081d3c820609a436acfa448f81814c39e5d6941334.png",
+        "bytes": 8535342,
+        "sha256": "df4a687fcc2f1c1593b75e081d3c820609a436acfa448f81814c39e5d6941334"
+      },
+      {
+        "path": "images/33ac3a6050b05941d026054bcdee7f45696ccc75854622d4cecb91c22d19e07e.png",
+        "bytes": 772153,
+        "sha256": "33ac3a6050b05941d026054bcdee7f45696ccc75854622d4cecb91c22d19e07e"
+      },
+      {
+        "path": "images/54c09d995c8636be6c6ecdd7e56a9146cd0421026f32c811a4a0a4ec0971c632.png",
+        "bytes": 12679116,
+        "sha256": "54c09d995c8636be6c6ecdd7e56a9146cd0421026f32c811a4a0a4ec0971c632"
+      },
+      {
+        "path": "images/8c52f58972b85d934f9abe7b6858452230a65ebb6037185dbf3123e8cd61dd59.png",
+        "bytes": 8149658,
+        "sha256": "8c52f58972b85d934f9abe7b6858452230a65ebb6037185dbf3123e8cd61dd59"
+      },
+      {
+        "path": "images/06e4d9d5aff22d7f0fd337280920646a26ba697cd6fd7ab959c860bbdc397ab6.png",
+        "bytes": 924690,
+        "sha256": "06e4d9d5aff22d7f0fd337280920646a26ba697cd6fd7ab959c860bbdc397ab6"
+      },
+      {
+        "path": "images/b78276f905c6ebafb9dc4669d55bdac7fb1dc53af4d3132791823191b6f06417.png",
+        "bytes": 8982692,
+        "sha256": "b78276f905c6ebafb9dc4669d55bdac7fb1dc53af4d3132791823191b6f06417"
+      },
+      {
+        "path": "images/f8a9cc91c3db2ae06967adf1eddbcf0e31a79866620ffc94bc5a325bd28fe210.png",
+        "bytes": 11707126,
+        "sha256": "f8a9cc91c3db2ae06967adf1eddbcf0e31a79866620ffc94bc5a325bd28fe210"
+      },
+      {
+        "path": "images/eecfaf6ccdd2e65e86446aeab799dfacbb564274579562f348e35267e7248684.png",
+        "bytes": 1446408,
+        "sha256": "eecfaf6ccdd2e65e86446aeab799dfacbb564274579562f348e35267e7248684"
+      },
+      {
+        "path": "images/95fb1af8c1af16e6822f8651143e2d6119fd45695056303f6bb3b4432c00b280.png",
+        "bytes": 1141460,
+        "sha256": "95fb1af8c1af16e6822f8651143e2d6119fd45695056303f6bb3b4432c00b280"
+      },
+      {
+        "path": "images/0bdf64f198fb26d19452fd2b78605096b1222cf0deb49ffd6d993c54c20b30a2.png",
+        "bytes": 536824,
+        "sha256": "0bdf64f198fb26d19452fd2b78605096b1222cf0deb49ffd6d993c54c20b30a2"
+      },
+      {
+        "path": "images/d362c7aab9f1d02c91895ef6b5835896f2ffddeb9117c04bc4c7268214dbf86e.png",
+        "bytes": 246782,
+        "sha256": "d362c7aab9f1d02c91895ef6b5835896f2ffddeb9117c04bc4c7268214dbf86e"
+      },
+      {
+        "path": "images/26627fd33e1b17c366be3ca6aa0a536fb021dbaa1888e4285dec89c182cd434b.png",
+        "bytes": 1463310,
+        "sha256": "26627fd33e1b17c366be3ca6aa0a536fb021dbaa1888e4285dec89c182cd434b"
+      },
+      {
+        "path": "images/f85fe2e96ba2c4301d73b5533c8af0d26b4adf2e9ee785df452e2d03f64c9cba.png",
+        "bytes": 557492,
+        "sha256": "f85fe2e96ba2c4301d73b5533c8af0d26b4adf2e9ee785df452e2d03f64c9cba"
+      },
+      {
+        "path": "images/090de88e75bda68602d27ee6b36869ecfa934a9c1d25e44a27c1928111f2a1f5.png",
+        "bytes": 12497529,
+        "sha256": "090de88e75bda68602d27ee6b36869ecfa934a9c1d25e44a27c1928111f2a1f5"
+      },
+      {
+        "path": "images/44aece4ed951a96d85a7e218465165df1f86c4fbc5be2e23b1afb3ec4c8fd4ee.png",
+        "bytes": 8584255,
+        "sha256": "44aece4ed951a96d85a7e218465165df1f86c4fbc5be2e23b1afb3ec4c8fd4ee"
+      },
+      {
+        "path": "images/ab593aade6cce189f77922ecdda16a33481f5e1cbd105a247bad4d13e14a4d05.png",
+        "bytes": 879986,
+        "sha256": "ab593aade6cce189f77922ecdda16a33481f5e1cbd105a247bad4d13e14a4d05"
+      },
+      {
+        "path": "images/7db85569fa8484fccf95c544a59b334526a6b4557819b3c4e8ba43843b6edada.png",
+        "bytes": 8425295,
+        "sha256": "7db85569fa8484fccf95c544a59b334526a6b4557819b3c4e8ba43843b6edada"
+      },
+      {
+        "path": "images/e7dd0e6687a6fb79f5d1e5d39ee9ff192caadb8f522e05697d78397fee6e8541.png",
+        "bytes": 7501451,
+        "sha256": "e7dd0e6687a6fb79f5d1e5d39ee9ff192caadb8f522e05697d78397fee6e8541"
+      },
+      {
+        "path": "images/b0c556545b25b32873abb3da51866450375c6a7b13995db1078fae71837564db.png",
+        "bytes": 847703,
+        "sha256": "b0c556545b25b32873abb3da51866450375c6a7b13995db1078fae71837564db"
+      },
+      {
+        "path": "images/b57de4aa9e7849ec1d034eb75b56d2218348aa7b2849ac64f3867c6e6cad21fc.png",
+        "bytes": 8188166,
+        "sha256": "b57de4aa9e7849ec1d034eb75b56d2218348aa7b2849ac64f3867c6e6cad21fc"
+      },
+      {
+        "path": "images/8858f5255f4be2670654d4c5ac9a3db56db431067993be612f84abe8f9a11f65.png",
+        "bytes": 2654849,
+        "sha256": "8858f5255f4be2670654d4c5ac9a3db56db431067993be612f84abe8f9a11f65"
+      },
+      {
+        "path": "images/4b8113178473ecbf970abf38a2d6410a0e834e795e47fdc0b840eb35a8ed82b6.png",
+        "bytes": 427600,
+        "sha256": "4b8113178473ecbf970abf38a2d6410a0e834e795e47fdc0b840eb35a8ed82b6"
+      },
+      {
+        "path": "images/8288c336f0714db8916ad09f81074f12b75232b46db76d61356086f0bc668e86.png",
+        "bytes": 256350,
+        "sha256": "8288c336f0714db8916ad09f81074f12b75232b46db76d61356086f0bc668e86"
+      },
+      {
+        "path": "images/51ce31ee89355e7e4c16a1ae462b9c65bf7704f451dc23dbab2b9455cdaf8d13.png",
+        "bytes": 3607713,
+        "sha256": "51ce31ee89355e7e4c16a1ae462b9c65bf7704f451dc23dbab2b9455cdaf8d13"
+      },
+      {
+        "path": "images/c5b878cf80f66d0d4eddde02c47920ef2036b249308c6dc43e3a271c85b6a085.png",
+        "bytes": 7083399,
+        "sha256": "c5b878cf80f66d0d4eddde02c47920ef2036b249308c6dc43e3a271c85b6a085"
+      },
+      {
+        "path": "images/8c2bd7b6951d5d1101aefcf5eb6e637df5b8a951bfb2e129d37a4bde114d17f5.png",
+        "bytes": 446017,
+        "sha256": "8c2bd7b6951d5d1101aefcf5eb6e637df5b8a951bfb2e129d37a4bde114d17f5"
+      },
+      {
+        "path": "images/63cd5e54d86d47aef48e1ac49e754cf50116b719dee583326db344d11654fdfe.png",
+        "bytes": 8142007,
+        "sha256": "63cd5e54d86d47aef48e1ac49e754cf50116b719dee583326db344d11654fdfe"
+      },
+      {
+        "path": "images/14be057986310f3e856120ff7747148869247361db8c8ff08fbb6d0464f44d64.png",
+        "bytes": 4182711,
+        "sha256": "14be057986310f3e856120ff7747148869247361db8c8ff08fbb6d0464f44d64"
+      },
+      {
+        "path": "images/f9a0fbd24952b9535c502881556bc0d43177d9794ea7d4144477480f8ec35327.png",
+        "bytes": 4044906,
+        "sha256": "f9a0fbd24952b9535c502881556bc0d43177d9794ea7d4144477480f8ec35327"
+      },
+      {
+        "path": "images/5c1536f2f832a1acdda87f2ec4051aa0da7486cea5de549ba783d9aaede66834.png",
+        "bytes": 2900052,
+        "sha256": "5c1536f2f832a1acdda87f2ec4051aa0da7486cea5de549ba783d9aaede66834"
+      },
+      {
+        "path": "images/b33242167950a27f942dc947f9ccd24095f213ec0bd8b268f074fdaef885bc6c.png",
+        "bytes": 685863,
+        "sha256": "b33242167950a27f942dc947f9ccd24095f213ec0bd8b268f074fdaef885bc6c"
+      },
+      {
+        "path": "images/9e69c0d5ebb5df7fe58cbdafde88f483457f6b350018b79f0f3b6bfd74415bab.png",
+        "bytes": 6059874,
+        "sha256": "9e69c0d5ebb5df7fe58cbdafde88f483457f6b350018b79f0f3b6bfd74415bab"
+      },
+      {
+        "path": "images/f79ef121548ef9af6c3b980cc1cd126c61e54d60e2b3c604419b73716383b887.png",
+        "bytes": 8748584,
+        "sha256": "f79ef121548ef9af6c3b980cc1cd126c61e54d60e2b3c604419b73716383b887"
+      },
+      {
+        "path": "images/08813ad84a052b5d3eaae32341686e263843fb255e0d7a9b61decc3f9155d586.png",
+        "bytes": 906549,
+        "sha256": "08813ad84a052b5d3eaae32341686e263843fb255e0d7a9b61decc3f9155d586"
+      },
+      {
+        "path": "images/b542a30c9d146ddf2ef4ffaa1e81263266dbc9c31b27f44cc39e0376b79ab57a.png",
+        "bytes": 10106142,
+        "sha256": "b542a30c9d146ddf2ef4ffaa1e81263266dbc9c31b27f44cc39e0376b79ab57a"
+      },
+      {
+        "path": "images/ae7c0b688bebe1b589eece2c62bda51051bbd5ca0eb42d2711ad21710b28645a.png",
+        "bytes": 7692719,
+        "sha256": "ae7c0b688bebe1b589eece2c62bda51051bbd5ca0eb42d2711ad21710b28645a"
+      },
+      {
+        "path": "images/56f1ffc3cd0ec4aeb6f1f3f09ee94e6efdb5abf81e80a9f1f30a0989984832f4.png",
+        "bytes": 883778,
+        "sha256": "56f1ffc3cd0ec4aeb6f1f3f09ee94e6efdb5abf81e80a9f1f30a0989984832f4"
+      },
+      {
+        "path": "images/39c1eaf4ed1c2262f8fceb42668364a54c3ff22972444de3632d458517491aad.png",
+        "bytes": 11936177,
+        "sha256": "39c1eaf4ed1c2262f8fceb42668364a54c3ff22972444de3632d458517491aad"
+      },
+      {
+        "path": "images/afb08fa6683299e17afb29214b94d0118aeb76bcaa4e42e330c06f3509a5abae.png",
+        "bytes": 8246605,
+        "sha256": "afb08fa6683299e17afb29214b94d0118aeb76bcaa4e42e330c06f3509a5abae"
+      },
+      {
+        "path": "images/fbd6c4fdd74f528f9163716b721d395f54098c8ba60940abc3e32ac32b212c08.png",
+        "bytes": 10627663,
+        "sha256": "fbd6c4fdd74f528f9163716b721d395f54098c8ba60940abc3e32ac32b212c08"
+      },
+      {
+        "path": "images/55c2beb223e08c51a326e724635b6088ad851cbc1a3caba3e91306f36a9b78ac.png",
+        "bytes": 3396898,
+        "sha256": "55c2beb223e08c51a326e724635b6088ad851cbc1a3caba3e91306f36a9b78ac"
+      },
+      {
+        "path": "images/454ce83c434f7c0aed395ef33b4759a399a8571170496e6b35279f383bac1e2f.png",
+        "bytes": 1230759,
+        "sha256": "454ce83c434f7c0aed395ef33b4759a399a8571170496e6b35279f383bac1e2f"
+      },
+      {
+        "path": "images/e6ba6bf2651166b66eb92c1ed1a89b5b78ad493962f496848ce8133aaf80a869.png",
+        "bytes": 439572,
+        "sha256": "e6ba6bf2651166b66eb92c1ed1a89b5b78ad493962f496848ce8133aaf80a869"
+      },
+      {
+        "path": "images/24c797231a58e2ae20524689581d53aefb1aa688b0fa1650bd46ec9c88c24d0b.png",
+        "bytes": 4298652,
+        "sha256": "24c797231a58e2ae20524689581d53aefb1aa688b0fa1650bd46ec9c88c24d0b"
+      },
+      {
+        "path": "images/6f3b89b7d590ba32f458b3f05f1b87d63bb830673a686f4c16f8acb32419b6d5.png",
+        "bytes": 1382834,
+        "sha256": "6f3b89b7d590ba32f458b3f05f1b87d63bb830673a686f4c16f8acb32419b6d5"
+      },
+      {
+        "path": "images/88ffe82ae8e3b235df2cd154564feeea146e3d0a553706947ba0f35ab3f19860.png",
+        "bytes": 12228897,
+        "sha256": "88ffe82ae8e3b235df2cd154564feeea146e3d0a553706947ba0f35ab3f19860"
+      },
+      {
+        "path": "images/ab12392ea8389ce56076949048cdf81093f8643846488ae9eeeef1e26097e5e9.png",
+        "bytes": 7880531,
+        "sha256": "ab12392ea8389ce56076949048cdf81093f8643846488ae9eeeef1e26097e5e9"
+      },
+      {
+        "path": "images/a06e6946b75abcefab28e849d8705ce91b437d7539d42cc96b03ec96e099862b.png",
+        "bytes": 688934,
+        "sha256": "a06e6946b75abcefab28e849d8705ce91b437d7539d42cc96b03ec96e099862b"
+      },
+      {
+        "path": "images/d0163eec52e6cea44308eaf4b1afb137462fb2c1661e3ac0bd204688b8bf1107.png",
+        "bytes": 7663175,
+        "sha256": "d0163eec52e6cea44308eaf4b1afb137462fb2c1661e3ac0bd204688b8bf1107"
+      },
+      {
+        "path": "images/153b0fb0946daf27e852c119a31241ca5b78f8a9bb773586dc69fc38e6218a76.png",
+        "bytes": 649000,
+        "sha256": "153b0fb0946daf27e852c119a31241ca5b78f8a9bb773586dc69fc38e6218a76"
+      },
+      {
+        "path": "images/dbcfce3e77a3ae4dffcd814900d990bbe4455329d04e31f085da79ee93652d12.png",
+        "bytes": 6664997,
+        "sha256": "dbcfce3e77a3ae4dffcd814900d990bbe4455329d04e31f085da79ee93652d12"
+      },
+      {
+        "path": "images/f32472fe1b9d0e6564fc9bd30c53786ccc37e0c3035cb5139d97977b7bd328b1.png",
+        "bytes": 639275,
+        "sha256": "f32472fe1b9d0e6564fc9bd30c53786ccc37e0c3035cb5139d97977b7bd328b1"
+      },
+      {
+        "path": "images/a7823ea5e876dc9814b2469d5070d456996a59f86c9691f71f7b3106bea01148.png",
+        "bytes": 10561941,
+        "sha256": "a7823ea5e876dc9814b2469d5070d456996a59f86c9691f71f7b3106bea01148"
+      },
+      {
+        "path": "images/1b8644baf91dedb011b0d88c0884e6b1b4019e912067ce05052595478751fcc8.png",
+        "bytes": 6970815,
+        "sha256": "1b8644baf91dedb011b0d88c0884e6b1b4019e912067ce05052595478751fcc8"
+      },
+      {
+        "path": "images/84bad30b6631c6d581b08d54ea1e31942bbe710a4b741bf4ef6828d4fd63dbd8.png",
+        "bytes": 753896,
+        "sha256": "84bad30b6631c6d581b08d54ea1e31942bbe710a4b741bf4ef6828d4fd63dbd8"
+      },
+      {
+        "path": "images/d5e2e742a2bc4d6c2c890e226949a530ff3b45f0b24c03e24439125e1e0523b1.png",
+        "bytes": 10993973,
+        "sha256": "d5e2e742a2bc4d6c2c890e226949a530ff3b45f0b24c03e24439125e1e0523b1"
+      },
+      {
+        "path": "images/50cb6b7d81cc0f91acdb03a4ef6e5b1f867aeb80a408bfecb7e50705b44ce78d.png",
+        "bytes": 10133732,
+        "sha256": "50cb6b7d81cc0f91acdb03a4ef6e5b1f867aeb80a408bfecb7e50705b44ce78d"
+      },
+      {
+        "path": "images/1ea1687f537f62fe9340d852e3b71f56943c42094c3a0f60d8b859a8d3511e9c.png",
+        "bytes": 840547,
+        "sha256": "1ea1687f537f62fe9340d852e3b71f56943c42094c3a0f60d8b859a8d3511e9c"
+      },
+      {
+        "path": "images/27374a5c7b081ed1564fe49af5b907e7fb51e8f550506816de3c0b45ef041910.png",
+        "bytes": 12331917,
+        "sha256": "27374a5c7b081ed1564fe49af5b907e7fb51e8f550506816de3c0b45ef041910"
+      },
+      {
+        "path": "images/5920d3707c2374b352540623ae919dc9168596f007ae097398944af20a41d8ec.png",
+        "bytes": 10039710,
+        "sha256": "5920d3707c2374b352540623ae919dc9168596f007ae097398944af20a41d8ec"
+      },
+      {
+        "path": "images/a895a2c53de4f8a245737c8d9e698d5efe343d949a0a56fe10174e93193e7d91.png",
+        "bytes": 669977,
+        "sha256": "a895a2c53de4f8a245737c8d9e698d5efe343d949a0a56fe10174e93193e7d91"
+      },
+      {
+        "path": "images/3def41b8c49174fcbb64280175b1f66f3acc7547308d4895d83f7ded6b4e2993.png",
+        "bytes": 9539226,
+        "sha256": "3def41b8c49174fcbb64280175b1f66f3acc7547308d4895d83f7ded6b4e2993"
+      },
+      {
+        "path": "images/c24c01276e64235a25aee9d143010ff769d839b03ef792c02d86801233b87c0e.png",
+        "bytes": 7397881,
+        "sha256": "c24c01276e64235a25aee9d143010ff769d839b03ef792c02d86801233b87c0e"
+      },
+      {
+        "path": "images/0245e8793164c228e3eb6c9de101ef038f0f68ecbfc36a95f540d262bdb79f40.png",
+        "bytes": 540898,
+        "sha256": "0245e8793164c228e3eb6c9de101ef038f0f68ecbfc36a95f540d262bdb79f40"
+      },
+      {
+        "path": "images/89d030943a6863a8a536897b5f48b05a6b2a2f9ccaf44a3c44faad3adc0ffc33.png",
+        "bytes": 9344645,
+        "sha256": "89d030943a6863a8a536897b5f48b05a6b2a2f9ccaf44a3c44faad3adc0ffc33"
+      },
+      {
+        "path": "images/05a3512104a724e3e9dc73566552f38e3ee1d5fc62d90b5712d1624446547f08.png",
+        "bytes": 9909183,
+        "sha256": "05a3512104a724e3e9dc73566552f38e3ee1d5fc62d90b5712d1624446547f08"
+      },
+      {
+        "path": "images/755ceb4b8bd6b03295dad5cd6b14cdfba2bed6be045e8a71a38f9f525d2c949e.png",
+        "bytes": 631316,
+        "sha256": "755ceb4b8bd6b03295dad5cd6b14cdfba2bed6be045e8a71a38f9f525d2c949e"
+      },
+      {
+        "path": "images/357c54b5e7ca0d6fa97a74885c6f0578f276aa66ab6155206c52956e13b5af1c.png",
+        "bytes": 9647914,
+        "sha256": "357c54b5e7ca0d6fa97a74885c6f0578f276aa66ab6155206c52956e13b5af1c"
+      }
+    ],
+    "unknown": [
+      "Complete Geometry DAG/release bytes",
+      "Complete image release bytes",
+      "Full Cook time/memory",
+      "Cold start bytes",
+      "GPU working set",
+      "RTX 2060 SUPER frame time"
+    ],
+    "nextCook": {
+      "command": "node engine/tools/cook-offline-scene.mjs \"D:\\data\\opensourceModel\\forest\\pipeline-2026-11-14\\forest-cook-source-v2\\forest.gltf\" <new-output-directory> 1 --vt --fixed --memory-mib 16384 --geometry-concurrency 1",
+      "executed": false,
+      "note": "Full Cook is the next module; this receipt authorizes no automatic launch."
+    }
+  },
+  "checks": {
+    "typecheck": "passed",
+    "freshTestBuild": "passed",
+    "directContractTests": 22,
+    "nativeGpu": "passed; three primitives, nine conditions",
+    "allRootMatrices": "passed; all 2068190 placements",
+    "fullForestCook": "not_run",
+    "fullShowcase": "not_run",
+    "documentReferences": 323,
+    "pythonAst": "6 pipeline scripts passed",
+    "nodeSyntax": "5 implementation scripts passed",
+    "diffWhitespace": "passed"
+  },
+  "visualReview": {
+    "accepted": "moderate offline material profile; not Cycles parity",
+    "scope": "384px new material screens, previous accepted bark/needle, 512px local native cooked products and selected rock",
+    "knownDifferences": [
+      "Pine bark uses the previously selected softer offline normal.",
+      "Tree trunk source extreme bump and dead tree BOX blend have visible differences; simplified normal/parameter mixture is explicit, not Cycles parity.",
+      "Fir tint uses a 2D world slice; pine cover fixed cutoff changes soft coverage. Inspect these in Showcase.",
+      "Terrain shader displacement baked to existing grid; final riverbank/root contact remains integration qualification."
+    ]
+  },
+  "sources": [
+    {
+      "path": "D:/data/opensourceModel/forest/pipeline-2026-11-14/forest-cook-source-v2/cook-input.json",
+      "sha256": "747023bc1b37d20e676a9a0c2d8f1e1d82d81a4e4d9987cc2eb416561431bc7f"
+    },
+    {
+      "path": "D:/data/opensourceModel/forest/pipeline-2026-11-14/forest-cook-source-v2/verification.json",
+      "sha256": "901c15bc9c77639f7f3c83524d333e50d19555ae5fed56c43e709557176c8994"
+    },
+    {
+      "path": "D:/data/opensourceModel/forest/pipeline-2026-11-14/forest-material-screen-v4/comparison.json",
+      "sha256": "5aecd1a1b5223abbd6222478b73923d1956a3663c9fad774227d94e8f9c986e1"
+    },
+    {
+      "path": "D:/data/opensourceModel/forest/pipeline-2026-11-14/rock-selected-screen-v1/comparison.json",
+      "sha256": "c0e64e173e2014f0a441d2a74e4192d6b6fc3ffbc81e2450c0a69fed9c85e5d0"
+    },
+    {
+      "path": "D:/data/opensourceModel/forest/pipeline-2026-11-14/forest-terrain-v1/terrain-bake.json",
+      "sha256": "8170ef60066926b2db7a0f829c55af0ec16832c45895f5c1a93c5d7fd3bb030d"
+    },
+    {
+      "path": ".local/pine-forest/cooked-material-pilot-gpu-summary.json",
+      "sha256": "594d401ed5966993d89ce006e7d6b15e74155dc32489da8e4dd539e3527f3242"
+    },
+    {
+      "path": ".local/pine-forest/final-targeted-tests.log",
+      "sha256": "3c6280e19228878843db233c0e2b0ce22d7d051359099efa696a0787e89ab4fd"
+    },
+    {
+      "path": ".local/pine-forest/final-typecheck.log",
+      "sha256": "bcd0aea41e235088b78af095a9fb067e15d81130ca91d55682aeec579910f9bc"
+    }
+  ],
+  "architectureReview": {
+    "method": "Independent final producer/product/consumer review in same agent; no subagents",
+    "result": "Single existing compiler/runtime path preserved; source-only simplifications explicit; no missing roots or fallback architecture",
+    "openQualification": [
+      "Complete forest Cook",
+      "Full-scene visual/contact/motion",
+      "RTX 2060 SUPER cold load and residency/frame time"
+    ]
+  }
+}

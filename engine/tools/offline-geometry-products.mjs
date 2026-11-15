@@ -1,4 +1,5 @@
 import { canonicalJson } from "./asset-compiler-store.mjs";
+import { OfflineModelPlacements } from "./offline-placement-store.mjs";
 const invalid = 0xffffffff;
 
 /** Shared authored cohorts keep fresh assembly and resume independent of task
@@ -122,23 +123,6 @@ export function mergeOfflineGeometryPrototype(state, group, action, local, mater
     }
   }
 }
-export function offlineGeometryPlacements(prototypes, placements) {
-  const modelPlacements = [],
-    prototypesByMesh = new Map();
-  for (let prototype = 0; prototype < prototypes.length; prototype++) {
-    const mesh = prototypes[prototype].mesh;
-    let list = prototypesByMesh.get(mesh);
-    if (!list) prototypesByMesh.set(mesh, (list = []));
-    list.push(prototype);
-  }
-  for (const placement of placements)
-    for (const prototype of prototypesByMesh.get(placement.mesh) ?? [])
-      modelPlacements.push({
-        prototype,
-        flags: placement.flags,
-        transform: placement.transform,
-        node: placement.node,
-        ordinal: placement.ordinal
-      });
-  return modelPlacements;
+export function offlineGeometryPlacements(prototypes, placements, selectedMesh) {
+  return new OfflineModelPlacements(prototypes, placements, selectedMesh);
 }
