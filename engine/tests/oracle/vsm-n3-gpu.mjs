@@ -169,6 +169,81 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
         reports.push({ filterMode, malformed, exactDemandScoresDepth: true, exactTileHistogram: true });
       }
     }
+    device.queue.writeBuffer(completion, 0, work);
+    const stableView = {};
+    const reuseFrame = async (index, phase, { submit = true, revision = 1, spatial = false, accumulate = false,
+      filterMode = "stable-pcf" } = {}) => {
+      const graph = new FrameGraph("N3 bounded receiver phase support");
+      const imported = (name, value) => graph.import_resource(name, { kind: "imported" }, value);
+      const shifted = camera.slice();
+      shifted[124] = phase * 32;
+      device.queue.writeBuffer(cameraBuffer, 0, shifted);
+      receivers[index].addToGraph(graph, {
+        viewIdentity: stableView,
+        viewState: index === 1 ? [revision, filterMode === "soft-pcss" ? 1 : 0] : undefined,
+        viewPhase: [phase],
+        accumulate,
+        width, height, camera: imported("camera", cameraBuffer), instances: imported("instances", sourceBuffer),
+        meshletWork: imported("completion", completion), depthRange: imported("range", depthRange),
+        depth: imported("depth", depth), visibilityKey: imported("key", keys), resources: resources[index], generation,
+        frame: { lightView: identity, clipOriginExtent: clips, cameraPosition: [0, 0, 0], generation,
+          projectionEpoch: generation, namespace: resources[index].namespace, settings: { ...VSM_DEFAULT_SETTINGS, filterMode } }
+      });
+      const compiled = graph.compile();
+      const encoder = device.createCommandEncoder();
+      const finished = [];
+      const command = { ...commandFor(encoder), onFinished: { addOne(callback) { finished.push(callback); } } };
+      if (spatial) resources[index].noteSpatialUpdate(command);
+      compiled.execute(new FrameGraphContext({ device, encoder: command }), undefined);
+      const reused = resources[index].reusesDemand(command);
+      const commands = encoder.finish();
+      if (submit) {
+        device.queue.submit([commands]);
+        finished.forEach((callback) => callback());
+        await device.queue.onSubmittedWorkDone();
+      }
+      compiled.destroy();
+      return { reused, bits: await inspect(resources[index].requestedPages),
+        scores: await inspect(resources[index].getBuffer("receiverPriority")) };
+    };
+    const firstReference = await reuseFrame(0, 0);
+    const firstCached = await reuseFrame(1, 0);
+    assert.equal(firstCached.reused, false);
+    assert.deepEqual(firstCached.bits, firstReference.bits);
+    const secondReference = await reuseFrame(0, 1);
+    const secondCached = await reuseFrame(1, 1);
+    assert.equal(secondCached.reused, false);
+    const union = firstReference.bits.map((word, index) => word | secondReference.bits[index]);
+    assert.deepEqual(secondCached.bits, union, "phase support must retain both complete receiver sets");
+    assert.deepEqual(secondCached.scores, firstReference.scores.map((value, index) => Math.max(value, secondReference.scores[index])),
+      "phase scores are max support, not accumulated counts");
+    const repeated = await reuseFrame(1, 0);
+    assert.equal(repeated.reused, true);
+    assert.deepEqual(repeated.bits, union);
+    assert.deepEqual(repeated.scores, secondCached.scores);
+    await reuseFrame(1, 2, { submit: false });
+    assert.equal((await reuseFrame(1, 2)).reused, false, "aborted phase must not gain reuse eligibility");
+    const reset = await reuseFrame(1, 1, { revision: 2 });
+    assert.equal(reset.reused, false);
+    assert.deepEqual(reset.bits, secondReference.bits, "changed domain must delete the old phase support");
+    assert.equal((await reuseFrame(1, 1, { revision: 2 })).reused, true);
+    assert.equal((await reuseFrame(1, 1, { revision: 2, spatial: true })).reused, false);
+    assert.equal((await reuseFrame(1, 1, { revision: 2, accumulate: true })).reused, false);
+    assert.equal((await reuseFrame(1, 1, { revision: 2 })).reused, false, "multiview must revoke the single-view cache");
+    for (let phase = 0; phase < 33; phase++) {
+      assert.equal((await reuseFrame(1, phase, { revision: 3 })).reused, false);
+    }
+    assert.equal((await reuseFrame(1, 0, { revision: 3 })).reused, false, "phase capacity must reset, not retain truncated eligibility");
+    for (const phase of [0, 1]) {
+      const reference = await reuseFrame(0, phase, { filterMode: "soft-pcss" });
+      const cached = await reuseFrame(1, phase, { filterMode: "soft-pcss" });
+      assert.equal(cached.reused, false);
+      cached.bits.forEach((word, index) => assert.equal((word & reference.bits[index]) >>> 0, reference.bits[index], "PCSS phase union omitted support"));
+      assert.equal((await reuseFrame(1, phase, { filterMode: "soft-pcss" })).reused, true);
+    }
+    reports.push({ boundedPhaseUnion: true, exactPeakScores: true, knownPhaseReuse: true,
+      domainReset: true, spatialReset: true, multiviewReset: true, abortedPhase: true,
+      phaseCapacityReset: true, pcssSupportUnion: true });
     await ShadowDirtyDomain.prepare(device);
     const dirty = new ShadowDirtyDomain(device);
     owners.push(dirty);

@@ -49,6 +49,7 @@ export interface VsmReceiverDemandInputs {
   };
   readonly viewIdentity?: object;
   readonly viewState?: readonly number[];
+  readonly viewPhase?: readonly number[];
   readonly media?: ResourceId;
   readonly transparentCapacity?: number;
   readonly transparentExecution?: ViewGeometryExecution;
@@ -491,10 +492,16 @@ export class VsmReceiverDemandPass {
       const view = input.viewIdentity;
       const state = input.viewState;
       const priorDemand = this.committedDemand.get(demandBuffer);
-      const unchanged = state !== undefined && priorDemand !== undefined && priorDemand.view === view &&
+      const phase = input.viewPhase ?? [];
+      const matches = (left: readonly number[], right: readonly number[]) =>
+        left.length === right.length && left.every((value, index) => value === right[index]);
+      const sameDomain = state !== undefined && priorDemand !== undefined && priorDemand.view === view &&
         state.length === priorDemand.state.length && state.every((value, index) => value === priorDemand.state[index]);
-      const reusable = unchanged && !input.accumulate && input.media === undefined &&
-        !input.transparentExecution && !this.demandDiagnostics;
+      const knownPhase = sameDomain && priorDemand.phases.some((previous) => matches(previous, phase));
+      const eligible = state !== undefined && view !== undefined && !input.accumulate && input.media === undefined &&
+        !input.transparentExecution && !this.demandDiagnostics && !input.resources.spatialUpdated(command);
+      const unchanged = eligible && sameDomain && (knownPhase || priorDemand.phases.length < 32);
+      const reusable = unchanged && knownPhase;
       const tiles = input.executionTiles;
       if (tiles) {
         tiles.prepare(resources);
@@ -714,8 +721,9 @@ export class VsmReceiverDemandPass {
       merge.end();
       const owner = demandBuffer;
       const committedState = state?.slice();
+      const committedPhases = unchanged ? [...priorDemand.phases, phase.slice()] : [phase.slice()];
       command.onFinished.addOne(() => {
-        this.commitDemand(owner, view, committedState);
+        this.commitDemand(owner, eligible ? view : undefined, committedState, committedPhases);
       });
     });
     produce.read(currentConstants);
@@ -763,11 +771,20 @@ export class VsmReceiverDemandPass {
     this.diagnosticWorkgroups?.destroy();
   }
 
-  private readonly committedDemand = new WeakMap<GPUBuffer, { view: object; state: readonly number[] }>();
+  private readonly committedDemand = new WeakMap<GPUBuffer, {
+    view: object;
+    state: readonly number[];
+    phases: readonly (readonly number[])[];
+  }>();
 
-  private commitDemand(buffer: GPUBuffer | null, view: object | undefined, state: readonly number[] | undefined): void {
+  private commitDemand(
+    buffer: GPUBuffer | null,
+    view: object | undefined,
+    state: readonly number[] | undefined,
+    phases: readonly (readonly number[])[]
+  ): void {
     if (!buffer) return;
-    if (view !== undefined && state !== undefined) this.committedDemand.set(buffer, { view, state });
+    if (view !== undefined && state !== undefined) this.committedDemand.set(buffer, { view, state, phases });
     else this.committedDemand.delete(buffer);
   }
 }

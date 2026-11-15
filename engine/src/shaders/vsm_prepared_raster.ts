@@ -119,7 +119,7 @@ ${VSM_PAGE_TABLE_WGSL}
 ${vsmGeometryWgsl(attributes.vectors, pageWords)}
 ${VSM_GEOMETRY_CONSTANTS_WGSL}
 @group(0) @binding(0) var<storage, read> prepared: array<VsmPreparedMeshlet>;
-@group(0) @binding(1) var<storage, read> records: array<VsmTrianglePages>;
+@group(0) @binding(1) var<storage, read> records: array<VsmSourcePages>;
 @group(0) @binding(2) var<storage, read> indices: array<VsmSourceRange>;
 @group(0) @binding(3) var<storage, read> states: array<vec4u>;
 @group(0) @binding(4) var<storage, read> allocation: VsmAllocation;
@@ -132,8 +132,6 @@ ${VSM_RESIDENT_PULL_WGSL}
 ${hashed ? ALPHA_HASH_WGSL : ""}
 ${VSM_TRIANGLE_PAGE_MATH_WGSL}
 ${clipDistances ? "" : VSM_POLYGON_CLIP_WGSL}
-// Compact source ranges, triangle prefixes, then rank/select in the page mask.
-// Each indirect instance is a real triangle/page hit, not a padded candidate.
 fn vsm_resolve_incidence(instance: u32, state: vec4u) -> VsmTrianglePage {
   var lo = 0u;
   var hi = state.z;
@@ -143,17 +141,10 @@ fn vsm_resolve_incidence(instance: u32, state: vec4u) -> VsmTrianglePage {
   }
   let source_range = indices[state.y + lo];
   let local = instance - source_range.begin;
-  lo = 0u;
-  hi = prepared[source_range.meshlet].counts.y;
-  while lo < hi {
-    let middle = lo + (hi - lo) / 2u;
-    if records[source_range.meshlet * 128u + middle].end <= local { lo = middle + 1u; } else { hi = middle; }
-  }
-  let triangle = lo;
-  var prior = 0u;
-  if triangle != 0u { prior = records[source_range.meshlet * 128u + triangle - 1u].end; }
-  var rank = local - prior;
-  let mask = records[source_range.meshlet * 128u + triangle];
+  let triangles = prepared[source_range.meshlet].counts.y;
+  let triangle = local % triangles;
+  var rank = local / triangles;
+  let mask = records[source_range.meshlet];
   var page = 0u;
   for (var word = 0u; word < ${pageWords}u; word++) {
     var bits = mask.bits[word];
@@ -185,6 +176,7 @@ fn native_visibility_vertex(@builtin(vertex_index) vertex: u32, @builtin(instanc
   let c = vsm_light_vertex(record.meshlet, ids.z);
   let page = allocation.records[record.page];
   let rect = vsm_page_rect(page);
+  if !vsm_triangle_page(a.xy, b.xy, c.xy, rect) { return output; }
   var light: vec3f;
   ${
     clipDistances

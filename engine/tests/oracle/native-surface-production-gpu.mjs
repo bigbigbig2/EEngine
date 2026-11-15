@@ -528,13 +528,13 @@ export async function runNativeSurfaceProductionGpuOracle(
       usage: GPUBufferUsage.COPY_DST | GPUBufferUsage.MAP_READ
     });
     const casters = device.createBuffer({
-      size: 48,
+      size: 56,
       usage: GPUBufferUsage.COPY_DST | GPUBufferUsage.MAP_READ
     });
     buffers.push(pages, casters);
     const encoder = device.createCommandEncoder({ label: "oracle/production VSM readback" });
     encoder.copyBufferToBuffer(resources.pageTable, 0, pages, 0, pages.size);
-    encoder.copyBufferToBuffer(resources.rasterStatus, 0, casters, 0, 48);
+    encoder.copyBufferToBuffer(resources.rasterStatus, 0, casters, 0, 56);
     device.queue.submit([encoder.finish()]);
     await Promise.all([pages, casters].map((buffer) => buffer.mapAsync(GPUMapMode.READ)));
     const words = new Uint32Array(pages.getMappedRange());
@@ -549,6 +549,9 @@ export async function runNativeSurfaceProductionGpuOracle(
       }
     }
     const count = new Uint32Array(casters.getMappedRange()).slice();
+    const candidateIncidences = count[12] + count[13] * 2 ** 32;
+    const actualIncidences = count[9] + count[11] * 2 ** 32;
+    check(candidateIncidences >= actualIncidences, "VSM candidate ranges omitted actual incidences");
     pages.unmap();
     casters.unmap();
     check(
@@ -560,6 +563,7 @@ export async function runNativeSurfaceProductionGpuOracle(
       contentValidPages: contentValid,
       sourceVertices: count[7],
       trianglePageIncidences: count[9] + count[11] * 2 ** 32,
+      candidateIncidences,
       failure: count[0]
     };
   };

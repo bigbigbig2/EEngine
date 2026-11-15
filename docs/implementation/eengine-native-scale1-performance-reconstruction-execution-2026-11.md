@@ -17,11 +17,11 @@ verifies:
 
 # 原生比例 1.0 性能重构：执行计划
 
-2026-11-14纠偏与续作版，开工检查点`8230e2c4`；目标与质量合同见[设计](../design/eengine-native-scale1-performance-reconstruction-2026-11.md)。N1提交`8b64b761`，N2机制裁决`f56b2a90`，N3部分实现`16f1556c`，N4主体`8230e2c4`。步骤一N2结果见第11节，检查点`db59c28f`；**步骤二延期、未完成**，P-01／P-02／Arch-01保留回审。用户授权从主线`36acaaf0a`先做步骤三；本轮轻AO和最终depth／Seed相机直接共享闭包已交付，结果与尚欠父目标见§13。保持scale 1.0，不进入步骤四。
+2026-11-14纠偏与续作版，开工检查点`8230e2c4`；目标与质量合同见[设计](../design/eengine-native-scale1-performance-reconstruction-2026-11.md)。N1提交`8b64b761`，N2机制裁决`f56b2a90`，N3部分实现`16f1556c`，N4主体`8230e2c4`。步骤一N2结果见第11节，检查点`db59c28f`；**步骤二延期、未完成**，P-01／P-02／Arch-01保留回审。步骤三轻AO和最终depth／Seed相机直接共享闭包已交付，见§13。用户随后授权步骤四N3，当前实施／验证见§14，保持scale 1.0，不进入步骤五。
 
 ## 1. 执行顺序与模块边界
 
-撤销“按编号提交后即可顺序关闭父阶段”的旧执行口径。N是owner边界，P是报告问题映射，Arch是长期父目标；没有另起P/Q执行阶段。本轮交付 **步骤三N5轻AO／最终depth与Seed camera共享闭包**，结果和未完成父目标见§13，停在步骤四边界；步骤二N1延期，后续按届时热点和同条件基线回审，不是步骤三到六的技术前置。步骤四到六仍按目标场景选择，Full Weather为主场景时N4可前移，均不在本轮授权内。I0须列延期欠项；0.7/0.5仍在原生优化之后。
+撤销“按编号提交后即可顺序关闭父阶段”的旧执行口径。N是owner边界，P是报告问题映射，Arch是长期父目标；没有另起P/Q执行阶段。步骤三结果和未完成父目标见§13；当前授权 **步骤四N3有界需求复用与调度减量闭包**，停在步骤五边界。步骤二N1延期，后续按届时热点和同条件基线回审，不是步骤三到六的技术前置。步骤五到六未获本轮实施授权。I0须列延期欠项；0.7/0.5仍在原生优化之后。
 
 | 顺序 | 单元 | 实际交付/切换 | 状态 |
 | --- | --- | --- | --- |
@@ -32,7 +32,7 @@ verifies:
 | 4 | N1.4 环境采样与太阳产品 | gutter atlas、fenced SkySet pool、原太阳LUT纹理、旧复制和目录段退休 | 已切换；旧Solar copy/软件采样已删除，透明保留世界查询。硬件过滤误差单列 |
 | 5 | N1 检查点 | Surface＋方向光组合、生命周期、资源上界与一轮同条件成本 | 已实现子范围有净收益：Bistro32.229ms，相比直接before降4.2%，相对B0累计降20.7%；不关闭P-01/P-02及Arch-01。mixed重复setup、产品交通与多材质组织剩余重新进入主计划，不开启第三轮小缓存 |
 | 6 | N2 SSSR（P07） | N2.1/2已提前完成；原N2.3稀疏history/halo负收益撤出；本轮步骤一增加Q1粗糙度路由 | 步骤一已交付：独立lobe淡出、统一截止、IBL基线、退出/重入及真实减ray；第11节。没有重启稀疏去噪或variance/copy，不追认所有SSSR优化完成 |
-| 7 | N3 VSM（P03、P04） | receiver/Tile合流、selected-dirty层次、resident pulling已切换；支持域复用与少segment光栅未交付 | **撤回N3完成。** 最终resident独立fixture失败，旧实验passed不可替代；完整生产正确性仍有验证缺口，不等于已证明生产错误。无最终版本净收益证据，详见第9节纠错 |
+| 7 | N3 VSM（P03、P04） | receiver/Tile、dirty层次、resident pulling保留；phase复用、chunk管理退休及source/page少segment见§14 | **不关闭N3。** resident两种裁剪及Bistro卸载已通过；续作raster35→3段，固定pose增量约−0.56ms、短移动约−0.83ms。运动／fog／透明／多View需求复用与最坏dirty成本资格仍欠，旧错误资格记录不追认 |
 | 8 | N4 Weather（P05、P06） | 四个子单元主体已接通并集中检查；local box保留精确积分、不走粗prefix，未宣告N4全量完成或净加速 | 相机联合prefix→显式终点repair/轻Resolve→逐像素时域→反射incident；scale1，停在N4剩余交付，不跨N5 |
 | 9 | N5 FSR/AO/输出（P08～P11） | 精确权重与三层SPD已提前完成；本轮scalar轻AO、instance motion-normal、最终depth和Seed相机共享见§13 | donor LUT/f16、三种深度层联合归约、terminal和CPU父目标仍有缺口；AO独立lineage保留有实际接受域依据，不计冗余退休 |
 | 10 | I0 原生组合资格 | 同条件 scale 1 GPU/CPU P50/P95、图像、峰值和运动 | 最终集中运行；不替代每个连通大单元一次短净成本检查 |
@@ -80,7 +80,7 @@ verifies:
 
 ### 续作步骤与主计划Q1
 
-以下是纠偏后的施工入口。**步骤一已交付；步骤二延期且未完成；步骤三本轮闭包已交付，联合归约等父目标欠项见§13。** 步骤二失败候选与路线B裁决保留，不自动选新机制。每个单元连续闭合，不每个小步跑整机；当前停在步骤四边界。
+以下是纠偏后的施工入口。**步骤一已交付；步骤二延期且未完成；步骤三本轮闭包已交付；步骤四当前子范围结果及父目标欠项见§14。** 步骤二失败候选与路线B裁决保留，不自动选新机制。每个单元连续闭合，不每个小步跑整机；不自动进入步骤五。
 
 | 顺序／单元 | 连续执行步骤 | 真正删除的工作／出口 |
 | --- | --- | --- |
@@ -494,7 +494,7 @@ N4主体实现已接通，但剩余不只是复杂边界检查或补测：便宜
 
 ## 12. 步骤二N1失败记录、清理与重设计
 
-**本节是步骤二历史裁决，不是当前施工指令。** Tile共享与resident逆投影均已否决。12.2/12.3只保留失败设计原推算；原裁决与清理见12.4/12.5，路线B静态裁决见12.7。步骤二延期、未完成；当前授权见第1节的步骤三。
+**本节是步骤二历史裁决，不是当前施工指令。** Tile共享与resident逆投影均已否决。12.2/12.3只保留失败设计原推算；原裁决与清理见12.4/12.5，路线B静态裁决见12.7。步骤二延期、未完成；当前授权见第1节与§14。
 
 ### 12.1 已否决：Tile排序＋跨pass全屏setup产品
 
@@ -623,4 +623,75 @@ half方向光只有与Tile组合负收益测量，无单独资格；本次一并
 
 单轮温度／频率会波动，不将1.69%外推跨机／全场景，也不把所有阶段毫秒相加。资源账本会话峰值约1012.41→1004.77MiB，是包含启动和瞬态池的峰值，不是驱动物理显存独立归因；SSSR每role删7.91MiB是descriptor事实。第一次工作区基线和因缺Spark mount失败的快照启动保留，不混入此配对。紧凑摘要见`.local/native-step3-comparison.json`，完整截图和逐帧原件在上述目录。
 
-**本轮结论：** 已交付轻scalar AO、motion-normal producer、最终depth mip0及Seed相机直接共享的闭包，实测收益小但为正，不是2ms级加速。步骤二仍延期；三种深度层联合归约、像素身份共享可行性及更广视觉资格继续列欠项，不宣告整个N5或报告P-08/P-10全量完成。停在本轮边界，不自动进入步骤四。
+**本轮结论：** 已交付轻scalar AO、motion-normal producer、最终depth mip0及Seed相机直接共享的闭包，实测收益小但为正，不是2ms级加速。步骤二仍延期；三种深度层联合归约、像素身份共享可行性及更广视觉资格继续列欠项，不宣告整个N5或报告P-08/P-10全量完成。此为步骤三停止点；随后用户授权步骤四，见§14。
+
+## 14. 步骤四N3实施（2026-11-15，本轮结果与欠项）
+
+用户在已有设计§6及步骤4入口基础上授权连续实施，不再另起方案体系；保持scale1、不动初始化与示例面板并行改动，不进入步骤五。当前子范围完成有界phase支持／完整失效与chunk管理调度退休，集中验证结果如下；这不是整个N3／少segment目标完成。
+
+已查明真实固定税：步骤三后值128帧每帧scope199为36次、206为72次；其mean分别0.105472／0.824320ms。慢速外部geometry快照三条shadow记录的count=0只是异步状态，不冒称128帧dirty全为0。VSM阶段2.70ms包含NativeExecutionBins约1.34ms，不全作可删除预算。
+
+首个调度闭包：在每个refs窗口的begin_frame一次产生全部chunk的独立indirect args并清零其draw records；每chunk只保留prepare_source→emit_triangles→build_bins同一个compute usage scope，再消费该chunk独立draw。build_bins按bin0记录已执行chunk，最终commit仍在全部raster之后；退休begin_chunk／finish_chunk及其独立pass。source／triangle CSR／属性／原plane导数／所有页关系不变，不引入grouped triangle假阳性或额外VS。固定compute pass从2K+2降至K+1，raster仍K，不冒称已经做到单segment；额外indirect/draw容量O(KB)，纳入32／64MiB总预算和buffer限额。零dirty仍有固定命令但重工作indirect=0；不读取GPU结果决定本帧编码。
+
+否决在本轮使用triangle-group union取代完整CSR：虽可缩mask，它会增加每incidence顶点内SAT／rank搜索或多发射无效三角形，dirty场景的额外VS无净收益根据；不以静态零dirty掩盖这个税。支持域复用须保留与实际receiver/过滤范围一致的资格、reset/abort和多view语义，不直接删temporal／MASK限制换速度。
+
+### 14.1 实际切换与成本
+
+`FrameProgramLowering`提供稳定域与真实jittered VP／hashed16-phase；`VsmReceiverDemandPass`只在相同owner、稳定域且已提交phase重访时略过生产与admission。新phase真实扫描并合并支持，score取max；最多32phase，超上界完整清除再生成。静态MASK不再全禁；view-dependent coverage、fog、透明、多View及本command spatial更新仍完整生产并撤销旧资格。只成功提交更新CPU资格，abort不标记phase。支持集／评分是有限相位保守并集，不称与逐帧单集合bitwise相同；fine竞争可能带来coarse回落。PCSS保留原support核，在并集上再扩张可能有额外保守页，不漏当前相位支持，不宣称最小精确并集。移动／持续streaming的reuse可为0，不能外推静态收益。
+
+GPU无新增phase副本／full-rate cache，保留原requested／peak／admitted；host至多32×17相位数值＋稳定域签名。chunk独立参数新增`(K−1)×(48+16B)`bytes，B为双面分开的raster bin数；同一字节预算求完整K、binding/device限制不放宽。scratch共享key加入K，raster每bin uniforms/groups只建一次，K个bundle借用。Bistro总逻辑资源974771409→974851077B（+79668B），其中VSM scratch增加3920B，其余含上传/运行期暂存，不冒称全为固定VSM显存；峰值1053568241→1053650809B。未测驱动物理显存归因。
+
+### 14.2 集中验证与原失败
+
+- 工作区typecheck／fresh build:test通过，直接FrameProgram／shadow cutover／filter publication／VSM plan合同33/33通过；未扫全库。
+- `native-step4-demand-final.json`：原fused/standalone的bits／score／PCSS depth逐值相同；新phase并集、peak非累加、重复phase不生产、domain／spatial／多View失效、abort不升级、33phase满容量reset、PCSS当前phase支持无漏，以及2056条selected-dirty hierarchy查询通过。不能由fixture外推移动全场景收益。
+- `native-step4-raster-final.json`：迁移退休Product6／10-word refs fixture到当前G5 resident、8B refs、336B frame instance与现行ShadowMeshletBounds。baseline polygon及clip-distances真实两设备profile均通过大三角／gutter／opaque／MASK／mirror／梯度、3chunk、多bin131source、跨64扫描与尾chunk、两个refs窗口完成计数／只清页一次、零source／零dirty清旧draw、错误source拒绝、abort/retry和共享scratch退休；最终销毁fence后accounting为0。保留原8-ULP depth预算，未放宽容差。独立入口`vsm-resident-raster`不导入过时全链fixture。
+- `native-step4-production.json`：真实Renderer stable-PCF／soft-PCSS、静止／运动／近裁剪的HDR／Seed／response／identity／shadow对冻结原正向核通过，abort/retry及193×129 resize通过；shadow failure0，无GPU/page错误。该小生产场景通过不替代完整Bistro释放资格。
+- Bistro截图已查看，同机位没有明显缺物体、黑块或阴影断层；未跑长轨迹／跨场景完整视觉矩阵。两次128帧计时采集均完整、errors/sourceChanged空；**两侧采样后的Release都在未修改示例的`loader.cancel is not a function`失败**，未执行到资源归零检查，因此不称Bistro卸载通过。保留原失败，不吞异常、不改另一工作流初始化／面板源码；没有为了释放问题重跑性能。
+- 初次快照启动缺`engine/.test-dist`工具依赖，失败保留在`native-step4-before/`；补工具junction后才产生下面ready配对。不把此宿主启动错误写成生产VSM失败。旧`vsm-quality-contract`还有退休全链imports，本轮不恢复旧owner；必要当前resident语义由新独立fixture与真实Renderer验证，原历史错误记录不追认通过。
+
+### 14.3 一轮scale1实际性能
+
+冻结当前代码与外部面板／初始化到`.local/native-step4-qualification/`，前值仅由Vite覆写5个本轮production owner为`64d38a82`，其它源码两侧相同，映射hash在`effective-source-overrides.json`。GTX1650Ti／Chrome156 headless／1920×1080／DPR1／scale1，同Bistro tavern-front pose，每侧128完整timestamp帧，仅一轮。原件`.local/native-step4-qualification/.local/validation/native-step4-{before,after}-ready/`，摘要`.local/native-step4-comparison.json`。
+
+| 指标 | before | after | 判读 |
+| --- | ---: | ---: | --- |
+| 整帧GPU mean |24.527872ms|23.305728ms|−1.222144ms，−4.98% |
+| 整帧GPU P50／P95 |24.510464／25.296896ms|23.265280／24.051712ms|各−1.245184ms |
+| scope186（含fused receiver的Tiles两个scope总和） |1.316864ms|0.382464ms|实际需求复用后仍有普通分类，不能称纯分类核提速 |
+| scope198 residency |0.117248ms|0.041984ms|不再每帧重复五段admission，其余touch/miss仍执行 |
+| scope206 chunk compute |0.831488ms／72pass|0.678912ms／36pass|管理pass减半，空raster仍36次 |
+| VSM相关非嵌套scope186＋198～209 |2.442240ms|1.239552ms|−1.202688ms；不是标签为VSM的完整stage所有owner |
+| Surface193／方向光299 |7.226880／2.093056ms|7.236608／2.098688ms|基本持平，不认领步骤二收益 |
+| 提交调用CPU P50／P95 |9.335／13.485ms|8.315／12.135ms|单轮窗口观察，不承诺跨机 |
+| capture窗口提交率 |30.44/s|31.06/s|约+2.0%，不是截图瞬时显示FPS或无诊断普通FPS |
+
+固定机位稳态128帧scope209无发生且scope186回普通分类，证明实际新复用消费发生；不以慢速异步count=0推断全帧dirty。收益主体是略过重复receiver／admission，其次管理compute，未做到完整少segment。单轮温度／频率有波动，不能把4.98%外推运动／fog／多View或与步骤三百分比相加。
+
+**此批停止点（后续已继续）：** 首批实现保留，当时P-04减少K次raster／KB固定命令及Bistro卸载仍欠；后续用户授权连续完成分段减量，实际结果见§14.4。P-03运动／fog／透明／多View复用不因续作而自动完成，N3／Arch-03仍不标全完成；步骤二延期，不进入步骤五。
+
+### 14.4 续作：source/page支持、少segment与固定命令减量
+
+用户授权继续步骤四、重点减少raster分段与固定命令。已切换为设计§6.2的source/page candidate ranges：原128份triangle/page mask改每source一份support，真实原SAT在compute构建support、vertex拒绝额外候选；原triangle-plane／MASK导数、polygon／clip-distances／深度／所有实际页关系不变。当前生产没有旧CSR bridge或开关，旧source可由Git／冻结配对追溯。不是纯表示等价省带宽：额外VS／SAT成本显式保留，候选和真实incidence分别统计。
+
+- **容量／调度：** 每source`40+4(P+1)+16B`；保持原32/64MiB预算、全部refs与dirtyPageBudget，不用截断完整页工作。segment同时受byte、device workgroup、u32最坏incidences约束。`FrameProgramLowering`用最大实际batch上界而非全帧clusterBound给窗口owner定容量；不修改selection、初始化与panel。每segment独立args、bundle／bins、唯一clear与最终commit延续前批生命周期。
+- **独立验证：** typecheck／fresh build:test通过；33项直接合同通过。`native-step4-segments-raster.json`两种真实裁剪profile覆盖原完整画面／MASK／镜像／gutter／gradient、131source跨scan／尾segment、多窗口clear、零dirty／零source、invalid／abort／共享scratch退休与fence后归零。新增第二triangle完全离页的候选扩张用例，验证2×候选仍与独立CPU atlas depth／MASK输出一致；容差保持原8-ULP。`native-step4-segments-production-final.json`真实Renderer PCF／PCSS／移动／近裁剪、HDR／Seed／identity对照、abort/retry／resize通过，shadow failure0；真实incidence1394、候选2040（1.4634×）单样本，不外推Bistro或所有dirty帧。status尾部新增2个carry counter，无新GPU资源，既有前48B readback语义不变。
+- **画面／生命周期：** 前后固定pose截图与移动后截图均查看，无明显漏几何／黑块／阴影断层；不是全长运动视觉资格。外部工作流已修复示例释放入口，当前冻结两侧均完成Bistro release，textureOwnerZero=true、geometry.totalBytes=0、errors/sourceChanged空；前批loader.cancel失败原件保留，不能追认当时通过。未编辑初始化、`examples/**`或面板文件。
+- **配对方法：** `.local/native-step4-segments-qualification/`冻结当前外部工作与engine，before仅覆写5个本轮owner为上一批冻结after，映射及hash保存。GTX1650Ti、Chrome156 headless、1080p／DPR1／scale1，每侧128固定pose＋64按提交推进的0.05m／帧短道路移动，仅一轮；没有重复全套或改分辨率。原件`.local/native-step4-segments-qualification/.local/validation/segments-{before,after}/`，摘要`.local/native-step4-segments-comparison.json`。
+
+| 指标 | 上一批实现before | 少segment after | 本轮增量 |
+| --- | ---: | ---: | --- |
+| 固定pose整帧GPU mean |23.645184ms|23.080960ms|−0.564224ms，−2.39% |
+| 固定pose GPU P50／P95 |23.658496／24.444928ms|23.134208／23.855104ms|P95−0.589824ms |
+| 移动整帧GPU mean |26.499072ms|25.673728ms|−0.825344ms，−3.11% |
+| 移动 GPU P50／P95 |26.476544／27.525120ms|25.690112／26.542080ms|P95−0.983040ms |
+| raster199／compute206次数每帧 |35／35|3／3|各删32次，−91.43%；不是零命令 |
+| 固定pose scope206 |0.667136ms|0.060416ms|−0.606720ms |
+| 移动 scope206／199 |1.206272／0.203776ms|0.441344／0.064512ms|含实际dirty工作，不外推最坏密集场景 |
+| VsmGeometryRaster逻辑buffer bytes |33548784B|7092704B|−26456080B，约25.23MiB |
+| 固定pose提交CPU P50／P95 |6.215／12.350ms|6.125／12.405ms|P50小降、P95未改善 |
+| capture窗口提交率（静止／移动） |35.13／36.11 s⁻¹|39.02／38.22 s⁻¹|非截图瞬时FPS／无诊断显示帧率 |
+
+同窗口量到的compute／raster时间减少与整帧不机械相加；前批1.22ms与本批0.56ms来自不同冻结外部版本，**不能相加成一个正式总收益**。本轮before有35段而非前批36段是当时冻结场景完整容量不同，故重新同条件配对而非拿旧after直接比较。移动时几何与驻留依然按实时路径精化，异步shadow refs快照9336／8483不是同帧因果等值证明；最后单次VSM readback两侧dirty0也不能冒称整移动窗口dirty0。最坏128×候选／全部dirty场景尚未性能资格，完整输出容量正确不等于所有场景更快；不隐去风险。
+
+**本次重点交付完成：** 已真正减少raster分段、固定compute／draw命令与scratch，保留实际输出和完整提交；不是只重命名pass或压测零dirty。**步骤四父目标仍未全部完成：** P-03稳定fog／透明／多View独立贡献复用与运动保守域、跨场景／最坏dirty候选成本资格继续未交付。当前不以“第一批收益＋少segment”关闭N3／Arch-03，不进入步骤五，不自动提交代码。

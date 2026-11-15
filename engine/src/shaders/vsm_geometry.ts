@@ -252,7 +252,6 @@ fn vsm_clip_triangle(a: vec3f, b: vec3f, c: vec3f, rect: vec4f) -> VsmClipPolygo
   return polygon;
 }
 `;
-/** Lossless CSR triangle/page stream; no per-incidence allocation or atomics. */
 export function vsmTriangleStreamWgsl(vectors: number, pageWords: number, clipDistances: boolean): string {
   return /* wgsl */ `
 ${GPU_VISIBILITY_KEY_WGSL}
@@ -265,7 +264,7 @@ ${VSM_GEOMETRY_CONSTANTS_WGSL}
 @group(0) @binding(3) var<storage, read_write> prepared: array<VsmPreparedMeshlet>;
 @group(0) @binding(4) var<storage, read> allocation: VsmAllocation;
 @group(0) @binding(5) var<storage, read_write> status: VsmRasterStatus;
-@group(0) @binding(6) var<storage, read_write> records: array<VsmTrianglePages>;
+@group(0) @binding(6) var<storage, read_write> records: array<VsmSourcePages>;
 @group(0) @binding(7) var<storage, read_write> states: array<vec4u>;
 @group(0) @binding(8) var<storage, read_write> indices: array<VsmSourceRange>;
 @group(1) @binding(0) var<storage, read_write> indirect: array<vec4u>;
@@ -276,6 +275,7 @@ ${residentGeometryBanks(0, 11, 4)}
 ${VSM_RESIDENT_PULL_WGSL}
 ${VSM_TRIANGLE_PAGE_MATH_WGSL}
 var<workgroup> triangle_scan: array<u32, 128>;
+var<workgroup> source_pages: array<atomic<u32>, ${pageWords}>;
 var<workgroup> source_scan: array<vec2u, 64>;
 var<workgroup> uniform_chunk_count: u32;
 var<workgroup> uniform_triangle_count: u32;
@@ -288,28 +288,24 @@ fn begin_frame() {
   status.source_generation = source.control.generation;
   status.dirty_count = allocation.written;
   status.source_count = min(source.control.count, settings.control.y);
-  status.expected_chunks += (status.source_count + settings.chunk.y - 1u) / settings.chunk.y;
+  status.expected_chunks += select((status.source_count + settings.chunk.y - 1u) / settings.chunk.y,
+    0u, status.dirty_count == 0u);
   if source.control.status != 0u || source.control.count > settings.control.y ||
     source.control.count > arrayLength(&source.refs) || allocation.written > settings.chunk.z ||
     allocation.overflow != 0u || allocation.generation != constants.control.x ||
     source.control.generation == 0u { atomicOr(&status.failure, 32u); }
-  indirect[3] = vec4u(6u, select(allocation.written, 0u, atomicLoad(&status.failure) != 0u), 0u, 0u);
-}
-@compute @workgroup_size(1)
-fn begin_chunk() {
-  // The preceding raster pass has consumed its shared scratch before this
-  // dispatch. Only the final chunk needs a separate completion dispatch.
-  if settings.chunk.x != 0u && settings.chunk.x - settings.chunk.y < status.source_count {
-    atomicAdd(&status.completed_chunks, 1u);
-  }
-  let active_count = select(vsm_chunk_count(), 0u, status.dirty_count == 0u || atomicLoad(&status.failure) != 0u);
-  let dimensions = vec4u(min(active_count, settings.control.z), (active_count + settings.control.z - 1u) / settings.control.z, 1u, 0u);
-  indirect[0] = dimensions;
-  indirect[1] = dimensions;
-  indirect[2] = vec4u(select(settings.control.x, 0u, active_count == 0u), 1u, 1u, 0u);
-  for (var bin = 0u; bin < settings.control.x; bin++) {
-    states[bin] = vec4u(0u);
-    draws[bin] = vec4u(0u);
+  indirect[settings.control.w * 3u] = vec4u(6u, select(allocation.written, 0u, atomicLoad(&status.failure) != 0u), 0u, 0u);
+  for (var chunk = 0u; chunk < settings.control.w; chunk++) {
+    let first = chunk * settings.chunk.y;
+    let count = min(settings.chunk.y, status.source_count - min(first, status.source_count));
+    let active_count = select(count, 0u, status.dirty_count == 0u || atomicLoad(&status.failure) != 0u);
+    let dimensions = vec4u(min(active_count, settings.control.z), (active_count + settings.control.z - 1u) / settings.control.z, 1u, 0u);
+    indirect[chunk * 3u] = dimensions;
+    indirect[chunk * 3u + 1u] = dimensions;
+    indirect[chunk * 3u + 2u] = vec4u(select(settings.control.x, 0u, active_count == 0u), 1u, 1u, 0u);
+    for (var bin = 0u; bin < settings.control.x; bin++) {
+      draws[chunk * settings.control.x + bin] = vec4u(0u);
+    }
   }
 }
 @compute @workgroup_size(128)
@@ -320,7 +316,8 @@ fn emit_triangles(@builtin(workgroup_id) group: vec3u, @builtin(local_invocation
   if triangle == 0u { uniform_triangle_count = prepared[meshlet].counts.y; }
   if workgroupUniformLoad(&uniform_triangle_count) == 0u { return; }
   let count = prepared[meshlet].counts;
-  var record: VsmTrianglePages;
+  if triangle < ${pageWords}u { atomicStore(&source_pages[triangle], 0u); }
+  workgroupBarrier();
   var hits = 0u;
   if triangle < count.y {
     let ids = vsm_triangle_ids(meshlet, triangle);
@@ -333,7 +330,7 @@ fn emit_triangles(@builtin(workgroup_id) group: vec3u, @builtin(local_invocation
       if area != 0.0 && !(bin == 0u && area >= 0.0) {
         for (var page = 0u; page < status.dirty_count; page++) {
           if vsm_triangle_page(a.xy, b.xy, c.xy, vsm_page_rect(allocation.records[page])) {
-            record.bits[page / 32u] |= 1u << (page % 32u);
+            atomicOr(&source_pages[page / 32u], 1u << (page % 32u));
             hits++;
           }
         }
@@ -350,12 +347,20 @@ fn emit_triangles(@builtin(workgroup_id) group: vec3u, @builtin(local_invocation
     triangle_scan[triangle] += prior;
     workgroupBarrier();
   }
-  record.end = triangle_scan[triangle];
-  records[meshlet * 128u + triangle] = record;
   if triangle == 127u {
-    prepared[meshlet].reserved = record.end;
-    let previous = atomicAdd(&status.incidences, record.end);
-    if previous > 0xffffffffu - record.end { atomicAdd(&status.incidence_high, 1u); }
+    var record: VsmSourcePages;
+    for (var word = 0u; word < ${pageWords}u; word++) {
+      record.bits[word] = atomicLoad(&source_pages[word]);
+      record.end += countOneBits(record.bits[word]);
+    }
+    records[meshlet] = record;
+    prepared[meshlet].reserved = record.end * count.y;
+    let candidates = record.end * count.y;
+    let previous_candidates = atomicAdd(&status.candidate_incidences, candidates);
+    if previous_candidates > 0xffffffffu - candidates { atomicAdd(&status.candidate_high, 1u); }
+    let total = triangle_scan[triangle];
+    let previous = atomicAdd(&status.incidences, total);
+    if previous > 0xffffffffu - total { atomicAdd(&status.incidence_high, 1u); }
   }
 }
 @compute @workgroup_size(64)
@@ -391,12 +396,13 @@ fn build_bins(@builtin(workgroup_id) group: vec3u, @builtin(local_invocation_ind
   }
   if lane == 0u {
     states[bin] = vec4u(carry.x, first, carry.y, 0u);
-    draws[bin] = vec4u(${clipDistances ? 3 : 15}u, select(carry.x, 0u, atomicLoad(&status.failure) != 0u), 0u, 0u);
+    let chunk = settings.chunk.x / settings.chunk.y;
+    draws[chunk * settings.control.x + bin] = vec4u(${clipDistances ? 3 : 15}u,
+      select(carry.x, 0u, atomicLoad(&status.failure) != 0u), 0u, 0u);
+    if (bin == 0u) {
+      atomicAdd(&status.completed_chunks, 1u);
+    }
   }
-}
-@compute @workgroup_size(1)
-fn finish_chunk() {
-  if settings.chunk.x < status.source_count { atomicAdd(&status.completed_chunks, 1u); }
 }
 `;
 }

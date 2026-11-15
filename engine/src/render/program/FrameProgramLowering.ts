@@ -359,10 +359,7 @@ function compileSceneGraph(
           viewState:
             request.fog ||
             bindings.vsmAccumulateViews ||
-            temporalFilterEnabled ||
-            bindings.runtime.nativeMaterials?.publication.rasterClasses.some(
-              (route) => route.program !== null
-            )
+            bindings.runtime.nativeMaterials?.viewDependentCoverage
               ? undefined
               : [
                   ...bindings.camera.viewMatrix,
@@ -395,6 +392,13 @@ function compileSceneGraph(
                   result.frame.domain.width,
                   result.frame.domain.height
                 ],
+          viewPhase: [
+            ...bindings.view.gpu_camera_state.viewProjectionMatrix,
+            bindings.runtime.nativeMaterials?.publication.rasterClasses.some((route) => route.hashed) &&
+            temporalFilterEnabled
+              ? bindings.fsr3.preparedFrameIndex % 16
+              : 0
+          ],
           media: request.fog ? fogResource : undefined,
           transparentExecution: request.hasTransparency
             ? bindings.job.prepared.execution.transparent!
@@ -584,7 +588,9 @@ function compileSceneGraph(
             1,
             Math.min(
               bindings.job.prepared.shadowGeometry!.execution.capacity.refs,
-              bindings.job.prepared.shadowGeometry!.execution.plan.clusterBound
+              bindings.job.prepared.shadowGeometry!.execution.plan.batches.reduce(
+                (maximum, batch) => Math.max(maximum, batch.upperBound), 0
+              )
             )
           ),
           publication: {

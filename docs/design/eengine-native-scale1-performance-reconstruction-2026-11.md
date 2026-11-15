@@ -35,7 +35,7 @@ verifies:
 
 ### 当前执行合同：按授权逐步完成续作
 
-步骤一N2检查点为`db59c28f`。步骤二Tile共享与resident逆投影候选已否决并清理，路线B本轮开工提案已否决（§4.2）；步骤二明确延期且未完成，P-01／P-02保留回审。当前用户授权先做步骤三轻AO，再做有真实消费者的共享深度和Seed，保持scale 1.0，不进入步骤四。恢复正确基线不是性能成果，步骤三收益不代记步骤二。
+步骤一N2检查点为`db59c28f`。步骤二Tile共享与resident逆投影候选已否决并清理，路线B本轮开工提案已否决（§4.2）；步骤二明确延期且未完成，P-01／P-02保留回审。步骤三轻AO及真实depth／Seed camera共享已交付；用户随后授权按§6连续实施步骤四N3，保持scale 1.0，停在步骤五边界。恢复正确基线不是性能成果，步骤三／四收益不代记步骤二。
 
 - **主目标是原生scale 1.0下减少真正执行的工作和存取。** 0.7/0.5在本轮之后；不把缩全局分辨率当内部架构成果。AO/SSSR/Cloud当前低率profile也必须如实注明，不称所有pass都是输出全分辨率。
 - **Q0和Q1共同组成主计划。** 用户接受有依据的画质取舍，不再只做精确等价的小整理。Q1不是等待全部Q0完成后的附录；具体改变及质量预算必须显式记录，不能伪称bitwise等价。
@@ -51,12 +51,12 @@ verifies:
 | --- | --- | --- | --- |
 | 1 | N2：P-07 / Arch-05 | 主计划实施Q1粗糙度平滑路由：真正减少Base/Coat trace rays、对应无用去噪与合成工作；高粗糙度保留IBL baseline | 当前约51万Base rays的实际工作比再整理candidate更值得动。先核查粗糙度分布；以射线/步数、完整SSSR和整帧配对裁决，不承诺固定减60% |
 | 延期，保留回审 | N1：P-01/P-02 / Arch-01 | 减少mixed winner恢复、方向光真实采样和全率中间交通，不预设必须共享setup产品 | 原候选失败不等于父目标完成；后续按届时热点与新基线重新裁决，不阻塞步骤三到六 |
-| 当前授权步骤三 | N5 AO＋共享底座：P-08/P-10 / Arch-04/05 | Q1轻重建删全率5-depth法线重算；frame instance motion-normal；SSSR借最终depth mip0、Seed camera直接共享 | 本轮闭包结果见执行§13；联合层级归约仍欠，不强并像素身份，不造Universal SurfaceRecord，不自动进入步骤四 |
-| 4 | N3：P-03/P-04 / Arch-03 | 减少不必要receiver重扫、非dirty caster展开、capacity chunk的CPU编码与重复compute→raster切换 | 补齐最终resident验证缺口后联合设计支持域复用和少segment stream；不再仅以40B header宣称完成 |
+| 已交付步骤三闭包 | N5 AO＋共享底座：P-08/P-10 / Arch-04/05 | Q1轻重建删全率5-depth法线重算；frame instance motion-normal；SSSR借最终depth mip0、Seed camera直接共享 | 结果见执行§13；联合层级归约仍欠，不强并像素身份，不造Universal SurfaceRecord |
+| 当前授权步骤四 | N3：P-03/P-04 / Arch-03 | 减少不必要receiver重扫、非dirty caster展开、capacity chunk的CPU编码与重复compute→raster切换 | 当前resident独立资格＋有界相位支持域复用＋chunk管理pass退休；实际结果／剩余父目标见执行§14 |
 | 5（Full Weather时前移至1） | N4：P-05/P-06 / Arch-02 | 常规相机终点走便宜系数prefix与低率边缘保持重建，实际削减heavy repair；反射用自身有界低成本介质profile；缩全率L/T交通 | 当前队列搬家和昂贵joint prefix没有证明净省。必须以所有天气owner总量、repair比例和全云/box上界裁决 |
 | 6 | N5后处理：P-09/P-11/P-12 / Arch-06 | donor LUT/f16局部热核、Bloom末级/Present终端交通、稳定uniform/bindings和小瞬态分配 | 保留已有效atlas/SPD，不重复施工；在同一输出闭包实施，不为少一个pass引入更贵大核 |
 
-此表定义续作顺序，当前步骤二停在重设计讨论。跨owner共享产品由实际依赖决定先后，不能为遵守编号先建一个无人消费的全屏产品。每个大单元完成即集中一次检查与短配对，最终I0再验完整组合，不每个patch跑全套。
+此表定义续作顺序，当前步骤二延期、步骤四实施。跨owner共享产品由实际依赖决定先后，不能为遵守编号先建一个无人消费的全屏产品。每个大单元完成即集中一次检查与短配对，最终I0再验完整组合，不每个patch跑全套。
 
 ### 报告十二项的目标与替代设计
 
@@ -214,6 +214,25 @@ Cost Card：新增GPU资源/每像素bytes、绑定、dispatch、submit和histor
 第一步迁移最终resident fixture到当前ShadowMeshletBounds/profile ABI，独立核对全部属性/裁剪/MASK/页完成及abort/retry；不恢复旧ABI，不把宿主调用错误写成生产GPU错误。然后在同一新闭包设计：稳定支持域复用→真实失效→dirty caster incidence生成→有界stream→少segment同atlas光栅→完整页commit。必须区分demand重扫和物理页重画。
 
 当前CPU仍按plan.chunkCount循环compute→raster；resident header变40B没有解决它。WebGPU没有任意GPU draw-count，候选需按真实容量确定固定命令上界。保留全部triangle/page incidence、PCSS支持扩张、深度编码域、离屏caster、透明/fog/MASK、多view和唯一writer。若采用按字节准入/公平延期完整页，更新时延是显式取舍，不能偷偷称严格Q0。不以限大三角、截断页关系或降阴影预算省时。
+
+### 6.1 本轮闭包：有界相位支持＋独立chunk参数
+
+- **支持域资格：** 原viewState作为不含jitter的稳定域；同一View、相同scene／instance／material／streaming／generation／投影／light／clip／filter／extent才允许积累。每次真实GPU jittered viewProjection矩阵和hashed coverage的16相位构成phase identity，不按未抖动矩阵猜相等。最多32种已提交phase，超过后完整reset再生成，不截断需求。静态MASK允许；依赖view的coverage、fog、透明与多View仍走完整需求生产。
+- **生产与消费：** 首次域清旧requested/admitted/score/peak；新phase保留已扫requested支持、只清当期score，执行原完整receiver/coarse/PCSS support，峰值score合并取max，再做完整admission。已提交phase重访才略过receiver/reset/coarse/support/compact/五段admission，仍执行普通Tiles分类及touch/miss/dirty/residency，不跳caster失效或阴影绘制。支持集合是有限相位并集，会增加fine竞争、coarse回落机会；不是与单帧需求bitwise相等。该取舍不删请求或filter taps；union仍受原fine准入预算，不扩atlas。
+- **真实失效与事务：** spatial coverage同command更新禁止复用；CPU资格只在onFinished成功提交后更新。abort不新增phase资格；其它View/fog/透明路径提交会撤销旧单View资格。shader无新增history/cache、GPU→CPU控制、submit或full-rate产品；weak owner保留至资源销毁。
+- **调度：** 每refs窗口begin_frame一次写K组48B dispatch和KB组16B draw；每chunk一个compute pass完成prepare→emit→bins后raster。旧begin_chunk／finish_chunk与其pass退休。expected/completed只计真实dirty且非空chunks；failure、generation、allocation身份及最终ordered raster后的commit全保留。零dirty重dispatch／draw为0，但K次空raster／固定CPU命令尚在。
+- **成本卡：** 不新增GPU phase副本；CPU至多32×17数值及一份稳定域签名/owner。GPU调度新增`(K−1)×(48+16B)`bytes，K组uniform既有；compute pass每窗口`2K+2→K+1`，dispatch命令`4K+2→3K+1`，raster与draw命令仍K／KB。K随字节预算重新求不动点，总allocation不得超预算；scratch共享key含K，route uniforms/material groups只建B份，不变成KB份。未命中无跨帧GPU读写税，只增加host签名比较；50%/100%重复phase按命中比例省需求与admission，运动／持续streaming可为0%。不承诺2ms。
+- **否决与边界：** 本轮不采用triangle-group union：会引入每incidence SAT/rank或无效VS，净成本无根据。Timberdoodle、Sundial仅参考需求/失效分离与间接执行组织，保留本地完整CSR与WebGPU作用域；不复制其原生bindless、动态draw-count或MAX_PAIRS截断。少segment、运动支持域复用、fog／透明／多View独立贡献仍是P-03/P-04/Arch-03剩余交付，不能因本轮检查通过关闭父目标。
+
+### 6.2 续作：完整source/page候选流替代triangle/page掩码
+
+本轮参考Sundial固定MIT revision的source/page pulling组织，本地重组source support／range，保留本地原三角形SAT、polygon／clip-distances及MASK平面导数，不采用MAX_PAIRS截断，不称完整Sundial移植。前轮否决的是不核算多发射成本的triangle-group union；这里明确改变生产表示并记录额外VS税，不把它叫零成本精确CSR压缩。
+
+每source只存一份dirty-page union mask。128线程仍对所有原triangle/page执行原SAT，将命中页OR到至多64个workgroup atomic words；只有包含真实三角形命中的页进入source mask。bin range计数为实际triangleCount×命中pageCount，而非固定128倍。vertex根据range定位source、除余定位triangle与page，做原SAT拒绝不命中的候选，然后原裁剪／光栅；fragment仍只消费真实命中，不改变属性、深度或导数。统计incidences保留原真实SAT命中总数，不拿候选数冒充实际命中。
+
+容量从每source `40+128×4(P+1)+16B` 降为 `40+4(P+1)+16B`，P=ceil(D/32)。D1287／B2时21576→240B，64Ki refs由约1.32GiB降15MiB；仍以`chunkSize×128×D≤UINT32_MAX`保护每draw最坏计数，故该条件下每segment至多26072source，通常最多3段而非约43段。预算不扩大，dirty预算／工作集／refs不截断。GPU只消费真实count，host固定命令随新有界segment数；不会同帧readback。
+
+成本：删127份每source triangle mask写／读与vertex triangle-prefix查找；保留128线程真实incidence scan作统计，加每次真实SAT命中的workgroup atomicOr，以及每个候选vertex一次SAT；source range查找与page rank仍在。若每source所有triangle命中同一组页，候选膨胀1×；半数triangle命中相同页为2×；每triangle命中互不相同页可达128×（保守上界），因此不能承诺dirty密集场景必然更快。静态零dirty不发VS，但仍受固定命令减量收益；必须集中验证真实页输出、MASK梯度、空／脏／多segment与候选膨胀的完整成本，保留任何负收益，不靠降画质或恢复旧production双路径救跑分。运动／fog／透明／多View需求复用仍是独立欠项，不因更少segment自动完成。新status尾部48／52字节分别记录候选low／high；既有前48B streaming ABI不改，独立GPU oracle读完整56B，最终commit继续读同一generation／failure／完成字段。
 
 ## 7. N4：主视线介质传输重构
 

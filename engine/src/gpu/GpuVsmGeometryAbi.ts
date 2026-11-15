@@ -19,6 +19,8 @@ struct VsmRasterStatus {
   incidences: atomic<u32>,
   rejected_triangles: atomic<u32>,
   incidence_high: atomic<u32>,
+  candidate_incidences: atomic<u32>,
+  candidate_high: atomic<u32>,
 }
 `;
 export const VSM_RASTER_COMPLETION_WGSL = VSM_RASTER_STATUS_WGSL.replaceAll("atomic<u32>", "u32");
@@ -28,10 +30,11 @@ export function planVsmGeometryChunks(
   pageCapacity: number,
   maxBytes: number,
   vertexVectors = 1,
-  bins = 1
+  bins = 1,
+  maxSourcesPerChunk = 65535
 ) {
   if (
-    ![workCapacity, pageCapacity, maxBytes, vertexVectors, bins].every(Number.isSafeInteger) ||
+    ![workCapacity, pageCapacity, maxBytes, vertexVectors, bins, maxSourcesPerChunk].every(Number.isSafeInteger) ||
     workCapacity < 1 ||
     workCapacity > 0xffffffff ||
     pageCapacity < 1 ||
@@ -40,19 +43,19 @@ export function planVsmGeometryChunks(
     vertexVectors < 1 ||
     vertexVectors > 8 ||
     bins < 1 ||
-    bins > 65535
+    bins > 65535 ||
+    maxSourcesPerChunk < 1 ||
+    maxSourcesPerChunk > 65535
   ) {
     throw new RangeError("VSM geometry requires bounded source/page/attribute capacities");
   }
   const pageWords = Math.ceil(pageCapacity / 32);
   const sourceStride = VSM_SOURCE_MESHLET_WORDS * 4;
-  // CSR masks preserve all triangle/page hits without materializing 16/80B per
-  // incidence. Independent bin segments remove the cross-bin prefix dispatch;
-  // each segment holds every source, irrespective of incidence count.
   const maskStride = (pageWords + 1) * 4;
-  const perSource = sourceStride + VSM_SOURCE_TRIANGLES * maskStride + bins * 16;
+  const perSource = sourceStride + maskStride + bins * 16;
   const chunkSize = Math.min(
     workCapacity,
+    maxSourcesPerChunk,
     Math.floor(maxBytes / perSource),
     Math.floor(0xffffffff / (VSM_SOURCE_TRIANGLES * pageCapacity)),
     Math.floor(0xffffffff / bins)
@@ -68,7 +71,7 @@ export function planVsmGeometryChunks(
     vertexVectors,
     pageWords,
     maskStride,
-    streamBytes: chunkSize * VSM_SOURCE_TRIANGLES * maskStride,
+    streamBytes: chunkSize * maskStride,
     indexBytes: chunkSize * bins * 16
   });
 }
@@ -86,7 +89,7 @@ struct VsmPreparedMeshlet {
   instance_slot: u32,
   descriptor_slot: u32,
 }
-struct VsmTrianglePages {
+struct VsmSourcePages {
   end: u32,
   bits: array<u32, ${pageWords}>,
 }
