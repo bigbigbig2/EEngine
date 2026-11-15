@@ -66,7 +66,7 @@ export class NativeSurface {
     // Attachment changes replace bind groups, not the ordered GPU scratch queue.
     // References include submitted retired states until their exact fences settle.
     accountingHandles = new Map();
-    constructor(device, reactive = false, graphics, 
+    constructor(device, reactive = false, graphics,
     /** Publish the HDR and Temporal seed/identity products used by reconstruction. */
     finalPixel = false, programs) {
         this.device = device;

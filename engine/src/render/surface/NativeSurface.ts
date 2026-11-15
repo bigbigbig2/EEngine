@@ -6,7 +6,7 @@ import {
 } from "../environment/PhysicalEnvironmentState.js";
 import { VSM_PROJECTION_CONSTANT_BYTES } from "../../gpu/GpuVsmProjectionAbi.js";
 import { createNativeTextureView } from "../../gpu/GPUTextureDescriptors.js";
-import { sssrReceiverStride, type SssrLobeCount } from "../reflections/SssrAbi.js";
+import { sssrReceiverBytes, type SssrLobeCount } from "../reflections/SssrAbi.js";
 import { GpuBindGroupCache } from "../../gpu/GpuBindGroupResourceCache.js";
 import type { ResourceHandle } from "../../gpu/ResourceAccounting.js";
 import type { GraphicsContext } from "../../gpu/GraphicsContext.js";
@@ -738,8 +738,8 @@ export class NativeSurface {
         frame.reflections.maxAlpha <= 0 ||
         frame.reflections.maxAlpha > 1 ||
         frame.reflections.receivers.size <
-          frame.width * frame.height * sssrReceiverStride(frame.reflections.lobeCount) ||
-        frame.width * frame.height * sssrReceiverStride(frame.reflections.lobeCount) >
+          sssrReceiverBytes(frame.width * frame.height, frame.reflections.lobeCount) ||
+        sssrReceiverBytes(frame.width * frame.height, frame.reflections.lobeCount) >
           this.device.limits.maxStorageBufferBindingSize ||
         (frame.reflections.receivers.usage & (GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST)) !==
           (GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST))
@@ -1055,7 +1055,7 @@ export class NativeSurface {
           binding: 15,
           resource: {
             buffer: frame.reflections.receivers,
-            size: frame.width * frame.height * sssrReceiverStride(frame.reflections.lobeCount)
+            size: sssrReceiverBytes(frame.width * frame.height, frame.reflections.lobeCount)
           }
         });
       }
@@ -1194,7 +1194,7 @@ export class NativeSurface {
         background: frame.background,
         reflectionReceivers: frame.reflections?.receivers,
         reflectionBytes: frame.reflections
-          ? frame.width * frame.height * sssrReceiverStride(frame.reflections.lobeCount)
+          ? sssrReceiverBytes(frame.width * frame.height, frame.reflections.lobeCount)
           : 0,
         reactive: frame.reactive
       };

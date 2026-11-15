@@ -85,26 +85,27 @@ fn bpp_quad_census(pixel: vec2u, lane: u32) {
     atomicAdd(&stats[${word("bppMotionQuads")}], 1u); return;
   }
   let pixels = size.x * size.y;
-  if (arrayLength(&bpp_receivers) < pixels * 6u) {
+  if (arrayLength(&bpp_receivers) < pixels * 7u) {
     atomicAdd(&stats[${word("bppReceiverUnknownQuads")}], 1u); return;
   }
-  let first = (pixel.y * size.x + pixel.x) * 2u;
+  let first_pixel = pixel.y * size.x + pixel.x;
+  let lobes = select(1u, 2u, arrayLength(&bpp_receivers) >= pixels * 9u);
+  let first = pixels + (max(bpp_receivers[first_pixel], 1u) - 1u) * (4u + 2u * lobes);
   let n0 = vec4f(unpack2x16float(bpp_receivers[first]), unpack2x16float(bpp_receivers[first + 1u]));
   var compatible = n0.w >= 0.25 && dot(n0.xyz, n0.xyz) > 0.5;
   var low_luma = 3.402823466e38;
   var high_luma = 0.0;
   // Inspect BOTH lobes when present. Alpha here is GGX alpha, not perceptual roughness.
-  let lobes = select(1u, 2u, arrayLength(&bpp_receivers) >= pixels * 8u);
-  let flag_base = (lobes + 1u) * pixels * 2u;
+  let flag_base = (lobes + 1u) * 2u;
   for (var i = 0u; i < 4u; i++) {
     let p = pixel + vec2u(i & 1u, i >> 1u);
-    let at = (p.y * size.x + p.x) * 2u;
+    let at = pixels + (max(bpp_receivers[p.y * size.x + p.x], 1u) - 1u) * (4u + 2u * lobes);
     let flags = u32(unpack2x16float(bpp_receivers[flag_base + at + 1u]).y);
     let n = vec4f(unpack2x16float(bpp_receivers[at]), unpack2x16float(bpp_receivers[at + 1u]));
     compatible = compatible && (flags & 1u) != 0u && n.w >= 0.25 &&
       abs(n.w - n0.w) <= 0.05 && dot(n.xyz, n0.xyz) >= 0.98;
     if (lobes == 2u && (flags & 4u) != 0u) {
-      let coat = unpack2x16float(bpp_receivers[pixels * 2u + at + 1u]);
+      let coat = unpack2x16float(bpp_receivers[at + 3u]);
       compatible = compatible && coat.y >= 0.25;
     }
     let rgb = textureLoad(bpp_hdr, vec2i(p), 0).xyz;

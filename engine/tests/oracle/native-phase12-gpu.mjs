@@ -65,7 +65,11 @@ export async function runNativePhase12Gpu(device) {
   };
   const results = [];
   try {
-    const prepare = await pipeline(SSSR_WORK_PREPARE_WGSL);
+    // Fixture uploads scalar depth; adapt only the texture declaration to this
+    // independent storage input. Production uses the final depth attachment.
+    const prepare = await pipeline(SSSR_WORK_PREPARE_WGSL
+      .replace("var depth: texture_depth_2d", "var depth: texture_2d<f32>")
+      .replace("textureLoad(depth, vec2i(pixel), 0)", "textureLoad(depth, vec2i(pixel), 0).x"));
     for (const rate of [1, 2])
       for (const lobes of [1, 2])
         for (const empty of [false, true]) {
@@ -74,7 +78,7 @@ export async function runNativePhase12Gpu(device) {
             pixels = width * height;
           const workWidth = Math.ceil(width / rate),
             workHeight = Math.ceil(height / rate);
-          const packet = new Uint32Array(pixels * (4 + 2 * lobes));
+          const packet = new Uint32Array(pixels * (5 + 2 * lobes));
           const identities = new Uint32Array(pixels * 4),
             depths = new Float32Array(pixels),
             values = [];

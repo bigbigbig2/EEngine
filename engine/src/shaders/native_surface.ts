@@ -171,7 +171,7 @@ export function nativeSurfaceDescriptor(
   profile: NativeSurfaceShaderProfile
 ): AppearanceProgramDescriptor {
   if (profile.allowLowRate && (!profile.compact || !nativeUniformUnlitEligible(program.recipe, profile.unlit) ||
-      profile.diagnostic || isSssrProfile(profile.reflections) || profile.bootstrap ||
+      profile.diagnostic || profile.bootstrap ||
       (profile.costSlice !== undefined && profile.costSlice !== "G"))) {
     throw new Error("2x2 Surface requires the complete Uniform Unlit proof and compact work");
   }
@@ -969,7 +969,7 @@ ${NATIVE_SURFACE_SETTINGS_WGSL}
 ${
   reflections
     ? `@group(0) @binding(15) var<storage, read_write> reflection_receivers: array<u32>;
-${sssrReceiverWriteWgsl(profile.reflections === "base-coat" ? 2 : 1)}
+${sssrReceiverWriteWgsl(profile.reflections === "base-coat" ? 2 : 1, !!profile.lowRate)}
 var<private> reflection_response: vec4f;
 var<private> reflection_baseline: vec3f;
 var<private> reflection_flags: u32 = 1u;`

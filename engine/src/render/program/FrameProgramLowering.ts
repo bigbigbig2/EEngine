@@ -4,7 +4,7 @@ import { cloudEntries } from "../environment/CloudResources.js";
 import { PHYSICAL_LIGHTING_DIAGNOSTICS } from "../environment/PhysicalEnvironmentState.js";
 import { AO_PROFILES } from "../ao/AmbientOcclusionSettings.js";
 import { beginNativeRenderPass } from "../../devtools/NativeScopes.js";
-import { isSssrProfile, sssrReceiverStride } from "../reflections/SssrAbi.js";
+import { isSssrProfile, sssrReceiverBytes } from "../reflections/SssrAbi.js";
 import { screenSpaceReflectionsMaxAlpha } from "../reflections/ScreenSpaceReflectionsSettings.js";
 import {
   isSssrDebug,
@@ -1333,9 +1333,8 @@ function compileSceneGraph(
     reflectionSurface = native.create("SSSR/Native receiver", {
       kind: "transient_buffer",
       size:
-        request.internalWidth *
-        request.internalHeight *
-        sssrReceiverStride(request.reflectionProfile === "base" ? 1 : 2),
+        sssrReceiverBytes(request.internalWidth * request.internalHeight,
+          request.reflectionProfile === "base" ? 1 : 2),
       usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST | GPUBufferUsage.COPY_SRC
     });
   }

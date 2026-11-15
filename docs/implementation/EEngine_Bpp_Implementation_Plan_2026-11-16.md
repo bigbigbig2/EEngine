@@ -664,3 +664,20 @@ Cost/容量：Reference无lowColor/额外header/low队列/dispatch；classify se
 实际GPU：组件10组通过，19×13全合格NPOT为54low+31Exact=85次求值，原247次；异构quad与stale全部正确Exact/拒绝，replay每像素唯一writer，4tile/group实际dispatch验证。真实Renderer Balanced为9514 visible→7630Exact+471low=8101 samples、low11 groups，完整三种材质仍渲染。PCF/PCSS和移动与冻结Q0的HDR/Seed/Response/Identity逐字节相等；abort/retry、nearclip、resize193×129通过。证据`.local/validation/bpp-m1-low-{bins-final,production-final2}.json`。22项Recipe/Bins/publication检查、新鲜build:test和完整build通过，build日志`bpp-m1-low-build-final.log`。首轮GPU fixture误用auto-layout的BGL、缺alpha fixture及新增scope301重复失败原件保留，均修正具体原因，未改算法容差。
 
 对照M1：工作组织/LowColor/Resolve已在一个窄合法域连通，尚需昂贵PBR/纹理资格、Receiver选点/异常池/全消费者与反射质量、全场景成本。因此仍不关闭M1，也不启动M2；本次局部闭合提交后继续Receiver，不能将这些难项静默跳过。
+
+
+### M1 Receiver索引消费单元（2026-11-16，整体仍开放）
+
+旧full-pixel planar receiver ABI退休为`SSSR_RECEIVER_ABI_VERSION=2`：buffer前P个u32是full pixel→sample+1映射（0无效），后P条interleaved packed half sample统一容纳Exact/共享代表，sample保持原Base/Coat normal/alpha、response、combined baseline/flags精度和色彩单位。Exact使用本pixel对应池slot，当前合格Uniform Unlit的low writer只写一份payload并映射其4点；没有第二套old/new production receiver。`sssrReceiverBytes`为容量唯一计算入口，FrameProgramLowering、Surface绑定/clear、Runtime capacity/borrowed accounting、Debug绑定全部一致。Finish、WorkPrepare、Intersect origin/hit guide、common与Debug统一通过索引accessor读取，shader算法/trace rate/支持选择/历史/粗糙度路由不变。guide/flags窄读取避免强制加载response/baseline。
+
+HDR仍为实际材质Sample/Resolve的结果，Finish读取同一sample的response/baseline，低率Unlit没有反射response但保留hit几何guide；后续PBR例外不得把别点baseline错配到Exact HDR。Producer仍单writer、全buffer每帧清零；零映射失效，不读取stale payload。统一池reserved full capacity，**目前并未先选择低率PBR receiver或减少其材质工作**，这项必要后续仍属M1，不能以本次layout切换冒称完成。
+
+Cost Card：新增映射4P B/frame清/写和consumer随机读；payload24/32B precision不变，low共享点payload写减少但reserved未减少。Base/dual 1080p由24P/32P→28P/36P，分别58,060,800/74,649,600B；满Exact最坏增加7.91MiB。无duplicate half+full池、无额外binding、dispatch、submit或current-frame readback；按新总量preflight，4K dual需要更大的storageBinding（旧256MiB已不够，新512MiB fixture明确验证而非截断）。收益和最终分配收敛未取得，不称实现了47.46MiB节省。
+
+验证：25项SSSR/FrameProgram定向检查通过，新鲜build:test通过。真实`sssr-algorithm`独立CPU能量/identity/曝光/NPOT/abort/rate-switch通过，并新增异构sample反序排列＋映射不一一对应时相同随机phase下HDR逐值一致；`.local/validation/bpp-m1-receiver-algorithm-complete.json`。`sssr-phase12-production`用Balanced真实shared mapping，保留精确PBR exceptions、Base/Coat粗糙度退出重入、energy/abort/lobe扩展/resize全部通过（`bpp-m1-receiver-low-production-complete.json`）。真实`native-phase12`8组rate×lobe×empty的independent representative/support/队列/guide通过（`bpp-m1-receiver-work-prepare-final.json`）。完整`sssr-production`通过Debug normal/roughness/lobe、运动、1080p、device recovery、physical与GI/VSM/AO/SSSR/FSR3组合（`bpp-m1-receiver-full-production-final9.json`）；其后仅窄guide accessor等值整理由最终algorithm+short生产覆盖，未重复整套。
+
+失败原件保留：capacity fixture原256MiB确实不足新4K最坏池；新增alias检查先错误跨fixture干扰history、随后未固定随机phase，两者修正输入后保留原exact断言。完整production宿主暴露多项退休fixture：unlit仍带Coat且未等结构publication；productHeap旧字段、四storage输出/15buffer/19pass旧shape、衍生场景没声明authored source、RGBA32F错误绑定filterable irradiance。已逐项迁到真实当前owner/合法同profile输入，保留能量/生命周期/组合断言，不改production算法或误差。旧native-phase12用R32F冒充depth binding，fixture仅替换texture声明/load.x，生产真实depth路径由algorithm/full Renderer覆盖。
+
+**对照文档仍未完成**：昂贵PBR/纹理合法降率、先选低率PBR receiver与有界精确例外、全场景质量和整帧净成本仍需施工。M1不关闭，不能将其归为M5欠项；这次提交仅关闭索引/全部直接消费者的稳定ABI单元。
+
+本Receiver单元最终完整engine build通过，日志`.local/validation/bpp-m1-receiver-build-final.log`；当前变更未开展P50/P95配对，不用单个1080p冷帧CPU+queue等待报告代替GPU性能。

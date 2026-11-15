@@ -1103,7 +1103,7 @@ export class GpuNativeMaterialScene {
     const complete: NativeMaterialPublicationSource[] = [];
     const allowLowRate = (source: NativeMaterialPublicationSource, index: number): boolean =>
       this.graphics.materialQuality !== "Reference" && !this.surfaceDiagnostic && !bootstrap &&
-      this.graphics.diagnosticExperiment.nativeCostSlice === undefined && reflections === "off" &&
+      this.graphics.diagnosticExperiment.nativeCostSlice === undefined &&
       !source.raster?.alphaMask && !source.raster?.alphaHash &&
       nativeUniformUnlitEligible(source.program.recipe, this.materialProfiles[index]!.unlit);
     const compact = binKeys.size > 1 || routedSources.some(allowLowRate);
