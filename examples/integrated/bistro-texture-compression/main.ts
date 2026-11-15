@@ -1033,9 +1033,9 @@ function resize(): void {
 function configureSceneCamera(value = framing): number | null {
   if (!value) return null;
   const radius = value.radius;
-  camera.fovDegrees = 60;
-  ui.set("fov", "60");
-  ui.text("fov-value", "60 deg");
+  camera.fovDegrees = 45;
+  ui.set("fov", "45");
+  ui.text("fov-value", "45 deg");
   camera.near = Math.max(0.01, radius / 5000);
   camera.far = radius * 20;
   return radius;

@@ -21,7 +21,7 @@ import { zorahLoadingStatus } from "./loading-state.ts";
 
 const ui = new ExampleControls(PANEL);
 const canvas = document.querySelector<HTMLCanvasElement>("#viewport")!;
-const camera = new PerspectiveCamera({ fovDegrees: 60, near: 0.02, far: 2000 });
+const camera = new PerspectiveCamera({ fovDegrees: 45, near: 0.02, far: 2000 });
 const scene = new Scene();
 const orbit = new OrbitControls(camera, canvas);
 const fly = new FirstPersonControls(camera, canvas);

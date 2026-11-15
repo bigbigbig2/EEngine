@@ -82,7 +82,7 @@ scene.lights.environment = neutralEnvironment();
 function resetCamera(): void {
   if (!sceneInfo) return;
   const initial = sceneInfo.camera;
-  camera.fovDegrees = initial.fovDegrees;
+  camera.fovDegrees = 45;
   camera.near = initial.near;
   camera.far = initial.far;
   camera.position.set(...initial.position);

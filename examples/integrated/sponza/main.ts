@@ -590,7 +590,7 @@ async function start(): Promise<void> {
   controls.lookSpeed = 0.15;
   controls.dampingFactor = 0.35;
   controls.enableSpeedWheel = true;
-  camera.fovDegrees = 60;
+  camera.fovDegrees = 45;
   camera.near = 0.05;
   camera.far = 1000;
   resizeObserver = new ResizeObserver(resize);

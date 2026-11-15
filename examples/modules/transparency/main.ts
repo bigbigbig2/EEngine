@@ -29,7 +29,7 @@ panel.setVisible(false);
 const camera = new PerspectiveCamera({ aspect: innerWidth / innerHeight });
 camera.near = 0.05;
 camera.far = 200;
-camera.fovDegrees = 48;
+camera.fovDegrees = 45;
 const orbit = new OrbitControls(camera, canvas);
 orbit.enableDamping = true;
 orbit.minDistance = 3;

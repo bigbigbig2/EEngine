@@ -21,7 +21,7 @@ const phase = element("phase");
 const camera = new PerspectiveCamera();
 camera.near = 0.05;
 camera.far = 100;
-camera.fovDegrees = 42;
+camera.fovDegrees = 45;
 
 const orbit = new OrbitControls(camera, canvas);
 orbit.enableDamping = true;

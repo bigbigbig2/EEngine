@@ -26,7 +26,7 @@ const canvas = element<HTMLCanvasElement>("viewport");
 
 const scene = new Scene();
 const camera = new PerspectiveCamera();
-camera.fovDegrees = 55;
+camera.fovDegrees = 45;
 camera.near = 0.05;
 camera.far = 500;
 const orbit = new OrbitControls(camera, canvas);

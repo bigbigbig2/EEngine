@@ -14,7 +14,7 @@ export const SUN_IRRADIANCE = [1.04, 1.48, 1.6] as const;
 export const MESA_CAMERA = Object.freeze({
   position: Object.freeze({ x: 4.4, y: 2.6, z: 7.2 }),
   target: Object.freeze({ x: 0, y: 0.5, z: 0.25 }),
-  fovDegrees: 60,
+  fovDegrees: 45,
   near: 0.1,
   far: 500
 });

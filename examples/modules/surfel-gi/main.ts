@@ -12,7 +12,7 @@ const phase = document.getElementById("phase")!;
 const camera = new PerspectiveCamera();
 camera.near = 0.05;
 camera.far = 150;
-camera.fovDegrees = 52;
+camera.fovDegrees = 45;
 camera.position.set(0, 2.7, 10.5);
 camera.lookAt({ x: 0, y: 2, z: 0 });
 const orbit = new OrbitControls(camera, canvas);

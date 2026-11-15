@@ -27,7 +27,7 @@ const { scene, meshCount, updateTarget } = createSssrScene();
 const camera = new PerspectiveCamera();
 camera.near = 0.05;
 camera.far = 100;
-camera.fovDegrees = 48;
+camera.fovDegrees = 45;
 camera.position.set(8, 4.2, 11.5);
 camera.lookAt({ x: -0.4, y: 1.35, z: -1.1 });
 camera.update();

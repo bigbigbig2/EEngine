@@ -75,7 +75,7 @@ const fixedExposure = Number(query.get("fixedExposure") ?? 3.2);
 const DEFAULT_CAMERA_POSITION = Object.freeze({ x: 12, y: 11, z: 15 });
 const DEFAULT_CAMERA_TARGET = Object.freeze({ x: 0, y: 1, z: -2 });
 const camera = new PerspectiveCamera();
-camera.fovDegrees = 60;
+camera.fovDegrees = 45;
 camera.near = 0.1;
 camera.far = 500;
 camera.position.set(DEFAULT_CAMERA_POSITION.x, DEFAULT_CAMERA_POSITION.y, DEFAULT_CAMERA_POSITION.z);

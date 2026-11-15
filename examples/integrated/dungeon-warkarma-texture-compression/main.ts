@@ -1097,9 +1097,9 @@ function frameScene(): void {
   if (!framing || !controls || !renderer) return;
   const c = framing.center,
     r = framing.radius;
-  camera.fovDegrees = 60;
-  ui.set("fov", "60");
-  ui.text("fov-value", "60 deg");
+  camera.fovDegrees = 45;
+  ui.set("fov", "45");
+  ui.text("fov-value", "45 deg");
   camera.near = Math.max(0.01, r / 5000);
   camera.far = r * 20;
   const halfFov = Math.atan(Math.tan(Math.PI / 6) * Math.min(1, camera.aspect));
