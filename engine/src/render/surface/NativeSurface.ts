@@ -13,6 +13,7 @@ import type { GraphicsContext } from "../../gpu/GraphicsContext.js";
 import { recordNativeFact } from "../../devtools/NativeScopes.js";
 import { PreparedComputePipeline } from "../../gpu/PreparedPipeline.js";
 import { NATIVE_SURFACE_SEED_WGSL } from "../../shaders/native_surface_seed.js";
+import { NATIVE_SURFACE_RESOLVE_WGSL } from "../../shaders/native_surface_resolve.js";
 import type { FrameGraph } from "../../framegraph/FrameGraph.js";
 import type { ResourceId } from "../../framegraph/ResourceHandle.js";
 import { resolveGpuEncoder } from "../../framegraph/FrameGraph.js";
@@ -102,6 +103,10 @@ export interface NativeSurfaceGraphProducts {
 }
 
 interface RouteState {
+  readonly resolveView?: GPUBuffer;
+  readonly lowPipeline?: GPUComputePipeline;
+  readonly lowGroups?: readonly GPUBindGroup[];
+  readonly resolveGroup?: GPUBindGroup;
   readonly pipeline: GPUComputePipeline;
   readonly groups: readonly GPUBindGroup[];
   readonly constants: GPUBuffer;
@@ -140,6 +145,7 @@ interface ExtentState {
 /** Storage depends on extent/code, while frame products are late-bound. References
  * include submitted binding snapshots until their actual completion fences. */
 interface ExtentAllocation {
+  readonly lowColor?: GPUTexture;
   readonly borrowedDirectional: boolean;
   readonly directionalSettings?: GPUBuffer;
   readonly ownedDirectional?: GPUTexture;
@@ -151,7 +157,7 @@ interface ExtentAllocation {
   readonly settings: GPUBuffer;
   readonly shadingView: GPUBuffer;
   readonly resources: GPUBuffer[];
-  readonly routeBuffers: ReadonlyArray<Readonly<{ constants: GPUBuffer; inputs: GPUBuffer }>>;
+  readonly routeBuffers: ReadonlyArray<Readonly<{ constants: GPUBuffer; inputs: GPUBuffer; resolveView?: GPUBuffer }>>;
   readonly ownedHdr: GPUTexture | null;
   references: number;
 }
@@ -165,6 +171,7 @@ interface ExtentAllocation {
  * pipelines, groups and scratch. Resize/rebind retires against the last fence.
  */
 export class NativeSurface {
+  private resolvePipeline?: PreparedComputePipeline;
   private readonly seedPipeline?: PreparedComputePipeline;
   private readonly bindGroups = new GpuBindGroupCache();
   readonly tiles: NativeExecutionTiles;
@@ -180,6 +187,17 @@ export class NativeSurface {
     }
   }
   private async prepareDirectionalPipelines(publication: GpuNativeMaterialPublication): Promise<void> {
+    if (publication.bins.some((bin) => bin.lowRate)) {
+      this.resolvePipeline ??= new PreparedComputePipeline(this.device, {
+        label: "NativeSurface/2x2 resolve",
+        layout: "auto",
+        compute: {
+          module: this.device.createShaderModule({ code: NATIVE_SURFACE_RESOLVE_WGSL }),
+          entryPoint: "main"
+        }
+      });
+      await this.resolvePipeline.prepare();
+    }
     for (const profile of publication.opaqueDirectionalProfiles) {
       await this.directional.prepare(profile.filter, profile.clouds);
     }
@@ -333,6 +351,7 @@ export class NativeSurface {
     for (const allocation of allocations) {
       total += allocation.width * allocation.height * Number(allocation.ownedHdr !== null) * 8;
       total += allocation.ownedDirectional ? allocation.width * allocation.height * 16 : 0;
+      total += allocation.lowColor ? Math.ceil(allocation.width / 2) * Math.ceil(allocation.height / 2) * 8 : 0;
       total += allocation.resources.reduce((bytes, buffer) => bytes + buffer.size, 0);
     }
     return total + this.tiles.allocatedBytes;
@@ -727,7 +746,7 @@ export class NativeSurface {
     ) {
       throw new RangeError("Native reflection receiver requires the complete writable viewport");
     }
-    const compact = frame.publication.bins.length > 1;
+    const compact = frame.publication.bins.length > 1 || frame.publication.bins.some((bin) => bin.lowRate);
     const settingsBytes = NATIVE_SURFACE_SETTINGS_BYTES;
     if (
       settingsBytes > this.device.limits.maxUniformBufferBindingSize ||
@@ -938,6 +957,7 @@ export class NativeSurface {
     let allocation: ExtentAllocation | null = previous;
     let hdr: GPUTexture | null = null;
     let ownedDirectional: GPUTexture | undefined;
+    let lowColor = previous?.lowColor;
     const buffer = (size: number, values?: Uint32Array): GPUBuffer => {
       const result = this.device.createBuffer({
         label: "NativeSurface/frame uniforms",
@@ -989,6 +1009,16 @@ export class NativeSurface {
         });
       if (previous === null && hdr !== frame.output) {
         this.track(hdr, "texture", frame.width * frame.height * 8);
+      }
+      if (!lowColor && bins.plan.lowRate) {
+        lowColor = this.device.createTexture({
+          label: "NativeSurface/LowRateColor",
+          size: [Math.ceil(frame.width / 2), Math.ceil(frame.height / 2)],
+          format: "rgba16float",
+          usage: GPUTextureUsage.STORAGE_BINDING | GPUTextureUsage.TEXTURE_BINDING |
+            GPUTextureUsage.RENDER_ATTACHMENT
+        });
+        this.track(lowColor, "texture", Math.ceil(frame.width / 2) * Math.ceil(frame.height / 2) * 8);
       }
       const geometryEntries: GPUBindGroupEntry[] = [
         { binding: 0, resource: { buffer: settings } },
@@ -1075,7 +1105,38 @@ export class NativeSurface {
             entries: route.materialEntries
           })
         ];
+        let lowGroups: GPUBindGroup[] | undefined;
+        let resolveGroup: GPUBindGroup | undefined;
+        let resolveView: GPUBuffer | undefined;
+        if (pipeline.lowRatePipeline) {
+          lowGroups = [...groups];
+          lowGroups[0] = this.bindGroups.create(this.device, {
+            layout: pipeline.layouts[0]!,
+            entries: geometryEntries
+              .filter((entry) => descriptor.groups[0]!.some((expected) => expected.binding === entry.binding))
+              .map((entry) => entry.binding === 7
+                ? { binding: 7, resource: createNativeTextureView(lowColor!) }
+                : entry)
+          });
+          // The existing route uniform begins with bin; resolve uses a separate
+          // immutable extent/route record, allocated only with a real consumer.
+          resolveView = previous?.routeBuffers[bin]?.resolveView ??
+            buffer(16, new Uint32Array([frame.width, frame.height, bin, 0]));
+          resolveGroup = this.bindGroups.create(this.device, {
+            layout: this.resolvePipeline!.requirePrepared().getBindGroupLayout(0),
+            entries: [
+              { binding: 0, resource: { buffer: bins.queue! } },
+              { binding: 1, resource: createNativeTextureView(lowColor!) },
+              { binding: 2, resource: createNativeTextureView(hdr!) },
+              { binding: 3, resource: { buffer: resolveView } }
+            ]
+          });
+        }
         routes.push({
+          lowPipeline: pipeline.lowRatePipeline,
+          lowGroups,
+          resolveGroup,
+          resolveView,
           pipeline: pipeline.pipeline,
           groups,
           constants,
@@ -1091,6 +1152,7 @@ export class NativeSurface {
         });
       });
       allocation ??= {
+        lowColor,
         borrowedDirectional: frame.directional !== undefined,
         directionalSettings,
         ownedDirectional,
@@ -1102,7 +1164,7 @@ export class NativeSurface {
         settings,
         shadingView,
         resources,
-        routeBuffers: routes.map(({ constants, inputs }) => ({ constants, inputs })),
+        routeBuffers: routes.map(({ constants, inputs, resolveView }) => ({ constants, inputs, resolveView })),
         ownedHdr: frame.output === undefined ? hdr : null,
         references: 0
       };
@@ -1148,6 +1210,9 @@ export class NativeSurface {
       resources.forEach((resource) => this.releaseResource(resource));
       if (ownedDirectional) {
         this.releaseResource(ownedDirectional);
+      }
+      if (lowColor) {
+        this.releaseResource(lowColor);
       }
       throw error;
     }
@@ -1231,6 +1296,18 @@ export class NativeSurface {
       });
       initialize.end();
     }
+    if (state.allocation.lowColor) {
+      const initializeLow = beginNativeRenderPass(encoder, 192, {
+        label: "NativeSurface/LowRateColor validity reset",
+        colorAttachments: [{
+          view: createNativeTextureView(state.allocation.lowColor),
+          loadOp: "clear",
+          storeOp: "store",
+          clearValue: { r: 0, g: 0, b: 0, a: 0 }
+        }]
+      });
+      initializeLow.end();
+    }
     if (state.seedGroup) {
       const seedPass = beginNativeComputePass(encoder, 191, { label: "NativeSurface/full pixel Seed" });
       seedPass.setPipeline(this.seedPipeline!.requirePrepared());
@@ -1249,9 +1326,30 @@ export class NativeSurface {
       }
     }
     pass.end();
+    if (state.bins.plan.lowRate) {
+      // Separate passes: the same HDR subresource is never bound for writing
+      // alongside a LowRateColor read/write dependency in a single pass.
+      const lowPass = beginNativeComputePass(encoder, 193, { label: "NativeSurface/2x2 material samples" });
+      for (const [bin, route] of state.routes.entries()) {
+        if (!route.lowPipeline) { continue; }
+        lowPass.setPipeline(route.lowPipeline);
+        route.lowGroups!.forEach((group, index) => lowPass.setBindGroup(index, group));
+        lowPass.dispatchWorkgroupsIndirect(state.bins.queue!, state.bins.indirectOffset(bin, 0, true));
+      }
+      lowPass.end();
+      const resolve = beginNativeComputePass(encoder, 304, { label: "NativeSurface/2x2 resolve" });
+      resolve.setPipeline(this.resolvePipeline!.requirePrepared());
+      for (const [bin, route] of state.routes.entries()) {
+        if (!route.resolveGroup) { continue; }
+        resolve.setBindGroup(0, route.resolveGroup);
+        resolve.dispatchWorkgroupsIndirect(state.bins.queue!, state.bins.indirectOffset(bin, 0, true));
+      }
+      resolve.end();
+    }
     this.encoded = true;
     recordNativeFact(encoder, "surface.programRoutes", state.routes.length);
-    recordNativeFact(encoder, "surface.dispatchCommands", state.routes.length);
+    recordNativeFact(encoder, "surface.dispatchCommands", state.routes.length +
+      state.routes.reduce((count, route) => count + (route.lowPipeline ? 2 : 0), 0));
   }
 
   /** Macro dependency seam; callers declare every upstream product, including provider writes. */
@@ -1398,6 +1496,9 @@ export class NativeSurface {
       if (allocation.ownedDirectional) {
         this.releaseResource(allocation.ownedDirectional);
       }
+      if (allocation.lowColor) {
+        this.releaseResource(allocation.lowColor);
+      }
       allocation.resources.forEach((resource) => this.releaseResource(resource));
     }
   }
@@ -1410,6 +1511,9 @@ export class NativeSurface {
     }
     if (state.allocation.ownedDirectional) {
       resources.push(state.allocation.ownedDirectional);
+    }
+    if (state.allocation.lowColor) {
+      resources.push(state.allocation.lowColor);
     }
     for (const resource of this.state?.allocation === state.allocation ? [] : resources) {
       const handle = this.accountingHandles.get(resource);

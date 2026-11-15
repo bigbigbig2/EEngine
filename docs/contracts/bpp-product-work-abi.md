@@ -8,6 +8,7 @@ verifies:
     - engine/src/gpu/GpuVisibilityKeyAbi.ts
     - engine/src/gpu/FinalPixelAbi.ts
     - engine/src/shaders/native_surface_seed.ts
+    - engine/src/shaders/native_surface_resolve.ts
     - engine/src/gpu/NativePublicationAbi.ts
     - engine/src/render/surface/NativeExecutionBins.ts
     - engine/src/render/reflections/SssrAbi.ts
@@ -26,10 +27,11 @@ verifies:
 | Producer / 唯一 ownership | 产品 / Shape / Usage | 全部直接消费边界 |
 | --- | --- | --- |
 | ViewGeometry / final visibility | `rg32uint W×H`，8P，A/T/C；`depth32float W×H`，4P，A/T/C | ExecutionTiles、VSM demand/depth bounds、HZB、LocalLightWork、Sun、AO、GI Screen、NativeSurface、SSSR depth/finish、Cloud/Fog/Weather、OIT、Temporal/FSR3、Debug；实际边以 Lowering 的 read 为准 |
-| NativeExecutionBins | 每 Route `32B` 元数据 + 每 Tile `12B` key/mask；默认 `R*(32+12T)`，scratch `4*(4+R)`；S/C/indirect | NativeSurface、VSM receiver fused 入口；dense 0/1 Route 无 queue；分类不再写Temporal产品，Finalize 写 count/args，不是 Material Samples compact queue |
+| NativeExecutionBins | 每 Route `32B` 元数据 + 每 Tile `12B` key/mask；默认 `R*(32+12T)`，scratch `4*(4+R)`；S/C/indirect | NativeSurface、VSM receiver fused 入口；dense 0/1 Route 无 queue；分类不再写Temporal产品，Finalize 写 count/args，Exact仍tile mask；M1窄Uniform Unlit域新增8B low tile/16quad掩码，每4tile一个64-lane组，开启时queue=R*(64+20T)、scratch=4*(4+2R) |
 | GpuNativeMaterialPublication | 16B header + 每 material slot 32B directory + f32 constants；S | Native/Bins、coverage raster、transparent routes、WorldRay material leases；slot holes 显式 invalid，原子 publication/fence 保持 |
 | OpaqueDirectionalLightPass | `rgba32float W×H`，16P，S/T/C；96B uniform | NativeSurface；debug 通过 Surface 输出，普通 RGB 为未曝光 Rec709 solar irradiance，A 为 shadow，debug A=-1；M2 必须拆除 debug 数值别名后才能改格式 |
 | NativeSurface | HDR `rgba16float W×H`，8P，S/T/A/C；background clear 后互斥 winner routes 写入 | SSSR opaque input、EnvironmentResolve、FSR3/bypass、Debug；无其他完整材质 owner |
+| NativeSurface LowRateColor / Resolve | 仅有合格路由时半率rgba16float，8Q；S/T/A；a=0为本帧无效，Resolve只读取当帧low work并写互斥4点 | full HDR，包括代表点；当前仅严格Uniform Unlit且SSSR关闭，默认Reference无分配 |
 | NativeSurface / SSSR receiver writer | planar packed half vec4：BaseNormal+GGX α、可选 CoatNormal+α、Response、combined Baseline+flags；`P*(16+8L)`，L=1/2；S/C | `sssr_work_prepare` **以及** classify/intersect/temporal/spatial/finish 的 common binding、SSSR Debug；Finish 仍逐 full pixel 消费，不能只迁 workPrepare |
 | NativeTemporalSeed lifetime owner；NativeSurface/full pixel Seed唯一写域 | Seed `rgba32float` 16P、Response `rgba8unorm` 4P、Identity `rgba32uint` ping-pong 32P；S/T/C；共52P+272B view | Seed classify、SSSR current/previous identity 与 motion/response、FSR3 prepare、Temporal Debug；background/unresolved 写完整合法值；M1已迁为一个full-pixel kernel，material shader与Bins不再绑定/写这些输出 |
 | NativeTemporalSeed classify | mask `rgba8unorm W×H`，4P，S/T/C | Environment/OIT final masks、FSR3、Debug；response.z 不是空闲 confidence，现为 opaque/threshold/hashed class；mask.w bit0..4 与 hashed bit5 已占用 |

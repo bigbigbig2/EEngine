@@ -3292,3 +3292,6 @@ P01＋P02联合单元追加：**Reference / Local**，在线读取Wicked MIT `df
 
 
 B++ M1 Seed续作（Local ownership integration）：既有`native_surface_frontend::native_geometry_setup`、`native_resolved_position::primary_surface_position`、`primary_surface_motion`与`native_temporal_seed::{seed_surface,seed_unassigned}`原数学→`native_surface_seed`全像素唯一writer→Temporal/FSR3/SSSR身份消费者；没有新增外部算法或扩大Wicked/AMD adoption。保留全率精确winner、运动/identity、MASK/Hashed与非法/背景写域，非M2廉价重建。真实生产冻结Shader逐字节对照与未覆盖项见[B++执行M1](../implementation/EEngine_Bpp_Implementation_Plan_2026-11-16.md#m1-start)。
+
+
+B++ M1首个低率域（Local执行组织，非上游Software VRS移植）：原Wicked MIT `df44c3db4c4927492bc9c791eac715d98d7ed091`每route tile bank参考→本地Bins Exact mask＋low quad mask/四tile压组→native LowRateColor→Resolve。仅共享严格常量Unlit同primitive quad，未采用论文阈值/纹理近似、AMD variance/copy或改变SSSR算法；上游pin/原函数沿M1启动记录。完整Seed/异常全率边界保留，PBR/SSSR低率尚未采用；真实写域/样本计数和成本只读[B++执行](../implementation/EEngine_Bpp_Implementation_Plan_2026-11-16.md#m1-start)。

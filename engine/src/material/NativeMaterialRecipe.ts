@@ -15,6 +15,14 @@ export interface NativeMaterialRecipe {
 }
 
 export const NATIVE_MATERIAL_RECIPE_VERSION = 1;
+/** Exact output-sharing proof for the first bounded 2x2 profile. PBR lighting
+ * and sampled/varying materials need further screen-space proofs. */
+export function nativeUniformUnlitEligible(recipe: NativeMaterialRecipe | undefined, unlit: boolean): boolean {
+  return unlit && recipe !== undefined && recipe.geometryNeeds === 0 &&
+    recipe.gradientNeeds === 0 &&
+    (recipe.features & ~NATIVE_MATERIAL_RECIPE_FEATURE.UniformMaterial) === 0 &&
+    (recipe.features & NATIVE_MATERIAL_RECIPE_FEATURE.UniformMaterial) !== 0;
+}
 export const NATIVE_MATERIAL_RECIPE_FEATURE = Object.freeze({
   Texture: 1 << 0,
   Product: 1 << 1,

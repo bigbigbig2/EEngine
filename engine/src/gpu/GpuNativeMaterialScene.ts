@@ -1,4 +1,5 @@
 import { sameAlphaHash } from "../material/AlphaHash.js";
+import { nativeUniformUnlitEligible } from "../material/NativeMaterialRecipe.js";
 import { nativeTransparencyDescriptor } from "../shaders/native_transparency.js";
 import type { AmbientOcclusionConsumer } from "../render/ao/AmbientOcclusionSettings.js";
 import type { VsmFilterMode } from "./GpuVsmFilterAbi.js";
@@ -1100,6 +1101,12 @@ export class GpuNativeMaterialScene {
       Map<string, ReturnType<typeof nativeSurfacePublicationDescriptors>>
     >();
     const complete: NativeMaterialPublicationSource[] = [];
+    const allowLowRate = (source: NativeMaterialPublicationSource, index: number): boolean =>
+      this.graphics.materialQuality !== "Reference" && !this.surfaceDiagnostic && !bootstrap &&
+      this.graphics.diagnosticExperiment.nativeCostSlice === undefined && reflections === "off" &&
+      !source.raster?.alphaMask && !source.raster?.alphaHash &&
+      nativeUniformUnlitEligible(source.program.recipe, this.materialProfiles[index]!.unlit);
+    const compact = binKeys.size > 1 || routedSources.some(allowLowRate);
     sliceAt = performance.now();
     for (let index = 0; index < routedSources.length; index++) {
       if (index !== 0 && performance.now() - sliceAt >= 2) {
@@ -1142,7 +1149,8 @@ export class GpuNativeMaterialScene {
       const profile: NativeSurfaceShaderProfile = {
         diagnostic: this.surfaceDiagnostic,
         bootstrap,
-        compact: binKeys.size > 1,
+        compact,
+        allowLowRate: allowLowRate(source, index),
         clouds: this.clouds,
         reflections,
         unlit: this.materialProfiles[index]!.unlit,

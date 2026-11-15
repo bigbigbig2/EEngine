@@ -74,6 +74,7 @@ export interface NativeMaterialPublishedEntry {
 }
 
 export interface NativeMaterialExecutionBin {
+  readonly lowRate?: boolean;
   readonly programIndex: number;
   readonly bindingSet: number;
 }
@@ -477,7 +478,8 @@ export class GpuNativeMaterialPublication {
         if (executionBin === undefined) {
           executionBin = bins.length;
           binIndices.set(binKey, executionBin);
-          bins.push(Object.freeze({ programIndex, bindingSet: source.bindingSet }));
+          bins.push(Object.freeze({ programIndex, bindingSet: source.bindingSet,
+            ...(source.descriptor.lowRateSource ? { lowRate: true } : {}) }));
         }
         entries[index] = Object.freeze({ ...entries[index]!, programIndex, executionBin });
       });

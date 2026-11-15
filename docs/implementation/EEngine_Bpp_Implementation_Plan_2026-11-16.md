@@ -651,3 +651,16 @@ FrameGraph用独立executionWork依赖保持Bins/VSM fused classifier先于Surfa
 
 
 本单元最终检查：新鲜build:test、完整engine build通过（`.local/validation/bpp-m1-seed-build-final.log`）；`native-execution-bins`真实GPU通过7组tail/multi-route/empty/malformed/stale-generation/2D-indirect与replay（`.local/validation/bpp-m1-seed-bins-final.json`）。一次仅注释修改后的旧build被harness拒绝为stale，保留原件，重建后通过；无算法断言放宽。末尾capability preflight和scope命名调整不改变GPU数学，生产数值证据沿用上述retry2。
+
+
+### M1 紧凑工作首个合法域（2026-11-16，局部单元）
+
+同一native后端新增不可变`materialQuality: Reference/Balanced/Performance`；默认Reference，后两档当前仅开放严格Uniform Unlit、无geometry/gradient/texture/dynamic/view/nonlocal/coverage依赖的路由，必须四点最终VisibilityKey完全一致、generation/route合法且quad完整在界内。反射开启、bootstrap、diagnostic/cost slice仍Exact；这是**首个数学可证明域，不是完整Balanced PBR资格**，不会冒称完成设计的纹理/PBR降率。
+
+Bins原allocation内保留Exact 12B tile mask，增加low 8B tile+16bit quad mask和32B indirect header；四个low tile压成一个64-lane组（每tile16代表点），每route两类实际indirect。Exact掩码剥离全部4个low-owned pixels，边界/异构/不合格继续Exact。Low材质在真实左上代表点恢复winner与足迹，写半率LowRateColor；独立Resolve根据当帧low work覆盖全部4点，包括代表点，不读HDR。无效winner通过LowRateColor.a=0保持初始化HDR，不读取上帧残留。Seed仍由已交付全像素唯一writer负责。VSM fused仍先完整每像素需求，再做材质分类，不降VSM工作。
+
+Cost/容量：Reference无lowColor/额外header/low队列/dispatch；classify settings由48→64B、shared增加256B与统一low开关判断是当前明确税，不称Reference零税或默认优化。启用low时queue=`R*(64+20*T)`（Exact full-tile capacity与low全tile capacity均有界）、scratch=`4*(4+2R)`、known目录16R，lowColor=`8*ceil(W/2)*ceil(H/2)`；额外clear及2类route命令、Resolve读8B/quad和4×8B HDR写，low每tile最多一次route atomic，额外quad比较/barrier/代表mask循环。最坏100%Exact仍保完整工作，无截断；预先按device buffer/shared/dispatch上界拒绝。低域覆盖不等于省reserved memory，不称该队列已获得性能资格。
+
+实际GPU：组件10组通过，19×13全合格NPOT为54low+31Exact=85次求值，原247次；异构quad与stale全部正确Exact/拒绝，replay每像素唯一writer，4tile/group实际dispatch验证。真实Renderer Balanced为9514 visible→7630Exact+471low=8101 samples、low11 groups，完整三种材质仍渲染。PCF/PCSS和移动与冻结Q0的HDR/Seed/Response/Identity逐字节相等；abort/retry、nearclip、resize193×129通过。证据`.local/validation/bpp-m1-low-{bins-final,production-final2}.json`。22项Recipe/Bins/publication检查、新鲜build:test和完整build通过，build日志`bpp-m1-low-build-final.log`。首轮GPU fixture误用auto-layout的BGL、缺alpha fixture及新增scope301重复失败原件保留，均修正具体原因，未改算法容差。
+
+对照M1：工作组织/LowColor/Resolve已在一个窄合法域连通，尚需昂贵PBR/纹理资格、Receiver选点/异常池/全消费者与反射质量、全场景成本。因此仍不关闭M1，也不启动M2；本次局部闭合提交后继续Receiver，不能将这些难项静默跳过。

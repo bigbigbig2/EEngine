@@ -5,7 +5,7 @@ import {
   snapshotAppearanceTexture
 } from "../../.test-dist/material/AppearanceGraph.js";
 import { compileAppearanceGraph } from "../../.test-dist/material/AppearanceGraphCompiler.js";
-import { NATIVE_MATERIAL_RECIPE_FEATURE as F } from "../../.test-dist/material/NativeMaterialRecipe.js";
+import { NATIVE_MATERIAL_RECIPE_FEATURE as F, nativeUniformUnlitEligible } from "../../.test-dist/material/NativeMaterialRecipe.js";
 import { lowerNativeMaterial } from "../../.test-dist/shaders/native_material.js";
 import { Texture } from "../../.test-dist/texture/Texture.js";
 globalThis.GPUShaderStage = { VERTEX: 1, FRAGMENT: 2, COMPUTE: 4 };
@@ -69,4 +69,17 @@ test("program identity includes neutral-normal proof while live parameters remai
   assert.equal(liveZero.recipe.normalIsGeometric, false);
   assert.notEqual(fixed.key, liveZero.key);
   assert.equal(liveZero.key, liveEdited.key);
+});
+
+
+test("uniform Unlit sharing rejects varying and lit recipes", () => {
+  const graph = new AppearanceGraphBuilder();
+  graph.output("baseColor", graph.constant([0.2, 0.4, 0.8]));
+  const program = lowerNativeMaterial(compileAppearanceGraph(graph.build()));
+  assert.equal(nativeUniformUnlitEligible(program.recipe, true), true);
+  assert.equal(nativeUniformUnlitEligible(program.recipe, false), false);
+  for (const bit of [F.Texture, F.Dynamic, F.View, F.Nonlocal, F.Mask, F.Hashed, F.VirtualTexture]) {
+    assert.equal(nativeUniformUnlitEligible({ ...program.recipe, features: program.recipe.features | bit }, true), false);
+  }
+  assert.equal(nativeUniformUnlitEligible({ ...program.recipe, geometryNeeds: 2 }, true), false);
 });

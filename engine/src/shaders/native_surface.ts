@@ -47,7 +47,7 @@ import {
 } from "./specular_ambient_occlusion.js";
 import { NATIVE_SURFACE_OCCLUSION_WGSL } from "./surface_occlusion.js";
 import { atmosphereRuntimeWgsl } from "./atmosphere/runtime.js";
-import { NATIVE_GEOMETRY_INPUT } from "../material/NativeMaterialRecipe.js";
+import { NATIVE_GEOMETRY_INPUT, nativeUniformUnlitEligible } from "../material/NativeMaterialRecipe.js";
 
 import {
   nativeSurfacePhysicalSunLayoutEntries,
@@ -58,6 +58,9 @@ import {
 export type NativeSurfaceCostSlice = "A" | "B0" | "B" | "C" | "D" | "E" | "F" | "G" | "Q0" | "K";
 
 export interface NativeSurfaceShaderProfile {
+  /** Internal physical work class, never an independent production backend. */
+  readonly lowRate?: boolean;
+  readonly allowLowRate?: boolean;
   readonly diagnostic?: boolean;
   readonly virtualTextures?: boolean;
   /** Lightweight first-frame Surface. It keeps the complete material ABI and
@@ -167,6 +170,11 @@ export function nativeSurfaceDescriptor(
   materialLayout: readonly GPUBindGroupLayoutEntry[],
   profile: NativeSurfaceShaderProfile
 ): AppearanceProgramDescriptor {
+  if (profile.allowLowRate && (!profile.compact || !nativeUniformUnlitEligible(program.recipe, profile.unlit) ||
+      profile.diagnostic || isSssrProfile(profile.reflections) || profile.bootstrap ||
+      (profile.costSlice !== undefined && profile.costSlice !== "G"))) {
+    throw new Error("2x2 Surface requires the complete Uniform Unlit proof and compact work");
+  }
   if (profile.bootstrap && profile.diagnostic) {
     throw new Error("Bootstrap Surface cannot publish the diagnostic shader profile");
   }
@@ -178,6 +186,7 @@ export function nativeSurfaceDescriptor(
   }
   const cornerFields = completion ? [...completion[1]!.matchAll(/: GeometryCorners,/g)].length : 0;
   return {
+    ...(profile.allowLowRate ? { lowRateSource: nativeSurfaceWgsl(program, { ...profile, lowRate: true }) } : {}),
     ...(profile.finalPixel && profile.physicalSun && !profile.unlit && !profile.forward && !profile.bootstrap
       ? { opaqueDirectional: { filter: profile.vsmFilter ?? "stable-pcf", clouds: !!profile.clouds } }
       : {}),
@@ -774,7 +783,31 @@ export function nativeSurfaceWgsl(
 `
       : "";
   const sharedCachePopulate = "  let cache_slot = select(0xffffffffu, 0u, tile_broadcast);";
-  const pixelSelection = profile.compact
+  const pixelSelection = profile.lowRate
+    ? /* wgsl */ `
+  let record = native_tiles[route.x * 8u + 7u];
+  let tile_work = (group.y * groups.x + group.x) * 4u + lane / 16u;
+  let valid_tile = tile_work < native_tiles[record + 1u];
+  let address = native_tiles[record] + tile_work * 2u;
+  var tile = 0u;
+  var quad_mask = 0u;
+  if (valid_tile) {
+    tile = native_tiles[address];
+    quad_mask = native_tiles[address + 1u];
+  }
+  let quad = lane % 16u;
+  let tiles_x = (settings.dimensions.x + 7u) / 8u;
+  let pixel = vec2u((tile % tiles_x) * 8u + (quad % 4u) * 2u,
+    (tile / tiles_x) * 8u + (quad / 4u) * 2u);
+  let lane_active = valid_tile && (quad_mask & (1u << quad)) != 0u;
+  let tile_broadcast = false;
+  let cache_slot = 0xffffffffu;
+  var lane_key = EENGINE_VISIBILITY_KEY_EMPTY;
+  if (lane_active) {
+    lane_key = textureLoad(visibility, vec2i(pixel), 0).xy;
+  }
+`
+    : profile.compact
     ? /* wgsl */ `
   let record = (route.x + route.z) * 8u;
   let work_index = group.y * groups.x + group.x;
@@ -1119,7 +1152,7 @@ ${vsmDebug}
   }
   if settings.source_payload.z >= ${NATIVE_SURFACE_DEBUG_MODE.baseColor}u && settings.source_payload.z <= ${NATIVE_SURFACE_DEBUG_MODE.roughness}u { output_radiance = native_surface_debug_rgb; }
   textureStore(hdr, vec2i(pixel), vec4f(output_radiance, diagnostic_alpha));`
-      : "textureStore(hdr, vec2i(pixel), vec4f(output_radiance, 1.0));"
+      : `textureStore(hdr, vec2i(pixel${profile.lowRate ? " / 2u" : ""}), vec4f(output_radiance, 1.0));`
   }
   ${reactiveWrite}
 }

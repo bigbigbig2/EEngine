@@ -219,3 +219,15 @@ test("rejected completion fences still release bin ownership and device loss sto
   await Promise.resolve();
   assert.throws(() => dense.encode({}), /not ready/);
 });
+
+
+test("low work has full exact capacity and separate bounded tile masks", () => {
+  const plan = planNativeExecutionBins(limits, options(1, { bins: [{ programIndex: 0, bindingSet: 0, lowRate: true }] }));
+  const tiles = 240 * 135;
+  assert.equal(plan.mode, "compact");
+  assert.equal(plan.queueBytes, 64 + tiles * 20);
+  assert.equal(plan.metadataWords, 16);
+  assert.equal(plan.lowDataWord, 16 + tiles * 3);
+  assert.equal(plan.scratchBytes, 24);
+  assert.equal(plan.lowRate, true);
+});
