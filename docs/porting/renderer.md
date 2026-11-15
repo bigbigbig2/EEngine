@@ -3289,3 +3289,6 @@ P01＋P02联合单元追加：**Reference / Local**，在线读取Wicked MIT `df
 ### B++ M1 Recipe / Exact输入（2026-11-16，局部单元）
 
 **Reference / Local integration**，未取得整体Software VRS adoption：复读Wicked MIT `df44c3db4c4927492bc9c791eac715d98d7ed091`的`visibility_resolveCS.hlsl::main`、`visibility_shadeCS.hlsl::main`、`visibility_surfaceCS.hlsl::main`，保既有tile/material分层与真实winner/CXY方向，不复制Wave/bindless或新增全率GBuffer；本地`NativeMaterialRecipe`→既有32B publication word6/7→native_surface按需normal/tangent恢复。静态中性normal证明、Program key事实、publication数值版本为Local编译/接线。AMD同pin `c6efa6bf7f2027b3ec94f28578bb5965eabb9e55`/MIT `ffx_sssr_classify_tiles.h::ClassifyTiles`完整mirror/variance/copy/fallback已核对，Receiver与fixed-rate算法尚未切换，不能称完整移植。文件hash/阶段映射与实际验证见[B++ M1启动记录](../implementation/EEngine_Bpp_Implementation_Plan_2026-11-16.md#m1-start)。
+
+
+B++ M1 Seed续作（Local ownership integration）：既有`native_surface_frontend::native_geometry_setup`、`native_resolved_position::primary_surface_position`、`primary_surface_motion`与`native_temporal_seed::{seed_surface,seed_unassigned}`原数学→`native_surface_seed`全像素唯一writer→Temporal/FSR3/SSSR身份消费者；没有新增外部算法或扩大Wicked/AMD adoption。保留全率精确winner、运动/identity、MASK/Hashed与非法/背景写域，非M2廉价重建。真实生产冻结Shader逐字节对照与未覆盖项见[B++执行M1](../implementation/EEngine_Bpp_Implementation_Plan_2026-11-16.md#m1-start)。

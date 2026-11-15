@@ -5,6 +5,7 @@ verifies:
   files:
     - engine/src/material/NativeMaterialRecipe.ts
     - engine/src/shaders/native_surface.ts
+    - engine/src/shaders/native_surface_seed.ts
     - engine/src/gpu/GpuNativeMaterialPublication.ts
     - engine/src/render/program/FrameProgramLowering.ts
     - engine/src/gpu/PipelineCompilationQueue.ts
@@ -634,3 +635,19 @@ Cost Card：目录新增0B，热GPU额外纹理sample/atomics/barriers/dispatch=
 M1整体**未完成**：尚未实现compact Exact/Low调度、全域独立Seed迁移、低率Receiver与异常池、SSSR全部消费者切换、Reference/Balanced画面对照、真实样本减量和净成本。不能把这些视为只欠M5集成，也不因本单元局部GPU通过就标M1通过。下一步继续同一M1，先核定Reference精确合成与Receiver最坏域；不扩大为M2/Sun或M3/GI施工。
 
 本单元最终收口：新鲜`build:test`、13项Recipe/publication定向测试通过；Program key与Unlit flag最终修改后`native-surface-frontend-production`再跑通过（`.local/validation/bpp-m1-recipe-final-gpu.json`，无GPU/browser错误），完整`engine build`通过（`.local/validation/bpp-m1-recipe-build-final.log`）。首轮新增Node fixture缺GPUShaderStage、UV缺coordinateDomain为fixture错误，已修正原因后重跑；不是放宽算法断言。以一个连贯局部单元单独提交，M1整体仍开放。
+
+
+### M1 全像素 Seed 生产单元（2026-11-16，整体仍开放）
+
+以`0d9ee910`为输入继续施工。`native_surface_seed`成为唯一全像素Seed/Response/Identity生产者，由NativeSurface编码，沿用原winner recovery、homogeneous position、primary_surface_motion与identity hash数学；Recipe提供MASK/Hashed coverage事实，不执行Material Evaluate或纹理采样。背景、未分配、非法generation/geometry、无效插值均写完整合法值。旧material Shader内Seed调用、Bins背景写绑定与Tiles空场景Seed入口退休；Temporal仍拥有52P+272B分配、提交角色和history生命周期，不新增history或全率GBuffer。
+
+FrameGraph用独立executionWork依赖保持Bins/VSM fused classifier先于Surface，Seed不再充当隐式队列依赖。Surface预编译独立Seed管线，绑定随同原extent/相机/geometry/publication身份复用及fence退休；不增加submit、CPU readback或每材质命令。每View完整域8×8 dispatch，NPOT界外拒绝；创建shader/resource前核定3 storage textures及8 storage buffers。scope191单列全率Seed，scope193仅材质工作，不再可直接与M0的含Seed旧scope193比较。
+
+**Cost Card**：新增持久/瞬态产品0B，所有Temporal写仍为36P B/frame；额外1 dispatch、全率Visibility读取8P，position-only triangle恢复/插值/实例与publication随机读取是明确ADD（原材质同像素仍需恢复，当前存在重复几何成本）。删除材质内部Seed计算/3输出绑定及Bins背景stores/3输出绑定，不称净提速。当前不做刚体/静态简化，不把这笔ADD算作M2已删除；实际GPU P50/P95留M1工作/Receiver闭包配对，不能凭oracle运行时间声明性能。
+
+验证：新鲜build:test、Recipe/Bins定向10项通过；真实`native-surface-frontend-production`通过，PCF/PCSS和相机移动下HDR/Seed/Response/Identity逐字节一致，真实生产abort/retry、nearclip、NPOT通过。原件`.local/validation/bpp-m1-seed-production-retry2.json`。冻结Shader原对照使用production宿主不再适用，因此将pre-migration host固定于`0d9ee910`的test-only reference，并独立初始化背景Seed；数值断言未更改，生产无旧ABI桥。第一次执行工作使用未写入transient token导致FG失败、随后漏预编译与对照宿主ABI失败原件保留；不追认为通过。
+
+**逐项复查**：本单元已闭合M1第3项的全率Seed前置；Recipe已完成。Exact/Low compact工作、LowRateColor/Resolve、低率Receiver/异常池及全部SSSR消费、三档质量/真实样本/场景与整帧净成本仍未完成，M1不关闭、不进入M2。此提交仅为可验证局部单元，不把难项改成可随意跳过的集成欠项。
+
+
+本单元最终检查：新鲜build:test、完整engine build通过（`.local/validation/bpp-m1-seed-build-final.log`）；`native-execution-bins`真实GPU通过7组tail/multi-route/empty/malformed/stale-generation/2D-indirect与replay（`.local/validation/bpp-m1-seed-bins-final.json`）。一次仅注释修改后的旧build被harness拒绝为stale，保留原件，重建后通过；无算法断言放宽。末尾capability preflight和scope命名调整不改变GPU数学，生产数值证据沿用上述retry2。

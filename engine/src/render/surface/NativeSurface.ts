@@ -11,6 +11,8 @@ import { GpuBindGroupCache } from "../../gpu/GpuBindGroupResourceCache.js";
 import type { ResourceHandle } from "../../gpu/ResourceAccounting.js";
 import type { GraphicsContext } from "../../gpu/GraphicsContext.js";
 import { recordNativeFact } from "../../devtools/NativeScopes.js";
+import { PreparedComputePipeline } from "../../gpu/PreparedPipeline.js";
+import { NATIVE_SURFACE_SEED_WGSL } from "../../shaders/native_surface_seed.js";
 import type { FrameGraph } from "../../framegraph/FrameGraph.js";
 import type { ResourceId } from "../../framegraph/ResourceHandle.js";
 import { resolveGpuEncoder } from "../../framegraph/FrameGraph.js";
@@ -108,6 +110,7 @@ interface RouteState {
 }
 
 interface ExtentState {
+  readonly seedGroup?: GPUBindGroup;
   readonly geometry: NativeSurfaceGeometry;
   readonly visibility: GPUTexture;
   readonly directional?: GPUTexture;
@@ -162,17 +165,16 @@ interface ExtentAllocation {
  * pipelines, groups and scratch. Resize/rebind retires against the last fence.
  */
 export class NativeSurface {
+  private readonly seedPipeline?: PreparedComputePipeline;
   private readonly bindGroups = new GpuBindGroupCache();
   readonly tiles: NativeExecutionTiles;
   readonly directional: OpaqueDirectionalLightPass;
   private directionalEncoded = false;
   get ready(): Promise<void> {
-    return this.tiles.ready;
+    return Promise.all([this.tiles.ready, this.seedPipeline?.prepare()]).then(() => undefined);
   }
   async preparePipelines(background: boolean, publication?: GpuNativeMaterialPublication): Promise<void> {
-    if (background) {
-      await this.ready;
-    }
+    await this.ready;
     if (publication) {
       await this.prepareDirectionalPipelines(publication);
     }
@@ -211,9 +213,18 @@ export class NativeSurface {
     programs?: NativeSurface
   ) {
     if (finalPixel) {
-      if (!reactive || device.limits.maxStorageTexturesPerShaderStage < 4) {
-        throw new RangeError("Final Pixel requires HDR and all three Temporal products");
+      if (!reactive || device.limits.maxStorageTexturesPerShaderStage < 3 ||
+          device.limits.maxStorageBuffersPerShaderStage < 8) {
+        throw new RangeError("Full pixel Seed requires three storage textures and eight storage buffers");
       }
+      this.seedPipeline = programs?.seedPipeline ?? new PreparedComputePipeline(device, {
+        label: "NativeSurface/full pixel Seed",
+        layout: "auto",
+        compute: {
+          module: device.createShaderModule({ code: NATIVE_SURFACE_SEED_WGSL }),
+          entryPoint: "main"
+        }
+      });
     }
     this.tiles = new NativeExecutionTiles(device, finalPixel, graphics, programs?.tiles);
     this.directional = new OpaqueDirectionalLightPass(device);
@@ -396,8 +407,7 @@ export class NativeSurface {
       completion: frame.geometry.completion,
       instances: frame.geometry.instances,
       generation: frame.generation,
-      generationSource: frame.generationSource,
-      temporal: frame.temporal ? { ...frame.temporal, response: frame.reactive! } : undefined
+      generationSource: frame.generationSource
     };
   }
 
@@ -744,8 +754,7 @@ export class NativeSurface {
         4,
         5,
         7,
-        ...(this.reactive ? [8] : []),
-        ...(this.finalPixel ? [3, 6, 9] : []),
+        ...(this.reactive && !this.finalPixel ? [8] : []),
         11,
         12,
         13,
@@ -786,11 +795,8 @@ export class NativeSurface {
       if (
         geometry.find((entry) => entry.binding === 5)?.texture?.sampleType !== "uint" ||
         geometry.find((entry) => entry.binding === 7)?.storageTexture?.format !== "rgba16float" ||
-        (this.reactive &&
-          geometry.find((entry) => entry.binding === 8)?.storageTexture?.format !== "rgba8unorm") ||
-        (this.finalPixel &&
-          (geometry.find((entry) => entry.binding === 6)?.storageTexture?.format !== "rgba32float" ||
-            geometry.find((entry) => entry.binding === 9)?.storageTexture?.format !== "rgba32uint"))
+        (this.reactive && !this.finalPixel &&
+          geometry.find((entry) => entry.binding === 8)?.storageTexture?.format !== "rgba8unorm")
       ) {
         throw new Error("NativeSurface native image bindings do not match winner/HDR/reactive formats");
       }
@@ -1005,6 +1011,15 @@ export class NativeSurface {
       frame.geometry.banks.forEach((bank, index) =>
         geometryEntries.push({ binding: 11 + index, resource: { buffer: bank } })
       );
+      const seedGroup = frame.temporal
+        ? this.bindGroups.create(this.device, {
+            layout: this.seedPipeline!.requirePrepared().getBindGroupLayout(0),
+            entries: [
+              ...geometryEntries.filter((entry) => entry.binding !== 7),
+              { binding: 15, resource: { buffer: frame.publication.data } }
+            ]
+          })
+        : undefined;
       if (frame.reflections) {
         geometryEntries.push({
           binding: 15,
@@ -1093,6 +1108,7 @@ export class NativeSurface {
       };
       allocation.references++;
       return {
+        seedGroup,
         geometry: frame.geometry,
         visibility: frame.visibility,
         directional,
@@ -1214,6 +1230,13 @@ export class NativeSurface {
         colorAttachments: attachments
       });
       initialize.end();
+    }
+    if (state.seedGroup) {
+      const seedPass = beginNativeComputePass(encoder, 191, { label: "NativeSurface/full pixel Seed" });
+      seedPass.setPipeline(this.seedPipeline!.requirePrepared());
+      seedPass.setBindGroup(0, state.seedGroup);
+      seedPass.dispatchWorkgroups(Math.ceil(state.width / 8), Math.ceil(state.height / 8));
+      seedPass.end();
     }
     const pass = beginNativeComputePass(encoder, 193, { label: "NativeSurface/native winner shading" });
     for (const [bin, route] of state.routes.entries()) {

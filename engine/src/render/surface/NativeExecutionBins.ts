@@ -11,9 +11,8 @@ import {
   NATIVE_EXECUTION_SHARED_BYTES,
   NATIVE_EXECUTION_WORKGROUP_SIZE,
 } from "../../shaders/native_execution_bins.js";
-import { NATIVE_TEMPORAL_SEED_VIEW_BYTES } from "../../gpu/FinalPixelAbi.js";
 
-export function executionLayouts(device: GPUDevice, finalPixel: boolean) {
+export function executionLayouts(_device: GPUDevice, _finalPixel: boolean) {
   const classifyDescriptor: GPUBindGroupLayoutDescriptor = {
     label: "NativeSurface/bins classify layout",
     entries: [
@@ -31,34 +30,6 @@ export function executionLayouts(device: GPUDevice, finalPixel: boolean) {
       })),
     ],
   };
-  if (finalPixel) {
-    if (device.limits.maxStorageTexturesPerShaderStage < 3) {
-      throw new RangeError("Final Pixel bin writer exceeds negotiated storage texture count");
-    }
-    classifyDescriptor.entries = [
-      ...classifyDescriptor.entries,
-      {
-        binding: 8,
-        visibility: GPUShaderStage.COMPUTE,
-        buffer: { type: "uniform", minBindingSize: NATIVE_TEMPORAL_SEED_VIEW_BYTES },
-      },
-      {
-        binding: 9,
-        visibility: GPUShaderStage.COMPUTE,
-        storageTexture: { access: "write-only", format: "rgba32float" },
-      },
-      {
-        binding: 10,
-        visibility: GPUShaderStage.COMPUTE,
-        storageTexture: { access: "write-only", format: "rgba8unorm" },
-      },
-      {
-        binding: 11,
-        visibility: GPUShaderStage.COMPUTE,
-        storageTexture: { access: "write-only", format: "rgba32uint" },
-      },
-    ];
-  }
   const finalizeDescriptor: GPUBindGroupLayoutDescriptor = {
     entries: [
       { binding: 0, visibility: GPUShaderStage.COMPUTE, buffer: { type: "uniform" } },
@@ -84,7 +55,7 @@ export interface NativeExecutionBinsOptions {
   readonly bins: readonly NativeExecutionBin[];
   /** May reduce the dispatch dimension for isolated 2D-dispatch tests. */
   readonly maxWorkgroupsPerDimension?: number;
-  /** V5 prototype: classify writes only pixels not assigned to a native bin. */
+  /** Directory profile; Temporal outputs are owned by the full pixel Seed stage. */
   readonly finalPixel?: boolean;
   readonly window?: readonly [number, number];
 }
@@ -95,12 +66,6 @@ export interface NativeExecutionBinsInputs {
   readonly frameInstances: GPUBuffer;
   readonly materialDirectory: GPUBuffer;
   readonly generation: number;
-  readonly temporal?: {
-    readonly view: GPUBuffer;
-    readonly seed: GPUTextureView;
-    readonly response: GPUTextureView;
-    readonly identity: GPUTextureView;
-  };
 }
 
 export interface NativeExecutionBinsPlan {
@@ -449,9 +414,6 @@ export class NativeExecutionBins {
       throw new Error("Only ready compact native bins have classification bindings");
     }
     this.validateGeneration(inputs.generation);
-    if (this.finalPixel !== (inputs.temporal !== undefined)) {
-      throw new Error("Native bins Seed resources must match the immutable physical profile");
-    }
     if (reusedSettings !== undefined && !this.bindingSettings.has(reusedSettings)) {
       throw new Error("Native bins cannot reuse settings from a released or different owner");
     }
@@ -493,14 +455,6 @@ export class NativeExecutionBins {
           { binding: 5, resource: { buffer: this.knownBins! } },
           { binding: 6, resource: { buffer: this.scratch! } },
           { binding: 7, resource: { buffer: this.queue! } },
-          ...(inputs.temporal
-            ? [
-                { binding: 8, resource: { buffer: inputs.temporal.view } },
-                { binding: 9, resource: inputs.temporal.seed },
-                { binding: 10, resource: inputs.temporal.response },
-                { binding: 11, resource: inputs.temporal.identity },
-              ]
-            : []),
         ],
       });
       const bindings = Object.freeze({ settings, group });

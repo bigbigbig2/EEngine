@@ -227,18 +227,10 @@ function compileSceneGraph(
         completion: frame.job.prepared.execution.refs,
         instances: frame.job.prepared.execution.instances,
         generation: 1,
-        generationSource: frame.job.prepared.execution.refs,
-        temporal: {
-          seed: frame.temporalSeed.frame.seed,
-          response: frame.temporalSeed.frame.response,
-          identity: frame.temporalSeed.frame.identity,
-          viewBuffer: resources.get(seedView) as GPUBuffer
-        }
+        generationSource: frame.job.prepared.execution.refs
       });
   };
-  let tileSeed = seedProducts.seed;
-  let tileResponse = seedProducts.response;
-  let tileIdentity = seedProducts.identity;
+  let executionWork = graph.import_resource("Native execution work", { kind: "opaque" }, owners.surface.tiles);
   if (!plan.products.includes("shadow-demand")) {
     const executionTiles = graph.withStage("visibility", "NativeExecutionBins", () =>
       graph.add("NativeExecutionTiles/classify and publish", tileFrame, (data, resources, context) => {
@@ -249,10 +241,7 @@ function compileSceneGraph(
     executionTiles.read(result.frame.visibilityKey);
     executionTiles.read(result.frame.meshletWork.records);
     executionTiles.read(result.frame.frameInstances);
-    executionTiles.read(seedView);
-    tileSeed = executionTiles.write(seedProducts.seed);
-    tileResponse = executionTiles.write(seedProducts.response);
-    tileIdentity = executionTiles.write(seedProducts.identity);
+    executionWork = executionTiles.write(executionWork);
   }
   const instances = graph.import_resource(
     "scene-instances",
@@ -431,15 +420,15 @@ function compileSceneGraph(
           executionTiles: {
             owner: owners.surface.tiles,
             prepare: (resources: { get(id: ResourceId): unknown }) => prepareExecutionTiles({ bindings }, resources),
-            dependencies: [result.frame.visibilityKey, result.frame.meshletWork.records, result.frame.frameInstances, seedView],
-            outputs: [tileSeed, tileResponse, tileIdentity]
+            dependencies: [result.frame.visibilityKey, result.frame.meshletWork.records, result.frame.frameInstances],
+            outputs: [executionWork]
           }
         }))
       )
     );
     vsmSamplingConstants = demand.samplingConstants;
     if (demand.executionOutputs) {
-      [tileSeed, tileResponse, tileIdentity] = demand.executionOutputs as [ResourceId, ResourceId, ResourceId];
+      [executionWork] = demand.executionOutputs as [ResourceId];
     }
     vsmRequested = demand.demand;
     if (plan.products.includes("shadow-allocation")) {
@@ -1350,13 +1339,11 @@ function compileSceneGraph(
       usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST | GPUBufferUsage.COPY_SRC
     });
   }
-  native.read(tileSeed);
+  native.read(executionWork);
   native.read(seedView);
-  native.read(tileResponse);
-  native.read(tileIdentity);
-  reactive = native.write(tileResponse);
-  seed = native.write(tileSeed);
-  identity = native.write(tileIdentity);
+  reactive = native.write(seedProducts.response);
+  seed = native.write(seedProducts.seed);
+  identity = native.write(seedProducts.identity);
   const temporalPolicy = frameTemporalPolicy(request);
   const temporalDebug =
     request.debugView === RenderDebugViewValue.Velocity ||

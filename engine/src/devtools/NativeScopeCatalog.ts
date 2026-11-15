@@ -514,7 +514,7 @@ export const NATIVE_SCOPE_CATALOG: readonly ScopeDescriptor[] = [
   {
     id: 191,
     owner: "NativeSurface",
-    name: "NativeSurface/encode/compute-1",
+    name: "NativeSurface/full pixel Seed",
     domain: "gpu",
     role: "production",
   },

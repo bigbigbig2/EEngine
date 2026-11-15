@@ -7,6 +7,7 @@ verifies:
     - engine/src/render/program/FrameProgramLowering.ts
     - engine/src/gpu/GpuVisibilityKeyAbi.ts
     - engine/src/gpu/FinalPixelAbi.ts
+    - engine/src/shaders/native_surface_seed.ts
     - engine/src/gpu/NativePublicationAbi.ts
     - engine/src/render/surface/NativeExecutionBins.ts
     - engine/src/render/reflections/SssrAbi.ts
@@ -25,12 +26,12 @@ verifies:
 | Producer / 唯一 ownership | 产品 / Shape / Usage | 全部直接消费边界 |
 | --- | --- | --- |
 | ViewGeometry / final visibility | `rg32uint W×H`，8P，A/T/C；`depth32float W×H`，4P，A/T/C | ExecutionTiles、VSM demand/depth bounds、HZB、LocalLightWork、Sun、AO、GI Screen、NativeSurface、SSSR depth/finish、Cloud/Fog/Weather、OIT、Temporal/FSR3、Debug；实际边以 Lowering 的 read 为准 |
-| NativeExecutionBins | 每 Route `32B` 元数据 + 每 Tile `12B` key/mask；默认 `R*(32+12T)`，scratch `4*(4+R)`；S/C/indirect | NativeSurface、VSM receiver fused 入口；dense 0/1 Route 无 queue；分类只写背景/未分配 Seed，Finalize 写 count/args，不是 Material Samples compact queue |
+| NativeExecutionBins | 每 Route `32B` 元数据 + 每 Tile `12B` key/mask；默认 `R*(32+12T)`，scratch `4*(4+R)`；S/C/indirect | NativeSurface、VSM receiver fused 入口；dense 0/1 Route 无 queue；分类不再写Temporal产品，Finalize 写 count/args，不是 Material Samples compact queue |
 | GpuNativeMaterialPublication | 16B header + 每 material slot 32B directory + f32 constants；S | Native/Bins、coverage raster、transparent routes、WorldRay material leases；slot holes 显式 invalid，原子 publication/fence 保持 |
 | OpaqueDirectionalLightPass | `rgba32float W×H`，16P，S/T/C；96B uniform | NativeSurface；debug 通过 Surface 输出，普通 RGB 为未曝光 Rec709 solar irradiance，A 为 shadow，debug A=-1；M2 必须拆除 debug 数值别名后才能改格式 |
 | NativeSurface | HDR `rgba16float W×H`，8P，S/T/A/C；background clear 后互斥 winner routes 写入 | SSSR opaque input、EnvironmentResolve、FSR3/bypass、Debug；无其他完整材质 owner |
 | NativeSurface / SSSR receiver writer | planar packed half vec4：BaseNormal+GGX α、可选 CoatNormal+α、Response、combined Baseline+flags；`P*(16+8L)`，L=1/2；S/C | `sssr_work_prepare` **以及** classify/intersect/temporal/spatial/finish 的 common binding、SSSR Debug；Finish 仍逐 full pixel 消费，不能只迁 workPrepare |
-| NativeTemporalSeed lifetime owner；Tiles 与 Surface 的互斥写域 | Seed `rgba32float` 16P、Response `rgba8unorm` 4P、Identity `rgba32uint` ping-pong 32P；S/T/C；共52P+272B view | Seed classify、SSSR current/previous identity 与 motion/response、FSR3 prepare、Temporal Debug；background/unresolved 写完整合法值；owner lifetime 不等于所有像素由一个 kernel 写 |
+| NativeTemporalSeed lifetime owner；NativeSurface/full pixel Seed唯一写域 | Seed `rgba32float` 16P、Response `rgba8unorm` 4P、Identity `rgba32uint` ping-pong 32P；S/T/C；共52P+272B view | Seed classify、SSSR current/previous identity 与 motion/response、FSR3 prepare、Temporal Debug；background/unresolved 写完整合法值；M1已迁为一个full-pixel kernel，material shader与Bins不再绑定/写这些输出 |
 | NativeTemporalSeed classify | mask `rgba8unorm W×H`，4P，S/T/C | Environment/OIT final masks、FSR3、Debug；response.z 不是空闲 confidence，现为 opaque/threshold/hashed class；mask.w bit0..4 与 hashed bit5 已占用 |
 | SssrRuntime | `SssrWorkSurface` 24Q×2 history roles，8Q rays；per-lobe radiance/stats 32Q，shared raw/temporal等；full reflected HDR 8P；S/T/C/indirect | WorkPrepare→classify→intersect→prefilter→temporal→spatial→finish，finish 输出交 Environment/FSR3/Debug；低率 Trace 已存在，identity 借 full current/previous 映射 |
 | SurfelGiRenderer / WorldRayScene | WorldRay ray32B/result48B/hit64B，status Hit0/Miss1/Unknown2/Stale3/Fault5；BLAS/TLAS/banks/coverage/immutable leases，S/C | SurfelGiIntegrator inline closest + secondary any-hit + hit material/VT；Exact query/picking 不得改为 proxy；Unknown/Fault 不等于天空 |
@@ -65,7 +66,7 @@ Receiver：低率与 Exact 共享有界 pool；planar 24/32B payload 外另有 f
 
 ## 设备、容量和多 View
 
-资源创建前以**实际 negotiated device**核对 storage textures/buffers、sampled textures、bindings/group、maxBufferSize/storageBinding、workgroup/shared、2D dispatch、texture extents；不能因本机8 storage textures 就默认5-output kernel可移植。现有 Surface full Seed+HDR 已4 outputs，未来第5个输出应切 kernel、buffer 或明确 preflight 拒绝；本轮不悄悄提高引擎最低能力。R8 storage 属已请求 texture-formats-tier1 的能力，不能只看数字 limit；缺 feature 使用明确设计的合法格式或创建前失败。RGBA32F load 使用 unfilterable-float，不要求 float32-filterable。
+资源创建前以**实际 negotiated device**核对 storage textures/buffers、sampled textures、bindings/group、maxBufferSize/storageBinding、workgroup/shared、2D dispatch、texture extents；不能因本机8 storage textures 就默认5-output kernel可移植。M1当前material阶段写HDR一个storage texture，独立Seed阶段写3个storage textures并读8个storage buffers；后续新增输出仍需按每kernel实际资源preflight；本轮不悄悄提高引擎最低能力。R8 storage 属已请求 texture-formats-tier1 的能力，不能只看数字 limit；缺 feature 使用明确设计的合法格式或创建前失败。RGBA32F load 使用 unfilterable-float，不要求 float32-filterable。
 
 本机实际 limits/feature 原件在 M0 artifact，非通用默认。u32 counts/products先验证 safe integer 与0xffffffff；buffer各绑定独立检查；dispatch 超单轴须2D或window，不能截尾。1×1、193×129、全 Exact、多 Route 最坏仍完整。多个 View 的 transient/history **逐 view 相加**，新 View 先算 active+pending+fence-retired peak，预算不满足则明确拒绝/延迟 admission，不偷偷缩率；本轮不承诺固定 View 数或依据4GB猜可用VRAM。
 

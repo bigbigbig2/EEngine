@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
-import { NativeSurface } from "../../.test-dist/render/surface/NativeSurface.js";
+import { NativeSurface } from "./reference/native-surface-host.mjs";
+import { NATIVE_TEMPORAL_BACKGROUND_WGSL } from "../../.test-dist/shaders/native_temporal_seed.js";
 import { GpuNativeMaterialPublication } from "../../.test-dist/gpu/GpuNativeMaterialPublication.js";
 
 export async function createNativeSurfaceCounterfactual(renderer, scene) {
@@ -46,6 +47,11 @@ export async function createNativeSurfaceCounterfactual(renderer, scene) {
   }
   const surface = new NativeSurface(device, true, renderer.graphics, true);
   await surface.ready;
+  const backgroundSeed = await device.createComputePipelineAsync({
+    label: "Reference/initialize unassigned Seed",
+    layout: "auto",
+    compute: { module: device.createShaderModule({ code: NATIVE_TEMPORAL_BACKGROUND_WGSL }), entryPoint: "main" }
+  });
   const owned = [], records = [], completions = [];
   const texture = format => {
     const value = device.createTexture({ size: [384, 224], format,
@@ -105,6 +111,20 @@ export async function createNativeSurfaceCounterfactual(renderer, scene) {
         route.groups[3] = device.createBindGroup({ layout: shadow.program.layouts[3], entries: frame.routes[index].materialEntries });
       }
       surface.tiles.encode(encoder);
+      const initialize = encoder.beginComputePass({ label: "Reference/unassigned Seed" });
+      initialize.setPipeline(backgroundSeed);
+      initialize.setBindGroup(0, device.createBindGroup({
+        layout: backgroundSeed.getBindGroupLayout(0),
+        entries: [
+          { binding: 0, resource: { buffer: frame.temporal.viewBuffer } },
+          { binding: 1, resource: seed.createView() },
+          { binding: 2, resource: response.createView() },
+          { binding: 3, resource: identity.createView() },
+          { binding: 4, resource: frame.visibility.createView() }
+        ]
+      }));
+      initialize.dispatchWorkgroups(Math.ceil(frame.width / 8), Math.ceil(frame.height / 8));
+      initialize.end();
       surface.encode(encoder);
       if (frame.directional) {
         records.push({ name: "r32-shadow", actual: observe(encoder, frame.directional, 16), expected: observe(encoder, referenceShadow, 4) });

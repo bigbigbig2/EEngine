@@ -1,10 +1,7 @@
-import { beginNativeComputePass } from "../../devtools/NativeScopes.js";
-import { PreparedComputePipeline } from "../../gpu/PreparedPipeline.js";
 import { createNativeTextureView } from "../../gpu/GPUTextureDescriptors.js";
 import type { GraphicsContext } from "../../gpu/GraphicsContext.js";
 import type { GpuNativeMaterialPublication } from "../../gpu/GpuNativeMaterialPublication.js";
 import { VIEW_GEOMETRY_CONTROL_OFFSETS } from "../../gpu/ViewGeometryAbi.js";
-import { NATIVE_TEMPORAL_BACKGROUND_WGSL } from "../../shaders/native_temporal_seed.js";
 import { NativeExecutionBins, type NativeExecutionBinsBindings } from "./NativeExecutionBins.js";
 
 export interface NativeExecutionTileFrame {
@@ -16,12 +13,6 @@ export interface NativeExecutionTileFrame {
   readonly instances: GPUBuffer;
   readonly generation: number;
   readonly generationSource?: GPUBuffer;
-  readonly temporal?: {
-    readonly seed: GPUTexture;
-    readonly response: GPUTexture;
-    readonly identity: GPUTexture;
-    readonly viewBuffer: GPUBuffer;
-  };
 }
 
 interface TileAllocation {
@@ -37,7 +28,6 @@ interface TileAllocation {
 interface TileSnapshot {
   readonly allocation: TileAllocation;
   readonly bindings: NativeExecutionBinsBindings | null;
-  readonly emptyGroup?: GPUBindGroup;
   readonly frame: NativeExecutionTileFrame;
 }
 
@@ -48,31 +38,18 @@ export class NativeExecutionTiles {
   private encoded = false;
   private destroyed = false;
   private lastFence: Promise<void> = Promise.resolve();
-  private readonly background?: PreparedComputePipeline;
 
   constructor(
     private readonly device: GPUDevice,
     private readonly finalPixel: boolean,
     private readonly graphics?: GraphicsContext,
-    programs?: NativeExecutionTiles
+    _programs?: NativeExecutionTiles
   ) {
-    if (finalPixel) {
-      this.background =
-        programs?.background ??
-        new PreparedComputePipeline(device, {
-          label: "NativeExecutionTiles/empty Seed",
-          layout: "auto",
-          compute: {
-            module: device.createShaderModule({ code: NATIVE_TEMPORAL_BACKGROUND_WGSL }),
-            entryPoint: "main"
-          }
-        });
-    }
     void device.lost.then(() => this.destroy());
   }
 
   get ready(): Promise<void> {
-    return this.background?.prepare() ?? Promise.resolve();
+    return Promise.resolve();
   }
 
   get prepared(): boolean {
@@ -135,9 +112,6 @@ export class NativeExecutionTiles {
     if (this.destroyed || this.pending) {
       throw new Error("Execution Tile owner is stopped or already prepared");
     }
-    if (this.finalPixel !== (frame.temporal !== undefined)) {
-      throw new Error("Execution Tile Seed profile mismatch");
-    }
     let allocation = this.reusable(frame);
     const created = allocation === null;
     if (!allocation) {
@@ -167,11 +141,7 @@ export class NativeExecutionTiles {
             (entry) =>
               entry.frame.visibility === frame.visibility &&
               entry.frame.completion === frame.completion &&
-              entry.frame.instances === frame.instances &&
-              entry.frame.temporal?.viewBuffer === frame.temporal?.viewBuffer &&
-              entry.frame.temporal?.seed === frame.temporal?.seed &&
-              entry.frame.temporal?.response === frame.temporal?.response &&
-              entry.frame.temporal?.identity === frame.temporal?.identity
+              entry.frame.instances === frame.instances
           )?.bindings ?? null;
         if (bindings === null) {
           bindings = allocation.bins.createBindings(
@@ -180,15 +150,7 @@ export class NativeExecutionTiles {
               meshletWork: frame.completion,
               frameInstances: frame.instances,
               materialDirectory: frame.publication.data,
-              generation: frame.generation,
-              temporal: frame.temporal
-                ? {
-                    view: frame.temporal.viewBuffer,
-                    seed: createNativeTextureView(frame.temporal.seed),
-                    response: createNativeTextureView(frame.temporal.response),
-                    identity: createNativeTextureView(frame.temporal.identity)
-                  }
-                : undefined
+              generation: frame.generation
             },
             allocation.settings
           );
@@ -200,21 +162,8 @@ export class NativeExecutionTiles {
         }
         allocation.bins.updateGeneration(bindings, frame.generation);
       }
-      const emptyGroup =
-        this.finalPixel && allocation.bins.plan.mode === "empty"
-          ? this.device.createBindGroup({
-              layout: this.background!.requirePrepared().getBindGroupLayout(0),
-              entries: [
-                { binding: 0, resource: { buffer: frame.temporal!.viewBuffer } },
-                { binding: 1, resource: createNativeTextureView(frame.temporal!.seed) },
-                { binding: 2, resource: createNativeTextureView(frame.temporal!.response) },
-                { binding: 3, resource: createNativeTextureView(frame.temporal!.identity) },
-                { binding: 4, resource: createNativeTextureView(frame.visibility) }
-              ]
-            })
-          : undefined;
       allocation.references++;
-      this.pending = { allocation, bindings, emptyGroup, frame };
+      this.pending = { allocation, bindings, frame };
       this.encoded = false;
     } catch (error) {
       if (created) {
@@ -231,7 +180,7 @@ export class NativeExecutionTiles {
     if (!this.pending || this.encoded) {
       throw new Error("Execution Tiles require exactly one encoding");
     }
-    const { allocation, bindings, frame, emptyGroup } = this.pending;
+    const { allocation, bindings, frame } = this.pending;
     if (bindings) {
       if (frame.generationSource) {
         encoder.copyBufferToBuffer(
@@ -243,13 +192,6 @@ export class NativeExecutionTiles {
         );
       }
       allocation.bins.encode(encoder, bindings, fused);
-    }
-    if (emptyGroup) {
-      const pass = beginNativeComputePass(encoder, 191, { label: "NativeExecutionTiles/empty Seed" });
-      pass.setPipeline(this.background!.requirePrepared());
-      pass.setBindGroup(0, emptyGroup);
-      pass.dispatchWorkgroups(Math.ceil(frame.width / 8), Math.ceil(frame.height / 8));
-      pass.end();
     }
     this.encoded = true;
   }
