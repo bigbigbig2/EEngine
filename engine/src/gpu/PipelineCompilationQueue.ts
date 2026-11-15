@@ -6,7 +6,7 @@ interface CompileJob {
   readonly priority: number;
 }
 
-interface CompilationRecord {
+export interface CompilationRecord {
   readonly label: string;
   readonly priority: number;
   readonly queuedAt: number;

@@ -1,0 +1,604 @@
+---
+id: implementation/eengine-bpp-frequency-decoupled-2026-11
+state: current
+verifies:
+  files:
+    - engine/src/render/program/FrameProgramLowering.ts
+    - engine/src/gpu/PipelineCompilationQueue.ts
+    - engine/src/devtools/SurfaceAuditMetrics.ts
+    - validation/labs/bistro-cost-map/surface-audit.mjs
+    - validation/labs/bistro-cost-map/bpp-census.mjs
+    - validation/tools/run-bistro-audit.mjs
+    - validation/tools/analyze-bpp-m0.mjs
+baseline: ceb180152bdc6383c0134577dc64fd27e26266a4
+architecture: ../design/EEngine_Bpp_Frequency_Decoupled_Architecture_2026-11-16.md
+---
+
+# EEngine B++ — 详细执行计划与交付闭包
+
+**2026-11-16 · v3.0 · 与《[Frequency-Decoupled Architecture](../design/EEngine_Bpp_Frequency_Decoupled_Architecture_2026-11-16.md)》同时使用**
+
+> 此文是可直接给 Codex 的施工说明。用户本轮明确确认的架构方向为：**GPU-Driven Native Visibility + 软件稀疏/2×2 Material Shading + 按需全率例外 + 低率 Sun/SSSR Receiver + 分级 GI Query/Surfel + 统一 Lighting/Weather/Post**。可以有意牺牲可控的 Q1 图像细节/收敛速度，不允许缩小真实场景、漏实例、破坏查询/Residency/History 正确性。旧 B++ v2.0 不作为施工的优先目标。
+
+## A. 首先给本地 Codex 的总指令
+
+### A.1 执行上下文
+
+1. 在 `D:\code\EEngine` 或当前真实仓库路径工作，不假设某个 Windows 目录存在。**先执行 `git status`, `git rev-parse HEAD`，并读取仓库根与近目录 `AGENTS.md`、`docs/README.md`、当前已实现生产 Owner 及其全部直接消费者**。不要覆盖尚未提交的用户改动。
+2. GitHub 本次核对冻结点为 `ceb180152bdc6383c0134577dc64fd27e26266a4`。若本地更近，请先输出**差异报告**，重新定位已交付的工作，避免重复施工。旧 v2.0、旧设计文档和历史 Benchmark 不能盖过新源码。
+3. 始终使用本仓库 `.agents/skills/` 内的 skill（若有需要）；**不调用外部 skill，不使用子 agent**，按 `AGENTS.md` 的 source/license、生产闭包、测试节奏和 Git 纪律执行。成熟算法应先核对上游可移植闭包；UI/场景/数据不是“为测试方便”可以偷偷删减的部分。
+4. 以本文件的 **M0～M5 六个大模块**为授权工作边界。每个模块内部允许连续重构，直到 Producer→Product→直接 Consumers→ABI/Limits→History/Reset/Abort/Fence→旧代码退役在一个**稳定生产边界**闭合；**不要每改一个函数就完整 Browser Benchmark**，也不要长期保留旧/新两个 Runtime Production Owner。
+5. 本轮交付的是设计与执行蓝图，不等于已获授权自动实施全部 M0～M5。实际 Codex 只执行用户本地明确启动的模块；模块完成停在边界，未经新的执行授权不自动越过。每个稳定模块结束：一次架构审评 + 少量相关 GPU Oracle/必要集成 + 一组真实场景配对，保存失败原件、Cost Card、实测 P50/P95；**停在下一大模块边界**。不要陷入“改策略—负优化—再改策略—微测无止境”的历史步骤二循环。
+6. 新质量档须在代码和报告中显式命名 `Reference / Balanced / Performance`。`Reference` 是**新后端 1×1 控制配置**，不是与新后端并行维护的旧 Renderer；默认目标为 Balanced Native1.0、2×2 合格材质与低率 Sun/SSSR。Performance 可另测 0.8/0.77 内部 Scale + FSR3，但不可与 Native1.0 结果混算。
+7. 若模块已有高风险**执行正确性失败**，必须在本模块修复；若只是**性能目标没有达到预测**，只允许一次有证据的局部修正，仍失败就冻结原因、恢复稳定架构或保留更简单的正确同一后端，**进入下一独立模块**。不要为达到某个 ms 数值无限延期整个重构。
+
+### A.2 统一报告格式（所有大模块）
+
+每个完成的模块只需要一份简洁但可核验的模块报告，包含：
+
+```text
+MODULE          : Mx ...
+BASELINE        : commit + dirty-file inventory + fixture hashes
+SOURCE MAP      : mature reference revision/license/function -> local Owner/ABI
+RETIRED         : deleted old production entrypoints/resources/aliases
+PRODUCTS        : Producer -> Product -> Consumer -> Version/Quality/Extent
+COST CARD       : deleted/new shader work; bytes; samples; atomics; barriers; dispatches
+LIMITS          : GPUDevice limits, max queue/VRAM, overflow and NPOT behavior
+QUALITY         : Reference vs Balanced + ROI/dynamic evidence + accepted deviations
+LIFECYCLE       : prepare/commit/abort/retry/resize/device-loss/multi-view/fence
+GPU PERF        : same-device same-scene GPU P50/P95 and per-Owner, no nested double sum
+CPU/STREAMING   : renderSync/submit/first frame/VT residency if affected
+DECISION        : keep / one justified correction / reject-and-move-on
+DEFERRED        : precise remaining work attached to a later module, no false green
+```
+
+**日常开发不需每 Patch 创建一个报告/大量文档**。模块完成才提交这些信息，最终全部 Integration 跑完由 M5 生成总报告。
+
+### A.3 整体依赖与“不会一直卡一个阶段”的约束
+
+```text
+M0 Source/Cost/Contracts
+  |
+  +-> M1 Sparse NativeSurface + Material Recipe + LowRate SSSR Receiver
+  |       |
+  |       -> M2 LowRate Sun + Cheap Pixel Facts/Temporal + VT Demand
+  |
+  +-> M3 GI Query + Surfel Integrate + LowRate GI Screen
+  |       |
+  |       -> M4 Unified Lighting/Weather/VSM/Reflection physical boundary
+  |                   |
+  +-------------------+--> M5 Post/Radiometry + Runtime + Final Integration
+```
+
+**M3 可以在 M1 之后独立启动**；若 M1 的合格覆盖率不足，先用新代码的 Reference/Exact Material Backend 完成可用 Renderer，然后进入 M3，不需要先耗尽几周在同一条 Software VRS 微架构上。所有模块都应有可独立关停的交付界限。
+
+---
+
+## M0 — 一次性源码冻结、真实成本清点与 ABI 定义
+
+**目标**：不靠拍脑袋决定下一代 Shader。只做一次与本轮有关的 Cost Census，立即给 M1/M2/M3 提供可施工的真实 ABI、测试 Profile、设备限制和是否值得做 Sparse 的上界判断。**M0 不修改 Production Hot Shader 进行性能微调。**
+
+### 交付范围
+
+**① 冻结实际仓库状态与已存在能力**
+
+- 读取 `engine/src/render/program/{FrameProgram,FrameProgramLowering}.ts`, `engine/src/render/surface/{NativeSurface,NativeExecutionBins,NativeExecutionTiles}.ts`、相关 WGSL、`SssrAbi/SssrRuntime/sssr_work_prepare`、Sun Pass、VT、Seed/FSR3、GI Query 与 World Ray、`AGENTS.md`。确认 `master`/工作区新增内容是否已覆盖本方案。
+- 完整对应源/消费表：`Visibility → Bins → NativeSurface → SSSRReceiver → SSSR`, `Visibility → Sun`, `Visibility → GI Screen`, `Surface/Weather/OIT → HDR → FSR3 → Radiometry/Bloom/Present`。指出每个产品的 Buffer/Texture Shape、Storage/Sampled 使用及唯一 Writer。
+- 保留当前 GTX1650Ti 1080p Bistro 23.081ms 附近的已报告参考数；实际基线应在**本地同机固定输入**重新采一份，避免将不同版本/硬件曲线叠加。
+
+**② 仅为决策需要创建/扩展低负担诊断**
+
+最少的 GPU Counter（可在 Debug/Profile 构建或有界统计缓冲中实现）：
+
+| Counter | 解释 | 对哪个决策至关重要 |
+|---|---|---|
+| visiblePixels, validQuads | 当前真实可见域，而非全部屏幕像素 | Sample Reduction 上限 |
+| eligibleQuads.byMaterialRoute | 2×2 的合法比例与 Program Cost 权重 | 是否值得 Sparse |
+| forcedExactByReason | MASK、动态、粗糙度/法线、Depth/Identity 边界、VT Unknown | 是否仅 5% 像素实际可降率 |
+| surfaceWorkExact / surfaceWorkLow | 真正被 Dispatch 的 Material Samples | 防止“只改变分支，却仍全屏派发” |
+| vtWanted/Used/Unknown | 页集、缺页和需求延迟 | 低率 Material 与 Streaming 正确性 |
+| sunReceiverEligible / vsmDirty | Sun 低率潜力/危险页 | Sun 独立收益上界 |
+| sssrReceiverWork / lobeNeeds | 反射真实消费者低率大小与异常点 | 重写 Receiver 的成本资格 |
+| worldQueryRay/status/unknown | GI 精细 Query 与 Missing | GI Proxy 设计 |
+
+不要因“需要精确计数”新增百兆全屏统计 Texture。异步/离线读取诊断，不得对当前帧决策造成 GPU→CPU→GPU Stall。
+
+**③ 固定最少的场景与对照输入**
+
+- **Surface**：Bistro tavern-front 静止/移动、Dungeon 多材质/镜面近景，1920×1080 DPR1 scale1，固定 Material/Light/FSR3/SSSR/AO/Weather 等 Profile。
+- **GI**：Sponza/Cornell/ThinWall/DoorWindow（允许用现有 fixture 名称的等价测试，不重造巨大场景）。
+- **天气**：Weather Valley 的 Golden、Sun Shafts、Valley Fog 需要分别冻结；不把不同预设混作一对。
+- **MASK/Streaming**：Island Tree、VT 冷热/转向后返回，Zorah 仅在其原有大场景容量测试设备可运行时使用；不保证 4GB 显卡能跑全量。
+
+**④ ABI 与 Limits 先行**
+
+制定一页初版 `Product Contract` / `Work ABI`：`resolution, actual coverage, pixelOrigin, route, generation, materialRevision, historyValid, phys units/color/preExposure, ownerLifetime`。检查 Chrome+WebGPU `maxStorageTexturesPerShaderStage`（不可无条件认为 5 个 Storage Texture 可在一个 Kernel 写）、Storage Buffers per Stage、Workgroup Storage、Dispatch Bounds、R8 Storage Usage、FSR3 输入和多 View 上界。
+
+### 关闭标准与明确停止门
+
+- 编译正常；所有影响本模块的仓库工作区变更已登记；成本归因可再现。
+- 输出 M1 三档**0/50/100% 合格覆盖**的 `DELETE/ADD/WORST` 卡：即使理想覆盖也无正收益，**放弃高税 Sparse Queue 变体**而进入 Exact Material Backend；有清楚的多毫秒上界才执行 Sparse 的完整 M1。
+- **最多做一次资格统计和一次设备 Profile 审查**，不以 M0 名义重做一轮耗时的步骤二缓存研究。
+
+---
+
+## M1 — NativeSurface 核心重构：真正减少 Material Samples，并替换 SSSR Receiver
+
+**这是本计划第一个大施工单元。** 不按“先修 128B Setup、再修几十个小热点”的方式实施。目标是把整条 `NativeExecutionBins → Material Shading → HDR/SSSR Receiver → Resolve` 切成新的唯一 Production Ownership；完成一次大模块切换、集中验收。
+
+### 现有必须读取的代码
+
+```text
+engine/src/render/surface/NativeSurface.ts
+engine/src/render/surface/NativeExecutionBins.ts
+engine/src/render/surface/NativeExecutionTiles.ts
+engine/src/shaders/native_surface.ts
+engine/src/shaders/native_surface_frontend.ts
+engine/src/shaders/resident_surface_reader.ts
+engine/src/shaders/native_execution_bins.ts
+engine/src/shaders/native_material.ts
+engine/src/gpu/GpuNativeMaterialPublication.ts
+engine/src/gpu/AppearanceProgramRegistry.ts
+engine/src/gpu/NativeMaterialBindings.ts
+engine/src/render/reflections/{SssrAbi,SssrRuntime,ScreenSpaceReflectionsSettings}.ts
+engine/src/shaders/{sssr_work_prepare,sssr_classify,sssr_intersect,sssr_temporal,sssr_spatial,sssr_composite}.ts
+engine/src/render/program/{FrameProgram,FrameProgramLowering}.ts
+```
+
+### 施工方案（在一个完整 M1 内完成，内部不每 Patch 正式 Benchmark）
+
+**1. 以 Material Compiler 为源头引入 Recipe，不创建运行时 VM**
+
+- 确定每个原生 Program 的 `GeometryNeeds/GradientNeeds`, `NormalMap/Tangent`, `Material Lobe`, `Alpha/MASK/Hashed`, `VT/Sampling/Dynamic Inputs`, `SSSR Base/Coat receiverNeeds`, `ShadingRateEligibility`，通过已有 `GpuNativeMaterialPublication` 编入按 Route 不变的紧凑元数据。
+- 引擎仍然编译成 Native WGSL，绑定只随 Publication/Generation 和真正资源变更重建；不能为每个 Material Instance 发独立 Pass。
+- 可应用旧 v2.0 有用的按需 Tangent、重复 Position 插值清理、压缩长期 Alive Values，但**只将源码降低和可测内部 Material 成本归因，不冒称减少 36 VGPR**。
+
+**2. 替换 Bins 核心调度，为每 Route 生成 Exact/LowRate 两类真实紧凑工作**
+
+- Classify 输入最终 VisibilityKey + Reverse-Z Depth + 当前/上帧必要 Guide + Recipe；8×8 Tile 中 16 个 Quad。每 Quad 对同一实例/材质/稳定几何/历史与贴图高频合法性做判断。
+- LowRate 记录唯一代表真实 Pixel，Exact 记录所有必须独立求值的 Pixel；生成 GPU Indirect Dispatch。工作缓冲有完整全率容量上界，源版本/Material Revision 不匹配必须拒绝或再分类。
+- 若已有 `NativeExecutionBins` 的 8×8 Per-Route 工作队列可以原地表达此语义，应在其内部重构，不新常驻一套全屏 Sort/Hash/Extra Queue。全屏最坏 100% Exact 仍正确且无显存爆炸。
+- 在 `Software VRS Balanced` **真正压缩 Shading Invocations**；如果只让全率线程 early-return，却每 Route 派发相同工作组，则不能作为完成证据。
+
+**3. 新 Native Material/Shading 消费两个 Work Class**
+
+- LowRate 每 Quad 在真实代表 Pixel 上恢复 winner、正确的 `C/X/Y` 纹理足迹、Normal/Tangent/UV、`Material Evaluate`、GGX/IBL/Direct；将该样本写入半率 `LowRateColor`。Exact 对每个异常 Pixel 直接写原全率 HDR。
+- `SurfaceResolve` 写 low-owned Quad 的全部有效 full pixels（包括只写 half color 的代表点），与 Exact 写域互斥；任何旧数据、无效例外不得残留。读 LowRate Sample + Full Depth/Visibility Guide，不发生同一 GPU Pass 读写同一 HDR Subresource 冲突。
+- 初期只支持固定 1×1/2×2 两种 Rate，避免过早开发 2×1、1×2、Checkerboard、复杂 Temporal 大 Cache；这些仅在同一完整后端有证明的需求时补充。
+- **M1 当期必须有全率 Seed 的唯一合法生产者**：由于原 `native_surface.ts::seed_surface` 只在真实 Material Pixel 上执行，新低率 Material 不能遗漏另外 3 个可见像素。M1 内直接实现/迁移一个正确的 Full-Pixel Seed/Identity/Response Writer（允许先复用当前精确 winner/motion 数学，但属于新 Producer 而非旧 Shader 双链），覆盖未被 Material 执行的有效像素与背景。M2 再对它做刚体/静态轻量计算优化。M1 不得用“到 M2 再修”留下 FSR3 History 错误。
+- 保留 Q0 `Reference` 控制：相同生产后端、所有像素 exact；旧 NativeSurface 不保留第二条 Production ABI。
+
+**4. 同步替换 SSSR Receiver Producer 与 Consumer**
+
+- 先用最终 Visibility/Depth/Identity+静态 Recipe 选择 `workWidth×workHeight` 的真实反射接收点，再复用该点完整材质 Sample 的 Base/Coat Normal/Roughness/Response/Baseline；若与 Surface代表点不同，向本次工作集补充有界 Receiver Exception，不重建全屏 Receiver。
+- `SssrAbi`, `sssr_work_prepare`, `SssrRuntime` 及全部 `Classify/Intersect/Temporal/Spatial/Finish` 的索引来源、Range、历史、Debug 全迁移。坚持已优化的 Low-Rate Trace、Prefilter/Reproject 和粗糙度路由，不以改变 Receiver 为由重启整个 SSSR 算法。
+- 旧 `receiverBytes = fullPixels*(16+8*lobes)` 的全率常驻产品必须退休；单独记录新增代表索引/异常的内存量。双 Lobe 主体理论可从 63.28MiB 降到 15.82MiB（未计额外数据），实际 Peak 必须由资源跟踪给出。
+- `sssr_composite.ts::main/reconstruct` 当前逐 full pixel 读 response/baseline，必须同步改成与该 HDR 的真实 Material/Resolve 样本及权重一致；Exact exception payload 和映射容量按全率最坏情况计费。固定 low-rate Trace 不因 Receiver 异常暗改采样率；Reference 精确响应仍须保持。双 Lobe 的47.46MiB仅无异常主体理想差，不能当 worst/peak 保证。
+- 反射必须仍是 `HDR + contribution*(SSR replacement - IBL baseline)` 的合法能量替换，并验证 Base/Coat、High Roughness、镜头运动、极限反射和 Debug Lobe。
+
+**5. 完整 Production 切换并删除旧依赖**
+
+一次性接通 `FrameProgramLowering`, `NativeSurface`, Material Publication, SSSR Owner/History/Debug, `Temporal` 和 VT Feedback 消费接口；让旧 Classify 或旧 SSSR Receiver Writer、过期 Descriptor/Buffer/Legacy Tests 同时退休（测试只迁移必要新语义，不恢复过时 ABI）。本单元暂时沿用 M2 尚未改的 Sun 与 Temporal 成功提交产品，只能存在**一套正确的生产所有权**；不得并行计算旧+新 HDR 再用一个质量开关选择。
+
+### 最少但必须验证的结果
+
+**直接正确性**：8×8/NPOT 193×129/边界 1px、全 Exact、全 Eligible、跨 Material、负缩放、镜像/剪切、Alpha MASK/Hashed、VT 缺页、Debug/Unlit/Lit/Coat/双 Lobe、BindGroup generation、overflow、abort/retry/resize/device loss、HDR 和全部 Seed/Reactive Writer；投影导数在真正样本处与本地 Q0 Oracle 同步。  
+**视觉**：Bistro 静止/移动/近纹理/反射、Dungeon、Island Tree；Q0 vs Balanced 产生可检查的 Material Rate Heatmap、Highlight/Edge/Temporal ROI；不能通过模糊整个最终画面掩盖破碎边缘。
+
+**性能**：至少报告 `eligible pixels %`, `cost-weighted eligibility %`, `material evaluations`, `queue bytes`, `classify/indirect/resolve GPU`, `SSSR Receiver work and Buffer bytes`, `NativeSurface + SSSR + full frame`。必须看到**真实昂贵样本数降低**而非仅 Instr 缩短。GPU/CPU/显存均测；在 RTX2060S 以及可用的 GTX1650Ti 上分别测。
+
+### M1 模块退出机制
+
+- 正确性不合格：定点修复，不得不留下双链/漏消费者。
+- 正确但性能为负：使用 M0 统计辨别是分类、低率执行效率、Resolve 还是质量异常比例。只允许一次有依据的重组。若净收益仍不足/负，先区别是否为**M1 为确保完整 Seed 而临时保留的精确全率几何税**：若 M0/M2 成本卡已经证明其可删除且 M2 是同一轮已授权的后续依赖，可有证据地保留一次稳定的 M1 中间结果进入 M2，并在 M2 关闭时对 M1+M2 做联合净收益裁决；不得在 M1 无限微调。若无可证明的后续删除空间，**停止 Sparse 当前变体**，用同一新 Backend 的 Exact 生产配置或恢复稳定原生产 Commit；**不回到 16-slot/Tile Bitonic/新逆矩阵循环**。GI 模块不被无限阻断。
+- 不能拿单独 SSSR Receiver 节省的 47.46MiB 与 Surface 时间直接相加；只接受闭合整帧净值。
+
+---
+
+## M2 — Low-Rate Sun / Cheap Pixel Facts / VT Demand 频率收敛
+
+**目标**：移除 M1 之后残存的全率 Sun Geometry/VSM 和不必要的完整 Seed 几何恢复；保证真实材质减少样本后，**Temporal 与 Texture Streaming 不成为新的隐含全率 Material Producer**。这是 Surface 的一个大消费者闭包，而不是另开一套 Renderer。
+
+### 主要代码
+
+```text
+engine/src/render/lighting/OpaqueDirectionalLightPass.ts
+engine/src/shaders/{opaque_directional_light,native_surface_lighting,vsm_sampling}.ts
+engine/src/render/vsm/{VsmReceiverDemandPass,VsmGeometryRaster}.ts
+engine/src/render/temporal/NativeTemporalSeed.ts
+engine/src/shaders/{native_temporal_seed,primary_surface_motion,virtual_texture,image_texture_sampling}.ts
+engine/src/gpu/{NativeMaterialBindings,TextureResidency}.ts
+engine/src/render/passes/fsr3/Fsr3UpscalerRuntime.ts
+engine/src/render/program/FrameProgramLowering.ts
+```
+
+### 大模块实现
+
+**1. Physical Sun 低率采样域**
+
+- 确定独立 `SunShadowReceiver` 半率生产还是在 Sparse Material Sample 中直接求 Sun 更省；**只允许一个赢家成为生产 Owner**。判据以真实 VSM Query 次数与整帧净时间为准，不为了“合并 Pass”而重引入巨型 Material Kernel。
+- 低率 Representative 的 WorldPosition、Geometric Normal、Receiver Plane Bias、VSM Page Version 完整正确；接触阴影、薄墙、动态 Caster/MASK、精细 Half-Penumbra 必须选择 Exact Exceptions，避免黑块/漏光。
+- `opaque-directional` 可选紧凑 Shadow 产品，Sun Incident 的 Atmosphere/Cloud 通过同一物理语义查询；使用 `r16float / rg16float / r8unorm + validated storage feature / buffer` 时先真实检查硬件 Format Usage。不能为了 R8 删掉 VSM Debug 或彩色云灭光。完全消除的全率 Sun 产品在 Graph 中退休。
+
+**2. Pixel Facts / Motion 轻量生成**
+
+- 分静态/刚体/形变语义测轻量 `Depth → WorldPosition → Previous clip` 与原赢家 `seed_surface`；需要非均匀缩放和实例历史正确，绝不能简单用 Camera Motion 代替运动物体 Motion。保持全域 Seed/Response/Identity 可用、Material Revision/Instance Generation 不截断。
+- 仅把真正成本更低的部分从大 Material Kernel 中拆出；避免重新创建全屏 `Position+Normal` 大 GBuffer 或“两次全屏 Full Geometry Complete”。
+- 重建像素写出 FSR3 可以使用的 reactive/confidence/history invalidation；天空/背景/透明 OIT、Camera Cut、强亮度变化和历史版本不符有自己的合法处理。每一个像素必须有唯一 Seed/Identity Writer，不能因 Sparse Rate 忽略。
+
+**3. VT / Material Footprint 真实需求保持**
+
+- 确定 `VT Wanted/Used` 仍正确表达低率材料真实 Sampling 的主/次级 Mip Demand；对 UV 岛、Mask、冷启动或快速运动的 Representative 未覆盖需求增加低成本预测，必要时提高 Feedback 频率。
+- 不默认采用 v2.0 中 `8×8 旋转 1/64 反馈` 和“只记录主 Mip”做法；它在低 FPS 下可产生秒级完整扫描延迟。任何反馈降频必须同时证明 Wanted/Used 页集、冷启动和视角归返时间没有明显回退。
+- 对软件 Padded BC 64-Load 长尾，只有在 Texture Addressing/Repeat/Mirror/NPOT/压缩块边界语义可证明等价，或明确 Quality Profile 允许误差时，才切入硬件 Sampling 或较低各向异性档。
+
+### 集中测试和退出
+
+`native-temporal-seed`, 当前 GPU Oracle 的 HDR/Seed/Response/Identity 对照、VSM Half/Full Edge Diff、PCF/PCSS、Fog/Cloud Solar、MASK 和 streaming camera return；多 View/Resize/Abort/Retry/Device loss；同机 Bistro/Dungeon 静止+运动整帧对照。  
+低率 Sun 如果真实全帧净时间为负且一次修正仍失败，**保留 M1 Sparse Surface，但恢复已正确的 Sun Full-Rate Producer**，将负例固化；不为了停用 Sun 阴影或牺牲明显接触画质强行过门槛。轻量 Facts 也独立决策，单模块内部允许保留其成功部分，但所有生产产品仍有唯一 Owner 和完整版本。
+
+---
+
+## M3 — GI Query + Surfel Integrate + Screen Resolve 大型闭包
+
+**目标**：面向 GI 负载最大的结构性收益：精细 `Exact WorldRay + Material Hit` → 有质量/驻留资格的 `LightingSceneQuery`；同时消减 GI Screen `FindMissing/Resolve` 的全率重复 Geometry 与 Surfel Lookup。仍保留已移植的 Surfel GI 数学、历史与工作预算，不重建全新 ReSTIR。
+
+### 主要代码
+
+```text
+engine/src/render/gi/surfel/{SurfelGiRenderer,SurfelGiIntegrator,SurfelGiScreen}.ts
+engine/src/shaders/{surfel_integrate,surfel_visibility,surfel_find_missing,surfel_resolve}.ts
+engine/src/render/rayquery/{WorldRayScene,WorldRayMaterial}.ts
+engine/src/shaders/world_ray_inline.ts
+engine/src/gpu/{VirtualGeometryResidency,GpuRenderWorld}.ts
+engine/src/render/program/FrameProgramLowering.ts
+engine/src/gpu/GeometryQueryCut.ts  # exact semantics preserved; locate actual file
+# Candidate new Owner (names conceptual, not present in frozen code)
+engine/src/render/lighting-query/{LightingSceneQuery,GiProxyResidency,GiProxyBvh}.ts
+engine/src/shaders/{gi_proxy_query,gi_proxy_material}.ts
+```
+
+### 大模块实现
+
+**1. GI 专用 Proxy 的离线和运行时 Publication**
+
+- 比较 2 个真实候选：① Geometry Cooker 的拓扑受保护 Cluster Cut / BVH；② 针对薄墙、孔洞、Mask 动态保留 near-exact leaf 的 Hybrid Query；主要指标是 Travel Cost、Near-Ray Accuracy、拓扑漏光、Query Residency、TLAS 更新成本及内存。
+- 只允许 GI/Lighting Query 的数据消费此近似 Proxy；原 Exact Geometry Query 独立保留，不能污染拾取/碰撞与离线 Oracle。
+- Proxy 采用独立 Generation/Residency/Active Coverage/Instance Transform/Lifetime；`Unknown != Miss`，GPU Ray `Hit/Miss/Unknown` 返回、Budget Overflow、提交中止和 Worker/Streaming 失败必须正确。Mask Albedo/Opacity 与 Emission 可粗略预聚合，但动态纹理和近场树叶需真实质量规则，不承诺任何 2cm 薄墙无条件 0 漏光。
+- **量化开销**：Proxy Build/Cook 大小、RAM/VRAM Residency、BLAS/TLAS 节点/实例、实时转换、每 Ray Traversal 与 Hit Material Cost。
+
+**2. 切换 Surfel Integrator 的 Query Backend**
+
+- 改 `SurfelGiIntegrator` 的 WorldRay bindings 与 Shader 查询接口，保留 Guiding/MSME/Radial/多 Bounce，切换为 ProxyHit/ProxyAnyHit 与预聚合材质的合法查询；每次代理化变化都记录与当前 Donor 的数学区别。
+- 第一版 Sun Secondary Shadow 由独立 Proxy Any-Hit 保证；**不依赖 VSM Valid Page 快路径**。后续如果真实 WorldPoint 页面覆盖证明完整，才可把 VSM 设为候选加速，不许把它当必做。
+- 处理 Unresident Query 和上一已提交 Radiance Cache 的安全退化；未知覆盖不能被读作天空而造成巨大漏光。避免使用当前未提交世界状态跨 FrameGraph 绕过 Fence。
+
+**3. Surfel Screen 低率结构**
+
+- `FindMissing` 仍需真实 Surfel Birth/KeepAlive/Crowding/Allocator 资格，不无脑从全率降 Quarter。可以共享已存在的 Cheap Geometry Guide，只在经过显式验证后改变密度。
+- `Resolve` 使用 Half-Rate 选点与已有 64-candidate MSM4 Lookup，输出低率 Diffuse/Confidence；再用 Full Depth/Normal/Identity 作分层双边重建，薄墙/反方向表面/边缘进行有界高率例外。多层场景背面不能拿前面墙的 GI。
+- 去掉不需要的全率 `geometry_complete_resolved` 调用，但只有直接消费者**真的完全改接**新 Guide 才删除；不为统一产生毫无消费者的 16B 全屏 Position 产品。
+- 若优化 `surfel_touch`，必须处理共享 Hash 冲突与溢出，验证 Global Atomic 节约 vs Workgroup LDS/Barrier，不再次掉进 LDS Cache 负优化。
+
+### 集中测试和退出
+
+Frozen Ray Set/World Ray Hit Truth、Cornell 对照、2cm 薄墙/门窗、动态实例/双面/Mask/镜像/非均匀缩放、多 View、大场景缺页 Unknown、Sponza 自然移动、Surfel History 重置、abort/retry/device loss/销毁；独立报 `closest/any hit/rays/s, cache validity, proxy memory, GI Find/Integrate/Resolve, full frame`。  
+**输出两本账**：GI 内部 30.42ms 之类历史数据是之前大成本线索；新 Proxy Query 所得的实时测试以本模块之前同环境为准，不要将 Frozen Hit Replay 1.845ms 误报为新 Proxy 目标。  
+若某个 Hybrid Proxy 配置出现严重漏光或成本不可接受，一次定向纠正后按 `Unknown/near-exact` 调整**明确受控**的档位，或冻结 GI Proxy 结果并回退精确 Query；**不因 GI 一项硬要求阻止 M4/M5 继续推进**。但不能留下功能错误的半成品参与主链。
+
+---
+
+## M4 — Unified Lighting、Weather/VSM/Reflection 能量与多频率整合
+
+**目标**：不是强迫所有效果再重写一遍，而是以当前正确的 PBR/Opacity/Weather 基础，消除跨 Sun/IBL/GI/SSSR/Fog 的能量歧义和高成本重复消费，让 M1～M3 真正形成一套统一光照架构。
+
+### 主要代码
+
+```text
+engine/src/shaders/{lighting_brdf,native_local_lighting,native_surface_lighting,native_environment_sample}.ts
+engine/src/render/environment/{FogView,CloudView,WeatherEndpoints,PhysicalSkyIblResources}.ts
+engine/src/render/reflections/{SssrRuntime,SssrAbi}.ts
+engine/src/render/vsm/{VsmReceiverDemandPass,VsmGeometryRaster}.ts
+engine/src/render/passes/EnvironmentResolvePass.ts
+engine/src/render/program/{FrameProgram,FrameProgramLowering}.ts
+engine/src/render/pipeline/RendererCore.ts
+```
+
+### 大模块实现
+
+**1. 统一真实物理量，而不是发明 Universal Lighting Texture**
+
+- 明确 `Direct Incident Sun/Local`, `Diffuse Irradiance`（含 Surfel `D=E/π` 的实际量纲）, `Directional Radiance`, `Sky IBL`, `AO/Shadow`, `Emission`, `Medium T/L` 的物理定义、颜色空间和 `P_t` 预曝光边界。
+- 保留当前 GGX/Smith/Schlick/Lambert/Clearcoat/薄透射 BRDF；核对 Base+Coat/SSSR Baseline 的能量替换，避免 GI、IBL、SSR、AO 多乘/重复加。对 RenderDebugView 和特殊照明模式保持正确数学分支。
+- 局部光仍按现有聚簇系统，可扩展重要灯 Shadow Provider，但默认**不**给所有 Local Lights 建一套新 VSM。
+
+**2. Weather / Transparency 与真实 Lighting 接线**
+
+- 将 Fog/Cloud 的真实 Light Transport 保留在 Scene HDR；Lens Bloom / Glare 不插在物理雾里；FogIncident 可使用已发布的 Sun/Cloud/Local Incident。
+- 如果 M3 没有提供可靠 Directional Incident Radiance/SH，**本次不做“Surfel Diffuse 直接注雾”**；不因为视觉上好看就混用不正确的物理量。
+- `WeatherEndpoints` 试验紧凑产品/半率 Repair/直通 Resolve 时，必须比较实际 Raymarch Steps、Repair Count、Full Texture Read/Write、Pre-exposure FP16 Headroom 和 P95；质量准则覆盖太阳光束、地平线、浓雾、云影与 Translucency/OIT。
+- VSM 仅审查已交付 3-Segment 和 32-phase 后剩余的 Fog/透明/多 View 需求复用资格及 worst Dirty/Candidate，**不重构第三次阴影主链**。
+
+**3. SSSR World Miss 后备：接口 + 有资格才落地的 Directional Cache**
+
+- 当前 Screen Miss 使用环境 IBL。只有 M3 的 Query/Hit Lighting 输出能构建真正的 Directional Radiance、并且与独立中/低粗糙度镜面 ROI 有显著质量收益时，才建立 Budgeted World Probe/Octa/SG；缓存要包括 Directional Validity、Distance/Parallax/Historical Rejection、World Version、更新预算与真实 memory cost。
+- 不将 Surfel Diffuse Irradiance 直接当 Specular Radiance，不强制执行旧 v2.0 的“4096 probes 每帧512 个、0.4～0.8ms”，也不拿薄方向 6×6 纹素保证镜子准确。
+- 若本模块条件不成立：**完成并验证 World Radiance Interface + 现有 IBL Fallback 即可关闭**；将实质探针产品移交有新资格/预算的后续单元，不用拖住整个 B++。
+
+### 集中测试和退出
+
+`PBR`（Direct/Indirect/Coat/Specular/Sun/MicroVis）、Bistro/Dungeon 反射开关能量守恒、阴影页版本/缺页、室内 Outdoor Sky Leak、GI/No GI 对照、Weather Valley 五预设、透明 K=4、Fog 真实光柱 vs Bloom 光晕。GPU Perf 以 Weather Combined `initial/repair/endpoint` 和 Reflection Quality 为重点，避免只数“删除一张 FP32 纹理”。  
+如果某个天气压缩方案 FP16 Overflow 或增加了重复修复成本，单独退回原有效产品，**不影响已经交付的 M1～M3**。M4 的必须交付是统一物理边界与正确接线；方向性 World Cache 不是硬性阻塞条件。
+
+---
+
+## M5 — Post / Radiometry / FSR3 最终收敛与 EEngine B++ 全栈终验
+
+**目标**：复用已有自动曝光、Bloom、LUT、FSR3，对终端安全融合和极低成本镜头效果交付明确的新接口；完成一次完整的 **GPU + CPU + Resource + Quality** 最终集成。不要以“后处理特效越多越好”为由推迟 B++ 的生产验收。
+
+### 主要代码
+
+```text
+engine/src/render/temporal/{GpuRadiometryPass,ExposureSettings,NativeTemporalSeed}.ts
+engine/src/render/passes/BloomPass.ts
+engine/src/render/surface/{SurfacePresentPass,DisplayColorGrading}.ts
+engine/src/render/passes/fsr3/Fsr3UpscalerRuntime.ts
+engine/src/render/program/{FrameProgram,FrameProgramLowering}.ts
+engine/src/framegraph/{FrameGraph,CompiledFrameGraphCache}.ts
+engine/src/render/pipeline/RendererCore.ts
+engine/src/render/RendererConfig.ts
+examples/modules/weather/*
+```
+
+### 施工方案
+
+**1. 复用现有自动曝光和 LUT，开放完整 Camera Post 控制**
+
+- 提供用户可控 `autoExposure`, `EV compensation`, `percentiles`, `adaptation`, `centerWeight`（若当前无法 runtime 改则补齐合法 API）；按 Frame/Device View 生命周期安全更新，避免在 Prepare 中途切换状态产生无效的两个 Exposure Owner。
+- 维持 `PreviousExposure P_t` / `AdaptedExposure E_t` / HDR Rec2020 与 LUT SDR/HDR 色域正确。日夜、云影/太阳遮挡和室内外过渡由真实曝光历史响应；Weather 美术预设可以选择 EV/Headroom 但必须显式开关，不能把改变场景光照和改变相机曝光混成一个乘数。
+
+**2. 删除确认冗余的终端 Bloom Full Composite**
+
+- 保留 Bloom Extract/Downsample/Upsample 与半率 Glow；若所有 Consumers 都允许，删除 `BloomPass::composite_main` + 全率 `bloom-hdr`，直接让 `SurfacePresentPass` 消费 `reconstructed-color` + `half glow`，完成 Base+Glow、Exposure/LUT/ToneMap。
+- 检查 `FrameProgram` Debug、透明、Overlay、HDR Display-P3 路径：没有独立 Full Bloom HDR Consumer 时才允许物理退休；关闭 Bloom 时输出必须与原输入的已存在模式一致。
+- 渐进加入轻量 `Vignette / Dither / Film Grain` 和**经过自身成本评估的** `Chromatic Aberration`；不把 `DOF / Motion Blur / Lens Flare` 强行融合成大 Shading Megakernel。为它们留出语义输入/输出接口，具体效果作为未来独立开发。
+
+**3. FSR3 与 Sparse Shading 的真正联动**
+
+- 接收 M1/M2 的完整 Depth/Motion/Identity/Reactive/Confidence（不得误认为 FSR3 自然理解稀疏样本），按已实现 Temporal 架构适配有重建像素的 Reject/Reprojection。
+- 以 `Native 1.0 Balanced` 作为主验收；Performance 另测固定 0.8、0.77 的内部 Render Scale 与 FSR3 Upscaling，不能再把降低输入像素数当作 NativeScale 性能增长；每档输出完整质量和成本账。
+- 对 `shader-f16/Lanczos` 这种改动先核对实际设备 Shader/Feature/编译/性能，不能因理论半精度快就主动重写已正确的 FSR3 核。
+
+**4. Runtime / FrameGraph 收口**
+
+- 扩展现有 `FrameProductFact` 的 Rate/Valid/Version/Exposure/Confidence 语义及必要 Cost Counters，**不重建第二套 FrameGraph**。
+- 核对 Generation Binding Cache、Material Routes 更新频率、GC、各 Owner 长寿资源/瞬态池、Browser 首帧/Streaming、构建/提交 CPU。No shader new readback to make frame decisions。
+- GPU 峰值/逻辑分配/异步 Retire 统计归零；历史、Abort/Retry/多 View/Device Recovery/Resize 的完整路径能完成。
+
+### 全局最终验收：强制固定口径，不按“漂亮数字”造证据
+
+| 验收场景 | 需要打开的关键功能 | 要求的真实指标 |
+|---|---|---|
+| Bistro 1080p 静止/短移动/近景 | Sun/VSM、Material/VT、SSSR LowRate、AO Fast、FSR3、Bloom/Exposure | Surface Samples 实数、GPU total P50/P95、Material/SSSR/Sun、CPU 提交、VRAM、画面 ROI |
+| Dungeon 多材质/高反射 | 多 Program/Coat、Local Lights、SSSR、AO、FSR3、阴影 | 路由长度、近景 1×1 例外、SSSR Base+Coat、反射细节和 Ghosting |
+| Sponza / Cornell | Surfel GI Proxy、GI Screen、VSM、Local/Sky | Ray Count/Query Time、GI Owner、Light Leak/ThinWall、Surfel History、GI 与 AO 功能正确 |
+| Weather Valley 多预设 | Cloud+Fog+Sun Shaft+Weather Endpoint+HDR Exposure+Bloom | 各预设同源对照、Initial/Repair/GPU P95、太阳物理能量/相机 Glare 分界 |
+| Island Tree / MASK | Alpha Hashed/Mask、VT、Material Rate、FSR3 Reactive | 叶片 Coverage、缺页/Temporal Anti-Ghosting、WorkRate 例外和动态画质 |
+| Large VG/Streaming 能力允许时 | 大量实例、Geometry Pages、VT/Query Residency | 实例不漏、Page Fault、转向归返、Peak VRAM 与 CPU、不会为追 FPS 降 SSE |
+
+**验证计划**：M1～M4 已做模块自己的集中验证，不在 M5 把所有小 Oracle 全部重跑一遍；只对跨模块接线和完整全效果场景重跑必要集合。必须保留失败截图/Json/Shader Error 原件，修复有影响的源因后重跑相关项目。  
+**数据报告**：整帧 GPU P50/P95，NativeSurface + Sun + SSSR + AO + GI + Weather + FSR3 + Post 的**互斥阶段**成本；CPU prepare/renderSync/submit P50/P95、真实页面/纹理流式工作集、peak logical vs physical accounting、FrameCount/Driver/Browser/GPU。历史“23.081”只能当旧来源参考，不是新同条件 Before 对照；没有完整记录不能宣告 FPS 达标。
+
+---
+
+## B. 模块边界与代码退休判定表
+
+| 旧/现生产内容 | 哪个模块允许退休 | 条件 |
+|---|---|---|
+| 旧 `NativeExecutionBins` 的仅 full-Rate Work 表达 | M1 | 新紧凑 Work Queue、全部 Material Routes/Debug/极限容量正确，旧产品无引用 |
+| 旧 Native Full-Rate SSSR Receiver Buffer | M1 | SSSR Work Prepare、历史、Trace、Composite、Debug 全部切换低率接收点 ABI |
+| NativeSurface 中被新 Exact/LowRate Kernel 取代的 Full Pixel Material 计算入口 | M1 | Q0 Reference + Q1 两种配置都通过，无旧生产双链 |
+| 旧全率 `opaque-directional` 产品 | M2 | 新 Sun 格式、Receiver Exceptions、Debug、VSM 非法页/动态资格正确 |
+| Native 巨型核内重复 Seed Geometry 计算 | M2 | 全率 Motion/Identity/Reactive 真实 Writer、FSR3、各 GI/SSSR History/背景一致 |
+| 某些不必要的 VT wanted/used atomic 路径 | M2 | Residency 收敛/重返缺页和冷启动不降级到不可接受 |
+| GI 当前精细 WorldRay Query 的默认 Lighting 租约 | M3 | Proxy Publisher/Unknown/Integrate/History 和 Scene Release 完整，Exact Picking 不受影响 |
+| GI Screen 全率昂贵 MSM4 Resolve | M3 | Half-Rate Guide/exception/薄墙有效，实际删除全率循环 |
+| 旧的 Weather FP32 Endpoint（如适用） | M4 | 新 Producer 和所有 Environment/OIT/Debug 直接 Consumer、HDR 数值域通过 |
+| `BloomPass::composite_main`, `bloom-hdr` 全率纹理 | M5 | Present/Exposure/Debug/SDR+HDR 全部直接消费 Glow，跨平台格式正确 |
+| 旧 Tests/ABI 断言 | 各相关模块 | 将仍然有效的工程语义迁移新 Owner；不为旧产物恢复双链 |
+
+**注意**：表中“允许退休”不是命令直接删文件。先核对当前其他使用者、测试和出版者是否真实仍存在；实际新 Owner 完整可工作后，在单一 Production Boundary 中切换并立即退休旧引用。不能通过保留过时兼容 Adapter 解决真实 Producer/Consumer 错配。
+
+---
+
+## C. 性能中止/继续阈值和失败分类（防止步骤二重演）
+
+### C.1 正确性 vs 性能分开裁决
+
+**必须立即修复，不可“带病继续”**：内存越界、可见实例消失、Geometry/VSM/VT Query 版本错误、Buffer 超上限、漏写像素、Temporal Identity 误接收、AO/SSSR/Weather 核心消费缺失、严重跨几何颜色泄漏、资源泄漏或 GPU 验证错误。  
+**允许做已记录的 Q1 取舍**：细节轻微柔化、阴影边缘略平滑、远景反射细节受限、时间收敛变慢，但必须在 Profile/ROI 中可见、可测、不伤主要场景。  
+**不作为强制施工阻塞**：某档帧时没有到 16.67ms、某张纹理理论省几十 MiB 但 GPU 整帧只少 0.1ms；这是架构收益未兑现，需要归因和退场，不得通过反复退化画质直到达到某个固定 FPS。
+
+### C.2 决策预算
+
+| 观察 | 推荐动作 |
+|---|---|
+| Cost Census 连理想情况都无法覆盖新增调度税 | **不要实施该高税 Queue 变体**，切 Exact Material/Backend 方向或独立 GI 大收益模块 |
+| 设计切换后功能/ABI 错误 | 修复完整模块闭包，保留原错误证据；不能把旧实现加回来双跑 |
+| 合格覆盖低，导致真正 Material Samples 减少不足 | 调整明确质量资格**一次**；若仍不够则拒绝 Software VRS 当前变体 |
+| Sparse Queue/Resolve 本身比省下工作更贵 | 记录 Buffer/Indirect/Occupancy 问题后**一次定向修正**；仍负则终止当前路线 |
+| SSSR Receiver 逻辑显存下降但整帧没降 | 记录 Camera/History/Material 真实成本；若无下一阶段潜力不再扩大工程 |
+| GI Proxy 中心场景显著漏光、Unknown 失控 | 触发 near-exact/quality-class 逻辑；一次定向验证，仍失败则把该 Proxy 方案判为不合格 |
+| 天气 FP16 出现 Inf/天空断层、或 Resolve 冗余修复加重 | 保留旧正确产品，延期该压缩候选，不拖累 GI/Surface 成果 |
+| 一台卡收益小而另一台明显大 | 固定不同质量/能力 Profile，独立结论，不推全平台默认 |
+
+**不是“只让每个模块试一次，然后错误不修”**：任何决定交付生产的模块必须通过核心正确性；止损规则只针对性能优化变体、对比技术路线或指标承诺。只要存在有效工作未完成就不能报告模块完成。
+
+---
+
+## D. 编码前后检查清单
+
+### D.1 每大模块编码前
+
+- [ ] 当前本地 `git status`, HEAD 与真实文件改动清单（保护用户未提交修改）。
+- [ ] 与本模块相关的 Producer、所有 Consumers、Debug Consumers、Graph Resources、View/World 生命周期路径已识别。
+- [ ] 参考算法已查实际仓库 Revision、License、Code/Stage/Local 适配范围；不根据文章名称猜实现。
+- [ ] Q0/Q1 改变的**视觉数学语义**逐条列明；安全/Query/Residency 不变化的硬语义逐条列明。
+- [ ] `DELETE / ADD / WORST / 0% / 50% / 100% coverage` 的 Cost Card 可成立，新增容量不超过 WebGPU Limits。
+
+### D.2 每大模块结束
+
+- [ ] 唯一的 Production Renderer 和 Owner；过时 Graph Product/Descriptor、旧 Test/历史 ABI 不残留第二套运行时链。
+- [ ] 不漏像素/实例/材质、没有 GPU 验证错误、容量和 Overflow 受控。
+- [ ] Abort/Retry/Resize/DeviceLoss/多 View/Lease/Fence 回收正确；没跑过的项目明确报告欠项并归属下一大模块。
+- [ ] Targeted Compile/Oracle/必要真实 Frame 路径通过；GPU 工作串行，禁止无意义多重同时 Benchmark。
+- [ ] 本机同场景同窗口 before/after 真实 GPU Frame、Owner/Shader Work、CPU/VRAM/Q1 ROI 已报告，或说明为何当前硬件无法执行，绝不伪造。
+- [ ] 给出是否继续下一模块的结论；**不在同一模块反复建新缓存争取微小毫秒**。
+
+---
+
+## E. 交付物与最后的执行口令
+
+最终至少产生（根据仓库现有文档导航保留单一真实状态来源）：
+
+```text
+docs/design/EEngine_Bpp_Frequency_Decoupled_Architecture_2026-11-16.md
+  — 本设计的项目内最终权威版；后续重大用户裁决才改主目标
+
+docs/implementation/EEngine_Bpp_Implementation_Plan_2026-11-16.md
+  — 本执行闭包及 M0~M5 真正交付状态、负结论、质量和性能证据
+
+docs/porting/renderer.md (仅有实际移植时)
+  — 紧凑来源映射；固定上游 revision/license；无需为未来未启动模块预建来源表
+
+性能原件（用现有 .local/validation 命名规则）
+  — 同机同场景 GPU timestamp、CPU frame stats、VRAM、图片 ROI、source hashes
+```
+
+**给 Codex 的最终施工优先级口令**：
+
+> “按当前项目 `AGENTS.md` 和这两份 B++ 文档审查最新源码，先完成 M0 的真实成本/ABI 冻结，然后按模块逐个推进。优先级是**真实着色样本数、WorldRay Query 数、Sun/VSM Receiver 数**的删除量，不是减少 Pass 名称或某结构体字节数。M1 的目标是完整替换 NativeSurface 的全率昂贵 Material 与全率 SSSR Receiver；M2 接通 Low-Rate Sun、Pixel Facts、VT 正确性；M3 换 GI Query + 低率 Screen；M4 统一光能/Weather/Reflection；M5 收敛后处理与终验。可以删除旧链，阶段内不用每 Patch 大测，模块结束必须闭合；若优化变体负收益，最多一次证据化修正后停止该变体并继续其他独立大模块，不得在步骤二式的循环里消耗工作量。无证据的 FPS/毫秒承诺不做。”
+
+**最终成功标准**：完整场景真实正确、重要视觉 ROI 高质量、真实昂贵样本和查询次数大幅减少、GPU/CPU/P95/内存/Streaming 在目标设备有闭环证据；新老实现无双链，能继续扩展未来局部光、GI Radiance、景深、Motion Blur、Lens Flare，而不需要再次推翻 GPU-Driven 主链。
+
+<a id="m0-results"></a>
+
+## M0 实施结果与资格裁决（2026-11-16）
+
+**源码/场景冻结、成本清点、初版 ABI 与本机诊断已交付；高税 Sparse Queue 未获性能资格。M1～M5 未启动。** 不把未来 Kernel 未实现写成收益通过，不继续开展 M0 缓存/微架构研究。
+
+### 冻结与设计审评
+
+HEAD 为 `ceb180152bdc6383c0134577dc64fd27e26266a4`，与蓝图相同。原 dirty inventory 只有这两份 untracked 设计/执行 Markdown，生产源码原本干净。冻结原件 `.local/validation/bpp-m0-freeze-2026-11-16/freeze.json` 记录原始/最终 dirty、相关文件 hash、六个 release 内容/hash。实际变更只有文档、冷诊断指标/宿主及显式诊断容量；**未修改 Production Hot Shader、未切 ownership、未退休生产代码**。
+
+当前已有8×8 route-tile mask+indirect、low-rate SSSR Trace、融合Seed；未实现Sparse Material、low Receiver或Proxy GI。完整 Producer→Product→Consumers、shape/usage/唯一写域、物理单位、Work header/sample/Quad map、强身份、版本和生命周期见 [Product / Work ABI](../contracts/bpp-product-work-abi.md)。后半页为施工合同，不是已运行新ABI。
+
+保持原方向，修正四个实质问题：①代表只写half时，Resolve必须覆盖整个low Quad（包括代表点），原“另外3个”会漏HDR；②`sssr_composite::main/reconstruct`逐full pixel读response/baseline，必须与SurfaceResolve同样本/权重一起迁移；③Exact Receiver全率最坏容量与映射单独计费，47.46MiB不是peak保证；④M1仍需全率Seed，不能提前认领M2删除。另修正frontmatter、相互链接与交付路径，保持唯一设计/执行文件。
+
+### 复用与来源
+
+| 固定来源与许可 | 真实映射 / M0边界 |
+| --- | --- |
+| WickedEngine `df44c3db4c4927492bc9c791eac715d98d7ed091`，MIT；`visibility_resolveCS.hlsl/main`, `visibility_shadeCS.hlsl/main`, `surfaceHF.hlsli::{preload_internal,load_internal,load}` | 继承[来源账本](../porting/renderer.md) Reference/Local→现Tiles/Bins/Surface setup；不复制新VRS内核、不恢复retired hash/cache、不扩大adoption |
+| AMD SDK1.1.4 `c6efa6bf7f2027b3ec94f28578bb5965eabb9e55`，MIT+Playdead ClipAABB MIT；`ffx_sssr_classify_tiles.h`, `ffx_sssr_intersect.h`及既有FSR3 kernels | `render/assets/sssr/source.json`→SSSR work/trace/temporal/finish、现FSR3；保fixed-rate/profile；本轮核对索引和消费，没有引入variance/copy算法 |
+| WebGIYA `0cd7f96859adc34e181f34a5d804e53fa94799cb`，MIT；`surfelIntegratePass.ts`, `surfelGIResolvePass.ts`, `surfelFindMissingPass.ts` | `render/assets/surfel-gi/source.json`→现Pool/Grid/Integrate/Screen，保Guiding/MSME/MSM4/出生退休；M3另研究query donor，M0没有Proxy移植 |
+| Local integration | `bpp-census.mjs`观察现full-rate产品；复用GpuMetricReadback三槽issued ticket、当前command与resource accounting；不是Hable/NRD/UE的VRS内核移植 |
+
+### 固定输入与设备
+
+有效采集原件 `.local/validation/bpp-m0-2026-11-16-final/`：source-fingerprint、hardware、baseline-conditions、camera-pose、静止/移动capture和workload、截图、release/post-release、analysis与nvidia-smi。Windows / **GTX1650Ti 4096MiB / driver581.42 / Chrome156.0.8078.82**，headless独立browser context。例子内陈旧RTX2060 baseline字符串不作硬件依据。
+
+完整Bistro源2,829,226 triangles / 1296 meshes / 132 materials / 405 images，GLB SHA256 `fd2e08c41da4d89bba1b04f4bd8df4824c6937bbe53a17edd4e278f7e3b5f641`。1920×1080 DPR1 scale1，SSE4原值；tavern `[9,2.020384117508198,17]`→`[5,2.020384117508198,3]`、FOV45；settle≥120 successful frames。移动按`audit-host::makeTrajectory("pan")`成功提交步进96步，其后停驻，不代表持续高速运动。VSM stable-PCF/dirtyBudget1287、AO Fast、FSR3+jitter开、SSSR low-rate **Base-only**、physical sky/aerial开、autoExposure关/fixed5、GI/Weather/Bloom关；不称全效果。
+
+| Fixture | release.json SHA256 | 固定输入及验证归属 |
+| --- | --- | --- |
+| Bistro | `c01c76b3a7343e0449a713d639ee333b1181629232d74c75d09f57cbaf7fc4da` | 当前静止/pan实采；M1同姿态对比 |
+| Dungeon | `cade06f66cb3b7adc306355fbeb7871ee6a4ccab864d55eb567c9200291d8726` | 原完整多材质/镜面fixture，M1实际高光/Coat，本轮未运行 |
+| Sponza | `9258195bb2df926da24029460bd82459975499671ba57b26f0d050b3856cba33` | 原GI scene oracle，M3 query/预算，本轮未运行 |
+| Cornell | `a0e7233f41494942357f7c3245a5cac324435d70932b7c0cc70cb066c1445343` | 原surfel renderer oracle；thin-wall-2cm用现parity oracle，M3 |
+| Weather | `1c9f5a52764d1a1027d36c5e840b50cded93efed066cebf17933453b9c71b99b` | presets.ts的golden/shafts/fog分别冻结相机、风、时间，M4独立配对；本轮未运行 |
+| Island Tree/VT | `498248cbe537ef15c9fdf57c440122ec4345ca88362f61c326fcbb2022abb719` | 原hashed fixture，cold→warm→转向→归返，M1/M2；本轮未运行，Zorah未启动 |
+
+未找到专用DoorWindow query truth fixture；thin-wall-2cm不能证明孔洞通透，**M3须补最小aperture/动态门窗真值才可给Proxy资格**。冻结manifest不冒称场景已跑或所有blob重校验；内容摘要继续由现loader验证。Reference/Balanced/Performance固定命名与scale1/1/(.8,.77)写入freeze；新后端尚未实现，当前baseline不能叫B++ Reference已运行。
+
+本机negotiated：storageTextures8、storageBuffers16、sampledTextures19、bindGroups4、workgroupStorage16384B、invocations256、workgroupX/Y256、dispatchAxis65535、texture2D8192、layers256、maxBuffer2147483648B、storageBinding2147483644B、alignment256。已启core/tier1/BC/indirect-first-instance/timestamp/primitive-index/subgroups等，未启float32-filterable或shader-f16。R8 storage要tier1；RGBA32F load显式unfilterable-float。本机8 outputs不提高通用最低能力，5-output设计必须preflight或合法拆分。多View逐View active+pending+retired计费，不保证固定View数/4GB可用场景。
+
+### 实测与计数
+
+每行120 GPU帧，scope先按**同帧所有occurrence求和**再算P50/P95；GPU total为command span，不与owner再相加。timestamp本机量化约.065536ms。历史mean23.081ms保留追溯，不能与新数据算加速率。
+
+| 输入 | GPU command mean/P50/P95 ms | Surface193 P50/P95 | Sun299 P50/P95 | Bins186 P50/P95 | CPU renderSync P50/P95；submit P50/P95 |
+| --- | --- | --- | --- | --- | --- |
+| 静止 | 22.680/22.741/23.396 | 7.143/7.537 | 2.097/2.359 | .393/.590 | 7.195/11.180；.045/.070 |
+| pan | 25.163/23.921/26.280 | 7.012/7.668 | 2.097/2.359 | 1.245/1.442 | 9.865/16.695；.045/.070 |
+
+这是精确后端baseline，没有after优化结果。CPU为已提交调用窗口125/126样本，GPU为120，未提交尝试仍保留原件。
+
+冷诊断：Surface后读真实Visibility/Identity/Seed/Response/HDR/Receiver，5 storage buffers、6 sampled textures、8×8 WG、shared768B，每quad有界原子；无全屏统计Texture、无独立encoder/submit、无同帧CPU控制。634words=2536B stats、3槽readback约7.43KiB、每materialSlot4B flags；只显式诊断开。kernel约5.4ms，**不能成为常规hot path，也不是M1分类税**，正常性能采集不包含此kernel。
+
+| 4帧census均值 | 静止 | pan起步段 |
+| --- | ---: | ---: |
+| visiblePixels/当前Exact Material样本 | 2,060,134.75 | 2,060,674 |
+| 当前Low Material样本 | 0 | 0 |
+| validQuads / partialQuads | 514,868.75 / 327 | 515,030.25 / 274 |
+| Identity/Primitive拒绝 | 165,179.75 | 163,509 |
+| MASK拒绝 | 27,046.25 | 26,392.25 |
+| dynamic已知输入拒绝 | 0 | 0 |
+| Motion/validity/depth拒绝 | 511.25 | 244,517.25 |
+| Normal/GGXα/Coat拒绝 | 36,687.75 | 9,199.5 |
+| Radiance对比拒绝 | 88,316.5 | 22,148.75 |
+| 最终候选Quads | 197,127.25 | 49,263.5 |
+| 候选覆盖 / 潜在样本减少 | 38.2746% / 28.7060% | 9.5626% / 7.1719% |
+| SAME Primitive几何筛后覆盖 | 67.8963% | 68.2342% |
+
+first-rejection互斥，identity→mask→dynamic→motion/depth→missingReceiver→normal/roughness→radiance→candidate；sum=validQuads、128Route候选sum=candidate、validPixels=独立visibility reducer、invalidPixels=0全部逐帧验证。本机25 routes、queue9,720,800B+scratch116B；最大route1约1,795,133pixels/154,217candidateQuads，纹理query2；route15约181,276.5pixels/33,245quads、query1。query次数/源码行不是GPU指令、loads或GPU时间权重；**cost-weighted GPU覆盖仍未取得**，完整byRoute原件保留。
+
+诊断阈值固定为GGXα≥.25、Δα≤.05、normalDot≥.98、motion≤1px、relativeDepth≤1%、relativeLuma≤10%。这是当前精确画面启发观察，不是M1在材质之前免费可得的资格证明，不覆盖未见高频/动态纹理；SAME Primitive计数仅该保守profile的几何筛上界，不是所有未来跨triangle VRS数学上界。
+
+VT wanted/used/missing：静止1820/1820/0，pan起步1721/1672/41，均为异步owner页集。receiverUnknown=0不能当VT Unknown=0。SSSR当前workPixels518400，full Receiver49,766,400B（47.46MiB，**单Base**），active125,925,764B；该视角Base trace rays=0，不能认领trace收益或声称高反射/Coat通过，M1须Dungeon验证。VSM dirtyPages四帧均0；Sun eligibility没有pre-shading证明。GI关闭，WorldRay/status未测，现Surfel诊断giRays/probes/sunRays/hits/misses/fault/failedCohorts可复用，failedCohorts不冒称精确Unknown数；M2/M3分别负责Sun资格和实际Query Unknown状态诊断。
+
+### DELETE / ADD / WORST与停止门
+
+`P=2,073,600, Q=518,400`，coverage为合格像素比例；`DELETE=.75*f*T_reducible`，`ADD=分类增量+compact/finalize/indirect增量+Resolve+额外Facts+Receiver映射/异常`，`net=DELETE-ADD`，break-even为ADD<DELETE。不把Sun/M2、GI/M3、Bloom/M5计入M1。
+
+| coverage | Exact+low样本 / 总数 | DELETE乐观整核上界（scope193 P50×.75f） | ADD / WORST |
+| --- | --- | --- | --- |
+| 0% | 2,073,600+0 / 2,073,600 | 0ms | 完全无稀疏收益；Exact配置必须移除无效分类/压缩/Resolve税 |
+| 50% | 1,036,800+259,200 / 1,296,000 | ≤2.679ms | ADD尚未实测，需扣必需full Seed/共享恢复，保完整异常/背景 |
+| 100% | 0+518,400 / 518,400 | ≤5.358ms | 整核并非全部可删；不能称多毫秒净收益或占用率提升 |
+
+结构ADD候选：sample queue4P=7.91MiB、map4Q=1.98MiB、low color8Q=3.96MiB、Route headers另计；DELETE旧queue本机9.27MiB（不准两套都常驻）。Classify至少读full Visibility8P+Depth4P，加recipe/history随机访问；work队列顺序写/读、Exact scatter、low color8B/quad写+Resolve读、最后完整HDR写8P。所有这些与全率Seed52P分配/36P当前写仍计费。旧Classify若融合VSM需求，只能删除其材质分类部分，不可将VSM需求重复认领。ALU/samples保留CXY/normal/BRDF/IBL正确性，仅对合格3/4材质样本删除，重建/额外facts为ADD；Classify分配原子/组内归约与barrier、prefix/finalize全局边界、每Route两类indirect（最多2R，非material instances）及一次Resolve均非免费。工作集worst=100%Exact，完整sample容量、映射、背景、不溢出，不能截断身份。
+
+Receiver dual-lobe无异常理想主体63.28→15.82MiB差47.46MiB；本机单Base理想47.46→11.87MiB差35.60MiB。若half主体+full Exact异常分别常驻，dual最坏79.10MiB（尚未计映射）**比旧更大**；须统一有界池/全率admission及无消费者不分配，具体物理组织归M1。Seed/full facts与Receiver exception不能借“未来M2”漏工作。资源逻辑字节不代表DRAM带宽或driver peak。
+
+实际候选若假设每Route同成本，scope193整核删除上界静止约2.051ms、移动约.503ms，**还未扣Seed和所有ADD**，实际只会更受约束。GPU成本权重未知，纹理重Program可能改变加权结论，不能用本表断言任何Sparse均不可能；也不能据此放行高税队列。
+
+**裁决：M0关闭在源码/成本/合同交付边界；高税Sparse资格未取得，不自动启动M1，不持续调阈值。** 若下一轮授权M1，先以同一新后端Exact Material+完整SSSR消费/Seed闭包为稳定边界；仅在M1实际producer/consumer与相对成本证据足够时启用2×2。Balanced仍为目标方向，不提前设成已批准默认。没有未来kernel测量，ADD/net均为null，明确不报净收益。独立M3启动仍需用户授权；本轮不跨模块。
+
+### 生命周期、失败与验证
+
+有效capture静止/移动各120帧完整timestamp、workload各4帧，所有counter partition/route/visibility不变量通过、无browser/GPU错误、sourceChanged=[]。scene release后accounting **total/live/retired=0，created=destroyed=12161**，geometry total=0、textureOwnerZero=true；本次逻辑accounting peak1,026,776,681B（约979.21MiB），不是驱动物理VRAM或全效果上界。prepare/capture/issued ticket/fence/dispose已实际运行；新增生产history/abort/device-loss/多View未实施，故不虚报这些通过；新后端所需生命周期验证分别留M1～M3，不重跑未变现生产全套。
+
+失败原件目录全部保留：`bpp-m0-2026-11-16`首轮WGSL保留字编译错误；`retry1`冷指标容量512不足；`retry2`无效command/零计数（RGBA32F auto-layout错误，后改显式unfilterable-float）；`retry3`～`retry7`counter不变量失败。定位到旧audit以已退休`depthCopy`重置SSSR lobe，跨帧copy覆盖后续Tile统计。改实际每帧`workPrepare`重置，并加lobe范围拒绝；最终有效集无此覆盖。诊断scope/uncaptured/finish/submit聚合保留，不能把全零计数当合法覆盖。此前失败不追认为通过。
+
+编译/验证命令：`npm --prefix engine run typecheck`、`build:test`、`build`；`npm --prefix validation run typecheck`；`node --check`新增工具；实际命令退出状态以本轮最终检查记录为准。未跑宽泛Node全套/完整Renderer质量矩阵/跨GPU；没有修改production算法，M0不重复验证已有算法数值或启动Zorah。
+
+重放入口：
+
+```powershell
+node validation/tools/freeze-bpp-m0.mjs
+node validation/tools/run-bistro-audit.mjs --mode m0 --pose .local/validation/sssr-routing-after/front/camera-pose.json --out .local/validation/bpp-m0-2026-11-16-final --headless
+node validation/tools/analyze-bpp-m0.mjs .local/validation/bpp-m0-2026-11-16-final
+```
+
+使用新的out目录保留原件；pose数值已在本节和freeze固化，可在其他checkout恢复为本机artifact，不依赖历史目录作为设计authority。最终补充格式化与lobe防错修改后重新验证受影响冷census，证据另记，不能将不同snapshot拼接成before/after。
+
+最终检查补充：`final-verify` 使用格式化后+SSSR lobe边界拒绝的源码，静止/移动冷census各4帧通过，候选覆盖38.3222%/9.5670%；移动120帧GPU P50/P95=23.855/26.280ms。两套artifact各自保留身份，不合并样本；最终verify sourceChanged=[]、errors=[]、resource total=0。截图核对为既定tavern-front完整画面，没有新后端画质对照声明。
+
+`engine typecheck`、`validation typecheck`通过；新鲜`build:test`通过。发布`build`首轮因系统TEMP中的esbuild删除Access denied失败（environment）；改仅本命令TEMP/TMP到`.local/bpp-build-temp`后bundle通过，随后暴露基线已有TS4053：Renderer公开evidence返回未导出的`CompilationRecord`。仅将该interface标为export（无运行时改变、无公开root新增出口），最终完整`build`通过，日志`.local/validation/bpp-m0-build-final.log`。没有为M0修复无关算法或扩全套测试。最终类型导出修改后重新生成新鲜测试构建，GPU结果不需因擦除型声明再次重跑。
+
+### M0 对照复查（2026-11-16，连续授权后）
+
+逐项复核①源码与消费冻结、②诊断、③输入、④ABI/Limits及关闭标准：源码/本机baseline/产品消费/固定release与limits已具备；冷诊断提供候选而非可执行eligibility，currentExact来自当前full-rate可见域、不是未来compact dispatch计数。Program GPU成本权重、VT逐quad Unknown、Sun独立资格和GI状态没有取得，**这些项目未完成**。原因并非编译或执行安全故障，而是需要后续实际producer/consumer或独立效果profile；在不放行Sparse收益声明的前提下不阻塞M1 Exact后台与Recipe施工，分别归M1/M2/M3，不反复重跑当前Bistro研究。按本次用户授权，允许这样有明确归属的非阻塞欠项进入下阶段；不是把原要求改写成通过。
+
+修补分析器：验证upper-byRoute总和、binPixels总和、拒绝空capture；对既有`final-verify`原件重放通过。Work合同补充sample总数≤P的前提与GPU未知可见数下预分配并不减少显存的事实。核对无生产双链、无热Shader修改、无额外submit；M0采用**受限关闭（非阻塞诊断欠项明确保留）**，提交后启动M1。文中“未自动启动/需授权”是原轮结果，本轮用户已连续授权下一步骤和分阶段提交，不再据此等待确认。

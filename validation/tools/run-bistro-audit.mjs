@@ -21,11 +21,11 @@ const timingOnly = option("timing-only", "0") === "1";
 if (!Number.isSafeInteger(rounds) || rounds < 1 || rounds > 3) {
   throw Error("Audit rounds must be 1 through 3");
 }
-if (!["smoke", "full", "ablation", "compose", "front", "road"].includes(mode))
+if (!["m0", "smoke", "full", "ablation", "compose", "front", "road"].includes(mode))
   throw Error("Unknown audit mode");
 const posePath = option("pose", "");
 const pose = posePath ? JSON.parse(await readFile(resolve(root, posePath), "utf8")) : null;
-if (["front", "road"].includes(mode) && !pose) throw Error("Front-view audit requires a verified pose");
+if (["m0", "front", "road"].includes(mode) && !pose) throw Error("Front-view audit requires a verified pose");
 await mkdir(out, { recursive: true });
 const git = (...args) => execFileSync("git", args, { cwd: root, encoding: "utf8" }).trim();
 const files = execFileSync(
@@ -88,7 +88,7 @@ try {
   await server.listen();
   browser = await chromium.launch({
     executablePath: option("chrome", "C:/Program Files/Google/Chrome/Application/chrome.exe"),
-    headless: false,
+    headless: args.includes("--headless"),
     args: ["--force-device-scale-factor=1"],
     ignoreDefaultArgs: ["--enable-unsafe-swiftshader"]
   });
@@ -118,7 +118,8 @@ try {
   page = await context.newPage();
   page.on("pageerror", (error) => index.errors.push(String(error)));
   page.on("console", (event) => {
-    if (event.type() === "error") index.errors.push(event.text());
+    if (event.type() === "error" || (mode === "m0" && event.type() === "warning" &&
+        /WebGPU|GPUValidation|invalid|binding/i.test(event.text()))) index.errors.push(event.text());
   });
   const cdp = await browser.newBrowserCDPSession();
   const hardware = {
@@ -142,7 +143,7 @@ try {
   const slice = option("slice", "");
   if (slice && !/^(A|B0|B|C|D|E|F|G|K)$/.test(slice)) throw Error("Invalid native slice");
   await page.goto(
-    `http://127.0.0.1:4183/integrated/bistro-texture-compression/?performanceCapture=1${slice ? `&nativeCostSlice=${slice}` : ""}`,
+    `http://127.0.0.1:4183/integrated/bistro-texture-compression/?performanceCapture=1${mode === "m0" ? "&bppCensus=1" : ""}${slice ? `&nativeCostSlice=${slice}` : ""}`,
     { waitUntil: "domcontentloaded" }
   );
   const startup = [];
@@ -371,6 +372,19 @@ try {
       await page.screenshot({ path: resolve(out, request.name + ".png") });
       console.log("Composition", request.name);
     }
+  } else if (mode === "m0") {
+    await page.screenshot({ path: resolve(out, "tavern-front.png") });
+    // One bounded census per fixed input; the census kernel is excluded from
+    // the separate uninstrumented GPU baseline. No production rate switch.
+    if (!args.includes("--census-only")) await run("M0-static-capture", "capture", 0, 120);
+    await run("M0-static-workload", "workload", 0, 4);
+    await save("surface-directory", await page.evaluate(() => window.bistroAudit.surface()));
+    await reset();
+    await page.evaluate(() => window.bistroAudit.settle(120));
+    await run("M0-moving-capture", "capture", 0, 120, "pan");
+    await reset();
+    await page.evaluate(() => window.bistroAudit.settle(120));
+    await run("M0-moving-workload", "workload", 0, 4, "pan");
   } else if (mode === "front") {
     await page.screenshot({ path: resolve(out, "tavern-front.png") });
     if (!compactRun) {

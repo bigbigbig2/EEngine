@@ -792,7 +792,7 @@ async function start(): Promise<void> {
               liveFrames: 32,
               captureFrames: 128,
               spansPerFrame: 512,
-              metricsPerFrame: 512,
+              metricsPerFrame: query.get("bppCensus") === "1" ? 1024 : 512,
               maxJobs: 256,
               maxObservations: 512
             }

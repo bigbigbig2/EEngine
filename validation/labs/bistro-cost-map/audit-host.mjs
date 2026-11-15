@@ -6,6 +6,7 @@ import { prepareSurfaceAudit } from "./surface-audit.mjs";
 import { SssrRuntime } from "../../../engine/src/render/reflections/SssrRuntime.ts";
 import { geometryProductGpuBudgetEvidence } from "../../../engine/src/gpu/GeometryProductGpuBudget.ts";
 import { DEMO_CAPTURE_BUDGET } from "../../../examples/shared/devtools-host.ts";
+import { BPP_CENSUS_PROFILE } from "./bpp-census.mjs";
 
 const raf = () => new Promise((resolve) => requestAnimationFrame(resolve));
 export async function installAudit() {
@@ -31,6 +32,42 @@ export async function installAudit() {
     const original = owner[name];
     owner[name] = wrap(original);
     restores.push(() => (owner[name] = original));
+  }
+  if (new URLSearchParams(location.search).has("bppCensus")) {
+    const gpuError = (event) => console.error("B++ uncaptured validation: " + event.error.message);
+    renderer.device.addEventListener("uncapturederror", gpuError);
+    restores.push(() => renderer.device.removeEventListener("uncapturederror", gpuError));
+    hook(
+      renderer.device.queue,
+      "submit",
+      (original) =>
+        function (...args) {
+          renderer.device.pushErrorScope("validation");
+          const result = original.apply(this, args);
+          void renderer.device.popErrorScope().then((error) => {
+            if (error) console.error("B++ submit validation: " + error.message);
+          });
+          return result;
+        }
+    );
+    hook(
+      renderer.device,
+      "createCommandEncoder",
+      (original) =>
+        function (...args) {
+          const encoder = original.apply(this, args);
+          const finish = encoder.finish.bind(encoder);
+          encoder.finish = (...finishArgs) => {
+            renderer.device.pushErrorScope("validation");
+            const buffer = finish(...finishArgs);
+            void renderer.device.popErrorScope().then((error) => {
+              if (error) console.error("B++ command finish validation: " + error.message);
+            });
+            return buffer;
+          };
+          return encoder;
+        }
+    );
   }
   const stamp = () => ({
     frame: renderer.frame_count,
@@ -177,7 +214,9 @@ export async function installAudit() {
           if (active && (active.kind === "capture" || active.kind === "workload")) {
             const stage = args[1],
               scopeId = name === "dispatch" ? 184 : 185;
-            if (stage === "depthCopy") {
+            // mip0 now borrows final depth; the retired depthCopy entry is
+            // never dispatched. Reset at the real once-per-frame producer.
+            if (stage === "workPrepare") {
               sssrLobe = 0;
               sssrOccurrences = { 184: 0, 185: 0 };
             }
@@ -254,7 +293,8 @@ export async function installAudit() {
           .map((k) => [k, renderer.device.limits[k]])
       ),
       graph: renderer.mainFrameGraphEvidence(),
-      pipeline: renderer.pipelinePreparationEvidence()
+      pipeline: renderer.pipelinePreparationEvidence(),
+      bppCensusProfile: BPP_CENSUS_PROFILE
     };
   }
   async function settle(minimum = 120) {
@@ -310,7 +350,14 @@ export async function installAudit() {
         geometryHeaders: kind === "workload",
         vsmHeaders: kind === "workload",
         visibilityCounters: kind === "workload",
-        producerGroups: kind === "workload" ? ["work", "surface-audit"] : []
+        producerGroups:
+          kind === "workload"
+            ? [
+                "work",
+                "surface-audit",
+                ...(new URLSearchParams(location.search).has("bppCensus") ? ["bpp-census"] : [])
+              ]
+            : []
       });
       if (kind === "workload") {
         const base = runtime.profile(profileId),
@@ -468,6 +515,13 @@ export async function installAudit() {
               bindingSet: entry.bindingSet,
               inputs: entry.program.inputs,
               textureQueries: entry.program.textureQueries,
+              productQueries: entry.program.productQueries,
+              inputPointCounts: entry.program.inputPointCounts,
+              frequencies: entry.program.frequencies,
+              outputs: entry.program.outputs,
+              sourceLines: entry.program.source.split("\n").length,
+              valueRevision: entry.valueRevision,
+              virtualTextures: entry.program.virtualTextures ?? false,
               constants: entry.program.constants
             })),
             plan: surface.state?.bins.plan,
@@ -476,7 +530,8 @@ export async function installAudit() {
               bindingSet,
               unlit
             })),
-            reflection: renderer._defaultViewState.reflection?.active?.capacity ?? null
+            reflection: renderer._defaultViewState.reflection?.active?.capacity ?? null,
+            gi: renderer.surfelGiEvidence(scene)
           }
         : null;
     }
