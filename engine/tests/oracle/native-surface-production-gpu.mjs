@@ -457,6 +457,13 @@ export async function runNativeSurfaceProductionGpuOracle(
       encoder.copyBufferToBuffer(frame.geometry.completion, 0, completion, 0, completion.size);
       const instances = make(frame.geometry.instances.size);
       encoder.copyBufferToBuffer(frame.geometry.instances, 0, instances, 0, instances.size);
+      let directional, directionalPitch;
+      if (frontendClosure && frame.directional) {
+        directionalPitch = Math.ceil(frame.width * 16 / 256) * 256;
+        directional = make(directionalPitch * frame.height);
+        encoder.copyTextureToBuffer({ texture: frame.directional },
+          { buffer: directional, bytesPerRow: directionalPitch }, [frame.width, frame.height]);
+      }
       let lowQueue;
       if (lowRateClosure) {
         const queue = surface.preparedState.bins.queue;
@@ -464,6 +471,8 @@ export async function runNativeSurfaceProductionGpuOracle(
         encoder.copyBufferToBuffer(queue, 0, lowQueue, 0, queue.size);
       }
       capture = {
+        directional,
+        directionalPitch,
         lowQueue,
         hdr,
         winner,
@@ -589,7 +598,7 @@ export async function runNativeSurfaceProductionGpuOracle(
     check(errors.length === 0, `Production WebGPU errors: ${errors.join(" | ")}`);
     const current = capture;
     await Promise.all(
-      [current.hdr, current.winner, current.completion, current.instances].map((buffer) =>
+      [current.hdr, current.winner, current.completion, current.instances, ...(current.directional ? [current.directional] : [])].map((buffer) =>
         buffer.mapAsync(GPUMapMode.READ)
       )
     );
@@ -597,6 +606,7 @@ export async function runNativeSurfaceProductionGpuOracle(
     const winner = new Uint32Array(current.winner.getMappedRange());
     const completion = new Uint32Array(current.completion.getMappedRange());
     const instanceWords = new Uint32Array(current.instances.getMappedRange());
+    const sun = current.directional ? new Float32Array(current.directional.getMappedRange()) : null;
     check(completion[VIEW_GEOMETRY_CONTROL_OFFSETS.status / 4] === 0, "Incomplete production geometry");
     const runtime = renderer.graphics.render_world.runtime(scene);
     const sourceBySlot = new Map(
@@ -626,6 +636,11 @@ export async function runNativeSurfaceProductionGpuOracle(
           decodeFloat16(hdr[(y * current.pitch) / 2 + x * 4 + channel])
         );
         check(actual.every(Number.isFinite), "Native production HDR is not finite");
+        if (sun && material.is_unlit) {
+          const offset = y * current.directionalPitch / 4 + x * 4;
+          check(sun[offset] === 0 && sun[offset + 1] === 0 && sun[offset + 2] === 0 && sun[offset + 3] === 1,
+            "Unlit Sun product is neutral before any geometry/VSM/solar work");
+        }
         if (!material.is_unlit) {
           check(
             actual.every((value) => value >= 0),
@@ -665,7 +680,8 @@ export async function runNativeSurfaceProductionGpuOracle(
     const selectedClusters = completion[VIEW_GEOMETRY_CONTROL_OFFSETS.selectedClusters / 4];
     const preparedVertices = completion[VIEW_GEOMETRY_CONTROL_OFFSETS.transformedVertices / 4];
     const preparedTriangles = completion[VIEW_GEOMETRY_CONTROL_OFFSETS.emittedTriangles / 4];
-    [current.hdr, current.winner, current.completion, current.instances].forEach((buffer) => buffer.unmap());
+    [current.hdr, current.winner, current.completion, current.instances, ...(current.directional ? [current.directional] : [])]
+      .forEach((buffer) => buffer.unmap());
     return {
       visiblePixels: [...counts.values()].reduce((a, b) => a + b, 0),
       maximumError,

@@ -3301,3 +3301,6 @@ B++ M1 Receiver ABI v2（Local layout/ownership adaptation）：既有AMD MIT `c
 
 
 B++ M1退出纠正（Local integration）：Exact工作已恢复的position/instance→原seed_surface→Temporal；仅有真实low route时保留独立全像素恢复。无low route背景stage只写未分配像素，非第二renderer或新history；原数学/精度/身份不变。真实Bistro零Low样本，按[执行退出裁决](../implementation/EEngine_Bpp_Implementation_Plan_2026-11-16.md#m1-exit)保留Exact，不扩大Wicked/AMD adoption或宣称完整Software VRS。
+
+
+B++ M2启动（Reference / Local）：复读既有Wicked MIT `df44c3db4c4927492bc9c791eac715d98d7ed091`两visibility shader的consumer分层，原Bevy Castano/Jimenez与本地solar核完整保留。Local Sun同primitive shared-setup候选数值正确但真实负收益已删除；保留native Recipe Unlit在resident recovery前拒绝的消费删工，主Graph/direct编码借用同publication。无新增算法port/adoption，低率Sun尚未交付；成本/否决原件见[B++ M2](../implementation/EEngine_Bpp_Implementation_Plan_2026-11-16.md#m2-start)。

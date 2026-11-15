@@ -1235,6 +1235,7 @@ export class NativeSurface {
         settings: state.allocation.directionalSettings!,
         camera: state.camera,
         geometry: state.geometry,
+        materialPublication: state.publication.data,
         visibility: state.visibility,
         output: state.directional,
         lighting: state.directionalLighting

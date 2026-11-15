@@ -707,3 +707,23 @@ Reference/Balanced静止cold queue分别2,060,181/2,060,170 Exact（异帧jitter
 重放：`run-bistro-audit --mode m1 --material-quality Reference|Balanced --pose <M0冻结pose> --out NEW --headless`；新增`executionWork`仅暂停后cold诊断copy/map，不参与当前帧GPU控制，独立诊断submit不进入production。`analyze-bpp-m0`被复用来提取timestamps，其coverage预测字段对M1无效，不当作新资格；本节表只取实际command/scope/work。
 
 M1受限退出最终完整engine build通过（`bpp-m1-exit-build.log`）；受限状态不是M1全条款完成，明确依退出机制继续M2。
+
+
+<a id="m2-start"></a>
+### M2 启动：Sun消费删工与被否决的共享恢复（2026-11-16）
+
+M1按上节停止门受限退出后启动M2；**M2尚未完成**，不自动进入M3。基线`1e6f115f`，本轮连续授权生效。先完成独立可验证的Sun消费者工作边界，不提前宣称低率Sun/VT全部完成。
+
+Reference / Local：复读固定Wicked MIT `df44c3db4c4927492bc9c791eac715d98d7ed091`的`visibility_shadeCS.hlsl::main`/`visibility_surfaceCS.hlsl::main`与本地原件，保留winner/quad derivative/材质consumer分层边界；不移植Wave/bindless或照搬全率normal GBuffer。原Bevy Castano13/Jimenez14 PCF/PCSS与solar/cloud数学未改变，无新增上游算法adoption。几何共享候选是Local物理执行适配，非低率VSM移植。
+
+**被否决候选**：8×8同完整64bit VisibilityKey的tile由lane0恢复128B setup，广播后仍每pixel原position/bias/PCF/PCSS/solar；NPOT/mixed回各像素恢复。新增656B shared、key比较/atomic和3次同步，无buffer/image/dispatch新增；ideal每tile64→1恢复，worst零节省+同步税。真实PCF/PCSS、运动HDR/Seed/Response/Identity/Shadow冻结参考逐值通过（`bpp-m2-sun-broadcast.json`），但Bistro静止Sun P50 2.097→2.294ms、command24.117→24.445ms，移动Sun2.097→2.228ms、command25.690→25.756ms。判断物理执行负收益，**已删除全部共享恢复shader/owner变更**，不围绕它调tile/加cache。原patch、fingerprint、GPU数值和静止/移动120帧分别留`.local/validation/bpp-m2-sun-broadcast/`，不追认为成功。
+
+**保留的唯一实现**：Sun原owner借用不可变native publication，在geometry_resolve_work/triangle恢复前核对material slot与Unlit Recipe；Unlit/invalid无Sun消费者，直接保留已完整写出的中性`(0,0,0,1)`，不发VSM查询、solar/cloud采样。Lit/MASK/shadow debug的原query、receiver bias、页generation、PCF/PCSS及输出格式完整保留。`FrameProgramLowering`显式import/read native directory，独立Surface direct encoder与主Graph都传同一publication；不新增persistent产品、history、submit或同帧readback。目录lifetime仍由publication/fence控制，无旧owner桥。
+
+Cost Card：新增1个read-only storage binding、每有效像素一次紧凑material目录/flag随机读（现有32B记录，所需word范围由compiler确定）；0B新allocation、0 dispatch/atomic/barrier，删除Unlit的triangle/position/VSM与solar samples。ideal所有Unlit删其query；全Lit worst付目录读取，保原工作。storage数量按新layout preflight；原full output16P、全pixel中性初始化、NPOT行为不变。不是改变阴影质量或shader内少写像素。
+
+验证：新鲜build:test通过；`native-surface-frontend-production`最终通过（`bpp-m2-sun-demand-final.json`），新增真实readback断言所有Unlit Sun产品严格neutral，Lit Shadow/HDR和全部Seed产品仍与冻结参考逐字节一致；PCF/PCSS、相机移动、abort/retry、nearclip、resize193×129通过。22项Recipe/FrameProgram定向检查通过。Bistro固定同条件静止/移动各120帧、sourceChanged/errors为空（`bpp-m2-sun-demand`）：command P50/P95=23.921/24.773、25.821/27.525ms；Sun2.097/2.359、2.163/2.359ms。静止/移动相反的小幅变化不支持净提速，**仅认consumer删工正确，不升级性能结论**。无需再为这条简单剔除重跑多轮调优；必要保留资源归属已闭合。
+
+复查M2条款：Exact Seed已按M1一次纠正消除重复恢复，未做Depth近似、不需要以近似motion替代实例运动；当前VT全部仍原Exact材质，已验证的Uniform Unlit低率无VT，故没有新增反馈缺口，但M2 Wanted/Used/cold-return集中验证仍欠。Sun低率代表/接触或薄墙Exact资格、紧凑产品/debug分离、VT页集需求验证**尚未实施**，不能称M2完成或M3已启动。本提交只是Sun无消费者删工的稳定单元；不把被否决的shared setup当作原计划低率Sun交付。
+
+M2本单元最终完整build通过（`bpp-m2-sun-demand-build.log`）。最终定向检查暴露无Sun产品时仍import directory的consumer违例，已将import/read限定在真实opaque-directional分支；重建build:test后22项全通过。不是为mock补空GPU对象；production无消费者不声明该目录边。M2仍开放。

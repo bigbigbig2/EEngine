@@ -1196,6 +1196,11 @@ function compileSceneGraph(
       return surfaceFrame;
   };
   if (plan.products.includes("opaque-directional")) {
+    const nativeMaterialDirectory = graph.import_resource(
+      "native-material-directory",
+      { kind: "imported", label: "immutable native material publication" },
+      bind("native-material-directory", (bindings) => bindings.runtime.nativeMaterials!.publication.data)
+    );
     let directionalSettings = -1;
     const producer = graph.withStage("surface", "OpaqueDirectionalLight", () =>
       graph.add("Opaque directional/position-only resolve", nativeFrame, (data, resources, context) => {
@@ -1225,6 +1230,7 @@ function compileSceneGraph(
           settings,
           camera: frame.view.gpu_camera_state.buffer,
           geometry: nativeWinnerGeometry(frame.job.prepared.execution, frame.runtime),
+          materialPublication: publication.data,
           visibility: visibility.gpu_texture ?? visibility,
           output: output.gpu_texture ?? output,
           lighting: nativeLightingEntries(frame, resources)
@@ -1232,7 +1238,7 @@ function compileSceneGraph(
       })
     );
     for (const resource of [
-      cameraBuffer, result.frame.visibilityKey, result.frame.meshletWork.records,
+      cameraBuffer, nativeMaterialDirectory, result.frame.visibilityKey, result.frame.meshletWork.records,
       result.frame.frameInstances, result.frame.frameGeometry, vertexPayload,
       vsmSamplingConstants, vsmAtlasDepth, vsmContentVersion, physicalEnvironmentSun,
       atmosphereEnvironment, finalLighting, lightingRanges,
