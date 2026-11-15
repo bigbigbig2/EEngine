@@ -70,6 +70,35 @@ ${stores.join("\n")}
     });
   const actualProgram = await program(actualCode),
     expectedProgram = await program(expectedCode);
+  const giGeometry = (narrow) => `${surfaceGeometryCompletionWgsl((1 << 5) | (1 << 7), narrow)}
+const geometry_needs: u32 = 160u;
+${settings}
+${PRIMARY_SURFACE_POSITION_WGSL}
+@compute @workgroup_size(64)
+fn main(@builtin(global_invocation_id) id: vec3u) {
+  if (id.x >= arrayLength(&inputs)) { return; }
+  let input = inputs[id.x];
+  let instance = frame_instances[input.x];
+  let decoded = eengine_visibility_key_decode(vec2u(input.x, 1u | (input.y << 24u)));
+  let work = geometry_resolve_work(decoded, instance);
+  let completed = geometry_complete_resolved(decoded, work, instance);
+  let interpolation = winner_interpolate(completed.coefficients,
+      vec2f(input.zw) + 0.5, vec2f(127.0, 65.0));
+  output[id.x * 45u] = completed.normal.p0;
+  output[id.x * 45u + 1u] = completed.normal.p1;
+  output[id.x * 45u + 2u] = completed.normal.p2;
+  output[id.x * 45u + 3u] = completed.position.p0;
+  output[id.x * 45u + 4u] = completed.position.p1;
+  output[id.x * 45u + 5u] = completed.position.p2;
+  output[id.x * 45u + 6u] = completed.world_plane;
+  output[id.x * 45u + 7u] = vec4f(interpolation.weights, f32(interpolation.flags));
+  output[id.x * 45u + 8u] = vec4f(primary_surface_position(completed.world_plane,
+      mat4x4f(vec4f(1,0,0,0),vec4f(0,1,0,0),vec4f(0,0,1,0),vec4f(0,0,0,1)),
+      input.zw, vec2u(127,65), completed.position.p0, completed.position.p1,
+      completed.position.p2, completed.coefficients), 0.0);
+}`;
+  const narrowGiProgram = await program(giGeometry(true));
+  const completeGiProgram = await program(giGeometry(false));
   const resources = [];
   const buffer = (size, usage, data) => {
     const value = device.createBuffer({ size, usage });
@@ -154,7 +183,7 @@ ${stores.join("\n")}
   try {
     const encoder = device.createCommandEncoder(),
       reads = [];
-    for (const pipeline of [actualProgram, expectedProgram]) {
+    for (const pipeline of [actualProgram, expectedProgram, narrowGiProgram, completeGiProgram]) {
       const output = storage(count * 45 * 16),
         read = buffer(output.size, GPUBufferUsage.MAP_READ | GPUBufferUsage.COPY_DST);
       const pass = encoder.beginComputePass();
@@ -163,7 +192,9 @@ ${stores.join("\n")}
         0,
         device.createBindGroup({
           layout: pipeline.getBindGroupLayout(0),
-          entries: [...common, output].map((value, binding) => ({ binding, resource: { buffer: value } }))
+          entries: [...common, output]
+            .map((value, binding) => ({ binding, resource: { buffer: value } }))
+            .filter((entry) => entry.binding !== 0 || pipeline === actualProgram || pipeline === expectedProgram)
         })
       );
       pass.dispatchWorkgroups(Math.ceil(count / 64));
@@ -186,12 +217,22 @@ ${stores.join("\n")}
       );
     }
     const scalarChecks = actual.length;
+    const narrowGi = new Float32Array(reads[2].getMappedRange());
+    const completeGi = new Float32Array(reads[3].getMappedRange());
+    for (let sample = 0; sample < count; sample++) {
+      for (let scalar = 0; scalar < 36; scalar++) {
+        const index = sample * 45 * 4 + scalar;
+        assert.ok(Number.isFinite(narrowGi[index]), `finite GI geometry ${index}`);
+        assert.equal(narrowGi[index], completeGi[index], `GI geometry ${index}`);
+      }
+    }
     reads.forEach((read) => read.unmap());
     return {
       passed: true,
       cases: count,
       scalarChecks,
       maximumError,
+      narrowGiScalarChecks: count * 36,
       reference: "unchanged complete geometry/CXY shader"
     };
   } finally {

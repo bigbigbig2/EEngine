@@ -3,6 +3,10 @@ id: implementation/eengine-bpp-frequency-decoupled-2026-11
 state: current
 verifies:
   files:
+    - engine/src/shaders/surfel_visibility.ts
+    - engine/src/shaders/surface_geometry_completion.ts
+    - engine/tests/oracle/native-surface-frontend-gpu.mjs
+    - tools/bpp-m3-query-census.mjs
     - engine/src/material/NativeMaterialRecipe.ts
     - engine/src/shaders/native_surface.ts
     - engine/src/shaders/native_surface_seed.ts
@@ -749,3 +753,30 @@ M2本单元最终完整build通过（`bpp-m2-sun-demand-build.log`）。最终�
 失败分类：第一次cold terrain判据错误要求相邻四相位相同，实际complete=true/pending=0但计数轮换，保原失败；改每完整四相位周期稳定比较，随后新增精确union页号而非放宽范围。候选撤回后旧build被harness判stale，重建后GPU运行；不使用旧build。12项VT material/residency检查通过；本轮生产最终等同`95b07c61`，仅新增验证fixture，无需因test-only改动重跑未改生产全build。已有Sun demand/full build/PCF/PCSS/Seed语义证据保持。
 
 **最终逐条核对**：唯一Sun owner/全域/limits/debug/页状态保留；低率过滤已构建后因真实负收益退出；更紧凑Sun产品未实现（当前RGB solar/debug有实际consumer，不能强缩成R8）；Pixel Facts保留已测Exact融合方案，Depth近似未采用；VT实际双mip/冷暖/返回/overflow/生命周期闭合。Dungeon/Island低率Sun画质矩阵、跨设备/通用P95未完成，不对已删除算法继续耗费集成。全率接触阴影/薄墙能力保持原实现，无新错误留生产。M3的Query/Surfel闭包不依赖被否决的Sun近似，故可以继续；M2状态是受限退出而非完整低率目标达成。
+
+<a id="m3-start"></a>
+
+### M3 单元一：Screen 候选实测退出、Query 候选入口核对（2026-11-16）
+
+**状态：本单元闭合，M3整体进行中，不是受限完成。** Query Proxy的独立publication/residency/Unknown、Integrator backend切换、GPU旅行成本与动态门/MASK尚未交付，不能将下面离线结果当作生产Proxy资格。下一单元继续这些缺口，不凭单一fixture决定跳到M4。
+
+**保留的生产改动**：`surfel_visibility`按真实normal+position需求使用narrow GeometryCompletion，生成结构不再携带无consumer的tangent/UV/color/UV2；重建/CXY/normal/plane原数学不变。FindMissing全率出生、保活、拥挤、allocator与Integrator的Guiding/MSME/MSM4、多bounce、secondary Sun Exact AnyHit不改。该字段删除不宣称GPU时间或VRAM收益（原编译器可能已经DCE）。全率GI仍唯一生产Screen路径。
+
+**来源核对**：WebGIYA MIT `0cd7f96859adc34e181f34a5d804e53fa94799cb`，`surfelGIResolvePass.ts`的resolveIrradiance→64candidate累加→归一化→dominance/touched，及`surfelFindMissingPass.ts`完整出生/保活。raw LF文件SHA256分别`efe5a252facc5774e0d7f0f47e87143658282e534de4273ffd87657c5a63a41d`、`168a3d907f59a4d5b7a19a3e7b8d5dd306c3729bec1ce88a2626e90bc9e70401`；转换CRLF后与既有source.json的`e58c...`、`7bd2...`完全一致，无来源漂移。Timberdoodle Apache-2.0 `4c5b0080cf847c51bc1fc26a9889f22329368dd8`，`src/rendering/pgi/pgi_eval_screen_irradiance.hlsl::entry_upscale_screen_irradiance/DepthWeight/NormalWeight`仅Reference：该重建主体实际为`#if 0`，不能当成熟生产完整donor。故本候选为Local 2×2层内执行组织，未声称忠实移植其3×3 filter或新算法adoption。
+
+**低率候选已真实构建并删除**：完整Visibility64 identity、同grid cell、normal dot≥.999、位移≤.05radius、plane offset≤.001radius才复制同quad代表的完整原lookup；其余逐像素Exact，NPOT完整写域。无全屏Guide/half纹理/新submit/history，8×8 LDS接收点+key+结果4608B、2barrier，原Find不降率；屏幕touch仅实际lookup执行，不能声称全像素重要性逐点等价。初版代表散布wave后仅0.557→0.553ms，按一次纠正预算将代表集中前16lane并用override裁掉全率LDS/barrier。
+
+| 同机GPU时间/工作 | Full | Half候选（纠正后） |
+| --- | --- | --- |
+| 独立257×129、每cell64candidate、MSM4，60配对，P50/P95 ms | .558560/.563264 | .468416/.483328 |
+| 同上实际lookup / copied | 31089 / 0 | 16641 / 14448 |
+| 真实Renderer1025×577冻结pool/grid/resident Visibility，60配对，Screen P50/P95 ms | .540672/.543776 | .555552/.758144 |
+| 真实实际lookup / copied | 333248 / 0 | 123919 / 209329 |
+
+独立oracle逐half验证Exact例外与代表复制、身份接缝/2cm层/反向normal/缺覆盖/空间跳变/奇数尺寸，max absolute error .0009765625；真实输出nonblack，RMSE .00191885、max .17871094（未完成画质资格）。**实际Renderer成本不合格，纠正次数用完，整候选撤出生产，未调整阈值追跑。** 这些是Screen隔离stage计时，不是整帧净收益或大场景性能资格。DELETE=合格3/4 MSM4循环，ADD=全率geometry仍在、额外key读、相容性ALU、LDS/2barrier、较少但不完全等价touch；无新增常驻/纹理/dispatch。最坏全Exact额外税、低candidate密度break-even失败已实证。未来须改变Guide/执行成本来源再重启，不能只换误差阈值。
+
+原件：`.local/validation/bpp-m3-screen-{first,cost,wave-cost-final}.json`、`bpp-m3-screen-production-pair.json`、`bpp-m3-half-composition-wave.json`；候选源码patch与独立/真实测量helper保存在`bpp-m3-rejected-screen/`。旧Cornell入口`bpp-m3-narrow-screen.json`失败为OEGPACK非V6资产，未伪称通过；使用当前真实程序化Renderer验证接线，不为此恢复退休ABI。GPU frontend首次新增窄shader的auto layout缺binding0，保留失败`bpp-m3-narrow-geometry-final.json`，按实际使用绑定修复后`bpp-m3-narrow-geometry-pass.json`通过24cases/4320原标量及864个窄GI标量逐值一致。最终全率生产组合另见`bpp-m3-retained-production-final.json`；build:test、生产build及7项GI数学/QueryCut合同通过。
+
+**Proxy两个真实候选的离线入口**：本地vendored meshoptimizer MIT `9e1f07b159d3cb777f1c67ed31fc11fd117986f4`的`clusterlod.h::clodBuild`，经实际ABI11 WASM `GeometryCooker::CookDomain`（属性/边界锁、preserve_folds、无sloppy、完整coverage误差）→`tools/bpp-m3-query-census.mjs`。未改变Cooker或Exact `GeometryQueryCut`。2cm双层墙/矩形孔洞完整8704triangles，受保护root67triangles；Hybrid对全薄墙域保Exact8704triangles。8450条双向轴向真值两者均0假命中/假漏/超过1mm误差，最大4.47e-10。实际cook611.2194ms，8decoded pages合246624B，metadata7428B；source450192B，13groups。**未测BLAS/TLAS/GPU traversal/RAM峰值，不将triangle压缩比当速度。** 原件`bpp-m3-query-candidates-final.json`；首份原件计时误含CPU真值循环，final将计时范围修正为cook调用本身。该fixture是低风险测试投影真值，无新生产ray算法。
+
+源码审评发现：现Cooker的fine→coarse距离覆盖证书并不证明orientation/孔洞透射/opacity，Query5也没有代理quality发布字段。当前结果积极但只覆盖轴向静态孔洞；下一单元必须补斜射、动态门与MASK/双面、GPU候选查询和独立lease/generation/abort/fence，才可切换GI。原Exact Query消费者保持独立，不以maximumError直接放行coarse。
