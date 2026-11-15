@@ -16,6 +16,11 @@ export async function createNativeSurfaceCounterfactual(renderer, scene) {
         reflections: snapshot.reflections, surfelGi: snapshot.surfelGiEnabled,
         vsmFilter: snapshot.vsmFilter, diagnostic: snapshot.surfaceDiagnostic
       });
+      descriptor.groups[0].push({ binding: 3, visibility: 4, buffer: { type: "uniform" } });
+      descriptor.source = descriptor.source
+        .replace("temporal: NativeTemporalSeedView,", "")
+        .replace("fn seed_view() -> NativeTemporalSeedView { return settings.temporal; }",
+          "@group(0) @binding(3) var<uniform> temporal_view: NativeTemporalSeedView;\nfn seed_view() -> NativeTemporalSeedView { return temporal_view; }");
       if (!snapshot.unlit[index]) {
         descriptor.groups[1].push(
           { binding: 14, visibility: 4, texture: { sampleType: "float" } },
@@ -78,6 +83,7 @@ export async function createNativeSurfaceCounterfactual(renderer, scene) {
           { binding: 0, resource: { buffer: surface.preparedState.settings } },
           { binding: 1, resource: { buffer: frame.geometry.completion } },
           { binding: 2, resource: { buffer: frame.geometry.residentClusters } },
+          { binding: 3, resource: { buffer: frame.temporal.viewBuffer } },
           { binding: 4, resource: { buffer: frame.geometry.instances } },
           { binding: 5, resource: frame.visibility.createView() },
           { binding: 6, resource: seed.createView() }, { binding: 7, resource: output.createView() },

@@ -5,7 +5,11 @@ import type { ResourceId } from "../../framegraph/ResourceHandle.js";
 import { resolveGpuEncoder } from "../../framegraph/FrameGraph.js";
 import type { GPUCommandContext } from "../../framegraph/GPUCommandContext.js";
 import { GpuBindGroupCache } from "../../gpu/GpuBindGroupResourceCache.js";
-import { packNativeTemporalSeedView, NATIVE_TEMPORAL_ALLOCATION_BYTES } from "../../gpu/FinalPixelAbi.js";
+import {
+  packNativeTemporalSeedView,
+  NATIVE_TEMPORAL_ALLOCATION_BYTES,
+  NATIVE_TEMPORAL_SEED_VIEW_BYTES
+} from "../../gpu/FinalPixelAbi.js";
 import {
   NATIVE_TEMPORAL_SEED_CLASSIFY_WGSL,
   nativeTemporalSeedWgsl
@@ -37,6 +41,7 @@ export interface NativeTemporalSeedFrame {
   readonly identity: GPUTexture;
   readonly previousIdentity: GPUTexture;
   readonly view: Uint8Array<ArrayBuffer>;
+  readonly viewBuffer: GPUBuffer;
   readonly previousValid: boolean;
   readonly historyReadIndex: 0 | 1;
   readonly jitter: readonly [number, number];
@@ -63,6 +68,8 @@ export class NativeTemporalSeed {
   private readonly pipeline: PreparedComputePipeline;
   private readonly skyPipeline: PreparedComputePipeline;
   private readonly groups = new GpuBindGroupCache();
+  private viewBuffer: GPUBuffer | null = null;
+  private viewHandle?: ResourceHandle;
   private active: SeedAllocation | null = null;
   private pending: SeedAllocation | null = null;
   private prepared: NativeTemporalSeedFrame | null = null;
@@ -192,6 +199,21 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
     const reusable = this.active?.width === width && this.active.height === height && this.policy === policy;
     const previousValid = reusable && !this.invalid && !cut && this.previous !== null;
     const previous = previousValid ? this.previous! : current;
+    const view = packNativeTemporalSeedView(width, height, previousValid, [
+      current.inverseProjection, current.inverseView, previous.view, previous.projection
+    ]);
+    if (!this.viewBuffer) {
+      this.viewBuffer = this.device.createBuffer({
+        label: "Temporal Seed/shared view",
+        size: NATIVE_TEMPORAL_SEED_VIEW_BYTES,
+        usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST
+      });
+      this.viewHandle = this.accounting?.created(
+        { kind: "buffer", owner: "NativeTemporalSeed", category: "history", bytes: NATIVE_TEMPORAL_SEED_VIEW_BYTES },
+        this.viewBuffer
+      );
+    }
+    this.device.queue.writeBuffer(this.viewBuffer, 0, view);
     const allocation = reusable ? this.active! : this.allocate(width, height);
     this.pending = allocation;
     this.current = current;
@@ -202,12 +224,8 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
       response: allocation.response,
       identity: allocation.identities[this.writeIndex],
       previousIdentity: allocation.identities[this.readIndex],
-      view: packNativeTemporalSeedView(width, height, previousValid, [
-        current.inverseProjection,
-        current.inverseView,
-        previous.view,
-        previous.projection
-      ]),
+      view,
+      viewBuffer: this.viewBuffer,
       previousValid,
       historyReadIndex: this.readIndex,
       jitter: current.jitter
@@ -372,12 +390,11 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
   ): void {
     const pass = graph.add("Temporal/empty sky Seed", {}, (_data, resources, context) => {
       const command = context.encoder as GPUCommandContext;
-      const uniform = command.allocateTransientBufferAndLoad(this.frame.view.buffer, GPUBufferUsage.UNIFORM);
       const pipeline = this.skyPipeline.requirePrepared();
       const group = this.groups.create(this.device, {
         layout: pipeline.getBindGroupLayout(0),
         entries: [
-          { binding: 0, resource: { buffer: uniform } },
+          { binding: 0, resource: { buffer: this.frame.viewBuffer } },
           { binding: 1, resource: resolveTextureView(resources.get(products.seed)) },
           { binding: 2, resource: resolveTextureView(resources.get(products.response)) },
           { binding: 3, resource: resolveTextureView(resources.get(products.identity)) }
@@ -516,7 +533,8 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
   get allocatedBytes(): number {
     const bytes = (set: SeedAllocation | null): number =>
       set ? set.width * set.height * NATIVE_TEMPORAL_ALLOCATION_BYTES : 0;
-    return this.retiredBytes + bytes(this.active) + (this.pending !== this.active ? bytes(this.pending) : 0);
+    return this.retiredBytes + bytes(this.active) + (this.pending !== this.active ? bytes(this.pending) : 0) +
+      (this.viewBuffer?.size ?? 0);
   }
 
   /** A successfully submitted empty frame has no Seed consumer. Keep the
@@ -526,6 +544,7 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
       throw new Error("Seed release requires a live frame boundary");
     }
     this.retire(this.active, this.lastFence);
+    this.retireViewBuffer();
     this.active = null;
     this.previous = null;
     this.policy = null;
@@ -563,12 +582,42 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
     }
   }
 
+  private retireViewBuffer(): void {
+    const buffer = this.viewBuffer;
+    const handle = this.viewHandle;
+    if (!buffer) {
+      return;
+    }
+    const fence = this.lastFence;
+    this.viewBuffer = null;
+    this.viewHandle = undefined;
+    const release = (): void => {
+      buffer.destroy();
+      if (handle) {
+        this.accounting?.destroyed(handle);
+      }
+      if (fence) {
+        this.retiredBytes -= NATIVE_TEMPORAL_SEED_VIEW_BYTES;
+      }
+    };
+    if (fence) {
+      this.retiredBytes += NATIVE_TEMPORAL_SEED_VIEW_BYTES;
+      if (handle) {
+        this.accounting?.setRetired(handle, true);
+      }
+      void fence.then(release, release);
+    } else {
+      release();
+    }
+  }
+
   destroy(): void {
     if (this.destroyed) {
       return;
     }
     this.abort();
     this.retire(this.active, this.lastFence);
+    this.retireViewBuffer();
     this.active = null;
     this.groups.clear();
     this.destroyed = true;

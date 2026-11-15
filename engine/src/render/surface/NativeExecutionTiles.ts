@@ -3,10 +3,8 @@ import { PreparedComputePipeline } from "../../gpu/PreparedPipeline.js";
 import { createNativeTextureView } from "../../gpu/GPUTextureDescriptors.js";
 import type { GraphicsContext } from "../../gpu/GraphicsContext.js";
 import type { GpuNativeMaterialPublication } from "../../gpu/GpuNativeMaterialPublication.js";
-import { NATIVE_TEMPORAL_SEED_VIEW_BYTES } from "../../gpu/FinalPixelAbi.js";
 import { VIEW_GEOMETRY_CONTROL_OFFSETS } from "../../gpu/ViewGeometryAbi.js";
 import { NATIVE_TEMPORAL_BACKGROUND_WGSL } from "../../shaders/native_temporal_seed.js";
-import type { ResourceHandle } from "../../gpu/ResourceAccounting.js";
 import { NativeExecutionBins, type NativeExecutionBinsBindings } from "./NativeExecutionBins.js";
 
 export interface NativeExecutionTileFrame {
@@ -22,7 +20,7 @@ export interface NativeExecutionTileFrame {
     readonly seed: GPUTexture;
     readonly response: GPUTexture;
     readonly identity: GPUTexture;
-    readonly view: Uint8Array<ArrayBuffer>;
+    readonly viewBuffer: GPUBuffer;
   };
 }
 
@@ -32,8 +30,6 @@ interface TileAllocation {
   readonly publication: GpuNativeMaterialPublication;
   readonly width: number;
   readonly height: number;
-  readonly temporalView?: GPUBuffer;
-  readonly handle?: ResourceHandle;
   settings?: GPUBuffer;
   references: number;
 }
@@ -99,7 +95,7 @@ export class NativeExecutionTiles {
     }
     let bytes = 0;
     for (const allocation of allocations) {
-      bytes += allocation.bins.allocatedBytes + (allocation.temporalView?.size ?? 0);
+      bytes += allocation.bins.allocatedBytes;
     }
     return bytes;
   }
@@ -154,34 +150,8 @@ export class NativeExecutionTiles {
           bins: frame.publication.bins,
           finalPixel: this.finalPixel
         });
-      let temporalView: GPUBuffer | undefined;
-      try {
-        temporalView = this.finalPixel
-          ? this.device.createBuffer({
-              label: "NativeExecutionTiles/Seed view",
-              size: NATIVE_TEMPORAL_SEED_VIEW_BYTES,
-              usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST
-            })
-          : undefined;
-      } catch (error) {
-        bins.destroy();
-        throw error;
-      }
-      const handle = temporalView
-        ? this.graphics?.resource_accounting.created(
-            {
-              kind: "buffer",
-              owner: "NativeExecutionTiles",
-              category: "transient",
-              bytes: temporalView.size
-            },
-            temporalView
-          )
-        : undefined;
       allocation = {
         bins,
-        temporalView,
-        handle,
         bindingsCache: [],
         width: frame.width,
         height: frame.height,
@@ -191,9 +161,6 @@ export class NativeExecutionTiles {
     }
     let bindings: NativeExecutionBinsBindings | null = null;
     try {
-      if (allocation.temporalView) {
-        this.device.queue.writeBuffer(allocation.temporalView, 0, frame.temporal!.view);
-      }
       if (allocation.bins.plan.mode === "compact") {
         bindings =
           allocation.bindingsCache.find(
@@ -201,6 +168,7 @@ export class NativeExecutionTiles {
               entry.frame.visibility === frame.visibility &&
               entry.frame.completion === frame.completion &&
               entry.frame.instances === frame.instances &&
+              entry.frame.temporal?.viewBuffer === frame.temporal?.viewBuffer &&
               entry.frame.temporal?.seed === frame.temporal?.seed &&
               entry.frame.temporal?.response === frame.temporal?.response &&
               entry.frame.temporal?.identity === frame.temporal?.identity
@@ -215,7 +183,7 @@ export class NativeExecutionTiles {
               generation: frame.generation,
               temporal: frame.temporal
                 ? {
-                    view: allocation.temporalView!,
+                    view: frame.temporal.viewBuffer,
                     seed: createNativeTextureView(frame.temporal.seed),
                     response: createNativeTextureView(frame.temporal.response),
                     identity: createNativeTextureView(frame.temporal.identity)
@@ -237,7 +205,7 @@ export class NativeExecutionTiles {
           ? this.device.createBindGroup({
               layout: this.background!.requirePrepared().getBindGroupLayout(0),
               entries: [
-                { binding: 0, resource: { buffer: allocation.temporalView! } },
+                { binding: 0, resource: { buffer: frame.temporal!.viewBuffer } },
                 { binding: 1, resource: createNativeTextureView(frame.temporal!.seed) },
                 { binding: 2, resource: createNativeTextureView(frame.temporal!.response) },
                 { binding: 3, resource: createNativeTextureView(frame.temporal!.identity) },
@@ -313,10 +281,6 @@ export class NativeExecutionTiles {
 
   private destroyAllocation(allocation: TileAllocation): void {
     allocation.bins.destroy();
-    allocation.temporalView?.destroy();
-    if (allocation.handle) {
-      this.graphics!.resource_accounting.destroyed(allocation.handle);
-    }
   }
 
   private release(snapshot: TileSnapshot): void {

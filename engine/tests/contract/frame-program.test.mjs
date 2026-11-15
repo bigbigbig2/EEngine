@@ -352,7 +352,7 @@ test("Frame Program lowering wires owner resource contracts through Present", ()
   };
   const camera = {};
   const temporalSeed = {
-    frame: { seed: resource, response: resource, identity: resource, previousIdentity: resource },
+    frame: { seed: resource, response: resource, identity: resource, previousIdentity: resource, viewBuffer: resource },
     assertPreparedFrame() {},
     importProducts(graph, bind) {
       const imported = (name) =>

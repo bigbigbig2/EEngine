@@ -17,8 +17,7 @@ import { resolveGpuEncoder } from "../../framegraph/FrameGraph.js";
 import type { GpuNativeMaterialPublication } from "../../gpu/GpuNativeMaterialPublication.js";
 import { VIEW_GEOMETRY_CONTROL_OFFSETS } from "../../gpu/ViewGeometryAbi.js";
 import {
-  NATIVE_SURFACE_SETTINGS_BYTES,
-  FINAL_PIXEL_SURFACE_SETTINGS_BYTES
+  NATIVE_SURFACE_SETTINGS_BYTES
 } from "../../shaders/native_surface.js";
 import {
   NATIVE_TEMPORAL_SEED_VIEW_BYTES,
@@ -88,7 +87,7 @@ export interface NativeSurfaceFrame {
   readonly temporal?: {
     readonly seed: GPUTexture;
     readonly identity: GPUTexture;
-    readonly view: Uint8Array<ArrayBuffer>;
+    readonly viewBuffer: GPUBuffer;
   };
 }
 
@@ -441,6 +440,7 @@ export class NativeSurface {
         frame.reactive,
         frame.temporal?.seed,
         frame.temporal?.identity,
+        frame.temporal?.viewBuffer,
         frame.preExposure,
         frame.camera,
         frame.generationSource,
@@ -487,9 +487,7 @@ export class NativeSurface {
           });
         }
       }
-      const data = new ArrayBuffer(
-        this.finalPixel ? FINAL_PIXEL_SURFACE_SETTINGS_BYTES : NATIVE_SURFACE_SETTINGS_BYTES
-      );
+      const data = new ArrayBuffer(NATIVE_SURFACE_SETTINGS_BYTES);
       const words = new Uint32Array(data);
       const floats = new Float32Array(data);
       words[NATIVE_SURFACE_DEBUG_WORDS.borders] = Number(frame.diagnostic?.borders ?? false);
@@ -500,9 +498,6 @@ export class NativeSurface {
       floats.set([...frame.cameraPosition, 1], 12);
       for (let index = 0; index < 16; index++) {
         floats[16 + index] = frame.viewMatrix[index]!;
-      }
-      if (frame.temporal) {
-        new Uint8Array(data).set(frame.temporal.view, NATIVE_SURFACE_SETTINGS_BYTES);
       }
       this.device.queue.writeBuffer(state.settings, 0, data);
       this.device.queue.writeBuffer(
@@ -580,17 +575,11 @@ export class NativeSurface {
       throw new Error("Surface physical Seed profile must match its outputs");
     }
     if (frame.temporal) {
-      const temporalWords = new Uint32Array(frame.temporal.view.buffer, frame.temporal.view.byteOffset);
       if (
-        frame.temporal.view.byteLength !== NATIVE_TEMPORAL_SEED_VIEW_BYTES ||
+        frame.temporal.viewBuffer.size !== NATIVE_TEMPORAL_SEED_VIEW_BYTES ||
+        (frame.temporal.viewBuffer.usage & GPUBufferUsage.UNIFORM) === 0 ||
         frame.temporal.seed.format !== "rgba32float" ||
-        frame.temporal.identity.format !== "rgba32uint" ||
-        temporalWords[64] !== frame.width ||
-        temporalWords[65] !== frame.height ||
-        temporalWords[66]! > 1 ||
-        !new Float32Array(frame.temporal.view.buffer, frame.temporal.view.byteOffset, 64).every(
-          Number.isFinite
-        )
+        frame.temporal.identity.format !== "rgba32uint"
       ) {
         throw new RangeError("Final Pixel Seed violates its frozen ABI");
       }
@@ -729,9 +718,7 @@ export class NativeSurface {
       throw new RangeError("Native reflection receiver requires the complete writable viewport");
     }
     const compact = frame.publication.bins.length > 1;
-    const settingsBytes = this.finalPixel
-      ? FINAL_PIXEL_SURFACE_SETTINGS_BYTES
-      : NATIVE_SURFACE_SETTINGS_BYTES;
+    const settingsBytes = NATIVE_SURFACE_SETTINGS_BYTES;
     if (
       settingsBytes > this.device.limits.maxUniformBufferBindingSize ||
       settingsBytes > Number(this.device.limits.maxBufferSize)
@@ -758,7 +745,7 @@ export class NativeSurface {
         5,
         7,
         ...(this.reactive ? [8] : []),
-        ...(this.finalPixel ? [6, 9] : []),
+        ...(this.finalPixel ? [3, 6, 9] : []),
         11,
         12,
         13,
@@ -963,7 +950,7 @@ export class NativeSurface {
     try {
       const settings =
         previous?.settings ??
-        buffer(this.finalPixel ? FINAL_PIXEL_SURFACE_SETTINGS_BYTES : NATIVE_SURFACE_SETTINGS_BYTES);
+        buffer(NATIVE_SURFACE_SETTINGS_BYTES);
       const shadingView = previous?.shadingView ?? buffer(16);
       const directionalProfile = frame.routes
         .map((route) => frame.publication.descriptor(route.programIndex).opaqueDirectional)
@@ -1010,6 +997,7 @@ export class NativeSurface {
       }
       if (frame.temporal) {
         geometryEntries.push(
+          { binding: 3, resource: { buffer: frame.temporal.viewBuffer } },
           { binding: 6, resource: createNativeTextureView(frame.temporal.seed) },
           { binding: 9, resource: createNativeTextureView(frame.temporal.identity) }
         );

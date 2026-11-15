@@ -35,7 +35,7 @@ verifies:
 
 ### 当前执行合同：按授权逐步完成续作
 
-步骤一N2检查点为`db59c28f`。步骤二Tile共享与resident逆投影候选已否决并清理，路线B重放的本轮开工提案也已否决（§4.2），结果只读执行第12节。当前授权只做静态裁决，不实施新候选，不跨步骤三；恢复正确基线不是性能成果。既有父目标继续追踪，不因机制失败或子范围提交而消失。
+步骤一N2检查点为`db59c28f`。步骤二Tile共享与resident逆投影候选已否决并清理，路线B本轮开工提案已否决（§4.2）；步骤二明确延期且未完成，P-01／P-02保留回审。当前用户授权先做步骤三轻AO，再做有真实消费者的共享深度和Seed，保持scale 1.0，不进入步骤四。恢复正确基线不是性能成果，步骤三收益不代记步骤二。
 
 - **主目标是原生scale 1.0下减少真正执行的工作和存取。** 0.7/0.5在本轮之后；不把缩全局分辨率当内部架构成果。AO/SSSR/Cloud当前低率profile也必须如实注明，不称所有pass都是输出全分辨率。
 - **Q0和Q1共同组成主计划。** 用户接受有依据的画质取舍，不再只做精确等价的小整理。Q1不是等待全部Q0完成后的附录；具体改变及质量预算必须显式记录，不能伪称bitwise等价。
@@ -50,8 +50,8 @@ verifies:
 | 优先级 | owner与报告映射 | 本轮要少做什么 | 顺序理由与出口 |
 | --- | --- | --- | --- |
 | 1 | N2：P-07 / Arch-05 | 主计划实施Q1粗糙度平滑路由：真正减少Base/Coat trace rays、对应无用去噪与合成工作；高粗糙度保留IBL baseline | 当前约51万Base rays的实际工作比再整理candidate更值得动。先核查粗糙度分布；以射线/步数、完整SSSR和整帧配对裁决，不承诺固定减60% |
-| 2 | N1：P-01/P-02 / Arch-01 | mixed winner setup由逐像素重复改为有真实多consumer价值的共享setup生产；缩窄方向光FP32全率产品，减少额外恢复与交通 | Surface＋方向光仍是大头。先算全闭包break-even，不再试第三种小字典；Q1紧凑visibility/太阳缓变采样与精确几何重排一并设计 |
-| 3 | N5 AO＋共享底座：P-08/P-10 / Arch-04/05 | Q1轻双边重建删全率5-depth法线重算；共享实际可同源的depth/guide生成，删除可证明冗余的变换与身份复制 | 直接删算术/读取；先做真实消费者所需的最小产品，不以“格式不同”放弃联合生成，也不造Universal SurfaceRecord |
+| 延期，保留回审 | N1：P-01/P-02 / Arch-01 | 减少mixed winner恢复、方向光真实采样和全率中间交通，不预设必须共享setup产品 | 原候选失败不等于父目标完成；后续按届时热点与新基线重新裁决，不阻塞步骤三到六 |
+| 当前授权步骤三 | N5 AO＋共享底座：P-08/P-10 / Arch-04/05 | Q1轻重建删全率5-depth法线重算；frame instance motion-normal；SSSR借最终depth mip0、Seed camera直接共享 | 本轮闭包结果见执行§13；联合层级归约仍欠，不强并像素身份，不造Universal SurfaceRecord，不自动进入步骤四 |
 | 4 | N3：P-03/P-04 / Arch-03 | 减少不必要receiver重扫、非dirty caster展开、capacity chunk的CPU编码与重复compute→raster切换 | 补齐最终resident验证缺口后联合设计支持域复用和少segment stream；不再仅以40B header宣称完成 |
 | 5（Full Weather时前移至1） | N4：P-05/P-06 / Arch-02 | 常规相机终点走便宜系数prefix与低率边缘保持重建，实际削减heavy repair；反射用自身有界低成本介质profile；缩全率L/T交通 | 当前队列搬家和昂贵joint prefix没有证明净省。必须以所有天气owner总量、repair比例和全云/box上界裁决 |
 | 6 | N5后处理：P-09/P-11/P-12 / Arch-06 | donor LUT/f16局部热核、Bloom末级/Present终端交通、稳定uniform/bindings和小瞬态分配 | 保留已有效atlas/SPD，不重复施工；在同一输出闭包实施，不为少一个pass引入更贵大核 |
@@ -227,8 +227,14 @@ Q1允许froxel离散/低率重建、云内终点有界近似和反射自身较�
 
 ## 8. N5：FSR/AO/深度与输出收敛
 
-- **AO主计划Q1：** 中心depth＋已有低率Guide depth/边连接做轻双边上采样，删除全率5-depth法线重构。先完成fast scalar消费者；directional/debug有独立真实语义，不能丢。斜面/薄物体/轮廓串色、遮挡泄漏单列画质预算。必要motion-normal变换按instance生成，不每像素求逆。
+- **AO主计划Q1：** 中心depth＋已有低率Guide depth/边连接做轻双边上采样，删除全率5-depth法线重构。先完成fast scalar消费者；directional/debug有独立真实语义，不能丢。当前步骤三选定scalar source-plane profile：四个Guide提供法线、深度和量化边连接，以代表平面到中心的距离乘空间权重；不生成目标法线，不做目标法线点积／双侧平面检查。保持原radius和随深度增长的0.002容差、4倍拒绝域，边连接仍保留0.25下限；不是完整Intel Denoise。斜面仍用源平面保持，薄物体／折角和轮廓相对于双侧资格可更易漏AO或混入邻层，独立检查。directional/reference保留原全率资格和输出，不因scalar优化丢能力。
 - **共享底座：** 统一可共享的生成和输入，而非强制统一格式。RG16 outward min/max、R32 nearest和AO加权view-Z保留各自数值；late HZB已有indirect条件是既有能力。共享Seed前核实前后帧身份、实例变化和各效果接受域，未证明冗余就不能删除AO identity。
+
+2026-11-15用户授权：步骤二延期且未完成，P-01／P-02保留；本轮只实施步骤三。首个共享深度闭包以最终Visibility depth32为SSSR逻辑mip0，最近值层只分配原mip1..6并保留NPOT覆盖，不用RG16或AO weighted值替代。删除SSSR全率R32复制产品及dispatch；AO仍读同一最终深度，weighted hierarchy不改。Seed相机272B由NativeTemporalSeed一次上传，Tiles／Surface／AO temporal／透明接收者直接借用；不复制像素Seed给前置AO，不搬动AO到Surface之后形成依赖环，不删除AO独立lineage。两个不同语义的像素产品不因名字相似强并。后续若要联合HZB／weighted／nearest归约，需解决首遍/recovery时点和NPOT/gutter差异，不能把本轮mip0共享称为整个P-10完成。
+
+成本：scalar每有效全率像素depth loads从5到1，删除4次view-depth变换、4个邻位置、叉乘／目标normal归一化，以及每tap目标plane和normal16权重；仍保留4Guide/信号、源plane和strength/power。新增texture／pass／barrier／history均0，Resolve仍8×8。SSSR每role删4WH bytes（1080p7.91MiB）与每帧4WH写入＋复制源读取，coarse mip语义不变，遍历多一个raw-depth binding和mip0选择，完整profile能力检查从9到10 sampled textures。1×1无coarse层时仅保留4B未消费占位以维持合法binding，不冒称零分配。Seed固定共享272B，AO相机416→144B，Surface设置480→208B，Tiles私有272B和透明临时camera退休；收益主要是删除重复上传/资源，不预报毫秒。0/50/100%有效覆盖时scalar删除0/2WH/4WH个邻depth load，SSSR有真实反射consumer才拥有coarse层；无消费者不添加共享空壳。所有GPU时间须最终同条件配对。
+
+AO temporal的motion-normal余子式移到既有frame instance snapshot producer，同原cross/dot顺序一次生成，每个authored active instance新增48B，frame stride288→336B；当前AO有效半率像素删除3次cross和1次determinant dot，保留原奇异1e-12拒绝、determinant除法／归一化和世界normal历史。AO绑定冻结instance generation与同帧control，不新建dispatch／cache；无AO时此48I写税仍存在，需在成本里明确，不能把最坏highWater容量当可见实例。Pixel lineage因材质身份和AO几何接受域不同继续独立，不从Native identity截取代用。此项为Local共同producer扩展，不称新的第三方算法移植。
 - **FSR：** 保留已有精确wx/wy和实际三层单dispatch SPD；下一步核对固定AMD完整Lanczos LUT permutation及deringing/曝光/reset。可用f16路径保留正确范围，depth/motion/坐标不盲降；不支持shader-f16时用同算法f32能力实现，不能伪称精确sin已退休。
 - **输出/CPU：** Bloom末级、RCAS、色彩与Present按真实consumer和顺序选择融合；保留曝光、HDR、量化与capture语义。mip uniforms/bindings及实际热组装有界复用，随resize/publication/fence退役，不建无界cache。
 

@@ -308,7 +308,7 @@ const PRODUCT_SPEC: Readonly<
     domain: "internal-full",
     format: "r32float",
     value: "full precision nearest reverse depth pyramid",
-    coverage: "all depth mips",
+    coverage: "logical mip0 borrows final depth; owned nearest mips1..6",
     invalid: "zero reverse depth",
     version: "frame",
   },

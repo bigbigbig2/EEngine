@@ -6,7 +6,7 @@ export const SSSR_WORK_PREPARE_WGSL = /* wgsl */ `
 ${SSSR_FRAME_WGSL}
 @group(0) @binding(0) var<uniform> frame: SssrFrame;
 @group(0) @binding(1) var<storage, read> receivers: array<u32>;
-@group(0) @binding(2) var depth: texture_2d<f32>;
+@group(0) @binding(2) var depth: texture_depth_2d;
 ${SSSR_WORK_SURFACE_WGSL}
 @group(0) @binding(3) var identity: texture_2d<u32>;
 @group(0) @binding(4) var<storage, read_write> output_surface: array<SssrWorkSurface>;
@@ -39,7 +39,7 @@ fn prepare_surface(coordinate: vec2u) -> SssrWorkSurface {
         coat_alpha = sssr_receiver_guide(index, 1u).w;
       }
       candidates[candidate_index] = SssrCandidate(base,
-        textureLoad(identity, vec2i(pixel), 0), textureLoad(depth, vec2i(pixel), 0).x,
+        textureLoad(identity, vec2i(pixel), 0), textureLoad(depth, vec2i(pixel), 0),
         coat_alpha, sssr_receiver_flags(index), true);
     }
   }

@@ -1,6 +1,7 @@
 import { XE_GTAO_PREP_UNIFORM_WGSL } from "../render/ao/XeGtaoPreparationAbi.js";
 import { NATIVE_TEMPORAL_SEED_VIEW_WGSL } from "../gpu/FinalPixelAbi.js";
 import { GPU_INSTANCE_RECORD_WGSL } from "../gpu/GpuInstanceAbi.js";
+import { GPU_FRAME_INSTANCE_WGSL } from "../gpu/GpuFrameInstanceAbi.js";
 import { GPU_VISIBILITY_KEY_WGSL } from "../gpu/GpuVisibilityKeyAbi.js";
 import { XE_GTAO_GUIDE_WGSL } from "./xegtao_filter.js";
 import { XE_GTAO_NORMAL_MATH_WGSL } from "./xegtao_preparation.js";
@@ -12,6 +13,7 @@ export const XE_GTAO_TEMPORAL_WGSL = /* wgsl */ `
 ${XE_GTAO_PREP_UNIFORM_WGSL}
 ${NATIVE_TEMPORAL_SEED_VIEW_WGSL}
 ${GPU_INSTANCE_RECORD_WGSL}
+${GPU_FRAME_INSTANCE_WGSL}
 ${GPU_VISIBILITY_KEY_WGSL}
 ${XE_GTAO_NORMAL_MATH_WGSL}
 ${XE_GTAO_GUIDE_WGSL}
@@ -22,9 +24,8 @@ ${XE_GTAO_GUIDE_WGSL}
 @group(0) @binding(5) var previous_identity: texture_2d<u32>;
 @group(0) @binding(6) var visibility: texture_2d<u32>;
 @group(0) @binding(7) var<storage, read> work: ViewClusterQueueRead;
-@group(0) @binding(8) var<storage, read> instances: array<EEngineInstanceRecord>;
+@group(0) @binding(8) var<storage, read> instances: array<EEngineFrameInstanceRecord>;
 struct AoTemporalView {
-  camera: NativeTemporalSeedView,
   control: vec4u, // valid, reserved
   previous_inverse_projection: mat4x4f,
   previous_inverse_view: mat4x4f,
@@ -33,6 +34,7 @@ struct AoTemporalView {
 @group(0) @binding(10) var output_signal: texture_storage_2d<rgba16float, write>;
 @group(0) @binding(11) var output_guide: texture_storage_2d<rgba32uint, write>;
 @group(0) @binding(12) var output_identity: texture_storage_2d<rgba32uint, write>;
+@group(0) @binding(13) var<uniform> seed_view: NativeTemporalSeedView;
 fn ao_lineage(instance: EEngineInstanceRecord, instance_slot: u32) -> vec4u {
   return vec4u(instance_slot + 1u, instance.instance_lifetime_generation,
     eengine_instance_geometry_generation(instance), instance.geometry_record_index);
@@ -57,22 +59,28 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
     textureStore(output_identity, pixel, vec4u(0u));
     return;
   }
-  let instance = instances[decoded.instance_slot];
+  let frame_instance = instances[decoded.instance_slot];
+  if (frame_instance.generation != work.control.generation) {
+    textureStore(output_signal, pixel, vec4f(1.0, 1.0, 0.0, 0.0));
+    textureStore(output_guide, pixel, vec4u(0u));
+    textureStore(output_identity, pixel, vec4u(0u));
+    return;
+  }
+  let instance = frame_instance.source;
   let lineage = ao_lineage(instance, decoded.instance_slot);
   let position = xe_view_position(xe_guide_uv(guide), bitcast<f32>(guide.y));
-  let current_world = temporal.camera.current_inverse_view * vec4f(position * vec3f(1.0, 1.0, -1.0), 1.0);
+  let current_world = seed_view.current_inverse_view * vec4f(position * vec3f(1.0, 1.0, -1.0), 1.0);
   let previous_world = eengine_instance_previous_from_current(instance) * current_world;
-  let previous_view = temporal.camera.previous_view * previous_world;
-  let previous_clip = temporal.camera.previous_projection * previous_view;
+  let previous_view = seed_view.previous_view * previous_world;
+  let previous_clip = seed_view.previous_projection * previous_view;
   let normal = xe_guide_normal(guide.z);
-  let world_normal = normalize((temporal.camera.current_inverse_view * vec4f(normal * vec3f(1.0, 1.0, -1.0), 0.0)).xyz);
+  let world_normal = normalize((seed_view.current_inverse_view * vec4f(normal * vec3f(1.0, 1.0, -1.0), 0.0)).xyz);
   // For rigid/affine motion, plane normal maps by inverse-transpose. Reject
   // invalid deformation motion via the shared Instance ABI rather than camera-only motion.
-  let transform = eengine_instance_previous_from_current(instance);
-  let c0 = transform[0].xyz; let c1 = transform[1].xyz; let c2 = transform[2].xyz;
-  let determinant = dot(c0, cross(c1, c2));
-  let previous_normal = normalize((cross(c1, c2) * world_normal.x +
-    cross(c2, c0) * world_normal.y + cross(c0, c1) * world_normal.z) / select(1.0, determinant, abs(determinant) > 1e-12));
+  let determinant = frame_instance.motion_normal_x.w;
+  let previous_normal = normalize((frame_instance.motion_normal_x.xyz * world_normal.x +
+    frame_instance.motion_normal_y.xyz * world_normal.y + frame_instance.motion_normal_z.xyz * world_normal.z) /
+    select(1.0, determinant, abs(determinant) > 1e-12));
   let current = clamp(textureLoad(current_signal, pixel, 0).x, 0.0, 1.0);
   var minimum = current; var maximum = current;
   var moment1 = 0.0; var moment2 = 0.0; var local_weight = 0.0;
@@ -92,7 +100,7 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
   let local_mean = moment1 / max(1.0, local_weight);
   let sigma = sqrt(max(0.0, moment2 / max(1.0, local_weight) - local_mean * local_mean));
   var old = vec4f(0.0); var sum = 0.0;
-  if (temporal.control.x != 0u && temporal.camera.control.z != 0u &&
+  if (temporal.control.x != 0u && seed_view.control.z != 0u &&
       eengine_instance_motion_valid(instance) && instance.dynamic_revision == 0u && abs(determinant) > 1e-12 &&
       previous_clip.w > 1e-6 && previous_clip.z >= 0.0 && previous_clip.z <= previous_clip.w) {
     let uv = previous_clip.xy / previous_clip.w * vec2f(0.5, -0.5) + 0.5;

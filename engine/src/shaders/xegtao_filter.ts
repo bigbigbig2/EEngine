@@ -24,6 +24,12 @@ fn xe_edge_connection(a: u32, b: u32, delta: vec2i) -> f32 {
   if (delta.y > 0) { weight *= ea.w * eb.z; }
   return weight;
 }
+fn xe_guide_connection(edges: u32, distance: vec2f) -> f32 {
+  let horizontal = select((edges >> 4u) & 3u, (edges >> 6u) & 3u, distance.x > 0.0);
+  let vertical = select(edges & 3u, (edges >> 2u) & 3u, distance.y > 0.0);
+  return select(f32(horizontal) / 3.0, 1.0, distance.x == 0.0) *
+    select(f32(vertical) / 3.0, 1.0, distance.y == 0.0);
+}
 fn xe_plane_weight(a: vec3f, b: vec3f, normal: vec3f) -> f32 {
   let error = abs(dot(b - a, normal));
   let tolerance = max(0.002 * xe.effect.x, a.z * 0.002);
@@ -60,6 +66,7 @@ var<workgroup> shared_guide: array<vec4u, 100>;
   if (source_depth > 0.0) {
     let z = xe_view_depth(source_depth);
     let position = xe_view_position((vec2f(full_pixel) + 0.5) * xe.viewport.zw, z);
+    ${profile.directional ? /* wgsl */ `
     let at = vec2i(full_pixel);
     let hi = vec2i(xe.viewport.xy) - vec2i(1);
     let left = xe_view_depth(textureLoad(raw_depth, clamp(at + vec2i(-1, 0), vec2i(0), hi), 0));
@@ -77,7 +84,11 @@ var<workgroup> shared_guide: array<vec4u, 100>;
       xe_view_position(center_uv + vec2f(0.0, xe.viewport.w), bottom) - position, full_edges.w >= full_edges.z);
     let cross_normal = cross(dx, dy);
     let full_normal = cross_normal * inverseSqrt(max(dot(cross_normal, cross_normal), 1e-20));
-    ${profile.directional ? "direction = full_normal;" : ""}
+    direction = full_normal;
+    let full_edge_bits = (u32(round(full_edges.x * 2.9)) << 6u) |
+      (u32(round(full_edges.y * 2.9)) << 4u) |
+      (u32(round(full_edges.z * 2.9)) << 2u) | u32(round(full_edges.w * 2.9));
+    ` : ""}
     // Scalar representatives follow the submitted four-phase cell offset;
     // directional representatives use the preferred top-left source.
     // Map full pixel centers to their actual source lattice before gathering.
@@ -97,14 +108,16 @@ var<workgroup> shared_guide: array<vec4u, 100>;
       if ((guide.w & 256u) == 0u) {
         continue;
       }
-      let normal = xe_guide_normal(guide.z);
-      let representative = xe_view_position(xe_guide_uv(guide), bitcast<f32>(guide.y));
       let source_xy = vec2f(f32(guide.x % u32(xe.viewport.x)), f32(guide.x / u32(xe.viewport.x)));
       let distance = (source_xy - vec2f(full_pixel)) / ${profile.rate}.0;
       let spatial = max(0.0, 1.0 - abs(distance.x)) * max(0.0, 1.0 - abs(distance.y));
-      let full_edge_bits = (u32(round(full_edges.x * 2.9)) << 6u) |
-        (u32(round(full_edges.y * 2.9)) << 4u) |
-        (u32(round(full_edges.z * 2.9)) << 2u) | u32(round(full_edges.w * 2.9));
+      if (spatial <= 0.0) {
+        continue;
+      }
+      let normal = xe_guide_normal(guide.z);
+      let representative = xe_view_position((source_xy + 0.5) * xe.viewport.zw, bitcast<f32>(guide.y));
+      let source_plane = xe_plane_weight(representative, position, normal);
+      ${profile.directional ? /* wgsl */ `
       let connection = xe_edge_connection(full_edge_bits, guide.w, vec2i(sign(distance)));
       let normal_dot = max(dot(full_normal, normal), 0.0);
       let normal2 = normal_dot * normal_dot;
@@ -112,8 +125,11 @@ var<workgroup> shared_guide: array<vec4u, 100>;
       let normal8 = normal4 * normal4;
       let normal_weight = normal8 * normal8;
       let target_plane = xe_plane_weight(position, representative, full_normal);
-      let source_plane = xe_plane_weight(representative, position, normal);
       let weight = spatial * min(target_plane, source_plane) * normal_weight * mix(0.25, 1.0, connection);
+      ` : /* wgsl */ `
+      let connection = xe_guide_connection(guide.w, distance);
+      let weight = spatial * source_plane * mix(0.25, 1.0, connection);
+      `}
       total += ${load} * weight;
       ${profile.directional ? "fallback += normal * weight;" : ""}
       weight_sum += weight;

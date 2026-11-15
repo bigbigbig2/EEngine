@@ -146,6 +146,8 @@ async function fixture() {
       maxSampledTexturesPerShaderStage: 4,
     },
     lost: loss.promise,
+    queue: { writeBuffer() {} },
+    createBuffer: ({ size, usage }) => ({ size, usage, destroy() {} }),
     createBindGroupLayout: (value) => value,
     createPipelineLayout: (value) => value,
     createShaderModule: (value) => value,
@@ -258,6 +260,7 @@ test("successful submit advances identity/camera together; abort and deferred re
   let previousIdentity = first.identity;
   for (const z of [-3, -4]) {
     const frame = f.owner.prepare(19, 13, "native", f.camera(z));
+    assert.equal(frame.viewBuffer, first.viewBuffer, "submitted cameras share one queue-ordered view buffer");
     assert.equal(frame.previousIdentity, previousIdentity);
     assert.equal(frame.previousValid, true);
     assert.equal(new Float32Array(frame.view.buffer)[46], z + 1);
@@ -304,7 +307,9 @@ test("empty replacement releases Seed after last consumer and returning scene ha
   const next = f.owner.prepare(19, 13, "native", f.camera(-3));
   assert.equal(next.previousValid, false);
   assert.notEqual(next.seed, frame.seed);
+  assert.notEqual(next.viewBuffer, frame.viewBuffer);
   f.owner.abort();
+  f.owner.releaseHistory();
   submitted.fence.resolve();
   await submitted.fence.promise;
   await Promise.resolve();

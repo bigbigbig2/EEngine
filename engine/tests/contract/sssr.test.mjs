@@ -128,7 +128,7 @@ test("SSSR complete viewport capacities include both lobes and skinny mip chains
   assert.equal(p.mipCount, 7);
   assert.ok(p.activeBytes <= 143 * p.pixels + 40 * p.tiles + 1048576);
   const narrow = planSssrCapacity(1, 2048, limits);
-  assert.equal(narrow.depthBytes, 4 * (2048 + 1024 + 512 + 256 + 128 + 64 + 32));
+  assert.equal(narrow.depthBytes, 4 * (1024 + 512 + 256 + 128 + 64 + 32));
   assert.ok(narrow.activeBytes <= 143 * narrow.pixels + 40 * narrow.tiles + 1048576);
   assert.equal(planSssrCapacity(1, 1, limits).mipCount, 1);
   assert.equal(

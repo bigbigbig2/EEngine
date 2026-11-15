@@ -522,7 +522,7 @@ export async function runNativeSurfaceIntegrationGpuOracle(
         lightingEntries,
         routes: routeResources(publication),
         reactive: seedFrame.response,
-        temporal: { seed: seedFrame.seed, identity: seedFrame.identity, view: seedFrame.view }
+        temporal: { seed: seedFrame.seed, identity: seedFrame.identity, viewBuffer: seedFrame.viewBuffer }
       });
       const temporalSettings = {
         renderWidth: width,

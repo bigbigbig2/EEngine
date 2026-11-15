@@ -77,14 +77,6 @@ export async function runFinalPixelSeedEpochGpuOracle() {
       };
       const frame = owner.prepare(19, 13, "native", camera);
       check(!frame.previousValid, "New device epoch reused history");
-      const view = device.createBuffer({
-        size: frame.view.byteLength,
-        usage: GPUBufferUsage.UNIFORM,
-        mappedAtCreation: true
-      });
-      new Uint8Array(view.getMappedRange()).set(frame.view);
-      view.unmap();
-      resources.push(view);
       const visibility = device.createTexture({
         size: [19, 13],
         format: "r32uint",
@@ -107,7 +99,7 @@ export async function runFinalPixelSeedEpochGpuOracle() {
       const group = device.createBindGroup({
         layout: pipeline.getBindGroupLayout(0),
         entries: [
-          { binding: 0, resource: { buffer: view } },
+          { binding: 0, resource: { buffer: frame.viewBuffer } },
           ...[frame.seed, frame.response, frame.identity, visibility].map((texture, index) => ({
             binding: index + 1,
             resource: texture.createView()
@@ -895,7 +887,7 @@ ${temporalV2 ? "  output[at + 7u] = bitcast<vec4u>(textureLoad(resolved_color, p
               lightingEntries: lighting,
               routes: routes(publication),
               reactive: seedFrame.response,
-              temporal: { seed: seedFrame.seed, identity: seedFrame.identity, view: seedFrame.view }
+              temporal: { seed: seedFrame.seed, identity: seedFrame.identity, viewBuffer: seedFrame.viewBuffer }
             },
             bins
           );

@@ -3256,3 +3256,16 @@ Adapt/Local：NativeTransparency/native_transparency的旧drawIndirect几何输�
 - **既有FSR Reuse / Local调度**：同revision已采用SDK1.1.4的`SpdReduce4`与精确Lanczos核 → `Fsr3ShadingChangePyramidPass`三层片上FP32归约、`Fsr3AccumulateShader`四横/四纵权重提取。保持求和顺序、NPOT clamp、deringing/pre-exposure/history资格，实际消费RG16的三个层级逐值一致；没有采用尚拟议LUT/polynomial/f16。GPU12组SPD/24组accumulate frozen products误差0；来源adoption范围不扩大。
 
 P01＋P02联合单元追加：**Reference / Local**，在线读取Wicked MIT `df44c3db4c4927492bc9c791eac715d98d7ed091/WickedEngine/shaders/surfaceHF.hlsli::{preload_internal,load_internal,load}`完整文件，与同pin`visibility_shadeCS.hlsl/main`；SHA256 `a29e88a82b91e35337f49c976d4cf30decfffc98144389c14b47338ef847a3ab`。setup→attribute立即插值→shade组织映射到`native_surface_frontend::{native_geometry_setup,native_surface_attributes}`；不移植bindless/ray-bary/half/per-vertex normalize，沿用Forge/DAIS本地homogeneous coefficient/finite CXY、G5读者与原normal/tangent算术，因此不称Wicked算法port/adoption。既有Bevy PCF/PCSS、Takram太阳与Seed/BRDF原核不变，只把query和Seed消费前移；新增早查询的成本进入整核。24组4320个属性/位置GPU数值误差0，stable-PCF静止/移动与soft-PCSS同帧旧入口HDR/Seed/response/identity逐字节一致，真实透明/SSSR/abort/resize通过。本机scale1静态Surface13.404→10.857ms、整帧35.753→33.645ms；不外推跨设备或宣称P01/P02全量目标完成，详情见执行第9节。
+
+### 2026-11-15 · 原生步骤三：轻scalar AO与真实共享消费者
+
+**Existing Reuse / Reference / Local**：重读Intel XeGTAO MIT `a5b1686c7ea37788eeb3576b5be47f7c03db532c/Source/Rendering/Shaders/XeGTAO.hlsli`（本地`.local/xegtao-v3-sources/XeGTAO.hlsli` SHA256 `30faf4f5013916c14694db20fe9ec7f0c786f2edac7610968f9391987115064e`）的`MainPass`、`DepthMIPFilter/PrefilterDepths16x16`与`Denoise`。保留已有完整weighted/falloff/horizon及directional积分／codec；新`xegtao_filter` scalar中心depth＋已有Guide源plane／量化连接是已授权Q1 Local profile，不移植或冒称完整Intel bilateral/Denoise，旧三邻gather/leak算法不恢复。Falcor BSD3 `95b516307065216b67aa6700c27e3777b3ad3811`的SVGF参考范围仍沿V3.1：本地四tap接受、moments/count/clamp与独立lineage完整保留，不合并不同接受域history。
+
+| 来源／性质 | 本地producer → 产品 → consumer | 保留／适配／未覆盖 |
+| --- | --- | --- |
+| Intel上述pin，Existing Reuse＋Local Q1 | Preparation/Main→weighted hierarchy与WorkGuide→scalar Filter/Resolve、Native/debug | scalar去全率目标normal，仍源plane/edges及strength；directional/reference不改；四相位斜面/薄层/无效/NPOT由独立CPU权重与实际GPU核验证，不提高为Intel新算法adoption |
+| 既有实例affine数学，Local | `view_geometry_instances`→frame motion cofactor/determinant→AO temporal | 原cross/dot、奇异阈值与normal除法不变；48B/instance显式成本，真实producer消费核包含非均匀shear/镜像；独立motion/identity保留 |
+| AMD SDK1.1.4 MIT `c6efa6bf7f2027b3ec94f28578bb5965eabb9e55`，Existing SSSR＋Local布局 | 最终visibility depth32→SSSR逻辑mip0；本地nearest reduction→owned mip1..6→traversal／work／finish | 原NPOT覆盖、最高7逻辑层、fixed-rate全trace/temporal/energy保留；不是移植SPD。mip0副本及copy dispatch退休，1×1合法占位4B；不把RG16或weighted值强并 |
+| Native Seed，Local ownership integration | NativeTemporalSeed→唯一272B相机→Tiles/Surface/AO temporal/透明receiver | 像素Seed/response/identity不变；一次queue-order上传，abort不推进角色，fenced retirement与device recovery；不是通用SurfaceRecord或共享像素history |
+
+真实四模式Renderer、HDR strength、运动/遮挡、abort/retry、resize/device recovery、多View，以及Surface对原正向reference的HDR/Seed/identity精确比较已集中通过；同条件scale1一轮Bistro结果与欠项只读[执行§13](../implementation/eengine-native-scale1-performance-reconstruction-execution-2026-11.md#13-步骤三轻ao与真实深度seed消费者2026-11-15)。三种深度层联合归约及全场景资格仍未交付，不扩大P-10/Arch-04完成声明。

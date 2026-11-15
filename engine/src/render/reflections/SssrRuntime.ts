@@ -15,8 +15,7 @@ import { SSSR_TEMPORAL_WGSL } from "../../shaders/sssr_temporal.js";
 import { SSSR_SPATIAL_WGSL } from "../../shaders/sssr_spatial.js";
 import { SSSR_FINISH_WGSL } from "../../shaders/sssr_composite.js";
 import {
-  SSSR_DEPTH_COPY_WGSL,
-  SSSR_DEPTH_REDUCE_WGSL,
+  sssrDepthReduceWgsl,
   SSSR_BLUE_NOISE_WGSL,
   SSSR_INDIRECT_WGSL
 } from "../../shaders/sssr_prepare.js";
@@ -89,7 +88,7 @@ export interface SssrFrameInput {
 }
 
 type Stage =
-  | "depthCopy"
+  | "depthFirstReduce"
   | "depthReduce"
   | "noise"
   | "args"
@@ -216,7 +215,8 @@ export class SssrRuntime {
           storage(3, false),
           storage(4, false),
           storage(5, false),
-          sampled(6, "uint")
+          sampled(6, "uint"),
+          sampled(7, "depth")
         ]
       });
     this.noiseTables = device.createBuffer({
@@ -293,10 +293,10 @@ export class SssrRuntime {
 
   private async initializePipelines(opticalProfile: "none" | "air" | "cloud"): Promise<void> {
     const definitions: readonly [Stage, string, readonly GPUBindGroupLayoutEntry[], boolean][] = [
-      ["depthCopy", SSSR_DEPTH_COPY_WGSL, [sampled(0, "depth"), output(1, "r32float")], false],
+      ["depthFirstReduce", sssrDepthReduceWgsl(true), [sampled(0, "depth"), output(1, "r32float")], false],
       [
         "depthReduce",
-        SSSR_DEPTH_REDUCE_WGSL,
+        sssrDepthReduceWgsl(false),
         [sampled(0, "unfilterable-float"), output(1, "r32float")],
         false
       ],
@@ -308,7 +308,7 @@ export class SssrRuntime {
         [
           uniform(0),
           storage(1, false),
-          sampled(2, "unfilterable-float"),
+          sampled(2, "depth"),
           sampled(3, "uint"),
           storage(4, true),
           storage(5, true),
@@ -785,14 +785,14 @@ export class SssrRuntime {
         ]
       }));
       const depth = texture(
-        "full reverse-Z hierarchy",
+        "coarse reverse-Z hierarchy",
         "r32float",
-        capacity.width,
-        capacity.height,
+        Math.max(1, capacity.width >> 1),
+        Math.max(1, capacity.height >> 1),
         1,
-        capacity.mipCount
+        Math.max(1, capacity.mipCount - 1)
       );
-      const depthViews = Array.from({ length: capacity.mipCount }, (_, mip) =>
+      const depthViews = Array.from({ length: depth.mipLevelCount }, (_, mip) =>
         depth.createView({ baseMipLevel: mip, mipLevelCount: 1 })
       );
       const surfaces = [0, 1].map((index) =>
@@ -894,18 +894,11 @@ export class SssrRuntime {
       throw new Error("SSSR frame was already encoded");
     }
     const { input, set, write } = pending;
-    this.dispatch(
-      encoder,
-      "depthCopy",
-      [this.view(input.depth), set.depthViews[0]!],
-      set.capacity.width,
-      set.capacity.height
-    );
     for (let mip = 1; mip < set.capacity.mipCount; mip++) {
       this.dispatch(
         encoder,
-        "depthReduce",
-        [set.depthViews[mip - 1]!, set.depthViews[mip]!],
+        mip === 1 ? "depthFirstReduce" : "depthReduce",
+        [mip === 1 ? this.view(input.depth) : set.depthViews[mip - 2]!, set.depthViews[mip - 1]!],
         Math.max(1, input.width >> mip),
         Math.max(1, input.height >> mip)
       );
@@ -930,7 +923,7 @@ export class SssrRuntime {
       [
         { buffer: set.uniforms[0]! },
         { buffer: input.receivers, size: set.capacity.receiverBytes },
-        set.depthViews[0]!,
+        this.view(input.depth),
         this.view(input.identity),
         { buffer: set.surfaces[write] },
         { buffer: set.rays },
@@ -1078,7 +1071,8 @@ export class SssrRuntime {
         { binding: 3, resource: { buffer: input.currentExposure, size: 4 } },
         { binding: 4, resource: { buffer: input.previousExposure, size: 4 } },
         { binding: 5, resource: { buffer: set.surfaces[this.requirePending().write] } },
-        { binding: 6, resource: this.view(input.identity) }
+        { binding: 6, resource: this.view(input.identity) },
+        { binding: 7, resource: this.view(input.depth) }
       ]
     });
   }

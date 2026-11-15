@@ -207,6 +207,11 @@ function compileSceneGraph(
   const bindSeed = <T extends object>(name: string, resolve: (runtime: NativeTemporalSeed) => T): T =>
     bind(`native-temporal/${name}`, (bindings) => resolve(bindings.temporalSeed));
   const seedProducts = owners.temporalSeed.importProducts(graph, bindSeed);
+  const seedView = graph.import_resource(
+    "Temporal/shared Seed view",
+    { kind: "imported" },
+    bindSeed("view-buffer", (owner) => owner.frame.viewBuffer)
+  );
   const tileFrame = bind("native-execution-tiles-frame", (bindings) => ({ bindings }));
   const tileTexture = (resource: unknown): GPUTexture => {
     const texture = resource as GPUTexture & { gpu_texture?: GPUTexture };
@@ -227,7 +232,7 @@ function compileSceneGraph(
           seed: frame.temporalSeed.frame.seed,
           response: frame.temporalSeed.frame.response,
           identity: frame.temporalSeed.frame.identity,
-          view: frame.temporalSeed.frame.view
+          viewBuffer: resources.get(seedView) as GPUBuffer
         }
       });
   };
@@ -244,6 +249,7 @@ function compileSceneGraph(
     executionTiles.read(result.frame.visibilityKey);
     executionTiles.read(result.frame.meshletWork.records);
     executionTiles.read(result.frame.frameInstances);
+    executionTiles.read(seedView);
     tileSeed = executionTiles.write(seedProducts.seed);
     tileResponse = executionTiles.write(seedProducts.response);
     tileIdentity = executionTiles.write(seedProducts.identity);
@@ -421,7 +427,7 @@ function compileSceneGraph(
           executionTiles: {
             owner: owners.surface.tiles,
             prepare: (resources: { get(id: ResourceId): unknown }) => prepareExecutionTiles({ bindings }, resources),
-            dependencies: [result.frame.visibilityKey, result.frame.meshletWork.records, result.frame.frameInstances],
+            dependencies: [result.frame.visibilityKey, result.frame.meshletWork.records, result.frame.frameInstances, seedView],
             outputs: [tileSeed, tileResponse, tileIdentity]
           }
         }))
@@ -902,8 +908,9 @@ function compileSceneGraph(
                     bind: (name, resolve) =>
                       bind(`ao-history/${name}`, (bindings) => resolve(bindings.aoTemporal)),
                     visibility: result.frame.visibilityKey,
-                    instances,
-                    work: result.frame.meshletWork.records
+                    instances: result.frame.frameInstances,
+                    work: result.frame.meshletWork.records,
+                    seedView
                   }
                 : undefined
             })
@@ -1183,7 +1190,7 @@ function compileSceneGraph(
         temporal: {
           seed: texture(seed),
           identity: texture(identity),
-          view: frame.temporalSeed.frame.view
+          viewBuffer: resources.get(seedView) as GPUBuffer
         },
         geometry: nativeWinnerGeometry(frame.job.prepared.execution, frame.runtime),
         publication: material.publication,
@@ -1338,6 +1345,7 @@ function compileSceneGraph(
     });
   }
   native.read(tileSeed);
+  native.read(seedView);
   native.read(tileResponse);
   native.read(tileIdentity);
   reactive = native.write(tileResponse);
@@ -1587,7 +1595,7 @@ function compileSceneGraph(
               : {
                   receiver: texture(oit!.receiver!),
                   depth: texture(oit!.receiverDepth!),
-                  view: frame.temporalSeed.frame.view
+                  viewBuffer: resources.get(seedView) as GPUBuffer
                 },
           lightingEntries: entries,
           virtualFeedback: frame.virtualTextures?.frameFeedback
@@ -1625,6 +1633,7 @@ function compileSceneGraph(
       });
     }
     for (const id of [
+      ...(temporalPolicy === "bypass" ? [] : [seedView]),
       cameraBuffer,
       result.frame.depth,
       result.frame.meshletWork.records,

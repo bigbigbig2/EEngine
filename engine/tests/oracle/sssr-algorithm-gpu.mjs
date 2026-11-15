@@ -442,7 +442,8 @@ fn function_main(@builtin(global_invocation_id) id: vec3u) {
             { binding: 3, resource: { buffer: fixture.input.currentExposure, size: 4 } },
             { binding: 4, resource: { buffer: fixture.input.previousExposure, size: 4 } },
             { binding: 5, resource: { buffer: set.surfaces[runtime.pending.write] } },
-            { binding: 6, resource: fixture.input.identity.createView() }
+            { binding: 6, resource: fixture.input.identity.createView() },
+            { binding: 7, resource: fixture.input.depth.createView() }
           ]
         })
       );
@@ -467,9 +468,10 @@ fn function_main(@builtin(global_invocation_id) id: vec3u) {
     const resultRead = observeBuffer(encoder, resultBuffer, resultBuffer.size, "function results");
     const limitedRead = observeBuffer(encoder, limitedResult, limitedResult.size, "bounded results");
     const lengthRead = observeTexture(encoder, set.rayLength, "large world distance");
-    const pyramidRead = Array.from({ length: products.capacity.mipCount }, (_, mip) =>
-      observeTexture(encoder, set.depth, `NPOT${mip}`, mip)
-    );
+    const pyramidRead = [observeTexture(encoder, fixture.input.depth, "NPOT raw depth"),
+      ...Array.from({ length: products.capacity.mipCount - 1 }, (_, mip) =>
+        observeTexture(encoder, set.depth, `NPOT${mip + 1}`, mip)
+      )];
     device.queue.submit([encoder.finish()]);
     const done = device.queue.onSubmittedWorkDone();
     runtime.commit(done);

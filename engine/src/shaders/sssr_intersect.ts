@@ -163,9 +163,9 @@ fn sssr_march(origin: vec3f, direction: vec3f) -> SssrHit {
     if (!sssr_finite3(position) || !sssr_inside(position.xy) || position.z < 0.0 || position.z > 1.0) {
       return SssrHit(position, 0u, select(0u, 1u, sssr_finite3(position)));
     }
-    dimensions = vec2f(textureDimensions(depth_hierarchy, mip));
+    dimensions = vec2f(sssr_depth_extent(mip));
     let cell = position.xy * dimensions;
-    let surface_z = textureLoad(depth_hierarchy, vec2i(cell), mip).x;
+    let surface_z = sssr_depth_at_mip(vec2i(cell), mip);
     let xy_plane = (floor(cell) + floor_offset) / dimensions + uv_offset;
     var intersections = vec3f(3.402823466e38);
     if (direction.x != 0.0) {

@@ -4006,7 +4006,6 @@ export class Renderer {
           command,
           width,
           height,
-          state.seed.frame.view,
           ambientOcclusionChanged || cameraCut || cameraChanged || !state.seed.frame.previousValid,
           state.seed.previousCamera.inverseProjection,
           state.seed.previousCamera.inverseView

@@ -131,7 +131,7 @@ export function planSssrCapacity(
   if (
     limits.maxStorageTexturesPerShaderStage < 2 ||
     limits.maxStorageBuffersPerShaderStage < 7 ||
-    limits.maxSampledTexturesPerShaderStage < 9 ||
+    limits.maxSampledTexturesPerShaderStage < 10 ||
     limits.maxComputeWorkgroupStorageSize < 1600 ||
     limits.maxComputeInvocationsPerWorkgroup < 64 ||
     limits.maxComputeWorkgroupSizeX < 64 ||
@@ -140,12 +140,12 @@ export function planSssrCapacity(
     limits.maxTextureDimension2D < 128
   ) {
     throw new RangeError(
-      "SSSR complete profile requires two storage textures, seven buffers, nine sampled textures and 1600 B shared memory"
+      "SSSR complete profile requires two storage textures, seven buffers, ten sampled textures and 1600 B shared memory"
     );
   }
   const mipCount = Math.min(7, Math.floor(Math.log2(Math.max(width, height))) + 1);
-  let depthBytes = 0;
-  for (let mip = 0; mip < mipCount; mip++) {
+  let depthBytes = mipCount === 1 ? 4 : 0;
+  for (let mip = 1; mip < mipCount; mip++) {
     depthBytes += 4 * Math.max(1, width >> mip) * Math.max(1, height >> mip);
   }
   // Per lobe: two RGBA16F radiance + two RGBA16F statistics histories (32B/work).

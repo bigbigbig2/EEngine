@@ -82,8 +82,6 @@ export interface NativeSurfaceShaderProfile {
 }
 
 export const NATIVE_SURFACE_SETTINGS_BYTES = 208;
-export const FINAL_PIXEL_SURFACE_SETTINGS_BYTES =
-  NATIVE_SURFACE_SETTINGS_BYTES + NATIVE_TEMPORAL_SEED_VIEW_BYTES;
 const SURFACE_GRAPHS = new WeakMap<CompiledAppearanceGraph, Map<string, CompiledAppearanceGraph>>();
 
 /** Native Surface consumes radiance inputs only. Alpha belongs to the independent
@@ -221,6 +219,7 @@ export function nativeSurfaceBindingGroups(
   }
   if (profile.finalPixel) {
     geometry.push(
+      { binding: 3, visibility: COMPUTE, buffer: { type: "uniform", minBindingSize: NATIVE_TEMPORAL_SEED_VIEW_BYTES } },
       { binding: 6, visibility: COMPUTE, storageTexture: { format: "rgba32float", access: "write-only" } },
       { binding: 9, visibility: COMPUTE, storageTexture: { format: "rgba32uint", access: "write-only" } }
     );
@@ -934,7 +933,6 @@ struct NativeSurfaceSettings {
   view_matrix: mat4x4f,
   background: vec4f,
   inverse_view_projection: mat4x4f,
-  ${profile.finalPixel ? "temporal: NativeTemporalSeedView," : ""}
 }
 @group(0) @binding(0) var<uniform> settings: NativeSurfaceSettings;
 @group(0) @binding(1) var<storage, read> geometry_frame: ViewClusterQueueRead;
@@ -953,7 +951,8 @@ var<private> reflection_flags: u32 = 1u;`
 }
 
 ${reactiveDeclaration}
-${profile.finalPixel ? "fn seed_view() -> NativeTemporalSeedView { return settings.temporal; }" : ""}
+${profile.finalPixel ? `@group(0) @binding(3) var<uniform> temporal_view: NativeTemporalSeedView;
+fn seed_view() -> NativeTemporalSeedView { return temporal_view; }` : ""}
 ${productBindings}
 @group(2) @binding(0) var<storage, read> native_publication: array<u32>;
 ${profile.compact ? "@group(2) @binding(2) var<storage, read> native_tiles: array<u32>;" : ""}

@@ -17,11 +17,11 @@ verifies:
 
 # 原生比例 1.0 性能重构：执行计划
 
-2026-11-14纠偏与续作版，开工检查点`8230e2c4`；目标与质量合同见[设计](../design/eengine-native-scale1-performance-reconstruction-2026-11.md)。N1提交`8b64b761`，N2机制裁决`f56b2a90`，N3部分实现`16f1556c`，N4主体`8230e2c4`。步骤一N2结果见第11节，检查点`db59c28f`；**步骤二前两种候选失败撤出，路线B重放经静态审查否决开工，未完成优化**。2026-11-15裁决见§12.7；不实施新候选，不跨步骤三。
+2026-11-14纠偏与续作版，开工检查点`8230e2c4`；目标与质量合同见[设计](../design/eengine-native-scale1-performance-reconstruction-2026-11.md)。N1提交`8b64b761`，N2机制裁决`f56b2a90`，N3部分实现`16f1556c`，N4主体`8230e2c4`。步骤一N2结果见第11节，检查点`db59c28f`；**步骤二延期、未完成**，P-01／P-02／Arch-01保留回审。用户授权从主线`36acaaf0a`先做步骤三；本轮轻AO和最终depth／Seed相机直接共享闭包已交付，结果与尚欠父目标见§13。保持scale 1.0，不进入步骤四。
 
 ## 1. 执行顺序与模块边界
 
-撤销“按编号提交后即可顺序关闭父阶段”的旧执行口径。N是owner边界，P是报告问题映射，Arch是长期父目标；没有另起P/Q执行阶段。当前建议续作顺序为 **N2工作路由 → N1 setup/紧凑光照 → N5轻AO/共享生成 → N3复用/stream → N4真正减积分 → N5后处理/CPU → I0**；Full Weather为主场景时N4前移至首位，选择与成本理由见设计第2节。0.7/0.5仍在原生优化之后。以下保留既有交付顺序作追溯，不能当成继续实施授权。
+撤销“按编号提交后即可顺序关闭父阶段”的旧执行口径。N是owner边界，P是报告问题映射，Arch是长期父目标；没有另起P/Q执行阶段。本轮交付 **步骤三N5轻AO／最终depth与Seed camera共享闭包**，结果和未完成父目标见§13，停在步骤四边界；步骤二N1延期，后续按届时热点和同条件基线回审，不是步骤三到六的技术前置。步骤四到六仍按目标场景选择，Full Weather为主场景时N4可前移，均不在本轮授权内。I0须列延期欠项；0.7/0.5仍在原生优化之后。
 
 | 顺序 | 单元 | 实际交付/切换 | 状态 |
 | --- | --- | --- | --- |
@@ -34,7 +34,7 @@ verifies:
 | 6 | N2 SSSR（P07） | N2.1/2已提前完成；原N2.3稀疏history/halo负收益撤出；本轮步骤一增加Q1粗糙度路由 | 步骤一已交付：独立lobe淡出、统一截止、IBL基线、退出/重入及真实减ray；第11节。没有重启稀疏去噪或variance/copy，不追认所有SSSR优化完成 |
 | 7 | N3 VSM（P03、P04） | receiver/Tile合流、selected-dirty层次、resident pulling已切换；支持域复用与少segment光栅未交付 | **撤回N3完成。** 最终resident独立fixture失败，旧实验passed不可替代；完整生产正确性仍有验证缺口，不等于已证明生产错误。无最终版本净收益证据，详见第9节纠错 |
 | 8 | N4 Weather（P05、P06） | 四个子单元主体已接通并集中检查；local box保留精确积分、不走粗prefix，未宣告N4全量完成或净加速 | 相机联合prefix→显式终点repair/轻Resolve→逐像素时域→反射incident；scale1，停在N4剩余交付，不跨N5 |
-| 9 | N5 FSR/AO/输出（P08～P11） | 精确权重与三层SPD已提前完成 | 主计划Q1轻AO、donor LUT/f16与共享深度生成未实施；transform/identity、terminal和CPU仍有缺口，不以精确等价要求无限后置 |
+| 9 | N5 FSR/AO/输出（P08～P11） | 精确权重与三层SPD已提前完成；本轮scalar轻AO、instance motion-normal、最终depth和Seed相机共享见§13 | donor LUT/f16、三种深度层联合归约、terminal和CPU父目标仍有缺口；AO独立lineage保留有实际接受域依据，不计冗余退休 |
 | 10 | I0 原生组合资格 | 同条件 scale 1 GPU/CPU P50/P95、图像、峰值和运动 | 最终集中运行；不替代每个连通大单元一次短净成本检查 |
 | 后续 | S0 分辨率档位 | 依据新基线设计 0.7/0.5，不记入前面收益 | 延后，未设计细案 |
 
@@ -51,9 +51,9 @@ verifies:
 | P-05 / Arch-02 | 相机joint prefix、endpoint队列、轻Resolve、incident复用 | 有解析/语义结果；**无同天气整链净收益** | prefix仍调用完整joint transport；local box不走prefix；queue仍cloud_to_depth→cloud_segment；SSSR仍16步；新增两张全率RGBA32F | 禁止把搬家算减工作、反射误用相机prefix；替代为便宜系数prefix＋Q1低率边缘重建/有限例外与自身方向反射profile |
 | P-06 / Arch-02 | 删除5°cut，逐像素重投影/资格及repair检查 | 8°输入保留部分历史，未验证净帧收益 | reset/classify/args/integrate/reconstruct/repair args/integrate/finish仍8阶段，快转大量repair | 不删必要repair；联合initial/repair产品与依赖调度、降低真实修复量 |
 | P-07 / Arch-05 | 窄四候选、Base融合、无Coat布局；本轮Q1逐lobe淡出/统一截止、IBL基线和history退出/重入 | 本轮Bistro整帧31.711→25.307ms，SSSR7.790→1.718ms，Base511538→0；**此机位完全转IBL的Q1收益**，第11节。旧稀疏试验无保留收益 | 未采用variance/copy及动态GPU零Coat物理裁剪；其他粗糙度分布与完整跨场景运动资格未验证，不能按本机位外推 | 两种稀疏/halo组织继续否决；采用Native加权response/baseline＋现有compact/indirect，不新增队列/history/全屏产品 |
-| P-08 / Arch-04/05 | 本轮无主要结构切换 | 无 | 全率5-depth法线重建、逐像素motion-normal cofactor、独立identity历史仍在 | 不盲删identity或directional；Q1中心depth＋Guide边权重、instance变换与共享Seed完整语义替代 |
+| P-08 / Arch-04/05 | scalar中心depth＋Guide源平面Q1；motion-normal按frame instance生成；Seed相机共享 | Bistro同条件AO mean2.0992→1.8248ms，Resolve0.7946→0.5217ms；§13 | directional/reference保持原几何资格；AO独立identity未删；跨全部场景长运动资格未覆盖 | Q1不要求旧权重逐像素一致；identity／coverage／提交生命周期不放宽，不把camera共享叫像素history合并 |
 | P-09 / Arch-06 | wx/wy精确提取，实际消费三层SPD单dispatch | 算法/阶段组合结果保留；无完整FSR独立净收益归因 | history精确sin仍在；donor LUT/f16未启用 | 不套报告六层，不称精确sin退休；选固定AMD完整LUT profile与能力精度 |
-| P-10 / Arch-04 | late HZB间接条件是既有能力，非本轮新成果 | 无联合生成收益 | RG16保守HZB、R32 nearest、AO加权view-Z分别生产；共享生成交通未实现 | 否决直接错格式共绑，不否决共同producer；联合读取/归约后保留必要输出 |
+| P-10 / Arch-04 | late HZB间接条件既有；本轮SSSR逻辑mip0直接消费最终depth32，退休全率R32副本 | 每role删7.91MiB；SSSR stage1.7137→1.5754ms，组合计时不作独立归因；§13 | RG16 conservative／R32 coarse nearest／weighted view-Z仍分别归约，联合producer未交付 | 保留NPOT coverage、两阶段recovery时点及gutter，不将mip0共享冒称整个P-10完成 |
 | P-11 / Arch-06 | Surface/Tile有限角色binding复用、部分uniform复用 | 仅阶段CPU结果，不证明全引擎零分配 | Bloom每mip小uniform/createBindGroup、终端独立合成、VSM循环及N4临时资源 | 不全局强行Group0单绑；替代为真实热角色缓存、mip常量与终端闭包融合 |
 | P-12 / Arch-01/06 | filtered消费者gutter atlas硬件双线性＋mip混合、fenced SkySet池、scratch退休 | 有误差/生命周期和阶段组合收益，无报告单项毫秒兑现证据 | 跨设备/全HDR资格；raw square消费者仍软件过滤是不同语义，不冒称全部软件过滤已删 | 不强换raw radiance；保留有界pool和真实filtered产品，禁止常驻新旧两套 |
 
@@ -80,13 +80,13 @@ verifies:
 
 ### 续作步骤与主计划Q1
 
-以下是纠偏后的施工入口。**步骤一已交付；步骤二失败候选已清理，路线B静态否决，下一机制未选择；步骤三未启动。** 每行是一个连续闭包，不每个小步跑整机。
+以下是纠偏后的施工入口。**步骤一已交付；步骤二延期且未完成；步骤三本轮闭包已交付，联合归约等父目标欠项见§13。** 步骤二失败候选与路线B裁决保留，不自动选新机制。每个单元连续闭合，不每个小步跑整机；当前停在步骤四边界。
 
 | 顺序／单元 | 连续执行步骤 | 真正删除的工作／出口 |
 | --- | --- | --- |
 | 1 N2（已交付） | 固定路由/能量规则→统一Native/SSSR截止→原compact/indirect→退出/重入/Coat→组合检查/一次配对及分布核对；第11节 | 本机位Base射线归零，明确IBL质量取舍；R=0.55时[0.45,0.55]，保留公开截止控制。短移动仅局部观察，非完整运动资格 |
-| 2 N1（待选机制） | 先证原数值/容量和可归因净减工作，再选择完整producer/consumer闭包；不预设必须有unique setup产品。Tile、逆投影和本版B重放不实施，见§12 | 实际恢复与产品成本下降，Surface＋方向光总成本下降；不只把时间移到producer，不以失败子机制关闭父目标 |
-| 3 N5 AO/共享 | 核对成熟XeGTAO重建及Guide语义→固定Q1边权重profile→AO全部scalar consumer→必要instance motion-normal→联合深度生产/Seed消费者→可证明重复资源退休 | 删全率5-depth重建及重复生成；斜面/轮廓/薄物Q1差异明确，identity和directional能力完整；共享产品不预建空壳 |
+| 2 N1（延期，未完成） | 保留P-01 mixed恢复、P-02方向光采样／中间交通和Arch-01；回审时使用届时主线同场景scale 1.0新基线，再选择可证明减量的机制。Tile、逆投影和本版B重放不实施，见§12 | 实际恢复与产品成本下降，Surface＋方向光总成本下降；不只把时间移到producer，不以失败或延期关闭父目标 |
+| 3 N5 AO/共享（本轮闭包已交付） | scalar轻重建→instance motion-normal→SSSR借最终depth32／退休mip0副本→Seed相机唯一owner／全部直接消费者→集中验证；§13 | AO及组合GPU实测下降；共享深度限mip0、Seed限相机。三种层级联合归约和像素lineage合并未交付，不从已有提交／局部通过扩大完成范围 |
 | 4 N3 | 当前ABI独立resident fixture→支持域/失效设计→dirty incidence与完整容量→少segment stream/光栅→页commit/abort/延期闭环→旧chunk组织退休 | 少demand重扫、无关source、CPU命令和compute/raster切换；最终raster独立正确性与VSM/整帧成本不可留空 |
 | 5 N4 | 固定天气case→系数prefix与重叠语义→相机低率终点重建/有限repair→local box边界→反射自身profile→云initial/repair依赖合并→全率产品压缩/退休 | 实际march steps、repair覆盖和bytes下降；单列无天气/常规/云内/box最坏，不能只测Resolve或再搬一次队列 |
 | 6 N5输出 | 固定AMD LUT/f16完整profile→FSR消费/历史→Bloom mip常量/绑定→终端融合→HDR/capture/resize/退休 | sin/中间写回/瞬态分配与CPU下降；无consumer才删图，不以少pass容忍更贵大核 |
@@ -494,7 +494,7 @@ N4主体实现已接通，但剩余不只是复杂边界检查或补测：便宜
 
 ## 12. 步骤二N1失败记录、清理与重设计
 
-**当前状态覆盖本节旧候选施工措辞：** Tile共享与resident逆投影均已否决。12.2/12.3只保留失败设计原推算，不再是实施指令；原裁决与清理见12.4/12.5。本轮仅对路线B做静态裁决，见12.7；不实施新候选，不跨步骤三。
+**本节是步骤二历史裁决，不是当前施工指令。** Tile共享与resident逆投影均已否决。12.2/12.3只保留失败设计原推算；原裁决与清理见12.4/12.5，路线B静态裁决见12.7。步骤二延期、未完成；当前授权见第1节的步骤三。
 
 ### 12.1 已否决：Tile排序＋跨pass全屏setup产品
 
@@ -577,4 +577,50 @@ half方向光只有与Tile组合负收益测量，无单独资格；本次一并
 
 原件：`.local/validation/surface-step2-before-headless/front/{summary,surface-directory}.json`提供时间与队列；`.local/validation/surface-step2-before/front/workload-summary.json`仅为另一轮同机位工作量，不与headless拼汇时长。没有本轮性能采集、质量复测或代码修改。初始化优化不动；不新增实验开关、缓存、replay图或以别的Q1替代此失败边界。
 
-**执行停止点：** 步骤二仍未交付；P-01 mixed恢复、P-02真实采样/中间交通、Arch-01父目标继续追踪。重启B须给出不同的原合同可证明/低税表示及净成本根据，或新的明确Q1授权；不是增加容差、试换窗口参数或先写完再量。路线A未自动获批，步骤三未启动。
+**步骤二回审条件：** 步骤二延期且仍未交付；P-01 mixed恢复、P-02真实采样/中间交通、Arch-01父目标继续追踪。重启B须给出不同的原合同可证明/低税表示及净成本根据，或新的明确Q1授权；不是增加容差、试换窗口参数或先写完再量。路线A未自动获批。步骤三独立启动，收益不记入步骤二。
+
+## 13. 步骤三：轻AO与真实深度／Seed消费者（2026-11-15）
+
+### 13.1 范围、数据流与成本
+
+用户授权步骤二延期后先做步骤三，不进入步骤四；保持1920×1080／DPR1／scale1。旧§12中的停止措辞仅指当时的失败试验，不能覆盖本轮授权。
+
+- scalar performance／fast Resolve改为中心raw depth＋四个已有WorkGuide的源平面／边连接／空间权重；删除全率四邻depth读取、目标法线重构及双侧normal16/target-plane。原权重阈值、strength、power、四相位代表和时域不变；directional/reference保留完整原输出与资格。Q1薄面／折角／轮廓取舍及成本在设计§8，不称Intel完整Denoise移植。
+- `view_geometry_instances`既有producer每instance生成motion-normal的3个cofactor与determinant，frame stride288→336B（新增48×highWater容量／48×active写入）；AO temporal读同帧generation，删除每半率像素3cross/1dot。仍保留affine motion、奇异拒绝、独立lineage和有效history权重，不借材料identity冒充AO身份。
+- SSSR逻辑mip0直接借两阶段visibility最终depth32；只拥有原nearest mip1..6，每role删4WH=7.91MiB、一次全屏复制dispatch及其读写。原NPOT保守max覆盖和所有消费者的逻辑mip编号保留；新增一个depth binding与mip0选择，sampled能力要求9→10。1×1只保留4B未消费coarse占位，skinny／odd完整写域独立验证。
+- Seed像素ABI不变。NativeTemporalSeed持有唯一272B camera buffer、queue-order一次上传；Tiles／Surface／AO temporal／透明temporal receiver借用。删除Tiles私有camera、Surface内嵌272B、透明临时camera；AO camera416→144B。reset／abort只影响未提交角色，releaseHistory／destroy按last fence退役camera，设备丢失后重建。不把小camera节省包装为像素history大幅压缩。
+- 仍未交付：RG16保守HZB、R32 coarse nearest和AO weighted hierarchy联合归约；AO与Native像素lineage不能直接合并。前者的首遍／recovery时点和NPOT／gutter仍不同；后者的身份／接受域不同。未新增无consumer产品，不宣告P-10／Arch-04全部完成；后续回审不能丢掉这些父目标。
+
+### 13.2 集中正确性、生命周期与画面
+
+隔离快照`.local/native-step3-qualification/`冻结本轮代码与当时外部初始化改动，避免另一个工作流持续写源码使fresh build失效；不还原／提交其文件。运行期间外部初始化工作另行提交`89a884e5`，本轮比较只用冻结快照，不能混归因。
+
+- 快照及最终工作区typecheck／fresh build:test通过；直接FrameProgram／Seed／SSSR／AO contracts 36/36通过，Seed完整身份与camera账本A3单测另通过。快照后只有外部RendererCore初始化三处改动，未覆盖或回滚；最终工作区真实instance→AO temporal GPU复核通过。
+- `xegtao-sampling-closed.json`：原四模式Main／weighted mip／filter验证，加新scalar四相位独立source-plane CPU oracle（斜面、单像素薄层、无效Guide、背景和odd边界），原1byte预算内；没有放宽旧容差。
+- `xegtao-temporal-closed.json`：真实`view_geometry_instances`→AO temporal producer/consumer，rigid、非均匀scale/shear、镜像、身份重用、深度/法线拒绝、无效形变motion与reset通过。
+- `ao-functionality-final.json`：真实Renderer四模式、所有AO debug、Native HDR strength、半径/单位、运动/动态遮挡、abort/retry、defer、odd resize、upscale、设备恢复及独立多View通过。strength最大1byte、16倍单位误差0、动态遮挡warm/cold均差0。旧fixture未选authored环境导致全黑，修正为实际authored consumer；空场景只检查AO history退休，不把仍有天空/FSR消费者的Seed错误要求为0。
+- `sssr-algorithm.json`：完整nearest层逐值、odd/skinny、双lobe能量／identity／曝光／rate切换／abort/retry与GGX遍历通过。`sssr-phase12-production-final.json`：实际Renderer Base/Coat/unlit、IBL淡出与publication abort/retry/resize通过。
+- `native-surface-frontend-production-closed-final.json`：移动、近裁剪、镜像/剪切场景、stable-PCF与soft-PCSS的HDR／Seed／response／identity和shadow与冻结正向reference精确一致，abort/retry／193×129 resize通过，无GPU错误。只迁移reference的camera binding，不改变原恢复数学或放宽输出容差。
+- Bistro前后截图均已查看，机位一致，未见黑块、缺几何或明显轮廓漏AO；小场景运动由上述Renderer fixture验证，未做Bistro道路长轨迹或跨场景完整视觉资格。截图不替代该欠项。
+- `final-pixel-seed-epoch`旧入口静态导入已退休NativeVisibilityPass／缺失S3 reference，不能运行、不称通过；实际AO Renderer device recovery及Seed独立合同承担本轮生命周期，未恢复退休owner。旧direction-a测试的A1/A2源码字符串断言已有不相干陈旧失败，未借本轮回滚生产实现。
+
+### 13.3 一轮同条件性能配对
+
+原件位于`.local/native-step3-qualification/.local/validation/native-step3-pair-{before,after}-ready/`，每侧128个完整timestamp帧。前值通过Vite loader只覆写本轮owner为`36acaaf0a`，保留相同的冻结初始化代码，RendererCore仅恢复本轮删掉的AO camera参数；映射hash见`effective-source-overrides.json`。前后sourceChanged/errors均空、GPU计时完整128/128，Geometry和资源账本释放后均0；未全库、未三轮跑分。
+
+| 指标 | before | after | 实测变化 |
+| --- | ---: | ---: | --- |
+| 整帧GPU command mean |25.142784ms|24.718848ms|−0.423936ms，−1.69% |
+| 整帧GPU P50 / P95 |25.165824 /25.886720ms|24.707072 /25.427968ms|均−0.458752ms |
+| AO整stage mean |2.099200ms|1.824768ms|−0.274432ms，−13.07% |
+| AO fullResolve mean |0.794624ms|0.521728ms|−0.272896ms，−34.34% |
+| AO temporal mean |0.560128ms|0.564224ms|未证明提速，+0.004096ms |
+| SSSR整stage mean |1.713664ms|1.575424ms|−0.138240ms，−8.07% |
+| Surface193 mean |7.245824ms|7.253504ms|持平，不认领P-01收益 |
+| 方向光299 mean |2.132480ms|2.123776ms|持平，不认领P-02收益 |
+| renderSync submitted P50 |7.775ms|7.815ms|未改善 |
+| capture窗口提交帧率 |32.87/s|31.81/s|未改善，非普通显示FPS |
+
+单轮温度／频率会波动，不将1.69%外推跨机／全场景，也不把所有阶段毫秒相加。资源账本会话峰值约1012.41→1004.77MiB，是包含启动和瞬态池的峰值，不是驱动物理显存独立归因；SSSR每role删7.91MiB是descriptor事实。第一次工作区基线和因缺Spark mount失败的快照启动保留，不混入此配对。紧凑摘要见`.local/native-step3-comparison.json`，完整截图和逐帧原件在上述目录。
+
+**本轮结论：** 已交付轻scalar AO、motion-normal producer、最终depth mip0及Seed相机直接共享的闭包，实测收益小但为正，不是2ms级加速。步骤二仍延期；三种深度层联合归约、像素身份共享可行性及更广视觉资格继续列欠项，不宣告整个N5或报告P-08/P-10全量完成。停在本轮边界，不自动进入步骤四。

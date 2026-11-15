@@ -84,6 +84,7 @@ export class XeGtaoFilterPass {
         visibility: ResourceId;
         instances: ResourceId;
         work: ResourceId;
+        seedView: ResourceId;
       };
     }
   ): {
@@ -117,7 +118,8 @@ export class XeGtaoFilterPass {
           signal: source,
           visibility: history.visibility,
           instances: history.instances,
-          work: history.work
+          work: history.work,
+          seedView: history.seedView
         },
         history.bind
       );

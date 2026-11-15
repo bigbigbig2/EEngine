@@ -9,6 +9,7 @@ globalThis.GPUTextureUsage = {
   STORAGE_BINDING: 8,
   RENDER_ATTACHMENT: 16
 };
+globalThis.GPUBufferUsage = { COPY_DST: 8, UNIFORM: 64 };
 
 const { AppearanceGraphBuilder } = await import("../../.test-dist/material/AppearanceGraph.js");
 const { compileAppearanceGraph } = await import("../../.test-dist/material/AppearanceGraphCompiler.js");
@@ -78,7 +79,7 @@ test("A3: TemporalIdentity preserves all four words in rgba32uint (52 B/px total
   assert.doesNotMatch(seedWgsl, /seed_pack_identity|% 4094u|% 63u/);
   assert.doesNotMatch(NATIVE_TEMPORAL_SEED_CLASSIFY_WGSL, /seed_unpack_identity/);
   assert.doesNotMatch(NATIVE_TEMPORAL_SEED_CLASSIFY_WGSL, /unpack_identity/);
-  assert.ok(NATIVE_TEMPORAL_SEED_CLASSIFY_WGSL.includes("current_response.z > 0.5"));
+  assert.ok(NATIVE_TEMPORAL_SEED_CLASSIFY_WGSL.includes("current_response.z > 0.75"));
 
   const groups = nativeSurfaceBindingGroups([], {
     compact: true,
@@ -107,7 +108,8 @@ test("A3: TemporalIdentity preserves all four words in rgba32uint (52 B/px total
     currentHzbLateRecheck: false,
     activeSets: [0],
     hasLit: true,
-    physicalEnvironment: true
+    physicalEnvironment: true,
+    environmentSource: "physical"
   });
   const identityFact = program.facts.find((f) => f.product === "temporal-identity");
   assert.equal(identityFact?.format, "rgba32uint");
@@ -122,6 +124,8 @@ test("A3: TemporalIdentity preserves all four words in rgba32uint (52 B/px total
       maxSampledTexturesPerShaderStage: 4
     },
     lost: new Promise(() => {}),
+    queue: { writeBuffer() {} },
+    createBuffer: ({ size, usage }) => ({ size, usage, destroy() {} }),
     createBindGroupLayout: (v) => v,
     createPipelineLayout: (v) => v,
     createShaderModule: (v) => v,
@@ -156,8 +160,8 @@ test("A3: TemporalIdentity preserves all four words in rgba32uint (52 B/px total
   });
   assert.equal(frame.identity.format, "rgba32uint");
   assert.equal(frame.previousIdentity.format, "rgba32uint");
-  assert.equal(owner.allocatedBytes, 32 * 16 * 52);
-  assert.equal(accounting.snapshot().totalBytes, 32 * 16 * 52);
+  assert.equal(owner.allocatedBytes, 32 * 16 * 52 + frame.viewBuffer.size);
+  assert.equal(accounting.snapshot().totalBytes, 32 * 16 * 52 + frame.viewBuffer.size);
   owner.abort();
   owner.destroy();
   assert.equal(owner.allocatedBytes, 0);
