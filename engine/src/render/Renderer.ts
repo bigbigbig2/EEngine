@@ -1,8 +1,7 @@
 /** Public entry for the single Phase 1 Renderer composition root. */
 export { Renderer } from "./pipeline/RendererCore.js";
 export type {
-  FirstViewPreparationOptions,
+  AssetReleaseRenderOptions,
   RendererCapabilities,
-  RendererInitializeOptions,
-  SceneStreamingOptions
+  RendererInitializeOptions
 } from "./pipeline/RendererCore.js";

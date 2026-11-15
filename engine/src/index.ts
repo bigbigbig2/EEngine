@@ -28,10 +28,9 @@ export { View } from "./render/View.js";
 export type { ViewOptions, ViewTarget } from "./render/View.js";
 export {
   Renderer,
-  type FirstViewPreparationOptions,
+  type AssetReleaseRenderOptions,
   type RendererCapabilities,
-  type RendererInitializeOptions,
-  type SceneStreamingOptions
+  type RendererInitializeOptions
 } from "./render/Renderer.js";
 export {
   DEFAULT_RENDERER_CONFIG,

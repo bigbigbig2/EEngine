@@ -923,7 +923,6 @@ async function start(): Promise<void> {
       }
       rawInstance = asset.instantiate();
       scene.add(rawInstance);
-      await renderer!.prepare(scene);
     })();
   }
   await loading;
@@ -1070,7 +1069,7 @@ async function start(): Promise<void> {
   renderer.onFrameAvailable.add(resumeFrame);
   frameId = requestAnimationFrame(frame);
   await asset?.whenContentReady();
-  await renderer.prepare(scene);
+  if (!cooked) await renderer.prepare(scene);
   if (cooked) await cooked.settled();
   settled = true;
   if (!closing) {

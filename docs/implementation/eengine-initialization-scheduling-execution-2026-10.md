@@ -27,6 +27,63 @@ verifies:
 
 # 初始化调度执行计划
 
+## 2026-11-15 默认渲染启动收归引擎
+
+覆盖下文 Bistro-only 原型：公开 `prepareFirstView`、`prepareRemaining`、config 的
+`bootstrapFirstFrame` 删除。普通 render 在首次实际 View 中获取 immutable admission；
+单视图晴空 opaque 自动采用 Bootstrap，HDR/透明/天气/GI 保持原有真实着色能力。
+后台 coarse publication 最多 8 Model；`attachAssetRelease` 生命周期管理器持有 CPU attachment
+而不接管 source.close，首帧完成后清理启动 range demand，完整 Surface 后按 fence 逐批补齐。
+无离线索引（本次 HDR）走同一 render 准入/效果/预算，不为示例添加兼容开关。
+
+`prepare(scene)` 排空 Renderer attachment 的后续 membership、等待既有自动准备，再建立
+完整 owner 与对应管线；已有 Bootstrap 不能通过 appearance reuse 留在 complete prepare 中。
+Material 配置通过首次生成回调保留，不把 resolve attach 伪装为纹理/材质已准备。
+需要立即访问完整材质数组的三个地面编辑器显式保留完整 prepare；其余普通示例用 render 驱动。
+HDR 环境保持 authored，文件加载与 CPU 场景挂接重叠，不用物理环境替代。
+
+预热 replacement 不覆盖 active readiness。每 View 保留最多 4 个 semantic profile，key 包含
+hierarchy 深度和 opaque directional profile；提交只消费就绪候选。首帧计时改由真实 scene 帧
+GPU completion 记录，maintenance submit 不算 scene 帧。记录完整材质完成、场景提交间隔，
+同时保留主线程 LongTask 和 RAF 间隔，不互相替代。预算保持 2ms soft staging/row、原字节
+背压、完整单页进展，精确 GI 补完 donor 域再出帧。source cancel/release/recovery 管全 attachment。
+
+本地来源：复用既有 publication、FrameCoordinator、native compile、loader activation 和
+immutable index；没有新算法移植。Cost Card：每场景一个 lifetime/attachment cursor、每 View
+最多 4 个 readiness receipt、少量 O(1) 计数；不新增 GPU bytes/dispatch/submit 或 Worker；删除
+示例级启动循环和强制首帧全效果门禁。显式完整 prepare 仍会花完整准备成本，无索引时不会
+获得离线布局/读取包络收益，不承诺任意场景统一秒数。
+
+验证仅 Bistro 和普通 Hello HDR，Chrome headless/1920×1080/Vite 5178；两次顺序运行，
+最终运行记录 `.tmp/default-startup-final.log` 和 `.tmp/default-startup-{bistro,hdr}.json/png`：
+
+| 从 navigation 计 | Bistro（无专用启动开关/循环） | Hello HDR（无离线启动索引） |
+| --- | --- | --- |
+| 首帧 GPU 完成 | 19.172s | 8.125s |
+| 完整材质帧 GPU 完成 | 44.595s | 8.125s（首帧即完整） |
+| view-settled | 96.375s | 9.461s |
+| RAF P95 / 最大间隔 | 13.94 / 236.01ms | 13.98 / 14.00ms |
+| RAF ≥50ms 间隔 | 4 | 0 |
+| 主线程 LongTask（首帧后→收敛） | 6：50/52/68/76/53/66ms | 0 |
+| 场景提交 ≥50ms 间隔 / 最大 | 314 / 381.34ms | 1 / 193.64ms |
+
+两例页面/WebGPU 错误为空；Bistro 1533/1533 Model、完整 Surface、VSM graph stage 存在且
+texturesFull/geometryTarget/vsmValid=true；截图有地面/栏杆/花盆阴影。HDR 5/5 Model，
+environmentSource=authored，背景与金属反射可见，未运行晴空 Bootstrap。HDR 无 VSM consumer，
+其 vsmValid=true 仅表示无需阴影，不冒称 HDR 验证了 VSM 算法。
+
+未进 10s 的 Bistro 大头：资产挂接到 navigation 3.735s，几何准入约 3.977s，native+Tail
+联合准备约 10.461s；仍是首屏工作集/编译/上传门禁，不是并发数字。比旧 13.68s 样本慢，
+不把本轮 owner 迁移声明为性能提升；工作区同期存在其他 Surface/AO/SSSR 修改，保留且未
+混入本轮修改，不以这些采样推断单个改动的净收益。旧完整准备与新自动路径均留失败诊断。
+
+新鲜 build:test 和 6 个定点测试文件 84/84 通过；Bistro/HDR/Dungeon 专用 typecheck 通过。
+新增 explicit prepare 排空并等待匹配管线、普通 render 自动首视图/8 Model 批次、attachment
+abort、Bootstrap owner 不得 fast-reuse。中间 fixture 漏设 render_world_if_created 导致失败，
+补同一 world 接口后重跑保留原断言；未用生产 fallback 放宽契约。
+examples 全量 typecheck 暴露既有 virtualTextureDemo 全局声明冲突（缺少 setHashScale），
+未修无关声明或跑其他 browser 场景。没有同条件重复基准、pixel oracle 或显示 scanout 测量。
+
 ## 2026-11-15 Bistro 三段收口与验收
 
 实际选中依赖驱动 1MiB 有界读取包络，跨不同到达时间复用；重排按空间、资源类别和首用阶段，

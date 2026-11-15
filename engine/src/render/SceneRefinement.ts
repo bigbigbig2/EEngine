@@ -149,6 +149,10 @@ export class SceneRefinement {
     return Object.freeze({ ...this.state });
   }
 
+  get isSettled(): boolean {
+    return this.state.phase === "view-settled";
+  }
+
   /** Follows movement into the new epoch. Capacity resolves as limited;
    * release, device loss and failures reject, rather than hanging forever. */
   wait(signal?: AbortSignal): Promise<ReturnType<SceneRefinement["evidence"]>> {

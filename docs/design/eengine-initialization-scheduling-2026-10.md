@@ -45,15 +45,33 @@ verifies:
 
 ## 2026-11-15 启动首视图与着色质量合同
 
-此节覆盖下文旧启动路径的现行行为。`prepare(scene)` 保持完整材质准备；
-`prepareFirstView(scene, camera)` 只选择当前视锥的完整 coarse Model，并保留已提交成员。
-其余 Model 由调用者逐次 `prepareRemaining` 准入；普通 RAF 不得绕过调用者批次补全全场景。
-启用精确 Surfel GI 时，首视图准备使用完整场景域，避免缺少离屏 donor。
+此节覆盖下文 Bistro 原型及旧启动路径。普通 `render(scene, camera)` / View 渲染自动按首视图
+选择完整 coarse Model；一次最多 8 个剩余 Model 在后续普通帧之间准备和发布，不要求调用者
+编写启动开关或补全循环。`prepareFirstView`、`prepareRemaining` 和 `bootstrapFirstFrame`
+公开开关删除。多视图首轮不使用单相机裁剪，精确 Surfel GI 使用完整场景域，避免离屏 donor 缺失。
 
-`bootstrapFirstFrame` 默认关闭，只在显式启用的首视图、不透明晴空物理环境、非诊断且无 GI
-场景允许使用简化光照。它不是完整材质画质：保留真实几何、纹理和精确 alpha coverage，使用
+`prepare(scene)` 仍是显式完整就绪屏障：等待在途自动准备，排完 attached release 的剩余
+membership，准备全部 coarse Model、真实材质和匹配管线；即使当前 active 是 Bootstrap，
+也强制创建完整材质 owner，不复用简化快照，不依赖 caller 再 render 才能 resolve。
+它不承诺全部高精纹理/几何页及 VSM 页收敛，后者仍由 `whenSceneSettled` 的真实帧观察负责。
+
+默认渲染只在首次、单视图、不透明晴空物理环境、非诊断且无 GI 时允许简化光照。
+它不是完整材质画质：保留真实几何、纹理和精确 alpha coverage，使用
 物理太阳参数、BaseColor/Emissive；完整 BRDF、局部光源、IBL、AO、SSSR 和 VSM 延迟到完整档位。
-HDR authored 环境与普通 `prepare` 示例不自动进入此档位。
+HDR authored 环境、透明/天气/GI 和显式 `prepare` 不进入此档位，但都共享按需准备和有界
+publication。HDR 保留真实 authored IBL 和背景，而不是把 HDR 环境替换成物理太阳。
+
+`attachAssetRelease(scene, source, { camera?, signal?, onMaterial? })` 把 CPU release attachment
+交给 Renderer 的场景生命周期。可选 camera 仅加速离线索引目录筛选；没有索引时挂接普通
+轻目录，后续相同渲染路径仍执行 view-first Model 准入和分片 GPU 准备。Loader 不持有 GPU，
+source 仍由调用者关闭；Renderer release 先取消并排空 advance、撤销 GPU/world 再 detach，
+失败、销毁、device loss/recovery 不悄悄删去剩余 membership。onMaterial 在每个材质首次
+GPU consumer 之前执行，示例不能在异步挂接 resolve 时假定全部材质已生成。
+
+完整档位与背景 publication 各按 immutable profile/hierarchy key 保留最多 4 个就绪记录，
+预热 replacement 不覆盖 active readiness；只有候选完整准备后才进入提交链。删除原型中
+“每准备一个候选就使 active 全管线重新进入等待”的门禁。流式错误进原有 refinement 状态；
+额外报告首个完整材质帧完成及首帧后提交间隔，不能用 loading 维护提交冒充场景首帧。
 
 ### 三段收口：读取包络、完整档位与流式预算
 

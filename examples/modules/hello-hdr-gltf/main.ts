@@ -25,6 +25,7 @@ const canvas = element<HTMLCanvasElement>("viewport");
 const phase = element("phase");
 
 const scene = new Scene();
+scene.physical_environment.source = "authored";
 const camera = new PerspectiveCamera();
 camera.fovDegrees = 45;
 camera.near = 0.001;
@@ -74,6 +75,7 @@ function diagnosticReport() {
     marks: { ...startupMarks },
     frame: renderer?.frame_count ?? 0,
     refinement: renderer?.sceneRefinementEvidence(scene) ?? null,
+    initialization: renderer?.device ? renderer.initializationEvidence(scene) : null,
     memory: renderer?.graphics ? renderer.memoryEvidence() : null,
     accounting: renderer?.graphics?.resource_accounting.snapshot() ?? null,
     geometry: renderer?.sourcePublicationEvidence() ?? null,
@@ -85,6 +87,7 @@ function diagnosticReport() {
     renderState: renderer
       ? {
           vsm: renderer.shadowVisibilityEnabled,
+          environmentSource: scene.physical_environment.source,
           ao: renderer.ambientOcclusionSettings,
           ssr: renderer.screenSpaceReflectionsSettings,
           temporal: renderer.fsr3_enabled,
@@ -283,8 +286,6 @@ async function start(): Promise<void> {
 
   setPhase("加载离线烘焙场景 (Offline Cooked AssetRelease)");
   markStartup("scene-load-started");
-  scene.lights.environment = await environmentReady;
-
   cookedScene = await loadCookedScene(
     renderer,
     scene,
@@ -293,6 +294,7 @@ async function start(): Promise<void> {
     setPhase
   );
   loadAbort.signal.throwIfAborted();
+  scene.lights.environment = await environmentReady;
 
   sourceEvidence = {
     schema: cookedScene.manifest.schema,
@@ -312,9 +314,7 @@ async function start(): Promise<void> {
   orbit.maxDistance = Math.max(radius * 5, 0.3);
   orbit.reset();
 
-  markStartup("textures-ready");
-  markStartup("material-pipelines-ready");
-  markStartup("scene-published");
+  markStartup("scene-attached");
   loadAbort.signal.throwIfAborted();
   void cookedScene.settled().then(() => undefined, fail);
   running = true;

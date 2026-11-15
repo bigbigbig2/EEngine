@@ -51,7 +51,6 @@ import {
 const ui = new ExampleControls(PANEL);
 
 const MiB = 1024 ** 2;
-const streamBatchModels = 8;
 const query = new URLSearchParams(location.search);
 const fixture = query.get("fixture") === "1";
 const cookedMode = query.get("mode") !== "raw";
@@ -136,10 +135,6 @@ const startupSubmissions = { frames: 0, firstAtMs: null as number | null, lastAt
 let fullFrame = Infinity;
 let stableFrames = 0;
 let completionPending = false;
-let resolveFirstCompleted: (() => void) | undefined;
-const firstCompleted = new Promise<void>((resolve) => {
-  resolveFirstCompleted = resolve;
-});
 let frameId = 0;
 let refreshId = 0;
 let teardown: unknown = null;
@@ -789,7 +784,6 @@ async function start(): Promise<void> {
     requiredLimits: { maxStorageBuffersPerShaderStage: 16 },
     enableVsm: true,
     enablePhysicalEnvironment: true,
-    bootstrapFirstFrame: query.get("bootstrap") !== "0",
     ambientOcclusion: AO_DEMO_PRESET,
     screenSpaceReflections: SSSR_KITCHEN_PRESET,
     autoExposure,
@@ -811,10 +805,6 @@ async function start(): Promise<void> {
   setPhase("Reading / parsing GLB range catalog");
   ui.panel.onRefresh(refresh, { intervalMs: 500 });
   if (cookedMode) {
-    const prepareFirstVisibleView = async (currentRenderer: Renderer, currentScene: Scene) => {
-      resize();
-      await currentRenderer.prepareFirstView(currentScene, camera, { marginMeters: 2 });
-    };
     loading = loadCookedScene(
       renderer,
       scene,
@@ -827,12 +817,7 @@ async function start(): Promise<void> {
         framing = value;
         applyTavernFrontView(value);
       },
-      prepareFirstVisibleView,
-      query.get("startup") === "0" ? undefined : () => {
-        resize();
-        camera.update();
-        return { frustum: Array.from(camera.frustum), marginMeters: 2 };
-      }
+      camera
     ).then((value) => {
       cooked = value;
       sourceBytes = value.manifest.source.bytes;
@@ -890,7 +875,6 @@ async function start(): Promise<void> {
       }
       rawInstance = asset.instantiate();
       scene.add(rawInstance);
-      await renderer!.prepare(scene);
     })();
   }
   await loading;
@@ -977,8 +961,6 @@ async function start(): Promise<void> {
             if (closing) return;
             if (firstUsefulMs === null) {
               firstUsefulMs = performance.now() - started;
-              resolveFirstCompleted?.();
-              resolveFirstCompleted = undefined;
               setPhase("First completed frame / refining");
             }
             const evidence = renderer!.graphics.texture_residency_if_created?.evidence();
@@ -1022,24 +1004,8 @@ async function start(): Promise<void> {
     await renderer.prepare(scene);
     finishScenePreparation();
   } else {
-    await firstCompleted;
-    if (!closing) void streamCookedScene();
-  }
-}
-
-async function streamCookedScene(): Promise<void> {
-  try {
-    while (!closing && renderer) {
-      const attached = await cooked?.streamNext();
-      const more = await renderer.prepareRemaining(scene, { maxModels: streamBatchModels });
-      if (closing) return;
-      if (!more && !attached) break;
-      await new Promise<void>((resolve) => requestAnimationFrame(() => resolve()));
-    }
     if (cooked) await cooked.settled();
     finishScenePreparation();
-  } catch (error) {
-    fail(error);
   }
 }
 

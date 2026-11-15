@@ -94,6 +94,12 @@ export interface AssetReleaseAttachment {
   readonly cells: number;
   readonly placements: number;
 }
+export interface ProgressiveReleaseAttachment {
+  readonly remaining: boolean;
+  finishStartup?(): void;
+  advance(): Promise<void>;
+  detach(): void;
+}
 interface CellProduct {
   schema: "eengine-cell-product-v1";
   key: string;
@@ -142,6 +148,7 @@ export class AssetReleaseScene {
   #closed = false;
   #startup: ReleaseStartupPlan | undefined;
   #startupPlanning = false;
+  #onMaterial?: (material: StandardMaterial) => void;
   private constructor(
     readonly release: AssetRelease,
     readonly product: SceneProduct,
@@ -291,6 +298,7 @@ export class AssetReleaseScene {
             await image;
           }
           const material = instantiateMaterialProduct(this.materialProduct, this.#images, [index])[0]!;
+          this.#onMaterial?.(material);
           this.#materialInstances.set(index, material);
           return material;
         } catch (error) {
@@ -740,6 +748,81 @@ export class AssetReleaseScene {
       });
     } catch (error) {
       for (const key of keys) this.deactivateCell(key);
+      throw error;
+    }
+  }
+
+  /** Attach authored membership, optionally using an authenticated first-view index.
+   * The caller owns the attachment and serializes advance/withdrawal. Missing indexes
+   * use the normal lightweight directory; model and page admission is still deferred. */
+  async attachForRendering(
+    scene: Scene, frustum: readonly number[] | undefined, signal: AbortSignal,
+    onMaterial?: (material: StandardMaterial) => void
+  ): Promise<ProgressiveReleaseAttachment> {
+    if (this.#closed || this.#active.size || this.#loading.size) {
+      throw new Error("Progressive attachment requires a new live release scene");
+    }
+    this.#onMaterial = onMaterial;
+    if (!frustum || !this.release.root.startup) {
+      const attachment = await this.attach(scene, signal);
+      return {
+        remaining: false,
+        advance: async () => {},
+        detach: () => {
+          attachment.detach();
+          this.#onMaterial = undefined;
+        }
+      };
+    }
+    const plan = await this.prepareStartup(frustum, 2, signal);
+    const attached: string[] = [];
+    const remaining: { cell: CellEntry; blocks: number[]; next: number }[] = [];
+    let startupDemandActive = true;
+    const detach = () => {
+      remaining.length = 0;
+      this.#onMaterial = undefined;
+      for (const key of attached.splice(0)) {
+        this.deactivateCell(key);
+      }
+    };
+    try {
+      await this.release.prefetchStartup(plan.dependencies, signal);
+      const selections = new Map(plan.selected.map(({ cell, blocks }) => [cell, blocks]));
+      for (const [index, cell] of plan.cells.entries()) {
+        const entry = { key: cell.key, count: cell.count, blob: cell.blob, bounds: [...cell.bounds] };
+        const selected = plan.selectedBlocks ? selections.get(index) ?? [] : cell.blocks.map(({ index }) => index);
+        const wanted = new Set(selected);
+        for (let first = 0; first < selected.length; first += 32) {
+          attached.push(await this.activateCellBlocks(entry, selected.slice(first, first + 32), scene, signal));
+        }
+        const blocks = cell.blocks.map(({ index }) => index).filter((block) => !wanted.has(block));
+        if (blocks.length) {
+          remaining.push({ cell: entry, blocks, next: 0 });
+        }
+      }
+      return {
+        get remaining() { return remaining.length !== 0; },
+        finishStartup: () => {
+          if (startupDemandActive) {
+            startupDemandActive = false;
+            this.release.prioritizeStartup([]);
+          }
+        },
+        advance: async () => {
+          const batch = remaining[0];
+          if (!batch) {
+            return;
+          }
+          attached.push(await this.activateCellBlocks(batch.cell, batch.blocks.slice(batch.next, batch.next + 8), scene, signal));
+          batch.next += 8;
+          if (batch.next >= batch.blocks.length) {
+            remaining.shift();
+          }
+        },
+        detach
+      };
+    } catch (error) {
+      detach();
       throw error;
     }
   }

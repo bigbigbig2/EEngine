@@ -524,6 +524,7 @@ async function start(): Promise<void> {
     await cookedScene.dispose();
     return;
   }
+  await renderer.prepare(skyScene.scene);
   skyScene.attachMaterials(cookedScene.materials);
   renderer.invalidateTemporalHistory();
   skyScene.setOfflineMetadata({

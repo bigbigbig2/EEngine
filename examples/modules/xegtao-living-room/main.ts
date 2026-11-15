@@ -330,6 +330,10 @@ async function start(): Promise<void> {
   resetCamera();
   controls.movementSpeed = 1.5 / sceneInfo.metersPerWorldUnit;
   applySettings();
+  const materialUpdates: ((enabled: boolean) => void)[] = [];
+  setClay = (enabled) => {
+    for (const update of materialUpdates) update(enabled);
+  };
   loading = loadCookedScene(
     renderer,
     scene,
@@ -340,8 +344,9 @@ async function start(): Promise<void> {
     },
     128 * 1024 ** 2,
     (materials) => {
-      setClay = configureLabMaterials(materials);
-      setClay(ui.value("view") !== "material");
+      const update = configureLabMaterials(materials);
+      materialUpdates.push(update);
+      update(ui.value("view") !== "material");
       if (new URLSearchParams(location.search).get("aoLightingMaterialProbe") === "1") {
         configureAoLightingMaterialProbe(materials);
       }

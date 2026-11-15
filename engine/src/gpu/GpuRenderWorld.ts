@@ -258,6 +258,7 @@ export class GpuRenderWorld {
     retained: Int32Array,
     frameId: number | (() => number),
     command: GPUCommandContext,
+    replaceBootstrap = false,
   ): GpuRenderWorldHandle {
     const prior = this.byScene.get(scene);
     // The structural producer captured current authoring fields. A retry left
@@ -315,6 +316,7 @@ export class GpuRenderWorld {
       : captureAppearance(source);
     const previousAppearance = prior && this.nativeDescriptions.get(prior);
     const reuseAppearance =
+      !replaceBootstrap &&
       prior !== undefined &&
       prior.nativeMaterials !== null &&
       previousAppearance !== undefined &&
