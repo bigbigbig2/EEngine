@@ -980,6 +980,7 @@ export class GpuNativeMaterialScene {
         throw new RangeError("Native material revision exhausted; republish the scene");
       }
       sources.push({
+        unlit: this.materialProfiles[sourceIndex]!.unlit,
         materialSlot: source.materialSlot,
         sides: this.materialProfiles[sourceIndex]!.sides,
         program,

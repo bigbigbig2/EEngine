@@ -49,6 +49,7 @@ import {
 } from "./specular_ambient_occlusion.js";
 import { NATIVE_SURFACE_OCCLUSION_WGSL } from "./surface_occlusion.js";
 import { atmosphereRuntimeWgsl } from "./atmosphere/runtime.js";
+import { NATIVE_GEOMETRY_INPUT } from "../material/NativeMaterialRecipe.js";
 
 import {
   nativeSurfacePhysicalSunLayoutEntries,
@@ -312,22 +313,7 @@ export function nativeSurfacePublicationDescriptors(
   return { descriptor };
 }
 
-export const GEOMETRY_INPUTS: Readonly<Record<string, number>> = Object.freeze({
-  uv0: 1,
-  uv1: 2,
-  uv2: 3,
-  vertexColor: 4,
-  normal: 5,
-  tangent: 6,
-  position: 7,
-  viewDirection: 8,
-  cameraPosition: 9,
-  worldPosition: 10,
-  worldNormal: 11,
-  worldTangent: 12,
-  viewPosition: 13,
-  viewNormal: 14
-});
+export const GEOMETRY_INPUTS: Readonly<Record<string, number>> = NATIVE_GEOMETRY_INPUT;
 
 /** Shared native PBR/IBL/solar math. Raster profiles supply geometry and inputs;
  * compute profiles retain their winner recovery and temporal writes. */
@@ -350,6 +336,13 @@ export function nativeSurfaceShadingWgsl(
           .slice(0, 3)
           .map((slot) => `values[${slot}u]`)
           .join(", ")})`;
+  };
+  const mappedNormal = (name: "normalTS" | "coatNormalTS"): string => {
+    const geometric = name === "normalTS" ? program.recipe?.normalIsGeometric : program.recipe?.coatNormalIsGeometric;
+    const value = program.outputs[name] === undefined || geometric === true
+      ? "normal"
+      : `basis * ${vector(name, "vec3f(0.0, 0.0, 1.0)")}`;
+    return `select(normal, native_safe_normal(${value}, normal), ${scalar(`${name}Validity`, "1.0")} > 0.5)`;
   };
   if (profile.bootstrap) {
     if (profile.forward) {
@@ -615,8 +608,8 @@ fn native_environment(material: StandardMaterial, normal: vec3f, direction: vec3
   material.translucencyWeight = clamp(${scalar("translucencyWeight", "0.0")}, 0.0, 1.0);
   material.coatFactor = clamp(${scalar("coatWeight", "0.0")}, 0.0, 1.0);
   material.coatRoughness = clamp(${scalar("coatRoughness", "1.0")}, 0.04, 1.0);
-  material.coatNormal = select(normal, native_safe_normal(basis * ${vector("coatNormalTS", "vec3f(0.0, 0.0, 1.0)")}, normal), ${scalar("coatNormalTSValidity", "1.0")} > 0.5);
-  let mapped_normal = select(normal, native_safe_normal(basis * ${vector("normalTS", "vec3f(0.0, 0.0, 1.0)")}, normal), ${scalar("normalTSValidity", "1.0")} > 0.5);
+  material.coatNormal = ${mappedNormal("coatNormalTS")};
+  let mapped_normal = ${mappedNormal("normalTS")};
   ${
     profile.diagnostic
       ? `switch settings.source_payload.z {
@@ -659,10 +652,23 @@ export function nativeSurfaceWgsl(
   if (!/^(?:[A-G]|B0|Q0|K)$/.test(costSlice)) {
     throw new RangeError("Native cost slice must be A through G, B0 or K (Resolve query keys)");
   }
-  let needs = profile.unlit ? (profile.finalPixel ? 1 << 7 : 0) : (1 << 7) | (1 << 5) | (1 << 6);
+  const basisRequired = !profile.unlit &&
+    ((program.outputs.normalTS !== undefined && program.recipe?.normalIsGeometric !== true) ||
+      (program.outputs.coatNormalTS !== undefined && program.recipe?.coatNormalIsGeometric !== true));
+  const normalRequired = !profile.unlit || !!profile.diagnostic;
+  let needs = profile.unlit ? (profile.finalPixel ? 1 << 7 : 0) : (1 << 7) | (1 << 5);
+  if (basisRequired) {
+    needs |= 1 << 6;
+  }
   if (profile.diagnostic && profile.unlit) needs |= 1 << 5;
   const geometryKinds = new Set<number>();
-  const centerGeometryKinds = new Set<number>([5, 6]);
+  const centerGeometryKinds = new Set<number>();
+  if (normalRequired) {
+    centerGeometryKinds.add(5);
+  }
+  if (basisRequired) {
+    centerGeometryKinds.add(6);
+  }
   const inputKinds: Array<number | undefined> = [];
   const inputExpressions: string[] = [];
   program.inputs.forEach((input, index) => {
@@ -861,9 +867,9 @@ ${inputs.join("\n")}
   let values = native_material_evaluate(entry.constant_base, inputs);
 ${fusedSun ? "" : rasterFlags}
   let position = resolved_position;
-  let normal = ${streamed ? "attributes.center.input_5" : `native_geometry_input_5(${geometryCenter})`}.xyz;
-  let tangent = ${streamed ? "attributes.center.input_6" : `native_geometry_input_6(${geometryCenter})`};
-  let basis = mat3x3f(tangent.xyz, cross(normal, tangent.xyz) * tangent.w, normal);
+  ${normalRequired ? `let normal = ${streamed ? "attributes.center.input_5" : `native_geometry_input_5(${geometryCenter})`}.xyz;` : ""}
+  ${basisRequired ? `let tangent = ${streamed ? "attributes.center.input_6" : `native_geometry_input_6(${geometryCenter})`};
+  let basis = mat3x3f(tangent.xyz, cross(normal, tangent.xyz) * tangent.w, normal);` : ""}
 ${material}
 `;
   if (costSlice === "A" || costSlice === "B0" || costSlice === "B" || costSlice === "C") {

@@ -11,9 +11,16 @@ import type {
 } from "./AppearanceProgramRegistry.js";
 import { nativeMaterialRevision } from "./NativeMaterialBindings.js";
 import { FINAL_PIXEL_DIRECTORY_WORDS, FINAL_PIXEL_DIRECTORY_WGSL } from "./FinalPixelAbi.js";
-import { NATIVE_PUBLICATION_HEADER_WORDS, NATIVE_MATERIAL_HASHED_ALPHA_FLAG } from "./NativePublicationAbi.js";
+import { NATIVE_MATERIAL_RECIPE_FEATURE } from "../material/NativeMaterialRecipe.js";
+import {
+  NATIVE_PUBLICATION_HEADER_WORDS,
+  NATIVE_MATERIAL_HASHED_ALPHA_FLAG,
+  NATIVE_MATERIAL_RECIPE_NEEDS_WORD,
+  NATIVE_MATERIAL_RECIPE_FLAGS_WORD
+} from "./NativePublicationAbi.js";
 
 export interface NativeMaterialPublicationSource {
+  readonly unlit?: boolean;
   readonly materialSlot: number;
   /** Bit 0 rasterizes single-sided instances, bit 1 double-sided instances. */
   readonly sides?: number;
@@ -54,6 +61,8 @@ export interface NativeMaterialPublicationSource {
 }
 
 export interface NativeMaterialPublishedEntry {
+  readonly recipeNeeds: number;
+  readonly recipeFlags: number;
   readonly materialSlot: number;
   readonly constantBase: number;
   readonly programIndex: number;
@@ -338,6 +347,13 @@ export class GpuNativeMaterialPublication {
         ]);
       entries.push(
         Object.freeze({
+          recipeNeeds: ((source.program.recipe?.geometryNeeds ?? 0) |
+            ((source.program.recipe?.gradientNeeds ?? 0) << 16)) >>> 0,
+          recipeFlags: (source.program.recipe?.features ?? 0) |
+            (source.program.virtualTextures ? NATIVE_MATERIAL_RECIPE_FEATURE.VirtualTexture : 0) |
+            (source.unlit ? NATIVE_MATERIAL_RECIPE_FEATURE.Unlit : 0) |
+            (source.raster?.alphaMask ? NATIVE_MATERIAL_RECIPE_FEATURE.Mask : 0) |
+            (alphaHash ? NATIVE_MATERIAL_RECIPE_FEATURE.Hashed : 0),
           materialSlot: source.materialSlot,
           bindingSet: source.bindingSet,
           constantBase: values.length,
@@ -528,6 +544,8 @@ export class GpuNativeMaterialPublication {
           entry.materialSlot * directoryWords
         );
         directory.set([entry.signature, entry.valueRevision], entry.materialSlot * directoryWords + 4);
+        directory[entry.materialSlot * directoryWords + NATIVE_MATERIAL_RECIPE_NEEDS_WORD] = entry.recipeNeeds;
+        directory[entry.materialSlot * directoryWords + NATIVE_MATERIAL_RECIPE_FLAGS_WORD] = entry.recipeFlags;
       }
       this.data.unmap();
       for (const buffer of buffers) {

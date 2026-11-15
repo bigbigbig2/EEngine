@@ -72,3 +72,5 @@ Receiver：低率与 Exact 共享有界 pool；planar 24/32B payload 外另有 f
 候选队列/Receiver容量约束补充：在完整Quad降率且Exact/Low互斥时，每个可见Quad贡献4个Exact或1个Low，所有sample合计不超过P；独立挑选的SSSR点应复用同Quad已有Exact样本，或强制该Quad回Exact，不能另外无界增加Receiver。因GPU可见数不能同帧回读，按P预分配的统一池只减少实际生产/读取工作，不保证物理分配缩小。按Profile静态缩小容量必须有完整最坏域证明；M1不得将样本数缩小冒称显存分配下降。64B header与48B Route只定义字段，不证明无分区浪费的并行分配器已实现；实施可复用现route-tile表达，按真实shader布局更新本合同。
 
 规范核对（2026-11-16）：[GPUWeb当前格式能力与limits](https://gpuweb.github.io/gpuweb/)、[MDN Tier1格式说明](https://developer.mozilla.org/en-US/docs/Web/API/GPUDevice/createTexture)。运行支持以本机negotiated feature/limit及真实创建验证为准，不用版本号推断。
+
+M1 Recipe局部实现更新（2026-11-16）：32B材质directory word6现为geometryNeeds低16bit/gradientNeeds高16bit，word7为NativeMaterialRecipe feature与实际publication flags；CPU accessor/WGSL NativeMaterialDirectoryEntry.recipe同步。Recipe与版本进入Program key，MaterialRevision仍原owner更新；没有新增buffer/binding，后续Work/Receiver候选尚未实现。

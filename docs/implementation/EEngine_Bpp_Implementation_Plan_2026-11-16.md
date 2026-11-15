@@ -3,6 +3,9 @@ id: implementation/eengine-bpp-frequency-decoupled-2026-11
 state: current
 verifies:
   files:
+    - engine/src/material/NativeMaterialRecipe.ts
+    - engine/src/shaders/native_surface.ts
+    - engine/src/gpu/GpuNativeMaterialPublication.ts
     - engine/src/render/program/FrameProgramLowering.ts
     - engine/src/gpu/PipelineCompilationQueue.ts
     - engine/src/devtools/SurfaceAuditMetrics.ts
@@ -602,3 +605,32 @@ node validation/tools/analyze-bpp-m0.mjs .local/validation/bpp-m0-2026-11-16-fin
 逐项复核①源码与消费冻结、②诊断、③输入、④ABI/Limits及关闭标准：源码/本机baseline/产品消费/固定release与limits已具备；冷诊断提供候选而非可执行eligibility，currentExact来自当前full-rate可见域、不是未来compact dispatch计数。Program GPU成本权重、VT逐quad Unknown、Sun独立资格和GI状态没有取得，**这些项目未完成**。原因并非编译或执行安全故障，而是需要后续实际producer/consumer或独立效果profile；在不放行Sparse收益声明的前提下不阻塞M1 Exact后台与Recipe施工，分别归M1/M2/M3，不反复重跑当前Bistro研究。按本次用户授权，允许这样有明确归属的非阻塞欠项进入下阶段；不是把原要求改写成通过。
 
 修补分析器：验证upper-byRoute总和、binPixels总和、拒绝空capture；对既有`final-verify`原件重放通过。Work合同补充sample总数≤P的前提与GPU未知可见数下预分配并不减少显存的事实。核对无生产双链、无热Shader修改、无额外submit；M0采用**受限关闭（非阻塞诊断欠项明确保留）**，提交后启动M1。文中“未自动启动/需授权”是原轮结果，本轮用户已连续授权下一步骤和分阶段提交，不再据此等待确认。
+
+<a id="m1-start"></a>
+
+## M1 启动记录：Recipe 与 Exact 材质单元（2026-11-16）
+
+**M1 已启动，整体尚未完成。** 用户连续授权后以M0提交`cbe69155`为基线；不把下述局部单元提交称为M1关闭，也不自动进入M2。M0停止门仍有效：没有足够收益依据的高税Sparse队列不进入默认hot path。剩余完整范围是Exact/Low工作组织、Receiver选点/映射/Finish全部消费、完整Seed写域与质量/成本资格。
+
+### 固定来源与施工判断
+
+实际重新读取WickedEngine MIT `df44c3db4c4927492bc9c791eac715d98d7ed091`：`visibility_resolveCS.hlsl` SHA256 `7e2e9f67d5778b711f1a1314f982cb12e76003df7da3f57f9a7a640a51e49a1c`、`visibility_shadeCS.hlsl` `d0756810d31c8855d0d71d88ee61a38b12b891237f787effb33e197911e6dc42`、`visibility_surfaceCS.hlsl` `a59de781417d88d2e000b9c9eb6dd959c8eacc2420562eafc29da44478c83d1e`、LICENSE。映射仍为Reference→本地Bins/geometry needs与分层消费者；该revision仍逐tile全率shade且依赖Wave/bindless，不是可直接依赖的WebGPU Software VRS内核，不将其全率surface提取照搬成额外GBuffer。
+
+重读AMD MIT `c6efa6bf7f2027b3ec94f28578bb5965eabb9e55/sdk/include/FidelityFX/gpu/sssr/ffx_sssr_classify_tiles.h`，SHA256 `f49754876ec010c391a49d0c3965d48cc34e0546134fced3052faf459a4b2f20`；完整mirror/base-ray/variance/copy/environment/tile分支核对后，保持既有EEngine fixed-rate trace/temporal/spatial profile，不以Receiver重构暗换AMD variance/copy算法。原件`.local/research/bpp-m1/`；没有新增第三方production代码。
+
+### 本单元实际实现
+
+- `NativeMaterialRecipe` 从编译后DCE IR提取geometryNeeds/gradientNeeds、纹理/Product、normal/coat/alpha、动态/view/nonlocal与UniformMaterial事实；gradient闭包沿用原CXY坐标祖先，不运行VM。
+- `NativeMaterialProgram.recipe`随bound program传播；Recipe版本/事实加入Program key，防止同源码但不同静态证明复用。数值参数编辑仍不改变相同事实下的Program key。
+- 现32B材质目录最后两个u32由reserved改为Recipe：word6为geometry/gradient各16bit，word7为编译与实际publication flags（含VT/MASK/Hashed/Unlit）；无需新增GPU binding或buffer。source/valueRevision与原子发布/retire保持原owner。该语义由CPU/WGSL同一directory布局同步消费，无旧owner桥。
+- Exact NativeSurface仅当normalTS/coatNormalTS或显式geometry输入需要时恢复tangent；无normal输出或严格证明(0,0,z>0)的固定中性法线使用几何法线并保留原normal归一化/validity。任意采样/动态/可编辑非固定方向保留完整basis；不是降低法线质量。常量Unlit空属性结构有合法占位，禁止生成空WGSL struct。
+
+Cost Card：目录新增0B，热GPU额外纹理sample/atomics/barriers/dispatch=0；编译冷CPU增加一次IR依赖遍历及Recipe key字段，publication多写既有8B槽；合格Exact程序删除3顶点tangent拉取/变换/插值与basis运算，normal-map程序保持原工作。没有测量整帧净收益，不称寄存器数下降。没有新history、submit、readback或资源lifetime。多View仍按原publication/Surface生命周期。
+
+### 验证及未完成
+
+已运行Recipe/publication定向测试，覆盖uniform/sampled/dynamic、gradient闭包、tangent保留/剥离、强静态证明的Program key、参数编辑、候选abort/编译失败/lease/fence/device-loss。真实`native-surface-frontend-production`在本轮Recipe/中性normal实现下通过，HDR/Seed/Response/Identity与独立冻结shader逐字节一致，PCF/PCSS、实际主链移动/abort-retry/nearclip/NPOT通过；原件`.local/validation/bpp-m1-recipe-neutral-normal-gpu.json`。后续只改Recipe key/Unlit flag后须重跑受影响定向检查，记录最终结果。
+
+M1整体**未完成**：尚未实现compact Exact/Low调度、全域独立Seed迁移、低率Receiver与异常池、SSSR全部消费者切换、Reference/Balanced画面对照、真实样本减量和净成本。不能把这些视为只欠M5集成，也不因本单元局部GPU通过就标M1通过。下一步继续同一M1，先核定Reference精确合成与Receiver最坏域；不扩大为M2/Sun或M3/GI施工。
+
+本单元最终收口：新鲜`build:test`、13项Recipe/publication定向测试通过；Program key与Unlit flag最终修改后`native-surface-frontend-production`再跑通过（`.local/validation/bpp-m1-recipe-final-gpu.json`，无GPU/browser错误），完整`engine build`通过（`.local/validation/bpp-m1-recipe-build-final.log`）。首轮新增Node fixture缺GPUShaderStage、UV缺coordinateDomain为fixture错误，已修正原因后重跑；不是放宽算法断言。以一个连贯局部单元单独提交，M1整体仍开放。

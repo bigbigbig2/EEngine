@@ -5,8 +5,14 @@ import type {
 import { APPEARANCE_DEPENDENCY as DEPENDENCY } from "../material/AppearanceGraphCompiler.js";
 import { operationWgsl } from "./appearance_operations.js";
 import { APPEARANCE_NORMAL_FILTER_WGSL } from "./appearance_normal_filter.js";
+import {
+  NATIVE_MATERIAL_RECIPE_VERSION,
+  nativeMaterialRecipe,
+  type NativeMaterialRecipe
+} from "../material/NativeMaterialRecipe.js";
 
 export interface NativeMaterialProgram {
+  readonly recipe?: NativeMaterialRecipe;
   readonly virtualTextures?: boolean;
   readonly virtualTextureScreenPriority?: boolean;
   readonly source: string;
@@ -287,14 +293,18 @@ ${lines.join("\n")}
   return array<f32, ${width}>(${result.length ? result.join(", ") : "0.0"});
 }
 `;
+  const recipe = nativeMaterialRecipe(program);
   const key = JSON.stringify([
     source,
     program.inputs.map((input) => [input.name, input.width, input.domain]),
     program.samples.map((sample) => [sample.binding.decode, sample.readMask]),
     program.productReads?.map((read) => [read.field.width, read.field.format, read.uv === null]) ?? [],
-    outputs
+    outputs,
+    NATIVE_MATERIAL_RECIPE_VERSION,
+    recipe
   ]);
   const lowered: NativeMaterialProgram = Object.freeze({
+    recipe,
     source,
     key,
     constants: Object.freeze(constants),

@@ -3,6 +3,8 @@ id: porting/renderer
 state: current
 verifies:
   files:
+    - engine/src/material/NativeMaterialRecipe.ts
+    - engine/src/gpu/GpuNativeMaterialPublication.ts
     - engine/src/devtools/SurfaceAuditMetrics.ts
     - validation/labs/bistro-cost-map/bpp-census.mjs
     - engine/src/framegraph/BufferUploadPlan.ts
@@ -3283,3 +3285,7 @@ P01＋P02联合单元追加：**Reference / Local**，在线读取Wicked MIT `df
 ### B++ M0 冻结与诊断（2026-11-16）
 
 **Local integration，无新增算法adoption**：`SurfaceAuditMetrics`→独立`validation/labs/bistro-cost-map/{bpp-census,surface-audit}`→当前full-rate Visibility/Seed/Identity/HDR/SSSR Receiver观察→`GpuMetricReadback` issued-ticket异步读取。仅确定quad候选/拒绝和Route分布，未实现Software VRS或Proxy，不称Hable/UE/NRD移植。继承原Wicked `df44c3db4c4927492bc9c791eac715d98d7ed091` MIT的Bins/Surface Reference边界、AMD SDK1.1.4 `c6efa6bf7f2027b3ec94f28578bb5965eabb9e55` MIT/Playdead MIT的既有SSSR/FSR、WebGIYA `0cd7f96859adc34e181f34a5d804e53fa94799cb` MIT的既有Surfel完整profile；未修改这些内核/分支/历史语义，不扩大采纳状态。具体文件/阶段与未覆盖项见[B++执行M0](../implementation/EEngine_Bpp_Implementation_Plan_2026-11-16.md#m0-results)。未来M1/M3启动才固定新增donor与移植闭包，不能用本条代替源码研究。
+
+### B++ M1 Recipe / Exact输入（2026-11-16，局部单元）
+
+**Reference / Local integration**，未取得整体Software VRS adoption：复读Wicked MIT `df44c3db4c4927492bc9c791eac715d98d7ed091`的`visibility_resolveCS.hlsl::main`、`visibility_shadeCS.hlsl::main`、`visibility_surfaceCS.hlsl::main`，保既有tile/material分层与真实winner/CXY方向，不复制Wave/bindless或新增全率GBuffer；本地`NativeMaterialRecipe`→既有32B publication word6/7→native_surface按需normal/tangent恢复。静态中性normal证明、Program key事实、publication数值版本为Local编译/接线。AMD同pin `c6efa6bf7f2027b3ec94f28578bb5965eabb9e55`/MIT `ffx_sssr_classify_tiles.h::ClassifyTiles`完整mirror/variance/copy/fallback已核对，Receiver与fixed-rate算法尚未切换，不能称完整移植。文件hash/阶段映射与实际验证见[B++ M1启动记录](../implementation/EEngine_Bpp_Implementation_Plan_2026-11-16.md#m1-start)。

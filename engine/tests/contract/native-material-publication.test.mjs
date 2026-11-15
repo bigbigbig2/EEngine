@@ -49,6 +49,11 @@ test("unique native programs publish atomically and retire every code/resource l
     [0, 1, 0],
   );
   assert.equal(acquisitions, 2, "shared exact descriptors acquire code once, independent material slots remain complete");
+  const directory = publicationDirectory(publication);
+  for (const entry of publication.entries) {
+    assert.equal(directory[entry.materialSlot * 8 + 6], entry.recipeNeeds);
+    assert.equal(directory[entry.materialSlot * 8 + 7], entry.recipeFlags);
+  }
   assert.equal(preflights, 2, "the same immutable candidate descriptor is validated once");
   await tick();
   assert.equal(f.compiles.length, 2);
