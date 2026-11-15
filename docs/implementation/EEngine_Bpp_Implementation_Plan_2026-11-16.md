@@ -727,3 +727,25 @@ Cost Card：新增1个read-only storage binding、每有效像素一次紧凑mat
 复查M2条款：Exact Seed已按M1一次纠正消除重复恢复，未做Depth近似、不需要以近似motion替代实例运动；当前VT全部仍原Exact材质，已验证的Uniform Unlit低率无VT，故没有新增反馈缺口，但M2 Wanted/Used/cold-return集中验证仍欠。Sun低率代表/接触或薄墙Exact资格、紧凑产品/debug分离、VT页集需求验证**尚未实施**，不能称M2完成或M3已启动。本提交只是Sun无消费者删工的稳定单元；不把被否决的shared setup当作原计划低率Sun交付。
 
 M2本单元最终完整build通过（`bpp-m2-sun-demand-build.log`）。最终定向检查暴露无Sun产品时仍import directory的consumer违例，已将import/read限定在真实opaque-directional分支；重建build:test后22项全通过。不是为mock补空GPU对象；production无消费者不声明该目录边。M2仍开放。
+
+
+<a id="m2-exit"></a>
+### M2 低率Sun实测否决、VT闭合与受限退出（2026-11-16）
+
+**DECISION：按M2退出规则保留正确Full-Rate Sun、Exact融合Seed和原VT采样/反馈；删除低率Sun候选。M2受限退出，不宣称低率Sun/Depth Motion近似已交付；继续独立M3。** 用户连续授权下逐项复查，shared setup负例不是低率Sun交付，本轮实际构建并验证了低率过滤候选后才裁决；不因难或缺测试随意跳过。
+
+候选/来源：复读既有Bevy `fd98063564218bd210308675602a3e9643014c31` MIT/Apache-2.0 `shadow_sampling.wesl::sample_shadow_map_castano_thirteen`实际9tap/4depth双线性覆盖与本地`vsm_sample_castano_thirteen`、`vsm_receiver_plane_gradient`、fine/clip状态；原件`.local/native-surface-v2-research/shadow_sampling.wesl`。保原filter核，不简化PCSS或solar。候选是Local空间证明/调度，不称Bevy低率算法port。Wicked visibility shader只参考工作/消费者分层；没有直接可用WebGPU VRS实现，原固定pin边界不扩大。
+
+**已实际构建的低率Sun候选**：仅Balanced stable-PCF，四点同原primitive、静态实例、非MASK/Hashed、同已提交fine物理页/同texel cell、无clip过渡；四lane合作读覆盖原PCF必要深度的8×8域，含receiver plane/bias的四点reference上下界。完整域严格全亮或全遮挡才由代表点执行一次原PCF并共享；接触/薄墙/部分阴影、动态/页边界/缺页/debug均Exact，PCSS保持原profile；solar/cloud仍逐像素。没有shadow history或把Unknown当lit。原队列/资源owner和全域写保留，新增shared约4KiB、完整比较/4barrier和每候选quad64depth loads；ideal删3次PCF，worst全部失败另付证明税，明确不免费。
+
+`native-surface-low-rate-production`在该候选上通过冻结Shadow/HDR/Seed/Response/Identity逐值比较、PCF/PCSS、motion/abort/NPOT（`bpp-m2-low-sun-production.json`）；该fixture未记录实际接受数，因此**不声称已证明代表调用数降低**。真实Bistro Balanced固定原pose/profile各120帧：Sun静止P50/P95=3.080/3.277ms、移动3.015/3.408ms；command25.166/25.952、26.739/28.836ms。对先前同机Full-Rate的Sun约2.10ms明显负收益。证明税大于删除空间，**整个candidate shader、构造开关、shared/capability变更已删除**，保留原始patch/fingerprint/采集于`.local/validation/bpp-m2-low-sun/`。不进行第二轮cache/阈值/变workgroup研究；不把恢复后的绿结果追认为候选性能通过。
+
+**Pixel Facts裁决**：M1已做一次有实测依据的Exact融合Seed纠正（assigned复用恢复/unassigned单独合法写），当前全域identity/motion/response精确且唯一writer，已消除主要重复恢复税。低率材质只支持无VT Uniform Unlit，其独立Seed正确；Depth重建近似没有额外结构收益资格，本轮未实现，保原刚体/形变/镜像/非均匀数学，不以Camera Motion替代实例运动。完整128bit身份真实`native-temporal-identity`通过（`bpp-m2-temporal-identity.json`）。不将未实施的Depth Motion标绿；未来真实昂贵Low工作恢复后再评价。
+
+**VT实际闭合**：生产采样数学和反馈frequency不改。双mip参与时`native_vt_lookup`分别记录Wanted，实际ancestor记录Used；不改成仅主mip或1/64。新增GPU独立页号断言：cold/returned Wanted=[0,16]、Used=[20,20]，resident Used=[0,16]；原颜色/diagnostic/preview abort与retire保持（`bpp-m2-vt-demand.json`）。真实`streaming-vt-feedback`通过65537页overflow lossless wanted/used/importance、满ring/gap、collision、highest-page、domain shrink/grow/empty（`bpp-m2-vt-feedback-final.json`）。
+
+完整cooked terrain131074 triangles/2placements、512×320，原物理sky/Temporal/native material链，真实转向与返回：warm-origin32frames约293ms→opposite24frames274.7ms→return16frames127.9ms，settled缺页全0；四相位union页号145/147/145，返回Wanted与Used集合分别与原视角**精确一致**（`bpp-m2-vt-camera-return-final.json`），无feedback gaps/overflow/worker错误。数字是这一fixture墙钟恢复，不是通用P95或跨机保证；没有降低SSE/裁掉地形。当前VT所有material仍Exact（低率资格禁止Texture/VT），因此无新的代表点漏页域。future VT低率支持必须重新验证足迹/Unknown，不能据此自动放行。
+
+失败分类：第一次cold terrain判据错误要求相邻四相位相同，实际complete=true/pending=0但计数轮换，保原失败；改每完整四相位周期稳定比较，随后新增精确union页号而非放宽范围。候选撤回后旧build被harness判stale，重建后GPU运行；不使用旧build。12项VT material/residency检查通过；本轮生产最终等同`95b07c61`，仅新增验证fixture，无需因test-only改动重跑未改生产全build。已有Sun demand/full build/PCF/PCSS/Seed语义证据保持。
+
+**最终逐条核对**：唯一Sun owner/全域/limits/debug/页状态保留；低率过滤已构建后因真实负收益退出；更紧凑Sun产品未实现（当前RGB solar/debug有实际consumer，不能强缩成R8）；Pixel Facts保留已测Exact融合方案，Depth近似未采用；VT实际双mip/冷暖/返回/overflow/生命周期闭合。Dungeon/Island低率Sun画质矩阵、跨设备/通用P95未完成，不对已删除算法继续耗费集成。全率接触阴影/薄墙能力保持原实现，无新错误留生产。M3的Query/Surfel闭包不依赖被否决的Sun近似，故可以继续；M2状态是受限退出而非完整低率目标达成。

@@ -3304,3 +3304,6 @@ B++ M1退出纠正（Local integration）：Exact工作已恢复的position/inst
 
 
 B++ M2启动（Reference / Local）：复读既有Wicked MIT `df44c3db4c4927492bc9c791eac715d98d7ed091`两visibility shader的consumer分层，原Bevy Castano/Jimenez与本地solar核完整保留。Local Sun同primitive shared-setup候选数值正确但真实负收益已删除；保留native Recipe Unlit在resident recovery前拒绝的消费删工，主Graph/direct编码借用同publication。无新增算法port/adoption，低率Sun尚未交付；成本/否决原件见[B++ M2](../implementation/EEngine_Bpp_Implementation_Plan_2026-11-16.md#m2-start)。
+
+
+B++ M2退出（Local candidate rejected / Existing VT reuse）：复读Bevy `fd98063564218bd210308675602a3e9643014c31` MIT/Apache-2.0 Castano13完整tap与本地plane/page/clip。合作8×8深度域证明＋quad共享原filter候选因Bistro约+1ms Sun负收益已删除，未扩大adoption；保Full-Rate Sun和Exact Seed。LibVT `464397d9` MIT及既有Wicked dual-mip profile原lookup/footprint不改，GPU验证冷/暖/返回的精确Wanted/Used双mip、真实terrain camera-return、lossless overflow。不是新增VT降频或新算法port；[M2完整裁决](../implementation/EEngine_Bpp_Implementation_Plan_2026-11-16.md#m2-exit)。
