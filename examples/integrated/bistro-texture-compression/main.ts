@@ -776,6 +776,7 @@ async function start(): Promise<void> {
     sourceBytes = Number(head.headers.get("content-length"));
   }
   renderer = new Renderer({
+    materialQuality: query.get("materialQuality") === "Balanced" ? "Balanced" : "Reference",
     geometryProducts: {
       metadataBytes: 128 * MiB,
       residency: {

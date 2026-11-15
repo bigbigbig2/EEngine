@@ -3298,3 +3298,6 @@ B++ M1首个低率域（Local执行组织，非上游Software VRS移植）：原
 
 
 B++ M1 Receiver ABI v2（Local layout/ownership adaptation）：既有AMD MIT `c6efa6bf7f2027b3ec94f28578bb5965eabb9e55`/Playdead profile内核保持；`SssrAbi` indexed sample池→WorkPrepare/Intersect hit+origin/Finish/Debug全部消费，normal/alpha/response/baseline half精度、fixed-rate trace/temporal/spatial、支持选择/退出/energy语义原样保留。不是AMD low-rate receiver算法port，也未完成PBR预选/quarter allocation。映射/异常同一池和全率最坏capacity是Local；真实异构映射GPU oracle与完整production验证见[B++ M1](../implementation/EEngine_Bpp_Implementation_Plan_2026-11-16.md#m1-start)。
+
+
+B++ M1退出纠正（Local integration）：Exact工作已恢复的position/instance→原seed_surface→Temporal；仅有真实low route时保留独立全像素恢复。无low route背景stage只写未分配像素，非第二renderer或新history；原数学/精度/身份不变。真实Bistro零Low样本，按[执行退出裁决](../implementation/EEngine_Bpp_Implementation_Plan_2026-11-16.md#m1-exit)保留Exact，不扩大Wicked/AMD adoption或宣称完整Software VRS。

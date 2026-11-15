@@ -35,7 +35,7 @@ import {
   FINAL_PIXEL_LIGHTING_DIRECTORY_WGSL,
   FINAL_PIXEL_LIGHTING_DECLARATIONS_WGSL
 } from "../gpu/FinalPixelAbi.js";
-import { nativeResponseWgsl } from "./native_temporal_seed.js";
+import { nativeResponseWgsl, nativeTemporalSeedWgsl } from "./native_temporal_seed.js";
 import type { VsmFilterMode } from "../gpu/GpuVsmFilterAbi.js";
 import { vsmSamplingWgsl, vsmFilterNoiseWgsl } from "./vsm_sampling.js";
 import { NATIVE_ENVIRONMENT_SAMPLE_WGSL } from "./native_environment_sample.js";
@@ -47,7 +47,7 @@ import {
 } from "./specular_ambient_occlusion.js";
 import { NATIVE_SURFACE_OCCLUSION_WGSL } from "./surface_occlusion.js";
 import { atmosphereRuntimeWgsl } from "./atmosphere/runtime.js";
-import { NATIVE_GEOMETRY_INPUT, nativeUniformUnlitEligible } from "../material/NativeMaterialRecipe.js";
+import { NATIVE_GEOMETRY_INPUT, NATIVE_MATERIAL_RECIPE_FEATURE, nativeUniformUnlitEligible } from "../material/NativeMaterialRecipe.js";
 
 import {
   nativeSurfacePhysicalSunLayoutEntries,
@@ -86,7 +86,7 @@ export interface NativeSurfaceShaderProfile {
 export const NATIVE_SURFACE_SETTINGS_BYTES = 208;
 export const NATIVE_SURFACE_SETTINGS_WGSL = /* wgsl */ `
 struct NativeSurfaceSettings {
-  source: vec4u,
+  source: vec4u, // x: independent full Seed required, y: published execution bin count
   source_payload: vec4u,
   dimensions: vec4u,
   camera_position_exposure: vec4f,
@@ -235,6 +235,14 @@ export function nativeSurfaceBindingGroups(
       visibility: COMPUTE,
       storageTexture: { format: "rgba8unorm", access: "write-only" }
     });
+  }
+  if (profile.finalPixel) {
+    geometry.push(
+      uniform(3),
+      { binding: 6, visibility: COMPUTE, storageTexture: { format: "rgba32float", access: "write-only" } },
+      { binding: 8, visibility: COMPUTE, storageTexture: { format: "rgba8unorm", access: "write-only" } },
+      { binding: 9, visibility: COMPUTE, storageTexture: { format: "rgba32uint", access: "write-only" } }
+    );
   }
   for (let binding = 11; binding < 15; binding++) {
     geometry.push(read(binding));
@@ -756,7 +764,13 @@ export function nativeSurfaceWgsl(
   }
   const reflections = isSssrProfile(profile.reflections);
   const gi = !!profile.finalPixel && !!profile.surfelGi;
-  const reactiveDeclaration = nativeResponseWgsl(!!profile.reactive && !profile.finalPixel);
+  const reactiveDeclaration = profile.finalPixel
+    ? nativeTemporalSeedWgsl(0, 6, 8, 9)
+    : nativeResponseWgsl(!!profile.reactive);
+  const fusedSeed = !!profile.finalPixel && !profile.lowRate;
+  const invalidSeed = fusedSeed
+    ? "if (settings.source.x == 0u) { seed_unassigned(pixel, false); }"
+    : "";
   const reactiveWrite =
     profile.reactive && !profile.finalPixel
       ? `native_response_write(vec2i(pixel), (raster_flags & 1u) != 0u);`
@@ -977,6 +991,8 @@ var<private> reflection_flags: u32 = 1u;`
 }
 
 ${reactiveDeclaration}
+${profile.finalPixel ? `@group(0) @binding(3) var<uniform> temporal_view: NativeTemporalSeedView;
+fn seed_view() -> NativeTemporalSeedView { return temporal_view; }` : ""}
 ${productBindings}
 @group(2) @binding(0) var<storage, read> native_publication: array<u32>;
 ${profile.compact ? "@group(2) @binding(2) var<storage, read> native_tiles: array<u32>;" : ""}
@@ -1079,6 +1095,7 @@ ${pixelSelection}
     entry = wg_cache_entry[0];
     ${streamed ? "setup = wg_cache_setup;" : "corners = wg_cache_corners[0];\n    instance_source = wg_cache_instance_source[0];"}
   } else if (!winner.valid) {
+    ${fusedSeed ? "if (settings.source.x == 0u && any(lane_key != EENGINE_VISIBILITY_KEY_EMPTY)) { seed_unassigned(pixel, false); }" : ""}
     return;
   }
   ${
@@ -1094,8 +1111,15 @@ ${
   var sun_visibility = 1.0;
   let interpolation = winner_interpolate(resolved.coefficients, vec2f(pixel) + vec2f(0.5), vec2f(settings.dimensions.xy));
   if ((interpolation.flags & WINNER_VALUE_VALID) == 0u) {
+    ${invalidSeed}
     return;
   }
+  ${fusedSeed ? `if (settings.source.x == 0u) {
+    seed_surface(pixel, resolved_position, settings.view_matrix,
+      frame_instances[work.instance_slot].source, work, entry,
+      select(select(0.0, 1.0, (entry.recipe.y & ${NATIVE_MATERIAL_RECIPE_FEATURE.Mask}u) != 0u), 0.5,
+        (entry.recipe.y & ${NATIVE_MATERIAL_RECIPE_FEATURE.Hashed}u) != 0u));
+  }` : ""}
   ${
     profile.physicalSun &&
     !profile.unlit &&

@@ -6,8 +6,9 @@ import { NATIVE_SURFACE_SETUP_WGSL } from "./native_surface_frontend.js";
 import { NATIVE_RESOLVED_POSITION_WGSL } from "./native_resolved_position.js";
 import { nativeTemporalSeedWgsl } from "./native_temporal_seed.js";
 
-/** Full pixel domain, independent of material work rate. M1 deliberately keeps
- * exact triangle recovery; M2 may reduce it only against the same motion oracle.
+/** Full pixel domain when material work is sparse; otherwise only unassigned
+ * pixels, with assigned Exact pixels fused into their material invocation.
+ * Sparse mode keeps exact triangle recovery against the original motion oracle.
  * No material evaluate, texture samples, history reads, atomics or barriers.
  * Eight read-only storage buffers; three storage textures; 8x8 workgroups. */
 export const NATIVE_SURFACE_SEED_WGSL = /* wgsl */ `
@@ -43,6 +44,23 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
     return;
   }
   let decoded = eengine_visibility_key_decode(key);
+  // Exact mode: classification and Native material own every assigned pixel.
+  // Do not recover their triangle twice. This stage owns only unassigned pixels.
+  if (settings.source.x == 0u) {
+    if (decoded.valid != 0u && settings.dimensions.w != 0u &&
+        geometry_frame.control.generation == settings.dimensions.w &&
+        geometry_frame.control.status == 0u && decoded.instance_slot < arrayLength(&frame_instances)) {
+      let instance = frame_instances[decoded.instance_slot];
+      if (instance.generation == settings.dimensions.w && instance.source.material_handle < native_material_count()) {
+        let entry = native_material_entry(instance.source.material_handle);
+        if (entry.program_index != 0xffffffffu && entry.execution_bin < settings.source.y) {
+          return;
+        }
+      }
+    }
+    seed_unassigned(pixel, false);
+    return;
+  }
   if (settings.dimensions.w == 0u ||
       geometry_frame.control.generation != settings.dimensions.w ||
       geometry_frame.control.status != 0u || !geometry_key_in_range(decoded)) {

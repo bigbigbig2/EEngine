@@ -15,17 +15,19 @@ const args = process.argv.slice(2),
   };
 const out = resolve(root, option("out", ".local/validation/bistro-audit-2026-11-10"));
 const mode = option("mode", "full");
+const materialQuality = option("material-quality", "Reference");
+if (!["Reference", "Balanced"].includes(materialQuality)) throw Error("Invalid material quality");
 const rounds = Number(option("rounds", "3"));
 const compactRun = option("quick", "0") === "1";
 const timingOnly = option("timing-only", "0") === "1";
 if (!Number.isSafeInteger(rounds) || rounds < 1 || rounds > 3) {
   throw Error("Audit rounds must be 1 through 3");
 }
-if (!["m0", "smoke", "full", "ablation", "compose", "front", "road"].includes(mode))
+if (!["m0", "m1", "smoke", "full", "ablation", "compose", "front", "road"].includes(mode))
   throw Error("Unknown audit mode");
 const posePath = option("pose", "");
 const pose = posePath ? JSON.parse(await readFile(resolve(root, posePath), "utf8")) : null;
-if (["m0", "front", "road"].includes(mode) && !pose) throw Error("Front-view audit requires a verified pose");
+if (["m0", "m1", "front", "road"].includes(mode) && !pose) throw Error("Front-view audit requires a verified pose");
 await mkdir(out, { recursive: true });
 const git = (...args) => execFileSync("git", args, { cwd: root, encoding: "utf8" }).trim();
 const files = execFileSync(
@@ -143,7 +145,7 @@ try {
   const slice = option("slice", "");
   if (slice && !/^(A|B0|B|C|D|E|F|G|K)$/.test(slice)) throw Error("Invalid native slice");
   await page.goto(
-    `http://127.0.0.1:4183/integrated/bistro-texture-compression/?performanceCapture=1${mode === "m0" ? "&bppCensus=1" : ""}${slice ? `&nativeCostSlice=${slice}` : ""}`,
+    `http://127.0.0.1:4183/integrated/bistro-texture-compression/?performanceCapture=1&materialQuality=${materialQuality}${mode === "m0" ? "&bppCensus=1" : ""}${slice ? `&nativeCostSlice=${slice}` : ""}`,
     { waitUntil: "domcontentloaded" }
   );
   const startup = [];
@@ -372,6 +374,15 @@ try {
       await page.screenshot({ path: resolve(out, request.name + ".png") });
       console.log("Composition", request.name);
     }
+  } else if (mode === "m1") {
+    await page.screenshot({ path: resolve(out, "tavern-front.png") });
+    await run("M1-static-capture", "capture", 0, 120);
+    await save("static-execution-work", await page.evaluate(() => window.bistroAudit.executionWork()));
+    await reset();
+    await page.evaluate(() => window.bistroAudit.settle(120));
+    await run("M1-moving-capture", "capture", 0, 120, "pan");
+    await save("moving-execution-work", await page.evaluate(() => window.bistroAudit.executionWork()));
+    await save("surface-directory", await page.evaluate(() => window.bistroAudit.surface()));
   } else if (mode === "m0") {
     await page.screenshot({ path: resolve(out, "tavern-front.png") });
     // One bounded census per fixed input; the census kernel is excluded from

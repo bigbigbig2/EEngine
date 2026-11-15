@@ -1317,8 +1317,8 @@ export async function runSssrProductionGpuOracle(options = {}) {
         descriptor.groups.flat().filter((e) => e.buffer && e.buffer.type !== "uniform").length
       );
       check(
-        descriptor.groups.flat().filter((e) => e.storageTexture).length === 1,
-        "Material Surface only writes HDR; full Seed has its own production stage"
+        descriptor.groups.flat().filter((e) => e.storageTexture).length === 4,
+        "Exact Surface writes HDR and three disjoint fused Seed products"
       );
       check(
         descriptor.groups[0].find((e) => e.binding === 15)?.buffer.type === "storage",

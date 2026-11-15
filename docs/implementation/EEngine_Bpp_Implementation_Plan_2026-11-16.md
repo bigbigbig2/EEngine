@@ -681,3 +681,29 @@ Cost Card：新增映射4P B/frame清/写和consumer随机读；payload24/32B pr
 **对照文档仍未完成**：昂贵PBR/纹理合法降率、先选低率PBR receiver与有界精确例外、全场景质量和整帧净成本仍需施工。M1不关闭，不能将其归为M5欠项；这次提交仅关闭索引/全部直接消费者的稳定ABI单元。
 
 本Receiver单元最终完整engine build通过，日志`.local/validation/bpp-m1-receiver-build-final.log`；当前变更未开展P50/P95配对，不用单个1080p冷帧CPU+queue等待报告代替GPU性能。
+
+
+<a id="m1-exit"></a>
+### M1 真实场景审查与受限退出（2026-11-16）
+
+**DECISION：保留同一后端Exact生产配置，停止扩大当前Sparse Queue变体；M1按退出机制受限退出，非完整Software VRS/低率PBR Receiver交付。** 用户再次连续授权后逐项复查，不能因多次局部GPU通过长期将模块挂起。M0已未取得高税Sparse资格，当前窄Unlit即使数学正确也没有证明昂贵材质收益。明确未实现的PBR/纹理资格与Receiver预选不能标绿；本条记录退出而非伪称完成。M2为独立消费者模块，本轮继续启动；不将M1未实现项目混称M5集成欠项。
+
+SOURCE/BASELINE：以`4321c171`及本轮dirty inventory（audit host/runner与显式示例materialQuality）固定Bistro原pose/profile：1920×1080 DPR1 scale1 SSE4、Fast AO、FSR3+jitter、Base-only low trace、stable-PCF、physical Sky/aerial、exposure5，无GI/weather/bloom。Wicked/AMD固定pin/license与函数映射沿M1启动，未新增算法来源。`bpp-m1-reference`/`bpp-m1-balanced`每个静止/移动120帧完整timestamps、sourceChanged/errors均空；目录保存独立fingerprint/hardware/conditions/release，非M0不同shader直接配对。
+
+| 当前配置 | 静止command P50/P95 ms | 移动command P50/P95 ms | 静止Surface P50 / Seed P50 ms | 实际Low samples |
+| --- | --- | --- | --- | --- |
+| Reference（独立全率Seed初版） | 24.576 / 25.100 | 26.214 / 28.049 | 7.274 / .786 | 0 |
+| Balanced（相同功能） | 24.379 / 25.166 | 26.083 / 28.180 | 7.274 / .852 | 0 |
+| 一次局部纠正后Exact | 24.117 / 24.904 | 25.690 / 27.853 | 7.733 / .131 | 0 |
+
+Reference/Balanced静止cold queue分别2,060,181/2,060,170 Exact（异帧jitter，非像素等值比较），均0Low，queue9,720,800B，真实昂贵样本未减少；0/50/100%成本上界不是收益证据。单设备串行配对不升级为跨机/正式性能资格。scope193在纠正后重新包含assigned Seed，不能单独以其增加判断整帧回退；完整command比较不重复相加nested scopes。
+
+**唯一局部纠正**：按设计§4.1“Exact样本融合Seed”复用现有恢复结果。`settings.source.x=0`时独立stage只写sky/unassigned，assigned Exact材质写原精确Seed；`source.x=1`（存在真实low route）时独立stage完整full pixel，所有材质不写Seed。每配置域互斥，单一native backend和Temporal owner、同原数学/identity，未恢复旧renderer/VM，也无重复HDR。保留背景stage一次dispatch，assigned读取不再triangle recovery；scope191约.8→.13ms，整帧P50静止-.459/移动-.524ms，仍不称整体B++提速（M0不同版本非严格对照）。新增产品0B；material布局为HDR+3Seed storage textures，创建前4texture preflight恢复；无额外submit或GPU→CPU控制。之前“唯一full kernel”是该提交时事实，本条取代其当前写域。
+
+验证：新鲜build:test、19项Recipe/Bins/SSSR测试通过；纠正前后`native-surface-frontend-production`/`native-surface-low-rate-production`真实GPU通过，PCF/PCSS+运动HDR/Seed/Response/Identity对冻结参考逐字节一致、abort/retry/NPOT/nearclip通过（`bpp-m1-fused-{exact,low}.json`）；最终增加route上界后`sssr-phase12-production`通过（`bpp-m1-exit-sssr.json`）。三组Bistro均完整资源释放，timestamps/条件/source记录原件保留。实际显卡仍仅GTX1650Ti，RTX2060S不可用，不伪报第二设备。没有缩场景、提高SSE或放宽误差。
+
+**对照交付表**：Recipe/native publication已交付；紧凑Exact/Low和Resolve只交付严格Unlit域；full Seed已交付且纠正重复几何税；全部SSSR消费者索引闭包已交付；PBR/VT低率资格、先选Receiver与更小实际allocation、Bistro/Dungeon/Island低率画质矩阵、cost-weighted GPU资格未交付。原因是当前候选没有真实贵样本覆盖，开启新PBR启发/全率历史/VT Unknown分类将重新引入未经资格的高税研究；按本计划退出机制冻结候选，不以“难”随意跳过。恢复条件：从新成本事实取得贵Program多毫秒可删上界及有界资格机制，届时作为M1后续候选明确重启，不自动扩大当前默认。M2可继续Exact输入，Sun/Seed/VT不依赖上述近似；M3/GI也不以它为前置。
+
+重放：`run-bistro-audit --mode m1 --material-quality Reference|Balanced --pose <M0冻结pose> --out NEW --headless`；新增`executionWork`仅暂停后cold诊断copy/map，不参与当前帧GPU控制，独立诊断submit不进入production。`analyze-bpp-m0`被复用来提取timestamps，其coverage预测字段对M1无效，不当作新资格；本节表只取实际command/scope/work。
+
+M1受限退出最终完整engine build通过（`bpp-m1-exit-build.log`）；受限状态不是M1全条款完成，明确依退出机制继续M2。

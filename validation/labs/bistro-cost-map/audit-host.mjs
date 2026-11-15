@@ -294,7 +294,8 @@ export async function installAudit() {
       ),
       graph: renderer.mainFrameGraphEvidence(),
       pipeline: renderer.pipelinePreparationEvidence(),
-      bppCensusProfile: BPP_CENSUS_PROFILE
+      bppCensusProfile: BPP_CENSUS_PROFILE,
+      materialQuality: renderer.graphics.materialQuality
     };
   }
   async function settle(minimum = 120) {
@@ -504,6 +505,57 @@ export async function installAudit() {
         for (const restore of restores.reverse()) restore();
       }
     },
+    async executionWork() {
+      // Cold diagnostic only: pause future frames, await already submitted work,
+      // then inspect the last published queue. Never controls current GPU work.
+      const wasPaused = paused;
+      paused = true;
+      let staging;
+      try {
+        await renderer.device.queue.onSubmittedWorkDone();
+        const bins = surface.state?.bins;
+        if (!bins?.queue || !input) return { mode: bins?.plan.mode ?? "absent", routes: [] };
+        staging = renderer.device.createBuffer({
+          size: bins.queue.size,
+          usage: GPUBufferUsage.COPY_DST | GPUBufferUsage.MAP_READ
+        });
+        const encoder = renderer.device.createCommandEncoder({ label: "B++ cold execution inspection" });
+        encoder.copyBufferToBuffer(bins.queue, 0, staging, 0, staging.size);
+        renderer.device.queue.submit([encoder.finish()]);
+        await staging.mapAsync(GPUMapMode.READ);
+        const words = new Uint32Array(staging.getMappedRange());
+        const popcount = (value) => {
+          let count = 0;
+          for (let remaining = value >>> 0; remaining !== 0; remaining = (remaining & (remaining - 1)) >>> 0) count++;
+          return count;
+        };
+        const routes = input.publication.bins.map((bin, index) => {
+          const record = index * 8;
+          let exactSamples = 0, lowSamples = 0;
+          for (let tile = 0; tile < words[record + 1]; tile++) {
+            const address = words[record] + tile * 3;
+            exactSamples += popcount(words[address + 1]) + popcount(words[address + 2]);
+          }
+          const low = words[record + 7];
+          if (bins.plan.lowRate) {
+            for (let tile = 0; tile < words[low + 1]; tile++) {
+              lowSamples += popcount(words[words[low] + tile * 2 + 1]);
+            }
+          }
+          return { ...bin, exactSamples, lowSamples,
+            exactGroups: words[record + 2] * words[record + 3],
+            lowGroups: bins.plan.lowRate ? words[low + 2] * words[low + 3] : 0 };
+        });
+        staging.unmap();
+        return { mode: bins.plan.mode, plan: bins.plan, routes,
+          exactSamples: routes.reduce((sum, route) => sum + route.exactSamples, 0),
+          lowSamples: routes.reduce((sum, route) => sum + route.lowSamples, 0),
+          frame: renderer.frame_count, diagnosticOnly: true };
+      } finally {
+        staging?.destroy();
+        paused = wasPaused;
+      }
+    },
     surface() {
       return input
         ? {
@@ -522,7 +574,8 @@ export async function installAudit() {
               sourceLines: entry.program.source.split("\n").length,
               valueRevision: entry.valueRevision,
               virtualTextures: entry.program.virtualTextures ?? false,
-              constants: entry.program.constants
+              constants: entry.program.constants,
+              recipe: entry.program.recipe
             })),
             plan: surface.state?.bins.plan,
             routes: input.routes.map(({ programIndex, bindingSet, unlit }) => ({

@@ -231,9 +231,9 @@ export class NativeSurface {
     programs?: NativeSurface
   ) {
     if (finalPixel) {
-      if (!reactive || device.limits.maxStorageTexturesPerShaderStage < 3 ||
+      if (!reactive || device.limits.maxStorageTexturesPerShaderStage < 4 ||
           device.limits.maxStorageBuffersPerShaderStage < 8) {
-        throw new RangeError("Full pixel Seed requires three storage textures and eight storage buffers");
+        throw new RangeError("Exact HDR/Seed requires four storage textures and eight storage buffers");
       }
       this.seedPipeline = programs?.seedPipeline ?? new PreparedComputePipeline(device, {
         label: "NativeSurface/full pixel Seed",
@@ -519,6 +519,8 @@ export class NativeSurface {
       const data = new ArrayBuffer(NATIVE_SURFACE_SETTINGS_BYTES);
       const words = new Uint32Array(data);
       const floats = new Float32Array(data);
+      words[0] = Number(state.bins.plan.lowRate);
+      words[1] = frame.publication.bins.length;
       words[NATIVE_SURFACE_DEBUG_WORDS.borders] = Number(frame.diagnostic?.borders ?? false);
       words[5] = Number(frame.giDebug ?? false);
       words[NATIVE_SURFACE_DEBUG_WORDS.mode] = frame.diagnostic?.mode ?? 0;
@@ -773,7 +775,8 @@ export class NativeSurface {
         4,
         5,
         7,
-        ...(this.reactive && !this.finalPixel ? [8] : []),
+        ...(this.reactive ? [8] : []),
+        ...(this.finalPixel ? [3, 6, 9] : []),
         11,
         12,
         13,
@@ -814,8 +817,11 @@ export class NativeSurface {
       if (
         geometry.find((entry) => entry.binding === 5)?.texture?.sampleType !== "uint" ||
         geometry.find((entry) => entry.binding === 7)?.storageTexture?.format !== "rgba16float" ||
-        (this.reactive && !this.finalPixel &&
-          geometry.find((entry) => entry.binding === 8)?.storageTexture?.format !== "rgba8unorm")
+        (this.reactive &&
+          geometry.find((entry) => entry.binding === 8)?.storageTexture?.format !== "rgba8unorm") ||
+        (this.finalPixel &&
+          (geometry.find((entry) => entry.binding === 6)?.storageTexture?.format !== "rgba32float" ||
+            geometry.find((entry) => entry.binding === 9)?.storageTexture?.format !== "rgba32uint"))
       ) {
         throw new Error("NativeSurface native image bindings do not match winner/HDR/reactive formats");
       }
