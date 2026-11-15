@@ -1,3 +1,6 @@
+import { ExampleLoadingScreen } from "../../shared/loading-screen.ts";
+import { allowPanelFrame } from "../../shared/panel-frame-control.ts";
+import { mountLibraryPanel } from "../../shared/panel-runtime.ts";
 import { observeRendererControls } from "../../shared/renderer-control-observation.ts";
 import { PANEL } from "./panel.ts";
 import { ExampleControls } from "../../shared/example-controls.ts";
@@ -48,6 +51,11 @@ import { AO_DEMO_PRESET as DUNGEON_AO_DEFAULT_SETTINGS } from "../../shared/ao-p
 import type { AmbientOcclusionSettings } from "../../../engine/src/render/ao/AmbientOcclusionSettings.ts";
 import { calendarSunDirection, formatSunDay, formatSunTime, SUN_CALENDAR_YEAR } from "./sun-calendar.ts";
 
+const loader = new ExampleLoadingScreen({
+  name: document.title,
+  mode: new URLSearchParams(location.search).get("mode") === "raw" ? "raw" : "cooked",
+  scene: () => scene
+});
 const ui = new ExampleControls(PANEL);
 
 const MiB = 1024 ** 2;
@@ -72,7 +80,7 @@ const exposureSettings = {
   highlightHeadroom: Number(query.get("exposureHeadroom") ?? 2)
 };
 let exposureDiagnostic: ExposureDiagnostics | null = null;
-const sunDirection = [0.39036003, 0.8922514, 0.22306285] as const;
+let sunDirection: readonly [number, number, number] = [0.39036003, 0.8922514, 0.22306285];
 const sunIrradiance = [1.474, 1.8504, 1.91198] as const;
 const cookedBase = new URL(query.get("cookedBase") ?? "./assets/playground-cooked/", location.href).href;
 const sourceUrl = new URL("./assets/dungeon_warkarma.glb", location.href).href;
@@ -807,7 +815,9 @@ async function start(): Promise<void> {
       query.get("devtools") === "1" || query.get("performanceCapture") === "1"
         ? demoDiagnosticExperiment(query)
         : undefined,
-    imageTextureKernels: await exampleImageKernels(),
+    imageTextureKernels: await loader.task("environment", "读取并校验本地图像处理内核", () =>
+      exampleImageKernels()
+    ),
     requiredLimits: { maxStorageBuffersPerShaderStage: 16 },
     enableVsm: true,
     enablePhysicalEnvironment: true,
@@ -821,7 +831,7 @@ async function start(): Promise<void> {
   for (const [id, set] of effectSwitches) set(renderer, ui.flag(id));
   applyAmbientOcclusionControls();
   sssrControls.apply();
-  await renderer.initialize({ context });
+  await loader.initialize(renderer, { context });
   if (closing) return;
   controls = new OrbitControls(camera, canvas);
   controls.enableDamping = true;
@@ -874,49 +884,51 @@ async function start(): Promise<void> {
     const profile = resolveWebCookRuntimeProfile("auto");
     const workers = Math.max(1, Math.min(4, navigator.hardwareConcurrency || 1));
     loading = (async () => {
-      asset = await loadModel(sourceUrl, {
-        cook: {
-          worker: createDefaultWebCookWorker({
+      asset = await loader.task("assets", "读取 Raw GLB 并建立模型目录", () =>
+        loadModel(sourceUrl, {
+          cook: {
+            worker: createDefaultWebCookWorker({
+              runtimeProfile: profile.selected,
+              maxWorkers: workers,
+              maxSourceWindowBytes: 64 * MiB,
+              maxCanonicalInputBytes: 32 * MiB,
+              maxDecodedProductBytes: 128 * MiB,
+              maxSessionSpillBytes: 2048 * MiB,
+              maxTrianglesPerProduct: 128 * 1024,
+              maxVerticesPerProduct: 512 * 1024,
+              maxDomainsPerProduct: 64
+            }),
             runtimeProfile: profile.selected,
-            maxWorkers: workers,
-            maxSourceWindowBytes: 64 * MiB,
-            maxCanonicalInputBytes: 32 * MiB,
-            maxDecodedProductBytes: 128 * MiB,
-            maxSessionSpillBytes: 2048 * MiB,
-            maxTrianglesPerProduct: 128 * 1024,
-            maxVerticesPerProduct: 512 * 1024,
-            maxDomainsPerProduct: 64
-          }),
-          runtimeProfile: profile.selected,
-          budgets: {
-            maxConcurrentWorkers: workers,
-            maxSourceBytes: 128 * MiB,
-            maxWasmBytes: 512 * MiB,
-            maxOutputBytes: 256 * MiB,
-            maxQueuedEvents: 2048
+            budgets: {
+              maxConcurrentWorkers: workers,
+              maxSourceBytes: 128 * MiB,
+              maxWasmBytes: 512 * MiB,
+              maxOutputBytes: 256 * MiB,
+              maxQueuedEvents: 2048
+            },
+            initialOutputPageCredits: 512,
+            maxBufferedPages: 512,
+            maxBufferedBytes: 128 * MiB,
+            onProgress: (value) => {
+              progressTimings = value.timings;
+            }
           },
-          initialOutputPageCredits: 512,
-          maxBufferedPages: 512,
-          maxBufferedBytes: 128 * MiB,
-          onProgress: (value) => {
-            progressTimings = value.timings;
-          }
-        },
-        onCatalogReady: (value) => {
-          catalog = value;
-          framing = webCookCatalogSceneFraming(value);
-          if (webCookCatalogSceneFraming(value).unknownBoundPrimitives)
-            throw new Error("Cannot frame the complete source catalog");
-          frameScene();
-          setPhase("Mapping scene/materials / preparing Geometry Products");
-        },
+          onCatalogReady: (value) => {
+            catalog = value;
+            framing = webCookCatalogSceneFraming(value);
+            if (webCookCatalogSceneFraming(value).unknownBoundPrimitives)
+              throw new Error("Cannot frame the complete source catalog");
+            frameScene();
+            setPhase("Mapping scene/materials / preparing Geometry Products");
+          },
 
-        onMaterials: (materials) => {
-          coldMaterialBatches.add(materials);
-          reflectionMaterials.register(materials);
-          setPhase("Preparing image products / GPU encoding");
-        }
-      });
+          onMaterials: (materials) => {
+            coldMaterialBatches.add(materials);
+            reflectionMaterials.register(materials);
+            setPhase("Preparing image products / GPU encoding");
+          }
+        })
+      );
       if (closing) {
         asset.release();
         return;
@@ -1005,7 +1017,7 @@ async function start(): Promise<void> {
       profiled = renderer.devtools.mode !== "off";
       const begin = performance.now();
       const beforeFrame = renderer.frame_count;
-      renderer.render(scene, camera, submittedFrameDelta);
+      if (allowPanelFrame(renderer)) renderer.render(scene, camera, submittedFrameDelta);
       const submitted = renderer.frame_count > beforeFrame;
       const duration = performance.now() - begin;
       const stableView = !cookedMode || renderer.sceneRefinementEvidence(scene)?.phase === "view-settled";
@@ -1068,8 +1080,8 @@ async function start(): Promise<void> {
   };
   renderer.onFrameAvailable.add(resumeFrame);
   frameId = requestAnimationFrame(frame);
-  await asset?.whenContentReady();
-  if (!cooked) await renderer.prepare(scene);
+  await loader.task("geometry", "生成模型几何产品并准备材质", () => asset?.whenContentReady());
+  if (!cooked) await loader.prepare(renderer, scene);
   if (cooked) await cooked.settled();
   settled = true;
   if (!closing) {
@@ -1115,6 +1127,7 @@ function frameScene(): void {
 }
 
 function fail(error: unknown): void {
+  loader.fail(error);
   if (closing) return;
   failure = {
     phase,
@@ -1131,6 +1144,7 @@ function fail(error: unknown): void {
 }
 
 async function release(): Promise<void> {
+  loader.cancel();
   if (closing) return;
   devtoolsHost?.disposeUi();
   lastSnapshot = renderer ? snapshot() : undefined;
@@ -1357,13 +1371,7 @@ const effectSwitches = [
     }
   ]
 ] as const;
-const aoControlIds = [
-  "ao-radius",
-  "ao-world-scale",
-  "ao-strength",
-  "ao-power",
-  "ao-mode",
-] as const;
+const aoControlIds = ["ao-radius", "ao-world-scale", "ao-strength", "ao-power", "ao-mode"] as const;
 function applyAmbientOcclusionControls(): void {
   if (!renderer) return;
   for (const id of aoControlIds) {
@@ -1374,7 +1382,7 @@ function applyAmbientOcclusionControls(): void {
     metersPerWorldUnit: Number(ui.value("ao-world-scale")),
     strength: Number(ui.value("ao-strength")),
     finalValuePower: Number(ui.value("ao-power")),
-    mode: ui.value("ao-mode") as AmbientOcclusionSettings["mode"],
+    mode: ui.value("ao-mode") as AmbientOcclusionSettings["mode"]
   });
 }
 for (const id of aoControlIds) {
@@ -1403,7 +1411,7 @@ ui.onAction("ao-reset", () => {
     ["ao-radius", "radiusMeters"],
     ["ao-world-scale", "metersPerWorldUnit"],
     ["ao-strength", "strength"],
-    ["ao-power", "finalValuePower"],
+    ["ao-power", "finalValuePower"]
   ] as const) {
     ui.set(id, String(DUNGEON_AO_DEFAULT_SETTINGS[key]));
   }
@@ -1677,7 +1685,29 @@ window.addEventListener("pagehide", () => {
   void release().catch(failCleanup);
 });
 void start()
-  .then(() => observeRendererControls(ui, () => renderer))
+  .then(() => {
+    observeRendererControls(ui, () => renderer);
+    mountLibraryPanel({
+      id: "dungeon-warkarma-texture-compression",
+      panel: ui.panel,
+      ui,
+      renderer: () => renderer,
+      scene: () => scene,
+      camera,
+      controls: () => controls,
+      canvas,
+      modules: ["vsm", "ao", "sssr", "gi"],
+      physicalSky: true,
+      nativeBaseline: false,
+      resetCamera: frameScene,
+      release: release,
+      report: report,
+      framing: () => framing,
+      applySunDirection: (direction) => {
+        sunDirection = [...direction];
+      }
+    });
+  })
   .catch(fail);
 
 window.addEventListener("pagehide", () => ui.dispose(), { once: true });

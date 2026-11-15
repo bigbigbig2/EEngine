@@ -5,6 +5,14 @@ export const PANEL = {
   title: "Virtual Texture · Island Tree",
   sections: diagnosticChoices([
     {
+      title: "虚拟纹理",
+      expanded: false,
+      controls: [
+        { key: "vt-borders", label: "分页边线", kind: "boolean", value: false },
+        { key: "vt-previews", label: "观察窗口", kind: "boolean", value: false }
+      ]
+    },
+    {
       title: "Scene",
       expanded: false,
       controls: [

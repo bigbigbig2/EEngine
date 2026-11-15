@@ -11,10 +11,10 @@ Default: full-resolution resolve, 32768 capacity, 8 cascades, 4 base samples (16
 The panel uses pinned Tweakpane 4.0.5 with the integrated examples' light palette
 and a right-side collapsible header. Shared host, theme and scalar binding live
 in `examples/shared/debug-panel.*`; GI and physical sky sections are reusable
-`surfel-gi-controls.ts` / `physical-sky-controls.ts` modules. It no longer imports
+`panel-modules.ts` / `panel-runtime.ts` modules. It no longer imports
 another example's stylesheet or depends on fixed global control IDs.
 
-Display/GI/Sun/Sky/Exposure/Camera/GPU sections preserve the original rendering
+The library's seven directories preserve the original rendering
 defaults. The header shows actual submitted frames, GI enabled state and output
 dimensions, not an RAF-derived FPS estimate. Detailed GI memory/counters require
 the explicit read button. DevTools remains a separate diagnostics/Views window;

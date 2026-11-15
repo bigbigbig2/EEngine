@@ -1,5 +1,7 @@
 import type { FolderApi } from "@tweakpane/core";
 import { ExampleDebugPanel } from "./debug-panel.ts";
+import { controlLocation } from "./panel-layout.ts";
+import { isSharedModuleField } from "./panel-modules.ts";
 
 export type ControlValue = string | number | boolean;
 export type ControlChoice = { value: string; label: string; disabled?: boolean };
@@ -48,12 +50,22 @@ export class ExampleControls {
       subtitle: options.subtitle ?? "EEngine / Native WebGPU"
     });
     for (const section of options.sections) {
-      const folder = this.panel.folder(section.title, section.expanded ?? false);
-      this.folders.set(section.title, folder);
       for (const definition of section.controls) {
         const field = { ...definition, choices: definition.choices?.map((choice) => ({ ...choice })) };
         this.fields.set(field.key, field);
         this.values.set(field.key, field.value ?? "");
+        const location = controlLocation(field.key, section.title);
+        if (/^vsm/.test(field.key) && !field.key.includes("debug"))
+          Object.assign(location, { directory: "渲染效果", title: "VSM" });
+        if (/^(ao-|xegtao)/.test(field.key))
+          Object.assign(location, { directory: "渲染效果", title: "XeGTAO" });
+        if (/^ssr/.test(field.key) && !field.key.includes("debug"))
+          Object.assign(location, { directory: "渲染效果", title: "SSSR" });
+        if (/^gi/.test(field.key) && !field.key.includes("debug"))
+          Object.assign(location, { directory: "渲染效果", title: "Surfel GI" });
+        // Scene callbacks keep their typed semantic keys; shared modules own UI.
+        if (isSharedModuleField(field.key)) continue;
+        const folder = this.panel.group(location.directory, location.title);
         this.folders.set(field.key, folder);
         if (field.kind === "action") {
           this.panel.action(
@@ -176,7 +188,21 @@ export class ExampleControls {
     return folder;
   }
   isOpen(title: string): boolean {
-    return this.panel.active && (this.folders.get(title)?.expanded ?? false);
+    const folder = this.folders.get(title);
+    return folder ? this.panel.isOpen(folder) : false;
+  }
+  edit(key: string, value: ControlValue): void {
+    this.set(key, value);
+    if (!this.owners.has(key)) this.emit(key);
+  }
+  definition(key: string): ControlDefinition | undefined {
+    return this.fields.get(key);
+  }
+  place(key: string, folder: FolderApi): void {
+    this.folders.set(key, folder);
+  }
+  snapshot(): Record<string, ControlValue> {
+    return Object.fromEntries([...this.fields.keys()].map((key) => [key, this.read(key)]));
   }
   status(key: string, control: string, read: () => string): void {
     const folder = this.folders.get(control) ?? this.section("Diagnostics");
@@ -303,6 +329,10 @@ export class ExampleControls {
   files(key: string): FileList | null {
     return this.fileInputs.get(key)?.files ?? null;
   }
+  chooseFile(key: string): void {
+    const input = this.fileInputs.get(key);
+    if (!this.panel.disposed && input && !input.disabled) input.click();
+  }
   options(key: string): ControlChoice[] {
     return this.fields.get(key)?.choices ?? [];
   }
@@ -317,6 +347,9 @@ export class ExampleControls {
       );
     if (field.kind !== "number") return true;
     const value = this.number(key);
+    // Shared editors validate through their actual domain setters. Legacy
+    // scene metadata must not reject a valid owner value outside its old slider.
+    if (isSharedModuleField(key)) return Number.isFinite(value);
     const valid =
       Number.isFinite(value) &&
       (field.min === undefined || value >= field.min) &&
@@ -369,7 +402,8 @@ export class ExampleControls {
   flushText(): void {
     for (const [key, value] of this.texts) {
       const output = this.outputs.get(key);
-      if (!this.outputFolders.get(key)?.expanded) continue;
+      const folder = this.outputFolders.get(key);
+      if (!folder || !this.panel.isOpen(folder)) continue;
       if (output && output.textContent !== value) output.textContent = value;
     }
   }

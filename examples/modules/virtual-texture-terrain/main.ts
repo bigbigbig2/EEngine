@@ -1,7 +1,10 @@
+import { ExampleLoadingScreen } from "../../shared/loading-screen.ts";
+import { allowPanelFrame } from "../../shared/panel-frame-control.ts";
+import { mountLibraryPanel } from "../../shared/panel-runtime.ts";
 import { observeRendererControls } from "../../shared/renderer-control-observation.ts";
 import { PANEL } from "./panel.ts";
-import { createVirtualTextureInspector } from "./debug.ts";
-import "./debug.css";
+import { createVirtualTextureInspector } from "../../shared/virtual-texture-inspector.ts";
+import "../../shared/virtual-texture-inspector.css";
 import { ExampleControls } from "../../shared/example-controls.ts";
 import { exampleImageKernels } from "../../shared/image-kernels";
 import {
@@ -24,13 +27,18 @@ import {
   type SkySceneSettings
 } from "./scene.ts";
 
+const loader = new ExampleLoadingScreen({
+  name: document.title,
+  mode: "cooked",
+  scene: () => skyScene?.scene
+});
 const ui = new ExampleControls(PANEL);
 
 type Mutable<T> = { -readonly [K in keyof T]: T[K] };
 
 declare global {
   interface Window {
-    virtualTextureDemo: {
+    virtualTextureTerrainDemo: {
       report: () => Record<string, unknown>;
     };
     rendererDevTools: ReturnType<typeof createDevToolsHost>;
@@ -111,6 +119,7 @@ function setPhase(text: string): void {
 }
 
 function fail(reason: unknown): void {
+  loader.fail(reason);
   if (disposed) return;
   const message = reason instanceof Error ? reason.message : String(reason);
   running = false;
@@ -154,7 +163,7 @@ function bindVsmRange(id: string, key: keyof VsmSettings, digits = 2): void {
 function syncRendererSettings(): void {
   if (!renderer) return;
   renderer.shadowVisibilityEnabled = ui.flag("vsm");
-  renderer.setVsmSettings(vsmState);
+  // VSM settings are edited through the shared module owner, not a copied snapshot.
   renderer.setResolutionScale(renderScale);
   renderer.fsr3_enabled = quality.antiAliasing;
   renderer.temporal_jitter_enabled = quality.cameraJitter;
@@ -251,26 +260,29 @@ function report(): Record<string, unknown> {
       ]
     },
     textures: renderer?.graphics.texture_residency_if_created?.evidence() ?? null,
-    refinement: skyScene ? renderer?.sceneRefinementEvidence(skyScene.scene) ?? null : null,
-    materials: cookedScene?.materials.map((material) => ({
-      transparencyMode: material.transparency_mode,
-      coverageMethod: material.alpha_method,
-      alphaCutoff: material.alpha_method === "threshold" ? material.alpha_cutoff : null,
-      hashScale: material.alpha_method === "hashed" ? material.alpha_hash_scale : null,
-      alphaMaxLod: material.alpha_method === "hashed" ? material.alpha_hash_max_lod : null,
-      hashDomain: material.alpha_method === "hashed" ? [...material.alpha_hash_domain] : null,
-      thinTransmissionWeight: material.translucency_weight,
-      image: material.texture_albedo?.image_source ? {
-        width: material.texture_albedo.image_source.directory.width,
-        height: material.texture_albedo.image_source.directory.height,
-        coverageProfile: material.texture_albedo.image_source.directory.coverageProfile ?? null,
-        planes: material.texture_albedo.image_source.directory.planes.map((plane) => ({
-          mode: plane.mode,
-          target: plane.target,
-          alphaConstant: plane.constants[3]
-        }))
-      } : null
-    })) ?? [],
+    refinement: skyScene ? (renderer?.sceneRefinementEvidence(skyScene.scene) ?? null) : null,
+    materials:
+      cookedScene?.materials.map((material) => ({
+        transparencyMode: material.transparency_mode,
+        coverageMethod: material.alpha_method,
+        alphaCutoff: material.alpha_method === "threshold" ? material.alpha_cutoff : null,
+        hashScale: material.alpha_method === "hashed" ? material.alpha_hash_scale : null,
+        alphaMaxLod: material.alpha_method === "hashed" ? material.alpha_hash_max_lod : null,
+        hashDomain: material.alpha_method === "hashed" ? [...material.alpha_hash_domain] : null,
+        thinTransmissionWeight: material.translucency_weight,
+        image: material.texture_albedo?.image_source
+          ? {
+              width: material.texture_albedo.image_source.directory.width,
+              height: material.texture_albedo.image_source.directory.height,
+              coverageProfile: material.texture_albedo.image_source.directory.coverageProfile ?? null,
+              planes: material.texture_albedo.image_source.directory.planes.map((plane) => ({
+                mode: plane.mode,
+                target: plane.target,
+                alphaConstant: plane.constants[3]
+              }))
+            }
+          : null
+      })) ?? [],
     resolution: renderer?.resolutionEvidence() ?? null,
     submission: renderer?.frameSubmissionEvidence() ?? null,
     frame: renderer?.frame_count ?? frameCount,
@@ -292,13 +304,16 @@ function frame(time: number): void {
   lastTime = time;
   orbit.update(delta);
   const started = performance.now();
-  renderer.render(skyScene.scene, camera, delta);
+  if (allowPanelFrame(renderer)) renderer.render(skyScene.scene, camera, delta);
   cpuMs = performance.now() - started;
   frameCount += 1;
 }
 
 function wireControls(): void {
-  const setView = (position: readonly [number, number, number], target: readonly [number, number, number]) => {
+  const setView = (
+    position: readonly [number, number, number],
+    target: readonly [number, number, number]
+  ) => {
     orbit.reset();
     camera.position.set(...position);
     orbit.target.set(...target);
@@ -367,7 +382,10 @@ function wireControls(): void {
     sceneState.lightingView = ui.value("lighting-contribution") as LightingDiagnostic;
     applySettings();
   });
-  ui.onChange("vt-view", () => { syncRendererSettings(); renderer?.invalidateTemporalHistory(); });
+  ui.onChange("vt-view", () => {
+    syncRendererSettings();
+    renderer?.invalidateTemporalHistory();
+  });
   ui.onChange("vt-borders", syncRendererSettings);
   ui.onChange("hzb", () => {
     geometry.hzb = ui.flag("hzb");
@@ -406,11 +424,11 @@ function wireControls(): void {
   ui.onChange("jitter", () => setQuality("cameraJitter", ui.flag("jitter")));
   ui.watch("vsm-radius", () => ui.disable("vsm-radius", renderer?.vsmSettings.filterMode !== "soft-pcss"));
   ui.onChange("vsm-filter", () => {
-    vsmState.filterMode = ui.value("vsm-filter") as VsmSettings["filterMode"];
+    renderer?.setVsmSettings({ filterMode: ui.value("vsm-filter") as VsmSettings["filterMode"] });
     syncRendererSettings();
   });
   ui.onChange("vsm-debug-view", () => {
-    vsmState.debugView = ui.value("vsm-debug-view") as VsmSettings["debugView"];
+    renderer?.setVsmSettings({ debugView: ui.value("vsm-debug-view") as VsmSettings["debugView"] });
     syncRendererSettings();
   });
   ui.onAction("vsm-rebuild", () => {
@@ -419,6 +437,7 @@ function wireControls(): void {
   });
   ui.onAction("vsm-reset", () => {
     Object.assign(vsmState, VSM_DEFAULT_SETTINGS);
+    renderer?.setVsmSettings(VSM_DEFAULT_SETTINGS);
     syncVsmInputs();
     syncRendererSettings();
   });
@@ -428,7 +447,10 @@ function wireControls(): void {
     syncRendererSettings();
   });
   ui.onAction("frame-scene", () => {
-    setView([DEFAULT_CAMERA_POSITION.x, DEFAULT_CAMERA_POSITION.y, DEFAULT_CAMERA_POSITION.z], [DEFAULT_CAMERA_TARGET.x, DEFAULT_CAMERA_TARGET.y, DEFAULT_CAMERA_TARGET.z]);
+    setView(
+      [DEFAULT_CAMERA_POSITION.x, DEFAULT_CAMERA_POSITION.y, DEFAULT_CAMERA_POSITION.z],
+      [DEFAULT_CAMERA_TARGET.x, DEFAULT_CAMERA_TARGET.y, DEFAULT_CAMERA_TARGET.z]
+    );
   });
   ui.onAction("fullscreen", () => {
     void document.documentElement.requestFullscreen?.();
@@ -470,8 +492,7 @@ function wireControls(): void {
   ui.status(
     "material-summary",
     "hzb",
-    () =>
-      "Aerial Rocks 02 · 50 × 50 m · 8K virtual textures · UV 0–1 · original grid ground"
+    () => "Aerial Rocks 02 · 50 × 50 m · 8K virtual textures · UV 0–1 · original grid ground"
   );
   ui.status("ibl-summary", "ibl-updates", () => {
     const [horizontalStepMeters, verticalStepMeters] = renderer?.physical_clear_sky_probe_spacing_meters ?? [
@@ -505,7 +526,9 @@ async function start(): Promise<void> {
   skyScene = createSkyScene();
   wireControls();
   setPhase("准备图像编码内核…");
-  const imageTextureKernels = await exampleImageKernels();
+  const imageTextureKernels = await loader.task("environment", "读取并校验本地图像处理内核", () =>
+    exampleImageKernels()
+  );
   if (disposed) return;
   setPhase("初始化 WebGPU…");
   renderer = new Renderer({
@@ -527,8 +550,12 @@ async function start(): Promise<void> {
   renderer.packed_visibility_hzb_enabled = geometry.hzb;
   renderer.packed_visibility_sse_threshold = geometry.sse;
   renderer.bloom_enabled = false;
-  await renderer.initialize({ context });
-  const setCamera = (position: readonly [number, number, number], target: readonly [number, number, number], cut = true): void => {
+  await loader.initialize(renderer, { context });
+  const setCamera = (
+    position: readonly [number, number, number],
+    target: readonly [number, number, number],
+    cut = true
+  ): void => {
     orbit.reset();
     camera.position.set(...position);
     orbit.target.set(...target);
@@ -548,6 +575,7 @@ async function start(): Promise<void> {
   window.rendererDevTools = devtoolsHost;
   ui.panel.onDispose(() => devtoolsHost?.disposeUi());
   resize();
+  renderer.setVsmSettings(vsmState);
   applySettings();
   setPhase("加载离线 Cook 资产…");
   cookedScene = await loadCookedScene(
@@ -562,7 +590,7 @@ async function start(): Promise<void> {
     await cookedScene.dispose();
     return;
   }
-  await renderer.prepare(skyScene.scene);
+  await loader.prepare(renderer, skyScene.scene);
   skyScene.attachMaterials(cookedScene.materials);
   renderer.invalidateTemporalHistory();
   skyScene.setOfflineMetadata({
@@ -575,11 +603,12 @@ async function start(): Promise<void> {
   refreshDiagnostics();
   element("loading").hidden = true;
   element("loading").classList.add("complete");
-  window.virtualTextureDemo = { report };
+  window.virtualTextureTerrainDemo = { report };
   requestAnimationFrame(frame);
 }
 
 function dispose(): Promise<void> {
+  loader.cancel();
   if (closing) return closing;
   disposed = true;
   running = false;
@@ -596,7 +625,28 @@ function dispose(): Promise<void> {
 window.addEventListener("pagehide", () => void dispose(), { once: true });
 
 void start()
-  .then(() => observeRendererControls(ui, () => renderer))
+  .then(() => {
+    observeRendererControls(ui, () => renderer);
+    mountLibraryPanel({
+      id: "virtual-texture-terrain",
+      panel: ui.panel,
+      ui,
+      renderer: () => renderer,
+      scene: () => skyScene?.scene,
+      camera,
+      controls: () => orbit,
+      canvas,
+      modules: ["vsm"],
+      physicalSky: true,
+      nativeBaseline: false,
+      resetCamera: () => {
+        void ui.run("frame-scene");
+      },
+      release: dispose,
+      report: report,
+      framing: () => cookedScene?.framing
+    });
+  })
   .catch(fail);
 
 window.addEventListener("pagehide", () => ui.dispose(), { once: true });

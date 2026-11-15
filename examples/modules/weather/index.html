@@ -5,8 +5,16 @@
     <meta name="viewport" content="width=device-width,initial-scale=1" />
     <title>Atmospheric Valley · EEngine</title>
     <link rel="icon" href="data:," />
+    <link rel="stylesheet" href="../../shared/loading-screen.css" />
   </head>
   <body>
+    <section id="engine-boot-splash" class="engine-loading-screen" aria-label="EEngine 启动中">
+      <main class="els-center">
+        <div class="els-heading"><strong class="els-title">准备运行环境</strong></div>
+        <div class="els-track"><span class="els-fill"></span></div>
+        <p class="els-detail" role="status">正在加载应用程序</p>
+      </main>
+    </section>
     <canvas id="viewport" tabindex="0" aria-label="Atmospheric Valley WebGPU scene"></canvas>
     <header class="masthead">
       <a href="/" class="wordmark" aria-label="EEngine examples">E<span> / </span>ENGINE</a

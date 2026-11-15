@@ -1,3 +1,6 @@
+import { ExampleLoadingScreen } from "../../shared/loading-screen.ts";
+import { allowPanelFrame } from "../../shared/panel-frame-control.ts";
+import { mountLibraryPanel } from "../../shared/panel-runtime.ts";
 import { observeRendererControls } from "../../shared/renderer-control-observation.ts";
 import { PANEL } from "./panel.ts";
 import { ExampleControls } from "../../shared/example-controls.ts";
@@ -48,6 +51,11 @@ import {
   SUN_CALENDAR_YEAR
 } from "../../shared/sun-calendar.ts";
 
+const loader = new ExampleLoadingScreen({
+  name: document.title,
+  mode: new URLSearchParams(location.search).get("mode") === "raw" ? "raw" : "cooked",
+  scene: () => scene
+});
 const ui = new ExampleControls(PANEL);
 
 const MiB = 1024 ** 2;
@@ -71,7 +79,7 @@ const exposureSettings = {
   highlightHeadroom: Number(query.get("exposureHeadroom") ?? 2)
 };
 let exposureDiagnostic: ExposureDiagnostics | null = null;
-const sunDirection = [0.39036003, 0.8922514, 0.22306285] as const;
+let sunDirection: readonly [number, number, number] = [0.39036003, 0.8922514, 0.22306285];
 const sunIrradiance = [1.474, 1.8504, 1.91198] as const;
 const cookedBase = new URL(
   fixture ? "/assets/local-bistro/cooked-smoke/" : "/assets/local-bistro/cooked/",
@@ -130,8 +138,14 @@ let firstUsefulMs: number | null = null;
 let fullQualityMs: number | null = null;
 let fullMaterialMs: number | null = null;
 let fullMaterialNavigationMs: number | null = null;
-const startupSubmissions = { frames: 0, firstAtMs: null as number | null, lastAtMs: null as number | null,
-  gapsOver33Ms: 0, gapsOver50Ms: 0, maxGapMs: 0 };
+const startupSubmissions = {
+  frames: 0,
+  firstAtMs: null as number | null,
+  lastAtMs: null as number | null,
+  gapsOver33Ms: 0,
+  gapsOver50Ms: 0,
+  maxGapMs: 0
+};
 let fullFrame = Infinity;
 let stableFrames = 0;
 let completionPending = false;
@@ -773,14 +787,24 @@ async function start(): Promise<void> {
     devtoolsBudget:
       query.get("devtools") === "1" || query.get("performanceCapture") === "1"
         ? query.get("performanceCapture") === "1"
-          ? { ...DEMO_CAPTURE_BUDGET, liveFrames: 32, captureFrames: 128, spansPerFrame: 512, metricsPerFrame: 512, maxJobs: 256, maxObservations: 512 }
+          ? {
+              ...DEMO_CAPTURE_BUDGET,
+              liveFrames: 32,
+              captureFrames: 128,
+              spansPerFrame: 512,
+              metricsPerFrame: 512,
+              maxJobs: 256,
+              maxObservations: 512
+            }
           : DEMO_CAPTURE_BUDGET
         : undefined,
     diagnosticExperiment:
       query.get("devtools") === "1" || query.get("performanceCapture") === "1"
         ? demoDiagnosticExperiment(query)
         : undefined,
-    imageTextureKernels: await exampleImageKernels(),
+    imageTextureKernels: await loader.task("environment", "读取并校验本地图像处理内核", () =>
+      exampleImageKernels()
+    ),
     requiredLimits: { maxStorageBuffersPerShaderStage: 16 },
     enableVsm: true,
     enablePhysicalEnvironment: true,
@@ -791,7 +815,7 @@ async function start(): Promise<void> {
     exposure: exposureSettings,
     renderScale: 1
   });
-  await renderer.initialize({ context });
+  await loader.initialize(renderer, { context });
   if (closing) return;
   renderer.setVsmSettings(VSM_DEMO_PRESET);
   vsmControls.sync();
@@ -828,47 +852,49 @@ async function start(): Promise<void> {
     const profile = resolveWebCookRuntimeProfile("auto");
     const workers = Math.max(1, Math.min(4, navigator.hardwareConcurrency || 1));
     loading = (async () => {
-      asset = await loadModel(sourceUrl, {
-        cook: {
-          worker: createDefaultWebCookWorker({
+      asset = await loader.task("assets", "读取 Raw GLB 并建立模型目录", () =>
+        loadModel(sourceUrl, {
+          cook: {
+            worker: createDefaultWebCookWorker({
+              runtimeProfile: profile.selected,
+              maxWorkers: workers,
+              maxSourceWindowBytes: 64 * MiB,
+              maxCanonicalInputBytes: 32 * MiB,
+              maxDecodedProductBytes: 128 * MiB,
+              maxSessionSpillBytes: 2048 * MiB,
+              maxTrianglesPerProduct: 128 * 1024,
+              maxVerticesPerProduct: 512 * 1024,
+              maxDomainsPerProduct: 64
+            }),
             runtimeProfile: profile.selected,
-            maxWorkers: workers,
-            maxSourceWindowBytes: 64 * MiB,
-            maxCanonicalInputBytes: 32 * MiB,
-            maxDecodedProductBytes: 128 * MiB,
-            maxSessionSpillBytes: 2048 * MiB,
-            maxTrianglesPerProduct: 128 * 1024,
-            maxVerticesPerProduct: 512 * 1024,
-            maxDomainsPerProduct: 64
-          }),
-          runtimeProfile: profile.selected,
-          budgets: {
-            maxConcurrentWorkers: workers,
-            maxSourceBytes: 128 * MiB,
-            maxWasmBytes: 512 * MiB,
-            maxOutputBytes: 256 * MiB,
-            maxQueuedEvents: 2048
+            budgets: {
+              maxConcurrentWorkers: workers,
+              maxSourceBytes: 128 * MiB,
+              maxWasmBytes: 512 * MiB,
+              maxOutputBytes: 256 * MiB,
+              maxQueuedEvents: 2048
+            },
+            initialOutputPageCredits: 512,
+            maxBufferedPages: 512,
+            maxBufferedBytes: 128 * MiB,
+            onProgress: (value) => {
+              progressTimings = value.timings;
+            }
           },
-          initialOutputPageCredits: 512,
-          maxBufferedPages: 512,
-          maxBufferedBytes: 128 * MiB,
-          onProgress: (value) => {
-            progressTimings = value.timings;
-          }
-        },
-        onCatalogReady: (value) => {
-          catalog = value;
-          framing = webCookCatalogSceneFraming(value);
-          if (webCookCatalogSceneFraming(value).unknownBoundPrimitives)
-            throw new Error("Cannot frame the complete source catalog");
-          setPhase("Mapping scene/materials / preparing Geometry Products");
-        },
+          onCatalogReady: (value) => {
+            catalog = value;
+            framing = webCookCatalogSceneFraming(value);
+            if (webCookCatalogSceneFraming(value).unknownBoundPrimitives)
+              throw new Error("Cannot frame the complete source catalog");
+            setPhase("Mapping scene/materials / preparing Geometry Products");
+          },
 
-        onMaterials: (materials) => {
-          coldMaterialBatches.add(materials);
-          setPhase("Preparing image products / GPU encoding");
-        }
-      });
+          onMaterials: (materials) => {
+            coldMaterialBatches.add(materials);
+            setPhase("Preparing image products / GPU encoding");
+          }
+        })
+      );
       if (closing) {
         asset.release();
         return;
@@ -915,7 +941,7 @@ async function start(): Promise<void> {
       controls?.update(Math.min(0.1, interval / 1000));
       camera.update();
       const beforeFrame = renderer.frame_count;
-      renderer.render(scene, camera, Math.min(0.1, interval / 1000));
+      if (allowPanelFrame(renderer)) renderer.render(scene, camera, Math.min(0.1, interval / 1000));
       const submitted = renderer.frame_count > beforeFrame;
       if (submitted && !settled && firstUsefulMs !== null) {
         const at = performance.now();
@@ -952,7 +978,11 @@ async function start(): Promise<void> {
       } else {
         lastSubmittedAt = null;
       }
-      if (submitted && !completionPending && (firstUsefulMs === null || fullQualityMs === null || fullMaterialMs === null)) {
+      if (
+        submitted &&
+        !completionPending &&
+        (firstUsefulMs === null || fullQualityMs === null || fullMaterialMs === null)
+      ) {
         const bootstrapShading = renderer.sceneUsesBootstrapShading(scene);
         completionPending = true;
         void renderer.device.queue
@@ -998,10 +1028,31 @@ async function start(): Promise<void> {
   };
   renderer.onFrameAvailable.add(resumeFrame);
   frameId = requestAnimationFrame(frame);
+  observeRendererControls(ui, () => renderer);
+  mountLibraryPanel({
+    id: "bistro-texture-compression",
+    panel: ui.panel,
+    ui,
+    renderer: () => renderer,
+    scene: () => scene,
+    camera,
+    controls: () => controls,
+    canvas,
+    modules: ["vsm", "ao", "sssr"],
+    physicalSky: true,
+    nativeBaseline: false,
+    resetCamera: frameTavernFront,
+    release: release,
+    report: report,
+    framing: () => framing,
+    applySunDirection: (direction) => {
+      sunDirection = [...direction];
+    }
+  });
   if (!cookedMode) {
-    await asset?.whenContentReady();
+    await loader.task("geometry", "生成模型几何产品并准备材质", () => asset?.whenContentReady());
     if (closing || !renderer) return;
-    await renderer.prepare(scene);
+    await loader.prepare(renderer, scene);
     finishScenePreparation();
   } else {
     if (cooked) await cooked.settled();
@@ -1071,6 +1122,7 @@ function frameScene(): void {
 }
 
 function fail(error: unknown): void {
+  loader.fail(error);
   if (closing) return;
   failure = {
     phase,
@@ -1087,6 +1139,7 @@ function fail(error: unknown): void {
 }
 
 async function release(): Promise<void> {
+  loader.cancel();
   if (closing) return;
   devtoolsHost?.disposeUi();
   lastSnapshot = renderer ? snapshot() : undefined;
@@ -1572,9 +1625,7 @@ if (query.get("devtools") !== "0") {
 window.addEventListener("pagehide", () => {
   void release().catch(failCleanup);
 });
-void start()
-  .then(() => observeRendererControls(ui, () => renderer))
-  .catch(fail);
+void start().catch(fail);
 
 window.addEventListener("pagehide", () => ui.dispose(), { once: true });
 

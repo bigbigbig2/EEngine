@@ -1,3 +1,6 @@
+import { ExampleLoadingScreen } from "../../shared/loading-screen.ts";
+import { allowPanelFrame } from "../../shared/panel-frame-control.ts";
+import { mountLibraryPanel, framingFromBounds } from "../../shared/panel-runtime.ts";
 import {
   Renderer,
   PerspectiveCamera,
@@ -17,6 +20,11 @@ import {
 } from "./scene.ts";
 import "./style.css";
 
+const loader = new ExampleLoadingScreen({
+  name: document.title,
+  mode: "procedural",
+  scene: () => world.scene
+});
 const canvas = document.querySelector<HTMLCanvasElement>("#viewport")!;
 const loading = document.querySelector<HTMLElement>("#loading")!;
 const phase = document.querySelector<HTMLElement>("#phase")!;
@@ -160,69 +168,8 @@ panel.note(
   materials,
   "BLEND 着色，不是物理玻璃：没有折射、Transmission 或透明太阳投影。四个最近量化深度层顺序合成，更远层为加权近似；双面球贡献前后表面。实体可通过 VSM 遮挡透明表面的直射光。"
 );
-const lighting = panel.folder("Lighting & Display", false);
-panel.bind(lighting, {
-  label: "VSM 实体阴影",
-  read: () => renderer?.shadowVisibilityEnabled ?? true,
-  write: (v) => {
-    if (renderer) renderer.shadowVisibilityEnabled = v;
-  }
-});
-panel.bind(lighting, {
-  label: "SSSR 实体反射",
-  read: () => renderer?.screenSpaceReflectionsSettings.enabled ?? true,
-  write: (enabled) => renderer?.setScreenSpaceReflectionsSettings({ enabled })
-});
-panel.note(
-  lighting,
-  "SSSR 对地板与实体工作；不声称透明折射、透明命中或透明专用反射。透明 PBR 使用既有物理天空 IBL。"
-);
-panel.bind(lighting, {
-  label: "固定曝光",
-  read: () => renderer?.fixedExposure ?? 12,
-  write: (v) => renderer?.setFixedExposure(v),
-  options: { min: 0.5, max: 32, step: 0.25 }
-});
-panel.bind(lighting, {
-  label: "FSR3 / Temporal",
-  read: () => renderer?.fsr3_enabled ?? true,
-  write: (v) => {
-    if (renderer) renderer.fsr3_enabled = v;
-  }
-});
-panel.bind(lighting, {
-  label: "Bloom / 独立后处理",
-  read: () => renderer?.bloom_enabled ?? false,
-  write: (v) => {
-    if (renderer) renderer.bloom_enabled = v;
-  }
-});
-const geometry = panel.folder("Geometry & OIT Diagnostics", false);
-panel.bind(geometry, {
-  label: "LOD SSE px",
-  read: () => renderer?.packed_visibility_sse_threshold ?? 0.5,
-  write: (v) => {
-    if (renderer) renderer.packed_visibility_sse_threshold = v;
-  },
-  options: { min: 0.1, max: 8, step: 0.1 }
-});
-panel.bind(geometry, {
-  label: "Renderer debug",
-  read: () => renderer?.render_debug_view ?? "none",
-  write: (v) => {
-    if (renderer) renderer.render_debug_view = v as RenderDebugViewName;
-  },
-  options: {
-    options: Object.fromEntries(
-      RENDER_DEBUG_VIEW_OPTIONS.filter((v) => v.status !== "unsupported").map((v) => [v.label, v.view])
-    )
-  }
-});
-panel.note(
-  geometry,
-  "OIT 不暴露可伪造的算法切换；层数改变实际 scene 对象。完整透明 work / pass 时间由既有 DevTools 采集。"
-);
-panel.action(geometry, "恢复镜头", resetCamera);
+const transparency = panel.group("渲染效果", "透明合成");
+panel.note(transparency, "K=4 最近层 + 加权远层；固定生产路径，不提供折射、透明命中或透明专用反射开关。");
 const diagnostics = panel.folder("GPU Capture & Export", false),
   evidence = document.createElement("pre");
 panel.content(diagnostics, evidence);
@@ -254,6 +201,7 @@ function resize() {
   orbit.updateViewportSize();
 }
 function fail(error: unknown) {
+  loader.fail(error);
   clearInterval(loadingTimer);
   failed = true;
   ready = false;
@@ -276,7 +224,7 @@ function frame(now: number) {
     world.update(time);
     const before = renderer.frame_count,
       at = performance.now();
-    renderer.render(world.scene, camera, delta);
+    if (allowPanelFrame(renderer)) renderer.render(world.scene, camera, delta);
     perf.record(now, at, performance.now() - at, before, renderer.frame_count);
     if (renderer.frame_count > 0 && firstFrameMs === null) {
       firstFrameMs = performance.now() - started;
@@ -313,7 +261,7 @@ async function start() {
   });
   renderer.bloom_enabled = false;
   renderer.packed_visibility_sse_threshold = 0.5;
-  await renderer.initialize({ context });
+  await loader.initialize(renderer, { context });
   renderer.device.addEventListener("uncapturederror", (e) => fail(e.error));
   resize();
   phase.textContent = "Preparing pavilion materials & OIT…";
@@ -322,6 +270,21 @@ async function start() {
   ready = true;
   metricAt = performance.now();
   metricFrame = renderer.frame_count;
+  mountLibraryPanel({
+    id: "transparency",
+    panel,
+    renderer: () => renderer,
+    scene: () => world.scene,
+    camera,
+    controls: () => orbit,
+    canvas,
+    modules: ["vsm", "sssr"],
+    physicalSky: true,
+    resetCamera: resetCamera,
+    release: dispose,
+    report: report,
+    framing: () => framingFromBounds([...world.scene.instances.bounding_box])
+  });
   panel.setEnabled(true);
   requestAnimationFrame(frame);
 }
@@ -348,6 +311,8 @@ window.addEventListener("keydown", (e) => {
 });
 window.addEventListener("resize", resize);
 async function dispose() {
+  loader.cancel();
+  loader.cancel();
   if (disposed) return;
   disposed = true;
   clearInterval(loadingTimer);

@@ -21,6 +21,16 @@ SOFTWARE.
 */
 /* Shared integrated palette: compact glass surface, scoped Tweakpane styling.
  * Backdrop blur is limited to this panel; no animated filters or remote fonts. */
+.example-release-status {
+  position: fixed;
+  top: 16px;
+  right: 16px;
+  z-index: 30;
+  padding: 12px 18px;
+  border-radius: 8px;
+  background: #f4f8f8;
+  color: #24333d;
+}
 .example-debug-panel {
   box-sizing: border-box;
   color-scheme: light;
@@ -141,6 +151,9 @@ SOFTWARE.
 .example-icon-button svg {
   width: 16px;
   height: 16px;
+}
+.example-panel-actions:empty {
+  display: none;
 }
 .example-panel-actions button:hover,
 .example-icon-button:hover {

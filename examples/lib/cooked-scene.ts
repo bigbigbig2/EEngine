@@ -1,6 +1,7 @@
 import { loadAssetRelease } from "../../engine/src/loaders/loadAssetRelease.ts";
 import type { PerspectiveCamera, Renderer, Scene } from "../../engine/src/index.ts";
 import type { StandardMaterial } from "../../engine/src/material/StandardMaterial.ts";
+import { loadingFor } from "../shared/loading-screen.ts";
 
 export async function loadCookedScene(
   renderer: Renderer,
@@ -15,7 +16,9 @@ export async function loadCookedScene(
 ) {
   const started = performance.now();
   phase("Reading immutable asset release");
-  const source = await loadAssetRelease(new URL("release.json", base).href, signal);
+  const loader = loadingFor(renderer);
+  const read = () => loadAssetRelease(new URL("release.json", base).href, signal);
+  const source = await (loader ? loader.task("assets", "读取并核验离线场景目录", read) : read());
   const catalogReady = performance.now();
   const manifest = source.product as typeof source.product & {
     framing?: { center: [number, number, number]; radius: number };
@@ -39,11 +42,13 @@ export async function loadCookedScene(
   };
   try {
     onFraming?.(framing);
-    await renderer.attachAssetRelease(scene, source, {
-      signal,
-      camera,
-      onMaterial: configureMaterials && ((material) => configureMaterials([material]))
-    });
+    const attach = () =>
+      renderer.attachAssetRelease(scene, source, {
+        signal,
+        camera,
+        onMaterial: configureMaterials && ((material) => configureMaterials([material]))
+      });
+    await (loader ? loader.task("geometry", "挂接初始场景成员与几何目录", attach) : attach());
     phase("Preparing view geometry and materials");
     return {
       manifest,

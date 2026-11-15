@@ -1,17 +1,57 @@
 # Shared example parameter panels
 
 Use `ExampleDebugPanel` with `panel.folder`, `panel.bind`, `panel.action` and
-`panel.metric`; compose `addSurfelGiControls` / `addPhysicalSkyControls` where
-needed. The host/theme/binding is independent of scene choice. Engine DevTools
+`panel.metric`; compose `mountLibraryPanel` after scene initialization.
+The host/theme/binding is independent of scene choice. Engine DevTools
 remains a separate diagnostics/Views UI; this module adds no effect controls to it.
 
-All 11 runtime pages use this host. The ten pages other than Surfel GI declare
-their groups in a local `panel.ts` and mount `ExampleControls`; Surfel GI composes
-the same host directly. `example-control-definitions.ts` shares scalar metadata,
+All 17 runtime pages use this host. `panel-layout.ts` owns the seven ordered
+directories: 场景 / 相机 / 画面输出 / 光照与环境 / 渲染效果 / 几何与可见性 /
+诊断与资源. Local `panel.ts` declarations retain scene operations and startup
+editing values; imperative labs compose the same directories. Mount
+`mountLibraryPanel` **after** applying the scene's startup preset. It does not
+write settings while mounting or reading back values. `panel-modules.ts` owns
+the complete shared VSM / XeGTAO / SSSR / Surfel GI editors, validators and
+per-mount preset restore. GI allocation drafts require explicit application.
+`example-control-definitions.ts` shares scalar metadata,
 `example-control-choices.ts` installs supported debug choices, and the AO/SSSR/VSM
 helpers connect changed fields to their real owners. Page-specific scene actions,
 assets and rendering policy stay in each example. There is no hidden HTML form
 or synthetic DOM-event compatibility layer.
+
+Module membership (default enablement remains authored by each scene):
+
+| Examples | Shared effect modules |
+| --- | --- |
+| Hello Cube, Hello HDR, Forest, Zorah | none; existing baseline retained |
+| Sky, Virtual Texture, VT Terrain, VSM Lab | VSM |
+| Living Room | XeGTAO, SSSR (initially off) |
+| XeGTAO Dungeon | XeGTAO |
+| SSSR Kitchen | SSSR |
+| Surfel GI | VSM, Surfel GI |
+| Weather, Transparency | VSM, SSSR (Weather initially off) |
+| Bistro | VSM, XeGTAO, SSSR |
+| Dungeon, Sponza | VSM, XeGTAO, SSSR, Surfel GI |
+
+Physical sky controls preserve scene angle conventions via explicit scene ports.
+Renderer/VSM/GI observations share the diagnostics directory. The actual engine
+view registry filters unsupported choices; native-baseline locks and absent
+modules are described explicitly. Both VT examples use
+`virtual-texture-inspector.ts`; its preview is optional, and Terrain preserves
+its existing initially visible preview. `panel-frame-control.ts` gates ordinary
+host rendering: one-step admission is consumed by a submitted frame, not RAF.
+No extra submit or effect owner is introduced.
+
+Verification for the seven-directory migration (2026-11-15): library TypeScript
+check, the Hello Cube production build, 18 targeted owner/layout/preset tests,
+representative real-browser module and integrated-page mounting, PCSS field
+editing, GI pause/single-submit/release, and the VT Terrain mode/atlas/two-size
+browser regression passed. Mounting is not an all-pixel quality assertion.
+The all-library release build bundled source but failed copying the absent local
+Zorah `release.json`; its browser asset path also reported a metadata
+status/encoding mismatch before shared-module mounting. Forest's initial file
+selection and seven roots were inspected without loading a new 100k model.
+These asset/run limitations are not passing renderer or performance evidence.
 
 The shared light glass theme uses a 312px host, 13px parameter text and 24px
 control rows, with smaller switches and separate widths for numeric inputs and

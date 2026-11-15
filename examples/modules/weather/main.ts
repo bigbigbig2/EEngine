@@ -1,3 +1,6 @@
+import { ExampleLoadingScreen } from "../../shared/loading-screen.ts";
+import { allowPanelFrame } from "../../shared/panel-frame-control.ts";
+import { mountLibraryPanel } from "../../shared/panel-runtime.ts";
 import {
   Renderer,
   PerspectiveCamera,
@@ -16,6 +19,11 @@ import { CAMERAS, WEATHER_PRESETS, cloudBreakField, type WeatherPresetId, type C
 import { TERRAIN_REVISION } from "./terrain.mjs";
 import "./style.css";
 
+const loader = new ExampleLoadingScreen({
+  name: document.title,
+  mode: "cooked",
+  scene: () => world.scene
+});
 const canvas = document.querySelector<HTMLCanvasElement>("#viewport")!;
 const phase = document.querySelector<HTMLElement>("#phase")!;
 const loading = document.querySelector<HTMLElement>("#loading")!;
@@ -199,6 +207,16 @@ const perf = createPerformanceCapture({
   cloudsEnabled: () => environment.weather.snapshot().enabled
 });
 const cameraFolder = panel.folder("Camera", false);
+const presets = panel.group("场景", "天气预设");
+panel.bind(presets, {
+  label: "预设",
+  read: () => preset,
+  write: setPreset,
+  options: {
+    options: Object.fromEntries(Object.entries(WEATHER_PRESETS).map(([key, value]) => [value.title, key]))
+  }
+});
+panel.action(presets, "恢复当前预设", () => setPreset(preset));
 panel.bind(cameraFolder, {
   label: "观察机位",
   read: () => viewpoint,
@@ -213,62 +231,6 @@ panel.bind(cameraFolder, {
   }
 });
 panel.action(cameraFolder, "恢复当前预设", () => setPreset(preset));
-const atmosphere = panel.folder("Atmosphere & Sun", false);
-for (const [label, read, write, min, max, step] of [
-  [
-    "太阳方位 °",
-    () => azimuth,
-    (v: number) => {
-      azimuth = v;
-      sun();
-    },
-    0,
-    360,
-    1
-  ],
-  [
-    "太阳高度 °",
-    () => elevation,
-    (v: number) => {
-      elevation = v;
-      sun();
-    },
-    0,
-    80,
-    0.5
-  ],
-  [
-    "太阳辐照倍率",
-    () => strength,
-    (v: number) => {
-      strength = v;
-      sun();
-    },
-    0,
-    3,
-    0.05
-  ],
-  [
-    "天空亮度",
-    () => environment.skyLuminanceScale,
-    (v: number) => environment.setSkyLuminanceScale(v),
-    0,
-    3,
-    0.05
-  ]
-] as const)
-  panel.bind(atmosphere, { label, read, write, options: { min, max, step } });
-panel.bind(atmosphere, {
-  label: "空气透视",
-  read: () => environment.aerialPerspectiveEnabled,
-  write: (v) => environment.setLightingDiagnostic("all", v)
-});
-panel.bind(atmosphere, {
-  label: "物理太阳",
-  read: () => environment.solarEnabled,
-  write: (v) => environment.setSolarEnabled(v)
-});
-panel.note(atmosphere, "太阳圆盘随物理天空输出；当前没有独立圆盘开关。大气 LUT 使用既有 Earth profile。");
 const clouds = panel.folder("Volumetric Clouds", false);
 panel.bind(clouds, {
   label: "启用云",
@@ -329,6 +291,22 @@ for (let i = 0; i < 3; i++) {
       options: { min, max, step }
     });
   }
+  const profile = panel.folder("垂直密度 profile", false, f);
+  for (const channel of [0, 1, 2, 3] as const)
+    panel.bind(profile, {
+      label: `分量 ${channel}`,
+      read: () => environment.weather.snapshot().layers[i]!.profile[channel],
+      write: (value) => {
+        const values = [...environment.weather.snapshot().layers[i]!.profile] as [
+          number,
+          number,
+          number,
+          number
+        ];
+        values[channel] = value;
+        patch({ profile: values });
+      }
+    });
 }
 for (const key of ["scattering", "absorption"] as const)
   panel.bind(clouds, {
@@ -394,71 +372,6 @@ panel.note(
   fog,
   "光柱来自太阳方向、Cloud Solar、VSM 和 Fog 的联合积分，无锥体或径向模糊。局部灯仅近景诊断，不投影。"
 );
-const lighting = panel.folder("Lighting Integration", false);
-panel.bind(lighting, {
-  label: "VSM 实体太阳阴影",
-  read: () => renderer?.shadowVisibilityEnabled ?? true,
-  write: (v) => {
-    if (renderer) renderer.shadowVisibilityEnabled = v;
-  }
-});
-panel.bind(lighting, {
-  label: "SSSR（实体反射路径）",
-  read: () => renderer?.screenSpaceReflectionsSettings.enabled ?? false,
-  write: (enabled) => renderer?.setScreenSpaceReflectionsSettings({ enabled })
-});
-panel.note(
-  lighting,
-  "地形为粗糙非金属，默认不运行 SSSR。此示例没有透明展品；透明与环境的消费见独立 Lab / 联合回归夹具。Surfel GI 始终关闭。"
-);
-const display = panel.folder("Display", false);
-panel.bind(display, {
-  label: "Bloom（全局后处理）",
-  read: () => renderer?.bloom_enabled ?? false,
-  write: (v) => {
-    if (renderer) renderer.bloom_enabled = v;
-  }
-});
-panel.bind(display, {
-  label: "固定曝光",
-  read: () => renderer?.fixedExposure ?? 12,
-  write: (v) => renderer?.setFixedExposure(v),
-  options: { min: 0.5, max: 32, step: 0.25 }
-});
-panel.bind(display, {
-  label: "FSR3 / Temporal",
-  read: () => renderer?.fsr3_enabled ?? true,
-  write: (v) => {
-    if (renderer) renderer.fsr3_enabled = v;
-  }
-});
-panel.note(
-  display,
-  "默认 renderScale = 1；云自身的既有四相重建分辨率不变。Tone mapping 沿用引擎，无独立曲线控制。"
-);
-const geometry = panel.folder("Geometry", false);
-panel.bind(geometry, {
-  label: "LOD SSE px",
-  read: () => renderer?.packed_visibility_sse_threshold ?? 0.5,
-  write: (v) => {
-    if (renderer) renderer.packed_visibility_sse_threshold = v;
-  },
-  options: { min: 0.1, max: 8, step: 0.1 }
-});
-panel.bind(geometry, {
-  label: "Debug view",
-  read: () => renderer?.render_debug_view ?? "none",
-  write: (v) => {
-    if (renderer) renderer.render_debug_view = v as RenderDebugViewName;
-  },
-  options: {
-    options: Object.fromEntries(
-      RENDER_DEBUG_VIEW_OPTIONS.filter((v) =>
-        ["none", "meshlet-id", "lod-cluster-level", "base-color", "shading-normal"].includes(v.view)
-      ).map((v) => [v.label, v.view])
-    )
-  }
-});
 const diagnostics = panel.folder("Diagnostics", false),
   evidence = document.createElement("pre");
 panel.content(diagnostics, evidence);
@@ -490,6 +403,7 @@ function resize() {
   orbit.updateViewportSize();
 }
 function fail(error: unknown) {
+  loader.fail(error);
   clearInterval(loadingTimer);
   failed = true;
   ready = false;
@@ -523,7 +437,7 @@ function frame(now: number) {
     }
     const before = renderer.frame_count,
       at = performance.now();
-    renderer.render(world.scene, camera, delta);
+    if (allowPanelFrame(renderer)) renderer.render(world.scene, camera, delta);
     perf.record(now, at, performance.now() - at, before, renderer.frame_count);
     if (renderer.frame_count > 0 && firstFrameMs === null) {
       firstFrameMs = performance.now() - started;
@@ -561,7 +475,7 @@ async function start() {
   });
   renderer.bloom_enabled = false;
   renderer.packed_visibility_sse_threshold = 0.5;
-  await renderer.initialize({ context });
+  await loader.initialize(renderer, { context });
   renderer.device.addEventListener("uncapturederror", (e) => fail(e.error));
   resize();
   release = await loadCookedScene(
@@ -581,6 +495,30 @@ async function start() {
   ready = true;
   metricAt = performance.now();
   metricFrame = renderer.frame_count;
+  mountLibraryPanel({
+    id: "weather",
+    panel,
+    renderer: () => renderer,
+    scene: () => world.scene,
+    camera,
+    controls: () => orbit,
+    canvas,
+    modules: ["vsm", "sssr"],
+    physicalSky: true,
+    resetCamera: () => setCamera(viewpoint),
+    release: dispose,
+    report: report,
+    sky: {
+      azimuth: () => azimuth,
+      elevation: () => elevation,
+      direction: (a, e) => {
+        azimuth = a;
+        elevation = e;
+        sun();
+      }
+    },
+    framing: () => release?.framing
+  });
   panel.setEnabled(true);
   phase.textContent = "Preparing physical sky & first frame…";
   requestAnimationFrame(frame);
@@ -607,6 +545,8 @@ window.addEventListener("keydown", (e) => {
 });
 window.addEventListener("resize", resize);
 async function dispose() {
+  loader.cancel();
+  loader.cancel();
   if (disposed) return;
   disposed = true;
   clearInterval(loadingTimer);

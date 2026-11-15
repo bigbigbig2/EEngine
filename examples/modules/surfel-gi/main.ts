@@ -1,12 +1,19 @@
+import { ExampleLoadingScreen } from "../../shared/loading-screen.ts";
+import { allowPanelFrame } from "../../shared/panel-frame-control.ts";
+import { mountLibraryPanel, framingFromBounds } from "../../shared/panel-runtime.ts";
+import { PhysicalSkyControls } from "../../shared/physical-sky-controls.ts";
 import { OrbitControls, PerspectiveCamera, Renderer, SURFEL_GI_PRESETS } from "../../../engine/src/index.ts";
 import { createSurfelScene, type SurfelScene } from "./scene.ts";
 import { prepareRendererProfile, readDevToolsFrames } from "../../../engine/src/devtools.ts";
 import { ExampleFramePacing } from "../../shared/frame-pacing.ts";
 import { ExampleDebugPanel } from "../../shared/debug-panel.ts";
-import { addPhysicalSkyControls } from "../../shared/physical-sky-controls.ts";
-import { addSurfelGiControls } from "../../shared/surfel-gi-controls.ts";
 import { mountDemoDevTools } from "../../shared/devtools-host.ts";
 
+const loader = new ExampleLoadingScreen({
+  name: document.title,
+  mode: "procedural",
+  scene: () => content.scene
+});
 const canvas = document.getElementById("viewport") as HTMLCanvasElement;
 const phase = document.getElementById("phase")!;
 const camera = new PerspectiveCamera();
@@ -29,6 +36,10 @@ const renderer = new Renderer({
   surfelGi: { ...SURFEL_GI_PRESETS.balanced, diagnostics: true }
 });
 let content = createSurfelScene("cornell");
+const sky = new PhysicalSkyControls(
+  () => content.scene.physical_environment,
+  () => renderer
+);
 let ready = false;
 let disposed = false;
 let busy = false;
@@ -48,7 +59,7 @@ const panel = new ExampleDebugPanel({
   title: "Surfel GI V2",
   subtitle: "Native shading / World diffuse GI / Physical sky"
 });
-const display = panel.folder("Display");
+const display = panel.group("场景", "示例预设");
 panel.bind(display, {
   label: "Scene",
   read: () => sceneKind,
@@ -64,24 +75,6 @@ panel.bind(display, {
     }
   }
 });
-addSurfelGiControls(
-  panel,
-  () => renderer,
-  display,
-  () => {
-    const environment = content.scene.physical_environment;
-    if (environment.lightingDiagnostic !== "all")
-      environment.setLightingDiagnostic("all", environment.aerialPerspectiveEnabled);
-  }
-);
-const sky = addPhysicalSkyControls(panel, {
-  display,
-  environment: () => content.scene.physical_environment,
-  renderer: () => renderer,
-  clearGiDebug: () => {
-    if (renderer.surfelGiSettings.debug !== "off") renderer.setSurfelGiSettings({ debug: "off" });
-  }
-});
 const cameraFolder = panel.folder("Camera / motion", false);
 panel.bind(cameraFolder, {
   label: "Auto camera orbit",
@@ -90,7 +83,7 @@ panel.bind(cameraFolder, {
     motion.camera = value;
   }
 });
-panel.bind(cameraFolder, {
+panel.bind(panel.group("场景", "对象运动"), {
   label: "Rigid motion",
   read: () => motion.rigid,
   write: (value) => {
@@ -101,11 +94,8 @@ panel.note(
   cameraFolder,
   "Left drag: orbit. Right / Shift drag: pan. Wheel: zoom. WASD / arrows: pan. Dragging or zooming stops auto orbit."
 );
-panel.headerAction("Reset camera", resetCamera);
-panel.headerAction("Release GPU", release);
 panel.metric("Submitted", () => String(pacing?.submittedFrames ?? 0));
 panel.metric("Surfel GI", () => (renderer.surfelGiSettings.enabled ? "On" : "Off"));
-panel.metric("Output", () => `${canvas.width} × ${canvas.height}`);
 const diagnostics = panel.folder("GPU diagnostics", false);
 const timingOutput = document.createElement("pre");
 timingOutput.className = "example-panel-output";
@@ -161,7 +151,7 @@ async function switchScene(value: SurfelScene): Promise<void> {
     sceneKind = value;
     sky.setDynamic(false);
     counterText = "Scene changed. Read cache counters again.";
-    await renderer.prepare(content.scene);
+    await loader.prepare(renderer, content.scene);
   } finally {
     busy = false;
     if (!disposed) panel.setEnabled(ready);
@@ -177,6 +167,7 @@ function resize(): void {
 }
 window.addEventListener("resize", resize, { signal: lifetime.signal });
 function fail(error: unknown): void {
+  loader.fail(error);
   panel.showError(error);
   phase.textContent = error instanceof Error ? error.message : String(error);
   console.error(error);
@@ -188,15 +179,16 @@ function stopHost(): void {
   pacing?.dispose();
   completeCapture?.();
   completeCapture = undefined;
-  sky.dispose();
   panel.dispose();
   disposeDevTools?.();
+  sky.dispose();
   lifetime.abort();
   orbit.removeEventListener("start", stopCameraMotion);
   renderer.onFrameFinished.remove(submitted);
   renderer.onFrameAvailable.remove(wake);
 }
 async function release(): Promise<void> {
+  loader.cancel();
   if (disposed) return;
   disposed = true;
   ready = false;
@@ -239,7 +231,7 @@ function captureFrames(): Promise<void> | undefined {
 async function start(): Promise<void> {
   const context = canvas.getContext("webgpu");
   if (!context) throw new Error("WebGPU unavailable");
-  await renderer.initialize({ context });
+  await loader.initialize(renderer, { context });
   if (disposed) {
     renderer.destroy();
     return;
@@ -249,9 +241,25 @@ async function start(): Promise<void> {
   renderer.device.addEventListener("uncapturederror", (event) => fail(new Error(event.error.message)), {
     signal: lifetime.signal
   });
-  await renderer.prepare(content.scene);
+  await loader.prepare(renderer, content.scene);
   if (disposed) return;
   ready = true;
+  mountLibraryPanel({
+    id: "surfel-gi",
+    panel,
+    renderer: () => renderer,
+    scene: () => content.scene,
+    camera,
+    controls: () => orbit,
+    canvas,
+    modules: ["vsm", "gi"],
+    physicalSky: true,
+    resetCamera: resetCamera,
+    release: release,
+    dynamicSun: sky,
+    report: () => ({ frame: renderer.frame_count, gi: renderer.surfelGiSettings }),
+    framing: () => framingFromBounds([...content.scene.instances.bounding_box])
+  });
   panel.setEnabled(true);
   disposeDevTools = await mountDemoDevTools(renderer);
   if (disposed) {
@@ -271,7 +279,7 @@ async function start(): Promise<void> {
     },
     (_now, delta) => {
       const before = renderer.frame_count;
-      renderer.render(content.scene, camera, delta);
+      if (allowPanelFrame(renderer)) renderer.render(content.scene, camera, delta);
       return renderer.frame_count > before;
     }
   );

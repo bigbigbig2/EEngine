@@ -1,3 +1,6 @@
+import { ExampleLoadingScreen } from "../../shared/loading-screen.ts";
+import { allowPanelFrame } from "../../shared/panel-frame-control.ts";
+import { mountLibraryPanel } from "../../shared/panel-runtime.ts";
 import { observeRendererControls } from "../../shared/renderer-control-observation.ts";
 import { PANEL } from "./panel.ts";
 import { ExampleControls } from "../../shared/example-controls.ts";
@@ -26,6 +29,11 @@ import { setupVsmControls, VSM_DEMO_PRESET } from "../../shared/vsm-controls.ts"
 import { calendarSunDirection, formatSunDay, formatSunTime } from "../../shared/sun-calendar.ts";
 import { SPONZA_GI, SPONZA_PRESENTATION_EV, SPONZA_RESOURCE_BUDGET, SPONZA_VIEWS } from "./preset.ts";
 
+const loader = new ExampleLoadingScreen({
+  name: document.title,
+  mode: "cooked",
+  scene: () => scene
+});
 const ui = new ExampleControls(PANEL);
 
 const element = <T extends HTMLElement = HTMLElement>(id: string): T => {
@@ -67,6 +75,7 @@ let exposureDiagnostic: ExposureDiagnostics | null = null;
 let latestCompletion: Promise<void> = Promise.resolve();
 let sourceInfo: Record<string, unknown> | null = null;
 const pendingFrames = new Set<{ reject: (error: unknown) => void }>();
+let manualSunDirection: readonly [number, number, number] = [0.39036003, 0.8922514, 0.22306285];
 const fixedExposure = Number(query.get("fixedExposure") ?? 5);
 const autoExposure = query.get("exposure") === "auto";
 const exposure = {
@@ -307,7 +316,7 @@ function applySun(): void {
       })
     : null;
   const intensity = Number(ui.value("sun"));
-  scene.physical_environment.setSun(position?.direction ?? [0.39036003, 0.8922514, 0.22306285], [
+  scene.physical_environment.setSun(position?.direction ?? manualSunDirection, [
     1.474 * intensity,
     1.8504 * intensity,
     1.91198 * intensity
@@ -325,16 +334,7 @@ function applySun(): void {
   resetSamples();
 }
 function restore(integrated: boolean): void {
-  for (const id of [
-    "vsm",
-    "xegtao",
-    "ssr",
-    "fsr3",
-    "jitter",
-    "hzb",
-    "sun-calendar",
-    "aerial-perspective"
-  ])
+  for (const id of ["vsm", "xegtao", "ssr", "fsr3", "jitter", "hzb", "sun-calendar", "aerial-perspective"])
     ui.set(id, true);
   ui.set("gi", integrated);
   ui.set("gi-multi-bounce", SPONZA_GI.multiBounce);
@@ -416,6 +416,7 @@ async function frames(count: number): Promise<void> {
   await latestCompletion;
 }
 function fail(error: unknown): void {
+  loader.fail(error);
   if (closing) return;
   failure =
     error instanceof Error
@@ -433,6 +434,7 @@ function release(): Promise<void> {
   return (releasePromise ??= releaseAll());
 }
 async function releaseAll(): Promise<void> {
+  loader.cancel();
   lastSnapshot = liveReport();
   closing = true;
   ui.dispose();
@@ -519,7 +521,7 @@ async function start(): Promise<void> {
   if (!navigator.gpu) throw new Error("WebGPU is unavailable");
   const context = canvas.getContext("webgpu");
   if (!context) throw new Error("WebGPU canvas context unavailable");
-  const kernels = await exampleImageKernels();
+  const kernels = await loader.task("environment", "读取并校验本地图像处理内核", () => exampleImageKernels());
   if (closing) return;
   renderer = new Renderer({
     geometryProducts: {
@@ -543,7 +545,7 @@ async function start(): Promise<void> {
     exposure,
     renderScale: 1
   });
-  await renderer.initialize({ context });
+  await loader.initialize(renderer, { context });
   if (closing) {
     renderer.destroy();
     return;
@@ -608,7 +610,7 @@ async function start(): Promise<void> {
       if (!renderer || closing) return false;
       const begin = performance.now(),
         before = renderer.frame_count;
-      renderer.render(scene, camera, delta);
+      if (allowPanelFrame(renderer)) renderer.render(scene, camera, delta);
       append(cpu, performance.now() - begin);
       if (renderer.deviceLost) throw new Error("WebGPU device lost");
       return renderer.frame_count > before;
@@ -969,7 +971,29 @@ ui.set("gi", SPONZA_GI.enabled);
 ui.set("gi-multi-bounce", SPONZA_GI.multiBounce);
 ui.set("gi-debug", SPONZA_GI.debug);
 void start()
-  .then(() => observeRendererControls(ui, () => renderer))
+  .then(() => {
+    observeRendererControls(ui, () => renderer);
+    mountLibraryPanel({
+      id: "sponza",
+      panel: ui.panel,
+      ui,
+      renderer: () => renderer,
+      scene: () => scene,
+      camera,
+      controls: () => controls,
+      canvas,
+      modules: ["vsm", "ao", "sssr", "gi"],
+      physicalSky: true,
+      nativeBaseline: false,
+      resetCamera: () => viewpoint("atrium"),
+      release: release,
+      report: report,
+      framing: () => cooked?.framing,
+      applySunDirection: (direction) => {
+        manualSunDirection = [...direction];
+      }
+    });
+  })
   .catch((error) => {
     if (!closing) fail(error);
   });

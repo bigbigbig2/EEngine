@@ -4,7 +4,7 @@ import { mkdir, writeFile } from "node:fs/promises";
 import { resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { launchChrome } from "../../tools/gpu-oracle/browser.mjs";
-import { PANEL } from "../modules/virtual-texture-terrain/panel.ts";
+import { RENDER_DEBUG_VIEW_OPTIONS } from "../../engine/src/debug/RenderDebugView.ts";
 
 const root = fileURLToPath(new URL("../../", import.meta.url));
 const require = createRequire(resolve(root, "validation/package.json"));
@@ -12,44 +12,103 @@ const { chromium } = require("playwright-core");
 const baseline = process.argv.includes("--baseline");
 const output = resolve(root, ".local/aerial-rocks-terrain/page-check", baseline ? "before" : "after");
 await mkdir(output, { recursive: true });
-const session = await launchChrome({ chromium, executablePath: process.env.EENGINE_CHROME_PATH ?? "C:/Program Files/Google/Chrome/Application/chrome.exe", headless: true });
+const session = await launchChrome({
+  chromium,
+  executablePath: process.env.EENGINE_CHROME_PATH ?? "C:/Program Files/Google/Chrome/Application/chrome.exe",
+  headless: true
+});
 const page = session.page;
 const errors = [];
 page.on("pageerror", (error) => errors.push(error.message));
-page.on("console", (message) => { if (message.type() === "error") errors.push(message.text()); });
-const report = { url: process.env.EENGINE_TERRAIN_URL ?? "http://localhost:5173/modules/virtual-texture-terrain/index.html", baseline, errors, modes: [] };
+page.on("console", (message) => {
+  if (message.type() === "error") errors.push(message.text());
+});
+const report = {
+  url: process.env.EENGINE_TERRAIN_URL ?? "http://localhost:5173/modules/virtual-texture-terrain/index.html",
+  baseline,
+  errors,
+  modes: []
+};
 try {
   await page.setViewportSize({ width: 1600, height: 1000 });
   await page.goto(report.url, { waitUntil: "domcontentloaded" });
   if (baseline) {
     await page.waitForTimeout(15000);
-    report.controls = await page.locator("select").evaluateAll((elements) => elements.map((element) => ({ label: element.getAttribute("aria-label"), value: element.value, options: [...element.options].map((option) => option.value) })));
+    report.controls = await page.locator("select").evaluateAll((elements) =>
+      elements.map((element) => ({
+        label: element.getAttribute("aria-label"),
+        value: element.value,
+        options: [...element.options].map((option) => option.value)
+      }))
+    );
     await page.screenshot({ path: resolve(output, "page.png") });
     report.status = "captured";
   } else {
-    await page.waitForFunction(() => !!window.virtualTextureDemo, undefined, { timeout: 180000 });
-    const view = page.getByRole("combobox", { name: "显示模式", exact: true });
+    await page.waitForFunction(() => !!window.virtualTextureTerrainDemo, undefined, { timeout: 180000 });
+    const diagnostics = page.locator('[data-directory="诊断与资源"]');
+    await diagnostics.locator(":scope > button").click();
+    await diagnostics.getByText("画面诊断", { exact: true }).click();
+    const view = page.getByRole("combobox", { name: "Renderer 画面", exact: true });
     await view.waitFor();
-    const choices = PANEL.sections.flatMap((section) => section.controls).find((control) => control.key === "vt-view").choices;
-    const selectView = (mode) => view.selectOption({ label: choices.find((choice) => choice.value === mode).label });
+    const selectView = (mode) =>
+      view.selectOption({
+        label:
+          mode === "none"
+            ? "最终着色"
+            : RENDER_DEBUG_VIEW_OPTIONS.find((choice) => choice.view === mode).label
+      });
     const setCheckbox = async (name, checked) => {
       const input = page.getByRole("checkbox", { name, exact: true });
       // Tweakpane hides the native input and presents its containing label.
-      if (await input.isChecked() !== checked) await input.locator("..").click();
+      if ((await input.isChecked()) !== checked) await input.locator("..").click();
       assert.equal(await input.isChecked(), checked);
     };
-    assert.equal(await view.locator("option:checked").textContent(), choices.find((choice) => choice.value === "vt-fallback-overlay").label);
-    assert.equal(await page.evaluate(() => window.virtualTextureDemo.report().geometry.debugView), "vt-fallback-overlay");
-    for (const mode of ["none", "vt-wanted-mip", "vt-actual-mip", "vt-fallback", "vt-fallback-overlay", "vt-pages", "base-color", "shading-normal", "roughness"]) {
-      const start = await page.evaluate(() => window.virtualTextureDemo.report().submission.renderedFrameCount);
+    assert.equal(
+      await view.locator("option:checked").textContent(),
+      RENDER_DEBUG_VIEW_OPTIONS.find((choice) => choice.view === "vt-fallback-overlay").label
+    );
+    assert.equal(
+      await page.evaluate(() => window.virtualTextureTerrainDemo.report().geometry.debugView),
+      "vt-fallback-overlay"
+    );
+    for (const mode of [
+      "none",
+      "vt-wanted-mip",
+      "vt-actual-mip",
+      "vt-fallback",
+      "vt-fallback-overlay",
+      "vt-pages",
+      "base-color",
+      "shading-normal",
+      "roughness"
+    ]) {
+      const start = await page.evaluate(
+        () => window.virtualTextureTerrainDemo.report().submission.renderedFrameCount
+      );
       await selectView(mode);
-      await page.waitForFunction(({ mode, start }) => { const state = window.virtualTextureDemo.report(); return state.geometry.debugView === mode && state.submission.renderedFrameCount > start + 2; }, { mode, start }, { timeout: 45000 });
-      report.modes.push({ mode, renderedFrameCount: await page.evaluate(() => window.virtualTextureDemo.report().submission.renderedFrameCount) });
-      if (["vt-wanted-mip", "vt-pages", "shading-normal"].includes(mode)) await page.screenshot({ path: resolve(output, `${mode}.png`) });
+      await page.waitForFunction(
+        ({ mode, start }) => {
+          const state = window.virtualTextureTerrainDemo.report();
+          return state.geometry.debugView === mode && state.submission.renderedFrameCount > start + 2;
+        },
+        { mode, start },
+        { timeout: 45000 }
+      );
+      report.modes.push({
+        mode,
+        renderedFrameCount: await page.evaluate(
+          () => window.virtualTextureTerrainDemo.report().submission.renderedFrameCount
+        )
+      });
+      if (["vt-wanted-mip", "vt-pages", "shading-normal"].includes(mode))
+        await page.screenshot({ path: resolve(output, `${mode}.png`) });
     }
     await selectView("none");
+    await diagnostics.getByText("虚拟纹理", { exact: true }).click();
     await setCheckbox("分页边线", true);
-    await page.waitForFunction(() => window.virtualTextureDemo.report().geometry.debugView === "vt-page-overlay");
+    await page.waitForFunction(
+      () => window.virtualTextureTerrainDemo.report().geometry.debugView === "vt-page-overlay"
+    );
     await setCheckbox("分页边线", false);
     await setCheckbox("观察窗口", false);
     await page.locator(".vt-inspector").waitFor({ state: "hidden" });
@@ -60,15 +119,23 @@ try {
     assert.equal(await page.getByRole("checkbox", { name: "观察窗口", exact: true }).isChecked(), false);
     await setCheckbox("观察窗口", true);
     const source = page.getByRole("combobox", { name: "观察纹理", exact: true });
-    const sources = await source.locator("option").evaluateAll((options) => options.map((option) => option.value));
+    const sources = await source
+      .locator("option")
+      .evaluateAll((options) => options.map((option) => option.value));
     for (const selected of sources) {
       await source.selectOption(selected);
-      await page.waitForFunction((selected) => document.querySelector(".vt-atlas-caption")?.getAttribute("data-source") === selected, selected, { timeout: 15000 });
+      await page.waitForFunction(
+        (selected) => document.querySelector(".vt-atlas-caption")?.getAttribute("data-source") === selected,
+        selected,
+        { timeout: 15000 }
+      );
     }
     await source.selectOption(sources[0]);
     await page.getByRole("spinbutton", { name: "虚拟页 Mip", exact: true }).fill("2");
     await page.getByRole("spinbutton", { name: "虚拟页 Mip", exact: true }).press("Tab");
-    await page.waitForFunction(() => document.querySelector(".vt-page-caption")?.getAttribute("data-mip") === "2");
+    await page.waitForFunction(
+      () => document.querySelector(".vt-page-caption")?.getAttribute("data-mip") === "2"
+    );
     await page.getByRole("spinbutton", { name: "虚拟页 Mip", exact: true }).fill("0");
     await page.getByRole("spinbutton", { name: "虚拟页 Mip", exact: true }).press("Tab");
     await page.getByRole("button", { name: "总览", exact: true }).click();
@@ -81,7 +148,10 @@ try {
       const panel = await page.locator(".example-debug-panel").boundingBox();
       assert.ok(inspector && panel);
       assert.ok(inspector.x + inspector.width <= panel.x, "preview and controls must not overlap");
-      assert.ok(inspector.y >= 0 && inspector.y + inspector.height <= page.viewportSize().height, "preview must fit in the viewport");
+      assert.ok(
+        inspector.y >= 0 && inspector.y + inspector.height <= page.viewportSize().height,
+        "preview must fit in the viewport"
+      );
     };
     await assertLayout();
     await page.screenshot({ path: resolve(output, "desktop.png") });
@@ -89,7 +159,7 @@ try {
     await page.waitForTimeout(750);
     await assertLayout();
     await page.screenshot({ path: resolve(output, "compact.png") });
-    report.runtime = await page.evaluate(() => window.virtualTextureDemo.report());
+    report.runtime = await page.evaluate(() => window.virtualTextureTerrainDemo.report());
     assert.equal(report.runtime.devtools.deviceLost, false);
     assert.equal(report.runtime.submission.failedCompletionCount, 0);
     assert.equal(await page.locator(".vt-error").isVisible(), false);
@@ -105,5 +175,7 @@ try {
 } finally {
   await writeFile(resolve(output, "report.json"), JSON.stringify(report, null, 2) + "\n");
   await session.close();
-  console.log(JSON.stringify({ status: report.status, errors: errors.slice(0, 6), error: report.error, output }));
+  console.log(
+    JSON.stringify({ status: report.status, errors: errors.slice(0, 6), error: report.error, output })
+  );
 }
