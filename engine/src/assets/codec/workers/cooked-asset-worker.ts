@@ -30,6 +30,8 @@ import {
 } from "../CookedAssetProtocol.js";
 import { prepareImageTextureTask, type ImageTextureTask } from "../ImageTexturePreparation.js";
 import { importImageTexture, type ImageTextureImportTask } from "../ImageTextureImport.js";
+import { planReleaseStartup, type ReleaseStartupTask, type ReleaseStartupIndex, type ReleaseStartupResult } from "../../ReleaseStartup.js";
+import { imageTextureHash } from "../../ImageTextureProduct.js";
 
 const scope = self as unknown as {
   onmessage: (
@@ -39,6 +41,7 @@ const scope = self as unknown as {
       | ImageTextureImportTask
       | GeometryAnalysisTask
       | GeometryMetadataTask
+      | ReleaseStartupTask
       | { forget: string }
     >,
   ) => void;
@@ -50,7 +53,25 @@ scope.onmessage = (event) => {
     registrations.delete(event.data.forget);
     return;
   }
-  if (event.data.version === 9) {
+  if (event.data.version === 14) {
+    const input = event.data;
+    void (async () => {
+      let result: ReleaseStartupResult;
+      try {
+        if (input.bytes.byteLength > 8 * 1024 ** 2 || await imageTextureHash(new Uint8Array(input.bytes)) !== input.identity) {
+          throw new Error("Startup index hash/extent mismatch");
+        }
+        const index = JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(input.bytes)) as ReleaseStartupIndex;
+        if (index.scene !== input.scene) throw new Error("Startup index scene mismatch");
+        result = { version: 14, kind: input.kind, session: input.session, task: input.task,
+          ok: true, plan: planReleaseStartup(index, input.frustum, input.marginMeters) };
+      } catch (error) {
+        result = { version: 14, kind: input.kind, session: input.session, task: input.task,
+          ok: false, message: error instanceof Error ? error.message : String(error) };
+      }
+      scope.postMessage({ ...result, decoderMemoryBytes: geometryZstdMemoryBytes() }, []);
+    })();
+  } else if (event.data.version === 9) {
     const input = event.data;
     void (async () => {
       let result: GeometryMetadataResult;

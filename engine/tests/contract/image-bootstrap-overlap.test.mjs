@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import { TextureResidency } from "../../.test-dist/gpu/TextureResidency.js";
 import { ChangeSignal } from "../../.test-dist/core/Signal.js";
 
-function fixture(read) {
+function fixture(read, count = 4) {
   const device = {
     features: new Set(["texture-compression-bc"]),
     limits: { maxSampledTexturesPerShaderStage: 16, maxSamplersPerShaderStage: 16 }
@@ -24,7 +24,7 @@ function fixture(read) {
       return "recorded";
     }
   };
-  const materials = [0, 1, 2, 3].map((id) => {
+  const materials = Array.from({ length: count }, (_, id) => {
     const material = {};
     const source = {
       directory: {
@@ -64,23 +64,23 @@ function fixture(read) {
   return { owner, command, materials, closed, recorded, batch };
 }
 
-test("resident bootstrap overlaps at most two CPU reads while retaining every item through GPU batch completion", async () => {
+test("resident bootstrap bounds concurrent reads and retains every fragment through GPU recording", async () => {
   let active = 0,
     peak = 0;
   const f = fixture(async () => {
     peak = Math.max(peak, ++active);
     await new Promise((resolve) => setTimeout(resolve, 5));
     active--;
-  });
+  }, 12);
   await f.owner.uploadImages(f.materials, f.command, f.batch);
-  assert.equal(peak, 2);
+  assert.equal(peak, 8);
   assert.equal(active, 0);
-  assert.equal(f.recorded.length, 4);
-  assert.deepEqual(f.closed.sort(), [0, 1, 2, 3]);
-  assert.equal(f.owner.mipUploads, 4);
+  assert.equal(f.recorded.length, 12);
+  assert.deepEqual(f.closed.sort((left, right) => left - right), Array.from({ length: 12 }, (_, id) => id));
+  assert.equal(f.owner.mipUploads, 12);
   // Reusing preparation never schedules the same mandatory item twice.
   await f.owner.uploadImages(f.materials, f.command, f.batch);
-  assert.equal(f.recorded.length, 4);
+  assert.equal(f.recorded.length, 12);
 });
 
 test("a failed bootstrap aborts its sibling and waits for cleanup before reporting failure", async () => {
@@ -95,7 +95,7 @@ test("a failed bootstrap aborts its sibling and waits for cleanup before reporti
   });
   await assert.rejects(f.owner.uploadImages(f.materials, f.command, f.batch), /bad image/);
   assert.equal(siblingSettled, true);
-  assert.deepEqual(visited, [0, 1]);
+  assert.deepEqual(visited, [0, 1, 2, 3]);
   assert.equal(f.recorded.length, 0);
 });
 
@@ -105,6 +105,6 @@ test("late sibling input is released without recording after another reader fail
     await new Promise((resolve) => setTimeout(resolve, 5));
   });
   await assert.rejects(f.owner.uploadImages(f.materials, f.command, f.batch), /bad image/);
-  assert.deepEqual(f.closed, [1]);
+  assert.deepEqual(f.closed.sort(), [1, 2, 3]);
   assert.equal(f.recorded.length, 0);
 });

@@ -593,16 +593,39 @@ export class VirtualTextureResidency {
       publication.onAborted.addOne(() => abort.abort());
       const combined = AbortSignal.any([record.abort.signal, abort.signal, ...(signal ? [signal] : [])]);
       const tailPages = record.pages.filter((page) => page.hasTail);
-      const loaded: Array<{ page: Page; slot: number; generation: number; lease: ImageTextureLease }> = [];
+      const loaded: Array<{ page: Page; slot: number; generation: number; lease: ImageTextureLease }> =
+        new Array(tailPages.length);
       try {
-        for (const page of tailPages) {
-          const { slot, generation } = page.reserved!;
-          const leases = await source.readPage(page.plan, combined, 0);
-          if (leases.length !== 1) {
-            for (const lease of leases) lease.close();
-            throw new Error("Virtual BC tail page requires exactly one lease");
+        let cursor = 0;
+        const readWorker = async (): Promise<void> => {
+          try {
+            for (;;) {
+              const index = cursor++;
+              if (index >= tailPages.length) {
+                return;
+              }
+              combined.throwIfAborted();
+              const page = tailPages[index]!;
+              const { slot, generation } = page.reserved!;
+              const leases = await source.readPage(page.plan, combined, 0);
+              if (leases.length !== 1) {
+                for (const lease of leases) lease.close();
+                throw new Error("Virtual BC tail page requires exactly one lease");
+              }
+              loaded[index] = { page, slot, generation, lease: leases[0]! };
+            }
+          } catch (error) {
+            abort.abort(error);
+            throw error;
           }
-          loaded.push({ page, slot, generation, lease: leases[0]! });
+        };
+        const results = await Promise.allSettled(
+          Array.from({ length: Math.min(8, tailPages.length) }, readWorker)
+        );
+        for (const result of results) {
+          if (result.status === "rejected") {
+            throw combined.aborted ? combined.reason : result.reason;
+          }
         }
         combined.throwIfAborted();
         if (!record.live || publication.closed || this.stopped) {
@@ -672,7 +695,7 @@ export class VirtualTextureResidency {
         });
       } finally {
         for (const item of loaded) {
-          item.lease.close();
+          item?.lease.close();
         }
       }
     })();

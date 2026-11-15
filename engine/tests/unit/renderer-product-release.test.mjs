@@ -31,6 +31,7 @@ test("explicit successful publication retry replaces only its failed refinement 
     scene = { disposed: false };
   const owner = {
     error: new Error("previous publication failed"),
+    hasUnpublishedModels: () => false,
     captureFields: () => false,
   };
   const failed = new SceneRefinement();

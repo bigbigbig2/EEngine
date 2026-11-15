@@ -27,6 +27,106 @@ verifies:
 
 # 初始化调度执行计划
 
+## 2026-11-15 Bistro 三段收口与验收
+
+实际选中依赖驱动 1MiB 有界读取包络，跨不同到达时间复用；重排按空间、资源类别和首用阶段，
+重新发布 63 shard/2,854,392B 索引，payload 仍为 660,557,355B。最终记录 5166 consumer
+reads、1231 缓存命中、24 在途合并、3878 物理请求；旧样本 5377 物理请求。并发上限没变，
+也没有启动整包预取。两次是本地样本，不是固定条件重复基准。
+
+Bootstrap 的同一 FrameProgram 不再要求完整局部光、AO、SSSR、IBL 或 VSM；完整候选和
+效果管线就绪才可切换，旧快照仍可绘制。首帧提交前记录到的完成 PSO 从旧样本 148 降到 82。
+仅启动场景的 row build 与 ready-page staging 使用 2ms 软预算，后者维持字节信用和整页进展，
+使用延迟帧间隔调整压力；普通示例不启用该路径。没有修改 VSM 数值或最终材质效果。
+
+最终仅 Bistro，1920×1080 Chrome headless / Vite HTTP/1.1，时刻从 navigation 计：首帧 GPU
+完成 13.68s，完整材质帧 GPU 完成 26.39s，完整材质和当前纹理需求约 26.44s，视图收敛
+48.99s；1533/1533 模型、`texturesFull/geometryTarget/vsmValid=true`，已退出 Bootstrap，
+无页面或 WebGPU 错误。独立统计首帧后到收敛：2496 个 RAF 间隔 P95/P99 为 14.06/27.74ms，
+7 个 >33.33ms、2 个 ≥50ms、最大 97.14ms；808 次场景提交中相邻间隔 160 个 >33.33ms、
+136 个 ≥50ms、最大 1240.29ms。两者都不是显示器实际 present/drop 计数。主线程 Long Tasks
+3 个（63/51/53ms，合计 167ms）；不能以 RAF 流畅掩盖提交空窗或宣称不卡顿。
+
+未到 10 秒：882/1301 block 在首视图，cell/metadata 路径到 navigation 3.22s；其后几何
+准入 2.96s、Native/纹理/管线准备观察 6.49s（该段非纯 shader 时间）。大头仍是首视图实际
+工作量以及真实材质族 PSO 与 Tail 上传联合门禁。提交空窗未做逐段归因，不宣称由 JS 长任务
+或某单一 GPU pass 造成。保留后续边界：减少首屏依赖数、缩小材质编译工作，单独追踪提交
+空窗中的 GPU fence/管线 readiness。日志 `.tmp/bistro-three-blocks-acceptance.log`。
+
+## 2026-11-15 Bistro 启动索引与共享 range 调度（第一单元）
+
+新增 `release-startup-v1` 离线产品和 `ReleaseStartup` Worker receipt：索引包含 cell/block
+AABB、去重 metadata/payload 依赖、model payload 表及与正式 locator 的一致性校验；Bistro
+通过 `prepare-bistro-startup.mjs` 以 locality layout 重新发布，payload 总字节未改变。
+`AssetRangeScheduler` 为 startup 会话提供共享物理 range 合并、priority demand、16MiB/8
+encoded credit、30s 超时、逐 reader cancellation 和 outstanding 计数。读取、locator 安装、
+模型激活和 startup prefetch 均有上界并在时间片后让步；关闭时释放 scheduler、worker session
+和缓存。普通示例不创建该 scheduler。
+
+Bistro 后续 membership publication 批次固定为 8 个 Model/最多 8 个 cell block，并在批次间
+等待下一次 RAF；这是响应性预算，不是减少最终模型、材质、VSM 或纹理工作。若某个单模型
+仍超过长任务预算，必须在其内部继续拆分，而不能把批次重新扩大。
+
+这一单元的相关验证为 `build:test`、Bistro typecheck、startup Worker/index/scheduler 合约
+以及 native material asynchronous refresh 合约；只运行 Bistro 浏览器采样。当前采样记录
+中间 firstUseful 15.65s、fullQuality 28.67s，之后新 release 采样为 18.55s/35.32s、
+1533/1533 Model、provider complete、`view-settled`、`vsmValid=true`、非 Bootstrap；
+首帧后仍有 5 个 50--61ms
+long task；因此结果仅证明接线和容量/生命周期合同，不能宣称 10 秒内或无卡顿。采样还显示
+启动后的最大 CPU 热点来自 OegPack range 读取、几何 frame traversal 和 Native material
+参数快照；下一单元应继续把这些工作分到有界 publication slice，而不是盲目增加 Worker 数。
+
+复审另修正：启动需求计算前同步真实 canvas aspect 并更新 camera；Bistro 启动链继承的
+Native material owner 在完整升级后的 numeric/residency refresh 也复用分片构建，构建期间
+继续显示已提交快照，取消/编辑/失败不提交半成品，ready 后只在普通 frame commit 切换。
+普通 `prepare` owner 不切换该行为。上述中间数字早于最终 aspect/refresh 修正，不作为
+最终版性能。没有开展 Dungeon/HDR 浏览器测试或多场景 benchmark。
+
+最终 Bistro 接线检查（`.tmp/bistro-demand-closed.log` / `bistro-startup-audit.json`）：
+882/1301 block 作为启动集，最终 1533/1533 Model；firstUseful=21,690.87ms，navigation
+firstCompleted=22,471.66ms；fullQuality=36,251.16ms；navigation view-settled=57,514.53ms，
+texturesFull/geometryTarget/vsmValid 均为 true，最终非 Bootstrap，页面/GPU 错误为空。
+首帧后仍有 9 个 50--56ms long task，RAF/整帧 GPU 成本也未取得响应性资格；不能宣称
+这轮已消除卡顿或实现速度提升。scheduler 5448 logical→5377 physical，fetched=145,146,117B，
+useful=145,095,626B，transport credit 峰值 5,147,814B/8 路，最终 outstanding/credit=0。
+metadata cache 最终归零，payload 质量没有删减。8 Model publication 最大 847ms 是含 IO/
+异步编译的 wall time，不是单个主线程 task；不把两者混用。
+
+新鲜 `build:test`、Bistro typecheck、`git diff --check` 通过；定点三个测试文件 23/23
+通过，覆盖原四路默认 metadata IO、损坏/取消/sibling、startup Worker hash/scene/transfer、
+缓存批次字节上限和 native asynchronous refresh commit/destroy。未做同条件重复性能对照。
+下一单元边界：直接面向首视图实际读取集批量发请求，避免当前解码任务逐项到达造成合并
+失效；继续拆分 publication 的同步闭包并审计 background shader 编译对 GPU/CPU 的争用。
+
+## 2026-11-15 本会话首视图优化回归复审
+
+本节是当前启动改动的修正记录，不把正文旧性能结果升级为本次结果。此前实现把
+Bootstrap 默认施加于不相关示例，且快照等价检查漏掉 Bootstrap/full 身份；未编辑材质
+会在升级时复用简化快照，使 PBR/环境反射和阴影采样长期缺失。原先将首帧或纹理完成
+计时描述为完整质量热切换成功的结论撤回，既有日志仍保留，不作为修复后性能证据。
+
+修正闭包：默认完整着色，Bootstrap 仅显式首视图启用；快照身份、每场景启动升级、
+失败上报/重试、构建期编辑废弃、销毁释放、普通帧 commit 与 fence retirement 均接入
+现有 owner；切换清理颜色/反射历史。Bootstrap 改用既有方向光产品的辐照度和 VSM
+visibility，并禁止其观察被记为完整画质收敛。Bistro 的 `fullQualityMs` 仍只表示当前
+视图纹理需求完成，但现在同时要求已提交完整 Surface，不冒充几何/VSM 总收敛。
+
+另修正：VSM 继续准备几何 work 可能选择的两种 cull 变体；显式批次间 RAF 不抢先全量
+补完场景；重复首视图保留已提交 Model；移除逐批无谓的全场景 placement 扫描；frustum
+球体用 `r * length(A^T n)` 支持 shear；resident fragment 恢复逐块字节准入；exact R8
+scratch 满额返回 recorder drain；VT 并行失败中止 sibling 并跳过空 receipt 槽，保留原始错误。
+解码 Worker 默认恢复 4，显式上限保留 8；网络 IO 默认 8 与解码线程独立。
+
+本地验证：新鲜 `build:test` 成功，相关六个文件 64/64 通过，覆盖完整材质升级、失败与
+显式重试、帧 abort/commit、构建期编辑、销毁、首视图/零预算/补全和 VT 取消。初轮
+reflection 检查暴露 fixture 未提供 coat 却期待 `base-coat`；补真实 clearcoat 输入后保留
+原断言重跑通过，未为通过检查修改 production profile。Dungeon、HDR、Bistro 专用
+typecheck 均通过。顺序打开三个原始示例，页面/WebGPU 错误为空，均到 `view-settled`，
+最终 active 非 Bootstrap；Dungeon 实际截图有地面投影与金属高光，HDR 使用 Venice
+环境反射。Bistro 该轮仅验证最终切换和接线，无同条件 P50/P95 提速结论。
+产物在本地 `.tmp/startup-fixed-{dungeon,hdr,bistro}.{json,png}` 与
+`.tmp/startup-fix-contracts-final.log`，不属于正式独立宿主数值/性能资格。
+
 > 后续方向更新（2026-10-17）：本文保留本模块已实现合同与原验证结果；正文中的“下一模块/Local Probes边界”仅指当时停止点。当前模块由workstream导航至[Surface Cache GI设计](../design/eengine-surface-cache-gi-2026-10.md)与[执行](../implementation/eengine-surface-cache-gi-execution-2026-10.md)，不再据旧停止点启动传统GI路线。
 
 唯一细设计为[初始化调度设计](../design/eengine-initialization-scheduling-2026-10.md)。源码起点`30292e0e`；设计轮于`f7a6c4cf`收口，2026-10-15用户先授权INIT-1，随后授权完成复审修正并提交，再实施INIT-2并复核。随后授权提交INIT-2并实施、复核INIT-3。研究、诊断脚本或文档检查本身不算实施结果。

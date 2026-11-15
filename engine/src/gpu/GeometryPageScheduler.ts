@@ -901,7 +901,7 @@ export class GeometryPageSchedulerV1 {
     }
   }
 
-  drainStageBudget(sink: GeometryPageUploadSinkV1, availableBytes?: number): number {
+  drainStageBudget(sink: GeometryPageUploadSinkV1, availableBytes?: number, cpuBudgetMs = Infinity): number {
     this.#blockedUploads = 0;
     let remaining = this.#budget.maxUploadBytesPerFrame;
     let stageCredit = availableBytes ?? this.#options.maxStagedBytes;
@@ -910,8 +910,13 @@ export class GeometryPageSchedulerV1 {
     // attempt so one allocation failure cannot spin or hide other products.
     const deferred: Operation[] = [];
     const attempts = this.#operations.size;
+    const started = performance.now();
     try {
       for (let attempt = 0; attempt < attempts; attempt++) {
+        if (uploaded > 0 && cpuBudgetMs !== Infinity && performance.now() - started >= cpuBudgetMs) {
+          this.#stageBudgetDeferrals++;
+          break;
+        }
         const product = this.#ready.peek();
         if (!product) break;
         const operation = product.ready.pop()!;

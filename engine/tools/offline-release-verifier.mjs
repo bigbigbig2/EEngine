@@ -9,6 +9,7 @@ import { readImageTextureDirectory } from "../.test-dist/assets/ImageTextureProd
 import { mapOfflineWork } from "./offline-work.mjs";
 import { acquireOfflineSourceLease } from "./offline-source-lease.mjs";
 import { NATIVE_COOKER_PATH } from "./native-compiler.mjs";
+import { planReleaseStartup } from "../.test-dist/assets/ReleaseStartup.js";
 
 /** A build may share authenticated immutable bytes with its accounting stage.
  * This receipt never persists and independent verification always reads anew. */
@@ -69,6 +70,20 @@ export async function verifyAssetRelease(
   const files = new Map(),
     rows = [],
     byShard = new Map();
+  if (root.startup) {
+    const entry = root.startup;
+    const path = child(output, entry.uri);
+    const bytes = await readFile(path, { signal });
+    if (bytes.length !== entry.bytes || bytes.length > 8 * 1024 ** 2 || contentHash(bytes) !== entry.id) {
+      throw new Error("Startup index identity/extent mismatch");
+    }
+    const index = JSON.parse(bytes);
+    if (index.schema !== "eengine-release-startup-v1" || index.scene !== root.scene) {
+      throw new Error("Startup index scene mismatch");
+    }
+    planReleaseStartup(index, new Array(24).fill(0), 0);
+    files.set(entry.uri, { path, bytes: bytes.length, sha256: entry.id, kind: "metadata" });
+  }
   for (const [prefix, page] of Object.entries(root.locatorPages)) {
     const path = child(output, page.uri),
       bytes = await readFile(path, { signal });
@@ -178,6 +193,15 @@ export async function verifyAssetRelease(
   );
   for (const [uri, record] of records) files.set(uri, record);
   const byId = new Map(rows.map((row) => [row.id, row]));
+  if (root.startup) {
+    const index = JSON.parse(await readFile(child(output, root.startup.uri), { signal }));
+    for (const location of index.locations) {
+      const actual = byId.get(location.id);
+      if (!actual || ["bytes", "uri", "offset", "objectBytes", "kind"].some((key) => actual[key] !== location[key])) {
+        throw new Error("Startup index locator disagrees with release");
+      }
+    }
+  }
   const requireBlob = (id, kind) => {
     const row = byId.get(id);
     if (!row || !(row.kinds ?? [row.kind]).includes(kind))

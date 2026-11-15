@@ -51,6 +51,7 @@ export class ViewRenderState {
   reflectionRetirement: Promise<void> | null = null;
   reflectionError: unknown;
   reflectionColorKey: string | null = null;
+  bootstrapShading = false;
   aoKey: string | null = null;
   environmentSourceKey: string | null = null;
   temporalPolicy: "native" | "upscale" | "bypass" | null = null;

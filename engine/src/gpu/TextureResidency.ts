@@ -267,6 +267,10 @@ export class TextureResidency {
           const items = source.directory.items.filter((item) => item.plane === layout.plane);
           for (const item of items) {
             const leases = await source.read([item.id], abort.signal, 0);
+            if (leases.length !== 1) {
+              for (const lease of leases) lease.close();
+              throw new Error("Image bootstrap requires exactly one lease per resident fragment");
+            }
             const lease = leases[0]!;
             try {
               abort.signal.throwIfAborted();
@@ -282,11 +286,12 @@ export class TextureResidency {
               }));
               await batch((hidden) => {
                 abort.signal.throwIfAborted();
-                if (command.closed || this.destroyed)
+                if (command.closed || this.destroyed) {
                   throw new Error("Image bootstrap was cancelled before recording");
-                if (profile.target === "r8") {
-                  this.transcoder!.recordExact(hidden, lease, destinations[0]!);
-                } else return this.transcoder!.record(hidden, lease, destinations);
+                }
+                return profile.target === "r8"
+                  ? this.transcoder!.recordExact(hidden, lease, destinations[0]!)
+                  : this.transcoder!.record(hidden, lease, destinations);
               });
               this.mipUploads += destinations.length;
               const block = profile.target === "r8" ? 1 : 4;
@@ -299,7 +304,7 @@ export class TextureResidency {
               this.physicalCopyBytes += bytes;
               this.copyOperations += destinations.length;
             } finally {
-              for (const input of leases) input.close();
+              lease.close();
             }
           }
         }
@@ -314,9 +319,9 @@ export class TextureResidency {
       })();
       await bootstrap.ready;
     };
-    // Two bounded CPU readers overlap fetch/decode with the scene owner's
-    // serialized GPU batches. Shared preparation credit still admits each item;
-    // no unbounded ready queue or simultaneous scratch recording is introduced.
+    // Bounded CPU readers overlap fetch/decode with the scene owner's serialized
+    // GPU batches. The shared release source still bounds transport reads, and
+    // preparation credit keeps every decoded item admitted.
     const consume = async (): Promise<void> => {
       try {
         while (next < pending.length) {
@@ -327,7 +332,9 @@ export class TextureResidency {
         throw error;
       }
     };
-    const results = await Promise.allSettled([consume(), consume()]);
+    const results = await Promise.allSettled(
+      Array.from({ length: Math.min(8, pending.length) }, consume)
+    );
     for (const result of results) {
       if (result.status === "rejected") {
         throw abort.signal.aborted ? abort.signal.reason : result.reason;

@@ -44,3 +44,7 @@ await new Promise((accept, reject) => {
   child.once("exit", (code) => (code === 0 ? accept() : reject(new Error(`Cook ${scene}: exit ${code}`))));
 });
 console.log(JSON.stringify(await publishScenePackage(paths.cook, paths.root), null, 2));
+if (scene === "bistro") {
+  const { prepareBistroStartup } = await import("./prepare-bistro-startup.mjs");
+  console.log(JSON.stringify(await prepareBistroStartup(), null, 2));
+}

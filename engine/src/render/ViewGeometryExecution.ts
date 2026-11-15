@@ -876,6 +876,7 @@ export class ViewGeometryExecution {
         device.createBindGroup({ layout: layouts[3]!, entries: route.materialEntries })
       ];
       for (let side = 0; side < 2; side++) {
+        if ((route.sides & (1 << side)) === 0) continue;
         const bin = rasterClass * 2 + side;
         const constants = this.allocate(
           "Packet raster route",

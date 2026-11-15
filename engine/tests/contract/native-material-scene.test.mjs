@@ -5,7 +5,7 @@ import { StandardMaterial } from "../../.test-dist/material/StandardMaterial.js"
 import { TransparencyMode } from "../../.test-dist/material/enums.js";
 import {
   AppearanceGraphBuilder,
-  snapshotAppearanceTexture,
+  snapshotAppearanceTexture
 } from "../../.test-dist/material/AppearanceGraph.js";
 import { lowerStandardAppearanceGraph } from "../../.test-dist/material/StandardAppearanceGraph.js";
 import { compileAppearanceGraph } from "../../.test-dist/material/AppearanceGraphCompiler.js";
@@ -37,7 +37,7 @@ test("native GI snapshot survives scene retirement until its final fence", async
           valid = false;
           textureReferences--;
         }
-      },
+      }
     };
   };
   const material = new StandardMaterial();
@@ -50,8 +50,8 @@ test("native GI snapshot survives scene retirement until its final fence", async
         material,
         graph: compileAppearanceGraph(lowerStandardAppearanceGraph(material, [])),
         textureBindingSetId: 0,
-        textureRefs: new Map(),
-      },
+        textureRefs: new Map()
+      }
     ],
     () => [{ id: 0, generation: 1, textureBanks: [], bankDescriptors: [] }],
     new Map(),
@@ -59,7 +59,7 @@ test("native GI snapshot survives scene retirement until its final fence", async
     upload,
     true,
     "off",
-    true,
+    true
   );
   await scene.ready;
   assert.throws(() => scene.retainGi(f.command()), /prepared or committed/);
@@ -101,15 +101,15 @@ test("GI projection uses exact prepared values across late edits, abort and retr
         material,
         graph: compileAppearanceGraph(graph.build()),
         textureBindingSetId: 0,
-        textureRefs: new Map(),
-      },
+        textureRefs: new Map()
+      }
     ],
     () => [{ id: 0, generation: 1, textureBanks: [], bankDescriptors: [] }],
     new Map(),
     new Map(),
     upload,
     true,
-    "off",
+    "off"
   );
   await scene.ready;
   upload.onBeforeFinish.send1(upload);
@@ -124,7 +124,7 @@ test("GI projection uses exact prepared values across late edits, abort and retr
   assert.deepEqual(Object.keys(projected.binding.program.outputs), ["baseColor"]);
   assert.equal(
     projected.binding.program.inputs.some((input) => input.name === "ignoredEmission"),
-    false,
+    false
   );
   const slot = projected.binding.program.inputs.findIndex((input) => input.name === "diffuse");
   const offset = projected.binding.program.constants.length + slot * 4;
@@ -147,7 +147,7 @@ test("GI projection uses exact prepared values across late edits, abort and retr
   assert.deepEqual([...projected.constants.subarray(offset, offset + 3)], expected);
   assert.deepEqual(
     [...replacement.giMaterials[0].constants.subarray(offset, offset + 3)],
-    [0.7, 0.8, 0.9].map(Math.fround),
+    [0.7, 0.8, 0.9].map(Math.fround)
   );
   const commit = f.command();
   scene.prepareFrame(commit);
@@ -179,8 +179,8 @@ test("view-dependent coverage remains raster truth but is explicitly rejected by
         material,
         graph: compileAppearanceGraph(graph.build()),
         textureBindingSetId: 0,
-        textureRefs: new Map(),
-      },
+        textureRefs: new Map()
+      }
     ],
     () => [{ id: 0, generation: 1, textureBanks: [], bankDescriptors: [] }],
     new Map(),
@@ -188,7 +188,7 @@ test("view-dependent coverage remains raster truth but is explicitly rejected by
     upload,
     true,
     "off",
-    true,
+    true
   );
   await scene.ready;
   upload.onBeforeFinish.send1(upload);
@@ -204,6 +204,7 @@ test("view-dependent coverage remains raster truth but is explicitly rejected by
 test("initial native reflection output is ready without an off-to-on candidate rebuild", async () => {
   const f = fixture();
   const material = new StandardMaterial();
+  material.clearcoat_factor = 0.5;
   const upload = f.command();
   const scene = new GpuNativeMaterialScene(
     f.graphics,
@@ -213,15 +214,15 @@ test("initial native reflection output is ready without an off-to-on candidate r
         material,
         graph: compileAppearanceGraph(lowerStandardAppearanceGraph(material, [])),
         textureBindingSetId: 0,
-        textureRefs: new Map(),
-      },
+        textureRefs: new Map()
+      }
     ],
     () => [{ id: 0, generation: 1, textureBanks: [], bankDescriptors: [] }],
     new Map(),
     new Map(),
     upload,
     true,
-    "base-coat",
+    "base-coat"
   );
   try {
     await scene.ready;
@@ -257,15 +258,15 @@ test("Surface has no alpha evaluator while coverage-only edits remain atomic and
         material,
         graph: compileAppearanceGraph(graph.build()),
         textureBindingSetId: 0,
-        textureRefs: new Map(),
-      },
+        textureRefs: new Map()
+      }
     ],
     () => [set],
     new Map(),
     new Map(),
     upload,
     false,
-    "off",
+    "off"
   );
   await scene.ready;
   upload.onBeforeFinish.send1(upload);
@@ -283,7 +284,7 @@ test("Surface has no alpha evaluator while coverage-only edits remain atomic and
   assert.equal(reflectionCandidate.publication.entries[0].signature, active.publication.entries[0].signature);
   assert.equal(
     reflectionCandidate.publication.entries[0].valueRevision,
-    active.publication.entries[0].valueRevision,
+    active.publication.entries[0].valueRevision
   );
   const reflectionAbort = f.command();
   assert.equal(scene.prepareFrame(reflectionAbort), false, "profile alone cannot invalidate MASK/VSM");
@@ -299,7 +300,7 @@ test("Surface has no alpha evaluator while coverage-only edits remain atomic and
   assert.equal(bound.program.outputs.alpha, undefined);
   assert.equal(
     bound.program.inputs.some((input) => input.name === "opacity"),
-    false,
+    false
   );
   assert.deepEqual(Object.keys(bound.coverage.program.outputs), ["alpha"]);
   material.appearance_inputs.set("opacity", [0.2]);
@@ -343,7 +344,7 @@ function fixture() {
       maxUniformBuffersPerShaderStage: 12,
       maxSampledTexturesPerShaderStage: 16,
       maxSamplersPerShaderStage: 16,
-      maxStorageTexturesPerShaderStage: 4,
+      maxStorageTexturesPerShaderStage: 4
     },
     pushErrorScope() {},
     popErrorScope: async () => null,
@@ -362,11 +363,11 @@ function fixture() {
         unmap() {},
         destroy() {
           this.destroyed = true;
-        },
+        }
       };
       buffers.push(buffer);
       return buffer;
-    },
+    }
   };
   const registry = new AppearanceProgramRegistry(device);
   const samplers = new Map();
@@ -382,9 +383,9 @@ function fixture() {
         const key = JSON.stringify(descriptor);
         if (!samplers.has(key)) samplers.set(key, { descriptor });
         return samplers.get(key);
-      },
+      }
     },
-    render_pipelines: { prepare: async () => ({}) },
+    render_pipelines: { prepare: async () => ({}) }
   };
   const command = () => ({
     device,
@@ -392,10 +393,221 @@ function fixture() {
     gpuDone: Promise.resolve(),
     onBeforeFinish: new ChangeSignal(),
     onFinished: new ChangeSignal(),
-    onAborted: new ChangeSignal(),
+    onAborted: new ChangeSignal()
   });
   return { device, registry, graphics, buffers, command };
 }
+
+test("bootstrap defers shadow dependencies and publishes full quality only after submit", async () => {
+  const f = fixture();
+  const material = new StandardMaterial();
+  const upload = f.command();
+  const scene = new GpuNativeMaterialScene(
+    f.graphics,
+    [
+      {
+        materialSlot: 0,
+        material,
+        graph: compileAppearanceGraph(lowerStandardAppearanceGraph(material, [])),
+        textureBindingSetId: 0,
+        textureRefs: new Map()
+      }
+    ],
+    () => [{ id: 0, generation: 1, textureBanks: [], bankDescriptors: [] }],
+    new Map(),
+    new Map(),
+    upload,
+    true,
+    "off",
+    false,
+    false,
+    "stable-pcf",
+    "off",
+    false,
+    undefined,
+    true
+  );
+  try {
+    await scene.ready;
+    upload.onBeforeFinish.send1(upload);
+    upload.onFinished.send1(upload);
+    const initial = scene.publication;
+    assert.match(initial.descriptor(0).source, /native_physical_sun.sun_irradiance/);
+    assert.equal(initial.descriptor(0).opaqueDirectional, undefined);
+    assert.equal(scene.reflectionProfile, "off");
+    const failedPreparation = new Error("raster pipeline preparation failed");
+    const prepareRasterPrograms = scene.prepareRasterPrograms.bind(scene);
+    scene.prepareRasterPrograms = async () => {
+      throw failedPreparation;
+    };
+    await scene.beginFullUpgrade();
+    assert.equal(scene.fullUpgradeError, failedPreparation);
+    assert.equal(scene.evidence().stagingBytes, 0);
+    assert.equal(scene.canPrepareFrame(), true);
+    assert.equal(scene.publication, initial);
+    scene.prepareRasterPrograms = prepareRasterPrograms;
+    scene.retryPreparation();
+    const upgrade = scene.beginFullUpgrade();
+    assert.ok(upgrade);
+    assert.equal(scene.canPrepareFrame(), true);
+    assert.equal(scene.publication, initial);
+    await upgrade;
+    assert.equal(scene.canPrepareFrame(false), true);
+    assert.equal(scene.publication, initial, "complete effects must admit before the full snapshot becomes visible");
+    assert.equal(scene.canPrepareFrame(), true);
+    assert.notEqual(scene.publication, initial);
+    assert.doesNotMatch(scene.publication.descriptor(0).source, /BOOTSTRAP_RECIPROCAL_PI/);
+    const aborted = f.command();
+    scene.prepareFrame(aborted);
+    aborted.onAborted.send1(aborted);
+    assert.equal(scene.committedBootstrapShading, true);
+    const submitted = f.command();
+    scene.prepareFrame(submitted);
+    submitted.onFinished.send1(submitted);
+    assert.equal(scene.committedBootstrapShading, false);
+    await tick();
+    assert.equal(initial.allocatedBytes, 0);
+  } finally {
+    scene.destroy();
+    f.registry.destroy();
+  }
+});
+
+test("bootstrap upgrade discards edits during compilation and releases pending resources on destroy", async () => {
+  const f = fixture();
+  const material = new StandardMaterial();
+  const upload = f.command();
+  const scene = new GpuNativeMaterialScene(
+    f.graphics,
+    [
+      {
+        materialSlot: 0,
+        material,
+        graph: compileAppearanceGraph(lowerStandardAppearanceGraph(material, [])),
+        textureBindingSetId: 0,
+        textureRefs: new Map()
+      }
+    ],
+    () => [{ id: 0, generation: 1, textureBanks: [], bankDescriptors: [] }],
+    new Map(),
+    new Map(),
+    upload,
+    true,
+    "off",
+    false,
+    false,
+    "stable-pcf",
+    "off",
+    false,
+    undefined,
+    true
+  );
+  try {
+    await scene.ready;
+    upload.onBeforeFinish.send1(upload);
+    upload.onFinished.send1(upload);
+    for (const action of ["edit", "destroy"]) {
+      let releaseCompile;
+      const held = new Promise((resolve) => {
+        releaseCompile = resolve;
+      });
+      let entered;
+      const compiling = new Promise((resolve) => {
+        entered = resolve;
+      });
+      scene.prepareRasterPrograms = async () => {
+        entered();
+        await held;
+      };
+      const pending = scene.beginFullUpgrade();
+      await compiling;
+      const candidate = scene.upgrade;
+      assert.ok(candidate);
+      assert.ok(scene.evidence().stagingBytes > 0);
+      if (action === "edit") material.diffuse_color.r = 0.25;
+      else scene.destroy();
+      releaseCompile();
+      await pending;
+      assert.equal(candidate.publication.allocatedBytes, 0);
+      assert.equal(scene.upgrade, null);
+      if (action === "edit") {
+        assert.equal(scene.canPrepareFrame(), true);
+        assert.equal(scene.committedBootstrapShading, true);
+      }
+    }
+    assert.equal(scene.evidence().allocatedBytes, 0);
+  } finally {
+    scene.destroy();
+    f.registry.destroy();
+  }
+});
+
+test("startup scene keeps post-upgrade material refresh asynchronous and atomic", async () => {
+  const f = fixture();
+  const material = new StandardMaterial();
+  const upload = f.command();
+  const scene = new GpuNativeMaterialScene(
+    f.graphics,
+    [
+      {
+        materialSlot: 0,
+        material,
+        graph: compileAppearanceGraph(lowerStandardAppearanceGraph(material, [])),
+        textureBindingSetId: 0,
+        textureRefs: new Map()
+      }
+    ],
+    () => [{ id: 0, generation: 1, textureBanks: [], bankDescriptors: [] }],
+    new Map(),
+    new Map(),
+    upload,
+    true,
+    "off",
+    false,
+    false,
+    "stable-pcf",
+    "off",
+    false,
+    undefined,
+    true
+  );
+  try {
+    await scene.ready;
+    upload.onBeforeFinish.send1(upload);
+    upload.onFinished.send1(upload);
+    await scene.beginFullUpgrade();
+    assert.equal(scene.canPrepareFrame(), true);
+    const full = f.command();
+    scene.prepareFrame(full);
+    full.onFinished.send1(full);
+    const active = scene.active;
+    material.diffuse_color.r = 0.3;
+    assert.equal(scene.canPrepareFrame(), true);
+    assert.equal(scene.candidate, null);
+    const refresh = scene.refresh;
+    assert.ok(refresh);
+    assert.equal(scene.canPrepareFrame(), true);
+    await refresh;
+    assert.equal(scene.canPrepareFrame(), true);
+    assert.equal(scene.active, active);
+    assert.notDeepEqual(scene.candidate.values[0], active.values[0]);
+    const submitted = f.command();
+    scene.prepareFrame(submitted);
+    submitted.onFinished.send1(submitted);
+    assert.notEqual(scene.active, active);
+    const current = scene.active;
+    material.diffuse_color.r = 0.5;
+    scene.canPrepareFrame();
+    const cancelled = scene.refresh;
+    scene.destroy();
+    await cancelled;
+    assert.equal(scene.evidence().allocatedBytes, 0);
+    assert.equal(current.publication.allocatedBytes, 0);
+  } finally {
+    scene.destroy();
+    f.registry.destroy();
+  }
+});
 
 test("stable native Scene keeps code/bindings; numeric edits remain atomic across abort and retry", async () => {
   const f = fixture();
@@ -411,7 +623,7 @@ test("stable native Scene keeps code/bindings; numeric edits remain atomic acros
     new Map(),
     upload,
     false,
-    "off",
+    "off"
   );
   await scene.ready;
   upload.onBeforeFinish.send1(upload);
@@ -471,7 +683,7 @@ test("stable native Scene keeps code/bindings; numeric edits remain atomic acros
     new Map(),
     replacementUpload,
     false,
-    "off",
+    "off"
   );
   await replacement.ready;
   replacementUpload.onBeforeFinish.send1(replacementUpload);
@@ -489,13 +701,13 @@ test("stable native Scene keeps code/bindings; numeric edits remain atomic acros
   assert.equal(
     scene.candidate,
     null,
-    "texture-free materials have no dependency on unrelated bank publication",
+    "texture-free materials have no dependency on unrelated bank publication"
   );
   assert.equal(scene.active.bindings[0], bindings);
   assert.equal(
     scene.active.publication.entries[0].valueRevision,
     previousResourceRevision,
-    "unused texture-bank generations do not change the actual material resource identity",
+    "unused texture-bank generations do not change the actual material resource identity"
   );
   const resources = f.command();
   scene.prepareFrame(resources);
@@ -550,7 +762,7 @@ test("binding reuse observes route values, physical bank identity, generation an
     materialBindings: [],
     materialProfiles: [{ unlit: false, masked: false, emissive: false }],
     mipRanges: new Map([[texture, [0, 4]]]),
-    texturePublications: new Map([[texture, publication]]),
+    texturePublications: new Map([[texture, publication]])
   });
   const source = { graph, textureRefs: refs, material: new StandardMaterial() };
   const obtain = () => scene.obtainMaterialBindings(0, source, set);
@@ -639,7 +851,7 @@ test("VSM filter profile publishes native code atomically and reuses cached mode
     new Map(),
     upload,
     false,
-    "off",
+    "off"
   );
   try {
     await scene.ready;
@@ -699,7 +911,7 @@ test("new world reuses immutable material work but owns independent values and G
     material,
     graph,
     textureBindingSetId: 0,
-    textureRefs: new Map(),
+    textureRefs: new Map()
   });
   const create = async (sources, previous) => {
     const upload = f.command();
@@ -717,7 +929,7 @@ test("new world reuses immutable material work but owns independent values and G
       "stable-pcf",
       "scalar",
       false,
-      previous,
+      previous
     );
     await owner.ready;
     upload.onBeforeFinish.send1(upload);
@@ -743,7 +955,6 @@ test("new world reuses immutable material work but owns independent values and G
   second.destroy();
 });
 
-
 test("hashed coverage parameters publish atomically across abort/retry and retain query domain", async () => {
   const f = fixture();
   const material = new StandardMaterial();
@@ -754,16 +965,35 @@ test("hashed coverage parameters publish atomically across abort/retry and retai
   graph.output("baseColor", graph.constant([0.2, 0.3, 0.4]));
   graph.output("alpha", graph.constant(0.25));
   const upload = f.command();
-  const scene = new GpuNativeMaterialScene(f.graphics,
-    [{ materialSlot: 0, material, graph: compileAppearanceGraph(graph.build()), textureBindingSetId: 0, textureRefs: new Map() }],
-    () => [{ id: 0, generation: 1, textureBanks: [], bankDescriptors: [] }], new Map(), new Map(), upload, false, "off", true);
+  const scene = new GpuNativeMaterialScene(
+    f.graphics,
+    [
+      {
+        materialSlot: 0,
+        material,
+        graph: compileAppearanceGraph(graph.build()),
+        textureBindingSetId: 0,
+        textureRefs: new Map()
+      }
+    ],
+    () => [{ id: 0, generation: 1, textureBanks: [], bankDescriptors: [] }],
+    new Map(),
+    new Map(),
+    upload,
+    false,
+    "off",
+    true
+  );
   await scene.ready;
   upload.onBeforeFinish.send1(upload);
   upload.onFinished.send1(upload);
   const active = scene.active;
   assert.equal(active.publication.rasterClasses[1].hashed, true);
-  assert.equal(active.values[0][active.bindings[0].program.constants.length + 1] & 4, 4,
-    "Surface receives hashed coverage classification through ordinary numeric publication");
+  assert.equal(
+    active.values[0][active.bindings[0].program.constants.length + 1] & 4,
+    4,
+    "Surface receives hashed coverage classification through ordinary numeric publication"
+  );
   const original = new Float32Array(active.publication.rasterConstants.bytes);
   assert.deepEqual([...original.slice(-5)], [Math.fround(0.3), 1, 2, 3, 0.25]);
   material.alpha_hash_scale = 0.5;
@@ -772,8 +1002,14 @@ test("hashed coverage parameters publish atomically across abort/retry and retai
   await tick();
   assert.equal(scene.canPrepareFrame(), true);
   const candidate = scene.candidate;
-  assert.deepEqual([...new Float32Array(candidate.publication.rasterConstants.bytes).slice(-5)], [0.5, 1, 2, 3, 0.25]);
-  assert.notEqual(candidate.publication.entries[0].valueRevision, active.publication.entries[0].valueRevision);
+  assert.deepEqual(
+    [...new Float32Array(candidate.publication.rasterConstants.bytes).slice(-5)],
+    [0.5, 1, 2, 3, 0.25]
+  );
+  assert.notEqual(
+    candidate.publication.entries[0].valueRevision,
+    active.publication.entries[0].valueRevision
+  );
   assert.equal(candidate.giMaterials[0].alphaHash.maxLod, 6);
   assert.equal(active.giMaterials[0].alphaHash.maxLod, 32, "old query snapshot keeps its sampling ceiling");
   const abort = f.command();
@@ -790,6 +1026,6 @@ test("hashed coverage parameters publish atomically across abort/retry and retai
   assert.deepEqual([...ray.constants.slice(-4)], [1, 2, 3, 0.25]);
   scene.destroy();
   await tick();
-  assert.ok(f.buffers.every(buffer => buffer.destroyed));
+  assert.ok(f.buffers.every((buffer) => buffer.destroyed));
   f.registry.destroy();
 });

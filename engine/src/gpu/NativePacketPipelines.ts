@@ -45,8 +45,13 @@ export async function prepareNativePacketPipelines(
       route.hashed,
       graphics.foliage.sampling
     );
-    for (const cull of ["back", "none"] as const) {
-      jobs.push(graphics.render_pipelines.prepare(nativePacketPipelineDescriptor(shader, cull)));
+    for (const side of [0, 1] as const) {
+      if ((route.sides & (1 << side)) === 0) continue;
+      jobs.push(
+        graphics.render_pipelines.prepare(
+          nativePacketPipelineDescriptor(shader, side ? "none" : "back")
+        )
+      );
     }
   }
   await Promise.all(jobs);

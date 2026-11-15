@@ -7,7 +7,13 @@ export const PANEL = {
     {
       title: "Scene",
       expanded: false,
-      controls: [control("frame-scene"), control("reload"), control("release"), control("export")]
+      controls: [
+        control("frame-scene"),
+        control("reset-camera"),
+        control("reload"),
+        control("release"),
+        control("export")
+      ]
     },
     { title: "Display", expanded: true, controls: [control("debug-view")] },
     {

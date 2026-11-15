@@ -8,6 +8,7 @@ import { imagePlaneConstant, imageTextureHash, writeImageTextureDirectory } from
 import type { ImageTextureImportTask } from "./codec/ImageTextureImport.js";
 import type { AssetAccessObserver } from "./AssetRelease.js";
 import type { ImagePageDelivery } from "./codec/CookedAssetPreparation.js";
+import type { AssetRangeRead } from "./AssetRangeScheduler.js";
 
 /** Device-independent immutable ordinary/VT source. Owns one session in the existing
  * CPU preparation owner, never a GPU object or a second Worker pool. close retires
@@ -81,6 +82,11 @@ export class ImageTextureSource {
     for (const source of this.#views.values()) source.observeAccess(observer);
   }
 
+  setRangeReader(read: AssetRangeRead): void {
+    this.preparation.setRangeReader(this.#session, read);
+    for (const view of this.#views.values()) view.setRangeReader(read);
+  }
+
   /** Address affects VT border reconstruction, never interior payload identity. */
   withAddress(
     addressU: "clamp-to-edge" | "repeat" | "mirror-repeat",
@@ -113,6 +119,8 @@ export class ImageTextureSource {
         directory,
         this.preparation
       );
+      const read = this.preparation.rangeReader(this.#session);
+      if (read) source.setRangeReader(read);
       if (this.#hasLocalPayloads || this.#localOwner) source.#localOwner = this.#localOwner ?? this;
       if (this.#observeAccess) source.observeAccess(this.#observeAccess);
       this.#views.set(key, source);

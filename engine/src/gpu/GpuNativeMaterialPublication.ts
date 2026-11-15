@@ -15,6 +15,8 @@ import { NATIVE_PUBLICATION_HEADER_WORDS, NATIVE_MATERIAL_HASHED_ALPHA_FLAG } fr
 
 export interface NativeMaterialPublicationSource {
   readonly materialSlot: number;
+  /** Bit 0 rasterizes single-sided instances, bit 1 double-sided instances. */
+  readonly sides?: number;
   /** Compatible complete physical material resources, including Product payloads;
    * not merely TextureResidency's owner-local source-bank set number. */
   readonly bindingSet: number;
@@ -69,6 +71,7 @@ export interface NativeMaterialExecutionBin {
 
 export interface NativeRasterClass {
   readonly hashed?: boolean;
+  readonly sides: number;
   /** Class zero is universal OPAQUE and has no material evaluator/resources. */
   readonly program: NativeMaterialProgram | null;
   readonly layoutEntries: readonly GPUBindGroupLayoutEntry[];
@@ -159,6 +162,7 @@ export class GpuNativeMaterialPublication {
     const rasterClasses: NativeRasterClass[] = [
       Object.freeze({
         program: null,
+        sides: 3,
         layoutEntries: Object.freeze([]),
         materialEntries: Object.freeze([]),
         frameInputs: new Float32Array(4)
@@ -210,6 +214,10 @@ export class GpuNativeMaterialPublication {
       slots.add(source.materialSlot);
       directoryCount = Math.max(directoryCount, source.materialSlot + 1);
       const parameters = nativeMaterialParameters(source.program, source.parameters);
+      const sides = source.sides ?? 3;
+      if (!Number.isInteger(sides) || sides < 1 || sides > 3) {
+        throw new RangeError("Native material sides must select at least one raster cull mode");
+      }
       const alphaCutoff = Math.fround(source.raster?.alphaCutoff ?? 0.5);
       if (
         !Number.isFinite(alphaCutoff) ||
@@ -283,6 +291,7 @@ export class GpuNativeMaterialPublication {
           rasterClasses.push(
             Object.freeze({
               hashed: !!alphaHash,
+              sides,
               program: coverage.program,
               layoutEntries: Object.freeze(
                 coverage.layoutEntries.map((entry) => Object.freeze(structuredClone(entry)))
@@ -291,6 +300,11 @@ export class GpuNativeMaterialPublication {
               frameInputs: inputs.slice()
             })
           );
+        } else {
+          const existing = rasterClasses[rasterClass]!;
+          if ((existing.sides | sides) !== existing.sides) {
+            rasterClasses[rasterClass] = Object.freeze({ ...existing, sides: existing.sides | sides });
+          }
         }
         const authoredCoverage = coverage.parameters ?? source.parameters;
         const parameters = Object.fromEntries(

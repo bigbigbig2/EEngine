@@ -603,6 +603,7 @@ export class GpuRenderWorld {
     vsmFilter: VsmFilterMode = "stable-pcf",
     ambientOcclusion: AmbientOcclusionConsumer = "scalar",
     clouds = false,
+    bootstrapFirstFrame = false,
   ): Promise<void> {
     const preparation = this.nativePreparation.get(handle);
     if (preparation === undefined || preparation.command !== command || command.closed) {
@@ -627,6 +628,7 @@ export class GpuRenderWorld {
       preparation.profile = profile;
     }
     if (preparation.ready === null) {
+      const previous = this.byScene.get(this.stagedRuntimes.get(handle)!.scene)?.nativeMaterials ?? undefined;
       preparation.publication = new GpuNativeMaterialScene(
         this.graphics,
         preparation.sources,
@@ -641,7 +643,8 @@ export class GpuRenderWorld {
         vsmFilter,
         ambientOcclusion,
         clouds,
-        this.byScene.get(this.stagedRuntimes.get(handle)!.scene)?.nativeMaterials ?? undefined,
+        previous,
+        bootstrapFirstFrame && previous === undefined,
       );
       const publication = preparation.publication;
       this.nativeMaterialOwners.add(publication);

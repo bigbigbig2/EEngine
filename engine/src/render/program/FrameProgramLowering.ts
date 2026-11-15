@@ -932,7 +932,7 @@ function compileSceneGraph(
     );
   const gpuPreviousExposure = owners.radiometry.importPreviousExposure(graph, bindRadiometry);
   const gpuPriorExposure = owners.radiometry.importPriorExposure(graph, bindRadiometry);
-  const surfaceEnvironment = !request.hasLit
+  const surfaceEnvironment = !request.hasLit || request.bootstrapShading
     ? undefined
     : request.environmentSource === "authored"
       ? {
@@ -980,7 +980,7 @@ function compileSceneGraph(
               bind("lighting-dfg", (bindings) => bindings.environment!.ibl!.views.dfg)
             )
           };
-  if (request.hasLit && (lightRecords === undefined || clusters === undefined)) {
+  if (request.hasLit && !request.bootstrapShading && (lightRecords === undefined || clusters === undefined)) {
     throw new Error("Native Surface requires LocalLightWork providers");
   }
   const nativeFrame = bind("native-surface-frame", (bindings) => ({ bindings }));
@@ -1073,6 +1073,10 @@ function compileSceneGraph(
     const entries: GPUBindGroupEntry[] = [];
     if (request.kind !== "scene") {
       throw new Error("Native Surface requires a scene");
+    }
+    if (request.bootstrapShading) {
+      if (!frame.environment) throw new Error("Bootstrap Surface requires physical sun parameters");
+      return nativeSurfacePhysicalSunEntries({ parameters: frame.environment.parameters });
     }
     if (request.hasLit) {
       entries.push(

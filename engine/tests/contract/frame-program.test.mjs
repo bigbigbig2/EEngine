@@ -33,6 +33,18 @@ const scene = {
   environmentSource: "physical",
 };
 
+test("explicit bootstrap omits shadow/directional/AO/reflection products without changing full demand", () => {
+  const bootstrap = buildFrameProgram({ ...scene, bootstrapShading: true, aoProfile: "off",
+    reflectionProfile: "off", shadowProfile: "shadow-disabled" });
+  for (const product of ["opaque-directional", "shadow-demand", "shadow-sampling"]) {
+    assert.equal(bootstrap.products.includes(product), false);
+  }
+  const full = buildFrameProgram({ ...scene, shadowProfile: "vsm-directional-high" });
+  assert.ok(full.products.includes("opaque-directional"));
+  assert.ok(full.products.includes("shadow-demand"));
+  assert.notEqual(bootstrap.key, full.key);
+});
+
 test("native material and VT diagnostics consume the actual Surface before reconstruction", () => {
   for (const debugView of ["base-color", "shading-normal", "roughness", "vt-wanted-mip", "vt-actual-mip", "vt-fallback", "vt-fallback-overlay", "vt-pages", "vt-page-overlay"]) {
     const program = buildFrameProgram({ ...scene, debugView });

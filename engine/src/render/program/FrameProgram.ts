@@ -112,6 +112,7 @@ export type FrameProgramRequest = FrameProgramBase &
         /** Union of the texture banks referenced by the active resident sets. */
         textureBankMask?: number;
         hasLit: boolean;
+        bootstrapShading?: boolean;
         hasOpaqueLit?: boolean;
         hasTransparency?: boolean;
         surfelGi?: boolean;
@@ -816,6 +817,11 @@ function normalizeRequest(request: FrameProgramRequest): FrameProgramRequest {
     throw new RangeError("Directional VSM requires a Physical Sun consumer");
   }
   const debugView = request.debugView ?? RenderDebugViewValue.None;
+  if (request.bootstrapShading && (request.environmentSource !== "physical" || request.hasTransparency ||
+      request.surfelGi || request.clouds || request.fog || reflectionProfile !== "off" || aoProfile !== "off" ||
+      (shadowProfile !== "off" && shadowProfile !== "shadow-disabled"))) {
+    throw new Error("Bootstrap Frame Program requires the opaque clear-sky startup profile");
+  }
   if (!isRenderableRenderDebugView(debugView) && debugView !== RenderDebugViewValue.None) {
     throw new RangeError(`Unsupported Frame Program debug view '${debugView}'`);
   }
@@ -857,6 +863,7 @@ function structuralKey(request: FrameProgramRequest): string {
     request.activeSets,
     request.textureBankMask ?? 0xffff,
     request.hasLit,
+    request.bootstrapShading === true,
     request.hasOpaqueLit ?? request.hasLit,
     !!request.hasTransparency,
     request.surfelGi === true,
@@ -1013,8 +1020,8 @@ function dependencies(product: FrameProduct, request: FrameProgramRequest): read
         "visibility",
         "meshlet-work",
         "depth",
-        ...(request.physicalEnvironment && (request.hasOpaqueLit ?? request.hasLit) ? ["opaque-directional" as const] : []),
-        ...(request.hasLit || request.fog ? ["local-light-work" as const] : []),
+        ...(request.physicalEnvironment && !request.bootstrapShading && (request.hasOpaqueLit ?? request.hasLit) ? ["opaque-directional" as const] : []),
+        ...((request.hasLit && !request.bootstrapShading) || request.fog ? ["local-light-work" as const] : []),
         ...(request.surfelGi ? ["indirect-diffuse" as const] : []),
         ...(request.physicalEnvironment &&
         (request.shadowProfile === "vsm-directional-high" ||
@@ -1100,7 +1107,7 @@ function createProgram(request: FrameProgramRequest, key: string): FrameProgram 
       buildHzb: false,
     });
   }
-  const directLighting = request.hasLit || !!request.fog;
+  const directLighting = (request.hasLit && !request.bootstrapShading) || !!request.fog;
   const buildHzb = request.previousHzb || request.currentHzbLateRecheck;
   const visiting = new Set<FrameProduct>();
   const visited = new Set<FrameProduct>();

@@ -51,6 +51,7 @@ import {
 const ui = new ExampleControls(PANEL);
 
 const MiB = 1024 ** 2;
+const streamBatchModels = 8;
 const query = new URLSearchParams(location.search);
 const fixture = query.get("fixture") === "1";
 const cookedMode = query.get("mode") !== "raw";
@@ -128,9 +129,17 @@ let profiled = false;
 let sourceBytes = 0;
 let firstUsefulMs: number | null = null;
 let fullQualityMs: number | null = null;
+let fullMaterialMs: number | null = null;
+let fullMaterialNavigationMs: number | null = null;
+const startupSubmissions = { frames: 0, firstAtMs: null as number | null, lastAtMs: null as number | null,
+  gapsOver33Ms: 0, gapsOver50Ms: 0, maxGapMs: 0 };
 let fullFrame = Infinity;
 let stableFrames = 0;
 let completionPending = false;
+let resolveFirstCompleted: (() => void) | undefined;
+const firstCompleted = new Promise<void>((resolve) => {
+  resolveFirstCompleted = resolve;
+});
 let frameId = 0;
 let refreshId = 0;
 let teardown: unknown = null;
@@ -337,8 +346,12 @@ function snapshot() {
     load: {
       firstUsefulMs,
       fullQualityMs,
+      fullMaterialMs,
+      fullMaterialNavigationMs,
+      startupSubmissions: { ...startupSubmissions },
       providerComplete: settled,
       initialization: cooked?.initialization ?? null,
+      startupDemand: cooked?.startupEvidence() ?? null,
       rendererInitialization: renderer?.device ? renderer.initializationEvidence(scene) : null,
       fullGeometrySettled: renderer?.sceneRefinementEvidence(scene)?.phase === "view-settled",
       refinement: renderer?.sceneRefinementEvidence(scene) ?? null,
@@ -776,6 +789,7 @@ async function start(): Promise<void> {
     requiredLimits: { maxStorageBuffersPerShaderStage: 16 },
     enableVsm: true,
     enablePhysicalEnvironment: true,
+    bootstrapFirstFrame: query.get("bootstrap") !== "0",
     ambientOcclusion: AO_DEMO_PRESET,
     screenSpaceReflections: SSSR_KITCHEN_PRESET,
     autoExposure,
@@ -797,13 +811,28 @@ async function start(): Promise<void> {
   setPhase("Reading / parsing GLB range catalog");
   ui.panel.onRefresh(refresh, { intervalMs: 500 });
   if (cookedMode) {
+    const prepareFirstVisibleView = async (currentRenderer: Renderer, currentScene: Scene) => {
+      resize();
+      await currentRenderer.prepareFirstView(currentScene, camera, { marginMeters: 2 });
+    };
     loading = loadCookedScene(
       renderer,
       scene,
       cookedBase,
       abort.signal,
       setPhase,
-      geometryCapacityBytes
+      geometryCapacityBytes,
+      undefined,
+      (value) => {
+        framing = value;
+        applyTavernFrontView(value);
+      },
+      prepareFirstVisibleView,
+      query.get("startup") === "0" ? undefined : () => {
+        resize();
+        camera.update();
+        return { frustum: Array.from(camera.frustum), marginMeters: 2 };
+      }
     ).then((value) => {
       cooked = value;
       sourceBytes = value.manifest.source.bytes;
@@ -888,7 +917,7 @@ async function start(): Promise<void> {
   resizeObserver = new ResizeObserver(resize);
   resizeObserver.observe(canvas.parentElement!);
   resize();
-  frameScene();
+  frameTavernFront();
   let previous = performance.now();
   const draw = (now: number, source: "raf" | "ready") => {
     if (closing || !renderer) return;
@@ -904,6 +933,19 @@ async function start(): Promise<void> {
       const beforeFrame = renderer.frame_count;
       renderer.render(scene, camera, Math.min(0.1, interval / 1000));
       const submitted = renderer.frame_count > beforeFrame;
+      if (submitted && !settled && firstUsefulMs !== null) {
+        const at = performance.now();
+        const prior = startupSubmissions.lastAtMs;
+        startupSubmissions.frames++;
+        startupSubmissions.firstAtMs ??= at;
+        startupSubmissions.lastAtMs = at;
+        if (prior !== null) {
+          const gap = at - prior;
+          startupSubmissions.gapsOver33Ms += Number(gap > 33.33);
+          startupSubmissions.gapsOver50Ms += Number(gap >= 50);
+          startupSubmissions.maxGapMs = Math.max(gap, startupSubmissions.maxGapMs);
+        }
+      }
       if (paused && submitted) stepFrames--;
       const duration = performance.now() - begin;
       const stableView = !cookedMode || renderer.sceneRefinementEvidence(scene)?.phase === "view-settled";
@@ -926,7 +968,8 @@ async function start(): Promise<void> {
       } else {
         lastSubmittedAt = null;
       }
-      if (submitted && !completionPending && (firstUsefulMs === null || fullQualityMs === null)) {
+      if (submitted && !completionPending && (firstUsefulMs === null || fullQualityMs === null || fullMaterialMs === null)) {
+        const bootstrapShading = renderer.sceneUsesBootstrapShading(scene);
         completionPending = true;
         void renderer.device.queue
           .onSubmittedWorkDone()
@@ -934,10 +977,17 @@ async function start(): Promise<void> {
             if (closing) return;
             if (firstUsefulMs === null) {
               firstUsefulMs = performance.now() - started;
+              resolveFirstCompleted?.();
+              resolveFirstCompleted = undefined;
               setPhase("First completed frame / refining");
             }
             const evidence = renderer!.graphics.texture_residency_if_created?.evidence();
+            if (!bootstrapShading && fullMaterialMs === null) {
+              fullMaterialNavigationMs = performance.now();
+              fullMaterialMs = fullMaterialNavigationMs - started;
+            }
             if (
+              !bootstrapShading &&
               evidence &&
               (evidence.virtual?.sources
                 ? evidence.virtual.complete && !evidence.virtual.limited
@@ -966,20 +1016,44 @@ async function start(): Promise<void> {
   };
   renderer.onFrameAvailable.add(resumeFrame);
   frameId = requestAnimationFrame(frame);
-  await asset?.whenContentReady();
-  await renderer.prepare(scene);
-  if (cooked) await cooked.settled();
-  settled = true;
-  if (!closing) {
-    setPhase(
-      renderer?.sceneRefinementEvidence(scene)?.phase === "limited"
-        ? "Capacity limited / valid coarse retained"
-        : renderer?.sceneRefinementEvidence(scene)?.phase === "view-settled"
-          ? "Current view settled"
-          : "Source preparation complete / refinement active"
-    );
-    refresh();
+  if (!cookedMode) {
+    await asset?.whenContentReady();
+    if (closing || !renderer) return;
+    await renderer.prepare(scene);
+    finishScenePreparation();
+  } else {
+    await firstCompleted;
+    if (!closing) void streamCookedScene();
   }
+}
+
+async function streamCookedScene(): Promise<void> {
+  try {
+    while (!closing && renderer) {
+      const attached = await cooked?.streamNext();
+      const more = await renderer.prepareRemaining(scene, { maxModels: streamBatchModels });
+      if (closing) return;
+      if (!more && !attached) break;
+      await new Promise<void>((resolve) => requestAnimationFrame(() => resolve()));
+    }
+    if (cooked) await cooked.settled();
+    finishScenePreparation();
+  } catch (error) {
+    fail(error);
+  }
+}
+
+function finishScenePreparation(): void {
+  if (closing) return;
+  settled = true;
+  setPhase(
+    renderer?.sceneRefinementEvidence(scene)?.phase === "limited"
+      ? "Capacity limited / valid coarse retained"
+      : renderer?.sceneRefinementEvidence(scene)?.phase === "view-settled"
+        ? "Current view settled"
+        : "Source preparation complete / refinement active"
+  );
+  refresh();
 }
 
 function resize(): void {
@@ -990,17 +1064,38 @@ function resize(): void {
   camera.update();
 }
 
-function frameScene(): void {
-  if (!framing || !controls || !renderer) return;
-  const c = framing.center,
-    r = framing.radius;
+function configureSceneCamera(value = framing): number | null {
+  if (!value) return null;
+  const radius = value.radius;
   camera.fovDegrees = 60;
   ui.set("fov", "60");
   ui.text("fov-value", "60 deg");
-  camera.near = Math.max(0.01, r / 5000);
-  camera.far = r * 20;
+  camera.near = Math.max(0.01, radius / 5000);
+  camera.far = radius * 20;
+  return radius;
+}
+
+function applyTavernFrontView(value = framing): void {
+  if (configureSceneCamera(value) === null) return;
+  camera.position.set(9, 2.020384117508198, 17);
+  camera.lookAt({ x: 5, y: 2.020384117508198, z: 3 });
+  controls?.setOrientation();
+  controls?.saveState();
+  camera.update();
+  renderer?.invalidateTemporalHistory();
+}
+
+function frameTavernFront(): void {
+  if (!controls || !renderer) return;
+  applyTavernFrontView();
+}
+
+function frameScene(): void {
+  const radius = configureSceneCamera();
+  if (!framing || !controls || !renderer || radius === null) return;
+  const c = framing.center;
   const halfFov = Math.atan(Math.tan(Math.PI / 6) * Math.min(1, camera.aspect));
-  const distance = (r / Math.sin(halfFov)) * 1.12;
+  const distance = (radius / Math.sin(halfFov)) * 1.12;
   camera.position.set(c[0] + distance * 0.6, c[1] + distance * 0.5, c[2] + distance * Math.sqrt(0.39));
   camera.lookAt({ x: c[0], y: c[1], z: c[2] });
   controls.setOrientation();
@@ -1106,6 +1201,7 @@ async function release(): Promise<void> {
 }
 
 ui.onAction("frame-scene", frameScene);
+ui.onAction("reset-camera", frameTavernFront);
 
 const vsmCells = new Map<string, HTMLElement>();
 for (const [key, label] of [

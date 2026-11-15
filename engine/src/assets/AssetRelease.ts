@@ -2,6 +2,7 @@ import { imageTextureHash, checkedImageHash } from "./ImageTextureProduct.js";
 import { HttpRangeReadablePackV6 } from "./OegPackV6.js";
 import { productBytes } from "./MaterialProduct.js";
 import { imageRanges } from "./codec/ImageTextureDelivery.js";
+import { AssetRangeScheduler, type AssetRangeRead } from "./AssetRangeScheduler.js";
 
 import { ReleaseLocatorPage, type ReleaseLocator } from "./ReleaseLocator.js";
 export type ReleaseBlobLocation = ReleaseLocator;
@@ -38,14 +39,18 @@ export interface ReleaseRoot {
   >;
   readonly blobCount: number;
   readonly qualityEvaluated: boolean;
+  readonly startup?: { readonly uri: string; readonly id: string; readonly bytes: number };
 }
 export interface AssetReleaseOptions {
   /** Authenticated locator working set, independent of payload/IO credit. */
   readonly locatorCacheBytes?: number;
+  /** Concurrent authenticated range reads. Transport lanes are independent of
+   * decode workers and remain bounded by the encoded byte budget. */
+  readonly rangeConcurrency?: number;
 }
 
-/** CPU range/source owner, no GPU ownership. Bounded locator cache and four
- * independent in-flight metadata/blob reads. Closing cancels every waiter/IO. */
+/** CPU range/source owner, no GPU ownership. Bounded locator cache and
+ * configured in-flight metadata/blob reads. Closing cancels every waiter/IO. */
 export class AssetRelease {
   readonly #abort = new AbortController();
   readonly #pages = new Map<string, ReleaseLocatorPage>();
@@ -58,6 +63,13 @@ export class AssetRelease {
   #active = 0;
   #encodedBytes = 0;
   #peakEncodedBytes = 0;
+  readonly #rangeConcurrency: number;
+  #scheduler?: AssetRangeScheduler;
+  readonly #startupLocations = new Map<string, ReleaseBlobLocation>();
+  readonly #startupBytes = new Map<string, Uint8Array<ArrayBuffer>>();
+  #startupRetainedBytes = 0;
+  #startupPrefetching = false;
+  #startupInstalling = false;
   #waiters = new Set<() => void>();
   #reads = 0;
   #fetchedBytes = 0;
@@ -68,8 +80,16 @@ export class AssetRelease {
     options: AssetReleaseOptions = {}
   ) {
     this.#locatorCacheBytes = options.locatorCacheBytes ?? 8 * 1024 ** 2;
+    this.#rangeConcurrency = options.rangeConcurrency ?? 4;
     if (!Number.isSafeInteger(this.#locatorCacheBytes) || this.#locatorCacheBytes < 512 * 1024) {
       throw new RangeError("Release locator cache must be a finite byte count of at least 512 KiB");
+    }
+    if (
+      !Number.isSafeInteger(this.#rangeConcurrency) ||
+      this.#rangeConcurrency < 1 ||
+      this.#rangeConcurrency > 16
+    ) {
+      throw new RangeError("Release range concurrency must be in 1..16");
     }
   }
 
@@ -127,7 +147,7 @@ export class AssetRelease {
       AbortSignal.timeout(30000),
       ...(signal ? [signal] : [])
     ]);
-    while (this.#active >= 4 || this.#encodedBytes + bytes > 64 * 1024 ** 2) {
+    while (this.#active >= this.#rangeConcurrency || this.#encodedBytes + bytes > 64 * 1024 ** 2) {
       bounded.throwIfAborted();
       await new Promise<void>((resolve, reject) => {
         const wake = () => {
@@ -163,6 +183,8 @@ export class AssetRelease {
     checkedImageHash(id);
     this.#abort.signal.throwIfAborted();
     signal?.throwIfAborted();
+    const startup = this.#startupLocations.get(id);
+    if (startup) return startup;
     const prefix = id.slice(0, 2);
     let page = this.#pages.get(prefix);
     if (!page) {
@@ -205,16 +227,22 @@ export class AssetRelease {
     return Object.freeze({ ...location, uri: new URL(location.uri, this.url).href });
   }
 
-  async locations(
-    ids: readonly string[],
-    signal?: AbortSignal
-  ): Promise<Map<string, ReleaseBlobLocation>> {
+  async locations(ids: readonly string[], signal?: AbortSignal): Promise<Map<string, ReleaseBlobLocation>> {
     this.#abort.signal.throwIfAborted();
     signal?.throwIfAborted();
+    if (ids.every((id) => this.#startupLocations.has(id))) {
+      return new Map(ids.map((id) => [id, this.#startupLocations.get(id)!]));
+    }
+    const result = new Map<string, ReleaseBlobLocation>();
     const byPrefix = new Map<string, string[]>();
     const seen = new Set<string>();
     for (const id of ids) {
       checkedImageHash(id);
+      const startup = this.#startupLocations.get(id);
+      if (startup) {
+        result.set(id, startup);
+        continue;
+      }
       if (seen.has(id)) {
         continue;
       }
@@ -227,7 +255,6 @@ export class AssetRelease {
       }
       group.push(id);
     }
-    const result = new Map<string, ReleaseBlobLocation>();
     const combined = AbortSignal.any([this.#abort.signal, ...(signal ? [signal] : [])]);
     await Promise.all(
       [...byPrefix].map(async ([prefix, group]) => {
@@ -287,17 +314,22 @@ export class AssetRelease {
     signal?: AbortSignal,
     context?: AccessContext
   ): Promise<Uint8Array<ArrayBuffer>> {
+    this.#abort.signal.throwIfAborted();
+    signal?.throwIfAborted();
+    const cached = this.#startupBytes.get(id);
+    if (cached) {
+      if (cached.byteLength > maxBytes) throw new RangeError("Product exceeds consumer read budget");
+      this.#startupBytes.delete(id);
+      this.#startupRetainedBytes -= cached.byteLength;
+      return cached;
+    }
     const location = await this.location(id, signal);
     if (location.bytes > maxBytes) throw new RangeError("Product exceeds consumer read budget");
     return this.#io(
       async (bounded) => {
         const startedMs = this.observeAccess ? performance.now() : 0;
         const bytes = new Uint8Array(
-          await new HttpRangeReadablePackV6(location.uri).read(
-            BigInt(location.offset),
-            location.bytes,
-            bounded
-          )
+          await this.readRange(location.uri, BigInt(location.offset), location.bytes, bounded, 1)
         );
         this.#reads++;
         this.#fetchedBytes += bytes.length;
@@ -337,12 +369,30 @@ export class AssetRelease {
     if (ids.length > 64) {
       throw new RangeError("Release read batch exceeds 64 blobs");
     }
-    const locations = await Promise.all([...new Set(ids)].map((id) => this.location(id, signal)));
+    const result = new Map<string, Uint8Array<ArrayBuffer>>();
+    const missing: string[] = [];
     let totalBytes = 0;
+    for (const id of new Set(ids)) {
+      const cached = this.#startupBytes.get(id);
+      if (cached) {
+        result.set(id, cached);
+        totalBytes += cached.byteLength;
+      } else missing.push(id);
+    }
+    const locations = await Promise.all(missing.map((id) => this.location(id, signal)));
     for (const location of locations) {
       totalBytes += location.bytes;
       if (totalBytes > 8 * 1024 ** 2) {
         throw new RangeError("Release read batch exceeds 8MiB");
+      }
+    }
+    if (totalBytes > 8 * 1024 ** 2) {
+      throw new RangeError("Release read batch exceeds 8MiB");
+    }
+    for (const [id, cached] of result) {
+      if (this.#startupBytes.get(id) === cached) {
+        this.#startupBytes.delete(id);
+        this.#startupRetainedBytes -= cached.byteLength;
       }
     }
     locations.sort(
@@ -350,7 +400,6 @@ export class AssetRelease {
         a.uri.localeCompare(b.uri) ||
         (BigInt(a.offset) < BigInt(b.offset) ? -1 : BigInt(a.offset) > BigInt(b.offset) ? 1 : 0)
     );
-    const result = new Map<string, Uint8Array<ArrayBuffer>>();
     const startedMs = this.observeAccess ? performance.now() : 0;
     const ranges = imageRanges(
       locations.map((location, id) => ({
@@ -364,7 +413,7 @@ export class AssetRelease {
     if (fetchedBytes > 9 * 1024 ** 2) throw new RangeError("Release overfetch exceeds batch capacity");
     const abort = new AbortController();
     const combined = AbortSignal.any([abort.signal, ...(signal ? [signal] : [])]);
-    // Four IO credits schedule the frontier: <=8MiB useful and <=9MiB fetched,
+    // Bounded IO credits schedule the frontier: <=8MiB useful and <=9MiB fetched,
     // including gaps. Every borrowed view stays within its authenticated blob.
     const reads = await Promise.allSettled(
       ranges.map(async (range) => {
@@ -373,7 +422,7 @@ export class AssetRelease {
           return await this.#io(
             async (bounded) => {
               const payload = new Uint8Array(
-                await new HttpRangeReadablePackV6(range.uri).read(BigInt(range.start), bytes, bounded)
+                await this.readRange(range.uri, BigInt(range.start), bytes, bounded, 1)
               );
               this.#reads++;
               this.#fetchedBytes += payload.length;
@@ -444,13 +493,136 @@ export class AssetRelease {
       locatorEvictions: this.#locatorEvictions,
       inFlight: this.#active,
       inFlightEncodedBytes: this.#encodedBytes,
-      peakEncodedBytes: this.#peakEncodedBytes
+      peakEncodedBytes: this.#peakEncodedBytes,
+      startupRetainedBytes: this.#startupRetainedBytes,
+      rangeScheduling: this.#scheduler?.evidence() ?? null
     };
   }
   close(reason = new Error("Asset release source closed")): void {
     this.#abort.abort(reason);
+    this.#scheduler?.close();
+    this.#startupBytes.clear();
+    this.#startupLocations.clear();
+    this.#startupRetainedBytes = 0;
     this.#pages.clear();
     this.#metadataBytes = 0;
+  }
+
+  readonly readRange: AssetRangeRead = (url, offset, bytes, signal, priority) =>
+    this.#scheduler
+      ? this.#scheduler.read(url, offset, bytes, signal, priority)
+      : new HttpRangeReadablePackV6(url).read(offset, bytes, signal);
+
+  async startupIndexBytes(signal?: AbortSignal): Promise<Uint8Array<ArrayBuffer>> {
+    const entry = this.root.startup;
+    if (!entry || !Number.isSafeInteger(entry.bytes) || entry.bytes < 1 || entry.bytes > 8 * 1024 ** 2) {
+      throw new Error("Release has no bounded startup index; repack with --startup-index");
+    }
+    checkedImageHash(entry.id);
+    const response = await fetch(new URL(relativeUri(entry.uri), this.url), {
+      signal: AbortSignal.any([this.#abort.signal, ...(signal ? [signal] : [])])
+    });
+    return new Uint8Array(await boundedResponse(response, entry.bytes, entry.bytes));
+  }
+
+  async installStartupLocations(locations: readonly ReleaseBlobLocation[]): Promise<void> {
+    this.#abort.signal.throwIfAborted();
+    if (this.#scheduler || this.#startupInstalling || locations.length > 65536)
+      throw new Error("Startup transport already installed or oversized");
+    this.#startupInstalling = true;
+    try {
+      const installed = new Map<string, ReleaseBlobLocation>();
+      let sliceAt = performance.now();
+      for (const location of locations) {
+        if (performance.now() - sliceAt >= 3) {
+          await new Promise<void>((resolve) => setTimeout(resolve, 0));
+          this.#abort.signal.throwIfAborted();
+          sliceAt = performance.now();
+        }
+        checkedImageHash(location.id);
+        const offset = BigInt(location.offset),
+          size = BigInt(location.objectBytes);
+        if (
+          !Number.isSafeInteger(location.bytes) ||
+          location.bytes < 1 ||
+          location.bytes > 64 * 1024 ** 2 ||
+          offset < 0n ||
+          offset + BigInt(location.bytes) > size ||
+          installed.has(location.id)
+        ) {
+          throw new Error("Invalid startup locator extent/identity");
+        }
+        installed.set(
+          location.id,
+          Object.freeze({ ...location, uri: new URL(relativeUri(location.uri), this.url).href })
+        );
+      }
+      for (const [id, location] of installed) this.#startupLocations.set(id, location);
+      this.#scheduler = new AssetRangeScheduler();
+    } finally {
+      this.#startupInstalling = false;
+    }
+  }
+
+  prioritizeStartup(ids: readonly string[]): void {
+    this.#scheduler?.setDemand(
+      ids.flatMap((id) => {
+        const location = this.#startupLocations.get(id);
+        return location ? [location] : [];
+      })
+    );
+  }
+
+  async prefetchStartup(ids: readonly string[], signal?: AbortSignal): Promise<void> {
+    this.#abort.signal.throwIfAborted();
+    signal?.throwIfAborted();
+    if (this.#startupPrefetching) {
+      throw new Error("Startup metadata prefetch already active");
+    }
+    this.#startupPrefetching = true;
+    try {
+      const selected = [...new Set(ids)].filter((id) => !this.#startupBytes.has(id));
+      const combined = AbortSignal.any([this.#abort.signal, ...(signal ? [signal] : [])]);
+      const locations: ReleaseBlobLocation[] = [];
+      let charge = this.#startupRetainedBytes;
+      for (const id of selected) {
+        const location = this.#startupLocations.get(id);
+        if (!location || location.bytes > 8 * 1024 ** 2) continue;
+        if (charge + location.bytes > 16 * 1024 ** 2) continue;
+        charge += location.bytes;
+        locations.push(location);
+      }
+      locations.sort(
+        (left, right) =>
+          left.uri.localeCompare(right.uri) ||
+          (BigInt(left.offset) < BigInt(right.offset)
+            ? -1
+            : BigInt(left.offset) > BigInt(right.offset)
+              ? 1
+              : 0)
+      );
+      for (let first = 0; first < locations.length;) {
+        const batch: string[] = [];
+        let bytes = 0;
+        while (first < locations.length && batch.length < 32) {
+          const location = locations[first]!;
+          if (bytes + location.bytes > 8 * 1024 ** 2) break;
+          batch.push(location.id);
+          bytes += location.bytes;
+          first++;
+        }
+        const products = await this.readMany(batch, combined);
+        combined.throwIfAborted();
+        for (const [id, view] of products) {
+          const bytes = new Uint8Array(view);
+          this.#startupBytes.set(id, bytes);
+          this.#startupRetainedBytes += bytes.byteLength;
+        }
+        await new Promise<void>((resolve) => setTimeout(resolve, 0));
+      }
+    } finally {
+      this.#startupPrefetching = false;
+    }
   }
 }
 

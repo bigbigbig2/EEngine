@@ -52,6 +52,7 @@
     "typecheck:sponza": "tsc --noEmit -p integrated/sponza/tsconfig.json",
     "build:sponza": "vite build --config integrated/sponza/vite.config.ts",
     "cook:bistro": "node tools/cook-scene.mjs bistro",
+    "prepare:bistro-startup": "node tools/prepare-bistro-startup.mjs",
     "cook:bistro-smoke": "node tools/cook-scene.mjs bistro-smoke",
     "assets:check": "node tools/check-local-assets.mjs",
     "cook:hello-hdr-gltf": "node tools/cook-scene.mjs hello-hdr-gltf",

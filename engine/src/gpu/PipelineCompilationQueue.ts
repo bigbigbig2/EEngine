@@ -6,7 +6,17 @@ interface CompileJob {
   readonly priority: number;
 }
 
+interface CompilationRecord {
+  readonly label: string;
+  readonly priority: number;
+  readonly queuedAt: number;
+  readonly startedAt: number;
+  readonly finishedAt: number;
+  readonly durationMs: number;
+}
+
 const deviceQueues = new WeakMap<GPUDevice, PipelineCompilationQueue>();
+const COMPILATION_HISTORY_LIMIT = 256;
 
 export enum PipelineCompilationPriority {
   Normal = 0,
@@ -34,6 +44,7 @@ export class PipelineCompilationQueue {
   private queueMs = 0;
   private compileMs = 0;
   private failure: Error | null = null;
+  private readonly compilations: CompilationRecord[] = [];
 
   private constructor(device: GPUDevice) {
     void device.lost?.then(
@@ -109,7 +120,21 @@ export class PipelineCompilationQueue {
               }
             )
             .finally(() => {
-              this.compileMs += performance.now() - startedAt;
+              const finishedAt = performance.now();
+              this.compileMs += finishedAt - startedAt;
+              if (this.diagnostics) {
+                this.compilations.push(
+                  Object.freeze({
+                    label,
+                    priority,
+                    queuedAt,
+                    startedAt,
+                    finishedAt,
+                    durationMs: finishedAt - startedAt
+                  })
+                );
+                if (this.compilations.length > COMPILATION_HISTORY_LIMIT) this.compilations.shift();
+              }
               this.active--;
               this.activeLabel = null;
               this.activeSince = 0;
@@ -133,7 +158,8 @@ export class PipelineCompilationQueue {
       concurrency: this.concurrency,
       activeLabel: this.activeLabel,
       activeElapsedMs: this.active ? performance.now() - this.activeSince : 0,
-      stopped: this.failure !== null
+      stopped: this.failure !== null,
+      compilations: Object.freeze([...this.compilations])
     });
   }
 
