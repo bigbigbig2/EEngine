@@ -204,21 +204,31 @@ type MaterialShadingRecipe = {
 **编译期不知道**：贴图实际空间高频、当前屏幕足迹、阴影边界、动态纹理实际帧内容。不能仅因“同一个 Material”就授权 Quad 复用。应使用已存在的精细 Texture/VT footprint 信息、当前 Depth/Visibility、上一帧颜色亮度局部变化和可靠 History Confidence 做有限资格判断；无可靠资料则 Q0。  
 **编译优化**：Material Roots 的 Dead Code Elimination、已存在采样去重继续保留；增加按需切线/Coat、无需 ViewPosition 的输入剥离、共用 UV `lambda/footprint`、保留原 C/X/Y 在**真实代表样本**上的正确导数。不承诺所有材质都可省 Tangent；实际 `native_surface.ts` 的 Lit 默认 `centerGeometryKinds([5,6])`，目前 Tangent 仍有无条件热路径，需要逐个 Route 验证必要性。
 
-### 3.3 Quad 资格与异常策略（先保守，允许后续放宽）
+<a id="q1-pbr-profile"></a>
 
-以原生分辨率的 2×2 Quad 为单位。候选代表点必须从其**真实最终 VisibilityKey**恢复，不允许从邻近 Primitive 猜造三角形数据。
+### 3.3 Q1 PBR Software VRS：受控近似，不要求逐像素等值（2026-11-16重新裁决）
 
-| 规则 | Balanced 默认 | Performance 可放宽的画质损失 |
-|---|---|---|
-| 有效性 | 4 像素有效且几何/材质版本均一致；混合/缺页/未定义退出 | 不放宽执行正确性 |
-| 身份边界 | 禁止跨物体实例；材质 Route/Revision 必须相同 | 不跨不相同 Material Program |
-| 几何边界 | 同一 Primitive 或同一实例中深度/几何法线/世界平面一致的相邻 Primitive | 允许更多近平面共享，接受局部法线细节变软 |
-| Normal/Texture | 高频贴图、锐利镜面、细线、Coat 强高光返回 1×1 | 中频材质可接受略柔和重建 |
-| MASK/Hashed | 覆盖不稳定、次像素叶片、透明过渡优先 1×1 | 只在有独立验证的物体类型上启用近似 |
-| Motion/Disocclusion | 视角/物体高运动、历史断层、前后帧失效返回 1×1 | 运动模糊场景可选稍多低率，但保留硬性的遮挡边界 |
-| VSM/反射 | 强接触阴影、微小高光、SSSR 高能 Base/Coat 例外返回 1×1 | 保留明确的最大对比度误差预算 |
+用户本轮要求暂停新增B++效果与精确共享缓存实验，先比较`ceb18015`与`f6a0ba9d`。**Q1必须减少Lit/纹理PBR的Material/BRDF/IBL实际调用；Uniform Unlit、相同VisibilityKey或逐像素数值相等均不是完成条件。** 本节替代先前实现的过严资格，Reference继续完整Exact，生产实现尚未切换。实测与施工门见[执行配对诊断](../implementation/EEngine_Bpp_Implementation_Plan_2026-11-16.md#q1-pbr-redesign)。
 
-这是**内容引导例外**，不是用户曾拒绝的“根据性能 FPS 自适应 AO/SSR”。SSSR Trace 仍固定 Low-Rate，AO 默认 Fast；Quality Profile 固定，Quad 可以按材质和真实边界合法地改变 1×1/2×2。
+每quad保留完整4点可见性；允许同一实例、同一material slot/revision（首版比仅同route更窄）、同binding publication的**相邻不同primitive**共享一个真实winner的完整native材质与光照求值。跨实例/材质、未驻留、非法generation仍拒绝，近共面几何与外观的差异按明确Q1误差预算验收，不能继续要求解析常量证明。
+
+| 输入/边界 | Q1首版固定规则 | Exact例外与可接受变化 |
+| --- | --- | --- |
+| 当前可见性 | 四个有效winner，完整实例/材质/版本一致；primitive可以不同 | 背景/轮廓/NPOT尾部完整Exact，绝不改覆盖率 |
+| 几何层 | 当前full depth与相邻三角形几何法线；normal dot≥.98、相对view-depth跨度≤1%为起始候选 | 薄墙/反向/折角拒绝；允许平滑曲面2×2法线变化，不把这些起始值称数学证明 |
+| PBR/纹理 | Opaque Lit、普通贴图与VT都可候选；roughness静态下界或上一有效sample的roughness指导高光例外 | 不因Texture/NormalMap/VT标志全拒绝；允许2×2内纹理/法线细节变软；低粗糙度、强coat/高亮反射优先Exact |
+| 变化引导 | 上一已提交pre-exposed HDR按P比率重标、motion重投影、完整identity/depth验证；局部luma梯度+邻域保守扩张 | 这是质量启发，不是当前帧无误差证明；无history/CameraCut先Exact一帧，动态材质版本变化Exact；不使用当前完整材质结果反推免费资格 |
+| 运动 | 普通相机移动可低率；检测的是disocclusion/几何层不连续和历史可用性 | 不用“motion>1px就全Exact”阻断移动覆盖；不照搬高速运动放宽为必须策略 |
+| 阴影/AO | 当前full Sun/AO仍由原owner完整生产，代表着色照常消费；分类用历史luma保护其高对比边缘 | Bins含VSM demand且先于Sun，禁止为读取当前Sun形成环或重复分类；允许小范围光照平滑，接触与强对比边缘须独立ROI验收 |
+| Alpha/透明 | 首版MASK/Hashed/OIT保持Exact | 不更改原alpha coverage/VT双mip需求、透明writer |
+
+代表固定quad中的一个实际full像素（不旋转、不创建新history）；C/X/Y导数仍在该位置以原full-pixel步长求出，首版不冒称全2×2足迹精确等价。代表的texture/normal/roughness/BRDF/IBL求值只一次，low-owned像素用受限层内复制；边界由分类Exact，不能通过最后再算三次完整PBR补数值一致。允许Q1图像与Reference不同，但保存画质损失、闪烁/高光ROI和时序对照。
+
+**调度与历史可用性必须先闭合**：分类不能读取尚未生成的本帧Seed/Motion；从当前depth/winner及实例current/previous变换恢复重投影所需的便宜量，并读Temporal实际已提交的历史产品。当前仓库尚未证明存在可直接借用的同分辨率HDR/depth/完整identity读接口，不能把设计上的借用当0B已交付。Q1施工先确认实际owner的可借用范围、分辨率/曝光与abort交换；确实缺产品时先给出最小历史所需bytes与producer/consumer成本再选方案，不能静默新增全率Surface历史。若history不可得导致Bistro常态全Exact，判资格机制未交付，不能以安全退出认领Q1完成。
+
+### 3.3.1 成熟来源与本地适配界限
+
+复核AMD FidelityFX SDK MIT `c6efa6bf7f2027b3ec94f28578bb5965eabb9e55` `sdk/include/FidelityFX/gpu/vrs/ffx_variable_shading.h::VrsGetLuminance/VrsGenerateVrsImage`，非AdditionalShadingRates profile的motion重投影、2×2 luma差值、邻域min/max扩张、tile reduction、rate写入；源码SHA256 `828f44e24846849b108222d4fc5d90a0f5690db9ccb8820c3adc6726f1e45cb3`。这是**Reference**，非已port：上游输出硬件VRS tile且支持1×2/2×1，本地输出软件quad work；保留历史重投影/邻域保护思想，新增完整identity/depth/material例外，不宣称同算法逐阶段等价或将上游MotionFactor放宽当作安全证明。Wicked MIT `df44c3db4c4927492bc9c791eac715d98d7ed091`既有visibility shade/resolve的tile/native shader组织继续Reference，不新建exact字段共享缓存。
 
 ### 3.4 单一 Surface Work Queue 的 GPU 布局
 
@@ -245,6 +255,10 @@ Final Visibility/Depth
        never overwrites exact output
 ```
 
+**2026-11-16物理调度重设计**：沿用已有route-tile mask形式并替换其执行组织，不叠加u32/P全屏队列。每8×8 tile最多16个2×2代表；low bank每条tile+quadMask为8B，四tile压入64lane工作组，保证wave内真正执行较少昂贵样本。Exact仍12B tile+64bit mask，空队列dispatch=0。预留全屏最坏容量必须显式计费：当前25route、32400tile的全Exact queue=9.27MiB；low-enabled双bank方案为15.45MiB，增加6.18MiB，并非节省内存。先算ADD/0-50-100%收益再选固定分区或bounded分窗，不能凭压组名字说高效。
+
+**Reference零覆盖成本约束**：直接编译Exact kernel/直接Receiver寻址；无low route不创建low bank/color/resolve、无全屏sample map、无单独full Seed遍历。Exact writer融合已有重建的Seed，背景由已有classification写；真正low quad的其余3个Seed从同一轻量Facts边界补齐，不能因为出现1个low route就在全屏再次恢复几何。是否共享cheap guide按已有真实consumer决定，不启动精确共享缓存试验。
+
 需要一套可审计的 `SurfaceWork` 紧凑逻辑：`repPixel`, `quad`, `route`, `rate/exception`, `generation`。Work Entry 应尽量是紧凑 `u32`/`u64` 编码和 Route 元数据，不应每像素写 32～64B 的新全屏对象。现有 Bins 8×8 Tile Capacity 已有完整设备 Limits 管理；新算法必须在同等容量约束下**有界、不丢可见像素、不用 CPU readback 决定工作**，处理 193×129 NPOT、超长 Route List、多 BindingSet、全帧几乎 100% Exact 的最坏情况。
 
 **两个可用的物理输出手段**：
@@ -254,9 +268,19 @@ Final Visibility/Depth
 
 一个像素可能属于 Exact Lane 或 Low-Rate Resolve Lane，二者在工作图中互斥；初始 Background 单次设置。随机的 Per-Pixel Scatter、Indirect Dispatch、Pipeline 切换可能让低率减法收益被吞噬，必须测提交时间、GPU Occupancy 间接征兆与内存访问形态。**不要只把 64 个线程里的 48 个设为 inactive，然后称已经减少 75% Shader 成本。**
 
+### 3.4.1 SSSR Receiver与Surface采样对应，删除全率映射常规税
+
+`f6a0ba9d`在全部Exact时仍分配4P映射+P条payload，1080p Base从47.46MiB增到55.37MiB，已实测读取税。新方案的Reference和Q1都不能把全屏u32映射当免费默认。
+
+首版候选采用**分离角色、直接像素地址**：完整几何guide继续保证SSSR hit取向；response/baseline由最终像素的Surface代表与相同权重写成直接可索引产品（Exact写自己，low Resolve从同一材质样本展开其4点）。这只增加便宜packed展开，不再运行完整材质，也无需sample指针追踪。SSSR固定full/low Trace率独立，选择的workpoint可以是重建像素，但所用response/baseline必须与该HDR一致；采样近似是显式Q1，不能算完再用另一点的baseline替换。几何guide存法线精度/双lobe需求按实际consumer定义，不无依据缩小高光能力。
+
+此候选不承诺PBR Receiver物理quarter allocation：直接全率Base payload仍47.46MiB，只删除4P=7.91MiB映射及dependent load；low trace WorkSurface保留24Q。若后续改为纯workpoint Receiver，需另闭合全率Finish响应与hit guide，不能本轮空口认领。VT代表需求保留双mip/Used/Wanted，纹理过渡检查可来自现resident/fallback状态，不能按tile跨64帧漏报。
+
+VT需求不能只保留代表点：四个原full像素足迹所需的双mip Wanted须由有界需求路径覆盖，实际代表采样的ancestor仍记Used。优先复用Recipe可独立求出的UV/足迹与现反馈owner，不为反馈重跑完整BRDF/IBL；无法在有界成本内覆盖的动态UV/非局部依赖按该Recipe Exact。此局部例外不能退化为全部Texture/VT都Exact；双mip跨页/ancestor/返回域必须用新Low路径独立验证和计费。
+
 ### 3.5 重建策略与历史
 
-**V1 推荐**：严格同材质/相容几何 Quad 内复制/受限过滤代表 Radiance；对合法重建区域输出 Coverage/Confidence；边界/高频完整 Exact。先验证没有低率 2×2 块状边缘、贴图闪烁和不正常暗斑，再考虑更复杂时域分布。  
+**V1 推荐**：同材质/相容几何 Quad 内按Q1误差预算复制/受限过滤代表 Radiance；对合法重建区域输出 Coverage/Confidence；边界/高频完整 Exact。先验证没有低率 2×2 块状边缘、贴图闪烁和不正常暗斑，再考虑更复杂时域分布。
 **V2 可选**：代表点按固定相位轮换，借用经 Identity/Depth/Motion 校验的历史积累；**不能直接假定 FSR3 自带稀疏材质重建**。如果需要新 Surface History，必须证明它有独立收益且不是建立第二套常驻 Temporal Owner。NVIDIA NRD 指出真实低率 Trace 和低率 Denoise 是两个独立维度，低率重建依赖合法几何 Guide 与信号表示。  
 **Exact/Reference**：在**同一新 Renderer、同一材质 Shader**下把 Rate 全设 1×1 作为 Q0 对照。不保留旧 NativeSurface 生产 Owner 作为 Runtime A/B 桥。旧 Commit 只用于冻结对照与故障追溯。
 
@@ -274,6 +298,10 @@ Final Visibility/Depth
 | 100% | 75.00% | 518,400 |
 
 实际可见数、Program Cost、阴影和各类例外改变真实收益。需要报告 **cost-weighted eligibility**：`Σ eligible_program_cost / Σ all_program_cost`，而不只是 Tile 占比。  
+
+**本轮完成硬门**：原生1080p完整Bistro静止与相同移动轨迹，分别统计Lit（另列textured PBR）的Exact数`E`、Low代表数`L`、覆盖像素`P_expensive`，验证`E+4L=P_expensive`（可按合法尾部/例外域精确扩展），真实昂贵样本为`E+L`、删除为`3L`。以两种轨迹都删除至少**30% Lit昂贵调用**作为“大量”的首轮明确交付门，约需≥40%昂贵像素覆盖；这是新的验收目标，不是已测能力或FPS承诺。还须非Unlit主route实际执行Low shader，保留完整VT需求/Seed/反射响应和Q1质量验收。若只有Unlit下降、复制了已经算过的全率结果、或为了通过把Bistro主route判回Exact，均判**未完成**，不得用其他模块受限退出替代该结论。
+
+每次只报一张可复算的同条件表：`Lit Exact/Low、textured Exact/Low、Classify+Finalize、Material、Resolve、SSSR WorkPrepare/Receiver/Finish、Seed、总GPU span P50/P95`。有条件取得每route GPU时间时再算weighted成本；没有则报告计数和时间原值。画质门：完整静止/移动/停止回放、thin-edge/纹理/normal/specular/coat/contact-shadow独立ROI，色彩空间与曝光一致的Reference对照；允许软化但不允许遗漏像素、块边/闪烁/漏光。数值不要求逐pixel一致，具体误差阈值在首次Q1 Reference画面和人工ROI审阅后冻结，不能边失败边放宽。
 `T_reducible` 不等于 scope193 整核时间：M1 必需的全率 Seed/Identity、背景、清空与共享恢复不得全部认领为删除；分类/队列按相对旧工作增量计费。未取得每 Route GPU 成本时，纹理查询数/源码行数只是结构代理，不称 cost-weighted GPU 时间。未来 Kernel 未实现时不能伪造新增税实测。
 
 净收益模型：`ΔT_surface ≈ T_reducible * 0.75*f_weighted - (T_newClassify + T_queue + T_resolve + T_extraFacts + T_worstExceptions)`。  

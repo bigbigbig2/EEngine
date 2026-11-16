@@ -3,6 +3,10 @@ id: implementation/eengine-bpp-frequency-decoupled-2026-11
 state: current
 verifies:
   files:
+    - validation/tools/run-bpp-pair.mjs
+    - validation/tools/run-bpp-receiver-pair.mjs
+    - validation/tools/analyze-bpp-pair.mjs
+    - validation/labs/bistro-cost-map/paired-host.mjs
     - engine/src/shaders/surfel_visibility.ts
     - engine/src/shaders/surface_geometry_completion.ts
     - engine/tests/oracle/native-surface-frontend-gpu.mjs
@@ -801,3 +805,84 @@ GPU原件`bpp-m3-query-gpu-centered.json`：8192rays（7040Hit/1152Miss），每
 原`query-material-publication`合同引用2026-11已删除owner，集中检查暴露MODULE_NOT_FOUND；迁移为当前`WorldRayMaterialPlan`常量复制/完整稀疏slot/非法identity与NaN/缺常量/MASK coverage，删除仅对退休allocator的表示断言，**不恢复旧owner**。与QueryCut/InstanceSnapshot共9项通过，format/diff检查通过；未改生产源码，不重复生产build/Renderer集成（沿单元一最终证据），新GPUoracle直接消费同一fresh build。
 
 **对照M3仍需返工的交付项**：独立代理quality证明（orientation/opacity/distance、材质与source身份语义）、publication/generation/residency范围与溢出、非均匀/镜像/纹理MASK/动态门、多View/loss/retire、候选BLAS/TLAS build及实际Surfel Integrator净成本。现Query5能编码粗层身份，不意味着资格证明存在；目前不修改Exact picker/collision或默认GI查询。Screen低率负收益分支已退出，无必要重复追跑；Query部分已有正面最小证据，继续生产闭包，不据此随意跳过整M3。
+
+<a id="q1-pbr-redesign"></a>
+
+### 用户纠偏：冻结新增功能、NativeSurface/SSSR严格配对与Q1 PBR重设计（2026-11-16）
+
+**当前执行优先级替代此前“继续M3/M4”的授权顺序**：暂停新增B++功能、新精确共享缓存实验。M3未提交hit-needs/计数器工作保存于`.local/validation/bpp-paired-2026-11-16/paused-m3-work.patch`后恢复工作区，不参与任何测量。此轮只诊断和改设计，**不实施新Q1 kernel，不认领NativeSurface完成**。
+
+#### 冻结输入、方法与有效性
+
+旧基线`ceb180152bdc6383c0134577dc64fd27e26266a4`，当前实现按用户指定`f6a0ba9d645e102e36d7bac6d084bb4694b6f402`；两个detached worktree `.local/bpp-pair-{old,current}`，engine/src无改动。共用同一观测host、node dependencies、完整Bistro release与blob、实际Chrome156.0.8078.82、GTX1650Ti4GB/581.42；release.json SHA256 `c01c76b3a7343e0449a713d639ee333b1181629232d74c75d09f57cbaf7fc4da`，各loader照常验内容。Native1920×1080/output1920×1080、DPR1/scale1/SSE4、原近远平面/FOV45、Fast AO、FSR3+jitter、physical sky/aerial+stable-PCF VSM、曝光5、GI/weather fog/cloud/bloom关闭；相机[9,2.020384117508198,17]朝[5,2.020384117508198,3]。完整1533source contents/33geometry Products，未缩景。
+
+移动沿原pan轨迹，成功提交frame驱动；前96帧x+=distance*.12*sin(2πn/96)，其后24帧回到起点。每组保存逐attempt pose并交叉验证前120次成功提交pose完全一致。**严格主结果**为`old-full-phase/current-full-phase/old-low-phase/current-low-phase`：每配置静止/移动各120 timestamp完整帧，raster初始jitter固定phaseIndex7/[-.4375,.38888889]，120为15个完整8phase周期。反射率分别显式full-rate与low-rate，两版同profile；当前Balanced但25route全Lit，没有任何low-qualified route，故与Reference仍是同一Exact material工作。Quality/resolution/pose/jitter逐字段匹配，所有capture finalized，无GPU/host错误、sourceChanged空、scene release几何总bytes0。P50/P95用逐帧GPU command span，不用SubmittedFPS/CPU延迟当GPU时间。
+
+前一组每配置静止/移动各3×120frame的`old-full-valid/current-full/old-low/current-low`已保存，观察到同方向退化，但开始jitter phase不同，**不当最严格配对结论**；补做主结果后不删除原件。初次phase host在capture启动后setMode(off)导致partial、后误对齐FSR累计frame而非raster frameCount，失败`old-full-aligned/old-full-aligned-v2`保留；最终按raster frameCount对齐并验证原始committed jitter。首次worktree缺.test-dist、Spark路径只属诊断环境初始化，补依赖junction/build:test/同源kernel后重跑，无生产compat改动。
+
+队列统计独立untimed replay：每16次编码copy实际work bank，共6snapshot；cold map发生在该帧正常submit完成后，不在计时窗口、不控制本帧GPU工作。初版采样器在alignPhase期间也能消耗snapshot，初版四组计数原件保留，**不把其移动统计当最终清点**。最终修正为仅active窗口内采样，并在`old-full-workphase/current-full-workphase`补做相同full SSSR静止/移动清点；下面计数来自这两组，不能冒称与每一计时帧一一同步。统计直接popcount production mask，按Lit与textureQueries>0 route分别汇总；后者是纹理PBR计数代理，不是cost-weighted GPU指令。SSSR timing按exact attemptSerial关联dispatch顺序与184/185 occurrence，不能用旧host的depthCopy/lobe reset或对象key全等误配。
+
+**缓存公平性边界**：主计时旧full驻留4137页/176,129,408B，当前full约3895～3898页/150,079,664～150,390,240B；pinned均1241页，无待请求缺页，但启动时积累的缓存不相同，不能称物理工作集逐字节一致。补充清点两版静止均4785 selected clusters/447344 emitted triangles，移动6点selected=[4485,4421,4835,5224,5149,4829]、triangles=[420035,414287,453314,483317,477140,450890]逐点完全一致，status全0；transformedVertices计数均0，只报告原计数，不解释为没有顶点执行。Lit/纹理Exact也逐点一致，故没有发现用几何或材质删工作换时间。该补充验证不证明每个主计时帧的物理resident/cache完全一致，整帧表是相同输入/profile的配对观察，不能把全部差值因果归于NativeSurface；独立Receiver交错实验补充layout证据。
+
+#### 原生1080p真实贵材质计数（6snapshot中位数，非资格预测）
+
+| 配置 | 静止Lit Exact / Low | 移动Lit Exact / Low | 静止纹理PBR Exact / Low | 移动纹理PBR Exact / Low |
+| --- | ---: | ---: | ---: | ---: |
+| ceb18015 + full SSSR | 2060181 / 0 | 2060019 / 0 | 2047428 / 0 | 2051294 / 0 |
+| f6a0ba9d + full SSSR | 2060181 / 0 | 2060019 / 0 | 2047428 / 0 | 2051294 / 0 |
+
+25routes中主route1静止约179.5万pixels、route15约18.1万，全部Lit。**原实现没有删除昂贵Material/BRDF/IBL样本，Low=0；B++ NativeSurface重构判未完成。** 不能拿M1/M2受限退出或M3研究完成改变此判断。
+
+#### GPU主结果（ms，P50/P95）
+
+Material含assigned Seed与Receiver写，无法从此scope独立拆成三份时间；旧背景Seed包含于Bins，当前额外Seed scope只写unassigned域但仍全屏遍历。Bins表含classify+finalize，且当前既有VSM receiver需求融合时也在同scope，不将整scope全认领为纯分类。Resolve未调度是**0工作**，不是实现免费。
+
+| 阶段 | 旧静止full | 当前静止full | 旧移动full | 当前移动full |
+| --- | ---: | ---: | ---: | ---: |
+| Bins classify/finalize | .393/.393 | .393/.524 | 1.245/1.507 | 1.245/1.442 |
+| 独立Seed遍历 | 未调度 | .131/.131 | 未调度 | .131/.131 |
+| Material+assigned Seed+Receiver写 | 7.078/7.537 | 7.733/8.913 | 7.012/7.537 | 7.602/8.978 |
+| Surface Resolve | 未调度 | 未调度 | 未调度 | 未调度 |
+| SSSR WorkPrepare/Receiver选择 | .852/.852 | 1.049/1.311 | .852/.852 | 1.049/1.180 |
+| SSSR Finish full HDR替换 | .459/.524 | .524/.524 | .459/.459 | .524/.721 |
+| SSSR全stage和（逐frame统计） | 2.359/2.621 | 2.621/2.949 | 2.359/2.556 | 2.621/2.949 |
+| 整帧command GPU span | **23.462/24.248** | **24.707/26.608** | **25.035/27.394** | **26.411/28.836** |
+
+| 阶段 | 旧静止low | 当前静止low | 旧移动low | 当前移动low |
+| --- | ---: | ---: | ---: | ---: |
+| Bins classify/finalize | .393/.524 | .393/.524 | 1.311/1.442 | 1.311/1.507 |
+| 独立Seed遍历 | 未调度 | .131/.131 | 未调度 | .131/.131 |
+| Material+assigned Seed+Receiver写 | 7.209/7.537 | 7.799/8.061 | 7.078/7.471 | 7.668/7.930 |
+| Surface Resolve | 未调度 | 未调度 | 未调度 | 未调度 |
+| SSSR WorkPrepare/Receiver选择 | .721/.852 | 1.245/1.311 | .721/.721 | 1.245/1.442 |
+| SSSR Finish | .459/.524 | .524/.524 | .459/.524 | .524/.524 |
+| SSSR全stage和 | 1.573/1.769 | 2.163/2.359 | 1.573/1.704 | 2.163/2.425 |
+| 整帧command GPU span | **22.807/23.658** | **24.117/24.838** | **24.510/26.149** | **25.494/27.656** |
+
+full整帧P50静止+1.245ms、移动+1.376ms；low静止+1.311ms、移动+.983ms。GPUtimestamp量化约65.536µs；单轮120帧不是跨机/热稳态正式性能资格。首组3轮同方向佐证，频率/温度/功耗原CSV全存，不能把噪声解释为具体函数因果。
+
+#### Bins / Seed / Work Queue / 映射税裁决
+
+- **实际Work Queue未变小也未启用新low bank**：两版均25route×32400tile，9,720,800B queue、116B scratch，classify+finalize2dispatch；当前plan.lowRate=false，lowColor/Resolve未分配执行。故本场景不能归因“新双bank已产生多少税”，其未来low-enabled容量为16,201,600B（15.45MiB），比当前多6,480,800B（6.18MiB），另LowRateColor4,147,200B（3.96MiB）。这些是推导上界，非已测时间。非空groups/逐route真实mask原件保留。
+- **Seed**：旧assigned由Material、unassigned由Bins写；当前assigned仍融合、unassigned另一次full grid遍历，额外.131ms。没有把融合的assigned Seed成本单独测出来；不谎称Seed只花.131ms。当前Sparse触发时会切全屏独立Seed，这条在Bistro没有触发，未拿它当已测税。
+- **全率Receiver仍全P生产**：旧Base24P=49,766,400B（47.46MiB）；当前28P=58,060,800B（55.37MiB），**增加8,294,400B=7.91MiB**，full/low Trace两种profile同样付。所有sample仍Exact，一对一map无法产生复用收益；读guides/flags/Finish多一层依赖寻址与更多写/clear。低率Trace WorkPrepare要检查4候选，地址税更明显。
+- **真实scope不能孤立归因**：Surface+assigned Seed+Receiver写约+.59～.66ms、额外背景Seed+.131ms、WorkPrepare full+.197/low+.524ms、Finish+.066ms，均为同条件整链观察差值；不要把这些P50差简单相加当总增量，也不能将整个Material差值只归Receiver。
+- **独立ABI核对**：`run-bpp-receiver-pair`直接导入两个冻结.test-dist的原read/write WGSL，不改算法；1920×1080、相同packed half值、coherent sequential访问、120交错配对，最终数值逐bit相同。write P50 .262→.328ms；full guide+flags .393→.524；quarter guide+flags .131→.262；full response+baseline .393→.524。原件`receiver-layout-pair-verified.json`（完整8,294,400 scalar逐bit核对）。这是synthetic layout成本证据，**非真实场景边际因果，不与整帧差值累加**；random/exception不外推。
+
+#### Q1 PBR新施工计划（本轮只设计，未开始新功能编码）
+
+1. **先恢复Reference经济性**：同一owner内部静态编译Exact直接Receiver寻址、无全P map；Exact融合Seed与分类背景writer。不能给默认Exact路径保留所有稀疏固定税，也不能创建长期新旧owner桥。以两个提交冻结对照，分清变化的Surface/Receiver成本。新ABI切换全部WorkPrepare/Intersect/Finish/Debug，half精度、generation/abort/loss语义不降。
+2. **Q1真实进入纹理PBR**：按[新设计3.3](../design/EEngine_Bpp_Frequency_Decoupled_Architecture_2026-11-16.md#q1-pbr-profile)的误差预算，允许同实例/材质不同primitive、UV/NormalMap/VT、普通camera motion。历史luma梯度只当质量提示；首帧/错版/真实边界Exact。不要再以完整pixel材质求值结果证明减少该次求值，也不建立精确字段共享缓存。
+3. **一次完整组织**：route Exact12B tile mask+Low8B tile/quad mask，Low四tile压64lane原native shader；有界分窗/全Exact容量必须明确。Representative计算一次material+BRDF+IBL、Resolve只在本quad层内展开颜色与同sample response/baseline。深度/identity/motion保持full，Exact融合Seed，低率补3点Facts而不是全屏第二次恢复。
+4. **Receiver回归直接像素产品候选**：完整guide/直接response+baseline，low Resolve负责同材质sample展开，完整SSSR full/low Trace不变。可先减少昂贵生产与map税，不承诺物理quarter payload。无需consumer的fields不加；VT双mip Wanted/Used/返回域完整，不能用既有Exact VT通过冒称新PBR low通过。
+5. **完成硬门与集中验收**：静止/移动Bistro都实删≥30% Lit昂贵调用（E+4L=P、actual=E+L、deleted=3L），单列textured PBR与主route；同条件逐阶段+整帧P50/P95，不变分辨率/SSE/场景/效果；Reference画面→Q1独立ROI/移动停止/高光/薄线/法线/接触阴影审阅，允许受控softening，不要求逐pixel等值。Q1+Reference全域/limits/abort/retry/resize/MASK/VT/SSSR baseline相容必须通过。达不到大量样本删除则**NativeSurface重构未完成**；功能停门可以停止坏候选，不能把未完成改成完成继续加其他效果。
+
+数学收益只在真实昂贵route算：`removed=3L`；f=.4→30%样本删除，f=.6→45%，f=.8→60%。`T_reducible`不能等于scope193全部7ms（含全率Facts/Receiver/恢复），`ADD=Guide/分类增量+压组/队列+Resolve+低率Facts+Receiver展开`；0%应回到Reference成本，50/100%分别算break-even，先确认低率贵样本确实大量执行再跑一次集中成本，不陷入逐字段cache实验。
+
+设计复核已补两项实际接线限制：Bins包含VSM demand且先于Sun，分类不能反读当前Sun形成依赖环；当前Seed/Motion也晚于分类，重投影与历史读接口的可用性/分辨率/曝光/成本必须先闭合，不能默认免费已有。VT覆盖四个full足迹的双mip Wanted、代表实际Used，无法廉价提取需求的个别Recipe Exact；不以新Low路径遗漏反馈换覆盖。
+
+**来源**：AMD SDK MIT `c6efa6bf7f2027b3ec94f28578bb5965eabb9e55` VRS非AdditionalShadingRates完整源码已读，VrsGetLuminance重投影、2×2差值、neighbor min/max扩张、rate选择；硬件tile/subgroup假设不能直接照搬WGSL。仅Reference，本地Q1不冒称忠实port。Wicked既有MIT pin/tile shader组织沿原账本；原件hash见设计3.3.1。
+
+本轮验证：两冻结worktree各新鲜`build:test`通过，主配对所有120帧完整、错误/source漂移为空、release归零；补充active-only workphase同样通过且几何/材质六点一致；Receiver独立真实GPU 120交错配对与8,294,400标量逐bit检查通过。4个诊断JS语法检查、局部Prettier、diff whitespace、文档直接相对链接与frontmatter源码路径检查通过。没有修改生产源码，未重复当前HEAD完整engine build，也未运行新Q1质量/生命周期测试：新Q1尚未实施，不冒称这些通过。
+
+**对照检查**：指定旧/当前提交、1080p静止移动、full/low SSSR、完整queue真实读回、Seed拆分边界、mapping独立成本、逐stage/整帧与来源/误差设计已完成；Q1实现与≥30%样本删除**尚未完成/本轮未实施**。M3后续与M4/M5新增工作暂停，不越过用户这次纠偏。复算主计时：`BPP_SUMMARY_NAME=paired-summary-phase.json node validation/tools/analyze-bpp-pair.mjs .local/validation/bpp-paired-2026-11-16 old-full-phase current-full-phase old-low-phase current-low-phase`（PowerShell用env变量）；该命令不覆盖原始早期计数。复算最终full计数同时指定`BPP_CENSUS_OVERRIDES={"old-full-phase":"old-full-workphase","current-full-phase":"current-full-workphase"}`，只选两个full-phase配置，另存`paired-summary-final.json`；返回计数来源与实际geometryWork，不使用M0预测覆盖表。low Trace计时仍有效，但未为其再次补做active-only计数，不将初版移动数当最终事实。
