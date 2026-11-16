@@ -1,4 +1,3 @@
-import { viewInstanceWorld } from "../../gpu/WorldInstanceArena.js";
 import type { AmbientOcclusionConsumer } from "../ao/AmbientOcclusionSettings.js";
 import { nativeSurfaceDebugMode } from "../../debug/NativeSurfaceDebug.js";
 /** 将统一的 Render Debug View 覆盖写入主管线最终 HDR 输入。 */
@@ -311,7 +310,7 @@ export class RenderDebugViewPass {
         storageBufferEntry(1),
         storageBufferEntry(2),
         uniformEntry(3, GPU_VISIBILITY_DEBUG_SETTINGS_SIZE),
-        storageBufferEntry(4), storageBufferEntry(5), storageBufferEntry(6)
+        storageBufferEntry(4), storageBufferEntry(5)
       ],
       surfaceProfile
     );
@@ -392,7 +391,7 @@ export class RenderDebugViewPass {
           bindings.push({ buffer: lookup.residentClusters }, { buffer: lookup.materials });
         }
         bindings.push({ buffer: settings });
-        if (lookup && !data.meshletId) bindings.push({ buffer: lookup.instances }, { buffer: lookup.meshletWork }, {buffer:viewInstanceWorld(lookup.instances)});
+        if (lookup && !data.meshletId) bindings.push({ buffer: lookup.instances }, { buffer: lookup.meshletWork });
         const mode = nativeSurfaceDebugMode(view) === 0 ? debugMode(view) : null;
         if (mode !== null) {
           const modeBuffer = command.allocateTransientBufferAndLoad(

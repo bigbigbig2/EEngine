@@ -1,8 +1,8 @@
 import assert from "node:assert/strict";
 import { viewGeometrySelectionWgsl } from "../../.test-dist/shaders/view_geometry_selection.js";
 import { VIEW_GEOMETRY_CONTROL_BYTES } from "../../.test-dist/gpu/ViewGeometryAbi.js";
-import { packWorldViewFixture } from "./world-view-instance-fixture.mjs";
-import { GPU_INSTANCE_RECORD_OFFSETS as INSTANCE, GPU_INSTANCE_RECORD_STRIDE } from "../../.test-dist/gpu/GpuInstanceAbi.js";
+import { GPU_FRAME_INSTANCE_STRIDE } from "../../.test-dist/gpu/GpuFrameInstanceAbi.js";
+import { GPU_INSTANCE_RECORD_OFFSETS as INSTANCE } from "../../.test-dist/gpu/GpuInstanceAbi.js";
 import { packHierarchyViewUniform } from "../../.test-dist/render/GeometryViewUniform.js";
 import { SHADOW_TILE_DOMAIN_BYTES } from "../../.test-dist/shaders/shadow_tile_domain.js";
 
@@ -42,23 +42,20 @@ export async function runViewGeometryGroupExtentGpuOracle(device) {
       new Float32Array(heap.buffer).set([-0.5, -0.5, 0, 0.5, 0.5, 0], at + 12);
       bankWords[(64 + cluster * 44 + 12) / 4] = 0xffffffff;
     }
-    const frames = new Uint8Array(tasksCount * GPU_INSTANCE_RECORD_STRIDE);
+    const frames = new Uint8Array(tasksCount * GPU_FRAME_INSTANCE_STRIDE);
     const frameView = new DataView(frames.buffer);
     for (let task = 0; task < tasksCount; task++) {
-      const at = task * GPU_INSTANCE_RECORD_STRIDE;
+      const at = task * GPU_FRAME_INSTANCE_STRIDE;
       frameView.setUint32(at + INSTANCE.geometry_generation, 7, true);
       frameView.setUint32(at + INSTANCE.flags, 1, true);
       new Float32Array(frames.buffer, at + INSTANCE.current_affine, 12).set([1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0]);
     }
-    const packed = packWorldViewFixture(frames, 1);
-    const world = make(packed.world);
     const tasks = new Uint32Array(16 + nodeCapacity * 12);
     tasks[2] = tasksCount;
     for (let task = 0; task < tasksCount; task++) tasks.set([task, 0, 0, 0], 16 + nodeCapacity * 8 + task * 4);
     const settings = new Uint32Array(32);
     settings.set([0, tasksCount, tasksCount * 128, 0]);
     settings.set([0, 1, 0, 0], 4);
-    settings[8] = 1;
     settings.set([nodeCapacity, 0, 0, 0], 28);
     const view = packHierarchyViewUniform({ kind: "orthographic", cameraPosition: [0, 0, 2],
       viewportHeight: 256, verticalWorldSize: 2, frustumPlanes: Array.from({ length: 6 }, () => [0, 0, 0, 1]) },
@@ -67,14 +64,10 @@ export async function runViewGeometryGroupExtentGpuOracle(device) {
     const meta = make(metadata), seeds = make(tasks), bank = make(bankWords);
     const selectionLayout = layout([[0, "uniform"], [1, "uniform"], [2, "read-only-storage"], [3, "read-only-storage"],
       [4, "read-only-storage"], [5, "storage"], [6, "storage"], [7, "storage"],
-      ...[8, 9, 10, 11, 30].map(binding => [binding, "read-only-storage"])]);
-    const selectionBuffers = [make(view, GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST),
-      make(settings, GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST), meta, make(heap), make(packed.view),
-      seeds, output, make(64), bank, bank, bank, bank];
-    const selection = device.createBindGroup({ layout: selectionLayout, entries: [
-      ...selectionBuffers.map((buffer, binding) => ({ binding, resource: { buffer } })),
-      { binding: 30, resource: { buffer: world } }
-    ] });
+      ...[8, 9, 10, 11].map(binding => [binding, "read-only-storage"])]);
+    const selection = bind(selectionLayout, [make(view, GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST),
+      make(settings, GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST), meta, make(heap), make(frames),
+      seeds, output, make(64), bank, bank, bank, bank]);
     const hzbLayout = device.createBindGroupLayout({ entries: [
       { binding: 0, visibility: 4, texture: { sampleType: "unfilterable-float" } },
       ...[1, 2].map(binding => ({ binding, visibility: 4, buffer: { type: "storage" } })),

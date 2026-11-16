@@ -1,5 +1,5 @@
 import { GPU_INSTANCE_RECORD_WGSL } from "../gpu/GpuInstanceAbi.js";
-import { VIEW_INSTANCE_VALUE_WGSL } from "../gpu/ViewInstanceAbi.js";
+import { GPU_FRAME_INSTANCE_WGSL } from "../gpu/GpuFrameInstanceAbi.js";
 import { GPU_VISIBILITY_KEY_WGSL } from "../gpu/GpuVisibilityKeyAbi.js";
 import { WINNER_INTERPOLATION_WGSL } from "./winner_interpolation.js";
 import { RESIDENT_SURFACE_READER_WGSL } from "./resident_surface_reader.js";
@@ -8,7 +8,7 @@ export const NATIVE_SURFACE_SETUP_BYTES = 128;
 
 export const NATIVE_SURFACE_SETUP_WGSL = /* wgsl */ `
 ${GPU_INSTANCE_RECORD_WGSL}
-${VIEW_INSTANCE_VALUE_WGSL}
+${GPU_FRAME_INSTANCE_WGSL}
 ${GPU_VISIBILITY_KEY_WGSL}
 ${WINNER_INTERPOLATION_WGSL}
 ${RESIDENT_SURFACE_READER_WGSL}
@@ -25,27 +25,23 @@ struct NativeGeometrySetup {
   world_plane: vec4f,
 }
 fn native_geometry_setup(decoded: EEngineVisibilityKeyResolveResult,
-  work: EEngineResolvedGeometryWork, instance: EEngineViewInstance) -> NativeGeometrySetup {
-  return native_geometry_setup_values(decoded, work, instance.source.flags,
-    eengine_instance_current_object_to_world(instance.source), instance.object_to_clip);
-}
-fn native_geometry_setup_values(decoded: EEngineVisibilityKeyResolveResult, work: EEngineResolvedGeometryWork,
-  flags: u32, transform: mat4x4f, object_to_clip: mat4x4f) -> NativeGeometrySetup {
+  work: EEngineResolvedGeometryWork, instance: EEngineFrameInstanceRecord) -> NativeGeometrySetup {
   var result: NativeGeometrySetup;
   let count = surface_source_load(work);
   if (decoded.local_primitive >= count.y) { return result; }
   let vertices = surface_source_triangle(decoded.local_primitive);
   if (any(vertices >= vec3u(count.x))) { return result; }
   result.vertices = vertices;
-  result.flags = flags;
+  result.flags = instance.source.flags;
+  let transform = eengine_instance_current_object_to_world(instance.source);
   let position0 = surface_source_vertex_position(vertices.x);
   let position1 = surface_source_vertex_position(vertices.y);
   let position2 = surface_source_vertex_position(vertices.z);
   result.position.p0 = transform * vec4f(position0, 1.0);
   result.position.p1 = transform * vec4f(position1, 1.0);
   result.position.p2 = transform * vec4f(position2, 1.0);
-  result.coefficients = winner_build_coefficients(object_to_clip * vec4f(position0, 1.0),
-    object_to_clip * vec4f(position1, 1.0), object_to_clip * vec4f(position2, 1.0));
+  result.coefficients = winner_build_coefficients(instance.object_to_clip * vec4f(position0, 1.0),
+    instance.object_to_clip * vec4f(position1, 1.0), instance.object_to_clip * vec4f(position2, 1.0));
   let raw = cross(result.position.p1.xyz - result.position.p0.xyz, result.position.p2.xyz - result.position.p0.xyz);
   let length2 = dot(raw, raw);
   var normal = vec3f(0.0, 0.0, 1.0);
@@ -91,8 +87,8 @@ export function nativeSurfaceAttributeWgsl(
   var x_normal = vec4f(0.0);
   var y_normal = vec4f(0.0);
   {
-    let normal_x = world_instance_normal(instance_slot, false, 0u);
-    let normals = mat3x3f(normal_x.xyz, world_instance_normal(instance_slot, false, 1u).xyz, world_instance_normal(instance_slot, false, 2u).xyz) * sign(normal_x.w);
+    let instance = frame_instances[instance_slot];
+    let normals = mat3x3f(instance.normal_x.xyz, instance.normal_y, instance.normal_z.xyz) * sign(instance.normal_x.w);
     let normal0 = vec4f(normals * surface_source_vertex_normal(setup.vertices.x).xyz, 0.0);
     let normal1 = vec4f(normals * surface_source_vertex_normal(setup.vertices.y).xyz, 0.0);
     let normal2 = vec4f(normals * surface_source_vertex_normal(setup.vertices.z).xyz, 0.0);`);
@@ -113,15 +109,14 @@ export function nativeSurfaceAttributeWgsl(
   }
   if (needTangent) {
     statements.push(`  {
-    let normal_x = world_instance_normal(instance_slot, false, 0u);
-    let transform = world_instance_model(instance_slot);
-    let mirror = sign(normal_x.w);
+    let instance = frame_instances[instance_slot];
+    let transform = eengine_instance_current_object_to_world(instance.source);
     let authored0 = surface_source_vertex_tangent(setup.vertices.x);
     let authored1 = surface_source_vertex_tangent(setup.vertices.y);
     let authored2 = surface_source_vertex_tangent(setup.vertices.z);
-    let tangent0 = vec4f((transform * vec4f(authored0.xyz, 0.0)).xyz, authored0.w * mirror);
-    let tangent1 = vec4f((transform * vec4f(authored1.xyz, 0.0)).xyz, authored1.w * mirror);
-    let tangent2 = vec4f((transform * vec4f(authored2.xyz, 0.0)).xyz, authored2.w * mirror);`);
+    let tangent0 = vec4f((transform * vec4f(authored0.xyz, 0.0)).xyz, authored0.w * sign(instance.normal_x.w));
+    let tangent1 = vec4f((transform * vec4f(authored1.xyz, 0.0)).xyz, authored1.w * sign(instance.normal_x.w));
+    let tangent2 = vec4f((transform * vec4f(authored2.xyz, 0.0)).xyz, authored2.w * sign(instance.normal_x.w));`);
     for (const point of points) {
       if (!needs(point.kinds, [6, 12])) {
         continue;

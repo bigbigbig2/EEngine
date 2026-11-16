@@ -1,4 +1,3 @@
-import { viewInstanceBindingsWgsl } from "../gpu/ViewInstanceAbi.js";
 import { XE_GTAO_DIRECTIONAL_WGSL } from "../render/ao/XeGtaoDirectionalAbi.js";
 import { NATIVE_SURFACE_DEBUG_MODE as DEBUG_MODE, NATIVE_SURFACE_DEBUG_SIGNAL as DEBUG_SIGNAL } from "../debug/NativeSurfaceDebug.js";
 /**
@@ -11,7 +10,7 @@ import { NATIVE_SURFACE_DEBUG_MODE as DEBUG_MODE, NATIVE_SURFACE_DEBUG_SIGNAL as
 import { GPU_SHADING_MATERIAL_WGSL } from "../gpu/GpuShadingMaterialAbi.js";
 import { RESIDENT_CLUSTER_WGSL } from "../gpu/ResidentClusterAbi.js";
 import { GPU_INSTANCE_RECORD_WGSL } from "../gpu/GpuInstanceAbi.js";
-import { VIEW_INSTANCE_VALUE_WGSL } from "../gpu/ViewInstanceAbi.js";
+import { GPU_FRAME_INSTANCE_WGSL } from "../gpu/GpuFrameInstanceAbi.js";
 import { GPU_SHADING_SURFACE_LITE_WGSL } from "../gpu/GpuComputeMaterialAbi.js";
 import { GPU_HDR_FORMAT } from "../gpu/GpuHdrAbi.js";
 import { GPU_COMPUTE_MATERIAL_ABI_WGSL } from "../gpu/GpuComputeMaterialAbi.js";
@@ -380,7 +379,7 @@ ${FULLSCREEN_PASS_VERTEX_WGSL}
 ${GPU_VISIBILITY_KEY_WGSL}
 ${RESIDENT_CLUSTER_WGSL}
 ${GPU_INSTANCE_RECORD_WGSL}
-${VIEW_INSTANCE_VALUE_WGSL}
+${GPU_FRAME_INSTANCE_WGSL}
 ${GPU_SHADING_MATERIAL_WGSL}
 struct R5DebugSettings {
   output_size: vec2u, meshlet_record_count: u32, instance_record_count: u32,
@@ -390,7 +389,7 @@ struct R5DebugSettings {
 @group(0) @binding(1) var<storage, read> descriptors: array<u32>;
 @group(0) @binding(2) var<storage, read> materials: array<EEngineShadingMaterialRecord>;
 @group(0) @binding(3) var<uniform> settings: R5DebugSettings;
-${viewInstanceBindingsWgsl("instances",0,4).replace("@binding(30)","@binding(6)")}
+@group(0) @binding(4) var<storage, read> instances: array<EEngineFrameInstanceRecord>;
 @group(0) @binding(5) var<storage, read> frame: ViewClusterQueueRead;
 ${DEBUG_VIEW_COORDINATE_WGSL}
 ${DEBUG_HASH_WGSL}
@@ -400,13 +399,13 @@ ${DEBUG_HASH_WGSL}
   let decoded = eengine_visibility_key_decode(key);
   if decoded.empty != 0u { return vec4f(0.0, 0.0, 0.0, 1.0); }
   if decoded.valid == 0u || decoded.descriptor_slot >= descriptors[0] ||
-      decoded.instance_slot >= view_instance_count() || frame.control.status != 0u ||
-      frame.control.generation == 0u || view_instance_generation(decoded.instance_slot) != frame.control.generation {
+      decoded.instance_slot >= arrayLength(&instances) || frame.control.status != 0u ||
+      frame.control.generation == 0u || instances[decoded.instance_slot].generation != frame.control.generation {
     return vec4f(1.0, 0.0, 1.0, 1.0);
   }
   let cluster = resident_cluster_read(&descriptors, decoded.descriptor_slot);
   if decoded.local_primitive >= ((cluster.counts >> 8u) & 255u) { return vec4f(0.5, 1.0, 0.0, 1.0); }
-  let material = world_instance_material(decoded.instance_slot);
+  let material = instances[decoded.instance_slot].source.material_handle;
   var hash = avalanche_hash(key.x ^ avalanche_hash(cluster.product) ^ avalanche_hash(cluster.cluster) ^ avalanche_hash(decoded.local_primitive));
   if settings.debug_mode == 1u {
     if material >= min(settings.material_capacity, arrayLength(&materials)) { return vec4f(0.5, 0.0, 1.0, 1.0); }

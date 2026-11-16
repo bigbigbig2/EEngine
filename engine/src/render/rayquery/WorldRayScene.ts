@@ -1,4 +1,3 @@
-import { geometryQuerySourceRowWgsl, GEOMETRY_QUERY_SOURCE_OFFSETS } from "../../gpu/GeometryQuerySourceAbi.js";
 import { PipelineCompilationQueue } from "../../gpu/PipelineCompilationQueue.js";
 import type { GPUCommandContext } from "../../framegraph/GPUCommandContext.js";
 import type { GpuScene, InstanceSetHandle } from "../../gpu/GpuScene.js";
@@ -599,7 +598,7 @@ fn world_ray_build_vec3(at: u32) -> vec3f {
 @compute @workgroup_size(128)
 fn main(@builtin(global_invocation_id) id: vec3u) {
   if (id.x < ${instances}u) {
-    directory[8u + id.x] = source[${geometryQuerySourceRowWgsl("id.x")} + ${GEOMETRY_QUERY_SOURCE_OFFSETS.material / 4}u];
+    directory[8u + id.x] = source[id.x * ${GPU_INSTANCE_RECORD_STRIDE / 4}u + 1u];
   }
   if (id.x >= ${pairs}u) {
     return;

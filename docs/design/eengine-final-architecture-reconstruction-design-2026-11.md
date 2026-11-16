@@ -1,11 +1,10 @@
 ---
 id: eengine-final-architecture-reconstruction-design-2026-11
-state: current
+state: history
 verifies:
   files:
     - engine/src/gpu/GpuInstanceAbi.ts
-    - engine/src/gpu/WorldInstanceAbi.ts
-    - engine/src/gpu/ViewInstanceAbi.ts
+    - engine/src/gpu/GpuFrameInstanceAbi.ts
     - engine/src/gpu/GeometryQueryInstanceSnapshot.ts
     - engine/src/gpu/ScenePublication.ts
     - engine/src/gpu/GeometryPublicationColumns.ts
@@ -21,6 +20,8 @@ verifies:
     - engine/src/shaders/world_ray_inline.ts
 ---
 # EEngine 最终架构重构设计（2026-11）
+
+> **2026-11-16 最终裁决：Phase 1 已终止，后续 Phase 2～7 不推进；本文转历史研究，不再是生产设计或施工授权。** 生产实例与全部消费者恢复到包含Phase0/森林改进的`fa3879ee`稳定链，不保留World/View实验ABI或兼容路径。128B热行实验未采纳。恢复范围、架构图和实际验证统一见[执行记录的终止与恢复章节](eengine-final-architecture-reconstruction-execution-plan-2026-11.md#phase1-terminated-restoration)。下文的暂停状态、目标ABI、推荐顺序和旧路径仅表示当时研究，不能作为当前实现事实。后续方案未被本次实验验证，停止推进不等于已证明所有后续模块收益微小。
 
 日期：2026-11-16，Asia/Hong_Kong。配套文件：[分阶段执行计划](eengine-final-architecture-reconstruction-execution-plan-2026-11.md)。
 

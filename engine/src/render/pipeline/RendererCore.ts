@@ -3920,7 +3920,6 @@ export class Renderer {
           )
         : null;
       const vsmSourceRevision = streaming?.contentRevision ?? 0;
-      this._graphics.gpu_scene.encodeDerived(command);
       const bindings = this._graphics.render_world.bindings();
       let familyVsm = batch.vsm.get(scene);
       if (!familyVsm) {

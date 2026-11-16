@@ -1,4 +1,3 @@
-import { viewInstanceWorldEntry, worldInstanceLayoutEntry } from "../../gpu/WorldInstanceArena.js";
 import { PreparedComputePipeline } from "../../gpu/PreparedPipeline.js";
 import { beginNativeComputePass } from "../../devtools/NativeScopes.js";
 import type { GPUCommandContext } from "../../framegraph/GPUCommandContext.js";
@@ -82,7 +81,6 @@ export class XeGtaoTemporal {
           sampled(6, "uint"),
           { binding: 7, visibility: GPUShaderStage.COMPUTE, buffer: { type: "read-only-storage" } },
           { binding: 8, visibility: GPUShaderStage.COMPUTE, buffer: { type: "read-only-storage" } },
-          worldInstanceLayoutEntry(),
           { binding: 9, visibility: GPUShaderStage.COMPUTE, buffer: { type: "uniform" } },
           storage(10, "rgba16float"),
           storage(11, "rgba32uint"),
@@ -256,14 +254,13 @@ export class XeGtaoTemporal {
         identity,
         input.seedView
       ];
-      const entries: GPUBindGroupEntry[] = ids.map((id, binding) => ({
+      const entries = ids.map((id, binding) => ({
         binding,
         resource:
           binding === 0 || (binding >= 7 && binding <= 9) || binding === 13
             ? { buffer: resources.get(id) as GPUBuffer }
             : resolveTextureView(resources.get(id))
       }));
-      entries.push(viewInstanceWorldEntry(resources.get(input.instances) as GPUBuffer));
       const compute = beginNativeComputePass(context.encoder as GPUCommandContext, 244, {
         label: "XeGTAO/Temporal"
       });

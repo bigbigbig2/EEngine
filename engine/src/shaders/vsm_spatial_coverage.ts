@@ -1,4 +1,3 @@
-import { worldInstanceReaderWgsl } from "../gpu/WorldInstanceAbi.js";
 import { VSM_MAX_CLIP_LEVELS, VSM_SPATIAL_HEADER_WORDS, VSM_SPATIAL_VALID,
   VSM_SPATIAL_EMPTY_DEPTH, VSM_SPATIAL_EMPTY_FILTER } from "../gpu/GpuVsmProjectionAbi.js";
 import { GPU_INSTANCE_RECORD_WGSL, GPU_INSTANCE_FLAGS } from "../gpu/GpuInstanceAbi.js";
@@ -21,7 +20,7 @@ struct SpatialConstants {
   footprint: vec4f,
 }
 @group(0) @binding(0) var<uniform> constants: SpatialConstants;
-${worldInstanceReaderWgsl("instances",0,1)}
+@group(0) @binding(1) var<storage, read> instances: array<EEngineInstanceRecord>;
 @group(0) @binding(2) var<storage, read> active_slots: array<u32>;
 @group(0) @binding(3) var<storage, read_write> coverage: array<atomic<u32>>;
 
@@ -50,8 +49,8 @@ fn mark_rectangle(level: u32, mip: u32, low: vec2f, high: vec2f, filtered: bool)
 fn main(@builtin(global_invocation_id) id: vec3u) {
   if (id.x >= constants.control.y) { return; }
   let slot = active_slots[id.x];
-  if (slot >= world_instance_count()) { atomicStore(&coverage[0], 1u); return; }
-  let instance = world_instance_source(slot);
+  if (slot >= arrayLength(&instances)) { atomicStore(&coverage[0], 1u); return; }
+  let instance = instances[slot];
   if ((instance.flags & ${GPU_INSTANCE_FLAGS.Active | GPU_INSTANCE_FLAGS.CastsShadow}u) !=
       ${GPU_INSTANCE_FLAGS.Active | GPU_INSTANCE_FLAGS.CastsShadow}u ||
       (instance.flags & ${GPU_INSTANCE_FLAGS.Transparent}u) != 0u) { return; }

@@ -15,6 +15,7 @@ verifies:
 
 - [Native Shading 架构母稿](architecture/native-shading.md)：全局架构不变量。
 - B++ 分频渲染（停止，历史研究）：[设计](design/EEngine_Bpp_Frequency_Decoupled_Architecture_2026-11-16.md) / [执行与恢复记录](implementation/EEngine_Bpp_Implementation_Plan_2026-11-16.md#production-recovery) / [历史 Product 与 Work ABI](contracts/bpp-product-work-abi.md)。恢复分支以`ceb18015`稳定生产链为依据，完整研究由`backup/bpp-e48c812f`保留；不继续M1～M5或Software VRS。
+- 全量架构重构路线（终止，历史研究）：[设计](design/eengine-final-architecture-reconstruction-design-2026-11.md) / [Phase1失败、实验与稳定链恢复记录](design/eengine-final-architecture-reconstruction-execution-plan-2026-11.md#phase1-terminated-restoration)。用户终止Phase1，Phase2～7不推进；恢复`fa3879ee`的实例/NativeSurface/方向光/SSSR生产链，保留Phase0资源账本和独立森林遍历改进，不保留World/View或128B热表试验链。
 - 原生比例 1.0 性能重构：[设计](design/eengine-native-scale1-performance-reconstruction-2026-11.md) / [执行计划](implementation/eengine-native-scale1-performance-reconstruction-execution-2026-11.md)。依据当前 Surface/SSSR/VSM/Weather 热路径重组局部恢复、阴影消费、环境过滤与实际工作；0.7/0.5 档位留后续，目标与源码实现/实测收益分开。
 - 用户 API 与包消费先读 [仓库 README](../README.md#user-api)：一个包的 root / assets / integration / devtools；真实 dist 验证不由源码示例构建替代。
 - 用户世界与运行时边界：[设计](design/eengine-user-world-runtime-boundaries-2026-10.md) / [执行计划](implementation/eengine-user-world-runtime-boundaries-execution-2026-10.md)。覆盖 Scene、可复用模型、批量实例、统一发布和 View；目标与源码事实分开，不替换渲染算法母稿。

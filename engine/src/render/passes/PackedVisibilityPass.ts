@@ -59,7 +59,6 @@ export interface PackedVisibilityInputs {
   readonly previousHzb?: ResourceId;
   readonly meshletWorkRecords: ResourceId;
   readonly frameInstances: ResourceId;
-  readonly worldInstances?: ResourceId;
   readonly frameGeometry: ResourceId;
   readonly depth: ResourceId;
 }
@@ -191,7 +190,6 @@ export class PackedVisibilityPass {
       existing &&
       existing.runtime.handle === job.runtime.handle &&
       existing.scene === job.scene.instances &&
-      (existing.execution.instanceSet?.layout.capacity ?? 0) >= job.scene.highWaterCount &&
       existing.productEpoch === epoch &&
       existing.material === job.runtime.nativeMaterials.publication
     ) {
@@ -275,7 +273,6 @@ export class PackedVisibilityPass {
       this.lastVisibilityKeyAttachmentBytes = data.width * data.height * 8;
     });
     builder.read(inputs.camera);
-    if (inputs.worldInstances !== undefined) builder.read(inputs.worldInstances);
     builder.read(inputs.counters);
     if (inputs.previousHzb !== undefined) builder.read(inputs.previousHzb);
     const depth = builder.write(inputs.depth),

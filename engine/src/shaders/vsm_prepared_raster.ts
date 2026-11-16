@@ -1,5 +1,3 @@
-import { worldInstanceLayoutEntry } from "../gpu/WorldInstanceArena.js";
-import { worldInstanceReaderWgsl } from "../gpu/WorldInstanceAbi.js";
 import type { NativeMaterialProgram } from "./native_material.js";
 import type { NativeVisibilityShader } from "./native_coverage.js";
 import { nativeCoverageEvaluationWgsl } from "./native_coverage.js";
@@ -127,7 +125,7 @@ ${VSM_GEOMETRY_CONSTANTS_WGSL}
 @group(0) @binding(4) var<storage, read> allocation: VsmAllocation;
 @group(0) @binding(5) var<uniform> constants: VsmGeometryConstants;
 @group(0) @binding(6) var<uniform> route: vec4u;
-${worldInstanceReaderWgsl("world_facts", 0, 30)}
+@group(0) @binding(7) var<storage, read> frame_instances: array<EEngineFrameInstanceRecord>;
 @group(0) @binding(8) var<storage, read> source_heap: array<u32>;
 ${residentGeometryBanks(0, 9, 4)}
 ${VSM_RESIDENT_PULL_WGSL}
@@ -219,18 +217,17 @@ fn vsm_attribute(meshlet: u32, ids: vec3u, weights: vec3f, slot: u32) -> vec4f {
 }
 fn vsm_resident_attribute(meshlet: u32, vertex: u32, slot: u32) -> vec4f {
   let header = prepared[meshlet];
-  let slot_id = header.instance_slot;
-  let normal_x = world_instance_normal(slot_id, false, 0u);
+  let instance = frame_instances[header.instance_slot];
   let cluster = resident_cluster_read(&source_heap, header.descriptor_slot);
-  let transform = world_instance_model(slot_id);
-  let determinant = sign(normal_x.w);
+  let transform = eengine_instance_current_object_to_world(instance.source);
+  let determinant = sign(instance.normal_x.w);
   ${attributes.world < 0 ? "" : `if (slot == ${attributes.world}u) { return transform * vec4f(resident_position(cluster, vertex), 1.0); }`}
-  ${attributes.normal < 0 ? "" : `if (slot == ${attributes.normal}u) { return vec4f(mat3x3f(normal_x.xyz, world_instance_normal(slot_id, false, 1u).xyz, world_instance_normal(slot_id, false, 2u).xyz) * determinant * resident_normal(cluster, vertex), 0.0); }`}
+  ${attributes.normal < 0 ? "" : `if (slot == ${attributes.normal}u) { return vec4f(mat3x3f(instance.normal_x.xyz, instance.normal_y, instance.normal_z.xyz) * determinant * resident_normal(cluster, vertex), 0.0); }`}
   ${attributes.tangent < 0 ? "" : `if (slot == ${attributes.tangent}u) { let tangent = resident_tangent(cluster, vertex); return vec4f((transform * vec4f(tangent.xyz, 0.0)).xyz, tangent.w * determinant); }`}
   ${attributes.uv01 < 0 ? "" : `if (slot == ${attributes.uv01}u) { return vec4f(resident_uv(cluster, vertex, 0u), resident_uv(cluster, vertex, 1u)); }`}
   ${attributes.uv2 < 0 ? "" : `if (slot == ${attributes.uv2}u) { return vec4f(resident_uv(cluster, vertex, 2u), 0.0, 0.0); }`}
   ${attributes.color < 0 ? "" : `if (slot == ${attributes.color}u) { return resident_color(cluster, vertex); }`}
-  ${attributes.object < 0 ? "" : `if (slot == ${attributes.object}u) { return vec4f(resident_position(cluster, vertex), f32(alpha_hash_instance_seed(header.instance_slot, world_instance_source(slot_id).instance_lifetime_generation))); }`}
+  ${attributes.object < 0 ? "" : `if (slot == ${attributes.object}u) { return vec4f(resident_position(cluster, vertex), f32(alpha_hash_instance_seed(header.instance_slot, instance.source.instance_lifetime_generation))); }`}
   return vec4f(0.0);
 }
 struct Fragment { @builtin(position) position: vec4f, @location(0) @interpolate(flat) record: vec3u, }
@@ -300,7 +297,6 @@ fn native_visibility_fragment(fragment: Fragment) {
     source,
     groups: [
       [
-        worldInstanceLayoutEntry(program ? 3 : 1),
         read(0, program ? 3 : 1),
         read(1, program ? 3 : 1),
         read(2, 1),
@@ -308,7 +304,7 @@ fn native_visibility_fragment(fragment: Fragment) {
         read(4, program ? 3 : 1),
         uniform(5, program ? 3 : 1, VSM_PROJECTION_CONSTANT_BYTES),
         uniform(6, 1, 16),
-        ...[8, 9, 10, 11, 12].map((binding) => read(binding, program ? 3 : 1))
+        ...[7, 8, 9, 10, 11, 12].map((binding) => read(binding, program ? 3 : 1))
       ],
       program
         ? [read(0, 2), read(1, 2), uniform(2, 2, Math.max(1, program.inputCount) * 16), uniform(3, 2, 80)]

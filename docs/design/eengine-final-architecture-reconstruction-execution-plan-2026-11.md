@@ -1,13 +1,11 @@
 ---
 id: eengine-final-architecture-reconstruction-execution-plan-2026-11
-state: current
+state: history
 verifies:
   files:
     - docs/design/eengine-final-architecture-reconstruction-design-2026-11.md
     - engine/src/gpu/GpuScene.ts
-    - engine/src/gpu/WorldInstanceAbi.ts
-    - engine/src/gpu/ViewInstanceAbi.ts
-    - engine/src/render/ViewInstanceSet.ts
+    - engine/src/gpu/GpuFrameInstanceAbi.ts
     - engine/src/gpu/ScenePublication.ts
     - engine/src/render/ViewGeometryExecution.ts
     - engine/src/render/surface/NativeSurface.ts
@@ -19,6 +17,78 @@ verifies:
     - validation
 ---
 # EEngine 最终架构重构分阶段执行计划（2026-11）
+
+> **2026-11-16 最终裁决：Phase 1 已终止，恢复稳定生产链；Phase 2～7及后续重构全部停止推进。** 本文保留失败与实验记录，转`history`，不再授权执行后文步骤。最终恢复事实见[终止与恢复](#phase1-terminated-restoration)；后文“暂停”“尚待恢复”和目标ABI均为具名历史。性能不足的结论限于已测Phase1，不推断未实施步骤收益。
+
+<a id="phase1-terminated-restoration"></a>
+
+## 最终终止与稳定生产链恢复（2026-11-16）
+
+用户已终止Phase1，并停止后续Phase推进。本次不是继续优化或合入128B热行，而是恢复唯一稳定实例生产闭包并清理实验残留。恢复前主树为`3b7492934204fb26f392f3f29817b7b60e1570f8`；恢复依据为`fa3879eee3a08eda35ebeb43967d4edbc8338fcc`，该基线同时包含Phase0资源诊断与森林遍历优化，比仅回到`7e9cd1ab9`更完整。没有reset/切分支/覆盖资产，没有删除旧失败或实验原件。
+
+### 恢复后的实际架构与边界
+
+~~~mermaid
+flowchart TD
+  RELEASE[既有Asset Release / Range / Worker] --> PUB[ScenePublication / 完整成员与事务]
+  PUB --> SCENE[GpuScene source176B + identity16B / active slots]
+  SCENE --> FRAME[ViewGeometryExecution frame336B / 当前域矩阵与cofactor]
+  PAGES[Geometry Page Residency / resident descriptor / banks] --> SELECT[分页CPU traversal plan + GPU hierarchy / HZB recovery]
+  FRAME --> SELECT
+  SELECT --> PACK[有界indexed packet / 实际group长度]
+  PACK --> VIS[VisibilityKey + Depth]
+  VIS --> SUN[独立方向光 / VSM采样 / RGBA32F产品]
+  FRAME --> SUN
+  VIS --> SURFACE[Full-rate NativeSurface / 原几何恢复与材质]
+  FRAME --> SURFACE
+  SUN --> SURFACE
+  VIS --> AO[既有XeGTAO Fast / 独立history]
+  AO --> SURFACE
+  SCENE --> QUERY[完整Query source176B + identity16B快照]
+  QUERY --> GI[既有WorldRay / SurfelGI]
+  GI --> SURFACE
+  SCENE --> SHADOW[独立Shadow执行域 / VSM caster]
+  SHADOW --> SUN
+  FRAME --> TRANS[既有BLEND执行与OIT]
+  SURFACE --> SSR[既有SSSR Low / Prefilter / Reprojection]
+  SSR --> TRANS
+  WEATHER[既有Atmosphere / Cloud / Fog各自owner] --> TRANS
+  TRANS --> FINAL[Environment Resolve / Seed / FSR3 / Radiometry / Present]
+~~~
+
+- **Scene事实：** source176B和identity16B由GpuScene唯一持有；活动物理槽/生命周期、发布事务、abort/retry/fence使用稳定实现。
+- **执行事实：** frame336B保source、Clip、normal/motion cofactor与generation，按原执行域预计算。不同执行域的分配是恢复的既有成本，不宣称免费或已解决百万实例容量。没有Camera热缓存版本、WorldArena scatter/derive或Map适配层。
+- **Query：** `GeometryQueryInstanceSnapshot`恢复完整world成员的source与identity快照，仍共享给query shards、最后consumer fence退休；不改变Exact/alpha/远距语义，不保留QuerySource128 reader。
+- **Surface/Lighting：** full-rate NativeSurface和独立Directional保原生材质/纹理/Seed/receiver。没有融合方向光、GBuffer或Software VRS，Phase2没有施工。
+- **保留独立改进：** GeometryTraversalPlanPages、种子存储复用、实际group extent、packet partial/empty/stale/retry覆盖、Pine入口及历史数据、Phase0资源账本。没有恢复Cook、Release或资产参数。
+
+### 清理结果与成本纪律
+
+恢复66个既有文件（含重新建立`GpuFrameInstanceAbi.ts`和`view_geometry_instances.ts`），删除12个Phase1专用文件：`GeometryQuerySourceAbi`、`ViewInstanceAbi`、`WorldInstanceAbi`、`WorldInstanceArena`、`ViewInstanceSet`、`view_instance_projection`、`world_instance_derive/snapshot/upload`与三份World/View专用fixture/oracle；全部consumer/binding/reset/lifetime同步恢复，没有新旧双链。`world-view-instance`实验registry入口和验证宿主中仅供失败ABI使用的调整一并去除。
+
+额外删除`GpuFrameInstanceAbi.ts`中无任何consumer的`SURFACE_FRAME_INSTANCE_WGSL`及其三段wrapper；保留真正消费的`GPU_FRAME_INSTANCE_WGSL`和normal数学函数。该清理不增加/删除GPU dispatch或资源，不预报性能收益。除这段未引用wrapper之外，恢复范围内engine/tools/validation内容对齐稳定基线；不顺带重写FrameProgram、VSM、GI或Weather。来源为本仓库历史实现恢复与局部死代码清理，无新上游算法/adoption。
+
+World/View重复声明错误随相关owner删除，不是给失败试验补fallback。多余投影dispatch也随projection owner删除，恢复原frame producer的单dispatch。原Pine容量与全效果能力限制继续存在；本次接受恢复source/frame分配成本，不以恢复宣称内存优化。
+
+### 实际验证与原失败
+
+结果目录：[termination](../../.local/validation/reconstruction/phase1/termination/restoration.json)。最终源码类型检查、新鲜`build:test`通过；5个明确相关合同文件合计51项通过：instance-slot-domain、geometry-query-instance-snapshot、geometry-traversal-plan-pages、view-geometry-products、frame-program。
+
+|真实GPU验证|实际结果|
+|---|---|
+|native-raster-triangle-count|通过，两种topology、完整/partial/empty/stale/retry|
+|view-geometry-group-extent|通过，17task、1～128cluster、非法extent和恢复|
+|native-surface-frontend|通过，24case/4320标量检查，最大误差0|
+|vsm-n3|通过，standalone/组合receiver＋bins、filter与错误输入；原World重名故障不再存在|
+|native-surface-frontend-production|通过，真实Renderer的authored/physical、MASK、独立方向光、VSM接线；最大误差约0.000224627|
+|sssr-algorithm|通过，8个算法检查，含Low-Rate及geometry/history/exposure/identity|
+|sssr-production|**失败**：`MASK visibility controls receiver writes`，不能宣称完整SSSR生产验收通过|
+
+初次packet命令误用未注册名称`view-geometry-packet`，未启动GPU，保留`packet.json`；按registry实际名`native-raster-triangle-count`重试通过。SSSR失败无WebGPU validation/device lost错误；源文件与稳定基线相同。诊断得到masked=1877、clipped=1857。曾怀疑显式graph参数冻结，临时同步实际graph alpha后仍失败，**该假设不足以解释失败，fixture修正已撤回，最终没有修改SSSR源码或该测试**。原失败与两次诊断保存为`sssr-final.json`、`sssr-fixture-retry.json`、`sssr-count-diagnostic.json`。不放宽断言、不跳测试、不把algorithm通过替代production通过。后续该缺口需要独立定位，不在本轮扩大成新架构重构。
+
+没有运行Bistro/Pine/Zorah、性能配对、Cook/Repack、依赖安装或参数矩阵；没有新的FPS/P50/P95/VRAM性能结论。此前Phase1/128B实验数据保持历史，不用于证明恢复后性能。恢复的是生产实现来源与闭包，不等于全功能/全场景重新验收。
+
+**终止边界：** 本次清理结束后不推进后续Phase、不自动重启缓存/频率解耦研究。若用户以后启动独立问题，先看当时源码和实际失败再授权；本文后面的旧执行步骤不恢复效力。
 
 日期：2026-11-16。设计 authority：[完整架构设计](eengine-final-architecture-reconstruction-design-2026-11.md)。原审查源码基线 `7e62395e`；Phase 1 重设计对照为 `master@7e9cd1ab9` 和当前未提交试行工作树，D:/code/EEngine - 副本。
 
@@ -344,8 +414,8 @@ B热行Clip64/currentAffine48/geometry、material、flags、epoch各4B，另缓�
 
 - 基线为工作区 `master@7e9cd1ab9f311863d2683870f169c4d78229b322`，本地 `origin/master` 对比为 `0/0`；Phase 1 保留在工作树，未将未验收迁移提交。应用资产、示例场景、效果配置、SSE、依赖与其他 Phase 未修改。
 - [GpuScene](../../engine/src/gpu/GpuScene.ts) 唯一拥有 World arena：256B header、256B/physical row、48B/row 对象空间 Bounds。旧常驻 176B source 与独立 16B identity 表退出，lineage 原值存于 World `+48`；仅 CPU pack/数学值继续用旧字段表示。不把客户端高位身份转为 f32。
-- [WorldInstanceArena](../../engine/src/gpu/WorldInstanceArena.ts) 在调用方提交中分批 scatter：完整行 184B、lineage 20B、变换记录 108B、活动序号 8B、退休索引 4B，每批另有 16B header。退休槽清理完整数据并沿原 fence 复用；派生只处理 dirty slots，静止时跳过。World grow 存在 old+new 峰值，仍未获得百万实例真实容量证明。
-- [ViewInstanceSet](../../engine/src/render/ViewInstanceSet.ts) 归相机域所有，Opaque 与 BLEND 共用，每个 Shadow 执行拥有独立 Light 支持域。`256+76×max(1,N_world)`，按本 World 成员容量分配；实际 admitted count 不缩 allocation。Map 使用 epoch 和反向 slot 校验。可见准入查 Product 所有 Render 根并保守拒绝；元数据未知时放行，Hierarchy、SSE、HZB 和 late recovery 路径保留。
+- 历史`e5337874:engine/src/gpu/WorldInstanceArena.ts`（终止后已删除）在调用方提交中分批 scatter：完整行 184B、lineage 20B、变换记录 108B、活动序号 8B、退休索引 4B，每批另有 16B header。退休槽清理完整数据并沿原 fence 复用；派生只处理 dirty slots，静止时跳过。World grow 存在 old+new 峰值，仍未获得百万实例真实容量证明。
+- 历史`e5337874:engine/src/render/ViewInstanceSet.ts`（终止后已删除）归相机域所有，Opaque 与 BLEND 共用，每个 Shadow 执行拥有独立 Light 支持域。`256+76×max(1,N_world)`是当时首次试行表示；后续已改直接槽，不能视作该提交最终ABI。实际 admitted count 不缩 allocation。旧Map使用 epoch 和反向 slot 校验。可见准入查 Product 所有 Render 根并保守拒绝；元数据未知时放行，Hierarchy、SSE、HZB 和 late recovery 路径保留。
 - [ViewGeometryExecution](../../engine/src/render/ViewGeometryExecution.ts) 替换旧 freeze kernel；selection、packet、native raster、Surface/directional、bins、local light、AO、GI receiver、Cloud demand、VSM、透明和 debug 生产读取已接入 World/View。FrameGraph 的 Main 准入声明 World 依赖，World 权威写入仍在现有 command 顺序中完成。
 - [GeometryQueryInstanceSnapshot](../../engine/src/gpu/GeometryQueryInstanceSnapshot.ts) 使用完整 World active slots，一次 GPU gather 冻结快照，仍以独立提交观察、mutation serial 和 last-reader fence 管理。保留现有 AS/Exact 算法；Query 无 Camera admission 依赖。这里未宣称完整 Exact/alpha 光追画质验收。
 - **计划差异仍未关闭：** 当前设备 World 表是一块 arena，未实现 1/2/4-bank；Bounds 是逐 placement 48B，未 dedup；CPU 权威记录仍为 176B；VisibilityKey 保留稳定 device physical slot，`+40` 存当前 compact active ordinal 用于局部 View map，未切换稳定 WorldOrdinal。这避免当前提交把活动顺序误当成稳定身份，也不等于达成设计中的局部身份目标。View 输出 args 尚无 production indirect consumer，不能把当前遍历算作 compact-active indirect。

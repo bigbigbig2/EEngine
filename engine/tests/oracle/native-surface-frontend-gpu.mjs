@@ -6,8 +6,7 @@ import {
 import { NATIVE_GEOMETRY_INPUTS_WGSL } from "../../.test-dist/shaders/native_geometry_inputs.js";
 import { surfaceGeometryCompletionWgsl } from "../../.test-dist/shaders/surface_geometry_completion.js";
 import { PRIMARY_SURFACE_POSITION_WGSL } from "../../.test-dist/shaders/native_resolved_position.js";
-import { viewInstanceBindingsWgsl } from "../../.test-dist/gpu/ViewInstanceAbi.js";
-import { packWorldViewFixture } from "./world-view-instance-fixture.mjs";
+import { GPU_FRAME_INSTANCE_STRIDE } from "../../.test-dist/gpu/GpuFrameInstanceAbi.js";
 import { mat4 } from "/__gpu-oracle/vendor/gl-matrix/esm/index.js";
 
 export async function runNativeSurfaceFrontendGpu(device) {
@@ -17,7 +16,7 @@ export async function runNativeSurfaceFrontendGpu(device) {
   const settings = `
 struct Settings { camera_position_exposure: vec4f, view_matrix: mat4x4f, }
 @group(0) @binding(0) var<uniform> settings: Settings;
-${viewInstanceBindingsWgsl("frame_instances", 0, 1)}
+@group(0) @binding(1) var<storage, read> frame_instances: array<EEngineFrameInstanceRecord>;
 @group(0) @binding(2) var<storage, read> source_heap: array<u32>;
 @group(0) @binding(3) var<storage, read> product_bank_0: array<u32>;
 @group(0) @binding(4) var<storage, read> product_bank_1: array<u32>;
@@ -37,7 +36,7 @@ ${viewInstanceBindingsWgsl("frame_instances", 0, 1)}
 fn main(@builtin(global_invocation_id) id:vec3u) {
   if (id.x >= arrayLength(&inputs)) { return; }
   let input = inputs[id.x];
-  let instance = view_instance_load(input.x);
+  let instance = frame_instances[input.x];
   let decoded = eengine_visibility_key_decode(vec2u(input.x, 1u | (input.y << 24u)));
   let work = geometry_resolve_work(decoded, instance);
   let setup = ${reference ? "geometry_complete_resolved" : "native_geometry_setup"}(decoded, work, instance);
@@ -102,11 +101,11 @@ ${stores.join("\n")}
   heap.set([0, 0, 104, 3 | (2 << 8), 60 | (1 << 6)], 20);
   const cross = (left, right) => [left[1]*right[2]-left[2]*right[1], left[2]*right[0]-left[0]*right[2], left[0]*right[1]-left[1]*right[0]];
   const dot = (left, right) => left.reduce((sum, value, axis) => sum+value*right[axis],0);
-  const instances = new ArrayBuffer(336 * 4),
+  const instances = new ArrayBuffer(GPU_FRAME_INSTANCE_STRIDE * 4),
     floats = new Float32Array(instances),
     words = new Uint32Array(instances);
   for (let index = 0; index < 4; index++) {
-    const at = index * 84,
+    const at = index * GPU_FRAME_INSTANCE_STRIDE / 4,
       mirror = index === 1 ? -1 : 1;
     words[at + 2] = 16;
     floats.set([mirror, 0.1, 0, 0.2, 0, 1.3, 0.2, -0.1, 0.1, 0, 0.8, 0.3], at + 16);
@@ -142,17 +141,9 @@ ${stores.join("\n")}
   const input = new Uint32Array(cases),
     count = input.length / 4;
   const uniform = new Float32Array([2, -1, 4, 1, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0.1, 0.2, 0.3, 1]);
-  const records = new Uint32Array(4 * 44);
-  const clips = [];
-  for (let index=0; index<4; index++) {
-    records.set(words.subarray(index*84,index*84+44),index*44);
-    clips.push(floats.slice(index*84+44,index*84+60));
-  }
-  const packed = packWorldViewFixture(records,7,clips);
-  const world = storage(packed.world.byteLength,packed.world);
   const common = [
     buffer(uniform.byteLength, GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST, uniform),
-    storage(packed.view.byteLength, packed.view),
+    storage(instances.byteLength, instances),
     storage(heap.byteLength, heap),
     storage(vertexWords.byteLength, vertexWords),
     storage(16),
@@ -173,7 +164,6 @@ ${stores.join("\n")}
         device.createBindGroup({
           layout: pipeline.getBindGroupLayout(0),
           entries: [...common, output].map((value, binding) => ({ binding, resource: { buffer: value } }))
-            .concat([{binding:30,resource:{buffer:world}}])
         })
       );
       pass.dispatchWorkgroups(Math.ceil(count / 64));

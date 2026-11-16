@@ -1,12 +1,10 @@
-import { viewInstanceWorldEntry, worldInstanceLayoutEntry } from "../../gpu/WorldInstanceArena.js";
-import { viewInstanceBindingsWgsl } from "../../gpu/ViewInstanceAbi.js";
 import { beginNativeComputePass } from "../../devtools/NativeScopes.js";
 import { PreparedComputePipeline } from "../../gpu/PreparedPipeline.js";
 import type { NativeSurfaceGeometry } from "../surface/NativeSurface.js";
 import type { GPUCommandContext } from "../../framegraph/GPUCommandContext.js";
 import { VIEW_GEOMETRY_WGSL } from "../../gpu/ViewGeometryAbi.js";
 import { GPU_INSTANCE_RECORD_WGSL } from "../../gpu/GpuInstanceAbi.js";
-import { VIEW_INSTANCE_VALUE_WGSL } from "../../gpu/ViewInstanceAbi.js";
+import { GPU_FRAME_INSTANCE_WGSL } from "../../gpu/GpuFrameInstanceAbi.js";
 import { transparentReceiverBoundsWgsl } from "../../shaders/transparent_receiver_bounds.js";
 import { PACKED_CAMERA_TYPE } from "../../shaders/packed_camera.js";
 
@@ -34,10 +32,10 @@ export class CloudDemand {
         })
       }
     });
-    const shader = `${GPU_INSTANCE_RECORD_WGSL}\n${VIEW_INSTANCE_VALUE_WGSL}\n${VIEW_GEOMETRY_WGSL}\n${PACKED_CAMERA_TYPE.wgsl_declaration}
+    const shader = `${GPU_INSTANCE_RECORD_WGSL}\n${GPU_FRAME_INSTANCE_WGSL}\n${VIEW_GEOMETRY_WGSL}\n${PACKED_CAMERA_TYPE.wgsl_declaration}
 ${transparentReceiverBoundsWgsl(5)}
 @group(0) @binding(0) var<storage,read> work:ViewClusterQueueRead;
-${viewInstanceBindingsWgsl("instances",0,1)}
+@group(0) @binding(1) var<storage,read> instances:array<EEngineFrameInstanceRecord>;
 @group(0) @binding(2) var<uniform> camera:CommandEncoder;
 @group(0) @binding(3) var<storage,read_write> pages:array<atomic<u32>>;
 @group(0) @binding(4) var<uniform> dimensions:vec4u;
@@ -45,8 +43,8 @@ ${viewInstanceBindingsWgsl("instances",0,1)}
  let slot=id.x+id.y*65535u*64u;
  if slot>=min(work.control.count,arrayLength(&work.refs)) {return;}
  let record=work.refs[slot];
- if record.instance_slot>=view_instance_count(){return;}
- let instance=view_instance_load(record.instance_slot);if instance.generation!=work.control.generation{return;}
+ if record.instance_slot>=arrayLength(&instances){return;}
+ let instance=instances[record.instance_slot];if instance.generation!=work.control.generation{return;}
  let bounds=transparent_receiver_bounds(record,instance.source);
  let transform=eengine_instance_current_object_to_world(instance.source);
  var low=vec2f(1.0);var high=vec2f(-1.0);var near=false;var far_distance=0.0;
@@ -76,7 +74,7 @@ ${viewInstanceBindingsWgsl("instances",0,1)}
     const layout = device.createBindGroupLayout({
       entries: [
         read(0),
-        read(1),worldInstanceLayoutEntry(),
+        read(1),
         uniform(2),
         { binding: 3, visibility: 4, buffer: { type: "storage" } },
         uniform(4),
@@ -132,7 +130,7 @@ ${viewInstanceBindingsWgsl("instances",0,1)}
       0,
       this.device.createBindGroup({
         layout: pipeline.getBindGroupLayout(0),
-        entries: [...buffers.map((buffer, binding) => ({ binding, resource: { buffer } })),viewInstanceWorldEntry(geometry.instances)]
+        entries: buffers.map((buffer, binding) => ({ binding, resource: { buffer } }))
       })
     );
     pass.dispatchWorkgroupsIndirect(this.dispatch, 0);

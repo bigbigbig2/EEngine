@@ -1,4 +1,3 @@
-import { worldInstanceReaderWgsl } from "../gpu/WorldInstanceAbi.js";
 import {
   GPU_INSTANCE_RECORD_WGSL,
   GPU_INSTANCE_RECORD_STRIDE,
@@ -50,7 +49,7 @@ struct LightBounds {
 }
 @group(0) @binding(0) var<uniform> constants: BoundsConstants;
 @group(0) @binding(8) var<storage, read> active_slots: array<u32>;
-${worldInstanceReaderWgsl("instances",0,1)}
+@group(0) @binding(1) var<storage, read> instances: array<EEngineInstanceRecord>;
 @group(0) @binding(2) var<storage, read_write> scratch: array<vec4f>;
 @group(0) @binding(3) var<storage, read_write> depth_range: array<vec4f>;
 @group(0) @binding(4) var<storage, read_write> snapshots: array<CasterSnapshot>;
@@ -160,11 +159,11 @@ fn instance_bounds(@builtin(global_invocation_id) id: vec3u,
   var bounds_xy = vec4f(1e20, 1e20, -1e20, -1e20);
   if (id.x < constants.domain.y) {
     let slot = active_slots[id.x];
-    if (slot >= world_instance_count() || id.x >= arrayLength(&snapshots)) {
+    if (slot >= arrayLength(&instances) || id.x >= arrayLength(&snapshots)) {
       bounds.z = 1.0;
       atomicOr(&damages.invalid, 1u);
     } else {
-      let instance = world_instance_source(slot);
+      let instance = instances[slot];
       let current = light_bounds(instance);
       if (current.valid == 0u) {
           bounds.z = 1.0;

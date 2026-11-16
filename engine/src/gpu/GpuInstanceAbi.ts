@@ -2,13 +2,13 @@ import { mat4 } from "gl-matrix";
 import { INSTANCE_CASTS_SHADOW, INSTANCE_RECEIVES_SHADOW } from "../core/InstanceShadowSemantics.js";
 import { GPU_SHADING_BIN_COUNT } from "./GpuShadingProgramAbi.js";
 
-export const GPU_INSTANCE_ABI_VERSION = 11;
+export const GPU_INSTANCE_ABI_VERSION = 10;
 export const GPU_INSTANCE_STATIC_RECORD_STRIDE = 64;
 export const GPU_INSTANCE_DYNAMIC_RECORD_STRIDE = 112;
 export const GPU_INSTANCE_RECORD_STRIDE =
   GPU_INSTANCE_STATIC_RECORD_STRIDE + GPU_INSTANCE_DYNAMIC_RECORD_STRIDE;
 export const GPU_INSTANCE_FALLBACK_RECORD_INDEX = 0;
-/** CPU lineage value width; GPU lineage resides inside World facts. */
+/** GpuScene owns this immutable lineage beside physical instance records. */
 export const GPU_INSTANCE_IDENTITY_STRIDE = 16;
 export const GPU_INSTANCE_MOTION_RELATIVE_DETERMINANT_EPSILON = 1e-8;
 /** ADR-0013 compile-time ShadingBinId copied unchanged into MeshletWork. */

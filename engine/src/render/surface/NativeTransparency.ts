@@ -1,4 +1,3 @@
-import { viewInstanceWorldEntry } from "../../gpu/WorldInstanceArena.js";
 import { createNativeTextureView } from "../../gpu/GPUTextureDescriptors.js";
 import type { GraphicsContext } from "../../gpu/GraphicsContext.js";
 import type { GpuNativeMaterialPublication } from "../../gpu/GpuNativeMaterialPublication.js";
@@ -281,7 +280,6 @@ export class NativeTransparency {
               { binding: 1, resource: { buffer: geometry.completion } },
               { binding: 2, resource: { buffer: geometry.residentClusters } },
               { binding: 3, resource: { buffer: geometry.instances } },
-              viewInstanceWorldEntry(geometry.instances),
               { binding: 4, resource: { buffer: state.view } },
               { binding: 5, resource: { buffer: state.routes[packetBin]! } },
               { binding: 6, resource: { buffer: frame.execution.packetControl } },

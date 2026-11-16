@@ -1202,7 +1202,7 @@ export const oracles = Object.freeze([
     file: "engine/tests/oracle/view-geometry-packet-gpu.mjs",
     url: "/engine/tests/oracle/view-geometry-packet-gpu.mjs",
     entry: "runViewGeometryPacketGpuOracle",
-    requiredLimits: { maxStorageBuffersPerShaderStage: 12 },
+    requiredLimits: { maxStorageBuffersPerShaderStage: 11 },
     description:
       "Production indexed packets, both topology profiles, exact counts, mirrored identity and stale-input rejection."
   }),
@@ -1550,16 +1550,6 @@ export const oracles = Object.freeze([
       "S1 native Standard/Coat/Unlit/custom graph, explicit gradients and immutable publication transactions.",
     timeoutMs: 60000,
     note: "Component only: fixture geometry inputs and linear textures; no production cutover or S1 closure claim."
-  }),
-  Object.freeze({
-    name: "world-view-instance",
-    file: "engine/tests/oracle/world-view-instance-gpu.mjs",
-    url: "/engine/tests/oracle/world-view-instance-gpu.mjs",
-    entry: "runWorldViewInstanceGpuOracle",
-    requiredFeatures: ["primitive-index"],
-    requiredLimits: { maxStorageBuffersPerShaderStage: 16 },
-    description: "World facts and camera admission ABI production kernels; 65 complete instances.",
-    timeoutMs: 60000
   }),
   Object.freeze({
     name: "framegraph-lifecycle",

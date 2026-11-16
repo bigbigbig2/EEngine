@@ -1,7 +1,6 @@
-import { worldInstanceReaderWgsl } from "../gpu/WorldInstanceAbi.js";
 import { SHADOW_BOUNDS_WRITE_WGSL } from "../gpu/GpuShadowBoundsAbi.js";
 import { GPU_INSTANCE_RECORD_WGSL, GPU_INSTANCE_FLAGS } from "../gpu/GpuInstanceAbi.js";
-import { VIEW_INSTANCE_VALUE_WGSL } from "../gpu/ViewInstanceAbi.js";
+import { GPU_FRAME_INSTANCE_WGSL } from "../gpu/GpuFrameInstanceAbi.js";
 import { VIEW_GEOMETRY_WGSL } from "../gpu/ViewGeometryAbi.js";
 import { RESIDENT_CLUSTER_WGSL } from "../gpu/ResidentClusterAbi.js";
 
@@ -9,14 +8,14 @@ import { RESIDENT_CLUSTER_WGSL } from "../gpu/ResidentClusterAbi.js";
  * light-view batch. No payload decode, copied work addresses or main cut. */
 export const SHADOW_MESHLET_BOUNDS_WGSL = /* wgsl */ `
 ${GPU_INSTANCE_RECORD_WGSL}
-${VIEW_INSTANCE_VALUE_WGSL}
+${GPU_FRAME_INSTANCE_WGSL}
 ${VIEW_GEOMETRY_WGSL}
 ${RESIDENT_CLUSTER_WGSL}
 ${SHADOW_BOUNDS_WRITE_WGSL}
 struct Constants { light_view: mat4x4f, control: vec4u, }
 @group(0) @binding(0) var<uniform> constants: Constants;
 @group(0) @binding(1) var<storage, read> work_queue: ViewClusterQueueRead;
-${worldInstanceReaderWgsl("world_facts", 0, 30)}
+@group(0) @binding(2) var<storage, read> instances: array<EEngineFrameInstanceRecord>;
 @group(0) @binding(3) var<storage, read> resident_heap: array<u32>;
 @group(0) @binding(4) var<storage, read_write> bounds: ShadowBoundsQueue;
 @group(1) @binding(0) var<storage, read_write> dispatch: array<u32>;
@@ -40,10 +39,10 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
   if slot >= bounds.header.count { return; }
   bounds.elements[slot] = ShadowMeshletBounds(vec4f(0.0), 0u, 0u, vec2u(0u));
   let cluster_ref = work_queue.refs[slot];
-  if cluster_ref.instance_slot >= world_instance_count() || cluster_ref.descriptor_slot >= resident_heap[0] {
+  if cluster_ref.instance_slot >= arrayLength(&instances) || cluster_ref.descriptor_slot >= resident_heap[0] {
     atomicOr(&bounds.header.invalid, 1u); return;
   }
-  let instance = world_instance_source(cluster_ref.instance_slot);
+  let instance = instances[cluster_ref.instance_slot].source;
   let cluster = resident_cluster_read(&resident_heap, cluster_ref.descriptor_slot);
   if !eengine_instance_active(instance) || (instance.flags & ${GPU_INSTANCE_FLAGS.CastsShadow}u) == 0u ||
      (instance.flags & ${GPU_INSTANCE_FLAGS.Transparent}u) != 0u {

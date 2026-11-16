@@ -1,4 +1,3 @@
-import { viewInstanceWorldEntry, worldInstanceLayoutEntry } from "../../gpu/WorldInstanceArena.js";
 import { beginNativeComputePass } from "../../devtools/NativeScopes.js";
 import { GpuBindGroupCache } from "../../gpu/GpuBindGroupResourceCache.js";
 import type { ResourceAccounting, ResourceHandle } from "../../gpu/ResourceAccounting.js";
@@ -20,7 +19,6 @@ export function executionLayouts(device: GPUDevice, finalPixel: boolean) {
     entries: [
       { binding: 0, visibility: GPUShaderStage.COMPUTE, buffer: { type: "uniform" } },
       { binding: 1, visibility: GPUShaderStage.COMPUTE, texture: { sampleType: "uint" } },
-      worldInstanceLayoutEntry(),
       ...[2, 3, 4, 5].map((binding) => ({
         binding,
         visibility: GPUShaderStage.COMPUTE,
@@ -491,7 +489,6 @@ export class NativeExecutionBins {
           { binding: 1, resource: inputs.visibility },
           { binding: 2, resource: { buffer: inputs.meshletWork } },
           { binding: 3, resource: { buffer: inputs.frameInstances } },
-          viewInstanceWorldEntry(inputs.frameInstances),
           { binding: 4, resource: { buffer: inputs.materialDirectory } },
           { binding: 5, resource: { buffer: this.knownBins! } },
           { binding: 6, resource: { buffer: this.scratch! } },

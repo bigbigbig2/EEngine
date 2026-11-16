@@ -1,7 +1,6 @@
-import { worldInstanceReaderWgsl } from "../gpu/WorldInstanceAbi.js";
 import { vsmGeometryWgsl } from "../gpu/GpuVsmGeometryAbi.js";
 import { GPU_INSTANCE_RECORD_WGSL, GPU_INSTANCE_FLAGS } from "../gpu/GpuInstanceAbi.js";
-import { VIEW_INSTANCE_VALUE_WGSL } from "../gpu/ViewInstanceAbi.js";
+import { GPU_FRAME_INSTANCE_WGSL } from "../gpu/GpuFrameInstanceAbi.js";
 import { GPU_VISIBILITY_KEY_WGSL } from "../gpu/GpuVisibilityKeyAbi.js";
 import { NATIVE_RASTER_DIRECTORY_WGSL } from "../gpu/GpuNativeMaterialPublication.js";
 import { RESIDENT_SURFACE_READER_WGSL } from "./resident_surface_reader.js";
@@ -12,19 +11,19 @@ import { RESIDENT_GEOMETRY_WGSL, residentGeometryBanks } from "./resident_geomet
 
 export const VSM_RESIDENT_PULL_WGSL = /* wgsl */ `
 ${GPU_INSTANCE_RECORD_WGSL}
-${VIEW_INSTANCE_VALUE_WGSL}
+${GPU_FRAME_INSTANCE_WGSL}
 ${RESIDENT_GEOMETRY_WGSL}
 fn vsm_triangle_ids(meshlet: u32, triangle: u32) -> vec3u {
   let header = prepared[meshlet];
   let cluster = resident_cluster_read(&source_heap, header.descriptor_slot);
   var ids = resident_triangle(cluster, triangle);
-  if (world_instance_normal(header.instance_slot, false, 0u).w >= 0.0) { ids = ids.xzy; }
+  if (frame_instances[header.instance_slot].normal_x.w >= 0.0) { ids = ids.xzy; }
   return ids;
 }
 fn vsm_light_vertex(meshlet: u32, vertex: u32) -> vec3f {
   let header = prepared[meshlet];
   let cluster = resident_cluster_read(&source_heap, header.descriptor_slot);
-  let world = world_instance_model(header.instance_slot) * vec4f(resident_position(cluster, vertex), 1.0);
+  let world = eengine_instance_current_object_to_world(frame_instances[header.instance_slot].source) * vec4f(resident_position(cluster, vertex), 1.0);
   return (constants.light_view * world).xyz;
 }
 `;
@@ -101,7 +100,7 @@ fn vsm_atlas_position(light: vec3f, page: VsmPageWork) -> vec4f {
 export function vsmSourcePrepareWgsl(attributes: VsmAttributeLayout): string {
   return /* wgsl */ `requires unrestricted_pointer_parameters;
 ${GPU_INSTANCE_RECORD_WGSL}
-${VIEW_INSTANCE_VALUE_WGSL}
+${GPU_FRAME_INSTANCE_WGSL}
 ${GPU_VISIBILITY_KEY_WGSL}
 ${NATIVE_RASTER_DIRECTORY_WGSL}
 ${SHADOW_BOUNDS_WGSL}
@@ -109,8 +108,7 @@ ${VSM_PAGE_TABLE_WGSL}
 ${vsmGeometryWgsl(attributes.vectors)}
 ${VSM_GEOMETRY_CONSTANTS_WGSL}
 @group(0) @binding(0) var<uniform> settings: VsmChunkSettings;
-${worldInstanceReaderWgsl("world_facts", 0, 30)}
-fn view_instance_count() -> u32 { return world_instance_count(); }
+@group(0) @binding(1) var<storage, read> frame_instances: array<EEngineFrameInstanceRecord>;
 @group(0) @binding(2) var<storage, read> source: ViewClusterQueueRead;
 @group(0) @binding(3) var<storage, read> source_heap: array<u32>;
 ${Array.from({ length: 4 }, (_, i) => `@group(0) @binding(${9 + i}) var<storage, read> product_bank_${i}: array<u32>;`).join("\n")}
@@ -150,7 +148,7 @@ fn prepare_source(@builtin(workgroup_id) group: vec3u, @builtin(local_invocation
     task_valid = 0u;
     if local < settings.chunk.y && slot < status.source_count && slot < source.control.count {
       let candidate = source.refs[slot];
-      task_valid = select(0u, 1u, candidate.instance_slot < view_instance_count() &&
+      task_valid = select(0u, 1u, candidate.instance_slot < arrayLength(&frame_instances) &&
         candidate.descriptor_slot != 0u && candidate.descriptor_slot < source_heap[0]);
       if task_valid == 0u { atomicOr(&status.failure, 1u); }
     }
@@ -158,20 +156,21 @@ fn prepare_source(@builtin(workgroup_id) group: vec3u, @builtin(local_invocation
   workgroupBarrier();
   if workgroupUniformLoad(&task_valid) == 0u { return; }
   let cluster_ref = source.refs[slot];
-  let instance = world_instance_source(cluster_ref.instance_slot);
-  let work = geometry_resolve_source(EEngineVisibilityKeyResolveResult(cluster_ref.instance_slot, cluster_ref.descriptor_slot, 0u, 1u, 0u), instance);
+  let frame_instance = frame_instances[cluster_ref.instance_slot];
+  let work = geometry_resolve_work(EEngineVisibilityKeyResolveResult(cluster_ref.instance_slot, cluster_ref.descriptor_slot, 0u, 1u, 0u), frame_instance);
   if lane == 0u {
     counts = vec2u(0u);
     prepared.elements[local].counts = vec2u(0u);
     prepared.elements[local].reserved = 0u;
     if slot < status.source_count && vsm_source_hits_dirty(slot) {
-      if work.instance_slot >= view_instance_count() || work.material_slot_or_range >= arrayLength(&directory) {
+      if work.instance_slot >= arrayLength(&frame_instances) || work.material_slot_or_range >= arrayLength(&directory) {
         atomicOr(&status.failure, 1u);
       } else {
+        let instance = frame_instances[work.instance_slot];
         let material = directory[work.material_slot_or_range];
-        if source.control.generation != status.source_generation || material.valid == 0u ||
+        if instance.generation != status.source_generation || material.valid == 0u ||
           material.raster_class * 2u >= settings.control.x ||
-          (instance.flags & ${GPU_INSTANCE_FLAGS.Active | GPU_INSTANCE_FLAGS.CastsShadow | GPU_INSTANCE_FLAGS.Transparent | GPU_INSTANCE_FLAGS.GeometryPending}u) != ${GPU_INSTANCE_FLAGS.Active | GPU_INSTANCE_FLAGS.CastsShadow}u {
+          (instance.source.flags & ${GPU_INSTANCE_FLAGS.Active | GPU_INSTANCE_FLAGS.CastsShadow | GPU_INSTANCE_FLAGS.Transparent | GPU_INSTANCE_FLAGS.GeometryPending}u) != ${GPU_INSTANCE_FLAGS.Active | GPU_INSTANCE_FLAGS.CastsShadow}u {
           atomicOr(&status.failure, 2u);
         } else {
           counts = surface_source_load(work);
@@ -179,13 +178,13 @@ fn prepare_source(@builtin(workgroup_id) group: vec3u, @builtin(local_invocation
             counts = vec2u(0u);
             atomicOr(&status.failure, 4u);
           }
-          source_transform = eengine_instance_current_object_to_world(instance);
-          determinant = sign(world_instance_normal(work.instance_slot, false, 0u).w);
+          source_transform = eengine_instance_current_object_to_world(instance.source);
+          determinant = sign(instance.normal_x.w);
           active_attributes = bin_attributes[material.raster_class];
           prepared.elements[local].counts = counts;
           prepared.elements[local].material = work.material_slot_or_range;
           prepared.elements[local].raster_bin = material.raster_class * 2u + select(0u, 1u, (work.packed_raster_flags & 16u) != 0u);
-          prepared.elements[local].flags = instance.flags;
+          prepared.elements[local].flags = instance.source.flags;
           prepared.elements[local].attributes = active_attributes;
           prepared.elements[local].source_slot = slot;
           prepared.elements[local].instance_slot = cluster_ref.instance_slot;
@@ -270,7 +269,7 @@ ${VSM_GEOMETRY_CONSTANTS_WGSL}
 @group(0) @binding(8) var<storage, read_write> indices: array<VsmSourceRange>;
 @group(1) @binding(0) var<storage, read_write> indirect: array<vec4u>;
 @group(1) @binding(1) var<storage, read_write> draws: array<vec4u>;
-${worldInstanceReaderWgsl("world_facts", 0, 30)}
+@group(0) @binding(9) var<storage, read> frame_instances: array<EEngineFrameInstanceRecord>;
 @group(0) @binding(10) var<storage, read> source_heap: array<u32>;
 ${residentGeometryBanks(0, 11, 4)}
 ${VSM_RESIDENT_PULL_WGSL}

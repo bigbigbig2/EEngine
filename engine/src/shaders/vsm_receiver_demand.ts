@@ -1,4 +1,3 @@
-import { worldInstanceReaderWgsl } from "../gpu/WorldInstanceAbi.js";
 import { FOG_DENSITY_QUERY_WGSL } from "./fog.js";
 import { transparentReceiverBoundsWgsl } from "./transparent_receiver_bounds.js";
 import { VSM_MAX_CLIP_LEVELS, VSM_SPATIAL_HEADER_WORDS } from "../gpu/GpuVsmProjectionAbi.js";
@@ -101,7 +100,7 @@ struct Constants {
 @group(0) @binding(3) var<uniform> constants: Constants;
 @group(0) @binding(4) var<storage, read_write> requested: array<atomic<u32>>;
 @group(0) @binding(5) var<storage, read> meshlet_work: ViewClusterQueueRead;
-${worldInstanceReaderWgsl("instances",0,6)}
+@group(0) @binding(6) var<storage, read> instances: array<EEngineInstanceRecord>;
 @group(0) @binding(8) var<storage, read_write> receiver_priority: array<atomic<u32>>;
 @group(0) @binding(9) var<storage, read_write> demand_words: array<atomic<u32>>;
 @group(0) @binding(11) var<storage, read_write> receiver_minimum_depth: array<atomic<u32>>;
@@ -170,10 +169,10 @@ fn receiver_pages(id: vec3u) -> vec2u {
     return vec2u(VSM_INVALID_SLOT);
   }
   let instance_slot = decoded.instance_slot;
-  if (instance_slot >= world_instance_count()) {
+  if (instance_slot >= arrayLength(&instances)) {
     return vec2u(VSM_INVALID_SLOT);
   }
-  let flags = world_instance_source(instance_slot).flags;
+  let flags = instances[instance_slot].flags;
   if ((flags & ${GPU_INSTANCE_FLAGS.Active | GPU_INSTANCE_FLAGS.ReceivesShadow}u) != ${GPU_INSTANCE_FLAGS.Active | GPU_INSTANCE_FLAGS.ReceivesShadow}u ||
       (flags & ${GPU_INSTANCE_FLAGS.Transparent}u) != 0u || eengine_instance_shading_bin_id(flags) < 4u) {
     return vec2u(VSM_INVALID_SLOT);
@@ -253,8 +252,8 @@ fn transparent_bounds(@builtin(global_invocation_id) id: vec3u) {
   let slot = id.x + id.y * 65535u * 64u;
   if slot >= min(meshlet_work.control.count, arrayLength(&meshlet_work.refs)) { return; }
   let work = meshlet_work.refs[slot];
-  if work.instance_slot >= world_instance_count() { return; }
-  let instance = world_instance_source(work.instance_slot);
+  if work.instance_slot >= arrayLength(&instances) { return; }
+  let instance = instances[work.instance_slot];
   if (instance.flags & 5u) != 5u || eengine_instance_shading_bin_id(instance.flags) < 4u { return; }
   let bound = transparent_receiver_bounds(work, instance);
   let transform = constants.light_view * eengine_instance_current_object_to_world(instance);

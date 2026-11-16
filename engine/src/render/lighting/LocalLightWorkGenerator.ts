@@ -1,4 +1,3 @@
-import { viewInstanceWorldEntry } from "../../gpu/WorldInstanceArena.js";
 import type { ViewGeometryExecution } from "../ViewGeometryExecution.js";
 import { FOG_GRID_PIXEL_SIZE, FOG_DEPTH_SLICES } from "../../shaders/fog.js";
 import type { NativeSurfaceGeometry } from "../surface/NativeSurface.js";
@@ -739,7 +738,7 @@ export class LocalLightWorkGenerator {
               receiver.geometry.instances,
               allocation.scratch,
               receiver.geometry.residentClusters
-            ].map((buffer, binding) => ({ binding, resource: { buffer } })).concat([viewInstanceWorldEntry(receiver.geometry.instances)])
+            ].map((buffer, binding) => ({ binding, resource: { buffer } }))
           })
         );
         pass.dispatchWorkgroupsIndirect(dispatchBuffer, 0);

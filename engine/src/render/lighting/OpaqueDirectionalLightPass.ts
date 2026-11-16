@@ -1,4 +1,3 @@
-import { viewInstanceWorldEntry } from "../../gpu/WorldInstanceArena.js";
 import type { NativeSurfaceGeometry } from "../surface/NativeSurface.js";
 import type { VsmFilterMode } from "../../gpu/GpuVsmFilterAbi.js";
 import { GpuBindGroupCache } from "../../gpu/GpuBindGroupResourceCache.js";
@@ -56,7 +55,7 @@ export class OpaqueDirectionalLightPass {
     });
     const groups: GPUBindGroupLayoutEntry[][] = [
       [
-        uniform(0), read(1), read(2), read(4),read(30),
+        uniform(0), read(1), read(2), read(4),
         { binding: 5, visibility: 4, texture: { sampleType: "uint" } },
         { binding: 7, visibility: 4, storageTexture: { format: "rgba32float", access: "write-only" } },
         read(11), read(12), read(13), read(14)
@@ -116,7 +115,6 @@ export class OpaqueDirectionalLightPass {
       { binding: 1, resource: { buffer: frame.geometry.completion } },
       { binding: 2, resource: { buffer: frame.geometry.residentClusters } },
       { binding: 4, resource: { buffer: frame.geometry.instances } },
-      viewInstanceWorldEntry(frame.geometry.instances),
       { binding: 5, resource: createNativeTextureView(frame.visibility) },
       { binding: 7, resource: createNativeTextureView(frame.output) },
       ...frame.geometry.banks.map((buffer, index) => ({ binding: 11 + index, resource: { buffer } }))

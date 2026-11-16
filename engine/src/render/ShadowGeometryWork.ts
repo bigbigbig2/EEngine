@@ -72,7 +72,7 @@ export class ShadowGeometryWork {
 
   async preparePipelines(_runtime: Readonly<{ product: boolean; hierarchyMaxDepth: number }>): Promise<void> {
     await Promise.all([
-      ViewGeometryExecution.preparePipelines(this.graphics, true),
+      ViewGeometryExecution.preparePipelines(this.graphics),
       ShadowMeshletBounds.preparePipelines(this.graphics.device),
       ShadowDirtyDomain.prepare(this.graphics.device)
     ]);

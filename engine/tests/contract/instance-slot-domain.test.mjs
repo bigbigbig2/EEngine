@@ -9,15 +9,6 @@ import {
   GPU_INSTANCE_FLAGS
 } from "../../.test-dist/gpu/GpuInstanceAbi.js";
 import { GeometryQueryInstanceSnapshot } from "../../.test-dist/gpu/GeometryQueryInstanceSnapshot.js";
-import {
-  WORLD_INSTANCE_HEADER_BYTES,
-  WORLD_INSTANCE_STRIDE,
-  WORLD_INSTANCE_OFFSETS as WORLD
-} from "../../.test-dist/gpu/WorldInstanceAbi.js";
-
-const worldRow = (slot) => WORLD_INSTANCE_HEADER_BYTES + slot * WORLD_INSTANCE_STRIDE;
-const lineage = (bytes, slot) =>
-  bytes.subarray(worldRow(slot) + WORLD.lineage, worldRow(slot) + WORLD.lineage + 16);
 
 test("device loss permits final destruction of a stranded instance mutation, not live-device rollback", async () => {
   const f = instanceSceneFixture();
@@ -67,6 +58,7 @@ test("one structural transaction combines removal, content, fields and addition 
   initial.finish();
   initial.complete();
   const originalSlots = f.scene.domain(handle).physicalSlots.slice();
+  const originalIdentities = f.scene.bindings().identities.bytes.slice();
   const originalRecords = f.scene.bindings().instances.bytes.slice();
   const next = instanceSource(5, 100);
   next.materialHandles.fill(17);
@@ -86,26 +78,32 @@ test("one structural transaction combines removal, content, fields and addition 
   );
   aborted.abort();
   assert.deepEqual(f.scene.domain(handle).physicalSlots, originalSlots);
-  assert.deepEqual(f.scene.bindings().instances.bytes, originalRecords);
+  assert.deepEqual(f.scene.bindings().identities.bytes, originalIdentities);
   assert.equal(f.scene.evidence().activeInstanceCount, 5);
   const committed = f.command();
   f.scene.reconcile(handle, next, retained, 1, committed);
   committed.finish();
   const slots = f.scene.domain(handle).physicalSlots;
   const view = new DataView(f.scene.bindings().instances.bytes.buffer);
-  const ids = f.scene.bindings().instances.bytes;
+  const ids = f.scene.bindings().identities.bytes;
   for (let i = 0; i < retained.length; i++) {
     const old = retained[i];
     if (old >= 0) {
       assert.equal(slots[i], originalSlots[old]);
-      assert.deepEqual(lineage(ids, slots[i]), lineage(originalRecords, originalSlots[old]));
+      assert.deepEqual(
+        ids.subarray(slots[i] * 16, slots[i] * 16 + 16),
+        originalIdentities.subarray(originalSlots[old] * 16, originalSlots[old] * 16 + 16)
+      );
     }
-    const base = worldRow(slots[i]);
-    assert.equal(view.getUint32(base + WORLD.material, true), 17);
-    assert.equal(view.getUint32(base + WORLD.debug, true), 10 + i);
-    assert.equal(view.getFloat32(base + WORLD.currentAffine + 12, true), 100 + i);
+    const base = slots[i] * GPU_INSTANCE_RECORD_STRIDE;
+    assert.equal(view.getUint32(base + GPU_INSTANCE_RECORD_OFFSETS.material_handle, true), 17);
+    assert.equal(view.getUint32(base + GPU_INSTANCE_RECORD_OFFSETS.debug_id, true), 10 + i);
+    assert.equal(view.getFloat32(base + GPU_INSTANCE_RECORD_OFFSETS.current_affine + 12, true), 100 + i);
     if (old < 0)
-      assert.equal(view.getUint32(base + WORLD.motionFlags, true), GPU_INSTANCE_FLAGS.MotionInvalid);
+      assert.equal(
+        view.getUint32(base + GPU_INSTANCE_RECORD_OFFSETS.motion_flags, true),
+        GPU_INSTANCE_FLAGS.MotionInvalid
+      );
   }
   assert.equal(f.scene.evidence().activeInstanceCount, 5);
   committed.complete();
@@ -168,9 +166,12 @@ test("reconcile preserves the original previous transform through repeated same-
       command.complete();
       const slot = f.scene.domain(handle).physicalSlots[0];
       const view = new DataView(f.scene.bindings().instances.bytes.buffer);
-      const base = worldRow(slot);
-      assert.equal(view.getFloat32(base + WORLD.currentAffine + 12, true), 30);
-      assert.equal(view.getFloat32(base + WORLD.previousFromCurrent + 12, true), -30);
+      const base = slot * GPU_INSTANCE_RECORD_STRIDE;
+      assert.equal(view.getFloat32(base + GPU_INSTANCE_RECORD_OFFSETS.current_affine + 12, true), 30);
+      assert.equal(
+        view.getFloat32(base + GPU_INSTANCE_RECORD_OFFSETS.previous_from_current_affine + 12, true),
+        -30
+      );
     }
   }
   f.scene.destroy();
@@ -291,17 +292,14 @@ test("dense motion settlement coalesces bounded ranges and abort preserves commi
   create.finish();
   create.complete();
   const snapshot = f.scene.queryBindings().instances.bytes.slice();
-  const batch = {
-    frameId: 1,
-    transforms: {
-      indices: Uint32Array.from({ length: count - 2 }, (_, i) => i + 1),
-      transforms: source.currentTransforms.subarray(16, (count - 1) * 16)
-    }
-  };
+  const batch = { frameId: 1, transforms: {
+    indices: Uint32Array.from({ length: count - 2 }, (_, i) => i + 1),
+    transforms: source.currentTransforms.subarray(16, (count - 1) * 16)
+  } };
   const aborted = f.command();
   const pending = f.scene.patch(handle, batch, aborted);
   assert.equal(pending.dirtySpanCount, 2);
-  assert(aborted.writes.every((write) => write.size <= 6 * 1024 ** 2));
+  assert(aborted.writes.every(write => write.size <= 6 * 1024 ** 2));
   aborted.abort();
   assert.deepEqual(f.scene.queryBindings().instances.bytes, snapshot);
   const retry = f.command();
@@ -312,13 +310,11 @@ test("dense motion settlement coalesces bounded ranges and abort preserves commi
   const view = new DataView(bytes.buffer);
   const slots = f.scene.domain(handle).physicalSlots;
   for (let index = 0; index < count; index++) {
-    const at = worldRow(slots[index]);
-    assert.equal(view.getUint32(at + WORLD.debug, true), 93 + index);
+    const at = slots[index] * GPU_INSTANCE_RECORD_STRIDE;
+    assert.equal(view.getUint32(at + GPU_INSTANCE_RECORD_OFFSETS.debug_id, true), 93 + index);
     const untouched = index === 0 || index === count - 1;
-    assert.equal(
-      Boolean(view.getUint32(at + WORLD.motionFlags, true) & GPU_INSTANCE_FLAGS.MotionInvalid),
-      untouched
-    );
+    assert.equal(Boolean(view.getUint32(at + GPU_INSTANCE_RECORD_OFFSETS.motion_flags, true) &
+      GPU_INSTANCE_FLAGS.MotionInvalid), untouched);
   }
   f.scene.destroy();
 });
@@ -344,8 +340,8 @@ test("GpuScene 100k records, 100 dirty transforms and a middle 10k region use bo
     patch
   );
   assert.equal(result.transformCount, 100);
-  assert.equal(result.uploadedBytes, 16 + 100 * 108);
-  assert.equal(patch.writes.length, 1);
+  assert.equal(result.uploadedBytes, 100 * GPU_INSTANCE_DYNAMIC_RECORD_STRIDE);
+  assert.equal(patch.writes.length, 100);
   patch.abort();
   const retry = f.command();
   f.scene.patch(
@@ -373,12 +369,10 @@ test("GpuScene 100k records, 100 dirty transforms and a middle 10k region use bo
   assert.ok(slots.subarray(0, 40_000).every((slot) => members.has(slot)));
   assert.ok(slots.subarray(40_000, 50_000).every((slot) => !members.has(slot)));
   assert.ok(slots.subarray(50_000).every((slot) => members.has(slot)));
-  assert.ok(remove.writes.reduce((n, write) => n + write.size, 0) <= 16 + 10_000 * (4 + 4));
-  assert.equal(
-    remove.writes.length,
-    2,
-    "one active-list patch and one retired-record clear"
+  assert.ok(
+    remove.writes.reduce((n, write) => n + write.size, 0) <= 10_000 * (GPU_INSTANCE_RECORD_STRIDE + 4)
   );
+  assert.equal(remove.writes.length, 2, "one coalesced active-list patch and one retired-record clear");
   remove.complete();
   await Promise.resolve();
   const release = f.command();
@@ -409,10 +403,7 @@ test("query snapshots compact complete world membership and cannot include anoth
   copy.finish();
   copy.complete();
   const x = (snapshot, i) =>
-    new DataView(snapshot.sourceSnapshot.bytes.buffer).getFloat32(
-      256 + i * 128 + 32 + 12,
-      true
-    );
+    new DataView(snapshot.sourceSnapshot.bytes.buffer).getFloat32(i * GPU_INSTANCE_RECORD_STRIDE + 76, true);
   assert.deepEqual([x(ca, 0), x(ca, 1), x(ca, 2)], [10, 11, 12]);
   assert.deepEqual([x(cb, 0), x(cb, 1)], [100, 101]);
   const remove = f.command();
@@ -480,8 +471,10 @@ test("aborted handles stay stale and append after compaction does not duplicate 
   append.complete();
   const domain = f.scene.domain(handle);
   assert.equal(domain.count, 3);
-  const bytes = f.scene.bindings().instances.bytes;
-  const tuples = [...domain.physicalSlots].map((slot) => [...lineage(bytes, slot)].join("/"));
+  const words = new Uint32Array(f.scene.bindings().identities.bytes.buffer);
+  const tuples = [...domain.physicalSlots].map((slot) =>
+    [...words.subarray(slot * 4, slot * 4 + 4)].join("/")
+  );
   assert.equal(new Set(tuples).size, 3);
   const release = f.command();
   f.scene.release(handle, release);

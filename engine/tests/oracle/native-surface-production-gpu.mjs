@@ -13,8 +13,7 @@ import {
   VIEW_GEOMETRY_CONTROL_BYTES,
   VIEW_GEOMETRY_CONTROL_OFFSETS
 } from "../../.test-dist/gpu/ViewGeometryAbi.js";
-import { WORLD_INSTANCE_STRIDE, WORLD_INSTANCE_HEADER_BYTES } from "../../.test-dist/gpu/WorldInstanceAbi.js";
-import { viewInstanceWorld } from "../../.test-dist/gpu/WorldInstanceArena.js";
+import { GPU_FRAME_INSTANCE_STRIDE } from "../../.test-dist/gpu/GpuFrameInstanceAbi.js";
 
 import { geometryProductGpuBudgetEvidence } from "../../.test-dist/gpu/GeometryProductGpuBudget.js";
 
@@ -445,9 +444,8 @@ export async function runNativeSurfaceProductionGpuOracle(
         frame.height
       ]);
       encoder.copyBufferToBuffer(frame.geometry.completion, 0, completion, 0, completion.size);
-      const world = viewInstanceWorld(frame.geometry.instances);
-      const instances = make(world.size);
-      encoder.copyBufferToBuffer(world, 0, instances, 0, instances.size);
+      const instances = make(frame.geometry.instances.size);
+      encoder.copyBufferToBuffer(frame.geometry.instances, 0, instances, 0, instances.size);
       capture = {
         hdr,
         winner,
@@ -597,9 +595,9 @@ export async function runNativeSurfaceProductionGpuOracle(
         if (key.kind === "empty") {
           continue;
         }
-        const row = (WORLD_INSTANCE_HEADER_BYTES + key.instanceSlot * WORLD_INSTANCE_STRIDE) / 4;
+        const row = (key.instanceSlot * GPU_FRAME_INSTANCE_STRIDE) / 4;
         check(
-          row + WORLD_INSTANCE_STRIDE / 4 <= instanceWords.length,
+          row + GPU_FRAME_INSTANCE_STRIDE / 4 <= instanceWords.length,
           "Winner instance exceeds frozen input"
         );
         const materialSlot = instanceWords[row + GPU_INSTANCE_RECORD_OFFSETS.material_handle / 4];

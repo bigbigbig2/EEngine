@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { viewGeometryPacketWgsl } from "../../.test-dist/shaders/view_geometry_packet.js";
 import { viewGeometryCapacity, VIEW_GEOMETRY_CONTROL_BYTES } from "../../.test-dist/gpu/ViewGeometryAbi.js";
-import { packWorldViewFixture } from "./world-view-instance-fixture.mjs";
+import { GPU_FRAME_INSTANCE_STRIDE, GPU_FRAME_INSTANCE_OFFSETS as FRAME } from "../../.test-dist/gpu/GpuFrameInstanceAbi.js";
 import { GPU_INSTANCE_RECORD_OFFSETS as INSTANCE } from "../../.test-dist/gpu/GpuInstanceAbi.js";
 import { geometryProvokingTopology } from "../../.test-dist/assets/codec/GeometryZstd.js";
 
@@ -46,27 +46,24 @@ export async function runViewGeometryPacketGpuOracle(device) {
       const bankBytes = new Uint8Array(48 + 128 * 3);
       new Float32Array(bankBytes.buffer, 0, 9).set([-0.5, 0.5, 0, -0.5, -0.5, 0.5, 0.5, 0.5, 0.5]);
       for (let at = 48; at < bankBytes.length; at++) bankBytes[at] = (at - 48) % 3;
-      const frozen = new Uint8Array(counts.length * 176);
+      const frozen = new Uint8Array(counts.length * GPU_FRAME_INSTANCE_STRIDE);
       const frozenView = new DataView(frozen.buffer);
-      const clips = [];
       for (let i = 0; i < counts.length; i++) {
-        const at = i * 176;
+        const at = i * GPU_FRAME_INSTANCE_STRIDE;
         frozenView.setUint32(at + INSTANCE.material_handle, i % 2, true);
         frozenView.setUint32(at + INSTANCE.flags, i % 3 === 0 ? 16 : 0, true);
         const matrix = [i % 2 ? -1 : 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1];
-        clips.push(matrix);
-        new Float32Array(frozen.buffer, at + INSTANCE.current_affine,12).set(
-          [matrix[0],0,0,0,0,1,0,0,0,0,1,0]);
+        new Float32Array(frozen.buffer, at + FRAME.objectToClip, 16).set(matrix);
+        frozenView.setFloat32(at + FRAME.normalX + 12, i % 2 ? -1 : 1, true);
+        frozenView.setUint32(at + FRAME.generation, 7, true);
       }
-      const packed = packWorldViewFixture(frozen,7,clips);
       const headerWords = VIEW_GEOMETRY_CONTROL_BYTES / 4;
       const refs = new Uint32Array(headerWords + counts.length * 2);
       refs.set([counts.length, 0, 7, 0, 0, counts.length]);
       for (let i = 0; i < counts.length; i++) refs.set([i, i + 1], headerWords + i * 2);
       const source = storage(refs, "Oracle/exact selected references");
       const heap = storage(descriptors, "Oracle/resident descriptors and donor topology");
-      const instances = storage(packed.view, "Oracle/frozen mirrored instances");
-      const world = storage(packed.world, "Oracle/World facts");
+      const instances = storage(frozen, "Oracle/frozen mirrored instances");
       const bank = storage(bankBytes, "Oracle/source SoA and local indices");
       const payload = storage(plan.payloadBytes, "Oracle/packet output");
       const control = storage(plan.controlBytes, "Oracle/bin counts and output commands");
@@ -75,18 +72,20 @@ export async function runViewGeometryPacketGpuOracle(device) {
         plan.indexWord, plan.primitiveWord, 0, 0]),
       GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST, "Oracle/packet limits");
       const args = buffer(48, GPUBufferUsage.INDIRECT | GPUBufferUsage.STORAGE, "Oracle/immutable indirect");
+      const dispatchLayout = device.createBindGroupLayout({ entries: [
+        { binding: 0, visibility: 4, buffer: { type: "storage" } }
+      ] });
+      const dispatchGroup = device.createBindGroup({ layout: dispatchLayout,
+        entries: [{ binding: 0, resource: { buffer: args } }] });
       const layout = device.createBindGroupLayout({ entries: [
         { binding: 0, visibility: 4, buffer: { type: "uniform" } },
-        ...[1, 2, 3, 4, 5, 6, 7, 8, 9, 10,30].map((binding) => ({ binding, visibility: 4,
+        ...[1, 2, 3, 4, 5, 6, 7, 8, 9, 10].map((binding) => ({ binding, visibility: 4,
           buffer: { type: [1, 5, 6].includes(binding) ? "storage" : "read-only-storage" } }))
       ] });
       const group = device.createBindGroup({ layout, entries:
         [settings, source, heap, instances, materials, payload, control, bank, bank, bank, bank]
-          .map((value, binding) => ({ binding, resource: { buffer: value } }))
-          .concat([{binding:30,resource:{buffer:world}}]) });
+          .map((value, binding) => ({ binding, resource: { buffer: value } })) });
       const module = device.createShaderModule({ code: viewGeometryPacketWgsl(4, provoking) });
-      const dispatchLayout = device.createBindGroupLayout({ entries:[{binding:0,visibility:4,buffer:{type:"storage"}}] });
-      const dispatchGroup = device.createBindGroup({layout:dispatchLayout,entries:[{binding:0,resource:{buffer:args}}]});
       const entries = ["prepare_packet_dispatch", "count_packet_bins", "prefix_packet_bins", "emit_indexed_packet", "finalize_packet"];
       const pipelines = await Promise.all(entries.map((entryPoint) => device.createComputePipelineAsync({
         layout: device.createPipelineLayout({ bindGroupLayouts:
@@ -167,13 +166,13 @@ export async function runViewGeometryPacketGpuOracle(device) {
         }
       }
       device.queue.writeBuffer(source, 0, new Uint32Array([counts.length]));
-      packed.view[4] = 6;
-      device.queue.writeBuffer(instances, 0, packed.view);
+      for (let i = 0; i < counts.length; i++) frozenView.setUint32(i * GPU_FRAME_INSTANCE_STRIDE + FRAME.generation, 6, true);
+      device.queue.writeBuffer(instances, 0, frozen);
       const invalid = await run();
       assert.notEqual(invalid[0], 0);
       for (let bin = 0; bin < 4; bin++) assert.equal(invalid[16 + bin * 12 + 6], 0);
-      packed.view[4] = 7;
-      device.queue.writeBuffer(instances, 0, packed.view);
+      for (let i = 0; i < counts.length; i++) frozenView.setUint32(i * GPU_FRAME_INSTANCE_STRIDE + FRAME.generation, 7, true);
+      device.queue.writeBuffer(instances, 0, frozen);
       // A new selection/window publishes a fresh status after a failed frame.
       device.queue.writeBuffer(source, 4, new Uint32Array([0]));
       const retry = await run();

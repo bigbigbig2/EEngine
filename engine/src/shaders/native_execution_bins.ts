@@ -1,8 +1,7 @@
-import { viewInstanceBindingsWgsl } from "../gpu/ViewInstanceAbi.js";
 import { nativePublicationAccessors } from "../gpu/NativePublicationAbi.js";
 import { GPU_VISIBILITY_KEY_WGSL } from "../gpu/GpuVisibilityKeyAbi.js";
 import { GPU_INSTANCE_RECORD_WGSL } from "../gpu/GpuInstanceAbi.js";
-import { VIEW_INSTANCE_VALUE_WGSL } from "../gpu/ViewInstanceAbi.js";
+import { GPU_FRAME_INSTANCE_WGSL } from "../gpu/GpuFrameInstanceAbi.js";
 import { NATIVE_MATERIAL_DIRECTORY_WGSL } from "../gpu/GpuNativeMaterialPublication.js";
 import { FINAL_PIXEL_DIRECTORY_WGSL } from "../gpu/FinalPixelAbi.js";
 import { nativeTemporalSeedWgsl } from "./native_temporal_seed.js";
@@ -20,7 +19,7 @@ export function nativeExecutionClassifyWgsl(finalPixel = false): string {
   return /* wgsl */ `
 ${GPU_VISIBILITY_KEY_WGSL}
 ${GPU_INSTANCE_RECORD_WGSL}
-${VIEW_INSTANCE_VALUE_WGSL}
+${GPU_FRAME_INSTANCE_WGSL}
 ${RESIDENT_WINNER_WORK_WGSL}
 ${finalPixel ? FINAL_PIXEL_DIRECTORY_WGSL : NATIVE_MATERIAL_DIRECTORY_WGSL}
 ${
@@ -38,7 +37,7 @@ struct BinSettings {
 @group(0) @binding(0) var<uniform> settings: BinSettings;
 @group(0) @binding(1) var visibility: texture_2d<u32>;
 @group(0) @binding(2) var<storage, read> geometry_frame: ViewClusterQueueRead;
-${viewInstanceBindingsWgsl("instances",0,3)}
+@group(0) @binding(3) var<storage, read> instances: array<EEngineFrameInstanceRecord>;
 @group(0) @binding(4) var<storage, read> materials: array<u32>;
 ${nativePublicationAccessors("materials")}
 @group(0) @binding(5) var<storage, read> known_bins: array<vec2u>;
@@ -63,15 +62,15 @@ fn winner_bin(pixel: vec2u, key: vec2u) -> vec2u {
   }
   if decoded.valid == 0u || settings.generation == 0u ||
       geometry_frame.control.generation != settings.generation || geometry_frame.control.status != 0u ||
-      decoded.instance_slot >= view_instance_count() {
+      decoded.instance_slot >= arrayLength(&instances) {
     return vec2u(0xffffffffu, 1u);
   }
   let instance_slot = decoded.instance_slot;
-  let material_slot = world_instance_material(instance_slot);
+  let material_slot = instances[instance_slot].source.material_handle;
   if material_slot >= native_material_count() {
     return vec2u(0xffffffffu, 1u);
   }
-  if view_instance_generation(instance_slot) != settings.generation {
+  if instances[instance_slot].generation != settings.generation {
     return vec2u(0xffffffffu, 1u);
   }
   // MeshletWork is the resolved material owner, including multi-material meshes.

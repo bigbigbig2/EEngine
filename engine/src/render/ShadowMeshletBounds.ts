@@ -1,4 +1,3 @@
-import { worldInstanceLayoutEntry } from "../gpu/WorldInstanceArena.js";
 import { beginNativeComputePass } from "../devtools/NativeScopes.js";
 import { PreparedComputePipeline } from "../gpu/PreparedPipeline.js";
 import type { ViewGeometryExecution } from "./ViewGeometryExecution.js";
@@ -13,9 +12,8 @@ function createBoundsPipelines(device: GPUDevice) {
     label: "Shadow Geometry/bounds source layout",
     entries: [
       { binding: 0, visibility: GPUShaderStage.COMPUTE, buffer: { type: "uniform" } },
-      worldInstanceLayoutEntry(),
-      ...[0, 2].map((_, index) => ({
-        binding: index * 2 + 1,
+      ...[0, 1, 2].map((_, index) => ({
+        binding: index + 1,
         visibility: GPUShaderStage.COMPUTE,
         buffer: { type: "read-only-storage" as const }
       })),
@@ -91,7 +89,7 @@ export class ShadowMeshletBounds {
     readonly work: ViewGeometryExecution,
     private readonly accounting?: ResourceAccounting
   ) {
-    const borrowed = [work.refs, work.resident];
+    const borrowed = [work.refs, work.instances, work.resident];
     const size = SHADOW_BOUNDS_HEADER_BYTES + work.capacity.refs * SHADOW_BOUNDS_STRIDE;
     if (size > device.limits.maxStorageBufferBindingSize || size > device.limits.maxBufferSize) {
       throw new RangeError("Shadow batch bounds exceed negotiated limits");
@@ -122,13 +120,9 @@ export class ShadowMeshletBounds {
     this.group = device.createBindGroup({
       label: "Shadow Geometry/bounds source group",
       layout,
-      entries: [
-        { binding: 0, resource: { buffer: this.constants } },
-        { binding: 1, resource: { buffer: borrowed[0]! } },
-        { binding: 3, resource: { buffer: borrowed[1]! } },
-        { binding: 4, resource: { buffer: this.records } },
-        { binding: 30, resource: { buffer: work.instances } }
-      ]
+      entries: [this.constants, ...borrowed.slice(0, 3), this.records, ...borrowed.slice(3)].map(
+        (buffer, binding) => ({ binding, resource: { buffer } })
+      )
     });
     for (const buffer of [this.records, this.constants, this.dispatch]) {
       if (accounting) {

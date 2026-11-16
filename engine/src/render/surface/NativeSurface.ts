@@ -1,4 +1,3 @@
-import { viewInstanceWorldEntry } from "../../gpu/WorldInstanceArena.js";
 import { beginNativeComputePass, beginNativeRenderPass } from "../../devtools/NativeScopes.js";
 import { NATIVE_SURFACE_DEBUG_WORDS } from "../../debug/NativeSurfaceDebug.js";
 import {
@@ -743,7 +742,6 @@ export class NativeSurface {
         1,
         2,
         4,
-        30,
         5,
         7,
         ...(this.reactive ? [8] : []),
@@ -773,7 +771,7 @@ export class NativeSurface {
       }
       for (const [group, bindings, type] of [
         [geometry, [0], "uniform"],
-        [geometry, [1, 2, 4, 11, 12, 13, 14,30], "read-only-storage"],
+        [geometry, [1, 2, 4, 11, 12, 13, 14], "read-only-storage"],
         [geometry, frame.reflections ? [15] : [], "storage"],
         [material, [0, ...(compact ? [2] : [])], "read-only-storage"],
         [material, usesVt ? [1] : [], "storage"],
@@ -991,7 +989,6 @@ export class NativeSurface {
         { binding: 1, resource: { buffer: frame.geometry.completion } },
         { binding: 2, resource: { buffer: frame.geometry.residentClusters } },
         { binding: 4, resource: { buffer: frame.geometry.instances } },
-        viewInstanceWorldEntry(frame.geometry.instances),
         { binding: 5, resource: createNativeTextureView(frame.visibility) },
         { binding: 7, resource: createNativeTextureView(hdr) }
       ];

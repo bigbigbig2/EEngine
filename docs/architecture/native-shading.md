@@ -45,6 +45,8 @@ verifies:
 
 2026-11-16用户明确授权恢复B++前`ceb18015`稳定生产链：当前仍为原full-rate NativeSurface、直接像素planar SSSR Receiver与原Temporal Seed写域，保留既有SSSR固定Full/Low Trace、FSR3、VSM/AO/GI/Weather。B++历史合同不再约束生产ABI；本轮不是继续VRS或添加第二套owner，实际恢复与验证见[恢复记录](../implementation/EEngine_Bpp_Implementation_Plan_2026-11-16.md#production-recovery)。
 
+2026-11-16用户进一步终止实例Phase1及后续重构路线，按包含Phase0和森林遍历改进的`fa3879ee`恢复GpuScene source176B/identity16B、每执行域frame336B预计算及全部直接消费者。World/View拆分、QuerySource128和128B热行均不属于当前生产ABI；不得按已终止方案自动继续迁移。实际恢复范围与验证见[终止记录](../design/eengine-final-architecture-reconstruction-execution-plan-2026-11.md#phase1-terminated-restoration)。
+
 2026-10-14 起按用户方向先完善功能效果，再集中优化完整组合。V5 已落地实现继续使用，未完成的性能资格保留责任；不以旧性能计划先通过作为 AO、VT 等新功能的统一前置。长期目标仍为 GPU-Driven、WebGPU Native、AAA 画面与可持续扩展，低内存设备按实际能力与工作集分档；按2026-10-17用户要求，4GB不是复杂大场景或全部效果的质量承诺。
 
 ## 1. 唯一生产路径与职责

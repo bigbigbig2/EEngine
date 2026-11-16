@@ -10,6 +10,9 @@ verifies:
     - engine/src/gpu/GPUDescriptorCaches.ts
     - engine/src/render/SceneRefinement.ts
     - engine/src/render/FrameCoordinator.ts
+    - engine/src/gpu/GpuScene.ts
+    - engine/src/gpu/GpuFrameInstanceAbi.ts
+    - engine/src/render/ViewGeometryExecution.ts
     - engine/src/framegraph/FrameGraph.ts
     - engine/src/framegraph/GPUCommandContext.ts
     - engine/src/gpu/GPUBufferAllocator.ts
@@ -42,6 +45,8 @@ verifies:
 # Frame Runtime
 
 ## 当前源码接线
+
+2026-11-16：用户终止Phase1实例表示重构，恢复`fa3879ee`稳定生产闭包。GpuScene持有source176B/identity16B与活动槽，ViewGeometryExecution产生frame336B供当前域选择、光栅、Surface及Lighting消费；Query使用完整source/identity快照，不混用主相机可见集合。Phase1 World/View Arena、Clip/stamp专用表、QuerySource128及128B热缓存不属于当前生产链。保留Phase0资源账本、森林遍历分页/种子复用和实际group extent优化；当前恢复范围、成本限制与SSSR生产MASK检查未关闭项见[终止记录](../design/eengine-final-architecture-reconstruction-execution-plan-2026-11.md#phase1-terminated-restoration)。该路线后续Phase不推进。
 
 2026-11-05：FrameGraph scratch 在 command 编码期间独占，last-use 仅归还局部 alias 列表；
 `GPUCommandContext` 成功 submit 后一次归还共享 buffer/texture allocator，后续同队列提交无需

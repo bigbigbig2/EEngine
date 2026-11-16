@@ -1,4 +1,3 @@
-import { viewInstanceBindingsWgsl } from "../gpu/ViewInstanceAbi.js";
 import type { AmbientOcclusionConsumer } from "../render/ao/AmbientOcclusionSettings.js";
 import { NATIVE_SURFACE_DEBUG_MODE, NATIVE_SURFACE_DEBUG_SIGNAL } from "../debug/NativeSurfaceDebug.js";
 import { cloudLayoutEntries } from "../render/environment/CloudResources.js";
@@ -203,7 +202,7 @@ export function nativeSurfaceBindingGroups(
     uniform(0),
     read(1),
     read(2),
-    read(4), read(30),
+    read(4),
     texture(5, "uint"),
     {
       binding: 7,
@@ -792,12 +791,11 @@ export function nativeSurfaceWgsl(
         let rep_decoded = eengine_visibility_key_decode(rep_key);
         if rep_decoded.valid != 0u &&
             geometry_key_in_range(rep_decoded) {
-          let rep_slot = rep_decoded.instance_slot;
-          let rep_material = world_instance_material(rep_slot);
-          if rep_slot < view_instance_count() &&
-              view_instance_generation(rep_slot) == settings.dimensions.w &&
-              rep_material < native_material_count() {
-            let rep_entry = native_material_entry(rep_material);
+          let rep_work = geometry_resolve_work(rep_decoded, frame_instances[rep_decoded.instance_slot]);
+          if rep_work.instance_slot < arrayLength(&frame_instances) &&
+              frame_instances[rep_work.instance_slot].generation == settings.dimensions.w &&
+              rep_work.material_slot_or_range < native_material_count() {
+            let rep_entry = native_material_entry(rep_work.material_slot_or_range);
             if rep_entry.execution_bin == route.x${profile.finalPixel ? " && rep_entry.program_index != 0xffffffffu" : ""} {
               wg_representative_key = rep_key;
               wg_tile_broadcast = 1u;
@@ -837,12 +835,11 @@ ${sharedCachePopulate}
     let rep_decoded = eengine_visibility_key_decode(dense_key);
     if rep_decoded.valid != 0u &&
         geometry_key_in_range(rep_decoded) {
-      let rep_slot = rep_decoded.instance_slot;
-          let rep_material = world_instance_material(rep_slot);
-      if rep_slot < view_instance_count() &&
-          view_instance_generation(rep_slot) == settings.dimensions.w &&
-          rep_material < native_material_count() {
-        let rep_entry = native_material_entry(rep_material);
+      let rep_work = geometry_resolve_work(rep_decoded, frame_instances[rep_decoded.instance_slot]);
+      if rep_work.instance_slot < arrayLength(&frame_instances) &&
+          frame_instances[rep_work.instance_slot].generation == settings.dimensions.w &&
+          rep_work.material_slot_or_range < native_material_count() {
+        let rep_entry = native_material_entry(rep_work.material_slot_or_range);
         if rep_entry.execution_bin == route.x${profile.finalPixel ? " && rep_entry.program_index != 0xffffffffu" : ""} {
           wg_representative_key = dense_key;
           wg_tile_broadcast = 1u;
@@ -940,7 +937,7 @@ struct NativeSurfaceSettings {
 @group(0) @binding(0) var<uniform> settings: NativeSurfaceSettings;
 @group(0) @binding(1) var<storage, read> geometry_frame: ViewClusterQueueRead;
 @group(0) @binding(2) var<storage, read> source_heap: array<u32>;
-${viewInstanceBindingsWgsl("frame_instances",0,4)}
+@group(0) @binding(4) var<storage, read> frame_instances: array<EEngineFrameInstanceRecord>;
 @group(0) @binding(5) var visibility: texture_2d<u32>;
 @group(0) @binding(7) var hdr: texture_storage_2d<rgba16float, write>;
 ${
@@ -1011,12 +1008,13 @@ fn native_recover_winner(key: vec2u) -> NativeWinner {
   if (!geometry_key_in_range(decoded)) {
     return result;
   }
-  if (view_instance_generation(decoded.instance_slot) != settings.dimensions.w) {
+  let work = geometry_resolve_work(decoded, frame_instances[decoded.instance_slot]);
+  if (work.instance_slot >= arrayLength(&frame_instances)) {
     return result;
   }
-  let instance_slot = decoded.instance_slot;
-  let work = geometry_resolve_fields(decoded, world_instance_geometry(instance_slot),
-    world_instance_material(instance_slot), world_instance_flags(instance_slot));
+  if (frame_instances[work.instance_slot].generation != settings.dimensions.w) {
+    return result;
+  }
   let slot = work.material_slot_or_range;
   if (slot >= native_material_count()) {
     return result;
@@ -1025,12 +1023,10 @@ fn native_recover_winner(key: vec2u) -> NativeWinner {
   if (entry.execution_bin != route.x${profile.finalPixel ? " || entry.program_index == 0xffffffffu" : ""}) {
     return result;
   }
+  let instance = frame_instances[work.instance_slot];
   result.work = work;
   result.entry = entry;
-  ${streamed ? `result.setup = native_geometry_setup_values(decoded, work, work.packed_raster_flags,
-    world_instance_model(instance_slot), view_instance_clip(instance_slot));` : `let instance = view_instance_load(instance_slot);
-  result.instance_source = instance.source;
-  result.corners = geometry_complete_resolved(decoded, work, instance);`}
+  ${streamed ? "result.setup = native_geometry_setup(decoded, work, instance);" : "result.instance_source = instance.source;\n  result.corners = geometry_complete_resolved(decoded, work, instance);"}
   result.valid = true;
   return result;
 }
@@ -1081,7 +1077,7 @@ ${
   ${
     streamed && profile.finalPixel
       ? `{
-    let instance_source = world_instance_source(work.instance_slot);
+    let instance_source = frame_instances[work.instance_slot].source;
     ${seedSurfaceBlock}
   }`
       : ""

@@ -17,8 +17,7 @@ import { DirectionalLight } from "../../.test-dist/light/DirectionalLight.js";
 import { PerspectiveCamera } from "../../.test-dist/camera/PerspectiveCamera.js";
 import { decodeFloat16 } from "../../.test-dist/core/Float16.js";
 import { GPU_INSTANCE_FLAGS, GPU_INSTANCE_RECORD_OFFSETS } from "../../.test-dist/gpu/GpuInstanceAbi.js";
-import { WORLD_INSTANCE_STRIDE, WORLD_INSTANCE_HEADER_BYTES } from "../../.test-dist/gpu/WorldInstanceAbi.js";
-import { viewInstanceWorld } from "../../.test-dist/gpu/WorldInstanceArena.js";
+import { GPU_FRAME_INSTANCE_STRIDE } from "../../.test-dist/gpu/GpuFrameInstanceAbi.js";
 import { decodeVisibilityKey } from "../../.test-dist/gpu/GpuVisibilityKeyAbi.js";
 import {
   beginRendererCapture,
@@ -302,8 +301,7 @@ export async function runCase({
     const keyPitch = Math.ceil((frame.width * 8) / 256) * 256;
     const hdr = make(hdrPitch * frame.height),
       winner = make(keyPitch * frame.height);
-    const world = viewInstanceWorld(frame.geometry.instances);
-    const instances = make(world.size);
+    const instances = make(frame.geometry.instances.size);
     encoder.copyTextureToBuffer({ texture: frame.output }, { buffer: hdr, bytesPerRow: hdrPitch }, [
       frame.width,
       frame.height
@@ -312,7 +310,7 @@ export async function runCase({
       frame.width,
       frame.height
     ]);
-    encoder.copyBufferToBuffer(world, 0, instances, 0, instances.size);
+    encoder.copyBufferToBuffer(frame.geometry.instances, 0, instances, 0, instances.size);
     clusterInspection?.encode(encoder, frame.lightingEntries);
     let reference = null;
     if (referenceSurface) {
@@ -420,8 +418,8 @@ export async function runCase({
       const decoded = decodeVisibilityKey([winner[offset], winner[offset + 1]]);
       check(decoded.kind !== "invalid", "Actual Surface emitted an invalid ABI5 winner");
       if (decoded.kind === "empty") return null;
-      const row = (WORLD_INSTANCE_HEADER_BYTES + decoded.instanceSlot * WORLD_INSTANCE_STRIDE) / 4;
-      check(row + WORLD_INSTANCE_STRIDE / 4 <= instanceWords.length, "Winner instance is out of range");
+      const row = (decoded.instanceSlot * GPU_FRAME_INSTANCE_STRIDE) / 4;
+      check(row + GPU_FRAME_INSTANCE_STRIDE / 4 <= instanceWords.length, "Winner instance is out of range");
       return {
         instance: decoded.instanceSlot,
         material: instanceWords[row + GPU_INSTANCE_RECORD_OFFSETS.material_handle / 4]

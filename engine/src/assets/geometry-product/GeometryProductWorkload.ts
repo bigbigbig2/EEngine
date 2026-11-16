@@ -10,7 +10,7 @@ import {
   OEGPACK_V4_HIERARCHY_STRIDE
 } from "../GeometryAbiV4.js";
 import { assertGeometryProductDescriptorV1, type GeometryProductDescriptorV1 } from "./GeometryProductV1.js";
-import { viewInstanceLayout } from "../../gpu/ViewInstanceAbi.js";
+import { GPU_FRAME_INSTANCE_STRIDE } from "../../gpu/GpuFrameInstanceAbi.js";
 
 export interface GeometryProductAssetWorkload {
   readonly maxDepth: number;
@@ -176,7 +176,7 @@ export function checkedGeometryWorkCount(value: number, label: string): number {
 export function validateGeometryProductSceneWorkLimits(_work: GeometryProductSceneWorkload,
   instanceCount: number, limits: Pick<GPUSupportedLimits,
     "maxBufferSize" | "maxStorageBufferBindingSize" | "maxComputeWorkgroupsPerDimension">): void {
-  const bytes = viewInstanceLayout(Math.max(1, instanceCount)).bytes;
+  const bytes = Math.max(1, instanceCount) * GPU_FRAME_INSTANCE_STRIDE;
   if (bytes > Math.min(limits.maxBufferSize, limits.maxStorageBufferBindingSize) ||
       Math.ceil(instanceCount / 64) > limits.maxComputeWorkgroupsPerDimension ** 2) {
     throw new RangeError("Geometry instance snapshot exceeds negotiated device limits");

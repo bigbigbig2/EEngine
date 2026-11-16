@@ -1,8 +1,7 @@
-import { viewInstanceBindingsWgsl } from "../gpu/ViewInstanceAbi.js";
 import { nativeCoverageEvaluationWgsl } from "./native_coverage.js";
 import type { NativeMaterialProgram } from "./native_material.js";
 import { GPU_INSTANCE_RECORD_WGSL } from "../gpu/GpuInstanceAbi.js";
-import { VIEW_INSTANCE_VALUE_WGSL } from "../gpu/ViewInstanceAbi.js";
+import { GPU_FRAME_INSTANCE_WGSL } from "../gpu/GpuFrameInstanceAbi.js";
 import { VIEW_GEOMETRY_WGSL } from "../gpu/ViewGeometryAbi.js";
 import { RESIDENT_GEOMETRY_WGSL, residentGeometryBanks } from "./resident_geometry.js";
 import { NATIVE_RASTER_DIRECTORY_WGSL } from "../gpu/GpuNativeMaterialPublication.js";
@@ -127,7 +126,7 @@ export function nativePacketVisibilityShader(
   const source = /* wgsl */ `
 ${provoking ? "" : "enable primitive_index;"}
 ${GPU_INSTANCE_RECORD_WGSL}
-${VIEW_INSTANCE_VALUE_WGSL}
+${GPU_FRAME_INSTANCE_WGSL}
 ${VIEW_GEOMETRY_WGSL}
 ${NATIVE_RASTER_DIRECTORY_WGSL}
 ${residentGeometryBanks(0, 7, banks)}
@@ -142,7 +141,7 @@ struct NativeVisibilityView {
 @group(0) @binding(0) var<storage, read> packet: array<u32>;
 @group(0) @binding(1) var<storage, read> refs: ViewClusterQueueRead;
 @group(0) @binding(2) var<storage, read> resident_heap: array<u32>;
-${viewInstanceBindingsWgsl("frame_instances",0,3)}
+@group(0) @binding(3) var<storage, read> frame_instances: array<EEngineFrameInstanceRecord>;
 @group(0) @binding(4) var<uniform> view: NativeVisibilityView;
 @group(0) @binding(5) var<uniform> route: vec4u;
 @group(0) @binding(6) var<storage, read> packet_control: array<u32>;
@@ -177,7 +176,7 @@ fn native_visibility_vertex(@builtin(vertex_index) vertex: u32) -> NativeVisibil
   var output: NativeVisibilityVertex;
   let alias_index = vertex & 255u;
   let cluster_ref = refs.refs[vertex >> 8u];
-  let instance = view_instance_load(cluster_ref.instance_slot);
+  let instance = frame_instances[cluster_ref.instance_slot];
   raster_cluster = resident_cluster_read(&resident_heap, cluster_ref.descriptor_slot);
   let local_vertex = ${provoking ? "resident_heap[raster_cluster.topology + 2u + alias_index]" : "alias_index"};
   output.position = instance.object_to_clip * vec4f(resident_position(raster_cluster, local_vertex), 1.0);
@@ -277,7 +276,6 @@ fn native_visibility_fragment(fragment: NativeVisibilityVertex${provoking ? "" :
     buffer: { type: "uniform", minBindingSize: size }
   });
   const geometry: GPUBindGroupLayoutEntry[] = [
-    read(30, forward ? 3 : 1),
     read(0, provoking ? 1 : 3),
     read(1, 1),
     read(2, 1),

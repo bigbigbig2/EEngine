@@ -1,6 +1,5 @@
-import { viewInstanceBindingsWgsl } from "../gpu/ViewInstanceAbi.js";
 import { GPU_INSTANCE_RECORD_WGSL, GPU_INSTANCE_FLAGS } from "../gpu/GpuInstanceAbi.js";
-import { VIEW_INSTANCE_VALUE_WGSL } from "../gpu/ViewInstanceAbi.js";
+import { GPU_FRAME_INSTANCE_WGSL } from "../gpu/GpuFrameInstanceAbi.js";
 import { VIEW_GEOMETRY_WGSL, viewGeometryWideCounterAdd } from "../gpu/ViewGeometryAbi.js";
 import { RESIDENT_GEOMETRY_WGSL, residentGeometryBanks } from "./resident_geometry.js";
 import { NATIVE_RASTER_DIRECTORY_WGSL } from "../gpu/GpuNativeMaterialPublication.js";
@@ -11,7 +10,7 @@ import { NATIVE_RASTER_DIRECTORY_WGSL } from "../gpu/GpuNativeMaterialPublicatio
 export function viewGeometryPacketWgsl(banks: number, provoking: boolean): string {
   return /* wgsl */ `
 ${GPU_INSTANCE_RECORD_WGSL}
-${VIEW_INSTANCE_VALUE_WGSL}
+${GPU_FRAME_INSTANCE_WGSL}
 ${VIEW_GEOMETRY_WGSL}
 ${NATIVE_RASTER_DIRECTORY_WGSL}
 ${residentGeometryBanks(0, 7, banks)}
@@ -25,7 +24,7 @@ struct PacketSettings {
 @group(0) @binding(0) var<uniform> settings: PacketSettings;
 @group(0) @binding(1) var<storage, read_write> source: ViewClusterQueue;
 @group(0) @binding(2) var<storage, read> resident_heap: array<u32>;
-${viewInstanceBindingsWgsl("instances",0,3)}
+@group(0) @binding(3) var<storage, read> instances: array<EEngineFrameInstanceRecord>;
 @group(0) @binding(4) var<storage, read> materials: array<NativeRasterDirectoryEntry>;
 @group(0) @binding(5) var<storage, read_write> packet: array<u32>;
 // 16-word header, then 12 words/bin: certified V/T, V/T base, actual V/T,
@@ -39,13 +38,11 @@ var<workgroup> triangle_base: u32;
 var<workgroup> task_valid: u32;
 
 fn packet_bin(cluster_ref: ViewClusterRef) -> u32 {
-  let slot = cluster_ref.instance_slot;
-  if slot >= world_instance_count() || view_instance_generation(slot) != settings.capacity.w { return 0xffffffffu; }
-  let handle = world_instance_material(slot);
-  if handle >= arrayLength(&materials) { return 0xffffffffu; }
-  let material = materials[handle];
+  let instance = instances[cluster_ref.instance_slot];
+  if instance.generation != settings.capacity.w || instance.source.material_handle >= arrayLength(&materials) { return 0xffffffffu; }
+  let material = materials[instance.source.material_handle];
   if material.valid == 0u || material.raster_class >= settings.capacity.y / 2u { return 0xffffffffu; }
-  return material.raster_class * 2u + select(0u, 1u, (world_instance_flags(slot) & ${GPU_INSTANCE_FLAGS.DoubleSided}u) != 0u);
+  return material.raster_class * 2u + select(0u, 1u, (instance.source.flags & ${GPU_INSTANCE_FLAGS.DoubleSided}u) != 0u);
 }
 fn packet_alias_vertex(cluster: ResidentCluster, alias_index: u32) -> u32 {
   ${provoking ? "return resident_heap[cluster.topology + 2u + alias_index];" : "return alias_index;"}
@@ -158,6 +155,7 @@ fn emit_indexed_packet(@builtin(workgroup_id) group: vec3u,
   if workgroupUniformLoad(&task_valid) == 0u { return; }
   let cluster_ref = source.refs[index];
   let cluster = resident_cluster_read(&resident_heap, cluster_ref.descriptor_slot);
+  let instance = instances[cluster_ref.instance_slot];
   let bin = packet_bin(cluster_ref);
   let triangles = (cluster.counts >> 8u) & 255u;
   if lane == 0u {
@@ -178,7 +176,7 @@ fn emit_indexed_packet(@builtin(workgroup_id) group: vec3u,
   let base = workgroupUniformLoad(&triangle_base);
   let vertices = cluster.counts & 255u;
   let alias_count = ${provoking ? "resident_heap[cluster.topology]" : "vertices"};
-  let mirror = world_instance_normal(cluster_ref.instance_slot, false, 0u).w < 0.0;
+  let mirror = instance.normal_x.w < 0.0;
   for (var primitive = lane; primitive < triangles; primitive += 64u) {
     let aliases = packet_alias_triangle(cluster, primitive);
     if any(aliases >= vec3u(alias_count)) || any(vec3u(

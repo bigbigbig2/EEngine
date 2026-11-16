@@ -1,4 +1,3 @@
-import { geometryQuerySourceReaderWgsl } from "./GeometryQuerySourceAbi.js";
 import { beginNativeComputePass } from "../devtools/NativeScopes.js";
 import { PipelineCompilationQueue } from "./PipelineCompilationQueue.js";
 import { GPU_INSTANCE_FLAGS, GPU_INSTANCE_RECORD_WGSL } from "./GpuInstanceAbi.js";
@@ -71,7 +70,7 @@ export class GeometryQueryCoverage {
       const module = device.createShaderModule({ label: "Geometry/query coverage", code: /* wgsl */ `
 ${GPU_INSTANCE_RECORD_WGSL}
 ${GEOMETRY_QUERY_DOMAIN_WGSL}
-${geometryQuerySourceReaderWgsl("source",0,0)}
+@group(0) @binding(0) var<storage, read> source: array<EEngineInstanceRecord>;
 struct AssetCoverage {
   identity: vec4u,
   low: vec4f,
@@ -85,7 +84,7 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
   if (id.x >= atomicLoad(&status[2])) {
     return;
   }
-  let instance = query_source_load(id.x);
+  let instance = source[id.x];
   let domain_low = bitcast<vec4f>(vec4u(atomicLoad(&status[4]), atomicLoad(&status[5]),
     atomicLoad(&status[6]), atomicLoad(&status[7])));
   let domain_high = bitcast<vec4f>(vec4u(atomicLoad(&status[8]), atomicLoad(&status[9]),

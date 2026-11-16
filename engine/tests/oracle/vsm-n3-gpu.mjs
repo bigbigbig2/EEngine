@@ -6,7 +6,7 @@ import { negotiateVsmCapabilities } from "../../.test-dist/render/vsm/VsmCapabil
 import { VSM_DEFAULT_SETTINGS } from "../../.test-dist/render/vsm/VsmSettings.js";
 import { FrameGraph, FrameGraphContext } from "../../.test-dist/framegraph/FrameGraph.js";
 import { vsmExecutionTilesWgsl } from "../../.test-dist/shaders/vsm_execution_tiles.js";
-import { packWorldViewFixture, registerWorldViewFixture } from "./world-view-instance-fixture.mjs";
+import { GPU_FRAME_INSTANCE_STRIDE, GPU_FRAME_INSTANCE_OFFSETS } from "../../.test-dist/gpu/GpuFrameInstanceAbi.js";
 import { GPU_INSTANCE_RECORD_STRIDE } from "../../.test-dist/gpu/GpuInstanceAbi.js";
 import { VIEW_GEOMETRY_CONTROL_BYTES } from "../../.test-dist/gpu/ViewGeometryAbi.js";
 import { packNativeTemporalSeedView } from "../../.test-dist/gpu/FinalPixelAbi.js";
@@ -77,14 +77,16 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
     work[2] = generation;
     const completion = buffer(work);
     const source = new Uint32Array(slots * GPU_INSTANCE_RECORD_STRIDE / 4);
+    const instances = new Uint32Array(slots * GPU_FRAME_INSTANCE_STRIDE / 4);
     for (let slot = 0; slot < slots; slot++) {
       const sourceWord = slot * GPU_INSTANCE_RECORD_STRIDE / 4;
       source[sourceWord + 1] = slot;
       source[sourceWord + 2] = slot === 4 ? 1 : slot === 5 ? 69 | (4 << 8) : 5 | (4 << 8);
+      const frameWord = slot * GPU_FRAME_INSTANCE_STRIDE / 4;
+      instances.set(source.subarray(sourceWord, sourceWord + GPU_INSTANCE_RECORD_STRIDE / 4), frameWord);
+      instances[frameWord + GPU_FRAME_INSTANCE_OFFSETS.generation / 4] = generation;
     }
-    const packed = packWorldViewFixture(source,generation);
-    const sourceBuffer = buffer(packed.world), frameBuffer = buffer(packed.view);
-    registerWorldViewFixture(sourceBuffer,frameBuffer,slots);
+    const sourceBuffer = buffer(source), frameBuffer = buffer(instances);
     const camera = new Float32Array(156);
     camera.set(identity.map((value, index) => index === 0 || index === 5 ? value * 48 : value), 112);
     const cameraBuffer = buffer(camera, GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST);

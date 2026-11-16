@@ -1,5 +1,8 @@
 import { NativeExecutionBins } from "../../.test-dist/render/surface/NativeExecutionBins.js";
-import { packWorldViewFixture, registerWorldViewFixture } from "./world-view-instance-fixture.mjs";
+import {
+  GPU_FRAME_INSTANCE_STRIDE,
+  GPU_FRAME_INSTANCE_OFFSETS
+} from "../../.test-dist/gpu/GpuFrameInstanceAbi.js";
 import {
   VIEW_GEOMETRY_CONTROL_BYTES,
   VIEW_CLUSTER_REF_BYTES
@@ -71,9 +74,10 @@ export async function runNativeExecutionBinsGpuOracle(device) {
       // though pixel classification reads only the control header.
       const work = new Uint32Array((VIEW_GEOMETRY_CONTROL_BYTES + VIEW_CLUSTER_REF_BYTES) / 4);
       work[2] = generation;
-      const instances = new Uint32Array(slots * 44);
+      const instances = new Uint32Array(slots * GPU_FRAME_INSTANCE_STRIDE / 4);
       for (let slot = 0; slot < slots; slot++) {
-        const at = slot * 44;
+        const at = slot * GPU_FRAME_INSTANCE_STRIDE / 4;
+        instances[at + GPU_FRAME_INSTANCE_OFFSETS.generation / 4] = generation;
         instances[at + 1] = slot;
       }
       const directory = new Uint32Array(slots * 8);
@@ -83,7 +87,7 @@ export async function runNativeExecutionBinsGpuOracle(device) {
       }
       if (fixture.malformed) {
         directory[(slots - 2) * 8 + 3] = 0xffffffff;
-        instances[(slots - 1) * 44 + 1] = slots + 3;
+        instances[(slots - 1) * GPU_FRAME_INSTANCE_STRIDE / 4 + 1] = slots + 3;
       }
       const keys = new Uint32Array(pixels * 2).fill(0xffffffff);
       const expected = new Int32Array(pixels).fill(-1);
@@ -113,14 +117,10 @@ export async function runNativeExecutionBinsGpuOracle(device) {
       });
       resources.push(visibility);
       device.queue.writeTexture({ texture: visibility }, keys, { bytesPerRow: width * 8 }, [width, height]);
-      const packed = packWorldViewFixture(instances, generation);
-      const world = buffer(packed.world, GPUBufferUsage.STORAGE);
-      const frameInstances = buffer(packed.view, GPUBufferUsage.STORAGE);
-      registerWorldViewFixture(world, frameInstances, slots);
       const inputs = {
         visibility: visibility.createView(),
         meshletWork: buffer(work, GPUBufferUsage.STORAGE),
-        frameInstances,
+        frameInstances: buffer(instances, GPUBufferUsage.STORAGE),
         materialDirectory: buffer(
           new Uint32Array([4, slots, 4 + slots * 8, 0, ...directory]),
           GPUBufferUsage.STORAGE

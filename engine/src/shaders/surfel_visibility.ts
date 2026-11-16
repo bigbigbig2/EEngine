@@ -1,4 +1,3 @@
-import { viewInstanceBindingsWgsl } from "../gpu/ViewInstanceAbi.js";
 import { surfaceGeometryCompletionWgsl } from "./surface_geometry_completion.js";
 import { PRIMARY_SURFACE_POSITION_WGSL } from "./native_resolved_position.js";
 
@@ -23,7 +22,7 @@ struct SurfelVisibilityFrame {
 @group(0) @binding(0) var<uniform> settings: SurfelVisibilityFrame;
 @group(0) @binding(1) var<storage, read> geometry_frame: ViewClusterQueueRead;
 @group(0) @binding(2) var<storage, read> source_heap: array<u32>;
-${viewInstanceBindingsWgsl("frame_instances",0,4)}
+@group(0) @binding(4) var<storage, read> frame_instances: array<EEngineFrameInstanceRecord>;
 @group(0) @binding(5) var visibility: texture_2d<u32>;
 @group(0) @binding(6) var<storage, read> visibility_identity: array<u32>;
 @group(0) @binding(8) var<storage, read> product_bank_0: array<u32>;
@@ -51,8 +50,11 @@ struct SurfelReceiver {
       !geometry_key_in_range(decoded)) {
     return receiver;
   }
-  let instance = view_instance_load(decoded.instance_slot);
-  let work = geometry_resolve_source(decoded, instance.source);
+  let work = geometry_resolve_work(decoded, frame_instances[decoded.instance_slot]);
+  if (work.instance_slot >= arrayLength(&frame_instances)) {
+    return receiver;
+  }
+  let instance = frame_instances[work.instance_slot];
   if (instance.generation != settings.dimensions.w || !eengine_instance_active(instance.source) ||
       work.geometry_slot != instance.source.geometry_record_index ||
       work.material_slot_or_range != instance.source.material_handle) {

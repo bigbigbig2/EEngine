@@ -7,8 +7,7 @@ import { StandardMaterial } from "../../.test-dist/material/StandardMaterial.js"
 import { DrawSide, TransparencyMode } from "../../.test-dist/material/enums.js";
 import { PerspectiveCamera } from "../../.test-dist/camera/PerspectiveCamera.js";
 import { decodeFloat16 } from "../../.test-dist/core/Float16.js";
-import { WORLD_INSTANCE_STRIDE, WORLD_INSTANCE_HEADER_BYTES, WORLD_INSTANCE_OFFSETS as WORLD } from "../../.test-dist/gpu/WorldInstanceAbi.js";
-import { viewInstanceWorld } from "../../.test-dist/gpu/WorldInstanceArena.js";
+import { GPU_FRAME_INSTANCE_STRIDE, GPU_FRAME_INSTANCE_OFFSETS as FRAME } from "../../.test-dist/gpu/GpuFrameInstanceAbi.js";
 import { evaluationImageKernels } from "./texture-fixture.mjs";
 
 /** Independent original-source raster. Reference never reads cooked geometry or
@@ -119,9 +118,6 @@ async function runCoverage(clusterRecovery, rejectPressure = false) {
       encoder.copyBufferToBuffer(execution.refs, 0, read.control, 0, 64); capture.read = read;
       read.instances = buffer(execution.instances.size, GPUBufferUsage.COPY_DST | GPUBufferUsage.MAP_READ);
       encoder.copyBufferToBuffer(execution.instances, 0, read.instances, 0, read.instances.size);
-      const world = viewInstanceWorld(execution.instances);
-      read.world = buffer(world.size, GPUBufferUsage.COPY_DST | GPUBufferUsage.MAP_READ);
-      encoder.copyBufferToBuffer(world, 0, read.world, 0, world.size);
     };
     await renderer.prepare(scene);
     const samples = [];
@@ -154,20 +150,18 @@ async function runCoverage(clusterRecovery, rejectPressure = false) {
         assert.equal(control[15], control[5] * 4,
           "each selected source quad contributes exactly four logical resident vertices");
       }
-      const frozen = new Uint32Array(data.instances);
-      const world = new DataView(data.world);
+      const frozen = new DataView(data.instances);
       const slots = renderer.graphics.gpu_scene.domain(renderer.graphics.render_world.runtime(scene).instanceHandle).physicalSlots;
       for (let i = 0; i < matrices.length; i++) {
-        const at = WORLD_INSTANCE_HEADER_BYTES + slots[i] * WORLD_INSTANCE_STRIDE, matrix = matrices[i];
-        assert.equal(frozen[frozen[2] + slots[i]], frozen[4], "active slot receives the direct projection stamp");
-        const expected = [matrix[5], 0, 0, matrix[0] * matrix[5], 0, matrix[0], 0, 0];
+        const at = slots[i] * GPU_FRAME_INSTANCE_STRIDE, matrix = matrices[i];
+        assert.equal(frozen.getUint32(at + FRAME.generation, true), control[2]);
+        const expected = [matrix[5], 0, 0, matrix[0] * matrix[5], 0, matrix[0], 0];
         for (let component = 0; component < expected.length; component++) {
-          assert.ok(Math.abs(world.getFloat32(at + WORLD.normal + component * 4, true) - expected[component]) < 1e-6,
+          assert.ok(Math.abs(frozen.getFloat32(at + FRAME.normalX + component * 4, true) - expected[component]) < 1e-6,
             "frozen cofactor and determinant retain signed nonuniform source transforms");
         }
-        assert.ok(Math.abs(world.getFloat32(at + WORLD.normal + 40, true) - matrix[0] * matrix[5]) < 1e-6);
+        assert.ok(Math.abs(frozen.getFloat32(at + FRAME.normalZ + 8, true) - matrix[0] * matrix[5]) < 1e-6);
       }
-      assert.equal(frozen[4], control[2]);
       let pixels = 0, missing = 0, extra = 0, maximumDepthError = 0;
       for (let i = 0; i < source.length; i++) {
         missing += Number(source[i] > 0 && depth[i] === 0); extra += Number(depth[i] > 0 && source[i] === 0);

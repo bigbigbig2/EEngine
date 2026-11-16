@@ -83,6 +83,7 @@ export class GeometryQueryTransforms {
         layout: pipeline.getBindGroupLayout(0),
         entries: [
           { binding: 0, resource: { buffer: source.sourceSnapshot } },
+          { binding: 1, resource: { buffer: source.identitySnapshot } },
           { binding: 2, resource: { buffer: records } },
           { binding: 3, resource: { buffer: bounds } }
         ]
