@@ -3,6 +3,8 @@ id: porting/renderer
 state: current
 verifies:
   files:
+    - engine/tests/oracle/view-geometry-group-extent-gpu.mjs
+    - tools/pine-forest-pipeline/results-2026-11-16/gpu-geometry-cost.json
     - engine/src/render/GeometryTraversalPlanPages.ts
     - engine/src/render/GeometryTraversalPlan.ts
     - engine/tests/contract/geometry-traversal-plan-pages.test.mjs
@@ -3360,3 +3362,5 @@ B++ Q1 PBR重设计（2026-11-16，仅Reference/诊断，无新production adopti
 
 
 森林遍历计划存储（2026-11-16，Existing local algorithm reuse / Local storage integration）：以仓库 `90b19b3c` 的 `GeometryTraversalPlan::geometryTraversalPlan` 与 `GeometryTraversalCertificateBuilder::prove` 为语义基线，保留完整空间种子、互补DAG上界、缺页需求、保守frustum/metric、队列与u32溢出检查；本地 `GeometryTraversalPlanPages` 仅按实例分块重用该planner、typed seeds和脏页上传，`ViewGeometryExecution`同一owner消费。无新GPU算法、外部port或adoption升级；证明值相同不重复分配，abort后按原view revision失效。13合同与完整森林同机位/返回/释放结果见[森林计划修正](../implementation/pine-forest-eengine-execution-2026-11.md#pine-traversal-plan-pages)。
+
+森林GPU实际group长度（2026-11-16，Existing local kernel reuse / Local loop bounds）：以仓库 `39a51597` 的 `viewGeometrySelectionWgsl::select_groups` 为完整语义来源，保留64-lane／8-task合作、原group/cluster选择、projective SSE、HZB拒绝／恢复、fail-open、原子发布、完整barrier及错误状态。仅将keep产生／消费、rank、恢复计数与ref输出的128槽容量扫描统一限制到已验证的真实group count，不改ABI、内存、packet预算或Exact消费者；不是新外部算法移植。另一个count阶段预留triangle offset的Local候选因全场收益不足已撤出，无production桥。独立身份／容量／源raster及完整森林配对证据见[森林GPU成本](../implementation/pine-forest-eengine-execution-2026-11.md#pine-gpu-packet-cost)。

@@ -284,6 +284,14 @@ export const oracles = Object.freeze([
       "Independent full queue/packet patterned refs, empty windows and complete bounded-copy tails."
   }),
   Object.freeze({
+    name: "view-geometry-group-extent",
+    file: "engine/tests/oracle/view-geometry-group-extent-gpu.mjs",
+    url: "/engine/tests/oracle/view-geometry-group-extent-gpu.mjs",
+    entry: "runViewGeometryGroupExtentGpuOracle",
+    requiredLimits: { maxStorageBuffersPerShaderStage: 16 },
+    description: "Exact task x cluster identities for 1..128-cluster groups, inactive tails, malformed extents and retry."
+  }),
+  Object.freeze({
     name: "view-geometry-coverage",
     file: "engine/tests/oracle/view-geometry-coverage-gpu.mjs",
     url: "/engine/tests/oracle/view-geometry-coverage-gpu.mjs",
@@ -1194,7 +1202,7 @@ export const oracles = Object.freeze([
     file: "engine/tests/oracle/view-geometry-packet-gpu.mjs",
     url: "/engine/tests/oracle/view-geometry-packet-gpu.mjs",
     entry: "runViewGeometryPacketGpuOracle",
-    requiredLimits: { maxStorageBuffersPerShaderStage: 10 },
+    requiredLimits: { maxStorageBuffersPerShaderStage: 11 },
     description:
       "Production indexed packets, both topology profiles, exact counts, mirrored identity and stale-input rejection."
   }),

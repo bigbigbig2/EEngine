@@ -9,7 +9,8 @@ import { geometryProvokingTopology } from "../../.test-dist/assets/codec/Geometr
  * Covers both profiles, original primitive identity, mirror order, exact counts,
  * all bins and rejection of an entire packet with stale frozen input. */
 export async function runViewGeometryPacketGpuOracle(device) {
-  const counts = [1, 32, 33, 64, 65, 96, 128, 7];
+  const triangleCounts = [1, 32, 33, 64, 65, 96, 128, 7];
+  const counts = Array.from({ length: 128 }, (_, index) => triangleCounts[index % triangleCounts.length]);
   const results = [];
   for (const provoking of [false, true]) {
     const resources = [];
@@ -24,7 +25,7 @@ export async function runViewGeometryPacketGpuOracle(device) {
       GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST | GPUBufferUsage.COPY_SRC, label);
     try {
       const plan = viewGeometryCapacity(128, 4, provoking);
-      const descriptors = new Uint32Array(8192);
+      const descriptors = new Uint32Array(65536);
       descriptors[0] = counts.length + 1;
       let tail = (counts.length + 1) * 20;
       const topologies = [];
@@ -70,7 +71,12 @@ export async function runViewGeometryPacketGpuOracle(device) {
       const settings = buffer(new Uint32Array([128, 4, 65535, 7,
         plan.indexWord, plan.primitiveWord, 0, 0]),
       GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST, "Oracle/packet limits");
-      const args = buffer(32, GPUBufferUsage.INDIRECT | GPUBufferUsage.COPY_DST, "Oracle/immutable indirect");
+      const args = buffer(48, GPUBufferUsage.INDIRECT | GPUBufferUsage.STORAGE, "Oracle/immutable indirect");
+      const dispatchLayout = device.createBindGroupLayout({ entries: [
+        { binding: 0, visibility: 4, buffer: { type: "storage" } }
+      ] });
+      const dispatchGroup = device.createBindGroup({ layout: dispatchLayout,
+        entries: [{ binding: 0, resource: { buffer: args } }] });
       const layout = device.createBindGroupLayout({ entries: [
         { binding: 0, visibility: 4, buffer: { type: "uniform" } },
         ...[1, 2, 3, 4, 5, 6, 7, 8, 9, 10].map((binding) => ({ binding, visibility: 4,
@@ -82,23 +88,26 @@ export async function runViewGeometryPacketGpuOracle(device) {
       const module = device.createShaderModule({ code: viewGeometryPacketWgsl(4, provoking) });
       const entries = ["prepare_packet_dispatch", "count_packet_bins", "prefix_packet_bins", "emit_indexed_packet", "finalize_packet"];
       const pipelines = await Promise.all(entries.map((entryPoint) => device.createComputePipelineAsync({
-        layout: device.createPipelineLayout({ bindGroupLayouts: [layout] }), compute: { module, entryPoint }
+        layout: device.createPipelineLayout({ bindGroupLayouts:
+          entryPoint === "prepare_packet_dispatch" ? [layout, dispatchLayout] : [layout] }),
+        compute: { module, entryPoint }
       })));
       const read = buffer(plan.controlBytes + plan.payloadBytes + 64,
         GPUBufferUsage.COPY_DST | GPUBufferUsage.MAP_READ, "Oracle/exact output inspection");
       const run = async () => {
         const encoder = device.createCommandEncoder();
-        encoder.clearBuffer(control);
+        const pass = encoder.beginComputePass();
         for (let stage = 0; stage < pipelines.length; stage++) {
-          if (stage === 1) encoder.copyBufferToBuffer(control, 32, args, 0, 32);
-          const pass = encoder.beginComputePass();
           pass.setPipeline(pipelines[stage]);
           pass.setBindGroup(0, group);
-          if (stage === 1) pass.dispatchWorkgroupsIndirect(args, 0);
-          else if (stage === 3) pass.dispatchWorkgroupsIndirect(args, 16);
-          else pass.dispatchWorkgroups(1);
-          pass.end();
+          if (stage === 0) {
+            pass.setBindGroup(1, dispatchGroup);
+            pass.dispatchWorkgroups(1);
+          } else {
+            pass.dispatchWorkgroupsIndirect(args, stage === 1 ? 12 : stage === 3 ? 28 : 0);
+          }
         }
+        pass.end();
         encoder.copyBufferToBuffer(control, 0, read, 0, plan.controlBytes);
         encoder.copyBufferToBuffer(payload, 0, read, plan.controlBytes, plan.payloadBytes);
         encoder.copyBufferToBuffer(source, 0, read, plan.controlBytes + plan.payloadBytes, 64);
@@ -141,12 +150,36 @@ export async function runViewGeometryPacketGpuOracle(device) {
         }
       }
       assert.equal(inspected.size, counts.reduce((sum, count) => sum + count, 0));
+      // Reuse the same dirty buffers across full -> partial tile -> empty ->
+      // stale -> retry. Old payload/index tails must never be consumed.
+      for (const count of [65, 7, 0]) {
+        device.queue.writeBuffer(source, 0, new Uint32Array([count]));
+        const partial = await run();
+        assert.equal(partial[0], 0);
+        assert.equal(partial[3], counts.slice(0, count).reduce((sum, value) => sum + value, 0));
+        for (let bin = 0; bin < 4; bin++) {
+          let expected = 0;
+          for (let ref = 0; ref < count; ref++) {
+            if ((ref % 2) * 2 + Number(ref % 3 === 0) === bin) expected += counts[ref];
+          }
+          assert.equal(partial[16 + bin * 12 + 6], expected * 3);
+        }
+      }
+      device.queue.writeBuffer(source, 0, new Uint32Array([counts.length]));
       for (let i = 0; i < counts.length; i++) frozenView.setUint32(i * GPU_FRAME_INSTANCE_STRIDE + FRAME.generation, 6, true);
       device.queue.writeBuffer(instances, 0, frozen);
       const invalid = await run();
       assert.notEqual(invalid[0], 0);
       for (let bin = 0; bin < 4; bin++) assert.equal(invalid[16 + bin * 12 + 6], 0);
-      results.push({ provoking, inspected: inspected.size, staleInputRejected: true });
+      for (let i = 0; i < counts.length; i++) frozenView.setUint32(i * GPU_FRAME_INSTANCE_STRIDE + FRAME.generation, 7, true);
+      device.queue.writeBuffer(instances, 0, frozen);
+      // A new selection/window publishes a fresh status after a failed frame.
+      device.queue.writeBuffer(source, 4, new Uint32Array([0]));
+      const retry = await run();
+      assert.equal(retry[0], 0);
+      assert.equal(retry[3], counts.reduce((sum, count) => sum + count, 0));
+      results.push({ provoking, inspected: inspected.size, staleInputRejected: true,
+        partialAndEmptyReset: true, retry: true });
     } finally {
       resources.forEach((resource) => resource.destroy());
     }

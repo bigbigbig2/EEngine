@@ -166,19 +166,19 @@ export function createPerformanceCapture(options: {
           }
           if (t.scopeId === 227) command = t.durationMs;
           if (scope.role === "production" && t.parentTimingIndex === null) totalNative += t.durationMs;
-          if (t.scopeId === 136 || (t.scopeId >= 252 && t.scopeId <= 255)) ibl += t.durationMs;
+          if (t.scopeId === 136 || (t.scopeId >= 292 && t.scopeId <= 295)) ibl += t.durationMs;
           const key =
             (
               {
                 136: "Cloud IBL (capture + filtering)",
-                252: "Cloud IBL capture",
-                253: "Cloud IBL diffuse",
-                254: "Cloud IBL source mips",
-                255: "Cloud IBL GGX",
-                248: "Cloud solar transport",
-                249: "Cloud view integration / reset",
-                250: "Cloud temporal reconstruction",
-                251: "Cloud demand",
+                292: "Cloud IBL capture",
+                293: "Cloud IBL diffuse",
+                294: "Cloud IBL source mips",
+                295: "Cloud IBL GGX",
+                288: "Cloud solar transport",
+                289: "Cloud view integration / reset",
+                290: "Cloud temporal reconstruction",
+                291: "Cloud demand",
                 265: "Fog source / light records",
                 266: "Fog current coefficients",
                 267: "Fog light receiver union"

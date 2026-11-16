@@ -3,6 +3,14 @@ id: implementation/pine-forest-eengine-execution-2026-11
 state: current
 verifies:
   files:
+    - tools/pine-forest-pipeline/results-2026-11-16/gpu-geometry-cost.json
+    - engine/tests/oracle/view-geometry-group-extent-gpu.mjs
+    - engine/src/shaders/view_geometry_selection.ts
+    - engine/tests/oracle/view-geometry-coverage-gpu.mjs
+    - engine/tests/oracle/view-geometry-c-gpu.mjs
+    - engine/src/shaders/view_geometry_packet.ts
+    - engine/src/gpu/ViewGeometryAbi.ts
+    - engine/tests/oracle/view-geometry-packet-gpu.mjs
     - engine/src/render/GeometryTraversalPlanPages.ts
     - engine/tests/contract/geometry-traversal-plan-pages.test.mjs
     - tools/pine-forest-pipeline/results-2026-11-16/traversal-plan-comparison.json
@@ -767,3 +775,72 @@ proof阶段保留原节点预算、局部证明、保守误差与GPU实际可见
 初版迁移测试错误地假设retire根页会消失seed，实际根需求seed必须保留，断言原失败保存在 `.local/pine-forest/plan-pages-layout-contracts.log`；修正测试夹具，显式模拟零队列范围以覆盖迁移／holes，未改变生产根需求语义或放松断言。最终13项通过记录 `plan-pages-final-contracts-v2.log`。没有重复未受影响的树皮／材质旧检查。
 
 完整森林GPU无page／GPU错误、纹理／几何目标到达；切换机位并返回仍2069874放置。最终close后Geometry allocated／metadata／total与allocation count均0。原源与Release未变；未运行全效果、整林强制abort／device-loss或正式多轮性能资格。此模块关闭于CPU计划与GC修正，下一边界是GPU几何／packet／MASK／Surface归因和成本处理，不自动跨入。
+
+<a id="pine-gpu-packet-cost"></a>
+
+## 19. GPU几何路径归因与实际工作量循环（2026-11-16）
+
+### 19.1 测量口径纠正
+
+**[已验证]** `view-settled`只表明资产目标到达，不表示CPU可选容量证明完成。继续等待 `ViewGeometryExecution.#certificateRefinement === #planInputs.length`，未优化代码的同机位稳态为GPU command span约124–125ms、CPU提交调用约5–6ms、诊断off约8.1FPS。此前约180ms仍有容量证明推进，不得把自然收敛当成后续GPU优化收益。本轮同样保留全部2069874实例、dense-forest、1920×1080 DPR1、SSE4和原Release，既定昂贵效果全部关闭。
+
+**[已验证]** 本帧工作完成头为1679538个selected cluster、128986231个emitted triangle、174139107个selected vertex。最后一项是所选cluster顶点数累加，不能当硬件vertex shader invocation数。原资产唯一源面6569461与本帧实例化后的工作量是不同指标。稳定前的单scope采样仍可能超过384 interval预算；旧失败保留，只采到的部分不称完整阶段耗时。稳定后按occurrence区间分开采集，确保不增大预算。
+
+**[已验证]** `examples/shared/performance-capture.ts`残留旧Cloud编号，把248/249/255的几何耗时误标为Cloud；实际NativeScopeCatalog及生产调用没有编号冲突。本轮纠正到真实Cloud 288–295范围，原始失败JSON不改写。不会据此宣称关闭云能解决这部分几何成本。
+
+### 19.2 已否决的索引预留候选
+
+**[已验证：候选撤出]** 曾直接复用仓库 `39a51597` 的 `viewGeometryPacketWgsl::count_packet_bins` 完整64-ref tile分组、leader检测与bin计数，在同一计数阶段为每个ref保存精确bin内triangle offset，prefix后原emit读取既有分配；删除emit逐cluster对bin计数和全局triangle总数的两次原子加。原五个阶段、两种topology profile、mirror、primitive identity、generation／非法拓扑拒绝和完整零间接参数均保留。稳定完整森林只观察到packet约33.726→32.983ms、command span约124.942→121.337ms，未达到值得留下额外scratch／同步的收益；GPU span的小幅变化也包含其它阶段变化。已完整撤回ABI、View与packet WGSL的候选改动，生产不保留A/B开关、预留表或双实现。本地候选及全部原始记录保存在 `.local/pine-forest/packet-reservation-rejected/` 与 `gpu-packet-stable-ab/`。
+
+| 成本 | 候选变化／边界 |
+|---|---|
+| GPU bytes | control尾部4B/ref，森林32768-ref packet增加131072B；不增加索引payload／packet refs，不挤占原64MiB payload预算；沿原View owner预算、容量检查和退休 |
+| 访问 | 每个有效ref多一次4B顺序预留写与一次4B读；删除emit两次热点全局atomic；header/bin仍每packet完整清零，预留尾部仅有效ref覆盖，空／失败packet不读旧尾部 |
+| shared／ALU | count增加两组64×u32共享数组、一次workgroup barrier和局部offset写；原leader／同bin循环复用；emit不新增dispatch或barrier |
+| 原子竞争 | 理想同bin每64ref只留一次计数预留；50%同bin或多bin按实际不同bin数预留；最高熵64bin时仍可能每ref一次计数原子，但不再有emit的两次；不能仅据原子条数承诺提速 |
+| 0／50／100%收益 | 零triangle的packet不执行count/emit，保留prepare零参；小／高熵tile可能不能摊平新增shared同步；大而同bin场景预期有收益。最终仅以稳定全场配对＋真实GPU输出裁决，收益不足则撤出 |
+| 语义 | 预留offset无重叠／无洞；prefix给出完整范围，任一非法拓扑仍使整packet draw归零；Exact／Query、SSE、Alpha和材质均不变 |
+
+真实GPU oracle已覆盖两种profile各6816条原始primitive身份、四bin、128refs跨tile、65/7/0尾部与空包、旧generation拒绝和新selection重试。同步修复旧oracle的dispatch group/48B参数接线与11 storage buffer能力协商；原两次失败保存在本地，未放宽数值断言。撤回候选后同一oracle再次通过，接线及独立身份／reset检查保留。
+
+### 19.3 实际group长度的统一循环边界
+
+**[已验证：保留]** 同一 `39a51597` 的 `viewGeometrySelectionWgsl::select_groups` 是本地完整语义来源。本轮不改64-lane、每组8-lane合作、group／cluster选择、LOD、HZB拒绝与恢复或fail-open算法。原四处循环固定访问每group的128-slot容量；改为使用已验证的真实 `count`，并让keep生成、mask/rank消费、recovered计数与ref输出共享同一 `cluster_count`。inactive／非法group取0，所有workgroup barrier仍由完整workgroup参与；原status错误不能转成成功空包。有效范围以外的shared尾部既不生成也不读取，不需要新增clear或history。
+
+| Cost Card | 本轮变化 |
+|---|---|
+| bytes／布局 | CPU/GPU新增buffer、texture、共享数组及持久字节均0；12KiB级既有shared工作集与所有ABI不变 |
+| 调度 | dispatch／pass／间接参数数量不变；不增加绑定、atomic或barrier，无回读／submit |
+| 真实访问 | 四处keep/rank/ref循环由128变为count；合法cluster的几何读取、可见性测试及原子发布原样执行，只删除不存在的尾部槽位访问 |
+| 理想／预期／最坏 | 小group删除多数尾部；count=64时删除一半槽位迭代但不是一半总GPU成本；count=128无循环节省，多一个有界select/min；非法count仍status拒绝且不越界 |
+| 盈亏 | 不增加内存和长期维护owner，只有固定边界计算；以完整森林实际selection／command span收益裁决，不能以理论循环数宣布FPS提升 |
+
+**[已验证：正确性]** 真实GPU原始源raster覆盖、cluster HZB恢复及单record reject压力三项oracle通过，均四次机位／背面／返回、130完整实例，missing/extra为0、原depth误差≤1e-7。它们直接运行当前生产内核；未缩源输入或放松原断言。更大group容量、完整森林配对及最终生命周期结果另见本节最终闭合。
+
+### 19.4 最终配对、容量与生命周期闭合
+
+**[已验证：本机一次配对系列，非正式多轮资格]** 基线为 `39a51597` 的未优化packet/selection源码，在只读Vite诊断transform中冻结；最终代码只修改selection实际长度循环。两边都等待全部2069874输入的可选证明完成，均42个batch、136个first窗口、272个first+recovery packet/raster、356个control pass。诊断不增加query预算，分段采样所有选中scope无dropped/gap。各阶段是不同的8帧窗口，不当同一帧精确waterfall。
+
+| 同条件稳态指标 | 原代码 | 最终代码 |
+|---|---:|---:|
+| 诊断off，前后两个64帧合计128帧FPS | 8.0661 | 8.2991 |
+| 同128提交帧CPU render均值 | 5.1212ms | 4.2963ms |
+| 只采command span，前后两组32帧合计64帧GPU均值 | 124.2880ms | 120.5416ms |
+| 同64帧GPU P95 | 127.5843ms | 121.4288ms |
+| 首次遍历，8帧均值 | 25.3200ms | 23.8393ms |
+| HZB补遍历，8帧均值 | 9.4180ms | 8.6285ms |
+| frozen instances，8帧均值 | 4.4675ms | 4.4628ms |
+| packet索引生成，8帧均值 | 33.7261ms | 33.3903ms |
+| indexed raster，8帧均值 | 36.9883ms | 36.6114ms |
+
+完整GPU均值本次降低3.7464ms（约3.01%），off FPS约提高2.89%。CPU没有新增优化，表中的小幅CPU差异只作为观察记录；Windows其它负载未锁定。**不把原先约180ms到本次约120ms的全部下降归因于代码，不宣称已解决低FPS或达到高帧率目标。** 未开启阴影或其它高级效果，也没有改相机、Alpha、纹理、SSE、实例或Cook包。
+
+最终header除frame generation外逐字段完全相同，尤其selectedClusters=1679538、emittedTriangles=128986231、selectedVertices=174139107；没有漏几何换取收益。画面逐像素一致99.9852%，RGB每通道差≤2的像素99.9973%，22个离散像素最大差>8、最大90/255；人工查看同机位PNG，构图／材质／覆盖保持，不能称bit-exact，也未认证既有针叶偏暗稀疏的艺术质量。
+
+新增独立 `view-geometry-group-extent` oracle，用当前CPU/GPU ABI与17个不同task身份，依次覆盖128→1/7/8/9/31/32/127→非法0/129→1重试；最后一个64-lane workgroup只有一个真实task，必须保留2176条最大容量身份且不能重复发布inactive尾部。全部通过。首版empty shadow binding仅16B触发真实GPU最小528B验证失败，改为直接使用现有 `SHADOW_TILE_DOMAIN_BYTES`，原失败保留。旧 `view-geometry-c` 的冻结历史shader/fixture因FrameInstance ABI漂移在原baseline失败，未为旧ABI加入production bridge；撤回本轮试探修改，新oracle直接接当前owner。
+
+新鲜engine build:test、typecheck与Pine生产build通过，既有大chunk提示保留；5个定向真实GPU oracle通过（源覆盖、cluster恢复、reject压力、group长度、packet身份／reset）。最终完整森林close前无GPU/page错误，近树皮→返回林间机位均2069874实例、真实推进帧并达到view-settled；Geometry allocated／metadata／total与allocation count最终均0。未重复已通过的材质检查、未重新导出或Cook、未运行全效果及整场device-loss资格。
+
+最终源码改动为 `view_geometry_selection.ts`、示例计时旧编号修正、两个定向oracle及registry接线；无新增buffer、cache、renderer owner或Runtime旧链。独立自审核对了全部keep/rank消费者范围、所有barrier参与、非法count/status、rejected mask/fail-open、最大128容量和重试。摘要、原件SHA与限制见 [GPU成本证据](../../tools/pine-forest-pipeline/results-2026-11-16/gpu-geometry-cost.json)。
+
+**剩余主要成本／下一边界。** 原型共享解决源与发布体积，没有自动消除实例展开后的每帧工作；当前871678个group任务、4124813个node访问与1.29亿条实际索引三角形，使选择、索引和光栅均昂贵。索引＋光栅仍约70ms，NativeSurface约8ms（前轮分段样本，非同帧精确合计），不是本场景所有成本的主导。进一步显著提升应先研究保留Exact身份／完整可见性的GPU几何工作削减及微三角形执行效率，再做局部实验；不能继续靠微小原子优化、扩大SSE、减少实例或增加in-flight掩盖。本轮关闭于上述小幅、无新增内存的循环优化与完整归因，尚未声称后续算法已经实现。
