@@ -29,6 +29,7 @@ export interface GeometryTraversalPlan {
   readonly batches: readonly GeometryTraversalBatch[];
   readonly nodeBound: number;
   readonly clusterBound: number;
+  readonly visitBound: number;
 }
 interface ForestBounds {
   readonly clusters: Float64Array;
@@ -121,28 +122,56 @@ export function geometryTraversalNodeUpperBound(input: GeometryTraversalAsset): 
   return assets.getUint32(asset * 128 + 84, true);
 }
 
+/** Reused only by its owning plan page; queue.writeBuffer copies the active
+ * prefix before the next update. Retained plans require their own workspace. */
+export class GeometryTraversalSeedStorage {
+  private buffer = new Uint32Array(0);
+  private length = 0;
+
+  reset(): void {
+    this.length = 0;
+  }
+
+  push(instance: number, geometry: number, node: number, bound: number): void {
+    if (this.length + 4 > this.buffer.length) {
+      const next = new Uint32Array(Math.max(256, this.buffer.length * 2));
+      next.set(this.buffer);
+      this.buffer = next;
+    }
+    this.buffer[this.length++] = instance;
+    this.buffer[this.length++] = geometry;
+    this.buffer[this.length++] = node;
+    this.buffer[this.length++] = bound;
+  }
+
+  active(): Uint32Array<ArrayBuffer> {
+    return this.buffer.subarray(0, this.length);
+  }
+}
+
+export interface GeometryTraversalPlanInput {
+  readonly instance: number;
+  readonly geometry: number;
+  readonly asset: GeometryTraversalAsset;
+  readonly certifiedEmpty?: boolean;
+  readonly certificate?: GeometryFrustumCertificate;
+}
+
 /** CPU builds a topology/capacity certificate from immutable admitted metadata,
  * never a camera cut or readback. Every disjoint spatial leaf range appears
  * exactly once. Oversize assets split into subtrees without splitting the DAG.
  * Frame-stable plans are rebuilt only for world/address/capacity changes. */
 export function geometryTraversalPlan(
-  instances: Iterable<
-    Readonly<{
-      instance: number;
-      geometry: number;
-      asset: GeometryTraversalAsset;
-      certifiedEmpty?: boolean;
-      certificate?: GeometryFrustumCertificate;
-    }>
-  >,
+  instances: Iterable<GeometryTraversalPlanInput>,
   capacity: number,
-  nodeCapacity = VIEW_GEOMETRY_NODE_CAPACITY
+  nodeCapacity = VIEW_GEOMETRY_NODE_CAPACITY,
+  seeds = new GeometryTraversalSeedStorage()
 ): GeometryTraversalPlan {
   if (!Number.isInteger(capacity) || capacity < 128 || capacity > VIEW_GEOMETRY_REF_QUEUE_CAPACITY ||
       !Number.isInteger(nodeCapacity) || nodeCapacity < 16 || nodeCapacity > VIEW_GEOMETRY_NODE_CAPACITY)
     throw new RangeError("Invalid geometry traversal queue capacity");
-  const seeds: number[] = [],
-    batches: GeometryTraversalBatch[] = [];
+  seeds.reset();
+  const batches: GeometryTraversalBatch[] = [];
   let first = 0,
     count = 0,
     upperBound = 0,
@@ -308,9 +337,10 @@ export function geometryTraversalPlan(
   }
   finish();
   return Object.freeze({
-    seeds: Uint32Array.from(seeds),
+    seeds: seeds.active(),
     batches: Object.freeze(batches),
     nodeBound: totalNodes,
-    clusterBound: totalClusters
+    clusterBound: totalClusters,
+    visitBound: totalVisits
   });
 }

@@ -783,27 +783,27 @@
             <div class="segmented-tabs" id="category-tabs">
               <button class="tab-btn active" data-category="all">
                 <span>全部</span>
-                <span class="tab-count">12</span>
+                <span class="tab-count">18</span>
               </button>
               <button class="tab-btn" data-category="integrated">
                 <span>综合集成</span>
-                <span class="tab-count">5</span>
+                <span class="tab-count">6</span>
               </button>
               <button class="tab-btn" data-category="gi-ao">
                 <span>光照 / AO</span>
-                <span class="tab-count">3</span>
+                <span class="tab-count">4</span>
               </button>
               <button class="tab-btn" data-category="materials">
                 <span>材质 / 贴图</span>
-                <span class="tab-count">3</span>
+                <span class="tab-count">8</span>
               </button>
               <button class="tab-btn" data-category="sky">
                 <span>大气 / 阴影</span>
-                <span class="tab-count">1</span>
+                <span class="tab-count">3</span>
               </button>
               <button class="tab-btn" data-category="basics">
                 <span>基础模块</span>
-                <span class="tab-count">2</span>
+                <span class="tab-count">3</span>
               </button>
             </div>
 
@@ -829,11 +829,12 @@
             <button class="tag-pill" data-tag="fsr3">#fsr3</button>
             <button class="tag-pill" data-tag="offline-cook">#offline-cook</button>
             <button class="tag-pill" data-tag="gltf">#gltf</button>
+            <button class="tag-pill" data-tag="foliage">植被</button>
           </div>
 
           <!-- Results Summary -->
           <div class="results-meta">
-            <span id="results-count-text">共 12 个示例可用</span>
+            <span id="results-count-text">共 18 个示例可用</span>
             <button class="clear-btn" id="clear-filters-btn" style="display: none;">清除筛选条件</button>
           </div>
         </div>
@@ -922,10 +923,29 @@
           </div>
         </a>
 
-        <a href="/integrated/pine-forest/index.html" target="_blank" rel="noopener noreferrer" class="card" data-category="integrated" data-subcategory="materials" data-tags="integrated forest virtual-geometry vt vsm weather" data-search="pine forest poly haven 松林 森林 共享实例 无水 晨光 WASD demo:pine-forest 5188">
-          <div class="card-header"><div class="card-badge-row"><span class="badge integrated">综合场景</span><span class="card-route">integrated/pine-forest</span></div><div class="card-open-arrow">↗</div></div>
-          <div class="card-content"><div class="card-title">Pine Forest · 林间日光</div><p class="card-desc">Poly Haven 完整无水松林，保留全部植被布局。共享枝叶组件、离线合成法线、Virtual Texture、VSM 与物理天空；八个固定视角和自由行走。</p><div class="card-tags"><span class="tag">完整森林</span><span class="tag">VT / VSM</span><span class="tag">物理天空</span><span class="tag">WASD</span></div></div>
-          <div class="card-footer"><span class="open-link-text">打开示例 ↗</span><button class="cmd-btn" data-cmd="npm run demo:pine-forest" title="复制独立运行命令"><span>demo:pine-forest (5188)</span></button></div>
+        <!-- Pine Forest -->
+        <a href="/integrated/pine-forest/index.html" target="_blank" rel="noopener noreferrer" class="card" data-category="integrated" data-subcategory="materials" data-tags="integrated forest foliage instancing offline-cook virtual-geometry vt weather" data-search="pine forest poly haven 松林 森林 植被 松树 冷杉 草地 共享实例 无水 日光 WASD yarn demo:pine-forest 5188">
+          <div class="card-header">
+            <div class="card-badge-row">
+              <span class="badge integrated">综合场景</span>
+              <span class="card-route">integrated/pine-forest</span>
+            </div>
+            <div class="card-open-arrow" title="在新标签页打开">↗</div>
+          </div>
+          <div class="card-content">
+            <div class="card-title">Pine Forest · 松林植被场景</div>
+            <p class="card-desc">Poly Haven 完整无水松林，包含松树、冷杉、蕨类与林下地被，保留全部植被布局。共享枝叶原型、Virtual Texture 与物理日光，支持固定视角和自由行走。默认关闭阴影与高级效果。</p>
+            <div class="card-tags">
+              <span class="tag">森林植被</span><span class="tag">共享实例</span><span class="tag">VT 虚拟贴图</span><span class="tag">物理日光</span><span class="tag">WASD</span>
+            </div>
+          </div>
+          <div class="card-footer">
+            <span class="open-link-text">打开示例 ↗</span>
+            <button class="cmd-btn" data-cmd="yarn demo:pine-forest" title="复制独立运行命令">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="9" y="9" width="13" height="13" rx="2" ry="2"></rect><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"></path></svg>
+              <span>demo:pine-forest (5188)</span>
+            </button>
+          </div>
         </a>
 
         <a href="/integrated/zorah-virtual-geometry/index.html" target="_blank" rel="noopener noreferrer" class="card" data-category="integrated" data-subcategory="materials" data-tags="integrated zorah virtual-geometry streaming" data-search="zorah 完整场景 16.27亿 10gb 虚拟几何 山体 WASD 自由漫游 yarn demo:zorah 5186">

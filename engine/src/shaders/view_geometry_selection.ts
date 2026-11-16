@@ -319,9 +319,14 @@ fn select_groups(@builtin(workgroup_id) workgroup: vec3u, @builtin(num_workgroup
   let first = location.descriptor_first + group.descriptor_offset;
   let group_valid = count >= 1u && count <= 128u && group.descriptor_offset + count <= location.descriptor_count;
   if group_live && cluster_lane == 0u && !group_valid { atomicOr(&output.control.status, 4u); }
+  // Every following keep/rank/mask consumer has the same exact group extent.
+  // Do not initialize or scan the 128-cluster capacity tail for small foliage
+  // groups. Invalid metadata still rejects the frame; inactive lanes still
+  // participate in every workgroup barrier without publishing a repeated task.
+  let cluster_count = select(0u, min(count, 128u), group_live && group_valid);
   let mask_base = group_lane * 4u;
   let cluster_base = group_lane * 128u;
-  for (var local = cluster_lane; local < 128u; local += 8u) {
+  for (var local = cluster_lane; local < cluster_count; local += 8u) {
     var selected = group_live && group_valid && local < count;
     var vertices = 0u;
     if selected && seed.w != 0u {
@@ -371,7 +376,7 @@ fn select_groups(@builtin(workgroup_id) workgroup: vec3u, @builtin(num_workgroup
     }
   }
   workgroupBarrier();
-  for (var local = cluster_lane; local < 128u; local += 8u) {
+  for (var local = cluster_lane; local < cluster_count; local += 8u) {
     let slot = cluster_base + local;
     if fail_open_group[group_lane] != 0u && (atomicLoad(&rejected_mask[mask_base + local / 32u]) & (1u << (local & 31u))) != 0u {
       keep[slot] |= 1u;
@@ -384,7 +389,7 @@ fn select_groups(@builtin(workgroup_id) workgroup: vec3u, @builtin(num_workgroup
   }
   workgroupBarrier();
   if selection.batch.w != 0u && group_live && cluster_lane == 0u {
-    for (var local = 0u; local < 128u; local++) {
+    for (var local = 0u; local < cluster_count; local++) {
       if (keep[cluster_base + local] & 1u) != 0u {
         atomicAdd(&output.control.recovered_nodes, 1u);
         break;
@@ -402,7 +407,7 @@ fn select_groups(@builtin(workgroup_id) workgroup: vec3u, @builtin(num_workgroup
   workgroupBarrier();
   let base = workgroupUniformLoad(&append_base);
   if base + (atomicLoad(&local_count) & 2047u) <= selection.batch.z {
-    for (var local = cluster_lane; local < 128u; local += 8u) {
+    for (var local = cluster_lane; local < cluster_count; local += 8u) {
       let slot = cluster_base + local;
       if (keep[slot] & 1u) != 0u { output.refs[base + rank[slot]] = ViewClusterRef(seed.x, first + local); }
     }

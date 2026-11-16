@@ -3,6 +3,21 @@ id: implementation/pine-forest-eengine-execution-2026-11
 state: current
 verifies:
   files:
+    - tools/pine-forest-pipeline/results-2026-11-16/gpu-geometry-cost.json
+    - engine/tests/oracle/view-geometry-group-extent-gpu.mjs
+    - engine/src/shaders/view_geometry_selection.ts
+    - engine/tests/oracle/view-geometry-coverage-gpu.mjs
+    - engine/tests/oracle/view-geometry-c-gpu.mjs
+    - engine/src/shaders/view_geometry_packet.ts
+    - engine/src/gpu/ViewGeometryAbi.ts
+    - engine/tests/oracle/view-geometry-packet-gpu.mjs
+    - engine/src/render/GeometryTraversalPlanPages.ts
+    - engine/tests/contract/geometry-traversal-plan-pages.test.mjs
+    - tools/pine-forest-pipeline/results-2026-11-16/traversal-plan-comparison.json
+    - engine/src/render/GeometryTraversalPlan.ts
+    - engine/src/shaders/view_geometry_instances.ts
+    - examples/shared/performance-capture.ts
+    - tools/pine-forest-pipeline/results-2026-11-16/runtime-performance-audit.json
     - examples/lib/local-assets-plugin.mjs
     - examples/integrated/pine-forest/assets-plugin.ts
     - examples/integrated/zorah-virtual-geometry/assets-plugin.ts
@@ -643,3 +658,189 @@ node tools/pine-forest-pipeline/verify-bark-normal.mjs D:/data/opensourceModel/f
 **修正。** 四个资产插件（共享 localCookedAssets、Pine、Zorah、Sky）将离线 verifier/planner 的导入移动到实际静态发布 hook，并通过源文件 URL 加载，避免 Vite 配置打包阶段提前解析工具链。dev 只挂载现有已发布资产；static build 仍调用原完整校验器、验证全部文件及发布身份，未跳过认证或添加 fallback。
 
 **闭合。** 修正后、尚未生成主工作区缺失的 ReleaseStartup.js 前，实际从 `D:/shu/engine/examples` 运行 `yarn dev` 成功（Vite ready 634ms）；首页、森林和 hello-cube HTML、森林 main.ts 与 Release JSON 均 HTTP 200，未进行 GPU 渲染。新增 config bundle 回归显式拒绝 `.test-dist` 依赖，并检查资产插件仍接入且离线 planner/verifier 未进入配置 bundle。随后为静态发布测试刷新 build:test；配置回归与既有资产范围/HEAD/缺失包/完整认证发布共5项通过，Pine typecheck通过。未整林Cook、未重新跑完整森林截图；原四项无关dirty文件未纳入修复。
+
+
+## 17. 低帧率、启动与逐帧路径诊断（2026-11-16，仅分析）
+
+### 17.1 实测范围与结论
+
+**[已验证]** 用户截图约3.6FPS；本轮对 `90b19b3c` 主工作区的5173 gallery dev、同一默认林间小径、1920×1080 DPR1、SSE4、无水／无阴影／无AO／无SSR／无GI／无Bloom／无FSR／无jitter复现。Chrome157.0.8103.51，真实NVIDIA Turing适配器，独立无扩展headless会话；保留全部2069874运行时放置、32Cell、194Model、原Release。未修改production代码、未导出／Cook／repack。Windows其它工作负载未控制，不作正式release benchmark或前后revision退化比例。原始证据在 `.local/pine-forest/perf-audit-2026-11-16/`；[小型计时与SHA摘要](../../tools/pine-forest-pipeline/results-2026-11-16/runtime-performance-audit.json)。诊断脚本在同目录外侧 `.mjs`，仅本地保存。
+
+| 指标 | 本轮实测 | 含义与边界 |
+|---|---:|---|
+| 全目录attach | 4010.615ms | CPU成员挂接，不含后续模型/材质/GPU准备 |
+| ready首帧 | 291246.070ms | 页面启动观测，非冷磁盘基准；初始化尚无完整分阶段CPU/GPU拆账 |
+| view-settled | 427703.820ms | 纹理与几何目标均到达；不表示CPU可选容量证明已完成 |
+| 首帧读取 | 261184051B | 累计应用资产观测，不是全Release体积 |
+| 收敛读取 | 368045515B／3159 ranges | 约351.0MiB；不是750.33MiB完整Release全部下载 |
+| 收敛后、诊断off | 20帧／11143.78ms，1.7947FPS | 独立样本，未运行CPU Profiler或GPU逐pass计时 |
+| off实际提交调用CPU时间 | mean376.424ms，P50 272.27ms，P95 865.94ms | render同步调用时间；不把未提交的0.005ms调用混进平均值 |
+| off相邻提交间隔 | mean553.739ms | 19个间隔；不等同单一GPU耗时 |
+| GPU command span | 12帧mean182.857ms，P50 182.352ms，P95 186.135ms | 每帧scope227完整可用；含命令跨度，不是芯片利用率 |
+| 全GPU细分计时 | 12/12不完整 | `span-capacity-exceeded`；不能用被截断的子pass和伪造完整归因 |
+| 收敛后GPU登记资源 | 1952132941B | 约1.82GiB逻辑登记；不等于驱动显存，Chrome HUD的0.8MB不能代替此项 |
+
+采样前后资产观测字节保持368045515，最终pending=0、inFlightBytes=0；因此该段持续低帧率不能归因于后台尚未读完。细化期间scheduler读取P50约3.97s／P95约9.96s，包含浏览器排队、主线程阻塞、认证与后续调度，不能把它全部记为机械盘物理服务时间。用户截图D盘79%活动是真实线索，但不是稳态唯一瓶颈。无GPU/page错误。诊断后已关闭独立浏览器，未改动用户其它标签页。
+
+### 17.2 CPU关键路径
+
+**[已验证：CPU采样＋源码]** 收敛后一次约14.166s的CPU采样（请求12s，事件循环阻塞使结束变晚）中，自身采样时间：geometryTraversalPlan2984.45ms，configureTraversal1561.652ms，GC2263.253ms，idle4570.761ms；其余包括program/native活动。该数据来自独立采样窗口，不能与20帧off窗口逐帧相加。CDP的JSHeapUsed采样前后约2.388→3.246GB，是两个时刻快照，不证明内存泄漏。
+
+源码定位：[configureTraversal](../../engine/src/render/ViewGeometryExecution.ts)、[geometryTraversalPlan](../../engine/src/render/GeometryTraversalPlan.ts)、[GeometryTraversalFrustum](../../engine/src/render/GeometryTraversalFrustum.ts)。`#planInputs`逐活跃组件实例建立。每次begin先全量检查bounds revision；稳定视角仍以16384节点预算推进可选proof，获得新proof就标changed，随后对完整实例集合重建plan。plan使用动态number[]累计seeds，再Uint32Array.from；configureTraversal还全量检查frontier／更新revision并上传seeds。它们按实例规模工作，不能因为原型几何只有656万面就视为便宜。
+
+**[源码推断]** 有限proof预算限制了本帧证明节点数，却没有限制后续全表重建和临时数组的成本；这与CPU采样、GC以及长render调用吻合。可选proof尚在逐帧细化时，`view-settled`仍可为true，因为后者认证的是资产细化目标。相机／mutation变化会重新启动相应证明。需要修正该owner的增量工作和完整计划发布，不能仅把它搬到worker、增加缓存层或提高SSE掩盖问题。未在本轮实施候选，因此没有“已提速”结论。
+
+**排除／限定。** 采样12帧FrameGraph cacheHit=1、cacheMiss=0，Scene prepare均值0.054ms、View prepare同步段0.253ms，主要CPU成本在Execute／PackedVisibility编码内部。不是每帧重新加载整套材质或FrameGraph编译。源码使用通用ExampleFramePacing interactive，无3FPS上限；admission因2个in-flight帧观察到gpu-completion deferral，属于背压，不应直接删除fence或增加in-flight掩盖。
+
+### 17.3 GPU成本与实例颗粒度
+
+**[已验证]** 全计时记录第一帧出现14次Geometry/first traversal、160次packet arguments、159次indexed raster及173次batch control（包括可用及dropped占位，不能把这些当GPU完整耗时）。它们是逻辑pass occurrence，不等于三角形或draw数量。[selectBatches](../../engine/src/render/ViewGeometryExecution.ts)根据CPU给出的保守batch.upperBound与packet容量生成window；每个window重复准备packet并遍历raster routes。运行时预算保持64MiB packet，未扩大。完整native surface指标21条programRoutes／21次dispatch，没有207万次材质draw的证据。
+
+**[源码推断]** 窗口数按保守上界决定，即使实际可见输出较少也会留下控制和零／小工作命令；过细实例颗粒度放大CPU计划、GPU traversal和window调度。需要完整的选择／packet／MASK raster／NativeSurface阶段计时才可确定183ms中各自占比；当前细分采样容量不足，不声称全由alpha overdraw或NativeSurface导致。已采到的frozen instances平均约4.31ms，虽有固定成本，不能作为183ms全部解释。
+
+[view_geometry_instances](../../engine/src/shaders/view_geometry_instances.ts)对每个活跃实例读取源记录、写入336B FrameInstance；2069874实例按大小算约695477664B输出，加176B源记录约364297824B输入，约1.06GB基础读写／View／帧，未含缓存、其它consumer或实际事务放大。这是记录布局推算，非实测显存带宽。原共享几何降低了源和Cook包，却同时生成大量独立组件实例；源三角形、实例元数据、每帧遍历与实际shading成本是不同维度。
+
+**[已验证：源账本]** 585棵大型树、2338棵sapling；外部散布根881649，其中苔藓653902、ground cover156104。组件展开2068190、Primitive/域发布后2069874；不是207万棵树。对比本地Zorah metadata：16988原节点／19144 primitive placements、16.27亿唯一源面；本森林只有6569461唯一源面却有约108倍primitive placement数量。层次不同的节点不混比，不能据此直接断言哪个FPS更高。
+
+### 17.4 与其它示例的加载差别
+
+| 示例 | 成员入口 | 出首帧前的准备 | 主要差异 |
+|---|---|---|---|
+| Pine Forest | source.attach全部32Cell | 显式await renderer.prepare(scene)，完整模型／材质／管线准备后启动RAF | 首屏负担大；仍由真实帧feedback逐步加载目标VG／VT，不表示已下载全包；手动重挂保留完整屏障 |
+| Sponza／Bistro／Dungeon | loadCookedScene→renderer.attachAssetRelease→attachForRendering | 普通render-driven模型分批、bootstrap/full升级；是否利用startup index取决于调用camera与包本身 | 不保证每个场景都有空间索引；Sponza当前调用未传camera，不能称已经按首屏裁掉全部目录 |
+| Zorah | 同样source.attach完整轻量目录 | attach后启动RAF，普通render驱动后续准备 | 与Pine同为完整目录，但没有Pine这一处首帧前显式全场prepare；placement数量差异大 |
+| modules/forest | 用户选择单树GLB，10×10000 InstanceSet | 单原型重复实例压力示例 | 是另一个10万实例模块，不能与完整Pine发布混为同一负载 |
+
+Pine的32Cell是发布和成员组织，本轮全激活；不是自动距离卸载系统。其它示例也复用同一AssetRelease、Model Residency、Geometry、Image/VT与FrameCoordinator，没有森林独立渲染器。读取来自D盘本地shards，由Vite Range服务、逐文件realpath/stat/readstream及no-store应答提供；机械盘小范围读取、dev源码转换会影响启动，但稳态没新读时不能解释全部慢帧。没有证据建议重新Cook或换KTX2解决主线程规划。
+
+### 17.5 分优先级的修正建议（未实施）
+
+1. **先闭合现有ViewGeometryExecution／GeometryTraversalPlan成本。** 以当前proof、Exact Query、完整实例和SSE4语义为约束，将revision检查、proof推进、seeds／bounds／batch的更新做成有界增量；新plan完整后才替换消费者，不能跳必需工作或保留新旧长期双owner。对不变部分复用原有数据存储，避免每帧完整number[]→typed array和全表写入。用相同资产、相机、全部放置对照CPU profile、GC、pass/window、GPU span与画面；无收益不保留新机制。
+2. **补齐受控GPU归因，再处理window／packet成本。** 使用只采必要scope的profile绕过当前计时容量不足；先分清选择、参数／index输出、MASK raster和Surface。不要单纯放大队列或恢复阴影去补视觉。可复用现有计时owner，不增GPU→CPU→GPU可见控制。
+3. **统一森林首帧接线。** 在保留完整最终布局和已修复重挂生命周期前提下，评估复用既有render-driven/受认证startup入口，分离首帧与目标细化；不能直接移除prepare就宣称重挂正确。本项解决启动体验，不自动解决前两项稳态成本。
+4. **最后才评估资产实例颗粒度。** 逐原型比较整树／分枝组件、苔藓地被小patch，保留所有散布变换和覆盖，不删除实例营造性能。将“降低几何重复”与“降低实例/每帧控制税”同时计入；需要重新发布的改变先做代表性局部验证，不整林盲目重Cook。
+
+CPU15%并不说明没有CPU瓶颈：11700有16逻辑线程，单JS主线程约占总量6.25%；Worker、Chrome GPU和其它线程可使总数约15%，同时主线程仍连续阻塞。GPU总图亦不能代替WebGPU实际队列时间，间歇供给和不同引擎的图表口径会使总体占用低；本轮183ms命令跨度已证明GPU端也不便宜。此轮停在分析边界，不实施优化，不宣称已修复低FPS。
+
+
+<a id="pine-traversal-plan-pages"></a>
+
+## 18. 遍历计划分块更新与临时分配闭合（2026-11-16）
+
+### 18.1 实施边界与来源
+
+**[已验证]** 用户授权修复计划反复全量重建和GC，保持全部实例、画质、SSE与原Cook包。生产改动仅在 `GeometryTraversalPlan.ts`、新增 `GeometryTraversalPlanPages.ts` 和现有 `ViewGeometryExecution.ts`，不修改WGSL、Importer、Cooker、Query、SSE、纹理规格或场景布局。独立算法来源为当前仓库 `90b19b3c` 的完整 `geometryTraversalPlan`／`GeometryTraversalCertificateBuilder`，继续直接复用其全部DAG完整性、队列容量、根需求、溢出与保守proof语义；本地仅改变CPU存储、失效粒度和上传布局，没有新算法移植或外部adoption声明。
+
+### 18.2 最终实现与Cost Card
+
+[GeometryTraversalPlanPages](../../engine/src/render/GeometryTraversalPlanPages.ts)是View内部的唯一计划存储。每65536个输入一页，只在实例间分隔，不拆一个实例的互补DAG证明。当前森林32页。既有planner对脏页完整执行，未触及页继续复用；按共享bounds建立页订阅和版本检查，消除按207万行重复检查同一Product。页合并时检查全局u32计数与原队列上界，显式first/count排除保留槽中的空隙；相邻页只有seed连续且总容量满足时合并边界batch。
+
+seeds由每页复用的typed-array写入器直接生成，删除动态number[]→Uint32Array.from的大型中间体。GPU seeds只上传脏页；某页最大范围增长导致全局offset迁移时，重新上传所有页，并更新frontierWord及批次设置。绑定／资源增长仍由原View owner在命令retirement边界处理，没有新submit、GPU→CPU→GPU控制或长期双实现。公共geometryTraversalPlan的默认调用仍是独立结果，production页显式拥有workspace。
+
+proof阶段保留原节点预算、局部证明、保守误差与GPU实际可见性判断。只当proof值改变有效队列信用时才保存新Map快照、标记脏页；与基础bounds一致的证明或逐值相同的结果不创建新的长期状态。另将单帧访问实例数限制为16384，避免大量已证空实例绕过节点预算形成无界CPU扫描；只影响可选容量收紧进度，不跳过GPU实例、根种子、需求或实际细节。视角／投影／仿射／readiness变化仍失效相应完整计划；aborted命令沿既有certificateRevision=-1重新失效，不能把旧视角零信用带到重试。
+
+| 成本维度 | 理想／预期／最坏与实际结果 |
+|---|---|
+| 无变化帧 | O(unique bounds + plan pages)，不再O(全部实例)反复检查与生成；无需大型临时typed array |
+| 稳定视角proof推进 | 连续≤16384实例，通常最多影响2个65536实例页；原全207万输入重建变为≤131072行的页内重建，实际不变proof还可不触发 |
+| 失效最坏情况 | 相机切换／广泛readiness变化仍可全页重建，完整保守信用必须恢复；本轮不承诺移动时CPU尖峰已全部解决 |
+| CPU存储 | 每页typed buffer几何增长，约小于2倍该页峰值seed words（最小256words）；32页描述和少量bounds订阅，替代每帧巨型number[]和typed copy |
+| GPU存储 | 沿用原seeds／frontier／settings owner；按各页最大seed槽保留空隙。全场实测登记总量1952132941→1952139421B，增6480B；不是驱动显存 |
+| GPU命令 | 分页可能增加边界batch；相邻可合并时合并，不放大64MiB packet预算。对应采样首帧traversal14→20、packet160→156、raster159→155，不能仅看某一项声称GPU提速 |
+| 收益0/50/100% | 0%有效proof变化时无页更新；少量变化只付脏页和小规模汇总；100%页失效保留全量正确路径。稳定小场景仅一个页；理想路径无额外全表税 |
+
+### 18.3 对照结果
+
+**[已验证]** 原始基线来自§17同一天同机器、Chrome157、5173 dev、同一dense-forest、1920×1080 DPR1、原Release、同一off/full采样序列。复用既有基线，不改写原始失败或数据；Windows其它负载未控制，不当正式多轮release资格或通用性能承诺。修正后再次完整加载，维持2069874实例、194Model、32Cell、SSE4及全部既定关闭效果；源资产没有重新导出／Cook／repack。[前后摘要及源码／原件SHA](../../tools/pine-forest-pipeline/results-2026-11-16/traversal-plan-comparison.json)。
+
+| 同机位指标 | 修正前 | 修正后 | 解释 |
+|---|---:|---:|---|
+| 诊断off，20提交帧FPS | 1.7947 | 4.7511 | 本次观察约2.65倍，非硬件普遍承诺 |
+| 提交帧CPU render均值 | 376.424ms | 27.7885ms | 同类调用，下降约92.6% |
+| 提交帧CPU render P95 | 865.94ms | 33.965ms | 未提交的快速调用不混入平均 |
+| full模式scope227，12帧GPU跨度均值 | 182.857ms | 179.715ms | 基本保持，未把小差异宣称GPU优化 |
+| CPU profile长度 | 14.166s | 14.653s | 请求12s，事件循环等待使结束变晚，两个独立窗口 |
+| GC自身采样 | 2263.253ms／15.98% | 40.716ms／0.278% | 按各自窗口归一化；没有宣称GC为0 |
+| planner自身采样 | 2984.45ms | 212.344ms | 修正后期间实际运行帧更多，仍明显降低 |
+| configureTraversal自身采样 | 1561.652ms | 17.074ms | 新页update另约55.624ms，不隐去新owner成本 |
+
+两轮full计时都受大量Pass的span容量限制，不能据此给完整GPU阶段占比。修正后额外只采scope227，12/12完整，均值166.659ms；它的instrumentation不同，不与原full182.857直接配成提速百分比。原逐pass容量失败保留，本轮没有为了仪表通过而放大计时预算或删Pass。稳定GPU仍约180ms，是剩余主要上限；此轮不启动window／packet或着色优化。
+
+**[已验证：画面]** 查看前后相同固定机位原始PNG，构图、树木／地被布局、材质与曝光保持。像素逐值相同99.9735%，所有RGB差≤2/255的像素占99.9968%，平均8bit绝对差0.0005335，存在25个差>8的离散边缘像素（最大93），不称逐bit完全一致。切换树皮近景第280帧、返回dense-forest第301帧，均实际推进帧并达到view-settled；返回画面相对修正后基线99.9918%像素逐值一致。未以单一图像数值取代人工观察，也未修复／授予原有针叶偏暗稀疏的艺术质量。
+
+### 18.4 正确性与生命周期闭合
+
+新鲜engine typecheck、build:test、Pine typecheck与生产构建通过（已有大chunk警告保留）。13项定向合同覆盖页内增量／未改页身份复用、原plan完整seed等价、frustum／SSE／近面与位移保护、readiness撤回与重入、空世界、workspace隔离、存储增长迁移、holes排除，以及超队列深树空间叶独立枚举无丢失／重复。
+
+初版迁移测试错误地假设retire根页会消失seed，实际根需求seed必须保留，断言原失败保存在 `.local/pine-forest/plan-pages-layout-contracts.log`；修正测试夹具，显式模拟零队列范围以覆盖迁移／holes，未改变生产根需求语义或放松断言。最终13项通过记录 `plan-pages-final-contracts-v2.log`。没有重复未受影响的树皮／材质旧检查。
+
+完整森林GPU无page／GPU错误、纹理／几何目标到达；切换机位并返回仍2069874放置。最终close后Geometry allocated／metadata／total与allocation count均0。原源与Release未变；未运行全效果、整林强制abort／device-loss或正式多轮性能资格。此模块关闭于CPU计划与GC修正，下一边界是GPU几何／packet／MASK／Surface归因和成本处理，不自动跨入。
+
+<a id="pine-gpu-packet-cost"></a>
+
+## 19. GPU几何路径归因与实际工作量循环（2026-11-16）
+
+### 19.1 测量口径纠正
+
+**[已验证]** `view-settled`只表明资产目标到达，不表示CPU可选容量证明完成。继续等待 `ViewGeometryExecution.#certificateRefinement === #planInputs.length`，未优化代码的同机位稳态为GPU command span约124–125ms、CPU提交调用约5–6ms、诊断off约8.1FPS。此前约180ms仍有容量证明推进，不得把自然收敛当成后续GPU优化收益。本轮同样保留全部2069874实例、dense-forest、1920×1080 DPR1、SSE4和原Release，既定昂贵效果全部关闭。
+
+**[已验证]** 本帧工作完成头为1679538个selected cluster、128986231个emitted triangle、174139107个selected vertex。最后一项是所选cluster顶点数累加，不能当硬件vertex shader invocation数。原资产唯一源面6569461与本帧实例化后的工作量是不同指标。稳定前的单scope采样仍可能超过384 interval预算；旧失败保留，只采到的部分不称完整阶段耗时。稳定后按occurrence区间分开采集，确保不增大预算。
+
+**[已验证]** `examples/shared/performance-capture.ts`残留旧Cloud编号，把248/249/255的几何耗时误标为Cloud；实际NativeScopeCatalog及生产调用没有编号冲突。本轮纠正到真实Cloud 288–295范围，原始失败JSON不改写。不会据此宣称关闭云能解决这部分几何成本。
+
+### 19.2 已否决的索引预留候选
+
+**[已验证：候选撤出]** 曾直接复用仓库 `39a51597` 的 `viewGeometryPacketWgsl::count_packet_bins` 完整64-ref tile分组、leader检测与bin计数，在同一计数阶段为每个ref保存精确bin内triangle offset，prefix后原emit读取既有分配；删除emit逐cluster对bin计数和全局triangle总数的两次原子加。原五个阶段、两种topology profile、mirror、primitive identity、generation／非法拓扑拒绝和完整零间接参数均保留。稳定完整森林只观察到packet约33.726→32.983ms、command span约124.942→121.337ms，未达到值得留下额外scratch／同步的收益；GPU span的小幅变化也包含其它阶段变化。已完整撤回ABI、View与packet WGSL的候选改动，生产不保留A/B开关、预留表或双实现。本地候选及全部原始记录保存在 `.local/pine-forest/packet-reservation-rejected/` 与 `gpu-packet-stable-ab/`。
+
+| 成本 | 候选变化／边界 |
+|---|---|
+| GPU bytes | control尾部4B/ref，森林32768-ref packet增加131072B；不增加索引payload／packet refs，不挤占原64MiB payload预算；沿原View owner预算、容量检查和退休 |
+| 访问 | 每个有效ref多一次4B顺序预留写与一次4B读；删除emit两次热点全局atomic；header/bin仍每packet完整清零，预留尾部仅有效ref覆盖，空／失败packet不读旧尾部 |
+| shared／ALU | count增加两组64×u32共享数组、一次workgroup barrier和局部offset写；原leader／同bin循环复用；emit不新增dispatch或barrier |
+| 原子竞争 | 理想同bin每64ref只留一次计数预留；50%同bin或多bin按实际不同bin数预留；最高熵64bin时仍可能每ref一次计数原子，但不再有emit的两次；不能仅据原子条数承诺提速 |
+| 0／50／100%收益 | 零triangle的packet不执行count/emit，保留prepare零参；小／高熵tile可能不能摊平新增shared同步；大而同bin场景预期有收益。最终仅以稳定全场配对＋真实GPU输出裁决，收益不足则撤出 |
+| 语义 | 预留offset无重叠／无洞；prefix给出完整范围，任一非法拓扑仍使整packet draw归零；Exact／Query、SSE、Alpha和材质均不变 |
+
+真实GPU oracle已覆盖两种profile各6816条原始primitive身份、四bin、128refs跨tile、65/7/0尾部与空包、旧generation拒绝和新selection重试。同步修复旧oracle的dispatch group/48B参数接线与11 storage buffer能力协商；原两次失败保存在本地，未放宽数值断言。撤回候选后同一oracle再次通过，接线及独立身份／reset检查保留。
+
+### 19.3 实际group长度的统一循环边界
+
+**[已验证：保留]** 同一 `39a51597` 的 `viewGeometrySelectionWgsl::select_groups` 是本地完整语义来源。本轮不改64-lane、每组8-lane合作、group／cluster选择、LOD、HZB拒绝与恢复或fail-open算法。原四处循环固定访问每group的128-slot容量；改为使用已验证的真实 `count`，并让keep生成、mask/rank消费、recovered计数与ref输出共享同一 `cluster_count`。inactive／非法group取0，所有workgroup barrier仍由完整workgroup参与；原status错误不能转成成功空包。有效范围以外的shared尾部既不生成也不读取，不需要新增clear或history。
+
+| Cost Card | 本轮变化 |
+|---|---|
+| bytes／布局 | CPU/GPU新增buffer、texture、共享数组及持久字节均0；12KiB级既有shared工作集与所有ABI不变 |
+| 调度 | dispatch／pass／间接参数数量不变；不增加绑定、atomic或barrier，无回读／submit |
+| 真实访问 | 四处keep/rank/ref循环由128变为count；合法cluster的几何读取、可见性测试及原子发布原样执行，只删除不存在的尾部槽位访问 |
+| 理想／预期／最坏 | 小group删除多数尾部；count=64时删除一半槽位迭代但不是一半总GPU成本；count=128无循环节省，多一个有界select/min；非法count仍status拒绝且不越界 |
+| 盈亏 | 不增加内存和长期维护owner，只有固定边界计算；以完整森林实际selection／command span收益裁决，不能以理论循环数宣布FPS提升 |
+
+**[已验证：正确性]** 真实GPU原始源raster覆盖、cluster HZB恢复及单record reject压力三项oracle通过，均四次机位／背面／返回、130完整实例，missing/extra为0、原depth误差≤1e-7。它们直接运行当前生产内核；未缩源输入或放松原断言。更大group容量、完整森林配对及最终生命周期结果另见本节最终闭合。
+
+### 19.4 最终配对、容量与生命周期闭合
+
+**[已验证：本机一次配对系列，非正式多轮资格]** 基线为 `39a51597` 的未优化packet/selection源码，在只读Vite诊断transform中冻结；最终代码只修改selection实际长度循环。两边都等待全部2069874输入的可选证明完成，均42个batch、136个first窗口、272个first+recovery packet/raster、356个control pass。诊断不增加query预算，分段采样所有选中scope无dropped/gap。各阶段是不同的8帧窗口，不当同一帧精确waterfall。
+
+| 同条件稳态指标 | 原代码 | 最终代码 |
+|---|---:|---:|
+| 诊断off，前后两个64帧合计128帧FPS | 8.0661 | 8.2991 |
+| 同128提交帧CPU render均值 | 5.1212ms | 4.2963ms |
+| 只采command span，前后两组32帧合计64帧GPU均值 | 124.2880ms | 120.5416ms |
+| 同64帧GPU P95 | 127.5843ms | 121.4288ms |
+| 首次遍历，8帧均值 | 25.3200ms | 23.8393ms |
+| HZB补遍历，8帧均值 | 9.4180ms | 8.6285ms |
+| frozen instances，8帧均值 | 4.4675ms | 4.4628ms |
+| packet索引生成，8帧均值 | 33.7261ms | 33.3903ms |
+| indexed raster，8帧均值 | 36.9883ms | 36.6114ms |
+
+完整GPU均值本次降低3.7464ms（约3.01%），off FPS约提高2.89%。CPU没有新增优化，表中的小幅CPU差异只作为观察记录；Windows其它负载未锁定。**不把原先约180ms到本次约120ms的全部下降归因于代码，不宣称已解决低FPS或达到高帧率目标。** 未开启阴影或其它高级效果，也没有改相机、Alpha、纹理、SSE、实例或Cook包。
+
+最终header除frame generation外逐字段完全相同，尤其selectedClusters=1679538、emittedTriangles=128986231、selectedVertices=174139107；没有漏几何换取收益。画面逐像素一致99.9852%，RGB每通道差≤2的像素99.9973%，22个离散像素最大差>8、最大90/255；人工查看同机位PNG，构图／材质／覆盖保持，不能称bit-exact，也未认证既有针叶偏暗稀疏的艺术质量。
+
+新增独立 `view-geometry-group-extent` oracle，用当前CPU/GPU ABI与17个不同task身份，依次覆盖128→1/7/8/9/31/32/127→非法0/129→1重试；最后一个64-lane workgroup只有一个真实task，必须保留2176条最大容量身份且不能重复发布inactive尾部。全部通过。首版empty shadow binding仅16B触发真实GPU最小528B验证失败，改为直接使用现有 `SHADOW_TILE_DOMAIN_BYTES`，原失败保留。旧 `view-geometry-c` 的冻结历史shader/fixture因FrameInstance ABI漂移在原baseline失败，未为旧ABI加入production bridge；撤回本轮试探修改，新oracle直接接当前owner。
+
+新鲜engine build:test、typecheck与Pine生产build通过，既有大chunk提示保留；5个定向真实GPU oracle通过（源覆盖、cluster恢复、reject压力、group长度、packet身份／reset）。最终完整森林close前无GPU/page错误，近树皮→返回林间机位均2069874实例、真实推进帧并达到view-settled；Geometry allocated／metadata／total与allocation count最终均0。未重复已通过的材质检查、未重新导出或Cook、未运行全效果及整场device-loss资格。
+
+最终源码改动为 `view_geometry_selection.ts`、示例计时旧编号修正、两个定向oracle及registry接线；无新增buffer、cache、renderer owner或Runtime旧链。独立自审核对了全部keep/rank消费者范围、所有barrier参与、非法count/status、rejected mask/fail-open、最大128容量和重试。摘要、原件SHA与限制见 [GPU成本证据](../../tools/pine-forest-pipeline/results-2026-11-16/gpu-geometry-cost.json)。
+
+**剩余主要成本／下一边界。** 原型共享解决源与发布体积，没有自动消除实例展开后的每帧工作；当前871678个group任务、4124813个node访问与1.29亿条实际索引三角形，使选择、索引和光栅均昂贵。索引＋光栅仍约70ms，NativeSurface约8ms（前轮分段样本，非同帧精确合计），不是本场景所有成本的主导。进一步显著提升应先研究保留Exact身份／完整可见性的GPU几何工作削减及微三角形执行效率，再做局部实验；不能继续靠微小原子优化、扩大SSE、减少实例或增加in-flight掩盖。本轮关闭于上述小幅、无新增内存的循环优化与完整归因，尚未声称后续算法已经实现。

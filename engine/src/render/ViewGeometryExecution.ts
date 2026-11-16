@@ -16,11 +16,10 @@ import { PreparedComputePipeline } from "../gpu/PreparedPipeline.js";
 import { GeometryDemandSnapshot, prepareGeometryDemandSnapshot } from "../gpu/GeometryDemandSnapshot.js";
 import type { GeometryTraversalAsset } from "../assets/geometry-product/GeometryControlIndex.js";
 import {
-  geometryTraversalPlan,
   geometryTraversalClusterUpperBound,
-  geometryTraversalNodeUpperBound,
-  type GeometryTraversalPlan
+  geometryTraversalNodeUpperBound
 } from "./GeometryTraversalPlan.js";
+import { GeometryTraversalPlanPages } from "./GeometryTraversalPlanPages.js";
 import { packHierarchyViewUniform, HIERARCHICAL_VIEW_OFFSETS } from "./GeometryViewUniform.js";
 import {
   GeometryTraversalCertificateBuilder,
@@ -275,7 +274,7 @@ export class ViewGeometryExecution {
   }
 
   readonly capacity: ViewGeometryCapacity;
-  plan!: GeometryTraversalPlan;
+  readonly plan: GeometryTraversalPlanPages;
   readonly #planInputs: Array<{
     instance: number;
     geometry: number;
@@ -401,6 +400,7 @@ export class ViewGeometryExecution {
     };
     this.#nodeCapacity = boundedCapacity(potentialNodes, VIEW_GEOMETRY_NODE_CAPACITY);
     this.#refCapacity = boundedCapacity(potentialRefs, VIEW_GEOMETRY_REF_QUEUE_CAPACITY);
+    this.plan = new GeometryTraversalPlanPages(this.#planInputs, this.#refCapacity, this.#nodeCapacity);
     let refs = 128;
     while (refs < potentialRefs && refs < VIEW_GEOMETRY_PACKET_CAPACITY) refs *= 2;
     for (;;) {
@@ -605,10 +605,7 @@ export class ViewGeometryExecution {
     const view = frame?.hierarchyView;
     const device = this.graphics.device;
     const product = this.runtime.virtualGeometry!;
-    let changed = this.#boundsRevisions.size === 0;
-    for (const input of this.#planInputs) {
-      if (this.#boundsRevisions.get(input.asset.bounds) !== input.asset.bounds.revision) changed = true;
-    }
+    const boundsChanged = this.plan.boundsChanged();
     if (view) {
       const revision = this.graphics.gpu_scene.queryBindings(command).mutationSerial;
       let viewChanged = revision !== this.#certificateRevision;
@@ -639,7 +636,7 @@ export class ViewGeometryExecution {
         viewChanged ||= !Object.is(this.#certificateProjection[i], value);
         this.#certificateProjection[i] = value;
       }
-      if (changed || viewChanged) {
+      if (boundsChanged || viewChanged) {
         const records = this.graphics.gpu_scene.geometryTraversalRecords(this.runtime.instanceHandle);
         // Measured moving-view proof cost exceeds the saved empty commands.
         // Use the complete topology/DAG bound; only prove the cheap all-LOD
@@ -651,11 +648,11 @@ export class ViewGeometryExecution {
           input.certifiedEmpty = proof.outside();
           input.certificate = undefined;
         }
+        this.plan.invalidateAll();
         this.#certificateRefinement = 0;
         command?.onAborted.addOne(() => {
           this.#certificateRevision = -1;
         });
-        changed = true;
       } else if (this.#certificateRefinement < this.#planInputs.length) {
         // Stable views can finish the optional capacity proof over several
         // ordinary frames. No current-frame readback or selected cut is used.
@@ -671,21 +668,50 @@ export class ViewGeometryExecution {
             ? { matrix: frame.worldToClipMatrix, width: frame.viewportWidth, sse: frame.sse }
             : undefined
         );
-        while (this.#certificateRefinement < this.#planInputs.length && budget.remaining > 0) {
-          const input = this.#planInputs[this.#certificateRefinement++]!;
+        let remainingInstances = 16384;
+        while (this.#certificateRefinement < this.#planInputs.length && budget.remaining > 0 && remainingInstances-- > 0) {
+          const inputIndex = this.#certificateRefinement++;
+          const input = this.#planInputs[inputIndex]!;
           if (input.certifiedEmpty) continue;
           const proof = this.certificateBuilder(input.asset);
           proof.prepare(records, input.ordinal, certificateView);
-          input.certificate = proof.prove(budget, 4096) ? proof.snapshot() : undefined;
-          changed = true;
+          const candidate = proof.prove(budget, 4096);
+          // A proof identical to the admitted conservative bounds changes no
+          // seed or queue credit. Keep the previous immutable result when its
+          // values match; do not allocate a Map/pair set merely for a revision.
+          let useful = false;
+          if (candidate) {
+            for (const [node, pair] of candidate.nodes) {
+              if (pair[0] !== input.asset.bounds.counts[node] || pair[1] !== input.asset.bounds.queueNodes[node]) {
+                useful = true;
+                break;
+              }
+            }
+          }
+          const previous = input.certificate;
+          let equal = useful ? previous?.nodes.size === candidate!.nodes.size : previous === undefined;
+          if (equal && useful) {
+            for (const [node, pair] of candidate!.nodes) {
+              const retained = previous!.nodes.get(node);
+              if (!retained || retained[0] !== pair[0] || retained[1] !== pair[1]) {
+                equal = false;
+                break;
+              }
+            }
+          }
+          if (!equal) {
+            input.certificate = useful ? proof.snapshot() : undefined;
+            this.plan.invalidateInput(inputIndex);
+          }
         }
         command?.onAborted.addOne(() => {
           this.#certificateRevision = -1;
         });
       }
     }
-    if (!changed && this.#settings) return;
-    this.plan = geometryTraversalPlan(this.#planInputs, this.#refCapacity, this.#nodeCapacity);
+    if (!this.plan.update() && this.#settings) {
+      return;
+    }
     const replace = (
       previous: GPUBuffer | undefined,
       label: string,
@@ -707,11 +733,8 @@ export class ViewGeometryExecution {
     let frontierChanged = false;
     const storage = GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST | GPUBufferUsage.COPY_SRC;
     let hierarchyEnd = 0;
-    for (const input of this.#planInputs) {
-      hierarchyEnd = Math.max(
-        hierarchyEnd,
-        input.asset.hierarchyRelocation + input.asset.bounds.queueNodes.length
-      );
+    for (const asset of this.plan.bounds) {
+      hierarchyEnd = Math.max(hierarchyEnd, asset.hierarchyRelocation + asset.bounds.queueNodes.length);
     }
     // One bit per Product node, shared across all instances. This is a frozen
     // residency/demand-frontier certificate, never a CPU camera/visibility cut.
@@ -722,11 +745,8 @@ export class ViewGeometryExecution {
       this.#frontierBits = next;
     }
     const frontier = this.#frontierBits;
-    const seenBounds = new Set<GeometryTraversalAsset["bounds"]>();
-    for (const input of this.#planInputs) {
-      const { bounds, hierarchyRelocation } = input.asset;
-      if (seenBounds.has(bounds)) continue;
-      seenBounds.add(bounds);
+    for (const asset of this.plan.bounds) {
+      const { bounds, hierarchyRelocation } = asset;
       if (this.#boundsRevisions.get(bounds) === bounds.revision) continue;
       frontierChanged = true;
       // Product allocations need not start on a 32-node boundary. Preserve
@@ -744,7 +764,7 @@ export class ViewGeometryExecution {
         }
       }
     }
-    this.#frontierWord = this.#nodeCapacity * 12 + this.plan.seeds.byteLength / 4;
+    this.#frontierWord = this.#nodeCapacity * 12 + this.plan.seedWords;
     this.#seeds = replace(
       this.#seeds,
       "View certified spatial seeds",
@@ -758,7 +778,13 @@ export class ViewGeometryExecution {
         device.queue.writeBuffer(buffer, offset, bytes.buffer, bytes.byteOffset, bytes.byteLength);
       }
     };
-    upload(this.#seeds, 64 + this.#nodeCapacity * 3 * 16, this.plan.seeds);
+    const seedPages = previousSeeds !== this.#seeds ? this.plan.pages : this.plan.uploads;
+    for (const page of seedPages) {
+      if (page.plan!.seeds.byteLength) {
+        upload(this.#seeds,
+          64 + this.#nodeCapacity * 3 * 16 + page.offset * 4, page.plan!.seeds);
+      }
+    }
     if (
       frontier.length &&
       (frontierChanged || previousSeeds !== this.#seeds || previousFrontierWord !== this.#frontierWord)
@@ -828,8 +854,8 @@ export class ViewGeometryExecution {
           ? this.#batches[index]!.recoveryGroup
           : selectionGroup(index * 512 + 256)
     }));
-    for (const input of this.#planInputs) {
-      this.#boundsRevisions.set(input.asset.bounds, input.asset.bounds.revision);
+    for (const asset of this.plan.bounds) {
+      this.#boundsRevisions.set(asset.bounds, asset.bounds.revision);
     }
   }
 

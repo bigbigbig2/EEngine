@@ -272,6 +272,8 @@ validation typecheck失败，涉及geometry-scale-acceptance、renderer-cpu-host
 
 **用户裁决：暂停。** 由于收益微小且没有超过已测波动，保存现有Phase1代码和文档，不验收、不扩大迁移、不进入Phase2。本次Git提交为问题检查点，不是稳定发布或性能通过。当前用户的提交授权覆盖本检查点，不表示允许恢复测试/重构。
 
+**后续合并记录（2026-11-16）：** 按用户授权合并远程`fa3879eee3a08eda35ebeb43967d4edbc8338fcc`与本地暂停提交`e53378746f357075a7a665efdae6d4aeeb6d3df0`。保留远程遍历计划分页/种子复用、按实际组长度裁剪空工作和partial/empty/stale/retry断言，同时保留本地command事务上传、World/View绑定与12-storage准入。远程新增group-extent oracle由已删除Frame336 fixture适配到当前World/View fixture。只运行TypeScript类型检查、受影响MJS静态语法和diff检查；未运行构建、GPU oracle、Bistro或性能采集。远程森林历史证据不构成合并树的新资格；下述已知WGSL失败与Phase1暂停状态保持。
+
 #### G.1 提交包含什么，哪些结果不能互相替代
 
 - 提交主树已有World256＋AABB32、Camera Clip64＋stamp4直接槽、Opaque/BLEND共享、Shadow无Clip实例表、QuerySource128以及对应绑定/合同/fixture迁移；保留后续访问收窄和最后类型化reader试验。旧336B生产ABI已移除，不恢复双执行链。

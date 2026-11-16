@@ -1,0 +1,469 @@
+{
+  "schema": "pine-forest-runtime-audit-v1",
+  "revision": "90b19b3c",
+  "environment": {
+    "chrome": "157.0.8103.51",
+    "adapter": {
+      "vendor": "nvidia",
+      "architecture": "turing",
+      "device": "",
+      "description": "",
+      "driver": null
+    },
+    "output": {
+      "css": [
+        1920,
+        1080
+      ],
+      "output": [
+        1920,
+        1080
+      ],
+      "internal": [
+        1920,
+        1080
+      ],
+      "pixelRatio": 1,
+      "renderScale": 1
+    },
+    "headless": true,
+    "server": "Vite dev 5173",
+    "uncontrolledWindowsWorkload": true
+  },
+  "scope": "Analysis only; existing Release; no Cook, quality, SSE or instance changes",
+  "release": "862b92c3189db3fcddf17945fa5872fd509352d2860709e06ccdcec6755fcd30",
+  "placements": 2069874,
+  "sourceTriangles": 6569461,
+  "cells": 32,
+  "effects": {
+    "vsm": false,
+    "ao": false,
+    "gi": false,
+    "ssr": false
+  },
+  "postEffects": {
+    "bloom": false,
+    "fsr": false,
+    "jitter": false
+  },
+  "startup": {
+    "attachMs": 4010.6150000002235,
+    "firstFrameMs": 291246.0700000003,
+    "settledAtMs": 427703.8200000003,
+    "firstFrameBytes": 261184051,
+    "settledBytes": 368045515,
+    "settledRanges": 3159
+  },
+  "steady": {
+    "refinement": {
+      "epoch": 2,
+      "phase": "view-settled",
+      "firstCompletedAtMs": 291772.5300000012,
+      "settledAtMs": 427703.8200000003,
+      "completedFrame": 277,
+      "texturesFull": true,
+      "geometryTarget": true,
+      "vsmValid": true,
+      "error": null
+    },
+    "readBytesUnchangedAfterSettle": true,
+    "pendingReads": 0,
+    "hostOff": {
+      "submitted": 20,
+      "elapsedMs": 11143.780000001192,
+      "fps": 1.7947231549795366,
+      "rafInterval": {
+        "samples": 123,
+        "mean": 89.70296747967453,
+        "p50": 16.714999999967404,
+        "p95": 283.429999999993,
+        "max": 1050.0900000000256
+      },
+      "renderCall": {
+        "samples": 123,
+        "mean": 61.21101626025407,
+        "p50": 0.005000000819563866,
+        "p95": 308.64000000059605,
+        "max": 1073.8800000008196
+      },
+      "renderedCalls": {
+        "samples": 20,
+        "mean": 376.42425000006335,
+        "p50": 272.2700000014156,
+        "p95": 865.9399999994785,
+        "max": 1073.8800000008196
+      },
+      "deferredCalls": 103,
+      "submissionInterval": {
+        "samples": 19,
+        "mean": 553.7389473683739,
+        "p50": 494.5449999999255,
+        "p95": 1238.964999999851,
+        "max": 1238.964999999851
+      },
+      "admissionBefore": {
+        "submittedCount": 240,
+        "completedCount": 238,
+        "failedCompletionCount": 0,
+        "inFlight": 2,
+        "inFlightLimit": 2,
+        "admissionProfile": "latency",
+        "frameContextCapacity": 3,
+        "peakInFlight": 2,
+        "transientPhysical": {
+          "allocatedBytes": 109193648,
+          "reusableBytes": 82944112,
+          "activeBytes": 0,
+          "pendingBytes": 0,
+          "uploadBytes": 26249536,
+          "exclusiveBytes": 26249536
+        },
+        "pendingTransactions": 0,
+        "transientOverlapBudget": 268435456,
+        "renderedFrameCount": 240,
+        "lastDeferral": "gpu-completion",
+        "completionDeferredTicks": 602,
+        "publicationDeferredTicks": 1,
+        "historyDeferredTicks": 0
+      },
+      "admissionAfter": {
+        "submittedCount": 260,
+        "completedCount": 258,
+        "failedCompletionCount": 0,
+        "inFlight": 2,
+        "inFlightLimit": 2,
+        "admissionProfile": "latency",
+        "frameContextCapacity": 3,
+        "peakInFlight": 2,
+        "transientPhysical": {
+          "allocatedBytes": 109193648,
+          "reusableBytes": 82944112,
+          "activeBytes": 0,
+          "pendingBytes": 0,
+          "uploadBytes": 26249536,
+          "exclusiveBytes": 26249536
+        },
+        "pendingTransactions": 0,
+        "transientOverlapBudget": 268435456,
+        "renderedFrameCount": 260,
+        "lastDeferral": "gpu-completion",
+        "completionDeferredTicks": 705,
+        "publicationDeferredTicks": 1,
+        "historyDeferredTicks": 0
+      }
+    },
+    "cpuProfileWallMs": 14165.906,
+    "cpuProfileSelf": [
+      {
+        "key": "(idle)|",
+        "ms": 4570.761
+      },
+      {
+        "key": "geometryTraversalPlan|http://localhost:5173/@fs/D:/shu/engine/engine/src/render/GeometryTraversalPlan.ts",
+        "ms": 2984.45
+      },
+      {
+        "key": "(garbage collector)|",
+        "ms": 2263.253
+      },
+      {
+        "key": "(program)|",
+        "ms": 2065.642
+      },
+      {
+        "key": "configureTraversal|http://localhost:5173/@fs/D:/shu/engine/engine/src/render/ViewGeometryExecution.ts",
+        "ms": 1561.652
+      },
+      {
+        "key": "begin|http://localhost:5173/@fs/D:/shu/engine/engine/src/render/ViewGeometryExecution.ts",
+        "ms": 91.782
+      },
+      {
+        "key": "setBindGroup|",
+        "ms": 73.677
+      },
+      {
+        "key": "beginRenderPass|",
+        "ms": 65.366
+      },
+      {
+        "key": "writeBuffer|",
+        "ms": 62.11
+      },
+      {
+        "key": "get products|http://localhost:5173/@fs/D:/shu/engine/engine/src/gpu/ScenePublication.ts",
+        "ms": 50.245
+      },
+      {
+        "key": "beginComputePass|",
+        "ms": 45.192
+      },
+      {
+        "key": "metricReject|http://localhost:5173/@fs/D:/shu/engine/engine/src/render/GeometryTraversalFrustum.ts",
+        "ms": 38.43
+      },
+      {
+        "key": "outside|http://localhost:5173/@fs/D:/shu/engine/engine/src/render/GeometryTraversalFrustum.ts",
+        "ms": 30.92
+      },
+      {
+        "key": "|http://localhost:5173/@fs/D:/shu/engine/engine/src/render/ViewGeometryExecution.ts",
+        "ms": 29.841
+      }
+    ],
+    "gpuCommandSpanMs": {
+      "samples": 12,
+      "mean": 182.85738933333332,
+      "p50": 182.352128,
+      "p95": 186.13465599999998,
+      "max": 186.13465599999998
+    },
+    "fullGpuDecompositionValid": false,
+    "fullGpuFailure": "12/12 span-capacity-exceeded; command span available, downstream pass breakdown incomplete",
+    "firstInstrumentedFrameScopeOccurrences": {
+      "10": 1,
+      "11": 1,
+      "12": 1,
+      "14": 1,
+      "227": 1,
+      "245": 1,
+      "246": 173,
+      "247": 14,
+      "249": 160,
+      "255": 159
+    },
+    "cpuInstrumented": [
+      {
+        "scope": "Scene prepare",
+        "samples": 12,
+        "mean": 0.05416666685293118,
+        "p50": 0.044999999925494194,
+        "p95": 0.08999999985098839,
+        "max": 0.08999999985098839
+      },
+      {
+        "scope": "View prepare (synchronous segment)",
+        "samples": 12,
+        "mean": 0.25291666652386385,
+        "p50": 0.2149999998509884,
+        "p95": 0.4100000001490116,
+        "max": 0.4100000001490116
+      },
+      {
+        "scope": "Execute",
+        "samples": 12,
+        "mean": 351.89083333313465,
+        "p50": 234.42500000074506,
+        "p95": 1037.910000000149,
+        "max": 1037.910000000149
+      },
+      {
+        "scope": "Pass encode",
+        "samples": 12,
+        "mean": 323.2162500002111,
+        "p50": 227.90000000037253,
+        "p95": 1029.359999999404,
+        "max": 1029.359999999404
+      }
+    ],
+    "registeredResourceBytes": 1952132941,
+    "registeredOwners": {
+      "XeGtaoTemporal": {
+        "buffer": 144
+      },
+      "Fsr3UpscalerRuntime": {
+        "buffer": 176,
+        "texture": 1
+      },
+      "TextureResidency": {
+        "texture": 221050572
+      },
+      "VirtualTextureResidency": {
+        "texture": 252575744
+      },
+      "VirtualTextureFeedback": {
+        "buffer": 2753188
+      },
+      "GPUStagingBufferAllocator": {
+        "buffer": 26249536
+      },
+      "GpuNativeMaterialPublication": {
+        "buffer": 71856
+      },
+      "GpuAssetStore": {
+        "buffer": 1412
+      },
+      "GpuScene": {
+        "buffer": 405804608
+      },
+      "GpuRenderWorld": {
+        "buffer": 848
+      },
+      "NativeTemporalSeed": {
+        "buffer": 272,
+        "texture": 107827200
+      },
+      "ViewGeometryExecution": {
+        "buffer": 844684088
+      },
+      "FinalPixelLighting": {
+        "buffer": 592
+      },
+      "LocalLightWork": {
+        "buffer": 640
+      },
+      "GPUTextureAllocator": {
+        "texture": 82944000
+      },
+      "HierarchicalZBuffer": {
+        "buffer": 528
+      },
+      "NativeExecutionBins": {
+        "buffer": 8165820
+      },
+      "GPUBufferAllocator": {
+        "buffer": 112
+      },
+      "NativeSurface": {
+        "buffer": 1600,
+        "texture": 4
+      }
+    },
+    "geometry": {
+      "allocatedBytes": 536870912,
+      "metadataBytes": 136015600,
+      "totalBytes": 672886512,
+      "peakBytes": 536870912,
+      "metadataPeakBytes": 137223760,
+      "totalPeakBytes": 674094672,
+      "allocations": 4,
+      "metadataAllocations": 2,
+      "limitBytes": 1073741824,
+      "metadataLimitBytes": 805306368
+    },
+    "metricsBefore": [
+      {
+        "name": "LayoutDuration",
+        "value": 0.044027
+      },
+      {
+        "name": "ScriptDuration",
+        "value": 375.974675
+      },
+      {
+        "name": "TaskDuration",
+        "value": 421.895027
+      },
+      {
+        "name": "JSHeapUsedSize",
+        "value": 2388009656
+      },
+      {
+        "name": "JSHeapTotalSize",
+        "value": 2443304960
+      }
+    ],
+    "metricsAfter": [
+      {
+        "name": "LayoutDuration",
+        "value": 0.044027
+      },
+      {
+        "name": "ScriptDuration",
+        "value": 383.41105
+      },
+      {
+        "name": "TaskDuration",
+        "value": 431.500991
+      },
+      {
+        "name": "JSHeapUsedSize",
+        "value": 3246013156
+      },
+      {
+        "name": "JSHeapTotalSize",
+        "value": 3304415232
+      }
+    ]
+  },
+  "streaming": {
+    "requested": 3674,
+    "deduplicated": 648,
+    "stale": 0,
+    "failed": 0,
+    "resident": 737,
+    "staged": 0,
+    "stagedBytes": 0,
+    "peakStagedBytes": 4650208,
+    "stagingBackpressure": 0,
+    "stageBudgetDeferrals": 0,
+    "allocationWaitP95Ms": 0,
+    "verifiedWaitP95Ms": 1560.269999999553,
+    "publicationWaitP95Ms": 1508.7900000009686,
+    "uploadedBytes": 94926160,
+    "blockedUploads": 0,
+    "verifiedBytes": 0,
+    "peakBufferedBytes": 37092632,
+    "pending": 0,
+    "lastError": null,
+    "lastRetryError": null,
+    "readLatencyP50Ms": 3967.780000001192,
+    "readLatencyP95Ms": 9963.690000001341,
+    "inFlightBytes": 0,
+    "peakInFlightBytes": 36341832,
+    "retries": 0,
+    "cancelled": 1,
+    "lateResults": 0,
+    "uploadBudgetExhausted": 0,
+    "demandOverflow": 0,
+    "malformedReadbacks": 0,
+    "adaptive": {
+      "enabled": true,
+      "pressureSamples": 283,
+      "budgetChanges": 0,
+      "cameraCutBursts": 1,
+      "throttledFrames": 0,
+      "lastPressure": {
+        "cameraState": "stable",
+        "gpuPressure": 0,
+        "framePressure": 0,
+        "ioPressure": 0
+      },
+      "budget": {
+        "maxConcurrentReads": 8,
+        "maxInFlightBytes": 67108864,
+        "maxUploadBytesPerFrame": 8388608
+      }
+    }
+  },
+  "errors": [],
+  "evidence": [
+    {
+      "path": ".local/pine-forest/perf-audit-2026-11-16/result.json",
+      "sha256": "fbc542e9fd16dbeb144a35a3e9a95bc2a114a85df9b8f08e42e98e628945ee5a"
+    },
+    {
+      "path": ".local/pine-forest/perf-audit-2026-11-16/steady-cpu-profile.json",
+      "sha256": "ea3e2d1a5e7de5c418f5251021b57a0fb3df933cb743fd39b6708bd351dfb807"
+    },
+    {
+      "path": ".local/pine-forest/perf-audit-2026-11-16/uninstrumented.json",
+      "sha256": "4d109625bb2d1fc30b26c1aa90729234e4762aad68f0545ad38355308f948550"
+    },
+    {
+      "path": ".local/pine-forest/perf-audit-2026-11-16/profiled.json",
+      "sha256": "21e98f0a7eaf5cd9f8403ebd5a4ac899ddfaaeb9beb1b3ddd7bcbbdf80f83bb4"
+    },
+    {
+      "path": ".local/pine-forest/perf-audit-2026-11-16/steady.png",
+      "sha256": "f3bd3775af511caa1e7bca48160a4046389999d330014bbb25e4a9a4704820d7"
+    }
+  ],
+  "limitations": [
+    "Local diagnostic, not controlled release benchmark",
+    "Aggregate GPU timestamp is valid; missing pass spans prohibit complete stage attribution",
+    "Scheduler read latency includes browser/CPU queueing and cannot isolate HDD service time",
+    "No previous-revision paired sample; no regression percentage",
+    "No production code was modified"
+  ]
+}

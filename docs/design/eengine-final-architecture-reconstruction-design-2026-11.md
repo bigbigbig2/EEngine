@@ -897,4 +897,3 @@ TinyBVH/Godot pins由本轮GitHub只读连接器commit解析与固定文件读�
 | [GPUCommandContext.ts](../../engine/src/framegraph/GPUCommandContext.ts):460 | 批量command buffers一次submit |
 | [FrameCoordinator.ts](../../engine/src/render/FrameCoordinator.ts):218 | pending事务与提交/abort/fence |
 | [pine-forest/main.ts](../../examples/integrated/pine-forest/main.ts):148、186 | 当前基础日光与完整attach/prepare策略 |
-
