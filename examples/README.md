@@ -25,6 +25,7 @@ examples/
 | --- | --- | --- | --- |
 | `integrated/zorah-virtual-geometry` | 完整公开 Zorah v2（含山体）：16.27 亿唯一源面、16988 个原始节点；SSE 2、基础双方向光、WASD 漫游 | `yarn demo:zorah` | 5186 |
 | `integrated/sponza` | 完整离线 Sponza + Bistro 默认效果 + Surfel GI V2；资产仅本地 | `yarn demo:sponza` | 5184 |
+| `integrated/pine-forest` | Poly Haven 完整无水松林，保留全部植被布局；共享枝叶原型、VT 与物理日光，默认关闭阴影和高级效果 | `yarn demo:pine-forest` | 5188 |
 | `integrated/bistro-texture-compression` | Bistro Exterior + authored materials + BC texture product；默认 Cooked，`?mode=raw` 走浏览器 Raw cook | `yarn demo:bistro` | 5174 |
 | `integrated/dungeon-warkarma-texture-compression` | Dungeon Warkarma 离线 cook 几何与 BC 贴图；控件与渲染默认值与 Bistro 示例一致 | `yarn demo:dungeon` | 5176 |
 | `modules/surfel-gi` | 程序化 Cornell / room / thin geometry，WebGIYA Surfel GI V2 调试 | `yarn demo:surfel-gi` | 5183 |
@@ -66,6 +67,7 @@ yarn dev                 # 5173，一个 dev server 提供全部示例
 yarn cook:zorah          # 完整公开 Zorah，Native source receipt 校验、发布及独立验证
 yarn demo:zorah          # 5186，完整 Zorah 虚拟几何与自由漫游
 yarn demo:sponza         # 5184，离线 Sponza 综合效果
+yarn demo:pine-forest    # 5188，完整无水松林与植被布局，复用现有 Cook 包
 yarn demo:bistro         # 5174，只启动 Bistro 示例
 yarn demo:dungeon        # 5176，只启动 Dungeon 示例
 yarn demo:surfel-gi      # 5183，只启动 Surfel GI V2
@@ -78,6 +80,7 @@ yarn demo:hello-hdr-gltf # 5178，只启动 HDR + glTF 模块
 ```text
 http://localhost:5173/integrated/bistro-texture-compression/index.html
 http://localhost:5173/integrated/dungeon-warkarma-texture-compression/index.html
+http://localhost:5173/integrated/pine-forest/index.html
 http://localhost:5183/modules/surfel-gi/index.html
 http://localhost:5173/modules/hello-cube/index.html
 http://localhost:5173/modules/sky-atmosphere/index.html
