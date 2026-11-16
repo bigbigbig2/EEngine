@@ -53,6 +53,26 @@ export interface ResourceAccountingSnapshot {
   readonly owners: Readonly<Record<string, Readonly<Partial<Record<AccountedResourceKind, number>>>>>;
 }
 
+export interface ResourceAccountingEvent {
+  readonly sequence: number;
+  readonly atMs: number;
+  readonly action: "created" | "retired" | "reactivated" | "destroyed" | "borrowed" | "suballocation";
+  readonly resourceId: number;
+  readonly owner: string;
+  readonly bytes: number;
+  readonly offset?: number;
+  readonly totalBytes: number;
+  readonly retiredBytes: number;
+}
+
+/** Explicit bounded diagnostic recording; never required by production consumers. */
+export interface ResourceAccountingRecording {
+  readonly schemaVersion: 1;
+  readonly initial: readonly (ResourceHandle & { readonly retired: boolean })[];
+  readonly events: readonly ResourceAccountingEvent[];
+  readonly droppedEvents: number;
+}
+
 export class ResourceAccounting {
   private revision = 0;
   private nextId = 1;
@@ -70,6 +90,93 @@ export class ResourceAccounting {
     AccountedResourceCategory,
     { bytes: number; peakBytes: number; count: number }
   >();
+
+  private recording: {
+    capacity: number;
+    initial: ResourceAccountingRecording["initial"];
+    events: ResourceAccountingEvent[];
+    droppedEvents: number;
+    sequence: number;
+  } | null = null;
+
+  resourceDetails(): ResourceAccountingRecording["initial"] {
+    return [...this.resources.values()].map((resource) => ({
+      ...resource,
+      retired: this.retired.has(resource.id)
+    }));
+  }
+
+  beginRecording(capacity = 65536): void {
+    if (this.recording !== null) {
+      throw new Error("Resource accounting recording is already active");
+    }
+    if (!Number.isSafeInteger(capacity) || capacity < 1) {
+      throw new RangeError("Invalid resource event capacity");
+    }
+    this.recording = {
+      capacity,
+      initial: this.resourceDetails(),
+      events: [],
+      droppedEvents: 0,
+      sequence: 0
+    };
+  }
+
+  endRecording(): ResourceAccountingRecording {
+    const recording = this.recording;
+    if (recording === null) {
+      throw new Error("Resource accounting recording is not active");
+    }
+    this.recording = null;
+    return {
+      schemaVersion: 1,
+      initial: recording.initial,
+      events: recording.events,
+      droppedEvents: recording.droppedEvents
+    };
+  }
+
+  /** A borrowed view or suballocation is a relation, never a second allocation. */
+  recordRelation(handle: ResourceHandle, owner: string, offset = 0, bytes = handle.bytes): void {
+    if (this.resources.get(handle.id) !== handle || !owner) {
+      throw new Error("Resource relation requires a live physical allocation and consumer owner");
+    }
+    if (!Number.isSafeInteger(offset) || !Number.isSafeInteger(bytes) ||
+        offset < 0 || bytes < 0 || offset > handle.bytes - bytes) {
+      throw new RangeError("Resource relation exceeds physical allocation");
+    }
+    this.recordEvent(offset === 0 && bytes === handle.bytes ? "borrowed" : "suballocation",
+      handle, owner, offset, bytes);
+  }
+
+  private recordEvent(
+    action: ResourceAccountingEvent["action"],
+    handle: ResourceHandle,
+    owner = handle.owner,
+    offset?: number,
+    bytes = handle.bytes
+  ): void {
+    const recording = this.recording;
+    if (recording === null) {
+      return;
+    }
+    const sequence = recording.sequence++;
+    if (recording.events.length >= recording.capacity) {
+      recording.droppedEvents++;
+      return;
+    }
+    recording.events.push({
+      sequence,
+      atMs: performance.now(),
+      action,
+      resourceId: handle.id,
+      owner,
+      bytes,
+      ...(offset === undefined ? {} : { offset }),
+      totalBytes: this.currentBytes,
+      retiredBytes: this.retiredBytes
+    });
+  }
 
   created(input: ResourceAccountedInput, physical?: object): ResourceHandle {
     validateInput(input);
@@ -110,6 +217,7 @@ export class ResourceAccounting {
     category.count++;
     category.peakBytes = Math.max(category.peakBytes, category.bytes);
     this.categoryStats.set(handle.category, category);
+    this.recordEvent("created", handle);
     return handle;
   }
 
@@ -128,12 +236,14 @@ export class ResourceAccounting {
     const category = this.categoryStats.get(current.category)!;
     category.bytes -= current.bytes;
     category.count--;
+    this.recordEvent("destroyed", current);
   }
 
   setRetired(handle: ResourceHandle, retired: boolean): void {
     if (this.resources.get(handle.id) !== handle) {
       throw new Error("Unknown accounting resource");
     }
+    const changed = retired !== this.retired.has(handle.id);
     if (retired && !this.retired.has(handle.id)) {
       this.revision++;
       this.retired.add(handle.id);
@@ -145,6 +255,9 @@ export class ResourceAccounting {
     }
     this.retiredPeakBytes = Math.max(this.retiredPeakBytes, this.retiredBytes);
     this.livePeakBytes = Math.max(this.livePeakBytes, this.currentBytes - this.retiredBytes);
+    if (changed) {
+      this.recordEvent(retired ? "retired" : "reactivated", handle);
+    }
   }
 
   snapshot(includeResourceRows = false): ResourceAccountingSnapshot {
