@@ -23,10 +23,8 @@ verifies:
     - engine/src/gpu/TextureResidency.ts
     - engine/src/gpu/GpuVisibilityKeyAbi.ts
     - engine/src/render/passes/PackedVisibilityPass.ts
-    - engine/src/render/FrameGeometryArena.ts
     - engine/src/render/surface/NativeExecutionBins.ts
-    - engine/src/render/surface/NativeVisibilityPass.ts
-    - engine/src/render/surface/NativeRasterWorkPartitions.ts
+    - engine/src/render/ViewGeometryExecution.ts
     - engine/src/render/vsm/VsmAtlasRasterPass.ts
     - engine/src/render/passes/fsr3/Fsr3UpscalerRuntime.ts
     - engine/src/framegraph/FrameGraph.ts
@@ -37,9 +35,6 @@ verifies:
     - engine/src/gpu/GeometryProductGpuAbiV1.ts
     - engine/src/gpu/GeometryPageStreamingRuntime.ts
     - engine/src/assets/geometry-product/VirtualGeometrySceneSourceV1.ts
-    - engine/src/render/HierarchicalWorkGenerator.ts
-    - engine/src/render/MeshletWorkCandidate.ts
-    - engine/src/shaders/frame_geometry_vertices.ts
     - engine/src/shaders/surface_geometry_completion.ts
     - engine/tools/asset-core/src/geometry/GeometryCooker.cpp
 ---
@@ -47,6 +42,8 @@ verifies:
 # EEngine Native Shading 架构不变量
 
 本文只定义跨模块持续有效的架构约束。总体粗路线由 [文档导航](../README.md) 导航，当前模块唯一设计/执行由其中的 authority/currentSlice 导航；真实实现以源码和直接消费者为准，已实现事实见 [domains](../domains/README.md)。本文不维护施工顺序、模块状态或待实现算法。
+
+2026-11-16用户明确授权恢复B++前`ceb18015`稳定生产链：当前仍为原full-rate NativeSurface、直接像素planar SSSR Receiver与原Temporal Seed写域，保留既有SSSR固定Full/Low Trace、FSR3、VSM/AO/GI/Weather。B++历史合同不再约束生产ABI；本轮不是继续VRS或添加第二套owner，实际恢复与验证见[恢复记录](../implementation/EEngine_Bpp_Implementation_Plan_2026-11-16.md#production-recovery)。
 
 2026-10-14 起按用户方向先完善功能效果，再集中优化完整组合。V5 已落地实现继续使用，未完成的性能资格保留责任；不以旧性能计划先通过作为 AO、VT 等新功能的统一前置。长期目标仍为 GPU-Driven、WebGPU Native、AAA 画面与可持续扩展，低内存设备按实际能力与工作集分档；按2026-10-17用户要求，4GB不是复杂大场景或全部效果的质量承诺。
 

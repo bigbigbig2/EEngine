@@ -8,8 +8,11 @@ const args = process.argv.slice(2),
     const i = args.indexOf("--" + name);
     return i < 0 ? fallback : args[i + 1];
   };
-const oldRoot = resolve(value("old", ".local/bpp-pair-old"));
-const currentRoot = resolve(value("current", ".local/bpp-pair-current"));
+if (!value("old", "") || !value("current", "")) {
+  throw Error("Select both frozen build roots explicitly with --old and --current");
+}
+const oldRoot = resolve(value("old"));
+const currentRoot = resolve(value("current"));
 const output = resolve(value("out", ".local/validation/bpp-paired-2026-11-16/receiver-layout-pair.json"));
 const old = await import(pathToFileURL(resolve(oldRoot, "engine/.test-dist/render/reflections/SssrAbi.js")));
 const current = await import(
@@ -17,7 +20,8 @@ const current = await import(
 );
 const variants = [old, current].map((abi) => ({
   read: abi.SSSR_RECEIVER_WGSL,
-  write: abi.sssrReceiverWriteWgsl(1)
+  write: abi.sssrReceiverWriteWgsl(1),
+  stride: abi.sssrReceiverStride(1) + (abi.SSSR_RECEIVER_ABI_VERSION === 2 ? 4 : 0)
 }));
 const server = createServer((request, response) => {
   response.writeHead(200, { "Content-Type": "text/html" });
@@ -60,7 +64,7 @@ try {
       receiverBuffers = [];
     for (let version = 0; version < 2; version++) {
       const receivers = make(
-        pixels * (version ? 28 : 24),
+        pixels * variants[version].stride,
         GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_SRC | GPUBufferUsage.COPY_DST
       );
       receiverBuffers.push(receivers);
@@ -200,7 +204,7 @@ let v=f32(i%256u)/256.0;sssr_write_receiver(i,vec4f(0,0,1,0.25),vec4f(0,0,1,1),v
     return {
       width,
       height,
-      receiverBytes: [pixels * 24, pixels * 28],
+      receiverBytes: variants.map((variant) => pixels * variant.stride),
       results,
       numeric,
       numericScalarChecks: pixels * 4,

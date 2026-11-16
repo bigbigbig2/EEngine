@@ -30,7 +30,7 @@ struct SurfelVisibilityFrame {
 @group(0) @binding(10) var<storage, read> product_bank_2: array<u32>;
 @group(0) @binding(11) var<storage, read> product_bank_3: array<u32>;
 const geometry_needs: u32 = ${needs}u;
-${surfaceGeometryCompletionWgsl(needs, true)}
+${surfaceGeometryCompletionWgsl(needs)}
 ${PRIMARY_SURFACE_POSITION_WGSL}
 struct SurfelReceiver {
   position: vec3f,

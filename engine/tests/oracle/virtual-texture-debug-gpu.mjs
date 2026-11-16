@@ -30,7 +30,7 @@ export async function runVirtualTextureDebugGpu(device) {
   for (let mip = 0; mip < 4; mip++) mipData.set([512 >> mip, 512 >> mip, Math.ceil((512 >> mip) / 128), mip === 0 ? 0 : mip === 1 ? 16 : 20, 0, 0, 0], mip * 7);
   device.queue.writeBuffer(constants, 0, mipData);
   const settings = buffer(32, GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST);
-  const output = buffer(256, GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_SRC | GPUBufferUsage.COPY_DST);
+  const output = buffer(32, GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_SRC | GPUBufferUsage.COPY_DST);
   const readback = buffer(256, GPUBufferUsage.MAP_READ | GPUBufferUsage.COPY_DST);
   const shader = (diagnostic) => `
 struct Settings { source_payload: vec4u, parameters: vec4f }
@@ -41,12 +41,7 @@ struct Settings { source_payload: vec4u, parameters: vec4f }
 @group(1) @binding(1) var atlas: texture_2d_array<f32>;
 @group(1) @binding(2) var filtering: sampler;
 fn native_material_constant(base: u32, at: u32) -> f32 { return constants[base + at]; }
-fn native_vt_record(page: u32, kind: u32) {
-  result[4u + kind] += 1u;
-  // Exact identities in addition to counts: catches losing the secondary mip
-  // or reporting an ancestor as wanted during cold/return transitions.
-  result[8u + kind * 8u + result[4u + kind] - 1u] = page;
-}
+fn native_vt_record(page: u32, kind: u32) { result[4u + kind] += 1u; }
 ${virtualTextureSampleWgsl(diagnostic)}
 @compute @workgroup_size(1) fn main() {
   let delta = settings.parameters.x;
@@ -56,14 +51,11 @@ ${virtualTextureSampleWgsl(diagnostic)}
 }`;
   const samplePipelines = [];
   for (const diagnostic of [false, true]) samplePipelines.push(await device.createComputePipelineAsync({ layout: "auto", compute: { module: device.createShaderModule({ code: shader(diagnostic) }), entryPoint: "main" } }));
-  async function sample({ first, second, mode, selected = 0, delta = Math.SQRT2 / 512, diagnostic = true,
-    missing = false, resident = false }) {
+  async function sample({ first, second, mode, selected = 0, delta = Math.SQRT2 / 512, diagnostic = true }) {
     const entries = new Uint32Array(2048);
     entries[0] = 0; entries[1] = 1 | (first << 24);
     entries[32] = second === 2 ? 0 : 1; entries[33] = 1 | (second << 24);
     entries[40] = 0; entries[41] = 1 | (2 << 24);
-    if (missing) { entries[0] = 0xffffffff; entries[1] = 0; entries[32] = 0xffffffff; entries[33] = 0; }
-    if (resident) { entries[0] = 1; entries[1] = 1; entries[32] = 0; entries[33] = 1 | (1 << 24); }
     device.queue.writeTexture({ texture: table }, entries, { bytesPerRow: 8192 }, [1024, 1]);
     const data = new ArrayBuffer(32), words = new Uint32Array(data), floats = new Float32Array(data);
     words[2] = mode; words[3] = selected; floats[4] = delta;
@@ -73,11 +65,10 @@ ${virtualTextureSampleWgsl(diagnostic)}
     const pass = encoder.beginComputePass(); pass.setPipeline(pipeline);
     pass.setBindGroup(0, device.createBindGroup({ layout: pipeline.getBindGroupLayout(0), entries: [{ binding: 0, resource: { buffer: constants } }, { binding: 1, resource: { buffer: settings } }, { binding: 2, resource: { buffer: output } }] }));
     pass.setBindGroup(1, device.createBindGroup({ layout: pipeline.getBindGroupLayout(1), entries: [{ binding: 0, resource: tableView }, { binding: 1, resource: view }, { binding: 2, resource: sampler }] }));
-    pass.dispatchWorkgroups(1); pass.end(); encoder.copyBufferToBuffer(output, 0, readback, 0, 256);
+    pass.dispatchWorkgroups(1); pass.end(); encoder.copyBufferToBuffer(output, 0, readback, 0, 32);
     device.queue.submit([encoder.finish()]); await readback.mapAsync(GPUMapMode.READ);
     const bytes = readback.getMappedRange().slice(0), values = new Float32Array(bytes), counts = new Uint32Array(bytes);
-    readback.unmap(); return { color: [...values.slice(0, 3)], value: values[3], counts: [...counts.slice(5, 7)],
-      wanted: [...counts.slice(16, 16 + counts[5])], used: [...counts.slice(24, 24 + counts[6])] };
+    readback.unmap(); return { color: [...values.slice(0, 3)], value: values[3], counts: [...counts.slice(5, 7)] };
   }
   try {
     const regular = await sample({ first: 2, second: 1, mode: 3, diagnostic: false });
@@ -90,15 +81,6 @@ ${virtualTextureSampleWgsl(diagnostic)}
     close((await sample({ first: 2, second: 2, mode: 2 })).value, 2, "Shared ancestor mip");
     close((await sample({ first: 2, second: 1, mode: 3, delta: 1 / 512 })).value, 2, "Integer lambda skips the second lookup");
     close((await sample({ first: 2, second: 1, mode: 3, selected: 999 })).value, -1, "Unselected source stays absent");
-    const demandSequence = [];
-    for (const state of ["cold", "resident", "departed", "returned"]) {
-      const cold = state === "cold" || state === "returned";
-      const result = await sample({ first: 2, second: 1, mode: 3, missing: cold, resident: !cold });
-      assert.deepEqual(result.wanted, [0, 16], `${state}: both participating mip identities are wanted`);
-      assert.deepEqual(result.used, cold ? [20, 20] : [0, 16], `${state}: used identities follow actual residency`);
-      assert.ok(result.color.every(Number.isFinite));
-      demandSequence.push({ state, wanted: result.wanted, used: result.used });
-    }
     const graph = new AppearanceGraphBuilder();
     graph.output("baseColor", graph.constant([0.2, 0.4, 0.6])); graph.output("roughness", graph.constant(0.35)); graph.output("normalTS", graph.constant([0, 0, 1]));
     const lowered = lowerNativeMaterial(compileAppearanceGraph(graph.build()));
@@ -149,7 +131,7 @@ ${virtualTextureSampleWgsl(diagnostic)}
     assert.equal(preview.encode(retire, input, 3), true); preview.destroy();
     assert.ok(accounting.snapshot().totalBytes > 0); retire.finish(); await retire.gpuDone; await tick();
     assert.equal(accounting.snapshot().totalBytes, 0); assert.equal(preview.image, null);
-    return { samplingCases: 8, demandSequence, diagnosticViews: 9, surfaceProfiles: 2, originalSamplesAndFeedbackPreserved: true, previewAbortRetryAndRetirement: true };
+    return { samplingCases: 8, diagnosticViews: 9, surfaceProfiles: 2, originalSamplesAndFeedbackPreserved: true, previewAbortRetryAndRetirement: true };
   } finally { await device.queue.onSubmittedWorkDone(); for (const resource of resources) resource.destroy(); }
 }
 
@@ -229,55 +211,9 @@ export async function runVirtualTextureTerrainDebugGpu(harnessDevice) {
       if (mode.startsWith("vt-")) assert.ok(selectedPixels > 100, `${mode} has no native VT diagnostic samples`);
       results.push({ mode, positive, selectedPixels, frame: renderer.frame_count });
     }
-    renderer.render_debug_view = "none";
-    capture = false;
-    const owner = renderer.graphics.texture_residency.virtualTextures;
-    const demandObservations = [];
-    const observeDemand = owner.feedback.observe.bind(owner.feedback);
-    owner.feedback.observe = (value) => {
-      observeDemand(value);
-      demandObservations.push({ frame: value.frame, wanted: [...value.wanted], used: [...value.used] });
-      if (demandObservations.length > 16) demandObservations.shift();
-    };
-    const settleDemand = async (label) => {
-      const started = performance.now();
-      const firstFrame = renderer.frame_count;
-      const deadline = started + 45000;
-      let stable = 0, signature = "";
-      while (performance.now() < deadline) {
-        // Feedback rotates through four pixel phases. Compare the same phase
-        // after complete cycles, rather than requiring adjacent phases equal.
-        for (let phase = 0; phase < 4; phase++) { await draw(); }
-        const evidence = owner.evidence();
-        const next = JSON.stringify([evidence.demand, evidence.resident, evidence.uploadBytes]);
-        stable = next === signature && evidence.complete && evidence.demand.wanted > 0 ? stable + 1 : 0;
-        signature = next;
-        if (stable >= 3 && renderer.frame_count - firstFrame >= 16) {
-          assert.equal(evidence.error, null);
-          const cycle = demandObservations.filter((value) => value.frame > firstFrame).slice(-4);
-          assert.equal(cycle.length, 4, "A settled view must have a complete submitted feedback cycle");
-          const wanted = [...new Set(cycle.flatMap((value) => value.wanted))].sort((a, b) => a - b);
-          const used = [...new Set(cycle.flatMap((value) => value.used))].sort((a, b) => a - b);
-          return { label, frames: renderer.frame_count - firstFrame, elapsedMs: performance.now() - started,
-            demand: evidence.demand, wanted, used, feedback: evidence.feedback, resident: evidence.resident };
-        }
-      }
-      assert.fail(`${label}: VT demand did not settle: ${JSON.stringify(owner.evidence())}`);
-    };
-    const cameraReturn = [await settleDemand("warm-origin")];
-    camera.position.set(-12, 8, -15); camera.lookAt({ x: 0, y: 1, z: 2 }); camera.update();
-    cameraReturn.push(await settleDemand("opposite-view"));
-    camera.position.set(12, 11, 15); camera.lookAt({ x: 0, y: 1, z: -2 }); camera.update();
-    cameraReturn.push(await settleDemand("returned-origin"));
-    assert.deepEqual(cameraReturn[2].demand, cameraReturn[0].demand,
-      "Returned fixed view restores both mip demand summaries without changing feedback frequency");
-    assert.deepEqual(cameraReturn[2].wanted, cameraReturn[0].wanted,
-      "Returned view restores the exact complete wanted page identity set");
-    assert.deepEqual(cameraReturn[2].used, cameraReturn[0].used,
-      "Returned view restores the exact complete used page identity set");
     assert.equal(source.product.sourceTriangles, 131074);
     assert.equal(source.product.placements, 2);
-    return { sourceTriangles: source.product.sourceTriangles, instances: source.product.placements, fullCookedTerrain: true, width, height, modes: results, cameraReturn };
+    return { sourceTriangles: source.product.sourceTriangles, instances: source.product.placements, fullCookedTerrain: true, width, height, modes: results };
   } finally {
     capture = false;
     if (source) { for (const key of attached) source.deactivateCell(key); await renderer.releaseScene(scene); await source.close(); }

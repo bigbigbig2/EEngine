@@ -1,4 +1,3 @@
-import { NATIVE_MATERIAL_RECIPE_FEATURE as F } from "../../.test-dist/material/NativeMaterialRecipe.js";
 import { NativeExecutionBins } from "../../.test-dist/render/surface/NativeExecutionBins.js";
 import {
   GPU_FRAME_INSTANCE_STRIDE,
@@ -57,9 +56,6 @@ export async function runNativeExecutionBinsGpuOracle(device) {
         uniform: true,
         primitive: true
       },
-      { name: "low-uniform-npot", width: 19, height: 13, binCount: 2, maxGroups: 4, uniform: true, primitive: true, low: true },
-      { name: "low-mixed-primitive", width: 19, height: 13, binCount: 3, maxGroups: 4, low: true },
-      { name: "low-stale-generation", width: 19, height: 13, binCount: 2, maxGroups: 4, uniform: true, primitive: true, low: true, stale: true },
       { name: "all-empty", width: 17, height: 9, binCount: 5, maxGroups: 8, empty: true },
       { name: "malformed-winners", width: 19, height: 13, binCount: 3, maxGroups: 4, malformed: true },
       { name: "stale-generation", width: 19, height: 13, binCount: 3, maxGroups: 4, stale: true }
@@ -69,7 +65,6 @@ export async function runNativeExecutionBinsGpuOracle(device) {
       const generation = 7;
       // Program and resource sets are deliberately independent of material slots.
       const bins = Array.from({ length: binCount }, (_, bin) => ({
-        lowRate: !!fixture.low,
         programIndex: bin % 3,
         bindingSet: Math.floor(bin / 3)
       }));
@@ -89,7 +84,6 @@ export async function runNativeExecutionBinsGpuOracle(device) {
       for (let slot = 0; slot < slots; slot++) {
         const bin = slot % binCount;
         directory.set([slot * 4, bins[bin].programIndex, bins[bin].bindingSet, bin], slot * 8);
-        if (fixture.low) directory[slot * 8 + 7] = F.UniformMaterial | F.Unlit;
       }
       if (fixture.malformed) {
         directory[(slots - 2) * 8 + 3] = 0xffffffff;
@@ -113,21 +107,6 @@ export async function runNativeExecutionBinsGpuOracle(device) {
           } else if (fixture.stale || (fixture.malformed && slot >= slots - 2)) {
             expected[at] = -1;
             expectedInvalid++;
-          }
-        }
-      }
-      const lowOwned = new Uint8Array(pixels);
-      let lowSamples = 0;
-      if (fixture.low) {
-        for (let y = 0; y + 1 < height; y += 2) {
-          for (let x = 0; x + 1 < width; x += 2) {
-            const quad = [y * width + x, y * width + x + 1, (y + 1) * width + x, (y + 1) * width + x + 1];
-            const first = quad[0];
-            if (expected[first] >= 0 && quad.every(pixel => expected[pixel] === expected[first] &&
-              keys[pixel * 2] === keys[first * 2] && keys[pixel * 2 + 1] === keys[first * 2 + 1])) {
-              quad.forEach(pixel => lowOwned[pixel] = 1);
-              lowSamples++;
-            }
           }
         }
       }
@@ -161,7 +140,7 @@ export async function runNativeExecutionBinsGpuOracle(device) {
         buffer(new Uint32Array([bin, width, height, 0]), GPUBufferUsage.UNIFORM)
       );
       const written = buffer(
-        new Uint32Array(pixels + 1),
+        new Uint32Array(pixels),
         GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST | GPUBufferUsage.COPY_SRC
       );
       const membership = buffer(
@@ -188,41 +167,14 @@ fn main(@builtin(workgroup_id) group: vec3u, @builtin(num_workgroups) groups: ve
   let xy = vec2u((tile % tiles_x) * 8u + lane % 8u, (tile / tiles_x) * 8u + lane / 8u);
   if xy.x >= selected.y || xy.y >= selected.z { return; }
   let pixel = xy.y * selected.y + xy.x;
-  atomicAdd(&written[selected.y * selected.z], 1u);
   atomicAdd(&written[pixel], 1u);
   membership[pixel] = selected.x + 1u;
-}
-@compute @workgroup_size(64)
-fn low(@builtin(workgroup_id) group: vec3u, @builtin(num_workgroups) groups: vec3u,
-  @builtin(local_invocation_index) lane: u32) {
-  let at = (group.y * groups.x + group.x) * 4u + lane / 16u;
-  let record = queue[selected.x * 8u + 7u];
-  if (at >= queue[record + 1u]) { return; }
-  let address = queue[record] + at * 2u;
-  let quad = lane % 16u;
-  if ((queue[address + 1u] & (1u << quad)) == 0u) { return; }
-  let tile = queue[address];
-  let tiles_x = (selected.y + 7u) / 8u;
-  let first = vec2u((tile % tiles_x) * 8u + (quad % 4u) * 2u,
-    (tile / tiles_x) * 8u + (quad / 4u) * 2u);
-  atomicAdd(&written[selected.y * selected.z], 1u);
-  for (var y = 0u; y < 2u; y++) {
-    for (var x = 0u; x < 2u; x++) {
-      let pixel = (first.y + y) * selected.y + first.x + x;
-      atomicAdd(&written[pixel], 1u);
-      membership[pixel] = selected.x + 1u;
-    }
-  }
 }`
       });
       const pipeline = await device.createComputePipelineAsync({
         layout: "auto",
         compute: { module, entryPoint: "main" }
       });
-      const lowPipeline = fixture.low ? await device.createComputePipelineAsync({
-        layout: "auto",
-        compute: { module, entryPoint: "low" }
-      }) : null;
       const groups = bins.map((_, bin) =>
         device.createBindGroup({
           layout: pipeline.getBindGroupLayout(0),
@@ -232,12 +184,6 @@ fn low(@builtin(workgroup_id) group: vec3u, @builtin(num_workgroups) groups: vec
           }))
         })
       );
-      const lowGroups = lowPipeline ? bins.map((_, bin) => device.createBindGroup({
-        layout: lowPipeline.getBindGroupLayout(0),
-        entries: [owner.queue, written, membership, selected[bin]].map((resource, binding) => ({
-          binding, resource: { buffer: resource }
-        }))
-      })) : [];
       for (const replay of [0, 1]) {
         const encoder = device.createCommandEncoder();
         encoder.clearBuffer(written);
@@ -250,15 +196,6 @@ fn low(@builtin(workgroup_id) group: vec3u, @builtin(num_workgroups) groups: vec
           pass.dispatchWorkgroupsIndirect(owner.queue, owner.indirectOffset(bin));
         }
         pass.end();
-        if (lowPipeline) {
-          const lowPass = encoder.beginComputePass();
-          lowPass.setPipeline(lowPipeline);
-          for (let bin = 0; bin < binCount; bin++) {
-            lowPass.setBindGroup(0, lowGroups[bin]);
-            lowPass.dispatchWorkgroupsIndirect(owner.queue, owner.indirectOffset(bin, 0, true));
-          }
-          lowPass.end();
-        }
         const readbacks = await Promise.all(
           [written, membership, owner.queue, owner.scratch].map((source) => read(encoder, source))
         );
@@ -274,8 +211,6 @@ fn low(@builtin(workgroup_id) group: vec3u, @builtin(num_workgroups) groups: vec
           scratch[0] === expectedInvalid && scratch[1] === 0,
           `${fixture.name} classification/capacity invariant failure: ${scratch[0]}/${scratch[1]} expected ${expectedInvalid}/0`
         );
-        const expectedSamples = expected.reduce((sum, bin, pixel) => sum + Number(bin >= 0 && !lowOwned[pixel]), 0) + lowSamples;
-        check(writers[pixels] === expectedSamples, `${fixture.name} actual samples ${writers[pixels]} != ${expectedSamples}`);
         const counts = new Uint32Array(binCount);
         for (let at = 0; at < pixels; at++) {
           const valid = expected[at] >= 0;
@@ -290,13 +225,13 @@ fn low(@builtin(workgroup_id) group: vec3u, @builtin(num_workgroups) groups: vec
         const tileCapacity = tilesX * Math.ceil(height / 8);
         const expectedTiles = Array.from({ length: binCount }, () => new Set());
         for (let at = 0; at < pixels; at++) {
-          if (expected[at] >= 0 && !lowOwned[at])
+          if (expected[at] >= 0)
             expectedTiles[expected[at]].add(
               Math.floor((at % width) / 8) + Math.floor(Math.floor(at / width) / 8) * tilesX
             );
         }
         for (let bin = 0; bin < binCount; bin++) {
-          const base = owner.plan.metadataWords + bin * tileCapacity * 3;
+          const base = binCount * 8 + bin * tileCapacity * 3;
           check(queue[bin * 8] === base, `${fixture.name} incorrect tile bank at bin ${bin}`);
           check(
             queue[bin * 8 + 1] === expectedTiles[bin].size,
@@ -317,7 +252,7 @@ fn low(@builtin(workgroup_id) group: vec3u, @builtin(num_workgroups) groups: vec
               const active = (queue[base + at * 3 + 1 + Math.floor(lane / 32)] >>> (lane % 32)) & 1;
               const x = (tile % tilesX) * 8 + (lane % 8);
               const y = Math.floor(tile / tilesX) * 8 + Math.floor(lane / 8);
-              const valid = x < width && y < height && expected[y * width + x] === bin && !lowOwned[y * width + x];
+              const valid = x < width && y < height && expected[y * width + x] === bin;
               check(active === Number(valid), `${fixture.name} wrong exact tile mask`);
               if (valid) {
                 const pixel = y * width + x;
@@ -336,19 +271,12 @@ fn low(@builtin(workgroup_id) group: vec3u, @builtin(num_workgroups) groups: vec
         }
         if (fixture.uniform && !fixture.primitive)
           check(queue[3] > 1, "High-count fixture did not exercise 2D indirect dispatch");
-        if (fixture.low) {
-          const lowTiles = queue[binCount * 8 + 1];
-          check(queue[binCount * 8 + 2] === Math.min(Math.ceil(lowTiles / 4), fixture.maxGroups), "Low groups must pack four tiles");
-          if (fixture.uniform && !fixture.stale) check(lowSamples > 0 && lowTiles > 0, "Low fixture must reduce actual work");
-        }
-        if (fixture.primitive && !fixture.low) check(scratch[3] === tileCapacity, "Uniform primitive classification missing");
+        if (fixture.primitive) check(scratch[3] === tileCapacity, "Uniform primitive classification missing");
       }
       reports.push({
         name: fixture.name,
         pixels,
         bins: binCount,
-        lowSamples,
-        materialSamples: expected.reduce((sum, bin, pixel) => sum + Number(bin >= 0 && !lowOwned[pixel]), 0) + lowSamples,
         dispatches: owner.plan.dispatches,
         queueBytes: owner.plan.queueBytes,
         scratchBytes: owner.plan.scratchBytes,

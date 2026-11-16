@@ -1,7 +1,8 @@
+import { fileURLToPath } from "node:url";
 import { createServer } from "../node_modules/vite/dist/node/index.js";
 import { chromium } from "../node_modules/playwright-core/index.mjs";
 import { execFileSync, spawn } from "node:child_process";
-import { copyFile, mkdir, readFile, writeFile } from "node:fs/promises";
+import { copyFile, mkdir, readFile, stat, writeFile } from "node:fs/promises";
 import { createWriteStream } from "node:fs";
 import { resolve } from "node:path";
 import { createHash } from "node:crypto";
@@ -10,6 +11,9 @@ const rootIndex = process.argv.indexOf("--root");
 if (rootIndex < 0 || !process.argv[rootIndex + 1])
   throw Error("--root must select an isolated source checkout");
 const root = resolve(process.argv[rootIndex + 1]);
+if (!(await stat(resolve(root, ".git"))).isFile()) {
+  throw Error("Paired observation requires an isolated git worktree, never the main checkout");
+}
 const args = process.argv.slice(2),
   option = (name, fallback) => {
     const i = args.indexOf(`--${name}`);
@@ -30,13 +34,24 @@ const pose = posePath ? JSON.parse(await readFile(resolve(root, posePath), "utf8
 if (!pose) throw Error("Paired diagnostic requires a fixed verified pose");
 await mkdir(out, { recursive: true });
 const git = (...args) => execFileSync("git", args, { cwd: root, encoding: "utf8" }).trim();
-git("diff", "--exit-code", "HEAD", "--", "engine/src");
+git("diff", "--exit-code", option("source-ref", "HEAD"), "--", "engine/src");
 // The selected checkout supplies production code. Copy the same observation
 // host to both checkouts before fingerprinting; no engine source is patched.
-await copyFile(
-  new URL("../labs/bistro-cost-map/paired-host.mjs", import.meta.url),
+if (
+  resolve(fileURLToPath(new URL("../labs/bistro-cost-map/paired-host.mjs", import.meta.url))) !==
   resolve(root, "validation/labs/bistro-cost-map/paired-host.mjs")
-);
+) {
+  await copyFile(
+    new URL("../labs/bistro-cost-map/paired-host.mjs", import.meta.url),
+    resolve(root, "validation/labs/bistro-cost-map/paired-host.mjs")
+  );
+}
+if (root !== resolve(fileURLToPath(new URL("../..", import.meta.url)))) {
+  await copyFile(
+    new URL("../labs/bistro-cost-map/surface-audit.mjs", import.meta.url),
+    resolve(root, "validation/labs/bistro-cost-map/surface-audit.mjs")
+  );
+}
 const files = execFileSync(
   "rg",
   [
@@ -65,6 +80,7 @@ const fingerprint = {
       .digest("hex")
   },
   head: git("rev-parse", "HEAD"),
+  validatedSourceRef: git("rev-parse", option("source-ref", "HEAD")),
   branch: git("branch", "--show-current"),
   status: git("status", "--porcelain"),
   files: hashes
@@ -344,6 +360,7 @@ try {
     await reset();
     await page.evaluate(() => window.bistroAudit.settle(120));
     await run(`pair-moving-${round}`, "capture", 0, 120, "pan");
+    await page.screenshot({ path: resolve(out, `moving-stopped-${round}.png`) });
   }
   await reset();
   await page.evaluate(() => window.bistroAudit.settle(120));

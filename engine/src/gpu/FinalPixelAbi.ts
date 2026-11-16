@@ -10,7 +10,7 @@ struct NativeMaterialDirectoryEntry {
   execution_bin: u32,
   signature: u32,
   value_revision: u32,
-  recipe: vec2u, // geometry/gradient needs (u16 each), material/publication feature flags
+  reserved: vec2u,
 }
 `;
 

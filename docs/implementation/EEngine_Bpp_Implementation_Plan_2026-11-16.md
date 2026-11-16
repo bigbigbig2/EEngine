@@ -1,6 +1,6 @@
 ---
 id: implementation/eengine-bpp-frequency-decoupled-2026-11
-state: current
+state: history
 verifies:
   files:
     - validation/tools/run-bpp-pair.mjs
@@ -14,9 +14,7 @@ verifies:
     - engine/tests/helpers/bpp-gi-aperture-fixture.mjs
     - engine/tests/oracle/bpp-gi-query-gpu.mjs
     - engine/tests/contract/query-material-publication.test.mjs
-    - engine/src/material/NativeMaterialRecipe.ts
     - engine/src/shaders/native_surface.ts
-    - engine/src/shaders/native_surface_seed.ts
     - engine/src/gpu/GpuNativeMaterialPublication.ts
     - engine/src/render/program/FrameProgramLowering.ts
     - engine/src/gpu/PipelineCompilationQueue.ts
@@ -29,7 +27,9 @@ baseline: ceb180152bdc6383c0134577dc64fd27e26266a4
 architecture: ../design/EEngine_Bpp_Frequency_Decoupled_Architecture_2026-11-16.md
 ---
 
-# EEngine B++ — 详细执行计划与交付闭包
+# EEngine B++ — 详细执行计划与交付闭包（历史记录）
+
+**2026-11-16恢复决定**：下文M0～M3及Q1的成功、失败、受限退出与原件全部保留；它们描述当时快照，不代表恢复后的生产实现。用户暂停M1～M5及Software VRS施工，恢复`ceb18015`稳定链；完整B++快照保存于`backup/bpp-e48c812f`。本轮唯一恢复结果追加于[生产恢复](#production-recovery)，不继续原施工计划。
 
 **2026-11-16 · v3.0 · 与《[Frequency-Decoupled Architecture](../design/EEngine_Bpp_Frequency_Decoupled_Architecture_2026-11-16.md)》同时使用**
 
@@ -886,3 +886,53 @@ full整帧P50静止+1.245ms、移动+1.376ms；low静止+1.311ms、移动+.983ms
 本轮验证：两冻结worktree各新鲜`build:test`通过，主配对所有120帧完整、错误/source漂移为空、release归零；补充active-only workphase同样通过且几何/材质六点一致；Receiver独立真实GPU 120交错配对与8,294,400标量逐bit检查通过。4个诊断JS语法检查、局部Prettier、diff whitespace、文档直接相对链接与frontmatter源码路径检查通过。没有修改生产源码，未重复当前HEAD完整engine build，也未运行新Q1质量/生命周期测试：新Q1尚未实施，不冒称这些通过。
 
 **对照检查**：指定旧/当前提交、1080p静止移动、full/low SSSR、完整queue真实读回、Seed拆分边界、mapping独立成本、逐stage/整帧与来源/误差设计已完成；Q1实现与≥30%样本删除**尚未完成/本轮未实施**。M3后续与M4/M5新增工作暂停，不越过用户这次纠偏。复算主计时：`BPP_SUMMARY_NAME=paired-summary-phase.json node validation/tools/analyze-bpp-pair.mjs .local/validation/bpp-paired-2026-11-16 old-full-phase current-full-phase old-low-phase current-low-phase`（PowerShell用env变量）；该命令不覆盖原始早期计数。复算最终full计数同时指定`BPP_CENSUS_OVERRIDES={"old-full-phase":"old-full-workphase","current-full-phase":"current-full-workphase"}`，只选两个full-phase配置，另存`paired-summary-final.json`；返回计数来源与实际geometryWork，不使用M0预测覆盖表。low Trace计时仍有效，但未为其再次补做active-only计数，不将初版移动数当最终事实。
+
+
+<a id="production-recovery"></a>
+### B++生产链安全恢复（2026-11-16，独立恢复分支）
+
+**裁决**：停止B++ M1～M5及Q1施工，按用户明确授权恢复B++前稳定生产链；本轮不是新优化。原master/远端开始均为`e48c812f2ea87eb623477a9baa7456600438508e`、工作区干净、无其后提交；从`ceb18015`到该HEAD的11提交均属于B++，没有覆盖其他功能。先创建`backup/bpp-e48c812f`；保留所有已有worktree和`.local`原件。独立参考`D:/code/EEngine-recovery-reference`固定`ceb180152bdc6383c0134577dc64fd27e26266a4`；独立候选`D:/code/EEngine-recovery`的`recovery/pre-bpp-production`由当前HEAD派生。没有reset/clean/force push、没有修改或推送master。
+
+**恢复闭包**：完整恢复`engine/src`及Bistro正式main到基线，涵盖publication/compiler/bindings、Exact Bins/Tiles/native material/HDR、背景Bins与assigned material的Temporal Seed写域、直接像素planar SSSR Receiver与全部accessor/capacity/consumer、Sun、GI GeometryCompletion。删除Recipe/MaterialQuality、LowColor/Resolve、独立Seed kernel、Indexed Pool及其4P Map；保留基线已有SSSR Full/Low Trace、prefilter/reprojection、Base/Coat/IBL replacement、FSR3/AO/VSM/GI/Weather。SssrRuntime及各shader未发生B++直接文件变更的部分也通过共享ABI一并回归原合同，非更早SSR。只有一套生产ownership，无新旧ABI桥。
+
+**唯一生产源码偏差**：`engine/src/gpu/PipelineCompilationQueue.ts`相对基线仅`interface CompilationRecord`增加`export`。原基线`npm run build`在声明生成时报RendererCore公共返回类型TS4053；该修正只使声明可命名，不改运行时逻辑。独立参考与候选fresh build:test所有`.js`逐文件一致（`runtime-js-comparison.json=[]`）。因此不称源码逐字节完全相同，但所有运行时实现相同。
+
+**保留/迁移**：B++设计、全部实施成功/失败/受限退出、历史ABI均标`state: history`并保留原正文；导航退出当前路线，来源账本明确历史边界。全部原始性能/失败/暂停patch留原`.local`。M3 aperture helper/GPU研究oracle、离线query census保留且不进入默认oracle registry，修正后的QueryMaterial合同继续测试实际WorldRay owner。B++ Recipe/LowRate生产表示测试与冻结Surface副本退出；普通旧链测试恢复。SSSR production只保留与基线本就需要的fixture修正：合法Unlit无Coat并等待publication、真实residentClusters/banks字段、authored source、实际binding/dispatch布局、filterable half irradiance；保留原energy/identity/abort/resize断言。native-phase12的R32F fixture仅适配depth声明/load，生产仍真depth texture。
+
+诊断工具继续保留：paired host已支持基线，surface-audit/audit-host/run-bistro-audit恢复旧metric接线；历史BPP census字段归本地显式诊断，不再要求生产catalog增加字段。Receiver配对按两侧实际ABI计算allocation，必须显式指定冻结build roots。配对runner拒绝main checkout，仅isolated worktree可用；待提交恢复时以`--source-ref <git write-tree>`核对实际源码，fingerprint保留dirty清单和全源码hash，不冒充已commit clean HEAD。
+
+**编译/语义**：候选fresh build:test、完整build通过；参考fresh build:test通过。61项明确选择的Bins/MaterialPublication/MaterialScene/SSSR/FrameProgram/TemporalMath/QueryMaterial合同全部通过。真实GPU串行通过：native-execution-bins、native-surface-frontend-production（PCF/PCSS、纹理/HDR/Seed、nearclip、motion、abort/retry、193×129）、sssr-algorithm、sssr-production（含Full/Low、Base/Coat、1080p、loss/recovery、GI/VSM/AO/FSR3组合）、native-temporal-identity、streaming-vt-feedback、vsm-n3、native-phase12、weather-m3-renderer、transparency-quality、fog-m4-renderer。SSSR产出mixed Base/Coat/Unlit/background非零；没有以空效果通过。
+
+失败原件保留：第一次build为esbuild临时文件remove Access denied，改用此前可用TEMP后暴露基线TS4053，再做上述类型导出修复；第一次SSSR production为旧fixture非法Unlit+Coat，修复fixture后完整通过。源变更后曾被freshness检查拒绝的oracle没有执行，fresh build:test后再通过。没有改生产shader、质量参数或容差过测试。Fog输出混有stderr progress，原件保留，另提取最终完整JSON报告，不把日志解析错误当GPU失败或省去断言。
+
+**Bistro新鲜配对**：同GTX1650Ti4GB/581.42、Chrome156.0.8078.82，完整1533 source/33 Products，release SHA256仍`c01c76b3a7343e0449a713d639ee333b1181629232d74c75d09f57cbaf7fc4da`；两侧原生1920×1080、DPR1/scale1/SSE4、Fast AO、stable-PCF、physical sky/aerial、FSR3+jitter、固定low SSSR、曝光5/FOV45/默认TavernFront pose/相同pan96+stop24。加载条件均fullGeometrySettled/fullQuality非空并settle120，raster初始jitter和前120成功提交pose相同。静止/移动各120完整timestamp，errors/sourceChanged为空。按实际attemptSerial关联SSSR occurrence；计数另作untimed active-only六点，不参与帧控制。
+
+| GPU ms，P50/P95 | 原始ceb18015静止 | 恢复静止 | 原始移动 | 恢复移动 |
+| --- | ---: | ---: | ---: | ---: |
+| Bins classify/finalize（含既有VSM demand） | .393/.524 | .393/.524 | 1.311/1.442 | 1.245/1.507 |
+| Material+assigned Seed+Receiver写 | 7.274/8.323 | 7.209/8.716 | 7.209/8.716 | 7.143/8.323 |
+| 独立Seed / Surface Resolve | 未调度/未调度 | 未调度/未调度 | 未调度/未调度 | 未调度/未调度 |
+| SSSR WorkPrepare | .721/.721 | .721/.852 | .721/.721 | .721/.852 |
+| SSSR Finish | .459/.524 | .459/.590 | .459/.524 | .459/.524 |
+| 全SSSR逐帧和 | 1.573/1.769 | 1.573/1.966 | 1.573/1.835 | 1.573/1.835 |
+| **整帧command span** | **23.069/24.969** | **23.200/25.297** | **24.969/27.984** | **24.838/27.722** |
+
+静止P50+.131ms（+.57%），移动-.131ms（-.52%），不显示一致回退，不为这点噪声重复benchmark或改shader。时间量化65.536µs、同机单轮存在抖动，恢复移动mean被少量长尾抬升，不只凭P50声称正式性能等价。历史B++数字仍保留上一节，不重跑被否决实验。
+
+**实际工作/内存**：两版队列六点逐route counts/geometry完全一致；静止Lit Exact2060181/Low0、纹理2047428/0；移动P50 Lit2060019/0、纹理2051294/0。静止4785 selected clusters/447344 emitted triangles；移动6点clusters=[4485,4421,4835,5224,5149,4829]、triangles=[420035,414287,453314,483317,477140,450890]，status全0。queue9720800B、scratch116B、Base Receiver49766400B（47.46MiB），没有LowColor/全P map或独立Seed分配。相比B++ Receiver删除8294400B（7.91MiB），不是新的压缩算法。
+
+| 实际观察 | 原始参考 | 恢复候选 |
+| --- | ---: | ---: |
+| ResourceAccounting全程逻辑/估算peak B | 1026969245 | 1027063457 |
+| 独立Geometry budget全程peak B | 290620912 | 257028592 |
+| nvidia-smi全设备memory.used peak MiB | 2452 | 2591 |
+| release后tracked bytes / geometry bytes | 0 / 0 | 0 / 0 |
+| release后buffer/texture/sampler/bindGroup/pipeline counts | 全0 | 全0 |
+
+ResourceAccounting差94212B（约92KiB），没有新owner/allocation；Geometry启动缓存峰值不同，工作统计相同。两套accounting覆盖可能重叠，不能相加；全设备nvidia-smi含桌面/驱动/其他进程，无法当进程独占VRAM。不能称驻留缓存或物理峰值完全一致，但已确认生产代码、配置、工作和最终释放一致。
+
+直接导入两版原Receiver WGSL另做120交错配对：两版bytes均49766400，write P50/P95均.262144/.327680ms、full guides均.393216/.393216、quarter guides均.131072/.196608、response/baseline均.393216/.393216；8294400输出标量逐bit一致，无GPU错误。合成layout实验不累加到整帧。
+
+**画面/范围**：已查看恢复Bistro默认TavernFront静止与相同轨迹移动停止PNG（无明显缺面/花屏），SSSR Base+Coat baseline/corrected图、透明高alpha交叉图、Weather云内透明图与Fog+SSSR+FSR图；GPU独立断言覆盖真实反射/遮挡/介质合成与GI组合。未运行大型Dungeon/Island/Zorah，也未做长时视频/多设备正式画质资格，不声称全效果AAA验收；本轮未缩场景或改默认参数。现已满足所选恢复范围合并条件，待用户审阅决定，不自动合并/推送。
+
+原件目录：恢复worktree `.local/validation/bpp-recovery-2026-11-16/`，含全部build、failed/final GPU结果、两组完整fingerprint/conditions/queue/sensors/PNG/release，`paired-summary.json`、`recovery-resources-work.json`、`runtime-js-comparison.json`。复算：`node validation/tools/analyze-bpp-pair.mjs .local/validation/bpp-recovery-2026-11-16 reference-low-phase recovered-low-phase`。研究和原始失败没有删除；任务在本恢复提交边界停止。

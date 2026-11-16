@@ -1,8 +1,23 @@
-import {
-  BPP_CENSUS_FIELDS,
-  BPP_CENSUS_WORD_OFFSET,
-  SURFACE_AUDIT_BIN_CAPACITY
-} from "../../../engine/src/devtools/SurfaceAuditMetrics.ts";
+import { SURFACE_AUDIT_BIN_CAPACITY } from "../../../engine/src/devtools/SurfaceAuditMetrics.ts";
+
+// Historical census schema belongs to this explicit diagnostic, never the
+// restored production metric catalog. Raw M0 artifacts retain these offsets.
+export const BPP_CENSUS_WORD_OFFSET = 367;
+export const BPP_CENSUS_FIELDS = [
+  "bppValidQuads",
+  "bppPartialQuads",
+  "bppIdentityBoundaryQuads",
+  "bppMaskQuads",
+  "bppDynamicQuads",
+  "bppMotionQuads",
+  "bppReceiverUnknownQuads",
+  "bppNormalRoughnessQuads",
+  "bppRadianceBoundaryQuads",
+  "bppCandidateQuads",
+  "bppGeometryUpperQuads",
+  ...Array.from({ length: SURFACE_AUDIT_BIN_CAPACITY }, (_, bin) => `bppCandidateBin${bin}Quads`),
+  ...Array.from({ length: SURFACE_AUDIT_BIN_CAPACITY }, (_, bin) => `bppUpperBin${bin}Quads`)
+];
 
 // Local diagnostic, not a Software VRS implementation. No material evaluator,
 // texture/VT lookup, production queue or current-frame CPU decision is added.

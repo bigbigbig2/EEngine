@@ -175,7 +175,7 @@ export function nativeSurfaceAttributeWgsl(
   const neighborFields = neighborKinds.size ? fields(neighborKinds) : "  unused: u32,";
   return /* wgsl */ `
 struct NativeSurfaceCenter {
-${centerKinds.size ? fields(centerKinds) : "  unused: u32,"}
+${fields(centerKinds)}
 }
 struct NativeSurfaceNeighbor {
 ${neighborFields}

@@ -66,7 +66,7 @@ struct GeometryCompletion {
   flags: u32,
   coefficients: WinnerCoefficients,
   normal: GeometryCorners,
-  ${!narrow || required((1 << 6) | (1 << 12)) ? "tangent: GeometryCorners," : ""}
+  tangent: GeometryCorners,
   ${!narrow || required((1 << 1) | (1 << 2)) ? "uv: GeometryCorners," : ""}
   ${!narrow || required(1 << 4) ? "color: GeometryCorners," : ""}
   ${!narrow || required(1 << 3) ? "uv2: GeometryCorners," : ""}
