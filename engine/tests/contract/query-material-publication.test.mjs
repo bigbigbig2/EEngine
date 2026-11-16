@@ -1,81 +1,70 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { ResourceAccounting } from "../../.test-dist/gpu/ResourceAccounting.js";
+import { AppearanceGraphBuilder } from "../../.test-dist/material/AppearanceGraph.js";
+import { compileAppearanceGraph } from "../../.test-dist/material/AppearanceGraphCompiler.js";
+import { createNativeGiBindings } from "../../.test-dist/gpu/NativeGiMaterial.js";
+import { planWorldRayMaterials } from "../../.test-dist/render/rayquery/WorldRayMaterial.js";
 
-globalThis.GPUBufferUsage = { STORAGE: 128 };
 globalThis.GPUShaderStage = { COMPUTE: 4, VERTEX: 1, FRAGMENT: 2 };
-const { GpuQueryMaterialPublication } = await import("../../.test-dist/gpu/GpuQueryMaterialPublication.js");
-
-function fixture() {
-  const buffers = [];
-  const device = {
-    limits: { maxBufferSize: 4096, maxStorageBufferBindingSize: 4096,
-      maxBindGroups: 4, maxBindingsPerBindGroup: 1000,
-      maxStorageBuffersPerShaderStage: 16, maxUniformBuffersPerShaderStage: 12,
-      maxSampledTexturesPerShaderStage: 16, maxSamplersPerShaderStage: 16,
-      maxStorageTexturesPerShaderStage: 8 },
-    lost: new Promise(() => {}),
-    createBuffer(descriptor) {
-      const bytes = new ArrayBuffer(descriptor.size);
-      const buffer = { ...descriptor, bytes, destroyed: false,
-        getMappedRange: () => bytes, unmap() {},
-        destroy() { this.destroyed = true; } };
-      buffers.push(buffer);
-      return buffer;
+function material(materialSlot, color, mask = false) {
+  const builder = new AppearanceGraphBuilder();
+  builder.output("baseColor", builder.constant(color));
+  if (mask) builder.output("alpha", builder.constant(0.25));
+  const binding = createNativeGiBindings(
+    {
+      graph: compileAppearanceGraph(builder.build()),
+      bindingSet: { id: 0, generation: 1, bankDescriptors: [], textureBanks: [] },
+      textureRoutingRefs: new Map(),
+      textureMipRanges: new Map(),
+      texturePublications: new Map(),
+      obtainSampler() {
+        throw new Error("constant projection has no sampler consumer");
+      },
     },
+    mask,
+  );
+  return {
+    materialSlot,
+    binding,
+    constants: Float32Array.from(binding.program.constants),
+    ...(mask ? { alphaCutoff: 0.5 } : {}),
   };
-  const resource = { size: 32 };
-  const material = (materialSlot, constants, offset = 0) => ({ materialSlot,
-    constants: Float32Array.from(constants), unlit: false, viewDependent: false,
-    binding: { program: { key: "native-diffuse" },
-      layoutEntries: [{ binding: 0, visibility: 4, buffer: { type: "read-only-storage" } }],
-      entries: [{ binding: 0, resource: { buffer: resource, offset, size: 16 } }] },
-  });
-  const source = { valid: true,
-    materials: [material(1, [1, 2]), material(3, [3, 4]), material(4, [5, 6], 16)] };
-  return { device, buffers, material, source };
 }
 
-test("native query bins share exact buffer ranges and concatenate immutable constants once", () => {
-  const f = fixture();
-  const publication = new GpuQueryMaterialPublication(f.device, f.source, new ResourceAccounting());
-  assert.equal(publication.bins.length, 2);
-  assert.deepEqual([...new Float32Array(publication.bins[0].constants.bytes)], [1, 2, 3, 4]);
-  assert.deepEqual([...new Uint32Array(publication.directory.bytes).subarray(12, 16)], [2, 0, 0, 1]);
-  assert.deepEqual([...new Uint32Array(publication.directory.bytes).subarray(16, 20)], [0, 1, 0, 1]);
-  f.source.materials[0].constants[0] = 99;
-  assert.equal(new Float32Array(publication.bins[0].constants.bytes)[0], 1);
-  assert.equal(publication.byteLength, 5 * 16 + 6 * 4);
-  assert.equal(f.buffers.length, 3, "one constants buffer per physical native bin, never per AS shard");
-  f.source.valid = false;
-  assert.equal(publication.valid, false);
-  publication.destroy();
-  publication.destroy();
-  assert.ok(f.buffers.every((buffer) => buffer.destroyed));
+test("current native WorldRay plan owns immutable constant copies and complete sparse slots", () => {
+  const sources = [material(3, [1, 2, 3]), material(7, [4, 5, 6])];
+  const plan = planWorldRayMaterials(sources);
+  const captured = plan.constants.slice();
+  sources[0].constants.fill(99);
+  assert.deepEqual(plan.constants, captured);
+  assert.equal(plan.directory.length, 8 * 4);
+  assert.equal(plan.directory[3 * 4 + 3], 1);
+  assert.equal(plan.directory[7 * 4 + 3], 1);
+  for (const slot of [0, 1, 2, 4, 5, 6]) assert.equal(plan.directory[slot * 4 + 3], 0);
+  assert.equal(plan.entries.length, 0, "constant-only projection allocates no resource bindings");
 });
 
-test("query directory rejects duplicate/invalid slots and capacity before allocating", () => {
-  for (const slot of [1, -1, NaN, 0xffffffff]) {
-    const f = fixture();
-    f.source.materials[1] = f.material(slot, [3, 4]);
-    assert.throws(() => new GpuQueryMaterialPublication(f.device, f.source), /unique finite/);
-    assert.equal(f.buffers.length, 0);
+test("current WorldRay plan rejects duplicate/out-of-range slots and incomplete or nonfinite constants", () => {
+  for (const slot of [3, -1, 0xffffff, Infinity]) {
+    assert.throws(
+      () => planWorldRayMaterials([material(3, [1, 2, 3]), material(slot, [4, 5, 6])]),
+      /unique finite/,
+    );
   }
-  const f = fixture();
-  f.device.limits.maxStorageBufferBindingSize = 32;
-  assert.throws(() => new GpuQueryMaterialPublication(f.device, f.source), /binding capacity/);
-  assert.equal(f.buffers.length, 0);
+  const source = material(0, [1, 2, 3]);
+  assert.throws(
+    () => planWorldRayMaterials([{ ...source, constants: new Float32Array(0) }]),
+    /complete finite/,
+  );
+  source.constants[0] = NaN;
+  assert.throws(() => planWorldRayMaterials([source]), /complete finite/);
 });
 
-test("query constants allocation failure retires every successfully created candidate resource", () => {
-  const f = fixture();
-  const allocate = f.device.createBuffer;
-  f.device.createBuffer = (descriptor) => {
-    if (f.buffers.length === 1) {
-      throw new Error("allocation failure");
-    }
-    return allocate(descriptor);
-  };
-  assert.throws(() => new GpuQueryMaterialPublication(f.device, f.source), /allocation failure/);
-  assert.ok(f.buffers.every((buffer) => buffer.destroyed));
+test("MASK projection preserves alpha cutoff and separate coverage evaluator", () => {
+  const source = material(0, [1, 2, 3], true);
+  const plan = planWorldRayMaterials([source]);
+  assert.equal(plan.directory[3] & 2, 2);
+  assert.equal(new Float32Array(plan.directory.buffer)[2], 0.5);
+  assert.match(plan.source, /native_gi_alpha/);
+  assert.match(plan.source, /world_ray_material_coverage/);
 });

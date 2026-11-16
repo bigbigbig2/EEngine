@@ -131,7 +131,6 @@ verifies:
     - engine/src/shaders/atmosphere/runtime.ts
     - engine/src/shaders/atmosphere/sun.ts
     - engine/tests/oracle/physical-sun-disk-gpu.mjs
-    - engine/src/render/environment/FinalPixelSolarPublication.ts
     - engine/tests/oracle/final-pixel-solar-gpu.mjs
     - engine/src/gpu/NativeMaterialBindings.ts
     - engine/src/gpu/NativeMaterialProducts.ts
@@ -3309,3 +3308,5 @@ B++ M2启动（Reference / Local）：复读既有Wicked MIT `df44c3db4c4927492b
 B++ M2退出（Local candidate rejected / Existing VT reuse）：复读Bevy `fd98063564218bd210308675602a3e9643014c31` MIT/Apache-2.0 Castano13完整tap与本地plane/page/clip。合作8×8深度域证明＋quad共享原filter候选因Bistro约+1ms Sun负收益已删除，未扩大adoption；保Full-Rate Sun和Exact Seed。LibVT `464397d9` MIT及既有Wicked dual-mip profile原lookup/footprint不改，GPU验证冷/暖/返回的精确Wanted/Used双mip、真实terrain camera-return、lossless overflow。不是新增VT降频或新算法port；[M2完整裁决](../implementation/EEngine_Bpp_Implementation_Plan_2026-11-16.md#m2-exit)。
 
 B++ M3 Screen单元（Local candidate rejected / existing donor reuse）：WebGIYA MIT `0cd7f96859adc34e181f34a5d804e53fa94799cb` `surfelGIResolvePass.ts::resolveIrradiance`与TSL64candidate/normalize/touched、`surfelFindMissingPass.ts`完整birth/keepalive→原surfel_lookup/find保留；LF/CRLF摘要已核对无漂移。Timberdoodle Apache-2.0 `4c5b0080cf847c51bc1fc26a9889f22329368dd8` `pgi_eval_screen_irradiance.hlsl::entry_upscale_screen_irradiance`实际主体禁用，只作Reference，不声称port。Local quad-layer复用原MSM4候选在真实冻结Renderer负收益后撤出；生产只保normal/position窄生成结构，数学/history不改。meshoptimizer MIT `9e1f07b159d3cb777f1c67ed31fc11fd117986f4`既有clodBuild/CookDomain→实际WASM root/ExactHybrid离线孔洞真值比较，不新增生产Proxy adoption；动态/MASK/GPU travel/publication仍未覆盖，详见[B++ M3单元](../implementation/EEngine_Bpp_Implementation_Plan_2026-11-16.md#m3-start)。
+
+B++ M3 Query研究单元（Existing kernels reuse / Local oracle）：meshoptimizer固定MIT pin的实际ABI11 Cooker→完整2cm孔洞Product→独立root/Exact研究cut→既有RadeonRays MIT `c8890b96b1f976bedd2cd280cc170dff5d655e0a` `intersector_common.hlsl`、near-first traversal的现`WorldRayScene/world_ray_inline`→`bpp-gi-query`closest/secondary any-hit；保原MASK hit evaluator和Unknown覆盖。新增斜射/解析plane真值、刚体patch/abort/retry/current-publication检查；没有新生产Proxy或RadeonRays adoption升级。仅constant-alpha、简单平面/孔洞，材质聚合/方向误差/独立代理发布仍未覆盖，成本/失败原件见[B++ M3](../implementation/EEngine_Bpp_Implementation_Plan_2026-11-16.md#m3-start)。

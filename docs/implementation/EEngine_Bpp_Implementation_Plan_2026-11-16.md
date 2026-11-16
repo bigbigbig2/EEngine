@@ -7,6 +7,9 @@ verifies:
     - engine/src/shaders/surface_geometry_completion.ts
     - engine/tests/oracle/native-surface-frontend-gpu.mjs
     - tools/bpp-m3-query-census.mjs
+    - engine/tests/helpers/bpp-gi-aperture-fixture.mjs
+    - engine/tests/oracle/bpp-gi-query-gpu.mjs
+    - engine/tests/contract/query-material-publication.test.mjs
     - engine/src/material/NativeMaterialRecipe.ts
     - engine/src/shaders/native_surface.ts
     - engine/src/shaders/native_surface_seed.ts
@@ -780,3 +783,21 @@ M2本单元最终完整build通过（`bpp-m2-sun-demand-build.log`）。最终�
 **Proxy两个真实候选的离线入口**：本地vendored meshoptimizer MIT `9e1f07b159d3cb777f1c67ed31fc11fd117986f4`的`clusterlod.h::clodBuild`，经实际ABI11 WASM `GeometryCooker::CookDomain`（属性/边界锁、preserve_folds、无sloppy、完整coverage误差）→`tools/bpp-m3-query-census.mjs`。未改变Cooker或Exact `GeometryQueryCut`。2cm双层墙/矩形孔洞完整8704triangles，受保护root67triangles；Hybrid对全薄墙域保Exact8704triangles。8450条双向轴向真值两者均0假命中/假漏/超过1mm误差，最大4.47e-10。实际cook611.2194ms，8decoded pages合246624B，metadata7428B；source450192B，13groups。**未测BLAS/TLAS/GPU traversal/RAM峰值，不将triangle压缩比当速度。** 原件`bpp-m3-query-candidates-final.json`；首份原件计时误含CPU真值循环，final将计时范围修正为cook调用本身。该fixture是低风险测试投影真值，无新生产ray算法。
 
 源码审评发现：现Cooker的fine→coarse距离覆盖证书并不证明orientation/孔洞透射/opacity，Query5也没有代理quality发布字段。当前结果积极但只覆盖轴向静态孔洞；下一单元必须补斜射、动态门与MASK/双面、GPU候选查询和独立lease/generation/abort/fence，才可切换GI。原Exact Query消费者保持独立，不以maximumError直接放行coarse。
+
+### M3 单元二：真实 Cooker → WorldRay GPU 候选、斜射/MASK/变换/Unknown（2026-11-16）
+
+**状态：研究/验证单元闭合；M3整体仍进行中。** 新增`bpp-gi-aperture-fixture`为完整8704triangle源，共享给离线清点与`bpp-gi-query`真实GPU oracle；通过实际ABI11 WASM烘焙、Product admission/Exact page lease、WorldRay BLAS/TLAS、原RadeonRays内核closest/secondary any-hit。仅oracle显式传入受保护root候选，不改生产Exact cut selector/Integrator，不引入临时生产bridge或虚构LightingSceneQuery已采用。
+
+Local测试fixture/plane投影真值；沿用meshoptimizer MIT `9e1f07b159d3cb777f1c67ed31fc11fd117986f4`完整clod、RadeonRays MIT `c8890b96b1f976bedd2cd280cc170dff5d655e0a`既有`intersector_common.hlsl`/TLAS near-first→`world_ray_intersection/world_ray_inline`内核，未省略必要算法步骤。MASK仍调用当前native hit alpha evaluator，未把alpha投影为opaque；这里只测试constant alpha=.25/cutoff=.5，**纹理MASK/Hashed和复杂动态叶片资格未覆盖**。
+
+离线将斜率0/±.75/8、双向ray重心对齐墙面，避免“掠射全部射偏”的空测试；开/关Exact门两种配置，每候选每配置8712rays，0假命中/假漏/超过1mm误差。`bpp-m3-query-oblique-centered.json`，cook558.31ms；门是测试真值添加的Exact独立实例几何，**不是生产动态门发布证据**。
+
+GPU原件`bpp-m3-query-gpu-centered.json`：8192rays（7040Hit/1152Miss），每ray做closest+any；完整状态与独立解析墙/孔洞真值相同，最大distance误差1.4901161e-6。16384次缺覆盖查询全部Unknown、32768次MASK查询全部正确拒绝；1024条轴向射线在真实GpuScene.patch刚体平移后300个覆盖结果变化且解析真值一致。abort候选valid=false，retry新query valid=true；旧snapshot资源有效但source.isCurrent=false/assertCurrent明确拒绝，不能将历史资源有效性误写成当前世界资格。
+
+60次交错配对，仅冻结query kernel（不含Cook/BLAS/TLAS/Material shading/Surfel transport）P50/P95：Exact2.115584/3.119104ms、root2.041536/2.910208ms。完整profile node visits301475→250979，triangle tests26798→75383；源triangle8704→67不代表130倍速度。实际两者`arena.size`均2707200B（同allocator页），**没有显存分配节省**。64B/ray shader输出、8192×544B测试stack/readback是oracle scratch，不是新生产产品。不凭该约3.5% P50变化升级通用性能资格；独立低成本代理arena/Hit Material节省和真实Integrator整链仍未实现。
+
+失败分类及返工：①WASM revision的descriptor为binary、product才是运行时对象，首次oracle传错→显式source glue修复；②不同粗细三角形distance误差1ULP导致逐bit断言失败→分别对独立解析墙面验证f32有限运算误差界（32×2^-23×max(1,t)），保留Hit/Miss/Unknown严格相等，不以放宽漏光质量过关；③历史snapshot.valid本来只承诺资源lease，原测试误断言false→按既有`assertCurrent`语义验证；④browser assert shim不支持throws→显式try/catch验证同一异常，未吞失败；⑤MASK oracle错误调用不存在constant helper→复用生产surfel_integrate原directory常量寻址。失败原件`bpp-m3-query-gpu-{first,second,mask,lifecycle,lifecycle-final}.json`保留。斜射CPU初版逐triangle临时数组过慢，终止该诊断进程并预计算XY面投影，射线数量/真值域不减。
+
+原`query-material-publication`合同引用2026-11已删除owner，集中检查暴露MODULE_NOT_FOUND；迁移为当前`WorldRayMaterialPlan`常量复制/完整稀疏slot/非法identity与NaN/缺常量/MASK coverage，删除仅对退休allocator的表示断言，**不恢复旧owner**。与QueryCut/InstanceSnapshot共9项通过，format/diff检查通过；未改生产源码，不重复生产build/Renderer集成（沿单元一最终证据），新GPUoracle直接消费同一fresh build。
+
+**对照M3仍需返工的交付项**：独立代理quality证明（orientation/opacity/distance、材质与source身份语义）、publication/generation/residency范围与溢出、非均匀/镜像/纹理MASK/动态门、多View/loss/retire、候选BLAS/TLAS build及实际Surfel Integrator净成本。现Query5能编码粗层身份，不意味着资格证明存在；目前不修改Exact picker/collision或默认GI查询。Screen低率负收益分支已退出，无必要重复追跑；Query部分已有正面最小证据，继续生产闭包，不据此随意跳过整M3。
