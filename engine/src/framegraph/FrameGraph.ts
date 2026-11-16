@@ -2,6 +2,7 @@
  * 帧图：收集渲染通道与资源依赖，编译资源生命周期，并按依赖顺序执行 GPU 命令。
  */
 
+import { estimateTextureBytes, textureBlockInfo } from "../gpu/ResourceAccounting.js";
 import { Signal } from "../core/Signal.js";
 import type {
   FrameGraphResourceDomain,
@@ -87,6 +88,9 @@ export interface FrameGraphEvidence {
   readonly resources: number;
   readonly transientResources: number;
   readonly transientResourcePeak: number;
+  /** Logical declared bytes over executable live ranges; not physical allocator/driver memory. */
+  readonly transientLogicalBytePeak: number;
+  readonly transientUnknownSizeCount: number;
 }
 
 export function resolveGpuEncoder(ctx: FrameGraphContext): GPUCommandEncoder | undefined {
@@ -229,6 +233,7 @@ export type CompiledFrameGraphResourceDump = {
   readonly transient: boolean;
   readonly firstUsePass?: number;
   readonly lastUsePass?: number;
+  readonly logicalBytes?: number;
   readonly description?: string;
   readonly domain?: FrameGraphResourceDomain;
 };
@@ -824,6 +829,7 @@ export class FrameGraph {
       resources: this.__resource_registry.length,
       transientResources,
       transientResourcePeak: this.transientResourcePeak(),
+      ...this.transientByteEvidence(),
     });
   }
 
@@ -1177,6 +1183,37 @@ export class FrameGraph {
     return this.__compiled;
   }
 
+  private transientByteEvidence(): Pick<FrameGraphEvidence,
+    "transientLogicalBytePeak" | "transientUnknownSizeCount"> {
+    const schedule = new Map(this.__execution_order.map((pass, index) => [pass.id, index]));
+    const deltas = new Float64Array(this.__execution_order.length + 1);
+    let unknown = 0;
+    for (const entry of this.__resource_registry) {
+      if (!isTransientEntry(entry) || entry.producer === null || entry.last === null) {
+        continue;
+      }
+      const first = schedule.get(entry.producer.id);
+      const last = schedule.get(entry.last.id);
+      if (first === undefined || last === undefined) {
+        continue;
+      }
+      const bytes = descriptorLogicalBytes(entry.resource_descriptor);
+      if (bytes === undefined) {
+        unknown++;
+        continue;
+      }
+      deltas[first] = deltas[first]! + bytes;
+      deltas[last + 1] = deltas[last + 1]! - bytes;
+    }
+    let active = 0;
+    let peak = 0;
+    for (const delta of deltas) {
+      active += delta;
+      peak = Math.max(peak, active);
+    }
+    return { transientLogicalBytePeak: peak, transientUnknownSizeCount: unknown };
+  }
+
   private transientResourcePeak(): number {
     if (this.__execution_order.length === 0) return 0;
     const schedule = new Map(this.__execution_order.map((pass, index) => [pass.id, index]));
@@ -1496,6 +1533,9 @@ export class FrameGraph {
               firstUsePass: use.first,
               lastUsePass: use.last,
             }),
+        ...(descriptorLogicalBytes(entry.resource_descriptor) === undefined
+          ? {}
+          : { logicalBytes: descriptorLogicalBytes(entry.resource_descriptor) }),
         ...(description ? { description } : {}),
         ...(entry.resource_descriptor?.domain === undefined
           ? {}
@@ -1887,4 +1927,25 @@ class DotTextBuilder {
     const unit = " ".repeat(this.indentSpaces);
     return this.lines.map((line) => unit.repeat(line.indentation) + line.text).join("\n");
   }
+}
+
+/** Unknown opaque/imported products stay unknown; never infer physical bytes from names. */
+function descriptorLogicalBytes(descriptor: ResourceDescriptor | null): number | undefined {
+  if (descriptor?.kind === "transient_buffer") {
+    return descriptor.size;
+  }
+  if (descriptor?.kind === "transient_texture") {
+    if (textureBlockInfo(descriptor.format) === undefined) {
+      return undefined;
+    }
+    return estimateTextureBytes({
+      format: descriptor.format,
+      width: descriptor.width,
+      height: descriptor.height,
+      depthOrArrayLayers: descriptor.depthOrArrayLayers,
+      dimension: descriptor.dimension,
+      mipLevelCount: descriptor.mipLevelCount
+    });
+  }
+  return undefined;
 }
