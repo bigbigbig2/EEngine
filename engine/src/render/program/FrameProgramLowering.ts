@@ -4,7 +4,7 @@ import { cloudEntries } from "../environment/CloudResources.js";
 import { PHYSICAL_LIGHTING_DIAGNOSTICS } from "../environment/PhysicalEnvironmentState.js";
 import { AO_PROFILES } from "../ao/AmbientOcclusionSettings.js";
 import { beginNativeRenderPass } from "../../devtools/NativeScopes.js";
-import { isSssrProfile, sssrReceiverBytes } from "../reflections/SssrAbi.js";
+import { isSssrProfile, sssrReceiverStride } from "../reflections/SssrAbi.js";
 import { screenSpaceReflectionsMaxAlpha } from "../reflections/ScreenSpaceReflectionsSettings.js";
 import {
   isSssrDebug,
@@ -227,10 +227,18 @@ function compileSceneGraph(
         completion: frame.job.prepared.execution.refs,
         instances: frame.job.prepared.execution.instances,
         generation: 1,
-        generationSource: frame.job.prepared.execution.refs
+        generationSource: frame.job.prepared.execution.refs,
+        temporal: {
+          seed: frame.temporalSeed.frame.seed,
+          response: frame.temporalSeed.frame.response,
+          identity: frame.temporalSeed.frame.identity,
+          viewBuffer: resources.get(seedView) as GPUBuffer
+        }
       });
   };
-  let executionWork = graph.import_resource("Native execution work", { kind: "opaque" }, owners.surface.tiles);
+  let tileSeed = seedProducts.seed;
+  let tileResponse = seedProducts.response;
+  let tileIdentity = seedProducts.identity;
   if (!plan.products.includes("shadow-demand")) {
     const executionTiles = graph.withStage("visibility", "NativeExecutionBins", () =>
       graph.add("NativeExecutionTiles/classify and publish", tileFrame, (data, resources, context) => {
@@ -241,7 +249,10 @@ function compileSceneGraph(
     executionTiles.read(result.frame.visibilityKey);
     executionTiles.read(result.frame.meshletWork.records);
     executionTiles.read(result.frame.frameInstances);
-    executionWork = executionTiles.write(executionWork);
+    executionTiles.read(seedView);
+    tileSeed = executionTiles.write(seedProducts.seed);
+    tileResponse = executionTiles.write(seedProducts.response);
+    tileIdentity = executionTiles.write(seedProducts.identity);
   }
   const instances = graph.import_resource(
     "scene-instances",
@@ -420,15 +431,15 @@ function compileSceneGraph(
           executionTiles: {
             owner: owners.surface.tiles,
             prepare: (resources: { get(id: ResourceId): unknown }) => prepareExecutionTiles({ bindings }, resources),
-            dependencies: [result.frame.visibilityKey, result.frame.meshletWork.records, result.frame.frameInstances],
-            outputs: [executionWork]
+            dependencies: [result.frame.visibilityKey, result.frame.meshletWork.records, result.frame.frameInstances, seedView],
+            outputs: [tileSeed, tileResponse, tileIdentity]
           }
         }))
       )
     );
     vsmSamplingConstants = demand.samplingConstants;
     if (demand.executionOutputs) {
-      [executionWork] = demand.executionOutputs as [ResourceId];
+      [tileSeed, tileResponse, tileIdentity] = demand.executionOutputs as [ResourceId, ResourceId, ResourceId];
     }
     vsmRequested = demand.demand;
     if (plan.products.includes("shadow-allocation")) {
@@ -1196,11 +1207,6 @@ function compileSceneGraph(
       return surfaceFrame;
   };
   if (plan.products.includes("opaque-directional")) {
-    const nativeMaterialDirectory = graph.import_resource(
-      "native-material-directory",
-      { kind: "imported", label: "immutable native material publication" },
-      bind("native-material-directory", (bindings) => bindings.runtime.nativeMaterials!.publication.data)
-    );
     let directionalSettings = -1;
     const producer = graph.withStage("surface", "OpaqueDirectionalLight", () =>
       graph.add("Opaque directional/position-only resolve", nativeFrame, (data, resources, context) => {
@@ -1230,7 +1236,6 @@ function compileSceneGraph(
           settings,
           camera: frame.view.gpu_camera_state.buffer,
           geometry: nativeWinnerGeometry(frame.job.prepared.execution, frame.runtime),
-          materialPublication: publication.data,
           visibility: visibility.gpu_texture ?? visibility,
           output: output.gpu_texture ?? output,
           lighting: nativeLightingEntries(frame, resources)
@@ -1238,7 +1243,7 @@ function compileSceneGraph(
       })
     );
     for (const resource of [
-      cameraBuffer, nativeMaterialDirectory, result.frame.visibilityKey, result.frame.meshletWork.records,
+      cameraBuffer, result.frame.visibilityKey, result.frame.meshletWork.records,
       result.frame.frameInstances, result.frame.frameGeometry, vertexPayload,
       vsmSamplingConstants, vsmAtlasDepth, vsmContentVersion, physicalEnvironmentSun,
       atmosphereEnvironment, finalLighting, lightingRanges,
@@ -1339,16 +1344,19 @@ function compileSceneGraph(
     reflectionSurface = native.create("SSSR/Native receiver", {
       kind: "transient_buffer",
       size:
-        sssrReceiverBytes(request.internalWidth * request.internalHeight,
-          request.reflectionProfile === "base" ? 1 : 2),
+        request.internalWidth *
+        request.internalHeight *
+        sssrReceiverStride(request.reflectionProfile === "base" ? 1 : 2),
       usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST | GPUBufferUsage.COPY_SRC
     });
   }
-  native.read(executionWork);
+  native.read(tileSeed);
   native.read(seedView);
-  reactive = native.write(seedProducts.response);
-  seed = native.write(seedProducts.seed);
-  identity = native.write(seedProducts.identity);
+  native.read(tileResponse);
+  native.read(tileIdentity);
+  reactive = native.write(tileResponse);
+  seed = native.write(tileSeed);
+  identity = native.write(tileIdentity);
   const temporalPolicy = frameTemporalPolicy(request);
   const temporalDebug =
     request.debugView === RenderDebugViewValue.Velocity ||

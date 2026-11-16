@@ -1,8 +1,8 @@
 import { PRIMARY_SURFACE_MOTION_WGSL } from "./primary_surface_motion.js";
 import { NATIVE_TEMPORAL_SEED_VIEW_WGSL, NATIVE_TEMPORAL_HASHED_COVERAGE_BIT } from "../gpu/FinalPixelAbi.js";
 
-/** Shared stores for the full pixel Surface Seed producer and empty-sky path.
- * No history reads or barriers; winner recovery belongs to the caller. */
+/** Composed into Native and only the unassigned lanes of existing bin classify.
+ * Three sequential output stores; no history read, geometry fetch or barriers. */
 export function nativeTemporalSeedWgsl(
   group: number,
   seed: number,

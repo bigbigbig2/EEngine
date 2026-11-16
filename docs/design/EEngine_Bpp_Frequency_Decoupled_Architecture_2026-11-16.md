@@ -1,6 +1,6 @@
 ---
 id: design/eengine-bpp-frequency-decoupled-renderer-2026-11
-state: current
+state: history
 verifies:
   files:
     - engine/src/render/program/FrameProgram.ts
@@ -12,7 +12,9 @@ baseline: ceb180152bdc6383c0134577dc64fd27e26266a4
 companion: ../implementation/EEngine_Bpp_Implementation_Plan_2026-11-16.md
 ---
 
-# EEngine B++ — Frequency-Decoupled GPU-Driven Rendering & Unified Light Transport
+# EEngine B++ — Frequency-Decoupled GPU-Driven Rendering & Unified Light Transport（历史研究）
+
+**2026-11-16恢复决定**：用户停止B++ M1～M5生产施工；恢复分支以`ceb180152bdc6383c0134577dc64fd27e26266a4`为生产真值，完整成果由`backup/bpp-e48c812f`保存。本文件保留原设计与失败依据，不再是当前生产路线，也不授权继续Software VRS。恢复结果见[执行记录末尾](../implementation/EEngine_Bpp_Implementation_Plan_2026-11-16.md#production-recovery)。当前架构继续由[Native Shading](../architecture/native-shading.md)定义。
 
 **架构设计定稿候选 · 2026-11-16 · v3.0**  
 **适用范围**：EEngine WebGPU Native / GPU-Driven / Virtual Geometry / Visibility Buffer / Native Material / VSM / SSSR / Surfel GI / Weather / Transparency / FSR3 / Radiometry / Post。  

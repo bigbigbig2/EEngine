@@ -18,7 +18,6 @@ export async function runPineForestMaterialReleaseGpu(_device, { shadows = true 
   scene.physical_environment.setSource("none");
   scene.physical_environment.setSolarEnabled(true);
   const renderer = new Renderer({ imageTextureKernels: await evaluationImageKernels(),
-    materialQuality: "Reference",
     autoExposure: false, fixedExposure: 4, enableVsm: shadows, enablePhysicalEnvironment: true,
     ambientOcclusion: { enabled: false }, screenSpaceReflections: { enabled: false }, surfelGi: { enabled: false } });
   let attachment, target;
@@ -89,7 +88,7 @@ export async function runPineForestMaterialReleaseGpu(_device, { shadows = true 
     attachment.detach();
     await renderer.releaseScene(scene);
     assert.deepEqual(errors, []);
-    return { placements: 3, shadows, materialQuality: renderer.graphics.materialQuality, results, images, evidence,
+    return { placements: 3, shadows, results, images, evidence,
       scope: "Actual Cooked Scene/Material/Image/Geometry products and native pixels; qualitative prototype check, not full forest performance" };
   } finally {
     attachment?.detach();

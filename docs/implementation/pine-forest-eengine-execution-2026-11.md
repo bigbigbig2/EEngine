@@ -22,7 +22,6 @@ verifies:
     - tools/pine-forest-pipeline/README.md
     - tools/pine-forest-pipeline/results-2026-11-15/delivery-summary.json
     - tools/pine-forest-pipeline/results-2026-11-16/integration-summary.json
-    - engine/src/material/NativeMaterialRecipe.ts
     - engine/src/gpu/GpuFrameInstanceAbi.ts
     - engine/tests/oracle/pine-forest-material-release-gpu.mjs
     - tools/pine-forest-pipeline/assemble-forest-source.mjs
@@ -600,7 +599,9 @@ node tools/pine-forest-pipeline/verify-bark-normal.mjs D:/data/opensourceModel/f
 
 **后续使用。** `npm --prefix examples run demo:pine-forest` 直接读取已发布目录 `.local/assets/pine-forest/`，无需Cook。需要重新Cook时可直接用冻结glTF及其全部相对依赖，不需要Blender重导出；设置 `PINE_FOREST_COOK_DIR` 为新输出目录，再执行 `cook:pine-forest` 与 `prepare:pine-forest`，命令见[示例说明](../../examples/integrated/pine-forest/README.md)。当前植被0.25阈值仍只是候选；正式修正覆盖规格时，先版本化源与受影响产品再重新发布，不能把当前Release称作修正完成。
 
-## 15. 远程 B++ 合入与现有森林包验证（2026-11-16）
+## 15. 首轮远程 B++ 合入与现有森林包验证（2026-11-16，历史快照）
+
+本节记录 `5fda6731` 对应实现与测量；其 Recipe／Reference／Receiver 描述不再代表当前生产架构。当前架构按下节远程恢复结果为准，原始验证不追认为恢复后新鲜画面或成本证据。
 
 **[已验证] 范围与架构复核。** 独立分支 `codex/integrate-pine-20261116`、工作区 `D:/shu/engine-integration-pine-20261116/`，合并本地 `24c68c55` 与固定远程 `e48c812f`；原工作区四项未提交修改不动。四处文本冲突按语义合并：Loader同时保留活动放置容量与Range并发；FrameProgram两个测试分别保留；oracle按名称去重并保留两边；porting来源及历史实验记录并存。自动合并回查确认保留图片准入后超时、共享几何proof快照、VT六资源边界；本地Canonical透光/显式参数、RGB coverage依赖、GpuScene连续patch与离线磁盘编排继续有效。远程Recipe、Seed、Receiver ABI2及全部直接消费者同一生产实现，不恢复旧owner，不实施尚未落地的新Q1、代理GI或indexed startup。
 
@@ -619,3 +620,12 @@ node tools/pine-forest-pipeline/verify-bark-normal.mjs D:/data/opensourceModel/f
 实际查看首次与重挂PNG均保原构图、树干/岩石/地形细节；与旧固定机位PNG描述性对比，98.515%像素逐值一致、99.997%像素RGB差≤2/255，平均绝对8bit差0.005419（最大孤立差93）。此处没有放宽数学阈值或仅靠单图授予艺术质量；只支持合并前后基线基本保持。原树冠偏黑/针叶覆盖稀疏和地被问题仍在，cutoff0.25未采用，完整森林艺术验收仍未通过。未测正式FPS、整林device-loss、全效果或新Q1质量，不升级相应资格。
 
 **当前关闭边界。** 独立集成分支的无高级效果完整实例、真实材质链和释放/重挂检查通过。原master及其dirty文件保持原样，结果先交用户审阅；不自动切主分支或推送。原始日志、PNG、九张材质图及SHA绑定在集成工作区 `.local/pine-integration/`，仅小摘要进入Git。
+
+
+## 16. 跟随远程稳定生产链恢复并合回主分支（2026-11-16）
+
+**[已验证：源码核对]** 远程 `ab8350a9` 撤回 B++ 生产 Recipe／LowColor／Resolve／独立 Seed／全像素映射，并恢复稳定 NativeSurface 与直接像素 SSSR。此次以该提交为生产依据，未恢复这些已删除实现；保留 Loader 容量与 Range 并发、图片准入后计时、GpuScene patch、材质透光与参数、共享几何 proof、VT 六资源边界等森林必要修正。冲突来源账本保留森林条目、移除已删除 Recipe 的 current 文件引用；registry 保留四个森林入口，同时遵循远程移除研究 bpp-gi-query 默认入口。
+
+**[已验证：逻辑衔接]** 森林主入口和真实产品材质 oracle 移除已删除的 `materialQuality: Reference` 配置与查询，固定截图检查同步删除该断言；不引入兼容层。Bootstrap 检查、首次／重挂完整 prepare、全部放置检查、关闭阴影和高级效果均保留。上一节小摘要及原始日志保持历史原件，不改写其版本归属。
+
+**验证边界。** 本轮新鲜 `build:test`、Pine 专用 typecheck、Showcase 生产构建通过；10 个直接相关合同文件 79 项通过（含稳定 SSSR、Native bins、材质、实例容量、VT、图片准备与 startup 生命周期）。静态核对确认相对远程 production 差异仍仅为既有 8 个森林修正文件，未带回 B++ 生产实现；registry 名称唯一、源码入口存在。不重复完整森林运行、GPU 截图或 Cook。上一轮完整实例与生命周期结果仅属于上一轮 revision；远程自带的恢复 GPU 结果也不冒称本轮森林新鲜画质验证。合并回本地 master，保留原工作区四项未提交文件；未推送远程。

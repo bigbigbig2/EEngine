@@ -58,7 +58,7 @@ export class OpaqueDirectionalLightPass {
         uniform(0), read(1), read(2), read(4),
         { binding: 5, visibility: 4, texture: { sampleType: "uint" } },
         { binding: 7, visibility: 4, storageTexture: { format: "rgba32float", access: "write-only" } },
-        read(11), read(12), read(13), read(14), read(15)
+        read(11), read(12), read(13), read(14)
       ],
       [
         read(2), uniform(9), uniform(8), uniform(12),
@@ -99,7 +99,6 @@ export class OpaqueDirectionalLightPass {
     readonly settings: GPUBuffer;
     readonly camera: GPUBuffer;
     readonly geometry: NativeSurfaceGeometry;
-    readonly materialPublication: GPUBuffer;
     readonly visibility: GPUTexture;
     readonly output: GPUTexture;
     readonly lighting: readonly GPUBindGroupEntry[];
@@ -118,7 +117,6 @@ export class OpaqueDirectionalLightPass {
       { binding: 4, resource: { buffer: frame.geometry.instances } },
       { binding: 5, resource: createNativeTextureView(frame.visibility) },
       { binding: 7, resource: createNativeTextureView(frame.output) },
-      { binding: 15, resource: { buffer: frame.materialPublication } },
       ...frame.geometry.banks.map((buffer, index) => ({ binding: 11 + index, resource: { buffer } }))
     ];
     const bindings = new Set([2, 8, 9, 10, 12, 14, 16, 20, ...(frame.clouds ? [21, 22, 31] : [])]);

@@ -14,7 +14,6 @@ verifies:
     - engine/tools/offline-instance-spool.mjs
     - engine/tools/offline-source-image.mjs
     - engine/tools/asset-core/src/import/GltfImporter.cpp
-    - engine/src/material/NativeMaterialRecipe.ts
     - engine/src/gpu/GpuNativeMaterialPublication.ts
     - engine/src/devtools/SurfaceAuditMetrics.ts
     - validation/labs/bistro-cost-map/bpp-census.mjs
@@ -3323,6 +3322,8 @@ P01＋P02联合单元追加：**Reference / Local**，在线读取Wicked MIT `df
 **同日续作 Reference / Local（替代上段triangle CSR表示）**：重读同Sundial MIT固定pin `raster.ts::rasterWGSL/casterVertex`的cluster-instance/page pulling与`kernels.ts::kernelsWGSL/finalizeDraws`，只参考source/page组织；不采用MAX_PAIRS截断、static/dynamic双池与fragment discard替代裁剪。本地`vsm_geometry::emit_triangles`沿原SAT构建每source support words，`build_bins`生产实际triangleCount×supportPageCount候选range→`vsm_prepared_raster::vsm_resolve_incidence/native_visibility_vertex`定位原triangle/page并再次原SAT→原clip／polygon及MASK平面导数→原完整commit。新增候选/真实incidence分列和原有failure／generation保留；不是逐incidence等价CSR、零额外VS或完整Sundial移植。两种真实profile的独立false-candidate/gradient/lifecycle、真实Renderer和同条件Bistro短配对通过，具体成本／剩余资格见执行§14.4。少segment本轮已实现，运动／fog／透明／多View复用及最坏128×候选性能仍欠，不扩大为完整N3。
 
 ### B++ M0 冻结与诊断（2026-11-16）
+
+**以下B++条目为历史来源记录**：2026-11-16恢复分支撤销全部B++生产变更，`backup/bpp-e48c812f`保留原实现和研究；这些条目不表示当前采用Recipe、Indexed Receiver、Unlit Sun skip或GI Narrowing。稳定生产沿`ceb18015`既有算法与来源，未新移植或优化；实际恢复见[执行末尾](../implementation/EEngine_Bpp_Implementation_Plan_2026-11-16.md#production-recovery)。
 
 **Local integration，无新增算法adoption**：`SurfaceAuditMetrics`→独立`validation/labs/bistro-cost-map/{bpp-census,surface-audit}`→当前full-rate Visibility/Seed/Identity/HDR/SSSR Receiver观察→`GpuMetricReadback` issued-ticket异步读取。仅确定quad候选/拒绝和Route分布，未实现Software VRS或Proxy，不称Hable/UE/NRD移植。继承原Wicked `df44c3db4c4927492bc9c791eac715d98d7ed091` MIT的Bins/Surface Reference边界、AMD SDK1.1.4 `c6efa6bf7f2027b3ec94f28578bb5965eabb9e55` MIT/Playdead MIT的既有SSSR/FSR、WebGIYA `0cd7f96859adc34e181f34a5d804e53fa94799cb` MIT的既有Surfel完整profile；未修改这些内核/分支/历史语义，不扩大采纳状态。具体文件/阶段与未覆盖项见[B++执行M0](../implementation/EEngine_Bpp_Implementation_Plan_2026-11-16.md#m0-results)。未来M1/M3启动才固定新增donor与移植闭包，不能用本条代替源码研究。
 

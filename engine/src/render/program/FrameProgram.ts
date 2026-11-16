@@ -298,9 +298,9 @@ const PRODUCT_SPEC: Readonly<
     producer: "surface",
     domain: "internal-full",
     format: "structured-buffer",
-    value: "indexed Native material sample pool with full-pixel response mapping",
-    coverage: "full internal mapping; exact exceptions and shared sample records",
-    invalid: "zero mapping is invalid",
+    value: "packed Native base/coat receiver and baseline",
+    coverage: "full internal",
+    invalid: "zero invalid record",
     version: "frame",
   },
   "reflection-depth": {
@@ -533,7 +533,7 @@ const INPUT_CONTRACTS: Readonly<
   },
   "reflection-depth": { depth: { domain: "internal-full", value: "reverse depth" } },
   "indirect-specular": {
-    "reflection-surface": { domain: "internal-full", value: "indexed Native material sample pool with full-pixel response mapping" },
+    "reflection-surface": { domain: "internal-full", value: "packed Native base/coat receiver and baseline" },
     "reflection-depth": { domain: "internal-full", value: "full precision nearest reverse depth pyramid" },
     "surface-radiance": { domain: "internal-full", value: "working-linear pre-exposed" },
     "temporal-seed": {

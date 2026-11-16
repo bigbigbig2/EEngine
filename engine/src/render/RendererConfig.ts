@@ -29,10 +29,6 @@ export interface RendererDiagnosticExperiment {
 
 /** Immutable Renderer capability and execution configuration. */
 export interface RendererConfig {
-  /** Immutable material execution profile in the same native backend. Reference
-   * keeps exact 1x1 work; Balanced/Performance admit proven 2x2 samples. This
-   * does not change renderScale, Sun or reflection trace resolution. */
-  readonly materialQuality?: "Reference" | "Balanced" | "Performance";
   /** Immutable main-view foliage sampling and temporal protection. No recook. */
   readonly foliage?: Partial<FoliageSettings>;
   /** Shared across every source/world in this device epoch, never per instance. */
@@ -131,10 +127,6 @@ export function mergeRendererConfig(base: RendererConfig, override?: RendererCon
 }
 
 export function validateRendererConfig(config: RendererConfig): void {
-  if (config.materialQuality !== undefined &&
-      !["Reference", "Balanced", "Performance"].includes(config.materialQuality)) {
-    throw new RangeError("Unknown native material quality profile");
-  }
   foliageSettings(config.foliage);
   for (const [name, bytes] of Object.entries({
     cpuMetadataBytes: config.geometryProducts?.cpuMetadataBytes,

@@ -26,7 +26,6 @@ async function observe(label) {
   assert.equal(report.attachedPlacements, report.placements);
   assert.deepEqual(report.effects, { vsm: false, ao: false, gi: false, ssr: false });
   assert.deepEqual(report.postEffects, { bloom: false, fsr: false, jitter: false });
-  assert.equal(report.materialQuality, 'Reference');
   assert.equal(report.bootstrapShading, false);
   assert.equal(report.releaseId, '862b92c3189db3fcddf17945fa5872fd509352d2860709e06ccdcec6755fcd30');
   assert.deepEqual(report.errors, []);

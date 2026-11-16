@@ -320,7 +320,7 @@ export class Renderer {
       runtime.instanceCount > 0 &&
       this._screenSpaceReflectionsSettings.enabled &&
       this._screenSpaceReflectionsSettings.strength > 0;
-    const compact = publication.bins.length > 1 || publication.bins.some((bin) => bin.lowRate);
+    const compact = publication.bins.length > 1;
     const lightRecords = !bootstrap && lit && scene.lights.elements.length > 0;
     const localLightRecords = !bootstrap && lit && this.sceneHasDirectLights(scene);
     const visibilityDiagnostics = this._instrumentation.visibilityDiagnostics;
@@ -2338,8 +2338,7 @@ export class Renderer {
       config.virtualTextures,
       config.imageTextureKernels,
       config.diagnosticExperiment,
-      config.foliage,
-      config.materialQuality
+      config.foliage
     );
     await this._graphics.initialize();
     this.devtools.setCaptureMetadata({

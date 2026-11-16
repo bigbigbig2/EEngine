@@ -1,14 +1,12 @@
 ---
 id: contracts/bpp-product-work-abi
-state: current
+state: history
 verifies:
   files:
     - engine/src/render/program/FrameProgram.ts
     - engine/src/render/program/FrameProgramLowering.ts
     - engine/src/gpu/GpuVisibilityKeyAbi.ts
     - engine/src/gpu/FinalPixelAbi.ts
-    - engine/src/shaders/native_surface_seed.ts
-    - engine/src/shaders/native_surface_resolve.ts
     - engine/src/gpu/NativePublicationAbi.ts
     - engine/src/render/surface/NativeExecutionBins.ts
     - engine/src/render/reflections/SssrAbi.ts
@@ -16,7 +14,9 @@ verifies:
     - engine/src/render/rayquery/WorldRayAbi.ts
 ---
 
-# B++ M0：Product / Work ABI 冻结
+# B++ M0：Product / Work ABI 冻结（历史合同）
+
+**2026-11-16恢复决定**：本合同不再定义当前生产ABI。Indexed Receiver、Recipe、Low Queue/Resolve和独立Seed已由本轮恢复撤销；生产按`ceb18015`的直接像素planar Receiver、原publication/bins/Temporal写域运行。以下“当前”仅指原B++记录时点，原记录不改写。备份`backup/bpp-e48c812f`保留完整实现；[恢复执行记录](../implementation/EEngine_Bpp_Implementation_Plan_2026-11-16.md#production-recovery)说明源码与验证边界。
 
 2026-11-16，基线 `ceb180152bdc6383c0134577dc64fd27e26266a4`。当前实现事实见下表；后半页为 M1～M3 施工合同，**尚非已运行的新 ABI**。不增加第二套 FrameGraph、通用 SurfaceRecord、历史 owner 或预分配产品。设计权威见[设计](../design/EEngine_Bpp_Frequency_Decoupled_Architecture_2026-11-16.md)，状态和成本见[执行](../implementation/EEngine_Bpp_Implementation_Plan_2026-11-16.md#m0-results)。
 

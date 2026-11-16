@@ -776,7 +776,6 @@ async function start(): Promise<void> {
     sourceBytes = Number(head.headers.get("content-length"));
   }
   renderer = new Renderer({
-    materialQuality: query.get("materialQuality") === "Balanced" ? "Balanced" : "Reference",
     geometryProducts: {
       metadataBytes: 128 * MiB,
       residency: {
@@ -793,7 +792,7 @@ async function start(): Promise<void> {
               liveFrames: 32,
               captureFrames: 128,
               spansPerFrame: 512,
-              metricsPerFrame: query.get("bppCensus") === "1" ? 1024 : 512,
+              metricsPerFrame: 512,
               maxJobs: 256,
               maxObservations: 512
             }
