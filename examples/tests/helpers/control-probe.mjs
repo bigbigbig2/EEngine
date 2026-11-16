@@ -12,6 +12,7 @@ export class ControlProbe {
   panel = { invalidate() {} };
   statuses = new Map();
   watches = [];
+  definitions = new Map();
   status(key, control, read) {
     this.statuses.set(key, read);
   }
@@ -23,7 +24,10 @@ export class ControlProbe {
   }
   constructor(sections = []) {
     for (const section of sections)
-      for (const field of section.controls) this.values.set(field.key, field.value ?? "");
+      for (const field of section.controls) {
+        this.values.set(field.key, field.value ?? "");
+        this.definitions.set(field.key, field);
+      }
   }
   has() {
     return true;
@@ -90,7 +94,7 @@ export class ControlProbe {
     );
   }
   edit(key, value) {
-    const definition = control(key);
+    const definition = this.definitions.get(key) ?? control(key);
     if (definition.kind === "number") {
       const numeric = Number(value);
       if (

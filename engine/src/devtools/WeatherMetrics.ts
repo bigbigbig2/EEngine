@@ -29,10 +29,10 @@ export const WEATHER_FIELDS = [
   ["repairAirUpdates", "Repair integration cloud_update_air calls"],
   ["repairSourceSteps", "Repair integration nonempty scattering steps"],
   ["repairEmptyRays", "Repair rays without cloud intervals"],
-  ["resolveDepthFallback", "Opaque depth mismatch invokes cloud_to_depth"],
-  ["resolveDirectCloud", "Opaque depth query falls back to direct cloud integration"],
-  ["resolvePrefixHit", "Opaque depth query uses a prefix page"],
-  ["resolveAirOnly", "Opaque depth query intersects no cloud interval"],
+  ["resolveDepthFallback", "Opaque endpoint classifier queues complete current transport outside Resolve"],
+  ["resolveDirectCloud", "Opaque endpoint repair uses direct joint integration"],
+  ["resolvePrefixHit", "Opaque endpoint repair uses a transparent prefix page"],
+  ["resolveAirOnly", "Opaque endpoint repair intersects no joint media interval"],
   ["initialOpticalSteps", "initial joint optical substeps"],
   ["initialZeroCells", "initial strict zero density cell visits"],
   ["initialClearRuns", "initial merged clear air runs"],
@@ -58,7 +58,7 @@ export const WEATHER_FIELDS = [
   ["cloudHistoryPixels", "Reconstructed cloud-hit history pixels"],
   ["airHistoryPixels", "Reconstructed no-cloud history pixels"],
   ["parallaxRepair", "Motion plus broad cloud boundary requires complete current integration"],
-  ["reservedQ2a", "Reserved diagnostic word, always zero"],
+  ["reservedQ2a", "Opaque endpoint camera joint prefix hits (N4)"],
   ["reservedQ2b", "Reserved diagnostic word, always zero"],
   ["reservedQ2c", "Reserved diagnostic word, always zero"],
   ["counterOverflow", "Diagnostic u32 reduction overflow; all weather counters invalid for this command"]
@@ -77,8 +77,8 @@ export const WEATHER_METRICS: readonly MetricDescriptor[] = WEATHER_FIELDS.map((
   group: "weather",
   coverage: "Diagnostic shader variant; summed across encoded views; ordered rejection reasons are exclusive",
   aggregation: "sum",
-  semanticVersion: 2,
-  source: "CloudView / EnvironmentResolve diagnostic workgroup reduction"
+  semanticVersion: 3,
+  source: "CloudView / WeatherEndpoints / EnvironmentResolve diagnostic workgroup reduction"
 }));
 export function weatherWord(name: (typeof WEATHER_FIELDS)[number][0]): number {
   const index = WEATHER_FIELDS.findIndex(([field]) => field === name);

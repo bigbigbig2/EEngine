@@ -1,0 +1,258 @@
+import { createNativeTextureView } from "../../gpu/GPUTextureDescriptors.js";
+import type { GraphicsContext } from "../../gpu/GraphicsContext.js";
+import type { GpuNativeMaterialPublication } from "../../gpu/GpuNativeMaterialPublication.js";
+import { VIEW_GEOMETRY_CONTROL_OFFSETS } from "../../gpu/ViewGeometryAbi.js";
+import { NativeExecutionBins, type NativeExecutionBinsBindings } from "./NativeExecutionBins.js";
+
+export interface NativeExecutionTileFrame {
+  readonly width: number;
+  readonly height: number;
+  readonly publication: GpuNativeMaterialPublication;
+  readonly visibility: GPUTexture;
+  readonly completion: GPUBuffer;
+  readonly instances: GPUBuffer;
+  readonly generation: number;
+  readonly generationSource?: GPUBuffer;
+}
+
+interface TileAllocation {
+  readonly bindingsCache: Array<{ frame: NativeExecutionTileFrame; bindings: NativeExecutionBinsBindings }>;
+  readonly bins: NativeExecutionBins;
+  readonly publication: GpuNativeMaterialPublication;
+  readonly width: number;
+  readonly height: number;
+  settings?: GPUBuffer;
+  references: number;
+}
+
+interface TileSnapshot {
+  readonly allocation: TileAllocation;
+  readonly bindings: NativeExecutionBinsBindings | null;
+  readonly frame: NativeExecutionTileFrame;
+}
+
+export class NativeExecutionTiles {
+  private active: TileSnapshot | null = null;
+  private pending: TileSnapshot | null = null;
+  private readonly retired = new Set<TileSnapshot>();
+  private encoded = false;
+  private destroyed = false;
+  private lastFence: Promise<void> = Promise.resolve();
+
+  constructor(
+    private readonly device: GPUDevice,
+    private readonly finalPixel: boolean,
+    private readonly graphics?: GraphicsContext,
+    _programs?: NativeExecutionTiles
+  ) {
+    void device.lost.then(() => this.destroy());
+  }
+
+  get ready(): Promise<void> {
+    return Promise.resolve();
+  }
+
+  get prepared(): boolean {
+    return this.pending !== null;
+  }
+
+  get bins(): NativeExecutionBins {
+    if (!this.pending) {
+      throw new Error("Native execution Tile product is not prepared");
+    }
+    return this.pending.allocation.bins;
+  }
+
+  get allocatedBytes(): number {
+    const allocations = new Set<TileAllocation>();
+    for (const snapshot of [this.active, this.pending, ...this.retired]) {
+      if (snapshot) {
+        allocations.add(snapshot.allocation);
+      }
+    }
+    let bytes = 0;
+    for (const allocation of allocations) {
+      bytes += allocation.bins.allocatedBytes;
+    }
+    return bytes;
+  }
+
+  private reusable(frame: NativeExecutionTileFrame): TileAllocation | null {
+    const allocation = this.active?.allocation;
+    return allocation &&
+      allocation.width === frame.width &&
+      allocation.height === frame.height &&
+      allocation.publication === frame.publication
+      ? allocation
+      : null;
+  }
+
+  async prepare(frame: NativeExecutionTileFrame): Promise<void> {
+    await this.ready;
+    let bins: NativeExecutionBins | undefined;
+    try {
+      if (!this.reusable(frame)) {
+        bins = new NativeExecutionBins(this.device, {
+          graphics: this.graphics,
+          width: frame.width,
+          height: frame.height,
+          bins: frame.publication.bins,
+          finalPixel: this.finalPixel
+        });
+        await bins.ready;
+      }
+      this.prepareNow(frame, bins);
+    } catch (error) {
+      bins?.destroy();
+      throw error;
+    }
+  }
+
+  prepareNow(frame: NativeExecutionTileFrame, preparedBins?: NativeExecutionBins): void {
+    if (this.destroyed || this.pending) {
+      throw new Error("Execution Tile owner is stopped or already prepared");
+    }
+    let allocation = this.reusable(frame);
+    const created = allocation === null;
+    if (!allocation) {
+      const bins =
+        preparedBins ??
+        new NativeExecutionBins(this.device, {
+          graphics: this.graphics,
+          width: frame.width,
+          height: frame.height,
+          bins: frame.publication.bins,
+          finalPixel: this.finalPixel
+        });
+      allocation = {
+        bins,
+        bindingsCache: [],
+        width: frame.width,
+        height: frame.height,
+        publication: frame.publication,
+        references: 0
+      };
+    }
+    let bindings: NativeExecutionBinsBindings | null = null;
+    try {
+      if (allocation.bins.plan.mode === "compact") {
+        bindings =
+          allocation.bindingsCache.find(
+            (entry) =>
+              entry.frame.visibility === frame.visibility &&
+              entry.frame.completion === frame.completion &&
+              entry.frame.instances === frame.instances
+          )?.bindings ?? null;
+        if (bindings === null) {
+          bindings = allocation.bins.createBindings(
+            {
+              visibility: createNativeTextureView(frame.visibility),
+              meshletWork: frame.completion,
+              frameInstances: frame.instances,
+              materialDirectory: frame.publication.data,
+              generation: frame.generation
+            },
+            allocation.settings
+          );
+          allocation.settings = bindings.settings;
+          allocation.bindingsCache.push({ frame, bindings });
+          if (allocation.bindingsCache.length > 8) {
+            allocation.bins.releaseBindings(allocation.bindingsCache.shift()!.bindings);
+          }
+        }
+        allocation.bins.updateGeneration(bindings, frame.generation);
+      }
+      allocation.references++;
+      this.pending = { allocation, bindings, frame };
+      this.encoded = false;
+    } catch (error) {
+      if (created) {
+        this.destroyAllocation(allocation);
+      }
+      throw error;
+    }
+  }
+
+  encode(encoder: GPUCommandEncoder, fused?: {
+    readonly pipeline: GPUComputePipeline;
+    readonly receiver: GPUBindGroup;
+  }): void {
+    if (!this.pending || this.encoded) {
+      throw new Error("Execution Tiles require exactly one encoding");
+    }
+    const { allocation, bindings, frame } = this.pending;
+    if (bindings) {
+      if (frame.generationSource) {
+        encoder.copyBufferToBuffer(
+          frame.generationSource,
+          VIEW_GEOMETRY_CONTROL_OFFSETS.generation,
+          bindings.settings,
+          16,
+          4
+        );
+      }
+      allocation.bins.encode(encoder, bindings, fused);
+    }
+    this.encoded = true;
+  }
+
+  assertEncoded(): void {
+    if (!this.pending || !this.encoded) {
+      throw new Error("Surface requires the published execution Tile product");
+    }
+  }
+
+  commit(fence: Promise<void>): void {
+    this.assertEncoded();
+    if (this.active) {
+      this.retire(this.active);
+    }
+    this.active = this.pending;
+    this.pending = null;
+    this.lastFence = fence;
+    this.encoded = false;
+  }
+
+  abort(): void {
+    if (this.pending) {
+      this.release(this.pending);
+      this.pending = null;
+    }
+    this.encoded = false;
+  }
+
+  private destroyAllocation(allocation: TileAllocation): void {
+    allocation.bins.destroy();
+  }
+
+  private release(snapshot: TileSnapshot): void {
+    if (--snapshot.allocation.references === 0) {
+      this.destroyAllocation(snapshot.allocation);
+    }
+    this.retired.delete(snapshot);
+  }
+
+  private retire(snapshot: TileSnapshot): void {
+    this.retired.add(snapshot);
+    void this.lastFence.then(
+      () => this.release(snapshot),
+      () => this.release(snapshot)
+    );
+  }
+
+  releaseFrameResources(): void {
+    this.abort();
+    if (this.active) {
+      this.retire(this.active);
+      this.active = null;
+    }
+  }
+
+  destroy(): void {
+    if (this.destroyed) {
+      return;
+    }
+    this.destroyed = true;
+    this.releaseFrameResources();
+  }
+}

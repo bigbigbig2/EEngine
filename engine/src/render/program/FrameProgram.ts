@@ -30,6 +30,7 @@ export type FrameProduct =
   | "indirect-specular"
   | "opaque-reflected-radiance"
   | "surface-radiance"
+  | "opaque-directional"
   | "temporal-response"
   | "ao-preview-radiance"
   | "debug-color"
@@ -111,6 +112,8 @@ export type FrameProgramRequest = FrameProgramBase &
         /** Union of the texture banks referenced by the active resident sets. */
         textureBankMask?: number;
         hasLit: boolean;
+        bootstrapShading?: boolean;
+        hasOpaqueLit?: boolean;
         hasTransparency?: boolean;
         surfelGi?: boolean;
         reflectionProfile?: SssrProfile;
@@ -295,9 +298,9 @@ const PRODUCT_SPEC: Readonly<
     producer: "surface",
     domain: "internal-full",
     format: "structured-buffer",
-    value: "packed Native base/coat receiver and baseline",
-    coverage: "full internal",
-    invalid: "zero invalid record",
+    value: "indexed Native material sample pool with full-pixel response mapping",
+    coverage: "full internal mapping; exact exceptions and shared sample records",
+    invalid: "zero mapping is invalid",
     version: "frame",
   },
   "reflection-depth": {
@@ -305,7 +308,7 @@ const PRODUCT_SPEC: Readonly<
     domain: "internal-full",
     format: "r32float",
     value: "full precision nearest reverse depth pyramid",
-    coverage: "all depth mips",
+    coverage: "logical mip0 borrows final depth; owned nearest mips1..6",
     invalid: "zero reverse depth",
     version: "frame",
   },
@@ -334,6 +337,15 @@ const PRODUCT_SPEC: Readonly<
     value: "working-linear pre-exposed",
     coverage: "full internal",
     invalid: "clear color",
+    version: "frame",
+  },
+  "opaque-directional": {
+    producer: "surface",
+    domain: "internal-full",
+    format: "rgba32float",
+    value: "unexposed Rec709 solar irradiance and VSM visibility",
+    coverage: "full internal opaque winners",
+    invalid: "zero irradiance and unit visibility",
     version: "frame",
   },
   "ao-preview-radiance": {
@@ -521,7 +533,7 @@ const INPUT_CONTRACTS: Readonly<
   },
   "reflection-depth": { depth: { domain: "internal-full", value: "reverse depth" } },
   "indirect-specular": {
-    "reflection-surface": { domain: "internal-full", value: "packed Native base/coat receiver and baseline" },
+    "reflection-surface": { domain: "internal-full", value: "indexed Native material sample pool with full-pixel response mapping" },
     "reflection-depth": { domain: "internal-full", value: "full precision nearest reverse depth pyramid" },
     "surface-radiance": { domain: "internal-full", value: "working-linear pre-exposed" },
     "temporal-seed": {
@@ -663,6 +675,7 @@ const INPUT_CONTRACTS: Readonly<
     depth: { domain: "internal-full", value: "reverse depth" },
   },
   "surface-radiance": {
+    "opaque-directional": { domain: "internal-full", value: "unexposed Rec709 solar irradiance and VSM visibility" },
     "indirect-diffuse": {
       domain: "internal-full",
       value: "unexposed linear Rec709 diffuse irradiance over pi",
@@ -681,6 +694,11 @@ const INPUT_CONTRACTS: Readonly<
     "meshlet-work": { domain: "gpu-work", value: "bounded GPU MeshletWork" },
     visibility: { domain: "internal-full", value: "packed VisibilityKey" },
     depth: { domain: "internal-full", value: "reverse depth" },
+  },
+  "opaque-directional": {
+    visibility: { domain: "internal-full", value: "packed VisibilityKey" },
+    "meshlet-work": { domain: "gpu-work", value: "bounded GPU MeshletWork" },
+    "shadow-sampling": { domain: "gpu-work", value: "post-content VSM sampling contract" },
   },
   "shadow-sampling": {
     "shadow-geometry-work": {
@@ -801,6 +819,11 @@ function normalizeRequest(request: FrameProgramRequest): FrameProgramRequest {
     throw new RangeError("Directional VSM requires a Physical Sun consumer");
   }
   const debugView = request.debugView ?? RenderDebugViewValue.None;
+  if (request.bootstrapShading && (request.environmentSource !== "physical" || request.hasTransparency ||
+      request.surfelGi || request.clouds || request.fog || reflectionProfile !== "off" || aoProfile !== "off" ||
+      (shadowProfile !== "off" && shadowProfile !== "shadow-disabled"))) {
+    throw new Error("Bootstrap Frame Program requires the opaque clear-sky startup profile");
+  }
   if (!isRenderableRenderDebugView(debugView) && debugView !== RenderDebugViewValue.None) {
     throw new RangeError(`Unsupported Frame Program debug view '${debugView}'`);
   }
@@ -842,6 +865,8 @@ function structuralKey(request: FrameProgramRequest): string {
     request.activeSets,
     request.textureBankMask ?? 0xffff,
     request.hasLit,
+    request.bootstrapShading === true,
+    request.hasOpaqueLit ?? request.hasLit,
     !!request.hasTransparency,
     request.surfelGi === true,
     request.reflectionProfile ?? "off",
@@ -997,7 +1022,8 @@ function dependencies(product: FrameProduct, request: FrameProgramRequest): read
         "visibility",
         "meshlet-work",
         "depth",
-        ...(request.hasLit || request.fog ? ["local-light-work" as const] : []),
+        ...(request.physicalEnvironment && !request.bootstrapShading && (request.hasOpaqueLit ?? request.hasLit) ? ["opaque-directional" as const] : []),
+        ...((request.hasLit && !request.bootstrapShading) || request.fog ? ["local-light-work" as const] : []),
         ...(request.surfelGi ? ["indirect-diffuse" as const] : []),
         ...(request.physicalEnvironment &&
         (request.shadowProfile === "vsm-directional-high" ||
@@ -1008,6 +1034,8 @@ function dependencies(product: FrameProduct, request: FrameProgramRequest): read
       ];
     case "indirect-visibility":
       return ["visibility", "depth", "meshlet-work"];
+    case "opaque-directional":
+      return ["visibility", "meshlet-work", ...(request.shadowProfile === "vsm-directional-high" || request.shadowProfile === "vsm-directional-bounded" ? ["shadow-sampling" as const] : [])];
     case "shadow-demand":
       return [];
     case "shadow-allocation":
@@ -1081,7 +1109,7 @@ function createProgram(request: FrameProgramRequest, key: string): FrameProgram 
       buildHzb: false,
     });
   }
-  const directLighting = request.hasLit || !!request.fog;
+  const directLighting = (request.hasLit && !request.bootstrapShading) || !!request.fog;
   const buildHzb = request.previousHzb || request.currentHzbLateRecheck;
   const visiting = new Set<FrameProduct>();
   const visited = new Set<FrameProduct>();

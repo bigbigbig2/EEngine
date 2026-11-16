@@ -66,6 +66,12 @@ fn history_sample(uv: vec2f) -> vec4f {
   var rows: array<vec4f, 4>;
   var min_center = vec4f(3.402823466e+38);
   var max_center = vec4f(-3.402823466e+38);
+  var horizontal_weights: array<f32, 4>;
+  var vertical_weights: array<f32, 4>;
+  for (var tap = 0; tap < 4; tap++) {
+    horizontal_weights[tap] = lanczos2(f32(tap - 1) - fraction.x);
+    vertical_weights[tap] = lanczos2(f32(tap - 1) - fraction.y);
+  }
   for (var row = 0; row < 4; row++) {
     var weighted = vec4f(0.0);
     var weight_sum = 0.0;
@@ -76,7 +82,7 @@ fn history_sample(uv: vec2f) -> vec4f {
         min_center = min(min_center, color);
         max_center = max(max_center, color);
       }
-      let weight = lanczos2(f32(col - 1) - fraction.x);
+      let weight = horizontal_weights[col];
       weighted += weight * color;
       weight_sum += weight;
     }
@@ -85,7 +91,7 @@ fn history_sample(uv: vec2f) -> vec4f {
   var result = vec4f(0.0);
   var weight_sum = 0.0;
   for (var row = 0; row < 4; row++) {
-    let weight = lanczos2(f32(row - 1) - fraction.y);
+    let weight = vertical_weights[row];
     result += weight * rows[row];
     weight_sum += weight;
   }
@@ -224,14 +230,17 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
   let transformed = (history_color - sampled.box.center) / max(scaled_box, vec3f(1.193e-7));
   if (length(transformed) > 1.0) {
     let clamped_history = normalize(transformed) * scaled_box + sampled.box.center;
-    ${foliage ? `let foliage_uv = clamp_uv(jittered_uv, constants.render_size, textureDimensions(foliage_relaxation));
+    ${
+      foliage
+        ? `let foliage_uv = clamp_uv(jittered_uv, constants.render_size, textureDimensions(foliage_relaxation));
     let foliage = textureSampleLevel(foliage_relaxation, linear_clamp, foliage_uv, 0.0).x;
     // Local, measured foliage confidence extends the donor's existing history
     // rectification escape. It cannot override hard/depth rejection, and no
     // other surface receives a globally wider clipping box or history weight.
     let contribution = max(max(instability, lock_contribution), foliage * 0.95) *
-      accumulation * (1.0 - disocclusion);` :
-      "let contribution = max(instability, lock_contribution) * accumulation * (1.0 - disocclusion);"}
+      accumulation * (1.0 - disocclusion);`
+        : "let contribution = max(instability, lock_contribution) * accumulation * (1.0 - disocclusion);"
+    }
     history_color = mix(clamped_history, history_color, clamp(contribution, 0.0, 1.0));
   }
   sampled.history_weight *= select(0.0, 1.0, sampled.history_weight > 0.000061);

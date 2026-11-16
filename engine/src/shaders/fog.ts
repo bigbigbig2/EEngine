@@ -189,13 +189,11 @@ struct FogIncident {
   sky: vec3f,
   local: vec3f,
 }
-fn fog_incident(point: vec3f) -> FogIncident {
+fn fog_incident_at(projected: vec3f) -> FogIncident {
   let h = fog_header();
-  let projected = fog_project(point);
   if h.control.w == 0u || projected.z < 0.0 || projected.z >= h.domain.y ||
       any(projected.xy < vec2f(0.0)) || any(projected.xy > vec2f(1.0)) {
-    let solar = cloud_solar_world((point - vec3f(0.0, 6360000.0, 0.0)) / h.domain.z);
-    return FogIncident(fog_sunlight(point) * solar * h.sun.w, fog_skylight(point), vec3f(0.0));
+    return FogIncident(vec3f(0.0), vec3f(0.0), vec3f(0.0));
   }
   let z = clamp(log(max(projected.z, h.domain.x) / h.domain.x) /
     log(h.domain.y / h.domain.x) * f32(h.grid.z) - .5, 0.0, f32(h.grid.z - 1u));
@@ -216,13 +214,22 @@ fn fog_incident(point: vec3f) -> FogIncident {
   }
   return result;
 }
-fn fog_world_value(point: vec3f, direction: vec3f) -> FogValue {
+fn fog_incident(point: vec3f) -> FogIncident {
+  let h = fog_header();
+  let projected = fog_project(point);
+  if h.control.w == 0u || projected.z < 0.0 || projected.z >= h.domain.y ||
+      any(projected.xy < vec2f(0.0)) || any(projected.xy > vec2f(1.0)) {
+    let solar = cloud_solar_world((point - vec3f(0.0, 6360000.0, 0.0)) / h.domain.z);
+    return FogIncident(fog_sunlight(point) * solar * h.sun.w, fog_skylight(point), vec3f(0.0));
+  }
+  return fog_incident_at(projected);
+}
+fn fog_world_value_incident(point: vec3f, direction: vec3f, incident: FogIncident) -> FogValue {
   var result: FogValue;
   if !fog_enabled() { return result; }
   let h = fog_header();
   let camera = h.camera[3].xyz * h.domain.z + vec3f(0.0, 6360000.0, 0.0);
   if distance(point, camera) >= h.height.z { return result; }
-  let incident = fog_incident(point);
   let cosine = dot(direction, h.sun.xyz);
   let local = point - vec3f(0.0, 6360000.0, 0.0);
   if h.scattering.w > 0.0 {
@@ -246,6 +253,58 @@ fn fog_world_value(point: vec3f, direction: vec3f) -> FogValue {
       (incident.sky + incident.local + incident.sun * fog_phase(cosine, scattering.w));
   }
   return result;
+}
+fn fog_world_value(point: vec3f, direction: vec3f) -> FogValue {
+  if !fog_enabled() { return FogValue(vec3f(0.0), vec3f(0.0)); }
+  return fog_world_value_incident(point, direction, fog_incident(point));
+}
+
+fn fog_camera_prefix_available(maximum: f32) -> bool {
+  if !fog_enabled() { return false; }
+  let h = fog_header();
+  return maximum <= h.domain.y && h.control.y == 0u && h.grid.w > 0u && fog_words[h.offsets.w].x == 1.0;
+}
+fn fog_camera_prefix(uv: vec2f, maximum: f32) -> mat2x3f {
+  let h = fog_header();
+  let position = clamp(uv * vec2f(h.grid.xy) - .5, vec2f(0.0), vec2f(h.grid.xy - 1u));
+  let base = vec2u(floor(position));
+  let fraction = fract(position);
+  let normalized = log(max(maximum, h.domain.x) / h.domain.x) / log(h.domain.y / h.domain.x) * f32(h.grid.z);
+  let node = min(u32(max(0.0, ceil(normalized) - 1.0)), h.grid.z - 1u);
+  let high = h.domain.x * pow(h.domain.y / h.domain.x, f32(node + 1u) / f32(h.grid.z));
+  let low = select(h.domain.x * pow(h.domain.y / h.domain.x, f32(node) / f32(h.grid.z)), 0.0, node == 0u);
+  let segment = clamp((maximum - low) / max(high - low, 1e-5), 0.0, 1.0);
+  var luminance = vec3f(0.0);
+  var transmission = vec3f(0.0);
+  for (var tap = 0u; tap < 4u; tap++) {
+    let offset = vec2u(tap & 1u, tap >> 1u);
+    let cell = min(base + offset, h.grid.xy - 1u);
+    let weight2 = select(1.0 - fraction, fraction, offset != vec2u(0u));
+    let weight = weight2.x * weight2.y;
+    let at = h.offsets.w + 1u + (cell.x + (cell.y + node * h.grid.y) * h.grid.x) * 2u;
+    var previous_l = vec3f(0.0);
+    var previous_t = vec3f(1.0);
+    if node > 0u {
+      previous_l = fog_words[at - h.grid.x * h.grid.y * 2u].rgb;
+      previous_t = fog_words[at - h.grid.x * h.grid.y * 2u + 1u].rgb;
+    }
+    let next_l = fog_words[at].rgb;
+    let next_t = fog_words[at + 1u].rgb;
+    let relative_t = clamp(next_t / max(previous_t, vec3f(1e-20)), vec3f(1e-20), vec3f(1.0));
+    let partial_t = pow(relative_t, vec3f(segment));
+    let ratio = select(vec3f(segment), (1.0 - partial_t) / max(1.0 - relative_t, vec3f(1e-20)), relative_t < vec3f(.99999));
+    luminance += (previous_l + (next_l - previous_l) * ratio) * weight;
+    transmission += previous_t * partial_t * weight;
+  }
+  return mat2x3f(luminance, transmission);
+}
+fn fog_camera_prefix_depth(uv: vec2f, maximum: f32) -> vec2f {
+  let h = fog_header();
+  let cell = min(vec2u(clamp(uv, vec2f(0.0), vec2f(1.0)) * vec2f(h.grid.xy)), h.grid.xy - 1u);
+  let normalized = log(max(maximum, h.domain.x) / h.domain.x) / log(h.domain.y / h.domain.x) * f32(h.grid.z);
+  let node = min(u32(max(0.0, ceil(normalized) - 1.0)), h.grid.z - 1u);
+  let at = h.offsets.w + 1u + (cell.x + (cell.y + node * h.grid.y) * h.grid.x) * 2u;
+  return vec2f(fog_words[at].w, fog_words[at + 1u].w);
 }
 
 `;

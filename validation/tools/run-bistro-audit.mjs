@@ -15,11 +15,19 @@ const args = process.argv.slice(2),
   };
 const out = resolve(root, option("out", ".local/validation/bistro-audit-2026-11-10"));
 const mode = option("mode", "full");
-if (!["smoke", "full", "ablation", "compose", "front", "road"].includes(mode))
+const materialQuality = option("material-quality", "Reference");
+if (!["Reference", "Balanced"].includes(materialQuality)) throw Error("Invalid material quality");
+const rounds = Number(option("rounds", "3"));
+const compactRun = option("quick", "0") === "1";
+const timingOnly = option("timing-only", "0") === "1";
+if (!Number.isSafeInteger(rounds) || rounds < 1 || rounds > 3) {
+  throw Error("Audit rounds must be 1 through 3");
+}
+if (!["m0", "m1", "smoke", "full", "ablation", "compose", "front", "road"].includes(mode))
   throw Error("Unknown audit mode");
 const posePath = option("pose", "");
 const pose = posePath ? JSON.parse(await readFile(resolve(root, posePath), "utf8")) : null;
-if (["front", "road"].includes(mode) && !pose) throw Error("Front-view audit requires a verified pose");
+if (["m0", "m1", "front", "road"].includes(mode) && !pose) throw Error("Front-view audit requires a verified pose");
 await mkdir(out, { recursive: true });
 const git = (...args) => execFileSync("git", args, { cwd: root, encoding: "utf8" }).trim();
 const files = execFileSync(
@@ -82,7 +90,7 @@ try {
   await server.listen();
   browser = await chromium.launch({
     executablePath: option("chrome", "C:/Program Files/Google/Chrome/Application/chrome.exe"),
-    headless: false,
+    headless: args.includes("--headless"),
     args: ["--force-device-scale-factor=1"],
     ignoreDefaultArgs: ["--enable-unsafe-swiftshader"]
   });
@@ -112,7 +120,8 @@ try {
   page = await context.newPage();
   page.on("pageerror", (error) => index.errors.push(String(error)));
   page.on("console", (event) => {
-    if (event.type() === "error") index.errors.push(event.text());
+    if (event.type() === "error" || (mode === "m0" && event.type() === "warning" &&
+        /WebGPU|GPUValidation|invalid|binding/i.test(event.text()))) index.errors.push(event.text());
   });
   const cdp = await browser.newBrowserCDPSession();
   const hardware = {
@@ -136,7 +145,7 @@ try {
   const slice = option("slice", "");
   if (slice && !/^(A|B0|B|C|D|E|F|G|K)$/.test(slice)) throw Error("Invalid native slice");
   await page.goto(
-    `http://127.0.0.1:4183/integrated/bistro-texture-compression/?performanceCapture=1${slice ? `&nativeCostSlice=${slice}` : ""}`,
+    `http://127.0.0.1:4183/integrated/bistro-texture-compression/?performanceCapture=1&materialQuality=${materialQuality}${mode === "m0" ? "&bppCensus=1" : ""}${slice ? `&nativeCostSlice=${slice}` : ""}`,
     { waitUntil: "domcontentloaded" }
   );
   const startup = [];
@@ -323,7 +332,7 @@ try {
       ["fast", 0.1, 2]
     ]) {
       const motion = { kind: "road", points: road.points, lookAt: road.lookAt, stepMeters };
-      for (let round = 0; round < 3; round++) {
+      for (let round = 0; round < rounds; round++) {
         const setup = async () => {
           await page.evaluate(
             ({ position, lookAt }) =>
@@ -333,14 +342,18 @@ try {
           await page.evaluate(() => window.bistroAudit.settle(120));
         };
         await setup();
-        await run(`C-road-${speed}-${round}-normal`, "normal", 20000, 128, motion);
-        await run(`C-road-${speed}-${round}-stop`, "normal", 8000);
+        if (!compactRun) {
+          await run(`C-road-${speed}-${round}-normal`, "normal", 20000, 128, motion);
+          await run(`C-road-${speed}-${round}-stop`, "normal", 8000);
+        }
         await setup();
         for (let chunk = 0; chunk < chunks; chunk++)
           await run(`C-road-${speed}-${round}-capture-${chunk}`, "capture", 0, 128, motion, chunk > 0);
-        await setup();
-        for (let chunk = 0; chunk < chunks; chunk++)
-          await run(`C-road-${speed}-${round}-workload-${chunk}`, "workload", 0, 128, motion, chunk > 0);
+        if (!timingOnly) {
+          await setup();
+          for (let chunk = 0; chunk < chunks; chunk++)
+            await run(`C-road-${speed}-${round}-workload-${chunk}`, "workload", 0, 128, motion, chunk > 0);
+        }
       }
     }
     await save("surface-directory", await page.evaluate(() => window.bistroAudit.surface()));
@@ -361,34 +374,61 @@ try {
       await page.screenshot({ path: resolve(out, request.name + ".png") });
       console.log("Composition", request.name);
     }
+  } else if (mode === "m1") {
+    await page.screenshot({ path: resolve(out, "tavern-front.png") });
+    await run("M1-static-capture", "capture", 0, 120);
+    await save("static-execution-work", await page.evaluate(() => window.bistroAudit.executionWork()));
+    await reset();
+    await page.evaluate(() => window.bistroAudit.settle(120));
+    await run("M1-moving-capture", "capture", 0, 120, "pan");
+    await save("moving-execution-work", await page.evaluate(() => window.bistroAudit.executionWork()));
+    await save("surface-directory", await page.evaluate(() => window.bistroAudit.surface()));
+  } else if (mode === "m0") {
+    await page.screenshot({ path: resolve(out, "tavern-front.png") });
+    // One bounded census per fixed input; the census kernel is excluded from
+    // the separate uninstrumented GPU baseline. No production rate switch.
+    if (!args.includes("--census-only")) await run("M0-static-capture", "capture", 0, 120);
+    await run("M0-static-workload", "workload", 0, 4);
+    await save("surface-directory", await page.evaluate(() => window.bistroAudit.surface()));
+    await reset();
+    await page.evaluate(() => window.bistroAudit.settle(120));
+    await run("M0-moving-capture", "capture", 0, 120, "pan");
+    await reset();
+    await page.evaluate(() => window.bistroAudit.settle(120));
+    await run("M0-moving-workload", "workload", 0, 4, "pan");
   } else if (mode === "front") {
     await page.screenshot({ path: resolve(out, "tavern-front.png") });
-    await run("precheck-capture", "capture", 0, 128);
-    await run("precheck-workload", "workload", 0, 64);
+    if (!compactRun) {
+      await run("precheck-capture", "capture", 0, 128);
+      await run("precheck-workload", "workload", 0, 64);
+    }
     await page.evaluate(() => window.bistroAudit.settle(120));
-    for (let round = 0; round < 3; round++) {
-      await save(`A${round}-minimal-control`, await page.evaluate(() => window.bistroAudit.control()));
+    for (let round = 0; round < rounds; round++) {
+      if (!compactRun)
+        await save(`A${round}-minimal-control`, await page.evaluate(() => window.bistroAudit.control()));
       await run(`A${round}-normal-before`, "normal", 15000);
-      await run(`A${round}-live`, "live", 10000);
+      if (!compactRun) await run(`A${round}-live`, "live", 10000);
       await run(`A${round}-normal-after`, "normal", 15000);
       await run(`A${round}-capture`, "capture");
       await run(`A${round}-workload`, "workload", 0, 128);
     }
-    await run("B-stability", "normal", 60000);
+    if (!compactRun) await run("B-stability", "normal", 60000);
     await save("surface-directory", await page.evaluate(() => window.bistroAudit.surface()));
-    const cpu = await context.newCDPSession(page);
-    await cpu.send("Profiler.enable");
-    await cpu.send("Profiler.setSamplingInterval", { interval: 1000 });
-    await cpu.send("Profiler.start");
-    await save("CPU-profile-window", await page.evaluate(() => window.bistroAudit.control(5000)));
-    await save("CPU-sampling-profile", (await cpu.send("Profiler.stop")).profile);
-    await cpu.send("Profiler.disable");
+    if (!compactRun) {
+      const cpu = await context.newCDPSession(page);
+      await cpu.send("Profiler.enable");
+      await cpu.send("Profiler.setSamplingInterval", { interval: 1000 });
+      await cpu.send("Profiler.start");
+      await save("CPU-profile-window", await page.evaluate(() => window.bistroAudit.control(5000)));
+      await save("CPU-sampling-profile", (await cpu.send("Profiler.stop")).profile);
+      await cpu.send("Profiler.disable");
+    }
   } else if (mode === "smoke") {
     await run("smoke-normal", "normal", 2000);
     await run("smoke-capture", "capture", 0, 16);
     await run("smoke-workload", "workload", 0, 4);
   } else if (mode === "ablation") {
-    for (let i = 0; i < 3; i++) {
+    for (let i = 0; i < rounds; i++) {
       await run(`slice-${slice}-${i}-normal`, "normal");
       await run(`slice-${slice}-${i}-capture`, "capture");
     }

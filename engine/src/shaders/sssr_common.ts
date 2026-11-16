@@ -69,6 +69,7 @@ ${SSSR_FRAME_WGSL}
 ${SSSR_WORK_SURFACE_WGSL}
 @group(0) @binding(5) var<storage, read> work_surface: array<SssrWorkSurface>;
 @group(0) @binding(6) var work_identity: texture_2d<u32>;
+@group(0) @binding(7) var final_depth: texture_depth_2d;
 fn sssr_work_index(pixel: vec2u) -> u32 {
   return pixel.y * frame.work.x + pixel.x;
 }
@@ -127,7 +128,16 @@ fn sssr_linear_depth(uv: vec2f, depth: f32, inverse: mat4x4f) -> f32 {
   return abs(sssr_unproject(vec3f(uv, depth), inverse).z);
 }
 fn sssr_depth(pixel: vec2i) -> f32 {
-  return textureLoad(depth_hierarchy, sssr_clamp(pixel), 0).x;
+  return textureLoad(final_depth, sssr_clamp(pixel), 0);
+}
+fn sssr_depth_extent(mip: i32) -> vec2u {
+  return max(vec2u(1u), frame.dimensions.xy >> vec2u(u32(mip)));
+}
+fn sssr_depth_at_mip(pixel: vec2i, mip: i32) -> f32 {
+  if (mip == 0) {
+    return textureLoad(final_depth, pixel, 0);
+  }
+  return textureLoad(depth_hierarchy, pixel, mip - 1).x;
 }
 fn sssr_uv(pixel: vec2i) -> vec2f {
   return (vec2f(pixel) + vec2f(0.5)) / vec2f(frame.dimensions.xy);

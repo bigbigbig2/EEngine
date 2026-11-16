@@ -1,3 +1,6 @@
+import { ExampleLoadingScreen } from "../../shared/loading-screen.ts";
+import { allowPanelFrame } from "../../shared/panel-frame-control.ts";
+import { mountLibraryPanel, framingFromBounds } from "../../shared/panel-runtime.ts";
 import {
   OrbitControls,
   PerspectiveCamera,
@@ -22,6 +25,11 @@ import { compareMeasurements, distribution, signature, summarizeCapture } from "
 type Profile = "parity" | "isolated";
 type CameraPreset = "hero" | "close-up" | "overhead" | "wide";
 type Motion = "static" | "caster" | "orbit" | "dolly";
+const loader = new ExampleLoadingScreen({
+  name: document.title,
+  mode: "procedural",
+  scene: () => content.scene
+});
 const canvas = document.getElementById("viewport") as HTMLCanvasElement;
 const phase = document.getElementById("phase")!;
 const loading = document.getElementById("loading")!;
@@ -34,6 +42,11 @@ let casterCount: CasterCount = 32;
 let cameraPreset: CameraPreset = "hero";
 let motion: Motion = "static";
 let content = createVsmScene(suite, casterCount);
+const skySettings = { ...SKY_SCENE_DEFAULTS };
+const setVsm = (patch: Partial<VsmSettings>) => {
+  editable();
+  renderer.setVsmSettings(patch);
+};
 let renderer: Renderer;
 let host: ReturnType<typeof createDevToolsHost>;
 let ready = false;
@@ -86,6 +99,7 @@ function editable(): void {
     throw new Error("请等待当前操作完成，或先停止采集");
 }
 function fail(error: unknown): void {
+  loader.fail(error);
   statusText = error instanceof Error ? error.message : String(error);
   panel.showError(error);
   phase.textContent = statusText;
@@ -149,7 +163,7 @@ async function switchScene(next: VsmSuite, count = casterCount): Promise<void> {
     lastCapture = null;
     motion = "static";
     renderer.physical_clear_sky_ibl_updates_enabled = true;
-    await renderer.prepare(content.scene);
+    await loader.prepare(renderer, content.scene);
     if (!disposed) ready = true;
     renderer.invalidateTemporalHistory();
     statusText = "场景已切换，等待画面收敛";
@@ -422,7 +436,8 @@ async function capture(options: { frames?: number; warmup?: number } = {}): Prom
   }
 }
 
-const sceneFolder = panel.folder("场景 / 视角", true);
+const sceneFolder = panel.group("场景", "阴影实验套件", true);
+const cameraFolder = panel.group("相机", "实验机位");
 panel.bind(sceneFolder, {
   label: "几何套件",
   read: () => suite,
@@ -451,7 +466,7 @@ panel.bind(sceneFolder, {
   },
   options: { options: { "Sky 原配置": "parity", "原生分辨率 / 静态采样": "isolated" } }
 });
-panel.bind(sceneFolder, {
+panel.bind(cameraFolder, {
   label: "视角",
   read: () => cameraPreset,
   write: (value: CameraPreset) => {
@@ -474,91 +489,6 @@ panel.note(
   sceneFolder,
   "默认与 Sky 共用太阳、天空和地面参数。网格/Scale 建议广角，offscreen 使用默认视角。运动每个提交帧前进 1/60 秒。"
 );
-
-const vsmFolder = panel.folder("VSM", true);
-panel.bind(vsmFolder, {
-  label: "启用阴影",
-  read: () => renderer?.shadowVisibilityEnabled ?? true,
-  write: (value: boolean) => {
-    editable();
-    renderer.shadowVisibilityEnabled = value;
-    renderer.invalidateTemporalHistory();
-  }
-});
-const setVsm = (patch: Partial<VsmSettings>) => {
-  editable();
-  renderer.setVsmSettings(patch);
-};
-panel.bind(vsmFolder, {
-  label: "过滤器",
-  read: () => renderer?.vsmSettings.filterMode ?? "stable-pcf",
-  write: (value: VsmSettings["filterMode"]) => setVsm({ filterMode: value }),
-  options: { options: { Point: "point", "Stable PCF": "stable-pcf", "Soft PCSS": "soft-pcss" } }
-});
-for (const [key, label, min, max, step] of [
-  ["lightSize", "PCSS 光源大小", 0, 16, 0.1],
-  ["depthBiasTexels", "深度偏移 / texel", 0, 16, 0.1],
-  ["angularBiasTexels", "角度偏移 / texel", 0, 16, 0.1],
-  ["clipExtentScale", "Clip 范围倍数", 0.25, 4, 0.25],
-  ["clipSelectionBias", "Clip 选择倍数", 1, 8, 0.25],
-  ["clipTransitionRatio", "Clip 过渡比例", 0, 0.35, 0.01],
-  ["shadowLodErrorTexels", "阴影 LOD 误差", 0.1, 8, 0.1],
-  ["dirtyPageBudget", "每帧脏页预算", 1, 2048, 1]
-] as const)
-  panel.bind(vsmFolder, {
-    label,
-    read: () => renderer?.vsmSettings[key] ?? VSM_DEFAULT_SETTINGS[key],
-    write: (value: number) => setVsm({ [key]: value }),
-    options: { min, max, step }
-  });
-panel.bind(vsmFolder, {
-  label: "调试显示",
-  read: () => renderer?.vsmSettings.debugView ?? "none",
-  write: (value: VsmSettings["debugView"]) => setVsm({ debugView: value }),
-  options: {
-    options: { 最终画面: "none", 可见性: "visibility", "Clip 层级": "clip-level", 页状态: "page-state" }
-  }
-});
-panel.action(vsmFolder, "重建阴影页", () => {
-  editable();
-  renderer.invalidateVsmPages();
-});
-panel.action(vsmFolder, "恢复 VSM 默认", () => setVsm(VSM_DEFAULT_SETTINGS));
-panel.note(vsmFolder, "页状态：绿=fine，蓝=coarse，洋红=missing，红=stale，黄=dirty。PCSS 使用 lightSize。");
-
-const skyFolder = panel.folder("太阳 / 诊断", false);
-const skySettings = { ...SKY_SCENE_DEFAULTS };
-for (const [key, label, min, max] of [
-  ["sunAzimuth", "太阳方位", 0, 360],
-  ["sunElevation", "太阳高度", 5, 85]
-] as const)
-  panel.bind(skyFolder, {
-    label,
-    read: () => skySettings[key],
-    write: (value: number) => {
-      editable();
-      skySettings[key] = value;
-      content.apply(skySettings);
-      renderer.physical_clear_sky_ibl_updates_enabled = true;
-    },
-    options: { min, max, step: 1 }
-  });
-panel.bind(skyFolder, {
-  label: "仅直射光",
-  read: () => skySettings.lightingView === "direct-only",
-  write: (value: boolean) => {
-    editable();
-    skySettings.lightingView = value ? "direct-only" : "all";
-    skySettings.aerial = !value;
-    content.apply(skySettings);
-  }
-});
-panel.action(skyFolder, "恢复 Mesa 光照", () => {
-  editable();
-  Object.assign(skySettings, SKY_SCENE_DEFAULTS);
-  content.apply(skySettings);
-  renderer.physical_clear_sky_ibl_updates_enabled = true;
-});
 
 const captureFolder = panel.folder("采集 / 导出", true);
 panel.bind(captureFolder, {
@@ -642,7 +572,7 @@ function frame(now: number): void {
     const before = renderer.frame_count;
     const begin = performance.now();
     const recording = renderer.devtools.captureState === "recording";
-    renderer.render(content.scene, camera, 1 / 60);
+    if (allowPanelFrame(renderer)) renderer.render(content.scene, camera, 1 / 60);
     cpuMs = performance.now() - begin;
     if (hostSamples && recording && renderer.frame_count > before && hostSamples.length < 4096)
       hostSamples.push(cpuMs);
@@ -658,6 +588,7 @@ function frame(now: number): void {
   }
 }
 async function release(): Promise<void> {
+  loader.cancel();
   if (releaseTask) return releaseTask;
   disposed = true;
   ready = false;
@@ -681,7 +612,9 @@ async function release(): Promise<void> {
 async function start(): Promise<void> {
   const context = canvas.getContext("webgpu");
   if (!context) throw new Error("WebGPU unavailable");
-  const imageTextureKernels = await exampleImageKernels();
+  const imageTextureKernels = await loader.task("environment", "读取并校验本地图像处理内核", () =>
+    exampleImageKernels()
+  );
   if (disposed) return;
   renderer = new Renderer({
     autoExposure: false,
@@ -698,7 +631,7 @@ async function start(): Promise<void> {
   renderer.packed_visibility_hzb_enabled = MESA_RENDER_SETTINGS.hzb;
   renderer.packed_visibility_sse_threshold = MESA_RENDER_SETTINGS.sse;
   renderer.bloom_enabled = false;
-  await renderer.initialize({ context });
+  await loader.initialize(renderer, { context });
   if (disposed) {
     renderer.destroy();
     return;
@@ -715,7 +648,7 @@ async function start(): Promise<void> {
   });
   resize();
   phase.textContent = "准备场景几何与材质…";
-  await renderer.prepare(content.scene);
+  await loader.prepare(renderer, content.scene);
   if (disposed) return;
   host = createDevToolsHost({
     renderer: () => renderer,
@@ -728,6 +661,30 @@ async function start(): Promise<void> {
     closeView: () => void release()
   });
   ready = true;
+  mountLibraryPanel({
+    id: "vsm-lab",
+    panel,
+    renderer: () => renderer,
+    scene: () => content.scene,
+    camera,
+    controls: () => orbit,
+    canvas,
+    modules: ["vsm"],
+    physicalSky: true,
+    resetCamera: resetCamera,
+    release: release,
+    report: report,
+    sky: {
+      azimuth: () => skySettings.sunAzimuth,
+      elevation: () => skySettings.sunElevation,
+      direction: (a, e) => {
+        skySettings.sunAzimuth = a;
+        skySettings.sunElevation = e;
+        content.apply(skySettings);
+      }
+    },
+    framing: () => framingFromBounds([...content.scene.instances.bounding_box])
+  });
   panel.setEnabled(true);
   frameHandle = requestAnimationFrame(frame);
 }

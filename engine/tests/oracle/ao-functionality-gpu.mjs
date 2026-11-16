@@ -209,6 +209,7 @@ ${isScalar ? "@group(0) @binding(4) var<uniform> ao_constants: array<vec4f, 6>;"
   image.color_space = 2;
   image.source = new Float32Array(7 * 7 * 4).fill(0.4).buffer;
   scene.lights.environment = Texture.from(image);
+  scene.physical_environment.setSource("authored");
   const camera = new PerspectiveCamera();
   const placeCamera = (units = 1, offset = 0) => {
     camera.aspect = renderer.aspect_ratio;
@@ -334,7 +335,16 @@ ${isScalar ? "@group(0) @binding(4) var<uniform> ao_constants: array<vec4f, 6>;"
     check(strengthError <= 1, `Independent R8 strength formula differs by ${strengthError} bytes`);
     check(
       halfHdr.some((v, i) => v > fullHdr[i] + 1e-4),
-      "Native diffuse IBL did not consume AO strength"
+      `Native diffuse IBL did not consume AO strength: ${JSON.stringify({
+        fullRange: [Math.min(...fullHdr), Math.max(...fullHdr)],
+        halfRange: [Math.min(...halfHdr), Math.max(...halfHdr)],
+        maximumDifference: maxDifference(fullHdr, halfHdr),
+        programs: actualFrame.publication.bins.map((bin) => ({
+          program: bin.programIndex,
+          bootstrap: actualFrame.publication.descriptor(bin.programIndex).bootstrap,
+          unlit: actualFrame.publication.descriptor(bin.programIndex).unlit
+        }))
+      })}`
     );
     check(
       halfHdr.every((v, i) => v >= fullHdr[i] - 0.002),
@@ -594,7 +604,7 @@ ${isScalar ? "@group(0) @binding(4) var<uniform> ao_constants: array<vec4f, 6>;"
     check(logicalBytes === expectedBytes, `AO V3 logical bytes ${logicalBytes} vs ${expectedBytes}`);
     const aoHistoryBytes = renderer._defaultViewState.ao.evidence().allocatedBytes;
     check(
-      aoHistoryBytes === 960 * 540 * 80 + 416,
+      aoHistoryBytes === 960 * 540 * 80 + 144,
       "AO history capacity must include both roles and camera ABI"
     );
     const memory = renderer.memoryEvidence();
@@ -645,7 +655,7 @@ ${isScalar ? "@group(0) @binding(4) var<uniform> ao_constants: array<vec4f, 6>;"
     await snapshot();
     check(
       renderer.temporalHistoryEvidence().ao.valid &&
-        renderer.temporalHistoryEvidence().ao.allocatedBytes === 96 * 64 * 80 + 416,
+        renderer.temporalHistoryEvidence().ao.allocatedBytes === 96 * 64 * 80 + 144,
       "Recovered device failed to create and publish fresh scalar AO history"
     );
     observations = false;
@@ -698,8 +708,9 @@ ${isScalar ? "@group(0) @binding(4) var<uniform> ao_constants: array<vec4f, 6>;"
     check(
       liveAo().length === 0 &&
         renderer._defaultViewState.aoKey === null &&
-        renderer._defaultViewState.seed.allocatedBytes === 0,
-      `Empty scene retained AO ownership: ${JSON.stringify({ stages: renderer._lastFrameGraph.program.stages, aoKey: renderer._defaultViewState.aoKey })}`
+        renderer._defaultViewState.ao.evidence().allocatedBytes === 144,
+      `Empty scene retained AO history: ${JSON.stringify({ stages: renderer._lastFrameGraph.program.stages,
+        aoKey: renderer._defaultViewState.aoKey, ao: renderer._defaultViewState.ao.evidence() })}`
     );
     reports.push({
       strengthErrorBytes: strengthError,

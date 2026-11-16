@@ -65,8 +65,8 @@ export function stableClearSkyProbeAnchor(
 
 /** Production owner for the pinned Takram Earth profile. It never submits. */
 export class PhysicalEnvironmentRuntime {
-  async preparePipelines(): Promise<void> {
-    await Promise.all([this.luts.preparePipelines(), this.ibl.preparePipelines()]);
+  async preparePipelines(includeIbl = true): Promise<void> {
+    await Promise.all([this.luts.preparePipelines(), ...(includeIbl ? [this.ibl.preparePipelines()] : [])]);
   }
   readonly clouds: CloudResources;
   readonly state = new PhysicalEnvironmentState();

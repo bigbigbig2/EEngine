@@ -1,0 +1,403 @@
+{
+  "schema": "pine-forest-integration-v1",
+  "date": "2026-11-16",
+  "branch": "codex/integrate-pine-20261116",
+  "parents": {
+    "local": "24c68c553dc88250bcedcbca1f41b1890b8788bb",
+    "remote": "e48c812f2ea87eb623477a9baa7456600438508e"
+  },
+  "sourceBuild": {
+    "schemaVersion": 1,
+    "recipe": "tsc -p tsconfig.test.json + pinned codec vendor + exact VSM, SSSR and Surfel GI assets",
+    "node": "v24.1.0",
+    "dependencyScope": "conservative: engine src, configs, lock and compiler identity",
+    "sourceSha256": "2c9421d0d559d71a760097e3ed4a3cef852af43b46470abab7c792b5da6d5e28",
+    "outputSha256": "8fc35dd3b0fab20ef308549be75e098573f36704fe0df49527c7f61a221f19f4",
+    "completedAt": "2026-11-16T01:56:20.028Z"
+  },
+  "releaseId": "862b92c3189db3fcddf17945fa5872fd509352d2860709e06ccdcec6755fcd30",
+  "assetsUnchanged": true,
+  "recook": false,
+  "sourceExport": false,
+  "newQ1Implemented": false,
+  "checks": {
+    "freshBuildTest": "passed",
+    "engineTypecheck": "passed",
+    "pineTypecheck": "passed",
+    "pineProductionBuild": "passed",
+    "targetedContracts": {
+      "passed": 70,
+      "failed": 0
+    },
+    "recipe": {
+      "materials": 30,
+      "lit": 30,
+      "masks": 6,
+      "mappedNormals": 27,
+      "transmission": 6,
+      "lowEligible": 0
+    },
+    "realGpu": {
+      "material": {
+        "status": "passed",
+        "placements": 3,
+        "shadows": false,
+        "results": [
+          {
+            "material": "fir_twig",
+            "case": "near",
+            "nonzero": 7967,
+            "sum": 826512
+          },
+          {
+            "material": "fir_twig",
+            "case": "grazing",
+            "nonzero": 7875,
+            "sum": 393745
+          },
+          {
+            "material": "fir_twig",
+            "case": "backlit",
+            "nonzero": 9332,
+            "sum": 347464
+          },
+          {
+            "material": "tree_roots_01",
+            "case": "near",
+            "nonzero": 12886,
+            "sum": 1810327
+          },
+          {
+            "material": "tree_roots_01",
+            "case": "grazing",
+            "nonzero": 10008,
+            "sum": 426310
+          },
+          {
+            "material": "tree_roots_01",
+            "case": "backlit",
+            "nonzero": 1552,
+            "sum": 236378
+          },
+          {
+            "material": "pine_bark",
+            "case": "near",
+            "nonzero": 2451,
+            "sum": 241138
+          },
+          {
+            "material": "pine_bark",
+            "case": "grazing",
+            "nonzero": 1261,
+            "sum": 55546
+          },
+          {
+            "material": "pine_bark",
+            "case": "backlit",
+            "nonzero": 40,
+            "sum": 9204
+          }
+        ],
+        "gpuErrors": [],
+        "pageErrors": []
+      },
+      "needleNumeric": {
+        "status": "passed",
+        "count": 4096,
+        "maximum": 4.817611642948805e-8,
+        "alphaMaximum": 0,
+        "gpuErrors": []
+      },
+      "frontend": {
+        "status": "passed",
+        "passed": true,
+        "cases": 24,
+        "scalarChecks": 4320,
+        "maximumError": 0,
+        "narrowGiScalarChecks": 864,
+        "reference": "unchanged complete geometry/CXY shader",
+        "gpuErrors": []
+      }
+    }
+  },
+  "forest": {
+    "firstSettled": {
+      "frame": 177,
+      "placements": 2069874,
+      "attachedPlacements": 2069874,
+      "worlds": [
+        {
+          "revision": 1,
+          "authoredRows": 2069874,
+          "models": 194,
+          "coarseModels": 194,
+          "coarseCoverageKnown": true,
+          "error": null,
+          "preparation": "ready",
+          "pendingModels": 0,
+          "preparing": false,
+          "dirty": false
+        }
+      ],
+      "materialQuality": "Reference",
+      "bootstrapShading": false,
+      "effects": {
+        "vsm": false,
+        "ao": false,
+        "gi": false,
+        "ssr": false
+      },
+      "postEffects": {
+        "bloom": false,
+        "fsr": false,
+        "jitter": false
+      },
+      "refinement": {
+        "epoch": 2,
+        "phase": "view-settled",
+        "firstCompletedAtMs": 174019.8200000003,
+        "settledAtMs": 301694.71499999985,
+        "completedFrame": 172,
+        "texturesFull": true,
+        "geometryTarget": true,
+        "vsmValid": true,
+        "error": null
+      },
+      "registeredMemory": {
+        "allocatedBytes": 2574733684,
+        "accountingBytes": 1952132925,
+        "accountingPeakBytes": 2497390653,
+        "viewGeometryBytes": 844684056
+      },
+      "geometry": {
+        "allocatedBytes": 536870912,
+        "metadataBytes": 135747136,
+        "totalBytes": 672618048,
+        "peakBytes": 536870912,
+        "metadataPeakBytes": 136975840,
+        "totalPeakBytes": 673846752,
+        "allocations": 4,
+        "metadataAllocations": 2,
+        "limitBytes": 1073741824,
+        "metadataLimitBytes": 805306368
+      },
+      "errors": []
+    },
+    "reloaded": {
+      "frame": 214,
+      "placements": 2069874,
+      "attachedPlacements": 2069874,
+      "worlds": [
+        {
+          "revision": 1,
+          "authoredRows": 2069874,
+          "models": 194,
+          "coarseModels": 194,
+          "coarseCoverageKnown": true,
+          "error": null,
+          "preparation": "ready",
+          "pendingModels": 0,
+          "preparing": false,
+          "dirty": false
+        }
+      ],
+      "materialQuality": "Reference",
+      "bootstrapShading": false,
+      "effects": {
+        "vsm": false,
+        "ao": false,
+        "gi": false,
+        "ssr": false
+      },
+      "postEffects": {
+        "bloom": false,
+        "fsr": false,
+        "jitter": false
+      },
+      "refinement": {
+        "epoch": 2,
+        "phase": "view-settled",
+        "firstCompletedAtMs": 224214.59999999963,
+        "settledAtMs": 416193.83999999985,
+        "completedFrame": 207,
+        "texturesFull": true,
+        "geometryTarget": true,
+        "vsmValid": true,
+        "error": null
+      },
+      "registeredMemory": {
+        "allocatedBytes": 2576050788,
+        "accountingBytes": 1953181565,
+        "accountingPeakBytes": 2572994621,
+        "viewGeometryBytes": 844684120
+      },
+      "geometry": {
+        "allocatedBytes": 536870912,
+        "metadataBytes": 136015600,
+        "totalBytes": 672886512,
+        "peakBytes": 536870912,
+        "metadataPeakBytes": 137223760,
+        "totalPeakBytes": 674094672,
+        "allocations": 4,
+        "metadataAllocations": 2,
+        "limitBytes": 1073741824,
+        "metadataLimitBytes": 805306368
+      },
+      "errors": []
+    },
+    "lifecycleStatus": "passed",
+    "teardown": {
+      "allocatedBytes": 0,
+      "metadataBytes": 0,
+      "totalBytes": 0,
+      "peakBytes": 536870912,
+      "metadataPeakBytes": 137223760,
+      "totalPeakBytes": 674094672,
+      "allocations": 0,
+      "metadataAllocations": 0,
+      "limitBytes": 536870912,
+      "metadataLimitBytes": 268435456
+    },
+    "requestAbortsDuringLifecycle": [
+      {
+        "url": "http://127.0.0.1:5173/__pine/shards/126688c0f5b91fe769b6b4c305d9be082d5c37053d900fe61710848dd68c1886.oepack",
+        "error": "net::ERR_ABORTED"
+      },
+      {
+        "url": "http://127.0.0.1:5173/__pine/shards/126688c0f5b91fe769b6b4c305d9be082d5c37053d900fe61710848dd68c1886.oepack",
+        "error": "net::ERR_ABORTED"
+      },
+      {
+        "url": "http://127.0.0.1:5173/__pine/shards/126688c0f5b91fe769b6b4c305d9be082d5c37053d900fe61710848dd68c1886.oepack",
+        "error": "net::ERR_ABORTED"
+      },
+      {
+        "url": "http://127.0.0.1:5173/__pine/shards/126688c0f5b91fe769b6b4c305d9be082d5c37053d900fe61710848dd68c1886.oepack",
+        "error": "net::ERR_ABORTED"
+      },
+      {
+        "url": "http://127.0.0.1:5173/__pine/shards/a4e2c7c4a680133e4df0273231fcc411a9ea29f35f845580baebb52e3207dae2.oepack",
+        "error": "net::ERR_ABORTED"
+      },
+      {
+        "url": "http://127.0.0.1:5173/__pine/shards/a4e2c7c4a680133e4df0273231fcc411a9ea29f35f845580baebb52e3207dae2.oepack",
+        "error": "net::ERR_ABORTED"
+      },
+      {
+        "url": "http://127.0.0.1:5173/__pine/shards/a4e2c7c4a680133e4df0273231fcc411a9ea29f35f845580baebb52e3207dae2.oepack",
+        "error": "net::ERR_ABORTED"
+      },
+      {
+        "url": "http://127.0.0.1:5173/__pine/shards/a4e2c7c4a680133e4df0273231fcc411a9ea29f35f845580baebb52e3207dae2.oepack",
+        "error": "net::ERR_ABORTED"
+      }
+    ],
+    "requestAbortNote": "ERR_ABORTED retained; detach intentionally cancels in-flight source reads. No worker/GPU/page terminal error; full reload settled.",
+    "pageErrors": [],
+    "firstFrameMs": 173541.26499999873,
+    "firstSettledAtPageMs": 301694.71499999985,
+    "timingQualification": "One sequential observation, not controlled performance comparison; build/CPU checks overlapped first startup.",
+    "imageComparison": {
+      "scope": "Display PNG descriptive comparison only; same frozen dense-forest view, no acceptance threshold or performance inference",
+      "shape": [
+        1080,
+        1920,
+        3
+      ],
+      "meanAbsolute8Bit": 0.005418917181069959,
+      "maxAbsolute8Bit": 93,
+      "identicalPixelFraction": 0.9851509452160494,
+      "fractionPixelsAllChannelsWithin2": 0.9999696180555555
+    }
+  },
+  "cost": {
+    "viewGeometryBeforeBytes": 745318440,
+    "viewGeometryAfterBytes": 844684056,
+    "viewGeometryDeltaBytes": 99365616,
+    "scope": "Tracked owner/accounting bytes, not physical VRAM or whole-process RSS. No budget enlargement."
+  },
+  "failure": {
+    "firstLifecycleAttempt": "failed: 300000ms reload refinement timeout after initial forest successfully settled",
+    "artifact": "full-forest-v1/result.json",
+    "correction": "Pine resume waits renderer.prepare(scene) while paused, same complete membership barrier as start; no timeout relaxation",
+    "retest": "lifecycle-v2/result.json: passed; reused first settled image, lifecycle-only skips only the already-verified initial settle"
+  },
+  "quality": {
+    "integrationVisualBaselineMaintained": true,
+    "forestArtQualityAccepted": false,
+    "open": "Existing fixed cutoff0.5 needle/ground coverage loss retained; candidate0.25 not adopted"
+  },
+  "artifacts": {
+    "directory": "D:/shu/engine-integration-pine-20261116/.local/pine-integration",
+    "files": [
+      {
+        "path": "build-test.log",
+        "bytes": 64,
+        "sha256": "f4e1e0886974ec631ff941d7c426e5969ba842f5cfdcf1f76964ad4ecdd04426"
+      },
+      {
+        "path": "contracts.log",
+        "bytes": 7592,
+        "sha256": "b57844b03eb009ccdea19e70b72213135fc0a0266de25d967bcc6824ce40dd3f"
+      },
+      {
+        "path": "typecheck-engine.log",
+        "bytes": 47,
+        "sha256": "bcd0aea41e235088b78af095a9fb067e15d81130ca91d55682aeec579910f9bc"
+      },
+      {
+        "path": "typecheck-pine-resume.log",
+        "bytes": 0,
+        "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+      },
+      {
+        "path": "build-pine-final.log",
+        "bytes": 7709,
+        "sha256": "e1fa80082516c9e73456cd38a5e9b77d06e6309c881b5fb08bfbc522fec9a495"
+      },
+      {
+        "path": "full-forest-v1/result.json",
+        "bytes": 186361,
+        "sha256": "fd94b2992649d3e8969a43978c40cb73c3e15e127e5f734326e4e4368b26d611"
+      },
+      {
+        "path": "lifecycle-v2/result.json",
+        "bytes": 129519,
+        "sha256": "25925277d2a4c221d266e26f5cb16e70dba46ff49b43e58577e82797f67fe20b"
+      },
+      {
+        "path": "material-unshadowed.json",
+        "bytes": 324692,
+        "sha256": "b668bbf3ea5332065804b846e2a52777fb7367cc1990f3f40a6a4f342f579251"
+      },
+      {
+        "path": "pine-material-numeric.json",
+        "bytes": 8133,
+        "sha256": "af73e4fffd23548ebb2890f546dc52b4c8909c959e998254b83cca7fee7ac725"
+      },
+      {
+        "path": "frontend-gpu.json",
+        "bytes": 5357,
+        "sha256": "c5bb18f15df605ef6fa583bd337749eb6b96f3c64a5bdc41c3733211e00765be"
+      },
+      {
+        "path": "material-census.json",
+        "bytes": 11943,
+        "sha256": "8dfaf52287a982ff0449ace53df459a818c1a47d913eaa6c9af1eb80d6dea877"
+      },
+      {
+        "path": "image-comparison.json",
+        "bytes": 367,
+        "sha256": "5eae1ebb60e10278c4645db00225a390d9437c3563b510e1f04d52c3770503d3"
+      }
+    ]
+  },
+  "notRun": [
+    "New Q1",
+    "Forest recook/repack",
+    "Whole-renderer formal FPS qualification",
+    "Full-forest shadow/AO/SSR/GI modes",
+    "Device-loss full forest"
+  ],
+  "status": "passed for merge integration and no-effects full forest lifecycle; art-quality issue remains"
+}

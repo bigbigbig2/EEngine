@@ -48,7 +48,8 @@ async function planUnlocked({
   // Verification concurrency; publication I/O has its own bounded stages.
   ioConcurrency = 1,
   verificationSession,
-  onProgress
+  onProgress,
+  startup
 }) {
   const planStarted = performance.now();
   output = resolve(output);
@@ -392,6 +393,15 @@ async function planUnlocked({
       blobCount: rows.length,
       qualityEvaluated
     };
+    if (startup) {
+      const locations = rows.filter((row) => startup.metadata.has(row.id));
+      const startupBytes = Buffer.from(canonicalJson({ ...startup.index, locations }));
+      if (startupBytes.length > 8 * 1024 ** 2) throw new RangeError("Startup index exceeds 8MiB");
+      const id = contentHash(startupBytes);
+      await mkdir(join(output, "startup"), { recursive: true });
+      metadata(join(output, "startup"), `${id}.json`, startupBytes);
+      content.startup = { uri: `startup/${id}.json`, id, bytes: startupBytes.length };
+    }
     const root = { ...content, releaseId: contentHash(canonicalJson(content)) };
     const bytes = Buffer.from(canonicalJson(root));
     await mkdir(join(output, "releases"), { recursive: true });

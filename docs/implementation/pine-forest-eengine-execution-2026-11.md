@@ -21,6 +21,10 @@ verifies:
     - tools/pine-forest-pipeline/summarize-foliage-diagnostic.mjs
     - tools/pine-forest-pipeline/README.md
     - tools/pine-forest-pipeline/results-2026-11-15/delivery-summary.json
+    - tools/pine-forest-pipeline/results-2026-11-16/integration-summary.json
+    - engine/src/material/NativeMaterialRecipe.ts
+    - engine/src/gpu/GpuFrameInstanceAbi.ts
+    - engine/tests/oracle/pine-forest-material-release-gpu.mjs
     - tools/pine-forest-pipeline/assemble-forest-source.mjs
     - tools/pine-forest-pipeline/convert-forest-materials.mjs
     - tools/pine-forest-pipeline/export-forest-geometry.py
@@ -595,3 +599,23 @@ node tools/pine-forest-pipeline/verify-bark-normal.mjs D:/data/opensourceModel/f
 **[已验证] 整理后的闭合检查。** 新鲜 `build:test`、`build:pine-forest` 通过；Image preparation三项语义/生命周期检查通过。收敛后的固定机位截图器在完整2,069,874条放置、1920×1080、SSE4、无阴影/AO/SSR/GI条件下运行通过，第224帧截图，`view-settled`、几何与纹理目标已到、无页面错误；实际查看截图仍有针叶覆盖与地被稀疏问题，因此 `visualAccepted:false`。本次没有重复树皮/松针旧检查，没有运行带阴影全林或正式帧时资格测试。图像加载把容量背压等待与已准入I/O的30秒超时分开，原取消语义保留；既有三项测试不单独证明超过30秒等待的计时边界。
 
 **后续使用。** `npm --prefix examples run demo:pine-forest` 直接读取已发布目录 `.local/assets/pine-forest/`，无需Cook。需要重新Cook时可直接用冻结glTF及其全部相对依赖，不需要Blender重导出；设置 `PINE_FOREST_COOK_DIR` 为新输出目录，再执行 `cook:pine-forest` 与 `prepare:pine-forest`，命令见[示例说明](../../examples/integrated/pine-forest/README.md)。当前植被0.25阈值仍只是候选；正式修正覆盖规格时，先版本化源与受影响产品再重新发布，不能把当前Release称作修正完成。
+
+## 15. 远程 B++ 合入与现有森林包验证（2026-11-16）
+
+**[已验证] 范围与架构复核。** 独立分支 `codex/integrate-pine-20261116`、工作区 `D:/shu/engine-integration-pine-20261116/`，合并本地 `24c68c55` 与固定远程 `e48c812f`；原工作区四项未提交修改不动。四处文本冲突按语义合并：Loader同时保留活动放置容量与Range并发；FrameProgram两个测试分别保留；oracle按名称去重并保留两边；porting来源及历史实验记录并存。自动合并回查确认保留图片准入后超时、共享几何proof快照、VT六资源边界；本地Canonical透光/显式参数、RGB coverage依赖、GpuScene连续patch与离线磁盘编排继续有效。远程Recipe、Seed、Receiver ABI2及全部直接消费者同一生产实现，不恢复旧owner，不实施尚未落地的新Q1、代理GI或indexed startup。
+
+**[已验证] 正式源和包复用。** 未打开Blender、未导出、未运行Cook或repack；使用原 `862b92c3189db3fcddf17945fa5872fd509352d2860709e06ccdcec6755fcd30` Release，源6569461面、逻辑4894771306面、32Cell、2069874运行时放置完整。首次挂接和resume均为完整prepare屏障；显式Reference、SSE4、原相机、1920×1080 DPR1、无水，VSM/AO/SSR/GI/Bloom/FSR/jitter全部关闭。远程统一45度默认FOV未覆盖Blender参考相机。完整记录为[integration-summary.json](../../tools/pine-forest-pipeline/results-2026-11-16/integration-summary.json)。
+
+**[已验证] 集中检查。** 新鲜build:test、engine与Pine专用typecheck、最终Showcase生产构建通过（保留已有大chunk提示）。9个直接相关合同文件70项通过，覆盖Recipe/publication、材质roundtrip、实例容量、Image准备、FrameProgram、motion/proof与startup取消。合并后真实源30材质经当前Canonical→Surface选择→lowerNativeMaterial再次清点：30Lit、6MASK、27非中性Normal、6透光输出，Low资格0；当前Reference正确，不能宣传B++已减少森林PBR样本。
+
+**[已验证] 串行真实GPU。** 既有三原型局部Release不重Cook，新增显式无阴影oracle入口，Reference下fir/tree_roots/pine_bark近景/掠射/逆光9张图通过，无GPU或页面错误；fir逆光9332非黑像素只证明真实产品响应，不是整树艺术质量。真实松针4096原texel数值检查最大误差4.8176e-8、Alpha误差0、负控制0.212766；新Surface前端24case/4320scalar最大误差0，窄GI864scalar一致。没有启动带阴影整林，旧有带阴影oracle未重复执行。
+
+**[已验证] 完整场景与生命周期。** 首次完整森林第177帧保存稳定画面，`view-settled`、`texturesFull/geometryTarget=true`、bootstrapShading=false、194/194模型、2069874条放置，无页面/GPU终端错误；之后重挂最终第214帧再次达到相同完整目标。最终close后Geometry budget的allocated/metadata/total bytes和两类allocation count均0。生命周期中保留8条ERR_ABORTED网络记录（主动detach取消仍在途读取），Worker无failure、重挂最终收敛，不能笼统称所有网络请求从未中止。
+
+**失败与修正。** 第一次运行初次收敛通过，但原resume只attach后立即render，进入新自动渐进发布，多个publication epoch反复重建，300000ms内未完成重挂收敛。没有延长timeout/减少实例/放宽收敛条件，原件 `full-forest-v1/result.json`保留。修正Pine resume在paused状态先等待完整 `renderer.prepare(scene)`，与首次进入一致；补检查全部放置。只重跑受影响生命周期：`--lifecycle --lifecycle-only`在首张真实场景帧后detach，再完整重挂、等待收敛、截图和最终close；复用首次稳定图，不重复初次细化验收。`lifecycle-v2/result.json`通过，不把首次失败覆盖为通过。
+
+**成本与画面边界。** 新Frame实例288→336B实现在同一ViewGeometry owner；本次稳定ViewGeometry buffer745318440→844684056B，增99365616B（94.76MiB），未放大原预算。已登记总allocated约2442721508→2574733684B，含新方向光全率RGBA32F等，不是驱动显存或系统RSS。首次完整画面约173.54s、页面收敛时刻301.69s；旧截图约126.39/222.62s。本次首轮启动与CPU构建检查重叠、非控制性能配对，不能宣称启动加速或作净退化归因。SSSR关闭不分配新Receiver；Sun虽无阴影仍是实际光照consumer。
+
+实际查看首次与重挂PNG均保原构图、树干/岩石/地形细节；与旧固定机位PNG描述性对比，98.515%像素逐值一致、99.997%像素RGB差≤2/255，平均绝对8bit差0.005419（最大孤立差93）。此处没有放宽数学阈值或仅靠单图授予艺术质量；只支持合并前后基线基本保持。原树冠偏黑/针叶覆盖稀疏和地被问题仍在，cutoff0.25未采用，完整森林艺术验收仍未通过。未测正式FPS、整林device-loss、全效果或新Q1质量，不升级相应资格。
+
+**当前关闭边界。** 独立集成分支的无高级效果完整实例、真实材质链和释放/重挂检查通过。原master及其dirty文件保持原样，结果先交用户审阅；不自动切主分支或推送。原始日志、PNG、九张材质图及SHA绑定在集成工作区 `.local/pine-integration/`，仅小摘要进入Git。

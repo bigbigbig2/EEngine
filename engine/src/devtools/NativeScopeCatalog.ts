@@ -1,6 +1,9 @@
 import type { ScopeDescriptor } from "./MetricCatalog.js";
 /** Static source call-site identities; labels and runtime strings never classify work. */
 export const NATIVE_SCOPE_CATALOG: readonly ScopeDescriptor[] = [
+  { id: 301, owner: "Fog", name: "Camera joint transmission prefix", domain: "gpu", role: "production" },
+  { id: 302, owner: "Cloud", name: "Opaque endpoint classify", domain: "gpu", role: "production" },
+  { id: 303, owner: "Cloud", name: "Opaque endpoint repair", domain: "gpu", role: "production" },
   { id: 16, owner: "Command", name: "Encoder finish (CPU synchronous)", domain: "cpu", role: "production" },
   { id: 17, owner: "Command", name: "Queue submit call (CPU synchronous)", domain: "cpu", role: "production" },
   { id: 296, owner: "SurfaceAudit", name: "Surface tile census", domain: "gpu", role: "instrumentation" },
@@ -511,7 +514,7 @@ export const NATIVE_SCOPE_CATALOG: readonly ScopeDescriptor[] = [
   {
     id: 191,
     owner: "NativeSurface",
-    name: "NativeSurface/encode/compute-1",
+    name: "NativeSurface/full pixel Seed",
     domain: "gpu",
     role: "production",
   },
@@ -722,6 +725,9 @@ export const NATIVE_SCOPE_CATALOG: readonly ScopeDescriptor[] = [
   { id: 295, owner: "CloudIBL", name: "CloudIBL/GGX", domain: "gpu", role: "production" },
   { id: 297, owner: "Fsr3FoliagePass", name: "FSR3/Foliage coverage", domain: "gpu", role: "production" },
   { id: 298, owner: "Fsr3FoliagePass", name: "FSR3/Foliage gated relaxation", domain: "gpu", role: "production" },
+  { id: 299, owner: "OpaqueDirectionalLightPass", name: "Opaque directional/position-only resolve", domain: "gpu", role: "production" },
+  { id: 300, owner: "ShadowDirtyDomain", name: "VSM/selected dirty hierarchy", domain: "gpu", role: "production" },
+  { id: 304, owner: "NativeSurface", name: "NativeSurface/2x2 Resolve", domain: "gpu", role: "production" },
   { id: 291, owner: "Cloud", name: "Cloud/demand", domain: "gpu", role: "production" },
   {id:265,owner:"Fog",name:"Fog/source injection",domain:"gpu",role:"production"},
   {id:266,owner:"Fog",name:"Fog/media coefficients",domain:"gpu",role:"production"},

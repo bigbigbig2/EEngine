@@ -111,8 +111,9 @@ test("final lighting frame pool retains three fences, rolls back abort and relea
   assert.throws(() => owner.prepare(24, 260, makeCommand()), /live frame/);
 });
 
-test("Shadow production product is post-commit sampling, never a receiver mask", () => {
-  const plan = new FrameProgramCache().getOrCreate({
+test("Opaque directional demand consumes finalized VSM and disappears for transparent-only lighting", () => {
+  const cache = new FrameProgramCache();
+  const request = {
     kind: "scene",
     intent: "present",
     viewFamily: "main",
@@ -129,8 +130,10 @@ test("Shadow production product is post-commit sampling, never a receiver mask",
     activeSets: [0],
     hasLit: true,
     physicalEnvironment: true,
+    environmentSource: "physical",
     shadowProfile: "vsm-directional-high"
-  });
+  };
+  const plan = cache.getOrCreate(request);
   assert.ok(!plan.products.includes("shadow-visibility"));
   const sampling = plan.facts.find((fact) => fact.product === "shadow-sampling");
   assert.ok(sampling);
@@ -138,6 +141,14 @@ test("Shadow production product is post-commit sampling, never a receiver mask",
   assert.equal(sampling.domain, "gpu-work");
   assert.equal(sampling.extent, null);
   assert.ok(sampling.consumers.includes("surface"));
+  const directional = plan.facts.find((fact) => fact.product === "opaque-directional");
+  assert.equal(directional?.format, "rgba32float");
+  assert.deepEqual(directional.extent, [1920, 1080]);
+  assert.ok(directional.consumers.includes("surface"));
+  const transparentOnly = cache.getOrCreate({ ...request, hasOpaqueLit: false, hasTransparency: true });
+  assert.ok(!transparentOnly.products.includes("opaque-directional"));
+  assert.ok(transparentOnly.products.includes("shadow-sampling"));
+  assert.notEqual(transparentOnly.key, plan.key);
 });
 
 test("ordinary lit Native uses one legal complete Sun invocation at the minimum sampled limit", () => {

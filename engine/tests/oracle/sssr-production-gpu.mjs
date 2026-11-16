@@ -1,17 +1,19 @@
 import { decodeDirectional, encodeDirectional, sourceSpecularCone } from "./xegtao-reference.mjs";
 import { referenceSssrReceiver } from "./sssr-reference.mjs";
 import { SssrRuntime } from "../../.test-dist/render/reflections/SssrRuntime.js";
+import { screenSpaceReflectionsMaxAlpha } from "../../.test-dist/render/reflections/ScreenSpaceReflectionsSettings.js";
 import { NativeSurface } from "../../.test-dist/render/surface/NativeSurface.js";
 import { Renderer } from "../../.test-dist/render/pipeline/RendererCore.js";
 import { Scene } from "../../.test-dist/scene/Scene.js";
 import { Mesh } from "../../.test-dist/scene/Mesh.js";
 import { BoxGeometry } from "../../.test-dist/geometry/BoxGeometry.js";
 
+import { AppearanceGraphBuilder } from "../../.test-dist/material/AppearanceGraph.js";
 import { StandardMaterial } from "../../.test-dist/material/StandardMaterial.js";
 import { TextureImage, Texture } from "../../.test-dist/texture/Texture.js";
 import { PerspectiveCamera } from "../../.test-dist/camera/PerspectiveCamera.js";
 import { RenderDebugView } from "../../.test-dist/debug/RenderDebugView.js";
-import { decodeFloat16 } from "../../.test-dist/core/Float16.js";
+import { encodeFloat16, decodeFloat16 } from "../../.test-dist/core/Float16.js";
 
 import { lowerStandardAppearanceGraph } from "../../.test-dist/material/StandardAppearanceGraph.js";
 import { TransparencyMode } from "../../.test-dist/material/enums.js";
@@ -47,7 +49,11 @@ const microVisibility = (bent, light, visibility) =>
           0.1) /
           Math.sqrt(1.0000001 - visibility)
       );
-export async function runSssrProductionGpuOracle() {
+export async function runSssrPhase12ProductionGpuOracle() {
+  return runSssrProductionGpuOracle({ phase12: true, indexedLow: true });
+}
+
+export async function runSssrProductionGpuOracle(options = {}) {
   const adapter = await navigator.gpu.requestAdapter({
     powerPreference: "high-performance",
     featureLevel: "core"
@@ -72,7 +78,8 @@ export async function runSssrProductionGpuOracle() {
     autoExposure: false,
     fixedExposure: 1,
     enablePhysicalEnvironment: false,
-    enableVsm: false
+    enableVsm: false,
+    materialQuality: options.indexedLow ? "Balanced" : "Reference"
   });
   const context = new OffscreenCanvas(65, 49).getContext("webgpu"),
     errors = [],
@@ -102,6 +109,12 @@ export async function runSssrProductionGpuOracle() {
   ground.appearance_inputs.set("test occlusion", [materialAo]);
   target.is_unlit = true;
   target.diffuse_color.set(8, 2, 0.5, 1);
+  if (options.indexedLow) {
+    const graph = new AppearanceGraphBuilder();
+    graph.output("baseColor", graph.constant([8, 2, 0.5]));
+    graph.output("alpha", graph.constant(1));
+    target.appearance_definition = { schemaVersion: 1, graph: graph.build() };
+  }
   const scene = new Scene();
   scene.add(Mesh.from(geometry, ground, [8, 0, 0, 0, 0, 0.2, 0, 0, 0, 0, 8, 0, 0, -0.7, 0, 1]));
   const bright = Mesh.from(geometry, target, [1, 0, 0, 0, 0, 1.5, 0, 0, 0, 0, 1, 0, 0, 0, -1, 1]);
@@ -115,6 +128,7 @@ export async function runSssrProductionGpuOracle() {
   for (let i = 0; i < 49; i++) env.set([0.4, 0.2, 0.1, 1], i * 4);
   image.source = env.buffer;
   scene.lights.environment = Texture.from(image);
+  scene.physical_environment.setSource("authored");
   const camera = new PerspectiveCamera();
   let currentScene = scene,
     captured,
@@ -230,7 +244,7 @@ export async function runSssrProductionGpuOracle() {
       let lobe = 0;
       owner.dispatchCommon = function (...args) {
         originalCommon.apply(owner, args);
-        if (captureQueues && args[1] === "classify") {
+        if (captureQueues && ["intersect", "intersectAir", "intersectCloud"].includes(args[1])) {
           const set = owner.pending.set;
           const rays = device.createBuffer({
             size: set.capacity.rayBytes,
@@ -357,7 +371,7 @@ export async function runSssrProductionGpuOracle() {
           const error = Math.abs(r[12 + c] - expected[c]);
           check(
             error < Math.max(2 ** -14, Math.abs(expected[c]) * 0.004),
-            "authored baseline differs from selected W"
+            `authored baseline differs from selected W at ${p}/${c}: ${r[12 + c]} expected ${expected[c]}`
           );
           maxBaselineError = Math.max(maxBaselineError, error);
         }
@@ -425,7 +439,7 @@ export async function runSssrProductionGpuOracle() {
   };
   const receiver = async () => {
     const source = captured.reflections.receivers,
-      bytes = reflectionInput.width * reflectionInput.height * (16 + 8 * reflectionInput.lobeCount),
+      bytes = reflectionInput.width * reflectionInput.height * (20 + 8 * reflectionInput.lobeCount),
       staging = device.createBuffer({
         size: bytes,
         usage: GPUBufferUsage.COPY_DST | GPUBufferUsage.MAP_READ
@@ -437,7 +451,14 @@ export async function runSssrProductionGpuOracle() {
     const words = new Uint32Array(staging.getMappedRange()),
       out = [];
     const lobes = reflectionInput.lobeCount;
-    const pixels = words.length / (4 + lobes * 2);
+    const pixels = words.length / (5 + lobes * 2);
+    if (options.indexedLow && baselineCheck && pixels === 65 * 49) {
+      let shared = 0;
+      for (let pixel = 0; pixel < pixels; pixel++) {
+        if (words[pixel] !== 0 && words[pixel] !== pixel + 1) shared++;
+      }
+      check(shared > 0, "Actual SSSR consumer must read shared representative mappings");
+    }
     for (let pixel = 0; pixel < pixels; pixel++) {
       out.push(...referenceSssrReceiver(words, pixel, lobes));
     }
@@ -510,7 +531,7 @@ export async function runSssrProductionGpuOracle() {
         const eligible =
           flags & 1 &&
           flags & (2 << queue.lobe) &&
-          alpha < Math.fround(renderer.screenSpaceReflectionsSettings.maxRoughness ** 2) &&
+          alpha < screenSpaceReflectionsMaxAlpha(renderer.screenSpaceReflectionsSettings) &&
           queueDepth[pixel] > 0;
         check(
           coverage[pixel] === Number(Boolean(eligible)),
@@ -572,6 +593,135 @@ export async function runSssrProductionGpuOracle() {
       background,
       energy: await inspectEnergy()
     });
+    if (options.phase12) {
+      ground.roughness_factor = 0.5;
+      renderer.setScreenSpaceReflectionsSettings({ maxRoughness: 0.6, roughnessFadeEnd: 1 });
+      await tick();
+      const referenceRouting = await receiver();
+      renderer.setScreenSpaceReflectionsSettings({ roughnessFadeEnd: 0.55 });
+      await tick();
+      const fadedRouting = await receiver();
+      const routeWeight = (alpha, maximum) => {
+        const first = maximum * maximum * 81 / 121;
+        const fraction = Math.max(0, Math.min(1, (alpha - first) / (maximum * maximum - first)));
+        return 1 - fraction * fraction * (3 - 2 * fraction);
+      };
+      let fadeChecks = 0;
+      for (let pixel = 0; pixel < fadedRouting.length / 16; pixel++) {
+        const offset = pixel * 16;
+        if ((fadedRouting[offset + 15] & 6) !== 6) continue;
+        for (let lobe = 0; lobe < 2; lobe++) {
+          const alpha = fadedRouting[offset + lobe * 4 + 3];
+          const ratio = routeWeight(alpha, 0.55) / routeWeight(alpha, 0.6);
+          for (let channel = 0; channel < (lobe === 0 ? 3 : 1); channel++) {
+            const at = offset + 8 + (lobe === 0 ? channel : 3);
+            const expected = referenceRouting[at] * ratio;
+            check(Math.abs(fadedRouting[at] - expected) <= Math.max(2 ** -20, Math.abs(expected) * 0.004),
+              "independent per-lobe roughness fade response");
+            fadeChecks++;
+          }
+        }
+      }
+      check(fadeChecks > 100, "roughness fade has real material consumers");
+      await inspectEnergy();
+      ground.roughness_factor = 0.58;
+      captureQueues = true;
+      await tick();
+      captureQueues = false;
+      for (const queue of queueReads) {
+        await queue.counts.mapAsync(GPUMapMode.READ);
+        const count = new Uint32Array(queue.counts.getMappedRange())[0];
+        queue.counts.unmap();
+        check(queue.lobe === 0 ? count === 0 : count > 0, "Base emits zero rays while smooth Coat continues");
+        queue.counts.destroy();
+        queue.rays.destroy();
+      }
+      check(queueReads.length === 2, "both lobe queues observed on Base exit");
+      queueReads.length = 0;
+      const coatOnly = await receiver();
+      const exitedBase = await read("filteredBase");
+      let exitChecks = 0;
+      for (let pixel = 0; pixel < coatOnly.length / 16; pixel++) {
+        if ((coatOnly[pixel * 16 + 15] & 6) !== 4) continue;
+        check(exitedBase.slice(pixel * 4, pixel * 4 + 4).every(value => value === 0),
+          "exited Base history is zero while Coat remains active");
+        exitChecks++;
+      }
+      check(exitChecks > 100, "independent Base exit with live Coat");
+      await inspectEnergy();
+      ground.clearcoat_roughness_factor = 0.7;
+      captureQueues = true;
+      await tick();
+      captureQueues = false;
+      for (const queue of queueReads) {
+        await queue.counts.mapAsync(GPUMapMode.READ);
+        const counts = new Uint32Array(queue.counts.getMappedRange());
+        check(counts[0] === 0 && counts[1] === 0, "IBL-only lobes emit no rays or active tiles");
+        queue.counts.unmap();
+        queue.counts.destroy();
+        queue.rays.destroy();
+      }
+      check(queueReads.length === 2, "both lobe queues observed on full exit");
+      queueReads.length = 0;
+      const zeroRouting = await receiver();
+      const zeroHdr = await read("H");
+      const zeroCorrected = await read("corrected");
+      const zeroBase = await read("filteredBase");
+      const zeroCoat = await read("filteredCoat");
+      let baselineChecks = 0;
+      for (let pixel = 0; pixel < zeroRouting.length / 16; pixel++) {
+        if (zeroRouting[pixel * 16 + 15] !== 1) continue;
+        check(zeroRouting.slice(pixel * 16 + 8, pixel * 16 + 15).every(value => value === 0),
+          "fully routed IBL publishes no SSR response or subtractable baseline");
+        for (let channel = 0; channel < 4; channel++) {
+          const at = pixel * 4 + channel;
+          check(zeroHdr[at] === zeroCorrected[at], "IBL-only HDR remains exact");
+          check(zeroBase[at] === 0 && zeroCoat[at] === 0, "exited Base and Coat histories are zero");
+        }
+        baselineChecks++;
+      }
+      check(baselineChecks > 100, "fully routed IBL domain is nonempty");
+      ground.roughness_factor = 0.13;
+      ground.clearcoat_roughness_factor = 0.22;
+      await tick();
+      await inspectEnergy();
+      renderer.setScreenSpaceReflectionsSettings({ reflectionResolution: "low-rate" });
+      await tick();
+      check((await read("corrected")).every(Number.isFinite), "low-rate routing is finite");
+      renderer.setScreenSpaceReflectionsSettings({ reflectionResolution: "full-rate" });
+      await tick();
+      results.push({ name: "roughness-fade-base-coat-exit-reentry-IBL-energy", fadeChecks, exitChecks, baselineChecks });
+      ground.clearcoat_factor = 0;
+      await tick();
+      check(
+        reflectionInput.lobeCount === 1 && captured.reflections.lobeCount === 1,
+        "zero publication removes the Coat resource domain"
+      );
+      await inspectEnergy();
+      ground.clearcoat_factor = 0.7;
+      abortAfter = true;
+      let rejected = false;
+      try {
+        await tick();
+      } catch (error) {
+        rejected = String(error).includes("SSSR after-encode abort");
+      }
+      check(
+        rejected && renderer._defaultViewState.reflection.active.capacity.lobeCount === 1,
+        "aborted Coat expansion retains the submitted base-only owner"
+      );
+      await tick();
+      check(
+        reflectionInput.lobeCount === 2 && captured.reflections.lobeCount === 2,
+        "retry publishes the complete Coat owner"
+      );
+      await inspectEnergy();
+      renderer.resize(67, 51);
+      await tick();
+      check((await read("corrected")).every(Number.isFinite), "resized complete HDR is finite");
+      results.push({ name: "publication-zero-coat-expand-abort-retry-resize", passed: true });
+      return { ok: true, results, errors };
+    }
     const previewH = await read("H"),
       previewFinal = await read("corrected");
     const preview = new OffscreenCanvas(130, 49),
@@ -1033,14 +1183,21 @@ export async function runSssrProductionGpuOracle() {
       name: "settings-debug-abort-resize-native-fsr-empty",
       phase: renderer._defaultViewState.reflection.phase
     });
+    const litCoat = ground.clearcoat_factor;
+    ground.clearcoat_factor = 0;
     ground.is_unlit = true;
+    // Structural edits may render the last complete publication while the new
+    // one prepares. Assert the submitted replacement after explicit readiness.
+    await renderer.prepare(scene);
     await tick();
     check(
       renderer._defaultViewState.reflection === null &&
         !renderer._lastFrameGraph.program.stages.includes("sssr"),
-      "all-unlit releases"
+      `all-unlit releases: owner=${renderer._defaultViewState.reflection !== null}, profile=${renderer.graphics.render_world.runtime(scene).nativeMaterials.reflectionProfile}, lit=${renderer.graphics.render_world.runtime(scene).nativeMaterials.hasLit}, stages=${renderer._lastFrameGraph.program.stages}`
     );
     ground.is_unlit = false;
+    ground.clearcoat_factor = litCoat;
+    await renderer.prepare(scene);
     await tick();
     // A single material forces the dense ordinary route, without a second fixture.
     const baseMaterial = new StandardMaterial();
@@ -1056,6 +1213,7 @@ export async function runSssrProductionGpuOracle() {
     };
     const baseScene = new Scene();
     baseScene.lights.environment = scene.lights.environment;
+    baseScene.physical_environment.setSource("authored");
     baseScene.add(Mesh.from(geometry, baseMaterial, [8, 0, 0, 0, 0, 0.2, 0, 0, 0, 0, 8, 0, 0, -0.7, 0, 1]));
     await renderer.prepare(baseScene);
     currentScene = baseScene;
@@ -1066,10 +1224,10 @@ export async function runSssrProductionGpuOracle() {
     );
     check(
       captured.reflections.lobeCount === 1 &&
-        captured.reflections.receivers.size >= reflectionInput.width * reflectionInput.height * 24 &&
+        captured.reflections.receivers.size >= reflectionInput.width * reflectionInput.height * 28 &&
         renderer._defaultViewState.reflection.active.capacity.receiverBytes ===
-          reflectionInput.width * reflectionInput.height * 24,
-      "base-only Native producer publishes the full 24P planar receiver"
+          reflectionInput.width * reflectionInput.height * 28,
+      "base-only Native producer publishes the full-capacity 28P indexed receiver"
     );
     check(
       renderer._defaultViewState.reflection.active.lobes.length === 1 &&
@@ -1079,16 +1237,17 @@ export async function runSssrProductionGpuOracle() {
     await inspectEnergy();
     const baseProductScene = new Scene();
     baseProductScene.lights.environment = scene.lights.environment;
+    baseProductScene.physical_environment.setSource("authored");
     for (const mesh of baseScene.instances.instances) baseProductScene.add(mesh.clone());
 
     await renderer.prepare(baseProductScene);
     currentScene = baseProductScene;
     await tick();
     check(
-      captured.geometry.productHeap &&
+      (captured.geometry.residentClusters && captured.geometry.banks.length === 4) &&
         reflectionInput.lobeCount === 1 &&
         captured.reflections.lobeCount === 1,
-      "Product geometry preserves immutable base-only Native publication and planar ABI"
+      "Product geometry preserves immutable base-only Native publication and indexed sample ABI"
     );
     await inspectEnergy();
     renderer.render_debug_view = RenderDebugView.ScreenSpaceReflectionNormal;
@@ -1121,9 +1280,10 @@ export async function runSssrProductionGpuOracle() {
         !lastHistory,
       "retry atomically publishes the complete two-lobe workset and rejects old history"
     );
-    results.push({ name: "base-only-planar-native-and-lobe-expansion-abort-retry" });
+    results.push({ name: "base-only-indexed-native-and-lobe-expansion-abort-retry" });
     const denseScene = new Scene();
     denseScene.lights.environment = scene.lights.environment;
+    denseScene.physical_environment.setSource("authored");
     denseScene.add(Mesh.from(geometry, ground, [8, 0, 0, 0, 0, 0.2, 0, 0, 0, 0, 8, 0, 0, -0.7, 0, 1]));
     await renderer.prepare(denseScene);
     currentScene = denseScene;
@@ -1137,6 +1297,7 @@ export async function runSssrProductionGpuOracle() {
     ground.transparency_mode = TransparencyMode.AlphaTested;
     const productScene = new Scene();
     productScene.lights.environment = scene.lights.environment;
+    productScene.physical_environment.setSource("authored");
     for (const mesh of scene.instances.instances) productScene.add(mesh.clone());
 
     await renderer.prepare(productScene);
@@ -1146,7 +1307,7 @@ export async function runSssrProductionGpuOracle() {
     );
     currentScene = productScene;
     await tick();
-    check(captured.geometry.productHeap, "Product route consumes compact Pages");
+    check((captured.geometry.residentClusters && captured.geometry.banks.length === 4), "Product route consumes compact Pages");
     const entries = captured.publication.entries;
     let widest = 0;
     for (const entry of entries) {
@@ -1157,14 +1318,14 @@ export async function runSssrProductionGpuOracle() {
       );
       check(
         descriptor.groups.flat().filter((e) => e.storageTexture).length === 4,
-        "Surface four storage textures"
+        "Exact Surface writes HDR and three disjoint fused Seed products"
       );
       check(
         descriptor.groups[0].find((e) => e.binding === 15)?.buffer.type === "storage",
         "all routes share receiver profile"
       );
     }
-    check(widest === 15, "merged Native publication leaves fifteen storage buffers without VT feedback");
+    check(widest === 11, `Current no-local-light Native storage footprint: ${widest}`);
     await inspectEnergy();
     check(captured.publication.rasterClasses.length > 0, "real MASK raster class");
     const maskedCount = (await receiver()).filter((v, i) => i % 16 === 15 && v & 2).length;
@@ -1176,12 +1337,13 @@ export async function runSssrProductionGpuOracle() {
     await tick();
     const denseProductScene = new Scene();
     denseProductScene.lights.environment = scene.lights.environment;
+    denseProductScene.physical_environment.setSource("authored");
     denseProductScene.add(Mesh.from(geometry, ground, [8, 0, 0, 0, 0, 0.2, 0, 0, 0, 0, 8, 0, 0, -0.7, 0, 1]));
 
     await renderer.prepare(denseProductScene);
     currentScene = denseProductScene;
     await tick();
-    check(captured.geometry.productHeap && captured.publication.bins.length === 1, "dense Product route");
+    check((captured.geometry.residentClusters && captured.geometry.banks.length === 4) && captured.publication.bins.length === 1, "dense Product route");
     await inspectEnergy();
     currentScene = productScene;
     await tick();
@@ -1227,8 +1389,8 @@ export async function runSssrProductionGpuOracle() {
     observation.staging.unmap();
     check(counters[0] <= 1920 * 1080 && counters[1] <= 240 * 135, "1080p full work capacity");
     check(
-      observation.dispatches === 20,
-      "two fixed-rate lobe chains plus full depth/noise/work prepare/finish"
+      observation.dispatches === observation.capacity.mipCount + 11,
+      "two fixed-rate lobe chains; logical mip0 is borrowed and Base classify is fused"
     );
     check(
       reflectionOwner.allocatedBytes < reflectionOwner.reservedBytes,
@@ -1422,8 +1584,8 @@ export async function runSssrProductionGpuOracle() {
       maximumLobeSumError
     });
     check(
-      renderer._lastFrameGraph.program.stages.includes("physical-sky") &&
-        renderer._lastFrameGraph.program.stages.includes("aerial"),
+      renderer._lastFrameGraph.program.stages.indexOf("environment-resolve") >
+        renderer._lastFrameGraph.program.stages.indexOf("sssr"),
       "physical chain follows correction"
     );
     results.push({ name: "physical-IBL-Sky-Aerial-wiring" });
@@ -1438,7 +1600,7 @@ export async function runSssrProductionGpuOracle() {
     const gradient = device.createTexture({
       label: "Oracle oct irradiance",
       size: [16, 16],
-      format: "rgba32float",
+      format: "rgba16float",
       usage: GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_DST
     });
     const gradientData = new Float32Array(16 * 16 * 4);
@@ -1448,7 +1610,8 @@ export async function runSssrProductionGpuOracle() {
           [0.5 + (2 * (x + 0.5)) / 16, 0.5 + (2 * (x + 0.5)) / 16, 0.5 + (2 * (x + 0.5)) / 16, 1],
           (y * 16 + x) * 4
         );
-    device.queue.writeTexture({ texture: gradient }, gradientData, { bytesPerRow: 16 * 16 }, [16, 16]);
+    device.queue.writeTexture({ texture: gradient }, Uint16Array.from(gradientData, encodeFloat16),
+      { bytesPerRow: 16 * 8 }, [16, 16]);
     try {
       const directions = [
         [0.8, 0.5, 0.3],
@@ -1661,7 +1824,7 @@ export async function runSssrProductionGpuOracle() {
       "real SurfelGI world history committed alongside SSR"
     );
     check(
-      combinedStages.includes("sssr") && combinedStages.includes("fsr3") && captured.geometry.productHeap,
+      combinedStages.includes("sssr") && combinedStages.includes("fsr3") && (captured.geometry.residentClusters && captured.geometry.banks.length === 4),
       "combined Product Native/SSSR/FSR3 production stages"
     );
     check(

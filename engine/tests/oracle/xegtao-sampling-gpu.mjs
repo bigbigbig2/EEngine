@@ -513,6 +513,110 @@ export async function runXeGtaoSamplingGpu(device) {
         if (error > 1) failures.push(`fixed filter ${mode}: ${error}`);
         results.push({ stage: "fixed-filter", mode, maxByteError: error });
       }
+      if (!profile.directional) {
+        const packed = (value) => new Uint32Array(new Float32Array([value]).buffer)[0];
+        const unpacked = (bits) => new Float32Array(new Uint32Array([bits]).buffer)[0];
+        const safeNormal = (normal) => {
+          const length = Math.hypot(...normal);
+          return normal.map((value) => value / length);
+        };
+        const planeNormal = safeNormal([0.18, -0.09, -1]);
+        const encodedNormal = Math.round((planeNormal[0] * 0.5 + 0.5) * 2047) |
+          (Math.round((planeNormal[1] * 0.5 + 0.5) * 2047) << 11) |
+          (Math.round((planeNormal[2] * 0.5 + 0.5) * 1023) << 22);
+        const normal = safeNormal([(encodedNormal & 2047) / 2047 * 2 - 1,
+          ((encodedNormal >>> 11) & 2047) / 2047 * 2 - 1,
+          (encodedNormal >>> 22) / 1023 * 2 - 1]);
+        const position = (x, y, z) => [(constants.data[8] * (x + 0.5) / width + constants.data[10]) * z,
+          (constants.data[9] * (y + 0.5) / height + constants.data[11]) * z, z];
+        for (let phase = 0; phase < 4; phase++) {
+          const depths = new Float32Array(width * height);
+          const values = new Float32Array(width * height);
+          for (let y = 0; y < height; y++) {
+            for (let x = 0; x < width; x++) {
+              const ray = position(x, y, 1);
+              const z = x === 3 ? 1.5 : -4 / (normal[0] * ray[0] + normal[1] * ray[1] + normal[2]);
+              depths[y * width + x] = z;
+              values[y * width + x] = constants.data[5] / z - constants.data[4];
+              if (x === width - 1 && y === 0) {
+                values[y * width + x] = 0;
+              }
+            }
+          }
+          const currentGuides = guideData.slice();
+          for (let y = 0; y < workHeight; y++) {
+            for (let x = 0; x < workWidth; x++) {
+              const sourceX = Math.min(x * 2 + (phase & 1), width - 1);
+              const sourceY = Math.min(y * 2 + (phase >> 1), height - 1);
+              const index = y * workWidth + x;
+              const valid = values[sourceY * width + sourceX] > 0 && index !== 1;
+              currentGuides.set([sourceY * width + sourceX, packed(depths[sourceY * width + sourceX]),
+                encodedNormal >>> 0, (valid ? 256 : 0) | ((index * 47) & 255)], index * 4);
+            }
+          }
+          const currentConstants = new Float32Array(constants.data);
+          currentConstants[15] = phase;
+          device.queue.writeBuffer(constants.buffer, 0, currentConstants);
+          device.queue.writeTexture({ texture: guides }, currentGuides, { bytesPerRow: workWidth * 16 }, [workWidth, workHeight]);
+          const depthUpload = texture("Q1 slope thin edge raw", width, height, "r32float", values);
+          const depthTexture = device.createTexture({ size: [width, height], format: "depth32float",
+            usage: GPUTextureUsage.RENDER_ATTACHMENT | GPUTextureUsage.TEXTURE_BINDING });
+          resources.push(depthTexture);
+          const raster = await device.createRenderPipelineAsync({
+            layout: "auto",
+            vertex: { module: device.createShaderModule({ code: "@vertex fn vs(@builtin(vertex_index) index:u32)->@builtin(position) vec4f {return vec4f(f32((index<<1u)&2u)*2.-1.,f32(index&2u)*2.-1.,0.,1.);}" }), entryPoint: "vs" },
+            fragment: { module: device.createShaderModule({ code: "@group(0) @binding(0) var source:texture_2d<f32>; @fragment fn fs(@builtin(position) pixel:vec4f)->@builtin(frag_depth) f32 {return textureLoad(source,vec2i(pixel.xy),0).x;}" }), entryPoint: "fs", targets: [] },
+            depthStencil: { format: "depth32float", depthWriteEnabled: true, depthCompare: "always" }
+          });
+          const encoder = device.createCommandEncoder();
+          const rasterPass = encoder.beginRenderPass({ colorAttachments: [], depthStencilAttachment: {
+            view: depthTexture.createView(), depthLoadOp: "clear", depthStoreOp: "store", depthClearValue: 0
+          } });
+          rasterPass.setPipeline(raster);
+          rasterPass.setBindGroup(0, bindings(raster, [depthUpload.createView()]));
+          rasterPass.draw(3);
+          rasterPass.end();
+          const compute = await pipeline(xeGtaoFilterWgsl(mode, true), "main");
+          const result = texture("Q1 independent output", width, height, profile.format);
+          dispatch(encoder, compute, bindings(compute, [{ buffer: constants.buffer }, signal.createView(),
+            guides.createView(), result.createView(), depthTexture.createView()]), 1, 1);
+          const decode = await read(encoder, result, width, height);
+          device.queue.submit([encoder.finish()]);
+          const actual = await decode();
+          let error = 0;
+          for (let y = 0; y < height; y++) {
+            for (let x = 0; x < width; x++) {
+              const z = currentConstants[5] / Math.max(values[y * width + x] + currentConstants[4], 1e-30);
+              const center = position(x, y, z);
+              let total = 0, weights = 0;
+              for (let index = 0; index < workWidth * workHeight; index++) {
+                const guide = currentGuides.subarray(index * 4, index * 4 + 4);
+                if (!(guide[3] & 256)) continue;
+                const sourceX = guide[0] % width, sourceY = Math.floor(guide[0] / width);
+                const distanceX = (sourceX - x) / 2, distanceY = (sourceY - y) / 2;
+                const spatial = Math.max(0, 1 - Math.abs(distanceX)) * Math.max(0, 1 - Math.abs(distanceY));
+                const representative = position(sourceX, sourceY, unpacked(guide[1]));
+                const planeError = Math.abs(normal.reduce((sum, component, axis) =>
+                  sum + (center[axis] - representative[axis]) * component, 0));
+                const tolerance = Math.max(0.002, representative[2] * 0.002);
+                const planeWeight = Math.max(0, 1 - planeError / (4 * tolerance)) ** 2;
+                const horizontal = distanceX === 0 ? 1 : ((guide[3] >>> (distanceX > 0 ? 6 : 4)) & 3) / 3;
+                const vertical = distanceY === 0 ? 1 : ((guide[3] >>> (distanceY > 0 ? 2 : 0)) & 3) / 3;
+                const weight = spatial * planeWeight * (0.25 + 0.75 * horizontal * vertical);
+                weights += weight;
+                total += decodeFloat16(signalData[index]) * weight;
+              }
+              const visibility = values[y * width + x] <= 0 || weights <= 1e-6 ? 1 : total / weights;
+              const expected = Math.round(Math.max(0.03, Math.min(1, visibility) ** constants.data[18]) * 255);
+              error = Math.max(error, Math.abs(expected - actual[y * width + x]));
+            }
+          }
+          if (error > 1) failures.push(`Q1 ${mode} phase${phase}: ${error}`);
+          results.push({ stage: "Q1-source-plane-slope-thin-invalid-odd", mode, phase, maxByteError: error });
+        }
+        device.queue.writeBuffer(constants.buffer, 0, constants.data);
+        device.queue.writeTexture({ texture: guides }, guideData, { bytesPerRow: workWidth * 16 }, [workWidth, workHeight]);
+      }
       const sourceDepth = texture(
         "resolve depth upload",
         width,

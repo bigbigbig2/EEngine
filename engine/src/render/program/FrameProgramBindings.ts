@@ -112,6 +112,9 @@ export function assertFrameProgramBindings(plan: FrameProgram, bindings: FramePr
   if (!!request.hasTransparency !== (bindings.runtime.nativeMaterials?.hasTransparency ?? false)) {
     throw new Error("Frame Program transparency publication changed");
   }
+  if (request.hasOpaqueLit !== undefined && request.hasOpaqueLit !== bindings.runtime.nativeMaterials?.hasOpaqueLit) {
+    throw new Error("Frame Program opaque directional consumer publication changed");
+  }
   const reflections = bindings.screenSpaceReflections;
   const reflectionProfile =
     reflections.enabled && reflections.strength > 0 && request.hasLit && request.activeSets.length > 0
@@ -141,10 +144,10 @@ export function assertFrameProgramBindings(plan: FrameProgram, bindings: FramePr
   ) {
     throw new Error("Frame Program AO settings no longer match its structural profile");
   }
-  if ((request.hasLit || !!request.fog) !== (bindings.localLightWork !== null)) {
+  if (plan.directLighting !== (bindings.localLightWork !== null)) {
     throw new Error("Frame Program LocalLightWork publication is missing or unexpected");
   }
-  if ((request.hasLit || !!request.fog) !== (bindings.finalPixelLighting !== null)) {
+  if (plan.directLighting !== (bindings.finalPixelLighting !== null)) {
     throw new Error("Frame Program final lighting publication is missing or unexpected");
   }
   if (bindings.finalPixelLighting && bindings.localLightWork) {
@@ -286,7 +289,7 @@ export function assertFrameProgramBindings(plan: FrameProgram, bindings: FramePr
   if ((bindings.environment !== null) !== request.physicalEnvironment) {
     throw new Error("Frame Program environment profile changed");
   }
-  if (request.hasLit && request.environmentSource === "physical" && !bindings.environment?.ibl) {
+  if (request.hasLit && !request.bootstrapShading && request.environmentSource === "physical" && !bindings.environment?.ibl) {
     throw new Error("Physical sky requires an explicit per-View IBL selection");
   }
   if (bindings.authoredBackground?.source !== request.environmentSource) {

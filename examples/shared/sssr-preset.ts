@@ -5,6 +5,7 @@ export const SSSR_KITCHEN_PRESET: Readonly<ScreenSpaceReflectionsSettings> = Obj
   enabled: true,
   reflectionResolution: "low-rate",
   maxRoughness: 0.6,
+  roughnessFadeEnd: 0.55,
   strength: 1,
   thicknessMeters: 0.02,
   metersPerWorldUnit: 1,

@@ -1,3 +1,6 @@
+import { ExampleLoadingScreen } from "../../shared/loading-screen.ts";
+import { allowPanelFrame } from "../../shared/panel-frame-control.ts";
+import { mountLibraryPanel, framingFromBounds } from "../../shared/panel-runtime.ts";
 import { observeRendererControls } from "../../shared/renderer-control-observation.ts";
 import { PANEL } from "./panel.ts";
 import { ExampleControls } from "../../shared/example-controls.ts";
@@ -14,6 +17,11 @@ import { Sampler2D } from "../../../engine/src/texture/Sampler2D.ts";
 import { createSssrScene } from "./scene.ts";
 import { SSSR_KITCHEN_PRESET } from "../../shared/sssr-preset.ts";
 
+const loader = new ExampleLoadingScreen({
+  name: document.title,
+  mode: "procedural",
+  scene: () => scene
+});
 const ui = new ExampleControls(PANEL);
 
 function element<T extends HTMLElement = HTMLElement>(id: string): T {
@@ -27,7 +35,7 @@ const { scene, meshCount, updateTarget } = createSssrScene();
 const camera = new PerspectiveCamera();
 camera.near = 0.05;
 camera.far = 100;
-camera.fovDegrees = 48;
+camera.fovDegrees = 45;
 camera.position.set(8, 4.2, 11.5);
 camera.lookAt({ x: -0.4, y: 1.35, z: -1.1 });
 camera.update();
@@ -79,7 +87,7 @@ function applySettings(): void {
     maxRoughness: Number(ui.value("roughness")),
     strength: Number(ui.value("strength")),
     thicknessMeters: Number(ui.value("thickness")),
-    metersPerWorldUnit: 1,
+    metersPerWorldUnit: renderer.screenSpaceReflectionsSettings.metersPerWorldUnit,
     temporalStability: Number(ui.value("stability"))
   });
   renderer.screenSpaceReflectionDebugLobe = Number(ui.value("lobe")) as 0 | 1;
@@ -177,6 +185,7 @@ function download(blob: Blob, filename: string): void {
 }
 
 async function release(): Promise<void> {
+  loader.cancel();
   return (releasePromise ??= (async () => {
     disposed = true;
     ui.dispose();
@@ -203,6 +212,7 @@ async function release(): Promise<void> {
 }
 
 function fail(error: unknown): void {
+  loader.fail(error);
   if (disposed) return;
   failure = error instanceof Error ? (error.stack ?? error.message) : String(error);
   ui.text("error", failure);
@@ -214,7 +224,7 @@ function draw(delta: number): void {
   if (!renderer || disposed) return;
   try {
     const before = renderer.frame_count;
-    renderer.render(scene, camera, delta);
+    if (allowPanelFrame(renderer)) renderer.render(scene, camera, delta);
     if (renderer.deviceLost) throw new Error("WebGPU device lost");
     const submitted = renderer.frame_count > before;
     if (submitted) {
@@ -276,7 +286,7 @@ async function start(): Promise<void> {
     screenSpaceReflections: SSSR_KITCHEN_PRESET,
     surfelGi: { enabled: false }
   });
-  initializing = renderer.initialize({ context }).then(() => {
+  initializing = loader.initialize(renderer, { context }).then(() => {
     initialized = true;
   });
   await initializing;
@@ -294,7 +304,7 @@ async function start(): Promise<void> {
   renderer.devtools.setMode("off");
   resize();
   element("phase").textContent = "正在烘焙程序几何";
-  publishing = renderer.prepare(scene);
+  publishing = loader.prepare(renderer, scene);
   await publishing;
   if (disposed) return;
   resetCamera();
@@ -331,16 +341,7 @@ function on(id: string, action: () => void, event = "click"): void {
   if (event === "click") ui.onAction(id, action);
   else ui.onChange(id, action);
 }
-for (const id of [
-  "view",
-  "enabled",
-  "ssr-resolution",
-  "lobe",
-  "thickness",
-  "lighting",
-  "fsr3",
-  "exposure"
-])
+for (const id of ["view", "enabled", "ssr-resolution", "lobe", "thickness", "lighting", "fsr3", "exposure"])
   on(id, applySettings, "change");
 for (const id of ["roughness", "strength", "stability"]) {
   on(
@@ -460,7 +461,26 @@ const metricsTimer = ui.panel.onRefresh(
 );
 Object.assign(window, { __sssrKitchen: { report, dispose: release } });
 void start()
-  .then(() => observeRendererControls(ui, () => renderer))
+  .then(() => {
+    observeRendererControls(ui, () => renderer);
+    mountLibraryPanel({
+      id: "sssr-kitchen",
+      panel: ui.panel,
+      ui,
+      renderer: () => renderer,
+      scene: () => scene,
+      camera,
+      controls: () => controls,
+      canvas,
+      framing: () => framingFromBounds([...scene.instances.bounding_box]),
+      modules: ["sssr"],
+      physicalSky: false,
+      nativeBaseline: false,
+      resetCamera: resetCamera,
+      release: release,
+      report: report
+    });
+  })
   .catch(fail);
 
 window.addEventListener("pagehide", () => ui.dispose(), { once: true });

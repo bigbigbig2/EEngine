@@ -1,6 +1,5 @@
 import { GPU_INSTANCE_FLAGS } from "../gpu/GpuInstanceAbi.js";
 import { atmosphereRuntimeWgsl } from "./atmosphere/runtime.js";
-import { FINAL_PIXEL_SOLAR_SAMPLING_WGSL } from "../gpu/FinalPixelAbi.js";
 import { cloudBindingsWgsl } from "./clouds.js";
 
 export interface NativeSurfacePhysicalSunProvider {
@@ -26,17 +25,29 @@ export function nativeSurfacePhysicalSunEntries(
  * BRDF/VSM math. Uses the existing Takram atmosphere provider unchanged: world
  * scale, altitude, finite solar disk/horizon, transmission and photometry.
  * Surface exposure/color conversion happens once after the sum of all lighting.
- * Cost: the shared frame directory carries a fixed 128KiB LUT publication;
- * four raw half-texel reads plus decode/interpolation replace hardware filtering.
- * No additional storage binding or sampler; VSM visibility is invocation-local.
+ * Opaque consumes the full-rate directional product. World-space consumers
+ * sample the original atmosphere LUT and retain their own VSM query.
  */
-export function nativeSurfacePhysicalSunWgsl(shadowed: boolean, clouds = false): string {
-  // Retain the upstream provider's coordinate, horizon and photometry math;
-  // replace only its single texture sample with exact half-buffer interpolation.
-  return /* wgsl */ `
-${FINAL_PIXEL_SOLAR_SAMPLING_WGSL}
-${atmosphereRuntimeWgsl(true)}
+export function nativeSurfacePhysicalSunWgsl(shadowed: boolean, clouds = false, directionalProduct = false): string {
+  if (directionalProduct) {
+    return /* wgsl */ `
+${atmosphereRuntimeWgsl().split("fn atmosphere_sqrt_safe")[0]}
 @group(1) @binding(12) var<uniform> native_physical_sun: PhysicalEnvironmentParameters;
+fn native_surface_product_sun(response: DirectPhysicalResponse, pixel: vec2u, micro_visibility: f32) -> vec3f {
+  if (!direct_physical_can_contribute(response)) { return vec3f(0.0); }
+  let product = textureLoad(opaque_directional, vec2i(pixel), 0);
+  if (product.a <= 0.0) { return vec3f(0.0); }
+  var reflected: ReflectedLight;
+  apply_direct_physical(product.rgb * native_light_visibility(product.a, micro_visibility), response, &reflected);
+  return reflected.diffuse + reflected.specular;
+}
+`;
+  }
+  return /* wgsl */ `
+${atmosphereRuntimeWgsl()}
+@group(1) @binding(12) var<uniform> native_physical_sun: PhysicalEnvironmentParameters;
+@group(1) @binding(14) var air_transmittance: texture_2d<f32>;
+@group(1) @binding(20) var air_sampler: sampler;
 ${clouds ? cloudBindingsWgsl(1, 21, true) : ""}
 
 fn native_surface_physical_sun(response: DirectPhysicalResponse, position: vec3f, instance_flags: u32, sun_visibility: f32) -> vec3f {
@@ -52,7 +63,7 @@ fn native_surface_physical_sun(response: DirectPhysicalResponse, position: vec3f
   }`
       : ""
   }
-  var incident_color = atmosphere_sun_irradiance(position, native_physical_sun);
+  var incident_color = atmosphere_sun_irradiance(position, native_physical_sun, air_transmittance, air_sampler);
   ${clouds ? "incident_color *= cloud_solar_world(position);" : ""}
   // The caller composes receiver-qualified geometric and micro visibility.
   // Micro visibility is material-local, not conditional on ReceivesShadow/VSM.

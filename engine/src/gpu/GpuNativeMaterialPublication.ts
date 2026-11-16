@@ -11,10 +11,19 @@ import type {
 } from "./AppearanceProgramRegistry.js";
 import { nativeMaterialRevision } from "./NativeMaterialBindings.js";
 import { FINAL_PIXEL_DIRECTORY_WORDS, FINAL_PIXEL_DIRECTORY_WGSL } from "./FinalPixelAbi.js";
-import { NATIVE_PUBLICATION_HEADER_WORDS, NATIVE_MATERIAL_HASHED_ALPHA_FLAG } from "./NativePublicationAbi.js";
+import { NATIVE_MATERIAL_RECIPE_FEATURE } from "../material/NativeMaterialRecipe.js";
+import {
+  NATIVE_PUBLICATION_HEADER_WORDS,
+  NATIVE_MATERIAL_HASHED_ALPHA_FLAG,
+  NATIVE_MATERIAL_RECIPE_NEEDS_WORD,
+  NATIVE_MATERIAL_RECIPE_FLAGS_WORD
+} from "./NativePublicationAbi.js";
 
 export interface NativeMaterialPublicationSource {
+  readonly unlit?: boolean;
   readonly materialSlot: number;
+  /** Bit 0 rasterizes single-sided instances, bit 1 double-sided instances. */
+  readonly sides?: number;
   /** Compatible complete physical material resources, including Product payloads;
    * not merely TextureResidency's owner-local source-bank set number. */
   readonly bindingSet: number;
@@ -52,6 +61,8 @@ export interface NativeMaterialPublicationSource {
 }
 
 export interface NativeMaterialPublishedEntry {
+  readonly recipeNeeds: number;
+  readonly recipeFlags: number;
   readonly materialSlot: number;
   readonly constantBase: number;
   readonly programIndex: number;
@@ -63,12 +74,14 @@ export interface NativeMaterialPublishedEntry {
 }
 
 export interface NativeMaterialExecutionBin {
+  readonly lowRate?: boolean;
   readonly programIndex: number;
   readonly bindingSet: number;
 }
 
 export interface NativeRasterClass {
   readonly hashed?: boolean;
+  readonly sides: number;
   /** Class zero is universal OPAQUE and has no material evaluator/resources. */
   readonly program: NativeMaterialProgram | null;
   readonly layoutEntries: readonly GPUBindGroupLayoutEntry[];
@@ -159,6 +172,7 @@ export class GpuNativeMaterialPublication {
     const rasterClasses: NativeRasterClass[] = [
       Object.freeze({
         program: null,
+        sides: 3,
         layoutEntries: Object.freeze([]),
         materialEntries: Object.freeze([]),
         frameInputs: new Float32Array(4)
@@ -210,6 +224,10 @@ export class GpuNativeMaterialPublication {
       slots.add(source.materialSlot);
       directoryCount = Math.max(directoryCount, source.materialSlot + 1);
       const parameters = nativeMaterialParameters(source.program, source.parameters);
+      const sides = source.sides ?? 3;
+      if (!Number.isInteger(sides) || sides < 1 || sides > 3) {
+        throw new RangeError("Native material sides must select at least one raster cull mode");
+      }
       const alphaCutoff = Math.fround(source.raster?.alphaCutoff ?? 0.5);
       if (
         !Number.isFinite(alphaCutoff) ||
@@ -283,6 +301,7 @@ export class GpuNativeMaterialPublication {
           rasterClasses.push(
             Object.freeze({
               hashed: !!alphaHash,
+              sides,
               program: coverage.program,
               layoutEntries: Object.freeze(
                 coverage.layoutEntries.map((entry) => Object.freeze(structuredClone(entry)))
@@ -291,6 +310,11 @@ export class GpuNativeMaterialPublication {
               frameInputs: inputs.slice()
             })
           );
+        } else {
+          const existing = rasterClasses[rasterClass]!;
+          if ((existing.sides | sides) !== existing.sides) {
+            rasterClasses[rasterClass] = Object.freeze({ ...existing, sides: existing.sides | sides });
+          }
         }
         const authoredCoverage = coverage.parameters ?? source.parameters;
         const parameters = Object.fromEntries(
@@ -324,6 +348,13 @@ export class GpuNativeMaterialPublication {
         ]);
       entries.push(
         Object.freeze({
+          recipeNeeds: ((source.program.recipe?.geometryNeeds ?? 0) |
+            ((source.program.recipe?.gradientNeeds ?? 0) << 16)) >>> 0,
+          recipeFlags: (source.program.recipe?.features ?? 0) |
+            (source.program.virtualTextures ? NATIVE_MATERIAL_RECIPE_FEATURE.VirtualTexture : 0) |
+            (source.unlit ? NATIVE_MATERIAL_RECIPE_FEATURE.Unlit : 0) |
+            (source.raster?.alphaMask ? NATIVE_MATERIAL_RECIPE_FEATURE.Mask : 0) |
+            (alphaHash ? NATIVE_MATERIAL_RECIPE_FEATURE.Hashed : 0),
           materialSlot: source.materialSlot,
           bindingSet: source.bindingSet,
           constantBase: values.length,
@@ -447,7 +478,8 @@ export class GpuNativeMaterialPublication {
         if (executionBin === undefined) {
           executionBin = bins.length;
           binIndices.set(binKey, executionBin);
-          bins.push(Object.freeze({ programIndex, bindingSet: source.bindingSet }));
+          bins.push(Object.freeze({ programIndex, bindingSet: source.bindingSet,
+            ...(source.descriptor.lowRateSource ? { lowRate: true } : {}) }));
         }
         entries[index] = Object.freeze({ ...entries[index]!, programIndex, executionBin });
       });
@@ -514,6 +546,8 @@ export class GpuNativeMaterialPublication {
           entry.materialSlot * directoryWords
         );
         directory.set([entry.signature, entry.valueRevision], entry.materialSlot * directoryWords + 4);
+        directory[entry.materialSlot * directoryWords + NATIVE_MATERIAL_RECIPE_NEEDS_WORD] = entry.recipeNeeds;
+        directory[entry.materialSlot * directoryWords + NATIVE_MATERIAL_RECIPE_FLAGS_WORD] = entry.recipeFlags;
       }
       this.data.unmap();
       for (const buffer of buffers) {
@@ -609,6 +643,10 @@ export class GpuNativeMaterialPublication {
       throw new Error("Native transparency temporal pipeline is not ready");
     }
     return result;
+  }
+
+  get opaqueDirectionalProfiles(): readonly NonNullable<AppearanceProgramDescriptor["opaqueDirectional"]>[] {
+    return this.descriptors.flatMap((descriptor) => descriptor.opaqueDirectional ? [descriptor.opaqueDirectional] : []);
   }
 
   /** Immutable publication-time layout/source snapshot, with the same encoding availability as pipeline(). */

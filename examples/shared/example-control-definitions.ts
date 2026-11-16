@@ -853,7 +853,7 @@ const definitions: Record<string, ControlDefinition> = {
     key: "fov",
     label: "Field of view",
     kind: "number",
-    value: 60,
+    value: 45,
     min: 25,
     max: 100,
     step: 1

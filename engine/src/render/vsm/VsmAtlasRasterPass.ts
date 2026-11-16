@@ -291,7 +291,7 @@ export class VsmAtlasRasterPass {
           (pass, indirect) => {
             pass.setPipeline(this.clearPipeline.requirePrepared());
             pass.setBindGroup(0, clearGroup);
-            pass.drawIndirect(indirect, 48);
+            pass.drawIndirect(indirect, native!.plan.chunkCount * 48);
           },
           first
         );

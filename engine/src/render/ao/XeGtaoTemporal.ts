@@ -8,6 +8,9 @@ import { resolveTextureView } from "../RenderTargetViews.js";
 import { XE_GTAO_TEMPORAL_WGSL } from "../../shaders/xegtao_temporal.js";
 import type { XeGtaoPreparedFields } from "./XeGtaoPreparationPass.js";
 import type { XeGtaoMainProducts } from "./XeGtaoMainPass.js";
+import { NATIVE_TEMPORAL_SEED_VIEW_BYTES } from "../../gpu/FinalPixelAbi.js";
+
+const AO_TEMPORAL_VIEW_BYTES = 144;
 
 interface History {
   width: number;
@@ -81,7 +84,8 @@ export class XeGtaoTemporal {
           { binding: 9, visibility: GPUShaderStage.COMPUTE, buffer: { type: "uniform" } },
           storage(10, "rgba16float"),
           storage(11, "rgba32uint"),
-          storage(12, "rgba32uint")
+          storage(12, "rgba32uint"),
+          { binding: 13, visibility: GPUShaderStage.COMPUTE, buffer: { type: "uniform", minBindingSize: NATIVE_TEMPORAL_SEED_VIEW_BYTES } }
         ]
       });
     this.pipeline =
@@ -93,11 +97,11 @@ export class XeGtaoTemporal {
       });
     this.constants = device.createBuffer({
       label: "XeGTAO/temporal camera",
-      size: 416,
+      size: AO_TEMPORAL_VIEW_BYTES,
       usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST
     });
     this.constantHandle = accounting?.created(
-      { kind: "buffer", owner: "XeGtaoTemporal", category: "history", bytes: 416 },
+      { kind: "buffer", owner: "XeGtaoTemporal", category: "history", bytes: AO_TEMPORAL_VIEW_BYTES },
       this.constants
     );
   }
@@ -108,7 +112,6 @@ export class XeGtaoTemporal {
     command: GPUCommandContext,
     width: number,
     height: number,
-    view: Uint8Array,
     reset: boolean,
     previousInverseProjection: ArrayLike<number>,
     previousInverseView: ArrayLike<number>
@@ -131,12 +134,12 @@ export class XeGtaoTemporal {
     this.pendingExtent = extent;
     this.pending = reusable ? this.active : this.allocate(w, h);
     this.preparedValid = reusable && this.valid && !reset;
-    const bytes = new Uint8Array(416);
-    bytes.set(view);
-    new Uint32Array(bytes.buffer)[68] = Number(this.preparedValid);
-    new Float32Array(bytes.buffer).set(previousInverseProjection, 72);
-    new Float32Array(bytes.buffer).set(previousInverseView, 88);
-    command.writeBuffer(this.constants, 0, bytes.buffer, 0, 416);
+    const bytes = new ArrayBuffer(AO_TEMPORAL_VIEW_BYTES);
+    new Uint32Array(bytes)[0] = Number(this.preparedValid);
+    const matrices = new Float32Array(bytes);
+    matrices.set(previousInverseProjection, 4);
+    matrices.set(previousInverseView, 20);
+    command.writeBuffer(this.constants, 0, bytes, 0, AO_TEMPORAL_VIEW_BYTES);
     const epoch = this.invalidation;
     command.onFinished.addOne(() => {
       if (!this.pending) {
@@ -211,6 +214,7 @@ export class XeGtaoTemporal {
       visibility: ResourceId;
       instances: ResourceId;
       work: ResourceId;
+      seedView: ResourceId;
     },
     bind: XeGtaoTemporalBinder
   ): ResourceId {
@@ -247,12 +251,13 @@ export class XeGtaoTemporal {
         constants,
         output,
         guide,
-        identity
+        identity,
+        input.seedView
       ];
       const entries = ids.map((id, binding) => ({
         binding,
         resource:
-          binding === 0 || binding === 7 || binding === 8 || binding === 9
+          binding === 0 || (binding >= 7 && binding <= 9) || binding === 13
             ? { buffer: resources.get(id) as GPUBuffer }
             : resolveTextureView(resources.get(id))
       }));
@@ -271,6 +276,7 @@ export class XeGtaoTemporal {
       ...previous,
       input.visibility,
       input.work,
+      input.seedView,
       input.instances,
       constants
     ]) {
@@ -328,7 +334,8 @@ export class XeGtaoTemporal {
   }
   get allocatedBytes(): number {
     const bytes = (history: History | null) => (history ? history.width * history.height * 80 : 0);
-    return bytes(this.active) + (this.pending !== this.active ? bytes(this.pending) : 0) + this.retired + 416;
+    return bytes(this.active) + (this.pending !== this.active ? bytes(this.pending) : 0) + this.retired +
+      (this.stopped ? 0 : AO_TEMPORAL_VIEW_BYTES);
   }
   evidence() {
     return {

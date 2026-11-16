@@ -29,6 +29,11 @@ import { GpuModelResidency } from "./GpuModelResidency.js";
 import type { Texture } from "../texture/Texture.js";
 import { publishGeometrySceneDelta, type GeometryRowEdit } from "./GeometrySceneDelta.js";
 import { WorldModelDirectory } from "./WorldModelDirectory.js";
+import type {
+  SceneAdmissionEvidence,
+  SceneStreamingEvidence,
+  SceneViewAdmission
+} from "./SceneViewAdmission.js";
 
 interface MaterialCapture {
   readonly revision: number;
@@ -173,6 +178,11 @@ export class ScenePublication {
   private candidate: Candidate | undefined;
   private pending = false;
   private failure: unknown;
+  private lastAdmission: SceneAdmissionEvidence | null = null;
+  private lastStreaming: SceneStreamingEvidence | null = null;
+  private streamingBatchCount = 0;
+  private streamingBatchTotalMs = 0;
+  private streamingBatchMaxMs = 0;
   private fields: { batch: PackedScenePatchBatch; commit(): void } | undefined;
   private readonly dirtyMaterials = new Set<StandardMaterial>();
   private readonly dirtySources = new Set<RenderSource>();
@@ -192,6 +202,20 @@ export class ScenePublication {
     for (const identity of this.modelDirectory.coarseIdentities)
       if (!this.publishedModels.has(identity)) pending++;
     return pending;
+  }
+  get admissionEvidence(): SceneAdmissionEvidence | null {
+    return this.lastAdmission;
+  }
+  get streamingEvidence(): SceneStreamingEvidence | null {
+    return this.lastStreaming;
+  }
+  /** True until every coarse model known to this world has been published. */
+  hasUnpublishedModels(): boolean {
+    if (!this.modelDirectory.isReady) return true;
+    // Membership may change ahead of a commit; only a matching revision lets
+    // the committed count prove completeness without walking the directory.
+    return this.publishedMembershipRevision !== this.membershipRevision ||
+      this.publishedModels.size !== this.modelDirectory.modelCount;
   }
   private readonly materialSubscriptions = new Map<StandardMaterial, () => void>();
   private readonly materialSubscriptionCaptures = new WeakMap<StandardMaterial, MaterialCapture>();
@@ -952,7 +976,12 @@ export class ScenePublication {
     return placements;
   }
   /** Preparation does not acknowledge source journals or change membership. */
-  async prepare(metadataOnly = false, preload = true): Promise<void> {
+  async prepare(
+    metadataOnly = false,
+    preload = true,
+    admission?: SceneViewAdmission,
+    maxModels?: number
+  ): Promise<void> {
     this.signal.throwIfAborted();
     if (this.disposed || this.pending) {
       throw new Error("Scene publication is disposed or already preparing");
@@ -961,6 +990,12 @@ export class ScenePublication {
     this.failure = undefined;
     this.candidate?.release();
     this.candidate = undefined;
+    const batchStarted = performance.now();
+    if (admission !== undefined || maxModels === undefined) {
+      this.streamingBatchCount = 0;
+      this.streamingBatchTotalMs = 0;
+      this.streamingBatchMaxMs = 0;
+    }
     try {
       for (;;) {
         this.signal.throwIfAborted();
@@ -969,7 +1004,79 @@ export class ScenePublication {
         this.publishDirectory(candidate);
         candidate.membershipRevision = this.membershipRevision;
         const wanted = candidate.wanted;
-        for (const content of this.modelDirectory.coarseContents()) wanted.set(content.identity, content);
+        const coarseContents = [...this.modelDirectory.coarseContents()];
+        let visibleContents: Set<object> | null = null;
+        if (admission) {
+          const started = performance.now();
+          const placements = this.directoryPlacements.values();
+          const visible = new Set<object>();
+          let totalPlacements = 0;
+          let visiblePlacements = 0;
+          for (const placement of placements) {
+            totalPlacements++;
+            let intersects = placement.primitives.length === 0;
+            if (intersects) {
+              visible.add(placement.content.identity);
+            }
+            for (const primitive of placement.primitives) {
+              if (
+                primitive.boundsSphere !== undefined &&
+                !admission.intersectsBounds(primitive.transform, primitive.boundsSphere)
+              ) {
+                continue;
+              }
+              intersects = true;
+              visible.add((primitive.content ?? placement.content).identity);
+            }
+            if (!intersects) continue;
+            visiblePlacements++;
+          }
+          let visibleModels = 0;
+          for (const content of coarseContents) {
+            if (visible.has(content.identity)) visibleModels++;
+          }
+          const fallbackAll = visible.size === 0 || visibleModels === 0;
+          visibleContents = fallbackAll ? null : visible;
+          this.lastAdmission = {
+            policy: "visible-first",
+            totalModels: coarseContents.length,
+            visibleModels: fallbackAll ? coarseContents.length : visibleModels,
+            totalPlacements,
+            visiblePlacements: fallbackAll ? totalPlacements : visiblePlacements,
+            fallbackAll,
+            cullMs: performance.now() - started,
+            marginMeters: admission.marginMeters ?? 0
+          };
+        }
+        for (const content of coarseContents) {
+          if (this.publishedModels.has(content.identity)) {
+            wanted.set(content.identity, content);
+          }
+        }
+        const allPendingContents = coarseContents.filter((content) => !this.publishedModels.has(content.identity));
+        const pendingContents = allPendingContents.filter(
+          (content) =>
+            (visibleContents === null || visibleContents.has(content.identity))
+        );
+        const batchContents =
+          maxModels === undefined
+            ? pendingContents
+            : pendingContents.slice(0, Math.max(0, maxModels));
+        for (const content of batchContents) wanted.set(content.identity, content);
+        const publishedCount = coarseContents.reduce(
+          (count, content) => count + Number(this.publishedModels.has(content.identity)),
+          0
+        );
+        this.lastStreaming = {
+          totalModels: coarseContents.length,
+          publishedModels: publishedCount,
+          batchModels: batchContents.length,
+          remainingModels: allPendingContents.length - batchContents.length,
+          batchMs: 0,
+          batchCount: this.streamingBatchCount,
+          totalBatchMs: this.streamingBatchTotalMs,
+          maxBatchMs: this.streamingBatchMaxMs
+        };
         for (const [identity, content] of wanted) {
           if (!this.leases.has(identity)) this.trackLease(identity, this.content.acquire(content));
         }
@@ -1047,6 +1154,26 @@ export class ScenePublication {
         }
         for (const [identity, content] of wanted)
           if (this.leases.get(identity)!.complete) candidate.admitted.set(identity, content);
+        const batchMs = performance.now() - batchStarted;
+        if (maxModels !== undefined) {
+          this.streamingBatchCount++;
+          this.streamingBatchTotalMs += batchMs;
+          this.streamingBatchMaxMs = Math.max(this.streamingBatchMaxMs, batchMs);
+        }
+        const settledPublishedCount = coarseContents.reduce(
+          (count, content) => count + Number(this.publishedModels.has(content.identity)),
+          0
+        );
+        this.lastStreaming = {
+          totalModels: coarseContents.length,
+          publishedModels: settledPublishedCount,
+          batchModels: this.lastStreaming?.batchModels ?? 0,
+          remainingModels: coarseContents.length - settledPublishedCount,
+          batchMs,
+          batchCount: this.streamingBatchCount,
+          totalBatchMs: this.streamingBatchTotalMs,
+          maxBatchMs: this.streamingBatchMaxMs
+        };
         return;
       }
     } catch (error) {
@@ -1194,7 +1321,7 @@ export class ScenePublication {
 
   /** Private CPU columns feed sparse GPU reconcile under one mutation lease.
    * Old frames use committed GPU records while candidate construction yields. */
-  async build(frameId: () => number): Promise<PreparedPublication> {
+  async build(frameId: () => number, budgetedStartup = false): Promise<PreparedPublication> {
     const candidate = this.candidate;
     if (!candidate || this.pending || this.disposed) {
       throw new Error("Scene publication is not prepared");
@@ -1395,7 +1522,7 @@ export class ScenePublication {
               update(row);
             }
           }
-          if (++visited % 128 === 0 && performance.now() - sliceAt >= 2) {
+          if ((budgetedStartup || ++visited % 128 === 0) && performance.now() - sliceAt >= 2) {
             await new Promise<void>((resolve) => setTimeout(resolve, 0));
             sliceAt = performance.now();
             if (!this.isCurrent(candidate)) {
@@ -1545,7 +1672,7 @@ export class ScenePublication {
         boundsMin[i * 3 + k] = record.getFloat32(48 + k * 4, true);
         boundsMax[i * 3 + k] = record.getFloat32(60 + k * 4, true);
       }
-      if (i % 128 === 127 && performance.now() - sliceAt >= 2) {
+      if ((budgetedStartup || i % 128 === 127) && performance.now() - sliceAt >= 2) {
         await new Promise<void>((resolve) => setTimeout(resolve, 0));
         sliceAt = performance.now();
         if (this.disposed) {
@@ -1612,6 +1739,17 @@ export class ScenePublication {
       this.revision = candidate.revision;
       this.publishedMembershipRevision = candidate.membershipRevision;
       this.publishedModels = new Set(contentRevisions.keys());
+      if (this.lastStreaming !== null) {
+        let published = 0;
+        for (const content of this.modelDirectory.coarseContents()) {
+          if (this.publishedModels.has(content.identity)) published++;
+        }
+        this.lastStreaming = Object.freeze({
+          ...this.lastStreaming,
+          publishedModels: published,
+          remainingModels: Math.max(0, this.lastStreaming.totalModels - published)
+        });
+      }
       candidate.rollbackAuthoring = undefined;
       this.nodes = candidate.nodes;
       this.sources = candidate.sources;

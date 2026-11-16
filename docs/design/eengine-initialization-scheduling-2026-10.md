@@ -15,6 +15,11 @@ verifies:
     - engine/src/assets/codec/AssetWorkerPool.ts
     - engine/src/assets/codec/CookedAssetPreparation.ts
     - engine/src/assets/codec/CookedAssetCredit.ts
+    - engine/src/assets/AssetRangeScheduler.ts
+    - engine/src/assets/ReleaseStartup.ts
+    - engine/src/assets/AssetRelease.ts
+    - engine/src/loaders/loadAssetRelease.ts
+    - engine/tools/release-startup-index.mjs
     - engine/src/assets/codec/workers/cooked-asset-worker.ts
     - engine/src/assets/geometry-product/GeometryProductV1.ts
     - engine/src/assets/geometry-product/OegPackProductProvider.ts
@@ -38,9 +43,110 @@ verifies:
 
 # 初始化调度：并行准备、帧事务发布与 VSM 有界更新
 
+## 2026-11-15 启动首视图与着色质量合同
+
+此节覆盖下文 Bistro 原型及旧启动路径。普通 `render(scene, camera)` / View 渲染自动按首视图
+选择完整 coarse Model；一次最多 8 个剩余 Model 在后续普通帧之间准备和发布，不要求调用者
+编写启动开关或补全循环。`prepareFirstView`、`prepareRemaining` 和 `bootstrapFirstFrame`
+公开开关删除。多视图首轮不使用单相机裁剪，精确 Surfel GI 使用完整场景域，避免离屏 donor 缺失。
+
+`prepare(scene)` 仍是显式完整就绪屏障：等待在途自动准备，排完 attached release 的剩余
+membership，准备全部 coarse Model、真实材质和匹配管线；即使当前 active 是 Bootstrap，
+也强制创建完整材质 owner，不复用简化快照，不依赖 caller 再 render 才能 resolve。
+它不承诺全部高精纹理/几何页及 VSM 页收敛，后者仍由 `whenSceneSettled` 的真实帧观察负责。
+
+默认渲染只在首次、单视图、不透明晴空物理环境、非诊断且无 GI 时允许简化光照。
+它不是完整材质画质：保留真实几何、纹理和精确 alpha coverage，使用
+物理太阳参数、BaseColor/Emissive；完整 BRDF、局部光源、IBL、AO、SSSR 和 VSM 延迟到完整档位。
+HDR authored 环境、透明/天气/GI 和显式 `prepare` 不进入此档位，但都共享按需准备和有界
+publication。HDR 保留真实 authored IBL 和背景，而不是把 HDR 环境替换成物理太阳。
+
+`attachAssetRelease(scene, source, { camera?, signal?, onMaterial? })` 把 CPU release attachment
+交给 Renderer 的场景生命周期。可选 camera 仅加速离线索引目录筛选；没有索引时挂接普通
+轻目录，后续相同渲染路径仍执行 view-first Model 准入和分片 GPU 准备。Loader 不持有 GPU，
+source 仍由调用者关闭；Renderer release 先取消并排空 advance、撤销 GPU/world 再 detach，
+失败、销毁、device loss/recovery 不悄悄删去剩余 membership。onMaterial 在每个材质首次
+GPU consumer 之前执行，示例不能在异步挂接 resolve 时假定全部材质已生成。
+
+完整档位与背景 publication 各按 immutable profile/hierarchy key 保留最多 4 个就绪记录，
+预热 replacement 不覆盖 active readiness；只有候选完整准备后才进入提交链。删除原型中
+“每准备一个候选就使 active 全管线重新进入等待”的门禁。流式错误进原有 refinement 状态；
+额外报告首个完整材质帧完成及首帧后提交间隔，不能用 loading 维护提交冒充场景首帧。
+
+### 三段收口：读取包络、完整档位与流式预算
+
+离线 locality 以 `空间组/资源类别/firstUseClass` 排列，不混放近邻首用和后续精化条目。
+首视图实际选中的依赖生成最大 1MiB 的物理包络（gap ≤64KiB、overfetch ≤12.5%）；第一个
+consumer 发起时读取整个包络，迟到 consumer 共享未完成请求或最多 16MiB 的 LRU。各自
+获得独立字节并仍由原 consumer 核验内容，最后一个 reader 取消才中止 fetch。优先级和缓存
+在首帧后随启动需求清空，不常驻细节流送。没有额外全量预取，不新增 Worker 或并发车道。
+
+Bootstrap 保留可见性、真实材质所需纹理、sky LUT、时域重建和 Present；不要求首帧编译完整档位
+的 AO、SSSR、IBL、VSM 或局部光工作。完整 Surface 准备后预热对应视图管线；旧画面仍提交，
+直到完整候选和效果门禁就绪才在普通帧原子切换。几何消费保持既有字节、页与生命周期约束；
+显式启动场景的后台行构造和已解码页 staging 使用约 2ms 软预算，并保留完整单页进展，接入
+上一帧间隔压力。不是硬实时预算：单页、同步 FrameGraph/编码、驱动编译和 GPU 完成仍可能超时。
+
+Cost Card：新增 CPU 16MiB 包络缓存（与既有 16MiB metadata 缓存和 16MiB 传输信用分开），
+命中需一次独立 copy；未命中可能读最多 12.5% 间隙，0% 复用时无请求净收益。首帧删除
+16B/像素 OpaqueDirectional 中间及其 producer、局部光工作与完整档位效果，本地不新增 GPU
+buffer/pass/submit；最终管线恢复这些原始产品。涉及的调度、缓存、FrameGraph gating 均是本地
+集成，复用原各 GPU 算法，没有引入新的近似 VSM 或移植。
+
+Bootstrap/full 属于不可变材质快照身份。后台构建按 CPU 时间片让步，GPU 管线异步准备；
+构建、取消、失败、重试、销毁均持有或释放自身候选。变更期间继续使用已提交快照，
+完整候选仅在普通帧提交后成为 active，旧快照按最后 reader fence 退休。
+切换使颜色与反射历史失效；Bootstrap 观察不能报告为 `view-settled` 或完整画质。
+升级失败须进入 refinement 错误并可显式重试，不能永久静默保留简化画面。
+
+IO 车道与 Dedicated Worker 分离：默认 8 个 range credit、最多 4 个解码 Worker，
+显式 Worker 上限为 8，临时/encoded/ready 字节信用保持原上界。release metadata 默认保留
+4 路 IO；本轮只有显式 startup-view 入口请求 8 路，避免更改普通示例默认行为。resident 纹理每读一个
+fragment 即交给有界 GPU recorder，禁止无字节推导地一次保留 16 个大 fragment。
+VSM 的 raster side 来自几何 work，不能仅按 authored 材质 side 删除变体。
+
+来源与成本：此轮是本地调度/生命周期修正，复用既有资产信用、原生材质编译器、方向光
+产品与 GPU 帧事务，没有引入新的外部算法。增加候选快照的着色档位比较、每视图一个
+着色档位状态和未完成升级的暂存统计；无新增 GPU buffer、独立提交或 GPU 可见性读回。
+运行时工作仍受实际 Model、program/bin 和现有页预算约束，不据此承诺首帧秒数或零长任务。
+
 > 后续方向更新（2026-10-17）：本文保留本模块已实现合同与原验证结果；正文中的“下一模块/Local Probes边界”仅指当时停止点。当前模块由workstream导航至[Surface Cache GI设计](../design/eengine-surface-cache-gi-2026-10.md)与[执行](../implementation/eengine-surface-cache-gi-execution-2026-10.md)，不再据旧停止点启动传统GI路线。
 
 ## 1. 本轮决定
+
+### 2026-11-15 Bistro 启动资产索引与读取调度单元
+
+本单元只为显式启用 startup-view 的 Bistro cooked release 增加离线启动索引：按 cell block
+写入保守世界 AABB、模型/几何/纹理依赖和物理 locator，并以空间 locality 重新排列 shard。
+首视图由 cooked-asset-worker 校验索引 hash、场景身份和容量后选择完整 block；主线程只安装
+已认证 locator、按 3ms 时间片让步并把实际需求交给共享 range scheduler。scheduler 以 1MiB
+物理合并、4KiB gap、12.5% overfetch 和 16MiB 总/8 路 encoded credit 背压；取消只撤销
+对应逻辑 reader，最后一个 reader 取消才终止物理 fetch。未启用 startup 的示例仍走原始
+locator/read path，不改变默认 ownership。
+
+该单元不把 payload 全部预取到内存，也不把 GPU 或 OffscreenCanvas 移到 Worker；Worker
+只做 hash/JSON/frustum 规划，GPU 上传和渲染仍由原有 renderer owner 完成。质量合同保持完整
+材质、VSM 与最终纹理，首视图允许之后渐进补全。中间 Bistro 采样（开发 HTTP/1.1）首帧
+15.7--18.7s、完整 Surface 与当前纹理需求 28.7--35.3s；不同运行有明显波动，不是同条件
+对照提速或 10s 资格结论。首帧后仍观察到 50--80ms 长任务，因此后续必须继续拆分几何/材质 CPU publication，
+不能以“有 RAF”宣称无卡顿。
+
+最终同步画布 aspect 后的 Bistro 样本：882/1301 block 首视图选中，firstUseful 21.69s
+（navigation 首帧 22.47s）、完整 Surface 与纹理需求 36.25s、navigation view-settled
+57.51s；首帧后 9 个 50--56ms 长任务。该结果没有证明速度收益，也没有满足 10 秒和
+无长任务目标。共享 scheduler 最终 5448 logical/5377 physical，物理合并仅约 1.3%，说明
+跨 source 请求到达时间/相邻度仍不足；不能将离线 locality 名称等同于有效批量 IO。
+
+Cost Card（Local 集成）：复用现有 `imageRanges`、`CookedAssetCredit`、Worker pool、
+`activateCellBlocks` 和不可变 release publisher，不引入外部渲染算法。新增 Bistro 索引
+2,855,143B/一次 GET；保留 metadata cache 最多 16MiB、transport 输入加独立结果 copy
+最多 16MiB/8 个物理请求、总 logical frontier 最多 4096，每次排序最多 256 项。
+索引最多 65536 block/locator、1M dependency edges，Worker 峰值估计按输入 12 倍占信用；
+JS 对象、structured clone 与浏览器内部存储另计，不冒称 RSS 上限。payload 总量仍为
+660,557,355B，没有删 mip、几何或阴影。GPU 新增 bytes、ALU、samples、atomic、barrier、
+dispatch、pipeline 和独立 submit 均为 0。0% 可剔除需求时增加索引/规划成本；50%/100%
+收益仅可能来自未选中的独有依赖及当批可合并 IO，共享纹理/几何不会按比例缩小；若省下的
+读取/解析不足以覆盖索引成本就不盈利，不声称恒定比例提速。
 
 源码起点为 `30292e0e`。设计形成后，用户于2026-10-15依次授权INIT-1、INIT-2和INIT-3实施；实施与详细状态唯一入口为[执行计划](../implementation/eengine-initialization-scheduling-execution-2026-10.md)。这是功能路线中插入的一次真实可用性修复，不启动延期的全 Renderer 性能资格，也不启动 Local Probes、VT 或其他效果。
 

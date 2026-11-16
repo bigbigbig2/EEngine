@@ -6,7 +6,11 @@ import { PerspectiveCamera } from "../../.test-dist/camera/PerspectiveCamera.js"
 import { evaluationImageKernels } from "./texture-fixture.mjs";
 
 /** Three real primitives through Cooked Scene Release -> normal Renderer. */
-export async function runPineForestMaterialReleaseGpu() {
+export async function runPineForestMaterialReleaseUnshadowedGpu() {
+  return runPineForestMaterialReleaseGpu(undefined, { shadows: false });
+}
+
+export async function runPineForestMaterialReleaseGpu(_device, { shadows = true } = {}) {
   const root = "/.local/pine-forest/cooked-material-pilot-v2/";
   const source = await loadAssetRelease(root + "release.json");
   const metadata = await (await fetch(root + "source-metadata.json")).json();
@@ -14,13 +18,15 @@ export async function runPineForestMaterialReleaseGpu() {
   scene.physical_environment.setSource("none");
   scene.physical_environment.setSolarEnabled(true);
   const renderer = new Renderer({ imageTextureKernels: await evaluationImageKernels(),
-    autoExposure: false, fixedExposure: 4, enableVsm: true, enablePhysicalEnvironment: true,
+    materialQuality: "Reference",
+    autoExposure: false, fixedExposure: 4, enableVsm: shadows, enablePhysicalEnvironment: true,
     ambientOcclusion: { enabled: false }, screenSpaceReflections: { enabled: false }, surfelGi: { enabled: false } });
   let attachment, target;
   try {
     attachment = await source.attach(scene);
     assert.equal(attachment.placements, 3);
     await renderer.initialize({ context: new OffscreenCanvas(512, 512).getContext("webgpu") });
+    renderer.shadowVisibilityEnabled = shadows;
     renderer.device.addEventListener("uncapturederror", event => errors.push(event.error.message));
     renderer.resize(512, 512);
     renderer.fsr3_enabled = false; renderer.bloom_enabled = false; renderer.temporal_jitter_enabled = false;
@@ -83,7 +89,7 @@ export async function runPineForestMaterialReleaseGpu() {
     attachment.detach();
     await renderer.releaseScene(scene);
     assert.deepEqual(errors, []);
-    return { placements: 3, results, images, evidence,
+    return { placements: 3, shadows, materialQuality: renderer.graphics.materialQuality, results, images, evidence,
       scope: "Actual Cooked Scene/Material/Image/Geometry products and native pixels; qualitative prototype check, not full forest performance" };
   } finally {
     attachment?.detach();

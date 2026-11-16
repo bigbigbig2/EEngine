@@ -4,7 +4,7 @@ import {
   cloudBindingsWgsl,
   CLOUD_TRANSPORT_WGSL,
   CLOUD_DENSITY_WGSL,
-  CLOUD_LIGHTING_WGSL,
+  CLOUD_LIGHTING_WGSL
 } from "./clouds.js";
 import { CLOUD_PREFIX_QUERY_WGSL } from "../render/environment/CloudView.js";
 import { cloudLayoutEntries } from "../render/environment/CloudResources.js";
@@ -37,16 +37,16 @@ export const NATIVE_OIT_TARGETS: readonly GPUColorTargetState[] = [
     format: "rgba32float",
     blend: {
       color: { srcFactor: "one", dstFactor: "one", operation: "add" },
-      alpha: { srcFactor: "one", dstFactor: "one", operation: "add" },
-    },
+      alpha: { srcFactor: "one", dstFactor: "one", operation: "add" }
+    }
   },
   {
     format: "r32float",
     blend: {
       color: { srcFactor: "zero", dstFactor: "one-minus-src", operation: "add" },
-      alpha: { srcFactor: "zero", dstFactor: "one", operation: "add" },
-    },
-  },
+      alpha: { srcFactor: "zero", dstFactor: "one", operation: "add" }
+    }
+  }
 ];
 
 export const NATIVE_OIT_LAYER_COUNT = 4;
@@ -72,9 +72,9 @@ export const NATIVE_LAYERED_OIT_TARGETS: readonly GPUColorTargetState[] = [
     format: "rgba16float",
     blend: {
       color: { srcFactor: "one", dstFactor: "one", operation: "add" },
-      alpha: { srcFactor: "one", dstFactor: "one", operation: "add" },
-    },
-  },
+      alpha: { srcFactor: "one", dstFactor: "one", operation: "add" }
+    }
+  }
 ];
 
 export function nativeTransparencyDescriptor(
@@ -87,7 +87,7 @@ export function nativeTransparencyDescriptor(
     layers: "insert" | "shade" | "temporal";
     clouds?: boolean;
     provoking?: boolean;
-  },
+  }
 ): AppearanceRenderDescriptor {
   const shading = {
     compact: false,
@@ -96,22 +96,23 @@ export function nativeTransparencyDescriptor(
     finalPixel: false,
     vsmFilter: profile.vsmFilter,
     physicalSun: profile.physical && !profile.unlit,
+    forward: true,
     clouds: profile.clouds,
     ambientOcclusion: "off" as const,
     reflections: "off" as const,
-    costSlice: "G" as const,
+    costSlice: "G" as const
   };
   // Explicit forward specialization reuses eager Sun and complete material math,
   // without compute diagnostic, screen AO/GI, SSSR or temporal side effects.
   const shared = nativeSurfaceShadingWgsl(program, { ...shading, forward: true });
   const layout = nativeSurfaceBindingGroups([], shading)[1]!
-    .filter((entry) => !profile.clouds || entry.binding < 21)
+    .filter((entry) => entry.binding !== 14 && entry.binding !== 20 && (!profile.clouds || entry.binding < 21))
     .map((entry) => ({
       ...entry,
       visibility: GPUShaderStage.FRAGMENT,
       ...(entry.buffer?.type === "storage"
         ? { buffer: { ...entry.buffer, type: "read-only-storage" as const } }
-        : {}),
+        : {})
     }));
   const physicalBindings: GPUBindGroupLayoutEntry[] = profile.physical
     ? [
@@ -120,11 +121,11 @@ export function nativeTransparencyDescriptor(
           visibility: 2,
           texture: {
             sampleType: "float" as const,
-            viewDimension: binding === 14 ? ("2d" as const) : ("3d" as const),
-          },
+            viewDimension: binding === 14 ? ("2d" as const) : ("3d" as const)
+          }
         })),
         { binding: 20, visibility: 2, sampler: { type: "filtering" } },
-        ...(profile.unlit ? [{ binding: 12, visibility: 2, buffer: { type: "uniform" as const } }] : []),
+        ...(profile.unlit ? [{ binding: 12, visibility: 2, buffer: { type: "uniform" as const } }] : [])
       ]
     : [];
   const scalar = (name: string, fallback: string): string =>
@@ -140,9 +141,9 @@ export function nativeTransparencyDescriptor(
             ...cloudLayoutEntries(21, 2),
             { binding: 28, visibility: 2, buffer: { type: "uniform" as const } },
             { binding: 29, visibility: 2, buffer: { type: "read-only-storage" as const } },
-            { binding: 30, visibility: 2, buffer: { type: "read-only-storage" as const } },
+            { binding: 30, visibility: 2, buffer: { type: "read-only-storage" as const } }
           ]
-        : []),
+        : [])
     ],
     geometryLayout: [
       { binding: 13, visibility: 2, texture: { sampleType: "depth" } },
@@ -155,10 +156,10 @@ export function nativeTransparencyDescriptor(
           binding: 15,
           visibility: 2,
           buffer: {
-            type: profile.layers === "insert" ? ("storage" as const) : ("read-only-storage" as const),
-          },
-        },
-      ],
+            type: profile.layers === "insert" ? ("storage" as const) : ("read-only-storage" as const)
+          }
+        }
+      ]
     ],
     declarations: /* wgsl */ `
 struct NativeForwardSettings { camera_position_exposure: vec4f, view_matrix: mat4x4f }
@@ -169,10 +170,10 @@ ${
   profile.physical && profile.layers !== "insert"
     ? `
 ${profile.unlit ? ATMOSPHERE_RUNTIME_WGSL + "@group(1) @binding(12) var<uniform> native_physical_sun: PhysicalEnvironmentParameters;" : ""}
-@group(1) @binding(14) var air_transmittance: texture_2d<f32>;
+${profile.unlit ? "@group(1) @binding(14) var air_transmittance: texture_2d<f32>;" : ""}
 @group(1) @binding(18) var air_scattering: texture_3d<f32>;
 @group(1) @binding(19) var air_higher: texture_3d<f32>;
-@group(1) @binding(20) var air_sampler: sampler;
+${profile.unlit ? "@group(1) @binding(20) var air_sampler: sampler;" : ""}
 `
     : ""
 }
@@ -266,8 +267,7 @@ ${
       : `
   let basis = mat3x3f(tangent, cross(normal, tangent) * fragment.tangent.w, normal);
   let resolved_position = position;
-  let resolved = NativeForwardReceiver(fragment.flags);
-  let corners = NativeForwardPlane(vec4f(geometric, 0.0));
+    let resolved = NativeForwardReceiver(fragment.flags, vec4f(geometric, 0.0));
   var sun_visibility = 1.0;
   ${
     profile.physical
@@ -322,17 +322,16 @@ ${shared.material}
   return NativeOitOutput(vec4f(radiance * alpha, alpha) * weight, alpha, vec4f(0.0));
 `
 }
-`,
+`
   });
   return {
     source:
       shader.source.replace(
         "-> NativeOitOutput {",
-        profile.layers !== "shade" ? "-> @location(0) NativeOitOutput {" : "-> NativeOitOutput {",
+        profile.layers !== "shade" ? "-> @location(0) NativeOitOutput {" : "-> NativeOitOutput {"
       ) +
       `
-struct NativeForwardReceiver { flags: u32 }
-struct NativeForwardPlane { world_plane: vec4f }
+struct NativeForwardReceiver { flags: u32, world_plane: vec4f, }
 `,
     groups: shader.groups,
     vertexEntryPoint: shader.vertexEntryPoint,
@@ -343,6 +342,6 @@ struct NativeForwardPlane { world_plane: vec4f }
         ? [{ format: "rgba32float" }]
         : profile.layers === "insert"
           ? [{ format: "rgba16float", writeMask: 0 }]
-          : NATIVE_LAYERED_OIT_TARGETS,
+          : NATIVE_LAYERED_OIT_TARGETS
   };
 }

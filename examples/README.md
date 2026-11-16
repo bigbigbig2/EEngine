@@ -19,6 +19,8 @@ examples/
 
 ## 当前示例
 
+示例相机默认视野角统一45°。
+
 | 示例 | 内容 | 独立命令 | 端口 |
 | --- | --- | --- | --- |
 | `integrated/zorah-virtual-geometry` | 完整公开 Zorah v2（含山体）：16.27 亿唯一源面、16988 个原始节点；SSE 2、基础双方向光、WASD 漫游 | `yarn demo:zorah` | 5186 |
@@ -40,9 +42,19 @@ examples/
 
 ## 共享参数面板
 
-全部运行时示例统一使用 Tweakpane 的紧凑半透明面板。各示例的 `panel.ts` 只声明分组、控件和默认编辑值，公共样式、状态回读、刷新与销毁由 `shared/` 复用；Surfel GI 直接组合相同 host。详细诊断折叠时不采集完整报告，面板折叠或页面进入后台时停止刷新。引擎 DevTools 独立保留诊断与 Views，不放效果调参。
+17 个运行时示例统一使用 Tweakpane 的紧凑半透明面板，顶层固定为“场景、相机、画面输出、光照与环境、渲染效果、几何与可见性、诊断与资源”。共享模块提供完整 VSM / XeGTAO / SSSR / Surfel GI 参数与预设恢复，示例保留当前启动效果、专属操作与机位；未接入模块不生成无效控件。详细诊断折叠时不采集完整报告，面板折叠或页面进入后台时停止刷新。引擎 DevTools 独立保留诊断与 Views，不放效果调参。
 
 新增示例与参数的接入约定见 [共享面板说明](shared/debug-panel.md)。`integrated/xegtao-lab` 也接入同一面板，继续使用完整 Dungeon 资产。
+
+## 共享加载界面
+
+17 个示例使用全视口银白加载界面，无顶部品牌与场景文字。中央填充条与百分比表示“已完成启动阶段 / 本次需要的启动阶段”，以真实任务完成事件推进，不是下载字节比例或剩余时间估计，不按计时器自动增长。标题与说明采用较大的中文系统字体。GPU 首张场景画面完成即表示启动就绪，进度到 100% 并淡出，包括既有 bootstrap 快速首帧。完整材质、纹理、几何和阴影的后续细化继续由原渲染循环推进，`view-settled`、容量受限或后台编译均不得成为新增的全屏启动前置。百分比终点表示首帧启动完成，不表示全部资产驻留或画质收敛。GI / AO / SSSR 的历史收敛不由此宣称。
+
+示例在启动前创建 `ExampleLoadingScreen`，通过 `initialize`、`prepare` 和 `task(stage, detail, callback)` 记录真实操作。离线 `loadCookedScene` 复用已登记会话；Raw GLB 与 HDR 使用各自 Promise 边界。Loader 失败入口调用 `fail(error)`，释放调用 `cancel()`；失败后的清理保留错误界面，页面离开则解除计时器与监听。Forest 在选择模型前明确等待输入。UI 不增加 GPU submit/readback，不更改资源预算、效果设置或加载顺序。
+
+定向检查：`node --test tests/loading-state.test.mjs`；真实浏览器检查：`node tests/loading-screen-browser.mjs`（默认示例服务 `http://127.0.0.1:5199`，可通过 `EENGINE_EXAMPLES_URL` 指定）。视觉参考为用户提供的 `eengine.html`；本地 CSS 重新实现布局，不依赖其 Tailwind CDN、远程字体或模拟计时脚本。
+
+2026-11-15 验证：全库 TypeScript、Hello Cube 生产构建、16 项相关定向测试与四项加载界面浏览器回归通过；另检查 HDR、GI、VT Terrain、Sponza、Bistro、Dungeon 的首帧退出。Weather 本机资产报 `geometry requires OEGPACK V6.0; recook source`，已确认错误可见，未记为正常加载通过；Zorah 完整资产与 Forest 模型加载未在本轮额外运行。截图及检查结果保存在 `.local/loading-screen/`，不代表整 Renderer 画质或性能资格。
 
 ## 运行
 

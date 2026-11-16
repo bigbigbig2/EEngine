@@ -43,6 +43,18 @@ test("VT FrameGraph admits the complete image format set and rejects impossible 
   }
 });
 
+test("explicit bootstrap omits shadow/directional/AO/reflection products without changing full demand", () => {
+  const bootstrap = buildFrameProgram({ ...scene, bootstrapShading: true, aoProfile: "off",
+    reflectionProfile: "off", shadowProfile: "shadow-disabled" });
+  for (const product of ["opaque-directional", "shadow-demand", "shadow-sampling"]) {
+    assert.equal(bootstrap.products.includes(product), false);
+  }
+  const full = buildFrameProgram({ ...scene, shadowProfile: "vsm-directional-high" });
+  assert.ok(full.products.includes("opaque-directional"));
+  assert.ok(full.products.includes("shadow-demand"));
+  assert.notEqual(bootstrap.key, full.key);
+});
+
 test("native material and VT diagnostics consume the actual Surface before reconstruction", () => {
   for (const debugView of ["base-color", "shading-normal", "roughness", "vt-wanted-mip", "vt-actual-mip", "vt-fallback", "vt-fallback-overlay", "vt-pages", "vt-page-overlay"]) {
     const program = buildFrameProgram({ ...scene, debugView });
@@ -350,7 +362,7 @@ test("Frame Program lowering wires owner resource contracts through Present", ()
   };
   const camera = {};
   const temporalSeed = {
-    frame: { seed: resource, response: resource, identity: resource, previousIdentity: resource },
+    frame: { seed: resource, response: resource, identity: resource, previousIdentity: resource, viewBuffer: resource },
     assertPreparedFrame() {},
     importProducts(graph, bind) {
       const imported = (name) =>
@@ -597,6 +609,7 @@ test("Frame Program lowering wires owner resource contracts through Present", ()
     dump.executablePassOrder.map((id) => dump.passes[id].name),
     [
       "test/Visibility",
+      "NativeExecutionTiles/classify and publish",
       "NativeSurface/native opaque",
       "test/Seed classification",
       "test/FSR3",
@@ -656,6 +669,7 @@ test("Frame Program lowering wires owner resource contracts through Present", ()
     withEnvironment.executablePassOrder.map((id) => withEnvironment.passes[id].name),
     [
       "test/Visibility",
+      "NativeExecutionTiles/classify and publish",
       "NativeSurface/native opaque",
       "test/Seed classification",
       "test/Environment Resolve",

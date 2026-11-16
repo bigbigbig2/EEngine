@@ -3,6 +3,11 @@ import { packXeGtaoPreparation } from "../../.test-dist/render/ao/XeGtaoPreparat
 import { packNativeTemporalSeedView } from "../../.test-dist/gpu/FinalPixelAbi.js";
 import { packGpuInstanceRecord } from "../../.test-dist/gpu/GpuInstanceAbi.js";
 import { PerspectiveCamera } from "../../.test-dist/camera/PerspectiveCamera.js";
+import { VIEW_GEOMETRY_CONTROL_BYTES, VIEW_CLUSTER_REF_BYTES } from "../../.test-dist/gpu/ViewGeometryAbi.js";
+import { encodeVisibilityKey } from "../../.test-dist/gpu/GpuVisibilityKeyAbi.js";
+import { GPU_FRAME_INSTANCE_STRIDE } from "../../.test-dist/gpu/GpuFrameInstanceAbi.js";
+import { VIEW_GEOMETRY_INSTANCES_WGSL } from "../../.test-dist/shaders/view_geometry_instances.js";
+import { PACKED_CAMERA_TYPE } from "../../.test-dist/shaders/packed_camera.js";
 import { encodeFloat16, decodeFloat16 } from "../../.test-dist/core/Float16.js";
 const check = (condition, message) => {
   if (!condition) throw new Error(message);
@@ -49,15 +54,13 @@ export async function runXeGtaoTemporalGpu(device) {
       noiseIndex: 1
     })
   );
-  const viewBytes = new Uint8Array(416);
-  viewBytes.set(
-    packNativeTemporalSeedView(8, 8, true, [
+  const viewBytes = new Uint8Array(144);
+  const seedViewBytes = packNativeTemporalSeedView(8, 8, true, [
       camera.projectionMatrixInverse ?? camera.projection_matrix_inverse ?? identity,
       identity,
       identity,
       camera.projectionMatrix
-    ])
-  );
+  ]);
   // Use the analytical inverse infinite reverse-Z projection.
   const projection = camera.projectionMatrix,
     inverse = new Float32Array(16);
@@ -65,11 +68,12 @@ export async function runXeGtaoTemporalGpu(device) {
   inverse[5] = 1 / projection[5];
   inverse[11] = 1 / projection[14];
   inverse[14] = -1;
-  new Float32Array(viewBytes.buffer).set(inverse, 0);
-  new Uint32Array(viewBytes.buffer)[68] = 1;
-  new Float32Array(viewBytes.buffer).set(inverse, 72);
-  new Float32Array(viewBytes.buffer).set(identity, 88);
+  new Float32Array(seedViewBytes.buffer).set(inverse, 0);
+  new Uint32Array(viewBytes.buffer)[0] = 1;
+  new Float32Array(viewBytes.buffer).set(inverse, 4);
+  new Float32Array(viewBytes.buffer).set(identity, 20);
   const view = buffer("AO view", viewBytes);
+  const seedView = buffer("shared Seed view", seedViewBytes);
   const scalar = new Uint16Array(16).fill(encodeFloat16(0.5));
   const signal = tex("current", "r16float", scalar, 2);
   const floatBits = (v) => {
@@ -96,13 +100,17 @@ export async function runXeGtaoTemporalGpu(device) {
     prior = tex("prior", "rgba16float", old, 8);
   const visibility = device.createTexture({
     size: [8, 8],
-    format: "r32uint",
+    format: "rg32uint",
     usage: GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_DST
   });
   resources.push(visibility);
-  device.queue.writeTexture({ texture: visibility }, new Uint32Array(64), { bytesPerRow: 32 }, [8, 8]);
-  const queueWords = new Uint32Array(14);
-  queueWords.set([1, 1, 0, 1, 0, 1, 0, 0, 0, 1, 0, 0, 0, 0]);
+  const visibilityWords = new Uint32Array(128);
+  for (let index = 0; index < 64; index++) {
+    visibilityWords.set(encodeVisibilityKey(0, 1, 0), index * 2);
+  }
+  device.queue.writeTexture({ texture: visibility }, visibilityWords, { bytesPerRow: 64 }, [8, 8]);
+  const queueWords = new Uint32Array((VIEW_GEOMETRY_CONTROL_BYTES + VIEW_CLUSTER_REF_BYTES) / 4);
+  queueWords.set([1, 0, 1]);
   const work = buffer("work", queueWords, GPUBufferUsage.STORAGE);
   const instanceBytes = packGpuInstanceRecord({
     geometryRecordIndex: 1,
@@ -118,6 +126,18 @@ export async function runXeGtaoTemporalGpu(device) {
     previousObjectToWorld: identity
   });
   const instances = buffer("instances", instanceBytes, GPUBufferUsage.STORAGE);
+  const frameInstances = buffer("frame instances", new Uint8Array(GPU_FRAME_INSTANCE_STRIDE),
+    GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_SRC);
+  const cameraData = new Float32Array(PACKED_CAMERA_TYPE.size / 4);
+  cameraData.set(identity, 96);
+  const instanceCamera = buffer("instance camera", cameraData);
+  const instanceSettings = buffer("instance settings", new Uint32Array([1, 1, 0, 0]));
+  const instanceSlots = buffer("instance slots", new Uint32Array([0]), GPUBufferUsage.STORAGE);
+  const instancePipeline = await device.createComputePipelineAsync({ layout: "auto",
+    compute: { module: device.createShaderModule({ code: VIEW_GEOMETRY_INSTANCES_WGSL }), entryPoint: "main" } });
+  const instanceGroup = device.createBindGroup({ layout: instancePipeline.getBindGroupLayout(0),
+    entries: [instanceCamera, instanceSettings, instances, instanceSlots, frameInstances].map((value, binding) =>
+      ({ binding, resource: { buffer: value } })) });
   const output = tex("output", "rgba16float", null, 8),
     outputGuide = tex("output guide", "rgba32uint", null, 16),
     outputIdentity = tex("output identity", "rgba32uint", null, 16);
@@ -134,17 +154,18 @@ export async function runXeGtaoTemporalGpu(device) {
     priorIdentity,
     visibility,
     work,
-    instances,
+    frameInstances,
     view,
     output,
     outputGuide,
-    outputIdentity
+    outputIdentity,
+    seedView
   ];
   const group = device.createBindGroup({
     layout: pipeline.getBindGroupLayout(0),
     entries: bindings.map((r, binding) => ({
       binding,
-      resource: [0, 7, 8, 9].includes(binding) ? { buffer: r } : r.createView()
+      resource: [0, 7, 8, 9, 13].includes(binding) ? { buffer: r } : r.createView()
     }))
   });
   const run = async (name) => {
@@ -154,6 +175,11 @@ export async function runXeGtaoTemporalGpu(device) {
     });
     resources.push(read);
     const command = device.createCommandEncoder();
+    const prepare = command.beginComputePass();
+    prepare.setPipeline(instancePipeline);
+    prepare.setBindGroup(0, instanceGroup);
+    prepare.dispatchWorkgroups(1);
+    prepare.end();
     const pass = command.beginComputePass();
     pass.setPipeline(pipeline);
     pass.setBindGroup(0, group);
@@ -212,7 +238,22 @@ export async function runXeGtaoTemporalGpu(device) {
     value = await run("translated-instance-motion");
     check(value[2] > 1, "rigid motion reprojects actual prior surface");
     device.queue.writeBuffer(instances, 0, instanceBytes);
-    new Uint32Array(viewBytes.buffer)[68] = 0;
+    for (const [name, previous] of [
+      ["nonuniform-shear-motion", new Float32Array([2, 0, 0, 0, 0.3, 0.5, 0, 0, 0.2, 0.1, 1.5, 0, 0, 0, 2, 1])],
+      ["mirrored-motion", new Float32Array([-1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1])]
+    ]) {
+      const record = packGpuInstanceRecord({
+        geometryRecordIndex: 1, geometryGeneration: 3, instanceLifetimeGeneration: 7,
+        materialHandle: 1, flags: 1, debugId: 0, boundsSphere: [0, 0, 0, 1],
+        boundsMin: [-1, -1, -1], boundsMax: [1, 1, 1],
+        currentObjectToWorld: identity, previousObjectToWorld: previous
+      });
+      device.queue.writeBuffer(instances, 0, record);
+      value = await run(name);
+      check(value[2] > 1, name + " preserves the existing planar history contract");
+    }
+    device.queue.writeBuffer(instances, 0, instanceBytes);
+    new Uint32Array(viewBytes.buffer)[0] = 0;
     device.queue.writeBuffer(view, 0, viewBytes);
     value = await run("reset-does-not-read-history");
     check(value[2] === 1 && value[0] === 0.5, "explicit reset neutralizes old role");

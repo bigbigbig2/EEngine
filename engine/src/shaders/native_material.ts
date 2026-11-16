@@ -1,12 +1,18 @@
 import type {
   CompiledAppearanceGraph,
-  CompiledAppearanceInput,
+  CompiledAppearanceInput
 } from "../material/AppearanceGraphCompiler.js";
 import { APPEARANCE_DEPENDENCY as DEPENDENCY } from "../material/AppearanceGraphCompiler.js";
 import { operationWgsl } from "./appearance_operations.js";
 import { APPEARANCE_NORMAL_FILTER_WGSL } from "./appearance_normal_filter.js";
+import {
+  NATIVE_MATERIAL_RECIPE_VERSION,
+  nativeMaterialRecipe,
+  type NativeMaterialRecipe
+} from "../material/NativeMaterialRecipe.js";
 
 export interface NativeMaterialProgram {
+  readonly recipe?: NativeMaterialRecipe;
   readonly virtualTextures?: boolean;
   readonly virtualTextureScreenPriority?: boolean;
   readonly source: string;
@@ -19,6 +25,7 @@ export interface NativeMaterialProgram {
   readonly outputs: Readonly<Record<string, readonly number[]>>;
   readonly outputCount: number;
   readonly inputCount: number;
+  readonly inputPointCounts: readonly number[];
   readonly inputs: readonly CompiledAppearanceInput[];
   readonly textureQueries: readonly number[];
   readonly productQueries: readonly number[];
@@ -106,6 +113,7 @@ export function lowerNativeMaterial(program: CompiledAppearanceGraph): NativeMat
   const productQueries = Array<number>(program.productReads?.length ?? 0).fill(0);
   const sampleTransformSlots = Array<number>(program.samples.length).fill(-1);
   const inputSlots = new Map(program.inputs.map((input, slot) => [input.name, slot]));
+  const inputPointCounts = Array<number>(program.inputs.length).fill(1);
   const spatial = DEPENDENCY.Surface | DEPENDENCY.Geometry | DEPENDENCY.View | DEPENDENCY.Nonlocal;
   const points = (ref: number): number =>
     neighbors[ref] && (program.instructions[ref]!.dependency & spatial) !== 0 ? 3 : 1;
@@ -120,7 +128,7 @@ export function lowerNativeMaterial(program: CompiledAppearanceGraph): NativeMat
     // A query shared by several channels must meet their complete neighbor demand.
     return program.instructions.some(
       (node, ref) =>
-        (kind === "texture" ? node.sample === index : node.product === index) && points(ref) === 3,
+        (kind === "texture" ? node.sample === index : node.product === index) && points(ref) === 3
     )
       ? 3
       : 1;
@@ -129,7 +137,7 @@ export function lowerNativeMaterial(program: CompiledAppearanceGraph): NativeMat
     kind: "sample" | "product",
     index: number,
     uv: readonly [number, number],
-    pointCount: number,
+    pointCount: number
   ): string[] => {
     const prefix = `${kind}_${index}`;
     const coordinate = (point: number): string =>
@@ -145,7 +153,7 @@ export function lowerNativeMaterial(program: CompiledAppearanceGraph): NativeMat
         ...binding.offset,
         ...binding.scale,
         Math.fround(Math.cos(binding.rotation)),
-        Math.fround(Math.sin(binding.rotation)),
+        Math.fround(Math.sin(binding.rotation))
       ];
       const fields = components.map(loadConstant);
       lines.push(`  let ${prefix}_offset = vec2f(${fields[0]}, ${fields[1]});`);
@@ -157,7 +165,7 @@ export function lowerNativeMaterial(program: CompiledAppearanceGraph): NativeMat
     return Array.from({ length: pointCount }, (_, point) => {
       const name = `${prefix}_${point}`;
       lines.push(
-        `  let ${name} = native_material_${kind}_${index}(material_base, ${transform(coordinate(point), true)}, ${transform(`${prefix}_dx`, false)}, ${transform(`${prefix}_dy`, false)});`,
+        `  let ${name} = native_material_${kind}_${index}(material_base, ${transform(coordinate(point), true)}, ${transform(`${prefix}_dx`, false)}, ${transform(`${prefix}_dy`, false)});`
       );
       return name;
     });
@@ -171,7 +179,7 @@ export function lowerNativeMaterial(program: CompiledAppearanceGraph): NativeMat
           slot: constants.length,
           channel: node.channel!,
           low: node.range!.low,
-          high: node.range!.high,
+          high: node.range!.high
         });
       }
       const name = `n_${ref}_0`;
@@ -199,7 +207,7 @@ export function lowerNativeMaterial(program: CompiledAppearanceGraph): NativeMat
       if (!products.has(index)) {
         if (read.field.constant !== undefined) {
           const components = Array.from({ length: 4 }, (_, channel) =>
-            channel < read.field.width ? loadConstant(read.field.constant![channel]!) : "0.0",
+            channel < read.field.width ? loadConstant(read.field.constant![channel]!) : "0.0"
           );
           const name = `product_${index}_0`;
           lines.push(`  let ${name} = vec4f(${components.join(", ")});`);
@@ -218,7 +226,7 @@ export function lowerNativeMaterial(program: CompiledAppearanceGraph): NativeMat
               const name = `normal_${index}_${point}`;
               lines.push(`  let ${name} = appearance_decode_normal_moment(${product}.xyz);`);
               return name;
-            }),
+            })
           );
         }
         expressions.push(
@@ -229,8 +237,8 @@ export function lowerNativeMaterial(program: CompiledAppearanceGraph): NativeMat
                 ? `${name}.normal.${"xyz"[node.channel!]}`
                 : node.channel === 3
                   ? `${name}.roughness`
-                  : `f32(${name}.direction_valid)`,
-            ),
+                  : `f32(${name}.direction_valid)`
+            )
         );
       } else {
         expressions.push(products.get(index)!.map((name) => `${name}.${"rgba"[node.channel!]}`));
@@ -245,12 +253,16 @@ export function lowerNativeMaterial(program: CompiledAppearanceGraph): NativeMat
             ? `inputs.${["center", "x", "y"][point]}[${inputSlots.get(node.input!)}].${"xyzw"[node.channel!]}`
             : operationWgsl(
                 node.op!,
-                node.args.map((arg) => expression(arg, point)),
+                node.args.map((arg) => expression(arg, point))
               );
         lines.push(`  let ${name}: f32 = ${value};`);
         return name;
-      }),
+      })
     );
+    if (node.kind === "input") {
+      const slot = inputSlots.get(node.input!)!;
+      inputPointCounts[slot] = Math.max(inputPointCounts[slot]!, points(ref));
+    }
   }
   const outputs: Record<string, readonly number[]> = Object.create(null);
   const result: string[] = [];
@@ -260,7 +272,7 @@ export function lowerNativeMaterial(program: CompiledAppearanceGraph): NativeMat
         const slot = result.length;
         result.push(expression(ref, 0));
         return slot;
-      }),
+      })
     );
   }
   const inputCount = Math.max(program.inputs.length, 1);
@@ -281,34 +293,39 @@ ${lines.join("\n")}
   return array<f32, ${width}>(${result.length ? result.join(", ") : "0.0"});
 }
 `;
+  const recipe = nativeMaterialRecipe(program);
   const key = JSON.stringify([
     source,
     program.inputs.map((input) => [input.name, input.width, input.domain]),
     program.samples.map((sample) => [sample.binding.decode, sample.readMask]),
     program.productReads?.map((read) => [read.field.width, read.field.format, read.uv === null]) ?? [],
     outputs,
+    NATIVE_MATERIAL_RECIPE_VERSION,
+    recipe
   ]);
   const lowered: NativeMaterialProgram = Object.freeze({
+    recipe,
     source,
     key,
     constants: Object.freeze(constants),
     outputs: Object.freeze(outputs),
     outputCount: result.length,
     inputCount: program.inputs.length,
+    inputPointCounts: Object.freeze(inputPointCounts),
     inputs: program.inputs,
     parameterSlots: Object.freeze(
       Object.fromEntries(
         Object.entries(parameterSlots).map(([name, slots]) => [
           name,
-          Object.freeze(slots.map((slot) => Object.freeze(slot))),
-        ]),
-      ),
+          Object.freeze(slots.map((slot) => Object.freeze(slot)))
+        ])
+      )
     ),
     textureQueries: Object.freeze(textureQueries),
     productQueries: Object.freeze(productQueries),
     sampleTransformSlots: Object.freeze(sampleTransformSlots),
     dependencies: Object.freeze(program.instructions.map((node) => node.dependency)),
-    frequencies: Object.freeze(program.instructions.map((node) => nativeFrequency(node.dependency))),
+    frequencies: Object.freeze(program.instructions.map((node) => nativeFrequency(node.dependency)))
   });
   if (Object.isFrozen(program)) {
     compiledPrograms.set(program, lowered);
@@ -320,13 +337,13 @@ ${lines.join("\n")}
  * This is a CPU publication snapshot, not a second GPU uniform store. Every live dynamic input is required. */
 export function nativeMaterialDynamicInputs(
   program: NativeMaterialProgram,
-  inputs: Readonly<Record<string, readonly number[]>>,
+  inputs: Readonly<Record<string, readonly number[]>>
 ): Float32Array<ArrayBuffer> {
   const result = new Float32Array(Math.max(program.inputCount, 1) * 4);
   for (const name of Object.keys(inputs)) {
     if (
       !program.inputs.some(
-        (input) => input.name === name && (input.domain === "dynamic" || input.domain === "nonlocal"),
+        (input) => input.name === name && (input.domain === "dynamic" || input.domain === "nonlocal")
       )
     ) {
       throw new RangeError(`Unknown native material dynamic input '${name}'`);
@@ -354,7 +371,7 @@ export function nativeMaterialDynamicInputs(
 /** Validated numeric edits produce a new CPU snapshot; never mutate a live publication. */
 export function nativeMaterialParameters(
   program: NativeMaterialProgram,
-  edits: Readonly<Record<string, readonly number[]>> = {},
+  edits: Readonly<Record<string, readonly number[]>> = {}
 ): Float32Array<ArrayBuffer> {
   const values = Float32Array.from(program.constants);
   for (const [name, components] of Object.entries(edits)) {

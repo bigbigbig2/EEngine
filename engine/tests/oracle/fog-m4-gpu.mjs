@@ -274,7 +274,8 @@ ${CLOUD_TRANSPORT_WGSL}
   aborted.abort(new Error("intentional"));
   const retry = GPUCommandContext.create(graphics, "Renderer/visibility-frame");
   const retried = owner.stage(retry, scene, camera, 64, 64, null);
-  assert.equal(retried.cells, 0);
+  assert.equal(retried.complex, false);
+  assert.equal(retried.cells, 4 * 4 * 48);
   retry.finish();
   await retry.gpuDone;
   out.destroy();

@@ -26,11 +26,105 @@ const { ScenePublicationSupersededError } = await import("../../.test-dist/gpu/S
 const { Signal } = await import("../../.test-dist/core/Signal.js");
 const { SceneRefinement } = await import("../../.test-dist/render/SceneRefinement.js");
 
+test("explicit prepare drains attached membership and waits for complete view pipelines without rendering", async () => {
+  const renderer = new Renderer();
+  const scene = { disposed: false };
+  const events = [];
+  const compiled = deferred();
+  const runtime = { materials: [] };
+  renderer.observeScene = () => {};
+  renderer._graphics = { render_world: { runtime: () => runtime } };
+  renderer.prepareScene = async (_scene, preload) => {
+    assert.equal(preload, true);
+    events.push("publish");
+  };
+  renderer.waitForScenePipelines = () => compiled.promise;
+  let blocks = 2;
+  await renderer.attachAssetRelease(scene, {
+    async attachForRendering(_scene, frustum) {
+      assert.equal(frustum, undefined);
+      return {
+        get remaining() { return blocks > 0; },
+        async advance() { blocks--; events.push("attach"); },
+        detach() {}
+      };
+    }
+  });
+  let ready = false;
+  const preparation = renderer.prepare(scene).then(() => { ready = true; });
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.deepEqual(events, ["attach", "attach", "publish"]);
+  assert.equal(ready, false);
+  compiled.resolve();
+  await preparation;
+  assert.equal(ready, true);
+});
+
+test("ordinary rendering starts view admission and budgets the next model publication", () => {
+  const renderer = new Renderer();
+  const scene = { instanceCount: 1, sources: [] };
+  const camera = { frustum: new Float32Array(24), update() {} };
+  let resident;
+  renderer._graphics = { render_world_if_created: { runtime: () => resident } };
+  renderer._frameCoordinator = { canBeginFrame: true, hasPendingTransactions: false };
+  renderer.captureObservation = () => ({ scene, state: { camera } });
+  renderer.canRenderObservation = () => false;
+  const preparations = [];
+  renderer.prepareScene = (...args) => { preparations.push(args); return Promise.resolve(); };
+  renderer.render([{}]);
+  assert.equal(preparations[0][2], true);
+  assert.ok(preparations[0][3]);
+  resident = { nativeMaterials: { committedBootstrapShading: false } };
+  renderer._publications.set(scene, { hasUnpublishedModels: () => true, captureFields: () => true,
+    capturePublishedMotion() {} });
+  renderer.render([{}]);
+  assert.deepEqual(preparations[1], [scene, true, true, undefined, 8]);
+});
+
+test("startup attachment abort rejects and removes its ownership without requiring a frame", async () => {
+  const renderer = new Renderer();
+  const scene = { disposed: false };
+  const cancel = new AbortController();
+  renderer.observeScene = () => {};
+  const entered = deferred();
+  const attachment = renderer.attachAssetRelease(scene, {
+    attachForRendering(_scene, _frustum, signal) {
+      entered.resolve();
+      return new Promise((_resolve, reject) => {
+        signal.addEventListener("abort", () => reject(signal.reason), { once: true });
+      });
+    }
+  }, { signal: cancel.signal });
+  await entered.promise;
+  cancel.abort(new Error("cancel startup attachment"));
+  await assert.rejects(attachment, /cancel startup attachment/);
+  assert.equal(renderer.releaseAttachments.has(scene), false);
+});
+
+test("explicit preparation cannot fast-reuse a committed Bootstrap owner", async () => {
+  const renderer = new Renderer();
+  const scene = {};
+  let prepared = false;
+  renderer.observeScene = () => {};
+  renderer._modelResidency = {};
+  const world = { runtime: () => ({ nativeMaterials: { committedBootstrapShading: true } }) };
+  renderer._graphics = { render_world: world, render_world_if_created: world };
+  renderer._publications.set(scene, { hasUnpublishedModels: () => false, captureFields: () => true });
+  renderer.preparePublication = async (_owner, preload, frameOwned) => {
+    assert.equal(preload, true);
+    assert.equal(frameOwned, false);
+    prepared = true;
+  };
+  await renderer.prepareScene(scene, true);
+  assert.equal(prepared, true);
+});
+
 test("explicit successful publication retry replaces only its failed refinement observer", async () => {
   const renderer = new Renderer(),
     scene = { disposed: false };
   const owner = {
     error: new Error("previous publication failed"),
+    hasUnpublishedModels: () => false,
     captureFields: () => false,
   };
   const failed = new SceneRefinement();

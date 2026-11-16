@@ -106,7 +106,8 @@ export class GraphicsContext {
     private readonly virtualTextureSettings?: Partial<VirtualTextureSettings>,
     private readonly imageKernelSource?: ImageKernelSource,
     readonly diagnosticExperiment: RendererDiagnosticExperiment = {},
-    foliage?: Partial<FoliageSettings>
+    foliage?: Partial<FoliageSettings>,
+    readonly materialQuality: "Reference" | "Balanced" | "Performance" = "Reference"
   ) {
     this.device = device;
     this.foliage = foliageSettings(foliage);

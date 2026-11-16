@@ -1036,7 +1036,7 @@ export class GeometryPageStreamingRuntimeV1 {
     }
   }
 
-  async consumeCompleted(completedFrame: number, nowMs = 0): Promise<GeometryPageStreamingPollEvidenceV1> {
+  async consumeCompleted(completedFrame: number, nowMs = 0, stagingCpuBudgetMs = Infinity): Promise<GeometryPageStreamingPollEvidenceV1> {
     this.assertAlive();
     this.#replacementLimited = false;
     for (const residency of this.#residencies.values()) {
@@ -1166,7 +1166,8 @@ export class GeometryPageStreamingRuntimeV1 {
     }
     let uploadedBytes = this.#scheduler.drainStageBudget(
       sink,
-      Math.max(0, this.#scheduler.stagingCapacityBytes - hiddenBytes)
+      Math.max(0, this.#scheduler.stagingCapacityBytes - hiddenBytes),
+      stagingCpuBudgetMs
     );
     const feedbackFrame = this.evictionFeedbackFrame();
     if (blockedAllocationPages > 0 && feedbackFrame >= 0) {
@@ -1404,6 +1405,7 @@ export class GeometryPageStreamingRuntimeV1 {
     frameIndex: number,
     completion: PromiseLike<void>,
     nowMs?: number,
+    stagingCpuBudgetMs = Infinity,
   ): Promise<GeometryPageStreamingPollEvidenceV1> {
     if (!Number.isSafeInteger(frameIndex) || frameIndex < 0) {
       throw new RangeError("Geometry page streaming frame index must be non-negative");
@@ -1420,7 +1422,7 @@ export class GeometryPageStreamingRuntimeV1 {
         const consume = this.#pollTail.then(() =>
           this.#destroyed
             ? this.cancelledPoll(frameIndex + 1)
-            : this.consumeCompleted(frameIndex + 1, nowMs ?? performance.now()),
+            : this.consumeCompleted(frameIndex + 1, nowMs ?? performance.now(), stagingCpuBudgetMs),
         );
         this.#pollTail = consume.catch((error) => {
           this.#lastError = String(error);

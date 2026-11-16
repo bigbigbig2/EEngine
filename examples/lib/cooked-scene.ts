@@ -1,8 +1,8 @@
 import { loadAssetRelease } from "../../engine/src/loaders/loadAssetRelease.ts";
-import type { Renderer, Scene } from "../../engine/src/index.ts";
+import type { PerspectiveCamera, Renderer, Scene } from "../../engine/src/index.ts";
 import type { StandardMaterial } from "../../engine/src/material/StandardMaterial.ts";
+import { loadingFor } from "../shared/loading-screen.ts";
 
-/** Examples consume the same production release loader as applications. */
 export async function loadCookedScene(
   renderer: Renderer,
   scene: Scene,
@@ -11,12 +11,14 @@ export async function loadCookedScene(
   phase: (value: string) => void,
   _geometryCapacityBytes = 1024 ** 3,
   configureMaterials?: (materials: readonly StandardMaterial[]) => void,
-  onFraming?: (framing: { center: [number, number, number]; radius: number }) => void
+  onFraming?: (framing: { center: [number, number, number]; radius: number }) => void,
+  camera?: PerspectiveCamera
 ) {
   const started = performance.now();
   phase("Reading immutable asset release");
-  const source = await loadAssetRelease(new URL("release.json", base).href, signal);
-  const attached: string[] = [];
+  const loader = loadingFor(renderer);
+  const read = () => loadAssetRelease(new URL("release.json", base).href, signal);
+  const source = await (loader ? loader.task("assets", "读取并核验离线场景目录", read) : read());
   const catalogReady = performance.now();
   const manifest = source.product as typeof source.product & {
     framing?: { center: [number, number, number]; radius: number };
@@ -28,44 +30,51 @@ export async function loadCookedScene(
     center,
     radius: Math.hypot(...[0, 1, 2].map((axis) => (bounds[axis + 3]! - bounds[axis]!) / 2))
   };
+  let disposed = false;
+  const dispose = async () => {
+    if (disposed) return;
+    disposed = true;
+    try {
+      await renderer.releaseScene(scene);
+    } finally {
+      await source.close();
+    }
+  };
   try {
     onFraming?.(framing);
-    for await (const cell of source.cells(signal)) {
-      await source.activateCell(cell, scene, signal);
-      attached.push(cell.key);
-    }
-    configureMaterials?.(source.materials);
-    const activationReady = performance.now();
-    phase("Preparing shared models, materials and resident textures");
-    await renderer.prepare(scene);
-    const ready = performance.now();
+    const attach = () =>
+      renderer.attachAssetRelease(scene, source, {
+        signal,
+        camera,
+        onMaterial: configureMaterials && ((material) => configureMaterials([material]))
+      });
+    await (loader ? loader.task("geometry", "挂接初始场景成员与几何目录", attach) : attach());
+    phase("Preparing view geometry and materials");
     return {
       manifest,
       releaseId: source.release.root.releaseId,
-      materials: source.materials,
-      framing,
-      dispose: async () => {
-        for (const key of attached) source.deactivateCell(key);
-        await renderer.releaseScene(scene);
-        await source.close();
+      get materials() {
+        return source.materials;
       },
+      startupEvidence: () => source.startupEvidence(),
+      framing,
+      dispose,
       settled: () => renderer.whenSceneSettled(scene, signal),
       initialization: Object.freeze({
         catalogStartedAtMs: started,
         catalogReadyAtMs: catalogReady,
         navigationTimeOriginMs: performance.timeOrigin,
-        cellActivationReadyAtMs: activationReady,
-        scenePreparationStartedAtMs: activationReady,
-        scenePublicationReadyAtMs: ready,
-        bootstrapReadyAtMs: ready,
+        cellActivationReadyAtMs: performance.now(),
         textureAliases: source.product.images.length,
         uniqueTextureProducts: source.product.images.length
       })
     };
   } catch (error) {
-    for (const key of attached) source.deactivateCell(key);
-    await renderer.releaseScene(scene);
-    await source.close();
+    try {
+      await dispose();
+    } catch (retirementError) {
+      throw new AggregateError([error, retirementError], "Cooked scene loading and cleanup failed");
+    }
     throw error;
   }
 }

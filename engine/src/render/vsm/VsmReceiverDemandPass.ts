@@ -35,10 +35,21 @@ import {
 } from "../../shaders/vsm_receiver_demand.js";
 import { VSM_DEFAULT_SETTINGS, VSM_DEBUG_VIEWS, effectiveVsmFilterMode } from "./VsmSettings.js";
 import { VSM_FILTER_MODES, packVsmTemporalControl } from "../../gpu/GpuVsmFilterAbi.js";
+import { executionLayouts } from "../surface/NativeExecutionBins.js";
+import { vsmExecutionTilesWgsl } from "../../shaders/vsm_execution_tiles.js";
+import type { NativeExecutionTiles } from "../surface/NativeExecutionTiles.js";
+import { NATIVE_EXECUTION_SHARED_BYTES } from "../../shaders/native_execution_bins.js";
 
 export interface VsmReceiverDemandInputs {
+  readonly executionTiles?: {
+    readonly owner: NativeExecutionTiles;
+    prepare(resources: { get(id: ResourceId): unknown }): void;
+    readonly dependencies: readonly ResourceId[];
+    readonly outputs: readonly ResourceId[];
+  };
   readonly viewIdentity?: object;
   readonly viewState?: readonly number[];
+  readonly viewPhase?: readonly number[];
   readonly media?: ResourceId;
   readonly transparentCapacity?: number;
   readonly transparentExecution?: ViewGeometryExecution;
@@ -64,6 +75,7 @@ export interface VsmReceiverDemandInputs {
 }
 
 export interface VsmDemandFrame {
+  readonly executionOutputs?: readonly ResourceId[];
   readonly demand: ResourceId;
   readonly priority: ResourceId;
   readonly samplingConstants: ResourceId;
@@ -171,7 +183,8 @@ export class VsmReceiverDemandPass {
       this.resetPipeline.prepare(),
       this.resetScores.prepare(),
       this.mergeScores.prepare(),
-      this.compactPipeline.prepare()
+      this.compactPipeline.prepare(),
+      this.fusedPipeline.prepare()
     ];
     if (options.transparent ?? true) {
       jobs.push(this.transparentPrepare.prepare(), this.transparentPipeline.prepare());
@@ -183,6 +196,7 @@ export class VsmReceiverDemandPass {
   }
 
   private readonly mediaPipeline: PreparedComputePipeline;
+  private readonly fusedPipeline: PreparedComputePipeline;
   private readonly constants: GPUBuffer;
   private readonly layout: GPUBindGroupLayout;
   private readonly pipeline: PreparedComputePipeline;
@@ -204,6 +218,10 @@ export class VsmReceiverDemandPass {
     private readonly device: GPUDevice,
     private readonly demandDiagnostics = false
   ) {
+    if (device.limits.maxStorageBuffersPerShaderStage < 13 + Number(demandDiagnostics) ||
+      device.limits.maxComputeWorkgroupStorageSize < NATIVE_EXECUTION_SHARED_BYTES + 1024) {
+      throw new RangeError("VSM receiver/Tile fusion exceeds negotiated storage bindings");
+    }
     this.constants = device.createBuffer({
       label: "VSM/receiver demand constants",
       size: CONSTANT_BYTES,
@@ -239,6 +257,12 @@ export class VsmReceiverDemandPass {
         }),
         entryPoint: "main"
       }
+    });
+    const binLayout = device.createBindGroupLayout(executionLayouts(device, true).classifyDescriptor);
+    this.fusedPipeline = new PreparedComputePipeline(device, {
+      label: "VSM/opaque receivers and execution Tiles",
+      layout: device.createPipelineLayout({ bindGroupLayouts: [this.layout, binLayout] }),
+      compute: { module: device.createShaderModule({ code: vsmExecutionTilesWgsl() }), entryPoint: "classify" }
     });
     this.mediaPipeline = new PreparedComputePipeline(device, {
       layout: "auto",
@@ -468,12 +492,25 @@ export class VsmReceiverDemandPass {
       const view = input.viewIdentity;
       const state = input.viewState;
       const priorDemand = this.committedDemand.get(demandBuffer);
-      const unchanged = state !== undefined && priorDemand !== undefined && priorDemand.view === view &&
+      const phase = input.viewPhase ?? [];
+      const matches = (left: readonly number[], right: readonly number[]) =>
+        left.length === right.length && left.every((value, index) => value === right[index]);
+      const sameDomain = state !== undefined && priorDemand !== undefined && priorDemand.view === view &&
         state.length === priorDemand.state.length && state.every((value, index) => value === priorDemand.state[index]);
-      const reusable = unchanged && !input.accumulate && input.media === undefined &&
-        !input.transparentExecution && !this.demandDiagnostics;
+      const knownPhase = sameDomain && priorDemand.phases.some((previous) => matches(previous, phase));
+      const eligible = state !== undefined && view !== undefined && !input.accumulate && input.media === undefined &&
+        !input.transparentExecution && !this.demandDiagnostics && !input.resources.spatialUpdated(command);
+      const unchanged = eligible && sameDomain && (knownPhase || priorDemand.phases.length < 32);
+      const reusable = unchanged && knownPhase;
+      const tiles = input.executionTiles;
+      if (tiles) {
+        tiles.prepare(resources);
+      }
       input.resources.recordDemandReuse(command, reusable);
-      if (reusable) { return; }
+      if (reusable) {
+        tiles?.owner.encode(command.gpu_encoder);
+        return;
+      }
       if (effectiveVsmFilterMode(input.frame.settings ?? VSM_DEFAULT_SETTINGS) === "soft-pcss") {
         command.clearBuffer(resources.get(minimumDepth) as GPUBuffer);
       }
@@ -532,11 +569,20 @@ export class VsmReceiverDemandPass {
             : [{ binding: 7, resource: { buffer: resources.get(diagnostic) as GPUBuffer } }])
         ]
       });
-      let pass = beginNativeComputePass(command, 209, { label: "VSM/receiver demand" });
-      pass.setPipeline(this.pipeline.requirePrepared());
-      pass.setBindGroup(0, group);
-      pass.dispatchWorkgroups(...vsmReceiverDispatch(input.width, input.height));
-      pass.end();
+      let pass: GPUComputePassEncoder;
+      if (tiles && tiles.owner.bins.plan.mode === "compact" && !this.demandDiagnostics) {
+        tiles.owner.encode(command.gpu_encoder, {
+          pipeline: this.fusedPipeline.requirePrepared(),
+          receiver: group
+        });
+      } else {
+        tiles?.owner.encode(command.gpu_encoder);
+        pass = beginNativeComputePass(command, 209, { label: "VSM/receiver demand" });
+        pass.setPipeline(this.pipeline.requirePrepared());
+        pass.setBindGroup(0, group);
+        pass.dispatchWorkgroups(...vsmReceiverDispatch(input.width, input.height));
+        pass.end();
+      }
       if (input.transparentExecution) {
         const execution = input.transparentExecution;
         const geometry = input.transparentGeometry!;
@@ -675,8 +721,9 @@ export class VsmReceiverDemandPass {
       merge.end();
       const owner = demandBuffer;
       const committedState = state?.slice();
+      const committedPhases = unchanged ? [...priorDemand.phases, phase.slice()] : [phase.slice()];
       command.onFinished.addOne(() => {
-        this.commitDemand(owner, view, committedState);
+        this.commitDemand(owner, eligible ? view : undefined, committedState, committedPhases);
       });
     });
     produce.read(currentConstants);
@@ -686,6 +733,10 @@ export class VsmReceiverDemandPass {
     produce.read(input.visibilityKey);
     produce.read(input.meshletWork);
     produce.read(input.instances);
+    for (const dependency of input.executionTiles?.dependencies ?? []) {
+      produce.read(dependency);
+    }
+    const executionOutputs = input.executionTiles?.outputs.map((output) => produce.write(output));
     if (input.media !== undefined) {
       produce.read(input.media);
     }
@@ -704,6 +755,7 @@ export class VsmReceiverDemandPass {
     }
     produce.make_side_effect();
     return {
+      executionOutputs,
       demand: producedDemand,
       priority: producedPriority,
       samplingConstants,
@@ -719,11 +771,20 @@ export class VsmReceiverDemandPass {
     this.diagnosticWorkgroups?.destroy();
   }
 
-  private readonly committedDemand = new WeakMap<GPUBuffer, { view: object; state: readonly number[] }>();
+  private readonly committedDemand = new WeakMap<GPUBuffer, {
+    view: object;
+    state: readonly number[];
+    phases: readonly (readonly number[])[];
+  }>();
 
-  private commitDemand(buffer: GPUBuffer | null, view: object | undefined, state: readonly number[] | undefined): void {
+  private commitDemand(
+    buffer: GPUBuffer | null,
+    view: object | undefined,
+    state: readonly number[] | undefined,
+    phases: readonly (readonly number[])[]
+  ): void {
     if (!buffer) return;
-    if (view !== undefined && state !== undefined) this.committedDemand.set(buffer, { view, state });
+    if (view !== undefined && state !== undefined) this.committedDemand.set(buffer, { view, state, phases });
     else this.committedDemand.delete(buffer);
   }
 }

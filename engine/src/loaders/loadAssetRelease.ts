@@ -19,6 +19,7 @@ import type { GeometryProductRevisionSourceV1 } from "../assets/geometry-product
 import type { CookedGeometryRegistration, CookedRangeSpan } from "../assets/codec/CookedAssetProtocol.js";
 import { mat4Identity } from "../core/math/Mat4.js";
 import type { StandardMaterial } from "../material/StandardMaterial.js";
+import type { ReleaseStartupPlan } from "../assets/ReleaseStartup.js";
 
 interface SceneProduct {
   schema: "eengine-scene-product-v1";
@@ -86,6 +87,8 @@ export interface AssetReleaseSceneOptions {
   /** Maximum simultaneously active authored placements. CPU membership only;
    * device buffers still negotiate their own limits before GPU publication. */
   readonly activePlacementCapacity?: number;
+  /** Concurrent authenticated range reads; independent of decode workers. */
+  readonly rangeConcurrency?: number;
 }
 export interface AssetReleaseAttachment {
   /** Removes only the CPU membership added by this attachment. Await
@@ -93,6 +96,12 @@ export interface AssetReleaseAttachment {
   detach(): void;
   readonly cells: number;
   readonly placements: number;
+}
+export interface ProgressiveReleaseAttachment {
+  readonly remaining: boolean;
+  finishStartup?(): void;
+  advance(): Promise<void>;
+  detach(): void;
 }
 interface CellProduct {
   schema: "eengine-cell-product-v1";
@@ -140,6 +149,9 @@ export class AssetReleaseScene {
   readonly #cellDirectories = new Map<string, { value: CellProduct; bytes: number }>();
   #cellDirectoryBytes = 0;
   #closed = false;
+  #startup: ReleaseStartupPlan | undefined;
+  #startupPlanning = false;
+  #onMaterial?: (material: StandardMaterial) => void;
   private constructor(
     readonly release: AssetRelease,
     readonly product: SceneProduct,
@@ -149,6 +161,51 @@ export class AssetReleaseScene {
   ) {}
   get materials(): readonly StandardMaterial[] {
     return [...this.#materialInstances].sort(([a], [b]) => a - b).map(([, material]) => material);
+  }
+
+  /** Opt-in immutable startup index. Hash, parsing and conservative block selection run
+   * in the cooked worker; CPU locator installation yields in 3ms slices. Rejects an
+   * absent/invalid index, cancellation, closure or repeated preparation. No GPU owner
+   * is created. Closing this scene cancels its release and shared range transport. */
+  async prepareStartup(
+    frustum: readonly number[],
+    marginMeters = 2,
+    signal?: AbortSignal
+  ): Promise<ReleaseStartupPlan> {
+    if (this.#closed || this.#startup || this.#startupPlanning)
+      throw new Error("Startup planning requires a new live release scene");
+    this.#startupPlanning = true;
+    try {
+      const combined = AbortSignal.any([this.#abort.signal, ...(signal ? [signal] : [])]);
+      const bytes = await this.release.startupIndexBytes(combined);
+      const plan = await cookedAssetPreparation().planStartup(
+        bytes,
+        this.release.root.startup!.id,
+        this.release.root.scene,
+        frustum,
+        marginMeters,
+        combined
+      );
+      combined.throwIfAborted();
+      await this.release.installStartupLocations(plan.locations);
+      this.release.prioritizeStartup([...plan.dependencies, ...plan.payloadDependencies]);
+      this.#startup = plan;
+      return plan;
+    } finally {
+      this.#startupPlanning = false;
+    }
+  }
+
+  startupEvidence() {
+    return this.#startup
+      ? {
+          totalBlocks: this.#startup.totalBlocks,
+          selectedBlocks: this.#startup.selectedBlocks,
+          dependencies: this.#startup.dependencies.length,
+          payloadDependencies: this.#startup.payloadDependencies.length,
+          ...this.release.evidence()
+        }
+      : null;
   }
 
   static async open(
@@ -166,7 +223,8 @@ export class AssetReleaseScene {
       throw new RangeError("Release geometry CPU metadata budget must be in 1 byte..8 GiB");
     }
     const release = await AssetRelease.open(url, signal, observeAccess, {
-      locatorCacheBytes: options.locatorCacheBytes
+      locatorCacheBytes: options.locatorCacheBytes,
+      rangeConcurrency: options.rangeConcurrency
     });
     try {
       const scene = await release.json<SceneProduct>(release.root.scene, 8 * 1024 ** 2, signal);
@@ -229,6 +287,7 @@ export class AssetReleaseScene {
                   );
                   this.#abort.signal.throwIfAborted();
                   const source = ImageTextureSource.fromDirectory(id, this.release.url, directory, locations);
+                  if (this.#startup) source.setRangeReader(this.release.readRange);
                   if (this.release.observeAccess) source.observeAccess(this.release.observeAccess);
                   this.#images.set(id, source);
                   return source;
@@ -247,6 +306,7 @@ export class AssetReleaseScene {
             await image;
           }
           const material = instantiateMaterialProduct(this.materialProduct, this.#images, [index])[0]!;
+          this.#onMaterial?.(material);
           this.#materialInstances.set(index, material);
           return material;
         } catch (error) {
@@ -519,6 +579,7 @@ export class AssetReleaseScene {
                 async *revisions(sourceSignal?: AbortSignal) {
                   const session = preparation.openSession(),
                     controller = new AbortController();
+                  if (owner.#startup) preparation.setRangeReader(session, owner.release.readRange);
                   const registration: CookedGeometryRegistration = {
                     descriptor,
                     pages: pack.pages,
@@ -699,6 +760,81 @@ export class AssetReleaseScene {
     }
   }
 
+  /** Attach authored membership, optionally using an authenticated first-view index.
+   * The caller owns the attachment and serializes advance/withdrawal. Missing indexes
+   * use the normal lightweight directory; model and page admission is still deferred. */
+  async attachForRendering(
+    scene: Scene, frustum: readonly number[] | undefined, signal: AbortSignal,
+    onMaterial?: (material: StandardMaterial) => void
+  ): Promise<ProgressiveReleaseAttachment> {
+    if (this.#closed || this.#active.size || this.#loading.size) {
+      throw new Error("Progressive attachment requires a new live release scene");
+    }
+    this.#onMaterial = onMaterial;
+    if (!frustum || !this.release.root.startup) {
+      const attachment = await this.attach(scene, signal);
+      return {
+        remaining: false,
+        advance: async () => {},
+        detach: () => {
+          attachment.detach();
+          this.#onMaterial = undefined;
+        }
+      };
+    }
+    const plan = await this.prepareStartup(frustum, 2, signal);
+    const attached: string[] = [];
+    const remaining: { cell: CellEntry; blocks: number[]; next: number }[] = [];
+    let startupDemandActive = true;
+    const detach = () => {
+      remaining.length = 0;
+      this.#onMaterial = undefined;
+      for (const key of attached.splice(0)) {
+        this.deactivateCell(key);
+      }
+    };
+    try {
+      await this.release.prefetchStartup(plan.dependencies, signal);
+      const selections = new Map(plan.selected.map(({ cell, blocks }) => [cell, blocks]));
+      for (const [index, cell] of plan.cells.entries()) {
+        const entry = { key: cell.key, count: cell.count, blob: cell.blob, bounds: [...cell.bounds] };
+        const selected = plan.selectedBlocks ? selections.get(index) ?? [] : cell.blocks.map(({ index }) => index);
+        const wanted = new Set(selected);
+        for (let first = 0; first < selected.length; first += 32) {
+          attached.push(await this.activateCellBlocks(entry, selected.slice(first, first + 32), scene, signal));
+        }
+        const blocks = cell.blocks.map(({ index }) => index).filter((block) => !wanted.has(block));
+        if (blocks.length) {
+          remaining.push({ cell: entry, blocks, next: 0 });
+        }
+      }
+      return {
+        get remaining() { return remaining.length !== 0; },
+        finishStartup: () => {
+          if (startupDemandActive) {
+            startupDemandActive = false;
+            this.release.prioritizeStartup([]);
+          }
+        },
+        advance: async () => {
+          const batch = remaining[0];
+          if (!batch) {
+            return;
+          }
+          attached.push(await this.activateCellBlocks(batch.cell, batch.blocks.slice(batch.next, batch.next + 8), scene, signal));
+          batch.next += 8;
+          if (batch.next >= batch.blocks.length) {
+            remaining.shift();
+          }
+        },
+        detach
+      };
+    } catch (error) {
+      detach();
+      throw error;
+    }
+  }
+
   /** Activate an authenticated contiguous block range without admitting the
    * entire cell. The returned key owns the same retirement/placement lifetime
    * as a full cell. Overlapping ranges reject duplicate stable IDs atomically. */
@@ -831,7 +967,7 @@ export class AssetReleaseScene {
         identities = new Set<number>();
       let publishing = false;
       try {
-        for (let first = 0; first < blocks.length; ) {
+        for (let first = 0; first < blocks.length;) {
           const frontier = blocks.slice(first, first + 32);
           const instanceLocations = await Promise.all(
             frontier.map((block) => this.release.location(block.blob, combined))
@@ -919,6 +1055,10 @@ export class AssetReleaseScene {
             sets.push(set);
             ids.push(input.ids);
             runtimeIds.push(set.addMany(input.matrices, input.flags));
+            if (this.#startup && index % 4 === 3) {
+              await new Promise<void>((resolve) => setTimeout(resolve, 0));
+              combined.throwIfAborted();
+            }
           }
         }
         combined.throwIfAborted();
@@ -1059,6 +1199,7 @@ export class AssetReleaseScene {
     this.#imageMetadataBytes = 0;
     this.#cellDirectories.clear();
     this.#cellDirectoryBytes = 0;
+    this.#startup = undefined;
     this.release.close();
     if (this.#retirementErrors.length)
       throw new AggregateError(this.#retirementErrors, "Asset release Model retirement failed");

@@ -66,6 +66,8 @@ export interface ImagePageDelivery {
 }
 import type { AssetAccessObserver, AssetAccessEvent } from "../AssetRelease.js";
 import { HttpRangeReadablePackV6 } from "../OegPackV6.js";
+import type { AssetRangeRead } from "../AssetRangeScheduler.js";
+import type { ReleaseStartupTask, ReleaseStartupResult } from "../ReleaseStartup.js";
 
 const MiB = 1024 * 1024;
 interface ImageDirectoryRegistration {
@@ -121,6 +123,46 @@ export class CookedAssetPreparation {
   #geometryHttpRanges = 0;
   readonly #sessionMetrics = new Map<string, { encodedBytes: number; ranges: number }>();
   readonly #accessObservers = new Map<string, AssetAccessObserver>();
+  readonly #maxConcurrentRanges: number;
+  readonly #rangeReaders = new Map<string, AssetRangeRead>();
+
+  setRangeReader(session: string, read: AssetRangeRead): void {
+    this.#assertSession(session);
+    this.#rangeReaders.set(session, read);
+  }
+
+  rangeReader(session: string): AssetRangeRead | undefined {
+    return this.#rangeReaders.get(session);
+  }
+
+  async planStartup(
+    bytes: Uint8Array<ArrayBuffer>, identity: string, scene: string,
+    frustum: readonly number[], marginMeters: number, signal?: AbortSignal,
+  ) {
+    const session = this.openSession();
+    const combined = this.#signal(session, signal);
+    let release: (() => void) | undefined;
+    try {
+      release = await this.#credit.acquire({ total: bytes.byteLength * 12, encoded: bytes.byteLength, ready: 0 }, 0, combined);
+      const task: ReleaseStartupTask = { version: 14, kind: "release-startup", session,
+        task: ++this.#task, bytes: bytes.buffer, identity, scene, frustum, marginMeters };
+      const result = await this.#pool.submit<ReleaseStartupTask, ReleaseStartupResult>({
+        request: task, transfer: [task.bytes], estimatedPeakBytes: bytes.byteLength * 12,
+        priority: 0, signal: combined,
+      });
+      assertAssetWorkerResult(result);
+      this.#assertSession(session, combined);
+      if (result.version !== 14 || result.kind !== task.kind || result.session !== session || result.task !== task.task) {
+        throw new Error("Startup Worker receipt identity mismatch");
+      }
+      if (!result.ok) throw new Error(result.message);
+      if (result.plan.scene !== scene) throw new Error("Startup receipt scene mismatch");
+      return result.plan;
+    } finally {
+      release?.();
+      this.closeSession(session);
+    }
+  }
 
   constructor(
     options: {
@@ -131,21 +173,21 @@ export class CookedAssetPreparation {
       maxEncodedBytes?: number;
     } = {},
   ) {
-    // HTTP and decode are independent stages. Six permits the usual HTTP/1.1
-    // per-origin window while encoded/ready byte credit still bounds prefetch.
-    const maxRanges = options.maxConcurrentRanges ?? 6;
+    // HTTP and decode are independent stages. Eight transport lanes use an
+    // HTTP/2 range window while encoded/ready byte credit still bounds prefetch.
+    const maxRanges = options.maxConcurrentRanges ?? 8;
     const maxWorkers =
       options.maxWorkers ?? Math.max(1, Math.min(4, (globalThis.navigator?.hardwareConcurrency ?? 3) - 2));
-    if (!Number.isSafeInteger(maxWorkers) || maxWorkers < 1 || maxWorkers > 4) {
-      throw new RangeError("Cooked Worker count must be in 1..4");
+    if (!Number.isSafeInteger(maxWorkers) || maxWorkers < 1 || maxWorkers > 8) {
+      throw new RangeError("Cooked Worker count must be in 1..8");
     }
-    if (!Number.isSafeInteger(maxRanges) || maxRanges < 1 || maxRanges > 8) {
-      throw new RangeError("Cooked range concurrency must be in 1..8");
+    if (!Number.isSafeInteger(maxRanges) || maxRanges < 1 || maxRanges > 16) {
+      throw new RangeError("Cooked range concurrency must be in 1..16");
     }
+    this.#maxConcurrentRanges = maxRanges;
     this.#io = new CookedAssetCredit({ total: maxRanges, encoded: 0, ready: 0 });
     // Cold KTX can retain libktx (96 MiB), decoder (64 MiB), resampler
     // (64 MiB), canonical chains and PNG framing until its Worker retires.
-    // Keep the existing 384 MiB cold-import allowance plus four retained decoder heaps.
     const temporaryBytes = options.maxTemporaryBytes ?? 400 * MiB;
     const decoderCapacity = maxWorkers * 4 * MiB;
     this.#decoderReservedBytes = decoderCapacity;
@@ -378,6 +420,7 @@ export class CookedAssetPreparation {
   }
 
   closeSession(session: string): void {
+    this.#rangeReaders.delete(session);
     this.#geometryRegistrations.delete(session);
     this.#accessObservers.delete(session);
     this.#sessions.get(session)?.abort();
@@ -657,7 +700,10 @@ export class CookedAssetPreparation {
           const releaseIo = await this.#io.acquire({ total: 1, encoded: 0, ready: 0 }, priority, combined);
           try {
             const started = performance.now();
-            const bytes = await fetchImageRange(range, baseUrl, combined);
+            const read = this.#rangeReaders.get(session);
+            const bytes = read
+              ? new Uint8Array(await read(new URL(range.uri, baseUrl).href, BigInt(range.start), range.fetchedBytes, combined, priority))
+              : await fetchImageRange(range, baseUrl, combined);
             this.#ioMs += performance.now() - started;
             if (observer) {
               fetchedBytes += bytes.length;
@@ -856,7 +902,10 @@ export class CookedAssetPreparation {
         const releaseIo = await this.#io.acquire({ total: 1, encoded: 0, ready: 0 }, priority, combined);
         try {
           const started = performance.now();
-          const encoded = await fetchImageItem(task.item, task.baseUrl, combined);
+          const read = this.#rangeReaders.get(session);
+          const encoded = read && task.item.offset !== null
+            ? new Uint8Array(await read(new URL(task.item.uri, task.baseUrl).href, BigInt(task.item.offset), task.item.bytes, combined, priority))
+            : await fetchImageItem(task.item, task.baseUrl, combined);
           this.#ioMs += performance.now() - started;
           this.#ranges++;
           this.#encodedBytes += encoded.byteLength;
@@ -1339,6 +1388,7 @@ export class CookedAssetPreparation {
         pending.length &&
         batch.length < 16 &&
         pending[0]!.priority === first.priority &&
+        this.#rangeReaders.get(pending[0]!.task.session) === this.#rangeReaders.get(first.task.session) &&
         bytes + pending[0]!.bytes <= 8 * MiB
       ) {
         const next = pending.shift()!;
@@ -1434,36 +1484,43 @@ export class CookedAssetPreparation {
         const inputKeys = new Set<string>();
         // Fetching holds IO credit, not a Worker. Encoded/result byte credit
         // remains with readGeometry through decode, verification and import.
-        await loadAssetBatch(ranges, 4, abort.signal, async (range, _index, signal) => {
-          const releaseIo = await this.#io.acquire(
-            { total: 1, encoded: 0, ready: 0 },
-            first.priority,
-            signal,
-          );
-          try {
-            const at = performance.now();
-            const payload = new Uint8Array(
-              await new HttpRangeReadablePackV6(range.uri, range.init).read(
-                BigInt(range.start),
-                range.fetchedBytes,
-                signal,
-              ),
+        await loadAssetBatch(
+          ranges,
+          this.#maxConcurrentRanges,
+          abort.signal,
+          async (range, _index, signal) => {
+            const releaseIo = await this.#io.acquire(
+              { total: 1, encoded: 0, ready: 0 },
+              first.priority,
+              signal,
             );
-            this.#ioMs += performance.now() - at;
-            this.#geometryFetchedBytes += payload.byteLength;
-            this.#geometryHttpRanges++;
-            transfer.add(payload.buffer);
-            for (const id of range.items) {
-              if (inputKeys.has(keys[id]!)) continue;
-              inputKeys.add(keys[id]!);
-              const item = items[id]!;
-              const offset = Number(BigInt(item.offset) - BigInt(range.start));
-              inputs.push({ key: keys[id]!, bytes: payload.subarray(offset, offset + item.bytes) });
+            try {
+              const at = performance.now();
+              const read = this.#rangeReaders.get(first.task.session);
+              const payload = new Uint8Array(
+                read ? await read(range.uri, BigInt(range.start), range.fetchedBytes, signal, first.priority) :
+                await new HttpRangeReadablePackV6(range.uri, range.init).read(
+                  BigInt(range.start),
+                  range.fetchedBytes,
+                  signal,
+                ),
+              );
+              this.#ioMs += performance.now() - at;
+              this.#geometryFetchedBytes += payload.byteLength;
+              this.#geometryHttpRanges++;
+              transfer.add(payload.buffer);
+              for (const id of range.items) {
+                if (inputKeys.has(keys[id]!)) continue;
+                inputKeys.add(keys[id]!);
+                const item = items[id]!;
+                const offset = Number(BigInt(item.offset) - BigInt(range.start));
+                inputs.push({ key: keys[id]!, bytes: payload.subarray(offset, offset + item.bytes) });
+              }
+            } finally {
+              releaseIo();
             }
-          } finally {
-            releaseIo();
-          }
-        });
+          },
+        );
         const result = await this.#pool.submit<CookedGeometryBatch, CookedGeometryBatchResult>({
           request: {
             version: COOKED_GEOMETRY_PROTOCOL_VERSION,

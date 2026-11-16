@@ -19,7 +19,6 @@ import { NativeTemporalV2 } from "./reference/native-v2/runtime.mjs";
 import { NATIVE_TEMPORAL_BACKGROUND_WGSL } from "../../.test-dist/shaders/native_temporal_seed.js";
 import { LocalLightWorkGenerator } from "../../.test-dist/render/lighting/LocalLightWorkGenerator.js";
 import { VsmSamplingPublicationPass } from "../../.test-dist/render/vsm/VsmSamplingPublicationPass.js";
-import { addFinalPixelSolarPublication } from "../../.test-dist/render/environment/FinalPixelSolarPublication.js";
 import { planFinalPixelLightingDirectory } from "../../.test-dist/gpu/FinalPixelAbi.js";
 import { AppearanceGraphBuilder } from "../../.test-dist/material/AppearanceGraph.js";
 import { compileAppearanceGraph } from "../../.test-dist/material/AppearanceGraphCompiler.js";
@@ -78,14 +77,6 @@ export async function runFinalPixelSeedEpochGpuOracle() {
       };
       const frame = owner.prepare(19, 13, "native", camera);
       check(!frame.previousValid, "New device epoch reused history");
-      const view = device.createBuffer({
-        size: frame.view.byteLength,
-        usage: GPUBufferUsage.UNIFORM,
-        mappedAtCreation: true
-      });
-      new Uint8Array(view.getMappedRange()).set(frame.view);
-      view.unmap();
-      resources.push(view);
       const visibility = device.createTexture({
         size: [19, 13],
         format: "r32uint",
@@ -108,7 +99,7 @@ export async function runFinalPixelSeedEpochGpuOracle() {
       const group = device.createBindGroup({
         layout: pipeline.getBindGroupLayout(0),
         entries: [
-          { binding: 0, resource: { buffer: view } },
+          { binding: 0, resource: { buffer: frame.viewBuffer } },
           ...[frame.seed, frame.response, frame.identity, visibility].map((texture, index) => ({
             binding: index + 1,
             resource: texture.createView()
@@ -545,6 +536,7 @@ ${loads}
         "Raster-specific directory ABI changed"
       );
       const surface = new NativeSurface(device, true, undefined, true);
+      await surface.preparePipelines(false, publication);
       const referenceSurface = new S3Surface(device, true);
       const temporal = new NativeTemporalSeed(device);
       await temporal.preparePipelines();
@@ -855,11 +847,8 @@ ${temporalV2 ? "  output[at + 7u] = bitcast<vec4u>(textureLoad(resolved_color, p
           contentVersion: imported("VSM committed content", fixture.vsm.atlas),
           target: { resource: directoryId, offset: plan.descriptorOffset, size: plan.descriptorBytes }
         });
-        const lightingId = addFinalPixelSolarPublication(graph, {
-          transmittance: imported("Physical Sun/transmittance", transmission),
-          target: descriptorId,
-          plan
-        });
+        const solarLut = imported("Physical Sun/transmittance", transmission);
+        const lightingId = descriptorId;
         const products = temporal.importProducts(graph);
         let hdrId = imported("Native HDR", hdr);
         let referenceId = -1;
@@ -887,6 +876,7 @@ ${temporalV2 ? "  output[at + 7u] = bitcast<vec4u>(textureLoad(resolved_color, p
             { binding: 8, resource: { buffer: fixture.vsm.constants } },
             { binding: 10, resource: fixture.vsm.atlas.createView() },
             { binding: 16, resource: sampler },
+            { binding: 14, resource: transmission.createView() },
             ...sunEntries.filter((entry) => entry.binding === 12)
           ];
           surface.prepareFrameNow(
@@ -897,7 +887,7 @@ ${temporalV2 ? "  output[at + 7u] = bitcast<vec4u>(textureLoad(resolved_color, p
               lightingEntries: lighting,
               routes: routes(publication),
               reactive: seedFrame.response,
-              temporal: { seed: seedFrame.seed, identity: seedFrame.identity, view: seedFrame.view }
+              temporal: { seed: seedFrame.seed, identity: seedFrame.identity, viewBuffer: seedFrame.viewBuffer }
             },
             bins
           );
@@ -905,6 +895,7 @@ ${temporalV2 ? "  output[at + 7u] = bitcast<vec4u>(textureLoad(resolved_color, p
         });
         native.read(winner);
         native.read(lightingId);
+        native.read(solarLut);
         native.read(localDataId);
         products.seed = native.write(products.seed);
         products.response = native.write(products.response);
@@ -1322,8 +1313,7 @@ ${temporalV2 ? "  output[at + 7u] = bitcast<vec4u>(textureLoad(resolved_color, p
       reports.push({
         ...spec,
         directoryBytes: plan.bytes,
-        directoryPadding: plan.lookupOffset - plan.descriptorBytes - plan.solarBytes,
-        solarPublicationBytes: plan.solarBytes,
+        directoryPadding: plan.lookupOffset - plan.descriptorBytes,
         frames: frameReports
       });
     }

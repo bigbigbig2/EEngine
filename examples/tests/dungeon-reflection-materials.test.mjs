@@ -154,11 +154,13 @@ test("Reflection material controls reject invalid edits atomically and accept la
   });
 });
 
-test("Cooked configuration runs after cell activation and before GPU material preparation", () => {
+test("Cooked material editing uses the current attachAssetRelease material callback", () => {
   const source = readFileSync(new URL("../lib/cooked-scene.ts", import.meta.url), "utf8");
-  const register = source.indexOf("configureMaterials?.(source.materials)");
-  assert.ok(register > source.indexOf("await source.activateCell(cell, scene, signal)"));
-  assert.ok(register < source.indexOf("renderer.prepare(scene)"));
+  assert.match(source, /const attach = \(\) =>\s*renderer\.attachAssetRelease\(scene, source, \{/);
+  assert.match(
+    source,
+    /onMaterial: configureMaterials && \(\(material\) => configureMaterials\(\[material\]\)\)/
+  );
   const keys = new Set(PANEL.sections.flatMap((section) => section.controls).map((field) => field.key));
   for (const id of [
     "reflection-material-mode",

@@ -26,7 +26,12 @@ export { PointLight } from "./light/PointLight.js";
 export { ProjectionMappingType } from "./loaders/ProjectionMappingType.js";
 export { View } from "./render/View.js";
 export type { ViewOptions, ViewTarget } from "./render/View.js";
-export { Renderer, type RendererCapabilities, type RendererInitializeOptions } from "./render/Renderer.js";
+export {
+  Renderer,
+  type AssetReleaseRenderOptions,
+  type RendererCapabilities,
+  type RendererInitializeOptions
+} from "./render/Renderer.js";
 export {
   DEFAULT_RENDERER_CONFIG,
   mergeRendererConfig,

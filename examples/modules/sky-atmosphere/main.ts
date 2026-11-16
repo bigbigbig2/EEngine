@@ -1,3 +1,6 @@
+import { ExampleLoadingScreen } from "../../shared/loading-screen.ts";
+import { allowPanelFrame } from "../../shared/panel-frame-control.ts";
+import { mountLibraryPanel } from "../../shared/panel-runtime.ts";
 import { observeRendererControls } from "../../shared/renderer-control-observation.ts";
 import { PANEL } from "./panel.ts";
 import { ExampleControls } from "../../shared/example-controls.ts";
@@ -23,6 +26,11 @@ import {
   type SkySceneSettings
 } from "./scene.ts";
 
+const loader = new ExampleLoadingScreen({
+  name: document.title,
+  mode: "cooked",
+  scene: () => skyScene?.scene
+});
 const ui = new ExampleControls(PANEL);
 
 type Mutable<T> = { -readonly [K in keyof T]: T[K] };
@@ -112,6 +120,7 @@ function setPhase(text: string): void {
 }
 
 function fail(reason: unknown): void {
+  loader.fail(reason);
   if (disposed) return;
   const message = reason instanceof Error ? reason.message : String(reason);
   running = false;
@@ -153,7 +162,7 @@ function bindVsmRange(id: string, key: keyof VsmSettings, digits = 2): void {
 function syncRendererSettings(): void {
   if (!renderer) return;
   renderer.shadowVisibilityEnabled = ui.flag("vsm");
-  renderer.setVsmSettings(vsmState);
+  // VSM settings are edited through the shared module owner, not a copied snapshot.
   renderer.setResolutionScale(renderScale);
   renderer.fsr3_enabled = quality.antiAliasing;
   renderer.temporal_jitter_enabled = quality.cameraJitter;
@@ -221,14 +230,11 @@ function report(): Record<string, unknown> {
       : null,
     startup: {
       firstRenderedFrameAtMs: firstRenderedAtMs,
-      timeToFirstRenderedFrameMs:
-        firstRenderedAtMs === null ? null : firstRenderedAtMs - startTime,
+      timeToFirstRenderedFrameMs: firstRenderedAtMs === null ? null : firstRenderedAtMs - startTime,
       renderedFrameCount: renderer?.frameSubmissionEvidence()?.renderedFrameCount ?? 0
     },
     rendererInitialization:
-      renderer?.device !== undefined && skyScene
-        ? renderer.initializationEvidence(skyScene.scene)
-        : null,
+      renderer?.device !== undefined && skyScene ? renderer.initializationEvidence(skyScene.scene) : null,
     texturePreparation: renderer?.device !== undefined ? renderer.texturePreparationEvidence() : null,
     camera: {
       position: { x: camera.position.x, y: camera.position.y, z: camera.position.z },
@@ -280,13 +286,10 @@ function frame(time: number): void {
   lastTime = time;
   orbit.update(delta);
   const started = performance.now();
-  renderer.render(skyScene.scene, camera, delta);
+  if (allowPanelFrame(renderer)) renderer.render(skyScene.scene, camera, delta);
   cpuMs = performance.now() - started;
   frameCount += 1;
-  if (
-    firstRenderedAtMs === null &&
-    (renderer.frameSubmissionEvidence()?.renderedFrameCount ?? 0) > 0
-  ) {
+  if (firstRenderedAtMs === null && (renderer.frameSubmissionEvidence()?.renderedFrameCount ?? 0) > 0) {
     firstRenderedAtMs = performance.now();
     readyAt = firstRenderedAtMs;
     setPhase(`就绪 · ${skyScene.metadata.instances} 个实例 / ${skyScene.metadata.triangles} 三角形`);
@@ -385,11 +388,11 @@ function wireControls(): void {
   ui.onChange("jitter", () => setQuality("cameraJitter", ui.flag("jitter")));
   ui.watch("vsm-radius", () => ui.disable("vsm-radius", renderer?.vsmSettings.filterMode !== "soft-pcss"));
   ui.onChange("vsm-filter", () => {
-    vsmState.filterMode = ui.value("vsm-filter") as VsmSettings["filterMode"];
+    renderer?.setVsmSettings({ filterMode: ui.value("vsm-filter") as VsmSettings["filterMode"] });
     syncRendererSettings();
   });
   ui.onChange("vsm-debug-view", () => {
-    vsmState.debugView = ui.value("vsm-debug-view") as VsmSettings["debugView"];
+    renderer?.setVsmSettings({ debugView: ui.value("vsm-debug-view") as VsmSettings["debugView"] });
     syncRendererSettings();
   });
   ui.onAction("vsm-rebuild", () => {
@@ -398,6 +401,7 @@ function wireControls(): void {
   });
   ui.onAction("vsm-reset", () => {
     Object.assign(vsmState, VSM_DEFAULT_SETTINGS);
+    renderer?.setVsmSettings(VSM_DEFAULT_SETTINGS);
     syncVsmInputs();
     syncRendererSettings();
   });
@@ -488,7 +492,9 @@ async function start(): Promise<void> {
   skyScene = createSkyScene();
   wireControls();
   setPhase("准备图像编码内核…");
-  const imageTextureKernels = await exampleImageKernels();
+  const imageTextureKernels = await loader.task("environment", "读取并校验本地图像处理内核", () =>
+    exampleImageKernels()
+  );
   if (disposed) return;
   setPhase("初始化 WebGPU…");
   renderer = new Renderer({
@@ -506,10 +512,11 @@ async function start(): Promise<void> {
   renderer.packed_visibility_hzb_enabled = geometry.hzb;
   renderer.packed_visibility_sse_threshold = geometry.sse;
   renderer.bloom_enabled = false;
-  await renderer.initialize({ context });
+  await loader.initialize(renderer, { context });
   const disposeTools = await mountDemoDevTools(renderer);
   ui.panel.onDispose(disposeTools);
   resize();
+  renderer.setVsmSettings(vsmState);
   applySettings();
   setPhase("加载离线 Cook 资产…");
   cookedScene = await loadCookedScene(
@@ -524,6 +531,7 @@ async function start(): Promise<void> {
     await cookedScene.dispose();
     return;
   }
+  await loader.prepare(renderer, skyScene.scene);
   skyScene.attachMaterials(cookedScene.materials);
   renderer.invalidateTemporalHistory();
   skyScene.setOfflineMetadata({
@@ -538,6 +546,7 @@ async function start(): Promise<void> {
 }
 
 function dispose(): Promise<void> {
+  loader.cancel();
   if (closing) return closing;
   disposed = true;
   running = false;
@@ -553,7 +562,28 @@ function dispose(): Promise<void> {
 window.addEventListener("pagehide", () => void dispose(), { once: true });
 
 void start()
-  .then(() => observeRendererControls(ui, () => renderer))
+  .then(() => {
+    observeRendererControls(ui, () => renderer);
+    mountLibraryPanel({
+      id: "sky-atmosphere",
+      panel: ui.panel,
+      ui,
+      renderer: () => renderer,
+      scene: () => skyScene?.scene,
+      camera,
+      controls: () => orbit,
+      canvas,
+      modules: ["vsm"],
+      physicalSky: true,
+      nativeBaseline: false,
+      resetCamera: () => {
+        void ui.run("frame-scene");
+      },
+      release: dispose,
+      report: report,
+      framing: () => cookedScene?.framing
+    });
+  })
   .catch(fail);
 
 window.addEventListener("pagehide", () => ui.dispose(), { once: true });

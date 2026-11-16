@@ -27,6 +27,15 @@ export function observeRendererControls(ui: ExampleControls, renderer: () => Ren
       return Number.isFinite(fps) ? fps.toFixed(1) : "--";
     });
   }
+  for (const [key, property] of [
+    ["vsm-filter", "filterMode"],
+    ["vsm-debug-view", "debugView"],
+    ["vsm-depth-bias", "depthBiasTexels"],
+    ["vsm-angular-bias", "angularBiasTexels"],
+    ["vsm-coverage", "clipExtentScale"]
+  ] as const) {
+    if (ui.has(key)) ui.observe(key, () => renderer()?.vsmSettings[property] ?? ui.draft(key));
+  }
   const fields: Record<string, (r: Renderer) => ControlValue> = {
     vsm: (r) => r.shadowVisibilityEnabled,
     xegtao: (r) => r.ambientOcclusionSettings.enabled,
@@ -42,6 +51,7 @@ export function observeRendererControls(ui: ExampleControls, renderer: () => Ren
     sse: (r) => r.packed_visibility_sse_threshold,
     "render-scale": (r) => r.internal_resolution_scale,
     "debug-view": (r) => r.render_debug_view,
+    "vt-view": (r) => r.render_debug_view,
     exposure: (r) => r.fixedExposure
   };
   const reflection = ui.has("ssr-resolution");
@@ -60,7 +70,7 @@ export function observeRendererControls(ui: ExampleControls, renderer: () => Ren
         radius: "radiusMeters",
         scale: "metersPerWorldUnit",
         strength: "strength",
-        power: "finalValuePower",
+        power: "finalValuePower"
       } as const);
   for (const [key, property] of Object.entries(shortSettings)) {
     if (!ui.has(key)) continue;

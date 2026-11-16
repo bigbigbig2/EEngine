@@ -43,6 +43,7 @@ import { VIEW_GEOMETRY_WINDOW_WGSL } from "../shaders/view_geometry_window.js";
 import { nativePacketVisibilityShader } from "../shaders/native_packet_visibility.js";
 import { GEOMETRY_PAGE_DEMAND_MAX_RECORD_CAPACITY_V1 } from "../gpu/GeometryPageDemandAbiV1.js";
 import { beginNativeComputePass, beginNativeRenderPass } from "../devtools/NativeScopes.js";
+import { SHADOW_TILE_DOMAIN_BYTES } from "../shaders/shadow_tile_domain.js";
 
 interface PipelinePack {
   readonly instanceLayout: GPUBindGroupLayout;
@@ -112,7 +113,8 @@ function pipelinePack(graphics: GraphicsContext): PipelinePack {
     entries: [
       { binding: 0, visibility: 4, texture: { sampleType: "unfilterable-float" } },
       write(1),
-      write(2)
+      write(2),
+      read(3)
     ]
   });
   const dispatchLayout = device.createBindGroupLayout({ entries: [write(0)] });
@@ -214,6 +216,7 @@ interface Batch {
 }
 
 export interface ViewGeometryFrame {
+  readonly shadowTiles?: GPUBuffer;
   readonly hierarchyView: GeometryHierarchyView;
   readonly viewportWidth: number;
   readonly worldToClipMatrix?: ArrayLike<number>;
@@ -315,7 +318,8 @@ export class ViewGeometryExecution {
   readonly #windowGroups: readonly GPUBindGroup[];
   readonly #routes: readonly Route[];
   #batches: readonly Batch[] = [];
-  readonly #hzbGroups = new WeakMap<GPUTextureView, GPUBindGroup>();
+  readonly #hzbGroups = new WeakMap<GPUTextureView, WeakMap<GPUBuffer, GPUBindGroup>>();
+  readonly #emptyShadowTiles: GPUBuffer;
   readonly #emptyHzb: GPUTexture;
   readonly #emptyHzbView: GPUTextureView;
   #destroyed = false;
@@ -513,6 +517,7 @@ export class ViewGeometryExecution {
       });
       device.queue.writeTexture({ texture: this.#emptyHzb }, new Float32Array([0]), {}, [1, 1]);
       this.#emptyHzbView = this.#emptyHzb.createView();
+      this.#emptyShadowTiles = this.allocate("Geometry/no shadow domain", SHADOW_TILE_DOMAIN_BYTES, GPUBufferUsage.STORAGE);
       this.#instanceGroup = device.createBindGroup({
         layout: this.#pack.instanceLayout,
         entries: [camera, this.#instanceSettings, scene.instances, runtime.activeSlots, this.instances].map(
@@ -873,6 +878,7 @@ export class ViewGeometryExecution {
         device.createBindGroup({ layout: layouts[3]!, entries: route.materialEntries })
       ];
       for (let side = 0; side < 2; side++) {
+        if ((route.sides & (1 << side)) === 0) continue;
         const bin = rasterClass * 2 + side;
         const constants = this.allocate(
           "Packet raster route",
@@ -940,6 +946,7 @@ export class ViewGeometryExecution {
       }
     );
     device.queue.writeBuffer(this.#view, 0, view);
+    device.queue.writeBuffer(this.#view, HIERARCHICAL_VIEW_OFFSETS.orthographic + 12, new Float32Array([Number(frame.shadowTiles !== undefined)]));
     // SSE must use this frame's projective transform. Prediction has its own
     // frozen previous transform in SelectionSettings; it cannot supply LOD.
     encoder.copyBufferToBuffer(this.camera, 384, this.#view, HIERARCHICAL_VIEW_OFFSETS.worldToClip, 64);
@@ -1179,17 +1186,24 @@ export class ViewGeometryExecution {
   }
 
   private hzbGroup(hzb: GPUTextureView): GPUBindGroup {
-    let group = this.#hzbGroups.get(hzb);
+    const shadowTiles = this.#frame?.shadowTiles ?? this.#emptyShadowTiles;
+    let roles = this.#hzbGroups.get(hzb);
+    if (!roles) {
+      roles = new WeakMap();
+      this.#hzbGroups.set(hzb, roles);
+    }
+    let group = roles.get(shadowTiles);
     if (!group) {
       group = this.graphics.device.createBindGroup({
         layout: this.#pack.hzbLayout,
         entries: [
           { binding: 0, resource: hzb },
           { binding: 1, resource: { buffer: this.#demandActive } },
-          { binding: 2, resource: { buffer: this.#demandMask } }
+          { binding: 2, resource: { buffer: this.#demandMask } },
+          { binding: 3, resource: { buffer: shadowTiles } }
         ]
       });
-      this.#hzbGroups.set(hzb, group);
+      roles.set(shadowTiles, group);
     }
     return group;
   }

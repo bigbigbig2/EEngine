@@ -1,21 +1,10 @@
 import { SSSR_FRAME_WGSL } from "./sssr_common.js";
 
-export const SSSR_DEPTH_COPY_WGSL = /* wgsl */ `
-@group(0) @binding(0) var source: texture_depth_2d;
-@group(0) @binding(1) var output_depth: texture_storage_2d<r32float, write>;
-@compute @workgroup_size(8, 8)
-fn main(@builtin(global_invocation_id) id: vec3u) {
-  if (any(id.xy >= textureDimensions(output_depth))) {
-    return;
-  }
-  textureStore(output_depth, vec2i(id.xy), vec4f(textureLoad(source, vec2i(id.xy), 0)));
-}
-`;
-
 // Native reverse-Z nearest reduction. NPOT coverage is conservative in the
 // normalized grids actually used by traversal; no cross-workgroup spin barrier.
-export const SSSR_DEPTH_REDUCE_WGSL = /* wgsl */ `
-@group(0) @binding(0) var source: texture_2d<f32>;
+export function sssrDepthReduceWgsl(raw: boolean): string {
+  return /* wgsl */ `
+@group(0) @binding(0) var source: ${raw ? "texture_depth_2d" : "texture_2d<f32>"};
 @group(0) @binding(1) var output_depth: texture_storage_2d<r32float, write>;
 @compute @workgroup_size(8, 8)
 fn main(@builtin(global_invocation_id) id: vec3u) {
@@ -29,12 +18,13 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
   var nearest = 0.0;
   for (var y = first.y; y < end.y; y++) {
     for (var x = first.x; x < end.x; x++) {
-      nearest = max(nearest, textureLoad(source, vec2i(vec2u(x, y)), 0).x);
+      nearest = max(nearest, textureLoad(source, vec2i(vec2u(x, y)), 0)${raw ? "" : ".x"});
     }
   }
   textureStore(output_depth, vec2i(id.xy), vec4f(nearest));
 }
 `;
+}
 
 // AMD MIT: prepare_blue_noise_texture.h::SampleRandomNumber/Vector2D.
 export const SSSR_BLUE_NOISE_WGSL = /* wgsl */ `

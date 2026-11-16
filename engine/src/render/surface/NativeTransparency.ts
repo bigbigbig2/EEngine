@@ -29,7 +29,7 @@ export interface NativeTransparencyFrame {
   readonly temporal?: {
     readonly receiver: GPUTexture;
     readonly depth: GPUTexture;
-    readonly view: Uint8Array<ArrayBuffer>;
+    readonly viewBuffer: GPUBuffer;
   };
   readonly lightingEntries: readonly GPUBindGroupEntry[];
   readonly virtualFeedback?: GPUBuffer;
@@ -161,9 +161,6 @@ export class NativeTransparency {
     encoder.copyBufferToBuffer(frame.camera, 384, state.view, 0, 64);
     encoder.copyBufferToBuffer(frame.camera, 128, state.view, 64, 64);
     encoder.copyBufferToBuffer(frame.camera, 240, state.view, 128, 12);
-    const temporalView = frame.temporal
-      ? command.allocateTransientBufferAndLoad(frame.temporal.view.buffer, GPUBufferUsage.UNIFORM)
-      : undefined;
     const clear = encoder.beginComputePass({ label: "Transparency/clear bounded layers" });
     const clearPipeline = this.clearLayers.requirePrepared();
     clear.setPipeline(clearPipeline);
@@ -290,7 +287,7 @@ export class NativeTransparency {
               { binding: 13, resource: createNativeTextureView(frame.depth) },
               { binding: 14, resource: { buffer: state.parameters } },
               { binding: 15, resource: { buffer: frame.layers } },
-              ...(temporal ? [{ binding: 16, resource: { buffer: temporalView! } }] : [])
+              ...(temporal ? [{ binding: 16, resource: { buffer: frame.temporal!.viewBuffer } }] : [])
             ];
             pass.setBindGroup(0, this.groups.create(device, { layout: compiled.layouts[0]!, entries }));
             pass.setIndexBuffer(

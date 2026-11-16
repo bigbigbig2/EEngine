@@ -97,6 +97,10 @@ function report() {
     sse: activeRenderer?.packed_visibility_sse_threshold,
     source: source?.evidence(), publication: activeRenderer?.sourcePublicationEvidence(),
     streaming: activeRenderer?.geometryStreamingEvidence(scene), refinement: activeRenderer?.sceneRefinementEvidence(scene),
+    materialQuality: activeRenderer?.graphics.materialQuality,
+    bootstrapShading: activeRenderer?.sceneUsesBootstrapShading(scene),
+    postEffects: { bloom: activeRenderer?.bloom_enabled, fsr: activeRenderer?.fsr3_enabled,
+      jitter: activeRenderer?.temporal_jitter_enabled },
     memory: !closed ? activeRenderer?.memoryEvidence() : null,
     geometry: activeRenderer && !closed ? geometryProductGpuBudgetEvidence(activeRenderer.device) : null,
     effects: { vsm: activeRenderer?.shadowVisibilityEnabled, ao: activeRenderer?.ambientOcclusionSettings.enabled,
@@ -112,6 +116,8 @@ async function detach() {
 async function resume() {
   if (!source || attachment || closed) return;
   attachment = await source.attach(scene, abort.signal);
+  if (attachment.placements !== source.product.placements) throw new Error("森林重挂实例目录不完整");
+  await renderer!.prepare(scene);
   paused = false;
 }
 async function close() {
@@ -141,6 +147,7 @@ async function start() {
   info = await response.json();
   for (const view of info.cameras) cameraSelect.add(new Option(view.label, view.id));
   renderer = new Renderer({ imageTextureKernels: await exampleImageKernels(),
+    materialQuality: "Reference",
     autoExposure: false, fixedExposure: Number(query.get("exposure") ?? 7), renderScale: 1,
     enableVsm: false, enablePhysicalEnvironment: true,
     ambientOcclusion: { enabled: false }, screenSpaceReflections: { enabled: false }, surfelGi: { enabled: false },

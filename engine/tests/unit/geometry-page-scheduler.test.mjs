@@ -187,7 +187,9 @@ test("hidden stage credit survives uncommitted publication and releases on commi
   scheduler.ingestDemands([0, 1, 2, 3].map(pageId => demand({ pageId, currentViewMissing: true })));
   await scheduler.drainReads();
   const sink = { stagePage() {} };
-  assert.equal(scheduler.drainStageBudget(sink), 352);
+  assert.equal(scheduler.drainStageBudget(sink, undefined, 0), 176);
+  assert.equal(scheduler.evidence().stageBudgetDeferrals, 1);
+  assert.equal(scheduler.drainStageBudget(sink, undefined, 0), 176);
   assert.equal(scheduler.drainStageBudget(sink), 0);
   assert.equal(scheduler.evidence().stagedBytes, 352);
   const selection = {

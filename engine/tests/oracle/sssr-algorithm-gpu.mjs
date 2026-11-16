@@ -112,7 +112,7 @@ export async function runSssrAlgorithmGpuOracle(device) {
   });
   const makeFixture = (width, height, exposure = 1, bothLobes = true, variation = false) => {
     const pixels = width * height;
-    const packet = new Uint32Array(pixels * 8);
+    const packet = new Uint32Array(pixels * 9);
     const env = [2, 1, 0.5];
     const response = [0.25, 0.2, 0.1, bothLobes ? 0.04 : 0];
     const baseline709 = env.map((v, c) => v * (response[c] + response[3]) * exposure);
@@ -442,7 +442,8 @@ fn function_main(@builtin(global_invocation_id) id: vec3u) {
             { binding: 3, resource: { buffer: fixture.input.currentExposure, size: 4 } },
             { binding: 4, resource: { buffer: fixture.input.previousExposure, size: 4 } },
             { binding: 5, resource: { buffer: set.surfaces[runtime.pending.write] } },
-            { binding: 6, resource: fixture.input.identity.createView() }
+            { binding: 6, resource: fixture.input.identity.createView() },
+            { binding: 7, resource: fixture.input.depth.createView() }
           ]
         })
       );
@@ -467,9 +468,10 @@ fn function_main(@builtin(global_invocation_id) id: vec3u) {
     const resultRead = observeBuffer(encoder, resultBuffer, resultBuffer.size, "function results");
     const limitedRead = observeBuffer(encoder, limitedResult, limitedResult.size, "bounded results");
     const lengthRead = observeTexture(encoder, set.rayLength, "large world distance");
-    const pyramidRead = Array.from({ length: products.capacity.mipCount }, (_, mip) =>
-      observeTexture(encoder, set.depth, `NPOT${mip}`, mip)
-    );
+    const pyramidRead = [observeTexture(encoder, fixture.input.depth, "NPOT raw depth"),
+      ...Array.from({ length: products.capacity.mipCount - 1 }, (_, mip) =>
+        observeTexture(encoder, set.depth, `NPOT${mip + 1}`, mip)
+      )];
     device.queue.submit([encoder.finish()]);
     const done = device.queue.onSubmittedWorkDone();
     runtime.commit(done);
@@ -692,6 +694,24 @@ fn function_main(@builtin(global_invocation_id) id: vec3u) {
     for (let i = 0; i < 323; i++) ids.set([1, 2, 3, 4], i * 4);
     ids.set([0xffffffff, 0x80000001, 0xdeadbeef, 0xabcdef01], (1 * 17 + 1) * 4);
     device.queue.writeTexture({ texture: fixture.input.identity }, ids, { bytesPerRow: 17 * 16 }, [17, 19]);
+    const aliased = makeFixture(17, 19, 1, true, true);
+    const permutationPhase = runtime.submittedPhase;
+    const ordered = await runFrame(aliased, true);
+    const originalSamples = aliased.packet.slice();
+    const sampleCount = 17 * 19;
+    for (let pixel = 0; pixel < sampleCount; pixel++) {
+      const reversed = sampleCount - 1 - pixel;
+      aliased.packet[pixel] = reversed + 1;
+      aliased.packet.set(originalSamples.subarray(sampleCount + pixel * 8, sampleCount + (pixel + 1) * 8),
+        sampleCount + reversed * 8);
+    }
+    device.queue.writeBuffer(aliased.input.receivers, 0, aliased.packet);
+    // Same stochastic phase is required for an exact layout-only comparison.
+    runtime.submittedPhase = permutationPhase;
+    const shared = await runFrame(aliased, true);
+    check(shared.output.every((value, index) => value === ordered.output[index]),
+      "permuted heterogeneous sample IDs retain exact full HDR energy");
+    results.push({ name: "indexed-heterogeneous-sample-pool-permuted-HDR-energy", passed: true });
     const edge = await runFrame(fixture, true);
     for (let c = 0; c < 3; c++)
       near(edge.output[(1 * 17 + 1) * 4 + c], opaque[c], "no representative preserves original HDR");

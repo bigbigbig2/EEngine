@@ -341,16 +341,19 @@ for (let i = 0; i < 3; i++) {
     live = summary.find((x) => x.name === `A${i}-live`),
     capture = summary.find((x) => x.name === `A${i}-capture`);
   if (!before || !after) continue;
-  const control = await read(`A${i}-minimal-control.json`);
+  const control = await read(`A${i}-minimal-control.json`).catch((error) => {
+    if (error.code !== "ENOENT") throw error;
+    return null;
+  });
   const normalMs = (before.submissionIntervals.mean + after.submissionIntervals.mean) / 2,
     normalCpu = (before.renderSyncSubmitted.mean + after.renderSyncSubmitted.mean) / 2;
   overhead.push({
     round: i,
-    minimalControl: {
+    minimalControl: control ? {
       submitted: control.submitted,
       elapsedMs: control.ended - control.started,
       fps: (control.submitted * 1000) / (control.ended - control.started)
-    },
+    } : null,
     normalIntervalMs: normalMs,
     normalRenderCpuMs: normalCpu,
     liveDeltaIntervalMs: live ? live.submissionIntervals.mean - normalMs : null,

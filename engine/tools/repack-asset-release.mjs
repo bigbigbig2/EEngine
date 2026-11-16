@@ -6,6 +6,7 @@ import { planAssetRelease, verifyAssetRelease, imageBootstrapPayloads } from "./
 import { readBlob } from "./asset-release-accounting.mjs";
 import { openOegPackV6, MemoryRangeReadablePackV6 } from "../.test-dist/assets/OegPackV6.js";
 import { readImageTextureDirectory } from "../.test-dist/assets/ImageTextureProduct.js";
+import { buildReleaseStartupIndex } from "./release-startup-index.mjs";
 
 /** Release-only physical repack. No catalog, source, compiler or codec input. */
 export async function repackAssetRelease(
@@ -18,6 +19,7 @@ export async function repackAssetRelease(
     layout,
     signal,
     deriveModelBounds = false,
+    startupIndex = false,
     publicationConcurrency = 1,
     onProgress
   } = {}
@@ -110,6 +112,24 @@ export async function repackAssetRelease(
     });
   }
   await assignReleaseLocality(blobs, sceneId, read);
+  const startup = startupIndex ? await buildReleaseStartupIndex(sceneId, read) : undefined;
+  if (startup) {
+    const groupSpatial = new Map();
+    for (const blob of blobs) {
+      const spatial = startup.spatial.get(blob.id);
+      if (spatial && blob.dependencyGroup && !blob.dependencyGroup.startsWith("membership/")) {
+        if (!groupSpatial.has(blob.dependencyGroup)) groupSpatial.set(blob.dependencyGroup, spatial);
+      }
+    }
+    for (const blob of blobs) {
+      const spatial = startup.spatial.get(blob.id) ?? groupSpatial.get(blob.dependencyGroup);
+      if (spatial) {
+        const phase = blob.firstUseClass ?? 3;
+        const kind = blob.kind === "geometry" ? "geometry" : blob.kind === "image" || blob.kind === "exact-alpha" ? "texture" : "metadata";
+        blob.dependencyGroup = `startup/${spatial}/${kind}/${phase}`;
+      }
+    }
+  }
   return planAssetRelease({
     output,
     store,
@@ -121,7 +141,8 @@ export async function repackAssetRelease(
     layout,
     signal,
     ioConcurrency: publicationConcurrency,
-    onProgress
+    onProgress,
+    startup
   });
 }
 
@@ -248,7 +269,7 @@ if (process.argv[1] && import.meta.url === pathToFileURL(resolve(process.argv[1]
   const [input, output, ...args] = process.argv.slice(2);
   if (!input || !output)
     throw new Error(
-      "Usage: repack-asset-release.mjs <release> <output> [--derive-model-bounds] [--cas directory] [--trace file.json] [--layout affinity|locality|trace|cost] [--shard-bytes N]"
+      "Usage: repack-asset-release.mjs <release> <output> [--derive-model-bounds] [--startup-index] [--cas directory] [--trace file.json] [--layout affinity|locality|trace|cost] [--shard-bytes N]"
     );
   const options = {};
   for (let i = 0; i < args.length; i++) {
@@ -256,6 +277,7 @@ if (process.argv[1] && import.meta.url === pathToFileURL(resolve(process.argv[1]
       const value = JSON.parse(await readFile(args[++i]));
       options.trace = value;
     } else if (args[i] === "--derive-model-bounds") options.deriveModelBounds = true;
+    else if (args[i] === "--startup-index") options.startupIndex = true;
     else if (args[i] === "--cas") options.cas = args[++i];
     else if (args[i] === "--layout") options.layout = args[++i];
     else if (args[i] === "--shard-bytes") options.shardBytes = Number(args[++i]);

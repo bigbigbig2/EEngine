@@ -1,0 +1,153 @@
+import type { NativeSurfaceGeometry } from "../surface/NativeSurface.js";
+import type { VsmFilterMode } from "../../gpu/GpuVsmFilterAbi.js";
+import { GpuBindGroupCache } from "../../gpu/GpuBindGroupResourceCache.js";
+import { opaqueDirectionalLightWgsl } from "../../shaders/opaque_directional_light.js";
+import { cloudLayoutEntries } from "../environment/CloudResources.js";
+import { createNativeTextureView } from "../../gpu/GPUTextureDescriptors.js";
+import { PACKED_CAMERA_TYPE } from "../../shaders/packed_camera.js";
+import { beginNativeComputePass } from "../../devtools/NativeScopes.js";
+
+interface DirectionalPipeline {
+  readonly layouts: readonly GPUBindGroupLayout[];
+  readonly ready: Promise<void>;
+  pipeline?: GPUComputePipeline;
+}
+
+export class OpaqueDirectionalLightPass {
+  private readonly pipelines = new Map<string, DirectionalPipeline>();
+  private readonly bindings = new GpuBindGroupCache();
+  private sampler?: GPUSampler;
+  private destroyed = false;
+
+  constructor(private readonly device: GPUDevice) {}
+
+  get solarSampler(): GPUSampler {
+    if (this.destroyed) {
+      throw new Error("Opaque directional owner is destroyed");
+    }
+    this.sampler ??= this.device.createSampler({
+      label: "Opaque directional/original solar LUT",
+      minFilter: "linear",
+      magFilter: "linear"
+    });
+    return this.sampler;
+  }
+
+  prepare(filter: VsmFilterMode, clouds: boolean): Promise<void> {
+    const key = `${filter}/${clouds}`;
+    const previous = this.pipelines.get(key);
+    if (previous) {
+      return previous.ready;
+    }
+    if (this.destroyed) {
+      throw new Error("Opaque directional owner is destroyed");
+    }
+    void this.solarSampler;
+    const read = (binding: number): GPUBindGroupLayoutEntry => ({
+      binding,
+      visibility: 4,
+      buffer: { type: "read-only-storage" }
+    });
+    const uniform = (binding: number): GPUBindGroupLayoutEntry => ({
+      binding,
+      visibility: 4,
+      buffer: { type: "uniform" }
+    });
+    const groups: GPUBindGroupLayoutEntry[][] = [
+      [
+        uniform(0), read(1), read(2), read(4),
+        { binding: 5, visibility: 4, texture: { sampleType: "uint" } },
+        { binding: 7, visibility: 4, storageTexture: { format: "rgba32float", access: "write-only" } },
+        read(11), read(12), read(13), read(14), read(15)
+      ],
+      [
+        read(2), uniform(9), uniform(8), uniform(12),
+        { binding: 10, visibility: 4, texture: { sampleType: "depth" } },
+        { binding: 14, visibility: 4, texture: { sampleType: "float" } },
+        { binding: 16, visibility: 4, sampler: { type: "non-filtering" } },
+        { binding: 20, visibility: 4, sampler: { type: "filtering" } },
+        ...(clouds ? cloudLayoutEntries(21, 4, true) : [])
+      ]
+    ];
+    const storage = groups.flat().filter((entry) => entry.buffer?.type === "read-only-storage").length;
+    const sampled = groups.flat().filter((entry) => entry.texture).length;
+    if (this.device.limits.maxStorageTexturesPerShaderStage < 1 ||
+        storage > this.device.limits.maxStorageBuffersPerShaderStage ||
+        sampled > this.device.limits.maxSampledTexturesPerShaderStage ||
+        groups.some((group) => group.length > this.device.limits.maxBindingsPerBindGroup)) {
+      throw new RangeError("Opaque directional footprint exceeds negotiated device limits");
+    }
+    const layouts = groups.map((entries) => this.device.createBindGroupLayout({ entries }));
+    const source = opaqueDirectionalLightWgsl(filter, clouds);
+    const candidate: DirectionalPipeline = {
+      layouts,
+      ready: this.device.createComputePipelineAsync({
+        label: `Opaque directional/${key}`,
+        layout: this.device.createPipelineLayout({ bindGroupLayouts: layouts }),
+        compute: { module: this.device.createShaderModule({ code: source }), entryPoint: "main" }
+      }).then((pipeline) => {
+        candidate.pipeline = pipeline;
+      })
+    };
+    this.pipelines.set(key, candidate);
+    return candidate.ready;
+  }
+
+  encode(encoder: GPUCommandEncoder, frame: {
+    readonly filter: VsmFilterMode;
+    readonly clouds: boolean;
+    readonly settings: GPUBuffer;
+    readonly camera: GPUBuffer;
+    readonly geometry: NativeSurfaceGeometry;
+    readonly materialPublication: GPUBuffer;
+    readonly visibility: GPUTexture;
+    readonly output: GPUTexture;
+    readonly lighting: readonly GPUBindGroupEntry[];
+  }): void {
+    const program = this.pipelines.get(`${frame.filter}/${frame.clouds}`);
+    if (!program?.pipeline || this.destroyed) {
+      throw new Error("Opaque directional pipeline must be admitted before frame encoding");
+    }
+    encoder.copyBufferToBuffer(frame.camera,
+      PACKED_CAMERA_TYPE.fields.find((field) => field.name === "view_projection_matrix_inverse")!.offset,
+      frame.settings, 32, 64);
+    const geometry: GPUBindGroupEntry[] = [
+      { binding: 0, resource: { buffer: frame.settings } },
+      { binding: 1, resource: { buffer: frame.geometry.completion } },
+      { binding: 2, resource: { buffer: frame.geometry.residentClusters } },
+      { binding: 4, resource: { buffer: frame.geometry.instances } },
+      { binding: 5, resource: createNativeTextureView(frame.visibility) },
+      { binding: 7, resource: createNativeTextureView(frame.output) },
+      { binding: 15, resource: { buffer: frame.materialPublication } },
+      ...frame.geometry.banks.map((buffer, index) => ({ binding: 11 + index, resource: { buffer } }))
+    ];
+    const bindings = new Set([2, 8, 9, 10, 12, 14, 16, 20, ...(frame.clouds ? [21, 22, 31] : [])]);
+    const lighting = frame.lighting.filter((entry) => bindings.has(entry.binding) && entry.binding !== 20);
+    lighting.push({ binding: 20, resource: this.sampler! });
+    if (lighting.length !== (frame.clouds ? 11 : 8) || new Set(lighting.map((entry) => entry.binding)).size !== lighting.length) {
+      throw new Error("Opaque directional bindings must exactly cover the original sampling inputs");
+    }
+    if (frame.output.format !== "rgba32float" || frame.output.width !== frame.visibility.width ||
+        frame.output.height !== frame.visibility.height || frame.settings.size < 96 ||
+        (frame.output.usage & (GPUTextureUsage.STORAGE_BINDING | GPUTextureUsage.TEXTURE_BINDING)) !==
+          (GPUTextureUsage.STORAGE_BINDING | GPUTextureUsage.TEXTURE_BINDING)) {
+      throw new RangeError("Opaque directional product must cover the complete full-rate visibility extent");
+    }
+    const pass = beginNativeComputePass(encoder, 299, { label: "Opaque directional/position-only Sun and VSM" });
+    pass.setPipeline(program.pipeline);
+    pass.setBindGroup(0, this.bindings.create(this.device, { layout: program.layouts[0]!, entries: geometry }));
+    pass.setBindGroup(1, this.bindings.create(this.device, { layout: program.layouts[1]!, entries: lighting }));
+    pass.dispatchWorkgroups(Math.ceil(frame.output.width / 8), Math.ceil(frame.output.height / 8));
+    pass.end();
+  }
+
+  releaseFrameResources(): void {
+    this.bindings.clear();
+  }
+
+  destroy(): void {
+    this.destroyed = true;
+    this.bindings.clear();
+    this.pipelines.clear();
+  }
+}

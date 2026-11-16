@@ -7,6 +7,9 @@ import {
 } from "../../.test-dist/render/vsm/VsmGeometryRaster.js";
 import { VSM_ATLAS_PAGE_CLEAR_WGSL } from "../../.test-dist/shaders/vsm_atlas_raster.js";
 import { ShadowMeshletBounds } from "../../.test-dist/render/ShadowMeshletBounds.js";
+import { GPU_FRAME_INSTANCE_STRIDE, GPU_FRAME_INSTANCE_OFFSETS } from "../../.test-dist/gpu/GpuFrameInstanceAbi.js";
+import { RESIDENT_CLUSTER_WORDS } from "../../.test-dist/gpu/ResidentClusterAbi.js";
+import { VIEW_GEOMETRY_CONTROL_BYTES } from "../../.test-dist/gpu/ViewGeometryAbi.js";
 import { AppearanceGraphBuilder } from "../../.test-dist/material/AppearanceGraph.js";
 import { compileAppearanceGraph } from "../../.test-dist/material/AppearanceGraphCompiler.js";
 import { lowerNativeMaterial } from "../../.test-dist/shaders/native_material.js";
@@ -151,9 +154,7 @@ fn native_material_evaluate(base:u32,inputs:NativeMaterialInputs)->array<f32,1>{
           }
         ]
       };
-      await prepareVsmGeometryProfile(graphics, publication, false, 2);
-      // Product source decoder and complete active-attribute layout compile too.
-      await prepareVsmGeometryProfile(graphics, publication, true, 2);
+      await prepareVsmGeometryProfile(graphics, publication, 2);
       const allInputs = new AppearanceGraphBuilder();
       let alpha;
       for (const [name, width] of [
@@ -183,7 +184,6 @@ fn native_material_evaluate(base:u32,inputs:NativeMaterialInputs)->array<f32,1>{
             }
           ]
         },
-        true,
         2
       );
       const shaderModule = device.createShaderModule({ code: VSM_ATLAS_PAGE_CLEAR_WGSL });
@@ -227,83 +227,45 @@ fn native_material_evaluate(base:u32,inputs:NativeMaterialInputs)->array<f32,1>{
         [5.27, -2.07, 0.25],
         [-2.09, 5.31, 0.25]
       ];
-      const metadata = new Uint32Array(92);
-      metadata[232 / 4] = 0;
-      metadata.set([0, 3, 0, 1], 60);
-      const metadataFloats = new Float32Array(metadata.buffer);
-      metadataFloats.set([-2.13, -2.07, 0.25, 0], 60 + 8);
-      metadataFloats.set([5.27, 5.31, 0.25, 0], 60 + 12);
-      const arena = make(metadata.byteLength, storage, metadata);
-      const payload = new Float32Array(77);
-      positions.forEach((p, i) => {
-        payload.set([0, 0, 1, 0], i * 24);
-        payload.set([1, 0, 0, 1], i * 24 + 4);
-        payload.set([i === 1 ? 1 : 0, i === 2 ? 1 : 0, 0, 0], i * 24 + 8);
-        payload.set([...p, 1], i * 24 + 20);
-      });
-      const payloadWords = new Uint32Array(payload.buffer);
-      payloadWords.set([0, 1, 2, 0x020100], 72);
-      const vertexPayload = make(payload.byteLength, storage, payload);
-      // A single valid Product ABI6 asset/group/raw SoA page; not an alternate decoder.
-      const productWords = new Uint32Array(96);
-      productWords.set([6, 1, 1, 96, 16, 32, 36, 68, 72, 84, 88, 92, 160, 0, 0, 0]);
-      productWords.set([3, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 0], 16);
-      productWords.set([0, 3, 0, 0], 32);
-      productWords.set([0, 1, 0, 1, 0, 1], 36 + 18);
-      productWords.set([0, 0, 160, 0], 84);
-      productWords.set([4, 0, 3, 160], 88);
-      productWords.set([0x80010, 0x0c000000, 0, 0], 92);
-      const productHeap = make(productWords.byteLength, storage, productWords),
-        productRaw = new Uint32Array(40),
-        productFloats = new Float32Array(productRaw.buffer);
-      productRaw.set([1, 64, 108, 112, 160], 11);
-      productRaw.set([3 | (1 << 8), 112, 108, 0xffffffff, 0], 16);
-      productFloats.set([-2.13, -2.07, 0.25], 21);
-      productFloats.set([5.27, 5.31, 0.25], 24);
-      productRaw[27] = 0x020100;
+      const residentWords = new Uint32Array(RESIDENT_CLUSTER_WORDS * 2);
+      residentWords[0] = 2;
+      residentWords.set([0, 0, 120, 6 | (1 << 8), 11], RESIDENT_CLUSTER_WORDS);
+      const residentFloats = new Float32Array(residentWords.buffer);
+      residentFloats.set([-2.13, -2.07, 0.25, 5.27, 5.31, 0.25], RESIDENT_CLUSTER_WORDS + 12);
+      const resident = make(residentWords.byteLength, storage, residentWords);
+      const payloadWords = new Uint32Array(32);
+      const payloadFloats = new Float32Array(payloadWords.buffer);
       for (let axis = 0; axis < 3; axis++)
-        for (let vertex = 0; vertex < 3; vertex++)
-          productFloats[28 + axis * 3 + vertex] = positions[vertex][axis];
-      productRaw.set([0, 0x00003c00, 0x3c000000], 37);
-      const productBank = make(160, storage, productRaw),
-        productBanks = [productBank, productBank, productBank, productBank];
-      const frameInstance = new Float32Array(72),
+        for (let vertex = 0; vertex < 6; vertex++)
+          payloadFloats[axis * 6 + vertex] = positions[vertex % 3][axis];
+      payloadWords.set([0, 0x00003c00, 0x3c000000, 0, 0x00003c00, 0x3c000000], 24);
+      const payloadBytes = new Uint8Array(payloadWords.buffer);
+      payloadBytes.set([0, 1, 2, 3, 4, 5], 120);
+      const bank = make(payloadWords.byteLength, storage, payloadWords);
+      const banks = [bank, bank, bank, bank];
+      const frameInstance = new Float32Array(6 * GPU_FRAME_INSTANCE_STRIDE / 4),
         instanceWords = new Uint32Array(frameInstance.buffer);
-      frameInstance.set([1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0], 16);
-      frameInstance.set([1, 0, 0, 1], 60);
-      frameInstance.set([0, 1, 0], 64);
-      frameInstance.set([0, 0, 1, 0], 68);
-      instanceWords[67] = 7;
-      const instances = make(frameInstance.byteLength, storage, frameInstance),
-        sourceInstances = make(176, storage, new Uint8Array(frameInstance.buffer, 0, 176));
+      const instances = make(frameInstance.byteLength, storage, frameInstance);
       const sourceCapacity = 131;
-      const workWords = new Uint32Array(8 + sourceCapacity * 10);
-      workWords.set([3, 3, 3, sourceCapacity, 0, 7, 0, 0]);
+      const workWords = new Uint32Array(VIEW_GEOMETRY_CONTROL_BYTES / 4 + sourceCapacity * 2);
+      workWords.set([3, 0, 7]);
       const work = make(workWords.byteLength, storage, workWords);
-      const meshletBuffer = make(128, storage, new Uint32Array(metadata.buffer, 240, 32));
       const bounds = new ShadowMeshletBounds(
         device,
         {
-          queue: work,
-          capacity: sourceCapacity,
-          productMode: true,
-          productBindings: { metadata: productHeap },
-          productBanks
-        },
-        sourceInstances,
-        meshletBuffer
+          refs: work,
+          instances,
+          resident,
+          capacity: { refs: sourceCapacity }
+        }
       );
       await bounds.preparePipelines();
       let raster = new VsmGeometryRaster(graphics, {
         geometry: {
-          meshletWork: work,
-          arena,
-          vertexPayload,
+          completion: work,
           instances,
-          productHeap,
-          productBanks,
-          source: [0, 60, 72, 75],
-          sourcePayload: [0, 0, 0, 0]
+          residentClusters: resident,
+          banks
         },
         publication,
         constants,
@@ -312,9 +274,9 @@ fn native_material_evaluate(base:u32,inputs:NativeMaterialInputs)->array<f32,1>{
         status,
         workCapacity: 3,
         pageCapacity: 2,
-        maxBytes: 12000
+        maxBytes: 2000
       });
-      check(raster.plan.chunkCount === 3, "Fixture did not force complete-page multi-chunk accumulation");
+      check(raster.plan.chunkCount === 1, "Compact source/page fixture did not fit three sources");
       const clearGroup = device.createBindGroup({
         layout: clearPipeline.getBindGroupLayout(0),
         entries: [
@@ -334,49 +296,46 @@ fn native_material_evaluate(base:u32,inputs:NativeMaterialInputs)->array<f32,1>{
         offpage = false,
         abort = false,
         invalid = false,
-        product = false,
         gradient = false,
         triangles = 1,
         sourceCount = 3,
         mixedBins = false,
-        noDirty = false
+        noDirty = false,
+        windows = 1,
+        disjoint = false
       } = {}) => {
-        instanceWords[2] = 3 | (mask ? 8 : 0) | (product ? 128 : 0);
-        instanceWords[11] = product ? 3 : 0;
-        frameInstance[16] = mirror ? -1 : 1;
-        frameInstance[19] = (mirror ? 1 : 0) + (offpage ? 100 : 0);
-        frameInstance[63] = mirror ? -1 : 1;
-        for (let i = 0; i < sourceCount; i++)
-          workWords.set(
-            [
-              0,
-              0,
-              0,
-              mixedBins ? i % 3 : gradient ? 2 : mask ? 1 : 0,
-              (mask ? 8 : 0) | (mixedBins && i % 2 ? 16 : 0),
-              0,
-              product ? 112 : 0,
-              product ? 108 : 0,
-              product ? 92 : 0,
-              product ? 3 | (1 << 8) : 0
-            ],
-            8 + i * 10
-          );
-        workWords.set([sourceCount, sourceCount, sourceCount], 0);
-        workWords[6] = invalid ? 1 : 0;
+        for (let slot = 0; slot < 6; slot++) {
+          const base = slot * GPU_FRAME_INSTANCE_STRIDE / 4;
+          instanceWords[base + 1] = slot % 3;
+          instanceWords[base + 2] = 3 | (mask ? 8 : 0) | (mixedBins && slot % 2 ? 16 : 0);
+          frameInstance.set([mirror ? -1 : 1, 0, 0, (mirror ? 1 : 0) + (offpage ? 100 : 0),
+            0, 1, 0, 0, 0, 0, 1, 0], base + 16);
+          frameInstance.set([1, 0, 0, mirror ? -1 : 1], base + GPU_FRAME_INSTANCE_OFFSETS.normalX / 4);
+          frameInstance.set([0, 1, 0], base + GPU_FRAME_INSTANCE_OFFSETS.normalY / 4);
+          frameInstance.set([0, 0, 1, 0], base + GPU_FRAME_INSTANCE_OFFSETS.normalZ / 4);
+          instanceWords[base + GPU_FRAME_INSTANCE_OFFSETS.generation / 4] = 7;
+        }
+        for (let index = 0; index < sourceCount; index++) {
+          const slot = mixedBins ? index % 6 : gradient ? 2 : mask ? 1 : 0;
+          if (mixedBins) {
+            const at = slot * GPU_FRAME_INSTANCE_STRIDE / 4 + 2;
+            instanceWords[at] = 3 | (index % 2 ? 16 : 0);
+          }
+          workWords.set([slot, 1], VIEW_GEOMETRY_CONTROL_BYTES / 4 + index * 2);
+        }
+        workWords.set([sourceCount, invalid ? 1 : 0, 7], 0);
         allocWords[0] = allocWords[1] = noDirty ? 0 : 2;
         device.queue.writeBuffer(allocation, 0, allocWords);
-        payloadWords[75] = backface ? 0x010200 : 0x020100;
-        metadata[63] = triangles;
-        // Triangle indices are packed bytes, not one word per triangle.
-        payloadWords[76] = 0x0201;
-        device.queue.writeBuffer(arena, 0, metadata);
-        productRaw[27] = payloadWords[75];
-        device.queue.writeBuffer(productBank, 0, productRaw);
+        payloadBytes.set(backface ? [0, 2, 1, 3, 5, 4] : [0, 1, 2, 3, 4, 5], 120);
+        for (let vertex = 3; vertex < 6; vertex++) {
+          payloadFloats[vertex] = positions[vertex - 3][0] + (disjoint ? 100 : 0);
+        }
+        residentWords[RESIDENT_CLUSTER_WORDS + 3] = 6 | (triangles << 8);
+        residentFloats[RESIDENT_CLUSTER_WORDS + 15] = disjoint ? 105.27 : 5.27;
+        device.queue.writeBuffer(resident, 0, residentWords);
         device.queue.writeBuffer(work, 0, workWords);
-        device.queue.writeBuffer(vertexPayload, 0, payload);
+        device.queue.writeBuffer(bank, 0, payloadWords);
         device.queue.writeBuffer(instances, 0, frameInstance);
-        device.queue.writeBuffer(sourceInstances, 0, new Uint8Array(frameInstance.buffer, 0, 176));
         const initialize = device.createCommandEncoder();
         initialize
           .beginRenderPass({
@@ -392,16 +351,19 @@ fn native_material_evaluate(base:u32,inputs:NativeMaterialInputs)->array<f32,1>{
         device.queue.submit([initialize.finish()]);
         const command = GPUCommandContext.create(graphics, "Renderer/visibility-frame");
         bounds.encode(command, identity, allocation);
-        raster.encode(
-          command,
-          camera,
-          () => begin(command),
-          (pass, indirect) => {
-            pass.setPipeline(clearPipeline);
-            pass.setBindGroup(0, clearGroup);
-            pass.drawIndirect(indirect, 48);
-          }
-        );
+        for (let window = 0; window < windows; window++) {
+          raster.encode(
+            command,
+            camera,
+            () => begin(command),
+            (pass, indirect) => {
+              pass.setPipeline(clearPipeline);
+              pass.setBindGroup(0, clearGroup);
+              pass.drawIndirect(indirect, raster.plan.chunkCount * 48);
+            },
+            window === 0
+          );
+        }
         if (abort) {
           command.abort();
         } else {
@@ -412,18 +374,23 @@ fn native_material_evaluate(base:u32,inputs:NativeMaterialInputs)->array<f32,1>{
         if (!abort && !invalid) {
           check(statistics[0] === 0, `Raster failed ${[...statistics.slice(0, 12)]}`);
           check(
-            statistics[1] === Math.ceil(sourceCount / raster.plan.chunkSize) &&
+            statistics[1] === (noDirty ? 0 : windows * Math.ceil(sourceCount / raster.plan.chunkSize)) &&
               statistics[2] === statistics[1],
             "Incomplete chunk terminal state"
           );
           check(
-            statistics[7] === (offpage || noDirty ? 0 : sourceCount * 3),
+            statistics[7] === (offpage || noDirty ? 0 : windows * sourceCount * 6),
             "Unique source vertices were repeated per page or dirty reject failed"
           );
           check(
-            statistics[8] === (offpage || noDirty ? 0 : sourceCount * (product ? 1 : triangles)),
+            statistics[8] === (offpage || noDirty ? 0 : windows * sourceCount * triangles),
             "Prepared triangle count changed"
           );
+          if (disjoint) {
+            check(statistics[12] === statistics[9] * 2, "Disjoint triangle candidate amplification was not counted");
+          } else {
+            check(statistics[12] === statistics[9], "Coherent source/page support added unexpected candidates");
+          }
         }
         if (invalid) check(statistics[0] !== 0, "Invalid Geometry was accepted");
         const staging = make(1280 * extent, GPUBufferUsage.COPY_DST | GPUBufferUsage.MAP_READ),
@@ -489,9 +456,10 @@ fn native_material_evaluate(base:u32,inputs:NativeMaterialInputs)->array<f32,1>{
         await run({ offpage: true });
         await run({ mask: true, gradient: true });
         await run({ mask: true, gradient: true, mirror: true });
-        await run({ product: true });
-        await run({ product: true, mask: true });
-        await run({ product: true, mask: true, mirror: true });
+        await run({ mask: true, windows: 2 });
+        await run({ triangles: 2, disjoint: true });
+        await run({ mask: true, triangles: 2, disjoint: true });
+        await run({ mask: true, gradient: true, triangles: 2, disjoint: true });
         const previous = raster;
         raster = new VsmGeometryRaster(
           graphics,
@@ -545,7 +513,7 @@ fn native_material_evaluate(base:u32,inputs:NativeMaterialInputs)->array<f32,1>{
               `Bin ${bin} counts/base mismatch: ${[...states.slice(bin * 4, bin * 4 + 4)]} expected ${[sources.length * 4, base, sources.length, 0]}`
             );
             check(
-              JSON.stringify([...draws.slice(bin * 4, bin * 4 + 4)]) ===
+              JSON.stringify([...draws.slice(((raster.plan.chunkCount - 1) * 6 + bin) * 4, ((raster.plan.chunkCount - 1) * 6 + bin + 1) * 4)]) ===
                 JSON.stringify([device.features.has("clip-distances") ? 3 : 15, sources.length * 4, 0, 0]),
               `Bin ${bin} draw mismatch`
             );
@@ -564,7 +532,7 @@ fn native_material_evaluate(base:u32,inputs:NativeMaterialInputs)->array<f32,1>{
         raster = new VsmGeometryRaster(graphics, {
           ...previous.input,
           workCapacity: sourceCapacity,
-          maxBytes: 800000
+          maxBytes: 16000
         });
         check(
           raster.plan.chunkCount > 1 &&
@@ -591,14 +559,16 @@ fn native_material_evaluate(base:u32,inputs:NativeMaterialInputs)->array<f32,1>{
           chunkCount,
           scratchBytes,
           opaqueMaskMirrorGutterLargeTriangle: true,
-          productSource: true,
+          residentSource: true,
           coverageGradients: true,
           sharedScratchRetirement: true,
-          multiSourceTriangleCsr: true,
+          multiSourcePageRanges: true,
           sixBinStableScan131Sources: true,
           partialFinalChunk: true,
           emptyFrameBundleRetry: true,
           abortRetry: true,
+          multipleRefWindows: true,
+          sourcePageFalseCandidatesRejected: true,
           invalidSource: true
         });
       } finally {
@@ -606,6 +576,8 @@ fn native_material_evaluate(base:u32,inputs:NativeMaterialInputs)->array<f32,1>{
         bounds.destroy();
         resources.forEach((r) => r.destroy());
         graphics.destroy();
+        await device.queue.onSubmittedWorkDone();
+        check(graphics.resource_accounting.snapshot().totalBytes === 0, "Resident raster retained accounted resources after destruction");
       }
     }
   } finally {

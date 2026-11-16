@@ -1,3 +1,6 @@
+import { ExampleLoadingScreen } from "../../shared/loading-screen.ts";
+import { allowPanelFrame } from "../../shared/panel-frame-control.ts";
+import { mountLibraryPanel, framingFromBounds } from "../../shared/panel-runtime.ts";
 import {
   DirectionalLight,
   FirstPersonControls,
@@ -19,9 +22,14 @@ import { ExampleFramePacing } from "../../shared/frame-pacing.ts";
 import { PANEL } from "./panel.ts";
 import { zorahLoadingStatus } from "./loading-state.ts";
 
+const loader = new ExampleLoadingScreen({
+  name: document.title,
+  mode: "cooked",
+  scene: () => scene
+});
 const ui = new ExampleControls(PANEL);
 const canvas = document.querySelector<HTMLCanvasElement>("#viewport")!;
-const camera = new PerspectiveCamera({ fovDegrees: 60, near: 0.02, far: 2000 });
+const camera = new PerspectiveCamera({ fovDegrees: 45, near: 0.02, far: 2000 });
 const scene = new Scene();
 const orbit = new OrbitControls(camera, canvas);
 const fly = new FirstPersonControls(camera, canvas);
@@ -77,6 +85,7 @@ function setPhase(text: string): void {
   document.getElementById("phase")!.textContent = text;
 }
 function fail(error: unknown): void {
+  loader.fail(error);
   if (closed) return;
   failure = error instanceof Error ? (error.stack ?? error.message) : String(error);
   const output = document.getElementById("phase")!;
@@ -175,15 +184,17 @@ function refresh(): void {
     fail(refinement?.error ?? world?.error ?? streaming?.lastError);
     return;
   }
-  setPhase(zorahLoadingStatus({
-    paused,
-    attaching,
-    pendingModels: world?.coarseCoverageKnown ? world.pendingModels : null,
-    pendingPages: streaming?.scheduler.pending ?? 0,
-    stagedPages: streaming?.scheduler.staged ?? 0,
-    refinementPhase: refinement?.phase ?? null,
-    error: null
-  }));
+  setPhase(
+    zorahLoadingStatus({
+      paused,
+      attaching,
+      pendingModels: world?.coarseCoverageKnown ? world.pendingModels : null,
+      pendingPages: streaming?.scheduler.pending ?? 0,
+      stagedPages: streaming?.scheduler.staged ?? 0,
+      refinementPhase: refinement?.phase ?? null,
+      error: null
+    })
+  );
 }
 const submitted = () => pacing?.submitted(performance.now());
 const wake = () => {
@@ -225,7 +236,7 @@ async function start(): Promise<void> {
   renderer.bloom_enabled = false;
   renderer.shadowVisibilityEnabled = false;
   renderer.packed_visibility_sse_threshold = Number(ui.value("sse"));
-  await renderer.initialize({ context });
+  await loader.initialize(renderer, { context });
   rendererReady = true;
   renderer.setToneMapping("neutral");
   renderer.device.addEventListener("uncapturederror", (event) => {
@@ -248,14 +259,16 @@ async function start(): Promise<void> {
     scene.add(light);
   }
   setPhase("读取场景目录");
-  source = await loadAssetRelease(
-    new URL("/__zorah/release.json", location.href).href,
-    abort.signal,
-    (event) => {
-      readBytes += event.bytes;
-      ranges += event.ranges;
-    },
-    { geometryMetadataBytes: budgets.loaderCpuMetadataBytes, locatorCacheBytes: 64 * MiB }
+  source = await loader.task("assets", "读取并核验完整场景目录", () =>
+    loadAssetRelease(
+      new URL("/__zorah/release.json", location.href).href,
+      abort.signal,
+      (event) => {
+        readBytes += event.bytes;
+        ranges += event.ranges;
+      },
+      { geometryMetadataBytes: budgets.loaderCpuMetadataBytes, locatorCacheBytes: 64 * MiB }
+    )
   );
   await attachDirectory();
   pacing = new ExampleFramePacing(
@@ -269,7 +282,7 @@ async function start(): Promise<void> {
       if (!renderer || closed || failure || paused) return false;
       const at = performance.now(),
         before = renderer.frame_count;
-      renderer.render(scene, camera, delta);
+      if (allowPanelFrame(renderer)) renderer.render(scene, camera, delta);
       cpuMs = cpuMs * 0.9 + (performance.now() - at) * 0.1;
       return renderer.frame_count > before;
     }
@@ -288,6 +301,27 @@ async function start(): Promise<void> {
   frameId = requestAnimationFrame(animate);
   refreshTimer = window.setInterval(refresh, 1000);
   observeRendererControls(ui, () => renderer);
+  mountLibraryPanel({
+    id: "zorah-virtual-geometry",
+    panel: ui.panel,
+    ui,
+    renderer: () => renderer,
+    scene: () => scene,
+    camera,
+    controls: () => (orbit.enabled ? orbit : fly),
+    canvas,
+    modules: [],
+    physicalSky: false,
+    nativeBaseline: true,
+    resetCamera: () => viewpoint("overview"),
+    release: async () => {
+      await close();
+    },
+    report: report,
+
+    framing: () => framingFromBounds(source?.product.bounds),
+    toneMapping: "neutral"
+  });
   ui.panel.setEnabled(true);
 }
 async function attachDirectory(): Promise<void> {
@@ -295,7 +329,10 @@ async function attachDirectory(): Promise<void> {
   attaching = true;
   const at = performance.now();
   try {
-    attachment = await source.attach(scene, abort.signal);
+    const owner = source;
+    attachment = await loader.task("geometry", "挂接完整场景目录与粗层", () =>
+      owner.attach(scene, abort.signal)
+    );
   } finally {
     attaching = false;
     attachmentMs = performance.now() - at;
@@ -308,6 +345,7 @@ async function detachDirectory(): Promise<void> {
   await renderer?.releaseScene(scene);
 }
 async function close(): Promise<unknown> {
+  loader.cancel();
   if (closing) return closing;
   closed = true;
   abort.abort();
@@ -386,10 +424,14 @@ ui.status("activation", "加载与容量", () =>
 ui.status(
   "capacities",
   "加载与容量",
-  () => "几何页峰值上限 4 GiB（当前地址格式）；描述符 256 MiB，GPU 元数据 512 MiB；CPU 源描述 8 GiB，共享描述 8 GiB，查询 4 GiB。"
+  () =>
+    "几何页峰值上限 4 GiB（当前地址格式）；描述符 256 MiB，GPU 元数据 512 MiB；CPU 源描述 8 GiB，共享描述 8 GiB，查询 4 GiB。"
 );
-ui.status("actual-settings", "加载与容量", () =>
-  `实际误差 SSE ${renderer?.packed_visibility_sse_threshold ?? ui.value("sse")} px；输出 ${renderer?.resolutionEvidence().output.join("×") ?? "等待初始化"}。目录完整与当前画面完整分别检查。`
+ui.status(
+  "actual-settings",
+  "加载与容量",
+  () =>
+    `实际误差 SSE ${renderer?.packed_visibility_sse_threshold ?? ui.value("sse")} px；输出 ${renderer?.resolutionEvidence().output.join("×") ?? "等待初始化"}。目录完整与当前画面完整分别检查。`
 );
 ui.status("allocated", "加载与容量", () =>
   rendererReady && !closed

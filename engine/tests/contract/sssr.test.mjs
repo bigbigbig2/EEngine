@@ -10,11 +10,13 @@ import {
 import {
   SCREEN_SPACE_REFLECTIONS_DEFAULT_SETTINGS as defaults,
   resolveScreenSpaceReflectionsSettings as resolve,
-  screenSpaceReflectionsHistoryKey as key
+  screenSpaceReflectionsHistoryKey as key,
+  screenSpaceReflectionsMaxAlpha
 } from "../../.test-dist/render/reflections/ScreenSpaceReflectionsSettings.js";
 import {
   planSssrCapacity,
   packSssrReceiver,
+  sssrReceiverBytes,
   resolveSssrMemorySettings
 } from "../../.test-dist/render/reflections/SssrAbi.js";
 
@@ -56,6 +58,28 @@ test("SSSR coat capability uses immutable graph/range proof and retains live zer
   }
 });
 
+test("SSSR publication parameter proof switches zero and nonzero coat without assuming unknown inputs", () => {
+  const graph = new AppearanceGraphBuilder();
+  graph.output(
+    "coatWeight",
+    graph.operation(
+      "multiply",
+      graph.parameter("coat weight", 1, { low: 0, high: 1 }),
+      graph.input("coat map", 1, "geometry", { low: 0, high: 1 })
+    )
+  );
+  const compiled = compileAppearanceGraph(graph.build());
+  assert.equal(appearanceCoatIsAbsent(compiled), false);
+  assert.equal(
+    appearanceCoatIsAbsent(compiled, () => 0),
+    true
+  );
+  assert.equal(
+    appearanceCoatIsAbsent(compiled, () => 0.25),
+    false
+  );
+});
+
 test("SSSR settings are atomic, f32 safe and do not mix strength with signal history", () => {
   assert.equal(defaults.enabled, false);
   assert.equal(defaults.reflectionResolution, "low-rate");
@@ -65,6 +89,10 @@ test("SSSR settings are atomic, f32 safe and do not mix strength with signal his
     { varianceThreshold: 0 },
     { reflectionResolution: "adaptive" },
     { maxRoughness: 0 },
+    { roughnessFadeEnd: 0 },
+    { roughnessFadeEnd: 1.01 },
+    { roughnessFadeEnd: NaN },
+    { roughnessFadeEnd: 1e-30 },
     { quality: "low" },
     { enabled: 1 },
     { unknown: 0 },
@@ -78,13 +106,18 @@ test("SSSR settings are atomic, f32 safe and do not mix strength with signal his
   assert.equal(key(defaults), key(resolve(defaults, { strength: 0.5 })));
   assert.notEqual(key(defaults), key(resolve(defaults, { reflectionResolution: "full-rate" })));
   assert.notEqual(key(defaults), key(resolve(defaults, { thicknessMeters: 0.03, metersPerWorldUnit: 2 })));
+  const routed = resolve(defaults, { maxRoughness: 0.6 });
+  assert.equal(screenSpaceReflectionsMaxAlpha(routed), Math.fround(0.55 ** 2));
+  assert.equal(key(routed), key(resolve(routed, { maxRoughness: 0.8 })));
+  assert.notEqual(key(routed), key(resolve(routed, { roughnessFadeEnd: 0.5 })));
+  assert.equal(screenSpaceReflectionsMaxAlpha(resolve(routed, { roughnessFadeEnd: 1 })), Math.fround(0.6 ** 2));
 });
 
 test("SSSR complete viewport capacities include both lobes and skinny mip chains", () => {
   const p = planSssrCapacity(1920, 1080, limits);
-  assert.equal(p.receiverBytes, 66355200);
+  assert.equal(p.receiverBytes, 74649600);
   const base = planSssrCapacity(1920, 1080, limits, {}, false, 1);
-  assert.equal(base.receiverBytes, 1920 * 1080 * 24);
+  assert.equal(base.receiverBytes, 1920 * 1080 * 28);
   assert.equal(p.activeBytes - base.activeBytes, 8 * p.pixels + 32 * p.workPixels + 544);
   assert.throws(() => planSssrCapacity(16, 16, limits, {}, false, 0), /lobes/);
   assert.equal(p.rayBytes, 4147200);
@@ -96,7 +129,7 @@ test("SSSR complete viewport capacities include both lobes and skinny mip chains
   assert.equal(p.mipCount, 7);
   assert.ok(p.activeBytes <= 143 * p.pixels + 40 * p.tiles + 1048576);
   const narrow = planSssrCapacity(1, 2048, limits);
-  assert.equal(narrow.depthBytes, 4 * (2048 + 1024 + 512 + 256 + 128 + 64 + 32));
+  assert.equal(narrow.depthBytes, 4 * (1024 + 512 + 256 + 128 + 64 + 32));
   assert.ok(narrow.activeBytes <= 143 * narrow.pixels + 40 * narrow.tiles + 1048576);
   assert.equal(planSssrCapacity(1, 1, limits).mipCount, 1);
   assert.equal(
@@ -112,10 +145,10 @@ test("SSSR complete viewport capacities include both lobes and skinny mip chains
   const large = planSssrCapacity(
     3840,
     2160,
-    { ...limits, maxStorageBufferBindingSize: 256 * 1024 ** 2 },
+    { ...limits, maxStorageBufferBindingSize: 512 * 1024 ** 2 },
     { maxBytes: 2 * 1024 ** 3, ownerMaxBytes: 3 * 1024 ** 3 }
   );
-  assert.equal(large.receiverBytes, 265420800);
+  assert.equal(large.receiverBytes, 298598400);
   assert.throws(() => planSssrCapacity(1920, 1080, limits, { maxBytes: 1024 ** 2 }), /memory ceiling/);
   assert.throws(
     () => planSssrCapacity(16, 16, { ...limits, maxStorageTexturesPerShaderStage: 1 }),
@@ -126,7 +159,7 @@ test("SSSR complete viewport capacities include both lobes and skinny mip chains
 
 test("SSSR record preserves all normals, responses, baseline and flags; failure does not partially write", () => {
   const values = [1, 0, 0, 0.0016, 0, 1, 0, 0.0625, 0.25, 0.5, 0.75, 0.04, 1, 2, 3, 7];
-  const words = new Uint32Array(24).fill(0xdeadbeef);
+  const words = new Uint32Array(27).fill(0xdeadbeef);
   packSssrReceiver(values, words, 1);
   // IEEE binary16 independently decoded, not the production half codec.
   const half = (value) => {
@@ -135,10 +168,10 @@ test("SSSR record preserves all normals, responses, baseline and flags; failure 
     return (value & 0x8000 ? -1 : 1) * (e ? (1 + f / 1024) * 2 ** (e - 15) : f * 2 ** -24);
   };
   const decoded = [];
-  const written = new Set();
+  const written = new Set([1]);
   for (let region = 0; region < 4; region++) {
     for (let pair = 0; pair < 2; pair++) {
-      const index = region * 6 + 2 + pair;
+      const index = 3 + 8 + region * 2 + pair;
       const word = words[index];
       written.add(index);
       decoded.push(half(word & 65535), half(word >>> 16));
@@ -148,6 +181,7 @@ test("SSSR record preserves all normals, responses, baseline and flags; failure 
     assert.ok(Math.abs(value - values[index]) <= Math.max(2 ** -24, Math.abs(values[index]) / 1024))
   );
   assert.equal(decoded[15], 7);
+  assert.equal(words[1], 2, "pixel maps to its exact material sample");
   words.forEach((word, index) => {
     if (!written.has(index)) assert.equal(word, 0xdeadbeef);
   });
@@ -168,4 +202,19 @@ test("SSSR consumes exactly the pinned 1spp Sobol/scrambling data", async () => 
   );
   assert.equal(bytes.readUInt32LE(0), 32);
   assert.equal(bytes.readUInt32LE(65536 * 4), 162);
+});
+
+
+test("indexed receiver capacity admits full exceptions and zero-invalid map separately", () => {
+  for (const lobes of [1, 2]) {
+    const words = new Uint32Array(sssrReceiverBytes(3, lobes) / 4);
+    const values = [1, 0, 0, 0.04, 1, 0, 0, 0.09, 0.2, 0.3, 0.4, 0, 0.1, 0.2, 0.3, 3];
+    packSssrReceiver(values, words, 2, lobes);
+    assert.deepEqual([...words.subarray(0, 3)], [0, 0, 3]);
+    assert.ok(words.subarray(3 + 2 * (4 + 2 * lobes)).some(value => value !== 0));
+    const before = words.slice();
+    assert.throws(() => packSssrReceiver(values, words, 3, lobes));
+    assert.deepEqual(words, before);
+  }
+  assert.throws(() => sssrReceiverBytes(0, 2));
 });

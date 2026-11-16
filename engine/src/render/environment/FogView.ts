@@ -14,7 +14,7 @@ import {
   FOG_LIGHTING_DISTANCE,
   fogBindingsWgsl
 } from "../../shaders/fog.js";
-import { cloudBindingsWgsl, fogAtmosphereWgsl } from "../../shaders/clouds.js";
+import { cloudBindingsWgsl, fogAtmosphereWgsl, CLOUD_TRANSPORT_WGSL } from "../../shaders/clouds.js";
 import { cloudEntries } from "./CloudResources.js";
 import {
   LIGHT_DATABASE_READ_CHUNK,
@@ -26,6 +26,7 @@ import { VSM_PROJECTION_CONSTANT_BYTES } from "../../gpu/GpuVsmProjectionAbi.js"
 import { vsmSamplingWgsl } from "../../shaders/vsm_sampling.js";
 import { ATMOSPHERE_RUNTIME_WGSL } from "../../shaders/atmosphere/runtime.js";
 import { beginNativeComputePass, recordNativeFact } from "../../devtools/NativeScopes.js";
+import type { ResourceAccounting, ResourceHandle } from "../../gpu/ResourceAccounting.js";
 
 export interface FogFrame {
   readonly buffer: GPUBuffer;
@@ -43,10 +44,14 @@ const VOLUME_VECTORS = 7;
 const LIGHT_VECTORS = 4;
 
 const MAX_FRAME_ROLES = 3;
-/** View-owned transient coefficient/source publication. Combined prefixes belong to CloudView. No history of
- * accumulated opacity; all current cells are completely written each submission. */
+/** View-owned current incident and camera-column transport; no optical history. */
 export class FogView {
-  private readonly allocations: { buffer: GPUBuffer; busy: boolean; retired: boolean }[] = [];
+  private readonly allocations: {
+    buffer: GPUBuffer;
+    busy: boolean;
+    retired: boolean;
+    handle?: ResourceHandle;
+  }[] = [];
   private stopped = false;
   private emptyConstants!: GPUBuffer;
   private emptyDescriptors!: GPUBuffer;
@@ -55,14 +60,27 @@ export class FogView {
   private inject!: PreparedComputePipeline;
   private density!: PreparedComputePipeline;
   private lights!: PreparedComputePipeline;
-  constructor(private readonly device: GPUDevice) {}
+  private prefix!: PreparedComputePipeline;
+  constructor(
+    private readonly device: GPUDevice,
+    private readonly accounting?: ResourceAccounting
+  ) {}
+  private destroyAllocation(allocation: { buffer: GPUBuffer; handle?: ResourceHandle }): void {
+    allocation.buffer.destroy();
+    if (allocation.handle) {
+      this.accounting?.destroyed(allocation.handle);
+    }
+  }
   private initialize(): void {
     if (this.inject) {
       return;
     }
     const device = this.device;
     this.emptyConstants = device.createBuffer({ size: 1024, usage: GPUBufferUsage.UNIFORM });
-    this.emptyDescriptors = device.createBuffer({ size: (LOCAL_LIGHT_HEADER_WORDS + 1) * 4, usage: GPUBufferUsage.STORAGE });
+    this.emptyDescriptors = device.createBuffer({
+      size: (LOCAL_LIGHT_HEADER_WORDS + 1) * 4,
+      usage: GPUBufferUsage.STORAGE
+    });
     this.emptyDepth = device.createTexture({
       size: [1, 1],
       format: "depth32float",
@@ -190,10 +208,67 @@ fn fog_light_index(i:u32)->u32{return i;}
       layout: "auto",
       compute: { entryPoint: "main", module: device.createShaderModule({ code: densitySource }) }
     });
+    const prefixSource = `${ATMOSPHERE_RUNTIME_WGSL}
+${cloudBindingsWgsl(1, 0)}
+${CLOUD_TRANSPORT_WGSL}
+@group(0) @binding(0) var<storage, read_write> prefix_words: array<vec4f>;
+@group(1) @binding(7) var air_t: texture_2d<f32>;
+@group(1) @binding(8) var air_s: texture_3d<f32>;
+@group(1) @binding(9) var air_h: texture_3d<f32>;
+@compute @workgroup_size(8, 8)
+fn main(@builtin(global_invocation_id) id: vec3u) {
+  let h = fog_header();
+  if any(id.xy >= h.grid.xy) { return; }
+  let uv = (vec2f(id.xy) + .5) / vec2f(h.grid.xy);
+  let near = h.inverse * vec4f(uv * vec2f(2.0, -2.0) + vec2f(-1.0, 1.0), 1.0, 1.0);
+  let direction = normalize(near.xyz / near.w - h.camera[3].xyz);
+  let origin = h.camera[3].xyz * h.domain.z + vec3f(0.0, 6360000.0, 0.0);
+  let ground = cloud_sphere(origin, direction, 6360000.0);
+  let maximum = select(h.domain.y, min(h.domain.y, ground.x), ground.x > 0.0);
+  let intervals = cloud_transport_intervals(origin, direction, maximum);
+  var state = cloud_ray_state(direction);
+  var previous = 0.0;
+  for (var node = 0u; node < h.grid.z; node++) {
+    let distance = min(maximum, h.domain.x * pow(h.domain.y / h.domain.x, f32(node + 1u) / f32(h.grid.z)));
+    var cursor = previous;
+    for (var span = 0u; span < intervals.count; span++) {
+      let range = intervals.ranges[span];
+      let begin = max(cursor, range.x);
+      let end = min(distance, range.y);
+      if end <= begin { continue; }
+      if begin > cursor {
+        state.optics = cloud_compose(state.optics, cloud_air(origin + direction * cursor, origin + direction * begin, air_t, air_s, air_h, cloud_sampler));
+      }
+      cloud_advance_limit(&state, origin, direction, begin, end, range.y,
+        max(50.0, intervals.length / 494.0), 0.0, air_t, air_s, air_h, cloud_sampler);
+      cursor = end;
+    }
+    if cursor < distance {
+      state.optics = cloud_compose(state.optics, cloud_air(origin + direction * cursor, origin + direction * distance, air_t, air_s, air_h, cloud_sampler));
+    }
+    let at = h.offsets.w + 1u + (id.x + (id.y + node * h.grid.y) * h.grid.x) * 2u;
+    prefix_words[at] = vec4f(state.optics.luminance, state.weighted_depth);
+    prefix_words[at + 1u] = vec4f(state.optics.transmittance, state.depth_weight);
+    previous = distance;
+  }
+  if all(id.xy == vec2u(0u)) { prefix_words[h.offsets.w] = vec4f(1.0, 0.0, 0.0, 0.0); }
+}`
+      .replace("@group(1) @binding(34) var<storage,read> fog_words: array<vec4f>;", "")
+      .replaceAll("fog_words", "prefix_words");
+    this.prefix = new PreparedComputePipeline(device, {
+      label: "Fog/camera joint transmission prefix",
+      layout: "auto",
+      compute: { module: device.createShaderModule({ code: prefixSource }), entryPoint: "main" }
+    });
   }
   async prepare(): Promise<void> {
     this.initialize();
-    await Promise.all([this.inject.prepare(), this.density.prepare(), this.lights.prepare()]);
+    await Promise.all([
+      this.inject.prepare(),
+      this.density.prepare(),
+      this.lights.prepare(),
+      this.prefix.prepare()
+    ]);
   }
   stage(
     command: GPUCommandContext,
@@ -228,13 +303,20 @@ fn fog_light_index(i:u32)->u32{return i;}
       Math.ceil(height / FOG_GRID_PIXEL_SIZE),
       FOG_DEPTH_SLICES
     ] as const;
-    const cells = complex ? grid[0] * grid[1] * grid[2] : 0;
+    if (
+      Math.ceil(grid[0] / 8) > this.device.limits.maxComputeWorkgroupsPerDimension ||
+      Math.ceil(grid[1] / 8) > this.device.limits.maxComputeWorkgroupsPerDimension
+    ) {
+      throw new RangeError("Fog camera columns exceed negotiated dispatch capacity");
+    }
+    const cells = grid[0] * grid[1] * grid[2];
     const lightCount = snapshot.height.localLighting ? (local?.request.publication.ids.length ?? 0) : 0;
     const volumes = HEADER_VECTORS,
       lights = volumes + snapshot.volumes.length * VOLUME_VECTORS,
       coeff = lights + lightCount * LIGHT_VECTORS,
-      prefix = coeff + cells * FOG_CELL_VECTORS;
-    const bytes = Math.max(16, prefix * 16 + VSM_PROJECTION_CONSTANT_BYTES + 16 + shadowDescriptors * 16);
+      prefix = coeff + (complex ? cells * FOG_CELL_VECTORS : 0),
+      shadow = prefix + 1 + (snapshot.volumes.length === 0 ? cells * 2 : 0);
+    const bytes = Math.max(16, shadow * 16 + VSM_PROJECTION_CONSTANT_BYTES + 16 + shadowDescriptors * 16);
     if (bytes > this.device.limits.maxStorageBufferBindingSize || bytes > this.device.limits.maxBufferSize) {
       throw new RangeError("Fog working set exceeds negotiated storage capacity");
     }
@@ -242,7 +324,7 @@ fn fog_light_index(i:u32)->u32{return i;}
     if (!allocation) {
       for (const old of [...this.allocations]) {
         if (!old.busy) {
-          old.buffer.destroy();
+          this.destroyAllocation(old);
           this.allocations.splice(this.allocations.indexOf(old), 1);
         }
       }
@@ -258,6 +340,16 @@ fn fog_light_index(i:u32)->u32{return i;}
         busy: false,
         retired: false
       };
+      allocation.handle = this.accounting?.created(
+        {
+          kind: "buffer",
+          category: "transient",
+          owner: "FogView",
+          bytes,
+          label: "Fog/current incident and camera prefix"
+        },
+        allocation.buffer
+      );
       this.allocations.push(allocation);
     }
     allocation.busy = true;
@@ -270,7 +362,7 @@ fn fog_light_index(i:u32)->u32{return i;}
       settled = true;
       held.busy = false;
       if (held.retired) {
-        held.buffer.destroy();
+        this.destroyAllocation(held);
         this.allocations.splice(this.allocations.indexOf(held), 1);
       }
     };
@@ -333,6 +425,7 @@ fn fog_light_index(i:u32)->u32{return i;}
       f.set([v.density, v.fade_distance / Math.max(minScale, 1e-12), 0, 0], at + 24);
     }
     command.writeBuffer(allocation.buffer, 0, data, 0, data.byteLength);
+    command.clearBuffer(allocation.buffer, prefix * 16, 16);
     return {
       buffer: allocation.buffer,
       grid,
@@ -341,7 +434,7 @@ fn fog_light_index(i:u32)->u32{return i;}
       revision: snapshot.revision,
       bytes,
       snapshot,
-      shadowOffset: prefix * 16,
+      shadowOffset: shadow * 16,
       shadowDescriptors
     };
   }
@@ -465,6 +558,42 @@ fn fog_light_index(i:u32)->u32{return i;}
     }
     recordNativeFact(command.gpu_encoder, "fog.cells", frame.cells);
     recordNativeFact(command.gpu_encoder, "fog.bytes", frame.bytes);
+    this.encodePrefix(command, frame, environment, selection);
+  }
+
+  encodePrefix(
+    command: GPUCommandContext,
+    frame: FogFrame,
+    environment: PhysicalEnvironmentView,
+    selection: CloudSelection
+  ): void {
+    if (frame.snapshot.volumes.length > 0) {
+      return;
+    }
+    const prefix = this.prefix.requirePrepared();
+    const pass = beginNativeComputePass(command, 301, { label: "Fog/camera joint transmission prefix" });
+    pass.setPipeline(prefix);
+    pass.setBindGroup(
+      0,
+      this.device.createBindGroup({
+        layout: prefix.getBindGroupLayout(0),
+        entries: [{ binding: 0, resource: { buffer: frame.buffer } }]
+      })
+    );
+    pass.setBindGroup(
+      1,
+      this.device.createBindGroup({
+        layout: prefix.getBindGroupLayout(1),
+        entries: [
+          ...cloudEntries(selection, 0).filter((entry) => [0, 1, 2, 3, 4, 5, 6, 31].includes(entry.binding)),
+          { binding: 7, resource: environment.luts.views.transmittance },
+          { binding: 8, resource: environment.luts.views.scattering },
+          { binding: 9, resource: environment.luts.views.higherOrderScattering }
+        ]
+      })
+    );
+    pass.dispatchWorkgroups(Math.ceil(frame.grid[0] / 8), Math.ceil(frame.grid[1] / 8));
+    pass.end();
   }
   release(done: Promise<unknown>): void {
     for (const a of [...this.allocations]) {
@@ -472,8 +601,8 @@ fn fog_light_index(i:u32)->u32{return i;}
       if (!a.busy) {
         this.allocations.splice(this.allocations.indexOf(a), 1);
         void done.then(
-          () => a.buffer.destroy(),
-          () => a.buffer.destroy()
+          () => this.destroyAllocation(a),
+          () => this.destroyAllocation(a)
         );
       }
     }

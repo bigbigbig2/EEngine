@@ -6,6 +6,7 @@ import { prepareSurfaceAudit } from "./surface-audit.mjs";
 import { SssrRuntime } from "../../../engine/src/render/reflections/SssrRuntime.ts";
 import { geometryProductGpuBudgetEvidence } from "../../../engine/src/gpu/GeometryProductGpuBudget.ts";
 import { DEMO_CAPTURE_BUDGET } from "../../../examples/shared/devtools-host.ts";
+import { BPP_CENSUS_PROFILE } from "./bpp-census.mjs";
 
 const raf = () => new Promise((resolve) => requestAnimationFrame(resolve));
 export async function installAudit() {
@@ -31,6 +32,42 @@ export async function installAudit() {
     const original = owner[name];
     owner[name] = wrap(original);
     restores.push(() => (owner[name] = original));
+  }
+  if (new URLSearchParams(location.search).has("bppCensus")) {
+    const gpuError = (event) => console.error("B++ uncaptured validation: " + event.error.message);
+    renderer.device.addEventListener("uncapturederror", gpuError);
+    restores.push(() => renderer.device.removeEventListener("uncapturederror", gpuError));
+    hook(
+      renderer.device.queue,
+      "submit",
+      (original) =>
+        function (...args) {
+          renderer.device.pushErrorScope("validation");
+          const result = original.apply(this, args);
+          void renderer.device.popErrorScope().then((error) => {
+            if (error) console.error("B++ submit validation: " + error.message);
+          });
+          return result;
+        }
+    );
+    hook(
+      renderer.device,
+      "createCommandEncoder",
+      (original) =>
+        function (...args) {
+          const encoder = original.apply(this, args);
+          const finish = encoder.finish.bind(encoder);
+          encoder.finish = (...finishArgs) => {
+            renderer.device.pushErrorScope("validation");
+            const buffer = finish(...finishArgs);
+            void renderer.device.popErrorScope().then((error) => {
+              if (error) console.error("B++ command finish validation: " + error.message);
+            });
+            return buffer;
+          };
+          return encoder;
+        }
+    );
   }
   const stamp = () => ({
     frame: renderer.frame_count,
@@ -177,7 +214,9 @@ export async function installAudit() {
           if (active && (active.kind === "capture" || active.kind === "workload")) {
             const stage = args[1],
               scopeId = name === "dispatch" ? 184 : 185;
-            if (stage === "depthCopy") {
+            // mip0 now borrows final depth; the retired depthCopy entry is
+            // never dispatched. Reset at the real once-per-frame producer.
+            if (stage === "workPrepare") {
               sssrLobe = 0;
               sssrOccurrences = { 184: 0, 185: 0 };
             }
@@ -254,7 +293,9 @@ export async function installAudit() {
           .map((k) => [k, renderer.device.limits[k]])
       ),
       graph: renderer.mainFrameGraphEvidence(),
-      pipeline: renderer.pipelinePreparationEvidence()
+      pipeline: renderer.pipelinePreparationEvidence(),
+      bppCensusProfile: BPP_CENSUS_PROFILE,
+      materialQuality: renderer.graphics.materialQuality
     };
   }
   async function settle(minimum = 120) {
@@ -310,7 +351,14 @@ export async function installAudit() {
         geometryHeaders: kind === "workload",
         vsmHeaders: kind === "workload",
         visibilityCounters: kind === "workload",
-        producerGroups: kind === "workload" ? ["work", "surface-audit"] : []
+        producerGroups:
+          kind === "workload"
+            ? [
+                "work",
+                "surface-audit",
+                ...(new URLSearchParams(location.search).has("bppCensus") ? ["bpp-census"] : [])
+              ]
+            : []
       });
       if (kind === "workload") {
         const base = runtime.profile(profileId),
@@ -457,6 +505,57 @@ export async function installAudit() {
         for (const restore of restores.reverse()) restore();
       }
     },
+    async executionWork() {
+      // Cold diagnostic only: pause future frames, await already submitted work,
+      // then inspect the last published queue. Never controls current GPU work.
+      const wasPaused = paused;
+      paused = true;
+      let staging;
+      try {
+        await renderer.device.queue.onSubmittedWorkDone();
+        const bins = surface.state?.bins;
+        if (!bins?.queue || !input) return { mode: bins?.plan.mode ?? "absent", routes: [] };
+        staging = renderer.device.createBuffer({
+          size: bins.queue.size,
+          usage: GPUBufferUsage.COPY_DST | GPUBufferUsage.MAP_READ
+        });
+        const encoder = renderer.device.createCommandEncoder({ label: "B++ cold execution inspection" });
+        encoder.copyBufferToBuffer(bins.queue, 0, staging, 0, staging.size);
+        renderer.device.queue.submit([encoder.finish()]);
+        await staging.mapAsync(GPUMapMode.READ);
+        const words = new Uint32Array(staging.getMappedRange());
+        const popcount = (value) => {
+          let count = 0;
+          for (let remaining = value >>> 0; remaining !== 0; remaining = (remaining & (remaining - 1)) >>> 0) count++;
+          return count;
+        };
+        const routes = input.publication.bins.map((bin, index) => {
+          const record = index * 8;
+          let exactSamples = 0, lowSamples = 0;
+          for (let tile = 0; tile < words[record + 1]; tile++) {
+            const address = words[record] + tile * 3;
+            exactSamples += popcount(words[address + 1]) + popcount(words[address + 2]);
+          }
+          const low = words[record + 7];
+          if (bins.plan.lowRate) {
+            for (let tile = 0; tile < words[low + 1]; tile++) {
+              lowSamples += popcount(words[words[low] + tile * 2 + 1]);
+            }
+          }
+          return { ...bin, exactSamples, lowSamples,
+            exactGroups: words[record + 2] * words[record + 3],
+            lowGroups: bins.plan.lowRate ? words[low + 2] * words[low + 3] : 0 };
+        });
+        staging.unmap();
+        return { mode: bins.plan.mode, plan: bins.plan, routes,
+          exactSamples: routes.reduce((sum, route) => sum + route.exactSamples, 0),
+          lowSamples: routes.reduce((sum, route) => sum + route.lowSamples, 0),
+          frame: renderer.frame_count, diagnosticOnly: true };
+      } finally {
+        staging?.destroy();
+        paused = wasPaused;
+      }
+    },
     surface() {
       return input
         ? {
@@ -468,7 +567,15 @@ export async function installAudit() {
               bindingSet: entry.bindingSet,
               inputs: entry.program.inputs,
               textureQueries: entry.program.textureQueries,
-              constants: entry.program.constants
+              productQueries: entry.program.productQueries,
+              inputPointCounts: entry.program.inputPointCounts,
+              frequencies: entry.program.frequencies,
+              outputs: entry.program.outputs,
+              sourceLines: entry.program.source.split("\n").length,
+              valueRevision: entry.valueRevision,
+              virtualTextures: entry.program.virtualTextures ?? false,
+              constants: entry.program.constants,
+              recipe: entry.program.recipe
             })),
             plan: surface.state?.bins.plan,
             routes: input.routes.map(({ programIndex, bindingSet, unlit }) => ({
@@ -476,7 +583,8 @@ export async function installAudit() {
               bindingSet,
               unlit
             })),
-            reflection: renderer._defaultViewState.reflection?.active?.capacity ?? null
+            reflection: renderer._defaultViewState.reflection?.active?.capacity ?? null,
+            gi: renderer.surfelGiEvidence(scene)
           }
         : null;
     }

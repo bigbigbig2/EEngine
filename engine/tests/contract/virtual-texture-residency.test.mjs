@@ -436,6 +436,25 @@ test("new image VT hidden tail abort waits for its producer and retires ready le
   }
 });
 
+test("a failed VT tail read keeps its original error even with an empty receipt slot", async () => {
+  const cold = await source();
+  const f = fixture(cold);
+  const vt = new VirtualTextureResidency(f.graphics);
+  const command = f.command();
+  const failure = new Error("tail range unavailable");
+  try {
+    vt.stage(cold, command);
+    cold.readPage = async () => { throw failure; };
+    await assert.rejects(vt.bootstrap(cold, command), (error) => error === failure);
+    command.abort();
+    await tick();
+    assert.equal(vt.sourceCount, 0);
+  } finally {
+    vt.destroy();
+    f.graphics.instrumentation.destroy();
+  }
+});
+
 test("new image VT NPOT baked fallback straddle, coalesced table propagation, and abort rollback", async () => {
   const cold = await source();
   const f = fixture(cold);

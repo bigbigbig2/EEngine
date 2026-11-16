@@ -59,7 +59,7 @@ export function vsmGeometryProfile(
       entries: [
         uniform(0, 64),
         uniform(1, VSM_PROJECTION_CONSTANT_BYTES),
-        ...[2, 4].map((binding) => storage(binding, "read-only-storage")),
+        ...[2, 4, 9, 10, 11, 12, 13, 14].map((binding) => storage(binding, "read-only-storage")),
         ...[3, 5, 6, 7, 8].map((binding) => storage(binding, "storage"))
       ]
     },
@@ -126,7 +126,7 @@ export async function prepareVsmGeometryProfile(
     Math.ceil(pageCapacity / 32)
   );
   await Promise.all([
-    ...["prepare_source", "begin_frame", "begin_chunk", "emit_triangles", "build_bins", "finish_chunk"].map(
+    ...["prepare_source", "begin_frame", "emit_triangles", "build_bins"].map(
       (entry) => graphics.compute_pipelines.prepare(profile.compute(entry))
     ),
     ...profile.raster.map((descriptor) => graphics.render_pipelines.prepare(descriptor))
@@ -148,7 +148,7 @@ interface SharedVsmScratch {
 export class VsmGeometryRaster {
   private readonly buffers: GPUBuffer[] = [];
   private readonly handles: ResourceHandle[] = [];
-  private readonly rasterBundles: GPURenderBundle[];
+  private readonly rasterBundles: readonly (readonly GPURenderBundle[])[];
   private readonly compute: ReadonlyMap<string, GPUComputePipeline>;
   private readonly sourceGroups: readonly GPUBindGroup[];
   private readonly streamGroups: readonly GPUBindGroup[];
@@ -190,7 +190,6 @@ export class VsmGeometryRaster {
     const fixedBytes =
       bins * 16 +
       16 +
-      (bins + 4) * 16 +
       Math.max(16, profile.flags.length * 4) +
       80 +
       profile.raster.reduce(
@@ -210,9 +209,10 @@ export class VsmGeometryRaster {
         input.pageCapacity,
         input.maxBytes - fixedBytes - settingsBytes,
         profile.attributes.vectors,
-        bins
+        bins,
+        device.limits.maxComputeWorkgroupsPerDimension
       );
-      const required = plan.chunkCount * alignment;
+      const required = plan.chunkCount * (alignment + (bins + 3) * 16) + 16;
       if (required <= settingsBytes) {
         break;
       }
@@ -222,7 +222,7 @@ export class VsmGeometryRaster {
     if (
       plan.chunkSize > device.limits.maxComputeWorkgroupsPerDimension ||
       bins > device.limits.maxComputeWorkgroupsPerDimension ||
-      device.limits.maxStorageBuffersPerShaderStage < 13 ||
+      device.limits.maxStorageBuffersPerShaderStage < 15 ||
       [plan.sourceBytes, plan.streamBytes, plan.indexBytes].some(
         (bytes) => bytes > device.limits.maxStorageBufferBindingSize || bytes > device.limits.maxBufferSize
       ) ||
@@ -230,7 +230,7 @@ export class VsmGeometryRaster {
     ) {
       throw new RangeError("VSM shared geometry exceeds negotiated source/bin/dispatch limits");
     }
-    const scratchKey = `${plan.sourceBytes}/${plan.streamBytes}/${plan.indexBytes}/${bins}`;
+    const scratchKey = `${plan.sourceBytes}/${plan.streamBytes}/${plan.indexBytes}/${bins}/${plan.chunkCount}`;
     const previous = reuse?.scratch;
     this.scratch =
       previous?.key === scratchKey && !reuse?.destroyed
@@ -289,25 +289,25 @@ export class VsmGeometryRaster {
         return result;
       };
       const prepared = buffer(
-        "shared light vertices and active coverage",
+        "resident source headers",
         this.plan.sourceBytes,
         undefined,
         undefined,
         true
       );
-      const records = buffer("triangle-page stream", this.plan.streamBytes, undefined, undefined, true);
+      const records = buffer("source-page support", this.plan.streamBytes, undefined, undefined, true);
       const indices = buffer("triangle bin indices", this.plan.indexBytes, undefined, undefined, true);
       const states = buffer("triangle bin counts and prefixes", bins * 16 + 16, undefined, undefined, true);
       this.indirect = buffer(
         "chunk dispatch and clear indirect",
-        64,
+        this.plan.chunkCount * 48 + 16,
         GPUBufferUsage.STORAGE | GPUBufferUsage.INDIRECT | GPUBufferUsage.COPY_DST,
         undefined,
         true
       );
       this.draws = buffer(
         "bin draw indirect",
-        bins * 16,
+        this.plan.chunkCount * bins * 16,
         GPUBufferUsage.STORAGE | GPUBufferUsage.INDIRECT | GPUBufferUsage.COPY_DST,
         undefined,
         true
@@ -326,7 +326,10 @@ export class VsmGeometryRaster {
           [chunk * this.plan.chunkSize, this.plan.chunkSize, input.pageCapacity, this.plan.pageWords],
           word
         );
-        chunkData.set([bins, input.workCapacity, 0, 0], word + 12);
+        chunkData.set(
+          [bins, input.workCapacity, device.limits.maxComputeWorkgroupsPerDimension, this.plan.chunkCount],
+          word + 12
+        );
       }
       const chunks = buffer(
         "immutable chunk settings",
@@ -339,7 +342,7 @@ export class VsmGeometryRaster {
       const makeGroup = (layout: GPUBindGroupLayout, bindings: GPUBindGroupEntry[]) =>
         device.createBindGroup({ layout, entries: bindings });
       this.compute = new Map(
-        ["prepare_source", "begin_frame", "begin_chunk", "emit_triangles", "build_bins", "finish_chunk"].map(
+        ["prepare_source", "begin_frame", "emit_triangles", "build_bins"].map(
           (entry) => [entry, graphics.compute_pipelines.requirePrepared(profile.compute(entry))]
         )
       );
@@ -391,16 +394,14 @@ export class VsmGeometryRaster {
             [5, input.status],
             [6, records],
             [7, states],
-            [8, indices]
+            [8, indices],
+            [9, input.geometry.instances],
+            [10, input.geometry.residentClusters],
+            ...input.geometry.banks.map((bank, index) => [11 + index, bank] as const)
           ])
         ])
       );
-      const bundle = device.createRenderBundleEncoder({
-        label: "VSM/native bin commands",
-        colorFormats: [],
-        depthStencilFormat: "depth32float"
-      });
-      profile.raster.forEach((descriptor, bin) => {
+      const rasterGroups = profile.raster.map((descriptor, bin) => {
         const pipeline = graphics.render_pipelines.requirePrepared(descriptor);
         const route = input.publication.rasterClasses[Math.floor(bin / 2)]!;
         const routeBuffer = buffer("raster bin", 16, GPUBufferUsage.UNIFORM, new Uint32Array([bin, 0, 0, 0]));
@@ -413,7 +414,10 @@ export class VsmGeometryRaster {
             [3, states],
             [4, input.allocation],
             [5, input.constants],
-            [6, routeBuffer]
+            [6, routeBuffer],
+            [7, input.geometry.instances],
+            [8, input.geometry.residentClusters],
+            ...input.geometry.banks.map((bank, index) => [9 + index, bank] as const)
           ])
         );
         const frameInputs = route.program
@@ -436,13 +440,23 @@ export class VsmGeometryRaster {
             : []
         );
         const group2 = makeGroup(pipeline.getBindGroupLayout(2), [...route.materialEntries]);
-        bundle.setPipeline(pipeline);
-        bundle.setBindGroup(0, group0);
-        bundle.setBindGroup(1, group1);
-        bundle.setBindGroup(2, group2);
-        bundle.drawIndirect(this.draws, bin * 16);
+        return { pipeline, group0, group1, group2 };
       });
-      this.rasterBundles = [bundle.finish()];
+      this.rasterBundles = Array.from({ length: this.plan.chunkCount }, (_, chunk) => {
+        const bundle = device.createRenderBundleEncoder({
+          label: "VSM/native bin commands",
+          colorFormats: [],
+          depthStencilFormat: "depth32float"
+        });
+        rasterGroups.forEach(({ pipeline, group0, group1, group2 }, bin) => {
+          bundle.setPipeline(pipeline);
+          bundle.setBindGroup(0, group0);
+          bundle.setBindGroup(1, group1);
+          bundle.setBindGroup(2, group2);
+          bundle.drawIndirect(this.draws, (chunk * bins + bin) * 16);
+        });
+        return [bundle.finish()];
+      });
       this.allocatedBytes = this.scratch.bytes + this.buffers.reduce((total, value) => total + value.size, 0);
       if (this.allocatedBytes > input.maxBytes) {
         throw new RangeError("VSM source/bin/scratch total exceeds its explicit budget");
@@ -489,24 +503,12 @@ export class VsmGeometryRaster {
       if (indirectOffset === undefined) {
         pass.dispatchWorkgroups(1);
       } else {
-        pass.dispatchWorkgroupsIndirect(this.indirect, indirectOffset);
+        pass.dispatchWorkgroupsIndirect(this.indirect, chunk * 48 + indirectOffset);
       }
     };
     dispatch("begin_frame", 0);
     computePass.end();
-    if (firstBatch) {
-      const clearPass = beginRaster();
-      clear(clearPass, this.indirect);
-      clearPass.end();
-    }
     for (let chunk = 0; chunk < this.plan.chunkCount; chunk++) {
-      computePass = beginNativeComputePass(command, 206, {
-        label: "VSM/source and triangle/page scheduling"
-      });
-      dispatch("begin_chunk", chunk);
-      computePass.end();
-      // begin_chunk writes the dispatch buffer. Subsequent indirect consumers
-      // must enter a separate usage scope without its writable binding.
       computePass = beginNativeComputePass(command, 206, {
         label: "VSM/prepare source and triangle-page stream"
       });
@@ -515,12 +517,12 @@ export class VsmGeometryRaster {
       dispatch("build_bins", chunk, 32);
       computePass.end();
       const pass = beginRaster();
-      pass.executeBundles(this.rasterBundles);
+      if (firstBatch && chunk === 0) {
+        clear(pass, this.indirect);
+      }
+      pass.executeBundles(this.rasterBundles[chunk]!);
       pass.end();
     }
-    computePass = beginNativeComputePass(command, 207, { label: "VSM/finish source chunks" });
-    dispatch("finish_chunk", this.plan.chunkCount - 1);
-    computePass.end();
     // No submit, map, per-page encoder loop or CPU-visible work selection.
   }
 

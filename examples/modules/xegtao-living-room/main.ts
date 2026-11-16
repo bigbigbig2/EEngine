@@ -1,3 +1,6 @@
+import { ExampleLoadingScreen } from "../../shared/loading-screen.ts";
+import { allowPanelFrame } from "../../shared/panel-frame-control.ts";
+import { mountLibraryPanel } from "../../shared/panel-runtime.ts";
 import { createDevToolsHost } from "../../shared/devtools-host.ts";
 import { observeRendererControls } from "../../shared/renderer-control-observation.ts";
 import { PANEL } from "./panel.ts";
@@ -19,6 +22,11 @@ import { exampleImageKernels } from "../../shared/image-kernels";
 import { configureLabMaterials } from "./materials";
 import { configureAoLightingMaterialProbe } from "../../shared/ao-lighting-material-probe";
 
+const loader = new ExampleLoadingScreen({
+  name: document.title,
+  mode: "cooked",
+  scene: () => scene
+});
 const ui = new ExampleControls(PANEL);
 
 interface SceneInfo {
@@ -82,7 +90,7 @@ scene.lights.environment = neutralEnvironment();
 function resetCamera(): void {
   if (!sceneInfo) return;
   const initial = sceneInfo.camera;
-  camera.fovDegrees = initial.fovDegrees;
+  camera.fovDegrees = 45;
   camera.near = initial.near;
   camera.far = initial.far;
   camera.position.set(...initial.position);
@@ -209,6 +217,7 @@ function download(blob: Blob, filename: string): void {
 }
 
 async function release(): Promise<void> {
+  loader.cancel();
   return (releasePromise ??= (async () => {
     disposed = true;
     ui.dispose();
@@ -237,6 +246,7 @@ async function release(): Promise<void> {
 }
 
 function fail(error: unknown): void {
+  loader.fail(error);
   if (disposed) return;
   failure = error instanceof Error ? (error.stack ?? error.message) : String(error);
   ui.text("error", failure);
@@ -254,7 +264,7 @@ function frame(time: number): void {
     lastTime = time;
     controls.update(delta);
     const before = renderer.frame_count;
-    renderer.render(scene, camera, delta);
+    if (allowPanelFrame(renderer)) renderer.render(scene, camera, delta);
     if (renderer.deviceLost) throw new Error("WebGPU device lost");
     const submitted = renderer.frame_count > before;
     if (
@@ -292,7 +302,9 @@ async function start(): Promise<void> {
   if (!infoResponse.ok) throw new Error("缺少离线客厅资源，请先运行 npm run cook:ao-room");
   sceneInfo = (await infoResponse.json()) as SceneInfo;
   ui.set("scale", String(sceneInfo.metersPerWorldUnit));
-  const imageTextureKernels = await exampleImageKernels();
+  const imageTextureKernels = await loader.task("environment", "读取并校验本地图像处理内核", () =>
+    exampleImageKernels()
+  );
   if (disposed) return;
   renderer = new Renderer({
     devtoolsBudget:
@@ -310,7 +322,7 @@ async function start(): Promise<void> {
     screenSpaceReflections: { enabled: false },
     surfelGi: { enabled: false }
   });
-  initializing = renderer.initialize({ context }).then(() => {
+  initializing = loader.initialize(renderer, { context }).then(() => {
     initialized = true;
   });
   await initializing;
@@ -330,6 +342,10 @@ async function start(): Promise<void> {
   resetCamera();
   controls.movementSpeed = 1.5 / sceneInfo.metersPerWorldUnit;
   applySettings();
+  const materialUpdates: ((enabled: boolean) => void)[] = [];
+  setClay = (enabled) => {
+    for (const update of materialUpdates) update(enabled);
+  };
   loading = loadCookedScene(
     renderer,
     scene,
@@ -340,8 +356,9 @@ async function start(): Promise<void> {
     },
     128 * 1024 ** 2,
     (materials) => {
-      setClay = configureLabMaterials(materials);
-      setClay(ui.value("view") !== "material");
+      const update = configureLabMaterials(materials);
+      materialUpdates.push(update);
+      update(ui.value("view") !== "material");
       if (new URLSearchParams(location.search).get("aoLightingMaterialProbe") === "1") {
         configureAoLightingMaterialProbe(materials);
       }
@@ -498,7 +515,26 @@ if (new URLSearchParams(location.search).get("aoLightingValidation") === "1") {
   Object.assign(window, { __aoLightingValidation: { renderer: () => renderer, scene } });
 }
 void start()
-  .then(() => observeRendererControls(ui, () => renderer))
+  .then(() => {
+    observeRendererControls(ui, () => renderer);
+    mountLibraryPanel({
+      id: "xegtao-living-room",
+      panel: ui.panel,
+      ui,
+      renderer: () => renderer,
+      scene: () => scene,
+      camera,
+      controls: () => controls,
+      canvas,
+      modules: ["ao", "sssr"],
+      physicalSky: false,
+      nativeBaseline: false,
+      resetCamera: resetCamera,
+      release: release,
+      report: report,
+      framing: () => cooked?.framing
+    });
+  })
   .catch(fail);
 
 window.addEventListener("pagehide", () => ui.dispose(), { once: true });

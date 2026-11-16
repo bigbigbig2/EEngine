@@ -9,7 +9,10 @@ import { nativeScopeSummary } from "../../.test-dist/devtools/FrameQueries.js";
 
 import { GeometryProductBytePool } from "../../.test-dist/gpu/GeometryProductBytePool.js";
 import { selectGeometryProductResidencyProfileV1 } from "../../.test-dist/gpu/GeometryProductResidencyProfile.js";
-import { VIEW_GEOMETRY_CONTROL_BYTES, VIEW_GEOMETRY_CONTROL_OFFSETS } from "../../.test-dist/gpu/ViewGeometryAbi.js";
+import {
+  VIEW_GEOMETRY_CONTROL_BYTES,
+  VIEW_GEOMETRY_CONTROL_OFFSETS
+} from "../../.test-dist/gpu/ViewGeometryAbi.js";
 import { GPU_FRAME_INSTANCE_STRIDE } from "../../.test-dist/gpu/GpuFrameInstanceAbi.js";
 
 import { geometryProductGpuBudgetEvidence } from "../../.test-dist/gpu/GeometryProductGpuBudget.js";
@@ -284,7 +287,9 @@ export async function runNativeSurfaceProductionGpuOracle(
   _device,
   productGeometry = false,
   authoredEnvironment = false,
-  filterPerformance = false
+  filterPerformance = false,
+  frontendClosure = false,
+  lowRateClosure = false
 ) {
   const phase = (name) => console.info(`native-surface-production: ${name}`);
   phase("initialize");
@@ -293,6 +298,7 @@ export async function runNativeSurfaceProductionGpuOracle(
   let renderer = new Renderer({
     autoExposure: false,
     fixedExposure: 1,
+    materialQuality: lowRateClosure ? "Balanced" : "Reference",
     imageTextureKernels: await evaluationImageKernels()
   });
   const canvas = new OffscreenCanvas(384, 224);
@@ -333,6 +339,14 @@ export async function runNativeSurfaceProductionGpuOracle(
       material.roughness_factor = 0.4;
     }
   });
+  if (lowRateClosure) {
+    const constant = new AppearanceGraphBuilder();
+    const tint = [materials[0].diffuse_color.r, materials[0].diffuse_color.g, materials[0].diffuse_color.b];
+    constant.output("baseColor", constant.constant(tint));
+    constant.output("alpha", constant.constant(1));
+    materials[0].appearance_definition = { schemaVersion: 1, graph: constant.build() };
+    materials[0].appearance_inputs.set("tint", tint);
+  }
   materials[1].texture_albedo = await authoredTexture("base-color-srgb", () => [255, 255, 255, 102]);
   materials[1].transparency_mode = TransparencyMode.AlphaTested;
   materials[1].alpha_cutoff = 0.2;
@@ -384,6 +398,8 @@ export async function runNativeSurfaceProductionGpuOracle(
   camera.update();
   const buffers = [];
   let capture = null;
+  const lowWorkEvidence = [];
+  let counterfactual = null;
   let fail = false;
   let actualFrame = null;
   let hdrSnapshot = null;
@@ -416,6 +432,7 @@ export async function runNativeSurfaceProductionGpuOracle(
     surface.encode = (encoder) => {
       encode(encoder);
       const frame = actualFrame;
+      counterfactual?.encode(encoder, frame);
       const pitch = Math.ceil((frame.width * 8) / 256) * 256;
       const keyPitch = Math.ceil((frame.width * 8) / 256) * 256;
       const make = (size) => {
@@ -440,7 +457,23 @@ export async function runNativeSurfaceProductionGpuOracle(
       encoder.copyBufferToBuffer(frame.geometry.completion, 0, completion, 0, completion.size);
       const instances = make(frame.geometry.instances.size);
       encoder.copyBufferToBuffer(frame.geometry.instances, 0, instances, 0, instances.size);
+      let directional, directionalPitch;
+      if (frontendClosure && frame.directional) {
+        directionalPitch = Math.ceil(frame.width * 16 / 256) * 256;
+        directional = make(directionalPitch * frame.height);
+        encoder.copyTextureToBuffer({ texture: frame.directional },
+          { buffer: directional, bytesPerRow: directionalPitch }, [frame.width, frame.height]);
+      }
+      let lowQueue;
+      if (lowRateClosure) {
+        const queue = surface.preparedState.bins.queue;
+        lowQueue = make(queue.size);
+        encoder.copyBufferToBuffer(queue, 0, lowQueue, 0, queue.size);
+      }
       capture = {
+        directional,
+        directionalPitch,
+        lowQueue,
         hdr,
         winner,
         completion,
@@ -522,13 +555,13 @@ export async function runNativeSurfaceProductionGpuOracle(
       usage: GPUBufferUsage.COPY_DST | GPUBufferUsage.MAP_READ
     });
     const casters = device.createBuffer({
-      size: 48,
+      size: 56,
       usage: GPUBufferUsage.COPY_DST | GPUBufferUsage.MAP_READ
     });
     buffers.push(pages, casters);
     const encoder = device.createCommandEncoder({ label: "oracle/production VSM readback" });
     encoder.copyBufferToBuffer(resources.pageTable, 0, pages, 0, pages.size);
-    encoder.copyBufferToBuffer(resources.rasterStatus, 0, casters, 0, 48);
+    encoder.copyBufferToBuffer(resources.rasterStatus, 0, casters, 0, 56);
     device.queue.submit([encoder.finish()]);
     await Promise.all([pages, casters].map((buffer) => buffer.mapAsync(GPUMapMode.READ)));
     const words = new Uint32Array(pages.getMappedRange());
@@ -543,6 +576,9 @@ export async function runNativeSurfaceProductionGpuOracle(
       }
     }
     const count = new Uint32Array(casters.getMappedRange()).slice();
+    const candidateIncidences = count[12] + count[13] * 2 ** 32;
+    const actualIncidences = count[9] + count[11] * 2 ** 32;
+    check(candidateIncidences >= actualIncidences, "VSM candidate ranges omitted actual incidences");
     pages.unmap();
     casters.unmap();
     check(
@@ -554,6 +590,7 @@ export async function runNativeSurfaceProductionGpuOracle(
       contentValidPages: contentValid,
       sourceVertices: count[7],
       trianglePageIncidences: count[9] + count[11] * 2 ** 32,
+      candidateIncidences,
       failure: count[0]
     };
   };
@@ -561,7 +598,7 @@ export async function runNativeSurfaceProductionGpuOracle(
     check(errors.length === 0, `Production WebGPU errors: ${errors.join(" | ")}`);
     const current = capture;
     await Promise.all(
-      [current.hdr, current.winner, current.completion, current.instances].map((buffer) =>
+      [current.hdr, current.winner, current.completion, current.instances, ...(current.directional ? [current.directional] : [])].map((buffer) =>
         buffer.mapAsync(GPUMapMode.READ)
       )
     );
@@ -569,6 +606,7 @@ export async function runNativeSurfaceProductionGpuOracle(
     const winner = new Uint32Array(current.winner.getMappedRange());
     const completion = new Uint32Array(current.completion.getMappedRange());
     const instanceWords = new Uint32Array(current.instances.getMappedRange());
+    const sun = current.directional ? new Float32Array(current.directional.getMappedRange()) : null;
     check(completion[VIEW_GEOMETRY_CONTROL_OFFSETS.status / 4] === 0, "Incomplete production geometry");
     const runtime = renderer.graphics.render_world.runtime(scene);
     const sourceBySlot = new Map(
@@ -585,8 +623,11 @@ export async function runNativeSurfaceProductionGpuOracle(
         if (key.kind === "empty") {
           continue;
         }
-        const row = key.instanceSlot * GPU_FRAME_INSTANCE_STRIDE / 4;
-        check(row + GPU_FRAME_INSTANCE_STRIDE / 4 <= instanceWords.length, "Winner instance exceeds frozen input");
+        const row = (key.instanceSlot * GPU_FRAME_INSTANCE_STRIDE) / 4;
+        check(
+          row + GPU_FRAME_INSTANCE_STRIDE / 4 <= instanceWords.length,
+          "Winner instance exceeds frozen input"
+        );
         const materialSlot = instanceWords[row + GPU_INSTANCE_RECORD_OFFSETS.material_handle / 4];
         const material = sourceBySlot.get(materialSlot);
         check(material !== undefined, "Winner refers to unpublished native material");
@@ -595,6 +636,11 @@ export async function runNativeSurfaceProductionGpuOracle(
           decodeFloat16(hdr[(y * current.pitch) / 2 + x * 4 + channel])
         );
         check(actual.every(Number.isFinite), "Native production HDR is not finite");
+        if (sun && material.is_unlit) {
+          const offset = y * current.directionalPitch / 4 + x * 4;
+          check(sun[offset] === 0 && sun[offset + 1] === 0 && sun[offset + 2] === 0 && sun[offset + 3] === 1,
+            "Unlit Sun product is neutral before any geometry/VSM/solar work");
+        }
         if (!material.is_unlit) {
           check(
             actual.every((value) => value >= 0),
@@ -634,9 +680,8 @@ export async function runNativeSurfaceProductionGpuOracle(
     const selectedClusters = completion[VIEW_GEOMETRY_CONTROL_OFFSETS.selectedClusters / 4];
     const preparedVertices = completion[VIEW_GEOMETRY_CONTROL_OFFSETS.transformedVertices / 4];
     const preparedTriangles = completion[VIEW_GEOMETRY_CONTROL_OFFSETS.emittedTriangles / 4];
-    [current.hdr, current.winner, current.completion, current.instances].forEach((buffer) =>
-      buffer.unmap()
-    );
+    [current.hdr, current.winner, current.completion, current.instances, ...(current.directional ? [current.directional] : [])]
+      .forEach((buffer) => buffer.unmap());
     return {
       visiblePixels: [...counts.values()].reduce((a, b) => a + b, 0),
       maximumError,
@@ -670,7 +715,116 @@ export async function runNativeSurfaceProductionGpuOracle(
     }
     await tick();
     const first = await inspect();
+    if (lowRateClosure) {
+      const publication = renderer.graphics.render_world.runtime(scene).nativeMaterials.publication;
+      check(publication.bins.some(bin => bin.lowRate), "Balanced must publish a real low-rate route");
+      check(renderer._defaultViewState.surface.state.bins.plan.lowRate, "Balanced must use compact low work");
+      await capture.lowQueue.mapAsync(GPUMapMode.READ);
+      const queue = new Uint32Array(capture.lowQueue.getMappedRange());
+      let exactSamples = 0, lowSamples = 0, lowGroups = 0;
+      for (let bin = 0; bin < publication.bins.length; bin++) {
+        const record = bin * 8;
+        for (let tile = 0; tile < queue[record + 1]; tile++) {
+          const address = queue[record] + tile * 3;
+          for (const word of [queue[address + 1], queue[address + 2]]) {
+            let remaining = word >>> 0;
+            while (remaining !== 0) { exactSamples++; remaining = (remaining & (remaining - 1)) >>> 0; }
+          }
+        }
+        const low = queue[record + 7];
+        lowGroups += queue[low + 2] * queue[low + 3];
+        for (let tile = 0; tile < queue[low + 1]; tile++) {
+          let mask = queue[queue[low] + tile * 2 + 1];
+          while (mask !== 0) { lowSamples++; mask &= mask - 1; }
+        }
+      }
+      capture.lowQueue.unmap();
+      check(lowSamples > 0 && exactSamples + lowSamples * 4 === first.visiblePixels,
+        "Production Exact/Low work must partition actual visible pixels");
+      lowWorkEvidence.push({ exactSamples, lowSamples, materialSamples: exactSamples + lowSamples,
+        visiblePixels: first.visiblePixels, lowGroups });
+    }
     phase("first inspected");
+    if (frontendClosure) {
+      const { createNativeSurfaceCounterfactual } = await import("./native-surface-counterfactual.mjs");
+      counterfactual = await createNativeSurfaceCounterfactual(renderer, scene);
+      await tick();
+      const exactProducts = await counterfactual.compare();
+      camera.position.x += 0.1;
+      camera.update();
+      await tick();
+      exactProducts.push(...(await counterfactual.compare()));
+      await counterfactual.destroy();
+      counterfactual = null;
+      renderer.setVsmSettings({ filterMode: "soft-pcss" });
+      await tick();
+      counterfactual = await createNativeSurfaceCounterfactual(renderer, scene);
+      await tick();
+      const pcssExactProducts = await counterfactual.compare();
+      await counterfactual.destroy();
+      counterfactual = null;
+      renderer.worldStates.get(scene).generation.invalidate();
+      await tick();
+      const shadow = await inspectVsm();
+      const physical = await inspect();
+      materials[4].roughness_factor = 0.27;
+      await tick();
+      const edited = await inspect();
+      camera.position.x += 0.2;
+      camera.update();
+      await tick();
+      const moved = await inspect();
+      const originalNear = camera.near;
+      camera.near = 6.4;
+      camera.update();
+      await tick();
+      const nearClip = await inspect(true, [0, 3, 4]);
+      check(nearClip.visiblePixels > 100 && nearClip.visiblePixels < moved.visiblePixels,
+        "native frontend near-plane fixture must clip real source triangles");
+      camera.near = originalNear;
+      camera.update();
+      await tick();
+      const before = { frame: renderer.frame_count, seed: renderer._defaultViewState.seed.readIndex };
+      fail = true;
+      let aborted = false;
+      try {
+        await tick();
+      } catch (error) {
+        aborted = String(error).includes("injected native production abort");
+      }
+      fail = false;
+      check(
+        aborted &&
+          renderer.frame_count === before.frame &&
+          renderer._defaultViewState.seed.readIndex === before.seed,
+        "aborted early Seed does not publish or advance the frame"
+      );
+      await tick();
+      const retried = await inspect();
+      renderer.resize(193, 129);
+      camera.aspect = 193 / 129;
+      camera.update();
+      await tick();
+      const resized = await inspect();
+      return {
+        passed: true,
+        actualRenderer: true,
+        lowRateClosure,
+        lowWorkEvidence,
+        first,
+        shadow,
+        physical,
+        edited,
+        moved,
+        retried,
+        resized,
+        exactProducts,
+        pcssExactProducts,
+        nearClip,
+        abortRetainedSeed: true,
+        errors
+      };
+    }
     if (filterPerformance) {
       renderer.resize(1920, 1080);
       camera.aspect = 1920 / 1080;
@@ -847,8 +1001,10 @@ export async function runNativeSurfaceProductionGpuOracle(
     await tick();
     const stable = await inspect();
     check(stable.preparedVertices === 0, "Resident pulling must not materialize transformed vertex scratch");
-    check(stable.preparedTriangles > 0 && stable.selectedClusters > 0,
-      "Resident indexed pulling must emit real source triangles for the independently checked material winners");
+    check(
+      stable.preparedTriangles > 0 && stable.selectedClusters > 0,
+      "Resident indexed pulling must emit real source triangles for the independently checked material winners"
+    );
     renderer.temporal_jitter_enabled = false;
     const fsrBeforeGeometryComparison = renderer.fsr3_enabled;
     renderer.fsr3_enabled = false;
@@ -1534,12 +1690,11 @@ export async function runNativeSurfaceProductionGpuOracle(
       actualFrame.lightingEntries.some((entry) => entry.binding === 9),
       "Production Native omitted final lighting range contract"
     );
-    const scratchBytes = nativeScratchOwners
-      .reduce(
-        (total, owner) =>
-          total + (beforeDestroy.owners[owner]?.buffer ?? 0) + (beforeDestroy.owners[owner]?.texture ?? 0),
-        0
-      );
+    const scratchBytes = nativeScratchOwners.reduce(
+      (total, owner) =>
+        total + (beforeDestroy.owners[owner]?.buffer ?? 0) + (beforeDestroy.owners[owner]?.texture ?? 0),
+      0
+    );
     check(
       memory.owners.nativeSurfaceScratch.allocatedBytes === scratchBytes,
       "Memory evidence omitted or double-counted native scratch"
@@ -1561,10 +1716,15 @@ export async function runNativeSurfaceProductionGpuOracle(
       await renderer.releaseScene(scene);
       const released = renderer.sourcePublicationEvidence();
       check(
-        released.contents === 0 && released.leases === 0 && released.cachedContents === 0 &&
-          released.sharedGeometryProducts === 0 && released.sharedGeometryMetadataBytes === 0 &&
-          released.products.active === 0 && released.products.loading === 0 &&
-          released.products.retiring === 0 && released.products.dormant === 0 &&
+        released.contents === 0 &&
+          released.leases === 0 &&
+          released.cachedContents === 0 &&
+          released.sharedGeometryProducts === 0 &&
+          released.sharedGeometryMetadataBytes === 0 &&
+          released.products.active === 0 &&
+          released.products.loading === 0 &&
+          released.products.retiring === 0 &&
+          released.products.dormant === 0 &&
           Object.values(released.products.metadataSections).every((section) => section.usedRecords === 0),
         "Recovered Scene unload retained Product content, cache eligibility or metadata references"
       );
@@ -1664,6 +1824,7 @@ export async function runNativeSurfaceProductionGpuOracle(
     };
   } finally {
     globalThis.Worker = WorkerClass;
+    await counterfactual?.destroy();
     renderer.destroy();
     await device.queue.onSubmittedWorkDone();
     buffers.forEach((buffer) => buffer.destroy());
@@ -1675,6 +1836,9 @@ export async function runNativeSurfaceProductProductionGpuOracle(device) {
   return runNativeSurfaceProductionGpuOracle(device, true);
 }
 
+export const runNativeSurfaceFrontendProductionGpuOracle = (device) =>
+  runNativeSurfaceProductionGpuOracle(device, false, false, false, true);
+
 export async function runNativeSurfaceAuthoredIblProductionGpuOracle(device) {
   return runNativeSurfaceProductionGpuOracle(device, false, true);
 }
@@ -1685,3 +1849,6 @@ export async function runNativeSurfaceMultiProductProductionGpuOracle(device) {
 
 export const runVsmFilterPerformanceGpuOracle = (device) =>
   runNativeSurfaceProductionGpuOracle(device, false, false, true);
+
+export const runNativeSurfaceLowRateProductionGpuOracle = (device) =>
+  runNativeSurfaceProductionGpuOracle(device, false, false, false, true, true);

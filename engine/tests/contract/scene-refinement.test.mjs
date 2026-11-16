@@ -82,6 +82,19 @@ test("capacity pressure revokes a settled timestamp within the same view epoch",
   assert.equal(state.evidence().settledAtMs, 50);
 });
 
+test("complete texture and VSM feedback cannot settle a bootstrap Surface", () => {
+  const state = new SceneRefinement();
+  state.begin("view", "bootstrap", 0);
+  state.completed(sample(0, { bootstrapShading: true }), 10);
+  state.completed(sample(1, { bootstrapShading: true }), 20);
+  assert.equal(state.evidence().phase, "refining");
+  state.begin("view", "native", 2);
+  state.completed(sample(2), 30);
+  assert.equal(state.evidence().phase, "refining");
+  state.completed(sample(3), 40);
+  assert.equal(state.evidence().phase, "view-settled");
+});
+
 test("catalog aliases share one read and critical priority, conflicting URI is rejected", () => {
   const a = "a".repeat(64),
     b = "b".repeat(64);

@@ -5,6 +5,11 @@ import {
 
 /** Explicit compute resource profile; no implicit/auto pipeline layouts. */
 export interface AppearanceProgramDescriptor {
+  readonly lowRateSource?: string;
+  readonly opaqueDirectional?: {
+    readonly filter: "point" | "stable-pcf" | "soft-pcss";
+    readonly clouds: boolean;
+  };
   readonly source: string;
   readonly entryPoint: string;
   readonly workgroupSize: number;
@@ -18,6 +23,7 @@ export interface AppearanceProgramLease {
   readonly ready: Promise<
     Readonly<{
       pipeline: GPUComputePipeline;
+      lowRatePipeline?: GPUComputePipeline;
       layouts: readonly GPUBindGroupLayout[];
     }>
   >;
@@ -208,46 +214,51 @@ export class AppearanceProgramRegistry {
         }
         this.renderEntries.delete(victim[0]);
       }
-      const ready = PipelineCompilationQueue.forDevice(this.device).run(async () => {
-        if (this.failure) {
-          throw this.failure;
-        }
-        const module = this.device.createShaderModule({ code: snapshot.source });
-        const info = await module.getCompilationInfo();
-        const errors = info.messages.filter((message) => message.type === "error");
-        if (errors.length) {
-          throw new Error(
-            errors
-              .map(
-                (message) => `Native forward WGSL ${message.lineNum}:${message.linePos}: ${message.message}`
-              )
-              .join("\n")
-          );
-        }
-        const layouts = snapshot.groups.map((entries) => this.device.createBindGroupLayout({ entries }));
-        const layout = this.device.createPipelineLayout({ bindGroupLayouts: layouts });
-        const pipelines: GPURenderPipeline[] = [];
-        for (const cullMode of ["back", "none"] as const) {
-          pipelines.push(
-            await this.device.createRenderPipelineAsync({
-              label: "Native transparency",
-              layout,
-              vertex: { module, entryPoint: snapshot.vertexEntryPoint },
-              fragment: { module, entryPoint: snapshot.fragmentEntryPoint, targets: snapshot.targets },
-              primitive: { topology: "triangle-list", frontFace: "ccw", cullMode },
-              depthStencil: {
-                format: "depth32float",
-                depthWriteEnabled: snapshot.depthWrite ?? false,
-                depthCompare: "greater"
-              }
-            })
-          );
-        }
-        if (this.failure) {
-          throw this.failure;
-        }
-        return Object.freeze({ layouts, pipelines: pipelines as [GPURenderPipeline, GPURenderPipeline] });
-      });
+      const ready = PipelineCompilationQueue.forDevice(this.device).run(
+        async () => {
+          if (this.failure) {
+            throw this.failure;
+          }
+          const module = this.device.createShaderModule({ code: snapshot.source });
+          const info = await module.getCompilationInfo();
+          const errors = info.messages.filter((message) => message.type === "error");
+          if (errors.length) {
+            throw new Error(
+              errors
+                .map(
+                  (message) =>
+                    `Native forward WGSL ${message.lineNum}:${message.linePos}: ${message.message}`
+                )
+                .join("\n")
+            );
+          }
+          const layouts = snapshot.groups.map((entries) => this.device.createBindGroupLayout({ entries }));
+          const layout = this.device.createPipelineLayout({ bindGroupLayouts: layouts });
+          const pipelines: GPURenderPipeline[] = [];
+          for (const cullMode of ["back", "none"] as const) {
+            pipelines.push(
+              await this.device.createRenderPipelineAsync({
+                label: "Native transparency",
+                layout,
+                vertex: { module, entryPoint: snapshot.vertexEntryPoint },
+                fragment: { module, entryPoint: snapshot.fragmentEntryPoint, targets: snapshot.targets },
+                primitive: { topology: "triangle-list", frontFace: "ccw", cullMode },
+                depthStencil: {
+                  format: "depth32float",
+                  depthWriteEnabled: snapshot.depthWrite ?? false,
+                  depthCompare: "greater"
+                }
+              })
+            );
+          }
+          if (this.failure) {
+            throw this.failure;
+          }
+          return Object.freeze({ layouts, pipelines: pipelines as [GPURenderPipeline, GPURenderPipeline] });
+        },
+        "Native transparency render",
+        PipelineCompilationPriority.Material
+      );
       void ready.catch(() => undefined);
       entry = { ready, refs: 0 };
       this.renderEntries.set(key, entry);
@@ -472,8 +483,23 @@ export class AppearanceProgramRegistry {
       layout: pipelineLayout,
       compute: { module, entryPoint: entry.descriptor.entryPoint }
     });
+    let lowRatePipeline: GPUComputePipeline | undefined;
+    if (entry.descriptor.lowRateSource) {
+      const lowModule = this.device.createShaderModule({ code: entry.descriptor.lowRateSource });
+      const lowInfo = await lowModule.getCompilationInfo();
+      const lowErrors = lowInfo.messages.filter((message) => message.type === "error");
+      if (lowErrors.length !== 0) {
+        throw new Error(lowErrors.map((message) =>
+          `Appearance 2x2 WGSL ${message.lineNum}:${message.linePos}: ${message.message}`).join("\n"));
+      }
+      lowRatePipeline = await this.device.createComputePipelineAsync({
+        label: "Appearance/2x2 program",
+        layout: pipelineLayout,
+        compute: { module: lowModule, entryPoint: entry.descriptor.entryPoint }
+      });
+    }
     if (this.failure !== null) throw this.failure;
-    return Object.freeze({ pipeline, layouts: Object.freeze(layouts) });
+    return Object.freeze({ pipeline, lowRatePipeline, layouts: Object.freeze(layouts) });
   }
 
   private stop(reason: Error): void {
@@ -509,6 +535,8 @@ function snapshotDescriptor(value: AppearanceProgramDescriptor): AppearanceProgr
   );
   return Object.freeze({
     source: value.source,
+    ...(value.lowRateSource ? { lowRateSource: value.lowRateSource } : {}),
+    ...(value.opaqueDirectional ? { opaqueDirectional: Object.freeze({ ...value.opaqueDirectional }) } : {}),
     entryPoint: value.entryPoint,
     workgroupSize: value.workgroupSize,
     ...(value.workgroupStorageBytes === undefined
@@ -523,7 +551,7 @@ function validateProfile(
   value: AppearanceProgramDescriptor,
   maxSourceBytes: number
 ): void {
-  if (new TextEncoder().encode(value.source).byteLength > maxSourceBytes)
+  if (new TextEncoder().encode(value.source + (value.lowRateSource ?? "")).byteLength > maxSourceBytes)
     throw new RangeError("Appearance WGSL source budget exceeded");
   if (
     value.entryPoint.length === 0 ||

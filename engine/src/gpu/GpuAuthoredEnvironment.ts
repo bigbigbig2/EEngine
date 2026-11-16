@@ -5,6 +5,7 @@ import type { Texture } from "../texture/Texture.js";
 import type { ResourceHandle } from "./ResourceAccounting.js";
 import { requireTextureImage, shadeImageTextureFormat, uploadTextureImage } from "./GPUTextureUpload.js";
 import { textureMipLevelCount } from "./GPUTextureContext.js";
+import { OCTAHEDRAL_ATLAS_WGSL, octahedralAtlasExtent } from "../render/environment/OctahedralAtlas.js";
 import {
   PHYSICAL_SKY_DFG_WGSL,
   PHYSICAL_SKY_MIP_WGSL,
@@ -62,8 +63,20 @@ const dfg = descriptor("AuthoredIBL/DFG", PHYSICAL_SKY_DFG_WGSL, "dfg", {
     }
   ]
 });
+const atlasPipeline = descriptor("AuthoredIBL/folded atlas", OCTAHEDRAL_ATLAS_WGSL, "main", {
+  entries: [
+    { binding: 0, visibility: GPUShaderStage.COMPUTE, texture: { sampleType: "unfilterable-float" } },
+    {
+      binding: 1,
+      visibility: GPUShaderStage.COMPUTE,
+      storageTexture: { access: "write-only", format: "rgba16float" }
+    }
+  ]
+});
 export async function prepareAuthoredEnvironmentPipelines(graphics: GraphicsContext): Promise<void> {
-  await Promise.all([filter, diffuse, mip, dfg].map((value) => graphics.compute_pipelines.prepare(value)));
+  await Promise.all(
+    [filter, diffuse, mip, dfg, atlasPipeline].map((value) => graphics.compute_pipelines.prepare(value))
+  );
 }
 type AuthoredIblAllocation = {
   readonly texture: GPUTexture;
@@ -164,7 +177,13 @@ export class GpuAuthoredEnvironment {
       for (let level = 0; level < count; level++) bytes += Math.max(1, size >> level) ** 2 * texelBytes;
       return bytes;
     };
+    const atlasExtent = octahedralAtlasExtent(image.width);
+    if (Math.max(...atlasExtent, 35) > device.limits.maxTextureDimension2D) {
+      throw new RangeError("Authored IBL gutter atlas exceeds the negotiated texture extent");
+    }
     const requiredBytes =
+      atlasExtent[0] * atlasExtent[1] * 8 +
+      34 * 35 * 8 +
       textureBytes(image.width, 1, format) +
       textureBytes(image.width, levels, "rgba16float") * 2 +
       textureBytes(32, 1, "rgba16float") +
@@ -312,18 +331,58 @@ export class GpuAuthoredEnvironment {
         32
       );
       dispatch(dfg, [dfgTexture.createView()], 64);
+      const makeAtlas = (width: number, height: number, label: string): GPUTexture => {
+        const texture = device.createTexture({
+          label,
+          size: [width, height],
+          format: "rgba16float",
+          usage: GPUTextureUsage.STORAGE_BINDING | GPUTextureUsage.TEXTURE_BINDING
+        });
+        const bytes = width * height * 8;
+        const handle = this.graphics.resource_accounting.created({
+          kind: "texture",
+          category: "resident",
+          owner: "Lighting/AuthoredEnvironment",
+          bytes,
+          label
+        });
+        allocations.add({ texture, handle, bytes });
+        return texture;
+      };
+      const atlas = makeAtlas(atlasExtent[0], atlasExtent[1], "AuthoredIBL/specular atlas");
+      const diffuseAtlas = makeAtlas(34, 35, "AuthoredIBL/diffuse atlas");
+      const pack = (source: GPUTexture, target: GPUTexture): void => {
+        const pass = command.constructComputePass(
+          {
+            prepared: true,
+            label: atlasPipeline.label,
+            pipeline: atlasPipeline,
+            bindings: [[source.createView(), target.createView()]]
+          },
+          213
+        );
+        pass.dispatchWorkgroups(Math.ceil(target.width / 8), Math.ceil(target.height / 8));
+        pass.end();
+      };
+      pack(filtered, atlas);
+      pack(irradiance, diffuseAtlas);
+      for (const allocation of allocations) {
+        if (allocation.texture === filtered || allocation.texture === irradiance) {
+          scratch.push(allocation);
+        }
+      }
       const candidate: AuthoredIblSet = {
-        specularTexture: filtered,
+        specularTexture: atlas,
         // Background blur samples the GGX-prefiltered chain, not box-downsampled
         // octahedral source mips whose folded boundary is not seam-aware.
-        backgroundTexture: filtered,
+        backgroundTexture: atlas,
         source,
         allocations,
         scratch,
         views: {
           radiance: sourceMips.createView(),
-          diffuse: irradiance.createView(),
-          specular: filtered.createView(),
+          diffuse: diffuseAtlas.createView(),
+          specular: atlas.createView(),
           dfg: dfgTexture.createView()
         }
       };
@@ -344,8 +403,8 @@ export class GpuAuthoredEnvironment {
         this.active = candidate;
         this.pending = null;
         this.pendingCommand = null;
-        // Only the raw upload is scratch. The unfiltered mip pyramid is a
-        // persistent radiance publication consumed by Surfel GI, not GGX IBL.
+        // Upload and pre-atlas products retire at completion. The unfiltered
+        // radiance pyramid remains a real Surfel GI publication.
         const releaseScratch = () => this.releaseAllocations(candidate, candidate.scratch);
         void command.gpuDone.then(releaseScratch, releaseScratch);
         if (previous) {

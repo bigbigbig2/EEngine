@@ -11,9 +11,8 @@ import {
   NATIVE_EXECUTION_SHARED_BYTES,
   NATIVE_EXECUTION_WORKGROUP_SIZE,
 } from "../../shaders/native_execution_bins.js";
-import { NATIVE_TEMPORAL_SEED_VIEW_BYTES } from "../../gpu/FinalPixelAbi.js";
 
-function executionLayouts(device: GPUDevice, finalPixel: boolean) {
+export function executionLayouts(_device: GPUDevice, _finalPixel: boolean) {
   const classifyDescriptor: GPUBindGroupLayoutDescriptor = {
     label: "NativeSurface/bins classify layout",
     entries: [
@@ -31,34 +30,6 @@ function executionLayouts(device: GPUDevice, finalPixel: boolean) {
       })),
     ],
   };
-  if (finalPixel) {
-    if (device.limits.maxStorageTexturesPerShaderStage < 3) {
-      throw new RangeError("Final Pixel bin writer exceeds negotiated storage texture count");
-    }
-    classifyDescriptor.entries = [
-      ...classifyDescriptor.entries,
-      {
-        binding: 8,
-        visibility: GPUShaderStage.COMPUTE,
-        buffer: { type: "uniform", minBindingSize: NATIVE_TEMPORAL_SEED_VIEW_BYTES },
-      },
-      {
-        binding: 9,
-        visibility: GPUShaderStage.COMPUTE,
-        storageTexture: { access: "write-only", format: "rgba32float" },
-      },
-      {
-        binding: 10,
-        visibility: GPUShaderStage.COMPUTE,
-        storageTexture: { access: "write-only", format: "rgba8unorm" },
-      },
-      {
-        binding: 11,
-        visibility: GPUShaderStage.COMPUTE,
-        storageTexture: { access: "write-only", format: "rgba32uint" },
-      },
-    ];
-  }
   const finalizeDescriptor: GPUBindGroupLayoutDescriptor = {
     entries: [
       { binding: 0, visibility: GPUShaderStage.COMPUTE, buffer: { type: "uniform" } },
@@ -72,6 +43,7 @@ function executionLayouts(device: GPUDevice, finalPixel: boolean) {
 }
 
 export interface NativeExecutionBin {
+  readonly lowRate?: boolean;
   readonly programIndex: number;
   readonly bindingSet: number;
 }
@@ -84,7 +56,7 @@ export interface NativeExecutionBinsOptions {
   readonly bins: readonly NativeExecutionBin[];
   /** May reduce the dispatch dimension for isolated 2D-dispatch tests. */
   readonly maxWorkgroupsPerDimension?: number;
-  /** V5 prototype: classify writes only pixels not assigned to a native bin. */
+  /** Directory profile; Temporal outputs are owned by the full pixel Seed stage. */
   readonly finalPixel?: boolean;
   readonly window?: readonly [number, number];
 }
@@ -95,15 +67,12 @@ export interface NativeExecutionBinsInputs {
   readonly frameInstances: GPUBuffer;
   readonly materialDirectory: GPUBuffer;
   readonly generation: number;
-  readonly temporal?: {
-    readonly view: GPUBuffer;
-    readonly seed: GPUTextureView;
-    readonly response: GPUTextureView;
-    readonly identity: GPUTextureView;
-  };
 }
 
 export interface NativeExecutionBinsPlan {
+  readonly lowRate: boolean;
+  readonly metadataWords: number;
+  readonly lowDataWord: number;
   readonly mode: "empty" | "dense" | "compact";
   readonly pixels: number;
   readonly windows: number;
@@ -185,12 +154,17 @@ export function planNativeExecutionBins(
   const windows = windowsX * Math.ceil(Math.ceil(options.height / 8) / windowTiles[1]);
   const bankCapacity = windowTiles[0] * windowTiles[1];
   const partition = { windows, windowsX, bankCapacity, windowTiles };
-  if (bins <= 1) {
+  const lowRate = options.bins.some((bin) => bin.lowRate);
+  const metadataWords = windows * bins * NATIVE_EXECUTION_BIN_WORDS * (lowRate ? 2 : 1);
+  const lowDataWord = metadataWords + windows * bins * bankCapacity * NATIVE_EXECUTION_TILE_WORDS;
+  const work = { lowRate, metadataWords, lowDataWord };
+  if (bins <= 1 && !lowRate) {
     nativeExecutionDispatch(Math.ceil(pixels / NATIVE_EXECUTION_WORKGROUP_SIZE), maxGroups);
     return Object.freeze({
       mode: bins === 0 ? "empty" : "dense",
       pixels,
       ...partition,
+      ...work,
       queueBytes: 0,
       scratchBytes: 0,
       tileCapacity,
@@ -209,19 +183,19 @@ export function planNativeExecutionBins(
       "Native execution bins require 64-lane tile classification and six storage bindings",
     );
   }
-  const queueWords =
-    windows * bins * (NATIVE_EXECUTION_BIN_WORDS + bankCapacity * NATIVE_EXECUTION_TILE_WORDS);
+  const queueWords = lowDataWord + (lowRate ? windows * bins * bankCapacity * 2 : 0);
   uint(queueWords, "Queue word count", true);
-  const words = 4 + bins * windows;
+  const words = 4 + bins * windows * (lowRate ? 2 : 1);
   nativeExecutionDispatch(Math.ceil((bins * windows) / NATIVE_EXECUTION_WORKGROUP_SIZE), maxGroups);
   const maximum = Math.min(Number(limits.maxBufferSize), Number(limits.maxStorageBufferBindingSize));
-  if (queueWords * 4 > maximum || words * 4 > maximum || bins * 8 > maximum) {
+  if (queueWords * 4 > maximum || words * 4 > maximum || bins * (lowRate ? 16 : 8) > maximum) {
     throw new RangeError("Complete native execution working set exceeds negotiated buffer limits");
   }
   return Object.freeze({
     mode: "compact",
     pixels,
     ...partition,
+    ...work,
     queueBytes: queueWords * 4,
     scratchBytes: words * 4,
     tileCapacity,
@@ -306,8 +280,11 @@ export class NativeExecutionBins {
     try {
       this.queue = this.buffer("queue", this.plan.queueBytes, storage | GPUBufferUsage.INDIRECT);
       this.scratch = this.buffer("scratch", this.plan.scratchBytes, storage);
-      const known = new Uint32Array(this.bins.length * 2);
+      const known = new Uint32Array(this.bins.length * (this.plan.lowRate ? 4 : 2));
       this.bins.forEach((bin, index) => known.set([bin.programIndex, bin.bindingSet], index * 2));
+      if (this.plan.lowRate) {
+        this.bins.forEach((bin, index) => known[(this.bins.length + index) * 2] = Number(!!bin.lowRate));
+      }
       this.knownBins = this.buffer("known bins", known.byteLength, GPUBufferUsage.STORAGE, known);
       const { classifyDescriptor, finalizeDescriptor } = executionLayouts(device, this.finalPixel);
       this.classifyLayout = device.createBindGroupLayout(classifyDescriptor);
@@ -319,11 +296,11 @@ export class NativeExecutionBins {
         new Uint32Array([
           this.bins.length,
           this.plan.bankCapacity,
-          this.bins.length * this.plan.windows * NATIVE_EXECUTION_BIN_WORDS,
+          this.plan.metadataWords,
           this.plan.maxGroups,
           this.plan.windows,
-          0,
-          0,
+          Number(this.plan.lowRate),
+          this.plan.lowDataWord,
           0,
         ]),
       );
@@ -440,7 +417,7 @@ export class NativeExecutionBins {
   }
 
   get allocatedBytes(): number {
-    return this.state === "destroyed" ? 0 : this.baseAllocatedBytes + this.bindingSettings.size * 48;
+    return this.state === "destroyed" ? 0 : this.baseAllocatedBytes + this.bindingSettings.size * 64;
   }
 
   /** Create once per stable input identity and reuse on replay. */
@@ -449,9 +426,6 @@ export class NativeExecutionBins {
       throw new Error("Only ready compact native bins have classification bindings");
     }
     this.validateGeneration(inputs.generation);
-    if (this.finalPixel !== (inputs.temporal !== undefined)) {
-      throw new Error("Native bins Seed resources must match the immutable physical profile");
-    }
     if (reusedSettings !== undefined && !this.bindingSettings.has(reusedSettings)) {
       throw new Error("Native bins cannot reuse settings from a released or different owner");
     }
@@ -459,7 +433,7 @@ export class NativeExecutionBins {
       reusedSettings ??
       this.device.createBuffer({
         label: "NativeSurface/bins frame settings",
-        size: 48,
+        size: 64,
         usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST,
         mappedAtCreation: true,
       });
@@ -471,12 +445,16 @@ export class NativeExecutionBins {
         this.plan.tileCapacity,
         inputs.generation,
         Math.ceil(this.width / 8),
-        this.bins.length * this.plan.windows * NATIVE_EXECUTION_BIN_WORDS,
+        this.plan.metadataWords,
         this.plan.windows,
         this.plan.windowTiles[0],
         this.plan.windowTiles[1],
         this.plan.windowsX,
         this.plan.bankCapacity,
+        Number(this.plan.lowRate),
+        this.plan.lowDataWord,
+        0,
+        0,
       ]);
       settings.unmap();
       this.track(settings);
@@ -493,14 +471,6 @@ export class NativeExecutionBins {
           { binding: 5, resource: { buffer: this.knownBins! } },
           { binding: 6, resource: { buffer: this.scratch! } },
           { binding: 7, resource: { buffer: this.queue! } },
-          ...(inputs.temporal
-            ? [
-                { binding: 8, resource: { buffer: inputs.temporal.view } },
-                { binding: 9, resource: inputs.temporal.seed },
-                { binding: 10, resource: inputs.temporal.response },
-                { binding: 11, resource: inputs.temporal.identity },
-              ]
-            : []),
         ],
       });
       const bindings = Object.freeze({ settings, group });
@@ -548,7 +518,10 @@ export class NativeExecutionBins {
     }
   }
 
-  encode(encoder: GPUCommandEncoder, bindings?: NativeExecutionBinsBindings): void {
+  encode(encoder: GPUCommandEncoder, bindings?: NativeExecutionBinsBindings, fused?: {
+    readonly pipeline: GPUComputePipeline;
+    readonly receiver: GPUBindGroup;
+  }): void {
     if (this.state !== "ready") {
       throw new Error("Native execution bins are not ready");
     }
@@ -573,7 +546,16 @@ export class NativeExecutionBins {
       pass.dispatchWorkgroups(dimensions[0], dimensions[1]);
       pass.end();
     };
-    dispatch(this.countPipeline!, bindings.group, this.plan.tiles, "classify");
+    if (fused) {
+      const pass = beginNativeComputePass(encoder, 186, { label: "NativeSurface/bins and VSM receivers" });
+      pass.setPipeline(fused.pipeline);
+      pass.setBindGroup(0, fused.receiver);
+      pass.setBindGroup(1, bindings.group);
+      pass.dispatchWorkgroups(...this.plan.tiles);
+      pass.end();
+    } else {
+      dispatch(this.countPipeline!, bindings.group, this.plan.tiles, "classify");
+    }
     dispatch(
       this.finalizePipeline!,
       this.finalizeGroup!,
@@ -585,18 +567,18 @@ export class NativeExecutionBins {
     );
   }
 
-  indirectOffset(bin: number, window = 0): number {
+  indirectOffset(bin: number, window = 0, lowRate = false): number {
     uint(bin, "Execution bin");
     if (
       bin >= this.bins.length ||
       !Number.isSafeInteger(window) ||
       window < 0 ||
       window >= this.plan.windows ||
-      this.plan.mode !== "compact"
+      this.plan.mode !== "compact" || (lowRate && !this.plan.lowRate)
     ) {
       throw new RangeError("Native execution bin has no indirect queue record");
     }
-    return (window * this.bins.length + bin) * NATIVE_EXECUTION_BIN_STRIDE + 8;
+    return ((window + (lowRate ? this.plan.windows : 0)) * this.bins.length + bin) * NATIVE_EXECUTION_BIN_STRIDE + 8;
   }
 
   /** No implicit fence or submit. Owner must await its actual last-use fence. */

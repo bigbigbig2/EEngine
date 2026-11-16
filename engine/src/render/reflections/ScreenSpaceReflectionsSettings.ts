@@ -1,11 +1,15 @@
 /** Fixed-rate opaque reflections. Low-rate uses ceil(internal extent / 2); full-rate is an explicit setting. Allocation failure throws without changing rate. Settings are device independent; changes
  * are applied to a submitted frame atomically. Invalid patches throw and leave
- * the caller's immutable snapshot intact. Cost scales with eligible ray/tile work. */
+ * the caller's immutable snapshot intact. The effective roughness ceiling is the
+ * minimum of maxRoughness and roughnessFadeEnd. The final 9/11 to 1 of that
+ * perceptual range blends the SSR correction back to the original IBL.
+ * Cost scales with eligible ray/tile work. */
 export interface ScreenSpaceReflectionsSettings {
   readonly enabled: boolean;
   readonly strength: number;
   readonly reflectionResolution: "low-rate" | "full-rate";
   readonly maxRoughness: number;
+  readonly roughnessFadeEnd: number;
   readonly thicknessMeters: number;
   readonly metersPerWorldUnit: number;
   readonly temporalStability: number;
@@ -17,6 +21,7 @@ export const SCREEN_SPACE_REFLECTIONS_DEFAULT_SETTINGS: Readonly<ScreenSpaceRefl
     strength: 1,
     reflectionResolution: "low-rate",
     maxRoughness: Math.sqrt(0.2),
+    roughnessFadeEnd: 0.55,
     thicknessMeters: 0.015,
     metersPerWorldUnit: 1,
     temporalStability: 0.7
@@ -45,7 +50,7 @@ export function resolveScreenSpaceReflectionsSettings(
       throw new RangeError(`Reflections ${name} must be finite in [0, 1]`);
     }
   }
-  for (const name of ["maxRoughness", "thicknessMeters", "metersPerWorldUnit"] as const) {
+  for (const name of ["maxRoughness", "roughnessFadeEnd", "thicknessMeters", "metersPerWorldUnit"] as const) {
     if (
       !Number.isFinite(next[name]) ||
       Math.fround(next[name]) < MIN_NORMAL_F32 ||
@@ -54,11 +59,11 @@ export function resolveScreenSpaceReflectionsSettings(
       throw new RangeError(`Reflections ${name} must be positive finite f32`);
     }
   }
-  if (next.maxRoughness > 1) {
-    throw new RangeError("Reflections maxRoughness must be in (0, 1]");
+  if (next.maxRoughness > 1 || next.roughnessFadeEnd > 1) {
+    throw new RangeError("Reflections roughness limits must be in (0, 1]");
   }
   const thickness = Math.fround(next.thicknessMeters / next.metersPerWorldUnit);
-  const alpha = Math.fround(next.maxRoughness * next.maxRoughness);
+  const alpha = screenSpaceReflectionsMaxAlpha(next);
   if (!Number.isFinite(thickness) || thickness < MIN_NORMAL_F32 || alpha < MIN_NORMAL_F32) {
     throw new RangeError("Reflections derived thickness/roughness exceed f32 capacity");
   }
@@ -71,11 +76,15 @@ export function resolveScreenSpaceReflectionsSettings(
     : Object.freeze(next);
 }
 
+export function screenSpaceReflectionsMaxAlpha(settings: ScreenSpaceReflectionsSettings): number {
+  return Math.fround(Math.min(settings.maxRoughness, settings.roughnessFadeEnd) ** 2);
+}
+
 /** Strength is a final color correction, independent of the accumulated signal. */
 export function screenSpaceReflectionsHistoryKey(settings: ScreenSpaceReflectionsSettings): string {
   return JSON.stringify([
     settings.reflectionResolution,
-    Math.fround(settings.maxRoughness ** 2),
+    screenSpaceReflectionsMaxAlpha(settings),
     Math.fround(settings.thicknessMeters / settings.metersPerWorldUnit),
     Math.fround(settings.metersPerWorldUnit),
     Math.fround(settings.temporalStability)

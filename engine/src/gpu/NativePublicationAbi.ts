@@ -3,6 +3,10 @@
 export const NATIVE_PUBLICATION_HEADER_WORDS = 4;
 /** Numeric material raster flags: MASK=1, emissive image=2, hashed MASK=4. */
 export const NATIVE_MATERIAL_HASHED_ALPHA_FLAG = 4;
+/** The final two directory words carry compiler needs and publication flags.
+ * Two 16-bit needs fit one word; feature bits are defined by NativeMaterialRecipe. */
+export const NATIVE_MATERIAL_RECIPE_NEEDS_WORD = 6;
+export const NATIVE_MATERIAL_RECIPE_FLAGS_WORD = 7;
 export function nativePublicationConstantAccessor(buffer: string): string {
   return /* wgsl */ `
 fn native_material_constant(base: u32, slot: u32) -> f32 {

@@ -14,6 +14,10 @@ verifies:
     - engine/tools/offline-instance-spool.mjs
     - engine/tools/offline-source-image.mjs
     - engine/tools/asset-core/src/import/GltfImporter.cpp
+    - engine/src/material/NativeMaterialRecipe.ts
+    - engine/src/gpu/GpuNativeMaterialPublication.ts
+    - engine/src/devtools/SurfaceAuditMetrics.ts
+    - validation/labs/bistro-cost-map/bpp-census.mjs
     - engine/src/framegraph/BufferUploadPlan.ts
     - engine/src/gpu/GeometryPageStreamingRuntime.ts
     - engine/src/gpu/GeometryResidencyPolicy.ts
@@ -42,13 +46,31 @@ verifies:
     - engine/src/devtools/WeatherMetrics.ts
     - engine/src/devtools/FrameQueries.ts
     - engine/src/shaders/native_transparency.ts
+    - engine/src/shaders/native_surface_frontend.ts
+    - engine/src/shaders/opaque_directional_light.ts
+    - engine/src/render/lighting/OpaqueDirectionalLightPass.ts
+    - engine/src/shaders/native_surface.ts
+    - engine/src/shaders/native_material.ts
     - engine/src/shaders/native_packet_visibility.ts
     - engine/src/shaders/transparent_receiver_bounds.ts
     - engine/src/render/surface/NativeTransparency.ts
     - engine/src/gpu/GpuModelResidency.ts
     - engine/src/render/passes/EnvironmentResolvePass.ts
+    - engine/src/render/environment/FogView.ts
+    - engine/src/render/environment/WeatherEndpoints.ts
+    - engine/src/render/environment/CloudView.ts
+    - engine/src/shaders/fog.ts
+    - engine/src/shaders/clouds.ts
+    - engine/src/shaders/weather_endpoints.ts
+    - engine/src/shaders/sssr_intersect.ts
     - engine/src/render/program/ZeroGeometryEnvironment.ts
     - engine/src/render/environment/PhysicalSkyIblResources.ts
+    - engine/src/render/environment/OctahedralAtlas.ts
+    - engine/src/render/surface/NativeExecutionTiles.ts
+    - engine/src/render/surface/NativeSurface.ts
+    - engine/src/shaders/sssr_work_prepare.ts
+    - engine/src/render/passes/fsr3/Fsr3ShadingChangePyramidPass.ts
+    - engine/src/render/passes/fsr3/Fsr3AccumulateShader.ts
     - engine/src/shaders/vsm_admission.ts
     - engine/src/shaders/vsm_allocate_pages.ts
     - engine/src/shaders/vsm_demand_scan.ts
@@ -120,7 +142,6 @@ verifies:
     - engine/src/shaders/atmosphere/runtime.ts
     - engine/src/shaders/atmosphere/sun.ts
     - engine/tests/oracle/physical-sun-disk-gpu.mjs
-    - engine/src/render/environment/FinalPixelSolarPublication.ts
     - engine/tests/oracle/final-pixel-solar-gpu.mjs
     - engine/src/gpu/NativeMaterialBindings.ts
     - engine/src/gpu/NativeMaterialProducts.ts
@@ -214,6 +235,10 @@ verifies:
 ---
 
 # EEngine Next：开源迁移来源与采用边界
+
+步骤二清理追加（2026-11-14试验，后续授权清理）：Tile bitonic共享setup与resident物体空间basis/逆投影均为已否决Local试验，生产源码/ABI/Worker尾部已撤出，不提升Wicked或Forge/DAIS的adoption。失败、恢复基线与新讨论边界见[原生性能执行第12节](../implementation/eengine-native-scale1-performance-reconstruction-execution-2026-11.md#12-步骤二n1失败记录清理与重设计)；原有正向homogeneous/CXY、Bevy PCF/PCSS与Takram太阳来源保持。
+
+新低tap候选仅Research：核读Unity Graphics `0efc28ea742b1966b9dd9cc4489e58b986a13faf` `Packages/com.unity.render-pipelines.core/ShaderLibrary/Shadow/ShadowSamplingTent.hlsl::{SampleShadow_GetTexelAreas_Tent_3x3,SampleShadow_GetTexelWeights_Tent_3x3,SampleShadow_ComputeSamples_Tent_3x3}`，完整4双线性fetch配重/offset不是截短现有9tap。该revision根`LICENSE.md`是Unity Companion License（Unity-dependent projects），不满足本地直接移植前提，**不复制源码、不宣称port**。若讨论采纳3×3 tent，实施前固定许可兼容实现或由三角核面积积分独立推导并验证全部权重/offset，再适配既有逐角receiver bias、页边/coarse/missing/transition。当前没有新算法接入或收益声明；设计入口[4.1](../design/eengine-native-scale1-performance-reconstruction-2026-11.md#41-步骤二重设计讨论先减执行工作不再默认建setup缓存)。
 
 <a id="geometry-execution-c-20261112"></a>
 
@@ -3224,14 +3249,15 @@ Adapt/Local：NativeTransparency/native_transparency的旧drawIndirect几何输�
 独立冻结旧工具逐字节 oracle 覆盖15组BC和9组mip；真实GPU packed page/resident转码验证、直接foliage与targeted producer产品相同的完整cook验证通过。此为既有算法的I/O与调用边界验证，不扩大压缩内核/renderer画质或跨硬件性能资格。目标和成本见[设计追加](../design/eengine-offline-asset-compiler-2026-11.md)，完整场景结果见[执行追加](../implementation/eengine-offline-asset-compiler-execution-2026-11.md#offline-packed-cook-20261112)。
 
 <a id="native-scale1-performance-design-20261114"></a>
-## 2026-11-14 · 原生比例 1.0 性能重构的来源安排（设计，未新增 adoption）
+## 2026-11-14 · 原生比例 1.0 性能重构来源与实际适配（未新增 donor adoption）
 
-目标与单元见[设计](../design/eengine-native-scale1-performance-reconstruction-2026-11.md#10-来源与复用安排) / [执行](../implementation/eengine-native-scale1-performance-reconstruction-execution-2026-11.md)。本轮未复制上游代码进生产、未切换 renderer、未取得新 GPU 消费证据。以下区分实际研究与拟移植；快照/许可证/SHA-256 保存在 `.local/native-performance-design-2026-11-14/reference/manifest.json`。
+目标与单元见[设计](../design/eengine-native-scale1-performance-reconstruction-2026-11.md#10-来源与复用安排) / [执行](../implementation/eengine-native-scale1-performance-reconstruction-execution-2026-11.md)。本轮未复制新的上游算法，已经切换下列Local数据流与调度，保留既有算法内核与来源；实际GPU检查不提升整个donor算法adoption。研究快照/许可证/SHA-256保存在`.local/native-performance-design-2026-11-14/reference/manifest.json`。
 
-- **Reference / Local**：重新读取 Wicked MIT `df44c3db4c4927492bc9c791eac715d98d7ed091` 的 `visibility_resolveCS.hlsl/main`、`visibility_shadeCS.hlsl/main` 与根 `LICENSE.txt`；用于 NativeExecutionBins 提前发布、uniform/divergent Tile 与 native 材质消费比较。16 槽完整 key→representative-lane 字典是拟议 Local 组织；既有 `winner_interpolation` 沿用 Forge/DAIS 本地扩展来源，不恢复退休全局 setup/history。
-- **Reuse planned，沿用已核内核**：当前 Bevy `fd98063564218bd210308675602a3e9643014c31` / MIT OR Apache-2.0 的 PCF/PCSS 本地内核 → 新 opaque lighting 阶段，不恢复旧 S3 owner。Takram `b012ad06d858fc035d88aacfd73f092f93c994e4` / 既有 MIT/BSD 来源 → 太阳 transmission/horizon 与当前 cloud_solar_world → 联合方向光 RGB/A 产品。HDR 光度与 BRDF 留在材质消费；fp16 存储/硬件滤波差异独立验证。具体新函数映射在 N1 实施时补齐。
+- **Reference / Local**：Wicked MIT `df44c3db4c4927492bc9c791eac715d98d7ed091` 的`visibility_resolveCS.hlsl/main`、`visibility_shadeCS.hlsl/main` → Local `NativeExecutionTiles`提前产品、uniform/divergent组织与有限role复用。16槽代表扫描/直接hash试验经过完整key/溢出GPU检查，但完整着色负收益后移除，不声称Wicked移植完成。既有Forge/DAIS插值核不变，needs窄化只删无消费者属性；最终真实Renderer覆盖/HDR及绑定fence合同独立验证。
+- **N1.3/N1.4 Local调度／既有内核Reuse**：Bevy `fd98063564218bd210308675602a3e9643014c31` / MIT OR Apache-2.0 原`vsm_sampling::vsm_sample_directional`及PCF/PCSS → `opaque_directional_light::main` A通道；保留descriptor/gutter、receiver面、phase、clip blend/缺页、bias与完整tap。Takram `b012ad06d858fc035d88aacfd73f092f93c994e4` / MIT/BSD `common.getTransmittanceToSun`、`AtmosphereLightNode.setupDirect`与已采用cloud太阳采样 → 原`atmosphere_sun_irradiance`和`cloud_solar_world` → FP32 RGB。原太阳纹理硬件bilinear替代LUT buffer，保留世界尺度、有限太阳盘及光度乘法；材质consumer保留`min(shadow,micro)`和BRDF次序，透明原世界采样。Wicked同pin `visibility_shadeCS` shadow-mask消费为Reference，不复用光追、bindless或half。R32同帧、太阳独立对照与真实透明/天气验证见执行第3节；不扩大上游adoption声明。
 - **Reference only**：本轮读取 Timberdoodle Apache-2.0 `1987cf3b8ddda42585d2470bb5806efbc96c6cae` 的 `virtual_shadow_maps/invalidate_pages.hlsl`，仅支持局部页影响域研究；没有据孤立函数声称 dirty hierarchy/stream 调度已完成移植。N3 开工须补完整 producer/raster/容量闭包。
-- **Proposed port**：读取 Godot MIT `876b290332ec6f2e6d173d08162a02aa7e6ca46d` 的 `volumetric_fog_process.glsl` 及 `MODE_FOG` 前向 Beer 累积、根许可 → 拟议 FogView camera-ray RGB L/T prefix。保留本地 RGB、有限体积/高度、相函数和大气重叠语义；不能将 camera prefix 用于任意反射线，也不宣称移植整个 Godot fog 系统。
+- **N4 Scoped recurrence reuse / Local integration（2026-11-14）**：Godot MIT `876b290332ec6f2e6d173d08162a02aa7e6ca46d` `servers/rendering/renderer_rd/shaders/environment/volumetric_fog_process.glsl::MODE_FOG`前向Beer递推→`FogView::encodePrefix`相机列联合RGB L/T→`fog_camera_prefix`→opaque `WeatherEndpoints`、透明`cloud_to_depth`和无云近场`CloudView`。重新在线读取完整shader SHA256 `ce8ddb633fc3823836bcccbf486c3a8b6f518db484237bdca501f8351f63a196`与根MIT许可，生产既有`render/assets/fog/LICENSE`保留。Godot scalar/view-Z/opacity packing不照搬：使用既有Takram/Bruneton完整joint kernel、实际ray距离、FP32 RGB、sigma→0极限、ground/shell/height边界与48-node前缀；含有限box不走粗prefix，仍用原精确joint transport。均匀GPU解析7查询最大误差`5.58e-7`，真实fog/cloud/transparent/SSSR/multi-view/abort/disable消费通过；未完成复杂高度/云边界逐像素误差与同条件净收益，不晋升完整Godot port或Performance Improved。
+- **N4 Existing Takram clip reuse / Local reprojection**：同MIT `b012ad06d858fc035d88aacfd73f092f93c994e4` `cloudsResolve.frag::{temporalUpscale,temporalAntialiasing}`完整复读SHA256 `ed36ccbf85ac017f3e220bd89ed65cfc73a74c40f2e2013439360eaf9421f67c`；保当前phase直出、投影拒绝、moment/variance/AABB clip。本地四相位age/wind/opaque逐tap资格及repair保持，5°全域cut替换为两次sphere代表深度迭代定位与逐像素资格；不是Takram Bayer16/closest-fragment宿主的整体port。200+12帧生产oracle未放宽原`.03 T/.01 L`阈值，新增快转仍低于阈值，实际新生域进入current/repair。SSSR和joint marcher投影→incident→各介质HG复用一次，反射保原16步和自身方向；不查询相机累计L/T。局部queue/Resolve拆分为Local，不新增来源adoption声明。
 - **Proposed port / Reference**：读取 AMD MIT `c6efa6bf7f2027b3ec94f28578bb5965eabb9e55` 的 FSR3 `reproject.h/sample.h`（Reference/LUT/Approx permutations）及 host LUT 创建代码、SSSR `classify_tiles.h` 的 base-ray/variance/copy/mirror/fallback 条件。FSR 拟选完整 LUT permutation；现有 trace 保留，SSSR 窄候选与 Base 分类融合为 Local。新的 variance-guided profile 单独设计完整 copy/denoiser/identity 适配，不冒称当前 fixed-rate 已采用。
 - **Reference only**：Unity 官方 Screen Space Shadows 原理用于全率方向光产品的结构比较，不复制 Unity 源码或扩大许可声明。硬件 gutter oct 过滤采用当前 oct 边界数学的本地数据布局适配，不借外部引擎的性能结论代替 EEngine Cost Card。
 
@@ -3265,3 +3291,65 @@ Blender调用属于既有GPL软件的外部工具调用；未复制Blender C/C++
 选定的是共享2K法线／Bump Strength=0.25的本地近似profile，接受不同枝条物理UV尺度和原Cycles亮暗响应差异；无atlas、无Runtime Height/双法线扩展。完整source-closure等价不是该profile目标。真实`pine_bark`近景／掠射／阴影及Native导入证据见[Pine执行§11](../implementation/pine-forest-eengine-execution-2026-11.md#11-树皮离线合成法线收敛结果)，不转授其它树皮、原生GPU或BC后全mip质量。BC5与VT后续仍走既有固定来源路径，本轮没有新增编码器或GPU adoption声明。
 
 **2026-11-14 Pine无水源交付：本地转换/编排及既有依赖直接调用。** 外部Blender5.2.2固定`d13f752e3b9c4f8c261cda552b1021f8bcc0382c`和随附io_scene_gltf2 5.2.40，GPL程序直接执行Render组件提取、Bump/Normal bake、曲线/染色EMIT bake和glTF exporter；没有复制Cycles内核。`extract-forest-library.py`/`export-forest-geometry.py`/`bake-forest-material-aux.py`→共享几何、2K普通normal/lookup→`assemble-forest-source.mjs`与既有Native Catalog。meshoptimizer固定`9e1f07b159d3cb777f1c67ed31fc11fd117986f4`、MIT，直接调用既有候选wrapper的`meshopt_simplifyWithAttributes`，保normal/UV权重、PreserveFolds|ErrorClamped，只选实测岩石50%；不称Solstice thinning移植。canonical filtering继续直接调用既有pinned Basis resampler（`99f52d63aa6799cbdaecfe977111dc5ec3b31d47`，Apache-2.0）完整mip链；BC/Zstd沿现有Image6 native owner。Blender图→Appearance为本地数值转换，层次BRDF单PBR混合、BOX有限UV、2D世界染色和温和normal是明确适配差异，未采用Cycles完整bump遮蔽；不会以“参考”掩盖这些质量差异。实际源输入、全部矩阵、三primitive产品→真Renderer结果及限制见[Pine执行§12](../implementation/pine-forest-eengine-execution-2026-11.md#12-无水森林cook输入交付)。VT池计数与RGB覆盖常驻修正均为本地集成缺口，不是新的来源算法adoption声明。
+第一、二阶段实际Source Map：
+
+- **Local / 既有内核Reuse**：`PhysicalSkyIblResources`/`GpuAuthoredEnvironment`原完整GGX与diffuse卷积 → `OctahedralAtlas`的折叠gutter布局；物理天空直接写atlas，authored过滤旧图只作fenced scratch。`native_environment_sample` → Surface、SSSR intersect、EnvironmentResolve的全部filtered consumer；SurfelGI仍消费真实raw radiance。原sample count、roughness→LOD、折叠边界保留，硬件bilinear数值差异单列。GPU验证覆盖NPOT/1×1、1024方向、0/0.4/1 roughness直接producer逐half一致，weather-m3完整publication/abort通过；未完成跨设备过滤资格。
+- **Reference / Local**：AMD MIT `c6efa6bf7f2027b3ec94f28578bb5965eabb9e55` `classify_tiles.h`的ray/tile压缩组织 → 本地`sssr_work_prepare`窄候选与Base分类合流，Coat仍由原分类owner消费；保留本地support/tie-break、完整write域、fixed-rate1spp、trace/hit/temporal/spatial，没有采用variance/copy donor profile。真实GPU CPU-independent packed output、精确队列、生产HDR、无Coat能力参数publication/abort/retry/resize通过。
+- **N2.3 Reference / Local试验，已撤出**：同AMD pin `sdk/include/FidelityFX/gpu/sssr/ffx_sssr_classify_tiles.h::ClassifyTiles` denoiser queue与`denoiser/ffx_denoiser_reflections_reproject.h::Reproject/FFX_DNSR_Reflections_InitializeGroupSharedMemory` → 试验`sssr_denoise_work`角色mask/actual Tile与Temporal/Spatial的geometry halo；不移植AMD variance/copy/radiance-average profile，不省略本地history退出/曝光/身份，20帧完整GPU产品等值。复读快照`.local/sssr-v4-sources/ffx_denoiser_reflections_reproject.h` SHA256 `d24d53c17202099b4439e22a5175b9838207d769d2ca6974bba8c12b2a0359e5`，Classify快照见本节manifest。shared/queue两种组织真实密集/25%负收益后全部删除，源与patch仅研究追溯；未新增生产adoption或性能收益。原失败与成本见执行N2，不将仅全空域收益外推至本机Bistro。
+- **N2粗糙度路由 Reference / Local（2026-11-14）**：复读同AMD MIT pin的`ClassifyTiles`完整glossy/reflective、mirror、base-ray、variance/copy、environment fallback与Tile计数；本地研究原件`.local/native-performance-design-2026-11-14/reference/amd-classify.h`，文件原manifest不变。仅参考“高粗糙度不生成trace、保留environment贡献”的分流原则；本地仍用既有fixed-rate trace/temporal/spatial，未移植AMD variance/copy/denoiser。`ScreenSpaceReflectionsSettings::screenSpaceReflectionsMaxAlpha`→FrameProgram Native receiver与`SssrRuntime`统一截止；`SssrAbi::SSSR_ROUGHNESS_ROUTING_WGSL`→`native_surface::native_environment`独立加权Base/Coat response及combined baseline→原finish能量替换。连续淡出、IBL delta与历史退出是Local集成，不提升为AMD完整算法adoption。新profile与验证/成本读原生性能重构执行第11节。
+- **既有FSR Reuse / Local调度**：同revision已采用SDK1.1.4的`SpdReduce4`与精确Lanczos核 → `Fsr3ShadingChangePyramidPass`三层片上FP32归约、`Fsr3AccumulateShader`四横/四纵权重提取。保持求和顺序、NPOT clamp、deringing/pre-exposure/history资格，实际消费RG16的三个层级逐值一致；没有采用尚拟议LUT/polynomial/f16。GPU12组SPD/24组accumulate frozen products误差0；来源adoption范围不扩大。
+
+P01＋P02联合单元追加：**Reference / Local**，在线读取Wicked MIT `df44c3db4c4927492bc9c791eac715d98d7ed091/WickedEngine/shaders/surfaceHF.hlsli::{preload_internal,load_internal,load}`完整文件，与同pin`visibility_shadeCS.hlsl/main`；SHA256 `a29e88a82b91e35337f49c976d4cf30decfffc98144389c14b47338ef847a3ab`。setup→attribute立即插值→shade组织映射到`native_surface_frontend::{native_geometry_setup,native_surface_attributes}`；不移植bindless/ray-bary/half/per-vertex normalize，沿用Forge/DAIS本地homogeneous coefficient/finite CXY、G5读者与原normal/tangent算术，因此不称Wicked算法port/adoption。既有Bevy PCF/PCSS、Takram太阳与Seed/BRDF原核不变，只把query和Seed消费前移；新增早查询的成本进入整核。24组4320个属性/位置GPU数值误差0，stable-PCF静止/移动与soft-PCSS同帧旧入口HDR/Seed/response/identity逐字节一致，真实透明/SSSR/abort/resize通过。本机scale1静态Surface13.404→10.857ms、整帧35.753→33.645ms；不外推跨设备或宣称P01/P02全量目标完成，详情见执行第9节。
+
+### 2026-11-15 · 原生步骤三：轻scalar AO与真实共享消费者
+
+**Existing Reuse / Reference / Local**：重读Intel XeGTAO MIT `a5b1686c7ea37788eeb3576b5be47f7c03db532c/Source/Rendering/Shaders/XeGTAO.hlsli`（本地`.local/xegtao-v3-sources/XeGTAO.hlsli` SHA256 `30faf4f5013916c14694db20fe9ec7f0c786f2edac7610968f9391987115064e`）的`MainPass`、`DepthMIPFilter/PrefilterDepths16x16`与`Denoise`。保留已有完整weighted/falloff/horizon及directional积分／codec；新`xegtao_filter` scalar中心depth＋已有Guide源plane／量化连接是已授权Q1 Local profile，不移植或冒称完整Intel bilateral/Denoise，旧三邻gather/leak算法不恢复。Falcor BSD3 `95b516307065216b67aa6700c27e3777b3ad3811`的SVGF参考范围仍沿V3.1：本地四tap接受、moments/count/clamp与独立lineage完整保留，不合并不同接受域history。
+
+| 来源／性质 | 本地producer → 产品 → consumer | 保留／适配／未覆盖 |
+| --- | --- | --- |
+| Intel上述pin，Existing Reuse＋Local Q1 | Preparation/Main→weighted hierarchy与WorkGuide→scalar Filter/Resolve、Native/debug | scalar去全率目标normal，仍源plane/edges及strength；directional/reference不改；四相位斜面/薄层/无效/NPOT由独立CPU权重与实际GPU核验证，不提高为Intel新算法adoption |
+| 既有实例affine数学，Local | `view_geometry_instances`→frame motion cofactor/determinant→AO temporal | 原cross/dot、奇异阈值与normal除法不变；48B/instance显式成本，真实producer消费核包含非均匀shear/镜像；独立motion/identity保留 |
+| AMD SDK1.1.4 MIT `c6efa6bf7f2027b3ec94f28578bb5965eabb9e55`，Existing SSSR＋Local布局 | 最终visibility depth32→SSSR逻辑mip0；本地nearest reduction→owned mip1..6→traversal／work／finish | 原NPOT覆盖、最高7逻辑层、fixed-rate全trace/temporal/energy保留；不是移植SPD。mip0副本及copy dispatch退休，1×1合法占位4B；不把RG16或weighted值强并 |
+| Native Seed，Local ownership integration | NativeTemporalSeed→唯一272B相机→Tiles/Surface/AO temporal/透明receiver | 像素Seed/response/identity不变；一次queue-order上传，abort不推进角色，fenced retirement与device recovery；不是通用SurfaceRecord或共享像素history |
+
+真实四模式Renderer、HDR strength、运动/遮挡、abort/retry、resize/device recovery、多View，以及Surface对原正向reference的HDR/Seed/identity精确比较已集中通过；同条件scale1一轮Bistro结果与欠项只读[执行§13](../implementation/eengine-native-scale1-performance-reconstruction-execution-2026-11.md#13-步骤三轻ao与真实深度seed消费者2026-11-15)。三种深度层联合归约及全场景资格仍未交付，不扩大P-10/Arch-04完成声明。
+
+### 2026-11-15 · 步骤四VSM有界相位支持与chunk调度
+
+**Reference / Local，不新增算法port/adoption**：Timberdoodle Apache-2.0 `1987cf3b8ddda42585d2470bb5806efbc96c6cae` `src/rendering/virtual_shadow_maps/{mark_required_pages.hlsl,invalidate_pages.hlsl,vsm.inl,gen_dirty_bit_hiz.hlsl,cull_and_draw_directional_pages.hlsl,cull_and_draw_pages_shared.hlsl}`，研究receiver支持／dirty失效／层次剪枝的分离；Sundial MIT `c262b6f16bc1cf9ee41ac9c796d29fa5053e0d3d` `src/core/{PagedShadowCore.ts,raster.ts,kernels.ts}`，研究持久页与间接命令执行。固定源码及SHA256见`.local/step4-design-sources/manifest.json`；dirty shader原件另在`.local/n3-sources/`。不采用原生bindless、动态draw-count、静动双池或MAX_PAIRS截断，不移植其整个框架。
+
+本地映射：`VsmReceiverDemandPass`→现有requested/peak/admitted→原allocation与sampling；`FrameProgramLowering`提供稳定域＋真实jittered VP／hashed相位，有限32相位并集与成功提交资格均为Local，非Timberdoodle原核。`vsm_geometry::begin_frame`一次生产所有chunk独立args，`build_bins`写各chunk draw／完成计数→`VsmGeometryRaster`逐chunk完整CSR光栅→原`vsm_page_commit`；退休begin_chunk／finish_chunk。原全部triangle/page关系、两种裁剪、MASK梯度、页clear与最终身份／failure／generation提交保留，原Bevy PCF/PCSS全部采样不改。容量与实际结果／欠项仅见[执行§14](../implementation/eengine-native-scale1-performance-reconstruction-execution-2026-11.md#14-步骤四n3实施2026-11-15本轮结果与欠项)。少segment、运动／fog／透明／多View需求复用尚未交付，不升级为完整N3。
+
+**同日续作 Reference / Local（替代上段triangle CSR表示）**：重读同Sundial MIT固定pin `raster.ts::rasterWGSL/casterVertex`的cluster-instance/page pulling与`kernels.ts::kernelsWGSL/finalizeDraws`，只参考source/page组织；不采用MAX_PAIRS截断、static/dynamic双池与fragment discard替代裁剪。本地`vsm_geometry::emit_triangles`沿原SAT构建每source support words，`build_bins`生产实际triangleCount×supportPageCount候选range→`vsm_prepared_raster::vsm_resolve_incidence/native_visibility_vertex`定位原triangle/page并再次原SAT→原clip／polygon及MASK平面导数→原完整commit。新增候选/真实incidence分列和原有failure／generation保留；不是逐incidence等价CSR、零额外VS或完整Sundial移植。两种真实profile的独立false-candidate/gradient/lifecycle、真实Renderer和同条件Bistro短配对通过，具体成本／剩余资格见执行§14.4。少segment本轮已实现，运动／fog／透明／多View复用及最坏128×候选性能仍欠，不扩大为完整N3。
+
+### B++ M0 冻结与诊断（2026-11-16）
+
+**Local integration，无新增算法adoption**：`SurfaceAuditMetrics`→独立`validation/labs/bistro-cost-map/{bpp-census,surface-audit}`→当前full-rate Visibility/Seed/Identity/HDR/SSSR Receiver观察→`GpuMetricReadback` issued-ticket异步读取。仅确定quad候选/拒绝和Route分布，未实现Software VRS或Proxy，不称Hable/UE/NRD移植。继承原Wicked `df44c3db4c4927492bc9c791eac715d98d7ed091` MIT的Bins/Surface Reference边界、AMD SDK1.1.4 `c6efa6bf7f2027b3ec94f28578bb5965eabb9e55` MIT/Playdead MIT的既有SSSR/FSR、WebGIYA `0cd7f96859adc34e181f34a5d804e53fa94799cb` MIT的既有Surfel完整profile；未修改这些内核/分支/历史语义，不扩大采纳状态。具体文件/阶段与未覆盖项见[B++执行M0](../implementation/EEngine_Bpp_Implementation_Plan_2026-11-16.md#m0-results)。未来M1/M3启动才固定新增donor与移植闭包，不能用本条代替源码研究。
+
+### B++ M1 Recipe / Exact输入（2026-11-16，局部单元）
+
+**Reference / Local integration**，未取得整体Software VRS adoption：复读Wicked MIT `df44c3db4c4927492bc9c791eac715d98d7ed091`的`visibility_resolveCS.hlsl::main`、`visibility_shadeCS.hlsl::main`、`visibility_surfaceCS.hlsl::main`，保既有tile/material分层与真实winner/CXY方向，不复制Wave/bindless或新增全率GBuffer；本地`NativeMaterialRecipe`→既有32B publication word6/7→native_surface按需normal/tangent恢复。静态中性normal证明、Program key事实、publication数值版本为Local编译/接线。AMD同pin `c6efa6bf7f2027b3ec94f28578bb5965eabb9e55`/MIT `ffx_sssr_classify_tiles.h::ClassifyTiles`完整mirror/variance/copy/fallback已核对，Receiver与fixed-rate算法尚未切换，不能称完整移植。文件hash/阶段映射与实际验证见[B++ M1启动记录](../implementation/EEngine_Bpp_Implementation_Plan_2026-11-16.md#m1-start)。
+
+
+B++ M1 Seed续作（Local ownership integration）：既有`native_surface_frontend::native_geometry_setup`、`native_resolved_position::primary_surface_position`、`primary_surface_motion`与`native_temporal_seed::{seed_surface,seed_unassigned}`原数学→`native_surface_seed`全像素唯一writer→Temporal/FSR3/SSSR身份消费者；没有新增外部算法或扩大Wicked/AMD adoption。保留全率精确winner、运动/identity、MASK/Hashed与非法/背景写域，非M2廉价重建。真实生产冻结Shader逐字节对照与未覆盖项见[B++执行M1](../implementation/EEngine_Bpp_Implementation_Plan_2026-11-16.md#m1-start)。
+
+
+B++ M1首个低率域（Local执行组织，非上游Software VRS移植）：原Wicked MIT `df44c3db4c4927492bc9c791eac715d98d7ed091`每route tile bank参考→本地Bins Exact mask＋low quad mask/四tile压组→native LowRateColor→Resolve。仅共享严格常量Unlit同primitive quad，未采用论文阈值/纹理近似、AMD variance/copy或改变SSSR算法；上游pin/原函数沿M1启动记录。完整Seed/异常全率边界保留，PBR/SSSR低率尚未采用；真实写域/样本计数和成本只读[B++执行](../implementation/EEngine_Bpp_Implementation_Plan_2026-11-16.md#m1-start)。
+
+
+B++ M1 Receiver ABI v2（Local layout/ownership adaptation）：既有AMD MIT `c6efa6bf7f2027b3ec94f28578bb5965eabb9e55`/Playdead profile内核保持；`SssrAbi` indexed sample池→WorkPrepare/Intersect hit+origin/Finish/Debug全部消费，normal/alpha/response/baseline half精度、fixed-rate trace/temporal/spatial、支持选择/退出/energy语义原样保留。不是AMD low-rate receiver算法port，也未完成PBR预选/quarter allocation。映射/异常同一池和全率最坏capacity是Local；真实异构映射GPU oracle与完整production验证见[B++ M1](../implementation/EEngine_Bpp_Implementation_Plan_2026-11-16.md#m1-start)。
+
+
+B++ M1退出纠正（Local integration）：Exact工作已恢复的position/instance→原seed_surface→Temporal；仅有真实low route时保留独立全像素恢复。无low route背景stage只写未分配像素，非第二renderer或新history；原数学/精度/身份不变。真实Bistro零Low样本，按[执行退出裁决](../implementation/EEngine_Bpp_Implementation_Plan_2026-11-16.md#m1-exit)保留Exact，不扩大Wicked/AMD adoption或宣称完整Software VRS。
+
+
+B++ M2启动（Reference / Local）：复读既有Wicked MIT `df44c3db4c4927492bc9c791eac715d98d7ed091`两visibility shader的consumer分层，原Bevy Castano/Jimenez与本地solar核完整保留。Local Sun同primitive shared-setup候选数值正确但真实负收益已删除；保留native Recipe Unlit在resident recovery前拒绝的消费删工，主Graph/direct编码借用同publication。无新增算法port/adoption，低率Sun尚未交付；成本/否决原件见[B++ M2](../implementation/EEngine_Bpp_Implementation_Plan_2026-11-16.md#m2-start)。
+
+
+B++ M2退出（Local candidate rejected / Existing VT reuse）：复读Bevy `fd98063564218bd210308675602a3e9643014c31` MIT/Apache-2.0 Castano13完整tap与本地plane/page/clip。合作8×8深度域证明＋quad共享原filter候选因Bistro约+1ms Sun负收益已删除，未扩大adoption；保Full-Rate Sun和Exact Seed。LibVT `464397d9` MIT及既有Wicked dual-mip profile原lookup/footprint不改，GPU验证冷/暖/返回的精确Wanted/Used双mip、真实terrain camera-return、lossless overflow。不是新增VT降频或新算法port；[M2完整裁决](../implementation/EEngine_Bpp_Implementation_Plan_2026-11-16.md#m2-exit)。
+
+B++ M3 Screen单元（Local candidate rejected / existing donor reuse）：WebGIYA MIT `0cd7f96859adc34e181f34a5d804e53fa94799cb` `surfelGIResolvePass.ts::resolveIrradiance`与TSL64candidate/normalize/touched、`surfelFindMissingPass.ts`完整birth/keepalive→原surfel_lookup/find保留；LF/CRLF摘要已核对无漂移。Timberdoodle Apache-2.0 `4c5b0080cf847c51bc1fc26a9889f22329368dd8` `pgi_eval_screen_irradiance.hlsl::entry_upscale_screen_irradiance`实际主体禁用，只作Reference，不声称port。Local quad-layer复用原MSM4候选在真实冻结Renderer负收益后撤出；生产只保normal/position窄生成结构，数学/history不改。meshoptimizer MIT `9e1f07b159d3cb777f1c67ed31fc11fd117986f4`既有clodBuild/CookDomain→实际WASM root/ExactHybrid离线孔洞真值比较，不新增生产Proxy adoption；动态/MASK/GPU travel/publication仍未覆盖，详见[B++ M3单元](../implementation/EEngine_Bpp_Implementation_Plan_2026-11-16.md#m3-start)。
+
+B++ M3 Query研究单元（Existing kernels reuse / Local oracle）：meshoptimizer固定MIT pin的实际ABI11 Cooker→完整2cm孔洞Product→独立root/Exact研究cut→既有RadeonRays MIT `c8890b96b1f976bedd2cd280cc170dff5d655e0a` `intersector_common.hlsl`、near-first traversal的现`WorldRayScene/world_ray_inline`→`bpp-gi-query`closest/secondary any-hit；保原MASK hit evaluator和Unknown覆盖。新增斜射/解析plane真值、刚体patch/abort/retry/current-publication检查；没有新生产Proxy或RadeonRays adoption升级。仅constant-alpha、简单平面/孔洞，材质聚合/方向误差/独立代理发布仍未覆盖，成本/失败原件见[B++ M3](../implementation/EEngine_Bpp_Implementation_Plan_2026-11-16.md#m3-start)。
+
+B++ Q1 PBR重设计（2026-11-16，仅Reference/诊断，无新production adoption）：重新读取AMD SDK MIT `c6efa6bf7f2027b3ec94f28578bb5965eabb9e55` `sdk/include/FidelityFX/gpu/vrs/ffx_variable_shading.h::VrsGetLuminance/VrsGenerateVrsImage`非AdditionalShadingRates profile，保历史motion重投影、2×2 luma差值、neighbor min/max扩张与rate选择的来源认识；原件SHA256 `828f44e24846849b108222d4fc5d90a0f5690db9ccb8820c3adc6726f1e45cb3`。硬件tile/subgroup→本地软件quad queue只是设计适配，未声称完成移植或启用。Wicked原pin/tile-native shader组织继续Reference，不做精确共享缓存。冻结`ceb18015/f6a0ba9d`真实Bistro配对与原Receiver WGSL诊断没有改上游算法；当前昂贵Low=0，明确未完成。唯一设计/执行更新见[B++纠偏](../implementation/EEngine_Bpp_Implementation_Plan_2026-11-16.md#q1-pbr-redesign)。

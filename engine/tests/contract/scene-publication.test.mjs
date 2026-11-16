@@ -15,9 +15,22 @@ import { GeometryPublicationColumns } from "../../.test-dist/gpu/GeometryPublica
 import { geometrySceneDelta } from "../../.test-dist/gpu/GeometrySceneDelta.js";
 import { WorldModelDirectory } from "../../.test-dist/gpu/WorldModelDirectory.js";
 import { GPU_INSTANCE_FLAGS } from "../../.test-dist/gpu/GpuInstanceAbi.js";
+import { StartupViewAdmission } from "../../.test-dist/render/StartupViewAdmission.js";
 
 globalThis.GPUShaderStage ??= { VERTEX: 1, FRAGMENT: 2, COMPUTE: 4 };
 globalThis.GPUBufferUsage ??= { MAP_READ: 1, COPY_SRC: 4, COPY_DST: 8, UNIFORM: 64, STORAGE: 128 };
+
+test("first-view sphere admission retains a sheared sphere intersecting the clipping plane", () => {
+  const frustum = new Float32Array(24);
+  frustum[0] = 1;
+  const admission = new StartupViewAdmission({ update() {}, frustum }, 0);
+  const transform = mat4.create();
+  transform[4] = 1;
+  transform[12] = -1.3;
+  assert.equal(admission.intersectsBounds(transform, [0, 0, 0, 1]), true);
+  transform[12] = -1.5;
+  assert.equal(admission.intersectsBounds(transform, [0, 0, 0, 1]), false);
+});
 
 test("publication columns repair moved rows from immutable scratch and undo only the candidate", () => {
   const owner = new GeometryPublicationColumns();
@@ -51,11 +64,11 @@ test("publication columns repair moved rows from immutable scratch and undo only
   assert.equal(owner.evidence().bytes, 0);
 });
 
-function fixture(deferredReady = false) {
+function fixture(deferredReady = false, boundsSphere) {
   const material = new StandardMaterial();
   const definition = new ModelDefinition({
     nodes: [{ id: 0, parentId: null, localMatrix: mat4.create() }],
-    primitives: [{ nodeId: 0, geometryIndex: 0, materialSlot: 0 }],
+    primitives: [{ nodeId: 0, geometryIndex: 0, materialSlot: 0, ...(boundsSphere ? { boundsSphere } : {}) }],
     materials: [{ materialIndex: 0, alphaMode: "OPAQUE", doubleSided: false }],
   });
   const asset = ModelAsset.from(definition, {
@@ -197,6 +210,39 @@ test("incremental preparation retains complete coarse rows and leases across vie
     assert.equal(f.publication.dirty, false);
   } finally {
     await f.dispose();
+  }
+});
+
+test("first-view admission preserves committed models and zero-budget preparation cannot admit a hidden sibling", async () => {
+  const fixtures = Array.from({ length: 3 }, () => fixture(false, [0, 0, 0, 1]));
+  const owner = fixtures[0];
+  try {
+    for (const [index, sibling] of fixtures.entries()) {
+      sibling.set.addMany(mat4.fromTranslation(mat4.create(), [index * 10, 0, 0]));
+      if (sibling !== owner) owner.scene.add(sibling.set);
+    }
+    await owner.publication.prepare(true, true, { intersectsBounds: (transform) => transform[12] === 0 });
+    const first = await owner.publication.build(() => 1);
+    assert.equal(first.source.count, 1);
+    owner.commit(first);
+    assert.equal(owner.publication.pendingModels, 2);
+    await owner.publication.prepare(true, true, undefined, 0);
+    const unchanged = await owner.publication.build(() => 2);
+    assert.equal(unchanged.source.count, 1);
+    owner.commit(unchanged);
+    assert.equal(owner.publication.pendingModels, 2);
+    await owner.publication.prepare(true, true, { intersectsBounds: (transform) => transform[12] === 10 });
+    const secondView = await owner.publication.build(() => 3);
+    assert.equal(secondView.source.count, 2);
+    owner.commit(secondView);
+    await owner.publication.prepare(true, true, undefined, 1);
+    const remaining = await owner.publication.build(() => 4);
+    assert.equal(remaining.source.count, 3);
+    owner.commit(remaining);
+    assert.equal(owner.publication.hasUnpublishedModels(), false);
+  } finally {
+    for (const sibling of fixtures.slice(1)) owner.scene.remove(sibling.set);
+    for (const sibling of fixtures) await sibling.dispose();
   }
 });
 

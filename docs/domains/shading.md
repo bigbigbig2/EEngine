@@ -15,6 +15,8 @@ verifies:
     - engine/src/shaders/sssr_classify.ts
     - engine/src/shaders/sssr_composite.ts
     - engine/src/render/surface/NativeSurface.ts
+    - engine/src/render/lighting/OpaqueDirectionalLightPass.ts
+    - engine/src/shaders/opaque_directional_light.ts
     - engine/src/render/ViewGeometryExecution.ts
     - engine/src/gpu/GpuNativeMaterialScene.ts
     - engine/src/shaders/native_material.ts
@@ -81,7 +83,7 @@ SSSR的air specialization只对真实receiver→hit段消费原LUT，miss仍使�
 
 旧 LightClusterPass、cluster-centric kernels、16B metadata/CAS/private256、legacy lighting_direct 和不可达的 PackedTransparentOitPass/wrapper 已删除；透明当前 producer 见下文 Native Forward Transparency。GpuFrameCounters schema29 封存旧 local-light 槽位，追加 finalized header 的按需采样复制，不能把这些字段解释为 BRDF evaluations 或真实 DRAM traffic。
 
-生产 Native 使用完整 Final Pixel profile，单 invocation 共用 primary position 完成 Sun 与 Temporal Seed；不保留 Sun continuation/第二 HDR。完整资源 profile 在创建前按协商 limits 校验；超限明确拒绝，不恢复旧路径。FrameGraph 管宏依赖及借给 Surface 的最终 HDR；Surface 只拥有执行 scratch，不 submit。
+生产Native使用完整Final Pixel profile。`OpaqueDirectionalLightPass`在最终Visibility与VSM内容发布后，为opaque Physical Sun消费者生产当帧全率RGBA32float：RGB原太阳/云incident，A原f32 VSM；背景/无效中性，阴影关闭时A为1。Surface流式恢复材质属性并消费该光照，保留BRDF/微遮挡、Seed及唯一HDR写入，不内联opaque VSM/太阳LUT查询，也没有Sun continuation/第二HDR。透明沿自身位置查询VSM并直接采样原太阳LUT，不消费屏幕产品。旧太阳buffer复制已退休；FrameGraph拥有产品寿命，无新submit。
 
 ## 直接消费者与边界
 
@@ -127,7 +129,7 @@ XeGTAO 的固定来源与旧迭代结果保留于[来源账本](../porting/rende
 
 `GpuNativeMaterialScene`随native candidate冻结轻量baseColor/metallic/MASK alpha依赖与数字/资源，GI lease不能重读迟到CPU修改。`render/rayquery`拥有通用完整geometry/query cut、coverage unknown/fault、BLAS/TLAS和inline traversal；没有旧query transaction wrapper或完整Surface hit求值。太阳与环境、previous-only diffuse bounce为当前profile；local-light GI、skinning和透射不在其中。
 
-FrameProgram唯一`surfel-gi` stage发布rgba16float、linear Rec709、unexposed D=E/pi。NativeSurface一次texel读取并乘diffuse/material visibility，不再做cache/provenance/window lookup，不重复/pi或screen AO/environment diffuse。FinalPixelLighting目录回到32B的local/VSM/solar产品。旧SCGI owner/API/shaders/runtime示例已删除，历史细节只读[历史执行](../implementation/eengine-scgi-reconstruction-execution-2026-10.md)。
+FrameProgram唯一`surfel-gi` stage发布rgba16float、linear Rec709、unexposed D=E/pi。NativeSurface一次texel读取并乘diffuse/material visibility，不再做cache/provenance/window lookup，不重复/pi或screen AO/environment diffuse。FinalPixelLighting保留32B范围描述及local/VSM/filter数据，太阳原LUT不再进入目录。旧SCGI owner/API/shaders/runtime示例已删除，历史细节只读[历史执行](../implementation/eengine-scgi-reconstruction-execution-2026-10.md)。
 
 源数学、适配差异、真实GPU验证及尚未达标的性能/画质只维护[Surfel GI设计](../design/eengine-surfel-gi-v2-2026-11.md)和[执行](../implementation/eengine-surfel-gi-v2-execution-2026-11.md)，不由本页晋级资格。
 

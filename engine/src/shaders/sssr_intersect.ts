@@ -88,11 +88,16 @@ fn sssr_media_segment(origin: vec3f, direction: vec3f, maximum: f32) -> CloudOpt
     if ds <= 0.0 { break; }
     let point = origin + direction * (at + .5 * ds);
     let projected = fog_project(point);
+    var incident: FogIncident;
     if h.control.w == 0u || projected.z < 0.0 || projected.z >= h.domain.y ||
         any(projected.xy < vec2f(0.0)) || any(projected.xy > vec2f(1.0)) {
       fog_update_incident(point, air_transmittance, air_sampler);
+      let solar = cloud_solar_world((point - vec3f(0.0, 6360000.0, 0.0)) / h.domain.z);
+      incident = FogIncident(fog_incident_sun * solar * h.sun.w, fog_incident_sky, vec3f(0.0));
+    } else {
+      incident = fog_incident_at(projected);
     }
-    let fog = fog_world_value(point, direction);
+    let fog = fog_world_value_incident(point, direction, incident);
     // Equivalent clear-air coefficients share this same Beer step. Never stack
     // separately integrated fog HDR on an overlapping atmosphere segment.
     result = cloud_compose(result, cloud_step(fog.sigma + sigma_air, fog.source + source_air, ds));
@@ -112,6 +117,7 @@ fn sssr_media_segment(origin: vec3f, direction: vec3f, maximum: f32) -> CloudOpt
 @group(1) @binding(5) var raw: texture_storage_2d<rgba16float, write>;
 @group(1) @binding(6) var ray_length: texture_storage_2d<r32float, write>;
 @group(1) @binding(7) var<storage, read_write> debug_values: array<f32>;
+@group(1) @binding(20) var environment_sampler: sampler;
 ${
   air
     ? `
@@ -157,9 +163,9 @@ fn sssr_march(origin: vec3f, direction: vec3f) -> SssrHit {
     if (!sssr_finite3(position) || !sssr_inside(position.xy) || position.z < 0.0 || position.z > 1.0) {
       return SssrHit(position, 0u, select(0u, 1u, sssr_finite3(position)));
     }
-    dimensions = vec2f(textureDimensions(depth_hierarchy, mip));
+    dimensions = vec2f(sssr_depth_extent(mip));
     let cell = position.xy * dimensions;
-    let surface_z = textureLoad(depth_hierarchy, vec2i(cell), mip).x;
+    let surface_z = sssr_depth_at_mip(vec2i(cell), mip);
     let xy_plane = (floor(cell) + floor_offset) / dimensions + uv_offset;
     var intersections = vec3f(3.402823466e38);
     if (direction.x != 0.0) {
@@ -312,7 +318,7 @@ fn main(@builtin(workgroup_id) group: vec3u, @builtin(num_workgroups) groups: ve
     }
 
   }
-  var environment_radiance = sample_native_environment_mip(environment, world_direction, 0u) * current_exposure[0];
+  var environment_radiance = sample_native_environment_atlas_mip(environment, environment_sampler, world_direction, 0u) * current_exposure[0];
   ${
     clouds
       ? `if confidence < 1.0 && fog_enabled() {

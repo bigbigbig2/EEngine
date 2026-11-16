@@ -4,8 +4,8 @@ import { GPU_INSTANCE_RECORD_WGSL } from "../gpu/GpuInstanceAbi.js";
 import { GPU_FRAME_INSTANCE_WGSL } from "../gpu/GpuFrameInstanceAbi.js";
 import { NATIVE_MATERIAL_DIRECTORY_WGSL } from "../gpu/GpuNativeMaterialPublication.js";
 import { FINAL_PIXEL_DIRECTORY_WGSL } from "../gpu/FinalPixelAbi.js";
-import { nativeTemporalSeedWgsl } from "./native_temporal_seed.js";
 import { RESIDENT_WINNER_WORK_WGSL } from "../gpu/ResidentClusterAbi.js";
+import { NATIVE_MATERIAL_RECIPE_FEATURE as RECIPE } from "../material/NativeMaterialRecipe.js";
 
 /** One 12B tile record with an exact 64-bit coverage mask. Bin metadata
  * retains the 32B indirect ABI; counts/dispatches now count tiles, not pixels. */
@@ -13,7 +13,7 @@ export const NATIVE_EXECUTION_BIN_WORDS = 8;
 export const NATIVE_EXECUTION_BIN_STRIDE = NATIVE_EXECUTION_BIN_WORDS * 4;
 export const NATIVE_EXECUTION_TILE_WORDS = 3;
 export const NATIVE_EXECUTION_WORKGROUP_SIZE = 64;
-export const NATIVE_EXECUTION_SHARED_BYTES = 2064;
+export const NATIVE_EXECUTION_SHARED_BYTES = 2320;
 
 export function nativeExecutionClassifyWgsl(finalPixel = false): string {
   return /* wgsl */ `
@@ -22,17 +22,11 @@ ${GPU_INSTANCE_RECORD_WGSL}
 ${GPU_FRAME_INSTANCE_WGSL}
 ${RESIDENT_WINNER_WORK_WGSL}
 ${finalPixel ? FINAL_PIXEL_DIRECTORY_WGSL : NATIVE_MATERIAL_DIRECTORY_WGSL}
-${
-  finalPixel
-    ? `${nativeTemporalSeedWgsl(0, 9, 10, 11)}
-@group(0) @binding(8) var<uniform> temporal_view: NativeTemporalSeedView;
-fn seed_view() -> NativeTemporalSeedView { return temporal_view; }`
-    : ""
-}
 struct BinSettings {
   width: u32, height: u32, bins: u32, tile_capacity: u32,
   generation: u32, tiles_x: u32, metadata_words: u32, windows: u32,
   window_tiles_x: u32, window_tiles_y: u32, windows_x: u32, bank_capacity: u32,
+  low_rate: u32, low_data_word: u32, reserved0: u32, reserved1: u32,
 }
 @group(0) @binding(0) var<uniform> settings: BinSettings;
 @group(0) @binding(1) var visibility: texture_2d<u32>;
@@ -45,6 +39,7 @@ ${nativePublicationAccessors("materials")}
 @group(0) @binding(7) var<storage, read_write> queue: array<u32>;
 var<workgroup> tile_keys: array<u32, 64>;
 var<workgroup> primitive_keys: array<vec2u, 64>;
+var<workgroup> quad_low: array<u32, 64>;
 var<workgroup> mixed: atomic<u32>;
 var<workgroup> primitive_mixed: atomic<u32>;
 var<workgroup> uniform_mixed: u32;
@@ -99,6 +94,20 @@ fn publish_tile(bin: u32, tile: u32, low: u32, high: u32, uniform_primitive: boo
   queue[destination + 1u] = low;
   queue[destination + 2u] = high;
 }
+fn publish_low_tile(bin: u32, tile: u32, mask: u32) {
+  let tile_xy = vec2u(tile % settings.tiles_x, tile / settings.tiles_x);
+  let window = tile_xy.x / settings.window_tiles_x +
+    (tile_xy.y / settings.window_tiles_y) * settings.windows_x;
+  let window_bin = window * settings.bins + bin;
+  let at = atomicAdd(&scratch[4u + settings.bins * settings.windows + window_bin], 1u);
+  if (at >= settings.bank_capacity) {
+    atomicAdd(&scratch[1u], 1u);
+    return;
+  }
+  let destination = settings.low_data_word + (window_bin * settings.bank_capacity + at) * 2u;
+  queue[destination] = tile;
+  queue[destination + 1u] = mask;
+}
 @compute @workgroup_size(64)
 fn classify(@builtin(workgroup_id) group: vec3u, @builtin(num_workgroups) groups: vec3u,
   @builtin(local_invocation_index) lane: u32) {
@@ -111,17 +120,11 @@ fn classify(@builtin(workgroup_id) group: vec3u, @builtin(num_workgroups) groups
     key = textureLoad(visibility, vec2i(pixel), 0).xy;
   }
   let result = winner_bin(pixel, key);
-  ${
-    finalPixel
-      ? `if (result.x == 0xffffffffu && pixel.x < settings.width && pixel.y < settings.height) {
-    seed_unassigned(pixel, all(key == EENGINE_VISIBILITY_KEY_EMPTY));
-  }`
-      : ""
-  }
   tile_keys[lane] = result.x;
   var primitive = vec2u(0xffffffffu);
   if result.x != 0xffffffffu { primitive = key; }
   primitive_keys[lane] = primitive;
+  quad_low[lane] = 0u;
   for (var at = lane; at < 128u; at += 64u) {
     atomicStore(&local_keys[at], 0xffffffffu);
     atomicStore(&local_low[at], 0u);
@@ -129,11 +132,29 @@ fn classify(@builtin(workgroup_id) group: vec3u, @builtin(num_workgroups) groups
   }
   if result.y != 0u { atomicAdd(&scratch[0u], 1u); }
   workgroupBarrier();
+  if (settings.low_rate != 0u) {
+    if ((lane & 9u) == 0u && result.x != 0xffffffffu &&
+        pixel.x + 1u < settings.width && pixel.y + 1u < settings.height) {
+      let decoded = eengine_visibility_key_decode(key);
+      let entry = native_material_entry(instances[decoded.instance_slot].source.material_handle);
+      let required = ${RECIPE.UniformMaterial | RECIPE.Unlit}u;
+      let flags = entry.recipe.y;
+      if (known_bins[settings.bins + result.x].x != 0u && entry.recipe.x == 0u && flags == required &&
+          tile_keys[lane + 1u] == result.x && tile_keys[lane + 8u] == result.x && tile_keys[lane + 9u] == result.x &&
+          all(primitive_keys[lane + 1u] == key) && all(primitive_keys[lane + 8u] == key) &&
+          all(primitive_keys[lane + 9u] == key)) {
+        quad_low[lane] = 1u;
+      }
+    }
+    workgroupBarrier();
+  }
+  let quad_lane = lane & ~9u;
+  let reduced = quad_low[quad_lane] != 0u;
   if result.x != tile_keys[0] { atomicOr(&mixed, 1u); }
   if any(primitive != primitive_keys[0]) { atomicOr(&primitive_mixed, 1u); }
   workgroupBarrier();
   if lane == 0u { uniform_mixed = atomicLoad(&mixed); }
-  if workgroupUniformLoad(&uniform_mixed) == 0u {
+  if workgroupUniformLoad(&uniform_mixed) == 0u && settings.low_rate == 0u {
     if lane == 0u && result.x != 0xffffffffu {
       let uniform_primitive = atomicLoad(&primitive_mixed) == 0u;
       publish_tile(result.x, tile, 0xffffffffu, 0xffffffffu, uniform_primitive);
@@ -142,7 +163,7 @@ fn classify(@builtin(workgroup_id) group: vec3u, @builtin(num_workgroups) groups
     }
     return;
   }
-  if result.x != 0xffffffffu {
+  if result.x != 0xffffffffu && !reduced {
     var slot = (result.x * 2654435761u) & 127u;
     for (var probe = 0u; probe < 128u; probe++) {
       var previous: u32;
@@ -163,6 +184,20 @@ fn classify(@builtin(workgroup_id) group: vec3u, @builtin(num_workgroups) groups
     }
   }
   workgroupBarrier();
+  // At most 16 representatives per tile. Only the first representative for a
+  // route emits its compact mask; no extra global hash or full pixel queue.
+  if (quad_low[lane] != 0u) {
+    var first = true;
+    var mask = 0u;
+    for (var quad = 0u; quad < 16u; quad++) {
+      let representative = (quad / 4u) * 16u + (quad % 4u) * 2u;
+      if (quad_low[representative] != 0u && tile_keys[representative] == result.x) {
+        mask |= 1u << quad;
+        if (representative < lane) { first = false; }
+      }
+    }
+    if (first) { publish_low_tile(result.x, tile, mask); }
+  }
   for (var at = lane; at < 128u; at += 64u) {
     let bin = atomicLoad(&local_keys[at]);
     if bin != 0xffffffffu {
@@ -193,7 +228,7 @@ export const NATIVE_EXECUTION_CLASSIFY_WGSL = nativeExecutionClassifyWgsl();
 
 export const NATIVE_EXECUTION_FINALIZE_WGSL = /* wgsl */ `
 struct FinalizeSettings { bins: u32, tile_capacity: u32, metadata_words: u32, max_groups: u32,
-  windows: u32, reserved0: u32, reserved1: u32, reserved2: u32, }
+  windows: u32, low_rate: u32, low_data_word: u32, reserved2: u32, }
 @group(0) @binding(0) var<uniform> settings: FinalizeSettings;
 @group(0) @binding(1) var<storage, read> scratch: array<u32>;
 @group(0) @binding(2) var<storage, read> known_bins: array<vec2u>;
@@ -213,6 +248,21 @@ fn finalize(@builtin(global_invocation_id) id: vec3u, @builtin(num_workgroups) g
   queue[base + 4u] = select(0u, 1u, count != 0u);
   queue[base + 5u] = known_bins[bin % settings.bins].x;
   queue[base + 6u] = known_bins[bin % settings.bins].y;
-  queue[base + 7u] = scratch[0u] | (scratch[1u] << 16u);
+  queue[base + 7u] = 0u;
+  if (settings.low_rate != 0u) {
+    let low_base = (settings.bins * settings.windows + bin) * ${NATIVE_EXECUTION_BIN_WORDS}u;
+    let low_count = min(scratch[4u + settings.bins * settings.windows + bin], settings.tile_capacity);
+    let groups = (low_count + 3u) / 4u;
+    let low_x = min(groups, settings.max_groups);
+    queue[low_base] = settings.low_data_word + bin * settings.tile_capacity * 2u;
+    queue[low_base + 1u] = low_count;
+    queue[low_base + 2u] = low_x;
+    queue[low_base + 3u] = select(0u, (groups + max(low_x, 1u) - 1u) / max(low_x, 1u), groups != 0u);
+    queue[low_base + 4u] = select(0u, 1u, groups != 0u);
+    queue[low_base + 5u] = known_bins[bin % settings.bins].x;
+    queue[low_base + 6u] = known_bins[bin % settings.bins].y;
+    queue[low_base + 7u] = scratch[0u] | (scratch[1u] << 16u);
+    queue[base + 7u] = low_base;
+  }
 }
 `;

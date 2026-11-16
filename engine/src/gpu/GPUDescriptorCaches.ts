@@ -528,16 +528,19 @@ export class RenderPipelineCache {
     this.asyncMisses++;
     this.observer?.onPipelineCacheMiss?.("render");
     const promise = PipelineCompilationQueue.forDevice(this.device)
-      .run(() => {
-        if (this.preparationEpoch !== epoch) {
-          throw new Error("Render pipeline preparation was revoked");
-        }
-        const descriptor = this.nativeDescriptor(resolved);
-        const started = performance.now();
-        const result = this.device.createRenderPipelineAsync(descriptor);
-        hostCallMs = performance.now() - started;
-        return result;
-      })
+      .run(
+        () => {
+          if (this.preparationEpoch !== epoch) {
+            throw new Error("Render pipeline preparation was revoked");
+          }
+          const descriptor = this.nativeDescriptor(resolved);
+          const started = performance.now();
+          const result = this.device.createRenderPipelineAsync(descriptor);
+          hostCallMs = performance.now() - started;
+          return result;
+        },
+        descriptor.label ?? "render pipeline"
+      )
       .then((pipeline) => {
         if (this.preparationEpoch !== epoch) throw new Error("Render pipeline preparation was revoked");
         this.cache.set(key, pipeline);
@@ -683,16 +686,19 @@ export class ComputePipelineCache {
     this.asyncMisses++;
     this.observer?.onPipelineCacheMiss?.("compute");
     const promise = PipelineCompilationQueue.forDevice(this.device)
-      .run(() => {
-        if (this.preparationEpoch !== epoch) {
-          throw new Error("Compute pipeline preparation was revoked");
-        }
-        const descriptor = this.nativeDescriptor(normalized);
-        const started = performance.now();
-        const result = this.device.createComputePipelineAsync(descriptor);
-        hostCallMs = performance.now() - started;
-        return result;
-      })
+      .run(
+        () => {
+          if (this.preparationEpoch !== epoch) {
+            throw new Error("Compute pipeline preparation was revoked");
+          }
+          const descriptor = this.nativeDescriptor(normalized);
+          const started = performance.now();
+          const result = this.device.createComputePipelineAsync(descriptor);
+          hostCallMs = performance.now() - started;
+          return result;
+        },
+        descriptor.label ?? "compute pipeline"
+      )
       .then((pipeline) => {
         if (this.preparationEpoch !== epoch) {
           throw new Error("Compute pipeline preparation was revoked");

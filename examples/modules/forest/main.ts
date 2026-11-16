@@ -1,3 +1,6 @@
+import { ExampleLoadingScreen } from "../../shared/loading-screen.ts";
+import { allowPanelFrame } from "../../shared/panel-frame-control.ts";
+import { mountLibraryPanel } from "../../shared/panel-runtime.ts";
 import { observeRendererControls } from "../../shared/renderer-control-observation.ts";
 import { PANEL } from "./panel.ts";
 import { ExampleControls } from "../../shared/example-controls.ts";
@@ -14,6 +17,12 @@ import {
 import { forestRegionTransforms } from "../../shared/forest.mjs";
 import { exampleImageKernels } from "../../shared/image-kernels";
 
+const loader = new ExampleLoadingScreen({
+  name: document.title,
+  mode: "selection",
+  scene: () => scene,
+  chooseFile: () => ui.chooseFile("model")
+});
 const ui = new ExampleControls(PANEL);
 document.getElementById("phase")!.textContent = "选择 GLB 模型，创建 100,000 个实例";
 
@@ -44,6 +53,7 @@ let loaded = true,
   disposed = false;
 const abort = new AbortController();
 const fail = (error: unknown) => {
+  loader.fail(error);
   ui.text("status", String(error));
   console.error(error);
   dispose();
@@ -54,7 +64,30 @@ function resize() {
 
 ui.onChange("model", () => {
   void start()
-    .then(() => observeRendererControls(ui, () => renderer))
+    .then(() => {
+      observeRendererControls(ui, () => renderer);
+      mountLibraryPanel({
+        id: "forest",
+        panel: ui.panel,
+        ui,
+        renderer: () => renderer,
+        scene: () => scene,
+        camera,
+        controls: () => controls,
+        canvas,
+
+        modules: [],
+        physicalSky: false,
+        nativeBaseline: false,
+        resetCamera: () => {
+          camera.position.set(800, 500, 900);
+          controls.target.set(800, 0, 50);
+          camera.lookAt(controls.target);
+          controls.reset();
+        },
+        release: dispose
+      });
+    })
     .catch(fail);
 });
 async function start() {
@@ -62,7 +95,7 @@ async function start() {
   if (!file) return;
   ui.disable("model", true);
   ui.text("status", "加载模型并准备 100,000 个 placement…");
-  const kernels = await exampleImageKernels();
+  const kernels = await loader.task("environment", "读取并校验本地图像处理内核", () => exampleImageKernels());
   if (disposed) return;
   renderer = new Renderer({
     imageTextureKernels: kernels,
@@ -71,13 +104,15 @@ async function start() {
     ambientOcclusion: { enabled: false },
     screenSpaceReflections: { enabled: false }
   });
-  await renderer.initialize({ context: canvas.getContext("webgpu")! });
+  await loader.initialize(renderer, { context: canvas.getContext("webgpu")! });
   if (disposed) {
     renderer.destroy();
     return;
   }
   resize();
-  model = await loadModel(file, { cook: { source: { init: { signal: abort.signal } } } });
+  model = await loader.task("assets", "读取并解析所选 GLB 模型", () =>
+    loadModel(file, { cook: { source: { init: { signal: abort.signal } } } })
+  );
   if (disposed) {
     model.release();
     return;
@@ -88,7 +123,7 @@ async function start() {
     regions.push(set);
     scene.add(set);
   }
-  await renderer.prepare(scene);
+  await loader.prepare(renderer, scene);
   if (disposed) return;
   ui.disable("move", ui.disable("region", false));
   ui.text("status", "100,000 placements · 10 InstanceSets · 0 placement Nodes");
@@ -113,13 +148,14 @@ function frame(time: number) {
   last = time;
   controls.update(dt);
   try {
-    renderer.render(scene, camera, dt);
+    if (allowPanelFrame(renderer)) renderer.render(scene, camera, dt);
   } catch (error) {
     fail(error);
   }
 }
 requestAnimationFrame(frame);
 function dispose() {
+  loader.cancel();
   if (disposed) return;
   disposed = true;
   ui.dispose();

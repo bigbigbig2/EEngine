@@ -2,6 +2,7 @@ import { Pane } from "tweakpane";
 import type { BindingApi, BindingParams, FolderApi } from "@tweakpane/core";
 import { createElement, PanelRightClose, PanelRightOpen } from "lucide";
 import "./debug-panel.css";
+import { PANEL_DIRECTORIES, sectionLocation, type PanelDirectory } from "./panel-layout.ts";
 
 type SettingValue = string | number | boolean;
 type Setting<T extends SettingValue> = {
@@ -23,6 +24,11 @@ export class ExampleDebugPanel {
   private readonly metrics = document.createElement("div");
   private readonly syncers = new Set<() => void>();
   private readonly parents = new WeakMap<FolderApi, FolderApi>();
+  private readonly allFolders = new Set<FolderApi>();
+  private readonly directories = new Map<PanelDirectory, FolderApi>();
+  private readonly folders = new Map<string, FolderApi>();
+  private readonly groupNames = new WeakMap<FolderApi, string>();
+  private readonly settingKeys = new Set<string>();
   private readonly cleanups: (() => void)[] = [];
   private readonly abort = new AbortController();
   private readonly toggle = document.createElement("button");
@@ -64,6 +70,12 @@ export class ExampleDebugPanel {
     this.pane = new Pane({ container: controls });
     this.pane.element.classList.add("example-pane-root");
     this.pane.disabled = true;
+    for (const title of PANEL_DIRECTORIES) {
+      const folder = this.createFolder(title, false, this.pane);
+      folder.element.dataset.directory = title;
+      this.directories.set(title, folder);
+      this.groupNames.set(folder, title);
+    }
     // Camera controls listen outside the panel. Stop keyboard bubbling without
     // preventing Tweakpane's own editing, focus or pointer handling.
     for (const name of ["keydown", "keyup"] as const) {
@@ -101,8 +113,12 @@ export class ExampleDebugPanel {
   }
 
   setEnabled(enabled: boolean): void {
+    if (this.stopped) return;
     this.enabled = enabled;
     this.pane.disabled = !enabled;
+    for (const folder of this.allFolders) {
+      folder.disabled = !enabled;
+    }
     this.invalidate();
   }
 
@@ -190,7 +206,46 @@ export class ExampleDebugPanel {
   }
 
   folder(title: string, expanded = true, parent: FolderApi = this.pane): FolderApi {
+    if (parent === this.pane) {
+      const location = sectionLocation(title);
+      return this.group(location.directory, location.title, expanded);
+    }
+    return this.createFolder(title, expanded, parent);
+  }
+
+  directory(title: PanelDirectory): FolderApi {
+    return this.directories.get(title)!;
+  }
+
+  group(directory: PanelDirectory, title: string, expanded = false): FolderApi {
+    const parent = this.directory(directory);
+    if (title === directory) return parent;
+    const key = `${directory}/${title}`;
+    let folder = this.folders.get(key);
+    if (!folder) {
+      folder = this.createFolder(title, expanded, parent);
+      this.folders.set(key, folder);
+      this.groupNames.set(folder, `${directory}/${title}`);
+    }
+    return folder;
+  }
+
+  isOpen(folder: FolderApi): boolean {
+    return this.active && this.expanded(folder);
+  }
+
+  open(folder: FolderApi): void {
+    let current: FolderApi | undefined = folder;
+    while (current) {
+      current.expanded = true;
+      current = this.parents.get(current);
+    }
+    this.invalidate();
+  }
+
+  private createFolder(title: string, expanded: boolean, parent: FolderApi): FolderApi {
     const folder = parent.addFolder({ title, expanded });
+    this.allFolders.add(folder);
     folder.element.classList.add(parent === this.pane ? "example-panel-section" : "example-panel-subsection");
     this.parents.set(folder, parent);
     folder.on("fold", () => this.invalidate());
@@ -200,6 +255,7 @@ export class ExampleDebugPanel {
   private expanded(folder: FolderApi): boolean {
     let current: FolderApi | undefined = folder;
     while (current) {
+      if (current === this.pane) return true;
       if (!current.expanded) return false;
       current = this.parents.get(current);
     }
@@ -210,6 +266,10 @@ export class ExampleDebugPanel {
    * refresh() can emit change in Tweakpane: syncing prevents a write-back loop.
    * All edits commit at gesture end; polling never calls a setter. */
   bind<T extends SettingValue>(folder: FolderApi, setting: Setting<T>): BindingApi<unknown, T> {
+    const key = `${this.groupNames.get(folder) ?? ""}/${setting.label}`;
+    if (this.groupNames.has(folder) && this.settingKeys.has(key))
+      throw new Error(`Duplicate panel setting: ${key}`);
+    if (this.groupNames.has(folder)) this.settingKeys.add(key);
     const draft = { value: setting.read() };
     let lastRead = draft.value;
     let needsRead = false;
@@ -231,6 +291,7 @@ export class ExampleDebugPanel {
     };
     showOutsideRange(lastRead);
     binding.element.classList.add("example-setting");
+    binding.disabled = !this.enabled || (setting.disabled?.() ?? false);
     for (const input of binding.element.querySelectorAll("input, select")) {
       input.setAttribute("aria-label", setting.label);
       if (input instanceof HTMLInputElement && input.type === "checkbox") {
@@ -246,7 +307,9 @@ export class ExampleDebugPanel {
     const sync = () => {
       if (!this.expanded(folder)) return;
       const disabled = !this.enabled || (setting.disabled?.() ?? false);
-      if (binding.disabled !== disabled) binding.disabled = disabled;
+      // Folder/pane refresh propagates disabled state to descendants, even
+      // when their own model did not change. Reassert the field's condition.
+      binding.disabled = disabled;
       if (editing || binding.element.contains(document.activeElement)) return;
       const value = setting.read();
       if (!needsRead && Object.is(value, lastRead)) return;
@@ -349,7 +412,7 @@ export class ExampleDebugPanel {
     this.onRefresh(
       () => {
         const unavailable = pending || disabled();
-        if (button.disabled !== unavailable) button.disabled = unavailable;
+        button.disabled = unavailable;
       },
       { folder }
     );
@@ -401,6 +464,10 @@ export class ExampleDebugPanel {
     }
     this.cleanups.length = 0;
     this.syncers.clear();
+    this.settingKeys.clear();
+    this.folders.clear();
+    this.allFolders.clear();
+    this.directories.clear();
     this.pane.dispose();
     this.element.remove();
     if (failures.length) throw new AggregateError(failures, "Example panel cleanup failed");

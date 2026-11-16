@@ -565,7 +565,7 @@ export class ImageTextureTranscoder {
     command: ImageRecordCommand,
     lease: ImageTextureLease,
     destination: ImageEncodeDestination
-  ): void {
+  ): "recorded" | "needs-drain" {
     assertImageTextureLease(lease);
     const { item, result, directory } = lease;
     const plane = directory.planes[item.plane]!;
@@ -605,7 +605,7 @@ export class ImageTextureTranscoder {
       }
     }
     if (this.#blockBytes + size > this.#blockLimit) {
-      throw new RangeError("Exact plane staging requires drain or exceeds capacity");
+      return "needs-drain";
     }
     const buffer = this.#device.createBuffer({
       label: "Exact R8 hidden staging",
@@ -652,6 +652,7 @@ export class ImageTextureTranscoder {
     );
     lease.close();
     this.#records++;
+    return "recorded";
   }
 
   #validateDestination(destination: ImageEncodeDestination, level: Level, plane: ImageTexturePlane): void {

@@ -9,6 +9,9 @@ import { SceneRefinement } from "../SceneRefinement.js";
 import { GeometryProductBytePool } from "../../gpu/GeometryProductBytePool.js";
 import { GpuModelResidency } from "../../gpu/GpuModelResidency.js";
 import { ScenePublication, ScenePublicationSupersededError } from "../../gpu/ScenePublication.js";
+import type { SceneAdmissionEvidence, SceneViewAdmission } from "../../gpu/SceneViewAdmission.js";
+import { StartupViewAdmission } from "../StartupViewAdmission.js";
+import type { AssetReleaseScene, ProgressiveReleaseAttachment } from "../../loaders/loadAssetRelease.js";
 
 import {
   SssrDebug,
@@ -205,6 +208,21 @@ export interface RendererCapabilities {
   readonly record: import("../../gpu/WebGpuCapabilityRecord.js").WebGpuCapabilityRecord;
 }
 
+export interface AssetReleaseRenderOptions {
+  readonly signal?: AbortSignal;
+  /** Optional camera for a cooked index; ordinary render views still choose GPU admission. */
+  readonly camera?: PerspectiveCamera;
+  /** Runs once per live material before its first GPU publication. */
+  readonly onMaterial?: (material: StandardMaterial) => void;
+}
+
+interface ReleaseRenderAttachment {
+  readonly lifetime: AbortController;
+  attachment?: ProgressiveReleaseAttachment;
+  pending?: Promise<void>;
+  error?: unknown;
+}
+
 /**
  * 渲染器始终按 CSS 像素分辨率渲染。
  *
@@ -223,16 +241,28 @@ export class Renderer {
     firstSubmitMs: null as number | null,
     firstSubmittedAtMs: null as number | null,
     firstCompletedAtMs: null as number | null,
-    firstQueueCompletionMs: null as number | null
+    firstFullMaterialCompletedAtMs: null as number | null,
+    sceneSubmissions: 0,
+    sceneSubmitGapsOver50Ms: 0,
+    maxSceneSubmitGapMs: 0,
+    firstQueueCompletionMs: null as number | null,
+    publicationAdmissionMs: null as number | null,
+    publicationBuildMs: null as number | null,
+    textureProductsMs: null as number | null,
+    nativeMaterialsMs: null as number | null,
+    firstViewAdmission: null as (SceneAdmissionEvidence & { prepareMs: number }) | null
   };
+  private lastStartupSceneSubmitAt: number | null = null;
 
   initializationEvidence(scene?: Scene) {
     return Object.freeze({
       ...this.startup,
       timeOriginMs: performance.timeOrigin,
       clock: "performance.now; durations are CPU wall/queue observation, not GPU timestamps",
+      bootstrapShading: scene ? this.sceneUsesBootstrapShading(scene) : false,
       pipelines: this.pipelinePreparationEvidence(),
-      refinement: scene ? (this._sceneRefinement.get(scene)?.evidence() ?? null) : null
+      refinement: scene ? (this._sceneRefinement.get(scene)?.evidence() ?? null) : null,
+      streaming: scene ? (this._publications.get(scene)?.streamingEvidence ?? null) : null
     });
   }
 
@@ -242,8 +272,12 @@ export class Renderer {
       key: string;
       ready: boolean;
       error?: unknown;
+      pending?: Promise<void>;
     }
   >();
+  private readonly scenePipelineReadiness = new WeakMap<ViewRenderState, Map<string, {
+    ready: boolean; error?: unknown; pending?: Promise<void>;
+  }>>();
   private initialPipelinePreparation: Promise<unknown> = Promise.resolve();
 
   /** Preparation uses only actual scene facts and selected owner descriptors.
@@ -252,15 +286,18 @@ export class Renderer {
     runtime: GpuRenderWorldRuntime,
     scene: Scene,
     state = this._defaultViewState,
-    world = this.obtainWorldState(scene)
+    world = this.obtainWorldState(scene),
+    fullUpgrade = false
   ): boolean {
     const native = runtime.nativeMaterials!;
+    const bootstrap = native.bootstrapShading && !fullUpgrade;
+    const publication = fullUpgrade ? native.fullUpgradePublication ?? native.publication : native.publication;
     const lit = native.hasLit || scene.volumetrics.enabled;
     const ao = this._ambientOcclusionSettings;
     const aoEnabled =
-      native.hasOpaqueLit && ao.enabled && ao.strength > 0 && native.publication.bins.length > 0;
+      !bootstrap && native.hasOpaqueLit && ao.enabled && ao.strength > 0 && publication.bins.length > 0;
     const shadow =
-      lit &&
+      !bootstrap && lit &&
       world.physical !== null &&
       scene.physical_environment.solarEnabled &&
       this._shadowVisibilityEnabled &&
@@ -279,31 +316,43 @@ export class Renderer {
       debug === RenderDebugViewValue.HistoryValidity ||
       debug === RenderDebugViewValue.Reactive;
     const reflectionEnabled =
-      native.hasOpaqueLit &&
+      !bootstrap && native.hasOpaqueLit &&
       runtime.instanceCount > 0 &&
       this._screenSpaceReflectionsSettings.enabled &&
       this._screenSpaceReflectionsSettings.strength > 0;
-    const compact = native.publication.bins.length > 1;
-    const lightRecords = lit && scene.lights.elements.length > 0;
-    const localLightRecords = lit && this.sceneHasDirectLights(scene);
+    const compact = publication.bins.length > 1 || publication.bins.some((bin) => bin.lowRate);
+    const lightRecords = !bootstrap && lit && scene.lights.elements.length > 0;
+    const localLightRecords = !bootstrap && lit && this.sceneHasDirectLights(scene);
     const visibilityDiagnostics = this._instrumentation.visibilityDiagnostics;
     // Native code and bindings have their own complete ready publication.
     // Generic View pipelines depend on empty/compact/lighting profiles, not
     // the identity of every streamed material directory. VSM retains its
     // actual publication dependency because it prepares caster classes here.
-    const nativeProfile = shadow ? `${native.identity}/${native.revision}` : String(native.publication.bins.length === 0);
+    const revision = fullUpgrade ? native.fullUpgradeRevision ?? native.revision : native.revision;
+    const nativeProfile = `${shadow ? `${native.identity}/${revision}` : String(publication.bins.length === 0)}/${publication.opaqueDirectionalProfiles.map((profile) => `${profile.filter}/${profile.clouds}`).join(",")}`;
     const key = `${scene.physical_environment.weather.snapshot().enabled || scene.volumetrics.enabled}/${scene.physical_environment.source}/${native.hasTransparency}/${scene.volumetrics.enabled}/${this.weatherDiagnosticsEnabled()}/${world.identity}/${nativeProfile}/${state.format}/${state.width}x${state.height}/${lit}/${shadow}/${this._vsmSettings.dirtyPageBudget}/${aoEnabled ? `${ao.mode}` : "off"}/${policy}/${this.bloom_enabled}/${debug}/${reflectionEnabled}/${compact}/${this.packed_visibility_hzb_enabled}/${this.packed_visibility_current_hzb_late_recheck_enabled}/${Boolean(scene.lights.environment)}/native/${lightRecords}/${localLightRecords}/visibility-${visibilityDiagnostics}`;
-    const current = this.pipelineReadiness.get(state);
-    if (current?.key === key) {
+    const profileKey = `${bootstrap}/${runtime.hierarchyMaxDepth}/${key}`;
+    let readiness = this.scenePipelineReadiness.get(state);
+    if (!readiness) {
+      readiness = new Map();
+      this.scenePipelineReadiness.set(state, readiness);
+    }
+    const current = readiness.get(profileKey);
+    if (current) {
       if (current.error !== undefined) {
         throw current.error;
       }
+      readiness.delete(profileKey);
+      readiness.set(profileKey, current);
       return current.ready;
     }
-    const candidate = { key, ready: false, error: undefined as unknown };
+    const candidate: { ready: boolean; error?: unknown; pending?: Promise<void> } = { ready: false };
     const preparationJob = this.devtools.beginObservedJob("Renderer", "scene-pipeline-prepare");
 
-    this.pipelineReadiness.set(state, candidate);
+    readiness.set(profileKey, candidate);
+    if (readiness.size > 4) {
+      readiness.delete(readiness.keys().next().value!);
+    }
     this.startup.firstPrepareStartedAtMs ??= performance.now();
     const jobs: Promise<unknown>[] = [this.initialPipelinePreparation];
     try {
@@ -317,7 +366,7 @@ export class Renderer {
           this.packed_visibility_current_hzb_late_recheck_enabled,
           shadow
         ),
-        state.surface.preparePipelines(native.publication.bins.length === 0),
+        state.surface.preparePipelines(publication.bins.length === 0, publication),
         this.presentFor(state.format).preparePipelines(debug !== RenderDebugViewValue.None && !isNativeSurfaceOverlay(debug), isNativeSurfaceOverlay(debug)),
         state.exposure.preparePipelines()
       );
@@ -403,7 +452,7 @@ export class Renderer {
         );
       }
       if (world.physical) {
-        jobs.push(world.physical.preparePipelines());
+        jobs.push(world.physical.preparePipelines(!bootstrap));
       }
       if (scene.physical_environment.source === "authored" && scene.lights.environment) {
         jobs.push(prepareAuthoredEnvironmentPipelines(this._graphics));
@@ -411,7 +460,7 @@ export class Renderer {
       if (shadow) {
         jobs.push(
           native.prepareShadowPipelines(
-            Math.min(world.vsm!.capabilities.residentSlots, this._vsmSettings.dirtyPageBudget)
+            Math.min(world.vsm!.capabilities.residentSlots, this._vsmSettings.dirtyPageBudget), fullUpgrade
           ),
           world.depthBounds!.preparePipelines(),
           this._vsmReceiverDemand.preparePipelines({
@@ -436,10 +485,10 @@ export class Renderer {
           )
         );
       }
-      void Promise.all(jobs).then(
+      candidate.pending = Promise.all(jobs).then(
         () => {
           this.devtools.endObservedJob(preparationJob, "succeeded");
-          if (!this._destroyed && !this._deviceLost && this.pipelineReadiness.get(state) === candidate) {
+          if (!this._destroyed && !this._deviceLost) {
             candidate.ready = true;
             this.startup.firstPrepareReadyAtMs ??= performance.now();
           }
@@ -495,9 +544,14 @@ export class Renderer {
     }
     for (const state of this.viewStates.values()) {
       this.pipelineReadiness.delete(state);
+      this.scenePipelineReadiness.delete(state);
     }
     this.initialPipelinePreparation = Promise.resolve();
+    const upgradeFailed = runtime.nativeMaterials?.fullUpgradeError !== undefined;
     runtime.nativeMaterials?.retryPreparation();
+    if (upgradeFailed && this._sceneRefinement.get(scene)?.evidence().phase === "failed") {
+      this._sceneRefinement.set(scene, new SceneRefinement());
+    }
     if (this._defaultViewState.reflectionError !== undefined) {
       this._defaultViewState.reflectionError = undefined;
       this._defaultViewState.reflectionReady = null;
@@ -663,6 +717,9 @@ export class Renderer {
   private readonly sceneRetirements = new Map<Scene, Promise<void>>();
   private readonly retiringPublications = new Set<ScenePublication>();
   private readonly _preparingScenes = new Map<Scene, Promise<void>>();
+  private readonly _budgetedStartupScenes = new WeakSet<Scene>();
+  private readonly releaseAttachments = new Map<Scene, ReleaseRenderAttachment>();
+  private readonly explicitPreparation = new Map<Scene, Promise<void>>();
   private _publicationTail: Promise<void> = Promise.resolve();
   private _publicationEncoding: object | null = null;
 
@@ -688,6 +745,120 @@ export class Renderer {
   /** Resolves after current CPU content/membership is admitted and published.
    * render() starts the same preparation automatically for cold structures. */
   async prepare(scene: Scene): Promise<void> {
+    const existing = this.explicitPreparation.get(scene);
+    if (existing) {
+      return existing;
+    }
+    const ready = this.prepareCompleteScene(scene);
+    this.explicitPreparation.set(scene, ready);
+    try {
+      await ready;
+    } finally {
+      this.explicitPreparation.delete(scene);
+    }
+  }
+
+  private async prepareCompleteScene(scene: Scene): Promise<void> {
+    const source = this.releaseAttachments.get(scene);
+    await this.awaitScenePreparation(scene);
+    await source?.pending;
+    if (source?.error !== undefined) {
+      throw source.error;
+    }
+    while (source?.attachment?.remaining) {
+      await source.attachment.advance();
+    }
+    source?.attachment?.finishStartup?.();
+    source?.lifetime.signal.throwIfAborted();
+    await this.prepareScene(scene, true);
+    const runtime = this._graphics.render_world.runtime(scene);
+    if (runtime) {
+      const state = this._defaultViewState;
+      if (this.initialReflectionProfile(runtime.materials) !== "off") {
+        await state.reflectionRetirement;
+        this.startReflectionPreparation(state, scene);
+        await state.reflectionReady;
+        if (state.reflectionError !== undefined) {
+          throw state.reflectionError;
+        }
+      }
+      await this.waitForScenePipelines(runtime, scene, state);
+    }
+  }
+
+  private async waitForScenePipelines(runtime: GpuRenderWorldRuntime, scene: Scene, state: ViewRenderState): Promise<void> {
+    if (this.canPreparePipelines(runtime, scene, state)) {
+      return;
+    }
+    const pending = [...this.scenePipelineReadiness.get(state)!.values()].at(-1)!;
+    await pending.pending;
+    if (pending.error !== undefined) {
+      throw pending.error;
+    }
+    if (!pending.ready || state.stopped) {
+      throw new Error("Scene pipelines retired during preparation");
+    }
+  }
+
+  /** Attaches a cooked source to ordinary render-driven startup. The source remains
+   * caller-owned; releaseScene cancels and detaches it before source.close().
+   * Resolves once initial membership is attached, not after GPU preparation.
+   * Invalid assets and cancellation reject; the scene cannot attach a second release. */
+  async attachAssetRelease(scene: Scene, source: AssetReleaseScene, options: AssetReleaseRenderOptions = {}): Promise<void> {
+    const { signal, camera, onMaterial } = options;
+    if (this._destroyed || this._deviceLost || scene.disposed || this.releaseAttachments.has(scene)) {
+      throw new Error("Scene cannot attach this cooked release");
+    }
+    this.observeScene(scene);
+    const lifetime = new AbortController();
+    const entry: ReleaseRenderAttachment = { lifetime };
+    const combined = signal ? AbortSignal.any([signal, lifetime.signal]) : lifetime.signal;
+    this.releaseAttachments.set(scene, entry);
+    camera?.update();
+    const frustum = camera && !this._surfelGiSettings.enabled ? Array.from(camera.frustum) : undefined;
+    try {
+      entry.pending = source.attachForRendering(scene, frustum, combined, onMaterial).then((attachment) => {
+        entry.attachment = attachment;
+      });
+      await entry.pending;
+      combined.throwIfAborted();
+    } catch (error) {
+      entry.attachment?.detach();
+      lifetime.abort(error);
+      if (this.releaseAttachments.get(scene) === entry) {
+        this.releaseAttachments.delete(scene);
+      }
+      throw error;
+    } finally {
+      entry.pending = undefined;
+    }
+  }
+
+  private advanceRelease(scene: Scene, exact = false): void {
+    const source = this.releaseAttachments.get(scene);
+    if (!source?.attachment?.remaining || source.pending || source.error !== undefined ||
+        this._preparingScenes.has(scene) || this.explicitPreparation.has(scene) ||
+        (!exact && this._publications.get(scene)?.hasUnpublishedModels())) {
+      return;
+    }
+    const attachment = source.attachment;
+    source.pending = new Promise<void>((resolve) => setTimeout(resolve, 0)).then(() => {
+      source.lifetime.signal.throwIfAborted();
+      return attachment.advance();
+    }).catch((error) => {
+      if (!source.lifetime.signal.aborted) {
+        source.error = error;
+        this._sceneRefinement.get(scene)?.fail(error);
+      }
+    }).finally(() => {
+      source.pending = undefined;
+      if (!source.lifetime.signal.aborted) {
+        this._frameCoordinator.onFrameAvailable.send0();
+      }
+    });
+  }
+
+  private async awaitScenePreparation(scene: Scene): Promise<void> {
     const pending = this._preparingScenes.get(scene);
     if (pending) {
       // Explicit loading may join an automatic publication which is waiting
@@ -717,12 +888,17 @@ export class Renderer {
       }
       await completed;
     }
-    return this.prepareScene(scene, true);
   }
 
   /** Automatic frame preparation publishes complete coarse Models in arrival batches. Explicit
    * prepare(scene) retains its documented whole-scene preload request. */
-  private prepareScene(scene: Scene, preload: boolean, frameOwned = !preload): Promise<void> {
+  private prepareScene(
+    scene: Scene,
+    preload: boolean,
+    frameOwned = !preload,
+    admission?: SceneViewAdmission,
+    maxModels?: number
+  ): Promise<void> {
     if (this._destroyed || this._deviceLost || scene.disposed)
       return Promise.reject(new Error("Cannot prepare an unavailable Renderer or disposed Scene"));
     this.observeScene(scene);
@@ -733,6 +909,8 @@ export class Renderer {
     if (
       publication &&
       this._graphics.render_world.runtime(scene) &&
+      !(preload && !frameOwned && this.sceneUsesBootstrapShading(scene)) &&
+      !publication.hasUnpublishedModels() &&
       publication.captureFields(this._frame_count)
     ) {
       return Promise.resolve();
@@ -746,10 +924,14 @@ export class Renderer {
     }
     const owner = publication;
     const retryingFailure = owner.error !== undefined;
-    const prepared = this.preparePublication(owner, preload, frameOwned);
+    const started = performance.now();
+    const prepared = this.preparePublication(owner, preload, frameOwned, admission, maxModels);
     this._preparingScenes.set(scene, prepared);
     void prepared
       .finally(() => {
+        if (admission && this._publications.get(scene) === owner && owner.admissionEvidence) {
+          this.startup.firstViewAdmission = Object.freeze({ ...owner.admissionEvidence, prepareMs: performance.now() - started });
+        }
         if (
           retryingFailure &&
           owner.error === undefined &&
@@ -770,11 +952,14 @@ export class Renderer {
   private async preparePublication(
     owner: ScenePublication,
     preload: boolean,
-    frameOwned: boolean
+    frameOwned: boolean,
+    admission?: SceneViewAdmission,
+    maxModels?: number
   ): Promise<void> {
     const content = this._modelResidency!;
     const epoch = this.deviceEpoch;
-    const preparation = owner.prepare(true, preload);
+    const admissionStarted = performance.now();
+    const preparation = owner.prepare(true, preload, admission, maxModels);
     await this.serviceContentCapacityUntil(
       preparation,
       () => {
@@ -786,6 +971,7 @@ export class Renderer {
       },
       owner.signal
     );
+    this.startup.publicationAdmissionMs ??= performance.now() - admissionStarted;
     if (this.deviceEpoch !== epoch || this._publications.get(owner.scene) !== owner)
       throw new Error("Device/source epoch changed during preparation");
     const publish = this._publicationTail.then(async () => {
@@ -802,7 +988,9 @@ export class Renderer {
       let command: GPUCommandContext | undefined;
       let publicationSuperseded: (() => boolean) | undefined;
       try {
-        const candidate = await owner.build(() => this._frame_count);
+        const buildStarted = performance.now();
+        const candidate = await owner.build(() => this._frame_count, this._budgetedStartupScenes.has(owner.scene));
+        this.startup.publicationBuildMs ??= performance.now() - buildStarted;
         publicationSuperseded = candidate.isSuperseded;
         if (this.deviceEpoch !== epoch || this._publications.get(owner.scene) !== owner) {
           throw new Error("Device/source epoch changed during publication construction");
@@ -825,6 +1013,13 @@ export class Renderer {
         // pixels. Compile them while texture products and native material
         // programs are still preparing instead of serializing them at the
         // first-frame readiness gate.
+        const previous = this._graphics.render_world.runtime(owner.scene);
+        const bootstrapFirstFrame = frameOwned && admission !== undefined && !previous &&
+          !transparent && !this._surfelGiSettings.enabled && this._environmentRuntime !== null &&
+          owner.scene.physical_environment.source === "physical" &&
+          !owner.scene.physical_environment.weather.snapshot().enabled && !owner.scene.volumetrics.enabled &&
+          this._render_debug_view === RenderDebugViewValue.None &&
+          this._graphics.diagnosticExperiment.nativeCostSlice === undefined;
         const geometryPipelinePreparation = this.prepareVirtualGeometryPipelines(
           {
             product: candidate.source.count > 0,
@@ -833,30 +1028,34 @@ export class Renderer {
           {
             transparent,
             media: owner.scene.volumetrics.enabled
-          }
+          }, bootstrapFirstFrame
         );
         void geometryPipelinePreparation.catch(() => undefined);
+        const textureStarted = performance.now();
         await this.prepareTextureProducts(candidate.source.materials);
+        this.startup.textureProductsMs ??= performance.now() - textureStarted;
         if (this.deviceEpoch !== epoch || this._publications.get(owner.scene) !== owner)
           throw new Error("Device/source epoch changed during material preparation");
         this.cancelSurfelGiPreparation();
         command = GPUCommandContext.create(this._graphics, "Renderer/world publication");
         this.publicationCommand = command;
-        const previous = this._graphics.render_world.runtime(owner.scene);
         const handle = this._graphics.render_world.stagePublication(
           owner.scene,
           candidate.source,
           () => content.products.bindings(),
           candidate.retained,
           () => this._frame_count,
-          command
+          command,
+          !frameOwned && previous?.nativeMaterials?.committedBootstrapShading === true
         );
+        const nativeStarted = performance.now();
         const nativeReady = this.prepareNativeScenePipelines(
           handle,
           command,
           owner.scene.physical_environment.weather.snapshot().enabled || owner.scene.volumetrics.enabled,
           candidate.source.materials.some((material) => !material.is_unlit) &&
-            this.sceneHasDirectLights(owner.scene)
+            this.sceneHasDirectLights(owner.scene),
+          bootstrapFirstFrame
         );
         void nativeReady.catch(() => undefined);
         const contentReady = this.waitForPublicationContent(owner, epoch, frameOwned);
@@ -867,15 +1066,26 @@ export class Renderer {
           // renders. Bin/profile consumers require its complete immutable
           // publication; Product activation continues independently in parallel.
           await nativeReady;
+          this.startup.nativeMaterialsMs ??= performance.now() - nativeStarted;
           this._visibilityFeature.validatePublication(
             staged,
             this._initializationConfig?.frameGeometry?.maxBytes === undefined
               ? undefined
               : { maxBytes: this._initializationConfig.frameGeometry.maxBytes }
           );
-          this.canPreparePipelines(staged, owner.scene);
-          if (this.initialReflectionProfile(staged.materials) !== "off") {
+          if (!staged.nativeMaterials!.bootstrapShading && this.initialReflectionProfile(staged.materials) !== "off") {
             this.startReflectionPreparation(this._defaultViewState, owner.scene);
+          }
+          const states = [...this.viewStates].filter(([view]) => view.scene === owner.scene).map(([, state]) => state);
+          if (!states.length) {
+            states.push(this._defaultViewState);
+          }
+          if (previous && frameOwned) {
+            await Promise.all(states.map((state) => this.waitForScenePipelines(staged, owner.scene, state)));
+          } else {
+            for (const state of states) {
+              this.canPreparePipelines(staged, owner.scene, state);
+            }
           }
         } catch (error) {
           await Promise.allSettled([nativeReady, contentReady]);
@@ -955,7 +1165,8 @@ export class Renderer {
       () => undefined,
       () => undefined
     );
-    if (!(await publish)) await this.preparePublication(owner, preload, frameOwned);
+    if (!(await publish))
+      await this.preparePublication(owner, preload, frameOwned, admission, maxModels);
   }
 
   private async prepareContentCapacity(
@@ -1535,8 +1746,16 @@ export class Renderer {
   sceneRefinementEvidence(scene: Scene): ReturnType<SceneRefinement["evidence"]> | null {
     return this._sceneRefinement.get(scene)?.evidence() ?? null;
   }
+  /** Whether the committed scene still uses the render-driven startup Surface. */
+  sceneUsesBootstrapShading(scene: Scene): boolean {
+    return this._graphics?.render_world_if_created?.runtime(scene)?.nativeMaterials?.committedBootstrapShading ?? false;
+  }
   whenSceneSettled(scene: Scene, signal?: AbortSignal): ReturnType<SceneRefinement["wait"]> {
-    const progress = this._sceneRefinement.get(scene);
+    let progress = this._sceneRefinement.get(scene);
+    if (!progress && this.releaseAttachments.has(scene)) {
+      progress = new SceneRefinement();
+      this._sceneRefinement.set(scene, progress);
+    }
     if (!progress) {
       return Promise.reject(new Error("Scene has no active refinement observation"));
     }
@@ -1758,10 +1977,11 @@ export class Renderer {
    * material programs and image pixels prepare. Does not publish or submit. */
   async prepareVirtualGeometryPipelines(
     geometry: Readonly<{ product: boolean; hierarchyMaxDepth: number }>,
-    vsmPreparation: Readonly<{ transparent?: boolean; media?: boolean }> = {}
+    vsmPreparation: Readonly<{ transparent?: boolean; media?: boolean }> = {},
+    bootstrap = false
   ): Promise<void> {
     const shadow =
-      this._environmentRuntime !== null &&
+      !bootstrap && this._environmentRuntime !== null &&
       this._shadowVisibilityEnabled &&
       this._vsm !== null &&
       this._vsm.profile !== "shadow-disabled";
@@ -1796,13 +2016,16 @@ export class Renderer {
     }
     const initialization = ++state.reflectionInitialization;
     const device = this.device;
+    const physical = this._initializationConfig?.enablePhysicalEnvironment !== false;
     state.reflectionReady = SssrRuntime.create(
       device,
       this._initializationConfig?.screenSpaceReflectionsMemory,
       this._graphics.resource_accounting,
-      scene && (scene.physical_environment.weather.snapshot().enabled || scene.volumetrics.enabled)
+      physical &&
+        scene &&
+        (scene.physical_environment.weather.snapshot().enabled || scene.volumetrics.enabled)
         ? "cloud"
-        : scene && scene.physical_environment.source === "physical"
+        : physical && scene && scene.physical_environment.source === "physical"
           ? "air"
           : "none"
     ).then(
@@ -1831,7 +2054,8 @@ export class Renderer {
     handle: GpuRenderWorldHandle,
     command: GPUCommandContext,
     clouds: boolean,
-    localLights: boolean
+    localLights: boolean,
+    bootstrapFirstFrame: boolean
   ): Promise<void> {
     const world = this._graphics.render_world;
     const runtime = world.previewStagedRuntime(handle);
@@ -1848,7 +2072,8 @@ export class Renderer {
         localLights,
         this._vsmSettings.filterMode,
         ambientOcclusionConsumer(this._ambientOcclusionSettings),
-        clouds
+        clouds,
+        bootstrapFirstFrame
       );
       await this.imagePreparationTail;
       await this.drainImagePreparation();
@@ -1892,6 +2117,10 @@ export class Renderer {
     const publication = this._publications.get(scene);
     const epoch = this.deviceEpoch;
     this._publications.delete(scene);
+    this._budgetedStartupScenes.delete(scene);
+    const source = this.releaseAttachments.get(scene);
+    this.releaseAttachments.delete(scene);
+    source?.lifetime.abort(new Error("Scene release attachment withdrawn"));
     // A queued publication/capacity receipt may require another successful RAF.
     // Cancel it now, before joining the serialized tail that waits on it.
     publication?.cancelPreparation(new Error("Scene publication was withdrawn"));
@@ -1902,6 +2131,8 @@ export class Renderer {
     this._publicationTail = withdrawal.catch(() => undefined);
     try {
       await withdrawal;
+      await source?.pending?.catch(() => undefined);
+      source?.attachment?.detach();
       await publication?.dispose(Promise.resolve());
       if (publication) this.retiringPublications.delete(publication);
     } catch (error) {
@@ -2107,7 +2338,8 @@ export class Renderer {
       config.virtualTextures,
       config.imageTextureKernels,
       config.diagnosticExperiment,
-      config.foliage
+      config.foliage,
+      config.materialQuality
     );
     await this._graphics.initialize();
     this.devtools.setCaptureMetadata({
@@ -2229,7 +2461,7 @@ export class Renderer {
       // Environment Resolve depends on the scene physical/OIT/mask/cloud
       // profile; its exact variant is prepared at the scene gate below.
       ...(this._environmentRuntime
-        ? [this._environmentRuntime.preparePipelines()]
+        ? [this._environmentRuntime.preparePipelines(false)]
         : []),
       ...(initialPolicy !== "bypass"
         ? [
@@ -2904,11 +3136,22 @@ export class Renderer {
       .map((view) => this.captureObservation(view, views.length > 1));
     let pending = false;
     for (const scene of new Set(observations.map((o) => o.scene))) {
+      const attached = this.releaseAttachments.get(scene);
+      if (this.explicitPreparation.has(scene) || (attached?.pending && !attached.attachment)) {
+        pending = true;
+        continue;
+      }
       if (this._preparingScenes.has(scene)) {
-        pending ||=
-          !this._graphics.render_world.runtime(scene) &&
-          !this._publications.get(scene)?.modelDirectory.isReady;
+        pending ||= !this._graphics.render_world.runtime(scene);
         this._publications.get(scene)?.capturePublishedMotion(this._frame_count);
+        continue;
+      }
+      if (this._surfelGiSettings.enabled && attached?.attachment?.remaining) {
+        if (attached.error !== undefined) {
+          throw attached.error;
+        }
+        this.advanceRelease(scene, true);
+        pending = true;
         continue;
       }
       const publication = this._publications.get(scene);
@@ -2922,18 +3165,39 @@ export class Renderer {
         publication.capturePublishedMotion(this._frame_count);
         continue;
       }
+      const runtime = this._graphics.render_world_if_created?.runtime(scene);
+      const needsPublication = publication?.hasUnpublishedModels();
+      const bootstrapPending = runtime?.nativeMaterials?.committedBootstrapShading === true;
       if (
-        (publication && publication.error === undefined && !publication.captureFields(this._frame_count)) ||
+        (publication && !publication.captureFields(this._frame_count)) ||
+        (needsPublication && !bootstrapPending) ||
         (!publication && (scene.instanceCount || scene.hasModelInstances || scene.sources.length))
       ) {
-        void this.prepareScene(scene, false).catch(() => undefined);
-        pending ||=
-          !this._graphics.render_world.runtime(scene) &&
-          !this._publications.get(scene)?.modelDirectory.isReady;
+        const exact = this._surfelGiSettings.enabled;
+        const firstView = !runtime && !exact && observations.filter((entry) => entry.scene === scene).length === 1
+          ? observations.find((entry) => entry.scene === scene) : undefined;
+        const admission = firstView ? new StartupViewAdmission(firstView.state.camera, 0) : undefined;
+        this._budgetedStartupScenes.add(scene);
+        if (!bootstrapPending || !needsPublication || exact) {
+          const maxModels = !exact && runtime ? 8 : undefined;
+          const preload = exact || runtime !== undefined || admission !== undefined;
+          void this.prepareScene(scene, preload, true, admission, maxModels).catch((error) => {
+            this._sceneRefinement.get(scene)?.fail(error);
+          });
+        }
+        pending ||= !runtime;
         publication?.capturePublishedMotion(this._frame_count);
       }
     }
     for (const observation of observations) {
+      if (this.explicitPreparation.has(observation.scene)) {
+        continue;
+      }
+      if (!this._graphics.render_world_if_created?.runtime(observation.scene) &&
+          (this._preparingScenes.has(observation.scene) || this.explicitPreparation.has(observation.scene) ||
+            this.releaseAttachments.get(observation.scene)?.pending)) {
+        continue;
+      }
       if (!this.canRenderObservation(observation)) {
         pending = true;
       }
@@ -3119,15 +3383,15 @@ export class Renderer {
       }
       return entry.ready;
     }
-    if (this._surfelGiSettings.enabled && (this._publications.get(scene)?.pendingModels ?? 0) > 0) {
+    if (this._surfelGiSettings.enabled && ((this._publications.get(scene)?.pendingModels ?? 0) > 0 ||
+        this.releaseAttachments.get(scene)?.attachment?.remaining)) {
       // Infinite donor rays require the complete source domain. Preparing a
       // subset as an exact query scene would turn missing models into holes.
       // Model opening follows CPU query intent here and needs no frame readback.
       this._lastFrameDeferral = "publication-ready";
       return false;
     }
-    // Resolve pending material edits before deciding whether any lit receiver
-    // still exists. The second readiness check includes the resulting profile.
+    // Resolve all requested profiles before allowing a material snapshot to prepare.
     runtime.nativeMaterials!.setSurfelGiEnabled(this._surfelGiSettings.enabled);
     runtime.nativeMaterials!.setSurfaceDiagnostic(nativeSurfaceDebugMode(this._render_debug_view) !== 0);
     runtime.nativeMaterials!.setCloudProfile(
@@ -3140,30 +3404,43 @@ export class Renderer {
     runtime.nativeMaterials!.setAmbientOcclusionProfile(
       ambientOcclusionConsumer(this._ambientOcclusionSettings)
     );
-    const pipelinesReady = this.canPreparePipelines(runtime, scene, state, world);
-    if (!runtime.nativeMaterials!.canPrepareFrame()) {
-      this._lastFrameDeferral = "publication-ready";
-      return false;
-    }
     const reflectionSettings = this._screenSpaceReflectionsSettings;
     const reflectionEnabled =
       reflectionSettings.enabled &&
       reflectionSettings.strength > 0 &&
       runtime.nativeMaterials!.hasOpaqueLit &&
       runtime.instanceCount > 0;
-    if (reflectionEnabled && state.reflectionRetirement !== null) {
+    if (reflectionEnabled && state.reflectionRetirement !== null && !runtime.nativeMaterials!.bootstrapShading) {
       this._lastFrameDeferral = "gpu-completion";
       this._frameCoordinator.deferFrame();
       return false;
     }
     runtime.nativeMaterials!.setReflectionProfile(reflectionEnabled ? "base-coat" : "off");
-    if (!runtime.nativeMaterials!.canPrepareFrame()) {
+    const native = runtime.nativeMaterials!;
+    const upgrading = native.committedBootstrapShading && native.fullUpgradePublication !== undefined;
+    let allowFullUpgrade = !upgrading;
+    if (upgrading) {
+      if (reflectionEnabled && state.reflectionError !== undefined) throw state.reflectionError;
+      if (reflectionEnabled && state.reflection === null && state.reflectionRetirement === null) {
+        this.startReflectionPreparation(state, scene);
+      }
+      allowFullUpgrade = (!reflectionEnabled || (state.reflection !== null && state.reflectionRetirement === null)) &&
+        this.canPreparePipelines(runtime, scene, state, world, true);
+    }
+    if (!native.canPrepareFrame(allowFullUpgrade)) {
+      this.startFullSurfaceUpgrade(scene, runtime);
+      this._lastFrameDeferral = "publication-ready";
+      return false;
+    }
+    if (native.bootstrapShading && (scene.physical_environment.source !== "physical" ||
+        scene.physical_environment.weather.snapshot().enabled || scene.volumetrics.enabled)) {
+      this.startFullSurfaceUpgrade(scene, runtime);
       this._lastFrameDeferral = "publication-ready";
       return false;
     }
     const reflectionProfile = runtime.nativeMaterials!.reflectionProfile;
     const reflectionLobes = reflectionProfile === "base" ? 1 : 2;
-    if (reflectionEnabled) {
+    if (reflectionEnabled && !runtime.nativeMaterials!.bootstrapShading) {
       // Off/on admission follows the old owner's retirement fence above.
       planSssrCapacity(
         state.width,
@@ -3202,17 +3479,35 @@ export class Renderer {
         return false;
       }
     }
-    if (!state.surface.canPrepareFrame() || !runtime.nativeMaterials!.canPrepareFrame()) {
+    if (!state.surface.canPrepareFrame()) {
       this._lastFrameDeferral = "publication-ready";
       this._publicationDeferredTicks++;
       return false;
     }
-    if (!pipelinesReady || !this.canPreparePipelines(runtime, scene, state, world)) {
+    if (!this.canPreparePipelines(runtime, scene, state, world)) {
       this._lastFrameDeferral = "publication-ready";
       this._publicationDeferredTicks++;
       return false;
     }
     return true;
+  }
+
+  private startFullSurfaceUpgrade(scene: Scene, runtime: GpuRenderWorldRuntime): void {
+    const native = runtime.nativeMaterials!;
+    const upgrade = native.beginFullUpgrade();
+    if (upgrade === undefined) return;
+    void upgrade.then(() => {
+      if (this._destroyed || this._deviceLost ||
+          this._graphics.render_world_if_created?.runtime(scene)?.nativeMaterials !== native) return;
+      const error = native.fullUpgradeError;
+      if (error !== undefined) {
+        this._sceneRefinement.get(scene)?.fail(error);
+        console.error("Native Surface upgrade failed", error);
+      }
+      this._frameCoordinator.onFrameAvailable.send0();
+    }).catch((error) => {
+      console.error("Native Surface upgrade failed", error);
+    });
   }
 
   /** Cold work can be pending while effect pipelines prevent rendering. This
@@ -3252,11 +3547,12 @@ export class Renderer {
     }
     const reflectionSettings = this._screenSpaceReflectionsSettings;
     const reflectionEnabled =
-      reflectionSettings.enabled &&
+      !runtime.nativeMaterials!.bootstrapShading && reflectionSettings.enabled &&
       reflectionSettings.strength > 0 &&
       runtime.nativeMaterials!.hasOpaqueLit &&
       runtime.instanceCount > 0;
     const reflectionProfile = runtime.nativeMaterials!.reflectionProfile;
+    const bootstrapShading = runtime.nativeMaterials!.bootstrapShading;
     const firstWorldView = !batch.worlds.has(scene);
     batch.worlds.add(scene);
     if (state.historyRuntime?.instanceHandle !== runtime.instanceHandle) {
@@ -3281,7 +3577,9 @@ export class Renderer {
       this._streamingCameraMatrices.set(descriptor, current);
       streaming.updatePressure(
         {
-          cameraState: delta > 0.25 ? "cut" : delta > 1e-5 ? "moving" : "stable"
+          cameraState: delta > 0.25 ? "cut" : delta > 1e-5 ? "moving" : "stable",
+          frameTimeMs: this._budgetedStartupScenes.has(scene)
+            ? Math.max(0, timeDeltaSeconds * 1000) : undefined
         },
         frameIndex,
         descriptor,
@@ -3307,8 +3605,8 @@ export class Renderer {
       fsr3Enabled: this.fsr3_enabled && descriptor.options.temporal !== false
     });
     const cameraCut = state.resetPending || state.worldBaseline !== world.motionRevision;
-    const ambientOcclusion = this._ambientOcclusionSettings;
-    const ambientOcclusionKey = runtime.nativeMaterials!.hasOpaqueLit ? this._ambientOcclusionKey : null;
+    const ambientOcclusion = bootstrapShading ? { ...this._ambientOcclusionSettings, enabled: false } : this._ambientOcclusionSettings;
+    const ambientOcclusionKey = !bootstrapShading && runtime.nativeMaterials!.hasOpaqueLit ? this._ambientOcclusionKey : null;
     const ambientOcclusionChanged = ambientOcclusionKey !== state.aoKey;
     const reflectionColorKey = reflectionEnabled
       ? JSON.stringify([
@@ -3366,6 +3664,11 @@ export class Renderer {
       if (ambientOcclusionKey !== state.aoKey || reflectionColorKey !== state.reflectionColorKey) {
         state.temporal.histories.invalidateNames(["color"], "explicit");
         state.fsr3.invalidate();
+      }
+      if (bootstrapShading !== state.bootstrapShading) {
+        state.temporal.histories.invalidateNames(["color"], "explicit");
+        state.fsr3.invalidate();
+        state.reflection?.invalidate();
       }
       const scenePrepare = command.diagnostics?.beginCpu(10);
       const canRetainColor =
@@ -3428,7 +3731,7 @@ export class Renderer {
           command,
           batch.environmentSnapshots.get(scene)!,
           [camera.worldMatrix[12]!, camera.worldMatrix[13]!, camera.worldMatrix[14]!],
-          environmentSource === "physical" && runtime.nativeMaterials!.hasLit,
+          !bootstrapShading && environmentSource === "physical" && runtime.nativeMaterials!.hasLit,
           state,
           cameraCut || cameraChanged || state.resetPending
         ) ?? null;
@@ -3441,7 +3744,7 @@ export class Renderer {
       const { activeSets, textureBankMask } = this.obtainShadingFacts(runtime);
       const hasLit = runtime.nativeMaterials!.hasLit;
       if (
-        (hasLit || scene.volumetrics.enabled || scene.physical_environment.source === "authored") &&
+        (!bootstrapShading && (hasLit || scene.volumetrics.enabled || scene.physical_environment.source === "authored")) &&
         firstWorldView
       ) {
         environment.lights.update(command, false, environmentSource === "authored");
@@ -3537,7 +3840,7 @@ export class Renderer {
       const colorHistory = state.temporal.histories.state("color");
       const sunDirection = scene.physical_environment.snapshot().sunDirectionWorld;
       const vsmEnabled =
-        (hasLit || (scene.volumetrics.enabled && scene.volumetrics.heightFog.shadows)) &&
+        !bootstrapShading && (hasLit || (scene.volumetrics.enabled && scene.volumetrics.heightFog.shadows)) &&
         world.physical !== null &&
         scene.physical_environment.solarEnabled &&
         this._shadowVisibilityEnabled &&
@@ -3704,7 +4007,6 @@ export class Renderer {
           command,
           width,
           height,
-          state.seed.frame.view,
           ambientOcclusionChanged || cameraCut || cameraChanged || !state.seed.frame.previousValid,
           state.seed.previousCamera.inverseProjection,
           state.seed.previousCamera.inverseView
@@ -3783,7 +4085,7 @@ export class Renderer {
       };
       let finalPixelLighting:
         import("../lighting/FinalPixelLightingPublication.js").FinalPixelLightingFrame | null = null;
-      if (hasLit || scene.volumetrics.enabled) {
+      if ((!bootstrapShading && hasLit) || scene.volumetrics.enabled) {
         const publication = localLightPublication(environment.lights);
         const lookupCount =
           publication.ids.length === 0 ? 1 : Math.ceil(width / 32) * Math.ceil(height / 32) * 24;
@@ -3940,10 +4242,12 @@ export class Renderer {
         virtualBankCount: runtime.virtualGeometry?.banks.length ?? 0,
         virtualTextureBanks: virtualTextures?.resources.length ?? 0,
         previousHzb: this.packed_visibility_hzb_enabled,
-        currentHzbLateRecheck: job.prepared.currentHzbLateRecheck !== null,
+        currentHzbLateRecheck: job.prepared.currentHzbLateRecheck,
         activeSets,
         textureBankMask,
         hasLit,
+        bootstrapShading,
+        hasOpaqueLit: runtime.nativeMaterials!.hasOpaqueLit,
         hasTransparency: runtime.nativeMaterials?.hasTransparency ?? false,
         surfelGi: surfelGiFrame !== null,
         reflectionProfile,
@@ -4045,6 +4349,31 @@ export class Renderer {
         state.resetPending = false;
         state.aoKey = ambientOcclusionKey;
         state.reflectionColorKey = reflectionColorKey;
+        state.bootstrapShading = bootstrapShading;
+        if (firstWorldView && bootstrapShading) this.startFullSurfaceUpgrade(scene, runtime);
+        const sourceAttachment = this.releaseAttachments.get(scene);
+        if (firstWorldView && sourceAttachment && (sourceAttachment.attachment?.remaining || firstFrame)) {
+          void fence.then(() => {
+            if (this.releaseAttachments.get(scene) !== sourceAttachment) {
+              return;
+            }
+            sourceAttachment.attachment?.finishStartup?.();
+            if (!bootstrapShading) {
+              this.advanceRelease(scene);
+            }
+          }, () => undefined);
+        }
+        if (firstWorldView && refinement && !refinement.isSettled) {
+          const submittedAt = command.submittedAtMs ?? performance.now();
+          const previous = this.lastStartupSceneSubmitAt;
+          this.startup.sceneSubmissions++;
+          if (previous !== null && this.startup.firstCompletedAtMs !== null) {
+            const gap = submittedAt - previous;
+            this.startup.sceneSubmitGapsOver50Ms += Number(gap >= 50);
+            this.startup.maxSceneSubmitGapMs = Math.max(this.startup.maxSceneSubmitGapMs, gap);
+          }
+          this.lastStartupSceneSubmitAt = submittedAt;
+        }
         if (firstFrame) {
           this.startup.firstFinishMs = command.finishCpuMs;
           this.startup.firstSubmitMs = command.submitCpuMs;
@@ -4053,11 +4382,18 @@ export class Renderer {
             () => {
               const now = performance.now();
               this.startup.firstCompletedAtMs ??= now;
+              if (!bootstrapShading) {
+                this.startup.firstFullMaterialCompletedAtMs ??= now;
+              }
               this.startup.firstQueueCompletionMs ??= now - command.submittedAtMs!;
               this.devtools.endObservedJob(firstCompletionJob, "succeeded");
             },
             (error) => this.devtools.endObservedJob(firstCompletionJob, "failed", String(error))
           );
+        } else if (firstWorldView && !bootstrapShading && this.startup.firstFullMaterialCompletedAtMs === null) {
+          void fence.then(() => {
+            this.startup.firstFullMaterialCompletedAtMs ??= performance.now();
+          }, () => undefined);
         }
         if (temporalPolicy !== "bypass") {
           state.fsr3.commit(command.gpuDone);
@@ -4072,7 +4408,7 @@ export class Renderer {
         if (!runtime.nativeMaterials!.hasTransparency) {
           state.transparency.releaseFrameResources(command.gpuDone);
         }
-        if (!reflectionEnabled) {
+        if (!reflectionEnabled && !bootstrapShading) {
           this.retireReflections(command.gpuDone, state);
           state.reflectionReady = null;
           state.reflectionInitialization++;
@@ -4107,7 +4443,8 @@ export class Renderer {
             () => undefined
           );
           void streaming
-            .consumeAfterCompletion(frameIndex, command.gpuDone)
+            .consumeAfterCompletion(frameIndex, command.gpuDone, undefined,
+              this._budgetedStartupScenes.has(scene) ? 2 : Infinity)
             .then(() => {
               if (this.deviceEpoch !== feedbackEpoch || this._destroyed || this._deviceLost) return;
               if (
@@ -4136,11 +4473,14 @@ export class Renderer {
                   shadowRequired: vsmEnabled,
                   vsmFrame: observed.vsmFrame,
                   vsmValid: observed.vsmValid,
+                  bootstrapShading,
                   texturesFull:
                     this._graphics.texture_residency.fullyResident(runtime.materials) &&
                     (textureState?.complete ?? true),
                   textureFrame: textureState?.frame,
-                  pendingGeometry: observed.pending + (this._publications.get(scene)?.pendingModels ?? 0),
+                  pendingGeometry: observed.pending + (this._publications.get(scene)?.pendingModels ?? 0) +
+                    Number(this.releaseAttachments.get(scene)?.attachment?.remaining === true ||
+                      this.releaseAttachments.get(scene)?.pending !== undefined),
                   stagedGeometry: observed.staged,
                   limited:
                     observed.qualityTargetUnmet ||
@@ -4375,6 +4715,7 @@ export class Renderer {
       state.temporalPolicy = policy;
       state.aoKey = null;
       state.reflectionColorKey = null;
+      state.bootstrapShading = false;
       state.ao.releaseHistory();
       state.surface.releaseFrameResources();
       state.transparency.releaseFrameResources(fence);
@@ -4530,8 +4871,17 @@ export class Renderer {
       view.dispose();
     }
     this._recoveryScenes = null;
+    this.detachReleaseSources();
     for (const release of this.recoveryContentRetains.splice(0)) release();
     this.shutdown();
+  }
+
+  private detachReleaseSources(): void {
+    for (const source of this.releaseAttachments.values()) {
+      source.lifetime.abort(new Error("Renderer destroyed during scene streaming"));
+      void Promise.resolve(source.pending).finally(() => source.attachment?.detach()).catch(() => undefined);
+    }
+    this.releaseAttachments.clear();
   }
 
   private shutdown(): void {
@@ -4553,6 +4903,9 @@ export class Renderer {
       progress.cancel();
     }
     this._sceneRefinement.clear();
+    if (!this._recoveryScenes || this._explicitlyDestroyed) {
+      this.detachReleaseSources();
+    }
     for (const scene of this.observedScenes) {
       scene.onDisposed.remove(this.onSceneDisposed, this);
     }

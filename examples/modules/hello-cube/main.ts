@@ -1,3 +1,6 @@
+import { ExampleLoadingScreen } from "../../shared/loading-screen.ts";
+import { allowPanelFrame } from "../../shared/panel-frame-control.ts";
+import { mountLibraryPanel, framingFromBounds } from "../../shared/panel-runtime.ts";
 import { observeRendererControls } from "../../shared/renderer-control-observation.ts";
 import { PANEL } from "./panel.ts";
 import { ExampleControls } from "../../shared/example-controls.ts";
@@ -5,6 +8,11 @@ import { Mesh, OrbitControls, PerspectiveCamera, Renderer } from "../../../engin
 import { createBasicCubeScene } from "./scene.ts";
 import { mountDemoDevTools } from "../../shared/devtools-host.ts";
 
+const loader = new ExampleLoadingScreen({
+  name: document.title,
+  mode: "procedural",
+  scene: () => scene
+});
 const ui = new ExampleControls(PANEL);
 
 const element = <T extends HTMLElement>(id: string): T => {
@@ -21,7 +29,7 @@ const phase = element("phase");
 const camera = new PerspectiveCamera();
 camera.near = 0.05;
 camera.far = 100;
-camera.fovDegrees = 42;
+camera.fovDegrees = 45;
 
 const orbit = new OrbitControls(camera, canvas);
 orbit.enableDamping = true;
@@ -45,6 +53,7 @@ function setPhase(text: string): void {
 }
 
 function fail(error: unknown): void {
+  loader.fail(error);
   const message = error instanceof Error ? error.message : String(error);
   running = false;
   setPhase("初始化失败");
@@ -85,7 +94,7 @@ function frame(time: number): void {
   const delta = Math.min(Math.max((time - lastTime) / 1000, 0), 0.1);
   lastTime = time;
   orbit.update(delta);
-  renderer.render(scene, camera, delta);
+  if (allowPanelFrame(renderer)) renderer.render(scene, camera, delta);
 }
 
 const { scene, cube, metadata } = createBasicCubeScene();
@@ -125,7 +134,7 @@ async function start(): Promise<void> {
     },
     renderScale: 1
   });
-  await renderer.initialize({ context });
+  await loader.initialize(renderer, { context });
 
   // Keep this example as a stable native baseline: no HZB, temporal
   // reconstruction, jitter, bloom, or post-process history.
@@ -137,7 +146,7 @@ async function start(): Promise<void> {
 
   resize();
   setPhase("烘焙 GeometryProduct");
-  await renderer.prepare(scene);
+  await loader.prepare(renderer, scene);
   ui.text("scene-state", `${metadata.instances} meshes · ${metadata.triangles} triangles`);
   setPhase("就绪 · 拖动旋转，滚轮缩放");
   running = true;
@@ -151,6 +160,7 @@ window.addEventListener("resize", resize);
 window.addEventListener(
   "pagehide",
   () => {
+    loader.cancel();
     disposed = true;
     running = false;
     orbit.dispose();
@@ -161,7 +171,30 @@ window.addEventListener(
 );
 
 void start()
-  .then(() => observeRendererControls(ui, () => renderer))
+  .then(() => {
+    observeRendererControls(ui, () => renderer);
+    mountLibraryPanel({
+      id: "hello-cube",
+      panel: ui.panel,
+      ui,
+      renderer: () => renderer,
+      scene: () => scene,
+      camera,
+      controls: () => orbit,
+      canvas,
+      framing: () => framingFromBounds([...scene.instances.bounding_box]),
+      modules: [],
+      physicalSky: false,
+      nativeBaseline: true,
+      resetCamera: resetCameraView,
+      release: () => {
+        loader.cancel();
+        running = false;
+        renderer?.destroy();
+        ui.dispose();
+      }
+    });
+  })
   .catch(fail);
 
 window.addEventListener("pagehide", () => ui.dispose(), { once: true });

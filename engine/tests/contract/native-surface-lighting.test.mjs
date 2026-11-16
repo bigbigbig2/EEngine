@@ -49,13 +49,15 @@ test("directional AO is decoded once in material scope and shared by IBL and SSS
     shader,
     /incident\.color \*= native_light_visibility\(1\.0, native_micro_visibility\(incident\.direction, occlusion\)\)/
   );
-  assert.match(shader, /sun_micro_visibility = native_micro_visibility/);
-  assert.match(shader, /native_light_visibility\(sun_visibility, sun_micro_visibility\)/);
-  const late = shader.slice(shader.indexOf("// The resolved receiver is reused;"));
-  assert.doesNotMatch(late, /native_surface_occlusion\(|textureLoad\(ambient_occlusion|material\./);
-  const environment = shader.slice(shader.indexOf("fn native_environment"), shader.indexOf("fn main("));
+  assert.match(shader, /native_light_visibility\(product.a, micro_visibility\)/);
+  const main = shader.slice(shader.indexOf("fn main("));
+  assert.doesNotMatch(shader, /fn vsm_sample_directional|fn atmosphere_sun_irradiance|fn cloud_solar_world/);
+  assert.ok(main.indexOf("seed_surface(") < main.indexOf("native_surface_attributes("));
+  assert.equal(descriptor.groups[1].find((entry) => entry.binding === 13).texture.sampleType, "unfilterable-float");
+  assert.ok(!descriptor.groups[1].some((entry) => [8, 10, 14, 16, 20, 21, 22, 31].includes(entry.binding)));
+  assert.doesNotMatch(main, /sun_response|local_color|environment_color/);
+  const environment = shader.slice(shader.indexOf("fn native_environment(material"), shader.indexOf("struct NativeSurfaceSettings"));
   assert.doesNotMatch(environment, /eengine_specular_ao_lagarde\(/);
-  assert.match(shader, /End attributes\/material\/local\/IBL|no second geometry or material load/);
 });
 
 test("Surfel GI is one texture read without provenance or repeated pi/AO", () => {
@@ -63,13 +65,18 @@ test("Surfel GI is one texture read without provenance or repeated pi/AO", () =>
   graph.output("baseColor", graph.constant([0.2, 0.3, 0.4]));
   const program = lowerNativeMaterial(compileAppearanceGraph(graph.build()));
   const descriptor = nativeSurfaceDescriptor(program, [], {
-    compact: true, productGeometry: true, unlit: false, reactive: true,
-    physicalSun: true, finalPixel: true, surfelGi: true
+    compact: true,
+    productGeometry: true,
+    unlit: false,
+    reactive: true,
+    physicalSun: true,
+    finalPixel: true,
+    surfelGi: true
   });
   assert.match(descriptor.source, /let gi = textureLoad\(surfel_gi_diffuse, vec2i\(pixel\), 0\).rgb/);
   assert.match(descriptor.source, /let diffuse = gi \* material.diffuse \* occlusion.material_visibility;/);
   assert.doesNotMatch(descriptor.source, /scgi_|SCGI_|gi \* material.diffuse \* RECIPROCAL_PI/);
-  assert.ok(descriptor.groups[1].some(entry => entry.binding === 17 && entry.texture));
+  assert.ok(descriptor.groups[1].some((entry) => entry.binding === 17 && entry.texture));
 });
 
 test("native Surface consumes the graph compiler's base and coat Product direction validity outputs", () => {
@@ -99,7 +106,15 @@ test("full ten-material-texture profile retains all providers in one legal Nativ
     visibility: 4,
     texture: { sampleType: "float", viewDimension: "2d-array" }
   }));
-  const profile = { compact: true, productGeometry: true, unlit: false, reactive: true, physicalSun: true, ambientOcclusion: "directional" };
+  const profile = {
+    compact: true,
+    productGeometry: true,
+    unlit: false,
+    reactive: true,
+    physicalSun: true,
+    finalPixel: true,
+    ambientOcclusion: "directional"
+  };
   const plan = nativeSurfacePublicationDescriptors(program, material, profile, {
     maxSampledTexturesPerShaderStage: 16
   });

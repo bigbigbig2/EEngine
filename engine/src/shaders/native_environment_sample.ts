@@ -1,10 +1,39 @@
 import { OCTAHEDRAL_MAPPING_WGSL } from "./environment_ibl.js";
 
-/** Exact native bilinear support is only [-1, size] on each axis, including
- * 1x1 and NPOT mips. Preserve the original f32 weights and four loads, but
- * replace general modulo/division with bounded coordinate folding. */
+/** Filtered publications use folded-gutter hardware bilinear atlases. Square
+ * raw radiance consumers retain exact f32 four-load interpolation. */
 export const NATIVE_ENVIRONMENT_SAMPLE_WGSL = /* wgsl */ `
 ${OCTAHEDRAL_MAPPING_WGSL}
+fn native_environment_max_mip(source: texture_2d<f32>) -> u32 {
+  if (textureDimensions(source).x == textureDimensions(source).y) {
+    return textureNumLevels(source) - 1u;
+  }
+  return u32(floor(log2(f32(textureDimensions(source).x - 2u))));
+}
+fn sample_native_environment_atlas_mip(source: texture_2d<f32>, filtering: sampler,
+  direction: vec3f, level: u32) -> vec3f {
+  let extent = textureDimensions(source);
+  if (extent.x == extent.y) {
+    return sample_native_environment_mip(source, direction, level);
+  }
+  let base_size = extent.x - 2u;
+  var origin = 0u;
+  for (var mip = 0u; mip < level; mip++) {
+    origin += max(1u, base_size >> mip) + 2u;
+  }
+  let size = max(1u, base_size >> level);
+  let coordinate = (oct_encode(direction) * f32(size) + vec2f(1.0, f32(origin + 1u))) / vec2f(extent);
+  return textureSampleLevel(source, filtering, coordinate, 0.0).rgb;
+}
+fn sample_native_environment_atlas(source: texture_2d<f32>, filtering: sampler,
+  direction: vec3f, roughness: f32) -> vec3f {
+  let maximum = native_environment_max_mip(source);
+  let perceptual = clamp(roughness, 0.0, 1.0);
+  let lod = perceptual * (2.0 - perceptual) * f32(maximum);
+  let lower = u32(floor(lod));
+  return mix(sample_native_environment_atlas_mip(source, filtering, direction, lower),
+    sample_native_environment_atlas_mip(source, filtering, direction, min(lower + 1u, maximum)), fract(lod));
+}
 fn native_oct_neighbor(position: vec2i, size: i32) -> vec2i {
   let negative = position < vec2i(0);
   let positive = position >= vec2i(size);

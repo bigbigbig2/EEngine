@@ -1,3 +1,6 @@
+import { ExampleLoadingScreen } from "../../shared/loading-screen.ts";
+import { allowPanelFrame } from "../../shared/panel-frame-control.ts";
+import { mountLibraryPanel } from "../../shared/panel-runtime.ts";
 import { observeRendererControls } from "../../shared/renderer-control-observation.ts";
 import { PANEL } from "./panel.ts";
 import { ExampleControls } from "../../shared/example-controls.ts";
@@ -15,6 +18,11 @@ import { exampleImageKernels } from "../../shared/image-kernels";
 import { loadCookedScene } from "../../lib/cooked-scene";
 import { dungeonResourceBudget } from "../dungeon-warkarma-texture-compression/resource-budget";
 
+const loader = new ExampleLoadingScreen({
+  name: document.title,
+  mode: "cooked",
+  scene: () => scene
+});
 const ui = new ExampleControls(PANEL);
 
 const element = <T extends HTMLElement>(id: string): T => {
@@ -26,7 +34,7 @@ const canvas = element<HTMLCanvasElement>("viewport");
 
 const scene = new Scene();
 const camera = new PerspectiveCamera();
-camera.fovDegrees = 55;
+camera.fovDegrees = 45;
 camera.near = 0.05;
 camera.far = 500;
 const orbit = new OrbitControls(camera, canvas);
@@ -148,6 +156,7 @@ function status() {
 }
 
 async function release(): Promise<void> {
+  loader.cancel();
   return (releasePromise ??= (async () => {
     disposed = true;
     ui.dispose();
@@ -170,6 +179,7 @@ async function release(): Promise<void> {
 }
 
 function fail(error: unknown): void {
+  loader.fail(error);
   if (disposed) return;
   failure = error instanceof Error ? (error.stack ?? error.message) : String(error);
   ui.text("error", failure);
@@ -187,7 +197,7 @@ function frame(time: number): void {
     const delta = Math.min(Math.max((time - lastTime) / 1000, 0), 0.1);
     lastTime = time;
     orbit.update(delta);
-    renderer.render(scene, camera, delta);
+    if (allowPanelFrame(renderer)) renderer.render(scene, camera, delta);
     if (renderer.deviceLost) throw new Error("WebGPU device lost");
     if (!ready && renderer.sceneRefinementEvidence(scene)?.phase === "view-settled") {
       ready = true;
@@ -202,7 +212,9 @@ function frame(time: number): void {
 async function start(): Promise<void> {
   const context = canvas.getContext("webgpu");
   if (!context) throw new Error("WebGPU canvas unavailable");
-  const imageTextureKernels = await exampleImageKernels();
+  const imageTextureKernels = await loader.task("environment", "读取并校验本地图像处理内核", () =>
+    exampleImageKernels()
+  );
   if (disposed) return;
   renderer = new Renderer({
     imageTextureKernels,
@@ -216,7 +228,7 @@ async function start(): Promise<void> {
     screenSpaceReflections: { enabled: false },
     surfelGi: { enabled: false }
   });
-  initializing = renderer.initialize({ context }).then(() => {
+  initializing = loader.initialize(renderer, { context }).then(() => {
     initialized = true;
   });
   await initializing;
@@ -363,7 +375,26 @@ if (new URLSearchParams(location.search).get("devtools") === "1") {
 }
 Object.assign(window, { __aoLab: { report, status, dispose: release, inspect } });
 void start()
-  .then(() => observeRendererControls(ui, () => renderer))
+  .then(() => {
+    observeRendererControls(ui, () => renderer);
+    mountLibraryPanel({
+      id: "xegtao-lab",
+      panel: ui.panel,
+      ui,
+      renderer: () => renderer,
+      scene: () => scene,
+      camera,
+      controls: () => orbit,
+      canvas,
+      modules: ["ao"],
+      physicalSky: true,
+      nativeBaseline: false,
+      resetCamera: resetCamera,
+      release: release,
+      report: report,
+      framing: () => cooked?.framing
+    });
+  })
   .catch(fail);
 
 window.addEventListener("pagehide", () => ui.dispose(), { once: true });

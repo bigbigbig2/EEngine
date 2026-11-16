@@ -1,3 +1,6 @@
+import { ExampleLoadingScreen } from "../../shared/loading-screen.ts";
+import { allowPanelFrame } from "../../shared/panel-frame-control.ts";
+import { mountLibraryPanel } from "../../shared/panel-runtime.ts";
 import { observeRendererControls } from "../../shared/renderer-control-observation.ts";
 import { PANEL } from "./panel.ts";
 import { ExampleControls } from "../../shared/example-controls.ts";
@@ -13,6 +16,11 @@ import {
 } from "../../../engine/src/index.ts";
 import { loadCookedScene } from "../../lib/cooked-scene.ts";
 
+const loader = new ExampleLoadingScreen({
+  name: document.title,
+  mode: "cooked",
+  scene: () => scene
+});
 const ui = new ExampleControls(PANEL);
 
 const element = <T extends HTMLElement>(id: string): T => {
@@ -25,6 +33,7 @@ const canvas = element<HTMLCanvasElement>("viewport");
 const phase = element("phase");
 
 const scene = new Scene();
+scene.physical_environment.source = "authored";
 const camera = new PerspectiveCamera();
 camera.fovDegrees = 45;
 camera.near = 0.001;
@@ -74,6 +83,7 @@ function diagnosticReport() {
     marks: { ...startupMarks },
     frame: renderer?.frame_count ?? 0,
     refinement: renderer?.sceneRefinementEvidence(scene) ?? null,
+    initialization: renderer?.device ? renderer.initializationEvidence(scene) : null,
     memory: renderer?.graphics ? renderer.memoryEvidence() : null,
     accounting: renderer?.graphics?.resource_accounting.snapshot() ?? null,
     geometry: renderer?.sourcePublicationEvidence() ?? null,
@@ -85,6 +95,7 @@ function diagnosticReport() {
     renderState: renderer
       ? {
           vsm: renderer.shadowVisibilityEnabled,
+          environmentSource: scene.physical_environment.source,
           ao: renderer.ambientOcclusionSettings,
           ssr: renderer.screenSpaceReflectionsSettings,
           temporal: renderer.fsr3_enabled,
@@ -98,6 +109,7 @@ function diagnosticReport() {
 }
 
 async function releaseDiagnostic(): Promise<void> {
+  loader.cancel();
   if (disposed) return;
   devtoolsHost?.disposeUi();
   running = false;
@@ -139,6 +151,7 @@ async function recoverDiagnostic(): Promise<{ previousSession: string; session: 
   previous.device.destroy();
   await previous.device.lost;
   renderer = await previous.recoverAfterDeviceLoss();
+  loader.recovered(renderer);
   observeDevice();
   // The example's authored profile is reapplied through the same public setters.
   renderer.packed_visibility_hzb_enabled = false;
@@ -161,6 +174,7 @@ function markStartup(name: string): void {
 }
 
 function releaseScene(): void {
+  loader.cancel();
   loadAbort.abort();
   if (cookedScene) {
     void cookedScene.dispose().catch(() => {});
@@ -182,6 +196,7 @@ function resize(): void {
 }
 
 function fail(reason: unknown): void {
+  loader.fail(reason);
   if (disposed) return;
   running = false;
   failure = reason instanceof Error ? reason.message : String(reason);
@@ -222,7 +237,7 @@ function frame(time: number): void {
   const delta = Math.min(Math.max((time - lastTime) / 1000, 0), 0.1);
   lastTime = time;
   orbit.update(delta);
-  renderer.render(scene, camera, delta);
+  if (allowPanelFrame(renderer)) renderer.render(scene, camera, delta);
   if (!canvas.dataset.refinement) {
     const refinement = renderer.sceneRefinementEvidence(scene);
     if (refinement?.phase === "view-settled") {
@@ -245,14 +260,16 @@ async function start(): Promise<void> {
   const context = canvas.getContext("webgpu");
   if (!context) throw new Error("无法创建 WebGPU canvas context。");
 
-  const environmentReady = load_environment_map(
-    "/modules/hello-hdr-gltf/assets/venice_sunset_1k.hdr",
-    ProjectionMappingType.Equirectangular,
-    loadAbort.signal
+  const environmentReady = loader.task("assets", "读取 HDR 环境资源", () =>
+    load_environment_map(
+      "/modules/hello-hdr-gltf/assets/venice_sunset_1k.hdr",
+      ProjectionMappingType.Equirectangular,
+      loadAbort.signal
+    )
   );
   void environmentReady.catch(fail);
   setPhase("初始化原生 HDR 管线");
-  const kernels = await exampleImageKernels();
+  const kernels = await loader.task("environment", "读取并校验本地图像处理内核", () => exampleImageKernels());
   markStartup("kernels-ready");
   loadAbort.signal.throwIfAborted();
   renderer = new Renderer({
@@ -270,7 +287,7 @@ async function start(): Promise<void> {
   renderer.fsr3_enabled = false;
   renderer.temporal_jitter_enabled = false;
   renderer.bloom_enabled = false;
-  await renderer.initialize({ context });
+  await loader.initialize(renderer, { context });
   if (diagnosticHost) observeDevice();
   markStartup("renderer-ready");
   if (loadAbort.signal.aborted) {
@@ -283,8 +300,6 @@ async function start(): Promise<void> {
 
   setPhase("加载离线烘焙场景 (Offline Cooked AssetRelease)");
   markStartup("scene-load-started");
-  scene.lights.environment = await environmentReady;
-
   cookedScene = await loadCookedScene(
     renderer,
     scene,
@@ -293,6 +308,7 @@ async function start(): Promise<void> {
     setPhase
   );
   loadAbort.signal.throwIfAborted();
+  scene.lights.environment = await environmentReady;
 
   sourceEvidence = {
     schema: cookedScene.manifest.schema,
@@ -312,9 +328,7 @@ async function start(): Promise<void> {
   orbit.maxDistance = Math.max(radius * 5, 0.3);
   orbit.reset();
 
-  markStartup("textures-ready");
-  markStartup("material-pipelines-ready");
-  markStartup("scene-published");
+  markStartup("scene-attached");
   loadAbort.signal.throwIfAborted();
   void cookedScene.settled().then(() => undefined, fail);
   running = true;
@@ -383,7 +397,31 @@ if (diagnosticHost) {
 }
 
 void start()
-  .then(() => observeRendererControls(ui, () => renderer))
+  .then(() => {
+    observeRendererControls(ui, () => renderer);
+    mountLibraryPanel({
+      id: "hello-hdr-gltf",
+      panel: ui.panel,
+      ui,
+      renderer: () => renderer,
+      scene: () => scene,
+      camera,
+      controls: () => orbit,
+      canvas,
+      modules: [],
+      physicalSky: false,
+      nativeBaseline: true,
+      resetCamera: resetView,
+      release: async () => {
+        running = false;
+        orbit.dispose();
+        await releaseDiagnostic();
+        disposed = true;
+      },
+      report: diagnosticReport,
+      framing: () => cookedScene?.framing
+    });
+  })
   .catch(fail);
 
 window.addEventListener("pagehide", () => ui.dispose(), { once: true });
