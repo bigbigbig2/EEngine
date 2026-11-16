@@ -1,7 +1,6 @@
 import { createReadStream } from "node:fs";
 import { readFile, realpath, stat } from "node:fs/promises";
 import { isAbsolute, relative, resolve } from "node:path";
-import { verifyAssetRelease } from "../../engine/tools/asset-package-planner.mjs";
 import { localAssetPaths, localAssetScenes } from "./local-asset-paths.mjs";
 
 const isWithin = (root, path) => {
@@ -108,6 +107,8 @@ export function localCookedAssets(examplesRoot, scenes) {
   return {
     ...localAssetMounts("local-cooked-" + scenes.join("-"), mounts),
     async generateBundle() {
+      // Offline verification requires compiled tooling only during static publication.
+      const { verifyAssetRelease } = await import(new URL("../../engine/tools/asset-package-planner.mjs", import.meta.url).href);
       for (const entry of entries) {
         let closure;
         try {

@@ -3,6 +3,11 @@ id: implementation/pine-forest-eengine-execution-2026-11
 state: current
 verifies:
   files:
+    - examples/lib/local-assets-plugin.mjs
+    - examples/integrated/pine-forest/assets-plugin.ts
+    - examples/integrated/zorah-virtual-geometry/assets-plugin.ts
+    - examples/modules/sky-atmosphere/assets-plugin.ts
+    - examples/tests/dev-config.test.mjs
     - examples/integrated/pine-forest/main.ts
     - examples/integrated/pine-forest/prepare.mjs
     - examples/integrated/pine-forest/cook.mjs
@@ -629,3 +634,12 @@ node tools/pine-forest-pipeline/verify-bark-normal.mjs D:/data/opensourceModel/f
 **[已验证：逻辑衔接]** 森林主入口和真实产品材质 oracle 移除已删除的 `materialQuality: Reference` 配置与查询，固定截图检查同步删除该断言；不引入兼容层。Bootstrap 检查、首次／重挂完整 prepare、全部放置检查、关闭阴影和高级效果均保留。上一节小摘要及原始日志保持历史原件，不改写其版本归属。
 
 **验证边界。** 本轮新鲜 `build:test`、Pine 专用 typecheck、Showcase 生产构建通过；10 个直接相关合同文件 79 项通过（含稳定 SSSR、Native bins、材质、实例容量、VT、图片准备与 startup 生命周期）。静态核对确认相对远程 production 差异仍仅为既有 8 个森林修正文件，未带回 B++ 生产实现；registry 名称唯一、源码入口存在。不重复完整森林运行、GPU 截图或 Cook。上一轮完整实例与生命周期结果仅属于上一轮 revision；远程自带的恢复 GPU 结果也不冒称本轮森林新鲜画质验证。合并回本地 master，保留原工作区四项未提交文件；未推送远程。
+
+
+### 16.1 主工作区 gallery dev 启动依赖修正
+
+**[已验证] 原失败与原因。** 合回 master 后用户直接 `yarn dev` 在配置打包阶段失败：`offline-release-verifier.mjs` 静态引用了原工作区尚不存在的 `.test-dist/assets/ReleaseStartup.js`。此前独立树编译、森林单独构建和合同检查均已通过，但未覆盖主工作区普通 gallery dev 的启动依赖，不能把之前的验证表述为这个入口也已通过。
+
+**修正。** 四个资产插件（共享 localCookedAssets、Pine、Zorah、Sky）将离线 verifier/planner 的导入移动到实际静态发布 hook，并通过源文件 URL 加载，避免 Vite 配置打包阶段提前解析工具链。dev 只挂载现有已发布资产；static build 仍调用原完整校验器、验证全部文件及发布身份，未跳过认证或添加 fallback。
+
+**闭合。** 修正后、尚未生成主工作区缺失的 ReleaseStartup.js 前，实际从 `D:/shu/engine/examples` 运行 `yarn dev` 成功（Vite ready 634ms）；首页、森林和 hello-cube HTML、森林 main.ts 与 Release JSON 均 HTTP 200，未进行 GPU 渲染。新增 config bundle 回归显式拒绝 `.test-dist` 依赖，并检查资产插件仍接入且离线 planner/verifier 未进入配置 bundle。随后为静态发布测试刷新 build:test；配置回归与既有资产范围/HEAD/缺失包/完整认证发布共5项通过，Pine typecheck通过。未整林Cook、未重新跑完整森林截图；原四项无关dirty文件未纳入修复。

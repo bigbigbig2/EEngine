@@ -4,8 +4,6 @@ import { mkdir, copyFile } from "node:fs/promises";
 import { localAssetMounts } from "../../lib/local-assets-plugin.mjs";
 // @ts-expect-error The release readiness tool is plain ESM.
 import { repo, releaseDirectory, prepareRelease } from "./prepare.mjs";
-// @ts-expect-error The production package verifier is plain ESM.
-import { verifyAssetRelease } from "../../../engine/tools/asset-package-planner.mjs";
 
 /** Shared by the examples gallery and standalone host; payloads stay external. */
 export function zorahAssets(): Plugin {
@@ -23,6 +21,8 @@ export function zorahAssets(): Plugin {
     configResolved(config) { if (config.command === "build") output = resolve(config.root, config.build.outDir); },
     async closeBundle() {
       if (!output) return;
+      // Offline verification requires compiled tooling only during static publication.
+      const { verifyAssetRelease } = await import(new URL("../../../engine/tools/asset-package-planner.mjs", import.meta.url).href);
       await prepareRelease();
       const closure = await verifyAssetRelease(releaseDirectory);
       const destination = resolve(output, "__zorah");

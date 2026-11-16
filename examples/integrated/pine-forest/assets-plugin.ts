@@ -2,8 +2,6 @@ import type { Plugin } from "vite";
 import { resolve } from "node:path";
 import { mkdir, copyFile, readFile } from "node:fs/promises";
 import { localAssetMounts } from "../../lib/local-assets-plugin.mjs";
-// @ts-expect-error Existing package publication implementation is ESM.
-import { verifyAssetRelease } from "../../../engine/tools/asset-package-planner.mjs";
 
 export function pineForestAssets(examplesRoot: string): Plugin {
   const directory = resolve(process.env.PINE_FOREST_RELEASE_DIR ?? resolve(examplesRoot, "../.local/assets/pine-forest"));
@@ -21,6 +19,8 @@ export function pineForestAssets(examplesRoot: string): Plugin {
     },
     async closeBundle() {
       if (!output) return;
+      // Offline verification requires compiled tooling only during static publication.
+      const { verifyAssetRelease } = await import(new URL("../../../engine/tools/asset-package-planner.mjs", import.meta.url).href);
       const closure = await verifyAssetRelease(directory);
       const info = JSON.parse(await readFile(resolve(directory, "scene-info.json"), "utf8"));
       if (info.releaseId !== closure.root.releaseId) throw new Error("Pine Forest scene identity mismatch");
