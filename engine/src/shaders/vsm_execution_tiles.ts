@@ -15,6 +15,9 @@ export function vsmExecutionTilesWgsl(): string {
     .replace(GPU_VISIBILITY_KEY_WGSL, "")
     .replace(GPU_INSTANCE_RECORD_WGSL, "")
     .replaceAll("@group(0)", "@group(1)")
+    .replaceAll(/\bworld_instance_(\w+)\b/g, "bin_world_instance_$1")
+    .replaceAll(/\bworld_facts\b/g, "bin_world_facts")
+    .replaceAll(/\bview_instance_(\w+)\b/g, "bin_view_instance_$1")
     .replaceAll(/\binstances\b/g, "bin_instances")
     .replaceAll(/\bvisibility\b/g, "bin_visibility")
     .replace(

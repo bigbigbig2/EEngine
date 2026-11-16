@@ -1,3 +1,5 @@
+import { registerWorldInstanceArena } from "../../.test-dist/gpu/WorldInstanceArena.js";
+import { worldInstanceLayout } from "../../.test-dist/gpu/WorldInstanceAbi.js";
 import assert from "node:assert/strict";
 import test from "node:test";
 import { GeometryQueryInstanceSnapshot } from "../../.test-dist/gpu/GeometryQueryInstanceSnapshot.js";
@@ -12,9 +14,9 @@ function fixture() {
     highWaterCount: 3,
     contentRevision: 2,
     mutationSerial: 0,
-    instances: { size: 3 * 176 },
-    identities: { size: 3 * 16 }
+    instances: { size: worldInstanceLayout(3).bytes }
   };
+  registerWorldInstanceArena(binding.instances,3);
   const device = {
     limits: { maxBufferSize: 4096, maxStorageBufferBindingSize: 4096 },
     lost: new Promise(() => {}),
@@ -33,6 +35,9 @@ function fixture() {
   const world = {};
   const domain = { activeSlots: {}, count: 3, physicalSlots: Uint32Array.of(0, 1, 2) };
   const scene = {
+    encodeQuerySnapshot(command, target, slots, count) {
+      command.copies.push({ target, slots, count });
+    },
     queryBindings: () => binding,
     domain: () => domain,
     hasDomain: () => true,
@@ -42,6 +47,7 @@ function fixture() {
     device,
     closed: false,
     copies: [],
+    writeBuffer() {},
     observers: [],
     onBeforeFinish: new ChangeSignal(),
     onFinished: new ChangeSignal(),
@@ -70,9 +76,8 @@ test("query shards share exactly one immutable scene/lineage copy", () => {
   const command = f.command();
   snapshot.encode(command);
   snapshot.encode(command);
-  assert.equal(command.copies.length, 2);
-  assert.equal(command.copies[0][4], 3 * 176);
-  assert.equal(command.copies[1][4], 3 * 16);
+  assert.equal(command.copies.length, 1);
+  assert.equal(command.copies[0].count, 3);
   assert.throws(() => snapshot.encode(f.command()), /unsubmitted producer/);
   command.closed = true;
   command.observers[0].submitted(Promise.resolve());
@@ -131,7 +136,7 @@ test("candidate query copy is tied to its mutation command and detects an aborte
   assert.throws(() => snapshot.encode(f.command()), /mutation command/);
   assert.equal(command.copies.length, 0);
   snapshot.encode(command);
-  assert.equal(command.copies.length, 2);
+  assert.equal(command.copies.length, 1);
   command.observers[0].aborted(new Error("cancel candidate"));
   assert.equal(snapshot.valid, false);
 

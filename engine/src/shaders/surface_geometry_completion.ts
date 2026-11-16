@@ -1,5 +1,5 @@
 import { GPU_INSTANCE_RECORD_WGSL } from "../gpu/GpuInstanceAbi.js";
-import { GPU_FRAME_INSTANCE_WGSL } from "../gpu/GpuFrameInstanceAbi.js";
+import { VIEW_INSTANCE_VALUE_WGSL } from "../gpu/ViewInstanceAbi.js";
 import { GPU_VISIBILITY_KEY_WGSL } from "../gpu/GpuVisibilityKeyAbi.js";
 import { WINNER_INTERPOLATION_WGSL } from "./winner_interpolation.js";
 import { RESIDENT_SURFACE_READER_WGSL } from "./resident_surface_reader.js";
@@ -57,7 +57,7 @@ export function surfaceGeometryCompletionWgsl(needs?: number, narrow = false): s
     .join("\n");
   return /* wgsl */ `
 ${GPU_INSTANCE_RECORD_WGSL}
-${GPU_FRAME_INSTANCE_WGSL}
+${VIEW_INSTANCE_VALUE_WGSL}
 ${GPU_VISIBILITY_KEY_WGSL}
 ${WINNER_INTERPOLATION_WGSL}
 ${RESIDENT_SURFACE_READER_WGSL}
@@ -84,7 +84,7 @@ ${
 }
 // Uses invocation-private source addresses established by the one resolve.
 // No key decode, source_load, triangle lookup or position recovery here.
-fn geometry_complete_attributes(resolved: GeometryResolved, instance: EEngineFrameInstanceRecord) -> GeometryCompletion {
+fn geometry_complete_attributes(resolved: GeometryResolved, instance: EEngineViewInstance) -> GeometryCompletion {
   var result: GeometryCompletion;
   result.flags = resolved.flags;
   result.position = resolved.position;
@@ -98,7 +98,7 @@ fn geometry_complete_attributes(resolved: GeometryResolved, instance: EEngineFra
     : ""
 }
 fn geometry_complete_resolved(decoded: EEngineVisibilityKeyResolveResult,
-  work: EEngineResolvedGeometryWork, instance: EEngineFrameInstanceRecord) -> ${staged ? "GeometryResolved" : "GeometryCompletion"} {
+  work: EEngineResolvedGeometryWork, instance: EEngineViewInstance) -> ${staged ? "GeometryResolved" : "GeometryCompletion"} {
   var result: ${staged ? "GeometryResolved" : "GeometryCompletion"};
   let count = surface_source_load(work);
   if decoded.local_primitive >= count.y { return result; }

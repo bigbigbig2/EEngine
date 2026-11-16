@@ -15,15 +15,21 @@ ${RESIDENT_WINNER_WORK_WGSL}
 var<private> surface_cluster: ResidentCluster;
 var<private> surface_cluster_slot: u32;
 fn geometry_resolve_work(decoded: EEngineVisibilityKeyResolveResult,
-  instance: EEngineFrameInstanceRecord) -> EEngineResolvedGeometryWork {
+  instance: EEngineViewInstance) -> EEngineResolvedGeometryWork {
+  return geometry_resolve_source(decoded, instance.source);
+}
+fn geometry_resolve_source(decoded: EEngineVisibilityKeyResolveResult, source: EEngineInstanceRecord) -> EEngineResolvedGeometryWork {
+  return geometry_resolve_fields(decoded, source.geometry_record_index, source.material_handle, source.flags);
+}
+fn geometry_resolve_fields(decoded: EEngineVisibilityKeyResolveResult, geometry: u32, material: u32, flags: u32) -> EEngineResolvedGeometryWork {
   let descriptor = resident_cluster_read(&source_heap, decoded.descriptor_slot);
   surface_cluster = descriptor;
   surface_cluster_slot = decoded.descriptor_slot;
-  return EEngineResolvedGeometryWork(decoded.instance_slot, instance.source.geometry_record_index,
-    descriptor.cluster, instance.source.material_handle, instance.source.flags, decoded.descriptor_slot);
+  return EEngineResolvedGeometryWork(decoded.instance_slot, geometry,
+    descriptor.cluster, material, flags, decoded.descriptor_slot);
 }
 fn geometry_key_in_range(decoded: EEngineVisibilityKeyResolveResult) -> bool {
-  return decoded.valid != 0u && decoded.instance_slot < arrayLength(&frame_instances) &&
+  return decoded.valid != 0u && decoded.instance_slot < view_instance_count() &&
     decoded.descriptor_slot < source_heap[0];
 }
 fn surface_source_load(work: EEngineResolvedGeometryWork) -> vec2u {

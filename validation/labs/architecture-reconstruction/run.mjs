@@ -20,9 +20,10 @@ const scenes = {
   dungeon: { folder: "dungeon-warkarma-texture-compression", global: "dungeonDemo", release: ".local/assets/dungeon/release.json" }
 };
 const scene = option("scene", "bistro");
+if (scene !== "bistro") throw Error("Current phase validation is restricted to fixed-camera Bistro");
 if (!(scene in scenes)) throw Error("Unknown scene");
 const spec = scenes[scene];
-const target = option("target", "RTX 2060 SUPER");
+const target = option("target", "GTX 1650 Ti");
 const frames = Number(option("frames", "600"));
 const warmup = Number(option("warmup", "120"));
 const timeoutMs = Number(option("timeout-ms", "240000"));

@@ -1,3 +1,4 @@
+import { worldInstanceLayoutEntry } from "../../gpu/WorldInstanceArena.js";
 import { beginNativeComputePass } from "../../devtools/NativeScopes.js";
 import type { GraphicsContext } from "../../gpu/GraphicsContext.js";
 import type {
@@ -39,7 +40,8 @@ export function vsmGeometryProfile(
     {
       entries: [
         uniform(0, 64),
-        ...[1, 2, 3, 9, 10, 11, 12].map((binding) => storage(binding, "read-only-storage")),
+        worldInstanceLayoutEntry(),
+        ...[2, 3, 9, 10, 11, 12].map((binding) => storage(binding, "read-only-storage")),
         storage(13, "storage"),
         storage(14, "read-only-storage"),
         storage(15, "storage"),
@@ -58,8 +60,9 @@ export function vsmGeometryProfile(
     {
       entries: [
         uniform(0, 64),
+        worldInstanceLayoutEntry(),
         uniform(1, VSM_PROJECTION_CONSTANT_BYTES),
-        ...[2, 4, 9, 10, 11, 12, 13, 14].map((binding) => storage(binding, "read-only-storage")),
+        ...[2, 4, 10, 11, 12, 13, 14].map((binding) => storage(binding, "read-only-storage")),
         ...[3, 5, 6, 7, 8].map((binding) => storage(binding, "storage"))
       ]
     },
@@ -93,24 +96,22 @@ export function vsmGeometryProfile(
       clipDistances,
       route.hashed
     );
-    return (["back", "none"] as const).map(
-      (cullMode): CachedRenderPipelineDescriptor => ({
-        label: "VSM/prepared triangle-page raster",
-        layout: { bindGroupLayouts: shader.groups.map((entries) => ({ entries })) },
-        vertex: { module: { code: shader.source }, entryPoint: shader.vertexEntryPoint },
-        ...(route.program
-          ? {
-              fragment: {
-                module: { code: shader.source },
-                entryPoint: shader.fragmentEntryPoint,
-                targets: []
-              }
+    return (["back", "none"] as const).map((cullMode): CachedRenderPipelineDescriptor => ({
+      label: "VSM/prepared triangle-page raster",
+      layout: { bindGroupLayouts: shader.groups.map((entries) => ({ entries })) },
+      vertex: { module: { code: shader.source }, entryPoint: shader.vertexEntryPoint },
+      ...(route.program
+        ? {
+            fragment: {
+              module: { code: shader.source },
+              entryPoint: shader.fragmentEntryPoint,
+              targets: []
             }
-          : {}),
-        primitive: { topology: "triangle-list", frontFace: "ccw", cullMode },
-        depthStencil: { format: "depth32float", depthWriteEnabled: true, depthCompare: "greater" }
-      })
-    );
+          }
+        : {}),
+      primitive: { topology: "triangle-list", frontFace: "ccw", cullMode },
+      depthStencil: { format: "depth32float", depthWriteEnabled: true, depthCompare: "greater" }
+    }));
   });
   return { flags, attributes, compute, raster };
 }
@@ -126,8 +127,8 @@ export async function prepareVsmGeometryProfile(
     Math.ceil(pageCapacity / 32)
   );
   await Promise.all([
-    ...["prepare_source", "begin_frame", "emit_triangles", "build_bins"].map(
-      (entry) => graphics.compute_pipelines.prepare(profile.compute(entry))
+    ...["prepare_source", "begin_frame", "emit_triangles", "build_bins"].map((entry) =>
+      graphics.compute_pipelines.prepare(profile.compute(entry))
     ),
     ...profile.raster.map((descriptor) => graphics.render_pipelines.prepare(descriptor))
   ]);
@@ -222,7 +223,7 @@ export class VsmGeometryRaster {
     if (
       plan.chunkSize > device.limits.maxComputeWorkgroupsPerDimension ||
       bins > device.limits.maxComputeWorkgroupsPerDimension ||
-      device.limits.maxStorageBuffersPerShaderStage < 15 ||
+      device.limits.maxStorageBuffersPerShaderStage < 16 ||
       [plan.sourceBytes, plan.streamBytes, plan.indexBytes].some(
         (bytes) => bytes > device.limits.maxStorageBufferBindingSize || bytes > device.limits.maxBufferSize
       ) ||
@@ -288,13 +289,7 @@ export class VsmGeometryRaster {
         }
         return result;
       };
-      const prepared = buffer(
-        "resident source headers",
-        this.plan.sourceBytes,
-        undefined,
-        undefined,
-        true
-      );
+      const prepared = buffer("resident source headers", this.plan.sourceBytes, undefined, undefined, true);
       const records = buffer("source-page support", this.plan.streamBytes, undefined, undefined, true);
       const indices = buffer("triangle bin indices", this.plan.indexBytes, undefined, undefined, true);
       const states = buffer("triangle bin counts and prefixes", bins * 16 + 16, undefined, undefined, true);
@@ -342,9 +337,10 @@ export class VsmGeometryRaster {
       const makeGroup = (layout: GPUBindGroupLayout, bindings: GPUBindGroupEntry[]) =>
         device.createBindGroup({ layout, entries: bindings });
       this.compute = new Map(
-        ["prepare_source", "begin_frame", "emit_triangles", "build_bins"].map(
-          (entry) => [entry, graphics.compute_pipelines.requirePrepared(profile.compute(entry))]
-        )
+        ["prepare_source", "begin_frame", "emit_triangles", "build_bins"].map((entry) => [
+          entry,
+          graphics.compute_pipelines.requirePrepared(profile.compute(entry))
+        ])
       );
       const sourcePipeline = this.compute.get("prepare_source")!;
       const streamPipeline = this.compute.get("begin_frame")!;
@@ -371,8 +367,8 @@ export class VsmGeometryRaster {
       this.sourceGroups = Array.from({ length: this.plan.chunkCount }, (_, chunk) =>
         makeGroup(sourcePipeline.getBindGroupLayout(0), [
           { binding: 0, resource: { buffer: chunks, offset: chunk * alignment, size: 64 } },
+          { binding: 30, resource: { buffer: input.geometry.instances } },
           ...entries([
-            [1, input.geometry.instances],
             [2, input.geometry.completion],
             [3, input.geometry.residentClusters],
             ...input.geometry.banks.map((bank, i) => [9 + i, bank] as const),
@@ -386,6 +382,7 @@ export class VsmGeometryRaster {
       this.streamGroups = Array.from({ length: this.plan.chunkCount }, (_, chunk) =>
         makeGroup(streamPipeline.getBindGroupLayout(0), [
           { binding: 0, resource: { buffer: chunks, offset: chunk * alignment, size: 64 } },
+          { binding: 30, resource: { buffer: input.geometry.instances } },
           ...entries([
             [1, input.constants],
             [2, input.geometry.completion],
@@ -395,7 +392,6 @@ export class VsmGeometryRaster {
             [6, records],
             [7, states],
             [8, indices],
-            [9, input.geometry.instances],
             [10, input.geometry.residentClusters],
             ...input.geometry.banks.map((bank, index) => [11 + index, bank] as const)
           ])
@@ -405,9 +401,9 @@ export class VsmGeometryRaster {
         const pipeline = graphics.render_pipelines.requirePrepared(descriptor);
         const route = input.publication.rasterClasses[Math.floor(bin / 2)]!;
         const routeBuffer = buffer("raster bin", 16, GPUBufferUsage.UNIFORM, new Uint32Array([bin, 0, 0, 0]));
-        const group0 = makeGroup(
-          pipeline.getBindGroupLayout(0),
-          entries([
+        const group0 = makeGroup(pipeline.getBindGroupLayout(0), [
+          { binding: 30, resource: { buffer: input.geometry.instances } },
+          ...entries([
             [0, prepared],
             [1, records],
             [2, indices],
@@ -415,11 +411,10 @@ export class VsmGeometryRaster {
             [4, input.allocation],
             [5, input.constants],
             [6, routeBuffer],
-            [7, input.geometry.instances],
             [8, input.geometry.residentClusters],
             ...input.geometry.banks.map((bank, index) => [9 + index, bank] as const)
           ])
-        );
+        ]);
         const frameInputs = route.program
           ? buffer(
               "coverage frame inputs",

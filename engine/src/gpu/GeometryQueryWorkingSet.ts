@@ -1,3 +1,4 @@
+import { geometryQuerySourceReaderWgsl } from "./GeometryQuerySourceAbi.js";
 import { beginNativeComputePass } from "../devtools/NativeScopes.js";
 import type { GeometryProductDescriptorV1 } from "../assets/geometry-product/GeometryProductV1.js";
 import type { GPUCommandContext } from "../framegraph/GPUCommandContext.js";
@@ -125,7 +126,7 @@ struct Settings {
   receiver: vec4f,
 }
 @group(0) @binding(0) var<uniform> settings: Settings;
-@group(0) @binding(1) var<storage, read> instances: array<EEngineInstanceRecord>;
+${geometryQuerySourceReaderWgsl("instances",0,1)}
 @group(0) @binding(2) var<storage, read_write> output: array<atomic<u32>>;
 fn ordered(value: f32) -> u32 {
   let bits = bitcast<u32>(value);
@@ -149,7 +150,7 @@ fn reduce(@builtin(global_invocation_id) id: vec3u) {
   if (id.x >= settings.product.w) {
     return;
   }
-  let instance = instances[id.x];
+  let instance = query_source_load(id.x);
   if (!eengine_instance_active(instance) || !eengine_instance_virtual_geometry(instance) ||
       instance.product_table_slot != settings.product.x ||
       eengine_instance_geometry_generation(instance) != settings.product.y ||

@@ -1,3 +1,4 @@
+import { viewInstanceBindingsWgsl } from "../gpu/ViewInstanceAbi.js";
 import { GPU_INSTANCE_FLAGS } from "../gpu/GpuInstanceAbi.js";
 import { FINAL_PIXEL_LIGHTING_DIRECTORY_WGSL } from "../gpu/FinalPixelAbi.js";
 import { NATIVE_SURFACE_SETUP_WGSL } from "./native_surface_frontend.js";
@@ -31,7 +32,7 @@ struct OpaqueDirectionalView {
 @group(0) @binding(0) var<uniform> view: OpaqueDirectionalView;
 @group(0) @binding(1) var<storage, read> geometry_frame: ViewClusterQueueRead;
 @group(0) @binding(2) var<storage, read> source_heap: array<u32>;
-@group(0) @binding(4) var<storage, read> frame_instances: array<EEngineFrameInstanceRecord>;
+${viewInstanceBindingsWgsl("frame_instances",0,4)}
 @group(0) @binding(5) var visibility: texture_2d<u32>;
 @group(0) @binding(7) var output: texture_storage_2d<rgba32float, write>;
 ${Array.from({ length: 4 }, (_, index) => `@group(0) @binding(${11 + index}) var<storage, read> product_bank_${index}: array<u32>;`).join("\n")}
@@ -50,10 +51,12 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
   if (geometry_frame.control.status != 0u) { return; }
   let decoded = eengine_visibility_key_decode(textureLoad(visibility, vec2i(pixel), 0).xy);
   if (!geometry_key_in_range(decoded)) { return; }
-  let instance = frame_instances[decoded.instance_slot];
-  if (instance.generation != geometry_frame.control.generation) { return; }
-  let work = geometry_resolve_work(decoded, instance);
-  let setup = native_geometry_setup(decoded, work, instance);
+  let slot = decoded.instance_slot;
+  if (view_instance_generation(slot) != geometry_frame.control.generation) { return; }
+  let flags = world_instance_flags(slot);
+  let work = geometry_resolve_fields(decoded, world_instance_geometry(slot), world_instance_material(slot), flags);
+  let setup = native_geometry_setup_values(decoded, work, flags,
+    world_instance_model(slot), view_instance_clip(slot));
   let interpolation = winner_interpolate(setup.coefficients, vec2f(pixel) + vec2f(0.5), vec2f(view.dimensions.xy));
   if ((interpolation.flags & WINNER_VALUE_VALID) == 0u) { return; }
   let position = primary_surface_position(setup.world_plane, view.inverse_view_projection,

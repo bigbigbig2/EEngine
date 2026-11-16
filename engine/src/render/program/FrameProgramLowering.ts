@@ -151,7 +151,12 @@ function compileSceneGraph(
   const graph = new FrameGraph("Renderer/visibility-frame");
   graph.programKey = plan.key;
   graph.diagnosticLayoutKey = owners.diagnosticLayoutKey ?? "none";
-  const { result, cameraBuffer, builtHzb } = lowerVisibility(plan, graph, bind, owners);
+  const instances = graph.import_resource(
+    "scene-instances",
+    { kind: "imported", label: "published World instance facts" },
+    bind("scene-instances", (bindings) => bindings.job.scene.instances)
+  );
+  const { result, cameraBuffer, builtHzb } = lowerVisibility(plan, graph, bind, owners, instances);
   let fogResource: ResourceId | undefined = request.fog
     ? graph.import_resource(
         "Fog/current coefficient publication",
@@ -254,11 +259,6 @@ function compileSceneGraph(
     tileResponse = executionTiles.write(seedProducts.response);
     tileIdentity = executionTiles.write(seedProducts.identity);
   }
-  const instances = graph.import_resource(
-    "scene-instances",
-    { kind: "imported", label: "published instance records" },
-    bind("scene-instances", (bindings) => bindings.job.scene.instances)
-  );
   const transparentGeometryResources = request.hasTransparency
     ? ["completion", "instances", "residentClusters", "bank0", "bank1", "bank2", "bank3"].map((name, index) =>
         graph.import_resource(
@@ -1932,7 +1932,8 @@ function lowerVisibility(
   plan: FrameProgram,
   graph: FrameGraph,
   bind: SceneBind,
-  owners: FrameProgramOwners
+  owners: FrameProgramOwners,
+  worldInstances: ResourceId
 ): {
   result: PackedVisibilityOutputs;
   cameraBuffer: ResourceId;
@@ -1991,6 +1992,7 @@ function lowerVisibility(
         counters,
         meshletWorkRecords: work,
         frameInstances,
+        worldInstances,
         frameGeometry,
         previousHzb,
         depth

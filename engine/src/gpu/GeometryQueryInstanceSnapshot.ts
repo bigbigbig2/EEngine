@@ -1,6 +1,10 @@
+import {
+  WORLD_INSTANCE_HEADER_BYTES,
+  WORLD_INSTANCE_STRIDE
+} from "./WorldInstanceAbi.js";
+import { geometryQuerySourceBytes } from "./GeometryQuerySourceAbi.js";
 import type { ResourceAccounting, ResourceHandle } from "./ResourceAccounting.js";
 import type { GPUCommandContext } from "../framegraph/GPUCommandContext.js";
-import { GPU_INSTANCE_IDENTITY_STRIDE, GPU_INSTANCE_RECORD_STRIDE } from "./GpuInstanceAbi.js";
 import type { GpuScene, GpuSceneQueryBindings, InstanceSetHandle } from "./GpuScene.js";
 
 /** One immutable copy of scene instance truth, shared by every query AS shard.
@@ -8,7 +12,7 @@ import type { GpuScene, GpuSceneQueryBindings, InstanceSetHandle } from "./GpuSc
  * The caller retains this owner through the last query consumer fence. */
 export class GeometryQueryInstanceSnapshot {
   readonly sourceSnapshot: GPUBuffer;
-  readonly identitySnapshot: GPUBuffer;
+
   readonly count: number;
   readonly geometryKeys: Uint32Array;
   readonly contentRevision: number;
@@ -43,9 +47,9 @@ export class GeometryQueryInstanceSnapshot {
     if (
       !Number.isSafeInteger(this.count) ||
       this.count < 0 ||
-      this.count * GPU_INSTANCE_RECORD_STRIDE > maximum ||
-      this.source.instances.size < this.source.highWaterCount * GPU_INSTANCE_RECORD_STRIDE ||
-      this.source.identities.size < this.source.highWaterCount * GPU_INSTANCE_IDENTITY_STRIDE
+      geometryQuerySourceBytes(this.count) > maximum ||
+      this.source.instances.size <
+        WORLD_INSTANCE_HEADER_BYTES + this.source.highWaterCount * WORLD_INSTANCE_STRIDE
     ) {
       throw new RangeError("Query source snapshot exceeds the negotiated instance domain");
     }
@@ -74,14 +78,7 @@ export class GeometryQueryInstanceSnapshot {
       return buffer;
     };
     try {
-      this.sourceSnapshot = allocate(
-        "Geometry/query immutable source instances",
-        Math.max(GPU_INSTANCE_RECORD_STRIDE, this.count * GPU_INSTANCE_RECORD_STRIDE)
-      );
-      this.identitySnapshot = allocate(
-        "Geometry/query immutable instance lineage",
-        Math.max(GPU_INSTANCE_IDENTITY_STRIDE, this.count * GPU_INSTANCE_IDENTITY_STRIDE)
-      );
+      this.sourceSnapshot = allocate("Geometry/query immutable source", geometryQuerySourceBytes(this.count));
     } catch (error) {
       for (const buffer of buffers) {
         buffer.destroy();
@@ -126,7 +123,6 @@ export class GeometryQueryInstanceSnapshot {
     const domain = this.scene.domain(this.world);
     return (
       current.instances === this.source.instances &&
-      current.identities === this.source.identities &&
       current.contentRevision === (this.publishedRevision ?? this.contentRevision) &&
       domain.activeSlots === this.domain.activeSlots &&
       domain.count === this.count &&
@@ -152,7 +148,6 @@ export class GeometryQueryInstanceSnapshot {
     const current = this.scene.queryBindings(this.mutationCommand);
     if (
       current.instances !== this.source.instances ||
-      current.identities !== this.source.identities ||
       current.contentRevision !== this.contentRevision ||
       this.scene.domain(this.world).activeSlots !== this.domain.activeSlots ||
       current.mutationSerial !== this.source.mutationSerial
@@ -181,28 +176,9 @@ export class GeometryQueryInstanceSnapshot {
         this.poisoned = true;
       }
     });
-    for (let first = 0; first < this.count; ) {
-      let end = first + 1;
-      while (end < this.count && this.domain.physicalSlots[end] === this.domain.physicalSlots[end - 1]! + 1) {
-        end++;
-      }
-      const slot = this.domain.physicalSlots[first]!;
-      command.copyBufferToBuffer(
-        this.source.instances,
-        slot * GPU_INSTANCE_RECORD_STRIDE,
-        this.sourceSnapshot,
-        first * GPU_INSTANCE_RECORD_STRIDE,
-        (end - first) * GPU_INSTANCE_RECORD_STRIDE
-      );
-      command.copyBufferToBuffer(
-        this.source.identities,
-        slot * GPU_INSTANCE_IDENTITY_STRIDE,
-        this.identitySnapshot,
-        first * GPU_INSTANCE_IDENTITY_STRIDE,
-        (end - first) * GPU_INSTANCE_IDENTITY_STRIDE
-      );
-      first = end;
-    }
+    const header = new Uint32Array([this.count]);
+    command.writeBuffer(this.sourceSnapshot, 0, header.buffer, 0, header.byteLength);
+    this.scene.encodeQuerySnapshot(command, this.sourceSnapshot, this.domain.activeSlots, this.count);
   }
 
   /** Final successful consumer fence, pre-submit cancellation, or device loss. */
@@ -215,7 +191,6 @@ export class GeometryQueryInstanceSnapshot {
     this.encodedCommand = null;
     this.mutationCommand = undefined;
     this.sourceSnapshot.destroy();
-    this.identitySnapshot.destroy();
     for (const handle of this.handles) {
       this.accounting!.destroyed(handle);
     }

@@ -1,3 +1,4 @@
+import { viewInstanceWorldEntry, worldInstanceLayoutEntry } from "../../../gpu/WorldInstanceArena.js";
 import { PipelineCompilationQueue } from "../../../gpu/PipelineCompilationQueue.js";
 import { beginNativeComputePass } from "../../../devtools/NativeScopes.js";
 import type { GPUCommandContext } from "../../../framegraph/GPUCommandContext.js";
@@ -75,6 +76,7 @@ export class SurfelGiScreen {
     });
     const geometryEntries: GPUBindGroupLayoutEntry[] = [
       { binding: 0, visibility: GPUShaderStage.COMPUTE, buffer: { type: "uniform" } },
+      worldInstanceLayoutEntry(),
       ...[1, 2, 4, 6, 8, 9, 10, 11].map((binding) => storage(binding)),
       { binding: 5, visibility: GPUShaderStage.COMPUTE, texture: { sampleType: "uint" } }
     ];
@@ -185,6 +187,7 @@ export class SurfelGiScreen {
       [0, this.frame], [1, g.completion], [2, g.residentClusters], [4, g.instances]
     ].map(([binding, buffer]) => ({ binding: binding as number, resource: { buffer: buffer as GPUBuffer } }));
     entries.push(
+      viewInstanceWorldEntry(g.instances),
       { binding: 5, resource: input.visibility },
       { binding: 6, resource: { buffer: input.lifecycle } }
     );

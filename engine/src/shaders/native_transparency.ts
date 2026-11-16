@@ -234,7 +234,7 @@ ${profile.layers !== "shade" ? "alias NativeOitOutput = vec4f;" : `struct Native
 ${
   profile.layers === "temporal"
     ? `
-  let instance = frame_instances[fragment.identity.x].source;
+  let instance = world_instance_source(fragment.identity.x);
   let previous_world = eengine_instance_previous_from_current(instance) * fragment.world_position;
   let previous_clip = temporal_view.previous_projection * temporal_view.previous_view * previous_world;
   let previous_uv = previous_clip.xy / previous_clip.w * vec2f(0.5, -0.5) + vec2f(0.5);

@@ -5,8 +5,7 @@ import { packGpuInstanceRecord } from "../../.test-dist/gpu/GpuInstanceAbi.js";
 import { PerspectiveCamera } from "../../.test-dist/camera/PerspectiveCamera.js";
 import { VIEW_GEOMETRY_CONTROL_BYTES, VIEW_CLUSTER_REF_BYTES } from "../../.test-dist/gpu/ViewGeometryAbi.js";
 import { encodeVisibilityKey } from "../../.test-dist/gpu/GpuVisibilityKeyAbi.js";
-import { GPU_FRAME_INSTANCE_STRIDE } from "../../.test-dist/gpu/GpuFrameInstanceAbi.js";
-import { VIEW_GEOMETRY_INSTANCES_WGSL } from "../../.test-dist/shaders/view_geometry_instances.js";
+import { packWorldViewFixture } from "./world-view-instance-fixture.mjs";
 import { PACKED_CAMERA_TYPE } from "../../.test-dist/shaders/packed_camera.js";
 import { encodeFloat16, decodeFloat16 } from "../../.test-dist/core/Float16.js";
 const check = (condition, message) => {
@@ -125,19 +124,10 @@ export async function runXeGtaoTemporalGpu(device) {
     currentObjectToWorld: identity,
     previousObjectToWorld: identity
   });
-  const instances = buffer("instances", instanceBytes, GPUBufferUsage.STORAGE);
-  const frameInstances = buffer("frame instances", new Uint8Array(GPU_FRAME_INSTANCE_STRIDE),
-    GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_SRC);
-  const cameraData = new Float32Array(PACKED_CAMERA_TYPE.size / 4);
-  cameraData.set(identity, 96);
-  const instanceCamera = buffer("instance camera", cameraData);
-  const instanceSettings = buffer("instance settings", new Uint32Array([1, 1, 0, 0]));
-  const instanceSlots = buffer("instance slots", new Uint32Array([0]), GPUBufferUsage.STORAGE);
-  const instancePipeline = await device.createComputePipelineAsync({ layout: "auto",
-    compute: { module: device.createShaderModule({ code: VIEW_GEOMETRY_INSTANCES_WGSL }), entryPoint: "main" } });
-  const instanceGroup = device.createBindGroup({ layout: instancePipeline.getBindGroupLayout(0),
-    entries: [instanceCamera, instanceSettings, instances, instanceSlots, frameInstances].map((value, binding) =>
-      ({ binding, resource: { buffer: value } })) });
+  const packed = packWorldViewFixture(instanceBytes,1);
+  const instances = buffer("World facts", packed.world, GPUBufferUsage.STORAGE);
+  const frameInstances = buffer("View clips", packed.view, GPUBufferUsage.STORAGE);
+  const writeInstance = (bytes) => device.queue.writeBuffer(instances,0,packWorldViewFixture(bytes,1).world);
   const output = tex("output", "rgba16float", null, 8),
     outputGuide = tex("output guide", "rgba32uint", null, 16),
     outputIdentity = tex("output identity", "rgba32uint", null, 16);
@@ -166,7 +156,7 @@ export async function runXeGtaoTemporalGpu(device) {
     entries: bindings.map((r, binding) => ({
       binding,
       resource: [0, 7, 8, 9, 13].includes(binding) ? { buffer: r } : r.createView()
-    }))
+    })).concat([{binding:30,resource:{buffer:instances}}])
   });
   const run = async (name) => {
     const read = device.createBuffer({
@@ -175,11 +165,6 @@ export async function runXeGtaoTemporalGpu(device) {
     });
     resources.push(read);
     const command = device.createCommandEncoder();
-    const prepare = command.beginComputePass();
-    prepare.setPipeline(instancePipeline);
-    prepare.setBindGroup(0, instanceGroup);
-    prepare.dispatchWorkgroups(1);
-    prepare.end();
     const pass = command.beginComputePass();
     pass.setPipeline(pipeline);
     pass.setBindGroup(0, group);
@@ -222,22 +207,22 @@ export async function runXeGtaoTemporalGpu(device) {
     device.queue.writeTexture({ texture: priorGuide }, priorGuides, { bytesPerRow: 64 }, [4, 4]);
     const invalid = instanceBytes.slice();
     new DataView(invalid.buffer).setUint32(164, 32, true);
-    device.queue.writeBuffer(instances, 0, invalid);
+    writeInstance(invalid);
     value = await run("invalid-deformation-motion");
     check(value[2] === 1, "deformation without previous positions rejected");
-    device.queue.writeBuffer(instances, 0, instanceBytes);
+    writeInstance(instanceBytes);
     const deforming = instanceBytes.slice();
     new DataView(deforming.buffer).setUint32(160, 1, true);
-    device.queue.writeBuffer(instances, 0, deforming);
+    writeInstance(deforming);
     value = await run("deforming-without-previous-vertices");
     check(value[2] === 1, "AO cannot use affine-only motion for deformed vertices");
-    device.queue.writeBuffer(instances, 0, instanceBytes);
+    writeInstance(instanceBytes);
     const motion = instanceBytes.slice();
     new DataView(motion.buffer).setFloat32(140, 0.2, true);
-    device.queue.writeBuffer(instances, 0, motion);
+    writeInstance(motion);
     value = await run("translated-instance-motion");
     check(value[2] > 1, "rigid motion reprojects actual prior surface");
-    device.queue.writeBuffer(instances, 0, instanceBytes);
+    writeInstance(instanceBytes);
     for (const [name, previous] of [
       ["nonuniform-shear-motion", new Float32Array([2, 0, 0, 0, 0.3, 0.5, 0, 0, 0.2, 0.1, 1.5, 0, 0, 0, 2, 1])],
       ["mirrored-motion", new Float32Array([-1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1])]
@@ -248,11 +233,11 @@ export async function runXeGtaoTemporalGpu(device) {
         boundsMin: [-1, -1, -1], boundsMax: [1, 1, 1],
         currentObjectToWorld: identity, previousObjectToWorld: previous
       });
-      device.queue.writeBuffer(instances, 0, record);
+      writeInstance(record);
       value = await run(name);
       check(value[2] > 1, name + " preserves the existing planar history contract");
     }
-    device.queue.writeBuffer(instances, 0, instanceBytes);
+    writeInstance(instanceBytes);
     new Uint32Array(viewBytes.buffer)[0] = 0;
     device.queue.writeBuffer(view, 0, viewBytes);
     value = await run("reset-does-not-read-history");

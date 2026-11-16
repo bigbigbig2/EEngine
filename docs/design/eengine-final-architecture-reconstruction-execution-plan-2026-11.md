@@ -5,6 +5,9 @@ verifies:
   files:
     - docs/design/eengine-final-architecture-reconstruction-design-2026-11.md
     - engine/src/gpu/GpuScene.ts
+    - engine/src/gpu/WorldInstanceAbi.ts
+    - engine/src/gpu/ViewInstanceAbi.ts
+    - engine/src/render/ViewInstanceSet.ts
     - engine/src/gpu/ScenePublication.ts
     - engine/src/render/ViewGeometryExecution.ts
     - engine/src/render/surface/NativeSurface.ts
@@ -17,13 +20,13 @@ verifies:
 ---
 # EEngine 最终架构重构分阶段执行计划（2026-11）
 
-日期：2026-11-16。设计authority：[完整架构设计](eengine-final-architecture-reconstruction-design-2026-11.md)。源码基线：master@7e62395e472f66640a5814ec1c42afaf4d82494f，D:/code/EEngine - 副本。
+日期：2026-11-16。设计 authority：[完整架构设计](eengine-final-architecture-reconstruction-design-2026-11.md)。原审查源码基线 `7e62395e`；Phase 1 重设计对照为 `master@7e9cd1ab9` 和当前未提交试行工作树，D:/code/EEngine - 副本。
 
-**状态更新（2026-11-16）：Phase 0 已有部分实施与采集；用户现要求停止测试并收敛为单个 Bistro 固定机位。** 实际执行、改动、失败及缺口统一记录在§3.H～K。本次更新仅整理文档和已有数据，没有重新构建、测试或启动浏览器。Phase 1及以后均未开始；只保留计划，不构成自动推进授权。文档按用户明确要求放docs/design/，不另建重复progress文件；不commit。
+**状态更新（2026-11-16）：Phase 0 已提交（`7e9cd1ab9`）；Phase 1 按用户要求暂停并保存问题检查点，整体性能未验收，当前最终树存在已知 WGSL 编译失败。** 当前裁决和失败/重试统一见 [§4.G](#phase1-paused-checkpoint)，§4.F及H～K保留各次历史结果，不代表本次最终树通过。128B热行隔离实验未达到继续条件，没有全量迁移或合入主树。真实场景仍只用Bistro原固定机位、GTX1650Ti独立记账；未启动Phase2，不自动继续测试、改布局或施工。
 
 ## 1. 总体路线、范围与实施纪律
 
-推荐顺序0→1→2→3→4→5→6→7→最终集成。基础数据ABI先于所有GPU consumer；Publication cold对象化虽重要，但不阻止Phase1先替换每View大表。Phase3依World witness，不依Surface颜色结果；仍串行施工和GPU验证。只有用户明确连续授权才跨Phase，单阶段完成停在下一边界；当前停在Phase 1边界，不自动实施。
+推荐顺序0→1→2→3→4→5→6→7→最终集成。基础数据ABI先于所有GPU consumer；Publication cold对象化虽重要，但不阻止Phase1先替换每View大表。Phase3依World witness，不依Surface颜色结果；仍串行施工和GPU验证。只有用户明确连续授权才跨Phase；当前停在 Phase 1 的验收边界，不自动实施 Phase 2。
 
 ~~~mermaid
 flowchart LR
@@ -142,7 +145,7 @@ validation typecheck失败，涉及geometry-scale-acceptance、renderer-cpu-host
 
 ### F. 当前阶段结论
 
-**单Bistro/GTX 1650 Ti的部分基线及采集工具已建立；Phase 0收敛并停止，不宣称全量能力/质量验收通过。** 现有记录可用于同源码/同设备条件的归因参考。未完成项见K，不因缺项追加测试。Phase 1尚未开始，也不由本次记录更新自动授权。
+**单Bistro/GTX 1650 Ti的部分基线及采集工具已建立；Phase 0收敛并停止，不宣称全量能力/质量验收通过。** 现有记录可用于同源码/同设备条件的归因参考。未完成项见K，不因缺项追加测试。后续按用户单独授权开始 Phase 1，记录见§4。
 
 ### G. 停止条件
 
@@ -209,77 +212,176 @@ validation typecheck失败，涉及geometry-scale-acceptance、renderer-cpu-host
 7. 运动/多View/Streaming快转、GI/Weather完整矩阵、Pine/Zorah资产/容量均移至对应模块或最终集成，不是当前Phase 0待补跑列表。
 8. 采集工具仍保历史多场景入口、默认目标字符串RTX 2060 SUPER；本次只改文档，不再改代码或运行。README明确Phase 0只用Bistro并显式标GTX1650 Ti；不得因工具支持就自动跑额外场景。未来若使用现工具需显式传实际目标型号。
 
-**交接状态：Phase 0范围已收敛、现有结果已记录，测试已停止；Phase 1未开始。** 不宣称本轮优化了渲染性能，不把诊断改动视为实例/Shader架构实施。
+**Phase 0 交接状态：范围已收敛，现有结果已记录，采集已停止，之后以 `7e9cd1ab9` 提交。** 不把诊断改动视为实例/Shader架构实施。
 
-## 4. Phase 1：World / Camera / Light Instance完整ABI替换
+## 4. Phase 1：实例热路径重设计与验收
 
-### A. 目标
+### A. 实施边界与参考对象
 
-闭合设计§5：World256+Bounds48、Camera Clip64/Map8/Index4、共享Opaque/BLEND相机域、独立Light caster域、Query完整World语义。删除source/frame副本混合，保完整身份、motion/normal与单一生产ownership。
+新生产目标见[设计§5](eengine-final-architecture-reconstruction-design-2026-11.md#5-arch-01phase-1-重设计保稳定槽缩消费者路径)。`7e9cd1ab9` 是稳定代码对照；首次未验收结果见 H～K。当前用户授权实施并小测；没有运行真实场景对照。不改 Phase 2–7、资产、场景、SSE、LOD、Query 精确语义或 feature profile。
 
-### B. 修改范围与ABI直接消费者
+未来实施对照用独立工作副本或隔离构建，保留现有 diff、历史原件和工作区；不 checkout/reset/stash 用户正在使用的工作区。对照只允许实验构建，生产始终只保一套 owner。Bistro 原机位是唯一真实场景；其他域用显式最小合成验证，当作合同和容量模型，不当作真实大场景吞吐。
 
-以下路径相对仓库根；均已在当前树确认。除标“拟新增”外不使用历史文件名。
+### B. 当前源码涉及范围
 
-| 分组 | 预计涉及文件 |
+| 闭包 | 文件及责任 |
 |---|---|
-| ABI/源表/容量 | engine/src/gpu/GpuInstanceAbi.ts；GpuFrameInstanceAbi.ts；GpuVisibilityKeyAbi.ts；GpuScene.ts；GpuRenderWorld.ts；GraphicsContext.ts；InstanceSlotTable.ts；GeometryPublicationColumns.ts；engine/src/assets/geometry-product/GeometryProductWorkload.ts |
-| 新owner（拟新增） | engine/src/gpu/WorldInstanceAbi.ts；WorldInstanceArena.ts；engine/src/render/ViewInstanceSet.ts；engine/src/shaders/world_instance_derive.ts；view_instance_admission.ts |
-| 几何执行 | engine/src/render/ViewGeometryExecution.ts；ShadowGeometryWork.ts；ShadowMeshletBounds.ts；GeometryTraversalPlan.ts；GeometryTraversalFrustum.ts；passes/PackedVisibilityPass.ts |
-| 材质/像素owner | engine/src/render/surface/NativeSurface.ts；NativeExecutionBins.ts；NativeExecutionTiles.ts；NativeTransparency.ts；engine/src/render/lighting/OpaqueDirectionalLightPass.ts；LocalLightWorkGenerator.ts |
-| GPU Scene/Query输入 | engine/src/gpu/GeometryQueryInstanceSnapshot.ts；GeometryQueryTransforms.ts；GeometryQueryCoverage.ts；GeometryQueryWorkingSet.ts；engine/src/render/rayquery/WorldRayScene.ts；WorldRayMaterial.ts；WorldRayBindings.ts |
-| 其他直接owner | engine/src/render/ao/XeGtaoTemporal.ts；gi/surfel/SurfelGiScreen.ts；environment/CloudDemand.ts；vsm/VsmGeometryRaster.ts；temporal/NativeTemporalSeed.ts；WorldRenderState.ts；ViewRenderState.ts |
-| Frame接线 | engine/src/render/program/FrameProgram.ts；FrameProgramBindings.ts；FrameProgramLowering.ts；engine/src/render/pipeline/RendererCore.ts |
-| 实例/visibility shader | engine/src/shaders/view_geometry_instances.ts；view_geometry_selection.ts；view_geometry_packet.ts；native_packet_visibility.ts；resident_surface_reader.ts；surface_geometry_completion.ts；native_surface_frontend.ts；native_surface.ts；native_execution_bins.ts |
-| 其余shader | engine/src/shaders/opaque_directional_light.ts；native_transparency.ts；local_light_work.ts；shadow_meshlet_bounds.ts；surfel_visibility.ts；xegtao_temporal.ts；vsm_geometry.ts；vsm_prepared_raster.ts；render_debug_view.ts；native_temporal_seed.ts |
-| targeted合同 | engine/tests/contract/scene-publication.test.mjs；view-geometry-products.test.mjs；frame-program.test.mjs；geometry-query-instance-snapshot.test.mjs；vsm-instance-semantics.test.mjs；native-surface.test.mjs；xegtao-directional-product.test.mjs |
-| GPU验证 | engine/tests/oracle/view-geometry-coverage-gpu.mjs；view-geometry-window-gpu.mjs；native-surface-frontend-gpu.mjs；xegtao-temporal-gpu.mjs；source-publication-gpu.mjs；framegraph-lifecycle-gpu.mjs；拟新增world-view-instance-gpu.mjs与registry项 |
+| 数据 ABI / owner | `engine/src/gpu/{GpuInstanceAbi,WorldInstanceAbi,ViewInstanceAbi,WorldInstanceArena,GpuScene,InstanceSlotTable,GpuVisibilityKeyAbi}.ts`；`engine/src/render/ViewInstanceSet.ts`；`engine/src/assets/geometry-product/GeometryProductWorkload.ts`。稳定 slot 语义不变，更新布局证明与预算。 |
+| 相机 / Shadow | `engine/src/render/{ViewGeometryExecution,ShadowGeometryWork,ShadowMeshletBounds}.ts`、`render/passes/PackedVisibilityPass.ts`、`render/features/VisibilityFeature.ts`；`shaders/{view_instance_admission,world_instance_derive,world_instance_upload,view_geometry_selection,view_geometry_packet,native_packet_visibility,shadow_meshlet_bounds}.ts`。以 projection 替换 admission，删除 Light 实例表。 |
+| 热消费者 | `engine/src/shaders/{native_surface,native_surface_frontend,resident_surface_reader,surface_geometry_completion,opaque_directional_light,native_execution_bins,local_light_work,xegtao_temporal,surfel_visibility,native_transparency,render_debug_view,vsm_geometry,vsm_prepared_raster,vsm_receiver_demand,vsm_spatial_coverage,vsm_depth_bounds,vsm_execution_tiles}.ts`；对应 binding owners 在 `render/surface`、`render/lighting`、`render/ao`、`render/gi/surfel`、`render/environment/CloudDemand.ts`、`render/vsm`、`render/passes/RenderDebugViewPass.ts`。审查 Seed 与 Cloud indirect 受影响接线，只有实际消费者变化才改。 |
+| Query 冷产品 | `engine/src/gpu/{GeometryQueryInstanceSnapshot,GeometryQueryTransforms,GeometryQueryCoverage,GeometryQueryWorkingSet,GeometryQueryDomain}.ts`；`engine/src/shaders/{world_instance_snapshot,geometry_query_instances}.ts`；`engine/src/render/rayquery/WorldRayScene.ts` 与 `render/gi/surfel/SurfelGiLifecycle.ts`。仅替换 source snapshot ABI，不动 AS/BLAS/TLAS 算法。 |
+| Frame 与 owner 账 | `engine/src/render/program/{FrameProgram,FrameProgramBindings,FrameProgramLowering}.ts`、`render/pipeline/RendererCore.ts`、`engine/src/devtools/{CommandDiagnostics,RendererInstrumentation,NativeScopeCatalog}.ts`；验证宿主 `validation/labs/architecture-reconstruction/{run,analyze}.mjs`（只补真实 gate 所需计数）。 |
+| 合同与 GPU oracle | `engine/tests/contract/{scene-publication,instance-slot-domain,geometry-query-instance-snapshot,view-geometry-products,frame-program}.test.mjs`；`engine/tests/oracle/{world-view-instance,world-instance-publication-fixture,native-surface-frontend,native-execution-bins,xegtao-temporal,view-geometry-packet,view-geometry-coverage,vsm-geometry-fixture,vsm-n3,transparency-quality}-gpu.mjs` 中以实际文件名为准：`world-instance-publication-fixture.mjs`、`vsm-geometry-fixture.mjs` 无 `-gpu` 后缀；`tools/gpu-oracle/registry.mjs`。历史 retired fixture 若已脱离真实 owner，保必要语义于新 oracle，旧 lab 迁移直读或明确退休入口，不能留下生产兼容桥。 |
 
-未来实际开工先对GpuFrameInstanceAbi/EEngineFrameInstanceRecord/instance_slot全部引用做一次闭包核对，把新发现的直接consumer加入同一单元；不能仅改此表漏后续import，也不因名称相似扫描整类测试。Offline GPU source176若没有真实磁盘consumer就退休；若发现仍有序列化consumer，先核合同，不无授权改Release。
+### C. 连续实施单元及证据门槛
 
-### C. 连续实施单元
+**1R0：先定义能否决的对照。** 固定 `7e9cd1ab9`、试行的旧采样 SHA、最终试行工作树内容、未来候选各自的源码/测试产物/宿主/资产 SHA。稳定基线和候选必须复用同一证据宿主和 scope 定义；不为旧 baseline 悄悄改变运行行为。先从原件确定主/影、时钟域、命令区间、旧两份实例表，补最小计数设计：每域有效输入/投影 writes、实际 seed/nodes/refs、Shadow dirty/caster/页状态、winner/有效像素/间接 workgroups、25 条 route dispatch 下实际工作是否一致、World/Clip/Query 的 live/retired/staging。CPU 上传/编码用正常窗口；timestamp 单独。Perf 工作量计数只在诊断用。没有内容等价和 work 计数的历史 run 只作参考。先比较 profiler 重复漂移和 block 差，预登记 margin；不事后选最好一块。
 
-**1A：纯ABI、capability与资源owner。**
+**1R1：先拿最贵的消费者做否决对照。** 在隔离小实验中，用当前生产生成器和固定捕获的同一组 Visibility、geometry bank、World 字段、材质及相机矩阵，对比 `旧直接字段` / `当前 map` / `候选直接 slot Clip + World accessor`；先 NativeSurface winner/setup、方向光与 bins，随后覆盖 AO motion。可预填 Clip/stamp 来隔离消费侧，**另测**真实生产者，不能漏算生成成本。输出需通过 exact identities/route/coverage 与既有数值容差（完整 Shader，不用偷删 ALU 的玩具 kernel 代替）。验证同一 Workgroup/route，记录调用、GPU 时间和 binds；不从未经暴露的数据猜寄存器。若候选已在最热链稳定劣于旧直读，且新增费用大于整帧确实可删除的准备成本，停止广迁；优先保旧稳定执行、将 World-only accessor 仅作为实验。这个门槛不要求在每次编辑后重跑，只在完整代表消费者出现后测一次集团。
 
-1. 固定World256逐字段offset、Bounds48、ViewClip64/Map8/Index4/Control64、u32 sentinel与epoch wrap；生成CPU pack/independent unpack和WGSL声明，字段typed不bitcast成Float32身份。
-2. 实现World-local稳定Ordinal和physicalSlot/完整lineage映射；所有删除/reuse/wrap在last-reader fence后推进，source Float64 ID不截断。Bounds以完整值/身份revision共享，dynamic/custom保独立entry。
-3. 实例arena1/2/4-bank按Phase0可行性准备，World区间唯一、相机slice有限；记录active/reserved/retired/old+new。创建前完整资源布局准入，不在Shader做越界clamp。
-4. GpuScene权威CPU shadow保160B字段，GPU derived96B独立写域；沿现有journal/encoded upload/commit/abort，不先覆盖旧异步candidate。World mutation serial与source epoch匹配每consumer。
+**1R2：原子 Cutover 相机与 Light。**
 
-**1B：World derived / Camera admission / Light域。**
+1. 保持物理槽与 lifetime/lineage；按设计统一 CPU/WGSL offset。World 单 bank，AABB 区段按 slot 直读，证明球数据无 GPU consumer 后再减 16 B；不赌缓存或省 bit。投影只用活动槽与当前 affine，接受域不新裁剪，保持精确 jitter。按 capacity/2D dispatch、最后 Fence、第一帧/epoch 失效/abort 编码一次。
+2. Main 与 BLEND 共享同相机 Clip；Shadow 不建实例集或投影组，沿现有 Light seeds/dirty 域。明确第一轮当前/前 HZB、recovery 是否用 Clip 并由生成变体表达，避免空 binding。所有 Selection/Packet/Visibility producers 和直接消费者在同一单元换 ownership；World-only 不需要 `ViewInstanceSet`。
+3. Surface 按现有 tile broadcast/个别 winner 取值，拆 World/Clip accessor，移除通用记录重复构造并检查真实生成器全部 profile；其他消费者按实际字段与 generation 身份迁移。保控制空域/恢复回放；清头/上传合并只能在原子顺序证明后做，不移除错误条件。检查 16 storage 设备最宽 PSO，绑定可按同 owner section 合并，若无法完整承载，暂停候选。
 
-5. dirty current/relative affine生成原f32 cofactor；motion settle与invalid determinant沿旧规则。D=0跳derive，D>0完整更新受影响行；没有新增full-scene扫描。
-6. Camera 64lane保守frustum admission+组prefix/atomic reserve+clip/map/index，args独立1WG；所有lane到barrier；N>64×65535用2D dispatch。容量默认N，不谎称按GPU count即时收缩。
-7. map由viewEpoch验证，inactive/未写不能被消费；世代wrap冷clear、abort不复用错误stamp。保near-plane、mirror、shear、jitter、all-LOD conservative bounds与late recovery。
-8. Opaque/BLEND共用同CameraInstanceSet，route/transparent SSE0各自执行；Light不从main可见域取caster，保独立shadow dirty支持域；Query从完整World事实取数据。
+**1R3：关闭 Query source 与验证依赖。** Gather `QuerySource128` 保持完整源成员，覆盖三个 source reader、WorldRay material directory、lease/cache key、CPU 特定公用字段和变更/重试；验证 alpha 边界、实例错代、远距和 stale source。计算 `R=1` 与最碎端的上传/copy/compute、历史加候选峰值；不承诺单 dispatch 必快。完成后删 current trial 的 `Map8/Index4`、admission shader/function、生产无消费者的 args、全 `EEngineViewInstance`/通用 reader（数值私有 reference 可保独立 oracle）、Light Clip 和 304 B Query mirror。不要重造 FrameGraph 或移植新的算法。相关 source map 见设计§5.4。
 
-**1C：全部consumer原子迁移。**
+### D. 正确性、资源和性能验收（后续获授权才执行）
 
-9. selection、packet、raster、winner/attribute、bins、Sun、LocalLight、AO motion、GI receiver、Cloud demand、transparent temporal、VSM/debug全部改helper访问新World+View事实；完整Key的instance字段转WorldOrdinal并保持source lineage对照。
-10. FrameProgram产品、Bindings profile、Graph导入/版本/资源寿命、GPU容量证明与cache key一并切换；去掉全局Device high-water决定每View allocation的路径。
-11. 迁移Query snapshot/transform只替输入ABI，Phase3前保现有AS算法与Exact/alpha状态，不临时接旧176缓冲。传统公开Scene API仍走相同World producer。
-12. 修相关编译，检查所有consumer完整written域/invalid/reset，再执行本单元集中检查。通过后删除旧文件/旧owner依赖，不阶段性把production consumers分两路。
+- 连续实现后集中 typecheck、新鲜 `build:test`、变体 WGSL/真实 WebGPU 验证和相关合同。用最小 oracle 覆盖：0/1/64/65 行、64×maxGroups 边界、稀疏槽和双 World、两相机不同 jitter、相机/透明共享写主权、相机外 caster 与零 dirty、SSE/late recovery、alpha 及 CXY、mirror/shear/near singular、位宽和 Fence/abort/retry/resize/device loss。验证有效 `VisibilityKey`、未写 stamp、错误 epoch/错 World/已退休槽，比较完整身份、数值和 depth；不能仅靠图能跑。
+- 一次集中采集只用 Bistro 原默认固定机位、1080p/DPR1、同 Release/相机/Feature、无场景开关矩阵。正常 CPU 与 timestamp 各窗口独立，保持原采样口径预热 ≥120 个成功帧且就绪，目标各 600。基线和候选采取隔离、顺序交替的同条件块；若只能拿历史前后单次，不能声称已证明净收益。物理 GPU 必须记录实际型号、驱动、Chrome；现机仅 GTX 1650 Ti，数据独立命名；无 RTX 2060 SUPER 推断。先过画质，原 Bistro `NOT PASS` 项必须独立标记并记录能否以同输入 owner oracle 消除与本单元有关的差异，未过完整画质不称可发布。
+- **Phase 1 通过标准（恢复原 §4.F）：** 相对稳定基线，在工作量与画面等价时，完整 CPU/GPU 消费链必须有超过同机重复噪声的净改善，且无未解释的 P95、CPU 或内存峰值回归。NativeSurface、方向光、分箱与实例准备分别归因；整帧 GPU command span 和非重叠 union 共同报告。修回首次试行的回归、帧时持平或差值落在噪声内，均不通过。仅 GTX 1650 Ti、Bistro 原固定机位，保实际工作、参数与画质；先冻结同口径 A/B 与反序或重复基线，不能用一次 A→B 声称超过噪声。
+- **容量证据独立核算，不替代验收：** 用 allocation event 核对 Light 表、map、Query stride 与峰值，记录 `Cw,H_v,N_q,D_c,D_m` 及上界。没有大场景真机证据不宣称 Pine/Zorah 已达产能；仅省容量不能关闭 Phase 1 或进入 Phase 2。
 
-### D. 删除与替换
+### E. 停止与回退
 
-- 删除GpuFrameInstanceAbi.ts中336B结构/声明及view_geometry_instances旧全量source-copy kernel，若文件仅余旧实现则删文件。
-- GpuInstanceAbi.ts保真正仍需的flags/公共数学入口，旧GPU176 source布局被新World ABI替换；不要为旧测试保隐藏176 production buffer。
-- 删除ViewGeometryExecution独立336实例分配、opaque/transparent/shadow重复begin freeze、相关budget/reader和老bindings。保每角色真正不同的selection/packet/feedback/Light数据。
-- 退休相关表示测试，新增owner直接验证原normal/motion、完整identity、abort/retry语义。旧pack数学可作为oracle局部reference，不导出旧renderer backend。
+成本证据不足则保留试验与失败记录，不能启动下一 Phase。发现远景/相机外 caster/Exact/alpha/history 不完整、WebGPU validation、资源增长/退休无界、多相机错读、缓存/consumer 退化超噪声，即停在本单元。先撤回或重裁**整个候选**，不在生产保留双 ABI 或运行时开关，也不自动覆盖当前工作树。先验信号是旧 freeze 历史均值只有约 0.029 ms；优先守住消费者成本，再凭容量/CPU/GPU 独立证据决定是否值得发布。
 
-### E. 测试、场景和闭合
+### F. Phase 1 新目标的状态
 
-G0～G12全部适用。先一个最小真实GPU输入覆盖u32高位、f64源ID边界、镜像/shear/近奇异、normal/motion/cofactor与独立CPU预期；再验证两个Camera不共享clip、一个Camera opaque/BLEND共享事实、相机外caster仍有阴影、Query看见相机外Exact对象。验证N=0/1/64/65、稀疏physical slots、两个World、max dispatch二维、epoch wrap、完整容量边界/拒绝、candidate取消、两帧in-flight与old/new峰值。
+本轮完成三项小单元：物理槽直查 Camera Clip/stamp 与独立 Shadow World 输入；按用途收窄 Surface、分箱、AO、packet 等消费者；Query source gather 改为 128B，World bounds 改为 32B AABB，移除仅供旧 View Map 使用的序号 scatter。分箱、AO 等仍读取一次直接 stamp，保留未写/过期输入拒绝，不取 Clip。Shadow 不创建每实例 Clip，不准备相机投影 pipeline。小测记录见 [direct-slot](../../.local/validation/reconstruction/phase1/direct-slot/)。
 
-先显式合同与world-view-instance新oracle，再复用view-geometry-coverage、native-surface-frontend、xegtao-temporal、source-publication和framegraph-lifecycle的受影响条目。大模块连通后新鲜build:test与相关GPU production宿主；Bistro全组合、Dungeon移动、多View；Pine全2,069,874实例/同SSE/八机位、Zorah完整成员若可用。不能用2M重复同三角形fixture代替森林质量，但该fixture可独立验证容量。
+最终 `typecheck`、`build:test`、48 项合同、8 项真实 GPU 小测通过。合成 Visibility coverage 的四个采样位置均无缺失或多余像素、深度最大误差为 0，并覆盖 HZB 恢复。1R0/1R1 的严格性能配对和 D 的整机位资格尚未完成；本轮未运行 Bistro 或任何其他真实场景。未把 1R1 的固定工作量实验当作已通过，不宣称 GPU 毫秒改善。`H_v` 当前使用冻结的设备物理 slot 高水位，不当作每 World 紧致容量。H～K 仅记录第一次试行，不作为新架构施工指令。原多 bank、Bounds 去重、CPU shadow 缩减、WorldOrdinal 和 Camera 压紧不再是前置。
 
-### F. 通过标准
+**后续用户授权的单 Bistro 配对（2026-11-16）：** 独立 base/candidate 冻结副本、相同四个采集工具哈希、同 Release/机位/profile，GTX 1650 Ti 4GB / 581.42 / Chrome156。32 帧诊断的 nodes/clusters/valid/invalid pixels/Shadow refs/route 数联合多重集相同；图像目视无明显漏绘，未锁同 jitter 且原完整画质标记仍 NOT PASS。两次各 600 正常 CPU、600 完整 GPU；sourceChanged/harnessChanged=false，错误与事件丢失 0，dispose=0。GPU command P50/P95 22.872/23.527→23.134/23.855 ms，Surface 7.209/7.537→7.340/7.733，方向光 2.097/2.294→2.163/2.359；CPU render 2.360/3.650→2.320/3.805。实例缓冲含 active slots 少 794,164 B，采样窗全账峰值少 1.009 MiB、累计峰值少 0.492 MiB。**容量收益确认，GPU 仍有约 1.1～1.4% 回归信号，不按持平/提速关闭。** 仅 A→B 一次，各五块 GPU 均值候选都较慢；驻留页 3959/4067、温度和顺序差异未消除，不能归因全部差值。未复跑反序，未改代码补救。完整原件和限制见 [RESULT](../../.local/validation/reconstruction/phase1/bistro-pair-20261116-181520/RESULT.md)，停止在 Phase 1。
 
-完整源身份/成员/coverage/Exact断言保持；不因新Ordinal改变而放弃源级集合比较。新ABI所有直接consumer无旧buffer；单Camera默认内存符合设计公式，World增64N、Bounds最坏48B与map税全部入账；静态camera producer traffic/dispatch counter与模型匹配，完整CPU/GPU链净改善且无未解释P95/峰值回归。主/透明/影子条件明确，不以虚构三副本作为基线。目标profile在实际limits内创建；所有真实scope零validation error。
+<a id="phase1-paused-checkpoint"></a>
 
-### G. 停止/回退条件
+### G. 暂停检查点、代表消费者实验与失败重试（2026-11-16）
 
-相机外caster/Exact丢失、normal/motion/identity错误、FrameGraph别名冲突、epoch/writer/fence不闭合立即停止，不以“性能待集成”延期。若新map/derive税大于省下成本或峰值不受控，保留证据，暂停切换并重裁数据表示。回退是恢复一个完整、已验证的Git层单元，不做运行时old/new桥；不得擅自reset用户修改，未提交阶段通过精确反向patch/审阅处理。
+**用户裁决：暂停。** 由于收益微小且没有超过已测波动，保存现有Phase1代码和文档，不验收、不扩大迁移、不进入Phase2。本次Git提交为问题检查点，不是稳定发布或性能通过。当前用户的提交授权覆盖本检查点，不表示允许恢复测试/重构。
+
+#### G.1 提交包含什么，哪些结果不能互相替代
+
+- 提交主树已有World256＋AABB32、Camera Clip64＋stamp4直接槽、Opaque/BLEND共享、Shadow无Clip实例表、QuerySource128以及对应绑定/合同/fixture迁移；保留后续访问收窄和最后类型化reader试验。旧336B生产ABI已移除，不恢复双执行链。
+- 主树包含最后未闭合的类型化World reader：`WorldInstanceAbi.ts`生成固定名称`WorldInstanceReadRow/WorldInstanceReadArena`；`vsmExecutionTilesWgsl`组合receiver/classify的两个reader，造成类型重名。失败原件：[world-view-worldrow.json](../../.local/validation/reconstruction/phase1/vector-read/world-view-worldrow.json)。**当前树真实WGSL验证未通过。** TypeScript通过不能覆盖该失败，较早48合同/8GPU结果也不能提升当前最终树资格。
+- 当前`ViewGeometryExecution.begin`在投影正常dispatch后仍有额外`dispatchWorkgroups(1)`，重复前64个活动实例的投影；这是已定位的无效工作，不是新的LOD遍历。用户要求停工，本次仅记录，不实施修复。
+- 128B热行、发布hotRevision、候选缓存audit、类型命名修复及重复投影dispatch删除均只在隔离副本；没有复制回主树。主树仍是分离布局，不能宣称已切热行。暂停提交保留已知问题，后续若恢复，首先处理当前编译失败并另行授权必要验证。
+- 最终主树没有新鲜完整GPU/画质资格；本次只更新文档并执行静态diff检查，不再运行build、oracle、Bistro或其他场景。未触及资产、场景参数、依赖/lock，未Cook/Repack。
+
+#### G.2 失败原因和当前问题清单
+
+|问题|证据及影响|当前处置|
+|---|---|---|
+|只算准备/容量节省，没有证明热消费者总账|旧实例准备仅约0.03～0.04ms量级，Surface/方向光每像素成本可抵消它；不同run来源严格独立|原性能验收口径保持，禁止以持平省显存代替净收益|
+|直接槽分离仍有热访问税|vector候选Surface回落，但整帧仍在重复基线波动内；不能把scalar/缓存/寄存器猜测当硬件归因|不宣称已修回全部回归|
+|最新类型化reader编译失败|组合VSM shader类型重复声明，见G.1原件|已知未闭合，暂停保留；不能称仅欠性能测试|
+|重复投影dispatch|`ViewGeometryExecution.begin`正常投影后额外1次dispatch|仅记录；隔离A/B双方共同删除以避免虚假归因|
+|热表消费改善太小、不稳定|128B代表实验方向光小降，Surface不稳定，组合/整帧均未越过跨run漂移|停止全量迁移，不再试第三布局|
+|真实新增成本|热表+101888B、静态实例生成均值+0.005734ms，CPU P95未解释增加|不隐藏生成、内存、CPU税|
+|测量环境/Streaming未充分隔离|最后A2系统显存点样本升至3281MiB，各run驻留历史不同；固定选中工作不代表缓存历史一致|保留全部run，不挑选窗口，不追加有利run|
+|画质与广域资格未闭合|原Bistro仍NOT PASS；没有最新Pine/Zorah/全动态、多View全组合资格|不以小测或加载成功代替资格|
+
+#### G.3 128B热行代表实验：真实范围与数据
+
+隔离副本根目录：[hot128-experiment-20261116-193358](../../.local/validation/reconstruction/phase1/hot128-experiment-20261116-193358/RESULT.md)。主树不因实验而切换。A为当前分离布局加双方共同的类型命名修复及重复投影dispatch删除，B为128B热行＋4B缓存版本；**A不是原始Phase0，也不是较早vector候选**。A/B当前父提交均`7e9cd1ab9f311863d2683870f169c4d78229b322`，叠加当时工作区事实。A源码hash `b20e1aeeec03f63aedbbfb914e30f929980170c8c1dad784d2df65733b9240c7`；B源码hash `6d8f31dc18d0fe6b96876c1dcbfdcc5e97eda1d1d454855cffff4276d769367d`。四个采集工具在A/B字节一致，各run sourceChanged/harnessChanged=false。
+
+仅GTX1650Ti4GiB/driver581.42/Chrome156.0.8078.82/i7-10750H/16GiB RAM。仅Bistro原固定机位，1080p/DPR1/scale1/SSE4；位置`[9,2.020384117508198,17]`、方向`[-0.27472111608891064,0,-0.9615239510146709]`、FOV45。VSM/AO Fast/SSSR Low/FSR3开，GI/Bloom关，未改任何场景/资产/效果参数。Release SHA `c01c76b3a7343e0449a713d639ee333b1181629232d74c75d09f57cbaf7fc4da`。没有RTX2060实测或性能外推。
+
+B热行Clip64/currentAffine48/geometry、material、flags、epoch各4B，另缓存版本4B/槽；版本来自真实发布，首次填充/脏行刷新真实执行，无预填缓存、无第二份Clip。仅Surface winner/setup/tangent affine与方向光切热事实；其他consumer仅改Clip/stamp寻址，World读取保留。Surface normal/motion/Seed未在本代表实验广迁，方向光仍是独立Pass，不涉及Phase2融合。版本工程是本地ABI适配，无新算法/上游adoption；批量transform保守刷新，不宣称全动态最优。
+
+顺序预登记A1→B1→B2→A2，每次600完整GPU帧、约600正常CPU帧、32独立诊断帧；合计2400GPU、2401正常CPU（B1实际601，未截断）。每run errors=0、event dropped=0、dispose账0B。诊断nodes/clusters/有效像素/无效像素/Shadow refs/Surface dispatch联合多重集四次相同，8个jitter状态各4次；invalid=0、Surface dispatch=25，Shadow稳态零dirty不证明更新场景。候选实际1591个有效行逐字段身份/affine/版本mismatch=0，采样前后源版本相同。窗口外audit独立copy/map不计入timed pass，不引入本帧GPU→CPU→GPU控制。
+
+|run，均值ms|Surface|方向光|真实实例生成scope245|三项组合|整帧command|整帧union|CPU render|
+|---|---:|---:|---:|---:|---:|---:|---:|
+|A1|7.256583|2.157554|0.013763|9.427900|23.042130|22.074819|2.321858|
+|B1|7.249592|2.138112|0.018022|9.405727|22.997784|22.038337|2.530358|
+|B2|7.257894|2.139095|0.018896|9.415885|23.065504|22.094261|2.433542|
+|A2|7.367448|2.191415|0.011687|9.570550|23.361836|22.365798|2.551892|
+
+|合并分布|A P50/P95 ms|B P50/P95 ms|
+|---|---:|---:|
+|GPU command|23.068672/24.379392|23.003136/23.724032|
+|GPU union|22.085632/23.396352|22.020096/22.740992|
+|正常CPU render|2.230/3.610|2.180/4.145|
+
+三项组合平均观察节省0.088419ms、command0.170339ms、union0.154010ms；对应A-A漂移0.142650/0.319706/0.290980ms，均未达到预登记门槛。门槛为两组pair和合并改善超过max(A-A drift,0.065536ms)，加描述性block-bootstrap95%区间排除0，且没有质量/P95/CPU冲突。量化单位不是均值精度极限，A-A漂移不是噪声严格上界；只有每variant两run，不能把关联1200帧当独立运行。bootstrap组合区间虽为正，也不能覆盖跨run漂移，故**未证明超过噪声，不继续迁移**。
+
+生成均值0.012725→0.018459ms（+0.005734）；Camera108544→210432B（+101888B），含World/activeSlots实例账616960→718848B。稳态全账峰值A1/B1/B2/A2为948866405/948700609/948912853/949133425B；累计峰值1015734118/1015832806/1015833254/1015733574B。Streaming波动不能算热表节省。CPU均值2.436875→2.481990ms、P95+0.535ms未解释。A2系统显存点样本2333→3281MiB，其他run约2203～2232MiB；温度约63～65°C，clock/功耗/外部进程归因不足。驻留页3980/3984/3861/4068，不能称冷/缓存状态完全相等。
+
+静态1591有效行、D=0的理论新增版本读取8N=12728B/帧；脏时额外124D为保守模型，不是GPU DRAM实测。全动态生成时间、寄存器/occupancy/cache计数Unknown。图片目视无明显缺失，去UI区域RGB差均值0.1686/255、per-pixel max P95=1/255；未锁同jitter，原完整画质仍NOT PASS，不冒称画质正式通过。
+
+#### G.4 重试记录与恢复前必须讨论的问题
+
+|失败/重试|实际结果|仍欠什么|
+|---|---|---|
+|早期Chrome ERR_UNSAFE_PORT|既有closure记录保留，改为可用端口后相应小测通过|不能算算法修复或性能收益|
+|历史vsm-instance-semantics cook fixture失败|没有重Cook、没有伪造通过|该项未运行/未通过状态保留|
+|类型化World reader `world-view-worldrow`|主树组合VSM WGSL重复类型名失败；本轮未修、未复测|以后若恢复先修真实编译问题，再定向验证，不恢复旧ABI|
+|完整矩阵reader隔离候选首次启动|`row-result`缺已有纹理内核目录挂载，尚未进入采样|保留启动失败，不当有效性能样本|
+|补齐已有目录挂载重跑|`row-retry-result`成功采样，command均值23.046827ms、P95 24.182784ms，未取得收益|不因此采纳该布局；没有生成或改资产|
+|128B实验源变更刷新检查|`hot-mutation-oracle.json`通过：源material+版本变化刷新第二相机，第一相机不串改|小测不是全生命周期/全动态性能证明|
+|128B四次ABBA|无GPU运行错误，但性能继续条件失败，且CPU尾部未解释|这是成本/证据失败，不能靠换端口或重跑直到通过|
+
+重试原件：[vector-read](../../.local/validation/reconstruction/phase1/vector-read/world-view-worldrow.json)、[矩阵候选启动失败](../../.local/validation/reconstruction/phase1/bistro-pair-20261116-181520/row-result/raw.json)、[矩阵候选重跑](../../.local/validation/reconstruction/phase1/bistro-pair-20261116-181520/row-retry-result/raw.json)、[128B成本裁决](../../.local/validation/reconstruction/phase1/hot128-experiment-20261116-193358/decision.json)。`.local`原件留本机不提交；本节保留可随Git追溯的条件、hash、数值、失败分类，防止跨机器链接缺失后只剩“通过”结论。
+
+**恢复前先讨论，不自动执行：** 是否终止热表方向，是否值得为方向光小收益承担64H/相机额外容量；如继续，先设计固定真实输入的完整Surface/方向光重放以分离Streaming和系统漂移，并独算真实生产税/CPU/峰值。仍须回到同条件原Bistro整链超过噪声才能验收。不能借Phase2融合收益替代Phase1目标，不能自动新增场景、改SSE、少实例、改画质或破坏Exact。主树abort/retry已有部分小测，不证明最新未闭合树全生命周期通过。
+
+### H. Phase 1 实施事实与设计差异
+
+- 基线为工作区 `master@7e9cd1ab9f311863d2683870f169c4d78229b322`，本地 `origin/master` 对比为 `0/0`；Phase 1 保留在工作树，未将未验收迁移提交。应用资产、示例场景、效果配置、SSE、依赖与其他 Phase 未修改。
+- [GpuScene](../../engine/src/gpu/GpuScene.ts) 唯一拥有 World arena：256B header、256B/physical row、48B/row 对象空间 Bounds。旧常驻 176B source 与独立 16B identity 表退出，lineage 原值存于 World `+48`；仅 CPU pack/数学值继续用旧字段表示。不把客户端高位身份转为 f32。
+- [WorldInstanceArena](../../engine/src/gpu/WorldInstanceArena.ts) 在调用方提交中分批 scatter：完整行 184B、lineage 20B、变换记录 108B、活动序号 8B、退休索引 4B，每批另有 16B header。退休槽清理完整数据并沿原 fence 复用；派生只处理 dirty slots，静止时跳过。World grow 存在 old+new 峰值，仍未获得百万实例真实容量证明。
+- [ViewInstanceSet](../../engine/src/render/ViewInstanceSet.ts) 归相机域所有，Opaque 与 BLEND 共用，每个 Shadow 执行拥有独立 Light 支持域。`256+76×max(1,N_world)`，按本 World 成员容量分配；实际 admitted count 不缩 allocation。Map 使用 epoch 和反向 slot 校验。可见准入查 Product 所有 Render 根并保守拒绝；元数据未知时放行，Hierarchy、SSE、HZB 和 late recovery 路径保留。
+- [ViewGeometryExecution](../../engine/src/render/ViewGeometryExecution.ts) 替换旧 freeze kernel；selection、packet、native raster、Surface/directional、bins、local light、AO、GI receiver、Cloud demand、VSM、透明和 debug 生产读取已接入 World/View。FrameGraph 的 Main 准入声明 World 依赖，World 权威写入仍在现有 command 顺序中完成。
+- [GeometryQueryInstanceSnapshot](../../engine/src/gpu/GeometryQueryInstanceSnapshot.ts) 使用完整 World active slots，一次 GPU gather 冻结快照，仍以独立提交观察、mutation serial 和 last-reader fence 管理。保留现有 AS/Exact 算法；Query 无 Camera admission 依赖。这里未宣称完整 Exact/alpha 光追画质验收。
+- **计划差异仍未关闭：** 当前设备 World 表是一块 arena，未实现 1/2/4-bank；Bounds 是逐 placement 48B，未 dedup；CPU 权威记录仍为 176B；VisibilityKey 保留稳定 device physical slot，`+40` 存当前 compact active ordinal 用于局部 View map，未切换稳定 WorldOrdinal。这避免当前提交把活动顺序误当成稳定身份，也不等于达成设计中的局部身份目标。View 输出 args 尚无 production indirect consumer，不能把当前遍历算作 compact-active indirect。
+
+### I. Bistro 运行证据（仅 GTX 1650 Ti）
+
+单场景、原固定机位、1920×1080 / DPR1 / scale1 / SSE4。实际配置为 VSM、AO Fast、SSSR Low、FSR3；GI 与云未作为本轮场景验证。原件：[summary](../../.local/validation/reconstruction/phase1/bistro-closure-valid-kernels/summary.json)、[raw](../../.local/validation/reconstruction/phase1/bistro-closure-valid-kernels/raw.json)、[截图](../../.local/validation/reconstruction/phase1/bistro-closure-valid-kernels/scene-0.png)。`sourceChanged=false`、`harnessChanged=false`、`failure=null`、采集错误 0、事件丢失 0，释放账 0B。此运行源码为 `ae16d59da1810557361a6ccbb9415e7d5a5724b872c2bc517658f1008a620522`；后续补了稀疏 scatter、退休清理、共享资源预算和 Graph 依赖，最终树未再跑 Bistro。**该运行不是最终工作树的性能资格。**
+
+| 指标 | Phase 0 历史 | Phase 1 冻结运行 |
+|---|---:|---:|
+| 正常 CPU render 调用 P50/P95，n600 | 2.225 / 3.455 ms | 2.200 / 3.555 ms |
+| GPU command span P50/P95，600 个完整样本 | 23.069 / 24.773 ms | 23.921 / 25.756 ms |
+| GPU production interval union P50/P95 | 22.086 / 23.855 ms | 22.938 / 24.707 ms |
+| World/执行 owner 合计活跃账 | 140,839,092 B | 140,216,136 B（包含其他执行 scratch，不是实例独占） |
+| ViewInstanceSet 独占 | 无此 owner | 242,344 B、两个 set |
+| 全账活跃 / 累计峰值 | 947,946,525 / 1,016,250,414 B | 948,537,285 / 1,015,688,142 B |
+| Graph 逻辑瞬态峰值 | 118,195,200 B | 118,195,200 B |
+| 示例 firstUseful / fullQuality | 4.424 / 24.053 s | 4.224 / 30.559 s |
+
+不同 source/harness 的单次历史对比，GPU span P50 高 0.852 ms、P95 高 0.983 ms，只能判断**未证明净收益，且有回归信号**。分配账不等于物理 VRAM；计时不能相加；资源 owner 合计下降与全账活跃上升可以同时成立。原示例仍为 `NOT PASS: geometry/exposure stability and visual texture/MASK/VSM acceptance unresolved`。曾出现 VSM 布局/辅助名冲突、Shadow generation 0 和采样中源码变化；原件保留。修正 WGSL 无效声明与零工作发布后，冻结运行未重现 Shadow 错误，未单独证明每项修正的因果比例。
+
+### J. 布局成本与净收益边界
+
+忽略对齐、分配增长、active slots、Query 和其他 owner，令 `Cw` 为 World 物理容量，`Nv` 为各域成员容量，`Co` 为旧各执行域全局高水位，`Av` 为准入数量。旧 `192Cw+336ΣCo`；新 `304Cw+76ΣNv+256(1+V)`。同容量单域从 `528N` 到 `380N`、两域从 `864N` 到 `456N`。Pine 历史 `N=2,069,874` 的排布估算分别是 1042.26→750.11 MiB、1705.52→900.14 MiB；Shadow/BLEND 条件性按实际域，不能假定三份旧副本。Query 启用时独立快照 304B/N，较旧 192B/N 增加 112B/N，增长与快照峰值必须额外入账。
+
+| 成本项 | 当前变更与边界 |
+|---|---|
+| Dispatch / draw | 原每执行 1 个 freeze；迁移后每域 admission + args 共 2 dispatch，静态无 derive；dirty 时加一次 derive。保原 packet 和 Draw，工作量随合法 cut。 |
+| Shader invocation / ALU | Admission 64 lane、二维 dispatch，组内 6 轮 rank scan，14 次工作组屏障、每组一次预约原子；每行访问 Render roots，accepted 才算 clip。派生每 dirty 行两套 cofactors。预计总 GPU 时间待测。 |
+| Buffer write / bandwidth | 每域旧固定 336N 写，变为 76Av、加控制头和冷 clear；`Av/N=0/0.5/1` 为 0/38/76 B 每成员写。World derive 另有 96D 写。阈值：原复制/派生和重复域节省必须大于 metadata、scan、map 与全部直接消费者的额外随机读取。 |
+| Buffer read / locality | 新 View 恢复查 World、局部 map、compact index 与 clip；多一个 storage binding，增加随机依赖。Root 数量、cache hit、寄存器、occupancy、实际流量 Unknown。Query gather 冷路径一次 dispatch，约 608B/成员读写，不再逐实例发 GPU copy。 |
+| Texture / sync / CPU | 算法保留原纹理采样；不新增本帧回读控制或私有 submit。上传每块有界，4B 退休 slot 代替上传全零行；相机控制写与现有编码税、CPU capacity proof 保留。 |
+
+### K. 已验证与未闭合项
+
+最终生产输入已做 `typecheck`、新鲜 `build:test`，48 项针对合同通过。真实 GPU：World/View（含两相机 Render 根准入、双 World scatter/abort/retry、完整 Query gather、退休 lineage 清理）、packet 两 topology、Surface 前端、ExecutionBins、AO temporal、VSM resident raster 与 VSM N3 通过。结果目录：[最小验证原件](../../.local/validation/reconstruction/phase1/closure-gather/)。临时错误与一次 Chrome `ERR_UNSAFE_PORT` 均留原件；重试相应条目通过。早期 `vsm-instance-semantics` 中另一次历史 cook fixture 命令失败，未重 Cook 或重复该项。
+
+第一次 Phase 1 试行未通过旧阶段门槛。未更新的历史 oracle/lab 引用（如 `view-geometry-c`、历史 S3 fixture、Bistro cost map）、完整生产 multi-view/透明/环境/GI 组合、GPU 容量/寿命上界、画质和配对净收益仍未闭合。新候选以本章 A～F 为准；不恢复原多 bank/CPU shadow/WorldOrdinal/compact 排程作为前置。
 
 
 ## 5. Phase 2：NativeSurface / Directional Lighting单次几何恢复
@@ -471,9 +573,9 @@ Weather Valley配置若可达，跑clear/low cloud/heavy cloud/local fog四profi
 **5A：列式输入和同事务原子发布。**
 
 1. 为每个RenderSource capture保完整Float64 ids、u32模型/flag与完整f32 root columns，lease冻结到候选commit/abort；用prototype目录共享primitive/default-node×local仿射、材质/几何引用与bounds。保公开Mesh/ModelInstance API进入同一producer。
-2. 用sourceOrdinal/placementIndex/prototypeIndex/WorldOrdinal/physicalSlot等typed列替换sourcePlacements中的逐行Placement/primitive对象与字符串复合key。数字复合身份保全部source/generation/safe-integer id，不把ID塞32bit。
+2. 用 sourceOrdinal/placementIndex/prototypeIndex/physicalSlot 等 typed 列替换 sourcePlacements 中的逐行 Placement/primitive 对象与字符串复合 key。数字复合身份保完整 source/generation/safe-integer id，Phase 1 不要求额外 WorldOrdinal。
 3. 原source delta与affected反向索引驱动RowStore更新；beginDelta/undo/journal acknowledgment继续唯一owner，禁止另造第二份“增量表”。material/model revision影响集合通过反向表定位，静态无变更保持early return。
-4. CPU以有界批次复用scratch计算真实root×prototype矩阵和motion；保shear/镜像/退化，不换TRS，不把2M矩阵全部再暂存一份。输出Phase1 World权威160B字段，96B GPU派生不做CPU shadow；记录packing busy/yield/wall。
+4. CPU 以有界批次复用 scratch 计算真实 root×prototype 矩阵和 motion；保 shear/镜像/退化，不换 TRS，不把 2M 矩阵全部再暂存一份。消费 Phase 1 的权威字段和 GPU dirty 派生合同，CPU shadow 是否缩小按本 Phase 独立算；记录 packing busy/yield/wall。
 5. 候选在cooperative yield、IO、PSO等待期间若source变代，应完整取消/重试；publication原子更换所有成员/Material/Geometry/World witness。旧候选资源最后reader fence后回收，不先写穿已发布CPU shadow或GPU地址。
 6. 删除旧sourcePlacements对象链和不再需要的clone/copyRecords分支，迁移其语义验证；完成5A独立CPU/RAM/真实GPU发布闭合后才进入5B。
 
@@ -648,4 +750,4 @@ Arch07～10及FSR/FrameGraph主体保留。只处理Phase0～6真实数据证实
 
 预计难度：Phase1与3最高，所有直接consumer/AS身份/银行/退休均需完整闭合；Phase4次高，端点接受域、不同传输方向和全域写最易错；Phase2代码面积较小但shader布局/寄存器风险高；Phase5偏CPU/RAM/异步事务，Phase6中等且可能没有DCE之外的净收益；Phase7有证据才启动。工期没有真实团队速度/driver测量依据，不编造日数。
 
-最终应采纳设计中可证明降低**整个Consumer链路**成本的单元。若高风险候选被数据否决，保完整成熟单链并据证据收缩采纳范围，绝不以切换完成率代替性能/质量结果。**设计初稿时仅新增两份文档；随后Phase 0已做§3所列诊断/工具改动。当前按用户要求停止测试并收敛为单Bistro/GTX1650 Ti记录，Phase 1未开始。Shader、实例ABI、资产和场景参数未改。**
+最终应采纳设计中有证据降低**整个 Consumer 链路**成本的单元。Phase 1 必须证明完整链路净改善超过噪声，不能以“只省容量且性能持平”验收。**Phase 0 已提交；Phase 1 按用户要求暂停并保存检查点，性能未通过、最新主树有已知WGSL失败。128B热行代表实验停止，不全量迁移，不进入Phase2。当前问题与重试以§4.G为准，后续先讨论再获授权。**

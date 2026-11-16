@@ -1,7 +1,8 @@
+import { viewInstanceBindingsWgsl } from "../gpu/ViewInstanceAbi.js";
 import { FOG_DENSITY_QUERY_WGSL } from "./fog.js";
 import { transparentReceiverBoundsWgsl } from "./transparent_receiver_bounds.js";
 import { GPU_INSTANCE_RECORD_WGSL } from "../gpu/GpuInstanceAbi.js";
-import { GPU_FRAME_INSTANCE_WGSL } from "../gpu/GpuFrameInstanceAbi.js";
+import { VIEW_INSTANCE_VALUE_WGSL } from "../gpu/ViewInstanceAbi.js";
 import { VIEW_GEOMETRY_WGSL } from "../gpu/ViewGeometryAbi.js";
 import {
   LIGHT_DATABASE_READ_CHUNK,
@@ -14,7 +15,7 @@ import { LOCAL_LIGHT_TYPES_WGSL } from "../gpu/GpuLocalLightWorkAbi.js";
 export const LOCAL_LIGHT_TRANSPARENT_OCCUPANCY_WGSL = /* wgsl */ `
 ${LOCAL_LIGHT_TYPES_WGSL}
 ${GPU_INSTANCE_RECORD_WGSL}
-${GPU_FRAME_INSTANCE_WGSL}
+${VIEW_INSTANCE_VALUE_WGSL}
 ${VIEW_GEOMETRY_WGSL}
 ${transparentReceiverBoundsWgsl(5)}
 struct WorkSettings {
@@ -24,7 +25,7 @@ struct WorkSettings {
 @group(0) @binding(0) var<uniform> parameters: LocalLightParameters;
 @group(0) @binding(1) var<uniform> settings: WorkSettings;
 @group(0) @binding(2) var<storage, read> work: ViewClusterQueueRead;
-@group(0) @binding(3) var<storage, read> instances: array<EEngineFrameInstanceRecord>;
+${viewInstanceBindingsWgsl("instances",0,3)}
 @group(0) @binding(4) var<storage, read_write> scratch: array<atomic<u32>>;
 @group(1) @binding(0) var<storage, read_write> receiver_dispatch: array<u32>;
 @compute @workgroup_size(1)
@@ -40,11 +41,11 @@ fn transparent_occupancy(@builtin(global_invocation_id) id: vec3u) {
   let slot = id.x + id.y * 65535u * 64u;
   if slot >= min(work.control.count, arrayLength(&work.refs)) { return; }
   let record = work.refs[slot];
-  if record.instance_slot >= arrayLength(&instances) { return; }
-  let instance = instances[record.instance_slot];
-  if instance.generation != work.control.generation { return; }
-  let transform = eengine_instance_current_object_to_world(instance.source);
-  let bound = transparent_receiver_bounds(record, instance.source);
+  if record.instance_slot >= view_instance_count() { return; }
+  if view_instance_generation(record.instance_slot) != work.control.generation { return; }
+  let instance = world_instance_source(record.instance_slot);
+  let transform = eengine_instance_current_object_to_world(instance);
+  let bound = transparent_receiver_bounds(record, instance);
   let local_center = (bound.low + bound.high) * 0.5;
   let local_radius = length((bound.high - bound.low) * 0.5);
   let center = (parameters.view * transform * vec4f(local_center, 1.0)).xyz;

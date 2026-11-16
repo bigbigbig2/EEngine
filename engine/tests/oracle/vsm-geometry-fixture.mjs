@@ -7,7 +7,8 @@ import {
 } from "../../.test-dist/render/vsm/VsmGeometryRaster.js";
 import { VSM_ATLAS_PAGE_CLEAR_WGSL } from "../../.test-dist/shaders/vsm_atlas_raster.js";
 import { ShadowMeshletBounds } from "../../.test-dist/render/ShadowMeshletBounds.js";
-import { GPU_FRAME_INSTANCE_STRIDE, GPU_FRAME_INSTANCE_OFFSETS } from "../../.test-dist/gpu/GpuFrameInstanceAbi.js";
+import { GPU_INSTANCE_RECORD_STRIDE } from "../../.test-dist/gpu/GpuInstanceAbi.js";
+import { packWorldViewFixture } from "./world-view-instance-fixture.mjs";
 import { RESIDENT_CLUSTER_WORDS } from "../../.test-dist/gpu/ResidentClusterAbi.js";
 import { VIEW_GEOMETRY_CONTROL_BYTES } from "../../.test-dist/gpu/ViewGeometryAbi.js";
 import { AppearanceGraphBuilder } from "../../.test-dist/material/AppearanceGraph.js";
@@ -243,9 +244,12 @@ fn native_material_evaluate(base:u32,inputs:NativeMaterialInputs)->array<f32,1>{
       payloadBytes.set([0, 1, 2, 3, 4, 5], 120);
       const bank = make(payloadWords.byteLength, storage, payloadWords);
       const banks = [bank, bank, bank, bank];
-      const frameInstance = new Float32Array(6 * GPU_FRAME_INSTANCE_STRIDE / 4),
+      const frameInstance = new Float32Array(6 * GPU_INSTANCE_RECORD_STRIDE / 4),
         instanceWords = new Uint32Array(frameInstance.buffer);
-      const instances = make(frameInstance.byteLength, storage, frameInstance);
+      const initial = packWorldViewFixture(frameInstance,7);
+      const world = make(initial.world.byteLength, storage, initial.world);
+
+      const instances = world;
       const sourceCapacity = 131;
       const workWords = new Uint32Array(VIEW_GEOMETRY_CONTROL_BYTES / 4 + sourceCapacity * 2);
       workWords.set([3, 0, 7]);
@@ -305,20 +309,16 @@ fn native_material_evaluate(base:u32,inputs:NativeMaterialInputs)->array<f32,1>{
         disjoint = false
       } = {}) => {
         for (let slot = 0; slot < 6; slot++) {
-          const base = slot * GPU_FRAME_INSTANCE_STRIDE / 4;
+          const base = slot * GPU_INSTANCE_RECORD_STRIDE / 4;
           instanceWords[base + 1] = slot % 3;
           instanceWords[base + 2] = 3 | (mask ? 8 : 0) | (mixedBins && slot % 2 ? 16 : 0);
           frameInstance.set([mirror ? -1 : 1, 0, 0, (mirror ? 1 : 0) + (offpage ? 100 : 0),
             0, 1, 0, 0, 0, 0, 1, 0], base + 16);
-          frameInstance.set([1, 0, 0, mirror ? -1 : 1], base + GPU_FRAME_INSTANCE_OFFSETS.normalX / 4);
-          frameInstance.set([0, 1, 0], base + GPU_FRAME_INSTANCE_OFFSETS.normalY / 4);
-          frameInstance.set([0, 0, 1, 0], base + GPU_FRAME_INSTANCE_OFFSETS.normalZ / 4);
-          instanceWords[base + GPU_FRAME_INSTANCE_OFFSETS.generation / 4] = 7;
         }
         for (let index = 0; index < sourceCount; index++) {
           const slot = mixedBins ? index % 6 : gradient ? 2 : mask ? 1 : 0;
           if (mixedBins) {
-            const at = slot * GPU_FRAME_INSTANCE_STRIDE / 4 + 2;
+            const at = slot * GPU_INSTANCE_RECORD_STRIDE / 4 + 2;
             instanceWords[at] = 3 | (index % 2 ? 16 : 0);
           }
           workWords.set([slot, 1], VIEW_GEOMETRY_CONTROL_BYTES / 4 + index * 2);
@@ -335,7 +335,7 @@ fn native_material_evaluate(base:u32,inputs:NativeMaterialInputs)->array<f32,1>{
         device.queue.writeBuffer(resident, 0, residentWords);
         device.queue.writeBuffer(work, 0, workWords);
         device.queue.writeBuffer(bank, 0, payloadWords);
-        device.queue.writeBuffer(instances, 0, frameInstance);
+        device.queue.writeBuffer(world, 0, packWorldViewFixture(frameInstance,7).world);
         const initialize = device.createCommandEncoder();
         initialize
           .beginRenderPass({

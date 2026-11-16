@@ -1,3 +1,4 @@
+import { worldInstanceReaderWgsl } from "../../../gpu/WorldInstanceAbi.js";
 import { PipelineCompilationQueue } from "../../../gpu/PipelineCompilationQueue.js";
 import { beginNativeComputePass } from "../../../devtools/NativeScopes.js";
 import type { GPUCommandContext } from "../../../framegraph/GPUCommandContext.js";
@@ -86,8 +87,7 @@ export class SurfelGiLifecycle {
       label: "SurfelGI/instance lifecycle",
       code: /* wgsl */ `
 ${GPU_INSTANCE_RECORD_WGSL}
-@group(0) @binding(0) var<storage, read> source: array<EEngineInstanceRecord>;
-@group(0) @binding(1) var<storage, read> identities: array<vec4u>;
+${worldInstanceReaderWgsl("source",0,0)}
 @group(0) @binding(2) var<storage, read> materials: array<u32>;
 @group(0) @binding(3) var<storage, read_write> current: array<u32>;
 @group(0) @binding(4) var<storage, read_write> previous: array<vec4u>;
@@ -97,14 +97,14 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
     return;
   }
   let at = id.x * 12u;
-  if (id.x >= arrayLength(&source) || id.x >= arrayLength(&identities)) {
+  if (id.x >= world_instance_count()) {
     for (var i = 0u; i < 12u; i++) {
       current[at + i] = 0u;
     }
     return;
   }
-  let instance = source[id.x];
-  let lineage = identities[id.x];
+  let instance = world_instance_source(id.x);
+  let lineage = world_instance_lineage(id.x);
   let affine =
       array<vec4u, 3>(bitcast<vec4u>(instance.current_affine_0), bitcast<vec4u>(instance.current_affine_1),
                       bitcast<vec4u>(instance.current_affine_2));
@@ -169,17 +169,16 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
     let binding = this.groups.find(
       (value) =>
         value.source === source.instances &&
-        value.identity === source.identities &&
         value.material === material
     );
     if (binding === undefined) {
       const group = this.device.createBindGroup({
         layout: this.pipeline.getBindGroupLayout(0),
-        entries: [source.instances, source.identities, material, this.buffer, this.previous].map(
-          (buffer, binding) => ({ binding, resource: { buffer } })
+        entries: [[0,source.instances],[2,material],[3,this.buffer],[4,this.previous]].map(
+          ([binding,buffer]) => ({binding:binding as number,resource:{buffer:buffer as GPUBuffer}})
         )
       });
-      binding = { source: source.instances, identity: source.identities, material, group };
+      binding = { source: source.instances, identity: source.instances, material, group };
       if (this.groups.length === 4) this.groups.shift();
       this.groups.push(binding);
     }

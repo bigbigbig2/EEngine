@@ -12,6 +12,7 @@ import {
   GPU_INSTANCE_RECORD_STRIDE,
   GPU_INSTANCE_RECORD_OFFSETS
 } from "../../.test-dist/gpu/GpuInstanceAbi.js";
+import { WORLD_INSTANCE_STRIDE, WORLD_INSTANCE_HEADER_BYTES } from "../../.test-dist/gpu/WorldInstanceAbi.js";
 
 const identity = [1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1];
 const check = (value, message) => {
@@ -188,7 +189,7 @@ export async function runSourcePublicationGpu(device) {
       const encoder = device.createCommandEncoder();
       encoder.copyBufferToBuffer(
         buffers.instances,
-        original[30_000] * GPU_INSTANCE_RECORD_STRIDE,
+        WORLD_INSTANCE_HEADER_BYTES + original[30_000] * WORLD_INSTANCE_STRIDE,
         read,
         0,
         GPU_INSTANCE_RECORD_STRIDE

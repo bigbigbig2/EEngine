@@ -1,3 +1,14 @@
+import {
+  worldInstanceLayout,
+  WORLD_INSTANCE_STRIDE,
+  WORLD_INSTANCE_BOUNDS_STRIDE,
+  WORLD_INSTANCE_HEADER_BYTES
+} from "./WorldInstanceAbi.js";
+import {
+  registerWorldInstanceArena,
+  worldInstanceArenaLayout,
+  WorldInstanceDerive
+} from "./WorldInstanceArena.js";
 import { InstanceSlotTable } from "./InstanceSlotTable.js";
 import { geometryInstanceDelta } from "./GeometrySceneDelta.js";
 import { DEFAULT_INSTANCE_SHADOW_FLAGS } from "../core/InstanceShadowSemantics.js";
@@ -110,6 +121,8 @@ export interface GpuSceneCommand {
   readonly device: GPUDevice;
   readonly closed?: boolean;
   readonly gpuDone: Promise<void>;
+  allocateTransientBuffer(usage: GPUBufferUsageFlags, size: number): GPUBuffer;
+  beginComputePass(descriptor: GPUComputePassDescriptor, nativeScope?: number): GPUComputePassEncoder;
   observeSubmission(observer: CommandSubmissionObserver): void;
   copyBufferToBuffer(
     source: GPUBuffer,
@@ -134,8 +147,8 @@ export interface GpuSceneBindings {
   /** Changes after a committed instance/content mutation. */
   readonly contentRevision: number;
   readonly instances: GPUBuffer;
-  /** Exact set/local slot lineage, 16B per physical instance, same publication. */
-  readonly identities: GPUBuffer;
+  /** Full lineage is embedded in World facts; no separate GPU identity table. */
+  readonly worldStride: number;
   readonly recordStride: number;
   readonly highWaterCount: number;
   readonly activeCount: number;
@@ -206,14 +219,7 @@ export interface GpuSceneEvidence {
   readonly releaseCount: number;
   readonly privateSubmitCount: 0;
   readonly pendingMutation:
-    | "instantiate"
-    | "append"
-    | "patch"
-    | "remove"
-    | "release"
-    | "replace"
-    | "reconcile"
-    | null;
+    "instantiate" | "append" | "patch" | "remove" | "release" | "replace" | "reconcile" | null;
   readonly lastPatch: InstancePatchResult | null;
 }
 
@@ -256,8 +262,6 @@ interface HandleRuntimeState {
 interface BufferReplacement {
   readonly previous: GPUBuffer;
   readonly next: GPUBuffer;
-  readonly previousIdentity: GPUBuffer;
-  readonly nextIdentity: GPUBuffer;
 }
 
 interface MutationUpload {
@@ -282,7 +286,9 @@ export const INSTANCE_SOURCE_FLAGS = GPU_INSTANCE_FLAGS;
 export class GpuScene {
   private readonly motionScratch = createGpuInstanceMotionScratch();
   private buffer: GPUBuffer;
-  private identityBuffer: GPUBuffer;
+  private readonly derive: WorldInstanceDerive;
+  private readonly dirtyWorldSlots = new Set<number>();
+  private readonly derivedCommands = new WeakSet<object>();
   private readonly slots: SlotState[] = [{ generation: 0 }];
   private readonly freeSlots: number[] = [];
   private readonly physical: InstanceSlotTable;
@@ -306,7 +312,6 @@ export class GpuScene {
   private mutationSerial = 0;
   private pendingReplacement: BufferReplacement | null = null;
   private publishedCursorCount = 0;
-  private logicalBytes = 0;
   private cpuShadowBytes = 0;
   private retiringBytes = 0;
   private peakAllocatedBytes = 0;
@@ -344,15 +349,15 @@ export class GpuScene {
     private readonly assets: GpuAssetStore,
     private readonly resourceAccounting?: ResourceAccounting
   ) {
-    this.physical = new InstanceSlotTable(Math.floor(this.storageLimit() / GPU_INSTANCE_RECORD_STRIDE));
-    this.buffer = this.createZeroBuffer("GpuScene/instances/fallback", GPU_INSTANCE_RECORD_STRIDE);
-    try {
-      this.identityBuffer = this.createZeroBuffer("GpuScene/identity/fallback", GPU_INSTANCE_IDENTITY_STRIDE);
-    } catch (cause) {
-      this.destroyBuffer(this.buffer);
-      throw cause;
-    }
-    this.peakAllocatedBytes = this.buffer.size + this.identityBuffer.size;
+    this.derive = new WorldInstanceDerive(device);
+    this.physical = new InstanceSlotTable(
+      Math.floor(
+        (this.storageLimit() - WORLD_INSTANCE_HEADER_BYTES) /
+          (WORLD_INSTANCE_STRIDE + WORLD_INSTANCE_BOUNDS_STRIDE)
+      )
+    );
+    this.buffer = this.createWorldBuffer(1);
+    this.peakAllocatedBytes = this.buffer.size;
     void device.lost.then(() => {
       this.deviceLost = true;
     });
@@ -371,7 +376,7 @@ export class GpuScene {
       reservation = this.physical.reserve(source.count);
       const requiredCount = this.physical.evidence().highWater;
       this.assertCapacity(requiredCount);
-      if (requiredCount * GPU_INSTANCE_RECORD_STRIDE > this.buffer.size) {
+      if (requiredCount > worldInstanceArenaLayout(this.buffer).capacity) {
         replacement = this.grow(requiredCount, command);
       }
       reusedSlot = this.freeSlots.length > 0;
@@ -408,7 +413,7 @@ export class GpuScene {
       );
       const identityCalls = this.writeIdentities(
         command,
-        replacement?.nextIdentity ?? this.identityBuffer,
+        replacement?.next ?? this.buffer,
         reservation.slots,
         reservation.generations,
         slot,
@@ -427,14 +432,16 @@ export class GpuScene {
           entry.state = "resident";
           this.instanceSetCount++;
           this.activeInstanceCount += entry.count;
-          this.logicalBytes += records.byteLength;
           this.cpuShadowBytes += records.byteLength + entry.count * 12;
           this.bulkInstantiateCount++;
           this.bulkInstanceCount += entry.count;
           this.commitUpload({
             calls: recordCalls + identityCalls + Number(source.count > 0),
             sourceBytes: records.byteLength + entry.count * 20,
-            uploadedBytes: records.byteLength + entry.count * 20
+            uploadedBytes:
+              this.scatterUploadBytes(entry.count, GPU_INSTANCE_RECORD_STRIDE + 4) +
+              this.scatterUploadBytes(entry.count, GPU_INSTANCE_IDENTITY_STRIDE + 4) +
+              entry.count * 4
           });
           if (growth !== null) {
             this.commitReplacement(growth);
@@ -500,7 +507,7 @@ export class GpuScene {
       const appended = this.packSource(source);
       reservation = this.physical.reserve(source.count);
       const requiredCount = this.physical.evidence().highWater;
-      if (requiredCount * GPU_INSTANCE_RECORD_STRIDE > this.buffer.size) {
+      if (requiredCount > worldInstanceArenaLayout(this.buffer).capacity) {
         replacement = this.grow(requiredCount, command);
       }
       this.stampPhysicalGenerations(appended, reservation.generations);
@@ -514,7 +521,8 @@ export class GpuScene {
         const next = previousMaterialHandles[index]!;
         if (view.getUint32(offset, true) !== next) {
           view.setUint32(offset, next, true);
-          command.writeBuffer(
+          this.writeWorldSource(
+            command,
             target,
             entry.physicalSlots[index]! * GPU_INSTANCE_RECORD_STRIDE +
               GPU_INSTANCE_RECORD_OFFSETS.material_handle,
@@ -534,7 +542,7 @@ export class GpuScene {
       );
       const identityCalls = this.writeIdentities(
         command,
-        replacement?.nextIdentity ?? this.identityBuffer,
+        replacement?.next ?? this.buffer,
         reservation.slots,
         reservation.generations,
         entry.slot,
@@ -577,7 +585,6 @@ export class GpuScene {
           this.slots[previous.slot]!.entry = nextEntry;
           this.candidateDomain = null;
           this.activeInstanceCount += source.count;
-          this.logicalBytes += appended.byteLength;
           const uploadBytes =
             appended.byteLength +
             source.count * GPU_INSTANCE_IDENTITY_STRIDE +
@@ -586,7 +593,11 @@ export class GpuScene {
           this.commitUpload({
             calls: recordCalls + identityCalls + 1 + remapCount,
             sourceBytes: uploadBytes,
-            uploadedBytes: uploadBytes
+            uploadedBytes:
+              this.scatterUploadBytes(source.count, GPU_INSTANCE_RECORD_STRIDE + 4) +
+              this.scatterUploadBytes(source.count, GPU_INSTANCE_IDENTITY_STRIDE + 4) +
+              physicalSlots.byteLength +
+              remapCount * 4
           });
           this.cpuShadowBytes +=
             bytes.byteLength +
@@ -754,7 +765,7 @@ export class GpuScene {
       reservation = this.physical.reserve(addedCount);
       const requiredCount = this.physical.evidence().highWater;
       this.assertCapacity(requiredCount);
-      if (requiredCount * GPU_INSTANCE_RECORD_STRIDE > this.buffer.size) {
+      if (requiredCount > worldInstanceArenaLayout(this.buffer).capacity) {
         replacement = this.grow(requiredCount, command);
       }
       const view = new DataView(bytes.buffer);
@@ -893,7 +904,7 @@ export class GpuScene {
           (index) => index >= previous!.count || physicalSlots[index] !== metadata.get(index)![0]
         );
         dirtySlots.sort((left, right) => left - right);
-        for (let ordinal = 0; ordinal < dirtySlots.length; ) {
+        for (let ordinal = 0; ordinal < dirtySlots.length;) {
           const first = dirtySlots[ordinal++]!;
           let end = first + 1;
           while (ordinal < dirtySlots.length && dirtySlots[ordinal] === end) {
@@ -938,28 +949,21 @@ export class GpuScene {
         changedSlots,
         GPU_INSTANCE_RECORD_STRIDE
       );
-      uploadedBytes += changedBytes.byteLength;
+      uploadedBytes += this.scatterUploadBytes(changedSlots.length, GPU_INSTANCE_RECORD_STRIDE + 4);
       calls += this.writeIdentities(
         command,
-        replacement?.nextIdentity ?? this.identityBuffer,
+        replacement?.next ?? this.buffer,
         reservation.slots,
         reservation.generations,
         previous.slot,
         previous.generation,
         previous.nextLocalId
       );
-      uploadedBytes += addedCount * GPU_INSTANCE_IDENTITY_STRIDE;
+      uploadedBytes += this.scatterUploadBytes(addedCount, GPU_INSTANCE_IDENTITY_STRIDE + 4);
       const removed = Uint32Array.from(removedSlots);
       const removedLifetimes = Uint32Array.from(removedGenerations);
-      const zero = new Uint8Array(removed.length * GPU_INSTANCE_RECORD_STRIDE);
-      calls += this.writeScatteredRecords(
-        command,
-        target,
-        zero,
-        removed.slice().sort(),
-        GPU_INSTANCE_RECORD_STRIDE
-      );
-      uploadedBytes += zero.byteLength;
+      calls += this.clearWorldRows(command, target, removed);
+      uploadedBytes += this.scatterUploadBytes(removed.length, 4);
       const next: InstanceSetEntry = {
         ...previous,
         bytes,
@@ -985,7 +989,6 @@ export class GpuScene {
           this.slots[old.slot]!.entry = next;
           this.candidateDomain = null;
           this.activeInstanceCount += next.count - old.count;
-          this.logicalBytes += (next.count - old.count) * GPU_INSTANCE_RECORD_STRIDE;
           this.cpuShadowBytes +=
             next.bytes.byteLength + metadataBytes(next) - old.bytes.byteLength - metadataBytes(old);
           if (next.activeSlots !== old.activeSlots) {
@@ -1274,9 +1277,10 @@ export class GpuScene {
           [GPU_INSTANCE_RECORD_OFFSETS.debug_id, 4, staticPatch!.debugIds !== undefined]
         ];
         for (const [fieldOffset, byteLength, enabled] of writes) {
-          if (!enabled) continue;
+          if (!enabled || fieldOffset === GPU_INSTANCE_RECORD_OFFSETS.bounds_sphere) continue;
           const localByteOffset = localIndex * GPU_INSTANCE_RECORD_STRIDE + fieldOffset;
-          command.writeBuffer(
+          this.writeWorldSource(
+            command,
             this.buffer,
             entry.physicalSlots[localIndex]! * GPU_INSTANCE_RECORD_STRIDE + fieldOffset,
             entry.bytes.buffer,
@@ -1290,32 +1294,28 @@ export class GpuScene {
         }
       }
       let transformUploadedBytes = 0;
-      for (let first = 0; first < transformOrders.length; ) {
-        const localIndex = transformIndices![transformOrders[first]!]!;
-        const firstSlot = entry.physicalSlots[localIndex]!;
-        let end = first + 1;
-        while (end < transformOrders.length && end - first < TRANSFORM_UPLOAD_RECORDS) {
-          const at = transformIndices![transformOrders[end]!]!;
-          if (at !== localIndex + end - first || entry.physicalSlots[at] !== firstSlot + end - first) {
-            break;
-          }
-          end++;
+      const cpuWords = new Uint32Array(
+        entry.bytes.buffer,
+        entry.bytes.byteOffset,
+        entry.bytes.byteLength / 4
+      );
+      for (let first = 0; first < transformOrders.length; first += TRANSFORM_UPLOAD_RECORDS) {
+        const end = Math.min(transformOrders.length, first + TRANSFORM_UPLOAD_RECORDS);
+        const data = new Uint32Array(4 + (end - first) * 27);
+        data.set([end - first, 2]);
+        for (let index = first; index < end; index++) {
+          const ordinal = transformIndices![transformOrders[index]!]!;
+          const slot = entry.physicalSlots[ordinal]!;
+          const source =
+            ordinal * (GPU_INSTANCE_RECORD_STRIDE / 4) + GPU_INSTANCE_RECORD_OFFSETS.current_affine / 4;
+          const destination = 4 + (index - first) * 27;
+          data[destination] = slot;
+          data.set(cpuWords.subarray(source, source + 26), destination + 1);
+          this.dirtyWorldSlots.add(slot);
         }
-        // The CPU mirror owns every byte of these live records. Include the
-        // intervening static fields only within a fully patched contiguous run;
-        // neither neighboring instances nor their lineage are uploaded.
-        const dynamicOffset = GPU_INSTANCE_RECORD_OFFSETS.current_affine;
-        const byteLength = (end - first - 1) * GPU_INSTANCE_RECORD_STRIDE + GPU_INSTANCE_DYNAMIC_RECORD_STRIDE;
-        command.writeBuffer(
-          this.buffer,
-          firstSlot * GPU_INSTANCE_RECORD_STRIDE + dynamicOffset,
-          entry.bytes.buffer,
-          entry.bytes.byteOffset + localIndex * GPU_INSTANCE_RECORD_STRIDE + dynamicOffset,
-          byteLength
-        );
-        transformUploadedBytes += byteLength;
+        this.derive.scatter(command, this.buffer, data);
+        transformUploadedBytes += data.byteLength;
         uploadCalls++;
-        first = end;
       }
       if (transformUploadedBytes) {
         recordGpuQueueUpload(this.device.queue, "GpuScene/patch-transform", transformUploadedBytes);
@@ -1326,7 +1326,8 @@ export class GpuScene {
         const byteLength = materialFlags === undefined ? 4 : 8;
         const localByteOffset =
           localIndex * GPU_INSTANCE_RECORD_STRIDE + GPU_INSTANCE_RECORD_OFFSETS.material_handle;
-        command.writeBuffer(
+        this.writeWorldSource(
+          command,
           this.buffer,
           entry.physicalSlots[localIndex]! * GPU_INSTANCE_RECORD_STRIDE +
             GPU_INSTANCE_RECORD_OFFSETS.material_handle,
@@ -1341,7 +1342,8 @@ export class GpuScene {
       for (const order of visibilityOrders) {
         const localIndex = visibilityPatch!.indices[order]!;
         const localByteOffset = localIndex * GPU_INSTANCE_RECORD_STRIDE + GPU_INSTANCE_RECORD_OFFSETS.flags;
-        command.writeBuffer(
+        this.writeWorldSource(
+          command,
           this.buffer,
           entry.physicalSlots[localIndex]! * GPU_INSTANCE_RECORD_STRIDE + GPU_INSTANCE_RECORD_OFFSETS.flags,
           entry.bytes.buffer,
@@ -1490,14 +1492,7 @@ export class GpuScene {
         changedIndices,
         4
       );
-      const zero = new Uint8Array(selected.length * GPU_INSTANCE_RECORD_STRIDE);
-      const clearCalls = this.writeScatteredRecords(
-        command,
-        this.buffer,
-        zero,
-        removedSlots.slice().sort(),
-        GPU_INSTANCE_RECORD_STRIDE
-      );
+      const clearCalls = this.clearWorldRows(command, this.buffer, removedSlots);
       this.candidateDomain = {
         handle,
         activeSlots: entry.activeSlots,
@@ -1517,12 +1512,10 @@ export class GpuScene {
           this.candidateDomain = null;
           this.pendingMutation = null;
           this.activeInstanceCount -= selected.length;
-          this.logicalBytes -= zero.byteLength;
-          const uploadBytes = zero.byteLength + changedValues.byteLength;
           this.commitUpload({
             calls: activeCalls + clearCalls,
-            sourceBytes: uploadBytes,
-            uploadedBytes: uploadBytes
+            sourceBytes: removedSlots.byteLength + changedValues.byteLength,
+            uploadedBytes: this.scatterUploadBytes(removedSlots.length, 4) + changedValues.byteLength
           });
           this.contentRevision++;
           void this.physical.retire(removedSlots, removedGenerations, command.gpuDone).then(
@@ -1554,16 +1547,9 @@ export class GpuScene {
       const entry = this.requireEntry(handle, "resident");
       this.pendingReleaseEntry = entry;
       entry.state = "pending-release";
-      const zero = new Uint8Array(entry.count * GPU_INSTANCE_RECORD_STRIDE);
       const physicalSlots = entry.physicalSlots.subarray(0, entry.count);
       const physicalGenerations = entry.physicalGenerations.subarray(0, entry.count);
-      const clearCalls = this.writeScatteredRecords(
-        command,
-        this.buffer,
-        zero,
-        physicalSlots,
-        GPU_INSTANCE_RECORD_STRIDE
-      );
+      const clearCalls = this.clearWorldRows(command, this.buffer, physicalSlots);
       command.observeSubmission({
         submitted: (fence) => {
           void fence.catch(() => {
@@ -1577,11 +1563,10 @@ export class GpuScene {
           if (entry.generation < U32_MAX) this.freeSlots.push(entry.slot);
           this.instanceSetCount--;
           this.activeInstanceCount -= entry.count;
-          this.logicalBytes -= zero.byteLength;
           this.commitUpload({
             calls: clearCalls,
-            sourceBytes: zero.byteLength,
-            uploadedBytes: zero.byteLength
+            sourceBytes: physicalSlots.byteLength,
+            uploadedBytes: this.scatterUploadBytes(entry.count, 4)
           });
           this.cpuShadowBytes -= entry.bytes.byteLength + metadataBytes(entry);
           this.releaseCount++;
@@ -1621,8 +1606,8 @@ export class GpuScene {
       resourceEpoch: this.resourceEpoch,
       contentRevision: this.contentRevision,
       instances: this.buffer,
-      identities: this.identityBuffer,
-      recordStride: GPU_INSTANCE_RECORD_STRIDE,
+      worldStride: WORLD_INSTANCE_STRIDE,
+      recordStride: WORLD_INSTANCE_STRIDE,
       highWaterCount: this.publishedCursorCount,
       activeCount: this.activeInstanceCount
     });
@@ -1645,9 +1630,6 @@ export class GpuScene {
     return Object.freeze({
       ...published,
       instances: pending ? (this.pendingReplacement?.next ?? this.buffer) : this.buffer,
-      identities: pending
-        ? (this.pendingReplacement?.nextIdentity ?? this.identityBuffer)
-        : this.identityBuffer,
       highWaterCount: pending ? this.physical.evidence().highWater : this.publishedCursorCount,
       mutationSerial: this.mutationSerial
     });
@@ -1717,11 +1699,22 @@ export class GpuScene {
 
   /** Structural CPU metadata only. Used to build a frame-stable traversal
    * capacity plan; camera movement never calls this iterator. */
-  *geometryTraversalMembers(handle: InstanceSetHandle): IterableIterator<Readonly<{
-    instance: number; geometry: number; ordinal: number;
-  }>> {
-    const entry = this.requireEntry(handle, "pending", "resident", "pending-patch",
-      "pending-append", "pending-remove", "pending-reconcile");
+  *geometryTraversalMembers(handle: InstanceSetHandle): IterableIterator<
+    Readonly<{
+      instance: number;
+      geometry: number;
+      ordinal: number;
+    }>
+  > {
+    const entry = this.requireEntry(
+      handle,
+      "pending",
+      "resident",
+      "pending-patch",
+      "pending-append",
+      "pending-remove",
+      "pending-reconcile"
+    );
     const domain = this.candidateDomain?.handle === handle ? this.candidateDomain : entry;
     const count = domain === entry ? entry.count : domain.physicalSlots.length;
     const view = new DataView(domain.bytes.buffer, domain.bytes.byteOffset, domain.bytes.byteLength);
@@ -1731,8 +1724,11 @@ export class GpuScene {
       // Inactive members can become active by a flags-only delta. Their seed
       // remains in the certificate; the GPU tests current flags each frame.
       if ((flags & GPU_INSTANCE_FLAGS.GeometryPending) !== 0) continue;
-      yield { instance: domain.physicalSlots[index]!, ordinal: index,
-        geometry: view.getUint32(at + GPU_INSTANCE_RECORD_OFFSETS.geometry_record_index, true) };
+      yield {
+        instance: domain.physicalSlots[index]!,
+        ordinal: index,
+        geometry: view.getUint32(at + GPU_INSTANCE_RECORD_OFFSETS.geometry_record_index, true)
+      };
     }
   }
 
@@ -1740,8 +1736,15 @@ export class GpuScene {
    * and no CPU LOD/occlusion decision. Pending patches are rolled back by their
    * existing command transaction; callers must not retain this across frames. */
   geometryTraversalRecords(handle: InstanceSetHandle): DataView {
-    const entry = this.requireEntry(handle, "pending", "resident", "pending-patch",
-      "pending-append", "pending-remove", "pending-reconcile");
+    const entry = this.requireEntry(
+      handle,
+      "pending",
+      "resident",
+      "pending-patch",
+      "pending-append",
+      "pending-remove",
+      "pending-reconcile"
+    );
     const domain = this.candidateDomain?.handle === handle ? this.candidateDomain : entry;
     return new DataView(domain.bytes.buffer, domain.bytes.byteOffset, domain.bytes.byteLength);
   }
@@ -1812,22 +1815,22 @@ export class GpuScene {
     return Object.freeze({
       schemaVersion: 2,
       abiVersion: GPU_INSTANCE_ABI_VERSION,
-      recordStride: GPU_INSTANCE_RECORD_STRIDE,
+      recordStride: WORLD_INSTANCE_STRIDE,
       staticRecordStride: GPU_INSTANCE_STATIC_RECORD_STRIDE,
       dynamicRecordStride: GPU_INSTANCE_DYNAMIC_RECORD_STRIDE,
       instanceSetCount: this.instanceSetCount,
       activeInstanceCount: this.activeInstanceCount,
       highWaterInstanceCount: highWater,
-      logicalBytes: this.logicalBytes,
-      residentBytes: highWater * GPU_INSTANCE_RECORD_STRIDE,
+      logicalBytes: this.activeInstanceCount * (WORLD_INSTANCE_STRIDE + WORLD_INSTANCE_BOUNDS_STRIDE),
+      residentBytes: highWater * (WORLD_INSTANCE_STRIDE + WORLD_INSTANCE_BOUNDS_STRIDE),
       allocatedBytes: allBufferBytes - this.retiringBytes,
       retiringBytes: this.retiringBytes,
       peakAllocatedBytes: this.peakAllocatedBytes,
-      identityAllocatedBytes: this.destroyed ? 0 : this.identityBuffer.size,
-      identityResidentBytes: highWater * GPU_INSTANCE_IDENTITY_STRIDE,
+      identityAllocatedBytes: 0,
+      identityResidentBytes: 0,
       activeSlotBytes,
       cpuAllocatorBytes: physical.cpuBytes,
-      reclaimableBytes: physical.free * GPU_INSTANCE_RECORD_STRIDE,
+      reclaimableBytes: physical.free * (WORLD_INSTANCE_STRIDE + WORLD_INSTANCE_BOUNDS_STRIDE),
       cpuShadowBytes: this.cpuShadowBytes + physical.cpuBytes,
       cpuStaticShadowBytes:
         (shadowRecordBytes / GPU_INSTANCE_RECORD_STRIDE) * GPU_INSTANCE_STATIC_RECORD_STRIDE,
@@ -1907,7 +1910,6 @@ export class GpuScene {
     this.activeInstanceCount = 0;
     this.instanceSetCount = 0;
     this.cpuShadowBytes = 0;
-    this.logicalBytes = 0;
     this.retiringBytes = 0;
   }
 
@@ -2123,18 +2125,40 @@ export class GpuScene {
     stride: number
   ): number {
     let calls = 0;
-    for (let first = 0; first < slots.length; ) {
-      let end = first + 1;
-      while (end < slots.length && slots[end] === slots[end - 1]! + 1) end++;
-      command.writeBuffer(
-        target,
-        slots[first]! * stride,
-        bytes.buffer as ArrayBuffer,
-        bytes.byteOffset + first * stride,
-        (end - first) * stride
-      );
-      calls++;
-      first = end;
+    if (worldArenasHas(target)) {
+      for (let first = 0; first < slots.length;) {
+        const end = Math.min(slots.length, first + TRANSFORM_UPLOAD_RECORDS);
+        const width = GPU_INSTANCE_RECORD_STRIDE / 4 + 1;
+        const data = new Uint32Array(4 + (end - first) * width);
+        data[0] = end - first;
+        const input = new Uint32Array(bytes.buffer, bytes.byteOffset, bytes.byteLength / 4);
+        for (let row = first; row < end; row++) {
+          const at = 4 + (row - first) * width;
+          data[at] = slots[row]!;
+          data.set(input.subarray(row * (stride / 4), (row + 1) * (stride / 4)), at + 1);
+          this.dirtyWorldSlots.add(slots[row]!);
+        }
+        this.derive.scatter(command, target, data);
+        this.observeWorldMutation(command);
+        calls++;
+        first = end;
+      }
+    } else {
+      for (let first = 0; first < slots.length;) {
+        let end = first + 1;
+        while (end < slots.length && slots[end] === slots[end - 1]! + 1) {
+          end++;
+        }
+        command.writeBuffer(
+          target,
+          slots[first]! * stride,
+          bytes.buffer as ArrayBuffer,
+          bytes.byteOffset + first * stride,
+          (end - first) * stride
+        );
+        calls++;
+        first = end;
+      }
     }
     recordGpuQueueUpload(this.device.queue, "GpuScene/records", bytes.byteLength);
     return calls;
@@ -2149,17 +2173,155 @@ export class GpuScene {
     generation: number,
     local: number
   ): number {
-    const words = new Uint32Array(slots.length * 4);
-    for (let index = 0; index < slots.length; index++) {
-      words.set([set, generations[index]!, local + index, generation], index * 4);
+    let calls = 0;
+    for (let first = 0; first < slots.length; first += TRANSFORM_UPLOAD_RECORDS) {
+      const end = Math.min(slots.length, first + TRANSFORM_UPLOAD_RECORDS);
+      const words = new Uint32Array(4 + (end - first) * 5);
+      words[0] = end - first;
+      words[1] = 1;
+      for (let row = first; row < end; row++) {
+        words.set([slots[row]!, set, generations[row]!, local + row, generation], 4 + (row - first) * 5);
+      }
+      this.derive.scatter(command, target, words);
+      calls++;
     }
-    return this.writeScatteredRecords(
-      command,
-      target,
-      new Uint8Array(words.buffer),
-      slots,
-      GPU_INSTANCE_IDENTITY_STRIDE
-    );
+    return calls;
+  }
+
+  private scatterUploadBytes(count: number, rowBytes: number): number {
+    return count * rowBytes + Math.ceil(count / TRANSFORM_UPLOAD_RECORDS) * 16;
+  }
+
+  private clearWorldRows(command: GpuSceneCommand, target: GPUBuffer, slots: Uint32Array): number {
+    let calls = 0;
+    for (let first = 0; first < slots.length; first += TRANSFORM_UPLOAD_RECORDS) {
+      const end = Math.min(slots.length, first + TRANSFORM_UPLOAD_RECORDS);
+      const data = new Uint32Array(4 + end - first);
+      data.set([end - first, 4]);
+      data.set(slots.subarray(first, end), 4);
+      this.derive.scatter(command, target, data);
+      calls++;
+    }
+    return calls;
+  }
+
+  /** Translate authoritative CPU fields into World facts, never upload derived cofactors. */
+  private writeWorldSource(
+    command: GPUCommandContext | GpuSceneCommand,
+    target: GPUBuffer,
+    logicalOffset: number,
+    source: ArrayBuffer,
+    sourceOffset: number,
+    byteLength: number
+  ): void {
+    const layout = worldInstanceArenaLayout(target);
+    const bytes = new Uint8Array(source, sourceOffset, byteLength);
+    // Source ABI is CPU/query value packing only; no 176B GPU source allocation survives.
+    for (let cursor = 0; cursor < byteLength;) {
+      const logical = logicalOffset + cursor;
+      const slot = Math.floor(logical / GPU_INSTANCE_RECORD_STRIDE);
+      const offset = logical % GPU_INSTANCE_RECORD_STRIDE;
+      let count = Math.min(byteLength - cursor, GPU_INSTANCE_RECORD_STRIDE - offset);
+      const base = layout.recordsOffset + slot * WORLD_INSTANCE_STRIDE;
+      let destination: number;
+      if (offset < 16) {
+        destination = base + offset;
+        count = Math.min(count, 16 - offset);
+      } else if (offset < 32) {
+        cursor += Math.min(count, 32 - offset);
+        continue;
+      } else if (offset < 44) {
+        destination = layout.boundsOffset + slot * WORLD_INSTANCE_BOUNDS_STRIDE + offset - 32;
+        count = Math.min(count, 44 - offset);
+      } else if (offset < 48) {
+        destination = base + 16 + offset - 44;
+        count = Math.min(count, 48 - offset);
+      } else if (offset < 64) {
+        destination = layout.boundsOffset + slot * WORLD_INSTANCE_BOUNDS_STRIDE + offset - 32;
+        count = Math.min(count, 64 - offset);
+      } else if (offset < 160) {
+        destination = base + offset;
+        count = Math.min(count, 160 - offset);
+      } else if (offset < 164) {
+        destination = base + 20 + offset - 160;
+        count = Math.min(count, 164 - offset);
+      } else if (offset < 168) {
+        destination = base + 32 + offset - 164;
+        count = Math.min(count, 168 - offset);
+      } else if (offset < 172) {
+        destination = base + 24 + offset - 168;
+        count = Math.min(count, 172 - offset);
+      } else {
+        destination = base + 28 + offset - 172;
+      }
+      command.writeBuffer(target, destination, bytes.buffer as ArrayBuffer, bytes.byteOffset + cursor, count);
+      if (offset < 160 && offset + count > 64) {
+        this.dirtyWorldSlots.add(slot);
+      }
+      cursor += count;
+    }
+    this.observeWorldMutation(command);
+  }
+
+  private observeWorldMutation(command: GPUCommandContext | GpuSceneCommand): void {
+    if (!this.derivedCommands.has(command)) {
+      this.derivedCommands.add(command);
+      command.observeSubmission({
+        submitted: () => {},
+        aborted: () => {},
+        failed: () => {
+          this.poisoned = true;
+        }
+      });
+    }
+  }
+
+  /** Called before any World consumer, in the caller's ordinary command. */
+  encodeQuerySnapshot(command: GPUCommandContext, target: GPUBuffer, slots: GPUBuffer, count: number): void {
+    this.derive.gather(command, this.queryBindings(command).instances, slots, target, count);
+  }
+
+  /** Called before any World consumer, in the caller's ordinary command. */
+  encodeDerived(command: GPUCommandContext): void {
+    if (this.dirtyWorldSlots.size === 0) {
+      return;
+    }
+    const target = this.pendingReplacement?.next ?? this.buffer;
+    const capacity = worldInstanceArenaLayout(target).capacity;
+    const dirty = [...this.dirtyWorldSlots].filter((slot) => slot < capacity);
+    this.derive.encode(command, target, dirty);
+    this.dirtyWorldSlots.clear();
+    command.observeSubmission({
+      submitted: () => {},
+      aborted: () => {
+        for (const slot of dirty) {
+          this.dirtyWorldSlots.add(slot);
+        }
+      },
+      failed: () => {
+        this.poisoned = true;
+      }
+    });
+  }
+
+  private createWorldBuffer(capacity: number): GPUBuffer {
+    const layout = worldInstanceLayout(capacity);
+    if (layout.bytes > this.storageLimit()) {
+      throw new RangeError("Complete World facts arena exceeds device binding limit");
+    }
+    const buffer = this.createBuffer({
+      label: "GpuScene/World facts and bounds",
+      size: layout.bytes,
+      usage: STORAGE_USAGE,
+      mappedAtCreation: true
+    });
+    const words = new Uint32Array(buffer.getMappedRange());
+    words[0] = capacity;
+    words[1] = layout.boundsOffset / 4;
+    buffer.unmap();
+    registerWorldInstanceArena(buffer, capacity);
+    worldArenaBuffers.add(buffer);
+    return buffer;
   }
 
   private retireBuffer(buffer: GPUBuffer, fence: Promise<void>): void {
@@ -2178,38 +2340,34 @@ export class GpuScene {
 
   private grow(requiredCount: number, command: GPUCommandContext | GpuSceneCommand): BufferReplacement {
     const previous = this.buffer;
-    const requiredBytes = requiredCount * GPU_INSTANCE_RECORD_STRIDE;
-    const limit = this.storageLimit();
-    let nextSize = Math.max(requiredBytes, previous.size + Math.max(previous.size >>> 1, 4096));
-    nextSize = align4(Math.min(nextSize, limit));
-    if (nextSize < requiredBytes) nextSize = requiredBytes;
-    const next = this.createBuffer({
-      label: `GpuScene/instances/grow-${nextSize}`,
-      size: nextSize,
-      usage: STORAGE_USAGE
-    });
-    const previousIdentity = this.identityBuffer;
-    let nextIdentity: GPUBuffer | undefined;
-    try {
-      nextIdentity = this.createZeroBuffer(
-        "GpuScene/identity/grow",
-        Math.ceil(nextSize / GPU_INSTANCE_RECORD_STRIDE) * GPU_INSTANCE_IDENTITY_STRIDE
-      );
-      command.copyBufferToBuffer(previous, 0, next, 0, previous.size);
-      command.copyBufferToBuffer(previousIdentity, 0, nextIdentity, 0, previousIdentity.size);
-    } catch (cause) {
-      this.destroyBuffer(next);
-      if (nextIdentity !== undefined) {
-        this.destroyBuffer(nextIdentity);
-      }
-      throw cause;
-    }
+    const old = worldInstanceArenaLayout(previous);
+    const maximum = Math.floor(
+      (this.storageLimit() - WORLD_INSTANCE_HEADER_BYTES) /
+        (WORLD_INSTANCE_STRIDE + WORLD_INSTANCE_BOUNDS_STRIDE)
+    );
+    const capacity = Math.min(maximum, Math.max(requiredCount, Math.ceil(old.capacity * 1.5), 16));
+    const next = this.createWorldBuffer(capacity);
+    const layout = worldInstanceArenaLayout(next);
+    command.copyBufferToBuffer(
+      previous,
+      old.recordsOffset,
+      next,
+      layout.recordsOffset,
+      old.capacity * WORLD_INSTANCE_STRIDE
+    );
+    command.copyBufferToBuffer(
+      previous,
+      old.boundsOffset,
+      next,
+      layout.boundsOffset,
+      old.capacity * WORLD_INSTANCE_BOUNDS_STRIDE
+    );
     this.attemptedGrowCount++;
     this.peakAllocatedBytes = Math.max(
       this.peakAllocatedBytes,
-      previous.size + next.size + previousIdentity.size + nextIdentity.size + this.retiringBytes
+      previous.size + next.size + this.retiringBytes
     );
-    const replacement = { previous, next, previousIdentity, nextIdentity };
+    const replacement = { previous, next };
     this.pendingReplacement = replacement;
     return replacement;
   }
@@ -2217,17 +2375,15 @@ export class GpuScene {
   private commitReplacement(replacement: BufferReplacement): void {
     this.pendingReplacement = null;
     this.buffer = replacement.next;
-    this.identityBuffer = replacement.nextIdentity;
     this.committedGrowCount++;
     this.retiredBufferCount++;
-    this.retiringBytes += replacement.previous.size + replacement.previousIdentity.size;
+    this.retiringBytes += replacement.previous.size;
     const destroy = (): void => {
       if (this.destroyed) {
         return;
       }
       this.destroyBuffer(replacement.previous);
-      this.destroyBuffer(replacement.previousIdentity);
-      this.retiringBytes -= replacement.previous.size + replacement.previousIdentity.size;
+      this.retiringBytes -= replacement.previous.size;
       this.destroyedRetiredBufferCount++;
     };
     void this.device.queue.onSubmittedWorkDone().then(destroy, () => {
@@ -2238,9 +2394,7 @@ export class GpuScene {
   private rollbackReplacement(replacement: BufferReplacement): void {
     this.pendingReplacement = null;
     this.buffer = replacement.previous;
-    this.identityBuffer = replacement.previousIdentity;
     this.destroyBuffer(replacement.next);
-    this.destroyBuffer(replacement.nextIdentity);
   }
 
   private commitUpload(upload: MutationUpload): void {
@@ -2290,7 +2444,8 @@ export class GpuScene {
 
   private assertCapacity(requiredCount: number): void {
     assertU32(requiredCount, "Instance capacity");
-    const requiredBytes = requiredCount * GPU_INSTANCE_RECORD_STRIDE;
+    const requiredBytes =
+      WORLD_INSTANCE_HEADER_BYTES + requiredCount * (WORLD_INSTANCE_STRIDE + WORLD_INSTANCE_BOUNDS_STRIDE);
     if (!Number.isSafeInteger(requiredBytes) || requiredBytes > this.storageLimit()) {
       throw new RangeError(
         `Instance table requires ${requiredBytes} bytes, adapter storage limit is ${this.storageLimit()}`
@@ -2456,7 +2611,7 @@ function normalizePatch(
     return delta === 0 ? left - right : delta;
   });
   let write = 0;
-  for (let read = 0; read < orders.length; ) {
+  for (let read = 0; read < orders.length;) {
     const index = indices[orders[read]!]!;
     let lastOrder = orders[read]!;
     read++;
@@ -2567,4 +2722,9 @@ function metadataBytes(entry: InstanceSetEntry): number {
     entry.physicalGenerations.buffer.byteLength +
     entry.lastTransformFrame.buffer.byteLength
   );
+}
+
+const worldArenaBuffers = new WeakSet<GPUBuffer>();
+function worldArenasHas(buffer: GPUBuffer): boolean {
+  return worldArenaBuffers.has(buffer);
 }

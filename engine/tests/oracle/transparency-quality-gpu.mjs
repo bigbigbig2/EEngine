@@ -7,7 +7,8 @@ import { Mesh } from "../../.test-dist/scene/Mesh.js";
 import { Geometry } from "../../.test-dist/geometry/Geometry.js";
 import { evaluationImageKernels } from "./texture-fixture.mjs";
 import { decodeFloat16 } from "../../.test-dist/core/Float16.js";
-import { GPU_FRAME_INSTANCE_STRIDE } from "../../.test-dist/gpu/GpuFrameInstanceAbi.js";
+import { WORLD_INSTANCE_STRIDE, WORLD_INSTANCE_HEADER_BYTES } from "../../.test-dist/gpu/WorldInstanceAbi.js";
+import { viewInstanceWorld } from "../../.test-dist/gpu/WorldInstanceArena.js";
 import { GPU_INSTANCE_FLAGS, GPU_INSTANCE_RECORD_OFFSETS } from "../../.test-dist/gpu/GpuInstanceAbi.js";
 import { VIEW_GEOMETRY_CONTROL_BYTES } from "../../.test-dist/gpu/ViewGeometryAbi.js";
 
@@ -198,7 +199,7 @@ async function runQualityGpu(initializeOptions = {}) {
         }
         try {
           encode.call(this, command, frame);
-          if (requireMultiWindow) packetReads.push({ phases, instances: readBuffer(execution.instances) });
+          if (requireMultiWindow) packetReads.push({ phases, instances: readBuffer(viewInstanceWorld(execution.instances)) });
         } finally {
           execution.encodePackets = packets;
         }
@@ -235,7 +236,7 @@ async function runQualityGpu(initializeOptions = {}) {
             for (let i = 0; i < words[0]; i++) {
               const slot = words[VIEW_GEOMETRY_CONTROL_BYTES / 4 + i * 2];
               const flags = instances.getUint32(
-                slot * GPU_FRAME_INSTANCE_STRIDE + GPU_INSTANCE_RECORD_OFFSETS.flags,
+                WORLD_INSTANCE_HEADER_BYTES + slot * WORLD_INSTANCE_STRIDE + GPU_INSTANCE_RECORD_OFFSETS.flags,
                 true
               );
               assert.ok(flags & GPU_INSTANCE_FLAGS.Transparent, "only BLEND enters a forward packet");
