@@ -3,6 +3,9 @@ id: porting/renderer
 state: current
 verifies:
   files:
+    - engine/src/render/GeometryTraversalPlanPages.ts
+    - engine/src/render/GeometryTraversalPlan.ts
+    - engine/tests/contract/geometry-traversal-plan-pages.test.mjs
     - tools/pine-forest-pipeline/bark-normal-pilot.py
     - tools/pine-forest-pipeline/finalize-bark-normal.py
     - tools/pine-forest-pipeline/results-2026-11-14/bark-normal-selection-v1.json
@@ -3354,3 +3357,6 @@ B++ M3 Screen单元（Local candidate rejected / existing donor reuse）：WebGI
 B++ M3 Query研究单元（Existing kernels reuse / Local oracle）：meshoptimizer固定MIT pin的实际ABI11 Cooker→完整2cm孔洞Product→独立root/Exact研究cut→既有RadeonRays MIT `c8890b96b1f976bedd2cd280cc170dff5d655e0a` `intersector_common.hlsl`、near-first traversal的现`WorldRayScene/world_ray_inline`→`bpp-gi-query`closest/secondary any-hit；保原MASK hit evaluator和Unknown覆盖。新增斜射/解析plane真值、刚体patch/abort/retry/current-publication检查；没有新生产Proxy或RadeonRays adoption升级。仅constant-alpha、简单平面/孔洞，材质聚合/方向误差/独立代理发布仍未覆盖，成本/失败原件见[B++ M3](../implementation/EEngine_Bpp_Implementation_Plan_2026-11-16.md#m3-start)。
 
 B++ Q1 PBR重设计（2026-11-16，仅Reference/诊断，无新production adoption）：重新读取AMD SDK MIT `c6efa6bf7f2027b3ec94f28578bb5965eabb9e55` `sdk/include/FidelityFX/gpu/vrs/ffx_variable_shading.h::VrsGetLuminance/VrsGenerateVrsImage`非AdditionalShadingRates profile，保历史motion重投影、2×2 luma差值、neighbor min/max扩张与rate选择的来源认识；原件SHA256 `828f44e24846849b108222d4fc5d90a0f5690db9ccb8820c3adc6726f1e45cb3`。硬件tile/subgroup→本地软件quad queue只是设计适配，未声称完成移植或启用。Wicked原pin/tile-native shader组织继续Reference，不做精确共享缓存。冻结`ceb18015/f6a0ba9d`真实Bistro配对与原Receiver WGSL诊断没有改上游算法；当前昂贵Low=0，明确未完成。唯一设计/执行更新见[B++纠偏](../implementation/EEngine_Bpp_Implementation_Plan_2026-11-16.md#q1-pbr-redesign)。
+
+
+森林遍历计划存储（2026-11-16，Existing local algorithm reuse / Local storage integration）：以仓库 `90b19b3c` 的 `GeometryTraversalPlan::geometryTraversalPlan` 与 `GeometryTraversalCertificateBuilder::prove` 为语义基线，保留完整空间种子、互补DAG上界、缺页需求、保守frustum/metric、队列与u32溢出检查；本地 `GeometryTraversalPlanPages` 仅按实例分块重用该planner、typed seeds和脏页上传，`ViewGeometryExecution`同一owner消费。无新GPU算法、外部port或adoption升级；证明值相同不重复分配，abort后按原view revision失效。13合同与完整森林同机位/返回/释放结果见[森林计划修正](../implementation/pine-forest-eengine-execution-2026-11.md#pine-traversal-plan-pages)。
