@@ -88,7 +88,9 @@ interface Snapshot {
   readonly hasLit: boolean;
   readonly hasOpaqueLit: boolean;
   readonly surfelGiEnabled: boolean;
+  readonly surfaceGiEnabled: boolean;
   readonly giMaterials: readonly NativeSceneGiMaterial[];
+  readonly surfaceGiMaterials: readonly NativeSceneGiMaterial[];
   ready: boolean;
 }
 
@@ -211,6 +213,7 @@ export class GpuNativeMaterialScene {
   private retirementComplete = false;
   private destroyed = false;
   private surfelGiEnabled = false;
+  private surfaceGiEnabled = false;
   private upgrading = false;
   private upgradeError: unknown;
   private readonly budgetedPreparation: boolean;
@@ -437,14 +440,16 @@ export class GpuNativeMaterialScene {
 
   /** Lightweight diffuse projection over the exact retained material/texture
    * publication. No normal/coat or full Surface query evaluation. */
-  retainGi(command: GPUCommandContext): NativeSceneGiLease {
+  retainGi(command: GPUCommandContext, surface = false): NativeSceneGiLease {
     const lease = this.retainResources(command);
     try {
       const snapshot = this.prepared ?? this.active!;
-      if (!snapshot.surfelGiEnabled) throw new Error("GI material demand is not published");
+      if (!(surface ? snapshot.surfaceGiEnabled : snapshot.surfelGiEnabled)) {
+        throw new Error("GI material demand is not published");
+      }
       // Never resample authored state here: it may have changed after this
       // command selected its immutable native publication.
-      const materials = snapshot.giMaterials;
+      const materials = surface ? snapshot.surfaceGiMaterials : snapshot.giMaterials;
       return Object.freeze({
         get valid() {
           return lease.valid;
@@ -532,6 +537,17 @@ export class GpuNativeMaterialScene {
     }
   }
 
+  /** Staged V3 demand; does not enable a second production lighting path. */
+  setSurfaceGiEnabled(enabled: boolean): void {
+    if (this.prepared !== null || this.stopped) {
+      throw new Error("Surface GI projection changes require a live frame boundary");
+    }
+    if (this.surfaceGiEnabled !== enabled) {
+      this.surfaceGiEnabled = enabled;
+      this.dirty = true;
+    }
+  }
+
   get reflectionProfile(): SssrProfile {
     return (this.prepared ?? this.candidate ?? this.active)?.reflections ?? "off";
   }
@@ -571,7 +587,7 @@ export class GpuNativeMaterialScene {
         }
       }
       if (this.candidate !== null) return true;
-      if (this.surfaceDiagnostic || this.surfelGiEnabled) {
+      if (this.surfaceDiagnostic || this.surfelGiEnabled || this.surfaceGiEnabled) {
         if (this.upgradeError !== undefined) throw this.upgradeError;
         return false;
       }
@@ -775,6 +791,7 @@ export class GpuNativeMaterialScene {
     const sources: Omit<NativeMaterialPublicationSource, "bindingSet" | "descriptor">[] = [];
     const values: Float32Array<ArrayBuffer>[] = [];
     const giMaterials: NativeSceneGiMaterial[] = [];
+    const surfaceGiMaterials: NativeSceneGiMaterial[] = [];
     const bindingSets = this.bindingSets();
     const resolved = this.materialSources.map((source, sourceIndex) => {
       const set = bindingSets.find((set) => set.id === source.textureBindingSetId);
@@ -891,38 +908,44 @@ export class GpuNativeMaterialScene {
       const parameters = parametersFor(program);
       const inputs = inputsFor(program);
       const constants = nativeMaterialParameters(program, parameters);
-      if (this.surfelGiEnabled) {
+      if (this.surfelGiEnabled || this.surfaceGiEnabled) {
         const masked = this.materialProfiles[sourceIndex]!.masked;
-        const binding = createNativeGiBindings(
-          {
-            graph: source.graph,
-            program: lowerNativeMaterial(source.graph),
-            bindingSet: set,
-            textureRoutingRefs: source.textureRefs,
-            textureMipRanges: this.mipRanges,
-            texturePublications: this.texturePublications,
-            alphaMaxLod: alphaHash?.maxLod,
-            ...(this.products ? { packedProducts: this.products } : {}),
-            obtainSampler: (descriptor) => this.graphics.samplers.obtain(descriptor)
-          },
-          masked
-        );
-        const numeric = nativeMaterialParameters(binding.program, parametersFor(binding.program));
-        const dynamic = inputsFor(binding.program);
-        const giConstants = new Float32Array(numeric.length + dynamic.length);
-        giConstants.set(numeric);
-        giConstants.set(dynamic, numeric.length);
-        giMaterials.push(
-          Object.freeze({
-            materialSlot: source.materialSlot,
-            binding,
-            constants: giConstants,
-            unlit: this.materialProfiles[sourceIndex]!.unlit,
-            viewDependent: binding.program.inputs.some((input) => input.domain === "view"),
-            ...(masked ? { alphaCutoff: source.material.alpha_cutoff } : {}),
-            ...(alphaHash ? { alphaHash } : {})
-          })
-        );
+        for (const surface of [false, true]) {
+          if (!(surface ? this.surfaceGiEnabled : this.surfelGiEnabled)) {
+            continue;
+          }
+          const binding = createNativeGiBindings(
+            {
+              graph: source.graph,
+              program: lowerNativeMaterial(source.graph),
+              bindingSet: set,
+              textureRoutingRefs: source.textureRefs,
+              textureMipRanges: this.mipRanges,
+              texturePublications: this.texturePublications,
+              alphaMaxLod: alphaHash?.maxLod,
+              ...(this.products ? { packedProducts: this.products } : {}),
+              obtainSampler: (descriptor) => this.graphics.samplers.obtain(descriptor)
+            },
+            masked,
+            surface
+          );
+          const numeric = nativeMaterialParameters(binding.program, parametersFor(binding.program));
+          const dynamic = inputsFor(binding.program);
+          const giConstants = new Float32Array(numeric.length + dynamic.length);
+          giConstants.set(numeric);
+          giConstants.set(dynamic, numeric.length);
+          (surface ? surfaceGiMaterials : giMaterials).push(
+            Object.freeze({
+              materialSlot: source.materialSlot,
+              binding,
+              constants: giConstants,
+              unlit: this.materialProfiles[sourceIndex]!.unlit,
+              viewDependent: binding.program.inputs.some((input) => input.domain === "view"),
+              ...(masked ? { alphaCutoff: source.material.alpha_cutoff } : {}),
+              ...(alphaHash ? { alphaHash } : {})
+            })
+          );
+        }
       }
       const coverageParameters = bound.coverage ? parametersFor(bound.coverage.program) : undefined;
       const coverageInputs = bound.coverage ? inputsFor(bound.coverage.program) : undefined;
@@ -1034,6 +1057,15 @@ export class GpuNativeMaterialScene {
       previous.clouds === this.clouds &&
       previous.localLights === this.localLights &&
       previous.surfelGiEnabled === this.surfelGiEnabled &&
+      previous.surfaceGiEnabled === this.surfaceGiEnabled &&
+      surfaceGiMaterials.every((material, index) => {
+        const old = previous.surfaceGiMaterials[index];
+        return old !== undefined && material.binding.program.key === old.binding.program.key &&
+          old.alphaCutoff === material.alphaCutoff && sameAlphaHash(old.alphaHash,material.alphaHash) &&
+          material.constants.length === old.constants.length && material.constants.every((value, i) => Object.is(value, old.constants[i])) &&
+          material.binding.entries.length === old.binding.entries.length &&
+          material.binding.entries.every((entry, i) => entry.resource === old.binding.entries[i]!.resource);
+      }) &&
       giMaterials.every((material, index) => {
         const old = previous.giMaterials[index];
         return (
@@ -1200,7 +1232,9 @@ export class GpuNativeMaterialScene {
       clouds: this.clouds,
       localLights: this.localLights,
       surfelGiEnabled: this.surfelGiEnabled,
+      surfaceGiEnabled: this.surfaceGiEnabled,
       giMaterials: Object.freeze(giMaterials),
+      surfaceGiMaterials: Object.freeze(surfaceGiMaterials),
       reflections,
       vsmFilter: this.vsmFilter,
       ambientOcclusion: bootstrap ? "off" : this.ambientOcclusion,

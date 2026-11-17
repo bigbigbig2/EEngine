@@ -10,6 +10,9 @@ import { GeometryQueryInstanceSnapshot } from "../../.test-dist/gpu/GeometryQuer
 import { GiBrickPoolSnapshot } from "../../.test-dist/render/gi/v3/GiBrickPool.js";
 import { GiWorld } from "../../.test-dist/render/gi/v3/GiWorld.js";
 import { ResourceAccounting } from "../../.test-dist/gpu/ResourceAccounting.js";
+import { AppearanceGraphBuilder } from "../../.test-dist/material/AppearanceGraph.js";
+import { compileAppearanceGraph } from "../../.test-dist/material/AppearanceGraphCompiler.js";
+import { createNativeGiBindings } from "../../.test-dist/gpu/NativeGiMaterial.js";
 
 export async function runGiV3WorldGpu(device) {
   const graphics = new GraphicsContext(device);
@@ -124,6 +127,18 @@ export async function runGiV3WorldGpu(device) {
         previousSlotGeneration=rows[5];
       }
     }
+    // Material-only edits retain geometry generation while requesting attributes.
+    command=GPUCommandContext.create(graphics,"Renderer/visibility-frame");
+    const attributeSource=new GeometryQueryInstanceSnapshot(device,graphics.gpu_scene,handle,accounting,command);sources.push(attributeSource);
+    command.uploadRegions([{destination:previous.rows,destinationOffset:24,bytes:new Uint8Array(new Uint32Array([0]).buffer)}]);
+    const attributeOnly=await GiBrickPoolSnapshot.create({device,generation:17,bricks,source:attributeSource,
+      leases:[product.residency.retainQueryGeometry(command,undefined,geometryQueryCut(product.descriptor))],materialDirectory:material,
+      materialRevision:2,coverageRevision:1,sourceSignature:"full",referenceCapacity:1024,physicalCapacity:8,maximumBytes:16*1024**2,
+      previous,materialLease:retainMaterial(),accounting});snapshots.push(attributeOnly);
+    attributeOnly.encode(command);command.finish();await command.gpuDone;
+    const attributeRows=await read(attributeOnly.rows);
+    assert.equal(attributeRows[5],previousSlotGeneration,"rho/Le-only edit preserves geometry generation");
+    assert.equal(attributeRows[6],2,"rho/Le-only edit sets attributes dirty without geometry dirty");
     // Nonzero counts on both sides of every scan boundary, independent total.
     command=GPUCommandContext.create(graphics,"Renderer/visibility-frame");
     const denseSource=new GeometryQueryInstanceSnapshot(device,graphics.gpu_scene,handle,accounting,command);
@@ -192,6 +207,43 @@ export async function runGiV3WorldGpu(device) {
     worldOwner.setView(view,[.1,.1,.1]);
     const stable=input();command=stable.command;frame=await worldOwner.prepare(stable);
     assert.equal(frame.rebuilt,false,"small camera motion reuses immutable assignment");command.finish();await command.gpuDone;
+    const builder=new AppearanceGraphBuilder();builder.output("baseColor",builder.constant([.2,.4,.6]));
+    const binding=createNativeGiBindings({graph:compileAppearanceGraph(builder.build()),bindingSet:{id:0,generation:1,bankDescriptors:[],textureBanks:[]},
+      textureRoutingRefs:new Map(),textureMipRanges:new Map(),texturePublications:new Map(),obtainSampler:d=>graphics.samplers.obtain(d)},false,true);
+    const geometryMaterials=[{materialSlot:0,binding,constants:Float32Array.from(binding.program.constants)}];
+    const geometryCapacity={fragmentCapacity:65536,attachmentCapacity:65536,maximumBytes:32*1024**2,brickCount:2};
+    command=GPUCommandContext.create(graphics,"Renderer/visibility-frame");
+    const abortedGeometry=await worldOwner.prepareGeometry({command,snapshot:frame.snapshot,materials:geometryMaterials,capacity:geometryCapacity});
+    command.abort(new Error("M2 world geometry abort"));await abortedGeometry.retire();
+    const geometryWindows=new Map();
+    for(let begin=0;begin<frame.snapshot.bricks.length;begin+=2) {
+      command=GPUCommandContext.create(graphics,"Renderer/visibility-frame");
+      const geometry=await worldOwner.prepareGeometry({command,snapshot:frame.snapshot,materials:geometryMaterials,capacity:{...geometryCapacity,brickBegin:begin}});
+      geometryWindows.set(begin,geometry);
+      command.finish();await command.gpuDone;
+      assert.equal((await read(geometry.data))[4],frame.snapshot.generation,"World geometry publishes complete window");
+      const pendingRows=await read(frame.snapshot.rows),pendingControl=await read(frame.snapshot.control);
+      const dirty=Array.from({length:frame.snapshot.bricks.length},(_,i)=>i).filter(i=>pendingRows[i*8+3]===2&&pendingRows[i*8+6]!==0);
+      assert.equal(pendingControl[5],dirty.length,"completed geometry refills the entire dirty backlog");
+      const queued=Array.from({length:pendingControl[6]},(_,i)=>pendingControl[frame.snapshot.layout.buildQueueWordOffset+i*4]);
+      assert.ok(queued.every(i=>dirty.includes(i)),"pending queue contains only unfinished geometry");
+    }
+    command=GPUCommandContext.create(graphics,"Renderer/visibility-frame");
+    const sealed=worldOwner.sealGeometry(command);command.finish();await command.gpuDone;
+    assert.equal(await sealed,true,"all windows seal exact pins after fence");
+    assert.equal(frame.snapshot.acceptsGeometryBuilds,false,"sealed snapshot forbids reading released ordinary payload");
+    // Re-capture identical full brick keys without any scene/material change.
+    // Retained windows must survive a new M1 generation and clear its backlog.
+    worldOwner.demand.revision++;
+    for(let i=0;i<4;i++) {
+      const request=input();command=request.command;frame=await worldOwner.prepare(request);
+      command.finish();await command.gpuDone;await new Promise(resolve=>setTimeout(resolve,0));
+    }
+    for(const [begin,geometry] of geometryWindows) {
+      assert.equal(worldOwner.geometry.get(begin),geometry,"unchanged exact-source geometry is retained across directory generations");
+    }
+    const reusedControl=await read(frame.snapshot.control);
+    assert.equal(reusedControl[5],0,"reused valid geometry leaves no stale dirty work");
     // Exhausted slot generation is a whole rejection before allocation.
     const savedGeneration=worldOwner.generation;
     worldOwner.generation=0xfffffffe;

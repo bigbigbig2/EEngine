@@ -116,11 +116,15 @@ test("GI projection uses exact prepared values across late edits, abort and retr
   upload.onFinished.send1(upload);
   assert.equal(scene.active.giMaterials.length, 0);
   scene.setSurfelGiEnabled(true);
+  scene.setSurfaceGiEnabled(true);
   assert.equal(scene.canPrepareFrame(), false);
   await tick();
   assert.equal(scene.canPrepareFrame(), true);
   const candidate = scene.candidate;
   const projected = candidate.giMaterials[0];
+  const surfaceProjected = candidate.surfaceGiMaterials[0];
+  assert.ok(surfaceProjected.binding.program.outputs.emissive !== undefined);
+  assert.ok(surfaceProjected.binding.program.inputs.some(input=>input.name==="ignoredEmission"));
   assert.deepEqual(Object.keys(projected.binding.program.outputs), ["baseColor"]);
   assert.equal(
     projected.binding.program.inputs.some((input) => input.name === "ignoredEmission"),
@@ -135,6 +139,9 @@ test("GI projection uses exact prepared values across late edits, abort and retr
   assert.throws(() => scene.retainGi(f.command()), /native frame command/);
   material.appearance_inputs.set("diffuse", [0.7, 0.8, 0.9]);
   const lease = scene.retainGi(aborted);
+  const surfaceLease = scene.retainGi(aborted,true);
+  assert.equal(surfaceLease.materials[0],surfaceProjected,"V3 captures emissive in the immutable native publication");
+  surfaceLease.release();
   assert.equal(lease.materials[0], projected, "late authored edits cannot contaminate a selected snapshot");
   assert.equal(lease.isCurrent(aborted), true);
   assert.equal(lease.isCurrent(f.command()), false);

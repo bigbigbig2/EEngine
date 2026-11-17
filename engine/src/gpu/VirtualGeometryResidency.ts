@@ -116,9 +116,13 @@ export interface GeometryQueryPageLease {
     readonly pageId: number;
     readonly location: GeometryPageLocationV1;
   }[];
+  readonly retainedPageCount?: number;
   release(): void;
   /** A rejected fence poisons validity but never grants physical reuse. */
   releaseAfter(completion: PromiseLike<void>): Promise<void>;
+  /** After a successful consumer fence, drop pages no longer read by that
+   * consumer. The immutable directory/bank generation remains retained. */
+  releaseUnusedPages?(retainedPageIds: ReadonlySet<number>): void;
 }
 
 /** Geometry-owned immutable query directory over retained shared payload.
@@ -1147,24 +1151,24 @@ export class VirtualGeometryResidency {
     }
     let released = false;
     let poisoned = false;
+    const heldPages = new Set(pages.map((page) => page.pageId));
+    const dropPage = (pageId: number): void => {
+      if (!heldPages.delete(pageId)) { return; }
+      const record = this.#queryPages.get(pageId)!;
+      record.references--;
+      if (record.references === 0) {
+        this.#queryPages.delete(pageId);
+        if (this.#destroyed) { pool.release(record.allocation); }
+        else if (this.#completedRetirements.has(pageId)) { this.#completeRetirePage(pageId); }
+      }
+    };
     const release = (): void => {
       if (released || (poisoned && !this.#queryTeardown)) {
         return;
       }
       released = true;
       this.#queryLeaseReleases.delete(release);
-      for (const { pageId } of pages) {
-        const record = this.#queryPages.get(pageId)!;
-        record.references--;
-        if (record.references === 0) {
-          this.#queryPages.delete(pageId);
-          if (this.#destroyed) {
-            pool.release(record.allocation);
-          } else if (this.#completedRetirements.has(pageId)) {
-            this.#completeRetirePage(pageId);
-          }
-        }
-      }
+      for (const pageId of heldPages) { dropPage(pageId); }
       bankLease.release();
       pool.releaseOwner();
     };
@@ -1191,6 +1195,13 @@ export class VirtualGeometryResidency {
       bindingEpoch: bankLease.bindingEpoch,
       banks: bankLease.banks,
       pages: Object.freeze(pages),
+      get retainedPageCount() { return heldPages.size; },
+      releaseUnusedPages: (retainedPageIds: ReadonlySet<number>) => {
+        if (released || poisoned) { throw new Error("Query page release requires a live completed lease"); }
+        for (const pageId of heldPages) {
+          if (!retainedPageIds.has(pageId)) { dropPage(pageId); }
+        }
+      },
       release,
       releaseAfter: async (completion: PromiseLike<void>): Promise<void> => {
         try {
@@ -1327,6 +1338,8 @@ export class VirtualGeometryResidency {
         this.#pageLocationSink?.assetReferenceBegin(this.#productTableSlot, this.#productGeneration) ?? 0,
       metadataByteLength: bytes,
       queryPrimitiveCount: primitiveCount,
+      get retainedPageCount() { return pages.retainedPageCount; },
+      releaseUnusedPages: (retainedPageIds: ReadonlySet<number>) => pages.releaseUnusedPages!(retainedPageIds),
       release,
       releaseAfter: async (completion: PromiseLike<void>): Promise<void> => {
         // Failed completion must retain both metadata and geometry. The page

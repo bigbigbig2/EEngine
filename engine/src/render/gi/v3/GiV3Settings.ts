@@ -46,7 +46,7 @@ export const GI_V3_DEFAULTS: GiV3Settings = Object.freeze({
   worldRayBatchCapacity: 32768,
   screenRayBatchCapacity: 65536,
   surfaceUpdatesPerFrame: 8192,
-  maxWorldBytes: 768 * 1024 ** 2,
+  maxWorldBytes: 896 * 1024 ** 2,
   maxViewBytes: 512 * 1024 ** 2,
   maxOwnerBytes: 1536 * 1024 ** 2,
   sourceReservationBytes: 128 * 1024 ** 2,

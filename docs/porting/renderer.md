@@ -4,6 +4,11 @@ state: current
 verifies:
   files:
     - engine/src/render/gi/v3/GiWorld.ts
+    - engine/src/render/gi/v3/GiVoxelStore.ts
+    - engine/src/render/gi/v3/GiExactGeometry.ts
+    - engine/src/shaders/gi_voxel_build.ts
+    - engine/src/shaders/gi_voxel-LICENSE.txt
+    - engine/tests/oracle/gi-v3-voxel-gpu.mjs
     - engine/src/render/gi/v3/GiBrickPool.ts
     - engine/src/shaders/gi_world_coverage.ts
     - engine/tests/oracle/gi-v3-world-gpu.mjs
@@ -3408,3 +3413,5 @@ B++ Q1 PBR重设计（2026-11-16，仅Reference/诊断，无新production adopti
 M0补记：本地`GiV3Math::gi_local_distance_lower_bound`及`GiV3Abi`的96B exception布局已通过具名`gi-v3-planning`硬件GPU最小检查；`tools/gi-v3/sponza-census.py`核对完整75源文件hash和五层AABB候选引用。它们均为Local规划/数学可行性，不是Solstice/Brixelizer算法移植或source adoption；完整距离变换、DDA、辐射与真实consumer仍未实现。
 
 M1补记：Local `GiWorld/GiWorldDemand/GiBrickPool/GiSourceCatalog`→GPU `gi_world_coverage::{count,scan_blocks,scan_totals,allocate_slots,merge,scatter,publish}`→source-ready directory/assignment/control。复用本地`GeometryQueryWorkingSet/GeometryQueryDomain/GeometryQueryGeometryLease`生产source与生命周期，scan采用本地`vsm_demand_scan::scan_lanes/prefix_misses`同类barrier分段组织，未复制外部kernel。新增局部missing-group certificate、snapshot allocator/dirty queue与事务为Local，不称Solstice/Brixelizer port。具名`gi-v3-world`真实VG Product→snapshot→GPU assignment、abort/retry/容量/device loss验证记录在GI执行文档M1节；没有V3最终生产consumer，来源adoption不提升。
+
+M2来源映射：Solstice MIT `7f12a9e7e22088c67099092ba39b46b3bca509d1`，`crates/solstice-render/shaders/gi/voxelize.wgsl::{voxelize_triangle,clip_span}`→`gi_voxel_build::{scan_triangle,clip_span}`，忠实保留主轴/edge widen/row clip/plane spread/column步骤；适配8³ bounded brick、VG Query lease和deterministic winner，原specks与stochastic MASK按已选profile排除，全部source triangle与native exact alpha保留。Local polygon barycentric clip、risk/admission、attachment/plane、publication/pin seal不冒称donor阶段。现有RadeonRays MIT `c8890b96b1f976bedd2cd280cc170dff5d655e0a` triangle内核→`gi_local_exact_cell`；既有`WorldRayBlas/WorldRayGeometry/WorldRayBvh`直接复用，VG decoder/native material/VT同源；不移植全scene TLAS，不声称本地cell列表是上游BVH traversal。真实oracle含独立SAT、VG/native/VT/MASK/side/bank/fence；V3仍无最终production consumer，因此不提升整体adoption。详见GI执行M2与设计第16节成本/差异。

@@ -6,6 +6,11 @@ verifies:
     - docs/design/eengine-gi-v3-surface-radiance-2026-11.md
     - engine/src/render/gi
     - engine/src/render/gi/v3/GiWorld.ts
+    - engine/src/render/gi/v3/GiVoxelStore.ts
+    - engine/src/render/gi/v3/GiExactGeometry.ts
+    - engine/src/shaders/gi_voxel_build.ts
+    - engine/tests/oracle/gi-v3-voxel-gpu.mjs
+    - engine/tests/oracle/reference/gi-v3-coverage.mjs
     - engine/src/render/gi/v3/GiBrickPool.ts
     - engine/src/render/gi/v3/GiWorldDemand.ts
     - engine/src/render/gi/v3/GiSourceCatalog.ts
@@ -38,7 +43,7 @@ verifies:
 
 ## 1. 授权、当前事实与实施状态
 
-本轮用户授权：按提供的GI V3草案生成详细设计/执行文档，完整场景仅Sponza，并根据当前源码纠正细节。初次文档交付未开始运行时代码实现；用户随后明确授权仔细复核修正、提交文档并开始M0。此前授权范围到M0；用户随后明确授权按本文完成M1并逐项核对，当前范围到M1闭合，不自动跨入M2。 不使用子agent，只使用仓库内skill。
+用户先后授权设计/M0、M1，并于本轮明确授权严格完成M2及设计/执行逐项核对。当前范围到M2闭合，停止M3边界。不使用子agent，只使用仓库内skill。
 
 当前生产仍为Surfel GI V2；V3生产闭包尚未实现。当前Geometry Query虽有world demand/cut接口，但精确源面强制细化、完整WorldRayScene、GI material缺emissive、pre-Surface缺本帧Motion/HDR等事实已在设计对照表处理。B++与World/View Phase1历史终止，不恢复其ABI或施工路线。
 
@@ -47,7 +52,7 @@ verifies:
 | 文档与源码/来源核对 | 本轮已完成正文；文档检查结果见末节 | 只有设计，不代表V3算法/GPU/性能通过 |
 | M0 约束/profile/容量/API冻结 | 已闭合，详见第12节 | 固定profile/内部规划/最小GPU可行性通过，无生产或GPU盈利声明 |
 | M1 World demand/coverage/pool事务 | 已实现并核对闭合，详见第13节 | source-ready目录/assignment/事务，不代表geometry或radiance有效 |
-| M2 Voxel/native material/exception closure | 未开始 | 精确query与命中面radiance均需新闭包 |
+| M2 Voxel/native material/exception closure | 已实现并核对闭合，详见第14节 | geometry/native material/attachment，尚无distance/radiance/最终production |
 | M3 Occupancy/distance/hybrid query | 未开始 | 无production V3 traversal |
 | M4 Surface Radiance Solver | 未开始 | 无V3多反弹/动态验证 |
 | M5 Screen Probe/Native isolated closure | 未开始 | 无V3屏幕重建/时域验证 |
@@ -365,3 +370,43 @@ Artifacts：`.local/gi-v3-research/m1/build-accepted.txt`、`contracts-accepted.
 本轮使用仓库内code-style/webgpu及最后webgpu-review核对绑定类型/stride、uniform48B、128lane统一barrier、pass间同步、buffer COPY/INDIRECT usage、max limits、单提交、创建失败清理、引用/fence、device loss及唯一owner边界。所有发现的source早退、工厂双释放、全Product缺页污染、pending脏队列丢失风险均在当前owner修复，未留“集成再修”。
 
 来源分类是Local集成/已有Geometry owner复用；scan沿用本库VSM barrier-separated prefix组织方式，不冒称Solstice/Brixelizer移植；source ledger已补具体映射，adoption仍未提升。M1闭合不代表M2 voxel/geometry valid、M3查询、M4辐射、M5屏幕或M6生产切换完成。
+
+## 14. M2实施、逐项复核与验证（2026-11-17）
+
+本轮按第5节实现并核对 `GiVoxelStore`、`GiExactGeometry` 与 native surface GI projection。生产仍保持 Surfel V2，M2输出仅是下一代 geometry/surface candidate，radiance、distance、screen 和 M6 切换不在本轮范围。
+
+| 执行要求 | 实际闭包 | 结果 |
+| --- | --- | --- |
+| Solstice投影与column scan | `gi_voxel_build.ts` 的 `clip_span`、主轴投影、边扩张、plane spread、cell内重心裁剪；固定 MIT revision 记录于 `gi_voxel-LICENSE.txt` | 保留列扫描必要步骤；无raster list/GLB副本 |
+| Pass A/B 与完整写域 | atomic count/winner/risk/side → 128-lane admission → fragment scatter → single-writer native resolve → publication | winner是assignment×128+primitive；overflow/fault/resolve不完整均整代拒绝 |
+| native材质/UV/LOD/VT/MASK | surface GI projection包含baseColor、metallic、emissive、UV/C/X/Y footprint、material lease、unique program bins；VT缺页设Unknown并写wanted，MASK exact reject继续 | 无General VM；绑定按bin做完整limit检查 |
+| exact几何与共享BLAS | `GiExactGeometry` 复用 `WorldRayBlas/WorldRayGeometry/WorldRayBvh`，按保留source shard构建；cell-local interval只读对应BLAS payload和完整source descriptor | 没有WorldRayScene、TLAS或全场packed scene；AS/page/scratch计入owner reservation |
+| attachment/identity | 96B exception、primitive/fragment/side locator、barycentric representative、geometry/material revisions、previous/candidate radiance清零 | 正反side独立；attachment不按winner截断 |
+| 每面材质与普通薄面 | fragment独立16B nativeρ/Le，普通64B record保留真实plane；normalTS及几何plane分开 | 不从cell winner读取其他面的材质；区间只命中真实plane，不能用box膨胀假设厚度 |
+| 源pins与AS | `sealGeometry`在所有窗口完成后读取exact cluster标记→释放普通页/普通shards/build scratch | readback只退休资源，不控制本帧GPU；shared exact页保留，retainedPageCount和pinBytes可查 |
+| 增量与队列 | `reschedule`重填完整dirty backlog；source/material/key完全一致窗口保留，reused GPU publication确认后清dirty | 延迟cut暂缺期间保留有界旧输入但不发布为当前；移出需求/源失效立即退休 |
+| geometry publication/lifecycle | `GiWorld.prepareGeometry` 在当前提交snapshot上构建有限pending window；M1 dirty row仅在M2 publish成功后清零；old candidate、source snapshot、BLAS、pins由fence退休 | abort/failure/device loss保留旧owner，accounting归零；过大window整份拒绝 |
+
+### M2验证
+
+- 新鲜 `npm --prefix engine run build:test` 通过；`git diff --check` 无空白错误。
+- 真实GPU `node tools/gpu-oracle.mjs gi-v3-voxel --json` 通过（NVIDIA Turing/Chrome156，GPU/scoped/page errors为空）：真实WASM Product→VG lease→GpuScene source，17,521 fragments、34,989 attachments、171 occupied cells，其中161 exact/10 ordinary；local exact三条查询、fragment/attachment容量拒绝和abort/retry均通过。
+- 独立双精度 CPU SAT 判定驱动的 GPU coverage reference 同一oracle通过：72个长/边界/近退化/随机三角形，2,404个独立triangle-box相交单元全被覆盖，代表点位于cell内；零面积三角形不产生surface measure，也不污染候选。
+- 同一真实Product覆盖native textured UV/mip0、VT缺页wanted→驻留重试used、MASK第一面拒绝后继续到接受面；所有结果完成finite/range检查。`ResourceAccounting`与fence退休回到0 bytes。
+- 另含放大UV实际选择mip1、normalTS数值、ordinary plane hit/区间负例、fragment逐面emissive、跨bank末/首side身份、源seal后query与普通页query引用归零。bank边界是直接调用生产resolve的ABI探针，完整17,521 fragment的正常publication另有独立检查，二者不混称完整百万面压力。
+- `gi-v3-world`扩展通过：12份基础snapshot、World有限geometry窗口、abort/retry、dirty全量/队列一致、seal、重复完整key的跨代窗口复用、material-only dirty=2保留geometry generation、退休/accounting归零。原有第二设备loss仍通过；本轮未额外跑完整M2 Product重载/全Renderer loss，完整组合归M6。
+- 显式CPU合同25通过、0失败/取消/skip：query-material-publication、native-material-scene、gi-v3-planning、gi-v3-world-demand、geometry-query-directory、geometry-residency-replacement。
+
+### M2设计/执行核对与边界
+
+设计第5节的投影、Pass A/B、native emissive/UV/VT/MASK、共享BLAS、96B exception、完整count/admission/scatter与生命周期条款均有对应owner和GPU证据；设计第6.1的radiance/HDR约束尚未执行，故本轮不宣称radiance有效。Solstice仅按具体 `voxelize_triangle/clip_span` 阶段忠实移植，MASK随机挖空阶段明确排除并由现有native exact coverage替代；该来源仍标记为参考/本地适配，未提升为全算法 adoption。
+
+按[设计第16节](../design/eengine-gi-v3-surface-radiance-2026-11.md#16-m2实际产品与成本修正)逐项核对source→geometry→native/fragment→attachment/exact→publish→dirty/refill→seal→retire闭包。普通低风险只允许完整投影plane patch；四bank、dirty分类、源pins及事务均已落实。M3只负责空间DDA/distance/结果合并，不接手本单元已知实现缺陷。
+
+Cost Card已纠正：116B/voxel含64B attribute/plane+32B cell directory+4B未来distance+16B未来radiance；另48B/fragment（32B locator+16B材质）。Sponza world参考1095.2886MiB，View303.8315MiB，总1399.1201MiB；默认world ceiling从768修为896MiB以覆盖当前完整规划，Sponza仍1280MiB。BLAS按实际instance引用asset/cut，4096-triangle shard、allocator class与页尾上界准入；seal后释放ordinary-only shard与build scratch，不宣称仅构建异常triangle或Sponza已准入。
+
+原失败与中间artifact保留于`.local/gi-v3-research/m2/`：`first.json`保留WGSL保留字错误，`third.json`保留AS allocator class失败，`sat.json`保留同buffer writable/indirect scope错误（独立indirect buffer修复），`lod.json/lod-source.json`保留fixture未声明UV导致mip0（声明真实UV/TANGENT后同一mip1断言通过），`world23.json`保留延迟cut丢旧窗口（保留已捕获完整key窗口并核对revision后修复）。未放宽容差/关闭断言。最终build、25项合同与两个serial硬件GPU通过记录在同目录，文件名/身份见提交前最终记录。
+
+最后用仓库内webgpu-review核对layout/limits、112B params、pass间同步、128lane scan、独立indirect scope、96B和bank地址、source/material guards、abort/fence/loss与所有权。停在M3边界；未运行完整Renderer/Sponza画面、M3 distance、M4 radiance、M5 screen、M6性能；无净提速或全来源adoption声明。
+
+最终固定源码身份`0996503bd5a987d7f736f90c4a869a025a937d544a6bb87d4fcbfa3af630cc9a`：`build-accepted.txt`、`contracts-accepted.txt`（25/25）、`voxel-accepted.json`与`world-accepted.json`均通过；voxel oracle摘要`e1d9cc320fbe9908641bf3405290d30fe4d7a5f5c5cafd714d35212cc31df07b`。两个GPU结果同一build身份，GPU/scoped/page errors为空；所有文档frontmatter verifies.files与直接源码/设计链接已核对，diff whitespace通过。

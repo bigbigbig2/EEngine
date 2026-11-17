@@ -1,10 +1,16 @@
 import { GI_V3_ABI } from "./GiV3Abi.js";
 import { GI_V3_PROFILE, giV3Settings, type GiV3Settings } from "./GiV3Settings.js";
 
-export type GiV3Limits = Pick<GPUSupportedLimits,
-  | "maxBufferSize" | "maxStorageBufferBindingSize" | "maxComputeWorkgroupsPerDimension"
-  | "maxComputeInvocationsPerWorkgroup" | "maxComputeWorkgroupSizeX"
-  | "maxComputeWorkgroupStorageSize" | "maxTextureDimension2D" | "maxStorageBuffersPerShaderStage"
+export type GiV3Limits = Pick<
+  GPUSupportedLimits,
+  | "maxBufferSize"
+  | "maxStorageBufferBindingSize"
+  | "maxComputeWorkgroupsPerDimension"
+  | "maxComputeInvocationsPerWorkgroup"
+  | "maxComputeWorkgroupSizeX"
+  | "maxComputeWorkgroupStorageSize"
+  | "maxTextureDimension2D"
+  | "maxStorageBuffersPerShaderStage"
 >;
 
 export interface GiV3Allocation {
@@ -56,61 +62,116 @@ export function planGiV3Capacity(
       throw new RangeError("GI V3 viewport exceeds negotiated texture capacity");
     }
   }
-  if (limits.maxComputeInvocationsPerWorkgroup < GI_V3_ABI.workgroupSize ||
-      limits.maxComputeWorkgroupSizeX < GI_V3_ABI.workgroupSize ||
-      limits.maxComputeWorkgroupStorageSize < GI_V3_ABI.localDistanceScratchBytes) {
+  if (
+    limits.maxComputeInvocationsPerWorkgroup < GI_V3_ABI.workgroupSize ||
+    limits.maxComputeWorkgroupSizeX < GI_V3_ABI.workgroupSize ||
+    limits.maxComputeWorkgroupStorageSize < GI_V3_ABI.localDistanceScratchBytes
+  ) {
     throw new RangeError("GI V3 requires 128 lanes and 2048B local distance scratch");
   }
   const world: GiV3Allocation[] = [];
   const view: GiV3Allocation[] = [];
   const bindingLimit = Math.min(limits.maxBufferSize, limits.maxStorageBufferBindingSize);
-  const add = (target: GiV3Allocation[], name: string, category: GiV3Allocation["category"],
-    count: number, stride: number, copies = 1, binding = true, bankRecordCapacity = count): void => {
+  const add = (
+    target: GiV3Allocation[],
+    name: string,
+    category: GiV3Allocation["category"],
+    count: number,
+    stride: number,
+    copies = 1,
+    binding = true,
+    bankRecordCapacity = count
+  ): void => {
     const singleBytes = checkedProduct(count, stride);
     const bytes = checkedProduct(singleBytes, copies);
     const banks = binding ? Math.ceil(count / bankRecordCapacity) : 0;
     const bankBytes = checkedProduct(Math.min(count, bankRecordCapacity), stride);
-    if (binding && (bankBytes > bindingLimit || bankBytes / 4 > 0xffffffff || banks > GI_V3_ABI.maximumBanks)) {
+    if (
+      binding &&
+      (bankBytes > bindingLimit || bankBytes / 4 > 0xffffffff || banks > GI_V3_ABI.maximumBanks)
+    ) {
       throw new RangeError(`GI V3 ${name} exceeds one negotiated binding`);
     }
-    target.push(Object.freeze({ name, category, bytes, largestBindingBytes: binding ? bankBytes : 0, banks }));
+    target.push(
+      Object.freeze({ name, category, bytes, largestBindingBytes: binding ? bankBytes : 0, banks })
+    );
   };
   const logicalBricks = checkedProduct(settings.levels, settings.logicalBricksPerAxis ** 3);
   const slots = settings.brickCapacity + settings.pendingBrickCapacity;
   if (!Number.isSafeInteger(slots) || slots > 0xffffffff || logicalBricks > 0xffffffff) {
     throw new RangeError("GI V3 brick domain exceeds u32 capacity");
   }
-  for (const count of [settings.exceptionCapacity, settings.sourceReferenceCapacity,
-    settings.surfaceDirectoryCapacity, settings.worldRayBatchCapacity, settings.screenRayBatchCapacity]) {
+  for (const count of [
+    settings.exceptionCapacity,
+    settings.sourceReferenceCapacity,
+    settings.surfaceDirectoryCapacity,
+    settings.worldRayBatchCapacity,
+    settings.screenRayBatchCapacity
+  ]) {
     if (count > 0xffffffff) {
       throw new RangeError("GI V3 element capacity exceeds u32 before multiplication overflow");
     }
   }
   const voxels = checkedProduct(slots, GI_V3_ABI.voxelsPerBrick);
   // Geometry SoA; radiance roles remain separate complete buffers.
-  add(world, "surface-material", "resident", voxels, 20);
+  add(world, "surface-material", "resident", voxels, 64, 1, true, GI_V3_ABI.bankRecordCapacity);
   add(world, "distance", "resident", voxels, 4);
-  add(world, "locator", "resident", voxels, 8);
-  add(world, "surface-flags", "resident", voxels, 4);
+  // M2's 64B record includes locator/identity revisions and the plane patch.
+  add(world, "voxel-fragment-directory", "resident", voxels, 32, 1, true, GI_V3_ABI.bankRecordCapacity);
   add(world, "surface-radiance", "resident", voxels, 8, 2);
   add(world, "brick-metadata", "resident", slots, GI_V3_ABI.brickMetadataBytes);
   add(world, "brick-occupancy", "resident", slots, GI_V3_ABI.occupancyBytes);
   add(world, "brick-directory", "resident", logicalBricks, GI_V3_ABI.indirectionBytes, 2);
   add(world, "occupancy-hierarchy-upper-bound", "resident", logicalBricks, 8);
   add(world, "brick-allocation-and-dirty", "resident", slots, 32);
-  add(world, "surface-identities", "resident", settings.surfaceDirectoryCapacity, GI_V3_ABI.surfaceIdentityBytes, 1, true, GI_V3_ABI.bankRecordCapacity);
-  add(world, "exception-surfaces", "resident", settings.exceptionCapacity, GI_V3_ABI.exception.stride, 1, true, GI_V3_ABI.bankRecordCapacity);
-  add(world, "source-references", "resident", settings.sourceReferenceCapacity, GI_V3_ABI.sourceReferenceBytes);
+  add(
+    world,
+    "surface-identities",
+    "resident",
+    settings.surfaceDirectoryCapacity,
+    GI_V3_ABI.surfaceIdentityBytes,
+    1,
+    true,
+    GI_V3_ABI.bankRecordCapacity
+  );
+  add(
+    world,
+    "exception-surfaces",
+    "resident",
+    settings.exceptionCapacity,
+    GI_V3_ABI.exception.stride,
+    1,
+    true,
+    GI_V3_ABI.bankRecordCapacity
+  );
+  add(
+    world,
+    "source-references",
+    "resident",
+    settings.sourceReferenceCapacity,
+    GI_V3_ABI.sourceReferenceBytes
+  );
+  add(world, "voxel-fragments", "resident", settings.sourceReferenceCapacity, 32);
+  add(world, "fragment-material", "resident", settings.sourceReferenceCapacity, 16);
   add(world, "assignment-count-scan", "scratch", logicalBricks + slots, 16);
   add(world, "voxel-winner-risk", "scratch", settings.pendingBrickCapacity * GI_V3_ABI.voxelsPerBrick, 8);
   add(world, "world-continuation", "scratch", settings.worldRayBatchCapacity, GI_V3_ABI.continuationBytes, 2);
-  add(world, "world-traversal-stack", "scratch", settings.worldRayBatchCapacity, GI_V3_ABI.traversalStackBytes);
+  add(
+    world,
+    "world-traversal-stack",
+    "scratch",
+    settings.worldRayBatchCapacity,
+    GI_V3_ABI.traversalStackBytes
+  );
   add(world, "exact-source-and-build", "source-reservation", settings.sourceReservationBytes, 1, 1, false);
   // Explicit finite control/uniform/counter allowance, not unknown free memory.
   add(world, "world-control-reservation", "scratch", 1024 * 1024, 1);
 
   const pixels = checkedProduct(width, height);
-  const probes = checkedProduct(Math.ceil(width / GI_V3_PROFILE.probeSpacing), Math.ceil(height / GI_V3_PROFILE.probeSpacing));
+  const probes = checkedProduct(
+    Math.ceil(width / GI_V3_PROFILE.probeSpacing),
+    Math.ceil(height / GI_V3_PROFILE.probeSpacing)
+  );
   const screenRays = checkedProduct(probes, GI_V3_PROFILE.probeRaysPerAxis ** 2);
   add(view, "probe-atlas", "scratch", screenRays, GI_V3_ABI.rayResultBytes, 1, false);
   const atlasWidth = Math.ceil(width / GI_V3_PROFILE.probeSpacing) * GI_V3_PROFILE.probeRaysPerAxis;
@@ -124,8 +185,21 @@ export function planGiV3Capacity(
   add(view, "history-depth-and-normal", "history", pixels, 8, 2, false);
   add(view, "history-identity", "history", pixels, 16, 2, false);
   add(view, "supplementary-receivers", "scratch", pixels, 4);
-  add(view, "screen-continuation", "scratch", settings.screenRayBatchCapacity, GI_V3_ABI.continuationBytes, 2);
-  add(view, "screen-traversal-stack", "scratch", settings.screenRayBatchCapacity, GI_V3_ABI.traversalStackBytes);
+  add(
+    view,
+    "screen-continuation",
+    "scratch",
+    settings.screenRayBatchCapacity,
+    GI_V3_ABI.continuationBytes,
+    2
+  );
+  add(
+    view,
+    "screen-traversal-stack",
+    "scratch",
+    settings.screenRayBatchCapacity,
+    GI_V3_ABI.traversalStackBytes
+  );
   // R32 nearest pyramid reserved even if final-HZB adaptation removes the need.
   let pyramidTexels = 0;
   let mipWidth = width;
@@ -142,18 +216,38 @@ export function planGiV3Capacity(
   add(view, "view-control-reservation", "scratch", 1024 * 1024, 1);
   const worldBytes = world.reduce((sum, item) => sum + item.bytes, 0);
   const viewBytes = view.reduce((sum, item) => sum + item.bytes, 0);
-  if (!Number.isSafeInteger(worldBytes + viewBytes) || worldBytes > settings.maxWorldBytes ||
-      viewBytes > settings.maxViewBytes || worldBytes + viewBytes > settings.maxOwnerBytes) {
+  if (
+    !Number.isSafeInteger(worldBytes + viewBytes) ||
+    worldBytes > settings.maxWorldBytes ||
+    viewBytes > settings.maxViewBytes ||
+    worldBytes + viewBytes > settings.maxOwnerBytes
+  ) {
     throw new RangeError("GI V3 complete world/view reservation exceeds its byte ceiling");
   }
-  for (const count of [slots, Math.ceil(pixels / 128), settings.worldRayBatchCapacity, settings.screenRayBatchCapacity]) {
+  for (const count of [
+    slots,
+    Math.ceil(pixels / 128),
+    settings.worldRayBatchCapacity,
+    settings.screenRayBatchCapacity
+  ]) {
     // Batches use a bounded 2D indirect dispatch when x is insufficient.
     if (count > limits.maxComputeWorkgroupsPerDimension ** 2) {
       throw new RangeError("GI V3 complete work cannot fit a two-dimensional dispatch");
     }
   }
-  return Object.freeze({ settings, width, height, pixels, probes, screenRays, worldBytes,
-    viewBytes, logicalBricks, world: Object.freeze(world), view: Object.freeze(view) });
+  return Object.freeze({
+    settings,
+    width,
+    height,
+    pixels,
+    probes,
+    screenRays,
+    worldBytes,
+    viewBytes,
+    logicalBricks,
+    world: Object.freeze(world),
+    view: Object.freeze(view)
+  });
 }
 
 /** Include every active View and candidate/retired allocation. Call before

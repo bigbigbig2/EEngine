@@ -4,6 +4,10 @@ state: current
 verifies:
   files:
     - engine/src/render/gi/v3/GiWorld.ts
+    - engine/src/render/gi/v3/GiVoxelStore.ts
+    - engine/src/render/gi/v3/GiExactGeometry.ts
+    - engine/src/shaders/gi_voxel_build.ts
+    - engine/tests/oracle/gi-v3-voxel-gpu.mjs
     - engine/src/render/gi/v3/GiBrickPool.ts
     - engine/src/render/gi/v3/GiWorldDemand.ts
     - engine/src/render/gi/v3/GiSourceCatalog.ts
@@ -498,3 +502,21 @@ Sponza diffuse reference可对锁定primitive和ray做离线高样本exact CPU/G
 - 退休时撤销GiWorld自有streaming consumer，已提交源引用等fence；迟到map/cut通过capture身份和owner存活拒绝，并显式withdraw迟到streaming请求。device loss幂等销毁buffer/ledger和capture；失败fence保留资源到device teardown，不把拒绝当可复用。
 
 M1新增持久目录/临时账：每logical brick64B key/bounds+32B row+8B bucket，双快照在更新/退休阶段并存；每selected cluster64B catalog+原Query metadata、每assignment16B，physical free/used各4B/slot，block scan8B/block、previous rows32B/brick、当前/旧identity16B/instance、build queue16B/pending。未复制源geometry payload；Query页pin及其metadata仍明确计入snapshot/source责任。稳定帧不重新count/scatter；需求/源变化时才运行上述7阶段。Query working set、active/pending/retired及预留在创建前以maxWorldBytes检查；真实大场景同时峰值/成本归M6，不将小oracle时间当性能改善。
+
+## 16. M2实际产品与成本修正
+
+本节以实际源码修正第6.1/14节的早期布局算式，阶段状态和验证只读执行文档M2。`GiVoxelStore` 按不超过 pendingBrickCapacity 的连续目录窗口保留不可变geometry；`GiWorld.prepareGeometry`只在提交时替换角色。GPU publication为0的窗口不可消费；source row依然区分Unknown/known-empty/sources-ready，不能把窗口发布误作所有brick已知。
+
+`GI_V3_VOXEL_ABI`定义128B header、32B/cell计数/winner/risk/offset/side、32B/fragment locator+16B/fragment nativeρ/Le、64B/cell attribute。attribute含ρ/Le、shading normal、面积、locator、instance/material/geometry revisions，以及16B真实几何平面。普通cell必须只有一个、非MASK/双面/近退化、完整覆盖投影cell的fragment；查询真实平面与进入区间相交，不命中膨胀box边界。因此单面薄片不需要假定厚度；边缘/开口、多面和双面仍exact。M3必须消费这个平面合同，不能再用occupied box作为普通surface hit。
+
+exception仍为96B，最多4×1,048,576 records；分bank resolve保留完整global attachment index，跨bank side不截断。ordinary locator通过assignment→catalog→完整instance/geometry/source primitive解析；exact通过fragment/side映射，零radiance代表未初始化。保留的cell目录也是未来occupancy/distance的真实输入。
+
+native surface projection由独立 `setSurfaceGiEnabled` demand捕获，旧Surfel关闭或启用都不隐式分配V3 projection。V3包含ρ/Le/alpha与normalTS/validity，真实VG插值UV/color/normal/tangent、C/X/Y和native纹理链；world几何平面与shading basis分离。`coverageRevision`负责geometry dirty bit1，materialRevision负责attribute/radiance bit2；未提供独立coverage版本时保守使用materialRevision。当前material-only更新仍可保守重建window，不丢必要工作，不宣称增量重算已优化。
+
+源pin是分两阶段的生命周期：构建阶段完整Query lease；所有目录窗口GPU发布成功并完成fence后，`sealGeometry`异步读回exact cluster使用标记，只用于释放普通页，不形成当前GPU→CPU→GPU工作控制。相同页含exact与ordinary时仍整页保留并计因果账；seal后拒绝在原capture上重建，源变化要新capture。Exact路径仅访问自己cell的完整fragment/shard列表、共享WorldRay BLAS位置payload与VG属性，没有WorldRayScene/TLAS/packed scene；BLAS当前按所捕获cut保守准入，不能宣称只构建异常triangle或已取得AS成本下降。
+
+成本卡（取代52B/voxel作为当前实现规划）：64B attribute +32B cell directory +4B distance +16B双radiance =116B/voxel；fragment index与材质另48B×完整容量。4096+64 slots增加130MiB，4,194,304 fragments再192MiB；Sponza默认规划world由773.2886增至1095.2886MiB，1080p View303.8315MiB，合计1399.1201MiB。source/AS/build/pins reservation128MiB仍需实际候选重新准入，不保证完整Sponza最坏可用。
+
+构建访问两轮VG source、candidate原子min/count/risk、128lane scan(1024B)、fragment散写、native材质/normal/VT samples；resolve由GPU实际count间接派发，indirect words复制到独立12B使用域。dispatch上界为clear/admit/publish各1，coverage两轮×source segments，resolve×unique bins×segments×attachment banks；无每材质实例dispatch、subgroup或独立submit。AS builder复用既有kernel、4096 primitive batch scratch，按实际range+allocator class+页尾碎片准入4MiB共享页，seal释放ordinary-only shard与构建scratch，实际共享页只由WorldRay owner记一次。理想无异常仍有coverage/scan/index税；50%/100%异常分别增完整side/attachment/native及exact work，无净提速声明。
+
+默认world ceiling随完整实际布局从768改为896MiB；Sponza1280MiB不变。上界允许拒绝，不能漏算新16B/fragment材质后继续引用M0较小数值。M1 dirty队列完成后GPU重填；完全一致的source/cut/material/full-key窗口跨目录代际保留并由GPU旧publication确认，延迟新cut不丢仍在需求内的旧窗口，旧输入不冒作新coverage。

@@ -210,6 +210,9 @@ fn count(@builtin(global_invocation_id) id: vec3u) {
       atomicStore(&control[used_base() + old_slot], 1u);
     }
   }
+  // Geometry bit1 and attribute/radiance bit2 are separate invalidation causes.
+  // A material-only revision preserves the geometry slot/generation.
+  if (catalog[3] != 0u && total > 0u) { dirty |= 2u; }
   rows[id.x] = Row(flags, total, 0u, 0u, slot_index, generation, dirty, retained);
 }
 // Parallel inclusive scan of vec2(count, nonempty); saturate only to reject the
@@ -352,6 +355,38 @@ fn publish() {
   atomicStore(&control[8], (builds + 127u) / 128u);
   atomicStore(&control[9], 1u);
   atomicStore(&control[10], 1u);
+}
+// Refill the finite pending queue after a geometry window completes. The full
+// dirty directory is authoritative; consumed entries cannot starve its tail.
+@compute @workgroup_size(1)
+fn reschedule() {
+  var count = 0u;
+  var queued = 0u;
+  for (var brick = 0u; brick < params.counts.x; brick++) {
+    if (rows[brick].state != 2u || rows[brick].dirty == 0u) { continue; }
+    count++;
+    if (queued < catalog[1]) {
+      let at = build_queue_base() + queued * 4u;
+      atomicStore(&control[at], brick);
+      atomicStore(&control[at + 1u], rows[brick].slot);
+      atomicStore(&control[at + 2u], rows[brick].generation);
+      atomicStore(&control[at + 3u], rows[brick].dirty);
+      queued++;
+    }
+  }
+  atomicStore(&control[5], count);
+  atomicStore(&control[6], queued);
+  atomicStore(&control[8], (queued + 127u) / 128u);
+  atomicStore(&control[9], 1u);
+  atomicStore(&control[10], 1u);
+}
+// This stage is encoded only after the host compared complete immutable
+// source/material/key domains. The retained geometry still certifies GPU pub.
+@compute @workgroup_size(128)
+fn reuse_geometry(@builtin(global_invocation_id) id:vec3u) {
+  if(id.x>=params.revision.w||references[1].x!=params.revision.y) {return;}
+  let brick=params.revision.z+id.x;
+  if(brick<params.counts.x&&rows[brick].state==2u) {rows[brick].dirty=0u;}
 }
 @compute @workgroup_size(128)
 fn scatter(@builtin(global_invocation_id) id: vec3u) {

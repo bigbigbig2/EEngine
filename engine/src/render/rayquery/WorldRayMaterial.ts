@@ -40,7 +40,8 @@ function sameResource(a: GPUBindingResource, b: GPUBindingResource): boolean {
  * the source publications/leases. This planner allocates no GPU objects. */
 export function planWorldRayMaterials(
   materials: readonly WorldRayMaterialSource[],
-  group = 3
+  group = 3,
+  surfaceFootprint = false
 ): WorldRayMaterialPlan {
   const entries: GPUBindGroupEntry[] = [];
   const layoutEntries: GPUBindGroupLayoutEntry[] = [];
@@ -134,7 +135,24 @@ export function planWorldRayMaterials(
         if (value === undefined) {
           throw new RangeError(`Inline GI material input '${input.name}' requires an explicit hit semantic`);
         }
-        return `inputs.center[${slot}u] = ${value}; inputs.x[${slot}u] = ${value}; inputs.y[${slot}u] = ${value};`;
+        const xValues: Record<string, string> = {
+          uv0: "vec4f(hit.uv0 + hit.uv0_dx, 0.0, 0.0)",
+          uv1: "vec4f(hit.uv1 + hit.uv1_dx, 0.0, 0.0)",
+          position: "vec4f(hit.object_position + hit.object_dx, 1.0)",
+          worldPosition: "vec4f(hit.position + hit.world_dx, 1.0)",
+          vertexColor: "hit.color + hit.color_dx"
+        };
+        const yValues: Record<string, string> = {
+          uv0: "vec4f(hit.uv0 + hit.uv0_dy, 0.0, 0.0)",
+          uv1: "vec4f(hit.uv1 + hit.uv1_dy, 0.0, 0.0)",
+          position: "vec4f(hit.object_position + hit.object_dy, 1.0)",
+          worldPosition: "vec4f(hit.position + hit.world_dy, 1.0)",
+          vertexColor: "hit.color + hit.color_dy"
+        };
+        const differentiated = surfaceFootprint && input.domain === "surface";
+        const x = differentiated ? (xValues[input.name] ?? value) : value;
+        const y = differentiated ? (yValues[input.name] ?? value) : value;
+        return `inputs.center[${slot}u] = ${value}; inputs.x[${slot}u] = ${x}; inputs.y[${slot}u] = ${y};`;
       });
       const hashOffset = material.constants.length;
       functions.push(/* wgsl */ `
@@ -142,6 +160,16 @@ fn world_ray_gi_${index}(base: u32, hit: WorldRayMaterialInputs) -> vec3f {
   var inputs: world_ray_gi_${index}_NativeMaterialInputs;
   ${inputs.join("\n  ")}
   return world_ray_gi_${index}_native_gi_material(base, inputs);
+}
+fn world_ray_emissive_${index}(base: u32, hit: WorldRayMaterialInputs) -> vec3f {
+  var inputs: world_ray_gi_${index}_NativeMaterialInputs;
+  ${inputs.join("\n  ")}
+  return world_ray_gi_${index}_native_gi_emissive(base, inputs);
+}
+fn world_ray_normal_${index}(base: u32, hit: WorldRayMaterialInputs) -> vec4f {
+  var inputs: world_ray_gi_${index}_NativeMaterialInputs;
+  ${inputs.join("\n  ")}
+  return world_ray_gi_${index}_native_gi_normal(base, inputs);
 }
 fn world_ray_alpha_${index}(base: u32, hit: WorldRayMaterialInputs) -> f32 {
   var inputs: world_ray_gi_${index}_NativeMaterialInputs;
@@ -214,6 +242,13 @@ struct WorldRayMaterialInputs {
   object_position: vec3f,
   object_normal: vec3f,
   hash_seed: u32,
+  ${
+    surfaceFootprint
+      ? `uv0_dx: vec2f, uv0_dy: vec2f, uv1_dx: vec2f, uv1_dy: vec2f,
+  object_dx: vec3f, object_dy: vec3f, world_dx: vec3f, world_dy: vec3f,
+  color_dx: vec4f, color_dy: vec4f,`
+      : ""
+  }
 }
 ${definitions.join("\n")}
 ${functions.join("\n")}
@@ -221,6 +256,18 @@ fn world_ray_material(route: vec4u, hit: WorldRayMaterialInputs) -> vec3f {
   switch route.x {
     ${cases.join("\n    ")}
     default: { return vec3f(0.0); }
+  }
+}
+fn world_ray_material_emissive(route: vec4u, hit: WorldRayMaterialInputs) -> vec3f {
+  switch route.x {
+    ${programs.map((program) => `case ${program.index}u: { return world_ray_emissive_${program.index}(route.y, hit); }`).join("\n    ")}
+    default: { return vec3f(0.0); }
+  }
+}
+fn world_ray_material_normal(route: vec4u, hit: WorldRayMaterialInputs) -> vec4f {
+  switch route.x {
+    ${programs.map((program) => `case ${program.index}u: { return world_ray_normal_${program.index}(route.y, hit); }`).join("\n    ")}
+    default: { return vec4f(0.0, 0.0, 1.0, 0.0); }
   }
 }
 fn world_ray_material_coverage(route: vec4u, hit: WorldRayMaterialInputs) -> bool {
