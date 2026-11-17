@@ -1,0 +1,424 @@
+---
+id: design/eengine-gi-v3-surface-radiance-2026-11
+state: current
+verifies:
+  files:
+    - engine/src/render/gi/surfel/SurfelGiRenderer.ts
+    - engine/src/render/gi/surfel/SurfelGiScreen.ts
+    - engine/src/render/rayquery/WorldRayScene.ts
+    - engine/src/render/rayquery/WorldRayBlas.ts
+    - engine/src/render/rayquery/WorldRayMaterial.ts
+    - engine/src/gpu/GeometryQueryCut.ts
+    - engine/src/gpu/GeometryQueryWorkingSet.ts
+    - engine/src/gpu/GeometryQueryCoverage.ts
+    - engine/src/gpu/VirtualGeometryResidency.ts
+    - engine/src/gpu/NativeGiMaterial.ts
+    - engine/src/render/WorldRenderState.ts
+    - engine/src/render/program/FrameProgram.ts
+    - engine/src/render/program/FrameProgramLowering.ts
+    - engine/src/render/temporal/NativeTemporalSeed.ts
+    - engine/src/shaders/native_surface.ts
+    - engine/src/shaders/native_surface_frontend.ts
+    - engine/src/render/HierarchicalZBuffer.ts
+    - examples/integrated/sponza/source-lock.json
+---
+# EEngine GI V3：Sparse Surface Radiance Clipmap 详细设计
+
+日期：2026-11-17。分析基线：`f6c0678d286ceecda9b745af6ceb2ea105a3c440`，并核对当时工作区源码。本文定义目标、算法与理由；实施单元、授权、实际结果和欠项只读[执行文档](../implementation/eengine-gi-v3-execution-2026-11.md)。全局约束依据[Native Shading 母稿](../architecture/native-shading.md)。文档和局部规划代码不表示 V3 生产路径已实现。
+
+## 1. 固定范围与架构裁决
+
+保留用户草案的三个约束：世界几何采用 **Hybrid Surface Voxel + Distance Field + Exact Geometry Exception**；持久光照采用 **Surface Radiance**；完整替换 **Surfel GI V2**，稳定生产边界只有一个 GI owner。
+
+**完整画面、接线、容量和粗成本的唯一场景为完整 Sponza。** 不要求 Cornell Box、Dungeon、Bistro、Pine Forest 或 Zorah。最小数学与生命周期输入不是新增场景资格，可用于验证距离下界、MASK、缺页、两面表面和 abort/retry。Sponza 通过不能外推为超大世界、任意植被或动态形变全部通过。
+
+V3 提供不含接收材质反射率的 `D = E_indirect / π`，其中间接入射包括可见环境与其他表面的出射光；替换 NativeSurface 的 diffuse IBL。当前像素的直接光、自发光、镜面 IBL、SSSR、clearcoat、透明和介质仍按现有职责消费。世界缓存存漫反射出射辐亮度，不存整个方向性 BRDF。
+
+| 机制 | 选择 | 边界 |
+| --- | --- | --- |
+| 空间表示 | 8³ interior brick、逻辑环绕 clipmap、物理稀疏 pool | 16³只作局部对照，不作为完整接线前的性能资格 |
+| 几何源 | Product/Query Cut/streaming/lease；首版使用精确源面 | `maximumError` 不是已有粗遮挡证明 |
+| 遍历 | 分层 occupancy + brick/cell DDA；局部保守无符号 distance 加速 | distance 加速关闭仍保持查询语义，不使用未证明的 JFA 跳步 |
+| 精确例外 | 风险区域的区间 exact query，共享现有 BLAS/材质语义，新增局部 descriptor 索引 | 减少 ray 调用不等于删除完整 WorldRayScene 成本 |
+| Radiance | 普通 voxel surface + exception surface attachment，共属一个 owner | 薄墙正反面不能共用无方向 RGB |
+| 多反弹 | 读上一版、写候选版的 Jacobi 传输 | 不同 workgroup 不读写同一代 radiance |
+| 屏幕参考 profile | 16px probe、6×6 等面积半球 ray、L2 RGB SH、两次空间过滤、全率重建/时域 | 4～8 ray 属另一质量/性能候选，不冒称忠实移植 |
+| 屏幕 radiance | 几何命中定位 world radiance；合法历史为上一版漫反射出射 | 不直接采最终 HDR、SSSR 或雾后图 |
+| 切换 | 全部直接消费者原子切换并删除 Surfel 专有依赖 | 无 production selector、桥或旧后端兜底 |
+
+## 2. 根据当前代码纠正草案
+
+| 当前源码事实 | 草案风险 | 修正 |
+| --- | --- | --- |
+| `GeometryQueryCut.ts::geometryQueryCut` 明确说明 static profile 无 coarse coverage proof，强制细化 | `E_geometry / voxelSize` 看似可立即选粗 LOD | 比值仅作候选排序；首版以精确 Query Cut 为源。粗 cut 必须另证开口、薄面、MASK 和遮挡覆盖 |
+| `GeometryQueryWorkingSet` 为 GPU reduction → 延迟 readback → CPU cold cut → streaming | 把需求链描述成纯 GPU 同帧页选择 | 保留延迟流送，当前 GPU 消费校验 coverage；缺页为 Unknown，无本帧 GPU→CPU→GPU 工作控制 |
+| `WorldRayScene.create` 建 immutable scene、4096 primitive shards、TLAS、directory，必要时 packed tracing view，并保持 lease | “少量 ray 调用 WorldRay”被等同于无场景副本 | 完整 WorldRay 用于独立 oracle/成本对照；生产 exact 新建局部索引、区间查询与共享 BLAS 生命周期 |
+| `GeometryQueryCoverage` 将动态形变、透明、缺 material/Product 标 Unknown；`WorldRayScene` 未向 certificate 传局部 domain | 陈旧 brick、刚体和形变都笼统转 exact | 刚体矩阵可迁移；形变必须绑定真实当前 position stream。局部 certificate 和 index 是新增工作 |
+| `NativeGiMaterial.ts` 只投影 baseColor、metallic、可选 alpha | emissive 注入没有真实输入 | 扩 native GI projection 的 emissive、UV/LOD/coverage 与 lease；不另写材质解释器 |
+| `FrameProgramLowering` 的 GI 在 NativeSurface 前；Surface 才写 temporal seed 和 surface radiance | 读取“本帧 HDR + Motion”形成依赖环 | GI 窄 guide 从 winner/当前及上一矩阵恢复几何和 motion，只读已提交历史 |
+| `native_surface.ts` 当前为 `gi * material.diffuse * material_visibility`，GI 关闭才走 diffuse IBL/screen AO | 双加 sky、二次除 π、二次 screen AO | 保留能量边界，不复制 Solstice 的额外 screen AO，material AO 只一次 |
+| 当前 HZB 为 `rg16float`、reverse-Z min/max、非 POT coverage reduction | 直接套 Solstice R32 padded nearest pyramid | 适配 `.y` nearest、量化上界及各 mip 真实覆盖；不能照搬 `pixel >> mip` |
+| `WorldRenderState` 已是 scene owner；Surfel pool/grid 仍按 View 分配 | 每 View 重建一份“世界缓存” | V3 world pool 按 Scene/device epoch 共享，View 只拥有 probes/guide/history |
+
+三个额外概念必须补齐：保守 occupancy 只能防漏面，不能证明体素膨胀不会封住门缝；exact hit 本身没有正确的命中面 radiance；有限 clipmap 外部不自动等于天空。
+
+## 3. 成熟实现、选型和来源边界
+
+### 3.1 固定来源与候选裁决
+
+主要来源：[Solstice `7f12a9e7e22088c67099092ba39b46b3bca509d1`](https://github.com/SamG-Coder/solstice/tree/7f12a9e7e22088c67099092ba39b46b3bca509d1)，[MIT](https://github.com/SamG-Coder/solstice/blob/7f12a9e7e22088c67099092ba39b46b3bca509d1/LICENSE)。2026-11-17 获取并核对 `src/gi/{volume,screen,depth_pyramid}.rs`、GI WGSL 和所需 common/environment/math/scene 入口。`volume.rs` 确为 5×96³、base voxel 0.2m；`voxel_light.wgsl` 每次刷新半数体素、3 条 cosine ray、blend 0.22；`probe_common.wgsl` 为 16px、6×6 或 8×8 **等面积半球**采样。world gather 与 screen SH 的 PDF 不能混用。
+
+稀疏候选：[FidelityFX SDK v1.1.4，commit `c6efa6bf7f2027b3ec94f28578bb5965eabb9e55`](https://github.com/GPUOpen-LibrariesAndSDKs/FidelityFX-SDK/tree/c6efa6bf7f2027b3ec94f28578bb5965eabb9e55)，[MIT](https://github.com/GPUOpen-LibrariesAndSDKs/FidelityFX-SDK/blob/c6efa6bf7f2027b3ec94f28578bb5965eabb9e55/LICENSE.txt)。核对 `docs/techniques/brixelizer.md`、`brixelizer-gi.md`、`sdk/include/FidelityFX/gpu/brixelizer/ffx_brixelizer_{cascade,context,trace}_ops.h` 与 `ffx_brixelizer_common.h`。具体入口为 `FfxBrixelizerVoxelize`、`ScanReferences`、`CompactReferences`、`EmitSDF`、`CompressBrick`、`BuildTreeAABB`、`FfxBrixelizerTraverseRaw`。
+
+| 候选 | 可复用 | 不直接采用完整 runtime 的具体缺口 | 决定 |
+| --- | --- | --- | --- |
+| Solstice dense volume | 已有 WGSL：扫描、radiance 传输、probe trace/project/filter/integrate | dense owner 不符；独立 atomicStore 不保证同一 surface 的属性；codec 上限512；步数/域外采用近似混合；历史最终图混有非漫反射 | 优先移植扫描数学与 SH/过滤内核；空间 store/coverage/publication 作具名适配 |
+| Brixelizer/Brixelizer GI | 稀疏 brick、reference compaction、SDF atlas、AABB tree traversal | FFX callbacks/资源数组与 wave 协作需完整改造；raw hit 无 EEngine Unknown/lease/material 合同；压缩 SDF 不是本设计已证明下界；GI 包含本轮不选的 specular | 保留架构/成本参考；不泛称 WebGPU 不支持，也不移植部分阶段后称完整 Brixelizer |
+| 当前 WorldRay | triangle/MASK/native material、共享 BLAS acquisition、fence 生命周期 | 完整 TLAS/packed view/全局 coverage 不能自动变成局部例外 | 复用内核/共享对象，新增局部 source index；完整 scene 仅 oracle/对照 |
+| 本地 conservative occupancy traversal | 可接 VG lease、稀疏 Unknown、原子发布和 exception radiance | 本次候选未发现完全匹配上述合同的完整 donor | 标为 EEngine 本地数学/集成，必须独立 CPU/GPU 验证，不伪称移植 |
+
+Solstice volume 核心资源按源码为141.75MiB：voxels50.625、seeds16.875、radiance33.75、flood A/B6.75、atlas33.75；不含 screen/宿主/驱动。该算式不能证明 EEngine sparse 更快。
+
+### 3.2 源阶段→本地产品映射
+
+下列本地名字是职责建议，尚非实现事实；拟置于 `engine/src/render/gi/v3/` 与对应 shader generator。固定来源和采用边界同步于[既有来源账本](../porting/renderer.md#gi-v3-source-map-20261117)。
+
+| 源文件/函数 | 拟本地 owner/消费者 | 必须保留 | 明示差异 |
+| --- | --- | --- | --- |
+| `voxelize.wgsl::voxelize_triangle/clip_span` | `GiVoxelBuilder` coverage→pending brick | 主轴、边扩张、row span、plane spread、越界/退化处理 | 不移植 specks；不随机 MASK occupancy；winner 后独立 resolve 替换多字段 atomicStore |
+| `volume.rs::prepare/record_slice/mark_stale` | `GiWorld` rebuild→snapshot | 延迟发布、连续 dirty 不饥饿、旧版与构建分离 | 按 brick 管理，追加 submit/abort/device epoch，不移植完整 Rust runtime |
+| `jump_flood.wgsl::seed/flood`、`volume_write.wgsl` | 距离/色带参考 | 原算法对照必须含18次 flood 和 nearest seed 色带 | 不作为 production safety；本地下界不称 JFA |
+| `voxel_light.wgsl::main` | `GiRadianceSolver`→surface radiance | Le+ρE/π、sun/local visibility、cosine gather、sky、历史传输 | 双代；无固定 codec clamp；局部灯用 GI visibility；有界年龄调度替代固定棋盘 |
+| `common/environment.wgsl::trace_volume_levels/miss_radiance` | `GiHybridQuery` | 层级转换、hit/终止原因区分、跨层伪hit处理 | 本地 DDA/下界；耗尽/域外为Unknown，无 underground/horizon 人造补光 |
+| `probe_common.wgsl` | `GiScreenProbes`→ray atlas | 16px jitter、6×6 strata、equal-area PDF | EEngine 坐标/identity；不减为4～8条 |
+| `screen_trace.wgsl`、`depth_pyramid.wgsl` | `GiScreenTrace`→candidate | near plane、advance、thickness、朝向、edge fade、step limit | 当前 HZB coverage/FP16 适配；不合适的mip回mip0，不把不确定当miss |
+| `screen_history.wgsl::screen_hit_radiance` | `GiDiffuseHistory`→verified radiance | previous UV、范围/finite/valid、无历史转world | 用上一版漫反射出射，加identity/depth/normal/light revision，不采最终彩图 |
+| `probe_project.wgsl::project/filter_spatial/filter_wide` | SH→两次ping-pong filter | 9 basis、下半球mean mirror、2π/N、finite处理、step1/2、normal/plane权重 | 有效方向mask、硬边界拒绝，不删wide pass |
+| `probe_integrate.wgsl::sh_irradiance/depth_gradient/surface_weight/main` | full-rate/history→D | π/2π÷3/π÷4卷积、近4/外12搜索、斜率深度历史与motion响应 | 除π一次；明确排除额外screen AO；硬拒绝后不走loose跨墙兜底，缺支撑补采样 |
+
+其中部分是**算法/profile 的明确变更**，不仅是 binding 适配。本文提出建议；实施 M0 要固定被确认的完整 profile。无法保留核心质量/能力时报告差异再调整，不悄悄省阶段。所有新移植项当前均 **not adopted**；文档引用不证明 adoption。
+
+## 4. Owner、产品与 GPU 数据流
+
+```mermaid
+flowchart TD
+  P[GPU Scene + VG Product + Native Material] --> D[World demand / delayed streaming]
+  D --> B[Pending brick coverage / winner / attributes]
+  B --> O[Occupancy hierarchy / safe distance]
+  B --> X[Exception index / surface attachments]
+  O --> G[Published geometry snapshot]
+  X --> G
+  G --> R[Direct injection / previous radiance gather]
+  R --> C[Published surface radiance]
+  V[Final Visibility / Depth / instance transforms] --> Q[GI narrow guide / probes]
+  C --> Q
+  G --> Q
+  H[Previous submitted diffuse history] --> Q
+  Q --> F[SH / spatial filter / full-rate D]
+  F --> N[NativeSurface single HDR writer]
+  N --> H
+```
+
+| Owner | 输入→产品 | 频率/生命周期 |
+| --- | --- | --- |
+| Geometry/Residency | Product、cut、banks、source lease | 长期几何唯一owner，GI是consumer |
+| `GiWorld` | Scene/device身份、合并View demand→geometry/radiance snapshots | Scene/device epoch一份，世界写入按共享command串行 |
+| `GiCoverageBuilder` | 实例/page/material revisions→brick demand/完整coverage | 场景变化/新slab；稳定帧不重扫所有源三角形 |
+| `GiVoxelBuilder` | source+native material→pending occupancy/attributes/attachments | dirty brick，预算延后工作但不截断 |
+| `GiDistanceBuilder` | occupancy/valid boundary→lower bound/hierarchy | geometry/coverage变化，lighting变化不重建 |
+| `GiExceptionIndex` | risky brick→相关source descriptors/共享BLAS lease | 几何代际；无另一份原始GLB或全场景triangle array |
+| `GiRadianceSolver` | current geometry/lights/previous radiance→candidate | 按surface预算持续刷新，明确最大age |
+| `GiView` | guide/probes→D/history/validity | View/device epoch，resize只换View资源 |
+| FrameProgram/FrameGraph | snapshots/guide/probes/D/history宏依赖 | 编码、alias、寿命，不管理shader内遍历 |
+| NativeSurface | D×diffuse×material AO→HDR；按需写diffuse outgoing history | 唯一opaque HDR writer，不拥有GI缓存 |
+
+六个执行域表示职责和更新频率，不强制六个pass。冷路径按已发布unique program/bin组织native shader与bindings；不逐材质实例dispatch，也不把全部材质并成超限mega shader。
+
+## 5. 空间、几何需求与覆盖
+
+### 5.1 坐标、clipmap和初始配置
+
+`h_l=h_0·2^l`，brick边长`8h_l`。世界key为`(worldEpoch,level,signed xyz)`，physical slot带完整generation；环绕索引只复用地址，每次访问比较完整key。负坐标用数学floor/mod。原点平移带origin revision，brick相对坐标避免大世界f32丢精度；不截断identity成hash。
+
+Sponza研究初值：`h_0=0.2m`、5层、每层12³ logical bricks（96³ voxels）。先从真实模型scale/AABB确认米制单位。最外层约307.2m，必须核对完整Sponza及移动范围是否被包含，不根据场景名推断。原始primitive/instance全部保留，不调大SSE、不使用raster visible list和tiny-object剔除。
+
+小幅camera移动只影响View；跨brick/slab才滚动逻辑需求。多个View作需求union，不按最后一个camera重置共享世界。远离的多个View不能自动无限扩pool：创建/增加需求前做有限覆盖与预算admission，超量状态可见、保留pending demand，必要时明确拒绝配置。
+
+### 5.2 Demand→publication
+
+1. 从完整current instance domain生成空间相交与Product asset demand；CPU可处理不可变cold descriptor，GPU实例/transform必须由当前snapshot校验。
+2. 用现有`GeometryQueryWorkingSet`延迟feedback和`GeometryPageStreamingRuntimeV1.requestQueryCut`请求页；当前GPU只消费已发布页。
+3. dirty brick source assignment先count→checked scan→capacity admission→scatter，禁止`min(count,capacity)`。长三角形按brick/column拆工作，避免单lane无上界循环。
+4. retain geometry/material publication到最后使用fence；普通brick发布后释放短期源lease；exact descriptor仍需的页继续pin并计账。
+5. source集合、native material、coverage、occupancy、distance有效域和exact descriptors匹配同一captured revisions后才发布geometry snapshot。
+
+逻辑区域至少有`UNKNOWN/PENDING/KNOWN_EMPTY/SURFACE/EXACT_REQUIRED`。只有完整coverage证明无表面才是`KNOWN_EMPTY`，不分配physical surface brick；未分配、缺页、pool未准入都不是空。
+
+### 5.3 有限域与环境miss
+
+`t_max`不是性能旋钮。接收ray与太阳遮挡必须覆盖可能相交的全部相关几何。clipmap外只允许：完整scene bounds/coverage证明到世界出口无相关几何→`MISS_CONFIRMED`；否则→`UNKNOWN_OUTSIDE_DOMAIN`并请求coverage。步数耗尽是continuation/Unknown，不能读天空。
+
+Sponza要求coarse domain包住完整模型，world AABB外经场景源完整性证明为空；细层滚动不丢远处遮挡。禁止以“volume外天空+edge fade”掩盖漏光。若完整Sponza也不能在预算内形成此coverage，属于本模块未闭合。未来大世界远场产品不在本文预建详案。
+
+## 6. Brick存储、体素化与exact表面
+
+### 6.1 参考布局与HDR
+
+先冻结可计算容量，最终offset/stride在M0确定；TS object不是GPU ABI。SoA按u32 pack/unpack half无需假定`shader-f16`。
+
+| 数据 | B/voxel | 合同 |
+| --- | ---: | --- |
+| 有效diffuse反射率ρ | 8 | RGB half+保留分量，来自native baseColor/metallic，不除π |
+| normal | 4 | oct snorm，复杂双面转exact |
+| emissive Le | 8 | RGB half，无RGBM8固定亮度上限 |
+| distance lower bound | 4 | f32保守下界，不线性过滤 |
+| surface locator | 8 | generation内局部index+side/type，解析完整cold identity |
+| coverage/validity/quality | 4 | occupancy、exception、radiance validity独立 |
+| radiance previous/next | 16 | 两代各8B，scene-linear，不能原地覆盖 |
+| **总计** | **52** | 不含metadata/bitset/sidecar/scratch |
+
+8³ brick计`512×52+128B metadata+64B occupancy=26,816B`；4096个约104.75MiB，2048个约52.38MiB。草案24B/voxel的48MiB只能代表简化单份payload，不能当完整GI预算。
+
+FP16不是任意HDR clamp许可。world声明线性radiance scale，pack前检查finite/range；超范围拒绝candidate并报告，在冷边界协商scale/f32 profile再重编码。不能截到65504/512后称正确。运算用f32，独立oracle覆盖物理太阳、emissive与暗部；scale改变不能混用旧history。
+
+### 6.2 两阶段voxelization
+
+Coverage复用Solstice主轴投影/row span/plane spread数学，在triangle×brick范围工作；独立triangle-box oracle检查边界外扩不漏交。不能照搬世界scale不相关的退化阈值；仍有面积的近退化面应保守处理或标exact。
+
+Pass A原子选择deterministic candidate ID并记录所有候选冲突/risk，ID引用完整triangle/instance/material目录。Pass B由单writer读取不可变winner恢复barycentric、UV、显式footprint/LOD、ρ/normal/Le，避免A的albedo拼B的normal。共面同材质可合并同side；反向、非共面、material/coverage冲突必须exact，不能简单平均。
+
+MASK/hashed coverage沿用当前native profile：voxel占据保守几何envelope，exact query执行真实alpha接受/拒绝。不能使用Solstice voxel hash随机挖空遮挡；alpha reject后继续查询。VT未满足现有合法采样驻留合同为Unknown，并产生真实wanted/used反馈；不私读loader图片。
+
+ρ/Le变化重算attribute+radiance；alpha、coverage、displacement、two-sided变化属于geometry dirty；normal graph改变失效radiance/basis。刚体移动必须dirty旧AABB与新AABB，不能在旧位置留下幽灵遮挡。
+
+### 6.3 精确例外必须闭合radiance
+
+风险brick/cell有完整source descriptor列表。brick DDA进入区间`[t_enter,t_exit]`后只查询相关descriptors，求最近被材质接受的triangle；exact miss继续后续DDA。复用现有triangle/BLAS/material语义与共享BLAS acquisition，不能携带全场景packed view/TLAS作为“局部索引”。保留完整source shard范围、generation及lease。
+
+风险不只来自多winner：单薄板也有正反side，保守体素也会封住开口。需结合two-sided、边缘/开口、厚度未知、近邻间距、MASK、非共面冲突和query歧义。不能证明低风险就exact；不能强行限制exception比例。
+
+**Exact几何hit不能读取另一个面的voxel RGB。** 在同一Surface Radiance owner内增加exception surface attachment pool：key为完整`(instance lifetime,product generation,source primitive,brick key,material revision,side)`；用triangle∩cell/brick fragment的代表点/barycentric恢复位置，保留面积/normal。每个必需fragment/side先count再分配；exact hit按primitive/fragment/side定位radiance。它不是旧Surfel spawn/grid/radial/guiding后端，也不搜索自由漂浮surfel。
+
+初始预留96B/attachment（locator、局部几何/material引用、age/validity、双代radiance），262,144条约24MiB；精确字段在M0冻结，refs/BLAS/page pins另算。无法分配全部attachment或没有匹配radiance返回Unknown/排队，不能只留一个winner漏第二面。
+
+这是对草案实质性补齐：exact不免费，异常面也需要采样与radiance更新。完整Sponza容量不足需扩到准入上限、暂停发布重试或明确不支持；不丢面满足24MiB。刚体属于本模块；无真实当前/上一形变position stream时不得声称支持skinning/morph/sway。
+
+精确的是几何求交与coverage接受，attachment仍是有限空间采样的漫反射近似。其fragment尺度不得大于当前voxel footprint；面内ρ/Le/照明剧变要细分或显式标低置信度/待细化，不能因为primitive identity正确便宣称radiance精确。代表点必须在真实fragment上，不能取brick中心落到墙后。M2冻结fragment生成/索引，M4验证采样误差；未解决的采样问题是实现缺项。
+
+## 7. Conservative Distance与Hybrid Query
+
+### 7.1 正确路径与下界
+
+JFA得到某个近似seed，距离可能大于真正最近表面；减半voxel也没有一般安全证明。全局sparse JFA还增加halo、邻接更新和跨brick污染。首版以完整occupancy DDA保证正确，局部lower bound减少空cell步进，不强制全局最近距离或signed SDF。
+
+可实现的保守方案：brick内occupied/unknown/exception cell中心为集合S，通过每轴forward/backward sweeps求精确grid Manhattan distance `m(q)=min_s ||q-s||_1`。由`||v||_2≥||v||_1/√3`，cell中心q到occupied立方体union的下界为：
+
+`d_center=max(0,h·m(q)/√3−√3·h/2−ε)`。
+
+任意cell内位置p利用距离的1-Lipschitz性质：`d_local=max(0,d_center−|p−q|)`。由于只计算brick内seed，最终取：
+
+`d_safe=min(d_local,distance(p,brick有效域外部))`。
+
+因此brick外未知几何不能被越过；seed为空也最多走到brick边界。未知边界不得插值得到正距离，quantization/roundoff计入向下ε。层次occupancy只有全部children已知空才能整体跳过。
+
+这是本地保守数学方案，不称Solstice JFA移植；L1÷√3较松，成本/收益需M3实测。六次axis sweeps可在一个brick工作组内以barrier分阶段完成；不假定512 invocations可用，例如128 lanes协作处理线段。必要时多dispatch，不能用跨workgroup同步或spin loop。
+
+安全性**不依赖持久halo**：步长限制到brick内，DDA在边界重新检查完整neighbor/key/generation。以后如增加halo/跨brick传播，必须同时提供邻居版本、失效域、producer/consumer和内存，不能单独取消边界限制。
+
+### 7.2 Query状态和顺序
+
+GPU结果使用有限tag+数值+identity/index，至少包含`VOXEL_HIT/EXACT_HIT/MISS_CONFIRMED/UNKNOWN/STALE/FAULT`；`EXACT_REQUIRED/CONTINUE`是内部状态。geometry hit与radiance valid独立，black不是invalid sentinel。
+
+1. 验证空间key/generation、coverage与source revisions，再读distance/hierarchy。
+2. 只跳已知空域；low-risk occupied按声明的voxel近似命中，high-risk区间求exact nearest accepted hit。
+3. exact在区间内确认miss后继续DDA；不能用全局AS的远命中盖住前景voxel。
+4. 命中按normal/side读取同面radiance，不作穿墙trilinear。色带扩展如确有consumer，必须保留surface identity/可见性，不能无条件nearest-seed扩散。
+5. 完整走到终点/world出口才是miss。单dispatch预算耗尽先用同command内的有界indirect批次完成；若仍无法完成，world候选可跨提交续作，但必须保留原始ray、geometry/material/light epoch和源lease，当前输入变化则拒绝旧候选并重新排队。screen ray只属于捕获的View/camera帧，禁止跨帧向新screen D续写；本帧未完成则invalid并在下一帧重新采样。队列满拒绝整个candidate cohort并报告，不丢ray、不采天空。
+
+Self offset来自实际surface位置、数值误差和ray方向；不能照搬`normal*1.5 voxel`跨薄墙。source primitive/side用于排除数值自交，不跳过整个instance。零方向、负方向、角点并列crossing和plane-on-origin必须确定性处理，不能原地循环。
+
+## 8. Surface Radiance Solver
+
+### 8.1 量纲和一次计能
+
+普通voxel surface与exception attachment统一缓存Lambertian出射：
+
+`B(x)=Le(x)+ρ(x)·[E_dir(x)/π+mean_i(L_in(x,ω_i))]`。
+
+world solver用`p(ω)=cosθ/π`。`E_dir`包含sun和已支持local analytic lights的visibility与余弦；gather命中读取上一版B，confirmed miss读**不含已独立注入太阳disc的环境**。mean已经含sky，不能再加unoccluded environment irradiance。Le只在命中面的出射中出现一次，不能再注入一份同源emissive能量。
+
+当前接收像素自己的direct/Le仍由NativeSurface负责；D不含当前像素direct。sky使用现有physical/authored环境的真实单位、revision和cloud传输语义；不能把camera方向的sky颜色当世界通用环境。
+
+Local light注入复用light物理衰减；不能使用camera light cluster漏掉屏外灯，brick灯列表必须完整。VSM只有证明任意世界query coverage时才可复用，否则用GI几何visibility；“页存在”不代表遮挡完整。
+
+材质投影的world transport先使用native diffuse反射率与Le，normal图/clearcoat的能量语义必须显式核对：不能把可视角变化的clearcoat Fresnel衰减硬编码为单个无方向B。首版world cache的Lambertian近似属于声明的diffuse profile，最终像素与screen outgoing仍使用native分层BRDF；不能宣称所有coat/方向性材质的完整光输运等价。
+
+单面Lambertian B与出射方向无关，但读取要求合法面半球。two-sided/thin用正反attachment独立求解。几何normal负责遮挡/offset，shading normal负责漫反射basis，normal图按明确voxel footprint求值；极端倾斜不能向几何背面自照明。SH只描述屏幕接收方向，不冒充镜面缓存。
+
+### 8.2 双代与多反弹
+
+每轮冻结`R_read`，写`R_candidate`；未更新记录必须继承旧值或引用不可变旧页，不能读未写tail。参考实现先计两份完整radiance和必要copy带宽；copy-on-write仅在生命周期完整且实测盈利后考虑。
+
+`B_target=Le+ρ(E_dir/π+G(R_read))`
+
+`R_candidate=(1−α)R_read+αB_target`。
+
+α按sample count、variance、dirty/age定义；先用可审查固定系数/fresh initialization建立oracle，再做动态权重。direct项独立算/验证，不把旧EMA direct每帧重新叠加。不同workgroup不能读到同轮刚写的radiance。一个world round不因多View重复执行，同queue后续consumer按发布顺序读取。
+
+离散传输为`B=Q+KB`：物理ρ<1且transfer不产生额外增益时可收敛；ρ=1封闭空间、插值增益、高emissive必须用独立f32闭环检查。不能为防爆任意clamp能量或缩ρ。非finite/range错误拒绝candidate并诊断，不把NaN清零当修复。
+
+geometry/material/light/environment revisions进入validity。sun/sky变化全域refresh，不重做voxel/distance；local灯的间接影响不止灯range，必须有传播或全域年龄刷新兜底。首版全局light epoch：直接变化立即dirty，间接旧值标stale逐轮刷新，不能冒充当前有效。
+
+冷启动/新light epoch必须有独立的 **direct/emissive seed** 阶段：先对当前几何求`Q=Le+ρE_dir/π`，只有必需visibility已确认的Q才能作为该epoch的零间接初值；间接状态仍标未收敛。后续Jacobi从同epoch已初始化Q/B读取，不要求邻面先有“完整多反弹”才能开始，否则全域cold/关灯后会陷入互相Unknown的死锁。未初始化命中面不是black valid，也不转sky。预算逐批初始化时只更新依赖已就绪的cohort，并保证Q优先队列公平完成；旧epoch不混入新epoch。直接项和间接收敛confidence分别记录。
+
+调度新表面/dirty→低confidence/高variance→接近最大age，防饥饿。每轮上限U、有效surface数A时，全遍历至少`ceil(A/U)`轮；k次可见反弹至少需相应完整更新轮次，不能称一帧免费多反弹。响应帧数需在Sponza开关sun/sky/emissive后冻结，不虚构已达目标。
+
+### 8.3 Unknown和旧值
+
+必需ray任一Unknown，不将其余ray重新归一成完整半球。保留仍匹配geometry/material/lighting有效域的cohort，或发布invalid并排队补齐。camera移动但key未变可保留；geometry移动、alpha变化不能用旧遮挡；light变暗不能永久保留旧亮值为valid。全局sun/sky连续变化时采用已提交的离散lighting snapshot轮次：当前轮Q/B不改epoch，后续变化coalesce到下一轮，保留capture时间/age与当前光照差异；不每帧重置Q导致永不收敛，也不把有延迟的轮次标为当前时刻精确结果。
+
+无有效数据写`D=0,confidence=0,validity=unknown`，明确为未完成估计，不能伪造confirmed miss或补unoccluded sky。可视化stale过渡必须单独标记/计数，不能用于正确性通过。完整Sponza稳定窗口需无非故意注入的Unknown/fault/capacity拒绝。
+
+## 9. Screen Probe、重建与Native消费
+
+### 9.1 解开当前管线依赖环
+
+GI在NativeSurface前生成D。`GiScreenGuide`从最终Visibility winner、Depth、Work/FrameInstance/source恢复position、geometric/interpolated normal、previous position、完整surface identity和validity；只物化真实consumer所需窄guide，不创建通用SurfaceRecord，不迁移NativeTemporalSeed writer。
+
+Motion与Surface共享矩阵、jitter、origin和viewport约定；可读`NativeTemporalSeed.previousCamera`的已提交相机，不能读本帧尚未写的seed纹理。形变无真实previous stream则motion invalid。guide几何normal不等于最终normal map。参考质量profile要求最终D按实际native receiver shading normal重建：guide在需要normal图的unique program中复用native normal projection及C/X/Y/LOD链，计入重复normal求值的采样/带宽；几何normal另用于表面/遮挡拒绝。不能用几何normal替代后声称等价。最小oracle覆盖normal-map、切线手性、负scale与两种normal的用途。
+
+### 9.2 完整参考trace profile
+
+每16px一probe，tile内按donor jitter，36条等面积上半球ray。1920×1080为`120×68=8160 probes`、`293,760 rays/frame`；8×8为522,240。world solver rays另算，screen hit率也不能直接抵扣全部查表/材质工作。
+
+短screen trace保留near-plane clip、HZB advance、thickness/front-face/edge fade。hit先定位world surface radiance/exception attachment；可选历史加速读取上一已提交`GiDiffuseOutgoing`，核对hit→previous UV、depth/normal/identity/material/light epoch。无效继续world，不用black代替sample。不能从最终HDR采specular、SSR、aerial/fog、tone mapping或auto-exposure结果作为漫反射出射。
+
+`GiDiffuseOutgoing`由NativeSurface正常一次材质求值后按需写：`Le+diffuse·(directDiffuseIrradiance/π+D)`，使用与主shader一致的clearcoat/物理diffuse分量，不含镜面/雾。它是下一帧screen consumer的有限产品，不再跑第二次全率native shading；不回注world solver，避免screen反馈重复输运。
+
+共享当前final HZB需适配`.y`nearest、FP16向上误差和非POT实际coverage。M5先验证共享；无法保留接受/拒绝语义时，使用具名R32 nearest pyramid，计入实际尺寸和mip dispatch：未padding的1080p约10.55MiB，若使用donor padding则按padding后尺寸重算，不能仍报10.55MiB。不能为省资源删screen trace。决定记录于执行文档。
+
+### 9.3 SH、过滤和缺支撑
+
+Projection保留9个L2 RGB basis、`2π/N`、下半球mean mirror、finite处理；cosine estimator不能直接替SH权重。Unknown方向有mask，不以black进入有效mean；未完整probe优先补采样/保留合法history，不能伪造完整confidence。
+
+两次filter按step1/2 ping-pong，保留normal/双向plane权重。thin wall、depth和identity lifetime断点先硬拒绝；完整identity用于时域，空间不要求相邻triangle index相同，否则平面碎裂，但必须兼容instance/material/side并通过平面/可见性。
+
+全率重建先近4probe，支撑不足搜外12；SH余弦卷积先得E，再除π得D。硬拒绝后不能用donor loose fallback跨墙。仍无支撑的有效pixel进入有界补充receiver/ray队列，复用hybrid query与history；队列按最坏全屏准入，分批或明确invalid，不漏细杆/小物体，不恢复旧Surfel resolve。
+
+历史依次校验motion、identity、revisions、depth slope/normal、finite；稳定值才blend。统计clamp限制历史离群，不修改物理目标。camera cut/resize/policy变更清history；低confidence不能默认混unoccluded IBL补亮。
+
+### 9.4 Publication和能量边界
+
+Native产品为`indirect-diffuse`：`rgba16float RGB=D,A=confidence`；world/view revision由binding uniform保存，pixel级identity/validity只在history真实消费时分配。black是合法D；background/invalid/tail完整写零validity，不能读旧tail。
+
+NativeSurface乘一次diffuse和material_visibility，clearcoat沿现有base attenuation；不重复XeGTAO screen AO、不二次除π、不叠加diffuse IBL。debug不改变主HDR writer。world B/D固定scene-linear，按现有radiometry边界转工作域；outgoing history若为pre-exposed需保存capture scale、采样前转回scene-linear。曝光变化不应触发world relight。
+
+## 10. 事务、dirty和退休
+
+geometry与radiance正交：`geometry={unknown,pending,valid,stale,fault}`，`radiance={uninitialized,pending,valid,stale}`；携带device/world/product/slot generation、geometry/material/light/environment revisions、age和transaction。热表index有上界且代际匹配，完整identity留cold目录。
+
+| 事件 | 必需处理 | 可复用 |
+| --- | --- | --- |
+| camera小移动 | View重投影，跨slab才需求更新 | 未变key的world数据 |
+| clipmap滚动 | 新key入队，旧slot按最后fence退 | union内key匹配brick |
+| 刚体移动/删除 | 旧+新bounds dirty，refs/attachments失效 | 无关brick |
+| albedo/emissive变 | attribute/radiance失效 | alpha/geometry未变的distance |
+| alpha/displacement/side变 | coverage/voxel/exact/distance/radiance失效 | 不能用旧occupancy伪装当前 |
+| sun/sky/local变 | light epoch、有界refresh | geometry/distance |
+| encode后abort | 不推进表、parity、age、camera、序号 | 上一提交snapshot |
+| submit成功 | 按同queue顺序发布角色，登记所有consumer fence | 后续command有序消费，无CPU wait控制当前frame |
+| submit/fence失败 | poison candidate，停止消费/恢复 | 失败版本不能重新valid |
+| resize/View retire | 仅View资源最后使用fence后释放 | Scene world缓存 |
+| device loss/Scene retire | epoch拒绝迟到IO/map/PSO，幂等清active/pending/retired/pins | 不跨device复用handle |
+
+构建中source再变：捕获版不可变，发布仅限其仍合法适用域；新dirty排下一轮，防无休止重启，也不能把旧revision改名。迟到callback核对epoch、transaction与owner存活。
+
+多View由一个world coordinator安排写入；View读本command已完成encode的新snapshot或上一合法snapshot。不能两个未提交candidate写同pool/parity；一个View释放不提前销毁其他View的shared lease。CPU取消不能替代GPU fence。
+
+## 11. Cost Cards、能力与容量
+
+### 11.1 完整资源账
+
+N=resident bricks，P=pending bricks，X=exception attachments，R=retired集合，W×H=内部尺寸，Q=ceil(W/16)ceil(H/16)。
+
+`GI_peak=26816N+26816P+96X+indirection+exact refs/BLAS增量/page pins+scratch+screen+R`。
+
+共享VG/BLAS/TemporalSeed不能重复算新增，也不能从同时峰值漏掉。GI导致Geometry页无法回收的pin必须列因果账。
+
+| 1080p参考资源 | 算式 | MiB近似 |
+| --- | --- | ---: |
+| 4096 resident bricks | 26,816B/brick | 104.75 |
+| 64 pending bricks | 同上界 | 1.64 |
+| indirection | 5×12³×16B | 0.132 |
+| 262,144 exception attachments | 96B/条 | 24 |
+| ray atlas | Q×36×8B | 2.24 |
+| SH ping-pong | Q×176B×2 | 2.74 |
+| D history ping-pong | WH×8B×2 | 31.64 |
+| diffuse outgoing history ping-pong | WH×8B×2 | 31.64 |
+| history depth | WH×4B×2 | 15.82 |
+| 窄guide示例上界 | normal4+motion8+identity16+valid4=32B/pixel | 63.28 |
+| **小计** | 未含scratch/exact refs/AS/额外normal history/continuation/retired | **约277.9** |
+
+两份normal history再加约15.82MiB；guide示例32B只含一份normal，若几何normal与shading normal都物化，再加4B/pixel（1080p约7.91MiB），或计按需几何恢复的ALU/读取。continuation达O(ray count)，按实际stride准入。guide按需恢复、合法history共享和压缩可删除部分bytes，但需真实consumer与成本对照。多View/resize/retired并存继续放大峰值。2048 bricks只减少约52.38MiB，不能证明覆盖仍足够。
+
+上述277.9MiB不是完整硬上限：world未更新记录的整份radiance copy在4096 bricks时每轮约16MiB read+16MiB write，attachments另算；每轮copy与dispatch必须进成本卡。所有队列、allocator、cold identity目录、history identity/normal及exact引用在M0按字段补齐，动态source/AS开销作为显式准入reservation，不能借“另算”变成不受约束。
+
+这些是保守参考布局和容量算式，不是实测分配、显存总量或4GB性能承诺。准入依据实际device limits、组合资源和完整工作集，不能自动减少几何覆盖满足预算。
+
+### 11.2 机制成本卡
+
+| 机制 | ADD/DEL、访问 | ALU/samples/同步/dispatch | ideal / expected / worst |
+| --- | --- | --- | --- |
+| Sparse store | ADD key/metadata、随机indirection；DEL未分配payload | allocator/checked scan atomics、publication；稳定帧不清全volume | 空间稀疏节省 / Sponza占用待测 / 密集时比dense更贵 |
+| 两阶段voxel | ADD candidate/conflict scratch、二次source读；DEL竞态多字段写 | column coverage、winner/risk atomics、native纹理；coverage/resolve至少两阶段 | 少重叠 / 长面切分 / 重叠大量exact，不截断 |
+| Local distance | ADD4B/voxel、dirtyoccupancy读、query随机读 | 6轴sweeps+barriers，O(512)/brick | 大空cell少DDA / 松下界部分收益 / 贴表面零收益仍付税 |
+| Exact | ADD refs、attachments、page pins和共享AS增量；DEL全场景packed/TLAS须实际删除 | interval nearest/MASK continuation/material/VT samples、stack | 低风险0% / 实际比例待测 / 100%接近软件triangle成本加管理税 |
+| Radiance | ADD双代、direct/age，未更新copy带宽 | U表面×r gather+shadow rays；随机命中、每轮发布 | 静态稳定 / 分预算刷新 / 全场dirty且异常高时全刷新上界 |
+| Screen probes | ADD Q×36 atlas、双SH/history/guide/outgoing；DEL Surfel full-rate lookup实际代码 | trace/project/filter1/filter2/reconstruct至少5阶段，加guide/history及必要pyramid | screen合法命中多 / Sponza待测 / 全world与补采样到全屏 |
+| 生命周期 | ADD pending+retired与revision读 | 版本校验/提交观察，不新增frame submit | 稳定无replacement / resize短暂双份 / 多View+loss前同时峰值 |
+
+禁止把dispatch数少当性能已好；也不能因world solver每次3ray就忽略direct shadow、exact、screen 293,760ray和补采样。记录node/cell visits、alpha/VT samples、barrier、copy bytes、pipeline数量与CPU编码成本。
+
+### 11.3 优化候选的0/50/100%与break-even
+
+Sparse存储的内存条件：logical brick总数L、占用率f、dense/sparse payload相同P、indirection I、每brick管理M、额外峰值S：`dense=LP`，`sparse=fL(P+M)+I+S`，收益条件`f<(LP−I−S)/(L(P+M))`。f=0/0.5/1分别代入；f=1无payload节省且有管理税。必须同含全部levels/sidecars计算，不能拿48MiB和另一完整141.75MiB比。
+
+时间条件单独量：distance成功跳过比例s、可省DDA成本T、额外field构建摊销+读取C，净收益`sT−C`；s=0/0.5/1为`−C/0.5T−C/T−C`，break-even `s>C/T`。若理想也不赚钱，停止持久field加速，保留完整DDA与设计记录，不以它为常规hot path税。
+
+Hybrid exact比例e、voxel cost Cv、exact Ce、索引税Ci：`C=(1−e)Cv+eCe+Ci`；e=0/0.5/1时分别为`Cv+Ci`、`(Cv+Ce)/2+Ci`、`Ce+Ci`。只有对照完整query的相同ray/material/coverage工作才可称盈利。异常高不能强迫降比例。8³/16³对照保持世界覆盖/voxel尺寸/算法profile相同，区分payload利用率、更新粒度、邻接、scratch和实际GPU时间。
+
+4～8ray、radiance压缩、local dense region、跨brick halo均属独立候选，不作为首版隐含降配。优化不得删除完整profile的必要阶段。
+
+### 11.4 WebGPU能力和上界
+
+创建前协商：`maxBufferSize/maxStorageBufferBindingSize`、storage/textures/samplers每stage数量、bindgroup数量、texture维度/array layers、workgroup storage/invocations/size、dispatch dimensions以及当前使用的format features。沿现有材质projection真实binding union检查，不能假定任意25种材质都能塞一个group；超限时按unique native program分阶段resolve，记录PSO/dispatch，不退VM。
+
+数据缓冲可按已准入固定bank分段；不假定bindless、ray tracing、subgroup、固定wave宽、64bit原子或indirect dispatch count。scan total与bytes乘法溢出均在分配前checked；GPU散写前验证容量与完整写域。队列/stack/attachment满需续作、扩到准入上限或拒绝candidate；禁止clamp丢工作。timestamp不可用明确缺成本计时，不能当0ms。
+
+## 12. 原子替换与删除边界
+
+V3先在独立oracle和完整隔离closure中构建producer→D→同一Native消费数学；不把半成品接旧Surfel。最终一个架构单元一起改：`WorldRenderState`、Renderer配置/prepare/enable/retire、FrameProgram stages/products/bindings/lowering、NativeSurface profile/binding17、GI native material projection、公开exports/devtools、所有直接示例面板/controls与distribution资产。
+
+新API建议`globalIllumination`配置与`setGlobalIlluminationSettings`，语义为唯一V3；不保留`surfelGi`别名/runtime选择器。最终命名在M0核对公共API后固定。其他示例只迁移编译/调用，不增加完整场景验收要求。独立Surfel专属demo如无新产品用途可删除/迁移，不保留旧runtime展示。
+
+立即删除Surfel pool/grid/spawn/find-missing/MSME/guiding/radial-depth/integrate/full-rate-resolve专有生产链与专有noise资产（先核对其他consumer）。WorldRay共享几何/BLAS/material/lease若V3真实消费则保留；仅旧Surfel需要的host/state删除。表示测试退休/迁移；material、normal、coverage、HDR、motion、publication、abort/retry、device loss、唯一writer和fence语义由新owner验证。旧V2实际失败不改写为V3通过。
+
+## 13. Sponza验收与边界
+
+使用[已锁定资产](../../examples/integrated/sponza/source-lock.json)：Khronos glTF-Sample-Assets `8f492390ddc7a2ae221a1369ef560589cf8c70fb`，保留hash、Crytek/CryEngine许可记录及完整geometry/material。不换另一个同名Sponza、不重贴schema；需要recook按当前产品格式生成并保存身份。
+
+视点复用atrium/arcade/upper/overview，覆盖日照庭院、阴影拱廊、上层、完整模型；新增重复camera path须记录精确矩阵/时间。固定曝光与scene-linear D/HDR做算法判断，显示曝光另列，不能用整体提亮称GI修复。
+
+| 维度 | Sponza动作 | 必查 |
+| --- | --- | --- |
+| 稳态/颜色反弹 | 固定四视点、完整收敛窗口 | 非零有效provider、无自照明/双π/双IBL、遮蔽处能量可解释 |
+| 移动/转向 | 缓移、180°转向、camera cut、clipmap来回滚动 | 屏外遮挡保留、无跨墙history、未变brick不重复voxelize |
+| 光照/material | sun方向/开关、sky强度、emissive与alpha编辑 | geometry/radiance dirty区分、变暗无永久残留、MASK接受/拒绝正确 |
+| 刚体 | 移动一个既有实例并恢复 | 旧+新AABB失效、world/query/reprojection一致 |
+| Residency/预算 | 延迟源页、pool接近满/超量、exception100%、continuation满 | Unknown不当天空、无截断、拒绝可恢复、重试无泄漏 |
+| 生命周期 | resize/奇数尺寸、两View交替/释放、GI off/on、abort/retry、device destroy/recovery、Scene release | parity/identity未错进、shared world不早退、accounting/pins归零 |
+| 组合/成本 | 当前Native/VSM/AO/SSSR/VT/FSR3同开，1080p原生比例 | 单一HDR writer、完整工作量、所有owner峰值、stage时间与CPU编码 |
+
+独立语义oracle包括：lower bound≤CPU几何/occupied-box真距；DDA/exact最近hit及MASK continuation；两个不相交面/薄墙正反radiance；constant environment的SH卷积`D=L`；cosine gather的π；两/三面解析传输收敛与关灯；Unknown cohort原子拒绝；identity wrap/abort/loss。最小输入不替代完整Sponza画面。
+
+Sponza diffuse reference可对锁定primitive和ray做离线高样本exact CPU/GPU积分或可复核的reference capture；高样本也要记录同材质/光照/法线/visibility合同，不把旧Surfel画面当绝对真值。阈值先根据f32误差、MC方差/标准误和voxel footprint冻结，再比较生产结果；不得看失败后放宽容差。完整AAA/热稳P50/P95与组合性能资格留最终集成，本模块仍需真实正确性、容量、生命周期、画面和必要成本闭合。

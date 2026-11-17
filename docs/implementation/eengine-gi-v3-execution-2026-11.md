@@ -1,0 +1,284 @@
+---
+id: implementation/eengine-gi-v3-execution-2026-11
+state: current
+verifies:
+  files:
+    - docs/design/eengine-gi-v3-surface-radiance-2026-11.md
+    - engine/src/render/gi
+    - engine/src/render/rayquery/WorldRayScene.ts
+    - engine/src/gpu/GeometryQueryWorkingSet.ts
+    - engine/src/gpu/GeometryQueryCut.ts
+    - engine/src/gpu/GeometryQueryCoverage.ts
+    - engine/src/gpu/VirtualGeometryResidency.ts
+    - engine/src/gpu/NativeGiMaterial.ts
+    - engine/src/render/program
+    - engine/src/render/pipeline/RendererCore.ts
+    - engine/src/render/WorldRenderState.ts
+    - engine/src/render/temporal/NativeTemporalSeed.ts
+    - engine/src/shaders/native_surface.ts
+    - engine/src/index.ts
+    - engine/src/devtools.ts
+    - examples/integrated/sponza
+    - validation/labs/sponza
+    - tools/gpu-oracle.mjs
+---
+# EEngine GI V3 执行文档
+
+日期：2026-11-17。源码研究基线：`f6c0678d286ceecda9b745af6ceb2ea105a3c440`。唯一目标设计为[GI V3详细设计](../design/eengine-gi-v3-surface-radiance-2026-11.md)，全局约束见[母稿](../architecture/native-shading.md)，失败分类见[VALIDATION](../VALIDATION.md#validation-failure-contract)。
+
+## 1. 授权、当前事实与实施状态
+
+本轮用户授权：按提供的GI V3草案生成详细设计/执行文档，完整场景仅Sponza，并根据当前源码纠正细节。初次文档交付未开始运行时代码实现；用户随后明确授权仔细复核修正、提交文档并开始M0。当前授权范围到M0闭合，不自动跨入M1。 不使用子agent，只使用仓库内skill。
+
+当前生产仍为Surfel GI V2；V3生产闭包尚未实现。当前Geometry Query虽有world demand/cut接口，但精确源面强制细化、完整WorldRayScene、GI material缺emissive、pre-Surface缺本帧Motion/HDR等事实已在设计对照表处理。B++与World/View Phase1历史终止，不恢复其ABI或施工路线。
+
+| 单元 | 当前状态 | 对外结果边界 |
+| --- | --- | --- |
+| 文档与源码/来源核对 | 本轮已完成正文；文档检查结果见末节 | 只有设计，不代表V3算法/GPU/性能通过 |
+| M0 约束/profile/容量/API冻结 | 本轮授权启动 | 8³和6×6为推荐基线，未有GPU盈利证据 |
+| M1 World demand/coverage/pool事务 | 未开始 | 不把已有Query接口当完整V3 |
+| M2 Voxel/native material/exception closure | 未开始 | 精确query与命中面radiance均需新闭包 |
+| M3 Occupancy/distance/hybrid query | 未开始 | 无production V3 traversal |
+| M4 Surface Radiance Solver | 未开始 | 无V3多反弹/动态验证 |
+| M5 Screen Probe/Native isolated closure | 未开始 | 无V3屏幕重建/时域验证 |
+| M6 原子生产切换/Sponza集中验收 | 未开始 | Surfel旧生产owner未删除 |
+
+执行顺序为M0→M1→M2→M3→M4→M5→M6。每单元完成architecture review、相关编译和少量独立语义/生命周期检查；GPU作业串行。不每patch全套build/browser/benchmark，不以整Renderer FPS资格阻止前置编码。M6集中新鲜build:test、完整接线/画面/容量/成本。完整组合正式热稳性能与AAA资格另留最终集成，但已知缺陷、漏工作、失控容量不能延期。
+
+未来用户若授权连续实施，按该轮明确范围推进；未连续授权时单元闭合停下一边界。整个GI模块结束后停下一大模块，不自动做大世界远场、skinning或反射重构。
+
+## 2. 施工不变量和共享交付物
+
+- 当前模块只有一份目标设计与本执行文档；状态、失败、实测与未运行原因只写本文件，不复制到导航/设计。
+- 新闭包隔离构建/验证完整后，M6一次切换所有production ownership并立即删旧依赖；稳定边界不保留V2/V3选择器、桥或旧fallback。
+- 所有工作进入既有GPUCommandContext/frame submit，无独立GI submit、同帧readback控制或CPU根据当前ray count发工作。
+- 页缺失、coverage不全、形变未接入、ray budget耗尽、容量拒绝都是Unknown/continuation，不能当环境miss。
+- 更新预算只决定先后，不允许截断source identity、triangle、pixel、exception side或合法ray。count/scan/admission/scatter必须完整。
+- 新实现采用/移植范围必须对应[来源账本](../porting/renderer.md#gi-v3-source-map-20261117)。移植项先有license/具体函数映射，再独立oracle及生产consumer；此三者齐备才提升相应adoption。
+- debug/counters只对实际产品，异步读回仅显式diagnostics或延迟streaming。无当前consumer的数据不分配。
+
+建议运行时结构：`render/gi/v3/`放world/coverage/voxel/exception/distance/radiance/view owners，`shaders/`放对应生成器；共享Geometry Query/BLAS/material代码继续归现有owner。名字可按实际代码调整，但不能把算法吸入Renderer或Loader。
+
+每单元评审统一检查：producer→产品→全部当阶段直接consumer、binding/reset/tail、limit/admission/overflow、唯一writer、commit/abort/retry、迟到callback、device epoch、所有fence退休与成本卡。未接下游consumer明确归M5/M6，不用占位consumer冒称生产验证。
+
+## 3. M0：固定可执行profile和资源边界
+
+**目的：** 把草案候选变成可实施决定，不先做多周benchmark或预建完整宿主。
+
+### 工作
+
+1. 重新核对授权时HEAD、working tree及`RendererCore/FrameProgram/NativeSurface/GeometryQuery/NativeGiMaterial`真实消费者，记录与本基线差异；不得按历史B++接口施工。
+2. 固定选中profile：8³ interior、5层clipmap、精确source cut、occupancy DDA+局部lower bound、exception attachment、双代radiance、16px/6×6/L2/两次filter/full-rate输出。
+3. 逐项确认设计中的具名算法变更：MASK conservative envelope+exact、区间exact而非完整WorldRayScene、双面attachment、Unknown终止、Jacobi、diffuse-only历史、硬边界拒绝及receiver补采样、排除donor额外AO。不得把它们统称binding适配。
+4. 固定GiWorld/GiView API、全局GI配置名称、产品量纲、revision字段和失效表；确认不保留`surfelGi`别名/双owner。先设计内部GPU stride/offset，说明完整身份冷目录如何解析，generation wrap如何强制失效。
+5. 按实际device limits规划pool/banks/attachments/source refs/scan/continuation/stack/screen/retired admission，计算乘法溢出、allocator索引和dispatch上界；完整列resident/pending/scratch/history/retired及GI源页pin。
+6. 核对完整Sponza lock/source/license/当前cook和world AABB/scale。确认coarse覆盖整个模型与移动路径，world bounds外“无几何”由谁证明。
+7. 为源kernel建立最小pinned reference输入和license/NOTICE清单；可把下载源码留`.local`作研究，生产复制需随包携带MIT attribution。Brixelizer仍是参考，禁止暗中升级为已移植。
+8. 用设计公式核对8³/16³、sparse占用0/50/100%、distance/exact break-even。16³完整GPU配对可留M6前的局部成本对照，不影响M1开工。
+
+### 输出/关闭条件
+
+- 一个完整profile、一个API、一套可准入容量模型，无待定的必要生产owner。
+- 参考实现映射可定位到源文件/函数；没有核心算法步骤被标可选后删除。
+- 只做必要的CPU容量/数学核对与最小shader可行性检查；没有正式性能通过声明。
+- 如果完整材质/geometry/limit无法支持目标，报告具体缺口；质量/能力改变需按用户授权处理，不自行切4～8ray或粗cut。
+
+## 4. M1：Scene demand、coverage和稀疏pool事务
+
+**输入：** current Scene/instance snapshot、VG Products、Query cut/streaming、View union、M0资源profile。
+
+**输出：** 可独立验证的brick目录、pending allocation、source assignment与完整coverage；不提前生产可用D。
+
+### 工作
+
+- 在`WorldRenderState`下构建Scene/device唯一GiWorld。View注册/注销需求，合并空间union；camera原点不直接清world。
+- 复用`GeometryQueryWorkingSet`延迟feedback、`requestQueryCut`、`queryPagesAvailable/retainQueryGeometry`，但GiWorld独立管理自己的consumer注册/撤销与epoch。
+- 为brick域提供局部完整coverage：静态当前Product、合法material、instance lifetime/transform、形变/透明不支持项均有明确flags。不能沿用全局certificate导致一个无关缺页污染所有brick，也不能忽略域内缺页。
+- 实现logical key/toroidal table、checked allocator/free list/generation、known-empty directory、pending/active/retired映射。空区域只分目录，不分surface payload。
+- 完整count/scan/scatter产生cluster/brick assignment；source overlap和长triangle引用可续作，overflow拒绝candidate且留下完整需求。
+- 捕获revision；source变动标旧/新AABB；普通构建lease到fence后释放。并发candidate数量P受准入上界约束。
+- 实现submit/abort/retry角色推进和allocation回滚；device loss拒绝迟到feedback与PSO；Scene退役撤销streaming consumer与pins。
+
+### 独立验证和关闭
+
+CPU核对负坐标/floor/mod、环绕key alias、generation wrap、capacity乘法；最小真实GPU输入验证完整/缺页/空域/不相关缺页、旧新AABB、count尾和overflow。首次encode后abort→retry不改变active目录；loss/retire后迟到结果不写新epoch，accounting归零。
+
+不要求完整Renderer或Sponza此时能出V3画面。关闭的是pool/demand事务，不是radiance正确性。
+
+## 5. M2：Voxel、native material、exact surface闭包
+
+**输入：** M1 source assignments、VG页leases、native material publication。
+
+**输出：** 一代pending surface store、exception index/attachments及geometry publication。
+
+### 工作
+
+1. 移植Solstice `voxelize_triangle/clip_span`投影扫描数学，保留必要边界/column覆盖；接当前VG source属性/变换，不走raster visibility list、不引入GLB副本。
+2. Pass A deterministic winner+risk；Pass B单writer resolve。winner索引指完整source目录，不能用hash碰撞代替identity；normal/Le/ρ来自同一个candidate。
+3. 扩native GI projection支持emissive，保留baseColor/metallic/alpha、实际UV/LOD/transform、VT反馈与材质lease。按unique program组织，binding超限时合法分阶段，不退General VM。
+4. 区分ρ/Le dirty与alpha/geometry dirty。MASK/hashed使用保守envelope，真正接受/拒绝由现有native exact coverage完成；退化/薄面/开口/多面冲突进入exact。
+5. 复用WorldRay共享BLAS acquisition、triangle/MASK/material求值；新增brick→descriptor完整空间索引和区间查询所需状态。生产不再依赖完整scene packed arena/TLAS；独立oracle可使用完整WorldRay作参照。
+6. 建exception surface attachment的count→admission→scatter、primitive/fragment/side映射、代表点/barycentric、材质/geometry revisions和双代radiance空间。正反side独立，完整覆盖不能按winner截断。
+7. 普通geometry完成后释放短期源pins；exact长期pins记录因果账。geometry snapshot在source/coverage/attachments/material同时匹配时发布，abort撤销pending。
+
+### 验证和关闭
+
+最小GPU核对投影扫描与独立triangle-box覆盖；长/退化/边界三角形、多writer重叠不拼字段、normal/UV/LOD/纹理解码、VT缺页与feedback、MASK reject继续遍历、薄墙双面locator、attachment/ref容量拒绝恢复。普通和exact路径必须都产生非零有效surface，不以全部Unknown通过。
+
+M2只证明几何和材质/attachment定位，radiance仍归M4。任何源算法省略必须写明原条件与本地等价/差异，不能写“采用Solstice”代替映射。
+
+## 6. M3：Occupancy、保守distance与Hybrid Query
+
+**输入：** 一致geometry snapshot、occupancy/exception index/source leases。
+
+**输出：** 可供world gather和screen使用的统一query，含status/nearest hit/locator/continuation。
+
+### 工作
+
+- 建已知空/unknown/nonempty/exception层次；父节点仅全children known-empty才可跳。
+- 实现6轴L1距离变换和设计的L1/√3下界，f32向下误差，步长限制brick有效域；未知seed/边界不制造正距离。
+- 实现brick/cell DDA、layer选择、前后向/零方向/平面起点/角点tie；层级切换不能重复取样或跳过空隙里的近面。
+- 风险cell按有序t区间调用exact，最近accepted hit优先；exact miss返回DDA继续。返回合法面locator，不采其他side的radiance。
+- query终止完整区分confirmed miss、Unknown域外、缺页、stale revision、step budget、fault。需要时保存GPU continuation，按完整队列/stack容量准入；同command优先完成，跨提交world continuation固定所有输入epoch/leases，screen未完成在下一帧重新采样，禁止向新camera帧续写旧结果。
+- self offset使用真实surface位置与误差；source primitive/side只排数值自交，不跳整个instance。
+- 距离加速有明确counter：field build bytes/time、query reads、DDA步数、跳过cell和额外成本。关闭distance只允许诊断同算法结果对照，不能留下双生产后端。
+
+### 验证和关闭
+
+独立CPU对小brick枚举occupied-box真距离，所有GPU `d_safe≤d_true`，空seed/边界/unknown仍成立；oracle不能复用同一WGSL公式当唯一预期。真实GPU穿薄墙、邻brick、远层/返回近层、MASK继续、nearest exact与voxel排序、max_steps/continuation满、域外不当sky。
+
+结果含hit/miss/unknown/fault各分支有效触发及负例；验证按实际f32误差冻结容差，不在失败后放宽。局部成本不盈利时可记录保留DDA、移除常规field税的明确设计调整；不能为了distance名义使用错误跳步。
+
+## 7. M4：Surface Radiance Solver
+
+**输入：** M3 query、M2完整surface/attachment、Sun/sky/local light/native environment products。
+
+**输出：** 带geometry/material/light/environment revision的双代surface radiance。
+
+### 工作
+
+- 同一radiance pool update处理普通surface和exception attachment，正反side独立basis/visibility。
+- Direct注入Sun、当前支持local lights；环境在cosine gather miss消费一次；Le每表面一次。sun disc与sky分离，camera light cluster不能漏屏外灯，VSM无完整coverage不能直接复用。
+- 严格previous-read/candidate-write，保留未更新tail，copy或不可变页引用均计成本；同world多View只调一次world round。
+- 实现独立direct/emissive seed初始化，区分同epoch已初始化B与间接收敛confidence，避免cold/light变化后邻面互相Unknown死锁；实现α定义、有效样本与Unknown whole-cohort拒绝、variance/age/dirty优先级、最大等待和有界refresh。
+- Light变化刷新direct及间接依赖，old bright history不能永久valid；geometry/material变直接失效旧locator。场景revisions持续变化时不无限重启所有构建。
+- scene-linear scale/range/finite验证，f32计算、packed存储；无任意energy clamp或ρ缩小。无法表达HDR要显式失败/冷切scale或f32profile。
+- 连续sun/sky变化固定当前lighting snapshot轮次，更新coalesce到下一轮，声明capture age，防止每帧重置冷启动；独立GPU timing/counters区分gather、shadow、exact、material/VT、invalid cohorts、更新age，而非将总Integrate称纯traversal。
+
+### 验证和关闭
+
+解析常量环境与cosine π；两/三表面离散传输、Le一次注入、direct一次注入、ρ闭环、薄墙两侧不串光；跨workgroup强制读取previous，变暗/关灯/新表面刷新与Unknown拒绝；abort/retry parity、material/geometry/light epoch和FP16范围。CPU f32或高精度reference独立于生产shader，记录MC样本/方差。
+
+关闭需有非零多反弹、动态变化、完整更新上界及内存证据；不要求此时已跑整Renderer FPS。初始3条world cosine rays是起始参考，真实confidence/响应与最大age需核对，不以EMA掩盖低质量。
+
+## 8. M5：Screen Probe与隔离Native闭包
+
+**输入：** final Visibility/Depth/instance transforms、world snapshots、previous submitted histories。
+
+**输出：** 全率D/有效性、下一版screen history、可验证的Native消费闭包。
+
+### 工作
+
+1. 新增窄GiScreenGuide；从winner/source与当前/上一矩阵重建position/normal/motion/identity。最终D按native receiver shading normal求SH；有normal图的program复用native normal projection及C/X/Y/LOD链，另留几何normal作拒绝依据，计额外采样/bytes。复用几何恢复helper，不读尚未写的本帧temporal seed，不造Universal SurfaceRecord。
+2. 适配现有final HZB的nearest/FP16/非POTcoverage并做最小GPU对照；无法保留donor语义则用明确R32 nearest pyramid，补成本与生命期。
+3. 移植完整16px/6×6 probe jitter/direction/短screen trace；命中定位world radiance，合法previous diffuse outgoing加速，无效继续world。不能默认采最终HDR。
+4. 忠实SH9 basis、等面积2π/N、下侧mean mirror、finite处理；保留step1/2两次spatial filtering与近4/外12重建。明确Unknown方向mask和partial cohort策略。
+5. 加硬depth/normal/identity/side拒绝，防墙后混合；缺支撑生成补充receiver队列，完整全屏最坏域capacity，不能让小物体永远无GI。
+6. 时域历史深度斜率/normal/revision/motion验证、camera cut/resize reset、current/previous角色只在submit推进；不复制donor额外screen AO。
+7. 在同一NativeSurface shader消费数学的隔离宿主中核对`D×diffuse×material_visibility`，不二次π/IBL/AO，clearcoat/HDR语义一致。
+8. 按需在NativeSurface已有材质求值结果写下一版`GiDiffuseOutgoing`，并保留identity/depth/normal/scale/revisions；不回注world，不增加第二遍全率材质求值。
+9. FrameGraph明确world read/write、guide/HZB/probe/D/history feedback宏依赖；无当前帧环、跨queue假同步或新frame submit。
+
+### 验证和关闭
+
+最小真实GPU覆盖非整除尺寸、背景/tail完整写域；常量环境`D=L`，normal map/几何normal差异；穿墙拒绝、少支撑小面、camera/刚体motion、disocclusion、preExposure变化、invalid previous image继续world。frame abort/retry不翻history；View resize/retire不释放Scene cache，两View共享只读/有序更新通过。
+
+M5可用隔离closure验证新producer→D→相同Native数学；不得把V3挂旧Surfel填空，也不能把隔离结果称正式production cutover通过。
+
+## 9. M6：原子切换、删除与Sponza集中验收
+
+### M6a：一次ownership切换
+
+切换前M1～M5各闭包已完成，待执行的完整场景检查只留本单元。一次修改全部直接消费者：
+
+| 当前owner/seam | 切换要求 |
+| --- | --- |
+| `WorldRenderState.surfelGi` | 唯一GiWorld，Scene/device共享，View注册/退役完整 |
+| `RendererCore` prepare/settings/releaseWorld/releaseView/error/recovery | 新GI API、事务/设备epoch、streaming consumer，不留下旧pending/error链 |
+| `RendererConfig`、`index.ts`、`devtools.ts` | 只导出V3设置/诊断，解释生命周期/能力/成本，不保留旧别名 |
+| `FrameProgram`、Bindings、Lowering | GI stage/products/binding/reset/graph依赖全部切换，无旧cache import |
+| `GpuNativeMaterialPublication`/`NativeGiMaterial` | emissive/coverage/VT真实projection与retainGi代际完整 |
+| `NativeSurface`/shader profile | 唯一D consumer/绑定，新增按需diffuse outgoing，HDR writer仍唯一 |
+| DevTools/panel/shared controls | counters/debug/设置驱动新API，不显示旧MSME/radial/guiding伪指标 |
+| 所有直接示例/测试/distribution | 迁移调用与编译；完整验收仅Sponza，不扩大场景矩阵 |
+
+立即删除Surfel pool/grid/spawn/find-missing/MSME/guiding/radial/integrate/full-rate resolve及仅其使用的noise/manifest runtime依赖；共享WorldRay BLAS/material/几何lease仍被V3消费则保留。旧表示测试删/迁，存活语义由新owner承接；不能为了旧oracle复活生产链。保留Git与历史V2记录，不改写原性能/失败。
+
+本单元阶段内允许临时断链，稳定结束只有V3生产owner；无“双后端先上线再慢慢迁移”。若新闭包真实不可用，保持未完成并局部修复，不拿A/B桥当稳定边界。
+
+### M6b：新鲜编译和直接检查
+
+依赖未变不运行npm ci。最终代码固定后集中运行：
+
+```powershell
+npm --prefix engine run typecheck
+npm --prefix engine run build
+npm --prefix engine run build:test
+npm --prefix examples run typecheck
+npm --prefix examples run build:sponza
+```
+
+按实际新增文件显式选择少量contract/oracle，不按`*gi*`扫所有旧测试。GPU入口沿用`tools/gpu-oracle.mjs`登记具名V3 oracle；本文件不虚构尚未存在的可执行case。工具/registry必要变更只跑其直接检查，源码-only不能替代installed-dist消费者；新GPU资产/NOTICE导出需分发验证。
+
+### M6c：唯一完整场景Sponza
+
+资产固定`examples/integrated/sponza/source-lock.json`的Khronos revision `8f492390ddc7a2ae221a1369ef560589cf8c70fb`，完整原始primitive/material/instance、许可与hash保留。当前示例既有atrium/arcade/upper/overview与`sponzaDemo`camera/frames/report/release可复用；独立validation宿主/诊断工具迁移新API，examples不冒充formal runner。
+
+| 检查组 | 动作 | 关闭证据 |
+| --- | --- | --- |
+| 稳态画面 | 四视点、固定曝光、足够完整world更新轮次 | D与HDR capture、非零valid provider、反弹/遮挡和能量可解释；不能只断言出图 |
+| camera/world分离 | 缓移、快速转向、cut、跨slab来回 | unchanged brick不重建，屏外墙仍遮挡，history无拖影/跨面 |
+| Sun/sky/material | 改方向/强度、off/on、ρ/Le/alpha编辑并恢复 | geometry与radiance dirty正确，关灯残留有界，MASK继续查询 |
+| 刚体 | 移动既有实例再复位 | 旧新bounds、ghost occluder、两side radiance和motion正确 |
+| Streaming | 故意延迟页/更新cut后恢复 | Unknown不当天空，恢复后完整coverage，源pins可回收 |
+| 容量 | N/P/X/ref/queue/stack接近满与拒绝，异常比例0/50/100% | 不漏面/ray/pixel，容量错误可见，candidate原子拒绝与重试 |
+| 生命周期 | 首submit前abort、奇数resize、两View交替/释放、GIoff/on、device destroy/recover、Scene release | parity/camera不乱进、无pageerror/late callback写新epoch、owner ledger与pins归零 |
+| 组合 | Native/VSM/AO/SSSR/VT/FSR3当前配置同开，1080p/renderScale1 | 单一HDR writer/无double AO/π/IBL、实际dispatch/work量、全owner同时峰值 |
+| 粗成本 | 冷构建、稳定、clipmap滚动、全light dirty、exact-heavy分别采样 | GPU stage有效时间/样本数、CPU编码、bytes/cell/node/rays、不能缺timestamp记0 |
+
+Sponza脚本应覆盖完整原场景，不缩最终场景、调SSE或减少实例来过预算。图像比较固定lighting/exposure/camera/frames/build/adapter；off GI恢复IBL，亮暗差不是单独正确性依据。需要参考时对同一锁定Sponza/rays做高样本exact离线积分，记录材料/环境/normal合同；旧Surfel不作为绝对真值。
+
+独立语义阈值在看生产输出前根据f32、MC标准误和voxelfootprint冻结；记录误差/方差而非事后调容差。完整Sponza稳定正常窗口必须没有非注入Unknown/fault/failed cohort/capacity拒绝；注入失败窗口有明确拒绝和恢复结果。
+
+### M6d：Architecture review与停止边界
+
+核对设计每个owner/产品在真实代码有唯一producer与所有consumer，实际删除Surfel专有依赖；无仅测试路径、空consumer、永久fallback或失控资源。将实际支持profile、真实未支持项、原失败及修复、编译/GPU/画面/生命周期/容量/粗成本和未运行内容写到本执行文档。
+
+来源逐项source review+独立oracle+真实生产GPU消费齐备后，只提升对应切片adoption；本地DDA/exception管理不伪称Solstice移植。`docs/domains`仅此时更新实现事实；旧V2设计改history但保留执行记录/原失败。导航只指authority，不复制进度。
+
+大模块闭合不强制较GI关闭更快，不因未达旧V2毫秒目标拒绝功能；若要宣称比V2更快，必须另有相同质量/覆盖/设备/热状态的真实配对，不能拿历史短样本比较。最终完整Renderer热稳P50/P95/AAA/4GB同时峰值资格归后续集中整合，本轮不冒称通过。结束停下一模块边界。
+
+## 10. 风险责任与失败处理
+
+| 风险/失败 | 当前负责单元 | 不允许的处理 |
+| --- | --- | --- |
+| 粗Query cut无coverage proof | M0/M1 | 直接设maximumError或root当occluder |
+| exact仍带全场景AS/页pin膨胀 | M2/M6 | 只报ray少，不算构建/内存 |
+| 薄墙两面共用radiance/开口封死 | M2/M4 | 平均normal/RGB或强制低风险 |
+| unsafe distance/跨brick跳漏 | M3 | 依赖近似JFA或放宽图像容差 |
+| 无边界证明却采天空 | M1/M3 | 以edge fade或confidence补亮 |
+| 多反弹race/双计direct/发散 | M4 | 降ρ、clamp最终能量、吞NaN |
+| 本帧Motion/HDR依赖环 | M5 | 预填正确纹理或旧Surfel供数据 |
+| probe跨墙/小物体无支撑 | M5 | loose fallback、丢pixel或减少场景 |
+| 全屏history/guide峰值超限 | M0/M5/M6 | 只报world payload，漏pending/retired |
+| 接线/生命周期已知bug | 相应owner，本轮闭合 | 标“最终集成再测”延期 |
+| 普通性能调优/正式热稳资格 | M6粗成本→后续整合 | 把有界或测试通过称性能改善 |
+
+失败保存source/build身份、输入、原日志、GPU输出；分类implementation/architecture/retired ABI/fixture/lifecycle/numerical/environment-tooling/performance。定位根因后局部修复并重跑原例及直接回归，不恢复旧架构、不吞异常、不跳必需断言、不放宽容差。偶然复跑绿色不能追认旧失败已修复。
+
+## 11. 本轮文档交付与验证记录（2026-11-17）
+
+- 已读取用户GI V3附件、仓库内writing-technical-design skill、文档导航/母稿、engine/render近目录约束、GI/Query/material/NativeSurface/FrameProgram/HZB源码及V2实际执行记录。
+- 已获取并核对固定Solstice GI源与MIT；获取Brixelizer上述固定revision的文档/关键source作候选比较。研究副本位于`.local/gi-v3-research/`，不等于生产vendoring或来源adoption。
+- 新增本执行文档及对应详细设计；更新导航和既有来源账本。没有修改运行时代码，没有切换GI owner，没有运行GPU/浏览器/性能测试。
+- 已检查两份新文档及导航/来源账本新增内容的12个本地链接/锚点、frontmatter verifies.files和代码围栏，引用路径存在；复算1080p参考小计277.8818MiB与4096 brick的104.75MiB；`git diff --check`通过。额外normal/history/continuation/AS/scratch/retired明确不包含在该小计内。这些检查不证明算法实现或GPU性能；文档改动未运行engine编译/浏览器/GPU测试。

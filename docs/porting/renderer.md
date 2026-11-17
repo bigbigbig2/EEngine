@@ -3,6 +3,8 @@ id: porting/renderer
 state: current
 verifies:
   files:
+    - docs/design/eengine-gi-v3-surface-radiance-2026-11.md
+    - docs/implementation/eengine-gi-v3-execution-2026-11.md
     - engine/tests/oracle/view-geometry-group-extent-gpu.mjs
     - tools/pine-forest-pipeline/results-2026-11-16/gpu-geometry-cost.json
     - engine/src/render/GeometryTraversalPlanPages.ts
@@ -3364,3 +3366,33 @@ B++ Q1 PBR重设计（2026-11-16，仅Reference/诊断，无新production adopti
 森林遍历计划存储（2026-11-16，Existing local algorithm reuse / Local storage integration）：以仓库 `90b19b3c` 的 `GeometryTraversalPlan::geometryTraversalPlan` 与 `GeometryTraversalCertificateBuilder::prove` 为语义基线，保留完整空间种子、互补DAG上界、缺页需求、保守frustum/metric、队列与u32溢出检查；本地 `GeometryTraversalPlanPages` 仅按实例分块重用该planner、typed seeds和脏页上传，`ViewGeometryExecution`同一owner消费。无新GPU算法、外部port或adoption升级；证明值相同不重复分配，abort后按原view revision失效。13合同与完整森林同机位/返回/释放结果见[森林计划修正](../implementation/pine-forest-eengine-execution-2026-11.md#pine-traversal-plan-pages)。
 
 森林GPU实际group长度（2026-11-16，Existing local kernel reuse / Local loop bounds）：以仓库 `39a51597` 的 `viewGeometrySelectionWgsl::select_groups` 为完整语义来源，保留64-lane／8-task合作、原group/cluster选择、projective SSE、HZB拒绝／恢复、fail-open、原子发布、完整barrier及错误状态。仅将keep产生／消费、rank、恢复计数与ref输出的128槽容量扫描统一限制到已验证的真实group count，不改ABI、内存、packet预算或Exact消费者；不是新外部算法移植。另一个count阶段预留triangle offset的Local候选因全场收益不足已撤出，无production桥。独立身份／容量／源raster及完整森林配对证据见[森林GPU成本](../implementation/pine-forest-eengine-execution-2026-11.md#pine-gpu-packet-cost)。
+
+<a id="gi-v3-source-map-20261117"></a>
+
+## 2026-11-17 GI V3 来源研究与拟移植边界（not adopted）
+
+目标与完整保留阶段见[GI V3设计](../design/eengine-gi-v3-surface-radiance-2026-11.md#3-成熟实现选型和来源边界)，实施/证据见[执行文档](../implementation/eengine-gi-v3-execution-2026-11.md)。本轮仅文档与源码研究，当前生产仍Surfel V2；没有V3 WGSL/CPU oracle或生产GPU证据，不能提升adoption。完整场景只选锁定Sponza。
+
+### Original Source Map
+
+- **Solstice**：固定`7f12a9e7e22088c67099092ba39b46b3bca509d1`，仓库[链接](https://github.com/SamG-Coder/solstice/tree/7f12a9e7e22088c67099092ba39b46b3bca509d1)，[MIT](https://github.com/SamG-Coder/solstice/blob/7f12a9e7e22088c67099092ba39b46b3bca509d1/LICENSE)，copyright 2026 SamG-Coder。2026-11-17读取`crates/solstice-render/src/gi/{volume,screen,depth_pyramid}.rs`、`shaders/gi/`全部文件和所需`common/{environment,math,scene,frame,noise,pool}.wgsl`等入口。生产复制代码需保留MIT/NOTICE随包发布，ledger不能替代license。
+- **AMD FidelityFX SDK/Brixelizer**：v1.1.4解析为`c6efa6bf7f2027b3ec94f28578bb5965eabb9e55`，[固定仓库](https://github.com/GPUOpen-LibrariesAndSDKs/FidelityFX-SDK/tree/c6efa6bf7f2027b3ec94f28578bb5965eabb9e55)，[MIT](https://github.com/GPUOpen-LibrariesAndSDKs/FidelityFX-SDK/blob/c6efa6bf7f2027b3ec94f28578bb5965eabb9e55/LICENSE.txt)。读取`docs/techniques/brixelizer.md`、`brixelizer-gi.md`和`sdk/include/FidelityFX/gpu/brixelizer/ffx_brixelizer_{cascade,context,trace}_ops.h`、`ffx_brixelizer_common.h`。仅候选/架构比较，未完整核对整个SDK依赖闭包，不称完整移植审计。
+- **本地现有实现**：基线`f6c0678d286ceecda9b745af6ceb2ea105a3c440`，`GeometryQueryCut/WorkingSet/Coverage`、`WorldRayScene/Blas/Material`、`NativeGiMaterial`、`FrameProgramLowering`、`NativeTemporalSeed`、`native_surface`、HZB。复用本地代码不等于自动继承它们历史的性能/来源资格。
+
+| 分类 | 源文件/函数/阶段 | 拟本地owner→产物→consumer | 保留/适配/未覆盖 |
+| --- | --- | --- | --- |
+| 拟内核移植 | Solstice `voxelize.wgsl::voxelize_triangle/clip_span` | GiVoxelBuilder→pending coverage→store/exact index | 保留主轴、边扩张、row span、plane spread、越界；替换原三次atomicStore为winner+resolve；不移植specks/随机MASK，必须独立coverage oracle |
+| 架构参考/本地集成 | `volume.rs::prepare/record_slice/mark_stale` | GiWorld→geometry snapshot→solver/view | 保留分帧构建/延迟发布/不饥饿；dense level改sparse brick，追加EEngine事务/fence，不称完整runtime port |
+| 数学/算法参考并显式改profile | `voxel_light.wgsl::main`、`common/environment.wgsl::trace_volume_levels/miss_radiance` | GiRadianceSolver/GiHybridQuery→B/status→world gather/probes | 保留Le+ρE/π、direct/local/cosine/sky/历史反弹；双代Jacobi、严格Unknown、区间exact、无512clamp、年龄调度，不复制近似miss/越界sky |
+| 拟内核移植+明示适配 | `probe_common`、`screen_trace`、`screen_history` | GiScreenProbes/Trace→ray atlas→project | 16px/6×6等面积strata、near clip/thickness/front face/edge；HZB非POT/FP16适配；diffuse-only历史加身份/深度/法线/revision验证，失败world；不减4～8ray |
+| 拟内核移植 | `probe_project::project/filter_spatial/filter_wide` | SH project/filter→SH9→reconstruct | 保留9basis、2π/N、下侧mean mirror、finite、step1/2、双plane/normal；加Unknown mask/硬边界拒绝 |
+| 拟内核移植+明示改profile | `probe_integrate::sh_irradiance/depth_gradient/surface_weight/main` | GiView→full-rate D/history→NativeSurface | 保留cosine convolution、近4/外12、时域斜率/运动；除π一次，排除donor额外AO；硬拒绝后不做跨墙loose fallback，缺支撑补采样 |
+| 对照参考，不采用安全内核 | `jump_flood::seed/flood`、`volume_write::main`、`radiance_codec` | source oracle/成本对照 | 原18pass与色带只供完整对照；JFA不是保守下界；sqrt UNORM512不满足任意HDR；均未采用 |
+| 候选比较 | Brixelizer `FfxBrixelizerVoxelize/ScanReferences/CompactReferences/EmitSDF/CompressBrick/BuildTreeAABB/TraverseRaw` | sparse/reference compaction/hierarchical traversal研究 | 完整FFX资源/wave协作/Unknown/lease/材质映射尚未移植；不把部分源码研究称完整Brixelizer适配 |
+| Local | conservative occupancy DDA、L1/√3下界+brick边界限制、exception attachment、partial cohort事务 | GiWorld/Query/Solver→geometry/B/D→Native | 本次候选没有完全匹配VG lease/Unknown/双面radiance的donor；需独立数学/CPU/GPU/生产消费证据，不伪称Solstice port |
+
+### Adopt / Adapt 边界
+
+首选已有MIT WGSL算法内核，因明确的稀疏owner、材质身份、coverage、HDR、管线时序和WebGPU资源限制而进行上述具名适配，不以偏好或省接线理由重写。Brixelizer具备成熟稀疏结构，但其FFX callbacks/资源数组与wave协作、SDF误差/命中合同和当前EEngine source publication不能直接等价；需要完整移植时必须重新固定其算法闭包，不将本地DDA命名为Brixelizer。
+
+双面surface attachment和conservative traversal是新增完整闭包，不是免费glue；是否符合质量/容量目标由执行M0～M6验证。以上算法/profile变化须在实施前固定，不能参考后独立表达便绕过忠实度要求。所有新项当前**not adopted**；未来只对source核对、独立oracle及新production producer→consumer证据齐备的具名切片升级。
