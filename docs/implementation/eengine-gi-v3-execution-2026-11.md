@@ -5,6 +5,13 @@ verifies:
   files:
     - docs/design/eengine-gi-v3-surface-radiance-2026-11.md
     - engine/src/render/gi
+    - engine/src/render/gi/v3/GiWorld.ts
+    - engine/src/render/gi/v3/GiBrickPool.ts
+    - engine/src/render/gi/v3/GiWorldDemand.ts
+    - engine/src/render/gi/v3/GiSourceCatalog.ts
+    - engine/src/shaders/gi_world_coverage.ts
+    - engine/tests/oracle/gi-v3-world-gpu.mjs
+    - engine/tests/contract/gi-v3-world-demand.test.mjs
     - engine/tests/contract/gi-v3-planning.test.mjs
     - engine/tests/oracle/gi-v3-planning-gpu.mjs
     - tools/gi-v3/sponza-census.py
@@ -31,7 +38,7 @@ verifies:
 
 ## 1. 授权、当前事实与实施状态
 
-本轮用户授权：按提供的GI V3草案生成详细设计/执行文档，完整场景仅Sponza，并根据当前源码纠正细节。初次文档交付未开始运行时代码实现；用户随后明确授权仔细复核修正、提交文档并开始M0。当前授权范围到M0闭合，不自动跨入M1。 不使用子agent，只使用仓库内skill。
+本轮用户授权：按提供的GI V3草案生成详细设计/执行文档，完整场景仅Sponza，并根据当前源码纠正细节。初次文档交付未开始运行时代码实现；用户随后明确授权仔细复核修正、提交文档并开始M0。此前授权范围到M0；用户随后明确授权按本文完成M1并逐项核对，当前范围到M1闭合，不自动跨入M2。 不使用子agent，只使用仓库内skill。
 
 当前生产仍为Surfel GI V2；V3生产闭包尚未实现。当前Geometry Query虽有world demand/cut接口，但精确源面强制细化、完整WorldRayScene、GI material缺emissive、pre-Surface缺本帧Motion/HDR等事实已在设计对照表处理。B++与World/View Phase1历史终止，不恢复其ABI或施工路线。
 
@@ -39,7 +46,7 @@ verifies:
 | --- | --- | --- |
 | 文档与源码/来源核对 | 本轮已完成正文；文档检查结果见末节 | 只有设计，不代表V3算法/GPU/性能通过 |
 | M0 约束/profile/容量/API冻结 | 已闭合，详见第12节 | 固定profile/内部规划/最小GPU可行性通过，无生产或GPU盈利声明 |
-| M1 World demand/coverage/pool事务 | 未开始 | 不把已有Query接口当完整V3 |
+| M1 World demand/coverage/pool事务 | 已实现并核对闭合，详见第13节 | source-ready目录/assignment/事务，不代表geometry或radiance有效 |
 | M2 Voxel/native material/exception closure | 未开始 | 精确query与命中面radiance均需新闭包 |
 | M3 Occupancy/distance/hybrid query | 未开始 | 无production V3 traversal |
 | M4 Surface Radiance Solver | 未开始 | 无V3多反弹/动态验证 |
@@ -322,3 +329,39 @@ Artifacts在`.local/gi-v3-research/m0/`：`sponza-census.json`、`build-test-clo
 M1落实world/demand/pool事务与geometry覆盖；M2实际fragment/source计数、空间索引、材料/VT/binding union/BLAS lease；M3完整6轴transform、DDA/continuation和lower-bound有效域；M4/Q seed/全局反弹；M5真实normal/history/probe/Native；M6原子切换与完整Sponza。M0小shader不替代这些尚未实现的步骤。
 
 未运行完整engine发布build、全examples、Sponza浏览器/画质/时间、installed-dist或完整Renderer性能：本轮只新增内部规划与最小数值/布局kernel，不接生产，依执行节奏留M6；没有性能/adoption声明。M0结束不自动实施M1。
+
+## 13. M1实施、逐项复核与验证（2026-11-17）
+
+用户授权严格完成M1、实现后对照设计/执行核对。本轮完成M1 source/demand/pool事务；停止M2边界。当前生产仍Surfel V2，无V3图像/D/radiance宣称。
+
+### 按执行M1条目逐项对账
+
+| M1要求 | 实际owner/产品 | 核对结果 |
+| --- | --- | --- |
+| Scene/device唯一GiWorld、View union | `WorldRenderState.prepareGiV3`、`GiWorldDemand` | 同Scene内部懒创建，epoch替换退休；重叠union去重、完整key/ring bucket；超logical容量整份拒绝 |
+| 复用真实Query cut/streaming/lease | `GiWorld.prepare`、原`GeometryQueryWorkingSet`/`requestQueryCut`/`queryPagesAvailable`/`retainQueryGeometry` | 延迟cut不控制当前GPU工作；每consumer撤销，缺页不作empty；真实VG producer已在oracle接入 |
+| 局部coverage完整性 | `gi_world_coverage::product_flags/instance_relevant`、cold asset/missing-group catalogs | 缺Product/page/material、GeometryPending、deformation、transparent、invalid transform均有Unknown flags；同Product局部缺页AABB相交污染，不相关区域保持可用 |
+| logical key/allocator/free/generation | `GiWorldDemand`、`GiBrickPoolSnapshot`、GPU`allocate_slots/merge` | 完整signed xyz/level、toroidal bucket、generation；used/free-list、未变slot复用；known-empty无physical slot；代际耗尽明确拒绝 |
+| pending/active/retired事务 | `GiWorld`submit observers、snapshot引用/fence、control publication | encode不推进active，abort保留旧角色，整份overflow的publishedGeneration=0；pending queue受P限制，全dirty backlog保留 |
+| 完整count/scan/scatter | source catalog→GPU7阶段→row/reference/control | 259个非零row跨3block，独立计总数/offset/slot；reference与slot容量满整份拒绝，不截断；单triangle后续column拆分归M2 |
+| 旧新AABB/revisions/lease | current/previous真实instance snapshot、identity比较、material lease/submit guard | 刚体移动两域dirty，旧位置empty、新位置source ready；未变slot跨多snapshot保留原generation；material/Product/source stale拒绝 |
+| abort/retry/loss/迟到结果 | `GiWorld.releaseDemand/collectCapture/retire`、`GiBrickPoolSnapshot` | 世界序号仅submit推进；source副本与previous引用不早退；退休撤销streaming并拒late result；真实device销毁归零/幂等 |
+
+设计第5节source coverage、第10节事务、第14节M0合同与新增[第15节M1合同](../design/eengine-gi-v3-surface-radiance-2026-11.md#15-m1产品与事务实现合同)逐项对齐。M1只发布source-ready，不提前宣称geometry/radiance有效；M2实际payload、fragment、native emissive/VT仍未实现，不被当成M1缺陷延期。
+
+### 实际验证
+
+- 新鲜`npm --prefix engine run build:test`通过，源码身份`a21a037ed0a65ac1c21e39315a45d158a8abbabd0048e4809d6b5b4a4ac98b54`；包含全部新增TS编译。
+- 显式CPU：`node --test engine/tests/contract/gi-v3-world-demand.test.mjs engine/tests/contract/gi-v3-planning.test.mjs`，4通过、0失败/取消/skip。新增union、负坐标、小位移复用、容量拒绝、全轴输入验证和View移除；沿用M0容量/坐标关键回归。
+- 显式真实GPU：`node tools/gpu-oracle.mjs gi-v3-world --json`，最终`accepted.json status=passed`；oracle sha256`ba43d03978969554dbec522bf8f533336220f2d9c6bcc3242652ce466c76244a`。硬件NVIDIA Turing/Chrome156，GPU/scoped/page errors、failedRequests均空。
+- 真实WASM geometry cooker→VG Product/页lease→GpuScene source/identity→M1 assignment，11份snapshot：完整source、未知缺cut、局部/不相关missing-group、reference overflow、slot overflow、pre-submit abort/retry、259非整除rows、三scan block全非零独立计数、2项pending上界+259dirty不丢、刚体old/new AABB、GeometryPending unknown。非零ready provider及完整assignment引用已检查，不是全Unknown/恒empty通过。
+- GiWorld实际延迟QueryWorkingSet连通、稳定camera复用、world pre-submit abort/retry、u32 generation耗尽拒绝、两View共享/释放、最后View空需求、Scene退役材质引用计数归零；独立第二设备真实destroy/lost后GI accounting归零和重复late retire幂等。
+- 最后source snapshot固定后未再改production源码；文档链接/frontmatter源码引用、diff whitespace作收口检查。没有全Renderer/Sponza/browser画面或正式GPU性能资格；按执行M1要求使用最小真实GPU输入，不提前做M6完整宿主。
+
+Artifacts：`.local/gi-v3-research/m1/build-accepted.txt`、`contracts-accepted.txt`、`accepted.json`及原失败/中间结果。原失败分类：`first.json`为宿主未申请Geometry所需16storage能力，分配前明确拒绝；`final.json`为浏览器assert shim无assert.rejects，改显式捕获/类型消息断言；`coverage.json`为fixture错把上一snapshot代际当slot原始代际，修独立预期。未放宽生产容差/断言、未减少输入、未恢复旧ABI。
+
+### Architecture / WebGPU复核结论
+
+本轮使用仓库内code-style/webgpu及最后webgpu-review核对绑定类型/stride、uniform48B、128lane统一barrier、pass间同步、buffer COPY/INDIRECT usage、max limits、单提交、创建失败清理、引用/fence、device loss及唯一owner边界。所有发现的source早退、工厂双释放、全Product缺页污染、pending脏队列丢失风险均在当前owner修复，未留“集成再修”。
+
+来源分类是Local集成/已有Geometry owner复用；scan沿用本库VSM barrier-separated prefix组织方式，不冒称Solstice/Brixelizer移植；source ledger已补具体映射，adoption仍未提升。M1闭合不代表M2 voxel/geometry valid、M3查询、M4辐射、M5屏幕或M6生产切换完成。

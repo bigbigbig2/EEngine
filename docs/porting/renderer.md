@@ -3,6 +3,10 @@ id: porting/renderer
 state: current
 verifies:
   files:
+    - engine/src/render/gi/v3/GiWorld.ts
+    - engine/src/render/gi/v3/GiBrickPool.ts
+    - engine/src/shaders/gi_world_coverage.ts
+    - engine/tests/oracle/gi-v3-world-gpu.mjs
     - engine/src/render/gi/v3/GiV3Abi.ts
     - engine/src/render/gi/v3/GiV3Math.ts
     - engine/tests/oracle/gi-v3-planning-gpu.mjs
@@ -3402,3 +3406,5 @@ B++ Q1 PBR重设计（2026-11-16，仅Reference/诊断，无新production adopti
 双面surface attachment和conservative traversal是新增完整闭包，不是免费glue；是否符合质量/容量目标由执行M0～M6验证。以上算法/profile变化须在实施前固定，不能参考后独立表达便绕过忠实度要求。所有新项当前**not adopted**；未来只对source核对、独立oracle及新production producer→consumer证据齐备的具名切片升级。
 
 M0补记：本地`GiV3Math::gi_local_distance_lower_bound`及`GiV3Abi`的96B exception布局已通过具名`gi-v3-planning`硬件GPU最小检查；`tools/gi-v3/sponza-census.py`核对完整75源文件hash和五层AABB候选引用。它们均为Local规划/数学可行性，不是Solstice/Brixelizer算法移植或source adoption；完整距离变换、DDA、辐射与真实consumer仍未实现。
+
+M1补记：Local `GiWorld/GiWorldDemand/GiBrickPool/GiSourceCatalog`→GPU `gi_world_coverage::{count,scan_blocks,scan_totals,allocate_slots,merge,scatter,publish}`→source-ready directory/assignment/control。复用本地`GeometryQueryWorkingSet/GeometryQueryDomain/GeometryQueryGeometryLease`生产source与生命周期，scan采用本地`vsm_demand_scan::scan_lanes/prefix_misses`同类barrier分段组织，未复制外部kernel。新增局部missing-group certificate、snapshot allocator/dirty queue与事务为Local，不称Solstice/Brixelizer port。具名`gi-v3-world`真实VG Product→snapshot→GPU assignment、abort/retry/容量/device loss验证记录在GI执行文档M1节；没有V3最终生产consumer，来源adoption不提升。

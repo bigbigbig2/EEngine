@@ -47,3 +47,20 @@ struct GiExceptionSurface {
   candidate_radiance: vec2u,
 }
 `;
+
+/** M1 directory/queue ABI. All indices require the snapshot world/device epoch.
+ * Publication zero means the whole candidate is unavailable to downstream work. */
+export const GI_V3_WORLD_ABI = Object.freeze({
+  brickBytes: 64,
+  rowBytes: 32,
+  clusterBytes: 64,
+  assetCoverageBytes: 48,
+  referenceBytes: 16,
+  controlHeaderWords: 16,
+  row: Object.freeze({ flags: 0, count: 4, offset: 8, state: 12, slot: 16, generation: 20, dirty: 24, reserved: 28 }),
+  control: Object.freeze({ fault: 0, referenceCount: 4, newSlotCount: 8, candidateGeneration: 12,
+    publishedGeneration: 16, dirtyCount: 20, scheduledBuildCount: 24, indirectByte: 32 }),
+  state: Object.freeze({ unknown: 0, knownEmpty: 1, sourcesReady: 2, capacityRejected: 4 }),
+  flags: Object.freeze({ missingProduct: 1, deformation: 2, material: 4, transparent: 8,
+    missingCoverage: 16, countOverflow: 32, invalidTransform: 64 })
+});

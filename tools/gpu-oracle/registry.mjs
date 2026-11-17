@@ -10,6 +10,10 @@
 //   note         provenance, or the exact observed blocker, shown in reports
 
 export const oracles = Object.freeze([
+  Object.freeze({ name: "gi-v3-world", file: "engine/tests/oracle/gi-v3-world-gpu.mjs",
+    url: "/engine/tests/oracle/gi-v3-world-gpu.mjs", entry: "runGiV3WorldGpu", requiredLimits: { maxStorageBuffersPerShaderStage: 16 },
+    allowPrefixes: ["engine/src/assets/web-cook/wasm/vendor/"],
+    description: "GI V3 M1: real Product local coverage, complete assignment, capacity rejection and Scene transaction." }),
   Object.freeze({
     name: "gi-v3-planning",
     file: "engine/tests/oracle/gi-v3-planning-gpu.mjs",

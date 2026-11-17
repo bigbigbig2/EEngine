@@ -3,6 +3,11 @@ id: design/eengine-gi-v3-surface-radiance-2026-11
 state: current
 verifies:
   files:
+    - engine/src/render/gi/v3/GiWorld.ts
+    - engine/src/render/gi/v3/GiBrickPool.ts
+    - engine/src/render/gi/v3/GiWorldDemand.ts
+    - engine/src/render/gi/v3/GiSourceCatalog.ts
+    - engine/src/shaders/gi_world_coverage.ts
     - engine/src/render/gi/v3/GiV3Abi.ts
     - engine/src/render/gi/v3/GiV3Settings.ts
     - engine/src/render/gi/v3/GiV3Capacity.ts
@@ -475,3 +480,21 @@ Sponza diffuse reference可对锁定primitive和ray做离线高样本exact CPU/G
 当前Sponza保守规划：world773.2886MiB，1080p View303.8315MiB，总1077.1201MiB；含384MiB exception、64MiB cold identities、64MiB source refs、128MiB source/AS/build/pins reservation、完整双代radiance、current两normal guide、D/outgoing history、history depth/normal/identity、全屏补充receiver index、batch continuation/stack、R32 nearest pyramid和有限control reservation。多View及resize/retired再经owner总账准入。
 
 此结果取代第11节示例小计作为M0参考完整规划，既不表示已分配1GiB，也不是内存优化完成。最大税项是exception fragments；M2按真实交叠完整紧凑化，后续只有实际需求较少才少分配，不能删必要fragment/side。producer容量/原子拒绝由M1～M3落实，不由M0规划器替代。
+
+## 15. M1产品与事务实现合同
+
+本节描述M1 source/demand闭包，不提升geometry/radiance有效性。实际验证/状态只读执行文档M1结果。
+
+- `WorldRenderState.prepareGiV3`懒创建Scene/device唯一`GiWorld`，尚无production Renderer调用；不同epoch先退旧owner。无V2/V3渲染选择器，M6仍是唯一生产切换点。
+- `GiWorldDemand`维护View union，数学floor/mod生成完整signed world key，按toroidal ring bucket排序；`ringBuckets`给出该bucket的完整候选范围。命中仍必须比较level/xyz，ring index不作identity。多View可合并重叠窗口；union超过明确logical容量时拒绝完整配置，不以最后View覆盖先前View。
+- `GiWorld`复用真实`GeometryQueryWorkingSet`的延迟CPU cut/streaming，当前GPU消费已发布页；同一Product的可用selected clusters独立retain，缺页group bounds另进入局部certificate。缺Product/material/形变/透明/无效transform/GeometryPending均只污染相交brick，不能当known-empty。
+- Cold catalog按Product/asset排序，引用`GeometryQueryGeometryLease`的segment/local cluster；object bounds使用保守group包围盒，因此assignment允许多候选，不漏选。M2再读真实cluster/payload做voxelization；M1没有复制triangle/GLB或构建完整WorldRayScene。
+- GPU流水为`count→scan_blocks→scan_totals→allocate_slots→merge→scatter→publish`：128lane、1024B workgroup prefix，pass间宏同步；无subgroup、独立submit或当前readback。count/scatter对每brick依次枚举相关instance与其asset cluster范围，单cluster引用工作覆盖整个brick，不让单triangle扫描无界空间。后续triangle/column切分归M2。
+- `GI_V3_WORLD_ABI`定义64B brick记录、32B row、64B cluster、48B asset coverage、16B assignment，row保存flags/count/offset/state/slot/generation/dirty。control的`publishedGeneration`为0则整份candidate不可用，即使部分row看似就绪也不能消费。容量满不写截断prefix。
+- GPU保留未变key/source的slot与generation，经used-slot标记、free-list scan为新key分配空位；新generation来自只在submit推进的World序号。目录generation耗尽明确拒绝并要求新world epoch，不能wrap复活。快照隔离其slot域，旧reader持完整snapshot直到最后fence，不允许用裸slot跨snapshot访问。
+- Known-empty不占slot；nonempty只到`SOURCES_READY`。dirty目录保留所有未完成工作，pending build queue至多`pendingBrickCapacity`，剩余dirty不丢。M2完成后负责显式消费/清dirty和发布真正geometry，M1目录刷新不会把未消费dirty变成clean。
+- source、material、Product coverage捕获代际在encode及submit前核对。GeometryQuery snapshot是真实当前/旧instance输入，GPU比较完整identity和affine，旧+新AABB同时dirty；source/material/page变化使相交域重建，普通小camera位移不重新编码稳定assignment。
+- CPU submitted只发布immutable目录角色；GPU `publish`决定该candidate在容量上能否被下游消费。abort不推进generation/View版本/active角色；页pin、material capture、source copy、previous snapshot均有明确引用与consumer fence。工厂只有创建成功才转移外部lease，失败由caller释放；previous构建引用编码后释放，防永久snapshot链。
+- 退休时撤销GiWorld自有streaming consumer，已提交源引用等fence；迟到map/cut通过capture身份和owner存活拒绝，并显式withdraw迟到streaming请求。device loss幂等销毁buffer/ledger和capture；失败fence保留资源到device teardown，不把拒绝当可复用。
+
+M1新增持久目录/临时账：每logical brick64B key/bounds+32B row+8B bucket，双快照在更新/退休阶段并存；每selected cluster64B catalog+原Query metadata、每assignment16B，physical free/used各4B/slot，block scan8B/block、previous rows32B/brick、当前/旧identity16B/instance、build queue16B/pending。未复制源geometry payload；Query页pin及其metadata仍明确计入snapshot/source责任。稳定帧不重新count/scatter；需求/源变化时才运行上述7阶段。Query working set、active/pending/retired及预留在创建前以maxWorldBytes检查；真实大场景同时峰值/成本归M6，不将小oracle时间当性能改善。
