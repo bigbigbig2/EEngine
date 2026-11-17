@@ -42,7 +42,12 @@ import type { VsmAtlasRasterPass } from "../vsm/VsmAtlasRasterPass.js";
 import type { VsmInvalidationPass } from "../vsm/VsmInvalidationPass.js";
 import type { VsmAllocationFrame } from "../vsm/VsmResidency.js";
 import type { EmptyFrameBindings, FrameProgramBindings, SceneFrameBindings } from "./FrameProgramBindings.js";
-import { frameTemporalPolicy, type FrameProgram, type FrameProduct } from "./FrameProgram.js";
+import {
+  frameTemporalPolicy,
+  frameUsesInlineTemporalClassification,
+  type FrameProgram,
+  type FrameProduct
+} from "./FrameProgram.js";
 import { counterByteOffset } from "../../debug/GpuFrameCounters.js";
 
 export type FrameProgramOwners = Readonly<{
@@ -1358,6 +1363,7 @@ function compileSceneGraph(
   seed = native.write(tileSeed);
   identity = native.write(tileIdentity);
   const temporalPolicy = frameTemporalPolicy(request);
+  const inlineTemporalClassify = frameUsesInlineTemporalClassification(request);
   const temporalDebug =
     request.debugView === RenderDebugViewValue.Velocity ||
     request.debugView === RenderDebugViewValue.HistoryValidity ||
@@ -1373,7 +1379,7 @@ function compileSceneGraph(
         )
       : undefined;
   const temporalMask =
-    temporalPolicy !== "bypass" || temporalDebug
+    (temporalPolicy !== "bypass" && !inlineTemporalClassify) || temporalDebug
       ? graph.withStage("temporal-classification", "temporalSeed", () =>
           owners.temporalSeed.addClassification(
             graph,
@@ -1790,7 +1796,32 @@ function compileSceneGraph(
     assertTextureProduct(plan, graph, "ao-preview-radiance", reconstructionInput);
   }
   let reconstructedRadiance = reconstructionInput;
-  if (temporalPolicy !== "bypass") {
+  if (temporalPolicy === "native") {
+    reconstructedRadiance = graph.withStage("native-taa", "NativeTaa", () =>
+      initial.nativeTaa.addToGraph(
+        graph,
+        {
+          color: reconstructionInput,
+          depth: result.frame.depth,
+          seed,
+          response: inlineTemporalClassify ? reactive : undefined,
+          identity: inlineTemporalClassify ? identity : undefined,
+          previousIdentity: inlineTemporalClassify ? previousIdentity : undefined,
+          reactiveMask: inlineTemporalClassify ? null : (finalTemporal?.output ?? temporalMask!),
+          transparencyMask: finalTemporal?.transparency ?? null,
+          transparentReceiver: oit?.receiver,
+          preExposure: reconstructionExposure,
+          priorExposure: reconstructionPriorExposure,
+          width: result.frame.domain.width,
+          height: result.frame.domain.height,
+          inlineClassify: inlineTemporalClassify,
+          temporalSeed: owners.temporalSeed,
+          bindSeed
+        },
+        (name, resolve) => bind(`native-taa/${name}`, (bindings) => resolve(bindings.nativeTaa))
+      )
+    );
+  } else if (temporalPolicy === "upscale") {
     reconstructedRadiance = graph.withStage("fsr3", "Fsr3", () =>
       initial.fsr3.addToGraph(
         graph,
@@ -1826,15 +1857,18 @@ function compileSceneGraph(
       bindRadiometry
     )
   );
-  const bloom = graph.withStage("bloom", "bloom", () =>
-    owners.bloom.addToGraph(graph, {
-      scene: reconstructedRadiance,
-      preExposure: gpuPreviousExposure,
-      width: request.outputWidth,
-      height: request.outputHeight,
-      enabled: request.bloomEnabled && !aoTemporalPreview
-    })
-  );
+  const bloomActive = request.bloomEnabled && !aoTemporalPreview;
+  const bloomGlow = bloomActive
+    ? graph.withStage("bloom", "bloom", () =>
+        owners.bloom.addToGraph(graph, {
+          scene: reconstructedRadiance,
+          preExposure: gpuPreviousExposure,
+          width: request.outputWidth,
+          height: request.outputHeight,
+          enabled: true
+        })
+      )
+    : null;
   const swapchain = graph.import_resource(
     "swapchain",
     { kind: "imported", label: "swapchain" },
@@ -1910,18 +1944,23 @@ function compileSceneGraph(
           )
         )
       : null);
+  const fullDebugPresent = debugColor !== null && !isNativeSurfaceOverlay(request.debugView);
   graph.withStage("present", "present", () =>
     owners.present.addToGraph(
       graph,
-      isNativeSurfaceOverlay(request.debugView) ? bloom : (debugColor ?? bloom),
+      fullDebugPresent ? debugColor! : reconstructedRadiance,
       swapchain,
       radiometry.adaptedExposure,
       gpuPreviousExposure,
       request.outputWidth,
       request.outputHeight,
-      debugColor !== null && !isNativeSurfaceOverlay(request.debugView),
+      fullDebugPresent,
       initial.displayToneMapping ?? "engine",
-      isNativeSurfaceOverlay(request.debugView) ? (debugColor ?? undefined) : undefined
+      isNativeSurfaceOverlay(request.debugView) ? (debugColor ?? undefined) : undefined,
+      {
+        bloomGlow: fullDebugPresent ? null : bloomGlow,
+        rcasSharpness: !fullDebugPresent && temporalPolicy === "native" && !aoTemporalPreview ? 0.2 : null
+      }
     )
   );
   return graph.compile();

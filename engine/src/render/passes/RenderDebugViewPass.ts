@@ -183,7 +183,7 @@ export class RenderDebugViewPass {
         createPipeline(
           "Render debug/Velocity",
           VELOCITY_DEBUG_WGSL,
-          [floatTextureEntry(0), floatTextureEntry(1), depthTextureEntry(2), uniformEntry(3)],
+          [uintTextureEntry(0), floatTextureEntry(1), depthTextureEntry(2), uniformEntry(3)],
           surfaceProfile
         )
       ],

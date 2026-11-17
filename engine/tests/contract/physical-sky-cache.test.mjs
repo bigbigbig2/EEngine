@@ -4,7 +4,7 @@ import { PhysicalSkyIblResources } from "../../.test-dist/render/environment/Phy
 import { stableClearSkyProbeAnchor } from "../../.test-dist/render/environment/PhysicalEnvironmentRuntime.js";
 
 globalThis.GPUTextureUsage = { STORAGE_BINDING: 1, TEXTURE_BINDING: 2 };
-globalThis.GPUBufferUsage = { UNIFORM: 1 };
+globalThis.GPUBufferUsage = { UNIFORM: 1, COPY_DST: 8 };
 
 test("clear-sky probe anchor absorbs sub-cell camera jitter without hiding real movement", () => {
   const a = stableClearSkyProbeAnchor([72.000001, 50.000002, 92.000003], 0.001);
@@ -187,7 +187,7 @@ test("failed sky allocation rolls back partial resources and allows retry", asyn
   f.record([0, 0, 0]);
   f.owner.commit(Promise.resolve());
   const active = f.owner.views.specular;
-  f.fail("PhysicalSkyIBL/diffuse irradiance");
+  f.fail("PhysicalSkyIBL/diffuse atlas");
   assert.throws(() => f.record([25, 0, 0]), /allocation failure/);
   assert.equal(f.owner.hasPending, false);
   assert.equal(f.owner.views.specular, active);
@@ -364,5 +364,72 @@ test("removed cloud View releases a frozen pending solar snapshot after the fram
   f.owner.retireUnusedScopes(Promise.resolve());
   assert.equal(holds.size, 0);
   assert.equal(f.owner.evidence.scopes, 0);
+  f.owner.destroy();
+});
+
+test("Schmitt-trigger clear-sky anchor suppresses boundary hover chatter until 0.75 * step", () => {
+  const prior = stableClearSkyProbeAnchor([49, 2, 0], 0.001);
+  assert.deepEqual(prior, [0, 0, 0]);
+  // Hovering at 51m..75m stays pinned to [0, 0, 0] instead of flipping back and forth to 100m.
+  assert.deepEqual(stableClearSkyProbeAnchor([51, 2, 0], 0.001, 100, 5, prior), [0, 0, 0]);
+  assert.deepEqual(stableClearSkyProbeAnchor([74.9, 3.74, 0], 0.001, 100, 5, prior), [0, 0, 0]);
+  // Crossing > 75m horizontal or > 3.75m vertical commits the new cell cleanly.
+  const shifted = stableClearSkyProbeAnchor([75.1, 3.8, 0], 0.001, 100, 5, prior);
+  assert.deepEqual(shifted, [100, 5, 0]);
+  // Hovering back down to 51m now stays pinned to [100, 5, 0] (zero oscillation!).
+  assert.deepEqual(stableClearSkyProbeAnchor([51, 2.5, 0], 0.001, 100, 5, shifted), [100, 5, 0]);
+});
+
+test("scoped clear-sky builds synchronously on frame 0 and slices live updates across 6 balanced stages", async () => {
+  const f = await fixture();
+  const scope = {};
+  const recordScoped = (pos, snap = f.snapshot, reset = false) => {
+    const before = f.passes.length;
+    const selection = f.owner.record(f.encoder, f.luts, f.sampler, snap, pos, null, scope, undefined, reset);
+    return { selection, count: f.passes.length - before, labels: f.passes.slice(before) };
+  };
+
+  // Frame 0: synchronous full build (DFG + radiance + 7 source mips + diffuse + 8 GGX mips = 18 passes).
+  const initial = recordScoped([0, 0, 0]);
+  assert.equal(initial.count, 18);
+  f.owner.commit(Promise.resolve());
+  const initialSpecular = initial.selection.specularTexture;
+
+  // Cache hit at same anchor/sun: 0 passes.
+  const hit = recordScoped([0, 0, 0]);
+  assert.equal(hit.count, 0);
+  assert.equal(hit.selection.specularTexture, initialSpecular);
+  f.owner.commit(Promise.resolve());
+
+  // Live anchor shift to [100, 0, 0]: 6 progressive stages (0..5), serving initialSpecular until stage 5 commits.
+  const expectedStagePassCounts = [1, 8, 2, 1, 1, 5];
+  for (let stage = 0; stage < 6; stage++) {
+    const step = recordScoped([100, 0, 0]);
+    assert.equal(step.count, expectedStagePassCounts[stage], `stage ${stage} pass count`);
+    assert.equal(step.selection.specularTexture, initialSpecular, `stage ${stage} keeps prior active probe`);
+    if (stage === 2) {
+      // Inject mid-flight abort at stage 2 and confirm rollback replays stage 2 cleanly.
+      f.owner.abort();
+      const retry = recordScoped([100, 0, 0]);
+      assert.equal(retry.count, expectedStagePassCounts[stage], "aborted stage 2 replays cleanly");
+      assert.equal(retry.selection.specularTexture, initialSpecular);
+    }
+    f.owner.commit(Promise.resolve());
+  }
+
+  // Frame after stage 5 commits: new probe is active and hits cache with 0 passes!
+  const updated = recordScoped([100, 0, 0]);
+  assert.equal(updated.count, 0);
+  assert.notEqual(updated.selection.specularTexture, initialSpecular);
+  f.owner.commit(Promise.resolve());
+
+  // Admitting 5 distinct scopes in one batch throws before allocating a 5th scope.
+  const batchScopes = [scope, {}, {}, {}, {}];
+  assert.throws(() => {
+    for (const item of batchScopes) {
+      f.owner.record(f.encoder, f.luts, f.sampler, f.snapshot, [100, 0, 0], null, item);
+    }
+  }, /four admitted/);
+  f.owner.abortIfPending();
   f.owner.destroy();
 });

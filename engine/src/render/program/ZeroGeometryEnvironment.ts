@@ -186,9 +186,13 @@ export function lowerZeroGeometryEnvironment(
     name: string,
     resolve: (owner: import("../temporal/NativeTemporalSeed.js").NativeTemporalSeed) => T
   ): T => bind(`seed/${name}`, () => resolve(state.seed));
+  const inlineClassify = policy === "native" && !clouds;
   const products = state.seed.importProducts(graph, bindSeed);
   state.seed.addSkyToGraph(graph, products, policy === "bypass");
-  const mask = policy !== "bypass" ? state.seed.addClassification(graph, products, bindSeed) : null;
+  const mask =
+    policy !== "bypass" && !inlineClassify
+      ? state.seed.addClassification(graph, products, bindSeed)
+      : null;
   const temporal = clouds && mask !== null ? { opaque: mask, output: -1, transparency: -1 } : undefined;
   let color = owners.environmentResolve.addToGraph(graph, {
     clouds,
@@ -214,7 +218,28 @@ export function lowerZeroGeometryEnvironment(
     height: state.height,
     settings: bind("settings", (bindings) => bindings.settings)
   });
-  if (policy !== "bypass") {
+  if (policy === "native") {
+    color = state.nativeTaa.addToGraph(
+      graph,
+      {
+        color,
+        depth,
+        seed: products.seed,
+        response: inlineClassify ? products.response : undefined,
+        identity: inlineClassify ? products.identity : undefined,
+        reactiveMask: inlineClassify ? null : (temporal?.output ?? mask!),
+        transparencyMask: temporal?.transparency ?? null,
+        preExposure: exposure,
+        priorExposure: prior,
+        width: state.width,
+        height: state.height,
+        inlineClassify,
+        temporalSeed: state.seed,
+        bindSeed
+      },
+      (name, resolve) => bind(`native-taa/${name}`, () => resolve(state.nativeTaa))
+    );
+  } else if (policy === "upscale") {
     color = state.fsr3.addToGraph(
       graph,
       {
@@ -245,7 +270,7 @@ export function lowerZeroGeometryEnvironment(
     },
     bindExposure
   );
-  const bloom = owners.bloom.addToGraph(graph, {
+  const bloomGlow = owners.bloom.addToGraph(graph, {
     scene: color,
     preExposure: exposure,
     width: state.outputWidth,
@@ -254,14 +279,19 @@ export function lowerZeroGeometryEnvironment(
   });
   owners.present.addToGraph(
     graph,
-    bloom,
+    color,
     target,
     radiometry.adaptedExposure,
     exposure,
     state.outputWidth,
     state.outputHeight,
     false,
-    options.toneMapping
+    options.toneMapping,
+    undefined,
+    {
+      bloomGlow,
+      rcasSharpness: policy === "native" ? 0.2 : null
+    }
   );
   return graph.compile();
 }

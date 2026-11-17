@@ -66,7 +66,10 @@ import { VisibilityCounterPass } from "../passes/VisibilityCounterPass.js";
 import type { FrameHandle } from "../../devtools/FrameIdentity.js";
 import type { AsyncSampleTicket } from "../../devtools/FrameStore.js";
 import type { CapturedConfiguration } from "../../devtools/CaptureSchema.js";
-import { frameTemporalPolicy } from "../program/FrameProgram.js";
+import {
+  frameTemporalPolicy,
+  frameUsesInlineTemporalClassification
+} from "../program/FrameProgram.js";
 import { BloomPass } from "../passes/BloomPass.js";
 import { RenderDebugViewPass } from "../passes/RenderDebugViewPass.js";
 import { nativeSurfaceDebugMode, isNativeSurfaceOverlay } from "../../debug/NativeSurfaceDebug.js";
@@ -405,7 +408,9 @@ export class Renderer {
           ...(!AO_PROFILES[ao.mode].directional ? [state.ao.preparePipelines()] : [])
         );
       }
-      if (policy !== "bypass") {
+      if (policy === "native") {
+        jobs.push(state.nativeTaa.preparePipelines());
+      } else if (policy === "upscale") {
         jobs.push(state.fsr3.preparePipelines(state.width, state.height));
       }
       if (policy !== "bypass" || temporalDebug) {
@@ -1841,13 +1846,25 @@ export class Renderer {
       inputHistoryValid: state.seed.inputHistoryValid,
       color: state.temporal.histories.state("color"),
       identity: state.temporal.histories.state("identity"),
-      fsr3Generation: state.fsr3?.generation ?? 0,
+      nativeTaaGeneration: state.nativeTaa?.generation ?? 0,
+      fsr3Generation:
+        state.temporalPolicy === "native"
+          ? (state.nativeTaa?.generation ?? 0)
+          : (state.fsr3?.generation ?? 0),
       ao: state.ao.evidence(),
       seedAllocatedBytes: state.seed?.allocatedBytes ?? 0,
+      nativeTaaAllocatedBytes: state.nativeTaa?.allocatedBytes ?? 0,
       fsr3AllocatedBytes: state.fsr3?.allocatedBytes ?? 0,
-      reconstruction: this.fsr3_enabled ? "fsr3" : "off",
+      reconstruction: !this.fsr3_enabled
+        ? "off"
+        : state.temporalPolicy === "upscale"
+          ? "fsr3"
+          : "native-taa",
       temporalPolicy: state.temporalPolicy,
-      jitter: state.fsr3?.jitterEvidence() ?? null,
+      jitter:
+        state.temporalPolicy === "native"
+          ? (state.nativeTaa?.jitterEvidence() ?? null)
+          : (state.fsr3?.jitterEvidence() ?? null),
       phaseIndex: Math.max(0, state.frameCount - 1) % state.temporal.jitter.jitter_sequence_size
     });
   }
@@ -2462,15 +2479,20 @@ export class Renderer {
       ...(this._environmentRuntime
         ? [this._environmentRuntime.preparePipelines(false)]
         : []),
-      ...(initialPolicy !== "bypass"
+      ...(initialPolicy === "native"
         ? [
-            this._defaultViewState.fsr3.preparePipelines(
-              this._render_resolution.x,
-              this._render_resolution.y
-            ),
+            this._defaultViewState.nativeTaa.preparePipelines(),
             this._defaultViewState.seed.preparePipelines()
           ]
-        : [])
+        : initialPolicy === "upscale"
+          ? [
+              this._defaultViewState.fsr3.preparePipelines(
+                this._render_resolution.x,
+                this._render_resolution.y
+              ),
+              this._defaultViewState.seed.preparePipelines()
+            ]
+          : [])
     ]);
     void this.initialPipelinePreparation.catch(() => undefined);
     this.startup.initializeReadyAtMs = performance.now();
@@ -2802,8 +2824,8 @@ export class Renderer {
     if (state.scratchExtent === extent) {
       return;
     }
-    if (state.scratchExtent !== "") {
-      this._graphics.discardFrameScratch();
+    if (state.scratchExtent) {
+      this._graphics?.discardFrameScratch();
     }
     state.scratchExtent = extent;
   }
@@ -2886,6 +2908,7 @@ export class Renderer {
       this.prepareScratchExtent(state, width, height, viewport.width, viewport.height);
       // Incompatible pixel histories cannot be used at the new extent. Retire
       // them before replacement allocation, while retaining the GI world/AS.
+      state.nativeTaa.releaseHistory();
       state.fsr3.releaseHistory();
       state.seed.releaseHistory();
       state.ao.releaseHistory();
@@ -3363,7 +3386,11 @@ export class Renderer {
           jobs.push(prepareAuthoredEnvironmentPipelines(this._graphics));
         }
         if (this.fsr3_enabled && observation.view.options.temporal !== false) {
-          jobs.push(state.fsr3.preparePipelines(state.width, state.height));
+          if (state.width === state.outputWidth && state.height === state.outputHeight) {
+            jobs.push(state.nativeTaa.preparePipelines());
+          } else {
+            jobs.push(state.fsr3.preparePipelines(state.width, state.height));
+          }
         }
         if (this.bloom_enabled) {
           jobs.push(this._bloom.preparePipelines());
@@ -3626,6 +3653,7 @@ export class Renderer {
         }
       }
       activeHzb?.invalidate("explicit");
+      state.nativeTaa.abort();
       state.fsr3.abort();
       state.ao.abort();
       state.seed.abort();
@@ -3662,18 +3690,23 @@ export class Renderer {
       }
       if (ambientOcclusionKey !== state.aoKey || reflectionColorKey !== state.reflectionColorKey) {
         state.temporal.histories.invalidateNames(["color"], "explicit");
+        state.nativeTaa.invalidate();
         state.fsr3.invalidate();
       }
       if (bootstrapShading !== state.bootstrapShading) {
         state.temporal.histories.invalidateNames(["color"], "explicit");
+        state.nativeTaa.invalidate();
         state.fsr3.invalidate();
         state.reflection?.invalidate();
       }
       const scenePrepare = command.diagnostics?.beginCpu(10);
       const canRetainColor =
         temporalPolicy === state.temporalPolicy &&
-        temporalPolicy !== "bypass" &&
-        state.fsr3.canRetainHistory(state.width, state.height, state.outputWidth, state.outputHeight);
+        (temporalPolicy === "native"
+          ? state.nativeTaa.canRetainHistory(state.width, state.height)
+          : temporalPolicy === "upscale"
+            ? state.fsr3.canRetainHistory(state.width, state.height, state.outputWidth, state.outputHeight)
+            : false);
       const preExposure: PreExposureContract = state.radiometry.beginFrame(
         world.physical === null ? 0 : scene.physical_environment.revision + 1
       );
@@ -3996,10 +4029,30 @@ export class Renderer {
         },
         !identityHistory.readValid || cameraCut || cameraChanged
       );
+      const hasTransparency = runtime.nativeMaterials?.hasTransparency ?? false;
+      const hasClouds =
+        scene.physical_environment.weather.snapshot().enabled || scene.volumetrics.enabled;
+      const inlineTemporalClassify = frameUsesInlineTemporalClassification({
+        internalWidth: width,
+        internalHeight: height,
+        outputWidth: state.outputWidth,
+        outputHeight: state.outputHeight,
+        fsr3Enabled: temporalPolicy !== "bypass",
+        hasTransparency,
+        clouds: hasClouds,
+        debugView: this._render_debug_view
+      });
       if (temporalPolicy !== "bypass") {
         state.temporal.histories.alignReadIndex("color", state.seed.frame.historyReadIndex);
       }
-      state.seed.attach(command, temporalPolicy === "bypass" ? "surface-writer" : "classification");
+      state.seed.attach(
+        command,
+        temporalPolicy === "bypass"
+          ? "surface-writer"
+          : inlineTemporalClassify
+            ? "inline-taa"
+            : "classification"
+      );
       const scalarAo = ambientOcclusionKey !== null && !AO_PROFILES[ambientOcclusion.mode].directional;
       if (scalarAo) {
         state.ao.prepare(
@@ -4013,7 +4066,18 @@ export class Renderer {
       } else {
         state.ao.releaseHistory();
       }
-      if (temporalPolicy !== "bypass") {
+      if (temporalPolicy === "native") {
+        state.nativeTaa.prepareFrame(command, {
+          width,
+          height,
+          jitter: frameJitter,
+          reset: !colorHistory.readValid || !state.seed.frame.previousValid,
+          inlineClassify: inlineTemporalClassify,
+          hasTransparentReceiver: hasTransparency,
+          hasTransparencyMask: hasTransparency || hasClouds,
+          historyReadIndex: state.seed.frame.historyReadIndex
+        });
+      } else if (temporalPolicy === "upscale") {
         state.fsr3.prepareFrame(command, {
           renderWidth: width,
           renderHeight: height,
@@ -4063,7 +4127,10 @@ export class Renderer {
         streamingRuntime: streaming ?? undefined,
         demandFrameIndex: frameIndex,
         coverageTemporal: temporalPolicy !== "bypass" && this.temporal_jitter_enabled,
-        coverageFrameIndex: state.fsr3.preparedFrameIndex,
+        coverageFrameIndex:
+          temporalPolicy === "native"
+            ? state.nativeTaa.preparedFrameIndex
+            : state.fsr3.preparedFrameIndex,
         currentHzbLateRecheck:
           this.packed_visibility_current_hzb_late_recheck_enabled && runtime.virtualGeometry !== null
             ? {
@@ -4175,6 +4242,7 @@ export class Renderer {
         swapchain: this.observationOutput(observation, batch).createView(),
         runtime,
         preExposure,
+        nativeTaa: state.nativeTaa,
         fsr3: state.fsr3,
         temporalSeed: state.seed,
         aoTemporal: state.ao,
@@ -4394,12 +4462,16 @@ export class Renderer {
             this.startup.firstFullMaterialCompletedAtMs ??= performance.now();
           }, () => undefined);
         }
-        if (temporalPolicy !== "bypass") {
-          state.fsr3.commit(command.gpuDone);
-        }
         // Domain retirement happens only after the replacement command submits.
         // Abort leaves the previous domain and its exact committed role intact.
-        if (temporalPolicy === "bypass") {
+        if (temporalPolicy === "native") {
+          state.nativeTaa.commit(command.gpuDone);
+          state.fsr3.releaseHistory();
+        } else if (temporalPolicy === "upscale") {
+          state.fsr3.commit(command.gpuDone);
+          state.nativeTaa.releaseHistory();
+        } else {
+          state.nativeTaa.releaseHistory();
           state.fsr3.releaseHistory();
         }
         state.temporalPolicy = temporalPolicy;
@@ -4590,10 +4662,14 @@ export class Renderer {
     gpuView.update(command);
     const camera = gpuView.gpu_camera_state;
     batch.aborts.push(() => {
+      state.nativeTaa.abort();
       state.fsr3.abort();
       state.seed.abort();
       state.exposure.abort();
     });
+    const zeroClouds =
+      scene.physical_environment.weather.snapshot().enabled || scene.volumetrics.enabled;
+    const zeroInlineClassify = policy === "native" && !zeroClouds;
     state.seed.prepare(
       state.width,
       state.height,
@@ -4608,8 +4684,21 @@ export class Renderer {
       },
       state.resetPending
     );
-    state.seed.attach(command, policy === "bypass" ? "surface-writer" : "classification");
-    if (policy !== "bypass") {
+    state.seed.attach(
+      command,
+      policy === "bypass" ? "surface-writer" : zeroInlineClassify ? "inline-taa" : "classification"
+    );
+    if (policy === "native") {
+      state.nativeTaa.prepareFrame(command, {
+        width: state.width,
+        height: state.height,
+        jitter: [0, 0],
+        reset: state.resetPending || !state.seed.frame.previousValid,
+        inlineClassify: zeroInlineClassify,
+        hasTransparencyMask: zeroClouds,
+        historyReadIndex: state.seed.frame.historyReadIndex
+      });
+    } else if (policy === "upscale") {
       state.fsr3.prepareFrame(command, {
         renderWidth: state.width,
         renderHeight: state.height,
@@ -4702,9 +4791,14 @@ export class Renderer {
     );
     command.encodeCompiledGraph(compiled, zeroBindings);
     batch.commits.push((fence) => {
-      if (policy !== "bypass") {
+      if (policy === "native") {
+        state.nativeTaa.commit(fence);
+        state.fsr3.releaseHistory();
+      } else if (policy === "upscale") {
         state.fsr3.commit(fence);
+        state.nativeTaa.releaseHistory();
       } else {
+        state.nativeTaa.releaseHistory();
         state.fsr3.releaseHistory();
       }
       state.exposure.commit(fence);

@@ -98,7 +98,8 @@ test("Bloom upsamples each mip at its high input extent", () => {
       usage: 3,
     });
     const preExposure = graph.import_resource("test/pre-exposure", { kind: "imported" }, {});
-    new BloomPass(device).addToGraph(graph, { scene: sceneColor, preExposure, width: 640, height: 360 });
+    const bloomResult = new BloomPass(device).addToGraph(graph, { scene: sceneColor, preExposure, width: 640, height: 360 });
+    assert.ok(bloomResult !== null);
     for (let level = 0; level < 4; level++) {
       const node = Array.from({ length: graph.resourceNodeCount }, (_, id) => graph.getResourceNode(id)).find(
         (node) => node.name === `Bloom/up${level}`,
@@ -108,6 +109,13 @@ test("Bloom upsamples each mip at its high input extent", () => {
       assert.equal(descriptor.width, 640 >> (level + 1));
       assert.equal(descriptor.height, 360 >> (level + 1));
     }
+    assert.equal(
+      Array.from({ length: graph.resourceNodeCount }, (_, id) => graph.getResourceNode(id)).some(
+        (node) => node.name === "Bloom/bloom HDR",
+      ),
+      false,
+    );
+    assert.equal(new BloomPass(device).addToGraph(graph, { scene: sceneColor, preExposure, width: 640, height: 360, enabled: false }), null);
   } finally {
     globalThis.GPUTextureUsage = previousUsage;
     globalThis.GPUShaderStage = previousStage;
@@ -147,7 +155,7 @@ test("Frame Program closes the current scene product demand with a structural ke
   ]);
   assert.ok(!first.products.includes("shading-work"));
   assert.deepEqual(first.facts.find((fact) => fact.product === "visibility").extent, [640, 360]);
-  assert.equal(first.facts.find((fact) => fact.product === "temporal-seed").format, "rgba32float");
+  assert.equal(first.facts.find((fact) => fact.product === "temporal-seed").format, "rg32uint");
 });
 
 test("local-light occupancy depends on raw winner/depth and cannot force Geometry HZB", () => {
@@ -499,23 +507,27 @@ test("Frame Program lowering wires owner resource contracts through Present", ()
     },
     bloom: {
       addToGraph(graph, input) {
+        if (input.enabled === false) return null;
         const pass = graph.add("test/Bloom", {}, () => {});
         pass.read(input.scene);
         pass.read(input.preExposure);
         return pass.create("test/bloom", {
           kind: "transient_texture",
-          width: 1280,
-          height: 720,
+          width: 640,
+          height: 360,
           format: "rgba16float",
-          domain: "output-full",
+          domain: "output-half",
           usage: 7,
         });
       },
     },
     present: {
-      addToGraph(graph, color, swapchain, exposure, preExposure) {
+      addToGraph(graph, color, swapchain, exposure, preExposure, _w, _h, _dbg, _tm, _ov, postOptions) {
         const pass = graph.add("test/Present", {}, () => {});
         pass.read(color);
+        if (postOptions?.bloomGlow !== undefined && postOptions.bloomGlow !== null) {
+          pass.read(postOptions.bloomGlow);
+        }
         pass.read(exposure);
         pass.read(preExposure);
         pass.write(swapchain);
@@ -767,8 +779,17 @@ test("Temporal policy publishes one demanded Native/upscale/bypass graph", () =>
   const nativeRequest = { ...scene, internalWidth: 1280, internalHeight: 720 };
   const native = buildFrameProgram(nativeRequest);
   assert.ok(!native.stages.includes("native-temporal"));
-  assert.ok(native.stages.includes("fsr3"));
-  assert.ok(native.products.includes("temporal-mask"));
+  assert.ok(!native.stages.includes("fsr3"));
+  assert.ok(native.stages.includes("native-taa"));
+  assert.ok(!native.stages.includes("temporal-classification"));
+  assert.ok(!native.products.includes("temporal-mask"));
+  assert.deepEqual(native.facts.find((fact) => fact.product === "temporal-seed").consumers, ["native-taa"]);
+  assert.deepEqual(native.facts.find((fact) => fact.product === "bloom-hdr").extent, [640, 360]);
+
+  const nativeHistoryDebug = buildFrameProgram({ ...nativeRequest, debugView: "history-validity" });
+  assert.ok(nativeHistoryDebug.stages.includes("temporal-classification"));
+  assert.ok(nativeHistoryDebug.products.includes("temporal-mask"));
+
   const bypass = buildFrameProgram({ ...nativeRequest, fsr3Enabled: false });
   assert.ok(bypass.stages.includes("temporal-bypass"));
   assert.ok(!bypass.products.includes("temporal-mask"));
@@ -815,11 +836,12 @@ test("AO temporal preview declares an internal color producer before reconstruct
   for (const internalWidth of [1280, 640]) {
     const request = { ...scene, internalWidth, internalHeight: internalWidth * 9 / 16, aoProfile: "directional" };
     const preview = buildFrameProgram({ ...request, debugView: "ambient-occlusion-temporal" });
+    const expectedTemporalStage = internalWidth === 1280 ? "native-taa" : "fsr3";
     assert.ok(preview.products.includes("ao-preview-radiance"));
     assert.deepEqual(preview.facts.find((f) => f.product === "ao-preview-radiance").extent,
       [request.internalWidth, request.internalHeight]);
-    assert.deepEqual(preview.facts.find((f) => f.product === "ao-preview-radiance").consumers, ["fsr3"]);
-    assert.ok(preview.products.includes("temporal-mask"));
+    assert.deepEqual(preview.facts.find((f) => f.product === "ao-preview-radiance").consumers, [expectedTemporalStage]);
+    assert.equal(preview.products.includes("temporal-mask"), internalWidth !== 1280);
     assert.ok(preview.facts.find((f) => f.product === "environment-resolved-hdr").consumers.includes("radiometry"));
     assert.ok(!preview.facts.find((f) => f.product === "reconstructed-color").consumers.includes("radiometry"));
     const raw = buildFrameProgram({ ...request, debugView: "ambient-occlusion" });

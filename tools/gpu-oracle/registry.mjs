@@ -10,6 +10,23 @@
 //   note         provenance, or the exact observed blocker, shown in reports
 
 export const oracles = Object.freeze([
+  Object.freeze({
+    name: "m1-native-taa-post-sky",
+    file: "engine/tests/oracle/m1-native-taa-post-sky-gpu.mjs",
+    url: "/engine/tests/oracle/m1-native-taa-post-sky-gpu.mjs",
+    entry: "runM1NativeTaaPostSkyGpu",
+    requiredFeatures: ["texture-compression-bc"],
+    requiredLimits: { maxStorageBuffersPerShaderStage: 16 },
+    allowPrefixes: [
+      "engine/src/assets/web-cook/wasm/vendor/",
+      "engine/src/assets/codec/vendor/",
+      "engine/src/render/assets/",
+      ".local/extreme-web-asset/"
+    ],
+    timeoutMs: 180000,
+    description:
+      "V6 M1 rg32uint Seed codec parity, NativeTaa 16-phase convergence/disocclusion/foliage, Present RCAS+Bloom fusion, mutual history retirement, and 6-stage progressive clear-sky IBL."
+  }),
   Object.freeze({ name: "pine-forest-material-unshadowed", file: "engine/tests/oracle/pine-forest-material-release-gpu.mjs",
     url: "/engine/tests/oracle/pine-forest-material-release-gpu.mjs", entry: "runPineForestMaterialReleaseUnshadowedGpu",
     requiredFeatures: ["texture-compression-bc", "float32-blendable", "texture-formats-tier1"],
@@ -262,7 +279,12 @@ export const oracles = Object.freeze([
     file: "engine/tests/oracle/environment-m1-renderer-gpu.mjs",
     url: "/engine/tests/oracle/environment-m1-renderer-gpu.mjs",
     entry: "runEnvironmentM1RendererGpu",
-    allowPrefixes: ["engine/src/assets/web-cook/wasm/vendor/", "engine/src/render/assets/"],
+    allowPrefixes: [
+      "engine/src/assets/web-cook/wasm/vendor/",
+      "engine/src/assets/codec/vendor/",
+      "engine/src/render/assets/",
+      ".local/extreme-web-asset/"
+    ],
     timeoutMs: 120000,
     description:
       "M1 real Renderer empty physical/authored/none, two Views, FSR/bypass, abort retry and resize."

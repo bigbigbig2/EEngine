@@ -141,6 +141,12 @@ verifies:
     - engine/src/shaders/native_material.ts
     - engine/src/gpu/GpuNativeMaterialPublication.ts
     - engine/src/gpu/FinalPixelAbi.ts
+    - engine/src/render/temporal/NativeTaaRuntime.ts
+    - engine/src/render/passes/BloomPass.ts
+    - engine/tests/contract/m1-temporal-seed-codec.test.mjs
+    - engine/tests/oracle/m1-native-taa-post-sky-gpu.mjs
+    - docs/design/eengine-v6-m1-native-temporal-post-sky-2026-11.md
+    - docs/implementation/eengine-v6-m1-native-temporal-post-sky-execution-2026-11.md
     - engine/src/gpu/GpuVsmFilterAbi.ts
     - engine/src/render/vsm/VsmFilterNoise.ts
     - engine/src/shaders/atmosphere/runtime.ts
@@ -3364,3 +3370,15 @@ B++ Q1 PBR重设计（2026-11-16，仅Reference/诊断，无新production adopti
 森林遍历计划存储（2026-11-16，Existing local algorithm reuse / Local storage integration）：以仓库 `90b19b3c` 的 `GeometryTraversalPlan::geometryTraversalPlan` 与 `GeometryTraversalCertificateBuilder::prove` 为语义基线，保留完整空间种子、互补DAG上界、缺页需求、保守frustum/metric、队列与u32溢出检查；本地 `GeometryTraversalPlanPages` 仅按实例分块重用该planner、typed seeds和脏页上传，`ViewGeometryExecution`同一owner消费。无新GPU算法、外部port或adoption升级；证明值相同不重复分配，abort后按原view revision失效。13合同与完整森林同机位/返回/释放结果见[森林计划修正](../implementation/pine-forest-eengine-execution-2026-11.md#pine-traversal-plan-pages)。
 
 森林GPU实际group长度（2026-11-16，Existing local kernel reuse / Local loop bounds）：以仓库 `39a51597` 的 `viewGeometrySelectionWgsl::select_groups` 为完整语义来源，保留64-lane／8-task合作、原group/cluster选择、projective SSE、HZB拒绝／恢复、fail-open、原子发布、完整barrier及错误状态。仅将keep产生／消费、rank、恢复计数与ref输出的128槽容量扫描统一限制到已验证的真实group count，不改ABI、内存、packet预算或Exact消费者；不是新外部算法移植。另一个count阶段预留triangle offset的Local候选因全场收益不足已撤出，无production桥。独立身份／容量／源raster及完整森林配对证据见[森林GPU成本](../implementation/pine-forest-eengine-execution-2026-11.md#pine-gpu-packet-cost)。
+
+<a id="v6-m1-native-temporal-post-sky-20261118"></a>
+### 2026-11-18 · V6 M1 Native 1.0 时域重建、Seed 压缩、终端融合与晴空分帧（Reference + Selected Kernel Adaptation / Existing Local Reuse）
+
+目标、阶段映射与成本卡片见 [V6 M1 设计](../design/eengine-v6-m1-native-temporal-post-sky-2026-11.md#3-开源成熟算法核查与来源映射pinned-donors)，单元实施、63 项契约 + 6 项真实 GPU Oracle 及 1080p ABBA 实测证据见 [V6 M1 执行计划](../implementation/eengine-v6-m1-native-temporal-post-sky-execution-2026-11.md)。本节严格区分**选定数学核适配**、**纯组织参考**与**既有本地核复用**，不宣称移植整个 Filament PostProcess 或 Wicked Engine 框架。
+
+| 固定上游来源 / Revision / License | 已读具体源文件与函数 / 阶段 | 本地生产 Owner → 产品 → Consumer | 实际保留语义、WebGPU 适配与未覆盖边界 |
+| --- | --- | --- | --- |
+| [google/filament](https://github.com/google/filament/tree/41f996de8fcc2d6b60b73159aa1bc44a05a40700)<br>`41f996de8fcc2d6b60b73159aa1bc44a05a40700`<br>`Apache-2.0`（既有 R03/R25 同 pin） | [`filament/src/materials/antiAliasing/taa/taa.mat`](https://github.com/google/filament/blob/41f996de8fcc2d6b60b73159aa1bc44a05a40700/filament/src/materials/antiAliasing/taa/taa.mat)：`sampleTextureCatmullRom`、`RGB_YCoCg`、`YCoCg_RGB`、`tonemap/untonemap`（`max3`）、`clipToBox`（`BOX_CLIPPING_ACCURATE` + `BOX_TYPE_AABB_VARIANCE`）、`preventFlickering`（Lottes） | **Reference + 选定数学核生产适配**：`NativeTaaRuntime` → `reconstructedRadiance`（`rgba16float`）→ `GpuRadiometryPass` / `BloomPass` / `SurfacePresentPass` | 完整保留去四角 5-tap 硬件双线性 Catmull-Rom + 5-tap min/max deringing、`max3` 保色域可逆 Karis 映射、`mix(box5, box9, 0.5) ∩ [mean - γσ, mean + γσ]` 精确线段求交裁剪与 Lottes 亮度对比阻尼；本地适配为 `@workgroup_size(8, 8, 1)` 单 Pass Compute、Rec.2020 + GPU `P_t / P_{t-1}` 预曝光缩放、3×3 逆向 Z 速度膨胀、OIT 接收面覆盖、内联 128-bit `previous_identity` 遮挡检测与前景保护 Hashed 植被 Bernoulli 方差放宽；未移植 Filament 整套材质/渲染图宿主 |
+| [turanszkij/WickedEngine](https://github.com/turanszkij/WickedEngine/tree/0c97cfcdc2a146e12e31ef9464a7aece71706264)<br>`0c97cfcdc2a146e12e31ef9464a7aece71706264`<br>`MIT`（既有 R23/R24 同 pin） | [`WickedEngine/shaders/temporalaaCS.hlsl`](https://github.com/turanszkij/WickedEngine/blob/0c97cfcdc2a146e12e31ef9464a7aece71706264/WickedEngine/shaders/temporalaaCS.hlsl)：`TILE_BORDER = 1` `groupshared` 邻域预加载与 3×3 最近深度偏移搜索 | **Reference only（局部 Tile 组织参考）**：`NativeTaaRuntime` `10×10`（`2000 B`）Workgroup Shared Memory 邻域协作预取 | 仅吸收 `(8+2)×(8+2)` 共享内存消除 9× 全局重复读取的 Tile 预加载结构；明确否决其单次双线性历史采样、RGB 轴向 min/max clamp 与无身份线性深度差回退，不宣称 Wicked TAA 算法 adoption |
+| AMD FidelityFX SDK v1.1.4<br>`c6efa6bf7f2027b3ec94f28578bb5965eabb9e55`<br>`MIT`（既有 R12 同 pin） | 本地既有 `Fsr3RcasPass.ts`（`ffx_fsr3upscaler_rcas.h` / `FsrRcasF`）、`Fsr3AccumulateShader.ts` 有理 Lanczos-2 与 `Fsr3UpscalerRuntime.ts` 抖动消去约定 | **Existing local reuse / Local terminal fusion**：`SurfacePresentPass`（内联可选 5-tap RCAS + 半分辨率 `Bloom/up0` 叠加）+ `NativeTaaRuntime`（去抖动与 `unjittered_motion`）；`Fsr3UpscalerRuntime` 完整保留服务 `policy === "upscale"` | 保持 5-tap 十字负瓣限幅、噪声抑制与 `sharpness` 映射，消除独立 RCAS Pass、全屏 `Bloom/composite HDR` Pass 及对应瞬态纹理，且严禁锐化或辉光回写 TAA 历史 |
+| 本地自主设计（Local ABI / Scheduling） | `FinalPixelAbi.ts`（`rg32uint` 21+21+22 `TemporalSeed` 编解码）、`NativeTemporalSeed.ts`（`"inline-taa"` 事务）、`PhysicalEnvironmentRuntime.ts`（`0.75 * step` Schmitt-Trigger 锚点）、`PhysicalSkyIblResources.ts`（晴空 `stage 0..5` 渐进分帧与静态 Uniform/View/BindGroup 缓存） | `NativeSurface` / `ZeroGeometryEnvironment` → `rg32uint` `temporal_seed` → `NativeTaaRuntime` / `Fsr3PrepareInputsPass` / `SssrRuntime` / `RenderDebugViewPass`；`PhysicalSkyIblResources` → `SkySet` → `NativeSurface` / `SssrRuntime` / `EnvironmentResolvePass` | CPU 与真实 GPU WGSL 逐位编解码一致（`m1-native-taa-post-sky` 通过），晴空首帧维持同步 `stage = -1` 完整构建，在线更新分 6 帧削平单帧尖峰；跨 GPU/跨浏览器及超长序列画质资格留最终集成 |

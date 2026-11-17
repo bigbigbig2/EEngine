@@ -5,6 +5,7 @@ import type { FrameGraph } from "../../../framegraph/FrameGraph.js";
 import type { ResourceId } from "../../../framegraph/ResourceHandle.js";
 import type { GPUCommandContext } from "../../../framegraph/GPUCommandContext.js";
 import { resolveTextureView } from "../../RenderTargetViews.js";
+import { TEMPORAL_SEED_CODEC_WGSL } from "../../../gpu/FinalPixelAbi.js";
 import { FSR3_UPSCALER_CONSTANTS_WGSL } from "./Fsr3UpscalerConstants.js";
 
 // FidelityFX SDK 1.1.4, c6efa6bf7f2027b3ec94f28578bb5965eabb9e55:
@@ -15,10 +16,11 @@ import { FSR3_UPSCALER_CONSTANTS_WGSL } from "./Fsr3UpscalerConstants.js";
 // Reverse depth uses atomicMax and a zero clear, exactly as the pinned GLSL callback.
 export const FSR3_PREPARE_INPUTS_WGSL = /* wgsl */ `
 ${FSR3_UPSCALER_CONSTANTS_WGSL}
+${TEMPORAL_SEED_CODEC_WGSL}
 
 @group(0) @binding(0) var input_color: texture_2d<f32>;
 @group(0) @binding(1) var input_depth: texture_depth_2d;
-@group(0) @binding(2) var input_motion: texture_2d<f32>;
+@group(0) @binding(2) var input_motion: texture_2d<u32>;
 @group(0) @binding(3) var<uniform> constants: Fsr3Constants;
 @group(0) @binding(4) var dilated_motion: texture_storage_2d<rg16float, write>;
 @group(0) @binding(5) var dilated_depth: texture_storage_2d<r32float, write>;
@@ -29,7 +31,8 @@ ${FSR3_UPSCALER_CONSTANTS_WGSL}
 @group(0) @binding(10) var transparent_receiver: texture_2d<f32>;
 
 fn receiver(pixel: vec2i) -> vec4f {
-  let opaque = vec4f(textureLoad(input_motion, pixel, 0).xy, textureLoad(input_depth, pixel, 0),
+  let seed_facts = unpack_temporal_seed(textureLoad(input_motion, pixel, 0).xy);
+  let opaque = vec4f(seed_facts.motion, textureLoad(input_depth, pixel, 0),
     textureLoad(input_validity, pixel, 0).y);
   let foreground = textureLoad(transparent_receiver, pixel, 0);
   return select(opaque, vec4f(foreground.xyz, select(0.0, 1.0, foreground.w > 0.0)),
@@ -150,7 +153,7 @@ export class Fsr3PrepareInputsPass {
       entries: [
         { binding: 0, visibility: GPUShaderStage.COMPUTE, texture: { sampleType: "float" } },
         { binding: 1, visibility: GPUShaderStage.COMPUTE, texture: { sampleType: "depth" } },
-        { binding: 2, visibility: GPUShaderStage.COMPUTE, texture: { sampleType: "unfilterable-float" } },
+        { binding: 2, visibility: GPUShaderStage.COMPUTE, texture: { sampleType: "uint" } },
         { binding: 3, visibility: GPUShaderStage.COMPUTE, buffer: { type: "uniform" } },
         {
           binding: 4,

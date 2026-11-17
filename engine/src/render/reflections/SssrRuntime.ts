@@ -8,6 +8,7 @@ import {
   type ResourceAccounting,
   type ResourceHandle
 } from "../../gpu/ResourceAccounting.js";
+import { NATIVE_TEMPORAL_SEED_FORMAT } from "../../gpu/FinalPixelAbi.js";
 import { sssrClassifyWgsl } from "../../shaders/sssr_classify.js";
 import { SSSR_INTERSECT_WGSL, sssrIntersectWgsl } from "../../shaders/sssr_intersect.js";
 import { SSSR_WORK_PREPARE_WGSL } from "../../shaders/sssr_work_prepare.js";
@@ -401,7 +402,7 @@ export class SssrRuntime {
           sampled(2),
           storage(3, false),
           sampled(4, "unfilterable-float"),
-          sampled(5, "unfilterable-float"),
+          sampled(5, "uint"),
           sampled(6),
           sampled(7, "uint"),
           output(8, "rgba16float"),
@@ -575,7 +576,7 @@ export class SssrRuntime {
       ...(input.output ? [[input.output, "rgba16float"] as const] : []),
       [input.depth, "depth32float"],
       [input.opaqueRadiance, "rgba16float"],
-      [input.seed, "rgba32float"],
+      [input.seed, NATIVE_TEMPORAL_SEED_FORMAT],
       [input.response, "rgba8unorm"],
       [input.identity, "rgba32uint"],
       [input.previousIdentity, "rgba32uint"]

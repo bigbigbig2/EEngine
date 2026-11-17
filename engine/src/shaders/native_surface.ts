@@ -35,6 +35,7 @@ import {
   FINAL_PIXEL_DIRECTORY_WGSL,
   FINAL_PIXEL_LIGHTING_DIRECTORY_WGSL,
   FINAL_PIXEL_LIGHTING_DECLARATIONS_WGSL,
+  NATIVE_TEMPORAL_SEED_FORMAT,
   NATIVE_TEMPORAL_SEED_VIEW_BYTES
 } from "../gpu/FinalPixelAbi.js";
 import { nativeTemporalSeedWgsl, nativeResponseWgsl } from "./native_temporal_seed.js";
@@ -220,7 +221,7 @@ export function nativeSurfaceBindingGroups(
   if (profile.finalPixel) {
     geometry.push(
       { binding: 3, visibility: COMPUTE, buffer: { type: "uniform", minBindingSize: NATIVE_TEMPORAL_SEED_VIEW_BYTES } },
-      { binding: 6, visibility: COMPUTE, storageTexture: { format: "rgba32float", access: "write-only" } },
+      { binding: 6, visibility: COMPUTE, storageTexture: { format: NATIVE_TEMPORAL_SEED_FORMAT, access: "write-only" } },
       { binding: 9, visibility: COMPUTE, storageTexture: { format: "rgba32uint", access: "write-only" } }
     );
   }

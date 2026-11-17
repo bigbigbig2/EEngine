@@ -18,6 +18,7 @@ import { TemporalFabric } from "./TemporalFabric.js";
 import { RadiometryRuntime } from "./RadiometryContract.js";
 import { RenderTargets } from "./RenderTargets.js";
 import { NativeTemporalSeed } from "./temporal/NativeTemporalSeed.js";
+import { NativeTaaRuntime } from "./temporal/NativeTaaRuntime.js";
 import { GpuRadiometryPass } from "./temporal/GpuRadiometryPass.js";
 import { Fsr3UpscalerRuntime } from "./passes/fsr3/Fsr3UpscalerRuntime.js";
 import { NativeSurface } from "./surface/NativeSurface.js";
@@ -37,6 +38,7 @@ export class ViewRenderState {
   readonly seed: NativeTemporalSeed;
   readonly ao: XeGtaoTemporal;
   readonly exposure: GpuRadiometryPass;
+  readonly nativeTaa: NativeTaaRuntime;
   readonly fsr3: Fsr3UpscalerRuntime;
   readonly surface: NativeSurface;
   readonly transparency: NativeTransparency;
@@ -98,6 +100,7 @@ export class ViewRenderState {
       config.exposure,
       programs?.exposure,
     );
+    this.nativeTaa = new NativeTaaRuntime(device, graphics.resource_accounting, programs?.nativeTaa);
     this.fsr3 = new Fsr3UpscalerRuntime(device, graphics.resource_accounting, programs?.fsr3,
       graphics.foliage.historyProtection);
     this.surface = new NativeSurface(device, true, graphics, true, programs?.surface);
@@ -113,6 +116,7 @@ export class ViewRenderState {
   invalidate(): void {
     this.resetPending = true;
     this.temporal.invalidate();
+    this.nativeTaa.invalidate();
     this.fsr3.invalidate();
     this.seed.invalidate();
     this.ao.invalidate();
@@ -151,6 +155,7 @@ export class ViewRenderState {
       return;
     }
     this.stopped = true;
+    this.nativeTaa.destroy();
     this.fsr3.destroy();
     this.seed.destroy();
     this.ao.destroy();

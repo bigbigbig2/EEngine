@@ -20,6 +20,7 @@ import {
   NATIVE_SURFACE_SETTINGS_BYTES
 } from "../../shaders/native_surface.js";
 import {
+  NATIVE_TEMPORAL_SEED_FORMAT,
   NATIVE_TEMPORAL_SEED_VIEW_BYTES,
   FINAL_PIXEL_LIGHTING_RANGES_BYTES
 } from "../../gpu/FinalPixelAbi.js";
@@ -578,7 +579,7 @@ export class NativeSurface {
       if (
         frame.temporal.viewBuffer.size !== NATIVE_TEMPORAL_SEED_VIEW_BYTES ||
         (frame.temporal.viewBuffer.usage & GPUBufferUsage.UNIFORM) === 0 ||
-        frame.temporal.seed.format !== "rgba32float" ||
+        frame.temporal.seed.format !== NATIVE_TEMPORAL_SEED_FORMAT ||
         frame.temporal.identity.format !== "rgba32uint"
       ) {
         throw new RangeError("Final Pixel Seed violates its frozen ABI");
@@ -789,7 +790,7 @@ export class NativeSurface {
         (this.reactive &&
           geometry.find((entry) => entry.binding === 8)?.storageTexture?.format !== "rgba8unorm") ||
         (this.finalPixel &&
-          (geometry.find((entry) => entry.binding === 6)?.storageTexture?.format !== "rgba32float" ||
+          (geometry.find((entry) => entry.binding === 6)?.storageTexture?.format !== NATIVE_TEMPORAL_SEED_FORMAT ||
             geometry.find((entry) => entry.binding === 9)?.storageTexture?.format !== "rgba32uint"))
       ) {
         throw new Error("NativeSurface native image bindings do not match winner/HDR/reactive formats");

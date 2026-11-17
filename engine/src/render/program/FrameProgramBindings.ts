@@ -11,6 +11,7 @@ import type { HierarchicalZBuffer } from "../HierarchicalZBuffer.js";
 import type { GPUViewContext } from "../ViewContext.js";
 import type { PackedVisibilityJob } from "../features/VisibilityFeature.js";
 import type { Fsr3UpscalerRuntime } from "../passes/fsr3/Fsr3UpscalerRuntime.js";
+import type { NativeTaaRuntime } from "../temporal/NativeTaaRuntime.js";
 import type { NativeTemporalSeed } from "../temporal/NativeTemporalSeed.js";
 import type { GpuRadiometryPass } from "../temporal/GpuRadiometryPass.js";
 import type { PhysicalEnvironmentView } from "../environment/PhysicalEnvironmentRuntime.js";
@@ -47,6 +48,7 @@ export type SceneFrameBindings = Readonly<{
   reflections: SssrRuntime | null;
   reflectionReset: boolean;
   reflectionDebugLobe: 0 | 1;
+  nativeTaa: NativeTaaRuntime;
   fsr3: Fsr3UpscalerRuntime;
   temporalSeed: NativeTemporalSeed;
   aoTemporal: XeGtaoTemporal;
@@ -335,7 +337,9 @@ export function assertFrameProgramBindings(plan: FrameProgram, bindings: FramePr
     }
   }
   const temporalPolicy = frameTemporalPolicy(request);
-  if (temporalPolicy !== "bypass") {
+  if (temporalPolicy === "native") {
+    bindings.nativeTaa.assertPreparedFrame(request.internalWidth, request.internalHeight);
+  } else if (temporalPolicy === "upscale") {
     bindings.fsr3.assertPreparedFrame(
       request.internalWidth,
       request.internalHeight,

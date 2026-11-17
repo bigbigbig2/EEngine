@@ -54,7 +54,7 @@ export async function createNativeSurfaceCounterfactual(renderer, scene) {
     owned.push(value);
     return value;
   };
-  const output = texture("rgba16float"), seed = texture("rgba32float"),
+  const output = texture("rgba16float"), seed = texture("rg32uint"),
     response = texture("rgba8unorm"), identity = texture("rgba32uint"),
     referenceShadow = texture("r32float");
   const observe = (encoder, source, bytesPerPixel) => {
@@ -110,7 +110,7 @@ export async function createNativeSurfaceCounterfactual(renderer, scene) {
         records.push({ name: "r32-shadow", actual: observe(encoder, frame.directional, 16), expected: observe(encoder, referenceShadow, 4) });
       }
       for (const [name, actual, expected, bytes] of [
-        ["hdr", frame.output, output, 8], ["seed", frame.temporal.seed, seed, 16],
+        ["hdr", frame.output, output, 8], ["seed", frame.temporal.seed, seed, 8],
         ["response", frame.reactive, response, 4], ["identity", frame.temporal.identity, identity, 16]
       ]) records.push({ name, actual: observe(encoder, actual, bytes), expected: observe(encoder, expected, bytes) });
       surface.commit(new Promise(resolve => completions.push(resolve)));

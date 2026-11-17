@@ -1,5 +1,9 @@
 import { PRIMARY_SURFACE_MOTION_WGSL } from "./primary_surface_motion.js";
-import { NATIVE_TEMPORAL_SEED_VIEW_WGSL, NATIVE_TEMPORAL_HASHED_COVERAGE_BIT } from "../gpu/FinalPixelAbi.js";
+import {
+  NATIVE_TEMPORAL_SEED_VIEW_WGSL,
+  NATIVE_TEMPORAL_HASHED_COVERAGE_BIT,
+  TEMPORAL_SEED_CODEC_WGSL
+} from "../gpu/FinalPixelAbi.js";
 
 /** Composed into Native and only the unassigned lanes of existing bin classify.
  * Three sequential output stores; no history read, geometry fetch or barriers. */
@@ -13,7 +17,8 @@ export function nativeTemporalSeedWgsl(
   return /* wgsl */ `
 ${NATIVE_TEMPORAL_SEED_VIEW_WGSL}
 ${PRIMARY_SURFACE_MOTION_WGSL}
-@group(${group}) @binding(${seed}) var temporal_seed: texture_storage_2d<rgba32float, write>;
+${TEMPORAL_SEED_CODEC_WGSL}
+@group(${group}) @binding(${seed}) var temporal_seed: texture_storage_2d<rg32uint, write>;
 @group(${group}) @binding(${response}) var temporal_response: texture_storage_2d<rgba8unorm, write>;
 @group(${group}) @binding(${identity}) var temporal_identity: texture_storage_2d<rgba32uint, write>;
 fn seed_hash(value: u32, word: u32) -> u32 {
@@ -33,15 +38,15 @@ fn seed_store(pixel: vec2u, clip: vec4f, expected_depth: f32, current_depth: f32
     all(abs(clip) < vec4f(3.402823466e38)) && clip.w > 1e-6 &&
     (sky || (clip.z >= 0.0 && clip.z <= clip.w && expected_depth > 0.0 && current_depth > 0.0)) &&
     seed_inside(previous_uv) && all(abs(motion) < vec2f(2.0));
-  textureStore(temporal_seed, vec2i(pixel),
-    vec4f(select(vec2f(0.0), motion, valid), expected_depth, current_depth));
+  let packed_seed = pack_temporal_seed(select(vec2f(0.0), motion, valid), expected_depth);
+  textureStore(temporal_seed, vec2i(pixel), vec4u(packed_seed, 0u, 0u));
   textureStore(temporal_response, vec2i(pixel), vec4f(clamp(reactive, 0.0, 1.0),
     select(0.0, 1.0, valid), coverage_kind, select(16.0 / 255.0, 0.0, valid)));
   textureStore(temporal_identity, vec2i(pixel), identity);
 }
 fn seed_unassigned(pixel: vec2u, sky: bool) {
   if (!sky) {
-    textureStore(temporal_seed, vec2i(pixel), vec4f(0.0));
+    textureStore(temporal_seed, vec2i(pixel), vec4u(0u));
     textureStore(temporal_response, vec2i(pixel), vec4f(0.0, 0.0, 0.0, 16.0 / 255.0));
     textureStore(temporal_identity, vec2i(pixel), vec4u(0u));
     return;
@@ -99,7 +104,8 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
 /** Actual Seed consumer. No Visibility/Depth/Scene/geometry bindings. Preserves
  * previous-identity hard/soft comparison and four-neighbour coverage semantics. */
 export const NATIVE_TEMPORAL_SEED_CLASSIFY_WGSL = /* wgsl */ `
-@group(0) @binding(0) var seed: texture_2d<f32>;
+${TEMPORAL_SEED_CODEC_WGSL}
+@group(0) @binding(0) var seed: texture_2d<u32>;
 @group(0) @binding(1) var response: texture_2d<f32>;
 @group(0) @binding(2) var identity: texture_2d<u32>;
 @group(0) @binding(3) var previous_identity: texture_2d<u32>;
@@ -109,7 +115,7 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
   let size = textureDimensions(seed);
   if (any(id.xy >= size)) { return; }
   let pixel = vec2i(id.xy);
-  let facts = textureLoad(seed, pixel, 0);
+  let facts = unpack_temporal_seed(textureLoad(seed, pixel, 0).xy);
   let current_response = textureLoad(response, pixel, 0);
   let current = textureLoad(identity, pixel, 0);
   let valid = current_response.y > 0.5;
@@ -117,7 +123,7 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
   var bits = u32(round(current_response.w * 255.0));
   var hard = false;
   if (valid) {
-    let uv = (vec2f(id.xy) + vec2f(0.5)) / vec2f(size) - facts.xy;
+    let uv = (vec2f(id.xy) + vec2f(0.5)) / vec2f(size) - facts.motion;
     let previous = textureLoad(previous_identity, clamp(vec2i(uv * vec2f(size)), vec2i(0), vec2i(size) - 1), 0);
     hard = previous.x == current.x && (previous.y != current.y ||
       (previous.w == current.w && previous.z != current.z));

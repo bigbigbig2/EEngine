@@ -20,6 +20,7 @@ import {
 } from "../gpu/GpuVisibilityDebugResolve.js";
 import { GPU_VISIBILITY_KEY_WGSL } from "../gpu/GpuVisibilityKeyAbi.js";
 import { VIS_MESH_CLEAR_SENTINEL } from "../render/VisibilityBufferContract.js";
+import { TEMPORAL_SEED_CODEC_WGSL } from "../gpu/FinalPixelAbi.js";
 import { FULLSCREEN_PASS_VERTEX_WGSL } from "./fullscreen_triangle.js";
 
 export function nativeSurfaceDebugWgsl(mode: number): string {
@@ -437,12 +438,13 @@ fn fs_main(@builtin(position) position: vec4f) -> @location(0) vec4f {
 
 export const VELOCITY_DEBUG_WGSL = /* wgsl */ `
 ${FULLSCREEN_PASS_VERTEX_WGSL}
+${TEMPORAL_SEED_CODEC_WGSL}
 
 const PI: f32 = 3.141592653589793;
 
 ${DEBUG_VIEW_SETTINGS_WGSL}
 
-@group(0) @binding(0) var source: texture_2d<f32>;
+@group(0) @binding(0) var source: texture_2d<u32>;
 @group(0) @binding(1) var temporal_mask: texture_2d<f32>;
 @group(0) @binding(2) var surface_depth: texture_depth_2d;
 @group(0) @binding(3) var<uniform> settings: DebugViewSettings;
@@ -465,7 +467,7 @@ fn fs_main(@builtin(position) position: vec4f) -> @location(0) vec4f {
     return vec4f(1.0, 0.1, 0.05, 1.0);
   }
   // Production Native Seed is already current-minus-previous UV.
-  let velocity = textureLoad(source, coordinate, 0).rg;
+  let velocity = unpack_temporal_seed(textureLoad(source, coordinate, 0).xy).motion;
   let magnitude = clamp(length(velocity) * 100.0, 0.0, 1.0);
   let hue = (atan2(velocity.y, velocity.x) + PI) / (2.0 * PI);
   let direction_color = hue_to_rgb(hue);

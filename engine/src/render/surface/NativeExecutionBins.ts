@@ -11,7 +11,10 @@ import {
   NATIVE_EXECUTION_SHARED_BYTES,
   NATIVE_EXECUTION_WORKGROUP_SIZE,
 } from "../../shaders/native_execution_bins.js";
-import { NATIVE_TEMPORAL_SEED_VIEW_BYTES } from "../../gpu/FinalPixelAbi.js";
+import {
+  NATIVE_TEMPORAL_SEED_FORMAT,
+  NATIVE_TEMPORAL_SEED_VIEW_BYTES
+} from "../../gpu/FinalPixelAbi.js";
 
 export function executionLayouts(device: GPUDevice, finalPixel: boolean) {
   const classifyDescriptor: GPUBindGroupLayoutDescriptor = {
@@ -45,7 +48,7 @@ export function executionLayouts(device: GPUDevice, finalPixel: boolean) {
       {
         binding: 9,
         visibility: GPUShaderStage.COMPUTE,
-        storageTexture: { access: "write-only", format: "rgba32float" },
+        storageTexture: { access: "write-only", format: NATIVE_TEMPORAL_SEED_FORMAT },
       },
       {
         binding: 10,
