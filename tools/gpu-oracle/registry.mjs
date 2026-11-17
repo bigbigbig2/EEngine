@@ -10,6 +10,13 @@
 //   note         provenance, or the exact observed blocker, shown in reports
 
 export const oracles = Object.freeze([
+  Object.freeze({
+    name: "gi-v3-planning",
+    file: "engine/tests/oracle/gi-v3-planning-gpu.mjs",
+    url: "/engine/tests/oracle/gi-v3-planning-gpu.mjs",
+    entry: "runGiV3PlanningGpu",
+    description: "GI V3 M0: conservative scalar distance bound, 128-lane workgroup and complete allocation admission; no production renderer claim."
+  }),
   Object.freeze({ name: "pine-forest-material-unshadowed", file: "engine/tests/oracle/pine-forest-material-release-gpu.mjs",
     url: "/engine/tests/oracle/pine-forest-material-release-gpu.mjs", entry: "runPineForestMaterialReleaseUnshadowedGpu",
     requiredFeatures: ["texture-compression-bc", "float32-blendable", "texture-formats-tier1"],

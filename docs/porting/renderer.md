@@ -3,6 +3,10 @@ id: porting/renderer
 state: current
 verifies:
   files:
+    - engine/src/render/gi/v3/GiV3Abi.ts
+    - engine/src/render/gi/v3/GiV3Math.ts
+    - engine/tests/oracle/gi-v3-planning-gpu.mjs
+    - tools/gi-v3/sponza-census.py
     - docs/design/eengine-gi-v3-surface-radiance-2026-11.md
     - docs/implementation/eengine-gi-v3-execution-2026-11.md
     - engine/tests/oracle/view-geometry-group-extent-gpu.mjs
@@ -3371,7 +3375,7 @@ B++ Q1 PBR重设计（2026-11-16，仅Reference/诊断，无新production adopti
 
 ## 2026-11-17 GI V3 来源研究与拟移植边界（not adopted）
 
-目标与完整保留阶段见[GI V3设计](../design/eengine-gi-v3-surface-radiance-2026-11.md#3-成熟实现选型和来源边界)，实施/证据见[执行文档](../implementation/eengine-gi-v3-execution-2026-11.md)。本轮仅文档与源码研究，当前生产仍Surfel V2；没有V3 WGSL/CPU oracle或生产GPU证据，不能提升adoption。完整场景只选锁定Sponza。
+目标与完整保留阶段见[GI V3设计](../design/eengine-gi-v3-surface-radiance-2026-11.md#3-成熟实现选型和来源边界)，实施/证据见[执行文档](../implementation/eengine-gi-v3-execution-2026-11.md)。当前生产仍Surfel V2；M0已有本地scalar lower-bound/ABI/workgroup最小GPU和CPU容量检查，但尚无任何Solstice拟移植闭包或V3生产GPU消费证据，不能提升adoption。完整场景只选锁定Sponza。
 
 ### Original Source Map
 
@@ -3396,3 +3400,5 @@ B++ Q1 PBR重设计（2026-11-16，仅Reference/诊断，无新production adopti
 首选已有MIT WGSL算法内核，因明确的稀疏owner、材质身份、coverage、HDR、管线时序和WebGPU资源限制而进行上述具名适配，不以偏好或省接线理由重写。Brixelizer具备成熟稀疏结构，但其FFX callbacks/资源数组与wave协作、SDF误差/命中合同和当前EEngine source publication不能直接等价；需要完整移植时必须重新固定其算法闭包，不将本地DDA命名为Brixelizer。
 
 双面surface attachment和conservative traversal是新增完整闭包，不是免费glue；是否符合质量/容量目标由执行M0～M6验证。以上算法/profile变化须在实施前固定，不能参考后独立表达便绕过忠实度要求。所有新项当前**not adopted**；未来只对source核对、独立oracle及新production producer→consumer证据齐备的具名切片升级。
+
+M0补记：本地`GiV3Math::gi_local_distance_lower_bound`及`GiV3Abi`的96B exception布局已通过具名`gi-v3-planning`硬件GPU最小检查；`tools/gi-v3/sponza-census.py`核对完整75源文件hash和五层AABB候选引用。它们均为Local规划/数学可行性，不是Solstice/Brixelizer算法移植或source adoption；完整距离变换、DDA、辐射与真实consumer仍未实现。

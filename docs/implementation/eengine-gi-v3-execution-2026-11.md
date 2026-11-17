@@ -5,6 +5,9 @@ verifies:
   files:
     - docs/design/eengine-gi-v3-surface-radiance-2026-11.md
     - engine/src/render/gi
+    - engine/tests/contract/gi-v3-planning.test.mjs
+    - engine/tests/oracle/gi-v3-planning-gpu.mjs
+    - tools/gi-v3/sponza-census.py
     - engine/src/render/rayquery/WorldRayScene.ts
     - engine/src/gpu/GeometryQueryWorkingSet.ts
     - engine/src/gpu/GeometryQueryCut.ts
@@ -35,7 +38,7 @@ verifies:
 | 单元 | 当前状态 | 对外结果边界 |
 | --- | --- | --- |
 | 文档与源码/来源核对 | 本轮已完成正文；文档检查结果见末节 | 只有设计，不代表V3算法/GPU/性能通过 |
-| M0 约束/profile/容量/API冻结 | 本轮授权启动 | 8³和6×6为推荐基线，未有GPU盈利证据 |
+| M0 约束/profile/容量/API冻结 | 已闭合，详见第12节 | 固定profile/内部规划/最小GPU可行性通过，无生产或GPU盈利声明 |
 | M1 World demand/coverage/pool事务 | 未开始 | 不把已有Query接口当完整V3 |
 | M2 Voxel/native material/exception closure | 未开始 | 精确query与命中面radiance均需新闭包 |
 | M3 Occupancy/distance/hybrid query | 未开始 | 无production V3 traversal |
@@ -282,3 +285,40 @@ Sponza脚本应覆盖完整原场景，不缩最终场景、调SSE或减少实�
 - 已获取并核对固定Solstice GI源与MIT；获取Brixelizer上述固定revision的文档/关键source作候选比较。研究副本位于`.local/gi-v3-research/`，不等于生产vendoring或来源adoption。
 - 新增本执行文档及对应详细设计；更新导航和既有来源账本。没有修改运行时代码，没有切换GI owner，没有运行GPU/浏览器/性能测试。
 - 已检查两份新文档及导航/来源账本新增内容的12个本地链接/锚点、frontmatter verifies.files和代码围栏，引用路径存在；复算1080p参考小计277.8818MiB与4096 brick的104.75MiB；`git diff --check`通过。额外normal/history/continuation/AS/scratch/retired明确不包含在该小计内。这些检查不证明算法实现或GPU性能；文档改动未运行engine编译/浏览器/GPU测试。
+
+## 12. M0实施结果（2026-11-17，文档提交8d016a4d之后）
+
+用户本轮授权复核修正文档、提交并开始M0。文档提交`8d016a4d`已完成；本节记录其后的M0结果。**M0规划/profile/ABI可行性已闭合，停止M1边界。当前仍是Surfel V2生产owner。**
+
+### 完成的实际代码与裁决
+
+- 新增内部`GiV3Abi/Settings/Capacity/Math`：固定profile、96B exception布局、negative floor/mod/rebase、分配前checked容量账、固定bank与active/candidate/retired owner admission。没有Renderer/GiWorld资源owner、voxelizer、DDA或solver，没有导出新公共API/旧API兼容桥。
+- 公共切换名称、内部prepare/encode/submit/abort/fence合同、u32 identity/generation耗尽策略和阶段binding责任已固定于[设计M0合同](../design/eengine-gi-v3-surface-radiance-2026-11.md#14-m0冻结的实现合同)。运行时状态机/实际字段填充属于M1～M3，不把预留称实现。
+- 补正原设计cross-frame continuation：同command有界批次优先完成；world续作固定原始输入及所有epoch/lease，screen旧ray不得向新camera帧写结果。连续lighting变化按捕获轮次coalesce，保留age，不每帧重置seed。
+- 冻结8³、6×6、SH9、两次filter、3cosine world rays。16³未作GPU速度配对；同h源AABB候选payload为8³约49.99MiB、16³约82.06MiB，支持8³的当前存储粒度选择，不证明GPU更快。
+- 1M exception不足以证明Sponza最坏准入，故显式Sponza研究profile用4M×96B、四固定96MiB bank。完整primitive身份不按fragment重复分配第二份cold identity，1M cold entries覆盖当前源primitive/side数量仍须M2实计；fragment本身保留完整instance/geometry identity和source locator。
+
+### 源资产与容量检查
+
+可复现只读工具：`python tools/gi-v3/sponza-census.py --output .local/gi-v3-research/m0/sponza-census.json`，仅用Python标准库。固定75文件bytes/hash全部验证，glTF sha256`646c10cb...501`、bin`fdbdbfb6...1bd`；262267 triangle/103 primitive/25 material/69 image、3MASK且双面、22OPAQUE，完整source不修改。
+
+统计涵盖5层所有源triangle AABB，使用outward nextafter包括接触边界。不同8³brick1969；cell-AABB refs2,840,874，按已声明双面计算side-AABB refs上界3,059,427，triangle-brick refs1,399,960。不是triangle-box SAT occupied count、GPU f32最终覆盖、品质或生产capacity证明；近退化处理/rounding、运行时新增实例和实际exception分类由M2计数。最大单triangle在0.2m下AABB达12,760cell，证实需要分块任务，不能单lane扫无界AABB。
+
+本机已有release root为`eengine-asset-release-v2/exact-soa4-query4-image5-scene1`，releaseId`bb1d33a749d051e77c4c4c5fcbb67e4827cb8f007fe0256f2180943c57e54100`，root sha256`d3052a9f908a89c741c56aca0c05493578677bcddb49f222f055df3c762e9a14`；cook receipt源sha与scene-info一致，103job decodedPageBytes合计12,282,800B。没有recook/改schema，未运行完整release加载，不能据root自报兼容称GPU资产通过。
+
+0.2m×5层最粗307.2m覆盖已核对完整AABB与四视点。Sponza planning在128MiB/binding、8storage/compute、128lane/2KiB工作组最低需求下：world810,851,840B（773.2886MiB），1080p View318,590,396B（303.8315MiB），总1,129,442,236B（1077.1201MiB）。没有实际创建这些大buffer；该账含source128MiB reservation，真实AS/pins/build/material追加不得越限。M1～M6必须落实完整准入和真实分配峰值，不能称当前显存使用或4GB资格。
+
+### 本轮实际验证
+
+1. 新鲜`npm --prefix engine run build:test`通过（含tsc）；最终源码build identity `c1d16822ab84520df2562d3f28cb0a8df0414f0db2b3746646946855491263fb`。
+2. `node --test engine/tests/contract/gi-v3-planning.test.mjs`：3通过、0失败/取消/skip。验证完整计账、128MiB/binding与4bank容量拒绝、owner replacement、整数/溢出/布尔/固定profile拒绝、负坐标floor、i32 rebase；不模拟生产GI结果。
+3. `node tools/gpu-oracle.mjs gi-v3-planning --json`：硬件NVIDIA Turing、Chrome156，最终`status=passed`；3074组point lower-bound、2893正下界，逐项不超过独立CPU box-union几何距离（不加正容差）；128lane/2048B scratch跨lanebarrier结果、96B record stride/identity/state/radiance offset、四固定storage bank读取与tail检查通过。GPU/scoped/page errors和failedRequests为空。核对的只是局部scalar bound+layout/workgroup/bank，不是完整distance transform/DDA/renderer。
+4. 首轮128B exception/旧容量结果和中间96B规划报告保留，最终采用96B与上述closed报告；没有用不同snapshot拼接资格。console出现favicon403但failedRequests/pageErrors为空，与shader/资源请求无关，不计生产画面结果。
+
+Artifacts在`.local/gi-v3-research/m0/`：`sponza-census.json`、`build-test-closed.txt`、`planning-contract-closed.txt`、`planning-gpu-closed.json`。检查均无production cutover；来源仍not adopted。
+
+### 后续责任
+
+M1落实world/demand/pool事务与geometry覆盖；M2实际fragment/source计数、空间索引、材料/VT/binding union/BLAS lease；M3完整6轴transform、DDA/continuation和lower-bound有效域；M4/Q seed/全局反弹；M5真实normal/history/probe/Native；M6原子切换与完整Sponza。M0小shader不替代这些尚未实现的步骤。
+
+未运行完整engine发布build、全examples、Sponza浏览器/画质/时间、installed-dist或完整Renderer性能：本轮只新增内部规划与最小数值/布局kernel，不接生产，依执行节奏留M6；没有性能/adoption声明。M0结束不自动实施M1。

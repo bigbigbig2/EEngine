@@ -3,6 +3,10 @@ id: design/eengine-gi-v3-surface-radiance-2026-11
 state: current
 verifies:
   files:
+    - engine/src/render/gi/v3/GiV3Abi.ts
+    - engine/src/render/gi/v3/GiV3Settings.ts
+    - engine/src/render/gi/v3/GiV3Capacity.ts
+    - engine/src/render/gi/v3/GiV3Math.ts
     - engine/src/render/gi/surfel/SurfelGiRenderer.ts
     - engine/src/render/gi/surfel/SurfelGiScreen.ts
     - engine/src/render/rayquery/WorldRayScene.ts
@@ -199,7 +203,7 @@ MASK/hashed coverage沿用当前native profile：voxel占据保守几何envelope
 
 **Exact几何hit不能读取另一个面的voxel RGB。** 在同一Surface Radiance owner内增加exception surface attachment pool：key为完整`(instance lifetime,product generation,source primitive,brick key,material revision,side)`；用triangle∩cell/brick fragment的代表点/barycentric恢复位置，保留面积/normal。每个必需fragment/side先count再分配；exact hit按primitive/fragment/side定位radiance。它不是旧Surfel spawn/grid/radial/guiding后端，也不搜索自由漂浮surfel。
 
-初始预留96B/attachment（locator、局部几何/material引用、age/validity、双代radiance），262,144条约24MiB；精确字段在M0冻结，refs/BLAS/page pins另算。无法分配全部attachment或没有匹配radiance返回Unknown/排队，不能只留一个winner漏第二面。
+参考布局96B/attachment（locator、局部几何/material引用、age/validity、双代radiance），262,144条约24MiB仅为示例，不是Sponza准入上限；字段在第14节M0合同冻结，refs/BLAS/page pins另算。无法分配全部attachment或没有匹配radiance返回Unknown/排队，不能只留一个winner漏第二面。
 
 这是对草案实质性补齐：exact不免费，异常面也需要采样与radiance更新。完整Sponza容量不足需扩到准入上限、暂停发布重试或明确不支持；不丢面满足24MiB。刚体属于本模块；无真实当前/上一形变position stream时不得声称支持skinning/morph/sway。
 
@@ -422,3 +426,52 @@ V3先在独立oracle和完整隔离closure中构建producer→D→同一Native�
 独立语义oracle包括：lower bound≤CPU几何/occupied-box真距；DDA/exact最近hit及MASK continuation；两个不相交面/薄墙正反radiance；constant environment的SH卷积`D=L`；cosine gather的π；两/三面解析传输收敛与关灯；Unknown cohort原子拒绝；identity wrap/abort/loss。最小输入不替代完整Sponza画面。
 
 Sponza diffuse reference可对锁定primitive和ray做离线高样本exact CPU/GPU积分或可复核的reference capture；高样本也要记录同材质/光照/法线/visibility合同，不把旧Surfel画面当绝对真值。阈值先根据f32误差、MC方差/标准误和voxel footprint冻结，再比较生产结果；不得看失败后放宽容差。完整AAA/热稳P50/P95与组合性能资格留最终集成，本模块仍需真实正确性、容量、生命周期、画面和必要成本闭合。
+
+## 14. M0冻结的实现合同
+
+以下由`render/gi/v3/GiV3{Abi,Settings,Capacity,Math}.ts`定义，当前仅内部规划，不导出公共入口、不接production。
+
+### 14.1 Profile与API
+
+- 算法固定：8³ interior、0.2m起始/5层/12³ logical bricks、exact-source cut、occupancy DDA+局部保守下界、双代radiance、world gather3条cosine ray、16px/6×6等面积probe、SH9、filter step1/2、full-rate D。不能通过设置缩成4～8ray或去掉filter。
+- 公共切换目标固定为`RendererConfig.globalIllumination?: Partial<GiV3Settings>`、`Renderer.setGlobalIlluminationSettings(patch)`及同名只读settings。M6一次替换旧surfel API；M0的`giV3Settings`只验证不可变输入，尚不是Renderer setter。容量改变需完整prepare/admit/commit/retire；开关只在frame边界生效，异步失败可见。
+- 内部GiWorld职责接口：`prepare(command, capturedSource, viewDemandUnion, lightingSnapshot)`得到不可变candidate；`encodeWorld`只写该candidate；`observeSubmission`推进published roles；`acquireSnapshot(command)`登记consumer fence；`releaseView/retire`撤销需求并延迟释放。GiView独立prepare/encode/history transaction，不能从一次encode立即改变published camera/parity。
+- 身份/版本固定为完整u32 lanes：instance四lane、geometry四lane，source目录保持primitive/material/source descriptor等索引；cold locator以slot+generation解析，不hash代替identity。device/world/origin、geometry/material/light/environment epochs独立。u32 generation耗尽在frame边界换epoch并失效整个关联目录，禁止wrap后旧slot复活。
+- clipmap原点使用`floor(position/(8h))−floor(logicalBricks/2)`；环绕坐标只作寻址。`giV3BrickOrigin`在i32域外明确要求rebase；CPU double空间选择与GPU f32边界必须外扩并验证。
+
+### 14.2 已冻结与后续owner字段
+
+| 记录 | 字节与偏移 | consumer/约束 |
+| --- | --- | --- |
+| Exception surface | 96B：instance identity0、geometry identity16、source32、barycentric48、packed normal56、area60、state64、previous radiance80、candidate radiance88 | 两个vec2u radiance各8B；位置由retained exact source+barycentric恢复；instance/geometry identity不截断 |
+| Cold source identity | 64B；一条源primitive/side身份可被多个fragment引用，不为每fragment重复建第二份64B身份 | 源primitive身份与fragment radiance记录分别计数，目录不足同样拒绝candidate |
+| Source reference | 16B；brick/range→完整source目录索引和generation | M2赋予精确字段，不存另一份原始triangle |
+| Brick/voxel | 128B metadata+64B occupancy；52B/voxel SoA | 两份8B radiance；active+pending slots都计；字段写域由M1/M2闭合 |
+| Probe | 176B，SH9×vec4+position+normal | 两份SH scratch；来源basis和filter语义保留 |
+| Continuation/stack reservation | 每ray128B×两队列，544B traversal stack；world32768、screen65536 batch | 这是有限预留，M3实际continuation字段必须容纳在内，否则重新admit；screen不跨camera帧续写 |
+
+4个exception bank各最多1,048,576条（96MiB/bank），cold identity bank各64MiB；固定binding，无bindless/资源数组。后续按阶段绑定必要bank和geometry/material，不同时无脑绑定所有SoA；M2必须验证真实layout union，M0小布局可行不替代完整layout验证。单binding低于实际limit才准入，记录数超过4bank显式拒绝，不自动丢面。内部bank固定大小用于完整address分解，不截断全局index。
+
+### 14.3 可执行容量账与Sponza证据
+
+`planGiV3Capacity`在分配前checked u32/安全乘法、每buffer/binding、texture、dispatch、workgroup与byte ceilings；`admitGiV3OwnerBytes`合并所有active View/candidate/retired。其返回的是上界计划，不创建GPU资源，也不证明资源一定可分配。未用满的source/控制reservation仍占准入额，实际Geometry/AS/PSO/material若超额必须重新准入，不能把差额移出账本。
+
+默认研究容量为4096 active+64 pending bricks、1,048,576 exceptions、1,048,576 cold source identities、4,194,304 source refs；default并不承诺覆盖Sponza最坏异常。Sponza显式规划将exception提高到4,194,304（4bank），world ceiling1280MiB、view512MiB、owner2560MiB；ceilings不是建议实际使用量或显卡能力承诺。
+
+锁定源75文件hash验证后，完整5层源triangle AABB统计：
+
+| h / m | source AABB cell refs | 8³不同brick | 同h的16³不同brick |
+| --- | ---: | ---: | ---: |
+| 0.2 | 1,264,924 | 1573 | 300 |
+| 0.4 | 584,564 | 300 | 72 |
+| 0.8 | 389,613 | 72 | 16 |
+| 1.6 | 322,436 | 16 | 8 |
+| 3.2 | 279,337 | 8 | 8 |
+
+全层cell refs2,840,874、已声明双面side refs上界3,059,427、triangle-brick refs1,399,960。8³不同brick总数1969、16³总数404：单份52B/voxel payload分别约49.99MiB和82.06MiB；这是AABB候选空间下的存储利用率比较，不是实际voxel SAT/属性/exception占用，也没有GPU速度结论。GPU rounding/coverage expansion和新实例可能提高需求，M2仍需完整计数/admission。不能将本统计当固定100%异常容量已通过。
+
+源AABB为`[-15.367568,-1.011540,-9.462457]→[14.399265,11.435466,8.843409]`，node scale约0.008已应用，world单位米。三固定视点和按framing球构造overview均被最粗层覆盖。完整Geometry source/cook兼容与生产加载仍归M1/M6；已有release root profile匹配当前`exact-soa4-query4-image5-scene1`，但root匹配不代替blob解码/GPU消费。
+
+当前Sponza保守规划：world773.2886MiB，1080p View303.8315MiB，总1077.1201MiB；含384MiB exception、64MiB cold identities、64MiB source refs、128MiB source/AS/build/pins reservation、完整双代radiance、current两normal guide、D/outgoing history、history depth/normal/identity、全屏补充receiver index、batch continuation/stack、R32 nearest pyramid和有限control reservation。多View及resize/retired再经owner总账准入。
+
+此结果取代第11节示例小计作为M0参考完整规划，既不表示已分配1GiB，也不是内存优化完成。最大税项是exception fragments；M2按真实交叠完整紧凑化，后续只有实际需求较少才少分配，不能删必要fragment/side。producer容量/原子拒绝由M1～M3落实，不由M0规划器替代。
