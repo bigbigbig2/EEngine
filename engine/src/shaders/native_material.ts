@@ -383,3 +383,69 @@ export function nativeMaterialParameters(
   }
   return values;
 }
+
+/** Select an existing lowered evaluator without renumbering its publication ABI.
+ * Scalar native IR has one generated let per expression. Walking identifier
+ * dependencies retains C/X/Y, texture transforms and decode operations exactly;
+ * unused texture callbacks (including VT feedback) are removed before WGSL DCE.
+ */
+export function projectNativeMaterial(
+  program: NativeMaterialProgram,
+  names: readonly string[],
+): NativeMaterialProgram {
+  const start = program.source.indexOf("fn native_material_evaluate(");
+  const body = program.source.slice(start);
+  const returned = /return array<f32, \d+>\(([^;]+)\);/.exec(body);
+  if (start < 0 || !returned) {
+    throw new Error("Native projection requires the lowered scalar evaluator");
+  }
+  const expressions = returned[1]!.split(", ");
+  const outputs = Object.fromEntries(
+    Object.entries(program.outputs).filter(([name]) => names.includes(name)),
+  );
+  const selected = new Set(Object.values(outputs).flat());
+  const values = expressions.map((value, index) => (selected.has(index) ? value : "0.0"));
+  const definitions = new Map<string, string>();
+  for (const line of body.split("\n")) {
+    const match = /^  let (\w+)(?:\s*:.*)? = /.exec(line);
+    if (match) {
+      definitions.set(match[1]!, line);
+    }
+  }
+  const live = new Set<string>();
+  const pending = values.flatMap((value) => value.match(/\b\w+\b/g) ?? []);
+  while (pending.length > 0) {
+    const name = pending.pop()!;
+    if (live.has(name)) {
+      continue;
+    }
+    live.add(name);
+    const definition = definitions.get(name);
+    if (definition) {
+      pending.push(...(definition.slice(definition.indexOf("=") + 1).match(/\b\w+\b/g) ?? []));
+    }
+  }
+  const projected = body
+    .split("\n")
+    .filter((line) => {
+      const match = /^  let (\w+)(?:\s*:.*)? = /.exec(line);
+      return !match || live.has(match[1]!);
+    })
+    .join("\n")
+    .replace(returned[0], `return array<f32, ${Math.max(program.outputCount, 1)}>(${values.join(", ")});`);
+  const source = program.source.slice(0, start) + projected;
+  const inputPointCounts = program.inputs.map((_, index) =>
+    source.includes(`inputs.x[${index}]`) || source.includes(`inputs.y[${index}]`)
+      ? 3
+      : source.includes(`inputs.center[${index}]`)
+        ? 1
+        : 0,
+  );
+  return Object.freeze({
+    ...program,
+    source,
+    key: `${program.key}/projection/${names.join(",")}`,
+    outputs,
+    inputPointCounts,
+  });
+}

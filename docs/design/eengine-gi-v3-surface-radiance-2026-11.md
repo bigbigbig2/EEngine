@@ -3,6 +3,15 @@ id: design/eengine-gi-v3-surface-radiance-2026-11
 state: current
 verifies:
   files:
+    - engine/src/render/gi/v3/GiScreenAbi.ts
+    - engine/src/render/gi/v3/GiScreenGuide.ts
+    - engine/src/render/gi/v3/GiView.ts
+    - engine/src/shaders/gi_screen.ts
+    - engine/src/shaders/native_surface.ts
+    - engine/src/shaders/native_material.ts
+    - engine/tests/oracle/gi-v3-screen-gpu.mjs
+    - engine/tests/oracle/reference/gi-v3-screen-fixture.mjs
+    - engine/tests/oracle/reference/gi-v3-screen-math.mjs
     - engine/src/render/gi/v3/GiRadianceSolver.ts
     - engine/src/render/gi/v3/GiRadianceAbi.ts
     - engine/src/shaders/gi_radiance.ts
@@ -580,3 +589,28 @@ GPU control计fault/initialized/updated/unknown/gather/shadow/max age；双publi
 M4 Cost Card：fragment新增32B/完整fragment容量；普通与exception B各64B/record双代，priority queues另12B/record+16B/domain，address16B/domain。batch U另112B surface+240B ray input+48B gather+16B direct，共416B/U；M3 gather/shadow batch分别为3U/U的state/queue/params，纳入query reservation（不重复计World）。固定frame64/control64/lighting48/publications32，完整light database副本与16B/真实灯slot，physical64B和cloud参数副本。每sweep全bank copy、1次/domain GPU schedule（每record一次atomic append）；每chunk prepare/update/publish，加每灯shadow生成→M3→resolve，Jacobi另3ray生成→M3→environment/各domain hit resolve。随机B/geometry读取、packed写、3cosine+全部direct/native exact/VT/physical cloud样本均为必要ADD；理想纯sky省hit读、50%mixed按真实hit、100%risk付完整exact/native税，没有净提速声明。
 
 保守完整规划更新为默认world1144.3442MiB、1080p View309.8315MiB、总1454.1757MiB；Sponza world1660.3442MiB、总1970.1757MiB。普通/exception schedule分别按其真实bank分组，不能因合计超过4bank误当一个binding域。默认world ceiling1152MiB/owner1792MiB，Sponza world1792MiB/owner2560MiB；active/candidate/retired还须按实际capture准入，过量完整拒绝。此规划仍保留M0未用stack/continuation/distance保守税，不能当Sponza实测驻留或4GB运行承诺。
+
+
+## 19. M5实际View产品、采样和成本合同
+
+本节细化第9节；状态与验证只读执行第17节。`GiScreenGuide`借用final winner、frame instances、resident banks、完整GpuScene lineage及native publication，复用NativeSurface C/X/Y/LOD与真实mapped normal，生成64B guide和64B身份；只保留法线scalar依赖，不重排publication常量/input/texture slot，不读Temporal Seed，不执行光照。几何normal负责trace/拒绝，mapped normal负责SH卷积，负scale/tangent sign沿原frontend。VT完全缺页使guide invalid并保留wanted反馈；合法祖先mip保持原native合同。
+
+身份包括Scene set/slot lifetime/local id/set generation，geometry slot/resident cluster/local primitive/side，material slot/value revision/signature/flags，Product slot/geometry generation/dynamic revision/resident generation。空间允许相邻primitive，但必须同instance/material/Product/side且normal、双plane硬条件通过；时域核对全部primitive身份。局部primitive只在保留cluster代际内有效，不伪称Query源primitive。无跨cut source映射时不启用错误self identity排除；world ray沿M3数值offset真实求交，不跳整个instance。
+
+`GiView`retain保护solver B、query/exact pins及guide至最后fence；冷prepare预建双B角色绑定，encode选择`acquirePublished`角色，before-finish再核对serial/lease。screen batch每次从新GPU输入restart，禁止旧camera continuation写新帧；`.self_hit.w=1`只在start表示已解析screen/unused零区间。GPU count生成indirect，没有readback控制或新submit。
+
+固定16px/6×6、PCG jitter/旋转/equal-area、32step/8m screen trace、near×2 clip、0.15+2%depth thickness、front face与0.08 edge fade沿Solstice profile。透视t经inverse VP恢复world距离，修正donor直接`t×distance`的误差。previous diffuse outgoing按bilinear各tap核对depth/双normal/完整身份/finite；完整合法screen hit可结束world ray，边缘/部分support还需完整world sample，无效则原ray查surface B。confirmed miss才采冻结raw环境或实际ray起点的physical sky/cloud，无sun disc/最终HDR回馈。
+
+现有final HZB `.y`是保守nearest，但半分辨率NPOT重叠coverage及f16向上误差不能等同donor全分辨率mip0，选择设计已许可R32 nearest。逻辑viewport坐标配2次幂padding、padding写0、2×2 max；1080p为2048²、12mip、5,592,405 texel、22,369,620B（21.3333MiB），12dispatch，不能报未padding的10.55MiB。
+
+SH9=176B/probe，另64B身份；两次step1/2 ping-pong，9basis/2π/36/下侧mean mirror/余弦卷积除π一次。任何Unknown/nonfinite方向拒绝整个36ray cohort，ray32B保留direction/valid mask；header第3word计rejected cohorts，不用black补mean。near4/outer12无硬支撑的receiver进入完整wh队列并补36ray。header为count/overflow/numericFault/rejectedCohorts；D超过half范围写invalid并置fault，不以inf/clamp冒充照明。
+
+时域保留depth slope/1%深度/四tap、两normal/完整身份/motion/finite、donor frame-rate .08及motion .03 cap .5，兼容3×3仅clamp历史。cut/reset丢previous camera，resize新建owner；submit才推进camera/parity，abort不变。history全scene-linear；View绑定单个冻结world capture，换query/lighting owner需新View/reset，不把旧epoch标当前。
+
+新Native profile仅供隔离闭包，M6才选production。现有一次material/direct BRDF求值同步捕获`ReflectedLight.diffuse`，保留clearcoat/透射；HDR的GI为`D×diffuse×material_visibility×base_attenuation`，不叠diffuse IBL/第二π/额外screen AO。下一outgoing为`Le+directDiffuse+D×diffuse×base_attenuation`，无镜面/曝光/雾，不把material visibility重复当world输运遮挡；配套guide history保存identity/depth/normal/revisions，未写pixel清invalid，不回注B。Native FrameGraph声明outgoing writer，View只读上一版。
+
+M5 Cost Card：current guide+身份128B/pixel；双history guide+身份256B/pixel；双D16B、双outgoing32B、raw D8B、receiver4B，共444B/pixel。SH双代352B/probe+64B身份。batch每ray input80B+traced32B+screen sample16B，另M3 state128B/queues16B及实际native参数，R32如上；所有buffer/texture/bins/batch/retired纳入真实账。Guide按unique Program/BindingSet分类，normal纹理CXY额外采样与全率写是必要ADD；filter最多8邻居×2×9SH，重建最多16×9SH；temporal四tap+3×3，outgoing一次16B写，无第二次material shading。
+
+设P=ceil(w/16)ceil(h/16)、R≤wh、批容量U，CPU有限批次上界`ceil(P/U)+ceil(wh/U)`；GPU counter控制实际indirect，空receiver batch仍付参数/dispatch编码税。ray上界36(P+R)，0/50/100%缺支撑为36P/36(P+wh/2)/36(P+wh)。完整history hit省world查询，0%命中仍付32step screen税，未做break-even性能声明；全部domain/native/shard/round调度沿M3计入。
+
+1080p保守规划更新为View964.8392MiB；默认world1144.3442MiB/合计2109.1834MiB，Sponza world1660.3442MiB/合计2625.1834MiB，取代第18节旧View估计。默认View ceiling1024MiB、owner3328MiB；Sponza owner3840MiB，world ceiling不变。规划仍含早期stack/continuation预留，实际双View/resize candidate/retired另准入。1080p单64B buffer132,710,400B接近128MiB binding；更大extent在分配前整组拒绝，不漏像素。不是Sponza已准入/4GB整Renderer承诺。

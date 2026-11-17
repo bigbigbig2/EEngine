@@ -47,8 +47,8 @@ export const GI_V3_DEFAULTS: GiV3Settings = Object.freeze({
   screenRayBatchCapacity: 65536,
   surfaceUpdatesPerFrame: 8192,
   maxWorldBytes: 1152 * 1024 ** 2,
-  maxViewBytes: 512 * 1024 ** 2,
-  maxOwnerBytes: 1792 * 1024 ** 2,
+  maxViewBytes: 1024 * 1024 ** 2,
+  maxOwnerBytes: 3328 * 1024 ** 2,
   sourceReservationBytes: 128 * 1024 ** 2,
   diagnostics: false
 });
@@ -58,7 +58,7 @@ export const GI_V3_DEFAULTS: GiV3Settings = Object.freeze({
 export const GI_V3_SPONZA_PLANNING = Object.freeze({
   exceptionCapacity: 4194304,
   maxWorldBytes: 1792 * 1024 ** 2,
-  maxOwnerBytes: 2560 * 1024 ** 2
+  maxOwnerBytes: 3840 * 1024 ** 2
 } satisfies Partial<GiV3Settings>);
 
 export function giV3Settings(patch: Partial<GiV3Settings> = {}): GiV3Settings {

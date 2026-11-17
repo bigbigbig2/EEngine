@@ -191,11 +191,15 @@ export function planGiV3Capacity(
   if (atlasWidth > limits.maxTextureDimension2D || atlasHeight > limits.maxTextureDimension2D) {
     throw new RangeError("GI V3 probe atlas exceeds negotiated texture dimensions");
   }
-  add(view, "probe-sh", "scratch", probes, GI_V3_ABI.probeBytes, 2);
-  add(view, "guide-normals-motion-identity-validity", "scratch", pixels, 36, 1, false);
-  add(view, "diffuse-and-outgoing", "history", pixels, 8, 4, false);
-  add(view, "history-depth-and-normal", "history", pixels, 8, 2, false);
-  add(view, "history-identity", "history", pixels, 16, 2, false);
+  add(view, "probe-sh", "scratch", probes, 176, 2);
+  add(view, "probe-identities", "scratch", probes, 64);
+  add(view, "guide-normals-motion-identity-validity", "scratch", pixels, 128, 1, false);
+  add(view, "diffuse-and-outgoing", "history", pixels, 24, 2, false);
+  add(view, "history-depth-and-normal", "history", pixels, 64, 2, false);
+  add(view, "history-identity", "history", pixels, 64, 2, false);
+  add(view, "reconstructed-diffuse", "scratch", pixels, 8, 1, false);
+  add(view, "screen-traced-rays", "scratch", settings.screenRayBatchCapacity, 32);
+  add(view, "screen-ray-samples", "scratch", settings.screenRayBatchCapacity, 16);
   add(view, "supplementary-receivers", "scratch", pixels, 4);
   add(
     view,
@@ -216,8 +220,8 @@ export function planGiV3Capacity(
   add(view, "screen-query-queues", "scratch", settings.screenRayBatchCapacity, 16);
   // R32 nearest pyramid reserved even if final-HZB adaptation removes the need.
   let pyramidTexels = 0;
-  let mipWidth = width;
-  let mipHeight = height;
+  let mipWidth = 2 ** Math.ceil(Math.log2(width));
+  let mipHeight = 2 ** Math.ceil(Math.log2(height));
   while (true) {
     pyramidTexels += checkedProduct(mipWidth, mipHeight);
     if (mipWidth === 1 && mipHeight === 1) {

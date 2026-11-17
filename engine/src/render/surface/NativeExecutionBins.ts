@@ -78,6 +78,7 @@ export interface NativeExecutionBin {
 
 export interface NativeExecutionBinsOptions {
   readonly graphics?: GraphicsContext;
+  readonly accounting?: ResourceAccounting;
   readonly width: number;
   readonly height: number;
   /** Complete immutable publication directory of unique (program, BindingSet) pairs. */
@@ -291,7 +292,7 @@ export class NativeExecutionBins {
   ) {
     this.plan = planNativeExecutionBins(device.limits, options);
     this.finalPixel = options.finalPixel ?? false;
-    this.accounting = options.graphics?.resource_accounting;
+    this.accounting = options.accounting ?? options.graphics?.resource_accounting;
     this.width = options.width;
     this.height = options.height;
     this.bins = Object.freeze(options.bins.map((bin) => Object.freeze({ ...bin })));

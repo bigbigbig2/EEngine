@@ -94,6 +94,30 @@ export class GiRadianceSolver extends GiQueryResources {
   private sweep = 0;
   private stopping = false;
   private childrenDone: Promise<void> | null = null;
+  private references = 1;
+  private retirementRequested = false;
+
+  retain(): () => void {
+    if (this.retirementRequested || !this.valid) {
+      throw new Error("GI radiance owner retired");
+    }
+    this.references++;
+    let released = false;
+    return () => {
+      if (!released) {
+        released = true;
+        this.references--;
+        if (this.references === 0) {
+          void this.retireResources();
+        }
+      }
+    };
+  }
+
+  /** Same frozen environment used by the solver, including physical sky/clouds. */
+  get environmentCapture(): Readonly<{ parameters?: GPUBuffer; clouds?: GPUBuffer }> {
+    return { parameters: this.capturedPhysical, clouds: this.capturedCloud };
+  }
   readonly lightRevision: number;
   readonly epoch: GiQueryEpoch;
   readonly scale: number;
@@ -360,6 +384,12 @@ export class GiRadianceSolver extends GiQueryResources {
     }
     this.query.observeUse(command);
     this.observe(command);
+    const capturedSerial = this.serial;
+    command.onBeforeFinish.addOne(() => {
+      if (this.serial !== capturedSerial || !this.captureLease.valid) {
+        throw new Error("GI radiance changed before captured View submission");
+      }
+    });
     return {
       domains: this.domains,
       parity: this.parity,
@@ -802,6 +832,13 @@ export class GiRadianceSolver extends GiQueryResources {
     });
   }
   override retire(): Promise<void> {
+    if (!this.retirementRequested) {
+      this.retirementRequested = true;
+      this.references--;
+    }
+    return this.references === 0 ? this.retireResources() : this.done;
+  }
+  private retireResources(): Promise<void> {
     if (!this.childrenDone) {
       this.stopping = true;
       if (this.pending && !this.pending.closed) {

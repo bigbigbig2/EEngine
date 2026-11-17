@@ -57,6 +57,7 @@ export class GiQueryResources {
   protected readonly done: Promise<void>;
   private resolve!: () => void;
   protected readonly releases: (() => void)[] = [];
+  protected externalBytes = 0;
 
   constructor(
     readonly device: GPUDevice,
@@ -69,7 +70,7 @@ export class GiQueryResources {
     void device.lost.then(() => this.destroy());
   }
   get byteLength(): number {
-    return this.buffers.reduce((sum, buffer) => sum + buffer.size, 0);
+    return this.externalBytes + this.buffers.reduce((sum, buffer) => sum + buffer.size, 0);
   }
   get valid(): boolean {
     return !this.destroyed && !this.poisoned;
@@ -764,6 +765,40 @@ export class GiQueryBatch extends GiQueryResources {
   private readonly cells: (readonly (readonly GPUBindGroup[])[])[] = [];
   private started = false;
   private pending: GPUCommandContext | null = null;
+  private screenRestart = false;
+  private screenWork: { readonly count: GPUBuffer; readonly indirect: GPUBuffer } | undefined;
+
+  /** A new screen cohort always restarts; old camera rays are never resumed. */
+  encodeScreen(
+    command: GPUCommandContext,
+    cameraEpoch: number,
+    work: { readonly count: GPUBuffer; readonly indirect: GPUBuffer },
+  ): void {
+    if (
+      this.settings.epoch.camera === 0 ||
+      !Number.isInteger(cameraEpoch) ||
+      cameraEpoch < 1 ||
+      cameraEpoch >= 0xffffffff
+    ) {
+      throw new RangeError("Screen query requires a nonzero finite camera cohort");
+    }
+    this.screenRestart = true;
+    this.screenWork = work;
+    try {
+      command.copyBufferToBuffer(work.count, 0, this.parameters, 0, 4);
+      command.uploadRegions([
+        {
+          destination: this.parameters,
+          destinationOffset: 40,
+          bytes: new Uint8Array(new Uint32Array([cameraEpoch]).buffer),
+        },
+      ]);
+      this.encode(command, undefined, undefined, true);
+    } finally {
+      this.screenRestart = false;
+      this.screenWork = undefined;
+    }
+  }
 
   private constructor(
     readonly query: GiHybridQuery,
@@ -1010,7 +1045,7 @@ export class GiQueryBatch extends GiQueryResources {
       Object.keys(expected).some(
         (key) => epoch[key as keyof GiQueryEpoch] !== expected[key as keyof GiQueryEpoch],
       ) ||
-      (this.started && expected.camera !== 0)
+      (this.started && expected.camera !== 0 && !this.screenRestart)
     ) {
       throw new Error("GI continuation epoch/camera/previous submission mismatch");
     }
@@ -1056,6 +1091,8 @@ export class GiQueryBatch extends GiQueryResources {
       (groups ?? this.groups.get(name)![queue]!).forEach((group, i) => pass.setBindGroup(i, group));
       if (indirect) {
         pass.dispatchWorkgroupsIndirect(this.indirect, 0);
+      } else if (this.screenWork !== undefined) {
+        pass.dispatchWorkgroupsIndirect(this.screenWork.indirect, 0);
       } else {
         pass.dispatchWorkgroups(Math.ceil(this.settings.rayCount / 64));
       }

@@ -3,6 +3,15 @@ id: porting/renderer
 state: current
 verifies:
   files:
+    - engine/src/render/gi/v3/GiScreenAbi.ts
+    - engine/src/render/gi/v3/GiScreenGuide.ts
+    - engine/src/render/gi/v3/GiView.ts
+    - engine/src/shaders/gi_screen.ts
+    - engine/src/shaders/native_surface.ts
+    - engine/src/shaders/native_material.ts
+    - engine/tests/oracle/gi-v3-screen-gpu.mjs
+    - engine/tests/oracle/reference/gi-v3-screen-fixture.mjs
+    - engine/tests/oracle/reference/gi-v3-screen-math.mjs
     - engine/src/render/gi/v3/GiRadianceSolver.ts
     - engine/src/render/gi/v3/GiRadianceAbi.ts
     - engine/src/shaders/gi_radiance.ts
@@ -3446,3 +3455,17 @@ M4来源映射（源码已核读，adoption边界不变）：
 | Local | direct/emissive seed、epoch coalesce、双bank+publication、Welford/age confidence、GPU三bucket公平schedule、HDR scale、M2代表点与完整fence | 已选设计的本地职责，不归名外部算法。独立f64离散输运→实际WGSL gather_hits/update，以及真实VG/M2/M3/B闭包已验证；M5/最终Native与Sponza仍未实施，不提升整体production adoption。 |
 
 具体成本、原失败和验证身份见GI执行第16节，实际产品见设计第18节。没有因为相同数学或GPU oracle通过便宣称上游全部语义/性能等价。
+
+
+M5来源映射：Solstice MIT `7f12a9e7e22088c67099092ba39b46b3bca509d1`，SamG-Coder2026；notice沿随包`gi_voxel-LICENSE.txt`。
+
+| 分类/源文件与阶段 | 本地owner→产品→consumer | 保留/适配/未覆盖 |
+| --- | --- | --- |
+| 内核移植，`gi/probe_common::{probe_pixel,hemisphere_direction,probe_ray_direction}`、`common/math::{pcg,hash_to_unit,orthonormal_basis}` | `gi_screen::probe_pixel/probe_direction/gi_basis`→36方向→M3/project | 保留16spacing/PCG seeds/frame%16 jitter/strata旋转/等面积Duff，选定6×6覆盖override8，未换cosine。 |
+| 内核移植+平台修正，`gi/screen_trace::{project_to_screen,advance_ray,trace_screen}` | `project_screen/screen_trace`→hit→previous/world | 保留near×2/32step/8m/thickness .15+2%/front/edge .08/反Z adaptive mip；R32 padded actual viewport，inverse VP修正world t；数值offset替代donor .03/1.5voxel。 |
+| 已选profile适配，`gi/screen_history::screen_hit_radiance`、`probe_trace::main` | `previous_sample_at/generate/screen_history`→diffuse ray→SH | 保留motion/bilinear/finite/失败world/edge部分support；final color改Native单次Le+direct diffuse+D，追加完整身份/depth/双normal/revision；scene-linear，无HDR/specular/fog，world为M3真实query非donor近似volume。 |
+| 内核移植+已选Unknown边界，`probe_project::{sh_basis,project,blend_with_neighbours,filter_spatial,filter_wide}` | `sh_basis/project/spatial_filter`→SH9→重建 | 9常量/2π/N/下侧mean mirror/finite/step1/2/normal^8/双plane保留；Unknown整36ray invalid，不以mean/black伪补，新增identity/hard plane拒绝。 |
+| 内核移植+已选profile，`probe_integrate::{sh_irradiance,depth_gradient,surface_weight,main}`、`math::frame_rate_blend` | `irradiance/reconstruct/temporal`→全率D→Native | 保留卷积/近4外12/plane7000/match .05/1% slope/四tap/.08/.03 cap.5；除π一次，排除donor额外AO/loose跨墙，补receiver36ray，追加兼容history clamp。 |
+| 仓库直接复用/Local | Native frontend/material/primary motion、M3、M4冻结environment/B；GiScreenGuide/GiView/FrameGraph | 不重写BRDF/物理sky/cloud，无submit；identity/admission/bank事务/projection为Local；实际HZB FP16/NPOT对照后选R32，非上游runtime直接复制。 |
+
+已核读固定源码、独立f64/GPU及真实隔离Native producer→consumer；production/Sponza仍归M6，不提升整体adoption，不宣称完整Solstice GI或性能等价。结果/原失败见GI执行第17节，成本/ABI见设计第19节。

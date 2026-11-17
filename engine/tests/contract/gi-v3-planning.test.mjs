@@ -21,7 +21,7 @@ test("M0 complete 1080p planning includes exceptional surfaces, source pins and 
   assert.equal(plan.screenRays, 293760);
   assert.equal(GI_V3_PROFILE.worldGatherRays, 3);
   assert.equal(plan.world.find((part) => part.name === "exception-surfaces").bytes, 96 * 1024 ** 2);
-  assert.equal(plan.view.find((part) => part.name === "history-identity").bytes, 1920 * 1080 * 32);
+  assert.equal(plan.view.find((part) => part.name === "history-identity").bytes, 1920 * 1080 * 128);
   assert.equal(plan.world.find((part) => part.name === "exact-source-and-build").bytes, 128 * 1024 ** 2);
   const sponza = planGiV3Capacity(1920, 1080, limits, GI_V3_SPONZA_PLANNING);
   assert.equal(sponza.world.find((part) => part.name === "exception-surfaces").banks, 4);

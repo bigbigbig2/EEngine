@@ -490,6 +490,8 @@ fn start(@builtin(global_invocation_id) id: vec3u) {
       (ray.self_hit.z != 0u && (!gi_query_finite(vec3f(bitcast<f32>(ray.self_hit.y))) || ray.self_hit.x > 1u ||
         bitcast<f32>(ray.self_hit.y) < 0.0))) {
     gi_set_status(&state, GI_FAULT, 0.0);
+  } else if (ray.self_hit.w == 1u && ray.direction.w == ray.origin.w) {
+    gi_set_status(&state, GI_PENDING, ray.origin.w);
   } else {
     gi_set_status(&state, GI_BUDGET, ray.origin.w);
     gi_queue(id.x);

@@ -61,7 +61,7 @@ struct GiQueryInput {
   direction: vec4f,          // xyz, t_max
   instance_identity: vec4u,
   geometry_identity: vec4u,
-  self_hit: vec4u,               // side, bitcast(max self t), enabled, reserved
+  self_hit: vec4u,               // side, bitcast(max self t), enabled, start-only resolved-screen/unused sentinel
 }
 struct GiQueryState {
   ray: GiQueryInput,

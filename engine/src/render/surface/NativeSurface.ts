@@ -48,6 +48,8 @@ export interface NativeSurfaceRoute {
 export interface NativeSurfaceFrame {
   readonly diagnostic?: { readonly mode: number; readonly source: number; readonly borders: boolean };
   readonly giDebug?: boolean;
+  /** Demanded next-frame diffuse outgoing, written by the selected native program. */
+  readonly diffuseOutgoing?: GPUBuffer;
   readonly virtualFeedback?: GPUBuffer;
   readonly reflections?: {
     readonly receivers: GPUBuffer;
@@ -97,6 +99,7 @@ export interface NativeSurfaceGraphProducts {
   readonly reactive?: ResourceId;
   readonly seed?: ResourceId;
   readonly identity?: ResourceId;
+  readonly diffuseOutgoing?: ResourceId;
 }
 
 interface RouteState {
@@ -132,6 +135,7 @@ interface ExtentState {
   readonly reactive: GPUTexture | undefined;
   readonly reflectionReceivers?: GPUBuffer;
   readonly reflectionBytes: number;
+  readonly diffuseOutgoing?: GPUBuffer;
 }
 
 /** Storage depends on extent/code, while frame products are late-bound. References
@@ -433,6 +437,7 @@ export class NativeSurface {
         frame.output,
         frame.directional,
         frame.reflections?.receivers,
+        frame.diffuseOutgoing,
         frame.publication,
         frame.visibility,
         frame.depth,
@@ -545,6 +550,10 @@ export class NativeSurface {
   }
 
   private validate(frame: NativeSurfaceFrame): void {
+    if(frame.diffuseOutgoing && (frame.diffuseOutgoing.size < frame.width*frame.height*16 ||
+      (frame.diffuseOutgoing.usage & (GPUBufferUsage.STORAGE|GPUBufferUsage.COPY_DST)) !== (GPUBufferUsage.STORAGE|GPUBufferUsage.COPY_DST))) {
+      throw new RangeError("Native diffuse outgoing requires the complete writable extent");
+    }
     if (frame.directional && (
       frame.directional.format !== "rgba32float" || frame.directional.width !== frame.width ||
       frame.directional.height !== frame.height || frame.directional.depthOrArrayLayers !== 1 ||
@@ -750,7 +759,8 @@ export class NativeSurface {
         12,
         13,
         14,
-        ...(frame.reflections ? [15] : [])
+        ...(frame.reflections ? [15] : []),
+        ...(frame.diffuseOutgoing ? [16] : [])
       ];
       const usesVt = frame.publication.entries.some(
         (entry) => entry.programIndex === route.programIndex && entry.program.virtualTextures
@@ -772,7 +782,7 @@ export class NativeSurface {
       for (const [group, bindings, type] of [
         [geometry, [0], "uniform"],
         [geometry, [1, 2, 4, 11, 12, 13, 14], "read-only-storage"],
-        [geometry, frame.reflections ? [15] : [], "storage"],
+        [geometry, [...(frame.reflections ? [15] : []), ...(frame.diffuseOutgoing ? [16] : [])], "storage"],
         [material, [0, ...(compact ? [2] : [])], "read-only-storage"],
         [material, usesVt ? [1] : [], "storage"],
         [material, [3, 4], "uniform"]
@@ -1014,6 +1024,9 @@ export class NativeSurface {
           }
         });
       }
+      if (frame.diffuseOutgoing) {
+        geometryEntries.push({ binding: 16, resource: { buffer: frame.diffuseOutgoing } });
+      }
       const lightingEntries = [
         ...frame.lightingEntries.filter((entry) => entry.binding !== 4),
         { binding: 4, resource: { buffer: shadingView } },
@@ -1114,6 +1127,7 @@ export class NativeSurface {
         routes,
         identity,
         background: frame.background,
+        diffuseOutgoing: frame.diffuseOutgoing,
         reflectionReceivers: frame.reflections?.receivers,
         reflectionBytes: frame.reflections
           ? frame.width * frame.height * sssrReceiverStride(frame.reflections.lobeCount)
@@ -1164,6 +1178,9 @@ export class NativeSurface {
     this.tiles.assertEncoded();
     if (state.directionalProfile && !this.directionalEncoded) {
       this.encodeDirectional(encoder);
+    }
+    if (state.diffuseOutgoing) {
+      encoder.clearBuffer(state.diffuseOutgoing, 0, state.width * state.height * 16);
     }
     if (state.reflectionReceivers) {
       encoder.clearBuffer(state.reflectionReceivers, 0, state.reflectionBytes);
@@ -1236,7 +1253,8 @@ export class NativeSurface {
     graph: FrameGraph,
     dependencies: readonly ResourceId[],
     reactive?: ResourceId,
-    temporal?: { seed: ResourceId; identity: ResourceId }
+    temporal?: { seed: ResourceId; identity: ResourceId },
+    diffuseOutgoing?: ResourceId
   ): NativeSurfaceGraphProducts {
     if (!this.prepared) {
       throw new Error("NativeSurface frame must be prepared before graph construction");
@@ -1248,6 +1266,9 @@ export class NativeSurface {
       throw new Error("Surface graph must declare both Seed and identity writers");
     }
     const state = this.preparedState;
+    if ((state?.diffuseOutgoing !== undefined) !== (diffuseOutgoing !== undefined)) {
+      throw new Error("Native graph must declare demanded diffuse outgoing writer");
+    }
     const hdr = graph.import_resource(
       "NativeSurface/HDR",
       { kind: "imported", domain: "internal-full" },
@@ -1271,7 +1292,8 @@ export class NativeSurface {
       hdr: output,
       reactive: reactiveOutput,
       seed: temporal ? pass.write(temporal.seed) : undefined,
-      identity: temporal ? pass.write(temporal.identity) : undefined
+      identity: temporal ? pass.write(temporal.identity) : undefined,
+      diffuseOutgoing: diffuseOutgoing === undefined ? undefined : pass.write(diffuseOutgoing)
     });
   }
 

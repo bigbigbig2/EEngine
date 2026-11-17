@@ -73,7 +73,7 @@ test("Surfel GI is one texture read without provenance or repeated pi/AO", () =>
     finalPixel: true,
     surfelGi: true
   });
-  assert.match(descriptor.source, /let gi = textureLoad\(surfel_gi_diffuse, vec2i\(pixel\), 0\).rgb/);
+  assert.match(descriptor.source, /let gi = textureLoad\(native_gi_diffuse, vec2i\(pixel\), 0\).rgb/);
   assert.match(descriptor.source, /let diffuse = gi \* material.diffuse \* occlusion.material_visibility;/);
   assert.doesNotMatch(descriptor.source, /scgi_|SCGI_|gi \* material.diffuse \* RECIPROCAL_PI/);
   assert.ok(descriptor.groups[1].some((entry) => entry.binding === 17 && entry.texture));
