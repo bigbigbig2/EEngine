@@ -57,12 +57,14 @@ export class GiVoxelStore {
   private readonly pipeline: ReadonlyMap<string, GPUComputePipeline>[] = [];
   private readonly exactPipelines: GPUComputePipeline[] = [];
   private readonly exactLayouts: GPUBindGroupLayout[] = [];
+  private readonly hybridPipelines: GPUComputePipeline[] = [];
   private ordinaryPipeline!: GPUComputePipeline;
   private ordinaryLayout!: GPUBindGroupLayout;
   private encoded = false;
   private producer: GPUCommandContext | null = null;
   private destroyed = false;
   private retiring = false;
+  private queryRetains = 0;
   private poisoned = false;
   private readonly pending = new Set<GPUCommandContext>();
   private readonly commands = new WeakSet<GPUCommandContext>();
@@ -318,8 +320,10 @@ struct GiCellQuery { origin: vec4f, direction: vec4f, cell: vec4u, }
 fn exact_queries(@builtin(global_invocation_id) id:vec3u) {
   if(id.x>=arrayLength(&cell_queries)) {return;}
   let ray=cell_queries[id.x];
-  let hit=gi_local_exact_cell(ray.cell.x,ray.origin.xyz,ray.direction.xyz,ray.origin.w,ray.direction.w);
-  cell_results[id.x*2u]=vec4u(hit.status,hit.fragment,hit.attachment,hit.side);
+  let input = GiQueryInput(ray.origin, ray.direction, vec4u(0u), vec4u(0u), vec4u(0u));
+  let hit=gi_local_exact_cell(ray.cell.x,input,ray.origin.w,ray.direction.w);
+  let uncertain = hit.uncertain <= hit.distance;
+  cell_results[id.x*2u]=vec4u(select(hit.status, 2u, uncertain),hit.fragment,hit.attachment,hit.side);
   cell_results[id.x*2u+1u]=vec4u(bitcast<u32>(hit.distance),bitcast<vec2u>(hit.bary),0u);
 }
 @compute @workgroup_size(64)
@@ -329,6 +333,41 @@ fn ordinary_queries(@builtin(global_invocation_id) id:vec3u) {
   let hit=gi_ordinary_cell(ray.cell.x,ray.origin.xyz,ray.direction.xyz,ray.origin.w,ray.direction.w);
   cell_results[id.x*2u]=vec4u(hit.status,hit.fragment,hit.attachment,hit.side);
   cell_results[id.x*2u+1u]=vec4u(bitcast<u32>(hit.distance),bitcast<vec2u>(hit.bary),0u);
+}
+`;
+        // The hybrid path reduces into one ray record across the strictly
+        // ordered native/segment/BLAS passes. No ray×shard result allocation.
+        const hybridCode = /* wgsl */ `
+@group(0) @binding(13) var<storage, read> gi_cell_queue: array<u32>;
+@group(1) @binding(4) var<storage, read_write> gi_states: array<GiQueryState>;
+@compute @workgroup_size(64)
+fn hybrid_exact(@builtin(global_invocation_id) id: vec3u) {
+  if (id.x >= gi_cell_queue[2] || gi_cell_queue[1] != 0u) { return; }
+  let index = gi_cell_queue[id.x + 4u + params.revisions.z];
+  var state = gi_states[index];
+  if (state.result.x != GI_EXACT_CELL || state.cursor.y != params.offsets.x) { return; }
+  if (atomicLoad(&data[cell_word(state.cursor.z) + 6u]) != 2u) { return; }
+  let end = bitcast<f32>(state.cursor.w);
+  let hit = gi_local_exact_cell(state.cursor.z, state.ray, bitcast<f32>(state.cursor.x),
+    min(end, bitcast<f32>(state.hit.x)));
+  // Shard coverage and nearest unknown distance are separate from accepted hit.
+  if (hit.status == 5u || hit.status == 2u) {
+    state.result.x = GI_FAULT;
+    gi_states[index] = state;
+    return;
+  }
+  state.ray.self_hit.w += hit.visited;
+  state.hit.w = bitcast<u32>(min(bitcast<f32>(state.hit.w), hit.uncertain));
+  if (hit.status == 0u) {
+    let prior = state.result.y;
+    if (prior == GI_INVALID || hit.distance < bitcast<f32>(state.hit.x) ||
+        (hit.distance == bitcast<f32>(state.hit.x) &&
+         fragments[hit.fragment * 2u].x < fragments[prior * 2u].x)) {
+      state.result = vec4u(GI_EXACT_CELL, hit.fragment, hit.attachment, hit.side);
+      state.hit = vec4u(bitcast<u32>(hit.distance), bitcast<vec2u>(hit.bary), state.hit.w);
+    }
+  }
+  gi_states[index] = state;
 }
 `;
         const module = {
@@ -389,6 +428,19 @@ fn ordinary_queries(@builtin(global_invocation_id) id:vec3u) {
             label: "GI V3/M2 local exact query",
             layout: { bindGroupLayouts: exactEntries.map((entries) => ({ entries: [...entries] })) },
             compute: { module, entryPoint: "exact_queries" }
+          })
+        );
+        result.hybridPipelines.push(
+          await cache.prepare({
+            label: "GI V3/M3 native exact interval reduction",
+            layout: { bindGroupLayouts: exactEntries.map((entries) => ({ entries: [...entries] })) },
+            compute: {
+              module: {
+                label: "GI V3/M3 native interval",
+                code: giVoxelBuildWgsl(material.source, material.virtualTextures) + hybridCode
+              },
+              entryPoint: "hybrid_exact"
+            }
           })
         );
         if (!input.source.valid) {
@@ -551,6 +603,76 @@ fn ordinary_queries(@builtin(global_invocation_id) id:vec3u) {
       result.destroy();
       throw error;
     }
+  }
+
+  prepareHybridExact(
+    window: number,
+    queue: GPUBuffer,
+    queueCapacity: number,
+    states: GPUBuffer,
+    allocate: (bytes: number) => GPUBuffer
+  ): readonly { pipeline: GPUComputePipeline; groups: readonly GPUBindGroup[] }[] {
+    const passes: { pipeline: GPUComputePipeline; groups: GPUBindGroup[] }[] = [];
+    for (const binding of this.bindings) {
+      if (binding.phase !== 1 || binding.attachmentBank !== 0) {
+        continue;
+      }
+      for (const shard of this.exact.shards) {
+        if (shard.segment !== binding.segment) {
+          continue;
+        }
+        const settings = allocate(112);
+        const words = new Uint32Array(this.parameterWords.get(binding.settings)!);
+        words.set(
+          [
+            shard.assetReference,
+            shard.primitiveBegin,
+            shard.primitiveCount,
+            shard.blas.byteOffset / 4,
+            0,
+            shard.blas.triangleOffset / 4
+          ],
+          10
+        );
+        words[20] = window;
+        words[26] = queueCapacity;
+        this.source.device.queue.writeBuffer(settings, 0, words);
+        const resources = [
+          [
+            ...binding.resources[0]!.filter((entry) => ![0, 2, 3].includes(entry.binding)),
+            { binding: 0, resource: { buffer: settings } },
+            { binding: 13, resource: { buffer: queue } },
+            { binding: 14, resource: { buffer: shard.blas.buffer } }
+          ],
+          [
+            ...binding.resources[1]!.filter((entry) => entry.binding === 1 || entry.binding === 2),
+            { binding: 4, resource: { buffer: states } }
+          ],
+          binding.resources[2]!,
+          binding.resources[3]!
+        ];
+        const pipeline = this.hybridPipelines[binding.bin]!;
+        const groups = resources.map((entries, group) =>
+          this.source.device.createBindGroup({
+            label: `GI V3/M3 exact window ${window} group ${group}`,
+            layout: pipeline.getBindGroupLayout(group),
+            entries: [...entries]
+          })
+        );
+        passes.push({ pipeline, groups });
+      }
+    }
+    return passes;
+  }
+
+  get hybridBindingCount(): number {
+    let count = 0;
+    for (const binding of this.bindings) {
+      if (binding.phase === 1 && binding.attachmentBank === 0) {
+        count += this.exact.shards.filter((shard) => shard.segment === binding.segment).length;
+      }
+    }
+    return count;
   }
 
   encode(command: GPUCommandContext): void {
@@ -795,6 +917,32 @@ fn ordinary_queries(@builtin(global_invocation_id) id:vec3u) {
     return !this.destroyed && !this.poisoned && this.source.valid;
   }
 
+  assertQueryReady(command: GPUCommandContext): void {
+    if (!this.encoded || (this.producer !== command && !this.producer?.wasSubmitted)) {
+      throw new Error("GI geometry query requires its submitted or same-command producer");
+    }
+  }
+
+  retainQuery(): () => void {
+    if (!this.valid || this.retiring) {
+      throw new Error("GI query cannot retain a retired window");
+    }
+    this.queryRetains++;
+    let released = false;
+    return () => {
+      if (released) {
+        return;
+      }
+      released = true;
+      this.queryRetains--;
+      this.collect();
+    };
+  }
+
+  get hasQueryRetains(): boolean {
+    return this.queryRetains !== 0;
+  }
+
   observeUse(command: GPUCommandContext): void {
     if (!this.valid || command.closed || command.device !== this.source.device || this.retiring) {
       throw new Error("GI geometry snapshot unavailable");
@@ -846,7 +994,7 @@ fn ordinary_queries(@builtin(global_invocation_id) id:vec3u) {
     return this.retired;
   }
   private collect(): void {
-    if (this.retiring && this.pending.size === 0 && !this.destroyed) {
+    if (this.retiring && this.pending.size === 0 && this.queryRetains === 0 && !this.destroyed) {
       void this.completion.then(
         () => this.destroy(),
         () => {

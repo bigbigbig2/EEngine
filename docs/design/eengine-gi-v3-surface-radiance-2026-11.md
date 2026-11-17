@@ -3,6 +3,12 @@ id: design/eengine-gi-v3-surface-radiance-2026-11
 state: current
 verifies:
   files:
+    - engine/src/render/gi/v3/GiHybridQuery.ts
+    - engine/src/render/gi/v3/GiQueryAbi.ts
+    - engine/src/shaders/gi_hybrid_query.ts
+    - engine/tests/oracle/gi-v3-query-gpu.mjs
+    - engine/tests/oracle/reference/gi-v3-field.mjs
+    - engine/tests/oracle/reference/gi-v3-spatial.mjs
     - engine/src/render/gi/v3/GiWorld.ts
     - engine/src/render/gi/v3/GiVoxelStore.ts
     - engine/src/render/gi/v3/GiExactGeometry.ts
@@ -520,3 +526,25 @@ native surface projection由独立 `setSurfaceGiEnabled` demand捕获，旧Surfe
 构建访问两轮VG source、candidate原子min/count/risk、128lane scan(1024B)、fragment散写、native材质/normal/VT samples；resolve由GPU实际count间接派发，indirect words复制到独立12B使用域。dispatch上界为clear/admit/publish各1，coverage两轮×source segments，resolve×unique bins×segments×attachment banks；无每材质实例dispatch、subgroup或独立submit。AS builder复用既有kernel、4096 primitive batch scratch，按实际range+allocator class+页尾碎片准入4MiB共享页，seal释放ordinary-only shard与构建scratch，实际共享页只由WorldRay owner记一次。理想无异常仍有coverage/scan/index税；50%/100%异常分别增完整side/attachment/native及exact work，无净提速声明。
 
 默认world ceiling随完整实际布局从768改为896MiB；Sponza1280MiB不变。上界允许拒绝，不能漏算新16B/fragment材质后继续引用M0较小数值。M1 dirty队列完成后GPU重填；完全一致的source/cut/material/full-key窗口跨目录代际保留并由GPU旧publication确认，延迟新cut不丢仍在需求内的旧窗口，旧输入不冒作新coverage。
+
+## 17. M3查询合同与成本裁决
+
+本节细化第7节，实际状态与结果只读执行文档第15节。`GiWorld.prepareQuery`捕获完整M1目录与不重叠M2窗口，GPU `classify→build_scene_bounds→build_window→reduce_nodes`生成不可变查询产品；CPU只建立捕获key的平衡threaded空间树和冷映射，不读取当前GPU数量控制工作。每level独立root，parent只有完整矩形覆盖且所有children均known-empty时才能跳；Unknown、未构建、stale和fault均不能被coarse已知值覆盖。ownership按精确clipmap key/domain，M2 outward voxel envelope另存，避免相邻brick ownership重叠。后续更细level的入口裁剪coarse区间，支持从外层返回内层。
+
+常规路径固定occupancy/octant DDA与按需native exact，不分配完整distance场或运行六轴sweep。完整六轴L1与保守point bound保留为 `diagnosticEnableDistance` 显式实验入口；这项调整依据执行文档允许的“不盈利移除常规field税”条款，不是第二套production backend。恢复常规distance前需同输入证明足以覆盖构建、读取与ALU成本，不能只看减少cell数。第7节的distance安全算法仍作为该实验的必要合同。
+
+诊断field使用128lane/brick，16lane初始化512cells和occupied/risk masks，64lane分别处理X/Y/Z disjoint lines的前后扫；轴间barrier。中心下界用向下 `L1/√3` 减occupied box半径与roundoff；M2非立方f32 envelope以最小轴h计算L1，再补减实际box半径差。查询以Lipschitz减点到中心距离，夹到完整有效brick边界并再减坐标误差。Unknown全seed为0；无seed用有限FAR，不能绕过边界证明。常规路径不付这些计算/4B每cell存储，仅保留合法最小dummy binding。
+
+`GiQueryAbi`是唯一内部ABI：80B input含origin/t_min、direction/t_max、完整instance/geometry primitive身份和side/self区间；t按direction参数单位，允许非单位direction。128B state含完整输入、cursor(window/local cell/t_enter/t_exit)、result(status/fragment/attachment/side)、t/barycentric/nearest uncertain t。result status区分voxel/exact hit、confirmed miss、outside Unknown、missing、stale、fault、budget、overflow，cell/exactCell仅内部暂态。locator随捕获窗口解析，ordinary读取真实plane与native attribute，exact读取96B attachment；不能越snapshot消费裸slot。M4/M5将消费此合同，不由M3伪造radiance。
+
+cell DDA按绝对crossing t二分进入坐标，正负/±0、plane origin和全部ties一致，无epsilon越过薄区间。ordinary只相交已证明的真实plane patch；risk cell按当前有序区间执行共享BLAS/native coverage，跨segment/shard/bin串行归约最近accepted hit，并核对完整fragment visited count。alpha拒绝继续；VT不确定项保留最近uncertain t，只有位于已确认hit前或相同t才使结果Unknown。exact miss返回DDA。self只排完整源primitive/side在数值区间内的交点；offset以真实位置/误差/几何normal和出射方向并向外round，不跳整个instance。
+
+covered域外只有GPU对全部active instance的保守transformed AABB给出完整exterior证明时才confirmed miss；pending/形变/非finite使证明无效。未证明的任何空隙返回outside。geometry/source/material在encode及finish前核对；query retain阻止M2 seal改变shard代际，建议先seal再创建长期query。
+
+每batch两个GPU队列，各含16B header、全continuation/cell索引及exact-only索引；GPU数量生成两组indirect args并复制到独立INDIRECT使用域。walk/exact/resolve/continue同command有限轮完成，world budget state可在相同device/origin/geometry/material/light/environment epoch续作；screen camera非零，只能同command有限轮完成，第二次提交拒绝，下一帧新采样。任何queue overflow拒绝整个cohort。encode-abort不推进submitted state；producer abort使field candidate失效。failed fence保持资源到device loss，所有consumer fence与query/source/material leases在退休时闭合；异步PSO返回后再检查device有效性。
+
+M3 Cost Card：每logical brick最多2×112B node+32B mapping+2×4B reduction order；每mapped brick144B masks（64B occupied、64B risk、octant/padding16B）。实验distance另2048B/brick。每ray外部input80B、state128B、双queue16B（容量不同按queueCapacity计算）；每batch固定192B（双queue header32、48B uniform、64B control、两份24B args），再加224B×native-bin/segment/shard组合的两套uniform。input由producer拥有，query reservation不重复记外部buffer；World计完整batch reservation及退休集合，创建前同时检查query总额和World剩余额度。planning保留原两份128B continuation及544B stack的保守预留，实际threaded树不分配per-ray stack，不据此提前宣传省内存。
+
+field builder至少需要128lane与4608B workgroup storage（scene bounds归约），实际bindings按完整union核对，典型exact/VT组合需要协商16 storage bindings；无subgroup或timestamp必需，timestamp仅diagnostics。query cold prepare缓存PSO/bindgroup；每轮2次args dispatch/copy、walk、exact×组合、resolve×window、continue，start/finish各1；队列实际数indirect派发，不分配ray×shard结果。访问以随机node/mask/state/native source为主，field六扫为顺序局部workgroup，queue append和可选counter用atomics，跨pass同步，无独立submit。理想空域树跳过、50%混合按实际区间、100%risk付完整native exact与必要管理税，不截断工作。
+
+distance优化0%跳步仍付完整field构建/读取，50%/100%跳步只有省下的DDA成本超过该税才成立：`rayCount×saved_query_cost > rebuild_cost`。局部计时未稳定满足，故常规关闭。更新后保守完整规划（仍含实验distance和未用stack预留）默认world812.9692MiB、View309.8315MiB，总1122.8007MiB；Sponza world1100.9692MiB、同View，总1410.8007MiB，取代第14/16节早期规划数字。实际source/AS/native组合与retired并存还需实时准入，不能当Sponza已验收。

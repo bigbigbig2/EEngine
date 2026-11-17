@@ -28,7 +28,7 @@ import { createNativeGiBindings } from "../../.test-dist/gpu/NativeGiMaterial.js
 import { decodeFloat16 } from "../../.test-dist/core/Float16.js";
 import { planWorldRayMaterials } from "../../.test-dist/render/rayquery/WorldRayMaterial.js";
 
-export async function runGiV3VoxelGpu(device) {
+export async function runGiV3VoxelGpu(device, verifyHybridQuery) {
   const coverage = await verifyGiV3Coverage(device);
   const graphics = new GraphicsContext(device),
     products = new GeometryProductMultiRuntimeV1(device);
@@ -451,8 +451,7 @@ export async function runGiV3VoxelGpu(device) {
       feedbackLayout.queue
     ]);
     device.queue.writeBuffer(feedback, 0, feedbackWords);
-    const virtualBinding = createNativeGiBindings(
-      {
+    const virtualSource = {
         ...nativeSource,
         bindingSet: { id: 0, generation: 1, bankDescriptors: [], textureBanks: [] },
         textureRoutingRefs: new Map(),
@@ -475,7 +474,9 @@ export async function runGiV3VoxelGpu(device) {
             }
           ]
         ])
-      },
+      };
+    const virtualBinding = createNativeGiBindings(
+      virtualSource,
       false,
       true
     );
@@ -522,6 +523,21 @@ export async function runGiV3VoxelGpu(device) {
       forward.every((row) => Math.abs(new Float32Array(new Uint32Array([row[4]]).buffer)[0] - 0.22) < 1e-5),
       "nearest accepted distance excludes rejected sheet"
     );
+    let hybrid;
+    if (verifyHybridQuery !== undefined) {
+      const alphaBuilder = new AppearanceGraphBuilder();
+      const alphaSample = alphaBuilder.texture(snapshotAppearanceTexture(texture, "linear-rgb"),
+        alphaBuilder.input("uv0", 2, "surface", undefined, "uv0"));
+      alphaBuilder.output("alpha", alphaBuilder.swizzle(alphaSample, [0]));
+      alphaBuilder.output("baseColor", alphaBuilder.constant([0.2, 0.4, 0.6]));
+      const alphaBinding = createNativeGiBindings({ ...virtualSource,
+        graph: compileAppearanceGraph(alphaBuilder.build()) }, true, true);
+      const alphaStore = await createStore(alphaBinding, { alphaCutoff: 0.1 }, feedback);
+      hybrid = await verifyHybridQuery({
+        graphics, source, snapshot, store, maskStore, alphaStore, vtTable, feedback, feedbackLayout,
+        materials, product, read
+      });
+    }
     const normalBuilder = new AppearanceGraphBuilder();
     normalBuilder.output("baseColor", normalBuilder.constant([0.2, 0.4, 0.6]));
     normalBuilder.output("normalTS", normalBuilder.constant([0.6, 0, 0.8]));
@@ -679,6 +695,7 @@ export async function runGiV3VoxelGpu(device) {
       fragmentMaterial: true,
       bankBoundary: true,
       ordinaryPinsReleased: true,
+      ...(hybrid === undefined ? {} : { hybrid }),
       retiredBytes: 0
     };
   } finally {

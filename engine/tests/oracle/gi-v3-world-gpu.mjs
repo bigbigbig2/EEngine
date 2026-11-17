@@ -244,6 +244,15 @@ export async function runGiV3WorldGpu(device) {
     }
     const reusedControl=await read(frame.snapshot.control);
     assert.equal(reusedControl[5],0,"reused valid geometry leaves no stale dirty work");
+    command=GPUCommandContext.create(graphics,"Renderer/visibility-frame");
+    const abortedQuery=await worldOwner.prepareQuery(command,8*1024**2);
+    command.abort(new Error("M3 World query abort"));await abortedQuery.retire();
+    command=GPUCommandContext.create(graphics,"Renderer/visibility-frame");
+    const query=await worldOwner.prepareQuery(command,8*1024**2);
+    command.finish();await command.gpuDone;
+    command=GPUCommandContext.create(graphics,"Renderer/visibility-frame");
+    assert.equal(await worldOwner.prepareQuery(command,8*1024**2),query,"stable World reuses immutable query/field");
+    command.finish();await command.gpuDone;
     // Exhausted slot generation is a whole rejection before allocation.
     const savedGeneration=worldOwner.generation;
     worldOwner.generation=0xfffffffe;
@@ -275,7 +284,8 @@ export async function runGiV3WorldGpu(device) {
     assert.equal(accounting.snapshot().totalBytes,0,"all GI snapshot/source accounting returns to zero");
     // A real secondary device loss tears down snapshots before late retire callbacks.
     const adapter=await navigator.gpu.requestAdapter();assert.ok(adapter);
-    const lostDevice=await adapter.requestDevice();
+    assert.ok(adapter.limits.maxStorageBuffersPerShaderStage >= 16);
+    const lostDevice=await adapter.requestDevice({requiredLimits:{maxStorageBuffersPerShaderStage:16}});
     const lostGraphics=new GraphicsContext(lostDevice), lossLedger=new ResourceAccounting();
     let lossMaterialReleased=0;
     const lossMaterial=lostDevice.createBuffer({size:16,usage:GPUBufferUsage.STORAGE});
@@ -289,7 +299,15 @@ export async function runGiV3WorldGpu(device) {
     await lossWorld.prepare({command,scene:lostGraphics.gpu_scene,world:lossHandle,products:[],materialDirectory:lossMaterial,
       materialRevision:1,retainMaterial:()=>({valid:true,isCurrent:()=>true,release:()=>lossMaterialReleased++})});
     command.finish();await command.gpuDone;
+    command=GPUCommandContext.create(lostGraphics,"Renderer/visibility-frame");
+    const lossQuery=await lossWorld.prepareQuery(command,1024*1024);
+    const lossInputs=lostDevice.createBuffer({size:80,usage:GPUBufferUsage.STORAGE|GPUBufferUsage.COPY_DST});
+    lostDevice.queue.writeBuffer(lossInputs,0,new Float32Array([0,0,0,0,0,0,1,1]));
+    const lossBatch=await lossQuery.prepareBatch(lossInputs,{rayCount:1,queueCapacity:1,stepsPerRound:1,rounds:1,
+      epoch:{device:2,origin:1,light:1,environment:1,camera:0},maximumBytes:1024*1024},lossLedger);
+    lossBatch.encode(command);command.finish();await command.gpuDone;
     lostDevice.destroy();await lostDevice.lost;await new Promise(resolve=>setTimeout(resolve,0));
+    await lossBatch.retire();await lossQuery.retire();lossInputs.destroy();
     lossWorld.retire();lossWorld.retire();
     assert.equal(lossMaterialReleased,1,"loss followed by late retirement is idempotent");
     assert.equal(lossLedger.snapshot().totalBytes,0,"device loss releases GI buffers and captures");

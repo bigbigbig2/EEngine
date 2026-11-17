@@ -3,6 +3,12 @@ id: implementation/eengine-gi-v3-execution-2026-11
 state: current
 verifies:
   files:
+    - engine/src/render/gi/v3/GiHybridQuery.ts
+    - engine/src/render/gi/v3/GiQueryAbi.ts
+    - engine/src/shaders/gi_hybrid_query.ts
+    - engine/tests/oracle/gi-v3-query-gpu.mjs
+    - engine/tests/oracle/reference/gi-v3-field.mjs
+    - engine/tests/oracle/reference/gi-v3-spatial.mjs
     - docs/design/eengine-gi-v3-surface-radiance-2026-11.md
     - engine/src/render/gi
     - engine/src/render/gi/v3/GiWorld.ts
@@ -43,7 +49,7 @@ verifies:
 
 ## 1. 授权、当前事实与实施状态
 
-用户先后授权设计/M0、M1，并于本轮明确授权严格完成M2及设计/执行逐项核对。当前范围到M2闭合，停止M3边界。不使用子agent，只使用仓库内skill。
+用户先后授权设计/M0、M1、M2，并于本轮明确授权严格完成M3及设计/执行逐项核对。当前范围到M3闭合，停止M4边界。不使用子agent，只使用仓库内skill。
 
 当前生产仍为Surfel GI V2；V3生产闭包尚未实现。当前Geometry Query虽有world demand/cut接口，但精确源面强制细化、完整WorldRayScene、GI material缺emissive、pre-Surface缺本帧Motion/HDR等事实已在设计对照表处理。B++与World/View Phase1历史终止，不恢复其ABI或施工路线。
 
@@ -53,7 +59,7 @@ verifies:
 | M0 约束/profile/容量/API冻结 | 已闭合，详见第12节 | 固定profile/内部规划/最小GPU可行性通过，无生产或GPU盈利声明 |
 | M1 World demand/coverage/pool事务 | 已实现并核对闭合，详见第13节 | source-ready目录/assignment/事务，不代表geometry或radiance有效 |
 | M2 Voxel/native material/exception closure | 已实现并核对闭合，详见第14节 | geometry/native material/attachment，尚无distance/radiance/最终production |
-| M3 Occupancy/distance/hybrid query | 未开始 | 无production V3 traversal |
+| M3 Occupancy/distance/hybrid query | 已实现并核对闭合，详见第15节 | 独立新query闭包；distance诊断保留、常规DDA；尚无radiance或最终生产切换 |
 | M4 Surface Radiance Solver | 未开始 | 无V3多反弹/动态验证 |
 | M5 Screen Probe/Native isolated closure | 未开始 | 无V3屏幕重建/时域验证 |
 | M6 原子生产切换/Sponza集中验收 | 未开始 | Surfel旧生产owner未删除 |
@@ -410,3 +416,42 @@ Cost Card已纠正：116B/voxel含64B attribute/plane+32B cell directory+4B未�
 最后用仓库内webgpu-review核对layout/limits、112B params、pass间同步、128lane scan、独立indirect scope、96B和bank地址、source/material guards、abort/fence/loss与所有权。停在M3边界；未运行完整Renderer/Sponza画面、M3 distance、M4 radiance、M5 screen、M6性能；无净提速或全来源adoption声明。
 
 最终固定源码身份`0996503bd5a987d7f736f90c4a869a025a937d544a6bb87d4fcbfa3af630cc9a`：`build-accepted.txt`、`contracts-accepted.txt`（25/25）、`voxel-accepted.json`与`world-accepted.json`均通过；voxel oracle摘要`e1d9cc320fbe9908641bf3405290d30fe4d7a5f5c5cafd714d35212cc31df07b`。两个GPU结果同一build身份，GPU/scoped/page errors为空；所有文档frontmatter verifies.files与直接源码/设计链接已核对，diff whitespace通过。
+
+## 15. M3：Occupancy、保守field与Hybrid Query闭合
+
+本轮基线`e1b5712d`，仅完成用户授权M3。使用仓库内eengine-code-style、webgpu、webgpu-review、writing-technical-design；无子agent。新增`GiHybridQuery/GiQueryAbi/gi_hybrid_query`，接入GiWorld、M2 native exact和资源规划；生产Renderer保持原M6原子切换边界，未向旧Surfel接入V3 query。
+
+### 15.1 工作项与设计逐项核对
+
+| 执行第6节/设计第7、10、16、17节要求 | 实际owner和关闭证据 |
+| --- | --- |
+| known-empty/Unknown/nonempty/risk，父节点完整空证明 | 每level冷key threaded树，GPU classify/masks/octant/depth reduce；只有完整矩形且children全部空才跳。空间oracle真实VG三brick含相邻fine与coarse覆盖，fine Unknown不被coarse取代。 |
+| 六轴L1与L1/√3、向下误差、domain边界 | `build_window::sweep_line`六扫、`gi_point_bound`；非立方M2 envelope半径修正。独立Euclidean occupied-box与domain exterior CPU参考，32patterns×1024points共32768点，容差不加正数，所有GPU safe≤truth；20077个正值，非全部0通过。 |
+| DDA/layer/零负方向/plane/tie | absolute crossing二分、半开ownership、全部ties、clip coarse到fine下次入口；9个基本ray+6个三brick空间ray；普通plane t=.1、薄墙两向t=.2/.18、coarse→fine两向t=1、开口/角点miss有效。 |
+| 有序exact/nearest accepted/MASK继续/side locator | 真M2 fragment→共享BLAS/native coverage→state归约，完整visited count核对，无ray×shard结果。MASK第一sheet拒绝后t=.22；128条独立解析wall/aperture参考ray核对status和nearest t（2e-5固定容差），另有ordinary plane结果，距离开关state/locator/side逐字节一致。 |
+| Unknown/outside/missing/stale/fault/budget/overflow | 真实完整instance AABB GPU exterior proof；缺窗口、注入旧publication、M1容量fault和覆盖空隙各触发独立status；outside用位于scene AABB内部的未覆盖区间，不能被误写sky。 |
+| native alpha/VT语义 | 新建真实alpha纹理图/VT M2 store，发布后驱逐page，M3 exact返回missing并写wanted feedback；恢复page后相同query新batch重新accepted。拒绝/不确定继续遍历，不吞native异常。 |
+| continuation/cohort/epoch | steps=1/round=1真budget，16次world续作达到相同status/t；中间encode-abort不改submitted state；light epoch不匹配拒绝；screen camera非零第二次提交拒绝；queueCapacity=1对全部9ray返回overflow。 |
+| self offset/排数值自交 | GPU验证0、-1、1e6位置的正反方向6次offset，有限/同normal方向/量级正确。self仅排实际完整instance/primitive/side，后方同instance第二sheet仍t=.22。 |
+| limits/容量/lifecycle | 128lane、4608B共享归约准入；实际binding union验证；state/queue单binding及总字节分配前核对。batch创建/退休reservation纳入query和World总账；耗尽query余额整组拒绝且不泄漏。World query首次abort/retry、稳定复用、M2 seal阻止shard代际突变、source变化退休；真实第二device query+batch提交后destroy，重复retire与迟到回调幂等，ledger=0。 |
+| distance counters与成本 | field bytes/bricks、distance reads、DDA steps、实际skipped intervals、node/exact/fragment counters；真实timestamp pair量build与整个query batch。局部结果不稳定盈利，按原第6节明确许可移除常规field税，仅显式diagnosticEnableDistance保留实验。 |
+
+Architecture review按producer→product→当前直接consumer、binding/reset/full tail、unique writer、capacity/overflow、submit/abort/retry、epoch/fence/loss逐项完成。source/material在encode与before-finish核对；每个ray在每pass唯一lane写state，native/bin/shard按pass顺序归约；不同passes承担宏同步。continuation保留输入/locator/nearest uncertain，未引入全场景TLAS、独立submit或同帧readback控制。query retain保护exact pins直到所有batch最后fence。M4/M5尚未开工的消费者列为下一阶段，不能借此延期本轮已知实现问题。
+
+### 15.2 成本裁决与真实数据
+
+完整内存/dispatch/访问成本见[设计第17节](../design/eengine-gi-v3-surface-radiance-2026-11.md#17-m3查询合同与成本裁决)。规划新增112B×2logical node、32B mapping、144B masks、8B reduction order及80B input/16B queues每ray；保守规划仍保留distance和原未用stack/双continuation预留。默认world812.9692MiB、View309.8315MiB、总1122.8007MiB；Sponza world1100.9692MiB、View309.8315MiB、总1410.8007MiB。此为上界规划，不是实际Sponza工作集或已准入声明。native-bin×segment×shard两套112B params逐项计入batch，不漏掉cold绑定参数。
+
+局部GPU是NVIDIA/Turing hardware，timestamp为ns。稠密fixture的9ray，distance实际跳过0，batch约3.4～3.5ms，主要含有限轮dispatch/native exact等全部成本，不能当纯traversal。显式单cell稀疏occupancy探针使用真实M2 cell，仅用于隔离成本，未改变功能输入或Sponza验收：4096ray将DDA步骤8192降到4096，实际跳过4096区间，全部结果逐字节相同。7次交替冻结输入重放：早期median distance121664ns/DDA122880ns；后续median119296/119008ns、121408/120448ns；固定源码接受轮120832/119040ns。收益变号，无稳定盈利。
+
+field与masks-only的局部build pair约24704/20960ns，多付3744ns；固定源码接受轮24640/22464ns，多付2176ns，单样本不可冒称稳定构建成本。若按早期最有利median，每4096ray只省1216ns，按3744ns构建税至少约1.26万ray/rebuild才可能回本；后续query本身亏损，break-even无有限解。0%跳步必付税，50%/100%仍取决于省下的实际DDA成本，不能用skipped计数等同时间。故常规固定occupancy DDA+exact，完整field实验仅显式诊断开启，不留下生产双backend或公开调参。未宣称净提速、AAA画质或源算法性能等价。
+
+### 15.3 验证、原失败与未运行范围
+
+最终新鲜`build:test`、`typecheck`、显式6个合同文件（25/25，0fail/skip/cancel）及串行`gi-v3-query`、`gi-v3-world`硬件GPU通过。query入口完整复用M2真实Product/native/texture/LOD/VT/MASK/bank/source-pin oracle，再执行上述M3检查；无需以另跑未变M2入口重复同一证据。World oracle保留12snapshot与两View/源代际/geometry窗口/seal事务，并新增query abort/retry/reuse/loss/accounting。
+
+原失败与中间artifact保留`.local/gi-v3-research/m3/`，不覆写失败记录：`first/second/third.json`分别为WGSL保留字self/meta、comparison语法歧义；修正源码后真正shader compile通过。`lifecycle.json`的self射线落两triangle共边，改为同sheet内部位置以明确只排指定primitive，仍强制后方同instance t=.22。`statuses.json`的outside点实际在完整scene AABB外，按exterior proof应miss；改为AABB内未覆盖点并保留outside断言。`sparse-cost.json`大plane填满octant不能产生跳步，单cell探针单独标为成本诊断，原功能fixture不缩。`world-first.json`是过期test build身份预检拒绝，无GPU执行。`query10.json`新alpha fixture缺UV引用，补完整输入；`query11.json`是oracle assert shim不支持rejects，改显式捕获同一RangeError断言，不改production。没有放宽numeric容差或跳必需断言。
+
+网页console的无关favicon HTTP403与adapter powerPreference警告单独保留；最终runFailure、pageErrors、failedRequests、GPU scoped/uncaptured validation均无错误。完整Renderer/Sponza画面、组合容量/动态光照/多反弹/Screen/正式性能未运行，分别归M4～M6和最终集成，不冒称M3已完成它们。停止M4边界。
+
+最终接受源码身份`4f95e3b7c93b5b3f032368c89f6b01a0081036026bf26e44eba10001265ea394`；`build-fixed.txt`、`typecheck-fixed.txt`、`contracts-accepted.txt`、`query-accepted.json`、`world-fixed.json`均通过，两个GPU artifact同一build identity。query oracle SHA256=`629075ae1fddf4016eb4b53e350ae28808052b45d64eef282911ae1dc264cc58`。`world-accepted.json`另保留随机端口1723导致`ERR_UNSAFE_PORT`的环境失败，未执行GPU，重跑不改源码/断言后通过。三个authority文档frontmatter引用、直接本地链接与diff whitespace核对通过。按设计/执行核对无M3遗留实施缺口，M4未开始。

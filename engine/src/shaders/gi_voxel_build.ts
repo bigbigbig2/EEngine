@@ -3,6 +3,7 @@ import { WORLD_RAY_INTERSECTION_WGSL } from "./world_ray_intersection.js";
 import { GPU_INSTANCE_RECORD_WGSL } from "../gpu/GpuInstanceAbi.js";
 import { GI_V3_EXCEPTION_WGSL } from "../render/gi/v3/GiV3Abi.js";
 import { VIRTUAL_TEXTURE_FEEDBACK_WGSL } from "./virtual_texture.js";
+import { GI_QUERY_ABI_WGSL } from "../render/gi/v3/GiQueryAbi.js";
 
 /** PORT: Solstice 7f12a9e7, MIT. voxelize_triangle/clip_span projection,
  * widened row edges, plane spread and bounded column scan retained.
@@ -81,6 +82,7 @@ export function giVoxelBuildWgsl(materialSource: string, virtualTextures: boolea
 ${decode}
 ${GPU_INSTANCE_RECORD_WGSL}
 ${GI_V3_EXCEPTION_WGSL}
+${GI_QUERY_ABI_WGSL}
 ${GI_VOXEL_SCAN_WGSL}
 ${WORLD_RAY_INTERSECTION_WGSL}
 struct Params {
@@ -221,10 +223,11 @@ fn coverage(@builtin(workgroup_id) group: vec3u,@builtin(local_invocation_index)
     for(var triangle_index=lane;triangle_index<geometry.primitive_count;triangle_index+=128u) {
       let tri=query_triangle(triangle_index);
       if(!tri.valid) { atomicOr(&data[0],16u); continue; }
-      let h=(brick_directory[brick].high.x-brick_directory[brick].low.x)/8.0;
-      let a=((model*vec4f(tri.p0,1.0)).xyz-brick_directory[brick].low.xyz)/h;
-      let b=((model*vec4f(tri.p1,1.0)).xyz-brick_directory[brick].low.xyz)/h;
-      let c=((model*vec4f(tri.p2,1.0)).xyz-brick_directory[brick].low.xyz)/h;
+      let low = brick_directory[brick].low.xyz;
+      let h = (brick_directory[brick].high.xyz - low) * 0.125;
+      let a = ((model * vec4f(tri.p0, 1.0)).xyz - low) / h;
+      let b = ((model * vec4f(tri.p1, 1.0)).xyz - low) / h;
+      let c = ((model * vec4f(tri.p2, 1.0)).xyz - low) / h;
       let material=route(instance.material_handle);
       let flags=select(0u,1u,(material.w&2u)!=0u)|select(0u,2u,(instance.flags&16u)!=0u);
       scan_triangle(a,b,c,local_brick,reference*128u+triangle_index,tri.source_primitive,flags);
@@ -387,6 +390,9 @@ struct GiLocalExactHit {
   side:u32,
   distance:f32,
   bary:vec2f,
+  uncertain: f32,
+  visited: u32,
+  tested: u32,
 }
 fn fragment_attachment(index:u32,side:u32)->u32 {
   return fragments[index*2u+1u].w+side;
@@ -396,7 +402,7 @@ fn fragment_attachment(index:u32,side:u32)->u32 {
 // This remains safe for an isolated single-sided thin sheet and needs no source
 // payload after ordinary pages have been released.
 fn gi_ordinary_cell(cell:u32,origin:vec3f,direction:vec3f,t_min:f32,t_max:f32)->GiLocalExactHit {
-  var result=GiLocalExactHit(1u,0xffffffffu,0xffffffffu,0u,t_max,vec2f(0.0));
+  var result=GiLocalExactHit(1u,0xffffffffu,0xffffffffu,0u,t_max,vec2f(0.0),t_max,0u,0u);
   if(cell>=params.offsets.y||atomicLoad(&data[4])!=params.revisions.x) {result.status=2u;return result;}
   let at=cell_word(cell);
   if(atomicLoad(&data[at+6u])!=1u||atomicLoad(&data[at])!=1u) {result.status=2u;return result;}
@@ -405,52 +411,107 @@ fn gi_ordinary_cell(cell:u32,origin:vec3f,direction:vec3f,t_min:f32,t_max:f32)->
   if(denominator>=0.0) {return result;}
   let distance=-(dot(plane.xyz,origin)+plane.w)/denominator;
   if(distance>=t_min&&distance<=t_max) {
-    result=GiLocalExactHit(0u,atomicLoad(&data[at+3u]),0xffffffffu,0u,distance,vec2f(0.0));
+    result=GiLocalExactHit(0u,atomicLoad(&data[at+3u]),0xffffffffu,0u,distance,vec2f(0.0),t_max,0u,0u);
   }
   return result;
 }
 // Only a caller already inside this cell/brick interval may invoke this helper.
 // It never traverses a global scene and alpha rejection continues to later hits.
-// M3 owns DDA, cross-segment/shard reduction and all-miss coverage certification.
-fn gi_local_exact_cell(cell:u32,origin:vec3f,direction:vec3f,t_min:f32,t_max:f32)->GiLocalExactHit {
-  var result=GiLocalExactHit(1u,0xffffffffu,0xffffffffu,0u,t_max,vec2f(0.0));
-  if(cell>=params.offsets.y||atomicLoad(&data[4])!=params.revisions.x) {result.status=2u;return result;}
-  let at=cell_word(cell);
-  if(atomicLoad(&data[at+6u])!=2u) {result.status=2u;return result;}
-  // A sealed source generation may have released ordinary-only pages. Never
-  // dereference their stale decoder locations in another cell's shard pass.
-  let begin=atomicLoad(&data[at+3u]);let count=atomicLoad(&data[at]);
-  for(var index=begin;index<begin+count;index++) {
-    let decoded=setup_fragment(index);
-    if(!decoded.valid) {continue;}
-    let global_primitive=geometry.primitive_begin+decoded.primitive;
-    if(geometry.asset_reference!=params.geometry.instance_first || global_primitive<params.geometry.instance_count ||
-       global_primitive>=params.geometry.instance_count+params.geometry.group_begin) {continue;}
-    let base=params.geometry.reserved0;
-    if(exact_as[base+2u]!=0u||exact_as[base]!=params.geometry.group_begin) {result.status=5u;return result;}
-    let primitive=global_primitive-params.geometry.instance_count;
-    let position=params.geometry.reserved2+primitive*12u;
-    if(exact_as[position+3u]==0u) {result.status=2u;return result;}
-    let fragment=fragments[index*2u];let assignment=assignments[fragment.x/128u];
-    let instance=source_instances[assignment.x];let model=eengine_instance_current_object_to_world(instance);
-    var triangle=decoded;
-    triangle.p0=(model*vec4f(bitcast<vec3f>(vec3u(exact_as[position],exact_as[position+1u],exact_as[position+2u])),1.0)).xyz;
-    triangle.p1=(model*vec4f(bitcast<vec3f>(vec3u(exact_as[position+4u],exact_as[position+5u],exact_as[position+6u])),1.0)).xyz;
-    triangle.p2=(model*vec4f(bitcast<vec3f>(vec3u(exact_as[position+8u],exact_as[position+9u],exact_as[position+10u])),1.0)).xyz;
-    let hit=triangle_hit(origin,direction,triangle,t_min,result.distance);
-    if(!hit.accepted) {continue;}
-    let material_route=route(instance.material_handle);
-    if(material_route.w==0u) {continue;} // another native bin owns it
-    var inputs=fragment_inputs(decoded,instance,hit.bary,0.0);
-    inputs.hash_seed=alpha_hash_instance_seed(identities[assignment.x].x,identities[assignment.x].y);
-    gi_vt_invalid=false;
-    let accepted=world_ray_material_coverage(material_route,inputs);
-    if(gi_vt_invalid) {result.status=2u;return result;}
-    if(!accepted) {continue;}
-    let side=select(1u,0u,hit.front!=0u);
-    if(side>=fragment.w) {continue;}
-    if(result.status==2u) {return result;}
-    result=GiLocalExactHit(0u,index,fragment_attachment(index,side),side,hit.t,hit.bary);
+fn gi_local_exact_cell(cell: u32, ray: GiQueryInput, t_min: f32, t_max: f32) -> GiLocalExactHit {
+  let origin = ray.origin.xyz;
+  let direction = ray.direction.xyz;
+  var result = GiLocalExactHit(1u, 0xffffffffu, 0xffffffffu, 0u, t_max, vec2f(0.0), 3.402823466e38, 0u, 0u);
+  if (cell >= params.offsets.y || atomicLoad(&data[4]) != params.revisions.x) {
+    result.status = 2u;
+    return result;
+  }
+  let at = cell_word(cell);
+  if (atomicLoad(&data[at + 6u]) != 2u) {
+    result.status = 2u;
+    return result;
+  }
+  // A sealed generation may release ordinary-only pages. Route before decoding
+  // so another shard/bin cannot dereference their retired payload locations.
+  let begin = atomicLoad(&data[at + 3u]);
+  let count = atomicLoad(&data[at]);
+  for (var index = begin; index < begin + count; index++) {
+    let fragment = fragments[index * 2u];
+    let assignment = assignments[fragment.x / 128u];
+    let catalog_at = 4u + assignment.y * 4u;
+    let instance = source_instances[assignment.x];
+    if (source_catalog[catalog_at + 1u].x != params.counts.w ||
+        instance.geometry_record_index != params.geometry.instance_first) {
+      continue;
+    }
+    let local = source_catalog[catalog_at + 1u].y;
+    let global_primitive = product_heap[params.geometry.prefix_word + local] + fragment.x % 128u;
+    if (global_primitive < params.geometry.instance_count ||
+        global_primitive - params.geometry.instance_count >= params.geometry.group_begin) {
+      continue;
+    }
+    let material_route = route(instance.material_handle);
+    if (material_route.w == 0u) {
+      continue;
+    }
+    result.visited++;
+    let decoded = setup_fragment(index);
+    if (!decoded.valid) {
+      result.status = 5u;
+      return result;
+    }
+    let base = params.geometry.reserved0;
+    if (exact_as[base + 2u] != 0u || exact_as[base] != params.geometry.group_begin) {
+      result.status = 5u;
+      return result;
+    }
+    let primitive = global_primitive - params.geometry.instance_count;
+    let position = params.geometry.reserved2 + primitive * 12u;
+    if (exact_as[position + 3u] == 0u) {
+      result.status = 2u;
+      return result;
+    }
+    let model = eengine_instance_current_object_to_world(instance);
+    var triangle = decoded;
+    triangle.p0 = (model * vec4f(bitcast<vec3f>(vec3u(exact_as[position], exact_as[position + 1u], exact_as[position + 2u])), 1.0)).xyz;
+    triangle.p1 = (model * vec4f(bitcast<vec3f>(vec3u(exact_as[position + 4u], exact_as[position + 5u], exact_as[position + 6u])), 1.0)).xyz;
+    triangle.p2 = (model * vec4f(bitcast<vec3f>(vec3u(exact_as[position + 8u], exact_as[position + 9u], exact_as[position + 10u])), 1.0)).xyz;
+    result.tested++;
+    let hit = triangle_hit(origin, direction, triangle, t_min, result.distance);
+    if (!hit.accepted) {
+      continue;
+    }
+    let side = select(1u, 0u, hit.front != 0u);
+    if (side >= fragment.w) {
+      continue;
+    }
+    if (gi_query_self(ray, identities[assignment.x],
+        vec4u(instance.product_table_slot, geometry.generation, instance.geometry_record_index, fragment.y), side, hit.t)) {
+      continue;
+    }
+    if ((material_route.w & 2u) != 0u) {
+      var inputs = fragment_inputs(decoded, instance, hit.bary, 0.0);
+      inputs.hash_seed = alpha_hash_instance_seed(identities[assignment.x].x, identities[assignment.x].y);
+      gi_vt_invalid = false;
+      let accepted = world_ray_material_coverage(material_route, inputs);
+      if (gi_vt_invalid) {
+        result.uncertain = min(result.uncertain, hit.t);
+        continue;
+      }
+      if (!accepted) {
+        continue;
+      }
+    }
+    if (result.status == 0u && hit.t == result.distance &&
+        (fragment.x > fragments[result.fragment * 2u].x ||
+         (fragment.x == fragments[result.fragment * 2u].x && side >= result.side))) {
+      continue;
+    }
+    result.status = 0u;
+    result.fragment = index;
+    result.attachment = fragment_attachment(index, side);
+    result.side = side;
+    result.distance = hit.t;
+    result.bary = hit.bary;
   }
   return result;
 }

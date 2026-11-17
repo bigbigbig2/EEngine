@@ -18,6 +18,7 @@ import { GiWorldDemand } from "./GiWorldDemand.js";
 import { GiBrickPoolSnapshot } from "./GiBrickPool.js";
 import { giSourceCatalog } from "./GiSourceCatalog.js";
 import { GiVoxelStore, type GiVoxelCapacity } from "./GiVoxelStore.js";
+import { GiHybridQuery } from "./GiHybridQuery.js";
 import type { WorldRayMaterialSource } from "../../rayquery/WorldRayMaterial.js";
 import { giV3Settings, type GiV3Settings } from "./GiV3Settings.js";
 
@@ -73,6 +74,9 @@ export class GiWorld {
   private geometrySource: GiBrickPoolSnapshot | null = null;
   private geometryPending: GPUCommandContext | null = null;
   private geometrySealing = false;
+  private query: GiHybridQuery | null = null;
+  private queryPending: GPUCommandContext | null = null;
+  private readonly retiredQueries = new Set<GiHybridQuery>();
 
   constructor(
     private readonly device: GPUDevice,
@@ -87,14 +91,26 @@ export class GiWorld {
 
   setView(view: object, camera: readonly [number, number, number]): void {
     this.assertLive();
-    if (this.preparing || this.pending !== null || this.geometryPending !== null || this.geometrySealing) {
+    if (
+      this.preparing ||
+      this.pending !== null ||
+      this.geometryPending !== null ||
+      this.geometrySealing ||
+      this.queryPending !== null
+    ) {
       throw new Error("GI View demand changes require a frame boundary");
     }
     this.demand.setView(view, camera);
   }
 
   releaseView(view: object): void {
-    if (this.preparing || this.pending !== null || this.geometryPending !== null || this.geometrySealing) {
+    if (
+      this.preparing ||
+      this.pending !== null ||
+      this.geometryPending !== null ||
+      this.geometrySealing ||
+      this.queryPending !== null
+    ) {
       throw new Error("GI View release requires a frame boundary");
     }
     this.demand.releaseView(view);
@@ -165,7 +181,7 @@ export class GiWorld {
     feedback?: GPUBuffer;
   }): Promise<GiVoxelStore> {
     this.assertLive(input.command);
-    if (this.geometryPending !== null || this.geometrySealing) {
+    if (this.geometryPending !== null || this.geometrySealing || this.queryPending !== null) {
       throw new Error("GI geometry candidate or source seal is already pending");
     }
     if (this.preparing || this.pending !== null || input.snapshot !== this.current || !input.snapshot.valid) {
@@ -208,6 +224,7 @@ export class GiWorld {
       input.command.observeSubmission({
         submitted: () => {
           this.geometryPending = null;
+          this.retireQuery();
           if (this.geometrySource !== input.snapshot) {
             for (const store of this.geometry.values()) {
               this.retireGeometry(store);
@@ -250,18 +267,115 @@ export class GiWorld {
     void store.retire().then(() => this.retiredGeometry.delete(store));
   }
 
+  /** Freeze the submitted sparse directory and its exact windows once. Each
+   * world or screen batch then captures its own lighting/camera epoch. */
+  async prepareQuery(
+    command: GPUCommandContext,
+    maximumBytes = this.settings.maxWorldBytes - this.allocatedBytes
+  ): Promise<GiHybridQuery> {
+    this.assertLive(command);
+    if (
+      this.queryPending !== null ||
+      this.preparing ||
+      this.pending !== null ||
+      this.geometryPending !== null ||
+      this.geometrySealing ||
+      this.current === null ||
+      this.currentViews !== this.demand.version
+    ) {
+      throw new Error("GI query requires the submitted current World geometry domain");
+    }
+    if (this.query?.valid) {
+      this.query.observeUse(command);
+      return this.query;
+    }
+    if (this.allocatedBytes + maximumBytes > this.settings.maxWorldBytes) {
+      throw new RangeError("GI query candidate and existing world exceed owner admission");
+    }
+    const source = this.current;
+    this.queryPending = command;
+    let candidate: GiHybridQuery | undefined;
+    try {
+      candidate = await GiHybridQuery.create({
+        source,
+        windows:
+          this.geometrySource === source
+            ? [...this.geometry].map(([begin, store]) => ({ begin, store }))
+            : [],
+        maximumBytes,
+        baseVoxelSize: this.settings.baseVoxelSize,
+        diagnostics: this.settings.diagnostics,
+        accounting: this.accounting,
+        availableBatchBytes: () =>
+          this.settings.maxWorldBytes -
+          this.allocatedBytes -
+          (candidate !== undefined && this.query !== candidate && !this.retiredQueries.has(candidate)
+            ? candidate.allocatedBytes
+            : 0)
+      });
+      this.assertLive(command);
+      if (source !== this.current || this.currentViews !== this.demand.version) {
+        throw new Error("GI World demand changed during query preparation");
+      }
+      candidate.encode(command);
+      const prepared = candidate;
+      command.observeSubmission({
+        submitted: () => {
+          this.queryPending = null;
+          this.retireQuery();
+          this.query = prepared;
+        },
+        aborted: () => {
+          this.queryPending = null;
+          this.retireQuery(prepared);
+        },
+        failed: () => {
+          this.queryPending = null;
+          this.retireQuery(prepared);
+        }
+      });
+      return candidate;
+    } catch (error) {
+      this.queryPending = null;
+      if (candidate !== undefined) {
+        this.retireQuery(candidate);
+      }
+      throw error;
+    }
+  }
+
+  private retireQuery(query = this.query): void {
+    if (query === null) {
+      return;
+    }
+    if (this.query === query) {
+      this.query = null;
+    }
+    this.retiredQueries.add(query);
+    void query.retire().then(() => this.retiredQueries.delete(query));
+  }
+
   /** Call after the full immutable source generation has geometry windows.
    * Only completed GPU flags release ordinary pages. Exact pages stay pinned,
    * including pages shared by ordinary and exception clusters. */
   sealGeometry(command: GPUCommandContext): Promise<boolean> {
     this.assertLive(command);
     const source = this.geometrySource;
-    if (source === null || source !== this.current || this.geometryPending !== null || this.geometrySealing) {
+    if (
+      source === null ||
+      source !== this.current ||
+      this.geometryPending !== null ||
+      this.geometrySealing ||
+      this.queryPending !== null
+    ) {
       throw new Error("GI source sealing requires a stable geometry generation");
     }
     const stores = [...this.geometry.entries()].sort((a, b) => a[0] - b[0]);
     let cursor = 0;
     for (const [begin, store] of stores) {
+      if (store.hasQueryRetains) {
+        throw new Error("GI source seal requires retiring prepared queries before trimming BLAS");
+      }
       if (begin !== cursor) {
         throw new Error("GI source sealing cannot omit or overlap a geometry window");
       }
@@ -325,7 +439,13 @@ export class GiWorld {
   }): Promise<GiWorldFrame> {
     const { command } = input;
     this.assertLive(command);
-    if (this.preparing || this.pending !== null || this.geometryPending !== null || this.geometrySealing) {
+    if (
+      this.preparing ||
+      this.pending !== null ||
+      this.geometryPending !== null ||
+      this.geometrySealing ||
+      this.queryPending !== null
+    ) {
       throw new Error("GI World has an outstanding preparation or unsubmitted candidate");
     }
     if (
@@ -699,6 +819,7 @@ export class GiWorld {
         );
         command.observeSubmission({
           submitted: () => {
+            this.retireQuery();
             const prior = new Set([...this.geometry.values(), ...this.retainedGeometry]);
             this.retainedGeometry.clear();
             for (const store of prior) {
@@ -755,6 +876,10 @@ export class GiWorld {
 
   get allocatedBytes(): number {
     let bytes = this.current?.byteLength ?? 0;
+    bytes += this.query?.allocatedBytes ?? 0;
+    for (const query of this.retiredQueries) {
+      bytes += query.allocatedBytes;
+    }
     for (const store of this.geometry.values()) {
       bytes += store.byteLength;
     }
@@ -803,6 +928,10 @@ export class GiWorld {
       return;
     }
     this.stopped = true;
+    if (this.queryPending !== null && !this.queryPending.closed) {
+      this.queryPending.abort(new Error("GI World retired during query preparation"));
+    }
+    this.retireQuery();
     if (this.geometryPending !== null && !this.geometryPending.closed) {
       this.geometryPending.abort(new Error("GI World retired during geometry preparation"));
     }

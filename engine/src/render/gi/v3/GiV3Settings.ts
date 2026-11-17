@@ -28,7 +28,7 @@ export const GI_V3_PROFILE = Object.freeze({
   worldGatherRays: 3,
   spatialFilterSteps: Object.freeze([1, 2]),
   geometryCut: "exact-source",
-  traversal: "occupancy-dda-with-local-lower-bound",
+  traversal: "occupancy-dda-with-exact-intervals",
   radianceUpdate: "previous-read-candidate-write",
   historySignal: "diffuse-outgoing-scene-linear"
 } as const);

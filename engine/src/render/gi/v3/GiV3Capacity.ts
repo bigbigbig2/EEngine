@@ -1,5 +1,6 @@
 import { GI_V3_ABI } from "./GiV3Abi.js";
 import { GI_V3_PROFILE, giV3Settings, type GiV3Settings } from "./GiV3Settings.js";
+import { GI_QUERY_ABI } from "./GiQueryAbi.js";
 
 export type GiV3Limits = Pick<
   GPUSupportedLimits,
@@ -65,9 +66,9 @@ export function planGiV3Capacity(
   if (
     limits.maxComputeInvocationsPerWorkgroup < GI_V3_ABI.workgroupSize ||
     limits.maxComputeWorkgroupSizeX < GI_V3_ABI.workgroupSize ||
-    limits.maxComputeWorkgroupStorageSize < GI_V3_ABI.localDistanceScratchBytes
+    limits.maxComputeWorkgroupStorageSize < GI_QUERY_ABI.fieldWorkgroupStorageBytes
   ) {
-    throw new RangeError("GI V3 requires 128 lanes and 2048B local distance scratch");
+    throw new RangeError("GI V3 requires 128 lanes and 4608B query workgroup scratch");
   }
   const world: GiV3Allocation[] = [];
   const view: GiV3Allocation[] = [];
@@ -122,7 +123,10 @@ export function planGiV3Capacity(
   add(world, "brick-metadata", "resident", slots, GI_V3_ABI.brickMetadataBytes);
   add(world, "brick-occupancy", "resident", slots, GI_V3_ABI.occupancyBytes);
   add(world, "brick-directory", "resident", logicalBricks, GI_V3_ABI.indirectionBytes, 2);
-  add(world, "occupancy-hierarchy-upper-bound", "resident", logicalBricks, 8);
+  add(world, "occupancy-hierarchy", "resident", logicalBricks * 2, GI_QUERY_ABI.nodeWords * 4);
+  add(world, "query-brick-directory", "resident", logicalBricks, GI_QUERY_ABI.brickWords * 4);
+  add(world, "query-cell-masks", "resident", slots, GI_QUERY_ABI.cellMaskWords * 4);
+  add(world, "query-node-reduction-order", "scratch", logicalBricks * 2, 4);
   add(world, "brick-allocation-and-dirty", "resident", slots, 32);
   add(
     world,
@@ -156,6 +160,8 @@ export function planGiV3Capacity(
   add(world, "assignment-count-scan", "scratch", logicalBricks + slots, 16);
   add(world, "voxel-winner-risk", "scratch", settings.pendingBrickCapacity * GI_V3_ABI.voxelsPerBrick, 8);
   add(world, "world-continuation", "scratch", settings.worldRayBatchCapacity, GI_V3_ABI.continuationBytes, 2);
+  add(world, "world-query-input", "scratch", settings.worldRayBatchCapacity, GI_QUERY_ABI.inputBytes);
+  add(world, "world-query-queues", "scratch", settings.worldRayBatchCapacity, 16);
   add(
     world,
     "world-traversal-stack",
@@ -200,6 +206,8 @@ export function planGiV3Capacity(
     settings.screenRayBatchCapacity,
     GI_V3_ABI.traversalStackBytes
   );
+  add(view, "screen-query-input", "scratch", settings.screenRayBatchCapacity, GI_QUERY_ABI.inputBytes);
+  add(view, "screen-query-queues", "scratch", settings.screenRayBatchCapacity, 16);
   // R32 nearest pyramid reserved even if final-HZB adaptation removes the need.
   let pyramidTexels = 0;
   let mipWidth = width;
