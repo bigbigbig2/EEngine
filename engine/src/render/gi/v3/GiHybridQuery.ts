@@ -45,7 +45,7 @@ const uniform = (binding: number): GPUBindGroupLayoutEntry => ({
 
 /** Query-owned resources retire after the final successful fence. A failed
  * queue prefix does not authorize reuse; confirmed device loss tears it down. */
-class QueryResources {
+export class GiQueryResources {
   readonly buffers: GPUBuffer[] = [];
   private readonly handles: ResourceHandle[] = [];
   private readonly commands = new Set<GPUCommandContext>();
@@ -181,7 +181,7 @@ interface SpatialNode {
 
 /** Complete captured M1 directory + immutable M2 window mappings. Unknown rows
  * have leaves too; absence of an M2 window can never create a known-empty hole. */
-export class GiHybridQuery extends QueryResources {
+export class GiHybridQuery extends GiQueryResources {
   readonly parameters: GPUBuffer;
   readonly nodes: GPUBuffer;
   readonly bricks: GPUBuffer;
@@ -749,7 +749,7 @@ export class GiHybridQuery extends QueryResources {
   }
 }
 
-export class GiQueryBatch extends QueryResources {
+export class GiQueryBatch extends GiQueryResources {
   readonly states: GPUBuffer;
   readonly control: GPUBuffer;
   private readonly parameters: GPUBuffer;
@@ -1002,10 +1002,11 @@ export class GiQueryBatch extends QueryResources {
     command: GPUCommandContext,
     epoch: GiQueryEpoch = this.settings.epoch,
     timing?: { querySet: GPUQuerySet; first: number },
+    restart = false,
   ): void {
     const expected = this.settings.epoch;
     if (
-      this.pending !== null ||
+      (this.pending !== null && !(restart && this.pending === command)) ||
       Object.keys(expected).some(
         (key) => epoch[key as keyof GiQueryEpoch] !== expected[key as keyof GiQueryEpoch],
       ) ||
@@ -1060,7 +1061,7 @@ export class GiQueryBatch extends QueryResources {
       }
       pass.end();
     };
-    dispatch(this.started ? "resume" : "start", 1, false);
+    dispatch(this.started && !restart ? "resume" : "start", 1, false);
     let queue = 0;
     for (let round = 0; round < this.settings.rounds; round++) {
       const pass = command.gpu_encoder.beginComputePass({ label: "GI V3/M3 queue arguments" });

@@ -3,6 +3,12 @@ id: implementation/eengine-gi-v3-execution-2026-11
 state: current
 verifies:
   files:
+    - engine/src/render/gi/v3/GiRadianceSolver.ts
+    - engine/src/render/gi/v3/GiRadianceAbi.ts
+    - engine/src/shaders/gi_radiance.ts
+    - engine/tests/oracle/gi-v3-radiance-gpu.mjs
+    - engine/tests/oracle/reference/gi-v3-radiance-math.mjs
+    - engine/tests/oracle/reference/gi-v3-radiance-fixture.mjs
     - engine/src/render/gi/v3/GiHybridQuery.ts
     - engine/src/render/gi/v3/GiQueryAbi.ts
     - engine/src/shaders/gi_hybrid_query.ts
@@ -49,7 +55,7 @@ verifies:
 
 ## 1. 授权、当前事实与实施状态
 
-用户先后授权设计/M0、M1、M2，并于本轮明确授权严格完成M3及设计/执行逐项核对。当前范围到M3闭合，停止M4边界。不使用子agent，只使用仓库内skill。
+用户先后授权设计/M0、M1、M2、M3，并于本轮明确授权严格完成M4及设计/执行逐项核对。当前范围到M4闭合，停止M5边界。不使用子agent，只使用仓库内skill。
 
 当前生产仍为Surfel GI V2；V3生产闭包尚未实现。当前Geometry Query虽有world demand/cut接口，但精确源面强制细化、完整WorldRayScene、GI material缺emissive、pre-Surface缺本帧Motion/HDR等事实已在设计对照表处理。B++与World/View Phase1历史终止，不恢复其ABI或施工路线。
 
@@ -60,7 +66,7 @@ verifies:
 | M1 World demand/coverage/pool事务 | 已实现并核对闭合，详见第13节 | source-ready目录/assignment/事务，不代表geometry或radiance有效 |
 | M2 Voxel/native material/exception closure | 已实现并核对闭合，详见第14节 | geometry/native material/attachment，尚无distance/radiance/最终production |
 | M3 Occupancy/distance/hybrid query | 已实现并核对闭合，详见第15节 | 独立新query闭包；distance诊断保留、常规DDA；尚无radiance或最终生产切换 |
-| M4 Surface Radiance Solver | 未开始 | 无V3多反弹/动态验证 |
+| M4 Surface Radiance Solver | 已实现并核对闭合，详见第16节 | ordinary/exact双代B、direct seed/多反弹/动态epoch与生命周期；未最终生产切换 |
 | M5 Screen Probe/Native isolated closure | 未开始 | 无V3屏幕重建/时域验证 |
 | M6 原子生产切换/Sponza集中验收 | 未开始 | Surfel旧生产owner未删除 |
 
@@ -455,3 +461,46 @@ field与masks-only的局部build pair约24704/20960ns，多付3744ns；固定源
 网页console的无关favicon HTTP403与adapter powerPreference警告单独保留；最终runFailure、pageErrors、failedRequests、GPU scoped/uncaptured validation均无错误。完整Renderer/Sponza画面、组合容量/动态光照/多反弹/Screen/正式性能未运行，分别归M4～M6和最终集成，不冒称M3已完成它们。停止M4边界。
 
 最终接受源码身份`4f95e3b7c93b5b3f032368c89f6b01a0081036026bf26e44eba10001265ea394`；`build-fixed.txt`、`typecheck-fixed.txt`、`contracts-accepted.txt`、`query-accepted.json`、`world-fixed.json`均通过，两个GPU artifact同一build identity。query oracle SHA256=`629075ae1fddf4016eb4b53e350ae28808052b45d64eef282911ae1dc264cc58`。`world-accepted.json`另保留随机端口1723导致`ERR_UNSAFE_PORT`的环境失败，未执行GPU，重跑不改源码/断言后通过。三个authority文档frontmatter引用、直接本地链接与diff whitespace核对通过。按设计/执行核对无M3遗留实施缺口，M4未开始。
+
+## 16. M4：Surface Radiance Solver闭合
+
+本轮基线`73430001`，用户授权只到M4。按仓库内eengine-code-style、webgpu、writing-technical-design和最终webgpu-review施工/核对，无子agent。新增`GiRadianceSolver/GiRadianceAbi/gi_radiance`，接入GiWorld的candidate/active/retired与M3查询，M2增加实际表面代表点/法线；原生产Surfel仍未切换。当前产品/成本合同见[设计第18节](../design/eengine-gi-v3-surface-radiance-2026-11.md#18-m4实际surface-radiance合同)。
+
+### 16.1 执行第7节与设计第8节逐项核对
+
+| 必需项 | 实际实现与证据 |
+| --- | --- |
+| 普通surface/exact attachment统一更新，side独立basis/visibility | 同一shader/record ABI覆盖ordinary cell与每attachment bank；真实片元点、几何与shading normal从M2完整48B记录读取。独立小triangle双面86对attachment，front>back且背面仅Le，无side共享B。 |
+| Le/direct/环境一次计能 | actual GPU seed普通面B=Le；20surface独立解析核对Sun+directional+point+spot的ρE/π与Le，使用完整LightDatabase/native物理衰减。constant environment数值ρ=.5/L=2得到B=1，无重复π/sky。physical sky函数不含独立sun disc；真实atmosphere/cloud资源变体编译并执行seed/Jacobi/gather。 |
+| 严格Jacobi、tail、多View唯一更新 | 所有bank先copy previous→candidate，分完整chunk唯一lane写slot，只有完整sweep提交切parity。130surface跨3workgroup实际gather_hits/update；24轮f64离散输运逐步误差与独立固定点通过。World同command两个View返回同prepared solver；未完成chunk/完整publication有明确边界。 |
+| seed避免冷启动死锁、α/统计/Unknown | first sweep只direct/Le并写initialized，indirect count=0。后续未seed表面可先补Q；已seed必需ray任一Unknown整cohort拒绝且previous逐字节保留。Welford mean/M2/variance、0.22与1/n/variance/age response显式公式，pack finite/range检查；confidence与initialized分离。 |
+| 非零多反弹/解析ρ闭环 | 实际VG→M2→M3→B三次sweep，90条actual cosine ray对独立两triangle/天空解析求交和首轮B核对，hit和miss均非零；后续B继续变化。独立130surface参考验证Q=1/ρ=.5的B→2及不等Q/ρ三表面固定点，保留完整24轮previous依赖。 |
+| dirty/variance/age优先级、公平刷新 | 每domain GPU三bucket完整queue，未seed/epoch dirty→高variance或age到期→其余。全容量每sweep恰覆盖一次，`S=Σceil(capacity/U)`公开为刷新调度上界；真实小fixture S=3，两次sweep/third bounce均完成，不以EMA假装当前epoch。 |
+| light变暗/geometry/material/source失效/连续变化 | 数值新epoch清旧bright为合法dark Q，三表面/冷重启无旧B混入。World真实连续输入每次light epoch变化，先完成seed+第一Jacobi(2S)，再capture最新epoch；已提交B显式带capture age/epoch。geometry/material随query guard失配直接拒绝/换owner，不将旧locator改名。 |
+| HDR/FP16边界 | CPU f64参考与实际production update验证70000在scale1可见fault，无能量clamp；新scale2恢复约70000，按half量级边界核对。M2 nativeρ/Le finite依然保留。 |
+| 事务/容量/epoch/lease/loss | 首seed与Jacobi中途abort保持parity/cursor/previous，retry有效；maximumBytes=1在allocation前整组拒绝、ledger不变。World abort candidate不发布，source/query变化退旧，完整灯buffer及physical/cloud参数冻结，外部环境/LUT/weather lease到最后fence。真实第二device提交solver后destroy、两次retire，资源/lease归零。 |
+| timing/counters与成本 | 整chunk、每light shadow query、gather query、hit/environment resolve、update独立timestamp pairs；M3 counters可读exact/fragment/native路径成本，M4计seed/updated/Unknown/gather/shadow/max age。没有把整个Integrate或query标纯traversal。 |
+
+Architecture review覆盖producer→M2真实surface→M3 status/locator→previous B→candidate→GPU fault publication→acquirePublished及World所有事务。所有stage bindgroup/64lane/full tail、schedule完整容量、copy/indirect使用域、唯一writer、submit/abort/retry/failed fence/device loss均核对；无new frame submit、同帧CPU读回控制或旧新GI bridge。M5消费者必须读capture+GPU publication，无冒称最终Native已消费。
+
+### 16.2 数值、性能边界与成本
+
+独立数学oracle只给actual production `gather_hits/update`入口供输入，CPU期望不调用其WGSL公式：130surface跨3workgroup，三邻居等权离散传输，24轮，解析B=1/(1−.5)=2；另Q=[1,2,.5]/ρ=[.2,.5,.8]不等三表面固定点。真实GPU几何oracle独立cook单triangle/two opposing triangle，不改变完整Sponza范围；actual ray输入以CPU f64平面+三角区域求交核对hit/sky与能量。首轮ordinary有效90ray，其中约19～21ray跨面hit（GPU priority同bucket顺序可变但每条实际输入逐条参考），其余confirmed environment；MC每cohort3ray，方差入Welford，不把3ray当高质量或瞬时收敛保证。
+
+half误差合同：`math1/math2.json`保留早期累计差约0.001953的失败；定位pack逐步量化而非Jacobi race。最终每步用实际previous输入独立f64求target检查不超过对应half一个ULP（<2区间2^-10），另对独立f64全递推检查累计24×ULP上界；三表面较大范围用2^-8/step。独立解析固定点另冻结0.015绝对误差，未用失败后直接放宽原单步容差代替定位。direct解析固定0.005、实际ray能量0.003、位于half70000量级的显式scale2检查64，均在新相应oracle中按量化范围声明。
+
+新增主要内存：32B/fragment真实位置/normal；ordinary+exception每record64B双代状态，12B priority queues；U的surface/input/gather/direct为416B/U，再加M3 3U/U batch；完整lighting database副本、16B/light slot和physical/cloud参数副本。全部reserve在query/World计一次，含cold创建与retired；外部shared source/环境资源由其真实owner账本负责，lease不能免费抹除工作集。GPU每sweep完整copy+schedule，每chunk full batch准备/更新+所有light shadow与3gather，ideal/expected/worst见设计，不以无异常时净收益作功能前置。
+
+完整保守规划：默认world1144.3442MiB、View309.8315MiB、总1454.1757MiB；Sponza world1660.3442MiB、总1970.1757MiB。默认world ceiling1152/owner1792MiB，Sponza world1792/owner2560MiB；planner ordinary/exception schedule分开bank，single buffer按真实限额。实际M2窗口capacity、source/AS/material/bin和多代并存仍按实际数准入，不承诺Sponza最坏或4GB完整效果。
+
+NVIDIA/Turing硬件小fixture局部timestamp示例：512surface chunk含physical/cloud、4shadow query+3cosine/record，总约1.760ms；每shadow query约0.231/0.242/0.281/0.248ms，gather query0.469ms，hit/environment resolve0.199ms，update0.00672ms。它们包含各自完整dispatch/native/exact或环境工作，不是整Renderer FPS、纯traversal或性能改进声明。Sponza实际响应/画面/正式性能仍M6，不以此小输入证明AAA画质。
+
+### 16.3 原失败、验证与停止边界
+
+原始artifact保留`.local/gi-v3-research/m4/`：`first.json`旧16B fragment测试步长未随48B ABI迁移（更新真实offset，数值断言不变）；`second.json`WGSL target保留字；`jacobi1.json`fixture写共享Scene导致正确stale拒绝（独立GraphicsContext）；`math1/math2.json`为前述half累计误差；`direct1.json`GPU database upload PSO未prepare（使用既有prepare）；`physical1.json`把runtime而非PhysicalEnvironmentView传入（真实view参数）；`cloud1.json`资产白名单403，添加该oracle所需既有render/assets；`cloud2.json`physical/cloud参数缺COPY_SRC（原owner补合法usage），`world1.json`M3测试8MiB query额度不足容纳M4（创建时准入完整128MiB，拒绝逻辑不变）；`loss1/loss2.json`为cooker producerId含空格、跨device fixture readback（独立device输入/读回修复）；`analytic1.json`测试未按GPU三bucket解析slot（按真实完整schedule索引核对）。`world-review.json`是在源码capacity更新后旧build的身份预检拒绝，未执行GPU。其余中间build的TS格式错误保留；没有吞异常、删必需断言或改生产fallback。
+
+集中验证：新鲜`build:test`、`typecheck`，显式6个CPU合同25/25（0fail/skip/cancel），串行hardware `gi-v3-radiance`、`gi-v3-world`和受影响M3 `gi-v3-query`通过。radiance/query均完整复用M2真实VG/native/UV/LOD/VT/MASK/bank/seal oracle，未另跑重复M2入口；World包含M4多View/abort/coalesce/retire及既有source窗口/loss。原缺页、fault和容量失败仍留负例，final GPU scoped/uncaptured、pageErrors/failedRequests/runFailure为空，favicon403/Windows powerPreference警告不作为GPU错误。当前源码新增产品引用、authority文档本地链接与diff核对。
+
+M4只交付独立新B闭包与World owner，不切Renderer/Native；M5 guide/probe/SH/temporal、M6原子切换/完整Sponza画面与组合容量/正式性能未运行，按原责任保留。没有M4已知实现错误延期给M5；停M5边界。
+
+最终固定源码身份`b60a0a64f5264a7b4fafff4eccb7eb80678a016b4f9050af89e81f3ad8f0892a`：`build15.txt`、`typecheck-final.txt`、`contracts-final.txt`（25/25）、`radiance-accepted.json`、`world-final.json`、`query-final.json`均通过；三个GPU artifact同一build identity。最终radiance oracle SHA256=`b8b577ccb7b434e7e98a820ec87fdd14e14df5ef0a75574e45daf1c33c7f5b06`。接受轮统计90ray/20cross-surface hit、20direct surface、86side pairs、三次真实sweep；分段时间约1.759ms total、4shadow各0.232/0.246/0.241/0.243ms、gather0.501ms、hit/environment resolve0.200ms、update0.00662ms。文档frontmatter/本地链接和diff whitespace核对通过，M4实现无剩余已知缺口。工作区另有并行的hello-cube/shared panel修改，未纳入本GI提交或本轮功能声明。

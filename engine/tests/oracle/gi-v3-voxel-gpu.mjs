@@ -335,7 +335,7 @@ export async function runGiV3VoxelGpu(device, verifyHybridQuery) {
       const assignment = Math.floor(emissionFragments[i * 8] / 128);
       const instance = sourceReferences[assignment * 4];
       const expected = instance === 1 ? 1 : emissionFragments[i * 8 + 1] < wallSheetTriangles ? 0 : 0.02;
-      const leBlue = half(emissionAttributes[512 * 16 + i * 4 + 2], true);
+      const leBlue = half(emissionAttributes[512 * 16 + i * 12 + 2], true);
       assert.ok(
         Math.abs(leBlue - expected) < 1e-4,
         "every exact fragment retains its own native emissive, not the cell winner"
@@ -535,7 +535,7 @@ export async function runGiV3VoxelGpu(device, verifyHybridQuery) {
       const alphaStore = await createStore(alphaBinding, { alphaCutoff: 0.1 }, feedback);
       hybrid = await verifyHybridQuery({
         graphics, source, snapshot, store, maskStore, alphaStore, vtTable, feedback, feedbackLayout,
-        materials, product, read
+        materials, product, read, module
       });
     }
     const normalBuilder = new AppearanceGraphBuilder();

@@ -1,6 +1,7 @@
 import { GI_V3_ABI } from "./GiV3Abi.js";
 import { GI_V3_PROFILE, giV3Settings, type GiV3Settings } from "./GiV3Settings.js";
 import { GI_QUERY_ABI } from "./GiQueryAbi.js";
+import { GI_RADIANCE_ABI } from "./GiRadianceAbi.js";
 
 export type GiV3Limits = Pick<
   GPUSupportedLimits,
@@ -119,7 +120,7 @@ export function planGiV3Capacity(
   add(world, "distance", "resident", voxels, 4);
   // M2's 64B record includes locator/identity revisions and the plane patch.
   add(world, "voxel-fragment-directory", "resident", voxels, 32, 1, true, GI_V3_ABI.bankRecordCapacity);
-  add(world, "surface-radiance", "resident", voxels, 8, 2);
+  add(world, "surface-radiance", "resident", voxels, GI_RADIANCE_ABI.recordBytes, 2);
   add(world, "brick-metadata", "resident", slots, GI_V3_ABI.brickMetadataBytes);
   add(world, "brick-occupancy", "resident", slots, GI_V3_ABI.occupancyBytes);
   add(world, "brick-directory", "resident", logicalBricks, GI_V3_ABI.indirectionBytes, 2);
@@ -155,8 +156,13 @@ export function planGiV3Capacity(
     settings.sourceReferenceCapacity,
     GI_V3_ABI.sourceReferenceBytes
   );
+  add(world, "exception-radiance", "resident", settings.exceptionCapacity, GI_RADIANCE_ABI.recordBytes, 2, true, GI_V3_ABI.bankRecordCapacity);
   add(world, "voxel-fragments", "resident", settings.sourceReferenceCapacity, 32);
-  add(world, "fragment-material", "resident", settings.sourceReferenceCapacity, 16);
+  add(world, "fragment-material-and-surface", "resident", settings.sourceReferenceCapacity, 48, 1, true, GI_V3_ABI.bankRecordCapacity);
+  add(world, "radiance-surface-batch", "scratch", settings.worldRayBatchCapacity, GI_RADIANCE_ABI.surfaceBytes);
+  add(world, "radiance-gather-and-direct", "scratch", settings.worldRayBatchCapacity, 64);
+  add(world, "ordinary-radiance-schedule", "scratch", voxels, 12, 1, true, GI_V3_ABI.bankRecordCapacity);
+  add(world, "exception-radiance-schedule", "scratch", settings.exceptionCapacity, 12, 1, true, GI_V3_ABI.bankRecordCapacity);
   add(world, "assignment-count-scan", "scratch", logicalBricks + slots, 16);
   add(world, "voxel-winner-risk", "scratch", settings.pendingBrickCapacity * GI_V3_ABI.voxelsPerBrick, 8);
   add(world, "world-continuation", "scratch", settings.worldRayBatchCapacity, GI_V3_ABI.continuationBytes, 2);

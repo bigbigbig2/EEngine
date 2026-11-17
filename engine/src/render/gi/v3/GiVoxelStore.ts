@@ -115,7 +115,7 @@ export class GiVoxelStore {
       (32 + cells * 8 + source.layout.clusterCount) * 4,
       capacity.fragmentCapacity * 32,
       ...bankSizes,
-      cells * 64 + capacity.fragmentCapacity * 16
+      cells * 64 + capacity.fragmentCapacity * 48
     ];
     const total = sizes.reduce((a, b) => a + Math.max(16, b), 0);
     if (
@@ -144,7 +144,7 @@ export class GiVoxelStore {
       this.attachments = this.attachmentBanks[0]!;
       this.attributes = this.allocate(
         "single-writer surface attributes",
-        cells * 64 + capacity.fragmentCapacity * 16
+        cells * 64 + capacity.fragmentCapacity * 48
       );
       this.indirect = this.allocate("resolve indirect arguments", 12);
     } catch (error) {

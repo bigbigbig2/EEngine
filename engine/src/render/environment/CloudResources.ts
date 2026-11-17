@@ -392,7 +392,7 @@ ${CLOUD_STRUCTURED_SAMPLING_WGSL}
       this.device.createBuffer({
         label: "Cloud/scoped immutable parameters",
         size: data.byteLength,
-        usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST
+        usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST | GPUBufferUsage.COPY_SRC
       });
     command.writeBuffer(parameters, 0, data.buffer, 0, data.byteLength);
     const shadow =

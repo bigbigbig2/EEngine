@@ -3,6 +3,12 @@ id: design/eengine-gi-v3-surface-radiance-2026-11
 state: current
 verifies:
   files:
+    - engine/src/render/gi/v3/GiRadianceSolver.ts
+    - engine/src/render/gi/v3/GiRadianceAbi.ts
+    - engine/src/shaders/gi_radiance.ts
+    - engine/tests/oracle/gi-v3-radiance-gpu.mjs
+    - engine/tests/oracle/reference/gi-v3-radiance-math.mjs
+    - engine/tests/oracle/reference/gi-v3-radiance-fixture.mjs
     - engine/src/render/gi/v3/GiHybridQuery.ts
     - engine/src/render/gi/v3/GiQueryAbi.ts
     - engine/src/shaders/gi_hybrid_query.ts
@@ -548,3 +554,29 @@ M3 Cost Card：每logical brick最多2×112B node+32B mapping+2×4B reduction or
 field builder至少需要128lane与4608B workgroup storage（scene bounds归约），实际bindings按完整union核对，典型exact/VT组合需要协商16 storage bindings；无subgroup或timestamp必需，timestamp仅diagnostics。query cold prepare缓存PSO/bindgroup；每轮2次args dispatch/copy、walk、exact×组合、resolve×window、continue，start/finish各1；队列实际数indirect派发，不分配ray×shard结果。访问以随机node/mask/state/native source为主，field六扫为顺序局部workgroup，queue append和可选counter用atomics，跨pass同步，无独立submit。理想空域树跳过、50%混合按实际区间、100%risk付完整native exact与必要管理税，不截断工作。
 
 distance优化0%跳步仍付完整field构建/读取，50%/100%跳步只有省下的DDA成本超过该税才成立：`rayCount×saved_query_cost > rebuild_cost`。局部计时未稳定满足，故常规关闭。更新后保守完整规划（仍含实验distance和未用stack预留）默认world812.9692MiB、View309.8315MiB，总1122.8007MiB；Sponza world1100.9692MiB、同View，总1410.8007MiB，取代第14/16节早期规划数字。实际source/AS/native组合与retired并存还需实时准入，不能当Sponza已验收。
+
+## 18. M4实际Surface Radiance合同
+
+本节细化第8节，结果/状态只读执行第16节。`GiWorld.prepareRadiance`组合当前M3 query与冻结lighting，`GiRadianceSolver`拥有普通cell与每bank exact attachment的统一双代B、状态和有限scratch。生产Renderer切换仍归M6；M4不接旧Surfel，也不提前实现M5屏幕。
+
+M2的fragment材质记录从16B扩为48B：前16B仍nativeρ/Le；随后16B保存实际fragment代表点xyz和packed几何normal；最后16B保存独立shading normal、reconstruction footprint和保留lane。位置在真实triangle clip fragment上，ordinary释放source页后仍可发ray，不用cell中心冒充面点；exact正反side共代表点、独立basis/B。96B attachment的`state.w`现在定位完整fragment索引；其旧内嵌radiance lane保留未消费，当前B唯一writer是solver独立bank。fragment index/material/代表点共享同一publication，不额外GPU读回定位。
+
+每表面每代32B `GiRadianceRecord`：8B packed RGB half+confidence，u32 lighting epoch/count，f32 luminance mean/M2，u32 last-update serial/direct-initialized。epoch同时由公开capture携带device/origin/geometry/material/light/environment；单record只存捕获light epoch，不能跨owner脱离该capture消费。32B包含直接初始化与间接统计，不能用confidence=0判断Q无效。radianceScale在owner创建时冻结；所有计算f32，pack前检查finite、非负和half范围，超范围置整代publication fault；新capture可显式改scale，不clamp能量或缩ρ。尺度变化不能在旧role上原地混用。
+
+一次完整sweep保持`previous`不变，先copy全部bank到candidate以保留未更新tail，再分有限chunk写candidate；仅完整sweep提交后切parity。每个domain有GPU三bucket优先队列：未初始化/epoch不匹配→高方差或超过refresh bound→其余；每bucket保存全部索引，不截断count。每sweep完整枚举，`S=Σceil(domainCapacity/U)`次提交完成一遍；同bucket原子顺序可变，任一记录两次调度之间严格保守上界为2S−1次成功提交（不含外部abort或必需coverage长期Unknown），每sweep均尝试，不能将调度上界冒称样本必定成功。含保留空slot的容量不能当真实有效surface数量。新geometry/material/query立即新owner，旧locator不复用。same-command重复View调用返回同一prepared solver，不重复world更新。首encode/中间chunk abort均不推进serial/cursor/parity，retry重写同candidate区间；失败fence/loss遵循M3资源事务。
+
+初始sweep仅求`Q=Le+ρE_dir/π`；成功写direct-initialized、indirect samples=0。后续sweep发3条cosine rays并只读完整previous B；一个尚未初始化但本次direct确认的表面允许先写Q，不等待所有邻居多反弹完成。已初始化表面任何必需shadow/gather Unknown都拒绝整个本表面cohort，保留同capture仍合法previous；不对其余方向重新归一，也不把缺数据视为sky。若source/material变化，host的query current guard直接拒绝，不保留旧遮挡伪装当前。
+
+`B_target=Le+ρ(direct_over_pi+mean_3(L_in))`。first seed/刚初始化α=1；后续α=max(0.22,1/n,variance/(mean²+variance),ageWeight×0.22)，variance来自Welford f32状态，0.22为已选donor起点。mean/M2只对完整accepted cohort更新，非finite拒绝publication；confidence为`n/(n+8)`乘fragment footprint/几何与shading basis一致性。有限fragment仍是面内近似：小sliver和倾斜normal显式低confidence，不能称任意hit bary的精确照明。mask/VT与native材质变化必须更新capture，面内高频纹理按M2真实footprint采样；AAA/Sponza采样观感与后续细化需求由M6核对，不能由低confidence伪称高质量。
+
+lighting capture复制真实完整LightDatabase buffer，CPU仅枚举已发布source灯slot的冷列表（kind+完整slot），不消费camera light cluster或当前GPU可见count。所有directional/point/spot复用`LIGHT_DATABASE_READ_WGSL`衰减/锥角/半径，Sun复用physical atmosphere与cloud solar；每灯有完整M3 shadow query，未证明coverage的VSM不参与。所有shadow按捕获列表完整串行处理，不随机删灯；增加灯数增加必要dispatch/cost。单ray最大t由M3全部active scene AABB和实际起点推有限出口；local light再夹emitter距离。不能用巨大t溢出坐标误差把有效exterior变Unknown，也不缩到camera域。
+
+环境只在confirmed miss消费一次。authored读取raw octahedral mip0，无Surfel的亮度压缩；physical直接以实际surface位置调用既有atmosphere sky（无sun disc）及完整cloud transport，而非用camera anchor sky。LightDatabase、physical uniform和cloud uniform复制到冻结资源；外部raw环境/LUT/weather依赖必须由调用者提供有效retain lease，solver持有至所有consumer最后fence。physical/cloud原参数owner增加COPY_SRC合法能力，不新增提交或同帧readback。
+
+连续light/environment变化在seed加首个Jacobi完成前coalesce，不每帧清冷启动；之后在完整sweep边界接最新capture。最低2S提交可完成一个capture的Q与第一轮传输；变化的最大捕获延迟以S/serial公开，consumer核对capture epoch，不能把延迟版B标为当前照明。旧明亮capture不永远current，换epoch后新seed不混旧B。geometry/source变化直接换query，不把geometry变更当lighting延迟。
+
+GPU control计fault/initialized/updated/unknown/gather/shadow/max age；双publication words跨chunk累计fault，M5消费者必须同时核对捕获epoch、record.initialized与publication无fault。`acquirePublished`登记query/solver使用fence，返回不可脱离capture的domain/parity/scale/epoch/sweep/serial。native exact/material/VT消耗可读M3 query counters；可选GPU timestamp为整个chunk、每shadow query、gather query、hit/environment resolve和update分配互不重叠pair，不将整个chunk或含exact/native的query称纯traversal。
+
+M4 Cost Card：fragment新增32B/完整fragment容量；普通与exception B各64B/record双代，priority queues另12B/record+16B/domain，address16B/domain。batch U另112B surface+240B ray input+48B gather+16B direct，共416B/U；M3 gather/shadow batch分别为3U/U的state/queue/params，纳入query reservation（不重复计World）。固定frame64/control64/lighting48/publications32，完整light database副本与16B/真实灯slot，physical64B和cloud参数副本。每sweep全bank copy、1次/domain GPU schedule（每record一次atomic append）；每chunk prepare/update/publish，加每灯shadow生成→M3→resolve，Jacobi另3ray生成→M3→environment/各domain hit resolve。随机B/geometry读取、packed写、3cosine+全部direct/native exact/VT/physical cloud样本均为必要ADD；理想纯sky省hit读、50%mixed按真实hit、100%risk付完整exact/native税，没有净提速声明。
+
+保守完整规划更新为默认world1144.3442MiB、1080p View309.8315MiB、总1454.1757MiB；Sponza world1660.3442MiB、总1970.1757MiB。普通/exception schedule分别按其真实bank分组，不能因合计超过4bank误当一个binding域。默认world ceiling1152MiB/owner1792MiB，Sponza world1792MiB/owner2560MiB；active/candidate/retired还须按实际capture准入，过量完整拒绝。此规划仍保留M0未用stack/continuation/distance保守税，不能当Sponza实测驻留或4GB运行承诺。

@@ -13,6 +13,8 @@ import { ResourceAccounting } from "../../.test-dist/gpu/ResourceAccounting.js";
 import { AppearanceGraphBuilder } from "../../.test-dist/material/AppearanceGraph.js";
 import { compileAppearanceGraph } from "../../.test-dist/material/AppearanceGraphCompiler.js";
 import { createNativeGiBindings } from "../../.test-dist/gpu/NativeGiMaterial.js";
+import { GPULightCollection } from "../../.test-dist/gpu/LightDatabase.js";
+import { SceneLights } from "../../.test-dist/scene/Scene.js";
 
 export async function runGiV3WorldGpu(device) {
   const graphics = new GraphicsContext(device);
@@ -248,11 +250,35 @@ export async function runGiV3WorldGpu(device) {
     const abortedQuery=await worldOwner.prepareQuery(command,8*1024**2);
     command.abort(new Error("M3 World query abort"));await abortedQuery.retire();
     command=GPUCommandContext.create(graphics,"Renderer/visibility-frame");
-    const query=await worldOwner.prepareQuery(command,8*1024**2);
+    const query=await worldOwner.prepareQuery(command,128*1024**2);
     command.finish();await command.gpuDone;
     command=GPUCommandContext.create(graphics,"Renderer/visibility-frame");
     assert.equal(await worldOwner.prepareQuery(command,8*1024**2),query,"stable World reuses immutable query/field");
     command.finish();await command.gpuDone;
+    const radianceLights=new GPULightCollection(graphics,new SceneLights());
+    command=GPUCommandContext.create(graphics,"Renderer/visibility-frame");radianceLights.build(command);command.finish();await command.gpuDone;
+    const radianceSky=device.createTexture({size:[1,1],format:"rgba16float",usage:GPUTextureUsage.TEXTURE_BINDING|GPUTextureUsage.COPY_DST});
+    let radianceRetains=0;
+    const lighting=epoch=>({lightEpoch:epoch,environmentEpoch:epoch,lights:radianceLights,environment:radianceSky.createView(),
+      sunDirection:[0,0,1],sunIrradiance:[0,0,0],retain:()=>{radianceRetains++;return{valid:true,release:()=>radianceRetains--};}});
+    command=GPUCommandContext.create(graphics,"Renderer/visibility-frame");
+    const abortedRadiance=await worldOwner.prepareRadiance(command,lighting(1),32*1024**2,512);
+    assert.equal(await worldOwner.prepareRadiance(command,lighting(1),32*1024**2,512),abortedRadiance,"two Views share one world round");
+    command.abort(new Error("M4 world abort"));await abortedRadiance.retire();
+    assert.equal(worldOwner.radiance,null,"aborted solver candidate does not publish owner");
+    command=GPUCommandContext.create(graphics,"Renderer/visibility-frame");
+    const radiance=await worldOwner.prepareRadiance(command,lighting(1),32*1024**2,512);command.finish();await command.gpuDone;
+    for(let i=1;i<radiance.sweepChunks*2;i++) {
+      command=GPUCommandContext.create(graphics,"Renderer/visibility-frame");
+      assert.equal(await worldOwner.prepareRadiance(command,lighting(i+1),32*1024**2,512),radiance,"continuous lighting coalesces through seed and first Jacobi");
+      command.finish();await command.gpuDone;
+    }
+    assert.equal(radiance.completedSweeps,2);
+    command=GPUCommandContext.create(graphics,"Renderer/visibility-frame");
+    const relit=await worldOwner.prepareRadiance(command,lighting(999),32*1024**2,512);
+    assert.ok(relit!==radiance,"latest light capture accepted at completed sweep boundary");command.finish();await command.gpuDone;
+    worldOwner.retireRadiance();await relit.retire();await radiance.retire();
+    assert.equal(radianceRetains,0,"world releases every lighting snapshot lease");radianceLights.destroy();radianceSky.destroy();
     // Exhausted slot generation is a whole rejection before allocation.
     const savedGeneration=worldOwner.generation;
     worldOwner.generation=0xfffffffe;

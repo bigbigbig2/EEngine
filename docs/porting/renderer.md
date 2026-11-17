@@ -3,6 +3,10 @@ id: porting/renderer
 state: current
 verifies:
   files:
+    - engine/src/render/gi/v3/GiRadianceSolver.ts
+    - engine/src/render/gi/v3/GiRadianceAbi.ts
+    - engine/src/shaders/gi_radiance.ts
+    - engine/tests/oracle/gi-v3-radiance-gpu.mjs
     - engine/src/render/gi/v3/GiHybridQuery.ts
     - engine/src/render/gi/v3/GiQueryAbi.ts
     - engine/src/shaders/gi_hybrid_query.ts
@@ -3431,3 +3435,14 @@ M3来源映射（只对下列机制）：
 | Local | `GiHybridQuery`冷key树/资源事务→GPU classify/scene bounds/masks/reduce；六轴min-plus/L1下界；GPU队列与M4/M5查询ABI | 为实际VG/M2布局、Unknown与WebGPU限制实现。六轴field有独立occupied-box CPU→实际WGSL→point consumer验证，距离成本未稳定盈利，常规固定DDA，field只显式诊断；完整solver/probe和最终Native consumer尚未到本单元。 |
 
 本轮独立GPU oracle验证真实VG→M2→M3 query闭包和生命周期，不能将其升级为V3最终production adoption或第三方性能等价。实际结果/原失败与范围见执行第15节；source研究缓存位于`.local/gi-v3-research/`，仅研究不随包分发。
+
+M4来源映射（源码已核读，adoption边界不变）：
+
+| 类型/固定来源 | 源文件/函数→本地owner/产品/consumer | 保留、适配与未覆盖 |
+| --- | --- | --- |
+| 内核移植+已声明profile适配，Solstice `7f12a9e7e22088c67099092ba39b46b3bca509d1` / MIT，SamG-Coder2026 | `crates/solstice-render/shaders/gi/voxel_light.wgsl::main`→`gi_radiance::{shadow_rays,shadow_resolve,gather_rays,clear_gather,gather_hits,update}`→GiRadianceSolver B；`common/math.wgsl::{pcg,hash_to_unit,r2_sequence,orthonormal_basis,cosine_sample}`→`gi_pcg/gi_unit/gi_cosine` | 保留3cosine ray、PCG/R2/Duff basis、Le+ρ(Edir/π+mean L)、Sun/local shadow与miss环境、0.22起点；本地严格previous/candidate替代源原地读写，完整M3 exact/Unknown替代体积近似miss，数值offset替代1.5voxel，实际nativeρ/Le/normal替代donor packed颜色/128emissive range。不得称完整Solstice GI port；MIT notice复用随包`gi_voxel-LICENSE.txt`。 |
+| Reference，Solstice同pin/MIT | `common/environment.wgsl::{sky_radiance,sun_irradiance_at}`与`lighting/light_shadows_common.wgsl`→环境/solar比较 | 保留sun disc与sky分离、实际world位置、cloud transmission的语义；本地直接复用既有Takram/Bruneton atmosphere/cloud和LightDatabase物理衰减，未复制源shadow-map/夜光/horizon假几何/haze近似。环境无Surfel亮度压缩，不伪称源天气整体移植。 |
+| 直接复用本仓库 | `LightDatabase::LIGHT_DATABASE_READ_WGSL`、`atmosphere/runtime::atmosphere_sun_irradiance/atmosphere_sky`、`clouds::cloud_solar_world/cloud_segment_footprint`、raw octahedral采样、M3 Hybrid Query/native VT | 源许可/固定revision沿既有各模块账本；保持完整输入/接受拒绝与数值，新增参数COPY_SRC与lease为Local集成，不重写近似函数。所有directional/point/spot完整slot列表，无camera cluster/VSM coverage假设。 |
+| Local | direct/emissive seed、epoch coalesce、双bank+publication、Welford/age confidence、GPU三bucket公平schedule、HDR scale、M2代表点与完整fence | 已选设计的本地职责，不归名外部算法。独立f64离散输运→实际WGSL gather_hits/update，以及真实VG/M2/M3/B闭包已验证；M5/最终Native与Sponza仍未实施，不提升整体production adoption。 |
+
+具体成本、原失败和验证身份见GI执行第16节，实际产品见设计第18节。没有因为相同数学或GPU oracle通过便宣称上游全部语义/性能等价。

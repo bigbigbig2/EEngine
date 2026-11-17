@@ -1,6 +1,6 @@
 import {
   geometryQueryIndex,
-  geometryQueryClusterGroup
+  geometryQueryClusterGroup,
 } from "../../../assets/geometry-product/GeometryQueryProduct.js";
 import type { GPUCommandContext } from "../../../framegraph/GPUCommandContext.js";
 import type { GpuScene, InstanceSetHandle } from "../../../gpu/GpuScene.js";
@@ -11,7 +11,7 @@ import { geometryQueryDomain } from "../../../gpu/GeometryQueryDomain.js";
 import type { GeometryPageStreamingRuntimeV1 } from "../../../gpu/GeometryPageStreamingRuntime.js";
 import type {
   VirtualGeometryResidency,
-  GeometryQueryGeometryLease
+  GeometryQueryGeometryLease,
 } from "../../../gpu/VirtualGeometryResidency.js";
 import type { ResourceAccounting } from "../../../gpu/ResourceAccounting.js";
 import { GiWorldDemand } from "./GiWorldDemand.js";
@@ -19,6 +19,7 @@ import { GiBrickPoolSnapshot } from "./GiBrickPool.js";
 import { giSourceCatalog } from "./GiSourceCatalog.js";
 import { GiVoxelStore, type GiVoxelCapacity } from "./GiVoxelStore.js";
 import { GiHybridQuery } from "./GiHybridQuery.js";
+import { GiRadianceSolver, type GiRadianceLighting } from "./GiRadianceSolver.js";
 import type { WorldRayMaterialSource } from "../../rayquery/WorldRayMaterial.js";
 import { giV3Settings, type GiV3Settings } from "./GiV3Settings.js";
 
@@ -77,12 +78,127 @@ export class GiWorld {
   private query: GiHybridQuery | null = null;
   private queryPending: GPUCommandContext | null = null;
   private readonly retiredQueries = new Set<GiHybridQuery>();
+  private radiance: GiRadianceSolver | null = null;
+  private readonly retiredRadiance = new Set<GiRadianceSolver>();
+  private radiancePreparing = false;
+  private radianceCommand: GPUCommandContext | null = null;
+  private radianceCandidate: GiRadianceSolver | null = null;
+
+  /** Changes coalesce at a complete seeded sweep boundary. Existing epochs stay
+   * explicitly captured; consumers compare capture epochs with current lighting. */
+  async prepareRadiance(
+    command: GPUCommandContext,
+    lighting: GiRadianceLighting,
+    maximumBytes: number,
+    batchCapacity = 256,
+  ): Promise<GiRadianceSolver> {
+    this.assertLive(command);
+    if (batchCapacity * 3 > this.settings.worldRayBatchCapacity) {
+      throw new RangeError("GI radiance cosine cohort exceeds admitted world ray batch");
+    }
+    if (this.radianceCommand === command) {
+      const prepared = this.radianceCandidate ?? this.radiance;
+      if (prepared !== null) {
+        return prepared;
+      }
+    }
+    if (this.radiancePreparing || this.radianceCommand !== null) {
+      throw new Error("GI radiance permits one submitted world update");
+    }
+    this.radiancePreparing = true;
+    try {
+      const query = await this.prepareQuery(command);
+      let solver = this.radiance;
+      const changed =
+        solver !== null &&
+        (solver.lighting.lightEpoch !== lighting.lightEpoch ||
+          solver.lighting.environmentEpoch !== lighting.environmentEpoch ||
+          solver.lightRevision !== lighting.lights.publicationRevision);
+      if (
+        solver === null ||
+        solver.query !== query ||
+        !solver.valid ||
+        (changed && solver.completedSweeps >= 2 && solver.atSweepBoundary)
+      ) {
+        if (this.allocatedBytes + maximumBytes > this.settings.maxWorldBytes) {
+          throw new RangeError("GI radiance active/candidate/retired world admission rejected");
+        }
+        solver = await GiRadianceSolver.create({
+          query,
+          lighting,
+          settings: {
+            maximumBytes,
+            batchCapacity,
+            querySteps: 64,
+            queryRounds: 16,
+            deviceEpoch: this.deviceEpoch,
+            originEpoch: 1,
+          },
+          accounting: this.accounting,
+        });
+        try {
+          this.assertLive(command);
+        } catch (error) {
+          void solver.retire();
+          throw error;
+        }
+        const candidate = solver;
+        this.radianceCandidate = candidate;
+        command.observeSubmission({
+          submitted: () => {
+            this.retireRadiance();
+            this.radiance = candidate;
+            this.radianceCandidate = null;
+          },
+          aborted: () => {
+            this.radianceCandidate = null;
+            void candidate.retire();
+          },
+          failed: () => {
+            this.radianceCandidate = null;
+            void candidate.retire();
+          },
+        });
+      }
+      this.radianceCommand = command;
+      solver.encode(command);
+      command.observeSubmission({
+        submitted: () => {
+          this.radianceCommand = null;
+        },
+        aborted: () => {
+          this.radianceCommand = null;
+        },
+        failed: () => {
+          this.radianceCommand = null;
+        },
+      });
+      return solver;
+    } catch (error) {
+      this.radianceCommand = null;
+      if (!command.closed) {
+        command.abort(error);
+      }
+      throw error;
+    } finally {
+      this.radiancePreparing = false;
+    }
+  }
+
+  private retireRadiance(): void {
+    const solver = this.radiance;
+    if (solver !== null) {
+      this.radiance = null;
+      this.retiredRadiance.add(solver);
+      void solver.retire().then(() => this.retiredRadiance.delete(solver));
+    }
+  }
 
   constructor(
     private readonly device: GPUDevice,
     readonly deviceEpoch: number,
     private readonly accounting?: ResourceAccounting,
-    settings: Partial<GiV3Settings> = {}
+    settings: Partial<GiV3Settings> = {},
   ) {
     this.settings = giV3Settings(settings);
     this.demand = new GiWorldDemand(this.settings);
@@ -96,7 +212,9 @@ export class GiWorld {
       this.pending !== null ||
       this.geometryPending !== null ||
       this.geometrySealing ||
-      this.queryPending !== null
+      this.queryPending !== null ||
+      this.radiancePreparing ||
+      this.radianceCommand !== null
     ) {
       throw new Error("GI View demand changes require a frame boundary");
     }
@@ -109,7 +227,9 @@ export class GiWorld {
       this.pending !== null ||
       this.geometryPending !== null ||
       this.geometrySealing ||
-      this.queryPending !== null
+      this.queryPending !== null ||
+      this.radiancePreparing ||
+      this.radianceCommand !== null
     ) {
       throw new Error("GI View release requires a frame boundary");
     }
@@ -155,7 +275,7 @@ export class GiWorld {
         },
         () => {
           // Failed fence retains the source until device loss; never physical reuse.
-        }
+        },
       );
     } else {
       capture.source.destroy();
@@ -181,7 +301,13 @@ export class GiWorld {
     feedback?: GPUBuffer;
   }): Promise<GiVoxelStore> {
     this.assertLive(input.command);
-    if (this.geometryPending !== null || this.geometrySealing || this.queryPending !== null) {
+    if (
+      this.geometryPending !== null ||
+      this.geometrySealing ||
+      this.queryPending !== null ||
+      this.radiancePreparing ||
+      this.radianceCommand !== null
+    ) {
       throw new Error("GI geometry candidate or source seal is already pending");
     }
     if (this.preparing || this.pending !== null || input.snapshot !== this.current || !input.snapshot.valid) {
@@ -213,7 +339,7 @@ export class GiWorld {
       candidate = await GiVoxelStore.create({
         ...input,
         source: input.snapshot,
-        accounting: this.accounting
+        accounting: this.accounting,
       });
       this.assertLive(input.command);
       if (input.snapshot !== this.current) {
@@ -250,7 +376,7 @@ export class GiWorld {
           this.geometryPending = null;
           this.failure = error;
           this.retireGeometry(prepared);
-        }
+        },
       });
       return candidate;
     } catch (error) {
@@ -271,7 +397,7 @@ export class GiWorld {
    * world or screen batch then captures its own lighting/camera epoch. */
   async prepareQuery(
     command: GPUCommandContext,
-    maximumBytes = this.settings.maxWorldBytes - this.allocatedBytes
+    maximumBytes = this.settings.maxWorldBytes - this.allocatedBytes,
   ): Promise<GiHybridQuery> {
     this.assertLive(command);
     if (
@@ -311,7 +437,7 @@ export class GiWorld {
           this.allocatedBytes -
           (candidate !== undefined && this.query !== candidate && !this.retiredQueries.has(candidate)
             ? candidate.allocatedBytes
-            : 0)
+            : 0),
       });
       this.assertLive(command);
       if (source !== this.current || this.currentViews !== this.demand.version) {
@@ -332,7 +458,7 @@ export class GiWorld {
         failed: () => {
           this.queryPending = null;
           this.retireQuery(prepared);
-        }
+        },
       });
       return candidate;
     } catch (error) {
@@ -349,6 +475,9 @@ export class GiWorld {
       return;
     }
     if (this.query === query) {
+      if (this.radiance?.query === query) {
+        this.retireRadiance();
+      }
       this.query = null;
     }
     this.retiredQueries.add(query);
@@ -366,7 +495,9 @@ export class GiWorld {
       source !== this.current ||
       this.geometryPending !== null ||
       this.geometrySealing ||
-      this.queryPending !== null
+      this.queryPending !== null ||
+      this.radiancePreparing ||
+      this.radianceCommand !== null
     ) {
       throw new Error("GI source sealing requires a stable geometry generation");
     }
@@ -444,7 +575,9 @@ export class GiWorld {
       this.pending !== null ||
       this.geometryPending !== null ||
       this.geometrySealing ||
-      this.queryPending !== null
+      this.queryPending !== null ||
+      this.radiancePreparing ||
+      this.radianceCommand !== null
     ) {
       throw new Error("GI World has an outstanding preparation or unsubmitted candidate");
     }
@@ -474,7 +607,7 @@ export class GiWorld {
           input.scene,
           input.world,
           this.accounting,
-          command
+          command,
         );
         const entries: DemandEntry[] = [];
         const serial = ++this.serial;
@@ -486,7 +619,7 @@ export class GiWorld {
               ? undefined
               : geometryQueryDomain(
                   bricks.map((brick) => brick.bounds),
-                  0
+                  0,
                 );
           for (const product of input.products) {
             const empty = geometryQueryCut(
@@ -494,8 +627,8 @@ export class GiWorld {
               Array.from({ length: product.descriptor.assetRecords.byteLength / 128 }, () => ({
                 active: false,
                 domain: null,
-                maximumError: 0
-              }))
+                maximumError: 0,
+              })),
             );
             const working = await GeometryQueryWorkingSet.create(this.device, source, product, {
               ...(domain === undefined ? {} : { domain }),
@@ -503,7 +636,7 @@ export class GiWorld {
               errorFraction: 0,
               receiver: [0, 0, 0],
               angularFootprint: 0,
-              maximumBytes: this.settings.sourceReservationBytes
+              maximumBytes: this.settings.sourceReservationBytes,
             });
             entries.push({ product, working, empty, cut: empty, streaming: input.streaming });
             this.assertLive(command);
@@ -518,7 +651,7 @@ export class GiWorld {
             command,
             fence: null,
             retired: false,
-            released: false
+            released: false,
           };
           this.capture = capture;
           source.encode(command);
@@ -569,7 +702,7 @@ export class GiWorld {
             },
             failed: (error) => {
               this.failure = error;
-            }
+            },
           });
         } catch (error) {
           if (this.capture?.serial === serial) {
@@ -653,10 +786,10 @@ export class GiWorld {
               entry.product.productTableSlot,
               entry.product.productGeneration,
               entry.product.assetReferenceBegin + index.view.getUint32(at + 4, true),
-              0
+              0,
             ],
             min: [0, 1, 2].map((axis) => index.view.getFloat32(at + 32 + axis * 4, true)),
-            max: [0, 1, 2].map((axis) => index.view.getFloat32(at + 44 + axis * 4, true))
+            max: [0, 1, 2].map((axis) => index.view.getFloat32(at + 44 + axis * 4, true)),
           });
         }
         const readySignature = clusters.join(",");
@@ -667,7 +800,7 @@ export class GiWorld {
             assets: entry.cut.assets,
             clusters: Object.freeze(clusters),
             pages: Object.freeze([...pages]),
-            primitiveCount
+            primitiveCount,
           });
         }
         return entry.readyCut!;
@@ -675,7 +808,7 @@ export class GiWorld {
       const signature = capture.entries
         .map(
           (entry, i) =>
-            `${entry.product.productTableSlot}/${entry.product.productGeneration}/${entry.product.contentRevision}/${cuts[i]!.clusters.join(",")}`
+            `${entry.product.productTableSlot}/${entry.product.productGeneration}/${entry.product.contentRevision}/${cuts[i]!.clusters.join(",")}`,
         )
         .join(";");
       if (
@@ -731,7 +864,7 @@ export class GiWorld {
           maximumBytes: this.settings.maxWorldBytes - this.allocatedBytes,
           previous: this.current ?? undefined,
           materialLease: material,
-          accounting: this.accounting
+          accounting: this.accounting,
         });
         this.assertLive(command);
         if (this.capture !== capture || this.demand.version !== viewRevision) {
@@ -740,7 +873,7 @@ export class GiWorld {
         const capturedProducts = capture.entries.map((entry) => ({
           product: entry.product,
           revision: entry.product.contentRevision,
-          generation: entry.product.productGeneration
+          generation: entry.product.productGeneration,
         }));
         candidate.addGuard(() => {
           if (
@@ -748,7 +881,7 @@ export class GiWorld {
               (entry) =>
                 !entry.product.publicationActive ||
                 entry.product.contentRevision !== entry.revision ||
-                entry.product.productGeneration !== entry.generation
+                entry.product.productGeneration !== entry.generation,
             )
           ) {
             throw new Error("GI Product coverage changed before consumer submission");
@@ -783,7 +916,7 @@ export class GiWorld {
               store.source.coverageRevision === prepared.coverageRevision &&
               store.source.sourceSignature === prepared.sourceSignature &&
               Array.from({ length: store.brickCount }, (_, i) => i).every(
-                (i) => store.source.bricks[store.brickBegin + i]?.key === prepared.bricks[next + i]?.key
+                (i) => store.source.bricks[store.brickBegin + i]?.key === prepared.bricks[next + i]?.key,
               )
             ) {
               reused.set(next, store);
@@ -797,7 +930,7 @@ export class GiWorld {
             store.data,
             store.source.generation,
             begin,
-            store.brickCount
+            store.brickCount,
           );
         }
         if (reused.size > 0) {
@@ -814,8 +947,8 @@ export class GiWorld {
               store.source.coverageRevision === prepared.coverageRevision &&
               store.source.bricks
                 .slice(store.brickBegin, store.brickBegin + store.brickCount)
-                .every((brick) => demandKeys.has(brick.key))
-          )
+                .every((brick) => demandKeys.has(brick.key)),
+          ),
         );
         command.observeSubmission({
           submitted: () => {
@@ -855,7 +988,7 @@ export class GiWorld {
             this.pending = null;
             this.failure = error;
             this.retireSnapshot(prepared);
-          }
+          },
         });
         return { snapshot: candidate, rebuilt: true };
       } catch (error) {
@@ -876,6 +1009,8 @@ export class GiWorld {
 
   get allocatedBytes(): number {
     let bytes = this.current?.byteLength ?? 0;
+    // Solver banks/scratch and both query batches reserve against their retained
+    // query, including preparation and retirement. Do not count them twice here.
     bytes += this.query?.allocatedBytes ?? 0;
     for (const query of this.retiredQueries) {
       bytes += query.allocatedBytes;
@@ -928,6 +1063,10 @@ export class GiWorld {
       return;
     }
     this.stopped = true;
+    if (this.radianceCommand && !this.radianceCommand.closed) {
+      this.radianceCommand.abort(new Error("GI World radiance retired"));
+    }
+    this.retireRadiance();
     if (this.queryPending !== null && !this.queryPending.closed) {
       this.queryPending.abort(new Error("GI World retired during query preparation"));
     }

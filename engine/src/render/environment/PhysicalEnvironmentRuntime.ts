@@ -110,7 +110,7 @@ export class PhysicalEnvironmentRuntime {
     this.parameters = device.createBuffer({
       label: "PhysicalEnvironment/parameters",
       size: 64,
-      usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST,
+      usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST | GPUBufferUsage.COPY_SRC,
     });
   }
 

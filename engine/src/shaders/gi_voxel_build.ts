@@ -352,7 +352,7 @@ fn pack_normal(n:vec3f)->u32 {
 // Each exact fragment retains its own native rho/Le. The cell winner is only
 // the ordinary surface; it must never supply another fragment's transport.
 fn fragment_material_word(index:u32)->u32 {
-  return params.offsets.y*4u+index;
+  return params.offsets.y*4u+index*3u;
 }
 fn gi_fragment_material(index:u32)->vec4u {
   return attributes[fragment_material_word(index)];
@@ -549,6 +549,8 @@ fn resolve(@builtin(global_invocation_id) id:vec3u) {
       max(max(rho.x,rho.y),rho.z)>65504.0) { atomicOr(&data[0],128u);return; }
   if(atomicLoad(&data[at+6u])!=2u||surface_offset/1048576u==bank) {
     attributes[fragment_material_word(id.x)]=vec4u(pack2x16float(rho.rg),pack2x16float(vec2f(rho.b,emissive.r)),pack2x16float(emissive.gb),0u);
+    attributes[fragment_material_word(id.x)+1u]=vec4u(bitcast<vec3u>(hit.position),pack_normal(geometric_normal));
+    attributes[fragment_material_word(id.x)+2u]=vec4u(pack_normal(shading_normal),bitcast<u32>(h),0u,0u);
   }
   if(atomicLoad(&data[at+1u])==fragment.x && (atomicLoad(&data[at+6u])!=2u || surface_offset/1048576u==bank)) {
     attributes[cell*4u]=vec4u(pack2x16float(rho.rg),pack2x16float(vec2f(rho.b,0.0)),pack_normal(shading_normal),numeric.z);
@@ -570,7 +572,7 @@ fn resolve(@builtin(global_invocation_id) id:vec3u) {
       surface.source=vec4u(reference,cell,params.revisions.y,side);
       surface.barycentric=bitcast<vec2f>(numeric.xy);surface.normal=pack_normal(shading_normal*select(1.0,-1.0,side==1u));
       surface.area=bitcast<f32>(numeric.z)*h*h;
-      surface.state=vec4u(params.revisions.x,params.revisions.y,0u,1u);
+      surface.state=vec4u(params.revisions.x,params.revisions.y,0u,id.x);
       attachments[(surface_offset+side)%1048576u]=surface;
     }
   }
