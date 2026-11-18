@@ -266,20 +266,20 @@ function compileSceneGraph(
   );
   const transparentGeometryResources = request.hasTransparency
     ? ["completion", "instances", "residentClusters", "bank0", "bank1", "bank2", "bank3"].map((name, index) =>
-        graph.import_resource(
-          `Transparency/receiver ${name}`,
-          { kind: "imported" },
-          bind(`transparent-receiver-${name}`, (bindings) => {
-            const execution = bindings.job.prepared.execution.transparent!;
-            return index === 0
-              ? execution.refs
-              : index === 1
-                ? execution.instances
-                : index === 2
-                  ? execution.resident
-                  : bindings.runtime.virtualGeometry!.banks[index - 3]!;
-          })
-        )
+        index === 1
+          ? result.frame.frameInstances
+          : graph.import_resource(
+              `Transparency/receiver ${name}`,
+              { kind: "imported" },
+              bind(`transparent-receiver-${name}`, (bindings) => {
+                const execution = bindings.job.prepared.execution.transparent!;
+                return index === 0
+                  ? execution.refs
+                  : index === 2
+                    ? execution.resident
+                    : bindings.runtime.virtualGeometry!.banks[index - 3]!;
+              })
+            )
       )
     : [];
   const lightingFrame = initial.finalPixelLighting;
@@ -537,15 +537,6 @@ function compileSceneGraph(
         return shadow.execution.refs;
       })
     );
-    const shadowInstances = graph.import_resource(
-      "shadow-frame-instances",
-      { kind: "imported" },
-      bind("shadow-frame-instances", (bindings) => {
-        const shadow = bindings.job.prepared.shadowGeometry;
-        if (!shadow) throw new Error("VSM requires Shadow Geometry instance publication");
-        return shadow.execution.instances;
-      })
-    );
     const shadow = graph.withStage("vsm", "visibility", () =>
       owners.visibility.addShadowToGraph(
         graph,
@@ -560,7 +551,7 @@ function compileSceneGraph(
             { kind: "imported" },
             bind("shadow-meshlet-bounds", (bindings) => bindings.job.prepared.shadowGeometry!.bounds.records)
           ),
-          frameInstances: shadowInstances,
+          frameInstances: result.frame.frameInstances,
           productHeap: virtualMetadata,
           productBanks: virtualBanks,
           geometrySources: [

@@ -14,6 +14,7 @@ fn publish_window(@builtin(global_invocation_id) id: vec3u, @builtin(num_workgro
   if id.x < ${VIEW_GEOMETRY_CONTROL_BYTES / 4}u {
     atomicStore(&packet[id.x], select(atomicLoad(&selected[id.x]), count, id.x == 0u));
   }
+  if count == 0u { return; }
   for (var index = id.x; index < count; index += grid.x * 64u) {
     let source = ${VIEW_GEOMETRY_CONTROL_BYTES / 4}u + (window.x + index) * 2u;
     let destination = ${VIEW_GEOMETRY_CONTROL_BYTES / 4}u + index * 2u;

@@ -1,5 +1,8 @@
 import type { GeometryProductDescriptorV1 } from "../assets/geometry-product/GeometryProductV1.js";
-import type { GeometryTraversalAsset } from "../assets/geometry-product/GeometryControlIndex.js";
+import {
+  geometryControlIndex,
+  type GeometryTraversalAsset
+} from "../assets/geometry-product/GeometryControlIndex.js";
 import type { GeometryFrustumCertificate } from "./GeometryTraversalFrustum.js";
 import { VIEW_GEOMETRY_NODE_CAPACITY, VIEW_GEOMETRY_REF_QUEUE_CAPACITY } from "../gpu/ViewGeometryAbi.js";
 import {
@@ -99,20 +102,98 @@ function forestBounds(descriptor: GeometryProductDescriptorV1): ForestBounds {
   return result;
 }
 
-/** Immutable all-LOD bound is only used to avoid oversized scratch for small
- * worlds. It never selects a camera cut or changes traversal queue capacity. */
+/** Static complementary DAG cut bound over immutable control metadata when the
+ * asset's strict downward-closed metric containment witness holds; falls back to
+ * the all-LOD cluster sum otherwise. Never depends on camera or readback. */
+interface StaticAssetCutBounds {
+  readonly allClusters: Float64Array;
+  readonly cutClusters: Float64Array;
+  readonly allTriangles: Float64Array;
+  readonly cutTriangles: Float64Array;
+}
+const staticAssetCuts = new WeakMap<GeometryProductDescriptorV1, StaticAssetCutBounds>();
+
+function staticAssetBounds(descriptor: GeometryProductDescriptorV1): StaticAssetCutBounds {
+  const cached = staticAssetCuts.get(descriptor);
+  if (cached) return cached;
+  const control = geometryControlIndex(descriptor);
+  const assetCount = descriptor.assetRecords.byteLength / 128;
+  const allClusters = new Float64Array(assetCount);
+  const cutClusters = new Float64Array(assetCount);
+  const allTriangles = new Float64Array(assetCount);
+  const cutTriangles = new Float64Array(assetCount);
+  const groupCount = control.groupCount;
+  const order = Array.from({ length: groupCount }, (_, group) => group);
+  order.sort(
+    (a, b) =>
+      control.view.getUint32(control.groups + a * 80 + 20, true) -
+      control.view.getUint32(control.groups + b * 80 + 20, true)
+  );
+  const groupCutClusters = new Float64Array(groupCount);
+  const groupCutTriangles = new Float64Array(groupCount);
+  const coarseClusters = new Map<number, number>();
+  const coarseTriangles = new Map<number, number>();
+  for (const group of order) {
+    const at = control.groups + group * 80;
+    const owner = control.view.getUint32(at + 4, true);
+    const begin = control.view.getUint32(at + 8, true);
+    const count = control.view.getUint32(at + 12, true);
+    allClusters[owner] = allClusters[owner]! + count;
+    coarseClusters.clear();
+    coarseTriangles.clear();
+    let leafClusters = 0;
+    let leafTriangles = 0;
+    for (let cluster = begin; cluster < begin + count; cluster++) {
+      const c = control.clusters + cluster * 16;
+      const fine = control.view.getUint32(c, true);
+      const triCount = control.view.getUint32(c + 4, true) & 65535;
+      allTriangles[owner] = allTriangles[owner]! + triCount;
+      if (fine === 0xffffffff) {
+        leafClusters += 1;
+        leafTriangles += triCount;
+      } else {
+        coarseClusters.set(fine, (coarseClusters.get(fine) ?? 0) + 1);
+        coarseTriangles.set(fine, (coarseTriangles.get(fine) ?? 0) + triCount);
+      }
+    }
+    let groupClusters = leafClusters;
+    let groupTriangles = leafTriangles;
+    for (const [fine, cc] of coarseClusters) {
+      groupClusters += Math.max(cc, groupCutClusters[fine]!);
+    }
+    for (const [fine, ct] of coarseTriangles) {
+      groupTriangles += Math.max(ct, groupCutTriangles[fine]!);
+    }
+    groupCutClusters[group] = groupClusters;
+    groupCutTriangles[group] = groupTriangles;
+  }
+  for (let i = 0; i < control.roots.length; i++) {
+    const rootGroup = control.roots[i]!;
+    const owner = control.view.getUint32(control.groups + rootGroup * 80 + 4, true);
+    cutClusters[owner] = cutClusters[owner]! + groupCutClusters[rootGroup]!;
+    cutTriangles[owner] = cutTriangles[owner]! + groupCutTriangles[rootGroup]!;
+  }
+  const result = Object.freeze({ allClusters, cutClusters, allTriangles, cutTriangles });
+  staticAssetCuts.set(descriptor, result);
+  return result;
+}
+
 export function geometryTraversalClusterUpperBound(input: GeometryTraversalAsset): number {
   const { descriptor, asset } = input;
-  const assets = new DataView(descriptor.assetRecords.buffer,
-    descriptor.assetRecords.byteOffset, descriptor.assetRecords.byteLength);
-  const first = assets.getUint32(asset * 128 + 72, true);
-  const count = assets.getUint32(asset * 128 + 76, true);
-  const bounds = forestBounds(descriptor);
-  let total = 0;
-  for (let root = first; root < first + count; root++) {
-    total += bounds.clusters[descriptor.rootNodeIds[root]!]!;
-  }
-  return total;
+  const cuts = staticAssetBounds(descriptor);
+  const all = cuts.allClusters[asset] ?? 0;
+  return Number.isFinite(input.bounds.assetCutBounds[asset])
+    ? Math.min(all, cuts.cutClusters[asset] ?? all)
+    : all;
+}
+
+export function geometryTraversalTriangleUpperBound(input: GeometryTraversalAsset): number {
+  const { descriptor, asset } = input;
+  const cuts = staticAssetBounds(descriptor);
+  const all = cuts.allTriangles[asset] ?? 0;
+  return Number.isFinite(input.bounds.assetCutBounds[asset])
+    ? Math.min(all, cuts.cutTriangles[asset] ?? all)
+    : all;
 }
 
 export function geometryTraversalNodeUpperBound(input: GeometryTraversalAsset): number {
@@ -153,6 +234,7 @@ export interface GeometryTraversalPlanInput {
   readonly instance: number;
   readonly geometry: number;
   readonly asset: GeometryTraversalAsset;
+  readonly roleExcluded?: boolean;
   readonly certifiedEmpty?: boolean;
   readonly certificate?: GeometryFrustumCertificate;
 }
@@ -194,6 +276,7 @@ export function geometryTraversalPlan(
       throw new RangeError("Geometry frame certificate exceeds complete u32 cluster/traversal counters");
   };
   for (const input of instances) {
+    if (input.roleExcluded) continue;
     const { descriptor, asset, hierarchyRelocation } = input.asset;
     const bounds = forestBounds(descriptor);
     const { assets, hierarchy } = bounds;

@@ -132,6 +132,8 @@ export class HierarchicalZBuffer {
   private pipelineReduce: GPUComputePipeline | null = null;
   private conditionalArguments?: GPUBuffer;
   private conditionalSettings?: GPUBuffer;
+  private readonly conditionalData = new Uint32Array(4);
+  private readonly uploadedConditional = [-1, -1, -1];
   private readonly conditionalHandles: ResourceHandle[] = [];
 
   lastBuilt = false;
@@ -260,6 +262,7 @@ export class HierarchicalZBuffer {
       })
     );
     const writeIndex = this.history.writeTextureIndex;
+    const pass = beginNativeComputePass(encoder, 122, { label: "HZB/compute-pyramid" });
     if (recoveredGeometry) {
       if (!this.conditionalArguments) {
         this.conditionalArguments = this.device.createBuffer({
@@ -287,14 +290,22 @@ export class HierarchicalZBuffer {
           );
         }
       }
-      this.device.queue.writeBuffer(
-        this.conditionalSettings!,
-        0,
-        new Uint32Array([this.hzbW, this.hzbH, this.mipCount, 0])
-      );
-      const prepare = beginNativeComputePass(encoder, 253, { label: "HZB/recovered-depth work" });
-      prepare.setPipeline(this.graphics.compute_pipelines.requirePrepared(CONDITIONAL_PIPELINE));
-      prepare.setBindGroup(
+      if (
+        this.uploadedConditional[0] !== this.hzbW ||
+        this.uploadedConditional[1] !== this.hzbH ||
+        this.uploadedConditional[2] !== this.mipCount
+      ) {
+        this.conditionalData[0] = this.hzbW;
+        this.conditionalData[1] = this.hzbH;
+        this.conditionalData[2] = this.mipCount;
+        this.conditionalData[3] = 0;
+        this.device.queue.writeBuffer(this.conditionalSettings!, 0, this.conditionalData);
+        this.uploadedConditional[0] = this.hzbW;
+        this.uploadedConditional[1] = this.hzbH;
+        this.uploadedConditional[2] = this.mipCount;
+      }
+      pass.setPipeline(this.graphics.compute_pipelines.requirePrepared(CONDITIONAL_PIPELINE));
+      pass.setBindGroup(
         0,
         this.graphics.bind_groups.obtain({
           layout: CONDITIONAL_LAYOUT,
@@ -305,10 +316,8 @@ export class HierarchicalZBuffer {
           ]
         })
       );
-      prepare.dispatchWorkgroups(1);
-      prepare.end();
+      pass.dispatchWorkgroups(1);
     }
-    const pass = beginNativeComputePass(encoder, 122, { label: "HZB/compute-pyramid" });
     pass.setPipeline(this.pipelineFromDepth);
     pass.setBindGroup(
       0,
@@ -460,6 +469,7 @@ export class HierarchicalZBuffer {
     this.sourceRegionBuffer.destroy();
     this.conditionalArguments?.destroy();
     this.conditionalSettings?.destroy();
+    this.uploadedConditional.fill(-1);
     for (const handle of this.conditionalHandles) this.graphics.resource_accounting.destroyed(handle);
     this.conditionalHandles.length = 0;
     this.hzbW = 0;

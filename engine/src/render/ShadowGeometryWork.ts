@@ -98,7 +98,9 @@ export class ShadowGeometryWork {
       camera,
       job.frameGeometryBudget?.maxBytes,
       false,
-      existing?.execution
+      existing?.execution,
+      "opaque",
+      main.instances
     );
     let bounds: ShadowMeshletBounds;
     try {
@@ -130,6 +132,9 @@ export class ShadowGeometryWork {
   ): void {
     if (!job.shadowFrame || this.generation >= 0xfffffffe)
       throw new Error("Invalid light-view geometry lifetime");
+    const sharedGeneration = prepared.main.currentGeneration;
+    const generation =
+      sharedGeneration >= 1 && sharedGeneration < 0xffffffff ? sharedGeneration : ++this.generation;
     const frame = job.shadowFrame;
     prepared.dirty.encode(command, frame, allocation);
     const texelWorld = Math.min(
@@ -141,8 +146,8 @@ export class ShadowGeometryWork {
       shadowTiles: prepared.dirty.buffer,
       viewportWidth: 1,
       sse: frame.settings?.shadowLodErrorTexels ?? 1,
-      generation: ++this.generation,
-      feedbackFrame: job.demandFrameIndex ?? this.generation,
+      generation,
+      feedbackFrame: job.demandFrameIndex ?? generation,
       previousHzb: null,
       requiredFlags: GPU_INSTANCE_FLAGS.CastsShadow,
       excludedFlags: GPU_INSTANCE_FLAGS.Transparent,

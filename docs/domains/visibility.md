@@ -14,12 +14,15 @@ verifies:
     - engine/src/gpu/VirtualGeometryResidency.ts
     - engine/src/gpu/GpuVisibilityKeyAbi.ts
     - engine/src/render/passes/PackedVisibilityPass.ts
-    - engine/src/render/MeshletBucketRaster.ts
-    - engine/src/render/surface/NativeVisibilityPass.ts
+    - engine/src/render/ViewGeometryExecution.ts
+    - engine/src/render/GeometryTraversalPlan.ts
+    - engine/src/render/GeometryTraversalPlanPages.ts
+    - engine/src/render/HierarchicalZBuffer.ts
+    - engine/src/gpu/ViewGeometryAbi.ts
+    - engine/src/gpu/ResidentClusterAbi.ts
+    - engine/src/assets/geometry-product/ResidentClusterPage.ts
     - engine/src/render/program/FrameProgramLowering.ts
     - engine/src/assets/geometry-product/GeometryProductWorkload.ts
-    - engine/src/render/HierarchicalWorkGenerator.ts
-    - engine/src/render/MeshletWorkCandidate.ts
     - engine/src/gpu/GpuShadowBoundsAbi.ts
     - engine/src/render/ShadowMeshletBounds.ts
     - engine/src/shaders/shadow_meshlet_bounds.ts
@@ -28,11 +31,11 @@ verifies:
     - engine/src/render/features/VisibilityFeature.ts
     - engine/src/render/vsm/VsmGeometryRaster.ts
     - engine/src/render/vsm/VsmReceiverDemandPass.ts
-    - engine/src/shaders/virtual_geometry_work.ts
-    - engine/src/gpu/GpuFrameGeometryArenaAbi.ts
+    - engine/src/shaders/view_geometry_selection.ts
+    - engine/src/shaders/view_geometry_packet.ts
+    - engine/src/shaders/view_geometry_window.ts
+    - engine/src/shaders/native_packet_visibility.ts
     - engine/src/gpu/GpuFrameGeometryAttributesAbi.ts
-    - engine/src/shaders/frame_geometry_vertices.ts
-    - engine/src/shaders/native_visibility.ts
     - engine/src/shaders/surface_geometry_completion.ts
     - engine/src/gpu/GpuWinnerInterpolationAbi.ts
     - engine/src/assets/geometry-product/GeometryProductResidentAttributes.ts
@@ -46,19 +49,15 @@ verifies:
 
 VSM内容变化与projection身份分开。`VsmGeneration`观察caster/source、GPU Scene提交与scene shading revisions；变更帧`VsmDepthBoundsPass`比较完整提交快照和asset source stamps，生成old/new affine AABB损伤，全部clip/mip/coarse按原pairing gutter交测试撤销局部ready，保留allocation及完整身份。Geometry upload/retire更新全部相关asset stamp，不依赖主视图可见性；MASK未知coverage保守损伤全部MASK。稳定帧不新增delta dispatch。完整caster depth域只扩不缩，扩大先撤销全部内容ready，不能复用旧reverse-depth编码。Sun/scene/device/extent/reset仍全失效；数量变化重建快照/all-dirty，abort不提交快照，旧buffer成功提交后fenced退休。局部正确性/成本出口见性能执行§6.2，不等于完整VSM R4验收。
 
-核对日期：2026-10-23；主Visibility基础沿用`2caf5fe2`，VSM已按下文新owner切换。PackedVisibility保留GPU hierarchy/work generation、instance/vertex preparation、FrameGeometryArena与HZB产品；MeshletBucketRaster使用NativeVisibilityPass消费完整native material publication，执行真实alpha并写唯一winner。
+核对日期：2026-11-18；主Visibility由 `ViewGeometryExecution`（`PackedVisibilityPass` 驱动）统一承担无帧几何副本的 GPU DAG 遍历、索引组包与可见性光栅，VSM 已按下文新 owner 切换。VisibilityKey 为 `rg32uint`（`(clusterRef, localPrimitive)`，平坦 `EEngineFrameInstanceRecord = 336B` 直接消费），CPU 不读取 visible/work 以控制本帧 GPU。
 
-VisibilityKey 仍为 r32uint：低 24 位 meshletWorkSlot，高 8 位 localPrimitive；generation/partition 属于外部 queue 生命周期 context。没有为 V4 扩宽或截断 identity，也不再分配旧 ShadingBinId MRT。CPU 不读取 visible/work 以控制本帧 GPU。
+`ResidentCluster`（`20` words = `80B`）在页准入冷解码期（`prepareResidentClusterPage`）向字 `18` 写入 `s8x4` 保守法线锥 `cone`（不改离线资产格式）。`view_geometry_selection` 不再派发 `seed_tasks`，由 `tasks.header[4]` 追踪波次并在 `select_nodes` 首波直接读取 `seeds` / `rejects`（零拒绝 HZB 恢复派发 0 个工作组）；`select_groups` 先于细化驻留 Bank 查询与 HZB 采样执行基于实例余子式逆视点的局部空间锥体背面剔除。
 
-FrameProgramLowering 将写入后的 winner/depth/work/frame products 交给 NativeSurface；Surface 依据实际 winner 恢复 Geometry 并 native shading。Temporal 仍使用 authoritative scene instance identity/motion。VSM 的 native caster alpha 共享 material 语义，但 page table、atlas、invalidation/history 属于 VSM owner。
+`GeometryTraversalPlan` 过滤 `roleExcluded` 跨角色无效种子，并基于 `GeometryTraversalBounds` 静态互补 DAG 切面计算 `potentialClusters` / `potentialTriangles` 紧上界：单窗口 `refs` 切分仍严格服从 `maxPacketBytes`，而全局 `payload` 按紧上界定容；`windows === 1` 时启用 `#directRefs` 直写 `refs`（不分配 `#selected`、不编码 `246` 窗口 Pass），多窗口将 `publish_window / finish_window` 并入 `249` Pass。`view_geometry_packet::emit_indexed_packet` 使用 `2 KiB` LDS 预投影簇内唯一局部顶点（兼容 `provoking` 双路径），执行保守齐次 6 平面视锥、WebGPU Y-down 有向面积背面/零面积与 `1/128 px` 扩张像素中心区间微剔除，单簇单次全局原子预留写出索引；光栅阶段通过预录制 `GPURenderBundle` 重放 `drawIndexedIndirect`，`HierarchicalZBuffer` 条件参数生成并入 `122: HZB/compute-pyramid`。
 
-准备域未完成或 attributes 不足时按真实 resident/Product source 解码恢复，不以旧 Surface heap/cache 为 fallback。current-HZB late recheck 保留 filtered work namespace 和 attachment load/depth 合同；streamed Product 的全域验收仍不由资源绑定测试代替。
+FrameProgramLowering 将写入后的 winner/depth/frame products 交给 NativeSurface；Surface 依据实际 winner 从驻留页直接解码恢复 Geometry 并 native shading。Temporal 仍使用 authoritative scene instance identity/motion。同相机视图下 `PackedVisibilityPass` 产出唯一 `FrameInstances`（`main.instances`），`main.transparent` 与 `ShadowGeometryWork` 只读共享该缓冲（不重复分配 `336B/槽` 或重复派发 `245` Pass，非 HZB 域 `#rejects` 仅留 `16B` 占位）；单窗口透明视图按 `(encoder, generation)` 同帧复用遍历与组包结果。
 
-FrameGeometryArena当前数值ABI7，frame产品为metadata、source/必要filtered目录、16B clip与4B packed triangle，没有96B/vertex frame属性数组。24B meshlet目录保存counts/base及resident source locator；ordinary属性仍有自身96B object-space表示，Product直接读紧凑Page，两者不能混称CPU展开。默认准备容量来自CPU合法work上界、25%有界headroom和1M顶限，不读取当帧GPU反馈；默认ceiling为512MiB/view、1GiB/owner，实际分配按admitted work而非预留ceiling，并计入末读fence前的replacement。partial/zero preparation仍恢复真实resident数据，UV2语义不由删frame数组而撤销。
-
-Product scene 容量由 descriptor 实际 forest depth、每 asset 最大层宽、全部 group/meshlet 上界按实例数求和；Product root dispatch 仅 seed，随后执行 depth+1 次 traversal，depth 0 也消费终端 root。绑定/dispatch 上限在 Scene 资源分配前检查；Product expansion 复用 prepare 写实际 VisibleCluster count 的 indirect args，每 cluster 一个 workgroup，以二维 grid 展平，空队列零组；不增加 dispatch。Hierarchy 无完整 coarse parent 的 overflow/非法引用传播到 MeshletWork invalid；finalize 同时清空 written count 与 indirect draw count，不把部分 cut 交给 Geometry preparation/Visibility。r32 winner 合同不变。
-
-`VisibilityFeature`拥有独立`ShadowGeometryWork`：仍共享Scene/ordinary/Product residency与独立frame-instance transforms，不使用主相机HZB/cone。
+`VisibilityFeature`拥有独立`ShadowGeometryWork`：共享Scene/Product residency与主视图已展开的 `FrameInstances`，不使用主相机HZB/cone。
 现在从本帧selected dirty fine/coarse金字塔拒绝无关refine，ordinary/Product coarse handoff按相交页实际world texel及`shadowLodErrorTexels`共同选级；不再常规SSE0或coarse requested全域驱动。
 SHADOW missing-page demand沿已有延迟ring进入scheduler，不新增本帧CPU反馈控制或persistent geometry cache。
 

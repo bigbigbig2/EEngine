@@ -7,6 +7,7 @@ import { VIEW_GEOMETRY_CONTROL_BYTES, viewGeometryCapacity } from "../../.test-d
 import { GPU_FRAME_INSTANCE_STRIDE, GPU_FRAME_INSTANCE_OFFSETS as FRAME } from "../../.test-dist/gpu/GpuFrameInstanceAbi.js";
 import { GPU_INSTANCE_RECORD_OFFSETS as INSTANCE } from "../../.test-dist/gpu/GpuInstanceAbi.js";
 import { packHierarchyViewUniform } from "../../.test-dist/render/GeometryViewUniform.js";
+import { SHADOW_TILE_DOMAIN_BYTES } from "../../.test-dist/shaders/shadow_tile_domain.js";
 
 function groupWidth(code, width) {
   if (width === 8) return code;
@@ -15,6 +16,13 @@ function groupWidth(code, width) {
     .replaceAll("lane / 8u", `lane / ${width}u`).replaceAll("lane & 7u", `lane & ${width - 1}u`)
     .replaceAll("tile * 8u", `tile * ${groups}u`).replaceAll("local += 8u", `local += ${width}u`)
     .replaceAll("local / 8u", `local / ${width}u`).replaceAll("bit * 8u", `bit * ${width}u`);
+}
+
+function adaptFrameInstanceAbi(code) {
+  return code.replace(
+    "  normal_z: vec4f,\n}",
+    "  normal_z: vec4f,\n  motion_normal_x: vec4f,\n  motion_normal_y: vec4f,\n  motion_normal_z: vec4f,\n}"
+  );
 }
 
 function histogram(code) {
@@ -181,14 +189,16 @@ export async function runViewGeometryCGpu(device) {
     const selectionGroup = bind(selectionLayout, [uniform(view), uniform(settings), meta, resident, instances, seeds, output, rejected, bank, bank, bank, bank]);
     const hzbLayout = device.createBindGroupLayout({ entries: [
       { binding: 0, visibility: 4, texture: { sampleType: "unfilterable-float" } },
-      ...[1,2].map(binding => ({ binding, visibility: 4, buffer: { type: "storage" } }))] });
+      ...[1,2].map(binding => ({ binding, visibility: 4, buffer: { type: "storage" } })),
+      { binding: 3, visibility: 4, buffer: { type: "read-only-storage" } }] });
     const hzb = device.createTexture({ size: [1,1], format: "r32float", usage: GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_DST }); owned.push(hzb);
     device.queue.writeTexture({ texture: hzb }, new Float32Array([0]), {}, [1,1]);
     const hzbGroup = device.createBindGroup({ layout: hzbLayout, entries: [
       { binding: 0, resource: hzb.createView() }, { binding: 1, resource: { buffer: storage(64) } },
-      { binding: 2, resource: { buffer: storage(20) } }] });
-    const selectionVariants = { baseline: baseline.selection, masks8: masks,
-      masks16: groupWidth(masks, 16), masks32: groupWidth(masks, 32), production: viewGeometrySelectionWgsl(4) };
+      { binding: 2, resource: { buffer: storage(20) } },
+      { binding: 3, resource: { buffer: storage(SHADOW_TILE_DOMAIN_BYTES) } }] });
+    const selectionVariants = { baseline: adaptFrameInstanceAbi(baseline.selection), masks8: adaptFrameInstanceAbi(masks),
+      masks16: groupWidth(adaptFrameInstanceAbi(masks), 16), masks32: groupWidth(adaptFrameInstanceAbi(masks), 32), production: viewGeometrySelectionWgsl(4) };
     const selectionPipelines = {};
     for (const [name, code] of Object.entries(selectionVariants)) selectionPipelines[name] = (await compute(code, ["select_groups"], [selectionLayout, hzbLayout]))[0];
     const inspection = make(output.size, GPUBufferUsage.MAP_READ | GPUBufferUsage.COPY_DST);
@@ -227,11 +237,13 @@ export async function runViewGeometryCGpu(device) {
     const dispatchLayout = layout([[0, "storage"]]);
     const args = make(48, storageUsage | GPUBufferUsage.INDIRECT);
     const argsGroup = bind(dispatchLayout, [args]);
-    const selectionEntries = ["begin_packet_selection", "seed_tasks", "select_nodes", "advance_wave", "select_groups", "finish_traversal"];
+    const baselineEntries = ["begin_packet_selection", "seed_tasks", "select_nodes", "advance_wave", "select_groups", "finish_traversal"];
+    const productionEntries = ["begin_packet_selection", "select_nodes", "advance_wave", "select_groups", "finish_traversal"];
     const wavePipelines = {};
-    for (const [name, code] of Object.entries({ baseline: baseline.selection, production: viewGeometrySelectionWgsl(4) })) {
+    for (const [name, code] of Object.entries({ baseline: adaptFrameInstanceAbi(baseline.selection), production: viewGeometrySelectionWgsl(4) })) {
       wavePipelines[name] = [];
-      for (const entry of selectionEntries) {
+      const entries = name === "production" ? productionEntries : baselineEntries;
+      for (const entry of entries) {
         const layouts = [selectionLayout, hzbLayout];
         if (name === "production" && ["begin_packet_selection", "advance_wave"].includes(entry)) layouts.push(dispatchLayout);
         wavePipelines[name].push((await compute(code, [entry], layouts))[0]);
@@ -289,18 +301,21 @@ export async function runViewGeometryCGpu(device) {
           if (indirect >= 0) pass.dispatchWorkgroupsIndirect(args, indirect);
           else pass.dispatchWorkgroups(count);
         };
-        dispatch(0); dispatch(1, -1, Math.ceil(taskCount / 64));
-        if (!ordered) { pass.end(); encoder.copyBufferToBuffer(chainSeeds, 16, args, 0, 12); }
+        dispatch(0);
+        if (!ordered) {
+          dispatch(1, -1, Math.ceil(taskCount / 64));
+          pass.end(); encoder.copyBufferToBuffer(chainSeeds, 16, args, 0, 12);
+        }
         for (let wave = 0; wave < encodedDepth; wave++) {
           if (!ordered) pass = begin(false, false);
-          dispatch(2, 0); dispatch(3);
+          dispatch(ordered ? 1 : 2, 0); dispatch(ordered ? 2 : 3);
           if (!ordered) { pass.end(); encoder.copyBufferToBuffer(chainSeeds, 16, args, 0, 12); }
         }
         if (!ordered) {
           encoder.copyBufferToBuffer(chainSeeds, 32, args, 16, 12);
           pass = begin(false, true);
         }
-        dispatch(5); dispatch(4, 16); pass.end();
+        dispatch(ordered ? 4 : 5); dispatch(ordered ? 3 : 4, 16); pass.end();
       };
       for (const name of Object.keys(wavePipelines)) {
         for (const group of [chainGroup, twoDimensionalGroup]) {
@@ -369,9 +384,16 @@ export async function runViewGeometryCGpu(device) {
       payload, packetControl, packetBank, packetBank, packetBank, packetBank]);
     const entries = ["prepare_packet_dispatch", "count_packet_bins", "prefix_packet_bins", "emit_indexed_packet", "finalize_packet"];
     const packetPipelines = {};
-    const packetVariants = { baseline: baseline.packetNative, histogram: histogram(baseline.packetNative),
-      packed: packedTriangles(baseline.packetNative), production: viewGeometryPacketWgsl(4, false) };
-    for (const [name, code] of Object.entries(packetVariants)) packetPipelines[name] = await compute(code, entries, [packetLayout]);
+    const basePacket = adaptFrameInstanceAbi(baseline.packetNative);
+    const packetVariants = { baseline: basePacket, histogram: histogram(basePacket),
+      packed: packedTriangles(basePacket), production: viewGeometryPacketWgsl(4, false) };
+    for (const [name, code] of Object.entries(packetVariants)) {
+      packetPipelines[name] = [];
+      for (const [stage, entry] of entries.entries()) {
+        const layouts = name === "production" && stage === 0 ? [packetLayout, dispatchLayout] : [packetLayout];
+        packetPipelines[name].push((await compute(code, [entry], layouts))[0]);
+      }
+    }
     const controlRead = make(packetControl.size, GPUBufferUsage.MAP_READ | GPUBufferUsage.COPY_DST);
     const packetResults = [];
     for (const bins of [1, 2, 16, 64, 128]) {
@@ -387,6 +409,7 @@ export async function runViewGeometryCGpu(device) {
           } : undefined;
           const pass = encoder.beginComputePass({ timestampWrites: timing });
           pass.setPipeline(packetPipelines[name][stage]); pass.setBindGroup(0, packetGroup);
+          if (name === "production" && stage === 0) pass.setBindGroup(1, argsGroup);
           pass.dispatchWorkgroups(stage === 1 ? Math.ceil(count / 64) : stage === 3 ? count : 1); pass.end();
         }
       };

@@ -1,6 +1,6 @@
 ---
 id: eengine-v6-m1-native-temporal-post-sky-execution-2026-11
-state: current
+state: history
 verifies:
   files:
     - engine/src/devtools/NativeScopeCatalog.ts

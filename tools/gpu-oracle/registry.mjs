@@ -11,6 +11,23 @@
 
 export const oracles = Object.freeze([
   Object.freeze({
+    name: "m3-virtual-geometry-culling",
+    file: "engine/tests/oracle/m3-virtual-geometry-culling-gpu.mjs",
+    url: "/engine/tests/oracle/m3-virtual-geometry-culling-gpu.mjs",
+    entry: "runM3VirtualGeometryCullingGpu",
+    requiredFeatures: ["float32-blendable", "texture-compression-bc", "texture-formats-tier1"],
+    requiredLimits: { maxStorageBuffersPerShaderStage: 16 },
+    allowPrefixes: [
+      "engine/src/assets/web-cook/wasm/vendor/",
+      "engine/src/assets/codec/vendor/",
+      "engine/src/render/assets/",
+      ".local/extreme-web-asset/"
+    ],
+    timeoutMs: 180000,
+    description:
+      "V6 M3 object-space cluster normal cone culling, compute LDS triangle micro-culling, seedless indirect selection, single-window direct refs, shared FrameInstances across main/transparent/VSM, and fused HZB recovery."
+  }),
+  Object.freeze({
     name: "m1-native-taa-post-sky",
     file: "engine/tests/oracle/m1-native-taa-post-sky-gpu.mjs",
     url: "/engine/tests/oracle/m1-native-taa-post-sky-gpu.mjs",

@@ -1,6 +1,6 @@
 ---
 id: eengine-v6-m1-native-temporal-post-sky-2026-11
-state: current
+state: history
 verifies:
   files:
     - engine/src/gpu/FinalPixelAbi.ts

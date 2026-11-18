@@ -29,7 +29,13 @@ verifies:
     - engine/src/gpu/VirtualGeometryResidency.ts
     - engine/src/gpu/OffsetAllocator.ts
     - engine/src/shaders/view_geometry_selection.ts
+    - engine/src/shaders/view_geometry_packet.ts
+    - engine/src/shaders/view_geometry_window.ts
+    - engine/src/gpu/ResidentClusterAbi.ts
+    - engine/src/assets/geometry-product/ResidentClusterPage.ts
     - engine/src/render/ViewGeometryExecution.ts
+    - engine/tests/contract/m3-virtual-geometry-culling.test.mjs
+    - engine/tests/oracle/m3-virtual-geometry-culling-gpu.mjs
     - engine/tools/image-payloads.mjs
     - engine/tools/offline-cook-budget.mjs
     - engine/tools/texture-codec/CanonicalResampleNative.cpp
@@ -3382,3 +3388,14 @@ B++ Q1 PBR重设计（2026-11-16，仅Reference/诊断，无新production adopti
 | [turanszkij/WickedEngine](https://github.com/turanszkij/WickedEngine/tree/0c97cfcdc2a146e12e31ef9464a7aece71706264)<br>`0c97cfcdc2a146e12e31ef9464a7aece71706264`<br>`MIT`（既有 R23/R24 同 pin） | [`WickedEngine/shaders/temporalaaCS.hlsl`](https://github.com/turanszkij/WickedEngine/blob/0c97cfcdc2a146e12e31ef9464a7aece71706264/WickedEngine/shaders/temporalaaCS.hlsl)：`TILE_BORDER = 1` `groupshared` 邻域预加载与 3×3 最近深度偏移搜索 | **Reference only（局部 Tile 组织参考）**：`NativeTaaRuntime` `10×10`（`2000 B`）Workgroup Shared Memory 邻域协作预取 | 仅吸收 `(8+2)×(8+2)` 共享内存消除 9× 全局重复读取的 Tile 预加载结构；明确否决其单次双线性历史采样、RGB 轴向 min/max clamp 与无身份线性深度差回退，不宣称 Wicked TAA 算法 adoption |
 | AMD FidelityFX SDK v1.1.4<br>`c6efa6bf7f2027b3ec94f28578bb5965eabb9e55`<br>`MIT`（既有 R12 同 pin） | 本地既有 `Fsr3RcasPass.ts`（`ffx_fsr3upscaler_rcas.h` / `FsrRcasF`）、`Fsr3AccumulateShader.ts` 有理 Lanczos-2 与 `Fsr3UpscalerRuntime.ts` 抖动消去约定 | **Existing local reuse / Local terminal fusion**：`SurfacePresentPass`（内联可选 5-tap RCAS + 半分辨率 `Bloom/up0` 叠加）+ `NativeTaaRuntime`（去抖动与 `unjittered_motion`）；`Fsr3UpscalerRuntime` 完整保留服务 `policy === "upscale"` | 保持 5-tap 十字负瓣限幅、噪声抑制与 `sharpness` 映射，消除独立 RCAS Pass、全屏 `Bloom/composite HDR` Pass 及对应瞬态纹理，且严禁锐化或辉光回写 TAA 历史 |
 | 本地自主设计（Local ABI / Scheduling） | `FinalPixelAbi.ts`（`rg32uint` 21+21+22 `TemporalSeed` 编解码）、`NativeTemporalSeed.ts`（`"inline-taa"` 事务）、`PhysicalEnvironmentRuntime.ts`（`0.75 * step` Schmitt-Trigger 锚点）、`PhysicalSkyIblResources.ts`（晴空 `stage 0..5` 渐进分帧与静态 Uniform/View/BindGroup 缓存） | `NativeSurface` / `ZeroGeometryEnvironment` → `rg32uint` `temporal_seed` → `NativeTaaRuntime` / `Fsr3PrepareInputsPass` / `SssrRuntime` / `RenderDebugViewPass`；`PhysicalSkyIblResources` → `SkySet` → `NativeSurface` / `SssrRuntime` / `EnvironmentResolvePass` | CPU 与真实 GPU WGSL 逐位编解码一致（`m1-native-taa-post-sky` 通过），晴空首帧维持同步 `stage = -1` 完整构建，在线更新分 6 帧削平单帧尖峰；跨 GPU/跨浏览器及超长序列画质资格留最终集成 |
+
+<a id="v6-m3-virtual-geometry-gpu-culling-20261118"></a>
+### 2026-11-18 · V6 M3 Virtual Geometry GPU-Driven 锥体/微三角剔除与多域执行收敛（Faithful Kernel Port + Reference / Local Conservative WGSL / Existing Local Reuse）
+
+目标、阶段映射与 Cost Cards 见 [V6 M3 设计](../design/eengine-v6-m3-virtual-geometry-gpu-culling-2026-11.md#2-开源成熟算法核查与来源映射pinned-donors)，61 项契约测试、16 项真实 GPU Tier-2 Oracle 与三套 1080p Scale 1.0 四腿 ABBA 实测证据唯一见 [V6 M3 执行计划](../implementation/eengine-v6-m3-virtual-geometry-gpu-culling-execution-2026-11.md)。
+
+| 固定上游来源 / Revision / License | 已读具体源文件与函数 / 阶段 | 本地生产 Owner → 产品 → Consumer | 实际保留语义、WebGPU 适配与未覆盖边界 |
+| --- | --- | --- | --- |
+| [zeux/meshoptimizer](https://github.com/zeux/meshoptimizer/tree/9e1f07b159d3cb777f1c67ed31fc11fd117986f4)<br>`9e1f07b159d3cb777f1c67ed31fc11fd117986f4`<br>`MIT`（仓库内置 `engine/tools/asset-core/vendor/meshoptimizer/source.json` 同 pin） | `meshletutils.cpp::{computeBoundingSphere,computeClusterBounds}`、`meshoptimizer.h::meshopt_Bounds` 球体无奇点透视背面判据 | **Faithful kernel port + Local affine adaptation**：`ResidentClusterAbi::computeResidentClusterCone` / `ResidentClusterPage::prepareResidentClusterPage` → `ResidentCluster` 字 18 `cone`（`80B` 零膨胀）→ `view_geometry_selection::selection_cone_occluded`（`select_groups`） | 完整保留有效三角形法线归一化、3 轴法线包围球最优轴、`mindp <= 0.1` 半球退化早退、`sin(alpha)` 阈值与 `|e0|+|e1|+|e2|+1/127` 量化向上补偿；本地通过 `EEngineFrameInstanceRecord` 余子式逆变换视点至局部空间适配任意非均匀缩放、斜切与负行列式镜像（5,000 组随机仿射 0 误杀，`m3-virtual-geometry-culling` NPOT 逐像素 `missing === 0`），零离线资产重 Cook |
+| `zeux/niagara`（MIT，`src/shaders/meshlet.mesh.glsl`）与 Graham Wihlidal GDC 2016 *Optimizing the Graphics Pipeline with Compute* | 屏幕空间有向面积背面/零面积剔除与亚像素像素中心剔除组织 | **Reference + Local conservative WGSL implementation**：`view_geometry_packet::emit_indexed_packet`（`2,048 B` LDS 唯一顶点预投影 + 齐次 6 平面视锥 + WebGPU Y-down 帧缓冲有向面积 + `1/128 px + 4e-6 * coord_max` 扩张像素中心区间测试）→ `payload` / `packetControl` → `NativePacketVisibility` / `NativeTransparency` | 否决 `round()` 偶舍入边界偏差，改用精确区间判据 `ceil(bmin - 0.5) > floor(bmax - 0.5)` 与硬件子像素裕度，单簇单次全局 `atomicAdd` 紧凑写出，兼容 `provoking` 双路径，实测相对硬件直接光栅化零漏像素（`Q0`） |
+| 仓库既有本地内核复用与执行收敛（Local scheduling / ABI reuse） | `GeometryTraversalBounds.ts` 互补切面递推、`GeometryTraversalPlan.ts`、`view_geometry_selection.ts`、`ViewGeometryExecution.ts`、`ShadowGeometryWork.ts`、`HierarchicalZBuffer.ts` | 静态互补切面紧容量、删除 `seed_tasks`（`tasks.header[4]` 波次直读）、单窗口 `#directRefs` 直写、预录制 `GPURenderBundle`、同视图 `Opaque/Transparent/Shadow` 共享 `FrameInstances`、`roleExcluded` 种子过滤、透明单次求值与条件 HZB 合流 | 无新增外部算法 adoption；保持既有 G5 页需求、HZB fail-open 恢复、NPOT 保守 HZB 与平坦 `336B` 像素消费合同不变；多 GPU/跨浏览器长期压测留最终集成 |
