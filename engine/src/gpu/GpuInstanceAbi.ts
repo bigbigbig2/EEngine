@@ -27,6 +27,8 @@ export const GPU_INSTANCE_FLAGS = Object.freeze({
   Transparent: 1 << 6,
   /** geometry_record_index addresses GeometryProductAssetReferenceV1, not GpuGeometryRecord. */
   VirtualGeometry: 1 << 7,
+  /** Material uses an unlit shading profile and never consumes directional lighting. */
+  Unlit: 1 << 12,
   /** Authored row exists; its geometry reference is not currently admitted. */
   GeometryPending: 1 << 14
 } as const);
@@ -36,6 +38,7 @@ export const GPU_INSTANCE_MATERIAL_CLASSIFICATION_MASK =
   GPU_INSTANCE_FLAGS.AlphaTested |
   GPU_INSTANCE_FLAGS.DoubleSided |
   GPU_INSTANCE_FLAGS.Transparent |
+  GPU_INSTANCE_FLAGS.Unlit |
   GPU_INSTANCE_SHADING_BIN_MASK;
 
 /** Bits replaced by an InstanceVisibilityPatch; material routing remains intact. */

@@ -84,6 +84,8 @@ export interface NativeSurfaceFrame {
   readonly routes: readonly NativeSurfaceRoute[];
   /** Demanded Temporal input. Owned by the Aux owner, not by NativeSurface. */
   readonly reactive?: GPUTexture;
+  /** Whether temporal anti-aliasing / reconstruction is active this frame. */
+  readonly temporalActive?: boolean;
   /** Temporal owns production Seed outputs and successful-submit view roles. */
   readonly temporal?: {
     readonly seed: GPUTexture;
@@ -202,6 +204,15 @@ export class NativeSurface {
   // Attachment changes replace bind groups, not the ordered GPU scratch queue.
   // References include submitted retired states until their exact fences settle.
   private readonly accountingHandles = new Map<GPUBuffer | GPUTexture, ResourceHandle>();
+  private readonly settingsData = new ArrayBuffer(NATIVE_SURFACE_SETTINGS_BYTES);
+  private readonly settingsWords = new Uint32Array(this.settingsData);
+  private readonly settingsFloats = new Float32Array(this.settingsData);
+  private readonly shadingViewWords = new Uint32Array(4);
+  private readonly directionalData = new ArrayBuffer(96);
+  private readonly directionalWords = new Uint32Array(this.directionalData);
+  private readonly directionalFloats = new Float32Array(this.directionalData);
+  private readonly routeMaxAlpha = new Float32Array(1);
+  private readonly routeZeroOffset = new Uint32Array(2);
 
   constructor(
     private readonly device: GPUDevice,
@@ -322,7 +333,7 @@ export class NativeSurface {
       (this.neutralEnvironmentTexture === null ? 0 : 8);
     for (const allocation of allocations) {
       total += allocation.width * allocation.height * Number(allocation.ownedHdr !== null) * 8;
-      total += allocation.ownedDirectional ? allocation.width * allocation.height * 16 : 0;
+      total += allocation.ownedDirectional ? allocation.width * allocation.height * 8 : 0;
       total += allocation.resources.reduce((bytes, buffer) => bytes + buffer.size, 0);
     }
     return total + this.tiles.allocatedBytes;
@@ -488,43 +499,50 @@ export class NativeSurface {
           });
         }
       }
-      const data = new ArrayBuffer(NATIVE_SURFACE_SETTINGS_BYTES);
-      const words = new Uint32Array(data);
-      const floats = new Float32Array(data);
+      const words = this.settingsWords;
+      const floats = this.settingsFloats;
+      words.fill(0, 0, 8);
+      words[2] = Number(frame.background === undefined && state.bins.queue === null && state.routes.length > 0);
+      words[3] = Number(frame.temporalActive ?? false);
       words[NATIVE_SURFACE_DEBUG_WORDS.borders] = Number(frame.diagnostic?.borders ?? false);
       words[5] = Number(frame.giDebug ?? false);
       words[NATIVE_SURFACE_DEBUG_WORDS.mode] = frame.diagnostic?.mode ?? 0;
       words[NATIVE_SURFACE_DEBUG_WORDS.source] = frame.diagnostic?.source ?? 0xffffffff;
-      words.set([frame.width, frame.height, frame.frameIndex, frame.generation], 8);
-      floats.set([...frame.cameraPosition, 1], 12);
+      words[8] = frame.width;
+      words[9] = frame.height;
+      words[10] = frame.frameIndex;
+      words[11] = frame.generation;
+      floats[12] = frame.cameraPosition[0];
+      floats[13] = frame.cameraPosition[1];
+      floats[14] = frame.cameraPosition[2];
+      floats[15] = 1;
       for (let index = 0; index < 16; index++) {
         floats[16 + index] = frame.viewMatrix[index]!;
       }
-      this.device.queue.writeBuffer(state.settings, 0, data);
-      this.device.queue.writeBuffer(
-        state.shadingView,
-        0,
-        new Uint32Array([
-          frame.width,
-          frame.height,
-          frame.frameIndex,
-          PHYSICAL_LIGHTING_DIAGNOSTICS[frame.lightingDiagnostic ?? "all"]
-        ])
-      );
+      this.device.queue.writeBuffer(state.settings, 0, this.settingsData);
+      const diagnosticCode = PHYSICAL_LIGHTING_DIAGNOSTICS[frame.lightingDiagnostic ?? "all"];
+      this.shadingViewWords[0] = frame.width;
+      this.shadingViewWords[1] = frame.height;
+      this.shadingViewWords[2] = frame.frameIndex;
+      this.shadingViewWords[3] = diagnosticCode;
+      this.device.queue.writeBuffer(state.shadingView, 0, this.shadingViewWords);
       if (state.allocation.directionalSettings) {
-        const directionalData = new ArrayBuffer(96);
-        new Uint32Array(directionalData).set([
-          frame.width, frame.height, frame.frameIndex,
-          PHYSICAL_LIGHTING_DIAGNOSTICS[frame.lightingDiagnostic ?? "all"]
-        ]);
-        new Float32Array(directionalData).set(frame.cameraPosition, 4);
-        this.device.queue.writeBuffer(state.allocation.directionalSettings, 0, directionalData);
+        this.directionalWords[0] = frame.width;
+        this.directionalWords[1] = frame.height;
+        this.directionalWords[2] = frame.frameIndex;
+        this.directionalWords[3] = diagnosticCode;
+        this.directionalFloats[4] = frame.cameraPosition[0];
+        this.directionalFloats[5] = frame.cameraPosition[1];
+        this.directionalFloats[6] = frame.cameraPosition[2];
+        this.directionalFloats[7] = 0;
+        this.device.queue.writeBuffer(state.allocation.directionalSettings, 0, this.directionalData);
       }
       state.routes.forEach((route, index) => {
         if (frame.reflections) {
-          this.device.queue.writeBuffer(route.constants, 12, new Float32Array([frame.reflections.maxAlpha]));
+          this.routeMaxAlpha[0] = frame.reflections.maxAlpha;
+          this.device.queue.writeBuffer(route.constants, 12, this.routeMaxAlpha);
         }
-        this.device.queue.writeBuffer(route.constants, 4, new Uint32Array([0, 0]));
+        this.device.queue.writeBuffer(route.constants, 4, this.routeZeroOffset);
         const values = frame.routes[index]!.frameInputs;
         this.device.queue.writeBuffer(route.inputs, 0, values);
       });
@@ -547,7 +565,7 @@ export class NativeSurface {
 
   private validate(frame: NativeSurfaceFrame): void {
     if (frame.directional && (
-      frame.directional.format !== "rgba32float" || frame.directional.width !== frame.width ||
+      frame.directional.format !== "rgba16float" || frame.directional.width !== frame.width ||
       frame.directional.height !== frame.height || frame.directional.depthOrArrayLayers !== 1 ||
       (frame.directional.usage & GPUTextureUsage.TEXTURE_BINDING) === 0
     )) {
@@ -962,10 +980,10 @@ export class NativeSurface {
         ownedDirectional = this.device.createTexture({
           label: "NativeSurface/opaque directional product",
           size: [frame.width, frame.height],
-          format: "rgba32float",
+          format: "rgba16float",
           usage: GPUTextureUsage.STORAGE_BINDING | GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_SRC
         });
-        this.track(ownedDirectional, "texture", frame.width * frame.height * 16);
+        this.track(ownedDirectional, "texture", frame.width * frame.height * 8);
       }
       const directional = frame.directional ?? ownedDirectional;
       hdr =
@@ -1193,7 +1211,7 @@ export class NativeSurface {
         state.width,
         state.height
       ]);
-    } else {
+    } else if (state.bins.queue !== null || state.routes.length === 0) {
       attachments.push({
         view: createNativeTextureView(target),
         loadOp: "clear",

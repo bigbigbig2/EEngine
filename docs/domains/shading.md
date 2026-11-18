@@ -88,7 +88,7 @@ SSSR的air specialization只对真实receiver→hit段消费原LUT，miss仍使�
 
 旧 LightClusterPass、cluster-centric kernels、16B metadata/CAS/private256、legacy lighting_direct 和不可达的 PackedTransparentOitPass/wrapper 已删除；透明当前 producer 见下文 Native Forward Transparency。GpuFrameCounters schema29 封存旧 local-light 槽位，追加 finalized header 的按需采样复制，不能把这些字段解释为 BRDF evaluations 或真实 DRAM traffic。
 
-生产Native使用完整Final Pixel profile。`OpaqueDirectionalLightPass`在最终Visibility与VSM内容发布后，为opaque Physical Sun消费者生产当帧全率RGBA32float：RGB原太阳/云incident，A原f32 VSM；背景/无效中性，阴影关闭时A为1。Surface流式恢复材质属性并消费该光照，保留BRDF/微遮挡、Seed及唯一HDR写入，不内联opaque VSM/太阳LUT查询，也没有Sun continuation/第二HDR。透明沿自身位置查询VSM并直接采样原太阳LUT，不消费屏幕产品。旧太阳buffer复制已退休；FrameGraph拥有产品寿命，无新submit。
+生产 Native 使用完整 Final Pixel profile。V6 M2 检查点里，`OpaqueDirectionalLightPass` 在最终 Visibility 与 VSM 发布后为不透明 Physical Sun 消费者写全率 `rgba16float`（8 B/像素）：RGB 为太阳/云入射光，A 为 VSM 可见度。背景、无效赢家以及非诊断 Unlit 写 `(0,0,0,1)`。Surface 恢复材质属性并消费该光照，保留 BRDF、微遮挡、Seed 与唯一 HDR 写入，不内联不透明 VSM／太阳 LUT 查询。透明按自身位置查询 VSM／太阳 LUT，不消费屏幕方向光，也不读取不透明 XeGTAO 产品。FrameGraph 管理方向光产品寿命，无新增 submit。实际实现边界和未通过的验证见 [V6 M2 执行记录](../implementation/eengine-v6-m2-native-surface-directional-vt-execution-2026-11.md)。
 
 ## 直接消费者与边界
 

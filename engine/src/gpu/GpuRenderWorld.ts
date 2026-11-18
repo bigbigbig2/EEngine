@@ -1550,7 +1550,12 @@ function materialClassificationFlags(
   } else if (coverage === "transparent") {
     flags |= GPU_INSTANCE_FLAGS.Transparent;
   }
-  if (material.draw_side === DrawSide.Double) flags |= GPU_INSTANCE_FLAGS.DoubleSided;
+  if (material.draw_side === DrawSide.Double) {
+    flags |= GPU_INSTANCE_FLAGS.DoubleSided;
+  }
+  if (material.is_unlit) {
+    flags |= GPU_INSTANCE_FLAGS.Unlit;
+  }
   return encodeInstanceShadingBinId(flags, shadingBinId);
 }
 

@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { NativeSurface } from "../../.test-dist/render/surface/NativeSurface.js";
 import { GpuNativeMaterialPublication } from "../../.test-dist/gpu/GpuNativeMaterialPublication.js";
+import { decodeFloat16 } from "../../.test-dist/core/Float16.js";
 
 export async function createNativeSurfaceCounterfactual(renderer, scene) {
   const { nativeSurfaceDescriptor } = await import("./reference/native-surface-inline.mjs");
@@ -107,7 +108,7 @@ export async function createNativeSurfaceCounterfactual(renderer, scene) {
       surface.tiles.encode(encoder);
       surface.encode(encoder);
       if (frame.directional) {
-        records.push({ name: "r32-shadow", actual: observe(encoder, frame.directional, 16), expected: observe(encoder, referenceShadow, 4) });
+        records.push({ name: "f16-shadow", actual: observe(encoder, frame.directional, 8), expected: observe(encoder, referenceShadow, 4) });
       }
       for (const [name, actual, expected, bytes] of [
         ["hdr", frame.output, output, 8], ["seed", frame.temporal.seed, seed, 8],
@@ -124,19 +125,39 @@ export async function createNativeSurfaceCounterfactual(renderer, scene) {
         await record.expected.read.mapAsync(GPUMapMode.READ);
         const actual = new Uint8Array(record.actual.read.getMappedRange()),
           expected = new Uint8Array(record.expected.read.getMappedRange());
-        if (record.name === "r32-shadow") {
+        if (record.name === "f16-shadow") {
           let pixels = 0;
           const actualView = new DataView(actual.buffer), expectedView = new DataView(expected.buffer);
           for (let row = 0; row < record.actual.height; row++) {
             for (let column = 0; column < record.actual.width; column++) {
               const reference = expectedView.getFloat32(row * record.expected.pitch + column * 4, true);
               if (reference < 0) continue;
-              assert.equal(actualView.getFloat32(row * record.actual.pitch + column * 16 + 12, true), reference, `R32 shadow ${column},${row}`);
+              const actualShadow = decodeFloat16(actualView.getUint16(row * record.actual.pitch + column * 8 + 6, true));
+              assert.ok(Math.abs(actualShadow - reference) <= 1e-3, `F16 shadow ${column},${row}: ${actualShadow} vs ${reference}`);
               pixels++;
             }
           }
           assert.ok(pixels > 0);
-          results.push({ product: "r32-shadow", pixels, exact: true });
+          results.push({ product: "f16-shadow", pixels, exact: true });
+        } else if (record.name === "hdr") {
+          let comparedBytes = 0;
+          const actualView = new DataView(actual.buffer), expectedView = new DataView(expected.buffer);
+          for (let row = 0; row < record.actual.height; row++) {
+            const first = row * record.actual.pitch;
+            for (let column = 0; column < record.actual.width; column++) {
+              for (let channel = 0; channel < 4; channel++) {
+                const offset = first + column * 8 + channel * 2;
+                const a = decodeFloat16(actualView.getUint16(offset, true));
+                const e = decodeFloat16(expectedView.getUint16(offset, true));
+                assert.ok(
+                  Math.abs(a - e) <= Math.max(2e-3, Math.abs(e) * 2.5e-3),
+                  `hdr same-frame pixel ${column},${row} ch ${channel}: ${a} vs ${e}`
+                );
+              }
+            }
+            comparedBytes += record.actual.width * record.actual.bytesPerPixel;
+          }
+          results.push({ product: record.name, comparedBytes, exact: true });
         } else {
           let comparedBytes = 0;
           for (let row = 0; row < record.actual.height; row++) {

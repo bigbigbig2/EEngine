@@ -11,6 +11,23 @@
 
 export const oracles = Object.freeze([
   Object.freeze({
+    name: "m2-surface-directional-vt",
+    file: "engine/tests/oracle/m2-surface-directional-vt-gpu.mjs",
+    url: "/engine/tests/oracle/m2-surface-directional-vt-gpu.mjs",
+    entry: "runM2SurfaceDirectionalVtGpu",
+    requiredFeatures: ["float32-blendable", "texture-compression-bc", "texture-formats-tier1"],
+    requiredLimits: { maxStorageBuffersPerShaderStage: 16 },
+    allowPrefixes: [
+      "engine/src/assets/web-cook/wasm/vendor/",
+      "engine/src/assets/codec/vendor/",
+      "engine/src/render/assets/",
+      ".local/extreme-web-asset/"
+    ],
+    timeoutMs: 180000,
+    description:
+      "V6 M2 rgba16float single-write directional + Unlit early-out + VSM 5-to-9/4-tap, NativeSurface tangent/coat DCE + wg_cache_cluster, VT 4-word mip + native_vt_record_hit + tiered sampling, and Transparency + XeGTAO coexistence."
+  }),
+  Object.freeze({
     name: "m3-virtual-geometry-culling",
     file: "engine/tests/oracle/m3-virtual-geometry-culling-gpu.mjs",
     url: "/engine/tests/oracle/m3-virtual-geometry-culling-gpu.mjs",

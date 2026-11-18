@@ -26,8 +26,8 @@ export async function runVirtualTextureDebugGpu(device) {
   const tableView = table.createView({ dimension: "2d-array" });
   const sampler = device.createSampler({ minFilter: "linear", magFilter: "linear" });
   const constants = buffer(112, GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST);
-  const mipData = new Float32Array(28);
-  for (let mip = 0; mip < 4; mip++) mipData.set([512 >> mip, 512 >> mip, Math.ceil((512 >> mip) / 128), mip === 0 ? 0 : mip === 1 ? 16 : 20, 0, 0, 0], mip * 7);
+  const mipData = new Float32Array(16);
+  for (let mip = 0; mip < 4; mip++) mipData.set([512 >> mip, 512 >> mip, mip === 0 ? 0 : mip === 1 ? 16 : 20, 0], mip * 4);
   device.queue.writeBuffer(constants, 0, mipData);
   const settings = buffer(32, GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST);
   const output = buffer(32, GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_SRC | GPUBufferUsage.COPY_DST);

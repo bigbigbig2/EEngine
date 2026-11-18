@@ -5,7 +5,7 @@ export const VT_PAGE_CAPACITY = 1_048_576;
 export const VT_TABLE_WIDTH = 1024;
 export const VT_FEEDBACK_CAPACITY = 65_536;
 export const VT_FEEDBACK_HEADER_WORDS = 16;
-export const VT_MIP_WORDS = 7;
+export const VT_MIP_WORDS = 4;
 /** Schema4 logical dimensions reach 65536: log2(65536) + 1. */
 export const VT_MAX_MIP_LEVELS = 17;
 export const VT_FEEDBACK_MAILBOX_WORDS = 256;

@@ -1077,7 +1077,8 @@ function compileSceneGraph(
   }
   const nativeLightingEntries = (
     frame: SceneFrameBindings,
-    resources: { get(id: ResourceId): unknown }
+    resources: { get(id: ResourceId): unknown },
+    options?: { readonly includeAo?: boolean }
   ): GPUBindGroupEntry[] => {
     const entries: GPUBindGroupEntry[] = [];
     if (request.kind !== "scene") {
@@ -1113,7 +1114,7 @@ function compileSceneGraph(
                     : frame.environment!.ibl!.sampler
               }
             ]),
-        ...(directionalAo === undefined
+        ...(directionalAo === undefined || options?.includeAo === false
           ? []
           : [{ binding: 11, resource: resolveTextureView(resources.get(directionalAo)) }]),
         ...owners.surface.neutralLightingEntries.map((entry) => {
@@ -1189,6 +1190,7 @@ function compileSceneGraph(
         visibility: texture(result.frame.visibilityKey),
         depth: frame.depth.gpu_texture,
         reactive: texture(reactive),
+        temporalActive: frameTemporalPolicy(request) !== "bypass",
         temporal: {
           seed: texture(seed),
           identity: texture(identity),
@@ -1204,25 +1206,35 @@ function compileSceneGraph(
   };
   if (plan.products.includes("opaque-directional")) {
     let directionalSettings = -1;
+    const directionalValues = new ArrayBuffer(96);
+    const directionalUints = new Uint32Array(directionalValues);
+    const directionalFloats = new Float32Array(directionalValues);
     const producer = graph.withStage("surface", "OpaqueDirectionalLight", () =>
       graph.add("Opaque directional/position-only resolve", nativeFrame, (data, resources, context) => {
         const frame = data.bindings;
         const settings = resources.get(directionalSettings) as GPUBuffer;
-        const values = new ArrayBuffer(96);
-        new Uint32Array(values).set([
-          request.internalWidth, request.internalHeight, frame.frameIndex,
-          PHYSICAL_LIGHTING_DIAGNOSTICS[frame.view.environment.scene.physical_environment.lightingDiagnostic]
-        ]);
-        new Float32Array(values).set([
-          frame.camera.worldMatrix[12]!, frame.camera.worldMatrix[13]!, frame.camera.worldMatrix[14]!
-        ], 4);
+        directionalUints[0] = request.internalWidth;
+        directionalUints[1] = request.internalHeight;
+        directionalUints[2] = frame.frameIndex;
+        directionalUints[3] =
+          PHYSICAL_LIGHTING_DIAGNOSTICS[frame.view.environment.scene.physical_environment.lightingDiagnostic];
+        directionalFloats[4] = frame.camera.worldMatrix[12]!;
+        directionalFloats[5] = frame.camera.worldMatrix[13]!;
+        directionalFloats[6] = frame.camera.worldMatrix[14]!;
+        directionalFloats[7] = 0;
         const command = context.encoder as GPUCommandContext;
-        command.device.queue.writeBuffer(settings, 0, values);
+        command.device.queue.writeBuffer(settings, 0, directionalValues);
         const output = resources.get(directional!) as GPUTexture & { gpu_texture?: GPUTexture };
         const visibility = resources.get(result.frame.visibilityKey) as GPUTexture & { gpu_texture?: GPUTexture };
         const publication = frame.runtime.nativeMaterials!.publication;
-        const profile = publication.bins.map((bin) => publication.descriptor(bin.programIndex).opaqueDirectional)
-          .find((candidate) => candidate !== undefined);
+        let profile: NonNullable<import("../../gpu/AppearanceProgramRegistry.js").AppearanceProgramDescriptor["opaqueDirectional"]> | undefined;
+        for (let index = 0; index < publication.bins.length; index++) {
+          const candidate = publication.descriptor(publication.bins[index]!.programIndex).opaqueDirectional;
+          if (candidate !== undefined) {
+            profile = candidate;
+            break;
+          }
+        }
         if (!profile) {
           throw new Error("Opaque directional demand requires a complete native publication profile");
         }
@@ -1255,7 +1267,7 @@ function compileSceneGraph(
       kind: "transient_texture",
       width: request.internalWidth,
       height: request.internalHeight,
-      format: "rgba32float",
+      format: "rgba16float",
       domain: "internal-full",
       usage: GPUTextureUsage.STORAGE_BINDING | GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_SRC
     });
@@ -1549,7 +1561,9 @@ function compileSceneGraph(
           const value = resources.get(id) as GPUTexture & { gpu_texture?: GPUTexture };
           return value.gpu_texture ?? value;
         };
-        const entries = nativeLightingEntries(frame, resources).filter((entry) => ![11, 14, 20].includes(entry.binding));
+        const entries = nativeLightingEntries(frame, resources, { includeAo: false }).filter(
+          (entry) => ![11, 14, 20].includes(entry.binding)
+        );
         if (request.clouds) {
           entries.splice(0, entries.length, ...entries.filter((e) => e.binding < 21));
           entries.push(

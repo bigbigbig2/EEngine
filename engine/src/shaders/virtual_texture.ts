@@ -12,7 +12,8 @@ import { NATIVE_SURFACE_DEBUG_MODE, NATIVE_SURFACE_DEBUG_SIGNAL } from "../debug
  * dual-mip interpolation. Explicit source gradients, NPOT integer mip records
  * and a complete protected tail replace GL derivatives/POT/bindless assumptions.
  * Notices and unchanged donor source: tests/oracle/reference/vt/. */
-export function virtualTextureSampleWgsl(diagnostic = false): string {
+export function virtualTextureSampleWgsl(diagnostic = false, surfaceFast = false): string {
+  const useFastSurface = surfaceFast && !diagnostic;
   return /* wgsl */ `
 ${
   diagnostic
@@ -20,7 +21,7 @@ ${
 var<private> native_vt_debug_edge: bool = false;
 fn native_vt_debug_capture(material: u32, metadata: u32) -> bool {
   let selected = settings.source_payload.w;
-  return native_vt_debug_value < 0.0 && (selected == 0xffffffffu || native_vt_u32(material, metadata + 3u) == selected);
+  return native_vt_debug_value < 0.0 && (selected == 0xffffffffu || u32(native_material_constant(material, metadata + 2u)) == selected);
 }
 fn native_vt_debug_hit(wanted: u32, lambda: f32, a: NativeVtLookup, b: NativeVtLookup, blend: f32) -> f32 {
   if a.generation == 0u || (blend > 0.0 && b.generation == 0u) { return ${NATIVE_SURFACE_DEBUG_SIGNAL.invalid}.0; }
@@ -37,6 +38,7 @@ fn native_vt_debug_hit(wanted: u32, lambda: f32, a: NativeVtLookup, b: NativeVtL
 `
     : ""
 }
+${useFastSurface ? "var<private> native_vt_pixel: vec2u;" : ""}
 struct NativeVtLookup {
   slot: u32,
   generation: u32,
@@ -53,9 +55,8 @@ struct NativeVtCoord {
   pmax: f32,
   pmin: f32,
 }
-fn native_vt_u32(base: u32, at: u32) -> u32 {
-  return u32(native_material_constant(base, at)) |
-    (u32(native_material_constant(base, at + 1u)) << 16u);
+fn native_vt_origin(packed: u32) -> vec2f {
+  return vec2f(f32(packed & 255u), f32(packed >> 8u));
 }
 fn native_vt_page_at(
   material: u32,
@@ -66,10 +67,10 @@ fn native_vt_page_at(
 ) -> vec2u {
   let at = metadata + level * ${VT_MIP_WORDS}u;
   let extent = vec2f(native_material_constant(material, at), native_material_constant(material, at + 1u));
-  let grid_width = u32(native_material_constant(material, at + 2u));
-  let tile = min(vec2u(floor(uv * extent / 128.0)), vec2u(ceil(extent / 128.0)) - 1u);
-  let base = native_vt_u32(material, at + 3u);
-  let page = base + select(tile.y * grid_width + tile.x, 0u, level >= tail);
+  let grid_dims = (vec2u(extent) + vec2u(127u)) >> vec2u(7u);
+  let tile = min(vec2u(floor(uv * extent * (1.0 / 128.0))), grid_dims - vec2u(1u));
+  let base = u32(native_material_constant(material, at + 2u));
+  let page = base + select(tile.y * grid_dims.x + tile.x, 0u, level >= tail);
   return vec2u(page, at);
 }
 fn native_vt_build_lookup(
@@ -83,11 +84,9 @@ fn native_vt_build_lookup(
   uv: vec2f
 ) -> NativeVtLookup {
   let extent = vec2f(native_material_constant(material, at), native_material_constant(material, at + 1u));
-  let tile = min(vec2u(floor(uv * extent / 128.0)), vec2u(ceil(extent / 128.0)) - 1u);
-  let origin = vec2f(
-    native_material_constant(material, at + 5u),
-    native_material_constant(material, at + 6u)
-  );
+  let grid_dims = (vec2u(extent) + vec2u(127u)) >> vec2u(7u);
+  let tile = min(vec2u(floor(uv * extent * (1.0 / 128.0))), grid_dims - vec2u(1u));
+  let origin = native_vt_origin(u32(native_material_constant(material, at + 3u)));
   let local = uv * extent - select(vec2f(tile) * 128.0, vec2f(0.0), level >= tail) + origin + 8.0;
   return NativeVtLookup(slot, generation, level, page, local, extent);
 }
@@ -105,11 +104,11 @@ fn native_vt_lookup(
     native_material_constant(material, target_at),
     native_material_constant(material, target_at + 1u)
   );
-  let target_grid_width = u32(native_material_constant(material, target_at + 2u));
-  let target_tile = min(vec2u(floor(uv * target_extent / 128.0)), vec2u(ceil(target_extent / 128.0)) - 1u);
-  let target_base = native_vt_u32(material, target_at + 3u);
-  let target_page = target_base + select(target_tile.y * target_grid_width + target_tile.x, 0u, target_level >= tail);
-  native_vt_record(target_page, 1u);
+  let target_grid = (vec2u(target_extent) + vec2u(127u)) >> vec2u(7u);
+  let target_tile = min(vec2u(floor(uv * target_extent * (1.0 / 128.0))), target_grid - vec2u(1u));
+  let target_base = u32(native_material_constant(material, target_at + 2u));
+  let target_page = target_base + select(target_tile.y * target_grid.x + target_tile.x, 0u, target_level >= tail);
+  ${useFastSurface ? "" : "native_vt_record(target_page, 1u);"}
   let entry = textureLoad(
     table,
     vec2i(i32(target_page % ${VT_TABLE_WIDTH}u), i32(target_page / ${VT_TABLE_WIDTH}u)),
@@ -121,18 +120,17 @@ fn native_vt_lookup(
     let effective_level = (entry.y >> 24u) & 0x7fu;
     let generation = entry.y & 0x00ffffffu;
     if target_level >= tail || effective_level == target_level {
-      native_vt_record(target_page, 2u);
-      let origin = vec2f(
-        native_material_constant(material, target_at + 5u),
-        native_material_constant(material, target_at + 6u)
-      );
+      ${useFastSurface ? "native_vt_record_hit(target_page);" : "native_vt_record(target_page, 2u);"}
+      let origin = native_vt_origin(u32(native_material_constant(material, target_at + 3u)));
       let local = uv * target_extent - select(vec2f(target_tile) * 128.0, vec2f(0.0), target_level >= tail) + origin + 8.0;
       return NativeVtLookup(entry.x, generation, target_level, target_page, local, target_extent);
     }
+    ${useFastSurface ? "native_vt_record(target_page, 1u);" : ""}
     let used_info = native_vt_page_at(material, metadata, tail, effective_level, uv);
     native_vt_record(used_info.x, 2u);
     return native_vt_build_lookup(material, used_info.y, effective_level, tail, used_info.x, entry.x, generation, uv);
   }
+  ${useFastSurface ? "native_vt_record(target_page, 1u);" : ""}
   if target_level >= tail {
     return NativeVtLookup(0u, 0u, target_level, 0u, vec2f(0.0), vec2f(1.0));
   }
@@ -275,6 +273,127 @@ ${diagnostic ? `  if capture { native_vt_debug_value = native_vt_debug_hit(first
   if a.page == b.page && a.level == b.level { return color; }
   return mix(color, native_vt_physical(atlas, filtering, b, coord.dx, coord.dy, true), blend);
 }
+${
+  useFastSurface
+    ? `fn native_vt_ign(pixel: vec2u, frame: u32) -> f32 {
+  let xy = vec2f(pixel) + 5.588238 * f32(frame & 63u);
+  return fract(52.9829189 * fract(0.06711056 * xy.x + 0.00583715 * xy.y));
+}
+fn native_vt_sample_data_coord(
+  table: texture_2d_array<u32>,
+  atlas: texture_2d_array<f32>,
+  filtering: sampler,
+  material: u32,
+  metadata: u32,
+  levels: u32,
+  tail: u32,
+  linear: bool,
+  max_aniso: f32,
+  coord: NativeVtCoord
+) -> vec4f {
+  let anisotropy = select(
+    1.0,
+    min(ceil(coord.pmax / max(coord.pmin, 1e-30)), max_aniso),
+    linear && max_aniso > 1.0
+  );
+  let lambda = clamp(0.5 * log2(max(coord.pmax / max(anisotropy, 1.0), 1e-30)), 0.0, f32(levels - 1u));
+  if (!linear) {
+    let hit = native_vt_lookup(table, material, metadata, levels, tail, u32(floor(lambda + 0.5)), coord.uv);
+    return native_vt_physical(atlas, filtering, hit, coord.dx, coord.dy, false);
+  }
+  if (settings.source.w != 0u) {
+    let dither = native_vt_ign(native_vt_pixel, settings.dimensions.z) - 0.5;
+    let level = u32(clamp(floor(lambda + 0.5 + dither), 0.0, f32(levels - 1u)));
+    let hit = native_vt_lookup(table, material, metadata, levels, tail, level, coord.uv);
+    return native_vt_physical(atlas, filtering, hit, coord.dx, coord.dy, true);
+  }
+  let base_level = u32(floor(lambda));
+  let blend = fract(lambda);
+  if (base_level + 1u >= levels || base_level >= 3u || blend <= 0.125 || blend >= 0.875) {
+    let level = min(levels - 1u, select(base_level, base_level + 1u, blend >= 0.875));
+    let hit = native_vt_lookup(table, material, metadata, levels, tail, level, coord.uv);
+    return native_vt_physical(atlas, filtering, hit, coord.dx, coord.dy, true);
+  }
+  let a = native_vt_lookup(table, material, metadata, levels, tail, base_level, coord.uv);
+  let color = native_vt_physical(atlas, filtering, a, coord.dx, coord.dy, true);
+  let b = native_vt_lookup(table, material, metadata, levels, tail, base_level + 1u, coord.uv);
+  if (a.page == b.page && a.level == b.level) {
+    return color;
+  }
+  return mix(color, native_vt_physical(atlas, filtering, b, coord.dx, coord.dy, true), blend);
+}
+fn native_vt_sample_color_coord(
+  table: texture_2d_array<u32>,
+  atlas: texture_2d_array<f32>,
+  filtering: sampler,
+  material: u32,
+  metadata: u32,
+  levels: u32,
+  tail: u32,
+  linear: bool,
+  max_aniso: f32,
+  coord: NativeVtCoord
+) -> vec4f {
+  let anisotropy = select(
+    1.0,
+    min(ceil(coord.pmax / max(coord.pmin, 1e-30)), max_aniso),
+    linear && max_aniso > 1.0
+  );
+  let lambda = clamp(0.5 * log2(max(coord.pmax / max(anisotropy, 1.0), 1e-30)), 0.0, f32(levels - 1u));
+  if (!linear) {
+    let hit = native_vt_lookup(table, material, metadata, levels, tail, u32(floor(lambda + 0.5)), coord.uv);
+    return native_vt_physical(atlas, filtering, hit, coord.dx, coord.dy, false);
+  }
+  if (settings.source.w != 0u && lambda >= 2.0) {
+    let dither = native_vt_ign(native_vt_pixel, settings.dimensions.z) - 0.5;
+    let level = u32(clamp(floor(lambda + 0.5 + dither), 0.0, f32(levels - 1u)));
+    let hit = native_vt_lookup(table, material, metadata, levels, tail, level, coord.uv);
+    return native_vt_physical(atlas, filtering, hit, coord.dx, coord.dy, true);
+  }
+  let first = u32(floor(lambda));
+  let blend = fract(lambda);
+  if (first + 1u >= levels || blend <= 0.03125 || blend >= 0.96875) {
+    let level = min(levels - 1u, select(first, first + 1u, blend >= 0.96875));
+    let hit = native_vt_lookup(table, material, metadata, levels, tail, level, coord.uv);
+    return native_vt_physical(atlas, filtering, hit, coord.dx, coord.dy, true);
+  }
+  let a = native_vt_lookup(table, material, metadata, levels, tail, first, coord.uv);
+  let color = native_vt_physical(atlas, filtering, a, coord.dx, coord.dy, true);
+  let b = native_vt_lookup(table, material, metadata, levels, tail, first + 1u, coord.uv);
+  if (a.page == b.page && a.level == b.level) {
+    return color;
+  }
+  return mix(color, native_vt_physical(atlas, filtering, b, coord.dx, coord.dy, true), blend);
+}`
+    : `fn native_vt_sample_data_coord(
+  table: texture_2d_array<u32>,
+  atlas: texture_2d_array<f32>,
+  filtering: sampler,
+  material: u32,
+  metadata: u32,
+  levels: u32,
+  tail: u32,
+  linear: bool,
+  max_aniso: f32,
+  coord: NativeVtCoord
+) -> vec4f {
+  return native_vt_sample_coord(table, atlas, filtering, material, metadata, levels, tail, linear, max_aniso, coord);
+}
+fn native_vt_sample_color_coord(
+  table: texture_2d_array<u32>,
+  atlas: texture_2d_array<f32>,
+  filtering: sampler,
+  material: u32,
+  metadata: u32,
+  levels: u32,
+  tail: u32,
+  linear: bool,
+  max_aniso: f32,
+  coord: NativeVtCoord
+) -> vec4f {
+  return native_vt_sample_coord(table, atlas, filtering, material, metadata, levels, tail, linear, max_aniso, coord);
+}`
+}
 `;
 }
 
@@ -292,7 +411,7 @@ var<workgroup> native_vt_mailbox: array<atomic<u32>, ${VT_FEEDBACK_MAILBOX_WORDS
 fn native_vt_record(page: u32, kind: u32) {
   // Reject out-of-domain IDs before forming a nonzero, nonwrapping key.
   if !native_vt_feedback_active || page >= ${VT_PAGE_CAPACITY}u { return; }
-  let key = page * 4u + select(1u, 2u, kind == 2u) + select(0u, 2u, kind == 1u && native_vt_important);
+  let key = page * 8u + select(1u, 3u, kind == 2u) + select(0u, 1u, kind == 1u && native_vt_important);
   let bucket = (page ^ (page >> 8u) ^ (page >> 16u)) & 127u;
   let cell = bucket * 2u + select(0u, 1u, kind == 2u);
   if atomicExchange(&native_vt_mailbox[cell], key) == key { return; }
@@ -312,6 +431,40 @@ fn native_vt_record(page: u32, kind: u32) {
   // skip the contended RMW; racing first writers still merge without loss.
   if (atomicLoad(&native_vt_feedback[bits + word]) & mask) != 0u { return; }
   if (atomicOr(&native_vt_feedback[bits + word], mask) & mask) != 0u { return; }
+  let union_offset = atomicLoad(&native_vt_feedback[8u]);
+  if (atomicOr(&native_vt_feedback[union_offset + word], mask) & mask) != 0u { return; }
+  let at = atomicAdd(&native_vt_feedback[4u], 1u);
+  if at < atomicLoad(&native_vt_feedback[3u]) {
+    atomicStore(&native_vt_feedback[atomicLoad(&native_vt_feedback[9u]) + at], page);
+  } else {
+    atomicStore(&native_vt_feedback[5u], 1u);
+  }
+}
+fn native_vt_record_hit(page: u32) {
+  if !native_vt_feedback_active || page >= ${VT_PAGE_CAPACITY}u { return; }
+  let key = page * 8u + select(4u, 5u, native_vt_important);
+  let cell = ((page ^ (page >> 8u) ^ (page >> 16u)) & 127u) * 2u;
+  let previous = atomicExchange(&native_vt_mailbox[cell], key);
+  if previous == key || previous == page * 8u + 5u { return; }
+  if atomicLoad(&native_vt_feedback[0u]) == 0u || page >= atomicLoad(&native_vt_feedback[1u]) { return; }
+  let word = page >> 5u;
+  let mask = 1u << (page & 31u);
+  if native_vt_important && atomicLoad(&native_vt_feedback[11u]) != 0u {
+    let priority = atomicLoad(&native_vt_feedback[10u]) + word;
+    if (atomicLoad(&native_vt_feedback[priority]) & mask) == 0u {
+      atomicOr(&native_vt_feedback[priority], mask);
+    }
+  }
+  let wanted_bits = atomicLoad(&native_vt_feedback[6u]) + word;
+  let used_bits = atomicLoad(&native_vt_feedback[7u]) + word;
+  var added = false;
+  if (atomicLoad(&native_vt_feedback[wanted_bits]) & mask) == 0u {
+    added = (atomicOr(&native_vt_feedback[wanted_bits], mask) & mask) == 0u;
+  }
+  if (atomicLoad(&native_vt_feedback[used_bits]) & mask) == 0u {
+    added = ((atomicOr(&native_vt_feedback[used_bits], mask) & mask) == 0u) || added;
+  }
+  if !added { return; }
   let union_offset = atomicLoad(&native_vt_feedback[8u]);
   if (atomicOr(&native_vt_feedback[union_offset + word], mask) & mask) != 0u { return; }
   let at = atomicAdd(&native_vt_feedback[4u], 1u);
@@ -353,6 +506,10 @@ fn native_vt_record(page: u32, kind: u32) {
   } else {
     atomicStore(&native_vt_feedback[5u], 1u);
   }
+}
+fn native_vt_record_hit(page: u32) {
+  native_vt_record(page, 1u);
+  native_vt_record(page, 2u);
 }
 `;
 

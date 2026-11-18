@@ -33,10 +33,17 @@ export function nativeSurfacePhysicalSunWgsl(shadowed: boolean, clouds = false, 
     return /* wgsl */ `
 ${atmosphereRuntimeWgsl().split("fn atmosphere_sqrt_safe")[0]}
 @group(1) @binding(12) var<uniform> native_physical_sun: PhysicalEnvironmentParameters;
-fn native_surface_product_sun(response: DirectPhysicalResponse, pixel: vec2u, micro_visibility: f32) -> vec3f {
+fn native_surface_product_sun(
+  product: vec4f,
+  geometry: SurfaceGeometry,
+  material: StandardMaterial,
+  occlusion: NativeSurfaceOcclusion
+) -> vec3f {
+  if (product.a <= 0.0 || all(product.rgb == vec3f(0.0))) { return vec3f(0.0); }
+  let sun_direction = normalize(native_physical_sun.sun_direction_world);
+  let response = prepare_direct_physical(sun_direction, geometry, material);
   if (!direct_physical_can_contribute(response)) { return vec3f(0.0); }
-  let product = textureLoad(opaque_directional, vec2i(pixel), 0);
-  if (product.a <= 0.0) { return vec3f(0.0); }
+  let micro_visibility = native_micro_visibility(sun_direction, occlusion);
   var reflected: ReflectedLight;
   apply_direct_physical(product.rgb * native_light_visibility(product.a, micro_visibility), response, &reflected);
   return reflected.diffuse + reflected.specular;

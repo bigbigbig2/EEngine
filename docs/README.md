@@ -14,7 +14,7 @@ verifies:
 ## 架构与模块
 
 - [Native Shading 架构母稿](architecture/native-shading.md)：全局架构不变量。
-- **V6 全引擎极致性能重构（当前活跃模块 M3）**：[M3 虚拟几何 GPU 剔除与单遍执行收敛设计](design/eengine-v6-m3-virtual-geometry-gpu-culling-2026-11.md) / [M3 执行计划](implementation/eengine-v6-m3-virtual-geometry-gpu-culling-execution-2026-11.md)（已完成 M1 追溯：[M1 设计](design/eengine-v6-m1-native-temporal-post-sky-2026-11.md) / [M1 执行记录](implementation/eengine-v6-m1-native-temporal-post-sky-execution-2026-11.md)）。按 `M1（已完成：Native 1.0 单 Pass TAA + Seed 压缩/内联分类 + 终端融合 + 晴空分帧）→ M3（当前活跃：VG GPU-Driven 锥体/微三角剔除与多域执行收敛）→ M4（VT 多页流式 + VSM 精确失效）→ M2（NativeSurface 单次解包与光影快路径）→ M5（SSSR/Weather/AO 分档）→ M6（冷启动与瞬态池回收）` 分模块推进；后续模块启动时再按当时源码细设计，详细单元与验证状态只读对应执行计划。
+- **V6 全引擎极致性能重构**：见下方 [V6 接手入口](#v6-接手入口)。这是性能分支路线，不是 `master` 上的 GI V3 M1–M6。
 - B++ 分频渲染（停止，历史研究）：[设计](design/EEngine_Bpp_Frequency_Decoupled_Architecture_2026-11-16.md) / [执行与恢复记录](implementation/EEngine_Bpp_Implementation_Plan_2026-11-16.md#production-recovery) / [历史 Product 与 Work ABI](contracts/bpp-product-work-abi.md)。恢复分支以`ceb18015`稳定生产链为依据，完整研究由`backup/bpp-e48c812f`保留；不继续M1～M5或Software VRS。
 - 全量架构重构路线（终止，历史研究）：[设计](design/eengine-final-architecture-reconstruction-design-2026-11.md) / [Phase1失败、实验与稳定链恢复记录](design/eengine-final-architecture-reconstruction-execution-plan-2026-11.md#phase1-terminated-restoration)。用户终止Phase1，Phase2～7不推进；恢复`fa3879ee`的实例/NativeSurface/方向光/SSSR生产链，保留Phase0资源账本和独立森林遍历改进，不保留World/View或128B热表试验链。
 - 原生比例 1.0 性能重构：[设计](design/eengine-native-scale1-performance-reconstruction-2026-11.md) / [执行计划](implementation/eengine-native-scale1-performance-reconstruction-execution-2026-11.md)。依据当前 Surface/SSSR/VSM/Weather 热路径重组局部恢复、阴影消费、环境过滤与实际工作；0.7/0.5 档位留后续，目标与源码实现/实测收益分开。
@@ -53,3 +53,18 @@ verifies:
 浏览器 case registry 是仍在使用的验证配置：在 `validation/` 中运行 `npm run generate:registry` 显式生成，`npm run validate:registry` 只读检查。它不读取项目治理模型。
 
 示例拆分与本机画面验收见 [Weather / Transparency 展示实施记录](implementation/weather-transparency-showcases.md)；它记录示例事实与视觉欠项，不替代 Renderer 设计/执行 authority。
+
+## V6 接手入口
+
+代码与文档统一在 `perf/v6-architecture`，从 `f6c0678d` 分出，未合入 `master`。当前路线：**M1 → M3 → M2 → M5 → M4 → M6**。编号代表职责，箭头才是执行顺序；U1–U5 等是各模块内部单元。
+
+| 模块 | 接手入口 |
+| --- | --- |
+| M1 · 原生 TAA、后处理与晴空分帧 | 已提交 `b50f1e86`：[设计](design/eengine-v6-m1-native-temporal-post-sky-2026-11.md) / [执行及硬件结果](implementation/eengine-v6-m1-native-temporal-post-sky-execution-2026-11.md) |
+| M3 · 虚拟几何 GPU 剔除与执行收敛 | 已提交 `7b84281f`：[设计](design/eengine-v6-m3-virtual-geometry-gpu-culling-2026-11.md) / [执行及硬件结果](implementation/eengine-v6-m3-virtual-geometry-gpu-culling-execution-2026-11.md) |
+| M2 · NativeSurface、紧凑方向光/VSM 与 VT 采样 | **当前接手点**：[设计](design/eengine-v6-m2-native-surface-directional-vt-2026-11.md) / [U5 交接与欠项](implementation/eengine-v6-m2-native-surface-directional-vt-execution-2026-11.md#32-u5-交接点局部验证已有结果整场未验收)。代码为可接续的检查点，不是整场性能验收。 |
+| M5 · SSSR / XeGTAO / Weather 屏幕空间与介质减负 | 未启动。以 M2 收口时实际源码与 [M3 后热点实测](performance/2026-11-18-v6/hardware-captures.md) 为起点。 |
+| M4 · VT 多页流式与 VSM 精确失效 | 未启动。启动时按实际 VT / VSM owner、反馈与失效链设计，不复用旧编号。 |
+| M6 · CPU 编码、冷编译与大场景发布 | 未启动。启动时复测后再决定 Uniform 分配、绑定缓存及发布策略，不把候选写成承诺。 |
+
+[来源账本](porting/renderer.md#v6-m2-native-surface-directional-vt-20261118) 与 [历史初始审计](archive/eengine-v6-initial-performance-audit-2026-11-18.md) 可供追溯。初始审计使用旧候选编号，推算不等于实测；当前顺序与编号以本节为准。此前 M1/M3 的截图、热点与轻量汇总见 [硬件记录](performance/2026-11-18-v6/hardware-captures.md)。大体积原始采样与本地场景资源不入 Git；不要把 M1/M3 历史证据当作 M2 或 GI 合流结果。

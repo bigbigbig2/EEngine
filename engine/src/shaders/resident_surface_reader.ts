@@ -13,7 +13,7 @@ fn resident_bank_word(bank: u32, word: u32) -> u32 {
 ${RESIDENT_GEOMETRY_WGSL}
 ${RESIDENT_WINNER_WORK_WGSL}
 var<private> surface_cluster: ResidentCluster;
-var<private> surface_cluster_slot: u32;
+var<private> surface_cluster_slot: u32 = 0xffffffffu;
 fn geometry_resolve_work(decoded: EEngineVisibilityKeyResolveResult,
   instance: EEngineFrameInstanceRecord) -> EEngineResolvedGeometryWork {
   let descriptor = resident_cluster_read(&source_heap, decoded.descriptor_slot);

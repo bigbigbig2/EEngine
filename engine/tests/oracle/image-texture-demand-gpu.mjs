@@ -1,15 +1,15 @@
 import assert from "node:assert/strict";
 import { VIRTUAL_TEXTURE_SAMPLE_WGSL, VIRTUAL_TEXTURE_FEEDBACK_WGSL } from "../../.test-dist/shaders/virtual_texture.js";
 import { GPUCommandContext } from "../../.test-dist/framegraph/GPUCommandContext.js";
-import { VT_MAX_MIP_LEVELS } from "../../.test-dist/gpu/VirtualTextureAbi.js";
+import { VT_MAX_MIP_LEVELS, VT_MIP_WORDS } from "../../.test-dist/gpu/VirtualTextureAbi.js";
 
 export async function checkVirtualImageDemand(graphics, owner, route) {
   const device = graphics.device;
-  const uvOffset = VT_MAX_MIP_LEVELS * 7;
+  const uvOffset = VT_MAX_MIP_LEVELS * VT_MIP_WORDS;
   const values = new Float32Array(uvOffset + 2);
   for (let level = 0; level < VT_MAX_MIP_LEVELS; level++) {
     const mip = route.mips[Math.min(level, route.mips.length - 1)];
-    values.set([mip.width, mip.height, mip.gridWidth, mip.base & 65535, mip.base >>> 16, ...mip.origin], level * 7);
+    values.set([mip.width, mip.height, mip.base, mip.origin[0] + mip.origin[1] * 256], level * VT_MIP_WORDS);
   }
   const constants = device.createBuffer({ size: values.byteLength, usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST });
   device.queue.writeBuffer(constants, 0, values);

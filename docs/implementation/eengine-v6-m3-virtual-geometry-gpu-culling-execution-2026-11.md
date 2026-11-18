@@ -1,6 +1,6 @@
 ---
 id: eengine-v6-m3-virtual-geometry-gpu-culling-execution-2026-11
-state: current
+state: history
 verifies:
   files:
     - docs/design/eengine-v6-m3-virtual-geometry-gpu-culling-2026-11.md

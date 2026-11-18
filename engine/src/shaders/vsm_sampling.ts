@@ -342,6 +342,38 @@ fn vsm_bilinear_tap(query: VsmPageQuery, light_xy: vec2f, tap_texels: vec2f,
     mix(visible.z, visible.w, fraction.x), fraction.y);
 }
 
+fn vsm_inpage_bilinear_tap(
+  tap_texels: vec2f,
+  receiver: vec2f,
+  reference: f32,
+  plane_gradient: vec2f,
+  inv_atlas: vec2f
+) -> f32 {
+  let point = tap_texels - vec2f(0.5);
+  let lower = floor(point);
+  let fraction = fract(point);
+  let uv = (vec2f(vsm_filter_context.base) + lower + vec2f(1.0)) * inv_atlas;
+  let depths = textureGather(vsm_atlas_depth, vsm_atlas_sampler, uv).wzxy;
+  let lower_reference = reference + dot(lower + vec2f(0.5) - receiver, plane_gradient);
+  let references = lower_reference + vec4f(
+    0.0,
+    plane_gradient.x,
+    plane_gradient.y,
+    plane_gradient.x + plane_gradient.y
+  );
+  let visible = vec4f(
+    vsm_depth_visibility(depths.x, references.x),
+    vsm_depth_visibility(depths.y, references.y),
+    vsm_depth_visibility(depths.z, references.z),
+    vsm_depth_visibility(depths.w, references.w)
+  );
+  return mix(
+    mix(visible.x, visible.y, fraction.x),
+    mix(visible.z, visible.w, fraction.x),
+    fraction.y
+  );
+}
+
 fn vsm_sample_castano_thirteen(query: VsmPageQuery, light_xy: vec2f,
   reference: f32, plane_gradient: vec2f) -> f32 {
   let receiver = vsm_filter_context.receiver;
@@ -349,6 +381,66 @@ fn vsm_sample_castano_thirteen(query: VsmPageQuery, light_xy: vec2f,
   let s = receiver.x + 0.5 - base_uv.x;
   let t = receiver.y + 0.5 - base_uv.y;
   base_uv -= vec2f(0.5);
+
+  if (vsm_constants.dimensions.z >= 4u) {
+    let inv_atlas = 1.0 / vec2f(textureDimensions(vsm_atlas_depth));
+    ${
+      finalPixel
+        ? `if (query.level >= 2u) {
+      let uw0_4 = 3.0 - 2.0 * s;
+      let uw1_4 = 1.0 + 2.0 * s;
+      let u0_4 = (2.0 - s) / uw0_4 - 1.0;
+      let u1_4 = s / uw1_4 + 1.0;
+      let vw0_4 = 3.0 - 2.0 * t;
+      let vw1_4 = 1.0 + 2.0 * t;
+      let v0_4 = (2.0 - t) / vw0_4 - 1.0;
+      let v1_4 = t / vw1_4 + 1.0;
+      let t00 = vsm_inpage_bilinear_tap(base_uv + vec2f(u0_4, v0_4), receiver, reference, plane_gradient, inv_atlas);
+      let t10 = vsm_inpage_bilinear_tap(base_uv + vec2f(u1_4, v0_4), receiver, reference, plane_gradient, inv_atlas);
+      let t01 = vsm_inpage_bilinear_tap(base_uv + vec2f(u0_4, v1_4), receiver, reference, plane_gradient, inv_atlas);
+      let t11 = vsm_inpage_bilinear_tap(base_uv + vec2f(u1_4, v1_4), receiver, reference, plane_gradient, inv_atlas);
+      return (uw0_4 * vw0_4 * t00 + uw1_4 * vw0_4 * t10 + uw0_4 * vw1_4 * t01 + uw1_4 * vw1_4 * t11) * (1.0 / 16.0);
+    }`
+        : ""
+    }
+    let uw0 = 4.0 - 3.0 * s;
+    let uw1 = 7.0;
+    let uw2 = 1.0 + 3.0 * s;
+    let u0 = (3.0 - 2.0 * s) / uw0 - 2.0;
+    let u1 = (3.0 + s) / uw1;
+    let u2 = s / uw2 + 2.0;
+    let vw0 = 4.0 - 3.0 * t;
+    let vw1 = 7.0;
+    let vw2 = 1.0 + 3.0 * t;
+    let v0 = (3.0 - 2.0 * t) / vw0 - 2.0;
+    let v1 = (3.0 + t) / vw1;
+    let v2 = t / vw2 + 2.0;
+
+    let c11 = vsm_inpage_bilinear_tap(base_uv + vec2f(u1, v1), receiver, reference, plane_gradient, inv_atlas);
+    let c00 = vsm_inpage_bilinear_tap(base_uv + vec2f(u0, v0), receiver, reference, plane_gradient, inv_atlas);
+    let c20 = vsm_inpage_bilinear_tap(base_uv + vec2f(u2, v0), receiver, reference, plane_gradient, inv_atlas);
+    let c02 = vsm_inpage_bilinear_tap(base_uv + vec2f(u0, v2), receiver, reference, plane_gradient, inv_atlas);
+    let c22 = vsm_inpage_bilinear_tap(base_uv + vec2f(u2, v2), receiver, reference, plane_gradient, inv_atlas);
+    ${
+      finalPixel
+        ? `if (max(c11, max(max(c00, c20), max(c02, c22))) == 0.0) {
+      return 0.0;
+    }
+    if (min(c11, min(min(c00, c20), min(c02, c22))) == 1.0) {
+      return 1.0;
+    }`
+        : ""
+    }
+    let c10 = vsm_inpage_bilinear_tap(base_uv + vec2f(u1, v0), receiver, reference, plane_gradient, inv_atlas);
+    let c01 = vsm_inpage_bilinear_tap(base_uv + vec2f(u0, v1), receiver, reference, plane_gradient, inv_atlas);
+    let c21 = vsm_inpage_bilinear_tap(base_uv + vec2f(u2, v1), receiver, reference, plane_gradient, inv_atlas);
+    let c12 = vsm_inpage_bilinear_tap(base_uv + vec2f(u1, v2), receiver, reference, plane_gradient, inv_atlas);
+    let sum_fast =
+      uw0 * vw0 * c00 + uw1 * vw0 * c10 + uw2 * vw0 * c20 +
+      uw0 * vw1 * c01 + uw1 * vw1 * c11 + uw2 * vw1 * c21 +
+      uw0 * vw2 * c02 + uw1 * vw2 * c12 + uw2 * vw2 * c22;
+    return sum_fast * (1.0 / 144.0);
+  }
 
   let uw0 = 4.0 - 3.0 * s;
   let uw1 = 7.0;

@@ -288,10 +288,12 @@ fn sssr_write_receiver(index: u32, base: vec4f, coat: vec4f, response: vec4f, ba
       : ""
   }
   let response_offset = pixels * ${lobes * 2}u + offset;
-  reflection_receivers[response_offset] = pack2x16float(response.xy);
-  reflection_receivers[response_offset + 1u] = pack2x16float(response.zw);
   let baseline_offset = response_offset + pixels * 2u;
-  reflection_receivers[baseline_offset] = pack2x16float(baseline.xy);
+  if ((u32(baseline.w) & 6u) != 0u) {
+    reflection_receivers[response_offset] = pack2x16float(response.xy);
+    reflection_receivers[response_offset + 1u] = pack2x16float(response.zw);
+    reflection_receivers[baseline_offset] = pack2x16float(baseline.xy);
+  }
   reflection_receivers[baseline_offset + 1u] = pack2x16float(baseline.zw);
 }
 `;

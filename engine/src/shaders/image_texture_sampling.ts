@@ -27,6 +27,13 @@ fn image_texture_level(image: texture_2d_array<f32>, layer: i32, uv: vec2f,
   let pixel = uv * vec2f(size) - 0.5;
   let base = vec2i(floor(pixel));
   let weight = fract(pixel);
+  if all(base >= vec2i(0)) && all(base + vec2i(1) < size) {
+    let a = textureLoad(image, base, layer, mip);
+    let b = textureLoad(image, base + vec2i(1, 0), layer, mip);
+    let c = textureLoad(image, base + vec2i(0, 1), layer, mip);
+    let d = textureLoad(image, base + vec2i(1, 1), layer, mip);
+    return mix(mix(a, b, weight.x), mix(c, d, weight.x), weight.y);
+  }
   let a = image_texture_texel(image, layer, base, size, mip, address);
   let b = image_texture_texel(image, layer, base + vec2i(1, 0), size, mip, address);
   let c = image_texture_texel(image, layer, base + vec2i(0, 1), size, mip, address);
@@ -65,15 +72,23 @@ fn image_texture_sample(image: texture_2d_array<f32>, image_sampler: sampler,
   } else if c > a {
     direction = vec2f(0.0, 1.0);
   }
-  let taps = u32(clamp(ceil(major / minor_clamped), 1.0, min(8.0, anisotropy)));
+  let taps = u32(clamp(ceil(major / minor_clamped), 1.0, min(4.0, anisotropy)));
   let low = i32(floor(lod));
   let high = min(low + 1, i32(max_mip));
+  let lod_fraction = fract(lod);
   var value = vec4f(0.0);
+  if low == high || lod_fraction == 0.0 {
+    for (var tap = 0u; tap < taps; tap++) {
+      let offset = ((f32(tap) + 0.5) / f32(taps) - 0.5) * major * direction / logical;
+      value += image_texture_level(image, layer, uv + offset, logical, low, address, true);
+    }
+    return value / f32(taps);
+  }
   for (var tap = 0u; tap < taps; tap++) {
     let offset = ((f32(tap) + 0.5) / f32(taps) - 0.5) * major * direction / logical;
     let first = image_texture_level(image, layer, uv + offset, logical, low, address, true);
     let second = image_texture_level(image, layer, uv + offset, logical, high, address, true);
-    value += mix(first, second, fract(lod));
+    value += mix(first, second, lod_fraction);
   }
   return value / f32(taps);
 }

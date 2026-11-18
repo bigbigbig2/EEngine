@@ -1,0 +1,2462 @@
+{
+  "schemaVersion": 1,
+  "device": {
+    "vendor": "nvidia",
+    "architecture": "turing",
+    "device": "",
+    "description": "",
+    "isFallbackAdapter": false
+  },
+  "target": "GTX 1650 Ti",
+  "targetMatched": true,
+  "sourceChanged": false,
+  "harnessChanged": false,
+  "scene": "dungeon",
+  "failure": null,
+  "aggregate": {
+    "normal": {
+      "accepted": 256,
+      "gpuSamples": 0,
+      "completeGpuSamples": 0,
+      "cpuAcceptedRenderMs": {
+        "n": 256,
+        "p50": 3.7750000059604645,
+        "p95": 5.424999982118607,
+        "mean": 3.8171484377235174
+      },
+      "submitIntervalMs": {
+        "n": 254,
+        "p50": 15.91499999165535,
+        "p95": 18.21500000357628,
+        "mean": 15.99826771654482
+      },
+      "gpuCommandSpanMs": {
+        "n": 0,
+        "p50": null,
+        "p95": null,
+        "mean": null
+      },
+      "gpuProductionUnionMs": {
+        "n": 0,
+        "p50": null,
+        "p95": null,
+        "mean": null
+      },
+      "graphBytes": {
+        "transientLogicalBytePeak": 118195200,
+        "unknownSizeCount": 0,
+        "note": "logical executable lifetime peak; excludes pool retention, other owners and driver"
+      }
+    },
+    "timestamp": {
+      "accepted": 261,
+      "gpuSamples": 256,
+      "completeGpuSamples": 256,
+      "cpuAcceptedRenderMs": {
+        "n": 261,
+        "p50": 3.8250000178813934,
+        "p95": 6.445000022649765,
+        "mean": 4.117911876960733
+      },
+      "submitIntervalMs": {
+        "n": 259,
+        "p50": 16.08500000834465,
+        "p95": 18.459999978542328,
+        "mean": 16.321949806912986
+      },
+      "gpuCommandSpanMs": {
+        "n": 256,
+        "p50": 15.597567999999999,
+        "p95": 17.498112,
+        "mean": 15.93625600000002
+      },
+      "gpuProductionUnionMs": {
+        "n": 256,
+        "p50": 14.811136,
+        "p95": 16.646144,
+        "mean": 15.078655999999972
+      },
+      "graphBytes": {
+        "transientLogicalBytePeak": 118195200,
+        "unknownSizeCount": 0,
+        "note": "logical executable lifetime peak; excludes pool retention, other owners and driver"
+      }
+    }
+  },
+  "windows": [
+    {
+      "kind": "normal",
+      "complete": true,
+      "attempts": 276,
+      "accepted": 128,
+      "cpuRenderMs": {
+        "n": 276,
+        "p50": 0.025000005960464478,
+        "p95": 4.620000004768372,
+        "mean": 1.5927898542604584
+      },
+      "submitIntervalsMs": {
+        "n": 127,
+        "p50": 15.919999986886978,
+        "p95": 17.899999976158142,
+        "mean": 15.940905511613906
+      },
+      "gpuCommandSpanMs": {
+        "n": 0,
+        "p50": null,
+        "p95": null,
+        "mean": null
+      },
+      "gpuProductionUnionMs": {
+        "n": 0,
+        "p50": null,
+        "p95": null,
+        "mean": null
+      },
+      "passTimesMs": {},
+      "cpuScopes": {
+        "FrameCoordinator.beginFrame": {
+          "n": 128,
+          "p50": 0.034999996423721313,
+          "p95": 0.09000000357627869,
+          "mean": 0.04324218747206032
+        },
+        "NativeSurface.prepareFrameNow": {
+          "n": 128,
+          "p50": 0.0949999988079071,
+          "p95": 0.17499998211860657,
+          "mean": 0.10050781234167516
+        },
+        "FrameCoordinator.submitFrame": {
+          "n": 128,
+          "p50": 0.25999999046325684,
+          "p95": 0.4150000214576721,
+          "mean": 0.27531249984167516
+        }
+      },
+      "resourceEventLoss": 0,
+      "memory": {
+        "revision": 492,
+        "resources": [
+          {
+            "owner": "XeGtaoTemporal",
+            "category": "history",
+            "kind": "buffer",
+            "liveCount": 1,
+            "retiredCount": 0,
+            "knownLogicalBytes": 144,
+            "estimatedFootprintBytes": 0,
+            "unknownSizeCount": 0
+          },
+          {
+            "owner": "NativeTaaRuntime",
+            "category": "history",
+            "kind": "buffer",
+            "liveCount": 1,
+            "retiredCount": 0,
+            "knownLogicalBytes": 64,
+            "estimatedFootprintBytes": 0,
+            "unknownSizeCount": 0
+          },
+          {
+            "owner": "NativeTaaRuntime",
+            "category": "history",
+            "kind": "texture",
+            "liveCount": 4,
+            "retiredCount": 0,
+            "knownLogicalBytes": 0,
+            "estimatedFootprintBytes": 33177620,
+            "unknownSizeCount": 0
+          },
+          {
+            "owner": "Fsr3UpscalerRuntime",
+            "category": "history",
+            "kind": "buffer",
+            "liveCount": 2,
+            "retiredCount": 0,
+            "knownLogicalBytes": 176,
+            "estimatedFootprintBytes": 0,
+            "unknownSizeCount": 0
+          },
+          {
+            "owner": "Fsr3UpscalerRuntime",
+            "category": "history",
+            "kind": "texture",
+            "liveCount": 1,
+            "retiredCount": 0,
+            "knownLogicalBytes": 0,
+            "estimatedFootprintBytes": 1,
+            "unknownSizeCount": 0
+          },
+          {
+            "owner": "VirtualTextureResidency",
+            "category": "resident",
+            "kind": "texture",
+            "liveCount": 2,
+            "retiredCount": 0,
+            "knownLogicalBytes": 0,
+            "estimatedFootprintBytes": 56164352,
+            "unknownSizeCount": 0
+          },
+          {
+            "owner": "VirtualTextureFeedback",
+            "category": "resident",
+            "kind": "buffer",
+            "liveCount": 13,
+            "retiredCount": 0,
+            "knownLogicalBytes": 2753188,
+            "estimatedFootprintBytes": 0,
+            "unknownSizeCount": 0
+          },
+          {
+            "owner": "GPUStagingBufferAllocator",
+            "category": "upload",
+            "kind": "buffer",
+            "liveCount": 37,
+            "retiredCount": 0,
+            "knownLogicalBytes": 624864,
+            "estimatedFootprintBytes": 0,
+            "unknownSizeCount": 0
+          },
+          {
+            "owner": "GpuAssetStore",
+            "category": "resident",
+            "kind": "buffer",
+            "liveCount": 13,
+            "retiredCount": 0,
+            "knownLogicalBytes": 1412,
+            "estimatedFootprintBytes": 0,
+            "unknownSizeCount": 0
+          },
+          {
+            "owner": "GpuScene",
+            "category": "resident",
+            "kind": "buffer",
+            "liveCount": 3,
+            "retiredCount": 0,
+            "knownLogicalBytes": 165952,
+            "estimatedFootprintBytes": 0,
+            "unknownSizeCount": 0
+          },
+          {
+            "owner": "GpuRenderWorld",
+            "category": "resident",
+            "kind": "buffer",
+            "liveCount": 1,
+            "retiredCount": 0,
+            "knownLogicalBytes": 848,
+            "estimatedFootprintBytes": 0,
+            "unknownSizeCount": 0
+          },
+          {
+            "owner": "NativeTemporalSeed",
+            "category": "history",
+            "kind": "buffer",
+            "liveCount": 1,
+            "retiredCount": 0,
+            "knownLogicalBytes": 272,
+            "estimatedFootprintBytes": 0,
+            "unknownSizeCount": 0
+          },
+          {
+            "owner": "NativeTemporalSeed",
+            "category": "resident",
+            "kind": "texture",
+            "liveCount": 4,
+            "retiredCount": 0,
+            "knownLogicalBytes": 0,
+            "estimatedFootprintBytes": 91238400,
+            "unknownSizeCount": 0
+          },
+          {
+            "owner": "ViewGeometryExecution",
+            "category": "transient",
+            "kind": "buffer",
+            "liveCount": 46,
+            "retiredCount": 0,
+            "knownLogicalBytes": 5572784,
+            "estimatedFootprintBytes": 0,
+            "unknownSizeCount": 0
+          },
+          {
+            "owner": "GPUTextureAllocator",
+            "category": "transient",
+            "kind": "texture",
+            "liveCount": 9,
+            "retiredCount": 0,
+            "knownLogicalBytes": 0,
+            "estimatedFootprintBytes": 122067840,
+            "unknownSizeCount": 0
+          },
+          {
+            "owner": "HierarchicalZBuffer",
+            "category": "transient",
+            "kind": "buffer",
+            "liveCount": 2,
+            "retiredCount": 0,
+            "knownLogicalBytes": 528,
+            "estimatedFootprintBytes": 0,
+            "unknownSizeCount": 0
+          },
+          {
+            "owner": "GPUBufferAllocator",
+            "category": "transient",
+            "kind": "buffer",
+            "liveCount": 4,
+            "retiredCount": 0,
+            "knownLogicalBytes": 49766992,
+            "estimatedFootprintBytes": 0,
+            "unknownSizeCount": 0
+          },
+          {
+            "owner": "GpuNativeMaterialPublication",
+            "category": "resident",
+            "kind": "buffer",
+            "liveCount": 3,
+            "retiredCount": 0,
+            "knownLogicalBytes": 19300,
+            "estimatedFootprintBytes": 0,
+            "unknownSizeCount": 0
+          },
+          {
+            "owner": "SSSR",
+            "category": "history",
+            "kind": "buffer",
+            "liveCount": 8,
+            "retiredCount": 0,
+            "knownLogicalBytes": 29817400,
+            "estimatedFootprintBytes": 0,
+            "unknownSizeCount": 0
+          },
+          {
+            "owner": "SSSR",
+            "category": "history",
+            "kind": "texture",
+            "liveCount": 9,
+            "retiredCount": 0,
+            "knownLogicalBytes": 0,
+            "estimatedFootprintBytes": 29753168,
+            "unknownSizeCount": 0
+          },
+          {
+            "owner": "XeGtaoTemporal",
+            "category": "history",
+            "kind": "texture",
+            "liveCount": 6,
+            "retiredCount": 0,
+            "knownLogicalBytes": 0,
+            "estimatedFootprintBytes": 41472000,
+            "unknownSizeCount": 0
+          },
+          {
+            "owner": "ShadowMeshletBounds",
+            "category": "transient",
+            "kind": "buffer",
+            "liveCount": 3,
+            "retiredCount": 0,
+            "knownLogicalBytes": 65648,
+            "estimatedFootprintBytes": 0,
+            "unknownSizeCount": 0
+          },
+          {
+            "owner": "ShadowDirtyDomain",
+            "category": "transient",
+            "kind": "buffer",
+            "liveCount": 2,
+            "retiredCount": 0,
+            "knownLogicalBytes": 12112,
+            "estimatedFootprintBytes": 0,
+            "unknownSizeCount": 0
+          },
+          {
+            "owner": "FinalPixelLighting",
+            "category": "transient",
+            "kind": "buffer",
+            "liveCount": 4,
+            "retiredCount": 0,
+            "knownLogicalBytes": 1315920,
+            "estimatedFootprintBytes": 0,
+            "unknownSizeCount": 0
+          },
+          {
+            "owner": "LocalLightWork",
+            "category": "transient",
+            "kind": "buffer",
+            "liveCount": 10,
+            "retiredCount": 0,
+            "knownLogicalBytes": 640,
+            "estimatedFootprintBytes": 0,
+            "unknownSizeCount": 0
+          },
+          {
+            "owner": "NativeExecutionBins",
+            "category": "transient",
+            "kind": "buffer",
+            "liveCount": 5,
+            "retiredCount": 0,
+            "knownLogicalBytes": 777784,
+            "estimatedFootprintBytes": 0,
+            "unknownSizeCount": 0
+          },
+          {
+            "owner": "VsmGeometryRaster",
+            "category": "transient",
+            "kind": "buffer",
+            "liveCount": 11,
+            "retiredCount": 0,
+            "knownLogicalBytes": 393168,
+            "estimatedFootprintBytes": 0,
+            "unknownSizeCount": 0
+          },
+          {
+            "owner": "NativeSurface",
+            "category": "transient",
+            "kind": "buffer",
+            "liveCount": 7,
+            "retiredCount": 0,
+            "knownLogicalBytes": 784,
+            "estimatedFootprintBytes": 0,
+            "unknownSizeCount": 0
+          },
+          {
+            "owner": "NativeSurface",
+            "category": "transient",
+            "kind": "texture",
+            "liveCount": 1,
+            "retiredCount": 0,
+            "knownLogicalBytes": 0,
+            "estimatedFootprintBytes": 4,
+            "unknownSizeCount": 0
+          }
+        ],
+        "totalBytes": 465163365,
+        "peakBytes": 465986857,
+        "liveBytes": 465163365,
+        "retiredBytes": 0,
+        "livePeakBytes": 465986857,
+        "retiredPeakBytes": 19604,
+        "createdCount": 348,
+        "destroyedCount": 135,
+        "counts": {
+          "buffer": 177,
+          "texture": 36,
+          "sampler": 0,
+          "bindGroup": 0,
+          "pipeline": 0
+        },
+        "categories": {
+          "history": {
+            "bytes": 134220845,
+            "peakBytes": 134220845,
+            "count": 33
+          },
+          "resident": {
+            "bytes": 150343452,
+            "peakBytes": 150362752,
+            "count": 39
+          },
+          "transient": {
+            "bytes": 179974204,
+            "peakBytes": 180783260,
+            "count": 104
+          },
+          "upload": {
+            "bytes": 624864,
+            "peakBytes": 624864,
+            "count": 37
+          }
+        },
+        "owners": {
+          "XeGtaoTemporal": {
+            "buffer": 144,
+            "texture": 41472000
+          },
+          "NativeTaaRuntime": {
+            "buffer": 64,
+            "texture": 33177620
+          },
+          "Fsr3UpscalerRuntime": {
+            "buffer": 176,
+            "texture": 1
+          },
+          "VirtualTextureResidency": {
+            "texture": 56164352
+          },
+          "VirtualTextureFeedback": {
+            "buffer": 2753188
+          },
+          "GPUStagingBufferAllocator": {
+            "buffer": 624864
+          },
+          "GpuAssetStore": {
+            "buffer": 1412
+          },
+          "GpuScene": {
+            "buffer": 165952
+          },
+          "GpuRenderWorld": {
+            "buffer": 848
+          },
+          "NativeTemporalSeed": {
+            "buffer": 272,
+            "texture": 91238400
+          },
+          "ViewGeometryExecution": {
+            "buffer": 5572784
+          },
+          "GPUTextureAllocator": {
+            "texture": 122067840
+          },
+          "HierarchicalZBuffer": {
+            "buffer": 528
+          },
+          "GPUBufferAllocator": {
+            "buffer": 49766992
+          },
+          "GpuNativeMaterialPublication": {
+            "buffer": 19300
+          },
+          "SSSR": {
+            "buffer": 29817400,
+            "texture": 29753168
+          },
+          "ShadowMeshletBounds": {
+            "buffer": 65648
+          },
+          "ShadowDirtyDomain": {
+            "buffer": 12112
+          },
+          "FinalPixelLighting": {
+            "buffer": 1315920
+          },
+          "LocalLightWork": {
+            "buffer": 640
+          },
+          "NativeExecutionBins": {
+            "buffer": 777784
+          },
+          "VsmGeometryRaster": {
+            "buffer": 393168
+          },
+          "NativeSurface": {
+            "buffer": 784,
+            "texture": 4
+          }
+        }
+      },
+      "unknown": [
+        "hardware DRAM traffic",
+        "registers/occupancy",
+        "CPU worker busy",
+        "physical per-resource VRAM"
+      ]
+    },
+    {
+      "kind": "normal",
+      "complete": true,
+      "attempts": 276,
+      "accepted": 128,
+      "cpuRenderMs": {
+        "n": 276,
+        "p50": 0.025000005960464478,
+        "p95": 5.360000014305115,
+        "mean": 1.9659963776020035
+      },
+      "submitIntervalsMs": {
+        "n": 127,
+        "p50": 15.91499999165535,
+        "p95": 18.830000013113022,
+        "mean": 16.055629921475735
+      },
+      "gpuCommandSpanMs": {
+        "n": 0,
+        "p50": null,
+        "p95": null,
+        "mean": null
+      },
+      "gpuProductionUnionMs": {
+        "n": 0,
+        "p50": null,
+        "p95": null,
+        "mean": null
+      },
+      "passTimesMs": {},
+      "cpuScopes": {
+        "FrameCoordinator.beginFrame": {
+          "n": 128,
+          "p50": 0.04499998688697815,
+          "p95": 0.09000000357627869,
+          "mean": 0.051796876126900315
+        },
+        "NativeSurface.prepareFrameNow": {
+          "n": 128,
+          "p50": 0.11000001430511475,
+          "p95": 0.2549999952316284,
+          "mean": 0.13015624997206032
+        },
+        "FrameCoordinator.submitFrame": {
+          "n": 128,
+          "p50": 0.30000001192092896,
+          "p95": 0.5900000035762787,
+          "mean": 0.3328515621833503
+        }
+      },
+      "resourceEventLoss": 0,
+      "memory": {
+        "revision": 492,
+        "resources": [
+          {
+            "owner": "XeGtaoTemporal",
+            "category": "history",
+            "kind": "buffer",
+            "liveCount": 1,
+            "retiredCount": 0,
+            "knownLogicalBytes": 144,
+            "estimatedFootprintBytes": 0,
+            "unknownSizeCount": 0
+          },
+          {
+            "owner": "NativeTaaRuntime",
+            "category": "history",
+            "kind": "buffer",
+            "liveCount": 1,
+            "retiredCount": 0,
+            "knownLogicalBytes": 64,
+            "estimatedFootprintBytes": 0,
+            "unknownSizeCount": 0
+          },
+          {
+            "owner": "NativeTaaRuntime",
+            "category": "history",
+            "kind": "texture",
+            "liveCount": 4,
+            "retiredCount": 0,
+            "knownLogicalBytes": 0,
+            "estimatedFootprintBytes": 33177620,
+            "unknownSizeCount": 0
+          },
+          {
+            "owner": "Fsr3UpscalerRuntime",
+            "category": "history",
+            "kind": "buffer",
+            "liveCount": 2,
+            "retiredCount": 0,
+            "knownLogicalBytes": 176,
+            "estimatedFootprintBytes": 0,
+            "unknownSizeCount": 0
+          },
+          {
+            "owner": "Fsr3UpscalerRuntime",
+            "category": "history",
+            "kind": "texture",
+            "liveCount": 1,
+            "retiredCount": 0,
+            "knownLogicalBytes": 0,
+            "estimatedFootprintBytes": 1,
+            "unknownSizeCount": 0
+          },
+          {
+            "owner": "VirtualTextureResidency",
+            "category": "resident",
+            "kind": "texture",
+            "liveCount": 2,
+            "retiredCount": 0,
+            "knownLogicalBytes": 0,
+            "estimatedFootprintBytes": 56164352,
+            "unknownSizeCount": 0
+          },
+          {
+            "owner": "VirtualTextureFeedback",
+            "category": "resident",
+            "kind": "buffer",
+            "liveCount": 13,
+            "retiredCount": 0,
+            "knownLogicalBytes": 2753188,
+            "estimatedFootprintBytes": 0,
+            "unknownSizeCount": 0
+          },
+          {
+            "owner": "GPUStagingBufferAllocator",
+            "category": "upload",
+            "kind": "buffer",
+            "liveCount": 37,
+            "retiredCount": 0,
+            "knownLogicalBytes": 624864,
+            "estimatedFootprintBytes": 0,
+            "unknownSizeCount": 0
+          },
+          {
+            "owner": "GpuAssetStore",
+            "category": "resident",
+            "kind": "buffer",
+            "liveCount": 13,
+            "retiredCount": 0,
+            "knownLogicalBytes": 1412,
+            "estimatedFootprintBytes": 0,
+            "unknownSizeCount": 0
+          },
+          {
+            "owner": "GpuScene",
+            "category": "resident",
+            "kind": "buffer",
+            "liveCount": 3,
+            "retiredCount": 0,
+            "knownLogicalBytes": 165952,
+            "estimatedFootprintBytes": 0,
+            "unknownSizeCount": 0
+          },
+          {
+            "owner": "GpuRenderWorld",
+            "category": "resident",
+            "kind": "buffer",
+            "liveCount": 1,
+            "retiredCount": 0,
+            "knownLogicalBytes": 848,
+            "estimatedFootprintBytes": 0,
+            "unknownSizeCount": 0
+          },
+          {
+            "owner": "NativeTemporalSeed",
+            "category": "history",
+            "kind": "buffer",
+            "liveCount": 1,
+            "retiredCount": 0,
+            "knownLogicalBytes": 272,
+            "estimatedFootprintBytes": 0,
+            "unknownSizeCount": 0
+          },
+          {
+            "owner": "NativeTemporalSeed",
+            "category": "resident",
+            "kind": "texture",
+            "liveCount": 4,
+            "retiredCount": 0,
+            "knownLogicalBytes": 0,
+            "estimatedFootprintBytes": 91238400,
+            "unknownSizeCount": 0
+          },
+          {
+            "owner": "ViewGeometryExecution",
+            "category": "transient",
+            "kind": "buffer",
+            "liveCount": 46,
+            "retiredCount": 0,
+            "knownLogicalBytes": 5572784,
+            "estimatedFootprintBytes": 0,
+            "unknownSizeCount": 0
+          },
+          {
+            "owner": "GPUTextureAllocator",
+            "category": "transient",
+            "kind": "texture",
+            "liveCount": 9,
+            "retiredCount": 0,
+            "knownLogicalBytes": 0,
+            "estimatedFootprintBytes": 122067840,
+            "unknownSizeCount": 0
+          },
+          {
+            "owner": "HierarchicalZBuffer",
+            "category": "transient",
+            "kind": "buffer",
+            "liveCount": 2,
+            "retiredCount": 0,
+            "knownLogicalBytes": 528,
+            "estimatedFootprintBytes": 0,
+            "unknownSizeCount": 0
+          },
+          {
+            "owner": "GPUBufferAllocator",
+            "category": "transient",
+            "kind": "buffer",
+            "liveCount": 4,
+            "retiredCount": 0,
+            "knownLogicalBytes": 49766992,
+            "estimatedFootprintBytes": 0,
+            "unknownSizeCount": 0
+          },
+          {
+            "owner": "GpuNativeMaterialPublication",
+            "category": "resident",
+            "kind": "buffer",
+            "liveCount": 3,
+            "retiredCount": 0,
+            "knownLogicalBytes": 19300,
+            "estimatedFootprintBytes": 0,
+            "unknownSizeCount": 0
+          },
+          {
+            "owner": "SSSR",
+            "category": "history",
+            "kind": "buffer",
+            "liveCount": 8,
+            "retiredCount": 0,
+            "knownLogicalBytes": 29817400,
+            "estimatedFootprintBytes": 0,
+            "unknownSizeCount": 0
+          },
+          {
+            "owner": "SSSR",
+            "category": "history",
+            "kind": "texture",
+            "liveCount": 9,
+            "retiredCount": 0,
+            "knownLogicalBytes": 0,
+            "estimatedFootprintBytes": 29753168,
+            "unknownSizeCount": 0
+          },
+          {
+            "owner": "XeGtaoTemporal",
+            "category": "history",
+            "kind": "texture",
+            "liveCount": 6,
+            "retiredCount": 0,
+            "knownLogicalBytes": 0,
+            "estimatedFootprintBytes": 41472000,
+            "unknownSizeCount": 0
+          },
+          {
+            "owner": "ShadowMeshletBounds",
+            "category": "transient",
+            "kind": "buffer",
+            "liveCount": 3,
+            "retiredCount": 0,
+            "knownLogicalBytes": 65648,
+            "estimatedFootprintBytes": 0,
+            "unknownSizeCount": 0
+          },
+          {
+            "owner": "ShadowDirtyDomain",
+            "category": "transient",
+            "kind": "buffer",
+            "liveCount": 2,
+            "retiredCount": 0,
+            "knownLogicalBytes": 12112,
+            "estimatedFootprintBytes": 0,
+            "unknownSizeCount": 0
+          },
+          {
+            "owner": "FinalPixelLighting",
+            "category": "transient",
+            "kind": "buffer",
+            "liveCount": 4,
+            "retiredCount": 0,
+            "knownLogicalBytes": 1315920,
+            "estimatedFootprintBytes": 0,
+            "unknownSizeCount": 0
+          },
+          {
+            "owner": "LocalLightWork",
+            "category": "transient",
+            "kind": "buffer",
+            "liveCount": 10,
+            "retiredCount": 0,
+            "knownLogicalBytes": 640,
+            "estimatedFootprintBytes": 0,
+            "unknownSizeCount": 0
+          },
+          {
+            "owner": "NativeExecutionBins",
+            "category": "transient",
+            "kind": "buffer",
+            "liveCount": 5,
+            "retiredCount": 0,
+            "knownLogicalBytes": 777784,
+            "estimatedFootprintBytes": 0,
+            "unknownSizeCount": 0
+          },
+          {
+            "owner": "VsmGeometryRaster",
+            "category": "transient",
+            "kind": "buffer",
+            "liveCount": 11,
+            "retiredCount": 0,
+            "knownLogicalBytes": 393168,
+            "estimatedFootprintBytes": 0,
+            "unknownSizeCount": 0
+          },
+          {
+            "owner": "NativeSurface",
+            "category": "transient",
+            "kind": "buffer",
+            "liveCount": 7,
+            "retiredCount": 0,
+            "knownLogicalBytes": 784,
+            "estimatedFootprintBytes": 0,
+            "unknownSizeCount": 0
+          },
+          {
+            "owner": "NativeSurface",
+            "category": "transient",
+            "kind": "texture",
+            "liveCount": 1,
+            "retiredCount": 0,
+            "knownLogicalBytes": 0,
+            "estimatedFootprintBytes": 4,
+            "unknownSizeCount": 0
+          }
+        ],
+        "totalBytes": 465163365,
+        "peakBytes": 465986857,
+        "liveBytes": 465163365,
+        "retiredBytes": 0,
+        "livePeakBytes": 465986857,
+        "retiredPeakBytes": 19604,
+        "createdCount": 348,
+        "destroyedCount": 135,
+        "counts": {
+          "buffer": 177,
+          "texture": 36,
+          "sampler": 0,
+          "bindGroup": 0,
+          "pipeline": 0
+        },
+        "categories": {
+          "history": {
+            "bytes": 134220845,
+            "peakBytes": 134220845,
+            "count": 33
+          },
+          "resident": {
+            "bytes": 150343452,
+            "peakBytes": 150362752,
+            "count": 39
+          },
+          "transient": {
+            "bytes": 179974204,
+            "peakBytes": 180783260,
+            "count": 104
+          },
+          "upload": {
+            "bytes": 624864,
+            "peakBytes": 624864,
+            "count": 37
+          }
+        },
+        "owners": {
+          "XeGtaoTemporal": {
+            "buffer": 144,
+            "texture": 41472000
+          },
+          "NativeTaaRuntime": {
+            "buffer": 64,
+            "texture": 33177620
+          },
+          "Fsr3UpscalerRuntime": {
+            "buffer": 176,
+            "texture": 1
+          },
+          "VirtualTextureResidency": {
+            "texture": 56164352
+          },
+          "VirtualTextureFeedback": {
+            "buffer": 2753188
+          },
+          "GPUStagingBufferAllocator": {
+            "buffer": 624864
+          },
+          "GpuAssetStore": {
+            "buffer": 1412
+          },
+          "GpuScene": {
+            "buffer": 165952
+          },
+          "GpuRenderWorld": {
+            "buffer": 848
+          },
+          "NativeTemporalSeed": {
+            "buffer": 272,
+            "texture": 91238400
+          },
+          "ViewGeometryExecution": {
+            "buffer": 5572784
+          },
+          "GPUTextureAllocator": {
+            "texture": 122067840
+          },
+          "HierarchicalZBuffer": {
+            "buffer": 528
+          },
+          "GPUBufferAllocator": {
+            "buffer": 49766992
+          },
+          "GpuNativeMaterialPublication": {
+            "buffer": 19300
+          },
+          "SSSR": {
+            "buffer": 29817400,
+            "texture": 29753168
+          },
+          "ShadowMeshletBounds": {
+            "buffer": 65648
+          },
+          "ShadowDirtyDomain": {
+            "buffer": 12112
+          },
+          "FinalPixelLighting": {
+            "buffer": 1315920
+          },
+          "LocalLightWork": {
+            "buffer": 640
+          },
+          "NativeExecutionBins": {
+            "buffer": 777784
+          },
+          "VsmGeometryRaster": {
+            "buffer": 393168
+          },
+          "NativeSurface": {
+            "buffer": 784,
+            "texture": 4
+          }
+        }
+      },
+      "unknown": [
+        "hardware DRAM traffic",
+        "registers/occupancy",
+        "CPU worker busy",
+        "physical per-resource VRAM"
+      ]
+    },
+    {
+      "kind": "timestamp",
+      "complete": true,
+      "attempts": 284,
+      "accepted": 130,
+      "cpuRenderMs": {
+        "n": 284,
+        "p50": 0.010000020265579224,
+        "p95": 6.08500000834465,
+        "mean": 1.9261795771373829
+      },
+      "submitIntervalsMs": {
+        "n": 129,
+        "p50": 16.134999990463257,
+        "p95": 19.520000010728836,
+        "mean": 16.41104651167411
+      },
+      "gpuCommandSpanMs": {
+        "n": 128,
+        "p50": 15.597567999999999,
+        "p95": 17.498112,
+        "mean": 15.890431999999992
+      },
+      "gpuProductionUnionMs": {
+        "n": 128,
+        "p50": 14.811136,
+        "p95": 16.580607999999998,
+        "mean": 15.049216000000001
+      },
+      "passTimesMs": {
+        "10": {
+          "n": 128,
+          "p50": 0.06000000238418579,
+          "p95": 0.16499999165534973,
+          "mean": 0.07613281277008355
+        },
+        "11": {
+          "n": 128,
+          "p50": 0.3100000023841858,
+          "p95": 0.6599999964237213,
+          "mean": 0.3653906255494803
+        },
+        "12": {
+          "n": 128,
+          "p50": 1.5850000977516174,
+          "p95": 2.970000058412552,
+          "mean": 1.7848046710714698
+        },
+        "14": {
+          "n": 128,
+          "p50": 1.9850000143051147,
+          "p95": 3.6449999809265137,
+          "mean": 2.2654687503818423
+        },
+        "16": {
+          "n": 128,
+          "p50": 0.004999995231628418,
+          "p95": 0.015000015497207642,
+          "mean": 0.006132811773568392
+        },
+        "17": {
+          "n": 128,
+          "p50": 0.030000001192092896,
+          "p95": 0.054999977350234985,
+          "mean": 0.0341406250372529
+        },
+        "112": {
+          "n": 128,
+          "p50": 0,
+          "p95": 0.065536,
+          "mean": 0.004096
+        },
+        "113": {
+          "n": 128,
+          "p50": 0,
+          "p95": 0.065536,
+          "mean": 0.010752000000000001
+        },
+        "122": {
+          "n": 128,
+          "p50": 0.32767999999999997,
+          "p95": 0.393216,
+          "mean": 0.31897600000000065
+        },
+        "127": {
+          "n": 128,
+          "p50": 0,
+          "p95": 0.065536,
+          "mean": 0.006656000000000001
+        },
+        "128": {
+          "n": 128,
+          "p50": 0,
+          "p95": 0.065536,
+          "mean": 0.005632000000000001
+        },
+        "131": {
+          "n": 128,
+          "p50": 0.262144,
+          "p95": 0.262144,
+          "mean": 0.2519039999999995
+        },
+        "132": {
+          "n": 128,
+          "p50": 0.458752,
+          "p95": 0.458752,
+          "mean": 0.439295999999999
+        },
+        "133": {
+          "n": 128,
+          "p50": 0.262144,
+          "p95": 0.458752,
+          "mean": 0.29491199999999984
+        },
+        "134": {
+          "n": 128,
+          "p50": 0.131072,
+          "p95": 0.131072,
+          "mean": 0.10291199999999977
+        },
+        "164": {
+          "n": 128,
+          "p50": 0.458752,
+          "p95": 0.524288,
+          "mean": 0.4715519999999991
+        },
+        "184": {
+          "n": 128,
+          "p50": 0.7864319999999999,
+          "p95": 1.048576,
+          "mean": 0.8483840000000005
+        },
+        "185": {
+          "n": 128,
+          "p50": 4.063232,
+          "p95": 5.767168,
+          "mean": 4.225536000000003
+        },
+        "186": {
+          "n": 128,
+          "p50": 0.32767999999999997,
+          "p95": 0.393216,
+          "mean": 0.3563520000000008
+        },
+        "190": {
+          "n": 128,
+          "p50": 0.32767999999999997,
+          "p95": 0.393216,
+          "mean": 0.3486720000000009
+        },
+        "192": {
+          "n": 128,
+          "p50": 0,
+          "p95": 0,
+          "mean": 0
+        },
+        "193": {
+          "n": 128,
+          "p50": 2.424832,
+          "p95": 2.752512,
+          "mean": 2.5077760000000007
+        },
+        "198": {
+          "n": 128,
+          "p50": 0.065536,
+          "p95": 0.065536,
+          "mean": 0.03583999999999995
+        },
+        "199": {
+          "n": 128,
+          "p50": 0,
+          "p95": 0.065536,
+          "mean": 0.004096
+        },
+        "200": {
+          "n": 128,
+          "p50": 0,
+          "p95": 0.065536,
+          "mean": 0.009216000000000002
+        },
+        "201": {
+          "n": 128,
+          "p50": 0,
+          "p95": 0.065536,
+          "mean": 0.0035839999999999995
+        },
+        "205": {
+          "n": 128,
+          "p50": 0,
+          "p95": 0.065536,
+          "mean": 0.008192000000000001
+        },
+        "206": {
+          "n": 128,
+          "p50": 0,
+          "p95": 0.065536,
+          "mean": 0.014848000000000004
+        },
+        "210": {
+          "n": 128,
+          "p50": 0,
+          "p95": 0.065536,
+          "mean": 0.006144000000000001
+        },
+        "227": {
+          "n": 128,
+          "p50": 15.597567999999999,
+          "p95": 17.498112,
+          "mean": 15.890431999999992
+        },
+        "244": {
+          "n": 128,
+          "p50": 0.458752,
+          "p95": 0.6553599999999999,
+          "mean": 0.5012479999999995
+        },
+        "245": {
+          "n": 128,
+          "p50": 0,
+          "p95": 0.065536,
+          "mean": 0.022528000000000003
+        },
+        "246": {
+          "n": 128,
+          "p50": 0,
+          "p95": 0.196608,
+          "mean": 0.062976
+        },
+        "247": {
+          "n": 128,
+          "p50": 0.262144,
+          "p95": 0.720896,
+          "mean": 0.4090880000000004
+        },
+        "248": {
+          "n": 128,
+          "p50": 0.131072,
+          "p95": 0.131072,
+          "mean": 0.12902399999999975
+        },
+        "249": {
+          "n": 128,
+          "p50": 0.262144,
+          "p95": 0.6553599999999999,
+          "mean": 0.3025919999999998
+        },
+        "253": {
+          "n": 128,
+          "p50": 0,
+          "p95": 0.065536,
+          "mean": 0.009216000000000002
+        },
+        "255": {
+          "n": 128,
+          "p50": 0.196608,
+          "p95": 0.65536,
+          "mean": 0.342016
+        },
+        "299": {
+          "n": 128,
+          "p50": 1.769472,
+          "p95": 2.228224,
+          "mean": 1.8841599999999994
+        },
+        "300": {
+          "n": 128,
+          "p50": 0,
+          "p95": 0.065536,
+          "mean": 0.007168000000000002
+        },
+        "304": {
+          "n": 128,
+          "p50": 1.048576,
+          "p95": 1.2451839999999998,
+          "mean": 1.1038719999999997
+        }
+      },
+      "cpuScopes": {
+        "FrameCoordinator.beginFrame": {
+          "n": 130,
+          "p50": 0.08499997854232788,
+          "p95": 0.22999998927116394,
+          "mean": 0.1113846141558427
+        },
+        "NativeSurface.prepareFrameNow": {
+          "n": 130,
+          "p50": 0.06499999761581421,
+          "p95": 0.13999998569488525,
+          "mean": 0.07684615391951341
+        },
+        "FrameCoordinator.submitFrame": {
+          "n": 130,
+          "p50": 0.25,
+          "p95": 0.5600000023841858,
+          "mean": 0.2913076921151235
+        }
+      },
+      "resourceEventLoss": 0,
+      "memory": {
+        "revision": 498,
+        "resources": [
+          {
+            "owner": "XeGtaoTemporal",
+            "category": "history",
+            "kind": "buffer",
+            "liveCount": 1,
+            "retiredCount": 0,
+            "knownLogicalBytes": 144,
+            "estimatedFootprintBytes": 0,
+            "unknownSizeCount": 0
+          },
+          {
+            "owner": "NativeTaaRuntime",
+            "category": "history",
+            "kind": "buffer",
+            "liveCount": 1,
+            "retiredCount": 0,
+            "knownLogicalBytes": 64,
+            "estimatedFootprintBytes": 0,
+            "unknownSizeCount": 0
+          },
+          {
+            "owner": "NativeTaaRuntime",
+            "category": "history",
+            "kind": "texture",
+            "liveCount": 4,
+            "retiredCount": 0,
+            "knownLogicalBytes": 0,
+            "estimatedFootprintBytes": 33177620,
+            "unknownSizeCount": 0
+          },
+          {
+            "owner": "Fsr3UpscalerRuntime",
+            "category": "history",
+            "kind": "buffer",
+            "liveCount": 2,
+            "retiredCount": 0,
+            "knownLogicalBytes": 176,
+            "estimatedFootprintBytes": 0,
+            "unknownSizeCount": 0
+          },
+          {
+            "owner": "Fsr3UpscalerRuntime",
+            "category": "history",
+            "kind": "texture",
+            "liveCount": 1,
+            "retiredCount": 0,
+            "knownLogicalBytes": 0,
+            "estimatedFootprintBytes": 1,
+            "unknownSizeCount": 0
+          },
+          {
+            "owner": "VirtualTextureResidency",
+            "category": "resident",
+            "kind": "texture",
+            "liveCount": 2,
+            "retiredCount": 0,
+            "knownLogicalBytes": 0,
+            "estimatedFootprintBytes": 56164352,
+            "unknownSizeCount": 0
+          },
+          {
+            "owner": "VirtualTextureFeedback",
+            "category": "resident",
+            "kind": "buffer",
+            "liveCount": 13,
+            "retiredCount": 0,
+            "knownLogicalBytes": 2753188,
+            "estimatedFootprintBytes": 0,
+            "unknownSizeCount": 0
+          },
+          {
+            "owner": "GPUStagingBufferAllocator",
+            "category": "upload",
+            "kind": "buffer",
+            "liveCount": 37,
+            "retiredCount": 0,
+            "knownLogicalBytes": 624864,
+            "estimatedFootprintBytes": 0,
+            "unknownSizeCount": 0
+          },
+          {
+            "owner": "GpuAssetStore",
+            "category": "resident",
+            "kind": "buffer",
+            "liveCount": 13,
+            "retiredCount": 0,
+            "knownLogicalBytes": 1412,
+            "estimatedFootprintBytes": 0,
+            "unknownSizeCount": 0
+          },
+          {
+            "owner": "GpuScene",
+            "category": "resident",
+            "kind": "buffer",
+            "liveCount": 3,
+            "retiredCount": 0,
+            "knownLogicalBytes": 165952,
+            "estimatedFootprintBytes": 0,
+            "unknownSizeCount": 0
+          },
+          {
+            "owner": "GpuRenderWorld",
+            "category": "resident",
+            "kind": "buffer",
+            "liveCount": 1,
+            "retiredCount": 0,
+            "knownLogicalBytes": 848,
+            "estimatedFootprintBytes": 0,
+            "unknownSizeCount": 0
+          },
+          {
+            "owner": "NativeTemporalSeed",
+            "category": "history",
+            "kind": "buffer",
+            "liveCount": 1,
+            "retiredCount": 0,
+            "knownLogicalBytes": 272,
+            "estimatedFootprintBytes": 0,
+            "unknownSizeCount": 0
+          },
+          {
+            "owner": "NativeTemporalSeed",
+            "category": "resident",
+            "kind": "texture",
+            "liveCount": 4,
+            "retiredCount": 0,
+            "knownLogicalBytes": 0,
+            "estimatedFootprintBytes": 91238400,
+            "unknownSizeCount": 0
+          },
+          {
+            "owner": "ViewGeometryExecution",
+            "category": "transient",
+            "kind": "buffer",
+            "liveCount": 46,
+            "retiredCount": 0,
+            "knownLogicalBytes": 5572784,
+            "estimatedFootprintBytes": 0,
+            "unknownSizeCount": 0
+          },
+          {
+            "owner": "GPUTextureAllocator",
+            "category": "transient",
+            "kind": "texture",
+            "liveCount": 9,
+            "retiredCount": 0,
+            "knownLogicalBytes": 0,
+            "estimatedFootprintBytes": 122067840,
+            "unknownSizeCount": 0
+          },
+          {
+            "owner": "HierarchicalZBuffer",
+            "category": "transient",
+            "kind": "buffer",
+            "liveCount": 2,
+            "retiredCount": 0,
+            "knownLogicalBytes": 528,
+            "estimatedFootprintBytes": 0,
+            "unknownSizeCount": 0
+          },
+          {
+            "owner": "GPUBufferAllocator",
+            "category": "transient",
+            "kind": "buffer",
+            "liveCount": 4,
+            "retiredCount": 0,
+            "knownLogicalBytes": 49766992,
+            "estimatedFootprintBytes": 0,
+            "unknownSizeCount": 0
+          },
+          {
+            "owner": "GpuNativeMaterialPublication",
+            "category": "resident",
+            "kind": "buffer",
+            "liveCount": 3,
+            "retiredCount": 0,
+            "knownLogicalBytes": 19300,
+            "estimatedFootprintBytes": 0,
+            "unknownSizeCount": 0
+          },
+          {
+            "owner": "SSSR",
+            "category": "history",
+            "kind": "buffer",
+            "liveCount": 8,
+            "retiredCount": 0,
+            "knownLogicalBytes": 29817400,
+            "estimatedFootprintBytes": 0,
+            "unknownSizeCount": 0
+          },
+          {
+            "owner": "SSSR",
+            "category": "history",
+            "kind": "texture",
+            "liveCount": 9,
+            "retiredCount": 0,
+            "knownLogicalBytes": 0,
+            "estimatedFootprintBytes": 29753168,
+            "unknownSizeCount": 0
+          },
+          {
+            "owner": "XeGtaoTemporal",
+            "category": "history",
+            "kind": "texture",
+            "liveCount": 6,
+            "retiredCount": 0,
+            "knownLogicalBytes": 0,
+            "estimatedFootprintBytes": 41472000,
+            "unknownSizeCount": 0
+          },
+          {
+            "owner": "ShadowMeshletBounds",
+            "category": "transient",
+            "kind": "buffer",
+            "liveCount": 3,
+            "retiredCount": 0,
+            "knownLogicalBytes": 65648,
+            "estimatedFootprintBytes": 0,
+            "unknownSizeCount": 0
+          },
+          {
+            "owner": "ShadowDirtyDomain",
+            "category": "transient",
+            "kind": "buffer",
+            "liveCount": 2,
+            "retiredCount": 0,
+            "knownLogicalBytes": 12112,
+            "estimatedFootprintBytes": 0,
+            "unknownSizeCount": 0
+          },
+          {
+            "owner": "FinalPixelLighting",
+            "category": "transient",
+            "kind": "buffer",
+            "liveCount": 4,
+            "retiredCount": 0,
+            "knownLogicalBytes": 1315920,
+            "estimatedFootprintBytes": 0,
+            "unknownSizeCount": 0
+          },
+          {
+            "owner": "LocalLightWork",
+            "category": "transient",
+            "kind": "buffer",
+            "liveCount": 10,
+            "retiredCount": 0,
+            "knownLogicalBytes": 640,
+            "estimatedFootprintBytes": 0,
+            "unknownSizeCount": 0
+          },
+          {
+            "owner": "NativeExecutionBins",
+            "category": "transient",
+            "kind": "buffer",
+            "liveCount": 5,
+            "retiredCount": 0,
+            "knownLogicalBytes": 777784,
+            "estimatedFootprintBytes": 0,
+            "unknownSizeCount": 0
+          },
+          {
+            "owner": "VsmGeometryRaster",
+            "category": "transient",
+            "kind": "buffer",
+            "liveCount": 11,
+            "retiredCount": 0,
+            "knownLogicalBytes": 393168,
+            "estimatedFootprintBytes": 0,
+            "unknownSizeCount": 0
+          },
+          {
+            "owner": "NativeSurface",
+            "category": "transient",
+            "kind": "buffer",
+            "liveCount": 7,
+            "retiredCount": 0,
+            "knownLogicalBytes": 784,
+            "estimatedFootprintBytes": 0,
+            "unknownSizeCount": 0
+          },
+          {
+            "owner": "NativeSurface",
+            "category": "transient",
+            "kind": "texture",
+            "liveCount": 1,
+            "retiredCount": 0,
+            "knownLogicalBytes": 0,
+            "estimatedFootprintBytes": 4,
+            "unknownSizeCount": 0
+          }
+        ],
+        "totalBytes": 465163365,
+        "peakBytes": 465986857,
+        "liveBytes": 465163365,
+        "retiredBytes": 0,
+        "livePeakBytes": 465986857,
+        "retiredPeakBytes": 19604,
+        "createdCount": 351,
+        "destroyedCount": 138,
+        "counts": {
+          "buffer": 177,
+          "texture": 36,
+          "sampler": 0,
+          "bindGroup": 0,
+          "pipeline": 0
+        },
+        "categories": {
+          "history": {
+            "bytes": 134220845,
+            "peakBytes": 134220845,
+            "count": 33
+          },
+          "resident": {
+            "bytes": 150343452,
+            "peakBytes": 150362752,
+            "count": 39
+          },
+          "transient": {
+            "bytes": 179974204,
+            "peakBytes": 180783260,
+            "count": 104
+          },
+          "upload": {
+            "bytes": 624864,
+            "peakBytes": 624864,
+            "count": 37
+          },
+          "profiler": {
+            "bytes": 0,
+            "peakBytes": 36864,
+            "count": 0
+          }
+        },
+        "owners": {
+          "XeGtaoTemporal": {
+            "buffer": 144,
+            "texture": 41472000
+          },
+          "NativeTaaRuntime": {
+            "buffer": 64,
+            "texture": 33177620
+          },
+          "Fsr3UpscalerRuntime": {
+            "buffer": 176,
+            "texture": 1
+          },
+          "VirtualTextureResidency": {
+            "texture": 56164352
+          },
+          "VirtualTextureFeedback": {
+            "buffer": 2753188
+          },
+          "GPUStagingBufferAllocator": {
+            "buffer": 624864
+          },
+          "GpuAssetStore": {
+            "buffer": 1412
+          },
+          "GpuScene": {
+            "buffer": 165952
+          },
+          "GpuRenderWorld": {
+            "buffer": 848
+          },
+          "NativeTemporalSeed": {
+            "buffer": 272,
+            "texture": 91238400
+          },
+          "ViewGeometryExecution": {
+            "buffer": 5572784
+          },
+          "GPUTextureAllocator": {
+            "texture": 122067840
+          },
+          "HierarchicalZBuffer": {
+            "buffer": 528
+          },
+          "GPUBufferAllocator": {
+            "buffer": 49766992
+          },
+          "GpuNativeMaterialPublication": {
+            "buffer": 19300
+          },
+          "SSSR": {
+            "buffer": 29817400,
+            "texture": 29753168
+          },
+          "ShadowMeshletBounds": {
+            "buffer": 65648
+          },
+          "ShadowDirtyDomain": {
+            "buffer": 12112
+          },
+          "FinalPixelLighting": {
+            "buffer": 1315920
+          },
+          "LocalLightWork": {
+            "buffer": 640
+          },
+          "NativeExecutionBins": {
+            "buffer": 777784
+          },
+          "VsmGeometryRaster": {
+            "buffer": 393168
+          },
+          "NativeSurface": {
+            "buffer": 784,
+            "texture": 4
+          }
+        }
+      },
+      "unknown": [
+        "hardware DRAM traffic",
+        "registers/occupancy",
+        "CPU worker busy",
+        "physical per-resource VRAM"
+      ]
+    },
+    {
+      "kind": "timestamp",
+      "complete": true,
+      "attempts": 285,
+      "accepted": 131,
+      "cpuRenderMs": {
+        "n": 285,
+        "p50": 0.010000020265579224,
+        "p95": 5.075000017881393,
+        "mean": 1.8577894739937364
+      },
+      "submitIntervalsMs": {
+        "n": 130,
+        "p50": 16.084999978542328,
+        "p95": 17.865000009536743,
+        "mean": 16.23353846141925
+      },
+      "gpuCommandSpanMs": {
+        "n": 128,
+        "p50": 15.663103999999999,
+        "p95": 17.498112,
+        "mean": 15.982080000000005
+      },
+      "gpuProductionUnionMs": {
+        "n": 128,
+        "p50": 14.811135999999998,
+        "p95": 16.646144,
+        "mean": 15.108096000000007
+      },
+      "passTimesMs": {
+        "10": {
+          "n": 128,
+          "p50": 0.06000000238418579,
+          "p95": 0.14500001072883606,
+          "mean": 0.07312500057742
+        },
+        "11": {
+          "n": 128,
+          "p50": 0.32499998807907104,
+          "p95": 0.6500000059604645,
+          "mean": 0.36839843820780516
+        },
+        "12": {
+          "n": 128,
+          "p50": 1.560000091791153,
+          "p95": 2.479999989271164,
+          "mean": 1.736992177553475
+        },
+        "14": {
+          "n": 128,
+          "p50": 2.005000025033951,
+          "p95": 3.1099999845027924,
+          "mean": 2.2251171870157123
+        },
+        "16": {
+          "n": 128,
+          "p50": 0.004999995231628418,
+          "p95": 0.014999985694885254,
+          "mean": 0.006367187714204192
+        },
+        "17": {
+          "n": 128,
+          "p50": 0.034999996423721313,
+          "p95": 0.06999999284744263,
+          "mean": 0.04003906296566129
+        },
+        "112": {
+          "n": 128,
+          "p50": 0,
+          "p95": 0.065536,
+          "mean": 0.0035839999999999995
+        },
+        "113": {
+          "n": 128,
+          "p50": 0,
+          "p95": 0.065536,
+          "mean": 0.008704000000000002
+        },
+        "122": {
+          "n": 128,
+          "p50": 0.32767999999999997,
+          "p95": 0.524288,
+          "mean": 0.3235840000000005
+        },
+        "127": {
+          "n": 128,
+          "p50": 0,
+          "p95": 0.065536,
+          "mean": 0.004608
+        },
+        "128": {
+          "n": 128,
+          "p50": 0,
+          "p95": 0.065536,
+          "mean": 0.005632000000000001
+        },
+        "131": {
+          "n": 128,
+          "p50": 0.262144,
+          "p95": 0.262144,
+          "mean": 0.2549759999999995
+        },
+        "132": {
+          "n": 128,
+          "p50": 0.458752,
+          "p95": 0.458752,
+          "mean": 0.44492799999999916
+        },
+        "133": {
+          "n": 128,
+          "p50": 0.262144,
+          "p95": 0.32767999999999997,
+          "mean": 0.29235199999999983
+        },
+        "134": {
+          "n": 128,
+          "p50": 0.131072,
+          "p95": 0.131072,
+          "mean": 0.10393599999999978
+        },
+        "164": {
+          "n": 128,
+          "p50": 0.458752,
+          "p95": 0.524288,
+          "mean": 0.48742399999999925
+        },
+        "184": {
+          "n": 128,
+          "p50": 0.7864319999999999,
+          "p95": 0.9175039999999999,
+          "mean": 0.8130560000000003
+        },
+        "185": {
+          "n": 128,
+          "p50": 4.063232,
+          "p95": 5.5705599999999995,
+          "mean": 4.221952000000003
+        },
+        "186": {
+          "n": 128,
+          "p50": 0.32767999999999997,
+          "p95": 0.524288,
+          "mean": 0.3614720000000006
+        },
+        "190": {
+          "n": 128,
+          "p50": 0.32767999999999997,
+          "p95": 0.393216,
+          "mean": 0.3712000000000007
+        },
+        "192": {
+          "n": 128,
+          "p50": 0,
+          "p95": 0,
+          "mean": 0
+        },
+        "193": {
+          "n": 128,
+          "p50": 2.424832,
+          "p95": 4.063232,
+          "mean": 2.5748480000000007
+        },
+        "198": {
+          "n": 128,
+          "p50": 0.065536,
+          "p95": 0.065536,
+          "mean": 0.03891199999999994
+        },
+        "199": {
+          "n": 128,
+          "p50": 0,
+          "p95": 0.065536,
+          "mean": 0.008192000000000001
+        },
+        "200": {
+          "n": 128,
+          "p50": 0,
+          "p95": 0,
+          "mean": 0.0025599999999999998
+        },
+        "201": {
+          "n": 128,
+          "p50": 0,
+          "p95": 0.065536,
+          "mean": 0.0035839999999999995
+        },
+        "205": {
+          "n": 128,
+          "p50": 0,
+          "p95": 0.065536,
+          "mean": 0.006144000000000001
+        },
+        "206": {
+          "n": 128,
+          "p50": 0,
+          "p95": 0.065536,
+          "mean": 0.017408000000000003
+        },
+        "210": {
+          "n": 128,
+          "p50": 0,
+          "p95": 0.065536,
+          "mean": 0.006656000000000001
+        },
+        "227": {
+          "n": 128,
+          "p50": 15.663103999999999,
+          "p95": 17.498112,
+          "mean": 15.982080000000005
+        },
+        "244": {
+          "n": 128,
+          "p50": 0.458752,
+          "p95": 0.6553599999999999,
+          "mean": 0.5022719999999995
+        },
+        "245": {
+          "n": 128,
+          "p50": 0,
+          "p95": 0.065536,
+          "mean": 0.02201599999999999
+        },
+        "246": {
+          "n": 128,
+          "p50": 0,
+          "p95": 0.131072,
+          "mean": 0.04300799999999999
+        },
+        "247": {
+          "n": 128,
+          "p50": 0.262144,
+          "p95": 0.720896,
+          "mean": 0.3968000000000003
+        },
+        "248": {
+          "n": 128,
+          "p50": 0.131072,
+          "p95": 0.196608,
+          "mean": 0.13465599999999975
+        },
+        "249": {
+          "n": 128,
+          "p50": 0.262144,
+          "p95": 0.6553599999999999,
+          "mean": 0.35123200000000004
+        },
+        "253": {
+          "n": 128,
+          "p50": 0,
+          "p95": 0.065536,
+          "mean": 0.015872000000000004
+        },
+        "255": {
+          "n": 128,
+          "p50": 0.196608,
+          "p95": 0.65536,
+          "mean": 0.346112
+        },
+        "299": {
+          "n": 128,
+          "p50": 1.769472,
+          "p95": 2.1626879999999997,
+          "mean": 1.845248
+        },
+        "300": {
+          "n": 128,
+          "p50": 0,
+          "p95": 0.065536,
+          "mean": 0.004608
+        },
+        "304": {
+          "n": 128,
+          "p50": 1.048576,
+          "p95": 1.2451839999999998,
+          "mean": 1.0905599999999993
+        }
+      },
+      "cpuScopes": {
+        "FrameCoordinator.beginFrame": {
+          "n": 131,
+          "p50": 0.08000001311302185,
+          "p95": 0.24500000476837158,
+          "mean": 0.10736641265053785
+        },
+        "NativeSurface.prepareFrameNow": {
+          "n": 131,
+          "p50": 0.0599999725818634,
+          "p95": 0.125,
+          "mean": 0.07076335863302682
+        },
+        "FrameCoordinator.submitFrame": {
+          "n": 131,
+          "p50": 0.25999999046325684,
+          "p95": 0.5300000011920929,
+          "mean": 0.28973282316258847
+        }
+      },
+      "resourceEventLoss": 0,
+      "memory": {
+        "revision": 504,
+        "resources": [
+          {
+            "owner": "XeGtaoTemporal",
+            "category": "history",
+            "kind": "buffer",
+            "liveCount": 1,
+            "retiredCount": 0,
+            "knownLogicalBytes": 144,
+            "estimatedFootprintBytes": 0,
+            "unknownSizeCount": 0
+          },
+          {
+            "owner": "NativeTaaRuntime",
+            "category": "history",
+            "kind": "buffer",
+            "liveCount": 1,
+            "retiredCount": 0,
+            "knownLogicalBytes": 64,
+            "estimatedFootprintBytes": 0,
+            "unknownSizeCount": 0
+          },
+          {
+            "owner": "NativeTaaRuntime",
+            "category": "history",
+            "kind": "texture",
+            "liveCount": 4,
+            "retiredCount": 0,
+            "knownLogicalBytes": 0,
+            "estimatedFootprintBytes": 33177620,
+            "unknownSizeCount": 0
+          },
+          {
+            "owner": "Fsr3UpscalerRuntime",
+            "category": "history",
+            "kind": "buffer",
+            "liveCount": 2,
+            "retiredCount": 0,
+            "knownLogicalBytes": 176,
+            "estimatedFootprintBytes": 0,
+            "unknownSizeCount": 0
+          },
+          {
+            "owner": "Fsr3UpscalerRuntime",
+            "category": "history",
+            "kind": "texture",
+            "liveCount": 1,
+            "retiredCount": 0,
+            "knownLogicalBytes": 0,
+            "estimatedFootprintBytes": 1,
+            "unknownSizeCount": 0
+          },
+          {
+            "owner": "VirtualTextureResidency",
+            "category": "resident",
+            "kind": "texture",
+            "liveCount": 2,
+            "retiredCount": 0,
+            "knownLogicalBytes": 0,
+            "estimatedFootprintBytes": 56164352,
+            "unknownSizeCount": 0
+          },
+          {
+            "owner": "VirtualTextureFeedback",
+            "category": "resident",
+            "kind": "buffer",
+            "liveCount": 13,
+            "retiredCount": 0,
+            "knownLogicalBytes": 2753188,
+            "estimatedFootprintBytes": 0,
+            "unknownSizeCount": 0
+          },
+          {
+            "owner": "GPUStagingBufferAllocator",
+            "category": "upload",
+            "kind": "buffer",
+            "liveCount": 37,
+            "retiredCount": 0,
+            "knownLogicalBytes": 624864,
+            "estimatedFootprintBytes": 0,
+            "unknownSizeCount": 0
+          },
+          {
+            "owner": "GpuAssetStore",
+            "category": "resident",
+            "kind": "buffer",
+            "liveCount": 13,
+            "retiredCount": 0,
+            "knownLogicalBytes": 1412,
+            "estimatedFootprintBytes": 0,
+            "unknownSizeCount": 0
+          },
+          {
+            "owner": "GpuScene",
+            "category": "resident",
+            "kind": "buffer",
+            "liveCount": 3,
+            "retiredCount": 0,
+            "knownLogicalBytes": 165952,
+            "estimatedFootprintBytes": 0,
+            "unknownSizeCount": 0
+          },
+          {
+            "owner": "GpuRenderWorld",
+            "category": "resident",
+            "kind": "buffer",
+            "liveCount": 1,
+            "retiredCount": 0,
+            "knownLogicalBytes": 848,
+            "estimatedFootprintBytes": 0,
+            "unknownSizeCount": 0
+          },
+          {
+            "owner": "NativeTemporalSeed",
+            "category": "history",
+            "kind": "buffer",
+            "liveCount": 1,
+            "retiredCount": 0,
+            "knownLogicalBytes": 272,
+            "estimatedFootprintBytes": 0,
+            "unknownSizeCount": 0
+          },
+          {
+            "owner": "NativeTemporalSeed",
+            "category": "resident",
+            "kind": "texture",
+            "liveCount": 4,
+            "retiredCount": 0,
+            "knownLogicalBytes": 0,
+            "estimatedFootprintBytes": 91238400,
+            "unknownSizeCount": 0
+          },
+          {
+            "owner": "ViewGeometryExecution",
+            "category": "transient",
+            "kind": "buffer",
+            "liveCount": 46,
+            "retiredCount": 0,
+            "knownLogicalBytes": 5572784,
+            "estimatedFootprintBytes": 0,
+            "unknownSizeCount": 0
+          },
+          {
+            "owner": "GPUTextureAllocator",
+            "category": "transient",
+            "kind": "texture",
+            "liveCount": 9,
+            "retiredCount": 0,
+            "knownLogicalBytes": 0,
+            "estimatedFootprintBytes": 122067840,
+            "unknownSizeCount": 0
+          },
+          {
+            "owner": "HierarchicalZBuffer",
+            "category": "transient",
+            "kind": "buffer",
+            "liveCount": 2,
+            "retiredCount": 0,
+            "knownLogicalBytes": 528,
+            "estimatedFootprintBytes": 0,
+            "unknownSizeCount": 0
+          },
+          {
+            "owner": "GPUBufferAllocator",
+            "category": "transient",
+            "kind": "buffer",
+            "liveCount": 4,
+            "retiredCount": 0,
+            "knownLogicalBytes": 49766992,
+            "estimatedFootprintBytes": 0,
+            "unknownSizeCount": 0
+          },
+          {
+            "owner": "GpuNativeMaterialPublication",
+            "category": "resident",
+            "kind": "buffer",
+            "liveCount": 3,
+            "retiredCount": 0,
+            "knownLogicalBytes": 19300,
+            "estimatedFootprintBytes": 0,
+            "unknownSizeCount": 0
+          },
+          {
+            "owner": "SSSR",
+            "category": "history",
+            "kind": "buffer",
+            "liveCount": 8,
+            "retiredCount": 0,
+            "knownLogicalBytes": 29817400,
+            "estimatedFootprintBytes": 0,
+            "unknownSizeCount": 0
+          },
+          {
+            "owner": "SSSR",
+            "category": "history",
+            "kind": "texture",
+            "liveCount": 9,
+            "retiredCount": 0,
+            "knownLogicalBytes": 0,
+            "estimatedFootprintBytes": 29753168,
+            "unknownSizeCount": 0
+          },
+          {
+            "owner": "XeGtaoTemporal",
+            "category": "history",
+            "kind": "texture",
+            "liveCount": 6,
+            "retiredCount": 0,
+            "knownLogicalBytes": 0,
+            "estimatedFootprintBytes": 41472000,
+            "unknownSizeCount": 0
+          },
+          {
+            "owner": "ShadowMeshletBounds",
+            "category": "transient",
+            "kind": "buffer",
+            "liveCount": 3,
+            "retiredCount": 0,
+            "knownLogicalBytes": 65648,
+            "estimatedFootprintBytes": 0,
+            "unknownSizeCount": 0
+          },
+          {
+            "owner": "ShadowDirtyDomain",
+            "category": "transient",
+            "kind": "buffer",
+            "liveCount": 2,
+            "retiredCount": 0,
+            "knownLogicalBytes": 12112,
+            "estimatedFootprintBytes": 0,
+            "unknownSizeCount": 0
+          },
+          {
+            "owner": "FinalPixelLighting",
+            "category": "transient",
+            "kind": "buffer",
+            "liveCount": 4,
+            "retiredCount": 0,
+            "knownLogicalBytes": 1315920,
+            "estimatedFootprintBytes": 0,
+            "unknownSizeCount": 0
+          },
+          {
+            "owner": "LocalLightWork",
+            "category": "transient",
+            "kind": "buffer",
+            "liveCount": 10,
+            "retiredCount": 0,
+            "knownLogicalBytes": 640,
+            "estimatedFootprintBytes": 0,
+            "unknownSizeCount": 0
+          },
+          {
+            "owner": "NativeExecutionBins",
+            "category": "transient",
+            "kind": "buffer",
+            "liveCount": 5,
+            "retiredCount": 0,
+            "knownLogicalBytes": 777784,
+            "estimatedFootprintBytes": 0,
+            "unknownSizeCount": 0
+          },
+          {
+            "owner": "VsmGeometryRaster",
+            "category": "transient",
+            "kind": "buffer",
+            "liveCount": 11,
+            "retiredCount": 0,
+            "knownLogicalBytes": 393168,
+            "estimatedFootprintBytes": 0,
+            "unknownSizeCount": 0
+          },
+          {
+            "owner": "NativeSurface",
+            "category": "transient",
+            "kind": "buffer",
+            "liveCount": 7,
+            "retiredCount": 0,
+            "knownLogicalBytes": 784,
+            "estimatedFootprintBytes": 0,
+            "unknownSizeCount": 0
+          },
+          {
+            "owner": "NativeSurface",
+            "category": "transient",
+            "kind": "texture",
+            "liveCount": 1,
+            "retiredCount": 0,
+            "knownLogicalBytes": 0,
+            "estimatedFootprintBytes": 4,
+            "unknownSizeCount": 0
+          }
+        ],
+        "totalBytes": 465163365,
+        "peakBytes": 465986857,
+        "liveBytes": 465163365,
+        "retiredBytes": 0,
+        "livePeakBytes": 465986857,
+        "retiredPeakBytes": 19604,
+        "createdCount": 354,
+        "destroyedCount": 141,
+        "counts": {
+          "buffer": 177,
+          "texture": 36,
+          "sampler": 0,
+          "bindGroup": 0,
+          "pipeline": 0
+        },
+        "categories": {
+          "history": {
+            "bytes": 134220845,
+            "peakBytes": 134220845,
+            "count": 33
+          },
+          "resident": {
+            "bytes": 150343452,
+            "peakBytes": 150362752,
+            "count": 39
+          },
+          "transient": {
+            "bytes": 179974204,
+            "peakBytes": 180783260,
+            "count": 104
+          },
+          "upload": {
+            "bytes": 624864,
+            "peakBytes": 624864,
+            "count": 37
+          },
+          "profiler": {
+            "bytes": 0,
+            "peakBytes": 36864,
+            "count": 0
+          }
+        },
+        "owners": {
+          "XeGtaoTemporal": {
+            "buffer": 144,
+            "texture": 41472000
+          },
+          "NativeTaaRuntime": {
+            "buffer": 64,
+            "texture": 33177620
+          },
+          "Fsr3UpscalerRuntime": {
+            "buffer": 176,
+            "texture": 1
+          },
+          "VirtualTextureResidency": {
+            "texture": 56164352
+          },
+          "VirtualTextureFeedback": {
+            "buffer": 2753188
+          },
+          "GPUStagingBufferAllocator": {
+            "buffer": 624864
+          },
+          "GpuAssetStore": {
+            "buffer": 1412
+          },
+          "GpuScene": {
+            "buffer": 165952
+          },
+          "GpuRenderWorld": {
+            "buffer": 848
+          },
+          "NativeTemporalSeed": {
+            "buffer": 272,
+            "texture": 91238400
+          },
+          "ViewGeometryExecution": {
+            "buffer": 5572784
+          },
+          "GPUTextureAllocator": {
+            "texture": 122067840
+          },
+          "HierarchicalZBuffer": {
+            "buffer": 528
+          },
+          "GPUBufferAllocator": {
+            "buffer": 49766992
+          },
+          "GpuNativeMaterialPublication": {
+            "buffer": 19300
+          },
+          "SSSR": {
+            "buffer": 29817400,
+            "texture": 29753168
+          },
+          "ShadowMeshletBounds": {
+            "buffer": 65648
+          },
+          "ShadowDirtyDomain": {
+            "buffer": 12112
+          },
+          "FinalPixelLighting": {
+            "buffer": 1315920
+          },
+          "LocalLightWork": {
+            "buffer": 640
+          },
+          "NativeExecutionBins": {
+            "buffer": 777784
+          },
+          "VsmGeometryRaster": {
+            "buffer": 393168
+          },
+          "NativeSurface": {
+            "buffer": 784,
+            "texture": 4
+          }
+        }
+      },
+      "unknown": [
+        "hardware DRAM traffic",
+        "registers/occupancy",
+        "CPU worker busy",
+        "physical per-resource VRAM"
+      ]
+    }
+  ],
+  "errors": [],
+  "qualification": "captured; inspect per-window completeness and scene availability"
+}

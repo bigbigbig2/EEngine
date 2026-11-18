@@ -16,6 +16,7 @@ import { lowerNativeMaterial } from "../../.test-dist/shaders/native_material.js
 test("directional AO is decoded once in material scope and shared by IBL and SSSR", () => {
   const graph = new AppearanceGraphBuilder();
   graph.output("baseColor", graph.constant([0.2, 0.3, 0.4]));
+  graph.output("coatWeight", graph.constant(0.5));
   const program = lowerNativeMaterial(compileAppearanceGraph(graph.build()));
   const descriptor = nativeSurfaceDescriptor(program, [], {
     compact: true,
@@ -52,7 +53,7 @@ test("directional AO is decoded once in material scope and shared by IBL and SSS
   assert.match(shader, /native_light_visibility\(product.a, micro_visibility\)/);
   const main = shader.slice(shader.indexOf("fn main("));
   assert.doesNotMatch(shader, /fn vsm_sample_directional|fn atmosphere_sun_irradiance|fn cloud_solar_world/);
-  assert.ok(main.indexOf("seed_surface(") < main.indexOf("native_surface_attributes("));
+  assert.ok(main.indexOf("seed_surface(") < main.indexOf("native_surface_attributes"));
   assert.equal(descriptor.groups[1].find((entry) => entry.binding === 13).texture.sampleType, "unfilterable-float");
   assert.ok(!descriptor.groups[1].some((entry) => [8, 10, 14, 16, 20, 21, 22, 31].includes(entry.binding)));
   assert.doesNotMatch(main, /sun_response|local_color|environment_color/);

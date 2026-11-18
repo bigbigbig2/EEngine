@@ -343,7 +343,7 @@ const PRODUCT_SPEC: Readonly<
   "opaque-directional": {
     producer: "surface",
     domain: "internal-full",
-    format: "rgba32float",
+    format: "rgba16float",
     value: "unexposed Rec709 solar irradiance and VSM visibility",
     coverage: "full internal opaque winners",
     invalid: "zero irradiance and unit visibility",
