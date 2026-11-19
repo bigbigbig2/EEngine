@@ -88,3 +88,9 @@ GTX 1650 Ti、1080p 默认效果 A/B/B/A，对照 `512104aa3a1d`，候选 `88970
 两场各自首机位的 admitted Models 数、最终实例行数、管线完成数相等（Bistro 839／1591／154，Dungeon 807／842／99）；不是逐页序列重放。无页面错误、Wanted 缺页归零、释放后 live bytes 为零。Bistro Native 材质准备阶段并未同比提速，整链差值不独占归因于哪一个新重叠点。Bistro 暖帧 CPU P50/P95 `1.850/2.725 → 1.805/2.600 ms`。Dungeon 首轮 64 帧 `1.905/3.275 → 2.415/3.910 ms`，失败信号保留；再用同一版本/资产每腿 192 完整 GPU 样本 ABBA（`closure-long-dungeon-*`），CPU `1.955/3.455 → 1.985/3.560 ms`，GPU `10.617/11.141 → 10.682/11.141 ms`，两组单腿 CPU 分位区间重叠，早期大回退未稳定复现。长窗口补测也同向确认首 GPU、完整材质与就绪更早，不能据此声称 Dungeon 稳定帧提速。
 
 **正确性**：新鲜 `build:test`、生产 `build`、31 个资产 range / startup / 场景发布合同及真机 `asset-release-dungeon`（基础包 798 placements）、`native-surface-frontend-production`、`multi-view`、`streaming-vt-feedback` 通过。资产原件复用上节 junction，未重新 Cook；压测和失败历史保留。该切片可保留；没有证明大规模多 View 发布 CPU 或 driver 冷编译本身有稳定收益，不把整 M6 标为已收尾。下一步若继续追大幅首屏压缩，先拿到同一组实际 Native program 身份、每批 G/Q/材质等待与 driver 编译时间；只有能删掉重复真实编译或跨入场关键链时再切生产。
+
+## V6 整合：Release 定向准入
+
+`AssetRelease` 复用 `CookedAssetCredit` 替换广播唤醒；相同四槽/64 MiB、30 s deadline，槽位覆盖获取至认证。`location`、`locations` 共用前缀认证和 LRU，`readMany` 批量定位后仍逐 blob 验证，并保持原逻辑顺序和 gap/overfetch 上界。取消单一 locator waiter 不使共享读取失效；关闭 Release 会取消整条前沿，已准入工作在 finally 归还，排队不占内存 credit。没有新缓存、GPU owner 或提交。定向合同 12/12，包括四槽饱和、关闭后零等待/零在途字节、取消重试、同页认证和裁剪容量。首次 3 个 activation 失败为缺本地测试 cooker，可用既有同 ABI 工具，配置后通过，未重 Cook 场景资产。
+
+同时含已提交 M4 投影优化的候选，相对整体 `8d267cfd`，原包 1080p ABBA，各腿 128 个完整 timestamp：Bistro 完整视角 `63.37/62.04 → 61.04/59.25 s`；Dungeon `11.11/17.79 → 11.10/10.50 s`，后侧基线从导航到首 GPU 偏慢，不用均值放大收益。Bistro 首 GPU `23.67/22.41 → 24.87/21.03 s`，并非每腿更快；完整材质 `45.63/44.23 → 45.71/42.70 s`。Dungeon 首 GPU `7.51/13.97 → 7.40/6.89 s`，完整材质 `11.05/17.59 → 10.98/10.37 s`。PSO 数未减（154/99），完整材质冷编译和多 View CPU 资格仍未取得。此对照不能单独归因给 Release 调度；只保留可证的队列减负与相同资源上界，不把 M6 判为整体达标。原件 `.local/validation/v6-convergence/range-*`。

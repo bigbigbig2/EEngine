@@ -172,6 +172,20 @@ test("range frontier uses four existing IO credits and drains corrupt/cancelled 
     assert.equal(active, 0);
     assert.ok(peak <= 4);
     assert.equal((await release.readMany(ids)).size, 8, "retry succeeds after all credits drain");
+
+    const closing = release.readMany(ids);
+    const closed = assert.rejects(closing, /release closed under range pressure/);
+    for (let attempt = 0; attempt < 100 && release.evidence().waiting === 0; attempt++) {
+      await new Promise((resolve) => setImmediate(resolve));
+    }
+    assert.ok(release.evidence().waiting > 0);
+    assert.equal(release.evidence().inFlight, 4);
+    release.close(new Error("release closed under range pressure"));
+    await closed;
+    assert.equal(release.evidence().waiting, 0);
+    assert.equal(release.evidence().inFlight, 0);
+    assert.equal(release.evidence().inFlightEncodedBytes, 0);
+    assert.equal(active, 0);
   } finally {
     release?.close();
     globalThis.fetch = fetch;

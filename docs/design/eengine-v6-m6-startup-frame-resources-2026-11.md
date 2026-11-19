@@ -56,6 +56,12 @@ FrameGraph 管 graph 内 alias 编码和释放；跨帧仍由 `GraphicsContext.a
 
 ## 余下收口：区分外部等待、驱动编译和编码长尾
 
+### V6 整合候选：Release 有界定向唤醒（Q0）
+
+当前 Bistro / Dungeon 导航至首个 GPU 是 20.43 / 8.04 s；首次图门仅 154 / 147 ms。先删除资产读取前沿的可证重复工作：现役 Release 四槽 I/O 每归还一槽，会唤醒所有挂起的 locator/metadata 读取，未获槽的重新分配 promise 和 abort handlers；大 Material 的 locator 并发可触达 256 个前缀。保留相同范围、字节和认证边界，复用已有 `CookedAssetCredit` 的 FIFO 定向唤醒，读取 credit 从启动到检验完成交还。冷 `readMany` 同一批使用现有 `locations` 按前缀合并，和 G/Q 批共用认证与 LRU。Cooked Worker/VT 八槽仍独立；这不是扩大读取并发，也不承诺 VT 或 driver 编译提速。
+
+**Cost Card。** 每次读取新增一个现有 credit 节点（仅挂起至准入）与 release 计数，不增加 payload、持久缓存或 GPU bytes/ALU/samples/barriers/dispatch。`W` 个同时等待、一次释放一槽时删除 `W−1` 个无效恢复和 listener 重新注册；`W=1/2/256` 时省 `0/50/99.6%` 的恢复。批 locator 增加临时分组、每前缀只等一次共享 I/O；无同前缀重复时分组有少量 CPU 税。FIFO 对极高并发的大字节请求允许正常反压，当前默认四槽且每任务至多 8 MiB 时 64 MiB byte credit 不构成 HOL，16 槽自定义会显式受双预算限制。关闭时挂起调用取消，单 locator waiter 取消不撤销 sibling；不改发布/认证规则。保留条件：定向证明取消与完整认证，真实两场复测首屏和暖帧；局部调度收益单列。
+
 1. **先固定身份、再画关键路径。** 用相同原 release / 相机 / admitted Model 集，记录每批 Model 的 geometry descriptor、有效 G/Q、材质目录以及可用粗层的开始/完成；用已经存在的编译记录同时对齐 `AppearanceProgramRegistry` 的完整 WGSL/layout identity、队列和真实 driver PSO 调用。用发生时间和等待边界识别最后阻塞者，不用累计 CPU 或编译时间推算。跟踪完整材质前后的首批原输出以及完整视角，防止把工作后移冒充收益。
 2. **只消除被证实的重复工作。** 若同签名确实多次调用 driver，就修精确 key、保留 owner 或重复准备；等价必须覆盖源码、入口、布局与 capability，不能跨设备持有 pipeline。若签名原本唯一，就从前端 shader 结构与上屏临界材料入手，先做成本和独立数值测试，不为了少编译改成 VM 或删效果。若等待主要在 source/codec，则继续用批次、验证 lease 和真实失败语义消除串行依赖，不加生产 A/B 开关。
 3. **CPU 和生命周期独立验收。** 同已提交场景与相同移动/发布情况下对比 `ViewPrepare`、`FrameGraph encode`、普通 render CPU P50/P95；只有明确热点才继续改 uniform 或绑定。用 ABBA 同资产、相同图与各视图输出，补实际 resize、多 View、abort/retry、release 和终态账本；复测必须同时保住首帧、完整材质、完整就绪、暖帧尾部与 GPU。当前没有用户指定的固定倍数，不自定宽松阈值；重复窗口出现回退则保留原因/原件，不以缓存回收或单场提速代过。

@@ -3437,6 +3437,8 @@ V6 整合的 shadow page 投影属于 **Local**：`vsm_allocate_pages::publish_d
 
 ### 2026-11-19 · V6 M6 首屏与帧资源
 
+V6 整合的定向准入属于 **Existing Local Reuse**：设备无关的 `AssetRelease` 用当前 `CookedAssetCredit.acquire/#pump` 管四槽与 encoded 字节；`locations` 与 `location` 共用 `ReleaseLocatorPage` 的认证读取，冷 `readMany` 也用同一入口。不移植外部调度器、不改变 Cooked ABI、Cooked Worker credit 或 VT 反馈/发布。
+
 - **Existing reuse + Local**：以 `e51a9113` 已有 `FrameGraphResourceManager::settle → GPUTextureAllocator::releaseSubmitted`、`ResourceAccounting::estimateTextureBytes`、`GraphicsContext::encodeFrameMaintenance` 为固定本地基线。M6 在已有缓存与扫描里加软字节水位，保留最近 submitted fence、严格描述符匹配及 resize epoch；不移植外部 allocator 或假设 WebGPU 可查询 heap budget。参考平台 [WebGPU queue](https://www.w3.org/TR/webgpu/#gpuqueue) 对同队列提交顺序与 `onSubmittedWorkDone` 的保证；不把应用可计算的纹理 footprint 当驱动 VRAM。来源采用状态不变。
 - **Existing reuse + Local**：同一 `e51a9113` 的 `nativeSurfacePublicationDescriptors → AppearanceProgramRegistry::preflight/acquire → GpuNativeMaterialPublication` 保持完整 canonical WGSL/layout 相等和有界 lease，既有不可变描述复用该 key 和每设备验证。`GpuNativeMaterialScene` 快照的 VT 标志和 `ScenePublication` 的待发布计数沿已存在的生产数据与事务推进；不新增跨 owner 存储、shader 或外部实现。原固定 VSM/SSSR 异步编译保留；两种提早发起顺序的负结果见 [M6 执行](../implementation/eengine-v6-m6-startup-frame-resources-execution-2026-11.md)。
 - **Existing reuse + Local**：沿同基线的 `AssetReleaseScene` Model task → `AssetRelease::locations` → `CookedAssetPreparation::readGeometry` → `GpuModelResidency`，复用原目录、共享认证、读/codec admission 与 `mapProduct`。只重叠独立 metadata 链与同批 locator 解析，不采用新 codec、新包布局或额外运行时预取池；原 commit 仍等待完整粗层。实测与失败保留见 [M6 U4 执行](../implementation/eengine-v6-m6-startup-frame-resources-execution-2026-11.md#u4--cooked-依赖准备重叠)。

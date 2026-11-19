@@ -2,6 +2,7 @@ import { imageTextureHash, checkedImageHash } from "./ImageTextureProduct.js";
 import { HttpRangeReadablePackV6 } from "./OegPackV6.js";
 import { productBytes } from "./MaterialProduct.js";
 import { imageRanges } from "./codec/ImageTextureDelivery.js";
+import { CookedAssetCredit } from "./codec/CookedAssetCredit.js";
 import { AssetRangeScheduler, type AssetRangeRead } from "./AssetRangeScheduler.js";
 
 import { ReleaseLocatorPage, type ReleaseLocator } from "./ReleaseLocator.js";
@@ -29,6 +30,7 @@ export interface AssetAccessEvent {
 }
 export type AssetAccessObserver = (event: AssetAccessEvent) => void;
 type AccessContext = Pick<AssetAccessEvent, "cell">;
+const RELEASE_ENCODED_BYTES = 64 * 1024 ** 2;
 export interface ReleaseRoot {
   readonly schema: "eengine-asset-release-v2";
   readonly profile: "exact-soa4-query4-image5-scene1";
@@ -60,17 +62,13 @@ export class AssetRelease {
   #locatorReads = 0;
   #locatorHits = 0;
   #locatorEvictions = 0;
-  #active = 0;
-  #encodedBytes = 0;
-  #peakEncodedBytes = 0;
-  readonly #rangeConcurrency: number;
+  readonly #ioCredit: CookedAssetCredit;
   #scheduler?: AssetRangeScheduler;
   readonly #startupLocations = new Map<string, ReleaseBlobLocation>();
   readonly #startupBytes = new Map<string, Uint8Array<ArrayBuffer>>();
   #startupRetainedBytes = 0;
   #startupPrefetching = false;
   #startupInstalling = false;
-  #waiters = new Set<() => void>();
   #reads = 0;
   #fetchedBytes = 0;
   private constructor(
@@ -80,17 +78,18 @@ export class AssetRelease {
     options: AssetReleaseOptions = {}
   ) {
     this.#locatorCacheBytes = options.locatorCacheBytes ?? 8 * 1024 ** 2;
-    this.#rangeConcurrency = options.rangeConcurrency ?? 4;
+    const rangeConcurrency = options.rangeConcurrency ?? 4;
     if (!Number.isSafeInteger(this.#locatorCacheBytes) || this.#locatorCacheBytes < 512 * 1024) {
       throw new RangeError("Release locator cache must be a finite byte count of at least 512 KiB");
     }
     if (
-      !Number.isSafeInteger(this.#rangeConcurrency) ||
-      this.#rangeConcurrency < 1 ||
-      this.#rangeConcurrency > 16
+      !Number.isSafeInteger(rangeConcurrency) ||
+      rangeConcurrency < 1 ||
+      rangeConcurrency > 16
     ) {
       throw new RangeError("Release range concurrency must be in 1..16");
     }
+    this.#ioCredit = new CookedAssetCredit({ total: rangeConcurrency, encoded: RELEASE_ENCODED_BYTES, ready: 0 });
   }
 
   static async open(
@@ -147,36 +146,62 @@ export class AssetRelease {
       AbortSignal.timeout(30000),
       ...(signal ? [signal] : [])
     ]);
-    while (this.#active >= this.#rangeConcurrency || this.#encodedBytes + bytes > 64 * 1024 ** 2) {
-      bounded.throwIfAborted();
-      await new Promise<void>((resolve, reject) => {
-        const wake = () => {
-          cleanup();
-          resolve();
-        };
-        const abort = () => {
-          cleanup();
-          reject(bounded.reason);
-        };
-        const cleanup = () => {
-          this.#waiters.delete(wake);
-          bounded.removeEventListener("abort", abort);
-        };
-        this.#waiters.add(wake);
-        bounded.addEventListener("abort", abort, { once: true });
-      });
-    }
-    bounded.throwIfAborted();
-    this.#active++;
-    this.#encodedBytes += bytes;
-    this.#peakEncodedBytes = Math.max(this.#peakEncodedBytes, this.#encodedBytes);
+    const release = await this.#ioCredit.acquire({ total: 1, encoded: bytes, ready: 0 }, 1, bounded);
     try {
+      bounded.throwIfAborted();
       return await work(bounded);
     } finally {
-      this.#active--;
-      this.#encodedBytes -= bytes;
-      for (const wake of [...this.#waiters]) wake();
+      release();
     }
+  }
+
+  #locatorPage(prefix: string): ReleaseLocatorPage | Promise<ReleaseLocatorPage> {
+    const page = this.#pages.get(prefix);
+    if (page) {
+      this.#locatorHits++;
+      this.#pages.delete(prefix);
+      this.#pages.set(prefix, page);
+      return page;
+    }
+    const inFlight = this.#pending.get(prefix);
+    if (inFlight) {
+      return inFlight;
+    }
+    const entry = this.root.locatorPages[prefix];
+    if (!entry) {
+      throw new Error("Missing release blob prefix");
+    }
+    const pending = this.#io(async (bounded) => {
+      const response = await fetch(new URL(relativeUri(entry.uri), this.url), { signal: bounded });
+      const bytes = await boundedResponse(response, entry.bytes, entry.bytes);
+      this.#reads++;
+      this.#fetchedBytes += bytes.length;
+      if ((await imageTextureHash(bytes)) !== entry.id) {
+        throw new Error("Release locator page hash mismatch");
+      }
+      bounded.throwIfAborted();
+      const records = new ReleaseLocatorPage(bytes, prefix);
+      this.#locatorReads++;
+      while (this.#pages.size && this.#metadataBytes + records.retainedBytes > this.#locatorCacheBytes) {
+        const key = this.#pages.keys().next().value!;
+        this.#metadataBytes -= this.#pages.get(key)!.retainedBytes;
+        this.#pages.delete(key);
+        this.#locatorEvictions++;
+      }
+      this.#metadataBytes += records.retainedBytes;
+      this.#pages.set(prefix, records);
+      return records;
+    }).finally(() => this.#pending.delete(prefix));
+    this.#pending.set(prefix, pending);
+    return pending;
+  }
+
+  #resolveLocator(page: ReleaseLocatorPage, id: string): ReleaseBlobLocation {
+    const location = page.get(id);
+    if (!location) {
+      throw new Error("Release dependency blob is missing");
+    }
+    return Object.freeze({ ...location, uri: new URL(location.uri, this.url).href });
   }
 
   async location(id: string, signal?: AbortSignal): Promise<ReleaseBlobLocation> {
@@ -184,47 +209,16 @@ export class AssetRelease {
     this.#abort.signal.throwIfAborted();
     signal?.throwIfAborted();
     const startup = this.#startupLocations.get(id);
-    if (startup) return startup;
-    const prefix = id.slice(0, 2);
-    let page = this.#pages.get(prefix);
-    if (!page) {
-      const entry = this.root.locatorPages[prefix];
-      if (!entry) throw new Error("Missing release blob prefix");
-      let pending = this.#pending.get(prefix);
-      if (!pending) {
-        pending = this.#io(async (bounded) => {
-          const response = await fetch(new URL(relativeUri(entry.uri), this.url), { signal: bounded });
-          const bytes = await boundedResponse(response, entry.bytes, entry.bytes);
-          this.#reads++;
-          this.#fetchedBytes += bytes.length;
-          if ((await imageTextureHash(bytes)) !== entry.id)
-            throw new Error("Release locator page hash mismatch");
-          const records = new ReleaseLocatorPage(bytes, prefix);
-          this.#abort.signal.throwIfAborted();
-          this.#locatorReads++;
-          while (this.#pages.size && this.#metadataBytes + records.retainedBytes > this.#locatorCacheBytes) {
-            const key = this.#pages.keys().next().value!;
-            this.#metadataBytes -= this.#pages.get(key)!.retainedBytes;
-            this.#pages.delete(key);
-            this.#locatorEvictions++;
-          }
-          this.#metadataBytes += records.retainedBytes;
-          this.#pages.set(prefix, records);
-          return records;
-        }).finally(() => this.#pending.delete(prefix));
-        this.#pending.set(prefix, pending);
-      }
-      page = await waitFor(pending, AbortSignal.any([this.#abort.signal, ...(signal ? [signal] : [])]));
-    } else {
-      this.#locatorHits++;
-      this.#pages.delete(prefix);
-      this.#pages.set(prefix, page);
+    if (startup) {
+      return startup;
     }
+    const page = this.#locatorPage(id.slice(0, 2));
+    const resolved = page instanceof ReleaseLocatorPage
+      ? page
+      : await waitFor(page, signal ? AbortSignal.any([this.#abort.signal, signal]) : this.#abort.signal);
     signal?.throwIfAborted();
     this.#abort.signal.throwIfAborted();
-    const location = page.get(id);
-    if (!location) throw new Error("Release dependency blob is missing");
-    return Object.freeze({ ...location, uri: new URL(location.uri, this.url).href });
+    return this.#resolveLocator(resolved, id);
   }
 
   async locations(ids: readonly string[], signal?: AbortSignal): Promise<Map<string, ReleaseBlobLocation>> {
@@ -255,53 +249,16 @@ export class AssetRelease {
       }
       group.push(id);
     }
-    const combined = AbortSignal.any([this.#abort.signal, ...(signal ? [signal] : [])]);
+    const combined = signal ? AbortSignal.any([this.#abort.signal, signal]) : this.#abort.signal;
     await Promise.all(
       [...byPrefix].map(async ([prefix, group]) => {
-        let page = this.#pages.get(prefix);
-        if (!page) {
-          const entry = this.root.locatorPages[prefix];
-          if (!entry) throw new Error("Missing release blob prefix");
-          let pending = this.#pending.get(prefix);
-          if (!pending) {
-            pending = this.#io(async (bounded) => {
-              const response = await fetch(new URL(relativeUri(entry.uri), this.url), {
-                signal: bounded
-              });
-              const bytes = await boundedResponse(response, entry.bytes, entry.bytes);
-              this.#reads++;
-              this.#fetchedBytes += bytes.length;
-              if ((await imageTextureHash(bytes)) !== entry.id)
-                throw new Error("Release locator page hash mismatch");
-              const records = new ReleaseLocatorPage(bytes, prefix);
-              this.#abort.signal.throwIfAborted();
-              this.#locatorReads++;
-              while (
-                this.#pages.size &&
-                this.#metadataBytes + records.retainedBytes > this.#locatorCacheBytes
-              ) {
-                const key = this.#pages.keys().next().value!;
-                this.#metadataBytes -= this.#pages.get(key)!.retainedBytes;
-                this.#pages.delete(key);
-                this.#locatorEvictions++;
-              }
-              this.#metadataBytes += records.retainedBytes;
-              this.#pages.set(prefix, records);
-              return records;
-            }).finally(() => this.#pending.delete(prefix));
-            this.#pending.set(prefix, pending);
-          }
-          page = await waitFor(pending, combined);
-        } else {
-          this.#locatorHits++;
-          this.#pages.delete(prefix);
-          this.#pages.set(prefix, page);
-        }
+        const page = this.#locatorPage(prefix);
+        const resolved = page instanceof ReleaseLocatorPage
+          ? page
+          : await waitFor(page, combined);
         combined.throwIfAborted();
         for (const id of group) {
-          const location = page.get(id);
-          if (!location) throw new Error("Release dependency blob is missing");
-          result.set(id, Object.freeze({ ...location, uri: new URL(location.uri, this.url).href }));
+          result.set(id, this.#resolveLocator(resolved, id));
         }
       })
     );
@@ -379,7 +336,8 @@ export class AssetRelease {
         totalBytes += cached.byteLength;
       } else missing.push(id);
     }
-    const locations = await Promise.all(missing.map((id) => this.location(id, signal)));
+    const byId = await this.locations(missing, signal);
+    const locations = missing.map((id) => byId.get(id)!);
     for (const location of locations) {
       totalBytes += location.bytes;
       if (totalBytes > 8 * 1024 ** 2) {
@@ -483,6 +441,7 @@ export class AssetRelease {
     return result;
   }
   evidence() {
+    const io = this.#ioCredit.evidence();
     return {
       reads: this.#reads,
       fetchedBytes: this.#fetchedBytes,
@@ -491,9 +450,10 @@ export class AssetRelease {
       locatorReads: this.#locatorReads,
       locatorHits: this.#locatorHits,
       locatorEvictions: this.#locatorEvictions,
-      inFlight: this.#active,
-      inFlightEncodedBytes: this.#encodedBytes,
-      peakEncodedBytes: this.#peakEncodedBytes,
+      inFlight: io.used.total,
+      inFlightEncodedBytes: io.used.encoded,
+      peakEncodedBytes: io.peak.encoded,
+      waiting: io.waiting,
       startupRetainedBytes: this.#startupRetainedBytes,
       rangeScheduling: this.#scheduler?.evidence() ?? null
     };
