@@ -58,6 +58,8 @@ verifies:
 
 代码与文档统一在 `perf/v6-architecture`，从 `f6c0678d` 分出，未合入 `master`。当前路线：**M1 → M3 → M2 → M5 → M4 → M6**。编号代表职责，箭头才是执行顺序；U1–U5 等是各模块内部单元。
 
+全引擎对照、已保留重构与尚未闭合的资格见 [V6 整合验收记录](implementation/eengine-v6-overall-convergence-2026-11.md)。不进入 M7。
+
 | 模块 | 接手入口 |
 | --- | --- |
 | M1 · 原生 TAA、后处理与晴空分帧 | 已提交 `b50f1e86`：[设计](design/eengine-v6-m1-native-temporal-post-sky-2026-11.md) / [执行及硬件结果](implementation/eengine-v6-m1-native-temporal-post-sky-execution-2026-11.md) |
