@@ -121,3 +121,10 @@ Bistro 未预热组只有 B1 计时内还有几何流送：发布 511 页，39/9
 1. **设计交付：有界实现已接生产，原目标未全部交付。** VT 连续 atlas copy 与逐页发布、VSM 本地失效和安全 point/stable-PCF 延迟、等工作查页均交付。不是对 PCSS/透明/雾/多 View 通用的接收深度证明；这些路径按授权保守重画。Bistro 尚无该深度证明在实景少画页的证据。
 2. **正确性和生命周期：现役范围通过。** 有独立深度/MASK、深度债务 `4,580` 项断言、固定压力 GPU、Cooked Bistro 实景回收和 multi-view 生命周期证据；未外推到其它硬件或所有场景。
 3. **同条件性能：部分通过。** 查页、此前同工作 compute 和 VT copy 的实测收益保留；默认场景自然流送仍可超过 100 ms，不能声称长尾消除。对已能多页发布的基线，VT 8–16× 没有实测支持；冷/新区域的固定目标实景提交帧数也未取得，现有固定请求 oracle 与自然路径不能互相代替。若继续追原收敛指标，先用固定请求和 range service 时间区分共享传输、解码和反馈，避免继续从 atlas copy 推断吞吐。原始成功、失败与截图都在 `.local/validation/v6-m4/`，未进入 M6。
+
+## V6 整合：选中页投影生产闭包
+
+- `publish_dirty` 填一次原 32 B 选中页记录的 cell 和物理 texel 原点。Geometry broad phase、SAT、顶点和 MASK 直接读取该记录；仍由原 clear、选中域、raster、commit 和 sampling 产品消费，未改变 Atlas、覆盖、深度、分区、提交或容量。页身份、预算、无页/溢出行为不变。记录只活在原 GPU 选中页 epoch，随同一 encoder/设备生命周期清理，无跨帧投影缓存。Q0，不改 Cooked。
+- GTX 1650 Ti、Bistro Tavern-Front、原包 1080p。固定发布/退休 `96/12`，`baseline-bistro-fixed → projection-fixed-B2` 前 9 个变动帧逐帧 selected、source、triangle、candidate、SAT incidence 完全一致（累计 75,977,682 candidates、71,316,377 incidences）。Prepare P50/P95 `2.294/2.687 → 1.835/2.425 ms`；raster `12.517/14.483 → 11.731/13.828 ms`，降 `6.3%/4.5%`。另两腿选中页历史轻微漂移，保留原件，不并入等工作对照。
+- 自然往返 ABBA 各 768 个完整样本：GPU production union P95/P99 `83.82/93.85、81.40/95.16 → 77.53/88.41、70.06/77.07 ms`。候选第一腿与基线 VG upload 相近（103.55 MB vs 102.67/105.80 MB），第二腿只有 25.15 MB，不把第二腿低尾部当作等工作收益。候选第一腿超 50 ms 帧甚至 `185 → 190`；最高仍约 100 ms。两侧回机位截图检查薄栏杆和植被，未见明显差异；不是全路径像素比较。
+- 新鲜 `build:test`、生产构建、`vsm-resident-raster` 双裁剪/MASK/abort/retry、`vsm-local-invalidation` 和 `multi-view` 通过。`vsm-v4-r1` 原夹具缺 M4 bindings、仍断言旧未量化 depth；按现行 owner 迁移后以独立角点/量化验证和 fine/coarse 实际 `publish_dirty` 数据验证通过。原失败与中间 limit 失败保留。原始材料在 `.local/validation/v6-convergence/`；本切片不改 VT 收敛或通用接收深度的原裁决。

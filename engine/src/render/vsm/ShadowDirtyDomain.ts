@@ -1,6 +1,7 @@
 import { PreparedComputePipeline } from "../../gpu/PreparedPipeline.js";
 import { SHADOW_TILE_BUILD_WGSL, SHADOW_TILE_DOMAIN_BYTES } from "../../shaders/shadow_tile_domain.js";
 import { VSM_SHADOW_DOMAIN_HEADER_BYTES } from "../../gpu/GpuVsmProjectionAbi.js";
+import { VSM_PAGE_WORK_HEADER_BYTES, VSM_PAGE_WORK_WORDS } from "../../gpu/GpuVsmAdmissionAbi.js";
 import { packVsmProjection, type VsmDirectionalFrameConstants } from "./VsmProjection.js";
 import type { GPUCommandContext } from "../../framegraph/GPUCommandContext.js";
 import { beginNativeComputePass } from "../../devtools/NativeScopes.js";
@@ -93,7 +94,7 @@ export class ShadowDirtyDomain {
     const pass = beginNativeComputePass(command, 300, { label: "VSM/selected dirty hierarchy" });
     pass.setPipeline(program);
     pass.setBindGroup(0, group);
-    pass.dispatchWorkgroups(Math.ceil((allocation.size - 16) / 32 / 64));
+    pass.dispatchWorkgroups(Math.ceil((allocation.size - VSM_PAGE_WORK_HEADER_BYTES) / (VSM_PAGE_WORK_WORDS * 4 * 64)));
     pass.end();
   }
 

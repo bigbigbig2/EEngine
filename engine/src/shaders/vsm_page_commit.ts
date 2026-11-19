@@ -1,5 +1,6 @@
 import { VSM_PAGE_TABLE_WGSL } from "./vsm_page_table.js";
 import { VSM_RASTER_COMPLETION_WGSL } from "../gpu/GpuVsmGeometryAbi.js";
+import { VSM_PAGE_WORK_WGSL } from "../gpu/GpuVsmAdmissionAbi.js";
 
 /** One dirty page writer after real raster completion. Empty pages publish the
  * clear result; incomplete Geometry/caster/native partitions never publish. */
@@ -12,28 +13,13 @@ struct Constants {
   content_namespace: u32,
   atlas_axis: u32,
 };
-struct PageWork {
-  virtual_page: u32,
-  slot: u32,
-  priority: u32,
-  generation: u32,
-  flags: u32,
-  fallback_mip: u32,
-  world: vec2i,
-};
-struct Allocation {
-  attempted: u32,
-  written: u32,
-  overflow: u32,
-  generation: u32,
-  records: array<PageWork>,
-};
+${VSM_PAGE_WORK_WGSL}
 @group(0) @binding(0) var<uniform> constants: Constants;
 @group(0) @binding(1) var<storage, read> raster: VsmRasterStatus;
 @group(0) @binding(2) var<storage, read_write> pages: array<VsmPageEntry>;
 @group(0) @binding(3) var<storage, read_write> metas: array<VsmMetaEntry>;
 @group(0) @binding(5) var<storage, read_write> content: array<atomic<u32>>;
-@group(0) @binding(6) var<storage, read> allocation: Allocation;
+@group(0) @binding(6) var<storage, read> allocation: VsmAllocation;
 
 @group(0) @binding(7) var<storage, read_write> descriptor_mutations: array<atomic<u32>>;
 fn vsm_mark_descriptor(page: u32) {

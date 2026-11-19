@@ -1,7 +1,6 @@
 /** Fixed GPU layouts shared by the page-table and receiver-demand stages. */
 export const VSM_PAGE_ENTRY_WORDS = 12;
 export const VSM_META_ENTRY_WORDS = 8;
-export const VSM_PAGE_WORK_WORDS = 8;
 export const VSM_DEMAND_HEADER_WORDS = 4;
 export const VSM_DEMAND_RECORD_WORDS = 4;
 export const VSM_SCAN_LANES = 64;
@@ -36,17 +35,6 @@ export interface VsmMetaEntry {
   readonly flags: number;
   readonly generation: number;
   readonly owner: number;
-}
-
-export interface VsmPageWork {
-  readonly virtualPage: number;
-  readonly slot: number;
-  readonly priority: number;
-  readonly generation: number;
-  readonly flags: number;
-  readonly fallbackMip: number;
-  readonly worldX: number;
-  readonly worldY: number;
 }
 
 export interface VsmDemandHeader {

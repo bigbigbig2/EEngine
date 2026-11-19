@@ -65,6 +65,12 @@ Point 与 PCF 可以使用 `max(old/new changed depth)` 和 **所有实际比较
 
 ## 剩余验收与实施顺序
 
+### V6 整合候选：选中页直接发布光栅投影（Q0）
+
+冻结 `8d267cfd` 后，Bistro 原包 Tavern-Front 往返 768 个完整样本中，VSM raster P95 为 55.25 ms，最重一次 raster 74.38 ms、同帧 prepare 15.34 ms。固定发布首帧 870 万候选中有 792 万次保守 SAT 相交，不先改变 damage、几何 cut 或重画预算。原 vertex、MASK fragment 和 SAT 各自用同一选中页解码 clip/mip、计算 cell，光栅还反复从 slot 求 atlas 原点。复用 GPU residency 的 `publish_dirty` 作为一次投影生产者。32 B 选中页记录的两个无生产读者字段改为 FP32 cell 与 16+16 位 atlas texel 原点（含 gutter；8192 上限）；其余身份/世界坐标字段仍在原偏移。光栅保留原浮点运算顺序，commit、clear、几何域仍读取原身份；不改持久页表和 Cooked ABI。
+
+**Cost Card。** 每选中页新增一次 clip/mip 解码、cell 除法和 atlas slot 除/余及两轴整数映射；现有记录写入大小不变。每次页矩形或投影查询少一次 clip/mip 解码与 cell 除法；光栅投影再少一次 slot 除/余和 origin 重建，改为从同一记录读取 cell 和解包 origin。无新采样、原子、barrier、dispatch、CPU 编码或驻留字节。每页平均使用 `N=1/2/大量` 时，计算复用比例约为 `0/50/100%`；无选中页不增加实际计算，极少消费者时新增算术难以摊销。用双裁剪 GPU oracle、固定发布及自然长尾验证；本地执行组织，不是新阴影算法移植。
+
 **U3a · 先建立同一实景工作量。** 在 Bistro 原 Cooked、原生 1080p、相同效果/容量上固定长程机位路径：冷启动原机位 → 进入未覆盖街段 → 驻留压力段 → 返回原机位。帧序号绑定机位，不把每个窗口重置到起点；测量阶段不做改变驻留的预热。分别运行自然流送（看真实收敛和自由运动长尾）和固定发布序列（看因果）；后者复用现有重放接口，按相同 Product/page 事件比较，不把诊断读回间隔算生产帧时。Native 配置下如果路径未发生 VT 真淘汰，不算压力通过；受限容量实验另列，对照两版容量一致，不冒充默认生产结果。每段要记录到相同目标 Mip 的已提交帧数和实际耗时、实际 Wanted/Used 缺页、真实淘汰/重载、copy 与峰值，不能只靠 mip 范围或首个清晰像素。Bistro 为长尾主场景；Dungeon 用于无压力回归。
 
 **U3b · VT 先查延迟在哪一段，再动队列。** 按同一页和视图代次连接 `Wanted accepted → read admitted → 经认证 lease ready → atlas/页表提交 → GPU 确认目标 mip`，把等待分别归给反馈、物理槽/credit、range IO/解码、ready 积压或发布。源码显示每源/mip 每批最多 16 页，最多 8 个 batch；已交付页直到提交/丢弃才释放 `remaining`，所以「已完成读」有可能继续占用 batch 名额，但尚未证明 Bistro 受它限制。若确认读槽被 ready 队列占住，首选分离传输完成与 lease 退休：保持总挂起页数、ready bytes、保留物理槽、取消及优先级上界，由现有 `VirtualTextureResidency`/`CookedAssetPreparation` 负责，不另建预取缓存。若饱和的是发布预算才看 staging/copy 的实际 headroom；若饱和的是 IO/credit，先从已有 range 合并和解码交付入手，不盲目提页上限。成本卡的上界是保持同一页数/字节与 physical 保护，仅重叠实际原本串行的等待；无等待重叠则零收益，若 ready 峰值、无用解码或淘汰抖动扩大则不采用。

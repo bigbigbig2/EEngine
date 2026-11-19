@@ -1,5 +1,6 @@
 import { VSM_MAX_CLIP_LEVELS, VSM_SHADOW_DOMAIN_HEADER_BYTES } from "../gpu/GpuVsmProjectionAbi.js";
 import { VSM_PAGE_TABLE_WGSL } from "./vsm_page_table.js";
+import { VSM_PAGE_WORK_WGSL } from "../gpu/GpuVsmAdmissionAbi.js";
 
 // Fine 64^2 -> 1^2 pyramid (172 words), coarse 4^2 -> 1^2 (one word).
 // Each clip starts on a 16B boundary. Both products contain SELECTED pages only.
@@ -88,11 +89,9 @@ export const SHADOW_TILE_BUILD_WGSL = /* wgsl */ `
 ${VSM_PAGE_TABLE_WGSL}
 ${MATH}
 struct Constants { light_view: mat4x4f, clips: array<vec4f, ${VSM_MAX_CLIP_LEVELS}>, control: vec4u, }
-struct PageWork { virtual_page: u32, slot: u32, priority: u32, generation: u32,
-  flags: u32, fallback_mip: u32, world: vec2i, }
-struct Allocation { attempted: u32, written: u32, overflow: u32, generation: u32, records: array<PageWork>, }
+${VSM_PAGE_WORK_WGSL}
 @group(0) @binding(0) var<uniform> constants: Constants;
-@group(0) @binding(2) var<storage, read> allocation: Allocation;
+@group(0) @binding(2) var<storage, read> allocation: VsmAllocation;
 @group(0) @binding(3) var<storage, read_write> rows: array<atomic<u32>>;
 @compute @workgroup_size(64)
 fn main(@builtin(global_invocation_id) id: vec3u) {

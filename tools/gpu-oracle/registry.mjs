@@ -1147,8 +1147,9 @@ export const oracles = Object.freeze([
     file: "engine/tests/oracle/vsm-v4-r1-gpu.mjs",
     url: "/engine/tests/oracle/vsm-v4-r1-gpu.mjs",
     entry: "runVsmR1GpuOracle",
+    requiredLimits: { maxStorageBuffersPerShaderStage: 16 },
     description:
-      "Complete affine caster depth against eight corners, invalid/empty domain, signed world-window retention."
+      "Affine caster depth against eight corners, invalid/empty depth, signed world-window retention and selected page projection."
   }),
   Object.freeze({
     name: "vsm-local-invalidation",

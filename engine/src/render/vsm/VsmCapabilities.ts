@@ -1,4 +1,4 @@
-import { vsmDemandWordsBytes } from "../../gpu/GpuVsmAdmissionAbi.js";
+import { VSM_PAGE_WORK_HEADER_BYTES, VSM_PAGE_WORK_WORDS, vsmDemandWordsBytes } from "../../gpu/GpuVsmAdmissionAbi.js";
 /**
  * Device-local VSM profile negotiation.  The negotiated profile is immutable
  * for a device epoch; per-frame demand and residency never participate in it.
@@ -9,7 +9,9 @@ import {
   vsmEntriesPerClipLevel,
   vsmScanBytes
 } from "./VsmPageState.js";
-import { VSM_MAX_CLIP_LEVELS, VSM_PROJECTION_CONSTANT_BYTES } from "../../gpu/GpuVsmProjectionAbi.js";
+import { VSM_BORDER, VSM_MAX_CLIP_LEVELS, VSM_PAGE_SIZE, VSM_PROJECTION_CONSTANT_BYTES } from "../../gpu/GpuVsmProjectionAbi.js";
+
+export { VSM_BORDER, VSM_PAGE_SIZE } from "../../gpu/GpuVsmProjectionAbi.js";
 
 export type VsmProfile = "vsm-directional-high" | "vsm-directional-bounded" | "shadow-disabled";
 
@@ -48,8 +50,6 @@ export interface VsmCapabilities {
   }>;
 }
 
-export const VSM_PAGE_SIZE = 64;
-export const VSM_BORDER = 4;
 export const VSM_VIRTUAL_PAGES_PER_AXIS = 64;
 export interface VsmResourceBudget {
   /** Maximum atlas allocation, in MiB. 256 explicitly opts into the 8192 atlas. */
@@ -99,7 +99,7 @@ function makeCapabilities(
   const demandScanBytes = Math.max(256, vsmScanBytes(virtualEntryCount, demandCapacity));
   const slotCandidatesBytes = Math.max(256, residentSlots * 8 + 16);
   const coarseReservedSlots = clipLevels * (VSM_VIRTUAL_PAGES_PER_AXIS / 32 + 1) ** 2;
-  const allocationBytes = Math.max(256, residentSlots * 32 + 16);
+  const allocationBytes = Math.max(256, residentSlots * VSM_PAGE_WORK_WORDS * 4 + VSM_PAGE_WORK_HEADER_BYTES);
   return Object.freeze({
     profile,
     reason,

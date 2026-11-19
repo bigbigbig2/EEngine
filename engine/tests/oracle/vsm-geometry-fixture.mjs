@@ -219,7 +219,11 @@ fn native_material_evaluate(base:u32,inputs:NativeMaterialInputs)->array<f32,1>{
       );
       const sparsePageCount = 2048;
       const allocWords = new Uint32Array(4 + sparsePageCount * 8);
-      allocWords.set([2, 2, 0, 7, 0, 0, 0, 7, 11, 0, 0, 0, 2, 3, 0, 7, 11, 0, 2, 0]);
+      allocWords.set([
+        2, 2, 0, 7,
+        0, 0, 0x3f800000, 7, 11, 4 | (4 << 16), 0, 0,
+        2, 3, 0x3f800000, 7, 11, (3 * pitch + 4) | (4 << 16), 2, 0
+      ]);
       const allocation = make(allocWords.byteLength, storage, allocWords),
         status = make(256, storage);
       const cameraWords = new Float32Array(64);
@@ -556,7 +560,7 @@ fn native_material_evaluate(base:u32,inputs:NativeMaterialInputs)->array<f32,1>{
         raster.destroy();
         allocWords.copyWithin(4 + (sparsePageCount - 1) * 8, 12, 20);
         for (let page = 1; page < sparsePageCount - 1; page++) {
-          allocWords.set([1024, 1, 0, 7, 9, 0, 1000, 1000], 4 + page * 8);
+          allocWords.set([1024, 1, 0x3f800000, 7, 9, (pitch + 4) | (4 << 16), 1000, 1000], 4 + page * 8);
         }
         await prepareVsmGeometryProfile(graphics, publication, sparsePageCount);
         raster = new VsmGeometryRaster(graphics, { ...previous.input, pageCapacity: sparsePageCount, maxBytes: 65536 });

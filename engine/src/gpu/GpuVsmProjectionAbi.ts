@@ -1,5 +1,7 @@
 /** Shared CPU/WGSL directional projection layout. Mips are semantic, not planes. */
 export const VSM_MAX_CLIP_LEVELS = 16;
+export const VSM_PAGE_SIZE = 64;
+export const VSM_BORDER = 4;
 export const VSM_DIMENSIONS_WORD = 16 + VSM_MAX_CLIP_LEVELS * 4;
 export const VSM_CONTROL_WORD = VSM_DIMENSIONS_WORD + 4;
 export const VSM_PARAMETERS_WORD = VSM_CONTROL_WORD + 4;

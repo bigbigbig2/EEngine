@@ -22,3 +22,24 @@ export const VSM_RESIDENCY_INDIRECT = Object.freeze({
   dirtyCommit: 48,
   byteLength: 64
 });
+
+export const VSM_PAGE_WORK_WORDS = 8;
+export const VSM_PAGE_WORK_HEADER_BYTES = 16;
+export const VSM_PAGE_WORK_WGSL = /* wgsl */ `
+struct VsmPageWork {
+  virtual_page: u32,
+  slot: u32,
+  cell: f32,
+  generation: u32,
+  flags: u32,
+  atlas_origin: u32,
+  world: vec2i,
+}
+struct VsmAllocation {
+  attempted: u32,
+  written: u32,
+  overflow: u32,
+  generation: u32,
+  records: array<VsmPageWork>,
+}
+`;

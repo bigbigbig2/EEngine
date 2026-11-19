@@ -3433,6 +3433,8 @@ B++ Q1 PBR重设计（2026-11-16，仅Reference/诊断，无新production adopti
 - **页序号查询 Local**：复用已有 `vsm_geometry::emit_triangles → VsmSourcePages → vsm_prepared_raster::vsm_resolve_incidence` 接线，以原 count word 发布非空组索引，不改变精确 support、raster 及页提交。已读的 Timberdoodle mesh/task 与 Sundial CPU/GPU 配对不共享此 `drawIndirect` 的位图 rank 组织；跳过空组为本地执行布局，不是算法移植，未提升上游 adoption。
 
 <a id="v6-m6-startup-frame-resources-20261119"></a>
+V6 整合的 shadow page 投影属于 **Local**：`vsm_allocate_pages::publish_dirty` 复用已选中的页/clip，承担原 `vsm_geometry::vsm_page_rect` / `vsm_atlas_position` 的页级 cell 和 atlas 原点构建。Timberdoodle 的既有物理地址、clip/mip 和 gutter 语义未改变；无新 donor、近似或单独缓存。独立夹具验证实际 GPU producer 的 fine/coarse 原点，双裁剪和 Bistro 固定发布验证实际消费者。
+
 ### 2026-11-19 · V6 M6 首屏与帧资源
 
 - **Existing reuse + Local**：以 `e51a9113` 已有 `FrameGraphResourceManager::settle → GPUTextureAllocator::releaseSubmitted`、`ResourceAccounting::estimateTextureBytes`、`GraphicsContext::encodeFrameMaintenance` 为固定本地基线。M6 在已有缓存与扫描里加软字节水位，保留最近 submitted fence、严格描述符匹配及 resize epoch；不移植外部 allocator 或假设 WebGPU 可查询 heap budget。参考平台 [WebGPU queue](https://www.w3.org/TR/webgpu/#gpuqueue) 对同队列提交顺序与 `onSubmittedWorkDone` 的保证；不把应用可计算的纹理 footprint 当驱动 VRAM。来源采用状态不变。

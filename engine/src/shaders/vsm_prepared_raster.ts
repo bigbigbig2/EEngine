@@ -3,7 +3,6 @@ import type { NativeVisibilityShader } from "./native_coverage.js";
 import { nativeCoverageEvaluationWgsl } from "./native_coverage.js";
 import { vsmGeometryWgsl } from "../gpu/GpuVsmGeometryAbi.js";
 import { VSM_PROJECTION_CONSTANT_BYTES } from "../gpu/GpuVsmProjectionAbi.js";
-import { VSM_PAGE_TABLE_WGSL } from "./vsm_page_table.js";
 import {
   VSM_GEOMETRY_CONSTANTS_WGSL,
   VSM_TRIANGLE_PAGE_MATH_WGSL,
@@ -115,7 +114,6 @@ export function vsmPreparedRasterShader(
       })
       .join("\n") ?? "";
   const source = /* wgsl */ `${clipDistances ? "enable clip_distances;" : ""}
-${VSM_PAGE_TABLE_WGSL}
 ${vsmGeometryWgsl(attributes.vectors, pageWords)}
 ${VSM_GEOMETRY_CONSTANTS_WGSL}
 @group(0) @binding(0) var<storage, read> prepared: array<VsmPreparedMeshlet>;
@@ -242,9 +240,10 @@ struct Fragment { @builtin(position) position: vec4f, @location(0) @interpolate(
 fn native_visibility_fragment(fragment: Fragment) {
   let record = VsmTrianglePage(fragment.record.x, fragment.record.y, fragment.record.z);
   let ids = vec3u(record.triangle & 255u, (record.triangle >> 8u) & 255u, (record.triangle >> 16u) & 255u);
-  let a = vsm_atlas_position(vsm_light_vertex(record.meshlet, ids.x), allocation.records[record.page]);
-  let b = vsm_atlas_position(vsm_light_vertex(record.meshlet, ids.y), allocation.records[record.page]);
-  let c = vsm_atlas_position(vsm_light_vertex(record.meshlet, ids.z), allocation.records[record.page]);
+  let page = allocation.records[record.page];
+  let a = vsm_atlas_position(vsm_light_vertex(record.meshlet, ids.x), page);
+  let b = vsm_atlas_position(vsm_light_vertex(record.meshlet, ids.y), page);
+  let c = vsm_atlas_position(vsm_light_vertex(record.meshlet, ids.z), page);
   let extent = f32(constants.dimensions.w);
   let p = vec2f(fragment.position.x / extent * 2.0 - 1.0, 1.0 - fragment.position.y / extent * 2.0);
   let ab = b.xy - a.xy;

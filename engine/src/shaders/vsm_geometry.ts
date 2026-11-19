@@ -4,7 +4,6 @@ import { GPU_FRAME_INSTANCE_WGSL } from "../gpu/GpuFrameInstanceAbi.js";
 import { GPU_VISIBILITY_KEY_WGSL } from "../gpu/GpuVisibilityKeyAbi.js";
 import { NATIVE_RASTER_DIRECTORY_WGSL } from "../gpu/GpuNativeMaterialPublication.js";
 import { RESIDENT_SURFACE_READER_WGSL } from "./resident_surface_reader.js";
-import { VSM_PAGE_TABLE_WGSL } from "./vsm_page_table.js";
 import { SHADOW_BOUNDS_WGSL } from "../gpu/GpuShadowBoundsAbi.js";
 import { VSM_MAX_CLIP_LEVELS } from "../gpu/GpuVsmProjectionAbi.js";
 import { RESIDENT_GEOMETRY_WGSL, residentGeometryBanks } from "./resident_geometry.js";
@@ -57,11 +56,9 @@ struct VsmGeometryConstants {
  * hardware primitive clipping, including triangles crossing the depth range. */
 export const VSM_TRIANGLE_PAGE_MATH_WGSL = /* wgsl */ `
 fn vsm_page_rect(page: VsmPageWork) -> vec4f {
-  let coordinate = vsm_page_entry_coordinates(page.virtual_page, constants.dimensions.x);
-  let cell = constants.clips[coordinate.x].z / f32(constants.dimensions.x >> coordinate.y);
-  let gutter = cell * f32(constants.dimensions.z) / f32(constants.dimensions.y);
-  return vec4f(vec2f(page.world) * cell - vec2f(gutter),
-    vec2f(page.world + vec2i(1)) * cell + vec2f(gutter));
+  let gutter = page.cell * f32(constants.dimensions.z) / f32(constants.dimensions.y);
+  return vec4f(vec2f(page.world) * page.cell - vec2f(gutter),
+    vec2f(page.world + vec2i(1)) * page.cell + vec2f(gutter));
 }
 fn vsm_triangle_page(a: vec2f, b: vec2f, c: vec2f, rect: vec4f) -> bool {
   let lo = min(a, min(b, c));
@@ -81,13 +78,9 @@ fn vsm_triangle_page(a: vec2f, b: vec2f, c: vec2f, rect: vec4f) -> bool {
   return true;
 }
 fn vsm_atlas_position(light: vec3f, page: VsmPageWork) -> vec4f {
-  let coordinate = vsm_page_entry_coordinates(page.virtual_page, constants.dimensions.x);
-  let cell = constants.clips[coordinate.x].z / f32(constants.dimensions.x >> coordinate.y);
-  let pitch = constants.dimensions.y + constants.dimensions.z * 2u;
-  let axis = constants.dimensions.w / pitch;
-  let uv = light.xy / cell - vec2f(page.world);
-  let texel = vec2f(vec2u(page.slot % axis, page.slot / axis) * pitch + vec2u(constants.dimensions.z)) +
-    uv * f32(constants.dimensions.y);
+  let origin = vec2u(page.atlas_origin & 0xffffu, page.atlas_origin >> 16u);
+  let uv = light.xy / page.cell - vec2f(page.world);
+  let texel = vec2f(origin) + uv * f32(constants.dimensions.y);
   return vec4f(texel.x / f32(constants.dimensions.w) * 2.0 - 1.0,
     1.0 - texel.y / f32(constants.dimensions.w) * 2.0,
     (constants.depth_range.y - light.z) * constants.depth_range.z, 1.0);
@@ -104,7 +97,6 @@ ${GPU_FRAME_INSTANCE_WGSL}
 ${GPU_VISIBILITY_KEY_WGSL}
 ${NATIVE_RASTER_DIRECTORY_WGSL}
 ${SHADOW_BOUNDS_WGSL}
-${VSM_PAGE_TABLE_WGSL}
 ${vsmGeometryWgsl(attributes.vectors, pageWords)}
 ${VSM_GEOMETRY_CONSTANTS_WGSL}
 @group(0) @binding(0) var<uniform> settings: VsmChunkSettings;
@@ -276,7 +268,6 @@ fn vsm_clip_triangle(a: vec3f, b: vec3f, c: vec3f, rect: vec4f) -> VsmClipPolygo
 export function vsmTriangleStreamWgsl(vectors: number, pageWords: number, clipDistances: boolean): string {
   return /* wgsl */ `
 ${GPU_VISIBILITY_KEY_WGSL}
-${VSM_PAGE_TABLE_WGSL}
 ${vsmGeometryWgsl(vectors, pageWords)}
 ${VSM_GEOMETRY_CONSTANTS_WGSL}
 @group(0) @binding(0) var<uniform> settings: VsmChunkSettings;
