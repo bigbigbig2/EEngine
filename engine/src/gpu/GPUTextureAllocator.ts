@@ -3,7 +3,7 @@
  */
 
 import { GPUTextureContext } from "./GPUTextureContext.js";
-import type { ResourceAccounting } from "./ResourceAccounting.js";
+import { estimateTextureBytes, type ResourceAccounting } from "./ResourceAccounting.js";
 
 export type GPUTexturePoolDescriptor = {
   width: number;
@@ -24,17 +24,35 @@ export interface GPUTextureAllocatorEvidence {
   readonly cachedCount: number;
   readonly activeBytes: number;
   readonly activeCount: number;
+  readonly cacheHighWaterBytes: number;
+  readonly cacheLowWaterBytes: number;
+  readonly watermarkEvictedBytes: number;
+}
+
+const CACHE_HIGH_WATER_BYTES = 128 * 1024 ** 2;
+const CACHE_LOW_WATER_BYTES = 96 * 1024 ** 2;
+const CACHE_SCAN_INTERVAL_MS = 200;
+const CACHE_IDLE_EXPIRY_MS = 3000;
+
+interface TexturePoolEntry {
+  readonly bytes: number;
+  epoch: number;
+  releasedAt: number;
+  releasedAtMaintenance: number;
 }
 
 export class GPUTextureAllocator {
   private readonly active = new Set<GPUTextureContext>();
-  readonly texture_cache: GPUTextureContext[] = [];
+  private readonly texture_cache: GPUTextureContext[] = [];
   private readonly pending = new Set<GPUTextureContext>();
   private readonly lastSubmission = new WeakMap<GPUTextureContext, Promise<void>>();
+  private readonly entries = new WeakMap<GPUTextureContext, TexturePoolEntry>();
   private destroyed = false;
   private cacheEpoch = 0;
-  private readonly resourceEpoch = new WeakMap<GPUTextureContext, number>();
-  private readonly lastUse = new WeakMap<GPUTextureContext, number>();
+  private cachedBytes = 0;
+  private watermarkEvictedBytes = 0;
+  private draining = false;
+  private maintenance = 0;
   private scanIndex = 0;
   private lastScanTime = now();
 
@@ -53,11 +71,11 @@ export class GPUTextureAllocator {
     if (index >= 0 && index < this.texture_cache.length) {
       const candidate = this.texture_cache[index]!;
       if (compareTexture(normalized, candidate) === 0) {
-        context = candidate;
-        this.texture_cache.splice(index, 1);
+        context = this.removeCached(index);
       }
     }
     if (!context) {
+      const bytes = estimateTextureBytes(normalized);
       context = new GPUTextureContext(
         this.device,
         {
@@ -74,9 +92,13 @@ export class GPUTextureAllocator {
           owner: "GPUTextureAllocator"
         }
       );
+      this.entries.set(context, {
+        bytes,
+        epoch: this.cacheEpoch,
+        releasedAt: 0,
+        releasedAtMaintenance: 0
+      });
     }
-    this.lastUse.set(context, now());
-    this.resourceEpoch.set(context, this.cacheEpoch);
     this.active.add(context);
     return context;
   }
@@ -118,11 +140,10 @@ export class GPUTextureAllocator {
     }
     this.lastSubmission.delete(context);
     if (failed) {
-      this.resourceEpoch.set(context, -1);
+      this.entries.get(context)!.epoch = -1;
       const index = this.texture_cache.indexOf(context);
       if (index >= 0) {
-        this.texture_cache.splice(index, 1);
-        this.destroyTexture(context);
+        this.destroyTexture(this.removeCached(index));
       }
     }
   }
@@ -151,36 +172,44 @@ export class GPUTextureAllocator {
       this.destroyTexture(context);
     }
     this.texture_cache.length = 0;
+    this.cachedBytes = 0;
+    this.draining = false;
     this.scanIndex = 0;
   }
 
   private cacheReleased(context: GPUTextureContext): void {
-    if (this.destroyed || this.resourceEpoch.get(context) !== this.cacheEpoch) {
+    const entry = this.entries.get(context)!;
+    if (this.destroyed || entry.epoch !== this.cacheEpoch) {
       this.destroyTexture(context);
       return;
     }
     const descriptor = descriptorFromContext(context);
     const index = this.lowerBound(descriptor);
     this.texture_cache.splice(index, 0, context);
-    this.lastUse.set(context, now());
+    entry.releasedAt = now();
+    entry.releasedAtMaintenance = this.maintenance;
+    this.cachedBytes += entry.bytes;
   }
 
   update(): void {
+    this.maintenance++;
     this.trimLargeCache();
+    if (this.cachedBytes > CACHE_HIGH_WATER_BYTES) {
+      this.draining = true;
+    }
     const time = now();
-    if (time - this.lastScanTime > 200) this.scanExpired(16, time);
+    if (time - this.lastScanTime > CACHE_SCAN_INTERVAL_MS) {
+      this.scanCache(this.draining ? 32 : 16, time);
+    }
   }
 
   get gpu_memory_usage(): number {
-    let usage = 0;
-    for (const context of this.texture_cache) {
-      usage += context.gpu_memory_usage;
-    }
+    let usage = this.cachedBytes;
     for (const context of this.pending) {
-      usage += context.gpu_memory_usage;
+      usage += this.entries.get(context)!.bytes;
     }
     for (const context of this.active) {
-      usage += context.gpu_memory_usage;
+      usage += this.entries.get(context)!.bytes;
     }
     return usage;
   }
@@ -190,28 +219,32 @@ export class GPUTextureAllocator {
   }
 
   evidence(): GPUTextureAllocatorEvidence {
-    const cachedBytes = this.texture_cache.reduce((sum, texture) => sum + texture.gpu_memory_usage, 0);
     let reclaimableBytes = 0;
     for (const texture of this.texture_cache) {
-      if (!this.lastSubmission.has(texture)) reclaimableBytes += texture.gpu_memory_usage;
+      if (!this.lastSubmission.has(texture)) {
+        reclaimableBytes += this.entries.get(texture)!.bytes;
+      }
     }
     let pendingBytes = 0;
     let activeBytes = 0;
     for (const texture of this.active) {
-      activeBytes += texture.gpu_memory_usage;
+      activeBytes += this.entries.get(texture)!.bytes;
     }
     for (const texture of this.pending) {
-      pendingBytes += texture.gpu_memory_usage;
+      pendingBytes += this.entries.get(texture)!.bytes;
     }
     return Object.freeze({
-      allocatedBytes: activeBytes + cachedBytes + pendingBytes,
+      allocatedBytes: activeBytes + this.cachedBytes + pendingBytes,
       activeBytes,
       activeCount: this.active.size,
       pendingBytes,
-      cachedBytes,
+      cachedBytes: this.cachedBytes,
       reclaimableBytes,
       pendingCount: this.pending.size,
-      cachedCount: this.texture_cache.length
+      cachedCount: this.texture_cache.length,
+      cacheHighWaterBytes: CACHE_HIGH_WATER_BYTES,
+      cacheLowWaterBytes: CACHE_LOW_WATER_BYTES,
+      watermarkEvictedBytes: this.watermarkEvictedBytes
     });
   }
 
@@ -224,10 +257,7 @@ export class GPUTextureAllocator {
       this.destroyTexture(context);
     }
     this.active.clear();
-    for (const context of this.texture_cache) {
-      this.destroyTexture(context);
-    }
-    this.texture_cache.length = 0;
+    this.discardCache();
   }
 
   private finishPendingRelease(context: GPUTextureContext, failed = false): void {
@@ -258,35 +288,49 @@ export class GPUTextureAllocator {
 
   private trimLargeCache(): void {
     const count = this.texture_cache.length;
-    if (count <= 1024) return;
+    if (count <= 1024) {
+      return;
+    }
     const indices = Array.from({ length: count }, (_, index) => index);
     indices.sort(
       (a, b) =>
-        (this.lastUse.get(this.texture_cache[a]!) ?? 0) - (this.lastUse.get(this.texture_cache[b]!) ?? 0)
+        this.entries.get(this.texture_cache[a]!)!.releasedAt - this.entries.get(this.texture_cache[b]!)!.releasedAt
     );
     const remove = indices.slice(0, count - 512).sort((a, b) => b - a);
-    for (const index of remove) this.destroyAt(index);
+    for (const index of remove) {
+      this.destroyTexture(this.removeCached(index));
+    }
   }
 
-  private scanExpired(limit: number, time: number): void {
-    let length = this.texture_cache.length;
-    let remaining = Math.min(limit, length);
-    while (remaining-- > 0 && length > 0) {
-      const index = this.scanIndex % length;
+  private scanCache(limit: number, time: number): void {
+    let remaining = Math.min(limit, this.texture_cache.length);
+    while (remaining-- > 0 && this.texture_cache.length > 0) {
+      const index = this.scanIndex % this.texture_cache.length;
       const context = this.texture_cache[index]!;
-      if (time - (this.lastUse.get(context) ?? 0) > 3000) {
-        this.destroyAt(index);
-        length--;
+      const entry = this.entries.get(context)!;
+      const expired = time - entry.releasedAt > CACHE_IDLE_EXPIRY_MS;
+      const overWatermark = this.draining && this.cachedBytes > CACHE_LOW_WATER_BYTES &&
+        this.maintenance - entry.releasedAtMaintenance >= 2 && !this.lastSubmission.has(context);
+      if (expired || overWatermark) {
+        if (!expired) {
+          this.watermarkEvictedBytes += entry.bytes;
+        }
+        this.destroyTexture(this.removeCached(index));
+        this.scanIndex = index;
       } else {
-        this.scanIndex++;
+        this.scanIndex = index + 1;
       }
+    }
+    if (this.cachedBytes <= CACHE_LOW_WATER_BYTES) {
+      this.draining = false;
     }
     this.lastScanTime = time;
   }
 
-  private destroyAt(index: number): void {
-    const [context] = this.texture_cache.splice(index, 1);
-    if (context) this.destroyTexture(context);
+  private removeCached(index: number): GPUTextureContext {
+    const context = this.texture_cache.splice(index, 1)[0]!;
+    this.cachedBytes -= this.entries.get(context)!.bytes;
+    return context;
   }
 }
 

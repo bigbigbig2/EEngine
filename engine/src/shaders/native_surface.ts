@@ -21,7 +21,7 @@ import {
   selectAppearanceProductProgram,
   type CompiledAppearanceGraph
 } from "../material/AppearanceGraphCompiler.js";
-import type { AppearanceProgramDescriptor } from "../gpu/AppearanceProgramRegistry.js";
+import { immutableAppearanceProgramDescriptor, type AppearanceProgramDescriptor } from "../gpu/AppearanceProgramRegistry.js";
 import { NATIVE_MATERIAL_DIRECTORY_WGSL } from "../gpu/GpuNativeMaterialPublication.js";
 import { surfaceGeometryCompletionWgsl } from "./surface_geometry_completion.js";
 import {
@@ -333,7 +333,7 @@ export function nativeSurfacePublicationDescriptors(
   if (sampled > limits.maxSampledTexturesPerShaderStage) {
     throw new RangeError("Complete Final Pixel sampled footprint exceeds the negotiated limit");
   }
-  return { descriptor };
+  return { descriptor: immutableAppearanceProgramDescriptor(descriptor) };
 }
 
 export const GEOMETRY_INPUTS: Readonly<Record<string, number>> = Object.freeze({

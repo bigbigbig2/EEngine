@@ -187,3 +187,55 @@ test("mapped scratch buffers stay completion-isolated after submit", async () =>
   allocator.destroy();
   assert(native.every((v) => v.destroys === 1));
 });
+
+test("texture watermark evicts cold completed scratch but keeps recent and submitted work", async (context) => {
+  let time = 0;
+  context.mock.method(performance, "now", () => time);
+  const { allocator, get, native, ledger } = fixture("texture");
+  const cold = get(4096),
+    recent = get(4096),
+    submitted = get(4096),
+    active = get(64);
+  let complete;
+  const fence = new Promise((resolve) => { complete = resolve; });
+  const imageBytes = 64 * 1024 ** 2;
+  allocator.release(cold);
+  allocator.releaseSubmitted(submitted, fence);
+  allocator.update();
+  allocator.release(recent);
+  time = 201;
+  allocator.update();
+  assert.deepEqual(native.map((resource) => resource.destroys), [1, 0, 0, 0]);
+  assert.equal(allocator.evidence().cachedBytes, 2 * imageBytes);
+  assert.equal(allocator.evidence().pendingCount, 0);
+  assert.equal(allocator.evidence().watermarkEvictedBytes, imageBytes);
+
+  time = 402;
+  allocator.update();
+  assert.deepEqual(native.map((resource) => resource.destroys), [1, 1, 0, 0]);
+  assert.equal(allocator.evidence().cachedBytes, imageBytes);
+  assert.equal(allocator.evidence().reclaimableBytes, 0);
+  assert.equal(get(4096), submitted, "pressure preserves same-queue reuse");
+  allocator.release(submitted);
+  complete();
+  await fence;
+  assert.equal(allocator.evidence().reclaimableBytes, imageBytes);
+  assert.equal(allocator.evidence().activeCount, 1);
+  allocator.release(active);
+  allocator.destroy();
+  assert.equal(allocator.gpu_memory_usage, 0);
+  assert.equal(ledger.snapshot().totalBytes, 0);
+  assert(native.every((resource) => resource.destroys === 1));
+});
+
+test("texture watermark accounting rounds compressed mips to full format blocks", () => {
+  const { allocator, ledger } = fixture("texture");
+  const texture = allocator.get({ width: 8, height: 4, format: "bc7-rgba-unorm", usage: 4, mipLevelCount: 4 });
+  void texture.gpu_texture;
+  allocator.release(texture);
+  assert.equal(allocator.evidence().cachedBytes, 80);
+  assert.equal(allocator.evidence().cachedBytes, ledger.snapshot().totalBytes);
+  assert.equal(allocator.get({ width: 8, height: 4, format: "bc7-rgba-unorm", usage: 4, mipLevelCount: 4 }), texture);
+  assert.equal(allocator.evidence().cachedBytes, 0);
+  allocator.destroy();
+});

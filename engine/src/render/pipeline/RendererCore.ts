@@ -3006,6 +3006,20 @@ export class Renderer {
     };
   }
 
+  private isLastVirtualTextureView(observation: ViewObservation, batch: ViewFrameBatch): boolean {
+    const observations = batch.observations;
+    for (let index = observations.length - 1; index >= 0; index--) {
+      const next = observations[index]!;
+      if (next === observation) {
+        return true;
+      }
+      if (this._graphics.render_world_if_created?.runtime(next.scene)?.nativeMaterials?.usesVirtualTextures) {
+        return false;
+      }
+    }
+    return true;
+  }
+
   private observationTarget(observation: ViewObservation, batch: ViewFrameBatch): GPUTexture {
     const context = this.targetContext(observation.view);
     const key = context ?? observation.view.target;
@@ -3881,7 +3895,7 @@ export class Renderer {
       const refinement = this._sceneRefinement.get(scene);
       if (!vsmEnabled && firstWorldView) streaming?.releaseDemandContext(scene);
       command.diagnostics?.expectVsm(vsmEnabled);
-      const virtualTextures = materialPublication.bindings.some((binding) => binding.program.virtualTextures)
+      const virtualTextures = materialPublication.usesVirtualTextures
         ? this._graphics.texture_residency.virtualTextures
         : null;
       if (virtualTextures && !batch.devicePrepared.has(virtualTextures)) {
@@ -4278,13 +4292,7 @@ export class Renderer {
                 projectionEpoch: vsmGeneration.projectionEpoch
               },
         vsmGeneration,
-        finalizeVirtualTexture: !batch.observations
-          .slice(batch.observations.indexOf(observation) + 1)
-          .some((next) =>
-            this._graphics.render_world_if_created
-              ?.runtime(next.scene)
-              ?.nativeMaterials?.bindings.some((binding) => binding.program.virtualTextures)
-          ),
+        finalizeVirtualTexture: this.isLastVirtualTextureView(observation, batch),
         vsmFirstView: firstWorldView,
         vsmAccumulateViews: family.length > 1
       };

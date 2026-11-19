@@ -363,6 +363,51 @@ export async function runQueueOrderedScratchGpuOracle(device) {
         }
     }
     output.unmap();
+    const texturePool = graphics.allocator_textures;
+    const pressureDescriptor = {
+      width: 4096,
+      height: 3328,
+      format: "rgba8unorm",
+      usage: GPUTextureUsage.RENDER_ATTACHMENT | GPUTextureUsage.COPY_SRC
+    };
+    const pressureTextures = Array.from({ length: 3 }, () => texturePool.get(pressureDescriptor));
+    const pressureEncoder = device.createCommandEncoder({ label: "Texture watermark oracle" });
+    for (const context of pressureTextures) {
+      pressureEncoder.beginRenderPass({ colorAttachments: [{
+        view: context.createView(),
+        loadOp: "clear",
+        storeOp: "store",
+        clearValue: { r: 0, g: 0.5, b: 1, a: 1 }
+      }] }).end();
+    }
+    device.queue.submit([pressureEncoder.finish()]);
+    const pressureFence = device.queue.onSubmittedWorkDone();
+    texturePool.releaseSubmitted(pressureTextures[0], pressureFence);
+    texturePool.releaseSubmitted(pressureTextures[1], pressureFence);
+    await pressureFence;
+    texturePool.update();
+    const hot = pressureTextures[2];
+    texturePool.release(hot);
+    const beforePressure = texturePool.evidence();
+    check(beforePressure.cachedBytes > beforePressure.cacheHighWaterBytes, "Pressure input must exceed the high watermark");
+    await new Promise((resolve) => setTimeout(resolve, 225));
+    texturePool.update();
+    const afterPressure = texturePool.evidence();
+    const pressureTextureBytes = pressureDescriptor.width * pressureDescriptor.height * 4;
+    check(afterPressure.cachedBytes >= pressureTextureBytes && afterPressure.cachedBytes < pressureTextureBytes + 2048 &&
+      afterPressure.watermarkEvictedBytes >= 2 * pressureTextureBytes && afterPressure.pendingCount === 0,
+      `Cold backing was not reclaimed below the low watermark: ${JSON.stringify({ beforePressure, afterPressure })}`);
+    check(texturePool.get(pressureDescriptor) === hot, "Watermark discarded the preceding frame's hot texture");
+    const hotReadEncoder = device.createCommandEncoder({ label: "Watermark hot texture oracle" });
+    hotReadEncoder.copyTextureToBuffer({ texture: hot.gpu_texture }, { buffer: output }, [1, 1]);
+    device.queue.submit([hotReadEncoder.finish()]);
+    const hotFence = device.queue.onSubmittedWorkDone();
+    texturePool.releaseSubmitted(hot, hotFence);
+    await output.mapAsync(GPUMapMode.READ);
+    const hotBytes = new Uint8Array(output.getMappedRange());
+    check(hotBytes[0] === 0 && Math.abs(hotBytes[1] - 128) <= 1 && hotBytes[2] === 255 && hotBytes[3] === 255,
+      "Hot texture contents changed under watermark pressure");
+    output.unmap();
     return {
       passed: true,
       values,
@@ -374,6 +419,8 @@ export async function runQueueOrderedScratchGpuOracle(device) {
       admission,
       bufferPool: graphics.buffer_allocator_main.evidence(),
       texturePool: graphics.allocator_textures.evidence(),
+      textureWatermark: { before: beforePressure.cachedBytes, after: afterPressure.cachedBytes,
+        evicted: afterPressure.watermarkEvictedBytes },
       scope: "exact buffer words and all texture pixels; bounded admission, not whole-renderer FPS"
     };
   } finally {

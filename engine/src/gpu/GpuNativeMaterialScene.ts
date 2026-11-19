@@ -87,6 +87,7 @@ interface Snapshot {
   readonly hasMask: boolean;
   readonly hasLit: boolean;
   readonly hasOpaqueLit: boolean;
+  readonly usesVirtualTextures: boolean;
   readonly surfelGiEnabled: boolean;
   readonly giMaterials: readonly NativeSceneGiMaterial[];
   ready: boolean;
@@ -353,6 +354,10 @@ export class GpuNativeMaterialScene {
       throw new Error("Native scene has no material binding snapshot");
     }
     return snapshot.bindings;
+  }
+
+  get usesVirtualTextures(): boolean {
+    return (this.prepared ?? this.candidate ?? this.active)?.usesVirtualTextures ?? false;
   }
 
   private retainResources(command?: GPUCommandContext): NativeSceneResourceLease {
@@ -1212,6 +1217,7 @@ export class GpuNativeMaterialScene {
       routes,
       hasLit: this.materialProfiles.some((profile) => !profile.unlit),
       hasOpaqueLit,
+      usesVirtualTextures: bindings.some((binding) => binding.program.virtualTextures),
       hasMask: this.materialProfiles.some((profile) => profile.masked),
       viewDependentCoverage: complete.some(
         (source) =>
