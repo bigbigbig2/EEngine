@@ -2,6 +2,7 @@ import type { EnvironmentSource } from "../environment/PhysicalEnvironmentState.
 import { nativeSurfaceDebugMode } from "../../debug/NativeSurfaceDebug.js";
 import { AO_PROFILES, type AmbientOcclusionMode } from "../ao/AmbientOcclusionSettings.js";
 import { isSssrProfile, type SssrProfile } from "../reflections/SssrAbi.js";
+import type { ScreenSpaceReflectionResolution } from "../reflections/ScreenSpaceReflectionsSettings.js";
 /** The finite set of products with real Module A producers and consumers. */
 import type { RenderDebugView } from "../../debug/RenderDebugView.js";
 import {
@@ -62,6 +63,7 @@ export type FrameProgramStage =
   | "transparency"
   | "environment-resolve"
   | "temporal-classification"
+  | "native-taa"
   | "fsr3"
   | "temporal-bypass"
   | "radiometry"
@@ -77,7 +79,7 @@ export type FrameProductFact = Readonly<{
   product: FrameProduct;
   producer: FrameProgramStage;
   consumers: readonly (FrameProgramStage | "canvas")[];
-  domain: "internal-full" | "internal-half" | "output-full" | "gpu-work";
+  domain: "internal-full" | "internal-half" | "output-full" | "output-half" | "gpu-work";
   extent: readonly [number, number] | null;
   format: GPUTextureFormat | "structured-buffer";
   value: string;
@@ -117,7 +119,7 @@ export type FrameProgramRequest = FrameProgramBase &
         hasTransparency?: boolean;
         surfelGi?: boolean;
         reflectionProfile?: SssrProfile;
-        reflectionResolution?: "low-rate" | "full-rate";
+        reflectionResolution?: ScreenSpaceReflectionResolution;
         reflectionDebugLobe?: 0 | 1;
         aoProfile?: FrameAoProfile;
         shadowProfile?: FrameVsmProfile;
@@ -188,11 +190,11 @@ const PRODUCT_SPEC: Readonly<
   },
   "bloom-hdr": {
     producer: "bloom",
-    domain: "output-full",
+    domain: "output-half",
     format: "rgba16float",
-    value: "scene HDR plus Filament-profile bloom",
-    coverage: "full output",
-    invalid: "scene HDR",
+    value: "half-resolution pre-exposed Filament bloom glow",
+    coverage: "half output",
+    invalid: "zero glow",
     version: "frame",
   },
   "reconstructed-color": {
@@ -342,7 +344,7 @@ const PRODUCT_SPEC: Readonly<
   "opaque-directional": {
     producer: "surface",
     domain: "internal-full",
-    format: "rgba32float",
+    format: "rgba16float",
     value: "unexposed Rec709 solar irradiance and VSM visibility",
     coverage: "full internal opaque winners",
     invalid: "zero irradiance and unit visibility",
@@ -378,10 +380,10 @@ const PRODUCT_SPEC: Readonly<
   "temporal-seed": {
     producer: "surface",
     domain: "internal-full",
-    format: "rgba32float",
-    value: "jittered current-minus-previous UV, expected previous and current positive view depth",
+    format: "rg32uint",
+    value: "packed 21-bit signed jittered current-minus-previous UV motion and 22-bit expected previous view depth",
     coverage: "full internal",
-    invalid: "zero motion and response validity; retain view depths when known",
+    invalid: "zero motion and response validity; retain expected view depth when known",
     version: "frame",
   },
   "temporal-mask": {
@@ -538,7 +540,7 @@ const INPUT_CONTRACTS: Readonly<
     "surface-radiance": { domain: "internal-full", value: "working-linear pre-exposed" },
     "temporal-seed": {
       domain: "internal-full",
-      value: "jittered current-minus-previous UV, expected previous and current positive view depth",
+      value: "packed 21-bit signed jittered current-minus-previous UV motion and 22-bit expected previous view depth",
     },
     "temporal-response": {
       domain: "internal-full",
@@ -578,7 +580,7 @@ const INPUT_CONTRACTS: Readonly<
     depth: { domain: "internal-full", value: "reverse depth" },
     "temporal-seed": {
       domain: "internal-full",
-      value: "jittered current-minus-previous UV, expected previous and current positive view depth",
+      value: "packed 21-bit signed jittered current-minus-previous UV motion and 22-bit expected previous view depth",
     },
     "temporal-mask": {
       domain: "internal-full",
@@ -594,7 +596,8 @@ const INPUT_CONTRACTS: Readonly<
     },
   },
   "display-color": {
-    "bloom-hdr": { domain: "output-full", value: "scene HDR plus Filament-profile bloom" },
+    "reconstructed-color": { domain: "output-full", value: "working-linear pre-exposed" },
+    "bloom-hdr": { domain: "output-half", value: "half-resolution pre-exposed Filament bloom glow" },
     "debug-color": { domain: "output-full", value: "geometry diagnostic resolve" },
     "adapted-exposure": { domain: "gpu-work", value: "GPU adapted exposure E_t" },
   },
@@ -645,7 +648,7 @@ const INPUT_CONTRACTS: Readonly<
     },
     "temporal-seed": {
       domain: "internal-full",
-      value: "jittered current-minus-previous UV, expected previous and current positive view depth",
+      value: "packed 21-bit signed jittered current-minus-previous UV motion and 22-bit expected previous view depth",
     },
     "temporal-identity": {
       domain: "internal-full",
@@ -910,10 +913,19 @@ function dependencies(product: FrameProduct, request: FrameProgramRequest): read
       return ["indirect-specular", "surface-radiance"];
     case "swapchain":
       return ["display-color"];
-    case "display-color":
-      return request.debugView !== undefined && request.debugView !== RenderDebugViewValue.None
-        ? ["debug-color", "bloom-hdr", "adapted-exposure"]
-        : ["bloom-hdr", "adapted-exposure"];
+    case "display-color": {
+      const bloomActive =
+        request.bloomEnabled !== false &&
+        request.debugView !== RenderDebugViewValue.AmbientOcclusionTemporal;
+      return [
+        "reconstructed-color",
+        ...(bloomActive ? ["bloom-hdr" as const] : []),
+        ...(request.debugView !== undefined && request.debugView !== RenderDebugViewValue.None
+          ? ["debug-color" as const]
+          : []),
+        "adapted-exposure",
+      ];
+    }
     case "bloom-hdr":
       return ["reconstructed-color"];
     case "ao-preview-radiance":
@@ -959,6 +971,15 @@ function dependencies(product: FrameProduct, request: FrameProgramRequest): read
       const policy = frameTemporalPolicy(request);
       if (policy === "bypass") {
         return [radiance];
+      }
+      if (frameUsesInlineTemporalClassification(request)) {
+        return [
+          radiance,
+          "depth",
+          "temporal-seed",
+          "temporal-response",
+          "temporal-identity",
+        ];
       }
       return [
         radiance,
@@ -1074,6 +1095,25 @@ export function frameTemporalPolicy(request: {
   return native ? "native" : "upscale";
 }
 
+/** True when Native 1.0 TAA consumes Seed/response/identity inline without a separate mask pass. */
+export function frameUsesInlineTemporalClassification(request: {
+  internalWidth: number;
+  internalHeight: number;
+  outputWidth: number;
+  outputHeight: number;
+  fsr3Enabled?: boolean;
+  hasTransparency?: boolean;
+  clouds?: boolean;
+  debugView?: RenderDebugView;
+}): boolean {
+  const policy = frameTemporalPolicy(request);
+  const temporalDebug =
+    request.debugView === RenderDebugViewValue.Velocity ||
+    request.debugView === RenderDebugViewValue.HistoryValidity ||
+    request.debugView === RenderDebugViewValue.Reactive;
+  return policy === "native" && !request.hasTransparency && !request.clouds && !temporalDebug;
+}
+
 function productSpec(product: FrameProduct, request: Extract<FrameProgramRequest, { kind: "scene" }>) {
   const spec = PRODUCT_SPEC[product];
   if (product === "indirect-visibility") {
@@ -1084,7 +1124,8 @@ function productSpec(product: FrameProduct, request: Extract<FrameProgramRequest
     return spec;
   }
   const policy = frameTemporalPolicy(request);
-  const producer: FrameProgramStage = policy === "bypass" ? "temporal-bypass" : "fsr3";
+  const producer: FrameProgramStage =
+    policy === "bypass" ? "temporal-bypass" : policy === "native" ? "native-taa" : "fsr3";
   return { ...spec, producer, version: policy === "bypass" ? ("frame" as const) : ("history-role" as const) };
 }
 
@@ -1139,11 +1180,14 @@ function createProgram(request: FrameProgramRequest, key: string): FrameProgram 
   requireProduct("temporal-seed");
   requireProduct("temporal-response");
   requireProduct("temporal-identity");
+  const policy = frameTemporalPolicy(request);
+  const inlineTemporal = frameUsesInlineTemporalClassification(request);
   const temporalDebug =
     request.debugView === RenderDebugViewValue.Velocity ||
     request.debugView === RenderDebugViewValue.HistoryValidity ||
     request.debugView === RenderDebugViewValue.Reactive;
-  if (frameTemporalPolicy(request) !== "bypass" || temporalDebug) {
+  const needTemporalMask = (policy !== "bypass" && !inlineTemporal) || temporalDebug;
+  if (needTemporalMask) {
     requireProduct("temporal-mask");
   }
   if (buildHzb) requireProduct("hzb");
@@ -1156,6 +1200,9 @@ function createProgram(request: FrameProgramRequest, key: string): FrameProgram 
     requireProduct("shadow-allocation");
     requireProduct("shadow-geometry-work");
   }
+  const bloomStageActive =
+    request.bloomEnabled !== false &&
+    request.debugView !== RenderDebugViewValue.AmbientOcclusionTemporal;
   const stages: FrameProgramStage[] = [
     "visibility",
     ...(buildHzb ? ["hzb" as const] : []),
@@ -1169,17 +1216,15 @@ function createProgram(request: FrameProgramRequest, key: string): FrameProgram 
     ...(request.surfelGi ? ["surfel-gi" as const] : []),
     ...(request.clouds ? ["clouds" as const] : []),
     "surface",
-    ...(frameTemporalPolicy(request) !== "bypass" || temporalDebug
-      ? ["temporal-classification" as const]
-      : []),
+    ...(needTemporalMask ? ["temporal-classification" as const] : []),
     ...(isSssrProfile(request.reflectionProfile) ? ["sssr" as const] : []),
     ...(request.hasTransparency ? ["transparency" as const] : []),
     ...(request.hasTransparency || request.physicalEnvironment || request.environmentSource !== "none"
       ? ["environment-resolve" as const]
       : []),
-    frameTemporalPolicy(request) === "bypass" ? "temporal-bypass" : "fsr3",
+    policy === "bypass" ? "temporal-bypass" : policy === "native" ? "native-taa" : "fsr3",
     "radiometry",
-    "bloom",
+    ...(bloomStageActive ? ["bloom" as const] : []),
     ...(request.debugView !== undefined && request.debugView !== RenderDebugViewValue.None
       ? ["debug-view" as const]
       : []),
@@ -1201,9 +1246,11 @@ function createProgram(request: FrameProgramRequest, key: string): FrameProgram 
         ? null
         : spec.domain === "output-full"
           ? [request.outputWidth, request.outputHeight]
-          : spec.domain === "internal-half"
-            ? [Math.max(1, request.internalWidth >>> 1), Math.max(1, request.internalHeight >>> 1)]
-            : [request.internalWidth, request.internalHeight];
+          : spec.domain === "output-half"
+            ? [Math.max(1, request.outputWidth >>> 1), Math.max(1, request.outputHeight >>> 1)]
+            : spec.domain === "internal-half"
+              ? [Math.max(1, request.internalWidth >>> 1), Math.max(1, request.internalHeight >>> 1)]
+              : [request.internalWidth, request.internalHeight];
     return Object.freeze({
       ...spec,
       product,
@@ -1225,7 +1272,11 @@ function createProgram(request: FrameProgramRequest, key: string): FrameProgram 
       ...(directLighting ? ["local-light-work"] : []),
       "depth",
       "swapchain",
-      ...(frameTemporalPolicy(request) !== "bypass" ? ["fsr3-history", "fsr3-constants"] : []),
+      ...(policy === "native"
+        ? ["native-taa-history", "native-taa-constants"]
+        : policy === "upscale"
+          ? ["fsr3-history", "fsr3-constants"]
+          : []),
       "temporal-seed-history",
       ...(isSssrProfile(request.reflectionProfile) ? ["sssr-owner-history", "sssr-settings"] : []),
       ...(buildHzb ? ["hzb"] : []),

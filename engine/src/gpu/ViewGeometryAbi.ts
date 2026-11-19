@@ -165,7 +165,12 @@ export interface ViewGeometryCapacity {
 
 /** One reusable packet. All bins partition this one payload via certified
  * count/prefix ranges; they do not each reserve a full packet. */
-export function viewGeometryCapacity(refs: number, bins: number, provoking: boolean): ViewGeometryCapacity {
+export function viewGeometryCapacity(
+  refs: number,
+  bins: number,
+  provoking: boolean,
+  maxTriangles?: number
+): ViewGeometryCapacity {
   if (
     !Number.isInteger(refs) ||
     refs < 128 ||
@@ -176,7 +181,11 @@ export function viewGeometryCapacity(refs: number, bins: number, provoking: bool
   ) {
     throw new RangeError("Geometry packet count/bin profile is invalid");
   }
-  const triangleCapacity = refs * 128;
+  const triangleCeiling = refs * 128;
+  const triangleCapacity =
+    maxTriangles !== undefined && Number.isFinite(maxTriangles)
+      ? Math.min(triangleCeiling, Math.max(128, Math.ceil(maxTriangles)))
+      : triangleCeiling;
   const indexWord = 0;
   const primitiveWord = indexWord + triangleCapacity * 3;
   return Object.freeze({

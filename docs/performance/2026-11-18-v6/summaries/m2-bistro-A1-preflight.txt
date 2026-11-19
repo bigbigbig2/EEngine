@@ -1,0 +1,3 @@
+RUNNING LEG: bistro-A1 (bistro)
+Error: Scene manifest missing; no cook/repack allowed
+{"stage":"finished","output":"d:\\code\\EEngine - 副本\\.local\\perf-v6\\.local\\validation\\v6-m2\\bistro-A1","failure":"Error: Scene manifest missing; no cook/repack allowed\n    at validation/labs/architecture-reconstruction/run.mjs:161:57"}

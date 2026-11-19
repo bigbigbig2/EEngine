@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import "../webgpu-test-globals.mjs";
 import { AppearanceProgramRegistry } from "../../.test-dist/gpu/AppearanceProgramRegistry.js";
+import { PipelineCompilationQueue } from "../../.test-dist/gpu/PipelineCompilationQueue.js";
 import { AppearanceGraphBuilder } from "../../.test-dist/material/AppearanceGraph.js";
 import { compileAppearanceGraph } from "../../.test-dist/material/AppearanceGraphCompiler.js";
 import { lowerNativeMaterial } from "../../.test-dist/shaders/native_material.js";
@@ -103,8 +104,8 @@ function fixture() {
   return { device, compiles, buffers, registry, source, loss, compiled };
 }
 const tick = () => new Promise((resolve) => setImmediate(resolve));
-// The device queue admits one compile at a time. Complete every required variant,
-// retaining the atomicity assertions between stages instead of assuming parallel calls.
+// The device queue admits a bounded set of compile jobs. Complete every required
+// variant while retaining the atomicity assertions between publication stages.
 async function completeCompiles(f, start = 0, fail = -1, message = "compile failed") {
   for (let index = start; index < start + 6; index++) {
     for (let attempt = 0; f.compiles.length <= index && attempt < 100; attempt++) await tick();
@@ -127,7 +128,9 @@ test("forward publication is atomic, deduplicates material instances and retires
   assert.equal(p.entries[0].programIndex, 0xffffffff);
   assert.throws(() => p.commit(), /complete/);
   await tick();
-  assert.equal(f.compiles.length, 1, "device compile queue is bounded");
+  const queue = PipelineCompilationQueue.forDevice(f.device).evidence();
+  assert.equal(f.compiles.length, queue.active);
+  assert.ok(queue.active > 0 && queue.active <= queue.concurrency, "device compile queue is bounded");
   f.compiles[0].resolve({ cull: "back" });
   await tick();
   assert.throws(() => p.commit(), /complete/);
@@ -175,7 +178,9 @@ test("layer insertion and shading publish atomically and failed insertion retire
   };
   const p = new GpuNativeMaterialPublication(f.device, f.registry, [source]);
   await tick();
-  assert.equal(f.compiles.length, 1, "device compile queue is bounded");
+  const queue = PipelineCompilationQueue.forDevice(f.device).evidence();
+  assert.equal(f.compiles.length, queue.active);
+  assert.ok(queue.active > 0 && queue.active <= queue.concurrency, "device compile queue is bounded");
   const failed = assert.rejects(p.ready, /insertion failed/);
   assert.throws(() => p.commit(), /complete/);
   await completeCompiles(f, 0, 2, "insertion failed");

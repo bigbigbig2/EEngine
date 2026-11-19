@@ -3,7 +3,7 @@ import test from "node:test";
 import { AppearanceGraphBuilder } from "../../.test-dist/material/AppearanceGraph.js";
 import { compileAppearanceGraph } from "../../.test-dist/material/AppearanceGraphCompiler.js";
 import { lowerNativeMaterial, nativeMaterialParameters } from "../../.test-dist/shaders/native_material.js";
-import { AppearanceProgramRegistry } from "../../.test-dist/gpu/AppearanceProgramRegistry.js";
+import { AppearanceProgramRegistry, immutableAppearanceProgramDescriptor } from "../../.test-dist/gpu/AppearanceProgramRegistry.js";
 import { GpuNativeMaterialPublication } from "../../.test-dist/gpu/GpuNativeMaterialPublication.js";
 
 globalThis.GPUShaderStage = { COMPUTE: 4 };
@@ -62,6 +62,32 @@ test("unique native programs publish atomically and retire every code/resource l
   assert.equal(publication.pipeline(1).pipeline.second, true);
   await publication.retire(Promise.resolve());
   assert.ok(f.buffers.every((buffer) => buffer.destroyed));
+  f.registry.destroy();
+});
+
+test("immutable program identities share exact code without bypassing device validation or mutable edits", async () => {
+  const f = fixture();
+  const mutable = f.source().descriptor;
+  const immutable = immutableAppearanceProgramDescriptor(mutable);
+  assert(Object.isFrozen(immutable.groups));
+  const groups = immutable.groups;
+  assert(groups.every((group) => Object.isFrozen(group) && group.every(Object.isFrozen)));
+  const first = f.registry.acquire(immutable);
+  const second = f.registry.acquire(immutableAppearanceProgramDescriptor(mutable));
+  const third = f.registry.acquire(mutable);
+  assert.equal(first.key, second.key);
+  assert.equal(first.key, third.key);
+  assert.equal(first.ready, third.ready);
+  const edited = f.registry.acquire({ ...mutable, source: `${mutable.source}\n// new revision` });
+  assert.notEqual(first.key, edited.key);
+  const narrow = new AppearanceProgramRegistry({ ...f.device, limits: { ...f.device.limits, maxComputeWorkgroupSizeX: 0 } });
+  assert.throws(() => narrow.acquire(immutable), /workgroup/);
+  narrow.destroy();
+  await tick();
+  assert.equal(f.compiles.length, 2);
+  for (const compile of f.compiles) compile.resolve({});
+  await Promise.all([first.ready, second.ready, third.ready, edited.ready]);
+  for (const lease of [first, second, third, edited]) lease.release();
   f.registry.destroy();
 });
 

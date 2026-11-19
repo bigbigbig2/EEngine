@@ -579,7 +579,7 @@ export async function runSssrProductionGpuOracle(options = {}) {
       energy: await inspectEnergy()
     });
     if (options.phase12) {
-      ground.roughness_factor = 0.5;
+      ground.appearance_inputs.set("roughness", [0.5]);
       renderer.setScreenSpaceReflectionsSettings({ maxRoughness: 0.6, roughnessFadeEnd: 1 });
       await tick();
       const referenceRouting = await receiver();
@@ -609,7 +609,7 @@ export async function runSssrProductionGpuOracle(options = {}) {
       }
       check(fadeChecks > 100, "roughness fade has real material consumers");
       await inspectEnergy();
-      ground.roughness_factor = 0.58;
+      ground.appearance_inputs.set("roughness", [0.58]);
       captureQueues = true;
       await tick();
       captureQueues = false;
@@ -634,7 +634,7 @@ export async function runSssrProductionGpuOracle(options = {}) {
       }
       check(exitChecks > 100, "independent Base exit with live Coat");
       await inspectEnergy();
-      ground.clearcoat_roughness_factor = 0.7;
+      ground.appearance_inputs.set("coat roughness", [0.7]);
       captureQueues = true;
       await tick();
       captureQueues = false;
@@ -666,8 +666,8 @@ export async function runSssrProductionGpuOracle(options = {}) {
         baselineChecks++;
       }
       check(baselineChecks > 100, "fully routed IBL domain is nonempty");
-      ground.roughness_factor = 0.13;
-      ground.clearcoat_roughness_factor = 0.22;
+      ground.appearance_inputs.set("roughness", [0.13]);
+      ground.appearance_inputs.set("coat roughness", [0.22]);
       await tick();
       await inspectEnergy();
       renderer.setScreenSpaceReflectionsSettings({ reflectionResolution: "low-rate" });
@@ -676,14 +676,14 @@ export async function runSssrProductionGpuOracle(options = {}) {
       renderer.setScreenSpaceReflectionsSettings({ reflectionResolution: "full-rate" });
       await tick();
       results.push({ name: "roughness-fade-base-coat-exit-reentry-IBL-energy", fadeChecks, exitChecks, baselineChecks });
-      ground.clearcoat_factor = 0;
+      ground.appearance_inputs.set("coat weight", [0]);
       await tick();
       check(
         reflectionInput.lobeCount === 1 && captured.reflections.lobeCount === 1,
         "zero publication removes the Coat resource domain"
       );
       await inspectEnergy();
-      ground.clearcoat_factor = 0.7;
+      ground.appearance_inputs.set("coat weight", [0.7]);
       abortAfter = true;
       let rejected = false;
       try {

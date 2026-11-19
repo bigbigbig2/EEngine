@@ -8,6 +8,8 @@ import { GpuBindGroupCache } from "../../gpu/GpuBindGroupResourceCache.js";
 import {
   packNativeTemporalSeedView,
   NATIVE_TEMPORAL_ALLOCATION_BYTES,
+  NATIVE_TEMPORAL_SEED_BYTES,
+  NATIVE_TEMPORAL_SEED_FORMAT,
   NATIVE_TEMPORAL_SEED_VIEW_BYTES
 } from "../../gpu/FinalPixelAbi.js";
 import {
@@ -52,6 +54,8 @@ export type NativeTemporalSeedGraphBinder = <T extends object>(
   resolve: (runtime: NativeTemporalSeed) => T
 ) => T;
 
+export type NativeTemporalSeedConsumer = "classification" | "inline-taa" | "surface-writer";
+
 /** V5 Temporal owner shared by production Native and its direct consumers.
  * Seed/response are reusable frame scratch; identity is the exact existing
  * four-lane history format. No Surface, Scene or material ownership here.
@@ -85,7 +89,7 @@ export class NativeTemporalSeed {
   private destroyed = false;
   private attached: GPUCommandContext | null = null;
   private classified = false;
-  private consumer: "classification" | "surface-writer" = "classification";
+  private consumer: NativeTemporalSeedConsumer = "classification";
   private submittedPreviousValid = false;
 
   /** Input validity of the prepared or most recently submitted frame. */
@@ -106,7 +110,7 @@ export class NativeTemporalSeed {
     }
     const layout = device.createBindGroupLayout({
       entries: [
-        { binding: 0, visibility: GPUShaderStage.COMPUTE, texture: { sampleType: "unfilterable-float" } },
+        { binding: 0, visibility: GPUShaderStage.COMPUTE, texture: { sampleType: "uint" } },
         { binding: 1, visibility: GPUShaderStage.COMPUTE, texture: { sampleType: "unfilterable-float" } },
         { binding: 2, visibility: GPUShaderStage.COMPUTE, texture: { sampleType: "uint" } },
         { binding: 3, visibility: GPUShaderStage.COMPUTE, texture: { sampleType: "uint" } },
@@ -253,7 +257,10 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
           kind: "texture",
           category: "resident",
           owner: "NativeTemporalSeed",
-          bytes: width * height * (format === "rgba8unorm" ? 4 : 16),
+          bytes:
+            width *
+            height *
+            (format === "rgba8unorm" ? 4 : format === NATIVE_TEMPORAL_SEED_FORMAT ? NATIVE_TEMPORAL_SEED_BYTES : 16),
           label: texture.label
         },
         texture
@@ -267,7 +274,7 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
       return {
         width,
         height,
-        seed: create("rgba32float", "frame"),
+        seed: create(NATIVE_TEMPORAL_SEED_FORMAT, "frame"),
         response: create("rgba8unorm", "response"),
         identities: [create("rgba32uint", "identity 0"), create("rgba32uint", "identity 1")],
         handles
@@ -285,7 +292,7 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
 
   /** Binding this transaction to the actual shared command prevents callers
    * from advancing roles on encoding, abort or a deferred frame. */
-  attach(command: GPUCommandContext, consumer: "classification" | "surface-writer" = "classification"): void {
+  attach(command: GPUCommandContext, consumer: NativeTemporalSeedConsumer = "classification"): void {
     if (!this.prepared || this.attached || command.closed || command.device !== this.device) {
       throw new Error("Seed transaction requires one open command on its device");
     }
@@ -313,11 +320,20 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
     this.acceptProducts(command, products, "surface-writer");
   }
 
+  /** With Native 1.0 inline TAA, the single reconstruction pass consumes
+   * seed/response/identity/previousIdentity directly without an extra mask pass. */
+  acceptInlineClassification(
+    command: GPUCommandContext,
+    products: Pick<NativeTemporalSeedFrame, "seed" | "response" | "identity" | "previousIdentity">
+  ): void {
+    this.acceptProducts(command, products, "inline-taa");
+  }
+
   private acceptProducts(
     command: GPUCommandContext,
     products: Pick<NativeTemporalSeedFrame, "seed" | "response" | "identity"> &
       Partial<Pick<NativeTemporalSeedFrame, "previousIdentity">>,
-    consumer: "surface-writer"
+    consumer: "surface-writer" | "inline-taa"
   ): void {
     if (
       !this.prepared ||
@@ -332,6 +348,9 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
       if (products[name] !== this.prepared[name]) {
         throw new Error("Seed publication consumed a stale or mismatched role");
       }
+    }
+    if (consumer === "inline-taa" && products.previousIdentity !== this.prepared.previousIdentity) {
+      throw new Error("Seed inline classification consumed a stale or mismatched previous identity");
     }
     this.classified = true;
   }

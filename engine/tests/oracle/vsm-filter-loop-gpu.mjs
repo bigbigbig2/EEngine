@@ -246,9 +246,9 @@ struct Input { point:vec4f, gradient:vec4f, }
   let input=inputs[id.x]; let light=input.point.xy; let reference=input.point.z;
   let query=vsm_lookup(0u,light,0u); let receiver=fract(light/8.0)*8.0;
   vsm_prepare_filter_context(query,light);
-  output[id.x]=vec4f(vsm_sample_castano_thirteen(query,light,reference,input.gradient.xy),
+  output[id.x]=vec4f(vsm_sample_castano_thirteen(query,light,reference,input.gradient.xy,false),
     vsm_bilinear_tap(query,light,receiver+vec2f(5.25,-4.75),receiver,reference,input.gradient.xy),
-    vsm_sample_query(query,light,vec3f(input.gradient.xy,1),reference,0,vec2f(0),vsm_constants.control.w!=0u),0);
+    vsm_sample_query(query,light,vec3f(input.gradient.xy,1),reference,0,vec2f(0),vsm_constants.control.w!=0u,false),0);
 }`;
     const module = device.createShaderModule({ code: source });
     const pipeline = await device.createComputePipelineAsync({
@@ -394,7 +394,7 @@ ${VSM_SAMPLING_WGSL}
 @group(0) @binding(3) var vsm_atlas_sampler: sampler;
 @group(0) @binding(5) var<storage,read_write> output: array<vec4f>;
 @compute @workgroup_size(1) fn main() {
-  let query = VsmPageQuery(VsmPageEntry(0u,0u,0u,0u,0u,0u,0u,0u,0,0,0u,0u),0u,0u,0u);
+  let query = VsmPageQuery(VsmPageEntry(0u,0u,0u,0u,0u,0u,0u,0u,0,0,0u,0u),0u,0u,0u,0u);
   let light = vec2f(-8.0,8.0);
   vsm_prepare_filter_context(query,light);
   vsm_sampling_complete = true;
@@ -444,7 +444,7 @@ ${VSM_SAMPLING_WGSL}
 @group(0) @binding(5) var<storage,read_write> output: array<vec4f>;
 @compute @workgroup_size(1) fn main() {
   let query = vsm_lookup(0u,vec2f(0.0),0u);
-  output[0] = vec4f(f32(query.status),vsm_sample_query(query,vec2f(0),vec3f(0,1,0),0.5,0,vec2f(0),false),0,0);
+  output[0] = vec4f(f32(query.status),vsm_sample_query(query,vec2f(0),vec3f(0,1,0),0.5,0,vec2f(0),false,false),0,0);
 }` });
     coarseDescriptors.set([0, 0, 2, 7], 0);
     device.queue.writeBuffer(coarseDirectory, 0, coarseDescriptors);
@@ -545,6 +545,76 @@ ${VSM_FILTER_SUPPORT_WGSL}
     }
     const noBlockerFiltered = expected.filter((sample) => sample.noBlocker && sample.softAtPhase(1) < 0.9).length;
     if (noBlockerFiltered === 0) throw new Error("VSM regression fixture did not cover a missed blocker with a surviving filtered shadow");
+
+    const debtAtlas = device.createTexture({ size: [4, 4], format: "depth32float",
+      usage: GPUTextureUsage.RENDER_ATTACHMENT | GPUTextureUsage.TEXTURE_BINDING });
+    owned.push(debtAtlas);
+    const cornerShader = device.createShaderModule({ code: `
+@vertex fn vs(@builtin(vertex_index) corner: u32) -> @builtin(position) vec4f {
+  return vec4f(array<vec2f, 3>(vec2f(-1, -1), vec2f(3, -1), vec2f(-1, 3))[corner], 0, 1);
+}
+@fragment fn fs(@builtin(position) pixel: vec4f) -> @builtin(frag_depth) f32 {
+  return select(0.75, 0.5, all(vec2u(pixel.xy) == vec2u(1u)));
+}
+@fragment fn old_fs(@builtin(position) pixel: vec4f) -> @builtin(frag_depth) f32 {
+  return select(0.75, 0.0, all(vec2u(pixel.xy) == vec2u(1u)));
+}` });
+    const cornerPipeline = (entryPoint) => device.createRenderPipelineAsync({
+      layout: "auto",
+      vertex: { module: cornerShader, entryPoint: "vs" },
+      fragment: { module: cornerShader, entryPoint, targets: [] },
+      depthStencil: { format: "depth32float", depthWriteEnabled: true, depthCompare: "always" }
+    });
+    const cornerPipelines = [await cornerPipeline("old_fs"), await cornerPipeline("fs")];
+    const debtSample = device.createShaderModule({ code: `
+struct GpuPrimitiveTypeTable { direction: vec3f, color: vec3f, }
+${VSM_SAMPLING_WGSL}
+@group(0) @binding(0) var<uniform> vsm_constants: VsmSamplingConstants;
+@group(0) @binding(1) var<storage, read> vsm_sampling_descriptors: array<VsmSamplingDescriptor>;
+@group(0) @binding(2) var vsm_atlas_depth: texture_depth_2d;
+@group(0) @binding(3) var vsm_atlas_sampler: sampler;
+@group(0) @binding(4) var<storage, read_write> output: array<f32>;
+@compute @workgroup_size(1) fn main() {
+  let light = vec2f(1.0);
+  let query = vsm_lookup(0u, light, 0u);
+  vsm_prepare_filter_context(query, light);
+  let depth = vsm_bilinear_depth(query, light, vec2f(0.0));
+  output[0] = depth;
+  output[1] = f32(depth > 0.6);
+}` });
+    const debtPipeline = await device.createComputePipelineAsync({ layout: "auto", compute: { module: debtSample, entryPoint: "main" } });
+    const debtDirectory = buffer(16, storage, new Uint32Array([0, 0, 0, 0]));
+    const debtGroup = device.createBindGroup({ layout: debtPipeline.getBindGroupLayout(0), entries: [
+      { binding: 0, resource: { buffer: uniform } }, { binding: 1, resource: { buffer: debtDirectory } },
+      { binding: 2, resource: debtAtlas.createView() }, { binding: 3, resource: device.createSampler() },
+      { binding: 4, resource: { buffer: output } }
+    ] });
+    constants.set([0, 0, 2, 1], 16);
+    words.set([1, 2, 1, 1], VSM_DIMENSIONS_WORD);
+    device.queue.writeBuffer(uniform, 0, constants);
+    const blockerMixedDepth = [];
+    for (const corner of cornerPipelines) {
+      const encoder = device.createCommandEncoder();
+      const init = encoder.beginRenderPass({ colorAttachments: [], depthStencilAttachment: {
+        view: debtAtlas.createView(), depthLoadOp: "clear", depthStoreOp: "store", depthClearValue: 0.75
+      } });
+      init.setPipeline(corner);
+      init.draw(3);
+      init.end();
+      const pass = encoder.beginComputePass();
+      pass.setPipeline(debtPipeline);
+      pass.setBindGroup(0, debtGroup);
+      pass.dispatchWorkgroups(1);
+      pass.end();
+      encoder.copyBufferToBuffer(output, 0, readback, 0, 8);
+      device.queue.submit([encoder.finish()]);
+      await readback.mapAsync(GPUMapMode.READ);
+      blockerMixedDepth.push([...new Float32Array(readback.getMappedRange(0, 8))]);
+      readback.unmap();
+    }
+    if (JSON.stringify(blockerMixedDepth) !== JSON.stringify([[0.5625, 0], [0.6875, 1]])) {
+      throw new Error(`A below-reference changed corner must still affect interpolated PCSS blocker: ${blockerMixedDepth}`);
+    }
     return {
       samples: expected.length,
       comparisons,
@@ -560,6 +630,7 @@ ${VSM_FILTER_SUPPORT_WGSL}
       missingFineUsesCoarse: true,
       dirtyCoarseUnqualified: true,
       independentDepthEncoding: true,
+      blockerMixedDepth,
       certifiedEmptyUnresident: true
     };
   } finally {

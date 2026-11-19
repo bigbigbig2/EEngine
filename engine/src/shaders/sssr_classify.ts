@@ -28,7 +28,9 @@ export function sssrClassifyWgsl(subgroups: boolean): string {
     workgroupBarrier();
   }
   if (lane == 0u) {
-    ray_base = atomicAdd(&counts[0], prefix[63]);
+    if (prefix[63] > 0u) {
+      ray_base = atomicAdd(&counts[0], prefix[63]);
+    }
   }
   workgroupBarrier();
   if (eligible) {
@@ -43,6 +45,8 @@ ${SSSR_COMMON_WGSL}
 @group(1) @binding(2) var raw: texture_storage_2d<rgba16float, write>;
 @group(1) @binding(3) var ray_length: texture_storage_2d<r32float, write>;
 @group(1) @binding(4) var<storage, read_write> debug_values: array<f32>;
+@group(1) @binding(5) var history_signal: texture_storage_2d<rgba16float, write>;
+@group(1) @binding(6) var history_statistics: texture_storage_2d<rgba16float, write>;
 ${subgroups ? "" : "var<workgroup> prefix: array<u32, 64>;\nvar<workgroup> ray_base: u32;"}
 var<workgroup> tile_count: atomic<u32>;
 @compute @workgroup_size(8, 8)
@@ -56,14 +60,20 @@ fn main(@builtin(global_invocation_id) id: vec3u, @builtin(local_invocation_inde
   var eligible = false;
   if (valid) {
     eligible = sssr_work_guide(work_surface[index]).w >= 0.0;
-    // Complete defined domain; eligible pixels are overwritten by Intersect.
-    textureStore(raw, vec2i(id.xy), vec4f(0.0));
-    textureStore(ray_length, vec2i(id.xy), vec4f(-1.0));
+    if (!eligible) {
+      textureStore(raw, vec2i(id.xy), vec4f(0.0));
+      textureStore(ray_length, vec2i(id.xy), vec4f(-1.0));
+      textureStore(history_signal, vec2i(id.xy), vec4f(0.0));
+      textureStore(history_statistics, vec2i(id.xy), vec4f(0.0));
+    }
     if (frame.state.w == 5u && frame.capacity.w == frame.dimensions.w) {
       debug_values[index] = -2.0;
     }
     if (frame.state.w == 3u && frame.capacity.w == frame.dimensions.w) {
       debug_values[index] = select(0.0, 1.0, eligible);
+    }
+    if (frame.state.w == 4u && frame.capacity.w == frame.dimensions.w && !eligible) {
+      debug_values[index] = 1.0;
     }
   }
   if (eligible) {

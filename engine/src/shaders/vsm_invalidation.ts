@@ -51,6 +51,7 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
       }
     }
     entry.flags = 0u;
+    entry.deferred_caster_depth = 0u;
     pages[page] = entry;
     let dirty_offset = 4u + (arrayLength(&pages) + 31u) / 32u;
     atomicAnd(&descriptor_mutations[dirty_offset + id.x / 32u], ~(1u << (id.x % 32u)));

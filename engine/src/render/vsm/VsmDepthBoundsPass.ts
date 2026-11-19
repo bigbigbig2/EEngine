@@ -46,6 +46,9 @@ export class VsmDepthBoundsPass {
   private readonly constants: GPUBuffer;
   private scratch: GPUBuffer;
   private snapshots: GPUBuffer;
+  private readonly unusedInput: GPUBuffer;
+  private submittedSlots = new Uint32Array(0);
+  private remap?: { previous: GPUBuffer; ordinals: GPUBuffer; workCount: number };
   private sources: GPUBuffer;
   private influences: GPUBuffer;
   private damages: GPUBuffer;
@@ -78,6 +81,7 @@ export class VsmDepthBoundsPass {
       usage: GPUBufferUsage.STORAGE
     });
     this.snapshots = this.createStorage("VSM/caster snapshot", VSM_CASTER_SNAPSHOT_BYTES);
+    this.unusedInput = this.createStorage("VSM/unused topology inputs", VSM_CASTER_SNAPSHOT_BYTES);
     this.sources = this.createStorage("VSM/caster source stamps", 16);
     this.influences = this.createStorage(
       "VSM/residency influences",
@@ -102,7 +106,9 @@ export class VsmDepthBoundsPass {
         { binding: 4, visibility: GPUShaderStage.COMPUTE, buffer: { type: "storage" } },
         { binding: 5, visibility: GPUShaderStage.COMPUTE, buffer: { type: "read-only-storage" } },
         { binding: 6, visibility: GPUShaderStage.COMPUTE, buffer: { type: "storage" } },
-        { binding: 7, visibility: GPUShaderStage.COMPUTE, buffer: { type: "read-only-storage" } }
+        { binding: 7, visibility: GPUShaderStage.COMPUTE, buffer: { type: "read-only-storage" } },
+        { binding: 9, visibility: GPUShaderStage.COMPUTE, buffer: { type: "read-only-storage" } },
+        { binding: 10, visibility: GPUShaderStage.COMPUTE, buffer: { type: "read-only-storage" } }
       ]
     });
     const module = device.createShaderModule({
@@ -125,7 +131,9 @@ export class VsmDepthBoundsPass {
           binding,
           visibility: GPUShaderStage.COMPUTE,
           buffer: { type: "storage" as GPUBufferBindingType }
-        }))
+        })),
+        { binding: 6, visibility: GPUShaderStage.COMPUTE, buffer: { type: "read-only-storage" } },
+        { binding: 7, visibility: GPUShaderStage.COMPUTE, buffer: { type: "read-only-storage" } }
       ]
     });
     this.dirtyPipeline = new PreparedComputePipeline(device, {
@@ -158,12 +166,17 @@ export class VsmDepthBoundsPass {
     });
   }
   prepareFrame(
-    instanceCount: number,
+    slots: Uint32Array,
     command: GPUCommandContext,
     state: VsmGenerationState,
     source?: GeometryPageStreamingRuntimeV1 | VirtualGeometryResidency
   ): void {
-    const groups = Math.max(1, Math.ceil(instanceCount / 64));
+    const instanceCount = slots.length;
+    const topologyChanged = slots.length !== this.submittedSlots.length ||
+      ((state.rebuildDepth || state.fullInvalidate) && slots.some((slot, index) => slot !== this.submittedSlots[index]));
+    const remapOrdinals = topologyChanged && !state.fullInvalidate ? this.mapPriorOrdinals(slots) : undefined;
+    const workCount = remapOrdinals?.length ?? instanceCount;
+    const groups = Math.max(1, Math.ceil(workCount / 64));
     const bytes = groups * 32;
     if (
       !Number.isSafeInteger(instanceCount) ||
@@ -183,28 +196,28 @@ export class VsmDepthBoundsPass {
       command.destroyAfterGpuDone(this.scratch);
       this.scratch = next;
     }
-    if (instanceCount * VSM_CASTER_SNAPSHOT_BYTES > this.snapshots.size) {
+    if (remapOrdinals || instanceCount * VSM_CASTER_SNAPSHOT_BYTES > this.snapshots.size) {
       const previous = this.snapshots;
-      const next = this.createStorage("VSM/caster snapshot", instanceCount * VSM_CASTER_SNAPSHOT_BYTES);
-      let submitted = false;
+      const next = this.createStorage("VSM/caster snapshot", Math.max(1, instanceCount) * VSM_CASTER_SNAPSHOT_BYTES);
       command.onFinished.addOne(() => {
-        submitted = true;
-      });
-      command.destroyAfterGpuDone({
-        destroy: () => {
-          if (submitted) {
-            previous.destroy();
-          }
-        }
+        this.remap = undefined;
+        void command.gpuDone.then(() => previous.destroy(), () => previous.destroy());
       });
       command.onAborted.addOne(() => {
+        this.remap = undefined;
         this.snapshots = previous;
         next.destroy();
       });
       this.snapshots = next;
+      if (remapOrdinals) {
+        const ordinals = this.createStorage("VSM/topology remap", remapOrdinals.byteLength);
+        command.destroyAfterGpuDone(ordinals);
+        command.writeBuffer(ordinals, 0, remapOrdinals.buffer, 0, remapOrdinals.byteLength);
+        this.remap = { previous, ordinals, workCount };
+      }
     }
     const damageBytes =
-      VSM_CASTER_DAMAGE_HEADER_BYTES + Math.max(1, instanceCount) * VSM_CASTER_DAMAGE_RECORD_BYTES;
+      VSM_CASTER_DAMAGE_HEADER_BYTES + Math.max(1, workCount) * VSM_CASTER_DAMAGE_RECORD_BYTES;
     if (damageBytes > this.damages.size) {
       const next = this.createStorage("VSM/caster damages", damageBytes);
       command.destroyAfterGpuDone(this.damages);
@@ -290,9 +303,30 @@ export class VsmDepthBoundsPass {
       });
       this.sourceHeaderCount = headers;
     }
+    const publishedSlots = topologyChanged ? slots.slice() : this.submittedSlots;
     command.onFinished.addOne(() => {
+      this.submittedSlots = publishedSlots;
       this.submittedInstanceCount = instanceCount;
     });
+  }
+  private mapPriorOrdinals(slots: Uint32Array): Uint32Array<ArrayBuffer> {
+    const previous = new Map<number, number>();
+    for (let index = 0; index < this.submittedSlots.length; index++) {
+      previous.set(this.submittedSlots[index]!, index);
+    }
+    const retained = new Uint32Array(slots.length);
+    for (let index = 0; index < slots.length; index++) {
+      const slot = slots[index]!;
+      retained[index] = previous.get(slot) ?? 0xffffffff;
+      previous.delete(slot);
+    }
+    const result = new Uint32Array(slots.length + previous.size);
+    result.set(retained);
+    let index = slots.length;
+    for (const ordinal of previous.values()) {
+      result[index++] = ordinal;
+    }
+    return result;
   }
   addToGraph(
     graph: FrameGraph,
@@ -304,6 +338,8 @@ export class VsmDepthBoundsPass {
       activeSlots: ResourceId;
       instanceCount: number;
       contentVersion: ResourceId;
+      firstView?: boolean;
+      deferReceiverDepth?: boolean;
     }
   ): { depthRange: ResourceId; contentVersion: ResourceId } {
     const activeSlots = input.activeSlots;
@@ -329,10 +365,18 @@ export class VsmDepthBoundsPass {
     );
     const spatial = graph.import_resource("VSM/spatial coverage", { kind: "imported" }, input.resources.getBuffer("spatialCoverage")!);
     const produce = graph.add("VSM/caster content invalidation", input, (data, resolved, context) => {
-      const spatialKey = `${data.frame.namespace}/${data.frame.projectionEpoch}/${data.frame.settings?.lightSize ?? 1}/${data.frame.clipOriginExtent.flat().join(",")}`;
+      if (data.firstView === false) {
+        return;
+      }
+      const remap = this.remap;
+      const filter = data.frame.settings?.filterMode ?? "stable-pcf";
+      const deferral = data.deferReceiverDepth && (data.frame.settings?.debugView ?? "none") === "none"
+        ? filter === "point" ? 1 : filter === "stable-pcf" && data.resources.capabilities.border >= 4 ? 2 : 0
+        : 0;
+      const spatialKey = `${data.frame.namespace}/${data.frame.projectionEpoch}/${data.frame.settings?.lightSize ?? 1}/${deferral}/${data.frame.clipOriginExtent.flat().join(",")}`;
       const spatialChanged = spatialKey !== this.submittedSpatialKey || data.state.rebuildDepthRange || data.state.pageQuantumChanged ||
-        data.instanceCount !== this.submittedInstanceCount;
-      if (!data.state.rebuildDepth && !spatialChanged && data.instanceCount === this.submittedInstanceCount) {
+        remap !== undefined;
+      if (!data.state.rebuildDepth && !spatialChanged) {
         (context.encoder as GPUCommandContext).diagnostics?.counterNotApplicable(
           "vsmDirtyPagesInvalidated",
           "Unchanged caster source: invalidation producer intentionally skipped"
@@ -340,21 +384,22 @@ export class VsmDepthBoundsPass {
         return;
       }
       const command = context.encoder as GPUCommandContext;
-      const groups = Math.max(1, Math.ceil(data.instanceCount / 64));
+      const workCount = remap?.workCount ?? data.instanceCount;
+      const groups = Math.max(1, Math.ceil(workCount / 64));
       const packed = new ArrayBuffer(96);
       new Float32Array(packed).set(data.frame.lightView);
       new Uint32Array(packed).set(
         [
-          0,
+          workCount,
           data.instanceCount,
           groups,
-          Number(data.state.fullInvalidate || data.instanceCount !== this.submittedInstanceCount)
+          Number(data.state.fullInvalidate)
         ],
         16
       );
-      const rebuildRange = data.state.rebuildDepthRange || data.instanceCount !== this.submittedInstanceCount;
+      const rebuildRange = data.state.rebuildDepthRange || remap !== undefined;
       new Uint32Array(packed).set(
-        [Number(data.state.invalidateMask), this.sourceHeaderCount, Number(rebuildRange), 0],
+        [Number(data.state.invalidateMask), this.sourceHeaderCount, Number(rebuildRange), Number(remap !== undefined)],
         20
       );
       command.writeBuffer(this.constants, 0, packed, 0, 96);
@@ -413,7 +458,9 @@ export class VsmDepthBoundsPass {
           { binding: 4, resource: { buffer: this.snapshots } },
           { binding: 5, resource: { buffer: this.sources } },
           { binding: 6, resource: { buffer: this.damages } },
-          { binding: 7, resource: { buffer: this.influences } }
+          { binding: 7, resource: { buffer: this.influences } },
+          { binding: 9, resource: { buffer: remap?.previous ?? this.unusedInput } },
+          { binding: 10, resource: { buffer: remap?.ordinals ?? this.unusedInput } }
         ]
       });
       const bounds = beginNativeComputePass(command, 202, { label: "VSM/complete caster bounds" });
@@ -435,14 +482,14 @@ export class VsmDepthBoundsPass {
         VSM_DIMENSIONS_WORD
       );
       new Uint32Array(projection).set(
-        [data.frame.generation, caps.residentSlots, data.state.frameSerial, 0],
+        [data.frame.generation, caps.residentSlots, data.state.frameSerial, deferral],
         VSM_CONTROL_WORD
       );
       command.writeBuffer(this.dirtyConstants, 0, projection, 0, projection.byteLength);
       if (spatialChanged) {
         const spatialConstants = packVsmProjection(data.frame);
         new Uint32Array(spatialConstants).set([caps.virtualPagesPerAxis, 0, caps.pageSize, caps.border], VSM_DIMENSIONS_WORD);
-        new Uint32Array(spatialConstants).set([caps.clipLevels, data.instanceCount, 0, 0], VSM_CONTROL_WORD);
+        new Uint32Array(spatialConstants).set([caps.clipLevels, data.instanceCount, Number(deferral !== 0), 0], VSM_CONTROL_WORD);
         new Float32Array(spatialConstants)[VSM_PARAMETERS_WORD + 3] = data.frame.settings?.lightSize ?? 1;
         const uniform = command.allocateTransientBuffer(GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST, spatialConstants.byteLength);
         command.writeBuffer(uniform, 0, spatialConstants, 0, spatialConstants.byteLength);
@@ -457,7 +504,7 @@ export class VsmDepthBoundsPass {
           { binding: 2, resource: { buffer: resolved.get(activeSlots) as GPUBuffer } },
           { binding: 3, resource: { buffer: coverage } }
         ] }));
-        build.dispatchWorkgroups(groups);
+        build.dispatchWorkgroups(Math.max(1, Math.ceil(data.instanceCount / 64)));
         build.end();
         const finish = beginNativeComputePass(command, 203, { label: "VSM/publish conservative spatial coverage" });
         const publication = this.spatialPublication.requirePrepared();
@@ -482,7 +529,9 @@ export class VsmDepthBoundsPass {
             { binding: 2, resource: { buffer: resolved.get(metas) as GPUBuffer } },
             { binding: 3, resource: { buffer: resolved.get(data.contentVersion) as GPUBuffer } },
             { binding: 4, resource: { buffer: this.damages } },
-            { binding: 5, resource: { buffer: data.resources.getBuffer("descriptorMutations")! } }
+            { binding: 5, resource: { buffer: data.resources.getBuffer("descriptorMutations")! } },
+            { binding: 6, resource: { buffer: resolved.get(spatial) as GPUBuffer } },
+            { binding: 7, resource: { buffer: resolved.get(product) as GPUBuffer } }
           ]
         })
       );
@@ -505,6 +554,7 @@ export class VsmDepthBoundsPass {
     this.constants.destroy();
     this.scratch.destroy();
     this.snapshots.destroy();
+    this.unusedInput.destroy();
     this.sources.destroy();
     this.influences.destroy();
     this.damages.destroy();

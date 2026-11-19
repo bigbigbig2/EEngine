@@ -19,6 +19,12 @@ verifies:
 | --- | --- | --- |
 | 总体路线 | [路线](design/eengine-feature-expansion-roadmap-2026-10.md) | [记录](implementation/eengine-feature-expansion-execution-2026-10.md) |
 | 原生比例 1.0 性能 | [设计](design/eengine-native-scale1-performance-reconstruction-2026-11.md) | [记录](implementation/eengine-native-scale1-performance-reconstruction-execution-2026-11.md) |
+| PerfV6 · 时域、Present 与晴空 | [设计](design/eengine-v6-m1-native-temporal-post-sky-2026-11.md) | [记录](implementation/eengine-v6-m1-native-temporal-post-sky-execution-2026-11.md) |
+| PerfV6 · 虚拟几何剔除与执行 | [设计](design/eengine-v6-m3-virtual-geometry-gpu-culling-2026-11.md) | [记录](implementation/eengine-v6-m3-virtual-geometry-gpu-culling-execution-2026-11.md) |
+| PerfV6 · NativeSurface、方向光与 VT 采样 | [设计](design/eengine-v6-m2-native-surface-directional-vt-2026-11.md) | [记录](implementation/eengine-v6-m2-native-surface-directional-vt-execution-2026-11.md) |
+| PerfV6 · SSSR、XeGTAO 与天气 | [设计](design/eengine-v6-m5-screen-space-weather-2026-11.md) | [记录](implementation/eengine-v6-m5-screen-space-weather-execution-2026-11.md) |
+| PerfV6 · VT 驻留与 VSM 失效 | [设计](design/eengine-v6-m4-vt-vsm-locality-2026-11.md) | [记录](implementation/eengine-v6-m4-vt-vsm-locality-execution-2026-11.md) |
+| PerfV6 · 启动与帧资源 | [设计](design/eengine-v6-m6-startup-frame-resources-2026-11.md) | [记录](implementation/eengine-v6-m6-startup-frame-resources-execution-2026-11.md) |
 | 场景、实例发布与 View | [设计](design/eengine-user-world-runtime-boundaries-2026-10.md) | [记录](implementation/eengine-user-world-runtime-boundaries-execution-2026-10.md) |
 | 初始化调度 | [设计](design/eengine-initialization-scheduling-2026-10.md) | [记录](implementation/eengine-initialization-scheduling-execution-2026-10.md) |
 | 虚拟几何启动驻留 | [设计](design/eengine-geometry-residency-startup-2026-10.md) | [记录](implementation/eengine-geometry-residency-startup-execution-2026-10.md) |
@@ -38,6 +44,8 @@ verifies:
 | DevTools | [设计](design/EEngine-DevTools-System-Spec.md) | [记录](implementation/EEngine-DevTools-Execution-Plan.md) |
 
 [实现与 owner](domains/README.md) · [合同](contracts/README.md) · [ABI 与产品格式](specs/README.md) · [WebGPU 能力](WEBGPU.md) · [来源](porting/README.md) · [ADR](adr/README.md) · [产品范围](PRODUCT.md)
+
+PerfV6 的分支证据、主分支接线和待验证项见 [整合记录](implementation/eengine-v6-overall-convergence-2026-11.md)。
 
 `state: current` 表示仍用于当前工作。`history` 供追溯，`generated` 是生成产物。旧执行记录中的 retired 工具命令只有历史意义。新增工作更新所属模块的一份设计或执行记录，源码、统计和结果采用该记录的直接引用。
 

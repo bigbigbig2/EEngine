@@ -13,6 +13,8 @@ import {
 import {
   virtualTextureSettings,
   VT_ATLAS_SIZE,
+  VT_ATLAS_TILES,
+  VT_TILE_SIZE,
   VT_PAGE_CAPACITY,
   VT_TABLE_WIDTH,
   VT_MISSING,
@@ -82,17 +84,17 @@ interface Page {
   reserved?: { slot: number; generation: number };
   everResident: boolean;
 }
-interface Upload {
+interface AtlasUpload {
   readonly page: Page;
   readonly slot: number;
-  generation: number;
-  readonly victim?: Page;
   readonly lease: ImageTextureLease;
   readonly src: Uint8Array;
-  readonly offset: number;
-  readonly pitch: number;
   readonly blockRows: number;
   readonly rowBytes: number;
+}
+interface Upload extends AtlasUpload {
+  generation: number;
+  readonly victim?: Page;
 }
 
 /** Intel 714e144d (MIT), StreamingResourceBase::{SetMinMip,AddTileRef,
@@ -631,8 +633,7 @@ export class VirtualTextureResidency {
         if (!record.live || publication.closed || this.stopped) {
           throw new Error("VT bootstrap was cancelled");
         }
-        let totalStagingBytes = 0;
-        const stagingLayouts = loaded.map(({ page, lease }) => {
+        const uploads = loaded.map(({ page, slot, lease }) => {
           const layout = this.pageStagingLayout(page, lease);
           if (
             lease.result.representation !== "exact-bytes" ||
@@ -640,44 +641,9 @@ export class VirtualTextureResidency {
           ) {
             throw new Error("Virtual BC tail page requires exact-bytes payload");
           }
-          const offset = totalStagingBytes;
-          totalStagingBytes += layout.stagingBytes;
-          return { ...layout, offset, src: new Uint8Array(lease.result.bytes) };
+          return { page, slot, lease, ...layout, src: new Uint8Array(lease.result.bytes) };
         });
-        if (totalStagingBytes > 0) {
-          const staging = this.staging(publication, totalStagingBytes);
-          const mapped = new Uint8Array(staging.getMappedRange());
-          for (let index = 0; index < loaded.length; index++) {
-            const layout = stagingLayouts[index]!;
-            for (let row = 0; row < layout.blockRows; row++) {
-              mapped.set(
-                layout.src.subarray(row * layout.rowBytes, (row + 1) * layout.rowBytes),
-                layout.offset + row * layout.pitch,
-              );
-            }
-          }
-          staging.unmap();
-          for (let index = 0; index < loaded.length; index++) {
-            const item = loaded[index]!;
-            const layout = stagingLayouts[index]!;
-            const destination = this.destination(item.page, item.slot);
-            publication.copyBufferToTexture(
-              {
-                buffer: staging,
-                offset: layout.offset,
-                bytesPerRow: layout.pitch,
-                rowsPerImage: layout.blockRows,
-              },
-              {
-                texture: destination.texture,
-                mipLevel: 0,
-                origin: [destination.x, destination.y, destination.layer],
-              },
-              [144, 144, 1],
-            );
-            this.countPageUpload(item.page, item.lease.item.decodedBytes);
-          }
-        }
+        this.encodeAtlasUploads(publication, uploads);
         const overrides = new Map<Page, { slot: number; generation: number }>();
         for (const item of loaded) {
           overrides.set(item.page, { slot: item.slot, generation: item.generation });
@@ -905,8 +871,6 @@ export class VirtualTextureResidency {
         victim,
         lease,
         src: new Uint8Array(lease.result.bytes),
-        offset: bytes,
-        pitch: layout.pitch,
         blockRows: layout.blockRows,
         rowBytes: layout.rowBytes,
       };
@@ -917,36 +881,10 @@ export class VirtualTextureResidency {
       if (this.residencyRevision >= 0xfffffffe) {
         throw new RangeError("VT mapping generation exhausted; retire the owner before reuse");
       }
-      const staging = this.staging(command, bytes);
-      const mapped = new Uint8Array(staging.getMappedRange());
-      for (const upload of selected) {
-        for (let row = 0; row < upload.blockRows; row++) {
-          mapped.set(
-            upload.src.subarray(row * upload.rowBytes, (row + 1) * upload.rowBytes),
-            upload.offset + row * upload.pitch,
-          );
-        }
-      }
-      staging.unmap();
+      this.encodeAtlasUploads(command, selected);
       const overrides = new Map<Page, { slot: number; generation: number }>();
       const roots: Page[] = [];
       for (const upload of selected) {
-        const destination = this.destination(upload.page, upload.slot);
-        command.copyBufferToTexture(
-          {
-            buffer: staging,
-            offset: upload.offset,
-            bytesPerRow: upload.pitch,
-            rowsPerImage: upload.blockRows,
-          },
-          {
-            texture: destination.texture,
-            mipLevel: 0,
-            origin: [destination.x, destination.y, destination.layer],
-          },
-          [144, 144, 1],
-        );
-        this.countPageUpload(upload.page, upload.lease.item.decodedBytes);
         const generation = this.nextGeneration(upload.page.pool, upload.slot);
         upload.generation = generation;
         if (upload.victim) {
@@ -1045,6 +983,64 @@ export class VirtualTextureResidency {
       throw new Error("Virtual BC page decoded byte contract mismatch");
     }
     return { rowBytes, blockRows, pitch, stagingBytes };
+  }
+  private encodeAtlasUploads(command: GPUCommandContext, uploads: readonly AtlasUpload[]): void {
+    if (uploads.length === 0) {
+      return;
+    }
+    const pools = new Map<Pool, AtlasUpload[]>();
+    for (const upload of uploads) {
+      const pool = upload.page.pool;
+      let members = pools.get(pool);
+      if (!members) {
+        members = [];
+        pools.set(pool, members);
+      }
+      members.push(upload);
+    }
+    const runs: { members: AtlasUpload[]; first: number; end: number; offset: number; pitch: number }[] = [];
+    let size = 0;
+    for (const members of pools.values()) {
+      members.sort((left, right) => left.slot - right.slot);
+      for (let first = 0; first < members.length;) {
+        const head = members[first]!;
+        const rowEnd = (Math.floor(head.slot / VT_ATLAS_TILES) + 1) * VT_ATLAS_TILES;
+        let end = first + 1;
+        while (end < members.length && members[end]!.slot < rowEnd &&
+          members[end]!.slot === head.slot + end - first) {
+          end++;
+        }
+        const pitch = Math.ceil(((end - first) * head.rowBytes) / 256) * 256;
+        runs.push({ members, first, end, offset: size, pitch });
+        size += pitch * head.blockRows;
+        first = end;
+      }
+    }
+    const staging = this.staging(command, size);
+    const mapped = new Uint8Array(staging.getMappedRange());
+    for (const run of runs) {
+      for (let index = run.first; index < run.end; index++) {
+        const upload = run.members[index]!;
+        const column = (index - run.first) * upload.rowBytes;
+        for (let row = 0; row < upload.blockRows; row++) {
+          const start = row * upload.rowBytes;
+          mapped.set(upload.src.subarray(start, start + upload.rowBytes), run.offset + row * run.pitch + column);
+        }
+      }
+    }
+    staging.unmap();
+    for (const run of runs) {
+      const head = run.members[run.first]!;
+      const destination = this.destination(head.page, head.slot);
+      command.copyBufferToTexture(
+        { buffer: staging, offset: run.offset, bytesPerRow: run.pitch, rowsPerImage: head.blockRows },
+        { texture: destination.texture, mipLevel: 0, origin: [destination.x, destination.y, destination.layer] },
+        [(run.end - run.first) * VT_TILE_SIZE, VT_TILE_SIZE, 1],
+      );
+    }
+    for (const upload of uploads) {
+      this.countPageUpload(upload.page, upload.lease.item.decodedBytes);
+    }
   }
   /** Cumulative recorded work, including commands later aborted. */
   private countPageUpload(page: Page, decodedBytes: number): void {
@@ -1788,7 +1784,8 @@ export class VirtualTextureResidency {
   }
   private staging(command: GPUCommandContext, size: number): GPUBuffer {
     const maxSingleBuffer = Math.max(256 * 1024, this.settings.uploadBytes);
-    if (this.stagingBytes + size > 16 * 1024 ** 2 || size > maxSingleBuffer) {
+    if (this.stagingBytes + size > 16 * 1024 ** 2 ||
+        size > Math.min(maxSingleBuffer, this.graphics.device.limits.maxBufferSize)) {
       throw new RangeError("VT upload staging exceeds its live/single-copy budget");
     }
     const buffer = this.graphics.device.createBuffer({
@@ -1999,12 +1996,12 @@ export class VirtualTextureResidency {
     }
   }
   private destination(page: Page, slot: number) {
+    const slotsPerLayer = VT_ATLAS_TILES ** 2;
     return {
       texture: page.pool.texture,
-      mip: 0,
-      layer: Math.floor(slot / 256),
-      x: (slot % 16) * 144,
-      y: Math.floor((slot % 256) / 16) * 144,
+      layer: Math.floor(slot / slotsPerLayer),
+      x: (slot % VT_ATLAS_TILES) * VT_TILE_SIZE,
+      y: Math.floor((slot % slotsPerLayer) / VT_ATLAS_TILES) * VT_TILE_SIZE,
     };
   }
   state() {

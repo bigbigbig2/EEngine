@@ -1,4 +1,5 @@
 import { VSM_MAX_CLIP_LEVELS } from "../gpu/GpuVsmProjectionAbi.js";
+import { VSM_PAGE_WORK_WGSL } from "../gpu/GpuVsmAdmissionAbi.js";
 export const VSM_ATLAS_PAGE_CLEAR_WGSL = /* wgsl */ `
 struct Constants {
   light_view: mat4x4f,
@@ -6,16 +7,9 @@ struct Constants {
   dimensions: vec4u, // pages/axis, page size, border, atlas dimension
   control: vec4u,    // generation, work capacity, caster capacity, resident slots
 };
-struct PageWork {
-  virtual_page: u32, slot: u32, priority: u32, generation: u32,
-  flags: u32, fallback_mip: u32, reserved_0: u32, reserved_1: u32,
-};
-struct Allocation {
-  attempted: u32, written: u32, overflow: u32, generation: u32,
-  records: array<PageWork>,
-};
+${VSM_PAGE_WORK_WGSL}
 @group(0) @binding(0) var<uniform> constants: Constants;
-@group(0) @binding(1) var<storage, read> allocation: Allocation;
+@group(0) @binding(1) var<storage, read> allocation: VsmAllocation;
 const corners = array<vec2f, 6>(
   vec2f(0.0, 0.0), vec2f(1.0, 0.0), vec2f(0.0, 1.0),
   vec2f(0.0, 1.0), vec2f(1.0, 0.0), vec2f(1.0, 1.0));

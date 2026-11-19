@@ -8,6 +8,7 @@ import {
   type ResourceAccounting,
   type ResourceHandle
 } from "../../gpu/ResourceAccounting.js";
+import { NATIVE_TEMPORAL_SEED_FORMAT } from "../../gpu/FinalPixelAbi.js";
 import { sssrClassifyWgsl } from "../../shaders/sssr_classify.js";
 import { SSSR_INTERSECT_WGSL, sssrIntersectWgsl } from "../../shaders/sssr_intersect.js";
 import { SSSR_WORK_PREPARE_WGSL } from "../../shaders/sssr_work_prepare.js";
@@ -23,7 +24,11 @@ import { loadSssrNoiseTables } from "./SssrNoiseData.js";
 import {
   planSssrCapacity,
   resolveSssrMemorySettings,
+  SSSR_COUNT_BYTES,
+  SSSR_INDIRECT_ARGS_BYTES,
   SSSR_NOISE_BYTES,
+  SSSR_PREPARE_ARGS_OFFSET,
+  SSSR_TRACE_ARGS_BYTES,
   SSSR_UNIFORM_BYTES,
   SSSR_WORK_SURFACE_BYTES,
   type SssrCapacity,
@@ -315,7 +320,9 @@ export class SssrRuntime {
           storage(6, true),
           output(7, "rgba16float"),
           output(8, "r32float"),
-          storage(9, true)
+          storage(9, true),
+          output(10, "rgba16float"),
+          output(11, "rgba16float")
         ],
         false
       ],
@@ -327,7 +334,9 @@ export class SssrRuntime {
           storage(1, true),
           output(2, "rgba16float"),
           output(3, "r32float"),
-          storage(4, true)
+          storage(4, true),
+          output(5, "rgba16float"),
+          output(6, "rgba16float")
         ],
         true
       ],
@@ -401,7 +410,7 @@ export class SssrRuntime {
           sampled(2),
           storage(3, false),
           sampled(4, "unfilterable-float"),
-          sampled(5, "unfilterable-float"),
+          sampled(5, "uint"),
           sampled(6),
           sampled(7, "uint"),
           output(8, "rgba16float"),
@@ -414,7 +423,7 @@ export class SssrRuntime {
       [
         "finish",
         SSSR_FINISH_WGSL,
-        [sampled(0), sampled(1), sampled(2), output(3, "rgba16float"), sampled(4, "uint")],
+        [sampled(0), sampled(1), sampled(2), output(3, "rgba16float"), sampled(4, "uint"), storage(5, false)],
         true
       ]
     ];
@@ -575,7 +584,7 @@ export class SssrRuntime {
       ...(input.output ? [[input.output, "rgba16float"] as const] : []),
       [input.depth, "depth32float"],
       [input.opaqueRadiance, "rgba16float"],
-      [input.seed, "rgba32float"],
+      [input.seed, NATIVE_TEMPORAL_SEED_FORMAT],
       [input.response, "rgba8unorm"],
       [input.identity, "rgba32uint"],
       [input.previousIdentity, "rgba32uint"]
@@ -819,13 +828,13 @@ export class SssrRuntime {
         GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_SRC
       );
       const counts = buffer(
-        "ray and active tile counters",
-        8,
+        "ray, active tile and coat demand counters",
+        SSSR_COUNT_BYTES,
         GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_SRC | GPUBufferUsage.COPY_DST
       );
       const args = buffer(
-        "indirect trace",
-        12,
+        "indirect trace and filter",
+        SSSR_INDIRECT_ARGS_BYTES,
         GPUBufferUsage.STORAGE | GPUBufferUsage.INDIRECT | GPUBufferUsage.COPY_SRC
       );
       const outputTexture = borrowedOutput ? undefined : texture("corrected opaque", "rgba16float");
@@ -894,22 +903,6 @@ export class SssrRuntime {
       throw new Error("SSSR frame was already encoded");
     }
     const { input, set, write } = pending;
-    for (let mip = 1; mip < set.capacity.mipCount; mip++) {
-      this.dispatch(
-        encoder,
-        mip === 1 ? "depthFirstReduce" : "depthReduce",
-        [mip === 1 ? this.view(input.depth) : set.depthViews[mip - 2]!, set.depthViews[mip - 1]!],
-        Math.max(1, input.width >> mip),
-        Math.max(1, input.height >> mip)
-      );
-    }
-    this.dispatch(
-      encoder,
-      "noise",
-      [{ buffer: set.uniforms[0]! }, { buffer: this.noiseTables }, this.view(this.noise)],
-      128,
-      128
-    );
     if (input.diagnostic) {
       // The graph consumer owns this transient output; initialize all pixels.
       encoder.clearBuffer(input.diagnostic.buffer, 0, set.capacity.pixels * 4);
@@ -930,7 +923,9 @@ export class SssrRuntime {
         { buffer: set.counts },
         this.view(set.raw),
         this.view(set.rayLength),
-        debug
+        debug,
+        this.view(set.lobes[0]!.radiance[write]),
+        this.view(set.lobes[0]!.statistics[write])
       ],
       set.capacity.workWidth,
       set.capacity.workHeight
@@ -949,7 +944,9 @@ export class SssrRuntime {
             [1, { buffer: set.counts }],
             [2, this.view(set.raw)],
             [3, this.view(set.rayLength)],
-            [4, debug]
+            [4, debug],
+            [5, this.view(resources.radiance[write])],
+            [6, this.view(resources.statistics[write])]
           ],
           set.capacity.tilesX,
           set.capacity.tilesY
@@ -963,6 +960,28 @@ export class SssrRuntime {
         1,
         1
       );
+      if (lobe === 0) {
+        this.dispatch(
+          encoder,
+          "noise",
+          [{ buffer: set.uniforms[0]! }, { buffer: this.noiseTables }, this.view(this.noise)],
+          128,
+          128,
+          8,
+          { buffer: set.args, offset: SSSR_PREPARE_ARGS_OFFSET }
+        );
+        for (let mip = 1; mip < set.capacity.mipCount; mip++) {
+          this.dispatch(
+            encoder,
+            mip === 1 ? "depthFirstReduce" : "depthReduce",
+            [mip === 1 ? this.view(input.depth) : set.depthViews[mip - 2]!, set.depthViews[mip - 1]!],
+            Math.max(1, input.width >> mip),
+            Math.max(1, input.height >> mip),
+            8,
+            { buffer: set.args, offset: SSSR_PREPARE_ARGS_OFFSET + mip * SSSR_TRACE_ARGS_BYTES }
+          );
+        }
+      }
       this.dispatchCommon(
         encoder,
         input.atmosphere?.clouds ? "intersectCloud" : input.atmosphere ? "intersectAir" : "intersect",
@@ -1004,6 +1023,7 @@ export class SssrRuntime {
           set.capacity.workHeight
         ]);
       }
+      const captureTemporal = input.capture?.lobe === lobe && input.capture.mode === "reprojected";
       this.dispatchCommon(
         encoder,
         "temporal",
@@ -1022,10 +1042,12 @@ export class SssrRuntime {
           [10, debug]
         ],
         set.capacity.tilesX,
-        set.capacity.tilesY
+        set.capacity.tilesY,
+        captureTemporal ? undefined : set.args,
+        SSSR_TRACE_ARGS_BYTES
       );
-      if (input.capture?.lobe === lobe && input.capture.mode === "reprojected") {
-        encoder.copyTextureToTexture({ texture: set.temporal }, { texture: input.capture.texture }, [
+      if (captureTemporal) {
+        encoder.copyTextureToTexture({ texture: set.temporal }, { texture: input.capture!.texture }, [
           set.capacity.workWidth,
           set.capacity.workHeight
         ]);
@@ -1040,7 +1062,9 @@ export class SssrRuntime {
           [2, this.view(resources.radiance[write])]
         ],
         set.capacity.tilesX,
-        set.capacity.tilesY
+        set.capacity.tilesY,
+        set.args,
+        SSSR_TRACE_ARGS_BYTES
       );
     }
     this.dispatchCommon(
@@ -1052,7 +1076,8 @@ export class SssrRuntime {
         [1, this.view(set.lobes[0]!.radiance[write])],
         [2, this.view((set.lobes[1] ?? set.lobes[0]!).radiance[write])],
         [3, this.view(input.output ?? set.output!)],
-        [4, this.view(input.identity)]
+        [4, this.view(input.identity)],
+        [5, { buffer: set.args }]
       ],
       Math.ceil(input.width / 8),
       Math.ceil(input.height / 8)
@@ -1094,7 +1119,8 @@ export class SssrRuntime {
     resources: readonly GPUBindingResource[],
     width: number,
     height: number,
-    workgroupSize = 8
+    workgroupSize = 8,
+    indirect?: { buffer: GPUBuffer; offset: number }
   ): void {
     const pipeline = this.pipelines[stage];
     const layout = this.stageLayouts.get(stage);
@@ -1110,7 +1136,11 @@ export class SssrRuntime {
     const pass = beginNativeComputePass(encoder, 184, { label: `SSSR/${stage}` });
     pass.setPipeline(pipeline);
     pass.setBindGroup(0, group);
-    pass.dispatchWorkgroups(Math.ceil(width / workgroupSize), Math.ceil(height / workgroupSize));
+    if (indirect) {
+      pass.dispatchWorkgroupsIndirect(indirect.buffer, indirect.offset);
+    } else {
+      pass.dispatchWorkgroups(Math.ceil(width / workgroupSize), Math.ceil(height / workgroupSize));
+    }
     pass.end();
   }
 

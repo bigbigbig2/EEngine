@@ -14,7 +14,8 @@ struct NativeMaterialDirectoryEntry {
 }
 `;
 
-export const NATIVE_TEMPORAL_SEED_BYTES = 16;
+export const NATIVE_TEMPORAL_SEED_FORMAT = "rg32uint" as const;
+export const NATIVE_TEMPORAL_SEED_BYTES = 8;
 export const NATIVE_TEMPORAL_RESPONSE_BYTES = 4;
 /** Response.z: 0 opaque, 1 threshold MASK, 0.5 hashed MASK. Mask.w stores
  * reason bits 0..4 plus this independent coverage class in normalized u8. */
@@ -23,6 +24,84 @@ export const NATIVE_TEMPORAL_IDENTITY_BYTES = 16;
 export const NATIVE_TEMPORAL_ALLOCATION_BYTES =
   NATIVE_TEMPORAL_SEED_BYTES + NATIVE_TEMPORAL_RESPONSE_BYTES + 2 * NATIVE_TEMPORAL_IDENTITY_BYTES;
 export const NATIVE_TEMPORAL_SEED_VIEW_BYTES = 272;
+export const TEMPORAL_SEED_MOTION_SCALE = 524287;
+
+const seedScratchBuffer = new ArrayBuffer(4);
+const seedScratchFloat = new Float32Array(seedScratchBuffer);
+const seedScratchUint = new Uint32Array(seedScratchBuffer);
+
+/** Deterministic CPU bit-exact reference matching pack_temporal_seed in WGSL. */
+export function packTemporalSeedCpu(
+  motionX: number,
+  motionY: number,
+  expectedDepth: number
+): readonly [number, number] {
+  const quantizeMotion = (value: number): number => {
+    const clamped = Math.max(-2.0, Math.min(2.0, Math.fround(value)));
+    const scaled = Math.round(Math.fround(clamped * TEMPORAL_SEED_MOTION_SCALE));
+    return (scaled | 0) & 0x1fffff;
+  };
+  const qx = quantizeMotion(motionX);
+  const qy = quantizeMotion(motionY);
+  seedScratchFloat[0] = Math.max(0.0, Math.min(3.402823e38, Math.fround(expectedDepth)));
+  const depthBits = seedScratchUint[0]!;
+  const roundedDepth = depthBits > 0 ? Math.min(depthBits + 0x100, 0x7f7fffff) : 0;
+  const qd = (roundedDepth >>> 9) & 0x3fffff;
+  const word0 = (qx | ((qy & 0x7ff) << 21)) >>> 0;
+  const word1 = ((qy >>> 11) | (qd << 10)) >>> 0;
+  return [word0, word1];
+}
+
+/** Deterministic CPU bit-exact reference matching unpack_temporal_seed in WGSL. */
+export function unpackTemporalSeedCpu(
+  word0: number,
+  word1: number
+): { readonly motion: readonly [number, number]; readonly expectedDepth: number } {
+  const w0 = word0 >>> 0;
+  const w1 = word1 >>> 0;
+  const qx = w0 & 0x1fffff;
+  const qy = ((w0 >>> 21) | ((w1 & 0x3ff) << 11)) >>> 0;
+  const sx = (qx << 11) >> 11;
+  const sy = (qy << 11) >> 11;
+  const invScale = Math.fround(1.0 / TEMPORAL_SEED_MOTION_SCALE);
+  const mx = Math.fround(Math.fround(sx) * invScale);
+  const my = Math.fround(Math.fround(sy) * invScale);
+  seedScratchUint[0] = ((w1 >>> 10) << 9) >>> 0;
+  return {
+    motion: [mx, my],
+    expectedDepth: seedScratchFloat[0]!
+  };
+}
+
+export const TEMPORAL_SEED_CODEC_WGSL = /* wgsl */ `
+struct TemporalSeedFacts {
+  motion: vec2f,
+  expected_depth: f32,
+}
+
+const TEMPORAL_SEED_MOTION_SCALE: f32 = 524287.0;
+const TEMPORAL_SEED_INV_MOTION_SCALE: f32 = 1.0 / 524287.0;
+
+fn pack_temporal_seed(motion: vec2f, expected_depth: f32) -> vec2u {
+  let qx = u32(i32(round(clamp(motion.x, -2.0, 2.0) * TEMPORAL_SEED_MOTION_SCALE))) & 0x1fffffu;
+  let qy = u32(i32(round(clamp(motion.y, -2.0, 2.0) * TEMPORAL_SEED_MOTION_SCALE))) & 0x1fffffu;
+  let depth_bits = bitcast<u32>(clamp(expected_depth, 0.0, 3.402823e38));
+  let rounded_depth = select(0u, min(depth_bits + 0x100u, 0x7f7fffffu), depth_bits > 0u);
+  let qd = (rounded_depth >> 9u) & 0x3fffffu;
+  let word0 = qx | ((qy & 0x7ffu) << 21u);
+  let word1 = (qy >> 11u) | (qd << 10u);
+  return vec2u(word0, word1);
+}
+
+fn unpack_temporal_seed(raw: vec2u) -> TemporalSeedFacts {
+  let qx = raw.x & 0x1fffffu;
+  let qy = (raw.x >> 21u) | ((raw.y & 0x3ffu) << 11u);
+  let mx = f32(i32(qx << 11u) >> 11) * TEMPORAL_SEED_INV_MOTION_SCALE;
+  let my = f32(i32(qy << 11u) >> 11) * TEMPORAL_SEED_INV_MOTION_SCALE;
+  let expected_depth = bitcast<f32>((raw.y >> 10u) << 9u);
+  return TemporalSeedFacts(vec2f(mx, my), expected_depth);
+}
+`;
 export function packNativeTemporalSeedView(
   width: number,
   height: number,

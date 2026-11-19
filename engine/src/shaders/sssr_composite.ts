@@ -1,12 +1,15 @@
 import { SSSR_COMMON_WGSL } from "./sssr_common.js";
+import { SSSR_INDIRECT_LAYOUT_WGSL } from "../render/reflections/SssrAbi.js";
 
 export const SSSR_FINISH_WGSL = /* wgsl */ `
 ${SSSR_COMMON_WGSL}
+${SSSR_INDIRECT_LAYOUT_WGSL}
 @group(1) @binding(0) var opaque_radiance: texture_2d<f32>;
 @group(1) @binding(1) var base_signal: texture_2d<f32>;
 @group(1) @binding(2) var coat_signal: texture_2d<f32>;
 @group(1) @binding(3) var output_radiance: texture_storage_2d<rgba16float, write>;
 @group(1) @binding(4) var identity: texture_2d<u32>;
+@group(1) @binding(5) var<storage, read> work_args: SssrIndirectWork;
 struct Reconstruction {
   base: vec3f,
   coat: vec3f,
@@ -69,9 +72,13 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
     return;
   }
   let pixel = vec2i(id.xy);
+  let hdr = textureLoad(opaque_radiance, pixel, 0);
+  if (work_args.total_rays == 0u) {
+    textureStore(output_radiance, pixel, hdr);
+    return;
+  }
   let receiver = sssr_receiver(sssr_index(id.xy));
   let flags = u32(receiver.baseline.w);
-  let hdr = textureLoad(opaque_radiance, pixel, 0);
   let base_needed = (flags & 3u) == 3u && receiver.base.w < frame.settings.x;
   let coat_needed = frame.physical.z == 2.0 && (flags & 5u) == 5u && receiver.coat.w < frame.settings.x;
   var color = hdr.rgb;

@@ -21,6 +21,8 @@ examples/
 
 示例相机默认视野角统一45°。
 
+Bistro 与 Dungeon 默认使用低率 SSSR 和 `Fast` XeGTAO。可在「渲染效果」选择 `quarter-rate` SSSR 与 `Performance` XeGTAO，以复现 V6 性能档。两项设置不改变输出分辨率。
+
 | 示例 | 内容 | 独立命令 | 端口 |
 | --- | --- | --- | --- |
 | `integrated/zorah-virtual-geometry` | 完整公开 Zorah v2（含山体）：16.27 亿唯一源面、16988 个原始节点；SSE 2、基础双方向光、WASD 漫游 | `yarn demo:zorah` | 5186 |
@@ -59,6 +61,8 @@ examples/
 
 ## 运行
 
+新克隆或新 Git worktree 不会随分支获得忽略的 `.local/assets/` 离线发布包。先用无需 Cook 的 [Hello Cube](http://127.0.0.1:5173/modules/hello-cube/) 确认示例服务和 WebGPU 可用。Bistro 和 Dungeon 默认走 Cooked；缺少 `release.json` 或发布依赖时，先恢复完整的对应发布包，再启动示例。已有完整包无需重新 Cook。
+
 ```powershell
 Set-Location examples
 yarn install
@@ -88,6 +92,8 @@ http://localhost:5173/modules/sky-atmosphere/index.html
 
 单示例命令用 `--port` 覆盖端口即可（`yarn demo:bistro -- --port 5180`）。每个示例的 `vite.config.ts` 都是自包含的：自己的 `root`、端口、COOP/COEP 头、`fs.allow`、资源插件和构建入口，不读取其他示例的配置。
 
+没有离线包时，Dungeon 可用 `?mode=raw` 加载现有源 GLB（不含 Playground）；Bistro 的 `?mode=raw` 需要原始 Bistro GLB，`?mode=raw&fixture=1` 仅用于验证小样例的启动链。两个 Raw 入口都使用单 Worker 几何 Cook，避免自动选中的 pthread 配置在首批几何规划中挂起。离线发布目录与生成命令见下文。
+
 ## 检查与构建
 
 ```powershell
@@ -110,7 +116,7 @@ yarn build:sky      # 单个模块示例构建
 - 示例保留既有浏览器 URL，由 `lib/local-assets-plugin.mjs` 只读挂载对应模型目录；dev 支持 GET/HEAD 与字节 Range，静态构建核验并复制同一个 release 的完整闭包。不会开放整个 `.local`。
 - 当前模型目录包括 `dungeon`、`dungeon-playground`、`hello-hdr-gltf`、`sponza`、`xegtao-living-room`、`scgi-cornell-box`。AO 与 Dungeon 共享 `dungeon`，不重复 cook；Bistro 不属于本轮必需资产。
 - 完整 Zorah 使用 `zorah` 模型目录，独占 CAS 与运行记录位于 `.cook/`，不复制源模型；参见 [Zorah 示例](integrated/zorah-virtual-geometry/README.md)。历史 3.58 亿面测试包继续保留为独立基线，不作为完整示例输入。
-- 在 `examples/` 运行 `npm run assets:check` 检查本机发布包；缺失或旧格式产物必须运行对应 `cook:*` 命令重新生成，不回退到旧 ABI。`cook:bistro` 和 `cook:bistro-smoke` 分别生成 Bistro 与小型 fixture 发布包。
+- 在 `examples/` 运行 `npm run assets:check` 检查本机发布包；缺失或旧格式时，恢复已验证的完整当前格式包，或用对应 `cook:*` / `prepare:*` 命令生成，不回退到旧 ABI。`cook:bistro` 和 `cook:bistro-smoke` 分别生成 Bistro 与小型 fixture 发布包。
 - 原始模型、HDR 与许可证仍放在已有源资产目录（包括 `.local/models/`）；纯程序化示例不需要额外 cook。Hello HDR GLTF 使用当前 `loadAssetRelease` 离线包；源 GLB 仅用于来源追溯和重新 cook，静态部署不复制源 GLB。
 - `examples/assets/` 保留共享源模型和 fixture；Dungeon 源模型由综合示例自己的 `assets/dungeon_warkarma.glb` 提供。共享代码使用 `shared/` / `lib/`，不通过恢复旧目录结构规则来限制实际消费者。
 

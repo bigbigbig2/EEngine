@@ -111,7 +111,7 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
     const materials = buffer(directory);
     const temporal = [0, 1].map(() => {
       const make = (format) => texture({ size: [width, height], format, usage: GPUTextureUsage.STORAGE_BINDING | GPUTextureUsage.COPY_SRC });
-      return { seed: make("rgba32float"), response: make("rgba8unorm"), identity: make("rgba32uint"),
+      return { seed: make("rg32uint"), response: make("rgba8unorm"), identity: make("rgba32uint"),
         view: buffer(packNativeTemporalSeedView(width, height, false, [identity, identity, identity, identity]), GPUBufferUsage.UNIFORM) };
     });
     const bins = [0, 1].map(() => new NativeExecutionBins(device, {

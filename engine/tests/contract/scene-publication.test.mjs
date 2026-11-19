@@ -720,3 +720,33 @@ test("a bounded arrival tail progresses without a full batch and withdrawal canc
     assert.equal(f.publication.preparing, false);
   } finally { f.scene.remove(sibling.set); await f.dispose(); await sibling.dispose(); }
 });
+
+test("pending count is scoped to committed identities across equal-count replacement and retry", async () => {
+  const owner = fixture(), sibling = fixture();
+  try {
+    owner.set.addMany(mat4.create());
+    await owner.publication.prepare();
+    owner.commit(await owner.publication.build(() => 1));
+    assert.equal(owner.publication.pendingModels, 0);
+
+    owner.scene.remove(owner.set);
+    sibling.set.addMany(mat4.create());
+    owner.scene.add(sibling.set);
+    await owner.publication.prepare();
+    const candidate = await owner.publication.build(() => 2);
+    assert.equal(owner.publication.modelDirectory.modelCount, 1);
+    assert.equal(owner.publication.pendingModels, 1);
+    assert.equal(owner.publication.pendingModels, 1);
+    owner.commit(candidate, true);
+    assert.equal(owner.publication.pendingModels, 1, "aborted candidate cannot advance the published count");
+
+    await owner.publication.prepare();
+    owner.commit(await owner.publication.build(() => 3));
+    assert.equal(owner.publication.pendingModels, 0);
+    assert.equal(owner.publication.hasUnpublishedModels(), false);
+  } finally {
+    owner.scene.remove(sibling.set);
+    await owner.dispose();
+    await sibling.dispose();
+  }
+});

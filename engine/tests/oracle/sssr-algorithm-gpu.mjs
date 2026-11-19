@@ -3,9 +3,10 @@ import {
   SCREEN_SPACE_REFLECTIONS_DEFAULT_SETTINGS,
   resolveScreenSpaceReflectionsSettings
 } from "../../.test-dist/render/reflections/ScreenSpaceReflectionsSettings.js";
-import { packSssrReceiver } from "../../.test-dist/render/reflections/SssrAbi.js";
+import { packSssrReceiver, SSSR_COUNT_BYTES, SSSR_INDIRECT_ARGS_BYTES, SSSR_PREPARE_ARGS_OFFSET } from "../../.test-dist/render/reflections/SssrAbi.js";
 import { encodeFloat16, decodeFloat16 } from "../../.test-dist/core/Float16.js";
 import { SSSR_INTERSECT_WGSL } from "../../.test-dist/shaders/sssr_intersect.js";
+import { NATIVE_TEMPORAL_SEED_FORMAT, packTemporalSeedCpu } from "../../.test-dist/gpu/FinalPixelAbi.js";
 import { FULLSCREEN_TRIANGLE_VERTEX_WGSL } from "../../.test-dist/shaders/fullscreen_triangle.js";
 
 const check = (condition, message) => {
@@ -146,11 +147,11 @@ export async function runSssrAlgorithmGpuOracle(device) {
       for (let i = 0; i < pixels; i++) values.set([...rgb.map(encodeFloat16), encodeFloat16(1)], i * 4);
       return values;
     };
-    const seedData = new Float32Array(pixels * 4);
+    const seedData = new Uint32Array(pixels * 2);
     const responseData = new Uint8Array(pixels * 4);
     const identityData = new Uint32Array(pixels * 4);
     for (let i = 0; i < pixels; i++) {
-      seedData.set([0, 0, 2, 2], i * 4);
+      seedData.set(packTemporalSeedCpu(0, 0, 2), i * 2);
       responseData.set([0, 255, 0, 0], i * 4);
       identityData.set([1, 2, 3, 4], i * 4);
     }
@@ -198,7 +199,7 @@ export async function runSssrAlgorithmGpuOracle(device) {
             )
           : new Uint16Array([...env.map(encodeFloat16), encodeFloat16(1)])
       ),
-      seed: texture("oracle/current Seed", width, height, "rgba32float", seedData),
+      seed: texture("oracle/current Seed", width, height, NATIVE_TEMPORAL_SEED_FORMAT, seedData, 2),
       response: texture("oracle/current response", width, height, "rgba8unorm", responseData),
       identity: texture("oracle/full current identity", width, height, "rgba32uint", identityData),
       previousIdentity: texture("oracle/full previous identity", width, height, "rgba32uint", identityData),
@@ -270,6 +271,7 @@ export async function runSssrAlgorithmGpuOracle(device) {
     const output = observeTexture(encoder, products.output, "output");
     const stats = observeTexture(encoder, products.baseStatistics, "statistics");
     const counters = observeBuffer(encoder, products.counts, 8, "counts");
+    const indirect = observeBuffer(encoder, products.args, SSSR_INDIRECT_ARGS_BYTES, "indirect args");
     const surface = observeBuffer(encoder, set.surfaces[write], products.capacity.workPixels * 24, "surface");
     device.queue.submit([encoder.finish()]);
     runtime.commit(device.queue.onSubmittedWorkDone());
@@ -280,6 +282,7 @@ export async function runSssrAlgorithmGpuOracle(device) {
       output: await decode(output),
       stats: await decode(stats),
       counts: await decode(counters),
+      indirect: await decode(indirect),
       surface: await decode(surface)
     };
   };
@@ -688,6 +691,42 @@ fn function_main(@builtin(global_invocation_id) id: vec3u) {
     });
     check(!(await runFrame(fixture)).products.historyValid, "rate history cannot cross publish");
     results.push({ name: "abort-retry-rate-switch-publication", passed: true });
+    fixture.input.settings = resolveScreenSpaceReflectionsSettings(fixture.input.settings, {
+      reflectionResolution: "quarter-rate"
+    });
+    const quarter = await runFrame(fixture);
+    check(!quarter.products.historyValid && quarter.products.capacity.rate === 4 && quarter.counts[0] === 25,
+      "quarter rate changes history and covers every odd 4x4 cell");
+    const packed = fixture.packet.slice();
+    const empty = fixture.packet.slice();
+    for (let pixel = 0; pixel < 323; pixel++) {
+      empty[323 * 6 + pixel * 2 + 1] &= 0xffff;
+    }
+    device.queue.writeBuffer(fixture.input.receivers, 0, empty);
+    const inactive = await runFrame(fixture);
+    check(inactive.indirect[3] === 0 && inactive.indirect[6] === 0, "empty frame emits zero filter work and no correction");
+    const prepareWord = SSSR_PREPARE_ARGS_OFFSET / 4;
+    for (let grid = 0; grid < inactive.products.capacity.mipCount; grid++) {
+      check(inactive.indirect[prepareWord + grid * 3] === 0, "empty frame skips every mip and noise grid");
+    }
+    check(inactive.signal.every(value => value === 0) && inactive.stats.every(value => value === 0),
+      "empty frame publishes cleared reflection histories even when old slots contain radiance");
+    device.queue.writeBuffer(fixture.input.receivers, 0, packed);
+    const reentry = await runFrame(fixture);
+    check(reentry.stats.filter((_, index) => index % 4 === 1).every(value => value === 1),
+      "quarter-rate reentry rejects the empty history");
+    const coatOnly = packed.slice();
+    for (let pixel = 0; pixel < 323; pixel++) {
+      const at = 323 * 6 + pixel * 2 + 1;
+      coatOnly[at] = (coatOnly[at] & 0xffff) | (encodeFloat16(5) << 16);
+    }
+    device.queue.writeBuffer(fixture.input.receivers, 0, coatOnly);
+    const coatFrame = await runFrame(fixture);
+    check(coatFrame.indirect[6] === 25 && coatFrame.counts[0] === 25, "coat-only frame retains its complete trace queue");
+    for (let grid = 0; grid < coatFrame.products.capacity.mipCount; grid++) {
+      check(coatFrame.indirect[prepareWord + grid * 3] > 0, "coat-only frame builds every mip and noise grid");
+    }
+    results.push({ name: "quarter-rate-odd-extent-empty-dispatch-and-history-reentry", passed: true });
     // A different full-rate identity inside a 2x2 footprint must retain Native
     // HDR when no compatible representative exists, rather than borrow color.
     const ids = new Uint32Array(17 * 19 * 4);
@@ -783,13 +822,13 @@ fn function_main(@builtin(global_invocation_id) id: vec3u) {
     for (const rays of [0, 1, 64, 65, 513, 1024]) {
       const countBuffer = buffer(
         "oracle/independent bounded count",
-        8,
+        SSSR_COUNT_BYTES,
         GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST,
-        new Uint32Array([rays, 0])
+        new Uint32Array([rays, 0, 0])
       );
       const argsBuffer = buffer(
         "oracle/indirect output",
-        12,
+        SSSR_INDIRECT_ARGS_BYTES,
         GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_SRC
       );
       runtime.dispatch(
@@ -800,7 +839,7 @@ fn function_main(@builtin(global_invocation_id) id: vec3u) {
         1,
         1
       );
-      dispatchChecks.push({ rays, read: observeBuffer(dispatchEncoder, argsBuffer, 12, "indirect args") });
+      dispatchChecks.push({ rays, read: observeBuffer(dispatchEncoder, argsBuffer, SSSR_INDIRECT_ARGS_BYTES, "indirect args") });
     }
     device.queue.submit([dispatchEncoder.finish()]);
     await device.queue.onSubmittedWorkDone();
@@ -810,6 +849,8 @@ fn function_main(@builtin(global_invocation_id) id: vec3u) {
       check(args[0] <= 4 && args[1] <= 4 && args[2] === 1, "2D dispatch stays in declared axis capacity");
       check(args[0] * args[1] >= groups, "2D dispatch covers every bounded ray");
       if (groups === 0) check(args[0] === 0 && args[1] === 0, "zero ray work dispatches no lanes");
+      check(args[3] === (groups === 0 ? 0 : new Uint32Array(dispatchConstants)[12]), "filter extent follows GPU ray demand");
+      check(args[6] === item.rays, "base rays publish aggregate composite demand");
     }
     results.push({
       name: "bounded-two-dimensional-ray-indirect-capacity",

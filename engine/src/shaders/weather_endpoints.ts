@@ -2,6 +2,7 @@ import { ATMOSPHERE_RUNTIME_WGSL } from "./atmosphere/runtime.js";
 import { CLOUD_TRANSPORT_WGSL, cloudBindingsWgsl } from "./clouds.js";
 import { PACKED_CAMERA_TYPE } from "./packed_camera.js";
 import { CLOUD_PREFIX_QUERY_WGSL } from "../render/environment/CloudView.js";
+import { WEATHER_ENDPOINT_ABI_WGSL, WEATHER_ENDPOINT_FORMAT } from "./weather_endpoint_abi.js";
 
 export const WEATHER_ENDPOINTS_WGSL = /* wgsl */ `
 ${ATMOSPHERE_RUNTIME_WGSL}
@@ -9,12 +10,12 @@ ${cloudBindingsWgsl(0, 8)}
 ${CLOUD_TRANSPORT_WGSL}
 ${CLOUD_PREFIX_QUERY_WGSL.replaceAll("@group(1)", "@group(0)")}
 ${PACKED_CAMERA_TYPE.wgsl_declaration}
+${WEATHER_ENDPOINT_ABI_WGSL}
 @group(0) @binding(0) var<uniform> camera: CommandEncoder;
 @group(0) @binding(1) var depth: texture_depth_2d;
 @group(0) @binding(2) var low_l: texture_2d<f32>;
 @group(0) @binding(3) var low_t: texture_2d<f32>;
-@group(0) @binding(4) var output_l: texture_storage_2d<rgba32float, write>;
-@group(0) @binding(5) var output_t: texture_storage_2d<rgba32float, write>;
+@group(0) @binding(4) var output_endpoint: texture_storage_2d<${WEATHER_ENDPOINT_FORMAT}, write>;
 struct EndpointQueue { count: atomic<u32>, reserved: array<u32, 3>, pixels: array<u32>, }
 @group(0) @binding(6) var<storage, read_write> queue: EndpointQueue;
 @group(0) @binding(7) var<storage, read_write> indirect: array<u32>;
@@ -68,11 +69,11 @@ fn classify(@builtin(global_invocation_id) id: vec3u) {
       } else {
         let slot = atomicAdd(&queue.count, 1u);
         queue.pixels[slot] = id.y * size.x + id.x;
+        return;
       }
     }
   }
-  textureStore(output_l, pixel, vec4f(transport.luminance, 0.0));
-  textureStore(output_t, pixel, vec4f(transport.transmittance, 0.0));
+  textureStore(output_endpoint, pixel, weather_endpoint_pack(transport.luminance, transport.transmittance));
 }
 @compute @workgroup_size(1)
 fn prepare() {
@@ -91,7 +92,6 @@ fn integrate(@builtin(global_invocation_id) id: vec3u) {
   let z = textureLoad(depth, vec2i(pixel), 0);
   let world = endpoint_world(pixel, size, z);
   let optics = cloud_to_depth(pixel, camera.transform[3].xyz, world, air_t, air_s, air_h, air_sampler);
-  textureStore(output_l, vec2i(pixel), vec4f(optics.luminance, 0.0));
-  textureStore(output_t, vec2i(pixel), vec4f(optics.transmittance, 0.0));
+  textureStore(output_endpoint, vec2i(pixel), weather_endpoint_pack(optics.luminance, optics.transmittance));
 }
 `;

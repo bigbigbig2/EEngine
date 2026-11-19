@@ -132,11 +132,11 @@ let inspection = false;
 let capture: GPUBuffer | undefined;
 let winners: GPUBuffer | undefined;
 function observeSurface() {
-  const surface = Reflect.get(renderer!, "_surface") as NativeSurface;
+  const surface = (Reflect.get(renderer!, "_defaultViewState") as { surface: NativeSurface }).surface;
   const prepare = surface.prepareFrameNow.bind(surface);
-  surface.prepareFrameNow = (frame, bins) => {
+  surface.prepareFrameNow = (frame) => {
     prepared = frame;
-    prepare(frame, bins);
+    prepare(frame);
   };
   const encode = surface.encode.bind(surface);
   surface.encode = (encoder) => {

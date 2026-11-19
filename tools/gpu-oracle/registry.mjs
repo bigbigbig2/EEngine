@@ -35,6 +35,57 @@ export const oracles = Object.freeze([
     entry: "runGiV3PlanningGpu",
     description: "GI V3 M0: conservative scalar distance bound, 128-lane workgroup and complete allocation admission; no production renderer claim."
   }),
+  Object.freeze({
+    name: "m2-surface-directional-vt",
+    file: "engine/tests/oracle/m2-surface-directional-vt-gpu.mjs",
+    url: "/engine/tests/oracle/m2-surface-directional-vt-gpu.mjs",
+    entry: "runM2SurfaceDirectionalVtGpu",
+    requiredFeatures: ["float32-blendable", "texture-compression-bc", "texture-formats-tier1"],
+    requiredLimits: { maxStorageBuffersPerShaderStage: 16 },
+    allowPrefixes: [
+      "engine/src/assets/web-cook/wasm/vendor/",
+      "engine/src/assets/codec/vendor/",
+      "engine/src/render/assets/",
+      ".local/extreme-web-asset/"
+    ],
+    timeoutMs: 180000,
+    description:
+      "V6 M2 rgba16float single-write directional + Unlit early-out + VSM 5-to-9/4-tap, NativeSurface tangent/coat DCE + wg_cache_cluster, VT 4-word mip + native_vt_record_hit + tiered sampling, and Transparency + XeGTAO coexistence."
+  }),
+  Object.freeze({
+    name: "m3-virtual-geometry-culling",
+    file: "engine/tests/oracle/m3-virtual-geometry-culling-gpu.mjs",
+    url: "/engine/tests/oracle/m3-virtual-geometry-culling-gpu.mjs",
+    entry: "runM3VirtualGeometryCullingGpu",
+    requiredFeatures: ["float32-blendable", "texture-compression-bc", "texture-formats-tier1"],
+    requiredLimits: { maxStorageBuffersPerShaderStage: 16 },
+    allowPrefixes: [
+      "engine/src/assets/web-cook/wasm/vendor/",
+      "engine/src/assets/codec/vendor/",
+      "engine/src/render/assets/",
+      ".local/extreme-web-asset/"
+    ],
+    timeoutMs: 180000,
+    description:
+      "V6 M3 object-space cluster normal cone culling, compute LDS triangle micro-culling, seedless indirect selection, single-window direct refs, shared FrameInstances across main/transparent/VSM, and fused HZB recovery."
+  }),
+  Object.freeze({
+    name: "m1-native-taa-post-sky",
+    file: "engine/tests/oracle/m1-native-taa-post-sky-gpu.mjs",
+    url: "/engine/tests/oracle/m1-native-taa-post-sky-gpu.mjs",
+    entry: "runM1NativeTaaPostSkyGpu",
+    requiredFeatures: ["texture-compression-bc"],
+    requiredLimits: { maxStorageBuffersPerShaderStage: 16 },
+    allowPrefixes: [
+      "engine/src/assets/web-cook/wasm/vendor/",
+      "engine/src/assets/codec/vendor/",
+      "engine/src/render/assets/",
+      ".local/extreme-web-asset/"
+    ],
+    timeoutMs: 180000,
+    description:
+      "V6 M1 rg32uint Seed codec parity, NativeTaa 16-phase convergence/disocclusion/foliage, Present RCAS+Bloom fusion, mutual history retirement, and 6-stage progressive clear-sky IBL."
+  }),
   Object.freeze({ name: "pine-forest-material-unshadowed", file: "engine/tests/oracle/pine-forest-material-release-gpu.mjs",
     url: "/engine/tests/oracle/pine-forest-material-release-gpu.mjs", entry: "runPineForestMaterialReleaseUnshadowedGpu",
     requiredFeatures: ["texture-compression-bc", "float32-blendable", "texture-formats-tier1"],
@@ -60,6 +111,7 @@ export const oracles = Object.freeze([
   Object.freeze({ name: "weather-n4", file: "engine/tests/oracle/weather-n4-gpu.mjs", url: "/engine/tests/oracle/weather-n4-gpu.mjs", entry: "runWeatherN4Gpu", requiredFeatures: ["texture-formats-tier1"], requiredLimits: { maxStorageBuffersPerShaderStage: 16 }, description: "Camera joint RGB prefix against homogeneous analytic transport and no-heavy-Resolve ownership." }),
   Object.freeze({ name: "vsm-n3", file: "engine/tests/oracle/vsm-n3-gpu.mjs", url: "/engine/tests/oracle/vsm-n3-gpu.mjs", entry: "runVsmN3GpuOracle", requiredLimits: { maxStorageBuffersPerShaderStage: 16 }, description: "Fused/standalone demand, bounded phase reuse/reset/abort, PCSS support and selected-dirty hierarchy." }),
   Object.freeze({ name: "vsm-resident-raster", file: "engine/tests/oracle/vsm-geometry-fixture.mjs", url: "/engine/tests/oracle/vsm-geometry-fixture.mjs", entry: "runVsmGeometryFixture", requiredFeatures: ["clip-distances"], requiredLimits: { maxStorageBuffersPerShaderStage: 16 }, description: "Resident source/page raster on both clip profiles, candidate rejection, MASK gradients, complete chunks, zero dirty and abort/retry." }),
+  Object.freeze({ name: "vsm-resident-raster-timing", file: "engine/tests/oracle/vsm-geometry-fixture.mjs", url: "/engine/tests/oracle/vsm-geometry-fixture.mjs", entry: "runVsmRasterTimingGpu", requiredFeatures: ["clip-distances", "timestamp-query"], requiredLimits: { maxStorageBuffersPerShaderStage: 16 }, description: "Fixed source, MASK routes and atlas pages with raster-only timestamps and per-texel oracle." }),
   Object.freeze({ name: "native-surface-frontend-production", file: "engine/tests/oracle/native-surface-production-gpu.mjs", url: "/engine/tests/oracle/native-surface-production-gpu.mjs", entry: "runNativeSurfaceFrontendProductionGpuOracle", requiredLimits: { maxStorageBuffersPerShaderStage: 16 }, allowPrefixes: ["engine/src/render/assets/", "engine/src/assets/web-cook/wasm/vendor/", "validation/tools/dungeon-gpu-audit.mjs", ".local/extreme-web-asset/", ".local/surface-p0102-2026-11-14/"], description: "Short physical Sun/VSM, textured native winners, early Seed abort/retry, view motion and NPOT resize." }),
   Object.freeze({ name: "native-surface-frontend", file: "engine/tests/oracle/native-surface-frontend-gpu.mjs", url: "/engine/tests/oracle/native-surface-frontend-gpu.mjs", entry: "runNativeSurfaceFrontendGpu", requiredLimits: { maxStorageBuffersPerShaderStage: 16 }, description: "Position setup and streaming attributes against complete original CXY geometry, mirrored and projective inputs." }),
   Object.freeze({ name: "sssr-phase12-production", file: "engine/tests/oracle/sssr-production-gpu.mjs", url: "/engine/tests/oracle/sssr-production-gpu.mjs", entry: "runSssrPhase12ProductionGpuOracle", allowPrefixes: ["engine/src/render/assets/", "engine/src/assets/web-cook/wasm/vendor/"], requiredLimits: { maxStorageBuffersPerShaderStage: 16 }, description: "Short real Renderer Base/Coat queues, HDR replacement and zero-Coat publication/abort/retry/resize." }),
@@ -92,6 +144,25 @@ export const oracles = Object.freeze([
     timeoutMs: 240000,
     description:
       "Actual complete cooked terrain through Renderer, physical sky, temporal reconstruction and native VT/material diagnostic modes."
+  }),
+  Object.freeze({
+    name: "virtual-texture-atlas-upload",
+    file: "engine/tests/oracle/virtual-texture-debug-gpu.mjs",
+    url: "/engine/tests/oracle/virtual-texture-debug-gpu.mjs",
+    entry: "runVirtualTextureAtlasUploadGpu",
+    requiredFeatures: ["texture-compression-bc"],
+    requiredLimits: { maxStorageBuffersPerShaderStage: 16 },
+    description: "Production batched atlas upload byte parity across BC/R8, gaps, row/layer boundaries and abort/retry."
+  }),
+  Object.freeze({
+    name: "virtual-texture-pressure",
+    file: "engine/tests/oracle/virtual-texture-debug-gpu.mjs",
+    url: "/engine/tests/oracle/virtual-texture-debug-gpu.mjs",
+    entry: "runVirtualTexturePressureGpu",
+    requiredFeatures: ["texture-compression-bc"],
+    requiredLimits: { maxStorageBuffersPerShaderStage: 16 },
+    allowPrefixes: ["engine/src/assets/web-cook/wasm/vendor/"],
+    description: "Fixed fine-mip home/away/return requests through a real one-layer production BC atlas."
   }),
   Object.freeze({
     name: "virtual-texture-debug",
@@ -287,7 +358,12 @@ export const oracles = Object.freeze([
     file: "engine/tests/oracle/environment-m1-renderer-gpu.mjs",
     url: "/engine/tests/oracle/environment-m1-renderer-gpu.mjs",
     entry: "runEnvironmentM1RendererGpu",
-    allowPrefixes: ["engine/src/assets/web-cook/wasm/vendor/", "engine/src/render/assets/"],
+    allowPrefixes: [
+      "engine/src/assets/web-cook/wasm/vendor/",
+      "engine/src/assets/codec/vendor/",
+      "engine/src/render/assets/",
+      ".local/extreme-web-asset/"
+    ],
     timeoutMs: 120000,
     description:
       "M1 real Renderer empty physical/authored/none, two Views, FSR/bypass, abort retry and resize."
@@ -802,9 +878,13 @@ export const oracles = Object.freeze([
     entry: "runImageTextureResidencyGpu",
     requiredFeatures: ["texture-compression-bc"],
     requiredLimits: { maxStorageBuffersPerShaderStage: 16 },
-    allowPrefixes: [".local/extreme-web-asset/"],
+    allowPrefixes: [
+      ".local/extreme-web-asset/",
+      "engine/tools/extreme-web-asset/packed-source.mjs",
+      "engine/tools/image-payload-index.mjs"
+    ],
     timeoutMs: 180000,
-    description: "Schema4 actual resident/VT owners, native BC5 consumption and protected-tail publication.",
+    description: "Packed offline products through actual resident/VT owners, native BC5 consumption and protected-tail publication.",
     note: "Local evaluation kernels only; GPU jobs run serially."
   }),
   Object.freeze({
@@ -1092,8 +1172,9 @@ export const oracles = Object.freeze([
     file: "engine/tests/oracle/vsm-v4-r1-gpu.mjs",
     url: "/engine/tests/oracle/vsm-v4-r1-gpu.mjs",
     entry: "runVsmR1GpuOracle",
+    requiredLimits: { maxStorageBuffersPerShaderStage: 16 },
     description:
-      "Complete affine caster depth against eight corners, invalid/empty domain, signed world-window retention."
+      "Affine caster depth against eight corners, invalid/empty depth, signed world-window retention and selected page projection."
   }),
   Object.freeze({
     name: "vsm-local-invalidation",

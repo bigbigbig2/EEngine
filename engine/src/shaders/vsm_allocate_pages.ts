@@ -1,5 +1,5 @@
-import { VSM_RESIDENCY_INDIRECT } from "../gpu/GpuVsmAdmissionAbi.js";
-import { VSM_MAX_CLIP_LEVELS } from "../gpu/GpuVsmProjectionAbi.js";
+import { VSM_PAGE_WORK_WGSL, VSM_RESIDENCY_INDIRECT } from "../gpu/GpuVsmAdmissionAbi.js";
+import { VSM_BORDER, VSM_MAX_CLIP_LEVELS, VSM_PAGE_SIZE } from "../gpu/GpuVsmProjectionAbi.js";
 import { VSM_PAGE_TABLE_WGSL } from "./vsm_page_table.js";
 
 /** Adapt Timberdoodle find_free_pages/allocate_pages free-first, unvisited-next
@@ -26,22 +26,7 @@ struct Requests {
   generation: u32,
   records: array<Request>,
 };
-struct PageWork {
-  virtual_page: u32,
-  slot: u32,
-  priority: u32,
-  generation: u32,
-  flags: u32,
-  fallback_mip: u32,
-  world: vec2i,
-};
-struct Allocation {
-  attempted: u32,
-  written: u32,
-  overflow: u32,
-  generation: u32,
-  records: array<PageWork>,
-};
+${VSM_PAGE_WORK_WGSL}
 struct Candidates {
   coarse_count: u32,
   fine_count: u32,
@@ -54,7 +39,7 @@ struct Candidates {
 @group(0) @binding(3) var<storage, read_write> requests: Requests;
 @group(0) @binding(4) var<storage, read_write> pages: array<VsmPageEntry>;
 @group(0) @binding(5) var<storage, read_write> metas: array<VsmMetaEntry>;
-@group(0) @binding(6) var<storage, read_write> allocation: Allocation;
+@group(0) @binding(6) var<storage, read_write> allocation: VsmAllocation;
 @group(0) @binding(7) var<storage, read_write> candidates: Candidates;
 @group(0) @binding(8) var<storage, read_write> telemetry: array<atomic<u32>>;
 @group(0) @binding(9) var<storage, read_write> content: array<atomic<u32>>;
@@ -111,6 +96,7 @@ fn touch(@builtin(global_invocation_id) id: vec3u,
         atomicStore(&content[1], 1u);
       }
       pages[request.virtual_page].flags = 0u;
+      pages[request.virtual_page].deferred_caster_depth = 0u;
       vsm_mark_descriptor(request.virtual_page);
     }
     if (requests.records[id.x].slot == VSM_INVALID_SLOT) {
@@ -218,6 +204,7 @@ fn allocate(@builtin(global_invocation_id) id: vec3u) {
     let old_entry = pages[old_meta.virtual_page];
     if (old_entry.slot_y * constants.dimensions.y + old_entry.slot_x == slot) {
       pages[old_meta.virtual_page].flags = 0u;
+      pages[old_meta.virtual_page].deferred_caster_depth = 0u;
       vsm_mark_descriptor(old_meta.virtual_page);
       atomicAdd(&telemetry[1], 1u);
     }
@@ -385,8 +372,12 @@ fn publish_dirty(@builtin(local_invocation_index) lane: u32) {
       if (selected) {
         pages[slot_meta.virtual_page].flags = entry.flags | 4u;
         metas[slot].flags = slot_meta.flags | 4u;
-        allocation.records[at] = PageWork(slot_meta.virtual_page, slot, tier, constants.control.x,
-        entry.flags | 4u, 5u, vec2i(entry.world_x, entry.world_y));
+        let coordinate = vsm_page_entry_coordinates(slot_meta.virtual_page, constants.dimensions.x);
+        let cell = constants.clips[coordinate.x].z / f32(constants.dimensions.x >> coordinate.y);
+        let atlas_axis = constants.dimensions.y;
+        let origin = vec2u(slot % atlas_axis, slot / atlas_axis) * ${VSM_PAGE_SIZE + VSM_BORDER * 2}u + vec2u(${VSM_BORDER}u);
+        allocation.records[at] = VsmPageWork(slot_meta.virtual_page, slot, cell, constants.control.x,
+          entry.flags | 4u, origin.x | (origin.y << 16u), vec2i(entry.world_x, entry.world_y));
       } else {
         pages[slot_meta.virtual_page].flags = entry.flags & ~4u;
         metas[slot].flags = slot_meta.flags & ~4u;

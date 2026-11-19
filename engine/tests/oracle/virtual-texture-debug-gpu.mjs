@@ -9,9 +9,210 @@ import { VirtualTextureAtlasPreview } from "../../.test-dist/gpu/VirtualTextureA
 import { GraphicsContext } from "../../.test-dist/gpu/GraphicsContext.js";
 import { GPUCommandContext } from "../../.test-dist/framegraph/GPUCommandContext.js";
 import { ResourceAccounting } from "../../.test-dist/gpu/ResourceAccounting.js";
+import { VirtualTextureResidency } from "../../.test-dist/gpu/VirtualTextureResidency.js";
+import { VT_ATLAS_TILES, VT_MISSING } from "../../.test-dist/gpu/VirtualTextureAbi.js";
 
 const tick = () => new Promise((resolve) => setTimeout(resolve, 1));
 const close = (actual, expected, message) => assert.ok(Math.abs(actual - expected) < 0.002, `${message}: ${actual} != ${expected}`);
+
+export async function runVirtualTextureAtlasUploadGpu(device) {
+  const graphics = new GraphicsContext(device);
+  const owner = new VirtualTextureResidency(graphics);
+  const textures = [];
+  const uploads = [];
+  const copies = [];
+  try {
+    await owner.ready;
+    for (const [format, rowBytes, rows] of [["bc7-rgba-unorm-srgb", 576, 36], ["bc4-r-unorm", 288, 36], ["r8unorm", 144, 144]]) {
+      const texture = device.createTexture({
+        size: [2304, 2304, 2], format,
+        usage: GPUTextureUsage.COPY_DST | GPUTextureUsage.COPY_SRC
+      });
+      textures.push(texture);
+      const page = { pool: { texture } };
+      for (const slot of [17, 14, 255, 10, 16, 15, 256, 257]) {
+        const src = Uint8Array.from({ length: rowBytes * rows }, (_, index) =>
+          1 + (slot * 11 + Math.floor(index / rowBytes) * 7 + index % rowBytes) % 251);
+        uploads.push({ page, slot, src, rowBytes, blockRows: rows, lease: { item: { decodedBytes: src.byteLength } } });
+      }
+    }
+    const encode = (batch) => {
+      const command = GPUCommandContext.create(graphics, "Renderer/visibility-frame");
+      const record = command.copyBufferToTexture.bind(command);
+      command.copyBufferToTexture = (from, to, extent) => {
+        batch.push({ format: to.texture.format, origin: to.origin, extent, pitch: from.bytesPerRow });
+        record(from, to, extent);
+      };
+      owner.encodeAtlasUploads(command, uploads);
+      return command;
+    };
+    const abort = encode([]);
+    const aborted = abort.gpuDone.then(
+      () => { throw new Error("aborted VT upload unexpectedly completed"); },
+      (error) => assert.ok(String(error).includes("VT atlas abort"))
+    );
+    abort.abort(new Error("VT atlas abort"));
+    await aborted;
+    assert.equal(owner.evidence().stagingBytes, 0, "aborted allocation retires");
+    const command = encode(copies);
+    assert.equal(copies.length, 15, "merge contiguous pages, not across atlas rows or layers");
+    command.finish();
+    await command.gpuDone;
+    assert.equal(owner.evidence().stagingBytes, 0, "submitted allocation retires");
+    for (const texture of textures) {
+      const rowCopies = copies.filter((copy) => copy.format === texture.format);
+      assert.deepEqual(rowCopies.map(({ origin, extent }) => [origin[0] / 144, origin[1] / 144, origin[2], extent[0] / 144]),
+        [[10, 0, 0, 1], [14, 0, 0, 2], [0, 1, 0, 2], [15, 15, 0, 1], [0, 0, 1, 2]]);
+    }
+    const absent = uploads.filter(({ slot }) => slot === 10).map((upload) => ({ ...upload, slot: 11, src: new Uint8Array(upload.src.length) }));
+    const checks = [...uploads, ...absent];
+    const layout = checks.map((item) => ({ ...item, pitch: Math.ceil(item.rowBytes / 256) * 256 }));
+    let size = 0;
+    const encoder = device.createCommandEncoder();
+    for (const item of layout) {
+      item.offset = size;
+      size += item.pitch * item.blockRows;
+    }
+    const read = device.createBuffer({ size, usage: GPUBufferUsage.COPY_DST | GPUBufferUsage.MAP_READ });
+    try {
+      for (const item of layout) {
+        const destination = owner.destination(item.page, item.slot);
+        encoder.copyTextureToBuffer(
+          { texture: destination.texture, origin: [destination.x, destination.y, destination.layer] },
+          { buffer: read, offset: item.offset, bytesPerRow: item.pitch, rowsPerImage: item.blockRows },
+          [144, 144, 1]
+        );
+      }
+      device.queue.submit([encoder.finish()]);
+      await read.mapAsync(GPUMapMode.READ);
+      const actual = new Uint8Array(read.getMappedRange());
+      for (const item of layout) for (let row = 0; row < item.blockRows; row++) {
+        const offset = item.offset + row * item.pitch;
+        assert.deepEqual(actual.subarray(offset, offset + item.rowBytes),
+          item.src.subarray(row * item.rowBytes, (row + 1) * item.rowBytes));
+      }
+      read.unmap();
+    } finally {
+      read.destroy();
+    }
+    return { pages: uploads.length, copies: copies.length, verifiedUntouchedPages: absent.length };
+  } finally {
+    await device.queue.onSubmittedWorkDone();
+    owner.destroy();
+    textures.forEach((texture) => texture.destroy());
+    graphics.destroy();
+  }
+}
+
+export async function runVirtualTexturePressureGpu(device) {
+  const { fixtureImageSource } = await import("./texture-fixture.mjs");
+  const mips = Array.from({ length: 13 }, (_, level) => {
+    const width = 4096 >> level;
+    const height = Math.max(1, 2048 >> level);
+    const rgba = new Uint8Array(width * height * 4);
+    for (let offset = 0; offset < rgba.length; offset += 4) {
+      const pixel = offset / 4;
+      rgba[offset] = (Math.floor(pixel / 128) + 37 * Math.floor(pixel / (128 * width)) + level) % 251;
+      rgba[offset + 1] = (pixel + level * 31) % 251;
+      rgba[offset + 2] = 64;
+      rgba[offset + 3] = 255;
+    }
+    return { width, height, rgba };
+  });
+  const { source, preparation } = await fixtureImageSource("color-rgb", mips, { virtual: true });
+  const graphics = new GraphicsContext(device);
+  const owner = new VirtualTextureResidency(graphics, { colorBytes: VT_ATLAS_TILES ** 2 * 36 ** 2 * 16 });
+  let frame = 0;
+  let atlasCopies = 0;
+  let stagingPeakBytes = 0;
+  const commandFor = () => {
+    const command = GPUCommandContext.create(graphics, "Renderer/visibility-frame");
+    const copy = command.copyBufferToTexture.bind(command);
+    command.copyBufferToTexture = (from, to, extent) => {
+      if (to.texture.format.startsWith("bc7-")) atlasCopies++;
+      copy(from, to, extent);
+    };
+    return command;
+  };
+  try {
+    await owner.ready;
+    const boot = commandFor();
+    const started = performance.now();
+    let routes;
+    try {
+      routes = owner.stage(source, boot);
+      await owner.bootstrap(source, boot);
+      boot.finish();
+      await boot.gpuDone;
+    } catch (error) {
+      if (!boot.closed) boot.abort(error);
+      throw error;
+    }
+    const route = routes.get(0);
+    assert.equal(route.atlas.depthOrArrayLayers, 1);
+    const snapshot = owner.snapshot;
+    const fine = route.mips[0];
+    const region = (firstRow) => Array.from({ length: 160 }, (_, index) => fine.base + firstRow * fine.gridWidth + index);
+    const home = region(0);
+    const away = region(11);
+    const step = async (key, wanted) => {
+      const command = commandFor();
+      const used = wanted.flatMap((id) => {
+        const page = snapshot[id];
+        if (page.slot !== VT_MISSING) return [id];
+        for (const parents of page.parentLevels) for (const parent of parents) {
+          if (parent.slot !== VT_MISSING) return [parent.id];
+        }
+        throw new Error("VT request lost its protected fallback");
+      });
+      try {
+        owner.prepareFrame(command, ++frame, key);
+        owner.observe({ frame, view: owner.view, snapshot, wanted, used });
+        owner.encodeUploads(command);
+        stagingPeakBytes = Math.max(stagingPeakBytes, owner.stagingBytes);
+        command.finish();
+        await command.gpuDone;
+      } catch (error) {
+        if (!command.closed) command.abort(error);
+        throw error;
+      }
+      await tick();
+    };
+    const converge = async (key, wanted) => {
+      const before = { frame, atlasCopies, ms: performance.now(), ...owner.evidence() };
+      let missing = wanted.filter((id) => snapshot[id].slot === VT_MISSING).length;
+      const initialMissing = missing;
+      do {
+        assert.ok(frame - before.frame < 480, `${key} failed to converge, remaining ${missing}`);
+        await step(key, wanted);
+        missing = wanted.filter((id) => snapshot[id].slot === VT_MISSING).length;
+      } while (missing !== 0 || !owner.state().complete);
+      const after = owner.evidence();
+      assert.deepEqual(after.demand.targetMip, [0, 0]);
+      assert.deepEqual(after.demand.actualMip, [0, 0]);
+      return {
+        phase: key, wanted: wanted.length, initialMissing, missing,
+        submittedFrames: frame - before.frame, elapsedMs: performance.now() - before.ms,
+        atlasCopies: atlasCopies - before.atlasCopies,
+        evictions: after.evictions - before.evictions, reloads: after.reloads - before.reloads
+      };
+    };
+    const cold = { phase: "protected-tail", elapsedMs: performance.now() - started, atlasCopies };
+    const first = await converge("home", home);
+    const second = await converge("away", away);
+    assert.ok(second.evictions > 0, "production one-layer atlas did not evict");
+    const back = await converge("return", home);
+    assert.ok(back.initialMissing > 0 && back.reloads > 0, "return did not actually reload fine pages");
+    return { slots: VT_ATLAS_TILES ** 2, stagingPeakBytes, phases: [cold, first, second, back] };
+  } finally {
+    await device.queue.onSubmittedWorkDone();
+    owner.destroy();
+    source.close();
+    preparation.dispose();
+    graphics.destroy();
+    assert.equal(graphics.resource_accounting.snapshot().liveBytes, 0);
+  }
+}
 
 export async function runVirtualTextureDebugGpu(device) {
   const resources = [];
@@ -26,8 +227,8 @@ export async function runVirtualTextureDebugGpu(device) {
   const tableView = table.createView({ dimension: "2d-array" });
   const sampler = device.createSampler({ minFilter: "linear", magFilter: "linear" });
   const constants = buffer(112, GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST);
-  const mipData = new Float32Array(28);
-  for (let mip = 0; mip < 4; mip++) mipData.set([512 >> mip, 512 >> mip, Math.ceil((512 >> mip) / 128), mip === 0 ? 0 : mip === 1 ? 16 : 20, 0, 0, 0], mip * 7);
+  const mipData = new Float32Array(16);
+  for (let mip = 0; mip < 4; mip++) mipData.set([512 >> mip, 512 >> mip, mip === 0 ? 0 : mip === 1 ? 16 : 20, 0], mip * 4);
   device.queue.writeBuffer(constants, 0, mipData);
   const settings = buffer(32, GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST);
   const output = buffer(32, GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_SRC | GPUBufferUsage.COPY_DST);

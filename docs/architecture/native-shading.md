@@ -41,9 +41,9 @@ verifies:
 
 # EEngine Native Shading 架构不变量
 
-本文只定义跨模块持续有效的架构约束。总体粗路线由 [文档导航](../README.md) 导航，当前模块唯一设计/执行由其中的 authority/currentSlice 导航；真实实现以源码和直接消费者为准，已实现事实见 [domains](../domains/README.md)。本文不维护施工顺序、模块状态或待实现算法。
+本文定义跨模块持续有效的架构约束。总体路线与各模块的设计和执行入口见 [文档导航](../README.md)。真实实现以源码和直接消费者为准，已实现事实见 [domains](../domains/README.md)。
 
-2026-11-16用户明确授权恢复B++前`ceb18015`稳定生产链：当前仍为原full-rate NativeSurface、直接像素planar SSSR Receiver与原Temporal Seed写域，保留既有SSSR固定Full/Low Trace、FSR3、VSM/AO/GI/Weather。B++历史合同不再约束生产ABI；本轮不是继续VRS或添加第二套owner，实际恢复与验证见[恢复记录](../implementation/EEngine_Bpp_Implementation_Plan_2026-11-16.md#production-recovery)。
+2026-11-16 曾恢复 B++ 前的 `ceb18015` 生产链，见 [恢复记录](../implementation/EEngine_Bpp_Implementation_Plan_2026-11-16.md#production-recovery)。现行 full-rate NativeSurface、紧凑 Temporal Seed、Native TAA 和效果 ABI 见 [Shading](../domains/shading.md) 及 [PerfV6 整合记录](../implementation/eengine-v6-overall-convergence-2026-11.md)。B++ 合同仅供追溯。
 
 2026-11-16用户进一步终止实例Phase1及后续重构路线，按包含Phase0和森林遍历改进的`fa3879ee`恢复GpuScene source176B/identity16B、每执行域frame336B预计算及全部直接消费者。World/View拆分、QuerySource128和128B热行均不属于当前生产ABI；不得按已终止方案自动继续迁移。实际恢复范围与验证见[终止记录](../design/eengine-final-architecture-reconstruction-execution-plan-2026-11.md#phase1-terminated-restoration)。
 

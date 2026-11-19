@@ -1,7 +1,11 @@
 import { decodeGroupHeaderV4, decodeMeshletHeaderV4, decodeVertexFormatV4 } from "../GeometryAbiV4.js";
 import { geometryControlIndex, GEOMETRY_CONTROL_CLUSTER_BYTES, GEOMETRY_CONTROL_GROUP_BYTES } from "./GeometryControlIndex.js";
 import type { GeometryProductDescriptorV1 } from "./GeometryProductV1.js";
-import { RESIDENT_CLUSTER_BYTES, residentClusterFormat } from "../../gpu/ResidentClusterAbi.js";
+import {
+  RESIDENT_CLUSTER_BYTES,
+  computeResidentClusterCone,
+  residentClusterFormat
+} from "../../gpu/ResidentClusterAbi.js";
 import { geometryProvokingTopology } from "../codec/GeometryZstd.js";
 
 export interface ResidentClusterPage {
@@ -76,15 +80,30 @@ export async function prepareResidentClusterPage(
       rows[at + 8] = clusterBegin + local;
       rows[at + 9] = cluster.materialId;
       rows[at + 11] = cluster.flags;
-      rows[at + 18] = clusterBegin + local;
+      const vertexBytes = offset + cluster.vertexByteOffset;
+      const triangleBytes = offset + cluster.triangleByteOffset;
+      const original =
+        triangleBytes + cluster.triangleCount * 3 <= bytes.byteLength
+          ? new Uint8Array(bytes, triangleBytes, cluster.triangleCount * 3)
+          : undefined;
+      rows[at + 18] =
+        original && (vertexBytes & 3) === 0 && vertexBytes + cluster.vertexCount * 12 <= bytes.byteLength
+          ? computeResidentClusterCone(
+              new Float32Array(bytes, vertexBytes, cluster.vertexCount * 3),
+              cluster.vertexCount,
+              original,
+              cluster.triangleCount
+            )
+          : 0;
       rows[at + 19] = 0xffffffff;
       for (let axis = 0; axis < 3; axis++) {
         view.setFloat32((at + 12 + axis) * 4, cluster.bboxMin[axis]!, true);
         view.setFloat32((at + 15 + axis) * 4, cluster.bboxMax[axis]!, true);
       }
       if (provoking) {
-        const original = new Uint8Array(bytes, offset + cluster.triangleByteOffset, cluster.triangleCount * 3);
-        const derived = await geometryProvokingTopology(original, cluster.vertexCount);
+        const sourceTriangles =
+          original ?? new Uint8Array(bytes, triangleBytes, cluster.triangleCount * 3);
+        const derived = await geometryProvokingTopology(sourceTriangles, cluster.vertexCount);
         rows[at + 19] = topology.length;
         topology.push(derived.reorder.length, cluster.triangleCount);
         for (const vertex of derived.reorder) topology.push(vertex);

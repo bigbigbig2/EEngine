@@ -23,6 +23,7 @@ verifies:
     - engine/src/shaders/native_surface.ts
     - engine/src/shaders/native_local_lighting.ts
     - engine/src/render/passes/EnvironmentResolvePass.ts
+    - engine/src/shaders/weather_endpoint_abi.ts
     - engine/src/render/program/ZeroGeometryEnvironment.ts
     - engine/src/render/environment/PhysicalEnvironmentState.ts
     - engine/src/render/gi
@@ -53,6 +54,11 @@ verifies:
     - engine/src/material/NativeMaterialMutation.ts
     - engine/src/debug/RenderDebugView.ts
     - engine/src/gpu/GPUSceneEnvironmentContext.ts
+    - engine/src/gpu/FinalPixelAbi.ts
+    - engine/src/render/temporal/NativeTemporalSeed.ts
+    - engine/src/render/temporal/NativeTaaRuntime.ts
+    - engine/src/render/passes/BloomPass.ts
+    - engine/src/render/surface/SurfacePresentPass.ts
 ---
 
 # Shading
@@ -60,6 +66,8 @@ verifies:
 ## 环境成像当前入口（2026-11-07）
 
 `Scene.physical_environment.source`显式选择physical/authored/none并统一背景与IBL；solar/air独立。`PhysicalEnvironmentRuntime`拥有World LUT/参数与有界probe cache，View借用精确anchor的不可变IBL；所有同batch借用scope在同一submit后发布或全部abort。`EnvironmentResolvePass`在SSSR后一次生产FinalHDR，以Rec.709 optical基处理RGB透射，再转工作Rec.2020；旧PhysicalSky/Aerial/Authored background生产owner已经删除。零几何同样复用该Resolve、sky Seed与既有FSR/Post，不再清黑屏替代环境。
+
+V6 M5：Weather opaque endpoint 是单一 `rgba32uint` 瞬态产品（FP32 RGB luminance + RGB UNORM10 transmission）。常规像素由分类写，深度不合格由完整间接 repair 写。Resolve 在不透明域复用同一端点 T 写颜色、reactive 与 T&C，不读无关低率格子的 T。不改变云历史、透明任意 z 或 SSSR 反射段。[成本与验证](../implementation/eengine-v6-m5-screen-space-weather-execution-2026-11.md)。
 
 SSSR的air specialization只对真实receiver→hit段消费原LUT，miss仍使用完整选定IBL；原SSSR算法和历史保留。FSR3接独立T&C入口，M1无新增透明/介质贡献时显式常量零。SurfelGI保持可选，仅迁移环境/太阳bindings。实际验证、容量、来源、原失败及成本限制见[联合执行M1](../implementation/transparency-environment-execution-plan.md#2026-11-07--m1-实施结果)，目标范围见[最终设计](../design/transparency-environment-final-design.md)；下文较早Sky/Aerial职责描述为其历史接线，不能覆盖当前入口。
 
@@ -83,7 +91,7 @@ SSSR的air specialization只对真实receiver→hit段消费原LUT，miss仍使�
 
 旧 LightClusterPass、cluster-centric kernels、16B metadata/CAS/private256、legacy lighting_direct 和不可达的 PackedTransparentOitPass/wrapper 已删除；透明当前 producer 见下文 Native Forward Transparency。GpuFrameCounters schema29 封存旧 local-light 槽位，追加 finalized header 的按需采样复制，不能把这些字段解释为 BRDF evaluations 或真实 DRAM traffic。
 
-生产Native使用完整Final Pixel profile。`OpaqueDirectionalLightPass`在最终Visibility与VSM内容发布后，为opaque Physical Sun消费者生产当帧全率RGBA32float：RGB原太阳/云incident，A原f32 VSM；背景/无效中性，阴影关闭时A为1。Surface流式恢复材质属性并消费该光照，保留BRDF/微遮挡、Seed及唯一HDR写入，不内联opaque VSM/太阳LUT查询，也没有Sun continuation/第二HDR。透明沿自身位置查询VSM并直接采样原太阳LUT，不消费屏幕产品。旧太阳buffer复制已退休；FrameGraph拥有产品寿命，无新submit。
+生产 Native 使用完整 Final Pixel profile。V6 M2 检查点里，`OpaqueDirectionalLightPass` 在最终 Visibility 与 VSM 发布后为不透明 Physical Sun 消费者写全率 `rgba16float`（8 B/像素）：RGB 为太阳/云入射光，A 为 VSM 可见度。背景、无效赢家以及非诊断 Unlit 写 `(0,0,0,1)`。Surface 恢复材质属性并消费该光照，保留 BRDF、微遮挡、Seed 与唯一 HDR 写入，不内联不透明 VSM／太阳 LUT 查询。透明按自身位置查询 VSM／太阳 LUT，不消费屏幕方向光，也不读取不透明 XeGTAO 产品。FrameGraph 管理方向光产品寿命，无新增 submit。实际实现边界和未通过的验证见 [V6 M2 执行记录](../implementation/eengine-v6-m2-native-surface-directional-vt-execution-2026-11.md)。
 
 ## 直接消费者与边界
 
@@ -102,7 +110,7 @@ SSSR的air specialization只对真实receiver→hit段消费原LUT，miss仍使�
 
 2026-10-13：Native 的 VSM 默认为4点旋转Vogel、1.5 shadow texel半径；可选择稳定raw gather 2×2或单点，零半径圆盘在CPU折叠成单点。每个receiver只调用一次含fine/coarse回退的页查询，所有tap复用结果；无效页及反向深度空零继续返回中性可见度。已有base/coat BRDF响应都为零时在查询前退出；Bias使用已有几何平面按实际读取texel中心修正，Depth/Angular默认1/1，重复Normal/Slope与per-axis配置、旧16点核、死`ShadowContract`已删除。深度/坐标保持f32，没有稀疏两点猜测、专用shadow history或新增GPU pass。成本与画质边界只读[V5执行§8.3](../implementation/eengine-v5-final-pixel-performance-execution-2026-10.md#83-vsm采样与bias优化2026-10-13)。
 
-NativeVisibilityPass 和 VSM native alpha caster 消费同一 native material publication。Native 在一次 winner/geometry 恢复后直接写 Seed rgba32float（xy motion、zw previous/current view depth）、response rgba8unorm、完整 identity rgba32uint。NativeTemporalSeed 拥有 identity pair 与成功提交事务，cached graph late bind 当前角色；classification 不读 Visibility/Depth/Geometry/Instances，产生 upscale/debug mask。Native V2直接消费Seed/response/完整identity，按AMD参考仅为颜色历史选择前景receiver；不改变Seed本身的逐pixel事实。classifier仅为true upscale和Temporal debug产生mask；AA-off由完整Native writer证明identity提交，不执行无人消费的classifier。FSR只拥有true upscale；旧Facts/Aux及旧NativeTemporalPasses已删除。background、Sky/Aerial、Radiometry/Post/Present 保持各自 owner。
+NativeVisibilityPass 和 VSM native alpha caster 消费同一 native material publication。Native 在一次 winner/geometry 恢复后直接写紧凑 Seed `rg32uint`（21-bit 有符号定点 `motion.xy` + 22-bit `e8m14` `expected_depth`，8B/px）、response `rgba8unorm`、完整 identity `rgba32uint`。`NativeTemporalSeed` 拥有 identity pair 与成功提交事务，cached graph late bind 当前角色。2026-11-18 V6 M1：`TemporalPolicy === "native"`（`internal == output`）由单 Pass Compute `NativeTaaRuntime` 唯一持有（仅 1 对 `rgba16float` 颜色历史，31.64 MiB @ 1080p），在无 OIT/Cloud/Temporal Debug 时通过 `"inline-taa"` 直接内联消费 `seed/response/identity/previous_identity`，省去独立 `Temporal/Seed classification` Pass 与瞬态 `temporal-mask`；`TemporalPolicy === "upscale"`（`renderScale < 1.0`）继续由 `Fsr3UpscalerRuntime` 持有，两套运行时按 Fence 互斥释放非活跃历史；`bypass` 仅由完整 Native writer 证明 identity 提交。`BloomPass` 仅产出半分辨率 `Bloom/up0`（`output-half`），全屏 `Bloom/composite HDR` 已删除并连同可选 5-tap 线性 RCAS 锐化一起融合进终端 `SurfacePresentPass`（锐化与辉光绝不回写 TAA 历史）。`PhysicalEnvironmentRuntime` 对晴空探针启用 `0.75 * step` Schmitt-Trigger 滞回死区，`PhysicalSkyIblResources` 在已有活跃晴空探针后将在线晴空更新拆分为 `stage 0..5` 六阶段渐进构建（首帧仍同步完成）。实测证据与边界见 [V6 M1 执行计划](../implementation/eengine-v6-m1-native-temporal-post-sky-execution-2026-11.md)。
 
 旧 SurfaceWorkRuntime、GPU Tape/ExactDag interpreter、Closure Cache、coherence、field/signal heap、global Signal History 和 generic opaque Reconstruct 已从本工作树删除；不保留 adapter 或第二条生产路径。资产 cook、Graph 数学/CPU oracle、Geometry、providers、FrameGraph 与 Registry 生命周期继续由真实 owner 持有。历史 B2 数值失败没有被追认为修复；存活语义由 native update/publication/abort-retry/HDR 测试承担。
 

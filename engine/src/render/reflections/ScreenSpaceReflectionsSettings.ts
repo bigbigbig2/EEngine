@@ -1,4 +1,19 @@
-/** Fixed-rate opaque reflections. Low-rate uses ceil(internal extent / 2); full-rate is an explicit setting. Allocation failure throws without changing rate. Settings are device independent; changes
+export type ScreenSpaceReflectionResolution = "quarter-rate" | "low-rate" | "full-rate";
+
+export function screenSpaceReflectionRate(resolution: ScreenSpaceReflectionResolution): 1 | 2 | 4 {
+  switch (resolution) {
+    case "full-rate":
+      return 1;
+    case "low-rate":
+      return 2;
+    case "quarter-rate":
+      return 4;
+    default:
+      throw new RangeError("Reflections require quarter-rate, low-rate or full-rate resolution");
+  }
+}
+
+/** Fixed-rate opaque reflections. Quarter-rate and low-rate divide both axes by four and two respectively. Allocation failure throws without changing rate. Settings are device independent; changes
  * are applied to a submitted frame atomically. Invalid patches throw and leave
  * the caller's immutable snapshot intact. The effective roughness ceiling is the
  * minimum of maxRoughness and roughnessFadeEnd. The final 9/11 to 1 of that
@@ -7,7 +22,7 @@
 export interface ScreenSpaceReflectionsSettings {
   readonly enabled: boolean;
   readonly strength: number;
-  readonly reflectionResolution: "low-rate" | "full-rate";
+  readonly reflectionResolution: ScreenSpaceReflectionResolution;
   readonly maxRoughness: number;
   readonly roughnessFadeEnd: number;
   readonly thicknessMeters: number;
@@ -39,12 +54,10 @@ export function resolveScreenSpaceReflectionsSettings(
     }
   }
   const next = { ...current, ...patch };
-  if (
-    typeof next.enabled !== "boolean" ||
-    (next.reflectionResolution !== "low-rate" && next.reflectionResolution !== "full-rate")
-  ) {
-    throw new RangeError("Reflections require boolean enabled and low-rate/full-rate resolution");
+  if (typeof next.enabled !== "boolean") {
+    throw new RangeError("Reflections require boolean enabled");
   }
+  screenSpaceReflectionRate(next.reflectionResolution);
   for (const name of ["strength", "temporalStability"] as const) {
     if (!Number.isFinite(next[name]) || next[name] < 0 || next[name] > 1) {
       throw new RangeError(`Reflections ${name} must be finite in [0, 1]`);

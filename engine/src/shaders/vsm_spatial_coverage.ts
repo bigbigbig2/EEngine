@@ -1,5 +1,5 @@
 import { VSM_MAX_CLIP_LEVELS, VSM_SPATIAL_HEADER_WORDS, VSM_SPATIAL_VALID,
-  VSM_SPATIAL_EMPTY_DEPTH, VSM_SPATIAL_EMPTY_FILTER } from "../gpu/GpuVsmProjectionAbi.js";
+  VSM_SPATIAL_EMPTY_DEPTH, VSM_SPATIAL_EMPTY_FILTER, VSM_DEPTH_DEFERRAL_WGSL } from "../gpu/GpuVsmProjectionAbi.js";
 import { GPU_INSTANCE_RECORD_WGSL, GPU_INSTANCE_FLAGS } from "../gpu/GpuInstanceAbi.js";
 import { VSM_PAGE_TABLE_WGSL } from "./vsm_page_table.js";
 import { VSM_FILTER_SUPPORT_WGSL } from "./vsm_filter_support.js";
@@ -8,6 +8,7 @@ export const VSM_SPATIAL_COVERAGE_WGSL = /* wgsl */ `
 ${VSM_PAGE_TABLE_WGSL}
 ${GPU_INSTANCE_RECORD_WGSL}
 ${VSM_FILTER_SUPPORT_WGSL}
+${VSM_DEPTH_DEFERRAL_WGSL}
 struct SpatialConstants {
   light_view: mat4x4f,
   clips: array<vec4f, ${VSM_MAX_CLIP_LEVELS}>,
@@ -23,6 +24,42 @@ struct SpatialConstants {
 @group(0) @binding(1) var<storage, read> instances: array<EEngineInstanceRecord>;
 @group(0) @binding(2) var<storage, read> active_slots: array<u32>;
 @group(0) @binding(3) var<storage, read_write> coverage: array<atomic<u32>>;
+
+var<workgroup> receiver_farthest: atomic<u32>;
+var<workgroup> receiver_unknown: atomic<u32>;
+
+fn accumulate_receiver(id: u32) {
+  if id >= constants.control.y { return; }
+  let slot = active_slots[id];
+  if slot >= arrayLength(&instances) {
+    atomicOr(&receiver_unknown, 1u);
+    return;
+  }
+  let instance = instances[slot];
+  if !eengine_instance_active(instance) || (instance.flags & ${GPU_INSTANCE_FLAGS.ReceivesShadow}u) == 0u {
+    return;
+  }
+  let minimum = instance.bounds_min.xyz;
+  let maximum = instance.bounds_max.xyz;
+  let transform = eengine_instance_current_object_to_world(instance);
+  let center = (minimum + maximum) * 0.5;
+  let half_extent = (maximum - minimum) * 0.5;
+  let light_z = vec3f(constants.light_view[0].z, constants.light_view[1].z, constants.light_view[2].z);
+  let world_center = (transform * vec4f(center, 1.0)).xyz;
+  let world_radius = abs(transform[0].xyz) * half_extent.x + abs(transform[1].xyz) * half_extent.y +
+    abs(transform[2].xyz) * half_extent.z;
+  let local_magnitude = abs(center) + half_extent;
+  let world_magnitude = abs(transform[0].xyz) * local_magnitude.x + abs(transform[1].xyz) * local_magnitude.y +
+    abs(transform[2].xyz) * local_magnitude.z + abs(transform[3].xyz);
+  let magnitude = dot(abs(light_z), world_magnitude) + abs(constants.light_view[3].z);
+  let farthest = dot(light_z, world_center) + constants.light_view[3].z + dot(abs(light_z), world_radius) +
+    (magnitude + 1.0) * 0.000008;
+  if !all(maximum >= minimum) || !(abs(farthest) < 1e19) || !(magnitude < 1e19) {
+    atomicOr(&receiver_unknown, 1u);
+    return;
+  }
+  atomicMax(&receiver_farthest, vsm_ordered_depth(farthest));
+}
 
 fn mark_rectangle(level: u32, mip: u32, low: vec2f, high: vec2f, filtered: bool) {
   let pages = constants.dimensions.x;
@@ -45,8 +82,7 @@ fn mark_rectangle(level: u32, mip: u32, low: vec2f, high: vec2f, filtered: bool)
   }
 }
 
-@compute @workgroup_size(64)
-fn main(@builtin(global_invocation_id) id: vec3u) {
+fn caster_coverage(id: vec3u) {
   if (id.x >= constants.control.y) { return; }
   let slot = active_slots[id.x];
   if (slot >= arrayLength(&instances)) { atomicStore(&coverage[0], 1u); return; }
@@ -78,6 +114,24 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
         light + radius + depth_margin + vec2f(support), true);
     }
   }
+}
+
+@compute @workgroup_size(64)
+fn main(@builtin(global_invocation_id) id: vec3u, @builtin(local_invocation_index) lane: u32) {
+  if constants.control.z != 0u {
+    if lane == 0u {
+      atomicStore(&receiver_farthest, 0u);
+      atomicStore(&receiver_unknown, 0u);
+    }
+    workgroupBarrier();
+    accumulate_receiver(id.x);
+    workgroupBarrier();
+    if lane == 0u {
+      atomicMax(&coverage[1], atomicLoad(&receiver_farthest));
+      atomicOr(&coverage[2], atomicLoad(&receiver_unknown));
+    }
+  }
+  caster_coverage(id);
 }
 
 @compute @workgroup_size(64)

@@ -15,14 +15,17 @@ import {
 } from "../../.test-dist/material/AppearanceGraph.js";
 import { compileAppearanceGraph } from "../../.test-dist/material/AppearanceGraphCompiler.js";
 import { lowerNativeMaterial } from "../../.test-dist/shaders/native_material.js";
+import { openPackedImageSource } from "../../tools/extreme-web-asset/packed-source.mjs";
 import { checkLogicalImageSampling } from "./image-texture-sampling-gpu.mjs";
 import { checkVirtualImageDemand } from "./image-texture-demand-gpu.mjs";
 
 const local = "/.local/extreme-web-asset/";
 async function openSource(preparation, path) {
   const url = new URL(local + path + "/directory.json", location.href).href;
-  const bytes = new Uint8Array(await (await fetch(url)).arrayBuffer());
-  return ImageTextureSource.open(url, await imageTextureHash(bytes), bytes.length, undefined, preparation);
+  const response = await fetch(url);
+  assert.ok(response.ok, `Image fixture ${path}: HTTP ${response.status}`);
+  const bytes = new Uint8Array(await response.arrayBuffer());
+  return openPackedImageSource(url, await imageTextureHash(bytes), bytes.length, undefined, preparation);
 }
 
 export async function runImageTextureResidencyGpu(device) {

@@ -71,6 +71,14 @@ interface Entry {
   state: "queued" | "compiling" | "ready" | "failed";
 }
 
+const canonicalComputeDescriptors = new WeakMap<AppearanceProgramDescriptor, string>();
+
+export function immutableAppearanceProgramDescriptor(descriptor: AppearanceProgramDescriptor): AppearanceProgramDescriptor {
+  const snapshot = snapshotDescriptor(descriptor);
+  canonicalComputeDescriptors.set(snapshot, JSON.stringify(snapshot));
+  return snapshot;
+}
+
 /**
  * GPU program lifecycle glue. Bounded topology/resource families shared across
  * material instances. Admission happens during publication, never during draw.
@@ -83,6 +91,7 @@ export class AppearanceProgramRegistry {
   private readonly stopListeners = new Set<(reason: Error) => void>();
   private readonly fieldPublications = new Map<string, number>();
   private readonly publicationObjects = new WeakMap<object, number>();
+  private readonly validatedComputeDescriptors = new WeakSet<AppearanceProgramDescriptor>();
   private nextPublicationObject = 1;
   private compiling = 0;
   private age = 0;
@@ -146,9 +155,10 @@ export class AppearanceProgramRegistry {
 
   acquire(descriptor: AppearanceProgramDescriptor): AppearanceProgramLease {
     if (this.failure !== null) throw this.failure;
-    const snapshot = snapshotDescriptor(descriptor);
-    validateProfile(this.device.limits, snapshot, this.budget.maxSourceBytes);
-    const key = JSON.stringify(snapshot);
+    const canonicalKey = canonicalComputeDescriptors.get(descriptor);
+    const snapshot = canonicalKey === undefined ? snapshotDescriptor(descriptor) : descriptor;
+    this.validateComputeDescriptor(snapshot);
+    const key = canonicalKey ?? JSON.stringify(snapshot);
     let entry = this.entries.get(key);
     if (entry === undefined) {
       this.reserve();
@@ -367,7 +377,17 @@ export class AppearanceProgramRegistry {
   /** Negotiate a complete resource profile before any publication resources are created. */
   preflight(descriptor: AppearanceProgramDescriptor): void {
     if (this.failure !== null) throw this.failure;
+    this.validateComputeDescriptor(descriptor);
+  }
+
+  private validateComputeDescriptor(descriptor: AppearanceProgramDescriptor): void {
+    if (this.validatedComputeDescriptors.has(descriptor)) {
+      return;
+    }
     validateProfile(this.device.limits, descriptor, this.budget.maxSourceBytes);
+    if (canonicalComputeDescriptors.has(descriptor)) {
+      this.validatedComputeDescriptors.add(descriptor);
+    }
   }
 
   evidence(): Readonly<{

@@ -11,6 +11,7 @@ import { cloudEntries } from "../../.test-dist/render/environment/CloudResources
 import { environmentResolveWgsl } from "../../.test-dist/render/passes/EnvironmentResolvePass.js";
 import { WeatherEndpoints } from "../../.test-dist/render/environment/WeatherEndpoints.js";
 import { GPUCameraState } from "../../.test-dist/render/GPUCameraState.js";
+import { WEATHER_ENDPOINT_ABI_WGSL, WEATHER_ENDPOINT_FORMAT } from "../../.test-dist/shaders/weather_endpoint_abi.js";
 
 export async function runWeatherN4Gpu(device) {
   const graphics = new GraphicsContext(device);
@@ -181,15 +182,10 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
     });
     const lowL = texture({ size: [10, 6], format: "rgba16float", usage: GPUTextureUsage.TEXTURE_BINDING });
     const lowT = texture({ size: [10, 6], format: "rgba16float", usage: GPUTextureUsage.TEXTURE_BINDING });
-    const resultL = texture({
+    const packedEndpoint = texture({
       size: [width, height],
-      format: "rgba32float",
-      usage: GPUTextureUsage.STORAGE_BINDING | GPUTextureUsage.COPY_SRC
-    });
-    const resultT = texture({
-      size: [width, height],
-      format: "rgba32float",
-      usage: GPUTextureUsage.STORAGE_BINDING | GPUTextureUsage.COPY_SRC
+      format: WEATHER_ENDPOINT_FORMAT,
+      usage: GPUTextureUsage.STORAGE_BINDING | GPUTextureUsage.COPY_SRC | GPUTextureUsage.TEXTURE_BINDING
     });
     const view = buffer(new Uint32Array([10, 6, 1, 4, 0, 0, 0, 0]), GPUBufferUsage.UNIFORM);
     const table = buffer(new Uint32Array(61).fill(0xffffffff), GPUBufferUsage.STORAGE);
@@ -215,8 +211,7 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
       depth: depth.createView(),
       luminance: lowL.createView(),
       transmission: lowT.createView(),
-      outputLuminance: resultL.createView(),
-      outputTransmission: resultT.createView(),
+      output: packedEndpoint.createView(),
       selection: { ...selection, fogBuffer: neutralFog },
       parameters: view,
       table,
@@ -264,7 +259,7 @@ fn main(@builtin(global_invocation_id) id: vec3u) { if id.x < arrayLength(&sourc
     copy.end();
     repairCommand.gpu_encoder.copyBufferToBuffer(queueCopy, 0, queueRead, 0, queueCopy.size);
     repairCommand.gpu_encoder.copyTextureToBuffer(
-      { texture: resultT },
+      { texture: packedEndpoint },
       { buffer: imageRead, bytesPerRow: 768 },
       [width, height]
     );
@@ -280,18 +275,106 @@ fn main(@builtin(global_invocation_id) id: vec3u) { if id.x < arrayLength(&sourc
     );
     queueRead.unmap();
     await imageRead.mapAsync(GPUMapMode.READ);
-    const transmission = new Float32Array(imageRead.getMappedRange());
+    const optics = new Uint32Array(imageRead.getMappedRange());
     for (let row = 0; row < height; row++) {
       for (let column = 0; column < width; column++) {
-        for (let channel = 0; channel < 3; channel++)
-          assert.equal(
-            transmission[row * 192 + column * 4 + channel],
-            1,
-            "clear full-repair transmission exact"
-          );
+        const word = row * 192 + column * 4;
+        assert.deepEqual([...optics.slice(word, word + 3)], [0, 0, 0], "clear repair luminance exact");
+        assert.equal(optics[word + 3], 0x3fffffff, "clear full-repair RGB transmission exact");
       }
     }
     imageRead.unmap();
+    const maskInput = texture({ size: [width, height], format: "rgba8unorm", usage: GPUTextureUsage.TEXTURE_BINDING });
+    const maskOutput = texture({ size: [width, height], format: "rgba8unorm", usage: GPUTextureUsage.STORAGE_BINDING });
+    const transparency = texture({
+      size: [width, height], format: "r8unorm", usage: GPUTextureUsage.STORAGE_BINDING | GPUTextureUsage.COPY_SRC
+    });
+    const resolved = texture({ size: [width, height], format: "rgba16float", usage: GPUTextureUsage.STORAGE_BINDING });
+    const sceneColor = texture({ size: [width, height], format: "rgba16float", usage: GPUTextureUsage.TEXTURE_BINDING });
+    const exposure = buffer(new Float32Array([1]), GPUBufferUsage.STORAGE);
+    const settings = buffer(new Float32Array(4), GPUBufferUsage.UNIFORM);
+    const sky = buffer(new Uint32Array(128), GPUBufferUsage.UNIFORM);
+    const resolveMasks = await device.createComputePipelineAsync({
+      layout: "auto",
+      compute: {
+        module: device.createShaderModule({ code: environmentResolveWgsl(true, false, true, true) }),
+        entryPoint: "main"
+      }
+    });
+    const maskEncoder = device.createCommandEncoder();
+    const maskPass = maskEncoder.beginComputePass();
+    maskPass.setPipeline(resolveMasks);
+    maskPass.setBindGroup(0, device.createBindGroup({
+      layout: resolveMasks.getBindGroupLayout(0),
+      entries: [
+        [0, sceneColor.createView()], [1, depth.createView()], [2, { buffer: cameraGpu.buffer }],
+        [3, { buffer: settings }], [4, { buffer: exposure }], [5, lowL.createView()],
+        [6, resolved.createView()], [7, { buffer: sky }], [11, sampler],
+        [14, maskInput.createView()], [15, maskOutput.createView()], [16, transparency.createView()],
+        [19, lowL.createView()], [20, lowT.createView()], [21, { buffer: parameters }],
+        [28, { buffer: view }], [37, packedEndpoint.createView()]
+      ].map(([binding, resource]) => ({ binding, resource }))
+    }));
+    maskPass.dispatchWorkgroups(Math.ceil(width / 8), Math.ceil(height / 8));
+    maskPass.end();
+    maskEncoder.copyTextureToBuffer({ texture: transparency }, { buffer: imageRead, bytesPerRow: 256 }, [width, height]);
+    device.queue.submit([maskEncoder.finish()]);
+    await imageRead.mapAsync(GPUMapMode.READ);
+    const transparencyPixels = new Uint8Array(imageRead.getMappedRange());
+    for (let row = 0; row < height; row++) {
+      for (let column = 0; column < width; column++) {
+        assert.equal(transparencyPixels[row * 256 + column], 0, "T&C uses repaired clear opaque T, not zero low-rate T");
+      }
+    }
+    imageRead.unmap();
+    const transmissionInputs = Array.from({ length: 11 }, (_, index) => [
+      index / 10, (10 - index) / 10, (index * 7 % 11) / 10, 0
+    ]).flat();
+    const codecInputs = buffer(new Float32Array(transmissionInputs), GPUBufferUsage.STORAGE);
+    const codecResult = device.createBuffer({ size: 11 * 32, usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_SRC });
+    const codecRead = device.createBuffer({ size: codecResult.size, usage: GPUBufferUsage.COPY_DST | GPUBufferUsage.MAP_READ });
+    retained.push(codecResult, codecRead);
+    const codec = await device.createComputePipelineAsync({
+      layout: "auto",
+      compute: {
+        entryPoint: "main",
+        module: device.createShaderModule({ code: `
+${WEATHER_ENDPOINT_ABI_WGSL}
+@group(0) @binding(0) var<storage, read> inputs: array<vec4f>;
+@group(0) @binding(1) var<storage, read_write> outputs: array<vec4f>;
+@compute @workgroup_size(1)
+fn main(@builtin(global_invocation_id) id: vec3u) {
+  let luminance = vec3f(1e-15, 123456.0, 3e30);
+  let packed = weather_endpoint_pack(luminance, inputs[id.x].xyz);
+  outputs[id.x * 2u] = vec4f(weather_endpoint_luminance(packed), 0.0);
+  outputs[id.x * 2u + 1u] = vec4f(weather_endpoint_transmittance(packed), 0.0);
+}
+` })
+      }
+    });
+    const codecEncoder = device.createCommandEncoder();
+    const codecPass = codecEncoder.beginComputePass();
+    codecPass.setPipeline(codec);
+    codecPass.setBindGroup(0, device.createBindGroup({
+      layout: codec.getBindGroupLayout(0),
+      entries: [codecInputs, codecResult].map((buffer, binding) => ({ binding, resource: { buffer } }))
+    }));
+    codecPass.dispatchWorkgroups(11);
+    codecPass.end();
+    codecEncoder.copyBufferToBuffer(codecResult, 0, codecRead, 0, codecResult.size);
+    device.queue.submit([codecEncoder.finish()]);
+    await codecRead.mapAsync(GPUMapMode.READ);
+    const decoded = new Float32Array(codecRead.getMappedRange());
+    let endpointTransmissionError = 0;
+    for (let index = 0; index < 11; index++) {
+      assert.deepEqual([...decoded.slice(index * 8, index * 8 + 3)], [1e-15, 123456, 3e30].map(Math.fround));
+      for (let channel = 0; channel < 3; channel++) {
+        const expected = Math.fround(transmissionInputs[index * 4 + channel]);
+        endpointTransmissionError = Math.max(endpointTransmissionError, Math.abs(decoded[index * 8 + 4 + channel] - expected));
+      }
+    }
+    assert.ok(endpointTransmissionError <= 1 / 2046 + 1e-7);
+    codecRead.unmap();
     cameraGpu.destroy();
     const resolve = environmentResolveWgsl(true, true, true, true);
     assert.ok(!resolve.includes("fn cloud_segment"), "Resolve must not embed the heavy transport");
@@ -302,6 +385,8 @@ fn main(@builtin(global_invocation_id) id: vec3u) { if id.x < arrayLength(&sourc
       verdict: "passed",
       homogeneousQueries: distances.length,
       maximumError,
+      endpointTransmissionError,
+      endpointTransparencyMask: true,
       finiteRgbPrefix: true,
       lightweightResolve: true,
       prefixBytes: frame.cells * 32,

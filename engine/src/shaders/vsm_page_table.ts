@@ -23,7 +23,7 @@ struct VsmPageEntry {
   world_x: i32,
   world_y: i32,
   content_namespace: u32,
-  reserved_2: u32,
+  deferred_caster_depth: u32,
 };
 
 struct VsmMetaEntry {

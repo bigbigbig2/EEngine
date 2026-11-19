@@ -90,19 +90,34 @@ fn selection_bounds_visible(low: vec3f, high: vec3f, transform: mat4x4f) -> bool
   }
   return true;
 }
+fn selection_cone_occluded(low: vec3f, high: vec3f, cone: u32, eye_obj: vec3f) -> bool {
+  let unpacked = unpack4x8snorm(cone);
+  let center = (low + high) * 0.5;
+  let radius = length((high - low) * 0.5);
+  let to_center = center - eye_obj;
+  let dist = length(to_center);
+  if !(dist > radius) { return false; }
+  let guard = (dist + radius + length(eye_obj)) * 1e-4;
+  return dot(to_center, unpacked.xyz) >= unpacked.w * dist + radius + guard;
+}
 fn selection_occluded(low: vec3f, high: vec3f, instance: EEngineFrameInstanceRecord) -> bool {
   if selection.batch.w == 0u && !eengine_instance_motion_valid(instance.source) { return false; }
   var uv_min = vec2f(1.0);
   var uv_max = vec2f(0.0);
   var nearest = 0.0;
-  let transform = eengine_instance_current_object_to_world(instance.source);
+  var previous_model = mat4x4f();
+  if selection.batch.w == 0u {
+    previous_model = eengine_instance_previous_from_current(instance.source) *
+      eengine_instance_current_object_to_world(instance.source);
+  }
   for (var corner = 0u; corner < 8u; corner++) {
-    let local = vec3f(select(low.x, high.x, (corner & 1u) != 0u),
-      select(low.y, high.y, (corner & 2u) != 0u), select(low.z, high.z, (corner & 4u) != 0u));
-    var clip = instance.object_to_clip * vec4f(local, 1.0);
+    let local = vec4f(select(low.x, high.x, (corner & 1u) != 0u),
+      select(low.y, high.y, (corner & 2u) != 0u), select(low.z, high.z, (corner & 4u) != 0u), 1.0);
+    var clip: vec4f;
     if selection.batch.w == 0u {
-      let world = eengine_instance_previous_from_current(instance.source) * transform * vec4f(local, 1.0);
-      clip = selection.previous_world_to_clip * world;
+      clip = selection.previous_world_to_clip * (previous_model * local);
+    } else {
+      clip = instance.object_to_clip * local;
     }
     if any(abs(clip) >= vec4f(3.402823466e38)) || any(clip != clip) || clip.w <= 1e-6 || clip.z > clip.w || clip.z < 0.0 {
       return false;
@@ -166,23 +181,9 @@ fn begin_packet_selection() {
   atomicStore(&tasks.header[1], 0u);
   atomicStore(&tasks.header[2], 0u);
   atomicStore(&tasks.header[3], 0u);
+  atomicStore(&tasks.header[4], 0u);
   selection_dispatch(0u, count, 64u);
   selection_dispatch(4u, 0u, 8u);
-}
-@compute @workgroup_size(64)
-fn seed_tasks(@builtin(global_invocation_id) id: vec3u, @builtin(num_workgroups) grid: vec3u) {
-  let task = id.x + id.y * grid.x * 64u;
-  if task >= atomicLoad(&tasks.header[0]) { return; }
-  var seed: vec4u;
-  if selection.batch.w == 0u {
-    seed = tasks.records[selection.tasks.y + selection.batch.x + task];
-    seed.w = 0u;
-  } else {
-    let at = selection.reject.x + task * 8u;
-    seed = vec4u(atomicLoad(&rejected[at]), atomicLoad(&rejected[at + 1u]), atomicLoad(&rejected[at + 2u]),
-      select(0u, at, atomicLoad(&rejected[at + 7u]) == 1u));
-  }
-  tasks.records[task] = seed;
 }
 @compute @workgroup_size(1)
 fn advance_wave() {
@@ -190,6 +191,7 @@ fn advance_wave() {
   let next = old ^ 1u;
   atomicStore(&tasks.header[old], 0u);
   atomicStore(&tasks.header[3], next);
+  atomicAdd(&tasks.header[4], 1u);
   selection_dispatch(0u, atomicLoad(&tasks.header[next]), 64u);
   selection_dispatch(4u, atomicLoad(&tasks.header[2]), 8u);
 }
@@ -198,12 +200,24 @@ fn select_nodes(@builtin(workgroup_id) workgroup: vec3u, @builtin(num_workgroups
   @builtin(local_invocation_index) lane: u32) {
   let task = (workgroup.x + workgroup.y * grid.x) * 64u + lane;
   let phase = atomicLoad(&tasks.header[3]);
+  let wave = atomicLoad(&tasks.header[4]);
   var seed = vec4u(0u);
   var children = 0u;
   var child_begin = 0u;
   var group_task = 0u;
   if task < min(atomicLoad(&tasks.header[phase]), selection.tasks.x) {
-    seed = tasks.records[phase * selection.tasks.x + task];
+    if wave == 0u {
+      if selection.batch.w == 0u {
+        seed = tasks.records[selection.tasks.y + selection.batch.x + task];
+        seed.w = 0u;
+      } else {
+        let at = selection.reject.x + task * 8u;
+        seed = vec4u(atomicLoad(&rejected[at]), atomicLoad(&rejected[at + 1u]), atomicLoad(&rejected[at + 2u]),
+          select(0u, at, atomicLoad(&rejected[at + 7u]) == 1u));
+      }
+    } else {
+      seed = tasks.records[phase * selection.tasks.x + task];
+    }
     let instance = instances[seed.x];
     let transform = eengine_instance_current_object_to_world(instance.source);
     let asset = eengine_geometry_product_resolve_asset_v1(&metadata, seed.y, eengine_instance_geometry_generation(instance.source));
@@ -316,6 +330,18 @@ fn select_groups(@builtin(workgroup_id) workgroup: vec3u, @builtin(num_workgroup
   // Do not initialize or scan the 128-cluster capacity tail for small foliage
   // groups. Invalid metadata still rejects the frame; inactive lanes still
   // participate in every workgroup barrier without publishing a repeated task.
+  let det = instance.normal_x.w;
+  let cone_enabled = (view.hzb.w & 1u) != 0u && view.orthographic.y <= 0.5 &&
+    (instance.source.flags & ${GPU_INSTANCE_FLAGS.DoubleSided}u) == 0u && abs(det) > 1e-12;
+  var eye_obj = vec3f(0.0);
+  if cone_enabled {
+    let d_eye = view.camera_position.xyz - transform[3].xyz;
+    eye_obj = vec3f(
+      dot(instance.normal_x.xyz, d_eye),
+      dot(instance.normal_y, d_eye),
+      dot(instance.normal_z.xyz, d_eye)
+    ) / det;
+  }
   let cluster_count = select(0u, min(count, 128u), group_live && group_valid);
   let mask_base = group_lane * 4u;
   let cluster_base = group_lane * 128u;
@@ -332,16 +358,21 @@ fn select_groups(@builtin(workgroup_id) workgroup: vec3u, @builtin(num_workgroup
       } else {
         vertices = cluster.counts & 255u;
         selected = selection_bounds_visible(cluster.bounds_min, cluster.bounds_max, transform);
-        let header = location.byte_offset + group.offset_in_page + 64u + local * 44u;
-        let fine_local = resident_bank_word(location.bank_index, (header + 12u) / 4u);
-        if selected && fine_local != 0xffffffffu {
-          let fine = eengine_virtual_refine_group_v1(&metadata, asset, fine_local);
-          if !fine.valid { atomicOr(&output.control.status, 1u); selected = false; }
-          else {
-            let fine_location = eengine_geometry_product_lookup_page_heap_v1(&metadata, asset, fine.page_id);
-            if fine_location.valid && (fine.flags & EENGINE_VIRTUAL_GROUP_EFFECTIVE) != 0u {
-              let table = metadata[4u] + asset.product_table_slot * 16u;
-              selected = (instance.source.flags & 64u) == 0u && selection_group_error(asset, metadata[table + 8u] + fine_local, transform) <= view.sse.x;
+        if selected && cone_enabled && cluster.cone != 0u {
+          selected = !selection_cone_occluded(cluster.bounds_min, cluster.bounds_max, cluster.cone, eye_obj);
+        }
+        if selected {
+          let header = location.byte_offset + group.offset_in_page + 64u + local * 44u;
+          let fine_local = resident_bank_word(location.bank_index, (header + 12u) / 4u);
+          if fine_local != 0xffffffffu {
+            let fine = eengine_virtual_refine_group_v1(&metadata, asset, fine_local);
+            if !fine.valid { atomicOr(&output.control.status, 1u); selected = false; }
+            else {
+              let fine_location = eengine_geometry_product_lookup_page_heap_v1(&metadata, asset, fine.page_id);
+              if fine_location.valid && (fine.flags & EENGINE_VIRTUAL_GROUP_EFFECTIVE) != 0u {
+                let table = metadata[4u] + asset.product_table_slot * 16u;
+                selected = (instance.source.flags & 64u) == 0u && selection_group_error(asset, metadata[table + 8u] + fine_local, transform) <= view.sse.x;
+              }
             }
           }
         }

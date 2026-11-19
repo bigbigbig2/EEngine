@@ -3,7 +3,6 @@ import type { NativeVisibilityShader } from "./native_coverage.js";
 import { nativeCoverageEvaluationWgsl } from "./native_coverage.js";
 import { vsmGeometryWgsl } from "../gpu/GpuVsmGeometryAbi.js";
 import { VSM_PROJECTION_CONSTANT_BYTES } from "../gpu/GpuVsmProjectionAbi.js";
-import { VSM_PAGE_TABLE_WGSL } from "./vsm_page_table.js";
 import {
   VSM_GEOMETRY_CONSTANTS_WGSL,
   VSM_TRIANGLE_PAGE_MATH_WGSL,
@@ -115,7 +114,6 @@ export function vsmPreparedRasterShader(
       })
       .join("\n") ?? "";
   const source = /* wgsl */ `${clipDistances ? "enable clip_distances;" : ""}
-${VSM_PAGE_TABLE_WGSL}
 ${vsmGeometryWgsl(attributes.vectors, pageWords)}
 ${VSM_GEOMETRY_CONSTANTS_WGSL}
 @group(0) @binding(0) var<storage, read> prepared: array<VsmPreparedMeshlet>;
@@ -132,6 +130,25 @@ ${VSM_RESIDENT_PULL_WGSL}
 ${hashed ? ALPHA_HASH_WGSL : ""}
 ${VSM_TRIANGLE_PAGE_MATH_WGSL}
 ${clipDistances ? "" : VSM_POLYGON_CLIP_WGSL}
+fn vsm_page_at_rank(meshlet: u32, page_rank: u32) -> u32 {
+  var rank = page_rank;
+  var pairs = records[meshlet].nonempty_pairs;
+  while pairs != 0u {
+    let first_word = firstTrailingBit(pairs) * 2u;
+    let last_word = min(first_word + 2u, ${pageWords}u);
+    for (var word = first_word; word < last_word; word++) {
+      var bits = records[meshlet].bits[word];
+      let count = countOneBits(bits);
+      if rank < count {
+        for (var skip = 0u; skip < rank; skip++) { bits &= bits - 1u; }
+        return word * 32u + firstTrailingBit(bits);
+      }
+      rank -= count;
+    }
+    pairs &= pairs - 1u;
+  }
+  return 0u;
+}
 fn vsm_resolve_incidence(instance: u32, state: vec4u) -> VsmTrianglePage {
   var lo = 0u;
   var hi = state.z;
@@ -143,17 +160,7 @@ fn vsm_resolve_incidence(instance: u32, state: vec4u) -> VsmTrianglePage {
   let local = instance - source_range.begin;
   let triangles = prepared[source_range.meshlet].counts.y;
   let triangle = local % triangles;
-  var rank = local / triangles;
-  let mask = records[source_range.meshlet];
-  var page = 0u;
-  for (var word = 0u; word < ${pageWords}u; word++) {
-    var bits = mask.bits[word];
-    let count = countOneBits(bits);
-    if rank >= count { rank -= count; continue; }
-    for (var skip = 0u; skip < rank; skip++) { bits &= bits - 1u; }
-    page = word * 32u + firstTrailingBit(bits);
-    break;
-  }
+  let page = vsm_page_at_rank(source_range.meshlet, local / triangles);
   let ids = vsm_triangle_ids(source_range.meshlet, triangle);
   return VsmTrianglePage(source_range.meshlet, ids.x | (ids.y << 8u) | (ids.z << 16u), page);
 }
@@ -171,25 +178,23 @@ fn native_visibility_vertex(@builtin(vertex_index) vertex: u32, @builtin(instanc
   if instance >= state.x { return output; }
   let record = vsm_resolve_incidence(instance, state);
   let ids = vec3u(record.triangle & 255u, (record.triangle >> 8u) & 255u, (record.triangle >> 16u) & 255u);
+  let page = allocation.records[record.page];
+  let rect = vsm_page_rect(page);
+  ${clipDistances
+    ? `let light = vsm_light_vertex(record.meshlet, ids[vertex]);
+  output.planes = array<f32, 4>(light.x - rect.x, rect.z - light.x, light.y - rect.y, rect.w - light.y);`
+    : `
   let a = vsm_light_vertex(record.meshlet, ids.x);
   let b = vsm_light_vertex(record.meshlet, ids.y);
   let c = vsm_light_vertex(record.meshlet, ids.z);
-  let page = allocation.records[record.page];
-  let rect = vsm_page_rect(page);
   if !vsm_triangle_page(a.xy, b.xy, c.xy, rect) { return output; }
-  var light: vec3f;
-  ${
-    clipDistances
-      ? `light = array<vec3f, 3>(a, b, c)[vertex];
-  output.planes = array<f32, 4>(light.x - rect.x, rect.z - light.x, light.y - rect.y, rect.w - light.y);`
-      : `let fan = vertex / 3u;
+  let fan = vertex / 3u;
   let polygon = vsm_clip_triangle(a, b, c, rect);
   if polygon.count < 3u || fan + 2u >= polygon.count { return output; }
   let corner = vertex % 3u;
   let point = select(fan + corner, 0u, corner == 0u);
   let bary = polygon.vertices[point];
-  light = a * (1.0 - bary.x - bary.y) + b * bary.x + c * bary.y;`
-  }
+  let light = a * (1.0 - bary.x - bary.y) + b * bary.x + c * bary.y;`}
   output.position = vsm_atlas_position(light, page);
   ${program === null ? "" : "output.record = vec3u(record.meshlet, record.triangle, record.page);"}
   return output;
@@ -235,9 +240,10 @@ struct Fragment { @builtin(position) position: vec4f, @location(0) @interpolate(
 fn native_visibility_fragment(fragment: Fragment) {
   let record = VsmTrianglePage(fragment.record.x, fragment.record.y, fragment.record.z);
   let ids = vec3u(record.triangle & 255u, (record.triangle >> 8u) & 255u, (record.triangle >> 16u) & 255u);
-  let a = vsm_atlas_position(vsm_light_vertex(record.meshlet, ids.x), allocation.records[record.page]);
-  let b = vsm_atlas_position(vsm_light_vertex(record.meshlet, ids.y), allocation.records[record.page]);
-  let c = vsm_atlas_position(vsm_light_vertex(record.meshlet, ids.z), allocation.records[record.page]);
+  let page = allocation.records[record.page];
+  let a = vsm_atlas_position(vsm_light_vertex(record.meshlet, ids.x), page);
+  let b = vsm_atlas_position(vsm_light_vertex(record.meshlet, ids.y), page);
+  let c = vsm_atlas_position(vsm_light_vertex(record.meshlet, ids.z), page);
   let extent = f32(constants.dimensions.w);
   let p = vec2f(fragment.position.x / extent * 2.0 - 1.0, 1.0 - fragment.position.y / extent * 2.0);
   let ab = b.xy - a.xy;

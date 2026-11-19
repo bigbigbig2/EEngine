@@ -142,7 +142,7 @@ test("Opaque directional demand consumes finalized VSM and disappears for transp
   assert.equal(sampling.extent, null);
   assert.ok(sampling.consumers.includes("surface"));
   const directional = plan.facts.find((fact) => fact.product === "opaque-directional");
-  assert.equal(directional?.format, "rgba32float");
+  assert.equal(directional?.format, "rgba16float");
   assert.deepEqual(directional.extent, [1920, 1080]);
   assert.ok(directional.consumers.includes("surface"));
   const transparentOnly = cache.getOrCreate({ ...request, hasOpaqueLit: false, hasTransparency: true });

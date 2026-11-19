@@ -136,7 +136,7 @@ export function nativeSurfaceBindingGroups(materialLayout, profile) {
         });
     }
     if (profile.finalPixel) {
-        geometry.push({ binding: 6, visibility: COMPUTE, storageTexture: { format: "rgba32float", access: "write-only" } }, { binding: 9, visibility: COMPUTE, storageTexture: { format: "rgba32uint", access: "write-only" } });
+        geometry.push({ binding: 6, visibility: COMPUTE, storageTexture: { format: "rg32uint", access: "write-only" } }, { binding: 9, visibility: COMPUTE, storageTexture: { format: "rgba32uint", access: "write-only" } });
     }
     for (let binding = 11; binding < 15; binding++) {
         geometry.push(read(binding));

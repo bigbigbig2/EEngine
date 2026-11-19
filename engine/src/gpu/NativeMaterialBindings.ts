@@ -327,11 +327,8 @@ ${bankTextures.map((texture, slot) => `    case ${slot}u: { return image_texture
         for (const value of [
           mip.width,
           mip.height,
-          mip.gridWidth,
-          mip.base & 0xffff,
-          mip.base >>> 16,
-          mip.origin[0],
-          mip.origin[1],
+          mip.base,
+          mip.origin[0] + mip.origin[1] * 256,
         ]) {
           constant(value);
         }
@@ -349,7 +346,8 @@ ${bankTextures.map((texture, slot) => `    case ${slot}u: { return image_texture
       const leader = footprintGroups.get(footprintKey) ?? index;
       footprintGroups.set(footprintKey, leader);
       footprints.set(index, { leader, metadata: offset + 2, address: samplerClass.value & 15 });
-      primarySample = `native_vt_sample_coord(${table}, ${atlas}, ${atlasSampler}, material_base,
+      const vtSampleFn = isColor ? "native_vt_sample_color_coord" : "native_vt_sample_data_coord";
+      primarySample = `${vtSampleFn}(${table}, ${atlas}, ${atlasSampler}, material_base,
         ${offset + 2}u, u32(${levels}), u32(${tail}),
         ${filter === "linear"}, ${maxAniso.toFixed(1)}, footprint)`;
     }

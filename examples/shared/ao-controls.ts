@@ -6,7 +6,8 @@ export function setupAoControls(
   ui: ExampleControls,
   getRenderer: () => Renderer | undefined,
   onChange: () => void,
-  onDebugViewChange: (view: RenderDebugViewName) => void
+  onDebugViewChange: (view: RenderDebugViewName) => void,
+  preset = AO_DEMO_PRESET
 ) {
   const fields = [
     ["ao-mode", "mode"],
@@ -16,7 +17,7 @@ export function setupAoControls(
     ["ao-power", "finalValuePower"],
   ] as const;
   for (const [key, property] of fields) {
-    ui.set(key, AO_DEMO_PRESET[property]);
+    ui.set(key, preset[property]);
     ui.connect(key, {
       read: () => getRenderer()?.ambientOcclusionSettings[property] ?? ui.draft(key),
       write: (value) => {
@@ -30,7 +31,7 @@ export function setupAoControls(
   function apply(): void {
     const renderer = getRenderer();
     renderer?.setAmbientOcclusionSettings({
-      ...AO_DEMO_PRESET,
+      ...preset,
       enabled: renderer.ambientOcclusionSettings.enabled
     });
   }
@@ -63,7 +64,7 @@ export function setupAoControls(
   }
   ui.onAction("ao-reset", () => {
     ui.set("xegtao", true);
-    getRenderer()?.setAmbientOcclusionSettings(AO_DEMO_PRESET);
+    getRenderer()?.setAmbientOcclusionSettings(preset);
     onChange();
     refresh();
   });

@@ -5,7 +5,7 @@ import {
   mountDevTools,
   type CaptureConditions
 } from "../../engine/src/devtools.ts";
-import { type Renderer, type RendererConfig } from "../../engine/src/index.ts";
+import type { Renderer, RendererConfig, ScreenSpaceReflectionResolution } from "../../engine/src/index.ts";
 
 export const DEMO_CAPTURE_BUDGET = Object.freeze({
   ...DEFAULT_RENDERER_DEVTOOLS_BUDGET,
@@ -276,7 +276,7 @@ export function createDevToolsHost(options: {
       ao?: boolean;
       aoMode?: "performance" | "fast" | "directional" | "reference";
       sssr?: boolean;
-      reflectionResolution?: "low-rate" | "full-rate";
+      reflectionResolution?: ScreenSpaceReflectionResolution;
       temporal?: boolean;
       bloom?: boolean;
       shadows?: boolean;

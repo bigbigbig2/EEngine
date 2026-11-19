@@ -1,4 +1,5 @@
 import { encodeFloat16 } from "../../core/Float16.js";
+import { screenSpaceReflectionRate, type ScreenSpaceReflectionResolution } from "./ScreenSpaceReflectionsSettings.js";
 
 export type SssrProfile = "off" | "base" | "base-coat";
 export type SssrLobeCount = 1 | 2;
@@ -21,6 +22,24 @@ export const SSSR_UNIFORM_BYTES = 544;
  * Exact identity is borrowed from current/previous full Native identity at the mapped pixel. */
 export const SSSR_WORK_SURFACE_BYTES = 24;
 export const SSSR_RAY_BYTES = 8;
+export const SSSR_COUNT_BYTES = 12;
+export const SSSR_TRACE_ARGS_BYTES = 12;
+export const SSSR_MAX_DEPTH_MIPS = 7;
+export const SSSR_PREPARE_ARGS_OFFSET = SSSR_TRACE_ARGS_BYTES * 2 + 4;
+export const SSSR_INDIRECT_ARGS_BYTES = SSSR_PREPARE_ARGS_OFFSET + SSSR_MAX_DEPTH_MIPS * SSSR_TRACE_ARGS_BYTES;
+export const SSSR_INDIRECT_LAYOUT_WGSL = /* wgsl */ `
+struct SssrIndirectGrid {
+  x: u32,
+  y: u32,
+  z: u32,
+}
+struct SssrIndirectWork {
+  trace: SssrIndirectGrid,
+  denoise: SssrIndirectGrid,
+  total_rays: u32,
+  prepare: array<SssrIndirectGrid, ${SSSR_MAX_DEPTH_MIPS}>,
+}
+`;
 export const SSSR_NOISE_BYTES = 819200;
 export const SSSR_SOURCE_REVISION = "c6efa6bf7f2027b3ec94f28578bb5965eabb9e55";
 
@@ -55,7 +74,7 @@ export interface SssrCapacity {
   readonly workWidth: number;
   readonly workHeight: number;
   readonly workPixels: number;
-  readonly rate: 1 | 2;
+  readonly rate: 1 | 2 | 4;
   readonly tilesX: number;
   readonly tilesY: number;
   readonly tiles: number;
@@ -91,7 +110,7 @@ export function planSssrCapacity(
   debug = false,
   lobeCount: SssrLobeCount = 2,
   signalCapture = false,
-  reflectionResolution: "low-rate" | "full-rate" = "low-rate"
+  reflectionResolution: ScreenSpaceReflectionResolution = "low-rate"
 ): SssrCapacity {
   if (
     ![width, height].every(
@@ -104,10 +123,7 @@ export function planSssrCapacity(
     throw new RangeError("SSSR requires one or two independent lobes");
   }
   const pixels = width * height;
-  if (reflectionResolution !== "low-rate" && reflectionResolution !== "full-rate") {
-    throw new RangeError("SSSR requires an explicit fixed resolution");
-  }
-  const rate = reflectionResolution === "low-rate" ? 2 : 1;
+  const rate = screenSpaceReflectionRate(reflectionResolution);
   const workWidth = Math.ceil(width / rate);
   const workHeight = Math.ceil(height / rate);
   const workPixels = workWidth * workHeight;
@@ -125,11 +141,12 @@ export function planSssrCapacity(
     throw new RangeError("SSSR full receiver/ray identity exceeds storage binding capacity");
   }
   const groupLimit = limits.maxComputeWorkgroupsPerDimension;
-  if (tilesX > groupLimit || tilesY > groupLimit || Math.ceil(pixels / 64) > groupLimit * groupLimit) {
+  if (Math.ceil(width / 8) > groupLimit || Math.ceil(height / 8) > groupLimit ||
+      Math.ceil(workPixels / 64) > groupLimit * groupLimit || groupLimit < 16) {
     throw new RangeError("SSSR dispatch exceeds two-dimensional capacity");
   }
   if (
-    limits.maxStorageTexturesPerShaderStage < 2 ||
+    limits.maxStorageTexturesPerShaderStage < 4 ||
     limits.maxStorageBuffersPerShaderStage < 7 ||
     limits.maxSampledTexturesPerShaderStage < 10 ||
     limits.maxComputeWorkgroupStorageSize < 1600 ||
@@ -140,10 +157,10 @@ export function planSssrCapacity(
     limits.maxTextureDimension2D < 128
   ) {
     throw new RangeError(
-      "SSSR complete profile requires two storage textures, seven buffers, ten sampled textures and 1600 B shared memory"
+      "SSSR complete profile requires four storage textures, seven buffers, ten sampled textures and 1600 B shared memory"
     );
   }
-  const mipCount = Math.min(7, Math.floor(Math.log2(Math.max(width, height))) + 1);
+  const mipCount = Math.min(SSSR_MAX_DEPTH_MIPS, Math.floor(Math.log2(Math.max(width, height))) + 1);
   let depthBytes = mipCount === 1 ? 4 : 0;
   for (let mip = 1; mip < mipCount; mip++) {
     depthBytes += 4 * Math.max(1, width >> mip) * Math.max(1, height >> mip);
@@ -157,7 +174,7 @@ export function planSssrCapacity(
     depthBytes +
     SSSR_NOISE_BYTES +
     SSSR_UNIFORM_BYTES * lobeCount +
-    20;
+    SSSR_COUNT_BYTES + SSSR_INDIRECT_ARGS_BYTES;
   const activeBytes =
     ownedBytes + receiverBytes + (debug ? 4 * pixels : 0) + (signalCapture ? 8 * workPixels : 0);
   if (activeBytes > resolveSssrMemorySettings(memory).maxBytes) {
@@ -266,6 +283,10 @@ fn sssr_receiver_guide(index: u32, lobe: u32) -> vec4f {
   let offset = lobe * frame.dimensions.x * frame.dimensions.y * 2u + index * 2u;
   return sssr_unpack4(receivers[offset], receivers[offset + 1u]);
 }
+fn sssr_receiver_alpha(index: u32, lobe: u32) -> f32 {
+  let offset = lobe * frame.dimensions.x * frame.dimensions.y * 2u + index * 2u + 1u;
+  return unpack2x16float(receivers[offset]).y;
+}
 fn sssr_receiver_flags(index: u32) -> u32 {
   let offset = (u32(frame.physical.z) + 1u) * frame.dimensions.x * frame.dimensions.y * 2u + index * 2u + 1u;
   return u32(unpack2x16float(receivers[offset]).y);
@@ -288,10 +309,12 @@ fn sssr_write_receiver(index: u32, base: vec4f, coat: vec4f, response: vec4f, ba
       : ""
   }
   let response_offset = pixels * ${lobes * 2}u + offset;
-  reflection_receivers[response_offset] = pack2x16float(response.xy);
-  reflection_receivers[response_offset + 1u] = pack2x16float(response.zw);
   let baseline_offset = response_offset + pixels * 2u;
-  reflection_receivers[baseline_offset] = pack2x16float(baseline.xy);
+  if ((u32(baseline.w) & 6u) != 0u) {
+    reflection_receivers[response_offset] = pack2x16float(response.xy);
+    reflection_receivers[response_offset + 1u] = pack2x16float(response.zw);
+    reflection_receivers[baseline_offset] = pack2x16float(baseline.xy);
+  }
   reflection_receivers[baseline_offset + 1u] = pack2x16float(baseline.zw);
 }
 `;

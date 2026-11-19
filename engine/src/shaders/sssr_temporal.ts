@@ -1,16 +1,18 @@
 import { SSSR_COMMON_WGSL } from "./sssr_common.js";
+import { TEMPORAL_SEED_CODEC_WGSL } from "../gpu/FinalPixelAbi.js";
 
 // V4 local fixed-cost temporal algorithm. AMD's surface/virtual-hit candidates,
 // geometry-first qualification and exposure contract are retained as principles;
 // this is not the retired FidelityFX Reflections Denoiser profile.
 export const SSSR_TEMPORAL_WGSL = /* wgsl */ `
 ${SSSR_COMMON_WGSL}
+${TEMPORAL_SEED_CODEC_WGSL}
 @group(1) @binding(0) var raw: texture_2d<f32>;
 @group(1) @binding(1) var history_signal: texture_2d<f32>;
 @group(1) @binding(2) var history_statistics: texture_2d<f32>;
 @group(1) @binding(3) var<storage, read> history_surface: array<SssrWorkSurface>;
 @group(1) @binding(4) var ray_length: texture_2d<f32>;
-@group(1) @binding(5) var temporal_seed: texture_2d<f32>;
+@group(1) @binding(5) var temporal_seed: texture_2d<u32>;
 @group(1) @binding(6) var temporal_response: texture_2d<f32>;
 @group(1) @binding(7) var previous_identity: texture_2d<u32>;
 @group(1) @binding(8) var temporal: texture_storage_2d<rgba16float, write>;
@@ -117,9 +119,9 @@ fn main(@builtin(global_invocation_id) id: vec3u,
     stats = vec4f(1.0, 1.0, moment, moment * moment);
     reason = select(2u, 3u, reset);
     if (frame.state.z != 0u && !disoccluded && !reset) {
-      let seed = textureLoad(temporal_seed, full_pixel, 0);
-      let expected_depth = seed.z;
-      let surface_uv = uv - seed.xy;
+      let seed = unpack_temporal_seed(textureLoad(temporal_seed, full_pixel, 0).xy);
+      let expected_depth = seed.expected_depth;
+      let surface_uv = uv - seed.motion;
       let surface_history = candidate(surface_uv, surface, guide, expected_depth);
       var hit_history: Candidate;
       let distance = textureLoad(ray_length, pixel, 0).x;

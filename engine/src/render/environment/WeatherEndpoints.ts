@@ -91,8 +91,7 @@ fn integrate(@builtin(global_invocation_id) id: vec3u, @builtin(local_invocation
       depth: GPUTextureView;
       luminance: GPUTextureView;
       transmission: GPUTextureView;
-      outputLuminance: GPUTextureView;
-      outputTransmission: GPUTextureView;
+      output: GPUTextureView;
       selection: CloudSelection;
       parameters: GPUBuffer;
       table: GPUBuffer;
@@ -116,8 +115,7 @@ fn integrate(@builtin(global_invocation_id) id: vec3u, @builtin(local_invocation
       { binding: 1, resource: input.depth },
       { binding: 2, resource: input.luminance },
       { binding: 3, resource: input.transmission },
-      { binding: 4, resource: input.outputLuminance },
-      { binding: 5, resource: input.outputTransmission },
+      { binding: 4, resource: input.output },
       { binding: 6, resource: { buffer: queue } },
       { binding: 7, resource: { buffer: indirect } },
       ...cloudEntries(input.selection, 8),
@@ -128,9 +126,9 @@ fn integrate(@builtin(global_invocation_id) id: vec3u, @builtin(local_invocation
       { binding: 30, resource: { buffer: input.prefix } }
     ];
     const bindings = [
-      [0, 1, 2, 3, 4, 5, 6, 8, 28, 34],
+      [0, 1, 2, 3, 4, 6, 8, 28, 34],
       [6, 7],
-      [0, 1, 4, 5, 6, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 28, 29, 30, 31, 34]
+      [0, 1, 4, 6, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 28, 29, 30, 31, 34]
     ];
     for (let index = 0; index < this.stages.length; index++) {
       const diagnostic = command.diagnostics?.weatherCounterBuffer && index !== 1;

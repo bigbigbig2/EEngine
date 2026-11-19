@@ -135,6 +135,7 @@ export class VisibilityFeature {
     });
     pass.read(inputs.camera);
     pass.read(inputs.instances);
+    pass.read(inputs.frameInstances);
     pass.read(inputs.allocation);
     for (const source of inputs.geometrySources) {
       pass.read(source);
@@ -147,7 +148,7 @@ export class VisibilityFeature {
     }
     return {
       meshletWork: pass.write(inputs.meshletWork),
-      frameInstances: pass.write(inputs.frameInstances),
+      frameInstances: inputs.frameInstances,
       meshletBounds: pass.write(inputs.meshletBounds)
     };
   }

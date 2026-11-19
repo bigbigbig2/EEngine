@@ -58,7 +58,7 @@ verifies:
 
 普通glTF、GLB Catalog与Offline共用`gltfTextureSourceIndex`：Basis→WebP→普通source，已声明的优先source非法则拒绝。Offline新增对既有受限KTX2 canonical importer的复用，注入本地资源读取、保持decoder hash/容量校验和作者mips；PNG/JPEG/WebP仍用Sharp。不是direct BC网络传输或任意KTX支持。以上源码与必要检查详见[Offline执行§16](../implementation/eengine-offline-asset-compiler-execution-2026-11.md#p0-2-results)。此前hello修复记录不证明当前磁盘快照已重Cook；P0-1只读现存快照仍测得6,990,505B常量exact项，需重新生成/后续DCE，不能把历史改动与该快照重复计作节省。
 
-`VirtualTextureResidency`唯一拥有页表、format atlas、protected tail、主/query需求、父级闭包、pending、victim/eviction/rescue及mapping/退休；`VirtualTextureFeedback`保留延迟wanted/used/union和overflow恢复。新图片lease经GPU装配/编码进入真实slot/layer，不再下载最终BC+Zstd纹理页。VT同源尾层和普通exact plane沿现有材质publication接线；全部实际组合语义留最终集成验证，不据源码接线宣称画面通过。
+`VirtualTextureResidency`唯一拥有页表、format atlas、protected tail、主/query需求、父级闭包、pending、victim/eviction/rescue及mapping/退休；`VirtualTextureFeedback`保留延迟wanted/used/union和overflow恢复。V5 Cooked VT 的 BC/R8 页由 worker 解压，owner 用独占 lease 复制到物理 atlas；V6 M4 的初始尾页和流式细页共用同行连续段上传，copy 不跨 texture/layer/行/空槽，页表仍在所有相关 texel 后发布，原逐页预算与优先级保留。见 [M4 验证](../implementation/eengine-v6-m4-vt-vsm-locality-execution-2026-11.md)。
 
 ## 退休与交付边界
 

@@ -16,6 +16,7 @@ import { NATIVE_ENVIRONMENT_SAMPLE_WGSL } from "../../shaders/native_environment
 import type { EnvironmentSource } from "../environment/PhysicalEnvironmentState.js";
 import { NATIVE_LAYERED_OIT_WGSL } from "../../shaders/native_transparency.js";
 import { WeatherEndpoints } from "../environment/WeatherEndpoints.js";
+import { WEATHER_ENDPOINT_ABI_WGSL, WEATHER_ENDPOINT_FORMAT } from "../../shaders/weather_endpoint_abi.js";
 
 /** One output writer; existing atmosphere and octahedral kernels are reused.
  * 8x8 independent pixels, sequential image reads/writes, no atomics/barriers. */
@@ -40,8 +41,8 @@ ${physical ? ATMOSPHERE_RUNTIME_WGSL + atmosphereSunWgsl(true) : ""}
 ${
   clouds
     ? `${cloudBindingsWgsl(0, 21, true)}
-@group(0) @binding(37) var endpoint_l: texture_2d<f32>;
-@group(0) @binding(38) var endpoint_t: texture_2d<f32>;
+${WEATHER_ENDPOINT_ABI_WGSL}
+@group(0) @binding(37) var opaque_endpoint: texture_2d<u32>;
 struct CloudViewParameters { size: vec4u, origin: vec4f, }
 @group(0) @binding(28) var<uniform> cloud_view: CloudViewParameters;
 @group(0) @binding(19) var cloud_l:texture_2d<f32>;
@@ -158,9 +159,11 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
     clouds
       ? `
   let cloud_pixel = clamp(pixel / i32(cloud_view.size.w), vec2i(0), vec2i(textureDimensions(cloud_l)) - 1);
-  var optical_l = textureLoad(cloud_l, cloud_pixel, 0);
-  var optical_endpoint = textureLoad(cloud_t, cloud_pixel, 0);
+  var optical_l = vec4f(0.0);
+  var optical_t = vec3f(1.0);
   if z == 0.0 {
+    optical_l = textureLoad(cloud_l, cloud_pixel, 0);
+    optical_t = textureLoad(cloud_t, cloud_pixel, 0).rgb;
     let position = (vec2f(id.xy) + .5) / f32(cloud_view.size.w) - .5;
     let base = vec2i(floor(position));
     let fraction = fract(position);
@@ -181,15 +184,14 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
     }
     if weights > 0.0 {
       optical_l = vec4f(sum_l / weights, optical_l.a);
-      optical_endpoint = vec4f(sum_t / weights, 0.0);
+      optical_t = sum_t / weights;
     }
   }
-  let optical_t = optical_endpoint.rgb;
   if z > 0.0 {
-    let point=camera.view_projection_matrix_inverse*vec4f(ndc,z,1.0);
-    let distance=length(point.xyz/point.w-origin)*environment.world_to_unit;
-    let transport = CloudOptics(textureLoad(endpoint_l, pixel, 0).rgb, textureLoad(endpoint_t, pixel, 0).rgb);
-    result=eengine_apply_optical_transport(color.rgb,transport.luminance*exposure,transport.transmittance);
+    let endpoint = textureLoad(opaque_endpoint, pixel, 0);
+    optical_t = weather_endpoint_transmittance(endpoint);
+    result = eengine_apply_optical_transport(color.rgb,
+      weather_endpoint_luminance(endpoint) * exposure, optical_t);
   } else if settings.x==1.0 {
     let start=cloud_planet(origin,cloud_parameters);
 
@@ -363,8 +365,7 @@ export class EnvironmentResolvePass {
         texture(20, "float"),
         ...cloudLayoutEntries(21, 4, true),
         buffer(28, "uniform"),
-        texture(37, "unfilterable-float"),
-        texture(38, "unfilterable-float")
+        texture(37, "uint")
       );
     }
     if (masks) {
@@ -445,15 +446,23 @@ export class EnvironmentResolvePass {
     }
   ): ResourceId {
     const physical = input.environment !== undefined;
-    let endpointLuminance: ResourceId | undefined;
-    let endpointTransmission: ResourceId | undefined;
+    let opaqueEndpoint: ResourceId | undefined;
     if (input.clouds) {
-      const queueBytes = 32 + input.width * input.height * 4;
+      const { width, height } = input;
+      const limits = this.device.limits;
+      const queueBytes = 32 + width * height * 4;
+      const rayGroups = Math.ceil((width * height) / 64);
       if (
+        ![width, height].every((extent) =>
+          Number.isSafeInteger(extent) && extent > 0 && extent <= limits.maxTextureDimension2D &&
+          Math.ceil(extent / 8) <= limits.maxComputeWorkgroupsPerDimension
+        ) ||
         !Number.isSafeInteger(queueBytes) ||
-        queueBytes > this.device.limits.maxStorageBufferBindingSize ||
-        queueBytes > this.device.limits.maxBufferSize ||
-        this.device.limits.maxStorageTexturesPerShaderStage < 2
+        width * height > 0xffffffff - 63 ||
+        queueBytes > limits.maxStorageBufferBindingSize ||
+        queueBytes > limits.maxBufferSize ||
+        Math.min(65535, rayGroups) > limits.maxComputeWorkgroupsPerDimension ||
+        Math.ceil(rayGroups / 65535) > limits.maxComputeWorkgroupsPerDimension
       ) {
         throw new RangeError("Complete weather endpoint working set exceeds negotiated capacity");
       }
@@ -465,8 +474,7 @@ export class EnvironmentResolvePass {
           depth: resolveTextureView(resources.get(data.depth)),
           luminance: resolveTextureView(resources.get(data.clouds!.luminance)),
           transmission: resolveTextureView(resources.get(data.clouds!.transmission)),
-          outputLuminance: resolveTextureView(resources.get(endpointLuminance!)),
-          outputTransmission: resolveTextureView(resources.get(endpointTransmission!)),
+          output: resolveTextureView(resources.get(opaqueEndpoint!)),
           selection: data.clouds!.selection,
           parameters: resources.get(data.clouds!.parameters) as GPUBuffer,
           table: resources.get(data.clouds!.table) as GPUBuffer,
@@ -477,19 +485,15 @@ export class EnvironmentResolvePass {
           sampler: this.sampler
         });
       });
-      const product = (name: string) =>
-        endpoint.create(name, {
-          kind: "transient_texture",
-          width: input.width,
-          height: input.height,
-          format: "rgba32float",
-          domain: "internal-full",
-          usage: GPUTextureUsage.STORAGE_BINDING | GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_SRC
-        });
-      endpointLuminance = product("Weather/opaque endpoint luminance");
-      endpointTransmission = product("Weather/opaque endpoint transmission");
-      endpoint.write(endpointLuminance);
-      endpoint.write(endpointTransmission);
+      opaqueEndpoint = endpoint.create("Weather/opaque endpoint optics", {
+        kind: "transient_texture",
+        width: input.width,
+        height: input.height,
+        format: WEATHER_ENDPOINT_FORMAT,
+        domain: "internal-full",
+        usage: GPUTextureUsage.STORAGE_BINDING | GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_SRC
+      });
+      endpoint.write(opaqueEndpoint);
       for (const id of [
         input.camera,
         input.depth,
@@ -549,8 +553,7 @@ export class EnvironmentResolvePass {
           { binding: 28, resource: { buffer: resources.get(data.clouds.parameters) as GPUBuffer } },
           { binding: 19, resource: resolveTextureView(resources.get(data.clouds.luminance)) },
           { binding: 20, resource: resolveTextureView(resources.get(data.clouds.transmission)) },
-          { binding: 37, resource: resolveTextureView(resources.get(endpointLuminance!)) },
-          { binding: 38, resource: resolveTextureView(resources.get(endpointTransmission!)) }
+          { binding: 37, resource: resolveTextureView(resources.get(opaqueEndpoint!)) }
         );
       if (data.oit) {
         entries.push(
@@ -615,8 +618,7 @@ export class EnvironmentResolvePass {
       input.oit?.nearColor,
       input.oit?.layers,
       input.temporal?.opaque,
-      endpointLuminance,
-      endpointTransmission
+      opaqueEndpoint
     ]) {
       if (resource !== undefined) {
         node.read(resource);

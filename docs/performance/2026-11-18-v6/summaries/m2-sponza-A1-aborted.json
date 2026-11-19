@@ -1,0 +1,79 @@
+{
+  "schemaVersion": 1,
+  "device": {
+    "vendor": "nvidia",
+    "architecture": "turing",
+    "device": "",
+    "description": "",
+    "isFallbackAdapter": false
+  },
+  "target": "GTX 1650 Ti",
+  "targetMatched": true,
+  "scene": "sponza",
+  "failure": null,
+  "aggregate": {
+    "normal": {
+      "accepted": 0,
+      "gpuSamples": 0,
+      "completeGpuSamples": 0,
+      "cpuAcceptedRenderMs": {
+        "n": 0,
+        "p50": null,
+        "p95": null,
+        "mean": null
+      },
+      "submitIntervalMs": {
+        "n": 0,
+        "p50": null,
+        "p95": null,
+        "mean": null
+      },
+      "gpuCommandSpanMs": {
+        "n": 0,
+        "p50": null,
+        "p95": null,
+        "mean": null
+      },
+      "gpuProductionUnionMs": {
+        "n": 0,
+        "p50": null,
+        "p95": null,
+        "mean": null
+      },
+      "graphBytes": null
+    },
+    "timestamp": {
+      "accepted": 0,
+      "gpuSamples": 0,
+      "completeGpuSamples": 0,
+      "cpuAcceptedRenderMs": {
+        "n": 0,
+        "p50": null,
+        "p95": null,
+        "mean": null
+      },
+      "submitIntervalMs": {
+        "n": 0,
+        "p50": null,
+        "p95": null,
+        "mean": null
+      },
+      "gpuCommandSpanMs": {
+        "n": 0,
+        "p50": null,
+        "p95": null,
+        "mean": null
+      },
+      "gpuProductionUnionMs": {
+        "n": 0,
+        "p50": null,
+        "p95": null,
+        "mean": null
+      },
+      "graphBytes": null
+    }
+  },
+  "windows": [],
+  "errors": [],
+  "qualification": "not qualified for requested target"
+}

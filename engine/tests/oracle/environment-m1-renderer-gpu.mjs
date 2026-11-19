@@ -181,7 +181,8 @@ export async function runEnvironmentM1RendererGpu() {
     const world = renderer.worldStates.get(scene),
       ibl = world.physical.ibl;
     assert.equal(ibl.pending.length, 0);
-    assert.ok(ibl.cached.length >= 2 && ibl.cached.length <= 4, "two completed scoped probes");
+    assert.equal(ibl.evidence.scopes, 2, "two completed View scopes");
+    assert.ok(ibl.cached.length >= 1 && ibl.cached.length <= 4, "shared quantized clear-sky probe");
     await capture("geometry-physical", await read(resized), resized.width, resized.height);
     let reflectionHits = 0;
     for (const state of renderer.viewStates.values()) {
@@ -251,7 +252,7 @@ export async function runEnvironmentM1RendererGpu() {
     await draw();
     renderer.fsr3_enabled = true;
     await draw(2);
-    assert.ok(renderer.mainFrameGraphEvidence().program.stages.includes("fsr3"));
+    assert.ok(renderer.mainFrameGraphEvidence().program.stages.includes("native-taa"));
     // A new device epoch reconstructs owners without old GPU handles.
     renderer.device.destroy();
     await new Promise((resolve) => setTimeout(resolve, 20));

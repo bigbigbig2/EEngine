@@ -1,3 +1,5 @@
+import { VSM_PAGE_WORK_WGSL } from "./GpuVsmAdmissionAbi.js";
+
 /** Bounded frame-local source chunks; no persistent geometry cache. */
 export const VSM_SOURCE_VERTICES = 256;
 export const VSM_SOURCE_TRIANGLES = 128;
@@ -90,7 +92,7 @@ struct VsmPreparedMeshlet {
   descriptor_slot: u32,
 }
 struct VsmSourcePages {
-  end: u32,
+  nonempty_pairs: u32,
   bits: array<u32, ${pageWords}>,
 }
 struct VsmSourceRange {
@@ -111,13 +113,6 @@ struct VsmChunkSettings {
   source_payload: vec4u,
   control: vec4u,
 }
-struct VsmPageWork {
-  virtual_page: u32, slot: u32, priority: u32, generation: u32,
-  flags: u32, fallback_mip: u32, world: vec2i,
-}
-struct VsmAllocation {
-  attempted: u32, written: u32, overflow: u32, generation: u32,
-  records: array<VsmPageWork>,
-}
+${VSM_PAGE_WORK_WGSL}
 `;
 }

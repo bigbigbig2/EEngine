@@ -3,7 +3,7 @@ import { GPU_TEXTURE_CLAMPED_SAMPLE_WGSL } from "../../.test-dist/gpu/GpuTexture
 
 /** Independent logical texel oracle. R8 isolates sampling math from lossy BC;
  * production BC/normal consumption is checked by the residency oracle. */
-export async function checkLogicalImageSampling(device, { maximumLod, aligned = false } = {}) {
+export async function checkLogicalImageSampling(device, { maximumLod, aligned = false, hardwareInterior = false } = {}) {
   const logical = aligned ? [8, 8] : [7, 5];
   const texture = device.createTexture({ size: [8, 8], mipLevelCount: 3, format: "r8unorm",
     usage: GPUTextureUsage.COPY_DST | GPUTextureUsage.TEXTURE_BINDING });
@@ -52,7 +52,7 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
   let a = cases[id.x * 2u];
   let b = cases[id.x * 2u + 1u];
   output[id.x] = image_texture_sample${maximumLod === undefined ? "" : "_capped"}(image, filtering, 1u, u32(b.z) | 224u,
-    a.xy, 0, a.zw, b.xy, vec2f(${logical[0]}.0, ${logical[1]}.0), 1.0${maximumLod === undefined ? "" : `, ${Number(maximumLod).toFixed(8)}`}).r;
+    a.xy, 0, a.zw, b.xy, vec2f(${logical[0]}.0, ${logical[1]}.0), ${hardwareInterior ? "8.0" : "1.0"}${maximumLod === undefined ? "" : `, ${Number(maximumLod).toFixed(8)}`}).r;
 }` });
     const pipeline = await device.createComputePipelineAsync({ layout: "auto", compute: { module, entryPoint: "main" } });
     const group = device.createBindGroup({ layout: pipeline.getBindGroupLayout(0), entries: [
@@ -90,13 +90,15 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
         : levelValue(c, Math.round(lod));
       const error = Math.abs(actual[index] - expected);
       maxError = Math.max(maxError, error);
-      if (!(error < (aligned ? 1 / 255 : 0.00002))) {
+      if (!(error < (aligned || hardwareInterior ? 1 / 255 : 0.00002))) {
         throw new Error(JSON.stringify({ index, c, maximumLod, actual: actual[index], expected, error }));
       }
     });
     readback.unmap();
-    return { cases: cases.length, maxError, addressPairs: 9, maximumLod, aligned,
-      scope: aligned ? "constant mip signals / hardware sampler ceiling" : "independent logical nearest/bilinear/trilinear oracle" };
+    return { cases: cases.length, maxError, addressPairs: 9, maximumLod, aligned, hardwareInterior,
+      scope: aligned ? "constant mip signals / hardware sampler ceiling" : hardwareInterior
+        ? "padded hardware interior against logical reference within one R8 code"
+        : "independent logical nearest/bilinear/trilinear oracle" };
   } finally {
     texture.destroy(); input.destroy(); output.destroy(); readback.destroy();
   }

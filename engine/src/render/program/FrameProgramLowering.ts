@@ -5,7 +5,7 @@ import { PHYSICAL_LIGHTING_DIAGNOSTICS } from "../environment/PhysicalEnvironmen
 import { AO_PROFILES } from "../ao/AmbientOcclusionSettings.js";
 import { beginNativeRenderPass } from "../../devtools/NativeScopes.js";
 import { isSssrProfile, sssrReceiverStride } from "../reflections/SssrAbi.js";
-import { screenSpaceReflectionsMaxAlpha } from "../reflections/ScreenSpaceReflectionsSettings.js";
+import { screenSpaceReflectionRate, screenSpaceReflectionsMaxAlpha } from "../reflections/ScreenSpaceReflectionsSettings.js";
 import {
   isSssrDebug,
   sssrDiagnosticMode,
@@ -42,7 +42,12 @@ import type { VsmAtlasRasterPass } from "../vsm/VsmAtlasRasterPass.js";
 import type { VsmInvalidationPass } from "../vsm/VsmInvalidationPass.js";
 import type { VsmAllocationFrame } from "../vsm/VsmResidency.js";
 import type { EmptyFrameBindings, FrameProgramBindings, SceneFrameBindings } from "./FrameProgramBindings.js";
-import { frameTemporalPolicy, type FrameProgram, type FrameProduct } from "./FrameProgram.js";
+import {
+  frameTemporalPolicy,
+  frameUsesInlineTemporalClassification,
+  type FrameProgram,
+  type FrameProduct
+} from "./FrameProgram.js";
 import { counterByteOffset } from "../../debug/GpuFrameCounters.js";
 
 export type FrameProgramOwners = Readonly<{
@@ -261,20 +266,20 @@ function compileSceneGraph(
   );
   const transparentGeometryResources = request.hasTransparency
     ? ["completion", "instances", "residentClusters", "bank0", "bank1", "bank2", "bank3"].map((name, index) =>
-        graph.import_resource(
-          `Transparency/receiver ${name}`,
-          { kind: "imported" },
-          bind(`transparent-receiver-${name}`, (bindings) => {
-            const execution = bindings.job.prepared.execution.transparent!;
-            return index === 0
-              ? execution.refs
-              : index === 1
-                ? execution.instances
-                : index === 2
-                  ? execution.resident
-                  : bindings.runtime.virtualGeometry!.banks[index - 3]!;
-          })
-        )
+        index === 1
+          ? result.frame.frameInstances
+          : graph.import_resource(
+              `Transparency/receiver ${name}`,
+              { kind: "imported" },
+              bind(`transparent-receiver-${name}`, (bindings) => {
+                const execution = bindings.job.prepared.execution.transparent!;
+                return index === 0
+                  ? execution.refs
+                  : index === 2
+                    ? execution.resident
+                    : bindings.runtime.virtualGeometry!.banks[index - 3]!;
+              })
+            )
       )
     : [];
   const lightingFrame = initial.finalPixelLighting;
@@ -345,6 +350,9 @@ function compileSceneGraph(
           instances,
           activeSlots,
           instanceCount: bindings.runtime.instanceCount,
+          firstView: bindings.vsmFirstView,
+          deferReceiverDepth: !request.fog && !request.hasTransparency && !bindings.vsmAccumulateViews &&
+            (request.debugView === undefined || request.debugView === RenderDebugViewValue.None),
           contentVersion
         }))
       )
@@ -532,15 +540,6 @@ function compileSceneGraph(
         return shadow.execution.refs;
       })
     );
-    const shadowInstances = graph.import_resource(
-      "shadow-frame-instances",
-      { kind: "imported" },
-      bind("shadow-frame-instances", (bindings) => {
-        const shadow = bindings.job.prepared.shadowGeometry;
-        if (!shadow) throw new Error("VSM requires Shadow Geometry instance publication");
-        return shadow.execution.instances;
-      })
-    );
     const shadow = graph.withStage("vsm", "visibility", () =>
       owners.visibility.addShadowToGraph(
         graph,
@@ -555,7 +554,7 @@ function compileSceneGraph(
             { kind: "imported" },
             bind("shadow-meshlet-bounds", (bindings) => bindings.job.prepared.shadowGeometry!.bounds.records)
           ),
-          frameInstances: shadowInstances,
+          frameInstances: result.frame.frameInstances,
           productHeap: virtualMetadata,
           productBanks: virtualBanks,
           geometrySources: [
@@ -1081,7 +1080,8 @@ function compileSceneGraph(
   }
   const nativeLightingEntries = (
     frame: SceneFrameBindings,
-    resources: { get(id: ResourceId): unknown }
+    resources: { get(id: ResourceId): unknown },
+    options?: { readonly includeAo?: boolean }
   ): GPUBindGroupEntry[] => {
     const entries: GPUBindGroupEntry[] = [];
     if (request.kind !== "scene") {
@@ -1117,7 +1117,7 @@ function compileSceneGraph(
                     : frame.environment!.ibl!.sampler
               }
             ]),
-        ...(directionalAo === undefined
+        ...(directionalAo === undefined || options?.includeAo === false
           ? []
           : [{ binding: 11, resource: resolveTextureView(resources.get(directionalAo)) }]),
         ...owners.surface.neutralLightingEntries.map((entry) => {
@@ -1193,6 +1193,7 @@ function compileSceneGraph(
         visibility: texture(result.frame.visibilityKey),
         depth: frame.depth.gpu_texture,
         reactive: texture(reactive),
+        temporalActive: frameTemporalPolicy(request) !== "bypass",
         temporal: {
           seed: texture(seed),
           identity: texture(identity),
@@ -1208,25 +1209,35 @@ function compileSceneGraph(
   };
   if (plan.products.includes("opaque-directional")) {
     let directionalSettings = -1;
+    const directionalValues = new ArrayBuffer(96);
+    const directionalUints = new Uint32Array(directionalValues);
+    const directionalFloats = new Float32Array(directionalValues);
     const producer = graph.withStage("surface", "OpaqueDirectionalLight", () =>
       graph.add("Opaque directional/position-only resolve", nativeFrame, (data, resources, context) => {
         const frame = data.bindings;
         const settings = resources.get(directionalSettings) as GPUBuffer;
-        const values = new ArrayBuffer(96);
-        new Uint32Array(values).set([
-          request.internalWidth, request.internalHeight, frame.frameIndex,
-          PHYSICAL_LIGHTING_DIAGNOSTICS[frame.view.environment.scene.physical_environment.lightingDiagnostic]
-        ]);
-        new Float32Array(values).set([
-          frame.camera.worldMatrix[12]!, frame.camera.worldMatrix[13]!, frame.camera.worldMatrix[14]!
-        ], 4);
+        directionalUints[0] = request.internalWidth;
+        directionalUints[1] = request.internalHeight;
+        directionalUints[2] = frame.frameIndex;
+        directionalUints[3] =
+          PHYSICAL_LIGHTING_DIAGNOSTICS[frame.view.environment.scene.physical_environment.lightingDiagnostic];
+        directionalFloats[4] = frame.camera.worldMatrix[12]!;
+        directionalFloats[5] = frame.camera.worldMatrix[13]!;
+        directionalFloats[6] = frame.camera.worldMatrix[14]!;
+        directionalFloats[7] = 0;
         const command = context.encoder as GPUCommandContext;
-        command.device.queue.writeBuffer(settings, 0, values);
+        command.device.queue.writeBuffer(settings, 0, directionalValues);
         const output = resources.get(directional!) as GPUTexture & { gpu_texture?: GPUTexture };
         const visibility = resources.get(result.frame.visibilityKey) as GPUTexture & { gpu_texture?: GPUTexture };
         const publication = frame.runtime.nativeMaterials!.publication;
-        const profile = publication.bins.map((bin) => publication.descriptor(bin.programIndex).opaqueDirectional)
-          .find((candidate) => candidate !== undefined);
+        let profile: NonNullable<import("../../gpu/AppearanceProgramRegistry.js").AppearanceProgramDescriptor["opaqueDirectional"]> | undefined;
+        for (let index = 0; index < publication.bins.length; index++) {
+          const candidate = publication.descriptor(publication.bins[index]!.programIndex).opaqueDirectional;
+          if (candidate !== undefined) {
+            profile = candidate;
+            break;
+          }
+        }
         if (!profile) {
           throw new Error("Opaque directional demand requires a complete native publication profile");
         }
@@ -1259,7 +1270,7 @@ function compileSceneGraph(
       kind: "transient_texture",
       width: request.internalWidth,
       height: request.internalHeight,
-      format: "rgba32float",
+      format: "rgba16float",
       domain: "internal-full",
       usage: GPUTextureUsage.STORAGE_BINDING | GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_SRC
     });
@@ -1358,6 +1369,7 @@ function compileSceneGraph(
   seed = native.write(tileSeed);
   identity = native.write(tileIdentity);
   const temporalPolicy = frameTemporalPolicy(request);
+  const inlineTemporalClassify = frameUsesInlineTemporalClassification(request);
   const temporalDebug =
     request.debugView === RenderDebugViewValue.Velocity ||
     request.debugView === RenderDebugViewValue.HistoryValidity ||
@@ -1373,7 +1385,7 @@ function compileSceneGraph(
         )
       : undefined;
   const temporalMask =
-    temporalPolicy !== "bypass" || temporalDebug
+    (temporalPolicy !== "bypass" && !inlineTemporalClassify) || temporalDebug
       ? graph.withStage("temporal-classification", "temporalSeed", () =>
           owners.temporalSeed.addClassification(
             graph,
@@ -1523,10 +1535,11 @@ function compileSceneGraph(
       sssrSignalCaptureMode(request.debugView) !== undefined &&
       !(request.reflectionProfile === "base" && request.reflectionDebugLobe === 1)
     ) {
+      const rate = screenSpaceReflectionRate(request.reflectionResolution ?? "low-rate");
       reflectionCapture = reflectionPass.create("SSSR/selected signal capture", {
         kind: "transient_texture",
-        width: Math.ceil(request.internalWidth / (request.reflectionResolution === "full-rate" ? 1 : 2)),
-        height: Math.ceil(request.internalHeight / (request.reflectionResolution === "full-rate" ? 1 : 2)),
+        width: Math.ceil(request.internalWidth / rate),
+        height: Math.ceil(request.internalHeight / rate),
         format: "rgba16float",
         domain: "internal-full",
         usage: GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_DST | GPUTextureUsage.COPY_SRC
@@ -1552,7 +1565,9 @@ function compileSceneGraph(
           const value = resources.get(id) as GPUTexture & { gpu_texture?: GPUTexture };
           return value.gpu_texture ?? value;
         };
-        const entries = nativeLightingEntries(frame, resources).filter((entry) => ![11, 14, 20].includes(entry.binding));
+        const entries = nativeLightingEntries(frame, resources, { includeAo: false }).filter(
+          (entry) => ![11, 14, 20].includes(entry.binding)
+        );
         if (request.clouds) {
           entries.splice(0, entries.length, ...entries.filter((e) => e.binding < 21));
           entries.push(
@@ -1790,7 +1805,32 @@ function compileSceneGraph(
     assertTextureProduct(plan, graph, "ao-preview-radiance", reconstructionInput);
   }
   let reconstructedRadiance = reconstructionInput;
-  if (temporalPolicy !== "bypass") {
+  if (temporalPolicy === "native") {
+    reconstructedRadiance = graph.withStage("native-taa", "NativeTaa", () =>
+      initial.nativeTaa.addToGraph(
+        graph,
+        {
+          color: reconstructionInput,
+          depth: result.frame.depth,
+          seed,
+          response: inlineTemporalClassify ? reactive : undefined,
+          identity: inlineTemporalClassify ? identity : undefined,
+          previousIdentity: inlineTemporalClassify ? previousIdentity : undefined,
+          reactiveMask: inlineTemporalClassify ? null : (finalTemporal?.output ?? temporalMask!),
+          transparencyMask: finalTemporal?.transparency ?? null,
+          transparentReceiver: oit?.receiver,
+          preExposure: reconstructionExposure,
+          priorExposure: reconstructionPriorExposure,
+          width: result.frame.domain.width,
+          height: result.frame.domain.height,
+          inlineClassify: inlineTemporalClassify,
+          temporalSeed: owners.temporalSeed,
+          bindSeed
+        },
+        (name, resolve) => bind(`native-taa/${name}`, (bindings) => resolve(bindings.nativeTaa))
+      )
+    );
+  } else if (temporalPolicy === "upscale") {
     reconstructedRadiance = graph.withStage("fsr3", "Fsr3", () =>
       initial.fsr3.addToGraph(
         graph,
@@ -1826,15 +1866,18 @@ function compileSceneGraph(
       bindRadiometry
     )
   );
-  const bloom = graph.withStage("bloom", "bloom", () =>
-    owners.bloom.addToGraph(graph, {
-      scene: reconstructedRadiance,
-      preExposure: gpuPreviousExposure,
-      width: request.outputWidth,
-      height: request.outputHeight,
-      enabled: request.bloomEnabled && !aoTemporalPreview
-    })
-  );
+  const bloomActive = request.bloomEnabled && !aoTemporalPreview;
+  const bloomGlow = bloomActive
+    ? graph.withStage("bloom", "bloom", () =>
+        owners.bloom.addToGraph(graph, {
+          scene: reconstructedRadiance,
+          preExposure: gpuPreviousExposure,
+          width: request.outputWidth,
+          height: request.outputHeight,
+          enabled: true
+        })
+      )
+    : null;
   const swapchain = graph.import_resource(
     "swapchain",
     { kind: "imported", label: "swapchain" },
@@ -1910,18 +1953,23 @@ function compileSceneGraph(
           )
         )
       : null);
+  const fullDebugPresent = debugColor !== null && !isNativeSurfaceOverlay(request.debugView);
   graph.withStage("present", "present", () =>
     owners.present.addToGraph(
       graph,
-      isNativeSurfaceOverlay(request.debugView) ? bloom : (debugColor ?? bloom),
+      fullDebugPresent ? debugColor! : reconstructedRadiance,
       swapchain,
       radiometry.adaptedExposure,
       gpuPreviousExposure,
       request.outputWidth,
       request.outputHeight,
-      debugColor !== null && !isNativeSurfaceOverlay(request.debugView),
+      fullDebugPresent,
       initial.displayToneMapping ?? "engine",
-      isNativeSurfaceOverlay(request.debugView) ? (debugColor ?? undefined) : undefined
+      isNativeSurfaceOverlay(request.debugView) ? (debugColor ?? undefined) : undefined,
+      {
+        bloomGlow: fullDebugPresent ? null : bloomGlow,
+        rcasSharpness: !fullDebugPresent && temporalPolicy === "native" && !aoTemporalPreview ? 0.2 : null
+      }
     )
   );
   return graph.compile();

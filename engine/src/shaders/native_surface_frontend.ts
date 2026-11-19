@@ -87,7 +87,6 @@ export function nativeSurfaceAttributeWgsl(
   var x_normal = vec4f(0.0);
   var y_normal = vec4f(0.0);
   {
-    let instance = frame_instances[instance_slot];
     let normals = mat3x3f(instance.normal_x.xyz, instance.normal_y, instance.normal_z.xyz) * sign(instance.normal_x.w);
     let normal0 = vec4f(normals * surface_source_vertex_normal(setup.vertices.x).xyz, 0.0);
     let normal1 = vec4f(normals * surface_source_vertex_normal(setup.vertices.y).xyz, 0.0);
@@ -109,7 +108,6 @@ export function nativeSurfaceAttributeWgsl(
   }
   if (needTangent) {
     statements.push(`  {
-    let instance = frame_instances[instance_slot];
     let transform = eengine_instance_current_object_to_world(instance.source);
     let authored0 = surface_source_vertex_tangent(setup.vertices.x);
     let authored1 = surface_source_vertex_tangent(setup.vertices.y);
@@ -172,10 +170,11 @@ export function nativeSurfaceAttributeWgsl(
       }
     }
   }
+  const centerFields = centerKinds.size ? fields(centerKinds) : "  unused: u32,";
   const neighborFields = neighborKinds.size ? fields(neighborKinds) : "  unused: u32,";
   return /* wgsl */ `
 struct NativeSurfaceCenter {
-${fields(centerKinds)}
+${centerFields}
 }
 struct NativeSurfaceNeighbor {
 ${neighborFields}
@@ -185,12 +184,16 @@ struct NativeSurfaceAttributes {
   x: NativeSurfaceNeighbor,
   y: NativeSurfaceNeighbor,
 }
-fn native_surface_attributes(setup: NativeGeometrySetup, instance_slot: u32,
+fn native_surface_attributes_resolved(setup: NativeGeometrySetup, instance: EEngineFrameInstanceRecord,
   interpolation: WinnerInterpolation) -> NativeSurfaceAttributes {
   var result: NativeSurfaceAttributes;
   let geometric = native_safe_normal(setup.world_plane.xyz, vec3f(0.0, 0.0, 1.0));
 ${statements.join("\n")}
   return result;
+}
+fn native_surface_attributes(setup: NativeGeometrySetup, instance_slot: u32,
+  interpolation: WinnerInterpolation) -> NativeSurfaceAttributes {
+  return native_surface_attributes_resolved(setup, frame_instances[instance_slot], interpolation);
 }
 `;
 }

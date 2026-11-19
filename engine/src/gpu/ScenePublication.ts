@@ -193,14 +193,25 @@ export class ScenePublication {
   private membershipRevision = 0;
   private publishedMembershipRevision = -1;
   private publishedModels = new Set<object>();
+  private pendingModelCount: number | undefined;
   private directoryPlacements = new Map<string, Placement>();
   private readonly placementsByContent = new Map<object, Set<Placement>>();
   private readonly directoryNodes = new Map<Mesh | ModelInstance, Placement>();
   private readonly directorySourceKeys = new Map<RenderSource, Set<string>>();
   get pendingModels(): number {
-    let pending = this.modelDirectory.isReady ? 0 : 1;
+    if (!this.modelDirectory.isReady) {
+      return 1;
+    }
+    if (this.publishedMembershipRevision === this.membershipRevision) {
+      return this.modelDirectory.modelCount - this.publishedModels.size;
+    }
+    if (this.pendingModelCount !== undefined) {
+      return this.pendingModelCount;
+    }
+    let pending = 0;
     for (const identity of this.modelDirectory.coarseIdentities)
       if (!this.publishedModels.has(identity)) pending++;
+    this.pendingModelCount = pending;
     return pending;
   }
   get admissionEvidence(): SceneAdmissionEvidence | null {
@@ -242,6 +253,7 @@ export class ScenePublication {
     this.content = content;
     this.modelDirectory = new WorldModelDirectory(() => {
       this.membershipRevision++;
+      this.pendingModelCount = undefined;
       this.contentDirty = true;
       this.cancelUnpublishedModels();
     });
@@ -1739,11 +1751,9 @@ export class ScenePublication {
       this.revision = candidate.revision;
       this.publishedMembershipRevision = candidate.membershipRevision;
       this.publishedModels = new Set(contentRevisions.keys());
+      this.pendingModelCount = undefined;
       if (this.lastStreaming !== null) {
-        let published = 0;
-        for (const content of this.modelDirectory.coarseContents()) {
-          if (this.publishedModels.has(content.identity)) published++;
-        }
+        const published = this.modelDirectory.isReady ? this.modelDirectory.modelCount - this.pendingModels : 0;
         this.lastStreaming = Object.freeze({
           ...this.lastStreaming,
           publishedModels: published,

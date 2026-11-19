@@ -36,6 +36,8 @@ var<workgroup> bin_ids: array<u32, 64>;
 var<workgroup> bin_triangles: array<u32, 64>;
 var<workgroup> triangle_base: u32;
 var<workgroup> task_valid: u32;
+var<workgroup> wg_clip: array<vec4f, 128>;
+var<workgroup> wg_survive: atomic<u32>;
 
 fn packet_bin(cluster_ref: ViewClusterRef) -> u32 {
   let instance = instances[cluster_ref.instance_slot];
@@ -58,14 +60,67 @@ fn packet_alias_triangle(cluster: ResidentCluster, primitive: u32) -> vec3u {
     (b >> (((corner + 1u) & 1u) * 16u)) & 65535u,
     (c >> (((corner + 2u) & 1u) * 16u)) & 65535u);` : "return resident_triangle(cluster, primitive);"}
 }
+fn packet_triangle_visible(c0: vec4f, c1: vec4f, c2: vec4f, vp_w: f32, vp_h: f32, double_sided: bool) -> bool {
+  if any(c0 != c0) || any(c1 != c1) || any(c2 != c2) ||
+      any(abs(c0) >= vec4f(3.402823466e38)) || any(abs(c1) >= vec4f(3.402823466e38)) || any(abs(c2) >= vec4f(3.402823466e38)) {
+    return true;
+  }
+  if c0.w <= 0.0 && c1.w <= 0.0 && c2.w <= 0.0 { return false; }
+  let w_scale = max(1.0, max(abs(c0.w), max(abs(c1.w), abs(c2.w))));
+  let eps = 1e-5 * w_scale;
+  if (c0.x < -c0.w - eps && c1.x < -c1.w - eps && c2.x < -c2.w - eps) ||
+      (c0.x > c0.w + eps && c1.x > c1.w + eps && c2.x > c2.w + eps) ||
+      (c0.y < -c0.w - eps && c1.y < -c1.w - eps && c2.y < -c2.w - eps) ||
+      (c0.y > c0.w + eps && c1.y > c1.w + eps && c2.y > c2.w + eps) ||
+      (c0.z < -eps && c1.z < -eps && c2.z < -eps) ||
+      (c0.z > c0.w + eps && c1.z > c1.w + eps && c2.z > c2.w + eps) {
+    return false;
+  }
+  // Triangles straddling the camera plane w <= 0 keep full hardware clipping.
+  if c0.w <= 1e-6 || c1.w <= 1e-6 || c2.w <= 1e-6 { return true; }
+  let half_vp = vec2f(vp_w, vp_h) * 0.5;
+  let scale_vp = vec2f(half_vp.x, -half_vp.y);
+  let p0 = (c0.xy / c0.w) * scale_vp + half_vp;
+  let p1 = (c1.xy / c1.w) * scale_vp + half_vp;
+  let p2 = (c2.xy / c2.w) * scale_vp + half_vp;
+  let e1 = p1 - p0;
+  let e2 = p2 - p0;
+  let det_fb = e1.x * e2.y - e2.x * e1.y;
+  let perim = abs(e1.x) + abs(e1.y) + abs(e2.x) + abs(e2.y) + abs(p2.x - p1.x) + abs(p2.y - p1.y);
+  let coord_max = max(max(abs(p0.x), abs(p0.y)), max(max(abs(p1.x), abs(p1.y)), max(abs(p2.x), abs(p2.y))));
+  let eta = (1.0 / 128.0) + 4e-6 * coord_max;
+  if !double_sided {
+    // WebGPU Y-down framebuffer: frontFace == "ccw" is front-facing iff det_fb < 0.
+    if det_fb >= perim * eta { return false; }
+  } else if perim == 0.0 {
+    return false;
+  }
+  let bmin = min(p0, min(p1, p2)) - vec2f(eta);
+  let bmax = max(p0, max(p1, p2)) + vec2f(eta);
+  if bmax.x < 0.0 || bmin.x > vp_w || bmax.y < 0.0 || bmin.y > vp_h { return false; }
+  if coord_max < 8388608.0 {
+    if ceil(bmin.x - 0.5) > floor(bmax.x - 0.5) || ceil(bmin.y - 0.5) > floor(bmax.y - 0.5) {
+      return false;
+    }
+  }
+  return true;
+}
 @compute @workgroup_size(64)
 fn prepare_packet_dispatch(@builtin(local_invocation_index) lane: u32) {
-  for (var word = lane; word < arrayLength(&control); word += 64u) {
-    atomicStore(&control[word], 0u);
+  if lane == 0u {
+    task_valid = atomicLoad(&control[15]);
   }
-  storageBarrier();
+  if workgroupUniformLoad(&task_valid) != 1u {
+    for (var word = lane; word < arrayLength(&control); word += 64u) {
+      atomicStore(&control[word], 0u);
+    }
+    storageBarrier();
+  }
   if lane != 0u { return; }
-  let count = select(0u, atomicLoad(&source.control.count), atomicLoad(&source.control.status) == 0u && atomicLoad(&source.control.count) <= settings.capacity.x);
+  let raw_count = atomicLoad(&source.control.count);
+  let raw_status = atomicLoad(&source.control.status);
+  let valid_source = raw_status == 0u && raw_count <= settings.capacity.x;
+  let count = select(0u, raw_count, valid_source);
   // Complete records overwrite the previous full/empty/failed packet. These
   // three independent argument records are immutable until the next packet.
   dispatch_arguments[0] = select(0u, 1u, count != 0u);
@@ -80,8 +135,11 @@ fn prepare_packet_dispatch(@builtin(local_invocation_index) lane: u32) {
   dispatch_arguments[7] = emit_x;
   dispatch_arguments[8] = (count + max(emit_x, 1u) - 1u) / max(emit_x, 1u);
   dispatch_arguments[9] = 1u;
-  if atomicLoad(&source.control.count) > settings.capacity.x || atomicLoad(&source.control.status) != 0u {
-    atomicOr(&control[0], atomicLoad(&source.control.status) | 2u);
+  if !valid_source {
+    atomicStore(&control[15], 0u);
+    atomicOr(&control[0], raw_status | 2u);
+  } else {
+    atomicStore(&control[15], select(0u, 1u, count == 0u));
   }
 }
 @compute @workgroup_size(64)
@@ -140,7 +198,8 @@ fn prefix_packet_bins() {
     atomicStore(&control[at + 10u], 0u);
     atomicStore(&control[at + 11u], 0u);
   }
-  if triangles > settings.capacity.x * 128u || atomicLoad(&source.control.count) > settings.capacity.x || atomicLoad(&source.control.status) != 0u {
+  let tri_limit = select(settings.capacity.x * 128u, settings.payload.w, settings.payload.w != 0u);
+  if triangles > tri_limit || atomicLoad(&source.control.count) > settings.capacity.x || atomicLoad(&source.control.status) != 0u {
     atomicOr(&control[0], atomicLoad(&source.control.status) | 2u);
   }
 }
@@ -150,6 +209,7 @@ fn emit_indexed_packet(@builtin(workgroup_id) group: vec3u,
   let index = group.x + group.y * grid.x;
   if lane == 0u {
     task_valid = select(0u, 1u, index < min(atomicLoad(&source.control.count), settings.capacity.x) && atomicLoad(&control[0]) == 0u);
+    atomicStore(&wg_survive, 0u);
   }
   workgroupBarrier();
   if workgroupUniformLoad(&task_valid) == 0u { return; }
@@ -157,43 +217,106 @@ fn emit_indexed_packet(@builtin(workgroup_id) group: vec3u,
   let cluster = resident_cluster_read(&resident_heap, cluster_ref.descriptor_slot);
   let instance = instances[cluster_ref.instance_slot];
   let bin = packet_bin(cluster_ref);
-  let triangles = (cluster.counts >> 8u) & 255u;
+  let triangles = min((cluster.counts >> 8u) & 255u, 128u);
+  let vertices = cluster.counts & 255u;
+  let safe_vertices = min(vertices, 128u);
+  let vp_packed = settings.payload.z;
+  let vp_w = f32(vp_packed & 0xffffu);
+  let vp_h = f32(vp_packed >> 16u);
+  let micro_cull = vp_w > 0.0 && vp_h > 0.0 && bin != 0xffffffffu;
+  if micro_cull {
+    for (var v = lane; v < safe_vertices; v += 64u) {
+      wg_clip[v] = instance.object_to_clip * vec4f(resident_position(cluster, v), 1.0);
+    }
+  }
+  workgroupBarrier();
+  let alias_count = ${provoking ? "resident_heap[cluster.topology]" : "vertices"};
+  let mirror = instance.normal_x.w < 0.0;
+  let double_sided = (bin & 1u) != 0u;
+  var keep0 = false;
+  var slot0 = 0u;
+  var out0 = vec3u(0u);
+  var keep1 = false;
+  var slot1 = 0u;
+  var out1 = vec3u(0u);
+  if bin != 0xffffffffu {
+    if lane < triangles {
+      let aliases = packet_alias_triangle(cluster, lane);
+      let v0 = packet_alias_vertex(cluster, aliases.x);
+      let v1 = packet_alias_vertex(cluster, aliases.y);
+      let v2 = packet_alias_vertex(cluster, aliases.z);
+      if any(aliases >= vec3u(alias_count)) || any(vec3u(v0, v1, v2) >= vec3u(vertices)) {
+        atomicOr(&control[0], 8u);
+      } else {
+        let mv1 = select(v1, v2, mirror);
+        let mv2 = select(v2, v1, mirror);
+        keep0 = !micro_cull || packet_triangle_visible(wg_clip[v0], wg_clip[mv1], wg_clip[mv2], vp_w, vp_h, double_sided);
+        if keep0 {
+          slot0 = atomicAdd(&wg_survive, 1u);
+          let indices = vec3u(index << 8u) | aliases;
+          out0 = vec3u(indices.x, select(indices.y, indices.z, mirror), select(indices.z, indices.y, mirror));
+        }
+      }
+    }
+    let p1 = lane + 64u;
+    if p1 < triangles {
+      let aliases = packet_alias_triangle(cluster, p1);
+      let v0 = packet_alias_vertex(cluster, aliases.x);
+      let v1 = packet_alias_vertex(cluster, aliases.y);
+      let v2 = packet_alias_vertex(cluster, aliases.z);
+      if any(aliases >= vec3u(alias_count)) || any(vec3u(v0, v1, v2) >= vec3u(vertices)) {
+        atomicOr(&control[0], 8u);
+      } else {
+        let mv1 = select(v1, v2, mirror);
+        let mv2 = select(v2, v1, mirror);
+        keep1 = !micro_cull || packet_triangle_visible(wg_clip[v0], wg_clip[mv1], wg_clip[mv2], vp_w, vp_h, double_sided);
+        if keep1 {
+          slot1 = atomicAdd(&wg_survive, 1u);
+          let indices = vec3u(index << 8u) | aliases;
+          out1 = vec3u(indices.x, select(indices.y, indices.z, mirror), select(indices.z, indices.y, mirror));
+        }
+      }
+    }
+  }
+  workgroupBarrier();
   if lane == 0u {
     if bin == 0xffffffffu {
       atomicOr(&control[0], 1u);
       task_valid = 0u;
     } else {
-      let at = 16u + bin * 12u;
-      let offset = atomicAdd(&control[at + 5u], triangles);
-      triangle_base = atomicLoad(&control[at + 3u]) + offset;
-      task_valid = select(0u, 1u, offset + triangles <= atomicLoad(&control[at + 1u]));
-      if task_valid == 0u { atomicOr(&control[0], 2u); }
-      atomicAdd(&control[3], triangles);
+      let survived = atomicLoad(&wg_survive);
+      let culled = triangles - min(triangles, survived);
+      if micro_cull && culled != 0u && atomicLoad(&control[0]) == 0u { atomicAdd(&control[4], culled); }
+      if survived == 0u {
+        task_valid = 0u;
+      } else {
+        let at = 16u + bin * 12u;
+        let offset = atomicAdd(&control[at + 5u], survived);
+        triangle_base = atomicLoad(&control[at + 3u]) + offset;
+        task_valid = select(0u, 1u, offset + survived <= atomicLoad(&control[at + 1u]));
+        if task_valid == 0u { atomicOr(&control[0], 2u); }
+        else { atomicAdd(&control[3], survived); }
+      }
     }
   }
   workgroupBarrier();
   if workgroupUniformLoad(&task_valid) == 0u { return; }
   let base = workgroupUniformLoad(&triangle_base);
-  let vertices = cluster.counts & 255u;
-  let alias_count = ${provoking ? "resident_heap[cluster.topology]" : "vertices"};
-  let mirror = instance.normal_x.w < 0.0;
-  for (var primitive = lane; primitive < triangles; primitive += 64u) {
-    let aliases = packet_alias_triangle(cluster, primitive);
-    if any(aliases >= vec3u(alias_count)) || any(vec3u(
-      packet_alias_vertex(cluster, aliases.x), packet_alias_vertex(cluster, aliases.y),
-      packet_alias_vertex(cluster, aliases.z)) >= vec3u(vertices)) {
-      atomicOr(&control[0], 8u);
-      continue;
-    }
-    // Native vertex cache identity is the compact ref plus its resident alias.
-    // No transformed positions, owners or per-frame vertex compaction exist.
-    let indices = vec3u(index << 8u) | aliases;
-    let destination = base + primitive;
+  if keep0 {
+    let destination = base + slot0;
     let at = settings.payload.x + destination * 3u;
-    packet[at] = indices.x;
-    packet[at + 1u] = select(indices.y, indices.z, mirror);
-    packet[at + 2u] = select(indices.z, indices.y, mirror);
-    ${provoking ? "" : "packet[settings.payload.y + destination] = primitive;"}
+    packet[at] = out0.x;
+    packet[at + 1u] = out0.y;
+    packet[at + 2u] = out0.z;
+    ${provoking ? "" : "packet[settings.payload.y + destination] = lane;"}
+  }
+  if keep1 {
+    let destination = base + slot1;
+    let at = settings.payload.x + destination * 3u;
+    packet[at] = out1.x;
+    packet[at + 1u] = out1.y;
+    packet[at + 2u] = out1.z;
+    ${provoking ? "" : "packet[settings.payload.y + destination] = lane + 64u;"}
   }
 }
 @compute @workgroup_size(64)
