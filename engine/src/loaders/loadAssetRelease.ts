@@ -564,8 +564,31 @@ export class AssetReleaseScene {
                 owner.#abort.signal,
                 ...(sourceSignal ? [sourceSignal] : [])
               ]);
+              combined.throwIfAborted();
               geometry = owner.#acquireGeometry(model.geometry);
-              const { product, pack, profiles } = await geometry.ready;
+              const materialPreparation = (async () => {
+                const materials: StandardMaterial[] = [];
+                for (const index of model.materials) {
+                  combined.throwIfAborted();
+                  const read = owner.#material(index).then((material) => {
+                    acquiredMaterials.push(index);
+                    return material;
+                  });
+                  materialReads.push(read);
+                  materials.push(await read);
+                }
+                return materials;
+              })();
+              let prepared: [PreparedReleaseGeometry, StandardMaterial[]];
+              try {
+                prepared = await Promise.all([geometry.ready, materialPreparation]);
+              } catch (error) {
+                controller.abort(error);
+                geometry.release();
+                await Promise.allSettled([materialPreparation]);
+                throw error;
+              }
+              const [{ product, pack, profiles }, materials] = prepared;
               combined.throwIfAborted();
               if (
                 model.domains.some((domain) => domain.asset >= pack.assets.length) ||
@@ -604,16 +627,25 @@ export class AssetReleaseScene {
                         ...(sourceSignal ? [sourceSignal] : []),
                         ...(readSignal ? [readSignal] : [])
                       ]);
-                      const locations: NonNullable<CookedRangeSpan["locations"]>[number][] = [];
-                      for (const id of Array.from(ids)) {
+                      const requested = Array.from(ids, (id) => {
                         const page = product.pages[id];
-                        if (!page) throw new Error("Undeclared geometry page");
-                        const g = await owner.release.location(page.geometry, combined);
+                        if (!page) {
+                          throw new Error("Undeclared geometry page");
+                        }
+                        return { id, page };
+                      });
+                      const references = requested.flatMap(({ page }) =>
+                        purpose === "render" ? [page.geometry] : [page.geometry, page.query]
+                      );
+                      const resolved = await owner.release.locations(references, combined);
+                      const locations: NonNullable<CookedRangeSpan["locations"]>[number][] = [];
+                      for (const { id, page } of requested) {
+                        const g = resolved.get(page.geometry)!;
                         if (purpose === "render") {
                           locations.push({ pageId: id, url: g.uri, offset: g.offset, bytes: g.bytes });
                           continue;
                         }
-                        const q = await owner.release.location(page.query, combined);
+                        const q = resolved.get(page.query)!;
                         const adjacent =
                           g.uri === q.uri && BigInt(g.offset) + BigInt(g.bytes) === BigInt(q.offset);
                         locations.push({
@@ -627,7 +659,7 @@ export class AssetReleaseScene {
                         });
                       }
                       const startedMs = owner.release.observeAccess ? performance.now() : 0;
-                      const pages = await preparation.readGeometry(
+                      const decoded = await preparation.readGeometry(
                         session,
                         registration,
                         ids,
@@ -653,7 +685,7 @@ export class AssetReleaseScene {
                             completedMs: performance.now()
                           });
                         }
-                      return pages;
+                      return decoded;
                     },
                     release() {
                       if (!released) {
@@ -667,16 +699,6 @@ export class AssetReleaseScene {
                 }
               };
 
-              const materials: StandardMaterial[] = [];
-              for (const index of model.materials) {
-                combined.throwIfAborted();
-                const read = owner.#material(index).then((material) => {
-                  acquiredMaterials.push(index);
-                  return material;
-                });
-                materialReads.push(read);
-                materials.push(await read);
-              }
               combined.throwIfAborted();
               appearances.set(descriptor, { materials, profiles });
               yield* pagesProvider.revisions(combined);

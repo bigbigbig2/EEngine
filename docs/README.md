@@ -64,7 +64,7 @@ verifies:
 | M3 · 虚拟几何 GPU 剔除与执行收敛 | 已提交 `7b84281f`：[设计](design/eengine-v6-m3-virtual-geometry-gpu-culling-2026-11.md) / [执行及硬件结果](implementation/eengine-v6-m3-virtual-geometry-gpu-culling-execution-2026-11.md) |
 | M2 · NativeSurface、紧凑方向光/VSM 与 VT 采样 | [设计](design/eengine-v6-m2-native-surface-directional-vt-2026-11.md) / [执行与验收](implementation/eengine-v6-m2-native-surface-directional-vt-execution-2026-11.md)。 |
 | M5 · SSSR / XeGTAO / Weather 屏幕空间与介质减负 | 收尾通过：[设计](design/eengine-v6-m5-screen-space-weather-2026-11.md) / [复审与实测](implementation/eengine-v6-m5-screen-space-weather-execution-2026-11.md#收尾复审)。 |
-| M4 · VT 多页流式与 VSM 精确失效 | 当前入口：[设计](design/eengine-v6-m4-vt-vsm-locality-2026-11.md) / [执行](implementation/eengine-v6-m4-vt-vsm-locality-execution-2026-11.md)。 |
-| M6 · CPU 编码、冷编译与大场景发布 | 未启动。启动时复测后再决定 Uniform 分配、绑定缓存及发布策略，不把候选写成承诺。 |
+| M4 · VT 多页流式与 VSM 精确失效 | [设计](design/eengine-v6-m4-vt-vsm-locality-2026-11.md) / [执行及未达指标](implementation/eengine-v6-m4-vt-vsm-locality-execution-2026-11.md)。 |
+| M6 · CPU 编码、冷编译与大场景发布 | 当前入口：[设计](design/eengine-v6-m6-startup-frame-resources-2026-11.md) / [执行](implementation/eengine-v6-m6-startup-frame-resources-execution-2026-11.md)。 |
 
 [来源账本](porting/renderer.md#v6-m2-native-surface-directional-vt-20261118) 与 [历史初始审计](archive/eengine-v6-initial-performance-audit-2026-11-18.md) 可供追溯。初始审计使用旧候选编号，推算不等于实测；当前顺序与编号以本节为准。此前 M1/M3 的截图、热点与轻量汇总见 [硬件记录](performance/2026-11-18-v6/hardware-captures.md)。大体积原始采样与本地场景资源不入 Git；不要把 M1/M3 历史证据当作 M2 或 GI 合流结果。
