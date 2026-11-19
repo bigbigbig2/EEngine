@@ -18,7 +18,6 @@ import { exampleImageKernels } from "../../shared/image-kernels";
 import { materialTextureLeaves } from "../../../engine/src/assets/PcMaterialTextures.ts";
 import {
   createDefaultWebCookWorker,
-  resolveWebCookRuntimeProfile,
   webCookCatalogSceneFraming,
   type WebCookSceneCatalogSnapshot
 } from "../../../engine/src/assets.ts";
@@ -676,6 +675,9 @@ function refreshDetails(): void {
   for (const [id, view] of aoViewButtons) {
     ui.output(id).setAttribute("aria-pressed", String(renderer.render_debug_view === view));
   }
+  const jitterEvidence = state.temporal?.jitter;
+  const committedJitter =
+    jitterEvidence && "committed" in jitterEvidence ? jitterEvidence.committed : jitterEvidence?.lastJitter;
   const renderValues: Record<string, string> = {
     effects: [
       state.vsm && "VSM",
@@ -705,7 +707,7 @@ function refreshDetails(): void {
     frame: String(state.frame),
     temporal: `${state.temporal?.fsr3Generation ?? 0} / ${state.temporal?.color.invalidationCount ?? 0} (${state.temporal?.color.lastInvalidationReason ?? "none"})`,
     resolution: `${state.resolution?.internal.join(" × ")} → ${state.resolution?.output.join(" × ")}\nCSS ${state.resolution?.css.join(" × ")} / DPR ${state.resolution?.pixelRatio}`,
-    jitter: `${state.temporal?.jitter?.committed.map((value) => value.toFixed(3)).join(", ")}\nphase ${state.temporal?.phaseIndex} / ${state.temporal?.jitter?.phaseCount}`,
+    jitter: `${committedJitter?.map((value) => value.toFixed(3)).join(", ") ?? ""}\nphase ${state.temporal?.phaseIndex} / ${state.temporal?.jitter?.phaseCount}`,
     clip: `${camera.near.toFixed(3)} / ${camera.far.toFixed(1)}`,
     stages: state.stages.join("\n")
   };
@@ -881,15 +883,14 @@ async function start(): Promise<void> {
       return value;
     });
   } else {
-    const profile = resolveWebCookRuntimeProfile("auto");
-    const workers = Math.max(1, Math.min(4, navigator.hardwareConcurrency || 1));
+    const runtimeProfile = "portable-single";
     loading = (async () => {
       asset = await loader.task("assets", "读取 Raw GLB 并建立模型目录", () =>
         loadModel(sourceUrl, {
           cook: {
             worker: createDefaultWebCookWorker({
-              runtimeProfile: profile.selected,
-              maxWorkers: workers,
+              runtimeProfile,
+              maxWorkers: 1,
               maxSourceWindowBytes: 64 * MiB,
               maxCanonicalInputBytes: 32 * MiB,
               maxDecodedProductBytes: 128 * MiB,
@@ -898,16 +899,15 @@ async function start(): Promise<void> {
               maxVerticesPerProduct: 512 * 1024,
               maxDomainsPerProduct: 64
             }),
-            runtimeProfile: profile.selected,
+            runtimeProfile,
             budgets: {
-              maxConcurrentWorkers: workers,
+              maxConcurrentWorkers: 1,
               maxSourceBytes: 128 * MiB,
               maxWasmBytes: 512 * MiB,
               maxOutputBytes: 256 * MiB,
               maxQueuedEvents: 2048
             },
-            initialOutputPageCredits: 512,
-            maxBufferedPages: 512,
+            initialOutputPageCredits: 128,
             maxBufferedBytes: 128 * MiB,
             onProgress: (value) => {
               progressTimings = value.timings;
