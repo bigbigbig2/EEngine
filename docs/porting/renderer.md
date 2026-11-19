@@ -22,7 +22,6 @@ verifies:
     - engine/tests/oracle/gi-v3-query-gpu.mjs
     - engine/src/render/gi/v3/GiWorld.ts
     - engine/src/render/gi/v3/GiVoxelStore.ts
-    - engine/src/render/gi/v3/GiExactGeometry.ts
     - engine/src/shaders/gi_voxel_build.ts
     - engine/src/shaders/gi_voxel-LICENSE.txt
     - engine/tests/oracle/gi-v3-voxel-gpu.mjs
@@ -3430,14 +3429,14 @@ M0补记：本地`GiV3Math::gi_local_distance_lower_bound`及`GiV3Abi`的96B exc
 
 M1补记：Local `GiWorld/GiWorldDemand/GiBrickPool/GiSourceCatalog`→GPU `gi_world_coverage::{count,scan_blocks,scan_totals,allocate_slots,merge,scatter,publish}`→source-ready directory/assignment/control。复用本地`GeometryQueryWorkingSet/GeometryQueryDomain/GeometryQueryGeometryLease`生产source与生命周期，scan采用本地`vsm_demand_scan::scan_lanes/prefix_misses`同类barrier分段组织，未复制外部kernel。新增局部missing-group certificate、snapshot allocator/dirty queue与事务为Local，不称Solstice/Brixelizer port。具名`gi-v3-world`真实VG Product→snapshot→GPU assignment、abort/retry/容量/device loss验证记录在GI执行文档M1节；没有V3最终生产consumer，来源adoption不提升。
 
-M2来源映射：Solstice MIT `7f12a9e7e22088c67099092ba39b46b3bca509d1`，`crates/solstice-render/shaders/gi/voxelize.wgsl::{voxelize_triangle,clip_span}`→`gi_voxel_build::{scan_triangle,clip_span}`，忠实保留主轴/edge widen/row clip/plane spread/column步骤；适配8³ bounded brick、VG Query lease和deterministic winner，原specks与stochastic MASK按已选profile排除，全部source triangle与native exact alpha保留。Local polygon barycentric clip、risk/admission、attachment/plane、publication/pin seal不冒称donor阶段。现有RadeonRays MIT `c8890b96b1f976bedd2cd280cc170dff5d655e0a` triangle内核→`gi_local_exact_cell`；既有`WorldRayBlas/WorldRayGeometry/WorldRayBvh`直接复用，VG decoder/native material/VT同源；不移植全scene TLAS，不声称本地cell列表是上游BVH traversal。真实oracle含独立SAT、VG/native/VT/MASK/side/bank/fence；V3仍无最终production consumer，因此不提升整体adoption。详见GI执行M2与设计第16节成本/差异。
+M2来源映射：Solstice MIT `7f12a9e7e22088c67099092ba39b46b3bca509d1`，`crates/solstice-render/shaders/gi/voxelize.wgsl::{voxelize_triangle,clip_span}`→`gi_voxel_build::{scan_triangle,clip_span}`，忠实保留主轴/edge widen/row clip/plane spread/column步骤；适配8³ bounded brick、VG Query lease和deterministic winner，原specks与stochastic MASK按已选profile排除，全部source triangle与native exact alpha保留。Local polygon barycentric clip、risk/admission、attachment/plane、publication/pin seal不冒称donor阶段。Exact 当前复用本地 Product decoder 的 `query_triangle` 与 `triangle_hit`→`gi_voxel_build::gi_local_exact_cell`→`GiVoxelStore::hybrid_exact`，VG decoder/native material/VT同源。GI 专属 BLAS owner、TLAS、position副本和ray×shard结果已删除，当前不称 RadeonRays 或 WorldRay BLAS 移植。真实oracle含独立SAT、VG/native/VT/MASK/side/bank/fence；V3仍无最终production consumer，因此不提升整体adoption。详见GI执行M2与设计第16节成本/差异。
 
 M3来源映射（只对下列机制）：
 
 | 类型/固定来源 | 具体源阶段→本地owner/consumer | 保留与差异/未覆盖 |
 | --- | --- | --- |
 | Reference，[PBRT-v4](https://github.com/mmp/pbrt-v4/tree/b4ce9687e6c695f5582997c61b0c66cf064bdb4a)，`b4ce9687e6c695f5582997c61b0c66cf064bdb4a`，Apache-2.0 | `src/pbrt/media.h::DDAMajorantIterator`构造/`Next`→`gi_hybrid_query::gi_entered_axis/gi_cell_exit/walk`；`src/pbrt/ray.h::OffsetRayOrigin`→`GiQueryAbi::gi_query_offset` | 源码实际核读；采用按axis crossing的DDA与误差沿normal偏移/向外round数学，独立表达；本地用绝对crossing二分防累计漂移、同时推进ties、半开ownership、保守Unknown、有限GPU队列。不是PBRT medium/majorant/full renderer移植，不照搬源单axis零长段调度。offset增加f32位置重建误差，零值用normal finite最小步避免flush-to-zero。 |
-| 直接复用本仓库共享kernel；RadeonRays `c8890b96b1f976bedd2cd280cc170dff5d655e0a`，MIT/Bullet | 既有triangle intersection/`WorldRayBlas`→`gi_voxel_build::gi_local_exact_cell`→`GiVoxelStore::hybrid_exact` | 保留真实triangle、side、native MASK接受/拒绝与最近hit；新增shard/material前置路由、完整visited count、nearest VT Unknown、完整身份self判定为Local集成。无全scene TLAS或ray×shard结果。 |
+| 直接复用本仓库几何/材质 kernel | Product `query_triangle`、`world_ray_intersection.ts::triangle_hit`、native material coverage→`gi_voxel_build::gi_local_exact_cell`→`GiVoxelStore::hybrid_exact` | 既有 `triangle_hit` 沿用 RadeonRays `c8890b96b1f976bedd2cd280cc170dff5d655e0a`、MIT、`intersector_common.hlsl` 的求交适配及源文件许可。保留真实 triangle、side、native MASK 接受/拒绝与最近 hit。Segment/material 路由、完整 visited count、nearest VT Unknown 和完整身份 self 判定属于本地集成。GI 专属 BLAS 构建已退休。 |
 | 核读但不采用，Solstice同M2 pin/MIT | `common/environment.wgsl::trace_volume_levels`及既有volume distance命中/层切换→设计对照 | 原hit threshold、有限步近似和越界sky不满足保守coverage；不能把本地exact DDA称其完整port。未复制该trace。 |
 | 核读但不采用，FidelityFX SDK同前 `c6efa6bf7f2027b3ec94f28578bb5965eabb9e55` / MIT | `ffx_brixelizer_trace_ops.h` raw traversal及cascade/context依赖→候选比较 | 压缩SDF命中合同、callback资源/wave假设与EEngine missing/lease/primitive-side locator不同，未获得本地所需严格lower-bound证明；不删必要阶段后称相同算法，不采用整FFX框架。 |
 | Local | `GiHybridQuery`冷key树/资源事务→GPU classify/scene bounds/masks/reduce；六轴min-plus/L1下界；GPU队列与M4/M5查询ABI | 为实际VG/M2布局、Unknown与WebGPU限制实现。六轴field有独立occupied-box CPU→实际WGSL→point consumer验证，距离成本未稳定盈利，常规固定DDA，field只显式诊断；完整solver/probe和最终Native consumer尚未到本单元。 |

@@ -33,6 +33,7 @@ struct GiLightingParams {
 @group(0) @binding(5) var<storage, read> assignments: array<vec4u>;
 @group(0) @binding(6) var<storage, read> catalog: array<vec4u>;
 @group(0) @binding(7) var<storage, read> identities: array<vec4u>;
+@group(0) @binding(8) var<storage, read> active_ordinary: array<u32>;
 @group(1) @binding(0) var<storage, read> previous: array<GiRadianceRecord>;
 @group(1) @binding(1) var<storage, read_write> candidate: array<GiRadianceRecord>;
 @group(1) @binding(2) var<storage, read_write> surfaces: array<GiRadianceSurface>;
@@ -131,6 +132,10 @@ fn gi_scheduled_slot(local: u32) -> u32 {
   }
   let cold = atomicLoad(&schedule[0]);
   let urgent = atomicLoad(&schedule[1]);
+  let regular = atomicLoad(&schedule[2]);
+  if (rank >= cold + urgent + regular) {
+    return GI_INVALID;
+  }
   if (rank < cold) {
     return atomicLoad(&schedule[4u + rank]);
   }
@@ -139,12 +144,35 @@ fn gi_scheduled_slot(local: u32) -> u32 {
   }
   return atomicLoad(&schedule[4u + frame.range.z * 2u + rank - cold - urgent]);
 }
+
+fn gi_surface_fragment(slot: u32) -> u32 {
+  if (geometry[4] == 0u) {
+    return GI_INVALID;
+  }
+  if (frame.domain.x == 0u) {
+    let cell = 32u + slot * 8u;
+    if (geometry[cell] == 1u && geometry[cell + 6u] == 1u) {
+      return geometry[cell + 3u];
+    }
+  } else if (frame.domain.y + slot < geometry[2]) {
+    let state = attachments[slot * 6u + 4u];
+    if (state.x != 0u) {
+      return state.w;
+    }
+  }
+  return GI_INVALID;
+}
+
 @compute @workgroup_size(64)
 fn schedule_surfaces(@builtin(global_invocation_id) id: vec3u) {
   if (id.x >= frame.range.z) {
     return;
   }
-  let record = previous[id.x];
+  var slot = id.x;
+  if (frame.domain.x == 0u) {
+    slot = active_ordinary[id.x + 1u];
+  }
+  let record = previous[slot];
   var bucket = 2u;
   let variance = record.m2 / f32(max(record.samples, 1u));
   if (record.initialized == 0u || record.epoch != frame.range.w) {
@@ -154,7 +182,7 @@ fn schedule_surfaces(@builtin(global_invocation_id) id: vec3u) {
     bucket = 1u;
   }
   let rank = atomicAdd(&schedule[bucket], 1u);
-  atomicStore(&schedule[4u + frame.range.z * bucket + rank], id.x);
+  atomicStore(&schedule[4u + frame.range.z * bucket + rank], slot);
 }
 @compute @workgroup_size(64)
 fn prepare(@builtin(global_invocation_id) id: vec3u) {
@@ -165,7 +193,7 @@ fn prepare(@builtin(global_invocation_id) id: vec3u) {
   var surface: GiRadianceSurface;
   gathered[id.x] = vec4f(0.0);
   direct[id.x] = vec4f(0.0);
-  if (slot >= frame.range.z || geometry[4] == 0u) {
+  if (slot >= arrayLength(&previous) || geometry[4] == 0u) {
     surfaces[id.x] = surface;
     return;
   }
@@ -173,23 +201,14 @@ fn prepare(@builtin(global_invocation_id) id: vec3u) {
     surfaces[id.x] = surface;
     return;
   }
-  var fragment = GI_INVALID;
-  var side = 0u;
-  if (frame.domain.x == 0u) {
-    let cell = 32u + slot * 8u;
-    if (geometry[cell] == 1u && geometry[cell + 6u] == 1u) {
-      fragment = geometry[cell + 3u];
-    }
-  } else if (frame.domain.y + slot < geometry[2]) {
-    let at = slot * 6u;
-    if (attachments[at + 4u].x != 0u) {
-      fragment = attachments[at + 4u].w;
-      side = attachments[at + 2u].w;
-    }
-  }
+  let fragment = gi_surface_fragment(slot);
   if (fragment == GI_INVALID || fragment >= geometry[1]) {
     surfaces[id.x] = surface;
     return;
+  }
+  var side = 0u;
+  if (frame.domain.x != 0u) {
+    side = attachments[slot * 6u + 2u].w;
   }
   let locator = fragments[fragment * 2u];
   let assignment = assignments[locator.x / 128u];
@@ -228,7 +247,7 @@ fn gather_rays(@builtin(global_invocation_id) id: vec3u) {
   }
   let local = id.x / 3u;
   let surface = surfaces[local];
-  var ray = GiQueryInput(vec4f(0.0), vec4f(0.0, 0.0, 1.0, 0.0), vec4u(0u), vec4u(0u), vec4u(0u));
+  var ray = GiQueryInput(vec4f(0.0), vec4f(0.0, 0.0, 1.0, 0.0), vec4u(0u), vec4u(0u), vec4u(0u, 0u, 0u, 1u));
   if (surface.geometric.w != 0.0) {
     let direction = gi_cosine(surface.shading.xyz, frame.domain.w * 3u + id.x % 3u,
       (frame.range.x + local) * 7u + frame.update.w * 17u + frame.domain.y);
@@ -236,6 +255,7 @@ fn gather_rays(@builtin(global_invocation_id) id: vec3u) {
     // Directions below the real geometric side contribute zero, never the other side.
     if (dot(direction, surface.geometric.xyz) <= 0.0) {
       ray.direction.w = 0.0;
+      ray.self_hit.w = 1u;
     }
     atomicAdd(&control[4], 1u);
   }
@@ -283,7 +303,7 @@ fn shadow_rays(@builtin(global_invocation_id) id: vec3u) {
   }
   let surface = surfaces[id.x];
   var contribution = vec3f(0.0);
-  var ray = GiQueryInput(vec4f(0.0), vec4f(0.0, 0.0, 1.0, 0.0), vec4u(0u), vec4u(0u), vec4u(0u));
+  var ray = GiQueryInput(vec4f(0.0), vec4f(0.0, 0.0, 1.0, 0.0), vec4u(0u), vec4u(0u), vec4u(0u, 0u, 0u, 1u));
   if (surface.geometric.w != 0.0) {
     let incident = gi_light_incident(frame.update.z, surface.position.xyz);
     let cosine = max(0.0, dot(surface.shading.xyz, incident.direction));
@@ -291,6 +311,9 @@ fn shadow_rays(@builtin(global_invocation_id) id: vec3u) {
       ray = gi_ray(surface, incident.direction, incident.distance);
       // End before the emitting sphere; the source itself is not an occluder.
       ray.direction.w = max(0.0, min(ray.direction.w, incident.distance - length(ray.origin.xyz - surface.position.xyz)));
+      if (ray.direction.w == 0.0) {
+        ray.self_hit.w = 1u;
+      }
       contribution = incident.color * (cosine / PI);
       atomicAdd(&control[5], 1u);
     }
@@ -369,11 +392,18 @@ fn update(@builtin(global_invocation_id) id: vec3u) {
     return;
   }
   let slot = gi_scheduled_slot(id.x);
-  if (slot >= frame.range.z || surfaces[id.x].geometric.w == 0.0) {
+  if (slot >= arrayLength(&previous)) {
+    return;
+  }
+  // This geometry capture is immutable. Empty slots stay zero in both roles
+  // and every scheduled slot writes exactly once, even for a rejected update.
+  let prior = previous[slot];
+  if (surfaces[id.x].geometric.w == 0.0) {
+    candidate[slot] = prior;
     return;
   }
   let surface = surfaces[id.x];
-  var old = previous[slot];
+  var old = prior;
   if (old.epoch != frame.range.w) {
     old = GiRadianceRecord(vec2u(0u), frame.range.w, 0u, 0.0, 0.0, 0u, 0u);
   }
@@ -400,6 +430,7 @@ fn update(@builtin(global_invocation_id) id: vec3u) {
   let count = select(old.samples + 1u, 0u, first);
   if (count == 0xffffffffu) {
     atomicOr(&control[0], 4u);
+    candidate[slot] = prior;
     return;
   }
   let variance = old.m2 / f32(max(old.samples, 1u));
@@ -414,6 +445,7 @@ fn update(@builtin(global_invocation_id) id: vec3u) {
   let m2 = select(old.m2 + delta * (luminance - mean), 0.0, first);
   if (!gi_radiance_encodable(value, frame.policy.y) || !gi_query_finite(vec3f(mean, m2, 0.0))) {
     atomicOr(&control[0], 2u);
+    candidate[slot] = prior;
     return;
   }
   candidate[slot] = GiRadianceRecord(gi_radiance_pack(value, f32(count) / (f32(count) + 8.0) * surface.emission.w, frame.policy.y),

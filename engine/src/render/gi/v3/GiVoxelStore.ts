@@ -5,7 +5,8 @@ import type { WorldRayMaterialSource } from "../../rayquery/WorldRayMaterial.js"
 import { planWorldRayMaterials } from "../../rayquery/WorldRayMaterial.js";
 import { validateWorldRayBindings } from "../../rayquery/WorldRayBindings.js";
 import { giVoxelBuildWgsl } from "../../../shaders/gi_voxel_build.js";
-import { GiExactGeometry } from "./GiExactGeometry.js";
+import { GI_ACTIVE_SURFACES_WGSL } from "../../../shaders/gi_active_surfaces.js";
+import { GI_QUERY_ABI } from "./GiQueryAbi.js";
 import type { GiBrickPoolSnapshot } from "./GiBrickPool.js";
 import { geometryQueryPipelines } from "../../../gpu/GeometryQueryPipelines.js";
 
@@ -19,7 +20,6 @@ export interface GiVoxelCapacity {
 }
 
 interface SegmentBinding {
-  readonly segment: number;
   readonly groups: ReadonlyMap<string, readonly GPUBindGroup[]>;
   readonly settings: GPUBuffer;
   readonly phase: 0 | 1;
@@ -44,11 +44,14 @@ export class GiVoxelStore {
   readonly attachments: GPUBuffer;
   readonly attachmentBanks: readonly GPUBuffer[];
   readonly attributes: GPUBuffer;
+  readonly activeOrdinary: GPUBuffer;
+  private activePipeline!: GPUComputePipeline;
+  private activeGroup!: GPUBindGroup;
+  private activeCounts!: Promise<Readonly<{ ordinary: number; exact: number }>>;
   private readonly indirect: GPUBuffer;
   get byteLength(): number {
-    return this.buffers.reduce((sum, buffer) => sum + buffer.size, 0) + (this.exact?.reservedBytes ?? 0);
+    return this.buffers.reduce((sum, buffer) => sum + buffer.size, 0);
   }
-  exact!: GiExactGeometry;
   private readonly buffers: GPUBuffer[] = [];
   private readonly handles: ResourceHandle[] = [];
   private readonly bindings: SegmentBinding[] = [];
@@ -115,7 +118,8 @@ export class GiVoxelStore {
       (32 + cells * 8 + source.layout.clusterCount) * 4,
       capacity.fragmentCapacity * 32,
       ...bankSizes,
-      cells * 64 + capacity.fragmentCapacity * 48
+      cells * 64 + capacity.fragmentCapacity * 48,
+      (1 + cells) * 4
     ];
     const total = sizes.reduce((a, b) => a + Math.max(16, b), 0);
     if (
@@ -147,6 +151,7 @@ export class GiVoxelStore {
         cells * 64 + capacity.fragmentCapacity * 48
       );
       this.indirect = this.allocate("resolve indirect arguments", 12);
+      this.activeOrdinary = this.allocate("active ordinary surface directory", sizes.at(-1)!);
     } catch (error) {
       this.destroy();
       throw error;
@@ -228,7 +233,7 @@ export class GiVoxelStore {
       throw new Error("GI geometry requires real native material projections");
     }
     // Reject the complete real material/geometry binding union before allocating
-    // geometry buffers or acquiring BLAS pages (VT consumes one extra storage).
+    // geometry buffers (VT consumes one extra storage).
     for (const bin of bins) {
       const material = planWorldRayMaterials(bin, 3, true);
       const storage = (binding: number): GPUBindGroupLayoutEntry => ({
@@ -250,11 +255,21 @@ export class GiVoxelStore {
     }
     const result = new GiVoxelStore(input.source, input.capacity, input.accounting);
     try {
-      result.exact = await GiExactGeometry.create(
-        input.source,
-        input.capacity.maximumBytes - result.byteLength,
-        input.accounting
-      );
+      result.activePipeline = await geometryQueryPipelines(device).prepare({
+        label: "GI V3/M2 active ordinary surfaces",
+        layout: { bindGroupLayouts: [{ entries: [
+          { binding: 0, visibility: GPUShaderStage.COMPUTE, buffer: { type: "read-only-storage" } },
+          { binding: 1, visibility: GPUShaderStage.COMPUTE, buffer: { type: "storage" } },
+        ] }] },
+        compute: { module: { code: GI_ACTIVE_SURFACES_WGSL }, entryPoint: "main" },
+      });
+      result.activeGroup = device.createBindGroup({
+        layout: result.activePipeline.getBindGroupLayout(0),
+        entries: [
+          { binding: 0, resource: { buffer: result.data } },
+          { binding: 1, resource: { buffer: result.activeOrdinary } },
+        ],
+      });
       for (let binIndex = 0; binIndex < bins.length; binIndex++) {
         const material = planWorldRayMaterials(bins[binIndex]!, 3, true);
         const storage = (binding: number, writable = false): GPUBindGroupLayoutEntry => ({
@@ -304,6 +319,9 @@ export class GiVoxelStore {
         if (material.virtualTextures && input.feedback === undefined) {
           throw new Error("GI voxel native VT projection requires the real feedback owner");
         }
+        const feedbackResources = material.virtualTextures
+          ? [{ binding: 1, resource: { buffer: input.feedback! } }]
+          : [];
         const cache = geometryQueryPipelines(device);
         const layouts = new Map<string, GPUBindGroupLayout[]>();
         for (const [name, entries] of stages) {
@@ -336,21 +354,23 @@ fn ordinary_queries(@builtin(global_invocation_id) id:vec3u) {
 }
 `;
         // The hybrid path reduces into one ray record across the strictly
-        // ordered native/segment/BLAS passes. No ray×shard result allocation.
+        // ordered native/segment dispatches.
         const hybridCode = /* wgsl */ `
 @group(0) @binding(13) var<storage, read> gi_cell_queue: array<u32>;
 @group(1) @binding(4) var<storage, read_write> gi_states: array<GiQueryState>;
+@group(1) @binding(5) var<uniform> queue_round: GiQueueRound;
 @compute @workgroup_size(64)
 fn hybrid_exact(@builtin(global_invocation_id) id: vec3u) {
-  if (id.x >= gi_cell_queue[2] || gi_cell_queue[1] != 0u) { return; }
-  let index = gi_cell_queue[id.x + 4u + params.revisions.z];
+  let head = queue_round.read_head;
+  if (id.x >= gi_cell_queue[head + 2u] || gi_cell_queue[head + 1u] != 0u) { return; }
+  let index = gi_cell_queue[id.x + queue_round.payload + queue_round.capacity];
   var state = gi_states[index];
   if (state.result.x != GI_EXACT_CELL || state.cursor.y != params.offsets.x) { return; }
   if (atomicLoad(&data[cell_word(state.cursor.z) + 6u]) != 2u) { return; }
   let end = bitcast<f32>(state.cursor.w);
   let hit = gi_local_exact_cell(state.cursor.z, state.ray, bitcast<f32>(state.cursor.x),
     min(end, bitcast<f32>(state.hit.x)));
-  // Shard coverage and nearest unknown distance are separate from accepted hit.
+  // Fragment coverage and nearest unknown distance are separate from accepted hit.
   if (hit.status == 5u || hit.status == 2u) {
     state.result.x = GI_FAULT;
     gi_states[index] = state;
@@ -408,8 +428,7 @@ fn hybrid_exact(@builtin(global_invocation_id) id: vec3u) {
         const exactEntries = [
           [
             ...geometryEntries.filter((entry) => entry.binding !== 3 && entry.binding !== 2),
-            storage(13),
-            storage(14)
+            storage(13)
           ],
           [storage(1), storage(2), storage(4, true)],
           feedbackEntries,
@@ -433,7 +452,12 @@ fn hybrid_exact(@builtin(global_invocation_id) id: vec3u) {
         result.hybridPipelines.push(
           await cache.prepare({
             label: "GI V3/M3 native exact interval reduction",
-            layout: { bindGroupLayouts: exactEntries.map((entries) => ({ entries: [...entries] })) },
+            layout: { bindGroupLayouts: exactEntries.map((entries, group) => ({
+              entries: group === 1 ? [...entries, {
+                binding: 5, visibility: GPUShaderStage.COMPUTE,
+                buffer: { type: "uniform" as const, hasDynamicOffset: true, minBindingSize: 16 }
+              }] : [...entries]
+            })) },
             compute: {
               module: {
                 label: "GI V3/M3 native interval",
@@ -556,9 +580,7 @@ fn hybrid_exact(@builtin(global_invocation_id) id: vec3u) {
                           ? { binding: 2, resource: { buffer: coverageData } }
                           : entry
                     ),
-                    input.feedback === undefined
-                      ? []
-                      : [{ binding: 1, resource: { buffer: input.feedback } }],
+                    feedbackResources,
                     [...material.entries]
                   ];
                   groups.set(
@@ -574,7 +596,6 @@ fn hybrid_exact(@builtin(global_invocation_id) id: vec3u) {
                   );
                 }
                 result.bindings.push({
-                  segment: segmentIndex,
                   phase,
                   bin: binIndex,
                   attachmentBank,
@@ -583,9 +604,7 @@ fn hybrid_exact(@builtin(global_invocation_id) id: vec3u) {
                   resources: [
                     entries,
                     outputResources,
-                    input.feedback === undefined
-                      ? []
-                      : [{ binding: 1, resource: { buffer: input.feedback } }],
+                    feedbackResources,
                     [...material.entries]
                   ]
                 });
@@ -608,7 +627,7 @@ fn hybrid_exact(@builtin(global_invocation_id) id: vec3u) {
   prepareHybridExact(
     window: number,
     queue: GPUBuffer,
-    queueCapacity: number,
+    rounds: GPUBuffer,
     states: GPUBuffer,
     allocate: (bytes: number) => GPUBuffer
   ): readonly { pipeline: GPUComputePipeline; groups: readonly GPUBindGroup[] }[] {
@@ -617,36 +636,20 @@ fn hybrid_exact(@builtin(global_invocation_id) id: vec3u) {
       if (binding.phase !== 1 || binding.attachmentBank !== 0) {
         continue;
       }
-      for (const shard of this.exact.shards) {
-        if (shard.segment !== binding.segment) {
-          continue;
-        }
         const settings = allocate(112);
         const words = new Uint32Array(this.parameterWords.get(binding.settings)!);
-        words.set(
-          [
-            shard.assetReference,
-            shard.primitiveBegin,
-            shard.primitiveCount,
-            shard.blas.byteOffset / 4,
-            0,
-            shard.blas.triangleOffset / 4
-          ],
-          10
-        );
         words[20] = window;
-        words[26] = queueCapacity;
         this.source.device.queue.writeBuffer(settings, 0, words);
         const resources = [
           [
             ...binding.resources[0]!.filter((entry) => ![0, 2, 3].includes(entry.binding)),
             { binding: 0, resource: { buffer: settings } },
-            { binding: 13, resource: { buffer: queue } },
-            { binding: 14, resource: { buffer: shard.blas.buffer } }
+            { binding: 13, resource: { buffer: queue } }
           ],
           [
             ...binding.resources[1]!.filter((entry) => entry.binding === 1 || entry.binding === 2),
-            { binding: 4, resource: { buffer: states } }
+            { binding: 4, resource: { buffer: states } },
+            { binding: 5, resource: { buffer: rounds, size: 16 } }
           ],
           binding.resources[2]!,
           binding.resources[3]!
@@ -660,7 +663,6 @@ fn hybrid_exact(@builtin(global_invocation_id) id: vec3u) {
           })
         );
         passes.push({ pipeline, groups });
-      }
     }
     return passes;
   }
@@ -669,7 +671,7 @@ fn hybrid_exact(@builtin(global_invocation_id) id: vec3u) {
     let count = 0;
     for (const binding of this.bindings) {
       if (binding.phase === 1 && binding.attachmentBank === 0) {
-        count += this.exact.shards.filter((shard) => shard.segment === binding.segment).length;
+        count++;
       }
     }
     return count;
@@ -690,7 +692,6 @@ fn hybrid_exact(@builtin(global_invocation_id) id: vec3u) {
     this.source.observeUse(command);
     this.encoded = true;
     this.producer = command;
-    this.exact.encode(command);
     command.clearBuffer(this.data);
     command.copyBufferToBuffer(this.source.control, 16, this.data, 20, 4);
     const dispatch = (name: string, binding: SegmentBinding, count: number) => {
@@ -725,14 +726,74 @@ fn hybrid_exact(@builtin(global_invocation_id) id: vec3u) {
       }
     }
     dispatch("publish", this.bindings[0]!, 1);
+    const active = command.gpu_encoder.beginComputePass({ label: "GI V3/M2 active ordinary surfaces" });
+    active.setPipeline(this.activePipeline);
+    active.setBindGroup(0, this.activeGroup);
+    active.dispatchWorkgroups(Math.ceil(this.brickCount * 512 / 128));
+    active.end();
+    this.captureActiveCounts(command);
     this.source.encodeBuildQueue(command);
     this.observeUse(command);
+  }
+
+  private captureActiveCounts(command: GPUCommandContext): void {
+    const device = this.source.device;
+    const staging = device.createBuffer({
+      label: "GI V3/M2 active surface counts",
+      size: 16,
+      usage: GPUBufferUsage.MAP_READ | GPUBufferUsage.COPY_DST,
+    });
+    const handle = this.accounting?.created(
+      { kind: "buffer", owner: "GI V3/M2 active counts", category: "readback", bytes: staging.size }, staging,
+    );
+    const destroy = () => {
+      staging.destroy();
+      if (handle) this.accounting!.destroyed(handle);
+    };
+    command.copyBufferToBuffer(this.data, 8, staging, 0, 12);
+    command.copyBufferToBuffer(this.activeOrdinary, 0, staging, 12, 4);
+    this.activeCounts = new Promise((resolve, reject) => {
+      command.observeSubmission({
+        submitted: (fence) => {
+          void (async () => {
+            try {
+              await fence;
+              await staging.mapAsync(GPUMapMode.READ);
+              const words = new Uint32Array(staging.getMappedRange());
+              const exact = words[0]!, generation = words[2]!, ordinary = words[3]!;
+              if (generation === 0) {
+                resolve(Object.freeze({ ordinary: 0, exact: 0 }));
+              } else if (generation !== this.source.generation || ordinary > this.brickCount * 512 ||
+                  exact > this.capacity.attachmentCapacity) {
+                reject(new Error("GI active counts exceed their geometry publication"));
+              } else {
+                resolve(Object.freeze({ ordinary, exact }));
+              }
+            } catch (error) {
+              reject(error);
+            } finally {
+              destroy();
+            }
+          })();
+        },
+        aborted: (error) => { destroy(); reject(error); },
+        failed: (error) => { destroy(); reject(error); },
+      });
+    });
+    void this.activeCounts.catch(() => undefined);
+  }
+
+  /** Metadata from a prior geometry submission, never a wait on the caller's frame. */
+  submittedActiveCounts(): Promise<Readonly<{ ordinary: number; exact: number }>> {
+    if (!this.valid || !this.producer?.wasSubmitted) {
+      throw new Error("GI active counts require a previously submitted geometry publication");
+    }
+    return this.activeCounts;
   }
 
   /** M2 cell-local exact stage; caller supplies the entered interval and reduces
    * statuses across source segments/bins. M3 owns spatial traversal scheduling. */
   prepareExactQueries(queries: GPUBuffer, results: GPUBuffer, count: number): GiCellQueryBatch {
-    const exactRevision = this.exact.revision;
     if (
       !this.valid ||
       !Number.isSafeInteger(count) ||
@@ -746,40 +807,20 @@ fn hybrid_exact(@builtin(global_invocation_id) id: vec3u) {
     }
     const alignment = this.source.device.limits.minStorageBufferOffsetAlignment;
     const stride = Math.ceil((count * 32) / alignment) * alignment;
-    const batches = this.bindings.flatMap((binding) =>
-      binding.phase === 1 && binding.attachmentBank === 0
-        ? this.exact.shards
-            .filter((shard) => shard.segment === binding.segment)
-            .map((shard) => ({ binding, shard }))
-        : []
-    );
+    const batches = this.bindings.filter((binding) => binding.phase === 1 && binding.attachmentBank === 0);
     if (results.size < stride * batches.length) {
       throw new RangeError("GI exact results must include every segment/bin slice");
     }
     const offsets: number[] = [];
     const prepared: { pipeline: GPUComputePipeline; groups: GPUBindGroup[] }[] = [];
-    for (const { binding, shard } of batches) {
+    for (const binding of batches) {
       const base = binding.bin * 4;
-      const parameters = this.allocate("exact immutable shard parameters", 112, true);
-      const original = this.parameterWords.get(binding.settings)!;
-      const parametersWords = new Uint32Array(original);
-      const words = new Uint32Array([
-        shard.assetReference,
-        shard.primitiveBegin,
-        shard.primitiveCount,
-        shard.blas.byteOffset / 4,
-        (shard.blas.byteOffset + shard.blas.plan.hierarchy.ranges.nodes!.offset) / 4,
-        shard.blas.triangleOffset / 4
-      ]);
-      parametersWords.set(words, 10);
-      this.source.device.queue.writeBuffer(parameters, 0, parametersWords);
       const resources = [
         [
           ...binding.resources[0]!.filter(
             (entry) => entry.binding !== 3 && entry.binding !== 2 && entry.binding !== 0
           ),
-          { binding: 0, resource: { buffer: parameters } },
-          { binding: 14, resource: { buffer: shard.blas.buffer } },
+          { binding: 0, resource: { buffer: binding.settings } },
           { binding: 13, resource: { buffer: queries, size: count * 48 } }
         ],
         [
@@ -798,9 +839,7 @@ fn hybrid_exact(@builtin(global_invocation_id) id: vec3u) {
     return Object.freeze({
       offsets: Object.freeze(offsets),
       encode: (command: GPUCommandContext) => {
-        if (!this.encoded || this.exact.revision !== exactRevision) {
-          throw new Error("GI cell queries require an encoded geometry producer");
-        }
+        this.assertQueryReady(command);
         this.observeUse(command);
         for (const batch of prepared) {
           const pass = command.gpu_encoder.beginComputePass({ label: "GI V3/M2 exact cell intervals" });
@@ -1008,7 +1047,6 @@ fn hybrid_exact(@builtin(global_invocation_id) id: vec3u) {
       return;
     }
     this.destroyed = true;
-    this.exact?.destroy();
     for (const buffer of this.buffers) {
       buffer.destroy();
     }

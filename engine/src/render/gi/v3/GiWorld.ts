@@ -67,6 +67,12 @@ export class GiWorld {
   private submittedFrame = 0;
   private failure: unknown;
   private currentViews = -1;
+  private signatureCapture: {
+    readonly capture: DemandCapture;
+    readonly cuts: readonly GeometryQueryCut[];
+    readonly revisions: readonly number[];
+    readonly signature: string;
+  } | null = null;
   private readonly retired = new Set<GiBrickPoolSnapshot>();
   private readonly retiredCaptures = new Set<DemandCapture>();
   private readonly geometry = new Map<number, GiVoxelStore>();
@@ -93,8 +99,9 @@ export class GiWorld {
     batchCapacity = 256,
   ): Promise<GiRadianceSolver> {
     this.assertLive(command);
-    if (batchCapacity * 3 > this.settings.worldRayBatchCapacity) {
-      throw new RangeError("GI radiance cosine cohort exceeds admitted world ray batch");
+    if (batchCapacity * 3 > this.settings.worldRayBatchCapacity ||
+        batchCapacity > this.settings.surfaceUpdatesPerFrame) {
+      throw new RangeError("GI radiance chunk exceeds the admitted ray or per-frame surface budget");
     }
     if (this.radianceCommand === command) {
       const prepared = this.radianceCandidate ?? this.radiance;
@@ -129,6 +136,7 @@ export class GiWorld {
           settings: {
             maximumBytes,
             batchCapacity,
+            surfaceUpdatesPerFrame: this.settings.surfaceUpdatesPerFrame,
             querySteps: 64,
             queryRounds: 16,
             deviceEpoch: this.deviceEpoch,
@@ -248,6 +256,7 @@ export class GiWorld {
   }
 
   private releaseDemand(): void {
+    this.signatureCapture = null;
     const previous = this.capture;
     this.capture = null;
     this.serial++;
@@ -505,7 +514,7 @@ export class GiWorld {
     let cursor = 0;
     for (const [begin, store] of stores) {
       if (store.hasQueryRetains) {
-        throw new Error("GI source seal requires retiring prepared queries before trimming BLAS");
+        throw new Error("GI source seal requires retiring prepared queries before releasing source pages");
       }
       if (begin !== cursor) {
         throw new Error("GI source sealing cannot omit or overlap a geometry window");
@@ -540,10 +549,6 @@ export class GiWorld {
             : 0;
         }
         source.releaseOrdinarySourcePages(currentRequired);
-        for (const [, store] of stores) {
-          store.exact.releaseOrdinaryShards(keys);
-          store.exact.releaseBuildResources();
-        }
         return true;
       })
       .finally(() => {
@@ -760,6 +765,12 @@ export class GiWorld {
         if (entry.product.queryPagesAvailable(entry.cut.pages, command)) {
           return entry.cut;
         }
+        const readyPages = new Set<number>();
+        for (const page of entry.cut.pages) {
+          if (entry.product.queryPagesAvailable([page], command)) {
+            readyPages.add(page);
+          }
+        }
         // Retain every available selected cluster. Missing group bounds enter
         // the GPU certificate separately, so unrelated resident regions stay valid.
         const index = geometryQueryIndex(entry.product.descriptor);
@@ -771,7 +782,7 @@ export class GiWorld {
           const group = geometryQueryClusterGroup(index, cluster);
           const at = index.groups + group * 64;
           const page = index.view.getUint32(at, true);
-          if (entry.product.queryPagesAvailable([page], command)) {
+          if (readyPages.has(page)) {
             clusters.push(cluster);
             pages.add(page);
             primitiveCount += index.view.getUint32(index.clusters + cluster * 8 + 4, true) & 65535;
@@ -805,12 +816,7 @@ export class GiWorld {
         }
         return entry.readyCut!;
       });
-      const signature = capture.entries
-        .map(
-          (entry, i) =>
-            `${entry.product.productTableSlot}/${entry.product.productGeneration}/${entry.product.contentRevision}/${cuts[i]!.clusters.join(",")}`,
-        )
-        .join(";");
+      const signature = this.sourceSignature(capture, cuts);
       if (
         this.current?.valid &&
         this.current.source === capture.source &&
@@ -1005,6 +1011,22 @@ export class GiWorld {
     } finally {
       this.preparing = false;
     }
+  }
+
+  private sourceSignature(capture: DemandCapture, cuts: readonly GeometryQueryCut[]): string {
+    const previous = this.signatureCapture;
+    const revisions = capture.entries.map(({ product }) => product.contentRevision);
+    if (
+      previous?.capture === capture &&
+      cuts.every((cut, index) => cut === previous.cuts[index] && revisions[index] === previous.revisions[index])
+    ) {
+      return previous.signature;
+    }
+    const signature = capture.entries.map(({ product }, index) =>
+      `${product.productTableSlot}/${product.productGeneration}/${revisions[index]}/${cuts[index]!.clusters.join(",")}`
+    ).join(";");
+    this.signatureCapture = { capture, cuts, revisions, signature };
+    return signature;
   }
 
   get allocatedBytes(): number {

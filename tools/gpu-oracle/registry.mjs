@@ -10,6 +10,16 @@
 //   note         provenance, or the exact observed blocker, shown in reports
 
 export const oracles = Object.freeze([
+  Object.freeze({
+    name: "gi-v3-sponza",
+    file: "engine/tests/oracle/gi-v3-sponza-gpu.mjs",
+    url: "/engine/tests/oracle/gi-v3-sponza-gpu.mjs",
+    entry: "runGiV3SponzaGpu",
+    requiredFeatures: ["timestamp-query"],
+    allowPrefixes: [".local/assets/sponza/", ".local/extreme-web-asset/", "engine/src/render/assets/"],
+    timeoutMs: 900000,
+    description: "Real Sponza visibility/depth, isolated GI V3 world and 1080p View replay with camera turn and return."
+  }),
   Object.freeze({name:"gi-v3-screen",file:"engine/tests/oracle/gi-v3-screen-gpu.mjs",url:"/engine/tests/oracle/gi-v3-screen-gpu.mjs",entry:"runGiV3ScreenGpu",requiredFeatures:["texture-formats-tier1","timestamp-query"],requiredLimits:{maxStorageBuffersPerShaderStage:16},allowPrefixes:["engine/src/assets/web-cook/wasm/vendor/","engine/src/render/assets/"],description:"GI V3 M5 screen/Native isolated closure."}),
   Object.freeze({ name: "gi-v3-radiance", file: "engine/tests/oracle/gi-v3-radiance-gpu.mjs", url: "/engine/tests/oracle/gi-v3-radiance-gpu.mjs", entry: "runGiV3RadianceGpu", requiredLimits: { maxStorageBuffersPerShaderStage: 16 }, requiredFeatures: ["timestamp-query"], allowPrefixes: ["engine/src/assets/web-cook/wasm/vendor/", "engine/src/render/assets/"], description: "GI V3 M4 surface radiance, strict Jacobi and captured lighting lifecycle." }),
   Object.freeze({ name: "gi-v3-query", file: "engine/tests/oracle/gi-v3-query-gpu.mjs", url: "/engine/tests/oracle/gi-v3-query-gpu.mjs", entry: "runGiV3QueryGpu", requiredLimits: { maxStorageBuffersPerShaderStage: 16 }, requiredFeatures: ["timestamp-query"], allowPrefixes: ["engine/src/assets/web-cook/wasm/vendor/"], description: "GI V3 M3 occupancy, conservative distance and complete ordered GPU query." }),

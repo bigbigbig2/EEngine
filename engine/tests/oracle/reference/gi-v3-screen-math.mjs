@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { GI_SCREEN_ABI } from "../../../.test-dist/render/gi/v3/GiScreenAbi.js";
 import { giScreenWgsl, GI_SCREEN_DEPTH_WGSL } from "../../../.test-dist/shaders/gi_screen.js";
 import { HZB_FROM_DEPTH_COMPUTE_WGSL } from "../../../.test-dist/shaders/hzb_reduce.js";
 
@@ -64,16 +65,16 @@ fn oracle() {
     layout: "auto",
     compute: { module, entryPoint: "oracle" },
   });
-  const guideWords = await read(screen.guide.guides),
-    identityWords = await read(screen.guide.identities),
+  const guideWords = await read(screen.guide.guides[screen.guideIndex]),
+    identityWords = await read(screen.guide.identities[screen.guideIndex]),
     outgoingWords = await read(screen.historyOutgoing);
   const previousGuide = buffer(guideWords.byteLength, guideWords),
     previousIdentity = buffer(identityWords.byteLength, identityWords),
     previousOutgoing = buffer(outgoingWords.byteLength, outgoingWords);
   const all = [
     [0, frame],
-    [1, screen.guide.guides],
-    [2, screen.guide.identities],
+    [1, screen.guide.guides[screen.guideIndex]],
+    [2, screen.guide.identities[screen.guideIndex]],
     [3, previousGuide],
     [4, previousIdentity],
     [15, previousOutgoing],
@@ -191,7 +192,8 @@ fn oracle() {
     device.queue.writeBuffer(previousIdentity, 0, identityWords);
     const wrongDepth = guideWords.slice();
     const wrongFloats = new Float32Array(wrongDepth.buffer);
-    for (let i = 0; i < wrongDepth.length / 16; i++) wrongFloats[i * 16 + 3] = 4;
+    const guideStride = GI_SCREEN_ABI.guideBytes / 4;
+    for (let i = 0; i < wrongDepth.length / guideStride; i++) wrongFloats[i * guideStride + 3] = 4;
     device.queue.writeBuffer(previousGuide, 0, wrongDepth);
     assert.equal((await replay())[39 * 4 + 3], 0, "disocclusion depth mismatch rejects previous outgoing");
     device.queue.writeBuffer(previousGuide, 0, guideWords);

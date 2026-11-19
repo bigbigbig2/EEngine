@@ -1,5 +1,5 @@
 import { GI_QUERY_ABI_WGSL } from "../render/gi/v3/GiQueryAbi.js";
-import { GI_SCREEN_GUIDE_WGSL } from "../render/gi/v3/GiScreenAbi.js";
+import { GI_SCREEN_ABI, GI_SCREEN_GUIDE_WGSL } from "../render/gi/v3/GiScreenAbi.js";
 import { GI_RADIANCE_TYPES_WGSL } from "../render/gi/v3/GiRadianceAbi.js";
 import { atmosphereRuntimeWgsl } from "./atmosphere/runtime.js";
 import { cloudBindingsWgsl, CLOUD_TRANSPORT_WGSL } from "./clouds.js";
@@ -78,10 +78,12 @@ struct GiScreenRay {
 @group(0) @binding(19) var<storage, read_write> screen_samples: array<vec4f>;
 @group(0) @binding(20) var current_diffuse: texture_2d<f32>;
 @group(0) @binding(21) var<storage, read_write> arguments: array<u32>;
+@group(0) @binding(22) var<storage, read_write> receiver_tiles: array<vec4u>;
+@group(0) @binding(23) var<storage, read_write> receiver_cursor: array<u32>;
 
-@compute @workgroup_size(1)
-fn work_arguments() {
-  let count = min(frame.work.y, gi_count() - min(gi_count(), frame.work.x));
+const RECEIVER_HEADER = ${GI_SCREEN_ABI.receiverHeaderBytes / 4}u;
+
+fn write_arguments(count: u32) {
   arguments[0] = count * 36u;
   arguments[1] = (count * 36u + 63u) / 64u;
   arguments[2] = 1u;
@@ -89,6 +91,89 @@ fn work_arguments() {
   arguments[4] = (count + 63u) / 64u;
   arguments[5] = 1u;
   arguments[6] = 1u;
+}
+
+@compute @workgroup_size(1)
+fn work_arguments() {
+  let count = min(frame.work.y, gi_count() - min(gi_count(), frame.work.x));
+  write_arguments(count);
+}
+
+var<workgroup> receiver_prefix: array<u32, 128>;
+
+// One workgroup owns the scan. Ranks count bits in tile/lane order, starting
+// at the pixel after the last submitted selection even when membership changes.
+@compute @workgroup_size(128)
+fn receiver_arguments(@builtin(local_invocation_index) lane: u32) {
+  let tile_count = arrayLength(&receiver_tiles);
+  let span = (tile_count + 127u) / 128u;
+  let first = lane * span;
+  let end = min(first + span, tile_count);
+  var count = 0u;
+  for (var i = first; i < end; i++) {
+    let tile = receiver_tiles[i];
+    receiver_tiles[i].z = count;
+    count += countOneBits(tile.x) + countOneBits(tile.y);
+  }
+  receiver_prefix[lane] = count;
+  workgroupBarrier();
+  for (var offset = 1u; offset < 128u; offset *= 2u) {
+    var add = 0u;
+    if (lane >= offset) { add = receiver_prefix[lane - offset]; }
+    workgroupBarrier();
+    receiver_prefix[lane] += add;
+    workgroupBarrier();
+  }
+  let base = receiver_prefix[lane] - count;
+  for (var i = first; i < end; i++) {
+    receiver_tiles[i].z += base;
+  }
+  let total = receiver_prefix[127];
+  let cursor = receiver_cursor[0];
+  let start_tile = cursor / 64u;
+  if (start_tile >= first && start_tile < end) {
+    let tile = receiver_tiles[start_tile];
+    let bit = cursor % 64u;
+    let mask = (1u << (bit % 32u)) - 1u;
+    let before = select(countOneBits(tile.x & mask),
+      countOneBits(tile.x) + countOneBits(tile.y & mask), bit >= 32u);
+    atomicStore(&queue[6], tile.z + before);
+  }
+  if (lane == 0u) {
+    let scheduled = min(total, frame.work.y);
+    atomicStore(&queue[0], total);
+    atomicStore(&queue[4], scheduled);
+    atomicStore(&queue[5], total - scheduled);
+    write_arguments(scheduled);
+  }
+}
+
+@compute @workgroup_size(64)
+fn select_receivers(@builtin(global_invocation_id) id: vec3u) {
+  let scheduled = atomicLoad(&queue[4]);
+  if (id.x >= scheduled) { return; }
+  let rank = (atomicLoad(&queue[6]) + id.x) % atomicLoad(&queue[0]);
+  var low = 0u;
+  var high = arrayLength(&receiver_tiles);
+  while (low + 1u < high) {
+    let mid = (low + high) / 2u;
+    if (receiver_tiles[mid].z <= rank) { low = mid; }
+    else { high = mid; }
+  }
+  let tile = receiver_tiles[low];
+  var local = rank - tile.z;
+  let split = countOneBits(tile.x);
+  let upper = local >= split;
+  if (upper) { local -= split; }
+  var bits = select(tile.x, tile.y, upper);
+  for (var i = 0u; i < local; i++) { bits &= bits - 1u; }
+  let bit = firstTrailingBit(bits) + select(0u, 32u, upper);
+  let tiles_x = (frame.size.x + 7u) / 8u;
+  let p = vec2u(low % tiles_x, low / tiles_x) * 8u + vec2u(bit % 8u, bit / 8u);
+  atomicStore(&queue[RECEIVER_HEADER + id.x], p.y * frame.size.x + p.x);
+  if (id.x + 1u == scheduled) {
+    receiver_cursor[0] = (low * 64u + bit + 1u) % (arrayLength(&receiver_tiles) * 64u);
+  }
 }
 
 @group(1) @binding(0) var<uniform> domain: vec4u;
@@ -153,13 +238,16 @@ fn sh_basis(d: vec3f) -> array<f32, 9> {
     );
 }
 
-fn irradiance(probe: GiProbe, n: vec3f) -> vec3f {
-  let basis = sh_basis(n);
+fn irradiance_with_basis(probe: GiProbe, basis: array<f32, 9>) -> vec3f {
   var value = probe.sh[0].xyz * basis[0];
   for (var i = 1u; i < 9u; i++) {
     value += probe.sh[i].xyz * basis[i] * select(0.25, 2.0 / 3.0, i < 4u);
   }
   return max(value, vec3f(0.0)); // E/pi: convolution constants already divided by pi.
+}
+
+fn irradiance(probe: GiProbe, n: vec3f) -> vec3f {
+  return irradiance_with_basis(probe, sh_basis(n));
 }
 
 fn same_surface(a: GiScreenIdentity, b: GiScreenIdentity, exact: bool) -> bool {
@@ -184,7 +272,7 @@ fn compatible(a: GiScreenGuide, b: GiScreenGuide, ai: GiScreenIdentity, bi: GiSc
 
 fn gi_ray_pixel(work: u32) -> u32 {
   if (frame.work.z != 0u) {
-    return atomicLoad(&queue[4u + work]);
+    return atomicLoad(&queue[RECEIVER_HEADER + work]);
   }
   let tile = vec2u(work % frame.size.z, work / frame.size.z);
   let p = probe_pixel(tile);
@@ -192,7 +280,7 @@ fn gi_ray_pixel(work: u32) -> u32 {
 }
 
 fn gi_count() -> u32 {
-  return select(frame.size.z * frame.size.w, atomicLoad(&queue[0]), frame.work.z != 0u);
+  return select(frame.size.z * frame.size.w, atomicLoad(&queue[4]), frame.work.z != 0u);
 }
 
 struct GiScreenHit {
@@ -505,7 +593,6 @@ fn probe_guide(p: GiProbe, pixel: GiScreenGuide) -> GiScreenGuide {
       vec4f(p.position.xyz, p.normal.w),
       vec4u(gi_screen_pack_normal(p.normal.xyz), 0u, 0u, 0u),
       vec4f(0.0, 0.0, 0.0, pixel.motion.w),
-      vec4f(0.0),
     );
 }
 
@@ -574,15 +661,12 @@ fn surface_weight(probe: GiProbe, guide: GiScreenGuide) -> f32 {
   return exp(-(a * a + b * b) * inv * inv * 7000.0) * facing * facing;
 }
 
-@compute @workgroup_size(8, 8)
-fn reconstruct(@builtin(global_invocation_id) id: vec3u) {
-  if (any(id.xy >= frame.size.xy)) {
-    return;
-  }
+fn reconstruct_pixel(id: vec2u) -> bool {
   let pixel = id.y * frame.size.x + id.x;
   let guide = guides[pixel];
   var value = vec4f(0.0);
   if (guide.position.w > 0.0) {
+    let basis = sh_basis(gi_screen_normal(guide.normals.y));
     let position = (vec2f(id.xy) + 0.5) / 16.0 - 0.5;
     let base = vec2i(floor(position));
     let fraction = fract(position);
@@ -622,7 +706,7 @@ fn reconstruct(@builtin(global_invocation_id) id: vec3u) {
             spatial = wanted * max(1.0 - length(vec2f(f32(dx), f32(dy)) - fraction) / 2.9, 0.02) * 0.5;
           }
           let weight = max(spatial, 0.001) * surface_weight(probe, guide);
-          light += irradiance(probe, gi_screen_normal(guide.normals.y)) * weight;
+          light += irradiance_with_basis(probe, basis) * weight;
           total += weight;
         }
       }
@@ -635,15 +719,30 @@ fn reconstruct(@builtin(global_invocation_id) id: vec3u) {
         atomicOr(&queue[2], 1u);
       }
     } else {
-      let at = atomicAdd(&queue[0], 1u);
-      if (at < frame.size.x * frame.size.y) {
-        atomicStore(&queue[4u + at], pixel);
-      } else {
-        atomicStore(&queue[1], 1u);
-      }
+      value.w = -1.0; // Deferred unless the scheduled receiver overwrites it.
     }
   }
   textureStore(output_diffuse, vec2i(id.xy), value);
+  return value.w < 0.0;
+}
+
+var<workgroup> receiver_mask: array<atomic<u32>, 2>;
+
+@compute @workgroup_size(8, 8)
+fn reconstruct(@builtin(global_invocation_id) id: vec3u,
+  @builtin(workgroup_id) group: vec3u, @builtin(local_invocation_index) lane: u32) {
+  if (lane < 2u) { atomicStore(&receiver_mask[lane], 0u); }
+  workgroupBarrier();
+  if (all(id.xy < frame.size.xy)) {
+    if (reconstruct_pixel(id.xy)) {
+      atomicOr(&receiver_mask[lane / 32u], 1u << (lane % 32u));
+    }
+  }
+  workgroupBarrier();
+  if (lane == 0u) {
+    let tile = group.y * ((frame.size.x + 7u) / 8u) + group.x;
+    receiver_tiles[tile] = vec4u(atomicLoad(&receiver_mask[0]), atomicLoad(&receiver_mask[1]), 0u, 0u);
+  }
 }
 
 fn depth_gradient(p: vec2i, distance: f32) -> vec2f {
@@ -683,12 +782,13 @@ fn temporal(@builtin(global_invocation_id) id: vec3u) {
   let guide = guides[index];
   let center = vec2f(id.xy) + 0.5;
   var value = textureLoad(current_diffuse, vec2i(id.xy), 0);
+  let deferred = value.w < 0.0;
   if (guide.position.w <= 0.0 || !gi_query_finite(value.xyz)) {
     value = vec4f(0.0);
   }
   let uv = center / vec2f(frame.size.xy) - guide.motion.xy;
   if
-    (value.w > 0.0
+    ((value.w > 0.0 || (deferred && publication[0] == 0u))
       && guide.normals.w != 0u
       && frame.policy.z != 0.0
       && all(uv > vec2f(0.0))
@@ -732,6 +832,10 @@ fn temporal(@builtin(global_invocation_id) id: vec3u) {
     }
     if (total > 0.0) {
       history /= total;
+      if (deferred) {
+        textureStore(output_diffuse, vec2i(id.xy), vec4f(history.xyz, 1.0));
+        return;
+      }
       let moved = length(guide.motion.xy * vec2f(frame.size.xy));
       let settled = min(1.0 - pow(1.0 - 0.08, frame.policy.w * 60.0), 0.08);
       let alpha = max(settled, min(settled + moved * 0.03, 0.5));
@@ -751,7 +855,7 @@ fn temporal(@builtin(global_invocation_id) id: vec3u) {
       value = vec4f(mix(clamp(history.xyz, low, high), value.xyz, alpha), value.w);
     }
   }
-  textureStore(output_diffuse, vec2i(id.xy), value);
+  textureStore(output_diffuse, vec2i(id.xy), select(value, vec4f(0.0), deferred));
 }
 `;
 }

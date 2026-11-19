@@ -1,5 +1,5 @@
 export const GI_SCREEN_ABI = Object.freeze({
-  guideBytes: 64,
+  guideBytes: 48,
   identityBytes: 64,
   probeBytes: 176,
   probeIdentityBytes: 64,
@@ -7,8 +7,13 @@ export const GI_SCREEN_ABI = Object.freeze({
   frameBytes: 352,
   spacing: 16,
   rays: 36,
-  receiverHeaderBytes: 16,
-  counters: Object.freeze({ receivers: 0, overflow: 1, numericFault: 2, rejectedCohorts: 3 }),
+  receiverHeaderBytes: 32,
+  receiverTileBytes: 16,
+  receiverCursorBytes: 16,
+  workArgumentsBytes: 28,
+  rayDispatchOffset: 4,
+  projectDispatchOffset: 16,
+  counters: Object.freeze({ receivers: 0, overflow: 1, numericFault: 2, rejectedCohorts: 3, scheduled: 4, deferred: 5 }),
 });
 
 export const GI_SCREEN_GUIDE_WGSL = /* wgsl */ `
@@ -16,7 +21,6 @@ struct GiScreenGuide {
   position: vec4f,       // world xyz, positive view depth; zero is invalid
   normals: vec4u,       // geometric oct, native shading oct, side, motion valid
   motion: vec4f,        // currentUV-previousUV, expected previous depth, surface footprint
-  previous: vec4f,      // previous world xyz, reserved
 }
 struct GiScreenIdentity {
   instance: vec4u,      // Scene set, slot lifetime, local id, set generation

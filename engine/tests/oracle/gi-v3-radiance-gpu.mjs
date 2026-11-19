@@ -47,6 +47,14 @@ export async function runGiV3RadianceGpu(device) {
       local = await giRadianceFixture(device, fixture, ledger);
       query = local.query;
       const store = local.store;
+      const data = await read(store.data), attributes = await read(store.attributes);
+      const ordinary = [];
+      for (let cell = 0; cell < 512; cell++) {
+        if (data[32 + cell * 8] === 1 && data[32 + cell * 8 + 6] === 1) ordinary.push(cell);
+      }
+      const budget = 8;
+      const expectedActive = ordinary.length + data[2];
+      assert.ok(ordinary.length >= budget * 2, "ordinary seed and Jacobi both span multiple real slices");
       solver = await GiRadianceSolver.create({
         query,
         lighting: {
@@ -63,14 +71,21 @@ export async function runGiV3RadianceGpu(device) {
         },
         settings: {
           batchCapacity: 512,
+          surfaceUpdatesPerFrame: budget,
           querySteps: 32,
-          queryRounds: 8,
+          // The analytic closure uses one 8^3 brick. A ray crosses at most
+          // 3*7 internal planes, two exterior intervals and the endpoints.
+          // Budget exhaustion is exercised separately by the Query oracle.
+          queryRounds: 24,
           maximumBytes: 64 * 1024 ** 2,
           deviceEpoch: 1,
           originEpoch: 1,
         },
         accounting: ledger,
       });
+      assert.deepEqual(solver.domains.map(({ activeCount }) => activeCount), [ordinary.length, data[2]]);
+      assert.equal(solver.sweepChunks, Math.ceil(expectedActive / budget));
+      const seedSlices = [], jacobiSlices = [];
       command = GPUCommandContext.create(graphics, "Renderer/visibility-frame");
       solver.encode(command);
       command.abort(new Error("M4 seed abort"));
@@ -80,15 +95,41 @@ export async function runGiV3RadianceGpu(device) {
         solver.encode(command);
       });
       assert.equal(solver.completedSweeps, 0);
+      assert.equal(solver.publishedParity, 0);
+      const firstCandidate = await read(solver.domains[0].values[1]);
+      assert.equal(ordinary.filter((cell) => firstCandidate[cell * 8 + 7] === 1).length, budget);
+      seedSlices.push((await read(solver.control))[1]);
+      command = GPUCommandContext.create(graphics, "Renderer/visibility-frame");
+      solver.encode(command);
+      command.abort(new Error("M4 partial seed abort"));
+      assert.equal(solver.completedSweeps, 0);
+      assert.equal(solver.publishedParity, 0);
+      assert.deepEqual(await read(solver.domains[0].values[1]), firstCandidate);
+      for (let i = 1; i < solver.sweepChunks; i++) {
+        await submit((command) => {
+          solver.encode(command);
+          assert.equal(solver.publishedParity, 0, "recording even the final slice cannot publish it");
+        });
+        const counters = await read(solver.control);
+        assert.equal(counters[0], 0);
+        assert.equal(counters[3], 0);
+        seedSlices.push(counters[1]);
+        assert.equal(solver.publishedParity, Number(i + 1 === solver.sweepChunks));
+      }
+      assert.deepEqual(seedSlices, Array.from({ length: solver.sweepChunks }, (_, i) => Math.min(budget, expectedActive - i * budget)));
       const candidate = await read(solver.domains[0].values[1]);
-      assert.ok(
-        candidate.some((v, i) => i % 8 === 7 && v === 1),
-        "ordinary direct/emission seed initialized",
-      );
-      const data = await read(store.data),
-        attributes = await read(store.attributes);
-      for (let cell = 0; cell < 512; cell++) {
-        if (data[32 + cell * 8] !== 1 || data[32 + cell * 8 + 6] !== 1) continue;
+      const exactSeed = await read(solver.domains[1].values[1]);
+      const initializedPerFrame = seedSlices.map(() => 0);
+      for (const [records, slots] of [[candidate, ordinary], [exactSeed, Array.from({ length: data[2] }, (_, i) => i)]]) {
+        for (const slot of slots) {
+          assert.equal(records[slot * 8 + 7], 1, "all ordinary and exact slots seeded before parity flips");
+          const serial = records[slot * 8 + 6];
+          assert.ok(serial >= 1 && serial <= seedSlices.length);
+          initializedPerFrame[serial - 1]++;
+        }
+      }
+      assert.deepEqual(initializedPerFrame, seedSlices, "every submitted budget slot initialized a unique published surface");
+      for (const cell of ordinary) {
         assert.equal(candidate[cell * 8 + 7], 1);
         assert.equal(
           decodeFloat16(candidate[cell * 8] & 65535),
@@ -96,7 +137,6 @@ export async function runGiV3RadianceGpu(device) {
           "Le injected once in direct seed",
         );
       }
-      for (let i = 1; i < solver.sweepChunks; i++) await submit((command) => solver.encode(command));
       assert.equal(solver.completedSweeps, 1);
       assert.equal(solver.publishedParity, 1);
       const previous = await read(solver.domains[0].values[1]);
@@ -111,16 +151,36 @@ export async function runGiV3RadianceGpu(device) {
       let analyticRays = 0,
         analyticHits = 0;
       for (let i = 0; i < solver.sweepChunks; i++) {
-        await submit((command) => solver.encode(command));
-        if (i === 0) {
+        if (i + 1 === solver.sweepChunks) {
+          const unpublished = await read(solver.publications[0]);
+          command = GPUCommandContext.create(graphics, "Renderer/visibility-frame");
+          solver.encode(command);
+          command.abort(new Error("M4 final Jacobi slice abort"));
+          assert.equal(solver.completedSweeps, 1);
+          assert.equal(solver.publishedParity, 1);
+          assert.deepEqual(await read(solver.publications[0]), unpublished);
+        }
+        await submit((command) => {
+          solver.encode(command);
+          assert.equal(solver.acquirePublished(command).parity, 1, "gather and View share the frozen previous sweep");
+        });
+        const counters = await read(solver.control);
+        const expected = Math.min(budget, expectedActive - i * budget);
+        assert.equal(counters[0], 0);
+        assert.equal(counters[1] + counters[2] + counters[3], expected, "every scheduled surface reports one result");
+        assert.equal(counters[4], expected * 3, "short chunks launch only active gather rays");
+        jacobiSlices.push({ surfaces: expected, unknown: counters[3] });
+        assert.equal(solver.publishedParity, Number(i + 1 < solver.sweepChunks));
+        assert.deepEqual(await read(solver.domains[0].values[1]), previous, "candidate may not modify the frozen previous bank");
+        if ((i + 1) * budget <= ordinary.length) {
           const rayWords = await read(solver.rays),
             rf = new Float32Array(rayWords.buffer),
             surfaceWords = await read(solver.surfaces),
             sf = new Float32Array(surfaceWords.buffer),
             order = await read(solver.domains[0].schedule),
             actual = await read(solver.domains[0].values[0]);
-          for (let lane = 0; lane < 512; lane++) {
-            if (sf[lane * 28 + 7] === 0) continue;
+          for (let lane = 0; lane < budget; lane++) {
+            assert.equal(sf[lane * 28 + 7], 1, "every lane in the ordinary slice has a surface");
             let total = 0;
             for (let r = 0; r < 3; r++) {
               const at = (lane * 3 + r) * 20,
@@ -140,19 +200,16 @@ export async function runGiV3RadianceGpu(device) {
               analyticHits += Number.isFinite(nearest) ? 1 : 0;
               analyticRays++;
             }
-            const expected = 2 + (sf[lane * 28 + 12] * total) / 3,
-              observed = decodeFloat16(
-                actual[
-                  (lane < order[0]
-                    ? order[4 + lane]
-                    : lane - order[0] < order[1]
-                      ? order[4 + 512 + lane - order[0]]
-                      : order[4 + 1024 + lane - order[0] - order[1]]) * 8
-                ] & 65535,
-              );
+            const rank = i * budget + lane;
+            const slots = ordinary.length;
+            const scheduled = rank < order[0] ? order[4 + rank]
+              : rank < order[0] + order[1] ? order[4 + slots + rank - order[0]]
+                : order[4 + 2 * slots + rank - order[0] - order[1]];
+            const expected = 2 + (sf[lane * 28 + 12] * total) / 3;
+            const observed = decodeFloat16(actual[scheduled * 8] & 65535);
             assert.ok(
               Math.abs(observed - expected) < 0.003,
-              `actual cosine ray/independent two-triangle reference ${observed}/${expected}`,
+              `actual cosine ray/independent two-triangle reference ${observed}/${expected} lane=${lane}`,
             );
           }
         }
@@ -162,6 +219,7 @@ export async function runGiV3RadianceGpu(device) {
         "actual gather has both accepted transport and confirmed environment",
       );
       assert.equal(solver.completedSweeps, 2);
+      assert.deepEqual(await read(solver.domains[1].values[1]), exactSeed, "exact gather also preserves the frozen previous bank");
       const next = await read(solver.domains[0].values[0]);
       assert.ok(
         next.some((v, i) => i % 8 === 0 && decodeFloat16(v & 65535) > decodeFloat16(previous[i] & 65535)),
@@ -210,6 +268,7 @@ export async function runGiV3RadianceGpu(device) {
       });
       await GPUDatabase.preparePipelines(graphics);
       await submit((command) => lights.database.update(command, true));
+      const singleCounts = await single.store.submittedActiveCounts();
       directSolver = await GiRadianceSolver.create({
         query: single.query,
         lighting: {
@@ -226,6 +285,7 @@ export async function runGiV3RadianceGpu(device) {
         },
         settings: {
           batchCapacity: 512,
+          surfaceUpdatesPerFrame: singleCounts.ordinary,
           querySteps: 32,
           queryRounds: 8,
           maximumBytes: 64 * 1024 ** 2,
@@ -238,9 +298,10 @@ export async function runGiV3RadianceGpu(device) {
       const directValues = await read(directSolver.domains[0].values[1]),
         positions = await read(directSolver.surfaces),
         pf = new Float32Array(positions.buffer);
+      const schedule = await read(directSolver.domains[0].schedule);
       let checked = 0;
-      for (let i = 0; i < 512; i++) {
-        if (pf[i * 28 + 7] === 0) continue;
+      for (let i = 0; i < singleCounts.ordinary; i++) {
+        assert.equal(pf[i * 28 + 7], 1);
         const x = pf[i * 28],
           y = pf[i * 28 + 1],
           z = pf[i * 28 + 2],
@@ -250,7 +311,6 @@ export async function runGiV3RadianceGpu(device) {
           atten = spot * spot * (3 - 2 * spot);
         const incident = Math.PI + 1 + (10 * c) / (d * d) + (2 * atten * c) / (d * d);
         const expected = 2 + (decodeFloat16(0x3266) * incident) / Math.PI;
-        const schedule = await read(directSolver.domains[0].schedule);
         const actual = decodeFloat16(directValues[schedule[4 + i] * 8] & 65535);
         assert.ok(
           Math.abs(actual - expected) < 0.005,
@@ -470,6 +530,7 @@ export async function runGiV3RadianceGpu(device) {
       assert.ok(timings.every((v) => Number.isFinite(v) && v >= 0));
       return {
         scope: "M4 real two-plane Jacobi integration",
+        budgetedSweep: { ordinary: ordinary.length, exact: data[2], budget, seedSlices, jacobiSlices },
         math,
         analyticRays,
         analyticHits,

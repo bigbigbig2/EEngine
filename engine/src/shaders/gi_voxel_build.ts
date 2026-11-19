@@ -101,7 +101,6 @@ struct Row { flags: u32, count: u32, offset: u32, state: u32, slot: u32, generat
 @group(0) @binding(5) var<storage, read> source_catalog: array<vec4u>;
 @group(0) @binding(6) var<storage, read_write> data: array<atomic<u32>>;
 @group(0) @binding(7) var<storage, read_write> fragments: array<vec4u>;
-@group(0) @binding(14) var<storage, read> exact_as:array<u32>;
 @group(1) @binding(0) var<storage, read_write> attachments: array<GiExceptionSurface>;
 @group(1) @binding(1) var<storage, read> identities: array<vec4u>;
 @group(1) @binding(2) var<storage, read> material_data: array<u32>;
@@ -431,7 +430,7 @@ fn gi_local_exact_cell(cell: u32, ray: GiQueryInput, t_min: f32, t_max: f32) -> 
     return result;
   }
   // A sealed generation may release ordinary-only pages. Route before decoding
-  // so another shard/bin cannot dereference their retired payload locations.
+  // so another segment/bin cannot dereference their retired payload locations.
   let begin = atomicLoad(&data[at + 3u]);
   let count = atomicLoad(&data[at]);
   for (var index = begin; index < begin + count; index++) {
@@ -439,14 +438,7 @@ fn gi_local_exact_cell(cell: u32, ray: GiQueryInput, t_min: f32, t_max: f32) -> 
     let assignment = assignments[fragment.x / 128u];
     let catalog_at = 4u + assignment.y * 4u;
     let instance = source_instances[assignment.x];
-    if (source_catalog[catalog_at + 1u].x != params.counts.w ||
-        instance.geometry_record_index != params.geometry.instance_first) {
-      continue;
-    }
-    let local = source_catalog[catalog_at + 1u].y;
-    let global_primitive = product_heap[params.geometry.prefix_word + local] + fragment.x % 128u;
-    if (global_primitive < params.geometry.instance_count ||
-        global_primitive - params.geometry.instance_count >= params.geometry.group_begin) {
+    if (source_catalog[catalog_at + 1u].x != params.counts.w) {
       continue;
     }
     let material_route = route(instance.material_handle);
@@ -459,22 +451,11 @@ fn gi_local_exact_cell(cell: u32, ray: GiQueryInput, t_min: f32, t_max: f32) -> 
       result.status = 5u;
       return result;
     }
-    let base = params.geometry.reserved0;
-    if (exact_as[base + 2u] != 0u || exact_as[base] != params.geometry.group_begin) {
-      result.status = 5u;
-      return result;
-    }
-    let primitive = global_primitive - params.geometry.instance_count;
-    let position = params.geometry.reserved2 + primitive * 12u;
-    if (exact_as[position + 3u] == 0u) {
-      result.status = 2u;
-      return result;
-    }
     let model = eengine_instance_current_object_to_world(instance);
     var triangle = decoded;
-    triangle.p0 = (model * vec4f(bitcast<vec3f>(vec3u(exact_as[position], exact_as[position + 1u], exact_as[position + 2u])), 1.0)).xyz;
-    triangle.p1 = (model * vec4f(bitcast<vec3f>(vec3u(exact_as[position + 4u], exact_as[position + 5u], exact_as[position + 6u])), 1.0)).xyz;
-    triangle.p2 = (model * vec4f(bitcast<vec3f>(vec3u(exact_as[position + 8u], exact_as[position + 9u], exact_as[position + 10u])), 1.0)).xyz;
+    triangle.p0 = (model * vec4f(decoded.p0, 1.0)).xyz;
+    triangle.p1 = (model * vec4f(decoded.p1, 1.0)).xyz;
+    triangle.p2 = (model * vec4f(decoded.p2, 1.0)).xyz;
     result.tested++;
     let hit = triangle_hit(origin, direction, triangle, t_min, result.distance);
     if (!hit.accepted) {

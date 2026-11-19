@@ -10,6 +10,7 @@ verifies:
     - engine/src/shaders/native_surface.ts
     - engine/src/shaders/native_material.ts
     - engine/tests/oracle/gi-v3-screen-gpu.mjs
+    - engine/tests/oracle/gi-v3-sponza-gpu.mjs
     - engine/tests/oracle/reference/gi-v3-screen-fixture.mjs
     - engine/tests/oracle/reference/gi-v3-screen-math.mjs
     - engine/src/render/gi/v3/GiRadianceSolver.ts
@@ -28,8 +29,8 @@ verifies:
     - engine/src/render/gi
     - engine/src/render/gi/v3/GiWorld.ts
     - engine/src/render/gi/v3/GiVoxelStore.ts
-    - engine/src/render/gi/v3/GiExactGeometry.ts
     - engine/src/shaders/gi_voxel_build.ts
+    - engine/src/shaders/gi_active_surfaces.ts
     - engine/tests/oracle/gi-v3-voxel-gpu.mjs
     - engine/tests/oracle/reference/gi-v3-coverage.mjs
     - engine/src/render/gi/v3/GiBrickPool.ts
@@ -235,7 +236,7 @@ M5可用隔离closure验证新producer→D→相同Native数学；不得把V3挂
 
 ### M6a：一次ownership切换
 
-切换前M1～M5各闭包已完成，待执行的完整场景检查只留本单元。一次修改全部直接消费者：
+M6a 的进入条件是 M1～M5 隔离闭合，并满足用户对本轮性能架构重构设定的切换前要求。当前剩余架构缺口见[第18节](#18-m1m5性能架构重构实施结果2026-11-19)。切换时在同一单元修改全部直接消费者。
 
 | 当前owner/seam | 切换要求 |
 | --- | --- |
@@ -394,14 +395,14 @@ Artifacts：`.local/gi-v3-research/m1/build-accepted.txt`、`contracts-accepted.
 
 ## 14. M2实施、逐项复核与验证（2026-11-17）
 
-本轮按第5节实现并核对 `GiVoxelStore`、`GiExactGeometry` 与 native surface GI projection。生产仍保持 Surfel V2，M2输出仅是下一代 geometry/surface candidate，radiance、distance、screen 和 M6 切换不在本轮范围。
+本轮按第5节实现并核对 `GiVoxelStore` 与 native surface GI projection。生产仍保持 Surfel V2，M2输出仅是下一代 geometry/surface candidate，radiance、distance、screen 和 M6 切换不在本轮范围。后续性能重构已删除 GI 专属 `GiExactGeometry` owner，删除边界与新 M2/M3 closure 见第18节。
 
 | 执行要求 | 实际闭包 | 结果 |
 | --- | --- | --- |
 | Solstice投影与column scan | `gi_voxel_build.ts` 的 `clip_span`、主轴投影、边扩张、plane spread、cell内重心裁剪；固定 MIT revision 记录于 `gi_voxel-LICENSE.txt` | 保留列扫描必要步骤；无raster list/GLB副本 |
 | Pass A/B 与完整写域 | atomic count/winner/risk/side → 128-lane admission → fragment scatter → single-writer native resolve → publication | winner是assignment×128+primitive；overflow/fault/resolve不完整均整代拒绝 |
 | native材质/UV/LOD/VT/MASK | surface GI projection包含baseColor、metallic、emissive、UV/C/X/Y footprint、material lease、unique program bins；VT缺页设Unknown并写wanted，MASK exact reject继续 | 无General VM；绑定按bin做完整limit检查 |
-| exact几何与共享BLAS | `GiExactGeometry` 复用 `WorldRayBlas/WorldRayGeometry/WorldRayBvh`，按保留source shard构建；cell-local interval只读对应BLAS payload和完整source descriptor | 没有WorldRayScene、TLAS或全场packed scene；AS/page/scratch计入owner reservation |
+| exact几何与源几何复用 | M2/M3 cell-local interval直接复用 `query_triangle`、`triangle_hit`、native coverage 与完整source descriptor | 没有 WorldRayScene、TLAS、GI 专属 BLAS scratch 或全场 packed scene；source page lease 与 fence 由现有 Product/Query owner 管理 |
 | attachment/identity | 96B exception、primitive/fragment/side locator、barycentric representative、geometry/material revisions、previous/candidate radiance清零 | 正反side独立；attachment不按winner截断 |
 | 每面材质与普通薄面 | fragment独立16B nativeρ/Le，普通64B record保留真实plane；normalTS及几何plane分开 | 不从cell winner读取其他面的材质；区间只命中真实plane，不能用box膨胀假设厚度 |
 | 源pins与AS | `sealGeometry`在所有窗口完成后读取exact cluster标记→释放普通页/普通shards/build scratch | readback只退休资源，不控制本帧GPU；shared exact页保留，retainedPageCount和pinBytes可查 |
@@ -546,3 +547,58 @@ M4只交付独立新B闭包与World owner，不切Renderer/Native；M5 guide/pro
 最终接受身份与artifact见本节末。完整Renderer/Sponza四视点、VSM/AO/SSR/VT/FSR组合、全Scene峰值与正式热稳资格未运行，按原责任归M6及最终整合；隔离结果不称production cutover、AAA或4GB全效果。按执行/设计逐项核对，本轮M5闭合，停M6边界。
 
 最终固定源码身份`014d361a5a552c92013143d4fbebcac0152f0bc6db2829124dcd793e319110be`：`build-accepted.txt`、`typecheck-accepted.txt`、`contracts-accepted.txt`（41/41）、`screen-final.json`、`query-final.json`、`radiance-final.json`均通过；三份GPU同一build身份，GPU scoped/uncaptured/page errors为空。screen oracle SHA256=`4196882e44a0d24fe12063462de3a8c7138b8741242982c42eb91441101a0b88`，接受轮完整View timestamp=3818624ns，语义结果与本节一致。三份authority frontmatter verifies.files、全部直接本地链接、fences及diff whitespace已核对。
+
+## 18. M1～M5性能架构重构实施结果（2026-11-19）
+
+本轮没有执行 M6 生产切换。`master` 起点为 `afde158a6ade1a89eea6ba47189e974f1859eb4d`，起点工作区干净，另外三个 worktree 分别为 `experimental_worktree_branch`、`codex/integrate-origin-20261110T073957` 和 `codex/integrate-pine-20261116`，未发现 GI V3 改动分支。当前生产仍是 Surfel V2，NativeSurface provider、Renderer 接线和 Surfel owner 均保留。
+
+### 实际切换
+
+- M3 Query 将固定 `queue arguments`、`copyBufferToBuffer`、`continue_rays` 改为两组交替 payload 和按 round 的动态 uniform。queue append 直接写下一轮的 walk/exact indirect 参数，输入队列和输出队列分离。完成的 ray 在下一轮 walk 中跳过。Exact 继续由 M2 的 cell fragment、native material、MASK、VT、self、side 和最近 hit 逻辑消费。`GiQueryResources` 对同一 command 只登记一次 use，避免同一帧 world/view 多次调用重复生命周期观察。
+- M2 删除 `GiExactGeometry.ts` 的 GI 专属 BLAS 构建、hierarchy scratch、position 副本和 shard AS 绑定。M3 exact 直接复用 `query_triangle` 解码的源三角形与 `triangle_hit`，保留完整 source identity、材质 coverage、VT uncertain、side 和 nearest reduction。`GiWorld.sealGeometry` 继续通过延迟 source usage readback 释放 ordinary page pins，source lease 与 fence 语义保持在现有 owner。
+- M4 删除每个 domain 每轮的 previous→candidate 整域 copy。Radiance schedule 先按有效 surface、epoch、variance 和 age 分桶。update 对每个 scheduled slot 写 candidate 或继承 previous。完整 sweep 提交后切换 publication parity。`surfaceUpdatesPerFrame` 现在限制 radiance chunk admission。
+- M5 Guide 与 Identity 改为一个 View 绑定的双代 candidate/current 资源。View 提交时轮换 Guide、Identity、D 和 outgoing，abort 保留上一代。Guide 从 64B 缩为 48B，删除 reserved previous position。SH reconstruction 对 receiver normal 复用一次 basis，NativeSurface 的 guide producer 与完整 identity 字段保持不变。Screen work arguments 合并为同一 STORAGE|INDIRECT buffer，空 probe/receiver batch 能写零 dispatch 参数。
+- World demand 对完整 selected page set 保持 all-or-nothing 快路径。只在 page set 变化或 Product content revision 变化时重建 source signature，稳定帧不再重复构造全量 cluster signature 字符串。
+
+### 新鲜验证与实际数据
+
+环境为 Windows Chrome WebGPU、NVIDIA GeForce RTX 2060 SUPER 8GB、Chrome 157.0.8103.80、Turing、DPR 1。新鲜 `npm --prefix engine run build:test`、`npm --prefix engine run typecheck` 和两个 targeted contract 文件通过。四个受影响 GPU oracle 串行通过，分别是 `gi-v3-query`、`gi-v3-screen`、`gi-v3-radiance` 和 `gi-v3-world`。所有报告的 scoped/uncaptured GPU errors、page errors 与 run failure 为空。
+
+| 指标 | M1～M5重构隔离实测 | 说明 |
+| --- | ---: | --- |
+| Query 9-ray diagnostic distance / DDA | 3.156 / 3.343 ms | `timingsNs.distanceQuery` / `timingsNs.ddaQuery`。同源码复跑为 5.377 / 4.878 ms |
+| Query 4096-ray sparse replay distance / DDA | 0.048 / 0.050 ms | `sparseCost` 各 7 个样本的中位数。同源码复跑为 0.240 / 0.236 ms |
+| Radiance总段 | 1.027 ms | `gi-v3-radiance`，512-surface fixture，含 shadow/query/gather/resolve/update |
+| Radiance shadow | 0.124 / 0.122 / 0.135 / 0.123 ms | 四个 light query timestamp |
+| Radiance gather | 0.300 ms | 三条 cosine ray/query work |
+| Screen View GPU P50/P95 | 6.65 / 8.85 ms | 19×21 View 的 15 次样本，含 guide、pyramid、probe、history 与补采样。Native HDR 消费由同 oracle 单独验证 |
+| Screen View CPU encode P50/P95 | 0.8 / 1.2 ms | 同一 15 次样本 |
+| Screen command encoding | 123 passes，25 direct，448 indirect，35 copies | 通过真实 `GPUCommandEncoder` 计数器采集 |
+| Screen View 局部 owner峰值 | 2.61 MB | 19×21 隔离输入，包含 candidate/retained/retired 生命周期 |
+| Screen View owned bytes | 437,860 B | 同一隔离输入，不外推 1080p |
+
+同一 19×21 输入的命令实测从 809 passes、249 direct、560 indirect、289 copies、63,252 B copy bytes 降到 123 passes、25 direct、448 indirect、35 copies、6,412 B copy bytes。`baseline-screen-paired.json` 的 Screen GPU P50/P95 为 7.39 / 10.90 ms，编码为 1.4 / 2.2 ms。重构轮 `final2-*` 与复核轮 `close-*` 的源码 hash 均为 `cd2f00cdda1cc26e9230dbecb164b3c4ddd7a8837dcbbb08ce13ac868bab5d7a`。复核轮命令数相同，Screen GPU P50/P95 为 5.33 / 28.28 ms，编码为 0.5 / 0.8 ms，Radiance 总段为 19.45 ms。原始样本保存在 `.local/gi-v3-reconstruction/`。这些样本支持隔离编码成本对比，稳定 GPU 收益仍待测。
+
+### 后续重构前记录的问题
+
+- Screen 补采样仍由 `GiView.encode` 调用 `batches(width * height, 1)`。实际 receiver 数只决定间接 dispatch 的工作组数，空批仍占编码和间接调度。在 1080p、每批容纳 `floor(65,536 / 36)` 个 receiver 的条件下，仍需编码 1,140 个潜在 receiver 批，这个数字来自源码与容量算式。
+- Radiance 已过滤掉 priority queue 里的无效 surface，`schedule_surfaces` 仍扫描 domain 容量，提交游标和 sweep 长度仍按 `ceil(domain.capacity / batchCapacity)` 推进。真实有效表面驱动的更新、空 chunk 消除与随实际工作量变化的刷新延迟仍待实现。
+- Guide 写入和 Native 最终着色仍各执行一次 winner 几何准备及需要的法线求值。低成本 Screen profile 与共享数据路径仍待验证。World 稳定 capture 已缓存 signature，跨 slab、变更范围与 Streaming 长尾仍缺完整增量方案及同条件数据。
+
+### 未运行与边界
+
+完整 Sponza 准备、四视点画面、1080p GPU/CPU P50/P95、Streaming 压力、Camera Turn return、多灯复杂场景、多 View 组合、resize 峰值、Device Loss browser host、质量对照、完整 Renderer 接线和 M6 atomic production cutover 尚未运行。当前没有真实 Sponza 新旧对照表，因此不填写理论收益或历史数据。设计中的 Sponza capacity 仍是保守规划，不是 resident footprint 或 4GB 资格。
+
+隔离闭环保留 Screen 36-ray profile 与完整 receiver 覆盖。`GiExactGeometry.ts` 已由通过隔离验证的 M2/M3 源三角形路径替换。独立 oracle 保留真实 VG Product、coverage、MASK、VT、side、capacity 和 lifecycle 验证。M6 已核对接线入口，生产 Provider 仍是 Surfel V2。生产切换继续受本轮性能重构和场景验收条件约束。
+
+## 19. 有效表面预算与 Receiver 轮转（2026-11-19）
+
+M2 将普通表面 slot 压实进不可变目录。M4 使用已提交的目录与 Exact attachment 数量推进 sweep，并以 `surfaceUpdatesPerFrame` 消费有效表面。M5 根据完整 Receiver bitmask 生成单个有界补采样 cohort，预算以外的 Receiver 延后。Scene cut 首帧恢复及持续缺支撑时的尾部延迟属于本轮验收项。产品和成本见[设计第20节](../design/eengine-gi-v3-surface-radiance-2026-11.md#20-m1m5性能重构)。
+
+`sparse-radiance.json` 记录了原测试首帧断言失败。旧测试按空银行占用帧数，预期首次提交后 seed 未结束。改用真实几何记录建立有效 slot 集合，以每帧 8 个表面跨帧推进，校验每帧提交数量、唯一访问、ordinary/Exact 完整初始化、提交前后 parity、seed/Jacobi 首帧与尾帧中止重试。直接光测试原先还从共享 scratch 读取多个银行调用后留下的最后一批，现固定普通首帧的有效范围后对照太阳光、方向光、点光和聚光的数学结果。原失败保存在 `.local/gi-v3-reconstruction/budget-radiance-first.json`。
+
+上一轮 19×21 Screen 配对采集为 `pre-sparse-screen.json` 和 `sparse-screen.json`。Compute Pass 从 123 降至 28，间接 Dispatch 从 448 降至 65，GPU 时间 P50 / P95 从 2.579 / 9.619 ms 变为 1.365 / 2.915 ms。各取 15 次局部采样。1080p 结果单独记录。
+
+独立 Sponza oracle 使用完整 cooked release，校验文件 SHA-256，加载所有场景 cell、材质和 Product。复用 Native visibility 与 depth 的 1920×1080 产物，另行提交隔离 GI V3 重放。两版使用相同相机、静态预热、朝后转身后归位、ray 设置和帧预算。测量覆盖隔离 World/Screen GPU timestamp、CPU 编码、命令、有效/延后 Receiver、首个归位帧的 Receiver cohort 服务与有效 D 覆盖。屏幕回放输出是线性漫反射 D，关闭 Outgoing 回授。Native visibility 的运行与 D 读回均位于 GI timestamp 外。
+
+完整材质组合发现 M3 非 VT Exact route 接收到共享 VT feedback，违反空 group layout。两版配对前应用同一绑定修复，保持原 material program、coverage 和 Exact 查询逻辑。原始失败保存在 `.local/gi-v3-reconstruction/sponza-baseline-attempt3.json`。

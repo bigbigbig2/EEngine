@@ -5,7 +5,6 @@ import { validateWorldRayBindings } from "../../rayquery/WorldRayBindings.js";
 import {
   GI_HYBRID_QUERY_WGSL,
   GI_QUERY_FIELD_WGSL,
-  GI_QUERY_INDIRECT_WGSL,
 } from "../../../shaders/gi_hybrid_query.js";
 import { GI_QUERY_ABI as ABI } from "./GiQueryAbi.js";
 import type { GiBrickPoolSnapshot } from "./GiBrickPool.js";
@@ -30,6 +29,12 @@ export interface GiQueryBatchSettings {
   readonly rounds: number;
   readonly epoch: GiQueryEpoch;
   readonly maximumBytes: number;
+}
+
+export function giQueryRoundStorage(rounds: number, alignment: number) {
+  const stride = Math.ceil(16 / alignment) * alignment;
+  const headers = Math.ceil((rounds + 1) / 2) * ABI.queueHeaderWords * 4;
+  return { stride, headers, bytes: stride * (rounds + 2) + headers * 2 };
 }
 
 const storage = (binding: number, write = false): GPUBindGroupLayoutEntry => ({
@@ -199,8 +204,8 @@ export class GiHybridQuery extends GiQueryResources {
   private encoded = false;
   private references = 1;
   private retiringOwner = false;
-  readonly exactRevisions: readonly number[];
   private producer: GPUCommandContext | null = null;
+  private readonly observedUses = new WeakSet<GPUCommandContext>();
   private reservedBatchBytes = 0;
   private availableBatchBytes: (() => number) | undefined;
 
@@ -246,7 +251,6 @@ export class GiHybridQuery extends GiQueryResources {
       for (const entry of windows) {
         this.releases.push(entry.store.retainQuery());
       }
-      this.exactRevisions = windows.map((entry) => entry.store.exact.revision);
       this.parameters = this.allocate(96, GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST);
       const n = source.bricks.length;
       this.nodes = this.allocate(Math.max(1, n * 2) * ABI.nodeWords * 4);
@@ -697,13 +701,13 @@ export class GiHybridQuery extends GiQueryResources {
     if (!producer && (!this.encoded || (this.producer !== command && !this.producer?.wasSubmitted))) {
       throw new Error("GI query has no submitted or same-command field product");
     }
+    if (this.observedUses.has(command)) {
+      return;
+    }
     this.source.source.assertCurrent(command);
     this.source.assertMaterials(command);
     this.source.observeUse(command);
-    this.windows.forEach((entry, i) => {
-      if (entry.store.exact.revision !== this.exactRevisions[i]) {
-        throw new Error("GI exact shard generation changed");
-      }
+    this.windows.forEach((entry) => {
       entry.store.assertQueryReady(command);
       entry.store.observeUse(command);
     });
@@ -712,6 +716,7 @@ export class GiHybridQuery extends GiQueryResources {
       this.source.assertMaterials(command);
     });
     this.observe(command, producer);
+    this.observedUses.add(command);
   }
   retain(): () => void {
     if (this.retiringOwner || !this.valid) {
@@ -755,24 +760,28 @@ export class GiQueryBatch extends GiQueryResources {
   readonly control: GPUBuffer;
   private readonly parameters: GPUBuffer;
   private readonly queues: readonly [GPUBuffer, GPUBuffer];
-  private readonly indirect: GPUBuffer;
-  private readonly scratchIndirect: GPUBuffer;
+  private readonly roundParameters: GPUBuffer;
+  private readonly roundStorage;
+  private readonly roundOffsets: Uint32Array;
   private readonly pipelines = new Map<string, GPUComputePipeline>();
   private readonly groups = new Map<string, readonly (readonly GPUBindGroup[])[]>();
-  private indirectGroups: readonly GPUBindGroup[] = [];
   private readonly exact: (readonly { pipeline: GPUComputePipeline; groups: readonly GPUBindGroup[] }[])[] =
     [];
   private readonly cells: (readonly (readonly GPUBindGroup[])[])[] = [];
   private started = false;
   private pending: GPUCommandContext | null = null;
   private screenRestart = false;
-  private screenWork: { readonly count: GPUBuffer; readonly indirect: GPUBuffer } | undefined;
+  private screenWork: {
+    readonly count: GPUBuffer;
+    readonly indirect: GPUBuffer;
+    readonly rayOffset: number;
+  } | undefined;
 
   /** A new screen cohort always restarts; old camera rays are never resumed. */
   encodeScreen(
     command: GPUCommandContext,
     cameraEpoch: number,
-    work: { readonly count: GPUBuffer; readonly indirect: GPUBuffer },
+    work: NonNullable<GiQueryBatch["screenWork"]>,
   ): void {
     if (
       this.settings.epoch.camera === 0 ||
@@ -786,13 +795,6 @@ export class GiQueryBatch extends GiQueryResources {
     this.screenWork = work;
     try {
       command.copyBufferToBuffer(work.count, 0, this.parameters, 0, 4);
-      command.uploadRegions([
-        {
-          destination: this.parameters,
-          destinationOffset: 40,
-          bytes: new Uint8Array(new Uint32Array([cameraEpoch]).buffer),
-        },
-      ]);
       this.encode(command, undefined, undefined, true);
     } finally {
       this.screenRestart = false;
@@ -813,11 +815,27 @@ export class GiQueryBatch extends GiQueryResources {
       this.releases.push(query.retain());
       this.states = this.allocate(settings.rayCount * ABI.stateBytes);
       this.parameters = this.allocate(48, GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST);
-      const queueBytes = (ABI.queueHeaderWords + settings.queueCapacity * 2) * 4;
-      this.queues = [this.allocate(queueBytes), this.allocate(queueBytes)];
+      const roundStorage = giQueryRoundStorage(settings.rounds, this.device.limits.minUniformBufferOffsetAlignment);
+      this.roundStorage = roundStorage;
+      this.roundOffsets = Uint32Array.from({ length: settings.rounds + 2 }, (_, i) => i * roundStorage.stride);
+      const queueBytes = roundStorage.headers + settings.queueCapacity * 8;
+      const usage = GPUBufferUsage.STORAGE | GPUBufferUsage.INDIRECT | GPUBufferUsage.COPY_DST;
+      this.queues = [this.allocate(queueBytes, usage), this.allocate(queueBytes, usage)];
       this.control = this.allocate(64);
-      this.indirect = this.allocate(ABI.indirectBytes, GPUBufferUsage.INDIRECT | GPUBufferUsage.COPY_DST);
-      this.scratchIndirect = this.allocate(ABI.indirectBytes);
+      this.roundParameters = this.allocate(
+        roundStorage.stride * (settings.rounds + 2), GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST,
+      );
+      const roundWords = new Uint32Array(this.roundParameters.size / 4);
+      roundWords.set([0, 0, roundStorage.headers / 4, settings.queueCapacity]);
+      for (let round = 0; round <= settings.rounds; round++) {
+        roundWords.set([
+          Math.floor(round / 2) * ABI.queueHeaderWords,
+          Math.floor((round + 1) / 2) * ABI.queueHeaderWords,
+          roundStorage.headers / 4,
+          settings.queueCapacity,
+        ], (round + 1) * roundStorage.stride / 4);
+      }
+      this.device.queue.writeBuffer(this.roundParameters, 0, roundWords);
       const { epoch } = settings;
       this.device.queue.writeBuffer(
         this.parameters,
@@ -870,8 +888,9 @@ export class GiQueryBatch extends GiQueryResources {
     ]);
     const auxiliary = query.windows.reduce((sum, entry) => sum + entry.store.hybridBindingCount * 112 * 2, 0);
     const stateBytes = rayCount * ABI.stateBytes;
-    const queueBytes = (ABI.queueHeaderWords + queueCapacity * 2) * 4;
-    const upper = stateBytes + queueBytes * 2 + 160 + auxiliary;
+    const roundStorage = giQueryRoundStorage(rounds, query.device.limits.minUniformBufferOffsetAlignment);
+    const queueBytes = roundStorage.headers + queueCapacity * 8;
+    const upper = stateBytes + queueCapacity * 16 + ABI.batchFixedBytes + roundStorage.bytes + auxiliary;
     const bindingLimit = Math.min(
       query.device.limits.maxBufferSize,
       query.device.limits.maxStorageBufferBindingSize,
@@ -880,7 +899,7 @@ export class GiQueryBatch extends GiQueryResources {
       !Number.isSafeInteger(upper) ||
       upper > maximumBytes ||
       stateBytes > bindingLimit ||
-      queueBytes > bindingLimit
+      queueBytes > bindingLimit || roundStorage.stride * (rounds + 2) > query.device.limits.maxBufferSize
     ) {
       throw new RangeError("GI query batch complete byte reservation rejected");
     }
@@ -916,26 +935,28 @@ export class GiQueryBatch extends GiQueryResources {
       query.sceneBounds,
       this.control,
     ];
-    const workEntries = [uniform(0), storage(1, true), storage(2), storage(3), storage(4, true)];
-    const names = ["start", "resume", "walk", "resolve_cell", "continue_rays", "finish"];
+    const workEntries = [uniform(0), storage(1, true), storage(2), storage(3), storage(4, true), {
+      ...uniform(5), buffer: { type: "uniform" as const, hasDynamicOffset: true, minBindingSize: 16 },
+    }];
+    const names = ["start", "resume", "walk", "resolve_cell", "finish"];
     for (const name of names) {
       const first =
         name === "walk"
           ? gridEntries
           : name === "resolve_cell"
             ? gridEntries.filter((e) => e.binding === 0 || e.binding === 6)
-            : name === "finish"
+            : name === "finish" || name === "start" || name === "resume"
               ? gridEntries.filter((e) => e.binding === 6)
               : [];
       const second = workEntries.filter((e) =>
         name === "start"
-          ? [0, 1, 2, 4].includes(e.binding)
+          ? [0, 1, 2, 4, 5].includes(e.binding)
           : name === "resume"
-            ? [0, 1, 4].includes(e.binding)
-            : name === "walk" || name === "continue_rays"
-              ? [0, 1, 3, 4].includes(e.binding)
+            ? [0, 1, 4, 5].includes(e.binding)
+            : name === "walk"
+              ? [0, 1, 3, 4, 5].includes(e.binding)
               : name === "resolve_cell"
-                ? [1, 3].includes(e.binding)
+                ? [1, 3, 5].includes(e.binding)
                 : [0, 1].includes(e.binding),
       );
       const third = name === "resolve_cell" ? [uniform(0), ...[1, 2, 3, 4, 5, 6].map((i) => storage(i))] : [];
@@ -967,7 +988,9 @@ export class GiQueryBatch extends GiQueryResources {
         const group1 = this.device.createBindGroup({
           label: `GI V3/M3 ${name} queue ${queue}`,
           layout: pipeline.getBindGroupLayout(1),
-          entries: second.map((e) => ({ binding: e.binding, resource: { buffer: buffers[e.binding]! } })),
+          entries: second.map((e) => ({ binding: e.binding, resource: e.binding === 5
+            ? { buffer: this.roundParameters, size: 16 }
+            : { buffer: buffers[e.binding]! } })),
         });
         byQueue.push([group0, group1]);
         if (name === "resolve_cell") {
@@ -998,33 +1021,13 @@ export class GiQueryBatch extends GiQueryResources {
       }
       this.groups.set(name, byQueue);
     }
-    const indirectPipeline = await cache.prepare({
-      label: "GI V3/M3 compact ray arguments",
-      layout: { bindGroupLayouts: [{ entries: [storage(0), storage(1, true), storage(2, true)] }] },
-      compute: {
-        module: { label: "GI V3/M3 queue arguments", code: GI_QUERY_INDIRECT_WGSL },
-        entryPoint: "indirect",
-      },
-    });
-    this.indirectResolved = indirectPipeline;
-    this.indirectGroups = this.queues.map((queue) =>
-      this.device.createBindGroup({
-        label: "GI V3/M3 queue arguments",
-        layout: indirectPipeline.getBindGroupLayout(0),
-        entries: [
-          { binding: 0, resource: { buffer: queue } },
-          { binding: 1, resource: { buffer: this.scratchIndirect } },
-          { binding: 2, resource: { buffer: this.control } },
-        ],
-      }),
-    );
     for (let queue = 0; queue < 2; queue++) {
       this.exact.push(
         query.windows.flatMap((entry, window) =>
           entry.store.prepareHybridExact(
             window,
             this.queues[queue]!,
-            this.settings.queueCapacity,
+            this.roundParameters,
             this.states,
             (bytes) => this.allocate(bytes, GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST),
           ),
@@ -1038,6 +1041,7 @@ export class GiQueryBatch extends GiQueryResources {
     epoch: GiQueryEpoch = this.settings.epoch,
     timing?: { querySet: GPUQuerySet; first: number },
     restart = false,
+    activeRays?: number,
   ): void {
     const expected = this.settings.epoch;
     if (
@@ -1058,79 +1062,85 @@ export class GiQueryBatch extends GiQueryResources {
     ) {
       throw new RangeError("GI query timing requires negotiated timestamps and a valid pair");
     }
-    this.query.observeUse(command);
-    this.observe(command);
-    this.pending = command;
-    command.observeSubmission({
-      submitted: () => {
-        this.pending = null;
-        this.started = true;
-      },
-      aborted: () => {
-        this.pending = null;
-      },
-      failed: () => {
-        this.pending = null;
+    if (activeRays !== undefined) {
+      if (!restart || !Number.isSafeInteger(activeRays) || activeRays < 1 || activeRays > this.settings.rayCount) {
+        throw new RangeError("GI query active cohort exceeds reserved ray scratch");
+      }
+      command.uploadRegions([
+        { destination: this.parameters, destinationOffset: 0, bytes: new Uint8Array(new Uint32Array([activeRays]).buffer) },
+      ]);
+    }
+    if (this.pending !== command) {
+      this.query.observeUse(command);
+      this.observe(command);
+      this.pending = command;
+      command.observeSubmission({
+        submitted: () => {
+          this.pending = null;
+          this.started = true;
+        },
+        aborted: () => {
+          this.pending = null;
+        },
+        failed: () => {
+          this.pending = null;
+        },
+      });
+    }
+    command.clearBuffer(this.control);
+    command.clearBuffer(this.queues[0], 0, this.roundStorage.headers);
+    command.clearBuffer(this.queues[1], 0, this.roundStorage.headers);
+    const screenWork = this.screenWork;
+    // Each dispatch reads indirect arguments from its read-only input queue.
+    const pass = command.gpu_encoder.beginComputePass({
+      label: "GI V3/M3 query cohort",
+      timestampWrites: timing && {
+        querySet: timing.querySet,
+        beginningOfPassWriteIndex: timing.first,
+        endOfPassWriteIndex: timing.first + 1,
       },
     });
-    command.clearBuffer(this.control);
-    command.clearBuffer(this.queues[0]);
-    command.clearBuffer(this.queues[1]);
-    const dispatch = (name: string, queue: number, indirect = true, groups?: readonly GPUBindGroup[]) => {
-      const timestampWrites =
-        timing !== undefined && (name === "start" || name === "resume" || name === "finish")
-          ? {
-              querySet: timing.querySet,
-              ...(name === "finish"
-                ? { endOfPassWriteIndex: timing.first + 1 }
-                : { beginningOfPassWriteIndex: timing.first }),
-            }
-          : undefined;
-      const pass = command.gpu_encoder.beginComputePass({ label: `GI V3/M3 ${name}`, timestampWrites });
+    const dispatch = (name: string, queue: number, round: number, groups?: readonly GPUBindGroup[]) => {
       pass.setPipeline(this.pipelines.get(name)!);
-      (groups ?? this.groups.get(name)![queue]!).forEach((group, i) => pass.setBindGroup(i, group));
-      if (indirect) {
-        pass.dispatchWorkgroupsIndirect(this.indirect, 0);
-      } else if (this.screenWork !== undefined) {
-        pass.dispatchWorkgroupsIndirect(this.screenWork.indirect, 0);
-      } else {
-        pass.dispatchWorkgroups(Math.ceil(this.settings.rayCount / 64));
+      const bindings = groups ?? this.groups.get(name)![queue]!;
+      for (let i = 0; i < bindings.length; i++) {
+        if (i === 1 && name !== "finish") {
+          pass.setBindGroup(i, bindings[i]!, this.roundOffsets, round + 1, 1);
+        } else {
+          pass.setBindGroup(i, bindings[i]!);
+        }
       }
-      pass.end();
+      if (round >= 0) {
+        pass.dispatchWorkgroupsIndirect(this.queues[queue]!,
+          Math.floor(round / 2) * ABI.queueHeaderWords * 4 + ABI.queueWalkOffset);
+      } else if (screenWork !== undefined) {
+        pass.dispatchWorkgroupsIndirect(screenWork.indirect, screenWork.rayOffset);
+      } else {
+        pass.dispatchWorkgroups(Math.ceil((activeRays ?? this.settings.rayCount) / 64));
+      }
     };
-    dispatch(this.started && !restart ? "resume" : "start", 1, false);
+    dispatch(this.started && !restart ? "resume" : "start", 1, -1);
     let queue = 0;
     for (let round = 0; round < this.settings.rounds; round++) {
-      const pass = command.gpu_encoder.beginComputePass({ label: "GI V3/M3 queue arguments" });
-      pass.setPipeline(this.indirectResolved!);
-      pass.setBindGroup(0, this.indirectGroups[queue]!);
-      pass.dispatchWorkgroups(1);
-      pass.end();
-      command.copyBufferToBuffer(this.scratchIndirect, 0, this.indirect, 0, ABI.indirectBytes);
-      command.clearBuffer(this.queues[1 - queue]!);
-      dispatch("walk", queue);
+      dispatch("walk", queue, round);
       queue = 1 - queue;
-      const args = command.gpu_encoder.beginComputePass({ label: "GI V3/M3 interval arguments" });
-      args.setPipeline(this.indirectResolved!);
-      args.setBindGroup(0, this.indirectGroups[queue]!);
-      args.dispatchWorkgroups(1);
-      args.end();
-      command.copyBufferToBuffer(this.scratchIndirect, 0, this.indirect, 0, ABI.indirectBytes);
       for (const batch of this.exact[queue]!) {
-        const exact = command.gpu_encoder.beginComputePass({ label: "GI V3/M3 exact interval" });
-        exact.setPipeline(batch.pipeline);
-        batch.groups.forEach((group, i) => exact.setBindGroup(i, group));
-        exact.dispatchWorkgroupsIndirect(this.indirect, 12);
-        exact.end();
+        pass.setPipeline(batch.pipeline);
+        for (let group = 0; group < batch.groups.length; group++) {
+          if (group === 1) {
+            pass.setBindGroup(group, batch.groups[group]!, this.roundOffsets, round + 2, 1);
+          } else {
+            pass.setBindGroup(group, batch.groups[group]!);
+          }
+        }
+        pass.dispatchWorkgroupsIndirect(this.queues[queue]!,
+          Math.floor((round + 1) / 2) * ABI.queueHeaderWords * 4 + ABI.queueExactOffset);
       }
       for (const groups of this.cells[queue]!) {
-        dispatch("resolve_cell", queue, true, groups);
+        dispatch("resolve_cell", queue, round + 1, groups);
       }
-      command.clearBuffer(this.queues[1 - queue]!);
-      dispatch("continue_rays", queue);
-      queue = 1 - queue;
     }
-    dispatch("finish", queue, false);
+    dispatch("finish", 0, -1);
+    pass.end();
   }
-  private indirectResolved: GPUComputePipeline | undefined;
 }

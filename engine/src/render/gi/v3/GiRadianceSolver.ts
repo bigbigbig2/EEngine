@@ -25,6 +25,7 @@ export interface GiRadianceLighting {
 export interface GiRadianceSettings {
   readonly maximumBytes: number;
   readonly batchCapacity: number;
+  readonly surfaceUpdatesPerFrame?: number;
   readonly querySteps: number;
   readonly queryRounds: number;
   readonly originEpoch: number;
@@ -36,6 +37,7 @@ export interface GiRadianceDomain {
   readonly kind: 0 | 1;
   readonly base: number;
   readonly capacity: number;
+  readonly activeCount: number;
   readonly values: readonly [GPUBuffer, GPUBuffer];
   readonly address: GPUBuffer;
   readonly schedule: GPUBuffer;
@@ -43,7 +45,7 @@ export interface GiRadianceDomain {
 export interface GiRadianceTiming {
   readonly querySet: GPUQuerySet;
   readonly first: number;
-  /** Optional disjoint pairs for each shadow query, gather query, resolve and update. */
+  /** Optional first-chunk pairs. The outer pair spans all chunks in this frame. */
   readonly shadows?: readonly number[];
   readonly gather?: number;
   readonly hitResolve?: number;
@@ -78,6 +80,7 @@ export class GiRadianceSolver extends GiQueryResources {
   private readonly capturedCloud: GPUBuffer | undefined;
   private readonly lightIndices: GPUBuffer;
   private readonly lightList: Uint32Array<ArrayBuffer>;
+  private readonly sunEnabled: boolean;
   private readonly captureLease: { readonly valid: boolean; release(): void };
   private readonly pipelines = new Map<string, GPUComputePipeline>();
   private readonly groups = new Map<string, readonly GPUBindGroup[][]>();
@@ -88,6 +91,7 @@ export class GiRadianceSolver extends GiQueryResources {
   private initializedCapture = false;
   private parity: 0 | 1 = 0;
   private domainIndex = 0;
+  private firstActiveDomain = 0;
   private begin = 0;
   private phase = 0;
   private serial = 0;
@@ -132,13 +136,16 @@ export class GiRadianceSolver extends GiQueryResources {
     return this.sweep > 0;
   }
   get atSweepBoundary(): boolean {
-    return this.domainIndex === 0 && this.begin === 0;
+    return this.domainIndex === this.firstActiveDomain && this.begin === 0;
   }
   get allocatedBytes(): number {
     return this.byteLength;
   }
   get refreshBound(): number {
     return this.sweepChunks;
+  }
+  get surfaceUpdatesPerFrame(): number {
+    return this.settings.surfaceUpdatesPerFrame ?? this.settings.batchCapacity;
   }
   get queryCounters(): Readonly<{ gather: GPUBuffer; lastShadow: GPUBuffer }> {
     return { gather: this.batch.control, lastShadow: this.shadowBatch.control };
@@ -148,12 +155,14 @@ export class GiRadianceSolver extends GiQueryResources {
     readonly query: GiHybridQuery,
     readonly lighting: GiRadianceLighting,
     readonly settings: GiRadianceSettings,
+    activeCounts: readonly Readonly<{ ordinary: number; exact: number }>[],
     releaseReservation: () => void,
     accounting?: ResourceAccounting,
   ) {
     super(query.device, settings.maximumBytes, accounting);
     this.releases.push(releaseReservation);
     this.scale = settings.radianceScale ?? 1;
+    this.sunEnabled = lighting.physical !== undefined || lighting.sunIrradiance.some((value) => value > 0);
     this.lightRevision = lighting.lights.publicationRevision;
     this.epoch = Object.freeze({
       device: settings.deviceEpoch,
@@ -215,6 +224,9 @@ export class GiRadianceSolver extends GiQueryResources {
           })),
         ];
         for (const range of capacities) {
+          const counts = activeCounts[window]!;
+          const activeCount = range.kind === 0 ? counts.ordinary :
+            Math.max(0, Math.min(range.capacity, counts.exact - range.base));
           const address = this.allocate(16, GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST);
           this.device.queue.writeBuffer(
             address,
@@ -224,8 +236,9 @@ export class GiRadianceSolver extends GiQueryResources {
           this.domains.push({
             ...range,
             window,
+            activeCount,
             address,
-            schedule: this.allocate(16 + range.capacity * 12),
+            schedule: this.allocate(16 + activeCount * 12),
             values: [
               this.allocate(range.capacity * ABI.recordBytes),
               this.allocate(range.capacity * ABI.recordBytes),
@@ -233,14 +246,19 @@ export class GiRadianceSolver extends GiQueryResources {
           });
         }
       });
-      this.sweepChunks = this.domains.reduce(
-        (sum, domain) => sum + Math.ceil(domain.capacity / settings.batchCapacity),
-        0,
-      );
+      this.domainIndex = this.firstActiveDomain = this.nextActive(0);
+      this.sweepChunks = Math.max(1, Math.ceil(this.domains.reduce((sum, domain) => sum + domain.activeCount, 0) /
+        this.surfaceUpdatesPerFrame));
     } catch (error) {
       this.destroy();
       throw error;
     }
+  }
+  private nextActive(index: number): number {
+    while (index < this.domains.length && this.domains[index]!.activeCount === 0) {
+      index++;
+    }
+    return index;
   }
   static async create(input: {
     query: GiHybridQuery;
@@ -252,6 +270,7 @@ export class GiRadianceSolver extends GiQueryResources {
     const values = [
       settings.maximumBytes,
       settings.batchCapacity,
+      settings.surfaceUpdatesPerFrame ?? settings.batchCapacity,
       settings.querySteps,
       settings.queryRounds,
       settings.deviceEpoch,
@@ -299,6 +318,10 @@ export class GiRadianceSolver extends GiQueryResources {
     ) {
       throw new RangeError("GI lighting capture requires admitted COPY_SRC publications");
     }
+    const activeCounts = await Promise.all(query.windows.map(({ store }) => store.submittedActiveCounts()));
+    if (!query.valid) {
+      throw new Error("GI query retired while acquiring submitted surface counts");
+    }
     const records = query.windows.reduce(
       (sum, entry) => sum + entry.store.brickCount * 512 + entry.store.capacity.attachmentCapacity,
       0,
@@ -322,16 +345,17 @@ export class GiRadianceSolver extends GiQueryResources {
     const ownBytes =
       records * ABI.recordBytes * 2 +
       domainCount * 32 +
-      records * 12 +
+      activeCounts.reduce((sum, counts) => sum + counts.ordinary + counts.exact, 0) * 12 +
       settings.batchCapacity * (ABI.surfaceBytes + 3 * GI_QUERY_ABI.inputBytes + 3 * 16 + 16) +
       fixed;
     const largest = Math.max(
       settings.batchCapacity * 3 * GI_QUERY_ABI.inputBytes,
-      ...query.windows.flatMap((entry) => [
+      ...query.windows.flatMap((entry, i) => [
         entry.store.brickCount * 512 * ABI.recordBytes,
         ...entry.store.attachmentBanks.map((buffer) => (buffer.size / 96) * ABI.recordBytes),
-        ...entry.store.attachmentBanks.map((buffer) => 16 + (buffer.size / 96) * 12),
-        16 + entry.store.brickCount * 512 * 12,
+        ...entry.store.attachmentBanks.map((buffer, bank) =>
+          16 + Math.max(0, Math.min(buffer.size / 96, activeCounts[i]!.exact - bank * 1048576)) * 12),
+        16 + activeCounts[i]!.ordinary * 12,
       ]),
     );
     if (
@@ -352,6 +376,7 @@ export class GiRadianceSolver extends GiQueryResources {
           sunIrradiance: Object.freeze([...lighting.sunIrradiance]) as readonly [number, number, number],
         }),
         Object.freeze({ ...settings }),
+        activeCounts,
         reservation,
         input.accounting,
       );
@@ -418,7 +443,7 @@ export class GiRadianceSolver extends GiQueryResources {
     );
     const physical = this.lighting.physical;
     const code = giRadianceWgsl(physical !== undefined, physical?.clouds != null);
-    const geometryEntries = [uniform(0), ...Array.from({ length: 7 }, (_, i) => storage(i + 1))];
+    const geometryEntries = [uniform(0), ...Array.from({ length: 8 }, (_, i) => storage(i + 1))];
     const workEntries = [
       storage(0),
       storage(1, true),
@@ -490,7 +515,7 @@ export class GiRadianceSolver extends GiQueryResources {
       gather_hits: [[0], [4, 5, 7, 10], [], [0, 1, 2]],
       update: [[0], [0, 1, 2, 5, 6, 7, 11], [], []],
       publish: [[0], [7, 9], [], []],
-      schedule_surfaces: [[0], [0, 11], [], []],
+      schedule_surfaces: [[0, 8], [0, 11], [], []],
     };
     for (const name of stages) {
       const all = [geometryEntries, workEntries, lightEntries, [uniform(0), storage(1), storage(2)]];
@@ -519,6 +544,7 @@ export class GiRadianceSolver extends GiQueryResources {
           store.source.references,
           store.source.catalog,
           store.source.source.identitySnapshot,
+          store.activeOrdinary,
         ];
         for (let parity = 0; parity < 2; parity++) {
           const work = [
@@ -568,7 +594,7 @@ export class GiRadianceSolver extends GiQueryResources {
       }
     }
   }
-  /** One bounded chunk. Repeated calls for the same command share the single world update. */
+  /** One budgeted slice of one sweep. All Views in a command share the slice. */
   encode(command: GPUCommandContext, timing?: GiRadianceTiming): void {
     if (this.pending === command) {
       return;
@@ -661,7 +687,7 @@ export class GiRadianceSolver extends GiQueryResources {
           this.lightList.length / 4,
           0,
           0,
-          Number(this.lighting.sunIrradiance.some((v) => v > 0) || this.lighting.physical !== undefined),
+          Number(this.sunEnabled),
         ],
         8,
       );
@@ -673,7 +699,7 @@ export class GiRadianceSolver extends GiQueryResources {
         command.clearBuffer(domain.values[1]);
       }
     }
-    if (this.domainIndex === 0 && this.begin === 0) {
+    if (this.atSweepBoundary) {
       command.copyBufferToBuffer(
         this.publications[this.parity],
         0,
@@ -681,26 +707,69 @@ export class GiRadianceSolver extends GiQueryResources {
         0,
         16,
       );
-      for (const domain of this.domains) {
-        command.copyBufferToBuffer(
-          domain.values[this.parity],
-          0,
-          domain.values[1 - this.parity]!,
-          0,
-          domain.values[this.parity].size,
-        );
-      }
     }
     command.clearBuffer(this.control);
-    const domain = this.domains[this.domainIndex]!;
+    let domainIndex = this.domainIndex;
+    let begin = this.begin;
+    let remaining = this.surfaceUpdatesPerFrame;
+    let firstChunk = true;
+    const stamp = (timestampWrites: GPUComputePassTimestampWrites) => {
+      command.gpu_encoder.beginComputePass({ label: "GI V3/M4 budgeted sweep slice", timestampWrites }).end();
+    };
+    if (timing) {
+      stamp({ querySet: timing.querySet, beginningOfPassWriteIndex: timing.first });
+    }
+    while (remaining > 0 && domainIndex < this.domains.length) {
+      const domain = this.domains[domainIndex]!;
+      const count = Math.min(remaining, this.settings.batchCapacity, domain.activeCount - begin);
+      this.encodeChunk(command, domainIndex, begin, count, firstChunk ? timing : undefined);
+      firstChunk = false;
+      remaining -= count;
+      begin += count;
+      if (begin === domain.activeCount) {
+        begin = 0;
+        domainIndex = this.nextActive(domainIndex + 1);
+      }
+    }
+    if (timing) {
+      stamp({ querySet: timing.querySet, endOfPassWriteIndex: timing.first + 1 });
+    }
+    command.observeSubmission({
+      submitted: () => {
+        this.initializedCapture = true;
+        this.pending = null;
+        this.serial++;
+        this.begin = begin;
+        this.domainIndex = domainIndex;
+        if (domainIndex === this.domains.length) {
+          this.domainIndex = this.firstActiveDomain;
+          this.parity = (1 - this.parity) as 0 | 1;
+          this.phase = 1;
+          this.sweep++;
+        }
+      },
+      aborted: () => {
+        this.pending = null;
+      },
+      failed: () => {
+        this.pending = null;
+        this.poisoned = true;
+      },
+    });
+  }
+
+  private encodeChunk(
+    command: GPUCommandContext, domainIndex: number, begin: number, count: number, timing?: GiRadianceTiming,
+  ): void {
+    const domain = this.domains[domainIndex]!;
     const upload = (light: number) => {
       const bytes = new ArrayBuffer(64),
         u = new Uint32Array(bytes),
         f = new Float32Array(bytes);
       u.set([
-        this.begin,
-        this.settings.batchCapacity,
-        domain.capacity,
+        begin,
+        count,
+        domain.activeCount,
         this.lighting.lightEpoch,
         this.serial + 1,
         this.phase,
@@ -726,30 +795,28 @@ export class GiRadianceSolver extends GiQueryResources {
       pass.setPipeline(this.pipelines.get(name)!);
       this.groups
         .get(name)!
-        [this.domainIndex * 2 + this.parity]!.forEach((group, index) => pass.setBindGroup(index, group));
+        [domainIndex * 2 + this.parity]!.forEach((group, index) => pass.setBindGroup(index, group));
       if (hit) {
         pass.setBindGroup(3, hit);
       }
       pass.dispatchWorkgroups(
         Math.ceil(
-          (name === "schedule_surfaces" ? domain.capacity : this.settings.batchCapacity * (rays ? 3 : 1)) /
+          (name === "schedule_surfaces" ? domain.activeCount : count * (rays ? 3 : 1)) /
             64,
         ),
       );
       pass.end();
     };
     upload(0);
-    if (this.begin === 0) {
-      command.clearBuffer(domain.schedule);
+    if (begin === 0) {
+      command.clearBuffer(domain.schedule, 0, 16);
       run("schedule_surfaces");
     }
-    run(
-      "prepare",
-      false,
-      undefined,
-      timing ? { querySet: timing.querySet, beginningOfPassWriteIndex: timing.first } : undefined,
-    );
-    for (let light = 0; light <= this.lightList.length / 4; light++) {
+    run("prepare");
+    // A disabled sun produces only resolved/unused sentinels. Explicit shadow
+    // timing may still request its diagnostic slot with the same index ABI.
+    const firstLight = this.sunEnabled || timing?.shadows ? 0 : 1;
+    for (let light = firstLight; light <= this.lightList.length / 4; light++) {
       upload(light);
       run("shadow_rays");
       this.shadowBatch.encode(
@@ -757,6 +824,7 @@ export class GiRadianceSolver extends GiQueryResources {
         this.epoch,
         timing?.shadows ? { querySet: timing.querySet, first: timing.shadows[light]! } : undefined,
         true,
+        count,
       );
       run("shadow_resolve");
     }
@@ -767,6 +835,7 @@ export class GiRadianceSolver extends GiQueryResources {
         this.epoch,
         timing?.gather === undefined ? undefined : { querySet: timing.querySet, first: timing.gather },
         true,
+        count * 3,
       );
       run(
         "clear_gather",
@@ -799,37 +868,7 @@ export class GiRadianceSolver extends GiQueryResources {
             endOfPassWriteIndex: timing.update + 1,
           },
     );
-    run(
-      "publish",
-      false,
-      undefined,
-      timing ? { querySet: timing.querySet, endOfPassWriteIndex: timing.first + 1 } : undefined,
-    );
-    command.observeSubmission({
-      submitted: () => {
-        this.initializedCapture = true;
-        this.pending = null;
-        this.serial++;
-        this.begin += this.settings.batchCapacity;
-        if (this.begin >= domain.capacity) {
-          this.begin = 0;
-          this.domainIndex++;
-        }
-        if (this.domainIndex >= this.domains.length) {
-          this.domainIndex = 0;
-          this.parity = (1 - this.parity) as 0 | 1;
-          this.phase = 1;
-          this.sweep++;
-        }
-      },
-      aborted: () => {
-        this.pending = null;
-      },
-      failed: () => {
-        this.pending = null;
-        this.poisoned = true;
-      },
-    });
+    run("publish");
   }
   override retire(): Promise<void> {
     if (!this.retirementRequested) {

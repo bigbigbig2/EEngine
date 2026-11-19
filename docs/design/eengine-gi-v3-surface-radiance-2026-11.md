@@ -26,8 +26,8 @@ verifies:
     - engine/tests/oracle/reference/gi-v3-spatial.mjs
     - engine/src/render/gi/v3/GiWorld.ts
     - engine/src/render/gi/v3/GiVoxelStore.ts
-    - engine/src/render/gi/v3/GiExactGeometry.ts
     - engine/src/shaders/gi_voxel_build.ts
+    - engine/src/shaders/gi_active_surfaces.ts
     - engine/tests/oracle/gi-v3-voxel-gpu.mjs
     - engine/src/render/gi/v3/GiBrickPool.ts
     - engine/src/render/gi/v3/GiWorldDemand.ts
@@ -57,6 +57,8 @@ verifies:
     - examples/integrated/sponza/source-lock.json
 ---
 # EEngine GI V3：Sparse Surface Radiance Clipmap 详细设计
+
+> M6 生产切换冻结。性能重构以[本页第20节](#20-m1m5性能重构)为目标入口，实施与测量读执行文档。前文 M0～M5 的 profile 保留为同条件测量基线。
 
 日期：2026-11-17。分析基线：`f6c0678d286ceecda9b745af6ceb2ea105a3c440`，并核对当时工作区源码。本文定义目标、算法与理由；实施单元、授权、实际结果和欠项只读[执行文档](../implementation/eengine-gi-v3-execution-2026-11.md)。全局约束依据[Native Shading 母稿](../architecture/native-shading.md)。文档和局部规划代码不表示 V3 生产路径已实现。
 
@@ -609,8 +611,52 @@ SH9=176B/probe，另64B身份；两次step1/2 ping-pong，9basis/2π/36/下侧me
 
 新Native profile仅供隔离闭包，M6才选production。现有一次material/direct BRDF求值同步捕获`ReflectedLight.diffuse`，保留clearcoat/透射；HDR的GI为`D×diffuse×material_visibility×base_attenuation`，不叠diffuse IBL/第二π/额外screen AO。下一outgoing为`Le+directDiffuse+D×diffuse×base_attenuation`，无镜面/曝光/雾，不把material visibility重复当world输运遮挡；配套guide history保存identity/depth/normal/revisions，未写pixel清invalid，不回注B。Native FrameGraph声明outgoing writer，View只读上一版。
 
-M5 Cost Card：current guide+身份128B/pixel；双history guide+身份256B/pixel；双D16B、双outgoing32B、raw D8B、receiver4B，共444B/pixel。SH双代352B/probe+64B身份。batch每ray input80B+traced32B+screen sample16B，另M3 state128B/queues16B及实际native参数，R32如上；所有buffer/texture/bins/batch/retired纳入真实账。Guide按unique Program/BindingSet分类，normal纹理CXY额外采样与全率写是必要ADD；filter最多8邻居×2×9SH，重建最多16×9SH；temporal四tap+3×3，outgoing一次16B写，无第二次material shading。
+M5历史 profile Cost Card：64B current guide+64B identity，双 history guide+identity 256B/pixel；双D16B、双outgoing32B、raw D8B、receiver4B，共444B/pixel。当前重构 profile 的 Guide 为48B，Identity 仍64B，Guide/Identity使用 View 绑定的双代 rotation，不再额外复制一份 history guide+identity。SH双代352B/probe+64B身份。batch每ray input80B+traced32B+screen sample16B，另M3 state128B/queues16B及实际native参数，R32如上；所有buffer/texture/bins/batch/retired纳入真实账。Guide按unique Program/BindingSet分类，normal纹理CXY额外采样与全率写是必要ADD；filter最多8邻居×2×9SH，重建最多16×9SH；temporal四tap+3×3，outgoing一次16B写，无第二次material shading。
 
 设P=ceil(w/16)ceil(h/16)、R≤wh、批容量U，CPU有限批次上界`ceil(P/U)+ceil(wh/U)`；GPU counter控制实际indirect，空receiver batch仍付参数/dispatch编码税。ray上界36(P+R)，0/50/100%缺支撑为36P/36(P+wh/2)/36(P+wh)。完整history hit省world查询，0%命中仍付32step screen税，未做break-even性能声明；全部domain/native/shard/round调度沿M3计入。
 
-1080p保守规划更新为View964.8392MiB；默认world1144.3442MiB/合计2109.1834MiB，Sponza world1660.3442MiB/合计2625.1834MiB，取代第18节旧View估计。默认View ceiling1024MiB、owner3328MiB；Sponza owner3840MiB，world ceiling不变。规划仍含早期stack/continuation预留，实际双View/resize candidate/retired另准入。1080p单64B buffer132,710,400B接近128MiB binding；更大extent在分配前整组拒绝，不漏像素。不是Sponza已准入/4GB整Renderer承诺。
+1080p历史保守规划为View964.8392MiB。当前 48B Guide rotation 与 64B Identity rotation 删除第三份全屏 Guide/Identity history copy，规划需按实际 `GiScreenGuide`、`GiView`、M3 round arena、candidate/retired 和 R32 pyramid 重新计算。默认View ceiling1024MiB、owner3328MiB；Sponza owner3840MiB，world ceiling不变。当前规划仍含早期stack/continuation预留，不能当当前 resident footprint 或 4GB整Renderer承诺。
+
+## 20. M1～M5性能重构
+
+### 查询队列直接生成下一轮参数
+
+同一 cohort 的 start/resume → walk/exact/resolve → finish 进入一个 compute pass。队列 append 同时生成 indirect 参数。每个队列的独立 header 记录保留计数、溢出、exact count 与两组 indirect 参数。第 0、64、128… 个成功 append 的 lane 递增对应 indirect X。Y/Z 由首个 append 写入。用 `atomicMax` 保持 X 单调，避免依赖 invocation 的执行顺序。WebGPU compute usage scope 按 dispatch 划分，同一 dispatch 的输入队列是只读 storage/indirect，输出队列是 writable storage，两者为不同 GPUBuffer。Exact material/bin/segment 顺序和完整 visited count 保留。
+
+每轮使用新 header，两份 payload 跨轮交替复用。轮号由冷建的 uniform 参数传入，每 batch 连续清零两段 headers，不清 payload。Resolve 结束后，下一轮 walk 跳过已经终止的 ray，删除单独 continuation dispatch。保持提交/abort/重试、world continuation 和 screen restart 边界。固定 round 数继续限制执行，空队列的 walk、exact 和 resolve 为零工作组。
+
+**Cost Card**。设 R 为轮数、E 为 exact 组合数、W 为 geometry window 数。Compute pass 从 `2+R(5+E+W)` 到 1，dispatch 从同数到 `2+R(1+E+W)`。队列 payload 保持 16B/容量元素。新增 `40(R+1)` B 的轮 header 和按 uniform alignment 分配的轮参数。每 64 个有效 queue entry 追加一次 atomicMax，少于 64 个也需要一次。0% 活跃时省掉所有 round args work。50%/100% 活跃时，原子竞争和下一轮对已终止 lane 的短路开销需与删除的固定命令配对比较。保留全部 native exact、VT 与几何访问。
+
+### Exact 使用现有 cell fragment 与源几何
+
+旧 query 已以 `gi_local_exact_cell` 枚举 cell 完整 fragment，并调用 `setup_fragment → query_triangle` 解码同一 source triangle。它随后从 build kernel 额外物化的 48B position 行重取同样三个 f32 顶点。改为在解码结果上使用原 object-to-world 和 intersection。保留 source primitive 校验、MASK/VT、最近 uncertain t、self 和 side，以及跨 segment/bin 的归约。每 segment/bin 一次 dispatch，fragment 独立按 segment 和 native route 分派一次。快照与 exact 源页 lease 仍归 M2，geometry seal 只要求 GPU 完整 source usage 和使用 fence。
+
+**Cost Card**。删除 position 副本 48B/候选三角形及所有 GI 专属层次、构建 scratch、build dispatch、hierarchy copy 和 exact AS binding。每次 exact interval 删除 shard 内筛选、额外 position 读与未匹配 shard 的 fragment 遍历。0% exact 时仍删除冷构建，50%/100% exact 时额外节省对应的重复 fragment 枚举。复用仓库既有 decoder、intersection 和 native coverage。单 dispatch 的最大 fragment 工作由原 cell 准入界限制，异常高密度的 lane 长尾需测量。采用条件为保留相同命中与拒绝语义，并测量分组变大后的 GPU 成本。
+
+### Radiance 候选代完整写域
+
+同一 Solver 的 geometry capture 不变。普通 cell 与 attachment 根据 M2 publication 进入优先队列。两代 B 初始清零，永久无表面的 slot 保持零。每个有效 slot 由 update 写入新 B 或继承旧记录，整 sweep 提交后才切 parity。失败的 cohort 继承旧 B，数值 fault 保持整代拒绝，跨代仍传递 publication fault。
+
+**Cost Card**。删除每 sweep 全域 32B/slot 的显式 copy，等价于删除每 slot 32B 读及 32B 写流量。第一版配对基线按 capacity 扫描有效 surface，并以容量确定 host chunk 数。当前有效表面目录和帧预算见下文。有效 slot 的 previous read 与 candidate write 维持原 ABI。
+
+### Guide 代际轮换
+
+GiScreenGuide 唯一绑定一个 View，GPU 每帧直接写两份 Guide/Identity 中的 candidate。GiView 在提交时同步轮换 Guide、D 与 outgoing，abort 保留 previous。Guide 删除无消费者的 previous world position 字段后为 48B，保留 motion、预期深度、双法线与完整 64B Identity。按布局计算，1080p 的 Guide/Identity payload 从 759.375 MiB 降到 442.969 MiB，每帧删除 253.125 MiB 的复制 payload。GPU clear 保留完整背景写域。每 native route 新增一次冷创建 output bind group。重建复用 receiver SH basis，采样数相同。资源分配和复制减量与重投影命中率无关。
+
+### 有效表面与 Receiver 的帧预算
+
+M2 几何提交时一次性压实普通表面 slot。Exact attachment 由 M2 已准入的连续 span 给出。16B 的冷 readback 随几何命令提交并在 fence 后发布 metadata。M4 复用已提交几何的计数，不在更新帧读回控制。每 sweep 只对有效 slot 分桶，一帧可跨多个银行，消耗最多 `surfaceUpdatesPerFrame` 个 slot。单 cohort 仍受 `batchCapacity` 的 scratch 限制。空银行不编码，尾批的 ray 起始与收尾范围按实际 count。提交成功才推进 cursor，整轮结束才发布 candidate，所有 gather 读固定 previous。
+
+M5 按 8×8 tile 标记完整 Receiver 域。单 workgroup 对 tile count 求前缀和，间接派发从轮转起点提取最多一个 cohort，执行完整的 36-ray 估计。每个有效像素均参与每帧的候选检测。预算外的 Receiver 延至后续帧，并且只在通过身份、法线、预期深度与 motion 核验时使用历史。Camera cut 清除 cursor 与历史资格。已选 cohort 的 Unknown 继续显式无效。稳定 Receiver 集合的服务上界为 `ceil(ReceiverCount / batchProbes)` 个已提交帧，服务完成仍需本轮 ray 有效才能形成画面。动态换入、持续 cut 与反复拒绝的 cohort 不适用这个收敛上界。
+
+**Cost Card**。Receiver 由 4B/pixel 改为 16B/tile、4B/batch slot 与 48B header/cursor。1080p、每批 1,820 个 Receiver 时，分配约从 7.91 MiB 降为 0.50 MiB。每帧增加 tile mask 前缀扫描和入选 rank 的二分查找。0% 缺口仍支付扫描与一次补采样命令序列，ray dispatch 为零组。50% 或 100% 持续缺口会跨约 570 或 1,140 帧才能首次服务完整集合。Scene cut 的可接受延迟由配对测试裁决。Radiance 额外分配普通 slot directory 4B/容量 slot，priority payload 从 12B/容量 slot 变为 12B/有效 slot。仅计二者，普通域约在有效率低于 2/3 时节省显存。Exact 不增加 directory，活跃率低于 100% 即减少 priority payload。两代 B 仍按既有地址容量预留。
+
+### 后续设计约束
+
+| 子系统 | 目标与发布条件 |
+| --- | --- |
+| Query / Receiver | 探索把 ordinary traversal/plane resolve 合入 bounded ray worker，exact 作为稀疏 side queue。任何窗口归并需先完成绑定与容量证明。明确 Receiver 补采样延迟和完成率的画质上界。内部 round exhaustion 继续保留为 Unknown。 |
+| Radiance | 按页 COW 仅在覆盖率及两代峰值证明盈利时采用。保守 radius/cone/反面剔除从完整 world lights 出发。 |
+| Screen | 在已轮换的 Guide/Identity 上评估紧凑 locator。locator 必须能解析完整 identity，保留正反面、材质、geometry/streaming revision 和 motion。低率方向循环、时域 SH 和稀疏补采样作为整体 profile 测画质。默认质量变更前比较跨墙、细边、收敛与 cut。 |
+| NativeSurface | 共享 final winner、重建 helper 与 GPU work partition。评估把依赖 mapped normal 的末端卷积推迟到唯一 Native shading。预先核对 temporal 依赖和 D 的非 Native 直接消费者。M6 维持生产冻结。 |
+| Demand / Exact | 用 Product 已提交代际、cut identity/页差分和 demand slab keys 驱动增量准备。对老/新 bounds、MASK 和 unknown coverage 保留检查。评估直接源几何路径的高异常密度与 Streaming 长尾。 |

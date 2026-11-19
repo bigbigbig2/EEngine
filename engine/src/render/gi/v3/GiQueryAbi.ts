@@ -6,9 +6,11 @@ export const GI_QUERY_ABI = Object.freeze({
   brickWords: 8,
   cellMaskWords: 36,
   cellsPerBrick: 512,
-  queueHeaderWords: 4,
+  queueHeaderWords: 10,
+  queueWalkOffset: 16,
+  queueExactOffset: 28,
   controlWords: 16,
-  indirectBytes: 24,
+  batchFixedBytes: 112, // parameters and control, plus the separately sized round arena
   fieldWorkgroupStorageBytes: 4608,
   invalid: 0xffffffff,
   status: Object.freeze({
@@ -61,13 +63,19 @@ struct GiQueryInput {
   direction: vec4f,          // xyz, t_max
   instance_identity: vec4u,
   geometry_identity: vec4u,
-  self_hit: vec4u,               // side, bitcast(max self t), enabled, start-only resolved-screen/unused sentinel
+  self_hit: vec4u,           // side, bitcast(max self t), enabled, start-only resolved/unused sentinel
 }
 struct GiQueryState {
   ray: GiQueryInput,
   cursor: vec4u,             // t, window, local cell, interval end (t lanes are f32 bits)
   result: vec4u,             // status, fragment, attachment, side
   hit: vec4u,                // t, bary U/V, closest uncertain t (f32 bits)
+}
+struct GiQueueRound {
+  read_head: u32,
+  write_head: u32,
+  payload: u32,
+  capacity: u32,
 }
 fn gi_query_finite(value: vec3f) -> bool {
   return all((bitcast<vec3u>(value) & vec3u(0x7f800000u)) != vec3u(0x7f800000u));

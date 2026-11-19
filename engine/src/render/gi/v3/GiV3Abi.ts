@@ -27,7 +27,6 @@ export const GI_V3_ABI = Object.freeze({
   probeBytes: 176,
   rayResultBytes: 8,
   continuationBytes: 128,
-  traversalStackBytes: 544,
   workgroupSize: 128,
   localDistanceScratchBytes: 2048
 });

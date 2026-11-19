@@ -1,7 +1,9 @@
 import assert from "node:assert/strict";
+import { countGiEncoding } from "./reference/gi-v3-encoding.mjs";
 import { giScreenWgsl, GI_SCREEN_DEPTH_WGSL } from "../../.test-dist/shaders/gi_screen.js";
 import { runGiV3VoxelGpu } from "./gi-v3-voxel-gpu.mjs";
 import { GiRadianceSolver } from "../../.test-dist/render/gi/v3/GiRadianceSolver.js";
+import { GI_SCREEN_ABI } from "../../.test-dist/render/gi/v3/GiScreenAbi.js";
 import { GiView } from "../../.test-dist/render/gi/v3/GiView.js";
 import { GPULightCollection } from "../../.test-dist/gpu/LightDatabase.js";
 import { SceneLights } from "../../.test-dist/scene/Scene.js";
@@ -12,6 +14,8 @@ import { giRadianceFixture } from "./reference/gi-v3-radiance-fixture.mjs";
 import { verifyGiScreenMath, verifyGiNearestDecision } from "./reference/gi-v3-screen-math.mjs";
 import { FrameGraph, FrameGraphContext } from "../../.test-dist/framegraph/FrameGraph.js";
 import { giScreenFixture } from "./reference/gi-v3-screen-fixture.mjs";
+
+const guideWords = GI_SCREEN_ABI.guideBytes / 4;
 
 async function readTexture(device, texture) {
   const bytes = texture.format === "r32float" ? 4 : 8,
@@ -138,13 +142,13 @@ export async function runGiV3ScreenGpu(device) {
         screen.shade(command, view.output, view.outgoingCandidate);
       });
       const d = await readTexture(device, view.output),
-        guide = await fixture.read(screen.guide.guides);
+        guide = await fixture.read(screen.guide.guides[view.readIndex]);
       assert.equal(d.length, 17 * 19 * 4);
       assert.equal(d[3], 0, "background is explicitly invalid");
       const gf = new Float32Array(guide.buffer);
       let maxError = 0;
       for (let pixel = 1; pixel < 17 * 19; pixel++) {
-        assert.ok(gf[pixel * 16 + 3] > 0, "guide complete winner domain");
+        assert.ok(gf[pixel * guideWords + 3] > 0, "guide complete winner domain");
         assert.equal(d[pixel * 4 + 3], 1, `D valid ${pixel}`);
         for (let c = 0; c < 3; c++) {
           assert.ok(Number.isFinite(d[pixel * 4 + c]));
@@ -174,8 +178,8 @@ export async function runGiV3ScreenGpu(device) {
         const norm = Math.hypot(x, y, z);
         return [x / norm, y / norm, z / norm];
       };
-      const shadingNormal = decodeNormal(guide[18 * 16 + 5]),
-        geometricNormal = decodeNormal(guide[18 * 16 + 4]);
+      const shadingNormal = decodeNormal(guide[18 * guideWords + 5]),
+        geometricNormal = decodeNormal(guide[18 * guideWords + 4]);
       assert.ok(
         Math.abs(shadingNormal[0] - 0.6) < 1e-4 && Math.abs(shadingNormal[2] - 0.8) < 1e-4,
         "real sampled mip0 normal projection",
@@ -184,7 +188,7 @@ export async function runGiV3ScreenGpu(device) {
         Math.abs(geometricNormal[0]) < 1e-4 && geometricNormal[2] > 0.999,
         "geometric rejection normal stays separate",
       );
-      const mirrored = decodeNormal(guide[screen.tiny * 16 + 5]);
+      const mirrored = decodeNormal(guide[screen.tiny * guideWords + 5]);
       assert.ok(
         mirrored[0] < -0.59 && mirrored[2] > 0.79,
         "negative scale and tangent handedness preserve actual normal map",
@@ -206,6 +210,8 @@ export async function runGiV3ScreenGpu(device) {
       view.encode(command, frame);
       command.abort(new Error("M5 history abort"));
       assert.equal(view.readIndex, firstParity);
+      assert.deepEqual(await fixture.read(screen.guide.guides[firstParity]), guide,
+        "abort leaves the previous Guide generation intact");
       await submit((command) => {
         view.encode(command, frame);
         screen.shade(command, view.output, view.outgoingCandidate, 2);
@@ -227,7 +233,7 @@ export async function runGiV3ScreenGpu(device) {
       assert.ok(second.every(Number.isFinite));
       const math = await verifyGiScreenMath(
         device,
-        { ...screen, nearest: view.nearest, historyOutgoing: view.outgoing[view.readIndex] },
+        { ...screen, guideIndex: view.readIndex, nearest: view.nearest, historyOutgoing: view.outgoing[view.readIndex] },
         fixture.read,
       );
       await submit((command) => {
@@ -235,19 +241,19 @@ export async function runGiV3ScreenGpu(device) {
         view.encode(command, { ...frame, viewProjection: screen.vp });
         screen.shade(command, view.output, view.outgoingCandidate);
       });
-      const movedGuide = new Float32Array((await fixture.read(screen.guide.guides)).buffer);
+      const movedGuide = new Float32Array((await fixture.read(screen.guide.guides[view.readIndex])).buffer);
       assert.ok(
-        Math.abs(movedGuide[18 * 16 + 8] + 0.025) < 2e-5,
+        Math.abs(movedGuide[18 * guideWords + 8] + 0.025) < 2e-5,
         "camera and rigid current-minus-previous motion",
       );
-      assert.ok(Math.abs(movedGuide[18 * 16 + 10] - 2) < 1e-5, "expected previous positive depth");
+      assert.ok(Math.abs(movedGuide[18 * guideWords + 10] - 2) < 1e-5, "expected previous positive depth");
       await submit((command) => {
         screen.changeTinyIdentity(command);
         view.encode(command, { ...frame, cameraEpoch: 2, reset: true });
         screen.shade(command, view.output, view.outgoingCandidate);
       });
-      const resetGuide = await fixture.read(screen.guide.guides);
-      assert.equal(resetGuide[18 * 16 + 7], 0, "camera cut invalidates previous-camera guide");
+      const resetGuide = await fixture.read(screen.guide.guides[view.readIndex]);
+      assert.equal(resetGuide[18 * guideWords + 7], 0, "camera cut invalidates previous-camera guide");
       // Different odd extent and actual mip1 material normal. Both Views share
       // one solver; releasing the first never releases the world cache.
       secondScreen = await giScreenFixture(device, 19, 21, ledger, { uvScale: 1000, coat: true });
@@ -271,8 +277,8 @@ export async function runGiV3ScreenGpu(device) {
         secondView.encode(command, secondFrame);
         secondScreen.shade(command, secondView.output, secondView.outgoingCandidate);
       });
-      const lodGuide = await fixture.read(secondScreen.guide.guides),
-        lodNormal = decodeNormal(lodGuide[20 * 16 + 5]);
+      const lodGuide = await fixture.read(secondScreen.guide.guides[secondView.readIndex]),
+        lodNormal = decodeNormal(lodGuide[20 * guideWords + 5]);
       assert.ok(
         Math.abs(lodNormal[0]) < 1e-4 &&
           Math.abs(lodNormal[1] - 0.6) < 1e-4 &&
@@ -284,9 +290,9 @@ export async function runGiV3ScreenGpu(device) {
           (await fixture.read(secondView.outgoing[secondView.readIndex])).buffer,
         );
       const point = new Float32Array(lodGuide.buffer);
-      const px = point[20 * 16],
-        py = point[20 * 16 + 1],
-        pz = point[20 * 16 + 2];
+      const px = point[20 * guideWords],
+        py = point[20 * guideWords + 1],
+        pz = point[20 * guideWords + 2];
       const ndotv = (6 - pz) / Math.hypot(px, py, 6 - pz),
         coat = 0.7 * (0.04 + 0.96 * Math.pow(1 - ndotv, 5)),
         attenuation = 1 - coat;
@@ -335,16 +341,34 @@ export async function runGiV3ScreenGpu(device) {
         size: 16,
         usage: GPUBufferUsage.MAP_READ | GPUBufferUsage.COPY_DST,
       });
+      const viewGpuSamplesNs = [], viewEncodeSamplesMs = [];
+      let viewCommands;
+      const measure = async () => {
+        let cpuMs;
+        await submit((command) => {
+          const start = performance.now();
+          secondView.encode(command, secondFrame, { querySet: timestamps, first: 0 });
+          cpuMs = performance.now() - start;
+          command.gpu_encoder.resolveQuerySet(timestamps, 0, 2, resolved, 0);
+          command.gpu_encoder.copyBufferToBuffer(resolved, 0, times, 0, 16);
+        });
+        await times.mapAsync(GPUMapMode.READ);
+        const values = new BigUint64Array(times.getMappedRange());
+        const gpuNs = Number(values[1] - values[0]);
+        times.unmap();
+        assert.ok(gpuNs > 0, "real complete View timing is available");
+        return [gpuNs, cpuMs];
+      };
+      for (let i = 0; i < 20; i++) {
+        const [gpuNs, cpuMs] = await measure();
+        if (i >= 5) {
+          viewGpuSamplesNs.push(gpuNs);
+          viewEncodeSamplesMs.push(cpuMs);
+        }
+      }
       await submit((command) => {
-        secondView.encode(command, secondFrame, { querySet: timestamps, first: 0 });
-        command.gpu_encoder.resolveQuerySet(timestamps, 0, 2, resolved, 0);
-        command.gpu_encoder.copyBufferToBuffer(resolved, 0, times, 0, 16);
+        viewCommands = countGiEncoding(command, () => secondView.encode(command, secondFrame));
       });
-      await times.mapAsync(GPUMapMode.READ);
-      const values = new BigUint64Array(times.getMappedRange()),
-        viewNs = Number(values[1] - values[0]);
-      assert.ok(viewNs > 0, "real complete View timing is available");
-      times.unmap();
       times.destroy();
       resolved.destroy();
       timestamps.destroy();
@@ -392,6 +416,43 @@ export async function runGiV3ScreenGpu(device) {
       assert.ok(unknownControl[3] > 0, "rejected ray cohort is explicit");
       for (let pixel = 0; pixel < 15; pixel++)
         assert.equal(unknown[pixel * 4 + 3], 0, "faulted world publication never becomes sky or valid black");
+      await worldView.retire();
+      worldView = null;
+      const receiverBudget = 4;
+      worldView = await GiView.create({
+        guide: worldScreen.guide, solver, depth: worldScreen.depth, accounting: ledger,
+        settings: { maximumBytes: 16 * 1024 ** 2, batchProbes: receiverBudget, querySteps: 32, queryRounds: 8 },
+      });
+      const selectedReceivers = [], receiverSlices = [];
+      const receiverFrames = Math.ceil(unknownControl[0] / receiverBudget);
+      assert.ok(receiverFrames > 1, "the faulted publication exercises deferred receiver work");
+      for (let slice = 0; slice < receiverFrames; slice++) {
+        if (slice === 1) {
+          command = GPUCommandContext.create(local.graphics, "Renderer/visibility-frame");
+          worldView.encode(command, worldFrame);
+          command.abort(new Error("M5 receiver cursor abort"));
+          assert.equal(worldView.submittedFrames, 1);
+        }
+        await submit((command) => worldView.encode(command, worldFrame));
+        const state = await fixture.read(worldView.receiverQueue);
+        assert.equal(state[0], unknownControl[0], "full receiver set is retained every frame");
+        assert.equal(state[4], receiverBudget);
+        assert.equal(state[5], state[0] - state[4]);
+        const start = GI_SCREEN_ABI.receiverHeaderBytes / 4;
+        const selected = Array.from(state.subarray(start, start + state[4]));
+        assert.equal(new Set(selected).size, receiverBudget);
+        selectedReceivers.push(...selected);
+        receiverSlices.push(selected);
+      }
+      const receiverGuides = new Float32Array((await fixture.read(worldScreen.guide.guides[worldView.readIndex])).buffer);
+      const expectedReceivers = Array.from({ length: 15 }, (_, pixel) => pixel)
+        .filter((pixel) => receiverGuides[pixel * guideWords + 3] > 0);
+      assert.deepEqual(selectedReceivers.slice(0, expectedReceivers.length), expectedReceivers,
+        "stable receiver candidates are selected exactly once before wrap, including after abort");
+      await submit((command) => worldView.encode(command, { ...worldFrame, cameraEpoch: 2, reset: true }));
+      const resetReceivers = await fixture.read(worldView.receiverQueue);
+      const receiverStart = GI_SCREEN_ABI.receiverHeaderBytes / 4;
+      assert.deepEqual(Array.from(resetReceivers.subarray(receiverStart, receiverStart + receiverBudget)), receiverSlices[0]);
       await submit((command) =>
         command.uploadRegions([
           {
@@ -407,11 +468,11 @@ export async function runGiV3ScreenGpu(device) {
       worldScreen = null;
       const compact = await giScreenFixture(device, 17, 19, ledger, { compact: true });
       try {
-        await submit((command) => compact.guide.encode(command, compact.camera));
-        const rows = new Float32Array((await fixture.read(compact.guide.guides)).buffer);
+        await submit((command) => compact.guide.encode(command, 0, compact.camera));
+        const rows = new Float32Array((await fixture.read(compact.guide.guides[0])).buffer);
         for (let pixel = 1; pixel < 323; pixel++)
           assert.ok(
-            rows[pixel * 16 + 3] > 0,
+            rows[pixel * guideWords + 3] > 0,
             `compact native bins preserve every winner including second BindingSet ${pixel}`,
           );
       } finally {
@@ -512,8 +573,11 @@ export async function runGiV3ScreenGpu(device) {
         deviceLoss: true,
         ownedViewBytes: secondView.allocatedBytes + secondScreen.guide.byteLength,
         unknownCohort: true,
+        receiverBudget: { budget: receiverBudget, candidates: expectedReceivers.length, slices: receiverSlices },
         worldHitCount,
-        viewNs,
+        viewGpuSamplesNs,
+        viewEncodeSamplesMs,
+        viewCommands,
         peakBytes: ledger.snapshot().peakBytes,
       };
     } finally {

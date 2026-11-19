@@ -2,6 +2,7 @@ import { GI_V3_ABI } from "./GiV3Abi.js";
 import { GI_V3_PROFILE, giV3Settings, type GiV3Settings } from "./GiV3Settings.js";
 import { GI_QUERY_ABI } from "./GiQueryAbi.js";
 import { GI_RADIANCE_ABI } from "./GiRadianceAbi.js";
+import { GI_SCREEN_ABI } from "./GiScreenAbi.js";
 
 export type GiV3Limits = Pick<
   GPUSupportedLimits,
@@ -161,6 +162,7 @@ export function planGiV3Capacity(
   add(world, "fragment-material-and-surface", "resident", settings.sourceReferenceCapacity, 48, 1, true, GI_V3_ABI.bankRecordCapacity);
   add(world, "radiance-surface-batch", "scratch", settings.worldRayBatchCapacity, GI_RADIANCE_ABI.surfaceBytes);
   add(world, "radiance-gather-and-direct", "scratch", settings.worldRayBatchCapacity, 64);
+  add(world, "active-ordinary-surface-directory", "resident", voxels, 4, 1, true, GI_V3_ABI.bankRecordCapacity);
   add(world, "ordinary-radiance-schedule", "scratch", voxels, 12, 1, true, GI_V3_ABI.bankRecordCapacity);
   add(world, "exception-radiance-schedule", "scratch", settings.exceptionCapacity, 12, 1, true, GI_V3_ABI.bankRecordCapacity);
   add(world, "assignment-count-scan", "scratch", logicalBricks + slots, 16);
@@ -168,13 +170,6 @@ export function planGiV3Capacity(
   add(world, "world-continuation", "scratch", settings.worldRayBatchCapacity, GI_V3_ABI.continuationBytes, 2);
   add(world, "world-query-input", "scratch", settings.worldRayBatchCapacity, GI_QUERY_ABI.inputBytes);
   add(world, "world-query-queues", "scratch", settings.worldRayBatchCapacity, 16);
-  add(
-    world,
-    "world-traversal-stack",
-    "scratch",
-    settings.worldRayBatchCapacity,
-    GI_V3_ABI.traversalStackBytes
-  );
   add(world, "exact-source-and-build", "source-reservation", settings.sourceReservationBytes, 1, 1, false);
   // Explicit finite control/uniform/counter allowance, not unknown free memory.
   add(world, "world-control-reservation", "scratch", 1024 * 1024, 1);
@@ -185,6 +180,9 @@ export function planGiV3Capacity(
     Math.ceil(height / GI_V3_PROFILE.probeSpacing)
   );
   const screenRays = checkedProduct(probes, GI_V3_PROFILE.probeRaysPerAxis ** 2);
+  if (settings.screenRayBatchCapacity < GI_SCREEN_ABI.rays) {
+    throw new RangeError("GI V3 screen batch must hold one complete probe cohort");
+  }
   add(view, "probe-atlas", "scratch", screenRays, GI_V3_ABI.rayResultBytes, 1, false);
   const atlasWidth = Math.ceil(width / GI_V3_PROFILE.probeSpacing) * GI_V3_PROFILE.probeRaysPerAxis;
   const atlasHeight = Math.ceil(height / GI_V3_PROFILE.probeSpacing) * GI_V3_PROFILE.probeRaysPerAxis;
@@ -193,28 +191,24 @@ export function planGiV3Capacity(
   }
   add(view, "probe-sh", "scratch", probes, 176, 2);
   add(view, "probe-identities", "scratch", probes, 64);
-  add(view, "guide-normals-motion-identity-validity", "scratch", pixels, 128, 1, false);
   add(view, "diffuse-and-outgoing", "history", pixels, 24, 2, false);
-  add(view, "history-depth-and-normal", "history", pixels, 64, 2, false);
-  add(view, "history-identity", "history", pixels, 64, 2, false);
+  add(view, "history-depth-and-normal", "history", pixels, GI_SCREEN_ABI.guideBytes, 2);
+  add(view, "history-identity", "history", pixels, GI_SCREEN_ABI.identityBytes, 2);
   add(view, "reconstructed-diffuse", "scratch", pixels, 8, 1, false);
   add(view, "screen-traced-rays", "scratch", settings.screenRayBatchCapacity, 32);
   add(view, "screen-ray-samples", "scratch", settings.screenRayBatchCapacity, 16);
-  add(view, "supplementary-receivers", "scratch", pixels, 4);
+  const receiverBatch = Math.min(pixels, Math.floor(settings.screenRayBatchCapacity / GI_SCREEN_ABI.rays));
+  add(view, "supplementary-receivers", "scratch", receiverBatch, 4);
+  add(view, "supplementary-receiver-tiles", "scratch",
+    checkedProduct(Math.ceil(width / 8), Math.ceil(height / 8)), GI_SCREEN_ABI.receiverTileBytes);
+  add(view, "supplementary-receiver-header-and-cursor", "scratch", 1,
+    GI_SCREEN_ABI.receiverHeaderBytes + GI_SCREEN_ABI.receiverCursorBytes);
   add(
     view,
     "screen-continuation",
     "scratch",
     settings.screenRayBatchCapacity,
-    GI_V3_ABI.continuationBytes,
-    2
-  );
-  add(
-    view,
-    "screen-traversal-stack",
-    "scratch",
-    settings.screenRayBatchCapacity,
-    GI_V3_ABI.traversalStackBytes
+    GI_QUERY_ABI.stateBytes
   );
   add(view, "screen-query-input", "scratch", settings.screenRayBatchCapacity, GI_QUERY_ABI.inputBytes);
   add(view, "screen-query-queues", "scratch", settings.screenRayBatchCapacity, 16);

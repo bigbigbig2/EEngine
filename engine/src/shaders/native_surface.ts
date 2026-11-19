@@ -410,7 +410,7 @@ struct GiGuideCamera { previous_view: mat4x4f, previous_projection: mat4x4f, con
   gi_guides[index] = GiScreenGuide(vec4f(position, motion.current_depth),
     vec4u(gi_screen_pack_normal(geometric), gi_screen_pack_normal(mapped_normal), side, u32(motion.valid)),
     vec4f(motion.motion, motion.expected_depth, max(length((resolved.position.p1.xyz - resolved.position.p0.xyz) * interpolation.dx.y + (resolved.position.p2.xyz - resolved.position.p0.xyz) * interpolation.dx.z),
-      length((resolved.position.p1.xyz - resolved.position.p0.xyz) * interpolation.dy.y + (resolved.position.p2.xyz - resolved.position.p0.xyz) * interpolation.dy.z))), vec4f(previous_world, 0.0));
+      length((resolved.position.p1.xyz - resolved.position.p0.xyz) * interpolation.dy.y + (resolved.position.p2.xyz - resolved.position.p0.xyz) * interpolation.dy.z))));
   gi_guide_identity[index] = GiScreenIdentity(gi_instance_identity[work.instance_slot],
     vec4u(work.geometry_slot, surface_cluster.cluster, eengine_visibility_key_decode(select(lane_key, wg_representative_key, tile_broadcast)).local_primitive, side),
     vec4u(work.material_slot_or_range, entry.value_revision, entry.signature, instance.flags),

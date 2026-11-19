@@ -267,7 +267,7 @@ export async function runGiV3VoxelGpu(device, verifyHybridQuery) {
     qu[32] = cell;
     device.queue.writeBuffer(queries, 0, queryBytes);
     const results = device.createBuffer({
-      size: store.exact.shards.length * 1024,
+      size: store.hybridBindingCount * 1024,
       usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_SRC
     });
     buffers.push(results);
@@ -651,10 +651,6 @@ export async function runGiV3VoxelGpu(device, verifyHybridQuery) {
     queryBatch.encode(command);
     command.finish();
     await command.gpuDone;
-    const selectedKeys = snapshot.exactClusterKeys(required);
-    for (const candidate of stores) {
-      candidate.exact?.releaseOrdinaryShards(selectedKeys);
-    }
     const allPages = snapshot.leases.reduce((sum, lease) => sum + lease.pages.length, 0);
     assert.ok(
       snapshot.leases.every((lease) => lease.retainedPageCount <= lease.pages.length),
@@ -677,7 +673,7 @@ export async function runGiV3VoxelGpu(device, verifyHybridQuery) {
     assert.equal(
       accounting.snapshot().totalBytes,
       0,
-      "geometry/BLAS/scratch/bindings return to zero after fences"
+      "geometry/scratch/bindings return to zero after fences"
     );
     return {
       scope: "M2 real Product to surface candidate",

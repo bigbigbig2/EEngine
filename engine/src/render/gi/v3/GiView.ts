@@ -4,11 +4,12 @@ import type { FrameGraph } from "../../../framegraph/FrameGraph.js";
 import type { ResourceId } from "../../../framegraph/ResourceHandle.js";
 import { geometryQueryPipelines } from "../../../gpu/GeometryQueryPipelines.js";
 import { validateWorldRayBindings } from "../../rayquery/WorldRayBindings.js";
-import { GiQueryResources, type GiQueryBatch } from "./GiHybridQuery.js";
+import { GiQueryResources, giQueryRoundStorage, type GiQueryBatch } from "./GiHybridQuery.js";
 import { GiScreenGuide, type GiGuideCamera } from "./GiScreenGuide.js";
 import { GiRadianceSolver } from "./GiRadianceSolver.js";
 import { giScreenWgsl, GI_SCREEN_DEPTH_WGSL } from "../../../shaders/gi_screen.js";
 import { GI_SCREEN_ABI as ABI } from "./GiScreenAbi.js";
+import { GI_QUERY_ABI } from "./GiQueryAbi.js";
 import { cloudEntries, cloudLayoutEntries } from "../../environment/CloudResources.js";
 
 export interface GiViewFrame {
@@ -46,22 +47,21 @@ const output = (binding: number, format: GPUTextureFormat): GPUBindGroupLayoutEn
   storageTexture: { access: "write-only", format },
 });
 
-/** View-owned complete probe/receiver domain. Cold resources are bounded by
- * batch capacity; CPU encodes a finite ceiling, GPU indices preserve every pixel.
+/** View-owned complete probe/receiver domain. One bounded supplement cohort
+ * advances a GPU cursor through current receiver pixels on each submission.
  * World B is read-only. No submit, current readback or dependence on final HDR. */
 export class GiView extends GiQueryResources {
   readonly diffuse: readonly [GPUTexture, GPUTexture];
   readonly outgoing: readonly [GPUBuffer, GPUBuffer];
   readonly nearest: GPUTexture;
   readonly receiverQueue: GPUBuffer;
+  private readonly receiverTiles: GPUBuffer;
+  private readonly receiverCursor: GPUBuffer;
   readonly probes: readonly [GPUBuffer, GPUBuffer];
   readonly traced: GPUBuffer;
   readonly rayInput: GPUBuffer;
-  readonly histories: readonly [GPUBuffer, GPUBuffer];
-  readonly historyIdentities: readonly [GPUBuffer, GPUBuffer];
   private readonly frame: GPUBuffer;
   private readonly arguments: GPUBuffer;
-  private readonly indirect: GPUBuffer;
   private readonly probeIdentities: GPUBuffer;
   private readonly samples: GPUBuffer;
   private readonly rawDiffuse: GPUTexture;
@@ -79,6 +79,9 @@ export class GiView extends GiQueryResources {
   private readonly width: number;
   private readonly height: number;
   readonly probeCount: number;
+  private get receiverTileCount(): number {
+    return Math.ceil(this.width / 8) * Math.ceil(this.height / 8);
+  }
   get allocatedBytes(): number {
     return this.byteLength + (this.batch?.byteLength ?? 0);
   }
@@ -108,9 +111,11 @@ export class GiView extends GiQueryResources {
     this.probeCount = Math.ceil(this.width / 16) * Math.ceil(this.height / 16);
     try {
       this.releases.push(solver.retain());
-      this.releases.push(guide.retain());
-      this.arguments = this.allocate(32);
-      this.indirect = this.allocate(24, GPUBufferUsage.COPY_DST | GPUBufferUsage.INDIRECT);
+      this.releases.push(guide.attachView());
+      this.arguments = this.allocate(
+        ABI.workArgumentsBytes,
+        GPUBufferUsage.STORAGE | GPUBufferUsage.INDIRECT | GPUBufferUsage.COPY_SRC,
+      );
       this.frame = this.allocate(ABI.frameBytes, GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST);
       this.probes = [
         this.allocate(this.probeCount * ABI.probeBytes),
@@ -120,15 +125,9 @@ export class GiView extends GiQueryResources {
       this.traced = this.allocate(settings.batchProbes * 36 * ABI.rayBytes);
       this.rayInput = this.allocate(settings.batchProbes * 36 * 80);
       this.samples = this.allocate(settings.batchProbes * 36 * 16);
-      this.receiverQueue = this.allocate(16 + this.width * this.height * 4);
-      this.histories = [
-        this.allocate(this.width * this.height * ABI.guideBytes),
-        this.allocate(this.width * this.height * ABI.guideBytes),
-      ];
-      this.historyIdentities = [
-        this.allocate(this.width * this.height * ABI.identityBytes),
-        this.allocate(this.width * this.height * ABI.identityBytes),
-      ];
+      this.receiverQueue = this.allocate(ABI.receiverHeaderBytes + Math.min(settings.batchProbes, this.width * this.height) * 4);
+      this.receiverTiles = this.allocate(this.receiverTileCount * ABI.receiverTileBytes);
+      this.receiverCursor = this.allocate(ABI.receiverCursorBytes);
       this.outgoing = [
         this.allocate(this.width * this.height * 16),
         this.allocate(this.width * this.height * 16),
@@ -209,11 +208,14 @@ export class GiView extends GiQueryResources {
       0,
     );
     const bytes =
-      pixels * (64 * 2 + 64 * 2 + 16 * 2 + 24 + 4) +
+      pixels * (16 * 2 + 24) +
+      Math.min(settings.batchProbes, pixels) * 4 +
+      Math.ceil(guide.width / 8) * Math.ceil(guide.height / 8) * ABI.receiverTileBytes + ABI.receiverCursorBytes +
       probes * (176 * 2 + 64) +
       settings.batchProbes * 36 * 128 +
       pyramidTexels * 4 +
-      584 +
+      ABI.frameBytes + ABI.receiverHeaderBytes + ABI.workArgumentsBytes + GI_QUERY_ABI.batchFixedBytes +
+      giQueryRoundStorage(settings.queryRounds, guide.device.limits.minUniformBufferOffsetAlignment).bytes +
       settings.batchProbes * 36 * 144 +
       auxiliary;
     if (
@@ -274,17 +276,21 @@ export class GiView extends GiQueryResources {
       storage(19, true),
       sampled(20),
       storage(21, true),
+      storage(22, true),
+      storage(23, true),
     ];
     const uses: Record<string, number[]> = {
       work_arguments: [0, 12, 21],
+      receiver_arguments: [0, 12, 21, 22, 23],
+      select_receivers: [0, 12, 22, 23],
       generate: [0, 1, 2, 3, 4, 5, 7, 12, 15, 16, 17, 18, 19],
       misses: [0, 6, 7, 17, 19],
       world_hits: [0, 6, 7, 17],
       screen_history: [0, 6, 7, 19],
       project: [0, 1, 2, 7, 9, 11, 12, 14],
       spatial_filter: [0, 1, 8, 9, 10],
-      reconstruct: [0, 1, 2, 8, 10, 12, 14],
-      temporal: [0, 1, 2, 3, 4, 13, 14, 20],
+      reconstruct: [0, 1, 2, 8, 10, 12, 14, 22],
+      temporal: [0, 1, 2, 3, 4, 13, 14, 17, 20],
     };
     const physical = solver.lighting.physical;
     const environmentLayout: GPUBindGroupLayoutEntry[] = [
@@ -348,10 +354,10 @@ export class GiView extends GiQueryResources {
             for (let mode = 0; mode < 2; mode++) {
               const resources: (GPUBuffer | GPUTextureView)[] = [
                 this.frame,
-                this.guide.guides,
-                this.guide.identities,
-                this.histories[parity]!,
-                this.historyIdentities[parity]!,
+                this.guide.guides[1 - parity]!,
+                this.guide.identities[1 - parity]!,
+                this.guide.guides[parity]!,
+                this.guide.identities[parity]!,
                 this.rayInput,
                 this.batch.states,
                 this.traced,
@@ -369,6 +375,8 @@ export class GiView extends GiQueryResources {
                 this.samples,
                 this.rawDiffuse.createView(),
                 this.arguments,
+                this.receiverTiles,
+                this.receiverCursor,
               ];
               const first = device.createBindGroup({
                 label: `GI V3/M5 ${name}`,
@@ -514,9 +522,12 @@ export class GiView extends GiQueryResources {
         })
         .end();
     }
-    this.guide.encode(command, input.camera, history ? this.previous!.camera : undefined);
+    this.guide.encode(command, this.parity === 0 ? 1 : 0, input.camera, history ? this.previous!.camera : undefined);
     command.clearBuffer(this.outgoingCandidate);
-    command.clearBuffer(this.receiverQueue);
+    command.clearBuffer(this.receiverQueue, 0, ABI.receiverHeaderBytes);
+    if (!history) {
+      command.clearBuffer(this.receiverCursor);
+    }
     for (let mip = 0; mip < this.nearest.mipLevelCount; mip++) {
       const pass = command.gpu_encoder.beginComputePass({ label: "GI V3/M5 nearest pyramid" });
       pass.setPipeline(this.pipelines.get(mip === 0 ? "initial" : "reduce")!);
@@ -576,22 +587,24 @@ export class GiView extends GiQueryResources {
         );
       } else if (name === "reconstruct" || name === "temporal") {
         pass.dispatchWorkgroups(Math.ceil(this.width / 8), Math.ceil(this.height / 8));
-      } else if (name === "work_arguments") {
+      } else if (name === "work_arguments" || name === "receiver_arguments") {
         pass.dispatchWorkgroups(1);
       } else {
-        pass.dispatchWorkgroupsIndirect(this.indirect, name === "project" ? 12 : 0);
+        pass.dispatchWorkgroupsIndirect(this.arguments,
+          name === "project" || name === "select_receivers" ? ABI.projectDispatchOffset : ABI.rayDispatchOffset);
       }
       pass.end();
     };
-    const batches = (count: number, mode: number) => {
-      for (let begin = 0; begin < count; begin += this.settings.batchProbes) {
-        upload(begin, Math.min(this.settings.batchProbes, count - begin), mode);
-        run("work_arguments", 0, mode);
-        command.copyBufferToBuffer(this.arguments, 4, this.indirect, 0, 24);
+    const cohort = (mode: number) => {
+        run(mode === 0 ? "work_arguments" : "receiver_arguments", 0, mode);
+        if (mode !== 0) {
+          run("select_receivers", 0, mode);
+        }
         run("generate", 0, mode);
         this.batch.encodeScreen(command, input.cameraEpoch, {
           count: this.arguments,
-          indirect: this.indirect,
+          indirect: this.arguments,
+          rayOffset: ABI.rayDispatchOffset,
         });
         run("misses", 0, mode);
         for (let domain = 0; domain < this.solver.domains.length; domain++) {
@@ -599,31 +612,20 @@ export class GiView extends GiQueryResources {
         }
         run("screen_history", 0, mode);
         run("project", 1, mode);
-      }
     };
-    batches(this.probeCount, 0);
+    for (let begin = 0; begin < this.probeCount; begin += this.settings.batchProbes) {
+      upload(begin, Math.min(this.settings.batchProbes, this.probeCount - begin), 0);
+      cohort(0);
+    }
     upload(0, this.settings.batchProbes, 0, 1);
     run("spatial_filter", 0);
     upload(0, this.settings.batchProbes, 0, 2);
     run("spatial_filter", 1);
     run("reconstruct", 0);
-    batches(this.width * this.height, 1);
+    upload(0, Math.min(this.settings.batchProbes, this.width * this.height), 1);
+    cohort(1);
     upload(0, this.settings.batchProbes, 0);
     run("temporal");
-    command.copyBufferToBuffer(
-      this.guide.guides,
-      0,
-      this.histories[1 - this.parity]!,
-      0,
-      this.guide.guides.size,
-    );
-    command.copyBufferToBuffer(
-      this.guide.identities,
-      0,
-      this.historyIdentities[1 - this.parity]!,
-      0,
-      this.guide.identities.size,
-    );
     if (timing) {
       command.gpu_encoder
         .beginComputePass({
@@ -684,22 +686,20 @@ export class GiView extends GiQueryResources {
     const imported = (name: string, resource: unknown) =>
       graph.import_resource(`GI V3/${name}`, { kind: "imported", domain: "internal-full" }, resource);
     for (const resource of [
-      this.histories[this.parity],
-      this.historyIdentities[this.parity],
+      this.guide.guides[this.parity],
+      this.guide.identities[this.parity],
       this.diffuse[this.parity],
       this.outgoing[this.parity],
     ]) {
       pass.read(imported("previous submitted history", resource));
     }
     for (const resource of [
-      this.guide.guides,
-      this.guide.identities,
+      this.guide.guides[1 - this.parity],
+      this.guide.identities[1 - this.parity],
       this.nearest,
       ...this.probes,
       this.receiverQueue,
       this.rawDiffuse,
-      this.histories[1 - this.parity],
-      this.historyIdentities[1 - this.parity],
     ]) {
       pass.write(imported("View candidate product", resource));
     }

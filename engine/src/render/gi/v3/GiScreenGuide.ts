@@ -33,22 +33,25 @@ export interface GiGuideInput {
 /** Narrow pre-Surface consumer using native winner recovery, C/X/Y inputs and
  * normal projection. Existing GPU bins classify unique Program/BindingSet work. */
 export class GiScreenGuide extends GiQueryResources {
-  readonly guides: GPUBuffer;
-  readonly identities: GPUBuffer;
+  readonly guides: readonly [GPUBuffer, GPUBuffer];
+  readonly identities: readonly [GPUBuffer, GPUBuffer];
   private readonly settings: GPUBuffer;
   private readonly camera: GPUBuffer;
   private pending: GPUCommandContext | null = null;
   private references = 1;
+  private attached = false;
   private retirementRequested = false;
-  retain(): () => void {
-    if (this.retirementRequested || !this.valid) {
-      throw new Error("GI guide retired");
+  attachView(): () => void {
+    if (this.attached || this.retirementRequested || !this.valid) {
+      throw new Error("GI guide history requires one live View owner");
     }
+    this.attached = true;
     this.references++;
     let released = false;
     return () => {
       if (!released) {
         released = true;
+        this.attached = false;
         this.references--;
         if (this.references === 0) {
           void super.retire();
@@ -65,7 +68,12 @@ export class GiScreenGuide extends GiQueryResources {
   }
   private bins!: NativeExecutionBins;
   private binInput!: ReturnType<NativeExecutionBins["createBindings"]>;
-  private readonly routes: { pipeline: GPUComputePipeline; groups: GPUBindGroup[]; route: GPUBuffer }[] = [];
+  private readonly routes: {
+    pipeline: GPUComputePipeline;
+    outputs: readonly [GPUBindGroup, GPUBindGroup];
+    groups: readonly GPUBindGroup[];
+    route: GPUBuffer;
+  }[] = [];
   private readonly lease: { readonly valid: boolean; release(): void };
   private constructor(
     device: GPUDevice,
@@ -79,8 +87,15 @@ export class GiScreenGuide extends GiQueryResources {
     try {
       this.lease = input.retain();
       this.releases.push(() => this.lease.release());
-      this.guides = this.allocate(width * height * GI_SCREEN_ABI.guideBytes);
-      this.identities = this.allocate(width * height * GI_SCREEN_ABI.identityBytes);
+      const pixels = width * height;
+      this.guides = [
+        this.allocate(pixels * GI_SCREEN_ABI.guideBytes),
+        this.allocate(pixels * GI_SCREEN_ABI.guideBytes),
+      ];
+      this.identities = [
+        this.allocate(pixels * GI_SCREEN_ABI.identityBytes),
+        this.allocate(pixels * GI_SCREEN_ABI.identityBytes),
+      ];
       this.settings = this.allocate(
         NATIVE_SURFACE_SETTINGS_BYTES,
         GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST,
@@ -124,7 +139,7 @@ export class GiScreenGuide extends GiQueryResources {
       ![width, height].every(
         (v) => Number.isSafeInteger(v) && v > 0 && v <= device.limits.maxTextureDimension2D,
       ) ||
-      width * height * 128 + 352 > maximumBytes ||
+      width * height * (GI_SCREEN_ABI.guideBytes + GI_SCREEN_ABI.identityBytes) * 2 + 352 > maximumBytes ||
       width * height * 64 > device.limits.maxStorageBufferBindingSize
     ) {
       throw new RangeError("GI complete native guide extent rejected before allocation");
@@ -169,7 +184,7 @@ export class GiScreenGuide extends GiQueryResources {
       0,
     );
     if (
-      width * height * 128 +
+      width * height * (GI_SCREEN_ABI.guideBytes + GI_SCREEN_ABI.identityBytes) * 2 +
         352 +
         routeBytes +
         plan.queueBytes +
@@ -246,23 +261,28 @@ export class GiScreenGuide extends GiQueryResources {
         device.queue.writeBuffer(inputs, 0, route.frameInputs);
       }
       const g = input.geometry;
-      const resources: GPUBindGroupEntry[][] = [
-        [
+      const visibility = input.visibility.createView();
+      const outputGroup = (index: 0 | 1) => device.createBindGroup({
+        label: `GI V3/M5 guide generation ${index}`,
+        layout: pipeline.getBindGroupLayout(0),
+        entries: [
           ...[
             [0, this.settings],
             [1, g.completion],
             [2, g.residentClusters],
             [4, g.instances],
-            [7, this.guides],
-            [16, this.identities],
+            [7, this.guides[index]],
+            [16, this.identities[index]],
             [17, input.instanceIdentities],
           ].map(([binding, buffer]) => ({
             binding: binding as number,
             resource: { buffer: buffer as GPUBuffer },
           })),
-          { binding: 5, resource: input.visibility.createView() },
+          { binding: 5, resource: visibility },
           ...g.banks.map((buffer, i) => ({ binding: 11 + i, resource: { buffer } })),
         ],
+      });
+      const resources: GPUBindGroupEntry[][] = [
         [{ binding: 0, resource: { buffer: this.camera } }],
         [
           { binding: 0, resource: { buffer: input.publication.data } },
@@ -276,20 +296,18 @@ export class GiScreenGuide extends GiQueryResources {
       this.routes.push({
         pipeline,
         route: parameters,
+        outputs: [outputGroup(0), outputGroup(1)],
         groups: resources.map((entries, group) =>
           device.createBindGroup({
             label: "GI V3/M5 native guide",
-            layout: pipeline.getBindGroupLayout(group),
+            layout: pipeline.getBindGroupLayout(group + 1),
             entries,
           }),
         ),
       });
     }
   }
-  encode(command: GPUCommandContext, current: GiGuideCamera, previous?: GiGuideCamera): void {
-    if (this.pending === command) {
-      return;
-    }
+  encode(command: GPUCommandContext, writeIndex: 0 | 1, current: GiGuideCamera, previous?: GiGuideCamera): void {
     if (this.pending) {
       throw new Error("GI guide has an unsubmitted frame");
     }
@@ -315,8 +333,8 @@ export class GiScreenGuide extends GiQueryResources {
         throw new Error("GI guide lease expired before submit");
       }
     });
-    command.clearBuffer(this.guides);
-    command.clearBuffer(this.identities);
+    command.clearBuffer(this.guides[writeIndex]);
+    command.clearBuffer(this.identities[writeIndex]);
     const bytes = new ArrayBuffer(NATIVE_SURFACE_SETTINGS_BYTES),
       f = new Float32Array(bytes),
       u = new Uint32Array(bytes);
@@ -365,7 +383,8 @@ export class GiScreenGuide extends GiQueryResources {
         ]);
         const pass = command.gpu_encoder.beginComputePass({ label: "GI V3/M5 native guide" });
         pass.setPipeline(route.pipeline);
-        route.groups.forEach((group, i) => pass.setBindGroup(i, group));
+        pass.setBindGroup(0, route.outputs[writeIndex]);
+        route.groups.forEach((group, i) => pass.setBindGroup(i + 1, group));
         if (this.bins.plan.mode === "compact") {
           pass.dispatchWorkgroupsIndirect(this.bins.queue!, this.bins.indirectOffset(bin, window));
         } else {

@@ -36,7 +36,7 @@ struct GiRadianceSurface {
   geometry_identity: vec4u,
 }
 struct GiRadianceFrame {
-  range: vec4u,              // begin, batch capacity, domain count, epoch
+  range: vec4u,              // begin, chunk size, active domain count, epoch
   update: vec4u,             // serial, phase (0 seed / 1 Jacobi), light index, window
   domain: vec4u,             // bank kind (0 ordinary / 1 exact), bank base, cells, sample sequence
   policy: vec4f,             // alpha floor, radiance scale, max query t, refresh bound

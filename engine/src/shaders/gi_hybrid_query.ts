@@ -343,6 +343,7 @@ struct GiBatchParams {
 @group(1) @binding(2) var<storage, read> inputs: array<GiQueryInput>;
 @group(1) @binding(3) var<storage, read> queue_in: array<u32>;
 @group(1) @binding(4) var<storage, read_write> queue_out: array<atomic<u32>>;
+@group(1) @binding(5) var<uniform> queue_round: GiQueueRound;
 
 fn gi_span(origin: vec3f, direction: vec3f, low: vec3f, high: vec3f) -> vec2f {
   var span = vec2f(-GI_FAR, GI_FAR);
@@ -451,22 +452,24 @@ fn gi_cell_exit(ray: GiQueryInput, low: vec3f, high: vec3f, coord: vec3u, end: f
   }
   return result;
 }
-fn gi_queue(index: u32) {
-  let at = atomicAdd(&queue_out[0], 1u);
-  if (at >= batch.work.y) {
-    atomicStore(&queue_out[1], 1u);
+fn gi_queue(index: u32, exact: bool) {
+  let head = queue_round.write_head;
+  let count = head + select(0u, 2u, exact);
+  let args = head + select(${ABI.queueWalkOffset / 4}u, ${ABI.queueExactOffset / 4}u, exact);
+  let at = atomicAdd(&queue_out[count], 1u);
+  if (at >= queue_round.capacity) {
+    atomicStore(&queue_out[head + 1u], 1u);
+    atomicOr(&diagnostics[0], 1u);
+    return;
   }
-  else {
-    atomicStore(&queue_out[at + ${ABI.queueHeaderWords}u], index);
+  let payload = queue_round.payload + select(0u, queue_round.capacity, exact);
+  atomicStore(&queue_out[payload + at], index);
+  if ((at & 63u) == 0u) {
+    atomicMax(&queue_out[args], at / 64u + 1u);
   }
-}
-fn gi_queue_exact(index: u32) {
-  let at = atomicAdd(&queue_out[2], 1u);
-  if (at >= batch.work.y) {
-    atomicStore(&queue_out[1], 1u);
-  }
-  else {
-    atomicStore(&queue_out[${ABI.queueHeaderWords}u + batch.work.y + at], index);
+  if (at == 0u) {
+    atomicStore(&queue_out[args + 1u], 1u);
+    atomicStore(&queue_out[args + 2u], 1u);
   }
 }
 fn gi_set_status(state: ptr<function, GiQueryState>, status: u32, t: f32) {
@@ -494,7 +497,7 @@ fn start(@builtin(global_invocation_id) id: vec3u) {
     gi_set_status(&state, GI_PENDING, ray.origin.w);
   } else {
     gi_set_status(&state, GI_BUDGET, ray.origin.w);
-    gi_queue(id.x);
+    gi_queue(id.x, false);
   }
   states[id.x] = state;
 }
@@ -506,17 +509,23 @@ fn resume(@builtin(global_invocation_id) id: vec3u) {
   }
   let state = states[id.x];
   if (state.result.x == GI_BUDGET) {
-    gi_queue(id.x);
+    gi_queue(id.x, false);
   }
 }
 
 @compute @workgroup_size(64)
 fn walk(@builtin(global_invocation_id) id: vec3u) {
-  if (id.x >= queue_in[0] || queue_in[1] != 0u) {
+  let head = queue_round.read_head;
+  if (id.x >= queue_in[head] || queue_in[head + 1u] != 0u) {
     return;
   }
-  let index = queue_in[id.x + ${ABI.queueHeaderWords}u];
+  let index = queue_in[id.x + queue_round.payload];
   var state = states[index];
+  // Interval resolve leaves terminal rays in the preceding queue. The next
+  // walk ignores them here, avoiding a separate continuation dispatch.
+  if (state.result.x != GI_BUDGET) {
+    return;
+  }
   let ray = state.ray;
   let end = ray.direction.w;
   var t = bitcast<f32>(state.cursor.x);
@@ -600,9 +609,9 @@ fn walk(@builtin(global_invocation_id) id: vec3u) {
       state.result = vec4u(select(GI_CELL, GI_EXACT_CELL, exception), GI_INVALID, GI_INVALID, 0u);
       state.hit = vec4u(bitcast<u32>(exit), 0u, 0u, bitcast<u32>(GI_FAR));
       state.ray.self_hit.w = 0u;
-      gi_queue(index);
+      gi_queue(index, false);
       if (exception) {
-        gi_queue_exact(index);
+        gi_queue(index, true);
       }
       break;
     }
@@ -643,7 +652,7 @@ fn walk(@builtin(global_invocation_id) id: vec3u) {
     }
     else {
       gi_set_status(&state, GI_BUDGET, t);
-      gi_queue(index);
+      gi_queue(index, false);
     }
   }
   states[index] = state;
@@ -686,10 +695,11 @@ fn gi_exterior_segment(ray: GiQueryInput, t: f32, end: f32, low: vec3f, high: ve
 @group(2) @binding(6) var<storage, read> catalog: array<vec4u>;
 @compute @workgroup_size(64)
 fn resolve_cell(@builtin(global_invocation_id) id: vec3u) {
-  if (id.x >= queue_in[0] || queue_in[1] != 0u) {
+  let head = queue_round.read_head;
+  if (id.x >= queue_in[head] || queue_in[head + 1u] != 0u) {
     return;
   }
-  let index = queue_in[id.x + ${ABI.queueHeaderWords}u];
+  let index = queue_in[id.x + queue_round.payload];
   var state = states[index];
   if ((state.result.x != GI_CELL && state.result.x != GI_EXACT_CELL) || state.cursor.y != window.range.x) {
     return;
@@ -754,17 +764,6 @@ fn resolve_cell(@builtin(global_invocation_id) id: vec3u) {
 }
 
 @compute @workgroup_size(64)
-fn continue_rays(@builtin(global_invocation_id) id: vec3u) {
-  if (id.x >= queue_in[0] || queue_in[1] != 0u) {
-    return;
-  }
-  let index = queue_in[id.x + ${ABI.queueHeaderWords}u];
-  if (states[index].result.x == GI_BUDGET) {
-    gi_queue(index);
-  }
-}
-
-@compute @workgroup_size(64)
 fn finish(@builtin(global_invocation_id) id: vec3u) {
   if (id.x >= batch.work.x) {
     return;
@@ -778,23 +777,5 @@ fn finish(@builtin(global_invocation_id) id: vec3u) {
     gi_set_status(&state, GI_FAULT, bitcast<f32>(state.cursor.x));
     states[id.x] = state;
   }
-}
-`;
-
-export const GI_QUERY_INDIRECT_WGSL = /* wgsl */ `
-@group(0) @binding(0) var<storage, read> queue: array<u32>;
-@group(0) @binding(1) var<storage, read_write> args: array<u32>;
-@group(0) @binding(2) var<storage, read_write> cohort: array<atomic<u32>>;
-@compute @workgroup_size(1)
-fn indirect() {
-  if (queue[1] != 0u) {
-    atomicOr(&cohort[0], 1u);
-  }
-  args[0] = select((queue[0] + 63u) / 64u, 0u, queue[1] != 0u);
-  args[1] = 1u;
-  args[2] = 1u;
-  args[3] = select((queue[2] + 63u) / 64u, 0u, queue[1] != 0u);
-  args[4] = 1u;
-  args[5] = 1u;
 }
 `;
