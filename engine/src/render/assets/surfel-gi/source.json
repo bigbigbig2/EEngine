@@ -5,7 +5,7 @@
   "status": "source-reviewed; port integrated as the sole production GI owner with targeted mathematical, query/material and lifecycle GPU validation; full donor image parity and performance qualification remain open",
   "profile": "Pinned WebGIYA 8x8 guiding, MSME, 4x4 MSM4 radial visibility, cascaded grid and full-resolution resolve; see design for explicit adaptations",
   "design": "docs/design/eengine-surfel-gi-v2-2026-11.md",
-  "execution": "docs/implementation/eengine-surfel-gi-v2-execution-2026-11.md",
+  "execution": "docs/implementation/eengine-gi-status-2026-11.md",
   "files": [
     {
       "path": "LICENSE",

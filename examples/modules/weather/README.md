@@ -33,7 +33,7 @@ Settings 默认隐藏，仍用 ExampleDebugPanel/Tweakpane；分组包括 Camera
 
 ## 验收与实际限制
 
-本轮实图、条件和计时见 [集中实施记录](../../../docs/implementation/weather-transparency-showcases.md)。原始 PNG/JSON 位于仓库 `.local/showcase/`，不进入 Git。
+本轮实图、条件和计时见 集中实施记录（原文已精简删除，见 Git `7241c20a^:docs/implementation/weather-transparency-showcases.md`）。原始 PNG/JSON 位于仓库 `.local/showcase/`，不进入 Git。
 
 Sun Shafts 使用公开 `Weather Field` 输入作者化的阴天云隙：孔隙沿太阳水平投影延伸以贯通1800m厚云，真实 Cloud Solar 遮挡与 Fog 散射形成可见光柱。该预设使用一层低云，Shape/Detail 设为0以保留明确云隙，不代表自然积云预设；Golden/Clear/Passage保持三层云Shape/Detail。没有透明锥体、发光平面或 radial blur。实图可见明确光路，但云孔轮廓仍偏规则，艺术自然度尚有提升空间。现有近场体积几何遮挡网格覆盖约1.5km，远山不能被描述为全距离精细体积阴影。此前只调太阳/加浓雾和放置岩块的失败试拍已撤除。
 

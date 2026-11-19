@@ -137,7 +137,7 @@ cancellation. Artifacts/failures remain under `.local/validation/sponza-*`.
 
 The following retained observations describe the retired implementation. They do
 not validate current Surfel GI V2. Current results and unresolved costs are in
-[the V2 execution record](../../../docs/implementation/eengine-surfel-gi-v2-execution-2026-11.md).
+[the GI status summary](../../../docs/implementation/eengine-gi-status-2026-11.md).
 
 - Download lock: 75 files (71 model dependencies + 4 notices), all SHA256 checked.
   Current package closure validated: 69 products / 1194 files / 51355199 B.
@@ -213,7 +213,7 @@ final SCGI quality, fast startup, or a passed 1080p/full-effects acceptance.
 
 ### Performance Investigation
 
-The separate [2026-11-01 audit](../../../docs/performance/2026-11-01-sponza-integrated-audit.md)
+The separate 2026-11-01 audit（原文已精简删除，见 Git `7241c20a^:docs/performance/2026-11-01-sponza-integrated-audit.md`）
 measures the complete GPU frame, including SCGI/query work omitted by the
 example's named-pass subset. At full demand, original 720p defaults take about
 410 ms/frame on this machine, versus about 32 ms with only GI disabled. A

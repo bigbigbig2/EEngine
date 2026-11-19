@@ -52,8 +52,8 @@ AssetRelease (OELC1 / OEGPACK6 / Image5-6)
 - **当前规划与活跃设计**：
   - [全工程架构审查与收敛规划（2026-11）](design/eengine-architecture-review-and-convergence-plan-2026-11.md)（**当前未决核心问题与下一阶段路线唯一入口**）
   - [V6 全引擎收敛记录](implementation/eengine-v6-overall-convergence-2026-11.md)
-  - [GI V3 设计](design/eengine-gi-v3-surface-radiance-2026-11.md) · [GI V3 执行记录](implementation/eengine-gi-v3-execution-2026-11.md)（待架构重建）
-  - [Surfel GI V2 设计](design/eengine-surfel-gi-v2-2026-11.md) · [执行记录](implementation/eengine-surfel-gi-v2-execution-2026-11.md)（现役生产 GI，待 M6 替换）
+  - [GI 当前状态与证据摘要](implementation/eengine-gi-status-2026-11.md)（Surfel V2 生产 + GI V3 隔离 M0–M5，含未闭合项）
+  - [GI V3 设计](design/eengine-gi-v3-surface-radiance-2026-11.md)（待按收敛规划重建） · [Surfel GI V2 设计](design/eengine-surfel-gi-v2-2026-11.md)（现役生产 GI）
   - [SSSR V4](design/eengine-sssr-v4-fixed-rate-2026-11.md) · [XeGTAO V3](design/eengine-xegtao-v3-fixed-rate-2026-11.md) · [DevTools 规范](design/EEngine-DevTools-System-Spec.md)
 - **稳定契约与决策**：[Specs 规范](specs/README.md) · [Contracts 合同](contracts/README.md) · [ADR 决策记录](adr/README.md)
 - **来源、许可与性能基线**：[Porting 来源账本](porting/README.md) · [性能基线摘要](performance/README.md) · [历史架构摘要](architecture/history-summary.md)

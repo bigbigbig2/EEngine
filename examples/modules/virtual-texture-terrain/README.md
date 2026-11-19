@@ -67,4 +67,4 @@ VT 读数来自选中源第一次 native sample 的实际两路 lookup。Sampled
 
 运行时按同 mip/源的物理 locator 顺序合批，BC 页逐页交付，取数与解码 credit 分开；主反馈保留一轮 2×2 相位的四帧需求，差分更新祖先引用并复用稳定 admission；提交后直接启动反馈 mapAsync。当前地形包已仅重排物理布局，全部几何/纹理 blob 身份不变。没有降低贴图分辨率或过滤等级。
 
-实际快移短测：逐页 Worker 返回后的交付等待 P95 169 ms→0.20 ms，最终包的首次绕行范围请求 1887→1603，反馈年龄 P95 4→3 帧；静止阶段约 75% 的观察复用 admission。整帧 FPS 没有取得稳定改善，仍需单独分析 GPU 着色成本。基线、逐页追踪、全驻留诊断和原失败保存在 `.local/aerial-rocks-terrain/perf/`；完整实施与限制见 [VT 执行记录](../../../docs/implementation/eengine-v5-vt-rdo-bc-streaming-execution-2026-11.md)。
+实际快移短测：逐页 Worker 返回后的交付等待 P95 169 ms→0.20 ms，最终包的首次绕行范围请求 1887→1603，反馈年龄 P95 4→3 帧；静止阶段约 75% 的观察复用 admission。整帧 FPS 没有取得稳定改善，仍需单独分析 GPU 着色成本。基线、逐页追踪、全驻留诊断和原失败保存在 `.local/aerial-rocks-terrain/perf/`；完整实施与限制见 VT 执行记录（原文已精简删除，见 Git `7241c20a^:docs/implementation/eengine-v5-vt-rdo-bc-streaming-execution-2026-11.md`）。

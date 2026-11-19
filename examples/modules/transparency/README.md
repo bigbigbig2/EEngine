@@ -30,4 +30,4 @@ Settings 默认隐藏，支持 alpha、roughness、metallic、层数、运动、
 
 现有 `NativeTransparency.ts` / `native_transparency.ts` 是唯一生产 owner；本示例没有新增 OIT 算法或 GPU 提交链。球构造直接复用旧本地示例，仍走 Geometry→Product→Virtual Geometry。成熟算法来源和采用边界保持在 `docs/porting/renderer.md`。
 
-五个预设已真实 WebGPU 出图、采样并释放资源。详细结果、截图和局限见 [集中实施记录](../../../docs/implementation/weather-transparency-showcases.md)。原始资料在 `.local/showcase/`。默认展厅与压力模式工作量不同，FPS 差异不能作为渲染算法优化的证据；精确画质/复杂折射不在已支持范围。
+五个预设已真实 WebGPU 出图、采样并释放资源。详细结果、截图和局限见 集中实施记录（原文已精简删除，见 Git `7241c20a^:docs/implementation/weather-transparency-showcases.md`）。原始资料在 `.local/showcase/`。默认展厅与压力模式工作量不同，FPS 差异不能作为渲染算法优化的证据；精确画质/复杂折射不在已支持范围。

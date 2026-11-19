@@ -60,7 +60,7 @@ verifies:
 
 > M6 生产切换冻结。性能重构以[本页第20节](#20-m1m5性能重构)为目标入口，实施与测量读执行文档。前文 M0～M5 的 profile 保留为同条件测量基线。
 
-日期：2026-11-17。分析基线：`f6c0678d286ceecda9b745af6ceb2ea105a3c440`，并核对当时工作区源码。本文定义目标、算法与理由；实施单元、授权、实际结果和欠项只读[执行文档](../implementation/eengine-gi-v3-execution-2026-11.md)。全局约束依据[Native Shading 母稿](../architecture/native-shading.md)。文档和局部规划代码不表示 V3 生产路径已实现。
+日期：2026-11-17。分析基线：`f6c0678d286ceecda9b745af6ceb2ea105a3c440`，并核对当时工作区源码。本文定义目标、算法与理由；实施单元、授权、实际结果和欠项只读[执行文档](../implementation/eengine-gi-status-2026-11.md)。全局约束依据[Native Shading 母稿](../architecture/native-shading.md)。文档和局部规划代码不表示 V3 生产路径已实现。
 
 ## 1. 固定范围与架构裁决
 

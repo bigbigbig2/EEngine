@@ -22,7 +22,7 @@ verifies:
 
 日期：2026-11-03。源码基线：`f0d98edfa3adb9488ccbd2920903ed476d4739df`。
 
-**本文是用户于2026-11-03确认的目标设计，不是实施完成声明。** 用户已授权按A→C0→B→C1→D→E连续实施；若能力限制或必须改变donor算法则先停下讨论。2026-11-03本轮实现已将生产owner切换为SurfelGI，旧SCGI行为层已删除；设计确认本身不证明性能达标，实际结果仅见执行记录。详细实施与验证状态只在[执行计划](../implementation/eengine-surfel-gi-v2-execution-2026-11.md)。全局不变量仍由 [Native Shading 母稿](../architecture/native-shading.md)定义。
+**本文是用户于2026-11-03确认的目标设计，不是实施完成声明。** 用户已授权按A→C0→B→C1→D→E连续实施；若能力限制或必须改变donor算法则先停下讨论。2026-11-03本轮实现已将生产owner切换为SurfelGI，旧SCGI行为层已删除；设计确认本身不证明性能达标，实际结果仅见执行记录。详细实施与验证状态只在[执行计划](../implementation/eengine-gi-status-2026-11.md)。全局不变量仍由 [Native Shading 母稿](../architecture/native-shading.md)定义。
 
 ## 1. 评审结论
 
@@ -65,27 +65,7 @@ verifies:
 
 ## 3. 当前 SCGI R14 的实际架构
 
-### 3.1 主链与成本来源
-
-`ScgiRenderer` 捕获不可变 GPU scene/Product/query/material cut，经 `ScgiRuntime` 准备 world writer 与 per-View field；Native winner geometry → anchors/requests → cache lifecycle/claim/owner allocation/update selection → estimator → bounce allocation → filter/support → 屏幕 field → Native lighting windows。可选 Gather 又依赖 Native source，输出 signed near-field residual。
-
-R14 不是早期的每格一个代表：当前有四 exact-owner layer、完整 count/offset/scatter membership，radius1 默认 narrow list 为 `27*K`，radius2 额外 `125*K`；four-consumer continuation 读取也已切换。当前可见性是 Wicked 来源的 4×4 **二矩 Chebyshev³**，不是 WebGIYA 的四矩 MSM4。不能说“已有 radial depth，所以直接留着”。
-
-`ScgiCache.encode` 仍有 claim clear/begin/claim/maintain/resolve/classify/scan/scatter/allocate/quotas/select/finish；bounce 还有第二段 allocation。`ScgiFilter` 包含 qualify/integrate、support build、spatial/post/publish、每 segment lookup、touch/export。`ScgiEstimator` 使用 flattened work 的 CPU physical windows；每 window closest query、hit shading、light/shadow windows、reduce。它不是逐 CPU ray，但 route/material fan-out 和多阶段窗口造成固定调度税。
-
-默认 settings：GI off；Balanced 开启后 `K=16384, U=2048, hemisphere=2, screenDivisor=4, resolution=16, cascades=3`，默认 Gather off。Quality 是另一组设置，不用 Cornell 的 all-active 诊断设置冒充全局默认。新 owner 相对成本必须与当时真实同场景、同画质目标的旧版本比较，不能从旧 audit 的几十毫秒推断当前表现。
-
-### 3.2 旧 ABI 为什么不适合继续装 donor
-
-`ScgiAbi.patch` 为 304 B，包含 L1 a0/a2、cohort/history/address/identity；identity 单独定义为 64 B；halfField 为 64 B 并携带 receiver refs/provenance。Native 当前低分辨率 field 重建依赖 identity、source/plane 检查与 4 tap/最多 15 tap 搜索。Surface `indirect * diffuse * RECIPROCAL_PI` 对旧 E 单位正确，对 donor D 单位不正确。
-
-新算法不需要旧 owner/plane lineage 贯穿最终像素，不需要 A0/A1/A2 稳定器，也不需要 Gather 的第二条残差系统。保留它们只会把新 algorithm 重新绑回旧 transaction 产品。
-
-### 3.3 真正值得迁移的基础设施
-
-迁移 exact query cuts、off-screen world coverage、BLAS/TLAS、instance transforms、页 lease、checked traversal stack、missing-page/unknown/fault 语义及 fence 退休。现有 near-first traversal 已保留 RadeonRays MIT attribution，revision `c8890b96b1f976bedd2cd280cc170dff5d655e0a`，不能改名后丢 notice。
-
-但不是整个 `ScgiQueryExecution` 都应原样沿用：当前 query arena 由 AS page/source segment/coverage class 分 route，material bin 再分派；`cost.totalDispatches` 随实际 routes/bins 增长。route scratch 单 ray 仅 checked stack 就有 136 words，加 index 为 548 B；自动 slice 约 32 MiB。这些是通用 query 的有界机制，不是新 integrator 必须继承的 hot path。
+> 已退休。SCGI R14 已于 2026-11-03 被 Surfel V2 原子替换并删除；原分析见 Git 历史，结论摘要见[历史架构摘要](../architecture/history-summary.md)。
 
 ## 4. Donor 的实际闭包及 GIBS 差异
 
@@ -346,53 +326,7 @@ shader entry names：surfel_prepare/find_missing/freeze_seed/age/allocate/args/g
 
 ## 14. 全部旧 GI 文件分类与删除闭包
 
-此表覆盖基线 `engine/src/render/gi/` **全部39文件**。MIGRATE 表示拆出真实通用逻辑后删原文件；RENAME 不承诺只做文本替换。
-
-| 文件 | 分类 | 处理 |
-| --- | --- | --- |
-| ScgiAbi.ts | MIGRATE | ray/node/link/instance等通用布局去WorldRayAbi，所有cache/field/provenance记录DELETE |
-| ScgiAnchors.ts | DELETE | 新Visibility reconstruction直接供spawn/resolve，不保旧anchor产品 |
-| ScgiBvhBuild.ts | RENAME | WorldRayBvh，保留成熟build/refit/来源，移除SCGI类型 |
-| ScgiBvhLayout.ts | RENAME | WorldRayBvh布局/limits |
-| ScgiCache.ts | DELETE | donor pool/lifecycle替代 |
-| ScgiCacheLayout.ts | DELETE | 无旧arena/owner map |
-| ScgiCapacity.ts | MIGRATE | 有界arena/descriptor/对齐helper按真实consumer抽出，旧GIplan DELETE |
-| ScgiDemand.ts | DELETE | 新owner声明真实产品需求 |
-| ScgiEstimator.ts | DELETE | 不复用旧window/light/cohort行为 |
-| ScgiEstimatorLayout.ts | DELETE | 无L1/旧cohort |
-| ScgiFilter.ts | DELETE | MSME直接移植，无A1/A2 |
-| ScgiFiltering.ts | DELETE | 旧算法退休 |
-| ScgiGather.ts | DELETE | 无双系统/residual |
-| ScgiGatherLayout.ts | DELETE | 同上 |
-| ScgiGatherWork.ts | DELETE | 同上 |
-| ScgiInfluenceLayout.ts | DELETE | donor grid接管 |
-| ScgiInvalidation.ts | DELETE | 生命周期新owner直接处理，不沿用plane规则 |
-| ScgiLightingWindow.ts | DELETE | 新纹理产品无需灯光窗口 |
-| ScgiNativeWindow.ts | DELETE | 一次texelLoad替代 |
-| ScgiPublication.ts | DELETE | 新owner小型publication，保submit/abort语义而非旧产品ABI |
-| ScgiQueryArena.ts | MIGRATE | WorldRayArena：保有界AS/page/lease；inline tracing view需真实适配 |
-| ScgiQueryBlas.ts | RENAME | WorldRayBlas，保静态共享/最后fence退休 |
-| ScgiQueryExecution.ts | MIGRATE | 保通用query合同/独立oracle所需部分；旧wavefront控制不作为Surfel hot path |
-| ScgiQueryGeometry.ts | RENAME | WorldRayGeometry，复用Product解码/bounds |
-| ScgiQueryHitWork.ts | MIGRATE | 有真实独立query消费者才保留compact helper，否则删除旧fan-out |
-| ScgiQueryRayCount.ts | MIGRATE | 有真实consumer才迁移通用count/indirect，删除旧descriptor耦合 |
-| ScgiQueryRouteWork.ts | MIGRATE | checked stack/有限路由抽出，旧生产route循环不继承 |
-| ScgiQueryScene.ts | MIGRATE | WorldRayScene，去ReceiverSnapshot/SCGIsettings；保完整off-screen world |
-| ScgiQueryScenePublication.ts | RENAME | WorldRayScene publication/fence |
-| ScgiQueryTraversal.ts | MIGRATE | 提取inline traversal，独立批query有需求才保留wrapper |
-| ScgiReceiverSnapshot.ts | DELETE | 旧screen provenance删除；底层GeometryQueryInstanceSnapshot直接REUSE |
-| ScgiReconstruction.ts | DELETE | 不复用旧L1/source/plane重建 |
-| ScgiRenderer.ts | DELETE | 新SurfelGiRenderer不继承旧类 |
-| ScgiRuntime.ts | DELETE | 不复制重型旧world/field transaction；保必须生命周期语义 |
-| ScgiSampling.ts | DELETE | donor noise/PDF替换 |
-| ScgiSpatial.ts | DELETE | donor grid/radius替换 |
-| ScgiSupport.ts | DELETE | donor lists/resolve替换 |
-| ScgiVisibility.ts | DELETE | donor MSM4替换，旧二矩不混入 |
-| SurfaceCacheGiSettings.ts | DELETE | breaking public API统一改 |
-
-REUSE（不复制）：GpuScene、NativeVisibility/共享geometry decoder、GeometryProduct/QueryCut/Coverage/InstanceSnapshot/Transforms、Native material publication/TextureResidency/VT、FrameGraph/GPUCommandContext、GPU timing、PhysicalEnvironment、radiometry。现有blue-noise系统只有loader/resource管理可复用，采样数据与索引按本donor。
-
-shader删除：`scgi_anchor/cache/estimator/filter/gather/gather_source/influence/invalidation/lighting_gather/native/occlusion`；`scgi_bvh_build/query_geometry/query_scene/query_stack`迁移为world_ray命名并清imports/保license。旧`native_diffuse_hit`如果仍有非GIconsumer仅按需求保留；GI必须接新轻量projection。所有旧tests/validation/labs/registry按必要语义迁移，旧算法表示fixture退休；不为旧fixture恢复production owner。
+> 已完成。旧 GI 39 个顶层文件、`scgi_*` shader、`native_diffuse_hit` 与 `GpuQueryMaterialPublication` 已删除；逐文件分类表见 Git 历史。
 
 ## 15. Demo、debug与来源迁移
 
@@ -410,7 +344,7 @@ MIT notice随移植源码/发行资源保留，noise附CC0来源；source manife
 
 ## 16. 验证、切换与待确认决策
 
-按[执行计划](../implementation/eengine-surfel-gi-v2-execution-2026-11.md) A/source+ABI+math → C0/inline resource可行性 → B/pool+grid → C1/query+material+integrator frozen oracle → D/完整Cornell/room闭包 → 原子生产切换/删除 → E/Dungeon/Sponza组合与成本。没有在每patch跑全套Renderer或Sponza；没有只跑math就声称系统完成。
+按[执行计划](../implementation/eengine-gi-status-2026-11.md) A/source+ABI+math → C0/inline resource可行性 → B/pool+grid → C1/query+material+integrator frozen oracle → D/完整Cornell/room闭包 → 原子生产切换/删除 → E/Dungeon/Sponza组合与成本。没有在每patch跑全套Renderer或Sponza；没有只跑math就声称系统完成。
 
 新模块先在isolated test/demo entry构建完整闭包，不对生产consumers逐个迁移。D证明必要正确性/生命周期后，在一个coherent单元统一Renderer/API/FrameProgram/Surface/examples接线并删除旧生产SCGI。切换单元集中fresh build:test、接线/画面、abort/retry/resize/loss、多View资源上界；E的大场景未跑就明确列未验证，不拿它掩盖已发现容量/漏工作错误。
 

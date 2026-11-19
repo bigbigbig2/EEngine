@@ -26,7 +26,7 @@ Cook入口校验冻结依赖SHA，再使用现有Compiler的检查点；默认�
 
 状态菜单可导出实际Release、实例完整性、Loader读取、Geometry/VT驻留、publication和错误信息。`window.__pineForest` 提供相机切换、完整诊断、性能捕获及关闭操作，供本仓库的真实浏览器验证使用。加载时需等待模型/材质准备，单独天空帧不作为森林就绪。
 
-树皮温和法线、单PBR混合、冷杉世界染色切片等是明确的离线近似；本示例不承诺与Cycles逐像素一致。源规格、旧失败和实际测量以 [设计](../../../docs/design/pine-forest-eengine-asset-pipeline-2026-11.md) 与 [执行记录](../../../docs/implementation/pine-forest-eengine-execution-2026-11.md) 为准。
+树皮温和法线、单PBR混合、冷杉世界染色切片等是明确的离线近似；本示例不承诺与Cycles逐像素一致。源规格、旧失败和实际测量以 设计（原文已精简删除，见 Git `7241c20a^:docs/design/pine-forest-eengine-asset-pipeline-2026-11.md`） 与 执行记录（原文已精简删除，见 Git `7241c20a^:docs/implementation/pine-forest-eengine-execution-2026-11.md`） 为准。
 
 冻结源位于 `D:/data/opensourceModel/forest/pipeline-2026-11-14/forest-cook-source-v2/`。`forest.gltf` 加其相对依赖 `geometry.bin`、`placements.bin` 与 `images/` 共90个文件、966,637,136B，可直接进入现有Cook；整个目录还含审计矩阵等旁文件，总1,182,028,557B。不能只复制734,662B的 `forest.gltf`。不需要用Blender重导出，也不需要生成巨大GLB。
 

@@ -48,7 +48,7 @@ git show 6c526446:docs/performance/<path>
 
 ## 2. GI V3 隔离实测基线（RTX 2060 SUPER 8 GB，未切生产）
 
-来源：[GI V3 执行记录 §18–§19](../implementation/eengine-gi-v3-execution-2026-11.md)，Chrome 157，隔离小视口重放（非整机 Renderer FPS）：
+来源：[GI 状态摘要 §2](../implementation/eengine-gi-status-2026-11.md)，Chrome 157，隔离小视口重放（非整机 Renderer FPS）：
 
 - **19×21 隔离视口（4 Probe）**：重构前 `809` Pass / `560` Indirect（GPU P50/P95 `7.39 / 10.90 ms`）→ 有效表面预算与轮转重构后 `28` Pass / `65` Indirect（GPU P50/P95 **`1.365 / 2.915 ms`**）。
 - **512-surface Radiance 隔离段**：总计 `1.027 ms`（4× shadow `~0.12–0.14 ms`，3-ray gather `0.300 ms`）。

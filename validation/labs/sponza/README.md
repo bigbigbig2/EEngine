@@ -11,7 +11,7 @@ node tools/gpu-oracle.mjs surfel-gi-scenes --json
 This validates complete Dungeon/Sponza resource closures, not thermal stability,
 full donor visual parity or a quality-equivalent R14 speedup. Actual results and
 remaining work are recorded in
-[the V2 execution record](../../../docs/implementation/eengine-surfel-gi-v2-execution-2026-11.md).
+[the GI status summary](../../../docs/implementation/eengine-gi-status-2026-11.md).
 
 `smoke.mjs` operates the Sponza example on its dedicated port 5184. Its controls
 now use Surfel GI and previous-cache multi-bounce, not Gather. The full combined
