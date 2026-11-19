@@ -23,6 +23,7 @@ verifies:
     - engine/src/shaders/native_surface.ts
     - engine/src/shaders/native_local_lighting.ts
     - engine/src/render/passes/EnvironmentResolvePass.ts
+    - engine/src/shaders/weather_endpoint_abi.ts
     - engine/src/render/program/ZeroGeometryEnvironment.ts
     - engine/src/render/environment/PhysicalEnvironmentState.ts
     - engine/src/render/gi
@@ -65,6 +66,8 @@ verifies:
 ## 环境成像当前入口（2026-11-07）
 
 `Scene.physical_environment.source`显式选择physical/authored/none并统一背景与IBL；solar/air独立。`PhysicalEnvironmentRuntime`拥有World LUT/参数与有界probe cache，View借用精确anchor的不可变IBL；所有同batch借用scope在同一submit后发布或全部abort。`EnvironmentResolvePass`在SSSR后一次生产FinalHDR，以Rec.709 optical基处理RGB透射，再转工作Rec.2020；旧PhysicalSky/Aerial/Authored background生产owner已经删除。零几何同样复用该Resolve、sky Seed与既有FSR/Post，不再清黑屏替代环境。
+
+V6 M5：Weather opaque endpoint 是单一 `rgba32uint` 瞬态产品（FP32 RGB luminance + RGB UNORM10 transmission）。常规像素由分类写，深度不合格由完整间接 repair 写。Resolve 在不透明域复用同一端点 T 写颜色、reactive 与 T&C，不读无关低率格子的 T。不改变云历史、透明任意 z 或 SSSR 反射段。[成本与验证](../implementation/eengine-v6-m5-screen-space-weather-execution-2026-11.md)。
 
 SSSR的air specialization只对真实receiver→hit段消费原LUT，miss仍使用完整选定IBL；原SSSR算法和历史保留。FSR3接独立T&C入口，M1无新增透明/介质贡献时显式常量零。SurfelGI保持可选，仅迁移环境/太阳bindings。实际验证、容量、来源、原失败及成本限制见[联合执行M1](../implementation/transparency-environment-execution-plan.md#2026-11-07--m1-实施结果)，目标范围见[最终设计](../design/transparency-environment-final-design.md)；下文较早Sky/Aerial职责描述为其历史接线，不能覆盖当前入口。
 

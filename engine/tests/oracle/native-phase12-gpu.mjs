@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { SSSR_WORK_PREPARE_WGSL } from "../../.test-dist/shaders/sssr_work_prepare.js";
-import { packSssrReceiver } from "../../.test-dist/render/reflections/SssrAbi.js";
+import { packSssrReceiver, SSSR_COUNT_BYTES } from "../../.test-dist/render/reflections/SssrAbi.js";
 import { encodeFloat16, decodeFloat16 } from "../../.test-dist/core/Float16.js";
 import {
   OCTAHEDRAL_ATLAS_WGSL,
@@ -70,7 +70,7 @@ export async function runNativePhase12Gpu(device) {
     const prepare = await pipeline(SSSR_WORK_PREPARE_WGSL
       .replace("var depth: texture_depth_2d", "var depth: texture_2d<f32>")
       .replace("textureLoad(depth, vec2i(pixel), 0)", "textureLoad(depth, vec2i(pixel), 0).x"));
-    for (const rate of [1, 2])
+    for (const rate of [1, 2, 4])
       for (const lobes of [1, 2])
         for (const empty of [false, true]) {
           const width = 17,
@@ -126,9 +126,11 @@ export async function runNativePhase12Gpu(device) {
           ]);
           const surface = storage(workWidth * workHeight * 24),
             rays = storage(workWidth * workHeight * 8),
-            counts = storage(8);
+            counts = storage(SSSR_COUNT_BYTES);
           const raw = texture([workWidth, workHeight], "rgba16float"),
             length = texture([workWidth, workHeight], "r32float");
+          const history = texture([workWidth, workHeight], "rgba16float");
+          const statistics = texture([workWidth, workHeight], "rgba16float");
           const debug = storage(workWidth * workHeight * 4),
             encoder = device.createCommandEncoder();
           dispatch(
@@ -144,7 +146,9 @@ export async function runNativePhase12Gpu(device) {
               { buffer: counts },
               raw.createView(),
               length.createView(),
-              { buffer: debug }
+              { buffer: debug },
+              history.createView(),
+              statistics.createView()
             ],
             Math.ceil(workWidth / 8),
             Math.ceil(workHeight / 8)
@@ -159,6 +163,7 @@ export async function runNativePhase12Gpu(device) {
             expected = new Uint32Array(actual.length),
             expectedRays = [];
           const tiles = new Set();
+          let coatDemand = 0;
           const pack = (low, high) => (encodeFloat16(low) | (encodeFloat16(high) << 16)) >>> 0;
           for (let wy = 0; wy < workHeight; wy++)
             for (let wx = 0; wx < workWidth; wx++) {
@@ -169,10 +174,9 @@ export async function runNativePhase12Gpu(device) {
                     y = wy * rate + dy;
                   if (x < width && y < height) candidates.push(y * width + x);
                 }
-              let selected,
-                eligible = false,
+              let selected = candidates[0],
                 support = 0,
-                nearest = -1;
+                nearest = 0;
               for (const index of candidates) {
                 const value = values[index],
                   flags = value[15],
@@ -182,7 +186,8 @@ export async function runNativePhase12Gpu(device) {
                   (flags & 1) !== 0 &&
                   (((flags & 2) !== 0 && value[3] < floats[4]) ||
                     ((flags & 4) !== 0 && value[7] < floats[4]));
-                const matches = candidates.filter(
+                if (!demand) continue;
+                const matches = rate !== 2 ? 0 : candidates.filter(
                   (other) =>
                     identities
                       .slice(index * 4, index * 4 + 4)
@@ -191,12 +196,8 @@ export async function runNativePhase12Gpu(device) {
                       .slice(0, 3)
                       .reduce((sum, component, channel) => sum + component * values[other][channel], 0) > 0.9
                 ).length;
-                if (
-                  (demand && !eligible) ||
-                  (demand === eligible && (matches > support || (matches === support && z > nearest)))
-                ) {
+                if (matches > support || (matches === support && z > nearest)) {
                   selected = index;
-                  eligible = demand;
                   support = matches;
                   nearest = z;
                 }
@@ -224,9 +225,10 @@ export async function runNativePhase12Gpu(device) {
                 expectedRays.push(index);
                 tiles.add(`${wx >> 3},${wy >> 3}`);
               }
+              if (coat[3] >= 0) coatDemand++;
             }
           assert.deepEqual(actual, expected, "candidate/support/tie-break and exact packed Surface");
-          assert.deepEqual([...actualCounts], [expectedRays.length, tiles.size]);
+          assert.deepEqual([...actualCounts], [expectedRays.length, tiles.size, coatDemand]);
           assert.deepEqual(
             Array.from({ length: actualCounts[0] }, (_, index) => {
               assert.equal(actualRays[index * 2 + 1], 0);

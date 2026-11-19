@@ -609,6 +609,7 @@ const definitions: Record<string, ControlDefinition> = {
     label: "Reflection resolution",
     kind: "select",
     choices: [
+      { value: "quarter-rate", label: "Performance (quarter width / height)" },
       { value: "low-rate", label: "Low rate (half width / height)" },
       { value: "full-rate", label: "Full rate" }
     ],

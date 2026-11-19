@@ -1,4 +1,5 @@
 import { SSSR_FRAME_WGSL } from "./sssr_common.js";
+import { SSSR_INDIRECT_LAYOUT_WGSL } from "../render/reflections/SssrAbi.js";
 
 // Native reverse-Z nearest reduction. NPOT coverage is conservative in the
 // normalized grids actually used by traversal; no cross-workgroup spin barrier.
@@ -45,9 +46,10 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
 
 export const SSSR_INDIRECT_WGSL = /* wgsl */ `
 ${SSSR_FRAME_WGSL}
+${SSSR_INDIRECT_LAYOUT_WGSL}
 @group(0) @binding(0) var<uniform> frame: SssrFrame;
 @group(0) @binding(1) var<storage, read> counts: array<u32>;
-@group(0) @binding(2) var<storage, read_write> args: array<u32>;
+@group(0) @binding(2) var<storage, read_write> args: SssrIndirectWork;
 @compute @workgroup_size(1)
 fn main() {
   let ray_groups = counts[0] / 64u + select(0u, 1u, counts[0] % 64u != 0u);
@@ -55,8 +57,18 @@ fn main() {
   if (ray_groups > frame.capacity.y) {
     ray_x = min(u32(ceil(sqrt(f32(ray_groups)))), frame.capacity.y);
   }
-  args[0] = ray_x;
-  args[1] = (ray_groups + max(ray_x, 1u) - 1u) / max(ray_x, 1u);
-  args[2] = 1u;
+  let ray_y = (ray_groups + max(ray_x, 1u) - 1u) / max(ray_x, 1u);
+  args.trace = SssrIndirectGrid(ray_x, ray_y, 1u);
+  args.denoise = SssrIndirectGrid(select(0u, frame.capacity.x, ray_groups > 0u), (frame.work.y + 7u) / 8u, 1u);
+  if (frame.dimensions.w == 0u) {
+    let total = counts[0] + counts[2];
+    args.total_rays = total;
+    args.prepare[0] = SssrIndirectGrid(select(0u, 16u, total > 0u), 16u, 1u);
+    for (var mip = 1u; mip <= frame.dimensions.z; mip++) {
+      let extent = max(vec2u(1u), frame.dimensions.xy >> vec2u(mip));
+      let grid = (extent + vec2u(7u)) / 8u;
+      args.prepare[mip] = SssrIndirectGrid(select(0u, grid.x, total > 0u), grid.y, 1u);
+    }
+  }
 }
 `;

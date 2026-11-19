@@ -70,6 +70,8 @@ FrameProgram的实际stage/product及lowering决定当前功能依赖；未接�
 
 2026-11-05：上述SSSR外部Native/HDR合同保留，内部已由[Fixed-Rate V4](../design/eengine-sssr-v4-fixed-rate-2026-11.md)替换。默认low-rate（ceil内部宽高/2），手动full-rate共用同管线；24B双缓冲work mapping、rate raw/temporal/九tap spatial及rate radiance/statistics history，全率identity-qualified HDR重建；旧Reproject/Prefilter/Resolve、normal/depth全率快照与整图copy已删。rate进入workset与FrameProgram identity，提交/中止/退休仍由ordinary frame控制；实际验证与成本只读[V4执行](../implementation/eengine-sssr-v4-fixed-rate-execution-2026-11.md)。
 
+2026-11-19：V6 M5 添加 `quarter-rate`（ceil 内部宽高/4）。三档共用 `SssrRuntime`；每 lobe 的真实光线计数直接生成 trace 与时空网格参数，两 lobe 需求之和决定是否构建 Hi-Z/蓝噪。空 lobe 仍在当前提交写零 Signal/Statistics，避免旧反射复活。空帧 Finish 完整发布原 HDR；诊断按需保留完整 capture。详见 [M5 执行](../implementation/eengine-v6-m5-screen-space-weather-execution-2026-11.md)。
+
 
 2026-10-14：AO设置是Renderer设备无关desired快照，普通帧捕获后通过SceneFrameBindings晚绑定；图key仅增加有效quality/denoise，off归一化。实际AO内容签名与最后成功submit的签名分开，变化只失效color/当前颜色后端，不标camera cut、不动Seed identity/HZB/VSM/曝光；abort/defer不提交新签名，retry仍处理颜色reset。empty成功提交清空AO签名，unlit不要求AO工作；device recovery checkpoint保存运行期七项设置，replacement首次准备前恢复。无新history、owner容器或独立submit。具体验证范围只读[AO执行](../implementation/eengine-ao-functionality-execution-2026-10.md#5-ao-1-实施与核对2026-10-14)。
 

@@ -5,7 +5,7 @@ import { PHYSICAL_LIGHTING_DIAGNOSTICS } from "../environment/PhysicalEnvironmen
 import { AO_PROFILES } from "../ao/AmbientOcclusionSettings.js";
 import { beginNativeRenderPass } from "../../devtools/NativeScopes.js";
 import { isSssrProfile, sssrReceiverStride } from "../reflections/SssrAbi.js";
-import { screenSpaceReflectionsMaxAlpha } from "../reflections/ScreenSpaceReflectionsSettings.js";
+import { screenSpaceReflectionRate, screenSpaceReflectionsMaxAlpha } from "../reflections/ScreenSpaceReflectionsSettings.js";
 import {
   isSssrDebug,
   sssrDiagnosticMode,
@@ -1532,10 +1532,11 @@ function compileSceneGraph(
       sssrSignalCaptureMode(request.debugView) !== undefined &&
       !(request.reflectionProfile === "base" && request.reflectionDebugLobe === 1)
     ) {
+      const rate = screenSpaceReflectionRate(request.reflectionResolution ?? "low-rate");
       reflectionCapture = reflectionPass.create("SSSR/selected signal capture", {
         kind: "transient_texture",
-        width: Math.ceil(request.internalWidth / (request.reflectionResolution === "full-rate" ? 1 : 2)),
-        height: Math.ceil(request.internalHeight / (request.reflectionResolution === "full-rate" ? 1 : 2)),
+        width: Math.ceil(request.internalWidth / rate),
+        height: Math.ceil(request.internalHeight / rate),
         format: "rgba16float",
         domain: "internal-full",
         usage: GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_DST | GPUTextureUsage.COPY_SRC

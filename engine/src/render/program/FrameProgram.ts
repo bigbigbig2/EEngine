@@ -2,6 +2,7 @@ import type { EnvironmentSource } from "../environment/PhysicalEnvironmentState.
 import { nativeSurfaceDebugMode } from "../../debug/NativeSurfaceDebug.js";
 import { AO_PROFILES, type AmbientOcclusionMode } from "../ao/AmbientOcclusionSettings.js";
 import { isSssrProfile, type SssrProfile } from "../reflections/SssrAbi.js";
+import type { ScreenSpaceReflectionResolution } from "../reflections/ScreenSpaceReflectionsSettings.js";
 /** The finite set of products with real Module A producers and consumers. */
 import type { RenderDebugView } from "../../debug/RenderDebugView.js";
 import {
@@ -118,7 +119,7 @@ export type FrameProgramRequest = FrameProgramBase &
         hasTransparency?: boolean;
         surfelGi?: boolean;
         reflectionProfile?: SssrProfile;
-        reflectionResolution?: "low-rate" | "full-rate";
+        reflectionResolution?: ScreenSpaceReflectionResolution;
         reflectionDebugLobe?: 0 | 1;
         aoProfile?: FrameAoProfile;
         shadowProfile?: FrameVsmProfile;

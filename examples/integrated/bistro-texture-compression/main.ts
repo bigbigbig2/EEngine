@@ -41,8 +41,8 @@ import { loadCookedScene } from "../../lib/cooked-scene.ts";
 import { VSM_DEMO_PRESET, setupVsmControls } from "../../shared/vsm-controls.ts";
 import { setupAoControls } from "../../shared/ao-controls.ts";
 import { setupSssrControls } from "../../shared/sssr-controls.ts";
-import { SSSR_KITCHEN_PRESET } from "../../shared/sssr-preset.ts";
-import { AO_DEMO_PRESET } from "../../shared/ao-preset.ts";
+import { SSSR_V6_PERFORMANCE_PRESET } from "../../shared/sssr-preset.ts";
+import { AO_V6_PERFORMANCE_PRESET } from "../../shared/ao-preset.ts";
 import {
   calendarSunDirection,
   formatSunDay,
@@ -810,8 +810,8 @@ async function start(): Promise<void> {
     requiredLimits: { maxStorageBuffersPerShaderStage: 16 },
     enableVsm: true,
     enablePhysicalEnvironment: true,
-    ambientOcclusion: AO_DEMO_PRESET,
-    screenSpaceReflections: SSSR_KITCHEN_PRESET,
+    ambientOcclusion: AO_V6_PERFORMANCE_PRESET,
+    screenSpaceReflections: SSSR_V6_PERFORMANCE_PRESET,
     autoExposure,
     fixedExposure,
     exposure: exposureSettings,
@@ -1258,9 +1258,10 @@ const aoControls = setupAoControls(
     ui.set("debug-view", view);
     sssrControls.refresh();
     resetFrameSamples();
-  }
+  },
+  AO_V6_PERFORMANCE_PRESET
 );
-const sssrControls = setupSssrControls(ui, () => renderer, resetFrameSamples);
+const sssrControls = setupSssrControls(ui, () => renderer, resetFrameSamples, SSSR_V6_PERFORMANCE_PRESET);
 function diagnosticControlsDisabled(disabled: boolean): void {
   ui.panel.setEnabled(!disabled);
   ui.disable("step", disabled || !paused);

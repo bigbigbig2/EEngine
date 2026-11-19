@@ -45,8 +45,8 @@ import { loadCookedScene } from "./cooked-scene.ts";
 import { VSM_DEMO_PRESET, setupVsmControls } from "../../shared/vsm-controls.ts";
 import { setupSssrControls } from "../../shared/sssr-controls.ts";
 import { setupReflectionMaterials } from "./reflection-materials.ts";
-import { SSSR_KITCHEN_PRESET } from "../../shared/sssr-preset.ts";
-import { AO_DEMO_PRESET as DUNGEON_AO_DEFAULT_SETTINGS } from "../../shared/ao-preset.ts";
+import { SSSR_V6_PERFORMANCE_PRESET } from "../../shared/sssr-preset.ts";
+import { AO_V6_PERFORMANCE_PRESET as DUNGEON_AO_DEFAULT_SETTINGS } from "../../shared/ao-preset.ts";
 import type { AmbientOcclusionSettings } from "../../../engine/src/render/ao/AmbientOcclusionSettings.ts";
 import { calendarSunDirection, formatSunDay, formatSunTime, SUN_CALENDAR_YEAR } from "./sun-calendar.ts";
 
@@ -823,7 +823,8 @@ async function start(): Promise<void> {
     requiredLimits: { maxStorageBuffersPerShaderStage: 16 },
     enableVsm: true,
     enablePhysicalEnvironment: true,
-    screenSpaceReflections: SSSR_KITCHEN_PRESET,
+    ambientOcclusion: DUNGEON_AO_DEFAULT_SETTINGS,
+    screenSpaceReflections: SSSR_V6_PERFORMANCE_PRESET,
     autoExposure,
     fixedExposure,
     exposure: exposureSettings,
@@ -1260,7 +1261,7 @@ for (const [key, label] of [
   ui.output("vsm-state").append(dt, dd);
 }
 const vsmControls = setupVsmControls(ui, () => renderer, resetFrameSamples);
-const sssrControls = setupSssrControls(ui, () => renderer, resetFrameSamples);
+const sssrControls = setupSssrControls(ui, () => renderer, resetFrameSamples, SSSR_V6_PERFORMANCE_PRESET);
 const reflectionMaterials = setupReflectionMaterials(ui, () => {
   renderer?.invalidateTemporalHistory();
   resetFrameSamples();
@@ -1372,6 +1373,7 @@ const effectSwitches = [
   ]
 ] as const;
 const aoControlIds = ["ao-radius", "ao-world-scale", "ao-strength", "ao-power", "ao-mode"] as const;
+ui.set("ao-mode", DUNGEON_AO_DEFAULT_SETTINGS.mode);
 function applyAmbientOcclusionControls(): void {
   if (!renderer) return;
   for (const id of aoControlIds) {

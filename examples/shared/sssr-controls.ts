@@ -8,7 +8,8 @@ import type { ExampleControls } from "./example-controls.ts";
 export function setupSssrControls(
   ui: ExampleControls,
   getRenderer: () => Renderer | undefined,
-  onChange: () => void
+  onChange: () => void,
+  preset = SSSR_KITCHEN_PRESET
 ) {
   const fields = [
     ["ssr-roughness", "maxRoughness"],
@@ -19,7 +20,7 @@ export function setupSssrControls(
     ["ssr-resolution", "reflectionResolution"]
   ] as const;
   for (const [key, property] of fields) {
-    ui.set(key, SSSR_KITCHEN_PRESET[property]);
+    ui.set(key, preset[property]);
     ui.connect(key, {
       read: () => getRenderer()?.screenSpaceReflectionsSettings[property] ?? ui.draft(key),
       write: (value) => {
@@ -56,7 +57,7 @@ export function setupSssrControls(
   function apply(): void {
     const renderer = getRenderer();
     renderer?.setScreenSpaceReflectionsSettings({
-      ...SSSR_KITCHEN_PRESET,
+      ...preset,
       enabled: renderer.screenSpaceReflectionsSettings.enabled
     });
   }
@@ -80,7 +81,7 @@ export function setupSssrControls(
   );
   ui.onAction("ssr-reset", () => {
     ui.set("ssr", true);
-    getRenderer()?.setScreenSpaceReflectionsSettings(SSSR_KITCHEN_PRESET);
+    getRenderer()?.setScreenSpaceReflectionsSettings(preset);
     ui.set("ssr-lobe", "0");
     onChange();
     refresh();

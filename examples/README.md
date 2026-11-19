@@ -21,6 +21,8 @@ examples/
 
 示例相机默认视野角统一45°。
 
+Bistro 与 Dungeon 的 V6 性能预设使用 `quarter-rate` SSSR 和 `Performance` XeGTAO，输出仍为原生分辨率。可在「渲染效果」选择低率/全率反射或 `Fast` AO 以保留更多细节；其他示例默认值不变。
+
 | 示例 | 内容 | 独立命令 | 端口 |
 | --- | --- | --- | --- |
 | `integrated/zorah-virtual-geometry` | 完整公开 Zorah v2（含山体）：16.27 亿唯一源面、16988 个原始节点；SSE 2、基础双方向光、WASD 漫游 | `yarn demo:zorah` | 5186 |

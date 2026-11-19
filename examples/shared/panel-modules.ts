@@ -51,7 +51,7 @@ export const EFFECT_FIELDS = {
     [
       "reflectionResolution",
       "反射分辨率",
-      { options: { "低率（宽高各半）": "low-rate", 全率: "full-rate" } }
+      { options: { "性能（宽高各四分之一）": "quarter-rate", "低率（宽高各半）": "low-rate", 全率: "full-rate" } }
     ],
     ["strength", "强度", { min: 0, max: 1, step: 0.05 }],
     ["maxRoughness", "最大感知粗糙度", { min: 0.000001, max: 1 }],

@@ -100,6 +100,7 @@ export {
 export {
   SCREEN_SPACE_REFLECTIONS_DEFAULT_SETTINGS,
   type ScreenSpaceReflectionsSettings,
+  type ScreenSpaceReflectionResolution,
 } from "./render/reflections/ScreenSpaceReflectionsSettings.js";
 export type { SssrMemorySettings } from "./render/reflections/SssrAbi.js";
 export {

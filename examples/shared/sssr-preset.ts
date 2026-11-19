@@ -11,3 +11,8 @@ export const SSSR_KITCHEN_PRESET: Readonly<ScreenSpaceReflectionsSettings> = Obj
   metersPerWorldUnit: 1,
   temporalStability: 0.7
 });
+
+export const SSSR_V6_PERFORMANCE_PRESET: Readonly<ScreenSpaceReflectionsSettings> = Object.freeze({
+  ...SSSR_KITCHEN_PRESET,
+  reflectionResolution: "quarter-rate"
+});

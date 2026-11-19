@@ -11,7 +11,8 @@ import {
   Renderer,
   TextureImage,
   Texture,
-  type PhysicalLightingDiagnostic
+  type PhysicalLightingDiagnostic,
+  type ScreenSpaceReflectionResolution
 } from "../../../engine/src/index.ts";
 import { Sampler2D } from "../../../engine/src/texture/Sampler2D.ts";
 import { createSssrScene } from "./scene.ts";
@@ -83,7 +84,7 @@ function applySettings(): void {
   const lightingChanged = scene.physical_environment.lightingDiagnostic !== lighting;
   renderer.setScreenSpaceReflectionsSettings({
     enabled: ui.flag("enabled"),
-    reflectionResolution: ui.value("ssr-resolution") as "low-rate" | "full-rate",
+    reflectionResolution: ui.value("ssr-resolution") as ScreenSpaceReflectionResolution,
     maxRoughness: Number(ui.value("roughness")),
     strength: Number(ui.value("strength")),
     thicknessMeters: Number(ui.value("thickness")),
