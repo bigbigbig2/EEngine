@@ -18,5 +18,5 @@ retainedInvariants:
 differences:
   - WebGPU uses storage buffers, indirect draws, and explicit feature-off resource pruning.
 validation:
-  - validation/cases/virtual-geometry-component/case.yaml
+  - engine/tests/oracle/m3-virtual-geometry-culling-gpu.mjs
   - docs/VALIDATION.md

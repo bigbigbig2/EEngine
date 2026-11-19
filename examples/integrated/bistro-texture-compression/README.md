@@ -504,12 +504,11 @@ Paths below are relative to `engine/src/`, unless otherwise specified.
 | `shaders/hierarchy_lod.ts` | Shared conservative SSE camera anchor and its 32-byte ABI. |
 | `shaders/hierarchical_work_generation.ts`, `shaders/virtual_geometry_work.ts` | Root publishes anchors; traversal and coarse meshlet gate use the same stable SSE. |
 | `render/HierarchicalWorkGenerator.ts` | Owns current/committed anchors, resource limits, same-encoder copy, accounting and retirement. |
-| `render/MeshletWorkCandidate.ts`, `render/passes/PackedVisibilityPass.ts`, `render/ShadowGeometryWork.ts` | Close the new binding through every direct consumer. Shadow stability is disabled and its existing SSE semantics are retained. |
+| `render/passes/PackedVisibilityPass.ts`, `render/ShadowGeometryWork.ts` | Close the new binding through every direct consumer. Shadow stability is disabled and its existing SSE semantics are retained. |
 | `render/passes/RenderDebugViewPass.ts`, `render/program/FrameProgramLowering.ts`, `shaders/render_debug_view.ts`, `debug/RenderDebugView.ts` | Existing temporal diagnostic views now read native motion/mask products. |
 | This demo's `main.ts`, `index.html` | Show jitter/resolution evidence and expose motion, validity/replacement and soft-reactive views. |
 | `engine/tests/contract/{temporal-input-contract,fsr3-frame-lifetime,native-surface-aux}.test.mjs` | Numeric projection/DPR/phase checks and hard/soft/abort lifecycle semantics. |
-| `engine/tests/oracle/temporal-input-contract-gpu.mjs`, `tools/gpu-oracle/registry.mjs` | Real production GPU input and conservative LOD semantic checks. |
-| `engine/tests/oracle/{geometry-budgeted-residency,geometry-product-scale,virtual-geometry-handoff}-gpu.mjs` | Supply the new production anchor binding in existing independent geometry checks. |
+| `engine/tests/oracle/geometry-budgeted-residency-gpu.mjs` | Supply the new production anchor binding in existing independent geometry checks. |
 
 ### Final data contract
 
