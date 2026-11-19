@@ -6,13 +6,14 @@ verifies:
     - engine/src/gpu/GeometryDemandReadbackRing.ts
     - engine/src/gpu/GeometryPageScheduler.ts
     - engine/src/gpu/GeometryPageStreamingRuntime.ts
-    - engine/src/render/passes/PackedVisibilityPass.ts
+    - engine/src/render/ViewGeometryExecution.ts
+    - engine/src/shaders/view_geometry_selection.ts
 ---
 # Web Geometry GPU Demand Dedup / Compaction V1
 
 Status: candidate
 
-Owners: `HierarchicalWorkGenerator`、`GeometryPageDemandAbiV1`、`GeometryPageStreamingRuntimeV1`、`GeometryPageSchedulerV1`
+Owners: `ViewGeometryExecution`（`view_geometry_selection.ts`，V6 M3 起取代 `HierarchicalWorkGenerator`）、`GeometryPageDemandAbiV1`、`GeometryPageStreamingRuntimeV1`、`GeometryPageSchedulerV1`
 
 ## Version/Compatibility
 
@@ -82,7 +83,7 @@ priority tuple for an identity.
 ## Ownership and flow
 
 ```text
-HierarchicalWorkGenerator (GPU root/traversal)
+ViewGeometryExecution / view_geometry_selection (GPU traversal, selection_demand)
   -> Product-local atomic page mask
   -> bounded GeometryPageDemand queue
   -> GeometryDemandReadbackRingV1 (copy now, map after a later completion)

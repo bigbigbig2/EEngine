@@ -10,12 +10,12 @@ const repoDir = dirname(engineDir);
 const manifestPath = join(repoDir, "docs", "porting", "geometry-function-map.json");
 
 const requiredShaderEvidence = Object.freeze({
-  "dag-process-node": ["hierarchy_sphere_in_frustum", "hierarchy_projected_error_pixels", "hierarchy_try_reserve_profiled", "rejected_hzb"],
-  "dag-process-meshlet": ["eengine_virtual_refine_group_v1", "hierarchy_projected_error_pixels", "product_selected", "local += 64u"],
-  "dag-compute-main": ["@compute @workgroup_size", "workgroupBarrier", "atomicStore", "hierarchy_update_dispatch"],
-  "vbuffer-build-vertex": ["surface_source_load", "surface_source_triangle_corner", "surface_source_vertex_position", "vertex_index"],
-  "vbuffer-mesh-main": ["@vertex", "EENGINE_VISIBILITY_KEY_MAX_LOCAL_PRIMITIVE", "primitive", "vertex_index"],
-  "vbuffer-pixel-main": ["@fragment", "eengine_visibility_key_try_encode", "discard", "visibility_key"]
+  "dag-process-node": ["hierarchy_sphere_in_frustum", "hierarchy_projected_error_pixels", "selection_occluded", "hzb_footprint_min_depth"],
+  "dag-process-meshlet": ["eengine_virtual_refine_group_v1", "hierarchy_projected_error_pixels", "select_groups", "selection_demand"],
+  "dag-compute-main": ["workgroupBarrier", "atomicStore", "atomicAdd", "advance_wave"],
+  "vbuffer-build-vertex": ["surface_source_vertex_position", "native_visibility_vertex", "vertex_index"],
+  "vbuffer-mesh-main": ["@vertex", "native_visibility_vertex", "primitive", "vertex_index"],
+  "vbuffer-pixel-main": ["@fragment", "native_visibility_fragment", "discard"]
 });
 
 const requiredUpstreamSourceEvidence = Object.freeze({
@@ -125,9 +125,9 @@ export async function auditGeometryFunctionMap({ upstreamGeometryRoot = process.
   }
 
   const shaderSources = new Map([
-    ["hierarchy", await readUtf8(join(repoDir, "engine", "src", "shaders", "hierarchical_work_generation.ts")) + await readUtf8(join(repoDir, "engine", "src", "shaders", "hierarchy_lod.ts"))],
-    ["meshlet", await readUtf8(join(repoDir, "engine", "src", "shaders", "virtual_geometry_work.ts")) + await readUtf8(join(repoDir, "engine", "src", "shaders", "hierarchy_lod.ts"))],
-    ["raster", await readUtf8(join(repoDir, "engine", "src", "shaders", "native_visibility.ts"))]
+    ["hierarchy", await readUtf8(join(repoDir, "engine", "src", "shaders", "view_geometry_selection.ts")) + await readUtf8(join(repoDir, "engine", "src", "shaders", "hzb_footprint.ts")) + await readUtf8(join(repoDir, "engine", "src", "shaders", "hierarchy_lod.ts"))],
+    ["meshlet", await readUtf8(join(repoDir, "engine", "src", "shaders", "view_geometry_selection.ts")) + await readUtf8(join(repoDir, "engine", "src", "shaders", "hierarchy_lod.ts"))],
+    ["raster", await readUtf8(join(repoDir, "engine", "src", "shaders", "native_packet_visibility.ts"))]
   ]);
   const gpuResults = [];
   for (const [id, tokens] of Object.entries(requiredShaderEvidence)) {

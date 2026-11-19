@@ -53,7 +53,7 @@
       "source": "MiniEngine/Model/MeshletBuilder.cpp",
       "sourceSymbols": ["Build", "BuildLOD0Meshlets", "BuildMeshletsFromIndices", "GeneratePositionRemap", "GroupMeshlets", "BuildVertexLocksByGroups", "SimplifyGroup", "SerializeGroup", "BuildStreamingData", "BuildHierarchy", "ValidateBuild"],
       "implementation": ["engine/tools/asset-core/src/geometry/GeometryCooker.cpp", "engine/tools/web-geometry-cooker/src/WebGeometryCookerAbi.cpp", "engine/src/assets/web-cook/WebGeometryRuntimeCooker.ts"],
-      "consumer": ["engine/src/assets/geometry-product/GeometryProductV1.ts", "engine/src/gpu/VirtualGeometryResidency.ts", "engine/src/render/HierarchicalWorkGenerator.ts"],
+      "consumer": ["engine/src/assets/geometry-product/GeometryProductV1.ts", "engine/src/gpu/VirtualGeometryResidency.ts", "engine/src/render/ViewGeometryExecution.ts"],
       "retainedInvariants": ["meshlet vertex and triangle caps", "position remap and seam/attribute locks", "group simplification with fallback", "parent error propagation", "hierarchy and page construction", "validation rejects malformed output"],
       "webgpuAdaptation": "WASM/Native producers emit EEngine V3 decoded pages; GPU consumers use Product heap and page locations instead of Nyx DX12 addresses.",
       "fallback": "Unsupported glTF capability or invalid canonical input is rejected; no simplified triangle chunker is used.",
@@ -89,7 +89,7 @@
       "source": "MiniEngine/Model/GeometryStreaming.cpp",
       "sourceSymbols": ["Initialize", "PinRootPages", "Update", "SyncMemoryAndAddressTable", "EnqueueAsyncLoad", "OnPageIOComplete", "ImmediateEvict"],
       "implementation": ["engine/src/gpu/VirtualGeometryResidency.ts", "engine/src/gpu/GeometryProductMultiRuntime.ts", "engine/src/gpu/GeometryPageStreamingRuntime.ts", "engine/src/gpu/GeometryPageScheduler.ts"],
-      "consumer": ["engine/src/render/HierarchicalWorkGenerator.ts", "engine/src/render/pipeline/RendererCore.ts", "engine/src/shaders/native_visibility.ts"],
+      "consumer": ["engine/src/render/ViewGeometryExecution.ts", "engine/src/render/pipeline/RendererCore.ts", "engine/src/shaders/native_packet_visibility.ts"],
       "retainedInvariants": ["root pin/bootstrap activation", "delayed demand feedback", "generation-safe page publication", "revoke-before-reuse", "resident refine-DAG coarse-meshlet retention", "independent page validation"],
       "webgpuAdaptation": "MAP_READ copy rings and submission retirement replace DX12 readback/fence APIs; page bank slots remain bounded.",
       "fallback": "Missing pages emit bounded demand; actual coarse meshlets remain until their refineGroupId is resident and passes the complementary SSE gate. Spatial BVH parents are not replacements.",
@@ -100,95 +100,99 @@
       "id": "dag-process-node",
       "source": "MiniEngine/Model/Shaders/DAGCull.slang",
       "sourceSymbols": ["ProcessNodeBatch"],
-      "implementation": ["engine/src/shaders/hierarchical_work_generation.ts", "engine/src/render/HierarchicalWorkGenerator.ts"],
+      "implementation": ["engine/src/shaders/view_geometry_selection.ts", "engine/src/render/ViewGeometryExecution.ts"],
       "consumer": ["engine/src/render/passes/PackedVisibilityPass.ts"],
       "retainedInvariants": ["root seeding and wavefront child traversal", "frustum/HZB tests", "SSE/error refinement", "bounded all-or-nothing queue reservation", "overflow counters"],
       "webgpuAdaptation": "Explicit workgroup atomics and indirect rounds replace Slang wave intrinsics and DispatchMesh.",
       "fallback": "Virtual Geometry previous-HZB rejection is disabled pending recovery. Queue overflow is counted; no spatial ancestor is fabricated.",
-      "oracle": ["engine/tests/oracle/geometry-function-map.test.mjs"],
-      "status": "verified"
+      "oracle": ["engine/tests/oracle/geometry-function-map.test.mjs", "engine/tests/oracle/m3-virtual-geometry-culling-gpu.mjs"],
+      "status": "pending-native-adoption",
+      "requiredValidation": "V6 M3 (86350d9b) replaced HierarchicalWorkGenerator/MeshletWorkCandidate/MeshletBucketRaster with ViewGeometryExecution; paths re-anchored to the current owner, semantic adoption must be re-verified with the UPSTREAM audit plus node tools/gpu-oracle.mjs m3-virtual-geometry-culling before restoring \"verified\"."
     },
     {
       "id": "dag-process-meshlet",
       "source": "MiniEngine/Model/Shaders/DAGCull.slang",
       "sourceSymbols": ["ProcessMeshletBatch"],
-      "implementation": ["engine/src/shaders/virtual_geometry_work.ts", "engine/src/shaders/hierarchy_lod.ts", "engine/src/render/MeshletWorkCandidate.ts"],
-      "consumer": ["engine/src/render/MeshletBucketRaster.ts", "engine/src/render/passes/PackedVisibilityPass.ts"],
+      "implementation": ["engine/src/shaders/view_geometry_selection.ts", "engine/src/shaders/hierarchy_lod.ts", "engine/src/shaders/view_geometry_packet.ts"],
+      "consumer": ["engine/src/render/ViewGeometryExecution.ts", "engine/src/render/passes/PackedVisibilityPass.ts"],
       "retainedInvariants": ["meshlet leaf visibility", "resident page check", "refineGroupId handoff before work compaction", "meshlet identity preservation"],
       "webgpuAdaptation": "VisibleCluster/MeshletRasterWork records feed bounded standard indirect buckets rather than a mesh shader dispatch.",
       "fallback": "Missing refine target retains coarse meshlets. Product-local refine IDs are relocated using the Product group base; stale generations are rejected.",
-      "oracle": ["engine/tests/oracle/virtual-geometry-handoff-gpu.mjs", "engine/tests/contract/geometry-page-demand-abi.test.mjs", "engine/tests/oracle/geometry-function-map.test.mjs"],
-      "status": "verified"
+      "oracle": ["engine/tests/contract/geometry-page-demand-abi.test.mjs", "engine/tests/oracle/geometry-function-map.test.mjs", "engine/tests/oracle/m3-virtual-geometry-culling-gpu.mjs"],
+      "status": "pending-native-adoption",
+      "requiredValidation": "V6 M3 (86350d9b) replaced HierarchicalWorkGenerator/MeshletWorkCandidate/MeshletBucketRaster with ViewGeometryExecution; paths re-anchored to the current owner, semantic adoption must be re-verified with the UPSTREAM audit plus node tools/gpu-oracle.mjs m3-virtual-geometry-culling before restoring \"verified\"."
     },
     {
       "id": "dag-compute-main",
       "source": "MiniEngine/Model/Shaders/DAGCull.slang",
       "sourceSymbols": ["computeMain"],
-      "implementation": ["engine/src/shaders/hierarchical_work_generation.ts"],
-      "consumer": ["engine/src/render/HierarchicalWorkGenerator.ts"],
+      "implementation": ["engine/src/shaders/view_geometry_selection.ts"],
+      "consumer": ["engine/src/render/ViewGeometryExecution.ts"],
       "retainedInvariants": ["workgroup barriers", "queue header counters", "bounded dispatch extent", "GPU producer to indirect consumer"],
       "webgpuAdaptation": "WGSL @compute workgroup size 64 and explicit barriers replace HLSL group synchronization.",
       "fallback": "Feature-off removes HZB bindings and passes; overflow is recorded and never silently truncates.",
-      "oracle": ["engine/tests/oracle/geometry-function-map.test.mjs", "engine/tests/guard/geometry-work-truth.test.mjs"],
-      "status": "verified"
+      "oracle": ["engine/tests/oracle/geometry-function-map.test.mjs", "engine/tests/oracle/m3-virtual-geometry-culling-gpu.mjs"],
+      "status": "pending-native-adoption",
+      "requiredValidation": "V6 M3 (86350d9b) replaced HierarchicalWorkGenerator/MeshletWorkCandidate/MeshletBucketRaster with ViewGeometryExecution; paths re-anchored to the current owner, semantic adoption must be re-verified with the UPSTREAM audit plus node tools/gpu-oracle.mjs m3-virtual-geometry-culling before restoring \"verified\"."
     },
     {
       "id": "current-hzb-late-recheck",
       "source": "MiniEngine/Model/Shaders/DAGCull.slang",
       "sourceSymbols": ["ProcessNodeBatch", "ProcessMeshletBatch", "computeMain"],
-      "implementation": ["engine/src/shaders/current_hzb_late_recheck.ts", "engine/src/render/CurrentHzbLateRecheck.ts", "engine/src/render/passes/PackedVisibilityPass.ts"],
-      "consumer": ["engine/src/render/MeshletBucketRaster.ts", "engine/src/render/pipeline/RendererCore.ts"],
+      "implementation": ["engine/src/shaders/view_geometry_selection.ts", "engine/src/render/HierarchicalZBuffer.ts", "engine/src/render/passes/PackedVisibilityPass.ts"],
+      "consumer": ["engine/src/render/ViewGeometryExecution.ts", "engine/src/render/pipeline/RendererCore.ts"],
       "retainedInvariants": ["previous-depth rejection disabled until two-pass recovery", "current-depth rejection is conservative", "invalid or stale metadata fails open", "GPU output queue directly drives indirect raster"],
       "webgpuAdaptation": "A separate same-frame compute pass samples the WebGPU HZB and compacts the standard MeshletWork queue before a second hardware raster; it does not assume mesh shaders or multi-draw.",
       "fallback": "Invalid projection, Product identity, page location, source generation, or source overflow copies source work; disabling the feature removes the pass and resources.",
       "oracle": ["engine/tests/oracle/current-hzb-late-recheck.test.mjs"],
-      "status": "verified",
-      "browserEvidenceStatus": "awaiting-web-authored-large-perf"
+      "status": "pending-native-adoption",
+      "browserEvidenceStatus": "awaiting-web-authored-large-perf",
+      "requiredValidation": "V6 M3 (86350d9b) replaced HierarchicalWorkGenerator/MeshletWorkCandidate/MeshletBucketRaster with ViewGeometryExecution; paths re-anchored to the current owner, semantic adoption must be re-verified with the UPSTREAM audit plus node tools/gpu-oracle.mjs m3-virtual-geometry-culling before restoring \"verified\"."
     },
     {
       "id": "vbuffer-build-vertex",
       "source": "MiniEngine/Model/Shaders/VBufferMesh.slang",
       "sourceSymbols": ["BuildVertexOutput"],
-      "implementation": ["engine/src/shaders/native_visibility.ts", "engine/src/shaders/virtual_geometry_product.ts"],
-      "consumer": ["engine/src/render/MeshletBucketRaster.ts", "engine/src/render/passes/PackedVisibilityPass.ts"],
+      "implementation": ["engine/src/shaders/native_packet_visibility.ts", "engine/src/shaders/virtual_geometry_product.ts"],
+      "consumer": ["engine/src/render/ViewGeometryExecution.ts", "engine/src/render/passes/PackedVisibilityPass.ts"],
       "retainedInvariants": ["page-local vertex decode", "world/view projection", "meshlet-local primitive identity", "material routing"],
       "webgpuAdaptation": "Product bank word loads and standard vertex pulling replace native mesh shader payload/address loads.",
       "fallback": "Invalid product/page/vertex format emits no primitive and increments validation diagnostics.",
       "oracle": ["engine/tests/oracle/geometry-function-map.test.mjs"],
       "status": "pending-native-adoption",
-      "requiredValidation": "S2 native hot path replaces the retired raster; source/token checks are not current upstream adoption evidence."
+      "requiredValidation": "S2 native hot path replaces the retired raster; source/token checks are not current upstream adoption evidence. V6 M3 (86350d9b) replaced HierarchicalWorkGenerator/MeshletWorkCandidate/MeshletBucketRaster with ViewGeometryExecution; paths re-anchored to the current owner, semantic adoption must be re-verified with the UPSTREAM audit plus node tools/gpu-oracle.mjs m3-virtual-geometry-culling before restoring \"verified\"."
     },
     {
       "id": "vbuffer-mesh-main",
       "source": "MiniEngine/Model/Shaders/VBufferMesh.slang",
       "sourceSymbols": ["meshMain"],
-      "implementation": ["engine/src/shaders/native_visibility.ts"],
-      "consumer": ["engine/src/render/MeshletBucketRaster.ts"],
+      "implementation": ["engine/src/shaders/native_packet_visibility.ts"],
+      "consumer": ["engine/src/render/ViewGeometryExecution.ts"],
       "retainedInvariants": ["bounded vertex/primitive emission", "front-face and two-sided behavior", "VisibilityKey identity"],
       "webgpuAdaptation": "Fixed drawIndirect buckets replace mesh shader output counts; padding vertices are explicitly counted.",
       "fallback": "Invalid or padding triangles are rejected while preserving the work item identity.",
       "oracle": ["engine/tests/contract/geometry-product-gpu-abi.test.mjs", "engine/tests/oracle/geometry-function-map.test.mjs"],
       "status": "pending-native-adoption",
-      "requiredValidation": "S2 native hot path replaces the retired raster; source/token checks are not current upstream adoption evidence."
+      "requiredValidation": "S2 native hot path replaces the retired raster; source/token checks are not current upstream adoption evidence. V6 M3 (86350d9b) replaced HierarchicalWorkGenerator/MeshletWorkCandidate/MeshletBucketRaster with ViewGeometryExecution; paths re-anchored to the current owner, semantic adoption must be re-verified with the UPSTREAM audit plus node tools/gpu-oracle.mjs m3-virtual-geometry-culling before restoring \"verified\"."
     },
     {
       "id": "vbuffer-pixel-main",
       "source": "MiniEngine/Model/Shaders/VBufferMesh.slang",
       "sourceSymbols": ["pixelMain"],
-      "implementation": ["engine/src/shaders/native_visibility.ts", "engine/src/gpu/GpuVisibilityKeyAbi.ts"],
+      "implementation": ["engine/src/shaders/native_packet_visibility.ts", "engine/src/gpu/GpuVisibilityKeyAbi.ts"],
       "consumer": ["engine/src/render/surface/NativeSurface.ts", "engine/src/gpu/GpuVisibilityKeyAbi.ts"],
       "retainedInvariants": ["alpha-test decision", "primitive identity and depth", "two-sided/material routing"],
       "webgpuAdaptation": "WGSL fragment outputs write VisibilityKey and depth; Phase 2 ShadingWork consumes GPU-authored identity while complete Surface reconstruction is rebuilt.",
       "fallback": "Unsupported material texture or invalid key fails closed and is counted; no silent opaque fallback.",
       "oracle": ["engine/tests/contract/packed-render-world-contract.test.mjs"],
       "status": "pending-native-adoption",
-      "requiredValidation": "S2 native hot path replaces the retired raster; source/token checks are not current upstream adoption evidence."
+      "requiredValidation": "S2 native hot path replaces the retired raster; source/token checks are not current upstream adoption evidence. V6 M3 (86350d9b) replaced HierarchicalWorkGenerator/MeshletWorkCandidate/MeshletBucketRaster with ViewGeometryExecution; paths re-anchored to the current owner, semantic adoption must be re-verified with the UPSTREAM audit plus node tools/gpu-oracle.mjs m3-virtual-geometry-culling before restoring \"verified\"."
     }
   ],
   "gpuEvidence": {
     "counterSource": "engine/src/debug/GpuFrameCounters.ts",
     "requiredCounters": ["geometryNodesTested", "geometryClustersAccepted", "geometryMeshletsSelected", "geometryQueueBytes", "meshletQueueAttempted", "meshletQueueWritten", "meshletQueueConsumed", "meshletQueueOverflow", "invalidVisibilityKeys", "queueOverflowMask"],
-    "semanticChecks": ["HZB/SSE rejection is visible in rejectedHzb and hierarchy counters", "page demand is visible in GeometryPageStreamingRuntime; meshlet fallback is checked by the handoff GPU oracle", "bounded queue overflow is non-zero only for injected capacity pressure", "primitive identity is checked by VisibilityKey validation and readback"],
-    "browserCases": ["validation/cases/virtual-geometry-component/main.ts"]
+    "semanticChecks": ["HZB/SSE rejection is visible in rejectedHzb and hierarchy counters", "page demand is visible in GeometryPageStreamingRuntime; selection/fallback is checked by the m3-virtual-geometry-culling GPU oracle", "bounded queue overflow is non-zero only for injected capacity pressure", "primitive identity is checked by VisibilityKey validation and readback"],
+    "browserCases": ["engine/tests/oracle/m3-virtual-geometry-culling-gpu.mjs"]
   }
 }
