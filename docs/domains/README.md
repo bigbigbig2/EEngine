@@ -5,15 +5,16 @@ verifies:
   files:
     - engine/src
 ---
-# 实现与 Owner 边界
 
-这些页面概述已实现的数据流与缺口，不再对应 domain routing YAML。以真实源码消费者为准；目标设计、完成标签和局部 fixture 不自动证明生产能力完整。
+# 领域与 Owner 索引
 
-| 领域 | 当前代码职责 |
-| --- | --- |
-| [Virtual assets](virtual-assets.md) | Assets、loader、geometry、Product admission 与 residency |
-| [Visibility](visibility.md) | Work generation、raster、visibility 与 sparse queues |
-| [Shading](shading.md) | Material evaluation、lighting、temporal 与 post |
-| [Frame runtime](frame-runtime.md) | Device、FrameGraph、Renderer 生命周期与 recovery |
-| [Materials and textures](materials-textures.md) | Authored slots、texture residency 与 binding identity |
-| [Platform](platform.md) | WebGPU capability 与独立验证工具 |
+每页只记录**当前源码实现事实**：核心 Owner、源码入口、直接消费者、已知缺口与对应测试。历史过程不在此堆积。
+
+| 领域 | 当前职责与范围 |
+| :--- | :--- |
+| [Frame Runtime](frame-runtime.md) | `RendererCore`、FrameGraph、FrameCoordinator、时域重建、后处理与资源寿命 |
+| [Virtual Assets](virtual-assets.md) | AssetRelease V2、OegPackV6、Cooked/Web 几何准备、`ScenePublication` 与 `GpuModelResidency` |
+| [Visibility](visibility.md) | `ViewGeometryExecution`、HZB、VisibilityKey ABI5 与 VSM 阴影管线 |
+| [Materials & Textures](materials-textures.md) | `GpuNativeMaterialScene`、AppearanceGraph、TextureResidency、VT 流送与图像编解码 |
+| [Shading](shading.md) | `OpaqueDirectionalLightPass`、`NativeSurface`、LocalLights、XeGTAO、SSSR、透明/天气与 GI |
+| [Platform](platform.md) | WebGPU 2026 能力协商、构建/测试工具与浏览器验证宿主 |

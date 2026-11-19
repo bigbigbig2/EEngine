@@ -25,7 +25,7 @@ verifies:
 
 # Offline Asset Release V2
 
-目标与阶段边界见[统一设计](../design/eengine-offline-asset-compiler-2026-11.md)，实际检查与限制见[执行§18](../implementation/eengine-offline-asset-compiler-execution-2026-11.md#p1-release-results)。本文只冻结当前生产合同；旧产物重新 Cook，不提供旧 Image 或 Scene 发布 reader。
+目标与阶段边界见统一设计（历史归档 `6c526446:docs/design/eengine-offline-asset-compiler-2026-11.md`），实际检查与限制见执行§18（历史归档 `6c526446:docs/implementation/eengine-offline-asset-compiler-execution-2026-11.md`）。本文只冻结当前生产合同；旧产物重新 Cook，不提供旧 Image 或 Scene 发布 reader。
 
 ## 身份与发布
 
@@ -73,9 +73,9 @@ Replayable离线source不主动物化所有声明页，不进入全量spill；�
 
 fixed保持`qualityEvaluated=false`；High搜索必须保留全部resident20/VT60候选及现有GPU material/normal/alpha/边界评价合同。P1不新增direct BC/UASTC/XUBC7网络codec，不取得Spark shader公开再分发许可，不授予Compact或整场性能资格。
 
-P2 transport与布局选择、Cost Cards、候选拒绝与测试记录统一见[执行§19](../implementation/eengine-offline-asset-compiler-execution-2026-11.md#p2-results)。二进制locator不改变BlobID与ProductID；repack只改变位置/ReleaseID。
+P2 transport与布局选择、Cost Cards、候选拒绝与测试记录统一见执行§19（历史归档 `6c526446:docs/implementation/eengine-offline-asset-compiler-execution-2026-11.md`）。二进制locator不改变BlobID与ProductID；repack只改变位置/ReleaseID。
 
-Whole-Asset的Prototype/Model V2、cook-domain liveness、完整transport资格和access-aware实际结果见[执行§20](../implementation/eengine-offline-asset-compiler-execution-2026-11.md#whole-asset-results)。低mip逐级质量失败不能被全图aggregate High通过掩盖；当前没有新的生产texture transport codec。
+Whole-Asset的Prototype/Model V2、cook-domain liveness、完整transport资格和access-aware实际结果见执行§20（历史归档 `6c526446:docs/implementation/eengine-offline-asset-compiler-execution-2026-11.md`）。低mip逐级质量失败不能被全图aggregate High通过掩盖；当前没有新的生产texture transport codec。
 
 
 ## Semantic Cache 与冷访问 Trace（2026-11-02 收尾）

@@ -16,11 +16,11 @@ verifies:
 ---
 # SSSR V4 固定工作域设计
 
-2026-11-05，基于用户提供的 `EEngine_SSSR_V4_FixedRate_Design_and_Execution.md`，开工 HEAD `d0426676faba5a0b220e00210457291c0fe3c2ac`。实现与集中验证只读[执行记录](../implementation/eengine-sssr-v4-fixed-rate-execution-2026-11.md)，来源见[SSSR manifest](../../engine/src/render/assets/sssr/source.json)及[来源账本](../porting/renderer.md)。
+2026-11-05，基于用户提供的 `EEngine_SSSR_V4_FixedRate_Design_and_Execution.md`，开工 HEAD `d0426676faba5a0b220e00210457291c0fe3c2ac`。实现与集中验证只读执行记录（历史归档 `6c526446:docs/implementation/eengine-sssr-v4-fixed-rate-execution-2026-11.md`），来源见[SSSR manifest](../../engine/src/render/assets/sssr/source.json)及[来源账本](../porting/renderer.md)。
 
 ## 决策与产品闭包
 
-2026-11-14续作：固定low/full工作率不变，增加显式Q1粗糙度路由。有效截止为`min(maxRoughness,roughnessFadeEnd)`，后者默认0.55；各lobe在有效感知粗糙度的9/11到1区间平滑退出，Native同步加权response与可扣除IBL baseline，HDR仍含完整原IBL。没有新增adaptive/variance/copy或稀疏denoiser。当前设计与收益状态见[原生性能重构N2](eengine-native-scale1-performance-reconstruction-2026-11.md#5-n2sssr真实工作路由)及其执行记录，不由本文件复制阶段状态。
+2026-11-14续作：固定low/full工作率不变，增加显式Q1粗糙度路由。有效截止为`min(maxRoughness,roughnessFadeEnd)`，后者默认0.55；各lobe在有效感知粗糙度的9/11到1区间平滑退出，Native同步加权response与可扣除IBL baseline，HDR仍含完整原IBL。没有新增adaptive/variance/copy或稀疏denoiser。当前设计与收益状态见原生性能重构N2（历史归档 `6c526446:docs/design/eengine-native-scale1-performance-reconstruction-2026-11.md`）及其执行记录，不由本文件复制阶段状态。
 
 公开设置只有 `reflectionResolution: "low-rate" | "full-rate"`，默认 low-rate，取内部渲染尺寸 `ceil(W/2) × ceil(H/2)`；full-rate 使用 W×H。设置固定生效，不读取 GPU 时间、帧率、方差决定工作率。不保留旧 quality/varianceThreshold 转发、不实现 Adaptive、例外队列或第二套降噪器。两档各有效工作像素最多一条 GGX 主射线；只有无需求裁剪。
 

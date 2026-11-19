@@ -19,8 +19,7 @@ verifies:
     - engine/src/gpu/TextureResidency.ts
     - engine/src/render/FrameCoordinator.ts
     - engine/src/render/pipeline/RendererCore.ts
-    - engine/src/render/gi/ScgiRenderer.ts
-    - engine/src/render/gi/ScgiQueryScenePublication.ts
+    - engine/src/render/gi/surfel/SurfelGiRenderer.ts
     - engine/src/assets/PcMaterialTextures.ts
     - engine/src/render/lighting/FinalPixelLightingPublication.ts
     - engine/src/render/program/FrameProgramLowering.ts
@@ -28,10 +27,7 @@ verifies:
     - engine/src/render/passes/VisibilityCounterPass.ts
     - engine/src/gpu/GpuVisibilityKeyAbi.ts
     - engine/src/render/ShadowGeometryWork.ts
-    - engine/src/render/MeshletWorkCandidate.ts
-    - engine/src/shaders/hierarchical_work_generation.ts
-    - engine/src/shaders/meshlet_work_compaction.ts
-    - engine/src/shaders/virtual_geometry_work.ts
+    - engine/src/render/ViewGeometryExecution.ts
     - examples/shared/devtools-host.ts
     - examples/integrated/dungeon-warkarma-texture-compression
     - examples/modules/hello-hdr-gltf/main.ts
@@ -41,9 +37,9 @@ verifies:
 # EEngine DevTools 系统设计
 
 审计基线：`master @ eb483f4a70f8b55d32b9f8c65b514c4dc2c68bee`，2026-10-27。
-本文是 DevTools 的唯一目标架构合同；当前实现状态、已完成验证和下一步只记录在[执行计划](../implementation/EEngine-DevTools-Execution-Plan.md)。源码优先：文档不能把未被调用链证明的能力写成已完成。
+本文是 DevTools 的唯一目标架构合同；当前实现状态、已完成验证和下一步只记录在执行计划（历史归档 `6c526446:docs/implementation/EEngine-DevTools-Execution-Plan.md`）。源码优先：文档不能把未被调用链证明的能力写成已完成。
 
-旧提案[Final Architecture Design](../reviews/EEngine-DevTools-Final-Architecture-Design.md)仅用于追溯，已标记 `state: history`，不再是额外合同。
+旧提案Final Architecture Design（历史归档 `6c526446:docs/reviews/EEngine-DevTools-Final-Architecture-Design.md`）仅用于追溯，已标记 `state: history`，不再是额外合同。
 
 ## 1. 审计结论与问题裁决
 

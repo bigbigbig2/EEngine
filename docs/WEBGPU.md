@@ -45,23 +45,7 @@ EEngine 的主要产品能力线是 **WebGPU 2026 Desktop**，替代过去含义
 
 WebGPU 规范保证 core adapter 至少支持 BC，或同时支持 ETC2 与 ASTC；这不等于 Runtime 可以任意选择格式。Cooker 必须生成有声明的 variant，Asset Store 再按实际启用能力选择，不能把三族压缩格式全部列为设备硬要求。
 
-### Current opaque Shading Bin required limits (legacy path)
-
-以下是当前旧 Sparse Shading Bin 生产路径的能力约束，**不是 [ADR-0020](./adr/0020-clean-cut-renderer.md) 新 Renderer 的永久下限**。新路径要按真实新 kernel 分别协商 feature/limit，再建立资源；旧 [ADR-0013](./adr/0013-sparse-shading-bin-pipeline.md) 已被取代。
-
-```text
-maxComputeInvocationsPerWorkgroup >= 256
-maxComputeWorkgroupSizeX >= 16
-maxComputeWorkgroupSizeY >= 16
-maxComputeWorkgroupStorageSize >= classifier declared bytes
-maxStorageBuffersPerShaderStage >= 10
-maxStorageTexturesPerShaderStage >= 5
-maxSampledTexturesPerShaderStage >= 16
-maxSamplersPerShaderStage >= 8
-maxBindGroups >= 4
-```
-
-Host 只请求实际管线所需且 adapter 已支持的 limit；不能无条件请求 adapter 最大值。缺少任一下限时返回 `Unsupported EEngine GPU Performance Baseline`，不得创建 portable/no-subgroup classifier、旧 28-class backend 或 CPU visible-material dispatch fallback。`subgroup-size-control` 仍不是该管线的要求；classifier 必须覆盖 `adapter.info` 报告的实际 `subgroupMinSize..subgroupMaxSize`，该范围不是 `requiredLimits` 成员。
+各现役管线（`ViewGeometryExecution`、`NativeSurface`、`VSM`、`SSSR`、`XeGTAO`、GI）按自身实际 Kernel 声明 `requiredFeatures` 与 `requiredLimits`，不复用已退休的旧 Sparse Shading Bin（`ADR-0013`）固定下限。Host 只请求实际管线所需且 adapter 已支持的 limit；不得无条件请求 adapter 最大值，不得在能力不足时静默降级为错误 Shader 或 CPU fallback。
 
 ## 2026 Core API 能力
 

@@ -9,7 +9,7 @@ verifies:
     - engine/src/gpu/GeometryPageStreamingRuntime.ts
     - engine/src/render/pipeline/RendererCore.ts
     - engine/src/render/ShadowGeometryWork.ts
-    - engine/src/render/MeshletWorkCandidate.ts
+    - engine/src/render/ViewGeometryExecution.ts
 ---
 # Virtual Geometry Runtime V1
 

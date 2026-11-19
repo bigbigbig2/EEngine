@@ -2,19 +2,21 @@ schemaVersion: 1
 id: shading-reference
 kind: algorithm-ledger
 upstream:
-  name: EEngine shading and lighting references
+  name: EEngine shading and lighting mathematical references
   repository: docs/porting/shading.md
   revision: pinned local source ledger
 license: Per-source licenses recorded in docs/porting/shading.md.
 localOwners:
-  - engine/src/shaders/lighting_direct.ts
-  - engine/src/shaders/sparse_shading_resolve.ts
+  - engine/src/render/surface/NativeSurface.ts
+  - engine/src/render/lighting/OpaqueDirectionalLightPass.ts
+  - engine/src/shaders/native_surface.ts
+  - engine/src/shaders/lighting_brdf.ts
+  - engine/src/shaders/specular_ambient_occlusion.ts
 sourceMap: docs/porting/shading.md
 retainedInvariants:
-  - One complete material evaluation is fused into the visibility consumer.
+  - Native Material Graph compiles to direct WGSL without General VM or global Closure Cache.
   - Feature-off removes unconsumed products and passes.
 differences:
-  - WGSL specialization and frame graph ownership adapt the reference math to WebGPU.
+  - WGSL specialization and FrameGraph ownership adapt reference PBR/IBL/GTSO math to WebGPU.
 validation:
-  - validation/cases/shading-resolve-component/case.yaml
-  - validation/cases/sparse-shading-production/case.yaml
+  - docs/VALIDATION.md

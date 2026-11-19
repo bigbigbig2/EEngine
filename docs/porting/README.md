@@ -6,26 +6,20 @@ verifies:
     - engine/src
     - tools
 ---
-# EEngine 移植与来源
 
-按改动查一条来源记录。模块设计链接所选 profile，执行记录链接验证，实际来源映射集中在账本。
+# EEngine 移植与来源账本
+
+按领域查当前有效第三方来源、固定 Revision、许可证与核心适配边界。第三方随包 `LICENSE` / `NOTICE` / `source.json` 保留在 `engine/src/` 与 `engine/tools/` 对应实现目录。
 
 | 领域 | 账本 |
-| --- | --- |
-| Renderer 与各效果 | [Renderer](renderer.md) |
-| Cooker、Meshlet、层次和资产 | [Geometry](geometry.md) |
-| GPU work、VisibilityKey 与材质分类 | [Visibility](visibility.md) |
-| WebGPU、资源、readback 与 FrameGraph | [Platform](platform.md) |
-| 早期 shading 来源 | [Shading 历史](shading.md) |
+| :--- | :--- |
+| Renderer、V6 管线、效果、资产与 GI | [Renderer](renderer.md) |
+| PBR / IBL / Specular AO / Visibility 基础数学 | [Shading](shading.md) |
+| Cooker、Meshlet、Nyx 层次与函数映射 | [Geometry](geometry.md) · [函数映射 JSON](geometry-function-map.json) |
+| GPU Work、VisibilityKey 与剔除参考 | [Visibility](visibility.md) |
+| WebGPU 能力、资源与 FrameGraph | [Platform](platform.md) |
 
-记录固定 revision、许可证、源文件/函数、所选 profile、本地 owner 与直接消费者、保留语义、适配差异、未覆盖项和对应证据。归类为直接依赖、可追溯移植、独立参考实现或未采用。通知文件随对应依赖、代码或本地资产保留。
+## 基本原则
 
-## 算法移植
-
-开工、优先复用与采用证据遵循 [根协作规则](../../AGENTS.md)。先看完整实现，按许可、平台、语义和成本选择来源。用必要阶段、接受/拒绝条件、历史失效、边界、缺页和溢出逐项核对选定 profile。WebGPU 的语言、布局、绑定和调度适配写明依据，行为变化按用户授权处理。简单工程胶水按本地集成记录。
-
-## Nyx 算法忠实移植（ADR-0016）
-
-Web Cooker、Offline Cooker、GPU consumer 分别映射源函数和 shader entry point。核对 topology、bounds/error、refinement、合法 cut、Page 独立性、缺页与需求/驻留、Visibility identity。布局、ID 或编码可因平台适配不同，以结构和语义的 differential/negative 对照、真实下游和生命周期验证判定。核心语义受平台限制时，记录缺口并确认调整后的 profile。
-
-局部算法与正式生产验证的时机见 [验证入口](../VALIDATION.md)。
+- 优先固定版本复用或忠实核移植成熟实现；仅当许可、平台、语义或成本明确不匹配时再本地适配，并记录具体差异。
+- 源核对、独立语义验证和真实生产 GPU 消费齐备后，才提高采用声明；历史未采用或已退休研究不长期堆积在账本正文，可从 Git 追溯（如 `6c526446`）。

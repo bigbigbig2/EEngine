@@ -10,13 +10,13 @@ Status: superseded by ADR-0020
 
 ## Context
 
-用户已确认 [EEngine Next 最终设计](../reviews/2026-09-25-eengine-next-final-architecture-source.md)，并要求按大模块组织重构、优先忠实迁移开源实现。现有 GPU Scene、Virtual Geometry、hardware visibility、sparse shading 与统一 FrameGraph 方向正确；主管线集中多个 owner、程序与 publication 绑定、独立效果的全屏工作和历史管理妨碍下一阶段演进。
+用户已确认 EEngine Next 最终设计（历史归档 `6c526446:docs/reviews/2026-09-25-eengine-next-final-architecture-source.md`），并要求按大模块组织重构、优先忠实迁移开源实现。现有 GPU Scene、Virtual Geometry、hardware visibility、sparse shading 与统一 FrameGraph 方向正确；主管线集中多个 owner、程序与 publication 绑定、独立效果的全屏工作和历史管理妨碍下一阶段演进。
 
 ## Decision
 
 EEngine Next 定位为 **Demand-Driven Virtualized Visibility Renderer**：Virtualized Scene + Render Product Compiler + GPU Work Runtime + Visibility-driven Compute Shading + Temporal Fabric。只面向一个 Next 目标，允许重构主干。
 
-本 ADR 当时以六个交付模块组织：渲染规划与执行；GPU 场景/工作/驻留；Surface 与自适应着色；光传输；物理环境与参与介质；时域重建与质量预算。该顺序已由[当前架构层执行计划](../implementation/eengine-next-architecture-layer-plan-2026.md)取代；本 ADR 不维护当前任务状态。
+本 ADR 当时以六个交付模块组织：渲染规划与执行；GPU 场景/工作/驻留；Surface 与自适应着色；光传输；物理环境与参与介质；时域重建与质量预算。该顺序已由当前架构层执行计划（历史归档 `6c526446:docs/implementation/eengine-next-architecture-layer-plan-2026.md`）取代；本 ADR 不维护当前任务状态。
 
 Opaque visibility 以 VisibilityKey + Depth 为事实。Logical Product 与物理纹理解耦，用有界、可解释的计划选择融合、重算、物化与复用。着色频率按信号与有效性决定，不以粗糙度标量统一降低完整材质精度。透明/折射等有专门表示需求的路径仍通过同一产品规划与主管线接入。
 
@@ -40,4 +40,4 @@ GPU Work Runtime 值得成为特色，但特色来自产品规划、工作削减
 
 本 ADR 当时准备使用 `vibe verify --changed`；该命令现已退役，当前模块检查与最终验收时机见 [VALIDATION](../VALIDATION.md)。实施按完整算法切片运行受影响检查、复用独立 validation 场景的安排仅作历史记录。
 
-原 workstream 已随本 ADR 一同退出 active，历史留在 Git；当前任务见 [clean-rebuild workstream](../../project/workstreams/active/eengine-next-clean-rebuild.yaml)。本 ADR 不提升任何 runtime/performance claim。
+原 workstream 已随本 ADR 一同退出 active，历史留在 Git；当前任务见 clean-rebuild workstream（历史归档 `6c526446:project/workstreams/active/eengine-next-clean-rebuild.yaml`）。本 ADR 不提升任何 runtime/performance claim。

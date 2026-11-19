@@ -1,62 +1,60 @@
 ---
-id: readme
+id: docs/readme
 state: current
 verifies:
   files:
-    - engine/src
-    - validation
-    - docs
+    - engine/src/render/pipeline/RendererCore.ts
+    - engine/src/render/program/FrameProgram.ts
+    - engine/src/render/program/FrameProgramLowering.ts
+    - docs/architecture/native-shading.md
+    - docs/VALIDATION.md
 ---
-# EEngine 文档导航
 
-从任务对应的源码和直接消费者开始。跨模块读 [Native Shading](architecture/native-shading.md)，选择检查读 [VALIDATION](VALIDATION.md)，查公开 API 读 [仓库 README](../README.md#user-api)。
+# EEngine 工程知识入口
 
-## 模块入口
+**源码及其直接消费者是唯一最高事实源。** 本页只负责快速定位当前生效架构、模块 Owner、已知核心问题与验证方式；历史演进细节按需通过 Git 追溯。
 
-选与当前任务相关的一行。设计记录目标，执行记录实施、尚欠的工作和验证版本。
+## 1. 当前架构速览（`master` 生产事实）
 
-| 模块 | 设计 | 执行 |
-| --- | --- | --- |
-| 总体路线 | [路线](design/eengine-feature-expansion-roadmap-2026-10.md) | [记录](implementation/eengine-feature-expansion-execution-2026-10.md) |
-| 原生比例 1.0 性能 | [设计](design/eengine-native-scale1-performance-reconstruction-2026-11.md) | [记录](implementation/eengine-native-scale1-performance-reconstruction-execution-2026-11.md) |
-| PerfV6 · 时域、Present 与晴空 | [设计](design/eengine-v6-m1-native-temporal-post-sky-2026-11.md) | [记录](implementation/eengine-v6-m1-native-temporal-post-sky-execution-2026-11.md) |
-| PerfV6 · 虚拟几何剔除与执行 | [设计](design/eengine-v6-m3-virtual-geometry-gpu-culling-2026-11.md) | [记录](implementation/eengine-v6-m3-virtual-geometry-gpu-culling-execution-2026-11.md) |
-| PerfV6 · NativeSurface、方向光与 VT 采样 | [设计](design/eengine-v6-m2-native-surface-directional-vt-2026-11.md) | [记录](implementation/eengine-v6-m2-native-surface-directional-vt-execution-2026-11.md) |
-| PerfV6 · SSSR、XeGTAO 与天气 | [设计](design/eengine-v6-m5-screen-space-weather-2026-11.md) | [记录](implementation/eengine-v6-m5-screen-space-weather-execution-2026-11.md) |
-| PerfV6 · VT 驻留与 VSM 失效 | [设计](design/eengine-v6-m4-vt-vsm-locality-2026-11.md) | [记录](implementation/eengine-v6-m4-vt-vsm-locality-execution-2026-11.md) |
-| PerfV6 · 启动与帧资源 | [设计](design/eengine-v6-m6-startup-frame-resources-2026-11.md) | [记录](implementation/eengine-v6-m6-startup-frame-resources-execution-2026-11.md) |
-| 场景、实例发布与 View | [设计](design/eengine-user-world-runtime-boundaries-2026-10.md) | [记录](implementation/eengine-user-world-runtime-boundaries-execution-2026-10.md) |
-| 初始化调度 | [设计](design/eengine-initialization-scheduling-2026-10.md) | [记录](implementation/eengine-initialization-scheduling-execution-2026-10.md) |
-| 虚拟几何启动驻留 | [设计](design/eengine-geometry-residency-startup-2026-10.md) | [记录](implementation/eengine-geometry-residency-startup-execution-2026-10.md) |
-| 虚拟几何、可见性及 Query | [设计](design/eengine-virtual-geometry-reconstruction-2026-11.md) | [记录](implementation/eengine-virtual-geometry-reconstruction-execution-2026-11.md) |
-| Offline Asset Compiler | [设计](design/eengine-offline-asset-compiler-2026-11.md) | [记录](implementation/eengine-offline-asset-compiler-execution-2026-11.md) |
-| 普通图片传输与驻留 | [设计](design/eengine-extreme-web-asset-compression-2026-10.md) | [记录](implementation/eengine-extreme-web-asset-compression-execution-2026-10.md) |
-| 流式 VT RDO-BCn / OEIM | [设计](design/eengine-v5-vt-rdo-bc-streaming-2026-11.md) | [记录](implementation/eengine-v5-vt-rdo-bc-streaming-execution-2026-11.md) |
-| Surfel GI V2（生产） | [设计](design/eengine-surfel-gi-v2-2026-11.md) | [记录](implementation/eengine-surfel-gi-v2-execution-2026-11.md) |
-| GI V3（隔离，停在 M6 前） | [设计](design/eengine-gi-v3-surface-radiance-2026-11.md) | [记录](implementation/eengine-gi-v3-execution-2026-11.md) |
-| SSSR V4 | [设计](design/eengine-sssr-v4-fixed-rate-2026-11.md) | [记录](implementation/eengine-sssr-v4-fixed-rate-execution-2026-11.md) |
-| XeGTAO V3.1 | [设计](design/eengine-xegtao-v3-fixed-rate-2026-11.md) | [记录](implementation/eengine-xegtao-v3-fixed-rate-execution-2026-11.md) |
-| VSM | [设计](design/eengine-vsm-quality-2026-10.md) | [记录](implementation/eengine-vsm-quality-execution-2026-10.md) |
-| Temporal / FSR3 | [设计](design/temporal-fsr3-unification.md) | [记录](implementation/temporal-fsr3-unification.md) |
-| Transparency / Physical Environment | [设计](design/transparency-environment-final-design.md) | [记录](implementation/transparency-environment-execution-plan.md) |
-| 植被覆盖 | [设计](design/eengine-foliage-coverage-2026-11.md) | [记录](implementation/transparency-environment-execution-plan.md#foliage-hash-20261111) |
-| Pine Forest 资产管线 | [设计](design/pine-forest-eengine-asset-pipeline-2026-11.md) | [记录](implementation/pine-forest-eengine-execution-2026-11.md) |
-| DevTools | [设计](design/EEngine-DevTools-System-Spec.md) | [记录](implementation/EEngine-DevTools-Execution-Plan.md) |
+```text
+AssetRelease (OELC1 / OEGPACK6 / Image5-6)
+  → ScenePublication & GpuModelResidency (共享几何/纹理租约)
+  → ViewGeometryExecution (法线锥 + LDS 微剔除 → Visibility rg32uint + FrameInstances 336B)
+  → HierarchicalZBuffer (rg16float + 条件恢复)
+  → VSM (DepthBounds → Demand → Allocate → Raster → Invalidate) / XeGTAO / LocalLightWork / Clouds & Fog
+  → OpaqueDirectionalLightPass (rgba16float 太阳+VSM) + Surfel GI V2 (当前生产漫反射 GI)
+  → NativeSurface (Material Graph → Native Compute Bins → HDR + TemporalSeed rg32uint 8B/px)
+  → SSSR (quarter-rate + 空闸门) → NativeTransparency (WBOIT) → EnvironmentResolve
+  → NativeTaaRuntime (Scale=1.0) / Fsr3UpscalerRuntime (Scale<1.0)
+  → BloomPass (半分辨率) → SurfacePresentPass (融合 RCAS + Glow)
+```
 
-[实现与 owner](domains/README.md) · [合同](contracts/README.md) · [ABI 与产品格式](specs/README.md) · [WebGPU 能力](WEBGPU.md) · [来源](porting/README.md) · [ADR](adr/README.md) · [产品范围](PRODUCT.md)
+| 分类 | 状态与入口 |
+| :--- | :--- |
+| **生产主链（V6 已合流）** | `RendererCore` → `FrameProgram` / `FrameProgramLowering` → `ViewGeometryExecution` → `OpaqueDirectionalLightPass` + `NativeSurface` → `NativeTaaRuntime` / `SurfacePresentPass` |
+| **生产 GI** | **Surfel V2**（`engine/src/render/gi/surfel/SurfelGiRenderer.ts` + `WorldRayScene`） |
+| **实验 / 未切生产** | **GI V3**（`engine/src/render/gi/v3/**`，当前停在隔离态，M6 生产切换已冻结，待按收敛方案重建） |
+| **已退休（禁止恢复）** | Surface C / SurfaceWorkRuntime V3、General VM、统一 Closure Cache/History、SCGI、OEGPACK 3–5、旧 `HierarchicalWorkGenerator`/`FrameGeometryArena`/`NativeVisibilityPass`、Project OS / `vibe` 治理脚本。详见 [历史架构摘要](architecture/history-summary.md)。 |
 
-PerfV6 的分支证据、主分支接线和待验证项见 [整合记录](implementation/eengine-v6-overall-convergence-2026-11.md)。
+## 2. 修改模块时先看什么（按需加载）
 
-`state: current` 表示仍用于当前工作。`history` 供追溯，`generated` 是生成产物。旧执行记录中的 retired 工具命令只有历史意义。新增工作更新所属模块的一份设计或执行记录，源码、统计和结果采用该记录的直接引用。
+| 你要改的模块 | 先读核心源码 | 配套领域文档 |
+| :--- | :--- | :--- |
+| **Renderer / FrameGraph / 时域与后处理** | `engine/src/render/pipeline/RendererCore.ts`、`FrameProgramLowering.ts`、`NativeTaaRuntime.ts`、`SurfacePresentPass.ts` | [Frame Runtime](domains/frame-runtime.md) |
+| **虚拟几何 / 可见性 / HZB / VSM** | `engine/src/render/ViewGeometryExecution.ts`、`HierarchicalZBuffer.ts`、`engine/src/render/vsm/*` | [Visibility](domains/visibility.md) |
+| **材质 / 纹理 / VT / 离线与 Web 资产** | `engine/src/gpu/GpuNativeMaterialScene.ts`、`VirtualTextureResidency.ts`、`engine/src/assets/AssetRelease.ts` | [Materials & Textures](domains/materials-textures.md) · [Virtual Assets](domains/virtual-assets.md) |
+| **NativeSurface / 光照 / AO / SSSR / 天气 / 透明 / GI** | `engine/src/render/surface/NativeSurface.ts`、`shaders/native_surface.ts`、`OpaqueDirectionalLightPass.ts`、`engine/src/render/gi/*` | [Shading](domains/shading.md) |
+| **WebGPU 能力 / 验证与工具链** | `engine/src/gpu/GraphicsContext.ts`、`tools/gpu-oracle.mjs`、`validation/src/runner/run-case.mjs` | [Platform](domains/platform.md) · [WEBGPU](WEBGPU.md) · [VALIDATION](VALIDATION.md) |
 
-<details>
-<summary>历史分支与诊断</summary>
+## 3. 核心文档索引
 
-- B++ 分频渲染 [设计](design/EEngine_Bpp_Frequency_Decoupled_Architecture_2026-11-16.md) / [生产恢复](implementation/EEngine_Bpp_Implementation_Plan_2026-11-16.md#production-recovery)
-- World/View 全量重构 [设计](design/eengine-final-architecture-reconstruction-design-2026-11.md) / [Phase 1 终止与恢复](design/eengine-final-architecture-reconstruction-execution-plan-2026-11.md#phase1-terminated-restoration)
-- SCGI [设计](design/eengine-scgi-reconstruction-2026-10.md) / [执行](implementation/eengine-scgi-reconstruction-execution-2026-10.md)
-- Texture V4 [设计](design/eengine-v4-texture-compression-2026-10.md) / [执行](implementation/eengine-v4-texture-compression-execution-2026-10.md)
-- 上一版 Geometry Cook Runtime [设计](design/eengine-geometry-cook-runtime-reconstruction-2026-11.md) / [执行](implementation/eengine-geometry-cook-runtime-reconstruction-execution-2026-11.md)
-- [早期方案](archive/) · [审查](reviews/) · [性能诊断](performance/README.md)
-
-</details>
+- **产品目标与不变量**：[PRODUCT](PRODUCT.md) · [Native Shading 全局不变量](architecture/native-shading.md) · [WebGPU 2026 能力合同](WEBGPU.md)
+- **当前规划与活跃设计**：
+  - [全工程架构审查与收敛规划（2026-11）](design/eengine-architecture-review-and-convergence-plan-2026-11.md)（**当前未决核心问题与下一阶段路线唯一入口**）
+  - [V6 全引擎收敛记录](implementation/eengine-v6-overall-convergence-2026-11.md)
+  - [GI V3 设计](design/eengine-gi-v3-surface-radiance-2026-11.md) · [GI V3 执行记录](implementation/eengine-gi-v3-execution-2026-11.md)（待架构重建）
+  - [Surfel GI V2 设计](design/eengine-surfel-gi-v2-2026-11.md) · [执行记录](implementation/eengine-surfel-gi-v2-execution-2026-11.md)（现役生产 GI，待 M6 替换）
+  - [SSSR V4](design/eengine-sssr-v4-fixed-rate-2026-11.md) · [XeGTAO V3](design/eengine-xegtao-v3-fixed-rate-2026-11.md) · [DevTools 规范](design/EEngine-DevTools-System-Spec.md)
+- **稳定契约与决策**：[Specs 规范](specs/README.md) · [Contracts 合同](contracts/README.md) · [ADR 决策记录](adr/README.md)
+- **来源、许可与性能基线**：[Porting 来源账本](porting/README.md) · [性能基线摘要](performance/README.md) · [历史架构摘要](architecture/history-summary.md)
+- **验证入口**：[VALIDATION](VALIDATION.md)

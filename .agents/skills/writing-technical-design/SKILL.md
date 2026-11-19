@@ -9,10 +9,10 @@ This project adaptation retains the upstream
 [writing-technical-design instructions](references/upstream-SKILL.md) and its
 [research method](references/DEEP-RESEARCH.md). Use them for source evaluation
 and decision quality, while following EEngine's established document system.
-The upstream references are research guidance only. Their Agent/subagent and
-`.claude/rules/` mechanics do not apply here: do not spawn subagents, and
-follow the current repository owners below. Component-Skill creation remains
-opt-in under the EEngine rule below.
+The upstream references are research guidance only. Their `.claude/rules/`
+mechanics do not apply here: follow the current repository owners below, and
+use subagents as needed when tasks benefit from parallel or isolated research.
+Component-Skill creation remains opt-in under the EEngine rule below.
 
 1. Read the requested source path, nearby AGENTS.md, `docs/README.md`, and
    `docs/architecture/native-shading.md`. Inspect code and `docs/domains/` for

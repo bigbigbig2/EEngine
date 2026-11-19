@@ -8,13 +8,14 @@ upstream:
 license: W3C specification terms.
 localOwners:
   - engine/src/gpu/TextureResidency.ts
-  - engine/src/assets/TextureAssetPackage.ts
+  - engine/src/gpu/VirtualTextureResidency.ts
+  - engine/src/assets/ImageTextureSource.ts
 sourceMap: docs/porting/platform.md
 retainedInvariants:
   - Available mip clamps are explicit.
   - Authored material identity is preserved through residency publication.
 differences:
-  - Format specialization follows negotiated adapter capabilities and has a deterministic fallback.
+  - Format specialization follows negotiated adapter capabilities and has deterministic fallback.
 validation:
   - validation/cases/texture-residency-component/case.yaml
-  - validation/cases/glb-web-product-authored-texture/case.yaml
+  - docs/VALIDATION.md

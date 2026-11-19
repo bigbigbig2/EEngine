@@ -1,7 +1,5 @@
 ---
-id: frame-runtime
-kind: domain
-owner: frame-runtime
+id: domains/frame-runtime
 state: current
 verifies:
   files:
@@ -14,21 +12,26 @@ verifies:
     - engine/src/gpu/GraphicsContext.ts
     - engine/src/gpu/GPUTextureAllocator.ts
     - engine/src/render/temporal/NativeTaaRuntime.ts
+    - engine/src/render/passes/BloomPass.ts
+    - engine/src/render/surface/SurfacePresentPass.ts
     - engine/src/render/environment/PhysicalEnvironmentRuntime.ts
     - engine/src/gpu/ResourceAccounting.ts
 ---
+
 # Frame Runtime
 
-| owner | 当前职责 |
-| --- | --- |
-| [RendererCore](../../engine/src/render/pipeline/RendererCore.ts) | 组装 device、Scene 与 View，按实际场景和效果准备 frame 产品、管线及绑定。启用的效果由各 owner 处理。设备更代重建 GPU 状态并恢复可重放场景源。 |
-| [FrameProgram](../../engine/src/render/program/FrameProgram.ts) 与 [Lowering](../../engine/src/render/program/FrameProgramLowering.ts) | 依据实际场景和 feature 选择产品及消费者，降低为同一普通帧中的图。以当前 program 和 lowering 的实际读取判断功能接线。 |
-| [FrameCoordinator](../../engine/src/render/FrameCoordinator.ts) 与 [GPUCommandContext](../../engine/src/framegraph/GPUCommandContext.ts) | 限定在途帧数，收口编码与 queue 提交。成功 submit 提交 publication 与历史，abort 保留上一有效状态。最终完成 fence 供跨帧资源退休。 |
-| [FrameGraph](../../engine/src/framegraph/FrameGraph.ts) 与 [GraphicsContext](../../engine/src/gpu/GraphicsContext.ts) | FrameGraph 管依赖和末次使用。临时 buffer/texture 可在合法的同队列顺序下归池复用，上传、读回、历史和退休代按各自寿命处理。按物理对象计账见 [ResourceAccounting](../../engine/src/gpu/ResourceAccounting.ts)。 |
+## 当前生产 Owner 与入口
 
-- 首帧的资源和 PSO 准备、异步收敛与恢复查 [初始化](../implementation/eengine-initialization-scheduling-execution-2026-10.md) 和 [几何启动驻留](../implementation/eengine-geometry-residency-startup-execution-2026-10.md)。
-- Scene 发布、View 隔离及拆分边界查 [用户世界执行记录](../implementation/eengine-user-world-runtime-boundaries-execution-2026-10.md)。后续 World/View 实验的生产恢复见 [终止记录](../design/eengine-final-architecture-reconstruction-execution-plan-2026-11.md#phase1-terminated-restoration)。
-- `FrameProgram` 根据内部与输出尺寸选择原生 TAA、FSR3 超分或 bypass。两个颜色 owner 按成功提交及最后使用 fence 退役非活跃历史。`PhysicalEnvironmentRuntime` 随 View 提交晴空锚点和 IBL 候选，abort 保留上次提交。终端 Present 消费独立 Bloom 和曝光产品。详见 [PerfV6 M1](../implementation/eengine-v6-m1-native-temporal-post-sky-execution-2026-11.md)。
-- `GPUTextureAllocator` 对可复用纹理执行 128/96 MiB 软水位维护。active、pending、历史和设备显存另计。Scene 发布沿现有事务完成，Cooked 启动在原认证、IO credit 和资源 owner 下重叠独立准备。详见 [PerfV6 M6](../implementation/eengine-v6-m6-startup-frame-resources-execution-2026-11.md)。
+| Owner | 核心源码入口 | 当前职责与直接消费者 |
+| :--- | :--- | :--- |
+| **RendererCore** | `engine/src/render/pipeline/RendererCore.ts` | Composition Root：组装 Device、Scene、World/View 状态与准备门槛；管理设备更代与可重放源恢复。 |
+| **FrameProgram & Lowering** | `FrameProgram.ts`、`FrameProgramLowering.ts` | 根据场景与特性选择逻辑产品并降低为单帧提交的 FrameGraph，拓扑由 `CompiledFrameGraphCache` 缓存并每帧 late-bind。 |
+| **FrameGraph & Coordinator** | `FrameGraph.ts`、`GPUCommandContext.ts`、`FrameCoordinator.ts` | 管理宏依赖、单次队列提交、成功 submit 推进角色、abort 回滚与 fence 后资源退休。 |
+| **瞬态池与记账** | `GPUTextureAllocator.ts`、`GPUBufferAllocator.ts`、`ResourceAccounting.ts` | 瞬态纹理采用 128→96 MiB 软水位扫描回收（仅回收已过 fence 且非近期对象）；按物理资源独立记账。 |
+| **时域与后处理（V6 M1）** | `NativeTaaRuntime.ts`、`Fsr3UpscalerRuntime.ts`、`NativeTemporalSeed.ts`、`BloomPass.ts`、`SurfacePresentPass.ts` | `scale === 1.0` 使用单 Pass `NativeTaaRuntime` + `rg32uint` 8B Seed（支持 `"inline-taa"` 省去独立分类 Pass）；`scale < 1.0` 走 FSR3；两者按 Fence 互斥释放历史。`BloomPass` 仅产出半分辨率 `up0`，与 5-tap RCAS 融合进 `SurfacePresentPass`。 |
+| **物理天空 IBL（V6 M1）** | `PhysicalEnvironmentRuntime.ts`、`PhysicalSkyIblResources.ts` | 晴空探针使用 `0.75 * step` Schmitt-Trigger 滞回；在线更新分 6 阶段渐进构建，首帧同步完成。 |
 
-历史阶段细节保存在 `afde158a6ade1a89eea6ba47189e974f1859eb4d:docs/domains/frame-runtime.md` 及对应模块执行记录。
+## 已知缺口与待处理项
+
+- **Surfel V2 启动耦合**：开启生产 `SurfelGiRenderer` 时，`RendererCore.ts` 会等待全场景 `pendingModels === 0` 并在 `renderViewsFrame()` 中保留生成器 `yield`，破坏异步粗层首帧体验（待 GI M6 切换时一并移除）。
+- **冷启动编译墙**：Bistro 154 PSO（尤其是 ~100 KiB 单体 `NativeSurface` Compute）冷编译需 20–26s，见 [收敛规划](../design/eengine-architecture-review-and-convergence-plan-2026-11.md)。

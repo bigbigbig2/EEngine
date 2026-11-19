@@ -65,7 +65,7 @@ verifies:
 
 ## 1. 授权、当前事实与实施状态
 
-用户先后授权设计/M0至M4，本轮明确授权严格完成M5及设计/执行逐项核对。当前范围到M5闭合，停止M6边界。不使用子agent，只使用仓库内skill。
+用户先后授权设计/M0至M4，本轮明确授权严格完成M5及设计/执行逐项核对。当前范围到M5闭合，停止M6边界。只使用仓库内skill。
 
 当前生产仍为Surfel GI V2；V3生产闭包尚未实现。当前Geometry Query虽有world demand/cut接口，但精确源面强制细化、完整WorldRayScene、GI material缺emissive、pre-Surface缺本帧Motion/HDR等事实已在设计对照表处理。B++与World/View Phase1历史终止，不恢复其ABI或施工路线。
 

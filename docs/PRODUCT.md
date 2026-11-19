@@ -22,7 +22,7 @@ EEngine 是面向桌面 WebGPU 的 GPU-first 渲染引擎，面向高几何密�
 
 ## 核心能力
 
-- GLB/glTF 可通过有界 Worker/WASM Cook 进入运行时，也可用 Offline Asset Compiler 发布可流式读取的产品。两条入口共用生产 Product、准入、驻留和 Renderer；Native/WASM 的共享几何内核及格式以 [虚拟几何执行记录](implementation/eengine-virtual-geometry-reconstruction-execution-2026-11.md) 为准。
+- GLB/glTF 可通过有界 Worker/WASM Cook 进入运行时，也可用 Offline Asset Compiler 发布可流式读取的产品。两条入口共用生产 Product、准入、驻留和 Renderer；Native/WASM 的共享几何内核及格式以 虚拟几何执行记录（历史归档 `6c526446:docs/implementation/eengine-virtual-geometry-reconstruction-execution-2026-11.md`） 为准。
 - Runtime Asset 与 `GpuAssetStore`、`GpuScene`、Packed Scene GPU 资源所有权分离。
 - hierarchy/SSE/culling/work generation 在 GPU producer 到 indirect consumer 之间闭环。
 - Hardware-first Visibility 输出 `VisibilityKey + Depth`，为按需 Surface 重建提供 opaque fact；Surface 产品可按消费者需求重算、物化或复用。

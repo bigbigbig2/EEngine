@@ -43,9 +43,9 @@ verifies:
 
 本文定义跨模块持续有效的架构约束。总体路线与各模块的设计和执行入口见 [文档导航](../README.md)。真实实现以源码和直接消费者为准，已实现事实见 [domains](../domains/README.md)。
 
-2026-11-16 曾恢复 B++ 前的 `ceb18015` 生产链，见 [恢复记录](../implementation/EEngine_Bpp_Implementation_Plan_2026-11-16.md#production-recovery)。现行 full-rate NativeSurface、紧凑 Temporal Seed、Native TAA 和效果 ABI 见 [Shading](../domains/shading.md) 及 [PerfV6 整合记录](../implementation/eengine-v6-overall-convergence-2026-11.md)。B++ 合同仅供追溯。
+2026-11-16 曾恢复 B++ 前的 `ceb18015` 生产链，见 恢复记录（历史归档 `6c526446:docs/implementation/EEngine_Bpp_Implementation_Plan_2026-11-16.md`）。现行 full-rate NativeSurface、紧凑 Temporal Seed、Native TAA 和效果 ABI 见 [Shading](../domains/shading.md) 及 [PerfV6 整合记录](../implementation/eengine-v6-overall-convergence-2026-11.md)。B++ 合同仅供追溯。
 
-2026-11-16用户进一步终止实例Phase1及后续重构路线，按包含Phase0和森林遍历改进的`fa3879ee`恢复GpuScene source176B/identity16B、每执行域frame336B预计算及全部直接消费者。World/View拆分、QuerySource128和128B热行均不属于当前生产ABI；不得按已终止方案自动继续迁移。实际恢复范围与验证见[终止记录](../design/eengine-final-architecture-reconstruction-execution-plan-2026-11.md#phase1-terminated-restoration)。
+2026-11-16用户进一步终止实例Phase1及后续重构路线，按包含Phase0和森林遍历改进的`fa3879ee`恢复GpuScene source176B/identity16B、每执行域frame336B预计算及全部直接消费者。World/View拆分、QuerySource128和128B热行均不属于当前生产ABI；不得按已终止方案自动继续迁移。实际恢复范围与验证见终止记录（历史归档 `6c526446:docs/design/eengine-final-architecture-reconstruction-execution-plan-2026-11.md`）。
 
 2026-10-14 起按用户方向先完善功能效果，再集中优化完整组合。V5 已落地实现继续使用，未完成的性能资格保留责任；不以旧性能计划先通过作为 AO、VT 等新功能的统一前置。长期目标仍为 GPU-Driven、WebGPU Native、AAA 画面与可持续扩展，低内存设备按实际能力与工作集分档；按2026-10-17用户要求，4GB不是复杂大场景或全部效果的质量承诺。
 
@@ -116,6 +116,6 @@ Depth、Visibility、HDR 是现有核心产品；跨 pass normal、roughness、r
 
 ## 6. 历史资料的使用
 
-原 M1/M2 源码快照、方案推演和未校准预算已从本文移到 [V4 原设计记录](../archive/eengine-v4-native-shading-design-record-2026-10.md)，实际实施与原失败保留在 [V4 执行记录](../implementation/eengine-v4-native-shading-execution-2026-10.md)。这些材料供追溯，不是下一模块施工入口。
+原 M1/M2 源码快照、方案推演和未校准预算已从本文移到 V4 原设计记录（历史归档 `6c526446:docs/archive/eengine-v4-native-shading-design-record-2026-10.md`），实际实施与原失败保留在 V4 执行记录（历史归档 `6c526446:docs/implementation/eengine-v4-native-shading-execution-2026-10.md`）。这些材料供追溯，不是下一模块施工入口。
 
-已完成或暂停的旧设计/执行标为 history；Texture Compression 保留独立 [设计](../design/eengine-v4-texture-compression-2026-10.md) / [执行记录](../implementation/eengine-v4-texture-compression-execution-2026-10.md) 作为现行纹理产品与压缩边界依据，它不是并行待执行路线。R3/R4 的 Surface C、General VM、六 signal、全局 closure cache/history/proof/store/reference 不再约束生产架构。
+已完成或暂停的旧设计/执行标为 history；Texture Compression 保留独立 设计（历史归档 `6c526446:docs/design/eengine-v4-texture-compression-2026-10.md`） / 执行记录（历史归档 `6c526446:docs/implementation/eengine-v4-texture-compression-execution-2026-10.md`） 作为现行纹理产品与压缩边界依据，它不是并行待执行路线。R3/R4 的 Surface C、General VM、六 signal、全局 closure cache/history/proof/store/reference 不再约束生产架构。

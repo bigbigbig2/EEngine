@@ -210,6 +210,6 @@ Accessor canonicalizer 保留 interleaved、normalized、non-indexed 与 sparse 
 
 ## ABI8 / Query4 当前补充
 
-`queryIndex`是section11；section12按PageID返回独立Query payload。page section9/producePage返回真实有效prefix，section-size不得继续报逻辑256KiB。32B page record bytes24/28为effective length/bootstrap flags。Query页、graph和Product身份按[OEGPACK5](oegpack-v5.md)；Web不写该容器，但返回相同语义表和Query4数据。
+`queryIndex`是section11；section12按PageID返回独立Query payload。page section9/producePage返回真实有效prefix，section-size不得继续报逻辑256KiB。32B page record bytes24/28为effective length/bootstrap flags。Query页、graph和Product身份按OEGPACK5（历史归档 `6c526446:docs/specs/oegpack-v5.md`）；Web不写该容器，但返回相同语义表和Query4数据。
 
 WASM正常/plan/window producer均输出新合同；event protocol2传输G/Q两个ArrayBuffer并计实际bytes，spill artifact2对两者独立checksum。P1-3保留原完整meshoptimizer/Nyx LOD、seam/remap/attribute weights，Usage只作用于最终发射；输入domain ordinal为material slot，concrete binding留实例。旧ABI7和OGQ2产品必须重建。

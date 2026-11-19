@@ -8,7 +8,7 @@ verifies:
 
 Status: superseded
 
-本 ADR 记录 V3 阶段的历史决策；当前合同由[统一 Offline Asset Compiler 设计](../design/eengine-offline-asset-compiler-2026-11.md)和[OEGPACK 5 / Query 4 规范](../specs/oegpack-v5.md)负责，旧格式要求重新 Cook。
+本 ADR 记录 V3 阶段的历史决策；当前合同由统一 Offline Asset Compiler 设计（历史归档 `6c526446:docs/design/eengine-offline-asset-compiler-2026-11.md`）和OEGPACK 5 / Query 4 规范（历史归档 `6c526446:docs/specs/oegpack-v5.md`）负责，旧格式要求重新 Cook。
 
 ## Context
 

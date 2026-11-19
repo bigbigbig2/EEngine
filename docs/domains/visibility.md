@@ -1,30 +1,37 @@
 ---
-id: visibility
-kind: domain
-owner: visibility
+id: domains/visibility
 state: current
 verifies:
   files:
     - engine/src/render/ViewGeometryExecution.ts
+    - engine/src/render/HierarchicalZBuffer.ts
     - engine/src/gpu/ResidentClusterHeap.ts
     - engine/src/gpu/ResidentClusterAbi.ts
+    - engine/src/gpu/GpuVisibilityKeyAbi.ts
     - engine/src/shaders/view_geometry_selection.ts
     - engine/src/shaders/view_geometry_packet.ts
-    - engine/src/gpu/GpuVisibilityKeyAbi.ts
     - engine/src/shaders/native_packet_visibility.ts
-    - engine/src/render/program/FrameProgramLowering.ts
+    - engine/src/render/vsm/VsmAllocatePagesPass.ts
+    - engine/src/render/vsm/VsmAtlasRasterPass.ts
     - engine/src/render/vsm/VsmGeometryRaster.ts
-    - engine/src/render/vsm/VsmReceiverDemandPass.ts
-    - engine/src/gpu/GpuVsmAdmissionAbi.ts
+    - engine/src/render/vsm/VsmDepthBoundsPass.ts
+    - engine/src/render/vsm/VsmInvalidationPass.ts
     - engine/src/shaders/vsm_allocate_pages.ts
+    - engine/src/shaders/vsm_caster_invalidation.ts
+    - engine/src/shaders/vsm_geometry.ts
 ---
-# Visibility
 
-- [ResidentClusterHeap](../../engine/src/gpu/ResidentClusterHeap.ts) 持有设备共享的常驻 cluster 描述符。View 读取当前实例与 Product 发布，形成分层遍历、遮挡恢复和有界 raster packet 的实际工作。包容量由完整几何域与设备限制准入。
-- [ViewGeometryExecution](../../engine/src/render/ViewGeometryExecution.ts) 编码 [Native packet visibility](../../engine/src/shaders/native_packet_visibility.ts)。[VisibilityKey ABI 5](../../engine/src/gpu/GpuVisibilityKeyAbi.ts) 是 `rg32uint`，第一字为实例槽，第二字为 24 位 resident descriptor 槽与 8 位 primitive。winner 通过冻结的 frame context 取得几何，并在 packet scratch 复用后保持可解码。
-- [FrameProgramLowering](../../engine/src/render/program/FrameProgramLowering.ts) 把最终 winner、深度和该帧的几何绑定交给 NativeSurface 与直接效果消费者。图内生产、消费和提交在同一帧事务中完成。
-- PerfV6 M3 在 resident cluster 中写入保守法线锥，由 View selection 消费。Indexed packet 用簇内共享投影和保守微三角剔除生成实际索引，同 View 的主视图、透明与阴影按各自条件共享实例快照。主视图光栅剔除不改变独立 Exact Query cut。详见 [PerfV6 M3](../implementation/eengine-v6-m3-virtual-geometry-gpu-culling-execution-2026-11.md)。
-- 阴影使用独立世界需求和几何路径。[VSM geometry raster](../../engine/src/render/vsm/VsmGeometryRaster.ts) 与 [receiver demand](../../engine/src/render/vsm/VsmReceiverDemandPass.ts) 消费对应场景发布。VSM owner 管页表、atlas、局部失效和最后 fence。
-- PerfV6 M4 由 `publish_dirty` 在选中页工作记录中发布投影 cell 和物理原点。几何准备、SAT、顶点和 MASK 消费同一记录，随后由原页提交路径发布。详见 [PerfV6 M4](../implementation/eengine-v6-m4-vt-vsm-locality-execution-2026-11.md)。
+# Visibility & VSM
 
-变更 G5、工作提交或 winner ABI 查 [虚拟几何执行记录](../implementation/eengine-virtual-geometry-reconstruction-execution-2026-11.md)。阴影算法与验证查 [VSM 执行记录](../implementation/eengine-vsm-quality-execution-2026-10.md)。旧 `r32uint`、FrameGeometryArena 和早期 VSM 报告可从 `afde158a6ade1a89eea6ba47189e974f1859eb4d:docs/domains/visibility.md` 追溯。
+## 当前生产 Owner 与入口
+
+| Owner | 核心源码入口 | 当前职责与直接消费者 |
+| :--- | :--- | :--- |
+| **ResidentClusterHeap** | `ResidentClusterHeap.ts`、`ResidentClusterAbi.ts` | 设备共享常驻 80B Cluster 描述符；字 18 在页准备期写入 `meshoptimizer` 保守法线锥（零离线重 Cook）。 |
+| **ViewGeometryExecution（V6 M3）** | `ViewGeometryExecution.ts`、`view_geometry_selection.ts`、`view_geometry_packet.ts`、`native_packet_visibility.ts` | 无 `seed_tasks` 波次遍历 + 余子式法线锥背面剔除 + `2048B` LDS 唯一顶点预投影微三角剔除 + 单窗 `#directRefs` + `GPURenderBundle` 光栅；输出 ABI5 `rg32uint` VisibilityKey（实例槽 + 24b descriptor + 8b primitive）。同 View 的主视图、透明与阴影共享 `FrameInstances`（336B/槽）。 |
+| **HierarchicalZBuffer（V6 M3）** | `HierarchicalZBuffer.ts`、`hzb_reduce.ts` | 单 Pass 构建 `rg16float` 保守深度金字塔并内联条件恢复参数生成（0-reject 跳过晚剔除），供 VG、SSSR 与 XeGTAO 消费。 |
+| **VSM 阴影管线（V6 M4）** | `VsmDepthBoundsPass` → `VsmReceiverDemandPass` → `VsmAllocatePagesPass` → `VsmAtlasRasterPass` (`VsmGeometryRaster`) → `VsmInvalidationPass` | 管理 `depth32float` Atlas、局部物理槽拓扑失效、单 View `point/stable-PCF` 安全深度延迟，以及由 `publish_dirty` 统一发布的 32B 选中页投影记录（供 broad phase/SAT/双裁剪路径共享）。 |
+
+## 已知缺口与待处理项
+
+- **VSM VG 发布帧长尾（75–109 ms）**：VG 批量页发布时单帧仍可能选中数十至数百脏页并产生数千万候选/SAT 偶对；且 `vsm_caster_invalidation.ts` 中 `maximum_slope = 10002.0` 使深度延迟在实景几乎零过滤（Bistro `2,123` vs `2,122`）。后续需实施真正的脏页/偶对多帧限流（停止向 PCSS/透明扩展深度延迟），见 [收敛规划](../design/eengine-architecture-review-and-convergence-plan-2026-11.md)。

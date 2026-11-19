@@ -3,34 +3,48 @@ id: validation
 state: current
 verifies:
   files:
+    - package.json
     - engine/package.json
     - engine/tests
     - tools/gpu-oracle.mjs
     - validation/package.json
     - validation/src/runner
 ---
-# 验证入口
 
-按改动选能判定问题的最小检查。日常开发按需编译或诊断。单元收口检查该闭包的正确性、容量和生命周期。完整场景及正式性能在模块接通后的集成阶段集中检查。已覆盖且未受影响的测试可沿用其适用证据。
+# 验证入口（四层验证工作流）
 
-| 要确认的事 | 从仓库根目录运行 |
-| --- | --- |
-| TypeScript 编译 | `npm --prefix engine run typecheck` |
-| 特定 CPU / 合同 | `node --test engine/tests/<具体文件>.test.mjs`。读取 `.test-dist` 的用例使用当前构建，缺失或过期时运行 `npm --prefix engine run build:test`。 |
-| GPU 数值、绑定和局部真实消费 | `node tools/gpu-oracle.mjs --list` 查名，`node tools/gpu-oracle.mjs <name>` 跑单个。需要新鲜 `build:test`，只协商对应 oracle 声明的能力。 |
-| 浏览器场景和真实 Renderer 接线 | `node validation/src/runner/run-case.mjs <case-id>`。已登记项见 [浏览器 registry](../validation/registry.generated.json)。 |
-| 浏览器协议或 registry | 修改协议按需跑 `node --test validation/tests/<具体文件>.test.mjs`。修改 case 配置后用 `npm --prefix validation run generate:registry` 更新，再用 `npm --prefix validation run validate:registry` 核对。 |
-| 分发产物 | `npm --prefix engine run build` 生成发布包。独立消费者安装及浏览器检查见 [分发验证](../README.md#user-api)。 |
+按改动影响范围选择最小充分层级；不要求每次小改都跑全套构建、GPU 矩阵或正式性能基准。
 
-普通开发无需 clean revision、全套构建、GPU 矩阵或证明账。常规工具不隐式重建过期测试产物，GPU 作业串行。旧 Project OS、vibe、changed coverage、claim/check registry 和文档 CLI 已退休。现行浏览器 case registry 只服务显式浏览器验证。
+## 1. 四层验证分级
 
-<a id="validation-failure-contract"></a>
+| 层级 | 适用时机 | 标准命令（仓库根目录执行） | 典型耗时 |
+| :--- | :--- | :--- | :--- |
+| **L1 · Quick** | 日常编码、类型/局部 CPU 合同修改 | `npm run check:quick`（`engine/validation/examples` typecheck + 单测目标文件 `node --test engine/tests/<file>.test.mjs`） | 3–10 s |
+| **L2 · Module** | 架构单元收口（检查 ABI、构建、相关合同与局部真实 GPU 数值/生命周期） | `npm --prefix engine run build:test` → 定向 `node --test ...` → 对应真实 GPU Oracle：`node tools/gpu-oracle.mjs <name>`（查名用 `--list`） | 10–60 s |
+| **L3 · Integration** | 模块接入生产 Renderer、修改 FrameGraph/Residency/Browser 协议后 | `npm --prefix engine run build` → `npm --prefix validation run validate:registry` → `npm --prefix validation test` → 真实浏览器 Case：`node validation/src/runner/run-case.mjs <case-id>` | 1–3 min |
+| **L4 · Qualification** | 大模块完整合流、发布前或性能重构收口 | 固定构建、设备、分辨率、质量档与预热窗口，运行 `validation/labs/architecture-reconstruction/run.mjs` 同条件串行 ABBA 与长序列画质检查 | 10+ min |
 
-## 失败与有效证据
+> **测试产物新鲜度规则**：读取 `engine/.test-dist` 的 Node 测试与 GPU Oracle 均不会隐式重建；修改 `engine/src/` 后需先运行 `npm --prefix engine run build:test`。GPU 作业严格串行。
 
-- 先确认真实入口、目标分支和独立预期。验证正常成功、边界和拒绝；真实消费要看到有效的生产数据。源码形状、mock 或出图本身给不出 GPU 数值或性能结论。
-- 保留原输入、结果、日志和构建身份。先区分实现、架构、旧 ABI、fixture、生命周期、GPU 数值、工具环境和性能；修正根因后再重跑原例和受影响的检查。超时、中断、空产物、跳过和不可用设备都按实际状态记录。
-- 旧 ABI 表示断言随 owner 替换迁移或删除。材质、导数/LOD、normal、coverage、HDR/preExposure、motion、publication atomicity、abort/retry、loss、唯一 writer、完整 tail 和 fence 退休仍由新 owner 验证。禁止吞异常、跳必要断言、放宽容差、缩场景或加测试专用生产 fallback。设计变更按数值和授权更新预期。
-- 结果写入所属模块执行记录。分别交代实现、局部真实验证、整机集成和尚欠证据。组件通过、容量有界和场景净收益分别需要对应证据。正式性能固定构建、设备、相机、质量档、预热和统计窗口，记录真实样本和相关 owner/整帧指标。
+## 2. 常用精确命令
 
-浏览器结果按 [宿主协议](contracts/browser-harness.md) 和 [Case 合同](contracts/validation-case.md) 聚合身份、错误、断言与 dispose。浏览器原始产物默认放 `.local/validation/`。保留有引用的原失败、最终证据及输入身份。可再生成且无当前消费者的 staging、缓存和临时诊断可以从工作区移出。
+- **全量纯 Node 合同与单测（无需外部原生工具/浏览器 Worker）**：`npm run test:node`
+- **构建与校验基础设施自检**：`npm run test:infra`（`validation` registry + `validation` tests + `tools` tests）
+- **更新并核对浏览器 Case Registry**：`npm --prefix validation run generate:registry` 后运行 `npm --prefix validation run validate:registry`
+- **格式与风格检查**：`npm run format:check` · `npm run style`
+- **分发包检查**：`npm --prefix engine run test:distribution`
+
+## 3. 外部环境前置条件（清晰区分环境缺口与代码回归）
+
+部分离线工具与上游对照测试依赖本机可选环境，不纳入默认快速纯 Node 回归：
+- **离线原生 Cooker 测试**：需已构建且可加载运行时 DLL 的原生 cooker（`npm --prefix engine run build:native-cooker`；若 Windows 报 `3221225794 / 0xC0000142` 表示运行时 DLL 不在 `PATH`）。
+- **上游 Nyx 对照测试**：需设置环境变量 `UPSTREAM_GEOMETRY_SOURCE_DIR` 指向固定上游检出目录。
+- **视频/图像感知指标测试**：需本机 `PATH` 中可用 `ffmpeg`。
+- **浏览器 Dedicated Worker 流式测试**：Node 无浏览器 `Worker` 实现，相关端到端路径由真实浏览器 GPU Oracle / Validation Case 覆盖。
+
+## 4. 失败处理与有效证据合同
+
+- **分类优先于跳过**：遇到失败先区分「生产回归 / 测试自身过时 / 环境依赖缺失 / 退休 ABI」；严禁通过放宽断言、吞异常、用 Fake GPU 冒充真实 GPU 或跳过失败来制造通过率。
+- **随 Owner 迁移断言**：退休旧 ABI 时，同步迁移存活语义断言到新 Owner，删除无生产消费者的旧表示测试。
+- **诚实口径**：`validate:registry` 通过只证明清单合法，不代表 GPU 用例执行通过；局部 Oracle 通过不自动外推为整机 60 FPS 或全场景 AAA 资格。
+- **浏览器证据目录**：宿主协议见 [browser-harness](contracts/browser-harness.md) 与 [validation-case](contracts/validation-case.md)；原始诊断产物默认写 `.local/validation/`，不纳入 Git。

@@ -13,7 +13,7 @@ verifies:
 ---
 # XeGTAO V3.1：固定工作率的空间估计与独立 AO 重建
 
-本设计取代V3“固定Latin+无AO history”的当前决策；旧实现/原失败与数值留[同一执行记录](../implementation/eengine-xegtao-v3-fixed-rate-execution-2026-11.md)。实施基线`5f977cc0f3778e594038b2e0fd2413429bfaa797`。用户本轮允许AO专用历史，但固定预算、无Adaptive和唯一生产路径仍为不变量。
+本设计取代V3“固定Latin+无AO history”的当前决策；旧实现/原失败与数值留同一执行记录（历史归档 `6c526446:docs/implementation/eengine-xegtao-v3-fixed-rate-execution-2026-11.md`）。实施基线`5f977cc0f3778e594038b2e0fd2413429bfaa797`。用户本轮允许AO专用历史，但固定预算、无Adaptive和唯一生产路径仍为不变量。
 
 ## 固定profile
 

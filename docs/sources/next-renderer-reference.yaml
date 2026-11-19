@@ -2,10 +2,10 @@ schemaVersion: 1
 id: next-renderer-reference
 kind: algorithm-ledger
 upstream:
-  name: EEngine Next pinned renderer migration candidates
+  name: EEngine Renderer pinned third-party algorithm sources
   repository: docs/porting/renderer.md
-  revision: 2026-09-25 survey plus 2026-09-27 Frame Program source review, with per-source immutable revisions
-license: Per-file and per-source licenses, notices, and unresolved provenance are recorded in docs/porting/renderer.md.
+  revision: Per-source immutable revisions pinned in docs/porting/renderer.md
+license: Per-source licenses and隨包 NOTICE/LICENSE files live in engine/src/ and docs/porting/renderer.md.
 localOwners:
   - engine/src/render
   - engine/src/framegraph
@@ -13,17 +13,11 @@ localOwners:
   - engine/src/gpu
 sourceMap: docs/porting/renderer.md
 retainedInvariants:
-  - Selected algorithm profiles preserve stages, decisions, dependencies, history, failure behavior, and downstream GPU consumption under ADR-0020.
-  - Typed GPU work streams share protocols without requiring a universal queue or unavailable WebGPU execution features.
-  - Virtual resources share a control plane while geometry, texture, shadow, and radiance retain specialized physical caches.
+  - Selected algorithm profiles preserve stages, precision, history, failure behavior, and downstream GPU consumption under ADR-0020.
+  - Virtual resources share a control plane while geometry, texture, shadow, and GI retain specialized physical caches.
   - Logical products preserve space, precision, coverage, exposure, and temporal validity across representation changes.
 differences:
-  - All new survey candidates remain not adopted until source-to-production mapping and the selected implementation are complete.
-  - Shader languages, resource bindings, command encoding, and lifecycle ownership require explicit WebGPU adaptations.
-  - Existing adopted source revisions remain authoritative; survey revisions do not automatically upgrade production ports.
-  - Screen GI has complete-signal-chain and compute candidates, but no selected browser-WebGPU port profile; terrain VT and legacy general VT are complementary sources, not one drop-in implementation.
-  - Adaptive compute shading has no verified complete donor in this survey.
+  - Shader languages, resource bindings, command encoding, and lifecycle ownership are adapted for WebGPU 2026 Desktop.
 validation:
   - docs/porting/renderer.md
-  - docs/design/eengine-next-overall-architecture-final-2026.md
-  - project/workstreams/active/eengine-next-clean-rebuild.yaml
+  - docs/VALIDATION.md

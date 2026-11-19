@@ -6,7 +6,7 @@ state: history
 
 Status: proposed
 
-这份提案记录早期 authored large 场景的取舍。现行虚拟几何路线和实施证据见 [设计](../design/eengine-virtual-geometry-reconstruction-2026-11.md) 与 [执行记录](../implementation/eengine-virtual-geometry-reconstruction-execution-2026-11.md)。
+这份提案记录早期 authored large 场景的取舍。现行虚拟几何路线和实施证据见 设计（历史归档 `6c526446:docs/design/eengine-virtual-geometry-reconstruction-2026-11.md`） 与 执行记录（历史归档 `6c526446:docs/implementation/eengine-virtual-geometry-reconstruction-execution-2026-11.md`）。
 
 ## Context
 
@@ -26,7 +26,7 @@ maximum primitive = 1,364,306 triangles
 验收重点是 CPU/WASM producer 的任务粒度、同步调度、spill budget 和可观测性。
 
 研究依据与完整备选分析保留在
-[ADR-0018 架构研究稿](../reviews/ADR-0018_Web_100M_Virtual_Geometry_Architecture.md)。
+ADR-0018 架构研究稿（历史归档 `6c526446:docs/reviews/ADR-0018_Web_100M_Virtual_Geometry_Architecture.md`）。
 精确合同位于 `docs/specs/`，实施与未完成验证保留在对应模块执行记录；入口见[文档导航](../README.md)。
 
 主产品路径继续是浏览器直接加载 GLB/glTF 并 runtime cook。Offline Cooker 与
@@ -153,7 +153,7 @@ workload identity，执行 warmup、多 run、CPU/GPU P50/P95 与 camera-cut 测
 
 完整验收字段和晋级边界见
 [Authored Large Gate V1](../specs/web-geometry-authored-large-gate-v1.md) 与
-[Formal PERF Freeze V1](../specs/web-geometry-formal-perf-freeze-v1.md)。
+Formal PERF Freeze V1（历史归档 `6c526446:docs/specs/web-geometry-formal-perf-freeze-v1.md`）。
 
 ## Consequences
 
