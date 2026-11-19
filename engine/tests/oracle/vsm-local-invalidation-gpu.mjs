@@ -83,6 +83,8 @@ export async function runVsmLocalInvalidationGpuOracle(device) {
   let revision = 0;
   let sourceRevision = 0;
   let width = 32;
+  let receiverDeferral = false;
+  let filterMode = "stable-pcf";
   let currentState;
   const clips = Array.from({ length: resources.capabilities.clipLevels }, (_, i) => [
     -64,
@@ -96,17 +98,21 @@ export async function runVsmLocalInvalidationGpuOracle(device) {
     clipOriginExtent: clips,
     generation: currentState.generation,
     projectionEpoch: currentState.projectionEpoch,
-    namespace: resources.namespace
+    namespace: resources.namespace,
+    settings: { filterMode }
   });
-  const submit = async ({ abort = false, coverage = false, reset = false, residencyOnly = false } = {}) => {
+  const submit = async ({ abort = false, coverage = false, reset = false, residencyOnly = false,
+    unchangedSource = false,
+    slots = Uint32Array.from({ length: records.length }, (_, index) => index) } = {}) => {
     if (reset) generations.invalidate();
     device.queue.writeBuffer(instances, 0, packGpuInstanceRecords(records));
+    if (slots.length) device.queue.writeBuffer(activeSlots, 0, slots);
     const input = {
       deviceEpoch: 1,
       scene,
       sceneRevision: 1,
       casterRevision: residencyOnly ? revision : ++revision,
-      sourceRevision: ++sourceRevision,
+      sourceRevision: unchangedSource ? sourceRevision : ++sourceRevision,
       coverageChanged: coverage,
       sunDirection: [0, 0, 1],
       cameraCut: false,
@@ -119,7 +125,7 @@ export async function runVsmLocalInvalidationGpuOracle(device) {
     const command = GPUCommandContext.create(graphics, "Renderer/visibility-frame");
     command.onFinished.addOne(() => generations.commit(currentState));
     command.onAborted.addOne(() => generations.abort());
-    bounds.prepareFrame(records.length, command, currentState, source);
+    bounds.prepareFrame(slots, command, currentState, source);
     const contentVersion = invalidation.addToGraph(graph, { resources, frame: frame(), state: currentState });
     const result = bounds.addToGraph(graph, {
       resources,
@@ -128,7 +134,8 @@ export async function runVsmLocalInvalidationGpuOracle(device) {
       contentVersion,
       instances: graph.import_resource("instances", { kind: "imported" }, instances),
       activeSlots: graph.import_resource("active slots", { kind: "imported" }, activeSlots),
-      instanceCount: records.length
+      instanceCount: slots.length,
+      deferReceiverDepth: receiverDeferral
     });
     const consumer = graph.add("oracle depth consumer", {}, () => {});
     consumer.read(result.depthRange);
@@ -241,11 +248,13 @@ export async function runVsmLocalInvalidationGpuOracle(device) {
     check(mismatch < 0, `VSM spatial coverage differs at word ${mismatch}: ${actual[mismatch]} != ${expected[mismatch]}`);
   };
   let assertions = 0;
+  let knownPages = 0;
   const compare = async (seeded, damaged) => {
     const pages = new Uint32Array(await inspect(resources.pageTable));
     const metas = new Uint32Array(await inspect(resources.metaTable));
     const mutations = new Uint32Array(await inspect(resources.getBuffer("descriptorMutations")));
     const dirtyOffset = 4 + Math.ceil(caps.virtualEntryCount / 32);
+    let dirtyPages = 0;
     for (const c of seeded) {
       const world = clips[c.level][2] / Math.max(1, caps.virtualPagesPerAxis >> c.mip);
       const gutter = (world * caps.border) / caps.pageSize;
@@ -254,6 +263,7 @@ export async function runVsmLocalInvalidationGpuOracle(device) {
       const dirty = damaged.some(
         (b) => b[2] >= low[0] && b[3] >= low[1] && b[0] <= high[0] && b[1] <= high[1]
       );
+      dirtyPages += Number(dirty);
       check(pages[c.index * 12 + 3] === (dirty ? 11 : 13), `incorrect dirty/ready ${JSON.stringify(c)}`);
       check(metas[c.slot * 8 + 3] === (dirty ? 11 : 13), "meta ready must agree");
       check(((mutations[dirtyOffset + (c.slot >>> 5)] >>> (c.slot & 31)) & 1) === Number(dirty), "dirty scheduler membership differs");
@@ -263,6 +273,8 @@ export async function runVsmLocalInvalidationGpuOracle(device) {
       );
       assertions += 3;
     }
+    knownPages = seeded.length;
+    return dirtyPages;
   };
   try {
     const initial = await submit();
@@ -331,6 +343,32 @@ export async function runVsmLocalInvalidationGpuOracle(device) {
     await compare(seeded, [cornerXY(removed)]);
     await verifyCoverage();
 
+    const readyCaster = caster(0.5);
+    records[0] = readyCaster;
+    await submit();
+    seed();
+    records[0] = { ...readyCaster, flags: readyCaster.flags | GPU_INSTANCE_FLAGS.GeometryPending };
+    await submit();
+    await compare(seeded, [cornerXY(readyCaster)]);
+    seed();
+    records[0] = caster(0.5);
+    await submit();
+    await compare(seeded, [cornerXY(readyCaster)]);
+    seed();
+    const kept = await submit({ slots: new Uint32Array([2, 1]), abort: true });
+    check(kept.every((value, index) => value === initial[index]), "aborted physical removal changed depth encoding");
+    await compare(seeded, []);
+    const pruned = await submit({ slots: new Uint32Array([2, 1]) });
+    check(pruned.every((value, index) => value === initial[index]), "enclosed physical removal reset the depth encoding");
+    const physicalRemovalDirtyPages = await compare(seeded, [cornerXY(records[0])]);
+    seed();
+    const added = await submit({ slots: new Uint32Array([1, 0, 2]) });
+    check(added.every((value, index) => value === initial[index]), "enclosed physical addition reset the depth encoding");
+    const physicalAdditionDirtyPages = await compare(seeded, [cornerXY(records[0])]);
+    seed();
+    await submit();
+    await compare(seeded, []);
+
     records[1] = { ...records[1], flags: records[1].flags | GPU_INSTANCE_FLAGS.AlphaTested };
     await submit();
     seed();
@@ -353,10 +391,19 @@ export async function runVsmLocalInvalidationGpuOracle(device) {
     await compare(seeded, [cornerXY(beforeAbort), cornerXY(records[1])]);
     await verifyCoverage();
 
+    const inactive = { ...caster(0.5), flags: GPU_INSTANCE_FLAGS.Active };
+    records.push(...Array.from({ length: 62 }, () => inactive));
+    records[64] = caster(6.5, 1);
+    await submit();
+    seed();
+    const compacted = await submit({ slots: Uint32Array.from({ length: 64 }, (_, index) => index) });
+    check(compacted.every((value, index) => value === initial[index]), "cross-workgroup removal reset the depth encoding");
+    await compare(seeded, [cornerXY(records[64])]);
+
     seed();
     const priorDepthMaximum = initial[1];
     const outsideDepth = priorDepthMaximum + 20;
-    records[2] = { ...records[2], currentObjectToWorld: [...identity.slice(0, 12), 30.5, 0.5, outsideDepth, 1] };
+    records[64] = { ...records[2], currentObjectToWorld: [...identity.slice(0, 12), 30.5, 0.5, outsideDepth, 1] };
     const expanded = await submit();
     check(
       expanded[1] > outsideDepth + 9 && expanded[0] === initial[0],
@@ -365,9 +412,12 @@ export async function runVsmLocalInvalidationGpuOracle(device) {
     const allPages = new Uint32Array(await inspect(resources.pageTable));
     check(
       seeded.every((c) => allPages[c.index * 12 + 3] === 11),
-      "depth expansion left cached content ready"
+      "new caster expanded depth but left cached content ready"
     );
 
+    records[2] = records[64];
+    records.length = 3;
+    await submit();
     seed();
     const saved = records;
     records = Array.from({ length: 132 }, () => caster(0.5));
@@ -456,6 +506,66 @@ export async function runVsmLocalInvalidationGpuOracle(device) {
     const mixedPages = new Uint32Array(await inspect(resources.pageTable));
     check((mixedPages[tightOutside.index * 12 + 3] & 2) !== 0, "tight subset hid a whole-asset fallback");
     assertions += 6;
+
+    receiverDeferral = true;
+    filterMode = "point";
+    const atDepth = (record, depth) => ({ ...record,
+      currentObjectToWorld: [...record.currentObjectToWorld.slice(0, 14), depth, 1] });
+    const receiver = atDepth({ ...caster(0.5), flags: GPU_INSTANCE_FLAGS.Active | GPU_INSTANCE_FLAGS.ReceivesShadow }, -4000);
+    const staticRange = atDepth(caster(30.5, 2), -4100);
+    const changing = atDepth(caster(0.5), 400);
+    records = [changing, receiver, staticRange];
+    await submit({ reset: true });
+    seed();
+    const page = seeded.find(({ level, mip, x }) => level === 0 && mip === 0 && x === 0);
+    const debtPage = async () => new Uint32Array(await inspect(resources.pageTable)).slice(page.index * 12, (page.index + 1) * 12);
+    records[0] = atDepth(changing, 500);
+    await submit({ abort: true });
+    check((await debtPage())[11] === 0, "aborted receiver proof leaked damage debt");
+    await submit();
+    const firstDebt = await debtPage();
+    check(firstDebt[3] === 13 && firstDebt[11] !== 0, "covered fine page did not retain bounded debt");
+    records[0] = atDepth(changing, 300);
+    await submit();
+    const nearDebt = await debtPage();
+    check(nearDebt[3] === 13 && nearDebt[11] < firstDebt[11], "closer old/new damage did not accumulate");
+    records[1] = atDepth(receiver, 299);
+    await submit({ abort: true });
+    check((await debtPage())[11] === nearDebt[11], "aborted receiver change consumed debt");
+    await submit();
+    const repaid = await debtPage();
+    check(repaid[3] === 11 && repaid[11] === 0, "receiver-domain change did not revoke deferred shadow before consumption");
+    records[1] = receiver;
+    await submit();
+    seed();
+    records[0] = atDepth(changing, 250);
+    await submit();
+    check((await debtPage())[11] !== 0, "fixture failed to rebuild debt before filter transition");
+    filterMode = "soft-pcss";
+    await submit({ residencyOnly: true, unchangedSource: true });
+    const pcss = await debtPage();
+    check(pcss[3] === 11 && pcss[11] === 0, "PCSS inherited unsupported depth debt");
+    filterMode = "stable-pcf";
+    await submit({ residencyOnly: true, unchangedSource: true });
+    seed();
+    records[0] = atDepth(changing, 200);
+    await submit();
+    const pcf = await debtPage();
+    check(pcf[3] === 13 && pcf[11] !== 0, "within-gutter PCF did not preserve proven fine-page debt");
+    receiverDeferral = false;
+    await submit({ residencyOnly: true, unchangedSource: true });
+    const disabled = await debtPage();
+    check(disabled[3] === 11 && disabled[11] === 0, "unsupported consumer inherited PCF debt");
+    receiverDeferral = true;
+    await submit({ residencyOnly: true, unchangedSource: true });
+    seed();
+    records[0] = atDepth(changing, 150);
+    await submit();
+    check((await debtPage())[11] !== 0, "fixture failed to remake debt before epoch reset");
+    await submit({ reset: true });
+    const resetPage = await debtPage();
+    check(resetPage[3] === 0 && resetPage[11] === 0, "retired projection identity retained debt");
+    assertions += 11;
     return {
       assertions,
       clips: caps.clipLevels,
@@ -463,10 +573,13 @@ export async function runVsmLocalInvalidationGpuOracle(device) {
       initial: [...initial],
       expanded: [...expanded],
       oldNew: "passed",
+      physicalAddRemoveReorderAndAbort: "passed",
+      physicalTopologyDirtyPages: { fullReset: knownPages, removed: physicalRemovalDirtyPages, added: physicalAdditionDirtyPages },
       productAssetStamps: "passed",
       mask: "passed",
       abortResizeRetry: "passed",
-      tightenedInfluence: "passed"
+      tightenedInfluence: "passed",
+      receiverDepthDebt: "passed"
     };
   } finally {
     await device.queue.onSubmittedWorkDone();

@@ -50,7 +50,8 @@ export function vsmGeometryProfile(
       entries: [
         storage(0, "read-only-storage"),
         storage(1, "read-only-storage"),
-        storage(2, "read-only-storage")
+        storage(2, "read-only-storage"),
+        storage(3, "storage")
       ]
     }
   ];
@@ -65,7 +66,7 @@ export function vsmGeometryProfile(
     },
     { entries: [storage(0, "storage")] }
   ];
-  const sourceCode = vsmSourcePrepareWgsl(attributes);
+  const sourceCode = vsmSourcePrepareWgsl(attributes, pageWords);
   const streamCode = vsmTriangleStreamWgsl(attributes.vectors, pageWords, clipDistances);
   const compute = (entryPoint: string): CachedComputePipelineDescriptor => ({
     label: `VSM geometry/${entryPoint}`,
@@ -353,7 +354,8 @@ export class VsmGeometryRaster {
         entries([
           [0, attributeFlags],
           [1, input.bounds],
-          [2, input.allocation]
+          [2, input.allocation],
+          [3, records]
         ])
       );
       this.dispatchGroup = makeGroup(

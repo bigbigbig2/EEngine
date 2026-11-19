@@ -111,6 +111,7 @@ fn touch(@builtin(global_invocation_id) id: vec3u,
         atomicStore(&content[1], 1u);
       }
       pages[request.virtual_page].flags = 0u;
+      pages[request.virtual_page].deferred_caster_depth = 0u;
       vsm_mark_descriptor(request.virtual_page);
     }
     if (requests.records[id.x].slot == VSM_INVALID_SLOT) {
@@ -218,6 +219,7 @@ fn allocate(@builtin(global_invocation_id) id: vec3u) {
     let old_entry = pages[old_meta.virtual_page];
     if (old_entry.slot_y * constants.dimensions.y + old_entry.slot_x == slot) {
       pages[old_meta.virtual_page].flags = 0u;
+      pages[old_meta.virtual_page].deferred_caster_depth = 0u;
       vsm_mark_descriptor(old_meta.virtual_page);
       atomicAdd(&telemetry[1], 1u);
     }

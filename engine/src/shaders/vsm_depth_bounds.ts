@@ -34,8 +34,8 @@ ${GPU_INSTANCE_RECORD_WGSL}
 ${VSM_CASTER_DAMAGE_WGSL}
 struct BoundsConstants {
   light_view: mat4x4f,
-  domain: vec4u, // instance begin/count, group count, reset snapshot/depth
-  control: vec4u, // invalidate MASK, Product header count, rebuild depth range
+  domain: vec4u, // work count, current count, group count, reset depth
+  control: vec4u, // invalidate MASK, Product header count, rebuild depth range, remap snapshots
 }
 struct CasterSnapshot {
   instance: EEngineInstanceRecord,
@@ -46,6 +46,7 @@ struct LightBounds {
   z: vec2f,
   valid: u32,
   caster_enabled: u32,
+  guarded_minimum: f32,
 }
 @group(0) @binding(0) var<uniform> constants: BoundsConstants;
 @group(0) @binding(8) var<storage, read> active_slots: array<u32>;
@@ -56,6 +57,8 @@ struct LightBounds {
 @group(0) @binding(5) var<storage, read> sources: array<u32>;
 @group(0) @binding(6) var<storage, read_write> damages: CasterDamages;
 @group(0) @binding(7) var<storage, read> influences: array<u32>;
+@group(0) @binding(9) var<storage, read> previous_snapshots: array<CasterSnapshot>;
+@group(0) @binding(10) var<storage, read> prior_ordinals: array<u32>;
 var<workgroup> partial: array<vec4f, 64>;
 var<workgroup> partial_xy: array<vec4f, 64>;
 
@@ -84,7 +87,7 @@ fn source_stamp(instance: EEngineInstanceRecord) -> vec4u {
     instance.product_table_slot, instance.geometry_record_index);
 }
 fn light_bounds_of(instance: EEngineInstanceRecord, minimum: vec3f, maximum: vec3f) -> LightBounds {
-  var bound = LightBounds(vec4f(0.0), vec2f(0.0), 1u, 0u);
+  var bound = LightBounds(vec4f(0.0), vec2f(0.0), 1u, 0u, -1e20);
   let transform = constants.light_view * eengine_instance_current_object_to_world(instance);
   let center = (minimum + maximum) * 0.5;
   let half_extent = (maximum - minimum) * 0.5;
@@ -99,12 +102,21 @@ fn light_bounds_of(instance: EEngineInstanceRecord, minimum: vec3f, maximum: vec
   }
   bound.xy = vec4f(light_center.xy - radius.xy, light_center.xy + radius.xy);
   bound.z = vec2f(light_center.z - radius.z, light_center.z + radius.z);
+  let local_magnitude = abs(center) + half_extent;
+  let object_to_world = eengine_instance_current_object_to_world(instance);
+  let world_magnitude = abs(object_to_world[0].xyz) * local_magnitude.x +
+    abs(object_to_world[1].xyz) * local_magnitude.y + abs(object_to_world[2].xyz) * local_magnitude.z +
+    abs(object_to_world[3].xyz);
+  let magnitude_z = dot(abs(vec3f(constants.light_view[0].z, constants.light_view[1].z, constants.light_view[2].z)), world_magnitude) + abs(constants.light_view[3].z);
+  if magnitude_z < 1e19 {
+    bound.guarded_minimum = bound.z.x - (magnitude_z + 1.0) * 0.000008;
+  }
   return bound;
 }
 fn light_bounds(instance: EEngineInstanceRecord) -> LightBounds {
   if (!eengine_instance_active(instance) || (instance.flags & ${GPU_INSTANCE_FLAGS.CastsShadow}u) == 0u ||
       (instance.flags & ${GPU_INSTANCE_FLAGS.Transparent}u) != 0u) {
-    return LightBounds(vec4f(0.0), vec2f(0.0), 1u, 0u);
+    return LightBounds(vec4f(0.0), vec2f(0.0), 1u, 0u, -1e20);
   }
   var bound = light_bounds_of(instance, instance.bounds_min.xyz, instance.bounds_max.xyz);
   bound.caster_enabled = 1u;
@@ -114,21 +126,20 @@ fn light_bounds(instance: EEngineInstanceRecord) -> LightBounds {
  * when the refine relation could not be proven and whole-instance damage must
  * stay in force. Word 7 stores the Product generation, so an influence can only
  * match the same Product generation and content revision as the source stamp. */
-fn residency_influence_xy(instance: EEngineInstanceRecord, index: u32, stamp: vec4u) -> vec4f {
-  if (index == 0xffffffffu) { return vec4f(0.0); }
+fn residency_influence_bounds(instance: EEngineInstanceRecord, index: u32, stamp: vec4u) -> LightBounds {
+  let unknown = LightBounds(vec4f(0.0), vec2f(0.0), 0u, 0u, -1e20);
+  if (index == 0xffffffffu) { return unknown; }
   let base = index * ${VSM_RESIDENCY_INFLUENCE_WORDS}u;
-  if (base + ${VSM_RESIDENCY_INFLUENCE_WORDS}u > arrayLength(&influences)) { return vec4f(0.0); }
-  if (influences[base + 7u] != stamp.x || influences[base + 3u] != stamp.y) { return vec4f(0.0); }
+  if (base + ${VSM_RESIDENCY_INFLUENCE_WORDS}u > arrayLength(&influences)) { return unknown; }
+  if (influences[base + 7u] != stamp.x || influences[base + 3u] != stamp.y) { return unknown; }
   let minimum = vec3f(bitcast<f32>(influences[base]), bitcast<f32>(influences[base + 1u]),
     bitcast<f32>(influences[base + 2u]));
   let maximum = vec3f(bitcast<f32>(influences[base + 4u]), bitcast<f32>(influences[base + 5u]),
     bitcast<f32>(influences[base + 6u]));
-  let bound = light_bounds_of(instance, minimum, maximum);
-  if (bound.valid == 0u) { return vec4f(0.0); }
-  return bound.xy;
+  return light_bounds_of(instance, minimum, maximum);
 }
 fn caster_changed(a: EEngineInstanceRecord, b: EEngineInstanceRecord) -> bool {
-  let mask = ${GPU_INSTANCE_FLAGS.Active | GPU_INSTANCE_FLAGS.CastsShadow | GPU_INSTANCE_FLAGS.AlphaTested | GPU_INSTANCE_FLAGS.DoubleSided | GPU_INSTANCE_FLAGS.Transparent | GPU_INSTANCE_FLAGS.VirtualGeometry}u;
+  let mask = ${GPU_INSTANCE_FLAGS.Active | GPU_INSTANCE_FLAGS.CastsShadow | GPU_INSTANCE_FLAGS.AlphaTested | GPU_INSTANCE_FLAGS.DoubleSided | GPU_INSTANCE_FLAGS.Transparent | GPU_INSTANCE_FLAGS.VirtualGeometry | GPU_INSTANCE_FLAGS.GeometryPending}u;
   let masked = ((a.flags | b.flags) & ${GPU_INSTANCE_FLAGS.AlphaTested}u) != 0u;
   return (a.flags & mask) != (b.flags & mask) || a.geometry_record_index != b.geometry_record_index ||
     eengine_instance_geometry_generation(a) != eengine_instance_geometry_generation(b) ||
@@ -157,13 +168,21 @@ fn instance_bounds(@builtin(global_invocation_id) id: vec3u,
   @builtin(local_invocation_index) lane: u32, @builtin(workgroup_id) group: vec3u) {
   var bounds = vec4f(1e20, -1e20, 0.0, 0.0);
   var bounds_xy = vec4f(1e20, 1e20, -1e20, -1e20);
-  if (id.x < constants.domain.y) {
-    let slot = active_slots[id.x];
-    if (slot >= arrayLength(&instances) || id.x >= arrayLength(&snapshots)) {
+  if (id.x < constants.domain.x) {
+    let has_current = id.x < constants.domain.y;
+    var instance: EEngineInstanceRecord;
+    var slot_valid = true;
+    if (has_current) {
+      let slot = active_slots[id.x];
+      slot_valid = slot < arrayLength(&instances) && id.x < arrayLength(&snapshots);
+      if (slot_valid) {
+        instance = instances[slot];
+      }
+    }
+    if (!slot_valid) {
       bounds.z = 1.0;
       atomicOr(&damages.invalid, 1u);
     } else {
-      let instance = instances[slot];
       let current = light_bounds(instance);
       if (current.valid == 0u) {
           bounds.z = 1.0;
@@ -174,7 +193,15 @@ fn instance_bounds(@builtin(global_invocation_id) id: vec3u,
       }
       let stamp = source_stamp(instance);
       if (constants.domain.w == 0u) {
-        let prior = snapshots[id.x];
+        var prior: CasterSnapshot;
+        if (constants.control.w != 0u) {
+          let ordinal = prior_ordinals[id.x];
+          if (ordinal != 0xffffffffu) {
+            prior = previous_snapshots[ordinal];
+          }
+        } else {
+          prior = snapshots[id.x];
+        }
         let old = light_bounds(prior.instance);
         if (old.valid == 0u) { atomicOr(&damages.invalid, 1u); }
         let changed = caster_changed(prior.instance, instance);
@@ -182,24 +209,31 @@ fn instance_bounds(@builtin(global_invocation_id) id: vec3u,
         if ((current.caster_enabled | old.caster_enabled) != 0u && (changed || stampChanged)) {
           var damage_old = old.xy;
           var damage_new = current.xy;
+          var old_minimum = old.guarded_minimum;
+          var new_minimum = current.guarded_minimum;
           if (!changed && stampChanged) {
             // Pure residency or content-version change: the rendered geometry
             // changes only where the newly available group and its coarse parents
             // live, not across the whole instance bounds. Without a proven
             // relation the conservative whole-instance damage stays in force.
-            let tight = residency_influence_xy(instance, source_index(instance), stamp);
-            if (tight.z > tight.x && tight.w > tight.y) {
-              damage_old = tight;
-              damage_new = tight;
+            let tight = residency_influence_bounds(instance, source_index(instance), stamp);
+            if (tight.valid != 0u && all(tight.xy.zw > tight.xy.xy)) {
+              damage_old = tight.xy;
+              damage_new = tight.xy;
+              old_minimum = tight.guarded_minimum;
+              new_minimum = tight.guarded_minimum;
             }
           }
           let ticket = atomicAdd(&damages.count, 1u);
           if (ticket < arrayLength(&damages.records)) {
-            damages.records[ticket] = CasterDamage(damage_old, damage_new, vec4u(old.caster_enabled, current.caster_enabled, 0u, 0u));
+            damages.records[ticket] = CasterDamage(damage_old, damage_new,
+              vec4u(old.caster_enabled, current.caster_enabled, bitcast<u32>(old_minimum), bitcast<u32>(new_minimum)));
           } else { atomicOr(&damages.invalid, 2u); }
         }
       }
-      snapshots[id.x] = CasterSnapshot(instance, stamp);
+      if (has_current) {
+        snapshots[id.x] = CasterSnapshot(instance, stamp);
+      }
     }
   }
   if (constants.control.z != 0u) {

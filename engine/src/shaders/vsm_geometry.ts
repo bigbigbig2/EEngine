@@ -97,7 +97,7 @@ fn vsm_atlas_position(light: vec3f, page: VsmPageWork) -> vec4f {
 /** Resident source validation retains full numeric/topology checks before
  * triangle dirty/backface rejection. Attributes are pulled by actual raster
  * consumers rather than copied into a worst-case source vertex arena. */
-export function vsmSourcePrepareWgsl(attributes: VsmAttributeLayout): string {
+export function vsmSourcePrepareWgsl(attributes: VsmAttributeLayout, pageWords: number): string {
   return /* wgsl */ `requires unrestricted_pointer_parameters;
 ${GPU_INSTANCE_RECORD_WGSL}
 ${GPU_FRAME_INSTANCE_WGSL}
@@ -105,7 +105,7 @@ ${GPU_VISIBILITY_KEY_WGSL}
 ${NATIVE_RASTER_DIRECTORY_WGSL}
 ${SHADOW_BOUNDS_WGSL}
 ${VSM_PAGE_TABLE_WGSL}
-${vsmGeometryWgsl(attributes.vectors)}
+${vsmGeometryWgsl(attributes.vectors, pageWords)}
 ${VSM_GEOMETRY_CONSTANTS_WGSL}
 @group(0) @binding(0) var<uniform> settings: VsmChunkSettings;
 @group(0) @binding(1) var<storage, read> frame_instances: array<EEngineFrameInstanceRecord>;
@@ -120,19 +120,16 @@ struct PreparedSource { elements: array<VsmPreparedMeshlet>, }
 @group(1) @binding(0) var<storage, read> bin_attributes: array<u32>;
 @group(1) @binding(1) var<storage, read> bounds: ShadowBoundsQueue;
 @group(1) @binding(2) var<storage, read> allocation: VsmAllocation;
+@group(1) @binding(3) var<storage, read_write> records: array<VsmSourcePages>;
 ${VSM_TRIANGLE_PAGE_MATH_WGSL}
-fn vsm_source_hits_dirty(slot: u32) -> bool {
+var<workgroup> source_has_page: atomic<u32>;
+fn vsm_valid_source_bounds(slot: u32) -> bool {
   if bounds.header.invalid != 0u || bounds.header.generation != status.source_generation ||
     bounds.header.count != status.source_count || slot >= bounds.header.count || bounds.elements[slot].valid == 0u {
     atomicOr(&status.failure, 128u);
     return false;
   }
-  let box = bounds.elements[slot].light_xy;
-  for (var page = 0u; page < allocation.written; page++) {
-    let rect = vsm_page_rect(allocation.records[page]);
-    if all(box.zw >= rect.xy) && all(box.xy <= rect.zw) { return true; }
-  }
-  return false;
+  return true;
 }
 ${RESIDENT_SURFACE_READER_WGSL}
 var<workgroup> counts: vec2u;
@@ -140,29 +137,53 @@ var<workgroup> active_attributes: u32;
 var<workgroup> source_transform: mat4x4f;
 var<workgroup> determinant: f32;
 var<workgroup> task_valid: u32;
+var<workgroup> has_supported_page: u32;
 @compute @workgroup_size(128)
 fn prepare_source(@builtin(workgroup_id) group: vec3u, @builtin(local_invocation_index) lane: u32) {
   let local = group.y * settings.control.z + group.x;
   let slot = settings.chunk.x + local;
   if lane == 0u {
     task_valid = 0u;
+    atomicStore(&source_has_page, 0u);
     if local < settings.chunk.y && slot < status.source_count && slot < source.control.count {
       let candidate = source.refs[slot];
       task_valid = select(0u, 1u, candidate.instance_slot < arrayLength(&frame_instances) &&
         candidate.descriptor_slot != 0u && candidate.descriptor_slot < source_heap[0]);
       if task_valid == 0u { atomicOr(&status.failure, 1u); }
+      if task_valid != 0u && !vsm_valid_source_bounds(slot) {
+        task_valid = 0u;
+      }
+      prepared.elements[local].counts = vec2u(0u);
+      prepared.elements[local].reserved = 0u;
+    }
+  }
+  if workgroupUniformLoad(&task_valid) == 0u { return; }
+  let box = bounds.elements[slot].light_xy;
+  let margin = (max(abs(box.xy), abs(box.zw)) + vec2f(1.0)) * 0.000004;
+  for (var word = lane; word < (allocation.written + 31u) / 32u; word += 128u) {
+    var mask = 0u;
+    for (var bit = 0u; bit < min(32u, allocation.written - word * 32u); bit++) {
+      let rect = vsm_page_rect(allocation.records[word * 32u + bit]);
+      if all(box.zw + margin >= rect.xy) && all(box.xy - margin <= rect.zw) {
+        mask |= 1u << bit;
+      }
+    }
+    records[local].bits[word] = mask;
+    if mask != 0u {
+      atomicOr(&source_has_page, 1u);
     }
   }
   workgroupBarrier();
-  if workgroupUniformLoad(&task_valid) == 0u { return; }
+  if lane == 0u {
+    has_supported_page = atomicLoad(&source_has_page);
+  }
+  if workgroupUniformLoad(&has_supported_page) == 0u { return; }
   let cluster_ref = source.refs[slot];
   let frame_instance = frame_instances[cluster_ref.instance_slot];
   let work = geometry_resolve_work(EEngineVisibilityKeyResolveResult(cluster_ref.instance_slot, cluster_ref.descriptor_slot, 0u, 1u, 0u), frame_instance);
   if lane == 0u {
     counts = vec2u(0u);
-    prepared.elements[local].counts = vec2u(0u);
-    prepared.elements[local].reserved = 0u;
-    if slot < status.source_count && vsm_source_hits_dirty(slot) {
+    if slot < status.source_count {
       if work.instance_slot >= arrayLength(&frame_instances) || work.material_slot_or_range >= arrayLength(&directory) {
         atomicOr(&status.failure, 1u);
       } else {
@@ -328,10 +349,16 @@ fn emit_triangles(@builtin(workgroup_id) group: vec3u, @builtin(local_invocation
       let area = (b.x - a.x) * (c.y - a.y) - (b.y - a.y) * (c.x - a.x);
       let bin = prepared[meshlet].raster_bin;
       if area != 0.0 && !(bin == 0u && area >= 0.0) {
-        for (var page = 0u; page < status.dirty_count; page++) {
-          if vsm_triangle_page(a.xy, b.xy, c.xy, vsm_page_rect(allocation.records[page])) {
-            atomicOr(&source_pages[page / 32u], 1u << (page % 32u));
-            hits++;
+        for (var word = 0u; word < (status.dirty_count + 31u) / 32u; word++) {
+          var pages = records[meshlet].bits[word];
+          while pages != 0u {
+            let bit = firstTrailingBit(pages);
+            pages &= pages - 1u;
+            let page = word * 32u + bit;
+            if vsm_triangle_page(a.xy, b.xy, c.xy, vsm_page_rect(allocation.records[page])) {
+              atomicOr(&source_pages[word], 1u << bit);
+              hits++;
+            }
           }
         }
       }
@@ -349,13 +376,16 @@ fn emit_triangles(@builtin(workgroup_id) group: vec3u, @builtin(local_invocation
   }
   if triangle == 127u {
     var record: VsmSourcePages;
+    var page_count = 0u;
     for (var word = 0u; word < ${pageWords}u; word++) {
-      record.bits[word] = atomicLoad(&source_pages[word]);
-      record.end += countOneBits(record.bits[word]);
+      let bits = atomicLoad(&source_pages[word]);
+      record.bits[word] = bits;
+      record.nonempty_pairs |= select(0u, 1u << (word >> 1u), bits != 0u);
+      page_count += countOneBits(bits);
     }
     records[meshlet] = record;
-    prepared[meshlet].reserved = record.end * count.y;
-    let candidates = record.end * count.y;
+    let candidates = page_count * count.y;
+    prepared[meshlet].reserved = candidates;
     let previous_candidates = atomicAdd(&status.candidate_incidences, candidates);
     if previous_candidates > 0xffffffffu - candidates { atomicAdd(&status.candidate_high, 1u); }
     let total = triangle_scan[triangle];

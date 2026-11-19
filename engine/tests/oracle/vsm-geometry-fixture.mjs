@@ -27,7 +27,7 @@ const identity = [1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1];
 
 // One fixture, two real feature profiles. This is not a benchmark or an image
 // golden: CPU barycentrics independently predict depth/alpha at atlas texels.
-export async function runVsmGeometryFixture(featureDevice) {
+export async function runVsmGeometryFixture(featureDevice, measure = false) {
   const adapter = await navigator.gpu.requestAdapter({ powerPreference: "high-performance" });
   check(adapter, "No baseline adapter");
   const baseline = await adapter.requestDevice({ requiredLimits: { maxStorageBuffersPerShaderStage: 16 } });
@@ -196,6 +196,8 @@ fn native_material_evaluate(base:u32,inputs:NativeMaterialInputs)->array<f32,1>{
       });
       const extent = 288,
         pitch = 72;
+      const query = measure && device === featureDevice ? device.createQuerySet({ type: "timestamp", count: 2 }) : null;
+      const timestampBuffer = query ? make(16, GPUBufferUsage.QUERY_RESOLVE | GPUBufferUsage.COPY_SRC) : null;
       const atlas = device.createTexture({
         size: [extent, extent],
         format: "depth32float",
@@ -215,7 +217,9 @@ fn native_material_evaluate(base:u32,inputs:NativeMaterialInputs)->array<f32,1>{
         GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST,
         new Uint8Array(packed)
       );
-      const allocWords = new Uint32Array([2, 2, 0, 7, 0, 0, 0, 7, 11, 0, 0, 0, 2, 3, 0, 7, 11, 0, 2, 0]);
+      const sparsePageCount = 2048;
+      const allocWords = new Uint32Array(4 + sparsePageCount * 8);
+      allocWords.set([2, 2, 0, 7, 0, 0, 0, 7, 11, 0, 0, 0, 2, 3, 0, 7, 11, 0, 2, 0]);
       const allocation = make(allocWords.byteLength, storage, allocWords),
         status = make(256, storage);
       const cameraWords = new Float32Array(64);
@@ -284,9 +288,12 @@ fn native_material_evaluate(base:u32,inputs:NativeMaterialInputs)->array<f32,1>{
           { binding: 1, resource: { buffer: allocation } }
         ]
       });
-      const begin = (command) =>
+      const begin = (command, capture = false) =>
         command.beginRenderPass({
           colorAttachments: [],
+          ...(capture && query ? { timestampWrites: {
+            querySet: query, beginningOfPassWriteIndex: 0, endOfPassWriteIndex: 1
+          } } : {}),
           depthStencilAttachment: { view: atlas.createView(), depthLoadOp: "load", depthStoreOp: "store" }
         });
       const run = async ({
@@ -302,7 +309,9 @@ fn native_material_evaluate(base:u32,inputs:NativeMaterialInputs)->array<f32,1>{
         mixedBins = false,
         noDirty = false,
         windows = 1,
-        disjoint = false
+        disjoint = false,
+        capture = false,
+        sparsePages = false
       } = {}) => {
         for (let slot = 0; slot < 6; slot++) {
           const base = slot * GPU_FRAME_INSTANCE_STRIDE / 4;
@@ -324,7 +333,7 @@ fn native_material_evaluate(base:u32,inputs:NativeMaterialInputs)->array<f32,1>{
           workWords.set([slot, 1], VIEW_GEOMETRY_CONTROL_BYTES / 4 + index * 2);
         }
         workWords.set([sourceCount, invalid ? 1 : 0, 7], 0);
-        allocWords[0] = allocWords[1] = noDirty ? 0 : 2;
+        allocWords[0] = allocWords[1] = noDirty ? 0 : sparsePages ? sparsePageCount : 2;
         device.queue.writeBuffer(allocation, 0, allocWords);
         payloadBytes.set(backface ? [0, 2, 1, 3, 5, 4] : [0, 1, 2, 3, 4, 5], 120);
         for (let vertex = 3; vertex < 6; vertex++) {
@@ -355,7 +364,7 @@ fn native_material_evaluate(base:u32,inputs:NativeMaterialInputs)->array<f32,1>{
           raster.encode(
             command,
             camera,
-            () => begin(command),
+            () => begin(command, capture),
             (pass, indirect) => {
               pass.setPipeline(clearPipeline);
               pass.setBindGroup(0, clearGroup);
@@ -367,6 +376,10 @@ fn native_material_evaluate(base:u32,inputs:NativeMaterialInputs)->array<f32,1>{
         if (abort) {
           command.abort();
         } else {
+          if (capture) {
+            check(query && timestampBuffer && raster.plan.chunkCount === 1 && windows === 1, "Expected one measured raster pass");
+            command.gpu_encoder.resolveQuerySet(query, 0, 2, timestampBuffer, 0);
+          }
           command.finish();
           await command.gpuDone;
         }
@@ -445,7 +458,9 @@ fn native_material_evaluate(base:u32,inputs:NativeMaterialInputs)->array<f32,1>{
             );
           }
         staging.unmap();
-        return statistics;
+        if (!capture) return statistics;
+        const ticks = new BigUint64Array(await read(timestampBuffer));
+        return { rasterMs: Number(ticks[1] - ticks[0]) / 1e6, incidences: statistics[9], candidates: statistics[12] };
       };
       try {
         await run();
@@ -528,6 +543,30 @@ fn native_material_evaluate(base:u32,inputs:NativeMaterialInputs)->array<f32,1>{
           }
         };
         await verifyBins();
+        const fixedRaster = [];
+        if (query) {
+          for (const disjoint of [false, true]) {
+            const workload = { triangles: 2, sourceCount: sourceCapacity, mixedBins: true, disjoint, capture: true };
+            await run(workload);
+            for (let sample = 0; sample < 24; sample++) {
+              fixedRaster.push({ disjoint, ...(await run(workload)) });
+            }
+          }
+        }
+        raster.destroy();
+        allocWords.copyWithin(4 + (sparsePageCount - 1) * 8, 12, 20);
+        for (let page = 1; page < sparsePageCount - 1; page++) {
+          allocWords.set([1024, 1, 0, 7, 9, 0, 1000, 1000], 4 + page * 8);
+        }
+        await prepareVsmGeometryProfile(graphics, publication, sparsePageCount);
+        raster = new VsmGeometryRaster(graphics, { ...previous.input, pageCapacity: sparsePageCount, maxBytes: 65536 });
+        words[VSM_CONTROL_WORD + 3] = sparsePageCount;
+        device.queue.writeBuffer(constants, 0, packed);
+        await run({ sparsePages: true });
+        await run({ sparsePages: true, mask: true, gradient: true });
+        words[VSM_CONTROL_WORD + 3] = 16;
+        device.queue.writeBuffer(constants, 0, packed);
+        allocWords.copyWithin(12, 4 + (sparsePageCount - 1) * 8, 4 + sparsePageCount * 8);
         raster.destroy();
         raster = new VsmGeometryRaster(graphics, {
           ...previous.input,
@@ -569,11 +608,13 @@ fn native_material_evaluate(base:u32,inputs:NativeMaterialInputs)->array<f32,1>{
           abortRetry: true,
           multipleRefWindows: true,
           sourcePageFalseCandidatesRejected: true,
-          invalidSource: true
+          invalidSource: true,
+          ...(query ? { fixedRaster } : {})
         });
       } finally {
         raster.destroy();
         bounds.destroy();
+        query?.destroy();
         resources.forEach((r) => r.destroy());
         graphics.destroy();
         await device.queue.onSubmittedWorkDone();
@@ -585,3 +626,5 @@ fn native_material_evaluate(base:u32,inputs:NativeMaterialInputs)->array<f32,1>{
   }
   return results;
 }
+
+export const runVsmRasterTimingGpu = (device) => runVsmGeometryFixture(device, true);

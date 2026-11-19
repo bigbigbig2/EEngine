@@ -61,6 +61,7 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
     return;
   }
   entry.reserved_0++;
+  entry.deferred_caster_depth = 0u;
   entry.flags &= ~6u;
   slot_meta.flags &= ~6u;
   slot_meta.reserved_0 = entry.reserved_0;

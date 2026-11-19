@@ -4005,7 +4005,7 @@ export class Renderer {
       command.diagnostics?.add(RendererMetric.VsmCasterRevision, world.casterRevision);
       if (vsmEnabled && firstWorldView) {
         world.depthBounds!.prepareFrame(
-          runtime.instanceCount,
+          this._graphics.gpu_scene.domain(runtime.instanceHandle).physicalSlots,
           command,
           vsmGeneration,
           streaming ?? undefined

@@ -47,7 +47,7 @@ verifies:
 
 ## 当前源码边界
 
-VSM内容变化与projection身份分开。`VsmGeneration`观察caster/source、GPU Scene提交与scene shading revisions；变更帧`VsmDepthBoundsPass`比较完整提交快照和asset source stamps，生成old/new affine AABB损伤，全部clip/mip/coarse按原pairing gutter交测试撤销局部ready，保留allocation及完整身份。Geometry upload/retire更新全部相关asset stamp，不依赖主视图可见性；MASK未知coverage保守损伤全部MASK。稳定帧不新增delta dispatch。完整caster depth域只扩不缩，扩大先撤销全部内容ready，不能复用旧reverse-depth编码。Sun/scene/device/extent/reset仍全失效；数量变化重建快照/all-dirty，abort不提交快照，旧buffer成功提交后fenced退休。局部正确性/成本出口见性能执行§6.2，不等于完整VSM R4验收。
+VSM内容变化与projection身份分开。`VsmGeneration`观察caster/source、GPU Scene提交与scene shading revisions；变更帧`VsmDepthBoundsPass`比较完整提交快照和asset source stamps，生成old/new affine AABB损伤，全部clip/mip/coarse按原pairing gutter交测试撤销局部ready，保留allocation及完整身份。Geometry upload/retire更新全部相关asset stamp，不依赖主视图可见性；MASK未知coverage保守损伤全部MASK。稳定帧不新增delta dispatch。完整caster depth域只扩不缩，扩大先撤销全部内容ready，不能复用旧reverse-depth编码。Sun/scene/device/projection/reset仍全失效。V6 M4 起，实例拓扑变化按 GPU Scene 的稳定物理 slot 对齐旧、新紧凑快照，移除实例仍传播旧包围盒，不仅因数量变化撤销全部页；每 Scene 仅首 View 生产。abort 不提交快照，旧 buffer 成功提交后经 fence 退休。[验证范围](../implementation/eengine-v6-m4-vt-vsm-locality-execution-2026-11.md)。
 
 核对日期：2026-11-18；主Visibility由 `ViewGeometryExecution`（`PackedVisibilityPass` 驱动）统一承担无帧几何副本的 GPU DAG 遍历、索引组包与可见性光栅，VSM 已按下文新 owner 切换。VisibilityKey 为 `rg32uint`（`(clusterRef, localPrimitive)`，平坦 `EEngineFrameInstanceRecord = 336B` 直接消费），CPU 不读取 visible/work 以控制本帧 GPU。
 

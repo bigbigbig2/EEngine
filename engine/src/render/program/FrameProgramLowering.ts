@@ -350,6 +350,9 @@ function compileSceneGraph(
           instances,
           activeSlots,
           instanceCount: bindings.runtime.instanceCount,
+          firstView: bindings.vsmFirstView,
+          deferReceiverDepth: !request.fog && !request.hasTransparency && !bindings.vsmAccumulateViews &&
+            (request.debugView === undefined || request.debugView === RenderDebugViewValue.None),
           contentVersion
         }))
       )

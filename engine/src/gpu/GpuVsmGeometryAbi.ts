@@ -90,7 +90,7 @@ struct VsmPreparedMeshlet {
   descriptor_slot: u32,
 }
 struct VsmSourcePages {
-  end: u32,
+  nonempty_pairs: u32,
   bits: array<u32, ${pageWords}>,
 }
 struct VsmSourceRange {

@@ -11,13 +11,13 @@ import { sourceIdentity, verifyTestBuild } from "../../../tools/test-build.mjs";
 import { layoutLedger } from "./layout.mjs";
 import { summarizeRun } from "./analyze.mjs";
 
-const root = resolve(import.meta.dirname, "../../..");
 const args = process.argv.slice(2);
 const option = (name, fallback) => args.find((x) => x.startsWith(`--${name}=`))?.slice(name.length + 3) ?? fallback;
+const root = resolve(option("workspace", resolve(import.meta.dirname, "../../..")));
 const scenes = {
-  bistro: { folder: "bistro-texture-compression", global: "bistroDemo", release: ".local/assets/bistro/release.json" },
-  sponza: { folder: "sponza", global: "sponzaDemo", release: ".local/assets/sponza/release.json" },
-  dungeon: { folder: "dungeon-warkarma-texture-compression", global: "dungeonDemo", release: ".local/assets/dungeon/release.json" }
+  bistro: { folder: "bistro-texture-compression", global: "bistroDemo", release: ".local/assets/bistro/release.json", route: "/assets/local-bistro/cooked/release.json" },
+  sponza: { folder: "sponza", global: "sponzaDemo", release: ".local/assets/sponza/release.json", route: "/integrated/sponza/assets/cooked/release.json" },
+  dungeon: { folder: "dungeon-warkarma-texture-compression", global: "dungeonDemo", release: ".local/assets/dungeon-playground/release.json", route: "/integrated/dungeon-warkarma-texture-compression/assets/playground-cooked/release.json" }
 };
 const scene = option("scene", "bistro");
 if (!(scene in scenes)) throw Error("Unknown scene");
@@ -29,6 +29,34 @@ const timeoutMs = Number(option("timeout-ms", "240000"));
 const repeats = Number(option("repeats", "1"));
 const coldRepeats = Number(option("cold-repeats", "1"));
 const port = Number(option("port", "4197"));
+const motion = option("motion", "static");
+if (!["static", "sweep", "round-trip"].includes(motion)) throw Error(`Unknown motion: ${motion}`);
+if (motion === "round-trip" && (scene !== "bistro" || frames !== 768 || repeats !== 1 || coldRepeats !== 1)) {
+  throw Error("Round trip requires one Bistro document and 768 capture frames");
+}
+const traceVtCopies = args.includes("--trace-vt-copies");
+const vtPoolMiB = option("vt-pool-mib", "");
+const vtPools = vtPoolMiB ? vtPoolMiB.split(",").map(Number) : null;
+if (vtPools && (motion !== "round-trip" || vtPools.length !== 3 || vtPools.some((value) => !Number.isSafeInteger(value) || value < 1))) {
+  throw Error("VT pressure requires a round trip and three positive atlas budgets in MiB (color,linear,scalar)");
+}
+const vsmHeaders = args.includes("--vsm-headers");
+const traceShadowPages = args.includes("--trace-shadow-pages");
+if (traceShadowPages && motion !== "round-trip") throw Error("Shadow page tracing requires the Bistro round trip");
+const geometryReplay = args.includes("--geometry-replay");
+const replayPath = option("replay-from", "");
+if ((geometryReplay && (scene !== "bistro" || motion !== "sweep" || !vsmHeaders || frames < 10 || frames > 128 || repeats !== 1 || coldRepeats !== 1)) || (replayPath && !geometryReplay)) {
+  throw Error("Geometry replay requires Bistro sweep, VSM headers, 10–128 frames, and one fresh document/window");
+}
+const replayReference = replayPath ? JSON.parse(await readFile(resolve(replayPath), "utf8")) : null;
+const vsmRepaint = args.includes("--vsm-repaint");
+if (vsmRepaint && (motion !== "static" || !vsmHeaders)) {
+  throw Error("VSM repaint requires static motion and --vsm-headers");
+}
+const sweepWarmup = Number(option("sweep-warmup", "0"));
+if (!Number.isSafeInteger(sweepWarmup) || sweepWarmup < 0 || (sweepWarmup && motion !== "sweep")) {
+  throw Error("Sweep warmup requires a nonnegative frame count and sweep motion");
+}
 for (const [name, value] of Object.entries({ frames, warmup, timeoutMs, repeats, coldRepeats, port })) {
   if (!Number.isSafeInteger(value) || value < 1) throw Error(`Invalid ${name}`);
 }
@@ -45,9 +73,9 @@ async function harnessIdentity() {
 }
 const raw = { schemaVersion: 1, harness: await harnessIdentity(), started: new Date().toISOString(), target, scene,
   policy: { frames, warmup, repeats, viewport: [1920, 1080], dpr: 1,
-    configuration: "existing example defaults; no camera/effect/SSE/asset overrides",
+    configuration: "existing effect/SSE/asset defaults; camera follows explicit motion policy",
     cache: "isolated fresh Chrome profile; OS/HTTP/driver cache not cleared",
-    motion: "default static camera only; movement matrix pending", normalThenTimestamp: true },
+    motion, sweepWarmup, normalThenTimestamp: !geometryReplay && motion !== "round-trip", traceVtCopies, vsmHeaders, traceShadowPages, vsmRepaint, geometryReplay, vtPools },
   source: { head: git("rev-parse", "HEAD").trim(), branch: git("branch", "--show-current").trim(),
     status: git("status", "--porcelain=v1", "--untracked-files=all"), remote: git("remote", "-v"),
     tracking: git("rev-list", "--left-right", "--count", "HEAD...origin/master"),
@@ -55,6 +83,9 @@ const raw = { schemaVersion: 1, harness: await harnessIdentity(), started: new D
     diffSha256: sha(git("diff", "HEAD", "--binary")), sourceSha256: await sourceIdentity(root) },
   machine: { cpu: os.cpus()[0]?.model, logicalProcessors: os.cpus().length, ramBytes: os.totalmem(),
     os: os.version(), release: os.release(), arch: os.arch() }, windows: [], errors: [], polls: [], processSamples: [] };
+if ((motion !== "static" || vsmRepaint) && sha(await readFile(resolve(root, "validation/labs/architecture-reconstruction/host.mjs"))) !== raw.harness["host.mjs"]) {
+  throw Error("Compared workspaces must serve the identical validation host");
+}
 try {
   raw.machine.nvidia = execFileSync("nvidia-smi", ["--query-gpu=name,driver_version,memory.total,memory.used,temperature.gpu,utilization.gpu", "--format=csv,noheader"], { encoding: "utf8", windowsHide: true });
 } catch (e) { raw.machine.nvidiaUnavailable = String(e); }
@@ -74,12 +105,76 @@ const save = async () => {
 };
 try {
   server = await createServer({ configFile: resolve(root, `examples/integrated/${spec.folder}/vite.config.ts`),
+    plugins: vtPools ? [{ name: "validation-bistro-vt-pools", enforce: "pre", transform(code, id) {
+      if (id.split("?")[0] !== resolve(root, `examples/integrated/${spec.folder}/main.ts`).replaceAll("\\", "/")) return;
+      const entry = "renderer = new Renderer({";
+      if (code.split(entry).length !== 2) throw Error("Bistro Renderer construction changed");
+      const [colorBytes, linearBytes, scalarBytes] = vtPools.map((value) => value * 1024 ** 2);
+      return code.replace(entry, `${entry}\n    virtualTextures: ${JSON.stringify({ colorBytes, linearBytes, scalarBytes })},`);
+    } }] : [],
     clearScreen: false, server: { hmr: false, host: "127.0.0.1", port, strictPort: true,
       fs: { allow: [root] } } });
   await server.listen();
   chrome = await launchChrome({ chromium, executablePath: option("chrome", "C:/Program Files/Google/Chrome/Application/chrome.exe"),
     headless: true, extraArgs: ["--force-device-scale-factor=1"] });
   const page = chrome.page;
+  if (traceVtCopies) {
+    await page.addInitScript(() => {
+      const copy = GPUCommandEncoder.prototype.copyBufferToTexture;
+      const finish = GPUCommandEncoder.prototype.finish;
+      const pending = new WeakMap();
+      const totals = Object.create(null);
+      GPUCommandEncoder.prototype.copyBufferToTexture = function (source, destination, size) {
+        copy.call(this, source, destination, size);
+        const texture = destination.texture;
+        const origin = destination.origin;
+        if (!/^VT\/.+ atlas$/u.test(texture.label) || !Array.isArray(origin) || !Array.isArray(size) ||
+            size[0] < 144 || size[0] % 144 !== 0 || size[1] !== 144 || size[2] !== 1) return;
+        let pages = pending.get(this);
+        if (!pages) pending.set(this, pages = []);
+        pages.push({ texture, origin: [...origin], count: size[0] / 144, pitch: source.bytesPerRow, rows: source.rowsPerImage });
+      };
+      GPUCommandEncoder.prototype.finish = function (descriptor) {
+        const commands = finish.call(this, descriptor);
+        const pages = pending.get(this);
+        if (!pages) return commands;
+        pending.delete(this);
+        const rows = new Map();
+        for (const page of pages) {
+          let textureRows = rows.get(page.texture);
+          if (!textureRows) rows.set(page.texture, textureRows = new Map());
+          const row = `${page.origin[1]}/${page.origin[2]}`;
+          let members = textureRows.get(row);
+          if (!members) textureRows.set(row, members = []);
+          members.push(page);
+        }
+        for (const [texture, textureRows] of rows) {
+          const format = texture.format;
+          const unpadded = format === "r8unorm" ? 144 : format === "bc4-r-unorm" ? 288 : 576;
+          const summary = totals[format] ??= { pages: 0, copies: 0, runs: 0, stagedBytes: 0, mergedBytes: 0, runLengths: {} };
+          for (const members of textureRows.values()) {
+            members.sort((left, right) => left.origin[0] - right.origin[0]);
+            for (let first = 0; first < members.length;) {
+              let end = first + 1;
+              let count = members[first].count;
+              while (end < members.length && members[end].origin[0] === members[first].origin[0] + count * 144) {
+                count += members[end++].count;
+              }
+              summary.pages += count;
+              summary.copies += end - first;
+              summary.runs++;
+              summary.runLengths[count] = (summary.runLengths[count] ?? 0) + 1;
+              for (let index = first; index < end; index++) summary.stagedBytes += members[index].pitch * members[index].rows;
+              summary.mergedBytes += Math.ceil(count * unpadded / 256) * 256 * members[first].rows;
+              first = end;
+            }
+          }
+        }
+        return commands;
+      };
+      window.readVtCopyTrace = () => totals;
+    });
+  }
   await page.setViewportSize({ width: 1920, height: 1080 });
   page.setDefaultTimeout(timeoutMs);
   const cdp = await chrome.browser.newBrowserCDPSession();
@@ -159,7 +254,22 @@ try {
       await page.waitForTimeout(1000);
     }
     if (!existsSync(resolve(root, spec.release))) throw Error("Scene manifest missing; no cook/repack allowed");
+    const manifest = await readFile(resolve(root, spec.release));
+    const releaseId = JSON.parse(manifest).releaseId;
+    if (!/^[a-f0-9]{64}$/u.test(releaseId) || option("release-id", releaseId) !== releaseId) {
+      throw Error(`Unexpected scene release: ${releaseId}`);
+    }
+    const releaseResponse = page.waitForResponse((response) => new URL(response.url()).pathname === spec.route);
+    void releaseResponse.catch(() => {});
     await page.goto(`http://127.0.0.1:${port}/integrated/${spec.folder}/?performanceCapture=1`, { waitUntil: "domcontentloaded" });
+    const served = await releaseResponse;
+    if (!served.ok() || sha(await served.body()) !== sha(manifest)) {
+      throw Error(`Browser scene manifest does not match ${spec.release}`);
+    }
+    (raw.sceneReleases ??= []).push({ cold, releaseId, manifestSha256: sha(manifest), route: spec.route });
+    if (replayReference && (replayReference.frames !== frames || replayReference.releaseId !== releaseId || replayReference.manifestSha256 !== sha(manifest))) {
+      throw Error("Reference uses a different frame count or asset release");
+    }
     const deadline = Date.now() + timeoutMs;
     let startFrame = null;
     while (Date.now() < deadline) {
@@ -180,8 +290,14 @@ try {
       await page.waitForTimeout(2000);
     }
     if (Date.now() >= deadline) throw Error("Startup/warmup timeout; no complete baseline");
+    if (traceVtCopies) {
+      (raw.vtCopyTrace ??= []).push(await page.evaluate(() => window.readVtCopyTrace()));
+      if (Object.keys(raw.vtCopyTrace.at(-1)).length === 0) throw Error("Cold workload recorded no finished VT atlas copies");
+    }
     const moduleUrl = `/@fs/${root.replaceAll("\\", "/")}/validation/labs/architecture-reconstruction/host.mjs`;
-    await page.evaluate(async (url) => { window.phase0Ledger = (await import(url)).installLedger(); }, moduleUrl);
+    await page.evaluate(async ({ url, motion, scene, vsmHeaders, vsmRepaint, traceShadowPages }) => {
+      window.phase0Ledger = (await import(url)).installLedger(motion === "sweep" ? scene : null, vsmHeaders, vsmRepaint, motion === "round-trip", traceShadowPages);
+    }, { url: moduleUrl, motion, scene, vsmHeaders, vsmRepaint, traceShadowPages });
     ledger = true;
     raw.runtimeProbe = await page.evaluate(() => {
       const r = window.rendererDevTools.inspectRenderer();
@@ -189,8 +305,19 @@ try {
         .filter((k) => typeof r.device.limits[k] === "number").map((k) => [k, r.device.limits[k]]));
       return { adapter: r.adapter_info, features: [...r.device.features], limits, initial: window.phase0Ledger.detail() };
     });
+    if (sweepWarmup) {
+      const warm = await page.evaluate(async ({ frames, timeoutMs }) =>
+        window.phase0Ledger.run("normal", frames, timeoutMs), { frames: sweepWarmup, timeoutMs });
+      (raw.motionWarmup ??= []).push({ motion: warm.motion, complete: warm.complete, failure: warm.failure,
+        before: warm.before.report.load?.refinement, after: warm.after.report.load?.refinement });
+      if (!warm.complete || !(warm.motion?.maxDisplacement > 0.1)) throw Error(warm.failure ?? "Missing sweep warmup");
+    }
+    if (geometryReplay) {
+      await page.evaluate(({ frames, reference }) => window.phase0Ledger.replayGeometry(frames, reference),
+        { frames, reference: replayReference });
+    }
     for (let repeat = 0; repeat < repeats; repeat++) {
-      for (const kind of ["normal", "timestamp"]) {
+      for (const kind of geometryReplay || motion === "round-trip" ? ["timestamp"] : ["normal", "timestamp"]) {
         console.log(JSON.stringify({ stage: "window", repeat, kind, frames }));
         let remaining = frames;
         let chunk = 0;
@@ -204,6 +331,26 @@ try {
           remaining -= count;
           await save();
           if (!result.complete) throw Error(result.failure ?? "Incomplete diagnostic window");
+          if (motion === "round-trip" && (result.intervals.length !== count || result.intervals.some((frame) => !frame.complete))) {
+            throw Error("Round trip did not capture every frame in a timestamp window");
+          }
+          if (motion === "sweep" && !(result.motion?.maxDisplacement > (geometryReplay ? 0.02 : 0.1))) {
+            throw Error("Sweep did not advance the submitted camera");
+          }
+          if (geometryReplay) {
+            const replay = result.geometryReplay;
+            if (replay.changes.length !== count || replay.raster.length !== count || result.intervals.length !== count ||
+                result.intervals.some((frame) => !frame.complete) ||
+                !replay.changes.some((step) => step.some(({ publish }) => publish.length)) ||
+                !replay.changes.some((step) => step.some(({ evict }) => evict.length))) {
+              throw Error("Replay requires complete timestamp/raster records and successful VG publication and retirement");
+            }
+            if (replayReference && (JSON.stringify(replay.changes) !== JSON.stringify(replayReference.changes) ||
+                JSON.stringify(replay.final) !== JSON.stringify(replayReference.final))) {
+              throw Error("Committed replay differs from the reference sequence");
+            }
+            await writeFile(resolve(output, "geometry-replay.json"), JSON.stringify({ frames, releaseId, manifestSha256: sha(manifest), ...replay }, null, 2));
+          }
         }
         const processes = await cdp.send("SystemInfo.getProcessInfo");
         const telemetry = { at: Date.now(), processes };
@@ -217,6 +364,38 @@ try {
         } catch (e) { telemetry.unavailable = String(e); }
         raw.processSamples.push(telemetry);
         await save();
+      }
+    }
+    if (motion === "round-trip") {
+      const samples = raw.windows.flatMap((window) => window.route);
+      const first = samples[0], returned = samples.find((sample) => sample.step === 512);
+      if (!first || !returned || returned.position.some((value, axis) => Math.abs(value - first.position[axis]) > 1e-5) ||
+          !samples.some((sample) => Math.hypot(...sample.position.map((value, axis) => value - first.position[axis])) > 20)) {
+        throw Error("Round trip did not traverse the authored path and return home");
+      }
+      if (samples.length !== frames || samples.some((sample, step) => sample.step !== step || sample.frame !== first.frame + step)) {
+        throw Error("Round trip has missing submitted frames");
+      }
+      const final = samples.at(-1);
+      const returnFeedback = samples.find((sample) => sample.observedFrame >= returned.frame);
+      const atHomeMip = (sample) => sample.missing === 0 && sample.demand > 0 && sample.used === sample.demand &&
+        sample.targetMip.every((value, index) => value === first.targetMip[index] && value === sample.actualMip[index]);
+      const returnMissing = samples.findLast((sample) => sample.observedFrame >= returned.frame && !atHomeMip(sample));
+      const converged = samples.find((sample) => sample.observedFrame >= returned.frame &&
+        sample.step > (returnMissing?.step ?? -1) && sample.observedFrame < final.observedFrame && atHomeMip(sample));
+      const excludedPauses = raw.windows.slice(1).map((window) => Math.max(0, window.started - samples[window.route[0].step - 1].at));
+      const returnMs = converged ? converged.at - returned.at - excludedPauses.slice(4, Math.floor(converged.step / 128)).reduce((sum, pause) => sum + pause, 0) : null;
+      const cold = raw.runtimeProbe.initial.report;
+      raw.roundTrip = { first, returned, final, returnFeedback, converged, returnFrames: converged ? converged.step - returned.step : null,
+        returnMs, returnWallMs: converged ? converged.at - returned.at : null, excludedPauses,
+        cold: { fullQualityMs: cold.load.fullQualityMs, sceneSubmissionsAtSample: cold.load.startupSubmissions.frames,
+          demand: cold.texture.virtual.demand },
+        firstMissing: samples.find((sample) => sample.missing > 0) ?? null,
+        firstEviction: samples.find((sample) => sample.evictions > first.evictions) ?? null,
+        evictions: final.evictions - first.evictions, reloads: final.reloads - first.reloads };
+      if (traceVtCopies) raw.roundTrip.atlasCopies = await page.evaluate(() => window.readVtCopyTrace());
+      if (traceShadowPages && raw.windows.some((window) => !window.shadowPageTrace?.frames.length || window.shadowPageTrace.errors.length)) {
+        throw Error("Shadow page trace failed or supplied no observations");
       }
     }
     await page.screenshot({ path: resolve(output, `scene-${cold}.png`) });
@@ -233,6 +412,10 @@ try {
       resources: window.phase0Accounting.snapshot(true),
       events: window.phase0Accounting.endRecording() }), spec.global);
     (raw.teardowns ??= []).push({ cold, ...raw.teardown });
+    if (vtPools && (!raw.roundTrip?.converged || raw.roundTrip.evictions <= 0 || raw.roundTrip.reloads <= 0 ||
+        raw.roundTrip.final.reloads <= raw.roundTrip.returned.reloads || raw.teardown.resources.liveBytes !== 0 || raw.errors.length > 0)) {
+      throw Error("Bistro pressure requires real eviction, reload after return, confirmed target mip and clean teardown");
+    }
     await save();
     }
   }

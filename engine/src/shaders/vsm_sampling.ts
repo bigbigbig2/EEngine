@@ -104,6 +104,7 @@ struct VsmPageQuery {
   level: u32,
   status: u32,
   target_status: u32,
+  spatial_flags: u32,
 };
 
 struct VsmFilterContext {
@@ -138,23 +139,23 @@ fn vsm_lookup(level: u32, light_xy: vec2f, mip: u32) -> VsmPageQuery {
   let clip = vsm_constants.clip_origin_extent[level];
   let world = vsm_world_page(light_xy, clip, mip, pages);
   if (!vsm_world_in_window(world, clip, mip, pages)) {
-    return VsmPageQuery(vsm_zero_entry(), level, VSM_QUERY_OUTSIDE, VSM_QUERY_OUTSIDE);
+    return VsmPageQuery(vsm_zero_entry(), level, VSM_QUERY_OUTSIDE, VSM_QUERY_OUTSIDE, 0u);
   }
   let index = vsm_sampling_index(level, mip, world, pages);
   if (index >= ${count}) {
-    return VsmPageQuery(vsm_zero_entry(), level, VSM_QUERY_MISSING, VSM_QUERY_MISSING);
+    return VsmPageQuery(vsm_zero_entry(), level, VSM_QUERY_MISSING, VSM_QUERY_MISSING, 0u);
   }
   let descriptor = ${descriptor};
   let entry = VsmPageEntry(descriptor.slot_x, descriptor.slot_y, mip, 0u,
-    0u, 0u, 0u, 0u, 0, 0, 0u, descriptor.reserved);
+    0u, 0u, 0u, 0u, 0, 0, 0u, 0u);
   let empty = (descriptor.reserved & ${VSM_SPATIAL_VALID | VSM_SPATIAL_EMPTY_FILTER}u) == ${VSM_SPATIAL_VALID | VSM_SPATIAL_EMPTY_FILTER}u;
   let status = select(descriptor.status, VSM_QUERY_EMPTY, empty);
-  return VsmPageQuery(entry, level, status, status);
+  return VsmPageQuery(entry, level, status, status, descriptor.reserved);
 }
 
 fn vsm_lookup_tap(query: VsmPageQuery, light_xy: vec2f) -> VsmPageQuery {
   let direct = vsm_lookup(query.level, light_xy, query.entry.mip);
-  if ((direct.entry.reserved_2 & ${VSM_SPATIAL_VALID | VSM_SPATIAL_EMPTY_DEPTH}u) == ${VSM_SPATIAL_VALID | VSM_SPATIAL_EMPTY_DEPTH}u) { return direct; }
+  if ((direct.spatial_flags & ${VSM_SPATIAL_VALID | VSM_SPATIAL_EMPTY_DEPTH}u) == ${VSM_SPATIAL_VALID | VSM_SPATIAL_EMPTY_DEPTH}u) { return direct; }
   if (direct.status == VSM_QUERY_FINE || direct.status == VSM_QUERY_COARSE) { return direct; }
   for (var level = query.level; level < vsm_constants.control.x; level++) {
     let coarse = vsm_lookup(level, light_xy, 5u);
@@ -166,7 +167,7 @@ fn vsm_lookup_tap(query: VsmPageQuery, light_xy: vec2f) -> VsmPageQuery {
 fn vsm_query_directional(light_xy: vec2f, distance: f32) -> VsmPageQuery {
   let selected = vsm_clip_level(distance);
   if (selected == VSM_INVALID_SLOT) {
-    return VsmPageQuery(vsm_zero_entry(), 0u, VSM_QUERY_OUTSIDE, VSM_QUERY_OUTSIDE);
+    return VsmPageQuery(vsm_zero_entry(), 0u, VSM_QUERY_OUTSIDE, VSM_QUERY_OUTSIDE, 0u);
   }
   let fine = vsm_lookup(selected, light_xy, 0u);
   if (fine.status == VSM_QUERY_FINE || fine.status == VSM_QUERY_EMPTY) {
@@ -257,7 +258,7 @@ fn vsm_sample_depth_offset(query: VsmPageQuery, light_xy: vec2f, offset_texels: 
   let world_texel = vsm_filter_context.world_texel;
   let tap_light = light_xy + offset_texels * world_texel;
   let cross_query = vsm_lookup_tap(query, tap_light);
-  if ((cross_query.entry.reserved_2 & ${VSM_SPATIAL_VALID | VSM_SPATIAL_EMPTY_DEPTH}u) == ${VSM_SPATIAL_VALID | VSM_SPATIAL_EMPTY_DEPTH}u) { return 0.0; }
+  if ((cross_query.spatial_flags & ${VSM_SPATIAL_VALID | VSM_SPATIAL_EMPTY_DEPTH}u) == ${VSM_SPATIAL_VALID | VSM_SPATIAL_EMPTY_DEPTH}u) { return 0.0; }
   if (cross_query.status != VSM_QUERY_FINE && cross_query.status != VSM_QUERY_COARSE) {
     vsm_sampling_complete = false;
     return 0.0;
@@ -302,7 +303,7 @@ fn vsm_bilinear_tap(query: VsmPageQuery, light_xy: vec2f, tap_texels: vec2f,
     let offset = tap_texels - receiver;
     let tap_light = light_xy + offset * vsm_filter_context.world_texel;
     let target_query = vsm_lookup_tap(query, tap_light);
-    if ((target_query.entry.reserved_2 & ${VSM_SPATIAL_VALID | VSM_SPATIAL_EMPTY_FILTER}u) == ${VSM_SPATIAL_VALID | VSM_SPATIAL_EMPTY_FILTER}u) { return 1.0; }
+    if ((target_query.spatial_flags & ${VSM_SPATIAL_VALID | VSM_SPATIAL_EMPTY_FILTER}u) == ${VSM_SPATIAL_VALID | VSM_SPATIAL_EMPTY_FILTER}u) { return 1.0; }
     if (target_query.status == VSM_QUERY_FINE || target_query.status == VSM_QUERY_COARSE) {
       let target_receiver = vsm_page_local_uv(tap_light, target_query.level, target_query.entry.mip) * f32(size);
       let target_point = target_receiver - vec2f(0.5);
@@ -506,7 +507,7 @@ fn vsm_bilinear_depth(query: VsmPageQuery, light_xy: vec2f, offset: vec2f) -> f3
     let tap_light = light_xy + offset * vsm_filter_context.world_texel;
     let cross = vsm_lookup_tap(query, tap_light);
     let outside_source = any(lower >= vec2f(f32(size) + border)) || any(lower + vec2f(1.0) < vec2f(-border));
-    if (outside_source && (cross.entry.reserved_2 & ${VSM_SPATIAL_VALID | VSM_SPATIAL_EMPTY_FILTER}u) == ${VSM_SPATIAL_VALID | VSM_SPATIAL_EMPTY_FILTER}u) { return 0.0; }
+    if (outside_source && (cross.spatial_flags & ${VSM_SPATIAL_VALID | VSM_SPATIAL_EMPTY_FILTER}u) == ${VSM_SPATIAL_VALID | VSM_SPATIAL_EMPTY_FILTER}u) { return 0.0; }
     if (outside_source && (cross.status == VSM_QUERY_FINE || cross.status == VSM_QUERY_COARSE)) {
       let target_point = vsm_page_local_uv(tap_light, cross.level, cross.entry.mip) * f32(size) - vec2f(0.5);
       if (all(target_point >= vec2f(0.0)) && all(target_point <= vec2f(f32(size) - 2.0))) {
