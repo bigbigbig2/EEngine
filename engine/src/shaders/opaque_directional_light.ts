@@ -217,7 +217,7 @@ fn main(
     irradiance = atmosphere_sun_irradiance(position, native_physical_sun, solar_transmittance, solar_sampler);
     ${clouds ? "irradiance *= cloud_solar_world(position);" : ""}
   }
-  textureStore(output, vec2i(pixel), vec4f(irradiance, shadow));
+  textureStore(output, vec2i(pixel), vec4f(clamp(irradiance, vec3f(-65504.0), vec3f(65504.0)), shadow));
 }
 `;
 }

@@ -26,7 +26,7 @@ verifies:
 
 # EEngine V6 性能重构：模块 M2（NativeSurface 着色减压、紧凑方向光/VSM 快路径与 VT 采样优化）技术设计
 
-> 下文保留设计时的候选与成本推算，不等同于交接版实现。关键取舍：方向光用实例旗标而非新增 publication 绑定（保持 8 个 Storage Buffer）；VSM 页内条件是 `border >= 4`；仅 dense 无背景路径内联 HDR 初始化，compact/空路由保留清理；SSSR 仅跳过无有效 lobe 的 `response` + `baseline.xy` 写入，不删 guide；NPOT 内部路径保留四次 `textureLoad` 和 f32 插值，只去掉内部寻址，整数/末级 LOD 省另一层。范围、测量和剩余问题以 [M2 执行记录](../implementation/eengine-v6-m2-native-surface-directional-vt-execution-2026-11.md) 与当前源码为准。
+> 下文的候选和成本推算不是实测。生产取舍：方向光用实例旗标（8 个 Storage Buffer），保持半精度产品并在写入前对超范围辐照度饱和；VSM 页内门槛为 `border >= 4`，保留 Q1 五点早退，远景四点仅在无级联混合时使用；仅 dense 无背景路径内联 HDR 初始化，compact/空路由保留清理；SSSR 不删 guide。VT 非时域远景数据用最近 Mip，避免整数边界回跳。填充 BC 的非覆盖材质内部使用单次硬件双线性（Q1 固定功能舍入），精确覆盖、边界及受限采样保留原语义。以 [M2 执行记录](../implementation/eengine-v6-m2-native-surface-directional-vt-execution-2026-11.md) 与当前源码为准。
 
 ## 1. 背景、实测热点证据与模块边界
 
@@ -101,7 +101,7 @@ verifies:
    - **`8×8` Workgroup 代表图元广播**：使用 `wg_keys: array<vec2u, 64>` + `wg_mixed: atomic<u32>` 检测整块 `8×8` Tile 是否命中同一有效 `(clusterRef, primitive)`；命中时仅由 `lane 0` 执行一次实例/几何页加载与平面计算，经 `wg_plane: vec4f` + `wg_flags: u32` 广播给全部 64 线程。
 3. **VSM `vsm_sampling.ts` 页内无分支快路径与 5→9 / 远景 4-Tap 分级滤波**：
    - **`Q0` 页内无分支提权**：当 `vsm_constants.dimensions.z >= 3u`（生产固定 `VSM_BORDER = 4`）时，`receiver` 位于 `[0, size)` 保证 Castano 9-Tap 全部采样点严格落在 `[-3, size + 2)` 页边框内；在循环外走纯内联 `textureGather` 快路径，彻底剥离循环内 65 行跨页回退分支。
-   - **`Q1` 近景（`query.level < 2u`）5-Tap X 型极值早退**：按完全相同的 Castano 9-Tap 偏移与权重，先求值中心 `(1, 1)` 与四角 `(0, 0), (2, 0), (0, 2), (2, 2)` 共 5 个 `textureGather`（覆盖完整 `6×6` 纹素外框与中心）：
+   - **`Q1` 近景及过渡端点 5-Tap X 型极值早退**：按完全相同的 Castano 9-Tap 偏移与权重，先求值中心 `(1, 1)` 与四角 `(0, 0), (2, 0), (0, 2), (2, 2)` 共 5 个 `textureGather`。这是有意保留的近似：未采到的四边可能含细小的阴影或亮缝，五点一致不是全核一致证明。
      - 若 5 个 Tap 全部等于 `0.0`（纯本影）或全部等于 `1.0`（纯受光），直接返回 `0.0` 或 `1.0`（省去剩余 4 次 Gather，削减 `44.4%` 纹理抓取）；
      - 若存在半影过渡，直接累加剩余 4 个十字边 Tap `(1, 0), (0, 1), (2, 1), (1, 2)` 并乘 `1 / 144`——在 100% 半影最坏情形下总 Gather 数仍严格为 `5 + 4 = 9`（**零探测浪费**），且半影平滑度与原 9-Tap 完全一致。
    - **`Q1` 中远景（`query.level >= 2u` 且非跨级联混合区）Castano 4-Tap 核**：远景级联纹素投影已小于或接近单屏幕像素，切换为同源 Castano `FilterSize = 3` 精确移位 4-Gather Tent 核（`uw0 = 3 - 2s, uw1 = 1 + 2s`, `u0 = (2 - s)/uw0 - 1, u1 = s/uw1 + 1`，归一化因子 `1 / 16`），Gather 数量直接由 `9` 降至 `4`（`-55.6%`）。`point` 与 `soft-pcss` 模式保持各自算法语义不变（`soft-pcss` 同样受益于页内边界快速判定：当 `abs(receiver - center) + filter_radius <= size/2 + border - 2` 时全螺旋落在单页内）。

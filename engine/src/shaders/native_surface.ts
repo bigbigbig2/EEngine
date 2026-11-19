@@ -126,6 +126,26 @@ export function nativeSurfaceMaterialGraph(
   if (transparent) {
     consumed.add("alpha");
   }
+  const isLiteral = (name: string, expected: readonly number[]): boolean => {
+    const refs = graph.outputs[name];
+    return refs?.length === expected.length && refs.every((ref, channel) => {
+      const instruction = graph.instructions[ref]!;
+      return instruction.kind === "constant" && instruction.value === expected[channel];
+    });
+  };
+  if (isLiteral("normalTS", [0, 0, 1])) {
+    consumed.delete("normalTS");
+    consumed.delete("normalTSValidity");
+  }
+  if (isLiteral("coatWeight", [0])) {
+    consumed.delete("coatWeight");
+    consumed.delete("coatRoughness");
+    consumed.delete("coatNormalTS");
+    consumed.delete("coatNormalTSValidity");
+  } else if (isLiteral("coatNormalTS", [0, 0, 1])) {
+    consumed.delete("coatNormalTS");
+    consumed.delete("coatNormalTSValidity");
+  }
   const selected = selectAppearanceProductProgram(
     graph,
     Object.fromEntries(Object.entries(graph.outputs).filter(([name]) => consumed.has(name)))

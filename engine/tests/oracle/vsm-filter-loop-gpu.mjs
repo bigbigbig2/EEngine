@@ -246,9 +246,9 @@ struct Input { point:vec4f, gradient:vec4f, }
   let input=inputs[id.x]; let light=input.point.xy; let reference=input.point.z;
   let query=vsm_lookup(0u,light,0u); let receiver=fract(light/8.0)*8.0;
   vsm_prepare_filter_context(query,light);
-  output[id.x]=vec4f(vsm_sample_castano_thirteen(query,light,reference,input.gradient.xy),
+  output[id.x]=vec4f(vsm_sample_castano_thirteen(query,light,reference,input.gradient.xy,false),
     vsm_bilinear_tap(query,light,receiver+vec2f(5.25,-4.75),receiver,reference,input.gradient.xy),
-    vsm_sample_query(query,light,vec3f(input.gradient.xy,1),reference,0,vec2f(0),vsm_constants.control.w!=0u),0);
+    vsm_sample_query(query,light,vec3f(input.gradient.xy,1),reference,0,vec2f(0),vsm_constants.control.w!=0u,false),0);
 }`;
     const module = device.createShaderModule({ code: source });
     const pipeline = await device.createComputePipelineAsync({
@@ -444,7 +444,7 @@ ${VSM_SAMPLING_WGSL}
 @group(0) @binding(5) var<storage,read_write> output: array<vec4f>;
 @compute @workgroup_size(1) fn main() {
   let query = vsm_lookup(0u,vec2f(0.0),0u);
-  output[0] = vec4f(f32(query.status),vsm_sample_query(query,vec2f(0),vec3f(0,1,0),0.5,0,vec2f(0),false),0,0);
+  output[0] = vec4f(f32(query.status),vsm_sample_query(query,vec2f(0),vec3f(0,1,0),0.5,0,vec2f(0),false,false),0,0);
 }` });
     coarseDescriptors.set([0, 0, 2, 7], 0);
     device.queue.writeBuffer(coarseDirectory, 0, coarseDescriptors);

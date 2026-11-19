@@ -102,6 +102,7 @@ fn main(@builtin(global_invocation_id) id: vec3u, @builtin(local_invocation_inde
     // Slot 0 (mip 0): pure green [0, 255, 0, 255]; Slot 1 (mip 1): pure blue [0, 0, 255, 255].
     device.queue.writeTexture({ texture: atlas, origin: [0, 0] }, fillPage([0, 255, 0, 255]), { bytesPerRow: 576 }, [144, 144]);
     device.queue.writeTexture({ texture: atlas, origin: [144, 0] }, fillPage([0, 0, 255, 255]), { bytesPerRow: 576 }, [144, 144]);
+    device.queue.writeTexture({ texture: atlas, origin: [288, 0] }, fillPage([255, 0, 0, 255]), { bytesPerRow: 576 }, [144, 144]);
     const table = makeTexture({
       size: [1024, 1],
       format: "rg32uint",
@@ -114,13 +115,17 @@ fn main(@builtin(global_invocation_id) id: vec3u, @builtin(local_invocation_inde
     tableEntries[33] = 1 | (1 << 24);
     tableEntries[40] = 1;
     tableEntries[41] = 1 | (2 << 24);
+    tableEntries[42] = 1;
+    tableEntries[43] = 1 | (3 << 24);
+    tableEntries[44] = 2;
+    tableEntries[45] = 1 | (4 << 24);
     device.queue.writeTexture({ texture: table }, tableEntries, { bytesPerRow: 8192 }, [1024, 1]);
 
-    const mipConstants = new Float32Array(16);
-    for (let mip = 0; mip < 4; mip++) {
-      mipConstants.set([512 >> mip, 512 >> mip, mip === 0 ? 0 : mip === 1 ? 16 : 20, 0], mip * 4);
+    const mipConstants = new Float32Array(20);
+    for (const [mip, base] of [0, 16, 20, 21, 22].entries()) {
+      mipConstants.set([512 >> mip, 512 >> mip, base, 0], mip * 4);
     }
-    const constBuf = makeBuffer(64, GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST);
+    const constBuf = makeBuffer(mipConstants.byteLength, GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST);
     device.queue.writeBuffer(constBuf, 0, mipConstants);
     const settingsBuf = makeBuffer(48, GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST);
     const outBuf = makeBuffer(32, GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_SRC);
@@ -145,8 +150,8 @@ fn main() {
   native_vt_pixel = vec2u(13u, 29u);
   let d = settings.delta.x;
   let coord = native_vt_coord(vec2f(512.0, 512.0), 0u, vec2f(0.1, 0.2), vec2f(d, 0.0), vec2f(0.0, d));
-  out_colors[0] = native_vt_sample_color_coord(page_table, atlas, filtering, 0u, 0u, 4u, 2u, true, 1.0, coord);
-  out_colors[1] = native_vt_sample_data_coord(page_table, atlas, filtering, 0u, 0u, 4u, 2u, true, 1.0, coord);
+  out_colors[0] = native_vt_sample_color_coord(page_table, atlas, filtering, 0u, 0u, 5u, 2u, true, 1.0, coord);
+  out_colors[1] = native_vt_sample_data_coord(page_table, atlas, filtering, 0u, 0u, 5u, 2u, true, 1.0, coord);
 }`
     });
     const samplePipeline = await device.createComputePipelineAsync({
@@ -170,14 +175,10 @@ fn main() {
       ]
     });
 
-    // Lambda = 0.5 -> delta = sqrt(2) / 512
-    const delta = Math.SQRT2 / 512;
-    let dataGreenSum = 0;
-    let dataBlueSum = 0;
-    for (let frame = 0; frame < 16; frame++) {
+    const sample = async (lambda, temporal, frame = 0) => {
       const sBuf = new ArrayBuffer(48);
-      new Uint32Array(sBuf).set([0, 0, 0, 1, 64, 64, frame, 1]);
-      new Float32Array(sBuf).set([delta, 0, 0, 0], 8);
+      new Uint32Array(sBuf).set([0, 0, 0, Number(temporal), 64, 64, frame, 1]);
+      new Float32Array(sBuf).set([2 ** lambda / 512, 0, 0, 0], 8);
       device.queue.writeBuffer(settingsBuf, 0, sBuf);
       const enc = device.createCommandEncoder();
       const cp = enc.beginComputePass();
@@ -191,6 +192,12 @@ fn main() {
       await readBuf.mapAsync(GPUMapMode.READ);
       const floats = new Float32Array(readBuf.getMappedRange().slice(0));
       readBuf.unmap();
+      return floats;
+    };
+    let dataGreenSum = 0;
+    let dataBlueSum = 0;
+    for (let frame = 0; frame < 16; frame++) {
+      const floats = await sample(0.5, true, frame);
       // Near-field color keeps smooth dual-mip trilinear on every single frame:
       assert.ok(Math.abs(floats[1] - 0.5) < 0.01 && Math.abs(floats[2] - 0.5) < 0.01);
       // Data map picks exactly one mip per frame (either [0,1,0] or [0,0,1]) and converges temporally:
@@ -202,6 +209,10 @@ fn main() {
       dataBlueSum += floats[6];
     }
     assert.ok(Math.abs(dataGreenSum / 16 - 0.5) <= 0.15 && Math.abs(dataBlueSum / 16 - 0.5) <= 0.15);
+    for (const lambda of [3.49, 3.51, 3.87, 3.99, 4.0]) {
+      const data = (await sample(lambda, false)).slice(4, 8);
+      assert.deepEqual([...data], lambda < 3.5 ? [0, 0, 1, 1] : [1, 0, 0, 1], `non-temporal VT Mip at ${lambda}`);
+    }
   } finally {
     await device.queue.onSubmittedWorkDone();
     feedback.destroy();
@@ -392,6 +403,7 @@ export async function runM2SurfaceDirectionalVtGpu(harnessDevice) {
     }
     await device.queue.onSubmittedWorkDone();
     const npotImageSampling = await checkLogicalImageSampling(device);
+    const hardwareInteriorImageSampling = await checkLogicalImageSampling(device, { hardwareInterior: true });
     const alignedImageSampling = await checkLogicalImageSampling(device, { aligned: true });
     const cappedImageSampling = await checkLogicalImageSampling(device, { maximumLod: 1 });
     assert.equal(errors.length, 0, `Unexpected WebGPU errors: ${errors.join("; ")}`);
@@ -405,7 +417,7 @@ export async function runM2SurfaceDirectionalVtGpu(harnessDevice) {
       zeroIrradianceUnitVisPixels,
       debugSentinels,
       vtRecordHitVerified: true,
-      logicalImageSampling: [npotImageSampling, alignedImageSampling, cappedImageSampling]
+      logicalImageSampling: [npotImageSampling, hardwareInteriorImageSampling, alignedImageSampling, cappedImageSampling]
     };
   } finally {
     for (const b of extraBuffers) b.destroy();

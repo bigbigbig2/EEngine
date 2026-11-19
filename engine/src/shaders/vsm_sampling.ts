@@ -68,7 +68,7 @@ fn vsm_sampling_index(level: u32, mip: u32, world: vec2i, pages: u32) -> u32 {
 export function vsmSamplingWgsl(finalPixel = false, filterMode?: VsmFilterMode): string {
   // Omitted only by standalone diagnostic callers that exercise all profiles.
   const point = "return vsm_sample_point(query, light_xy, reference, plane_gradient);";
-  const stable = "return vsm_sample_castano_thirteen(query, light_xy, reference, plane_gradient);";
+  const stable = "return vsm_sample_castano_thirteen(query, light_xy, reference, plane_gradient, transition);";
   const soft = /* wgsl */ `
     let light_size = vsm_constants.filter_params.w;
     let minimum_radius = vsm_calculate_uv_offset_scale_jimenez(texel_size, 0.5);
@@ -375,7 +375,7 @@ fn vsm_inpage_bilinear_tap(
 }
 
 fn vsm_sample_castano_thirteen(query: VsmPageQuery, light_xy: vec2f,
-  reference: f32, plane_gradient: vec2f) -> f32 {
+  reference: f32, plane_gradient: vec2f, transition: bool) -> f32 {
   let receiver = vsm_filter_context.receiver;
   var base_uv = floor(receiver + vec2f(0.5));
   let s = receiver.x + 0.5 - base_uv.x;
@@ -386,7 +386,7 @@ fn vsm_sample_castano_thirteen(query: VsmPageQuery, light_xy: vec2f,
     let inv_atlas = 1.0 / vec2f(textureDimensions(vsm_atlas_depth));
     ${
       finalPixel
-        ? `if (query.level >= 2u) {
+        ? `if (query.level >= 2u && !transition) {
       let uw0_4 = 3.0 - 2.0 * s;
       let uw1_4 = 1.0 + 2.0 * s;
       let u0_4 = (2.0 - s) / uw0_4 - 1.0;
@@ -567,7 +567,7 @@ fn vsm_clip_transition_weight(distance: f32, level: u32) -> f32 {
 }
 
 fn vsm_sample_query(query: VsmPageQuery, light_xy: vec2f, normal_ws: vec3f,
-  reference_depth: f32, angular_bias: f32, pixel_xy: vec2f, temporal: bool) -> f32 {
+  reference_depth: f32, angular_bias: f32, pixel_xy: vec2f, temporal: bool, transition: bool) -> f32 {
   if (query.status == VSM_QUERY_EMPTY) { return 1.0; }
   vsm_prepare_filter_context(query, light_xy);
   let extent = vsm_constants.clip_origin_extent[query.level].z;
@@ -601,30 +601,33 @@ fn vsm_sample_directional(position_ws: vec3f, normal_ws: vec3f,
   vsm_visibility_qualified = reference_depth >= 0.0 && reference_depth <= 1.0;
   let pixel_xy = vec2f(receiver);
   let temporal = vsm_constants.control.w != 0u;
-  var endpoint_query = query;
+  var adjacent_query = query;
   var current = 1.0;
   var blend = 0.0;
+  if (query.status == VSM_QUERY_FINE && query.level == vsm_clip_level(distance)) {
+    let weight = vsm_clip_transition_weight(distance, query.level);
+    if (weight > 0.0) {
+      adjacent_query = vsm_lookup(query.level + 1u, light.xy, 0u);
+      if (adjacent_query.status == VSM_QUERY_FINE || adjacent_query.status == VSM_QUERY_EMPTY) {
+        blend = weight;
+      }
+    }
+  }
+  var endpoint_query = query;
   // One sampling call site for both fine endpoints; no second filter tree is
   // inlined into every material. The adjacent endpoint is still conditional.
   for (var endpoint = 0u; endpoint < 2u; endpoint++) {
     let filtered = vsm_sample_query(endpoint_query, light.xy, normal_ws,
-      reference_depth, angular_bias, pixel_xy, temporal);
+      reference_depth, angular_bias, pixel_xy, temporal, blend > 0.0);
     vsm_visibility_qualified = vsm_visibility_qualified && vsm_sampling_complete;
     if (endpoint != 0u) {
       return mix(current, filtered, blend);
     }
     current = filtered;
-    if (query.status != VSM_QUERY_FINE || query.level != vsm_clip_level(distance)) {
-      return current;
-    }
-    blend = vsm_clip_transition_weight(distance, query.level);
     if (blend <= 0.0) {
       return current;
     }
-    endpoint_query = vsm_lookup(query.level + 1u, light.xy, 0u);
-    if (endpoint_query.status != VSM_QUERY_FINE && endpoint_query.status != VSM_QUERY_EMPTY) {
-      return current;
-    }
+    endpoint_query = adjacent_query;
   }
   return current;
 }

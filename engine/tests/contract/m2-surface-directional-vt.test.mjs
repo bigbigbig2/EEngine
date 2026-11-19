@@ -6,6 +6,7 @@ import { opaqueDirectionalLightWgsl } from "../../.test-dist/shaders/opaque_dire
 import { vsmSamplingWgsl } from "../../.test-dist/shaders/vsm_sampling.js";
 import {
   nativeSurfaceDescriptor,
+  nativeSurfaceMaterialGraph,
   nativeSurfaceWgsl
 } from "../../.test-dist/shaders/native_surface.js";
 import { sssrReceiverWriteWgsl } from "../../.test-dist/render/reflections/SssrAbi.js";
@@ -21,6 +22,8 @@ import {
   snapshotAppearanceTexture
 } from "../../.test-dist/material/AppearanceGraph.js";
 import { compileAppearanceGraph } from "../../.test-dist/material/AppearanceGraphCompiler.js";
+import { compileCanonicalMaterial } from "../../.test-dist/material/CanonicalMaterial.js";
+import { StandardMaterial } from "../../.test-dist/material/StandardMaterial.js";
 import { lowerNativeMaterial } from "../../.test-dist/shaders/native_material.js";
 import { authoredTexture, releaseFixtureTexture } from "../oracle/texture-fixture.mjs";
 
@@ -130,6 +133,11 @@ test("U1: Castano 5-to-9 X-pattern completion and far-cascade 4-tap Tent preserv
 });
 
 test("U2: NativeSurface DCEs tangent/coat when unused, broadcasts wg_cache_cluster and skips zero SSSR stores", () => {
+  const standard = compileCanonicalMaterial(new StandardMaterial()).appearance;
+  const standardSurface = lowerNativeMaterial(nativeSurfaceMaterialGraph(standard, false));
+  assert.equal(standardSurface.outputs.normalTS, undefined);
+  assert.equal(standardSurface.outputs.coatNormalTS, undefined);
+  assert.ok(standardSurface.outputs.coatWeight, "Live Coat weight must still accept later edits");
   const flatBuilder = new AppearanceGraphBuilder();
   flatBuilder.output("baseColor", flatBuilder.constant([0.8, 0.7, 0.6]));
   flatBuilder.output("roughness", flatBuilder.constant(0.5));

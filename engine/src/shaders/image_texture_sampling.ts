@@ -1,6 +1,5 @@
-/** Logical-domain filtering for padded BC allocations. Cost is bounded to eight
- * anisotropic taps, two mip levels and four texel loads per level. Aligned sources
- * retain hardware filtering; no source rescale or per-frame metadata scan. */
+/** Logical-domain filtering for padded BC allocations. Padded sources use up to
+ * four anisotropic taps; aligned sources retain hardware filtering. */
 export const IMAGE_TEXTURE_SAMPLE_WGSL = /* wgsl */ `
 fn image_texture_address(value: i32, size: i32, mode: u32) -> i32 {
   if mode == 0u {
@@ -18,8 +17,8 @@ fn image_texture_texel(image: texture_2d_array<f32>, layer: i32, at: vec2i,
   return textureLoad(image, coordinate, layer, mip);
 }
 
-fn image_texture_level(image: texture_2d_array<f32>, layer: i32, uv: vec2f,
-  logical: vec2f, mip: i32, address: u32, linear: bool) -> vec4f {
+fn image_texture_level(image: texture_2d_array<f32>, filtering: sampler, layer: i32, uv: vec2f,
+  logical: vec2f, mip: i32, address: u32, linear: bool, hardware_interior: bool) -> vec4f {
   let size = vec2i(max(floor(logical / exp2(f32(mip))), vec2f(1.0)));
   if !linear {
     return image_texture_texel(image, layer, vec2i(floor(uv * vec2f(size))), size, mip, address);
@@ -28,6 +27,10 @@ fn image_texture_level(image: texture_2d_array<f32>, layer: i32, uv: vec2f,
   let base = vec2i(floor(pixel));
   let weight = fract(pixel);
   if all(base >= vec2i(0)) && all(base + vec2i(1) < size) {
+    if hardware_interior {
+      let coordinate = (pixel + 0.5) / vec2f(textureDimensions(image, mip));
+      return textureSampleLevel(image, filtering, coordinate, layer, f32(mip));
+    }
     let a = textureLoad(image, base, layer, mip);
     let b = textureLoad(image, base + vec2i(1, 0), layer, mip);
     let c = textureLoad(image, base + vec2i(0, 1), layer, mip);
@@ -48,6 +51,7 @@ fn image_texture_sample(image: texture_2d_array<f32>, image_sampler: sampler,
     return eengine_sample_texture_clamped(image, image_sampler, reference, sampler_class, uv, layer, dx, dy);
   }
   let max_mip = f32(textureNumLevels(image) - 1u);
+  let hardware_interior = anisotropy > 1.0;
   let address = sampler_class & 15u;
   let linear = (sampler_class & EENGINE_MATERIAL_SAMPLER_LINEAR) != 0u;
   let x = dx * logical;
@@ -63,8 +67,8 @@ fn image_texture_sample(image: texture_2d_array<f32>, image_sampler: sampler,
   let minor_clamped = max(minor, major / max(anisotropy, 1.0));
   let lod = clamp(log2(minor_clamped), 0.0, max_mip);
   if !linear {
-    return image_texture_level(image, layer, uv, logical,
-      i32(clamp(round(log2(max(1.0, major))), 0.0, max_mip)), address, false);
+    return image_texture_level(image, image_sampler, layer, uv, logical,
+      i32(clamp(round(log2(max(1.0, major))), 0.0, max_mip)), address, false, hardware_interior);
   }
   var direction = vec2f(1.0, 0.0);
   if abs(b) > 1e-12 {
@@ -80,14 +84,14 @@ fn image_texture_sample(image: texture_2d_array<f32>, image_sampler: sampler,
   if low == high || lod_fraction == 0.0 {
     for (var tap = 0u; tap < taps; tap++) {
       let offset = ((f32(tap) + 0.5) / f32(taps) - 0.5) * major * direction / logical;
-      value += image_texture_level(image, layer, uv + offset, logical, low, address, true);
+      value += image_texture_level(image, image_sampler, layer, uv + offset, logical, low, address, true, hardware_interior);
     }
     return value / f32(taps);
   }
   for (var tap = 0u; tap < taps; tap++) {
     let offset = ((f32(tap) + 0.5) / f32(taps) - 0.5) * major * direction / logical;
-    let first = image_texture_level(image, layer, uv + offset, logical, low, address, true);
-    let second = image_texture_level(image, layer, uv + offset, logical, high, address, true);
+    let first = image_texture_level(image, image_sampler, layer, uv + offset, logical, low, address, true, hardware_interior);
+    let second = image_texture_level(image, image_sampler, layer, uv + offset, logical, high, address, true, hardware_interior);
     value += mix(first, second, lod_fraction);
   }
   return value / f32(taps);

@@ -833,9 +833,13 @@ export const oracles = Object.freeze([
     entry: "runImageTextureResidencyGpu",
     requiredFeatures: ["texture-compression-bc"],
     requiredLimits: { maxStorageBuffersPerShaderStage: 16 },
-    allowPrefixes: [".local/extreme-web-asset/"],
+    allowPrefixes: [
+      ".local/extreme-web-asset/",
+      "engine/tools/extreme-web-asset/packed-source.mjs",
+      "engine/tools/image-payload-index.mjs"
+    ],
     timeoutMs: 180000,
-    description: "Schema4 actual resident/VT owners, native BC5 consumption and protected-tail publication.",
+    description: "Packed offline products through actual resident/VT owners, native BC5 consumption and protected-tail publication.",
     note: "Local evaluation kernels only; GPU jobs run serially."
   }),
   Object.freeze({

@@ -310,7 +310,7 @@ fn native_vt_sample_data_coord(
   let base_level = u32(floor(lambda));
   let blend = fract(lambda);
   if (base_level + 1u >= levels || base_level >= 3u || blend <= 0.125 || blend >= 0.875) {
-    let level = min(levels - 1u, select(base_level, base_level + 1u, blend >= 0.875));
+    let level = min(levels - 1u, u32(floor(lambda + 0.5)));
     let hit = native_vt_lookup(table, material, metadata, levels, tail, level, coord.uv);
     return native_vt_physical(atlas, filtering, hit, coord.dx, coord.dy, true);
   }
