@@ -16,9 +16,8 @@ import { VirtualGeometryResidency } from "../../../engine/src/gpu/VirtualGeometr
 import { GeometryProductMultiRuntimeV1 } from "../../../engine/src/gpu/GeometryProductMultiRuntime.ts";
 import { GpuNativeMaterialScene } from "../../../engine/src/gpu/GpuNativeMaterialScene.ts";
 import { PackedVisibilityPass } from "../../../engine/src/render/passes/PackedVisibilityPass.ts";
-import { HierarchicalWorkGenerator } from "../../../engine/src/render/HierarchicalWorkGenerator.ts";
+import { ViewGeometryExecution } from "../../../engine/src/render/ViewGeometryExecution.ts";
 import { ShadowGeometryWork } from "../../../engine/src/render/ShadowGeometryWork.ts";
-import { FrameGeometryArena } from "../../../engine/src/render/FrameGeometryArena.ts";
 import { GPUViewContext } from "../../../engine/src/render/ViewContext.ts";
 import { NativeExecutionBins } from "../../../engine/src/render/surface/NativeExecutionBins.ts";
 import type { NativeSurface, NativeSurfaceFrame } from "../../../engine/src/render/surface/NativeSurface.ts";
@@ -131,10 +130,9 @@ export async function runCpuHostMeasurement(
       "publishPageLocation"
     ]);
     wrap(privateOwner("_visibilityFeature"), "geometry", ["prepare"]);
-    wrap(PackedVisibilityPass.prototype, "visibility", ["prepareHierarchy", "encodeHierarchy"]);
-    wrap(HierarchicalWorkGenerator.prototype, "hierarchy", ["prepare", "rebind", "encode"]);
+    wrap(PackedVisibilityPass.prototype, "visibility", ["prepareHierarchy"]);
+    wrap(ViewGeometryExecution.prototype, "view-geometry", ["begin", "encode", "selectBatches", "encodePackets"]);
     wrap(ShadowGeometryWork.prototype, "shadow-geometry", ["prepare", "encode"]);
-    wrap(FrameGeometryArena.prototype, "frame-geometry", ["prepare", "encodeMetadataPublication"]);
     wrap(GPUViewContext.prototype, "view", ["update", "update_uniforms", "finish_frame"]);
     wrap(privateOwner("_views"), "view", ["obtain"]);
     wrap(privateOwner("_environments"), "scene-environment", ["obtain"]);
@@ -150,7 +148,7 @@ export async function runCpuHostMeasurement(
     ]);
     wrap(NativeExecutionBins.prototype, "execution-bins", ["createBindings", "updateGeneration", "encode"]);
     wrap(Reflect.get(privateOwner("_defaultViewState"), "temporal"), "temporal", ["begin", "commit"]);
-    wrap(Reflect.get(privateOwner("_defaultViewState"), "seed"), "temporal-seed", ["prepare", "commit"]);
+    wrap(Reflect.get(privateOwner("_defaultViewState"), "seed"), "temporal-seed", ["prepare", "attach"]);
     wrap(Reflect.get(privateOwner("_defaultViewState"), "fsr3"), "fsr", ["prepareFrame", "commit"]);
     wrap(Reflect.get(privateOwner("_defaultViewState"), "radiometry"), "radiometry", ["beginFrame"]);
     wrap(Reflect.get(privateOwner("_defaultViewState"), "exposure"), "radiometry", ["prepareFrame", "commit"]);
@@ -221,9 +219,9 @@ export async function runCpuHostMeasurement(
     let frame: NativeSurfaceFrame | undefined;
     let hdr: GPUBuffer | undefined;
     let winner: GPUBuffer | undefined;
-    surface.prepareFrameNow = function (value, bins) {
+    surface.prepareFrameNow = function (value) {
       frame = value;
-      prepare.call(this, value, bins);
+      prepare.call(this, value);
     };
     surface.encode = function (encoder) {
       encode.call(this, encoder);
