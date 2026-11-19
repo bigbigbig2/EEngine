@@ -1,24 +1,11 @@
 ---
 id: review/eengine-scgi-cornell-diagnosis-2026-10-31
-state: current
-verifies:
-  files:
-    - engine/src/render/gi
-    - engine/src/render/GPUCameraState.ts
-    - engine/src/render/ViewContext.ts
-    - engine/src/shaders/scgi_anchor.ts
-    - engine/src/shaders/scgi_cache.ts
-    - engine/src/shaders/scgi_estimator.ts
-    - engine/src/shaders/scgi_filter.ts
-    - engine/src/shaders/scgi_gather.ts
-    - engine/src/shaders/scgi_native.ts
-    - engine/src/shaders/scgi_occlusion.ts
-    - engine/src/shaders/scgi_query_scene.ts
-    - engine/src/shaders/native_local_lighting.ts
-    - examples/modules/scgi-cornell-box
+state: history
 ---
 
 # SCGI Cornell：画质、成本与来源差异诊断
+
+生产 GI 的当前入口见 [Surfel GI V2](../implementation/eengine-surfel-gi-v2-execution-2026-11.md)。以下保留旧 SCGI 快照的诊断。
 
 日期：2026-10-31。源码基线 `fae4e16b21309ba70e4e6dc7ca65e63d349efb24`，叠加本聊天创建的 Cornell 示例/UI；本轮没有修改生产 GI 算法。本文是诊断记录，不是第二份设计/执行 authority，不改变当前 SSSR workstream，也不将暂停的 SCGI-10 标记完成。
 

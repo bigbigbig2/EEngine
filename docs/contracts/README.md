@@ -2,20 +2,16 @@
 id: contracts/readme
 state: current
 verifies:
-  - engine/src
-  - validation
+  files:
+    - engine/src
+    - validation
 ---
 # Contracts
 
-Contracts describe interfaces shared by real producers and consumers. Rationale remains in ADRs and binary/shader layouts in specs. A frozen label is not implementation or test evidence; validate the current production connection and actual assertions.
+这里记录现行跨 owner 接口。算法取舍见 [ADR](../adr/README.md)，产品与着色器布局见 [规格](../specs/README.md)，验证时机见 [验证入口](../VALIDATION.md)。
 
 - [Validation case](./validation-case.md)
 - [Browser harness](./browser-harness.md)
 - [Generated registry](./generated-registry.md)
 
-历史/候选资料：
-
-- [Render Product / GPU Work / History V1](./render-product-work-history-v1.md)：旧合同，供追溯。
-- [Render Product / GPU Work / History V2](./render-product-work-history-v2.md)：旧候选目标，已由当前设计母稿替代。
-
-Surface 的目标与退出要求以[V4 Native Shading 架构](../architecture/native-shading.md)和[执行计划](../implementation/eengine-v4-native-shading-execution-2026-10.md)为准。最终 ABI 随生产 producer/consumer 稳定后收口。
+渲染产品的现行跨模块原则见 [Native Shading](../architecture/native-shading.md)。历史合同可查 [Render Product / GPU Work / History V1](./render-product-work-history-v1.md) 和 [V2](./render-product-work-history-v2.md)。

@@ -29,7 +29,9 @@ architecture: ../design/EEngine_Bpp_Frequency_Decoupled_Architecture_2026-11-16.
 
 # EEngine B++ — 详细执行计划与交付闭包（历史记录）
 
-**2026-11-16恢复决定**：下文M0～M3及Q1的成功、失败、受限退出与原件全部保留；它们描述当时快照，不代表恢复后的生产实现。用户暂停M1～M5及Software VRS施工，恢复`ceb18015`稳定链；完整B++快照保存于`backup/bpp-e48c812f`。本轮唯一恢复结果追加于[生产恢复](#production-recovery)，不继续原施工计划。
+**2026-11-16恢复决定**：下文M0～M3及Q1的成功、失败、受限退出与原件全部保留；它们描述当时快照，不代表恢复后的生产实现。用户暂停M1～M5及Software VRS施工，恢复`ceb18015`稳定链。恢复结果见[生产恢复](#production-recovery)。
+
+现行工作树已退出 B++ 专用运行器和分析脚本。下文命令对应历史快照 `e48c812f2ea87eb623477a9baa7456600438508e`；已移出的脚本也可按原路径从清理前提交 `afde158a6ade1a89eea6ba47189e974f1859eb4d` 取回。保留的输出、原失败和测量条件按各节记录查阅。
 
 **2026-11-16 · v3.0 · 与《[Frequency-Decoupled Architecture](../design/EEngine_Bpp_Frequency_Decoupled_Architecture_2026-11-16.md)》同时使用**
 

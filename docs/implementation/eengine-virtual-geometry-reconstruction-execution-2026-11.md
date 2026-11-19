@@ -568,7 +568,7 @@ CPU分开口径：同步`render()`、CPU scopes为墙钟，CDP TaskDuration是�
 
 ## 8. 2026-11-08 统一性能纠正的实现与实测
 
-本轮开始HEAD仍为04e32ee9018f100df8c7360e13f81e453af5f56f，337项既有脏路径已保存，不将旧改动冒称本轮新增。工作根为[原始证据与完整报告](../../.local/virtual-geometry-performance-20261108-01/report.md)，包含初始状态、源码快照、失败、固定upstream源码和license、build identities、CPU/GPU/离线原样JSON。下面六项作为一次工程实施，历史2–7节不是新增交付边界。
+本轮开始 HEAD 为 `04e32ee9018f100df8c7360e13f81e453af5f56f`，保存了 337 项既有脏路径。当时记录的完整报告路径为 `.local/virtual-geometry-performance-20261108-01/report.md`，该文件在当前工作树缺失。下面六项为该轮实际工程实施，2–7 节保留此前的阶段记录。
 
 ### 8.1 实际修正与唯一数据流
 

@@ -116,9 +116,11 @@ Cost Card：R regions、U upload bytes、P待提交页。新增CPU O(R)引用/re
 
 | 证据 | 已证明 | 不能据此宣称 |
 | --- | --- | --- |
-| [架构审查](../../.local/geometry-upstream-architecture-review-20261107-01/report.md)及其 [bounds 抽样](../../.local/geometry-upstream-architecture-review-20261107-01/bounds-sample.json) | `GeometryCooker.cpp:439–443` 把 fine group 范围合入每个 coarse meshlet；24 页、3686 meshlet 样本的非叶 bbox 大幅扩大 | 对角线比例等于过绘、驻留或 FPS 倍数；样本代表全包无偏分布 |
-| [最终生产结果](../../.local/geometry-gpu-execution-20261107-01/report.md) | 建筑 27.22FPS，GPU command mean 37.536ms，其中 draw 25.734ms、Product 展开 1.433ms、主准备 0.794ms、Surface 2.292ms | draw 是纯光栅时间；同步 render CPU P50 0.8ms 是总进程 CPU 时间 |
-| [真实 cut 归因](../../.local/geometry-raster-attribution-20261107-01/report.md) | early 650443 meshlet，44,864,748 有效面、56,363,456 桶补齐面、169,090,368 角点；meshlet 内唯一顶点累计 38,693,378 | 实际硬件 VS invocation 数、全场唯一顶点数、未来必然工作量 |
+| 架构审查与 bounds 抽样，旧目录 `.local/geometry-upstream-architecture-review-20261107-01/` | `GeometryCooker.cpp:439–443` 把 fine group 范围合入每个 coarse meshlet；24 页、3686 meshlet 样本的非叶 bbox 大幅扩大 | 对角线比例等于过绘、驻留或 FPS 倍数；样本代表全包无偏分布 |
+| 最终生产结果，旧目录 `.local/geometry-gpu-execution-20261107-01/` | 建筑 27.22FPS，GPU command mean 37.536ms，其中 draw 25.734ms、Product 展开 1.433ms、主准备 0.794ms、Surface 2.292ms | draw 是纯光栅时间；同步 render CPU P50 0.8ms 是总进程 CPU 时间 |
+| 真实 cut 归因，旧目录 `.local/geometry-raster-attribution-20261107-01/` | early 650443 meshlet，44,864,748 有效面、56,363,456 桶补齐面、169,090,368 角点；meshlet 内唯一顶点累计 38,693,378 | 实际硬件 VS invocation 数、全场唯一顶点数、未来必然工作量 |
+
+这三组原始报告及 bounds 抽样文件在当前工作树缺失。表内保留当时记录的数值和原路径。
 | 同一归因实验 | indexed 生成 4.22ms + draw 10.11ms，depth 相同；全量 clip cache 不划算；提前背面版本漏 1 像素，失败保留 | 只看 10.11ms 推算生产 FPS；把 1 像素容差放宽后启用；13.77ms bbox 实验是算法性能下限 |
 | 358M 子场景旧 cook | 43m43.58s 包含发布/统计/独立验证；LOD 准备 229.07s、组装 464.54s；源 358,189,766 面、展开 2,826,094,368 面、包 11,011,057,413B | 全部 43 分钟属于 simplifier；旧阶段耗时自动代表后续已改代码 |
 

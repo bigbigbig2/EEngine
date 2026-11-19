@@ -1,6 +1,10 @@
 ---
 id: adr/readme
-state: history
+state: current
+verifies:
+  files:
+    - docs/architecture/native-shading.md
+    - docs/README.md
 ---
 # EEngine ADR
 
@@ -13,7 +17,7 @@ ADR 只保存跨模块、长期且仍有解释价值的决策。它不承担规�
 - `superseded`：不再约束新实现，替代关系写入正文。
 - `rejected`：明确不采用，保留拒绝理由。
 
-每篇 ADR 仅包含 Context、Decision、Consequences、Verification。目标控制在能一次读完的长度；精确字段进入 [specs](../specs/README.md)，活跃切片进入 `project/workstreams/active/`，可变状态由 `node tools/vibe.mjs status` 推导。
+跨模块架构以 [Native Shading](../architecture/native-shading.md) 为准。ADR 记录取舍和替代关系，精确合同见 [specs](../specs/README.md)，模块实施状态和验证从 [文档导航](../README.md) 进入。
 
 ## 索引
 
@@ -32,12 +36,12 @@ ADR 只保存跨模块、长期且仍有解释价值的决策。它不承担规�
 - [0014 · 独立浏览器验证宿主](./0014-browser-validation-and-performance-host.md)
 - [0015 · Visibility-native PBR Receiver（已由 0020 取代 owner）](./0015-visibility-native-pbr-receiver.md)
 - [0016 · Runtime-first 虚拟化资产](./0016-virtualized-assets.md)
-- [0016-A · OEGPACK V3 与 Offline Geometry Cooker](./0016-a-geometry-pack-and-cooker.md)
+- [0016-A · OEGPACK V3 与 Offline Geometry Cooker（旧格式）](./0016-a-geometry-pack-and-cooker.md)
 - [0016-B · Geometry Product Admission 与 Virtual Geometry Residency](./0016-b-virtual-geometry-residency.md)
 - [0016-C · Virtual Geometry 生产消费与原子切换](./0016-c-v3-geometry-consumption.md)
 - [0016-D · Progressive Texture Delivery 与 Physical Residency](./0016-d-progressive-texture-residency.md)
 - [0017 · Geometry Product 增量发布与页身份解耦](./0017-incremental-geometry-product-publication.md)
-- [0018 · Web `large.glb` Virtual Geometry 生产与分片运行时（Proposed）](./0018-web-100m-virtual-geometry.md)
+- [0018 · Web `large.glb` 生产与分片运行时（历史提案）](./0018-web-100m-virtual-geometry.md)
 - [0019 · EEngine Next 原渐进路线（已取代）](./0019-eengine-next-renderer.md)
-- [0020 · EEngine Next 单路径破坏式重建](./0020-clean-cut-renderer.md) — 当前目标；不代表已经切换或验证
-- [0021 · SurfaceWork Runtime V3](./0021-surface-work-runtime-v3.md) — 用户指定的 Surface/Appearance/Lighting 唯一目标；不代表实现或验收完成
+- [0020 · 单生产路径与切换原则](./0020-clean-cut-renderer.md)
+- [0021 · SurfaceWork Runtime V3（历史，已由 Native Shading 取代）](./0021-surface-work-runtime-v3.md)

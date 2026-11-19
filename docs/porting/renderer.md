@@ -53,7 +53,6 @@ verifies:
     - engine/tools/asset-core/src/import/GltfImporter.cpp
     - engine/src/gpu/GpuNativeMaterialPublication.ts
     - engine/src/devtools/SurfaceAuditMetrics.ts
-    - validation/labs/bistro-cost-map/bpp-census.mjs
     - engine/src/framegraph/BufferUploadPlan.ts
     - engine/src/gpu/GeometryPageStreamingRuntime.ts
     - engine/src/gpu/GeometryResidencyPolicy.ts

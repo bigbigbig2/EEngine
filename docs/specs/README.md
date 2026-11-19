@@ -20,7 +20,8 @@ spec 是实现之间的精确合同，不负责解释长期取舍或报告进度
 
 ## 索引
 
-- [OEGPACK 5 / Query 4](./oegpack-v5.md) — 当前 Offline container、分页查询与 SoA4 decoded profile。
+- OEGPACK 6 / G5 / Q5 — [当前 parser](../../engine/src/assets/OegPackV6.ts)、[格式设计](../design/eengine-virtual-geometry-reconstruction-2026-11.md#61-格式升级与解耦)与[实施记录](../implementation/eengine-virtual-geometry-reconstruction-execution-2026-11.md)。
+- [OEGPACK 5 / Query 4（历史）](./oegpack-v5.md) — 上一版 Offline container、分页查询与 SoA4 decoded profile。
 - [OEGPACK Scene Manifest V4（历史）](./oegpack-scene-manifest-v4.md) — Runtime parser/mapper已退休；现行Scene使用Asset Release V2。
 - [Geometry Product V1](./geometry-product-v1.md) — draft producer-neutral descriptor/page/provider 合同。
 - [Virtual Geometry Runtime V1](./virtual-geometry-runtime-v1.md) — draft admission/residency/feedback/publication 合同。

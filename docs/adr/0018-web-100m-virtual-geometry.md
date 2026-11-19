@@ -1,12 +1,12 @@
 ---
 id: adr/0018-web-100m-virtual-geometry
-state: current
-verifies:
-  - docs/README.md
+state: history
 ---
 # ADR-0018: Web `large.glb` Virtual Geometry 生产与分片运行时
 
 Status: proposed
+
+这份提案记录早期 authored large 场景的取舍。现行虚拟几何路线和实施证据见 [设计](../design/eengine-virtual-geometry-reconstruction-2026-11.md) 与 [执行记录](../implementation/eengine-virtual-geometry-reconstruction-execution-2026-11.md)。
 
 ## Context
 

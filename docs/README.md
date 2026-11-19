@@ -9,47 +9,46 @@ verifies:
 ---
 # EEngine 文档导航
 
-先核对目标源码、公开入口、真实生产消费者和近目录 AGENTS.md，再阅读设计。设计目标、源码实现与实际验证是三件不同的事；历史结果不证明最新代码的正确性、画质或性能。
+从任务对应的源码和直接消费者开始。跨模块读 [Native Shading](architecture/native-shading.md)，选择检查读 [VALIDATION](VALIDATION.md)，查公开 API 读 [仓库 README](../README.md#user-api)。
 
-## 架构与模块
+## 模块入口
 
-- [Native Shading 架构母稿](architecture/native-shading.md)：全局架构不变量。
-- B++ 分频渲染（停止，历史研究）：[设计](design/EEngine_Bpp_Frequency_Decoupled_Architecture_2026-11-16.md) / [执行与恢复记录](implementation/EEngine_Bpp_Implementation_Plan_2026-11-16.md#production-recovery) / [历史 Product 与 Work ABI](contracts/bpp-product-work-abi.md)。恢复分支以`ceb18015`稳定生产链为依据，完整研究由`backup/bpp-e48c812f`保留；不继续M1～M5或Software VRS。
-- 全量架构重构路线（终止，历史研究）：[设计](design/eengine-final-architecture-reconstruction-design-2026-11.md) / [Phase1失败、实验与稳定链恢复记录](design/eengine-final-architecture-reconstruction-execution-plan-2026-11.md#phase1-terminated-restoration)。用户终止Phase1，Phase2～7不推进；恢复`fa3879ee`的实例/NativeSurface/方向光/SSSR生产链，保留Phase0资源账本和独立森林遍历改进，不保留World/View或128B热表试验链。
-- 原生比例 1.0 性能重构：[设计](design/eengine-native-scale1-performance-reconstruction-2026-11.md) / [执行计划](implementation/eengine-native-scale1-performance-reconstruction-execution-2026-11.md)。依据当前 Surface/SSSR/VSM/Weather 热路径重组局部恢复、阴影消费、环境过滤与实际工作；0.7/0.5 档位留后续，目标与源码实现/实测收益分开。
-- 用户 API 与包消费先读 [仓库 README](../README.md#user-api)：一个包的 root / assets / integration / devtools；真实 dist 验证不由源码示例构建替代。
-- 用户世界与运行时边界：[设计](design/eengine-user-world-runtime-boundaries-2026-10.md) / [执行计划](implementation/eengine-user-world-runtime-boundaries-execution-2026-10.md)。覆盖 Scene、可复用模型、批量实例、统一发布和 View；目标与源码事实分开，不替换渲染算法母稿。
-- 总体粗路线：[设计](design/eengine-feature-expansion-roadmap-2026-10.md) / [执行记录](implementation/eengine-feature-expansion-execution-2026-10.md)。
-- 旧 SCGI 重构（历史）：[设计](design/eengine-scgi-reconstruction-2026-10.md) / [执行记录](implementation/eengine-scgi-reconstruction-execution-2026-10.md)。旧owner已由SurfelGI替换，仅保留历史决策/失败记录。
-- Surfel GI V2：[设计评审](design/eengine-surfel-gi-v2-2026-11.md) / [执行计划](implementation/eengine-surfel-gi-v2-execution-2026-11.md)。以固定 WebGIYA donor 为核心；新生产owner已切换，实际正确性/集成/成本状态只读执行记录。
-- GI V3 Sparse Surface Radiance：[详细设计](design/eengine-gi-v3-surface-radiance-2026-11.md) / [执行文档](implementation/eengine-gi-v3-execution-2026-11.md)。Hybrid Surface Voxel + Conservative Distance + Exact Exception，完整验收场景仅 Sponza；作为下一代 GI 的目标设计入口，当前生产事实仍读上述 V2 及源码；详细授权、单元与验证结果只读执行文档，规划代码不代表生产切换。
-- SSSR V4 Fixed-Rate：[设计](design/eengine-sssr-v4-fixed-rate-2026-11.md) / [执行记录](implementation/eengine-sssr-v4-fixed-rate-execution-2026-11.md)。默认 Low-Rate、手动 Full-Rate，共用单一新管线；旧全率三段链只留历史。
-- XeGTAO V3.1 Fixed-Rate：[设计](design/eengine-xegtao-v3-fixed-rate-2026-11.md) / [执行记录](implementation/eengine-xegtao-v3-fixed-rate-execution-2026-11.md)。默认 Fast Scalar，独立低率 AO 时域、几何过滤及全率重建，另有三个显式固定档；旧 Ultra/Denoise/Latin 仅作历史。
-- 当前图片传输与 GPU 驻留：[设计](design/eengine-extreme-web-asset-compression-2026-10.md) / [执行记录](implementation/eengine-extreme-web-asset-compression-execution-2026-10.md)。保留现有 Image/VT 合同、来源及实际实施证据；未来 Offline 编译与 transport 选择归下一项。
-- 流式 VT RDO-BCn 与 OEIM 重构：[设计](design/eengine-v5-vt-rdo-bc-streaming-2026-11.md) / [执行记录](implementation/eengine-v5-vt-rdo-bc-streaming-execution-2026-11.md)。普通纹理保持 `AVIF + Spark`，`mode: "virtual"` 切换为离线 `RDO-BC7/BC5/BC4/R8 + Zstd` `bc-page`（`schemaVersion: 6` / `OEIM`）与运行时 Baked Fallback O(1) 采样。
-- 统一 Offline Asset Compiler：[设计](design/eengine-offline-asset-compiler-2026-11.md) / [执行计划](implementation/eengine-offline-asset-compiler-execution-2026-11.md)。Exact 优先，统一 Geometry/Query/Image/Material/Instance 编译、增量 CAS 与 Range 发布，吸收原局部 Cook 方案；不替换 Native Shading 算法母稿。
-- 虚拟几何产品、层次可见性与几何执行重构：[详细设计](design/eengine-virtual-geometry-reconstruction-2026-11.md) / [执行计划](implementation/eengine-virtual-geometry-reconstruction-execution-2026-11.md)。统一 LOD/Render/Exact Query 三范围、属性约束、G5/Q5 产品、驻留描述符、层次遮挡恢复与有界 packet/key，覆盖离线到全部消费者及回收；六类性能纠正连续实施、唯一生产owner、接通后集中验证。旧包和缓存保留，完整 Zorah 不自动运行。当前目标以新设计为准，实际状态只读执行计划；既有 Offline/User World 的其他职责继续有效。[上一版设计](design/eengine-geometry-cook-runtime-reconstruction-2026-11.md)与[执行实测](implementation/eengine-geometry-cook-runtime-reconstruction-execution-2026-11.md)转历史追溯。
-- Transparency × Physical Environment：[最终设计](design/transparency-environment-final-design.md) / [执行计划](implementation/transparency-environment-execution-plan.md)。环境成像、GPU透明与天气介质联合项目；详细模块状态与验证只读执行计划。
-- 植被覆盖与远景保持：[专项方案](design/eengine-foliage-coverage-2026-11.md) / [实施入口](implementation/transparency-environment-execution-plan.md#foliage-hash-20261111)。衔接叶片 hashed coverage/平均 alpha、premultiplied 颜色、已有 G5 面积保持与 native 消费者，不替换透明和几何总体设计。
-- [实现与 owner 边界](domains/README.md)、[合同](contracts/README.md)、[验证要求](VALIDATION.md)、[来源与移植](porting/README.md)。
+选与当前任务相关的一行。设计记录目标，执行记录实施、尚欠的工作和验证版本。
 
-详细单元状态、原失败和未完成验证保留在对应执行记录，不由导航页重复维护。其他模块按用户授权启动；暂停不撤销已有实现，也不把未完成资格改写为通过。新模块从当时源码和成熟实现出发，只维护其实际需要的一对设计/执行文档。
+| 模块 | 设计 | 执行 |
+| --- | --- | --- |
+| 总体路线 | [路线](design/eengine-feature-expansion-roadmap-2026-10.md) | [记录](implementation/eengine-feature-expansion-execution-2026-10.md) |
+| 原生比例 1.0 性能 | [设计](design/eengine-native-scale1-performance-reconstruction-2026-11.md) | [记录](implementation/eengine-native-scale1-performance-reconstruction-execution-2026-11.md) |
+| 场景、实例发布与 View | [设计](design/eengine-user-world-runtime-boundaries-2026-10.md) | [记录](implementation/eengine-user-world-runtime-boundaries-execution-2026-10.md) |
+| 初始化调度 | [设计](design/eengine-initialization-scheduling-2026-10.md) | [记录](implementation/eengine-initialization-scheduling-execution-2026-10.md) |
+| 虚拟几何启动驻留 | [设计](design/eengine-geometry-residency-startup-2026-10.md) | [记录](implementation/eengine-geometry-residency-startup-execution-2026-10.md) |
+| 虚拟几何、可见性及 Query | [设计](design/eengine-virtual-geometry-reconstruction-2026-11.md) | [记录](implementation/eengine-virtual-geometry-reconstruction-execution-2026-11.md) |
+| Offline Asset Compiler | [设计](design/eengine-offline-asset-compiler-2026-11.md) | [记录](implementation/eengine-offline-asset-compiler-execution-2026-11.md) |
+| 普通图片传输与驻留 | [设计](design/eengine-extreme-web-asset-compression-2026-10.md) | [记录](implementation/eengine-extreme-web-asset-compression-execution-2026-10.md) |
+| 流式 VT RDO-BCn / OEIM | [设计](design/eengine-v5-vt-rdo-bc-streaming-2026-11.md) | [记录](implementation/eengine-v5-vt-rdo-bc-streaming-execution-2026-11.md) |
+| Surfel GI V2（生产） | [设计](design/eengine-surfel-gi-v2-2026-11.md) | [记录](implementation/eengine-surfel-gi-v2-execution-2026-11.md) |
+| GI V3（隔离，停在 M6 前） | [设计](design/eengine-gi-v3-surface-radiance-2026-11.md) | [记录](implementation/eengine-gi-v3-execution-2026-11.md) |
+| SSSR V4 | [设计](design/eengine-sssr-v4-fixed-rate-2026-11.md) | [记录](implementation/eengine-sssr-v4-fixed-rate-execution-2026-11.md) |
+| XeGTAO V3.1 | [设计](design/eengine-xegtao-v3-fixed-rate-2026-11.md) | [记录](implementation/eengine-xegtao-v3-fixed-rate-execution-2026-11.md) |
+| VSM | [设计](design/eengine-vsm-quality-2026-10.md) | [记录](implementation/eengine-vsm-quality-execution-2026-10.md) |
+| Temporal / FSR3 | [设计](design/temporal-fsr3-unification.md) | [记录](implementation/temporal-fsr3-unification.md) |
+| Transparency / Physical Environment | [设计](design/transparency-environment-final-design.md) | [记录](implementation/transparency-environment-execution-plan.md) |
+| 植被覆盖 | [设计](design/eengine-foliage-coverage-2026-11.md) | [记录](implementation/transparency-environment-execution-plan.md#foliage-hash-20261111) |
+| Pine Forest 资产管线 | [设计](design/pine-forest-eengine-asset-pipeline-2026-11.md) | [记录](implementation/pine-forest-eengine-execution-2026-11.md) |
+| DevTools | [设计](design/EEngine-DevTools-System-Spec.md) | [记录](implementation/EEngine-DevTools-Execution-Plan.md) |
 
-## 文档职责
+[实现与 owner](domains/README.md) · [合同](contracts/README.md) · [ABI 与产品格式](specs/README.md) · [WebGPU 能力](WEBGPU.md) · [来源](porting/README.md) · [ADR](adr/README.md) · [产品范围](PRODUCT.md)
 
-| 位置 | 内容 |
-| --- | --- |
-| architecture/ | 持续有效的当前架构与跨模块不变量，不维护研发代数或施工状态 |
-| design/ | 总体路线和模块目标、算法与设计理由 |
-| implementation/ | 单元实施、实际验证、未完成工作和日期化记录 |
-| domains/ | 已实现原理、owner 边界与缺口，不再对应 domain YAML |
-| contracts/、specs/ | 跨 owner 合同和 ABI |
-| sources/、porting/ | 固定来源、许可证、具体移植映射与采用边界 |
-| adr/ | 决策和替代关系 |
-| reviews/、performance/、archive/ | 历史研究、审查和诊断，不定义当前流程 |
+`state: current` 表示仍用于当前工作。`history` 供追溯，`generated` 是生成产物。旧执行记录中的 retired 工具命令只有历史意义。新增工作更新所属模块的一份设计或执行记录，源码、统计和结果采用该记录的直接引用。
 
-`state: current` 不证明实现或性能通过；`history` 仅供追溯。保留 frontmatter 作为阅读提示，但 Project OS、workstream/domain 路由、check registry 和文档治理 CLI 已退休，历史文档中的对应命令不再适用。不为这些旧元数据建立替代治理框架。
+<details>
+<summary>历史分支与诊断</summary>
 
-浏览器 case registry 是仍在使用的验证配置：在 `validation/` 中运行 `npm run generate:registry` 显式生成，`npm run validate:registry` 只读检查。它不读取项目治理模型。
+- B++ 分频渲染 [设计](design/EEngine_Bpp_Frequency_Decoupled_Architecture_2026-11-16.md) / [生产恢复](implementation/EEngine_Bpp_Implementation_Plan_2026-11-16.md#production-recovery)
+- World/View 全量重构 [设计](design/eengine-final-architecture-reconstruction-design-2026-11.md) / [Phase 1 终止与恢复](design/eengine-final-architecture-reconstruction-execution-plan-2026-11.md#phase1-terminated-restoration)
+- SCGI [设计](design/eengine-scgi-reconstruction-2026-10.md) / [执行](implementation/eengine-scgi-reconstruction-execution-2026-10.md)
+- Texture V4 [设计](design/eengine-v4-texture-compression-2026-10.md) / [执行](implementation/eengine-v4-texture-compression-execution-2026-10.md)
+- 上一版 Geometry Cook Runtime [设计](design/eengine-geometry-cook-runtime-reconstruction-2026-11.md) / [执行](implementation/eengine-geometry-cook-runtime-reconstruction-execution-2026-11.md)
+- [早期方案](archive/) · [审查](reviews/) · [性能诊断](performance/README.md)
 
-示例拆分与本机画面验收见 [Weather / Transparency 展示实施记录](implementation/weather-transparency-showcases.md)；它记录示例事实与视觉欠项，不替代 Renderer 设计/执行 authority。
+</details>

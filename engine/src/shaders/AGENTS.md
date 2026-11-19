@@ -4,4 +4,4 @@
 - `oracle`、`generated` 和可读重写版本并存时，必须标明实际运行 source-of-truth。
 - Shader 变更必须记录 workgroup size、资源访问模式、原子竞争和目标 WebGPU capability。
 - 软光栅需与硬件路径共享 VisibilityKey、深度约定、边规则和材质解析结果。
-- 编译通过只证明源码可构建。按根 V4 执行计划先闭合 architecture unit，再集中核对数值、覆盖、生命周期、真实 GPU producer→consumer 与成本；正式全 Renderer evidence/claims 留最终集成，不由编译结果提升。
+- 按 [验证入口](../../../docs/VALIDATION.md) 核对单元的数值、覆盖、生命周期和真实 GPU 消费。编译结果只支持构建结论。

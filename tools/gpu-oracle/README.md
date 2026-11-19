@@ -1,13 +1,12 @@
-# Tier 2 GPU oracle harness (`tools/gpu-oracle.mjs`)
+# GPU oracle harness (`tools/gpu-oracle.mjs`)
 
-Runs the repository's real-GPU oracles against a real `GPUAdapter`/`GPUDevice` in
-Chrome stable. Exists because every `node --test` suite in this repository drives
-a fake WebGPU device, and the three oracles under `engine/tests/oracle/` cannot
-run under `node --test` at all — nothing there can supply a `GPUDevice`.
+Runs a registered oracle against a real `GPUAdapter` and `GPUDevice` in Chrome.
+Use the [validation entry point](../../docs/VALIDATION.md) to choose between CPU
+tests, GPU oracles, and Renderer browser cases.
 
 ```bash
 node tools/gpu-oracle.mjs environment-probe        # smoke: is a real GPU reachable?
-node tools/gpu-oracle.mjs hzb-conservative        # strongest numeric oracle
+node tools/gpu-oracle.mjs hzb-conservative        # HZB numerical oracle
 node tools/gpu-oracle.mjs hzb-conservative --json  # machine-readable report
 node tools/gpu-oracle.mjs --list                   # registered oracles
 node tools/gpu-oracle.mjs --help
@@ -19,8 +18,8 @@ Exit codes: `0` oracle passed, `1` oracle failed or the run could not complete,
 ## What one run does
 
 1. Starts a loopback static server (`node:http`, ephemeral port, 127.0.0.1) that
-   serves only `engine/tests/`, `engine/.test-dist/` and the harness's own
-   `/__gpu-oracle/` namespace. The oracles are served **unmodified**; the
+   serves the test build, test modules, harness files, and dependencies explicitly
+   allowed by the selected oracle. The oracles are served **unmodified**. The
    compiled JavaScript they import from `engine/.test-dist` already uses
    explicit `.js` extensions, so no bundler or transform is needed.
 2. Launches Chrome stable through `playwright-core` (isolated throwaway profile,

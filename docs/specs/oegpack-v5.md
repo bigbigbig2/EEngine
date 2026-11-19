@@ -1,6 +1,6 @@
 ---
 id: specs/oegpack-v5
-state: current
+state: history
 verifies:
   files:
     - engine/tools/asset-core/src/package/OegPackWriter.cpp
@@ -14,6 +14,8 @@ verifies:
     - engine/src/assets/geometry-product/OegPackProductProvider.ts
 ---
 # OEGPACK 5 / Query 4
+
+以下描述 P1-3 的旧格式。当前格式入口见 [OEGPACK 6 / G5 / Q5](README.md#索引)。
 
 本规范冻结P1-3当前合同，实施结果与限制见[统一执行§17](../implementation/eengine-offline-asset-compiler-execution-2026-11.md#p1-results)。只支持major/minor 5/0；旧包重新Cook，不保留reader/adapter。SoA4 GPU payload、48B hierarchy、64B GroupHeader、44B MeshletHeader、16B GroupDirectory/VertexFormat及现有residency ABI保留。
 

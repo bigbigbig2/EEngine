@@ -2,14 +2,15 @@
 id: product
 state: current
 verifies:
-  - engine/src
-  - docs/next-design
+  files:
+    - engine/src
+    - docs/architecture/native-shading.md
 ---
 # EEngine 产品边界
 
 ## 定位
 
-EEngine 是面向桌面浏览器 WebGPU 的 GPU-first 渲染引擎核心，服务中大型、高几何密度、静态或 mostly-static 场景。EEngine Next 的目标是 GPU-ready 资产、紧凑 GPU 表、Packed Instances、层次 GPU Work、Hardware-first Visibility、Visibility-driven Surface、按需求和频率着色、统一 Light Transport 与 Temporal Reconstruction。目标方向不代表当前生产链已完成这些能力。
+EEngine 是面向桌面 WebGPU 的 GPU-first 渲染引擎，面向高几何密度、静态及以静态内容为主的场景。资产发布、GPU 可见性、Native Surface、光照和时域的跨模块原则见 [Native Shading](architecture/native-shading.md)。当前能力以源码和 [模块执行记录](README.md#模块入口) 为准。
 
 ## 目标平台与工作负载
 
@@ -21,17 +22,17 @@ EEngine 是面向桌面浏览器 WebGPU 的 GPU-first 渲染引擎核心，服�
 
 ## 核心能力
 
-- Web 主路线从 GLB/glTF 通过有界 WASM + Worker Runtime Cooker 渐进生成可验证的 GPU-ready Geometry Product；独立 Native/OEGPACK 预处理是第二输入路线。两者共享 Runtime admission、Residency 与唯一 Renderer，不要求共享 Cooker 实现。
+- GLB/glTF 可通过有界 Worker/WASM Cook 进入运行时，也可用 Offline Asset Compiler 发布可流式读取的产品。两条入口共用生产 Product、准入、驻留和 Renderer；Native/WASM 的共享几何内核及格式以 [虚拟几何执行记录](implementation/eengine-virtual-geometry-reconstruction-execution-2026-11.md) 为准。
 - Runtime Asset 与 `GpuAssetStore`、`GpuScene`、Packed Scene GPU 资源所有权分离。
 - hierarchy/SSE/culling/work generation 在 GPU producer 到 indirect consumer 之间闭环。
 - Hardware-first Visibility 输出 `VisibilityKey + Depth`，为按需 Surface 重建提供 opaque fact；Surface 产品可按消费者需求重算、物化或复用。
-- Demand-driven GPU Work 将可见性、材质、ray/page/probe 等有界工作接到真实 GPU consumer；Adaptive Shading 的 full/coarse/reconstructed/reused 结果必须满足各自合法性和质量边界。
+- 有界 GPU Work 将可见性、材质、ray/page/probe 接到实际消费者。Opaque NativeSurface 以 full-rate fused 求值为正常路径，各效果按各自的身份、质量与容量合同执行。
 - 一条主管线组织统一 Light Transport、物理环境、参与介质和 Temporal Reconstruction；Shadow、GI、AO、Reflection 等是具名 Provider，不各自复制 Renderer 主链。
 - Feature 关闭时移除对应 Pass、资源、history、readback 和独立 submit。
 
 ## 产品目标
 
-固定目标为 1920×1080、DPR 1、60 FPS，即 16.667 ms GPU 帧预算。该目标目前没有在目标设备、固定工作负载和完整画质下得到可复现证明，不得写成已达成。
+1920×1080、DPR 1、60 FPS 对应 16.667 ms 帧预算。该目标仍待在目标设备、固定工作负载和完整画质下复现验证。按设备、场景工作集和实际质量档分别验证，4 GB 不构成复杂场景或全效果保证。
 
 ## 非目标
 

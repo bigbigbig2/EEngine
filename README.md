@@ -21,12 +21,10 @@ GPU-Driven WebGPU Rendering Engine，面向现代实时渲染与高几何密度�
 ```sh
 npm ci
 npm --prefix engine ci
-npm --prefix validation ci
 npm --prefix engine run typecheck
-npm --prefix engine run build
-npm --prefix engine run build:test
-node --test engine/tests/unit/orbit-controls.test.mjs
 ```
+
+浏览器验证按需安装 `npm --prefix validation ci`。局部测试、测试构建和 GPU 命令见 [验证入口](docs/VALIDATION.md)。
 
 原生离线烘焙器按需使用 `npm --prefix engine run build:native-cooker` 构建，输出为 `.local/bin/eengine-asset-cooker.exe`；构建工具与消费者共享该路径，可用 `EENGINE_NATIVE_COOKER_OUTPUT` 显式覆盖。固定上游源码与工具链要求见 [来源记录](docs/porting/renderer.md)。
 
@@ -87,6 +85,4 @@ npm --prefix engine run test:distribution
 
 该检查覆盖四入口、共享 class identity、portable/pool/pthread、动态 WASM、真实图像导入和纹理帧；报告保存在 ignored `.local/distribution/`。
 
-按改动显式选择测试，不要求每次编辑运行全部 GPU workload。真实 GPU 验证使用 `node tools/gpu-oracle.mjs --list` 和 `node tools/gpu-oracle.mjs <name>`；浏览器 case 使用 `node validation/src/runner/run-case.mjs <case-id>`。完整要求与结论边界见 [VALIDATION](docs/VALIDATION.md)。
-
-全局架构不变量见 [Native Shading 架构](docs/architecture/native-shading.md)，协作约束见 [AGENTS.md](AGENTS.md)。项目治理 YAML、vibe、claim/check registry 和文档治理工具已退休；不需要第二套项目操作系统才能构建或验证引擎。
+全局架构不变量见 [Native Shading 架构](docs/architecture/native-shading.md)，协作约束见 [AGENTS.md](AGENTS.md)。

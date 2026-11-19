@@ -29,7 +29,7 @@ verifies:
     - engine/tools/web-geometry-cooker/src/WebGeometryCookerAbi.cpp
     - engine/tools/extreme-web-asset
     - engine/src/assets/geometry-product
-    - engine/src/assets/OegPackV5.ts
+    - engine/src/assets/OegPackV6.ts
     - engine/src/assets/AssetRelease.ts
     - engine/src/assets/MaterialProduct.ts
     - engine/src/assets/InstanceProduct.ts
@@ -105,7 +105,7 @@ Compact只定义后续授权边界，不预建详案。正式GPU ABI、二进制
 | Native几何 | [Catalog](../../engine/tools/offline-asset-catalog.mjs) → [Importer](../../engine/tools/asset-core/src/import/GltfImporter.cpp) → [统一编译](../../engine/tools/compile-offline-geometry.mjs) | 两入口统一选定scene/primitive/instance域。普通共享与EXT TRS实例均生成prototype+placement；custom列明确拒绝；列式Instance/cell Scene Product已由统一Release编译。 |
 | 内存与增量 | Canonical Primitive → [Action/CAS](../../engine/tools/asset-compiler-store.mjs) → LOD Product | 一次准入一个primitive；Native进程默认2GiB硬commit预算。单primitive仍在此上限内运行现有完整LOD算法，不宣称外存LOD或任意巨大primitive可处理。import与LOD分别缓存，等价编码在Canonical blob汇合。 |
 | 几何身份/属性 | Canonical hash、[MaterialUsage](../../engine/src/assets/MaterialUsage.ts)、GeometryCooker | concrete material ID移出hash；保留alpha/two-sided、完整原LOD权重和属性。活性只控制最终发射，删除无consumer的TANGENT/UV/COLOR，不改简化精度。 |
-| 几何产品 | DecodedGeometryProduct → Writer → [OegPackV5](../../engine/src/assets/OegPackV5.ts) → Provider | OEGPACK5 / schema4 / binary4 / profile5 / WebCook ABI8；逻辑页上限256KiB，transport保存有效prefix。独立ProductID与package hash分离；G/Q块独立hash并物理相邻。 |
+| 几何产品 | DecodedGeometryProduct → Writer → 容器 reader → Provider | 此设计基线为 [OEGPACK5](../specs/oegpack-v5.md) / schema4 / binary4 / profile5 / WebCook ABI8。新生产格式见[虚拟几何执行记录](../implementation/eengine-virtual-geometry-reconstruction-execution-2026-11.md)。 |
 | 驻留 | ResidentAttributes → GpuModelResidency/VirtualGeometryResidency/BytePool | 继续复用既有SoA4和16B分配。Query root+CSR+resident页在device共享64MiB CPU准入账本计费；读取/ready预算按G/Q实际extent，GPU上传只算geometry。 |
 | Query | [QueryProduct](../../engine/src/assets/geometry-product/GeometryQueryProduct.ts) → Cut → Directory → WorkingSet/SCGI | small graph + 独立页correspondence；连续base、coarse invalid constant与raw例外，refineGroup+CSR替代展开children/parents对象图。coarse仍无exact覆盖证明，query cut下钻精确leaf；source身份/角点不变。 |
 | Image生产 | [PcMaterialTextures](../../engine/src/assets/PcMaterialTextures.ts)、[ImageTextureCook](../../engine/src/assets/codec/ImageTextureCook.ts)、`extreme-web-asset/*` | Image5接通Usage channelMask/逻辑remap，R/RG走原BC4/BC5，RGB/RGBA保留原BC7；全消费mip常量plane零payload/零纹理分配，exact按constant/raw/Zstd选择。interior identity不绑定sampler/address，VT view保留真实border身份。canonical decode/mip、AVIF encode与quality evaluation共用local CAS；全局Planner对Image/Exact Blob去重与定位。普通specular A仍是shading数据，不以exact coverage冒充无损。 |

@@ -2,67 +2,35 @@
 id: validation
 state: current
 verifies:
-  - engine/tests
-  - tools/gpu-oracle.mjs
-  - validation
+  files:
+    - engine/package.json
+    - engine/tests
+    - tools/gpu-oracle.mjs
+    - validation/package.json
+    - validation/src/runner
 ---
-# 检查、测试与结论范围
+# 验证入口
 
-开发节奏以根 AGENTS.md 为准。本页维护通用验证要求与失败分类，说明工具当前能做什么，不复制模块阶段或建立逐 patch 门禁；旧迁移执行计划只保留历史结果。
+按改动选能判定问题的最小检查。日常开发按需编译或诊断。单元收口检查该闭包的正确性、容量和生命周期。完整场景及正式性能在模块接通后的集成阶段集中检查。已覆盖且未受影响的测试可沿用其适用证据。
 
-当前按用户方向先补功能效果，再集中优化完整组合。新增功能不要求比“关闭该效果”更快，也不以V5正式净收益/60FPS先通过为前置；已有性能失败和缺项仍保留，最终性能资格不因此取得。
-
-## 什么时候检查
-
-| 时点 | 工作 |
+| 要确认的事 | 从仓库根目录运行 |
 | --- | --- |
-| 日常编码 | 阅读源码与直接消费者；按调试需要做编译或极小targeted test，连续推进实现 |
-| 前置单元实现完成 | 一次相关编译与少量独立语义/生命周期检查；GPU算法按需做最小真实GPU输入→输出，不要求完整Renderer宿主 |
-| 大模块连通 | 集中 typecheck/build/新鲜build:test/必要targeted tests；真实GPU producer→consumer、实际画面/调节/开关、独立预期、边界、生命周期、资源上界与粗粒度成本 |
-| 功能组合稳定后的集中整合 | 生产browser matrix、完整动态画质、CPU/GPU归因与优化、同条件P50/P95/P99、冷启动/交互长尾、4GB同时峰值与OS驻留 |
+| TypeScript 编译 | `npm --prefix engine run typecheck` |
+| 特定 CPU / 合同 | `node --test engine/tests/<具体文件>.test.mjs`。读取 `.test-dist` 的用例使用当前构建，缺失或过期时运行 `npm --prefix engine run build:test`。 |
+| GPU 数值、绑定和局部真实消费 | `node tools/gpu-oracle.mjs --list` 查名，`node tools/gpu-oracle.mjs <name>` 跑单个。需要新鲜 `build:test`，只协商对应 oracle 声明的能力。 |
+| 浏览器场景和真实 Renderer 接线 | `node validation/src/runner/run-case.mjs <case-id>`。已登记项见 [浏览器 registry](../validation/registry.generated.json)。 |
+| 浏览器协议或 registry | 修改协议按需跑 `node --test validation/tests/<具体文件>.test.mjs`。修改 case 配置后用 `npm --prefix validation run generate:registry` 更新，再用 `npm --prefix validation run validate:registry` 核对。 |
+| 分发产物 | `npm --prefix engine run build` 生成发布包。独立消费者安装及浏览器检查见 [分发验证](../README.md#user-api)。 |
 
-阶段内可临时断链，单元结束必须修复相关编译错误并完成该单元实现，直接consumer按当前模块阶段消费新产品；未来consumer的完整生产接线留其实施阶段。按用户2026-10-17确认，不为前置单元提前混接旧production路径或制造兼容桥，不按宽泛文件名匹配反复扫整类测试；无关失败记录后归类，不扩大成当前开发返工。旧ABI表示测试可直接删除/迁移，重要语义保留独立预期并由新owner验证。
-
-“实现完成”“局部验证通过”“模块集成验收通过”分别报告。尚未实施的机制仍是实现缺项；只欠完整接线/大场景/组合验证则登记到对应集成单元，不把前置单元无限挂起，也不提前宣称已通过这些验证。已发现的正确性、生命周期和容量错误仍需在其owner中修复；不使用旧链、空consumer或占位结果通过。
-
-新增效果的粗粒度成本说明必要新增资源、采样/访存、同步、dispatch与最坏容量，不强制每个模块进行全Renderer多轮ABBA。为提速而引入的cache/低频/压缩候选仍须证明语义及收益。已发现的错误、漏工作、失控资源和实际无法运行不能延期；普通性能调优与正式资格留集中阶段。
-
-## 当前真实入口
-
-| 命令 | 实际范围 | 不证明的事情 |
-| --- | --- | --- |
-| `npm --prefix engine run typecheck` / `run build` | engine 编译与发布构建 | 测试、浏览器或 GPU 已运行 |
-| `npm --prefix engine run build:test` 后 `node --test engine/tests/...test.mjs` | 新鲜测试构建、显式 targeted test | 未覆盖生产分支或整个场景正确 |
-| `npm --prefix validation run validate:registry` | 浏览器 case 配置与生成字节一致 | case 已运行、算法正确 |
-| `node tools/gpu-oracle.mjs <name>` | 显式真实 GPU oracle | 其他 oracle/生产场景/性能通过 |
-| `node validation/src/runner/run-case.mjs <case-id>` | 选定 browser case 的诊断运行 | claim 晋升或全矩阵通过 |
-
-普通开发不要求 clean revision，也不被未实现的未来 provider 或正式证据阻塞。Project OS、vibe、domain/workstream YAML、changed coverage、claim/check registry 与文档治理 CLI 已退休；当前 artifact v3 只接受 diagnostic 模式。
+普通开发无需 clean revision、全套构建、GPU 矩阵或证明账。常规工具不隐式重建过期测试产物，GPU 作业串行。旧 Project OS、vibe、changed coverage、claim/check registry 和文档 CLI 已退休。现行浏览器 case registry 只服务显式浏览器验证。
 
 <a id="validation-failure-contract"></a>
 
-## 测试可信度与失败分类
+## 失败与有效证据
 
-测试先核对当前生产入口、独立预期、目标分支确实执行，以及错误行为会被拒绝。mock 可验证局部协议和生命周期，源码结构检查可验证架构约束；都不能代替生产 WGSL 数值和实际 GPU 成本。
+- 先确认真实入口、目标分支和独立预期。验证正常成功、边界和拒绝；真实消费要看到有效的生产数据。源码形状、mock 或出图本身给不出 GPU 数值或性能结论。
+- 保留原输入、结果、日志和构建身份。先区分实现、架构、旧 ABI、fixture、生命周期、GPU 数值、工具环境和性能；修正根因后再重跑原例和受影响的检查。超时、中断、空产物、跳过和不可用设备都按实际状态记录。
+- 旧 ABI 表示断言随 owner 替换迁移或删除。材质、导数/LOD、normal、coverage、HDR/preExposure、motion、publication atomicity、abort/retry、loss、唯一 writer、完整 tail 和 fence 退休仍由新 owner 验证。禁止吞异常、跳必要断言、放宽容差、缩场景或加测试专用生产 fallback。设计变更按数值和授权更新预期。
+- 结果写入所属模块执行记录。分别交代实现、局部真实验证、整机集成和尚欠证据。组件通过、容量有界和场景净收益分别需要对应证据。正式性能固定构建、设备、相机、质量档、预热和统计窗口，记录真实样本和相关 owner/整帧指标。
 
-正常合法成功、边界和局部拒绝必须可区分；永久 fine/miss、零有效 provider、预填正确输出、只断言出图或预算未超，不证明完整算法。正确性与成本分开核对，容量减少不直接证明帧时收益。
-
-失败保留原始输入、输出、日志及 source/build 身份，先分清 implementation bug、architecture bug、retired ABI test、fixture、lifecycle、GPU numerical、environment/tooling 与 performance。核对最小复现和独立预期，修根因并重跑原例及相关回归；无法解释就保持未通过，偶然复跑绿色不追认为修复。
-
-覆盖目标分支、tails/overflow 和完整容量域，证明有效非零 provider 与最终产品消费；opaque HDR 每像素唯一 writer，background 独立完整写域。新闭包的隔离验证与最终 production 验证分开说明，前者不能代替后者。
-
-退休时可删或迁移旧表示测试；material numeric、C/X/Y/LOD、normal、coverage、HDR/preExposure、motion、publication atomicity、update/abort/retry、device loss、唯一 writer 与 fence 退休语义必须留给新 owner。不跳必需断言、吞异常、放宽容差、漏像素、缩最终场景或加测试专用 production fallback；预期变化须有数学/来源/新合同依据，质量或功能范围改变按用户授权处理。新 owner 的已知正确性、生命周期或容量缺陷不得借最终性能延期而后移。
-
-## 新鲜度与报告
-
-最终源码变动后使用新鲜 build，重跑受影响验证；不拼接不同快照。GPU 作业串行。超时、不完整 runner、skip、缺浏览器/adapter、不可用 timestamp 明确列出，不能当完成。
-
-GPU oracle 在运行前后验证 .test-dist 的源码输入/编译产物身份；缺失或过期时显式 build:test。构建会先清理旧产物，避免删除源码后还测到旧 JS。能力需求由 oracle 登记并在资源创建前协商，缺能力不静默改弱设备。环境 probe 只证明 GPU 可达。
-
-Node 用例使用 Node 原生 test runner，报告完成、失败、取消与 skip，不能用打印的“通过数量”冒充执行。GPU oracle 的 `--json` stdout 是单个结果，日志写 stderr；正式完成不能只看命令名。
-
-工具回归显式运行 `node --test tools/tests/<name>.test.mjs`，浏览器验证工具回归运行 `npm --prefix validation test`。真实 GPU oracle 与生产 browser case 仍显式选择，不给普通开发增加自动浏览器门禁。
-
-browser host 的 nonce、身份、错误聚合、dispose、artifact ownership 仍有效，合同见[browser harness](contracts/browser-harness.md)与[validation case](contracts/validation-case.md)。
-
-最终性能比较方法由当前执行计划维护。固定 revision、设备、浏览器、尺寸、camera path、feature/质量、warm-up、热状态与窗口，保存实际样本和 Surface/整帧指标。不从历史诊断或不同条件的数据作性能通过声明。
+浏览器结果按 [宿主协议](contracts/browser-harness.md) 和 [Case 合同](contracts/validation-case.md) 聚合身份、错误、断言与 dispose。浏览器原始产物默认放 `.local/validation/`。保留有引用的原失败、最终证据及输入身份。可再生成且无当前消费者的 staging、缓存和临时诊断可以从工作区移出。

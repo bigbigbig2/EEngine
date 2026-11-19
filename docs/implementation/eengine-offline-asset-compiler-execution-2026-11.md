@@ -47,7 +47,7 @@ verifies:
     - engine/tools/web-geometry-cooker
     - engine/tools/extreme-web-asset
     - engine/src/assets
-    - engine/src/assets/OegPackV5.ts
+    - engine/src/assets/OegPackV6.ts
     - engine/src/assets/AssetBlocks.ts
     - engine/src/assets/MaterialUsage.ts
     - engine/src/assets/geometry-product/GeometryQueryProduct.ts
@@ -372,13 +372,13 @@ OEGPACK4 / Geometry schema3 / Query3 / Web ABI7 / Image schema4布局及GPU ABI�
 | page/group/local meshlet、triangle count、format | [ResidentAttributes](../../engine/src/assets/geometry-product/GeometryProductResidentAttributes.ts)与页header/count交叉校验；[Directory](../../engine/src/gpu/GeometryQueryDirectory.ts)生成GPU地址 | 必需 | 必需语义；部分Derived | page association和format必须可重建且联合校验，关GI也不能删除Query依赖 |
 | material domain/slot | ResidentAttributes校验meshlet material；Directory保留记录，query source/native coverage消费实际材质绑定 | 必需语义 | 必需语义；可用表/Derived | 将来拆concrete material identity不等于删material binding/domain正确性 |
 | bbox/error/lod | QuerySection数值/图检查、[Cut](../../engine/src/gpu/GeometryQueryCut.ts)需求与误差选择、resident bounds/lod交叉检查 | bounds必需；error0/lod0可Derived | 必需；误差不是exact coverage证明 | coarse自身bbox未必含后代；当前Cut会继续下钻，不能错误提前剪枝 |
-| source primitive map | QuerySection leaf bijection与身份检查；Directory复制所选map，[SCGI](../../engine/src/shaders/scgi_query_geometry.ts)恢复source hit identity | 每tri必需 | identity必需；连续base+local可Derived，例外显式 | 不能将所有coarse map标Debug后删除，也不必永远逐tri展开 |
+| source primitive map | QuerySection leaf bijection与身份检查；Directory复制所选map，当时的 SCGI `scgi_query_geometry` 恢复source hit identity | 每tri必需 | identity必需；连续base+local可Derived，例外显式 | 不能将所有coarse map标Debug后删除，也不必永远逐tri展开 |
 | source vertex map起点/长度与值 | ResidentAttributes核每meshlet范围长度；QuerySection核leaf非invalid和源对应、content hash覆盖值；当前Directory不上传此map | Exact对应必需 | 当前coarse invalid可Derived；保留非默认例外 | 没有当前GPU deformation reader；值不等于GPU常驻刚需。不能因此抹掉Exact源对应 |
 | refine children / fine group、incoming cohort | QuerySection DAG/reachability/refinement检查；Cut parents/cohort/ancestor closure；resident refineGroup交叉检查 | leaf无children | 关系必需；group→range可Derived | 多父共享DAG不能变树，同group每meshlet关系不能擅自合并为单child |
 | roots / minimum cut / minimum pages | QuerySection完整覆盖与minimum精确性、Cut和工作集page准入 | leaf分类与覆盖语义必需 | 根与page coverage必需；列表可Derived/紧凑索引 | 不把新图索引变成另一份无界常驻全量leaf数组 |
 | topology / deformation revision | [WorkingSet](../../engine/src/gpu/GeometryQueryWorkingSet.ts)的静态query合同，目前非零不受支持 | 当前静态0 | Derived constant；非零为Optional能力 | 不为未实现deformation保存每帧映射；未来单独定义consumer/失效合同 |
 | cut primitive prefix、physical bank/offset/generation | Directory由cut/retained locations派生；SCGI地址恢复，受binding limit分段 | Derived runtime | Derived runtime | 非Cook永久数据。+60/+64覆盖为原cluster ID/primitive prefix，不是第二份GPU refinement图 |
-| triangle corners、position/UV/normal/tangent/color | [SCGI geometry](../../engine/src/shaders/scgi_query_geometry.ts)与[scene](../../engine/src/shaders/scgi_query_scene.ts)通过共享raster page decoder做表面重建/coverage | 几何页必需 | 实际cut几何页必需 | 没有独立Query corner数组；不能为省Query改变corner order或属性合同 |
+| triangle corners、position/UV/normal/tangent/color | 当时的 SCGI `scgi_query_geometry` 与 `scgi_query_scene` 通过共享raster page decoder做表面重建/coverage | 几何页必需 | 实际cut几何页必需 | 没有独立Query corner数组；不能为省Query改变corner order或属性合同 |
 | 源名称、可视化标签、未来picking辅助 | 当前无生产picking/deformation owner依赖这些Query列 | Optional / Debug only | Optional / Debug only | 另存显式debug/source metadata；不能虚构未来reader阻止DCE |
 
 当前确切字节仍为`160 + 32*assets + 80*clusters + 4*(children + roots + minimum + minimumPages + primitiveMap + vertexMap)`。全量Query位于`openOegPack` metadata prefix；metadata提取query slice、provider slice、admission descriptor snapshot与完整SHA，以及Cut的typed数组/parents/Set/Map都会产生CPU字节/对象成本。它们跨阶段/所有权的生命周期不同，不能直接说所有slice永久同时驻留；但首屏尚不能只取small root。本轮只建立基线，不删除认证或mutable snapshot来“优化”峰值。

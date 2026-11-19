@@ -92,7 +92,7 @@ verifies:
 | [GpuScene](../../engine/src/gpu/GpuScene.ts) | bulk、patch、提交/中止、代际已有；append 只允许尾集合，release 不自动压缩全局高水位 |
 | [GpuRenderWorld](../../engine/src/gpu/GpuRenderWorld.ts) | 每 Scene 一个 runtime/连续 range；ordinary 结构变化和新材质仍要求 resync |
 | [RendererCore](../../engine/src/render/pipeline/RendererCore.ts)、[source merge](../../engine/src/assets/geometry-product/VirtualGeometrySceneSourceV1.ts) | MultiProduct 每次接纳重合并 parts，材质索引 catalog-global，不是任意资产集合合同 |
-| [帧变换](../../engine/src/render/FrameInstanceTransforms.ts)、[Hierarchy](../../engine/src/render/HierarchicalWorkGenerator.ts) | 变换工作去重但缓冲按容量；root 工作仍按 published instance count 启动 |
+| 当时的 `FrameInstanceTransforms`、`HierarchicalWorkGenerator` | 变换工作去重但缓冲按容量；root 工作仍按 published instance count 启动。当前结构见[虚拟几何执行记录](../implementation/eengine-virtual-geometry-reconstruction-execution-2026-11.md) |
 | [ViewManager](../../engine/src/render/ViewManager.ts)、[ViewContext](../../engine/src/render/ViewContext.ts) | 显式View身份、有效Camera/previous/HZB和target/曝光/FSR/反射状态独立；Scene级VSM/GI cache/query共享，实际验证见执行第14节 |
 | [Query snapshot](../../engine/src/gpu/GeometryQueryInstanceSnapshot.ts) | 捕获全局高水位/身份；改实例域必须同步 query/SCGI，不能只改主视图 |
 | [hello-cube](../../examples/modules/hello-cube/main.ts)、[index](../../engine/src/index.ts)、[build](../../engine/vite.config.ts) | hello-cube 仍手动 cooker/Product；导出收口要同步声明产物和下游 Worker/WASM |
