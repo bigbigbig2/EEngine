@@ -1,0 +1,2 @@
+# rg skips retired docs; use `rg -uu` or `git grep` to include them.
+docs/history/

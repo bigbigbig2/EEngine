@@ -22,7 +22,7 @@ verifies:
 
 日期：2026-11-03。源码基线：`f0d98edfa3adb9488ccbd2920903ed476d4739df`。
 
-**本文是用户于2026-11-03确认的目标设计，不是实施完成声明。** 用户已授权按A→C0→B→C1→D→E连续实施；若能力限制或必须改变donor算法则先停下讨论。2026-11-03本轮实现已将生产owner切换为SurfelGI，旧SCGI行为层已删除；设计确认本身不证明性能达标，实际结果仅见执行记录。详细实施与验证状态只在[执行计划](../implementation/eengine-gi-status-2026-11.md)。全局不变量仍由 [Native Shading 母稿](../architecture/native-shading.md)定义。
+**本文是用户于2026-11-03确认的目标设计，不是实施完成声明。** 用户已授权按A→C0→B→C1→D→E连续实施；若能力限制或必须改变donor算法则先停下讨论。2026-11-03本轮实现已将生产owner切换为SurfelGI，旧SCGI行为层已删除；设计确认本身不证明性能达标，实际结果仅见执行记录。详细实施与验证状态只在[执行计划](../../domains/shading.md)。全局不变量仍由 [Native Shading 母稿](../../architecture/native-shading.md)定义。
 
 ## 1. 评审结论
 
@@ -54,7 +54,7 @@ verifies:
 
 外部依据：
 
-- Primary implementation donor：[WebGIYA 固定提交](https://github.com/jure/webgiya/tree/0cd7f96859adc34e181f34a5d804e53fa94799cb)，MIT，Copyright (c) 2026 Jure Triglav。逐文件 SHA-256 在 [source manifest](../../engine/src/render/assets/surfel-gi/source.json)，保留[原 MIT 许可证](../../engine/src/render/assets/surfel-gi/LICENSE.webgiya.txt)。只登记 source-reviewed，未登记 adopted。
+- Primary implementation donor：[WebGIYA 固定提交](https://github.com/jure/webgiya/tree/0cd7f96859adc34e181f34a5d804e53fa94799cb)，MIT，Copyright (c) 2026 Jure Triglav。逐文件 SHA-256 在 [source manifest](../../../engine/src/render/assets/surfel-gi/source.json)，保留[原 MIT 许可证](../../../engine/src/render/assets/surfel-gi/LICENSE.webgiya.txt)。只登记 source-reviewed，未登记 adopted。
 - [作者文章](https://juretriglav.si/surfel-based-global-illumination-on-the-web/)用于解释，不能替代固定版本实际代码。
 - [EA SEED GIBS 2021 slides + speaker notes，210 页](https://advances.realtimerendering.com/s2021/SIGGRAPH%20Advances%202021%20-%20Surfel%20GI.pdf)：surface discretization、持久缓存、temporal transport、动态 geometry、ray budget、guiding、radial visibility 的算法权威，不当作源码许可证。
 - [Ray Tracing Gems chapter 25](https://media.contentapi.ea.com/content/dam/ea/seed/presentations/2019-ray-tracing-gems-chapter-25-barre-brisebois-et-al.pdf)，PDF 页 26–27 的 MSME listing：核对更新顺序。直接移植来源仍是 WebGIYA MIT 代码，不从书中擅自复制授权不明代码。
@@ -65,7 +65,7 @@ verifies:
 
 ## 3. 当前 SCGI R14 的实际架构
 
-> 已退休。SCGI R14 已于 2026-11-03 被 Surfel V2 原子替换并删除；原分析见 Git 历史，结论摘要见[历史架构摘要](../architecture/history-summary.md)。
+> 已退休。SCGI R14 已于 2026-11-03 被 Surfel V2 原子替换并删除；原分析见 Git 历史，结论摘要见[历史架构摘要](../../architecture/history-summary.md)。
 
 ## 4. Donor 的实际闭包及 GIBS 差异
 
@@ -344,7 +344,7 @@ MIT notice随移植源码/发行资源保留，noise附CC0来源；source manife
 
 ## 16. 验证、切换与待确认决策
 
-按[执行计划](../implementation/eengine-gi-status-2026-11.md) A/source+ABI+math → C0/inline resource可行性 → B/pool+grid → C1/query+material+integrator frozen oracle → D/完整Cornell/room闭包 → 原子生产切换/删除 → E/Dungeon/Sponza组合与成本。没有在每patch跑全套Renderer或Sponza；没有只跑math就声称系统完成。
+按[执行计划](../../domains/shading.md) A/source+ABI+math → C0/inline resource可行性 → B/pool+grid → C1/query+material+integrator frozen oracle → D/完整Cornell/room闭包 → 原子生产切换/删除 → E/Dungeon/Sponza组合与成本。没有在每patch跑全套Renderer或Sponza；没有只跑math就声称系统完成。
 
 新模块先在isolated test/demo entry构建完整闭包，不对生产consumers逐个迁移。D证明必要正确性/生命周期后，在一个coherent单元统一Renderer/API/FrameProgram/Surface/examples接线并删除旧生产SCGI。切换单元集中fresh build:test、接线/画面、abort/retry/resize/loss、多View资源上界；E的大场景未跑就明确列未验证，不拿它掩盖已发现容量/漏工作错误。
 

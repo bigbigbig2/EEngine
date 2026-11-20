@@ -1,13 +1,13 @@
 ---
 id: design/eengine-gi-landscape-review-2026-11
-state: current
+state: history
 verifies:
   files:
-    - docs/design/eengine-gi-w6-final-2026-11.md
-    - docs/implementation/eengine-final-convergence-execution-2026-11.md
+    - docs/workstreams/gi-w6.md
+    - docs/history/implementation/eengine-final-convergence-execution-2026-11.md
 ---
 
-> 本文是 GI 方案选择的外部调研与实测依据（2026-11-20）。施工依据是 [GI W6 最终设计](eengine-gi-w6-final-2026-11.md)；实测原始数据见[执行记录 §19](../implementation/eengine-final-convergence-execution-2026-11.md)。
+> 本文是 GI 方案选择的外部调研与实测依据（2026-11-20）。施工依据是 [GI W6 最终设计](../../workstreams/gi-w6.md)；实测原始数据见[执行记录 §19](../implementation/eengine-final-convergence-execution-2026-11.md)。
 
 # EEngine GI 设计复盘：保留世界端，重构屏幕端
 

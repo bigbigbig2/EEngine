@@ -30,4 +30,4 @@ src/index.ts
 
 ## 验证
 
-- 复用已安装依赖；按 [VALIDATION](../docs/VALIDATION.md) 选择 L1 Quick / L2 Module / L3 Integration / L4 Qualification 检查范围。
+- 复用已安装依赖；按 [VALIDATION](../docs/VALIDATION.md) 的节奏选择检查：每次改动跑编辑检查，单元完成跑模块检查，里程碑跑一次闭合。

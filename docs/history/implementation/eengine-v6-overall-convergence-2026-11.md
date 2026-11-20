@@ -1,5 +1,5 @@
 ---
-state: current
+state: history
 verifies:
   files:
     - engine/src/assets/AssetRelease.ts
@@ -33,7 +33,7 @@ verifies:
 | VT | Feedback 按 View 代次产生 Wanted/Used，已过 fence 的请求由 Residency admission 给出批量 CPU 输入；现有逐页 lease、copy/后置映射提交和失败撤销维持。默认与压力实景的 ready 多为零而八批处于收取中；copy 不是此瓶颈，不扩大池、不删细 mip。Release 定向准入不改变 VT provider 八槽。 |
 | Effects | 保留 M5 固定档：quarter-rate 降 Trace/低率域，仍有全率合成和环境 Resolve；天气 endpoints 减产品尺寸，不等于重介质 pass 免费。AO 仍几何感知；M1 原生比例使用 Native TAA，真实缩放才消费 FSR3。未引入新的 Q1/Aggressive 档或自适应切换。 |
 
-`2472ea74` 只迁移验证 owner 与 P99/同域汇总，不是生产优化。两项重构的 Cost Card、来源和独立失败见 M4 执行（历史归档 `6c526446:docs/implementation/eengine-v6-m4-vt-vsm-locality-execution-2026-11.md`）、M6 执行（历史归档 `6c526446:docs/implementation/eengine-v6-m6-startup-frame-resources-execution-2026-11.md`） 和 [来源账本](../porting/renderer.md)。
+`2472ea74` 只迁移验证 owner 与 P99/同域汇总，不是生产优化。两项重构的 Cost Card、来源和独立失败见 M4 执行（历史归档 `6c526446:docs/implementation/eengine-v6-m4-vt-vsm-locality-execution-2026-11.md`）、M6 执行（历史归档 `6c526446:docs/implementation/eengine-v6-m6-startup-frame-resources-execution-2026-11.md`） 和 [来源账本](../../porting/renderer.md)。
 
 ## 性能证据
 

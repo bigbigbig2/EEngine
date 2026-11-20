@@ -1,6 +1,6 @@
 ---
 id: eengine-architecture-review-and-convergence-plan-2026-11
-state: current
+state: history
 verifies:
   files:
     - engine/src/render/pipeline/RendererCore.ts
@@ -30,8 +30,8 @@ verifies:
     - engine/src/shaders/gi_world_lighting.ts
     - engine/src/shaders/gi_voxel_build.ts
     - engine/src/shaders/native_temporal_seed.ts
-    - docs/implementation/eengine-v6-overall-convergence-2026-11.md
-    - docs/implementation/eengine-gi-status-2026-11.md
+    - docs/history/implementation/eengine-v6-overall-convergence-2026-11.md
+    - docs/domains/shading.md
 ---
 
 # EEngine 全工程架构审查与最终性能收敛规划（2026-11-20 修订）
@@ -41,7 +41,7 @@ verifies:
 本版取代同路径 2026-11-19 版（Git `a2a1afe5`）。审查基线：`master` `a2a1afe5`，工作区干净，`perf/v6-architecture`（`59d72233`）已在 `6c526446` 合流。上一版的路线方向大体可用，但有若干事实错误与一个关键技术判断需要推翻，见 §0。
 
 **证据标签**（每个判断都带其一）：
-- **[实测]**：仓库实测记录（[V6 收敛记录](../implementation/eengine-v6-overall-convergence-2026-11.md)、[GI 状态摘要](../implementation/eengine-gi-status-2026-11.md)）。V6 数据来自 GTX 1650 Ti，GI V3 隔离数据来自 RTX 2060 SUPER，**两者不可横向比较**。
+- **[实测]**：仓库实测记录（[V6 收敛记录](../implementation/eengine-v6-overall-convergence-2026-11.md)、[GI 状态摘要](../../domains/shading.md)）。V6 数据来自 GTX 1650 Ti，GI V3 隔离数据来自 RTX 2060 SUPER，**两者不可横向比较**。
 - **[源码]**：本次直接读取当前源码确认；**[源码·运行]**：本次在本地运行源码中的规划/生成函数得到的数值（非 GPU 计时）。
 - **[推导]**：根据源码结构、步幅与容量推算的上下界。
 - **[待验证]**：需要本地补采的证据，不得当作结论。
@@ -190,7 +190,7 @@ GI：生产 Surfel V2（WorldRayScene BLAS/TLAS + pool/grid/integrate/resolve）
 - **说明**：M2 实测把方向光拆出反而整帧 -11.5% [实测]，所以不能简单合并回去；重复解码要靠 §8 的"共享表面前端"消除。
 
 ### P7：工程正确性
-- engine Node 测试 1159 项中 164 项失败，分为环境缺口与测试过时两类（见 [VALIDATION](../VALIDATION.md)）。它不阻塞性能工作，但会让回归检测失明。另有两个 lab（`ao-lighting/scenes.mjs`、`bistro-cost-map/capture.mjs`）引用已退休模块；DevTools 计时目录（`NativeScopeCatalog.ts`）仍使用 `HierarchicalWorkGenerator` / `MeshletWorkCandidate` 名称，与实际执行不符 [源码]。
+- engine Node 测试 1159 项中 164 项失败，分为环境缺口与测试过时两类（见 [VALIDATION](../../VALIDATION.md)）。它不阻塞性能工作，但会让回归检测失明。另有两个 lab（`ao-lighting/scenes.mjs`、`bistro-cost-map/capture.mjs`）引用已退休模块；DevTools 计时目录（`NativeScopeCatalog.ts`）仍使用 `HierarchicalWorkGenerator` / `MeshletWorkCandidate` 名称，与实际执行不符 [源码]。
 
 ---
 

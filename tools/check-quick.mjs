@@ -1,4 +1,5 @@
-// L1 Quick (docs/VALIDATION.md): engine / validation / examples typecheck.
+// Edit check (docs/VALIDATION.md): engine / validation / examples typecheck plus the
+// documentation check (tools/check-docs.mjs), which runs after the parallel typechecks.
 //
 //   npm run check:quick        (node tools/check-quick.mjs)
 //
@@ -37,6 +38,15 @@ const results = await Promise.all(
       })
   )
 );
+const docs = await new Promise((done) => {
+  const child = spawn(process.execPath, [resolve(root, "tools/check-docs.mjs")], { cwd: root, windowsHide: true });
+  let output = "";
+  child.stdout.on("data", (d) => (output += d));
+  child.stderr.on("data", (d) => (output += d));
+  child.on("close", (code) => done({ name: "docs", code, output }));
+});
+console.log(docs.output.trim().split(/\r?\n/).at(-1));
+results.push(docs);
 for (const r of results) if (r.code !== 0) console.log(`\n--- ${r.name} ---\n${r.output.trim()}`);
 console.log(`check:quick ${seconds(t0)} s`);
 process.exitCode = results.some((r) => r.code !== 0) ? 1 : 0;

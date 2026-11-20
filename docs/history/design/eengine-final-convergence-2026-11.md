@@ -1,9 +1,9 @@
 ---
 id: design/eengine-final-convergence-2026-11
-state: current
+state: history
 verifies:
   files:
-    - docs/design/eengine-architecture-review-and-convergence-plan-2026-11.md
+    - docs/history/design/eengine-architecture-review-and-convergence-plan-2026-11.md
     - engine/src/render/pipeline/RendererCore.ts
     - engine/src/render/program/FrameProgram.ts
     - engine/src/render/surface/NativeSurface.ts
@@ -231,7 +231,7 @@ CPU：AssetRelease(并发 8, chunk 校验) → Cooked Worker → Residency → S
 
 ### 6.3 不变量变更说明
 
-[Native Shading 不变量](../architecture/native-shading.md) §1、§3 规定"默认 fused opaque，不建立通用 SurfaceRecord，不把能力适配扩为默认通用 GBuffer"。本设计**需要用户确认修改该不变量**，理由如下：
+[Native Shading 不变量](../../architecture/native-shading.md) §1、§3 规定"默认 fused opaque，不建立通用 SurfaceRecord，不把能力适配扩为默认通用 GBuffer"。本设计**需要用户确认修改该不变量**，理由如下：
 - **真实跨 pass 消费者已有 4 个**：方向光、AO、GI 屏幕 probe、SSSR receiver。
 - **现状已经存在"影子 deferred"**：GI V3 的 Guide + Identity 共 112 B/px，方向光输出 8 B/px，Seed 8 B/px，SSSR receiver 24–32 B/px。
 - **编译墙在 fused 结构下无解**：M6 已证明调度与校验不是瓶颈。
@@ -452,7 +452,7 @@ W0 测量 ──┬─→ W1 VSM ──────────────┐
 
 ## 11. W6：GI 效果问题归因与重构方案（2026-11-20 13:00）
 
-> 本节起因：W5 切换后用户在 Sponza 示例中看到阴影区“灰蓝”、移动相机时闪烁。之前所有 GI 验证都是数值 oracle（合成 VSM、太阳关闭的均匀天空），从未检查过真实场景画面。新建的三层效果测试（[validation/labs/gi-visual](../../validation/labs/gi-visual/README.md)、`gi-sun-bounce` oracle）首轮 Sponza 50 项检查失败 16 项，实测见[执行记录 §17](../implementation/eengine-final-convergence-execution-2026-11.md)。本节给出归因与重构方案，**未开工**。
+> 本节起因：W5 切换后用户在 Sponza 示例中看到阴影区“灰蓝”、移动相机时闪烁。之前所有 GI 验证都是数值 oracle（合成 VSM、太阳关闭的均匀天空），从未检查过真实场景画面。新建的三层效果测试（[validation/labs/gi-visual](../../../validation/labs/gi-visual/README.md)、`gi-sun-bounce` oracle）首轮 Sponza 50 项检查失败 16 项，实测见[执行记录 §17](../implementation/eengine-final-convergence-execution-2026-11.md)。本节给出归因与重构方案，**未开工**。
 
 ### 11.1 结论
 
@@ -523,7 +523,7 @@ W0 测量 ──┬─→ W1 VSM ──────────────┐
 
 ### 11.8 方案选择（2026-11-20 17:50，依据：外部调研 + 路径追踪参考 + 性能实测，见执行记录 §19）
 
-> 施工细节、步骤和验收见 [GI W6 最终设计](eengine-gi-w6-final-2026-11.md)，它取代本节和 §11.4 的单元顺序。
+> 施工细节、步骤和验收见 [GI W6 最终设计](../../workstreams/gi-w6.md)，它取代本节和 §11.4 的单元顺序。
 
 **决定：保留方案 S 的世界端（稀疏体素 + 体素面光照 + 反馈多次反弹），重构屏幕端。不换世界端表示。**
 

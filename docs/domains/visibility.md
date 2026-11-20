@@ -34,4 +34,4 @@ verifies:
 
 ## 已知缺口与待处理项
 
-- **VSM VG 发布帧长尾（75–109 ms）**：VG 批量页发布时单帧仍可能选中数十至数百脏页并产生数千万候选/SAT 偶对；且 `vsm_caster_invalidation.ts` 中 `maximum_slope = 10002.0` 使深度延迟在实景几乎零过滤（Bistro `2,123` vs `2,122`）。后续需实施真正的脏页/偶对多帧限流（停止向 PCSS/透明扩展深度延迟），见 [收敛规划](../design/eengine-architecture-review-and-convergence-plan-2026-11.md)。
+- **VSM VG 发布帧长尾（75–109 ms）**：VG 批量页发布时单帧仍可能选中数十至数百脏页并产生数千万候选/SAT 偶对；且 `vsm_caster_invalidation.ts` 中 `maximum_slope = 10002.0` 使深度延迟在实景几乎零过滤（Bistro `2,123` vs `2,122`）。后续需实施真正的脏页/偶对多帧限流（停止向 PCSS/透明扩展深度延迟），见 [收敛规划](../history/design/eengine-architecture-review-and-convergence-plan-2026-11.md)。

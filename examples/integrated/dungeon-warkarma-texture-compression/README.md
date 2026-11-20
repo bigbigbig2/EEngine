@@ -16,7 +16,7 @@ VSM 和日期太阳默认开启：2026 年第 44 天（2 月 13 日）、13:00�
 
 “GI”分组只提供启停与档位（性能/质量），并显示世界就绪状态；每项只写 `setGlobalIlluminationSettings`。Surfel GI V2 的容量、cascades、guiding、radial visibility、debug views 等控件已随 W5 删除。
 
-完整 Release V2 包仍通过原 Range/Worker/材质链加载，无旧包 fallback 或模型省略；GI 实现与验收见 `docs/implementation/eengine-final-convergence-execution-2026-11.md`（W4b/W5）。
+完整 Release V2 包仍通过原 Range/Worker/材质链加载，无旧包 fallback 或模型省略；GI 实现与验收见 `docs/history/implementation/eengine-final-convergence-execution-2026-11.md`（W4b/W5）。
 
 ## SSSR 默认与调试
 

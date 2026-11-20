@@ -29,5 +29,5 @@ verifies:
 
 ## 已知缺口与待处理项
 
-- **IO 并发与逐页 SHA-256 阻塞**：`AssetRelease` 默认 `rangeConcurrency = 4` 且逐定位页/逐 Blob 校验 SHA-256，叠加冷发布等待 `await retirement`，拉长 Bistro 完整视角就绪时间（55–61s），见 [收敛规划](../design/eengine-architecture-review-and-convergence-plan-2026-11.md)。
+- **IO 并发与逐页 SHA-256 阻塞**：`AssetRelease` 默认 `rangeConcurrency = 4` 且逐定位页/逐 Blob 校验 SHA-256，叠加冷发布等待 `await retirement`，拉长 Bistro 完整视角就绪时间（55–61s），见 [收敛规划](../history/design/eengine-architecture-review-and-convergence-plan-2026-11.md)。
 - **离线 Cooker 源码参考**：离线构建工具位于 `engine/tools/`（`compile-asset-release.mjs`、`cook-offline-scene.mjs`、`cook-range-gltf-scene.mjs`），Nyx 算法映射见 [Geometry Porting](../porting/geometry.md)。

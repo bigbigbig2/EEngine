@@ -37,7 +37,7 @@ verifies:
 
 > M6 生产切换冻结。性能重构以[本页第20节](#20-m1m5性能重构)为目标入口，实施与测量读执行文档。前文 M0～M5 的 profile 保留为同条件测量基线。
 
-日期：2026-11-17。分析基线：`f6c0678d286ceecda9b745af6ceb2ea105a3c440`，并核对当时工作区源码。本文定义目标、算法与理由；实施单元、授权、实际结果和欠项只读[执行文档](../implementation/eengine-gi-status-2026-11.md)。全局约束依据[Native Shading 母稿](../architecture/native-shading.md)。文档和局部规划代码不表示 V3 生产路径已实现。
+日期：2026-11-17。分析基线：`f6c0678d286ceecda9b745af6ceb2ea105a3c440`，并核对当时工作区源码。本文定义目标、算法与理由；实施单元、授权、实际结果和欠项只读[执行文档](../../domains/shading.md)。全局约束依据[Native Shading 母稿](../../architecture/native-shading.md)。文档和局部规划代码不表示 V3 生产路径已实现。
 
 ## 1. 固定范围与架构裁决
 
@@ -94,7 +94,7 @@ Solstice volume 核心资源按源码为141.75MiB：voxels50.625、seeds16.875�
 
 ### 3.2 源阶段→本地产品映射
 
-下列本地名字是职责建议，尚非实现事实；拟置于 `engine/src/render/gi/v3/` 与对应 shader generator。固定来源和采用边界同步于[既有来源账本](../porting/renderer.md#gi-v3-source-map-20261117)。
+下列本地名字是职责建议，尚非实现事实；拟置于 `engine/src/render/gi/v3/` 与对应 shader generator。固定来源和采用边界同步于[既有来源账本](../../porting/renderer.md#gi-v3-source-map-20261117)。
 
 | 源文件/函数 | 拟本地 owner/消费者 | 必须保留 | 明示差异 |
 | --- | --- | --- | --- |
@@ -418,7 +418,7 @@ V3先在独立oracle和完整隔离closure中构建producer→D→同一Native�
 
 ## 13. Sponza验收与边界
 
-使用[已锁定资产](../../examples/integrated/sponza/source-lock.json)：Khronos glTF-Sample-Assets `8f492390ddc7a2ae221a1369ef560589cf8c70fb`，保留hash、Crytek/CryEngine许可记录及完整geometry/material。不换另一个同名Sponza、不重贴schema；需要recook按当前产品格式生成并保存身份。
+使用[已锁定资产](../../../examples/integrated/sponza/source-lock.json)：Khronos glTF-Sample-Assets `8f492390ddc7a2ae221a1369ef560589cf8c70fb`，保留hash、Crytek/CryEngine许可记录及完整geometry/material。不换另一个同名Sponza、不重贴schema；需要recook按当前产品格式生成并保存身份。
 
 视点复用atrium/arcade/upper/overview，覆盖日照庭院、阴影拱廊、上层、完整模型；新增重复camera path须记录精确矩阵/时间。固定曝光与scene-linear D/HDR做算法判断，显示曝光另列，不能用整体提亮称GI修复。
 

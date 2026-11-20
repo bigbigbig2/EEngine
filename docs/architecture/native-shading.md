@@ -43,7 +43,7 @@ verifies:
 
 本文定义跨模块持续有效的架构约束。总体路线与各模块的设计和执行入口见 [文档导航](../README.md)。真实实现以源码和直接消费者为准，已实现事实见 [domains](../domains/README.md)。
 
-2026-11-16 曾恢复 B++ 前的 `ceb18015` 生产链，见 恢复记录（历史归档 `6c526446:docs/implementation/EEngine_Bpp_Implementation_Plan_2026-11-16.md`）。现行 full-rate NativeSurface、紧凑 Temporal Seed、Native TAA 和效果 ABI 见 [Shading](../domains/shading.md) 及 [PerfV6 整合记录](../implementation/eengine-v6-overall-convergence-2026-11.md)。B++ 合同仅供追溯。
+2026-11-16 曾恢复 B++ 前的 `ceb18015` 生产链，见 恢复记录（历史归档 `6c526446:docs/implementation/EEngine_Bpp_Implementation_Plan_2026-11-16.md`）。现行 full-rate NativeSurface、紧凑 Temporal Seed、Native TAA 和效果 ABI 见 [Shading](../domains/shading.md) 及 [PerfV6 整合记录](../history/implementation/eengine-v6-overall-convergence-2026-11.md)。B++ 合同仅供追溯。
 
 2026-11-16用户进一步终止实例Phase1及后续重构路线，按包含Phase0和森林遍历改进的`fa3879ee`恢复GpuScene source176B/identity16B、每执行域frame336B预计算及全部直接消费者。World/View拆分、QuerySource128和128B热行均不属于当前生产ABI；不得按已终止方案自动继续迁移。实际恢复范围与验证见终止记录（历史归档 `6c526446:docs/design/eengine-final-architecture-reconstruction-execution-plan-2026-11.md`）。
 

@@ -7,57 +7,116 @@ verifies:
     - engine/package.json
     - engine/tests
     - tools/gpu-oracle.mjs
+    - tools/gpu-oracle/registry.mjs
+    - tools/check-quick.mjs
+    - tools/check-docs.mjs
+    - tools/test-build.mjs
+    - tools/test-node.mjs
+    - tools/test-node-known-failures.json
+    - validation/labs/host/host.mjs
+    - validation/labs/gi-visual/gate.mjs
+    - validation/labs/architecture-reconstruction/run.mjs
     - validation/package.json
     - validation/src/runner
 ---
 
-# 验证入口（四层验证工作流）
+# 验证体系
 
-按改动影响范围选择最小充分层级；不要求每次小改都跑全套构建、GPU 矩阵或正式性能基准。
+测试规则只在本页维护。工作线文档、AGENTS.md 和各个 lab 的 README 只放链接，不复述。
 
-## 1. 四层验证分级
+## 1. 什么时候跑什么
 
-| 层级 | 适用时机 | 标准命令（仓库根目录执行） | 典型耗时 |
-| :--- | :--- | :--- | :--- |
-| **L1 · Quick** | 日常编码、类型/局部 CPU 合同修改 | `npm run check:quick`（`engine` / `validation` / `examples` 三处 typecheck），再定向 `node --test engine/tests/<dir>/<file>.test.mjs` | 3–10 s（不含 typecheck 冷启动） |
-| **L2 · Module** | 架构单元收口（检查 ABI、构建、相关合同与局部真实 GPU 数值/生命周期） | `npm --prefix engine run build:test` → 定向 `node --test ...` → 对应真实 GPU Oracle：`node tools/gpu-oracle.mjs <name>`（查名用 `--list`） | 10–60 s |
-| **L3 · Integration** | 模块接入生产 Renderer、修改 FrameGraph/Residency/Browser 协议后 | `npm --prefix engine run build` → `npm --prefix validation run validate:registry` → `npm --prefix validation test` → 真实浏览器 Case：`node validation/src/runner/run-case.mjs <case-id>` | 1–3 min |
-| **L4 · Qualification** | 大模块完整合流、发布前或性能重构收口 | 固定构建、设备、分辨率、质量档与预热窗口，运行 `validation/labs/architecture-reconstruction/run.mjs` 同条件串行 ABBA 与长序列画质检查 | 10+ min |
+| 时机 | 跑什么 | 加载真实场景吗 | 典型耗时 |
+| --- | --- | --- | --- |
+| **每次改动** | 编辑检查：`npm run check:quick`（三处 typecheck + 文档检查）；改了着色器再加编译 oracle | 否 | ≤ 20 s |
+| **一个单元 / 步骤完成** | 模块检查：本模块的 Node 测试和合同测试 + 本模块不加载真实场景的 GPU oracle（第 3 节） | **否** | 1–2 min |
+| **工作线里程碑** | 闭合：只加载一次参考场景，在这一次加载里取完全部指标（第 4 节）。每条工作线在自己的文档里写明有几次闭合、各在什么时候 | 一次 | 约 5 min（目标） |
+| **合流或发布**（只在明确要求时） | 资格：多场景、多设备、ABBA 交替测量（第 5 节） | 多次 | 10+ min |
 
-> **测试产物新鲜度规则**：读取 `engine/.test-dist` 的 Node 测试与 GPU Oracle 均不会隐式重建；修改 `engine/src/` 后需先运行 `npm --prefix engine run build:test`。GPU 作业严格串行。Node 测试一律在**仓库根目录**执行（部分合同按根相对路径定位 `engine/tools/*`，在 `engine/` 内执行会得到 `engine/engine/...` 假失败）。
+规则：
 
-## 2. 常用精确命令
+1. **先推理，后测试。** 先读源码，把执行路径推演清楚（每帧流程、相机运动、异步事务和 pump），再改代码。不要"改一点跑一次"，不要"开始前跑一遍"。唯一的例外是重构前录等价性基线（第 2 节）。
+2. **实验不靠浏览器场景测试。** 要比较几个变体，就在合成场景里、同一个页面里 A/B 交替测量，只看相对差异。
+3. **计时数字不能作为设计依据。** 同一份 WGSL 换一种写法，编译结果就可能差一倍（GI W6 S3：trace 3.8 vs 1.65 ms）。方案靠推演代码来定，计时只用来验收；每次计时记下着色器哈希、Chrome 和驱动版本。
+4. 超过 1 分钟的命令先说明预计耗时，放后台跑；GPU 任务严格串行；跑完马上汇报；出现新的回归先停下汇报，不要自己连续排查。
 
-- **全量 Node 合同与单测**：`npm run test:node`（先 `build:test`，再跑 `engine/tests/**/*.test.mjs`，单测超时 90 s）。其中依赖第 3 节外部环境的用例在缺环境时会失败，按第 4 节分类，不视为回归。
-- **构建与校验基础设施自检**：`npm run test:infra`（`validation` registry 校验 + `validation` tests + `tools/tests`）
-- **更新并核对浏览器 Case Registry**：`npm --prefix validation run generate:registry` 后运行 `npm --prefix validation run validate:registry`
-- **GPU Oracle 清单**：`node tools/gpu-oracle.mjs --list`；条目登记在 `tools/gpu-oracle/registry.mjs`，`url` 默认由 `file` 推导，只有 `/__gpu-oracle/` 自检模块显式填写。
-- **GI 画面效果测试**（改 GI、光照、材质后必跑）：`node tools/gpu-oracle.mjs gi-sun-bounce`（解析场景的太阳反弹能量与颜色）与 `node validation/labs/gi-visual/run.mjs --scene=sponza`（Sponza 固定机位截图对照 + 相机运动闪烁，输出 `report.html`）。说明见 [validation/labs/gi-visual/README.md](../validation/labs/gi-visual/README.md)。数值 oracle 通过不代表画面正确。
-- **格式与风格检查**：`npm run format:check` · `npm run style`
-- **分发包检查**：`npm --prefix engine run test:distribution`
+## 2. 按改动类型选证明方法
 
-### 当前已知基线（2026-11-20，Windows 本机，`npm run test:node`）
+| 改动类型 | 证明方法 | 说明 |
+| --- | --- | --- |
+| 输出不变的重构（拆 kernel、改数据布局、调整管线衔接） | **等价性**：冻结状态、固定 serial 和随机种子，回读中间产物和输出，跟基线逐值对比 | 结果是确定的，只跑一次。基线要在动手前用当前代码录好 |
+| 有解析真值的数值 | 解析场景 oracle | 如 `gi-sun-bounce`：能量、颜色和可加性有硬阈值 |
+| 会改变画面的算法（采样、时域、降噪） | 合成场景：数值有限、能量守恒，看前后相对变化 | 绝对效果在闭合时看 |
+| 生命周期、竞态、ABI | Node 合同测试和单元测试 | 加上 Fake GPU 覆盖不到的真实 GPU 生命周期 oracle |
+| 性能 | 合成场景、同一页面 A/B 交替，看相对比值 | 绝对数值只在闭合时测 |
 
-1159 项：通过 994 / 失败 164 / 取消 1（约 110 s）。失败不是新回归，归为两类，修复时按 Owner 迁移或删除，不放宽断言：
+## 3. 编辑检查与模块检查
 
-| 类别 | 典型表现 | 处理方向 |
-| :--- | :--- | :--- |
-| 环境缺口 | 原生 cooker 在系统 TEMP 建目录被拒（`Cannot create Catalog placement spool` / `create_directories`）、缺 `sharp` / `ffmpeg`、Node 无 `Worker`、未设 `UPSTREAM_GEOMETRY_SOURCE_DIR` | 按第 3 节补环境；不计入代码回归 |
-| 测试过时 | geometry-product 系列 `reading 'has'`、web cooker ABI version mismatch、page reserved 字段、引用已退休模块（`frame_geometry_vertices` 等） | 随现役 Owner 迁移存活断言，删除退休表示测试 |
+- **编辑检查**：`npm run check:quick`（`tools/check-quick.mjs`）。`engine` / `validation` / `examples` 三处 typecheck 并行、增量，未改动时约 4 s，首次或大改约 15 s；之后跑 `tools/check-docs.mjs`，检查文档的 `state`、`verifies.files` 路径和相对链接。
+- **构建测试产物**：`npm --prefix engine run build:test`。Node 测试和 GPU oracle 读取 `engine/.test-dist`，不会隐式重建；改了 `engine/src/` 后必须先跑这一步。源码身份没变时会直接跳过，`node tools/test-build.mjs --force` 强制重建。
+- **定向 Node 测试**：`node --test engine/tests/<dir>/<file>.test.mjs`，一律**在仓库根目录**执行（部分合同测试按根相对路径定位 `engine/tools/*`）。
+- **GPU oracle**：`node tools/gpu-oracle.mjs <name>`，`--list` 列出全部条目（登记在 `tools/gpu-oracle/registry.mjs`）。**会加载真实场景 release（`.local/assets/<scene>/release.json`）的 oracle 不算模块检查，只在闭合时跑。**
+- **全量 Node 测试**：`npm run test:node`（约 25 s，单个测试超时 90 s），对照 `tools/test-node-known-failures.json` 判定。退出码 0 表示没有清单外的失败；1 表示有新失败，或者清单里有条目已经通过（删掉它）。`--all` 连 `skip` 项一起跑；`--update-known` 按本次结果重写清单，只在失败分类确认后使用。
+- **基础设施自检**：`npm run test:infra`（registry 校验 + `validation` tests + `tools/tests`）。
 
-`tools/tests` 另有 4 项同类环境失败（TEMP 权限、子进程超时、未配置上游源码根）。`validation` tests 15/15 通过。依赖已退休 VG owner 的 L3 Case `virtual-geometry-component` 与 `geometry-product-scale` oracle 已删除，对应语义由 `node tools/gpu-oracle.mjs m3-virtual-geometry-culling` 与 `geometry-publication-batch` / `geometry-residency-replacement` 覆盖。
+**GI 模块检查清单**：
 
-## 3. 外部环境前置条件（清晰区分环境缺口与代码回归）
+| 检查 | 命令 | 场景 |
+| --- | --- | --- |
+| 着色器编译 | `node tools/gpu-oracle.mjs gi-v3-screen-shaders` | 无（约 3 s） |
+| 世界端追踪、光照、体素、世界 | `gi-v3-trace`、`gi-v3-lighting`、`gi-v3-voxel`、`gi-v3-world` | 合成 |
+| 太阳反弹（解析真值） | `gi-sun-bounce` | 合成，改世界端或光照时跑 |
+| 画质定量（漏光、薄墙、MASK） | `gi-quality` | 合成 |
+| 等价性、合成屏幕场景 | 待建（第 6 节） | 合成 |
+| ~~`gi-v3-screen`、`gi-v3-sponza`~~ | 加载完整 Sponza，**归入闭合** | Sponza |
 
-部分离线工具与上游对照测试依赖本机可选环境，不纳入默认快速纯 Node 回归：
-- **离线原生 Cooker 测试**：需已构建且可加载运行时 DLL 的原生 cooker（`npm --prefix engine run build:native-cooker`；若 Windows 报 `3221225794 / 0xC0000142` 表示运行时 DLL 不在 `PATH`）。
-- **上游 Nyx 对照测试**：需设置环境变量 `UPSTREAM_GEOMETRY_SOURCE_DIR` 指向固定上游检出目录。
-- **视频/图像感知指标测试**：需本机 `PATH` 中可用 `ffmpeg`。
-- **浏览器 Dedicated Worker 流式测试**：Node 无浏览器 `Worker` 实现，相关端到端路径由真实浏览器 GPU Oracle / Validation Case 覆盖。
+## 4. 闭合
 
-## 4. 失败处理与有效证据合同
+现有的 `node validation/labs/gi-visual/gate.mjs`（默认约 7 min，`--full` 约 15 min）每个子步骤都单独加载场景，一次门禁要加载 4–6 次，而且固定同时跑 Sponza 和 Dungeon（`--skip=` 只能按步骤类型跳过，不能按场景）。它要换成第 6 节里只加载一次的闭合会话。GI W6 的第一次闭合在 S3 之后，那时闭合会话应该已经建好，所以不要再用 `gate.mjs` 充当闭合。
 
-- **分类优先于跳过**：遇到失败先区分「生产回归 / 测试自身过时 / 环境依赖缺失 / 退休 ABI」；严禁通过放宽断言、吞异常、用 Fake GPU 冒充真实 GPU 或跳过失败来制造通过率。
-- **随 Owner 迁移断言**：退休旧 ABI 时，同步迁移存活语义断言到新 Owner，删除无生产消费者的旧表示测试。
-- **诚实口径**：`validate:registry` 通过只证明清单合法，不代表 GPU 用例执行通过；局部 Oracle 通过不自动外推为整机 60 FPS 或全场景 AAA 资格。
-- **浏览器证据目录**：宿主协议见 [browser-harness](contracts/browser-harness.md) 与 [validation-case](contracts/validation-case.md)；原始诊断产物默认写 `.local/validation/`，不纳入 Git。
+闭合会话的规定顺序（只加载一次参考场景）：
+
+1. 静止性能窗口：预热后世界已经稳定，这时测最干净。
+2. 参考导出（整体 + 太阳/天空分项）；CPU 路径追踪参考同时在后台计算。
+3. 天空可见度。
+4. 静止 D 噪声（CV）。
+5. 推移 / 摇镜闪烁，以及运行时切换 GI。相机运动会触发世界重建，所以放在最后。
+
+判定分两部分。**回归**：跟上一次闭合的基线比，没有新增失败就算 PASS，这部分必须通过。**目标进度**：只报告数值、和目标的差距，不判失败。
+
+## 5. 资格（合流 / 发布）
+
+- 性能：`node validation/labs/architecture-reconstruction/run.mjs --scene=<sponza|dungeon|bistro> --target="GTX 1650 Ti" --frames=128 --warmup=60 [--host]`，固定构建、设备、分辨率、质量档和预热窗口，同条件串行 ABBA 交替测量。
+- 集成：`npm --prefix engine run build` → `npm --prefix validation run validate:registry` → `npm --prefix validation test` → `node validation/src/runner/run-case.mjs <case-id>`。
+- 画面：`node validation/labs/gi-visual/run.mjs --scene=<scene>`（完整运行约 12 min），参数见 [gi-visual README](../validation/labs/gi-visual/README.md)。
+- 分发包：`npm --prefix engine run test:distribution`。格式与风格：`npm run format:check` · `npm run style`。
+
+浏览器 lab 可以复用常驻宿主：`node validation/labs/host/host.mjs start|status|stop`（Vite 与 Chrome 常驻，空闲自动退出；每次运行仍新开标签页、重新加载场景）；`EENGINE_LAB_HOST=off|require` 强制冷启动或要求必须有宿主。宿主和冷启动的测试**不要同时跑**，同时跑会导致 Device lost。
+
+## 6. 待建（GI W6 测试体系改造，S3 开工前完成）
+
+| 项 | 内容 |
+| --- | --- |
+| 等价性 oracle | 在合成场景里冻结世界、固定 serial 和种子，回读 `rays[]`、probe 网格和 D，和保存的基线比较（射线类别完全一致，辐射度用相对容差） |
+| 合成屏幕 fixture | 复用 `gi-quality` / `gi-v3-world` 的几何构造，加入细几何、深度突变边缘和薄墙；支持同页 A/B 计时和一段固定的相机运动 |
+| 闭合会话 | 按第 4 节的顺序只加载一次 Sponza；把 `architecture-reconstruction` 的计时 ledger 并入 `gi-visual/page.mjs` 的会话，取代 `gate.mjs` |
+| 判定拆分 | 回归和目标进度分开（第 4 节） |
+| 诊断脚本归档 | `r0.mjs`、`r0-gather.mjs`、`gi-check.mjs`、`noise-split.mjs`、`sky-audit.mjs` 移到 `gi-visual/diag/`，不进任何流程 |
+
+## 7. 已知基线（2026-11-20，Windows 本机，`npm run test:node`）
+
+已知失败 168 项：`env:ffmpeg` 2、`env:native-cooker-temp` 45、`env:node-worker` 3、`env:upstream-geometry` 3、`flaky` 1、`stale:geometry-product` 78、`stale:retired-shader-text` 3、`stale:web-cooker-abi` 11、`timeout` 3、`unclassified` 19（明细见清单）。`env:*` 是本机缺环境（第 8 节），`stale:*` 是测试落后于现役 Owner，应随 Owner 迁移或删除，不放宽断言。`tools/tests` 另有 4 项同类环境失败（TEMP 权限、子进程超时、未配置上游源码根）。`validation` tests 15/15 通过。
+
+## 8. 外部环境前置条件
+
+- **离线原生 Cooker 测试**：需要已构建、且能加载运行时 DLL 的原生 cooker（`npm --prefix engine run build:native-cooker`；Windows 报 `3221225794 / 0xC0000142` 表示运行时 DLL 不在 `PATH`）。
+- **上游 Nyx 对照测试**：需要设置 `UPSTREAM_GEOMETRY_SOURCE_DIR`，指向固定的上游检出目录。
+- **视频 / 图像感知指标测试**：需要 `PATH` 里有 `ffmpeg`。
+- **浏览器 Dedicated Worker 流式测试**：Node 没有浏览器 `Worker`，相关路径由真实浏览器 GPU oracle / Validation Case 覆盖。
+
+## 9. 失败处理与有效证据
+
+- **先分类，再处理**：遇到失败先分清是生产回归、测试过时、环境缺失还是退休 ABI。不要通过放宽断言、吞异常、用 Fake GPU 冒充真实 GPU 或跳过失败来制造通过率。
+- **随 Owner 迁移断言**：退休旧 ABI 时，把还有效的语义断言迁移到新 Owner，删除没有生产消费者的旧表示测试。
+- **如实表述**：`validate:registry` 通过只说明清单合法，不代表 GPU 用例通过；局部 oracle 通过不能外推为整机 60 FPS 或全场景画质达标；数值 oracle 通过不代表画面正确。
+- **证据目录**：宿主协议见 [browser-harness](contracts/browser-harness.md) 与 [validation-case](contracts/validation-case.md)；原始诊断产物默认写到 `.local/validation/`，不纳入 Git。
