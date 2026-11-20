@@ -425,17 +425,18 @@ fn gi_screen_hit_radiance(position: vec3f, direction: vec3f, normal: vec3f, seed
     hit = gi_world_trace(start + direction * skip, direction, max(3.0 * h - skip, 0.0), seed);
   }
   // Fallback: exitance of the voxels around the hit that face like it (their own
-  // albedo; the previous grey 0.5 turned a red wall's bounce white).
-  let sampled = gi_world_sample_outgoing(position + normal * (0.5 * h), normal);
+  // albedo; the previous grey 0.5 turned a red wall's bounce white). Sampled at the
+  // surface itself: a surface on a cell boundary may live in the cell behind it (W6 S5).
+  let sampled = gi_world_sample_outgoing(position, normal);
   if (sampled.a > 0.0) {
     return vec4f(sampled.rgb, ${GI_SCREEN_RAY_CLASS.screenSampled}.0);
   }
   return vec4f(0.0, 0.0, 0.0, ${GI_SCREEN_RAY_CLASS.screenBlack}.0);
 }
 
-// World trace that ignores the receiver's own conservative shell: the first hit
-// within two voxels whose stored normal faces like the receiver is the same
-// surface (thin planes occupy two layers), so the ray restarts one voxel past it.
+// World trace that ignores the receiver's own voxel: the first hit within two
+// voxels whose stored normal faces like the receiver is the same surface (its cell
+// can reach up to one voxel in front of it), so the ray restarts one voxel past it.
 fn gi_world_trace_from_surface(start: vec3f, direction: vec3f, normal: vec3f, t_max: f32, seed: u32) -> GiTraceResult {
   let h = frame.previous_forward.w;
   var hit = gi_world_trace_continued(start, direction, t_max, seed);
@@ -951,8 +952,8 @@ fn reconstruct(@builtin(global_invocation_id) id: vec3u) {
     value = vec4f(light / total, 1.0 + saturate(sky / total));
   } else {
     // Unsupported pixel: world clipmap sample this frame, never queued.
-    let h = frame.previous_forward.w;
-    let sampled = gi_world_sample_irradiance(surface.position + surface.normal * (0.5 * h), surface.normal);
+    // At the surface itself: a surface on a cell boundary may live in the cell behind it (W6 S5).
+    let sampled = gi_world_sample_irradiance(surface.position, surface.normal);
     if (sampled.a > 0.01) {
       value = vec4f(sampled.rgb, 0.5);
     }

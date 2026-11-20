@@ -1,8 +1,8 @@
 import assert from "node:assert/strict";
 import { GI_VOXEL_SCAN_WGSL, GI_VOXEL_TRIANGLE_SCAN_WGSL } from "../../../.test-dist/shaders/gi_voxel_build.js";
 
-// Independent double precision separating-axis theorem. This does not use the
-// donor projection, row clipping, plane spread or production polygon clipper.
+// Independent double precision separating-axis theorem (closed boxes). This does not
+// use the donor projection, row clipping, plane spread or production polygon clipper.
 export function triangleBox(triangle, low) {
   const sub = (a, b) => a.map((v, i) => v - b[i]);
   const cross = (a, b) => [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]];
@@ -17,6 +17,60 @@ export function triangleBox(triangle, low) {
     if (Math.min(...projection) > radius + 1e-10 || Math.max(...projection) < -radius - 1e-10) return false;
   }
   return true;
+}
+
+/** Area of triangle ∩ closed box [low, low + 1]^3 by double precision polygon clipping. */
+export function overlapArea(triangle, low) {
+  let polygon = triangle.map((p) => [...p]);
+  for (let axis = 0; axis < 3; axis++) {
+    for (const [bound, keep] of [[low[axis], (v) => v >= low[axis]], [low[axis] + 1, (v) => v <= low[axis] + 1]]) {
+      const next = [];
+      for (let i = 0; i < polygon.length; i++) {
+        const p = polygon[i], q = polygon[(i + 1) % polygon.length];
+        const pin = keep(p[axis]), qin = keep(q[axis]);
+        if (pin) next.push(p);
+        if (pin !== qin) {
+          const t = (bound - p[axis]) / (q[axis] - p[axis]);
+          next.push(p.map((v, k) => v + (q[k] - v) * t));
+        }
+      }
+      polygon = next;
+      if (polygon.length < 3) return 0;
+    }
+  }
+  let area = 0;
+  for (let i = 1; i + 1 < polygon.length; i++) {
+    const u = polygon[i].map((v, k) => v - polygon[0][k]), w = polygon[i + 1].map((v, k) => v - polygon[0][k]);
+    area += Math.hypot(u[1] * w[2] - u[2] * w[1], u[2] * w[0] - u[0] * w[2], u[0] * w[1] - u[1] * w[0]) / 2;
+  }
+  return area;
+}
+
+/**
+ * Coverage contract of the scan (W6 S5): required where the overlap area is clearly
+ * positive; a plane lying on a cell boundary along its normal axis belongs only to the
+ * cell above the boundary (half-open cells) and must not cover the cell below;
+ * a triangle of at least one voxel of area must not cover cells it only touches along
+ * an edge or vertex. Returns "required", "forbidden" or "free" (tiny contacts of small
+ * triangles, which the scan may or may not cover).
+ */
+export function coverageClass(triangle, low) {
+  const [a, b, c] = triangle;
+  const e1 = b.map((v, k) => v - a[k]), e2 = c.map((v, k) => v - a[k]);
+  const face = [e1[1] * e2[2] - e1[2] * e2[1], e1[2] * e2[0] - e1[0] * e2[2], e1[0] * e2[1] - e1[1] * e2[0]];
+  const triangleArea = Math.hypot(...face) / 2;
+  const area = overlapArea(triangle, low);
+  const contactOnly = triangleArea >= 1 && area < 1e-12 && triangleBox(triangle, low);
+  for (let axis = 0; axis < 3; axis++) {
+    if (a[axis] === b[axis] && b[axis] === c[axis] && Number.isInteger(a[axis])) {
+      const onLow = a[axis] === low[axis], onHigh = a[axis] === low[axis] + 1;
+      if (onLow || onHigh) {
+        if (onHigh) return area > 0 || contactOnly ? "forbidden" : "free";
+        return area > 1e-3 * Math.min(triangleArea, 1) ? "required" : contactOnly ? "forbidden" : "free";
+      }
+    }
+  }
+  return area > 1e-3 * Math.min(triangleArea, 1) ? "required" : contactOnly ? "forbidden" : "free";
 }
 
 export async function verifyGiV3Coverage(device) {
@@ -132,16 +186,20 @@ fn main(@builtin(global_invocation_id) id:vec3u) {
     const result = new Uint32Array(read.getMappedRange()),
       numbers = new Float32Array(result.buffer);
     let checked = 0,
-      covered = 0;
+      covered = 0,
+      forbidden = 0;
     frozen.forEach((triangle, ti) => {
       if (ti === 6) return; // exactly zero surface measure
       for (let cell = 0; cell < 512; cell++) {
         const low = [cell % 8, Math.floor(cell / 8) % 8, Math.floor(cell / 64)],
           at = (ti * 512 + cell) * 4;
-        const expected = triangleBox(triangle, low);
-        if (expected) {
+        const expected = coverageClass(triangle, low);
+        if (expected === "required") {
           checked++;
-          assert.equal(result[at], 1, `SAT coverage triangle=${ti} cell=${cell}`);
+          assert.equal(result[at], 1, `coverage triangle=${ti} cell=${cell}`);
+        } else if (expected === "forbidden") {
+          forbidden++;
+          assert.equal(result[at], 0, `boundary plane covers the cell in front triangle=${ti} cell=${cell}`);
         }
         if (result[at]) {
           covered++;
@@ -159,7 +217,8 @@ fn main(@builtin(global_invocation_id) id:vec3u) {
       }
     });
     read.unmap();
-    return { triangles: triangles.length, satIntersections: checked, covered };
+    assert.ok(forbidden > 0, "the fixture has boundary planes with cells in front of them");
+    return { triangles: triangles.length, required: checked, forbiddenFront: forbidden, covered };
   } finally {
     for (const buffer of buffers) buffer.destroy();
   }

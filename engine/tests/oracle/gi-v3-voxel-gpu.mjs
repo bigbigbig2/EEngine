@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { verifyGiV3Coverage, triangleBox } from "./reference/gi-v3-coverage.mjs";
+import { verifyGiV3Coverage, coverageClass } from "./reference/gi-v3-coverage.mjs";
 import { boxDistanceSquared, readWords, rgb9e5Unpack } from "./reference/gi-world-synthetic.mjs";
 import { bppGiApertureFixture } from "../helpers/bpp-gi-aperture-fixture.mjs";
 import { GraphicsContext } from "../../.test-dist/gpu/GraphicsContext.js";
@@ -251,7 +251,7 @@ export async function runGiV3VoxelGpu(device) {
       for (const triangle of triangles) {
         const local = triangle.map((p) => p.map((v, axis) => (v - low[axis]) / BASE));
         for (let cell = 0; cell < 512; cell++) {
-          if (!sat[cell] && triangleBox(local, [cell & 7, (cell >> 3) & 7, cell >> 6])) sat[cell] = 1;
+          if (!sat[cell] && coverageClass(local, [cell & 7, (cell >> 3) & 7, cell >> 6]) === "required") sat[cell] = 1;
         }
       }
       const gpu = new Uint8Array(512);
@@ -260,15 +260,15 @@ export async function runGiV3VoxelGpu(device) {
         gpu[cell] = (word >>> (cell % 32)) & 1;
         if (sat[cell]) {
           satCells++;
-          assert.equal(gpu[cell], 1, `conservative coverage ${brick.key} cell ${cell}`);
+          assert.equal(gpu[cell], 1, `coverage ${brick.key} cell ${cell}`);
         } else if (gpu[cell]) {
           extraCells++;
         }
       }
       occupied += gpu.reduce((s, v) => s + v, 0);
       assert.equal(gpu.reduce((s, v) => s + v, 0), count, "occupancy popcount equals compact voxel count");
-      // In-brick lower bound: geometry inside this brick lies in SAT cells.
-      const truth = boxDistanceSquared(sat);
+      // In-brick lower bound: traversal must never jump over an occupied cell.
+      const truth = boxDistanceSquared(gpu);
       for (let cell = 0; cell < 512; cell++) {
         if (gpu[cell]) continue;
         const stored = (state.bricks[slotWord(world, slot, STORE.slot.distance + (cell >> 2))] >>> ((cell & 3) * 8)) & 255;

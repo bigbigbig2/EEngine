@@ -413,9 +413,9 @@ fn gather(@builtin(global_invocation_id) id: vec3u, @builtin(local_invocation_in
       let direction = gi_cosine(surface.normal, frame.work.z * rays + ray, seed);
       let origin = surface.position + surface.normal * surface.h * frame.policy.z;
       var hit = gi_world_trace_continued(origin, direction, frame.policy.w, seed);
-      // The receiver's own conservative shell (thin planes occupy two layers, so
-      // the 1.5 voxel origin offset can start inside it) is not an occluder:
-      // restart one voxel past a near hit facing like the receiver.
+      // The receiver's own surface (another cell of it can reach up to one voxel in
+      // front of this voxel's centre) is not an occluder: restart one voxel past a
+      // near hit facing like the receiver.
       if (hit.status == GI_TRACE_HIT && hit.t < 2.0 * surface.h &&
           dot(gi_normal_unpack(gi_world_voxel_word(hit.voxel, GI_VOXEL_NORMAL)), surface.normal) > 0.5) {
         let skip = hit.t + surface.h;

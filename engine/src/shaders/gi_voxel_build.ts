@@ -87,9 +87,21 @@ fn voxel_fragment(a: vec3f, b: vec3f, c: vec3f, cell: vec3f) -> Fragment {
 }
 `;
 
-/** Conservative triangle/brick coverage in brick-local voxel units [0, 8).
- * The caller supplies gi_cover_cell(cell, candidate, flags). The independent CPU
- * SAT reference composes this exact text with its own cover hook. */
+/** Triangle/brick coverage in brick-local voxel units [0, 8). The caller supplies
+ * gi_cover_cell(cell, candidate, flags). The independent CPU reference composes this
+ * exact text with its own cover hook (engine/tests/oracle/reference/gi-v3-coverage.mjs).
+ *
+ * Coverage rule (W6 S5): a cell is covered when the triangle overlaps it with positive
+ * area. Two tie-breaks keep surfaces on voxel boundaries from thickening the world
+ * (closed-box coverage put a boundary-aligned plane into both neighbouring layers and
+ * let every edge on a boundary reach one cell further, which over-occluded the sky by
+ * a voxel on each side):
+ *   - a plane lying on a cell boundary along its normal axis covers only the cell
+ *     above the boundary (half-open cells [k, k + 1)), so the two faces of a slab one
+ *     voxel thick stay in separate cells with their own normals;
+ *   - cells the triangle only touches along an edge or vertex are not covered (the
+ *     fragment is a sliver of the clip tolerance). Small triangles keep touching cells:
+ *     the sliver test is relative to the triangle area. */
 export const GI_VOXEL_TRIANGLE_SCAN_WGSL = /* wgsl */ `
 fn scan_triangle(a: vec3f, b: vec3f, c: vec3f, candidate: u32, flags: u32) {
   let face = cross(b - a, c - a);
@@ -127,6 +139,10 @@ fn scan_triangle(a: vec3f, b: vec3f, c: vec3f, candidate: u32, flags: u32) {
   let dv = -face[v] / face[w];
   let base = a[w] - du * aa.x - dv * aa.y;
   let spread = 0.5 * (abs(du) + abs(dv));
+  // A plane perpendicular to w (float noise aside) may lie on a cell boundary.
+  let flat = spread < 0.00001;
+  // Edge-only contacts are slivers of the clip tolerance (area ~1e-5 x edge length).
+  let sliver = 0.0001 * min(0.5 * length(face), 1.0);
   for (var y = low.y; y <= high.y; y += 1.0) {
     let py = y + 0.5;
     var span = vec2f(low.x + 0.5, high.x + 0.5);
@@ -138,8 +154,14 @@ fn scan_triangle(a: vec3f, b: vec3f, c: vec3f, candidate: u32, flags: u32) {
     }
     for (var x = ceil(span.x - 0.5); x <= floor(span.y - 0.5); x += 1.0) {
       let depth = base + du * (x + 0.5) + dv * py;
-      let first = max(0, i32(floor(depth - spread - 0.00001)));
-      let last = min(7, i32(floor(depth + spread + 0.00001)));
+      var first = max(0, i32(floor(depth - spread - 0.00001)));
+      var last = min(7, i32(floor(depth + spread + 0.00001)));
+      if (flat && abs(depth - round(depth)) < 0.001) {
+        // On a cell boundary (within the snap tolerance): only the cell above it.
+        let above = i32(round(depth));
+        first = max(first, above);
+        last = min(last, above);
+      }
       for (var z = first; z <= last; z++) {
         var coord = vec3u(0u);
         coord[u] = u32(x);
@@ -147,7 +169,8 @@ fn scan_triangle(a: vec3f, b: vec3f, c: vec3f, candidate: u32, flags: u32) {
         coord[w] = u32(z);
         // The polygon clip rejects cells the projected row spread admitted
         // without a real triangle/box intersection.
-        if (!voxel_fragment(a, b, c, vec3f(coord)).valid) {
+        let fragment = voxel_fragment(a, b, c, vec3f(coord));
+        if (!fragment.valid || fragment.area < sliver) {
           continue;
         }
         gi_cover_cell(coord.x + 8u * coord.y + 64u * coord.z, candidate, flags);

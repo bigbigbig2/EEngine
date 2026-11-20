@@ -49,7 +49,7 @@ verifies:
 | 部分 | 源码入口 | 结构 |
 | --- | --- | --- |
 | 事务与需求 | `GiWorld`、`GiWorldDemand`、`GiBrickPool`、`gi_world_coverage` | View 并集 / toroidal key / generation / 整份容量拒绝；只有 source signature 变化算软脏（bit 4），持久槽按 assignment 摘要复用；新 capture 从同一 Product 的上一份 cut 起步 |
-| 世界表示 | `GiVoxelWorld`、`gi_voxel_build` | 5 级 clipmap，最细 0.2 m，每级 12³ 个 brick（每个 8³ 体素）；每槽 640 B（头 64 + 8³ 占用 64 + r8 距离 512）；性能档体素 36 B（3 面入射辐照度/π），质量档 48 B（6 面） |
+| 世界表示 | `GiVoxelWorld`、`gi_voxel_build` | 覆盖规则（W6 S5a）：三角形与格子有正面积重叠才占用；正好落在格子边界上的平面只占边界之上的格子（半开区间），只沿边或顶点接触的格子不占用。5 级 clipmap，最细 0.2 m，每级 12³ 个 brick（每个 8³ 体素）；每槽 640 B（头 64 + 8³ 占用 64 + r8 距离 512）；性能档体素 36 B（3 面入射辐照度/π），质量档 48 B（6 面） |
 | 世界追踪 | `gi_trace` | 单 pass、每条射线一个 lane、48/96 步；clipmap 只升不降、空 brick 跳过、r8 距离大步、占用 DDA；离开最粗窗口算 Miss，未知/拒绝/冲突算 Unknown；步数耗尽时降两级 clipmap 续追（W6 S1） |
 | 世界光照 | `GiWorldLighting`、`gi_world_lighting` | 每帧固定 4 pass，每帧更新 8192 个体素；太阳用本帧 VSM 采样产品；最近 4 盏局部光（无阴影）；2 条 cosine gather 射线（读其他体素上一次的值 → 多次反弹）；Welford / confidence / epoch |
 | 屏幕端 | `GiScreen`、`gi_screen`、`NearestDepthPyramid` | 16 px probe、6×6 射线、2×2 交错，每帧追 1/4（1080p 2040 个 probe / 73,440 条射线）。追踪分四个 pass（W6 S3）：`probe_setup` 每个 probe 算一次表面（写入 probe 缓冲的 setup 区）；`screen_march` 按本次追踪的分层 pdf 采样射线方向（W6 S4b：一半均匀、一半按上一次 probe 的“辐射度 × cos”，方向和权重写在 `rays[]` 的后半段），只做 HiZ 短追踪 1.5 m，命中的射线按工作组顺序追加进命中队列（`screen_work` binding）；`world_resolve` 让离开屏幕的射线接 `gi_world_trace`；`hit_resolve` 只处理队列里的命中。之后 SH9 投影（按重要性权重；历史按每个交错相位上次追踪时的 VP 投影回去匹配，W6 S4a）→ 两遍 3×3 滤波 → 重建（权重 < 0.05 时当帧退回 `gi_world_sample_irradiance`）→ 两遍像素降噪 → 时域（深度校验双线性历史 + 3×3 邻域钳制）；命中经 `gi_world_mark_visible` 喂回世界的 visible 桶 |
