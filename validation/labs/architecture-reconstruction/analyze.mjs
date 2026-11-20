@@ -71,7 +71,7 @@ export function summarizeRun(raw) {
         graphBytes: graphByteLedger(windows[0]?.after?.graph?.dump) }];
     })),
     windows: (raw.windows ?? []).map((window) => ({
-      kind: window.kind, complete: window.complete,
+      kind: window.kind, complete: window.complete, ...(window.giTrace ? { giTrace: window.giTrace } : {}),
       attempts: window.attempts.length,
       accepted: window.attempts.filter((x) => x.after > x.before).length,
       cpuRenderMs: distribution(window.attempts.map((x) => x.cpuMs)),

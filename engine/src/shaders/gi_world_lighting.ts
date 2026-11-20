@@ -412,22 +412,31 @@ fn gather(@builtin(global_invocation_id) id: vec3u, @builtin(local_invocation_in
       let seed = gi_pcg(surface.voxel * 9781u + frame.work.z * 6271u + ray * 13u);
       let direction = gi_cosine(surface.normal, frame.work.z * rays + ray, seed);
       let origin = surface.position + surface.normal * surface.h * frame.policy.z;
-      var hit = gi_world_trace(origin, direction, frame.policy.w, seed);
+      var hit = gi_world_trace_continued(origin, direction, frame.policy.w, seed);
       // The receiver's own conservative shell (thin planes occupy two layers, so
       // the 1.5 voxel origin offset can start inside it) is not an occluder:
       // restart one voxel past a near hit facing like the receiver.
       if (hit.status == GI_TRACE_HIT && hit.t < 2.0 * surface.h &&
           dot(gi_normal_unpack(gi_world_voxel_word(hit.voxel, GI_VOXEL_NORMAL)), surface.normal) > 0.5) {
         let skip = hit.t + surface.h;
-        hit = gi_world_trace(origin + direction * skip, direction, max(frame.policy.w - skip, 0.0), seed);
+        hit = gi_world_trace_continued(origin + direction * skip, direction, max(frame.policy.w - skip, 0.0), seed);
         hit.t += skip;
       }
       var radiance = vec3f(0.0);
       if (hit.status == GI_TRACE_HIT) {
         radiance = gi_world_voxel_outgoing(hit.voxel, direction);
         atomicAdd(&counters[0], 1u);
+      } else if (hit.status == GI_TRACE_UNKNOWN && hit.steps >= gi_world.grid.z &&
+          gi_world_sample_outgoing(origin + direction * hit.t, -direction).a > 0.0) {
+        // W6: the step budget ran out among surfaces. Sky here leaked full sky
+        // radiance into enclosed spaces (Sponza arcade sky term 12x the path-traced
+        // reference); take the exitance of the surfaces around the end point
+        // instead (Solstice: "runs out of steps among surfaces"). An exhausted
+        // ray with no surface around its end point still reads the sky.
+        radiance = gi_world_sample_outgoing(origin + direction * hit.t, -direction).rgb;
+        atomicAdd(&counters[2], 1u);
       } else {
-        // Miss leaves the captured world; Unknown falls back to the same environment.
+        // Miss leaves the captured world; unbuilt bricks fall back to the same environment.
         radiance = gi_environment(origin + direction * hit.t, direction);
         atomicAdd(&counters[select(2u, 1u, hit.status == GI_TRACE_MISS)], 1u);
       }

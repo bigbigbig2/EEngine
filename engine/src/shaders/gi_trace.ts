@@ -205,12 +205,33 @@ fn gi_world_axis_time(origin: f32, direction: f32, boundary: f32) -> f32 {
 
 // direction must be unit length; t is distance along it.
 fn gi_world_trace(origin: vec3f, direction: vec3f, t_max: f32, seed: u32) -> GiTraceResult {
-  var result = GiTraceResult(GI_TRACE_UNKNOWN, GI_INVALID, 0.0, 0u, 0u);
+  return gi_world_trace_level(origin, direction, t_max, seed, 0u);
+}
+
+// W6: a ray that exhausts its step budget among dense geometry continues from
+// its end point two clipmap levels coarser (larger steps), so it still reaches
+// a hit or the sky. Exhausted rays read the sky before (Sponza arcade sky term
+// 12x the path-traced reference) or black (open analytic scenes -20..-38%).
+fn gi_world_trace_continued(origin: vec3f, direction: vec3f, t_max: f32, seed: u32) -> GiTraceResult {
+  var hit = gi_world_trace_level(origin, direction, t_max, seed, 0u);
+  if (hit.status == GI_TRACE_UNKNOWN && hit.steps >= gi_world.grid.z && hit.t < t_max) {
+    let start = hit.t;
+    let coarse = min(hit.level + 2u, gi_world.grid.x - 1u);
+    var next = gi_world_trace_level(origin + direction * start, direction, max(t_max - start, 0.0), seed, coarse);
+    next.t += start;
+    next.steps += hit.steps;
+    hit = next;
+  }
+  return hit;
+}
+
+fn gi_world_trace_level(origin: vec3f, direction: vec3f, t_max: f32, seed: u32, first_level: u32) -> GiTraceResult {
+  var result = GiTraceResult(GI_TRACE_UNKNOWN, GI_INVALID, 0.0, 0u, first_level);
   let max_steps = gi_world.grid.z;
   let step_axis = vec3i(sign(direction));
   let positive = direction > vec3f(0.0);
   var t = 0.0;
-  var level = 0u;
+  var level = first_level;
   var steps = 0u;
   var found = false;
   loop {

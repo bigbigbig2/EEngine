@@ -59,6 +59,14 @@ if (!Number.isSafeInteger(sweepWarmup) || sweepWarmup < 0 || (sweepWarmup && mot
 }
 // Example GI query (`?gi=`): "" keeps the example default, "0" off, "1" performance, "quality" comparison.
 const gi = option("gi", "");
+// GI W6 S0 (test-only): `--gi-trace-sweep=1.5:200,1.5:0.01,0:200` re-times one loaded
+// page per "screenDistance:worldDistance" pair (metres) by overriding the screen
+// policy inside GiScreen.writeFrame only; production policies are untouched.
+const giTraceSweep = option("gi-trace-sweep", "").split(",").filter(Boolean).map((pair) => {
+  const [screen, world] = pair.split(":").map(Number);
+  if (!Number.isFinite(screen) || !Number.isFinite(world)) throw Error(`Bad --gi-trace-sweep pair ${pair}`);
+  return { screen, world };
+});
 if (!["", "0", "1", "quality"].includes(gi) || (gi && scene === "sponza")) {
   throw Error("--gi accepts 0, 1 or quality and applies to the Bistro/Dungeon examples");
 }
@@ -326,7 +334,57 @@ try {
       await page.evaluate(({ frames, reference }) => window.phase0Ledger.replayGeometry(frames, reference),
         { frames, reference: replayReference });
     }
-    for (let repeat = 0; repeat < repeats; repeat++) {
+    for (const config of giTraceSweep) {
+      raw.giTraceSweep ??= [];
+      const applied = await page.evaluate((override) => {
+        const r = window.rendererDevTools.inspectRenderer();
+        const states = [...r.worldStates.values()].filter((s) => s?.gi);
+        const screen = states.flatMap((s) => [...s.gi.views.values()].map((v) => v.screen)).find(Boolean);
+        if (!screen) return { ok: false, reason: "no live GI screen" };
+        const proto = Object.getPrototypeOf(screen);
+        if (!proto.__giS0) {
+          const original = proto.writeFrame;
+          proto.writeFrame = function (...args) {
+            const o = window.__giTraceOverride;
+            if (!o) return original.apply(this, args);
+            const saved = this.policy;
+            this.policy = { ...saved, screenDistance: o.screen, worldDistance: o.world };
+            try { return original.apply(this, args); } finally { this.policy = saved; }
+          };
+          proto.__giS0 = true;
+        }
+        window.__giTraceOverride = override;
+        return { ok: true, policy: screen.policy };
+      }, config);
+      if (!applied.ok) throw Error(`GI trace sweep: ${applied.reason}`);
+      for (const kind of ["normal", "timestamp"]) {
+        console.log(JSON.stringify({ stage: "window", giTrace: config, kind, frames: kind === "normal" ? 64 : frames }));
+        const result = await page.evaluate(async ({ kind, frames, timeoutMs }) =>
+          window.phase0Ledger.run(kind, frames, timeoutMs), { kind, frames: kind === "normal" ? 64 : Math.min(frames, 128), timeoutMs });
+        if (!result.complete) throw Error(result.failure ?? "Incomplete diagnostic window");
+        if (kind === "timestamp") raw.windows.push({ cold, repeat: 0, chunk: 0, giTrace: config, ...result });
+      }
+      // Ray outcome of the last traced frame (rays[].w = GI_SCREEN_RAY_CLASS).
+      const classes = await page.evaluate(async () => {
+        const r = window.rendererDevTools.inspectRenderer();
+        const screen = [...r.worldStates.values()].filter((s) => s?.gi).flatMap((s) => [...s.gi.views.values()].map((v) => v.screen)).find(Boolean);
+        const buffer = screen.diagnosticResources.rays;
+        const staging = r.device.createBuffer({ size: buffer.size, usage: GPUBufferUsage.COPY_DST | GPUBufferUsage.MAP_READ });
+        const encoder = r.device.createCommandEncoder();
+        encoder.copyBufferToBuffer(buffer, 0, staging, 0, buffer.size);
+        r.device.queue.submit([encoder.finish()]);
+        await staging.mapAsync(GPUMapMode.READ);
+        const f = new Float32Array(staging.getMappedRange().slice(0));
+        staging.unmap(); staging.destroy();
+        const out = {};
+        for (let i = 3; i < f.length; i += 4) { const c = Math.round(f[i]); if (c > 0) out[c] = (out[c] ?? 0) + 1; }
+        return out;
+      });
+      raw.giTraceSweep.push({ config, classes });
+      await save();
+    }
+    if (giTraceSweep.length) await page.evaluate(() => { window.__giTraceOverride = null; });
+    for (let repeat = 0; repeat < (giTraceSweep.length ? 0 : repeats); repeat++) {
       for (const kind of geometryReplay || motion === "round-trip" ? ["timestamp"] : ["normal", "timestamp"]) {
         console.log(JSON.stringify({ stage: "window", repeat, kind, frames }));
         let remaining = frames;

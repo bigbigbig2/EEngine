@@ -1,0 +1,225 @@
+// GI W6 gate (design docs/design/eengine-gi-w6-final-2026-11.md §5 S1, §6).
+//
+//   node validation/labs/gi-visual/gate.mjs [--full] [--skip=perf,ref,sky,oracles,quick] [--label=NAME]
+//
+// Default (~12 min): GI oracles (shaders, sun-bounce, screen), sky-check,
+// path-traced reference ratios for Sponza and Dungeon (overall), GPU timing for
+// both scenes. --full adds the sun/sky split of the reference (~5 min) and the
+// Sponza quick visual run (~4 min). Results go to
+// .local/audit/gi-gate/<run>/summary.json and a one-screen table on stdout;
+// compare two runs with --compare=<runA>,<runB>.
+import { spawn } from "node:child_process";
+import { mkdir, readFile, readdir, rm, stat, writeFile } from "node:fs/promises";
+import { existsSync } from "node:fs";
+import { resolve } from "node:path";
+
+const root = resolve(import.meta.dirname, "../../..");
+const args = process.argv.slice(2);
+const option = (name, fallback) => args.find((x) => x.startsWith(`--${name}=`))?.slice(name.length + 3) ?? fallback;
+const full = args.includes("--full");
+const skip = new Set(option("skip", "").split(",").filter(Boolean));
+const label = option("label", "");
+const runId = new Date().toISOString().replaceAll(":", "-") + (label ? `-${label}` : "");
+const out = resolve(root, ".local/audit/gi-gate", runId);
+
+// Thresholds of design §1 (W6 completion) and §4.2 (S3 acceptance).
+const LIMITS = {
+  giSponzaMs: 4.5, frameP95SponzaMs: 22, giDungeonMs: 3.5,
+  refLow: 0.8, refHigh: 1.25, splitLow: 0.6, splitHigh: 1.6,
+  skyVoxelMesh: 0.8, probeVoxelLow: 0.8, probeVoxelHigh: 1.25,
+  staticCv: 0.05, flickerStage: 0.06
+};
+const GI_SCOPES = [228, 229, 230, 231, 232, 233, 234, 235, 236, 239, 240, 237];
+
+function run(script, scriptArgs = [], env = {}) {
+  return new Promise((ok) => {
+    const t0 = Date.now();
+    const child = spawn(process.execPath, [resolve(root, script), ...scriptArgs], { cwd: root, env: { ...process.env, ...env }, stdio: ["ignore", "pipe", "pipe"] });
+    let stdout = "";
+    child.stdout.on("data", (d) => { stdout += d; });
+    child.stderr.on("data", () => {});
+    child.on("close", (code) => ok({ code, stdout, ms: Date.now() - t0 }));
+  });
+}
+async function newest(dir, suffix, since) {
+  if (!existsSync(dir)) return null;
+  const entries = [];
+  for (const name of await readdir(dir)) {
+    if (!name.endsWith(suffix)) continue;
+    const s = await stat(resolve(dir, name));
+    if (s.mtimeMs >= since) entries.push([s.mtimeMs, name]);
+  }
+  entries.sort((a, b) => b[0] - a[0]);
+  return entries[0] ? resolve(dir, entries[0][1]) : null;
+}
+const log = (stage, data = {}) => console.log(JSON.stringify({ stage, ...data }));
+
+async function compare(a, b) {
+  const load = async (id) => JSON.parse(await readFile(resolve(root, ".local/audit/gi-gate", id, "summary.json"), "utf8"));
+  const [A, B] = [await load(a), await load(b)];
+  const flat = (o, p = "", acc = {}) => {
+    for (const [k, v] of Object.entries(o ?? {})) {
+      const key = p ? `${p}.${k}` : k;
+      if (v && typeof v === "object" && !Array.isArray(v)) flat(v, key, acc); else if (typeof v === "number") acc[key] = v;
+    }
+    return acc;
+  };
+  const fa = flat(A.metrics), fb = flat(B.metrics);
+  for (const key of Object.keys({ ...fa, ...fb }).sort()) {
+    const x = fa[key], y = fb[key];
+    console.log(`${key.padEnd(48)} ${x?.toFixed?.(4) ?? "—"}`.padEnd(64) + ` → ${y?.toFixed?.(4) ?? "—"}`);
+  }
+}
+
+if (option("compare", "")) {
+  const [a, b] = option("compare", "").split(",");
+  await compare(a, b);
+  process.exit(0);
+}
+
+await mkdir(out, { recursive: true });
+const t0 = Date.now();
+const summary = { runId, full, skip: [...skip], started: new Date().toISOString(), steps: {}, metrics: {}, checks: [] };
+const check = (group, name, value, limit, pass) => summary.checks.push({ group, name, value, limit, pass });
+const save = () => writeFile(resolve(out, "summary.json"), JSON.stringify(summary, null, 2));
+
+// ---------------------------------------------------------------- build
+{
+  const r = await new Promise((ok) => {
+    const child = spawn(process.platform === "win32" ? "npm.cmd" : "npm", ["--prefix", "engine", "run", "build:test"], { cwd: root, shell: true, stdio: "ignore" });
+    child.on("close", (code) => ok(code));
+  });
+  summary.steps.build = { code: r };
+  if (r !== 0) { log("error", { step: "build" }); await save(); process.exit(2); }
+}
+
+// ---------------------------------------------------------------- oracles
+if (!skip.has("oracles")) {
+  for (const oracle of ["gi-v3-screen-shaders", "gi-sun-bounce", "gi-v3-screen"]) {
+    const r = await run("tools/gpu-oracle.mjs", [oracle, "--json"]);
+    let json = null;
+    try { json = JSON.parse(r.stdout); } catch {}
+    const status = json?.status ?? "no-output";
+    summary.steps[oracle] = { ms: r.ms, status, error: json?.error?.message ?? null };
+    if (oracle === "gi-v3-screen" && json?.summary) {
+      summary.metrics.screen = { noiseFloor: json.summary.noiseFloor, convergedFrame: json.summary.convergedFrame };
+    }
+    check("oracle", oracle, status, "passed", status === "passed");
+    log("oracle", { oracle, status, ms: r.ms });
+    await save();
+  }
+}
+
+// ---------------------------------------------------------------- sky-check
+if (!skip.has("sky")) {
+  const since = Date.now();
+  const r = await run("validation/labs/gi-visual/sky-check.mjs");
+  const dir = await newest(resolve(root, ".local/validation/gi-visual"), "-sky-check", since);
+  const json = dir && existsSync(resolve(dir, "sky-check.json")) ? JSON.parse(await readFile(resolve(dir, "sky-check.json"), "utf8")) : null;
+  summary.steps.sky = { ms: r.ms, code: r.code };
+  if (json) {
+    summary.metrics.sky = {
+      floorVoxelOverMesh: json["atrium-floor"].voxelV / json["atrium-floor"].meshV,
+      midVoxelOverMesh: json["atrium-mid"].voxelV / json["atrium-mid"].meshV,
+      probeOverVoxel: json.probe.gpuSkyFraction / Math.max(1e-6, json.probe.cpuVoxelSkyLifted)
+    };
+    const m = summary.metrics.sky;
+    check("sky", "voxel / mesh (floor, mid) min", Math.min(m.floorVoxelOverMesh, m.midVoxelOverMesh), `>= ${LIMITS.skyVoxelMesh}`, Math.min(m.floorVoxelOverMesh, m.midVoxelOverMesh) >= LIMITS.skyVoxelMesh);
+    check("sky", "probe / voxel", m.probeOverVoxel, `${LIMITS.probeVoxelLow}–${LIMITS.probeVoxelHigh}`, m.probeOverVoxel >= LIMITS.probeVoxelLow && m.probeOverVoxel <= LIMITS.probeVoxelHigh);
+  }
+  log("sky", { ms: r.ms, metrics: summary.metrics.sky ?? null });
+  await save();
+}
+
+// ---------------------------------------------------------------- reference ratios
+if (!skip.has("ref")) {
+  summary.metrics.reference = {};
+  for (const scene of ["sponza", "dungeon"]) {
+    const cache = resolve(root, `.local/audit/${scene}-ref`);
+    const e1 = await run("validation/labs/gi-visual/ref-export.mjs", [`--scene=${scene}`]);
+    if (full) {
+      await run("validation/labs/gi-visual/ref-export.mjs", [`--scene=${scene}`], { REF_SPLIT: "1" });
+    } else if (existsSync(resolve(cache, "engine-split.json"))) {
+      // A split from another build must not be compared with this run's D.
+      await rm(resolve(cache, "engine-split.json"));
+    }
+    const r = await run("validation/labs/gi-visual/sponza-reference.mjs", [`--scene=${scene}`, "--paths=2048", "--bounces=12"]);
+    const ref = JSON.parse(await readFile(resolve(cache, "reference.json"), "utf8"));
+    const poses = {};
+    for (const [name, pose] of Object.entries(ref.poses)) {
+      const all = pose.summary.all;
+      poses[name] = { ratio: all.ratio400, ...(all.split ? { sun: all.split.sunRatio, sky: all.split.skyRatio } : {}) };
+      check("reference", `${scene}/${name}`, all.ratio400, `${LIMITS.refLow}–${LIMITS.refHigh}`, all.ratio400 >= LIMITS.refLow && all.ratio400 <= LIMITS.refHigh);
+      if (all.split) {
+        const lo = Math.min(all.split.sunRatio, all.split.skyRatio), hi = Math.max(all.split.sunRatio, all.split.skyRatio);
+        check("reference", `${scene}/${name} sun/sky`, `${all.split.sunRatio}/${all.split.skyRatio}`, `${LIMITS.splitLow}–${LIMITS.splitHigh}`, lo >= LIMITS.splitLow && hi <= LIMITS.splitHigh);
+      }
+    }
+    summary.metrics.reference[scene] = poses;
+    summary.steps[`ref-${scene}`] = { exportMs: e1.ms, referenceMs: r.ms };
+    log("reference", { scene, poses });
+    await save();
+  }
+}
+
+// ---------------------------------------------------------------- performance
+if (!skip.has("perf")) {
+  summary.metrics.perf = {};
+  for (const scene of ["sponza", "dungeon"]) {
+    const since = Date.now();
+    const r = await run("validation/labs/architecture-reconstruction/run.mjs", [`--scene=${scene}`, "--target=GTX 1650 Ti", "--frames=128", "--warmup=60"]);
+    const dir = await newest(resolve(root, ".local/validation/reconstruction/phase0"), `-${scene}`, since);
+    const s = dir ? JSON.parse(await readFile(resolve(dir, "summary.json"), "utf8")) : null;
+    const w = s?.windows?.find((x) => x.kind === "timestamp");
+    if (w) {
+      const p = (id) => w.passTimesMs?.[String(id)]?.p50 ?? 0;
+      const gi = GI_SCOPES.reduce((sum, id) => sum + p(id), 0);
+      summary.metrics.perf[scene] = { giMs: gi, traceMs: p(232), worldMs: p(228) + p(229) + p(230) + p(231),
+        frameP50: s.aggregate.timestamp.gpuCommandSpanMs.p50, frameP95: s.aggregate.timestamp.gpuCommandSpanMs.p95 };
+      const m = summary.metrics.perf[scene];
+      if (scene === "sponza") {
+        check("perf", "Sponza GI P50 (ms)", m.giMs, `<= ${LIMITS.giSponzaMs}`, m.giMs <= LIMITS.giSponzaMs);
+        check("perf", "Sponza frame P95 (ms)", m.frameP95, `< ${LIMITS.frameP95SponzaMs}`, m.frameP95 < LIMITS.frameP95SponzaMs);
+      } else {
+        check("perf", "Dungeon GI P50 (ms)", m.giMs, `<= ${LIMITS.giDungeonMs}`, m.giMs <= LIMITS.giDungeonMs);
+      }
+    }
+    summary.steps[`perf-${scene}`] = { ms: r.ms, code: r.code, dir };
+    log("perf", { scene, ...(summary.metrics.perf[scene] ?? {}) });
+    await save();
+  }
+}
+
+// ---------------------------------------------------------------- quick visual
+if (full && !skip.has("quick")) {
+  const since = Date.now();
+  const r = await run("validation/labs/gi-visual/run.mjs", ["--scene=sponza", "--quick"]);
+  const dir = await newest(resolve(root, ".local/validation/gi-visual"), "-sponza", since);
+  const m = dir ? JSON.parse(await readFile(resolve(dir, "metrics.json"), "utf8")) : null;
+  if (m) {
+    summary.metrics.visual = {
+      staticCv: m.motion?.static?.meanTemporalCv, staticNoisy: m.motion?.static?.noisyFraction,
+      dollyFlickerP95: m.motion?.dolly?.flickerP95, panFlickerP95: m.motion?.pan?.flickerP95,
+      runtimeToggle: m.runtimeToggle?.ok ? 1 : 0, failedVerdicts: m.verdicts.filter((v) => !v.pass).length
+    };
+    const v = summary.metrics.visual;
+    check("visual", "static D CV", v.staticCv, `<= ${LIMITS.staticCv}`, v.staticCv <= LIMITS.staticCv);
+    check("visual", "flicker p95 max(dolly, pan)", Math.max(v.dollyFlickerP95, v.panFlickerP95), `<= ${LIMITS.flickerStage} (stage)`, Math.max(v.dollyFlickerP95, v.panFlickerP95) <= LIMITS.flickerStage);
+    check("visual", "runtime GI toggle", v.runtimeToggle, "1", v.runtimeToggle === 1);
+  }
+  summary.steps.quick = { ms: r.ms, code: r.code, dir };
+  log("visual", summary.metrics.visual ?? null);
+  await save();
+}
+
+summary.ended = new Date().toISOString();
+summary.totalMs = Date.now() - t0;
+summary.passed = summary.checks.every((c) => c.pass);
+await save();
+console.log("\nGI gate", runId, `${Math.round(summary.totalMs / 1000)} s`, summary.passed ? "PASS" : "FAIL");
+for (const c of summary.checks) {
+  const value = typeof c.value === "number" ? c.value.toFixed(3) : String(c.value);
+  console.log(`${c.pass ? "PASS" : "FAIL"}  ${c.group.padEnd(10)} ${c.name.padEnd(38)} ${value.padStart(12)}   ${c.limit}`);
+}
+console.log(`summary: ${resolve(out, "summary.json")}`);
+process.exitCode = summary.passed ? 0 : 1;

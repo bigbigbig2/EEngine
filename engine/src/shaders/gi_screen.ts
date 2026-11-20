@@ -428,11 +428,11 @@ fn gi_screen_hit_radiance(position: vec3f, direction: vec3f, normal: vec3f, seed
 // surface (thin planes occupy two layers), so the ray restarts one voxel past it.
 fn gi_world_trace_from_surface(start: vec3f, direction: vec3f, normal: vec3f, t_max: f32, seed: u32) -> GiTraceResult {
   let h = frame.previous_forward.w;
-  var hit = gi_world_trace(start, direction, t_max, seed);
+  var hit = gi_world_trace_continued(start, direction, t_max, seed);
   if (hit.status == GI_TRACE_HIT && hit.t < 2.0 * h &&
       dot(gi_normal_unpack(gi_world_voxel_word(hit.voxel, GI_VOXEL_NORMAL)), normal) > 0.5) {
     let skip = hit.t + h;
-    hit = gi_world_trace(start + direction * skip, direction, max(t_max - skip, 0.0), seed);
+    hit = gi_world_trace_continued(start + direction * skip, direction, max(t_max - skip, 0.0), seed);
     hit.t += skip;
   }
   return hit;
@@ -483,8 +483,14 @@ fn trace(@builtin(global_invocation_id) id: vec3u) {
       if (ray % 3u == 0u) {
         gi_world_mark_visible(world.voxel);
       }
+    } else if (world.status == GI_TRACE_UNKNOWN && world.steps >= gi_world.grid.z &&
+        gi_world_sample_outgoing(start + direction * world.t, -direction).a > 0.0) {
+      // Step budget exhausted among surfaces: nearest surfaces, not the sky (W6);
+      // with no surface around the end point the ray still reads the sky below.
+      radiance = gi_world_sample_outgoing(start + direction * world.t, -direction).rgb;
+      ray_class = ${GI_SCREEN_RAY_CLASS.screenSampled}.0;
     } else {
-      // Miss leaves the captured world; Unknown falls back to the same environment.
+      // Miss leaves the captured world; unbuilt bricks fall back to the same environment.
       radiance = gi_environment(start + direction * world.t, direction);
       ray_class = select(${GI_SCREEN_RAY_CLASS.environmentMiss}.0, ${GI_SCREEN_RAY_CLASS.environmentUnknown}.0,
         world.status == GI_TRACE_UNKNOWN);
