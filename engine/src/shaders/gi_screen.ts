@@ -168,7 +168,8 @@ const GI_PROBES_RAW: u32 = 0u;
 const GI_PROBES_NEAR: u32 = 1u;
 const GI_PROBES_FAR: u32 = 2u;
 // Probe setup region (W6 S3): one entry per traced slot after the three grids;
-// position = (world position, linear depth), normal = (world normal, 1 if valid).
+// position = (world position, linear depth), normal = (world normal, 1 if valid),
+// sh = the 6x6 strata pdf of this trace (sum 1, sh[k / 4][k % 4], W6 S4b).
 const GI_PROBES_SETUP: u32 = 3u;
 
 // Screen work (W6 S3): [0] queued screen hits, [1 + i] ray index of hit i.
@@ -306,20 +307,9 @@ fn gi_basis(n: vec3f) -> mat3x3f {
   return mat3x3f(vec3f(1.0 + s * n.x * n.x * a, s * b, -s * n.x), vec3f(b, s + n.y * n.y * a, -n.y), n);
 }
 
-// Stratified 6x6 uniform hemisphere (z = cos theta uniform). One Cranley-Patterson
-// offset per probe trace follows the R2 low-discrepancy sequence, so consecutive
-// traces of a tile fill the strata evenly instead of re-randomising.
-fn gi_probe_direction(tile: vec2u, ray: u32, normal: vec3f) -> vec3f {
-  let cell = vec2u(ray % 6u, ray / 6u);
-  let seed = tile.x * 2957u + tile.y * 6113u;
-  let trace_index = f32((frame.work.z >> 2u) & 0xffffu);
-  let offset = fract(vec2f(hash_to_unit(seed), hash_to_unit(seed + 1u)) +
-    trace_index * vec2f(0.7548776662466927, 0.5698402909980532));
-  let uv = (vec2f(cell) + offset) / 6.0;
-  let z = 1.0 - uv.x;
-  let r = sqrt(max(0.0, 1.0 - z * z));
-  return gi_basis(normal) * vec3f(r * cos(TAU * uv.y), r * sin(TAU * uv.y), z);
-}
+// Probe rays: stratified 6x6 uniform hemisphere (z = cos theta uniform), one
+// Cranley-Patterson offset per probe trace along the R2 sequence, warped by the strata
+// pdf of the trace (gi_probe_sample).
 
 fn gi_project_screen(p: vec3f) -> vec3f {
   let clip = frame.current_vp * vec4f(p, 1.0);
@@ -458,6 +448,8 @@ fn gi_world_trace_from_surface(start: vec3f, direction: vec3f, normal: vec3f, t_
   return hit;
 }
 
+// rays[]: [0, count) per-ray result (radiance, GI_SCREEN_RAY_CLASS), [count, 2 count)
+// the drawn direction and importance weight of the same ray (gi_drawn_ray).
 // Pending ray state between screen_march and the resolve passes (rays[].w < 0);
 // every pending ray is resolved in the same frame, so readers only see classes > 0.
 const GI_RAY_PENDING_MISS: f32 = -1.0;
@@ -480,6 +472,66 @@ struct GiProbeRay {
 }
 
 // Origin and direction of a traced ray from its probe's setup entry.
+fn gi_strata_pdf(setup: u32, k: u32) -> f32 {
+  return probes[setup].sh[k / 4u][k % 4u];
+}
+
+// Importance-sampled probe ray (W6 S4b). The stratified sample (6x6 cell + one R2
+// offset per trace) is warped through the setup entry's piecewise-constant strata
+// pdf: marginal over the polar rows, then conditional over the azimuth columns. A
+// uniform pdf reproduces the plain stratified pattern. w = 1 / (36 pdf of the cell).
+fn gi_probe_sample(slot: u32, tile: vec2u, ray: u32, normal: vec3f) -> vec4f {
+  let setup = gi_setup_index(slot);
+  let cell = vec2u(ray % 6u, ray / 6u);
+  let seed = tile.x * 2957u + tile.y * 6113u;
+  let trace_index = f32((frame.work.z >> 2u) & 0xffffu);
+  let offset = fract(vec2f(hash_to_unit(seed), hash_to_unit(seed + 1u)) +
+    trace_index * vec2f(0.7548776662466927, 0.5698402909980532));
+  let u = (vec2f(cell) + offset) / 6.0;
+  var row = 0u;
+  var below = 0.0;
+  var row_p = 0.0;
+  for (var a = 0u; a < 6u; a++) {
+    var p = 0.0;
+    for (var b = 0u; b < 6u; b++) {
+      p += gi_strata_pdf(setup, a * 6u + b);
+    }
+    row = a;
+    row_p = p;
+    if (u.x < below + p || a == 5u) {
+      break;
+    }
+    below += p;
+  }
+  let tx = saturate((u.x - below) / max(row_p, 1e-12));
+  var column = 0u;
+  var left = 0.0;
+  var cell_p = 0.0;
+  for (var b = 0u; b < 6u; b++) {
+    let p = gi_strata_pdf(setup, row * 6u + b) / max(row_p, 1e-12);
+    column = b;
+    cell_p = p;
+    if (u.y < left + p || b == 5u) {
+      break;
+    }
+    left += p;
+  }
+  let ty = saturate((u.y - left) / max(cell_p, 1e-12));
+  let uv = (vec2f(f32(row), f32(column)) + vec2f(tx, ty)) / 6.0;
+  let z = 1.0 - uv.x;
+  let r = sqrt(max(0.0, 1.0 - z * z));
+  let direction = gi_basis(normal) * vec3f(r * cos(TAU * uv.y), r * sin(TAU * uv.y), z);
+  return vec4f(direction, 1.0 / max(36.0 * gi_strata_pdf(setup, row * 6u + column), 1e-6));
+}
+
+// Drawn ray of this trace (rays[gi_ray_count() + index] = (direction, -weight), written
+// by screen_march). The weight is stored negative so ray-class readers of rays[]
+// (w > 0) ignore this region.
+fn gi_drawn_ray(index: u32) -> vec4f {
+  let drawn = rays[gi_ray_count() + index];
+  return vec4f(drawn.xyz, -drawn.w);
+}
+
 fn gi_probe_ray(index: u32) -> GiProbeRay {
   var result: GiProbeRay;
   let slot = index / GI_RAYS;
@@ -487,7 +539,7 @@ fn gi_probe_ray(index: u32) -> GiProbeRay {
   result.valid = setup.normal.w > 0.5;
   result.ray = index % GI_RAYS;
   result.normal = setup.normal.xyz;
-  result.direction = gi_probe_direction(gi_active_tile(slot), result.ray, result.normal);
+  result.direction = gi_drawn_ray(index).xyz;
   result.origin = setup.position.xyz + result.normal * (0.01 + setup.position.w * 0.002);
   return result;
 }
@@ -517,6 +569,37 @@ fn probe_setup(@builtin(global_invocation_id) id: vec3u) {
   let setup = gi_setup_index(id.x);
   probes[setup].position = vec4f(surface.position, surface.depth);
   probes[setup].normal = vec4f(surface.normal, select(0.0, 1.0, surface.valid));
+  // Strata pdf (W6 S4b): half uniform, half "radiance x cos" of the previous probe of
+  // this tile (same compatibility test as the history), evaluated at each cell centre.
+  var guide: array<f32, 36>;
+  var total = 0.0;
+  if (surface.valid && frame.work.w != 0u) {
+    let previous = probes[gi_probe_index(GI_PROBES_RAW, tile.y * frame.size.z + tile.x)];
+    let n = surface.normal;
+    let delta = previous.position.xyz - surface.position;
+    if (previous.position.w > 0.0 && previous.sh[0].w >= 1.0 && dot(previous.normal.xyz, n) >= 0.9 &&
+        abs(dot(delta, n)) <= surface.depth * 0.01 + 0.02 &&
+        length(delta - n * dot(delta, n)) <= surface.depth * 0.03 + 0.03) {
+      let basis = gi_basis(n);
+      for (var k = 0u; k < 36u; k++) {
+        let uv = (vec2f(f32(k / 6u), f32(k % 6u)) + 0.5) / 6.0;
+        let z = 1.0 - uv.x;
+        let r = sqrt(max(0.0, 1.0 - z * z));
+        let d = basis * vec3f(r * cos(TAU * uv.y), r * sin(TAU * uv.y), z);
+        let y = sh_basis(d);
+        var radiance = vec3f(0.0);
+        for (var i = 0u; i < 9u; i++) {
+          radiance += previous.sh[i].xyz * y[i];
+        }
+        guide[k] = max(dot(radiance, vec3f(0.2126, 0.7152, 0.0722)), 0.0) * z;
+        total += guide[k];
+      }
+    }
+  }
+  for (var k = 0u; k < 36u; k++) {
+    let p = select(1.0 / 36.0, 0.5 / 36.0 + 0.5 * guide[k] / total, total > 1e-8);
+    probes[setup].sh[k / 4u][k % 4u] = p;
+  }
 }
 
 var<workgroup> gi_wg_hits: atomic<u32>;
@@ -527,6 +610,10 @@ fn screen_march(@builtin(global_invocation_id) id: vec3u, @builtin(local_invocat
   var hit = false;
   var local_hit = 0u;
   if (id.x < gi_ray_count()) {
+    let slot = id.x / GI_RAYS;
+    let setup = probes[gi_setup_index(slot)];
+    let drawn = gi_probe_sample(slot, gi_active_tile(slot), id.x % GI_RAYS, setup.normal.xyz);
+    rays[gi_ray_count() + id.x] = vec4f(drawn.xyz, -drawn.w);
     let probe = gi_probe_ray(id.x);
     if (probe.valid) {
       let screen = gi_screen_trace(probe.origin, probe.direction);
@@ -643,11 +730,13 @@ fn project(@builtin(global_invocation_id) id: vec3u) {
   var probe: GiProbe;
   let surface = gi_probe_surface(tile);
   var valid = surface.valid;
+  // Importance weights 1 / (36 pdf) (W6 S4b): the ray mean and every sum below are
+  // estimators of hemisphere integrals with the trace's strata pdf.
   var mean = vec3f(0.0);
   for (var ray = 0u; ray < GI_RAYS; ray++) {
     let sample = rays[id.x * GI_RAYS + ray];
     valid = valid && sample.w > 0.0;
-    mean += sample.xyz / f32(GI_RAYS);
+    mean += sample.xyz * gi_drawn_ray(id.x * GI_RAYS + ray).w / f32(GI_RAYS);
   }
   let slot = tile.y * frame.size.z + tile.x;
   if (valid) {
@@ -659,14 +748,15 @@ fn project(@builtin(global_invocation_id) id: vec3u) {
     for (var ray = 0u; ray < GI_RAYS; ray++) {
       let sample = rays[id.x * GI_RAYS + ray];
       let value = sample.xyz;
-      let d = gi_probe_direction(tile, ray, n);
+      let drawn = gi_drawn_ray(id.x * GI_RAYS + ray);
+      let d = drawn.xyz;
       let up = sh_basis(d);
       let down = sh_basis(d - 2.0 * dot(d, n) * n);
       for (var i = 0u; i < 9u; i++) {
-        probe.sh[i] += vec4f((value * up[i] + mean * down[i]) * (TAU / f32(GI_RAYS)), 0.0);
+        probe.sh[i] += vec4f((value * up[i] + mean * down[i]) * (TAU / f32(GI_RAYS) * drawn.w), 0.0);
       }
-      // Uniform hemisphere rays: cosine-weighted visibility = sum(cos v) / sum(cos).
-      let c = max(dot(d, n), 0.0);
+      // Cosine-weighted visibility = sum(w cos v) / sum(w cos).
+      let c = max(dot(d, n), 0.0) * drawn.w;
       cosine += c;
       sky += c * select(0.0, 1.0, sample.w >= ${GI_SCREEN_RAY_CLASS.environmentMiss}.0);
     }

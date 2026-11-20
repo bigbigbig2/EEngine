@@ -5,7 +5,7 @@ import { PerspectiveCamera } from "../../.test-dist/camera/PerspectiveCamera.js"
 import { GI_SCREEN_BINDINGS as B, GI_SCREEN_RAY_CLASS } from "../../.test-dist/shaders/gi_screen.js";
 import { evaluationImageKernels } from "./texture-fixture.mjs";
 import { boxMesh, matte, constantEnvironment, worldEvidence } from "./reference/gi-scene-reference.mjs";
-import { GI_SCREEN_REFERENCE_COMMIT, GI_SCREEN_REFERENCE_WGSL } from "./fixtures/gi-screen-reference-982ef3e8.mjs";
+import { GI_SCREEN_REFERENCE } from "./fixtures/gi-screen-reference.mjs";
 import { ROOM_BOXES as BOXES, ROOM_POSE as POSE, ROOM_SUN as SUN, ROOM_SKY as SKY } from "./fixtures/gi-screen-room.mjs";
 
 /*
@@ -14,12 +14,12 @@ import { ROOM_BOXES as BOXES, ROOM_POSE as POSE, ROOM_SUN as SUN, ROOM_SKY as SK
  * A refactor of the screen trace (W6 S3: splitting the trace kernel) must keep
  * every traced ray. This oracle runs the production Renderer on a synthetic
  * room built to exercise every ray path (screen hits at a wall base, a pillar
- * edge and a thin rod; world hits; sky through a roof opening), and on each
- * captured frame dispatches the frozen reference `trace` kernel
- * (fixtures/gi-screen-reference-*.mjs) right after production's screen passes,
- * in the same command buffer, against the same frame uniform, depth, nearest
- * pyramid and world store. Production `rays[]` and the reference rays are then
- * compared ray by ray: class (rays[].w) and radiance.
+ * edge and a thin rod; world hits; sky through a roof opening). On each captured
+ * frame the probe grid is copied before production's screen passes; after them the
+ * frozen reference trace stages (fixtures/gi-screen-reference.mjs) run in the same
+ * command buffer on that copy, with the same frame uniform, depth, nearest pyramid
+ * and world store. Production `rays[]` and the reference rays are then compared ray
+ * by ray: class (rays[].w) and radiance.
  *
  * No real scene is loaded: this is a module check.
  */
@@ -133,29 +133,39 @@ export async function runGiScreenEquivalenceGpu() {
     const variant = renderer.worldStates.get(scene).gi.world.worldLighting.environmentVariant;
     if (variant.physical || variant.clouds) throw new Error(`reference covers physical=false clouds=false, scene uses ${JSON.stringify(variant)}`);
     const raysPerFrame = screen.capacity.raysPerFrame;
+    const activeProbes = screen.capacity.activeColumns * screen.capacity.activeRows;
     const rayBytes = raysPerFrame * 16;
-    const referenceRays = device.createBuffer({ label: "equivalence reference rays", size: rayBytes, usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_SRC });
+    const reference = GI_SCREEN_REFERENCE;
+    const referenceRays = device.createBuffer({ label: "equivalence reference rays", size: rayBytes * reference.rayEntries,
+      usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_SRC });
+    const probeBytes = screen.diagnosticResources.probes.size;
+    const referenceProbes = device.createBuffer({ label: "equivalence reference probes", size: probeBytes,
+      usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST });
+    const referenceWork = device.createBuffer({ label: "equivalence reference screen work", size: 4 * (1 + raysPerFrame), usage: GPUBufferUsage.STORAGE });
     const dummyTexture = (format, usage) => device.createTexture({ size: [1, 1], format, usage }).createView();
     const readTexture = dummyTexture("rgba16float", GPUTextureUsage.TEXTURE_BINDING);
     const writeTexture = dummyTexture("rgba16float", GPUTextureUsage.STORAGE_BINDING);
     const writeVisibility = dummyTexture("rgba8unorm", GPUTextureUsage.STORAGE_BINDING);
-    const dummyWork = device.createBuffer({ label: "equivalence dummy screen work", size: 16, usage: GPUBufferUsage.STORAGE });
-    let referencePipeline = null;
+    let referencePipelines = null;
     let job = null;
 
     proto = Object.getPrototypeOf(screen);
     originalEncode = proto.encode;
     proto.encode = function (command, input, pipelines) {
+      const capturing = this === screen && job !== null && !job.encoded;
+      // Probe grid as production's trace reads it (before this frame's passes).
+      if (capturing) command.gpu_encoder.copyBufferToBuffer(this.probes, 0, referenceProbes, 0, probeBytes);
       originalEncode.call(this, command, input, pipelines);
-      if (this !== screen || job === null || job.encoded) return;
+      if (!capturing) return;
       const lighting = input.lighting;
-      referencePipeline ??= device.createComputePipeline({
-        label: `GI screen equivalence reference ${GI_SCREEN_REFERENCE_COMMIT}`,
-        layout: device.createPipelineLayout({
+      if (!referencePipelines) {
+        const layout = device.createPipelineLayout({
           bindGroupLayouts: [pipelines.screenLayout, lighting.screenLayouts.world, lighting.screenLayouts.capture]
-        }),
-        compute: { module: device.createShaderModule({ code: GI_SCREEN_REFERENCE_WGSL }), entryPoint: "trace" }
-      });
+        });
+        const module = device.createShaderModule({ code: reference.wgsl });
+        referencePipelines = reference.stages.map((stage) => ({ ...stage, pipeline: device.createComputePipeline({
+          label: `GI screen equivalence reference ${reference.label} ${stage.entry}`, layout, compute: { module, entryPoint: stage.entry } }) }));
+      }
       const group = device.createBindGroup({
         layout: pipelines.screenLayout,
         entries: [
@@ -163,22 +173,24 @@ export async function runGiScreenEquivalenceGpu() {
           { binding: B.depth, resource: input.depth.createView() },
           { binding: B.nearest, resource: input.nearest.createView() },
           { binding: B.rays, resource: { buffer: referenceRays } },
-          { binding: B.probes, resource: { buffer: this.probes } },
+          { binding: B.probes, resource: { buffer: referenceProbes } },
           { binding: B.reconstructed, resource: readTexture },
           { binding: B.history, resource: readTexture },
           { binding: B.output, resource: writeTexture },
           { binding: B.visibility, resource: writeVisibility },
-          ...(B.work === undefined ? [] : [{ binding: B.work, resource: { buffer: dummyWork } }])
+          ...(B.work === undefined ? [] : [{ binding: B.work, resource: { buffer: referenceWork } }])
         ]
       });
       const encoder = command.gpu_encoder;
-      const pass = encoder.beginComputePass({ label: "GI screen equivalence reference trace" });
-      pass.setPipeline(referencePipeline);
-      pass.setBindGroup(0, group);
-      pass.setBindGroup(1, lighting.worldBindGroup);
-      pass.setBindGroup(2, lighting.captureBindGroup);
-      pass.dispatchWorkgroups(Math.ceil(raysPerFrame / 64));
-      pass.end();
+      for (const stage of referencePipelines) {
+        const pass = encoder.beginComputePass({ label: `GI screen equivalence reference ${stage.entry}` });
+        pass.setPipeline(stage.pipeline);
+        pass.setBindGroup(0, group);
+        pass.setBindGroup(1, lighting.worldBindGroup);
+        pass.setBindGroup(2, lighting.captureBindGroup);
+        pass.dispatchWorkgroups(Math.ceil((stage.lanes === "probes" ? activeProbes : raysPerFrame) / 64));
+        pass.end();
+      }
       job.production = device.createBuffer({ size: rayBytes, usage: GPUBufferUsage.COPY_DST | GPUBufferUsage.MAP_READ });
       job.reference = device.createBuffer({ size: rayBytes, usage: GPUBufferUsage.COPY_DST | GPUBufferUsage.MAP_READ });
       encoder.copyBufferToBuffer(this.diagnosticResources.rays, 0, job.production, 0, rayBytes);
@@ -206,11 +218,13 @@ export async function runGiScreenEquivalenceGpu() {
     }
     job = null;
     referenceRays.destroy();
+    referenceProbes.destroy();
+    referenceWork.destroy();
 
     const fraction = (name) => (total.classes[name] ?? 0) / Math.max(1, total.traced);
     const screenHits = fraction("screenVoxel") + fraction("screenSampled") + fraction("screenBlack");
     const summary = {
-      reference: GI_SCREEN_REFERENCE_COMMIT,
+      reference: reference.label,
       settleMs,
       raysPerFrame,
       capturedFrames: CAPTURED_FRAMES,

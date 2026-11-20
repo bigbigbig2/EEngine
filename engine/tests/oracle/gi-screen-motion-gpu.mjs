@@ -23,6 +23,8 @@ import { COLONNADE_BOXES, ROOM_POSE, ROOM_SUN, ROOM_SKY } from "./fixtures/gi-sc
  *                 because the same texel shows another surface point)
  *   reprojected   the same test against the previous frame's D at the reprojected
  *                 position of the same surface point (what a viewer sees as flicker)
+ * The static window also reports the per-texel temporal CV of D luminance and the
+ * mean D luminance (an energy check when the sampling changes).
  * The values are relative: they compare two versions of the screen code on the
  * same scene; absolute effect is judged in the Sponza closure.
  */
@@ -144,6 +146,8 @@ export async function runGiScreenMotionGpu() {
       previous = null;
       previousView = null;
       const resets = [], flickers = [], reprojected = [];
+      // Static window only: per-texel temporal statistics of D luminance.
+      const still = name === "static" ? { sum: null, sq: null, n: null } : null;
       let tracedTotal = 0, resetTotal = 0;
       for (let i = 0; i < FRAMES; i++) {
         place(...poseAt(i / (FRAMES - 1)));
@@ -155,6 +159,18 @@ export async function runGiScreenMotionGpu() {
         const d = await readD(device, screen.diffuse);
         const [position, target] = poseAt(i / (FRAMES - 1));
         const view = viewOf(camera.viewProjectionMatrix, position, target.map((v, a) => v - position[a]));
+        if (still) {
+          still.sum ??= new Float64Array(d.depth.length);
+          still.sq ??= new Float64Array(d.depth.length);
+          still.n ??= new Uint16Array(d.depth.length);
+          for (let k = 0; k < d.depth.length; k++) {
+            if (!(d.depth[k] > 0)) continue;
+            const l = lum(d.color[k * 3], d.color[k * 3 + 1], d.color[k * 3 + 2]);
+            still.sum[k] += l;
+            still.sq[k] += l * l;
+            still.n[k]++;
+          }
+        }
         const f = flickerOf(d);
         if (f !== null) flickers.push(f);
         const r = reprojectedOf(d, view);
@@ -162,7 +178,21 @@ export async function runGiScreenMotionGpu() {
         previous = d;
         previousView = view;
       }
-      return { name, historyReset: resetTotal / Math.max(1, tracedTotal), historyResetP95: percentile(resets, 0.95),
+      let temporalCv = null, meanLuminance = null;
+      if (still) {
+        let cvSum = 0, pixels = 0, lumSum = 0;
+        for (let k = 0; k < still.n.length; k++) {
+          if (still.n[k] !== FRAMES) continue;
+          const mean = still.sum[k] / FRAMES;
+          if (!(mean > 1e-6)) continue;
+          cvSum += Math.sqrt(Math.max(0, still.sq[k] / FRAMES - mean * mean)) / mean;
+          lumSum += mean;
+          pixels++;
+        }
+        temporalCv = cvSum / Math.max(1, pixels);
+        meanLuminance = lumSum / Math.max(1, pixels);
+      }
+      return { name, ...(still ? { temporalCv, meanLuminance } : {}), historyReset: resetTotal / Math.max(1, tracedTotal), historyResetP95: percentile(resets, 0.95),
         flickerMean: flickers.reduce((a, b) => a + b, 0) / Math.max(1, flickers.length), flickerP95: percentile(flickers, 0.95),
         reprojectedMean: reprojected.reduce((a, b) => a + b, 0) / Math.max(1, reprojected.length), reprojectedP95: percentile(reprojected, 0.95) };
     };

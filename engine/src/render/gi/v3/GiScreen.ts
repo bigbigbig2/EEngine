@@ -56,6 +56,7 @@ export interface GiScreenCapacity {
   readonly outputHeight: number;
   readonly outputShift: 0 | 1;
   readonly raysPerFrame: number;
+  readonly rayBytes: number;
   readonly probeBytes: number;
   readonly workBytes: number;
   readonly bufferBytes: number;
@@ -81,7 +82,9 @@ export function planGiScreenCapacity(width: number, height: number, policy: GiSc
   // screen work: hit counter and one ray index per possible hit.
   const probeBytes = (3 * probeCount + activeColumns * activeRows) * GI_SCREEN_ABI.probeBytes;
   const workBytes = 4 * (1 + raysPerFrame);
-  const bufferBytes = GI_SCREEN_ABI.frameBytes + raysPerFrame * GI_SCREEN_ABI.rayBytes + probeBytes + workBytes;
+  // Rays: per-ray result plus the drawn direction / importance weight (W6 S4b).
+  const rayBytes = 2 * raysPerFrame * GI_SCREEN_ABI.rayBytes;
+  const bufferBytes = GI_SCREEN_ABI.frameBytes + rayBytes + probeBytes + workBytes;
   // Reconstruction, denoise scratch and two temporal histories (rgba16float) and
   // the sky visibility / reactivity of Native Surface (rgba8unorm).
   const textureBytes = 4 * outputWidth * outputHeight * 8 + outputWidth * outputHeight * 4;
@@ -96,6 +99,7 @@ export function planGiScreenCapacity(width: number, height: number, policy: GiSc
     outputHeight,
     outputShift,
     raysPerFrame,
+    rayBytes,
     probeBytes,
     workBytes,
     bufferBytes,
@@ -249,7 +253,7 @@ export class GiScreen extends GiGpuOwner {
       this.frameBuffer = this.allocate("frame", GI_SCREEN_ABI.frameBytes, GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST);
       this.rays = this.allocate(
         "traced rays",
-        capacity.raysPerFrame * GI_SCREEN_ABI.rayBytes,
+        capacity.rayBytes,
         GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_SRC
       );
       // Raw grid, near-filtered and far-filtered copies and the probe setup region in one binding.

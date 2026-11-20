@@ -68,7 +68,7 @@ verifies:
 | 世界端追踪、光照、体素、世界 | `gi-v3-trace`、`gi-v3-lighting`、`gi-v3-voxel`、`gi-v3-world` | 合成 |
 | 太阳反弹（解析真值） | `gi-sun-bounce` | 合成，改世界端或光照时跑 |
 | 画质定量（漏光、薄墙、MASK） | `gi-quality` | 合成 |
-| 屏幕追踪等价性（射线逐条对比冻结参考） | `gi-screen-equivalence` | 合成房间（约 1 min） |
+| 屏幕追踪等价性（射线逐条对比冻结参考） | `gi-screen-equivalence` | 合成房间（约 1 min）；参考快照在 `fixtures/gi-screen-reference.mjs` |
 | 运动稳定性（probe 历史被拒比例、D 闪烁：同一像素 / 重投影到同一表面点） | `gi-screen-motion` | 合成柱廊（约 2 min），只做版本间的相对比较 |
 | ~~`gi-v3-screen`、`gi-v3-sponza`~~ | 加载完整 Sponza，**归入闭合** | Sponza |
 
@@ -97,7 +97,7 @@ GI 的闭合：`node validation/labs/gi-visual/closure.mjs --label=<名称> [--b
 
 ## 6. 待建（GI W6 测试体系改造）
 
-已完成：`gi-screen-equivalence`（屏幕追踪等价性，参考是冻结在 `engine/tests/oracle/fixtures/` 的着色器快照；有意改变射线输出的步骤落地后要重新生成快照）；`closure.mjs`（只加载一次的闭合会话，回归与目标进度分开判定）。
+已完成：`gi-screen-equivalence`（屏幕追踪等价性：每个采样帧先复制 probe 网格，再在同一命令缓冲里用冻结的屏幕模块快照跑一遍追踪阶段，逐条对比射线；快照在 `engine/tests/oracle/fixtures/gi-screen-reference.mjs`，有意改变射线输出的步骤落地后重新生成并改标签，重构必须保持完全一致）；`gi-screen-motion`（运动稳定性）；`closure.mjs`（只加载一次的闭合会话，回归与目标进度分开判定）。
 
 还有一个已知的测量问题：静止 D 的 CV 在 600 帧内经常不收敛，同一会话两次测量能差 0.017。在改进之前，CV 只能用来判断量级。
 
