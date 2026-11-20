@@ -36,7 +36,9 @@ const LIMITS = {
   skyVoxelMesh: 0.8, probeVoxelLow: 0.8, probeVoxelHigh: 1.25,
   staticCv: 0.05, flickerStage: 0.06
 };
-const GI_SCOPES = [228, 229, 230, 231, 232, 233, 234, 235, 236, 239, 240, 237];
+// 241 probe setup, 232 screen march, 242 world resolve, 243 hit resolve (W6 S3 trace split).
+const TRACE_SCOPES = [241, 232, 242, 243];
+const GI_SCOPES = [228, 229, 230, 231, ...TRACE_SCOPES, 233, 234, 235, 236, 239, 240, 237];
 
 const gateStart = Date.now();
 const elapsed = () => `${Math.round((Date.now() - gateStart) / 1000)}s`.padStart(5);
@@ -230,7 +232,7 @@ if (!skip.has("perf")) {
     if (w) {
       const p = (id) => w.passTimesMs?.[String(id)]?.p50 ?? 0;
       const gi = GI_SCOPES.reduce((sum, id) => sum + p(id), 0);
-      summary.metrics.perf[scene] = { giMs: gi, traceMs: p(232), worldMs: p(228) + p(229) + p(230) + p(231),
+      summary.metrics.perf[scene] = { giMs: gi, traceMs: TRACE_SCOPES.reduce((sum, id) => sum + p(id), 0), worldMs: p(228) + p(229) + p(230) + p(231),
         frameP50: s.aggregate.timestamp.gpuCommandSpanMs.p50, frameP95: s.aggregate.timestamp.gpuCommandSpanMs.p95 };
       const m = summary.metrics.perf[scene];
       if (scene === "sponza") {

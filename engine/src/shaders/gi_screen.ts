@@ -2,11 +2,18 @@ import { GI_WORLD_MARK_VISIBLE_WGSL, GI_WORLD_TRACE_WGSL, giWorldBindingsWgsl } 
 import { giWorldEnvironmentWgsl, GI_WORLD_LIGHTING_BINDINGS } from "./gi_world_lighting.js";
 
 /**
- * Screen probes of scheme S (design §7.5, W6 §11), six fixed passes per frame:
- *   trace        one lane per ray: 1/4 of the 16 px probes (2x2 interleave),
- *                6x6 hemisphere rays (stratified, R2-rotated per trace); short
- *                hierarchical trace on the nearest depth pyramid, then
+ * Screen probes of scheme S (docs/workstreams/gi-w6.md), eleven fixed passes per frame.
+ * The probe trace is split in four passes (W6 S3) so the screen march, the long world
+ * continuation and the short screen-hit lighting each run in their own small kernel:
+ *   probe_setup  one lane per traced probe: 1/4 of the 16 px probes (2x2 interleave);
+ *                probe surface (position, depth, normal) into the probe setup region
+ *   screen_march one lane per ray, 6x6 hemisphere rays (stratified, R2-rotated per
+ *                trace): short hierarchical trace on the nearest depth pyramid only;
+ *                rays[] keeps the pending hit/free distance, screen hits are appended
+ *                to the compact hit queue (screen_work)
+ *   world_resolve one lane per ray: rays that left the screen continue with
  *                gi_world_trace from the screen end point
+ *   hit_resolve  one lane per queued screen hit: lighting of the hit surface
  *   project      one lane per traced probe: SH9 of the 36 rays (lower hemisphere
  *                mirrored with the ray mean) and the cosine-weighted sky
  *                visibility, accumulated with the compatible previous probe of
@@ -39,7 +46,10 @@ export const GI_SCREEN_RAY_CLASS = Object.freeze({
 });
 
 export const GI_SCREEN_STAGES = Object.freeze([
-  "trace",
+  "probe_setup",
+  "screen_march",
+  "world_resolve",
+  "hit_resolve",
   "project",
   "filter_near",
   "filter_far",
@@ -73,7 +83,8 @@ export const GI_SCREEN_BINDINGS = Object.freeze({
   reconstructed: 5,
   history: 6,
   output: 7,
-  visibility: 8
+  visibility: 8,
+  work: 9
 });
 
 const S = GI_SCREEN_BINDINGS;
@@ -154,6 +165,13 @@ var visibility_texture: texture_storage_2d<rgba8unorm, write>;
 const GI_PROBES_RAW: u32 = 0u;
 const GI_PROBES_NEAR: u32 = 1u;
 const GI_PROBES_FAR: u32 = 2u;
+// Probe setup region (W6 S3): one entry per traced slot after the three grids;
+// position = (world position, linear depth), normal = (world normal, 1 if valid).
+const GI_PROBES_SETUP: u32 = 3u;
+
+// Screen work (W6 S3): [0] queued screen hits, [1 + i] ray index of hit i.
+@group(0) @binding(${S.work})
+var<storage, read_write> screen_work: array<atomic<u32>>;
 
 fn gi_probe_index(region: u32, slot: u32) -> u32 {
   return region * frame.size.z * frame.size.w + slot;
@@ -438,66 +456,153 @@ fn gi_world_trace_from_surface(start: vec3f, direction: vec3f, normal: vec3f, t_
   return hit;
 }
 
+// Pending ray state between screen_march and the resolve passes (rays[].w < 0);
+// every pending ray is resolved in the same frame, so readers only see classes > 0.
+const GI_RAY_PENDING_MISS: f32 = -1.0;
+const GI_RAY_PENDING_HIT: f32 = -2.0;
+
+fn gi_ray_count() -> u32 {
+  return frame.work.x * frame.work.y * GI_RAYS;
+}
+
+fn gi_setup_index(slot: u32) -> u32 {
+  return GI_PROBES_SETUP * frame.size.z * frame.size.w + slot;
+}
+
+struct GiProbeRay {
+  valid: bool,
+  ray: u32,
+  normal: vec3f,
+  origin: vec3f,
+  direction: vec3f,
+}
+
+// Origin and direction of a traced ray from its probe's setup entry.
+fn gi_probe_ray(index: u32) -> GiProbeRay {
+  var result: GiProbeRay;
+  let slot = index / GI_RAYS;
+  let setup = probes[gi_setup_index(slot)];
+  result.valid = setup.normal.w > 0.5;
+  result.ray = index % GI_RAYS;
+  result.normal = setup.normal.xyz;
+  result.direction = gi_probe_direction(gi_active_tile(slot), result.ray, result.normal);
+  result.origin = setup.position.xyz + result.normal * (0.01 + setup.position.w * 0.002);
+  return result;
+}
+
+fn gi_ray_seed(index: u32) -> u32 {
+  return pcg(index * 9781u + frame.work.z * 6271u);
+}
+
+fn gi_store_ray(index: u32, radiance: vec3f, ray_class: f32) {
+  // w > 0 marks a traced ray; its value is the GI_SCREEN_RAY_CLASS (diagnostics).
+  rays[index] = select(vec4f(0.0, 0.0, 0.0, ray_class), vec4f(radiance, ray_class), gi_finite(radiance));
+}
+
 @compute @workgroup_size(64)
-fn trace(@builtin(global_invocation_id) id: vec3u) {
-  let active_probes = frame.work.x * frame.work.y;
-  if (id.x >= active_probes * GI_RAYS) {
+fn probe_setup(@builtin(global_invocation_id) id: vec3u) {
+  if (id.x == 0u) {
+    atomicStore(&screen_work[0], 0u);
+  }
+  if (id.x >= frame.work.x * frame.work.y) {
     return;
   }
-  let slot = id.x / GI_RAYS;
-  let ray = id.x % GI_RAYS;
-  let tile = gi_active_tile(slot);
-  if (any(tile >= frame.size.zw)) {
-    rays[id.x] = vec4f(0.0);
-    return;
+  let tile = gi_active_tile(id.x);
+  var surface: GiSurface;
+  if (all(tile < frame.size.zw)) {
+    surface = gi_probe_surface(tile);
   }
-  let surface = gi_probe_surface(tile);
-  if (!surface.valid) {
-    rays[id.x] = vec4f(0.0);
-    return;
-  }
-  let direction = gi_probe_direction(tile, ray, surface.normal);
-  let seed = pcg(id.x * 9781u + frame.work.z * 6271u);
-  let origin = surface.position + surface.normal * (0.01 + surface.depth * 0.002);
-  let screen = gi_screen_trace(origin, direction);
-  var radiance = vec3f(0.0);
-  var ray_class = 0.0;
-  if (screen.hit) {
-    let hit = origin + direction * screen.t;
-    let hit_surface = gi_surface(screen.pixel);
-    let screen_radiance = gi_screen_hit_radiance(hit, direction, hit_surface.normal, seed);
-    radiance = screen_radiance.rgb;
-    ray_class = screen_radiance.w;
-  } else {
-    // Continue in the world from the screen end point; near the receiver the
-    // origin keeps the 1.5 voxel normal offset of the conservative store.
-    let h = frame.previous_forward.w;
-    let lift = 1.5 * h * (1.0 - saturate(screen.t / (3.0 * h)));
-    let start = origin + direction * screen.t + surface.normal * lift;
-    let world = gi_world_trace_from_surface(start, direction, surface.normal, frame.forward.w, seed);
-    if (world.status == GI_TRACE_HIT) {
-      radiance = gi_world_voxel_outgoing(world.voxel, direction);
-      ray_class = ${GI_SCREEN_RAY_CLASS.worldVoxel}.0;
-      // W6 R3: a third of the probe rays publish their hit voxel, so screen-read
-      // voxels refresh ahead of the age sweep (was 4 of 36).
-      if (ray % 3u == 0u) {
-        gi_world_mark_visible(world.voxel);
+  let setup = gi_setup_index(id.x);
+  probes[setup].position = vec4f(surface.position, surface.depth);
+  probes[setup].normal = vec4f(surface.normal, select(0.0, 1.0, surface.valid));
+}
+
+var<workgroup> gi_wg_hits: atomic<u32>;
+var<workgroup> gi_wg_hit_base: u32;
+
+@compute @workgroup_size(64)
+fn screen_march(@builtin(global_invocation_id) id: vec3u, @builtin(local_invocation_index) lane: u32) {
+  var hit = false;
+  var local_hit = 0u;
+  if (id.x < gi_ray_count()) {
+    let probe = gi_probe_ray(id.x);
+    if (probe.valid) {
+      let screen = gi_screen_trace(probe.origin, probe.direction);
+      hit = screen.hit;
+      rays[id.x] = vec4f(screen.t, f32(screen.pixel.x), f32(screen.pixel.y),
+        select(GI_RAY_PENDING_MISS, GI_RAY_PENDING_HIT, hit));
+      if (hit) {
+        local_hit = atomicAdd(&gi_wg_hits, 1u);
       }
-    } else if (world.status == GI_TRACE_UNKNOWN && world.steps >= gi_world.grid.z &&
-        gi_world_sample_outgoing(start + direction * world.t, -direction).a > 0.0) {
-      // Step budget exhausted among surfaces: nearest surfaces, not the sky (W6);
-      // with no surface around the end point the ray still reads the sky below.
-      radiance = gi_world_sample_outgoing(start + direction * world.t, -direction).rgb;
-      ray_class = ${GI_SCREEN_RAY_CLASS.screenSampled}.0;
     } else {
-      // Miss leaves the captured world; unbuilt bricks fall back to the same environment.
-      radiance = gi_environment(start + direction * world.t, direction);
-      ray_class = select(${GI_SCREEN_RAY_CLASS.environmentMiss}.0, ${GI_SCREEN_RAY_CLASS.environmentUnknown}.0,
-        world.status == GI_TRACE_UNKNOWN);
+      rays[id.x] = vec4f(0.0);
     }
   }
-  // w > 0 marks a traced ray; its value is the GI_SCREEN_RAY_CLASS (diagnostics).
-  rays[id.x] = select(vec4f(0.0, 0.0, 0.0, ray_class), vec4f(radiance, ray_class), gi_finite(radiance));
+  // One global reservation per workgroup keeps the queue in dispatch order.
+  workgroupBarrier();
+  if (lane == 0u) {
+    gi_wg_hit_base = atomicAdd(&screen_work[0], atomicLoad(&gi_wg_hits));
+  }
+  workgroupBarrier();
+  if (hit) {
+    atomicStore(&screen_work[1u + gi_wg_hit_base + local_hit], id.x);
+  }
+}
+
+@compute @workgroup_size(64)
+fn world_resolve(@builtin(global_invocation_id) id: vec3u) {
+  if (id.x >= gi_ray_count()) {
+    return;
+  }
+  let pending = rays[id.x];
+  if (pending.w != GI_RAY_PENDING_MISS) {
+    return;
+  }
+  let probe = gi_probe_ray(id.x);
+  let seed = gi_ray_seed(id.x);
+  // Continue in the world from the screen end point; near the receiver the
+  // origin keeps the 1.5 voxel normal offset of the conservative store.
+  let h = frame.previous_forward.w;
+  let lift = 1.5 * h * (1.0 - saturate(pending.x / (3.0 * h)));
+  let start = probe.origin + probe.direction * pending.x + probe.normal * lift;
+  let world = gi_world_trace_from_surface(start, probe.direction, probe.normal, frame.forward.w, seed);
+  if (world.status == GI_TRACE_HIT) {
+    // W6 R3: a third of the probe rays publish their hit voxel, so screen-read
+    // voxels refresh ahead of the age sweep.
+    if (probe.ray % 3u == 0u) {
+      gi_world_mark_visible(world.voxel);
+    }
+    gi_store_ray(id.x, gi_world_voxel_outgoing(world.voxel, probe.direction), ${GI_SCREEN_RAY_CLASS.worldVoxel}.0);
+    return;
+  }
+  let end = start + probe.direction * world.t;
+  if (world.status == GI_TRACE_UNKNOWN && world.steps >= gi_world.grid.z) {
+    // Step budget exhausted among surfaces: nearest surfaces, not the sky (W6);
+    // with no surface around the end point the ray still reads the sky below.
+    let nearest = gi_world_sample_outgoing(end, -probe.direction);
+    if (nearest.a > 0.0) {
+      gi_store_ray(id.x, nearest.rgb, ${GI_SCREEN_RAY_CLASS.screenSampled}.0);
+      return;
+    }
+  }
+  // Miss leaves the captured world; unbuilt bricks fall back to the same environment.
+  gi_store_ray(id.x, gi_environment(end, probe.direction), select(${GI_SCREEN_RAY_CLASS.environmentMiss}.0,
+    ${GI_SCREEN_RAY_CLASS.environmentUnknown}.0, world.status == GI_TRACE_UNKNOWN));
+}
+
+@compute @workgroup_size(64)
+fn hit_resolve(@builtin(global_invocation_id) id: vec3u) {
+  if (id.x >= atomicLoad(&screen_work[0])) {
+    return;
+  }
+  let index = atomicLoad(&screen_work[1u + id.x]);
+  let pending = rays[index];
+  let probe = gi_probe_ray(index);
+  let pixel = vec2i(i32(pending.y), i32(pending.z));
+  let hit_surface = gi_surface(pixel);
+  let radiance = gi_screen_hit_radiance(probe.origin + probe.direction * pending.x, probe.direction,
+    hit_surface.normal, gi_ray_seed(index));
+  gi_store_ray(index, radiance.rgb, radiance.w);
 }
 
 fn sh_basis(d: vec3f) -> array<f32, 9> {

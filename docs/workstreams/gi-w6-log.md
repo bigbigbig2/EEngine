@@ -69,3 +69,11 @@ S0 的耗时扫描开关 `--gi-trace-sweep`（`architecture-reconstruction/run.m
 - 结论：差异来自 trace 这个超大 kernel 的编译结果，不是算法成本。S0 的"屏幕段 1.7 ms、串行多 1.3 ms"和"0.3 m 也要 2.5 ms"作废，S3 改为拆分 kernel（见 [GI W6](gi-w6.md)「S3 拆分 trace kernel」）。
 - mode 3 只能用于诊断：它的射线去向和 `0:200` 完全一样，等于不走屏幕段。代码已撤回，备份在 `.local/audit/gi_screen.mode3.ts`。
 - 流程教训：这一轮多次"改一点跑一次"，用计时结果推导设计，测试节奏随之改为"模块检查 + 两次闭合"（见 [VALIDATION](../VALIDATION.md)）。
+
+## S3：拆分 trace kernel（2026-11-20 22:40）
+
+- `trace` 拆成四个 pass：`probe_setup`（每个 probe 一次表面，写 probe 缓冲的 setup 区，并清零命中计数）→ `screen_march`（只做 HiZ；`rays[]` 暂存 t、命中像素和待解析标记，命中按工作组顺序追加进新 binding `screen_work`）→ `world_resolve`（离开屏幕的射线接世界追踪）→ `hit_resolve`（只处理命中队列）。屏幕组存储缓冲 2 → 3，屏幕追踪阶段合计 8 个，在默认上限内。
+- 每帧 dispatch 12 → 15；scope 241 / 232 / 242 / 243；步数耗尽分支只采样一次 `gi_world_sample_outgoing`。
+- 新增 `gi-screen-equivalence`：参考是 `982ef3e8` 的屏幕模块快照，在同一命令缓冲里对同一帧输入派发，逐条对比。自检（拆分前）与拆分后均为 8 帧 587,520 条射线、0 差异；覆盖屏幕命中 10.5%、世界体素 72%、天空 17%。
+- 模块检查：`check:quick`、`gi-v3-screen-shaders`、`gi-screen-equivalence`、`test:node`（无清单外失败）全部通过。S3 的诊断代码已删除，补丁备份在 `.local/audit/s3-diagnostics.patch`。未测：Sponza 耗时（闭合 A）。
+

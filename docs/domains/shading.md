@@ -34,7 +34,7 @@ verifies:
 | **Opaque Directional（V6 M2）** | `OpaqueDirectionalLightPass.ts`、`opaque_directional_light.ts` | 全率单写 `rgba16float`（RGB 太阳+云辐照，A VSM 可见度）；`8×8` 平面广播、`Unlit` 零绑定早退、近景 5→9 / 远景 4-tap VSM 快路径。 |
 | **Local Lights** | `LocalLightWorkGenerator.ts`、`native_local_lighting.ts` | 消费 Scene `LightDatabase` 与最终 Visibility/Depth，生产稀疏 cluster 索引（溢出回退完整同数学求值）。 |
 | **XeGTAO（V6 M5）** | `engine/src/render/ao/*`、`xegtao_*.ts` | 固定率管线（`Performance` 8-tap / `Fast` 12-tap / `Directional` 18-tap Bent / `Reference`），独立低率时域稳定 + 表面感知全率 Resolve。 |
-| **生产 GI · 方案 S（W5，2026-11-20）** | `engine/src/render/gi/v3/GiRenderer.ts`、`GiWorld`/`GiVoxelWorld`/`GiWorldLighting`、`GiScreen`、`shaders/gi_{trace,world_lighting,screen}.ts`、`render/depth/NearestDepthPyramid.ts` | **当前唯一的生产漫反射 GI**（`globalIllumination: { enabled, profile }`）：世界端稀疏体素 clipmap 每帧 4 pass，屏幕端 16 px probe、1/4 分摊、每帧 8 pass，输出 `indirect-diffuse` D（rgba16float，rgb = E/π，a = 视深；性能档半分辨率），由 `NativeSurface` 双边上采样读取一次，乘以 `diffuse * material_visibility`。冷世界准备是尾随事务，不阻塞帧。结构见下文「GI 方案 S」，实测见[性能基线](../performance/README.md)，正在进行的改造见 [GI W6](../workstreams/gi-w6.md)。 |
+| **生产 GI · 方案 S（W5，2026-11-20）** | `engine/src/render/gi/v3/GiRenderer.ts`、`GiWorld`/`GiVoxelWorld`/`GiWorldLighting`、`GiScreen`、`shaders/gi_{trace,world_lighting,screen}.ts`、`render/depth/NearestDepthPyramid.ts` | **当前唯一的生产漫反射 GI**（`globalIllumination: { enabled, profile }`）：世界端稀疏体素 clipmap 每帧 4 pass，屏幕端 16 px probe、1/4 分摊、每帧 11 pass，输出 `indirect-diffuse` D（rgba16float，rgb = E/π，a = 视深；性能档半分辨率），由 `NativeSurface` 双边上采样读取一次，乘以 `diffuse * material_visibility`。冷世界准备是尾随事务，不阻塞帧。结构见下文「GI 方案 S」，实测见[性能基线](../performance/README.md)，正在进行的改造见 [GI W6](../workstreams/gi-w6.md)。 |
 | **NativeSurface（V6 M2）** | `NativeSurface.ts`、`NativeExecutionTiles.ts`、`shaders/native_surface.ts` | 按 `(Program, BindingSet)` 分桶间接执行；支持编译期切线/清漆 DCE、`wg_cache_cluster` LDS 缓存广播、VT 分层单 Mip IGN 采样；输出预曝光 Rec.2020 HDR、`rg32uint` TemporalSeed 与稀疏 SSSR 接收面。 |
 | **SSSR（V6 M5）** | `SssrRuntime.ts`、`sssr_*.ts` | Base/Coat 独立历史与能量替换；V6 M5 新增空工作闸门与 `quarter-rate` 档。 |
 | **透明与天气合成（V6 M5）** | `NativeTransparency.ts`、`WeatherEndpoints.ts`、`EnvironmentResolvePass.ts` | 四近层 + 加权尾 WBOIT；Weather 合并为单一 `rgba32uint` 端点（`31.64 MiB @ 1080p`）；`EnvironmentResolvePass` 统一输出 FinalHDR 与时域遮罩。 |
@@ -42,8 +42,8 @@ verifies:
 ## GI 方案 S
 
 - **公开设置**：`globalIllumination: { enabled, profile: "performance" | "quality" }`（`GlobalIlluminationSettings.ts`，`Renderer.setGlobalIlluminationSettings`），不保留 `surfelGi` 别名。Sponza / Dungeon 示例默认开启性能档；Bistro 示例默认关闭，`?gi=1` / `?gi=quality` 开启。
-- **Owner 链**：`RendererCore` → `GiRenderer`（每个 World 一个）→ 世界端 `GiWorld` / `GiVoxelWorld` / `GiWorldLighting`（每帧 4 pass）+ 每个 View 一个 `GiScreen`（每帧 8 pass）→ FrameProgram `indirect-diffuse` → `NativeSurface` Final Pixel 读取一次。`NearestDepthPyramid`（r32float，mip 1..6）由 GI 屏幕追踪和 SSSR 共用。
-- **每帧固定 12 个 dispatch**（世界 4 + 屏幕 8），与材质数、光源数无关（`gi-v3-screen` 断言）。DevTools scope：228–231 世界 schedule / direct / gather / publish，232–237 屏幕 trace / project / filter near / filter far / reconstruct / temporal，239–240 屏幕 denoise near / far，238 NearestDepth。
+- **Owner 链**：`RendererCore` → `GiRenderer`（每个 World 一个）→ 世界端 `GiWorld` / `GiVoxelWorld` / `GiWorldLighting`（每帧 4 pass）+ 每个 View 一个 `GiScreen`（每帧 11 pass）→ FrameProgram `indirect-diffuse` → `NativeSurface` Final Pixel 读取一次。`NearestDepthPyramid`（r32float，mip 1..6）由 GI 屏幕追踪和 SSSR 共用。
+- **每帧固定 15 个 dispatch**（世界 4 + 屏幕 11），与材质数、光源数无关（`gi-v3-screen` 断言）。DevTools scope：228–231 世界 schedule / direct / gather / publish；屏幕追踪 241 probe setup、232 screen march、242 world resolve、243 hit resolve；233–237 project / filter near / filter far / reconstruct / temporal；239–240 denoise near / far；238 NearestDepth。
 - **不阻塞帧**：冷世界准备是尾随事务（`FrameCoordinator.enqueueTransaction`），跟随下一个普通帧提交；GI 没就绪时，帧绑定 1×1 的中性 D（无支撑）。相机移动超过 2 个基础体素或静止满 30 帧时，`GiRenderer.schedule` 在本帧之后异步跑一次 pump（`world.setView` + 一批有上限的冷构建）。
 
 | 部分 | 源码入口 | 结构 |
@@ -52,7 +52,7 @@ verifies:
 | 世界表示 | `GiVoxelWorld`、`gi_voxel_build` | 5 级 clipmap，最细 0.2 m，每级 12³ 个 brick（每个 8³ 体素）；每槽 640 B（头 64 + 8³ 占用 64 + r8 距离 512）；性能档体素 36 B（3 面入射辐照度/π），质量档 48 B（6 面） |
 | 世界追踪 | `gi_trace` | 单 pass、每条射线一个 lane、48/96 步；clipmap 只升不降、空 brick 跳过、r8 距离大步、占用 DDA；离开最粗窗口算 Miss，未知/拒绝/冲突算 Unknown；步数耗尽时降两级 clipmap 续追（W6 S1） |
 | 世界光照 | `GiWorldLighting`、`gi_world_lighting` | 每帧固定 4 pass，每帧更新 8192 个体素；太阳用本帧 VSM 采样产品；最近 4 盏局部光（无阴影）；2 条 cosine gather 射线（读其他体素上一次的值 → 多次反弹）；Welford / confidence / epoch |
-| 屏幕端 | `GiScreen`、`gi_screen`、`NearestDepthPyramid` | 16 px probe、6×6 射线、2×2 交错，每帧追 1/4（1080p 2040 个 probe / 73,440 条射线）；HiZ 短追踪 1.5 m 后接 `gi_world_trace`；SH9 投影 → 两遍 3×3 滤波 → 重建（权重 < 0.05 时当帧退回 `gi_world_sample_irradiance`）→ 两遍像素降噪 → 时域（深度校验双线性历史 + 3×3 邻域钳制）；命中经 `gi_world_mark_visible` 喂回世界的 visible 桶 |
+| 屏幕端 | `GiScreen`、`gi_screen`、`NearestDepthPyramid` | 16 px probe、6×6 射线、2×2 交错，每帧追 1/4（1080p 2040 个 probe / 73,440 条射线）。追踪分四个 pass（W6 S3）：`probe_setup` 每个 probe 算一次表面（写入 probe 缓冲的 setup 区）；`screen_march` 只做 HiZ 短追踪 1.5 m，命中的射线按工作组顺序追加进命中队列（`screen_work` binding）；`world_resolve` 让离开屏幕的射线接 `gi_world_trace`；`hit_resolve` 只处理队列里的命中。之后 SH9 投影 → 两遍 3×3 滤波 → 重建（权重 < 0.05 时当帧退回 `gi_world_sample_irradiance`）→ 两遍像素降噪 → 时域（深度校验双线性历史 + 3×3 邻域钳制）；命中经 `gi_world_mark_visible` 喂回世界的 visible 桶 |
 
 ### 已知陷阱（不要重复）
 
@@ -60,7 +60,7 @@ verifies:
 - WGSL 保留字（`self`、`meta`、`target`、`filter`、`layout`、`active`）只在真实编译时暴露，必须真实编译，不能只做字符串检查。
 - **GI 材质目录不能只按 revision 缓存**：native 材质场景因 profile 变化重建时，revision 会从 1 重新计数，旧目录让全部新材质槽失效，世界整体变成 Unknown 并静默退回环境光，而 `worldReady` 仍为 true。判断 GI 是否生效要看 `lookup.unknown`，不能只看 live。
 - **异步 pump 与帧交错**：pump 在帧之间运行并跨 `await`，期间普通帧继续编码。凡是在 pump 里调用"要求帧边界"的断言 API（`sealGeometry`、`retainGi`、query snapshot 的 currentness），都必须先用对应的非抛出谓词（`GiWorld.sealable`、`GpuNativeMaterialScene.giQueryAvailable`、`GpuScene.queryBindingsReadable`）判断，不满足就留给下一次 pump；把这类竞态当作致命错误，会让示例在 22–65 s 崩溃。只有带完整场景精化的真实整帧运行能暴露它们，隔离 oracle 不会。
-- **trace kernel 的计时对 WGSL 写法敏感**：语义相同的代码可以差一倍（W6 S3），比较计时必须是同一个着色器哈希。
+- **追踪 kernel 的计时对 WGSL 写法敏感**：语义相同的单体 trace kernel 换一种写法可以差一倍（W6 S3），所以拆成了四个小 kernel；比较计时仍必须是同一个着色器哈希。改追踪代码后跑 `gi-screen-equivalence` 确认射线不变。
 - 端口 1723 会触发 `ERR_UNSAFE_PORT`，属于环境失败，重跑即可。
 
 ### 已知缺口

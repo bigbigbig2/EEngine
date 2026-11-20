@@ -67,7 +67,7 @@ verifies:
 | 世界端追踪、光照、体素、世界 | `gi-v3-trace`、`gi-v3-lighting`、`gi-v3-voxel`、`gi-v3-world` | 合成 |
 | 太阳反弹（解析真值） | `gi-sun-bounce` | 合成，改世界端或光照时跑 |
 | 画质定量（漏光、薄墙、MASK） | `gi-quality` | 合成 |
-| 等价性、合成屏幕场景 | 待建（第 6 节） | 合成 |
+| 屏幕追踪等价性（射线逐条对比冻结参考） | `gi-screen-equivalence` | 合成房间（约 1 min） |
 | ~~`gi-v3-screen`、`gi-v3-sponza`~~ | 加载完整 Sponza，**归入闭合** | Sponza |
 
 ## 4. 闭合
@@ -93,12 +93,13 @@ verifies:
 
 浏览器 lab 可以复用常驻宿主：`node validation/labs/host/host.mjs start|status|stop`（Vite 与 Chrome 常驻，空闲自动退出；每次运行仍新开标签页、重新加载场景）；`EENGINE_LAB_HOST=off|require` 强制冷启动或要求必须有宿主。宿主和冷启动的测试**不要同时跑**，同时跑会导致 Device lost。
 
-## 6. 待建（GI W6 测试体系改造，S3 开工前完成）
+## 6. 待建（GI W6 测试体系改造）
+
+已完成：`gi-screen-equivalence`（屏幕追踪等价性，参考是冻结在 `engine/tests/oracle/fixtures/` 的着色器快照；有意改变射线输出的步骤落地后要重新生成快照）。
 
 | 项 | 内容 |
 | --- | --- |
-| 等价性 oracle | 在合成场景里冻结世界、固定 serial 和种子，回读 `rays[]`、probe 网格和 D，和保存的基线比较（射线类别完全一致，辐射度用相对容差） |
-| 合成屏幕 fixture | 复用 `gi-quality` / `gi-v3-world` 的几何构造，加入细几何、深度突变边缘和薄墙；支持同页 A/B 计时和一段固定的相机运动 |
+| 合成屏幕 fixture 的运动与计时 | `gi-screen-equivalence` 的合成房间（墙根、柱子边缘、细杆、半顶棚）已有；还缺一段固定的相机运动（S4 的闪烁检查）和同页 A/B 计时 |
 | 闭合会话 | 按第 4 节的顺序只加载一次 Sponza；把 `architecture-reconstruction` 的计时 ledger 并入 `gi-visual/page.mjs` 的会话，取代 `gate.mjs` |
 | 判定拆分 | 回归和目标进度分开（第 4 节） |
 | 诊断脚本归档 | `r0.mjs`、`r0-gather.mjs`、`gi-check.mjs`、`noise-split.mjs`、`sky-audit.mjs` 移到 `gi-visual/diag/`，不进任何流程 |

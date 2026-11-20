@@ -12,9 +12,12 @@ import {
 import { GiGpuOwner } from "./GiGpuOwner.js";
 import type { GiWorldLighting } from "./GiWorldLighting.js";
 
-/** Devtools scope ids of the six screen passes (NativeScopeCatalog). */
+/** Devtools scope ids of the screen passes (NativeScopeCatalog). */
 export const GI_SCREEN_SCOPES: Readonly<Record<GiScreenStage, number>> = Object.freeze({
-  trace: 232,
+  probe_setup: 241,
+  screen_march: 232,
+  world_resolve: 242,
+  hit_resolve: 243,
   project: 233,
   filter_near: 234,
   filter_far: 235,
@@ -53,6 +56,8 @@ export interface GiScreenCapacity {
   readonly outputHeight: number;
   readonly outputShift: 0 | 1;
   readonly raysPerFrame: number;
+  readonly probeBytes: number;
+  readonly workBytes: number;
   readonly bufferBytes: number;
   readonly textureBytes: number;
 }
@@ -72,8 +77,11 @@ export function planGiScreenCapacity(width: number, height: number, policy: GiSc
   const outputHeight = Math.max(1, Math.ceil(height / (1 << outputShift)));
   const raysPerFrame = activeColumns * activeRows * GI_SCREEN_ABI.raysPerProbe;
   const probeCount = probeColumns * probeRows;
-  const bufferBytes =
-    GI_SCREEN_ABI.frameBytes + raysPerFrame * GI_SCREEN_ABI.rayBytes + 3 * probeCount * GI_SCREEN_ABI.probeBytes;
+  // Probe grid: raw, near- and far-filtered copies plus the per-slot setup region;
+  // screen work: hit counter and one ray index per possible hit.
+  const probeBytes = (3 * probeCount + activeColumns * activeRows) * GI_SCREEN_ABI.probeBytes;
+  const workBytes = 4 * (1 + raysPerFrame);
+  const bufferBytes = GI_SCREEN_ABI.frameBytes + raysPerFrame * GI_SCREEN_ABI.rayBytes + probeBytes + workBytes;
   // Reconstruction, denoise scratch and two temporal histories (rgba16float) and
   // the sky visibility / reactivity of Native Surface (rgba8unorm).
   const textureBytes = 4 * outputWidth * outputHeight * 8 + outputWidth * outputHeight * 4;
@@ -88,6 +96,8 @@ export function planGiScreenCapacity(width: number, height: number, policy: GiSc
     outputHeight,
     outputShift,
     raysPerFrame,
+    probeBytes,
+    workBytes,
     bufferBytes,
     textureBytes
   });
@@ -114,7 +124,8 @@ const SCREEN_LAYOUT: readonly GPUBindGroupLayoutEntry[] = [
     binding: B.visibility,
     visibility: GPUShaderStage.COMPUTE,
     storageTexture: { format: "rgba8unorm", access: "write-only" }
-  }
+  },
+  { binding: B.work, visibility: GPUShaderStage.COMPUTE, buffer: { type: "storage" } }
 ];
 
 const pipelineCache = new WeakMap<GPUDevice, Map<string, Promise<ScreenPipelines>>>();
@@ -202,6 +213,7 @@ export class GiScreen extends GiGpuOwner {
   private readonly frameBuffer: GPUBuffer;
   private readonly rays: GPUBuffer;
   private readonly probes: GPUBuffer;
+  private readonly work: GPUBuffer;
   private readonly reconstructed: GPUTexture;
   private readonly histories: readonly [GPUTexture, GPUTexture];
   private readonly skyVisibility: GPUTexture;
@@ -238,12 +250,13 @@ export class GiScreen extends GiGpuOwner {
         capacity.raysPerFrame * GI_SCREEN_ABI.rayBytes,
         GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_SRC
       );
-      // Raw grid, near-filtered and far-filtered copies in one binding.
+      // Raw grid, near-filtered and far-filtered copies and the probe setup region in one binding.
       this.probes = this.allocate(
         "probe grid",
-        3 * capacity.probeColumns * capacity.probeRows * GI_SCREEN_ABI.probeBytes,
+        capacity.probeBytes,
         GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST | GPUBufferUsage.COPY_SRC
       );
+      this.work = this.allocate("screen hit queue", capacity.workBytes, GPUBufferUsage.STORAGE);
       const texture = (label: string, format: GPUTextureFormat = "rgba16float"): GPUTexture => {
         const resource = device.createTexture({
           label: `GI V3/screen ${label}`,
@@ -367,7 +380,8 @@ export class GiScreen extends GiGpuOwner {
               { binding: B.reconstructed, resource: this.view(read) },
               { binding: B.history, resource: this.view(previous) },
               { binding: B.output, resource: this.view(write) },
-              { binding: B.visibility, resource: this.view(this.skyVisibility) }
+              { binding: B.visibility, resource: this.view(this.skyVisibility) },
+              { binding: B.work, resource: { buffer: this.work } }
             ]
           })
         );
@@ -433,7 +447,10 @@ export class GiScreen extends GiGpuOwner {
     const captureGroup = input.lighting.captureBindGroup;
     const probes = capacity.probeColumns * capacity.probeRows;
     const counts: Record<GiScreenStage, readonly [number, number]> = {
-      trace: [Math.ceil(capacity.raysPerFrame / 64), 1],
+      probe_setup: [Math.ceil((capacity.activeColumns * capacity.activeRows) / 64), 1],
+      screen_march: [Math.ceil(capacity.raysPerFrame / 64), 1],
+      world_resolve: [Math.ceil(capacity.raysPerFrame / 64), 1],
+      hit_resolve: [Math.ceil(capacity.raysPerFrame / 64), 1],
       project: [Math.ceil((capacity.activeColumns * capacity.activeRows) / 64), 1],
       filter_near: [Math.ceil(probes / 64), 1],
       filter_far: [Math.ceil(probes / 64), 1],

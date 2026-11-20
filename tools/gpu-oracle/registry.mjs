@@ -48,6 +48,16 @@ const entries = [
       "GI effect layer 1: sun bounce energy and colour (red-wall bleeding, shadowed gallery under a blue sky) in sun-only / sky-only / both cases against an RGB CPU path tracer; fails on energy, chroma or additivity errors."
   }),
   Object.freeze({
+    name: "gi-screen-equivalence",
+    file: "engine/tests/oracle/gi-screen-equivalence-gpu.mjs",
+    entry: "runGiScreenEquivalenceGpu",
+    requiredLimits: { maxStorageBuffersPerShaderStage: 16 },
+    allowPrefixes: ["engine/src/render/assets/", "engine/src/assets/web-cook/wasm/vendor/", ".local/extreme-web-asset/"],
+    timeoutMs: 600_000,
+    description:
+      "Module check, no real scene: production screen-probe rays vs the frozen reference trace kernel (fixtures/gi-screen-reference-*.mjs) on a synthetic room, same frame inputs, ray by ray (class and radiance)."
+  }),
+  Object.freeze({
     name: "gi-quality",
     file: "engine/tests/oracle/gi-quality-gpu.mjs",
     entry: "runGiQualityGpu",

@@ -26,7 +26,7 @@ AssetRelease (OELC1 / OEGPACK6 / Image5-6)
   → HierarchicalZBuffer (rg16float + 条件恢复)
   → VSM (DepthBounds → Demand → Allocate → Raster → Invalidate) / XeGTAO / LocalLightWork / Clouds & Fog
   → OpaqueDirectionalLightPass (rgba16float 太阳+VSM) + NearestDepth (r32float, GI/SSSR 共用)
-  → GI 方案 S（世界体素 clipmap 4 pass + 屏幕 probe 8 pass → indirect-diffuse D，生产漫反射 GI）
+  → GI 方案 S（世界体素 clipmap 4 pass + 屏幕 probe 11 pass → indirect-diffuse D，生产漫反射 GI）
   → NativeSurface (Material Graph → Native Compute Bins → HDR + TemporalSeed rg32uint 8B/px)
   → SSSR (quarter-rate + 空闸门) → NativeTransparency (WBOIT) → EnvironmentResolve
   → NativeTaaRuntime (Scale=1.0) / Fsr3UpscalerRuntime (Scale<1.0)
