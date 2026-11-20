@@ -6,6 +6,7 @@ import { GI_SCREEN_BINDINGS as B, GI_SCREEN_RAY_CLASS } from "../../.test-dist/s
 import { evaluationImageKernels } from "./texture-fixture.mjs";
 import { boxMesh, matte, constantEnvironment, worldEvidence } from "./reference/gi-scene-reference.mjs";
 import { GI_SCREEN_REFERENCE_COMMIT, GI_SCREEN_REFERENCE_WGSL } from "./fixtures/gi-screen-reference-982ef3e8.mjs";
+import { ROOM_BOXES as BOXES, ROOM_POSE as POSE, ROOM_SUN as SUN, ROOM_SKY as SKY } from "./fixtures/gi-screen-room.mjs";
 
 /*
  * GI screen-probe trace equivalence (docs/VALIDATION.md, "输出不变的重构").
@@ -26,8 +27,6 @@ import { GI_SCREEN_REFERENCE_COMMIT, GI_SCREEN_REFERENCE_WGSL } from "./fixtures
 const WIDTH = 1920;
 const HEIGHT = 1080;
 const CAPTURED_FRAMES = 8; // two full 2x2 interleave cycles
-const SUN = { direction: normalize([0.45, 0.8, 0.35]), irradiance: [3.0, 2.7, 2.25] };
-const SKY = [0.25, 0.4, 0.8];
 const LIMITS = Object.freeze({
   classMismatch: 0.002, // fraction of traced rays whose class differs
   meanRelative: 1e-3, // mean per-ray relative radiance error (matching classes)
@@ -37,22 +36,6 @@ const LIMITS = Object.freeze({
   worldHits: 0.1,
   environment: 0.005
 });
-
-function normalize(v) {
-  const l = Math.hypot(...v);
-  return v.map((x) => x / l);
-}
-
-/** Room: floor, back wall, side wall, half roof, a pillar and a thin rod. */
-const BOXES = [
-  { min: [-20, -0.2, -20], max: [20, 0, 20], albedo: 0.5 },
-  { min: [-0.3, 0, -3.3], max: [0, 3, 3.3], albedo: [0.7, 0.55, 0.45] },
-  { min: [-0.3, 0, -3.3], max: [4, 3, -3], albedo: [0.3, 0.55, 0.3] },
-  { min: [-0.3, 2.6, -3.3], max: [1.6, 2.8, 3.3], albedo: 0.6 },
-  { min: [0.8, 0, -0.6], max: [1.2, 2.6, -0.2], albedo: [0.75, 0.1, 0.08] },
-  { min: [1.5, 0, 0.6], max: [1.55, 2.2, 0.65], albedo: 0.8 }
-];
-const POSE = [[3.4, 1.3, 0.9], [0, 0.8, -0.4]];
 
 const classNames = Object.fromEntries(Object.entries(GI_SCREEN_RAY_CLASS).map(([name, value]) => [value, name]));
 

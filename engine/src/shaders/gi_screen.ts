@@ -65,7 +65,8 @@ export const GI_SCREEN_PROBE_HISTORY = 8;
 
 /** Byte sizes shared with GiScreen. */
 export const GI_SCREEN_ABI = Object.freeze({
-  frameBytes: 320,
+  // 320 B of frame state + the view-projection each interleave phase was last traced with.
+  frameBytes: 576,
   probeBytes: 176,
   rayBytes: 16,
   probeSpacing: 16,
@@ -119,6 +120,7 @@ struct GiScreenFrame {
   inverse_vp: mat4x4f,
   previous_vp: mat4x4f,
   reserved: vec4f,
+  phase_vp: array<mat4x4f, 4>, // view-projection of the last trace of each 2x2 interleave phase
 }
 
 // sh[i].xyz SH9 radiance; sh[0].w accumulated traces (raw grid only), sh[1].w
@@ -669,32 +671,50 @@ fn project(@builtin(global_invocation_id) id: vec3u) {
       sky += c * select(0.0, 1.0, sample.w >= ${GI_SCREEN_RAY_CLASS.environmentMiss}.0);
     }
     var visibility = sky / max(cosine, 1e-6);
-    // History: the compatible previous probe of the 3x3 neighbourhood (world-space
-    // reprojection). Neighbours belong to the other interleave phases, so no lane
-    // of this dispatch writes them; the centre is this lane's own slot.
+    // History: the compatible previous probe (world-space match). Each interleave
+    // phase was last traced with its own view-projection (phase_vp, 1-4 frames ago);
+    // the surface point projected with it lands near that phase's probe, so the
+    // search follows camera motion instead of the current tile (W6 S4a). The own
+    // phase contributes only this lane's slot: other lanes write its other slots.
     var best = -1;
     var best_distance = 3.0e38;
-    for (var dy = -1; dy <= 1; dy++) {
-      for (var dx = -1; dx <= 1; dx++) {
-        let c = vec2i(tile) + vec2i(dx, dy);
-        if (any(c < vec2i(0)) || any(c >= vec2i(frame.size.zw))) {
+    let own = vec2u(frame.output.w & 1u, frame.output.w >> 1u);
+    for (var p = 0u; p < 4u; p++) {
+      let phase = vec2u(p & 1u, p >> 1u);
+      var first = vec2i(tile);
+      var extent = 1;
+      if (any(phase != own)) {
+        let clip = frame.phase_vp[p] * vec4f(surface.position, 1.0);
+        if (clip.w <= 0.0) {
           continue;
         }
-        let other = probes[gi_probe_index(GI_PROBES_RAW, u32(c.y) * frame.size.z + u32(c.x))];
-        if (other.position.w <= 0.0 || other.sh[0].w < 1.0 || frame.work.w == 0u) {
-          continue;
-        }
-        let delta = other.position.xyz - surface.position;
-        let plane = abs(dot(delta, n));
-        let lateral = length(delta - n * dot(delta, n));
-        if (dot(other.normal.xyz, n) < 0.9 || plane > surface.depth * 0.01 + 0.02 ||
-            lateral > surface.depth * 0.03 + 0.03) {
-          continue;
-        }
-        let distance = lateral + select(0.001, 0.0, dx == 0 && dy == 0);
-        if (distance < best_distance) {
-          best_distance = distance;
-          best = i32(u32(c.y) * frame.size.z + u32(c.x));
+        let uv = clip.xy / clip.w * vec2f(0.5, -0.5) + 0.5;
+        let at = uv * vec2f(frame.size.xy) / f32(GI_PROBE_SPACING) - 0.5 - vec2f(phase);
+        first = vec2i(floor(at * 0.5)) * 2 + vec2i(phase);
+        extent = 2;
+      }
+      for (var dy = 0; dy < extent; dy++) {
+        for (var dx = 0; dx < extent; dx++) {
+          let c = first + vec2i(dx, dy) * 2;
+          if (any(c < vec2i(0)) || any(c >= vec2i(frame.size.zw))) {
+            continue;
+          }
+          let other = probes[gi_probe_index(GI_PROBES_RAW, u32(c.y) * frame.size.z + u32(c.x))];
+          if (other.position.w <= 0.0 || other.sh[0].w < 1.0 || frame.work.w == 0u) {
+            continue;
+          }
+          let delta = other.position.xyz - surface.position;
+          let plane = abs(dot(delta, n));
+          let lateral = length(delta - n * dot(delta, n));
+          if (dot(other.normal.xyz, n) < 0.9 || plane > surface.depth * 0.01 + 0.02 ||
+              lateral > surface.depth * 0.03 + 0.03) {
+            continue;
+          }
+          let distance = lateral + select(0.001, 0.0, all(c == vec2i(tile)));
+          if (distance < best_distance) {
+            best_distance = distance;
+            best = i32(u32(c.y) * frame.size.z + u32(c.x));
+          }
         }
       }
     }

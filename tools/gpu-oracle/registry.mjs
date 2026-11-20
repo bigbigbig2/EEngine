@@ -58,6 +58,16 @@ const entries = [
       "Module check, no real scene: production screen-probe rays vs the frozen reference trace kernel (fixtures/gi-screen-reference-*.mjs) on a synthetic room, same frame inputs, ray by ray (class and radiance)."
   }),
   Object.freeze({
+    name: "gi-screen-motion",
+    file: "engine/tests/oracle/gi-screen-motion-gpu.mjs",
+    entry: "runGiScreenMotionGpu",
+    requiredLimits: { maxStorageBuffersPerShaderStage: 16 },
+    allowPrefixes: ["engine/src/render/assets/", "engine/src/assets/web-cook/wasm/vendor/", ".local/extreme-web-asset/"],
+    timeoutMs: 600_000,
+    description:
+      "Module check, no real scene: screen-probe history reset fraction and D flicker on the synthetic room, static and while panning / dollying at the Sponza closure speeds (relative comparison between code versions)."
+  }),
+  Object.freeze({
     name: "gi-quality",
     file: "engine/tests/oracle/gi-quality-gpu.mjs",
     entry: "runGiQualityGpu",

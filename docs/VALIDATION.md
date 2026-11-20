@@ -69,6 +69,7 @@ verifies:
 | 太阳反弹（解析真值） | `gi-sun-bounce` | 合成，改世界端或光照时跑 |
 | 画质定量（漏光、薄墙、MASK） | `gi-quality` | 合成 |
 | 屏幕追踪等价性（射线逐条对比冻结参考） | `gi-screen-equivalence` | 合成房间（约 1 min） |
+| 运动稳定性（probe 历史被拒比例、D 闪烁：同一像素 / 重投影到同一表面点） | `gi-screen-motion` | 合成柱廊（约 2 min），只做版本间的相对比较 |
 | ~~`gi-v3-screen`、`gi-v3-sponza`~~ | 加载完整 Sponza，**归入闭合** | Sponza |
 
 ## 4. 闭合

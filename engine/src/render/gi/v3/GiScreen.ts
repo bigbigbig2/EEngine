@@ -230,6 +230,8 @@ export class GiScreen extends GiGpuOwner {
   private previous: { readonly position: number[]; readonly forward: number[]; readonly viewProjection: Float32Array } | null =
     null;
   private submittedFrames = 0;
+  /** View-projection of the last submitted trace of each 2x2 interleave phase. */
+  private phaseViewProjection: Float32Array[] | null = null;
 
   constructor(
     device: GPUDevice,
@@ -412,6 +414,10 @@ export class GiScreen extends GiGpuOwner {
     floats.set(camera.inverseViewProjection, 44);
     floats.set(previous.viewProjection, 60);
     floats.set([0, 0, 0, 0], 76);
+    this.phaseViewProjection ??= [0, 1, 2, 3].map(() => Float32Array.from(camera.viewProjection));
+    for (let p = 0; p < 4; p++) {
+      floats.set(this.phaseViewProjection[p]!, 80 + 16 * p);
+    }
     void parity;
     this.device.queue.writeBuffer(this.frameBuffer, 0, words);
   }
@@ -480,6 +486,7 @@ export class GiScreen extends GiGpuOwner {
         this.parity = parity;
         this.historyValid = true;
         this.previous = committed;
+        (this.phaseViewProjection ??= [0, 1, 2, 3].map(() => committed.viewProjection))[phase] = committed.viewProjection;
         this.submittedFrames++;
       },
       aborted: () => {},
