@@ -53,6 +53,7 @@ AssetRelease (OELC1 / OEGPACK6 / Image5-6)
 - **产品目标与不变量**：[PRODUCT](PRODUCT.md) · [Native Shading 全局不变量](architecture/native-shading.md) · [WebGPU 2026 能力合同](WEBGPU.md)
 - **当前规划与活跃设计**：
   - [最终收敛设计（V6 收口 + GI 重建）](design/eengine-final-convergence-2026-11.md) · [执行记录](implementation/eengine-final-convergence-execution-2026-11.md)（**当前唯一施工入口**）
+  - [GI W6 最终设计：保留世界端、重构屏幕端](design/eengine-gi-w6-final-2026-11.md)（W6 剩余工作的施工依据）· [GI 设计复盘报告](design/eengine-gi-landscape-review-2026-11.md)
   - [全工程架构审查与收敛规划（2026-11）](design/eengine-architecture-review-and-convergence-plan-2026-11.md)（问题诊断与证据）
   - [V6 全引擎收敛记录](implementation/eengine-v6-overall-convergence-2026-11.md)
   - [GI 当前状态与证据摘要](implementation/eengine-gi-status-2026-11.md)（方案 S 生产，含实测与未闭合项）

@@ -22,7 +22,7 @@ verifies:
 
 本页只保留 GI 的现状、冻结结论、失败教训和未闭合项。逐轮过程见[最终收敛执行记录](eengine-final-convergence-execution-2026-11.md) §12（W4a 世界端）、§13（W4b 屏幕端）、§14（W5 切换）、§15（收尾与竞态修复）。Surfel GI V2 与 GI V3 M0–M5 的逐轮执行流水已在 Git `7241c20a` 及之前版本；Surfel V2 源码可从 `a2a1afe5` 追溯。本机原始 artifact 在 `.local/`（本机证据，不入 Git，不作为可移植基线）。
 
-目标设计：[方案 S（最终收敛设计 §7–§8）](../design/eengine-final-convergence-2026-11.md) · 历史：[Surfel GI V2](../design/eengine-surfel-gi-v2-2026-11.md) · [GI V3 M0–M5](../design/eengine-gi-v3-surface-radiance-2026-11.md)。
+目标设计：[方案 S（最终收敛设计 §7–§8）](../design/eengine-final-convergence-2026-11.md) · W6 施工依据：[GI W6 最终设计](../design/eengine-gi-w6-final-2026-11.md) · 历史：[Surfel GI V2](../design/eengine-surfel-gi-v2-2026-11.md) · [GI V3 M0–M5](../design/eengine-gi-v3-surface-radiance-2026-11.md)。
 
 ## 1. 生产 GI：方案 S（2026-11-20 W5 原子切换）
 
@@ -80,7 +80,7 @@ verifies:
 
 ## 4. 未闭合项
 
-0. **效果问题（W6 进行中，优先）**：灰蓝已定位为未遮挡的天空镜面（R2 已加镜面遮蔽）；运行时切换崩溃已修；静止 D CV 0.23 → 0.044。仍未解决：回廊 GI 开近乎全黑（太阳多次反弹能量不足，D 估计低 20–50 倍）、运动闪烁 17%、多次反弹收敛慢。Sponza 天井天空可见度本身只有 10–23%（真实网格实测）。见执行记录 §18、设计 §11.7。
+0. **效果问题（W6 进行中，已定方案）**：保留世界端、重构屏幕端（设计 §11.8）。路径追踪参考（Sponza + Dungeon 6 个机位）：修复步数耗尽返回天空后，5 个机位在 0.8–1.2，剩余偏差为有顶空间天空漏光（最高 2.09×）、太阳反弹偏多（1.4–1.5×）、开阔处天空偏少（0.5–0.7×）。GI 合计 Sponza 5.7 ms（超 4.5 ms 预算，95% 在屏幕端）、Dungeon 3.3 ms。运动闪烁 17%。见执行记录 §18–§19。
 1. **局部光无阴影**（墙后漏光未量化）；3 面性能档薄墙背面偏暗；MASK 只按 winner 片元估计覆盖率；闭合盒能量比 Le/(1−ρ) 低 3.9%。
 2. **屏幕端几何只来自深度**（重建几何法线，无法线贴图）；设计 §6.6 的 4 B oct 法线产品未实现。
 3. **冷构建 pass 数随材质 bin × 段增长**（Sponza 237 pass/批），只在 dirty 期间编码；Bistro 冷启动的“视角就绪”因此推迟 2.4–8 s。Bistro 开 GI 的 P95 余量不足 0.7 ms。
