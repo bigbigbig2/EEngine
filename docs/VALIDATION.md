@@ -15,6 +15,7 @@ verifies:
     - tools/test-node-known-failures.json
     - validation/labs/host/host.mjs
     - validation/labs/gi-visual/gate.mjs
+    - validation/labs/gi-visual/closure.mjs
     - validation/labs/architecture-reconstruction/run.mjs
     - validation/package.json
     - validation/src/runner
@@ -72,17 +73,17 @@ verifies:
 
 ## 4. 闭合
 
-现有的 `node validation/labs/gi-visual/gate.mjs`（默认约 7 min，`--full` 约 15 min）每个子步骤都单独加载场景，一次门禁要加载 4–6 次，而且固定同时跑 Sponza 和 Dungeon（`--skip=` 只能按步骤类型跳过，不能按场景）。它要换成第 6 节里只加载一次的闭合会话。GI W6 的第一次闭合在 S3 之后，那时闭合会话应该已经建好，所以不要再用 `gate.mjs` 充当闭合。
+GI 的闭合：`node validation/labs/gi-visual/closure.mjs --label=<名称> [--baseline=.local/audit/gi-closure/<上一次闭合>]`，约 6–9 min，只加载一次 Sponza，结果写到 `.local/audit/gi-closure/<run>/summary.json`。规定顺序：
 
-闭合会话的规定顺序（只加载一次参考场景）：
+1. 静止性能窗口（arcade 机位，128 帧，devtools 时间戳，按 pass 统计）：预热后世界已经稳定，这时测最干净。
+2. 参考导出（arcade / atrium / gallery，整体 + 太阳 / 天空分项）；CPU 路径追踪参考随后在后台计算。
+3. 天空可见度（体素 / 网格，probe 射线 / CPU 体素步进）。
+4. 先把推移、摇镜两条路径各走一遍、不测量（让沿途的 GI 世界和 VSM 页就位），再等 D 收敛后测静止 CV。
+5. 推移 / 摇镜闪烁；第 4、5 项各测两遍，两遍的差值就是这次会话自身的测量噪声。最后测运行时切换 GI。
 
-1. 静止性能窗口：预热后世界已经稳定，这时测最干净。
-2. 参考导出（整体 + 太阳/天空分项）；CPU 路径追踪参考同时在后台计算。
-3. 天空可见度。
-4. 静止 D 噪声（CV）。
-5. 推移 / 摇镜闪烁，以及运行时切换 GI。相机运动会触发世界重建，所以放在最后。
+判定分两部分。**回归**：跟 `--baseline` 指定的上一次闭合比（没给就用写在脚本里的 W6 S1 门禁值），稳定性指标的容差会加上本次会话的测量噪声；这部分必须通过。**目标进度**：只报告数值和与目标的差距，不判失败。
 
-判定分两部分。**回归**：跟上一次闭合的基线比，没有新增失败就算 PASS，这部分必须通过。**目标进度**：只报告数值、和目标的差距，不判失败。
+不同测量流程得到的数字不能直接比较：旧流程记录的静止 CV 是 0.044、闪烁 17%，而闭合会话测 S3 之前的代码是 0.066、22.8%。换流程后，要先用旧代码在新流程下跑一次校准，作为基线。旧的 `gate.mjs` 每一步都单独加载场景（一次门禁加载 4–6 次），而且固定连 Dungeon 一起跑，GI 的闭合不再使用它。
 
 ## 5. 资格（合流 / 发布）
 
@@ -95,13 +96,13 @@ verifies:
 
 ## 6. 待建（GI W6 测试体系改造）
 
-已完成：`gi-screen-equivalence`（屏幕追踪等价性，参考是冻结在 `engine/tests/oracle/fixtures/` 的着色器快照；有意改变射线输出的步骤落地后要重新生成快照）。
+已完成：`gi-screen-equivalence`（屏幕追踪等价性，参考是冻结在 `engine/tests/oracle/fixtures/` 的着色器快照；有意改变射线输出的步骤落地后要重新生成快照）；`closure.mjs`（只加载一次的闭合会话，回归与目标进度分开判定）。
+
+还有一个已知的测量问题：静止 D 的 CV 在 600 帧内经常不收敛，同一会话两次测量能差 0.017。在改进之前，CV 只能用来判断量级。
 
 | 项 | 内容 |
 | --- | --- |
 | 合成屏幕 fixture 的运动与计时 | `gi-screen-equivalence` 的合成房间（墙根、柱子边缘、细杆、半顶棚）已有；还缺一段固定的相机运动（S4 的闪烁检查）和同页 A/B 计时 |
-| 闭合会话 | 按第 4 节的顺序只加载一次 Sponza；把 `architecture-reconstruction` 的计时 ledger 并入 `gi-visual/page.mjs` 的会话，取代 `gate.mjs` |
-| 判定拆分 | 回归和目标进度分开（第 4 节） |
 | 诊断脚本归档 | `r0.mjs`、`r0-gather.mjs`、`gi-check.mjs`、`noise-split.mjs`、`sky-audit.mjs` 移到 `gi-visual/diag/`，不进任何流程 |
 
 ## 7. 已知基线（2026-11-20，Windows 本机，`npm run test:node`）
