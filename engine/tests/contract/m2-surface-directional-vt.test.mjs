@@ -157,15 +157,23 @@ test("U2: NativeSurface DCEs tangent/coat when unused, broadcasts wg_cache_clust
   assert.match(flatDesc.source, /var<workgroup> wg_cache_cluster: ResidentCluster;/);
   assert.equal((flatDesc.source.match(/textureLoad\(opaque_directional/g) ?? []).length, 1);
 
-  const denseGuide = nativeSurfaceDescriptor(flatProgram, [], {
-    compact: false,
+  // W5: the GI V3 isolated guide variant is gone. The production Final Pixel
+  // profile consumes scheme S `indirect-diffuse` once; GI must not revive the
+  // tangent basis or the isolated GI material-validity path for flat materials.
+  assert.doesNotMatch(flatDesc.source, /native_gi_diffuse|native_gi_irradiance\(/);
+  const flatGi = nativeSurfaceDescriptor(flatProgram, [], {
+    compact: true,
     unlit: false,
-    reactive: false,
-    giGuide: true
+    reactive: true,
+    finalPixel: true,
+    physicalSun: true,
+    reflections: "base-coat",
+    globalIllumination: true
   });
-  assert.match(denseGuide.source, /let mapped_normal = normal;/);
-  assert.doesNotMatch(denseGuide.source, /\bbasis \*|textureStore\(hdr/);
-  assert.equal(denseGuide.groups[0].find((entry) => entry.binding === 7).buffer.type, "storage");
+  assert.match(flatGi.source, /var native_gi_diffuse: texture_2d<f32>;/);
+  assert.match(flatGi.source, /native_gi_irradiance\(/);
+  assert.doesNotMatch(flatGi.source, /let basis = mat3x3f|native_gi_material_valid|gi_guides/);
+  assert.match(flatGi.source, /var<workgroup> wg_cache_cluster: ResidentCluster;/);
 
   const coatedBuilder = new AppearanceGraphBuilder();
   coatedBuilder.output("baseColor", coatedBuilder.constant([0.8, 0.7, 0.6]));
@@ -251,21 +259,20 @@ test("U3 & U4: VT 4-word mip layout, color/data split, cached constant offset an
     assert.match(prodSurface, /native_vt_ign\(/);
     assert.doesNotMatch(prodSurface, /native_gi_material_valid/);
 
-    for (const giProfile of [{ giGuide: true }, { giDiffuse: true, giOutgoing: true }]) {
-      const isolatedSurface = nativeSurfaceWgsl(bound.program, {
-        compact: false,
-        unlit: false,
-        reactive: false,
-        ...giProfile
-      });
-      assert.doesNotMatch(isolatedSurface, /native_vt_pixel|native_vt_ign\(|native_vt_record_hit\(target_page\);/);
-      for (const sample of ["a", "b"]) {
-        assert.ok(isolatedSurface.includes(`native_gi_material_valid && ${sample}.generation != 0u`));
-      }
-      assert.match(isolatedSurface, giProfile.giGuide
-        ? /if \(!native_gi_material_valid\) \{ return; \}/
-        : /select\(0\.0, gi_incident\.w, native_gi_material_valid &&/);
-    }
+    // W5: GI consumption is a Final Pixel read of D; it keeps the VT feedback
+    // path intact and never evaluates per-material GI validity.
+    const giSurface = nativeSurfaceWgsl(bound.program, {
+      compact: true,
+      unlit: false,
+      reactive: true,
+      finalPixel: true,
+      physicalSun: true,
+      globalIllumination: true
+    });
+    assert.match(giSurface, /native_vt_record_hit\(target_page\);/);
+    assert.match(giSurface, /native_vt_ign\(/);
+    assert.match(giSurface, /native_gi_irradiance\(/);
+    assert.doesNotMatch(giSurface, /native_gi_material_valid/);
 
     assert.match(IMAGE_TEXTURE_SAMPLE_WGSL, /all\(base >= vec2i\(0\)\) && all\(base \+ vec2i\(1\) < size\)/);
     assert.match(IMAGE_TEXTURE_SAMPLE_WGSL, /min\(4\.0, anisotropy\)/);

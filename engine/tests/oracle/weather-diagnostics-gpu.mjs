@@ -16,7 +16,7 @@ export async function runWeatherDiagnosticsGpu() {
       fixedExposure: 8,
       screenSpaceReflections: { enabled: false },
       ambientOcclusion: { enabled: false },
-      surfelGi: { enabled: false },
+      globalIllumination: { enabled: false },
       imageTextureKernels: await evaluationImageKernels()
     });
   const errors = [];

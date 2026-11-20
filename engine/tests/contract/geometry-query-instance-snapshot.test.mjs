@@ -32,8 +32,15 @@ function fixture() {
   };
   const world = {};
   const domain = { activeSlots: {}, count: 3, physicalSlots: Uint32Array.of(0, 1, 2) };
+  // Mirrors GpuScene: an uncommitted mutation is readable only by its owner.
+  let pendingOwner = null;
   const scene = {
-    queryBindings: () => binding,
+    queryBindings: (owner) => {
+      if (pendingOwner !== null && owner !== pendingOwner)
+        throw new Error("Query source snapshot requires its mutation command or a committed GpuScene boundary");
+      return binding;
+    },
+    queryBindingsReadable: (owner) => pendingOwner === null || owner === pendingOwner,
     domain: () => domain,
     hasDomain: () => true,
     queryGeometryKeys: () => new Uint32Array(domain.count * 4)
@@ -60,6 +67,12 @@ function fixture() {
     command,
     mutate() {
       binding = { ...binding, contentRevision: binding.contentRevision + 1 };
+    },
+    beginMutation(owner) {
+      pendingOwner = owner;
+    },
+    commitMutation() {
+      pendingOwner = null;
     }
   };
 }
@@ -97,6 +110,46 @@ test("query pre-submit guard rejects edits encoded after the snapshot copy", () 
   assert.throws(() => command.onBeforeFinish.send1Checked(command), /GpuScene changed/);
   command.observers[0].aborted(new Error("stale scene"));
   assert.equal(snapshot.valid, false);
+});
+
+test("another command's uncommitted scene mutation reads as stale, never as a thrown predicate", () => {
+  const f = fixture();
+  const snapshot = new GeometryQueryInstanceSnapshot(f.device, f.scene, f.world);
+  const trailer = f.command();
+  snapshot.encode(trailer);
+  // The frame this trailing transaction joins owns a GpuScene mutation.
+  const frame = f.command();
+  f.beginMutation(frame);
+  assert.equal(snapshot.isCurrent(trailer), false);
+  // The pre-finish guard rejects the trailer with the retryable stale message.
+  assert.throws(() => trailer.onBeforeFinish.send1Checked(trailer), /GpuScene changed after query capture/);
+  f.commitMutation();
+  // With no edit committed in between the capture is current again.
+  assert.equal(snapshot.isCurrent(trailer), true);
+  f.beginMutation(frame);
+  f.mutate();
+  f.commitMutation();
+  assert.equal(snapshot.isCurrent(trailer), false);
+  snapshot.destroy();
+});
+
+test("a trailer finishing inside a frame that holds an uncommitted mutation keeps its captured revision", () => {
+  const f = fixture();
+  const snapshot = new GeometryQueryInstanceSnapshot(f.device, f.scene, f.world);
+  const trailer = f.command();
+  snapshot.encode(trailer);
+  const frame = f.command();
+  f.beginMutation(frame);
+  // The frame finishes its trailers before committing its own mutation.
+  assert.doesNotThrow(() => trailer.onFinished.send1(trailer));
+  assert.equal(snapshot.encodedCommand, null);
+  f.commitMutation();
+  assert.equal(snapshot.isCurrent(f.command()), true, "unchanged scene: the captured revision is still current");
+  f.beginMutation(frame);
+  f.mutate();
+  f.commitMutation();
+  assert.equal(snapshot.isCurrent(f.command()), false, "the frame's committed edit makes the capture stale");
+  snapshot.destroy();
 });
 
 test("query preparation detects scene changes; abort and failed submission have distinct ownership", async () => {

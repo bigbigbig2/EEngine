@@ -1,6 +1,6 @@
 ---
 id: design/eengine-surfel-gi-v2-2026-11
-state: current
+state: history
 verifies:
   files:
     - engine/src/render/gi
@@ -11,12 +11,12 @@ verifies:
     - engine/src/render/rayquery/WorldRayMaterial.ts
     - engine/src/gpu/GeometryQueryTransforms.ts
     - engine/src/shaders/native_surface.ts
-    - engine/src/shaders/world_ray_inline.ts
-    - engine/src/render/assets/surfel-gi/source.json
     - engine/src/gpu/GpuAuthoredEnvironment.ts
     - engine/src/render/environment/PhysicalSkyIblResources.ts
 ---
 # Surfel GI V2：WebGIYA donor-first 替换设计评审
+
+> **2026-11-20（W5）**：本文降为历史记录（`state: history`）。Surfel GI V2 及其 `WorldRayScene`/`WorldRayBvh`/`WorldRayBlas`、`surfel_*` shader、WebGIYA 随包资产与 `surfelGi` 公开设置已在 W5 随方案 S 原子切换整体删除；现行生产 GI 见[最终收敛设计 §7–§8](eengine-final-convergence-2026-11.md)与[执行记录 §13–§15](../implementation/eengine-final-convergence-execution-2026-11.md)。源码追溯：Git `a2a1afe5`。
 
 目标平台：桌面WebGPU；不做手机适配，以1080p为成本目标。
 

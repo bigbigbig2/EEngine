@@ -94,9 +94,6 @@ export async function buildTests(root = REPO_ROOT) {
   await cp(resolve(engine, "src/render/assets/sssr"), resolve(output, "render/assets/sssr"), {
     recursive: true
   });
-  await cp(resolve(engine, "src/render/assets/surfel-gi"), resolve(output, "render/assets/surfel-gi"), {
-    recursive: true
-  });
   await cp(resolve(engine, "src/render/assets/foliage"), resolve(output, "render/assets/foliage"), {
     recursive: true
   });
@@ -109,7 +106,7 @@ export async function buildTests(root = REPO_ROOT) {
     throw new Error("source changed during test compilation; rebuild");
   const manifest = {
     schemaVersion: 1,
-    recipe: "tsc -p tsconfig.test.json + pinned codec vendor + exact VSM, SSSR and Surfel GI assets",
+    recipe: "tsc -p tsconfig.test.json + pinned codec vendor + exact VSM and SSSR assets",
     node: process.version,
     dependencyScope: "conservative: engine src, configs, lock and compiler identity",
     sourceSha256: before,

@@ -120,7 +120,7 @@ export async function runM3VirtualGeometryCullingGpu() {
     enablePhysicalEnvironment: true,
     ambientOcclusion: { enabled: false },
     screenSpaceReflections: { enabled: false },
-    surfelGi: { enabled: false },
+    globalIllumination: { enabled: false },
     autoExposure: false,
     fixedExposure: 1
   });

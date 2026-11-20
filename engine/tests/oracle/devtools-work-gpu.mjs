@@ -15,7 +15,7 @@ export async function runDevToolsWorkGpu() {
   const renderer = new Renderer({
     autoExposure: false,
     fixedExposure: 1,
-    surfelGi: { enabled: true, capacity: 128, diagnostics: true }
+    globalIllumination: { enabled: true }
   });
   const errors = [];
   try {
@@ -70,8 +70,7 @@ export async function runDevToolsWorkGpu() {
       "surface.programRoutes",
       "surface.dispatchCommands",
       "lighting.admittedLocalLights",
-      "gi.queryRevision",
-      "gi.historyInputValid",
+      "gi.active",
       "temporal.historyInputValid"
     ])
       assert.equal(values[id].status, "available", id);
@@ -118,14 +117,14 @@ export async function runDevToolsWorkGpu() {
       }
     });
     runtime.capturePrepared();
-    renderer.setSurfelGiSettings({ enabled: false });
+    renderer.setGlobalIlluminationSettings({ enabled: false });
     renderer.shadowVisibilityEnabled = false;
     await tick();
     await tick(new Scene());
     for (let i = 0; i < 1000 && runtime.captureState === "draining"; i++) await delay();
     const capture = runtime.captureDocument();
     assert.equal(
-      capture.frames[0].metrics.find((m) => m.metricId === "gi.queryRevision").status,
+      capture.frames[0].metrics.find((m) => m.metricId === "gi.active").status,
       "not-applicable"
     );
     assert.equal(
@@ -139,7 +138,7 @@ export async function runDevToolsWorkGpu() {
     assert.equal(errors.length, 0);
     return {
       realVsmHeaders: true,
-      surfelGiEncodeFacts: true,
+      giEncodeFacts: true,
       localLights: 1,
       surface: values["surface.dispatchCommands"].value,
       disabledAndEmpty: true,

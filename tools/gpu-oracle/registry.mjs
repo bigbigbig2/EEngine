@@ -11,27 +11,81 @@
 
 const entries = [
   Object.freeze({
+    name: "gi-v3-screen-shaders",
+    file: "engine/tests/oracle/gi-v3-screen-gpu.mjs",
+    entry: "runGiV3ScreenShaderGpu",
+    timeoutMs: 120000,
+    description:
+      "Every production GI screen-probe, world-lighting (physical/cloud variants) and shared nearest-depth shader compiles on the real adapter."
+  }),
+  Object.freeze({
+    name: "gi-v3-screen",
+    file: "engine/tests/oracle/gi-v3-screen-gpu.mjs",
+    entry: "runGiV3ScreenGpu",
+    allowPrefixes: [".local/assets/sponza/", ".local/extreme-web-asset/", "engine/src/render/assets/"],
+    timeoutMs: 900000,
+    description:
+      "Production GI on the complete Sponza release (1080p performance): world becomes live without frame waits, D support/statistics, 180-degree turn first-frame support and convergence."
+  }),
+  Object.freeze({
     name: "gi-v3-sponza",
     file: "engine/tests/oracle/gi-v3-sponza-gpu.mjs",
     entry: "runGiV3SponzaGpu",
     requiredFeatures: ["timestamp-query"],
     allowPrefixes: [".local/assets/sponza/", ".local/extreme-web-asset/", "engine/src/render/assets/"],
     timeoutMs: 900000,
-    description: "Real Sponza visibility/depth, isolated GI V3 world and 1080p View replay with camera turn and return."
+    description:
+      "Real Sponza (complete cooked release): GI world build, occupied voxels, world bytes, four-pass world lighting timestamps, trace throughput and pass counts."
   }),
-  Object.freeze({name:"gi-v3-screen",file:"engine/tests/oracle/gi-v3-screen-gpu.mjs",entry:"runGiV3ScreenGpu",requiredFeatures:["texture-formats-tier1","timestamp-query"],requiredLimits:{maxStorageBuffersPerShaderStage:16},allowPrefixes:["engine/src/assets/web-cook/wasm/vendor/","engine/src/render/assets/"],description:"GI V3 M5 screen/Native isolated closure."}),
-  Object.freeze({ name: "gi-v3-radiance", file: "engine/tests/oracle/gi-v3-radiance-gpu.mjs",entry: "runGiV3RadianceGpu", requiredLimits: { maxStorageBuffersPerShaderStage: 16 }, requiredFeatures: ["timestamp-query"], allowPrefixes: ["engine/src/assets/web-cook/wasm/vendor/", "engine/src/render/assets/"], description: "GI V3 M4 surface radiance, strict Jacobi and captured lighting lifecycle." }),
-  Object.freeze({ name: "gi-v3-query", file: "engine/tests/oracle/gi-v3-query-gpu.mjs",entry: "runGiV3QueryGpu", requiredLimits: { maxStorageBuffersPerShaderStage: 16 }, requiredFeatures: ["timestamp-query"], allowPrefixes: ["engine/src/assets/web-cook/wasm/vendor/"], description: "GI V3 M3 occupancy, conservative distance and complete ordered GPU query." }),
-  Object.freeze({ name: "gi-v3-voxel", file: "engine/tests/oracle/gi-v3-voxel-gpu.mjs",entry: "runGiV3VoxelGpu", requiredLimits: { maxStorageBuffersPerShaderStage: 16 }, allowPrefixes: ["engine/src/assets/web-cook/wasm/vendor/"], description: "GI V3 M2 real VG coverage and surface attachment candidate." }),
-  Object.freeze({ name: "gi-v3-world", file: "engine/tests/oracle/gi-v3-world-gpu.mjs",
-entry: "runGiV3WorldGpu", requiredLimits: { maxStorageBuffersPerShaderStage: 16 },
-    allowPrefixes: ["engine/src/assets/web-cook/wasm/vendor/"],
-    description: "GI V3 M1: real Product local coverage, complete assignment, capacity rejection and Scene transaction." }),
   Object.freeze({
-    name: "gi-v3-planning",
-    file: "engine/tests/oracle/gi-v3-planning-gpu.mjs",
-    entry: "runGiV3PlanningGpu",
-    description: "GI V3 M0: conservative scalar distance bound, 128-lane workgroup and complete allocation admission; no production renderer claim."
+    name: "gi-quality",
+    file: "engine/tests/oracle/gi-quality-gpu.mjs",
+    entry: "runGiQualityGpu",
+    requiredLimits: { maxStorageBuffersPerShaderStage: 16 },
+    allowPrefixes: ["engine/src/render/assets/", "engine/src/assets/web-cook/wasm/vendor/", ".local/extreme-web-asset/"],
+    timeoutMs: 1_200_000,
+    description:
+      "GI quality acceptance (design §7.9.3) through the production Renderer: thin-wall contact occlusion and sealed-room leakage, MASK canopy transmission and noise, rigid-body residue and recovery frames, against an independent CPU path-traced reference."
+  }),
+  Object.freeze({
+    name: "gi-v3-lighting",
+    file: "engine/tests/oracle/gi-v3-lighting-gpu.mjs",
+    entry: "runGiV3LightingGpu",
+    requiredLimits: { maxStorageBuffersPerShaderStage: 16 },
+    requiredFeatures: ["timestamp-query"],
+    allowPrefixes: ["engine/src/render/assets/"],
+    timeoutMs: 180000,
+    description:
+      "GI world lighting: constant-environment and closed-box multi-bounce energy, sun/local direct, strict Jacobi, epochs, fixed pass count, device loss."
+  }),
+  Object.freeze({
+    name: "gi-v3-trace",
+    file: "engine/tests/oracle/gi-v3-trace-gpu.mjs",
+    entry: "runGiV3TraceGpu",
+    requiredLimits: { maxStorageBuffersPerShaderStage: 16 },
+    requiredFeatures: ["timestamp-query"],
+    description:
+      "GI world trace vs an independent analytic reference (both profiles), MASK probabilistic blocking, Unknown, exitance and world sample."
+  }),
+  Object.freeze({
+    name: "gi-v3-voxel",
+    file: "engine/tests/oracle/gi-v3-voxel-gpu.mjs",
+    entry: "runGiV3VoxelGpu",
+    requiredLimits: { maxStorageBuffersPerShaderStage: 16 },
+    allowPrefixes: ["engine/src/assets/web-cook/wasm/vendor/"],
+    timeoutMs: 180000,
+    description:
+      "GI world build from a real VG Product: CPU SAT coverage, distance lower bound, native material/MASK projection, VT retry, capacity refusal, abort and accounting."
+  }),
+  Object.freeze({
+    name: "gi-v3-world",
+    file: "engine/tests/oracle/gi-v3-world-gpu.mjs",
+    entry: "runGiV3WorldGpu",
+    requiredLimits: { maxStorageBuffersPerShaderStage: 16 },
+    allowPrefixes: ["engine/src/assets/web-cook/wasm/vendor/"],
+    timeoutMs: 180000,
+    description:
+      "GI M1 directory transactions plus GiWorld: real Product coverage, capacity rejection, cold build backlog, seal, lighting, abort/retry and device loss."
   }),
   Object.freeze({
     name: "m2-surface-directional-vt",
@@ -435,96 +489,6 @@ entry: "runPineMaterialGpu",
     timeoutMs: 120000
   }),
   Object.freeze({
-    name: "surfel-gi-sponza-replay",
-    file: "engine/tests/oracle/surfel-gi-scenes-gpu.mjs",
-    entry: "runSurfelGiSponzaReplayGpu",
-    allowPrefixes: [".local/assets/", ".local/extreme-web-asset/", "engine/src/render/assets/"],
-    timeoutMs: 600000,
-    description:
-      "One complete Sponza preparation then frozen Integrate replay only; no repeated full-scene benchmark."
-  }),
-  Object.freeze({
-    name: "surfel-gi-integrate-replay",
-    file: "engine/tests/oracle/surfel-gi-renderer-gpu.mjs",
-    entry: "runSurfelGiIntegrateReplayGpu",
-    allowPrefixes: [".local/assets/scgi-cornell-box/", "engine/src/render/assets/"],
-    timeoutMs: 240000,
-    description:
-      "Frozen complete production Integrate with checked query/material tape and interleaved timestamp ablations."
-  }),
-  Object.freeze({
-    name: "surfel-gi-packed",
-    file: "engine/tests/oracle/surfel-gi-packed-gpu.mjs",
-    entry: "runSurfelGiPackedGpu",
-    requiredLimits: { maxStorageBuffersPerShaderStage: 16 },
-    timeoutMs: 120000,
-    description:
-      "Real canonical AS page fragmentation and complete packed tracing view, actual ray identities."
-  }),
-  Object.freeze({
-    name: "surfel-gi-parity",
-    file: "engine/tests/oracle/surfel-gi-parity-gpu.mjs",
-    entry: "runSurfelGiParityGpu",
-    timeoutMs: 120000,
-    description:
-      "Pinned upstream WGSL/TSL lookup reference: thin walls, corners, stacked planes, tiny weights and importance."
-  }),
-  Object.freeze({
-    name: "surfel-gi-scenes",
-    file: "engine/tests/oracle/surfel-gi-scenes-gpu.mjs",
-    entry: "runSurfelGiScenesGpu",
-    allowPrefixes: [".local/assets/", ".local/extreme-web-asset/", "engine/src/render/assets/"],
-    timeoutMs: 900000,
-    description:
-      "Full Dungeon/Sponza releases, 1080p Balanced Surfel closure and bounded actual stage costs; not thermal qualification."
-  }),
-  Object.freeze({
-    name: "surfel-gi-renderer",
-    file: "engine/tests/oracle/surfel-gi-renderer-gpu.mjs",
-    entry: "runSurfelGiRendererGpu",
-    allowPrefixes: [".local/assets/scgi-cornell-box/", "engine/src/render/assets/"],
-    timeoutMs: 240000,
-    description:
-      "First complete Cornell production Surfel owner -> full-rate indirect texture -> cheap Native Surface, off/reenable lifecycle."
-  }),
-  Object.freeze({
-    name: "surfel-gi-pool-grid",
-    file: "engine/tests/oracle/surfel-gi-pool-grid-gpu.mjs",
-    entry: "runSurfelGiPoolGridGpu",
-    timeoutMs: 120000,
-    description:
-      "Donor pool lifecycle/slot reuse and complete cascaded grid memberships against independent AABB enumeration."
-  }),
-  Object.freeze({
-    name: "surfel-gi-inline",
-    file: "engine/tests/oracle/surfel-gi-inline-gpu.mjs",
-    entry: "runSurfelGiInlineGpu",
-    allowPrefixes: ["engine/src/render/assets/surfel-gi/"],
-    requiredLimits: { maxStorageBuffersPerShaderStage: 16 },
-    timeoutMs: 120000,
-    description:
-      "Tiny actual Product -> migrated BLAS/TLAS -> repeated inline WorldRay + lightweight native GI material; no old SCGI owner."
-  }),
-  Object.freeze({
-    name: "surfel-gi-bindings",
-    file: "engine/tests/oracle/surfel-gi-bindings-gpu.mjs",
-    entry: "runSurfelGiBindingsGpu",
-    allowPrefixes: [".local/assets/", ".local/extreme-web-asset/"],
-    requiredFeatures: ["texture-compression-bc"],
-    requiredLimits: { maxStorageBuffersPerShaderStage: 16 },
-    timeoutMs: 180000,
-    description:
-      "C0 complete current Cornell/Dungeon/Sponza native GI material resource union admission and pipeline binding; no full scene render."
-  }),
-  Object.freeze({
-    name: "surfel-gi-math",
-    file: "engine/tests/oracle/surfel-gi-math-gpu.mjs",
-    entry: "runSurfelGiMathGpu",
-    timeoutMs: 120000,
-    description:
-      "Pinned WebGIYA MSME intermediate states, guiding/PDF and full MSM4 radial math against independent f64 oracle."
-  }),
-  Object.freeze({
     name: "offline-semantic",
     file: "engine/tests/oracle/offline-semantic-gpu.mjs",
     entry: "runOfflineSemanticGpu",
@@ -552,7 +516,7 @@ entry: "runPineMaterialGpu",
       "Native Exact codec2 through shared Worker to GPU u32 readback and cold/cancel/reload/device replacement."
   }),
   Object.freeze({
-    name: "asset-release-vt-surfel-gi",
+    name: "asset-release-vt-gi",
     file: "engine/tests/oracle/asset-release-gpu.mjs",
     entry: "runAssetReleaseVtGpu",
     allowPrefixes: [
@@ -564,7 +528,7 @@ entry: "runPineMaterialGpu",
     requiredLimits: { maxStorageBuffersPerShaderStage: 16 },
     timeoutMs: 180000,
     description:
-      "Unified Image5 VT/exact/normal/material with main, VSM, Surfel GI query and fenced cell lifecycle."
+      "Unified Image5 VT/exact/normal/material with main, VSM, GI world query and fenced cell lifecycle."
   }),
   Object.freeze({
     name: "asset-release-dungeon",
@@ -662,7 +626,7 @@ entry: "runPineMaterialGpu",
     file: "engine/tests/oracle/ao-lighting-consumers-gpu.mjs",
     entry: "runAoLightingConsumersGpu",
     description:
-      "Pinned XeGTAO bent micro visibility/min composition and Surfel GI transport appearance boundary vs independent f64."
+      "Pinned XeGTAO bent micro visibility/min composition and GI transport appearance boundary vs independent f64."
   }),
   Object.freeze({
     name: "devtools-ui",
@@ -683,7 +647,7 @@ entry: "runPineMaterialGpu",
     requiredLimits: { maxStorageBuffersPerShaderStage: 16 },
     timeoutMs: 120000,
     description:
-      "Actual VSM headers and Surface/LocalLight/SurfelGI/Temporal encode facts to query and Capture."
+      "Actual VSM headers and Surface/LocalLight/GI/Temporal encode facts to query and Capture."
   }),
   Object.freeze({
     name: "devtools-resources",
@@ -852,7 +816,6 @@ entry: "runPineMaterialGpu",
     allowPrefixes: [
       "engine/src/render/assets/textures/",
       "engine/src/render/assets/sssr/",
-      "engine/src/render/assets/surfel-gi/",
       "engine/src/assets/web-cook/wasm/vendor/"
     ],
     timeoutMs: 180000,

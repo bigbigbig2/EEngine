@@ -1,0 +1,534 @@
+import { LIGHT_DATABASE_READ_WGSL } from "../gpu/LightDatabase.js";
+import { NATIVE_ENVIRONMENT_SAMPLE_WGSL } from "./native_environment_sample.js";
+import { atmosphereRuntimeWgsl } from "./atmosphere/runtime.js";
+import { cloudBindingsWgsl, CLOUD_TRANSPORT_WGSL } from "./clouds.js";
+import { vsmSamplingWgsl } from "./vsm_sampling.js";
+import { GI_WORLD_TRACE_WGSL, giWorldBindingsWgsl } from "./gi_trace.js";
+
+export const GI_WORLD_LIGHTING_STAGES = Object.freeze(["schedule", "direct", "gather", "publish"] as const);
+export type GiWorldLightingStage = (typeof GI_WORLD_LIGHTING_STAGES)[number];
+
+/** Binding numbers shared with GiWorldLighting's layouts. */
+export const GI_WORLD_LIGHTING_BINDINGS = Object.freeze({
+  world: Object.freeze({ group: 0, params: 0, bricks: 1, voxels: 2, control: 3 }),
+  work: Object.freeze({ group: 1, frame: 0, items: 1 }),
+  lighting: Object.freeze({
+    group: 2,
+    lights: 0,
+    localLights: 1,
+    environment: 2,
+    atmosphere: 3,
+    transmittance: 4,
+    scattering: 5,
+    higherOrder: 6,
+    atmosphereSampler: 7,
+    clouds: 8
+  }),
+  shadow: Object.freeze({ group: 3, constants: 0, descriptors: 1, atlas: 2 })
+});
+
+const B = GI_WORLD_LIGHTING_BINDINGS;
+
+/**
+ * World lighting update (scheme S §7.4): four fixed passes per frame.
+ *   schedule: U occupied voxels from cold (new builds), visible (screen reads,
+ *             one frame late) and age (round-robin pool cursor) buckets
+ *   direct:   sun through VSM (resident pages, coarse fallback), database
+ *             directional lights, nearest K local lights (unshadowed)
+ *   gather:   R cosine rays per voxel through gi_world_trace; hit reads the
+ *             committed voxel exitance (Jacobi), miss/Unknown reads environment
+ *   publish:  M4 Welford/confidence/epoch blend into the committed record
+ * Faces store incident irradiance / pi (ambient cube). Pass count is independent
+ * of light count and material count.
+ *
+ * Solstice 7f12a9e7 MIT: cosine sampling/PCG retained from M4 (gi_voxel-LICENSE.txt).
+ */
+/** Environment radiance for world/screen rays that Miss or end Unknown: the
+ * captured physical sky (with optional clouds) or the raw octahedral map. Shared
+ * by world lighting and screen probes; both bind GiWorldLighting's capture group. */
+export function giWorldEnvironmentWgsl(physical: boolean, clouds: boolean): string {
+  const atmosphereBindings = physical
+    ? /* wgsl */ `
+@group(${B.lighting.group}) @binding(${B.lighting.atmosphere})
+var<uniform> atmosphere: PhysicalEnvironmentParameters;
+
+@group(${B.lighting.group}) @binding(${B.lighting.transmittance})
+var transmittance: texture_2d<f32>;
+
+@group(${B.lighting.group}) @binding(${B.lighting.scattering})
+var scattering: texture_3d<f32>;
+
+@group(${B.lighting.group}) @binding(${B.lighting.higherOrder})
+var higher_order: texture_3d<f32>;
+
+@group(${B.lighting.group}) @binding(${B.lighting.atmosphereSampler})
+var atmosphere_sampler: sampler;
+`
+    : "";
+  const cloudBindings = clouds ? cloudBindingsWgsl(B.lighting.group, B.lighting.clouds) + CLOUD_TRANSPORT_WGSL : "";
+  const cloudSky = clouds
+    ? /* wgsl */ `
+  let start = cloud_planet(position, cloud_parameters);
+  let intervals = cloud_intervals(start, direction, 200000.0, cloud_parameters);
+  if (intervals.count > 0u) {
+    let end = intervals.ranges[intervals.count - 1u].y;
+    let optics = cloud_segment_footprint(start, direction, end, 2.0 / 128.0,
+      transmittance, scattering, higher_order, atmosphere_sampler);
+    let remaining = atmosphere_sky((start + direction * end) * 0.001, direction,
+      normalize(atmosphere.sun_direction_world), transmittance, scattering, higher_order, atmosphere_sampler);
+    value = (optics.luminance + optics.transmittance * remaining) * atmosphere.sky_luminance_scale;
+  }`
+    : "";
+  const environment = physical
+    ? /* wgsl */ `
+  let planet = atmosphere_world_to_planet(position, atmosphere.world_to_unit);
+  var value = atmosphere_sky(planet, direction, normalize(atmosphere.sun_direction_world),
+    transmittance, scattering, higher_order, atmosphere_sampler) * atmosphere.sky_luminance_scale;
+  ${cloudSky}
+  return value;`
+    : "return sample_native_environment_mip(environment_map, direction, 0u);";
+  return /* wgsl */ `
+${NATIVE_ENVIRONMENT_SAMPLE_WGSL}
+${physical ? atmosphereRuntimeWgsl() : ""}
+
+// Lighting capture: environment
+@group(${B.lighting.group}) @binding(${B.lighting.environment})
+var environment_map: texture_2d<f32>;
+${atmosphereBindings}
+${cloudBindings}
+
+fn gi_environment(position: vec3f, direction: vec3f) -> vec3f {
+  ${environment}
+}
+`;
+}
+
+export function giWorldLightingWgsl(physical: boolean, clouds: boolean): string {
+  const sunColor = physical
+    ? "atmosphere_sun_irradiance(position, atmosphere, transmittance, atmosphere_sampler)"
+    : "frame.sun_irradiance.xyz";
+  const sunClouds = clouds ? "color *= cloud_solar_world(position);" : "";
+  return /* wgsl */ `
+const PI: f32 = 3.141592653589793;
+fn saturate(v: f32) -> f32 {
+  return clamp(v, 0.0, 1.0);
+}
+${LIGHT_DATABASE_READ_WGSL}
+${giWorldEnvironmentWgsl(physical, clouds)}
+${GI_WORLD_TRACE_WGSL}
+${giWorldBindingsWgsl({ ...B.world, writableVoxels: true })}
+${vsmSamplingWgsl(false, "point")}
+
+struct GiLightingFrame {
+  work: vec4u,        // updates per frame, gather rays, frame serial, lighting epoch (16 bits)
+  lights: vec4u,      // database directional lights on, local light count, local lights per voxel, sun on
+  shadow: vec4u,      // VSM bound, reserved, reserved, reserved
+  policy: vec4f,      // alpha floor, refresh frames, origin offset (voxels), maximum gather distance
+  sun_direction: vec4f,
+  sun_irradiance: vec4f,
+}
+
+// Frame work
+@group(${B.work.group}) @binding(${B.work.frame})
+var<uniform> frame: GiLightingFrame;
+
+@group(${B.work.group}) @binding(${B.work.items})
+var<storage, read_write> work: array<vec4u>;
+
+// Lighting capture
+@group(${B.lighting.group}) @binding(${B.lighting.lights})
+var<storage, read> lights: array<u32>;
+
+@group(${B.lighting.group}) @binding(${B.lighting.localLights})
+var<storage, read> local_lights: array<u32>;
+
+
+// Directional VSM, already published for this frame
+@group(${B.shadow.group}) @binding(${B.shadow.constants})
+var<uniform> vsm_constants: VsmSamplingConstants;
+
+@group(${B.shadow.group}) @binding(${B.shadow.descriptors})
+var<storage, read> vsm_sampling_descriptors: array<VsmSamplingDescriptor>;
+
+@group(${B.shadow.group}) @binding(${B.shadow.atlas})
+var vsm_atlas_depth: texture_depth_2d;
+
+// Declared for the shared VSM module only; the point filter never samples it,
+// so the pipeline layout omits it.
+@group(${B.shadow.group}) @binding(3)
+var vsm_atlas_sampler: sampler;
+
+var<workgroup> counters: array<atomic<u32>, 4>;
+
+fn work_stride() -> u32 {
+  return 1u + gi_world.capacity.w + frame.work.y * 2u;
+}
+
+fn gi_cosine(n: vec3f, index: u32, seed: u32) -> vec3f {
+  let u = fract(vec2f(gi_unit_random(seed), gi_unit_random(seed + 5u)) + f32(index) * vec2f(0.7548776662, 0.5698402910));
+  let sign_z = select(-1.0, 1.0, n.z >= 0.0);
+  let a = -1.0 / (sign_z + n.z);
+  let b = n.x * n.y * a;
+  let basis = mat3x3f(vec3f(1.0 + sign_z * n.x * n.x * a, sign_z * b, -sign_z * n.x),
+    vec3f(b, sign_z + n.y * n.y * a, -n.y), n);
+  let r = sqrt(u.x);
+  let phi = 2.0 * PI * u.y;
+  return normalize(basis * vec3f(r * cos(phi), r * sin(phi), sqrt(max(0.0, 1.0 - u.x))));
+}
+
+// Face slot -> axis normal (performance: dominant-normal octant, quality: all six).
+fn face_normal(slot: u32, normal: vec3f) -> vec3f {
+  var axis = slot;
+  var positive = normal[slot] >= 0.0;
+  if (gi_world.capacity.w == 6u) {
+    axis = slot / 2u;
+    positive = (slot & 1u) == 0u;
+  }
+  var result = vec3f(0.0);
+  result[axis] = select(-1.0, 1.0, positive);
+  return result;
+}
+
+struct GiScheduledVoxel {
+  valid: bool,
+  voxel: u32,
+  position: vec3f,
+  normal: vec3f,
+  normal_word: u32,
+  h: f32,
+}
+
+fn scheduled_voxel(index: u32) -> GiScheduledVoxel {
+  var result: GiScheduledVoxel;
+  let item = work[index * work_stride()];
+  if (item.w == 0u) {
+    return result;
+  }
+  let base = gi_world_slot_base(item.y);
+  let key = bitcast<vec4i>(vec4u(gi_world_bricks[base + GI_SLOT_KEY], gi_world_bricks[base + GI_SLOT_KEY + 1u],
+    gi_world_bricks[base + GI_SLOT_KEY + 2u], gi_world_bricks[base + GI_SLOT_KEY + 3u]));
+  let h = gi_world_voxel_size(u32(key.w));
+  let cell = vec3f(f32(item.z & 7u), f32((item.z >> 3u) & 7u), f32(item.z >> 6u));
+  result.valid = true;
+  result.voxel = item.x;
+  result.h = h;
+  result.position = vec3f(key.xyz) * (8.0 * h) + (cell + vec3f(0.5)) * h;
+  result.normal_word = gi_world_voxel_word(item.x, GI_VOXEL_NORMAL);
+  result.normal = gi_normal_unpack(result.normal_word);
+  return result;
+}
+
+struct GiQueueTake {
+  cold_first: u32,
+  cold: u32,
+  visible_first: u32,
+  visible: u32,
+  age: u32,
+  cursor: u32,
+}
+
+// Read-only during schedule; publish advances heads from the identical values.
+fn queue_take() -> GiQueueTake {
+  var take: GiQueueTake;
+  let updates = frame.work.x;
+  let cold_tail = atomicLoad(&gi_world_control[GI_CONTROL_COLD_TAIL]);
+  let cold_available = min(cold_tail - atomicLoad(&gi_world_control[GI_CONTROL_COLD_HEAD]), gi_world.queues.y);
+  let visible_tail = atomicLoad(&gi_world_control[GI_CONTROL_VISIBLE_TAIL]);
+  let visible_available = min(visible_tail - atomicLoad(&gi_world_control[GI_CONTROL_VISIBLE_HEAD]), gi_world.queues.w);
+  take.cold_first = cold_tail - cold_available;
+  take.cold = min(cold_available, updates);
+  take.visible_first = visible_tail - visible_available;
+  take.visible = min(visible_available, updates - take.cold);
+  take.age = updates - take.cold - take.visible;
+  take.cursor = atomicLoad(&gi_world_control[GI_CONTROL_AGE_CURSOR]);
+  return take;
+}
+
+// Cell of the rank-th occupied bit (inverse of the prefix-count addressing).
+fn occupied_cell(slot: u32, rank: u32) -> u32 {
+  let base = gi_world_slot_base(slot) + GI_SLOT_OCCUPANCY;
+  var remaining = rank;
+  for (var word = 0u; word < 16u; word++) {
+    var bits = gi_world_bricks[base + word];
+    let count = countOneBits(bits);
+    if (remaining < count) {
+      for (var skip = 0u; skip < remaining; skip++) {
+        bits &= bits - 1u;
+      }
+      return word * 32u + firstTrailingBit(bits);
+    }
+    remaining -= count;
+  }
+  return GI_INVALID;
+}
+
+@compute @workgroup_size(64)
+fn schedule(@builtin(global_invocation_id) id: vec3u) {
+  if (id.x >= frame.work.x) {
+    return;
+  }
+  let take = queue_take();
+  var voxel = GI_INVALID;
+  if (id.x < take.cold) {
+    voxel = atomicLoad(&gi_world_control[gi_world.queues.x + (take.cold_first + id.x) % gi_world.queues.y]);
+  } else if (id.x < take.cold + take.visible) {
+    let rank = take.visible_first + id.x - take.cold;
+    voxel = atomicLoad(&gi_world_control[gi_world.queues.z + rank % gi_world.queues.w]);
+  } else {
+    let pool = gi_world.capacity.y * GI_CHUNK_VOXELS;
+    voxel = (take.cursor + id.x - take.cold - take.visible) % pool;
+  }
+  var item = vec4u(voxel, GI_INVALID, GI_INVALID, 0u);
+  if (voxel / GI_CHUNK_VOXELS < gi_world.capacity.y) {
+    let owner = gi_world_bricks[gi_world.offsets.y + voxel / GI_CHUNK_VOXELS];
+    if (owner != GI_INVALID) {
+      let slot = owner & 0xffffu;
+      let rank = (owner >> 16u) * GI_CHUNK_VOXELS + voxel % GI_CHUNK_VOXELS;
+      let base = gi_world_slot_base(slot);
+      if (gi_world_bricks[base + GI_SLOT_STATE] == GI_SLOT_BUILT && rank < gi_world_bricks[base + GI_SLOT_COUNT]) {
+        let cell = occupied_cell(slot, rank);
+        if (cell != GI_INVALID) {
+          item = vec4u(voxel, slot, cell, 1u);
+        }
+      }
+    }
+  }
+  work[id.x * work_stride()] = item;
+}
+
+fn add_light(faces: ptr<function, array<vec3f, 6>>, normal: vec3f, two_sided: bool, direction: vec3f, color: vec3f) {
+  if (!(dot(normal, direction) > 0.0) && !two_sided) {
+    return;
+  }
+  for (var slot = 0u; slot < gi_world.capacity.w; slot++) {
+    (*faces)[slot] += color * (max(0.0, dot(face_normal(slot, normal), direction)) / PI);
+  }
+}
+
+@compute @workgroup_size(64)
+fn direct(@builtin(global_invocation_id) id: vec3u) {
+  if (id.x >= frame.work.x) {
+    return;
+  }
+  let surface = scheduled_voxel(id.x);
+  if (!surface.valid) {
+    return;
+  }
+  var faces: array<vec3f, 6>;
+  let position = surface.position;
+  let normal = surface.normal;
+  let two_sided = gi_normal_two_sided(surface.normal_word);
+  if (frame.lights.w != 0u) {
+    let direction = frame.sun_direction.xyz;
+    var color = ${sunColor};
+    ${sunClouds}
+    if (frame.shadow.x != 0u && any(color > vec3f(0.0))) {
+      var incident: GpuPrimitiveTypeTable;
+      incident.direction = direction;
+      incident.color = color;
+      let facing = select(normal, -normal, dot(normal, direction) < 0.0);
+      // Resident page or the coarsest clip fallback; never a GPU-CPU decision.
+      color *= vsm_sample_directional(position + facing * surface.h * 0.75, facing, incident, vec2f(0.0));
+    }
+    add_light(&faces, normal, two_sided, direction, color);
+  }
+  if (frame.lights.x != 0u) {
+    let mask = directional_lights_iteration_mask(&lights);
+    for (var slot = 0u; slot < 32u; slot++) {
+      if ((mask & (1u << slot)) != 0u) {
+        let incident = get_directional_light_info_by_index(&lights, slot);
+        add_light(&faces, normal, two_sided, incident.direction, incident.color);
+      }
+    }
+  }
+  // Nearest K local lights in range (performance K = 4).
+  var nearest_distance: array<f32, 8>;
+  var nearest_id: array<u32, 8>;
+  let wanted = min(frame.lights.z, 8u);
+  for (var k = 0u; k < 8u; k++) {
+    nearest_distance[k] = GI_FAR;
+    nearest_id[k] = GI_INVALID;
+  }
+  for (var light = 0u; light < frame.lights.y; light++) {
+    let identity = local_lights[light];
+    let slot = identity & 0xffffffu;
+    var incident: GpuPrimitiveTypeTable;
+    if ((identity >> 24u) == 0u) {
+      incident = get_point_light_info_by_index(&lights, slot, position);
+    } else {
+      incident = get_spot_light_info_by_index(&lights, slot, position);
+    }
+    if (!any(incident.color > vec3f(0.0))) {
+      continue;
+    }
+    var candidate_distance = incident.distance;
+    var candidate_id = identity;
+    for (var k = 0u; k < wanted; k++) {
+      if (candidate_distance < nearest_distance[k]) {
+        let distance = nearest_distance[k];
+        let previous = nearest_id[k];
+        nearest_distance[k] = candidate_distance;
+        nearest_id[k] = candidate_id;
+        candidate_distance = distance;
+        candidate_id = previous;
+      }
+    }
+  }
+  for (var k = 0u; k < wanted; k++) {
+    let identity = nearest_id[k];
+    if (identity == GI_INVALID) {
+      break;
+    }
+    var incident: GpuPrimitiveTypeTable;
+    if ((identity >> 24u) == 0u) {
+      incident = get_point_light_info_by_index(&lights, identity & 0xffffffu, position);
+    } else {
+      incident = get_spot_light_info_by_index(&lights, identity & 0xffffffu, position);
+    }
+    add_light(&faces, normal, two_sided, incident.direction, incident.color);
+  }
+  let at = id.x * work_stride() + 1u;
+  for (var slot = 0u; slot < gi_world.capacity.w; slot++) {
+    work[at + slot] = vec4u(bitcast<vec3u>(faces[slot]), 0u);
+  }
+}
+
+@compute @workgroup_size(64)
+fn gather(@builtin(global_invocation_id) id: vec3u, @builtin(local_invocation_index) lane: u32) {
+  if (lane < 4u) {
+    atomicStore(&counters[lane], 0u);
+  }
+  workgroupBarrier();
+  let rays = frame.work.y;
+  let item = id.x / max(rays, 1u);
+  let ray = id.x % max(rays, 1u);
+  if (item < frame.work.x) {
+    let surface = scheduled_voxel(item);
+    let at = item * work_stride() + 1u + gi_world.capacity.w + ray * 2u;
+    if (surface.valid) {
+      let seed = gi_pcg(surface.voxel * 9781u + frame.work.z * 6271u + ray * 13u);
+      let direction = gi_cosine(surface.normal, frame.work.z * rays + ray, seed);
+      let origin = surface.position + surface.normal * surface.h * frame.policy.z;
+      let hit = gi_world_trace(origin, direction, frame.policy.w, seed);
+      var radiance = vec3f(0.0);
+      if (hit.status == GI_TRACE_HIT) {
+        radiance = gi_world_voxel_outgoing(hit.voxel, direction);
+        atomicAdd(&counters[0], 1u);
+      } else {
+        // Miss leaves the captured world; Unknown falls back to the same environment.
+        radiance = gi_environment(origin + direction * hit.t, direction);
+        atomicAdd(&counters[select(2u, 1u, hit.status == GI_TRACE_MISS)], 1u);
+      }
+      work[at] = vec4u(bitcast<vec3u>(radiance), hit.status);
+      work[at + 1u] = vec4u(bitcast<vec3u>(direction), 0u);
+    }
+  }
+  workgroupBarrier();
+  if (lane == 0u) {
+    atomicAdd(&gi_world_control[GI_CONTROL_HITS], atomicLoad(&counters[0]));
+    atomicAdd(&gi_world_control[GI_CONTROL_MISSES], atomicLoad(&counters[1]));
+    atomicAdd(&gi_world_control[GI_CONTROL_UNKNOWN], atomicLoad(&counters[2]));
+    atomicAdd(&gi_world_control[GI_CONTROL_GATHER_RAYS],
+      atomicLoad(&counters[0]) + atomicLoad(&counters[1]) + atomicLoad(&counters[2]));
+  }
+}
+
+fn luminance(value: vec3f) -> f32 {
+  return dot(value, vec3f(0.2126, 0.7152, 0.0722));
+}
+
+@compute @workgroup_size(64)
+fn publish(@builtin(global_invocation_id) id: vec3u, @builtin(local_invocation_index) lane: u32) {
+  if (lane < 4u) {
+    atomicStore(&counters[lane], 0u);
+  }
+  workgroupBarrier();
+  if (id.x == 0u) {
+    let take = queue_take();
+    atomicStore(&gi_world_control[GI_CONTROL_COLD_HEAD], take.cold_first + take.cold);
+    atomicStore(&gi_world_control[GI_CONTROL_VISIBLE_HEAD], take.visible_first + take.visible);
+    atomicStore(&gi_world_control[GI_CONTROL_AGE_CURSOR],
+      (take.cursor + take.age) % (gi_world.capacity.y * GI_CHUNK_VOXELS));
+  }
+  let surface = scheduled_voxel(min(id.x, frame.work.x - 1u));
+  if (id.x < frame.work.x && surface.valid) {
+    let stride = work_stride();
+    let at = id.x * stride + 1u;
+    let faces = gi_world.capacity.w;
+    let rays = frame.work.y;
+    var target_faces: array<vec3f, 6>;
+    var valid = true;
+    for (var slot = 0u; slot < faces; slot++) {
+      target_faces[slot] = bitcast<vec3f>(work[at + slot].xyz);
+    }
+    // Cosine-sampled estimator of E_f / pi; the surface itself occludes the back
+    // hemisphere, so every stored face integrates over the n hemisphere only.
+    for (var ray = 0u; ray < rays; ray++) {
+      let sample = work[at + faces + ray * 2u];
+      let radiance = bitcast<vec3f>(sample.xyz);
+      let direction = bitcast<vec3f>(work[at + faces + ray * 2u + 1u].xyz);
+      if (!gi_finite3(radiance) || !gi_finite3(direction)) {
+        valid = false;
+        continue;
+      }
+      // Own-normal face weight is exactly 1; other faces are clamped at grazing.
+      let pdf_cosine = max(dot(surface.normal, direction), 0.0001);
+      for (var slot = 0u; slot < faces; slot++) {
+        let weight = min(max(0.0, dot(face_normal(slot, surface.normal), direction)) / pdf_cosine, 4.0);
+        target_faces[slot] += radiance * (weight / f32(rays));
+      }
+    }
+    let base = surface.voxel * gi_world.capacity.z;
+    let history = gi_world_voxels[base + GI_VOXEL_HISTORY];
+    let statistics = unpack2x16float(gi_world_voxels[base + GI_VOXEL_STATISTICS]);
+    let updated = gi_world_voxels[base + GI_VOXEL_UPDATED];
+    let epoch = frame.work.w & 0xffffu;
+    let samples = history & 0xffffu;
+    let first = samples == 0u || (history >> 16u) != epoch;
+    let count = select(min(samples + 1u, 65535u), 1u, first);
+    // Ambient-cube irradiance along the voxel normal drives the Welford statistics.
+    var along = vec3f(0.0);
+    for (var axis = 0u; axis < 3u; axis++) {
+      let slot = gi_world_face_slot(surface.normal_word, axis, surface.normal[axis] >= 0.0);
+      if (slot != GI_INVALID) {
+        along += target_faces[slot] * surface.normal[axis] * surface.normal[axis];
+      }
+    }
+    let target_luminance = luminance(along);
+    if (!valid || !(target_luminance >= 0.0) || target_luminance > 65000.0 * gi_world.scale.y) {
+      atomicAdd(&counters[2], 1u);
+    } else {
+      let mean = select(statistics.x, target_luminance, first);
+      let variance = select(statistics.y, 0.0, first);
+      let response = variance / max(mean * mean + variance, 0.00000001);
+      let age = frame.work.z - updated;
+      let age_weight = min(1.0, f32(age) / max(frame.policy.y, 1.0));
+      let alpha_floor = frame.policy.x;
+      let alpha = select(max(max(alpha_floor, 1.0 / f32(count)), max(response, age_weight * alpha_floor)), 1.0, first);
+      let delta = target_luminance - statistics.x;
+      let next_mean = select(statistics.x + delta / f32(count), target_luminance, first);
+      // Stored variance is the population variance m2 / samples.
+      let previous_m2 = statistics.y * f32(samples);
+      let next_variance = select((previous_m2 + delta * (target_luminance - next_mean)) / f32(count), 0.0, first);
+      for (var slot = 0u; slot < faces; slot++) {
+        let previous = select(gi_rgb9e5_unpack(gi_world_voxels[base + GI_VOXEL_FACES + slot]) * gi_world.scale.y,
+          vec3f(0.0), first);
+        let value = mix(previous, target_faces[slot], alpha);
+        gi_world_voxels[base + GI_VOXEL_FACES + slot] = gi_rgb9e5_pack(value / gi_world.scale.y);
+      }
+      gi_world_voxels[base + GI_VOXEL_HISTORY] = (epoch << 16u) | count;
+      gi_world_voxels[base + GI_VOXEL_STATISTICS] = pack2x16float(vec2f(next_mean, max(next_variance, 0.0)));
+      gi_world_voxels[base + GI_VOXEL_UPDATED] = frame.work.z;
+      atomicAdd(&counters[select(1u, 0u, first)], 1u);
+    }
+  }
+  workgroupBarrier();
+  if (lane == 0u) {
+    atomicAdd(&gi_world_control[GI_CONTROL_INITIALIZED], atomicLoad(&counters[0]));
+    atomicAdd(&gi_world_control[GI_CONTROL_UPDATED], atomicLoad(&counters[1]));
+    atomicAdd(&gi_world_control[GI_CONTROL_FAULT_UPDATES], atomicLoad(&counters[2]));
+    atomicAdd(&gi_world_control[GI_CONTROL_SCHEDULED], atomicLoad(&counters[0]) + atomicLoad(&counters[1]));
+  }
+}
+`;
+}

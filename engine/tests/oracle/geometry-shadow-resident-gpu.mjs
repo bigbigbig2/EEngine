@@ -17,7 +17,7 @@ export async function runGeometryShadowViewGpuOracle() {
   const width = 384, height = 224, retained = [], errors = [];
   const renderer = new Renderer({ imageTextureKernels: await evaluationImageKernels(),
     autoExposure: false, fixedExposure: 1,
-    ambientOcclusion: { enabled: false }, screenSpaceReflections: { enabled: false }, surfelGi: { enabled: false } });
+    ambientOcclusion: { enabled: false }, screenSpaceReflections: { enabled: false }, globalIllumination: { enabled: false } });
   const scene = new Scene(), camera = new PerspectiveCamera();
   const geometry = new BoxGeometry(1, 1, 1);
   const receiverMaterial = new StandardMaterial(), casterMaterial = new StandardMaterial();

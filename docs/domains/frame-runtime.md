@@ -33,5 +33,5 @@ verifies:
 
 ## 已知缺口与待处理项
 
-- **Surfel V2 启动耦合**：开启生产 `SurfelGiRenderer` 时，`RendererCore.ts` 会等待全场景 `pendingModels === 0` 并在 `renderViewsFrame()` 中保留生成器 `yield`，破坏异步粗层首帧体验（待 GI M6 切换时一并移除）。
+- **~~Surfel V2 启动耦合~~（W5 已移除）**：原 `RendererCore.ts` 在开启 Surfel GI 时等待全场景 `pendingModels === 0`、在 `renderViewsFrame()` 中保留生成器 `yield`，并禁用视锥与 bootstrap。方案 S 的冷世界准备以尾随事务（`FrameCoordinator.enqueueTransaction`）加入后续普通帧，GI 未就绪时帧绑定中性 D，从不等待；开 GI 时首完成帧与关 GI 同量级（见[执行记录 §14](../implementation/eengine-final-convergence-execution-2026-11.md)）。
 - **冷启动编译墙**：Bistro 154 PSO（尤其是 ~100 KiB 单体 `NativeSurface` Compute）冷编译需 20–26s，见 [收敛规划](../design/eengine-architecture-review-and-convergence-plan-2026-11.md)。

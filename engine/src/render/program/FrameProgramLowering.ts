@@ -1026,55 +1026,66 @@ function compileSceneGraph(
       )
     );
   }
-  let giField: ResourceId | undefined;
-  if (request.surfelGi) {
-    const gi = graph.withStage("surfel-gi", "SurfelGI", () =>
-      graph.add("SurfelGI/cache update and screen resolve", nativeFrame, (data, resources, context) => {
-        const frame = data.bindings;
-        frame.surfelGi!.owner.encode(
-          frame.surfelGi!,
-          frame.job,
-          resolveTextureView(resources.get(result.frame.visibilityKey))
-        );
+  // Shared nearest reverse-Z pyramid: one producer, read by GI and SSSR.
+  let nearestDepth: ResourceId | undefined;
+  if (request.globalIllumination !== undefined || isSssrProfile(request.reflectionProfile)) {
+    const nearest = graph.withStage("nearest-depth", "NearestDepth", () =>
+      graph.add("NearestDepth/reverse-Z mips 1..6", nativeFrame, (data, resources, context) => {
+        const depth = resources.get(result.frame.depth) as GPUTexture & { gpu_texture?: GPUTexture };
+        data.bindings.nearestDepth!.encode(context.encoder as GPUCommandContext, depth.gpu_texture ?? depth);
       })
     );
-    for (const id of [
-      cameraBuffer,
-      instances,
-      result.frame.visibilityKey,
-      result.frame.depth,
-      result.frame.meshletWork.records,
-      result.frame.frameInstances,
-      result.frame.frameGeometry,
-      vertexPayload,
-      lightRecords,
-      surfaceEnvironment?.specular,
-      atmosphereEnvironment,
-      physicalEnvironmentSun,
-      virtualMetadata,
-      ...(virtualBanks ?? []),
-      ...transparentGeometryResources,
-      ...vtResources
-    ]) {
-      if (id !== undefined) {
+    nearest.read(result.frame.depth);
+    nearestDepth = nearest.write(
+      graph.import_resource(
+        "NearestDepth/pyramid",
+        { kind: "imported" },
+        bind("nearest-depth", (bindings) => bindings.nearestDepth!.texture)
+      )
+    );
+  }
+  let giField: ResourceId | undefined;
+  if (request.globalIllumination !== undefined) {
+    // Versions read by the GI pass: the VSM publication of this frame.
+    const giShadowAtlas = vsmAtlasDepth;
+    const giShadowConstants = vsmSamplingConstants;
+    const giShadowDescriptors = finalLighting;
+    const gi = graph.withStage("global-illumination", "GI", () =>
+      graph.add("GI/world lighting and screen probes", nativeFrame, (data, resources, context) => {
+        const frame = data.bindings;
+        const texture = (id: ResourceId): GPUTexture => {
+          const value = resources.get(id) as GPUTexture & { gpu_texture?: GPUTexture };
+          return value.gpu_texture ?? value;
+        };
+        frame.gi!.owner.encode(frame.gi!, {
+          depth: texture(result.frame.depth),
+          nearest: texture(nearestDepth!),
+          ...(giShadowAtlas !== null && giShadowConstants !== null && giShadowDescriptors !== undefined
+            ? {
+                shadow: {
+                  constants: { buffer: resources.get(giShadowConstants) as GPUBuffer },
+                  descriptors: {
+                    buffer: resources.get(giShadowDescriptors) as GPUBuffer,
+                    offset: frame.finalPixelLighting!.plan.descriptorOffset,
+                    size: frame.finalPixelLighting!.plan.descriptorBytes
+                  },
+                  atlas: resolveTextureView(resources.get(giShadowAtlas))
+                }
+              }
+            : {})
+        });
+      })
+    );
+    for (const id of [result.frame.depth, nearestDepth, lightRecords, giShadowAtlas, giShadowConstants, giShadowDescriptors]) {
+      if (id !== undefined && id !== null) {
         gi.read(id);
       }
     }
-    if (vtFeedback !== undefined) {
-      vtFeedback = gi.write(vtFeedback);
-    }
-    const cache = graph.import_resource(
-      "SurfelGI/persistent pool grid and lifecycle",
-      { kind: "imported" },
-      bind("surfel-gi-cache", (bindings) => bindings.surfelGi!.state)
-    );
-    gi.read(cache);
-    gi.write(cache);
     giField = gi.write(
       graph.import_resource(
-        "SurfelGI/full-resolution indirect diffuse",
+        "GI/indirect diffuse D",
         { kind: "imported" },
-        bind("surfel-gi-diffuse", (bindings) => bindings.surfelGi!.diffuse)
+        bind("gi-diffuse", (bindings) => bindings.gi!.diffuse)
       )
     );
   }
@@ -1156,7 +1167,7 @@ function compileSceneGraph(
       };
       const entries = nativeLightingEntries(frame, resources);
       if (giField !== undefined) {
-        entries.push({ binding: 17, resource: frame.surfelGi!.screen.diffuseView });
+        entries.push({ binding: 17, resource: resolveTextureView(resources.get(giField)) });
       }
       const surfaceFrame: NativeSurfaceFrame = {
         diagnostic: {
@@ -1164,7 +1175,6 @@ function compileSceneGraph(
           source: frame.virtualTextures?.debugSelection.source ?? 0xffffffff,
           borders: frame.virtualTextures?.debugSelection.borders ?? false
         },
-        giDebug: frame.surfelGi != null && frame.surfelGi.settings.debug !== "off",
         virtualFeedback: frame.virtualTextures?.frameFeedback,
         width: request.internalWidth,
         height: request.internalHeight,
@@ -1448,6 +1458,7 @@ function compileSceneGraph(
               output: texture(corrected),
               receivers: resources.get(reflectionSurface) as GPUBuffer,
               depth: texture(result.frame.depth),
+              nearestDepth: texture(nearestDepth!),
               opaqueRadiance: texture(nativeHdr),
               environment: texture(reflectionEnvironment),
               atmosphere: frame.environment,
@@ -1490,6 +1501,7 @@ function compileSceneGraph(
       reflectionSurface,
       nativeHdr,
       result.frame.depth,
+      nearestDepth!,
       seed,
       reactive,
       identity,

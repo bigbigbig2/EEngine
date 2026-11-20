@@ -130,12 +130,12 @@ test("world GI diagnostics never report a different Scene's cache", () => {
     b = {};
   const first = { scene: "a" },
     second = { scene: "b" };
-  renderer.worldStates.set(a, { surfelGi: { cost: first } });
-  renderer.worldStates.set(b, { surfelGi: { cost: second } });
-  assert.equal(renderer.surfelGiEvidence(), null);
-  assert.equal(renderer.surfelGiEvidence(a), first);
+  renderer.worldStates.set(a, { gi: { cost: first } });
+  renderer.worldStates.set(b, { gi: { cost: second } });
+  assert.equal(renderer.globalIlluminationEvidence(), null);
+  assert.equal(renderer.globalIlluminationEvidence(a), first);
   renderer.defaultView = { scene: b };
-  assert.equal(renderer.surfelGiEvidence(), second);
+  assert.equal(renderer.globalIlluminationEvidence(), second);
   renderer.worldStates.delete(b);
-  assert.equal(renderer.surfelGiEvidence(), null);
+  assert.equal(renderer.globalIlluminationEvidence(), null);
 });

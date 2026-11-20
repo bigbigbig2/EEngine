@@ -103,7 +103,7 @@ function report() {
     memory: !closed ? activeRenderer?.memoryEvidence() : null,
     geometry: activeRenderer && !closed ? geometryProductGpuBudgetEvidence(activeRenderer.device) : null,
     effects: { vsm: activeRenderer?.shadowVisibilityEnabled, ao: activeRenderer?.ambientOcclusionSettings.enabled,
-      gi: activeRenderer?.surfelGiSettings.enabled, ssr: activeRenderer?.screenSpaceReflectionsSettings.enabled },
+      gi: activeRenderer?.globalIlluminationSettings.enabled, ssr: activeRenderer?.screenSpaceReflectionsSettings.enabled },
     errors: [...errors], teardown };
 }
 async function detach() {
@@ -148,7 +148,7 @@ async function start() {
   renderer = new Renderer({ imageTextureKernels: await exampleImageKernels(),
     autoExposure: false, fixedExposure: Number(query.get("exposure") ?? 7), renderScale: 1,
     enableVsm: false, enablePhysicalEnvironment: true,
-    ambientOcclusion: { enabled: false }, screenSpaceReflections: { enabled: false }, surfelGi: { enabled: false },
+    ambientOcclusion: { enabled: false }, screenSpaceReflections: { enabled: false }, globalIllumination: { enabled: false },
     // Allow one main View generation to retire while its replacement is prepared.
     frameGeometry: { maxBytes: 64 * MiB, ownerMaxBytes: 2048 * MiB },
     geometryProducts: { metadataBytes: 256 * MiB, cpuMetadataBytes: 1024 * MiB,

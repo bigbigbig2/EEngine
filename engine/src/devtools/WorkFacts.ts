@@ -40,16 +40,10 @@ const FACTS = [
     "Published point/spot IDs admitted to this encoded work product, not visible lights or shading evaluations",
   ],
   [
-    "gi.queryRevision",
-    "SurfelGiRenderer",
-    "revision",
-    "Exact query-scene revision used by the encoded Surfel GI frame",
-  ],
-  [
-    "gi.historyInputValid",
-    "SurfelGiRenderer",
+    "gi.active",
+    "GiRenderer",
     "boolean",
-    "Input previous-valid flag of the encoded Surfel GI frame, not a GPU cache hit ratio",
+    "GI world, lighting owner and screen pipelines were live for the encoded frame (else neutral D)",
   ],
   [
     "temporal.historyInputValid",

@@ -1695,6 +1695,21 @@ export class VirtualGeometryResidency {
       if (address === undefined) continue;
       encoded.push(pageId);
     }
+    // A request is only admitted while no other live page depends on it, but a
+    // later publication may have activated a child under that still-mapped
+    // parent. Re-validate the complete request set against the current cut and
+    // cancel stale requests (the page stays resident; eviction may ask again).
+    let stale = true;
+    while (stale) {
+      stale = false;
+      for (const pageId of this.#requestedRetirements) {
+        if (this.#inactivePage(pageId)) continue;
+        if (this.#activationRefs.has(pageId) || !this.#readiness.canRetire(pageId, this.#requestedRetirements)) {
+          this.#requestedRetirements.delete(pageId);
+          stale = true;
+        }
+      }
+    }
     for (const pageId of this.#requestedRetirements) {
       const address = this.#pageLocationAddress(pageId);
       if (address === undefined) continue;

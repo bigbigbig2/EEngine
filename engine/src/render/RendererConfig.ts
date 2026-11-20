@@ -16,7 +16,7 @@ import {
 } from "../gpu/ViewGeometryAbi.js";
 import { foliageSettings, type FoliageSettings } from "./foliage/FoliageSettings.js";
 import { virtualTextureSettings, type VirtualTextureSettings } from "../gpu/VirtualTextureAbi.js";
-import { surfelGiSettings, type SurfelGiSettings } from "./gi/surfel/SurfelGiSettings.js";
+import { globalIlluminationSettings, type GlobalIlluminationSettings } from "./gi/GlobalIlluminationSettings.js";
 import type { ImageKernelSource } from "../gpu/ImageTextureTranscoder.js";
 import type { StoreBudget } from "../devtools/FrameStore.js";
 import type { NativeSurfaceCostSlice } from "../shaders/native_surface.js";
@@ -45,7 +45,8 @@ export interface RendererConfig {
   /** Pinned kernels supplied under the caller's applicable Spark rights. The engine
    * does not download evaluation shaders or imply production redistribution rights. */
   readonly imageTextureKernels?: ImageKernelSource;
-  readonly surfelGi?: Partial<SurfelGiSettings>;
+  /** Scheme S GI: `{ enabled, profile: "performance" | "quality" }`. */
+  readonly globalIllumination?: Partial<GlobalIlluminationSettings>;
   /** Immutable atlas/metadata/upload ceilings, admitted before VT allocation.
    * No VT resources are created until a tiled material actually needs them. */
   readonly virtualTextures?: Partial<VirtualTextureSettings>;
@@ -100,7 +101,7 @@ export function mergeRendererConfig(base: RendererConfig, override?: RendererCon
     devtoolsBudget: override.devtoolsBudget
       ? Object.freeze({ ...override.devtoolsBudget })
       : base.devtoolsBudget,
-    surfelGi: Object.freeze({ ...base.surfelGi, ...override.surfelGi }),
+    globalIllumination: Object.freeze({ ...base.globalIllumination, ...override.globalIllumination }),
     virtualTextures: Object.freeze({ ...base.virtualTextures, ...override.virtualTextures }),
     screenSpaceReflections: Object.freeze({
       ...base.screenSpaceReflections,
@@ -149,7 +150,7 @@ export function validateRendererConfig(config: RendererConfig): void {
   ) {
     throw new RangeError("Unknown or retired Native diagnostic kernel slice");
   }
-  surfelGiSettings(config.surfelGi ?? {});
+  globalIlluminationSettings(config.globalIllumination ?? {});
   virtualTextureSettings(config.virtualTextures);
   resolveScreenSpaceReflectionsSettings(
     SCREEN_SPACE_REFLECTIONS_DEFAULT_SETTINGS,

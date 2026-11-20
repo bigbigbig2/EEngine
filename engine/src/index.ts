@@ -104,10 +104,8 @@ export {
 } from "./render/reflections/ScreenSpaceReflectionsSettings.js";
 export type { SssrMemorySettings } from "./render/reflections/SssrAbi.js";
 export {
-  SURFEL_GI_DEFAULTS,
-  SURFEL_GI_PRESETS,
-  SURFEL_GI_DEBUG_VIEWS,
-  surfelGiSettings,
-  type SurfelGiDebugView,
-  type SurfelGiSettings,
-} from "./render/gi/surfel/SurfelGiSettings.js";
+  GLOBAL_ILLUMINATION_DEFAULTS,
+  globalIlluminationSettings,
+  type GlobalIlluminationProfile,
+  type GlobalIlluminationSettings,
+} from "./render/gi/GlobalIlluminationSettings.js";

@@ -1,33 +1,12 @@
 ---
 id: design/eengine-gi-v3-surface-radiance-2026-11
-state: current
+state: history
 verifies:
   files:
-    - engine/src/render/gi/v3/GiScreenAbi.ts
-    - engine/src/render/gi/v3/GiScreenGuide.ts
-    - engine/src/render/gi/v3/GiView.ts
-    - engine/src/shaders/gi_screen.ts
     - engine/src/shaders/native_surface.ts
     - engine/src/shaders/native_material.ts
-    - engine/tests/oracle/gi-v3-screen-gpu.mjs
-    - engine/tests/oracle/reference/gi-v3-screen-fixture.mjs
-    - engine/tests/oracle/reference/gi-v3-screen-math.mjs
-    - engine/src/render/gi/v3/GiRadianceSolver.ts
-    - engine/src/render/gi/v3/GiRadianceAbi.ts
-    - engine/src/shaders/gi_radiance.ts
-    - engine/tests/oracle/gi-v3-radiance-gpu.mjs
-    - engine/tests/oracle/reference/gi-v3-radiance-math.mjs
-    - engine/tests/oracle/reference/gi-v3-radiance-fixture.mjs
-    - engine/src/render/gi/v3/GiHybridQuery.ts
-    - engine/src/render/gi/v3/GiQueryAbi.ts
-    - engine/src/shaders/gi_hybrid_query.ts
-    - engine/tests/oracle/gi-v3-query-gpu.mjs
-    - engine/tests/oracle/reference/gi-v3-field.mjs
-    - engine/tests/oracle/reference/gi-v3-spatial.mjs
     - engine/src/render/gi/v3/GiWorld.ts
-    - engine/src/render/gi/v3/GiVoxelStore.ts
     - engine/src/shaders/gi_voxel_build.ts
-    - engine/src/shaders/gi_active_surfaces.ts
     - engine/tests/oracle/gi-v3-voxel-gpu.mjs
     - engine/src/render/gi/v3/GiBrickPool.ts
     - engine/src/render/gi/v3/GiWorldDemand.ts
@@ -37,10 +16,6 @@ verifies:
     - engine/src/render/gi/v3/GiV3Settings.ts
     - engine/src/render/gi/v3/GiV3Capacity.ts
     - engine/src/render/gi/v3/GiV3Math.ts
-    - engine/src/render/gi/surfel/SurfelGiRenderer.ts
-    - engine/src/render/gi/surfel/SurfelGiScreen.ts
-    - engine/src/render/rayquery/WorldRayScene.ts
-    - engine/src/render/rayquery/WorldRayBlas.ts
     - engine/src/render/rayquery/WorldRayMaterial.ts
     - engine/src/gpu/GeometryQueryCut.ts
     - engine/src/gpu/GeometryQueryWorkingSet.ts
@@ -51,11 +26,13 @@ verifies:
     - engine/src/render/program/FrameProgram.ts
     - engine/src/render/program/FrameProgramLowering.ts
     - engine/src/render/temporal/NativeTemporalSeed.ts
-    - engine/src/shaders/native_surface.ts
     - engine/src/shaders/native_surface_frontend.ts
     - engine/src/render/HierarchicalZBuffer.ts
     - examples/integrated/sponza/source-lock.json
 ---
+
+> **2026-11-20（W4a 后）**：本文降为历史记录（`state: history`）。目标架构由[最终收敛设计 §7（方案 S）](eengine-final-convergence-2026-11.md)取代，W4a 已删除 M2–M5 的 exact/fragment/attachment 世界表示、`GiHybridQuery` 多轮查询、`GiRadianceSolver` 逐光源阴影与查询 cohort，以及依赖它们的 M5 屏幕端（`GiView`、`GiScreenGuide`、`gi_screen`）。仍在使用的只有 M1 事务（`GiWorld`/`GiWorldDemand`/`GiBrickPool`/`gi_world_coverage`）、Solstice `clip_span` 覆盖与 M4 的 Welford/confidence/epoch 规则；现行合同与实测见[执行记录 §12](../implementation/eengine-final-convergence-execution-2026-11.md)。M5 的 SH9/滤波/重建数学可从 `a2a1afe5:engine/src/shaders/gi_screen.ts` 取回，供 W4b 改造。
+
 # EEngine GI V3：Sparse Surface Radiance Clipmap 详细设计
 
 > M6 生产切换冻结。性能重构以[本页第20节](#20-m1m5性能重构)为目标入口，实施与测量读执行文档。前文 M0～M5 的 profile 保留为同条件测量基线。

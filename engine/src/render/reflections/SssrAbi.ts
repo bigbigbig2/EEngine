@@ -168,10 +168,10 @@ export function planSssrCapacity(
   // Per lobe: two RGBA16F radiance + two RGBA16F statistics histories (32B/work).
   // Shared: two 24B work surfaces, raw+temporal RGBA16F (16), ray length (4), rays (8).
   // Output stays full rate. No tile averages, full-rate geometry history or radiance copies.
+  // The nearest depth pyramid (depthBytes) is the shared NearestDepth product, not owned here.
   const ownedBytes =
     (32 * lobeCount + 76) * workPixels +
     8 * pixels +
-    depthBytes +
     SSSR_NOISE_BYTES +
     SSSR_UNIFORM_BYTES * lobeCount +
     SSSR_COUNT_BYTES + SSSR_INDIRECT_ARGS_BYTES;

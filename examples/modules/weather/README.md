@@ -1,6 +1,6 @@
 # Atmospheric Valley
 
-独立自然环境示例。默认 **Golden Horizon — 晨光山谷**，物理天空、太阳、空气透视、三层云、Cloud Solar、VSM 与动态天空 IBL 使用现有生产实现。默认没有高度雾、局部雾、Bloom、SSSR 或 Surfel GI；renderScale 为 **1.0**，FSR3 用于时域抗锯齿。云自身沿用引擎既有四相重建分辨率。
+独立自然环境示例。默认 **Golden Horizon — 晨光山谷**，物理天空、太阳、空气透视、三层云、Cloud Solar、VSM 与动态天空 IBL 使用现有生产实现。默认没有高度雾、局部雾、Bloom、SSSR 或 GI；renderScale 为 **1.0**，FSR3 用于时域抗锯齿。云自身沿用引擎既有四相重建分辨率。
 
 在 `examples/` 运行：
 
@@ -11,7 +11,7 @@ npm run typecheck:weather
 npm run build:weather
 ```
 
-开发地址：`http://127.0.0.1:5187/modules/weather/index.html`。5187 避开既有 Surfel GI / Sponza 端口。全库 Vite 也可使用 `/modules/weather/index.html`，此前先运行 `prepare:weather`。产物位于 `examples/examples-static/weather/`，通过 HTTP 服务该目录，入口仍为 `/modules/weather/index.html`。
+开发地址：`http://127.0.0.1:5187/modules/weather/index.html`。5187 避开既有 Sponza 端口。全库 Vite 也可使用 `/modules/weather/index.html`，此前先运行 `prepare:weather`。产物位于 `examples/examples-static/weather/`，通过 HTTP 服务该目录，入口仍为 `/modules/weather/index.html`。
 
 ## 场景和操作
 

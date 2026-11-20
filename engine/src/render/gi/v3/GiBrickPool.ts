@@ -7,10 +7,6 @@ import { GI_WORLD_COVERAGE_WGSL } from "../../../shaders/gi_world_coverage.js";
 import type { GiBrickDemand } from "./GiWorldDemand.js";
 import { GI_V3_WORLD_ABI as ABI } from "./GiV3Abi.js";
 import { giAssetCoverageCatalog, giSourceCatalog } from "./GiSourceCatalog.js";
-import {
-  geometryQueryIndex,
-  geometryQueryClusterGroup
-} from "../../../assets/geometry-product/GeometryQueryProduct.js";
 
 const entries = [
   "count",
@@ -20,15 +16,14 @@ const entries = [
   "merge",
   "scatter",
   "publish",
-  "reschedule",
-  "reuse_geometry"
+  "reschedule"
 ] as const;
 const pipelines = new WeakMap<GPUDevice, Promise<ReadonlyMap<string, GPUComputePipeline>>>();
 
-/** Immutable M1 allocation generation. Geometry/radiance remain pending M2/M4.
+/** Immutable M1 allocation generation, consumed by the persistent GiVoxelWorld.
  * Row state: 0 unknown, 1 known empty, 2 sources ready, 4 capacity rejected.
- * Slot indices are private to this snapshot and must be paired with generation.
- * A later voxel store can retain the snapshot, never retarget these addresses. */
+ * A physical slot is paired with the row generation and full key; the world
+ * store certifies built content against both, never against a ring index. */
 export class GiBrickPoolSnapshot {
   readonly rows: GPUBuffer;
   readonly control: GPUBuffer;
@@ -83,56 +78,21 @@ export class GiBrickPoolSnapshot {
   get acceptsGeometryBuilds(): boolean {
     return !this.sourceSealed;
   }
-  private exactPages: readonly ReadonlySet<number>[] | undefined;
-  get retainedSourcePages(): readonly ReadonlySet<number>[] {
-    return this.exactPages ?? this.leases.map((lease) => new Set(lease.pages.map((page) => page.pageId)));
-  }
-  exactClusterKeys(required: Uint32Array): ReadonlySet<string> {
-    const catalog = new Uint32Array(giSourceCatalog(this.leases).buffer);
-    const keys = new Set<string>();
-    for (let i = 0; i < required.length; i++) {
-      if (required[i] !== 0) {
-        keys.add(`${catalog[i * 16]}/${catalog[i * 16 + 1]}/${catalog[i * 16 + 3]}`);
-      }
-    }
-    return keys;
-  }
 
-  /** Residency-only delayed release after ALL geometry windows are complete.
-   * GPU flags select retained exact clusters; this never schedules GPU work. */
-  releaseOrdinarySourcePages(requiredClusters: Uint32Array): void {
-    if (
-      this.sourceSealed ||
-      !this.valid ||
-      this.pending.size !== 0 ||
-      requiredClusters.length !== this.layout.clusterCount
-    ) {
-      throw new Error("GI source sealing requires every completed immutable geometry window");
+  /** Residency-only delayed release after the world store built every row of
+   * this generation. Scheme S keeps no exact surfaces, so no source page stays
+   * pinned; a later rebuild requires a fresh capture. Never schedules GPU work. */
+  releaseSourcePages(): void {
+    if (this.sourceSealed || !this.valid || this.pending.size !== 0) {
+      throw new Error("GI source sealing requires the completed immutable world build");
     }
-    const catalog = new Uint32Array(giSourceCatalog(this.leases).buffer);
-    const exactPages: ReadonlySet<number>[] = [];
     for (const lease of this.leases) {
-      const index = geometryQueryIndex(lease.cut.descriptor);
-      const retained = new Set<number>();
-      for (let i = 0; i < this.layout.clusterCount; i++) {
-        if (
-          requiredClusters[i] === 0 ||
-          catalog[i * 16] !== lease.productTableSlot ||
-          catalog[i * 16 + 1] !== lease.productGeneration
-        ) {
-          continue;
-        }
-        const group = geometryQueryClusterGroup(index, catalog[i * 16 + 3]!);
-        retained.add(index.view.getUint32(index.groups + group * 64, true));
-      }
       if (lease.releaseUnusedPages === undefined) {
-        throw new Error("GI source lease cannot release ordinary pins");
+        throw new Error("GI source lease cannot release its pins");
       }
-      lease.releaseUnusedPages(retained);
-      exactPages.push(retained);
+      lease.releaseUnusedPages(new Set());
     }
     this.sourceSealed = true;
-    this.exactPages = Object.freeze(exactPages);
   }
 
   private constructor(
@@ -572,38 +532,6 @@ export class GiBrickPoolSnapshot {
     pass.setPipeline(this.pipeline.get("reschedule")!);
     pass.setBindGroup(0, this.queueGroup);
     pass.dispatchWorkgroups(1);
-    pass.end();
-  }
-
-  encodeReusedGeometry(
-    command: GPUCommandContext,
-    geometryData: GPUBuffer,
-    geometryGeneration: number,
-    begin: number,
-    count: number
-  ): void {
-    const parameters = this.allocate("retained geometry window parameters", 48, true);
-    this.device.queue.writeBuffer(
-      parameters,
-      0,
-      new Uint32Array([this.bricks.length, 0, 0, 0, 0, 0, 0, 0, 0, geometryGeneration, begin, count])
-    );
-    const group = this.device.createBindGroup({
-      layout: this.pipeline.get("reuse_geometry")!.getBindGroupLayout(0),
-      entries: this.queueResources.map((entry) =>
-        entry.binding === 0
-          ? { binding: 0, resource: { buffer: parameters } }
-          : entry.binding === 7
-            ? { binding: 7, resource: { buffer: geometryData } }
-            : entry
-      )
-    });
-    const pass = command.gpu_encoder.beginComputePass({
-      label: "GI V3/reuse unchanged immutable geometry window"
-    });
-    pass.setPipeline(this.pipeline.get("reuse_geometry")!);
-    pass.setBindGroup(0, group);
-    pass.dispatchWorkgroups(Math.ceil(count / 128));
     pass.end();
   }
 

@@ -148,7 +148,7 @@ try {
   assert.equal(result.initial.asset.materials, 25);
   assert.equal(result.initial.asset.images, 69);
   assert.equal(result.initial.effects.gi.enabled, true);
-  assert.equal(result.initial.effects.gi.multiBounce, false);
+  assert.equal(result.initial.effects.gi.profile, "performance");
   assert.equal(result.initial.effects.ao.mode, "fast");
   assert.equal(result.initial.effects.ao.mode, "fast");
   assert.equal(result.initial.effects.ssr.reflectionResolution, "low-rate");
@@ -182,7 +182,7 @@ try {
         JSON.stringify({
           frame: warm.frame,
           refinement: warm.refinement,
-          gi: warm.surfelGi?.frames,
+          gi: warm.gi ? { worldReady: warm.gi.worldReady, screens: warm.gi.screens } : null,
           vt: {
             pending: warm.texture?.virtual?.pending,
             resident: warm.texture?.virtual?.resident,
@@ -199,28 +199,18 @@ try {
         "view-settled",
         "Complete current-view geometry/textures/shadows must settle"
       );
-    assert(warm.surfelGi.frames.some((frame) => frame > 0));
-    assert(warm.surfelGi.memoryBytes > 0);
+    assert.equal(warm.gi.worldReady, true);
+    assert(warm.gi.worldBytes + warm.gi.screenBytes > 0);
     await capture("atrium-combined");
     await page.screenshot({ path: resolve(output, "desktop-panel.png") });
     stage("GI off / on image and retirement");
     await check("gi", false);
     const off = await frames(24);
-    assert.equal(off.surfelGi, null);
+    assert.equal(off.gi, null);
     await capture("atrium-gi-off");
     await check("gi", true);
     await frames(64);
     await capture("atrium-gi-on");
-    for (const [id, value, name] of [
-      ["gi-debug", "availability", "gi-availability"],
-      ["gi-debug", "variance", "gi-variance"],
-      ["gi-debug", "radial-depth", "gi-radial"],
-      ["gi-debug", "off", "gi-final"]
-    ]) {
-      await choose(id, value);
-      await frames(2);
-      await capture(name);
-    }
     stage("VSM / AO / SSSR actual diagnostics");
     await choose("vsm-debug-view", "visibility");
     await frames(2);
@@ -290,7 +280,8 @@ try {
     result.release = await state();
     assert.equal(result.release.phase, "Released");
     assert.equal(result.release.teardown.textureOwnerZero, true);
-    assert.equal(result.release.teardown.geometry.totalBytes, 0);
+    assert.equal(result.release.teardown.content.leases, 0);
+    assert.equal(result.release.teardown.geometryAfterDestroy.totalBytes, 0);
     assert.equal(result.release.teardown.sceneGi, null);
     assert.equal(result.release.teardown.accountingAfterDestroy.totalBytes, 0);
     await page.setViewportSize({ width: 1280, height: 720 });

@@ -1,6 +1,6 @@
 import { diagnosticChoices } from "../../shared/example-control-choices.ts";
 import { control } from "../../shared/example-control-definitions.ts";
-import { dungeonGiControls } from "./surfel-gi-controls.ts";
+import { dungeonGiControls } from "./gi-controls.ts";
 
 export const PANEL = {
   title: "Dungeon Warkarma",
@@ -15,7 +15,7 @@ export const PANEL = {
         control("export")
       ]
     },
-    { title: "Surfel GI V2", expanded: true, controls: dungeonGiControls() },
+    { title: "GI", expanded: true, controls: dungeonGiControls() },
     { title: "Display", expanded: true, controls: [control("debug-view")] },
     {
       title: "VSM",

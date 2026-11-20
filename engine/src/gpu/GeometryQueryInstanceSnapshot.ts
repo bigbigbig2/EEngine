@@ -122,6 +122,11 @@ export class GeometryQueryInstanceSnapshot {
     ) {
       return false;
     }
+    // Another command's uncommitted GpuScene mutation means this capture is
+    // already stale for `command`; a predicate must not throw for that.
+    if (!this.scene.queryBindingsReadable(command)) {
+      return false;
+    }
     const current = this.scene.queryBindings(command);
     const domain = this.scene.domain(this.world);
     return (
@@ -166,7 +171,13 @@ export class GeometryQueryInstanceSnapshot {
     // the committed revision after that callback; candidate admission itself
     // already checked buffer identity, count and the non-ABA mutation serial.
     command.onFinished.addOne(() => {
-      this.publishedRevision = this.scene.queryBindings().contentRevision;
+      // A trailing transaction finishes inside the frame it joins; that frame
+      // may still hold its own uncommitted GpuScene mutation. This copy read
+      // the committed table, so keep the captured revision: when the frame's
+      // mutation commits, the revision moves and isCurrent() reports stale.
+      this.publishedRevision = this.scene.queryBindingsReadable()
+        ? this.scene.queryBindings().contentRevision
+        : this.contentRevision;
       this.encodedCommand = null;
       this.mutationCommand = undefined;
     });

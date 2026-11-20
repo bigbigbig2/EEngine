@@ -3,12 +3,13 @@
 Complete original Khronos Sponza on the production EEngine Renderer. Bistro
 defaults are reused: Stable PCF VSM, Ultra XeGTAO/3 denoise, Kitchen Balanced
 SSSR, Physical Sky, fixed exposure 5, FSR3 Native AA/jitter at scale 1. Bloom is
-off. Surfel GI V2 Balanced is on: camera-centered 8 cascades, 32768
-surfel capacity, 4 base / 16 unstable / 32 newborn samples, 8x8 guiding,
-MSME and radial moments. Full-rate screen resolve feeds one Native read.
-Multi-bounce is on by default, matching the Balanced preset, and can be disabled
-separately; no old Gather or SCGI branch exists. Startup controls and Restore
-Integrated both use the same preset instead of overriding it with HTML defaults.
+off. Production GI (scheme S, `globalIllumination: { enabled: true, profile:
+"performance" }`) is on: a sparse voxel world (radiance cache, built in the
+background, never blocking frames) plus 16 px screen probes with 36 rays,
+updated 1/4 per frame, producing half-resolution irradiance D that Native
+Surface reads once (bilateral upsample). Surfel GI V2 and its controls were
+retired in W5. Startup controls and Restore Integrated both use the same preset
+instead of overriding it with HTML defaults.
 No material overrides, substitute meshes, baked light probes or extra lights.
 The integrated display preset adds +1 EV after HDR reconstruction; physical
 lights, GI transport and the fixed exposure 5 remain the same. The live display
@@ -57,12 +58,12 @@ successful Vite build alone is not a runnable redistribution license.
 - WASD/arrows, drag to look, Shift sprint, Space up, F/Q down; wheel changes speed.
 - Atrium starts from the reference camera; side arcade/upper gallery/full view
   are selectable. Model transforms and source scale are unchanged.
-- Restore Bistro disables GI; Restore Integrated restores Balanced world GI,
-  including multi-bounce. Both use the same Renderer and shared effect settings/controllers.
+- Restore Bistro disables GI; Restore Integrated restores performance GI.
+  Both use the same Renderer and shared effect settings/controllers.
   Bistro restores display compensation to 0 EV; Integrated restores +1 EV.
   Startup exposure remains the renderer-lifetime choice; restore does not
   silently replace an explicitly selected auto/fixed exposure configuration.
-- Pause/step uses real submit notifications, including async Surfel GI preparation.
+- Pause/step uses real submit notifications; GI world preparation rides on normal frames.
   Ready wakeups retry the last input state and do not advance controls twice.
 - Release aborts IO/preparation, withdraws the Scene, joins raster/query fences,
   closes source leases, releases model handles and destroys the device owners.
@@ -100,10 +101,9 @@ The +1 EV display adjustment is separate from the pipeline reuse optimization.
 | Original source | 52686624 B, 262267 triangles / 103 primitives / 25 materials / 69 images |
 | Offline deployment | 1194 files / 51355199 B, fixed High; not exhaustive quality acceptance |
 | Geometry capacity | 512 MiB page ceiling, 32 MiB metadata ceiling; actual committed allocation grows with demand |
-| Surfel GI | Balanced capacity 32768, donor 4/16/32 adaptive samples; complete captured WorldRay domain |
-| Cache domain | Camera-centered 8 cascades, donor continuous radius and 32-cubed cells |
-| Pixel work | VSM/AO/SSSR/FSR3 + full-rate Surfel resolve; not a performance qualification |
-| Multi-bounce | Previous-frame cache transport, never recursive ray bounce |
+| GI world | Sparse voxel radiance cache, about 24 MiB on Sponza; 4 fixed lighting passes per frame |
+| GI screen | 16 px probes x 36 rays, 1/4 per frame, half-resolution D; about 17 MiB at 1080p; 6 fixed passes |
+| Multi-bounce | Voxel cache feedback (previous-frame world radiance), never recursive ray bounce |
 | Upload fix | Ready page credit is returned after durable artifact storage, including failure/cancellation; no added GPU work |
 | Staging cache | Power-of-two classes (<2x requested bytes); at most 64 completed buffers / 32 MiB cached, active/pending work is never discarded |
 
@@ -113,7 +113,7 @@ or guarantee 4 GB hardware. Scene withdrawal discards a queued patch only when
 withdrawal submits, preserving retry on abort. No shader/algorithm simplification,
 new frame submit, material quality reduction or current-frame readback control.
 
-Surfel GI still has finite coverage, noise and multi-bounce convergence.
+GI still has finite voxel resolution (light leaks on thin walls), probe noise and temporal lag.
 SSSR still lacks screen-hidden information. Local-light shadows and full BLEND
 are not added. Formal thermal-stable performance, full-scene path-traced truth
 and cross-device/4 GB qualification remain outside this example.
@@ -130,13 +130,13 @@ $env:SPONZA_RUN = "my-lifecycle-run"
 node validation/labs/sponza/smoke.mjs
 ```
 
-The host records full-scene defaults, real canvas diagnostics, GI off/on, multi-bounce,
+The host records full-scene defaults, real canvas diagnostics, GI off/on,
 VSM/AO/SSSR/AA/Bloom toggles, motion, 1080p/mobile resize, release/reload and cold
 cancellation. Artifacts/failures remain under `.local/validation/sponza-*`.
 ### Historical SCGI Results (2026-11-01; Not V2 Evidence)
 
 The following retained observations describe the retired implementation. They do
-not validate current Surfel GI V2. Current results and unresolved costs are in
+not validate the current GI. Current results and unresolved costs are in
 [the GI status summary](../../../docs/implementation/eengine-gi-status-2026-11.md).
 
 - Download lock: 75 files (71 model dependencies + 4 notices), all SHA256 checked.

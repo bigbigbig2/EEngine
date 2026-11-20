@@ -19,7 +19,7 @@ export async function runPineForestMaterialReleaseGpu(_device, { shadows = true 
   scene.physical_environment.setSolarEnabled(true);
   const renderer = new Renderer({ imageTextureKernels: await evaluationImageKernels(),
     autoExposure: false, fixedExposure: 4, enableVsm: shadows, enablePhysicalEnvironment: true,
-    ambientOcclusion: { enabled: false }, screenSpaceReflections: { enabled: false }, surfelGi: { enabled: false } });
+    ambientOcclusion: { enabled: false }, screenSpaceReflections: { enabled: false }, globalIllumination: { enabled: false } });
   let attachment, target;
   try {
     attachment = await source.attach(scene);

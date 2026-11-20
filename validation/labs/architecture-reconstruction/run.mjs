@@ -57,6 +57,11 @@ const sweepWarmup = Number(option("sweep-warmup", "0"));
 if (!Number.isSafeInteger(sweepWarmup) || sweepWarmup < 0 || (sweepWarmup && motion !== "sweep")) {
   throw Error("Sweep warmup requires a nonnegative frame count and sweep motion");
 }
+// Example GI query (`?gi=`): "" keeps the example default, "0" off, "1" performance, "quality" comparison.
+const gi = option("gi", "");
+if (!["", "0", "1", "quality"].includes(gi) || (gi && scene === "sponza")) {
+  throw Error("--gi accepts 0, 1 or quality and applies to the Bistro/Dungeon examples");
+}
 for (const [name, value] of Object.entries({ frames, warmup, timeoutMs, repeats, coldRepeats, port })) {
   if (!Number.isSafeInteger(value) || value < 1) throw Error(`Invalid ${name}`);
 }
@@ -64,7 +69,8 @@ const runId = new Date().toISOString().replaceAll(":", "-") + "-" + scene;
 const output = resolve(root, option("out", `.local/validation/reconstruction/phase0/${runId}`));
 await mkdir(output, { recursive: true });
 if (existsSync(resolve(output, "raw.json"))) throw Error("Refusing to overwrite existing run");
-const git = (...args) => execFileSync("git", args, { cwd: root, encoding: "utf8", windowsHide: true });
+// Provenance diffs of a large uncommitted tree exceed the default 1 MiB buffer.
+const git = (...args) => execFileSync("git", args, { cwd: root, encoding: "utf8", windowsHide: true, maxBuffer: 1 << 30 });
 const sha = (b) => createHash("sha256").update(b).digest("hex");
 const harnessFiles = ["run.mjs", "host.mjs", "layout.mjs", "analyze.mjs"];
 async function harnessIdentity() {
@@ -75,7 +81,7 @@ const raw = { schemaVersion: 1, harness: await harnessIdentity(), started: new D
   policy: { frames, warmup, repeats, viewport: [1920, 1080], dpr: 1,
     configuration: "existing effect/SSE/asset defaults; camera follows explicit motion policy",
     cache: "isolated fresh Chrome profile; OS/HTTP/driver cache not cleared",
-    motion, sweepWarmup, normalThenTimestamp: !geometryReplay && motion !== "round-trip", traceVtCopies, vsmHeaders, traceShadowPages, vsmRepaint, geometryReplay, vtPools },
+    motion, sweepWarmup, normalThenTimestamp: !geometryReplay && motion !== "round-trip", traceVtCopies, vsmHeaders, traceShadowPages, vsmRepaint, geometryReplay, vtPools, gi: gi || "example-default" },
   source: { head: git("rev-parse", "HEAD").trim(), branch: git("branch", "--show-current").trim(),
     status: git("status", "--porcelain=v1", "--untracked-files=all"), remote: git("remote", "-v"),
     tracking: git("rev-list", "--left-right", "--count", "HEAD...origin/master"),
@@ -261,7 +267,7 @@ try {
     }
     const releaseResponse = page.waitForResponse((response) => new URL(response.url()).pathname === spec.route);
     void releaseResponse.catch(() => {});
-    await page.goto(`http://127.0.0.1:${port}/integrated/${spec.folder}/?performanceCapture=1`, { waitUntil: "domcontentloaded" });
+    await page.goto(`http://127.0.0.1:${port}/integrated/${spec.folder}/?performanceCapture=1${gi ? `&gi=${gi}` : ""}`, { waitUntil: "domcontentloaded" });
     const served = await releaseResponse;
     if (!served.ok() || sha(await served.body()) !== sha(manifest)) {
       throw Error(`Browser scene manifest does not match ${spec.release}`);
@@ -279,7 +285,11 @@ try {
       console.log(JSON.stringify({ stage: "startup", phase: snapshot.report?.phase,
         frame: snapshot.status?.frame, failure: snapshot.report?.failure }));
       if (snapshot.report?.failure) throw Error(JSON.stringify(snapshot.report.failure));
-      if (snapshot.status?.ready) {
+      // Examples that publish renderState GI evidence count warmup only once the GI world
+      // is live (Sponza gates its own `ready` on GI live).
+      const giState = snapshot.report?.renderState?.globalIllumination;
+      const giLive = !giState?.enabled || snapshot.report?.renderState?.globalIlluminationEvidence?.worldReady === true;
+      if (snapshot.status?.ready && giLive) {
         startFrame ??= snapshot.status.frame;
         const report = snapshot.report;
         const loadReady = report?.load ? report.load.fullGeometrySettled && report.load.fullQualityMs !== null

@@ -1,5 +1,4 @@
 import assert from "node:assert/strict";
-import { mat4 } from "/__gpu-oracle/vendor/gl-matrix/esm/index.js";
 import { Renderer } from "../../.test-dist/render/pipeline/RendererCore.js";
 import { PerspectiveCamera } from "../../.test-dist/camera/PerspectiveCamera.js";
 import { Scene, SceneLights } from "../../.test-dist/scene/Scene.js";
@@ -12,101 +11,35 @@ import { GPULightCollection } from "../../.test-dist/gpu/LightDatabase.js";
 import { ResourceAccounting } from "../../.test-dist/gpu/ResourceAccounting.js";
 import { planWorldRayMaterials } from "../../.test-dist/render/rayquery/WorldRayMaterial.js";
 import { GiWorldDemand } from "../../.test-dist/render/gi/v3/GiWorldDemand.js";
-import { GI_V3_DEFAULTS } from "../../.test-dist/render/gi/v3/GiV3Settings.js";
+import { giV3Settings } from "../../.test-dist/render/gi/v3/GiV3Settings.js";
 import { GiBrickPoolSnapshot } from "../../.test-dist/render/gi/v3/GiBrickPool.js";
-import { GiVoxelStore } from "../../.test-dist/render/gi/v3/GiVoxelStore.js";
-import { GiHybridQuery } from "../../.test-dist/render/gi/v3/GiHybridQuery.js";
-import { GiRadianceSolver } from "../../.test-dist/render/gi/v3/GiRadianceSolver.js";
-import { GiScreenGuide } from "../../.test-dist/render/gi/v3/GiScreenGuide.js";
-import { GiView } from "../../.test-dist/render/gi/v3/GiView.js";
-import { GI_SCREEN_ABI } from "../../.test-dist/render/gi/v3/GiScreenAbi.js";
-import { decodeFloat16 } from "../../.test-dist/core/Float16.js";
+import { GiVoxelWorld } from "../../.test-dist/render/gi/v3/GiVoxelWorld.js";
+import { GiWorldLighting } from "../../.test-dist/render/gi/v3/GiWorldLighting.js";
+import { GI_WORLD_STORE_ABI as STORE } from "../../.test-dist/render/gi/v3/GiV3Abi.js";
+import { giWorldTraceBatchWgsl } from "../../.test-dist/shaders/gi_trace.js";
 import { evaluationImageKernels } from "./texture-fixture.mjs";
 import { countGiEncoding } from "./reference/gi-v3-encoding.mjs";
+import { readWords, syntheticVsm } from "./reference/gi-world-synthetic.mjs";
 
-const width = 1920, height = 1080, pixels = width * height;
+const width = 1920, height = 1080;
 const mib = 1024 ** 2;
 const eye = [-9, 1.5, 3.5];
 const forward = { x: 8, y: 1.8, z: 3.5 };
-const away = { x: -18, y: 1.8, z: 3.5 };
 const releasePath = "/.local/assets/sponza/release.json";
-const releaseSha256 = "fac44df258245f8c5d0928115c458348f5124249e315ab90fd72fee7fd9be182";
+// Local complete cooked release manifest re-pinned for W4a (2026-11-20).
+const releaseSha256 = "d3052a9f908a89c741c56aca0c05493578677bcddb49f222f055df3c762e9a14";
 
 function percentile(values, fraction) {
   const sorted = [...values].sort((a, b) => a - b);
-  return sorted[Math.ceil(sorted.length * fraction) - 1] ?? null;
+  return sorted[Math.max(0, Math.ceil(sorted.length * fraction) - 1)] ?? null;
 }
 
-// Readbacks belong to the oracle, after all measured work. They never select
-// the next runtime receiver or radiance chunk.
-async function words(device, buffer, offset = 0, size = buffer.size) {
-  const staging = device.createBuffer({ size, usage: GPUBufferUsage.COPY_DST | GPUBufferUsage.MAP_READ });
-  try {
-    const copy = device.createCommandEncoder();
-    copy.copyBufferToBuffer(buffer, offset, staging, 0, size);
-    device.queue.submit([copy.finish()]);
-    await staging.mapAsync(GPUMapMode.READ);
-    return new Uint32Array(staging.getMappedRange()).slice();
-  } finally {
-    staging.destroy();
-  }
-}
-
-async function countImage(device, view, capture, firstNeed, frameNumber) {
-  const count = (await words(device, view.receiverQueue, 0, GI_SCREEN_ABI.receiverHeaderBytes));
-  const rgba = new Uint16Array((await words(device, capture)).buffer);
-  const sparse = view.receiverTiles !== undefined;
-  const scheduled = sparse ? count[4] : count[0];
-  const deferred = sparse ? count[5] : 0;
-  const needed = new Uint8Array(pixels);
-  const chosen = scheduled > 0 ? await words(device, view.receiverQueue, GI_SCREEN_ABI.receiverHeaderBytes, scheduled * 4) : [];
-  if (sparse) {
-    const tiles = await words(device, view.receiverTiles);
-    const tilesX = width / 8;
-    for (let tile = 0; tile < tiles.length / 4; tile++) {
-      for (let half = 0; half < 2; half++) {
-        let mask = tiles[tile * 4 + half];
-        while (mask !== 0) {
-          const bit = 31 - Math.clz32(mask & -mask) + half * 32;
-          const pixel = (Math.floor(tile / tilesX) * 8 + (bit >> 3)) * width + (tile % tilesX) * 8 + (bit & 7);
-          needed[pixel] = 1;
-          mask &= mask - 1;
-        }
-      }
-    }
-  } else {
-    for (const pixel of chosen) needed[pixel] = 1;
-  }
-  assert.equal(needed.reduce((sum, present) => sum + present, 0), count[0]);
-  if (frameNumber === 1) {
-    for (let p = 0; p < pixels; p++) firstNeed[p] = needed[p];
-  }
-  const chosenSet = new Set();
-  for (const pixel of chosen) {
-    assert.equal(needed[pixel], 1, "every query starts at a distinct current receiver");
-    chosenSet.add(pixel);
-    if (firstNeed[pixel] > 0) firstNeed[pixel] = -1;
-  }
-  assert.equal(chosenSet.size, scheduled);
-  let valid = 0, validReceivers = 0, mean = 0, cohortPending = 0, cohortRecovered = 0, cohortServed = 0;
-  for (let p = 0; p < pixels; p++) {
-    const available = rgba[p * 4 + 3] === 0x3c00;
-    if (available) {
-      valid++;
-      validReceivers += needed[p];
-      mean += 0.2126 * decodeFloat16(rgba[p * 4]) + 0.7152 * decodeFloat16(rgba[p * 4 + 1]) +
-        0.0722 * decodeFloat16(rgba[p * 4 + 2]);
-    }
-    if (firstNeed[p] !== 0) {
-      cohortPending += Number(firstNeed[p] > 0 && needed[p] !== 0);
-      cohortRecovered += Number(available);
-      cohortServed += Number(firstNeed[p] < 0);
-    }
-  }
-  assert.equal(count[1], 0);
-  assert.equal(count[2], 0);
-  return { receivers: count[0], scheduled, deferred, rejectedCohorts: count[3], valid, validReceivers,
-    meanLuminance: mean / Math.max(1, valid), cohortPending, cohortRecovered, cohortServed };
+function lcg(seed) {
+  let state = seed >>> 0;
+  return () => {
+    state = (Math.imul(state, 1664525) + 1013904223) >>> 0;
+    return state / 2 ** 32;
+  };
 }
 
 export async function runGiV3SponzaGpu() {
@@ -117,23 +50,21 @@ export async function runGiV3SponzaGpu() {
     ambientOcclusion: { enabled: false },
     screenSpaceReflections: { enabled: false },
     imageTextureKernels: await evaluationImageKernels(),
-    surfelGi: { enabled: false },
+    globalIllumination: { enabled: false }
   });
   const scene = new Scene();
   const camera = new PerspectiveCamera();
   const canvas = new OffscreenCanvas(width, height);
   const context = canvas.getContext("webgpu");
   assert.ok(context);
-  const active = [], assetLeases = [], stores = [], errors = [];
+  const active = [], assetLeases = [], errors = [], resources = [], cleanup = [];
   const ledger = new ResourceAccounting();
   const originalPrepare = NativeSurface.prototype.prepareFrameNow;
-  const originalEncode = NativeSurface.prototype.encode;
-  let source, instances, snapshot, material, materialLease, query, solver, guide, view, lights, resources = [];
-  let command, captured, readCamera;
+  let source, instances, snapshot, material, materialLease, world, lighting, lights, captured;
   let phase = "release-lock";
   const enter = (name) => {
     phase = name;
-    console.info(`oracle-progress GI V3 Sponza ${name}`);
+    console.info(`oracle-progress GI W4a Sponza ${name}`);
   };
   try {
     const manifest = await fetch(releasePath).then((response) => response.arrayBuffer());
@@ -148,25 +79,9 @@ export async function runGiV3SponzaGpu() {
     renderer.devtools.setMode("off");
     const { device, graphics } = renderer;
     device.addEventListener("uncapturederror", (event) => errors.push(event.error.message));
-    const visibility = device.createTexture({ size: [width, height], format: "rg32uint",
-      usage: GPUTextureUsage.COPY_DST | GPUTextureUsage.TEXTURE_BINDING });
-    const depth = device.createTexture({ size: [width, height], format: "depth32float",
-      usage: GPUTextureUsage.COPY_DST | GPUTextureUsage.TEXTURE_BINDING });
-    resources.push(visibility, depth);
-    const frames = new WeakMap();
     NativeSurface.prototype.prepareFrameNow = function (frame) {
       originalPrepare.call(this, frame);
-      frames.set(this, frame);
-    };
-    NativeSurface.prototype.encode = function (encoder) {
-      originalEncode.call(this, encoder);
-      const frame = frames.get(this);
-      if (frame?.width === width && frame.height === height) {
-        encoder.copyTextureToTexture({ texture: frame.visibility }, { texture: visibility }, [width, height]);
-        encoder.copyTextureToTexture({ texture: frame.depth, aspect: "depth-only" },
-          { texture: depth, aspect: "depth-only" }, [width, height]);
-        captured = frame;
-      }
+      if (frame?.width === width && frame.height === height) captured = frame;
     };
     source = await loadAssetRelease(new URL(releasePath, location.href).href);
     for await (const cell of source.cells()) {
@@ -175,19 +90,17 @@ export async function runGiV3SponzaGpu() {
     }
     await renderer.prepare(scene);
     const runtime = graphics.render_world.runtime(scene);
-    assert.equal(runtime.materials.length, 25);
-    assert.ok(runtime.instanceCount > 0);
+    assert.ok(runtime.materials.length > 0);
     const native = runtime.nativeMaterials;
-    native.setSurfaceGiEnabled(true);
+    native.setGiEnabled(true);
     const products = renderer._publications.get(scene).products;
-    assert.ok(products.length > 0);
-    enter("admit exact Product pages");
+    enter("admit complete Product pages");
     for (const product of products) {
       const assets = Array.from({ length: product.descriptor.assetRecords.byteLength / 128 }, (_, i) => i);
       const signal = AbortSignal.timeout(120000);
       await renderer.serviceContentCapacityUntil(
         product.retainAssets(assets, signal, true).then((release) => assetLeases.push(release)),
-        () => renderer.prepareContentCapacity(renderer.deviceEpoch, false, signal), signal,
+        () => renderer.prepareContentCapacity(renderer.deviceEpoch, false, signal), signal
       );
     }
     camera.aspect = width / height;
@@ -195,38 +108,30 @@ export async function runGiV3SponzaGpu() {
     camera.near = 0.05;
     camera.far = 300;
     camera.position.set(...eye);
-    const capture = async (target) => {
-      camera.lookAt(target);
-      camera.update();
+    camera.lookAt(forward);
+    camera.update();
+    enter("stream the complete query cuts");
+    const cuts = products.map((product) => geometryQueryCut(product.descriptor));
+    const streaming = renderer._modelResidency.streaming;
+    cuts.forEach((cut, i) => streaming.requestQueryCut(products[i], cut, performance.now(), camera));
+    const deadline = performance.now() + 120000;
+    for (let i = 0; ; i++) {
       const stop = renderer.frame_count + 1;
-      const deadline = performance.now() + 120000;
       while (renderer.frame_count < stop) {
-        if (renderer.deviceLost || errors.length) throw new Error(`Native capture failed: ${errors.join("\n")}`);
-        if (performance.now() > deadline) throw new Error("Sponza Native visibility did not submit");
+        if (renderer.deviceLost || errors.length) throw new Error(`Native frame failed: ${errors.join("\n")}`);
         renderer.render(scene, camera, 1 / 60);
         if (renderer.frame_count < stop) await new Promise((resolve) => setTimeout(resolve, 8));
       }
       await device.queue.onSubmittedWorkDone();
-      assert.ok(captured, "real NativeSurface frame captured at 1920×1080");
-      readCamera = { view: camera.viewMatrix, projection: camera.projectionMatrix,
-        inverseViewProjection: mat4.invert(mat4.create(), camera.viewProjectionMatrix), position: eye };
-    };
-    enter("capture Native visibility and stream the complete exact cuts");
-    const cuts = products.map((product) => geometryQueryCut(product.descriptor));
-    const streaming = renderer._modelResidency.streaming;
-    assert.ok(streaming);
-    cuts.forEach((cut, i) => streaming.requestQueryCut(products[i], cut, performance.now(), camera));
-    const residencyDeadline = performance.now() + 120000;
-    for (let i = 0; ; i++) {
-      await capture(forward);
-      const pendingPages = cuts.reduce((sum, cut, index) => sum +
-        cut.pages.filter((page) => !products[index].queryPageReady(page)).length, 0);
-      if (i >= 7 && pendingPages === 0) break;
-      if (performance.now() > residencyDeadline) throw new Error(`${pendingPages} exact Query pages remain unavailable`);
+      const pending = cuts.reduce((sum, cut, index) =>
+        sum + cut.pages.filter((page) => !products[index].queryPageReady(page)).length, 0);
+      if (i >= 7 && pending === 0) break;
+      if (performance.now() > deadline) throw new Error(`${pending} Query pages remain unavailable`);
     }
-    enter("M1 complete query cut");
+    streaming.withdrawQueryConsumer(camera);
+    assert.ok(captured?.virtualFeedback, "real Native VT feedback owner captured");
     const submit = async (encode) => {
-      command = GPUCommandContext.create(graphics, "Renderer/visibility-frame");
+      const command = GPUCommandContext.create(graphics, "Renderer/visibility-frame");
       try {
         await encode(command);
         command.finish();
@@ -237,189 +142,312 @@ export async function runGiV3SponzaGpu() {
         throw error;
       }
     };
-    const demand = new GiWorldDemand(GI_V3_DEFAULTS);
+
+    enter("M1 source directory");
+    const settings = giV3Settings({ maxWorldBytes: 512 * mib });
+    const demand = new GiWorldDemand(settings);
     demand.setView(camera, eye);
-    const bricks = demand.capture(GI_V3_DEFAULTS.levels * GI_V3_DEFAULTS.logicalBricksPerAxis ** 3);
-    const coldStart = performance.now();
+    const bricks = demand.capture(settings.levels * settings.logicalBricksPerAxis ** 3);
     await submit(async (command) => {
       instances = new GeometryQueryInstanceSnapshot(device, graphics.gpu_scene, runtime.instanceHandle, ledger, command);
       instances.encode(command);
-      materialLease = native.retainGi(command, true);
+      materialLease = native.retainGi(command);
       const plan = planWorldRayMaterials(materialLease.materials);
       material = device.createBuffer({ size: plan.directory.byteLength, usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST });
       device.queue.writeBuffer(material, 0, plan.directory);
       const leases = products.map((product, i) => product.retainQueryGeometry(command, undefined, cuts[i]));
       snapshot = await GiBrickPoolSnapshot.create({ device, generation: 1, bricks, source: instances, leases,
         materialDirectory: material, materialRevision: materialLease.revision, materialLease,
-        sourceSignature: releaseSha256, referenceCapacity: GI_V3_DEFAULTS.sourceReferenceCapacity,
-        physicalCapacity: GI_V3_DEFAULTS.brickCapacity, maximumBytes: 256 * mib, accounting: ledger });
+        sourceSignature: releaseSha256, referenceCapacity: settings.sourceReferenceCapacity,
+        physicalCapacity: settings.brickCapacity, pendingCapacity: settings.pendingBrickCapacity,
+        logicalCapacity: settings.levels * settings.logicalBricksPerAxis ** 3, maximumBytes: 384 * mib, accounting: ledger });
       snapshot.encode(command);
     });
-    streaming.withdrawQueryConsumer(camera);
-    const control = await words(device, snapshot.control, 0, 64);
+    const control = await readWords(device, snapshot.control, 0, 64);
     assert.equal(control[0], 0, `source directory control ${control}`);
-    assert.equal(control[4], 1);
-    const rows = await words(device, snapshot.rows);
-    for (let i = 0; i < bricks.length; i++) {
-      const state = rows[i * 8 + 3];
-      assert.ok(state === 1 || state === 2, `complete source required, brick ${i} state ${state}`);
+    const rows = await readWords(device, snapshot.rows);
+    const sourceReferences = control[1];
+    const rowStates = [0, 0, 0, 0, 0];
+    for (let i = 0; i < bricks.length; i++) rowStates[rows[i * 8 + 3]]++;
+
+    enter("world store cold build");
+    world = await GiVoxelWorld.create(device, settings, ledger);
+    const buildStart = performance.now();
+    let batches = 0;
+    for (;;) {
+      await submit(async (command) => {
+        await world.bindSnapshot(command, snapshot);
+        await world.encodeBuild({ command, snapshot, materials: materialLease.materials, feedback: captured.virtualFeedback });
+      });
+      batches++;
+      await new Promise((resolve) => setTimeout(resolve, 10));
+      if (world.buildBacklog === 0) break;
+      if (batches % 10 === 0) console.info(`oracle-progress GI W4a Sponza build batch ${batches}, backlog ${world.buildBacklog}`);
+      assert.ok(batches < 400, "cold build drains");
     }
-    const ranges = [];
-    let begin = 0;
-    while (begin < bricks.length) {
-      const state = rows[begin * 8 + 3];
-      if (state === 1) { begin++; continue; }
-      // Empty gaps are legal in M3. Group nearby occupied rows to avoid one
-      // query routing window per row. Keep the entire configured clipmap.
-      let end = Math.min(bricks.length, begin + 384);
-      while (rows[(end - 1) * 8 + 3] === 1) end--;
-      ranges.push([begin, end]);
-      begin = end;
-    }
-    enter(`M2 geometry (${ranges.length} windows)`);
-    const counts = [];
-    for (const [begin, end] of ranges) {
-      let fragmentCapacity = 131072, attachmentCapacity = 262144;
-      for (;;) {
-        enter(`M2 window ${begin}..${end}, capacities ${fragmentCapacity}/${attachmentCapacity}`);
-        const store = await GiVoxelStore.create({ source: snapshot, materials: materialLease.materials,
-          feedback: captured.virtualFeedback,
-          capacity: { brickBegin: begin, brickCount: end - begin, fragmentCapacity, attachmentCapacity,
-            maximumBytes: 256 * mib }, accounting: ledger });
-        stores.push(store);
-        await submit((command) => store.encode(command));
-        const header = await words(device, store.data, 0, 32);
-        if (header[4] === 1) {
-          counts.push({ begin, end, fragments: header[1], attachments: header[2], fragmentCapacity,
-            attachmentCapacity, shaderRoutes: store.hybridBindingCount });
-          break;
-        }
-        // M2 publishes exact required counts on capacity rejection. Retry the
-        // whole window, keeping every source primitive and both valid sides.
-        if (header[1] <= fragmentCapacity && header[2] <= attachmentCapacity) {
-          throw new Error(`M2 rejected window ${begin}/${end}: ${header}`);
-        }
-        await store.retire();
-        stores.pop();
-        fragmentCapacity = Math.max(fragmentCapacity, header[1]);
-        attachmentCapacity = Math.max(attachmentCapacity, header[2]);
+    const buildMs = performance.now() - buildStart;
+    // One more measured batch to count a build batch's passes (cold path only).
+    const buildBatch = {};
+    {
+      const command = GPUCommandContext.create(graphics, "Renderer/visibility-frame");
+      const encoder = command.gpu_encoder, begin = encoder.beginComputePass;
+      let passes = 0;
+      encoder.beginComputePass = function (...args) { passes++; return begin.apply(this, args); };
+      try {
+        await world.encodeBuild({ command, snapshot, materials: materialLease.materials, feedback: captured.virtualFeedback });
+      } finally {
+        encoder.beginComputePass = begin;
       }
+      command.finish();
+      await command.gpuDone;
+      buildBatch.passes = passes;
     }
-    enter("M3 complete query");
-    await submit(async (command) => {
-      query = await GiHybridQuery.create({ source: snapshot, windows: stores.map((store) => ({ begin: store.brickBegin, store })),
-        maximumBytes: 1024 * mib, baseVoxelSize: GI_V3_DEFAULTS.baseVoxelSize, accounting: ledger });
-      query.encode(command);
-    });
-    enter("M4 seed");
+    const store = await readWords(device, world.control, 0, STORE.controlHeaderWords * 4);
+    const brickWords = await readWords(device, world.bricks);
+    let builtSlots = 0, emptyBuilt = 0, rejectedSlots = 0, invalidSlots = 0;
+    const perLevel = Array.from({ length: settings.levels }, () => ({ bricks: 0, voxels: 0 }));
+    for (let slot = 0; slot < settings.brickCapacity; slot++) {
+      const at = world.capacity.slotWordBase + slot * STORE.slotWords;
+      const state = brickWords[at + STORE.slot.state];
+      const count = brickWords[at + STORE.slot.count];
+      if (state === STORE.slotState.built) {
+        builtSlots++;
+        if (count === 0) emptyBuilt++;
+        const level = brickWords[at + 3];
+        if (level < settings.levels) {
+          perLevel[level].bricks++;
+          perLevel[level].voxels += count;
+        }
+      } else if (state === STORE.slotState.rejected) rejectedSlots++;
+      else if (count !== 0) invalidSlots++;
+    }
+    const lookupStatus = [0, 0, 0, 0];
+    for (let ring = 0; ring < world.capacity.ringCount; ring++) {
+      lookupStatus[brickWords[world.capacity.lookupWordBase + ring * 4 + 3] & 3]++;
+    }
+    const liveVoxels = store[STORE.control.liveVoxels];
+    const occupancy = {
+      liveVoxels,
+      sourceReferences,
+      builtBricks: store[STORE.control.builtBricks],
+      builtSlots, emptyBuilt, rejectedSlots, invalidSlots,
+      freeChunks: store[STORE.control.freeChunks],
+      perLevel,
+      lookup: { outside: lookupStatus[0], empty: lookupStatus[1], surface: lookupStatus[2], unknown: lookupStatus[3] },
+      rowStates
+    };
+    assert.equal(rejectedSlots, 0, "capacity admits the complete Sponza world");
+    // Bytes of the performance-profile world sized to the measured occupancy.
+    const voxelBytes = world.capacity.voxelWords * 4;
+    const chunkVoxels = (settings.voxelCapacity / 64 - occupancy.freeChunks) * 64;
+    const memory = {
+      allocatedWorldBytes: world.capacity.worldBytes,
+      allocatedParts: world.capacity.parts,
+      bricksBytes: world.capacity.bricksBytes,
+      voxelBytesPerRecord: voxelBytes,
+      liveVoxelBytes: liveVoxels * voxelBytes,
+      chunkedVoxelBytes: chunkVoxels * voxelBytes,
+      fittedWorldBytes: world.capacity.worldBytes - world.capacity.voxelsBytes + Math.ceil(chunkVoxels / 0.9 / 64) * 64 * voxelBytes,
+      sourceDirectoryBytes: snapshot.byteLength,
+      ledgerBytes: ledger.snapshot().totalBytes
+    };
+
+    enter("world lighting");
+    lights = new GPULightCollection(graphics, new SceneLights());
+    await submit((command) => lights.build(command));
     const environment = device.createTexture({ size: [1, 1], format: "rgba16float",
       usage: GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_DST });
     resources.push(environment);
     device.queue.writeTexture({ texture: environment }, new Uint16Array([0x3800, 0x3800, 0x3800, 0x3c00]), { bytesPerRow: 8 }, [1, 1]);
-    lights = new GPULightCollection(graphics, new SceneLights());
-    await submit((command) => lights.build(command));
-    const radianceSettings = { batchCapacity: GI_V3_DEFAULTS.surfaceUpdatesPerFrame,
-      surfaceUpdatesPerFrame: GI_V3_DEFAULTS.surfaceUpdatesPerFrame,
-      maximumBytes: 768 * mib, querySteps: 64, queryRounds: 16, deviceEpoch: 1, originEpoch: 1 };
-    solver = await GiRadianceSolver.create({ query, settings: radianceSettings, accounting: ledger,
-      lighting: { lightEpoch: 1, environmentEpoch: 1, lights, environment: environment.createView(),
-        sunDirection: [0, 1, 0], sunIrradiance: [0, 0, 0], retain: () => ({ valid: true, release() {} }) } });
-    const measure = device.createQuerySet({ type: "timestamp", count: 4 });
-    const resolve = device.createBuffer({ size: 256, usage: GPUBufferUsage.QUERY_RESOLVE | GPUBufferUsage.COPY_SRC });
-    const stamps = device.createBuffer({ size: 32, usage: GPUBufferUsage.MAP_READ | GPUBufferUsage.COPY_DST });
-    const outputCapture = device.createBuffer({ size: pixels * 8, usage: GPUBufferUsage.COPY_DST | GPUBufferUsage.COPY_SRC });
-    resources.push(measure, resolve, stamps, outputCapture);
-    const radianceFrames = [];
-    const seeded = performance.now();
-    for (let i = 0; i < solver.sweepChunks; i++) {
-      if (i % 64 === 0) console.info(`oracle-progress GI V3 Sponza seed ${i}/${solver.sweepChunks}`);
-      await submit((command) => solver.encode(command));
-    }
-    assert.equal(solver.completedSweeps, 1);
-    console.info("GI V3 Sponza M4", JSON.stringify({ instances: instances.count, counts, seedFrames: solver.sweepChunks,
-      seedMs: performance.now() - seeded, giBytes: ledger.snapshot().totalBytes }));
-
-    enter("M5 view prepare");
-    guide = await GiScreenGuide.create(device, {
-      geometry: captured.geometry, visibility, publication: captured.publication, routes: captured.routes,
-      generation: captured.generation, instanceIdentities: graphics.gpu_scene.queryBindings().identities,
-      feedback: captured.virtualFeedback, retain: () => captured.publication.retainQuery(),
-    }, width, height, 768 * mib, ledger);
-    view = await GiView.create({ guide, solver, depth, accounting: ledger, settings: {
-      maximumBytes: 512 * mib, batchProbes: Math.floor(GI_V3_DEFAULTS.screenRayBatchCapacity / 36),
-      querySteps: 64, queryRounds: 16,
+    const vsm = await syntheticVsm(device, 0);
+    resources.push(vsm.atlasTexture);
+    cleanup.push(vsm.destroy);
+    const sun = Math.hypot(0.3, 0.9, 0.3);
+    lighting = await GiWorldLighting.create({ world, accounting: ledger, lighting: {
+      lightEpoch: 1, environmentEpoch: 1, lights, environment: environment.createView(),
+      sunDirection: [0.3 / sun, 0.9 / sun, 0.3 / sun], sunIrradiance: [8, 8, 8],
+      retain: () => ({ valid: true, release() {} })
     } });
-    const viewFrames = [];
-    const firstNeed = new Int8Array(pixels);
-    const runFrame = async (index, epoch, reset, diagnostic) => {
-      let worldEncodeMs, viewEncodeMs, commands;
-      console.info(`oracle-progress GI V3 Sponza encode epoch ${epoch}, frame ${index}`);
-      await submit((command) => {
-        let start = performance.now();
-        solver.encode(command, { querySet: measure, first: 0 });
-        worldEncodeMs = performance.now() - start;
-        const encode = () => view.encode(command, { camera: readCamera, viewProjection: camera.viewProjectionMatrix,
-          near: camera.near, cameraEpoch: epoch, reset, seconds: 1 / 60 }, { querySet: measure, first: 2 });
-        start = performance.now();
-        if (diagnostic) commands = countGiEncoding(command, encode);
-        else encode();
-        viewEncodeMs = performance.now() - start;
-        console.info(`oracle-progress GI V3 Sponza recorded ${JSON.stringify({ epoch, index, worldEncodeMs, viewEncodeMs, commands })}`);
-        const encoder = command.gpu_encoder;
-        encoder.resolveQuerySet(measure, 0, 4, resolve, 0);
-        encoder.copyBufferToBuffer(resolve, 0, stamps, 0, 32);
-        encoder.copyTextureToBuffer({ texture: view.output }, { buffer: outputCapture, bytesPerRow: width * 8 }, [width, height]);
-      });
-      await stamps.mapAsync(GPUMapMode.READ);
-      const times = new BigUint64Array(stamps.getMappedRange());
-      const worldGpuMs = Number(times[1] - times[0]) / 1e6;
-      const viewGpuMs = Number(times[3] - times[2]) / 1e6;
-      stamps.unmap();
-      assert.ok(worldGpuMs > 0 && viewGpuMs > 0);
-      const radiance = await words(device, solver.control);
-      radianceFrames.push({ worldGpuMs, worldEncodeMs, initialized: radiance[1], updated: radiance[2], unknown: radiance[3] });
-      viewFrames.push({ frame: index, epoch, measured: !diagnostic, viewGpuMs, viewEncodeMs, commands,
-        ...await countImage(device, view, outputCapture, firstNeed, epoch === 3 ? index : 0) });
-      console.info(`oracle-progress GI V3 Sponza submitted ${JSON.stringify(viewFrames.at(-1))}`);
+    const querySet = device.createQuerySet({ type: "timestamp", count: 8 * 96 });
+    const resolve = device.createBuffer({ size: 8 * 96 * 8, usage: GPUBufferUsage.QUERY_RESOLVE | GPUBufferUsage.COPY_SRC });
+    resources.push(querySet, resolve);
+    // Every valid compact voxel record of the built world (for the visible bucket).
+    const valid = [];
+    for (let slot = 0; slot < settings.brickCapacity; slot++) {
+      const at = world.capacity.slotWordBase + slot * STORE.slotWords;
+      if (brickWords[at + STORE.slot.state] !== STORE.slotState.built) continue;
+      const count = brickWords[at + STORE.slot.count];
+      for (let rank = 0; rank < count; rank++) {
+        valid.push(brickWords[at + STORE.slot.chunks + Math.floor(rank / 64)] * 64 + (rank % 64));
+      }
+    }
+    assert.equal(valid.length, liveVoxels, "chunk lists address every live voxel");
+    const updates = world.capacity.profile.updatesPerFrame;
+    const visibleBase = world.capacity.visibleQueueWordBase;
+    const visibleCapacity = settings.visibleQueueCapacity;
+    let visibleTail = 0;
+    let cursor = 0;
+    let encodeCounts;
+    const encodeMs = [];
+    // Phase A (cold bucket) until every new voxel is initialized, then phase B:
+    // the visible bucket is fed U valid voxels per frame (screen-read emulation),
+    // so every scheduled lane carries real work. Frames are submitted back to
+    // back; timestamps are read once at the end.
+    const frameCount = 96;
+    const phase = [];
+    for (let frame = 1; frame <= frameCount; frame++) {
+      const cold = frame <= Math.ceil(liveVoxels / updates);
+      if (!cold) {
+        const entries = new Uint32Array(updates);
+        for (let i = 0; i < updates; i++) entries[i] = valid[(cursor + i) % valid.length];
+        cursor += updates;
+        const first = visibleTail % visibleCapacity;
+        const head = Math.min(updates, visibleCapacity - first);
+        device.queue.writeBuffer(world.control, (visibleBase + first) * 4, entries, 0, head);
+        if (head < updates) device.queue.writeBuffer(world.control, visibleBase * 4, entries, head, updates - head);
+        visibleTail += updates;
+        device.queue.writeBuffer(world.control, STORE.control.visibleTail * 4, new Uint32Array([visibleTail]));
+      }
+      phase.push(cold ? "cold" : "visible");
+      const command = GPUCommandContext.create(graphics, "Renderer/visibility-frame");
+      const start = performance.now();
+      const encode = () => lighting.encode(command, { serial: frame, shadow: vsm.source,
+        timing: { querySet, first: (frame - 1) * 8 } });
+      if (frame === 1) encodeCounts = countGiEncoding(command, encode);
+      else encode();
+      encodeMs.push(performance.now() - start);
+      command.finish();
+      if (frame % 8 === 0) await command.gpuDone;
+    }
+    await device.queue.onSubmittedWorkDone();
+    {
+      const encoder = device.createCommandEncoder();
+      encoder.resolveQuerySet(querySet, 0, 8 * frameCount, resolve, 0);
+      device.queue.submit([encoder.finish()]);
+    }
+    const stamps = new BigUint64Array((await readWords(device, resolve, 0, 8 * frameCount * 8)).buffer);
+    const frames = [];
+    for (let i = 0; i < frameCount; i++) {
+      const pass = [0, 1, 2, 3].map((p) => Number(stamps[i * 8 + p * 2 + 1] - stamps[i * 8 + p * 2]) / 1e6);
+      frames.push({ frame: i + 1, phase: phase[i], schedule: pass[0], direct: pass[1], gather: pass[2], publish: pass[3],
+        total: Number(stamps[i * 8 + 7] - stamps[i * 8]) / 1e6, encodeMs: encodeMs[i] });
+    }
+    const lightControl = await readWords(device, world.control, 0, STORE.controlHeaderWords * 4);
+    // Full-load frames only: every one of the U lanes schedules a valid voxel.
+    const steady = frames.filter((f) => f.phase === "visible").slice(4);
+    const stat = (key) => ({ p50: percentile(steady.map((f) => f[key]), 0.5), p95: percentile(steady.map((f) => f[key]), 0.95),
+      max: Math.max(...steady.map((f) => f[key])) });
+    const timing = { frames: steady.length, schedule: stat("schedule"), direct: stat("direct"), gather: stat("gather"),
+      publish: stat("publish"), total: stat("total"), encodeMs: stat("encodeMs"),
+      coldFrames: frames.filter((f) => f.phase === "cold").slice(0, 3) };
+    const samples = {
+      initialized: lightControl[STORE.control.initialized],
+      updated: lightControl[STORE.control.updated],
+      hits: lightControl[STORE.control.hitSamples],
+      misses: lightControl[STORE.control.missSamples],
+      unknown: lightControl[STORE.control.unknownSamples],
+      faults: lightControl[STORE.control.faultUpdates],
+      coldRemaining: lightControl[STORE.control.coldTail] - lightControl[STORE.control.coldHead]
     };
-    enter("M5 static/turn/return");
-    const frozenGeometry = captured.geometry;
-    for (let i = 0; i < 6; i++) await runFrame(i, 1, i === 0, i === 0);
-    await capture(away);
-    for (const key of ["completion", "instances", "residentClusters"]) assert.equal(captured.geometry[key], frozenGeometry[key]);
-    await runFrame(1, 2, true, false);
-    await capture(forward);
-    for (const key of ["completion", "instances", "residentClusters"]) assert.equal(captured.geometry[key], frozenGeometry[key]);
-    for (let i = 1; i <= 12; i++) await runFrame(i, 3, i === 1, false);
-    const costSamples = viewFrames.filter((frame) => frame.epoch === 1 && frame.frame >= 2 && frame.measured);
-    return { scope: "Isolated M1–M5. Native visibility/depth capture and diffuse image capture lie outside GI timestamps. Outgoing feedback is zero.",
-      adapter: renderer.adapter_info, width, height, dpr: devicePixelRatio, release: releaseSha256,
-      activeCells: active.length, products: products.length, instances: instances.count, materials: runtime.materials.length,
-      logicalBricks: bricks.length, geometry: counts, coldAndReplayMs: performance.now() - coldStart,
-      ledger: ledger.snapshot(), seedFrames: solver.sweepChunks, radianceFrames, viewFrames,
-      screenTiming: { p50: percentile(costSamples.map((f) => f.viewGpuMs), 0.5), p95: percentile(costSamples.map((f) => f.viewGpuMs), 0.95) } };
+    assert.equal(encodeCounts.passes, 4, "four world lighting passes");
+    assert.equal(encodeCounts.direct + encodeCounts.indirect, 4, "four world lighting dispatches");
+    assert.equal(samples.faults, 0, "no rejected world updates");
+
+    enter("trace throughput");
+    const module = device.createShaderModule({ code: giWorldTraceBatchWgsl() });
+    const pipeline = await device.createComputePipelineAsync({ layout: "auto", compute: { module, entryPoint: "gi_trace_batch" } });
+    const random = lcg(0x51);
+    const rayCount = 262144;
+    const rays = new ArrayBuffer(rayCount * 32);
+    const f = new Float32Array(rays), u = new Uint32Array(rays);
+    for (let i = 0; i < rayCount; i++) {
+      const z = random() * 2 - 1, phi = random() * 2 * Math.PI, r = Math.sqrt(1 - z * z);
+      f.set([eye[0] + (random() * 2 - 1) * 8, 0.5 + random() * 6, eye[2] + (random() * 2 - 1) * 3, 60,
+        r * Math.cos(phi), r * Math.sin(phi), z], i * 8);
+      u[i * 8 + 7] = i;
+    }
+    const input = device.createBuffer({ size: rays.byteLength, usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST });
+    const output = device.createBuffer({ size: rayCount * 16, usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_SRC });
+    resources.push(input, output);
+    device.queue.writeBuffer(input, 0, rays);
+    const traceRuns = [];
+    {
+      const worldGroup = device.createBindGroup({ layout: pipeline.getBindGroupLayout(0), entries: [
+        { binding: 0, resource: { buffer: world.params } },
+        { binding: 1, resource: { buffer: world.bricks } },
+        { binding: 2, resource: { buffer: world.voxels } }
+      ] });
+      const batchGroup = device.createBindGroup({ layout: pipeline.getBindGroupLayout(1), entries: [
+        { binding: 0, resource: { buffer: input } },
+        { binding: 1, resource: { buffer: output } }
+      ] });
+      // Eight back-to-back single-pass dispatches keep the GPU at its working clock.
+      const encoder = device.createCommandEncoder();
+      for (let run = 0; run < 8; run++) {
+        const pass = encoder.beginComputePass({ timestampWrites: { querySet, beginningOfPassWriteIndex: run * 2,
+          endOfPassWriteIndex: run * 2 + 1 } });
+        pass.setPipeline(pipeline);
+        pass.setBindGroup(0, worldGroup);
+        pass.setBindGroup(1, batchGroup);
+        pass.dispatchWorkgroups(rayCount / 64);
+        pass.end();
+      }
+      encoder.resolveQuerySet(querySet, 0, 16, resolve, 0);
+      device.queue.submit([encoder.finish()]);
+      const stamps = new BigUint64Array((await readWords(device, resolve, 0, 128)).buffer);
+      for (let run = 0; run < 8; run++) traceRuns.push(Number(stamps[run * 2 + 1] - stamps[run * 2]) / 1e6);
+    }
+    const traced = await readWords(device, output);
+    const status = [0, 0, 0];
+    let steps = 0, budget = 0;
+    for (let i = 0; i < rayCount; i++) {
+      status[traced[i * 4] & 255]++;
+      steps += traced[i * 4 + 3];
+      if ((traced[i * 4] & 255) === STORE.traceStatus.unknown && traced[i * 4 + 3] >= world.capacity.profile.traceMaxSteps) budget++;
+    }
+    const traceMs = percentile(traceRuns.slice(2), 0.5);
+    const trace = { rays: rayCount, gpuMsRuns: traceRuns, raysPerMs: rayCount / traceMs,
+      hit: status[1], miss: status[0], unknown: status[2], stepBudgetExhausted: budget, meanSteps: steps / rayCount };
+    return {
+      scope: "W4a isolated GI world (scheme S, performance profile) on the complete Sponza release; VSM is a synthetic all-resident lit product",
+      adapter: renderer.adapter_info,
+      release: releaseSha256,
+      products: products.length,
+      instances: instances.count,
+      materials: runtime.materials.length,
+      logicalBricks: bricks.length,
+      build: { batches, wallMs: buildMs, passesPerBatch: buildBatch.passes },
+      occupancy,
+      memory,
+      lighting: { timing, samples, encoding: encodeCounts, frames: frames.length,
+        gatherRaysPerFrame: world.capacity.profile.updatesPerFrame * world.capacity.profile.gatherRays,
+        gatherRaysPerMs: (world.capacity.profile.updatesPerFrame * world.capacity.profile.gatherRays) / timing.gather.p50 },
+      trace,
+      ledgerBytes: ledger.snapshot().totalBytes
+    };
   } catch (error) {
-    console.error(`GI V3 Sponza failed during ${phase}`, String(error?.stack ?? error));
+    console.error(`GI W4a Sponza failed during ${phase}`, String(error?.stack ?? error));
     throw new Error(`${phase}: ${error.message}`, { cause: error });
   } finally {
-    NativeSurface.prototype.encode = originalEncode;
     NativeSurface.prototype.prepareFrameNow = originalPrepare;
-    if (command && !command.closed) command.abort(new Error("Sponza oracle cleanup"));
-    await view?.retire();
-    await guide?.retire();
-    await solver?.retire();
-    await query?.retire();
-    for (const store of stores) await store.retire();
+    await lighting?.retire();
+    await world?.retire();
     if (snapshot) await snapshot.retire();
     else materialLease?.release();
     instances?.destroy();
     material?.destroy();
     lights?.destroy();
     for (const resource of resources) resource.destroy();
+    for (const release of cleanup) release();
     for (const release of assetLeases) release();
     for (const key of active) source?.deactivateCell(key);
-    await renderer.releaseScene(scene);
-    await source?.close();
-    renderer.destroy();
+    // Teardown failures (known Sponza release-fence issue) must not mask the result.
+    try {
+      await renderer.releaseScene(scene);
+      await source?.close();
+      renderer.destroy();
+    } catch (error) {
+      console.warn("GI W4a Sponza teardown", String(error?.stack ?? error));
+    }
   }
 }

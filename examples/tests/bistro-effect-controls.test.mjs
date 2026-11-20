@@ -23,7 +23,7 @@ test("Both example declarations preserve VSM defaults and use independent editin
     filterRadiusTexels: 1.5,
     depthBiasTexels: 8,
     angularBiasTexels: 0.45,
-    dirtyPageBudget: 1287
+    dirtyPageBudget: 64
   };
   assert.deepEqual(VSM_DEMO_PRESET, expected);
   const fields = (panel) =>
@@ -35,7 +35,7 @@ test("Both example declarations preserve VSM defaults and use independent editin
     ["vsm-angular-bias", 0.45],
     ["vsm-coverage", 0.25],
     ["vsm-transition", 0.11],
-    ["vsm-dirty-budget", 1287]
+    ["vsm-dirty-budget", 64]
   ]) {
     assert.equal(a.get(key).value, value);
     assert.equal(b.get(key).value, value);

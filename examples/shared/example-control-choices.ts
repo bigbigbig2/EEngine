@@ -1,5 +1,4 @@
 import { RENDER_DEBUG_VIEW_OPTIONS } from "../../engine/src/debug/RenderDebugView.ts";
-import { SURFEL_GI_DEBUG_VIEWS } from "../../engine/src/render/gi/surfel/SurfelGiSettings.ts";
 import type { ControlSection } from "./example-controls.ts";
 
 /** Populate supported diagnostic choices once, before creating the pane. */
@@ -23,11 +22,6 @@ export function diagnosticChoices(sections: ControlSection[]): ControlSection[] 
           { value: "none", label: "Final shaded" },
           ...available.map((option) => ({ value: option.view, label: option.label }))
         ];
-      } else if (field.key === "gi-debug") {
-        choices = SURFEL_GI_DEBUG_VIEWS.map((view) => ({
-          value: view,
-          label: view === "off" ? "Final shaded" : view.replaceAll("-", " ")
-        }));
       } else if (field.key === "lighting-contribution" && !choices.length) {
         choices = [
           "all",

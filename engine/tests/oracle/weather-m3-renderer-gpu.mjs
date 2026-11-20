@@ -16,7 +16,7 @@ export async function runWeatherM3RendererGpu() {
     fixedExposure: 16,
     ambientOcclusion: { enabled: false },
     screenSpaceReflections: { enabled: false },
-    surfelGi: { enabled: false },
+    globalIllumination: { enabled: false },
     imageTextureKernels: await evaluationImageKernels(),
   });
   const scene = new Scene();
@@ -291,17 +291,11 @@ export async function runWeatherM3RendererGpu() {
       ),
     });
     renderer.devtoolsPort.control.mode("off");
-    renderer.setSurfelGiSettings({
-      enabled: true,
-      capacity: 64,
-      cascades: 1,
-      baseSamples: 1,
-      diagnostics: true,
-    });
+    renderer.setGlobalIlluminationSettings({ enabled: true, profile: "performance" });
     await renderer.prepare(scene);
     await draw(3);
     await capture("cloud-optional-gi");
-    renderer.setSurfelGiSettings({ enabled: false });
+    renderer.setGlobalIlluminationSettings({ enabled: false });
     await draw();
     scene.physical_environment.setSun([0.39036003, 0.8922514, 0.22306285], [1.474, 1.8504, 1.91198]);
     scene.physical_environment.source = "none";

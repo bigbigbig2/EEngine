@@ -530,7 +530,7 @@ const definitions: Record<string, ControlDefinition> = {
     key: "vsm-dirty-budget",
     label: "Dirty page budget",
     kind: "number",
-    value: 1287,
+    value: 64,
     min: 1,
     max: 2048,
     step: 1

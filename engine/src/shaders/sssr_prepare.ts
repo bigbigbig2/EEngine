@@ -1,32 +1,6 @@
 import { SSSR_FRAME_WGSL } from "./sssr_common.js";
 import { SSSR_INDIRECT_LAYOUT_WGSL } from "../render/reflections/SssrAbi.js";
 
-// Native reverse-Z nearest reduction. NPOT coverage is conservative in the
-// normalized grids actually used by traversal; no cross-workgroup spin barrier.
-export function sssrDepthReduceWgsl(raw: boolean): string {
-  return /* wgsl */ `
-@group(0) @binding(0) var source: ${raw ? "texture_depth_2d" : "texture_2d<f32>"};
-@group(0) @binding(1) var output_depth: texture_storage_2d<r32float, write>;
-@compute @workgroup_size(8, 8)
-fn main(@builtin(global_invocation_id) id: vec3u) {
-  let target_size = textureDimensions(output_depth);
-  if (any(id.xy >= target_size)) {
-    return;
-  }
-  let source_size = textureDimensions(source);
-  let first = id.xy * source_size / target_size;
-  let end = ((id.xy + 1u) * source_size + target_size - 1u) / target_size;
-  var nearest = 0.0;
-  for (var y = first.y; y < end.y; y++) {
-    for (var x = first.x; x < end.x; x++) {
-      nearest = max(nearest, textureLoad(source, vec2i(vec2u(x, y)), 0)${raw ? "" : ".x"});
-    }
-  }
-  textureStore(output_depth, vec2i(id.xy), vec4f(nearest));
-}
-`;
-}
-
 // AMD MIT: prepare_blue_noise_texture.h::SampleRandomNumber/Vector2D.
 export const SSSR_BLUE_NOISE_WGSL = /* wgsl */ `
 ${SSSR_FRAME_WGSL}

@@ -8,18 +8,12 @@ import {
 } from "./NativeMaterialBindings.js";
 
 const giGraphs = new WeakMap<CompiledAppearanceGraph, CompiledAppearanceGraph>();
-const surfaceGiGraphs = new WeakMap<CompiledAppearanceGraph, CompiledAppearanceGraph>();
-const maskedSurfaceGiGraphs = new WeakMap<CompiledAppearanceGraph, CompiledAppearanceGraph>();
 const maskedGiGraphs = new WeakMap<CompiledAppearanceGraph, CompiledAppearanceGraph>();
 
-/** Diffuse GI projection, not the older normal/coat/emission query product.
- * Actual ancestors of baseColor/metallic remain live, including texture UV code. */
-export function nativeMaterialGiProgram(
-  graph: CompiledAppearanceGraph,
-  mask = false,
-  surface = false
-): CompiledAppearanceGraph {
-  const cache = surface ? (mask ? maskedSurfaceGiGraphs : surfaceGiGraphs) : mask ? maskedGiGraphs : giGraphs;
+/** World voxel material projection: diffuse albedo, emission, tangent normal
+ * and (MASK) alpha. Actual ancestors remain live, including texture UV code. */
+export function nativeMaterialGiProgram(graph: CompiledAppearanceGraph, mask = false): CompiledAppearanceGraph {
+  const cache = mask ? maskedGiGraphs : giGraphs;
   const existing = cache.get(graph);
   if (existing !== undefined) {
     return existing;
@@ -28,7 +22,9 @@ export function nativeMaterialGiProgram(
   for (const name of [
     "baseColor",
     "metallic",
-    ...(surface ? ["emissive", "normalTS", "normalTSValidity"] : []),
+    "emissive",
+    "normalTS",
+    "normalTSValidity",
     ...(mask ? ["alpha"] : [])
   ]) {
     const value = graph.outputs[name];
@@ -41,16 +37,12 @@ export function nativeMaterialGiProgram(
   return selected;
 }
 
-export function createNativeGiBindings(
-  source: NativeMaterialBindingSource,
-  mask = false,
-  surface = false
-): NativeMaterialBindings {
-  const graph = nativeMaterialGiProgram(source.graph, mask, surface);
+export function createNativeGiBindings(source: NativeMaterialBindingSource, mask = false): NativeMaterialBindings {
+  const graph = nativeMaterialGiProgram(source.graph, mask);
   return createNativeMaterialBindings({ ...source, graph, program: lowerNativeMaterial(graph) });
 }
 
-/** Returns albedo, not albedo/pi. The Surfel cache already stores E/pi. */
+/** Returns albedo, not albedo/pi. The GI world stores incident irradiance / pi. */
 export function nativeGiMaterialEvaluationWgsl(program: NativeMaterialProgram): string {
   const base = program.outputs.baseColor;
   const metallic = program.outputs.metallic;

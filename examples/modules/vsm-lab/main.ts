@@ -209,7 +209,7 @@ function conditions() {
           admission: renderer.frameAdmissionProfile,
           ao: renderer.ambientOcclusionSettings,
           reflections: renderer.screenSpaceReflectionsSettings,
-          gi: renderer.surfelGiSettings,
+          gi: renderer.globalIlluminationSettings,
           bloom: renderer.bloom_enabled,
           debug: renderer.render_debug_view
         }

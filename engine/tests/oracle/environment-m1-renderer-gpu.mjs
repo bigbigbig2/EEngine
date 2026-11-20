@@ -18,7 +18,7 @@ export async function runEnvironmentM1RendererGpu() {
     fixedExposure: 1,
     ambientOcclusion: { enabled: false },
     screenSpaceReflections: { enabled: false },
-    surfelGi: { enabled: false }
+    globalIllumination: { enabled: false }
   });
   const scene = new Scene();
   const errors = [],

@@ -36,29 +36,22 @@ export const PANEL = {
       ]
     },
     {
-      title: "Surfel GI",
+      title: "GI",
       expanded: false,
       controls: [
-        { key: "gi", label: "Surfel GI", kind: "boolean", value: true },
-        { key: "gi-multi-bounce", label: "Multi-bounce", kind: "boolean", value: true },
+        { key: "gi", label: "GI", kind: "boolean", value: true },
         {
-          key: "gi-debug",
-          label: "GI view",
+          key: "gi-profile",
+          label: "GI profile",
           kind: "select",
           choices: [
-            { value: "off", label: "Final shaded" },
-            { value: "irradiance", label: "Irradiance" },
-            { value: "availability", label: "Coverage / availability" },
-            { value: "variance", label: "MSME variance" },
-            { value: "inconsistency", label: "MSME inconsistency" },
-            { value: "radial-depth", label: "Radial depth" },
-            { value: "resolve-count", label: "Resolve surfel count" }
+            { value: "performance", label: "Performance (half-resolution D)" },
+            { value: "quality", label: "Quality (comparison only)" }
           ],
-          value: "off"
+          value: "performance"
         },
         { key: "gi-compare-direct", label: "仅直射光", kind: "action" },
         { key: "gi-compare-final", label: "完整光照", kind: "action" },
-        { key: "gi-compare-indirect", label: "间接光视图", kind: "action" },
         { key: "display-exposure", label: "显示曝光", kind: "number", value: 1, min: -2, max: 3, step: 0.25 },
         { key: "restore-bistro", label: "Restore Bistro (GI off)", kind: "action" },
         { key: "restore-integrated", label: "Restore Integrated", kind: "action" }

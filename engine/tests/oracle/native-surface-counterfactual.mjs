@@ -14,7 +14,7 @@ export async function createNativeSurfaceCounterfactual(renderer, scene) {
         unlit: snapshot.unlit[index], reactive: true, finalPixel: true,
         physicalSun: !snapshot.unlit[index], clouds: snapshot.clouds,
         localLights: snapshot.localLights, ambientOcclusion: snapshot.ambientOcclusion,
-        reflections: snapshot.reflections, surfelGi: snapshot.surfelGiEnabled,
+        reflections: snapshot.reflections, globalIllumination: snapshot.giEnabled,
         vsmFilter: snapshot.vsmFilter, diagnostic: snapshot.surfaceDiagnostic
       });
       descriptor.groups[0].push({ binding: 3, visibility: 4, buffer: { type: "uniform" } });

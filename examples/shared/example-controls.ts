@@ -62,7 +62,7 @@ export class ExampleControls {
         if (/^ssr/.test(field.key) && !field.key.includes("debug"))
           Object.assign(location, { directory: "渲染效果", title: "SSSR" });
         if (/^gi/.test(field.key) && !field.key.includes("debug"))
-          Object.assign(location, { directory: "渲染效果", title: "Surfel GI" });
+          Object.assign(location, { directory: "渲染效果", title: "GI" });
         // Scene callbacks keep their typed semantic keys; shared modules own UI.
         if (isSharedModuleField(field.key)) continue;
         const folder = this.panel.group(location.directory, location.title);

@@ -25,7 +25,7 @@ export async function runTransparencyM2RendererGpu() {
     fixedExposure: 1,
     ambientOcclusion: { enabled: false },
     screenSpaceReflections: { enabled: false },
-    surfelGi: { enabled: false },
+    globalIllumination: { enabled: false },
     imageTextureKernels: await evaluationImageKernels(),
   });
   const scene = new Scene();

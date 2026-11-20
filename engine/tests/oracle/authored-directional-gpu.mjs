@@ -13,7 +13,7 @@ import { decodeFloat16 } from "../../.test-dist/core/Float16.js";
 export async function runAuthoredDirectionalGpu() {
   const renderer = new Renderer({ autoExposure: false, fixedExposure: 1,
     enableVsm: false, enablePhysicalEnvironment: false, ambientOcclusion: { enabled: false },
-    screenSpaceReflections: { enabled: false }, surfelGi: { enabled: false } });
+    screenSpaceReflections: { enabled: false }, globalIllumination: { enabled: false } });
   const scene = new Scene(), material = new StandardMaterial(), camera = new PerspectiveCamera();
   const light = new DirectionalLight();
   light.position.set(0, 0, 4); light.lookAt({ x: 0, y: 0, z: 0 }); light.casts_shadow = false;

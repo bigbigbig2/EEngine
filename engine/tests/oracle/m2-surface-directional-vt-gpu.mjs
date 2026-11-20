@@ -234,7 +234,7 @@ export async function runM2SurfaceDirectionalVtGpu(harnessDevice) {
     enablePhysicalEnvironment: true,
     ambientOcclusion: { enabled: true },
     screenSpaceReflections: { enabled: true },
-    surfelGi: { enabled: false },
+    globalIllumination: { enabled: false },
     autoExposure: false,
     fixedExposure: 1.0,
     requiredLimits: { maxStorageBuffersPerShaderStage: 16 }

@@ -790,7 +790,7 @@ export async function runNativeSurfaceProductionGpuOracle(
         );
       }
       // Inline WorldRay source/material/unknown/fence behavior now belongs to
-      // surfel-gi-inline; this raster oracle retains full query-page streaming.
+      // the GI world oracles; this raster oracle retains full query-page streaming.
       await tick();
     }
     const initialization = renderer.initializationEvidence(scene);

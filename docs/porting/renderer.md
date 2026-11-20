@@ -12,8 +12,10 @@ verifies:
     - engine/src/render/reflections/SssrRuntime.ts
     - engine/src/render/ao/XeGtaoMainPass.ts
     - engine/src/render/environment/PhysicalEnvironmentRuntime.ts
-    - engine/src/render/gi/surfel/SurfelGiRenderer.ts
-    - engine/src/render/gi/v3/GiView.ts
+    - engine/src/render/gi/v3/GiVoxelWorld.ts
+    - engine/src/shaders/gi_trace.ts
+    - engine/src/shaders/gi_screen.ts
+    - engine/src/shaders/gi_voxel-LICENSE.txt
 ---
 
 # Renderer 与效果：现役开源来源与许可账本
@@ -80,14 +82,14 @@ verifies:
 
 ---
 
-## 6. 全局光照（生产 Surfel V2 与隔离 GI V3）
+## 6. 全局光照（生产方案 S，W5 起）
 
-随包许可：`engine/src/render/assets/surfel-gi/{LICENSE.webgiya.txt, NOTICE.txt, source.json}`、`engine/src/shaders/gi_voxel-LICENSE.txt`。
+随包许可：`engine/src/shaders/gi_voxel-LICENSE.txt`（Solstice MIT）。WebGIYA 的 `engine/src/render/assets/surfel-gi/{LICENSE.webgiya.txt, NOTICE.txt, source.json, blue-noise-rgba8.bin}` 随 Surfel GI V2 在 W5 删除。
 
 | 上游来源 / Revision / License | 源参考文件与函数 | 本地 Owner → 产品 → 消费者 | 采用状态与边界 |
 | :--- | :--- | :--- | :--- |
-| WebGIYA / Surfel GI 参考（见 `engine/src/render/assets/surfel-gi/source.json`）· `MIT` | Surfel 级联网格、MSME/Guiding 积分与 Resolve | **生产现役**：`SurfelGiRenderer` + `WorldRayScene` → `NativeSurface` | 当前生产默认漫反射 GI，待 GI V3 重构达标后原子替换 |
-| RadeonRays `c8890b96b1f976bedd2cd280cc170dff5d655e0a` · `MIT` | `intersector_common.hlsl` 三角形求交 | `world_ray_intersection.ts::triangle_hit` | 复用于 `WorldRayScene` 与 GI V3 精确求交 |
-| [SamG-Coder/solstice](https://github.com/SamG-Coder/solstice/tree/7f12a9e7e22088c67099092ba39b46b3bca509d1) `7f12a9e7e22088c67099092ba39b46b3bca509d1` · `MIT` | `gi/{voxelize, voxel_light, probe_common, screen_trace, probe_project, probe_integrate}.wgsl` | **隔离实验（未切生产）**：`GiVoxelStore`、`GiRadianceSolver`、`GiView` (`gi_screen.ts`) | 仅隔离验证通过，M6 冻结；`GiVoxelStore` 拟在后续架构重建中替换，SH/Screen-Trace/Radiance 数学核计划保留 |
-| [mmp/pbrt-v4](https://github.com/mmp/pbrt-v4/tree/b4ce9687e6c695f5582997c61b0c66cf064bdb4a) `b4ce9687e6c695f5582997c61b0c66cf064bdb4a` · `Apache-2.0` | `media.h::DDAMajorantIterator`、`ray.h::OffsetRayOrigin` | `gi_hybrid_query.ts`、`GiQueryAbi::gi_query_offset` | 数学参考（独立 WGSL 表达） |
+| [SamG-Coder/solstice](https://github.com/SamG-Coder/solstice/tree/7f12a9e7e22088c67099092ba39b46b3bca509d1) `7f12a9e7e22088c67099092ba39b46b3bca509d1` · `MIT` | `gi/voxelize.wgsl::{voxelize_triangle, clip_span}`、`gi/voxel_light.wgsl`（Lambert/cosine 估计）、`math.wgsl`（PCG、R2、Duff 基、cosine 采样）、`gi/{probe_common, probe_project, probe_integrate, screen_trace}.wgsl` | **生产现役（W5）**：`gi_voxel_build.ts::{clip_span, scan_triangle}` → `GiVoxelWorld` 占用/材质；`gi_world_lighting.ts::{gi_cosine}` 与 `GiV3Abi::gi_pcg` → `GiWorldLighting`；`gi_screen.ts`（probe SH9 投影/积分、NearestDepth 层级屏幕追踪）→ `GiScreen` → FrameProgram `indirect-diffuse` → `NativeSurface` | **忠实移植 · 已采用**（覆盖扫描与采样数学：`gi-v3-voxel` CPU SAT、`gi-v3-lighting` 能量闭环；屏幕端：`gi-v3-screen` 完整 Sponza 生产 GI 支撑率/收敛/180° 转身）；W4b 从 `a2a1afe5` 取回 M5 probe/screen_trace 数学并改为 1/4 分摊 |
+| AMD FidelityFX Brixelizer（`MIT`，见 FidelityFX SDK v1.1.4 `c6efa6bf`）、UE5 Lumen 公开资料（仅文档，不移植代码） | 稀疏距离场 brick、全局距离场 + voxel lighting + screen probe 组合 | `GiVoxelWorld`（brick 槽 + r8 距离）、`gi_trace.ts`、`GiWorldLighting`、`GiScreen` | **参考架构**：本地实现 8³ 盒距离可分离 min-plus 变换、Amanatides–Woo 占用 DDA 与 clipmap 只升不降的层规则 |
+| ~~WebGIYA / Surfel GI 参考~~ · `MIT` | Surfel 级联网格、MSME/Guiding 积分与 Resolve | ~~`SurfelGiRenderer` + `WorldRayScene`~~ | **已退役（W5，2026-11-20）**：随 Surfel GI V2 整体删除，追溯见 Git `a2a1afe5` |
+| ~~RadeonRays `c8890b96`~~ · `MIT` | `intersector_common.hlsl` 三角形求交 | ~~`world_ray_intersection.ts::triangle_hit`~~ | **已退役（W5）**：唯一消费者 `WorldRayScene`/`WorldRayBvh` 随 Surfel V2 删除；方案 S 不做三角形精确求交 |
 | Tweakpane（MIT） | 示例参数调试面板 UI | `examples/shared/debug-panel.ts` | 仅用于 `examples/`，不进入 `engine/` 核心包 |

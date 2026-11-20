@@ -285,7 +285,7 @@ async function start(): Promise<void> {
     renderScale: 1,
     ambientOcclusion: { enabled: false },
     screenSpaceReflections: SSSR_KITCHEN_PRESET,
-    surfelGi: { enabled: false }
+    globalIllumination: { enabled: false }
   });
   initializing = loader.initialize(renderer, { context }).then(() => {
     initialized = true;

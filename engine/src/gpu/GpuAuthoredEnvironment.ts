@@ -404,7 +404,7 @@ export class GpuAuthoredEnvironment {
         this.pending = null;
         this.pendingCommand = null;
         // Upload and pre-atlas products retire at completion. The unfiltered
-        // radiance pyramid remains a real Surfel GI publication.
+        // radiance pyramid remains a real GI capture publication.
         const releaseScratch = () => this.releaseAllocations(candidate, candidate.scratch);
         void command.gpuDone.then(releaseScratch, releaseScratch);
         if (previous) {

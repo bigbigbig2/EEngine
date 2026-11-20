@@ -16,10 +16,14 @@ import type {
 import type { ResourceAccounting } from "../../../gpu/ResourceAccounting.js";
 import { GiWorldDemand } from "./GiWorldDemand.js";
 import { GiBrickPoolSnapshot } from "./GiBrickPool.js";
-import { giSourceCatalog } from "./GiSourceCatalog.js";
-import { GiVoxelStore, type GiVoxelCapacity } from "./GiVoxelStore.js";
-import { GiHybridQuery } from "./GiHybridQuery.js";
-import { GiRadianceSolver, type GiRadianceLighting } from "./GiRadianceSolver.js";
+import { GiVoxelWorld, type GiVoxelBuildTiming } from "./GiVoxelWorld.js";
+import {
+  GiWorldLighting,
+  sameGiLightingCapture,
+  type GiWorldLightingCapture,
+  type GiWorldLightingFrame,
+  type GiWorldLightingPolicy,
+} from "./GiWorldLighting.js";
 import type { WorldRayMaterialSource } from "../../rayquery/WorldRayMaterial.js";
 import { giV3Settings, type GiV3Settings } from "./GiV3Settings.js";
 
@@ -51,9 +55,12 @@ export interface GiWorldFrame {
   readonly rebuilt: boolean;
 }
 
-/** Scene/device-scoped source and geometry owner. Never submits or uses current
- * GPU readback for work control. Stable frames reuse immutable windows; delayed
- * flags only release pins. The production GI owner switches only in M6. */
+/** Scene/device-scoped source, world store and world lighting owner (scheme S).
+ * Never submits or uses current GPU readback for work control; delayed fenced
+ * metadata only stops idle cold builds and releases source pins. The production
+ * GI owner switches only in W5. Command order per frame: prepare (M1 source
+ * directory) -> prepareGeometry (bind + bounded cold build) -> prepareLighting
+ * (four fixed world passes) -> screen consumers of the world trace product. */
 export class GiWorld {
   readonly demand: GiWorldDemand;
   readonly settings: GiV3Settings;
@@ -75,132 +82,12 @@ export class GiWorld {
   } | null = null;
   private readonly retired = new Set<GiBrickPoolSnapshot>();
   private readonly retiredCaptures = new Set<DemandCapture>();
-  private readonly geometry = new Map<number, GiVoxelStore>();
-  private readonly retainedGeometry = new Set<GiVoxelStore>();
-  private readonly retiredGeometry = new Set<GiVoxelStore>();
-  private geometrySource: GiBrickPoolSnapshot | null = null;
+  private store: GiVoxelWorld | null = null;
+  private storeCreation: Promise<GiVoxelWorld> | null = null;
   private geometryPending: GPUCommandContext | null = null;
-  private geometrySealing = false;
-  private query: GiHybridQuery | null = null;
-  private queryPending: GPUCommandContext | null = null;
-  private readonly retiredQueries = new Set<GiHybridQuery>();
-  private radiance: GiRadianceSolver | null = null;
-  private readonly retiredRadiance = new Set<GiRadianceSolver>();
-  private radiancePreparing = false;
-  private radianceCommand: GPUCommandContext | null = null;
-  private radianceCandidate: GiRadianceSolver | null = null;
-
-  /** Changes coalesce at a complete seeded sweep boundary. Existing epochs stay
-   * explicitly captured; consumers compare capture epochs with current lighting. */
-  async prepareRadiance(
-    command: GPUCommandContext,
-    lighting: GiRadianceLighting,
-    maximumBytes: number,
-    batchCapacity = 256,
-  ): Promise<GiRadianceSolver> {
-    this.assertLive(command);
-    if (batchCapacity * 3 > this.settings.worldRayBatchCapacity ||
-        batchCapacity > this.settings.surfaceUpdatesPerFrame) {
-      throw new RangeError("GI radiance chunk exceeds the admitted ray or per-frame surface budget");
-    }
-    if (this.radianceCommand === command) {
-      const prepared = this.radianceCandidate ?? this.radiance;
-      if (prepared !== null) {
-        return prepared;
-      }
-    }
-    if (this.radiancePreparing || this.radianceCommand !== null) {
-      throw new Error("GI radiance permits one submitted world update");
-    }
-    this.radiancePreparing = true;
-    try {
-      const query = await this.prepareQuery(command);
-      let solver = this.radiance;
-      const changed =
-        solver !== null &&
-        (solver.lighting.lightEpoch !== lighting.lightEpoch ||
-          solver.lighting.environmentEpoch !== lighting.environmentEpoch ||
-          solver.lightRevision !== lighting.lights.publicationRevision);
-      if (
-        solver === null ||
-        solver.query !== query ||
-        !solver.valid ||
-        (changed && solver.completedSweeps >= 2 && solver.atSweepBoundary)
-      ) {
-        if (this.allocatedBytes + maximumBytes > this.settings.maxWorldBytes) {
-          throw new RangeError("GI radiance active/candidate/retired world admission rejected");
-        }
-        solver = await GiRadianceSolver.create({
-          query,
-          lighting,
-          settings: {
-            maximumBytes,
-            batchCapacity,
-            surfaceUpdatesPerFrame: this.settings.surfaceUpdatesPerFrame,
-            querySteps: 64,
-            queryRounds: 16,
-            deviceEpoch: this.deviceEpoch,
-            originEpoch: 1,
-          },
-          accounting: this.accounting,
-        });
-        try {
-          this.assertLive(command);
-        } catch (error) {
-          void solver.retire();
-          throw error;
-        }
-        const candidate = solver;
-        this.radianceCandidate = candidate;
-        command.observeSubmission({
-          submitted: () => {
-            this.retireRadiance();
-            this.radiance = candidate;
-            this.radianceCandidate = null;
-          },
-          aborted: () => {
-            this.radianceCandidate = null;
-            void candidate.retire();
-          },
-          failed: () => {
-            this.radianceCandidate = null;
-            void candidate.retire();
-          },
-        });
-      }
-      this.radianceCommand = command;
-      solver.encode(command);
-      command.observeSubmission({
-        submitted: () => {
-          this.radianceCommand = null;
-        },
-        aborted: () => {
-          this.radianceCommand = null;
-        },
-        failed: () => {
-          this.radianceCommand = null;
-        },
-      });
-      return solver;
-    } catch (error) {
-      this.radianceCommand = null;
-      if (!command.closed) {
-        command.abort(error);
-      }
-      throw error;
-    } finally {
-      this.radiancePreparing = false;
-    }
-  }
-
-  private retireRadiance(): void {
-    const solver = this.radiance;
-    if (solver !== null) {
-      this.radiance = null;
-      this.retiredRadiance.add(solver);
-      void solver.retire().then(() => this.retiredRadiance.delete(solver));
-    }
-  }
+  private lighting: GiWorldLighting | null = null;
+  private lightingPending: GPUCommandContext | null = null;
+  private readonly retiredLighting = new Set<GiWorldLighting>();
 
   constructor(
     private readonly device: GPUDevice,
@@ -213,32 +100,45 @@ export class GiWorld {
     void device.lost.then(() => this.retire());
   }
 
-  setView(view: object, camera: readonly [number, number, number]): void {
-    this.assertLive();
-    if (
+  /** The persistent world store (trace product), once a geometry frame created it. */
+  get world(): GiVoxelWorld | null {
+    return this.store;
+  }
+
+  get worldLighting(): GiWorldLighting | null {
+    return this.lighting;
+  }
+
+  private get busy(): boolean {
+    return (
       this.preparing ||
       this.pending !== null ||
       this.geometryPending !== null ||
-      this.geometrySealing ||
-      this.queryPending !== null ||
-      this.radiancePreparing ||
-      this.radianceCommand !== null
-    ) {
+      this.lightingPending !== null
+    );
+  }
+
+  /** True when {@link sealGeometry} is legal now: no outstanding command
+   * (including a frame command that is encoding lighting) and the bound store
+   * carries the current snapshot generation. Asynchronous callers check this
+   * instead of racing frame encoding; sealing later is always safe. */
+  get sealable(): boolean {
+    const snapshot = this.current;
+    const store = this.store;
+    return !this.stopped && this.failure === undefined && snapshot !== null && store !== null && !this.busy &&
+      store.boundGeneration === snapshot.generation;
+  }
+
+  setView(view: object, camera: readonly [number, number, number]): void {
+    this.assertLive();
+    if (this.busy) {
       throw new Error("GI View demand changes require a frame boundary");
     }
     this.demand.setView(view, camera);
   }
 
   releaseView(view: object): void {
-    if (
-      this.preparing ||
-      this.pending !== null ||
-      this.geometryPending !== null ||
-      this.geometrySealing ||
-      this.queryPending !== null ||
-      this.radiancePreparing ||
-      this.radianceCommand !== null
-    ) {
+    if (this.busy) {
       throw new Error("GI View release requires a frame boundary");
     }
     this.demand.releaseView(view);
@@ -292,268 +192,276 @@ export class GiWorld {
     }
   }
 
+  private readonly retirements = new Set<Promise<void>>();
+
+  private track(retirement: Promise<void>): void {
+    this.retirements.add(retirement);
+    void retirement.then(
+      () => this.retirements.delete(retirement),
+      () => this.retirements.delete(retirement)
+    );
+  }
+
   private retireSnapshot(snapshot: GiBrickPoolSnapshot | null): void {
     if (snapshot === null) {
       return;
     }
     this.retired.add(snapshot);
-    void snapshot.retire().then(() => this.retired.delete(snapshot));
+    this.track(
+      snapshot.retire().then(() => {
+        this.retired.delete(snapshot);
+        this.store?.forget(snapshot);
+      })
+    );
   }
 
-  /** Cold bounded geometry window. The complete directory remains addressable;
-   * unscheduled windows stay source-ready/dirty, never geometry-valid. */
+  private async ensureStore(): Promise<GiVoxelWorld> {
+    if (this.store !== null) {
+      return this.store;
+    }
+    if (this.storeCreation === null) {
+      // The persistent store is admitted together with the live source owners.
+      const creation = GiVoxelWorld.create(this.device, this.settings, this.accounting);
+      this.storeCreation = creation;
+      void creation.then(
+        (store) => {
+          if (this.stopped) {
+            void store.retire();
+          } else {
+            this.store = store;
+          }
+          this.storeCreation = null;
+        },
+        () => {
+          this.storeCreation = null;
+        },
+      );
+    }
+    const store = await this.storeCreation;
+    if (this.stopped) {
+      throw new Error("GI World retired during world store creation");
+    }
+    this.store = store;
+    return store;
+  }
+
+  /**
+   * Bind the submitted current source directory to the persistent world store and
+   * encode one bounded cold build batch while the delayed backlog is unknown or
+   * non-zero. A stable world encodes no build pass at all.
+   */
   async prepareGeometry(input: {
     command: GPUCommandContext;
-    snapshot: GiBrickPoolSnapshot;
     materials: readonly WorldRayMaterialSource[];
-    capacity: GiVoxelCapacity;
     feedback?: GPUBuffer;
-  }): Promise<GiVoxelStore> {
-    this.assertLive(input.command);
-    if (
-      this.geometryPending !== null ||
-      this.geometrySealing ||
-      this.queryPending !== null ||
-      this.radiancePreparing ||
-      this.radianceCommand !== null
-    ) {
-      throw new Error("GI geometry candidate or source seal is already pending");
+    timing?: GiVoxelBuildTiming;
+  }): Promise<GiVoxelWorld> {
+    const { command } = input;
+    this.assertLive(command);
+    if (this.geometryPending !== null || this.lightingPending !== null) {
+      throw new Error("GI geometry batch is already pending");
     }
-    if (this.preparing || this.pending !== null || input.snapshot !== this.current || !input.snapshot.valid) {
+    const snapshot = this.current;
+    if (this.preparing || this.pending !== null || snapshot === null || !snapshot.valid) {
       throw new Error("GI geometry requires the submitted current source directory");
     }
-    if ((input.capacity.brickCount ?? input.snapshot.bricks.length) > this.settings.pendingBrickCapacity) {
-      throw new RangeError("GI geometry window exceeds the admitted pending brick batch");
-    }
-    const begin = input.capacity.brickBegin ?? 0;
-    if (this.geometrySource === input.snapshot) {
-      const stable = this.geometry.get(begin);
-      if (
-        stable !== undefined &&
-        stable.valid &&
-        stable.capacity.fragmentCapacity === input.capacity.fragmentCapacity &&
-        stable.capacity.attachmentCapacity === input.capacity.attachmentCapacity &&
-        stable.brickCount === (input.capacity.brickCount ?? input.snapshot.bricks.length)
-      ) {
-        stable.observeUse(input.command);
-        return stable;
-      }
-    }
-    if (this.allocatedBytes + input.capacity.maximumBytes > this.settings.maxWorldBytes) {
-      throw new RangeError("GI geometry candidate plus active/retired world exceeds admission");
-    }
-    this.geometryPending = input.command;
-    let candidate: GiVoxelStore | undefined;
+    this.geometryPending = command;
     try {
-      candidate = await GiVoxelStore.create({
-        ...input,
-        source: input.snapshot,
-        accounting: this.accounting,
-      });
-      this.assertLive(input.command);
-      if (input.snapshot !== this.current) {
+      const store = await this.ensureStore();
+      this.assertLive(command);
+      if (snapshot !== this.current) {
         throw new Error("GI source changed during geometry preparation");
       }
-      candidate.encode(input.command);
-      const prepared = candidate;
-      input.command.observeSubmission({
+      const rebound = await store.bindSnapshot(command, snapshot);
+      if (rebound || store.buildBacklog !== 0) {
+        await store.encodeBuild({
+          command,
+          snapshot,
+          materials: input.materials,
+          feedback: input.feedback,
+          timing: input.timing,
+        });
+      } else {
+        store.observe(command);
+        snapshot.observeUse(command);
+      }
+      command.observeSubmission({
         submitted: () => {
           this.geometryPending = null;
-          this.retireQuery();
-          if (this.geometrySource !== input.snapshot) {
-            for (const store of this.geometry.values()) {
-              this.retireGeometry(store);
-            }
-            this.geometry.clear();
-            this.geometrySource = input.snapshot;
-          }
-          const old = this.geometry.get(begin);
-          if (old !== undefined) {
-            this.retireGeometry(old);
-          }
-          this.geometry.set(begin, prepared);
-          if (this.stopped) {
-            this.retireGeometry(prepared);
-            this.geometry.delete(begin);
-          }
         },
         aborted: () => {
           this.geometryPending = null;
-          this.retireGeometry(prepared);
         },
         failed: (error) => {
           this.geometryPending = null;
           this.failure = error;
-          this.retireGeometry(prepared);
         },
       });
-      return candidate;
+      return store;
     } catch (error) {
       this.geometryPending = null;
-      if (candidate !== undefined) {
-        this.retireGeometry(candidate);
+      if (!command.closed) {
+        command.abort(error);
       }
       throw error;
     }
   }
 
-  private retireGeometry(store: GiVoxelStore): void {
-    this.retiredGeometry.add(store);
-    void store.retire().then(() => this.retiredGeometry.delete(store));
-  }
-
-  /** Freeze the submitted sparse directory and its exact windows once. Each
-   * world or screen batch then captures its own lighting/camera epoch. */
-  async prepareQuery(
+  /**
+   * Four fixed world lighting passes. A new owner is created only when the
+   * captured light database, environment or physical sky identity changes; epoch
+   * changes restart statistics in place.
+   */
+  async prepareLighting(
     command: GPUCommandContext,
-    maximumBytes = this.settings.maxWorldBytes - this.allocatedBytes,
-  ): Promise<GiHybridQuery> {
+    lighting: GiWorldLightingCapture,
+    frame: GiWorldLightingFrame,
+    policy?: Partial<GiWorldLightingPolicy>,
+  ): Promise<GiWorldLighting> {
     this.assertLive(command);
+    const store = this.store;
     if (
-      this.queryPending !== null ||
+      store === null ||
+      this.lightingPending !== null ||
       this.preparing ||
-      this.pending !== null ||
-      this.geometryPending !== null ||
-      this.geometrySealing ||
-      this.current === null ||
-      this.currentViews !== this.demand.version
+      (this.pending !== null && this.pending !== command) ||
+      (this.geometryPending !== null && this.geometryPending !== command)
     ) {
-      throw new Error("GI query requires the submitted current World geometry domain");
+      throw new Error("GI world lighting requires the bound world store at a frame boundary");
     }
-    if (this.query?.valid) {
-      this.query.observeUse(command);
-      return this.query;
-    }
-    if (this.allocatedBytes + maximumBytes > this.settings.maxWorldBytes) {
-      throw new RangeError("GI query candidate and existing world exceed owner admission");
-    }
-    const source = this.current;
-    this.queryPending = command;
-    let candidate: GiHybridQuery | undefined;
+    this.lightingPending = command;
     try {
-      candidate = await GiHybridQuery.create({
-        source,
-        windows:
-          this.geometrySource === source
-            ? [...this.geometry].map(([begin, store]) => ({ begin, store }))
-            : [],
-        maximumBytes,
-        baseVoxelSize: this.settings.baseVoxelSize,
-        diagnostics: this.settings.diagnostics,
-        accounting: this.accounting,
-        availableBatchBytes: () =>
-          this.settings.maxWorldBytes -
-          this.allocatedBytes -
-          (candidate !== undefined && this.query !== candidate && !this.retiredQueries.has(candidate)
-            ? candidate.allocatedBytes
-            : 0),
-      });
-      this.assertLive(command);
-      if (source !== this.current || this.currentViews !== this.demand.version) {
-        throw new Error("GI World demand changed during query preparation");
+      let owner = this.lighting;
+      const same =
+        owner !== null &&
+        owner.valid &&
+        owner.world === store &&
+        owner.lighting.lights === lighting.lights &&
+        owner.lighting.environment === lighting.environment &&
+        owner.lighting.physical === lighting.physical;
+      if (!same) {
+        const candidate = await GiWorldLighting.create({ world: store, lighting, policy, accounting: this.accounting });
+        this.assertLive(command);
+        const previous = owner;
+        owner = candidate;
+        command.observeSubmission({
+          submitted: () => {
+            if (previous !== null) {
+              this.retireLighting(previous);
+            }
+            this.lighting = candidate;
+          },
+          aborted: () => {
+            this.retireLighting(candidate);
+          },
+          failed: () => {
+            this.retireLighting(candidate);
+          },
+        });
+      } else {
+        // Same captured resources: epochs and sun are per-frame scalars.
+        owner!.updateScalars(lighting);
       }
-      candidate.encode(command);
-      const prepared = candidate;
+      owner!.encode(command, frame);
       command.observeSubmission({
         submitted: () => {
-          this.queryPending = null;
-          this.retireQuery();
-          this.query = prepared;
+          this.lightingPending = null;
         },
         aborted: () => {
-          this.queryPending = null;
-          this.retireQuery(prepared);
+          this.lightingPending = null;
         },
-        failed: () => {
-          this.queryPending = null;
-          this.retireQuery(prepared);
+        failed: (error) => {
+          this.lightingPending = null;
+          this.failure = error;
         },
       });
-      return candidate;
+      return owner!;
     } catch (error) {
-      this.queryPending = null;
-      if (candidate !== undefined) {
-        this.retireQuery(candidate);
+      this.lightingPending = null;
+      if (!command.closed) {
+        command.abort(error);
       }
       throw error;
     }
   }
 
-  private retireQuery(query = this.query): void {
-    if (query === null) {
-      return;
+  /**
+   * Production lighting owner for frame-encoded updates. A new owner is created
+   * (without any command) only when the captured light database, environment or
+   * physical sky identity changes; it replaces the previous owner at once and the
+   * previous owner retires after its last observed fence. Cold world preparation
+   * may run concurrently in a trailing frame transaction.
+   */
+  async ensureLighting(
+    lighting: GiWorldLightingCapture,
+    policy?: Partial<GiWorldLightingPolicy>,
+  ): Promise<GiWorldLighting> {
+    this.assertLive();
+    const store = this.store;
+    if (store === null || !store.ready) {
+      throw new Error("GI world lighting requires an initialized world store");
     }
-    if (this.query === query) {
-      if (this.radiance?.query === query) {
-        this.retireRadiance();
-      }
-      this.query = null;
+    const owner = this.lighting;
+    if (owner !== null && owner.valid && owner.world === store && sameGiLightingCapture(owner.lighting, lighting)) {
+      return owner;
     }
-    this.retiredQueries.add(query);
-    void query.retire().then(() => this.retiredQueries.delete(query));
+    const candidate = await GiWorldLighting.create({ world: store, lighting, policy, accounting: this.accounting });
+    if (this.stopped || this.store !== store) {
+      void candidate.retire();
+      throw new Error("GI World retired during lighting preparation");
+    }
+    const previous = this.lighting;
+    this.lighting = candidate;
+    if (previous !== null) {
+      this.retireLighting(previous);
+    }
+    return candidate;
   }
 
-  /** Call after the full immutable source generation has geometry windows.
-   * Only completed GPU flags release ordinary pages. Exact pages stay pinned,
-   * including pages shared by ordinary and exception clusters. */
-  sealGeometry(command: GPUCommandContext): Promise<boolean> {
+  /** True when the current lighting owner was created for exactly this capture. */
+  lightingMatches(lighting: GiWorldLightingCapture): boolean {
+    const owner = this.lighting;
+    return owner !== null && owner.valid && owner.world === this.store && sameGiLightingCapture(owner.lighting, lighting);
+  }
+
+  /** Four fixed world lighting passes encoded into a frame command. Synchronous;
+   * independent of any trailing world preparation transaction. */
+  encodeLighting(command: GPUCommandContext, lighting: GiWorldLightingCapture, frame: GiWorldLightingFrame): GiWorldLighting {
     this.assertLive(command);
-    const source = this.geometrySource;
-    if (
-      source === null ||
-      source !== this.current ||
-      this.geometryPending !== null ||
-      this.geometrySealing ||
-      this.queryPending !== null ||
-      this.radiancePreparing ||
-      this.radianceCommand !== null
-    ) {
-      throw new Error("GI source sealing requires a stable geometry generation");
+    const store = this.store;
+    const owner = this.lighting;
+    if (store === null || !store.ready || owner === null || !owner.valid || owner.world !== store) {
+      throw new Error("GI world lighting requires a live lighting owner of the bound world store");
     }
-    const stores = [...this.geometry.entries()].sort((a, b) => a[0] - b[0]);
-    let cursor = 0;
-    for (const [begin, store] of stores) {
-      if (store.hasQueryRetains) {
-        throw new Error("GI source seal requires retiring prepared queries before releasing source pages");
-      }
-      if (begin !== cursor) {
-        throw new Error("GI source sealing cannot omit or overlap a geometry window");
-      }
-      cursor += store.brickCount;
+    owner.updateScalars(lighting);
+    owner.encode(command, frame);
+    return owner;
+  }
+
+  private retireLighting(owner: GiWorldLighting): void {
+    if (this.lighting === owner) {
+      this.lighting = null;
     }
-    if (cursor !== source.bricks.length) {
-      throw new Error("GI source sealing requires complete directory coverage");
+    this.retiredLighting.add(owner);
+    this.track(owner.retire().then(() => {
+      this.retiredLighting.delete(owner);
+    }));
+  }
+
+  /** Call after a fenced zero backlog for the current generation: no source page
+   * stays pinned (scheme S has no exact surfaces). Returns false while builds remain. */
+  sealGeometry(): boolean {
+    this.assertLive();
+    const snapshot = this.current;
+    const store = this.store;
+    if (snapshot === null || store === null || this.busy || store.boundGeneration !== snapshot.generation) {
+      throw new Error("GI source sealing requires a stable bound geometry generation");
     }
-    this.geometrySealing = true;
-    return Promise.all(stores.map(([, store]) => store.captureSourceUsage(command)))
-      .then((results) => {
-        if (results.some((result) => result === null)) {
-          return false;
-        }
-        if (!source.valid) {
-          return false;
-        }
-        // Translate each window's own immutable catalog. Reused windows can
-        // refer to an older source generation with a different cluster ordering.
-        const keys = new Set<string>();
-        for (let i = 0; i < stores.length; i++) {
-          for (const key of stores[i]![1].source.exactClusterKeys(results[i]!)) {
-            keys.add(key);
-          }
-        }
-        const currentRequired = new Uint32Array(source.layout.clusterCount);
-        const catalog = new Uint32Array(giSourceCatalog(source.leases).buffer);
-        for (let i = 0; i < currentRequired.length; i++) {
-          currentRequired[i] = keys.has(`${catalog[i * 16]}/${catalog[i * 16 + 1]}/${catalog[i * 16 + 3]}`)
-            ? 1
-            : 0;
-        }
-        source.releaseOrdinarySourcePages(currentRequired);
-        return true;
-      })
-      .finally(() => {
-        this.geometrySealing = false;
-      });
+    if (store.buildBacklog !== 0) {
+      return false;
+    }
+    snapshot.releaseSourcePages();
+    return true;
   }
 
   async prepare(input: {
@@ -575,15 +483,7 @@ export class GiWorld {
   }): Promise<GiWorldFrame> {
     const { command } = input;
     this.assertLive(command);
-    if (
-      this.preparing ||
-      this.pending !== null ||
-      this.geometryPending !== null ||
-      this.geometrySealing ||
-      this.queryPending !== null ||
-      this.radiancePreparing ||
-      this.radianceCommand !== null
-    ) {
+    if (this.busy) {
       throw new Error("GI World has an outstanding preparation or unsubmitted candidate");
     }
     if (
@@ -606,6 +506,11 @@ export class GiWorld {
         capture.entries.length !== input.products.length ||
         input.products.some((product, i) => capture!.entries[i]!.product !== product)
       ) {
+        // Seed a new capture with the previous complete cut of the same Product.
+        // Bricks outside that cut's asset domain fail the M1 coverage certificate
+        // (Unknown), so retained bricks keep their slots instead of passing through
+        // a transient empty-cut generation that would force a full rebuild.
+        const prior = new Map(capture?.entries.map((entry) => [entry.product, entry.cut]) ?? []);
         this.releaseDemand();
         const source = new GeometryQueryInstanceSnapshot(
           this.device,
@@ -643,7 +548,7 @@ export class GiWorld {
               angularFootprint: 0,
               maximumBytes: this.settings.sourceReservationBytes,
             });
-            entries.push({ product, working, empty, cut: empty, streaming: input.streaming });
+            entries.push({ product, working, empty, cut: prior.get(product) ?? empty, streaming: input.streaming });
             this.assertLive(command);
           }
           capture = {
@@ -904,77 +809,10 @@ export class GiWorld {
           }
         });
         const previous = this.current;
-        const reused = new Map<number, GiVoxelStore>();
-        // Exact immutable source/cut/material identity and unchanged scene
-        // permit retaining an entire window. A ring index is never identity.
-        if (previous !== null) {
-          const indices = new Map(prepared.bricks.map((brick, index) => [brick.key, index]));
-          const candidates = new Set([...this.geometry.values(), ...this.retainedGeometry]);
-          for (const store of candidates) {
-            const first = store.source.bricks[store.brickBegin];
-            const next = first === undefined ? undefined : indices.get(first.key);
-            const sameSource = store.source.source.isCurrent(command);
-            if (
-              next !== undefined &&
-              sameSource &&
-              store.valid &&
-              store.source.materialRevision === prepared.materialRevision &&
-              store.source.coverageRevision === prepared.coverageRevision &&
-              store.source.sourceSignature === prepared.sourceSignature &&
-              Array.from({ length: store.brickCount }, (_, i) => i).every(
-                (i) => store.source.bricks[store.brickBegin + i]?.key === prepared.bricks[next + i]?.key,
-              )
-            ) {
-              reused.set(next, store);
-            }
-          }
-        }
-        for (const [begin, store] of reused) {
-          store.observeUse(command);
-          prepared.encodeReusedGeometry(
-            command,
-            store.data,
-            store.source.generation,
-            begin,
-            store.brickCount,
-          );
-        }
-        if (reused.size > 0) {
-          prepared.encodeBuildQueue(command);
-        }
-        const retained = new Set(reused.values());
-        const demandKeys = new Set(prepared.bricks.map((brick) => brick.key));
-        const eligible = new Set(
-          [...this.geometry.values(), ...this.retainedGeometry].filter(
-            (store) =>
-              store.valid &&
-              store.source.source.isCurrent(command) &&
-              store.source.materialRevision === prepared.materialRevision &&
-              store.source.coverageRevision === prepared.coverageRevision &&
-              store.source.bricks
-                .slice(store.brickBegin, store.brickBegin + store.brickCount)
-                .every((brick) => demandKeys.has(brick.key)),
-          ),
-        );
         command.observeSubmission({
           submitted: () => {
-            this.retireQuery();
-            const prior = new Set([...this.geometry.values(), ...this.retainedGeometry]);
-            this.retainedGeometry.clear();
-            for (const store of prior) {
-              if (!retained.has(store)) {
-                if (eligible.has(store)) {
-                  this.retainedGeometry.add(store);
-                } else {
-                  this.retireGeometry(store);
-                }
-              }
-            }
-            this.geometry.clear();
-            for (const [begin, store] of reused) {
-              this.geometry.set(begin, store);
-            }
-            this.geometrySource = reused.size === 0 ? null : prepared;
+            // Retained M1 rows keep their slot, generation and clean state, so the
+            // persistent world store rebuilds only new or dirty bricks.
             this.current = prepared;
             this.currentViews = viewRevision;
             this.generation = prepared.generation;
@@ -1031,20 +869,10 @@ export class GiWorld {
 
   get allocatedBytes(): number {
     let bytes = this.current?.byteLength ?? 0;
-    // Solver banks/scratch and both query batches reserve against their retained
-    // query, including preparation and retirement. Do not count them twice here.
-    bytes += this.query?.allocatedBytes ?? 0;
-    for (const query of this.retiredQueries) {
-      bytes += query.allocatedBytes;
-    }
-    for (const store of this.geometry.values()) {
-      bytes += store.byteLength;
-    }
-    for (const store of this.retiredGeometry) {
-      bytes += store.byteLength;
-    }
-    for (const store of this.retainedGeometry) {
-      bytes += store.byteLength;
+    bytes += this.store?.byteLength ?? 0;
+    bytes += this.lighting?.byteLength ?? 0;
+    for (const owner of this.retiredLighting) {
+      bytes += owner.byteLength;
     }
     for (const snapshot of this.retired) {
       bytes += snapshot.byteLength;
@@ -1080,30 +908,22 @@ export class GiWorld {
     return this.current;
   }
 
-  retire(): void {
+  /** Retires every owner; resolves once source leases (geometry pages, material
+   * publication), the world store and lighting owners are released after
+   * their last observed fences. Idempotent. */
+  retire(): Promise<void> {
     if (this.stopped) {
-      return;
+      return this.settled();
     }
     this.stopped = true;
-    if (this.radianceCommand && !this.radianceCommand.closed) {
-      this.radianceCommand.abort(new Error("GI World radiance retired"));
+    for (const command of [this.lightingPending, this.geometryPending]) {
+      if (command !== null && !command.closed) {
+        command.abort(new Error("GI World retired during world update"));
+      }
     }
-    this.retireRadiance();
-    if (this.queryPending !== null && !this.queryPending.closed) {
-      this.queryPending.abort(new Error("GI World retired during query preparation"));
+    if (this.lighting !== null) {
+      this.retireLighting(this.lighting);
     }
-    this.retireQuery();
-    if (this.geometryPending !== null && !this.geometryPending.closed) {
-      this.geometryPending.abort(new Error("GI World retired during geometry preparation"));
-    }
-    for (const store of this.geometry.values()) {
-      this.retireGeometry(store);
-    }
-    this.geometry.clear();
-    for (const store of this.retainedGeometry) {
-      this.retireGeometry(store);
-    }
-    this.retainedGeometry.clear();
     // Open source copies can no longer be submitted after this owner retires.
     // Aborting invokes all command observers before any underlying resource reuse.
     const command = this.pending ?? this.capture?.command;
@@ -1114,5 +934,17 @@ export class GiWorld {
     this.demand.clear();
     this.retireSnapshot(this.current);
     this.current = null;
+    const store = this.store;
+    this.store = null;
+    if (store !== null) {
+      this.track(store.retire());
+    }
+    return this.settled();
+  }
+
+  private async settled(): Promise<void> {
+    while (this.retirements.size > 0) {
+      await Promise.allSettled([...this.retirements]);
+    }
   }
 }

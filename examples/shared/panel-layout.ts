@@ -26,7 +26,7 @@ export function sectionLocation(title: string): { directory: PanelDirectory; tit
       title:
         title === "Volumetric Clouds" ? "体积云" : title.startsWith("Fog") ? "雾与参与介质" : "太阳与天空"
     };
-  if (/^(Surfel GI|VSM|Advanced · XeGTAO|Tracing|Temporal ·)/.test(title))
+  if (/^(GI|VSM|Advanced · XeGTAO|Tracing|Temporal ·)/.test(title))
     return { directory: "渲染效果", title };
   if (/^Geometry/.test(title)) return { directory: "几何与可见性", title: "几何设置" };
   if (/^(Diagnostics|GPU|Frame|加载|采集|虚拟纹理|场景与渲染状态|场景 \/ GPU)/.test(title))
@@ -60,7 +60,7 @@ export function controlLocation(key: string, section: string) {
       title: key.startsWith("background") ? "HDR 背景" : "太阳与天空"
     };
   if (
-    /^(lighting|lighting-contribution|view|debug-view|vt-view|ssr-debug-view|ssr-lobe|lobe|gi-debug|vsm-debug-view)$/.test(
+    /^(lighting|lighting-contribution|view|debug-view|vt-view|ssr-debug-view|ssr-lobe|lobe|vsm-debug-view)$/.test(
       key
     )
   )

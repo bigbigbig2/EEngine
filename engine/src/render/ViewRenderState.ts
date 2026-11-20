@@ -1,4 +1,5 @@
 import {FogView} from "./environment/FogView.js";
+import { NearestDepthPyramid } from "./depth/NearestDepthPyramid.js";
 import { CloudView } from "./environment/CloudView.js";
 import { CloudDemand } from "./environment/CloudDemand.js";
 import { NativeTransparency } from "./surface/NativeTransparency.js";
@@ -48,6 +49,8 @@ export class ViewRenderState {
   readonly lighting: FinalPixelLightingPublication;
   readonly localLights: LocalLightWorkGenerator;
   reflection: SssrRuntime | null = null;
+  /** Shared `nearest-depth` producer for SSSR and GI screen probes. */
+  nearestDepth: NearestDepthPyramid | null = null;
   reflectionReady: Promise<void> | null = null;
   reflectionInitialization = 0;
   reflectionRetirement: Promise<void> | null = null;
@@ -168,6 +171,8 @@ export class ViewRenderState {
     this.lighting.destroy();
     this.localLights.destroy();
     this.reflection?.destroy();
+    this.nearestDepth?.retire(this.lastFence);
+    this.nearestDepth = null;
     this.targets.destroy();
     for (const output of this.retiredOutputs) {
       this.destroyOutput(output);

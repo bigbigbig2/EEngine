@@ -10,7 +10,7 @@ examples/
   integrated/
     bistro-texture-compression/            index.html + main.ts + example.json + tsconfig.json + vite.config.ts
     dungeon-warkarma-texture-compression/  同结构，资源在示例自己的 assets/ 下
-    # Surfel GI lives under modules/surfel-gi; no legacy SCGI runtime
+    # production GI (scheme S) is an engine setting; no Surfel/SCGI runtime
   assets/                                 引擎与 validation 共用的测试资源（不属于任何单个示例）
   shared/  lib/                           共用交互、资源插件与资产 helper
   tests/                                  示例自有 helper 的定向测试
@@ -26,11 +26,10 @@ Bistro 与 Dungeon 默认使用低率 SSSR 和 `Fast` XeGTAO。可在「渲染�
 | 示例 | 内容 | 独立命令 | 端口 |
 | --- | --- | --- | --- |
 | `integrated/zorah-virtual-geometry` | 完整公开 Zorah v2（含山体）：16.27 亿唯一源面、16988 个原始节点；SSE 2、基础双方向光、WASD 漫游 | `yarn demo:zorah` | 5186 |
-| `integrated/sponza` | 完整离线 Sponza + Bistro 默认效果 + Surfel GI V2；资产仅本地 | `yarn demo:sponza` | 5184 |
+| `integrated/sponza` | 完整离线 Sponza + Bistro 默认效果 + 生产 GI（性能档）；资产仅本地 | `yarn demo:sponza` | 5184 |
 | `integrated/pine-forest` | Poly Haven 完整无水松林，保留全部植被布局；共享枝叶原型、VT 与物理日光，默认关闭阴影和高级效果 | `yarn demo:pine-forest` | 5188 |
 | `integrated/bistro-texture-compression` | Bistro Exterior + authored materials + BC texture product；默认 Cooked，`?mode=raw` 走浏览器 Raw cook | `yarn demo:bistro` | 5174 |
 | `integrated/dungeon-warkarma-texture-compression` | Dungeon Warkarma 离线 cook 几何与 BC 贴图；控件与渲染默认值与 Bistro 示例一致 | `yarn demo:dungeon` | 5176 |
-| `modules/surfel-gi` | 程序化 Cornell / room / thin geometry，WebGIYA Surfel GI V2 调试 | `yarn demo:surfel-gi` | 5183 |
 | `modules/hello-cube` | 普通 Mesh / Geometry + `renderer.prepare(scene)`；用户不操作 cooker / GPU publication | `yarn demo:hello-cube` | 5177 |
 | `modules/hello-hdr-gltf` | Venice Mask glTF + Venice Sunset authored HDR IBL / 可见背景，含运行时输出控制 | `yarn demo:hello-hdr-gltf` | 5178 |
 | `modules/forest` | 选择一个静态树 GLB，10 区 × 10k InstanceSet；100 条增量移动、中间区域卸载 / 重载，不缩规模 | `yarn dev` 后打开 `/modules/forest/` | 5173 |
@@ -45,7 +44,7 @@ Bistro 与 Dungeon 默认使用低率 SSSR 和 `Fast` XeGTAO。可在「渲染�
 
 ## 共享参数面板
 
-17 个运行时示例统一使用 Tweakpane 的紧凑半透明面板，顶层固定为“场景、相机、画面输出、光照与环境、渲染效果、几何与可见性、诊断与资源”。共享模块提供完整 VSM / XeGTAO / SSSR / Surfel GI 参数与预设恢复，示例保留当前启动效果、专属操作与机位；未接入模块不生成无效控件。详细诊断折叠时不采集完整报告，面板折叠或页面进入后台时停止刷新。引擎 DevTools 独立保留诊断与 Views，不放效果调参。
+16 个运行时示例统一使用 Tweakpane 的紧凑半透明面板，顶层固定为“场景、相机、画面输出、光照与环境、渲染效果、几何与可见性、诊断与资源”。共享模块提供完整 VSM / XeGTAO / SSSR / GI 参数与预设恢复，示例保留当前启动效果、专属操作与机位；未接入模块不生成无效控件。详细诊断折叠时不采集完整报告，面板折叠或页面进入后台时停止刷新。引擎 DevTools 独立保留诊断与 Views，不放效果调参。
 
 新增示例与参数的接入约定见 [共享面板说明](shared/debug-panel.md)。`integrated/xegtao-lab` 也接入同一面板，继续使用完整 Dungeon 资产。
 
@@ -74,7 +73,6 @@ yarn demo:sponza         # 5184，离线 Sponza 综合效果
 yarn demo:pine-forest    # 5188，完整无水松林与植被布局，复用现有 Cook 包
 yarn demo:bistro         # 5174，只启动 Bistro 示例
 yarn demo:dungeon        # 5176，只启动 Dungeon 示例
-yarn demo:surfel-gi      # 5183，只启动 Surfel GI V2
 yarn demo:hello-cube     # 5177，只启动 Hello Cube 模块
 yarn demo:hello-hdr-gltf # 5178，只启动 HDR + glTF 模块
 ```
@@ -85,7 +83,6 @@ yarn demo:hello-hdr-gltf # 5178，只启动 HDR + glTF 模块
 http://localhost:5173/integrated/bistro-texture-compression/index.html
 http://localhost:5173/integrated/dungeon-warkarma-texture-compression/index.html
 http://localhost:5173/integrated/pine-forest/index.html
-http://localhost:5183/modules/surfel-gi/index.html
 http://localhost:5173/modules/hello-cube/index.html
 http://localhost:5173/modules/sky-atmosphere/index.html
 ```
@@ -98,7 +95,6 @@ http://localhost:5173/modules/sky-atmosphere/index.html
 
 ```powershell
 yarn typecheck      # 全库 typecheck
-yarn typecheck:surfel-gi # Surfel GI V2 typecheck
 yarn typecheck:sky  # 单个模块示例 typecheck
 yarn test           # 示例 helper 的定向测试
 yarn build          # typecheck + integrated/modules 示例一起构建到 examples-static/

@@ -3,14 +3,14 @@ import type {
   VsmSettings,
   AmbientOcclusionSettings,
   ScreenSpaceReflectionsSettings,
-  SurfelGiSettings
+  GlobalIlluminationSettings
 } from "../../engine/src/index.ts";
 import type { ExampleDebugPanel } from "./debug-panel.ts";
 import type { ExampleControls, ControlValue } from "./example-controls.ts";
 import { resolveAmbientOcclusionSettings } from "../../engine/src/render/ao/AmbientOcclusionSettings.ts";
 import { resolveScreenSpaceReflectionsSettings } from "../../engine/src/render/reflections/ScreenSpaceReflectionsSettings.ts";
 import { resolveVsmSettings } from "../../engine/src/render/vsm/VsmSettings.ts";
-import { surfelGiSettings } from "../../engine/src/render/gi/surfel/SurfelGiSettings.ts";
+import { globalIlluminationSettings } from "../../engine/src/render/gi/GlobalIlluminationSettings.ts";
 
 export type EffectModule = "vsm" | "ao" | "sssr" | "gi";
 export const EFFECT_FIELDS = {
@@ -60,18 +60,7 @@ export const EFFECT_FIELDS = {
     ["metersPerWorldUnit", "米 / 世界单位", { min: 0.000001 }],
     ["temporalStability", "历史稳定性", { min: 0, max: 1, step: 0.05 }]
   ],
-  gi: [
-    ["multiBounce", "多次反弹", {}],
-    ["baseSamples", "基础样本数", { min: 1, max: 32, step: 1 }],
-    ["guiding", "Guiding", {}],
-    ["guidingStrength", "Guiding 概率", { min: 0, max: 0.9, step: 0.01 }],
-    ["radialDepth", "Radial visibility", {}],
-    ["environmentScale", "环境倍率", { min: 0, step: 0.1 }],
-    ["directScale", "直射倍率", { min: 0, step: 0.1 }],
-    ["indirectScale", "间接倍率", { min: 0, step: 0.1 }],
-    ["albedoBoost", "供体反照率增强", { min: 0, step: 0.1 }],
-    ["diagnostics", "GPU 诊断计数", {}]
-  ]
+  gi: [["profile", "档位", { options: { 性能: "performance", 质量: "quality" } }]]
 } as const;
 
 export const MODULE_LEGACY_KEYS: Record<EffectModule, Record<string, string[]>> = {
@@ -105,18 +94,7 @@ export const MODULE_LEGACY_KEYS: Record<EffectModule, Record<string, string[]>> 
   },
   gi: {
     enabled: ["gi"],
-    capacity: ["gi-capacity"],
-    cascades: ["gi-cascades"],
-    multiBounce: ["gi-multi-bounce"],
-    baseSamples: ["gi-samples"],
-    guiding: ["gi-guiding"],
-    guidingStrength: ["gi-guiding-strength"],
-    radialDepth: ["gi-radial-depth"],
-    environmentScale: ["gi-environment"],
-    directScale: ["gi-direct"],
-    indirectScale: ["gi-indirect"],
-    albedoBoost: ["gi-albedo-boost"],
-    diagnostics: ["gi-diagnostics"]
+    profile: ["gi-profile"]
   }
 };
 
@@ -127,9 +105,6 @@ const sharedKeys = new Set([
   "ao-reset",
   "ssr-reset",
   "gi-reset",
-  "gi-profile",
-  "gi-capacity",
-  "gi-cascades",
   "view",
   "debug-view",
   "vt-view",
@@ -147,7 +122,6 @@ const sharedKeys = new Set([
   "fov",
   "auto-forward",
   "vsm-debug-view",
-  "gi-debug",
   "ssr-debug-view",
   "ssr-lobe",
   "lobe",
@@ -185,7 +159,7 @@ export function mountEffectModules(
   for (const module of modules) {
     const folder = panel.group(
       "渲染效果",
-      { vsm: "VSM", ao: "XeGTAO", sssr: "SSSR", gi: "Surfel GI" }[module]
+      { vsm: "VSM", ao: "XeGTAO", sssr: "SSSR", gi: "GI" }[module]
     );
     folders.set(module, folder);
     const settings = () => {
@@ -197,7 +171,7 @@ export function mountEffectModules(
             ? r.ambientOcclusionSettings
             : module === "sssr"
               ? r.screenSpaceReflectionsSettings
-              : r.surfelGiSettings
+              : r.globalIlluminationSettings
         : undefined;
     };
     const startup = { ...settings() };
@@ -211,7 +185,7 @@ export function mountEffectModules(
       } else if (module === "ao") resolveAmbientOcclusionSettings(r.ambientOcclusionSettings, patch);
       else if (module === "sssr")
         resolveScreenSpaceReflectionsSettings(r.screenSpaceReflectionsSettings, patch);
-      else surfelGiSettings(patch, r.surfelGiSettings);
+      else globalIlluminationSettings(patch as Partial<GlobalIlluminationSettings>, r.globalIlluminationSettings);
       if (module === "vsm") {
         const { enabled, ...fields } = patch;
         if (enabled !== undefined) r.shadowVisibilityEnabled = Boolean(enabled);
@@ -219,7 +193,7 @@ export function mountEffectModules(
       } else if (module === "ao") r.setAmbientOcclusionSettings(patch as Partial<AmbientOcclusionSettings>);
       else if (module === "sssr")
         r.setScreenSpaceReflectionsSettings(patch as Partial<ScreenSpaceReflectionsSettings>);
-      else r.setSurfelGiSettings(patch as Partial<SurfelGiSettings>);
+      else r.setGlobalIlluminationSettings(patch as Partial<GlobalIlluminationSettings>);
     };
     // Old scene actions now use the same direct field port. No whole-preset
     // callback runs when editing a shared effect, and refresh remains read-only.
@@ -262,26 +236,7 @@ export function mountEffectModules(
           !renderer() || (property === "lightSize" && renderer()?.vsmSettings.filterMode !== "soft-pcss")
       });
     }
-    if (module === "gi") {
-      const capacity = {
-        capacity: renderer()!.surfelGiSettings.capacity,
-        cascades: renderer()!.surfelGiSettings.cascades
-      };
-      const allocation = panel.folder("容量（应用后重建）", false, folder);
-      for (const [key, label, max] of [
-        ["capacity", "Surfel 容量", 262144],
-        ["cascades", "Grid cascades", 8]
-      ] as const)
-        panel.bind(allocation, {
-          label,
-          read: () => capacity[key],
-          write: (value) => {
-            capacity[key] = value;
-          },
-          options: { min: 1, max, step: 1 }
-        });
-      panel.action(allocation, "应用容量修改", () => apply(capacity));
-    }
+    if (module === "gi") panel.note(folder, "方案 S：稀疏体素世界 + 1/4 分摊屏幕 probe；性能档 D 为半分辨率。");
     if (module === "vsm") {
       panel.action(folder, "重建阴影页", () => renderer()?.invalidateVsmPages());
       const legacy = panel.note(folder, "");
@@ -308,7 +263,6 @@ export function mountEffectModules(
     panel.action(folder, "恢复本示例模块预设", () => {
       const { debug, debugView, ...preset } = startup as Record<string, ControlValue>;
       apply(preset);
-      if (module === "gi") ui?.panel.invalidate();
     });
   }
   if (!modules.length)
@@ -318,7 +272,7 @@ export function mountEffectModules(
     if (absent.length)
       panel.note(
         panel.directory("渲染效果"),
-        `本示例未接入：${absent.map((module) => ({ vsm: "VSM", ao: "XeGTAO", sssr: "SSSR", gi: "Surfel GI" })[module]).join(" / ")}`
+        `本示例未接入：${absent.map((module) => ({ vsm: "VSM", ao: "XeGTAO", sssr: "SSSR", gi: "GI" })[module]).join(" / ")}`
       );
   }
   return folders;

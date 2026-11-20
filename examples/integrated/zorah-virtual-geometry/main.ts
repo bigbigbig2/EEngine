@@ -165,7 +165,7 @@ function report() {
           vsm: renderer.shadowVisibilityEnabled,
           ao: renderer.ambientOcclusionSettings.enabled,
           sssr: renderer.screenSpaceReflectionsSettings.enabled,
-          gi: renderer.surfelGiSettings.enabled,
+          gi: renderer.globalIlluminationSettings.enabled,
           fsr3: renderer.fsr3_enabled,
           jitter: renderer.temporal_jitter_enabled,
           bloom: renderer.bloom_enabled
@@ -215,7 +215,7 @@ async function start(): Promise<void> {
     enablePhysicalEnvironment: false,
     ambientOcclusion: { enabled: false },
     screenSpaceReflections: { enabled: false },
-    surfelGi: { enabled: false },
+    globalIllumination: { enabled: false },
     renderScale: 1,
     geometryProducts: {
       metadataBytes: budgets.gpuMetadataBytes,

@@ -27,7 +27,7 @@ async function run() {
   }
   const renderer = new Renderer({ imageTextureKernels: await evaluationImageKernels(), enableVsm:false,
     enablePhysicalEnvironment:true, autoExposure:false, fixedExposure:4,
-    ambientOcclusion:{enabled:false},screenSpaceReflections:{enabled:false},surfelGi:{enabled:false} });
+    ambientOcclusion:{enabled:false},screenSpaceReflections:{enabled:false},globalIllumination:{enabled:false} });
   const canvas = documentQuery();
   await renderer.initialize({context:canvas.getContext('webgpu')!});
   renderer.shadowVisibilityEnabled=false;

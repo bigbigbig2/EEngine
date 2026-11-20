@@ -64,7 +64,7 @@ XeGTAO Ultra / 3 denoise passes / 1 m radius / strength 1 / power 2.2; SSSR uses
 the shared Kitchen preset (Balanced, variance 0.0016, perceptual roughness cutoff
 0.6, strength 1, thickness 0.02 m, 1 m/world unit, temporal stability 0.7).
 VSM uses the shared preset (Stable PCF / Castano 9-tap, coverage 0.25,
-transition 0.11, depth/angular bias 8 / 0.45 texels, dirty-page budget 1287).
+transition 0.11, depth/angular bias 8 / 0.45 texels, dirty-page budget 64).
 The stored radius is 1.5 texels but is inactive for Stable PCF. Initial sun/calendar, sky energy,
 fixed exposure 5 and render scale 1 match Dungeon as well.
 

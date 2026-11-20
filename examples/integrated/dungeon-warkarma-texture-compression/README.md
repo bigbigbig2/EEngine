@@ -10,13 +10,13 @@ VSM 和日期太阳默认开启：2026 年第 44 天（2 月 13 日）、13:00�
 引擎和 npm 依赖仍使用工作区版本；模型资源不引用 Bistro。SSSR 参数预设与
 `sssr-kitchen` 共用 `examples/shared/sssr-preset.ts`，不修改引擎全局默认值。
 
-## Surfel GI V2
+## GI
 
-本页默认关闭 GI；旧 SCGI 已由当前 Surfel GI V2 替换。`?gi=0` 关闭，`?gi=1` 开启 Balanced（32768 surfels），`?gi=quality` 开启 Quality（65536），`?gi=donor` 开启 Donor（262144）。更高容量不保证实时，也不保证任意设备可满足实际资源限制。关闭 GI 保留其他效果，不把关闭效果称为同质量算法优化。
+本页默认开启生产 GI（方案 S，性能档）：稀疏体素世界 + 16 px 屏幕 probe（36 射线、每帧 1/4），D 为半分辨率并由 Native Surface 双边上采样读取一次。`?gi=0` 关闭，`?gi=quality` 使用质量档（全分辨率 D，仅供对比）。世界在后台构建，帧从不等待；未就绪时 Native 保留漫反射 IBL。
 
-独立展开的 Surfel GI V2 分组提供启停、预设、容量、cascades、base samples、multi-bounce、guiding/probability、radial visibility、environment/direct/indirect scale、albedo boost，以及引擎当前全部 GI debug views。每项只写对应的现有 Renderer setting，不修改算法。关闭时编辑参数或视图不会自动开启；Off 保留参数，Reset GI 恢复默认并关闭。预设完整替换参数；自定义参数不会全部保存到 URL。容量与 cascades 变化会重建资源，启用 GI 仍可能触发昂贵的 WorldRay 准备。
+“GI”分组只提供启停与档位（性能/质量），并显示世界就绪状态；每项只写 `setGlobalIlluminationSettings`。Surfel GI V2 的容量、cascades、guiding、radial visibility、debug views 等控件已随 W5 删除。
 
-GPU diagnostic counters 默认关闭；Read counters once 仅在显式请求时读取，需启用计数器和 GI 并保持帧未暂停，不增加每帧 readback。GI debug view 与 Display/光照分解视图互斥，避免被另一诊断输出遮蔽。完整 Release V2 包仍通过原 Range/Worker/材质链加载，无旧包 fallback 或模型省略；实现与验收边界见 `docs/implementation/eengine-surfel-gi-v2-execution-2026-11.md`。
+完整 Release V2 包仍通过原 Range/Worker/材质链加载，无旧包 fallback 或模型省略；GI 实现与验收见 `docs/implementation/eengine-final-convergence-execution-2026-11.md`（W4b/W5）。
 
 ## SSSR 默认与调试
 
@@ -69,7 +69,7 @@ VSM 面板提供以下实时调试参数，滑块松开后生效：
 | Depth / Angular bias | 8 / 0.45 texel | 过大会使阴影脱离物体 |
 | Coverage scale | 0.25× | 0.25–4，扩大范围会降低世界空间精度，并重建页面 |
 | Level transition | 0.11× | 在 clip level 外缘与 coarse page 混合，减少层级硬切换 |
-| Dirty page budget | 1287 | 每帧最多选择的完整 dirty shadow 页；用于更快完成当前视图 |
+| Dirty page budget | 64 | 每帧最多选择的完整 dirty shadow 页；用于更快完成当前视图 |
 | Rebuild pages / Reset VSM | — | 手动失效重建 / 恢复本示例推荐参数 |
 
 Debug view 可选阴影可见度（白受光、黑遮挡）、实际采样 clip level，或页面状态

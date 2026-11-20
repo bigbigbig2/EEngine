@@ -33,6 +33,7 @@ import {
   type PhysicalLightingDiagnostic,
   Scene
 } from "../../../engine/src/index.ts";
+import { globalIlluminationSettings } from "../../../engine/src/render/gi/GlobalIlluminationSettings.ts";
 import { materialTextureLeaves } from "../../../engine/src/assets/PcMaterialTextures.ts";
 import { TransparencyMode } from "../../../engine/src/material/enums.ts";
 import { geometryProductGpuBudgetEvidence } from "../../../engine/src/gpu/GeometryProductGpuBudget.ts";
@@ -59,6 +60,13 @@ const ui = new ExampleControls(PANEL);
 
 const MiB = 1024 ** 2;
 const query = new URLSearchParams(location.search);
+/** Bistro keeps GI off by default (baseline continuity); `?gi=1` opts into
+ * scheme S GI (performance), `?gi=quality` the comparison profile. */
+const initialGi = globalIlluminationSettings(
+  query.get("gi") === "1" || query.get("gi") === "quality"
+    ? { enabled: true, profile: query.get("gi") === "quality" ? "quality" : "performance" }
+    : { enabled: false }
+);
 const fixture = query.get("fixture") === "1";
 const cookedMode = query.get("mode") !== "raw";
 const requestedGeometryMiB = Number(query.get("geometryMiB") ?? (fixture ? 128 : 1536));
@@ -447,6 +455,8 @@ function snapshot() {
       authoredLights: 0,
       authoredHdr: false,
       ssr: renderer?.screenSpaceReflectionsSettings ?? null,
+      globalIllumination: renderer?.globalIlluminationSettings ?? null,
+      globalIlluminationEvidence: renderer?.globalIlluminationEvidence() ?? null,
       stages: renderer?.mainFrameGraphEvidence()?.program.stages ?? [],
       camera: {
         position: [camera.position.x, camera.position.y, camera.position.z],
@@ -815,6 +825,7 @@ async function start(): Promise<void> {
     autoExposure,
     fixedExposure,
     exposure: exposureSettings,
+    globalIllumination: initialGi,
     renderScale: 1
   });
   await loader.initialize(renderer, { context });

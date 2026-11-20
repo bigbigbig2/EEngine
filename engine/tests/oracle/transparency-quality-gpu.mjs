@@ -58,7 +58,7 @@ async function runQualityGpu(initializeOptions = {}) {
     fixedExposure: 1,
     ambientOcclusion: { enabled: false },
     screenSpaceReflections: { enabled: false },
-    surfelGi: { enabled: false },
+    globalIllumination: { enabled: false },
     frameGeometry: { maxBytes: 262144 },
     imageTextureKernels: await evaluationImageKernels()
   });

@@ -1,53 +1,53 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { planGiV3Capacity, admitGiV3OwnerBytes } from "../../.test-dist/render/gi/v3/GiV3Capacity.js";
-import { GI_V3_DEFAULTS, GI_V3_PROFILE, GI_V3_SPONZA_PLANNING, giV3Settings } from "../../.test-dist/render/gi/v3/GiV3Settings.js";
+import { planGiWorldCapacity } from "../../.test-dist/render/gi/v3/GiV3Capacity.js";
+import { GI_V3_DEFAULTS, GI_WORLD_PROFILES, giV3Settings } from "../../.test-dist/render/gi/v3/GiV3Settings.js";
+import { GI_WORLD_STORE_ABI, giWorldVoxelWords } from "../../.test-dist/render/gi/v3/GiV3Abi.js";
 import { giV3BrickOrigin, giV3WrapCoordinate } from "../../.test-dist/render/gi/v3/GiV3Math.js";
 
 const limits = {
   maxBufferSize: 256 * 1024 ** 2,
   maxStorageBufferBindingSize: 128 * 1024 ** 2,
-  maxStorageBuffersPerShaderStage: 8,
+  maxStorageBuffersPerShaderStage: 16,
   maxComputeWorkgroupsPerDimension: 65535,
   maxComputeInvocationsPerWorkgroup: 256,
   maxComputeWorkgroupSizeX: 256,
-  maxComputeWorkgroupStorageSize: 16384,
-  maxTextureDimension2D: 8192
+  maxComputeWorkgroupStorageSize: 16384
 };
 
-test("M0 complete 1080p planning includes exceptional surfaces, source pins and temporal identity", () => {
-  const plan = planGiV3Capacity(1920, 1080, limits);
-  assert.equal(plan.probes, 8160);
-  assert.equal(plan.screenRays, 293760);
-  assert.equal(GI_V3_PROFILE.worldGatherRays, 3);
-  assert.equal(plan.world.find((part) => part.name === "exception-surfaces").bytes, 96 * 1024 ** 2);
-  assert.equal(plan.view.find((part) => part.name === "history-identity").bytes, 1920 * 1080 * 128);
-  assert.equal(plan.world.find((part) => part.name === "exact-source-and-build").bytes, 128 * 1024 ** 2);
-  const sponza = planGiV3Capacity(1920, 1080, limits, GI_V3_SPONZA_PLANNING);
-  assert.equal(sponza.world.find((part) => part.name === "exception-surfaces").banks, 4);
-  assert.equal(sponza.world.find((part) => part.name === "exception-surfaces").bytes, 384 * 1024 ** 2);
-  assert.ok(sponza.worldBytes + sponza.viewBytes < sponza.settings.maxOwnerBytes);
-  assert.ok(plan.worldBytes <= GI_V3_DEFAULTS.maxWorldBytes);
-  assert.ok(plan.viewBytes <= GI_V3_DEFAULTS.maxViewBytes);
-  // Retired and candidate allocations are included before replacement succeeds.
-  const one = plan.worldBytes + plan.viewBytes;
-  assert.equal(admitGiV3OwnerBytes(plan, one, plan.viewBytes), one + plan.viewBytes);
-  assert.throws(() => admitGiV3OwnerBytes(plan, plan.settings.maxOwnerBytes, 4), RangeError);
+test("scheme S world store: performance profile bytes match the ABI and stay under the world target", () => {
+  const plan = planGiWorldCapacity(limits);
+  assert.equal(plan.profile, GI_WORLD_PROFILES.performance);
+  assert.equal(plan.profile.faces, 3);
+  assert.equal(plan.profile.updatesPerFrame, 8192);
+  assert.equal(plan.profile.traceMaxSteps, 48);
+  assert.equal(plan.profile.gatherRays, 2);
+  assert.equal(plan.voxelWords, giWorldVoxelWords(3));
+  assert.equal(plan.voxelWords * 4, 36, "material 8 B + history 16 B + three RGB9E5 faces");
+  assert.equal(GI_WORLD_STORE_ABI.slotWords * 4, 640, "header 64 B + occupancy 64 B + r8 distance 512 B");
+  assert.equal(plan.ringCount, 5 * 12 ** 3);
+  assert.equal(plan.chunkCapacity, GI_V3_DEFAULTS.voxelCapacity / 64);
+  assert.equal(plan.bricksBytes, (plan.ringCount * 4 + plan.chunkCapacity + 4096 * 160) * 4);
+  assert.equal(plan.voxelsBytes, GI_V3_DEFAULTS.voxelCapacity * 36);
+  assert.ok(plan.worldBytes < 60 * 1024 ** 2, `performance world ${plan.worldBytes} bytes`);
+  const quality = planGiWorldCapacity(limits, { profile: "quality" });
+  assert.equal(quality.voxelWords * 4, 48);
+  assert.ok(quality.worldBytes > plan.worldBytes);
 });
 
-test("M0 capacity rejects whole configuration before allocating rather than clamping work", () => {
-  assert.throws(() => planGiV3Capacity(1920, 1080, limits, { exceptionCapacity: 4194305 }), /binding/);
-  assert.throws(() => planGiV3Capacity(1920, 1080, limits, { maxViewBytes: 1 }), /ceiling/);
-  assert.throws(() => planGiV3Capacity(16384, 1080, limits), /viewport/);
-  assert.throws(() => planGiV3Capacity(1920, 1080, { ...limits, maxComputeWorkgroupStorageSize: 1024 }), /scratch/);
-  assert.throws(() => planGiV3Capacity(1920, 1080, limits, { sourceReferenceCapacity: Number.MAX_SAFE_INTEGER }), /overflow/);
+test("scheme S capacity rejects the whole configuration before allocation", () => {
+  assert.throws(() => planGiWorldCapacity(limits, { maxWorldBytes: 1024 }), /ceiling/);
+  assert.throws(() => planGiWorldCapacity({ ...limits, maxStorageBuffersPerShaderStage: 8 }), /16 storage/);
+  assert.throws(() => planGiWorldCapacity({ ...limits, maxStorageBufferBindingSize: 1024 * 1024 }), /binding/);
+  assert.throws(() => giV3Settings({ voxelCapacity: 100 }), /64-voxel chunks/);
+  assert.throws(() => giV3Settings({ profile: "ultra" }), /profile/);
   assert.throws(() => giV3Settings({ enabled: 1 }), /boolean/);
   assert.throws(() => giV3Settings({ probeRays: 4 }), /Unknown/);
   assert.throws(() => giV3Settings({ baseVoxelSize: 1e-100 }), /f32/);
   assert.throws(() => giV3Settings({ pendingBrickCapacity: 4097 }), /inconsistent/);
 });
 
-test("M0 negative clipmap motion keeps floor semantics and rejects identity overflow", () => {
+test("negative clipmap motion keeps floor semantics and rejects identity overflow", () => {
   assert.equal(giV3WrapCoordinate(-1, 12), 11);
   assert.equal(giV3WrapCoordinate(-12, 12), 0);
   assert.equal(giV3BrickOrigin(-0.001, 0.2, 12), -7);

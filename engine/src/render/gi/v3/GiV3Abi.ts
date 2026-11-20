@@ -1,84 +1,11 @@
-/** Internal GI V3 planning ABI. No production owner is switched by this module.
- * Full identities remain u32 lanes; a hot locator indexes a captured directory. */
+/** Internal GI world ABI (scheme S). No production owner is switched by this module.
+ * CPU and WGSL layouts below are the single source of truth for the world store,
+ * its trace consumers and the world lighting update. */
 export const GI_V3_ABI = Object.freeze({
-  version: 1,
+  version: 2,
   brickEdge: 8,
   voxelsPerBrick: 512,
-  voxelBytes: 164,
-  brickMetadataBytes: 128,
-  occupancyBytes: 64,
-  indirectionBytes: 16,
-  surfaceIdentityBytes: 64,
-  sourceReferenceBytes: 16,
-  bankRecordCapacity: 1048576,
-  maximumBanks: 4,
-  exception: Object.freeze({
-    stride: 96,
-    instanceIdentity: 0,
-    geometryIdentity: 16,
-    source: 32,
-    barycentric: 48,
-    normal: 56,
-    area: 60,
-    state: 64,
-    previousRadiance: 80,
-    candidateRadiance: 88
-  }),
-  probeBytes: 176,
-  rayResultBytes: 8,
-  continuationBytes: 128,
-  workgroupSize: 128,
-  localDistanceScratchBytes: 2048
-});
-
-/** The exception allocation reconstructs position from retained exact source and barycentric.
- * This declaration is shared by the future allocator and the M0 layout oracle. */
-export const GI_V3_EXCEPTION_WGSL = /* wgsl */ `
-struct GiExceptionSurface {
-  instance_identity: vec4u,
-  geometry_identity: vec4u,
-  source: vec4u,
-  barycentric: vec2f,
-  normal: u32,
-  area: f32,
-  state: vec4u,
-  previous_radiance: vec2u,
-  candidate_radiance: vec2u,
-}
-`;
-
-/** M2 immutable window ABI, with an explicit ordinary plane and source-pin flags. */
-export const GI_V3_VOXEL_ABI = Object.freeze({
-  headerWords: 32,
-  cellWords: 8,
-  fragmentBytes: 32,
-  fragmentMaterialBytes: 48,
-  attributeBytes: 64,
-  parametersBytes: 112,
-  queryBytes: 48,
-  queryResultBytes: 32,
-  attachmentBankRecords: GI_V3_ABI.bankRecordCapacity,
-  maximumAttachmentBanks: GI_V3_ABI.maximumBanks,
-  header: Object.freeze({
-    fault: 0,
-    fragments: 4,
-    attachments: 8,
-    resolved: 12,
-    publishedGeneration: 16,
-    sourceGeneration: 20,
-    resolveIndirect: 32
-  }),
-  cell: Object.freeze({
-    count: 0,
-    winner: 4,
-    risk: 8,
-    fragmentOffset: 12,
-    attachmentOffset: 16,
-    scatterCursor: 20,
-    kind: 24,
-    sideCount: 28
-  }),
-  kind: Object.freeze({ ordinaryPlane: 1, exact: 2 })
+  workgroupSize: 128
 });
 
 /** M1 directory/queue ABI. Publication zero invalidates the whole candidate. */
@@ -120,3 +47,227 @@ export const GI_V3_WORLD_ABI = Object.freeze({
     invalidTransform: 64
   })
 });
+
+/**
+ * Persistent world store (one per GiWorld device epoch).
+ *
+ * `bricks` buffer, u32 words:
+ *   [lookupBase, +ringCount*4)        toroidal lookup, one vec4u per ring index
+ *   [chunkOwnerBase, +chunkCapacity)  owner slot | ordinal << 16, or invalid
+ *   [slotBase, +brickCapacity*160)    per physical slot: header 16, occupancy 16, r8 distance 128
+ *
+ * `voxels` buffer, u32 words, `voxelWords(faces)` per compact occupied voxel:
+ *   0 albedo sqrt-RGB8 + coverage8, 1 emissive RGB9E5, 2 normal 15+15 + two-sided + MASK,
+ *   3 epoch16 | samples16, 4 f16 mean luminance | f16 variance, 5 updated serial,
+ *   6.. incident irradiance / pi per stored face, RGB9E5 (performance 3, quality 6).
+ */
+export const GI_WORLD_STORE_ABI = Object.freeze({
+  chunkVoxels: 64,
+  maximumChunksPerBrick: 8,
+  lookupWords: 4,
+  slotWords: 160,
+  slot: Object.freeze({
+    key: 0,
+    generation: 4,
+    state: 5,
+    count: 6,
+    flags: 7,
+    chunks: 8,
+    occupancy: 16,
+    distance: 32
+  }),
+  slotState: Object.freeze({ invalid: 0, built: 1, rejected: 2, building: 3 }),
+  lookupStatus: Object.freeze({ outside: 0, empty: 1, surface: 2, unknown: 3 }),
+  lookupCollision: 0x80,
+  voxel: Object.freeze({
+    material: 0,
+    emissive: 1,
+    normal: 2,
+    history: 3,
+    statistics: 4,
+    updated: 5,
+    faces: 6
+  }),
+  distanceFar: 255,
+  /** Store control (atomic) header words; queues follow at `controlHeaderWords`. */
+  controlHeaderWords: 32,
+  control: Object.freeze({
+    fault: 0,
+    freeChunks: 1,
+    coldHead: 2,
+    coldTail: 3,
+    visibleHead: 4,
+    visibleTail: 5,
+    ageCursor: 6,
+    rejectedBricks: 7,
+    coldDropped: 8,
+    visibleDropped: 9,
+    liveVoxels: 10,
+    builtBricks: 11,
+    initialized: 16,
+    updated: 17,
+    unknownSamples: 18,
+    hitSamples: 19,
+    missSamples: 20,
+    faultUpdates: 21,
+    gatherRays: 22,
+    scheduled: 23
+  }),
+  fault: Object.freeze({
+    nonFinite: 1,
+    textureMissing: 2,
+    triangleDecode: 4,
+    referenceRange: 8,
+    clusterSize: 16,
+    staleAssignment: 32
+  }),
+  /** Build list entry: row, slot, generation, flags, key xyz, level, M1 dirty, digest, reserved x2. */
+  buildEntryWords: 12,
+  buildScratchHeaderWords: 16,
+  /** Per queued brick scratch: winner and coverage flags per cell, plus fault/state. */
+  buildCellWords: 2,
+  workItemWords: 4,
+  traceStatus: Object.freeze({ miss: 0, hit: 1, unknown: 2 })
+});
+
+export function giWorldVoxelWords(faces: 3 | 6): number {
+  return GI_WORLD_STORE_ABI.voxel.faces + faces;
+}
+
+const STORE = GI_WORLD_STORE_ABI;
+
+/** Shared WGSL declarations and codecs for every world store producer/consumer. */
+export const GI_WORLD_STORE_WGSL = /* wgsl */ `
+const GI_INVALID: u32 = 0xffffffffu;
+const GI_CHUNK_VOXELS: u32 = ${STORE.chunkVoxels}u;
+const GI_SLOT_WORDS: u32 = ${STORE.slotWords}u;
+const GI_SLOT_KEY: u32 = ${STORE.slot.key}u;
+const GI_SLOT_GENERATION: u32 = ${STORE.slot.generation}u;
+const GI_SLOT_STATE: u32 = ${STORE.slot.state}u;
+const GI_SLOT_COUNT: u32 = ${STORE.slot.count}u;
+const GI_SLOT_FLAGS: u32 = ${STORE.slot.flags}u;
+const GI_SLOT_CHUNKS: u32 = ${STORE.slot.chunks}u;
+const GI_SLOT_OCCUPANCY: u32 = ${STORE.slot.occupancy}u;
+const GI_SLOT_DISTANCE: u32 = ${STORE.slot.distance}u;
+const GI_SLOT_INVALID: u32 = ${STORE.slotState.invalid}u;
+const GI_SLOT_BUILT: u32 = ${STORE.slotState.built}u;
+const GI_SLOT_REJECTED: u32 = ${STORE.slotState.rejected}u;
+const GI_SLOT_BUILDING: u32 = ${STORE.slotState.building}u;
+const GI_LOOKUP_OUTSIDE: u32 = ${STORE.lookupStatus.outside}u;
+const GI_LOOKUP_EMPTY: u32 = ${STORE.lookupStatus.empty}u;
+const GI_LOOKUP_SURFACE: u32 = ${STORE.lookupStatus.surface}u;
+const GI_LOOKUP_UNKNOWN: u32 = ${STORE.lookupStatus.unknown}u;
+const GI_LOOKUP_COLLISION: u32 = ${STORE.lookupCollision}u;
+const GI_VOXEL_MATERIAL: u32 = ${STORE.voxel.material}u;
+const GI_VOXEL_EMISSIVE: u32 = ${STORE.voxel.emissive}u;
+const GI_VOXEL_NORMAL: u32 = ${STORE.voxel.normal}u;
+const GI_VOXEL_HISTORY: u32 = ${STORE.voxel.history}u;
+const GI_VOXEL_STATISTICS: u32 = ${STORE.voxel.statistics}u;
+const GI_VOXEL_UPDATED: u32 = ${STORE.voxel.updated}u;
+const GI_VOXEL_FACES: u32 = ${STORE.voxel.faces}u;
+const GI_DISTANCE_FAR: u32 = ${STORE.distanceFar}u;
+const GI_TRACE_MISS: u32 = ${STORE.traceStatus.miss}u;
+const GI_TRACE_HIT: u32 = ${STORE.traceStatus.hit}u;
+const GI_TRACE_UNKNOWN: u32 = ${STORE.traceStatus.unknown}u;
+const GI_CONTROL_HEADER_WORDS: u32 = ${STORE.controlHeaderWords}u;
+const GI_CONTROL_FAULT: u32 = ${STORE.control.fault}u;
+const GI_CONTROL_FREE_CHUNKS: u32 = ${STORE.control.freeChunks}u;
+const GI_CONTROL_COLD_HEAD: u32 = ${STORE.control.coldHead}u;
+const GI_CONTROL_COLD_TAIL: u32 = ${STORE.control.coldTail}u;
+const GI_CONTROL_VISIBLE_HEAD: u32 = ${STORE.control.visibleHead}u;
+const GI_CONTROL_VISIBLE_TAIL: u32 = ${STORE.control.visibleTail}u;
+const GI_CONTROL_AGE_CURSOR: u32 = ${STORE.control.ageCursor}u;
+const GI_CONTROL_REJECTED: u32 = ${STORE.control.rejectedBricks}u;
+const GI_CONTROL_COLD_DROPPED: u32 = ${STORE.control.coldDropped}u;
+const GI_CONTROL_VISIBLE_DROPPED: u32 = ${STORE.control.visibleDropped}u;
+const GI_CONTROL_LIVE_VOXELS: u32 = ${STORE.control.liveVoxels}u;
+const GI_CONTROL_BUILT_BRICKS: u32 = ${STORE.control.builtBricks}u;
+const GI_CONTROL_INITIALIZED: u32 = ${STORE.control.initialized}u;
+const GI_CONTROL_UPDATED: u32 = ${STORE.control.updated}u;
+const GI_CONTROL_UNKNOWN: u32 = ${STORE.control.unknownSamples}u;
+const GI_CONTROL_HITS: u32 = ${STORE.control.hitSamples}u;
+const GI_CONTROL_MISSES: u32 = ${STORE.control.missSamples}u;
+const GI_CONTROL_FAULT_UPDATES: u32 = ${STORE.control.faultUpdates}u;
+const GI_CONTROL_GATHER_RAYS: u32 = ${STORE.control.gatherRays}u;
+const GI_CONTROL_SCHEDULED: u32 = ${STORE.control.scheduled}u;
+
+struct GiWorldParams {
+  offsets: vec4u,      // lookup word base, chunk owner word base, slot word base, ring count
+  capacity: vec4u,    // brick capacity, chunk capacity, voxel stride words, stored face count
+  grid: vec4u,        // levels, logical bricks per axis, trace step limit, frame serial
+  scale: vec4f,       // base voxel size, radiance scale, reserved, reserved
+  queues: vec4u,      // cold queue word base, cold capacity, visible queue word base, visible capacity
+}
+
+fn gi_finite3(value: vec3f) -> bool {
+  return all((bitcast<vec3u>(value) & vec3u(0x7f800000u)) != vec3u(0x7f800000u));
+}
+
+// Shared-exponent RGB9E5 (D3D/Vulkan definition), saturating at 65408 and
+// flushing values below 2^-24. NaN and negative inputs encode zero.
+fn gi_rgb9e5_pack(value: vec3f) -> u32 {
+  let clamped = clamp(select(vec3f(0.0), value, value == value), vec3f(0.0), vec3f(65408.0));
+  let maximum = max(max(clamped.x, clamped.y), clamped.z);
+  if (!(maximum > 0.0000000596)) {
+    return 0u;
+  }
+  var exponent = max(-16, i32(floor(log2(maximum)))) + 16;
+  var denominator = exp2(f32(exponent - 24));
+  if (u32(floor(maximum / denominator + 0.5)) >= 512u) {
+    exponent = exponent + 1;
+    denominator = denominator * 2.0;
+  }
+  let mantissa = min(vec3u(floor(clamped / denominator + vec3f(0.5))), vec3u(511u));
+  return mantissa.x | (mantissa.y << 9u) | (mantissa.z << 18u) | (u32(exponent) << 27u);
+}
+
+fn gi_rgb9e5_unpack(word: u32) -> vec3f {
+  let scale = exp2(f32(i32(word >> 27u) - 24));
+  return vec3f(f32(word & 511u), f32((word >> 9u) & 511u), f32((word >> 18u) & 511u)) * scale;
+}
+
+// sqrt-encoded albedo keeps dark reflectance precision in 8 bits.
+fn gi_albedo_pack(albedo: vec3f, coverage: f32) -> u32 {
+  let encoded = vec4f(sqrt(clamp(albedo, vec3f(0.0), vec3f(1.0))), clamp(coverage, 0.0, 1.0));
+  return pack4x8unorm(encoded);
+}
+
+fn gi_albedo_unpack(word: u32) -> vec4f {
+  let encoded = unpack4x8unorm(word);
+  return vec4f(encoded.rgb * encoded.rgb, encoded.a);
+}
+
+// Octahedral normal, 15 bits per axis; bit 30 two-sided, bit 31 MASK coverage.
+fn gi_normal_pack(normal: vec3f, two_sided: bool, masked: bool) -> u32 {
+  var p = normal.xy / max(abs(normal.x) + abs(normal.y) + abs(normal.z), 1e-20);
+  if (normal.z < 0.0) {
+    p = (vec2f(1.0) - abs(p.yx)) * select(vec2f(-1.0), vec2f(1.0), p >= vec2f(0.0));
+  }
+  let quantized = vec2u(clamp(p * 0.5 + vec2f(0.5), vec2f(0.0), vec2f(1.0)) * 32767.0 + vec2f(0.5));
+  return quantized.x | (quantized.y << 15u) | select(0u, 1u << 30u, two_sided) | select(0u, 1u << 31u, masked);
+}
+
+fn gi_normal_unpack(word: u32) -> vec3f {
+  let p = vec2f(f32(word & 32767u), f32((word >> 15u) & 32767u)) / 32767.0 * 2.0 - vec2f(1.0);
+  var n = vec3f(p, 1.0 - abs(p.x) - abs(p.y));
+  if (n.z < 0.0) {
+    n = vec3f((vec2f(1.0) - abs(n.yx)) * select(vec2f(-1.0), vec2f(1.0), n.xy >= vec2f(0.0)), n.z);
+  }
+  return normalize(n);
+}
+
+fn gi_normal_two_sided(word: u32) -> bool {
+  return (word & (1u << 30u)) != 0u;
+}
+
+// Solstice 7f12a9e7 (MIT, gi_voxel-LICENSE.txt): math.wgsl PCG hash.
+fn gi_pcg(value: u32) -> u32 {
+  let state = value * 747796405u + 2891336453u;
+  let word = ((state >> ((state >> 28u) + 4u)) ^ state) * 277803737u;
+  return (word >> 22u) ^ word;
+}
+
+fn gi_unit_random(value: u32) -> f32 {
+  return f32(gi_pcg(value) >> 8u) / 16777216.0;
+}
+`;

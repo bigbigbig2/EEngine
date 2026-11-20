@@ -10,7 +10,7 @@ export const VSM_DEMO_PRESET = Object.freeze({
   filterRadiusTexels: 1.5,
   depthBiasTexels: 8,
   angularBiasTexels: 0.45,
-  dirtyPageBudget: 1287
+  dirtyPageBudget: 64
 } satisfies Partial<VsmSettings>);
 
 export function setupVsmControls(

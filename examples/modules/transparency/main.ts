@@ -256,7 +256,7 @@ async function start() {
     renderScale: 1,
     ambientOcclusion: { enabled: false },
     screenSpaceReflections: { enabled: true },
-    surfelGi: { enabled: false },
+    globalIllumination: { enabled: false },
     requiredLimits: { maxStorageBuffersPerShaderStage: 16 }
   });
   renderer.bloom_enabled = false;

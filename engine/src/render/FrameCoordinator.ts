@@ -226,6 +226,9 @@ export class FrameCoordinator {
           if (!transaction.current()) throw new Error("Prepared frame transaction became stale");
           transaction.command ??= transaction.prepare!();
           if (transaction.command?.closed) throw new Error("Prepared frame transaction is closed");
+          // Run a trailer's own pre-finish guards here: a stale transaction is
+          // rejected alone and can never abort the frame it would have joined.
+          transaction.command?.onBeforeFinish.send1Checked(transaction.command);
           admitted.push(transaction);
         } catch (error) {
           if (transaction.command && !transaction.command.closed) transaction.command.abort(error);

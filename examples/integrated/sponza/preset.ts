@@ -1,9 +1,9 @@
-import { SURFEL_GI_PRESETS, surfelGiSettings } from "../../../engine/src/index.ts";
+import { globalIlluminationSettings } from "../../../engine/src/render/gi/GlobalIlluminationSettings.ts";
 
 export const SPONZA_CENTER = [-0.484151390183456, 5.211963168697533, -0.3095244287641208] as const;
 
-// Complete donor core at the shared Balanced working-set capacity.
-export const SPONZA_GI = surfelGiSettings(SURFEL_GI_PRESETS.balanced);
+// Scheme S GI, performance profile (half-resolution D), on by default.
+export const SPONZA_GI = globalIlluminationSettings({ enabled: true, profile: "performance" });
 
 // Display adjustment only: the physical lighting and GI transport stay linear.
 export const SPONZA_PRESENTATION_EV = 1;

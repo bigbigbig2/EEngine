@@ -1,6 +1,7 @@
 import type { XeGtaoTemporal } from "../ao/XeGtaoTemporal.js";
 import { ambientOcclusionConsumer } from "../ao/AmbientOcclusionSettings.js";
-import type { SurfelGiRendererFrame } from "../gi/surfel/SurfelGiRenderer.js";
+import type { GiRendererFrame } from "../gi/v3/GiRenderer.js";
+import type { NearestDepthPyramid } from "../depth/NearestDepthPyramid.js";
 import type { ScreenSpaceReflectionsSettings } from "../reflections/ScreenSpaceReflectionsSettings.js";
 import type { SssrRuntime } from "../reflections/SssrRuntime.js";
 import type { FinalPixelLightingFrame } from "../lighting/FinalPixelLightingPublication.js";
@@ -27,7 +28,10 @@ import type { VirtualTextureResidency } from "../../gpu/VirtualTextureResidency.
 /** Only physical, frame-local objects belong here; none enter the topology key. */
 export type SceneFrameBindings = Readonly<{
   kind: "scene";
-  surfelGi?: SurfelGiRendererFrame | null;
+  /** The only `indirect-diffuse` producer (scheme S GI) of this View. */
+  gi?: GiRendererFrame | null;
+  /** Per-View owner of the shared `nearest-depth` product. */
+  nearestDepth?: NearestDepthPyramid | null;
   virtualTextures?: VirtualTextureResidency | null;
   deviceEpoch: number;
   diagnosticsCounterBuffer?: GPUBuffer;
@@ -108,8 +112,14 @@ export function assertFrameProgramBindings(plan: FrameProgram, bindings: FramePr
   if ((request.virtualTextureBanks ?? 0) !== (bindings.virtualTextures?.resources.length ?? 0)) {
     throw new Error("Frame Program virtual texture physical union changed");
   }
-  if ((request.surfelGi === true) !== (bindings.surfelGi != null)) {
+  if ((request.globalIllumination !== undefined) !== (bindings.gi != null)) {
     throw new Error("FrameProgram GI producer and consumer are not atomically ready");
+  }
+  if (
+    (request.globalIllumination !== undefined || (request.reflectionProfile ?? "off") !== "off") &&
+    bindings.nearestDepth == null
+  ) {
+    throw new Error("FrameProgram nearest depth consumers require its View owner");
   }
   if (!!request.hasTransparency !== (bindings.runtime.nativeMaterials?.hasTransparency ?? false)) {
     throw new Error("Frame Program transparency publication changed");

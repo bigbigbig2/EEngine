@@ -213,72 +213,78 @@ export async function runGiV3WorldGpu(device) {
     const binding=createNativeGiBindings({graph:compileAppearanceGraph(builder.build()),bindingSet:{id:0,generation:1,bankDescriptors:[],textureBanks:[]},
       textureRoutingRefs:new Map(),textureMipRanges:new Map(),texturePublications:new Map(),obtainSampler:d=>graphics.samplers.obtain(d)},false,true);
     const geometryMaterials=[{materialSlot:0,binding,constants:Float32Array.from(binding.program.constants)}];
-    const geometryCapacity={fragmentCapacity:65536,attachmentCapacity:65536,maximumBytes:32*1024**2,brickCount:2};
+    // Count encoded passes across an asynchronous preparation on one command.
+    const countPasses=async(command,encode)=>{
+      const encoder=command.gpu_encoder,begin=encoder.beginComputePass;let passes=0;
+      encoder.beginComputePass=function(...args){passes++;return begin.apply(this,args);};
+      try{await encode();}finally{encoder.beginComputePass=begin;}
+      return passes;
+    };
     command=GPUCommandContext.create(graphics,"Renderer/visibility-frame");
-    const abortedGeometry=await worldOwner.prepareGeometry({command,snapshot:frame.snapshot,materials:geometryMaterials,capacity:geometryCapacity});
-    command.abort(new Error("M2 world geometry abort"));await abortedGeometry.retire();
-    const geometryWindows=new Map();
-    for(let begin=0;begin<frame.snapshot.bricks.length;begin+=2) {
+    await worldOwner.prepareGeometry({command,materials:geometryMaterials});
+    command.abort(new Error("world geometry abort"));
+    assert.equal(worldOwner.world.boundGeneration,0,"aborted bind does not publish the snapshot binding");
+    let batches=0;
+    for(;;) {
       command=GPUCommandContext.create(graphics,"Renderer/visibility-frame");
-      const geometry=await worldOwner.prepareGeometry({command,snapshot:frame.snapshot,materials:geometryMaterials,capacity:{...geometryCapacity,brickBegin:begin}});
-      geometryWindows.set(begin,geometry);
-      command.finish();await command.gpuDone;
-      assert.equal((await read(geometry.data))[4],frame.snapshot.generation,"World geometry publishes complete window");
+      const store=await worldOwner.prepareGeometry({command,materials:geometryMaterials});
+      command.finish();await command.gpuDone;await new Promise(resolve=>setTimeout(resolve,20));
+      batches++;
       const pendingRows=await read(frame.snapshot.rows),pendingControl=await read(frame.snapshot.control);
       const dirty=Array.from({length:frame.snapshot.bricks.length},(_,i)=>i).filter(i=>pendingRows[i*8+3]===2&&pendingRows[i*8+6]!==0);
-      assert.equal(pendingControl[5],dirty.length,"completed geometry refills the entire dirty backlog");
+      assert.equal(pendingControl[5],dirty.length,"completed batch refills the entire dirty backlog");
       const queued=Array.from({length:pendingControl[6]},(_,i)=>pendingControl[frame.snapshot.layout.buildQueueWordOffset+i*4]);
       assert.ok(queued.every(i=>dirty.includes(i)),"pending queue contains only unfinished geometry");
+      if(store.buildBacklog===0) break;
+      assert.ok(batches<16,"bounded cold batches drain the complete backlog");
     }
     command=GPUCommandContext.create(graphics,"Renderer/visibility-frame");
-    const sealed=worldOwner.sealGeometry(command);command.finish();await command.gpuDone;
-    assert.equal(await sealed,true,"all windows seal exact pins after fence");
-    assert.equal(frame.snapshot.acceptsGeometryBuilds,false,"sealed snapshot forbids reading released ordinary payload");
-    // Re-capture identical full brick keys without any scene/material change.
-    // Retained windows must survive a new M1 generation and clear its backlog.
+    const idlePasses=await countPasses(command,()=>worldOwner.prepareGeometry({command,materials:geometryMaterials}));
+    command.finish();await command.gpuDone;
+    assert.equal(idlePasses,0,"a stable built world encodes no cold build pass");
+    const builtBefore=(await read(worldOwner.world.control))[11];
+    assert.equal(worldOwner.sealGeometry(),true,"zero fenced backlog releases every source pin");
+    assert.equal(frame.snapshot.acceptsGeometryBuilds,false,"sealed snapshot forbids reading released payload");
+    // Re-capture identical full brick keys: retained rows keep slots/generations,
+    // so the persistent store rebinds without rebuilding any brick.
     worldOwner.demand.revision++;
     for(let i=0;i<4;i++) {
       const request=input();command=request.command;frame=await worldOwner.prepare(request);
       command.finish();await command.gpuDone;await new Promise(resolve=>setTimeout(resolve,0));
     }
-    for(const [begin,geometry] of geometryWindows) {
-      assert.equal(worldOwner.geometry.get(begin),geometry,"unchanged exact-source geometry is retained across directory generations");
-    }
+    command=GPUCommandContext.create(graphics,"Renderer/visibility-frame");
+    await worldOwner.prepareGeometry({command,materials:geometryMaterials});command.finish();await command.gpuDone;
     const reusedControl=await read(frame.snapshot.control);
     assert.equal(reusedControl[5],0,"reused valid geometry leaves no stale dirty work");
-    command=GPUCommandContext.create(graphics,"Renderer/visibility-frame");
-    const abortedQuery=await worldOwner.prepareQuery(command,8*1024**2);
-    command.abort(new Error("M3 World query abort"));await abortedQuery.retire();
-    command=GPUCommandContext.create(graphics,"Renderer/visibility-frame");
-    const query=await worldOwner.prepareQuery(command,128*1024**2);
-    command.finish();await command.gpuDone;
-    command=GPUCommandContext.create(graphics,"Renderer/visibility-frame");
-    assert.equal(await worldOwner.prepareQuery(command,8*1024**2),query,"stable World reuses immutable query/field");
-    command.finish();await command.gpuDone;
+    assert.equal((await read(worldOwner.world.control))[11],builtBefore,"no retained brick is rebuilt across generations");
     const radianceLights=new GPULightCollection(graphics,new SceneLights());
     command=GPUCommandContext.create(graphics,"Renderer/visibility-frame");radianceLights.build(command);command.finish();await command.gpuDone;
     const radianceSky=device.createTexture({size:[1,1],format:"rgba16float",usage:GPUTextureUsage.TEXTURE_BINDING|GPUTextureUsage.COPY_DST});
+    const skyView=radianceSky.createView();
     let radianceRetains=0;
-    const lighting=epoch=>({lightEpoch:epoch,environmentEpoch:epoch,lights:radianceLights,environment:radianceSky.createView(),
+    const lighting=(epoch,view=skyView)=>({lightEpoch:epoch,environmentEpoch:epoch,lights:radianceLights,environment:view,
       sunDirection:[0,0,1],sunIrradiance:[0,0,0],retain:()=>{radianceRetains++;return{valid:true,release:()=>radianceRetains--};}});
     command=GPUCommandContext.create(graphics,"Renderer/visibility-frame");
-    const abortedRadiance=await worldOwner.prepareRadiance(command,lighting(1),32*1024**2,512);
-    assert.equal(await worldOwner.prepareRadiance(command,lighting(1),32*1024**2,512),abortedRadiance,"two Views share one world round");
-    command.abort(new Error("M4 world abort"));await abortedRadiance.retire();
-    assert.equal(worldOwner.radiance,null,"aborted solver candidate does not publish owner");
-    command=GPUCommandContext.create(graphics,"Renderer/visibility-frame");
-    const radiance=await worldOwner.prepareRadiance(command,lighting(1),32*1024**2,512);command.finish();await command.gpuDone;
-    for(let i=1;i<radiance.sweepChunks*2;i++) {
+    await worldOwner.prepareGeometry({command,materials:geometryMaterials});
+    await worldOwner.prepareLighting(command,lighting(1),{serial:1});
+    command.abort(new Error("world lighting abort"));
+    await new Promise(resolve=>setTimeout(resolve,0));
+    assert.equal(worldOwner.worldLighting,null,"aborted lighting candidate does not publish an owner");
+    let owner;
+    for(let i=0;i<4;i++) {
       command=GPUCommandContext.create(graphics,"Renderer/visibility-frame");
-      assert.equal(await worldOwner.prepareRadiance(command,lighting(i+1),32*1024**2,512),radiance,"continuous lighting coalesces through seed and first Jacobi");
+      await worldOwner.prepareGeometry({command,materials:geometryMaterials});
+      const next=await worldOwner.prepareLighting(command,lighting(i+1),{serial:i+2});
       command.finish();await command.gpuDone;
+      if(owner!==undefined) assert.equal(next,owner,"per-frame epochs reuse the captured lighting owner");
+      owner=next;
     }
-    assert.equal(radiance.completedSweeps,2);
     command=GPUCommandContext.create(graphics,"Renderer/visibility-frame");
-    const relit=await worldOwner.prepareRadiance(command,lighting(999),32*1024**2,512);
-    assert.ok(relit!==radiance,"latest light capture accepted at completed sweep boundary");command.finish();await command.gpuDone;
-    worldOwner.retireRadiance();await relit.retire();await radiance.retire();
-    assert.equal(radianceRetains,0,"world releases every lighting snapshot lease");radianceLights.destroy();radianceSky.destroy();
+    await worldOwner.prepareGeometry({command,materials:geometryMaterials});
+    const relit=await worldOwner.prepareLighting(command,lighting(9,radianceSky.createView()),{serial:9});
+    command.finish();await command.gpuDone;
+    assert.ok(relit!==owner,"a new environment capture replaces the lighting owner after submission");
+    assert.equal(worldOwner.worldLighting,relit);
     // Exhausted slot generation is a whole rejection before allocation.
     const savedGeneration=worldOwner.generation;
     worldOwner.generation=0xfffffffe;
@@ -307,7 +313,10 @@ export async function runGiV3WorldGpu(device) {
     for (const source of sources) source.destroy();
     await device.queue.onSubmittedWorkDone();await new Promise(resolve=>setTimeout(resolve,0));
     assert.equal(materialRetains,0,"material captures retired once");
-    assert.equal(accounting.snapshot().totalBytes,0,"all GI snapshot/source accounting returns to zero");
+    await new Promise(resolve=>setTimeout(resolve,50));
+    assert.equal(accounting.snapshot().totalBytes,0,"all GI snapshot/source/world accounting returns to zero");
+    assert.equal(radianceRetains,0,"world releases every lighting capture lease");
+    radianceLights.destroy();radianceSky.destroy();
     // A real secondary device loss tears down snapshots before late retire callbacks.
     const adapter=await navigator.gpu.requestAdapter();assert.ok(adapter);
     assert.ok(adapter.limits.maxStorageBuffersPerShaderStage >= 16);
@@ -326,14 +335,17 @@ export async function runGiV3WorldGpu(device) {
       materialRevision:1,retainMaterial:()=>({valid:true,isCurrent:()=>true,release:()=>lossMaterialReleased++})});
     command.finish();await command.gpuDone;
     command=GPUCommandContext.create(lostGraphics,"Renderer/visibility-frame");
-    const lossQuery=await lossWorld.prepareQuery(command,1024*1024);
-    const lossInputs=lostDevice.createBuffer({size:80,usage:GPUBufferUsage.STORAGE|GPUBufferUsage.COPY_DST});
-    lostDevice.queue.writeBuffer(lossInputs,0,new Float32Array([0,0,0,0,0,0,1,1]));
-    const lossBatch=await lossQuery.prepareBatch(lossInputs,{rayCount:1,queueCapacity:1,stepsPerRound:1,rounds:1,
-      epoch:{device:2,origin:1,light:1,environment:1,camera:0},maximumBytes:1024*1024},lossLedger);
-    lossBatch.encode(command);command.finish();await command.gpuDone;
+    const lossBuilder=new AppearanceGraphBuilder();lossBuilder.output("baseColor",lossBuilder.constant([.2,.4,.6]));
+    const lossBinding=createNativeGiBindings({graph:compileAppearanceGraph(lossBuilder.build()),bindingSet:{id:0,generation:1,bankDescriptors:[],textureBanks:[]},
+      textureRoutingRefs:new Map(),textureMipRanges:new Map(),texturePublications:new Map(),obtainSampler:d=>lostGraphics.samplers.obtain(d)},false,true);
+    await lossWorld.prepareGeometry({command,materials:[{materialSlot:0,binding:lossBinding,constants:Float32Array.from(lossBinding.program.constants)}]});
+    const lossLights=new GPULightCollection(lostGraphics,new SceneLights());lossLights.build(command);
+    const lossSky=lostDevice.createTexture({size:[1,1],format:"rgba16float",usage:GPUTextureUsage.TEXTURE_BINDING});
+    await lossWorld.prepareLighting(command,{lightEpoch:1,environmentEpoch:1,lights:lossLights,environment:lossSky.createView(),
+      sunDirection:[0,0,1],sunIrradiance:[0,0,0],retain:()=>({valid:true,release(){}})},{serial:1});
+    command.finish();await command.gpuDone;
+    assert.ok(lossLedger.snapshot().totalBytes>0,"loss world owns its store and lighting");
     lostDevice.destroy();await lostDevice.lost;await new Promise(resolve=>setTimeout(resolve,0));
-    await lossBatch.retire();await lossQuery.retire();lossInputs.destroy();
     lossWorld.retire();lossWorld.retire();
     assert.equal(lossMaterialReleased,1,"loss followed by late retirement is idempotent");
     assert.equal(lossLedger.snapshot().totalBytes,0,"device loss releases GI buffers and captures");

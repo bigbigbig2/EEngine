@@ -22,7 +22,6 @@ function fixture(t) {
   const renderer = Object.create(Renderer.prototype);
   renderer._graphics = { device: {} };
   renderer.deviceEpoch = 1;
-  renderer.cancelSurfelGiPreparation = () => {};
   t.mock.method(GPUCommandContext, "create", () => command);
   t.mock.method(GeometryProductBytePool, "prepareDeviceFrame", () => {});
   return { renderer, command, resolve, reject };

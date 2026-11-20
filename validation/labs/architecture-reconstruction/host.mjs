@@ -310,7 +310,7 @@ export function installLedger(sweepScene = null, vsmHeaders = false, vsmRepaint 
     graph: renderer.mainFrameGraphEvidence(), admission: renderer.frameSubmissionEvidence(),
     pipelines: renderer.pipelinePreparationEvidence(), temporal: renderer.temporalHistoryEvidence(),
     profile: { ao: renderer.ambientOcclusionSettings, sssr: renderer.screenSpaceReflectionsSettings,
-      gi: renderer.surfelGiSettings, fsr3: renderer.fsr3_enabled, bloom: renderer.bloom_enabled,
+      gi: renderer.globalIlluminationSettings, fsr3: renderer.fsr3_enabled, bloom: renderer.bloom_enabled,
       shadows: renderer.shadowVisibilityEnabled, sse: renderer.packed_visibility_sse_threshold },
     heap: performance.memory ? { used: performance.memory.usedJSHeapSize,
       total: performance.memory.totalJSHeapSize, limit: performance.memory.jsHeapSizeLimit } : null });

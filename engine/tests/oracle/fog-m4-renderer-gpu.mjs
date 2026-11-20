@@ -18,7 +18,7 @@ export async function runFogM4RendererGpu() {
     fixedExposure: 16,
     ambientOcclusion: { enabled: false },
     screenSpaceReflections: { enabled: false },
-    surfelGi: { enabled: false },
+    globalIllumination: { enabled: false },
     imageTextureKernels: await evaluationImageKernels()
   });
   const scene = new Scene();

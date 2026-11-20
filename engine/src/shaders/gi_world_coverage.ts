@@ -173,6 +173,7 @@ fn count(@builtin(global_invocation_id) id: vec3u) {
   var flags = 0u;
   var total = 0u;
   var dirty = select(0u, 1u, brick.previous.x == 0xffffffffu);
+  var soft = 0u;
   for (var slot = 0u; slot < max(params.counts.y, params.capacity.w); slot++) {
     var current: EEngineInstanceRecord;
     var old: EEngineInstanceRecord;
@@ -180,7 +181,10 @@ fn count(@builtin(global_invocation_id) id: vec3u) {
     if (slot < params.capacity.w) { old = previous_instances[slot]; }
     let relevant = instance_relevant(current, brick);
     let was_relevant = instance_relevant(old, brick);
-    if ((relevant || was_relevant) && (catalog[0] != 0u || identity_changed(slot) || changed(current, old))) { dirty = 1u; }
+    if ((relevant || was_relevant) && (identity_changed(slot) || changed(current, old))) { dirty = 1u; }
+    // A changed source signature alone (a different cut/capture of the same
+    // content) is soft: the world store compares its per-brick digest.
+    if ((relevant || was_relevant) && catalog[0] != 0u) { soft = 4u; }
     if (!relevant) { continue; }
     flags |= product_flags(current, brick);
     for (var cluster = first_cluster(current); cluster < params.counts.z; cluster++) {
@@ -206,10 +210,11 @@ fn count(@builtin(global_invocation_id) id: vec3u) {
       retained = 1u;
       // M2 explicitly clears a completed build. A directory refresh cannot
       // silently discard an unconsumed dirty backlog.
-      dirty = atomicLoad(&control[old_at + 6u]);
+      dirty = atomicLoad(&control[old_at + 6u]) | soft;
       atomicStore(&control[used_base() + old_slot], 1u);
     }
   }
+  if (retained == 0u && soft != 0u) { dirty = 1u; }
   // Geometry bit1 and attribute/radiance bit2 are separate invalidation causes.
   // A material-only revision preserves the geometry slot/generation.
   if (catalog[3] != 0u && total > 0u) { dirty |= 2u; }
@@ -339,7 +344,7 @@ fn merge(@builtin(global_invocation_id) id: vec3u) {
         atomicStore(&control[at], id.x);
         atomicStore(&control[at + 1u], rows[id.x].slot);
         atomicStore(&control[at + 2u], rows[id.x].generation);
-        atomicStore(&control[at + 3u], 0u);
+        atomicStore(&control[at + 3u], rows[id.x].dirty);
       }
     }
   }
@@ -379,14 +384,6 @@ fn reschedule() {
   atomicStore(&control[8], (queued + 127u) / 128u);
   atomicStore(&control[9], 1u);
   atomicStore(&control[10], 1u);
-}
-// This stage is encoded only after the host compared complete immutable
-// source/material/key domains. The retained geometry still certifies GPU pub.
-@compute @workgroup_size(128)
-fn reuse_geometry(@builtin(global_invocation_id) id:vec3u) {
-  if(id.x>=params.revision.w||references[1].x!=params.revision.y) {return;}
-  let brick=params.revision.z+id.x;
-  if(brick<params.counts.x&&rows[brick].state==2u) {rows[brick].dirty=0u;}
 }
 @compute @workgroup_size(128)
 fn scatter(@builtin(global_invocation_id) id: vec3u) {

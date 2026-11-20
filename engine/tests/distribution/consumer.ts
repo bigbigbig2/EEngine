@@ -146,25 +146,30 @@ export async function runDistributionConsumer() {
     check(Number(renderer.frame_count) === 3, "textured native frame must submit");
     await renderer.device.queue.onSubmittedWorkDone();
     check(errors.length === 0, errors.join("\n"));
-    // Installed-package Surfel GI exercises runtime noise URL, attribution,
-    // source-free WorldRay/material bindings and public breaking API exports.
+    // Installed-package GI exercises the voxel world build (WorldRay source/
+    // material bindings), screen probes and the public settings API.
     const giMaterial = new StandardMaterial();
     giMaterial.diffuse_color.set(0.7, 0.3, 0.1, 1);
     const giMesh = Mesh.from(new BoxGeometry(2, 2, 2), giMaterial);
     giMesh.position.x = 1;
     scene.add(giMesh);
-    renderer.setSurfelGiSettings({ enabled: true, capacity: 128 });
+    renderer.setGlobalIlluminationSettings({ enabled: true, profile: "performance" });
     await renderer.prepare(scene);
     const target = renderer.frame_count + 3;
-    for (let tries = 0; tries < 3000 && renderer.frame_count < target; tries++) {
+    // Frames never wait for the GI world; it becomes live in the background.
+    for (
+      let tries = 0;
+      tries < 3000 && (renderer.frame_count < target || renderer.globalIlluminationEvidence(scene)?.worldReady !== true);
+      tries++
+    ) {
       renderer.render(scene, camera);
       await new Promise((resolve) => setTimeout(resolve, 2));
     }
-    check(renderer.frame_count === target, "installed Surfel GI frame must submit");
+    check(renderer.frame_count >= target, "installed GI frame must submit");
     await renderer.device.queue.onSubmittedWorkDone();
     check(
-      renderer.surfelGiEvidence(scene)?.frames.some((frame) => frame > 0),
-      "installed cache consumer"
+      renderer.globalIlluminationEvidence(scene)?.worldReady === true,
+      "installed GI world live"
     );
     check(errors.length === 0, errors.join("\n"));
     return {
@@ -172,7 +177,7 @@ export async function runDistributionConsumer() {
       workerProfiles: ["portable-single", "portable-pool", "isolated-pthreads"],
       dynamicWasm: true,
       imageGpu: true,
-      surfelGi: true,
+      globalIllumination: true,
       errors
     };
   } finally {

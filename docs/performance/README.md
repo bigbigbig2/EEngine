@@ -10,7 +10,7 @@ verifies:
 
 # 性能基线摘要
 
-本页汇总当前 `master`（`6c526446`，含 V6 M1–M6 主链，生产 GI 为 Surfel V2）的已实测性能基线。原始超大 JSON/CSV/PNG/PDF 诊断归档已从工作树移除以降低维护与检索开销；如需追溯历史原始数据，可通过 Git 直接提取：
+本页汇总当前 `master`（`6c526446`，含 V6 M1–M6 主链，生产 GI 为 Surfel V2）的已实测性能基线。2026-11-20 W5 起生产 GI 改为方案 S，带 GI 的新整帧基线（Sponza / Dungeon / Bistro，GTX 1650 Ti）见[最终收敛执行记录 §14](../implementation/eengine-final-convergence-execution-2026-11.md)。原始超大 JSON/CSV/PNG/PDF 诊断归档已从工作树移除以降低维护与检索开销；如需追溯历史原始数据，可通过 Git 直接提取：
 
 ```bash
 git show 6c526446:docs/performance/<path>

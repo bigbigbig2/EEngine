@@ -48,7 +48,7 @@ async function runCoverage(clusterRecovery, rejectPressure = false) {
   }
   const renderer = new Renderer({ imageTextureKernels: await evaluationImageKernels(),
     enableVsm: false, enablePhysicalEnvironment: false, ambientOcclusion: { enabled: false },
-    screenSpaceReflections: { enabled: false }, surfelGi: { enabled: false },
+    screenSpaceReflections: { enabled: false }, globalIllumination: { enabled: false },
     autoExposure: false, fixedExposure: 1, frameGeometry: { maxBytes: 262144 } });
   let frame, execution, capture;
   try {

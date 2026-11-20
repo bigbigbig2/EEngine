@@ -226,7 +226,7 @@ async function start(): Promise<void> {
     renderScale: 1,
     ambientOcclusion: { enabled: true, mode: "fast" },
     screenSpaceReflections: { enabled: false },
-    surfelGi: { enabled: false }
+    globalIllumination: { enabled: false }
   });
   initializing = loader.initialize(renderer, { context }).then(() => {
     initialized = true;

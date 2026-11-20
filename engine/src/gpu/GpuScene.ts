@@ -1628,6 +1628,15 @@ export class GpuScene {
     });
   }
 
+  /** Non-throwing companion of {@link queryBindings}: true when `command` may
+   * read query bindings now (no uncommitted mutation, or `command` owns it).
+   * Currentness predicates use this so a mutation owned by another command
+   * (for example the frame a trailing transaction joins) reads as "stale"
+   * instead of escaping as an exception. */
+  queryBindingsReadable(command?: GPUCommandContext | GpuSceneCommand): boolean {
+    return this.pendingMutation === null || (command !== undefined && command === this.pendingMutationCommand);
+  }
+
   /** Query captures the same frame-readable table used by this mutation's
    * consumers, including growth and new high-water slots. Another command must
    * wait for publication; it must never combine old counts with candidate bytes.

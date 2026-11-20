@@ -23,5 +23,6 @@ node validation/labs/architecture-reconstruction/run.mjs --scene=bistro --target
 | `--vsm-headers [--vsm-repaint]` | 采集 VSM 失效/脏页/选中计数；repaint 为强制作业对照 |
 | `--geometry-replay [--replay-from=<json>]` | 固定 VG 页发布序列的配对对照 |
 | `--trace-vt-copies` | 冷流式 VT atlas copy 观察 |
+| `--gi=0\|1\|quality` | 追加示例 `?gi=`（Bistro 默认关、Dungeon 默认开；Sponza 不接受）；发布 `renderState` GI 证据的示例只在 GI 世界 live 后计 warmup |
 
 Unknown（Worker self time、每资源 VRAM、DRAM 流量等）不补猜值。单元验证：`node --test engine/tests/unit/architecture-ledger.test.mjs validation/tests/architecture-reconstruction-summary.test.mjs`；真实 GPU 生命周期：`node tools/gpu-oracle.mjs framegraph-lifecycle`。V6 实测结论见 [V6 收敛记录](../../../docs/implementation/eengine-v6-overall-convergence-2026-11.md)。

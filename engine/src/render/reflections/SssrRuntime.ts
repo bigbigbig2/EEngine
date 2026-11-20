@@ -16,7 +16,6 @@ import { SSSR_TEMPORAL_WGSL } from "../../shaders/sssr_temporal.js";
 import { SSSR_SPATIAL_WGSL } from "../../shaders/sssr_spatial.js";
 import { SSSR_FINISH_WGSL } from "../../shaders/sssr_composite.js";
 import {
-  sssrDepthReduceWgsl,
   SSSR_BLUE_NOISE_WGSL,
   SSSR_INDIRECT_WGSL
 } from "../../shaders/sssr_prepare.js";
@@ -64,6 +63,8 @@ export interface SssrFrameInput {
   readonly height: number;
   readonly receivers: GPUBuffer;
   readonly depth: GPUTexture;
+  /** Shared FrameProgram `nearest-depth` (logical mips 1..6, half extent). */
+  readonly nearestDepth: GPUTexture;
   readonly opaqueRadiance: GPUTexture;
   readonly environment: GPUTexture;
   readonly atmosphere?: import("../environment/PhysicalEnvironmentRuntime.js").PhysicalEnvironmentView | null;
@@ -93,8 +94,6 @@ export interface SssrFrameInput {
 }
 
 type Stage =
-  | "depthFirstReduce"
-  | "depthReduce"
   | "noise"
   | "args"
   | "classify"
@@ -119,8 +118,6 @@ interface Workset {
   readonly textures: GPUTexture[];
   readonly buffers: GPUBuffer[];
   readonly uniforms: readonly GPUBuffer[];
-  readonly depth: GPUTexture;
-  readonly depthViews: GPUTextureView[];
   readonly surfaces: readonly [GPUBuffer, GPUBuffer];
   readonly lobes: readonly LobeResources[];
   readonly raw: GPUTexture;
@@ -298,13 +295,6 @@ export class SssrRuntime {
 
   private async initializePipelines(opticalProfile: "none" | "air" | "cloud"): Promise<void> {
     const definitions: readonly [Stage, string, readonly GPUBindGroupLayoutEntry[], boolean][] = [
-      ["depthFirstReduce", sssrDepthReduceWgsl(true), [sampled(0, "depth"), output(1, "r32float")], false],
-      [
-        "depthReduce",
-        sssrDepthReduceWgsl(false),
-        [sampled(0, "unfilterable-float"), output(1, "r32float")],
-        false
-      ],
       ["noise", SSSR_BLUE_NOISE_WGSL, [uniform(0), storage(1, false), output(2, "rg8unorm")], false],
       ["args", SSSR_INDIRECT_WGSL, [uniform(0), storage(1, false), storage(2, true)], false],
       [
@@ -602,6 +592,14 @@ export class SssrRuntime {
       }
     }
     if (
+      input.nearestDepth.format !== "r32float" ||
+      input.nearestDepth.width !== Math.max(1, input.width >> 1) ||
+      input.nearestDepth.height !== Math.max(1, input.height >> 1) ||
+      input.nearestDepth.mipLevelCount < Math.max(1, capacity.mipCount - 1)
+    ) {
+      throw new RangeError("SSSR nearest depth does not match the shared pyramid contract");
+    }
+    if (
       input.output &&
       (input.output === input.opaqueRadiance || (input.output.usage & GPUTextureUsage.STORAGE_BINDING) === 0)
     ) {
@@ -793,17 +791,6 @@ export class SssrRuntime {
           texture(`lobe${lobe}/statistics1`, "rgba16float", capacity.workWidth, capacity.workHeight)
         ]
       }));
-      const depth = texture(
-        "coarse reverse-Z hierarchy",
-        "r32float",
-        Math.max(1, capacity.width >> 1),
-        Math.max(1, capacity.height >> 1),
-        1,
-        Math.max(1, capacity.mipCount - 1)
-      );
-      const depthViews = Array.from({ length: depth.mipLevelCount }, (_, mip) =>
-        depth.createView({ baseMipLevel: mip, mipLevelCount: 1 })
-      );
       const surfaces = [0, 1].map((index) =>
         buffer(
           `work surface ${index}`,
@@ -857,8 +844,6 @@ export class SssrRuntime {
         textures,
         buffers,
         lobes,
-        depth,
-        depthViews,
         surfaces,
         uniforms,
         raw,
@@ -970,17 +955,7 @@ export class SssrRuntime {
           8,
           { buffer: set.args, offset: SSSR_PREPARE_ARGS_OFFSET }
         );
-        for (let mip = 1; mip < set.capacity.mipCount; mip++) {
-          this.dispatch(
-            encoder,
-            mip === 1 ? "depthFirstReduce" : "depthReduce",
-            [mip === 1 ? this.view(input.depth) : set.depthViews[mip - 2]!, set.depthViews[mip - 1]!],
-            Math.max(1, input.width >> mip),
-            Math.max(1, input.height >> mip),
-            8,
-            { buffer: set.args, offset: SSSR_PREPARE_ARGS_OFFSET + mip * SSSR_TRACE_ARGS_BYTES }
-          );
-        }
+        // The nearest pyramid is the shared FrameProgram `nearest-depth` product.
       }
       this.dispatchCommon(
         encoder,
@@ -1092,7 +1067,7 @@ export class SssrRuntime {
       entries: [
         { binding: 0, resource: { buffer: set.uniforms[lobe]! } },
         { binding: 1, resource: { buffer: input.receivers, size: set.capacity.receiverBytes } },
-        { binding: 2, resource: this.view(set.depth) },
+        { binding: 2, resource: this.view(input.nearestDepth) },
         { binding: 3, resource: { buffer: input.currentExposure, size: 4 } },
         { binding: 4, resource: { buffer: input.previousExposure, size: 4 } },
         { binding: 5, resource: { buffer: set.surfaces[this.requirePending().write] } },
@@ -1295,7 +1270,7 @@ export class SssrRuntime {
       coat: set.lobes[1]?.radiance[write],
       baseStatistics: set.lobes[0]!.statistics[write],
       coatStatistics: set.lobes[1]?.statistics[write],
-      depth: set.depth,
+      depth: pending.input.nearestDepth,
       rayLength: set.rayLength,
       counts: set.counts,
       args: set.args,

@@ -5,14 +5,14 @@ Use `ExampleDebugPanel` with `panel.folder`, `panel.bind`, `panel.action` and
 The host/theme/binding is independent of scene choice. Engine DevTools
 remains a separate diagnostics/Views UI; this module adds no effect controls to it.
 
-All 17 runtime pages use this host. `panel-layout.ts` owns the seven ordered
+All 16 runtime pages use this host. `panel-layout.ts` owns the seven ordered
 directories: 场景 / 相机 / 画面输出 / 光照与环境 / 渲染效果 / 几何与可见性 /
 诊断与资源. Local `panel.ts` declarations retain scene operations and startup
 editing values; imperative labs compose the same directories. Mount
 `mountLibraryPanel` **after** applying the scene's startup preset. It does not
 write settings while mounting or reading back values. `panel-modules.ts` owns
-the complete shared VSM / XeGTAO / SSSR / Surfel GI editors, validators and
-per-mount preset restore. GI allocation drafts require explicit application.
+the complete shared VSM / XeGTAO / SSSR / GI editors, validators and
+per-mount preset restore. GI exposes only enable and profile (performance/quality).
 `example-control-definitions.ts` shares scalar metadata,
 `example-control-choices.ts` installs supported debug choices, and the AO/SSSR/VSM
 helpers connect changed fields to their real owners. Page-specific scene actions,
@@ -28,10 +28,9 @@ Module membership (default enablement remains authored by each scene):
 | Living Room | XeGTAO, SSSR (initially off) |
 | XeGTAO Dungeon | XeGTAO |
 | SSSR Kitchen | SSSR |
-| Surfel GI | VSM, Surfel GI |
 | Weather, Transparency | VSM, SSSR (Weather initially off) |
 | Bistro | VSM, XeGTAO, SSSR |
-| Dungeon, Sponza | VSM, XeGTAO, SSSR, Surfel GI |
+| Dungeon, Sponza | VSM, XeGTAO, SSSR, GI |
 
 Physical sky controls preserve scene angle conventions via explicit scene ports.
 Renderer/VSM/GI observations share the diagnostics directory. The actual engine
@@ -66,11 +65,11 @@ Use real domain defaults/validators, not another UI-owned settings store.
 
 ```ts
 const panel = new ExampleDebugPanel({ title: "Example", subtitle: "Native shading" });
-const gi = panel.folder("Surfel GI");
+const gi = panel.folder("GI");
 panel.bind(gi, {
-  label: "Multi-bounce",
-  read: () => renderer.surfelGiSettings.multiBounce,
-  write: (multiBounce) => renderer.setSurfelGiSettings({ multiBounce })
+  label: "启用",
+  read: () => renderer.globalIlluminationSettings.enabled,
+  write: (enabled) => renderer.setGlobalIlluminationSettings({ enabled })
 });
 panel.setEnabled(true); // after actual owner initialization
 ```

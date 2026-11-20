@@ -56,7 +56,7 @@ Resolve每full像素固定四个低率候选，用真实代表源坐标计算空
 
 ## Native、FSR与调试
 
-Native最终Scalar R8 float binding11/Lagarde，Directional R32 uint/Bent/GTSO和off静态布局不改；material min、diffuse multi-bounce、direct micro/VSM min、SurfelGI材质AO作用域、SSSR response/baseline同源保持。FSR3只重建已正确遮蔽的颜色，不承担AO积分/专用去噪。
+Native最终Scalar R8 float binding11/Lagarde，Directional R32 uint/Bent/GTSO和off静态布局不改；material min、diffuse multi-bounce、direct micro/VSM min、GI D 材质 AO 作用域、SSSR response/baseline同源保持。FSR3只重建已正确遮蔽的颜色，不承担AO积分/专用去噪。
 
 真实debug：`ao-raw`=Main，`ao-temporal`=低率AO history，`ao-spatial`=时域后空间结果，`ambient-occlusion`=生产Full Resolve，`ambient-occlusion-temporal`=该AO灰度输入现有FSR3后的输出，`none`=最终着色。Raw/temporal/spatial为Scalar线性值，Resolve含curve/strength，不能直接比较它们的灰度当重复遮蔽。所有debug读生产resource，不造额外AO producer。
 

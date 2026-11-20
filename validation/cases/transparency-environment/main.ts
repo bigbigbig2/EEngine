@@ -344,7 +344,7 @@ async function run() {
       renderScale: 1,
       ambientOcclusion: { enabled: false },
       screenSpaceReflections: { enabled: true },
-      surfelGi: { enabled: false },
+      globalIllumination: { enabled: false },
       requiredFeatures: ["timestamp-query"],
       requiredLimits: { maxStorageBuffersPerShaderStage: 16 }
     });

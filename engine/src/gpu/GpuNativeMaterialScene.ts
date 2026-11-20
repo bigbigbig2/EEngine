@@ -88,10 +88,8 @@ interface Snapshot {
   readonly hasLit: boolean;
   readonly hasOpaqueLit: boolean;
   readonly usesVirtualTextures: boolean;
-  readonly surfelGiEnabled: boolean;
-  readonly surfaceGiEnabled: boolean;
+  readonly giEnabled: boolean;
   readonly giMaterials: readonly NativeSceneGiMaterial[];
-  readonly surfaceGiMaterials: readonly NativeSceneGiMaterial[];
   ready: boolean;
 }
 
@@ -213,8 +211,7 @@ export class GpuNativeMaterialScene {
   private queryPoisoned = false;
   private retirementComplete = false;
   private destroyed = false;
-  private surfelGiEnabled = false;
-  private surfaceGiEnabled = false;
+  private giEnabled = false;
   private upgrading = false;
   private upgradeError: unknown;
   private readonly budgetedPreparation: boolean;
@@ -230,7 +227,7 @@ export class GpuNativeMaterialScene {
     command: GPUCommandContext,
     private readonly physicalSun: boolean,
     initialReflectionProfile: SssrProfile = "off",
-    surfelGi = false,
+    globalIllumination = false,
     private localLights = true,
     initialVsmFilter: VsmFilterMode = "stable-pcf",
     initialAmbientOcclusion: AmbientOcclusionConsumer = "scalar",
@@ -302,7 +299,7 @@ export class GpuNativeMaterialScene {
       this.reflections = initialReflectionProfile;
       this.vsmFilter = initialVsmFilter;
       this.ambientOcclusion = initialAmbientOcclusion;
-      this.surfelGiEnabled = surfelGi;
+      this.giEnabled = globalIllumination;
       let initial: Snapshot | undefined;
       this.dirty = false;
       this.ready = (async () => {
@@ -418,7 +415,9 @@ export class GpuNativeMaterialScene {
         frameCommand.device === this.graphics.device &&
         (this.prepared === null
           ? this.active === snapshot
-          : this.preparedCommand === frameCommand && this.prepared === snapshot),
+          : this.prepared === snapshot &&
+            // A trailer of the preparing frame reads the same unchanged snapshot.
+            (this.preparedCommand === frameCommand || this.active === snapshot)),
       revision: snapshot.revision,
       publication: snapshot.publication,
       sources: snapshot.sources,
@@ -445,16 +444,16 @@ export class GpuNativeMaterialScene {
 
   /** Lightweight diffuse projection over the exact retained material/texture
    * publication. No normal/coat or full Surface query evaluation. */
-  retainGi(command: GPUCommandContext, surface = false): NativeSceneGiLease {
+  retainGi(command: GPUCommandContext): NativeSceneGiLease {
     const lease = this.retainResources(command);
     try {
       const snapshot = this.prepared ?? this.active!;
-      if (!(surface ? snapshot.surfaceGiEnabled : snapshot.surfelGiEnabled)) {
+      if (!snapshot.giEnabled) {
         throw new Error("GI material demand is not published");
       }
       // Never resample authored state here: it may have changed after this
       // command selected its immutable native publication.
-      const materials = surface ? snapshot.surfaceGiMaterials : snapshot.giMaterials;
+      const materials = snapshot.giMaterials;
       return Object.freeze({
         get valid() {
           return lease.valid;
@@ -530,27 +529,38 @@ export class GpuNativeMaterialScene {
     }
   }
 
-  /** GI shader demand and its lightweight projection share the existing native
-   * candidate/commit boundary. Disabled scenes build no GI projection. */
-  setSurfelGiEnabled(enabled: boolean): void {
+  /** GI D consumption and the world voxel material projection (base colour,
+   * coverage, emissive, normal) share the native candidate/commit boundary.
+   * Disabled scenes build no GI projection. */
+  setGiEnabled(enabled: boolean): void {
     if (this.prepared !== null || this.stopped) {
-      throw new Error("Query material demand changes require a live frame boundary");
+      throw new Error("GI material demand changes require a live frame boundary");
     }
-    if (this.surfelGiEnabled !== enabled) {
-      this.surfelGiEnabled = enabled;
+    if (this.giEnabled !== enabled) {
+      this.giEnabled = enabled;
       this.dirty = true;
     }
   }
 
-  /** Staged V3 demand; does not enable a second production lighting path. */
-  setSurfaceGiEnabled(enabled: boolean): void {
-    if (this.prepared !== null || this.stopped) {
-      throw new Error("Surface GI projection changes require a live frame boundary");
-    }
-    if (this.surfaceGiEnabled !== enabled) {
-      this.surfaceGiEnabled = enabled;
-      this.dirty = true;
-    }
+  /** This frame's Final Pixel programs consume FrameProgram `indirect-diffuse`. */
+  get giConsumed(): boolean {
+    const snapshot = this.prepared ?? this.candidate ?? this.active;
+    return snapshot !== null && !snapshot.bootstrap && snapshot.giEnabled;
+  }
+
+  /** The committed full (non-bootstrap) snapshot publishes the GI projection. */
+  get giMaterialsPublished(): boolean {
+    const snapshot = this.active;
+    return snapshot !== null && !snapshot.bootstrap && snapshot.ready && snapshot.giEnabled;
+  }
+
+  /** True when an independent (non-frame) command may call {@link retainGi}
+   * right now: the committed GI projection is published, no frame command owns
+   * a prepared candidate, and the scene is neither retired nor query-poisoned.
+   * Asynchronous GI preparation checks this instead of racing publication;
+   * the next attempt picks up the newer committed snapshot. */
+  get giQueryAvailable(): boolean {
+    return this.giMaterialsPublished && this.prepared === null && !this.stopped && !this.queryPoisoned;
   }
 
   get reflectionProfile(): SssrProfile {
@@ -592,7 +602,7 @@ export class GpuNativeMaterialScene {
         }
       }
       if (this.candidate !== null) return true;
-      if (this.surfaceDiagnostic || this.surfelGiEnabled || this.surfaceGiEnabled) {
+      if (this.surfaceDiagnostic) {
         if (this.upgradeError !== undefined) throw this.upgradeError;
         return false;
       }
@@ -796,7 +806,6 @@ export class GpuNativeMaterialScene {
     const sources: Omit<NativeMaterialPublicationSource, "bindingSet" | "descriptor">[] = [];
     const values: Float32Array<ArrayBuffer>[] = [];
     const giMaterials: NativeSceneGiMaterial[] = [];
-    const surfaceGiMaterials: NativeSceneGiMaterial[] = [];
     const bindingSets = this.bindingSets();
     const resolved = this.materialSources.map((source, sourceIndex) => {
       const set = bindingSets.find((set) => set.id === source.textureBindingSetId);
@@ -913,12 +922,9 @@ export class GpuNativeMaterialScene {
       const parameters = parametersFor(program);
       const inputs = inputsFor(program);
       const constants = nativeMaterialParameters(program, parameters);
-      if (this.surfelGiEnabled || this.surfaceGiEnabled) {
+      if (this.giEnabled) {
         const masked = this.materialProfiles[sourceIndex]!.masked;
-        for (const surface of [false, true]) {
-          if (!(surface ? this.surfaceGiEnabled : this.surfelGiEnabled)) {
-            continue;
-          }
+        {
           const binding = createNativeGiBindings(
             {
               graph: source.graph,
@@ -931,15 +937,14 @@ export class GpuNativeMaterialScene {
               ...(this.products ? { packedProducts: this.products } : {}),
               obtainSampler: (descriptor) => this.graphics.samplers.obtain(descriptor)
             },
-            masked,
-            surface
+            masked
           );
           const numeric = nativeMaterialParameters(binding.program, parametersFor(binding.program));
           const dynamic = inputsFor(binding.program);
           const giConstants = new Float32Array(numeric.length + dynamic.length);
           giConstants.set(numeric);
           giConstants.set(dynamic, numeric.length);
-          (surface ? surfaceGiMaterials : giMaterials).push(
+          giMaterials.push(
             Object.freeze({
               materialSlot: source.materialSlot,
               binding,
@@ -1061,16 +1066,7 @@ export class GpuNativeMaterialScene {
       previous.surfaceDiagnostic === this.surfaceDiagnostic &&
       previous.clouds === this.clouds &&
       previous.localLights === this.localLights &&
-      previous.surfelGiEnabled === this.surfelGiEnabled &&
-      previous.surfaceGiEnabled === this.surfaceGiEnabled &&
-      surfaceGiMaterials.every((material, index) => {
-        const old = previous.surfaceGiMaterials[index];
-        return old !== undefined && material.binding.program.key === old.binding.program.key &&
-          old.alphaCutoff === material.alphaCutoff && sameAlphaHash(old.alphaHash,material.alphaHash) &&
-          material.constants.length === old.constants.length && material.constants.every((value, i) => Object.is(value, old.constants[i])) &&
-          material.binding.entries.length === old.binding.entries.length &&
-          material.binding.entries.every((entry, i) => entry.resource === old.binding.entries[i]!.resource);
-      }) &&
+      previous.giEnabled === this.giEnabled &&
       giMaterials.every((material, index) => {
         const old = previous.giMaterials[index];
         return (
@@ -1184,7 +1180,7 @@ export class GpuNativeMaterialScene {
         unlit: this.materialProfiles[index]!.unlit,
         reactive: true,
         finalPixel: true,
-        surfelGi: this.surfelGiEnabled,
+        globalIllumination: this.giEnabled && !bootstrap,
         localLights: this.localLights,
         vsmFilter: this.vsmFilter,
         ambientOcclusion: bootstrap ? "off" : this.ambientOcclusion,
@@ -1236,10 +1232,8 @@ export class GpuNativeMaterialScene {
       surfaceDiagnostic: this.surfaceDiagnostic,
       clouds: this.clouds,
       localLights: this.localLights,
-      surfelGiEnabled: this.surfelGiEnabled,
-      surfaceGiEnabled: this.surfaceGiEnabled,
+      giEnabled: this.giEnabled,
       giMaterials: Object.freeze(giMaterials),
-      surfaceGiMaterials: Object.freeze(surfaceGiMaterials),
       reflections,
       vsmFilter: this.vsmFilter,
       ambientOcclusion: bootstrap ? "off" : this.ambientOcclusion,
@@ -1286,7 +1280,7 @@ export class GpuNativeMaterialScene {
       this.materialProfiles[index]!.unlit,
       ...(source.graph.samples.length || this.products ? [set.id, set.generation] : []),
       this.products,
-      this.surfelGiEnabled,
+      this.giEnabled,
       ...(source.graph.samples.length ? set.textureBanks : []),
       ...(physicalProfile?.banks.flatMap((bank) => [bank.segment, bank.view]) ?? []),
       "coverage-profile",

@@ -60,7 +60,7 @@ export async function runPineNeedleRendererGpu() {
     scene.add(mesh, light);
     renderer = new Renderer({ autoExposure: false, fixedExposure: 4, enableVsm: true,
       enablePhysicalEnvironment: true, ambientOcclusion: { enabled: false },
-      screenSpaceReflections: { enabled: false }, surfelGi: { enabled: false },
+      screenSpaceReflections: { enabled: false }, globalIllumination: { enabled: false },
       imageTextureKernels: await evaluationImageKernels() });
     const context = new OffscreenCanvas(512, 512).getContext("webgpu");
     await renderer.initialize({ context });

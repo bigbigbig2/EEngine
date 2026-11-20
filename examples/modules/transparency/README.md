@@ -1,6 +1,6 @@
 # Layered Transparency Lab
 
-独立 Material & Transparency Pavilion。开放式建筑展厅、石材/陶瓷/金属、对比背景、六块双面透明薄片与透明球，采用现有 GPU-Driven Geometry、Native Surface、K=4 layered OIT 与物理天空 IBL。没有大地形、云或 Fog。默认原生比例 **1**、VSM + SSSR + FSR3 开启，Bloom / AO / Surfel GI 关闭。
+独立 Material & Transparency Pavilion。开放式建筑展厅、石材/陶瓷/金属、对比背景、六块双面透明薄片与透明球，采用现有 GPU-Driven Geometry、Native Surface、K=4 layered OIT 与物理天空 IBL。没有大地形、云或 Fog。默认原生比例 **1**、VSM + SSSR + FSR3 开启，Bloom / AO / GI 关闭。
 
 在 `examples/` 运行：
 

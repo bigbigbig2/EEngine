@@ -12,7 +12,10 @@ import {
   SCREEN_SPACE_REFLECTIONS_DEFAULT_SETTINGS,
   resolveScreenSpaceReflectionsSettings
 } from "../../engine/src/render/reflections/ScreenSpaceReflectionsSettings.ts";
-import { SURFEL_GI_DEFAULTS, surfelGiSettings } from "../../engine/src/render/gi/surfel/SurfelGiSettings.ts";
+import {
+  GLOBAL_ILLUMINATION_DEFAULTS,
+  globalIlluminationSettings
+} from "../../engine/src/render/gi/GlobalIlluminationSettings.ts";
 import { panelFrameControl, allowPanelFrame } from "../shared/panel-frame-control.ts";
 
 function fixture() {
@@ -34,7 +37,7 @@ function fixture() {
     vsmSettings: { ...VSM_DEFAULT_SETTINGS, depthBiasTexels: 3 },
     ambientOcclusionSettings: { ...AMBIENT_OCCLUSION_DEFAULT_SETTINGS, radiusMeters: 0.5 },
     screenSpaceReflectionsSettings: SCREEN_SPACE_REFLECTIONS_DEFAULT_SETTINGS,
-    surfelGiSettings: SURFEL_GI_DEFAULTS,
+    globalIlluminationSettings: GLOBAL_ILLUMINATION_DEFAULTS,
     setVsmSettings(patch) {
       writes.push(["vsm", patch]);
       this.vsmSettings = resolveVsmSettings(this.vsmSettings, patch);
@@ -50,9 +53,9 @@ function fixture() {
         patch
       );
     },
-    setSurfelGiSettings(patch) {
+    setGlobalIlluminationSettings(patch) {
       writes.push(["gi", patch]);
-      this.surfelGiSettings = surfelGiSettings(patch, this.surfelGiSettings);
+      this.globalIlluminationSettings = globalIlluminationSettings(patch, this.globalIlluminationSettings);
     }
   };
   mountEffectModules(panel, () => renderer, ["vsm", "ao", "sssr", "gi"]);
@@ -80,14 +83,14 @@ test("one effect field changes only its owner and invalid input changes nothing"
   assert.equal(writes.length, 1);
 });
 
-test("GI capacity drafts allocate only on explicit apply; restore uses authored preset", () => {
+test("GI profile writes only the GI owner; restore uses the authored preset", () => {
   const { bindings, actions, renderer, writes } = fixture();
-  bindings.get("容量（应用后重建）/Surfel 容量").write(65536);
-  assert.equal(writes.length, 0);
-  actions.get("容量（应用后重建）/应用容量修改")();
-  assert.equal(renderer.surfelGiSettings.capacity, 65536);
-  actions.get("Surfel GI/恢复本示例模块预设")();
-  assert.deepEqual(renderer.surfelGiSettings, SURFEL_GI_DEFAULTS);
+  bindings.get("GI/档位").write("quality");
+  assert.deepEqual(writes, [["gi", { profile: "quality" }]]);
+  assert.equal(renderer.globalIlluminationSettings.profile, "quality");
+  assert.throws(() => bindings.get("GI/档位").write("ultra"), /profile/i);
+  actions.get("GI/恢复本示例模块预设")();
+  assert.deepEqual(renderer.globalIlluminationSettings, GLOBAL_ILLUMINATION_DEFAULTS);
 });
 
 test("navigation and observation have stable separate homes", () => {

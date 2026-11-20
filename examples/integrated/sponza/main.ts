@@ -19,7 +19,7 @@ import { readDevToolsFrames, nativeScopeSummary } from "../../../engine/src/devt
 
 import { loadCookedScene } from "../../lib/cooked-scene.ts";
 import { exampleImageKernels } from "../../shared/image-kernels.ts";
-import { DEMO_CAPTURE_BUDGET, mountDemoDevTools } from "../../shared/devtools-host.ts";
+import { DEMO_CAPTURE_BUDGET, createDevToolsHost, mountDemoDevTools } from "../../shared/devtools-host.ts";
 import { ExampleFramePacing } from "../../shared/frame-pacing.ts";
 import { setupAoControls } from "../../shared/ao-controls.ts";
 import { AO_DEMO_PRESET } from "../../shared/ao-preset.ts";
@@ -63,6 +63,9 @@ let releasePromise: Promise<void> | undefined;
 let disposeDevTools: (() => void) | undefined;
 let resizeObserver: ResizeObserver | undefined;
 let ready = false;
+// Full shading (no bootstrap), complete current-view textures and live GI.
+let fullQualityMs: number | null = null;
+let giLiveMs: number | null = null;
 let closing = false;
 let paused = query.has("paused");
 let initialized = false;
@@ -138,8 +141,27 @@ function quality() {
     qualitySearchPassed: false
   };
 }
+function observeQuality(active: Renderer | undefined): void {
+  if (!active || fullQualityMs !== null || closing || active.sceneUsesBootstrapShading(scene)) return;
+  const evidence = active.graphics.texture_residency_if_created?.evidence();
+  const texturesReady =
+    evidence !== undefined &&
+    (evidence.virtual?.sources ? evidence.virtual.complete && !evidence.virtual.limited : evidence.pendingTextureCount === 0) &&
+    !evidence.pendingTextureCount;
+  const giEnabled = active.globalIlluminationSettings.enabled;
+  const giReady = !giEnabled || active.globalIlluminationEvidence(scene)?.worldReady === true;
+  if (giEnabled && giReady && giLiveMs === null) {
+    giLiveMs = performance.now() - started;
+    setPhase("GI world live");
+  }
+  if (texturesReady && giReady) {
+    fullQualityMs = performance.now() - started;
+    setPhase("Current-view texture demand ready / GI live");
+  }
+}
 function liveReport() {
   const active = initialized ? renderer : undefined;
+  observeQuality(active);
   // Async preparation creates deferred attempts too; inspect the bounded store
   // before filtering, rather than let the last 32 empty attempts hide submits.
   const capturedFrames = active ? readDevToolsFrames(active.devtools) : [];
@@ -175,7 +197,7 @@ function liveReport() {
           vsmSettings: active.vsmSettings,
           ao: active.ambientOcclusionSettings,
           ssr: active.screenSpaceReflectionsSettings,
-          gi: active.surfelGiSettings,
+          gi: active.globalIlluminationSettings,
           fsr3: active.fsr3_enabled,
           jitter: active.temporal_jitter_enabled,
           bloom: active.bloom_enabled,
@@ -185,8 +207,13 @@ function liveReport() {
           presentationEv: Number(ui.value("display-exposure"))
         }
       : null,
-    surfelGi: active?.surfelGiEvidence(scene) ?? null,
+    gi: active?.globalIlluminationEvidence(scene) ?? null,
     refinement: active?.sceneRefinementEvidence(scene) ?? null,
+    load: {
+      fullGeometrySettled: active?.sceneRefinementEvidence(scene)?.phase === "view-settled",
+      fullQualityMs,
+      giLiveMs
+    },
     texture: active?.graphics.texture_residency_if_created?.evidence() ?? null,
     geometry: active ? geometryProductGpuBudgetEvidence(active.device) : null,
     streaming: active?.geometryStreamingEvidence(scene) ?? null,
@@ -215,7 +242,7 @@ function liveReport() {
       completeCommandGpuMs: percentile(
         gpu.flatMap((scope) => (scope.commandSpanMs === null ? [] : [scope.commandSpanMs]))
       ),
-      note: "CPU render() calls exclude async resumes. GPU uses the complete command span, including Surfel GI/query loops and copies; serial samples are not wall FPS."
+      note: "CPU render() calls only. GPU uses the complete command span, including GI and copies; serial samples are not wall FPS."
     },
     budget: SPONZA_RESOURCE_BUDGET,
     exposureDiagnostic
@@ -272,10 +299,9 @@ function syncEffects(): void {
   renderer.shadowVisibilityEnabled = ui.flag("vsm");
   renderer.setAmbientOcclusionSettings({ enabled: ui.flag("xegtao") });
   renderer.setScreenSpaceReflectionsSettings({ enabled: ui.flag("ssr") });
-  renderer.setSurfelGiSettings({
+  renderer.setGlobalIlluminationSettings({
     enabled: ui.flag("gi"),
-    multiBounce: ui.flag("gi-multi-bounce"),
-    debug: ui.value("gi-debug") as typeof SPONZA_GI.debug
+    profile: ui.value("gi-profile") as typeof SPONZA_GI.profile
   });
   renderer.bloom_enabled = ui.flag("bloom");
   renderer.fsr3_enabled = ui.flag("fsr3");
@@ -297,11 +323,10 @@ function syncPresentationExposure(): void {
   ui.text("display-exposure-value", `${ev >= 0 ? "+" : ""}${ev.toFixed(2)} EV`);
 }
 
-function compareGi(mode: "all" | "direct-only" | "irradiance"): void {
+function compareGi(mode: "all" | "direct-only"): void {
   ui.set("gi", true);
   ui.set("debug-view", "none");
   if (renderer) renderer.render_debug_view = "none";
-  ui.set("gi-debug", mode === "irradiance" ? "irradiance" : "off");
   ui.set("lighting-contribution", mode === "direct-only" ? "direct-only" : "all");
   syncEffects();
   applySun();
@@ -337,10 +362,9 @@ function restore(integrated: boolean): void {
   for (const id of ["vsm", "xegtao", "ssr", "fsr3", "jitter", "hzb", "sun-calendar", "aerial-perspective"])
     ui.set(id, true);
   ui.set("gi", integrated);
-  ui.set("gi-multi-bounce", SPONZA_GI.multiBounce);
+  ui.set("gi-profile", SPONZA_GI.profile);
   ui.set("bloom", false);
   ui.set("render-scale", "1");
-  ui.set("gi-debug", SPONZA_GI.debug);
   ui.set("debug-view", "none");
   ui.set("lighting-contribution", "all");
   for (const [id, value] of [
@@ -353,7 +377,7 @@ function restore(integrated: boolean): void {
     ["sse", 4]
   ] as const)
     ui.set(id, String(value));
-  renderer?.setSurfelGiSettings({ ...SPONZA_GI, enabled: integrated });
+  renderer?.setGlobalIlluminationSettings({ ...SPONZA_GI, enabled: integrated });
   ui.set("display-exposure", String(integrated ? SPONZA_PRESENTATION_EV : 0));
   syncPresentationExposure();
   ui.run("ao-reset");
@@ -474,7 +498,12 @@ async function releaseAll(): Promise<void> {
     await cooked?.dispose();
     cooked = undefined;
     const texture = textureOwner?.evidence() ?? null;
+    // Scene release retires the scene's content (leases, shared products);
+    // the device-epoch Product tables and byte pool persist until renderer
+    // destroy by design (GpuModelResidency), so the ledger is checked after
+    // destroy below, not here.
     const geometry = initialized && active ? geometryProductGpuBudgetEvidence(active.device) : null;
+    const content = initialized && active ? active.sourcePublicationEvidence() : null;
     const textureOwnerZero =
       !texture ||
       (texture.allocatedBytes === 0 &&
@@ -489,22 +518,38 @@ async function releaseAll(): Promise<void> {
       ...teardown,
       texture,
       geometry,
+      content: content
+        ? {
+            contents: content.contents,
+            cachedContents: content.cachedContents,
+            leases: content.leases,
+            sharedGeometryProducts: content.sharedGeometryProducts
+          }
+        : null,
       textureOwnerZero,
-      sceneGi: initialized ? (active?.surfelGiEvidence(scene) ?? null) : null
+      sceneGi: initialized ? (active?.globalIlluminationEvidence(scene) ?? null) : null
     };
     if (!textureOwnerZero) throw new Error("Sponza texture owner did not retire after release fence");
-    if (geometry && geometry.totalBytes !== 0)
-      throw new Error("Sponza geometry owner did not retire after release fence");
+    if (content && (content.leases !== 0 || content.sharedGeometryProducts !== 0))
+      throw new Error(`Sponza geometry content did not retire after release fence: ${JSON.stringify({ contents: content.contents, leases: content.leases, sharedGeometryProducts: content.sharedGeometryProducts })}`);
   } catch (error) {
     releaseError = error;
   } finally {
     await cooked?.dispose();
     cooked = undefined;
+    const device = initialized ? active?.device : undefined;
     active?.destroy();
     await Promise.resolve();
     await Promise.resolve();
+    const geometryAfterDestroy = device ? geometryProductGpuBudgetEvidence(device) : null;
+    if (!releaseError && geometryAfterDestroy && geometryAfterDestroy.totalBytes !== 0) {
+      releaseError = new Error(
+        `Sponza geometry owner did not retire after device-epoch teardown: ${JSON.stringify(geometryAfterDestroy)}`
+      );
+    }
     teardown = {
       ...teardown,
+      geometryAfterDestroy,
       accountingAfterDestroy: accounting?.snapshot(true) ?? null,
       error: releaseError ? String(releaseError) : null
     };
@@ -539,7 +584,7 @@ async function start(): Promise<void> {
     enablePhysicalEnvironment: true,
     ambientOcclusion: AO_DEMO_PRESET,
     screenSpaceReflections: SSSR_KITCHEN_PRESET,
-    surfelGi: SPONZA_GI,
+    globalIllumination: SPONZA_GI,
     autoExposure,
     fixedExposure,
     exposure,
@@ -678,11 +723,11 @@ function refreshDetails(): void {
     "vsm-state/pages": String(shadow?.pendingPages ?? 0),
     "vsm-state/misses": String(shadow?.allocationMisses ?? 0),
     "vsm-state/rasterFailures": String(shadow?.rasterFailure ?? 0),
-    "render-state/effects": "VSM / XeGTAO / SSSR / Surfel GI / FSR3 (see switches)",
+    "render-state/effects": "VSM / XeGTAO / SSSR / GI / FSR3 (see switches)",
     "render-state/frame": String(s.frame),
     "render-state/viewport": `${s.viewport.width} x ${s.viewport.height}`,
     "render-state/refinement": s.refinement?.phase ?? "preparing",
-    "render-state/giBytes": mib(s.surfelGi?.memoryBytes),
+    "render-state/giBytes": mib(s.gi ? s.gi.worldBytes + s.gi.screenBytes : undefined),
     "metrics/triangles": String(s.asset?.triangles ?? "--"),
     "metrics/materials": String(s.asset?.materials ?? "--"),
     "metrics/images": String(s.asset?.images ?? "--"),
@@ -695,7 +740,7 @@ function refreshDetails(): void {
     "scope/runtime": "Offline AVIF/exact products; runtime BC7/BC5/BC4 + VT",
     "scope/license": "CryEngine asset terms / Spark explicit local evaluation rights",
     "scope/limitations":
-      "Surfel GI bias/noise/convergence; no local shadows or full BLEND; no formal FPS claim"
+      "GI voxel-level bias/convergence; no local shadows or full BLEND; no formal FPS claim"
   };
   for (const [key, value] of Object.entries(values)) cells.get(key)!.textContent = value;
   const firstFrame = s.refinement?.firstCompletedAtMs;
@@ -711,7 +756,7 @@ function refreshDetails(): void {
   ui.text("quick-gpu", s.timing.completeCommandGpuMs?.p50.toFixed(2) ?? "--");
   ui.text(
     "gi-state",
-    `${r?.surfelGiSettings.enabled ? "Surfel GI on" : "Surfel GI off"} / ${s.surfelGi?.frames[0] ?? 0} frames / ${mib(s.surfelGi?.memoryBytes)}`
+    `${r?.globalIlluminationSettings.enabled ? `GI ${r.globalIlluminationSettings.profile}` : "GI off"} / ${s.gi?.worldReady ? "live" : "preparing"} / ${mib(s.gi ? s.gi.worldBytes + s.gi.screenBytes : undefined)}`
   );
   ui.text("fsr3-generation", String(r?.temporalHistoryEvidence().fsr3Generation ?? 0));
   aoControls.refresh();
@@ -720,8 +765,7 @@ function refreshDetails(): void {
 
 for (const id of [
   "gi",
-  "gi-multi-bounce",
-  "gi-debug",
+  "gi-profile",
   "vsm",
   "xegtao",
   "ssr",
@@ -735,13 +779,10 @@ for (const id of [
     if (!renderer) return;
     switch (id) {
       case "gi":
-        renderer.setSurfelGiSettings({ enabled: ui.flag(id) });
+        renderer.setGlobalIlluminationSettings({ enabled: ui.flag(id) });
         break;
-      case "gi-multi-bounce":
-        renderer.setSurfelGiSettings({ multiBounce: ui.flag(id) });
-        break;
-      case "gi-debug":
-        renderer.setSurfelGiSettings({ debug: ui.value(id) as typeof SPONZA_GI.debug });
+      case "gi-profile":
+        renderer.setGlobalIlluminationSettings({ profile: ui.value(id) as typeof SPONZA_GI.profile });
         break;
       case "vsm":
         renderer.shadowVisibilityEnabled = ui.flag(id);
@@ -799,7 +840,6 @@ ui.onAction("restore-bistro", () => restore(false));
 ui.onAction("restore-integrated", () => restore(true));
 ui.onAction("gi-compare-final", () => compareGi("all"));
 ui.onAction("gi-compare-direct", () => compareGi("direct-only"));
-ui.onAction("gi-compare-indirect", () => compareGi("irradiance"));
 ui.set("display-exposure", String(SPONZA_PRESENTATION_EV));
 ui.onChange("display-exposure", syncPresentationExposure);
 syncPresentationExposure();
@@ -964,12 +1004,23 @@ ui.onAction("export", () => {
   setTimeout(() => URL.revokeObjectURL(url), 1000);
 });
 Object.assign(window, { sponzaDemo: { report, release, frames, setPaused, setCamera, viewpoint } });
+// Same validation-host status/capture port as Bistro and Dungeon (L4 qualification host).
+Object.assign(window, {
+  rendererDevTools: createDevToolsHost({
+    renderer: () => renderer,
+    report,
+    release,
+    observations: () => ({ cpu, intervals }),
+    resetSamples,
+    setCamera: (position, target, cut) => setCamera(position, target, cut),
+    closeView: () => viewpoint("overview")
+  })
+});
 window.addEventListener("pagehide", () => {
   void release().catch(failCleanup);
 });
 ui.set("gi", SPONZA_GI.enabled);
-ui.set("gi-multi-bounce", SPONZA_GI.multiBounce);
-ui.set("gi-debug", SPONZA_GI.debug);
+ui.set("gi-profile", SPONZA_GI.profile);
 void start()
   .then(() => {
     observeRendererControls(ui, () => renderer);

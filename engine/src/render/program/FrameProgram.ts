@@ -3,6 +3,7 @@ import { nativeSurfaceDebugMode } from "../../debug/NativeSurfaceDebug.js";
 import { AO_PROFILES, type AmbientOcclusionMode } from "../ao/AmbientOcclusionSettings.js";
 import { isSssrProfile, type SssrProfile } from "../reflections/SssrAbi.js";
 import type { ScreenSpaceReflectionResolution } from "../reflections/ScreenSpaceReflectionsSettings.js";
+import type { GlobalIlluminationProfile } from "../gi/GlobalIlluminationSettings.js";
 /** The finite set of products with real Module A producers and consumers. */
 import type { RenderDebugView } from "../../debug/RenderDebugView.js";
 import {
@@ -26,7 +27,7 @@ export type FrameProduct =
   | "final-transparency-mask"
   | "environment-resolved-hdr"
   | "reflection-surface"
-  | "reflection-depth"
+  | "nearest-depth"
   | "indirect-diffuse"
   | "indirect-specular"
   | "opaque-reflected-radiance"
@@ -56,7 +57,8 @@ export type FrameProgramStage =
   | "local-light-work"
   | "xe-gtao"
   | "vsm"
-  | "surfel-gi"
+  | "nearest-depth"
+  | "global-illumination"
   | "sssr"
   | "surface"
   | "clouds"
@@ -117,7 +119,8 @@ export type FrameProgramRequest = FrameProgramBase &
         bootstrapShading?: boolean;
         hasOpaqueLit?: boolean;
         hasTransparency?: boolean;
-        surfelGi?: boolean;
+        /** Scheme S GI profile; absent means no `indirect-diffuse` producer. */
+        globalIllumination?: GlobalIlluminationProfile;
         reflectionProfile?: SssrProfile;
         reflectionResolution?: ScreenSpaceReflectionResolution;
         reflectionDebugLobe?: 0 | 1;
@@ -288,13 +291,13 @@ const PRODUCT_SPEC: Readonly<
     version: "frame",
   },
   "indirect-diffuse": {
-    producer: "surfel-gi",
-    domain: "internal-full",
+    producer: "global-illumination",
+    domain: "internal-half",
     format: "rgba16float",
-    value: "unexposed linear Rec709 diffuse irradiance over pi",
-    coverage: "full internal",
-    invalid: "zero indirect diffuse",
-    version: "frame",
+    value: "unexposed linear Rec709 diffuse irradiance over pi with linear view depth",
+    coverage: "opaque surface texels; quality profile at full internal extent",
+    invalid: "alpha zero: consumer keeps diffuse IBL",
+    version: "history-role",
   },
   "reflection-surface": {
     producer: "surface",
@@ -305,8 +308,8 @@ const PRODUCT_SPEC: Readonly<
     invalid: "zero invalid record",
     version: "frame",
   },
-  "reflection-depth": {
-    producer: "sssr",
+  "nearest-depth": {
+    producer: "nearest-depth",
     domain: "internal-full",
     format: "r32float",
     value: "full precision nearest reverse depth pyramid",
@@ -533,10 +536,10 @@ const INPUT_CONTRACTS: Readonly<
   "reflection-surface": {
     "surface-radiance": { domain: "internal-full", value: "working-linear pre-exposed" },
   },
-  "reflection-depth": { depth: { domain: "internal-full", value: "reverse depth" } },
+  "nearest-depth": { depth: { domain: "internal-full", value: "reverse depth" } },
   "indirect-specular": {
     "reflection-surface": { domain: "internal-full", value: "packed Native base/coat receiver and baseline" },
-    "reflection-depth": { domain: "internal-full", value: "full precision nearest reverse depth pyramid" },
+    "nearest-depth": { domain: "internal-full", value: "full precision nearest reverse depth pyramid" },
     "surface-radiance": { domain: "internal-full", value: "working-linear pre-exposed" },
     "temporal-seed": {
       domain: "internal-full",
@@ -631,9 +634,9 @@ const INPUT_CONTRACTS: Readonly<
     "surface-radiance": { domain: "internal-full", value: "working-linear pre-exposed" },
   },
   "indirect-diffuse": {
-    visibility: { domain: "internal-full", value: "packed VisibilityKey" },
-    "meshlet-work": { domain: "gpu-work", value: "bounded GPU MeshletWork" },
     depth: { domain: "internal-full", value: "reverse depth" },
+    "nearest-depth": { domain: "internal-full", value: "full precision nearest reverse depth pyramid" },
+    "shadow-sampling": { domain: "gpu-work", value: "post-content VSM sampling contract" },
   },
   "temporal-response": { visibility: { domain: "internal-full", value: "packed VisibilityKey" } },
   "temporal-seed": {
@@ -679,9 +682,10 @@ const INPUT_CONTRACTS: Readonly<
   },
   "surface-radiance": {
     "opaque-directional": { domain: "internal-full", value: "unexposed Rec709 solar irradiance and VSM visibility" },
+    // Native bilaterally upsamples a half-extent D (quality profile: full).
     "indirect-diffuse": {
-      domain: "internal-full",
-      value: "unexposed linear Rec709 diffuse irradiance over pi",
+      domain: "internal-half",
+      value: "unexposed linear Rec709 diffuse irradiance over pi with linear view depth",
     },
     visibility: { domain: "internal-full", value: "packed VisibilityKey" },
     "meshlet-work": { domain: "gpu-work", value: "bounded GPU MeshletWork" },
@@ -823,7 +827,7 @@ function normalizeRequest(request: FrameProgramRequest): FrameProgramRequest {
   }
   const debugView = request.debugView ?? RenderDebugViewValue.None;
   if (request.bootstrapShading && (request.environmentSource !== "physical" || request.hasTransparency ||
-      request.surfelGi || request.clouds || request.fog || reflectionProfile !== "off" || aoProfile !== "off" ||
+      request.globalIllumination !== undefined || request.clouds || request.fog || reflectionProfile !== "off" || aoProfile !== "off" ||
       (shadowProfile !== "off" && shadowProfile !== "shadow-disabled"))) {
     throw new Error("Bootstrap Frame Program requires the opaque clear-sky startup profile");
   }
@@ -871,7 +875,7 @@ function structuralKey(request: FrameProgramRequest): string {
     request.bootstrapShading === true,
     request.hasOpaqueLit ?? request.hasLit,
     !!request.hasTransparency,
-    request.surfelGi === true,
+    request.globalIllumination ?? "off",
     request.reflectionProfile ?? "off",
     request.reflectionResolution ?? "low-rate",
     request.reflectionProfile === "base" && request.reflectionDebugLobe === 1,
@@ -895,15 +899,22 @@ function dependencies(product: FrameProduct, request: FrameProgramRequest): read
     case "cloud-prefix":
       return [];
     case "indirect-diffuse":
-      return ["visibility", "meshlet-work", "depth"];
+      return [
+        "depth",
+        "nearest-depth",
+        ...(request.physicalEnvironment &&
+        (request.shadowProfile === "vsm-directional-high" || request.shadowProfile === "vsm-directional-bounded")
+          ? ["shadow-sampling" as const]
+          : []),
+      ];
     case "reflection-surface":
       return ["surface-radiance"];
-    case "reflection-depth":
+    case "nearest-depth":
       return ["depth"];
     case "indirect-specular":
       return [
         "reflection-surface",
-        "reflection-depth",
+        "nearest-depth",
         "surface-radiance",
         "temporal-seed",
         "temporal-response",
@@ -1045,7 +1056,7 @@ function dependencies(product: FrameProduct, request: FrameProgramRequest): read
         "depth",
         ...(request.physicalEnvironment && !request.bootstrapShading && (request.hasOpaqueLit ?? request.hasLit) ? ["opaque-directional" as const] : []),
         ...((request.hasLit && !request.bootstrapShading) || request.fog ? ["local-light-work" as const] : []),
-        ...(request.surfelGi ? ["indirect-diffuse" as const] : []),
+        ...(request.globalIllumination !== undefined ? ["indirect-diffuse" as const] : []),
         ...(request.physicalEnvironment &&
         (request.shadowProfile === "vsm-directional-high" ||
           request.shadowProfile === "vsm-directional-bounded")
@@ -1116,6 +1127,9 @@ export function frameUsesInlineTemporalClassification(request: {
 
 function productSpec(product: FrameProduct, request: Extract<FrameProgramRequest, { kind: "scene" }>) {
   const spec = PRODUCT_SPEC[product];
+  if (product === "indirect-diffuse" && request.globalIllumination === "quality") {
+    return { ...spec, domain: "internal-full" as const };
+  }
   if (product === "indirect-visibility") {
     const mode = request.aoProfile === "off" ? "fast" : (request.aoProfile ?? "fast");
     return { ...spec, format: AO_PROFILES[mode].format };
@@ -1161,8 +1175,13 @@ function createProgram(request: FrameProgramRequest, key: string): FrameProgram 
     if (!PRODUCT_SPEC[product]) throw new Error(`Frame Program has no producer for ${product}`);
     visiting.add(product);
     for (const dependency of dependencies(product, request)) {
-      const expected = INPUT_CONTRACTS[product][dependency];
-      const actual = PRODUCT_SPEC[dependency];
+      const declared = INPUT_CONTRACTS[product][dependency];
+      // D's extent follows the GI profile; Native's bilateral consumer accepts both.
+      const expected =
+        declared !== undefined && dependency === "indirect-diffuse"
+          ? { ...declared, domain: productSpec(dependency, request).domain }
+          : declared;
+      const actual = productSpec(dependency, request);
       if (!expected || !actual) {
         throw new Error(`Frame Program ${product} has undeclared input or producer ${dependency}`);
       }
@@ -1213,7 +1232,10 @@ function createProgram(request: FrameProgramRequest, key: string): FrameProgram 
       ? ["vsm" as const]
       : []),
     ...(request.aoProfile !== "off" ? ["xe-gtao" as const] : []),
-    ...(request.surfelGi ? ["surfel-gi" as const] : []),
+    ...(request.globalIllumination !== undefined || isSssrProfile(request.reflectionProfile)
+      ? ["nearest-depth" as const]
+      : []),
+    ...(request.globalIllumination !== undefined ? ["global-illumination" as const] : []),
     ...(request.clouds ? ["clouds" as const] : []),
     "surface",
     ...(needTemporalMask ? ["temporal-classification" as const] : []),

@@ -64,15 +64,37 @@ test("native material and VT diagnostics consume the actual Surface before recon
   }
 });
 
-test("Surfel GI publishes one full-rate diffuse product before Surface", () => {
-  const program = buildFrameProgram({ ...scene, surfelGi: true });
-  assert.ok(program.stages.indexOf("surfel-gi") < program.stages.indexOf("surface"));
+test("GI is the single indirect-diffuse producer after VSM and before Surface", () => {
+  const program = buildFrameProgram({ ...scene, globalIllumination: "performance", shadowProfile: "vsm-directional-high" });
+  const stages = program.stages;
+  assert.ok(stages.indexOf("vsm") < stages.indexOf("global-illumination"));
+  assert.ok(stages.indexOf("nearest-depth") < stages.indexOf("global-illumination"));
+  assert.ok(stages.indexOf("global-illumination") < stages.indexOf("surface"));
   const diffuse = program.facts.find((fact) => fact.product === "indirect-diffuse");
-  assert.equal(diffuse.version, "frame");
+  assert.equal(diffuse.producer, "global-illumination");
+  assert.equal(diffuse.version, "history-role");
   assert.equal(diffuse.format, "rgba16float");
   assert.deepEqual(diffuse.consumers, ["surface"]);
-  assert.deepEqual(diffuse.extent, [640, 360]);
-  assert.equal(program.facts.some(fact => /residual|gi-source/.test(fact.product)), false);
+  // Performance D is half extent; Native bilaterally upsamples.
+  assert.deepEqual(diffuse.extent, [320, 180]);
+  const nearest = program.facts.find((fact) => fact.product === "nearest-depth");
+  assert.equal(nearest.producer, "nearest-depth");
+  assert.deepEqual(nearest.consumers, ["global-illumination"]);
+  const quality = buildFrameProgram({ ...scene, globalIllumination: "quality" });
+  assert.deepEqual(quality.facts.find((fact) => fact.product === "indirect-diffuse").extent, [640, 360]);
+  assert.notEqual(quality.key, program.key);
+  assert.equal(program.facts.some((fact) => /residual|gi-source|surfel/.test(fact.product)), false);
+});
+
+test("nearest depth has one producer shared by GI and SSSR", () => {
+  const program = buildFrameProgram({ ...scene, globalIllumination: "performance", reflectionProfile: "base-coat" });
+  const nearest = program.facts.filter((fact) => fact.product === "nearest-depth");
+  assert.equal(nearest.length, 1);
+  assert.deepEqual([...nearest[0].consumers].sort(), ["global-illumination", "sssr"]);
+  assert.equal(program.stages.filter((stage) => stage === "nearest-depth").length, 1);
+  const off = buildFrameProgram(scene);
+  assert.equal(off.products.includes("nearest-depth"), false);
+  assert.equal(off.products.includes("indirect-diffuse"), false);
 });
 
 test("Bloom upsamples each mip at its high input extent", () => {
@@ -808,7 +830,7 @@ test("SSSR declares finite opaque correction and selected debug dependencies", (
   assert.notEqual(on.key, off.key);
   for (const product of [
     "reflection-surface",
-    "reflection-depth",
+    "nearest-depth",
     "indirect-specular",
     "opaque-reflected-radiance",
   ]) {

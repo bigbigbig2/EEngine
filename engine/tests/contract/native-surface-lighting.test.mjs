@@ -61,7 +61,7 @@ test("directional AO is decoded once in material scope and shared by IBL and SSS
   assert.doesNotMatch(environment, /eengine_specular_ao_lagarde\(/);
 });
 
-test("Surfel GI is one texture read without provenance or repeated pi/AO", () => {
+test("GI D is one bilateral read without provenance or repeated pi/AO; unsupported texels keep IBL", () => {
   const graph = new AppearanceGraphBuilder();
   graph.output("baseColor", graph.constant([0.2, 0.3, 0.4]));
   const program = lowerNativeMaterial(compileAppearanceGraph(graph.build()));
@@ -72,10 +72,14 @@ test("Surfel GI is one texture read without provenance or repeated pi/AO", () =>
     reactive: true,
     physicalSun: true,
     finalPixel: true,
-    surfelGi: true
+    globalIllumination: true
   });
-  assert.match(descriptor.source, /let gi = textureLoad\(native_gi_diffuse, vec2i\(pixel\), 0\).rgb/);
-  assert.match(descriptor.source, /let diffuse = gi \* material.diffuse \* occlusion.material_visibility;/);
+  assert.match(descriptor.source, /let gi = native_gi_irradiance\(pixel, view_depth\);/);
+  assert.match(
+    descriptor.source,
+    /select\(irradiance \* material.diffuse \* RECIPROCAL_PI \* diffuse_ao, gi.rgb \* material.diffuse \* occlusion.material_visibility, gi.a > 0.0\)/
+  );
+  assert.match(descriptor.source, /fn native_gi_irradiance\(pixel: vec2u, view_depth: f32\) -> vec4f/);
   assert.doesNotMatch(descriptor.source, /scgi_|SCGI_|gi \* material.diffuse \* RECIPROCAL_PI/);
   assert.ok(descriptor.groups[1].some((entry) => entry.binding === 17 && entry.texture));
 });

@@ -1,4 +1,3 @@
-import type { WorldRayBvhPlan } from "../render/rayquery/WorldRayBvhLayout.js";
 import { WORLD_RAY_INSTANCE_WGSL } from "../render/rayquery/WorldRayAbi.js";
 import { GEOMETRY_QUERY_DIRECTORY_CLUSTER_BYTES } from "../gpu/GeometryQueryDirectory.js";
 import { frameGeometrySourceWgsl, FRAME_ATTRIBUTE_OCT_DECODE_WGSL } from "./geometry_source_decode.js";
@@ -134,39 +133,4 @@ fn affine_point(values: array<f32, 12>, point: vec3f, w: f32) -> vec3f {
     code = code.replace(/product_heap\[([^\[\]]+)\]/g, "world_ray_metadata($1)");
   }
   return code;
-}
-
-/** Build-only projection. Exact f32 positions are derived once per content/cut
- * and shared across scene instances. No ray work is performed here. */
-export function worldRayGeometryWgsl(plan: WorldRayBvhPlan, writePositions = false): string {
-  return /* wgsl */ `
-${worldRaySourceWgsl()}
-@group(0) @binding(0) var<uniform> source_geometry: GeometrySettings;
-@group(0) @binding(1) var<storage, read_write> scratch: array<u32>;
-${writePositions ? "@group(0) @binding(13) var<storage, read_write> intersection_positions: array<vec4u>;" : ""}
-@compute @workgroup_size(128)
-fn bounds(@builtin(global_invocation_id) id: vec3u) {
-  geometry = source_geometry;
-  if (id.x >= geometry.primitive_count) { return; }
-  let triangle = query_triangle(id.x);
-  ${
-    writePositions
-      ? `
-  intersection_positions[id.x * 3u] = vec4u(bitcast<vec3u>(triangle.p0), select(0u, triangle.primitive + 1u, triangle.valid));
-  intersection_positions[id.x * 3u + 1u] = vec4u(bitcast<vec3u>(triangle.p1), triangle.meshlet);
-  intersection_positions[id.x * 3u + 2u] = vec4u(bitcast<vec3u>(triangle.p2), triangle.source_primitive);`
-      : ""
-  }
-  var low = min(min(triangle.p0, triangle.p1), triangle.p2);
-  var high = max(max(triangle.p0, triangle.p1), triangle.p2);
-  if (!triangle.valid) { low = vec3f(1.0); high = vec3f(-1.0); }
-  let at = ${plan.scratch.ranges.primitiveBounds!.offset / 4}u + id.x * 8u;
-  for (var axis = 0u; axis < 3u; axis++) {
-    scratch[at + axis] = bitcast<u32>(low[axis]);
-    scratch[at + 4u + axis] = bitcast<u32>(high[axis]);
-  }
-  scratch[at + 3u] = id.x;
-  scratch[at + 7u] = triangle.primitive;
-}
-`;
 }

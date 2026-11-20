@@ -36,7 +36,7 @@ import {
 } from "../../../engine/src/index.ts";
 import { ExampleFramePacing } from "../../shared/frame-pacing.ts";
 import { createTextureQualityReader } from "./texture-quality.ts";
-import { connectDungeonGiControls, dungeonGiStartup } from "./surfel-gi-controls.ts";
+import { connectDungeonGiControls, dungeonGiStartup } from "./gi-controls.ts";
 import { dungeonResourceBudget } from "./resource-budget.ts";
 import { TransparencyMode } from "../../../engine/src/material/enums.ts";
 import { geometryProductGpuBudgetEvidence } from "../../../engine/src/gpu/GeometryProductGpuBudget.ts";
@@ -348,7 +348,7 @@ function snapshot() {
     },
     stable: {
       cpuScope:
-        "Synchronous render() calls including deferred ticks, not submitted-frame CPU; interaction sampled separately; async resumes and preparation callbacks excluded. Canonical View prepare scopes cover admitted synchronous segments; Surfel GI wait scopes are async wall, not CPU busy.",
+        "Synchronous render() calls including deferred ticks, not submitted-frame CPU; interaction sampled separately; async resumes and preparation callbacks excluded. Canonical View prepare scopes cover admitted synchronous segments.",
       interactionCpuMs: percentile(interactionCpu),
       pacing: {
         mode: framePacing?.mode ?? (performanceCapture ? "max-throughput" : "interactive"),
@@ -441,8 +441,8 @@ function snapshot() {
       authoredLights: 0,
       authoredHdr: false,
       ssr: renderer?.screenSpaceReflectionsSettings ?? null,
-      surfelGi: renderer?.surfelGiSettings ?? null,
-      surfelGiEvidence: renderer?.surfelGiEvidence() ?? null,
+      globalIllumination: renderer?.globalIlluminationSettings ?? null,
+      globalIlluminationEvidence: renderer?.globalIlluminationEvidence() ?? null,
       stages: renderer?.mainFrameGraphEvidence()?.program.stages ?? [],
       camera: {
         position: [camera.position.x, camera.position.y, camera.position.z],
@@ -827,7 +827,7 @@ async function start(): Promise<void> {
     autoExposure,
     fixedExposure,
     exposure: exposureSettings,
-    surfelGi: initialGi,
+    globalIllumination: initialGi,
     renderScale: 1
   });
   for (const [id, set] of effectSwitches) set(renderer, ui.flag(id));
@@ -985,7 +985,7 @@ async function start(): Promise<void> {
       })
       .catch(fail);
   };
-  // Surfel GI can submit after render() returns. Observe the real submit signal,
+  // Observe the real submit signal,
   // rather than assuming a synchronous frame_count delta proves all submissions.
   renderer.onFrameFinished.add(observeFrameCompletion);
   observeSubmission = () => {
@@ -1278,9 +1278,6 @@ ui.set("exposure-low", String(exposureSettings.lowPercentile * 100));
 ui.set("exposure-high", String(exposureSettings.highPercentile * 100));
 ui.set("exposure-headroom", String(exposureSettings.highlightHeadroom));
 function applyLightingDiagnostic(): void {
-  if (renderer && ui.value("lighting-contribution") !== "all" && renderer.surfelGiSettings.debug !== "off") {
-    renderer.setSurfelGiSettings({ debug: "off" });
-  }
   scene.physical_environment.setLightingDiagnostic(
     ui.value("lighting-contribution") as PhysicalLightingDiagnostic,
     ui.flag("aerial-perspective")
@@ -1321,9 +1318,6 @@ ui.onAction("reset-exposure", () => {
 
 ui.onChange("debug-view", () => {
   if (!renderer) return;
-  if (ui.value("debug-view") !== "none" && renderer.surfelGiSettings.debug !== "off") {
-    renderer.setSurfelGiSettings({ debug: "off" });
-  }
   renderer.render_debug_view = ui.value("debug-view") as RenderDebugViewName;
   sssrControls.refresh();
   resetFrameSamples();

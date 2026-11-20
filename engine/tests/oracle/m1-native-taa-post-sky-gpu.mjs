@@ -167,7 +167,7 @@ export async function runM1NativeTaaPostSkyGpu(sharedDevice) {
     fixedExposure: 1,
     ambientOcclusion: { enabled: true },
     screenSpaceReflections: { enabled: false },
-    surfelGi: { enabled: false },
+    globalIllumination: { enabled: false },
   });
 
   const scene = new Scene();

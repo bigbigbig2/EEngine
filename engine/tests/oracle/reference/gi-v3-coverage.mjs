@@ -1,9 +1,9 @@
 import assert from "node:assert/strict";
-import { giVoxelBuildWgsl, GI_VOXEL_SCAN_WGSL } from "../../../.test-dist/shaders/gi_voxel_build.js";
+import { GI_VOXEL_SCAN_WGSL, GI_VOXEL_TRIANGLE_SCAN_WGSL } from "../../../.test-dist/shaders/gi_voxel_build.js";
 
 // Independent double precision separating-axis theorem. This does not use the
 // donor projection, row clipping, plane spread or production polygon clipper.
-function triangleBox(triangle, low) {
+export function triangleBox(triangle, low) {
   const sub = (a, b) => a.map((v, i) => v - b[i]);
   const cross = (a, b) => [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]];
   const dot = (a, b) => a.reduce((s, v, i) => s + v * b[i], 0);
@@ -75,25 +75,26 @@ export async function verifyGiV3Coverage(device) {
   const frozen = triangles.map((_, i) =>
     [0, 1, 2].map((j) => Array.from(input.subarray(i * 12 + j * 4, i * 12 + j * 4 + 3)))
   );
-  const source = giVoxelBuildWgsl("", false);
-  const scan = source.slice(
-    source.indexOf("fn scan_triangle("),
-    source.indexOf("@compute @workgroup_size(128)\nfn coverage")
-  );
+  // The production scan text with an independent cover hook. The hook records the
+  // production polygon-clip representative so it can be checked against the cell.
   const module = device.createShaderModule({
     code: `${GI_VOXEL_SCAN_WGSL}
 @group(0) @binding(0) var<storage,read> triangles:array<vec4f>;
 @group(0) @binding(1) var<storage,read_write> output:array<vec4u>;
-@group(0) @binding(2) var<storage,read_write> data:array<atomic<u32>>;
-fn finite3(v:vec3f)->bool {return all(abs(v)<vec3f(3.402823e38));}
-fn write_fragment(cell:u32,candidate:u32,primitive:u32,fragment:Fragment,risk:u32,sides:u32) {
-  output[candidate*512u+cell]=vec4u(1u,bitcast<vec2u>(fragment.bary),bitcast<u32>(fragment.area));
+var<private> current: array<vec3f, 3>;
+fn gi_cover_cell(cell: u32, candidate: u32, flags: u32) {
+  let coord = vec3f(f32(cell & 7u), f32((cell >> 3u) & 7u), f32(cell >> 6u));
+  let fragment = voxel_fragment(current[0], current[1], current[2], coord);
+  output[candidate * 512u + cell] = vec4u(1u, bitcast<vec2u>(fragment.bary), bitcast<u32>(fragment.area));
 }
-${scan}
+${GI_VOXEL_TRIANGLE_SCAN_WGSL}
 @compute @workgroup_size(1)
 fn main(@builtin(global_invocation_id) id:vec3u) {
   if(id.x>=arrayLength(&triangles)/3u) {return;}
-  scan_triangle(triangles[id.x*3u].xyz,triangles[id.x*3u+1u].xyz,triangles[id.x*3u+2u].xyz,0u,id.x,0u,0u);
+  current[0] = triangles[id.x*3u].xyz;
+  current[1] = triangles[id.x*3u+1u].xyz;
+  current[2] = triangles[id.x*3u+2u].xyz;
+  scan_triangle(current[0], current[1], current[2], id.x, 0u);
 }`
   });
   const pipeline = await device.createComputePipelineAsync({
@@ -116,8 +117,7 @@ fn main(@builtin(global_invocation_id) id:vec3u) {
       layout: pipeline.getBindGroupLayout(0),
       entries: [
         { binding: 0, resource: { buffer: src } },
-        { binding: 1, resource: { buffer: dst } },
-        { binding: 2, resource: { buffer: fault } }
+        { binding: 1, resource: { buffer: dst } }
       ]
     });
     const encoder = device.createCommandEncoder(),

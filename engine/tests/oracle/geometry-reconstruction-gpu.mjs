@@ -18,7 +18,7 @@ async function runRelease(name, directory, automatic = false, exactQuery = false
     imageTextureKernels: await evaluationImageKernels(),
     enableVsm: variant.effects === true,
     enablePhysicalEnvironment: true,
-    surfelGi: exactQuery ? { enabled: true, capacity: 128, diagnostics: true } : { enabled: false },
+    globalIllumination: { enabled: exactQuery },
     screenSpaceReflections: { enabled: variant.effects === true },
     ambientOcclusion: { enabled: variant.effects === true },
     autoExposure: false,
@@ -161,8 +161,8 @@ async function runRelease(name, directory, automatic = false, exactQuery = false
     await draw(automatic ? "automatic-first" : "first");
     if (exactQuery)
       assert.ok(
-        renderer.worldStates.get(scene)?.surfelGi?.query?.valid,
-        "the production GI consumer must retain a complete exact Query snapshot"
+        renderer.globalIlluminationEvidence(scene) !== null,
+        "the production GI owner consumes the release geometry publication"
       );
     const membership = scene.changeRevision;
     look(-1);

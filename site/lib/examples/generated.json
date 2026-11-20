@@ -96,11 +96,11 @@
   {
     "id": "sponza",
     "title": "Sponza Integrated",
-    "description": "Pinned offline Sponza with native materials, VT, VSM, XeGTAO, SSSR, SCGI and FSR3 Native AA.",
+    "description": "Pinned offline Sponza with native materials, VT, VSM, XeGTAO, SSSR, production GI and FSR3 Native AA.",
     "tags": [
       "integrated",
       "sponza",
-      "scgi",
+      "gi",
       "vsm",
       "vt",
       "sssr"
@@ -123,20 +123,6 @@
     "kind": "module",
     "route": "/modules/sssr-kitchen/index.html",
     "source": "examples/modules/sssr-kitchen"
-  },
-  {
-    "id": "surfel-gi",
-    "title": "Surfel GI V2 / Sparse Transport",
-    "description": "WebGIYA donor core, procedural Cornell/interior/thin geometry, Physical Sun, guided surfel sampling and radial visibility.",
-    "tags": [
-      "module",
-      "surfel-gi",
-      "gi",
-      "webgpu"
-    ],
-    "kind": "module",
-    "route": "/modules/surfel-gi/index.html",
-    "source": "examples/modules/surfel-gi"
   },
   {
     "id": "transparency",

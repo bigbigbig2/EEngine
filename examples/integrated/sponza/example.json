@@ -1,6 +1,6 @@
 {
   "id": "sponza",
   "title": "Sponza Integrated",
-  "description": "Pinned offline Sponza with native materials, VT, VSM, XeGTAO, SSSR, SCGI and FSR3 Native AA.",
-  "tags": ["integrated", "sponza", "scgi", "vsm", "vt", "sssr"]
+  "description": "Pinned offline Sponza with native materials, VT, VSM, XeGTAO, SSSR, production GI and FSR3 Native AA.",
+  "tags": ["integrated", "sponza", "gi", "vsm", "vt", "sssr"]
 }

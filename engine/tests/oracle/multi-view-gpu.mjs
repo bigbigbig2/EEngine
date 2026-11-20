@@ -80,7 +80,7 @@ export async function runMultiViewGpu() {
       }
       check(
         renderer.frame_count === start + 1,
-        `one logical multi-view frame must submit: ${JSON.stringify({ pending: renderer._surfelGiPending, error: String(renderer._surfelGiError), frame: renderer.frameSubmissionEvidence(), pipelines: renderer.pipelinePreparationEvidence() })}`
+        `one logical multi-view frame must submit: ${JSON.stringify({ frame: renderer.frameSubmissionEvidence(), pipelines: renderer.pipelinePreparationEvidence() })}`
       );
       check(
         renderer.frameSubmissionEvidence().submittedCount === submitted + 1,
@@ -184,35 +184,20 @@ export async function runMultiViewGpu() {
         "repeated View resizing must not accumulate fence-complete attachments"
       );
     }
-    renderer.setSurfelGiSettings({ enabled: true, capacity: 128 });
-    await draw([a, b]);
-    await draw([a, b]);
-    const gi = renderer.worldStates.get(scene).surfelGi;
-    const stateA = gi.views.get(renderer.views.peek(a));
-    const stateB = gi.views.get(renderer.views.peek(b));
-    check(gi.views.size === 2 && stateA.frame === 2 && stateB.frame === 2,
-      "each View advances its persistent cache once per logical frame");
-    check(stateA.pool !== stateB.pool && stateA.screen !== stateB.screen,
-      "View caches and full-rate products must not alias");
-    let unchanged = 0;
-    let queryScene = gi.query;
-    for (let frame = 0; frame < 24 && unchanged < 3; frame++) {
+    renderer.setGlobalIlluminationSettings({ enabled: true });
+    let gi = null;
+    for (let frame = 0; frame < 240; frame++) {
       await draw([a, b]);
-      unchanged = queryScene === gi.query ? unchanged + 1 : 0;
-      queryScene = gi.query;
+      gi = renderer.globalIlluminationEvidence(scene);
+      if (gi?.screens === 2) break;
     }
-    check(unchanged === 3, "world query/material publication must settle before PSO reuse assertion");
-    const integralA = stateA.integrator;
-    const integralB = stateB.integrator;
-    for (const views of [[b, a], [a, b], [b, a]]) {
+    check(gi !== null && gi.views === 2 && gi.screens === 2,
+      "one Scene GI world serves both Views with independent screen probe owners");
+    const giOwner = renderer.worldStates.get(scene).gi;
+    for (const views of [[b, a], [a, b]]) {
       await draw(views);
-      check(stateA.integrator === integralA && stateB.integrator === integralB,
-        "View ordering/extents must not rebuild integration pipelines");
-      check(stateA.integrator.scene === stateB.integrator.scene && gi.query === queryScene,
-        "per-View integrators share the same captured WorldRay scene");
-      check(gi.views.get(renderer.views.peek(a)) === stateA &&
-        gi.views.get(renderer.views.peek(b)) === stateB,
-        "View ordering retains both committed cache owners");
+      check(renderer.worldStates.get(scene).gi === giOwner && renderer.globalIlluminationEvidence(scene).screens === 2,
+        "View ordering retains the GI owner and both screen owners");
     }
     renderer.setScreenSpaceReflectionsSettings({ enabled: true });
     await draw([a, b]);
@@ -264,28 +249,6 @@ export async function runMultiViewGpu() {
     check(
       renderer.viewStates.get(canvasA).width === 32 && renderer.viewStates.get(canvasB).height === 32,
       "two canvas targets must keep independent extent and presentation resources"
-    );
-    // A later View can compile/allocate asynchronously after an earlier canvas
-    // has encoded. Force that boundary across real presentation ticks.
-    const viewGi = renderer.worldStates.get(scene).surfelGi;
-    const originalPrepare = viewGi.prepare;
-    let delayedCanvas = false;
-    viewGi.prepare = function (input) {
-      const prepared = originalPrepare.call(this, input);
-      if (input.view === renderer.views.peek(canvasB)) {
-        delayedCanvas = true;
-        return Promise.resolve(prepared).then(async (frame) => {
-          await new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve)));
-          return frame;
-        });
-      }
-      return prepared;
-    };
-    await draw([canvasA, canvasB]);
-    viewGi.prepare = originalPrepare;
-    check(
-      delayedCanvas && !renderer.deviceLost,
-      "deferred canvas presentation survives a later cold View across RAF"
     );
     canvasA.dispose();
     canvasB.dispose();

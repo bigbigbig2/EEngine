@@ -152,7 +152,7 @@ export function nativeSurfaceBindingGroups(materialLayout, profile) {
         lighting.push(uniform(4), texture(5, "float"), texture(6, "float"), texture(7, "float"), uniform(8), texture(10, "depth"), ...((profile.ambientOcclusion ?? "off") === "off"
             ? []
             : [texture(11, profile.ambientOcclusion === "directional" ? "uint" : "float")]));
-        if (profile.surfelGi) {
+        if (profile.globalIllumination) {
             lighting.push(texture(17, "unfilterable-float"));
         }
     }
@@ -236,7 +236,7 @@ export function nativeSurfaceShadingWgsl(program, profile) {
                 .join(", ")})`;
     };
     const reflections = isSssrProfile(profile.reflections);
-    const gi = !!profile.finalPixel && !!profile.surfelGi;
+    const gi = !!profile.finalPixel && !!profile.globalIllumination;
     const localLighting = profile.localLights === false
         ? { declarations: "", source: nativeLightingCoreWgsl() }
         : nativeLocalLighting(fusedSun);
@@ -275,7 +275,7 @@ ${SPECULAR_AMBIENT_OCCLUSION_WGSL}
 ${profile.ambientOcclusion === "directional" ? DIRECTIONAL_SPECULAR_AMBIENT_OCCLUSION_WGSL : ""}
 ${XE_GTAO_DIRECTIONAL_WGSL}
 ${NATIVE_SURFACE_OCCLUSION_WGSL}
-${gi ? "@group(1) @binding(17) var surfel_gi_diffuse: texture_2d<f32>;" : ""}
+${gi ? "@group(1) @binding(17) var gi_diffuse: texture_2d<f32>;" : ""}
 fn native_surface_occlusion(pixel: vec2u, normal: vec3f, material_visibility: f32) -> NativeSurfaceOcclusion {
   ${(profile.ambientOcclusion ?? "off") === "off"
             ? `return NativeSurfaceOcclusion(1.0, material_visibility, material_visibility, normal, normal);`
@@ -307,7 +307,7 @@ fn native_environment(material: StandardMaterial, normal: vec3f, direction: vec3
   }`
             : ""}
   let irradiance = sample_native_environment_atlas_mip(environment_diffuse, environment_sampler, diffuse_direction, 0u);
-  ${gi ? "let gi = textureLoad(surfel_gi_diffuse, vec2i(pixel), 0).rgb;" : ""}
+  ${gi ? "let gi = textureLoad(gi_diffuse, vec2i(pixel), 0).rgb;" : ""}
   let reflection = reflect(-direction, normal);
   let radiance = sample_native_environment_atlas(environment_specular, environment_sampler, reflection, material.roughness);
   let dfg = sample_environment_dfg(environment_dfg, environment_sampler, saturate(dot(normal, direction)), material.roughness);
@@ -536,7 +536,7 @@ export function nativeSurfaceWgsl(program, profile) {
         needs |= (1 << 5) | (1 << 7);
     }
     const reflections = isSssrProfile(profile.reflections);
-    const gi = !!profile.finalPixel && !!profile.surfelGi;
+    const gi = !!profile.finalPixel && !!profile.globalIllumination;
     const reactiveDeclaration = profile.finalPixel
         ? nativeTemporalSeedWgsl(0, 6, 8, 9)
         : nativeResponseWgsl(!!profile.reactive);
@@ -889,7 +889,7 @@ ${lateSun
   var output_radiance = contribution;
   ${gi && !profile.unlit
         ? `if (settings.source_payload.y != 0u) {
-    output_radiance = textureLoad(surfel_gi_diffuse, vec2i(pixel), 0).rgb;
+    output_radiance = textureLoad(gi_diffuse, vec2i(pixel), 0).rgb;
   }`
         : ""}
 ${vsmDebug}

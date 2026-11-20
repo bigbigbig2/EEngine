@@ -7,10 +7,6 @@ import type {
   RenderDebugViewName
 } from "../../engine/src/index.ts";
 import { RENDER_DEBUG_VIEW_OPTIONS } from "../../engine/src/debug/RenderDebugView.ts";
-import {
-  SURFEL_GI_DEBUG_VIEWS,
-  SURFEL_GI_PRESETS
-} from "../../engine/src/render/gi/surfel/SurfelGiSettings.ts";
 import type { ExampleDebugPanel } from "./debug-panel.ts";
 import type { ExampleControls } from "./example-controls.ts";
 import { mountEffectModules, type EffectModule } from "./panel-modules.ts";
@@ -387,7 +383,7 @@ export function mountLibraryPanel(options: LibraryPanelOptions): void {
         vsm: renderer()?.vsmSettings,
         ao: renderer()?.ambientOcclusionSettings,
         sssr: renderer()?.screenSpaceReflectionsSettings,
-        gi: renderer()?.surfelGiSettings
+        gi: renderer()?.globalIlluminationSettings
       },
       `${options.id}-settings.json`
     )
@@ -407,7 +403,7 @@ export function mountLibraryPanel(options: LibraryPanelOptions): void {
         memory: r.memoryEvidence(),
         geometry: scene ? r.geometryStreamingEvidence(scene) : null,
         textures: r.graphics.texture_residency_if_created?.evidence(),
-        gi: r.surfelGiEvidence(scene)
+        gi: r.globalIlluminationEvidence(scene)
       },
       null,
       2
@@ -440,13 +436,13 @@ export function mountLibraryPanel(options: LibraryPanelOptions): void {
         ? "光照与环境"
         : "场景";
   panel.directory(focus).expanded = true;
-  if (focus === "场景") panel.open(panel.group("场景", options.id === "surfel-gi" ? "示例预设" : "示例操作"));
+  if (focus === "场景") panel.open(panel.group("场景", "示例操作"));
   if (options.modules.length)
     panel.open(
       panel.group(
         "渲染效果",
         options.modules.includes("gi")
-          ? "Surfel GI"
+          ? "GI"
           : options.modules.includes("ao")
             ? "XeGTAO"
             : options.modules.includes("sssr")
@@ -470,7 +466,6 @@ function mountDiagnostics(options: LibraryPanelOptions, folder: ReturnType<Examp
   const final = () => {
     const r = renderer()!;
     if (r.vsmSettings.debugView !== "none") r.setVsmSettings({ debugView: "none" });
-    if (r.surfelGiSettings.debug !== "off") r.setSurfelGiSettings({ debug: "off" });
     const env = options.scene()?.physical_environment;
     if (env && env.lightingDiagnostic !== "all")
       env.setLightingDiagnostic("all", env.aerialPerspectiveEnabled);
@@ -536,25 +531,6 @@ function mountDiagnostics(options: LibraryPanelOptions, folder: ReturnType<Examp
         options: { 关闭: "none", 阴影可见性: "visibility", "Clip 层级": "clip-level", 页状态: "page-state" }
       }
     });
-  if (options.modules.includes("gi")) {
-    panel.bind(folder, {
-      label: "GI 视图",
-      read: () => renderer()?.surfelGiSettings.debug ?? "off",
-      write: (value) => {
-        final();
-        renderer()!.render_debug_view = "none";
-        if (ui?.has("gi-debug")) ui.edit("gi-debug", value);
-        renderer()!.setSurfelGiSettings({ debug: value as (typeof SURFEL_GI_DEBUG_VIEWS)[number] });
-      },
-      options: { options: Object.fromEntries(SURFEL_GI_DEBUG_VIEWS.map((view) => [view, view])) }
-    });
-    const presets = panel.group("渲染效果", "Surfel GI");
-    for (const key of ["balanced", "quality", "donor"] as const)
-      panel.action(presets, `应用 ${key} 预设`, () => {
-        if (ui?.has("gi-profile")) ui.edit("gi-profile", key === "balanced" ? "1" : key);
-        else renderer()?.setSurfelGiSettings(SURFEL_GI_PRESETS[key]);
-      });
-  }
   if (options.modules.includes("sssr"))
     panel.bind(folder, {
       label: "反射 Lobe",
