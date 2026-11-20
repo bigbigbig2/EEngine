@@ -5,6 +5,8 @@
 // probe sky visibility and probe irradiance along each probe normal.
 import { giWorldEnvironmentWgsl, GI_WORLD_LIGHTING_BINDINGS as W } from "../../../engine/src/shaders/gi_world_lighting.ts";
 import { GI_WORLD_STORE_ABI as STORE } from "../../../engine/src/render/gi/v3/GiV3Abi.ts";
+import { GI_SCREEN_ABI } from "../../../engine/src/shaders/gi_screen.ts";
+const RAYS = GI_SCREEN_ABI.raysPerProbe;
 
 async function readBuffer(device, buffer, size = buffer.size) {
   const staging = device.createBuffer({ size, usage: GPUBufferUsage.COPY_DST | GPUBufferUsage.MAP_READ });
@@ -271,8 +273,8 @@ fn audit(@builtin(global_invocation_id) id: vec3u) {
       if ((tx - phase[0]) % 2 || (ty - phase[1]) % 2) continue;
       const slot = ((ty - phase[1]) / 2) * cap.activeColumns + (tx - phase[0]) / 2;
       const classes = {};
-      for (let r = 0; r < 36; r++) {
-        const c = Math.round(rays[(slot * 36 + r) * 4 + 3]);
+      for (let r = 0; r < RAYS; r++) {
+        const c = Math.round(rays[(slot * RAYS + r) * 4 + 3]);
         classes[c] = (classes[c] ?? 0) + 1;
       }
       picked.push({ position: [f[o + 36], f[o + 37], f[o + 38]], depth: f[o + 39], n: [f[o + 40], f[o + 41], f[o + 42]],
@@ -296,7 +298,7 @@ fn audit(@builtin(global_invocation_id) id: vec3u) {
     const total = { gpuSky: 0, screenHit: 0, worldVoxel: 0, n: 0, cpuNear: 0, cpuLift: 0, accumulatedV: 0, nearSelfHits: 0 };
     sample.forEach((p, i) => {
       const c = p.classes;
-      const n = 36 - (c[0] ?? 0);
+      const n = RAYS - (c[0] ?? 0);
       total.n += n;
       total.gpuSky += (c[5] ?? 0) + (c[6] ?? 0);
       total.screenHit += (c[1] ?? 0) + (c[2] ?? 0) + (c[3] ?? 0);

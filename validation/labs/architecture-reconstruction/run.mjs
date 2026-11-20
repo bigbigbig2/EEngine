@@ -7,6 +7,7 @@ import os from "node:os";
 import { createServer } from "../../node_modules/vite/dist/node/index.js";
 import { chromium } from "../../node_modules/playwright-core/index.mjs";
 import { launchChrome } from "../../../tools/gpu-oracle/browser.mjs";
+import { openLab } from "../host/lab-host.mjs";
 import { sourceIdentity, verifyTestBuild } from "../../../tools/test-build.mjs";
 import { layoutLedger } from "./layout.mjs";
 import { summarizeRun } from "./analyze.mjs";
@@ -59,13 +60,17 @@ if (!Number.isSafeInteger(sweepWarmup) || sweepWarmup < 0 || (sweepWarmup && mot
 }
 // Example GI query (`?gi=`): "" keeps the example default, "0" off, "1" performance, "quality" comparison.
 const gi = option("gi", "");
+// --host: attach to the resident lab host (validation/labs/host/host.mjs) instead of a
+// cold Vite + Chrome start. GPU pass timings are unaffected; load-time metrics are
+// warm-cache values in this mode (raw.chrome.transport = "host").
+const useHost = args.includes("--host");
 // GI W6 S0 (test-only): `--gi-trace-sweep=1.5:200,1.5:0.01,0:200` re-times one loaded
 // page per "screenDistance:worldDistance" pair (metres) by overriding the screen
 // policy inside GiScreen.writeFrame only; production policies are untouched.
 const giTraceSweep = option("gi-trace-sweep", "").split(",").filter(Boolean).map((pair) => {
-  const [screen, world] = pair.split(":").map(Number);
+  const [screen, world, mode = 0] = pair.split(":").map(Number);
   if (!Number.isFinite(screen) || !Number.isFinite(world)) throw Error(`Bad --gi-trace-sweep pair ${pair}`);
-  return { screen, world };
+  return { screen, world, mode };
 });
 if (!["", "0", "1", "quality"].includes(gi) || (gi && scene === "sponza")) {
   throw Error("--gi accepts 0, 1 or quality and applies to the Bistro/Dungeon examples");
@@ -113,24 +118,32 @@ raw.scenes = await Promise.all(Object.entries({ ...scenes,
       : { id, path: item.release, availability: "missing" };
   }));
 let server, chrome, ledger;
+let origin = `http://127.0.0.1:${port}`;
 const save = async () => {
   await writeFile(resolve(output, "raw.json"), JSON.stringify(raw, null, 2));
   await writeFile(resolve(output, "summary.json"), JSON.stringify(summarizeRun(raw), null, 2));
 };
 try {
-  server = await createServer({ configFile: resolve(root, `examples/integrated/${spec.folder}/vite.config.ts`),
-    plugins: vtPools ? [{ name: "validation-bistro-vt-pools", enforce: "pre", transform(code, id) {
-      if (id.split("?")[0] !== resolve(root, `examples/integrated/${spec.folder}/main.ts`).replaceAll("\\", "/")) return;
-      const entry = "renderer = new Renderer({";
-      if (code.split(entry).length !== 2) throw Error("Bistro Renderer construction changed");
-      const [colorBytes, linearBytes, scalarBytes] = vtPools.map((value) => value * 1024 ** 2);
-      return code.replace(entry, `${entry}\n    virtualTextures: ${JSON.stringify({ colorBytes, linearBytes, scalarBytes })},`);
-    } }] : [],
-    clearScreen: false, server: { hmr: false, host: "127.0.0.1", port, strictPort: true,
-      fs: { allow: [root] } } });
-  await server.listen();
-  chrome = await launchChrome({ chromium, executablePath: option("chrome", "C:/Program Files/Google/Chrome/Application/chrome.exe"),
-    headless: true, extraArgs: ["--force-device-scale-factor=1"] });
+  if (useHost) {
+    if (vtPools) throw Error("--host cannot serve --vt-pools (extra Vite plugin); run without --host");
+    const lab = await openLab({ folder: spec.folder, profile: "plain", host: "require" });
+    origin = lab.origin;
+    chrome = { page: lab.page, browser: lab.browser, chromeVersion: lab.chromeVersion, transport: "host", close: () => lab.close() };
+  } else {
+    server = await createServer({ configFile: resolve(root, `examples/integrated/${spec.folder}/vite.config.ts`),
+      plugins: vtPools ? [{ name: "validation-bistro-vt-pools", enforce: "pre", transform(code, id) {
+        if (id.split("?")[0] !== resolve(root, `examples/integrated/${spec.folder}/main.ts`).replaceAll("\\", "/")) return;
+        const entry = "renderer = new Renderer({";
+        if (code.split(entry).length !== 2) throw Error("Bistro Renderer construction changed");
+        const [colorBytes, linearBytes, scalarBytes] = vtPools.map((value) => value * 1024 ** 2);
+        return code.replace(entry, `${entry}\n    virtualTextures: ${JSON.stringify({ colorBytes, linearBytes, scalarBytes })},`);
+      } }] : [],
+      clearScreen: false, server: { hmr: false, host: "127.0.0.1", port, strictPort: true,
+        fs: { allow: [root] } } });
+    await server.listen();
+    chrome = await launchChrome({ chromium, executablePath: option("chrome", "C:/Program Files/Google/Chrome/Application/chrome.exe"),
+      headless: true, extraArgs: ["--force-device-scale-factor=1"] });
+  }
   const page = chrome.page;
   if (traceVtCopies) {
     await page.addInitScript(() => {
@@ -196,7 +209,7 @@ try {
     system: await cdp.send("SystemInfo.getInfo") };
   page.on("pageerror", (e) => raw.errors.push({ type: "pageerror", message: String(e.stack ?? e) }));
   page.on("console", (e) => { if (e.type() === "error") raw.errors.push({ type: "console", message: e.text() }); });
-  await page.goto(`http://127.0.0.1:${port}/`, { waitUntil: "domcontentloaded" });
+  await page.goto(`${origin}/`, { waitUntil: "domcontentloaded" });
   raw.probe = await page.evaluate(async () => {
     const limits = (value) => Object.fromEntries([...new Set([
       ...Object.getOwnPropertyNames(Object.getPrototypeOf(value)), ...Object.keys(value)])]
@@ -275,7 +288,7 @@ try {
     }
     const releaseResponse = page.waitForResponse((response) => new URL(response.url()).pathname === spec.route);
     void releaseResponse.catch(() => {});
-    await page.goto(`http://127.0.0.1:${port}/integrated/${spec.folder}/?performanceCapture=1${gi ? `&gi=${gi}` : ""}`, { waitUntil: "domcontentloaded" });
+    await page.goto(`${origin}/integrated/${spec.folder}/?performanceCapture=1${gi ? `&gi=${gi}` : ""}`, { waitUntil: "domcontentloaded" });
     const served = await releaseResponse;
     if (!served.ok() || sha(await served.body()) !== sha(manifest)) {
       throw Error(`Browser scene manifest does not match ${spec.release}`);
@@ -348,7 +361,7 @@ try {
             const o = window.__giTraceOverride;
             if (!o) return original.apply(this, args);
             const saved = this.policy;
-            this.policy = { ...saved, screenDistance: o.screen, worldDistance: o.world };
+            this.policy = { ...saved, screenDistance: o.screen, worldDistance: o.world, diagnosticHitMode: o.mode ?? 0 };
             try { return original.apply(this, args); } finally { this.policy = saved; }
           };
           proto.__giS0 = true;

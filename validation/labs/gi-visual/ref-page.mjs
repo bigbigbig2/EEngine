@@ -4,6 +4,8 @@
 // reference can test transport only: occlusion, bounces and albedo.
 import { giWorldEnvironmentWgsl, GI_WORLD_LIGHTING_BINDINGS as W } from "../../../engine/src/shaders/gi_world_lighting.ts";
 import { GI_WORLD_STORE_ABI as STORE } from "../../../engine/src/render/gi/v3/GiV3Abi.ts";
+import { GI_SCREEN_ABI } from "../../../engine/src/shaders/gi_screen.ts";
+const RAYS = GI_SCREEN_ABI.raysPerProbe, AXIS = GI_SCREEN_ABI.raysPerAxis;
 
 async function readBuffer(device, buffer, size = buffer.size) {
   const staging = device.createBuffer({ size, usage: GPUBufferUsage.COPY_DST | GPUBufferUsage.MAP_READ });
@@ -268,12 +270,12 @@ fn sky(@builtin(global_invocation_id) id: vec3u) {
   };
   const hashUnit = (v) => (pcg(v) >>> 8) / 16777216;
   const probeDirection = (tx, ty, ray, n, serial) => {
-    const cx = ray % 6, cy = Math.floor(ray / 6);
+    const cx = ray % AXIS, cy = Math.floor(ray / AXIS);
     const seed = u32(Math.imul(tx, 2957) + Math.imul(ty, 6113));
     const index = (serial >>> 2) & 0xffff;
     const fract = (x) => x - Math.floor(x);
     const ox = fract(hashUnit(seed) + index * 0.7548776662466927), oy = fract(hashUnit(u32(seed + 1)) + index * 0.5698402909980532);
-    const ux = (cx + ox) / 6, uy = (cy + oy) / 6;
+    const ux = (cx + ox) / AXIS, uy = (cy + oy) / AXIS;
     const z = 1 - ux, r = Math.sqrt(Math.max(0, 1 - z * z));
     const lx = r * Math.cos(2 * Math.PI * uy), ly = r * Math.sin(2 * Math.PI * uy), lz = z;
     const s = n[2] >= 0 ? 1 : -1, a = -1 / (s + n[2]), b = n[0] * n[1] * a;
@@ -308,8 +310,8 @@ fn sky(@builtin(global_invocation_id) id: vec3u) {
       const slot = ((ty - phase[1]) / 2) * cap.activeColumns + (tx - phase[0]) / 2;
       const keys = ["any", ...(n[1] < -minDownNormal ? ["down"] : [])];
       for (const key of keys) groups[key].probes++;
-      for (let r = 0; r < 36; r++) {
-        const i = (slot * 36 + r) * 4;
+      for (let r = 0; r < RAYS; r++) {
+        const i = (slot * RAYS + r) * 4;
         const c = Math.round(rays[i + 3]);
         if (c <= 0) continue;
         const e = lum3(rays[i], rays[i + 1], rays[i + 2]);

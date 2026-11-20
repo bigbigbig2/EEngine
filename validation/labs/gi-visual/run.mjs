@@ -10,9 +10,7 @@
 //          final-image change of the same path with GI on minus GI off.
 // Output   .local/validation/gi-visual/<UTC>-<scene>/ (PNGs, metrics.json,
 //          report.html). Exit code 1 when any verdict fails.
-import { createServer } from "../../node_modules/vite/dist/node/index.js";
-import { chromium } from "../../node_modules/playwright-core/index.mjs";
-import { launchChrome } from "../../../tools/gpu-oracle/browser.mjs";
+import { openLab } from "../host/lab-host.mjs";
 import { mkdir, writeFile } from "node:fs/promises";
 import { resolve } from "node:path";
 import { decodePng, LINEAR } from "./png.mjs";
@@ -111,31 +109,16 @@ const percentile = (values, p) => {
   return v.length ? v[Math.min(v.length - 1, Math.floor(p * v.length))] : null;
 };
 
-let server, chrome;
+let lab;
 try {
-  server = await createServer({
-    configFile: resolve(root, `examples/integrated/${spec.folder}/vite.config.ts`),
-    // Test-only: `?gi=0` starts the example with GI disabled (GI-off reference
-    // without toggling GI at runtime, which is measured separately).
-    plugins: [{ name: "gi-visual-startup-gi", enforce: "pre", transform(code, id) {
-      if (!id.split("?")[0].endsWith(`/integrated/${spec.folder}/preset.ts`)) return;
-      const from = 'globalIlluminationSettings({ enabled: true, profile: "performance" })';
-      if (!code.includes(from)) throw new Error("GI preset changed; update gi-visual startup transform");
-      return code.replace(from, 'globalIlluminationSettings({ enabled: new URLSearchParams(location.search).get("gi") !== "0", profile: "performance" })');
-    } }],
-    clearScreen: false,
-    server: { hmr: false, host: "127.0.0.1", port, strictPort: true, fs: { allow: [root] } }
-  });
-  await server.listen();
-  chrome = await launchChrome({ chromium, executablePath: option("chrome", "C:/Program Files/Google/Chrome/Application/chrome.exe"),
-    headless: true, extraArgs: ["--force-device-scale-factor=1"] });
-  const page = chrome.page;
+  lab = await openLab({ folder: spec.folder, port, chrome: option("chrome", "C:/Program Files/Google/Chrome/Application/chrome.exe") });
+  const page = lab.page;
   await page.setViewportSize({ width: 1920, height: 1080 });
   const pageErrors = [];
   page.on("pageerror", (error) => pageErrors.push(String(error)));
   let rect = null;
   const load = async (gi) => {
-    await page.goto(`http://127.0.0.1:${port}/integrated/${spec.folder}/?performanceCapture=1${gi ? "" : "&gi=0"}`, { waitUntil: "domcontentloaded" });
+    await page.goto(`${lab.origin}/integrated/${spec.folder}/?performanceCapture=1${gi ? "" : "&gi=0"}`, { waitUntil: "domcontentloaded" });
     const loadStarted = Date.now();
     for (;;) {
       const state = await page.evaluate((g) => ({ report: window[g]?.report?.() ?? null, devtools: !!window.rendererDevTools }), spec.global);
@@ -435,6 +418,5 @@ try {
   log("error", { output, error: String(error?.message ?? error) });
   process.exitCode = 2;
 } finally {
-  await chrome?.close?.();
-  await server?.close();
+  await lab?.close();
 }

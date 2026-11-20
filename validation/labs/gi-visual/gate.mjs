@@ -1,11 +1,16 @@
 // GI W6 gate (design docs/design/eengine-gi-w6-final-2026-11.md §5 S1, §6).
 //
-//   node validation/labs/gi-visual/gate.mjs [--full] [--skip=perf,ref,sky,oracles,quick] [--label=NAME]
+//   node validation/labs/gi-visual/gate.mjs [--full] [--skip=perf,ref,sky,oracles,quick] [--label=NAME] [--no-host] [--keep-host]
 //
-// Default (~12 min): GI oracles (shaders, sun-bounce, screen), sky-check,
-// path-traced reference ratios for Sponza and Dungeon (overall), GPU timing for
-// both scenes. --full adds the sun/sky split of the reference (~5 min) and the
-// Sponza quick visual run (~4 min). Results go to
+// Default (~7 min, measured 2026-11-20): GI oracles (shaders, sun-bounce,
+// screen), sky-check, path-traced reference ratios for Sponza and Dungeon
+// (overall), GPU timing for both scenes. --full (~15 min) adds the sun/sky split
+// of the reference and the Sponza quick visual run. Every child line is echoed
+// live as "[elapsed step] ..." so a run shows where it is. Browser labs attach to
+// the resident lab host (validation/labs/host/host.mjs; started here when none
+// runs and stopped at the end unless --keep-host; --no-host = cold starts). The
+// CPU path-traced reference of one scene overlaps the GPU export of the next.
+// Results go to
 // .local/audit/gi-gate/<run>/summary.json and a one-screen table on stdout;
 // compare two runs with --compare=<runA>,<runB>.
 import { spawn } from "node:child_process";
@@ -19,6 +24,8 @@ const option = (name, fallback) => args.find((x) => x.startsWith(`--${name}=`))?
 const full = args.includes("--full");
 const skip = new Set(option("skip", "").split(",").filter(Boolean));
 const label = option("label", "");
+const useHost = !args.includes("--no-host");
+const keepHost = args.includes("--keep-host");
 const runId = new Date().toISOString().replaceAll(":", "-") + (label ? `-${label}` : "");
 const out = resolve(root, ".local/audit/gi-gate", runId);
 
@@ -31,14 +38,38 @@ const LIMITS = {
 };
 const GI_SCOPES = [228, 229, 230, 231, 232, 233, 234, 235, 236, 239, 240, 237];
 
-function run(script, scriptArgs = [], env = {}) {
+const gateStart = Date.now();
+const elapsed = () => `${Math.round((Date.now() - gateStart) / 1000)}s`.padStart(5);
+// Echo a child stream line by line (prefixed, truncated); `keep` sees every line.
+function forward(stream, tag, sink, keep) {
+  let pending = "";
+  const emit = (line) => {
+    keep?.(line);
+    if (sink && line.trim()) sink.write(`[${elapsed()} ${tag}] ${line.length > 200 ? line.slice(0, 200) + "…" : line}\n`);
+  };
+  stream.on("data", (d) => {
+    const lines = (pending + d).split(/\r?\n/);
+    pending = lines.pop();
+    lines.forEach(emit);
+  });
+  return () => { if (pending) emit(pending); };
+}
+// echoStdout = false for children whose stdout is one machine-readable report.
+function run(script, scriptArgs = [], env = {}, { echoStdout = true } = {}) {
+  const tag = [script.split("/").pop().replace(/\.mjs$/, ""), ...scriptArgs.filter((a) => a !== "--json")].join(" ").slice(0, 48);
+  log("start", { step: tag, at: elapsed().trim() });
   return new Promise((ok) => {
     const t0 = Date.now();
     const child = spawn(process.execPath, [resolve(root, script), ...scriptArgs], { cwd: root, env: { ...process.env, ...env }, stdio: ["ignore", "pipe", "pipe"] });
     let stdout = "";
+    const tail = [];
     child.stdout.on("data", (d) => { stdout += d; });
-    child.stderr.on("data", () => {});
-    child.on("close", (code) => ok({ code, stdout, ms: Date.now() - t0 }));
+    const flushOut = forward(child.stdout, tag, echoStdout ? process.stdout : null);
+    const flushErr = forward(child.stderr, tag, process.stderr, (line) => { tail.push(line); if (tail.length > 20) tail.shift(); });
+    child.on("close", (code) => {
+      flushOut(); flushErr();
+      ok({ code, stdout, ms: Date.now() - t0, ...(code ? { stderrTail: tail.join("\n") } : {}) });
+    });
   });
 }
 async function newest(dir, suffix, since) {
@@ -83,24 +114,41 @@ const summary = { runId, full, skip: [...skip], started: new Date().toISOString(
 const check = (group, name, value, limit, pass) => summary.checks.push({ group, name, value, limit, pass });
 const save = () => writeFile(resolve(out, "summary.json"), JSON.stringify(summary, null, 2));
 
+// ---------------------------------------------------------------- lab host
+let hostStarted = false;
+if (useHost) {
+  const { readHostState, hostRequest } = await import("../host/lab-host.mjs");
+  const alive = async () => { const st = readHostState(); if (!st) return false; try { await hostRequest(st, "/ping", 3000); return true; } catch { return false; } };
+  if (!(await alive())) {
+    const r = await run("validation/labs/host/host.mjs", ["start", "--idle=20"]);
+    hostStarted = r.code === 0;
+    if (!hostStarted) { log("error", { step: "lab host", stderrTail: r.stderrTail }); await save(); process.exit(2); }
+  }
+  process.env.EENGINE_LAB_HOST = "require";
+  summary.host = { started: hostStarted };
+}
+async function stopHost() {
+  if (hostStarted && !keepHost) await run("validation/labs/host/host.mjs", ["stop"]);
+}
+
 // ---------------------------------------------------------------- build
 {
   const r = await new Promise((ok) => {
-    const child = spawn(process.platform === "win32" ? "npm.cmd" : "npm", ["--prefix", "engine", "run", "build:test"], { cwd: root, shell: true, stdio: "ignore" });
+    const child = spawn(process.platform === "win32" ? "npm.cmd" : "npm", ["--prefix", "engine", "run", "build:test"], { cwd: root, shell: true, stdio: "inherit" });
     child.on("close", (code) => ok(code));
   });
   summary.steps.build = { code: r };
-  if (r !== 0) { log("error", { step: "build" }); await save(); process.exit(2); }
+  if (r !== 0) { log("error", { step: "build" }); await save(); await stopHost(); process.exit(2); }
 }
 
 // ---------------------------------------------------------------- oracles
 if (!skip.has("oracles")) {
   for (const oracle of ["gi-v3-screen-shaders", "gi-sun-bounce", "gi-v3-screen"]) {
-    const r = await run("tools/gpu-oracle.mjs", [oracle, "--json"]);
+    const r = await run("tools/gpu-oracle.mjs", [oracle, "--json"], {}, { echoStdout: false });
     let json = null;
     try { json = JSON.parse(r.stdout); } catch {}
     const status = json?.status ?? "no-output";
-    summary.steps[oracle] = { ms: r.ms, status, error: json?.error?.message ?? null };
+    summary.steps[oracle] = { ms: r.ms, status, error: json?.error?.message ?? null, ...(r.stderrTail ? { stderrTail: r.stderrTail } : {}) };
     if (oracle === "gi-v3-screen" && json?.summary) {
       summary.metrics.screen = { noiseFloor: json.summary.noiseFloor, convergedFrame: json.summary.convergedFrame };
     }
@@ -116,7 +164,7 @@ if (!skip.has("sky")) {
   const r = await run("validation/labs/gi-visual/sky-check.mjs");
   const dir = await newest(resolve(root, ".local/validation/gi-visual"), "-sky-check", since);
   const json = dir && existsSync(resolve(dir, "sky-check.json")) ? JSON.parse(await readFile(resolve(dir, "sky-check.json"), "utf8")) : null;
-  summary.steps.sky = { ms: r.ms, code: r.code };
+  summary.steps.sky = { ms: r.ms, code: r.code, ...(r.stderrTail ? { stderrTail: r.stderrTail } : {}) };
   if (json) {
     summary.metrics.sky = {
       floorVoxelOverMesh: json["atrium-floor"].voxelV / json["atrium-floor"].meshV,
@@ -134,16 +182,10 @@ if (!skip.has("sky")) {
 // ---------------------------------------------------------------- reference ratios
 if (!skip.has("ref")) {
   summary.metrics.reference = {};
-  for (const scene of ["sponza", "dungeon"]) {
+  // GPU export of scene N+1 runs while the CPU path tracer works on scene N.
+  const finish = async (scene, e1, referencing) => {
     const cache = resolve(root, `.local/audit/${scene}-ref`);
-    const e1 = await run("validation/labs/gi-visual/ref-export.mjs", [`--scene=${scene}`]);
-    if (full) {
-      await run("validation/labs/gi-visual/ref-export.mjs", [`--scene=${scene}`], { REF_SPLIT: "1" });
-    } else if (existsSync(resolve(cache, "engine-split.json"))) {
-      // A split from another build must not be compared with this run's D.
-      await rm(resolve(cache, "engine-split.json"));
-    }
-    const r = await run("validation/labs/gi-visual/sponza-reference.mjs", [`--scene=${scene}`, "--paths=2048", "--bounces=12"]);
+    const r = await referencing;
     const ref = JSON.parse(await readFile(resolve(cache, "reference.json"), "utf8"));
     const poses = {};
     for (const [name, pose] of Object.entries(ref.poses)) {
@@ -156,10 +198,24 @@ if (!skip.has("ref")) {
       }
     }
     summary.metrics.reference[scene] = poses;
-    summary.steps[`ref-${scene}`] = { exportMs: e1.ms, referenceMs: r.ms };
+    summary.steps[`ref-${scene}`] = { exportMs: e1.ms, referenceMs: r.ms, ...(e1.stderrTail ? { stderrTail: e1.stderrTail } : {}) };
     log("reference", { scene, poses });
     await save();
+  };
+  let pending = null;
+  for (const scene of ["sponza", "dungeon"]) {
+    const cache = resolve(root, `.local/audit/${scene}-ref`);
+    // A split from another build must not be compared with this run's D.
+    if (!full && existsSync(resolve(cache, "engine-split.json"))) await rm(resolve(cache, "engine-split.json"));
+    const e1 = await run("validation/labs/gi-visual/ref-export.mjs", [`--scene=${scene}`, ...(full ? ["--with-split"] : [])]);
+    const referencing = run("validation/labs/gi-visual/sponza-reference.mjs", [`--scene=${scene}`, "--paths=2048", "--bounces=12"]);
+    if (pending) await pending;
+    pending = finish(scene, e1, referencing).catch((error) => {
+      summary.steps[`ref-${scene}`] = { exportMs: e1.ms, error: String(error?.message ?? error) };
+      log("error", { step: `ref-${scene}`, error: String(error?.message ?? error) });
+    });
   }
+  await pending;
 }
 
 // ---------------------------------------------------------------- performance
@@ -167,7 +223,7 @@ if (!skip.has("perf")) {
   summary.metrics.perf = {};
   for (const scene of ["sponza", "dungeon"]) {
     const since = Date.now();
-    const r = await run("validation/labs/architecture-reconstruction/run.mjs", [`--scene=${scene}`, "--target=GTX 1650 Ti", "--frames=128", "--warmup=60"]);
+    const r = await run("validation/labs/architecture-reconstruction/run.mjs", [`--scene=${scene}`, "--target=GTX 1650 Ti", "--frames=128", "--warmup=60", ...(useHost ? ["--host"] : [])]);
     const dir = await newest(resolve(root, ".local/validation/reconstruction/phase0"), `-${scene}`, since);
     const s = dir ? JSON.parse(await readFile(resolve(dir, "summary.json"), "utf8")) : null;
     const w = s?.windows?.find((x) => x.kind === "timestamp");
@@ -184,7 +240,7 @@ if (!skip.has("perf")) {
         check("perf", "Dungeon GI P50 (ms)", m.giMs, `<= ${LIMITS.giDungeonMs}`, m.giMs <= LIMITS.giDungeonMs);
       }
     }
-    summary.steps[`perf-${scene}`] = { ms: r.ms, code: r.code, dir };
+    summary.steps[`perf-${scene}`] = { ms: r.ms, code: r.code, dir, ...(r.stderrTail ? { stderrTail: r.stderrTail } : {}) };
     log("perf", { scene, ...(summary.metrics.perf[scene] ?? {}) });
     await save();
   }
@@ -207,11 +263,12 @@ if (full && !skip.has("quick")) {
     check("visual", "flicker p95 max(dolly, pan)", Math.max(v.dollyFlickerP95, v.panFlickerP95), `<= ${LIMITS.flickerStage} (stage)`, Math.max(v.dollyFlickerP95, v.panFlickerP95) <= LIMITS.flickerStage);
     check("visual", "runtime GI toggle", v.runtimeToggle, "1", v.runtimeToggle === 1);
   }
-  summary.steps.quick = { ms: r.ms, code: r.code, dir };
+  summary.steps.quick = { ms: r.ms, code: r.code, dir, ...(r.stderrTail ? { stderrTail: r.stderrTail } : {}) };
   log("visual", summary.metrics.visual ?? null);
   await save();
 }
 
+await stopHost();
 summary.ended = new Date().toISOString();
 summary.totalMs = Date.now() - t0;
 summary.passed = summary.checks.every((c) => c.pass);

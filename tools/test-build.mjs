@@ -56,7 +56,15 @@ export async function verifyTestBuild(root = REPO_ROOT) {
   }
   return manifest;
 }
-export async function buildTests(root = REPO_ROOT) {
+export async function buildTests(root = REPO_ROOT, { force = false } = {}) {
+  // Unchanged source identity and untouched output: nothing to rebuild.
+  if (!force) {
+    try {
+      const manifest = await verifyTestBuild(root);
+      console.log(`test build up to date (${manifest.sourceSha256.slice(0, 12)}); --force rebuilds`);
+      return manifest;
+    } catch {}
+  }
   const before = await sourceIdentity(root);
   const engine = resolve(root, "engine");
   const output = resolve(engine, ".test-dist");
@@ -117,7 +125,7 @@ export async function buildTests(root = REPO_ROOT) {
   return manifest;
 }
 if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
-  buildTests().catch((error) => {
+  buildTests(REPO_ROOT, { force: process.argv.includes("--force") }).catch((error) => {
     console.error(error.message);
     process.exitCode = 1;
   });

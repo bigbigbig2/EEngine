@@ -15,9 +15,7 @@
 // (c) Sky units: with the sun off, diffuse-only GI on versus GI off (diffuse IBL)
 //     per pixel. Open surfaces should approach a ratio of 1; occlusion lowers it.
 // Output .local/validation/gi-visual/<UTC>-r0/ (PNGs, r0.json, r0.html).
-import { createServer } from "../../node_modules/vite/dist/node/index.js";
-import { chromium } from "../../node_modules/playwright-core/index.mjs";
-import { launchChrome } from "../../../tools/gpu-oracle/browser.mjs";
+import { openLab } from "../host/lab-host.mjs";
 import { mkdir, writeFile } from "node:fs/promises";
 import { resolve } from "node:path";
 import { decodePng, LINEAR } from "./png.mjs";
@@ -43,28 +41,15 @@ const result = { started: new Date().toISOString(), poses: {}, notes: [
   "Shadow mask: base colour non-black and GI-on direct-only linear luminance below 2% of its 99th percentile."
 ] };
 
-let server, chrome;
+let lab;
 try {
-  server = await createServer({
-    configFile: resolve(root, "examples/integrated/sponza/vite.config.ts"),
-    plugins: [{ name: "gi-visual-startup-gi", enforce: "pre", transform(code, id) {
-      if (!id.split("?")[0].endsWith("/integrated/sponza/preset.ts")) return;
-      const from = 'globalIlluminationSettings({ enabled: true, profile: "performance" })';
-      if (!code.includes(from)) throw new Error("GI preset changed; update the R0 startup transform");
-      return code.replace(from, 'globalIlluminationSettings({ enabled: new URLSearchParams(location.search).get("gi") !== "0", profile: "performance" })');
-    } }],
-    clearScreen: false,
-    server: { hmr: false, host: "127.0.0.1", port, strictPort: true, fs: { allow: [root] } }
-  });
-  await server.listen();
-  chrome = await launchChrome({ chromium, executablePath: option("chrome", "C:/Program Files/Google/Chrome/Application/chrome.exe"),
-    headless: true, extraArgs: ["--force-device-scale-factor=1"] });
-  const page = chrome.page;
+  lab = await openLab({ folder: "sponza", port, chrome: option("chrome", "C:/Program Files/Google/Chrome/Application/chrome.exe") });
+  const page = lab.page;
   await page.setViewportSize({ width: 1920, height: 1080 });
   let rect = null;
   const gv = (name, ...params) => page.evaluate(({ name, params }) => window.giVisual[name](...params), { name, params });
   const load = async (gi) => {
-    await page.goto(`http://127.0.0.1:${port}/integrated/sponza/?performanceCapture=1${gi ? "" : "&gi=0"}`, { waitUntil: "domcontentloaded" });
+    await page.goto(`${lab.origin}/integrated/sponza/?performanceCapture=1${gi ? "" : "&gi=0"}`, { waitUntil: "domcontentloaded" });
     const started = Date.now();
     for (;;) {
       const state = await page.evaluate(() => ({ report: window.sponzaDemo?.report?.() ?? null, devtools: !!window.rendererDevTools }));
@@ -143,6 +128,5 @@ try {
   log("error", { output, error: String(error?.stack ?? error) });
   process.exitCode = 2;
 } finally {
-  await chrome?.close?.();
-  await server?.close();
+  await lab?.close();
 }

@@ -12,9 +12,14 @@
 // (c) Sky units: with the sun off, diffuse-only GI on versus GI off (diffuse IBL)
 //     per pixel. Open surfaces should approach a ratio of 1; occlusion lowers it.
 // Output .local/validation/gi-visual/<UTC>-r0/ (PNGs, r0.json, r0.html).
-import { createServer } from "../../node_modules/vite/dist/node/index.js";
-import { chromium } from "../../node_modules/playwright-core/index.mjs";
-import { launchChrome } from "../../../tools/gpu-oracle/browser.mjs";
+//
+// W6 reference export (current use):
+//   node validation/labs/gi-visual/ref-export.mjs --scene=sponza|dungeon [--with-split] [--fast]
+// writes <cache>/engine.json (engine D at sample pixels after 96 + 304 frames).
+// --with-split also writes engine-split.json (sun only / sky only) in the same page
+// load, reusing the main pass as the "all" channel (REF_SPLIT=1 does the split alone).
+// --fast settles 48 + 152 frames: exploratory only, not comparable with gate runs.
+import { openLab } from "../host/lab-host.mjs";
 import { mkdir, writeFile } from "node:fs/promises";
 import { resolve } from "node:path";
 import { decodePng, LINEAR } from "./png.mjs";
@@ -33,6 +38,9 @@ const SCENE_SPEC = {
 }[SCENE];
 if (!SCENE_SPEC) throw new Error(`unknown scene ${SCENE}`);
 const port = Number(option("port", "4199"));
+const withSplit = args.includes("--with-split");
+const fast = args.includes("--fast");
+const SETTLE = fast ? 48 : 96, STEP = fast ? 152 : 304;
 const POSES = {
   atrium: { position: [-10.25, 4.99, 0.4], target: [-9.252, 5.06, 0.406] },
   arcade: { position: [-9, 1.5, 3.5], target: [8, 1.8, 3.5] },
@@ -50,28 +58,15 @@ const result = { started: new Date().toISOString(), poses: {}, notes: [
   "Shadow mask: base colour non-black and GI-on direct-only linear luminance below 2% of its 99th percentile."
 ] };
 
-let server, chrome;
+let lab;
 try {
-  server = await createServer({
-    configFile: resolve(root, SCENE_SPEC.config),
-    plugins: [{ name: "gi-visual-startup-gi", enforce: "pre", transform(code, id) {
-      if (!id.split("?")[0].endsWith("/integrated/sponza/preset.ts")) return;
-      const from = 'globalIlluminationSettings({ enabled: true, profile: "performance" })';
-      if (!code.includes(from)) throw new Error("GI preset changed; update the R0 startup transform");
-      return code.replace(from, 'globalIlluminationSettings({ enabled: new URLSearchParams(location.search).get("gi") !== "0", profile: "performance" })');
-    } }],
-    clearScreen: false,
-    server: { hmr: false, host: "127.0.0.1", port, strictPort: true, fs: { allow: [root] } }
-  });
-  await server.listen();
-  chrome = await launchChrome({ chromium, executablePath: option("chrome", "C:/Program Files/Google/Chrome/Application/chrome.exe"),
-    headless: true, extraArgs: ["--force-device-scale-factor=1"] });
-  const page = chrome.page;
+  lab = await openLab({ folder: SCENE_SPEC.config.split("/")[2], port, chrome: option("chrome", "C:/Program Files/Google/Chrome/Application/chrome.exe") });
+  const page = lab.page;
   await page.setViewportSize({ width: 1920, height: 1080 });
   let rect = null;
   const gv = (name, ...params) => page.evaluate(({ name, params }) => window.giVisual[name](...params), { name, params });
   const load = async (gi) => {
-    await page.goto(`http://127.0.0.1:${port}${SCENE_SPEC.path}${gi ? "" : "&gi=0"}`, { waitUntil: "domcontentloaded" });
+    await page.goto(`${lab.origin}${SCENE_SPEC.path}${gi ? "" : "&gi=0"}`, { waitUntil: "domcontentloaded" });
     const started = Date.now();
     for (;;) {
       const state = await page.evaluate(() => ({
@@ -136,8 +131,8 @@ try {
     const lighting0 = await gv("lighting");
     await gv("pose", POSES.arcade.position, POSES.arcade.target, true);
     await gv("setLighting", { solar: false });
-    await gv("settle", { frames: 96 });
-    await gv("step", 304);
+    await gv("settle", { frames: SETTLE });
+    await gv("step", STEP);
     const result = { box };
     result.probes = await page.evaluate((b) => window.giRef.probeLeak({ box: b }), box);
     result.gather = await page.evaluate((b) => window.giRef.gatherLeak({ box: b }), box);
@@ -163,8 +158,8 @@ try {
       for (const [mode, setting] of [["sun", { sky: 0 }], ["sky", { solar: false }], ["all", {}]]) {
         await gv("setLighting", restore);
         await gv("setLighting", setting);
-        await gv("settle", { frames: 96 });
-        await gv("step", 304);
+        await gv("settle", { frames: SETTLE });
+        await gv("step", STEP);
         const r = await page.evaluate((list) => window.giRef.samples({ pixels: list }), pixels);
         result[mode] = r.samples.map((x) => (x.valid ? x.D : null));
         log("split", { pose: name, mode, ms: Date.now() - t0 });
@@ -175,31 +170,49 @@ try {
     await writeFile(resolve(cache, "engine-split.json"), JSON.stringify(split));
     log("finished", { output: cache, ms: Date.now() - t0 });
   } else {
-  const out = { poses: {} };
+  const out = { poses: {}, ...(fast ? { fast: true } : {}) };
+  const split = { poses: {} };
+  const splitLighting = withSplit ? await gv("lighting") : null;
+  const restore = splitLighting && { sky: splitLighting.skyLuminanceScale, solar: splitLighting.solarEnabled };
   await gv("pose", POSES[poses[0]].position, POSES[poses[0]].target, true);
-  await gv("settle", { frames: 96 });
+  await gv("settle", { frames: SETTLE });
   out.lighting = await page.evaluate((p) => window.giRef.lighting(p), POSES[poses[0]].position);
   log("lighting", { sun: out.lighting.sunIrradiance, skyZenith: out.lighting.sky.slice(0, 3) });
   for (const name of poses) {
     const pose = POSES[name];
     await gv("pose", pose.position, pose.target, true);
-    await gv("settle", { frames: 96 });
+    await gv("settle", { frames: SETTLE });
     const early = await page.evaluate(() => window.giRef.samples({ stride: 48 }));
-    await gv("step", 304);
+    await gv("step", STEP);
     const pixels = early.samples.map((s) => [s.px, s.py]);
     const late = await page.evaluate((p) => window.giRef.samples({ pixels: p }), pixels);
     out.poses[name] = { camera: late.camera, width: late.width, height: late.height,
       samples: late.samples.map((s, i) => ({ ...s, D96: early.samples[i].D })) };
     const valid = late.samples.filter((s) => s.valid);
     log("pose", { name, valid: valid.length, ms: Date.now() - t0 });
+    if (withSplit) {
+      // Same pixels; the main pass above is the "all" channel.
+      const result = { all: late.samples.map((x) => (x.valid ? x.D : null)) };
+      for (const [mode, setting] of [["sun", { sky: 0 }], ["sky", { solar: false }]]) {
+        await gv("setLighting", restore);
+        await gv("setLighting", setting);
+        await gv("settle", { frames: SETTLE });
+        await gv("step", STEP);
+        const r = await page.evaluate((list) => window.giRef.samples({ pixels: list }), pixels);
+        result[mode] = r.samples.map((x) => (x.valid ? x.D : null));
+        log("split", { pose: name, mode, ms: Date.now() - t0 });
+      }
+      await gv("setLighting", restore);
+      split.poses[name] = result;
+    }
   }
   await writeFile(resolve(cache, "engine.json"), JSON.stringify(out));
+  if (withSplit) await writeFile(resolve(cache, "engine-split.json"), JSON.stringify(split));
   log("finished", { output: cache, ms: Date.now() - t0 });
   }
 } catch (error) {
   log("error", { output, error: String(error?.stack ?? error) });
   process.exitCode = 2;
 } finally {
-  await chrome?.close?.();
-  await server?.close();
+  await lab?.close();
 }
