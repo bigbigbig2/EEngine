@@ -19,6 +19,8 @@ export const GI_SCREEN_SCOPES: Readonly<Record<GiScreenStage, number>> = Object.
   filter_near: 234,
   filter_far: 235,
   reconstruct: 236,
+  denoise_near: 239,
+  denoise_far: 240,
   temporal: 237
 });
 
@@ -72,8 +74,9 @@ export function planGiScreenCapacity(width: number, height: number, policy: GiSc
   const probeCount = probeColumns * probeRows;
   const bufferBytes =
     GI_SCREEN_ABI.frameBytes + raysPerFrame * GI_SCREEN_ABI.rayBytes + 3 * probeCount * GI_SCREEN_ABI.probeBytes;
-  // Reconstruction plus two temporal histories, rgba16float.
-  const textureBytes = 3 * outputWidth * outputHeight * 8;
+  // Reconstruction, denoise scratch and two temporal histories (rgba16float) and
+  // the sky visibility / reactivity of Native Surface (rgba8unorm).
+  const textureBytes = 4 * outputWidth * outputHeight * 8 + outputWidth * outputHeight * 4;
   return Object.freeze({
     width,
     height,
@@ -106,6 +109,11 @@ const SCREEN_LAYOUT: readonly GPUBindGroupLayoutEntry[] = [
     binding: B.output,
     visibility: GPUShaderStage.COMPUTE,
     storageTexture: { format: "rgba16float", access: "write-only" }
+  },
+  {
+    binding: B.visibility,
+    visibility: GPUShaderStage.COMPUTE,
+    storageTexture: { format: "rgba8unorm", access: "write-only" }
   }
 ];
 
@@ -196,6 +204,8 @@ export class GiScreen extends GiGpuOwner {
   private readonly probes: GPUBuffer;
   private readonly reconstructed: GPUTexture;
   private readonly histories: readonly [GPUTexture, GPUTexture];
+  private readonly skyVisibility: GPUTexture;
+  private readonly denoised: GPUTexture;
   private readonly textureHandles: ResourceHandle[] = [];
   private readonly frameWords = new Uint32Array(GI_SCREEN_ABI.frameBytes / 4);
   private readonly views = new Map<GPUTexture, GPUTextureView>();
@@ -234,11 +244,11 @@ export class GiScreen extends GiGpuOwner {
         3 * capacity.probeColumns * capacity.probeRows * GI_SCREEN_ABI.probeBytes,
         GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST | GPUBufferUsage.COPY_SRC
       );
-      const texture = (label: string): GPUTexture => {
+      const texture = (label: string, format: GPUTextureFormat = "rgba16float"): GPUTexture => {
         const resource = device.createTexture({
           label: `GI V3/screen ${label}`,
           size: [capacity.outputWidth, capacity.outputHeight],
-          format: "rgba16float",
+          format,
           // COPY_SRC: diagnostic/oracle readback only; never read back by frames.
           usage: GPUTextureUsage.STORAGE_BINDING | GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_SRC
         });
@@ -249,7 +259,7 @@ export class GiScreen extends GiGpuOwner {
             owner: "GI V3/screen probes",
             category: "resident",
             label: resource.label,
-            bytes: capacity.outputWidth * capacity.outputHeight * 8
+            bytes: capacity.outputWidth * capacity.outputHeight * (format === "rgba8unorm" ? 4 : 8)
           },
           resource
         );
@@ -260,6 +270,8 @@ export class GiScreen extends GiGpuOwner {
       };
       this.reconstructed = texture("reconstruction");
       this.histories = [texture("D history 0"), texture("D history 1")];
+      this.skyVisibility = texture("sky visibility", "rgba8unorm");
+      this.denoised = texture("denoise scratch");
       this.releases.push(() => {
         for (const resource of textures) {
           resource.destroy();
@@ -300,6 +312,11 @@ export class GiScreen extends GiGpuOwner {
     return this.histories[(this.parity + 1) & 1]!;
   }
 
+  /** Sky visibility (r) for specular occlusion, written by the next encoded frame. */
+  get visibility(): GPUTexture {
+    return this.skyVisibility;
+  }
+
   /** Oracle/diagnostic access (COPY_SRC); frames never read these back. */
   get diagnosticResources(): { readonly probes: GPUBuffer; readonly rays: GPUBuffer; readonly reconstructed: GPUTexture } {
     return { probes: this.probes, rays: this.rays, reconstructed: this.reconstructed };
@@ -318,8 +335,9 @@ export class GiScreen extends GiGpuOwner {
     return view;
   }
 
-  /** Screen group per (stage family, parity): reconstruct writes the
-   * reconstruction, every other stage writes the current history. */
+  /** Screen groups per parity: [frame, reconstruct, denoise near, denoise far].
+   * reconstruct writes A (the reconstruction), denoise near A -> B, denoise far
+   * B -> A, every other stage reads A and writes the current history. */
   private screenGroups(input: GiScreenFrame, layout: GPUBindGroupLayout): readonly GPUBindGroup[] {
     const key = [input.depth, input.nearest, layout];
     if (this.groups !== null && key.every((value, index) => value === this.groups!.key[index])) {
@@ -329,10 +347,16 @@ export class GiScreen extends GiGpuOwner {
     for (let parity = 0; parity < 2; parity++) {
       const current = this.histories[parity]!;
       const previous = this.histories[1 - parity]!;
-      for (const reconstructPass of [false, true]) {
+      const variants: readonly (readonly [string, GPUTexture, GPUTexture])[] = [
+        ["frame", this.reconstructed, current],
+        ["reconstruct", previous, this.reconstructed],
+        ["denoise near", this.reconstructed, this.denoised],
+        ["denoise far", this.denoised, this.reconstructed]
+      ];
+      for (const [label, read, write] of variants) {
         groups.push(
           this.device.createBindGroup({
-            label: `GI V3/screen probes ${reconstructPass ? "reconstruct" : "frame"} ${parity}`,
+            label: `GI V3/screen probes ${label} ${parity}`,
             layout,
             entries: [
               { binding: B.frame, resource: { buffer: this.frameBuffer } },
@@ -340,9 +364,10 @@ export class GiScreen extends GiGpuOwner {
               { binding: B.nearest, resource: this.view(input.nearest) },
               { binding: B.rays, resource: { buffer: this.rays } },
               { binding: B.probes, resource: { buffer: this.probes } },
-              { binding: B.reconstructed, resource: this.view(reconstructPass ? previous : this.reconstructed) },
+              { binding: B.reconstructed, resource: this.view(read) },
               { binding: B.history, resource: this.view(previous) },
-              { binding: B.output, resource: this.view(reconstructPass ? this.reconstructed : current) }
+              { binding: B.output, resource: this.view(write) },
+              { binding: B.visibility, resource: this.view(this.skyVisibility) }
             ]
           })
         );
@@ -398,8 +423,12 @@ export class GiScreen extends GiGpuOwner {
     this.writeFrame(input, phase, parity, historyValid);
     const capacity = this.capacity;
     const groups = this.screenGroups(input, pipelines.screenLayout);
-    const frameGroup = groups[parity * 2]!;
-    const reconstructGroup = groups[parity * 2 + 1]!;
+    const frameGroup = groups[parity * 4]!;
+    const stageGroups: Partial<Record<GiScreenStage, GPUBindGroup>> = {
+      reconstruct: groups[parity * 4 + 1]!,
+      denoise_near: groups[parity * 4 + 2]!,
+      denoise_far: groups[parity * 4 + 3]!
+    };
     const worldGroup = input.lighting.worldBindGroup;
     const captureGroup = input.lighting.captureBindGroup;
     const probes = capacity.probeColumns * capacity.probeRows;
@@ -409,12 +438,14 @@ export class GiScreen extends GiGpuOwner {
       filter_near: [Math.ceil(probes / 64), 1],
       filter_far: [Math.ceil(probes / 64), 1],
       reconstruct: [Math.ceil(capacity.outputWidth / 8), Math.ceil(capacity.outputHeight / 8)],
+      denoise_near: [Math.ceil(capacity.outputWidth / 8), Math.ceil(capacity.outputHeight / 8)],
+      denoise_far: [Math.ceil(capacity.outputWidth / 8), Math.ceil(capacity.outputHeight / 8)],
       temporal: [Math.ceil(capacity.outputWidth / 8), Math.ceil(capacity.outputHeight / 8)]
     };
     for (const stage of GI_SCREEN_STAGES) {
       const pass = beginNativeComputePass(command, GI_SCREEN_SCOPES[stage], { label: `GI V3/screen ${stage}` });
       pass.setPipeline(pipelines.stages.get(stage)!);
-      pass.setBindGroup(0, stage === "reconstruct" ? reconstructGroup : frameGroup);
+      pass.setBindGroup(0, stageGroups[stage] ?? frameGroup);
       pass.setBindGroup(1, worldGroup);
       pass.setBindGroup(2, captureGroup);
       const [x, y] = counts[stage];

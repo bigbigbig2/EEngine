@@ -38,6 +38,16 @@ const entries = [
       "Real Sponza (complete cooked release): GI world build, occupied voxels, world bytes, four-pass world lighting timestamps, trace throughput and pass counts."
   }),
   Object.freeze({
+    name: "gi-sun-bounce",
+    file: "engine/tests/oracle/gi-sun-bounce-gpu.mjs",
+    entry: "runGiSunBounceGpu",
+    requiredLimits: { maxStorageBuffersPerShaderStage: 16 },
+    allowPrefixes: ["engine/src/render/assets/", "engine/src/assets/web-cook/wasm/vendor/", ".local/extreme-web-asset/"],
+    timeoutMs: 1_200_000,
+    description:
+      "GI effect layer 1: sun bounce energy and colour (red-wall bleeding, shadowed gallery under a blue sky) in sun-only / sky-only / both cases against an RGB CPU path tracer; fails on energy, chroma or additivity errors."
+  }),
+  Object.freeze({
     name: "gi-quality",
     file: "engine/tests/oracle/gi-quality-gpu.mjs",
     entry: "runGiQualityGpu",

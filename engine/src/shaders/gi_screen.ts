@@ -2,18 +2,25 @@ import { GI_WORLD_MARK_VISIBLE_WGSL, GI_WORLD_TRACE_WGSL, giWorldBindingsWgsl } 
 import { giWorldEnvironmentWgsl, GI_WORLD_LIGHTING_BINDINGS } from "./gi_world_lighting.js";
 
 /**
- * Screen probes of scheme S (design §7.5), six fixed passes per frame:
+ * Screen probes of scheme S (design §7.5, W6 §11), six fixed passes per frame:
  *   trace        one lane per ray: 1/4 of the 16 px probes (2x2 interleave),
- *                6x6 hemisphere rays; short hierarchical trace on the nearest
- *                depth pyramid, then gi_world_trace from the screen end point
+ *                6x6 hemisphere rays (stratified, R2-rotated per trace); short
+ *                hierarchical trace on the nearest depth pyramid, then
+ *                gi_world_trace from the screen end point
  *   project      one lane per traced probe: SH9 of the 36 rays (lower hemisphere
- *                mirrored with the ray mean), written into the persistent grid
+ *                mirrored with the ray mean) and the cosine-weighted sky
+ *                visibility, accumulated with the compatible previous probe of
+ *                the 3x3 neighbourhood (world-space reprojection, history <= 8
+ *                traces) and written into the persistent grid
  *   filter_near  3x3 normal/plane filter, step 1 (all probes)
  *   filter_far   3x3 normal/plane filter, step 2 (all probes)
  *   reconstruct  D pixel: interpolate probes with surface weights; weight < 0.05
  *                falls back to gi_world_sample_irradiance in the same frame
+ *   denoise_near 3x3 plane-aware filter of the reconstruction, step 1 (W6 R3)
+ *   denoise_far  the same at step 2 (5x5 footprint in two passes)
  *   temporal     camera reprojection, depth-validated bilinear history and a
- *                3x3 neighbourhood clamp
+ *                3x3 neighbourhood clamp; writes the sky visibility (r) and the
+ *                GI reactivity (g, 1 where the D history was rejected)
  * D (rgba16float) is linear Rec709 diffuse irradiance / pi in rgb and the linear
  * view depth of its source pixel in a; a = 0 marks an unsupported texel.
  * Geometry comes from depth only (reconstructed geometric normals, no normal map).
@@ -21,15 +28,30 @@ import { giWorldEnvironmentWgsl, GI_WORLD_LIGHTING_BINDINGS } from "./gi_world_l
  * Solstice 7f12a9e7 MIT probe_common/project/integrate and screen_trace math,
  * retained from the M5 port (copyright in gi_voxel-LICENSE.txt).
  */
+/** Source of a traced screen-probe ray, stored in rays[].w (0 = no ray). */
+export const GI_SCREEN_RAY_CLASS = Object.freeze({
+  screenVoxel: 1,
+  screenSampled: 2,
+  screenBlack: 3,
+  worldVoxel: 4,
+  environmentMiss: 5,
+  environmentUnknown: 6
+});
+
 export const GI_SCREEN_STAGES = Object.freeze([
   "trace",
   "project",
   "filter_near",
   "filter_far",
   "reconstruct",
+  "denoise_near",
+  "denoise_far",
   "temporal"
 ] as const);
 export type GiScreenStage = (typeof GI_SCREEN_STAGES)[number];
+
+/** Probe history length cap (traces); the blend weight never drops below 1/8. */
+export const GI_SCREEN_PROBE_HISTORY = 8;
 
 /** Byte sizes shared with GiScreen. */
 export const GI_SCREEN_ABI = Object.freeze({
@@ -50,7 +72,8 @@ export const GI_SCREEN_BINDINGS = Object.freeze({
   probes: 4,
   reconstructed: 5,
   history: 6,
-  output: 7
+  output: 7,
+  visibility: 8
 });
 
 const S = GI_SCREEN_BINDINGS;
@@ -87,6 +110,8 @@ struct GiScreenFrame {
   reserved: vec4f,
 }
 
+// sh[i].xyz SH9 radiance; sh[0].w accumulated traces (raw grid only), sh[1].w
+// cosine-weighted sky visibility of the probe hemisphere.
 struct GiProbe {
   sh: array<vec4f, 9>,
   position: vec4f,  // world position, linear depth (0 = no probe)
@@ -121,6 +146,10 @@ var history: texture_2d<f32>;
 
 @group(0) @binding(${S.output})
 var output_texture: texture_storage_2d<rgba16float, write>;
+
+// Sky visibility for specular occlusion (r), written by the temporal pass.
+@group(0) @binding(${S.visibility})
+var visibility_texture: texture_storage_2d<rgba8unorm, write>;
 
 const GI_PROBES_RAW: u32 = 0u;
 const GI_PROBES_NEAR: u32 = 1u;
@@ -226,9 +255,16 @@ fn gi_active_tile(slot: u32) -> vec2u {
   return vec2u(slot % frame.work.x, slot / frame.work.x) * 2u + phase;
 }
 
+// Attempt 0 is a fixed interior pixel of the tile, so a static camera keeps
+// tracing the same surface point and the probe history converges; later attempts
+// (sky or invalid depth at that pixel) search the tile per trace.
 fn gi_probe_pixel(tile: vec2u, attempt: u32) -> vec2i {
-  let seed = tile.x * 7919u + tile.y * 104729u + (frame.work.z % 16u) * 31337u + attempt * 977u;
-  let local = vec2u(pcg(seed) % GI_PROBE_SPACING, pcg(seed + 1u) % GI_PROBE_SPACING);
+  let seed = tile.x * 7919u + tile.y * 104729u;
+  var local = vec2u(4u + pcg(seed) % 8u, 4u + pcg(seed + 1u) % 8u);
+  if (attempt > 0u) {
+    let moving = seed + (frame.work.z >> 2u) * 31337u + attempt * 977u;
+    local = vec2u(pcg(moving) % GI_PROBE_SPACING, pcg(moving + 1u) % GI_PROBE_SPACING);
+  }
   return vec2i(min(tile * GI_PROBE_SPACING + local, frame.size.xy - vec2u(1u)));
 }
 
@@ -250,16 +286,16 @@ fn gi_basis(n: vec3f) -> mat3x3f {
   return mat3x3f(vec3f(1.0 + s * n.x * n.x * a, s * b, -s * n.x), vec3f(b, s + n.y * n.y * a, -n.y), n);
 }
 
-// Stratified 6x6 uniform hemisphere (z = cos theta uniform), rotated per frame.
+// Stratified 6x6 uniform hemisphere (z = cos theta uniform). One Cranley-Patterson
+// offset per probe trace follows the R2 low-discrepancy sequence, so consecutive
+// traces of a tile fill the strata evenly instead of re-randomising.
 fn gi_probe_direction(tile: vec2u, ray: u32, normal: vec3f) -> vec3f {
   let cell = vec2u(ray % 6u, ray / 6u);
-  let seed = tile.x * 2957u + tile.y * 6113u + frame.work.z * 409u;
-  let jitter = vec2f(
-    hash_to_unit(seed + cell.x * 17u + cell.y * 257u),
-    hash_to_unit(seed + cell.x * 131u + cell.y * 7u + 1u)
-  );
-  var uv = (vec2f(cell) + jitter) / 6.0;
-  uv.y = fract(uv.y + hash_to_unit(seed + 3u));
+  let seed = tile.x * 2957u + tile.y * 6113u;
+  let trace_index = f32((frame.work.z >> 2u) & 0xffffu);
+  let offset = fract(vec2f(hash_to_unit(seed), hash_to_unit(seed + 1u)) +
+    trace_index * vec2f(0.7548776662466927, 0.5698402909980532));
+  let uv = (vec2f(cell) + offset) / 6.0;
   let z = 1.0 - uv.x;
   let r = sqrt(max(0.0, 1.0 - z * z));
   return gi_basis(normal) * vec3f(r * cos(TAU * uv.y), r * sin(TAU * uv.y), z);
@@ -361,18 +397,45 @@ fn gi_screen_trace(origin: vec3f, direction: vec3f) -> GiScreenHit {
 
 // Radiance leaving a screen-hit surface toward the probe: the voxel exitance near
 // the hit (short world trace that starts just before it), else albedo 0.5 x D.
-fn gi_screen_hit_radiance(position: vec3f, direction: vec3f, normal: vec3f, seed: u32) -> vec3f {
+// w is the GI_SCREEN_RAY_CLASS of the returned radiance.
+fn gi_screen_hit_radiance(position: vec3f, direction: vec3f, normal: vec3f, seed: u32) -> vec4f {
   let h = frame.previous_forward.w;
   let start = position - direction * (1.5 * h);
-  let hit = gi_world_trace(start, direction, 3.0 * h, seed);
-  if (hit.status == GI_TRACE_HIT) {
-    return gi_world_voxel_outgoing(hit.voxel, direction);
+  // W6 R1: the short trace starts 1.5 voxels before the hit, which near contacts
+  // lies in another surface's conservative shell (the floor next to a wall).
+  // A voxel facing away from the screen hit is that other surface: step past it
+  // once and keep the first voxel that faces like the hit (its own albedo).
+  var hit = gi_world_trace(start, direction, 3.0 * h, seed);
+  for (var attempt = 0u; attempt < 2u && hit.status == GI_TRACE_HIT; attempt++) {
+    let voxel_normal = gi_normal_unpack(gi_world_voxel_word(hit.voxel, GI_VOXEL_NORMAL));
+    if (dot(voxel_normal, normal) > 0.3) {
+      return vec4f(gi_world_voxel_outgoing(hit.voxel, direction), ${GI_SCREEN_RAY_CLASS.screenVoxel}.0);
+    }
+    let skip = hit.t + h;
+    hit = gi_world_trace(start + direction * skip, direction, max(3.0 * h - skip, 0.0), seed);
   }
-  let sampled = gi_world_sample_irradiance(position + normal * (0.5 * h), normal);
+  // Fallback: exitance of the voxels around the hit that face like it (their own
+  // albedo; the previous grey 0.5 turned a red wall's bounce white).
+  let sampled = gi_world_sample_outgoing(position + normal * (0.5 * h), normal);
   if (sampled.a > 0.0) {
-    return sampled.rgb * 0.5;
+    return vec4f(sampled.rgb, ${GI_SCREEN_RAY_CLASS.screenSampled}.0);
   }
-  return vec3f(0.0);
+  return vec4f(0.0, 0.0, 0.0, ${GI_SCREEN_RAY_CLASS.screenBlack}.0);
+}
+
+// World trace that ignores the receiver's own conservative shell: the first hit
+// within two voxels whose stored normal faces like the receiver is the same
+// surface (thin planes occupy two layers), so the ray restarts one voxel past it.
+fn gi_world_trace_from_surface(start: vec3f, direction: vec3f, normal: vec3f, t_max: f32, seed: u32) -> GiTraceResult {
+  let h = frame.previous_forward.w;
+  var hit = gi_world_trace(start, direction, t_max, seed);
+  if (hit.status == GI_TRACE_HIT && hit.t < 2.0 * h &&
+      dot(gi_normal_unpack(gi_world_voxel_word(hit.voxel, GI_VOXEL_NORMAL)), normal) > 0.5) {
+    let skip = hit.t + h;
+    hit = gi_world_trace(start + direction * skip, direction, max(t_max - skip, 0.0), seed);
+    hit.t += skip;
+  }
+  return hit;
 }
 
 @compute @workgroup_size(64)
@@ -398,28 +461,37 @@ fn trace(@builtin(global_invocation_id) id: vec3u) {
   let origin = surface.position + surface.normal * (0.01 + surface.depth * 0.002);
   let screen = gi_screen_trace(origin, direction);
   var radiance = vec3f(0.0);
+  var ray_class = 0.0;
   if (screen.hit) {
     let hit = origin + direction * screen.t;
     let hit_surface = gi_surface(screen.pixel);
-    radiance = gi_screen_hit_radiance(hit, direction, hit_surface.normal, seed);
+    let screen_radiance = gi_screen_hit_radiance(hit, direction, hit_surface.normal, seed);
+    radiance = screen_radiance.rgb;
+    ray_class = screen_radiance.w;
   } else {
     // Continue in the world from the screen end point; near the receiver the
     // origin keeps the 1.5 voxel normal offset of the conservative store.
     let h = frame.previous_forward.w;
     let lift = 1.5 * h * (1.0 - saturate(screen.t / (3.0 * h)));
     let start = origin + direction * screen.t + surface.normal * lift;
-    let world = gi_world_trace(start, direction, frame.forward.w, seed);
+    let world = gi_world_trace_from_surface(start, direction, surface.normal, frame.forward.w, seed);
     if (world.status == GI_TRACE_HIT) {
       radiance = gi_world_voxel_outgoing(world.voxel, direction);
-      if (ray < 4u) {
+      ray_class = ${GI_SCREEN_RAY_CLASS.worldVoxel}.0;
+      // W6 R3: a third of the probe rays publish their hit voxel, so screen-read
+      // voxels refresh ahead of the age sweep (was 4 of 36).
+      if (ray % 3u == 0u) {
         gi_world_mark_visible(world.voxel);
       }
     } else {
       // Miss leaves the captured world; Unknown falls back to the same environment.
       radiance = gi_environment(start + direction * world.t, direction);
+      ray_class = select(${GI_SCREEN_RAY_CLASS.environmentMiss}.0, ${GI_SCREEN_RAY_CLASS.environmentUnknown}.0,
+        world.status == GI_TRACE_UNKNOWN);
     }
   }
-  rays[id.x] = select(vec4f(0.0, 0.0, 0.0, 1.0), vec4f(radiance, 1.0), gi_finite(radiance));
+  // w > 0 marks a traced ray; its value is the GI_SCREEN_RAY_CLASS (diagnostics).
+  rays[id.x] = select(vec4f(0.0, 0.0, 0.0, ray_class), vec4f(radiance, ray_class), gi_finite(radiance));
 }
 
 fn sh_basis(d: vec3f) -> array<f32, 9> {
@@ -464,21 +536,71 @@ fn project(@builtin(global_invocation_id) id: vec3u) {
     valid = valid && sample.w > 0.0;
     mean += sample.xyz / f32(GI_RAYS);
   }
+  let slot = tile.y * frame.size.z + tile.x;
   if (valid) {
     let n = surface.normal;
     probe.position = vec4f(surface.position, surface.depth);
     probe.normal = vec4f(n, f32(frame.work.z & 0xffffffu));
+    var sky = 0.0;
+    var cosine = 0.0;
     for (var ray = 0u; ray < GI_RAYS; ray++) {
-      let value = rays[id.x * GI_RAYS + ray].xyz;
+      let sample = rays[id.x * GI_RAYS + ray];
+      let value = sample.xyz;
       let d = gi_probe_direction(tile, ray, n);
       let up = sh_basis(d);
       let down = sh_basis(d - 2.0 * dot(d, n) * n);
       for (var i = 0u; i < 9u; i++) {
         probe.sh[i] += vec4f((value * up[i] + mean * down[i]) * (TAU / f32(GI_RAYS)), 0.0);
       }
+      // Uniform hemisphere rays: cosine-weighted visibility = sum(cos v) / sum(cos).
+      let c = max(dot(d, n), 0.0);
+      cosine += c;
+      sky += c * select(0.0, 1.0, sample.w >= ${GI_SCREEN_RAY_CLASS.environmentMiss}.0);
     }
+    var visibility = sky / max(cosine, 1e-6);
+    // History: the compatible previous probe of the 3x3 neighbourhood (world-space
+    // reprojection). Neighbours belong to the other interleave phases, so no lane
+    // of this dispatch writes them; the centre is this lane's own slot.
+    var best = -1;
+    var best_distance = 3.0e38;
+    for (var dy = -1; dy <= 1; dy++) {
+      for (var dx = -1; dx <= 1; dx++) {
+        let c = vec2i(tile) + vec2i(dx, dy);
+        if (any(c < vec2i(0)) || any(c >= vec2i(frame.size.zw))) {
+          continue;
+        }
+        let other = probes[gi_probe_index(GI_PROBES_RAW, u32(c.y) * frame.size.z + u32(c.x))];
+        if (other.position.w <= 0.0 || other.sh[0].w < 1.0 || frame.work.w == 0u) {
+          continue;
+        }
+        let delta = other.position.xyz - surface.position;
+        let plane = abs(dot(delta, n));
+        let lateral = length(delta - n * dot(delta, n));
+        if (dot(other.normal.xyz, n) < 0.9 || plane > surface.depth * 0.01 + 0.02 ||
+            lateral > surface.depth * 0.03 + 0.03) {
+          continue;
+        }
+        let distance = lateral + select(0.001, 0.0, dx == 0 && dy == 0);
+        if (distance < best_distance) {
+          best_distance = distance;
+          best = i32(u32(c.y) * frame.size.z + u32(c.x));
+        }
+      }
+    }
+    var count = 1.0;
+    if (best >= 0) {
+      let previous = probes[gi_probe_index(GI_PROBES_RAW, u32(best))];
+      count = min(previous.sh[0].w + 1.0, ${GI_SCREEN_PROBE_HISTORY}.0);
+      let alpha = 1.0 / count;
+      for (var i = 0u; i < 9u; i++) {
+        probe.sh[i] = vec4f(mix(previous.sh[i].xyz, probe.sh[i].xyz, alpha), 0.0);
+      }
+      visibility = mix(previous.sh[1].w, visibility, alpha);
+    }
+    probe.sh[0].w = count;
+    probe.sh[1].w = visibility;
   }
-  probes[gi_probe_index(GI_PROBES_RAW, tile.y * frame.size.z + tile.x)] = probe;
+  probes[gi_probe_index(GI_PROBES_RAW, slot)] = probe;
 }
 
 fn gi_probes_compatible(a: GiProbe, b: GiProbe) -> f32 {
@@ -569,6 +691,7 @@ fn reconstruct(@builtin(global_invocation_id) id: vec3u) {
   let fraction = fract(position);
   var total = 0.0;
   var light = vec3f(0.0);
+  var sky = 0.0;
   for (var ring = 0u; ring < 2u; ring++) {
     if (ring == 1u && total >= 0.05) {
       break;
@@ -595,13 +718,16 @@ fn reconstruct(@builtin(global_invocation_id) id: vec3u) {
         }
         let weight = max(spatial, 0.001) * gi_surface_weight(probe, surface);
         light += sh_irradiance(probe, surface.normal) * weight;
+        sky += probe.sh[1].w * weight;
         total += weight;
       }
     }
   }
+  // a: 1 + sky visibility for probe support, 0.5 for the world fallback (no
+  // visibility estimate), 0 unsupported.
   var value = vec4f(0.0);
   if (total >= 0.05) {
-    value = vec4f(light / total, 1.0);
+    value = vec4f(light / total, 1.0 + saturate(sky / total));
   } else {
     // Unsupported pixel: world clipmap sample this frame, never queued.
     let h = frame.previous_forward.w;
@@ -616,6 +742,80 @@ fn reconstruct(@builtin(global_invocation_id) id: vec3u) {
   textureStore(output_texture, vec2i(id.xy), value);
 }
 
+// Plane-aware a-trous step over the reconstruction (W6 R3). Taps whose surface
+// leaves the centre plane are rejected, so edges and contacts keep their D.
+// a keeps the support class: >= 1 probe support (1 + sky visibility), 0.5 world
+// fallback, 0 unsupported.
+fn gi_denoise(id: vec2u, step: i32) {
+  if (any(id >= frame.output.xy)) {
+    return;
+  }
+  let texel = vec2i(id);
+  let center = textureLoad(reconstructed, texel, 0);
+  if (center.w <= 0.0) {
+    textureStore(output_texture, texel, center);
+    return;
+  }
+  let surface = gi_surface(gi_output_pixel(id));
+  if (!surface.valid) {
+    textureStore(output_texture, texel, center);
+    return;
+  }
+  let probed = center.w >= 1.0;
+  var light = center.rgb * 4.0;
+  var total = 4.0;
+  var sky = select(0.0, (center.w - 1.0) * 4.0, probed);
+  var sky_total = select(0.0, 4.0, probed);
+  let tolerance = 0.02 + surface.depth * 0.01;
+  for (var dy = -1; dy <= 1; dy++) {
+    for (var dx = -1; dx <= 1; dx++) {
+      if (dx == 0 && dy == 0) {
+        continue;
+      }
+      let t = texel + vec2i(dx, dy) * step;
+      if (any(t < vec2i(0)) || any(t >= vec2i(frame.output.xy))) {
+        continue;
+      }
+      let sample = textureLoad(reconstructed, t, 0);
+      if (sample.w <= 0.0) {
+        continue;
+      }
+      // Tap geometry: a tap on another plane through the same corner (the wall
+      // beside a floor) lies close to the centre plane but faces elsewhere, so
+      // the normal term is required as well as the plane distance.
+      let tap = gi_surface(gi_output_pixel(vec2u(t)));
+      if (!tap.valid) {
+        continue;
+      }
+      let facing = max(dot(tap.normal, surface.normal), 0.0);
+      let plane = abs(dot(tap.position - surface.position, surface.normal));
+      let kernel = select(1.0, 2.0, dx == 0 || dy == 0);
+      let w = kernel * exp(-plane / tolerance) * pow(facing, 16.0);
+      if (w < 1e-3) {
+        continue;
+      }
+      light += sample.rgb * w;
+      total += w;
+      if (sample.w >= 1.0) {
+        sky += (sample.w - 1.0) * w;
+        sky_total += w;
+      }
+    }
+  }
+  let a = select(center.w, 1.0 + sky / max(sky_total, 1e-6), probed);
+  textureStore(output_texture, texel, vec4f(light / total, a));
+}
+
+@compute @workgroup_size(8, 8)
+fn denoise_near(@builtin(global_invocation_id) id: vec3u) {
+  gi_denoise(id.xy, 1);
+}
+
+@compute @workgroup_size(8, 8)
+fn denoise_far(@builtin(global_invocation_id) id: vec3u) {
+  gi_denoise(id.xy, 2);
+}
+
 @compute @workgroup_size(8, 8)
 fn temporal(@builtin(global_invocation_id) id: vec3u) {
   if (any(id.xy >= frame.output.xy)) {
@@ -626,11 +826,14 @@ fn temporal(@builtin(global_invocation_id) id: vec3u) {
   let z = gi_depth(pixel);
   if (z <= 0.0) {
     textureStore(output_texture, texel, vec4f(0.0));
+    textureStore(visibility_texture, texel, vec4f(1.0));
     return;
   }
   let position = gi_pixel_position(pixel, z);
   let depth = gi_linear_depth(position);
   let current = textureLoad(reconstructed, texel, 0);
+  // Probe visibility is already accumulated per probe; no pixel history.
+  let visibility = select(1.0, saturate(current.w - 1.0), current.w >= 1.0);
   var history_value = vec3f(0.0);
   var history_weight = 0.0;
   if (frame.work.w != 0u) {
@@ -660,6 +863,10 @@ fn temporal(@builtin(global_invocation_id) id: vec3u) {
   }
   var result = current.xyz;
   var supported = current.w > 0.0;
+  // GI reactivity for TAA: 1 where this texel's D history was rejected
+  // (disocclusion / cut) while D is supported, so TAA does not keep stale GI.
+  let reactive = select(0.0, 1.0, supported && history_weight <= 0.0 && frame.work.w != 0u);
+  textureStore(visibility_texture, texel, vec4f(visibility, reactive, 0.0, 1.0));
   if (history_weight > 0.0) {
     let previous = history_value / history_weight;
     if (supported) {

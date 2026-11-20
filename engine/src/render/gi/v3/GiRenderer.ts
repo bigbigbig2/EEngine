@@ -1,4 +1,5 @@
 import { GPUCommandContext } from "../../../framegraph/GPUCommandContext.js";
+import { GI_SCREEN_STAGES } from "../../../shaders/gi_screen.js";
 import type { GraphicsContext } from "../../../gpu/GraphicsContext.js";
 import type { GpuRenderWorldRuntime } from "../../../gpu/GpuRenderWorld.js";
 import type { GPULightCollection } from "../../../gpu/LightDatabase.js";
@@ -47,6 +48,8 @@ export interface GiRendererFrame {
   readonly active: boolean;
   /** D consumed by Native Surface this frame. */
   readonly diffuse: GPUTexture;
+  /** Sky visibility (r) for specular occlusion; 1x1 neutral until live. */
+  readonly visibility: GPUTexture;
   readonly screen: GiScreen | null;
   readonly pipelines: ScreenPipelinesHandle | null;
   readonly capture: GiWorldLightingCapture;
@@ -248,6 +251,7 @@ export class GiRenderer {
       command: input.command,
       active,
       diffuse: screen === null ? this.neutralDiffuse : screen.nextDiffuse,
+      visibility: screen === null ? this.neutralDiffuse : screen.visibility,
       screen,
       pipelines: active ? this.pipelines : null,
       capture,
@@ -540,7 +544,7 @@ export class GiRenderer {
       transactions: this.transactions,
       worldPasses: 4,
       screenPasses: 6,
-      frameDispatches: 10
+      frameDispatches: 4 + GI_SCREEN_STAGES.length
     });
   }
 

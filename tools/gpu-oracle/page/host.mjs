@@ -214,6 +214,9 @@ async function run() {
     summary = await entry(device);
   } catch (error) {
     failure = describeError(error);
+    // Effect oracles attach their measurements to the failing assertion so a
+    // failed run still reports what was measured (images, metrics).
+    if (error && typeof error === "object" && "oracleSummary" in error) summary = error.oracleSummary;
   }
   report.assertShimMode = assertShimMode;
   report.timings.oracleMs = Math.round((performance.now() - oracleStartedAt) * 1000) / 1000;

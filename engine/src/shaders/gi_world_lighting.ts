@@ -238,7 +238,10 @@ fn queue_take() -> GiQueueTake {
   take.cold_first = cold_tail - cold_available;
   take.cold = min(cold_available, updates);
   take.visible_first = visible_tail - visible_available;
-  take.visible = min(visible_available, updates - take.cold);
+  // W6: screen-read voxels take at most half of the remaining updates; the age
+  // sweep keeps the other half so voxels no View reads (off-screen bounce
+  // sources) still refresh after a lighting epoch change.
+  take.visible = min(visible_available, (updates - take.cold) / 2u);
   take.age = updates - take.cold - take.visible;
   take.cursor = atomicLoad(&gi_world_control[GI_CONTROL_AGE_CURSOR]);
   return take;
@@ -409,7 +412,16 @@ fn gather(@builtin(global_invocation_id) id: vec3u, @builtin(local_invocation_in
       let seed = gi_pcg(surface.voxel * 9781u + frame.work.z * 6271u + ray * 13u);
       let direction = gi_cosine(surface.normal, frame.work.z * rays + ray, seed);
       let origin = surface.position + surface.normal * surface.h * frame.policy.z;
-      let hit = gi_world_trace(origin, direction, frame.policy.w, seed);
+      var hit = gi_world_trace(origin, direction, frame.policy.w, seed);
+      // The receiver's own conservative shell (thin planes occupy two layers, so
+      // the 1.5 voxel origin offset can start inside it) is not an occluder:
+      // restart one voxel past a near hit facing like the receiver.
+      if (hit.status == GI_TRACE_HIT && hit.t < 2.0 * surface.h &&
+          dot(gi_normal_unpack(gi_world_voxel_word(hit.voxel, GI_VOXEL_NORMAL)), surface.normal) > 0.5) {
+        let skip = hit.t + surface.h;
+        hit = gi_world_trace(origin + direction * skip, direction, max(frame.policy.w - skip, 0.0), seed);
+        hit.t += skip;
+      }
       var radiance = vec3f(0.0);
       if (hit.status == GI_TRACE_HIT) {
         radiance = gi_world_voxel_outgoing(hit.voxel, direction);
@@ -504,7 +516,14 @@ fn publish(@builtin(global_invocation_id) id: vec3u, @builtin(local_invocation_i
       let age = frame.work.z - updated;
       let age_weight = min(1.0, f32(age) / max(frame.policy.y, 1.0));
       let alpha_floor = frame.policy.x;
-      let alpha = select(max(max(alpha_floor, 1.0 / f32(count)), max(response, age_weight * alpha_floor)), 1.0, first);
+      // W6 R3: the relative-variance term let noisy voxels replace their value
+      // outright (world flicker). Change detection instead: a target outside the
+      // voxel's own noise band (3 sigma + 10%) is a lighting change, and the blend
+      // ramps to 1 at twice the band; inside it the blend is 1/count to the floor.
+      _ = response;
+      let band = 3.0 * sqrt(max(statistics.y, 0.0)) + 0.1 * statistics.x + 1e-6;
+      let change = saturate(abs(target_luminance - statistics.x) / band - 1.0);
+      let alpha = select(max(max(max(alpha_floor, 1.0 / f32(count)), age_weight * alpha_floor * 2.0), change), 1.0, first);
       let delta = target_luminance - statistics.x;
       let next_mean = select(statistics.x + delta / f32(count), target_luminance, first);
       // Stored variance is the population variance m2 / samples.

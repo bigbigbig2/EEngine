@@ -179,6 +179,8 @@ fn gi_world_voxel_irradiance(voxel: u32, n: vec3f) -> vec4f {
 fn gi_world_voxel_outgoing(voxel: u32, direction: vec3f) -> vec3f {
   let normal_word = gi_world_voxel_word(voxel, GI_VOXEL_NORMAL);
   let normal = gi_normal_unpack(normal_word);
+  // W6 R1 tried treating grazing hits (cos < 0.2) as front: the floor beside a
+  // wall then lit itself (energy 1.43x, colour bleeding lost). Kept strict.
   let front = dot(normal, direction) < 0.0;
   let emissive = gi_rgb9e5_unpack(gi_world_voxel_word(voxel, GI_VOXEL_EMISSIVE));
   if (!front && gi_world.capacity.w == 3u && !gi_normal_two_sided(normal_word)) {
@@ -349,6 +351,48 @@ fn gi_world_sample_irradiance(position: vec3f, normal: vec3f) -> vec4f {
     let irradiance = gi_world_voxel_irradiance(voxel, normal);
     let weight = corner_weight.x * corner_weight.y * corner_weight.z * max(abs(facing), 0.1) * irradiance.a;
     sum += irradiance.rgb * weight;
+    total += weight;
+  }
+  return vec4f(sum / max(total, 1e-6), total);
+}
+
+// Exitance (albedo x incident / pi along n) of the normal-compatible occupied
+// voxels around p, trilinear; a = total weight. Screen-hit fallback (W6 R1).
+fn gi_world_sample_outgoing(position: vec3f, normal: vec3f) -> vec4f {
+  let start = gi_world_locate(position, 0u);
+  if (start.status != GI_LOOKUP_SURFACE && start.status != GI_LOOKUP_EMPTY) {
+    return vec4f(0.0);
+  }
+  let level = start.level;
+  let h = gi_world_voxel_size(level);
+  let grid = position / h - vec3f(0.5);
+  let base = vec3i(floor(grid));
+  let fraction = grid - floor(grid);
+  var sum = vec3f(0.0);
+  var total = 0.0;
+  for (var corner = 0u; corner < 8u; corner++) {
+    let offset = vec3i(i32(corner & 1u), i32((corner >> 1u) & 1u), i32(corner >> 2u));
+    let cell = base + offset;
+    let brick_coord = vec3i(floor(vec3f(cell) / 8.0));
+    let brick = gi_world_lookup(level, brick_coord);
+    if (brick.status != GI_LOOKUP_SURFACE) {
+      continue;
+    }
+    let local = cell - brick_coord * 8;
+    let index = u32(local.x + 8 * local.y + 64 * local.z);
+    if (!gi_world_occupied(brick.slot, index)) {
+      continue;
+    }
+    let voxel = gi_world_voxel_index(brick.slot, index);
+    let facing = dot(gi_normal_unpack(gi_world_voxel_word(voxel, GI_VOXEL_NORMAL)), normal);
+    if (facing <= 0.3) {
+      continue;
+    }
+    let corner_weight = mix(1.0 - fraction, fraction, vec3f(offset));
+    let irradiance = gi_world_voxel_irradiance(voxel, normal);
+    let albedo = gi_albedo_unpack(gi_world_voxel_word(voxel, GI_VOXEL_MATERIAL)).rgb;
+    let weight = corner_weight.x * corner_weight.y * corner_weight.z * facing * irradiance.a;
+    sum += albedo * irradiance.rgb * weight;
     total += weight;
   }
   return vec4f(sum / max(total, 1e-6), total);

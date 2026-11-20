@@ -1,0 +1,673 @@
+// In-page probe for the GI visual lab. Imported by run.mjs into a running example
+// (performanceCapture=1 exposes window.rendererDevTools). It takes over frame
+// submission so every frame is stepped explicitly, and reads back the production
+// GI products (D, screen rays, world directory) without changing them.
+import { GI_WORLD_STORE_ABI as STORE } from "../../../engine/src/render/gi/v3/GiV3Abi.ts";
+import { GI_SCREEN_RAY_CLASS } from "../../../engine/src/shaders/gi_screen.ts";
+
+const RAY_NAMES = Object.fromEntries(Object.entries(GI_SCREEN_RAY_CLASS).map(([k, v]) => [v, k]));
+const lum = (r, g, b) => 0.2126 * r + 0.7152 * g + 0.0722 * b;
+const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+
+function decodeHalf(h) {
+  const s = h & 0x8000 ? -1 : 1, e = (h >> 10) & 31, m = h & 1023;
+  return e === 0 ? s * 2 ** -14 * (m / 1024) : e === 31 ? (m ? NaN : s * Infinity) : s * 2 ** (e - 15) * (1 + m / 1024);
+}
+
+async function readBuffer(device, buffer, size = buffer.size) {
+  const staging = device.createBuffer({ size, usage: GPUBufferUsage.COPY_DST | GPUBufferUsage.MAP_READ });
+  const encoder = device.createCommandEncoder();
+  encoder.copyBufferToBuffer(buffer, 0, staging, 0, size);
+  device.queue.submit([encoder.finish()]);
+  await staging.mapAsync(GPUMapMode.READ);
+  const copy = staging.getMappedRange().slice(0);
+  staging.unmap();
+  staging.destroy();
+  return copy;
+}
+
+async function readD(device, texture) {
+  const bytesPerRow = Math.ceil((texture.width * 8) / 256) * 256;
+  const buffer = device.createBuffer({ size: bytesPerRow * texture.height, usage: GPUBufferUsage.COPY_DST | GPUBufferUsage.MAP_READ });
+  const encoder = device.createCommandEncoder();
+  encoder.copyTextureToBuffer({ texture }, { buffer, bytesPerRow }, [texture.width, texture.height]);
+  device.queue.submit([encoder.finish()]);
+  await buffer.mapAsync(GPUMapMode.READ);
+  const halves = new Uint16Array(buffer.getMappedRange().slice(0));
+  buffer.unmap();
+  buffer.destroy();
+  const rowHalves = bytesPerRow / 2, n = texture.width * texture.height;
+  const color = new Float32Array(n * 3), depth = new Float32Array(n);
+  for (let y = 0; y < texture.height; y++) {
+    for (let x = 0; x < texture.width; x++) {
+      const at = y * rowHalves + x * 4, k = y * texture.width + x;
+      depth[k] = decodeHalf(halves[at + 3]);
+      for (let c = 0; c < 3; c++) color[k * 3 + c] = decodeHalf(halves[at + c]);
+    }
+  }
+  return { width: texture.width, height: texture.height, color, depth };
+}
+
+function dStats(d) {
+  let supported = 0;
+  const sum = [0, 0, 0];
+  const values = [];
+  for (let k = 0; k < d.depth.length; k++) {
+    if (!(d.depth[k] > 0)) continue;
+    supported++;
+    for (let c = 0; c < 3; c++) sum[c] += d.color[k * 3 + c];
+    if ((k & 7) === 0) values.push(lum(d.color[k * 3], d.color[k * 3 + 1], d.color[k * 3 + 2]));
+  }
+  values.sort((a, b) => a - b);
+  const mean = sum.map((v) => v / Math.max(1, supported));
+  return {
+    supportedFraction: supported / d.depth.length,
+    meanRgb: mean,
+    meanLuminance: lum(...mean),
+    redOverBlue: mean[0] / Math.max(1e-12, mean[2]),
+    greenOverBlue: mean[1] / Math.max(1e-12, mean[2]),
+    p50: values[Math.floor(values.length * 0.5)] ?? null,
+    p99: values[Math.floor(values.length * 0.99)] ?? null
+  };
+}
+
+async function dPng(d, scale) {
+  const canvas = new OffscreenCanvas(d.width, d.height);
+  const context = canvas.getContext("2d");
+  const image = context.createImageData(d.width, d.height);
+  const encode = (v) => {
+    const x = Math.max(0, v * scale), t = x / (1 + x);
+    return Math.round(Math.min(1, t <= 0.0031308 ? 12.92 * t : 1.055 * t ** (1 / 2.4) - 0.055) * 255);
+  };
+  for (let k = 0; k < d.depth.length; k++) {
+    image.data.set(d.depth[k] > 0
+      ? [encode(d.color[k * 3]), encode(d.color[k * 3 + 1]), encode(d.color[k * 3 + 2]), 255]
+      : [255, 0, 255, 255], k * 4);
+  }
+  context.putImageData(image, 0, 0);
+  const bytes = new Uint8Array(await (await canvas.convertToBlob({ type: "image/png" })).arrayBuffer());
+  let binary = "";
+  for (let i = 0; i < bytes.length; i += 0x8000) binary += String.fromCharCode(...bytes.subarray(i, i + 0x8000));
+  return btoa(binary);
+}
+
+export function install() {
+  const host = window.rendererDevTools;
+  if (!host) throw new Error("rendererDevTools missing: open the example with ?performanceCapture=1");
+  const renderer = host.inspectRenderer();
+  const original = renderer.render;
+  let last = null;
+  let manual = false;
+  renderer.render = function (...args) {
+    last = args;
+    if (manual) return undefined;
+    return original.apply(this, args);
+  };
+  const scene = () => last[0];
+  const gi = () => renderer.worldStates.get(scene())?.gi ?? null;
+  const screen = () => {
+    const owner = gi();
+    return owner ? [...owner.views.values()][0]?.screen ?? null : null;
+  };
+  let previous = null;
+  let accumulator = null;
+  /** D support over pixels that have geometry (reverse-Z depth > 0), or null
+   * when the depth target cannot be copied. */
+  const geometrySupport = async (d) => {
+    try {
+      const depth = renderer.texture_depth_current;
+      const texture = depth?.texture ?? depth;
+      if (!texture || !(texture.usage & GPUTextureUsage.COPY_SRC) || texture.format !== "depth32float") return null;
+      const bytesPerRow = Math.ceil((texture.width * 4) / 256) * 256;
+      const buffer = renderer.device.createBuffer({ size: bytesPerRow * texture.height, usage: GPUBufferUsage.COPY_DST | GPUBufferUsage.MAP_READ });
+      const encoder = renderer.device.createCommandEncoder();
+      encoder.copyTextureToBuffer({ texture, aspect: "depth-only" }, { buffer, bytesPerRow }, [texture.width, texture.height]);
+      renderer.device.queue.submit([encoder.finish()]);
+      await buffer.mapAsync(GPUMapMode.READ);
+      const z = new Float32Array(buffer.getMappedRange().slice(0));
+      buffer.unmap();
+      buffer.destroy();
+      const sx = texture.width / d.width, sy = texture.height / d.height, row = bytesPerRow / 4;
+      let geometry = 0, supported = 0;
+      for (let y = 0; y < d.height; y++) {
+        for (let x = 0; x < d.width; x++) {
+          if (!(z[Math.floor(y * sy) * row + Math.floor(x * sx)] > 0)) continue;
+          geometry++;
+          if (d.depth[y * d.width + x] > 0) supported++;
+        }
+      }
+      return geometry ? supported / geometry : null;
+    } catch {
+      return null;
+    }
+  };
+
+  const api = {
+    async takeOver() {
+      for (let i = 0; i < 400 && !last; i++) await sleep(5);
+      if (!last) throw new Error("example never called renderer.render");
+      manual = true;
+      return { frame: renderer.frame_count };
+    },
+    async step(count = 1) {
+      for (let n = 0; n < count; n++) {
+        const before = renderer.frame_count;
+        for (let i = 0; i < 4000 && renderer.frame_count === before; i++) {
+          if (renderer.deviceLost) throw new Error("device lost");
+          original.apply(renderer, [last[0], last[1], 1 / 60]);
+          if (renderer.frame_count === before) await sleep(2);
+        }
+        if (renderer.frame_count === before) throw new Error("frame was never submitted");
+        await renderer.device.queue.onSubmittedWorkDone();
+      }
+      return renderer.frame_count;
+    },
+    async present() {
+      await new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve)));
+    },
+    pose(position, target, cut = true) {
+      host.setCamera(position, target, cut);
+    },
+    setGi(enabled) {
+      renderer.setGlobalIlluminationSettings({ enabled });
+    },
+    giEvidence() {
+      return renderer.globalIlluminationEvidence(scene());
+    },
+    lighting() {
+      const s = scene().physical_environment.snapshot();
+      return { skyLuminanceScale: s.skyLuminanceScale, solarEnabled: s.solarEnabled, source: s.source };
+    },
+    setLighting({ sky, solar }) {
+      const env = scene().physical_environment;
+      if (sky !== undefined) env.setSkyLuminanceScale(sky);
+      if (solar !== undefined) env.setSolarEnabled(solar);
+    },
+    /** Physical lighting contribution diagnostic: all | diffuse-only | specular-only | direct-only ... */
+    diagnostic(mode) {
+      scene().physical_environment.setLightingDiagnostic(mode, scene().physical_environment.aerialPerspectiveEnabled ?? true);
+    },
+    debugView(name) {
+      renderer.render_debug_view = name;
+    },
+    async world() {
+      const store = gi()?.world?.world;
+      if (!store) return null;
+      const capacity = store.capacity;
+      const words = new Uint32Array(await readBuffer(renderer.device, store.bricks, capacity.bricksBytes));
+      const lookup = { outside: 0, empty: 0, surface: 0, unknown: 0 };
+      const names = Object.fromEntries(Object.entries(STORE.lookupStatus).map(([k, v]) => [v, k]));
+      for (let ring = 0; ring < capacity.ringCount; ring++) lookup[names[words[capacity.lookupWordBase + ring * 4 + 3] & 255] ?? "outside"]++;
+      const control = new Uint32Array(await readBuffer(renderer.device, store.control, STORE.controlHeaderWords * 4));
+      return { lookup, gather: { unknown: control[STORE.control.unknownSamples], hit: control[STORE.control.hitSamples], miss: control[STORE.control.missSamples] } };
+    },
+    async rays() {
+      const current = screen();
+      if (!current) return null;
+      const f = new Float32Array(await readBuffer(renderer.device, current.diagnosticResources.rays));
+      const classes = {};
+      let traced = 0, energy = 0;
+      for (let i = 0; i < f.length / 4; i++) {
+        const w = Math.round(f[i * 4 + 3]);
+        if (w <= 0) continue;
+        traced++;
+        const entry = (classes[RAY_NAMES[w] ?? `class${w}`] ??= { count: 0, energy: 0, rgb: [0, 0, 0] });
+        entry.count++;
+        const e = lum(f[i * 4], f[i * 4 + 1], f[i * 4 + 2]);
+        entry.energy += e;
+        energy += e;
+        for (let c = 0; c < 3; c++) entry.rgb[c] += f[i * 4 + c];
+      }
+      for (const entry of Object.values(classes)) {
+        entry.fraction = entry.count / Math.max(1, traced);
+        entry.energyShare = entry.energy / Math.max(1e-12, energy);
+        entry.meanRgb = entry.rgb.map((v) => v / entry.count);
+        delete entry.rgb;
+        delete entry.energy;
+      }
+      return { traced, classes };
+    },
+    /** Current D statistics, optionally a tone-mapped PNG (base64). */
+    async d({ png = false, scale = null } = {}) {
+      const current = screen();
+      if (!current) return null;
+      const d = await readD(renderer.device, current.diffuse);
+      const stats = dStats(d);
+      const used = scale ?? 0.8 / Math.max(1e-6, stats.p99 ?? 1);
+      return { ...stats, geometrySupportedFraction: await geometrySupport(d), width: d.width, height: d.height, scale: used,
+        png: png ? await dPng(d, used) : null };
+    },
+    /** Waits for a fully known GI world, then `frames` more frames. */
+    async settle({ frames = 96, needGi = true, timeoutMs = 180000 } = {}) {
+      const started = performance.now();
+      let polls = 0;
+      if (needGi) {
+        for (;;) {
+          await api.step(8);
+          const evidence = api.giEvidence();
+          const world = evidence?.worldReady && evidence.screens > 0 ? await api.world() : null;
+          polls++;
+          if (world && world.lookup.unknown === 0) break;
+          if (performance.now() - started > timeoutMs) {
+            return { known: false, ms: Math.round(performance.now() - started), polls, evidence, world };
+          }
+        }
+      }
+      await api.step(frames);
+      return { known: true, ms: Math.round(performance.now() - started), polls };
+    },
+    resetMotion() {
+      previous = null;
+    },
+    /** One stepped frame with temporal D change against the previous frame. */
+    async motionFrame({ detail = false } = {}) {
+      const frame = await api.step(1);
+      const current = screen();
+      const out = { frame };
+      if (!current) return out;
+      const d = await readD(renderer.device, current.diffuse);
+      const stats = dStats(d);
+      out.supportedFraction = stats.supportedFraction;
+      out.meanLuminance = stats.meanLuminance;
+      out.redOverBlue = stats.redOverBlue;
+      if (previous && previous.width === d.width) {
+        let compared = 0, flicker = 0, change = 0, lost = 0;
+        for (let k = 0; k < d.depth.length; k++) {
+          const a = d.depth[k], b = previous.depth[k];
+          if (b > 0 && !(a > 0)) lost++;
+          if (!(a > 0 && b > 0) || Math.abs(a - b) > 0.02 * a + 0.02) continue;
+          const la = lum(d.color[k * 3], d.color[k * 3 + 1], d.color[k * 3 + 2]);
+          const lb = lum(previous.color[k * 3], previous.color[k * 3 + 1], previous.color[k * 3 + 2]);
+          const relative = Math.abs(la - lb) / Math.max(la, lb, 0.02 * stats.meanLuminance, 1e-6);
+          compared++;
+          change += relative;
+          if (relative > 0.2) flicker++;
+        }
+        out.compared = compared / d.depth.length;
+        out.flickerFraction = flicker / Math.max(1, compared);
+        out.meanRelativeChange = change / Math.max(1, compared);
+        out.lostSupport = lost / d.depth.length;
+      }
+      previous = d;
+      if (accumulator) {
+        if (!accumulator.sum) {
+          accumulator.sum = new Float64Array(d.depth.length);
+          accumulator.sq = new Float64Array(d.depth.length);
+          accumulator.n = new Uint16Array(d.depth.length);
+        }
+        for (let k = 0; k < d.depth.length; k++) {
+          if (!(d.depth[k] > 0)) continue;
+          const l = lum(d.color[k * 3], d.color[k * 3 + 1], d.color[k * 3 + 2]);
+          accumulator.sum[k] += l;
+          accumulator.sq[k] += l * l;
+          accumulator.n[k]++;
+        }
+        accumulator.frames++;
+      }
+      if (detail) {
+        out.world = await api.world();
+        out.rays = await api.rays();
+      }
+      return out;
+    },
+    /** Test-only: drop the VSM product from GI world lighting (sun unshadowed). */
+    setGiShadow(enabled) {
+      const world = gi()?.world;
+      if (!world) throw new Error("GI world not created");
+      world.__originalEncodeLighting ??= world.encodeLighting;
+      const original = world.__originalEncodeLighting;
+      world.encodeLighting = enabled ? original : function (command, capture, frame) {
+        const { shadow: _dropped, ...rest } = frame;
+        return original.call(this, command, capture, rest);
+      };
+    },
+    /** Read this frame's world-lighting work items: per scheduled voxel the
+     * direct faces and every gather ray (radiance, status, direction). */
+    async gatherAudit() {
+      const world = gi()?.world;
+      const lighting = world?.lighting;
+      if (!lighting) return null;
+      const faces = world.world.capacity.profile.faces;
+      const rays = world.world.capacity.profile.gatherRays;
+      const stride = 1 + faces + rays * 2;
+      const u = new Uint32Array(await readBuffer(renderer.device, lighting.work));
+      const f = new Float32Array(u.buffer);
+      const items = Math.floor(u.length / (stride * 4));
+      const T = STORE.traceStatus;
+      const names = { [T.hit]: "hit", [T.miss]: "miss", [T.unknown]: "unknown" };
+      const status = { hit: 0, miss: 0, unknown: 0, other: 0 };
+      const radiance = { hit: 0, miss: 0, unknown: 0 };
+      let valid = 0, zeroHits = 0, shadowed = 0, shadowedGather = 0, shadowedHits = 0, shadowedRays = 0, litGather = 0, lit = 0, upward = 0;
+      for (let i = 0; i < items; i++) {
+        const base = i * stride * 4;
+        if (u[base + 3] === 0) continue;
+        valid++;
+        let direct = 0;
+        for (let s = 0; s < faces; s++) { const o = base + (1 + s) * 4; direct = Math.max(direct, lum(f[o], f[o + 1], f[o + 2])); }
+        let gather = 0, hits = 0;
+        for (let r = 0; r < rays; r++) {
+          const o = base + (1 + faces + r * 2) * 4;
+          const name = names[u[o + 3]] ?? "other";
+          status[name]++;
+          const l = lum(f[o], f[o + 1], f[o + 2]);
+          if (name in radiance) radiance[name] += l;
+          if (name === "hit") { hits++; if (!(l > 1e-7)) zeroHits++; }
+          if (f[o + 4 + 1] > 0) upward++;
+          gather += l / rays;
+        }
+        if (direct < 1e-4) { shadowed++; shadowedGather += gather; shadowedHits += hits; shadowedRays += rays; }
+        else { lit++; litGather += gather; }
+      }
+      const total = status.hit + status.miss + status.unknown + status.other;
+      return {
+        items: valid, rays: total, status,
+        meanRadiance: Object.fromEntries(Object.entries(radiance).map(([k, v]) => [k, status[k] ? v / status[k] : null])),
+        zeroRadianceHitFraction: status.hit ? zeroHits / status.hit : null,
+        upwardRayFraction: total ? upward / total : null,
+        shadowed: { items: shadowed, meanGather: shadowed ? shadowedGather / shadowed : null, hitFraction: shadowedRays ? shadowedHits / shadowedRays : null },
+        lit: { items: lit, meanGather: lit ? litGather / lit : null }
+      };
+    },
+    /** Independent CPU re-trace of this frame's world gather rays through the
+     * store's occupancy: hit distance (in voxel sizes), whether the hit voxel is
+     * the voxel's own surface neighbourhood, and the CPU-expected radiance
+     * (albedo x stored incident, front only) against the GPU radiance. */
+    async traceAudit({ samples = 1500 } = {}) {
+      const world = gi()?.world;
+      const lighting = world?.lighting;
+      const store = world?.world;
+      if (!lighting || !store) return null;
+      const capacity = store.capacity;
+      const settings = capacity.settings;
+      const D = settings.logicalBricksPerAxis;
+      const faces = capacity.profile.faces;
+      const rays = capacity.profile.gatherRays;
+      const stride = 1 + faces + rays * 2;
+      const work = new Uint32Array(await readBuffer(renderer.device, lighting.work));
+      const workF = new Float32Array(work.buffer);
+      const bricks = new Uint32Array(await readBuffer(renderer.device, store.bricks, capacity.bricksBytes));
+      const signed = new Int32Array(bricks.buffer);
+      const vw = new Uint32Array(await readBuffer(renderer.device, store.voxels, capacity.voxelsBytes));
+      const wrap = (c) => ((c % D) + D) % D;
+      const rgb9e5 = (w) => { const sc = 2 ** ((w >>> 27) - 24); return [(w & 511) * sc, ((w >>> 9) & 511) * sc, ((w >>> 18) & 511) * sc]; };
+      const octDecode = (w) => {
+        const px = (w & 32767) / 32767 * 2 - 1, py = ((w >>> 15) & 32767) / 32767 * 2 - 1;
+        let n = [px, py, 1 - Math.abs(px) - Math.abs(py)];
+        if (n[2] < 0) n = [(1 - Math.abs(n[1])) * (n[0] >= 0 ? 1 : -1), (1 - Math.abs(n[0])) * (n[1] >= 0 ? 1 : -1), n[2]];
+        const l = Math.hypot(...n);
+        return n.map((v) => v / l);
+      };
+      const lookup = (level, key) => {
+        const ring = level * D ** 3 + wrap(key[0]) + D * (wrap(key[1]) + D * wrap(key[2]));
+        const at = capacity.lookupWordBase + ring * 4;
+        if (signed[at] !== key[0] || signed[at + 1] !== key[1] || signed[at + 2] !== key[2]) return null;
+        return bricks[at + 3];
+      };
+      const slotBase = (slot) => capacity.slotWordBase + slot * STORE.slotWords;
+      const voxelOf = (slot, cell) => {
+        const b = slotBase(slot) + STORE.slot.occupancy;
+        let rank = 0;
+        for (let i = 0; i < (cell >> 5); i++) { let x = bricks[b + i]; while (x) { x &= x - 1; rank++; } }
+        let x = bricks[b + (cell >> 5)] & ((1 << (cell & 31)) - 1 >>> 0);
+        if ((cell & 31) === 0) x = 0;
+        while (x) { x &= x - 1; rank++; }
+        const chunk = bricks[slotBase(slot) + STORE.slot.chunks + (rank >> 6)];
+        return chunk * STORE.chunkVoxels + (rank & 63);
+      };
+      const probe = (p) => {
+        for (let level = 0; level < settings.levels; level++) {
+          const h = settings.baseVoxelSize * 2 ** level, edge = 8 * h;
+          const key = p.map((v) => Math.floor(v / edge));
+          const status = lookup(level, key);
+          if (status === null) continue;
+          const kind = status & 255;
+          if (kind === STORE.lookupStatus.empty) return { state: "empty", h };
+          if (kind === STORE.lookupStatus.unknown) return { state: "unknown", h };
+          if (kind !== STORE.lookupStatus.surface) continue;
+          const c = p.map((v, a) => Math.min(7, Math.max(0, Math.floor(v / h - key[a] * 8))));
+          const cell = c[0] + 8 * c[1] + 64 * c[2];
+          const slot = status >>> 8;
+          const occ = bricks[slotBase(slot) + STORE.slot.occupancy + (cell >> 5)];
+          return (occ >>> (cell & 31)) & 1 ? { state: "blocked", h, voxel: voxelOf(slot, cell), level } : { state: "empty", h };
+        }
+        return { state: "outside", h: settings.baseVoxelSize * 2 ** (settings.levels - 1) };
+      };
+      const record = (v) => {
+        const at = v * capacity.voxelWords;
+        const m = vw[at + STORE.voxel.material];
+        const normal = octDecode(vw[at + STORE.voxel.normal]);
+        const face = [];
+        for (let f = 0; f < faces; f++) face.push(rgb9e5(vw[at + STORE.voxel.faces + f]));
+        return { albedo: [m & 255, (m >>> 8) & 255, (m >>> 16) & 255].map((b) => (b / 255) ** 2), normal, face, twoSided: false };
+      };
+      const incidentAlong = (r, n) => {
+        const out = [0, 0, 0]; let w = 0;
+        for (let a = 0; a < 3; a++) {
+          const fi = faces === 3 ? ((n[a] >= 0) === (r.normal[a] >= 0) ? a : -1) : a * 2 + (n[a] >= 0 ? 0 : 1);
+          if (fi < 0 || n[a] === 0) continue;
+          for (let c = 0; c < 3; c++) out[c] += n[a] ** 2 * r.face[fi][c];
+          w += n[a] ** 2;
+        }
+        return out.map((x) => x / Math.max(w, 1e-6));
+      };
+      const scale = settings.radianceScale;
+      const items = Math.floor(work.length / (stride * 4));
+      const valid = [];
+      for (let i = 0; i < items; i++) if (work[i * stride * 4 + 3]) valid.push(i);
+      const step = Math.max(1, Math.floor(valid.length / samples));
+      const distances = [];
+      const rows = [];
+      let gpuSum = 0, cpuSum = 0, agree = 0, compared = 0, statusMismatch = 0, selfNeighbour = 0, backHits = 0;
+      for (let k = 0; k < valid.length; k += step) {
+        const i = valid[k], base = i * stride * 4;
+        const slot = work[base + 1], cell = work[base + 2];
+        const sb = slotBase(slot);
+        const key = [signed[sb], signed[sb + 1], signed[sb + 2]], level = bricks[sb + 3];
+        const h = settings.baseVoxelSize * 2 ** level;
+        const pos = [0, 1, 2].map((a) => (key[a] * 8 + [cell & 7, (cell >> 3) & 7, cell >> 6][a] + 0.5) * h);
+        const self = record(work[base]);
+        for (let r = 0; r < rays; r++) {
+          const o = base + (1 + faces + r * 2) * 4;
+          const gpu = lum(workF[o], workF[o + 1], workF[o + 2]);
+          const gpuStatus = work[o + 3];
+          const dir = [workF[o + 4], workF[o + 5], workF[o + 6]];
+          const origin = pos.map((v, a) => v + self.normal[a] * h * 1.5);
+          let t = 0, hit = null, state = "miss";
+          while (t < 200) {
+            const q = origin.map((v, a) => v + dir[a] * t);
+            const pr = probe(q);
+            if (pr.state === "blocked") { hit = pr; state = "hit"; break; }
+            if (pr.state === "outside") break;
+            if (pr.state === "unknown") { state = "unknown"; break; }
+            t += pr.h * 0.25;
+          }
+          const gpuName = gpuStatus === STORE.traceStatus.hit ? "hit" : gpuStatus === STORE.traceStatus.miss ? "miss" : "unknown";
+          if (gpuName !== state) statusMismatch++;
+          if (state !== "hit" || gpuName !== "hit") continue;
+          distances.push(t / h);
+          if (t < 1.0 * h) selfNeighbour++;
+          const hr = record(hit.voxel);
+          const front = hr.normal[0] * dir[0] + hr.normal[1] * dir[1] + hr.normal[2] * dir[2] < 0;
+          if (!front) backHits++;
+          const inc = incidentAlong(hr, hr.normal).map((x) => x * scale);
+          const cpu = front || faces === 6 ? lum(...hr.albedo.map((a, c) => a * inc[c])) : 0;
+          gpuSum += gpu; cpuSum += cpu; compared++;
+          if (Math.abs(gpu - cpu) <= 0.1 * Math.max(cpu, gpu) + 1e-5) agree++;
+          if (rows.length < 10 && Math.abs(gpu - cpu) > 0.1 * Math.max(cpu, gpu) + 1e-5) rows.push({ gpu: +gpu.toFixed(5), cpu: +cpu.toFixed(5), tOverH: +(t / h).toFixed(2), front, hitLevel: hit.level, level });
+        }
+      }
+      distances.sort((a, b) => a - b);
+      const q = (x) => (distances.length ? +distances[Math.floor(x * (distances.length - 1))].toFixed(2) : null);
+      return {
+        compared, statusMismatch, gpuMean: compared ? gpuSum / compared : null, cpuMean: compared ? cpuSum / compared : null,
+        agreeFraction: compared ? agree / compared : null, hitWithinOneVoxel: compared ? selfNeighbour / compared : null,
+        backHitFraction: compared ? backHits / compared : null,
+        hitDistanceOverH: { p10: q(0.1), p25: q(0.25), p50: q(0.5), p75: q(0.75), p90: q(0.9) }, mismatches: rows
+      };
+    },
+    /** Decode the GI world store: every built voxel with position, normal,
+     * albedo and incident faces; CPU sun visibility through the store's own
+     * occupancy (independent of VSM) for level-0 voxels. */
+    async sunAudit({ maxDistance = 120, samples = 3000 } = {}) {
+      const owner = gi();
+      const store = owner?.world?.world;
+      if (!store) return null;
+      const capacity = store.capacity;
+      const settings = capacity.settings;
+      const D = settings.logicalBricksPerAxis;
+      const faces = capacity.profile.faces;
+      const bricks = new Uint32Array(await readBuffer(renderer.device, store.bricks, capacity.bricksBytes));
+      const signed = new Int32Array(bricks.buffer);
+      const voxelWords = new Uint32Array(await readBuffer(renderer.device, store.voxels, capacity.voxelsBytes));
+      const wrap = (c) => ((c % D) + D) % D;
+      const rgb9e5 = (w) => { const sc = 2 ** ((w >>> 27) - 24); return [(w & 511) * sc, ((w >>> 9) & 511) * sc, ((w >>> 18) & 511) * sc]; };
+      const octDecode = (w) => {
+        const px = (w & 32767) / 32767 * 2 - 1, py = ((w >>> 15) & 32767) / 32767 * 2 - 1;
+        let n = [px, py, 1 - Math.abs(px) - Math.abs(py)];
+        if (n[2] < 0) n = [(1 - Math.abs(n[1])) * (n[0] >= 0 ? 1 : -1), (1 - Math.abs(n[0])) * (n[1] >= 0 ? 1 : -1), n[2]];
+        const l = Math.hypot(...n);
+        return n.map((v) => v / l);
+      };
+      const lookup = (level, key) => {
+        const ring = level * D ** 3 + wrap(key[0]) + D * (wrap(key[1]) + D * wrap(key[2]));
+        const at = capacity.lookupWordBase + ring * 4;
+        if (signed[at] !== key[0] || signed[at + 1] !== key[1] || signed[at + 2] !== key[2]) return null;
+        return bricks[at + 3];
+      };
+      const occupancyOf = (slot) => bricks.subarray(capacity.slotWordBase + slot * STORE.slotWords + STORE.slot.occupancy,
+        capacity.slotWordBase + slot * STORE.slotWords + STORE.slot.occupancy + 16);
+      /** blocked | empty | unknown | outside at world point p (finest covering level). */
+      const probe = (p) => {
+        for (let level = 0; level < settings.levels; level++) {
+          const h = settings.baseVoxelSize * 2 ** level, edge = 8 * h;
+          const key = p.map((v) => Math.floor(v / edge));
+          const status = lookup(level, key);
+          if (status === null) continue;
+          const kind = status & 255;
+          if (kind === STORE.lookupStatus.empty) return { state: "empty", h };
+          if (kind === STORE.lookupStatus.unknown) return { state: "unknown", h };
+          if (kind !== STORE.lookupStatus.surface) continue;
+          const cellCoord = p.map((v, a) => Math.min(7, Math.max(0, Math.floor(v / h - key[a] * 8))));
+          const cell = cellCoord[0] + 8 * cellCoord[1] + 64 * cellCoord[2];
+          const occ = occupancyOf(status >>> 8);
+          return { state: (occ[cell >> 5] >>> (cell & 31)) & 1 ? "blocked" : "empty", h };
+        }
+        return { state: "outside", h: settings.baseVoxelSize * 2 ** (settings.levels - 1) };
+      };
+      const sun = (() => {
+        const d = scene().physical_environment.sunDirectionWorld;
+        const l = Math.hypot(d[0], d[1], d[2]);
+        return [d[0] / l, d[1] / l, d[2] / l];
+      })();
+      const visible = (p, n, h) => {
+        let t = 0;
+        const o = p.map((v, a) => v + n[a] * 1.5 * h);
+        while (t < maxDistance) {
+          const q = o.map((v, a) => v + sun[a] * t);
+          const r = probe(q);
+          if (r.state === "blocked") return 0;
+          if (r.state === "outside") return 1;
+          t += r.h * 0.5;
+        }
+        return 1;
+      };
+      const list = [];
+      const slots = Math.floor((bricks.length - capacity.slotWordBase) / STORE.slotWords);
+      for (let slot = 0; slot < slots; slot++) {
+        const base = capacity.slotWordBase + slot * STORE.slotWords;
+        if (bricks[base + STORE.slot.state] !== STORE.slotState.built) continue;
+        const key = [signed[base], signed[base + 1], signed[base + 2]];
+        const level = bricks[base + 3];
+        const h = settings.baseVoxelSize * 2 ** level;
+        let rank = 0;
+        for (let cell = 0; cell < 512; cell++) {
+          if (!((bricks[base + STORE.slot.occupancy + (cell >> 5)] >>> (cell & 31)) & 1)) continue;
+          const chunk = bricks[base + STORE.slot.chunks + (rank >> 6)];
+          const voxel = chunk * STORE.chunkVoxels + (rank & 63);
+          rank++;
+          if (chunk === 0xffffffff) continue;
+          const at = voxel * capacity.voxelWords;
+          const m = voxelWords[at + STORE.voxel.material];
+          const albedo = [m & 255, (m >>> 8) & 255, (m >>> 16) & 255].map((b) => (b / 255) ** 2);
+          const normal = octDecode(voxelWords[at + STORE.voxel.normal]);
+          const face = [];
+          for (let f = 0; f < faces; f++) face.push(rgb9e5(voxelWords[at + STORE.voxel.faces + f]));
+          // Irradiance/pi along the normal: sum n_a^2 * face(a, sign n_a) (performance: front octant).
+          const along = [0, 0, 0];
+          for (let a = 0; a < 3; a++) {
+            const fi = faces === 3 ? a : a * 2 + (normal[a] >= 0 ? 0 : 1);
+            for (let c = 0; c < 3; c++) along[c] += normal[a] ** 2 * face[fi][c];
+          }
+          const position = [0, 1, 2].map((a) => (key[a] * 8 + [cell & 7, (cell >> 3) & 7, cell >> 6][a] + 0.5) * h);
+          list.push({ level, position, normal, albedo, coverage: (m >>> 24) / 255, incident: along,
+            emissive: rgb9e5(voxelWords[at + STORE.voxel.emissive]), samples: voxelWords[at + STORE.voxel.history] & 0xffff });
+        }
+      }
+      // CPU sun visibility through the store's own occupancy for a deterministic
+      // sample of level-0 voxels facing the sun (n.l > 0.3), compared with the
+      // GPU incident irradiance along the normal (sun-only lighting expected).
+      const facing = list.filter((v) => v.level === 0 && v.normal[0] * sun[0] + v.normal[1] * sun[1] + v.normal[2] * sun[2] > 0.3);
+      const stride = Math.max(1, Math.floor(facing.length / samples));
+      const audited = facing.filter((_, i) => i % stride === 0);
+      const lum = (c) => 0.2126 * c[0] + 0.7152 * c[1] + 0.0722 * c[2];
+      const rows = audited.map((v) => {
+        const nl = v.normal[0] * sun[0] + v.normal[1] * sun[1] + v.normal[2] * sun[2];
+        return { cpuLit: visible(v.position, v.normal, settings.baseVoxelSize), perCosine: lum(v.incident) / nl, rgb: v.incident, samples: v.samples, position: v.position };
+      });
+      const lit = rows.filter((r) => r.cpuLit).map((r) => r.perCosine).sort((a, b) => a - b);
+      const shadowed = rows.filter((r) => !r.cpuLit).map((r) => r.perCosine).sort((a, b) => a - b);
+      const median = (a) => (a.length ? a[Math.floor(a.length / 2)] : null);
+      const mean = (a) => (a.length ? a.reduce((x, y) => x + y, 0) / a.length : null);
+      const reference = median(lit) ?? 0;
+      const threshold = 0.3 * reference;
+      const gpuLit = (r) => r.perCosine > threshold;
+      const confusion = { cpuLitGpuLit: 0, cpuLitGpuDark: 0, cpuDarkGpuLit: 0, cpuDarkGpuDark: 0 };
+      for (const r of rows) confusion[`cpu${r.cpuLit ? "Lit" : "Dark"}Gpu${gpuLit(r) ? "Lit" : "Dark"}`]++;
+      const levelCounts = {};
+      for (const v of list) levelCounts[v.level] = (levelCounts[v.level] ?? 0) + 1;
+      const allLum = list.map((v) => lum(v.incident));
+      const albedoMean = [0, 1, 2].map((c) => list.reduce((x, v) => x + v.albedo[c], 0) / Math.max(1, list.length));
+      const misLit = rows.filter((r) => r.cpuLit && !gpuLit(r)).slice(0, 12).map((r) => ({ p: r.position.map((x) => +x.toFixed(2)), perCosine: +r.perCosine.toFixed(5) }));
+      return {
+        sun, levels: settings.levels, base: settings.baseVoxelSize, faces, voxels: list.length, levelCounts,
+        albedoMean, incidentMean: mean(allLum), incidentZeroFraction: allLum.filter((x) => !(x > 1e-7)).length / Math.max(1, allLum.length),
+        audited: rows.length, cpuLitFraction: lit.length / Math.max(1, rows.length),
+        perCosine: { litMedian: median(lit), litMean: mean(lit), shadowedMedian: median(shadowed), shadowedMean: mean(shadowed), threshold },
+        confusion, sampleCpuLitButGpuDark: misLit
+      };
+    },
+    beginStatic() {
+      accumulator = { frames: 0 };
+    },
+    endStatic() {
+      const a = accumulator;
+      accumulator = null;
+      if (!a?.sum) return null;
+      let pixels = 0, cvSum = 0, noisy = 0, stdSum = 0, meanSum = 0;
+      const cvs = [];
+      let meanAll = 0, counted = 0;
+      for (let k = 0; k < a.n.length; k++) if (a.n[k] === a.frames) { meanAll += a.sum[k] / a.frames; counted++; }
+      meanAll /= Math.max(1, counted);
+      for (let k = 0; k < a.n.length; k++) {
+        if (a.n[k] !== a.frames) continue;
+        const mean = a.sum[k] / a.frames;
+        if (!(mean > 1e-6)) continue;
+        const std = Math.sqrt(Math.max(0, a.sq[k] / a.frames - mean * mean));
+        const cv = std / mean;
+        pixels++;
+        cvSum += cv;
+        cvs.push(cv);
+        stdSum += std;
+        meanSum += mean;
+        // Pixels darker than 5% of the frame mean are not visible noise.
+        if (cv > 0.1 && mean > 0.05 * meanAll) noisy++;
+      }
+      cvs.sort((x, y) => x - y);
+      return { frames: a.frames, pixels, meanTemporalCv: cvSum / Math.max(1, pixels),
+        weightedTemporalCv: stdSum / Math.max(1e-12, meanSum), medianTemporalCv: cvs[Math.floor(cvs.length / 2)] ?? null,
+        noisyFraction: noisy / Math.max(1, pixels) };
+    }
+  };
+  window.giVisual = api;
+  return { frame: renderer.frame_count, gi: renderer.globalIlluminationSettings };
+}

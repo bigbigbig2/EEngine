@@ -64,7 +64,7 @@ ${
   surface
     ? `fn seed_surface(pixel: vec2u, position: vec3f, current_view: mat4x4f,
   instance: EEngineInstanceRecord, work: EEngineResolvedGeometryWork,
-  entry: NativeMaterialDirectoryEntry, coverage_kind: f32) {
+  entry: NativeMaterialDirectoryEntry, coverage_kind: f32, reactive: f32) {
   let view = seed_view();
   let previous_world = eengine_instance_previous_from_current(instance) * vec4f(position, 1.0);
   let primary_motion = primary_surface_motion(position, previous_world.xyz, pixel, view.control.xy,
@@ -82,7 +82,7 @@ ${
     material_signature, work.material_slot_or_range + 1u);
   seed_store(pixel, clip, primary_motion.expected_depth,
     primary_motion.current_depth, identity,
-    primary_motion.valid && entry.value_revision != 0u, 0.0, coverage_kind);
+    primary_motion.valid && entry.value_revision != 0u, reactive, coverage_kind);
 }`
     : ""
 }

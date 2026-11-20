@@ -99,6 +99,40 @@ export const NATIVE_SURFACE_SETTINGS_BYTES = 208;
  */
 const NATIVE_GI_DIFFUSE_WGSL = /* wgsl */ `
 @group(1) @binding(17) var native_gi_diffuse: texture_2d<f32>;
+@group(1) @binding(18) var native_gi_visibility: texture_2d<f32>;
+
+// Cosine-weighted sky visibility of the GI screen probes (W6 R2); 1 when GI has
+// no estimate (neutral texture, world fallback, sky pixels).
+fn native_gi_sky_visibility(pixel: vec2u) -> f32 {
+  let size = vec2i(textureDimensions(native_gi_visibility));
+  if (size.x <= 1) {
+    return 1.0;
+  }
+  let shift = select(1u, 0u, u32(size.x) >= settings.dimensions.x);
+  return textureLoad(native_gi_visibility, min(vec2i(pixel >> vec2u(shift)), size - vec2i(1)), 0).r;
+}
+
+// GI history rejection (W6 R3) as TAA reactivity: 0.5 lets TAA follow D where
+// GI itself restarted, without dropping TAA history.
+fn native_gi_reactive(pixel: vec2u) -> f32 {
+  let size = vec2i(textureDimensions(native_gi_visibility));
+  if (size.x <= 1) {
+    return 0.0;
+  }
+  let shift = select(1u, 0u, u32(size.x) >= settings.dimensions.x);
+  return 0.5 * textureLoad(native_gi_visibility, min(vec2i(pixel >> vec2u(shift)), size - vec2i(1)), 0).g;
+}
+
+// Environment specular behind GI occlusion (W6 R2): Lagarde specular occlusion
+// with the probe sky visibility; the occluded part of the lobe sees the local
+// indirect radiance, approximated by D (E / pi, the mean incident radiance).
+fn native_gi_specular(environment: vec3f, gi: vec4f, visibility: f32, n_dot_v: f32, roughness: f32) -> vec3f {
+  if (gi.a <= 0.0) {
+    return environment;
+  }
+  let occlusion = saturate(pow(n_dot_v + visibility, exp2(-16.0 * roughness - 1.0)) - 1.0 + visibility);
+  return mix(gi.rgb, environment, occlusion);
+}
 
 fn native_gi_irradiance(pixel: vec2u, view_depth: f32) -> vec4f {
   let size = vec2i(textureDimensions(native_gi_diffuse));
@@ -329,7 +363,7 @@ export function nativeSurfaceBindingGroups(
         : [texture(11, profile.ambientOcclusion === "directional" ? "uint" : "float")])
     );
     if (profile.finalPixel && profile.globalIllumination) {
-      lighting.push(texture(17, "unfilterable-float"));
+      lighting.push(texture(17, "unfilterable-float"), texture(18, "unfilterable-float"));
     }
   }
   if (profile.unlit && profile.finalPixel) {
@@ -565,9 +599,10 @@ fn native_environment(material: StandardMaterial, normal: vec3f, direction: vec3
       : ""
   }
   let irradiance = sample_native_environment_atlas_mip(environment_diffuse, environment_sampler, diffuse_direction, 0u);
-  ${gi ? "let gi = native_gi_irradiance(pixel, view_depth);" : ""}
+  ${gi ? "let gi = native_gi_irradiance(pixel, view_depth);\n  let gi_sky = native_gi_sky_visibility(pixel);" : ""}
   let reflection = reflect(-direction, normal);
-  let radiance = sample_native_environment_atlas(environment_specular, environment_sampler, reflection, material.roughness);
+  let environment_radiance = sample_native_environment_atlas(environment_specular, environment_sampler, reflection, material.roughness);
+  let radiance = ${gi ? "native_gi_specular(environment_radiance, gi, gi_sky, saturate(dot(normal, direction)), material.roughness)" : "environment_radiance"};
   let dfg = sample_environment_dfg(environment_dfg, environment_sampler, saturate(dot(normal, direction)), material.roughness);
   let ao = occlusion.effective_visibility;
   let diffuse_ao = native_diffuse_multi_bounce(ao, material.diffuse);
@@ -582,8 +617,8 @@ fn native_environment(material: StandardMaterial, normal: vec3f, direction: vec3
     let coat_fresnel = environment_clearcoat_fresnel(dot(material.coatNormal, direction), material.coatFactor);
     base_attenuation = 1.0 - coat_fresnel;
     coat_response = coat_fresnel;
-    coat_radiance = sample_native_environment_atlas(environment_specular, environment_sampler,
-      reflect(-direction, material.coatNormal), material.coatRoughness) * coat_fresnel;
+    coat_radiance = ${gi ? "native_gi_specular(" : ""}sample_native_environment_atlas(environment_specular, environment_sampler,
+      reflect(-direction, material.coatNormal), material.coatRoughness)${gi ? ", gi, gi_sky, saturate(dot(material.coatNormal, direction)), material.coatRoughness)" : ""} * coat_fresnel;
     coat_specular_ao = ${profile.ambientOcclusion === "directional" ? "eengine_specular_ao_cones(reflect(-direction, material.coatNormal), occlusion.bent_normal, ao, material.coatRoughness)" : "eengine_specular_ao_lagarde(dot(material.coatNormal, direction), ao, material.coatRoughness)"};
   }`
       : `let base_attenuation = 1.0;
@@ -1020,7 +1055,7 @@ ${normalDecl}${tangentDecl}${material}
   const seedSurfaceBlock = profile.finalPixel
     ? /* wgsl */ `seed_surface(pixel, resolved_position, settings.view_matrix, instance_source,
     work, entry, select(select(0.0, 1.0, (raster_flags & 1u) != 0u), 0.5,
-      (raster_flags & ${NATIVE_MATERIAL_HASHED_ALPHA_FLAG}u) != 0u));`
+      (raster_flags & ${NATIVE_MATERIAL_HASHED_ALPHA_FLAG}u) != 0u), ${gi ? "native_gi_reactive(pixel)" : "0.0"});`
     : "";
   const fastSurfaceVt = !profile.diagnostic;
   const evaluatorSource = program.virtualTextures

@@ -32,6 +32,7 @@ verifies:
 - **构建与校验基础设施自检**：`npm run test:infra`（`validation` registry 校验 + `validation` tests + `tools/tests`）
 - **更新并核对浏览器 Case Registry**：`npm --prefix validation run generate:registry` 后运行 `npm --prefix validation run validate:registry`
 - **GPU Oracle 清单**：`node tools/gpu-oracle.mjs --list`；条目登记在 `tools/gpu-oracle/registry.mjs`，`url` 默认由 `file` 推导，只有 `/__gpu-oracle/` 自检模块显式填写。
+- **GI 画面效果测试**（改 GI、光照、材质后必跑）：`node tools/gpu-oracle.mjs gi-sun-bounce`（解析场景的太阳反弹能量与颜色）与 `node validation/labs/gi-visual/run.mjs --scene=sponza`（Sponza 固定机位截图对照 + 相机运动闪烁，输出 `report.html`）。说明见 [validation/labs/gi-visual/README.md](../validation/labs/gi-visual/README.md)。数值 oracle 通过不代表画面正确。
 - **格式与风格检查**：`npm run format:check` · `npm run style`
 - **分发包检查**：`npm --prefix engine run test:distribution`
 

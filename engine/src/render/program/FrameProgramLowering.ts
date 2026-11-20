@@ -1045,6 +1045,7 @@ function compileSceneGraph(
     );
   }
   let giField: ResourceId | undefined;
+  let giVisibility: ResourceId | undefined;
   if (request.globalIllumination !== undefined) {
     // Versions read by the GI pass: the VSM publication of this frame.
     const giShadowAtlas = vsmAtlasDepth;
@@ -1086,6 +1087,13 @@ function compileSceneGraph(
         "GI/indirect diffuse D",
         { kind: "imported" },
         bind("gi-diffuse", (bindings) => bindings.gi!.diffuse)
+      )
+    );
+    giVisibility = gi.write(
+      graph.import_resource(
+        "GI/sky visibility",
+        { kind: "imported" },
+        bind("gi-visibility", (bindings) => bindings.gi!.visibility)
       )
     );
   }
@@ -1166,8 +1174,15 @@ function compileSceneGraph(
         return resource.gpu_texture ?? resource;
       };
       const entries = nativeLightingEntries(frame, resources);
-      if (giField !== undefined) {
-        entries.push({ binding: 17, resource: resolveTextureView(resources.get(giField)) });
+      if (giField !== undefined && giVisibility !== undefined) {
+        entries.push(
+          { binding: 17, resource: resolveTextureView(resources.get(giField)) },
+          { binding: 18, resource: resolveTextureView(resources.get(giVisibility)) }
+        );
+      } else if (material.giConsumed) {
+        // GI was switched off but this frame's committed programs still consume
+        // D (the GI-free snapshot is not live yet): neutral D keeps diffuse IBL.
+        entries.push(...owners.surface.neutralGiEntries);
       }
       const surfaceFrame: NativeSurfaceFrame = {
         diagnostic: {
@@ -1339,6 +1354,7 @@ function compileSceneGraph(
     vsmContentVersion,
     lightingRanges,
     giField,
+    giVisibility,
     physicalEnvironmentSun,
     atmosphereEnvironment,
     virtualMetadata,

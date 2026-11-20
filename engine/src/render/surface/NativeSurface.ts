@@ -187,6 +187,8 @@ export class NativeSurface {
   private neutralEntries: readonly GPUBindGroupEntry[] | null = null;
   private neutralEnvironmentEntries: readonly GPUBindGroupEntry[] | null = null;
   private neutralEnvironmentTexture: GPUTexture | null = null;
+  private neutralGiTextures: readonly GPUTexture[] | null = null;
+  private neutralGi: readonly GPUBindGroupEntry[] | null = null;
   private neutralSourceBuffers: readonly GPUBuffer[] | null = null;
   private neutralBuffers: readonly GPUBuffer[] = [];
   private neutralTextures: readonly GPUTexture[] = [];
@@ -262,6 +264,37 @@ export class NativeSurface {
     return this.neutralEntries;
   }
 
+  /** 1x1 D (a = 0, unsupported) and sky visibility for frames whose committed
+   * programs consume GI while no GI producer runs (GI switched off at runtime). */
+  get neutralGiEntries(): readonly GPUBindGroupEntry[] {
+    if (this.destroyed) {
+      throw new Error("NativeSurface cannot allocate provider defaults after teardown");
+    }
+    if (this.neutralGi !== null) {
+      return this.neutralGi;
+    }
+    const diffuse = this.device.createTexture({
+      label: "NativeSurface/neutral GI diffuse",
+      size: [1, 1],
+      format: "rgba16float",
+      usage: GPUTextureUsage.TEXTURE_BINDING
+    });
+    const visibility = this.device.createTexture({
+      label: "NativeSurface/neutral GI visibility",
+      size: [1, 1],
+      format: "rgba8unorm",
+      usage: GPUTextureUsage.TEXTURE_BINDING
+    });
+    this.track(diffuse, "texture", 8);
+    this.track(visibility, "texture", 4);
+    this.neutralGiTextures = [diffuse, visibility];
+    this.neutralGi = [
+      { binding: 17, resource: createNativeTextureView(diffuse) },
+      { binding: 18, resource: createNativeTextureView(visibility) }
+    ];
+    return this.neutralGi;
+  }
+
   /** Absent environment radiance contributes exactly zero to every IBL lobe.
    * The same zero texel supplies diffuse/specular/DFG; no convolution is needed. */
   get absentEnvironmentSpecular(): GPUTexture {
@@ -329,7 +362,8 @@ export class NativeSurface {
       this.neutralBuffers.reduce((total, buffer) => total + buffer.size, 0) +
       (this.neutralSourceBuffers?.reduce((sum, buffer) => sum + buffer.size, 0) ?? 0) +
       (this.neutralEntries === null ? 0 : 4) +
-      (this.neutralEnvironmentTexture === null ? 0 : 8);
+      (this.neutralEnvironmentTexture === null ? 0 : 8) +
+      (this.neutralGiTextures === null ? 0 : 12);
     for (const allocation of allocations) {
       total += allocation.width * allocation.height * Number(allocation.ownedHdr !== null) * 8;
       total += allocation.ownedDirectional ? allocation.width * allocation.height * 8 : 0;
@@ -1445,6 +1479,9 @@ export class NativeSurface {
         this.neutralEnvironmentTexture = null;
       }
       this.neutralEnvironmentEntries = null;
+      this.neutralGiTextures?.forEach((texture) => this.releaseResource(texture));
+      this.neutralGiTextures = null;
+      this.neutralGi = null;
       this.neutralSourceBuffers?.forEach((buffer) => this.releaseResource(buffer));
       this.neutralSourceBuffers = null;
     };
