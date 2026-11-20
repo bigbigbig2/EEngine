@@ -243,7 +243,8 @@ try {
     await gv("settle", { frames: 64 });
     if (measure) await converge(240);
     await gv("resetMotion");
-    const flicker = [];
+    if (measure) await closure("reprojectReset");
+    const flicker = [], reprojected = [];
     let maxUnknown = 0, surface = 1;
     for (let i = 0; i < MOTION.frames; i++) {
       const [p, q] = pathPose(kind, i);
@@ -251,10 +252,13 @@ try {
       if (!measure) { await gv("step", 1); continue; }
       const frame = await gv("motionFrame", { detail: i % 10 === 0 });
       if (Number.isFinite(frame.flickerFraction)) flicker.push(frame.flickerFraction);
+      const r = await closure("reprojectFrame");
+      if (Number.isFinite(r)) reprojected.push(r);
       maxUnknown = Math.max(maxUnknown, frame.world?.lookup?.unknown ?? 0);
       surface = Math.max(surface, frame.world?.lookup?.surface ?? 0);
     }
     return measure ? { flickerP95: percentile(flicker, 0.95), flickerMean: flicker.reduce((a, b) => a + b, 0) / Math.max(1, flicker.length),
+      reprojectedP95: percentile(reprojected, 0.95), reprojectedMean: reprojected.reduce((a, b) => a + b, 0) / Math.max(1, reprojected.length),
       unknownBrickFraction: maxUnknown / surface } : null;
   };
   const warmStarted = Date.now();
@@ -272,7 +276,8 @@ try {
     const dolly = await runPath("dolly", true);
     const pan = await runPath("pan", true);
     const entry = { repeat, convergedAfter, staticCv: stat?.meanTemporalCv ?? null, staticNoisy: stat?.noisyFraction ?? null,
-      dolly, pan, flickerP95: Math.max(dolly.flickerP95, pan.flickerP95) };
+      dolly, pan, flickerP95: Math.max(dolly.flickerP95, pan.flickerP95),
+      reprojectedP95: Math.max(dolly.reprojectedP95, pan.reprojectedP95) };
     summary.metrics.stability.push(entry);
     log("stability", entry);
     await save();
@@ -306,7 +311,7 @@ try {
   const repeats = summary.metrics.stability;
   const mean = (key) => repeats.reduce((sum, entry) => sum + entry[key], 0) / repeats.length;
   const spread = (key) => Math.max(...repeats.map((e) => e[key])) - Math.min(...repeats.map((e) => e[key]));
-  const stability = { staticCv: mean("staticCv"), flickerP95: mean("flickerP95"),
+  const stability = { staticCv: mean("staticCv"), flickerP95: mean("flickerP95"), reprojectedP95: mean("reprojectedP95"),
     spread: { staticCv: spread("staticCv"), flickerP95: spread("flickerP95") } };
   summary.metrics.stabilityMean = stability;
   const regression = (name, value, limit, pass) => summary.regression.push({ name, value, limit, pass });
@@ -339,12 +344,13 @@ try {
   progress("sky voxel / mesh (min)", summary.metrics.sky.voxelMesh, `>= ${TARGETS.skyVoxelMesh}`, summary.metrics.sky.voxelMesh >= TARGETS.skyVoxelMesh);
   progress("sky probe / voxel", summary.metrics.sky.probeOverVoxel, `${TARGETS.probeVoxelLow}–${TARGETS.probeVoxelHigh}`, probeDistance(summary.metrics.sky.probeOverVoxel) === 0);
   progress("static D CV", stability.staticCv, `<= ${TARGETS.staticCv}`, stability.staticCv <= TARGETS.staticCv);
-  progress("flicker p95 (stage / final)", stability.flickerP95, `<= ${TARGETS.flickerStage} / ${TARGETS.flickerFinal}`, stability.flickerP95 <= TARGETS.flickerStage);
+  progress("flicker p95, same texel (stage / final)", stability.flickerP95, `<= ${TARGETS.flickerStage} / ${TARGETS.flickerFinal}`, stability.flickerP95 <= TARGETS.flickerStage);
+  progress("flicker p95, reprojected (proposed metric)", stability.reprojectedP95, `<= ${TARGETS.flickerStage} / ${TARGETS.flickerFinal}`, stability.reprojectedP95 <= TARGETS.flickerStage);
   // Values this run leaves as the baseline of the next closure.
   summary.baseline = { label: runId, giMs: perf.giMs, frameP95Ms: perf.frameP95Ms,
     reference: Object.fromEntries(Object.entries(summary.metrics.reference).map(([k, v]) => [k, v.ratio])),
     sky: { voxelMesh: summary.metrics.sky.voxelMesh, probeOverVoxel: summary.metrics.sky.probeOverVoxel },
-    staticCv: stability.staticCv, flickerP95: stability.flickerP95 };
+    staticCv: stability.staticCv, flickerP95: stability.flickerP95, reprojectedP95: stability.reprojectedP95 };
   summary.passed = summary.regression.every((c) => c.pass);
   summary.totalMs = Date.now() - t0;
   await save();

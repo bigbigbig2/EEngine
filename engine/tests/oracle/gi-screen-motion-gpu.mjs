@@ -4,6 +4,7 @@ import { BoxGeometry } from "../../.test-dist/geometry/BoxGeometry.js";
 import { PerspectiveCamera } from "../../.test-dist/camera/PerspectiveCamera.js";
 import { evaluationImageKernels } from "./texture-fixture.mjs";
 import { boxMesh, matte, constantEnvironment, worldEvidence, readD } from "./reference/gi-scene-reference.mjs";
+import { reprojectedFlicker, viewOf } from "./reference/gi-reprojection.mjs";
 import { COLONNADE_BOXES, ROOM_POSE, ROOM_SUN, ROOM_SKY } from "./fixtures/gi-screen-room.mjs";
 
 /*
@@ -37,28 +38,6 @@ const percentile = (values, p) => {
 };
 const lum = (r, g, b) => 0.2126 * r + 0.7152 * g + 0.0722 * b;
 
-function invert(m) {
-  const inv = new Float64Array(16);
-  inv[0] = m[5] * m[10] * m[15] - m[5] * m[11] * m[14] - m[9] * m[6] * m[15] + m[9] * m[7] * m[14] + m[13] * m[6] * m[11] - m[13] * m[7] * m[10];
-  inv[4] = -m[4] * m[10] * m[15] + m[4] * m[11] * m[14] + m[8] * m[6] * m[15] - m[8] * m[7] * m[14] - m[12] * m[6] * m[11] + m[12] * m[7] * m[10];
-  inv[8] = m[4] * m[9] * m[15] - m[4] * m[11] * m[13] - m[8] * m[5] * m[15] + m[8] * m[7] * m[13] + m[12] * m[5] * m[11] - m[12] * m[7] * m[9];
-  inv[12] = -m[4] * m[9] * m[14] + m[4] * m[10] * m[13] + m[8] * m[5] * m[14] - m[8] * m[6] * m[13] - m[12] * m[5] * m[10] + m[12] * m[6] * m[9];
-  inv[1] = -m[1] * m[10] * m[15] + m[1] * m[11] * m[14] + m[9] * m[2] * m[15] - m[9] * m[3] * m[14] - m[13] * m[2] * m[11] + m[13] * m[3] * m[10];
-  inv[5] = m[0] * m[10] * m[15] - m[0] * m[11] * m[14] - m[8] * m[2] * m[15] + m[8] * m[3] * m[14] + m[12] * m[2] * m[11] - m[12] * m[3] * m[10];
-  inv[9] = -m[0] * m[9] * m[15] + m[0] * m[11] * m[13] + m[8] * m[1] * m[15] - m[8] * m[3] * m[13] - m[12] * m[1] * m[11] + m[12] * m[3] * m[9];
-  inv[13] = m[0] * m[9] * m[14] - m[0] * m[10] * m[13] - m[8] * m[1] * m[14] + m[8] * m[2] * m[13] + m[12] * m[1] * m[10] - m[12] * m[2] * m[9];
-  inv[2] = m[1] * m[6] * m[15] - m[1] * m[7] * m[14] - m[5] * m[2] * m[15] + m[5] * m[3] * m[14] + m[13] * m[2] * m[7] - m[13] * m[3] * m[6];
-  inv[6] = -m[0] * m[6] * m[15] + m[0] * m[7] * m[14] + m[4] * m[2] * m[15] - m[4] * m[3] * m[14] - m[12] * m[2] * m[7] + m[12] * m[3] * m[6];
-  inv[10] = m[0] * m[5] * m[15] - m[0] * m[7] * m[13] - m[4] * m[1] * m[15] + m[4] * m[3] * m[13] + m[12] * m[1] * m[7] - m[12] * m[3] * m[5];
-  inv[14] = -m[0] * m[5] * m[14] + m[0] * m[6] * m[13] + m[4] * m[1] * m[14] - m[4] * m[2] * m[13] - m[12] * m[1] * m[6] + m[12] * m[2] * m[5];
-  inv[3] = -m[1] * m[6] * m[11] + m[1] * m[7] * m[10] + m[5] * m[2] * m[11] - m[5] * m[3] * m[10] - m[9] * m[2] * m[7] + m[9] * m[3] * m[6];
-  inv[7] = m[0] * m[6] * m[11] - m[0] * m[7] * m[10] - m[4] * m[2] * m[11] + m[4] * m[3] * m[10] + m[8] * m[2] * m[7] - m[8] * m[3] * m[6];
-  inv[11] = -m[0] * m[5] * m[11] + m[0] * m[7] * m[9] + m[4] * m[1] * m[11] - m[4] * m[3] * m[9] - m[8] * m[1] * m[7] + m[8] * m[3] * m[5];
-  inv[15] = m[0] * m[5] * m[10] - m[0] * m[6] * m[9] - m[4] * m[1] * m[10] + m[4] * m[2] * m[9] + m[8] * m[1] * m[6] - m[8] * m[2] * m[5];
-  const det = m[0] * inv[0] + m[1] * inv[4] + m[2] * inv[8] + m[3] * inv[12];
-  return inv.map((v) => v / det);
-}
-const transform = (m, v) => [0, 1, 2, 3].map((r) => m[r] * v[0] + m[4 + r] * v[1] + m[8 + r] * v[2] + m[12 + r] * v[3]);
 
 async function readFloats(device, buffer, size) {
   const staging = device.createBuffer({ size, usage: GPUBufferUsage.COPY_DST | GPUBufferUsage.MAP_READ });
@@ -143,39 +122,7 @@ export async function runGiScreenMotionGpu() {
     };
     let previous = null;
     let previousView = null;
-    /** Reprojected flicker: the same surface point in the previous frame's D. */
-    const reprojectedOf = (d, view) => {
-      if (!previousView || !previous || previous.width !== d.width) return null;
-      const shift = WIDTH / d.width;
-      let mean = 0, n = 0;
-      for (let k = 0; k < d.depth.length; k++) if (d.depth[k] > 0) { mean += lum(d.color[k * 3], d.color[k * 3 + 1], d.color[k * 3 + 2]); n++; }
-      mean /= Math.max(1, n);
-      let compared = 0, flicker = 0;
-      for (let k = 0; k < d.depth.length; k += 3) {
-        const depth = d.depth[k];
-        if (!(depth > 0)) continue;
-        const x = k % d.width, y = Math.floor(k / d.width);
-        const ndc = [((x * shift + 0.5) / WIDTH) * 2 - 1, 1 - ((y * shift + 0.5) / HEIGHT) * 2];
-        const far = transform(view.inverse, [ndc[0], ndc[1], 0.5, 1]);
-        const point = [far[0] / far[3], far[1] / far[3], far[2] / far[3]];
-        const ray = point.map((v, a) => v - view.position[a]);
-        const along = ray[0] * view.forward[0] + ray[1] * view.forward[1] + ray[2] * view.forward[2];
-        const world = view.position.map((v, a) => v + (ray[a] * depth) / along);
-        const clip = transform(previousView.vp, [...world, 1]);
-        if (!(clip[3] > 0)) continue;
-        const u = (clip[0] / clip[3]) * 0.5 + 0.5, v = (clip[1] / clip[3]) * -0.5 + 0.5;
-        const px = Math.round((u * WIDTH - 0.5) / shift), py = Math.round((v * HEIGHT - 0.5) / shift);
-        if (px < 0 || py < 0 || px >= d.width || py >= d.height) continue;
-        const j = py * d.width + px;
-        const expected = world.reduce((sum, c, a) => sum + (c - previousView.position[a]) * previousView.forward[a], 0);
-        if (!(previous.depth[j] > 0) || Math.abs(previous.depth[j] - expected) > 0.02 * expected + 0.02) continue;
-        const la = lum(d.color[k * 3], d.color[k * 3 + 1], d.color[k * 3 + 2]);
-        const lb = lum(previous.color[j * 3], previous.color[j * 3 + 1], previous.color[j * 3 + 2]);
-        compared++;
-        if (Math.abs(la - lb) / Math.max(la, lb, 0.02 * mean, 1e-6) > 0.2) flicker++;
-      }
-      return compared ? flicker / compared : null;
-    };
+    const reprojectedOf = (d, view) => reprojectedFlicker(previous, previousView, d, view, WIDTH, HEIGHT);
     const flickerOf = (d) => {
       let compared = 0, flicker = 0;
       if (previous && previous.width === d.width) {
@@ -207,10 +154,7 @@ export async function runGiScreenMotionGpu() {
         resets.push(t.reset / Math.max(1, t.count));
         const d = await readD(device, screen.diffuse);
         const [position, target] = poseAt(i / (FRAMES - 1));
-        const forwardRaw = target.map((v, a) => v - position[a]);
-        const length = Math.hypot(...forwardRaw);
-        const vp = Float64Array.from(camera.viewProjectionMatrix);
-        const view = { vp, inverse: invert(vp), position, forward: forwardRaw.map((v) => v / length) };
+        const view = viewOf(camera.viewProjectionMatrix, position, target.map((v, a) => v - position[a]));
         const f = flickerOf(d);
         if (f !== null) flickers.push(f);
         const r = reprojectedOf(d, view);

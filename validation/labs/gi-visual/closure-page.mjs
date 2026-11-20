@@ -1,7 +1,36 @@
 // Page half of the GI closure session (closure.mjs): GPU pass timing through the
-// renderer's own devtools capture while frames are stepped by window.giVisual.
+// renderer's own devtools capture while frames are stepped by window.giVisual, and
+// reprojected D flicker (engine/tests/oracle/reference/gi-reprojection.mjs).
 import { prepareRendererProfile } from "../../../engine/src/devtools/RendererInstrumentation.ts";
 import { gpuFrameIntervals } from "../../../engine/src/devtools/FrameQueries.ts";
+import { reprojectedFlicker, viewOf } from "../../../engine/tests/oracle/reference/gi-reprojection.mjs";
+
+function decodeHalf(h) {
+  const s = h & 0x8000 ? -1 : 1, e = (h >> 10) & 31, m = h & 1023;
+  return e === 0 ? s * 2 ** -14 * (m / 1024) : e === 31 ? (m ? NaN : s * Infinity) : s * 2 ** (e - 15) * (1 + m / 1024);
+}
+
+async function readD(device, texture) {
+  const bytesPerRow = Math.ceil((texture.width * 8) / 256) * 256;
+  const buffer = device.createBuffer({ size: bytesPerRow * texture.height, usage: GPUBufferUsage.COPY_DST | GPUBufferUsage.MAP_READ });
+  const encoder = device.createCommandEncoder();
+  encoder.copyTextureToBuffer({ texture }, { buffer, bytesPerRow }, [texture.width, texture.height]);
+  device.queue.submit([encoder.finish()]);
+  await buffer.mapAsync(GPUMapMode.READ);
+  const halves = new Uint16Array(buffer.getMappedRange().slice(0));
+  buffer.unmap();
+  buffer.destroy();
+  const rowHalves = bytesPerRow / 2, n = texture.width * texture.height;
+  const color = new Float32Array(n * 3), depth = new Float32Array(n);
+  for (let y = 0; y < texture.height; y++) {
+    for (let x = 0; x < texture.width; x++) {
+      const at = y * rowHalves + x * 4, k = y * texture.width + x;
+      depth[k] = decodeHalf(halves[at + 3]);
+      for (let c = 0; c < 3; c++) color[k * 3 + c] = decodeHalf(halves[at + c]);
+    }
+  }
+  return { width: texture.width, height: texture.height, color, depth };
+}
 
 function distribution(values) {
   const sorted = values.filter(Number.isFinite).sort((a, b) => a - b);
@@ -27,7 +56,31 @@ export function installClosure() {
   if (!gv) throw new Error("install gi-visual/page.mjs first");
   const screen = () => [...renderer.worldStates.values()].filter((state) => state?.gi)
     .flatMap((state) => [...state.gi.views.values()].map((view) => view.screen)).find(Boolean) ?? null;
+  // Camera of the last submitted frame (the example passes it to renderer.render).
+  let camera = null;
+  const render = renderer.render;
+  renderer.render = function (...args) {
+    camera = args[1] ?? camera;
+    return render.apply(this, args);
+  };
+  let previous = null, previousView = null;
   const api = {
+    reprojectReset() {
+      previous = null;
+      previousView = null;
+    },
+    /** Reprojected D flicker of the frame just stepped against the previous call. */
+    async reprojectFrame() {
+      const current = screen();
+      if (!current || !camera) return null;
+      const d = await readD(renderer.device, current.diffuse);
+      const view = viewOf(camera.viewProjectionMatrix, [camera.position.x, camera.position.y, camera.position.z],
+        [camera.forward.x, camera.forward.y, camera.forward.z]);
+      const value = reprojectedFlicker(previous, previousView, d, view, current.width, current.height);
+      previous = d;
+      previousView = view;
+      return value;
+    },
     /** GPU timestamps of `frames` stepped frames: command span, production union and per-scope p50/p95. */
     async timing(frames = 128, timeoutMs = 240000) {
       const runtime = renderer.devtools;
