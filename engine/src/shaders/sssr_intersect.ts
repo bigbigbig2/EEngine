@@ -306,7 +306,7 @@ fn main(@builtin(workgroup_id) group: vec3u, @builtin(num_workgroups) groups: ve
           ? `let delta=(endpoint.xyz/endpoint.w-start)*(cloud_parameters.control.w*1000.0);
       let transport=sssr_media_segment(cloud_planet(start,cloud_parameters),normalize(delta),length(delta));
       hit_radiance=transport.luminance*current_exposure[0]+transport.transmittance*hit_radiance;`
-          : `let transport = atmosphere_to_point(
+          : `let transport = atmosphere_aerial_to_point(
         atmosphere_world_to_planet(start, atmosphere.world_to_unit),
         atmosphere_world_to_planet(endpoint.xyz / endpoint.w, atmosphere.world_to_unit),
         normalize(atmosphere.sun_direction_world), air_transmittance, air_scattering, air_higher, air_sampler);

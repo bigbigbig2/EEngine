@@ -293,7 +293,7 @@ ${shared.material}
   }`
             : `if native_physical_sun.aerial_disabled == 0u &&
       (native_physical_sun.diagnostic_mode == 0u || native_physical_sun.diagnostic_mode == 5u) {
-    let transport = atmosphere_to_point(
+    let transport = atmosphere_aerial_to_point(
       atmosphere_world_to_planet(view.camera_position.xyz, native_physical_sun.world_to_unit),
       atmosphere_world_to_planet(position, native_physical_sun.world_to_unit),
       normalize(native_physical_sun.sun_direction_world), air_transmittance, air_scattering, air_higher, air_sampler);

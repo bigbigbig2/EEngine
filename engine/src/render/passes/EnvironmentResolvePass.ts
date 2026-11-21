@@ -146,7 +146,7 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
       ? `else if (environment.aerial_disabled == 0u &&
     (environment.diagnostic_mode == 0u || environment.diagnostic_mode == 5u)) {
     let point = camera.view_projection_matrix_inverse * vec4f(ndc, z, 1.0);
-    let transport = atmosphere_to_point(
+    let transport = atmosphere_aerial_to_point(
       atmosphere_world_to_planet(origin, environment.world_to_unit),
       atmosphere_world_to_planet(point.xyz / point.w, environment.world_to_unit),
       normalize(environment.sun_direction_world), transmittance, scattering, higher_order, lut_sampler);

@@ -166,6 +166,24 @@ fn atmosphere_to_point(camera: vec3f, point: vec3f, sun: vec3f, trans: texture_2
   let radiance = ((a.rayleigh - t * b.rayleigh) * atmosphere_rayleigh_phase(nu) + mie * atmosphere_mie_phase(0.8, nu) + higher_radiance) * ATMOSPHERE_SKY_RADIANCE_TO_LUMINANCE * ATMOSPHERE_LUMINANCE_SCALE;
   return AtmosphereTransport(t, radiance);
 }
+// Camera aerial perspective starts at a minimum depth (planet units, km), as
+// UE SkyAtmosphere AerialPerspectiveStartDepth (default 0.1 km). The LUT
+// transport above is a difference of two long-ray integrals (a - T * b); for a
+// segment of a few tens of metres that difference is dominated by LUT
+// interpolation error (blocky bands, horizon step, colour stripes) and it also
+// ignores occlusion, so enclosed spaces received unshadowed sky in-scatter that
+// a high indoor exposure made visible. Nearer than the start depth the air is
+// transparent; the segment from the start depth on fades in over one more start
+// depth so the short-segment error never lands at full weight.
+const ATMOSPHERE_AERIAL_START_DEPTH: f32 = 0.1;
+fn atmosphere_aerial_to_point(camera: vec3f, point: vec3f, sun: vec3f, trans: texture_2d<f32>, scattering: texture_3d<f32>, higher: texture_3d<f32>, s: sampler) -> AtmosphereTransport {
+  let delta = point - camera; let d = length(delta);
+  if (!(d > ATMOSPHERE_AERIAL_START_DEPTH)) { return AtmosphereTransport(vec3f(1.0), vec3f(0.0)); }
+  let start = camera + delta * (ATMOSPHERE_AERIAL_START_DEPTH / d);
+  let segment = atmosphere_to_point(start, point, sun, trans, scattering, higher, s);
+  let fade = saturate((d - ATMOSPHERE_AERIAL_START_DEPTH) / ATMOSPHERE_AERIAL_START_DEPTH);
+  return AtmosphereTransport(mix(vec3f(1.0), segment.transmittance, fade), segment.inscattering * fade);
+}
 `;
 }
 
