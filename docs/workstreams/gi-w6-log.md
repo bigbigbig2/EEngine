@@ -150,3 +150,10 @@ S0 的耗时扫描开关 `--gi-trace-sweep`（`architecture-reconstruction/run.m
 - 模块检查：`gi-quality` 封闭房间漏光 0.0157 / 0.0179 / 0.0224 / 0.0223 → 0.0008 / 0.0015 / 0.0035 / 0.0035，MASK、薄墙、开阔天空不变；`gi-sun-bounce` 不变；`gi-v3-lighting`、`gi-v3-world`、`gi-screen-equivalence` 通过。
 - `sky-audit.mjs`：probe 天空比例改为按重要性采样权重统计（未验证，闭合 C 看）。
 
+## S4c：边缘 probe（实现后撤回，2026-11-21 10:05–11:00）
+
+- 读代码：probe 每 16 px 一个、固定 tile 内像素；重建在 4 个邻近 probe 的表面权重合计 < 0.05 时扩到第二圈，再不够就退回世界采样。设计假设：边缘处像素在"probe 支撑 / 第二圈 / 世界回退"之间切换造成闪烁。
+- 实现：`probe_setup` 增加边缘 lane（每 4×2 追踪槽一个），在 8 个 tile 的 4 个象限中心里选重建支撑最低且 < 0.05 的表面；边缘 setup 的 normal.w 存 1 + tile 槽；边缘射线放在 rays[] 追踪射线两段之后（追踪射线布局不变，等价性快照不用更新）；`project` 为边缘 lane 写边缘网格（历史取同 tile 边缘 probe 或 3×3 原始 probe）；`reconstruct` 第一圈同时读 4 个 tile 的边缘 probe（≤ 8 帧）。`gi-screen-motion` 增加每帧边缘 probe 用量。
+- 模块检查：`gi-screen-equivalence` 0 差异；`gi-sun-bounce`、`gi-light-change`（26 帧）、`gi-toggle`、`gi-quality`（各项变化 ≤ 0.01）、`test:node` 通过；`gi-screen-motion`（第一次运行时我改了它的源码，被工具中止，重跑）：边缘 probe 用量 静止 2.0% / 摇镜 12.0% / 推移 2.7%，静止 CV 0.0068 → 0.0067，摇镜重投影 p95 0.0072 → 0.0140（均值 0.0034 → 0.0051），推移 0.0023 → 0.0027，同像素闪烁不变。
+- 决定：撤回（补丁 `.local/audit/s4c-edge-probes.patch`），触发停止条件，改为分析闪烁来源：重投影闪烁口径增加可选的来源拆分（深度边缘 / 内部、近 / 远、变亮 / 变暗），闭合 C 报告。
+

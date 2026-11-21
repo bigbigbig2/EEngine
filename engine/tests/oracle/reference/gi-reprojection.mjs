@@ -45,8 +45,17 @@ export function viewOf(viewProjection, position, forward) {
  * Fraction of sampled D texels (every `stride`-th) whose luminance changes by more
  * than 20 % against the reprojected previous D, or null without a comparable pair.
  * `d` / `previous`: { width, height, color (rgb), depth (linear) }; width / height: internal extent.
+ * `detail` (optional, W6 flicker source analysis) accumulates compared / flickering
+ * texels split by depth edge (a 4-neighbour of the current D differs by more than
+ * 2 % + 2 cm) vs interior, near (< 8 m) vs far, and brighter vs darker; the return
+ * value does not depend on it.
  */
-export function reprojectedFlicker(previous, previousView, d, view, width, height, stride = 3) {
+export function flickerDetail() {
+  const bucket = () => ({ compared: 0, flicker: 0 });
+  return { edge: bucket(), interior: bucket(), near: bucket(), far: bucket(), brighter: 0, darker: 0 };
+}
+
+export function reprojectedFlicker(previous, previousView, d, view, width, height, stride = 3, detail = null) {
   if (!previous || !previousView || previous.width !== d.width) return null;
   const shift = width / d.width;
   let mean = 0, n = 0;
@@ -73,7 +82,22 @@ export function reprojectedFlicker(previous, previousView, d, view, width, heigh
     const la = lum(d.color[k * 3], d.color[k * 3 + 1], d.color[k * 3 + 2]);
     const lb = lum(previous.color[j * 3], previous.color[j * 3 + 1], previous.color[j * 3 + 2]);
     compared++;
-    if (Math.abs(la - lb) / Math.max(la, lb, 0.02 * mean, 1e-6) > 0.2) flicker++;
+    const flickering = Math.abs(la - lb) / Math.max(la, lb, 0.02 * mean, 1e-6) > 0.2;
+    if (flickering) flicker++;
+    if (detail) {
+      let edge = false;
+      for (const [dx, dy] of [[1, 0], [-1, 0], [0, 1], [0, -1]]) {
+        const nx = x + dx, ny = y + dy;
+        if (nx < 0 || ny < 0 || nx >= d.width || ny >= d.height) continue;
+        const other = d.depth[ny * d.width + nx];
+        if (!(other > 0) || Math.abs(other - depth) > 0.02 * depth + 0.02) edge = true;
+      }
+      for (const b of [edge ? detail.edge : detail.interior, depth < 8 ? detail.near : detail.far]) {
+        b.compared++;
+        if (flickering) b.flicker++;
+      }
+      if (flickering) la > lb ? detail.brighter++ : detail.darker++;
+    }
   }
   return compared ? flicker / compared : null;
 }

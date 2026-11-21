@@ -3,7 +3,7 @@
 // reprojected D flicker (engine/tests/oracle/reference/gi-reprojection.mjs).
 import { prepareRendererProfile } from "../../../engine/src/devtools/RendererInstrumentation.ts";
 import { gpuFrameIntervals } from "../../../engine/src/devtools/FrameQueries.ts";
-import { reprojectedFlicker, viewOf } from "../../../engine/tests/oracle/reference/gi-reprojection.mjs";
+import { flickerDetail, reprojectedFlicker, viewOf } from "../../../engine/tests/oracle/reference/gi-reprojection.mjs";
 
 function decodeHalf(h) {
   const s = h & 0x8000 ? -1 : 1, e = (h >> 10) & 31, m = h & 1023;
@@ -69,17 +69,19 @@ export function installClosure() {
       previous = null;
       previousView = null;
     },
-    /** Reprojected D flicker of the frame just stepped against the previous call. */
+    /** Reprojected D flicker of the frame just stepped against the previous call, and
+     * its source split (flickerDetail counts of this frame). */
     async reprojectFrame() {
       const current = screen();
       if (!current || !camera) return null;
       const d = await readD(renderer.device, current.diffuse);
       const view = viewOf(camera.viewProjectionMatrix, [camera.position.x, camera.position.y, camera.position.z],
         [camera.forward.x, camera.forward.y, camera.forward.z]);
-      const value = reprojectedFlicker(previous, previousView, d, view, current.width, current.height);
+      const detail = flickerDetail();
+      const value = reprojectedFlicker(previous, previousView, d, view, current.width, current.height, 3, detail);
       previous = d;
       previousView = view;
-      return value;
+      return { value, detail };
     },
     /** GPU timestamps of `frames` stepped frames: command span, production union and per-scope p50/p95. */
     async timing(frames = 128, timeoutMs = 240000) {

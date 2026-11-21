@@ -264,8 +264,8 @@ fn audit(@builtin(global_invocation_id) id: vec3u) {
     let latest = -1;
     for (let k = 0; k < P; k++) if (f[k * 44 + 39] > 0) latest = Math.max(latest, f[k * 44 + 43]);
     const phase = [latest & 1, (latest >> 1) & 1];
-    // Drawn rays (direction, -weight) follow the per-ray results: rays[] is two halves.
-    const drawnOffset = rays.length / 8;
+    // Drawn rays (direction, -weight) of the traced probes follow their per-ray results.
+    const drawnOffset = cap.raysPerFrame;
     const h = owner().world.world.capacity.settings.baseVoxelSize;
     const picked = [];
     for (let k = 0; k < P && picked.length < 100000; k++) {

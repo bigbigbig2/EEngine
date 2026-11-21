@@ -245,6 +245,8 @@ try {
     await gv("resetMotion");
     if (measure) await closure("reprojectReset");
     const flicker = [], reprojected = [];
+    // Flicker source split summed over the path (W6 flicker analysis, informational).
+    const source = { edge: [0, 0], interior: [0, 0], near: [0, 0], far: [0, 0], brighter: 0, darker: 0 };
     let maxUnknown = 0, surface = 1;
     for (let i = 0; i < MOTION.frames; i++) {
       const [p, q] = pathPose(kind, i);
@@ -253,12 +255,25 @@ try {
       const frame = await gv("motionFrame", { detail: i % 10 === 0 });
       if (Number.isFinite(frame.flickerFraction)) flicker.push(frame.flickerFraction);
       const r = await closure("reprojectFrame");
-      if (Number.isFinite(r)) reprojected.push(r);
+      if (Number.isFinite(r?.value)) reprojected.push(r.value);
+      if (r?.detail) {
+        for (const k of ["edge", "interior", "near", "far"]) { source[k][0] += r.detail[k].compared; source[k][1] += r.detail[k].flicker; }
+        source.brighter += r.detail.brighter;
+        source.darker += r.detail.darker;
+      }
       maxUnknown = Math.max(maxUnknown, frame.world?.lookup?.unknown ?? 0);
       surface = Math.max(surface, frame.world?.lookup?.surface ?? 0);
     }
     return measure ? { flickerP95: percentile(flicker, 0.95), flickerMean: flicker.reduce((a, b) => a + b, 0) / Math.max(1, flicker.length),
       reprojectedP95: percentile(reprojected, 0.95), reprojectedMean: reprojected.reduce((a, b) => a + b, 0) / Math.max(1, reprojected.length),
+      flickerSource: (() => {
+        const all = source.edge[1] + source.interior[1];
+        const rate = (k) => +(source[k][1] / Math.max(1, source[k][0])).toFixed(4);
+        return { edgeRate: rate("edge"), interiorRate: rate("interior"), nearRate: rate("near"), farRate: rate("far"),
+          edgeShareOfCompared: +(source.edge[0] / Math.max(1, source.edge[0] + source.interior[0])).toFixed(4),
+          edgeShareOfFlicker: +(source.edge[1] / Math.max(1, all)).toFixed(4),
+          brighterShare: +(source.brighter / Math.max(1, source.brighter + source.darker)).toFixed(4) };
+      })(),
       unknownBrickFraction: maxUnknown / surface } : null;
   };
   const warmStarted = Date.now();
@@ -360,6 +375,10 @@ try {
   console.log("progress (W6 targets, informational):");
   for (const c of summary.progress) console.log(`${c.met ? " met" : "open"}  ${c.name.padEnd(40)} ${fmt(c.value).padStart(14)}   ${c.target}`);
   console.log(`stability repeats: static CV ${repeats.map((e) => fmt(e.staticCv)).join(" / ")}, flicker p95 ${repeats.map((e) => fmt(e.flickerP95)).join(" / ")} (spread = session noise)`);
+  for (const e of repeats) for (const kind of ["dolly", "pan"]) {
+    const f = e[kind]?.flickerSource;
+    if (f) console.log(`flicker source (repeat ${e.repeat}, ${kind}): edge ${f.edgeRate} / interior ${f.interiorRate} (edge ${f.edgeShareOfCompared} of texels, ${f.edgeShareOfFlicker} of flicker), near ${f.nearRate} / far ${f.farRate}, brighter ${f.brighterShare}`);
+  }
   console.log(`summary: ${resolve(out, "summary.json")}`);
   process.exitCode = summary.passed ? 0 : 1;
 } catch (error) {
