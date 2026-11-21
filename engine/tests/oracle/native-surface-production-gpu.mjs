@@ -18,6 +18,7 @@ import { GPU_FRAME_INSTANCE_STRIDE } from "../../.test-dist/gpu/GpuFrameInstance
 import { geometryProductGpuBudgetEvidence } from "../../.test-dist/gpu/GeometryProductGpuBudget.js";
 
 import { Renderer } from "../../.test-dist/render/pipeline/RendererCore.js";
+import { pipelineCompilationConcurrency } from "../../.test-dist/gpu/PipelineCompilationQueue.js";
 import { VSM_FILTER_MODES } from "../../.test-dist/gpu/GpuVsmFilterAbi.js";
 import { VSM_DEFAULT_SETTINGS, effectiveVsmFilterMode } from "../../.test-dist/render/vsm/VsmSettings.js";
 import { GPUCommandContext } from "../../.test-dist/framegraph/GPUCommandContext.js";
@@ -807,7 +808,7 @@ export async function runNativeSurfaceProductionGpuOracle(
       "Initialization CPU stages are missing"
     );
     check(
-      initialization.pipelines.concurrency === 16 &&
+      initialization.pipelines.concurrency === pipelineCompilationConcurrency() &&
         initialization.pipelines.active === 0 &&
         initialization.pipelines.queued === 0,
       "First-frame pipeline preparation is incomplete"

@@ -1,6 +1,7 @@
 import {
   PipelineCompilationPriority,
-  PipelineCompilationQueue
+  PipelineCompilationQueue,
+  pipelineCompilationConcurrency
 } from "./PipelineCompilationQueue.js";
 
 /** Explicit compute resource profile; no implicit/auto pipeline layouts. */
@@ -103,11 +104,11 @@ export class AppearanceProgramRegistry {
     budget: AppearanceProgramBudget = {
       maxPrograms: 128,
       maxRenderPrograms: 256,
-      // Native families compile asynchronously in the driver. Keep the
-      // frontend at four jobs so a large material publication cannot create a
-      // driver-side compiler working set proportional to the whole scene.
-      // Runtime rendering is unaffected after the publication is ready.
-      maxConcurrentCompiles: 4,
+      // Native families compile asynchronously in the driver. The frontend uses
+      // the same bounded credit count as the device queue, so a large material
+      // publication cannot create a compiler working set proportional to the
+      // whole scene. Runtime rendering is unaffected after publication.
+      maxConcurrentCompiles: pipelineCompilationConcurrency(),
       maxSourceBytes: 512 * 1024
     }
   ) {
