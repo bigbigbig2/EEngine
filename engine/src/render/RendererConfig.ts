@@ -66,7 +66,7 @@ export interface RendererConfig {
   readonly autoExposure?: boolean;
   /** Fixed scene exposure used when autoExposure is false. Defaults to 1. */
   readonly fixedExposure?: number;
-  /** Immutable HDR metering policy. Changes require a new renderer. */
+  /** Initial HDR metering policy; adjustable at runtime with Renderer.setExposureSettings. */
   readonly exposure?: Partial<ExposureSettings>;
   /** Immutable named error budgets; omitted means exact/full-rate rejection. No shader or resource ownership transfers. */
   /** Internal visibility resolution relative to the output, in (0, 1]. */

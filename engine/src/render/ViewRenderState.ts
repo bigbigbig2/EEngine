@@ -100,7 +100,9 @@ export class ViewRenderState {
       device,
       view?.options.fixedExposure === undefined ? config.autoExposure : false,
       view?.options.fixedExposure ?? config.fixedExposure,
-      config.exposure,
+      // Runtime metering policy (Renderer.setExposureSettings) survives into
+      // new Views and device-epoch rebuilds through the source state.
+      programs?.exposure.settings ?? config.exposure,
       programs?.exposure,
     );
     this.nativeTaa = new NativeTaaRuntime(device, graphics.resource_accounting, programs?.nativeTaa);

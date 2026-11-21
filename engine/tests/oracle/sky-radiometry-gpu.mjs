@@ -28,7 +28,7 @@ export async function runSkyRadiometryGpuOracle(device) {
     return b;
   };
   const histogram = make(4096, GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST);
-  const constants = make(64, GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST);
+  const constants = make(112, GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST); // EXPOSURE_SETTINGS_BYTES
   const trace = make(480 * 32, GPUBufferUsage.COPY_DST | GPUBufferUsage.COPY_SRC);
   const upload = (low, high = low, fraction = 0) => {
     const values = new Uint16Array(width * height * 4);

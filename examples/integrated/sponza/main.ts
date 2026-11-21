@@ -27,7 +27,7 @@ import { setupSssrControls } from "../../shared/sssr-controls.ts";
 import { SSSR_KITCHEN_PRESET } from "../../shared/sssr-preset.ts";
 import { setupVsmControls, VSM_DEMO_PRESET } from "../../shared/vsm-controls.ts";
 import { calendarSunDirection, formatSunDay, formatSunTime } from "../../shared/sun-calendar.ts";
-import { SPONZA_GI, SPONZA_PRESENTATION_EV, SPONZA_RESOURCE_BUDGET, SPONZA_VIEWS } from "./preset.ts";
+import { SPONZA_EXPOSURE, SPONZA_GI, SPONZA_PRESENTATION_EV, SPONZA_RESOURCE_BUDGET, SPONZA_VIEWS } from "./preset.ts";
 
 const loader = new ExampleLoadingScreen({
   name: document.title,
@@ -79,12 +79,35 @@ let latestCompletion: Promise<void> = Promise.resolve();
 let sourceInfo: Record<string, unknown> | null = null;
 const pendingFrames = new Set<{ reject: (error: unknown) => void }>();
 let manualSunDirection: readonly [number, number, number] = [0.39036003, 0.8922514, 0.22306285];
-const fixedExposure = Number(query.get("fixedExposure") ?? 5);
-const autoExposure = query.get("exposure") === "auto";
+const fixedExposure = Number(query.get("fixedExposure") ?? SPONZA_EXPOSURE.fixedExposure);
+// Interactive default is eye adaptation; validation captures keep fixed exposure.
+const autoExposure =
+  (query.get("exposure") ??
+    (query.has("performanceCapture") || query.has("fixedExposure") ? "fixed" : SPONZA_EXPOSURE.mode)) === "auto";
+const exposurePreset = SPONZA_EXPOSURE.settings;
+const exposureNumber = (key: string, fallback: number) => Number(query.get(key) ?? fallback);
+/** "log:ev,log:ev" <-> compensation points (URL form of the curve). */
+const parseCurve = (text: string | null, fallback: readonly (readonly [number, number])[]) =>
+  text === null
+    ? fallback
+    : text
+        .split(",")
+        .filter(Boolean)
+        .map((point) => point.split(":").map(Number) as unknown as readonly [number, number]);
+const formatCurve = (curve: readonly (readonly [number, number])[]) =>
+  curve.map(([log, ev]) => `${log}:${ev}`).join(",");
 const exposure = {
-  lowPercentile: Number(query.get("exposureLow") ?? 0.6),
-  highPercentile: Number(query.get("exposureHigh") ?? 0.95),
-  highlightHeadroom: Number(query.get("exposureHeadroom") ?? 2)
+  lowPercentile: exposureNumber("exposureLow", exposurePreset.lowPercentile),
+  highPercentile: exposureNumber("exposureHigh", exposurePreset.highPercentile),
+  highlightHeadroom: exposureNumber("exposureHeadroom", exposurePreset.highlightHeadroom),
+  highlightBand: exposureNumber("exposureHighlightBand", exposurePreset.highlightBand),
+  meteringCenterWeight: exposureNumber("exposureCenter", exposurePreset.meteringCenterWeight),
+  keyValue: exposureNumber("exposureKey", exposurePreset.keyValue),
+  minAdaptedLogLuminance: exposureNumber("exposureMinAdapted", exposurePreset.minAdaptedLogLuminance),
+  maxAdaptedLogLuminance: exposureNumber("exposureMaxAdapted", exposurePreset.maxAdaptedLogLuminance),
+  compensationCurve: parseCurve(query.get("exposureCurve"), exposurePreset.compensationCurve),
+  speedUp: exposureNumber("exposureSpeedUp", exposurePreset.speedUp),
+  speedDown: exposureNumber("exposureSpeedDown", exposurePreset.speedDown)
 };
 
 function setPhase(value: string): void {
@@ -931,33 +954,98 @@ ui.onChange("profile", () => {
 });
 ui.set("exposure-mode", autoExposure ? "auto" : "fixed");
 ui.set("fixed-exposure", String(fixedExposure));
+const [curveDark, curveBright] = [exposure.compensationCurve[0] ?? [-9.5, 0], exposure.compensationCurve.at(-1) ?? [-5, 0]];
 for (const [id, value] of [
   ["exposure-low", exposure.lowPercentile * 100],
   ["exposure-high", exposure.highPercentile * 100],
-  ["exposure-headroom", exposure.highlightHeadroom]
+  ["exposure-headroom", exposure.highlightHeadroom],
+  ["exposure-highlight-band", exposure.highlightBand],
+  ["exposure-center", exposure.meteringCenterWeight],
+  ["exposure-min-adapted", exposure.minAdaptedLogLuminance],
+  ["exposure-max-adapted", exposure.maxAdaptedLogLuminance],
+  ["exposure-key", exposure.keyValue],
+  ["exposure-speed-up", exposure.speedUp],
+  ["exposure-speed-down", exposure.speedDown],
+  ["exposure-curve-dark-log", curveDark[0]],
+  ["exposure-curve-dark-ev", curveDark[1]],
+  ["exposure-curve-bright-log", curveBright[0]],
+  ["exposure-curve-bright-ev", curveBright[1]]
 ] as const)
   ui.set(id, String(value));
+/** Metering fields that apply live (Renderer.setExposureSettings, no reload). */
+const EXPOSURE_LIVE = [
+  "exposure-low",
+  "exposure-high",
+  "exposure-headroom",
+  "exposure-highlight-band",
+  "exposure-center",
+  "exposure-min-adapted",
+  "exposure-max-adapted",
+  "exposure-key",
+  "exposure-speed-up",
+  "exposure-speed-down",
+  "exposure-curve-dark-log",
+  "exposure-curve-dark-ev",
+  "exposure-curve-bright-log",
+  "exposure-curve-bright-ev"
+];
+const exposureFromUi = () => ({
+  lowPercentile: Number(ui.value("exposure-low")) / 100,
+  highPercentile: Number(ui.value("exposure-high")) / 100,
+  highlightHeadroom: Number(ui.value("exposure-headroom")),
+  highlightBand: Number(ui.value("exposure-highlight-band")),
+  meteringCenterWeight: Number(ui.value("exposure-center")),
+  minAdaptedLogLuminance: Number(ui.value("exposure-min-adapted")),
+  maxAdaptedLogLuminance: Number(ui.value("exposure-max-adapted")),
+  keyValue: Number(ui.value("exposure-key")),
+  speedUp: Number(ui.value("exposure-speed-up")),
+  speedDown: Number(ui.value("exposure-speed-down")),
+  compensationCurve: [
+    [Number(ui.value("exposure-curve-dark-log")), Number(ui.value("exposure-curve-dark-ev"))],
+    [Number(ui.value("exposure-curve-bright-log")), Number(ui.value("exposure-curve-bright-ev"))]
+  ] as [number, number][]
+});
 const syncExposure = () => {
+  // Live metering only exists in auto mode; mode itself needs a reload.
+  const fixed = !autoExposure;
   ui.disable("fixed-exposure", ui.value("exposure-mode") !== "fixed");
+  for (const id of EXPOSURE_LIVE) ui.disable(id, fixed);
 };
 ui.onChange("exposure-mode", syncExposure);
 syncExposure();
+for (const id of EXPOSURE_LIVE)
+  ui.onChange(id, () => {
+    if (!renderer || !autoExposure || !ui.validate(id)) return;
+    try {
+      renderer.setExposureSettings(exposureFromUi());
+      ui.text("error", "");
+    } catch (error) {
+      // Whole patch rejected (e.g. curve points out of order); the live policy is unchanged.
+      ui.text("error", String(error));
+    }
+  });
 ui.onAction("apply-exposure", () => {
-  if (
-    !["fixed-exposure", "exposure-low", "exposure-high", "exposure-headroom"].every((id) => ui.validate(id))
-  )
-    return;
+  if (!["fixed-exposure", ...EXPOSURE_LIVE].every((id) => ui.validate(id))) return;
   if (Number(ui.value("exposure-low")) >= Number(ui.value("exposure-high"))) {
     ui.text("error", "Exposure low percentile must be below high percentile");
     return;
   }
+  const live = exposureFromUi();
   const url = new URL(location.href);
   for (const [key, value] of [
     ["exposure", ui.value("exposure-mode")],
     ["fixedExposure", ui.value("fixed-exposure")],
-    ["exposureLow", Number(ui.value("exposure-low")) / 100],
-    ["exposureHigh", Number(ui.value("exposure-high")) / 100],
-    ["exposureHeadroom", ui.value("exposure-headroom")]
+    ["exposureLow", live.lowPercentile],
+    ["exposureHigh", live.highPercentile],
+    ["exposureHeadroom", live.highlightHeadroom],
+    ["exposureHighlightBand", live.highlightBand],
+    ["exposureCenter", live.meteringCenterWeight],
+    ["exposureMinAdapted", live.minAdaptedLogLuminance],
+    ["exposureMaxAdapted", live.maxAdaptedLogLuminance],
+    ["exposureKey", live.keyValue],
+    ["exposureSpeedUp", live.speedUp],
+    ["exposureSpeedDown", live.speedDown],
+    ["exposureCurve", formatCurve(live.compensationCurve)]
   ] as const)
     url.searchParams.set(key, String(value));
   void release()

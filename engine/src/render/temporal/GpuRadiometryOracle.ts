@@ -1,7 +1,14 @@
 /** Diagnostic CPU oracle; never reads or controls production GPU exposure. */
-import { EXPOSURE_BIN_COUNT, resolveExposureSettings, type ExposureSettings } from "./ExposureSettings.js";
+import {
+  EXPOSURE_BIN_COUNT,
+  exposureCompensationEv,
+  exposureSampleWeight,
+  resolveExposureSettings,
+  type ExposureSettings
+} from "./ExposureSettings.js";
 
 export interface HistogramResult {
+  /** Sample weights per bin (1 per sample unless centre weighting is on). */
   readonly bins: Uint32Array<ArrayBuffer>;
   readonly nonBlackPixels: number;
 }
@@ -42,7 +49,7 @@ export function referenceRadiometryHistogram(
         bin = 1 + Math.min(1022, Math.floor(unit * 1023));
         nonBlackPixels++;
       }
-      bins[bin]!++;
+      bins[bin]! += exposureSampleWeight(x, y, width, height, settings.meteringCenterWeight);
     }
   }
   return { bins, nonBlackPixels };
@@ -65,12 +72,19 @@ export function referenceRadiometryAdaptation(
   let meteredLog = priorLog;
   let targetLog = priorLog;
   if (histogram.nonBlackPixels > 0) {
-    const total = histogram.nonBlackPixels;
+    // Weighted sample total (equals the sample count without centre weighting).
+    let total = 0;
+    for (let bin = 1; bin < EXPOSURE_BIN_COUNT; bin++) total += histogram.bins[bin]!;
     const low = total * settings.lowPercentile;
     const high = total * settings.highPercentile;
+    const band = settings.highlightBand;
+    const bandLow = total * Math.max(settings.highlightPercentile - band, 0);
+    const bandHigh = total * Math.min(settings.highlightPercentile + band, 1);
     let cumulative = 0,
       weighted = 0,
-      selected = 0;
+      selected = 0,
+      bandWeighted = 0,
+      bandAmount = 0;
     let highlightLog: number | undefined;
     for (let bin = 1; bin < EXPOSURE_BIN_COUNT; bin++) {
       const count = histogram.bins[bin]!;
@@ -84,11 +98,16 @@ export function referenceRadiometryAdaptation(
       if (highlightLog === undefined && count > 0 && end >= total * settings.highlightPercentile) {
         highlightLog = log;
       }
+      const inBand = Math.max(0, Math.min(end, bandHigh) - Math.max(cumulative, bandLow));
+      bandWeighted += inBand * log;
+      bandAmount += inBand;
       cumulative = end;
     }
     meteredLog = weighted / selected;
+    if (band > 0 && bandAmount > 0) highlightLog = bandWeighted / bandAmount;
     targetLog = Math.max(meteredLog, highlightLog! - settings.highlightHeadroom);
   }
+  targetLog = Math.min(settings.maxAdaptedLogLuminance, Math.max(settings.minAdaptedLogLuminance, targetLog));
   const speed = targetLog > priorLog ? settings.speedUp : settings.speedDown;
   const dt = Number.isFinite(deltaSeconds) ? Math.min(1, Math.max(0, deltaSeconds)) : 1 / 60;
   const adaptedLog =
@@ -98,7 +117,7 @@ export function referenceRadiometryAdaptation(
   const luminance = 2 ** adaptedLog;
   return {
     luminance,
-    exposure: settings.keyValue / luminance,
+    exposure: (settings.keyValue * 2 ** exposureCompensationEv(settings.compensationCurve, adaptedLog)) / luminance,
     meteredLuminance: 2 ** meteredLog,
     targetLogLuminance: targetLog,
   };

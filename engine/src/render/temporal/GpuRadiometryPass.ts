@@ -10,6 +10,8 @@ import {
   EXPOSURE_BIN_COUNT,
   EXPOSURE_STATE_BYTES,
   EXPOSURE_SETTINGS_BYTES,
+  EXPOSURE_CENTER_SIGMA,
+  EXPOSURE_CENTER_WEIGHT_SCALE,
   resolveExposureSettings,
   type ExposureSettings,
   type ExposureDiagnostics
@@ -25,11 +27,16 @@ export interface RadiometryProducts {
 
 // Cost: same subsampled histogram + one reduce dispatch, same atomics and 4 KiB
 // histogram. Reduce adds a sequential 1023-bin CDF, +3 KiB workgroup scratch,
-// and 96 bytes/frame of settings. No new image, pipeline, submit or readback.
+// a clamp and a <= 4-point curve on its single active lane, and 112 bytes/frame
+// of settings. No new image, pipeline, submit or readback. Centre weighting adds
+// one exp per histogram sample when enabled; the highlight band one more product
+// per bin on the reduce lane.
 // Percentile idea: Timberdoodle 1987cf3b8ddda42585d2470bb5806efbc96c6cae,
 // autoexposure.glsl (Apache-2.0). This weighted CDF/highlight policy is local.
 const WGSL = /* wgsl */ `
 const BIN_COUNT: u32 = 1024u;
+const CENTER_WEIGHT_SCALE: f32 = ${EXPOSURE_CENTER_WEIGHT_SCALE}.0;
+const CENTER_SIGMA: f32 = ${EXPOSURE_CENTER_SIGMA};
 struct Histogram {
   bins: array<atomic<u32>, 1024>,
 }
@@ -57,9 +64,14 @@ struct Settings {
   speed_down: f32,
   highlight_percentile: f32,
   highlight_headroom: f32,
-  _pad0: f32,
-  _pad1: f32,
-  _pad2: f32,
+  min_adapted: f32,
+  max_adapted: f32,
+  curve_count: u32,
+  // Compensation points [log, EV]: curve[i / 2].xy (even i) or .zw (odd i).
+  curve: array<vec4f, 2>,
+  // x centre weight (0 = uniform metering), y highlight rank half-width (0 = the
+  // single highlight percentile sample), zw unused.
+  metering: vec4f,
 }
 @group(0) @binding(0) var scene: texture_2d<f32>;
 @group(0) @binding(1) var<storage, read_write> histogram: Histogram;
@@ -84,7 +96,16 @@ fn histogram_main(@builtin(global_invocation_id) id: vec3u,
         (settings.max_log - settings.min_log), 0.0, 1.0);
       bin = 1u + min(1022u, u32(unit * 1023.0));
     }
-    atomicAdd(&local_bins[bin], 1u);
+    // Centre-weighted metering: 1 per sample when off, else 1..CENTER_WEIGHT_SCALE.
+    var weight = 1u;
+    let center = settings.metering.x;
+    if (center > 0.0) {
+      let size = vec2f(f32(settings.width), f32(settings.height));
+      let d = ((vec2f(source) + 0.5) / size - 0.5) * vec2f(size.x / size.y, 1.0);
+      let g = exp(-dot(d, d) / (2.0 * CENTER_SIGMA * CENTER_SIGMA));
+      weight = max(1u, u32(round((1.0 - center + center * g) * CENTER_WEIGHT_SCALE)));
+    }
+    atomicAdd(&local_bins[bin], weight);
   }
   workgroupBarrier();
   for (var part = 0u; part < 4u; part++) {
@@ -99,6 +120,30 @@ fn histogram_main(@builtin(global_invocation_id) id: vec3u,
 @group(1) @binding(3) var<uniform> reduce_settings: Settings;
 var<workgroup> counts: array<u32, 1024>;
 var<workgroup> totals: array<u32, 256>;
+
+fn compensation_point(index: u32) -> vec2f {
+  let pair = reduce_settings.curve[index / 2u];
+  return select(pair.xy, pair.zw, (index & 1u) == 1u);
+}
+// Linear through the points, flat beyond the ends; 0 EV without points.
+fn compensation_ev(log_value: f32) -> f32 {
+  let count = min(reduce_settings.curve_count, 4u);
+  if (count == 0u) {
+    return 0.0;
+  }
+  var previous = compensation_point(0u);
+  if (log_value <= previous.x) {
+    return previous.y;
+  }
+  for (var index = 1u; index < count; index++) {
+    let next = compensation_point(index);
+    if (log_value <= next.x) {
+      return mix(previous.y, next.y, (log_value - previous.x) / max(next.x - previous.x, 1e-6));
+    }
+    previous = next;
+  }
+  return previous.y;
+}
 
 @compute @workgroup_size(256)
 fn reduce_main(@builtin(local_invocation_index) lane: u32) {
@@ -129,6 +174,12 @@ fn reduce_main(@builtin(local_invocation_index) lane: u32) {
       let low = usable * reduce_settings.low_percentile;
       let high = usable * reduce_settings.high_percentile;
       let highlight_rank = usable * reduce_settings.highlight_percentile;
+      // Highlight band: mean log over the ranks highlight_percentile +- band.
+      let band = reduce_settings.metering.y;
+      let band_low = usable * max(reduce_settings.highlight_percentile - band, 0.0);
+      let band_high = usable * min(reduce_settings.highlight_percentile + band, 1.0);
+      var band_weighted = 0.0;
+      var band_amount = 0.0;
       var cumulative = 0.0;
       var weighted = 0.0;
       var found_highlight = false;
@@ -143,11 +194,20 @@ fn reduce_main(@builtin(local_invocation_index) lane: u32) {
           highlight_log = log_value;
           found_highlight = true;
         }
+        let in_band = max(0.0, min(end, band_high) - max(cumulative, band_low));
+        band_weighted += in_band * log_value;
+        band_amount += in_band;
         cumulative = end;
       }
       metered_log = weighted / max(selected, 1e-6);
+      if (band > 0.0 && band_amount > 0.0) {
+        highlight_log = band_weighted / band_amount;
+      }
       target_log = max(metered_log, highlight_log - reduce_settings.highlight_headroom);
     }
+    // Adaptation limits (min/max EV) act on the target only; the meter above
+    // keeps the full histogram range. Also bounds a held target after a change.
+    target_log = clamp(target_log, reduce_settings.min_adapted, reduce_settings.max_adapted);
     let speed = select(reduce_settings.speed_down, reduce_settings.speed_up,
       target_log > previous.adapted_log);
     let weight = 1.0 - exp(-reduce_settings.dt * speed);
@@ -158,12 +218,15 @@ fn reduce_main(@builtin(local_invocation_index) lane: u32) {
     }
     next.adapted_log = adapted_log;
     next.luminance = exp2(adapted_log);
-    next.value = reduce_settings.key / next.luminance;
+    // Compensation is a function of the adapted state, so it stays continuous.
+    next.value = reduce_settings.key * exp2(compensation_ev(adapted_log)) / next.luminance;
     next.metered_luminance = exp2(metered_log);
     next.target_log = target_log;
     next.highlight_luminance = select(0.0, exp2(highlight_log), usable > 0.0);
-    next.selected_samples = selected;
-    next.valid_samples = usable;
+    // Sample diagnostics in samples (weighted samples / scale with centre weighting).
+    let sample_scale = select(1.0, CENTER_WEIGHT_SCALE, reduce_settings.metering.x > 0.0);
+    next.selected_samples = selected / sample_scale;
+    next.valid_samples = usable / sample_scale;
   }
   workgroupBarrier();
   for (var part = 0u; part < 4u; part++) {
@@ -199,8 +262,15 @@ export class GpuRadiometryPass {
   private deltaTime = 1 / 60;
   private resetPending = true;
   private destroyed = false;
-  readonly settings: Readonly<ExposureSettings>;
+  private policy: Readonly<ExposureSettings>;
+  /** Policy snapshot of the prepared frame; both passes of one frame see the same one. */
+  private active: Readonly<ExposureSettings>;
   private readonly initialState: Float32Array<ArrayBuffer>;
+
+  /** Current metering policy (runtime-adjustable with setSettings). */
+  get settings(): Readonly<ExposureSettings> {
+    return this.policy;
+  }
 
   constructor(
     private readonly device: GPUDevice,
@@ -221,7 +291,8 @@ export class GpuRadiometryPass {
     ) {
       throw new RangeError("GPU radiometry exceeds compute/storage limits");
     }
-    this.settings = resolveExposureSettings(settings);
+    this.policy = resolveExposureSettings(settings);
+    this.active = this.policy;
     const luminance = this.settings.keyValue / fixedExposure;
     this.initialState = new Float32Array([
       fixedExposure,
@@ -294,6 +365,7 @@ export class GpuRadiometryPass {
       throw new Error("GPU radiometry unavailable or already prepared");
     }
     this.prepared = true;
+    this.active = this.policy;
     this.deltaTime = Number.isFinite(deltaTime) ? Math.max(0, Math.min(1, deltaTime)) : 1 / 60;
     if (this.resetPending) {
       this.device.queue.writeBuffer(this.readBuffer(), 0, this.initialState);
@@ -306,6 +378,19 @@ export class GpuRadiometryPass {
     }
     this.historyValid = false;
     this.resetPending = true;
+  }
+
+  /** Runtime policy patch. Takes effect at the next prepared frame (a frame in
+   * flight keeps its snapshot). Adaptation history is kept: a changed limit or
+   * histogram range is approached at the configured speed; key and the
+   * compensation curve act after adaptation and so apply at once.
+   * No allocation, pipeline or GPU write: the policy is already per-frame uniform data. */
+  setSettings(patch: Partial<ExposureSettings>): Readonly<ExposureSettings> {
+    if (this.destroyed) {
+      throw new Error("GPU radiometry is destroyed");
+    }
+    this.policy = resolveExposureSettings(patch, this.policy);
+    return this.policy;
   }
 
   setFixedExposure(value: number): void {
@@ -334,7 +419,7 @@ export class GpuRadiometryPass {
     words[1] = height;
     values[2] = this.deltaTime;
     words[3] = Number(this.historyValid);
-    const s = this.settings;
+    const s = this.active;
     values.set(
       [
         s.minLogLuminance,
@@ -345,10 +430,19 @@ export class GpuRadiometryPass {
         s.speedUp,
         s.speedDown,
         s.highlightPercentile,
-        s.highlightHeadroom
+        s.highlightHeadroom,
+        s.minAdaptedLogLuminance,
+        s.maxAdaptedLogLuminance
       ],
       4
     );
+    words[15] = s.compensationCurve.length;
+    s.compensationCurve.forEach(([log, ev], index) => {
+      values[16 + index * 2] = log;
+      values[17 + index * 2] = ev;
+    });
+    values[24] = s.meteringCenterWeight;
+    values[25] = s.highlightBand;
     return values.buffer;
   }
 
@@ -381,7 +475,9 @@ export class GpuRadiometryPass {
         targetLogLuminance: v[4]!,
         highlightLuminance: v[5]!,
         selectedSamples: v[6]!,
-        validSamples: v[7]!
+        validSamples: v[7]!,
+        // P = key * 2^EV / L, so the applied EV is recoverable without a GPU word.
+        compensationEv: this.autoExposure ? Math.log2((v[0]! * v[1]!) / this.policy.keyValue) : 0
       });
     } finally {
       staging.destroy();
