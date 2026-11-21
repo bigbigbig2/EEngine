@@ -43,6 +43,19 @@ const element = <T extends HTMLElement = HTMLElement>(id: string): T => {
 };
 
 const query = new URLSearchParams(location.search);
+/**
+ * Construction-time feature switches for bisecting, e.g. `?vsm=0&ao=0&ssr=0&hzb=0&gi=0`.
+ * They choose the Renderer configuration and the panel defaults before the first
+ * frame, so no feature is toggled at runtime. Absent keys keep the preset.
+ */
+const featureSwitch = (key: string): boolean | undefined => (query.has(key) ? query.get(key) !== "0" : undefined);
+const FEATURE_OVERRIDES = Object.freeze({
+  vsm: featureSwitch("vsm"),
+  ao: featureSwitch("ao"),
+  ssr: featureSwitch("ssr"),
+  hzb: featureSwitch("hzb"),
+  gi: featureSwitch("gi")
+});
 const canvas = element<HTMLCanvasElement>("viewport");
 const scene = new Scene();
 const camera = new PerspectiveCamera();
@@ -603,11 +616,11 @@ async function start(): Promise<void> {
     imageTextureKernels: kernels,
     requiredLimits: { maxStorageBuffersPerShaderStage: 16 },
     devtoolsBudget: DEMO_CAPTURE_BUDGET,
-    enableVsm: true,
+    enableVsm: FEATURE_OVERRIDES.vsm ?? true,
     enablePhysicalEnvironment: true,
-    ambientOcclusion: AO_DEMO_PRESET,
-    screenSpaceReflections: SSSR_KITCHEN_PRESET,
-    globalIllumination: SPONZA_GI,
+    ambientOcclusion: { ...AO_DEMO_PRESET, enabled: FEATURE_OVERRIDES.ao ?? AO_DEMO_PRESET.enabled },
+    screenSpaceReflections: { ...SSSR_KITCHEN_PRESET, enabled: FEATURE_OVERRIDES.ssr ?? SSSR_KITCHEN_PRESET.enabled },
+    globalIllumination: { ...SPONZA_GI, enabled: FEATURE_OVERRIDES.gi ?? SPONZA_GI.enabled },
     autoExposure,
     fixedExposure,
     exposure,
@@ -666,7 +679,8 @@ async function start(): Promise<void> {
   resizeObserver = new ResizeObserver(resize);
   resizeObserver.observe(canvas.parentElement!);
   resize();
-  viewpoint("atrium");
+  // ?view=arcade|upper|atrium|overview chooses the first camera (bisecting camera-cut issues).
+  viewpoint(query.get("view") ?? "atrium");
   controls.saveState();
   pacing = new ExampleFramePacing(
     "interactive",
@@ -1109,6 +1123,17 @@ window.addEventListener("pagehide", () => {
 });
 ui.set("gi", SPONZA_GI.enabled);
 ui.set("gi-profile", SPONZA_GI.profile);
+// URL feature switches become the panel state too, so the first syncEffects()
+// agrees with the construction config and never toggles a feature live.
+for (const [id, value] of [
+  ["vsm", FEATURE_OVERRIDES.vsm],
+  ["xegtao", FEATURE_OVERRIDES.ao],
+  ["ssr", FEATURE_OVERRIDES.ssr],
+  ["hzb", FEATURE_OVERRIDES.hzb],
+  ["gi", FEATURE_OVERRIDES.gi]
+] as const) {
+  if (value !== undefined) ui.set(id, value);
+}
 void start()
   .then(() => {
     observeRendererControls(ui, () => renderer);
