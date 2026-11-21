@@ -107,6 +107,7 @@ import {
   type AmbientOcclusionSettings
 } from "../ao/AmbientOcclusionSettings.js";
 import { prepareMaterialTextureProducts } from "../../assets/PcMaterialTextures.js";
+import { cookedAssetPreparation } from "../../assets/codec/CookedAssetPreparation.js";
 import { compileCanonicalMaterial, materialCoverageMode } from "../../material/CanonicalMaterial.js";
 import type { GraphicsMemoryEvidence, GraphicsOwnerCreationEvidence } from "../../gpu/GraphicsContext.js";
 import {
@@ -2381,6 +2382,8 @@ export class Renderer {
     preflightResidentSurfaceLimits(device.limits);
     this._ownsDevice = options.device === undefined;
     this.device = device;
+    // Cooked Workers derive provoking aliases only while some device needs them.
+    cookedAssetPreparation().declareResidentDrawDevice(!device.features.has("primitive-index" as GPUFeatureName));
     this.context = context;
     this._adapterInfo = captureGpuAdapterIdentity(adapter.info);
     this._capabilities = Object.freeze({

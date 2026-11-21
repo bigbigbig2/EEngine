@@ -13,6 +13,8 @@ verifies:
     - engine/src/gpu/ScenePublication.ts
     - engine/src/render/pipeline/RendererCore.ts
     - engine/src/assets/RangeIoTransport.ts
+    - engine/src/assets/codec/AssetWorkerPool.ts
+    - engine/src/assets/geometry-product/GeometryForwardedIndices.ts
     - engine/tests/unit/geometry-traversal-view-envelope.test.mjs
     - validation/labs/geometry-window-overhead/run.mjs
     - validation/labs/zorah-interaction/motion.mjs
@@ -24,11 +26,11 @@ verifies:
 
 设计依据：[虚拟几何流式收敛重构](../design/eengine-geometry-streaming-convergence-2026-11.md)。开工 HEAD `cc7a6a02`。第一至五轮在 worktree `.local/wt-streaming`（分支 `geometry-streaming-convergence`）施工并同步到主工作区；第六轮直接在主工作区改，第一至六轮一起提交到 `master`，worktree 不再同步。
 
-## 状态（2026-11-22，第六轮后）
+## 状态（2026-11-22，第七轮后）
 
-第一至六轮已完成并提交。移动后补细节的满速段现在受 cooked Worker 每页 CPU（约 10 ms）限制；网络、磁盘与 dev server 不再是约束项，运动帧率已回到第二轮附近。下一步见「待处理（第六轮后）」。第一轮的改动与当时的指标见下方「本轮改动」及各轮记录。
+第一至七轮已完成并提交。第七轮把 cooked Worker 每页 CPU 从约 7.9 ms 降到约 2.2 ms，Worker 不再是约束项；近景补细节现在受浏览器 ↔ dev server 的字节吞吐（约 160 MiB/s）和逐层往返（解码后约 400 ms 才暂存）限制。下一步见「待处理（第七轮后）」。
 
-SSE 4、1080p、RTX 2060 SUPER，有头 Chrome 157。下表为同一流程（6 站 `run.mjs` + `motion-frames.mjs` + `return-check.mjs`）：第五轮 `.local/zorah-coalesce-20261121/`，第六轮 `.local/zorah-closure2-20261122/`；两者都读 D 盘 release，且数据已在系统缓存中。站点收敛按 `run.mjs` 的完成条件从行记录计算（最后连续满足段的起点）。
+闭合流程（6 站 `run.mjs` + `motion-frames.mjs` + `return-check.mjs`，SSE 4、1080p、RTX 2060 SUPER、有头 Chrome 157，D 盘 release、缓存热）最近一次是第六轮 `.local/zorah-closure2-20261122/`；第七轮只跑了近景单站。
 
 | 指标 | 改动前基线 | 第五轮 | 第六轮 |
 | --- | --- | --- | --- |
@@ -38,7 +40,9 @@ SSE 4、1080p、RTX 2060 SUPER，有头 Chrome 157。下表为同一流程（6 �
 | 运动帧间隔 p50 / p95 | — | 29.1 / 87.2 ms | **21.2 / 40.8 ms** |
 | 概览稳态 GPU（首次 / 返回） | 16.1 / 16.9 ms | 13.0 / 14.3 ms | 13.1 / 13.3 ms |
 
-测试资产：后续改用 NVMe 上的 `C:\EEngineRuns\zorah-runtime-20261116`（另起 5177 端口 dev server，`ZORAH_RELEASE_DIR`）。D 盘是 SATA 机械硬盘，冷随机 128 KiB 读约 60 次/秒、8 MB/s；上表的数字都在缓存热的条件下测得。C 盘那份比 D 盘那份新（11-17 / 11-09，同一格式标识，内容不同），首次读的近景结果与 D 盘缓存热时相近，未重跑基线。
+近景单站（`stage-timing.mjs`，C 盘 release、5177 端口）：第六轮 `zorah-cdrive-20261122` 冷启动 31.9 s、加载 90% 4.5 s、判定收敛 6.7 s；第七轮 `zorah-e-20261122` 为 29.3 s、3.8 s、5.7 s（单次测量，近景波动约 ±0.5 s）。
+
+测试资产：改用 NVMe 上的 `C:\EEngineRuns\zorah-runtime-20261116`（另起 5177 端口 dev server，`ZORAH_RELEASE_DIR`）。D 盘是 SATA 机械硬盘，冷随机 128 KiB 读约 60 次/秒、8 MB/s。C 盘那份比 D 盘那份新（11-17 / 11-09，同一格式标识，内容不同），未重跑基线。
 
 ## 本轮改动
 
@@ -221,3 +225,54 @@ motion-frames（不跑 GPU 采集）同口径：> 33 ms 帧 16 → 9，render() 
 6. 绘制准备（法线锥、provoking 拓扑）移到 cook 期，要改产品格式。
 7. 修 OPFS 区间缓存。
 8. `test-node.mjs` 文件级失败以绝对路径为键，跨 checkout 会误报，应改为相对路径。
+
+## 第七轮：cooked Worker 每页成本与读取并发（2026-11-22）
+
+全部在 C 盘 release（5177）上用 `stage-timing.mjs` 测近景单站。每一步改完测一次，单次测量。
+
+| 步骤 | 目录 | 冷启动 | 中等精度 / 加载 90% / 判定收敛 | 页 / 上传 | 帧率 | Worker 每页 | 单批读取 p50 |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| 第六轮 | `zorah-cdrive-20261122` | 31.9 s | 5.9 / 4.5 / 6.7 s | 3032 / 473 MiB | 56.7 | 7.85 ms | 104 ms |
+| ① 绘制准备按需 + 属性校验信任 cook | `zorah-cpu-20261122` | 30.2 s | 4.5 / 4.2 / 6.1 s | 3082 / 483 MiB | 56.4 | 5.50 ms | 96 ms |
+| ② 读取槽 64 + Worker 流水线 + meshlet 字段直读 | `zorah-abc-20261122` | 30.2 s | 4.3 / 4.1 / 6.5 s | 3279 / 546 MiB | 51.9 | 5.13 ms | 166 ms |
+| ③ 描述缓存按短缺回收（+ 绑定，已撤回） | `zorah-d-20261122` | 29.7 s | 4.5 / 3.7 / 5.6 s | 3321 / 550 MiB | 54.3 | 5.00 ms | 162 ms |
+| ④ 主线程转发派生索引 | `zorah-e-20261122` | 29.3 s | 4.4 / 3.8 / 5.7 s | 3330 / 560 MiB | 49.1 | **2.18 ms** | 161 ms |
+
+改动：
+
+1. **绘制准备按需**：本机 RTX 2060 支持 `primitive-index`，常驻堆从不上传 provoking 拓扑，但 Worker 每页都生成。渲染器建设备时向 `CookedAssetPreparation` 声明是否需要（任一设备需要就一直生成）；`ResidentClusterPage.provoking` 标明变体，常驻端拿到缺拓扑的页会补算，堆分配时显式报错。绘制准备每页 2.08 → 0.61 ms（只剩法线锥）。
+2. **属性校验信任 cook**：去掉逐顶点的坐标与 UV 检查、重复的三角索引检查。依据：运行时字节先过编码块 SHA-256 对产品目录的身份校验，这些字节在 cook 写完后由 `ValidateOegPackV4File(path, true)` 完整验过（索引 < 顶点数、坐标有限且在 meshlet / group / query 包围盒内）；UV 在 cook 转 half-float 时遇非有限值即失败。索引检查保留在 `validateDecodedPage`。布局、偏移、query 图一致性与包围盒有限性照旧。
+3. **读取槽 32 → 64**（scheduler 与 cooked range 通道）；**Worker 流水线**：`AssetWorkerPool.pipelineDepth`，几何批次标 `pipelined` 后可排在同一 Worker 的在跑批次后面，Worker 端按到达顺序串行处理；**meshlet 字段直读**：属性循环不再为每个 meshlet 建对象和包围盒数组。
+4. **描述缓存回收**：只有等额度的任务真正缺 `total` 时才回收 Worker 描述，且只回收短缺量、按最久未用顺序（`CookedAssetCredit.totalShortfall`、`releaseIdleRegistrations(bytes)`）。原来只要有任务在等（哪怕等的是 encoded / ready）就把描述清到 0。
+5. **转发派生索引**（`GeometryForwardedIndices`）：注册描述时附上元数据 Worker 已算好的 control index 与 workload，几何 Worker 做域检查后直接导入。原来每次重发描述都是新对象、缓存失效，每页约 2.7 ms 在重扫整个产品（近景一站约 1100 次重发，平均每个任务约 2 份描述）。
+6. 几何 Worker 协议 13 → 16（14 已被启动索引协议占用，Worker 按版本号分发）；CRC32 改为下标循环；Worker 结果带跨线程时间戳与分段 `phaseMs`。
+7. **撤回**：Worker 与产品绑定（优先把任务发给已持有描述的 Worker）。一个任务通常含 2 个产品、每个 Worker 描述缓存约 14.7 MiB，580 个任务只命中 26 次。
+
+结论（第七轮后，按 `zorah-e-20261122` 推算）：
+
+- 近景 5.7 s 分四段：0–0.2 s 等首轮缺页回读；0.2–3.2 s 满速，64 个读取槽全满，约 1000 页/秒；3.2–4.5 s 收尾，读取逐渐清空、粗页仍在逐层出现；4.5–5.7 s 待加载已为 0，是判定条件的确认时间。
+- 满速段每批约 161 ms ≈ HTTP range 约 80 ms（平均 40 个在途、约 486 次/秒、每个约 339 KiB，约 161 MiB/s）+ 等额度约 45 ms（`total` 用到 94%，约 14 个等待）+ Worker 排队、计算（约 12 ms）与回主线程（约 26 ms）约 40 ms。字节吞吐与第六轮 Chrome 内基准（1 MiB × 6 并发约 100–126 MB/s，并发越高越慢）一致：dev server 是 HTTP/1.1，Chrome 对同一来源最多 6 个连接。再加读取槽只会延长排队。
+- 额度 352 MiB 中约 210 MiB 被在读任务按“拉取 ×3 + 解码 ×3”预留，约 121 MiB 是已解码未暂存的页（约 360 页，按常驻速率约 400 ms 后才暂存）。
+- 收尾段是逐层往返：粗页要等上一层到达后 GPU 才报出，每层约 0.6 s，其中解码后到暂存约 400 ms 最大。第六轮闭合数据里每帧上传额度每秒耗尽 13–31 次、自适应限流改了 797 次预算，推断是暂存慢的原因，第七轮未逐帧记录。
+- cooked Worker 处理能力约 5400 页/秒，只用了约五分之一。
+
+测试：engine / examples / validation 类型检查与文档检查（`check:quick`）通过；验证注册表通过；相关 30 个 Node 测试文件无新增失败，新增 `asset-worker-pool-pipeline`（6 例）、`asset-worker-pool-reclaim`（3 例）、`geometry-forwarded-indices`（2 例）。契约变化改了 2 处测试：`cooked-asset-worker` 的数值损坏用例从顶点坐标改为 group 头包围盒（运行时报 non-finite metadata）；`geometry-product-workload` 去掉 NaN 坐标与无效 UV 的拒绝断言（该文件在 HEAD 上仍因导入已删除的导出而加载失败）。新增文件已 Prettier 格式化、style-guard 0 条，修改的已有文件 style-guard 条数不高于 HEAD。全量 `test:node`、GPU oracle 与闭合流程未跑。
+
+决策：
+
+- 运行时不再复查顶点值，信任 cook 期 `ValidateOegPackV4File` 加运行时内容身份校验。
+- 几何 Worker 信任主线程转发的派生索引（来自元数据 Worker、同一描述字节），只做域检查。
+- Worker 流水线（pipelineDepth 2）保留：有单测，但这个场景几乎没触发（580 个任务中 4–16 个排在后面），无可见收益。
+- 读取槽 64 保留：在当前传输上限下既不提速也不明显变慢，额度等待增加。
+
+## 待处理（第七轮后）
+
+按收益排序：
+
+1. 少拉字节：两档加载（先补到 2 倍误差）；常驻页约 15% 从未被使用；合并读取里的空洞。对真实网络同样有效。
+2. 解码后到暂存约 400 ms：逐帧记录上传额度耗尽与限流，确认后在补细节期间放宽或按 GPU 余量分配上传额度。
+3. 粗页优先：给高误差页单独的额度与读取名额，不与大量细页同一 FIFO。
+4. 更少更大的请求（单个 4 MiB 约 270 MB/s），或本地开发换更快的静态服务器。
+5. `stage-timing` 区分“待加载归零”与“判定收敛”。
+6. GPU 空窗口（设计 B）；冷启动重新归因；修 OPFS 区间缓存；`test-node.mjs` 文件级失败改用相对路径作键。
+7. 法线锥移到 cook 期（剩约 0.6 ms/页，Worker 已不是约束项，优先级降低）。

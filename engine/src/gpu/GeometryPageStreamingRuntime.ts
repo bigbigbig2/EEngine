@@ -381,7 +381,9 @@ export class GeometryPageStreamingRuntimeV1 {
           // The same 64MiB byte cap remains the actual admission bound.
           // With HTTP/2 or a local origin, page reads are latency bound; more
           // slots overlap the per-read round trip. The byte cap still bounds memory.
-          maxConcurrentReads: 32,
+          // Round 7: with Worker CPU halved, 32 slots x ~96 ms per read
+          // (fetch + decode + receipt) capped refill at ~333 reads/s.
+          maxConcurrentReads: 64,
           maxInFlightBytes: 256 * 1024 * 1024,
         },
       );

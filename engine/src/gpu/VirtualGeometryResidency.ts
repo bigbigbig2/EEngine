@@ -1611,13 +1611,11 @@ export class VirtualGeometryResidency {
   }
   async preparePageForUpload(page: GeometryPageProductV1): Promise<void> {
     const prepared = this.#prepareResidentPage(page);
-    if (prepared.draw) return;
-    const draw = await prepareResidentDrawPage(
-      this.#descriptor,
-      page.pageId,
-      page.bytes,
-      !this.device.features.has("primitive-index" as GPUFeatureName)
-    );
+    const provoking = !this.device.features.has("primitive-index" as GPUFeatureName);
+    // A draw page without provoking aliases is complete only on primitive-index
+    // devices; the provoking variant serves both.
+    if (prepared.draw && (prepared.draw.provoking || !provoking)) return;
+    const draw = await prepareResidentDrawPage(this.#descriptor, page.pageId, page.bytes, provoking);
     if (this.#destroyed || page.revision !== this.#descriptor.revision) {
       throw new Error("Resident draw preparation completed for an obsolete owner");
     }

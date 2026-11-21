@@ -105,9 +105,7 @@ test("resident page validates the hierarchy count before trusting its exact work
   const result = prepareProductResidentAttributes(descriptor, 0, page.buffer);
   assert.equal(result.rawPayloadBytes, 176);
   assert.equal(result.uploadBytes, 176);
-  const invalid = page.slice();
-  new DataView(invalid.buffer).setFloat32(116, NaN, true);
-  assert.throws(() => prepareProductResidentAttributes(descriptor, 0, invalid.buffer), /nonfinite position/);
+  // Vertex positions and UVs are verified at cook; resident preparation checks layout only.
   const uvDescriptor = { ...descriptor, vertexFormats: descriptor.vertexFormats.slice() };
   const format = new DataView(uvDescriptor.vertexFormats.buffer);
   format.setUint16(0, 20, true);
@@ -121,8 +119,6 @@ test("resident page validates the hierarchy count before trusting its exact work
     uvView.setUint16(116 + 16 * 3 + vertex * 4 + 2, 0x3c00, true);
   }
   assert.equal(prepareProductResidentAttributes(uvDescriptor, 0, uvPage.buffer).rawPayloadBytes, 176);
-  uvView.setUint16(116 + 16 * 3, 0x7c00, true);
-  assert.throws(() => prepareProductResidentAttributes(uvDescriptor, 0, uvPage.buffer), /nonfinite UV/);
   const bad = { ...descriptor, assetRecords: descriptor.assetRecords.slice(), hierarchyNodes: descriptor.hierarchyNodes.slice() };
   new DataView(bad.hierarchyNodes.buffer).setUint32(44, (1 << 25) | 1, true);
   new DataView(bad.assetRecords.buffer).setUint32(104, 2, true);

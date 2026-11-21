@@ -24,7 +24,15 @@ export interface AssetWorkerPoolOptions {
   readonly maxRegistrationBytes?: number;
   readonly acceptRegistrations?: (result: unknown) => boolean;
   readonly retainRegistration?: (bytes: number) => (() => void) | undefined;
-  readonly registrationPressure?: () => boolean;
+  /** Credit bytes a waiting task lacks that idle directories could return (0: none). */
+  readonly registrationShortfall?: () => number;
+  /**
+   * Tasks per Worker. Above 1, a task marked `pipelined` may be posted behind
+   * a running pipelined task, so the Worker starts it as soon as it posts the
+   * previous receipt instead of waiting for the UI thread to deliver that
+   * receipt. The Worker must process pipelined tasks in arrival order.
+   */
+  readonly pipelineDepth?: number;
 }
 
 export interface AssetWorkerRegistration {
@@ -44,6 +52,8 @@ export interface AssetWorkerTask<TRequest> {
   readonly retireWorker?: boolean;
   /** Immutable session metadata is cloned once per actual Worker, including replacements. */
   readonly registrations?: readonly AssetWorkerRegistration[];
+  /** May queue behind another pipelined task in the same Worker (see pipelineDepth). */
+  readonly pipelined?: boolean;
 }
 
 export interface AssetWorkerPoolEvidence {
@@ -59,6 +69,8 @@ export interface AssetWorkerPoolEvidence {
   readonly peakRetainedWorkerBytes: number;
   readonly registeredBytes: number;
   readonly registrationClones: number;
+  /** Directories dropped from a Worker to free budget or credit. */
+  readonly registrationEvictions: number;
 }
 
 interface QueueEntry<TRequest, TResult> {
@@ -68,10 +80,16 @@ interface QueueEntry<TRequest, TResult> {
   readonly abort: () => void;
 }
 
+interface InFlightTask {
+  readonly entry: QueueEntry<any, any>;
+  /** Rejected already; its receipt is discarded when it arrives. */
+  cancelled: boolean;
+}
+
 interface WorkerSlot {
   readonly worker: Worker;
-  busy: boolean;
-  entry: QueueEntry<any, any> | null;
+  /** Posted tasks in arrival order; receipts return in the same order. */
+  readonly inFlight: InFlightTask[];
   retainedBytes: number;
   readonly directories: Map<string, number>;
   readonly forgotten: Set<string>;
@@ -97,12 +115,14 @@ export class AssetWorkerPool {
   private disposed = false;
   private peakRetainedWorkerBytes = 0;
   private registrationClones = 0;
+  private registrationEvictions = 0;
 
   constructor(private readonly options: AssetWorkerPoolOptions) {
     assertPositiveInteger(options.maxWorkers, "maxWorkers");
     assertPositiveInteger(options.maxInFlightEstimatedBytes, "maxInFlightEstimatedBytes");
     assertPositiveInteger(options.maxQueuedTasks ?? 256, "maxQueuedTasks");
     assertPositiveInteger(options.maxConsecutiveWorkerFailures ?? 3, "maxConsecutiveWorkerFailures");
+    assertPositiveInteger(options.pipelineDepth ?? 1, "pipelineDepth");
   }
 
   submit<TRequest, TResult>(task: AssetWorkerTask<TRequest>): Promise<TResult> {
@@ -164,12 +184,13 @@ export class AssetWorkerPool {
       peakRetainedWorkerBytes: this.peakRetainedWorkerBytes,
       registeredBytes: this.registeredBytes(),
       registrationClones: this.registrationClones,
+      registrationEvictions: this.registrationEvictions,
     });
   }
 
   forgetRegistration(key: string): void {
     for (const slot of this.workers) {
-      if (slot.busy) {
+      if (slot.inFlight.length > 0) {
         // A verification already awaiting a digest may install its registration
         // after this call. Forget only after that task's receipt arrives.
         slot.forgotten.add(key);
@@ -180,8 +201,9 @@ export class AssetWorkerPool {
     }
   }
 
-  releaseIdleRegistrations(): void {
-    for (const slot of this.workers) if (!slot.busy) this.trimDirectories(slot, 0);
+  /** Frees idle Workers' directories, oldest first, until `bytes` are released. */
+  releaseIdleRegistrations(bytes = Number.POSITIVE_INFINITY): void {
+    this.reclaimIdleDirectories(bytes);
   }
 
   dispose(): void {
@@ -195,11 +217,7 @@ export class AssetWorkerPool {
       }
     }
     for (const slot of [...this.workers]) {
-      if (slot.entry !== null) {
-        const entry = slot.entry;
-        this.release(slot);
-        entry.reject(error);
-      }
+      this.abandon(slot, error);
       slot.worker.terminate();
       for (const release of slot.directoryCredits.values()) release();
       slot.directoryCredits.clear();
@@ -209,8 +227,8 @@ export class AssetWorkerPool {
 
   private pump(): void {
     if (this.disposed) return;
-    for (const slot of this.workers) {
-      if (!slot.busy) this.assign(slot);
+    for (const slot of [...this.workers]) {
+      this.fill(slot);
     }
     while (
       this.hasAdmissibleTask() &&
@@ -229,8 +247,7 @@ export class AssetWorkerPool {
             }
             const slot: WorkerSlot = {
               worker,
-              busy: false,
-              entry: null,
+              inFlight: [],
               retainedBytes: 0,
               directories: new Map(),
               forgotten: new Set(),
@@ -245,7 +262,7 @@ export class AssetWorkerPool {
               this.failWorker(slot, new Error("Asset codec Worker message deserialization failed"));
             this.workersCreated++;
             this.workers.push(slot);
-            this.assign(slot);
+            this.fill(slot);
             this.pump();
           },
           (error: unknown) => {
@@ -264,14 +281,57 @@ export class AssetWorkerPool {
     }
   }
 
-  private assign(slot: WorkerSlot): void {
-    if (slot.busy || this.disposed) return;
-    const entry = this.takeAdmissible();
-    if (entry === null) return;
-    slot.busy = true;
-    slot.entry = entry;
-    this.activeWorkers++;
-    this.peakActiveWorkers = Math.max(this.peakActiveWorkers, this.activeWorkers);
+  private holds(slot: WorkerSlot, task: AssetWorkerTask<any>): boolean {
+    return (task.registrations ?? []).every(
+      (directory) => slot.directories.has(directory.key) && !slot.forgotten.has(directory.key),
+    );
+  }
+
+  private directoryBytes(slot: WorkerSlot): number {
+    let bytes = 0;
+    for (const value of slot.directories.values()) {
+      bytes += value;
+    }
+    return bytes;
+  }
+
+  /**
+   * Posts admissible work to one Worker: a task when it is idle and, behind a
+   * running pipelined task, further pipelined tasks up to pipelineDepth. A
+   * queued task only follows when every directory it needs is already
+   * committed to this Worker and none is pending a forget.
+   */
+  private fill(slot: WorkerSlot): void {
+    const depth = this.options.pipelineDepth ?? 1;
+    while (!this.disposed && this.workers.includes(slot)) {
+      if (slot.inFlight.length === 0) {
+        const entry = this.takeAdmissible();
+        if (entry === null || !this.post(slot, entry)) {
+          return;
+        }
+        continue;
+      }
+      if (
+        slot.inFlight.length >= depth ||
+        !slot.inFlight.every((record) => record.entry.task.pipelined === true && !record.cancelled)
+      ) {
+        return;
+      }
+      const entry = this.takeAdmissible(
+        (task) => task.pipelined === true && !task.retireWorker && this.holds(slot, task),
+      );
+      if (entry === null || !this.post(slot, entry)) {
+        return;
+      }
+    }
+  }
+
+  private post(slot: WorkerSlot, entry: QueueEntry<any, any>): boolean {
+    if (slot.inFlight.length === 0) {
+      this.activeWorkers++;
+      this.peakActiveWorkers = Math.max(this.peakActiveWorkers, this.activeWorkers);
+    }
+    slot.inFlight.push({ entry, cancelled: false });
     this.inFlightEstimatedBytes += entry.task.estimatedPeakBytes;
     this.peakInFlightEstimatedBytes = Math.max(this.peakInFlightEstimatedBytes, this.inFlightEstimatedBytes);
     try {
@@ -290,20 +350,22 @@ export class AssetWorkerPool {
         ...entry.task.transfer,
       ]);
       this.registrationClones += missing.length;
+      return true;
     } catch (error) {
-      this.release(slot);
-      entry.reject(error);
+      this.abandon(slot, error);
       this.removeWorker(slot, true);
       this.pump();
+      return false;
     }
   }
 
   private finish(slot: WorkerSlot, result: unknown): void {
-    const entry = slot.entry;
-    if (entry === null) {
+    const record = slot.inFlight[0];
+    if (record === undefined) {
       this.options.discardResult?.(result);
       return;
     }
+    const entry = record.entry;
     try {
       const retainedBytes = this.options.retainedBytes?.(result) ?? 0;
       if (retainedBytes < slot.retainedBytes) {
@@ -319,14 +381,21 @@ export class AssetWorkerPool {
       this.failWorker(slot, error instanceof Error ? error : new Error(String(error)));
       return;
     }
-    let resultItems: readonly object[];
-    try {
-      resultItems = this.options.resultItems?.(result, entry.task.request) ?? [];
-    } catch (error) {
-      this.failWorker(slot, error instanceof Error ? error : new Error(String(error)));
-      return;
+    let resultItems: readonly object[] = [];
+    if (!record.cancelled) {
+      try {
+        resultItems = this.options.resultItems?.(result, entry.task.request) ?? [];
+      } catch (error) {
+        this.failWorker(slot, error instanceof Error ? error : new Error(String(error)));
+        return;
+      }
     }
-    this.release(slot);
+    slot.inFlight.shift();
+    this.detachAbort(entry);
+    this.inFlightEstimatedBytes -= entry.task.estimatedPeakBytes;
+    if (slot.inFlight.length === 0) {
+      this.activeWorkers--;
+    }
     const accepted = this.options.acceptRegistrations?.(result) ?? true;
     for (const directory of entry.task.registrations ?? []) {
       const existing = slot.directories.has(directory.key);
@@ -334,35 +403,53 @@ export class AssetWorkerPool {
       if (accepted && (existing || !this.options.retainRegistration || release)) {
         slot.directories.delete(directory.key);
         slot.directories.set(directory.key, directory.bytes);
-        if (release) slot.directoryCredits.set(directory.key, release);
+        if (release) {
+          slot.directoryCredits.set(directory.key, release);
+        }
+      } else if (slot.inFlight.length > 0) {
+        // A queued task may still read this directory; forget it after the last one.
+        slot.forgotten.add(directory.key);
       } else {
         this.releaseDirectory(slot, directory.key);
         slot.worker.postMessage({ forget: directory.key });
       }
     }
-    for (const key of slot.forgotten) {
-      this.releaseDirectory(slot, key);
-      slot.worker.postMessage({ forget: key });
+    if (slot.inFlight.length === 0) {
+      for (const key of slot.forgotten) {
+        this.releaseDirectory(slot, key);
+        slot.worker.postMessage({ forget: key });
+      }
+      slot.forgotten.clear();
+      this.trimDirectories(slot, this.options.maxRegistrationBytes ?? 0);
     }
-    slot.forgotten.clear();
-    this.trimDirectories(
-      slot,
-      this.options.registrationPressure?.() ? 0 : (this.options.maxRegistrationBytes ?? 0),
-    );
-    if (entry.task.retireWorker) this.removeWorker(slot, true);
+    // A credit waiter short on total bytes reclaims what it lacks, oldest first,
+    // instead of every directory this Worker holds.
+    const shortfall = this.options.registrationShortfall?.() ?? 0;
+    if (shortfall > 0) {
+      this.reclaimIdleDirectories(shortfall);
+    }
+    if (entry.task.retireWorker) {
+      this.abandon(slot, new Error("Asset codec Worker retired with queued tasks"));
+      this.removeWorker(slot, true);
+    }
     this.consecutiveWorkerFailures = 0;
-    if (typeof result === "object" && result !== null) successfulResults.add(result);
-    for (const item of resultItems) successfulResults.add(item);
-    entry.resolve(result);
+    if (record.cancelled) {
+      this.options.discardResult?.(result);
+    } else {
+      if (typeof result === "object" && result !== null) {
+        successfulResults.add(result);
+      }
+      for (const item of resultItems) {
+        successfulResults.add(item);
+      }
+      entry.resolve(result);
+    }
     this.pump();
   }
 
   private failWorker(slot: WorkerSlot, error: Error): void {
-    const entry = slot.entry;
-    if (entry !== null) {
-      this.release(slot);
-      entry.reject(error);
-    }
+    // Every task posted to this Worker transferred its inputs; none can be retried here.
+    this.abandon(slot, error);
     this.workerFailures++;
     this.consecutiveWorkerFailures++;
     this.removeWorker(slot, true);
@@ -383,22 +470,38 @@ export class AssetWorkerPool {
         return;
       }
     }
-    const slot = this.workers.find((candidate) => candidate.entry === entry);
-    if (slot === undefined) return;
-    this.release(slot);
-    entry.reject(abortError());
-    this.removeWorker(slot, true);
-    this.pump();
+    for (const slot of this.workers) {
+      const record = slot.inFlight.find((candidate) => candidate.entry === entry);
+      if (record === undefined || record.cancelled) {
+        continue;
+      }
+      this.detachAbort(entry);
+      record.cancelled = true;
+      entry.reject(abortError());
+      // With a live task queued alongside, let this one finish and discard its
+      // receipt; otherwise stop the Worker as before.
+      if (slot.inFlight.every((candidate) => candidate.cancelled)) {
+        this.abandon(slot, null);
+        this.removeWorker(slot, true);
+        this.pump();
+      }
+      return;
+    }
   }
 
-  private release(slot: WorkerSlot): void {
-    const entry = slot.entry;
-    if (entry === null) return;
-    this.detachAbort(entry);
-    this.activeWorkers--;
-    this.inFlightEstimatedBytes -= entry.task.estimatedPeakBytes;
-    slot.entry = null;
-    slot.busy = false;
+  /** Drops every posted task of a Worker; live ones reject with `error` (null: already rejected). */
+  private abandon(slot: WorkerSlot, error: unknown): void {
+    const records = slot.inFlight.splice(0);
+    for (const record of records) {
+      this.detachAbort(record.entry);
+      this.inFlightEstimatedBytes -= record.entry.task.estimatedPeakBytes;
+      if (!record.cancelled && error !== null) {
+        record.entry.reject(error);
+      }
+    }
+    if (records.length > 0) {
+      this.activeWorkers--;
+    }
   }
 
   private detachAbort(entry: QueueEntry<any, any>): void {
@@ -415,16 +518,20 @@ export class AssetWorkerPool {
     slot.directories.clear();
   }
 
-  private takeAdmissible(): QueueEntry<any, any> | null {
+  private takeAdmissible(accept?: (task: AssetWorkerTask<any>) => boolean): QueueEntry<any, any> | null {
     for (const queue of this.queues) {
       const entry = queue[0];
-      if (entry === undefined) continue;
+      if (entry === undefined) {
+        continue;
+      }
+      // Never let a lower priority overtake a head that cannot be pipelined.
+      if (accept !== undefined && !accept(entry.task)) {
+        return null;
+      }
       const available =
         this.options.maxInFlightEstimatedBytes - this.inFlightEstimatedBytes - entry.task.estimatedPeakBytes;
       if (available >= 0 && this.registeredBytes() > available) {
-        for (const slot of this.workers) {
-          if (!slot.busy) this.trimDirectories(slot, 0);
-        }
+        this.reclaimIdleDirectories(this.registeredBytes() - available);
       }
       if (
         this.inFlightEstimatedBytes + this.registeredBytes() + entry.task.estimatedPeakBytes <=
@@ -460,13 +567,42 @@ export class AssetWorkerPool {
   }
 
   private trimDirectories(slot: WorkerSlot, maximum: number): void {
-    let bytes = 0;
-    for (const value of slot.directories.values()) bytes += value;
+    let bytes = this.directoryBytes(slot);
     for (const [key, value] of slot.directories) {
-      if (bytes <= maximum) break;
+      if (bytes <= maximum) {
+        break;
+      }
       this.releaseDirectory(slot, key);
       slot.worker.postMessage({ forget: key });
+      this.registrationEvictions++;
       bytes -= value;
+    }
+  }
+
+  /** Round-robin over idle Workers, each dropping its least recently used directory. */
+  private reclaimIdleDirectories(bytes: number): void {
+    let freed = 0;
+    let progress = true;
+    while (freed < bytes && progress) {
+      progress = false;
+      for (const slot of this.workers) {
+        if (freed >= bytes) {
+          break;
+        }
+        if (slot.inFlight.length !== 0) {
+          continue;
+        }
+        const oldest = slot.directories.entries().next();
+        if (oldest.done) {
+          continue;
+        }
+        const [key, value] = oldest.value;
+        this.releaseDirectory(slot, key);
+        slot.worker.postMessage({ forget: key });
+        this.registrationEvictions++;
+        freed += value;
+        progress = true;
+      }
     }
   }
 

@@ -15,6 +15,8 @@ export interface ResidentClusterPage {
    * Per-cluster topology records start with aliasCount and index word count. */
   readonly topology: Uint32Array<ArrayBuffer>;
   readonly groupFirstCluster: Uint32Array<ArrayBuffer>;
+  /** True when topology holds provoking aliases; that variant serves every device. */
+  readonly provoking: boolean;
 }
 
 /** CPU/Worker ready credit includes descriptors and the donor's exact V+T alias
@@ -113,5 +115,5 @@ export async function prepareResidentClusterPage(
       }
     }
   }
-  return Object.freeze({ rows, groupFirstCluster, topology: Uint32Array.from(topology) });
+  return Object.freeze({ rows, groupFirstCluster, topology: Uint32Array.from(topology), provoking });
 }

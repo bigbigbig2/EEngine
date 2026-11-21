@@ -104,6 +104,9 @@ export class ResidentClusterHeap {
       this.#lastFailure = this.#descriptors.availableNodes < 2 ? "descriptor-nodes" : "descriptors";
       return undefined;
     }
+    if (provoking && !page.provoking) {
+      throw new Error("Resident draw page lacks provoking topology for this device");
+    }
     const topology =
       provoking && page.topology.length ? this.#topology.allocate(page.topology.length) : undefined;
     if (provoking && !topology) {

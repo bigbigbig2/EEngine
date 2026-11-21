@@ -1,9 +1,9 @@
 import { decodeVertexFormatV4, geometryVertexPayloadBytes } from "../GeometryAbiV4.js";
 import {
   decodeGroupHeaderV4,
-  decodeMeshletHeaderV4,
   OEGPACK_V4_PAGE_BYTES,
-  OEGPACK_V4_MESHLET_HEADER_BYTES
+  OEGPACK_V4_MESHLET_HEADER_BYTES,
+  OEGPACK_V4_MESHLET_LAYOUT as M
 } from "../GeometryAbiV4.js";
 import { decodeGeometryProductPageRecordV1, type GeometryProductDescriptorV1 } from "./GeometryProductV1.js";
 import { geometryProductWorkload } from "./GeometryProductWorkload.js";
@@ -20,8 +20,6 @@ import {
 export { geometryQueryContentHash } from "./GeometryQueryProduct.js";
 
 const preparedPages = new WeakMap<GeometryPageProductV1, ProductResidentPage>();
-/** Typed-array position reads match DataView little-endian reads only on LE hosts. */
-const LITTLE_ENDIAN = new Uint8Array(new Uint32Array([1]).buffer)[0] === 1;
 const pageCredits = new WeakMap<GeometryPageProductV1, () => void>();
 const drawPages = new WeakMap<ArrayBuffer, Map<boolean, Promise<ResidentClusterPage>>>();
 
@@ -95,14 +93,18 @@ export interface ProductResidentPage {
   readonly refineEdges: Uint32Array;
 }
 
-/** Validate compact geometry before publication, without expanding attributes.
+/** Validate compact geometry layout before publication, without expanding attributes.
+ * Vertex values are trusted from the cook's page validation (see the meshlet loop).
  * Startup admission and runtime streaming share this single numeric owner. */
 export function prepareProductResidentAttributes(
   descriptor: GeometryProductDescriptorV1,
   pageId: number,
   bytes: ArrayBuffer,
-  queryBytes?: ArrayBuffer
+  queryBytes?: ArrayBuffer,
+  /** Diagnostic: receives the setup time (directories, cached indices, query page). */
+  timing?: { setupMs: number; indexMs: number }
 ): ProductResidentPage {
+  const setupStarted = timing ? performance.now() : 0;
   const page = new DataView(bytes);
   const directory = new DataView(
     descriptor.groupDirectory.buffer,
@@ -120,8 +122,13 @@ export function prepareProductResidentAttributes(
   const rawPayloadBytes = geometryPagePayloadBytes(descriptor, pageId);
   let triangleCount = 0;
   const pageRecord = decodeGeometryProductPageRecordV1(descriptor, pageId);
+  const indexStarted = timing ? performance.now() : 0;
+  // Whole-Product scans, cached per descriptor object.
   const workload = geometryProductWorkload(descriptor);
   const index = geometryControlIndex(descriptor);
+  if (timing) {
+    timing.indexMs = performance.now() - indexStarted;
+  }
   const query = index.view;
   const queryPage =
     queryBytes === undefined ? undefined : decodeGeometryQueryPage(descriptor, pageId, queryBytes);
@@ -130,12 +137,9 @@ export function prepareProductResidentAttributes(
   let queryCursor = 0;
   const groupBounds = new Float32Array(pageRecord.groupCount * 6);
   const refineEdges: number[] = [];
-  const pageBytes = new Uint8Array(bytes);
-  // Per-axis tightest enclosing bound of meshlet, group and query graph. A
-  // NaN bound never rejected a coordinate before (comparisons were false), so
-  // it is skipped here; every finite bound still applies.
-  const low = new Float64Array(3);
-  const high = new Float64Array(3);
+  if (timing) {
+    timing.setupMs = performance.now() - setupStarted;
+  }
   for (let group = pageRecord.firstGroup; group < pageRecord.firstGroup + pageRecord.groupCount; group++) {
     const offset = directory.getUint32(group * 16 + 4, true);
     const payload = directory.getUint32(group * 16 + 8, true);
@@ -167,24 +171,24 @@ export function prepareProductResidentAttributes(
       groupBounds[localGroup * 6 + 3 + axis] = boundsMax[axis]!;
     }
     const format = decodeVertexFormatV4(formats, header.vertexFormatId * 16);
-    const mask = format.attributeMask;
-    const hasUv0 = (mask & 8) !== 0,
-      hasUv1 = (mask & 16) !== 0;
     for (let local = 0; local < header.meshletCount; local++) {
-      const meshlet = decodeMeshletHeaderV4(
-        page,
-        offset + header.meshletHeaderOffset + local * OEGPACK_V4_MESHLET_HEADER_BYTES
-      );
+      // Fields are read in place: no header object or bound arrays per meshlet.
+      const at = offset + header.meshletHeaderOffset + local * OEGPACK_V4_MESHLET_HEADER_BYTES;
+      const vertexCount = page.getUint8(at + M.vertexCount);
+      const meshletTriangles = page.getUint8(at + M.triangleCount);
+      const vertexByteOffset = page.getUint32(at + M.vertexByteOffset, true);
+      const triangleByteOffset = page.getUint32(at + M.triangleByteOffset, true);
+      const refineGroupId = page.getUint32(at + M.refineGroupId, true);
       if (
-        meshlet.vertexCount < 1 ||
-        meshlet.vertexCount > 128 ||
-        meshlet.triangleCount < 1 ||
-        meshlet.triangleCount > 128 ||
-        meshlet.vertexByteOffset < header.vertexDataOffset ||
-        ((offset + meshlet.vertexByteOffset) & 3) !== 0 ||
-        meshlet.vertexByteOffset + geometryVertexPayloadBytes(meshlet.vertexCount, format) > payload ||
-        meshlet.triangleByteOffset < header.triangleDataOffset ||
-        meshlet.triangleByteOffset + meshlet.triangleCount * 3 > header.vertexDataOffset
+        vertexCount < 1 ||
+        vertexCount > 128 ||
+        meshletTriangles < 1 ||
+        meshletTriangles > 128 ||
+        vertexByteOffset < header.vertexDataOffset ||
+        ((offset + vertexByteOffset) & 3) !== 0 ||
+        vertexByteOffset + geometryVertexPayloadBytes(vertexCount, format) > payload ||
+        triangleByteOffset < header.triangleDataOffset ||
+        triangleByteOffset + meshletTriangles * 3 > header.vertexDataOffset
       ) {
         throw new RangeError("Product resident meshlet layout is invalid");
       }
@@ -196,19 +200,19 @@ export function prepareProductResidentAttributes(
         query.getUint32(graphAt + 12, true) !== header.meshletCount ||
         query.getUint32(graphAt + 16, true) !== header.vertexFormatId ||
         query.getUint32(graphAt + 20, true) !== header.lodLevel ||
-        (packed & 65535) !== meshlet.triangleCount ||
-        packed >>> 16 !== meshlet.vertexCount ||
-        query.getUint32(index.clusters + cluster * 16, true) !== meshlet.refineGroupId ||
+        (packed & 65535) !== meshletTriangles ||
+        packed >>> 16 !== vertexCount ||
+        query.getUint32(index.clusters + cluster * 16, true) !== refineGroupId ||
         (queryPage !== undefined &&
           (queryCursor >= queryPage.clusterCount ||
             queryPage.view.getUint32(64 + queryCursor * 20, true) !== cluster))
       ) {
         throw new Error("Query graph, identity page and shared meshlet disagree");
       }
-      geometry?.setUint32(queryCursor * 32, meshlet.materialId, true);
+      geometry?.setUint32(queryCursor * 32, page.getUint32(at + M.materialId, true), true);
       for (let axis = 0; axis < 3; axis++) {
-        const low = meshlet.bboxMin[axis]!,
-          high = meshlet.bboxMax[axis]!;
+        const low = page.getFloat32(at + M.bboxMin + axis * 4, true),
+          high = page.getFloat32(at + M.bboxMax + axis * 4, true);
         if (
           !Number.isFinite(low) ||
           !Number.isFinite(high) ||
@@ -221,81 +225,18 @@ export function prepareProductResidentAttributes(
         geometry?.setFloat32(queryCursor * 32 + 16 + axis * 4, high, true);
       }
       queryCursor++;
-      triangleCount += meshlet.triangleCount;
+      triangleCount += meshletTriangles;
       // The refine id names the finer group this coarse meshlet simplifies, so
       // the pair is (fine group, this coarse group). Roots carry no refine id.
-      if (meshlet.refineGroupId !== 0xffffffff) {
-        refineEdges.push(meshlet.refineGroupId, group);
+      if (refineGroupId !== 0xffffffff) {
+        refineEdges.push(refineGroupId, group);
       }
-      const triStart = offset + meshlet.triangleByteOffset;
-      const triEnd = triStart + meshlet.triangleCount * 3;
-      const vCount = meshlet.vertexCount;
-      if (triEnd > pageBytes.length) {
-        throw new RangeError("Offset is outside the bounds of the DataView");
-      }
-      for (let corner = triStart; corner < triEnd; corner++) {
-        if (pageBytes[corner]! >= vCount) {
-          throw new RangeError("Product triangle references a missing resident vertex");
-        }
-      }
-      const vertexBase = offset + meshlet.vertexByteOffset;
-      for (let axis = 0; axis < 3; axis++) {
-        let lo = -Infinity;
-        let hi = Infinity;
-        for (const bound of [
-          meshlet.bboxMin[axis]!,
-          header.bboxMin[axis]!,
-          query.getFloat32(graphAt + 48 + axis * 4, true),
-        ]) {
-          if (bound > lo) {
-            lo = bound;
-          }
-        }
-        for (const bound of [
-          meshlet.bboxMax[axis]!,
-          header.bboxMax[axis]!,
-          query.getFloat32(graphAt + 60 + axis * 4, true),
-        ]) {
-          if (bound < hi) {
-            hi = bound;
-          }
-        }
-        low[axis] = lo;
-        high[axis] = hi;
-      }
-      // SoA positions: axis-major runs of vertexCount floats from a 4-aligned base.
-      const positions =
-        LITTLE_ENDIAN && vertexBase + vCount * 12 <= bytes.byteLength
-          ? new Float32Array(bytes, vertexBase, vCount * 3)
-          : undefined;
-      for (let vertex = 0; vertex < meshlet.vertexCount; vertex++) {
-        const at = vertexBase + vertex * 4;
-        for (let axis = 0; axis < 3; axis++) {
-          const coordinate = positions
-            ? positions[axis * vCount + vertex]!
-            : page.getFloat32(at + axis * vCount * 4, true);
-          if (!Number.isFinite(coordinate)) {
-            throw new RangeError("Product resident attributes contain nonfinite position values");
-          }
-          if (coordinate < low[axis]! || coordinate > high[axis]!) {
-            throw new RangeError("Product query/shared bounds do not contain decoded vertex");
-          }
-        }
-        // Half-float exponent 31 represents infinity or NaN. Integer normal,
-        // tangent and color encodings always decode to finite bounded values.
-        for (let set = 0; set < 2; set++) {
-          const present = set === 0 ? hasUv0 : hasUv1;
-          if (present) {
-            const uv = at + (set === 0 ? format.uv0Offset : format.uv1Offset) * meshlet.vertexCount;
-            if (
-              (page.getUint16(uv, true) & 0x7c00) === 0x7c00 ||
-              (page.getUint16(uv + 2, true) & 0x7c00) === 0x7c00
-            ) {
-              throw new RangeError("Product resident attributes contain nonfinite UV values");
-            }
-          }
-        }
-      }
+      // Local indices and vertex values are not rescanned here. Every page that
+      // reaches this point is content-authenticated (encoded block SHA-256 against
+      // the Product directory, or a decoded SHA-256), and those exact bytes passed
+      // the cook's ValidateOegPackV4File: local indices below vertexCount, finite
+      // positions inside meshlet, group and query bounds, finite half-float UVs.
+      // validateDecodedPage still bounds every local index on the decode path.
     }
   }
   if (pageRecord.groupCount === 0) {

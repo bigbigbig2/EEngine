@@ -24,6 +24,7 @@ import {
   type CookedGeometryRegistration,
   type CookedTaskHeader,
 } from "./CookedAssetProtocol.js";
+import type { GeometryForwardedIndices } from "../geometry-product/GeometryForwardedIndices.js";
 import type { CookedGeometryBatch, CookedGeometryBatchResult } from "./CookedAssetProtocol.js";
 import { loadAssetBatch } from "../AssetLoadBatch.js";
 import {
@@ -184,6 +185,8 @@ export class CookedAssetPreparation {
   #encodedBytes = 0;
   #ioMs = 0;
   #busyMs = 0;
+  /** Undefined until a renderer declares its device: the provoking variant serves all. */
+  #provokingRequired: boolean | undefined;
   #ranges = 0;
   #geometryFetchedBytes = 0;
   #geometryHttpRanges = 0;
@@ -243,7 +246,7 @@ export class CookedAssetPreparation {
     // latency; encoded/ready byte credit still bounds prefetch memory. A moved
     // camera refills thousands of one-page reads across hundreds of Products,
     // which saturated 16 lanes, 16 MiB encoded and 64 MiB ready together.
-    const maxRanges = options.maxConcurrentRanges ?? 32;
+    const maxRanges = options.maxConcurrentRanges ?? 64;
     const maxWorkers =
       // A geometry task holds its Worker through its own range fetch, so with
       // fast decode the pool is fetch-latency bound: more slots, more overlap.
@@ -280,14 +283,16 @@ export class CookedAssetPreparation {
         encoded: options.maxEncodedBytes ?? DEFAULT_ENCODED_CREDIT,
         ready: DEFAULT_READY_CREDIT,
       },
-      () => this.#pool.releaseIdleRegistrations(),
+      (bytes) => this.#pool.releaseIdleRegistrations(bytes),
     );
     this.#pool = new AssetWorkerPool({
       maxWorkers,
       maxInFlightEstimatedBytes: taskBytes,
       maxRegistrationBytes: Math.min(64 * MiB, Math.floor(taskBytes / maxWorkers / 2)),
+      // Geometry batches queue one deep per Worker (the Worker runs them in order).
+      pipelineDepth: 2,
       retainRegistration: (bytes) => this.#credit.tryAcquireTotal(bytes),
-      registrationPressure: () => this.#credit.evidence().waiting > 0,
+      registrationShortfall: () => this.#credit.totalShortfall(),
       acceptRegistrations: (result) => {
         const batch = result as CookedGeometryBatchResult;
         return batch.kind === "geometry-batch" && batch.results.every((entry) => entry.ok);
@@ -342,6 +347,14 @@ export class CookedAssetPreparation {
           return new Worker(new URL("./workers/cooked-asset-worker.js", import.meta.url), { type: "module" });
         }),
     });
+  }
+
+  /**
+   * A renderer declares whether its device needs provoking topology (no
+   * primitive-index). Once any device needs it, Workers keep deriving it.
+   */
+  declareResidentDrawDevice(provoking: boolean): void {
+    this.#provokingRequired = (this.#provokingRequired ?? false) || provoking;
   }
 
   /** Parse/verify packed metadata and derive all shared CPU directories off the
@@ -1784,6 +1797,7 @@ export class CookedAssetPreparation {
           version: COOKED_GEOMETRY_PROTOCOL_VERSION,
           kind: "geometry-batch",
           tasks: batch.map((entry) => entry.task),
+          drawProvoking: this.#provokingRequired ?? true,
           inputs,
         },
         registrations: [
@@ -1804,6 +1818,7 @@ export class CookedAssetPreparation {
                       url: value.url,
                       init: value.init,
                       verifyPageSha256: value.verifyPageSha256,
+                      derived: forwardedIndices(value.descriptor),
                     },
                   },
                 ] as const,
@@ -1815,6 +1830,7 @@ export class CookedAssetPreparation {
         estimatedPeakBytes: batch.reduce((sum, entry) => sum + entry.bytes, 0),
         priority,
         signal: abort.signal,
+        pipelined: true,
       });
       if (result.kind !== "geometry-batch" || result.results.length !== batch.length) {
         throw new Error("Geometry batch receipt domain mismatch");
@@ -1925,6 +1941,16 @@ function geometryReadyLease(
     },
     cancel,
   };
+}
+
+/**
+ * The control index and workload the metadata Worker derived for this exact
+ * descriptor object, as imported from its receipt. Absent: the geometry Worker
+ * derives them itself.
+ */
+function forwardedIndices(descriptor: GeometryProductDescriptorV1): GeometryForwardedIndices | undefined {
+  const analysis = preparedGeometryAnalysis(descriptor);
+  return analysis ? { control: analysis.control, workload: analysis.workload } : undefined;
 }
 
 let shared: CookedAssetPreparation | undefined;
