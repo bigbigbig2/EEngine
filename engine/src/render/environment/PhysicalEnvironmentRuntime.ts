@@ -172,6 +172,10 @@ export class PhysicalEnvironmentRuntime {
       snapshot.skyLuminanceScale,
       0,
       0,
+      0,
+      snapshot.skyIblScale ?? 1,
+      0,
+      0,
       0
     ]).buffer;
     const flags = new Uint32Array(this.pendingParameters);
@@ -321,6 +325,7 @@ function sameEnvironment(
     active.lutGeneration === next.lutGeneration &&
     active.worldToUnit === next.worldToUnit &&
     active.skyLuminanceScale === next.skyLuminanceScale &&
+    (active.skyIblScale ?? 1) === (next.skyIblScale ?? 1) &&
     active.lightingDiagnostic === next.lightingDiagnostic &&
     active.aerialPerspectiveEnabled === next.aerialPerspectiveEnabled &&
     active.sunDirectionWorld.every((value, index) => value === next.sunDirectionWorld[index]) &&

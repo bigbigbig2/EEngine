@@ -383,7 +383,7 @@ export class PhysicalSkyIblResources {
     }
     const probeData = new Float32Array([
       ...snapshot.sunDirectionWorld,
-      snapshot.skyLuminanceScale,
+      snapshot.skyLuminanceScale * (snapshot.skyIblScale ?? 1),
       ...cameraPosition,
       snapshot.worldToUnit,
       0,
@@ -597,7 +597,7 @@ export class PhysicalSkyIblResources {
       snapshot.sunDirectionWorld,
       snapshot.sunIrradiance,
       snapshot.solarEnabled,
-      snapshot.skyLuminanceScale,
+      snapshot.skyLuminanceScale * (snapshot.skyIblScale ?? 1),
       snapshot.worldToUnit
     ]);
     const old = this.scopes.get(scope);
@@ -765,7 +765,7 @@ export class PhysicalSkyIblResources {
 
     const probeData = new Float32Array([
       ...snapshot.sunDirectionWorld,
-      snapshot.skyLuminanceScale,
+      snapshot.skyLuminanceScale * (snapshot.skyIblScale ?? 1),
       ...cameraPosition,
       snapshot.worldToUnit,
       0,
@@ -890,7 +890,7 @@ export class PhysicalSkyIblResources {
     if (stage === 0 || stage === 1) {
       const probeData = new Float32Array([
         ...snapshot.sunDirectionWorld,
-        snapshot.skyLuminanceScale,
+        snapshot.skyLuminanceScale * (snapshot.skyIblScale ?? 1),
         ...cameraPosition,
         snapshot.worldToUnit,
         0,

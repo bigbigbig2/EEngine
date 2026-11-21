@@ -143,7 +143,8 @@ test("native physical sun binds its parameters and consumes the published half L
   ]);
   const layout = nativeSurfacePhysicalSunLayoutEntries();
   assert.equal(layout[0].buffer.type, "uniform");
-  assert.equal(layout[0].buffer.minBindingSize, 48);
+  // 64 bytes: word 12 carries the surface sky-light scale (sky IBL + GI sky rays).
+  assert.equal(layout[0].buffer.minBindingSize, 64);
   assert.equal(layout.length, 1);
 });
 

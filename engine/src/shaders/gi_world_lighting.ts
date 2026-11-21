@@ -85,7 +85,9 @@ var atmosphere_sampler: sampler;
   var value = atmosphere_sky(planet, direction, normalize(atmosphere.sun_direction_world),
     transmittance, scattering, higher_order, atmosphere_sampler) * atmosphere.sky_luminance_scale;
   ${cloudSky}
-  return value;`
+  // Surface sky-light scale, shared with the baked sky IBL so both GI sky rays
+  // and the IBL fallback see the same sky energy (the visible sky is unscaled).
+  return value * atmosphere.sky_ibl_scale;`
     : "return sample_native_environment_mip(environment_map, direction, 0u);";
   return /* wgsl */ `
 ${NATIVE_ENVIRONMENT_SAMPLE_WGSL}
