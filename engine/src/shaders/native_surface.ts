@@ -102,14 +102,35 @@ const NATIVE_GI_DIFFUSE_WGSL = /* wgsl */ `
 @group(1) @binding(18) var native_gi_visibility: texture_2d<f32>;
 
 // Cosine-weighted sky visibility of the GI screen probes (W6 R2); 1 when GI has
-// no estimate (neutral texture, world fallback, sky pixels).
-fn native_gi_sky_visibility(pixel: vec2u) -> f32 {
+// no estimate (neutral texture, world fallback, sky pixels). A half-extent
+// texel is chosen by the same depth match as D (its a = view depth), so a thin
+// edge pixel never inherits a sky / background texel's unoccluded 1.
+fn native_gi_sky_visibility(pixel: vec2u, view_depth: f32) -> f32 {
   let size = vec2i(textureDimensions(native_gi_visibility));
   if (size.x <= 1) {
     return 1.0;
   }
-  let shift = select(1u, 0u, u32(size.x) >= settings.dimensions.x);
-  return textureLoad(native_gi_visibility, min(vec2i(pixel >> vec2u(shift)), size - vec2i(1)), 0).r;
+  if (u32(size.x) >= settings.dimensions.x) {
+    return textureLoad(native_gi_visibility, min(vec2i(pixel), size - vec2i(1)), 0).r;
+  }
+  let base = vec2i(floor((vec2f(pixel) + 0.5) * 0.5 - 0.5));
+  var best = textureLoad(native_gi_visibility, min(vec2i(pixel >> vec2u(1u)), size - vec2i(1)), 0).r;
+  var best_error = 3.0e38;
+  for (var y = 0; y <= 1; y++) {
+    for (var x = 0; x <= 1; x++) {
+      let at = clamp(base + vec2i(x, y), vec2i(0), size - vec2i(1));
+      let depth = textureLoad(native_gi_diffuse, at, 0).a;
+      if (depth <= 0.0) {
+        continue;
+      }
+      let relative = abs(depth - view_depth) / max(view_depth, 1e-3);
+      if (relative < best_error) {
+        best_error = relative;
+        best = textureLoad(native_gi_visibility, at, 0).r;
+      }
+    }
+  }
+  return best;
 }
 
 // GI history rejection (W6 R3) as TAA reactivity: 0.5 lets TAA follow D where
@@ -141,7 +162,10 @@ fn native_gi_irradiance(pixel: vec2u, view_depth: f32) -> vec4f {
   }
   if (u32(size.x) >= settings.dimensions.x) {
     let texel = textureLoad(native_gi_diffuse, min(vec2i(pixel), size - vec2i(1)), 0);
-    return select(vec4f(0.0), vec4f(texel.rgb, 1.0), texel.a > 0.0);
+    if (texel.a > 0.0) {
+      return vec4f(texel.rgb, 1.0);
+    }
+    return native_gi_widened(vec2i(pixel), view_depth, size);
   }
   let grid = (vec2f(pixel) + 0.5) * 0.5 - 0.5;
   let base = vec2i(floor(grid));
@@ -169,9 +193,34 @@ fn native_gi_irradiance(pixel: vec2u, view_depth: f32) -> vec4f {
   }
   // Depth discontinuity: nearest-depth texel (a = 0 only when none is valid).
   if (total < 1e-4) {
-    return nearest;
+    if (nearest.a > 0.0) {
+      return nearest;
+    }
+    // Last-resort widening before the unoccluded sky-IBL fallback: like the
+    // per-ray screen -> world -> sky hierarchy, a pixel keeps GI from a nearby
+    // same-depth texel (4x4) rather than dropping to unshadowed sky light.
+    return native_gi_widened(base, view_depth, size);
   }
   return vec4f(sum / total, 1.0);
+}
+
+fn native_gi_widened(base: vec2i, view_depth: f32, size: vec2i) -> vec4f {
+  var best = vec4f(0.0);
+  var best_error = 0.1;
+  for (var y = -1; y <= 2; y++) {
+    for (var x = -1; x <= 2; x++) {
+      let texel = textureLoad(native_gi_diffuse, clamp(base + vec2i(x, y), vec2i(0), size - vec2i(1)), 0);
+      if (texel.a <= 0.0) {
+        continue;
+      }
+      let relative = abs(texel.a - view_depth) / max(view_depth, 1e-3);
+      if (relative < best_error) {
+        best_error = relative;
+        best = vec4f(texel.rgb, 1.0);
+      }
+    }
+  }
+  return best;
 }
 `;
 const SURFACE_GRAPHS = new WeakMap<CompiledAppearanceGraph, Map<string, CompiledAppearanceGraph>>();
@@ -599,7 +648,7 @@ fn native_environment(material: StandardMaterial, normal: vec3f, direction: vec3
       : ""
   }
   let irradiance = sample_native_environment_atlas_mip(environment_diffuse, environment_sampler, diffuse_direction, 0u);
-  ${gi ? "let gi = native_gi_irradiance(pixel, view_depth);\n  let gi_sky = native_gi_sky_visibility(pixel);" : ""}
+  ${gi ? "let gi = native_gi_irradiance(pixel, view_depth);\n  let gi_sky = native_gi_sky_visibility(pixel, view_depth);" : ""}
   let reflection = reflect(-direction, normal);
   let environment_radiance = sample_native_environment_atlas(environment_specular, environment_sampler, reflection, material.roughness);
   let radiance = ${gi ? "native_gi_specular(environment_radiance, gi, gi_sky, saturate(dot(normal, direction)), material.roughness)" : "environment_radiance"};
@@ -628,8 +677,11 @@ fn native_environment(material: StandardMaterial, normal: vec3f, direction: vec3
   }
   ${
     gi
-      ? // D x albedo x material visibility; an unsupported texel keeps diffuse IBL.
-        "let diffuse = select(irradiance * material.diffuse * RECIPROCAL_PI * diffuse_ao, gi.rgb * material.diffuse * occlusion.material_visibility, gi.a > 0.0);"
+      ? // D x albedo x material visibility x weighted screen contact AO (short-
+        // range occlusion below the GI voxel scale); an unsupported texel keeps
+        // diffuse IBL. Screen AO only: material visibility is already applied.
+        `let gi_contact = mix(vec3f(1.0), native_diffuse_multi_bounce(occlusion.screen_visibility, material.diffuse), saturate(bitcast<f32>(settings.source_payload.y)));
+  let diffuse = select(irradiance * material.diffuse * RECIPROCAL_PI * diffuse_ao, gi.rgb * material.diffuse * occlusion.material_visibility * gi_contact, gi.a > 0.0);`
       : "let diffuse = irradiance * material.diffuse * RECIPROCAL_PI * diffuse_ao;"
   }
   let specular = radiance * environment_dfg_single_scatter(dfg, material.specularF0) * base_specular_ao;

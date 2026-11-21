@@ -159,6 +159,11 @@ export class GiRenderer {
     return this.settings.profile;
   }
 
+  /** Shading-only screen-AO weight on GI diffuse, read by Native Surface each frame. */
+  get contactOcclusion(): number {
+    return this.settings.contactOcclusion;
+  }
+
   /** A profile change rebuilds the world and View owners at the next frame. */
   applySettings(settings: GlobalIlluminationSettings, fence: Promise<void>): void {
     if (settings.profile === this.settings.profile) {

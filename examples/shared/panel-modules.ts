@@ -60,7 +60,10 @@ export const EFFECT_FIELDS = {
     ["metersPerWorldUnit", "米 / 世界单位", { min: 0.000001 }],
     ["temporalStability", "历史稳定性", { min: 0, max: 1, step: 0.05 }]
   ],
-  gi: [["profile", "档位", { options: { 性能: "performance", 质量: "quality" } }]]
+  gi: [
+    ["profile", "档位", { options: { 性能: "performance", 质量: "quality" } }],
+    ["contactOcclusion", "接触 AO 权重（XeGTAO→GI）", { min: 0, max: 1, step: 0.05 }]
+  ]
 } as const;
 
 export const MODULE_LEGACY_KEYS: Record<EffectModule, Record<string, string[]>> = {
@@ -236,7 +239,11 @@ export function mountEffectModules(
           !renderer() || (property === "lightSize" && renderer()?.vsmSettings.filterMode !== "soft-pcss")
       });
     }
-    if (module === "gi") panel.note(folder, "方案 S：稀疏体素世界 + 1/4 分摊屏幕 probe；性能档 D 为半分辨率。");
+    if (module === "gi")
+      panel.note(
+        folder,
+        "方案 S：稀疏体素世界 + 1/4 分摊屏幕 probe；性能档 D 为半分辨率。接触 AO 只补体素尺度以下的遮挡；XeGTAO 半径接近体素（~0.2–0.4 m）时可调到 1，半径大时会与 GI 自身遮挡重复变暗。"
+      );
     if (module === "vsm") {
       panel.action(folder, "重建阴影页", () => renderer()?.invalidateVsmPages());
       const legacy = panel.note(folder, "");

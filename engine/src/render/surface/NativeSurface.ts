@@ -62,6 +62,8 @@ export interface NativeSurfaceFrame {
   readonly frameIndex: number;
   /** Selected lobe only; reuses the existing view uniform, not a sidecar. */
   readonly lightingDiagnostic?: PhysicalLightingDiagnostic;
+  /** 0..1 screen-AO weight on GI diffuse (settings word 5); 0 or absent = none. */
+  readonly giContactOcclusion?: number;
   readonly cameraPosition: readonly [number, number, number];
   /** GPU radiometry product; COPY_SRC enables a 4-byte GPU copy into frame uniforms. */
   readonly preExposure: GPUBuffer;
@@ -538,6 +540,7 @@ export class NativeSurface {
       words[2] = Number(frame.background === undefined && state.bins.queue === null && state.routes.length > 0);
       words[3] = Number(frame.temporalActive ?? false);
       words[NATIVE_SURFACE_DEBUG_WORDS.borders] = Number(frame.diagnostic?.borders ?? false);
+      floats[5] = frame.giContactOcclusion ?? 0;
       words[NATIVE_SURFACE_DEBUG_WORDS.mode] = frame.diagnostic?.mode ?? 0;
       words[NATIVE_SURFACE_DEBUG_WORDS.source] = frame.diagnostic?.source ?? 0xffffffff;
       words[8] = frame.width;

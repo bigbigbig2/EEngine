@@ -77,8 +77,15 @@ test("GI D is one bilateral read without provenance or repeated pi/AO; unsupport
   assert.match(descriptor.source, /let gi = native_gi_irradiance\(pixel, view_depth\);/);
   assert.match(
     descriptor.source,
-    /select\(irradiance \* material.diffuse \* RECIPROCAL_PI \* diffuse_ao, gi.rgb \* material.diffuse \* occlusion.material_visibility, gi.a > 0.0\)/
+    /select\(irradiance \* material.diffuse \* RECIPROCAL_PI \* diffuse_ao, gi.rgb \* material.diffuse \* occlusion.material_visibility \* gi_contact, gi.a > 0.0\)/
   );
+  // Weighted screen contact AO on GI diffuse (screen visibility only, word 5).
+  assert.match(
+    descriptor.source,
+    /let gi_contact = mix\(vec3f\(1.0\), native_diffuse_multi_bounce\(occlusion.screen_visibility, material.diffuse\), saturate\(bitcast<f32>\(settings.source_payload.y\)\)\);/
+  );
+  // Last-resort widened search before the unoccluded IBL fallback.
+  assert.match(descriptor.source, /fn native_gi_widened\(base: vec2i, view_depth: f32, size: vec2i\) -> vec4f/);
   assert.match(descriptor.source, /fn native_gi_irradiance\(pixel: vec2u, view_depth: f32\) -> vec4f/);
   assert.doesNotMatch(descriptor.source, /scgi_|SCGI_|gi \* material.diffuse \* RECIPROCAL_PI/);
   assert.ok(descriptor.groups[1].some((entry) => entry.binding === 17 && entry.texture));

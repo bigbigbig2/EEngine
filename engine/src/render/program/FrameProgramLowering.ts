@@ -1197,6 +1197,7 @@ function compileSceneGraph(
         generationSource: frame.job.prepared.execution.refs,
         frameIndex: frame.frameIndex,
         lightingDiagnostic: frame.view.environment.scene.physical_environment.lightingDiagnostic,
+        giContactOcclusion: giField !== undefined ? (frame.gi?.owner.contactOcclusion ?? 0) : 0,
         cameraPosition: [
           frame.camera.worldMatrix[12]!,
           frame.camera.worldMatrix[13]!,
