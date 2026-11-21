@@ -141,3 +141,12 @@ S0 的耗时扫描开关 `--gi-trace-sweep`（`architecture-reconstruction/run.m
 - 快照令牌、帧内 pump 不做（理由见 gi-w6.md 决策记录）。
 - 模块检查：`gi-toggle`、`gi-screen-equivalence`、`gi-v3-screen-shaders`、`gi-v3-lighting`、`gi-sun-bounce`、`gi-light-change`（28–41 帧）、`check:quick`、`test:node` 通过。
 
+## 闭合 B 与 arcade 太阳回归（2026-11-21 09:20–10:40）
+
+- 闭合 B 结果见 gi-w6.md；回归：arcade 参考 1.16 → 1.76（太阳 1.55 → 2.24）。
+- 过程记录：一开始为归因又加载了 3 次 Sponza（每次导出一个旧提交），违反"W6 期间只跑闭合"的规则，跑完 2 次后被用户叫停，第 3 次（`125f8f32`）中止，工作区已恢复。之后只用这两份导出和闭合 B 的参考分析。
+- 分组（`.local/audit/sun-groups.mjs`）：arcade 朝 −x 的面太阳 1.07 → 2.77，占增量 70%；atrium 朝 −x 的面 1.42 → 2.40，占 72%；gallery 朝 +x 的面 1.34 → 1.40。CPU 读 Sponza glTF：卷绕与法线全部一致；x 方向的面落在 0.2 m 格子边界上的只有 0.4 m²；arcade / atrium 朝 −x 的样本里 67 / 224 个背后厚度 < 0.4 m。
+- 根因与修复：`direct` 对双面体素只在朝太阳一侧测 VSM，结果加到所有朝向太阳的面，第二轴面（在法线一侧）因此拿到背面的阳光。改为两侧分别测可见度。
+- 模块检查：`gi-quality` 封闭房间漏光 0.0157 / 0.0179 / 0.0224 / 0.0223 → 0.0008 / 0.0015 / 0.0035 / 0.0035，MASK、薄墙、开阔天空不变；`gi-sun-bounce` 不变；`gi-v3-lighting`、`gi-v3-world`、`gi-screen-equivalence` 通过。
+- `sky-audit.mjs`：probe 天空比例改为按重要性采样权重统计（未验证，闭合 C 看）。
+

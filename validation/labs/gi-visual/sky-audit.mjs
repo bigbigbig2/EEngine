@@ -264,6 +264,8 @@ fn audit(@builtin(global_invocation_id) id: vec3u) {
     let latest = -1;
     for (let k = 0; k < P; k++) if (f[k * 44 + 39] > 0) latest = Math.max(latest, f[k * 44 + 43]);
     const phase = [latest & 1, (latest >> 1) & 1];
+    // Drawn rays (direction, -weight) follow the per-ray results: rays[] is two halves.
+    const drawnOffset = rays.length / 8;
     const h = owner().world.world.capacity.settings.baseVoxelSize;
     const picked = [];
     for (let k = 0; k < P && picked.length < 100000; k++) {
@@ -272,10 +274,14 @@ fn audit(@builtin(global_invocation_id) id: vec3u) {
       const tx = k % cap.probeColumns, ty = Math.floor(k / cap.probeColumns);
       if ((tx - phase[0]) % 2 || (ty - phase[1]) % 2) continue;
       const slot = ((ty - phase[1]) / 2) * cap.activeColumns + (tx - phase[0]) / 2;
+      // Since W6 S4b the rays are importance sampled: rays[count + i].w holds -1/(36 pdf)
+      // (1 for the uniform strata). Classes are summed with that weight so the fractions
+      // keep the uniform hemisphere measure of the CPU march.
       const classes = {};
       for (let r = 0; r < RAYS; r++) {
         const c = Math.round(rays[(slot * RAYS + r) * 4 + 3]);
-        classes[c] = (classes[c] ?? 0) + 1;
+        const weight = c === 0 ? 1 : -rays[(drawnOffset + slot * RAYS + r) * 4 + 3];
+        classes[c] = (classes[c] ?? 0) + (Number.isFinite(weight) && weight > 0 ? weight : 0);
       }
       picked.push({ position: [f[o + 36], f[o + 37], f[o + 38]], depth: f[o + 39], n: [f[o + 40], f[o + 41], f[o + 42]],
         accumulatedV: f[o + 7], classes });
@@ -298,7 +304,7 @@ fn audit(@builtin(global_invocation_id) id: vec3u) {
     const total = { gpuSky: 0, screenHit: 0, worldVoxel: 0, n: 0, cpuNear: 0, cpuLift: 0, accumulatedV: 0, nearSelfHits: 0 };
     sample.forEach((p, i) => {
       const c = p.classes;
-      const n = RAYS - (c[0] ?? 0);
+      const n = Object.entries(c).reduce((sum, [k, v]) => sum + (k === "0" ? 0 : v), 0);
       total.n += n;
       total.gpuSky += (c[5] ?? 0) + (c[6] ?? 0);
       total.screenHit += (c[1] ?? 0) + (c[2] ?? 0) + (c[3] ?? 0);

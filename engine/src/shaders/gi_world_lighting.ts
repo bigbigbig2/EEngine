@@ -287,11 +287,19 @@ fn schedule(@builtin(global_invocation_id) id: vec3u) {
 }
 
 fn add_light(faces: ptr<function, array<vec3f, 6>>, normal_word: u32, direction: vec3f, color: vec3f) {
+  add_light_sided(faces, normal_word, direction, color, color);
+}
+
+// Light arriving with a separate visibility per side of the voxel surface: faces on
+// the back of a two-sided voxel take back, every other face front (W6 closure B).
+fn add_light_sided(faces: ptr<function, array<vec3f, 6>>, normal_word: u32, direction: vec3f,
+    front: vec3f, back: vec3f) {
   let normal = gi_normal_unpack(normal_word);
   if (!(dot(normal, direction) > 0.0) && !gi_normal_two_sided(normal_word)) {
     return;
   }
   for (var slot = 0u; slot < gi_world.capacity.w; slot++) {
+    let color = select(front, back, gi_world_face_is_back(normal_word, slot));
     (*faces)[slot] += color * (max(0.0, dot(gi_world_face_normal(normal_word, slot), direction)) / PI);
   }
 }
@@ -312,15 +320,26 @@ fn direct(@builtin(global_invocation_id) id: vec3u) {
     let direction = frame.sun_direction.xyz;
     var color = ${sunColor};
     ${sunClouds}
+    var back = color;
     if (frame.shadow.x != 0u && any(color > vec3f(0.0))) {
       var incident: GpuPrimitiveTypeTable;
       incident.direction = direction;
       incident.color = color;
-      let facing = select(normal, -normal, dot(normal, direction) < 0.0);
       // Resident page or the coarsest clip fallback; never a GPU-CPU decision.
-      color *= vsm_sample_directional(position + facing * surface.h * 0.75, facing, incident, vec2f(0.0));
+      if (gi_normal_two_sided(surface.normal_word)) {
+        // Each side of a two-sided voxel has its own sun visibility. One test on the
+        // sunward side lit the front's second-axis face too (performance layout keeps
+        // it on the normal's side), so the shadowed front of a thin wall or canopy
+        // read the sunlit back's light (Sponza arcade sun 2.2x, closure B).
+        back = color * vsm_sample_directional(position - normal * surface.h * 0.75, -normal, incident, vec2f(0.0));
+        color *= vsm_sample_directional(position + normal * surface.h * 0.75, normal, incident, vec2f(0.0));
+      } else {
+        let facing = select(normal, -normal, dot(normal, direction) < 0.0);
+        color *= vsm_sample_directional(position + facing * surface.h * 0.75, facing, incident, vec2f(0.0));
+        back = color;
+      }
     }
-    add_light(&faces, surface.normal_word, direction, color);
+    add_light_sided(&faces, surface.normal_word, direction, color, back);
   }
   if (frame.lights.x != 0u) {
     let mask = directional_lights_iteration_mask(&lights);
