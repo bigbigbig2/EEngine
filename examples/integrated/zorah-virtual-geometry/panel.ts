@@ -40,7 +40,7 @@ const sections: ControlSection[] = [
           { value: "base-color", label: "基础颜色" }
         ]
       },
-      { key: "sse", label: "细节误差 (px)", kind: "number", value: 2, min: 0.5, max: 16, step: 0.5 },
+      { key: "sse", label: "细节误差 (px)", kind: "number", value: 4, min: 0.5, max: 16, step: 0.5 },
       { key: "exposure", label: "曝光", kind: "number", value: 1, min: 0.1, max: 8, step: 0.1 },
       {
         key: "output-scale",
@@ -60,6 +60,6 @@ const sections: ControlSection[] = [
 
 export const PANEL = {
   title: "Zorah · Virtual Geometry",
-  subtitle: "16.27 亿源面 / 默认 1920×1080 · SSE 2 / 双方向光",
+  subtitle: "16.27 亿源面 / 默认 1920×1080 · SSE 4 / 双方向光",
   sections
 };

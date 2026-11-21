@@ -19,36 +19,35 @@ export interface GeometryReplacementCandidate extends GeometryResidencyBid {
   readonly keepScore: number;
 }
 
-/** Pressure reclaim for already unused pages only. One exact fit is required
- * first; active victims still spend exactly the original incoming bid. Amortize
- * the next ordinary publication/fence over a bounded ready-page working set,
- * rather than releasing a single unused page on every completion pump. */
-export function extendGeometryUnusedReclamation<T extends GeometryReplacementCandidate>(
-  exactPlan: readonly T[],
+/**
+ * Free-capacity headroom for a full pool. Selects only stale/no-use pages
+ * (category 0 and the zero-priority sentinel; a live predictive receipt has a
+ * nonzero bid) with the lowest keep score per byte, until `targetBytes` or
+ * `maxPages` is reached. It needs no paid exact plan and may run while earlier
+ * retirements are still pending: the caller subtracts pending bytes from the
+ * target, so pending capacity is never counted twice.
+ */
+export function selectGeometryUnusedHeadroom<T extends GeometryReplacementCandidate>(
   candidates: readonly T[],
   targetBytes: number,
-  targetPages: number
+  maxPages: number
 ): readonly T[] {
-  if (exactPlan.length === 0) {
-    return exactPlan;
+  if (targetBytes <= 0 || maxPages <= 0) {
+    return [];
   }
-  const selected = new Set(exactPlan);
-  const result = [...exactPlan];
-  let bytes = result.reduce((sum, page) => sum + page.bytes, 0);
-  if (bytes >= targetBytes || result.length >= targetPages) {
-    return result;
+  const unused: T[] = [];
+  for (const page of candidates) {
+    if (page.category === 0 && page.priority === 0) {
+      unused.push(page);
+    }
   }
-  // A live predictive receipt also has category zero, but a nonzero bid. Only
-  // the stale/no-use sentinel may enter this unpaid reclamation reserve.
-  const unused = candidates.filter(page => page.category === 0 && page.priority === 0 && !selected.has(page));
   unused.sort((left, right) => left.keepScore / left.bytes - right.keepScore / right.bytes ||
     left.productGeneration - right.productGeneration || left.pageId - right.pageId);
+  const result: T[] = [];
+  let bytes = 0;
   for (const page of unused) {
-    if (bytes >= targetBytes || result.length >= targetPages) {
+    if (bytes >= targetBytes || result.length >= maxPages) {
       break;
-    }
-    if (bytes + page.bytes > targetBytes) {
-      continue;
     }
     result.push(page);
     bytes += page.bytes;

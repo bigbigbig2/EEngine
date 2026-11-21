@@ -219,6 +219,10 @@ export interface VirtualGeometryResidencyEvidenceV1 {
   readonly refineInfluenceOverflowed: boolean;
   readonly totalPages: number;
   readonly evictedPages: number;
+  /** Retired pages that no GPU traversal ever reported as used (wasted reads). */
+  readonly retiredNeverUsedPages: number;
+  /** Resident pages not yet reported as used by any traversal. */
+  readonly residentNeverUsedPages: number;
   readonly uploadedBytes: number;
   readonly bankCount: number;
   readonly leaseCapacity: number;
@@ -392,6 +396,7 @@ export class VirtualGeometryResidency {
   readonly #preparedPages = new WeakMap<GeometryPageProductV1, ProductResidentPage>();
   readonly #pagePayloadBytes = new Map<number, number>();
   readonly #pageLastUsed = new Map<number, number>();
+  #retiredNeverUsed = 0;
   readonly #pageHistory = new Map<number, PageEvictionHistory>();
   readonly #residencyDirectory: GeometryResidencyDirectory;
   readonly #groupLocations = new Map<number, GeometryPageLocationV1 & { readonly byteOffset: number }>();
@@ -993,6 +998,9 @@ export class VirtualGeometryResidency {
               purpose?: GeometryPageReadPurpose
             ) => this.#source.readPages!(pageIds, signal, priority, purpose)
           }),
+      ...(this.#source.pageLocality === undefined
+        ? {}
+        : { pageLocality: (pageId: number) => this.#source.pageLocality!(pageId) }),
       release: () => undefined
     });
   }
@@ -1588,6 +1596,9 @@ export class VirtualGeometryResidency {
   replacementDependencyPages(pageId: number): readonly number[] {
     return this.#readiness.ancestorPages(pageId, true);
   }
+  refinementPages(pageId: number, depth: number, limit: number): readonly number[] {
+    return this.#readiness.descendantPages(pageId, depth, limit);
+  }
   groupAddress(groupId: number): (GeometryPageLocationV1 & { readonly byteOffset: number }) | undefined {
     if (this.#destroyed) throw new Error("VirtualGeometryResidency is destroyed");
     return this.#groupLocations.get(groupId);
@@ -1919,6 +1930,9 @@ export class VirtualGeometryResidency {
       void promise.catch(() => {});
       this.#retirementWaiters.set(pageId, { promise, resolve, reject });
       this.#releaseQueryPage(pageId);
+      if ((this.#pageLastUsed.get(pageId) ?? 0) === 0) {
+        this.#retiredNeverUsed++;
+      }
       this.#pageLastUsed.delete(pageId);
       const page = decodeGeometryProductPageRecordV1(this.#descriptor, pageId);
       for (let group = page.firstGroup; group < page.firstGroup + page.groupCount; group++)
@@ -2065,6 +2079,8 @@ export class VirtualGeometryResidency {
       refineInfluenceOverflowed: this.#refineInfluence.overflowed,
       totalPages: this.#descriptor.pageRecords.byteLength / GEOMETRY_PRODUCT_PAGE_RECORD_STRIDE,
       evictedPages: this.#evictedPages,
+      retiredNeverUsedPages: this.#retiredNeverUsed,
+      residentNeverUsedPages: [...this.#pageLastUsed.values()].reduce((count, frame) => count + Number(frame === 0), 0),
       uploadedBytes: this.#uploadedBytes,
       metadataBytes: this.#metadata === undefined ? 0 : this.#metadataLayout.byteLength,
       bankCount: 4,

@@ -1,27 +1,29 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { extendGeometryUnusedReclamation, geometryResidencyBid, planGeometryReplacement } from "../../.test-dist/gpu/GeometryResidencyPolicy.js";
+import { geometryResidencyBid, planGeometryReplacement, selectGeometryUnusedHeadroom } from "../../.test-dist/gpu/GeometryResidencyPolicy.js";
 import { OffsetAllocator } from "../../.test-dist/gpu/OffsetAllocator.js";
 
 const candidate = (pageId, priority, bytes = 32, category = 3) => ({
   pageId, priority, bytes, category, productGeneration: 1, keepScore: priority
 });
 
-test("unused pressure reclaim amortizes a fence without spending extra active bids or exceeding ready demand", () => {
+test("full-pool headroom reclaims only stale pages, bounded by target bytes and page count", () => {
   const paid = candidate(1, 20);
   const unused = Array.from({ length: 40 }, (_, i) => candidate(i + 2, 0, 32, 0));
   const active = candidate(50, 1, 32, 3);
   const predictive = candidate(51, 100, 32, 0);
   const pages = [paid, active, predictive, ...unused];
-  assert.deepEqual(extendGeometryUnusedReclamation([], pages, 256, 8), [], "no reclaim without a proven exact plan");
-  const result = extendGeometryUnusedReclamation([paid], pages, 256, 8);
-  assert.equal(result.length, 8, "eight ready pages can share one retirement fence");
-  assert.equal(result.filter(page => page.category > 0).length, 1, "only the original plan spends a live bid");
+  assert.deepEqual(selectGeometryUnusedHeadroom(pages, 0, 8), [], "no target means no reclaim");
+  assert.deepEqual(selectGeometryUnusedHeadroom(pages, -64, 8), [], "pending capacity above the target means no reclaim");
+  const result = selectGeometryUnusedHeadroom(pages, 256, 64);
+  assert.equal(result.length, 8, "the byte target bounds the reclaim");
+  assert.equal(result.filter(page => page.category > 0).length, 0, "headroom never spends a live bid");
   assert.equal(result.includes(predictive), false, "a live predictive page is not unused");
   assert.equal(new Set(result).size, result.length);
   assert.equal(result.reduce((sum, page) => sum + page.bytes, 0), 256);
-  assert.equal(extendGeometryUnusedReclamation([paid], pages, 256, 3).length, 3, "publication page bound remains effective");
-  assert.deepEqual(extendGeometryUnusedReclamation([paid], [paid, active], 256, 8), [paid]);
+  assert.equal(selectGeometryUnusedHeadroom(pages, 256, 3).length, 3, "the page bound remains effective");
+  assert.deepEqual(selectGeometryUnusedHeadroom([paid, active], 256, 8), [], "no stale page means no reclaim");
+  assert.equal(selectGeometryUnusedHeadroom(pages, 100000, 1000).length, 40, "the reclaim stops when stale pages run out");
 });
 
 test("one incoming bid pays for every victim and requires a complete variable-size fit", () => {

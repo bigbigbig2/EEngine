@@ -1,6 +1,6 @@
 import type { GPUCommandContext } from "../framegraph/GPUCommandContext.js";
 import type { BufferUploadRegion } from "../framegraph/BufferUploadPlan.js";
-import { extendGeometryUnusedReclamation, geometryResidencyBid, planGeometryReplacement } from "./GeometryResidencyPolicy.js";
+import { geometryResidencyBid, planGeometryReplacement, selectGeometryUnusedHeadroom } from "./GeometryResidencyPolicy.js";
 import type { GeometryPageAllocationRequest, GeometryPageLease } from "./GeometryProductBytePool.js";
 import type { GeometryPageProductV1 } from "../assets/geometry-product/GeometryProductV1.js";
 import type { GeometryPageDemandV1 } from "./GeometryPageDemandAbiV1.js";
@@ -27,6 +27,7 @@ import {
 import {
   GEOMETRY_PAGE_LOCATION_PINNED,
   VirtualGeometryResidency,
+  type GeometryResidencyReplacementCandidate,
   type VirtualGeometryResidencyEvidenceV1,
 } from "./VirtualGeometryResidency.js";
 import {
@@ -36,6 +37,18 @@ import {
   GEOMETRY_PAGE_DEMAND_FLAG_RESIDENT_USAGE,
   type GeometryPageDemandBatchV1,
 } from "./GeometryPageDemandAbiV1.js";
+
+/**
+ * A full pool keeps up to this many publication batches of stale pages
+ * retiring ahead of blocked uploads, so allocation does not wait for one
+ * retirement fence per batch.
+ */
+const HEADROOM_PUBLICATION_BATCHES = 4;
+/** Moving-camera publication frames may take this much of a 60 Hz frame before shrinking. */
+const PUBLICATION_GPU_TARGET_MS = (1000 / 60) * 1.1;
+/** Smallest moving batch as a fraction of the half-size moving batch (64 → 8 pages). */
+const PUBLICATION_MIN_SCALE = 1 / 8;
+const PUBLICATION_SCALE_STEP = 1 / 8;
 
 export interface GeometryPageStreamingRuntimeOptionsV1 {
   readonly scheduler?: GeometryPageSchedulerV1;
@@ -114,6 +127,10 @@ export interface GeometryPageStreamingRuntimeEvidenceV1 {
     abortedBatches: number;
     lastEncodeMs: number;
     lastPages: number;
+    /** Moving-camera batch scale from GPU completion cadence (1 = half-size moving batch). */
+    gpuScale: number;
+    gpuScaleDowns: number;
+    gpuQuietIntervalMs: number;
     lastMetadataRegions: number;
     lastMetadataCopies: number;
     /** Delayed counters from the existing 88-byte publication receipt. */
@@ -213,6 +230,15 @@ export class GeometryPageStreamingRuntimeV1 {
   #lastShadowAttemptedFrame = -1;
   #destroyed = false;
   #publicationBatchPages: number;
+  // Moving-camera publication size follows GPU headroom: a publishing frame
+  // whose completion interval exceeds the 60 Hz target (or the recent
+  // non-publishing cadence when the scene is already slower) halves the next
+  // batch; frames within budget grow it back additively.
+  #publicationScale = 1;
+  #publicationScaleDowns = 0;
+  readonly #publishedByFrame = new Map<number, number>();
+  #gpuDoneAt = 0;
+  #gpuQuietIntervalMs = 0;
   readonly #publicationIntervalMs: number;
   readonly #maxPublicationWaitMs: number;
   readonly #publicationPayloadBytes: number;
@@ -298,6 +324,15 @@ export class GeometryPageStreamingRuntimeV1 {
       vsmLimited,
     };
   }
+  /** Camera state of the last pressure sample. */
+  get cameraState(): "stable" | "moving" | "cut" {
+    return this.#scheduler.cameraState;
+  }
+
+  /** Last terminal streaming error, without building complete evidence. */
+  get lastError(): string | null {
+    return this.#lastError;
+  }
   #contentRevision = 0;
   get contentRevision(): number {
     return this.#contentRevision;
@@ -344,8 +379,10 @@ export class GeometryPageStreamingRuntimeV1 {
           // A reservation covers fetch + decode; leave more logical slots
           // than decoder Workers so IO can run while earlier work decodes.
           // The same 64MiB byte cap remains the actual admission bound.
-          maxConcurrentReads: 8,
-          maxInFlightBytes: 64 * 1024 * 1024,
+          // With HTTP/2 or a local origin, page reads are latency bound; more
+          // slots overlap the per-read round trip. The byte cap still bounds memory.
+          maxConcurrentReads: 32,
+          maxInFlightBytes: 256 * 1024 * 1024,
         },
       );
     this.#readbackOptions = options.readback;
@@ -412,6 +449,7 @@ export class GeometryPageStreamingRuntimeV1 {
       this.#scheduler.registerProduct(residency.productTableSlot, generation, source, {
         sourceOwnership: "external",
         renderDependencies: (pageId) => residency.renderDependencyPages(pageId),
+        refinementPages: (pageId, depth, limit) => residency.refinementPages(pageId, depth, limit),
         queryReady: (pageId) => residency.queryPageReady(pageId),
         preparePage: (page) => residency.preparePageForUpload(page),
       });
@@ -833,10 +871,17 @@ export class GeometryPageStreamingRuntimeV1 {
    * resident only when the submission carrying their encoded copies succeeds, so
    * an aborted frame leaves them staged for the next attempt.
    */
-  preparePublication(command: GPUCommandContext, nowMs = performance.now()): number {
+  preparePublication(command: GPUCommandContext, nowMs = performance.now(), frameIndex?: number): number {
     this.assertAlive();
     try {
-      return this.encodePublication(command, nowMs);
+      const published = this.encodePublication(command, nowMs);
+      if (frameIndex !== undefined) {
+        this.#publishedByFrame.set(frameIndex, published);
+        if (this.#publishedByFrame.size > 64) {
+          this.#publishedByFrame.delete(this.#publishedByFrame.keys().next().value!);
+        }
+      }
+      return published;
     } catch (error) {
       // A later Product can fail after earlier Products installed candidates.
       // Roll back the whole encoder; none of those mappings may be submitted.
@@ -868,13 +913,23 @@ export class GeometryPageStreamingRuntimeV1 {
     // not physical geometry transfer or the normal main-view cut. Applying it
     // without that consumer leaves decoded pages waiting for hundreds of frames.
     // Main-only publications retain the same page and upload-byte bounds.
+    // A publication costs GPU time in the frame that commits it. While the
+    // camera moves, publish half-size batches so streaming keeps the frame rate.
+    const moving = this.#scheduler.cameraState === "moving";
+    const movingScale = 0.5 * this.#publicationScale;
+    const batchPages = moving
+      ? Math.max(1, Math.floor(this.#publicationBatchPages * movingScale))
+      : this.#publicationBatchPages;
+    const batchPayloadBytes = moving
+      ? Math.max(1, Math.floor(this.#publicationPayloadBytes * movingScale))
+      : this.#publicationPayloadBytes;
     let shadowCost = false;
     for (const context of this.#contexts.values()) shadowCost ||= context.shadow;
     const batches = opportunity
-      ? this.#scheduler.selectPublicationCandidates(this.#publicationBatchPages, {
+      ? this.#scheduler.selectPublicationCandidates(batchPages, {
           nowMs,
           maxWaitMs: this.#maxPublicationWaitMs,
-          maxPayloadBytes: this.#publicationPayloadBytes,
+          maxPayloadBytes: batchPayloadBytes,
           maxMetadataBytes: this.#publicationMetadataBytes,
           maxMetadataRegions: this.#publicationMetadataRegions,
           maxDamageUnits: shadowCost ? Math.max(1, 64 * this.#costScale) : undefined,
@@ -887,7 +942,7 @@ export class GeometryPageStreamingRuntimeV1 {
         })
       : [];
     const selected = new Map(batches.map((batch) => [batch.productGeneration, batch.pageIds]));
-    let directRemaining = opportunity ? this.#publicationBatchPages : 0;
+    let directRemaining = opportunity ? batchPages : 0;
     for (const batch of batches) {
       directRemaining -= batch.pageIds.length;
     }
@@ -1187,7 +1242,7 @@ export class GeometryPageStreamingRuntimeV1 {
         if (!pages) protectedPages.set(generation, (pages = new Map()));
         for (const page of entry.residency.replacementDependencyPages(entry.demand.pageId)) pages.set(page, true);
       }
-      const candidates = [];
+      let candidates: GeometryResidencyReplacementCandidate[] = [];
       for (const residency of this.#residencies.values()) {
         if (!residency.publicationActive) {
           continue;
@@ -1203,6 +1258,38 @@ export class GeometryPageStreamingRuntimeV1 {
         const a = geometryResidencyBid(left.demand), b = geometryResidencyBid(right.demand);
         return b.category - a.category || b.priority - a.priority;
       });
+      // Headroom: a full pool reclaims stale/no-use pages for the whole
+      // blocked working set in one pump, even while earlier retirements are
+      // still waiting for their fence. Pending bytes are already future
+      // capacity, so they reduce the target instead of blocking the reclaim.
+      // Root/query/DAG/usage protection was applied to `candidates` above.
+      let pendingBytes = 0;
+      for (const lease of pending) {
+        pendingBytes += lease.allocatedBytes;
+      }
+      let blockedBytes = 0;
+      for (const entry of blocked) {
+        blockedBytes += entry.request.bytes;
+      }
+      const headroomTarget =
+        Math.min(blockedBytes, HEADROOM_PUBLICATION_BATCHES * this.#publicationPayloadBytes) +
+        this.#publicationPayloadBytes;
+      const headroom = selectGeometryUnusedHeadroom(
+        candidates,
+        headroomTarget - pendingBytes,
+        HEADROOM_PUBLICATION_BATCHES * this.#publicationBatchPages
+      );
+      if (headroom.length > 0) {
+        for (const page of headroom) {
+          this.retirePages([page.pageId], page.residency);
+          pending.push(page.lease);
+          this.#replacementPages++;
+          this.#replacementBytes += page.bytes;
+        }
+        const reclaimed = new Set(headroom);
+        candidates = candidates.filter((candidate) => !reclaimed.has(candidate));
+      }
+      // Live victims still need one paid exact plan per pump.
       for (const entry of blocked) {
         this.#replacementAttempts++;
         const plan = planGeometryReplacement(geometryResidencyBid(entry.demand), candidates,
@@ -1218,32 +1305,14 @@ export class GeometryPageStreamingRuntimeV1 {
           awaitingRetirement = true;
         } else {
           this.#replacementPlans++;
-          // Pending retirement is already future capacity. Never extend it on
-          // another pump or spend an active incoming bid on multiple plans.
-          // With no pending release, reclaim a bounded reserve of *unused*
-          // pages for the verified blocked working set. All root/query/DAG and
-          // usage protection was applied when candidates were constructed.
-          let retire = plan;
-          if (pending.length === 0 && blocked.length > 1) {
-            let bytes = 0;
-            let pages = 0;
-            for (const request of blocked) {
-              if (pages >= this.#publicationBatchPages || bytes >= this.#publicationPayloadBytes) {
-                break;
-              }
-              bytes = Math.min(this.#publicationPayloadBytes, bytes + request.request.bytes);
-              pages++;
-            }
-            retire = extendGeometryUnusedReclamation(plan, candidates, bytes, pages);
-          }
-          for (const page of retire) {
+          // Never spend an active incoming bid on multiple plans.
+          for (const page of plan) {
             this.retirePages([page.pageId], page.residency);
             this.#replacementPages++;
             this.#replacementBytes += page.bytes;
           }
         }
-        // One active bid per pump; a bounded unused reserve shares its fence.
-        // Later pumps count pending capacity and cannot reclaim it repeatedly.
+        // One active bid per pump. Headroom above already covers unused pages.
         break;
       }
     }
@@ -1419,6 +1488,7 @@ export class GeometryPageStreamingRuntimeV1 {
     const poll = Promise.resolve(completion)
       .then(async () => {
         if (this.#destroyed) return this.cancelledPoll(frameIndex + 1);
+        this.#observeGpuCompletion(frameIndex);
         const consume = this.#pollTail.then(() =>
           this.#destroyed
             ? this.cancelledPoll(frameIndex + 1)
@@ -1460,6 +1530,41 @@ export class GeometryPageStreamingRuntimeV1 {
   }
 
   /** O(1) production pressure input; full evidence is a diagnostic operation. */
+  /**
+   * Completion cadence of submitted frames. Only frames that published pages
+   * while the camera moved can shrink the next moving batch; quiet frames set
+   * the scene's own cadence so a scene that is slower than 60 Hz without any
+   * publication does not starve streaming.
+   */
+  #observeGpuCompletion(frameIndex: number): void {
+    const now = performance.now();
+    const published = this.#publishedByFrame.get(frameIndex) ?? 0;
+    this.#publishedByFrame.delete(frameIndex);
+    const interval = this.#gpuDoneAt > 0 ? now - this.#gpuDoneAt : 0;
+    this.#gpuDoneAt = now;
+    // First frame, pauses and hidden tabs carry no cadence information.
+    if (interval <= 0 || interval > 250) {
+      return;
+    }
+    if (published === 0) {
+      this.#gpuQuietIntervalMs =
+        this.#gpuQuietIntervalMs === 0 ? interval : this.#gpuQuietIntervalMs * 0.9 + interval * 0.1;
+      this.#publicationScale = Math.min(1, this.#publicationScale + PUBLICATION_SCALE_STEP);
+      return;
+    }
+    if (this.#scheduler.cameraState !== "moving") {
+      this.#publicationScale = 1;
+      return;
+    }
+    const target = Math.max(PUBLICATION_GPU_TARGET_MS, this.#gpuQuietIntervalMs * 1.1);
+    if (interval > target) {
+      this.#publicationScale = Math.max(PUBLICATION_MIN_SCALE, this.#publicationScale * 0.5);
+      this.#publicationScaleDowns++;
+    } else {
+      this.#publicationScale = Math.min(1, this.#publicationScale + PUBLICATION_SCALE_STEP);
+    }
+  }
+
   get lastPoll(): GeometryPageStreamingPollEvidenceV1 | null {
     return this.#lastPoll;
   }
@@ -1509,6 +1614,9 @@ export class GeometryPageStreamingRuntimeV1 {
         abortedBatches: this.#publicationAbortedBatches,
         lastEncodeMs: this.#publicationLastEncodeMs,
         lastPages: this.#publicationLastPages,
+        gpuScale: this.#publicationScale,
+        gpuScaleDowns: this.#publicationScaleDowns,
+        gpuQuietIntervalMs: this.#gpuQuietIntervalMs,
         lastMetadataRegions: this.#publicationLastRegions,
         lastMetadataCopies: this.#publicationLastCopies,
         shadowStatus: this.#shadowStatus,

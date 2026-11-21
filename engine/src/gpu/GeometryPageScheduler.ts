@@ -15,11 +15,42 @@ import {
   isPageIntegrityPreverifiedV1,
   snapshotUnverifiedGeometryPageV1,
   type GeometryProductRevisionSourceV1,
+  type GeometryPageLocalityV1,
   type GeometryPageProductV1,
 } from "../assets/geometry-product/GeometryProductV1.js";
 import { releasePreparedPage } from "../assets/geometry-product/GeometryProductResidentAttributes.js";
 
 const DEFAULT_VIEW_CONSUMER = Object.freeze({});
+/**
+ * Refinement prefetch bounds. GPU selection requests one missing group page
+ * per traversal level, so a fine cut costs one demand round trip per level.
+ * A request whose projected error is still several times the target also
+ * prefetches up to this many finer levels and pages (breadth first).
+ */
+const REFINEMENT_PREFETCH_MAX_DEPTH = 2;
+/**
+ * Locality companions. Each page usually belongs to a different Product, and
+ * reads are per Product, so a refill used to issue one transport request per
+ * page. When a read starts, queued pages of other Products that sit within
+ * this window of it in the same transport object start in the same wave and
+ * coalesce downstream into one range request.
+ */
+const LOCALITY_COMPANION_WINDOW_BYTES = 1024 * 1024;
+const LOCALITY_COMPANION_MAX_PAGES = 48;
+const REFINEMENT_PREFETCH_MAX_PAGES = 8;
+/** Ordinary frame-time samples kept for the scene's own cadence baseline. */
+const FRAME_TIME_HISTORY = 64;
+/** Fewer samples than this produce no relative frame pressure. */
+const FRAME_TIME_MIN_SAMPLES = 8;
+/** A frame slower than this multiple of the recent median is a spike. */
+const FRAME_SPIKE_RATIO = 1.5;
+/**
+ * The per-frame upload option is defined at this cadence. A slower frame
+ * receives proportionally more bytes so the per-second supply stays constant,
+ * bounded by MAX_FRAME_BUDGET_SCALE and the staged-byte hard cap.
+ */
+const REFERENCE_FRAME_TIME_MS = 1000 / 60;
+const MAX_FRAME_BUDGET_SCALE = 4;
 
 export type GeometryPageOperationStateV1 =
   | "absent"
@@ -76,7 +107,12 @@ export interface GeometryPageSchedulerPressureV1 {
   readonly cameraState?: GeometryPageSchedulerCameraStateV1;
   readonly ioThroughputBytesPerSecond?: number;
   readonly gpuPressure?: number;
+  /** Delta time of the ordinary frame that carries this sample. */
   readonly frameTimeMs?: number;
+  /**
+   * Optional absolute frame target. When omitted, frame pressure measures a
+   * spike against the recent median frame time of this scene.
+   */
   readonly targetFrameTimeMs?: number;
 }
 
@@ -148,6 +184,16 @@ export interface GeometryPageSchedulerEvidenceV1 {
   readonly inFlightBytes: number;
   readonly peakInFlightBytes: number;
   readonly retries: number;
+  /** Predictive finer-level reads created from current-view requests. */
+  readonly refinementPrefetches: number;
+  /** Pages started together with a neighbouring read of another Product. */
+  readonly localityCompanionPages: number;
+  /**
+   * Current-view pages not yet resident whose projected error is still at
+   * least twice the target (demand priority >= 512). Zero means the view has
+   * reached "medium" precision even if finer pages are still arriving.
+   */
+  readonly pendingCoarse: number;
   readonly cancelled: number;
   readonly lateResults: number;
   readonly uploadBudgetExhausted: number;
@@ -161,10 +207,13 @@ export interface GeometryPageRegistrationOptionsV1 {
   /** Defaults to scheduler ownership. Use external when Residency owns the source. */
   readonly sourceOwnership?: "scheduler" | "external";
   readonly renderDependencies?: (pageId: number) => readonly number[];
+  /** Non-resident pages of finer groups below `pageId`, up to `depth` levels. */
+  readonly refinementPages?: (pageId: number, depth: number, limit: number) => readonly number[];
   readonly queryReady?: (pageId: number) => boolean;
 }
 
 interface RegisteredProduct {
+  readonly pageLocality?: (pageId: number) => GeometryPageLocalityV1 | undefined;
   readonly preparePage?: (page: GeometryPageProductV1) => Promise<void>;
   readonly queryReady?: (pageId: number) => boolean;
   readonly generation: number;
@@ -180,6 +229,8 @@ interface RegisteredProduct {
   readonly ready: GeometryOperationHeap<Operation>;
   readonly staged: Set<Operation>;
   readonly renderDependencies?: (pageId: number) => readonly number[];
+  /** Non-resident pages of finer groups below `pageId`, up to `depth` levels. */
+  readonly refinementPages?: (pageId: number, depth: number, limit: number) => readonly number[];
   readsServed: number;
   uploadsServed: number;
 }
@@ -208,6 +259,10 @@ interface Operation {
   previousPriority: number;
   controller?: AbortController;
   readPurpose?: "render" | "query";
+  /** Cached render-payload placement; resolved once it is known. */
+  locality?: GeometryPageLocalityV1;
+  /** Key under which this queued operation is in the locality index. */
+  localityKey?: string;
 }
 
 /** Delayed CPU demand consumer. It never builds final visible work and never waits for GPU completion. */
@@ -288,6 +343,10 @@ export class GeometryPageSchedulerV1 {
   #stageBudgetDeferrals = 0;
   #peakInFlightBytes = 0;
   #retries = 0;
+  #refinementPrefetches = 0;
+  #localityCompanionPages = 0;
+  /** Queued operations by transport object, for locality companions. */
+  readonly #localityIndex = new Map<string, Set<Operation>>();
   #cancelled = 0;
   #lateResults = 0;
   #uploadBudgetExhausted = 0;
@@ -299,6 +358,13 @@ export class GeometryPageSchedulerV1 {
   #throttledFrames = 0;
   #readScale = 1;
   #uploadScale = 1;
+  // Recent ordinary frame times. Frame pressure is a spike relative to this
+  // scene's own steady cadence, not to an absolute 60 Hz target.
+  readonly #frameTimes = new Float64Array(FRAME_TIME_HISTORY);
+  readonly #frameTimeScratch = new Float64Array(FRAME_TIME_HISTORY);
+  #frameTimeCount = 0;
+  #frameTimeCursor = 0;
+  #lastFrameTimeMs = REFERENCE_FRAME_TIME_MS;
   #lastPressure: GeometryPageSchedulerAdaptiveEvidenceV1["lastPressure"] = Object.freeze({
     cameraState: "moving",
     gpuPressure: 0,
@@ -423,6 +489,8 @@ export class GeometryPageSchedulerV1 {
       ready: new GeometryOperationHeap<Operation>(compareOperation),
       staged: new Set(),
       renderDependencies: options.renderDependencies,
+      refinementPages: options.refinementPages,
+      pageLocality: source.pageLocality === undefined ? undefined : (pageId: number) => source.pageLocality!(pageId),
       queryReady: options.queryReady,
       preparePage: options.preparePage,
       readsServed: 0,
@@ -466,13 +534,31 @@ export class GeometryPageSchedulerV1 {
       throw new RangeError("Geometry page scheduler camera state is invalid");
     }
     const gpuPressure = clampPressure(pressure.gpuPressure ?? 0, "gpuPressure");
-    const targetFrameTimeMs = pressure.targetFrameTimeMs ?? 16.67;
-    if (!Number.isFinite(targetFrameTimeMs) || targetFrameTimeMs <= 0)
+    const targetFrameTimeMs = pressure.targetFrameTimeMs;
+    if (targetFrameTimeMs !== undefined && (!Number.isFinite(targetFrameTimeMs) || targetFrameTimeMs <= 0)) {
       throw new RangeError("Geometry page scheduler target frame time is invalid");
-    const frameTimeMs = pressure.frameTimeMs ?? targetFrameTimeMs;
-    if (!Number.isFinite(frameTimeMs) || frameTimeMs < 0)
+    }
+    const frameTimeMs = pressure.frameTimeMs;
+    if (frameTimeMs !== undefined && (!Number.isFinite(frameTimeMs) || frameTimeMs < 0)) {
       throw new RangeError("Geometry page scheduler frame time is invalid");
-    const framePressure = clamp01((frameTimeMs / targetFrameTimeMs - 1) / 0.75);
+    }
+    let framePressure = 0;
+    if (frameTimeMs !== undefined) {
+      if (targetFrameTimeMs !== undefined) {
+        framePressure = clamp01((frameTimeMs / targetFrameTimeMs - 1) / 0.75);
+      } else {
+        // A scene that is steadily slower than 60 Hz is not under streaming
+        // pressure. Only a spike against its own recent cadence throttles.
+        const baseline = this.#frameTimeBaseline();
+        if (baseline > 0) {
+          framePressure = clamp01((frameTimeMs / baseline - FRAME_SPIKE_RATIO) / 0.75);
+        }
+        this.#recordFrameTime(frameTimeMs);
+      }
+      if (frameTimeMs > 0) {
+        this.#lastFrameTimeMs = frameTimeMs;
+      }
+    }
     const throughput = pressure.ioThroughputBytesPerSecond;
     if (throughput !== undefined && (!Number.isFinite(throughput) || throughput < 0))
       throw new RangeError("Geometry page scheduler IO throughput is invalid");
@@ -626,6 +712,7 @@ export class GeometryPageSchedulerV1 {
       if (operation.demand.shadow) this.trackView(operation, consumer, true);
       this.indexOperation(operation);
       this.addRenderDependencies(operation, consumer, operation.demand);
+      this.addRefinementPrefetch(operation);
     }
     this.pump(nowMs);
   }
@@ -681,6 +768,68 @@ export class GeometryPageSchedulerV1 {
       if (demand.currentViewMissing) this.trackView(ancestor, consumer);
       if (demand.shadow) this.trackView(ancestor, consumer, true);
       this.indexOperation(ancestor);
+    }
+  }
+
+  /**
+   * Requests the finer descendants of a newly missing current-view page as
+   * predictive reads. Demand priority is ceil(error / target * 256) and the
+   * projected error roughly halves per level, so a ratio r still needs about
+   * ceil(log2 r) - 1 levels below the requested page. Prefetches rank below
+   * every current-view read, never batch with them, are category 0 for
+   * residency bids (they cannot evict live pages), and expire like any
+   * unconfirmed request. A later real demand merges into the same operation.
+   */
+  private addRefinementPrefetch(operation: Operation): void {
+    const demand = operation.demand;
+    const product = operation.product;
+    if (!demand.currentViewMissing || demand.query || demand.predictive || !product.refinementPages) {
+      return;
+    }
+    const ratio = demand.priority / 256;
+    const depth = Math.min(REFINEMENT_PREFETCH_MAX_DEPTH, Math.ceil(Math.log2(Math.max(1, ratio))) - 1);
+    if (depth < 1) {
+      return;
+    }
+    const childPriority = Math.max(1, demand.priority >> 1);
+    for (const pageId of product.refinementPages(demand.pageId, depth, REFINEMENT_PREFETCH_MAX_PAGES)) {
+      if (product.operations.has(pageId)) {
+        continue;
+      }
+      const prefetch: Operation = {
+        ...operation,
+        sequence: this.#nextSequence++,
+        state: "queued",
+        page: undefined,
+        controller: undefined,
+        consumers: 8,
+        views: new Set(),
+        shadows: new Set(),
+        viewFrames: new Map(),
+        shadowFrames: new Map(),
+        stagedAt: undefined,
+        verifiedAt: undefined,
+        stagedCost: undefined,
+        allocationBlockedAt: undefined,
+        prioritySpan: Math.floor(this.#clock / 2000),
+        currentPriority: childPriority,
+        previousPriority: 0,
+        attempts: 0,
+        nextRetryAt: this.#clock,
+        demand: {
+          ...demand,
+          pageId,
+          priority: childPriority,
+          currentViewMissing: false,
+          shadow: false,
+          predictive: true
+        },
+        age: 0
+      };
+      product.operations.set(pageId, prefetch);
+      this.#operations.add(prefetch);
+      this.indexOperation(prefetch);
+      this.#refinementPrefetches++;
     }
   }
 
@@ -862,14 +1011,23 @@ export class GeometryPageSchedulerV1 {
       }
       this.refreshSource(product);
       if (batch.length === 0) break;
+      this.#startRead(batch, bytes, nowMs);
+      this.#startLocalityCompanions(batch, nowMs);
+    }
+  }
+
+  /** Starts one per-Product read whose pages were already dequeued. */
+  #startRead(batch: Operation[], bytes: number, nowMs: number): void {
+    {
       for (const member of batch) {
         member.readPurpose = member.demand.query ? "query" : "render";
         member.state = "producing-or-reading";
         member.controller = new AbortController();
         this.indexOperation(member);
       }
-      operation.product.readsServed += batch.length;
-      this.refreshSource(operation.product);
+      const product = batch[0]!.product;
+      product.readsServed += batch.length;
+      this.refreshSource(product);
       this.#inFlightBytes += bytes;
       this.#peakBufferedBytes = Math.max(this.#peakBufferedBytes, this.#inFlightBytes + this.#verifiedBytes);
       this.#peakInFlightBytes = Math.max(this.#peakInFlightBytes, this.#inFlightBytes);
@@ -895,6 +1053,126 @@ export class GeometryPageSchedulerV1 {
     }
   }
 
+  /**
+   * Starts queued pages of other Products that sit next to `anchor`'s pages in
+   * the same transport object, in this same wave. Each Product still gets its
+   * own read; the shared cooked frontier then fetches the neighbours with one
+   * coalesced range. Companions keep the anchor's urgency class and stay
+   * within the in-flight byte budget; they may exceed the read-slot count.
+   */
+  #startLocalityCompanions(anchor: readonly Operation[], nowMs: number): void {
+    const first = anchor[0]!;
+    const spans = new Map<string, { min: number; max: number }>();
+    for (const operation of anchor) {
+      const locality = operation.locality;
+      if (!locality) {
+        continue;
+      }
+      const span = spans.get(locality.key);
+      if (span) {
+        span.min = Math.min(span.min, locality.offset);
+        span.max = Math.max(span.max, locality.offset + locality.bytes);
+      } else {
+        spans.set(locality.key, { min: locality.offset, max: locality.offset + locality.bytes });
+      }
+    }
+    if (spans.size === 0) {
+      return;
+    }
+    const byProduct = new Map<RegisteredProduct, Operation[]>();
+    let pages = 0;
+    let bytes = 0;
+    collect: for (const [key, span] of spans) {
+      const candidates = this.#localityIndex.get(key);
+      if (!candidates) {
+        continue;
+      }
+      for (const operation of candidates) {
+        if (pages >= LOCALITY_COMPANION_MAX_PAGES) {
+          break collect;
+        }
+        const locality = operation.locality!;
+        if (
+          locality.offset + locality.bytes < span.min - LOCALITY_COMPANION_WINDOW_BYTES ||
+          locality.offset > span.max + LOCALITY_COMPANION_WINDOW_BYTES ||
+          !operation.product.source.readPages ||
+          operation.demand.currentViewMissing !== first.demand.currentViewMissing ||
+          operation.demand.shadow !== first.demand.shadow ||
+          operation.demand.query !== first.demand.query ||
+          operation.demand.predictive !== first.demand.predictive
+        ) {
+          continue;
+        }
+        const nextBytes = this.#readReservationBytes(operation);
+        if (this.#inFlightBytes + this.#verifiedBytes + bytes + nextBytes > this.#budget.maxInFlightBytes) {
+          break collect;
+        }
+        let list = byProduct.get(operation.product);
+        if (!list) {
+          list = [];
+          byProduct.set(operation.product, list);
+        }
+        list.push(operation);
+        pages++;
+        bytes += nextBytes;
+      }
+    }
+    // Start after collection: starting a read changes the locality index.
+    for (const [product, operations] of byProduct) {
+      for (let index = 0; index < operations.length; index += this.#options.maxReadBatchPages) {
+        const batch = operations.slice(index, index + this.#options.maxReadBatchPages);
+        let batchBytes = 0;
+        for (const operation of batch) {
+          product.queued.delete(operation);
+          batchBytes += this.#readReservationBytes(operation);
+        }
+        this.#localityCompanionPages += batch.length;
+        this.#startRead(batch, batchBytes, nowMs);
+      }
+      this.refreshSource(product);
+    }
+  }
+
+  /** Adds a ready-to-read queued render operation to the locality index. */
+  #indexLocality(operation: Operation): void {
+    if (operation.demand.query) {
+      return;
+    }
+    const pageLocality = operation.product.pageLocality;
+    if (!pageLocality) {
+      return;
+    }
+    // Placement may become known later (locator page arrives); retry then.
+    operation.locality ??= pageLocality(operation.demand.pageId);
+    const locality = operation.locality;
+    if (!locality) {
+      return;
+    }
+    let operations = this.#localityIndex.get(locality.key);
+    if (!operations) {
+      operations = new Set();
+      this.#localityIndex.set(locality.key, operations);
+    }
+    operations.add(operation);
+    operation.localityKey = locality.key;
+  }
+
+  #unindexLocality(operation: Operation): void {
+    const key = operation.localityKey;
+    if (key === undefined) {
+      return;
+    }
+    operation.localityKey = undefined;
+    const operations = this.#localityIndex.get(key);
+    if (!operations) {
+      return;
+    }
+    operations.delete(operation);
+    if (operations.size === 0) {
+      this.#localityIndex.delete(key);
+    }
+  }
+
   async drainReads(): Promise<void> {
     while (this.#inFlight.size > 0) {
       await Promise.all([...this.#inFlight]);
@@ -903,7 +1181,17 @@ export class GeometryPageSchedulerV1 {
 
   drainStageBudget(sink: GeometryPageUploadSinkV1, availableBytes?: number, cpuBudgetMs = Infinity): number {
     this.#blockedUploads = 0;
-    let remaining = this.#budget.maxUploadBytesPerFrame;
+    // The budget is a per-second supply expressed at the reference cadence.
+    // A slower ordinary frame stages proportionally more, so low frame rate
+    // does not also lower streaming bandwidth. The staged cap stays hard.
+    // While the camera moves, a slow frame is usually slow because of this
+    // streaming work; scaling the budget by its dt would feed back. Keep the
+    // per-frame budget then and scale only stable/cut frames.
+    const frameScale =
+      this.#lastPressure.cameraState === "moving"
+        ? 1
+        : Math.min(MAX_FRAME_BUDGET_SCALE, Math.max(1, this.#lastFrameTimeMs / REFERENCE_FRAME_TIME_MS));
+    let remaining = Math.min(this.#options.maxStagedBytes, Math.floor(this.#budget.maxUploadBytesPerFrame * frameScale));
     let stageCredit = availableBytes ?? this.#options.maxStagedBytes;
     let uploaded = 0;
     // Pop only live ready records; blocked records return after this bounded
@@ -1104,6 +1392,11 @@ export class GeometryPageSchedulerV1 {
     return this.#lastPressure.cameraState === "cut";
   }
 
+  /** Camera state of the last pressure sample. */
+  get cameraState(): GeometryPageSchedulerCameraStateV1 {
+    return this.#lastPressure.cameraState;
+  }
+
   get preparingPages(): boolean {
     return this.#staged > 0 || this.#inFlight.size > 0 || this.#verifiedBytes > 0;
   }
@@ -1216,6 +1509,7 @@ export class GeometryPageSchedulerV1 {
 
   evidence(): GeometryPageSchedulerEvidenceV1 {
     let pending = 0;
+    let pendingCoarse = 0;
     for (const operation of this.#operations) {
       if (
         operation.state === "queued" ||
@@ -1224,6 +1518,14 @@ export class GeometryPageSchedulerV1 {
         operation.state === "producing-or-reading"
       ) {
         pending++;
+        if (
+          operation.demand.currentViewMissing &&
+          !operation.demand.predictive &&
+          operation.demand.priority >= COARSE_PRIORITY &&
+          operation.demand.priority !== 0xffff
+        ) {
+          pendingCoarse++;
+        }
       }
     }
     return Object.freeze({
@@ -1252,6 +1554,9 @@ export class GeometryPageSchedulerV1 {
       inFlightBytes: this.#inFlightBytes,
       peakInFlightBytes: this.#peakInFlightBytes,
       retries: this.#retries,
+      refinementPrefetches: this.#refinementPrefetches,
+      localityCompanionPages: this.#localityCompanionPages,
+      pendingCoarse,
       cancelled: this.#cancelled,
       lateResults: this.#lateResults,
       uploadBudgetExhausted: this.#uploadBudgetExhausted,
@@ -1308,6 +1613,7 @@ export class GeometryPageSchedulerV1 {
     this.#submitted.delete(operation);
     operation.product.staged.delete(operation);
     operation.product.queued.delete(operation);
+    this.#unindexLocality(operation);
     this.refreshSource(operation.product);
     this.#delayed.delete(operation);
     operation.product.ready.delete(operation);
@@ -1361,6 +1667,7 @@ export class GeometryPageSchedulerV1 {
 
   private indexOperation(operation: Operation): void {
     const product = operation.product;
+    this.#unindexLocality(operation);
     product.queued.delete(operation);
     this.#delayed.delete(operation);
     product.ready.delete(operation);
@@ -1370,8 +1677,12 @@ export class GeometryPageSchedulerV1 {
     for (const consumer of operation.shadows) this.updateWorldStage(operation, consumer);
     if (this.#operations.has(operation)) {
       if (operation.state === "queued") {
-        if (operation.nextRetryAt <= this.#clock) product.queued.update(operation);
-        else this.#delayed.update(operation);
+        if (operation.nextRetryAt <= this.#clock) {
+          product.queued.update(operation);
+          this.#indexLocality(operation);
+        } else {
+          this.#delayed.update(operation);
+        }
       } else if (operation.state === "upload-queued") product.ready.update(operation);
       else if (operation.state === "submitted") {
         this.#submitted.add(operation);
@@ -1414,6 +1725,27 @@ export class GeometryPageSchedulerV1 {
     // Worker IO/ready admission charges the smaller actual render domain, while
     // the provider-neutral envelope must still cover that legal larger result.
     return operation.product.readBytes[operation.demand.pageId]!;
+  }
+
+  /** Median of the recent ordinary frame times, or 0 before enough samples. */
+  #frameTimeBaseline(): number {
+    const count = this.#frameTimeCount;
+    if (count < FRAME_TIME_MIN_SAMPLES) {
+      return 0;
+    }
+    const scratch = this.#frameTimeScratch.subarray(0, count);
+    scratch.set(this.#frameTimes.subarray(0, count));
+    scratch.sort();
+    return scratch[count >> 1]!;
+  }
+
+  #recordFrameTime(frameTimeMs: number): void {
+    if (frameTimeMs <= 0) {
+      return;
+    }
+    this.#frameTimes[this.#frameTimeCursor] = frameTimeMs;
+    this.#frameTimeCursor = (this.#frameTimeCursor + 1) % FRAME_TIME_HISTORY;
+    this.#frameTimeCount = Math.min(FRAME_TIME_HISTORY, this.#frameTimeCount + 1);
   }
 
   #makeBudget(scale: number, uploadScale = scale): GeometryPageSchedulerBudgetV1 {
@@ -1603,6 +1935,9 @@ export class GeometryPageSchedulerV1 {
     }
   }
 }
+
+/** Demand priority is ceil(error / target * 256): 512 is twice the target error. */
+const COARSE_PRIORITY = 512;
 
 function priority(demand: GeometryPageDemandV1): number {
   return (

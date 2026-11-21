@@ -1,4 +1,5 @@
 import { decodeVertexFormatV4, geometryVertexPayloadBytes } from "./GeometryAbiV4.js";
+import { RangeIoTransport } from "./RangeIoTransport.js";
 import { readAssetBlock, decodeAssetBlock, type AssetBlock } from "./AssetBlocks.js";
 import {
   OEGPACK_V4_ASSET_STRIDE,
@@ -69,6 +70,18 @@ export class HttpRangeReadablePackV6 implements RangeReadablePackV6 {
   async read(byteOffset: bigint, byteLength: number, signal?: AbortSignal): Promise<ArrayBuffer> {
     if (!Number.isInteger(byteLength) || byteLength <= 0)
       throw new OegPackV6Error("HTTP range length must be positive");
+    // In a page, fetch and drain the body on an IO Worker (same contract).
+    const transport = RangeIoTransport.shared();
+    if (transport && RangeIoTransport.forwardable(this.init)) {
+      return transport.read(
+        this.url,
+        this.init,
+        byteOffset,
+        byteLength,
+        signal ?? this.init.signal,
+        (message) => new OegPackV6Error(message)
+      );
+    }
     const end = byteOffset + BigInt(byteLength) - 1n;
     const response = await fetch(this.url, {
       ...this.init,
@@ -206,6 +219,8 @@ export interface OegPackDecodedPageV5 {
   readonly integrity: "decoded-sha256" | "encoded-crc32";
   /** Absent under the explicit encoded-CRC32 policy; never a Page identity. */
   readonly decodedPageHash128?: string;
+  /** Diagnostic wall time of this decode: block identity + codec, validation, decoded hash. */
+  readonly phaseMs?: { readonly block: number; readonly validate: number; readonly hash: number };
 }
 
 export async function openOegPackV6(
@@ -458,14 +473,19 @@ export async function decodeOegPackPageV5(
   formats: readonly VertexFormatRecordV4[],
   verifyPageSha256: boolean
 ): Promise<OegPackDecodedPageV5> {
+  const t0 = performance.now();
   const decoded = await decodeAssetBlock(page.geometry, encoded);
   const query = encodedQuery === undefined ? undefined : await decodeAssetBlock(page.query, encodedQuery);
+  const t1 = performance.now();
   validateDecodedPage(pageId, decoded, page, groups, formats);
+  const t2 = performance.now();
+  const decodedPageHash128 = verifyPageSha256 ? await sha256Hex(decoded) : undefined;
   return {
     bytes: decoded,
     queryBytes: query?.buffer as ArrayBuffer | undefined,
-    decodedPageHash128: verifyPageSha256 ? await sha256Hex(decoded) : undefined,
-    integrity: verifyPageSha256 ? "decoded-sha256" : "encoded-crc32"
+    decodedPageHash128,
+    integrity: verifyPageSha256 ? "decoded-sha256" : "encoded-crc32",
+    phaseMs: { block: t1 - t0, validate: t2 - t1, hash: performance.now() - t2 }
   };
 }
 
@@ -752,8 +772,10 @@ function validateDecodedPage(
   formats: readonly VertexFormatRecordV4[]
 ): void {
   const view = new DataView(decoded.buffer, decoded.byteOffset, decoded.byteLength);
+  // A page owns a contiguous group range; scanning the rest of the Product
+  // made validation O(groups) per page.
   const firstGroup = page.firstGroup;
-  const groupEnd = groups.length;
+  const groupEnd = Math.min(groups.length, firstGroup + page.groupCount);
   for (let groupId = firstGroup; groupId < groupEnd; groupId++) {
     const directory = groups[groupId]!;
     if (directory.pageId !== pageId) continue;

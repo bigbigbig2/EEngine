@@ -1,0 +1,223 @@
+---
+id: workstreams/geometry-streaming-convergence
+state: current
+verifies:
+  files:
+    - docs/design/eengine-geometry-streaming-convergence-2026-11.md
+    - engine/src/render/GeometryTraversalViewEnvelope.ts
+    - engine/src/render/ViewGeometryExecution.ts
+    - engine/src/gpu/ViewGeometryAbi.ts
+    - engine/src/gpu/GeometryPageScheduler.ts
+    - engine/src/gpu/GeometryPageStreamingRuntime.ts
+    - engine/src/gpu/GeometryResidencyPolicy.ts
+    - engine/src/gpu/ScenePublication.ts
+    - engine/src/render/pipeline/RendererCore.ts
+    - engine/src/assets/RangeIoTransport.ts
+    - engine/tests/unit/geometry-traversal-view-envelope.test.mjs
+    - validation/labs/geometry-window-overhead/run.mjs
+    - validation/labs/zorah-interaction/motion.mjs
+    - validation/labs/zorah-interaction/return-check.mjs
+    - validation/labs/zorah-interaction/stage-timing.mjs
+---
+
+# 虚拟几何流式收敛（执行记录）
+
+设计依据：[虚拟几何流式收敛重构](../design/eengine-geometry-streaming-convergence-2026-11.md)。开工 HEAD `cc7a6a02`。第一至五轮在 worktree `.local/wt-streaming`（分支 `geometry-streaming-convergence`）施工并同步到主工作区；第六轮直接在主工作区改，第一至六轮一起提交到 `master`，worktree 不再同步。
+
+## 状态（2026-11-22，第六轮后）
+
+第一至六轮已完成并提交。移动后补细节的满速段现在受 cooked Worker 每页 CPU（约 10 ms）限制；网络、磁盘与 dev server 不再是约束项，运动帧率已回到第二轮附近。下一步见「待处理（第六轮后）」。第一轮的改动与当时的指标见下方「本轮改动」及各轮记录。
+
+SSE 4、1080p、RTX 2060 SUPER，有头 Chrome 157。下表为同一流程（6 站 `run.mjs` + `motion-frames.mjs` + `return-check.mjs`）：第五轮 `.local/zorah-coalesce-20261121/`，第六轮 `.local/zorah-closure2-20261122/`；两者都读 D 盘 release，且数据已在系统缓存中。站点收敛按 `run.mjs` 的完成条件从行记录计算（最后连续满足段的起点）。
+
+| 指标 | 改动前基线 | 第五轮 | 第六轮 |
+| --- | --- | --- | --- |
+| 冷启动概览收敛 | 87–91 s | 34.1 s | **29.8 s** |
+| 近景 / 转向 / 行走 / 回概览后收敛 | 13 / 9 / 8 / 9 s | 7.7 / 6.4 / 7.5 / 5.2 s | **6.5 / 6.3 / 5.3** / 6.3 s |
+| 运动 12 s：> 33 ms 帧 | — | 148 | **57** |
+| 运动帧间隔 p50 / p95 | — | 29.1 / 87.2 ms | **21.2 / 40.8 ms** |
+| 概览稳态 GPU（首次 / 返回） | 16.1 / 16.9 ms | 13.0 / 14.3 ms | 13.1 / 13.3 ms |
+
+测试资产：后续改用 NVMe 上的 `C:\EEngineRuns\zorah-runtime-20261116`（另起 5177 端口 dev server，`ZORAH_RELEASE_DIR`）。D 盘是 SATA 机械硬盘，冷随机 128 KiB 读约 60 次/秒、8 MB/s；上表的数字都在缓存热的条件下测得。C 盘那份比 D 盘那份新（11-17 / 11-09，同一格式标识，内容不同），首次读的近景结果与 D 盘缓存热时相近，未重跑基线。
+
+## 本轮改动
+
+1. **A 视图包络**：`GeometryTraversalViewEnvelope` 由当前视锥构造一个包含所有“平移 ≤ 2 m、旋转 ≤ 6°、投影形状相同”视锥的保守视锥（侧面按弦长 2 sin(θ/2) 绕眼点外旋并在四个角射线验证，近平面后推 r，丢弃远平面）。`ViewGeometryExecution` 只在相机离开包络、实例 flags/修订变化时重做全实例证明，并且只把结果变化的输入标脏；在包络内移动只丢弃精确证书。资产 bounds 修订不再触发全量证明（整 LOD 包络与 bounds 修订无关）。abort 时清空包络并 `invalidateAll()`。CPU oracle：400 个基准视图、约 4800 个包络内视图、约 6 万个采样点，0 越界。
+2. **B 窗口加大**：微基准（`validation/labs/geometry-window-overhead/`）测得空窗口的固定成本主要来自间接 dispatch（约 4.7 µs/次，直接 dispatch 约 1.5 µs，空 render pass 与 pass 边界约为 0），改间接无益。改为把 `VIEW_GEOMETRY_PACKET_CAPACITY` 65536 → 131072、`DEFAULT_VIEW_GEOMETRY_MAX_BYTES` 128 → 256 MiB（ref 索引以 `ref << 8` 存于 u32，ABI 上限 2^24），设备限制更小时仍按原逻辑减半。代价：每个相机视图的可复用 payload 多约 96–128 MiB。
+3. **C1 限流**：帧压力改为相对本场景近 64 帧中位数的突增（> 1.5 倍）；显式 `targetFrameTimeMs` 仍按旧公式。每帧上传额度按 `dt / 16.67 ms` 放大（≤ 4 倍，且受 staged 硬上限）。
+4. **C2 替换**：池满时一次 pump 为全部被阻塞请求回收 stale 页（目标 = min(被阻塞字节, 4 个发布批次) + 1 批，扣除已在退休的字节），可与待退休页并存；live 受害者仍是每 pump 一个付费精确计划。删除 `extendGeometryUnusedReclamation`。
+5. **D 发布**：每次流式发布 8 → 32 个模型；`ScenePublication.streamingFocus` 由 RendererCore 每帧写入相机位置，批次按“最近表面距离 / 世界半径”从小到大选模型。
+
+测试：`tsc --noEmit` 通过；相关 18 个测试文件全部通过（新增包络 oracle、相对帧压力、headroom 用例；`view-geometry-products` 与 `renderer-product-release` 的常量断言随改动更新）。`geometry-product-admission` / `budgeted-lifecycle` 的失败在已知失败台账内，与本改动无关。全量 `test:node` 未跑。
+
+## 第二轮：运动卡顿（2026-11-21）
+
+归因工具：`validation/labs/zorah-interaction/motion-frames.mjs`（与 motion.mjs 相同的输入，但运动中不跑全量 GPU 采集；逐个 render() 记录 CPU、queue.writeBuffer 字节、onSubmittedWorkDone 时刻）；`.local/long-task-attribution.mjs`（cpuprofile 按主线程任务归因）。
+
+第一轮的 16 个 > 33 ms 帧（motion-frames）里，10 个是相机离开视图包络的那一帧：12 s 内重建 79 次，每次 render() 11–18 ms 并重传约 300 KiB seed。原因是证明仍逐实例变换平面，且 19067 个实例都在一个 65536 实例的计划页里。另外 6 个是 GPU 帧（render 2–7 ms，GPU 间隔 17–31 ms）。
+
+改动：
+
+1. **实例世界包围盒缓存**：`writeGeometryInstanceBox` 把每个输入的整 LOD 包络在实例 affine 下的世界中心、三条半轴和舍入用量级缓存起来（实例修订/flags 变化时重算），包络重建改为 `geometryInstanceBoxOutside` 直接对缓存做平面测试，保护带与 `GeometryTraversalCertificateBuilder.outside()` 相同。测试：2 万次随机 affine/盒/平面，与 8 角点暴力结果对比，0 次误剔除。
+2. **计划分页 65536 → 1024 实例**：包络重建只重建结果变化的页。
+3. **示例状态栏改用轻量接口**：示例每秒刷新一次加载状态，原来调用 `geometryStreamingEvidence`（遍历全部常驻页，每次约 13 ms，运动中每秒一次长帧）。新增 `Renderer.geometryStreamingStatus(scene)`（只读 scheduler pending/staged 与 lastError）和 `GeometryPageStreamingRuntimeV1.lastError`，示例 `refresh()` 改用它；`report()` 等诊断仍用完整 evidence。
+4. **试过并撤回**：对已常驻页跳过 `addRenderDependencies`（运动中 `ingestDemandReadback` 占主线程约 8%，`ancestorPages` 是大头）。前提“常驻页的祖先一定常驻”不成立：页可以物理常驻但未 effective，此时其祖先可被退休；跳过后祖先不再被请求，冷启动收敛从约 50 s 拖到 390 s。已撤回，`ingestDemandReadback` 的开销留作后续。
+
+结果（SSE 4，持续运动 12 s；motion.mjs 与基线同一流程，包含运动中的全量 GPU 采集）：
+
+| 指标 | 基线 | 第一轮 | 第二轮 |
+| --- | --- | --- | --- |
+| > 33 ms 帧 / > 50 ms 帧 | 4 / 1 | 13 / 3 | **3 / 1** |
+| 帧间隔 p95 | 26.3 ms | 27.1 ms | **22.6 ms** |
+| render() CPU p50 / p95 / max | 9.3 / 12.6 / 23.6 ms | 2.1 / 10.0 / 20.8 ms | **2.1 / 5.6 / 12.8 ms** |
+| 运动时 GPU（前 32 帧） | 20.3 ms | 20.0 ms | **17.5 ms** |
+| 运动中 ≥ 35 ms 主线程任务 | — | — | 2 个，均为测试脚本的 captureDocument / 序列化 |
+| 冷启动收敛（motion-frames，无 CPU 采样） | — | — | 46 s |
+
+motion-frames（不跑 GPU 采集）同口径：> 33 ms 帧 16 → 9，render() p95 12.6 → 7.0 ms，剩下的长帧 render() 多为 2–10 ms、GPU 间隔 19–28 ms，即 GPU 帧超出 16.7 ms 预算；另有一次 42–48 ms 的 render()（单帧写入约 870 KiB），三次运行都出现一次，来源未查。三次 motion.mjs 的最长间隔都在 250–290 ms，基线也有，出现在运动窗口开始时，判断为同时启动的 GPU 全量采集造成，motion-frames 中最长 69 ms。
+
+## 待处理（第二轮后）
+
+- **运动中 GPU 帧超预算**：剩余长帧主要是 GPU。first traversal 3.2 ms、HZB recovery 2.3 ms 仍高于基线（2.3 / 1.6 ms），包络比视锥宽 2 m / 6°，边缘实例进入 GPU 遍历。重建现在已很便宜，可以缩小包络（如 0.5 m / 2°）再测。
+- **`ingestDemandReadback`**：运动中约 8% 主线程，需要正确的缓存方案（按 readiness 修订失效），不能按“常驻即跳过”。
+- **单次 42–48 ms render()**：每次运行一次，约 870 KiB 写入，未归因。
+- **冷启动数字波动大**：开 CPU 采样的 motion.mjs 为 75–113 s，不采样的 motion-frames 为 46 s，6 站脚本为 53 s；需要用不采样的同一脚本多跑几次再下结论。
+
+## 第三轮：移动后补细节（2026-11-21）
+
+先测了 IO：本机磁盘 128 KiB 随机读 1.1 GB/s；dev server（Node 直连）8 并发 360 MB/s、单次 2.5 ms；Chrome fetch 单次 2–5 ms、约 1000–1500 次/秒（`validation/labs/zorah-interaction/io-bench.mjs`）。引擎内读延迟 p50 40–90 ms，瓶颈不在 HTTP。
+
+改动：
+
+1. **相机切镜判定**（最大的问题）：原来按 view-projection 矩阵元素差 > 0.25 判 cut，正常行走（8 m/s）几乎每帧都被判为 cut，每次 cut 都撤销全部当前视角请求。实测 12 s 运动中 748 帧有 337 帧是 cut，取消 59326 个请求、5088 个读完才发现作废，只有 649 页变成常驻。改为按真实相机运动判定：单帧平移 > 5 m、旋转 > 30° 或投影变化 > 5% 才算 cut（`RendererCore.streamingCameraState`）。
+2. **细化预取**：GPU 遍历每层只请求一个缺页，到中等精度要逐层往返。新请求的 `error / target` 比值为 r 时，调度器按 `ceil(log2 r) - 1`（最多 2 层、8 页）把更细一层的页作为预测读取一起发起（`GeometryGroupReadiness.descendantPages`、`GeometryPageSchedulerV1.addRefinementPrefetch`）。预测读取排在全部当前视角读取之后、不与之合批、按 category 0 竞价，不会挤掉常驻页；之后的真实请求复用同一 operation。新增单元测试。
+3. **读取并发**：几何页读取 8 → 16 槽、128 MiB；资产准备 range 8 → 16、worker 4 → 6；Zorah 示例的 release 读取并发 4 → 8（引擎默认值不变，`asset-release-range` 合同测试依赖 4）。
+4. **HTTP/2 选项**：`EENGINE_DEV_HTTPS=1` 或 `npm run dev:h2` 时 dev server 走 TLS + HTTP/2（`examples/lib/dev-https.mjs`，首次用 Windows `New-SelfSignedCertificate` 生成 `.local/dev-https/localhost.pfx`，证书不留在系统存储里）。实测本机没有收益：h2 单次 2.2 ms、上限约 1050 次/秒，HTTP/1.1 为 1.9 ms、约 1500 次/秒，瓶颈是 Vite 单线程每请求开销而不是连接数。默认仍为 HTTP/1.1。h2 下的 6 站脚本因 Playwright `route.fetch` 不接受自签名证书没跑成。
+
+结果（SSE 4，HTTP/1.1，`.local/zorah-closure-20261121/`）：
+
+| 指标 | 改动前基线 | 第二轮 | 第三轮 |
+| --- | --- | --- | --- |
+| 冷启动收敛（6 站脚本 / motion-frames） | 87 s / — | 49 s / 46 s | **37 s / 41 s** |
+| 近景 / 转向 / 行走后收敛 | 13 / 9 / 8 s | 8 / 8 / 8 s | **7 / 7 / 6 s** |
+| 12 s 运动中的 cut 帧 / 取消请求 / 新常驻页 | — | 337 / 59326 / 649 | **0 / 26782 / 3263** |
+| 12 s 运动中上传 | — | 142 MiB | **735 MiB** |
+| 运动 fps / > 33 ms 帧（motion.mjs） | 53.9 / 4 | 56.4 / 3 | **42.5 / 77** ❌ |
+| 运动 render() CPU p50 / p95 | 9.3 / 12.6 ms | 2.1 / 5.6 ms | 3.6 / 8.6 ms |
+| 回概览稳态 GPU（首次 / 返回） | 16.1 / 16.9 ms | 13.8 / 13.5 ms | 14.4 / 15.3 ms |
+
+运动中流式现在真的在工作（常驻页 5 倍、上传 5 倍），但代价是运动帧率掉到 42 fps：带页面发布的帧 GPU 间隔中位数 20.1 ms，不带的 15.3 ms，运动中一半的帧都在发布。第一轮把每帧上传额度按 `dt / 16.67` 放大（帧越慢传得越多），在运动中形成正反馈。
+
+## 待处理（第三轮后）
+
+- **运动中发布的 GPU 成本**：限制运动时每帧发布量（运动中不按 dt 放大额度、按帧 GPU 余量分配发布页数），并查清一次发布的 GPU 开销具体在哪（metadata 拷贝、目录更新、计划 seed 重传）。
+- 停下后补细节的吞吐上限约 60–80 MB/s，读延迟 p50 仍 70–100 ms（HTTP 只占 2–5 ms），剩下的在 worker 解码与主线程 stage，需要逐段计时。
+
+## 第四轮：移动后补细节的吞吐（2026-11-21）
+
+近景预设（约 3000 页、460–500 MiB）收敛曲线：1 s 时簇数达到最终的 75%，3 s 79%，4 s 84%，5 s 93%，7–8 s 完成。工具：`validation/labs/zorah-interaction/stage-timing.mjs`（包装 scheduler / credit / Worker 池 / 主线程 fetch，逐批计时并每 100 ms 采样）、`io-bench-files.mjs`（跨 3149 个 shard 文件的 dev server range 延迟）。
+
+依次找到并去掉的上限（每一项单独测过，近景收敛时间都停在 7.9–9.6 s，说明都不是当前的约束项）：
+
+| 上限 | 改动 | 对收敛时间 |
+| --- | --- | --- |
+| 启动结束后仍保持 2 ms/帧暂存预算（`_budgetedStartupScenes` 只在释放时移除） | 粗层发布完即移除；静止 8 ms、运动 3 ms | 无变化（暂存推迟 0） |
+| 运动中按 dt 放大上传额度 | 运动中不放大；运动中发布批次减半 | 未单独测 |
+| scheduler 读取槽 16 | 32 槽、256 MiB | 无变化（单批延迟随之翻倍） |
+| cooked Worker 6 个 | 12 个（上限 16） | 无变化（同时活跃 3–8 个） |
+| cooked range 槽 16、encoded 16 MiB、ready 64 MiB | 32 槽、48 MiB、192 MiB | 无变化（credit 等待消失，range 槽仍常满） |
+| `ReusableGeometryProducts` 全局最多 4 个页读取 | 24 | 无变化 |
+| **dev server 每次 range 请求都 realpath + 打开 16 MiB shard** | 缓存 realpath、LRU 保持 512 个文件句柄、定位读（`examples/lib/local-assets-plugin.mjs`） | Node 直连从 36–145 次/秒、p50 87–436 ms 到 3400–3700 次/秒、p50 3.6 ms；近景收敛仍 8.1 s |
+| HTTP/2 | 修复 dev server 后重测 | 无变化（9.1 s） |
+
+现在测到的情况：每批读取多数只有 1 页（近景 1100 批 / 3000 页，来自几百个 Model，scheduler 按 Product 组批），一次移动约 2300 个 HTTP 请求；浏览器内 fetch 到响应头 p50 33 ms（HTTP/1.1）/ 42 ms（h2），而 dev server 本身 3.6 ms；Worker 同时活跃约 4 个，单任务 55–60 ms。瓶颈是"每页一个请求、每请求几十毫秒的浏览器端往返"，不是带宽、Worker 数或服务器。
+
+## 待处理（第四轮后）
+
+- **跨 Product 合并读取**：同一 shard 里不同 Model 的页合成一个 range 请求、一个 Worker 任务，把一次移动的 ~2300 个请求降到几百个。这是目前唯一对得上测量结果的方向。
+- 第四轮里没有效果的参数（读取槽 32、Worker 12、credit 放大、全局读取 24）是否保留，取决于合并读取之后的重测。
+- 运动中发布批次减半、静止 8 ms 暂存预算要在完整测试里复核运动帧率。
+
+## 第五轮：跨模型合并读取（2026-11-21）
+
+改动：
+
+1. **cooked 准备层统一规划传输**（`CookedAssetPreparation`）：几何解码请求先进入一个 3 ms 的汇集窗口，所有会话（所有 Model）的字节区间按 urgency 与 transport 分道后一起规划；同一 shard 内相邻区间合成一个"信封"（≤ 4 MiB、空洞 ≤ 1 MiB、空洞 ≤ 有用字节）；之后的请求如果落在仍在进行的信封内就直接加入；Worker 批次按信封顺序组成。只被一个任务使用的信封整段 transfer，多任务共享时按片拷贝。新增 `geometryLogicalRanges` / `geometryEnvelopeJoins` 计数。
+2. **调度器同波读取邻居**（`GeometryPageSchedulerV1`）：source 新增可选 `pageLocality(pageId)`（Zorah 从已缓存的 locator 同步得到 shard URL 与偏移，`AssetRelease.peekLocation`）；排队中的渲染页按 shard 建索引；一个读取开始时，同 urgency、同 shard、相距 1 MiB 以内的其它 Product 的排队页（≤ 48 页、受在途字节预算约束）在同一波开始，下游即可合成一个信封。新增 `localityCompanionPages`。
+3. 新增调度器单元测试；`cooked-asset-worker` 合同测试的 render 读取断言从两个 range 改为一个合并 range。
+
+结果（SSE 4，`.local/zorah-coalesce-20261121/`）：
+
+| 指标 | 第四轮 | 第五轮 |
+| --- | --- | --- |
+| 冷启动收敛 / 90% | 38 s / 33 s | **34 s / 25 s** |
+| 近景：HTTP 请求（逻辑区间 → 实际） | 2263 | 3207 → **1711** |
+| 近景：实际拉取 / 有用字节 | 389 / 377 MiB（+3%） | 483 / 394 MiB（**+23%**） |
+| 近景 / 转向 / 行走后收敛 | 8 / 7 / 6 s | 8 / 6 / 8 s |
+| 运动 12 s：上传 / > 33 ms 帧 / 帧间隔 p50 | 847 MiB / 62 / 18.6 ms | 980 MiB / **148** / **29.1 ms** ❌ |
+
+结论：
+
+- **请求数不是近景收敛的约束项**。请求减少 47%，近景仍 8 s。两轮数据里近景的实际拉取速率都只有 32–41 MiB/s，与浏览器侧实测吻合：`.local/iobench-plain.mjs` 在 Chrome 内对 Vite dev server 做并发 range 读取，128 KiB 并发 6 约 50–60 MB/s，并发越高越低；单个 4 MiB 请求可到 270 MB/s，而 Node 直连同一服务器 360 MB/s。约束是"浏览器 ↔ dev server 在并发小请求下的字节吞吐"，合并后 23% 的空洞反而多拉了字节。
+- **运动帧率退步是流式量带来的 GPU 成本**：运动中上传量 735 → 847 → 980 MiB 时，> 33 ms 帧 50 → 62 → 148，GPU 间隔 p50 17.3 → 18.1 → 29.6 ms，单调相关。
+- 另：一次全新 profile 的普通 Chrome 首次测到只有 36–49 次/秒，重复测试为 680–1480 次/秒，是首次启动期间的干扰，不是启动参数差异（逐个参数对比过）。
+
+## 待处理（第五轮后）
+
+- 运动中上传按帧 GPU 余量限流（发布页数 / 字节按上一帧 GPU 间隔调整），先把运动帧率恢复到第二轮水平。
+- 近景收敛要么减少要拉的字节（先补到中等精度的两档加载；合并空洞上限收回到 64 KiB / 12.5%），要么提高浏览器侧吞吐（测试用更快的静态服务器、或少量大请求）。
+
+## 待处理（第一轮时记录，运动长帧一项已由第二轮处理）
+
+- **运动长帧变多（4 → 13）**：运动时 CPU 中位数降到 2 ms，但离开包络那一帧要同步重证 19067 个实例并重建脏页，成本集中到单帧。候选：用缓存的实例世界 AABB 做更便宜的平面测试；或按运动方向放大包络、降低离开频率。需要先用逐帧 CPU 计时确认长帧确实来自重证，而不是放宽限流后单帧上传/发布变多。
+- **运动时 traversal GPU +2 ms**：包络更宽，更多边缘实例进入 GPU 遍历。可考虑 2 m / 6° 的取值，或按包络内的真实相机在 GPU 上精确剔除。
+- **冷启动 53 s 仍高于目标**：主线程大头仍是 `geometryTraversalPlan`（6.4 s）、`AssetWorkerPool`（4.5 s）、`OegPackV6.read`（3.0 s）。世界修订时复用上一次执行的计划页（设计 A.3）还没做。
+- **测试脚本的不确定性**：“近景细节”预设在两次运行中朝向不同（位置相同，viewProjection 不同），行走站点终点也不同，这两站不能跨运行比较；只有概览/回概览是同一视图。
+- 设计文档中 C3（池容量按设备）已删除：4 GiB 是页地址 ABI（2 位 bank + 30 位偏移）的上限。
+
+## 第六轮：读取移出主线程与 Worker 每页成本（2026-11-22）
+
+先排除缓存锁：`.local/iobench-transport.mjs` 在 Chrome 内对 dev server 与一个最简 Node range 服务器，比较 `cache: "no-store"` 与默认、同文件与分散文件、并发 6 与 16，结果无差别，假设不成立。引擎补细节期间同时探测：同一已缓存 256 KiB range，主线程 fetch p50 10.8 / p95 146 ms，专用 Worker 3.6 / 30 ms；服务器单次读盘 p50 0.2 ms。约束是主线程忙时 fetch 的派发与读 body。
+
+改动：
+
+1. **读取移出主线程**：新增 `RangeIoTransport` 与 `assets/workers/range-io-worker.ts`。页面里 `HttpRangeReadablePackV6.read` 交给 2 个 IO Worker 完成 fetch、响应校验（206、Content-Range、identity、长度，与调用线程路径一致）和读 body，错误按原类型重抛；Node 与测试仍走调用线程，`RangeIoTransport.configure(false)` 可关闭。
+2. **Worker 校验**：`prepareProductResidentAttributes` 把 meshlet / group / query 三套包围盒合成每轴一个区间，位置用 Float32Array、三角索引用 Uint8Array 读（原来每个分量一次 DataView 调用）；`validateDecodedPage` 只扫本页的组区间（原来扫到 Product 末尾）。接受与拒绝的条件不变（NaN 界原来就不拒绝任何坐标）。属性校验每页 4.2 → 约 3 ms。
+3. **运动中按 GPU 余量发布**：`GeometryPageStreamingRuntime` 记录每帧发布页数，按提交完成间隔调整运动批次：带发布的帧超过 max(60 Hz × 1.1, 无发布帧节奏 × 1.1) 时减半（最小 1/8），预算内每帧回升 1/8。`preparePublication` 增加 frameIndex 参数。
+4. **指标**：scheduler `pendingCoarse`（误差 ≥ 2 倍目标的当前视角待加载页）；residency `retiredNeverUsedPages` / `residentNeverUsedPages`；Worker 结果带分段 `phaseMs`；dev server `/__dev-io-stats`（每次 range 读盘耗时）。`stage-timing.mjs` 增加中等精度时间、加载进度分位、Worker 分段、服务器读盘、主线程延迟、主线程 / Worker fetch 对照和 range IO 计数，支持 `ZORAH_QUERY` / `ZORAH_RELOAD`。
+5. **可选 OPFS 区间缓存**（`?rangeCache=opfs`，默认关）：⚠ 开启后页面 180 s 内未开始渲染，原因未查，当前不可用。
+6. **试过并撤回**：细化预取 2 层 / 8 页 → 3 层 / 16 页，近景 6.4 → 6.8 s，无收益。
+
+近景单站（`stage-timing.mjs`，SSE 4）：
+
+| 指标 | 第五轮 | 读取移出前 | 第六轮 | 第六轮，C 盘首次读 |
+| --- | --- | --- | --- | --- |
+| 目录 | `zorah-coalesce-20261121/stage` | `zorah-phase-20261121d` | `zorah-rangeio-20261122b` | `zorah-cdrive-20261122` |
+| 冷启动 / 近景判定收敛 | 35.0 / 8.0 s | 34.0 / 8.1 s | 30.6 / 6.4 s | 31.9 / 6.7 s |
+| 近景中等精度 / 待加载归零 | — | 6.2 / — s | 4.5 / 4.5 s | 5.9 / 4.5 s |
+| 页数 / 上传 | 2992 / 468 MiB | 3115 / 502 MiB | 3130 / 492 MiB | 3032 / 473 MiB |
+| 补细节期间帧率 | 49.4 | 42.6 | 51.3 | 56.7 |
+| 单批读取 p50 / p95 | 122 / 284 ms | 136 / 338 ms | 95 / 237 ms | 104 / 255 ms |
+| 主线程延迟 p95 | — | 35.5 ms | 16.5 ms | — |
+
+结论：
+
+- 满速段约 750 页/秒，cooked Worker 同时约 8 个在忙（池 12 个），排队约 0.5。每页 Worker 时间约 10 ms：属性校验 3.0–3.6、绘制准备 1.5–1.9、zstd 与编码块 SHA-256/CRC 约 1.0、页校验与解码哈希约 0.45，另有约 3 ms 未计入分段（任务总耗时 31–34 s，分段合计 23–25 s）。这是当前上限。
+- C 盘首次读服务器单次 p50 0.6 ms，与 D 盘缓存热时相同量级；改用 NVMe 后磁盘不是约束项。
+- 待加载归零到判定收敛还有约 2 s，主要是 `view-settled` 确认与脚本的连续采样，不是加载。
+- 常驻页中约 15% 从未被遍历使用（约 2700 / 18300）。
+
+测试：engine / examples / validation 类型检查与文档检查（`check:quick`）通过；验证注册表通过；相关 23 个 Node 测试文件无新增失败。新增 4 个文件已按 Prettier 格式化、style-guard 0 条；修改的已有文件 style-guard 条数不高于 HEAD（这些文件在 HEAD 上本来就不是 Prettier 格式，未整体重排）。台账新增一条：`geometry-product-workload` 的文件级条目以本机路径为键（工具按绝对路径记录文件级失败，原条目是另一份 checkout 的路径），两条都保留。台账里 14 条 `env:native-cooker-temp` 在本机已通过，但它们是另一台机器的环境失败，未删除。全量 `test:node` 与 GPU oracle 未跑。
+
+## 待处理（第六轮后）
+
+按收益排序：
+
+1. 查清 Worker 每页未计入的约 3 ms（消息传递、小数组拷贝、GC），做不改格式、不改语义的提速。
+2. 决定属性校验是否改为信任 cook 期的发布校验（内容已经 SHA-256 身份验证）；需要明确决策。
+3. GPU 空窗口：窗口内 dispatch 改为间接、空窗口写 0 个工作组（设计 B）；概览 packet 仍占整帧约 42%，28 个窗口中 3 个有活。
+4. 两档加载：先补到 2 倍误差再补满。
+5. 冷启动重新归因（30 s 的构成本轮未拆）。
+6. 绘制准备（法线锥、provoking 拓扑）移到 cook 期，要改产品格式。
+7. 修 OPFS 区间缓存。
+8. `test-node.mjs` 文件级失败以绝对路径为键，跨 checkout 会误报，应改为相对路径。

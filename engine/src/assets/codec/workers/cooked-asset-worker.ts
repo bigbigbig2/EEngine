@@ -263,6 +263,7 @@ async function prepare(
         : read(registration.url, String(task.span.offset), task.span.bytes);
       const ioMs = 0;
       let busyMs = 0;
+      const phaseMs = { block: 0, validate: 0, hash: 0, query: 0, attributes: 0, draw: 0 };
       const pages = [];
       if (task.pages.length !== task.span.pageIds.length)
         throw new Error("Cooked page metadata domain mismatch");
@@ -312,16 +313,27 @@ async function prepare(
           registration.verifyPageSha256,
         );
         const bytes = decoded.bytes.buffer as ArrayBuffer;
+        if (decoded.phaseMs) {
+          phaseMs.block += decoded.phaseMs.block;
+          phaseMs.validate += decoded.phaseMs.validate;
+          phaseMs.hash += decoded.phaseMs.hash;
+        }
+        let phaseAt = performance.now();
         if (decoded.queryBytes !== undefined) {
           await verifyGeometryQueryPage(registration.descriptor, pageId, decoded.queryBytes);
         }
+        phaseMs.query += performance.now() - phaseAt;
+        phaseAt = performance.now();
         const numeric = prepareProductResidentAttributes(
           registration.descriptor,
           pageId,
           bytes,
           decoded.queryBytes,
         );
+        phaseMs.attributes += performance.now() - phaseAt;
+        phaseAt = performance.now();
         const draw = await prepareResidentDrawPage(registration.descriptor, pageId, bytes, true);
+        phaseMs.draw += performance.now() - phaseAt;
         const prepared = Object.freeze({ ...numeric, draw });
         transfer.add(draw.rows.buffer);
         transfer.add(draw.topology.buffer);
@@ -351,6 +363,7 @@ async function prepare(
           : encoded.byteLength,
         ioMs,
         busyMs,
+        phaseMs,
       };
     } else {
       throw new Error("Retired Cooked texture protocol; recook schema4 images");

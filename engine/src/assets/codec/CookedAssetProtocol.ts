@@ -95,6 +95,8 @@ export type CookedAssetResult = CookedTaskHeader & { readonly decoderMemoryBytes
         readonly encodedBytes: number;
         readonly ioMs: number;
         readonly busyMs: number;
+        /** Diagnostic per-phase Worker wall time summed over this task's pages. */
+        readonly phaseMs?: Readonly<Record<string, number>>;
       }
   );
 

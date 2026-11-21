@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import { GeometryProductMultiRuntimeV1 } from "../../.test-dist/gpu/GeometryProductMultiRuntime.js";
 import { geometryProductGpuBudgetEvidence } from "../../.test-dist/gpu/GeometryProductGpuBudget.js";
-import { extendGeometryUnusedReclamation, planGeometryReplacement } from "../../.test-dist/gpu/GeometryResidencyPolicy.js";
+import { planGeometryReplacement, selectGeometryUnusedHeadroom } from "../../.test-dist/gpu/GeometryResidencyPolicy.js";
 import { streamingProductFixture } from "../helpers/geometry-product-fixture.mjs";
 import { geometryPublicationCommand } from "../helpers/geometry-publication.mjs";
 
@@ -53,7 +53,8 @@ test("unused batch reclamation preserves every mapping on abort and every physic
     const request = residents[3].allocationRequest(incoming);
     const exact = planGeometryReplacement({ category: 3, priority: 1 }, candidates,
       pages => residents[3].canAllocateAfterRetiring(request, pages.map(page => page.lease)));
-    const batch = extendGeometryUnusedReclamation(exact, candidates, 3 * 176, 3);
+    assert.ok(exact.length > 0, "the incoming page needs at least one victim");
+    const batch = selectGeometryUnusedHeadroom(candidates, 3 * 176, 3);
     assert.equal(batch.length, 3);
     for (const page of batch) page.residency.beginRetirePage(page.pageId);
     const abort = geometryPublicationCommand();

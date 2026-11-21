@@ -137,6 +137,14 @@ export function snapshotUnverifiedGeometryPageV1(page: GeometryPageProductV1): G
   });
 }
 
+/** Physical placement of a page's render payload, used only to coalesce transport. */
+export interface GeometryPageLocalityV1 {
+  /** Transport object identity, for example an absolute shard URL. */
+  readonly key: string;
+  readonly offset: number;
+  readonly bytes: number;
+}
+
 export interface GeometryProductRevisionSourceV1 {
   readonly descriptor: GeometryProductDescriptorV1;
   /** Optional source-scene asset mapping for bounded shard Products. */
@@ -158,6 +166,10 @@ export interface GeometryProductRevisionSourceV1 {
     priority?: 0 | 1 | 2,
     purpose?: GeometryPageReadPurpose
   ): Promise<readonly GeometryPageProductV1[]>;
+  /** Placement of a page's render payload when already known synchronously,
+   * so a scheduler can read neighbours of other Products in the same wave.
+   * Undefined means unknown for now; it never affects correctness. */
+  pageLocality?(pageId: number): GeometryPageLocalityV1 | undefined;
   release(): void;
 }
 
@@ -220,6 +232,9 @@ export function snapshotGeometryProductSourceV1(
             purpose?: GeometryPageReadPurpose
           ) => provider.readPages!(pageIds, signal, priority, purpose)
         }),
+    ...(provider.pageLocality === undefined
+      ? {}
+      : { pageLocality: (pageId: number) => provider.pageLocality!(pageId) }),
     release: () => provider.release()
   });
   capturedGeometrySources.add(source);

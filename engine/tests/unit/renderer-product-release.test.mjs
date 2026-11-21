@@ -78,7 +78,7 @@ test("ordinary rendering starts view admission and budgets the next model public
   renderer._publications.set(scene, { hasUnpublishedModels: () => true, captureFields: () => true,
     capturePublishedMotion() {} });
   renderer.render([{}]);
-  assert.deepEqual(preparations[1], [scene, true, true, undefined, 8]);
+  assert.deepEqual(preparations[1], [scene, true, true, undefined, 32]);
 });
 
 test("startup attachment abort rejects and removes its ownership without requiring a frame", async () => {

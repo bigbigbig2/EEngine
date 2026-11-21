@@ -179,11 +179,11 @@ test("all execution bins partition one packet and optional topology has a separa
   const portable = viewGeometryCapacity(16384, 6, true);
   assert.equal(native.payloadBytes, 16 * 128 * 16384);
   assert.equal(portable.payloadBytes, 12 * 128 * 16384);
-  const large = viewGeometryCapacity(65536, 6, false);
-  assert.equal(large.payloadBytes, 128 * 1024 ** 2);
-  assert.equal(((65535 << 8) | 255) >>> 0, 16777215,
+  const large = viewGeometryCapacity(131072, 6, false);
+  assert.equal(large.payloadBytes, 256 * 1024 ** 2);
+  assert.equal(((131071 << 8) | 255) >>> 0, 33554431,
     "largest ref/alias remains an exact uint32 index independent of pixel identity");
-  assert.throws(() => viewGeometryCapacity(65537, 6, false), RangeError);
+  assert.throws(() => viewGeometryCapacity(131073, 6, false), RangeError);
   assert.equal(viewGeometryCapacity(16384, 100, false).payloadBytes, native.payloadBytes);
 });
 

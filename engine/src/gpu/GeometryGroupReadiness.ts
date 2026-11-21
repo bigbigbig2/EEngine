@@ -64,6 +64,55 @@ export class GeometryGroupReadiness {
     return [...result];
   }
 
+  /**
+   * Pages holding finer groups below this page's groups, breadth first over
+   * at most `depth` levels, excluding physically resident pages and the page
+   * itself. Used only for predictive prefetch; at most `limit` pages.
+   */
+  descendantPages(pageId: number, depth: number, limit: number): readonly number[] {
+    const result: number[] = [];
+    if (depth < 1 || limit < 1) {
+      return result;
+    }
+    const seenPages = new Set<number>([pageId]);
+    const seenGroups = new Set<number>();
+    const page = decodeGeometryProductPageRecordV1(this.descriptor, pageId);
+    let frontier: number[] = [];
+    for (let group = page.firstGroup; group < page.firstGroup + page.groupCount; group++) {
+      frontier.push(group);
+    }
+    for (let level = 0; level < depth && frontier.length > 0; level++) {
+      const next: number[] = [];
+      for (const group of frontier) {
+        for (
+          let edge = this.topology.childOffsets[group]!;
+          edge < this.topology.childOffsets[group + 1]!;
+          edge++
+        ) {
+          const child = this.topology.children[edge]!;
+          if (seenGroups.has(child)) {
+            continue;
+          }
+          seenGroups.add(child);
+          next.push(child);
+          const childPage = this.topology.pages[child]!;
+          if (seenPages.has(childPage)) {
+            continue;
+          }
+          seenPages.add(childPage);
+          if (!this.physical.has(childPage)) {
+            result.push(childPage);
+            if (result.length >= limit) {
+              return result;
+            }
+          }
+        }
+      }
+      frontier = next;
+    }
+    return result;
+  }
+
   canRetire(pageId: number, retiring: ReadonlySet<number> = new Set()): boolean {
     const page = decodeGeometryProductPageRecordV1(this.descriptor, pageId);
     for (let group = page.firstGroup; group < page.firstGroup + page.groupCount; group++) {

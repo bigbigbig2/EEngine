@@ -204,6 +204,19 @@ export class AssetRelease {
     return Object.freeze({ ...location, uri: new URL(location.uri, this.url).href });
   }
 
+  /**
+   * Synchronous blob placement when its locator page is already cached, or a
+   * startup location. Never fetches; undefined means not known yet.
+   */
+  peekLocation(id: string): ReleaseBlobLocation | undefined {
+    const startup = this.#startupLocations.get(id);
+    if (startup) {
+      return startup;
+    }
+    const location = this.#pages.get(id.slice(0, 2))?.get(id);
+    return location ? Object.freeze({ ...location, uri: new URL(location.uri, this.url).href }) : undefined;
+  }
+
   async location(id: string, signal?: AbortSignal): Promise<ReleaseBlobLocation> {
     checkedImageHash(id);
     this.#abort.signal.throwIfAborted();

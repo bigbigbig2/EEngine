@@ -24,6 +24,12 @@ import {
   geometryTraversalTriangleUpperBound
 } from "./GeometryTraversalPlan.js";
 import { GeometryTraversalPlanPages } from "./GeometryTraversalPlanPages.js";
+import {
+  GEOMETRY_INSTANCE_BOX_WORDS,
+  GeometryTraversalViewEnvelope,
+  geometryInstanceBoxOutside,
+  writeGeometryInstanceBox
+} from "./GeometryTraversalViewEnvelope.js";
 import { packHierarchyViewUniform, HIERARCHICAL_VIEW_OFFSETS } from "./GeometryViewUniform.js";
 import {
   GeometryTraversalCertificateBuilder,
@@ -36,6 +42,7 @@ import {
   VIEW_GEOMETRY_BIN_WORDS,
   VIEW_CLUSTER_REF_BYTES,
   VIEW_GEOMETRY_PACKET_CAPACITY,
+  DEFAULT_VIEW_GEOMETRY_MAX_BYTES,
   VIEW_GEOMETRY_NODE_CAPACITY,
   VIEW_GEOMETRY_REF_QUEUE_CAPACITY,
   type ViewGeometryCapacity
@@ -64,6 +71,9 @@ interface PipelinePack {
 }
 const packs = new WeakMap<GPUDevice, Map<string, PipelinePack>>();
 const bankProfile = (device: GPUDevice) => 4;
+/** Plan inputs per traversal plan page; see GeometryTraversalPlanPages. */
+const TRAVERSAL_PLAN_PAGE_INSTANCES = 1024;
+
 const provokingProfile = (device: GPUDevice) => !device.features.has("primitive-index" as GPUFeatureName);
 
 function pipelinePack(graphics: GraphicsContext): PipelinePack {
@@ -276,6 +286,11 @@ export class ViewGeometryExecution {
   #certificateRequiredFlags = -1;
   #certificateExcludedFlags = -1;
   #certificateRefinement = 0;
+  /** Moving-view envelope for the all-LOD instance proofs; undefined forces a rebuild. */
+  #envelope: GeometryTraversalViewEnvelope | undefined = undefined;
+  /** World oriented box of each plan input's all-LOD render envelope,
+   * GEOMETRY_INSTANCE_BOX_WORDS per input. Rebuilt when instance records change. */
+  #instanceBoxes = new Float64Array(0);
   readonly #nodeCapacity: number;
   readonly #refCapacity: number;
   readonly #directRefs: boolean;
@@ -354,7 +369,7 @@ export class ViewGeometryExecution {
     readonly runtime: GpuRenderWorldRuntime,
     readonly scene: GpuSceneBindings,
     readonly camera: GPUBuffer,
-    maxPacketBytes = 128 * 1024 ** 2,
+    maxPacketBytes = DEFAULT_VIEW_GEOMETRY_MAX_BYTES,
     readonly raster = true,
     previous?: ViewGeometryExecution,
     readonly role: "opaque" | "transparent" = "opaque",
@@ -428,7 +443,14 @@ export class ViewGeometryExecution {
       ? this.capacity.refs
       : boundedCapacity(potentialRefs, VIEW_GEOMETRY_REF_QUEUE_CAPACITY);
     this.#ownsInstances = sharedInstances === undefined;
-    this.plan = new GeometryTraversalPlanPages(this.#planInputs, this.#refCapacity, this.#nodeCapacity);
+    // Small pages keep a view-envelope rebuild proportional to the instances
+    // whose result changed, instead of rebuilding and re-uploading every seed.
+    this.plan = new GeometryTraversalPlanPages(
+      this.#planInputs,
+      this.#refCapacity,
+      this.#nodeCapacity,
+      TRAVERSAL_PLAN_PAGE_INSTANCES
+    );
     try {
       this.resident = product.residentClusters;
       const storage = GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST | GPUBufferUsage.COPY_SRC;
@@ -625,12 +647,12 @@ export class ViewGeometryExecution {
         revision !== this.#certificateRevision ||
         requiredFlags !== this.#certificateRequiredFlags ||
         excludedFlags !== this.#certificateExcludedFlags;
-      let viewChanged = flagsChanged;
+      let exactChanged = false;
       for (let plane = 0; plane < 6; plane++) {
         for (let lane = 0; lane < 4; lane++) {
           const index = plane * 4 + lane,
             value = view.frustumPlanes[plane]![lane]!;
-          viewChanged ||= this.#certificatePlanes[index] !== value;
+          exactChanged ||= this.#certificatePlanes[index] !== value;
           this.#certificatePlanes[index] = value;
         }
       }
@@ -652,16 +674,31 @@ export class ViewGeometryExecution {
                       ? view.verticalWorldSize
                       : view.nearPlane
                     : Number(view.kind === "orthographic");
-        viewChanged ||= !Object.is(this.#certificateProjection[i], value);
+        exactChanged ||= !Object.is(this.#certificateProjection[i], value);
         this.#certificateProjection[i] = value;
       }
-      if (boundsChanged || viewChanged) {
+      // The all-LOD instance proof uses each asset's cached render envelope,
+      // which a bounds revision does not change. Bounds revisions only stale
+      // exact certificates and dirty their own plan pages in plan.update().
+      const envelopeValid = !flagsChanged && this.#envelope !== undefined && this.#envelope.contains(view);
+      if (!envelopeValid) {
         const records = this.graphics.gpu_scene.geometryTraversalRecords(this.runtime.instanceHandle);
-        // Measured moving-view proof cost exceeds the saved empty commands.
-        // Use the complete topology/DAG bound; only prove the cheap all-LOD
-        // instance envelope here. GPU roots, selection and demand are intact.
-        const certificateView = new GeometryTraversalCertificateView(view);
-        for (const input of this.#planInputs) {
+        // Re-prove every instance's all-LOD bounds against a view envelope
+        // that also contains every nearby camera (GeometryTraversalViewEnvelope),
+        // so ordinary motion inside it needs no proof and no plan rebuild.
+        // Orthographic or degenerate views get no envelope and are proven
+        // exactly every time they change, as before. Only inputs whose result
+        // changed, or that held an exact certificate, dirty their plan page.
+        this.#envelope = GeometryTraversalViewEnvelope.create(view);
+        const planes = this.#envelope?.view.frustumPlanes ?? view.frustumPlanes;
+        const boxWords = this.#planInputs.length * GEOMETRY_INSTANCE_BOX_WORDS;
+        const refreshBoxes = flagsChanged || this.#instanceBoxes.length !== boxWords;
+        if (this.#instanceBoxes.length !== boxWords) {
+          this.#instanceBoxes = new Float64Array(boxWords);
+        }
+        const boxes = this.#instanceBoxes;
+        for (let inputIndex = 0; inputIndex < this.#planInputs.length; inputIndex++) {
+          const input = this.#planInputs[inputIndex]!;
           if (flagsChanged || input.roleExcluded === undefined) {
             const flags = records.getUint32(
               input.ordinal * GPU_INSTANCE_RECORD_STRIDE + GPU_INSTANCE_RECORD_OFFSETS.flags,
@@ -672,20 +709,41 @@ export class ViewGeometryExecution {
               (flags & requiredFlags) !== requiredFlags ||
               (flags & excludedFlags) !== 0;
           }
-          if (input.roleExcluded) {
-            input.certifiedEmpty = true;
-            input.certificate = undefined;
-            continue;
+          let certifiedEmpty = true;
+          if (!input.roleExcluded) {
+            if (refreshBoxes) {
+              writeGeometryInstanceBox(boxes, inputIndex, records, input.ordinal, input.asset);
+            }
+            certifiedEmpty = geometryInstanceBoxOutside(boxes, inputIndex, planes);
           }
-          const proof = this.certificateBuilder(input.asset);
-          proof.prepare(records, input.ordinal, certificateView);
-          input.certifiedEmpty = proof.outside();
+          if (certifiedEmpty !== input.certifiedEmpty || input.certificate !== undefined) {
+            this.plan.invalidateInput(inputIndex);
+          }
+          input.certifiedEmpty = certifiedEmpty;
           input.certificate = undefined;
         }
-        this.plan.invalidateAll();
         this.#certificateRefinement = 0;
         command?.onAborted.addOne(() => {
           this.#certificateRevision = -1;
+          this.#envelope = undefined;
+          this.plan.invalidateAll();
+        });
+      } else if (exactChanged || boundsChanged) {
+        // Moving inside the envelope: certifiedEmpty still holds, but exact
+        // capacity certificates belong to the previous view. Drop them; the
+        // proof restarts once the view is stable again.
+        for (let inputIndex = 0; inputIndex < this.#planInputs.length; inputIndex++) {
+          const input = this.#planInputs[inputIndex]!;
+          if (input.certificate !== undefined) {
+            input.certificate = undefined;
+            this.plan.invalidateInput(inputIndex);
+          }
+        }
+        this.#certificateRefinement = 0;
+        command?.onAborted.addOne(() => {
+          this.#certificateRevision = -1;
+          this.#envelope = undefined;
+          this.plan.invalidateAll();
         });
       } else if (this.#certificateRefinement < this.#planInputs.length) {
         // Stable views can finish the optional capacity proof over several
@@ -740,6 +798,8 @@ export class ViewGeometryExecution {
         }
         command?.onAborted.addOne(() => {
           this.#certificateRevision = -1;
+          this.#envelope = undefined;
+          this.plan.invalidateAll();
         });
       }
     }

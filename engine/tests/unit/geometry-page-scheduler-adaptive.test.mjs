@@ -78,3 +78,34 @@ test("IO and GPU credits react independently and recover slowly", () => {
   assert.equal(io.maxUploadBytesPerFrame, cap.maxUploadBytesPerFrame);
   assert.ok(io.maxConcurrentReads > 1 && io.maxConcurrentReads < cap.maxConcurrentReads);
 });
+
+test("a steadily slow scene is not throttled; only a spike against its own cadence is", () => {
+  const scheduler = new GeometryPageSchedulerV1({
+    maxConcurrentReads: 4,
+    maxInFlightBytes: 8 * 1024 * 1024,
+    maxUploadBytesPerFrame: 4 * 1024 * 1024,
+  });
+  const cap = scheduler.budget();
+  // 40 ms is far slower than 60 Hz, but it is this scene's steady cadence.
+  for (let frame = 0; frame < 32; frame++) {
+    const budget = scheduler.setPressure({ cameraState: "stable", frameTimeMs: 40 });
+    assert.equal(budget.maxUploadBytesPerFrame, cap.maxUploadBytesPerFrame);
+  }
+  assert.equal(scheduler.evidence().adaptive.lastPressure.framePressure, 0);
+  assert.equal(scheduler.evidence().adaptive.throttledFrames, 0);
+  // 120 ms is three times the steady median: a real spike.
+  const spike = scheduler.setPressure({ cameraState: "stable", frameTimeMs: 120 });
+  assert.ok(scheduler.evidence().adaptive.lastPressure.framePressure > 0.35);
+  assert.ok(spike.maxUploadBytesPerFrame < cap.maxUploadBytesPerFrame);
+  // Too few samples give no baseline and therefore no relative pressure.
+  const fresh = new GeometryPageSchedulerV1({
+    maxConcurrentReads: 4,
+    maxInFlightBytes: 8 * 1024 * 1024,
+    maxUploadBytesPerFrame: 4 * 1024 * 1024,
+  });
+  fresh.setPressure({ frameTimeMs: 200 });
+  assert.equal(fresh.evidence().adaptive.lastPressure.framePressure, 0);
+  // An explicit target keeps the absolute contract.
+  fresh.setPressure({ frameTimeMs: 30, targetFrameTimeMs: 16.67 });
+  assert.ok(fresh.evidence().adaptive.lastPressure.framePressure > 0);
+});

@@ -616,6 +616,15 @@ export class AssetReleaseScene {
                   const source: GeometryProductRevisionSourceV1 = {
                     descriptor,
                     replayable: true,
+                    // Known synchronously once the locator page is cached; the
+                    // scheduler reads shard neighbours of other Models together.
+                    pageLocality: (id) => {
+                      const page = product.pages[id];
+                      const location = page ? owner.release.peekLocation(page.geometry) : undefined;
+                      return location
+                        ? { key: location.uri, offset: Number(location.offset), bytes: location.bytes }
+                        : undefined;
+                    },
                     readPage: async (id, readSignal, priority, purpose) =>
                       (await source.readPages!([id], readSignal, priority, purpose))[0]!,
                     readPages: async (ids, readSignal, priority = 0, purpose = "query") => {

@@ -13,6 +13,7 @@
     "typecheck:vsm": "tsc --noEmit -p modules/vsm-lab/tsconfig.json",
     "build:vsm": "npm run typecheck:vsm && vite build --config modules/vsm-lab/vite.config.ts",
     "dev": "vite --host 0.0.0.0 --strictPort",
+    "dev:h2": "vite --host 0.0.0.0 --strictPort --port 5175",
     "typecheck": "tsc --noEmit",
     "test": "node --test \"tests/*.test.mjs\"",
     "build": "npm run typecheck && vite build",

@@ -1,12 +1,73 @@
+// Range serving for explicit local asset mounts. Streaming releases issue
+// thousands of small range reads across thousands of multi-MiB shard files.
+// Opening a file per request is expensive on Windows (real-time scanning on
+// open, realpath per request); keep recently used files open and serve
+// ranges with positional reads instead.
 import { createReadStream } from "node:fs";
-import { readFile, realpath, stat } from "node:fs/promises";
+import { open, readFile, realpath, stat } from "node:fs/promises";
 import { isAbsolute, relative, resolve } from "node:path";
 import { localAssetPaths, localAssetScenes } from "./local-asset-paths.mjs";
+
+/** Open shard handles kept across requests, least recently used first. */
+const MAX_OPEN_FILES = 512;
+/** Ranges up to this size are read into memory and sent in one write. */
+const MAX_BUFFERED_RANGE = 32 * 1024 * 1024;
 
 const isWithin = (root, path) => {
   const name = relative(root, path);
   return name !== ".." && !name.startsWith("../") && !name.startsWith("..\\") && !isAbsolute(name);
 };
+
+/** Recent positional-read timings for diagnostics (GET /__dev-io-stats). */
+const IO_STATS_CAPACITY = 32768;
+const ioStats = [];
+function recordRead(startedMs, bytes) {
+  if (ioStats.length >= IO_STATS_CAPACITY) ioStats.shift();
+  ioStats.push([Math.round(startedMs), Number((performance.now() - startedMs).toFixed(2)), bytes]);
+}
+
+/** path -> { handle, size } promise; Map order is LRU order. */
+const openFiles = new Map();
+/** mount root -> real path, and source -> real path (immutable release files). */
+const realPaths = new Map();
+
+async function cachedRealpath(path) {
+  let value = realPaths.get(path);
+  if (value === undefined) {
+    value = realpath(path);
+    realPaths.set(path, value);
+    value.catch(() => realPaths.delete(path));
+  }
+  return value;
+}
+
+function openShared(path) {
+  let entry = openFiles.get(path);
+  if (entry) {
+    openFiles.delete(path);
+    openFiles.set(path, entry);
+    return entry;
+  }
+  entry = (async () => {
+    const handle = await open(path, "r");
+    try {
+      const info = await handle.stat();
+      return { handle, size: info.size, isFile: info.isFile() };
+    } catch (error) {
+      await handle.close();
+      throw error;
+    }
+  })();
+  entry.catch(() => openFiles.delete(path));
+  openFiles.set(path, entry);
+  while (openFiles.size > MAX_OPEN_FILES) {
+    const [oldest, value] = openFiles.entries().next().value;
+    openFiles.delete(oldest);
+    // In-flight reads on an evicted handle keep their own promise; close later.
+    value.then(({ handle }) => setTimeout(() => handle.close().catch(() => {}), 5000), () => {});
+  }
+  return entry;
+}
 
 /** Explicit mounts only: never expose the repository's entire .local tree. */
 export function localAssetMounts(name, mounts) {
@@ -15,6 +76,13 @@ export function localAssetMounts(name, mounts) {
     configureServer(server) {
       server.middlewares.use(async (request, response, next) => {
         const url = request.url?.split("?")[0] ?? "";
+        if (url === "/__dev-io-stats") {
+          // [startMs, readMs, bytes] per buffered range read; ?reset=1 clears.
+          const body = JSON.stringify(ioStats);
+          if (request.url.includes("reset=1")) ioStats.length = 0;
+          response.writeHead(200, { "Content-Type": "application/json", "Cache-Control": "no-store" }).end(body);
+          return;
+        }
         const mount = mounts.find((entry) =>
           entry.file ? url === entry.route : url.startsWith(entry.route)
         );
@@ -37,12 +105,16 @@ export function localAssetMounts(name, mounts) {
         }
         try {
           // Also reject symlinks/junctions escaping a mount's physical root.
-          if (!mount.file && !isWithin(await realpath(mount.root), await realpath(source))) {
+          if (!mount.file && !isWithin(await cachedRealpath(mount.root), await cachedRealpath(source))) {
             response.writeHead(403).end("Invalid local asset path");
             return;
           }
-          const info = await stat(source);
-          if (!info.isFile()) {
+          // Single-file mounts (release.json, scene-info.json) may be rewritten
+          // by a re-cook; only immutable directory mounts reuse handles.
+          const shared = mount.file ? undefined : await openShared(source);
+          const info = shared ?? (await stat(source));
+          const isFile = shared ? shared.isFile : info.isFile();
+          if (!isFile) {
             response.writeHead(404).end("Local asset is not a file");
             return;
           }
@@ -61,14 +133,28 @@ export function localAssetMounts(name, mounts) {
             response.writeHead(416, { "Content-Range": `bytes */${size}` }).end();
             return;
           }
+          const length = Math.max(0, end - start + 1);
           response.writeHead(match ? 206 : 200, {
             "Accept-Ranges": "bytes",
-            "Content-Length": Math.max(0, end - start + 1),
+            "Content-Length": length,
             "Content-Type": source.endsWith(".json") ? "application/json" : "application/octet-stream",
             "Cache-Control": "no-store",
             ...(match ? { "Content-Range": `bytes ${start}-${end}/${size}` } : {})
           });
           if (request.method === "HEAD" || size === 0) return response.end();
+          if (shared && length <= MAX_BUFFERED_RANGE) {
+            const buffer = Buffer.allocUnsafe(length);
+            const readStarted = performance.now();
+            let offset = 0;
+            while (offset < length) {
+              const { bytesRead } = await shared.handle.read(buffer, offset, length - offset, start + offset);
+              if (bytesRead === 0) throw new Error("Local asset ended before its declared size");
+              offset += bytesRead;
+            }
+            recordRead(readStarted, length);
+            response.end(buffer);
+            return;
+          }
           const stream = createReadStream(source, { start, end });
           response.on("close", () => stream.destroy());
           stream.on("error", (error) => response.destroy(error));

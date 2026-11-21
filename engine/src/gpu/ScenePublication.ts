@@ -195,6 +195,11 @@ export class ScenePublication {
   private publishedModels = new Set<object>();
   private pendingModelCount: number | undefined;
   private directoryPlacements = new Map<string, Placement>();
+  /**
+   * World-space camera position for streaming publication batches. When set,
+   * bounded batches admit the models that look largest from here first.
+   */
+  streamingFocus: readonly [number, number, number] | undefined = undefined;
   private readonly placementsByContent = new Map<object, Set<Placement>>();
   private readonly directoryNodes = new Map<Mesh | ModelInstance, Placement>();
   private readonly directorySourceKeys = new Map<RenderSource, Set<string>>();
@@ -987,6 +992,46 @@ export class ScenePublication {
     }
     return placements;
   }
+  /**
+   * Orders pending coarse models by the angular size of their nearest
+   * placement seen from `focus` (surface distance over world radius), so a
+   * streaming world fills in around the camera first. O(placements); runs
+   * once per bounded publication batch.
+   */
+  private nearestFirst<T extends { readonly identity: object }>(
+    contents: readonly T[],
+    focus: readonly [number, number, number]
+  ): T[] {
+    const score = new Map<object, number>();
+    for (const placement of this.directoryPlacements.values()) {
+      for (const primitive of placement.primitives) {
+        const sphere = primitive.boundsSphere;
+        if (sphere === undefined) {
+          continue;
+        }
+        const transform = primitive.transform;
+        const x = transform[0]! * sphere[0] + transform[4]! * sphere[1] + transform[8]! * sphere[2] + transform[12]! - focus[0];
+        const y = transform[1]! * sphere[0] + transform[5]! * sphere[1] + transform[9]! * sphere[2] + transform[13]! - focus[1];
+        const z = transform[2]! * sphere[0] + transform[6]! * sphere[1] + transform[10]! * sphere[2] + transform[14]! - focus[2];
+        const scale = Math.max(
+          Math.hypot(transform[0]!, transform[1]!, transform[2]!),
+          Math.hypot(transform[4]!, transform[5]!, transform[6]!),
+          Math.hypot(transform[8]!, transform[9]!, transform[10]!)
+        );
+        const radius = Math.max(sphere[3] * scale, 1e-3);
+        const value = Math.max(0, Math.hypot(x, y, z) - radius) / radius;
+        const identity = (primitive.content ?? placement.content).identity;
+        const previous = score.get(identity);
+        if (previous === undefined || value < previous) {
+          score.set(identity, value);
+        }
+      }
+    }
+    return [...contents].sort(
+      (left, right) => (score.get(left.identity) ?? Infinity) - (score.get(right.identity) ?? Infinity)
+    );
+  }
+
   /** Preparation does not acknowledge source journals or change membership. */
   async prepare(
     metadataOnly = false,
@@ -1066,10 +1111,13 @@ export class ScenePublication {
           }
         }
         const allPendingContents = coarseContents.filter((content) => !this.publishedModels.has(content.identity));
-        const pendingContents = allPendingContents.filter(
+        let pendingContents = allPendingContents.filter(
           (content) =>
             (visibleContents === null || visibleContents.has(content.identity))
         );
+        if (maxModels !== undefined && this.streamingFocus !== undefined && pendingContents.length > maxModels) {
+          pendingContents = this.nearestFirst(pendingContents, this.streamingFocus);
+        }
         const batchContents =
           maxModels === undefined
             ? pendingContents

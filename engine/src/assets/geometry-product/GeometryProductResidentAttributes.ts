@@ -20,6 +20,8 @@ import {
 export { geometryQueryContentHash } from "./GeometryQueryProduct.js";
 
 const preparedPages = new WeakMap<GeometryPageProductV1, ProductResidentPage>();
+/** Typed-array position reads match DataView little-endian reads only on LE hosts. */
+const LITTLE_ENDIAN = new Uint8Array(new Uint32Array([1]).buffer)[0] === 1;
 const pageCredits = new WeakMap<GeometryPageProductV1, () => void>();
 const drawPages = new WeakMap<ArrayBuffer, Map<boolean, Promise<ResidentClusterPage>>>();
 
@@ -128,6 +130,12 @@ export function prepareProductResidentAttributes(
   let queryCursor = 0;
   const groupBounds = new Float32Array(pageRecord.groupCount * 6);
   const refineEdges: number[] = [];
+  const pageBytes = new Uint8Array(bytes);
+  // Per-axis tightest enclosing bound of meshlet, group and query graph. A
+  // NaN bound never rejected a coordinate before (comparisons were false), so
+  // it is skipped here; every finite bound still applies.
+  const low = new Float64Array(3);
+  const high = new Float64Array(3);
   for (let group = pageRecord.firstGroup; group < pageRecord.firstGroup + pageRecord.groupCount; group++) {
     const offset = directory.getUint32(group * 16 + 4, true);
     const payload = directory.getUint32(group * 16 + 8, true);
@@ -222,27 +230,54 @@ export function prepareProductResidentAttributes(
       const triStart = offset + meshlet.triangleByteOffset;
       const triEnd = triStart + meshlet.triangleCount * 3;
       const vCount = meshlet.vertexCount;
+      if (triEnd > pageBytes.length) {
+        throw new RangeError("Offset is outside the bounds of the DataView");
+      }
       for (let corner = triStart; corner < triEnd; corner++) {
-        if (page.getUint8(corner) >= vCount) {
+        if (pageBytes[corner]! >= vCount) {
           throw new RangeError("Product triangle references a missing resident vertex");
         }
       }
       const vertexBase = offset + meshlet.vertexByteOffset;
+      for (let axis = 0; axis < 3; axis++) {
+        let lo = -Infinity;
+        let hi = Infinity;
+        for (const bound of [
+          meshlet.bboxMin[axis]!,
+          header.bboxMin[axis]!,
+          query.getFloat32(graphAt + 48 + axis * 4, true),
+        ]) {
+          if (bound > lo) {
+            lo = bound;
+          }
+        }
+        for (const bound of [
+          meshlet.bboxMax[axis]!,
+          header.bboxMax[axis]!,
+          query.getFloat32(graphAt + 60 + axis * 4, true),
+        ]) {
+          if (bound < hi) {
+            hi = bound;
+          }
+        }
+        low[axis] = lo;
+        high[axis] = hi;
+      }
+      // SoA positions: axis-major runs of vertexCount floats from a 4-aligned base.
+      const positions =
+        LITTLE_ENDIAN && vertexBase + vCount * 12 <= bytes.byteLength
+          ? new Float32Array(bytes, vertexBase, vCount * 3)
+          : undefined;
       for (let vertex = 0; vertex < meshlet.vertexCount; vertex++) {
         const at = vertexBase + vertex * 4;
         for (let axis = 0; axis < 3; axis++) {
-          const coordinate = page.getFloat32(at + axis * meshlet.vertexCount * 4, true);
+          const coordinate = positions
+            ? positions[axis * vCount + vertex]!
+            : page.getFloat32(at + axis * vCount * 4, true);
           if (!Number.isFinite(coordinate)) {
             throw new RangeError("Product resident attributes contain nonfinite position values");
           }
-          if (
-            coordinate < meshlet.bboxMin[axis]! ||
-            coordinate > meshlet.bboxMax[axis]! ||
-            coordinate < header.bboxMin[axis]! ||
-            coordinate > header.bboxMax[axis]! ||
-            coordinate < query.getFloat32(graphAt + 48 + axis * 4, true) ||
-            coordinate > query.getFloat32(graphAt + 60 + axis * 4, true)
-          ) {
+          if (coordinate < low[axis]! || coordinate > high[axis]!) {
             throw new RangeError("Product query/shared bounds do not contain decoded vertex");
           }
         }

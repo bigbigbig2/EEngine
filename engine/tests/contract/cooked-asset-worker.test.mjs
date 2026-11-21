@@ -287,7 +287,9 @@ test("Cooked Worker batch validates, transfers, cancels, re-registers and releas
       undefined,
       "render",
     );
-    assert.deepEqual(requests.sort(), ["bytes=0-175", "bytes=260-435"]);
+    // Render reads skip query payloads; the small hole between the two render
+    // spans is fetched inside one coalesced range rather than two requests.
+    assert.deepEqual(requests.sort(), ["bytes=0-435"]);
     for (const page of renderPages) {
       assert.equal(page.queryBytes, undefined);
       assert.equal(preparedResidentPage(page).queryGeometry, undefined);
