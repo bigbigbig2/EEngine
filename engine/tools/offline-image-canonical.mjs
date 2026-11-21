@@ -1,3 +1,4 @@
+import { NATIVE_RESAMPLER_PATH } from "./native-tool-paths.mjs";
 import { readFile, writeFile } from "node:fs/promises";
 import { join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -12,7 +13,7 @@ import { imageMipCount } from "../.test-dist/assets/ImageTextureProduct.js";
 import { resampleOfflineMipChain } from "./offline-image-resample.mjs";
 
 const root = fileURLToPath(new URL("../../", import.meta.url));
-const executable = resolve(root, ".local/image-resample-build/image-resample.exe");
+const executable = NATIVE_RESAMPLER_PATH;
 const json = async (path) => JSON.parse(await readFile(path, "utf8"));
 const store = new AssetCompilerStore(DEFAULT_ASSET_COMPILER_STORE);
 

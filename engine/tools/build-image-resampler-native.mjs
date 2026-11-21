@@ -1,3 +1,4 @@
+import { NATIVE_RESAMPLER_PATH } from "./native-tool-paths.mjs";
 import { spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import { mkdir, readFile, writeFile } from "node:fs/promises";
@@ -7,7 +8,7 @@ import { compilerProbe } from "./native-compiler.mjs";
 
 const root = fileURLToPath(new URL("../../", import.meta.url));
 const basis = resolve(process.env.BASIS_SOURCE ?? resolve(root, ".local/texture-design-basis"));
-const output = resolve(root, ".local/image-resample-build/image-resample.exe");
+const output = NATIVE_RESAMPLER_PATH;
 const revision = "99f52d63aa6799cbdaecfe977111dc5ec3b31d47";
 function run(command, args, cwd = root) {
   const result = spawnSync(command, args, { cwd, encoding: "utf8", windowsHide: true });

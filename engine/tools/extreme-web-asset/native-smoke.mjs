@@ -1,3 +1,4 @@
+import { nativeToolPath } from "../native-tool-paths.mjs";
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
@@ -14,8 +15,8 @@ const build = JSON.parse(buildBytes);
 const output = join(directory, "smoke");
 await mkdir(output, { recursive: true });
 const hash = (bytes) => createHash("sha256").update(bytes).digest("hex");
-const encoder = join(root, build.binaries["avifenc.exe"].path);
-const decoder = join(root, build.binaries["avifdec.exe"].path);
+const encoder = nativeToolPath(build.binaries["avifenc.exe"].path);
+const decoder = nativeToolPath(build.binaries["avifdec.exe"].path);
 for (const binary of Object.values(build.binaries)) {
   assert.equal(hash(await readFile(join(root, binary.path))), binary.sha256);
 }

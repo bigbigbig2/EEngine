@@ -1,3 +1,4 @@
+import { nativeToolPath, NATIVE_BC_ENCODER_PATH } from "../native-tool-paths.mjs";
 import { spawn } from "node:child_process";
 import { availableParallelism } from "node:os";
 import { createHash, randomUUID } from "node:crypto";
@@ -50,7 +51,7 @@ async function prepareCommonToolHashes() {
 
 async function prepareAvifEncoder() {
   const build = JSON.parse(await readFile(join(root, ".local/extreme-web-asset/native-build.json"), "utf8"));
-  const encoder = join(root, build.binaries["avifenc.exe"].path);
+  const encoder = nativeToolPath(build.binaries["avifenc.exe"].path);
   if (hash(await readFile(encoder)) !== build.binaries["avifenc.exe"].sha256)
     throw new Error("AVIF encoder identity changed");
   const common = await (commonToolHashes ??= prepareCommonToolHashes());
@@ -64,7 +65,7 @@ async function prepareAvifEncoder() {
 }
 
 async function prepareBcEncoder() {
-  const encoder = join(root, ".local", "bin", "eengine-bc-encoder.exe");
+  const encoder = NATIVE_BC_ENCODER_PATH;
   const manifest = JSON.parse(await readFile(encoder + ".json", "utf8"));
   if (hash(await readFile(encoder)) !== manifest.binarySha256)
     throw new Error("Native BC encoder identity changed");

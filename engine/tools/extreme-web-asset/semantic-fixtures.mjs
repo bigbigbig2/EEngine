@@ -1,3 +1,4 @@
+import { nativeToolPath } from "../native-tool-paths.mjs";
 import { mkdir, readFile, writeFile } from "node:fs/promises";
 import { createHash } from "node:crypto";
 import { createRequire } from "node:module";
@@ -18,7 +19,7 @@ for (let y=0;y<8;y++) for(let x=0;x<8;x++) rgba.set([67,123,193,x<4?0:255],(y*8+
 const product = await nativeCook({semantic:"data-rgba",quality:"high",mode:"resident",mips:"runtime",
   inputs:[{width:8,height:8,rgba}],addressU:"repeat",addressV:"repeat"},output);
 const build = JSON.parse(await readFile(join(root,".local/extreme-web-asset/native-build.json")));
-const record = build.binaries["avifdec.exe"], decoder = resolve(root,record.path);
+const record = build.binaries["avifdec.exe"], decoder = nativeToolPath(record.path);
 if (hash(await readFile(decoder)) !== record.sha256) throw new Error("Independent decoder identity mismatch");
 const png = join(output,"reference.png");
 const avif = join(output, "independent-reference.avif");

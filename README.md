@@ -26,7 +26,7 @@ npm --prefix engine run typecheck
 
 浏览器验证按需安装 `npm --prefix validation ci`。局部测试、测试构建和 GPU 命令见 [验证入口](docs/VALIDATION.md)。
 
-原生离线烘焙器按需使用 `npm --prefix engine run build:native-cooker` 构建，输出为 `.local/bin/eengine-asset-cooker.exe`；构建工具与消费者共享该路径，可用 `EENGINE_NATIVE_COOKER_OUTPUT` 显式覆盖。固定上游源码与工具链要求见 [来源记录](docs/porting/renderer.md)。
+原生离线烘焙器按需使用 `npm --prefix engine run build:native-cooker` 构建，输出为 `.local/bin/eengine-asset-cooker.exe`；构建工具与消费者共享该路径，可用 `EENGINE_NATIVE_COOKER_OUTPUT` 显式覆盖。原生工具（烘焙器、BC 编码器、重采样器、AVIF 编解码器）的路径统一在 `engine/tools/native-tool-paths.mjs`。若仓库目录带有沙箱 ACL（从仓库内启动的原生工具读不了仓库文件，报 `Cannot acquire immutable source lease: 5`），先运行 `node engine/tools/stage-native-tools.mjs` 把它们复制到仓库外，再设置它打印的 `EENGINE_NATIVE_TOOL_DIR`。离线烘焙准入时给系统固定预留 512 MiB 空闲内存，可用 `--system-reserve-mib` 覆盖。固定上游源码与工具链要求见 [来源记录](docs/porting/renderer.md)。
 
 ## User API
 
