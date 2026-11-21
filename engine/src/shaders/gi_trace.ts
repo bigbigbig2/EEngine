@@ -147,16 +147,81 @@ fn gi_world_voxel_blocks(voxel: u32, seed: u32) -> bool {
   return gi_unit_random(seed ^ (voxel * 2654435769u)) < coverage;
 }
 
+// Dominant and second axis of a normal (ties to the lower axis).
+fn gi_world_major_axes(n: vec3f) -> vec2u {
+  let a = abs(n);
+  var first = 0u;
+  if (a.y > a[first]) {
+    first = 1u;
+  }
+  if (a.z > a[first]) {
+    first = 2u;
+  }
+  var second = select(0u, 1u, first == 0u);
+  for (var axis = 0u; axis < 3u; axis++) {
+    if (axis != first && a[axis] > a[second]) {
+      second = axis;
+    }
+  }
+  return vec2u(first, second);
+}
+
 // Stored face slot for an axis/side, or invalid for an unstored performance face.
+// Quality stores all six faces. Performance stores three: single-sided voxels keep
+// the octant of their normal; two-sided voxels (W6 S5b) keep both sides of the
+// dominant axis (slots 0 front, 1 back) and the second axis on the normal's side
+// (slot 2), so the back of a sheet keeps its own light instead of the front's.
 fn gi_world_face_slot(normal_word: u32, axis: u32, positive: bool) -> u32 {
   if (gi_world.capacity.w == 6u) {
     return axis * 2u + select(1u, 0u, positive);
   }
   let normal = gi_normal_unpack(normal_word);
+  if (gi_normal_two_sided(normal_word)) {
+    let major = gi_world_major_axes(normal);
+    if (axis == major.x) {
+      return select(1u, 0u, positive == (normal[axis] >= 0.0));
+    }
+    if (axis == major.y && positive == (normal[axis] >= 0.0)) {
+      return 2u;
+    }
+    return GI_INVALID;
+  }
   if ((normal[axis] >= 0.0) == positive) {
     return axis;
   }
   return GI_INVALID;
+}
+
+// Unit axis normal of a stored face slot (inverse of gi_world_face_slot).
+fn gi_world_face_normal(normal_word: u32, slot: u32) -> vec3f {
+  let normal = gi_normal_unpack(normal_word);
+  var axis = slot;
+  var positive = normal[slot % 3u] >= 0.0;
+  if (gi_world.capacity.w == 6u) {
+    axis = slot / 2u;
+    positive = (slot & 1u) == 0u;
+  } else if (gi_normal_two_sided(normal_word)) {
+    let major = gi_world_major_axes(normal);
+    axis = select(major.x, major.y, slot == 2u);
+    positive = (normal[axis] >= 0.0) == (slot != 1u);
+  }
+  var result = vec3f(0.0);
+  result[axis] = select(-1.0, 1.0, positive);
+  return result;
+}
+
+// Face slots on the back side of the voxel surface (they integrate the -n hemisphere).
+fn gi_world_face_is_back(normal_word: u32, slot: u32) -> bool {
+  return gi_normal_two_sided(normal_word) &&
+    dot(gi_world_face_normal(normal_word, slot), gi_normal_unpack(normal_word)) < 0.0;
+}
+
+// A voxel is the same surface as a receiver with normal n: facing like it, or a
+// two-sided voxel seen from its other side.
+fn gi_world_same_surface(voxel: u32, n: vec3f) -> bool {
+  let word = gi_world_voxel_word(voxel, GI_VOXEL_NORMAL);
+  let facing = dot(gi_normal_unpack(word), n);
+  return facing > 0.5 || (gi_normal_two_sided(word) && facing < -0.5);
 }
 
 // Ambient-cube incident irradiance / pi along query normal n; w = available weight.
@@ -183,12 +248,14 @@ fn gi_world_voxel_outgoing(voxel: u32, direction: vec3f) -> vec3f {
   // wall then lit itself (energy 1.43x, colour bleeding lost). Kept strict.
   let front = dot(normal, direction) < 0.0;
   let emissive = gi_rgb9e5_unpack(gi_world_voxel_word(voxel, GI_VOXEL_EMISSIVE));
-  if (!front && gi_world.capacity.w == 3u && !gi_normal_two_sided(normal_word)) {
+  let two_sided = gi_normal_two_sided(normal_word);
+  if (!front && gi_world.capacity.w == 3u && !two_sided) {
     // Performance profile keeps the front octant only; single-sided backs are dark.
     return vec3f(0.0);
   }
+  // The back of a two-sided voxel (and every back in quality) reads its own faces (W6 S5b).
   var evaluated = normal;
-  if (!front && gi_world.capacity.w == 6u) {
+  if (!front && (gi_world.capacity.w == 6u || two_sided)) {
     evaluated = -normal;
   }
   let albedo = gi_albedo_unpack(gi_world_voxel_word(voxel, GI_VOXEL_MATERIAL)).rgb;
@@ -405,7 +472,12 @@ fn gi_world_sample_outgoing(position: vec3f, normal: vec3f) -> vec4f {
       continue;
     }
     let voxel = gi_world_voxel_index(brick.slot, index);
-    let facing = dot(gi_normal_unpack(gi_world_voxel_word(voxel, GI_VOXEL_NORMAL)), normal);
+    let normal_word = gi_world_voxel_word(voxel, GI_VOXEL_NORMAL);
+    // Two-sided voxels serve either side; the query normal picks the side's faces.
+    var facing = dot(gi_normal_unpack(normal_word), normal);
+    if (gi_normal_two_sided(normal_word)) {
+      facing = abs(facing);
+    }
     if (facing <= 0.3) {
       continue;
     }

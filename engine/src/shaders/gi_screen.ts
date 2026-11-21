@@ -417,8 +417,10 @@ fn gi_screen_hit_radiance(position: vec3f, direction: vec3f, normal: vec3f, seed
   // once and keep the first voxel that faces like the hit (its own albedo).
   var hit = gi_world_trace(start, direction, 3.0 * h, seed);
   for (var attempt = 0u; attempt < 2u && hit.status == GI_TRACE_HIT; attempt++) {
-    let voxel_normal = gi_normal_unpack(gi_world_voxel_word(hit.voxel, GI_VOXEL_NORMAL));
-    if (dot(voxel_normal, normal) > 0.3) {
+    let voxel_word = gi_world_voxel_word(hit.voxel, GI_VOXEL_NORMAL);
+    let facing = dot(gi_normal_unpack(voxel_word), normal);
+    // A two-sided voxel seen from its other side is the same surface (W6 S5b).
+    if (facing > 0.3 || (gi_normal_two_sided(voxel_word) && facing < -0.3)) {
       return vec4f(gi_world_voxel_outgoing(hit.voxel, direction), ${GI_SCREEN_RAY_CLASS.screenVoxel}.0);
     }
     let skip = hit.t + h;
@@ -435,13 +437,12 @@ fn gi_screen_hit_radiance(position: vec3f, direction: vec3f, normal: vec3f, seed
 }
 
 // World trace that ignores the receiver's own voxel: the first hit within two
-// voxels whose stored normal faces like the receiver is the same surface (its cell
-// can reach up to one voxel in front of it), so the ray restarts one voxel past it.
+// voxels of the same surface (facing like the receiver, or a two-sided voxel; its
+// cell can reach up to one voxel in front of it) restarts one voxel past it.
 fn gi_world_trace_from_surface(start: vec3f, direction: vec3f, normal: vec3f, t_max: f32, seed: u32) -> GiTraceResult {
   let h = frame.previous_forward.w;
   var hit = gi_world_trace_continued(start, direction, t_max, seed);
-  if (hit.status == GI_TRACE_HIT && hit.t < 2.0 * h &&
-      dot(gi_normal_unpack(gi_world_voxel_word(hit.voxel, GI_VOXEL_NORMAL)), normal) > 0.5) {
+  if (hit.status == GI_TRACE_HIT && hit.t < 2.0 * h && gi_world_same_surface(hit.voxel, normal)) {
     let skip = hit.t + h;
     hit = gi_world_trace_continued(start + direction * skip, direction, max(t_max - skip, 0.0), seed);
     hit.t += skip;

@@ -141,6 +141,9 @@ fn scan_triangle(a: vec3f, b: vec3f, c: vec3f, candidate: u32, flags: u32) {
   let spread = 0.5 * (abs(du) + abs(dv));
   // A plane perpendicular to w (float noise aside) may lie on a cell boundary.
   let flat = spread < 0.00001;
+  // Facing record (W6 S5b): bit 2 + 2 w + (0 positive, 1 negative) of the dominant
+  // axis, so the resolve sees cells shared by opposite faces (thin closed geometry).
+  let facing_flags = flags | (4u << (w * 2u + select(1u, 0u, face[w] > 0.0)));
   // Edge-only contacts are slivers of the clip tolerance (area ~1e-5 x edge length).
   let sliver = 0.0001 * min(0.5 * length(face), 1.0);
   for (var y = low.y; y <= high.y; y += 1.0) {
@@ -173,7 +176,7 @@ fn scan_triangle(a: vec3f, b: vec3f, c: vec3f, candidate: u32, flags: u32) {
         if (!fragment.valid || fragment.area < sliver) {
           continue;
         }
-        gi_cover_cell(coord.x + 8u * coord.y + 64u * coord.z, candidate, flags);
+        gi_cover_cell(coord.x + 8u * coord.y + 64u * coord.z, candidate, facing_flags);
       }
     }
   }
@@ -859,6 +862,13 @@ fn build_resolve(@builtin(workgroup_id) group: vec3u, @builtin(local_invocation_
       atomicOr(&scratch[entry_word(brick, 3u)], BUILD_FAULT);
       continue;
     }
+    // Two-sided: the instance is double-sided, or the cell also holds a face opposite
+    // to the winner along its dominant axis (a sheet or slab thinner than one voxel,
+    // whose back would otherwise be invisible or read the front's light; W6 S5b).
+    let major = select(select(2u, 1u, abs(normal.y) >= abs(normal.z)), 0u,
+      abs(normal.x) >= abs(normal.y) && abs(normal.x) >= abs(normal.z));
+    let opposite = 4u << (major * 2u + select(0u, 1u, normal[major] > 0.0));
+    let two_sided = (flags & 2u) != 0u || (flags & opposite) != 0u;
     // Occupancy prefix rank -> chunk list -> compact record.
     let word = cell / 32u;
     var rank = countOneBits(store_bricks[slot_word(slot, GI_SLOT_OCCUPANCY + word)] & ((1u << (cell & 31u)) - 1u));
@@ -870,7 +880,7 @@ fn build_resolve(@builtin(workgroup_id) group: vec3u, @builtin(local_invocation_
     let base = voxel * params.capacity.z;
     store_voxels[base + GI_VOXEL_MATERIAL] = gi_albedo_pack(rho, coverage);
     store_voxels[base + GI_VOXEL_EMISSIVE] = gi_rgb9e5_pack(emissive / params.grid.y);
-    store_voxels[base + GI_VOXEL_NORMAL] = gi_normal_pack(normal, (flags & 2u) != 0u, coverage < 1.0);
+    store_voxels[base + GI_VOXEL_NORMAL] = gi_normal_pack(normal, two_sided, coverage < 1.0);
   }
 }
 `;

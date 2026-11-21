@@ -176,19 +176,6 @@ fn gi_cosine(n: vec3f, index: u32, seed: u32) -> vec3f {
   return normalize(basis * vec3f(r * cos(phi), r * sin(phi), sqrt(max(0.0, 1.0 - u.x))));
 }
 
-// Face slot -> axis normal (performance: dominant-normal octant, quality: all six).
-fn face_normal(slot: u32, normal: vec3f) -> vec3f {
-  var axis = slot;
-  var positive = normal[slot] >= 0.0;
-  if (gi_world.capacity.w == 6u) {
-    axis = slot / 2u;
-    positive = (slot & 1u) == 0u;
-  }
-  var result = vec3f(0.0);
-  result[axis] = select(-1.0, 1.0, positive);
-  return result;
-}
-
 struct GiScheduledVoxel {
   valid: bool,
   voxel: u32,
@@ -299,12 +286,13 @@ fn schedule(@builtin(global_invocation_id) id: vec3u) {
   work[id.x * work_stride()] = item;
 }
 
-fn add_light(faces: ptr<function, array<vec3f, 6>>, normal: vec3f, two_sided: bool, direction: vec3f, color: vec3f) {
-  if (!(dot(normal, direction) > 0.0) && !two_sided) {
+fn add_light(faces: ptr<function, array<vec3f, 6>>, normal_word: u32, direction: vec3f, color: vec3f) {
+  let normal = gi_normal_unpack(normal_word);
+  if (!(dot(normal, direction) > 0.0) && !gi_normal_two_sided(normal_word)) {
     return;
   }
   for (var slot = 0u; slot < gi_world.capacity.w; slot++) {
-    (*faces)[slot] += color * (max(0.0, dot(face_normal(slot, normal), direction)) / PI);
+    (*faces)[slot] += color * (max(0.0, dot(gi_world_face_normal(normal_word, slot), direction)) / PI);
   }
 }
 
@@ -320,7 +308,6 @@ fn direct(@builtin(global_invocation_id) id: vec3u) {
   var faces: array<vec3f, 6>;
   let position = surface.position;
   let normal = surface.normal;
-  let two_sided = gi_normal_two_sided(surface.normal_word);
   if (frame.lights.w != 0u) {
     let direction = frame.sun_direction.xyz;
     var color = ${sunColor};
@@ -333,14 +320,14 @@ fn direct(@builtin(global_invocation_id) id: vec3u) {
       // Resident page or the coarsest clip fallback; never a GPU-CPU decision.
       color *= vsm_sample_directional(position + facing * surface.h * 0.75, facing, incident, vec2f(0.0));
     }
-    add_light(&faces, normal, two_sided, direction, color);
+    add_light(&faces, surface.normal_word, direction, color);
   }
   if (frame.lights.x != 0u) {
     let mask = directional_lights_iteration_mask(&lights);
     for (var slot = 0u; slot < 32u; slot++) {
       if ((mask & (1u << slot)) != 0u) {
         let incident = get_directional_light_info_by_index(&lights, slot);
-        add_light(&faces, normal, two_sided, incident.direction, incident.color);
+        add_light(&faces, surface.normal_word, incident.direction, incident.color);
       }
     }
   }
@@ -388,7 +375,7 @@ fn direct(@builtin(global_invocation_id) id: vec3u) {
     } else {
       incident = get_spot_light_info_by_index(&lights, identity & 0xffffffu, position);
     }
-    add_light(&faces, normal, two_sided, incident.direction, incident.color);
+    add_light(&faces, surface.normal_word, incident.direction, incident.color);
   }
   let at = id.x * work_stride() + 1u;
   for (var slot = 0u; slot < gi_world.capacity.w; slot++) {
@@ -410,14 +397,16 @@ fn gather(@builtin(global_invocation_id) id: vec3u, @builtin(local_invocation_in
     let at = item * work_stride() + 1u + gi_world.capacity.w + ray * 2u;
     if (surface.valid) {
       let seed = gi_pcg(surface.voxel * 9781u + frame.work.z * 6271u + ray * 13u);
-      let direction = gi_cosine(surface.normal, frame.work.z * rays + ray, seed);
-      let origin = surface.position + surface.normal * surface.h * frame.policy.z;
+      // Two-sided voxels gather every other ray from their back hemisphere (W6 S5b).
+      let back = gi_normal_two_sided(surface.normal_word) && rays > 1u && (ray & 1u) == 1u;
+      let side = select(surface.normal, -surface.normal, back);
+      let direction = gi_cosine(side, frame.work.z * rays + ray, seed);
+      let origin = surface.position + side * surface.h * frame.policy.z;
       var hit = gi_world_trace_continued(origin, direction, frame.policy.w, seed);
       // The receiver's own surface (another cell of it can reach up to one voxel in
       // front of this voxel's centre) is not an occluder: restart one voxel past a
-      // near hit facing like the receiver.
-      if (hit.status == GI_TRACE_HIT && hit.t < 2.0 * surface.h &&
-          dot(gi_normal_unpack(gi_world_voxel_word(hit.voxel, GI_VOXEL_NORMAL)), surface.normal) > 0.5) {
+      // near hit of the same surface.
+      if (hit.status == GI_TRACE_HIT && hit.t < 2.0 * surface.h && gi_world_same_surface(hit.voxel, side)) {
         let skip = hit.t + surface.h;
         hit = gi_world_trace_continued(origin + direction * skip, direction, max(frame.policy.w - skip, 0.0), seed);
         hit.t += skip;
@@ -482,8 +471,12 @@ fn publish(@builtin(global_invocation_id) id: vec3u, @builtin(local_invocation_i
     for (var slot = 0u; slot < faces; slot++) {
       target_faces[slot] = bitcast<vec3f>(work[at + slot].xyz);
     }
-    // Cosine-sampled estimator of E_f / pi; the surface itself occludes the back
-    // hemisphere, so every stored face integrates over the n hemisphere only.
+    // Cosine-sampled estimator of E_f / pi. The surface occludes its back hemisphere,
+    // so front faces integrate over the n hemisphere; the back faces of a two-sided
+    // voxel integrate over -n from its back rays (W6 S5b).
+    let two_sided = gi_normal_two_sided(surface.normal_word);
+    let back_rays = select(0u, rays / 2u, two_sided && rays > 1u);
+    let front_rays = rays - back_rays;
     for (var ray = 0u; ray < rays; ray++) {
       let sample = work[at + faces + ray * 2u];
       let radiance = bitcast<vec3f>(sample.xyz);
@@ -492,11 +485,16 @@ fn publish(@builtin(global_invocation_id) id: vec3u, @builtin(local_invocation_i
         valid = false;
         continue;
       }
+      let back = back_rays > 0u && (ray & 1u) == 1u;
       // Own-normal face weight is exactly 1; other faces are clamped at grazing.
-      let pdf_cosine = max(dot(surface.normal, direction), 0.0001);
+      let pdf_cosine = max(abs(dot(surface.normal, direction)), 0.0001);
+      let count = f32(select(front_rays, back_rays, back));
       for (var slot = 0u; slot < faces; slot++) {
-        let weight = min(max(0.0, dot(face_normal(slot, surface.normal), direction)) / pdf_cosine, 4.0);
-        target_faces[slot] += radiance * (weight / f32(rays));
+        if (back_rays > 0u && gi_world_face_is_back(surface.normal_word, slot) != back) {
+          continue;
+        }
+        let weight = min(max(0.0, dot(gi_world_face_normal(surface.normal_word, slot), direction)) / pdf_cosine, 4.0);
+        target_faces[slot] += radiance * (weight / count);
       }
     }
     let base = surface.voxel * gi_world.capacity.z;
