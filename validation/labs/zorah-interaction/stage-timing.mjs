@@ -80,16 +80,17 @@ try {
     const poolModule = await import(loaded("assets/codec/AssetWorkerPool.ts"));
     const poolProto = poolModule.AssetWorkerPool.prototype;
     const submit = poolProto.submit;
-    const assign = poolProto.assign;
-    const pending = [];
+    const post = poolProto.post;
+    const byTask = new WeakMap();
     poolProto.submit = function (entry, ...rest) {
       probe.pools.add(this);
-      const record = { start: performance.now(), assigned: null, end: null, bytes: entry?.estimatedPeakBytes ?? 0, kind: entry?.request?.kind, registrations: entry?.request?.registrations ? 1 : 0 };
-      pending.push(record);
+      const record = { start: performance.now(), assigned: null, end: null, bytes: entry?.estimatedPeakBytes ?? 0, kind: entry?.request?.kind, registrations: entry?.request?.registrations ? 1 : 0, pipelinedBehind: false };
+      byTask.set(entry, record);
       const result = submit.call(this, entry, ...rest);
       Promise.resolve(result)
         .then((value) => {
           // Worker diagnostic phases (cooked-asset-worker phaseMs), summed per task.
+          if (value?.timing) record.timing = value.timing;
           for (const item of value?.results ?? [value]) {
             if (!item?.phaseMs) continue;
             record.pages = (record.pages ?? 0) + (item.pages?.length ?? 0);
@@ -103,14 +104,14 @@ try {
         });
       return result;
     };
-    poolProto.assign = function (slot) {
-      const before = slot.entry;
-      const value = assign.call(this, slot);
-      if (slot.entry && slot.entry !== before) {
-        const record = pending.shift();
-        if (record) record.assigned = performance.now();
+    // post(slot, entry) is the moment a task leaves for its Worker.
+    poolProto.post = function (slot, queued) {
+      const record = byTask.get(queued?.task);
+      if (record) {
+        record.assigned = performance.now();
+        record.pipelinedBehind = (slot?.inFlight?.length ?? 0) > 0;
       }
-      return value;
+      return post.call(this, slot, queued);
     };
     // Sample pool and credit state while active.
     probe.samples = [];
@@ -119,6 +120,7 @@ try {
       const pools = [...probe.pools].map((pool) => ({
         workers: pool.workers?.length,
         active: pool.activeWorkers,
+        posted: pool.workers?.reduce((sum, slot) => sum + (slot.inFlight?.length ?? 0), 0),
         queued: pool.queues ? pool.queues.reduce((sum, queue) => sum + queue.length, 0) : null,
         inFlightEstimatedMiB: Math.round((pool.inFlightEstimatedBytes ?? 0) / 2 ** 20),
         maxInFlightMiB: Math.round((pool.options?.maxInFlightEstimatedBytes ?? 0) / 2 ** 20)
@@ -273,6 +275,18 @@ try {
     }
   };
   await ioStats(true);
+  const poolCounters = () =>
+    page.evaluate(() => {
+      const total = {};
+      for (const pool of window.__stageProbe.pools) {
+        const e = pool.evidence();
+        for (const key of ["registrationClones", "registrationEvictions", "workersCreated"]) {
+          total[key] = (total[key] ?? 0) + (e[key] ?? 0);
+        }
+      }
+      return total;
+    });
+  const countersBefore = await poolCounters();
   const windowStart = await page.evaluate(() => {
     window.__stageProbe.active = true;
     return performance.now();
@@ -342,9 +356,10 @@ try {
   const probe = await page.evaluate(() => {
     const p = window.__stageProbe;
     p.active = false;
-    return { lags: p.lags, batches: p.batches, longTasks: p.longTasks, frames: p.frames, protocols: p.protocols, credit: p.credit, pool: p.pool, samples: p.samples, fetches: p.fetches, bodies: p.bodies ?? [], now: performance.now() };
+    return { timeOrigin: performance.timeOrigin, lags: p.lags, batches: p.batches, longTasks: p.longTasks, frames: p.frames, protocols: p.protocols, credit: p.credit, pool: p.pool, samples: p.samples, fetches: p.fetches, bodies: p.bodies ?? [], now: performance.now() };
   });
   const after = await state();
+  const countersAfter = await poolCounters();
   const reads = (await ioStats(false)) ?? [];
   // A/B with the engine still rendering: replay the window's own (now cached)
   // ranges from the main thread and from a dedicated Worker, same concurrency.
@@ -417,6 +432,9 @@ try {
     },
     publication: after.publication,
     transportAB,
+    poolCounters: Object.fromEntries(
+      Object.keys(countersAfter).map((key) => [key, countersAfter[key] - (countersBefore[key] ?? 0)])
+    ),
     rangeIo: after.rangeIo && before.rangeIo
       ? {
           workers: after.rangeIo.workers,
@@ -476,6 +494,28 @@ try {
       for (const r of probe.pool) for (const [k, v] of Object.entries(r.phases ?? {})) totals[k] = (totals[k] ?? 0) + v;
       return { pages, perPageMs: Object.fromEntries(Object.entries(totals).map(([k, v]) => [k, pages ? Number((v / pages).toFixed(2)) : null])), totalS: Object.fromEntries(Object.entries(totals).map(([k, v]) => [k, Number((v / 1000).toFixed(2))])) };
     })(),
+    // assign (main) -> Worker receipt -> Worker post -> main settles, per task.
+    workerTiming: (() => {
+      const rows = probe.pool.filter((r) => r.assigned && r.timing);
+      const dispatch = rows.map((r) => r.timing.receivedAt - (probe.timeOrigin + r.assigned));
+      const run = rows.map((r) => r.timing.postedAt - r.timing.receivedAt);
+      const back = rows.map((r) => probe.timeOrigin + r.end - r.timing.postedAt);
+      const phases = rows.map((r) => Object.values(r.phases ?? {}).reduce((a, b) => a + b, 0));
+      const unattributed = rows.map((r, i) => run[i] - phases[i]);
+      const pages = sum(rows.map((r) => r.pages ?? 0));
+      const perPage = (values) => (pages ? Number((sum(values) / pages).toFixed(2)) : null);
+      return {
+        tasks: rows.length,
+        pipelinedBehind: rows.filter((r) => r.pipelinedBehind).length,
+        workerRegistrations: sum(rows.map((r) => r.timing.registrations ?? 0)),
+        workerDerivedImports: sum(rows.map((r) => r.timing.derivedImports ?? 0)),
+        pages,
+        dispatchMs: { p50: pct(dispatch, 0.5), p95: pct(dispatch, 0.95), perPage: perPage(dispatch) },
+        runMs: { p50: pct(run, 0.5), p95: pct(run, 0.95), perPage: perPage(run) },
+        unattributedMs: { p50: pct(unattributed, 0.5), p95: pct(unattributed, 0.95), perPage: perPage(unattributed) },
+        backMs: { p50: pct(back, 0.5), p95: pct(back, 0.95), perPage: perPage(back) }
+      };
+    })(),
     poolExecOverlap: Number((sum(probe.pool.filter((r) => r.assigned).map((r) => r.end - r.assigned)) / windowMs).toFixed(1)),
     mainFetches: probe.fetches.length,
     fetchHeadersMs: { p50: pct(probe.fetches.filter((f) => f.headers).map((f) => f.headers - f.start), 0.5), p95: pct(probe.fetches.filter((f) => f.headers).map((f) => f.headers - f.start), 0.95) },
@@ -485,6 +525,7 @@ try {
     bodyKiB: { p50: pct(probe.bodies.map((b) => b.bytes / 1024), 0.5), p95: pct(probe.bodies.map((b) => b.bytes / 1024), 0.95) }
   };
   await fs.writeFile(resolve(output, "timeline.json"), JSON.stringify(timeline));
+  await fs.writeFile(resolve(output, "pool.json"), JSON.stringify({ timeOrigin: probe.timeOrigin, pool: probe.pool, lags: probe.lags }));
   await fs.writeFile(resolve(output, "server-reads.json"), JSON.stringify(reads));
   await fs.writeFile(resolve(output, "batches.json"), JSON.stringify(probe.batches));
   await fs.writeFile(resolve(output, "samples.json"), JSON.stringify(probe.samples));
