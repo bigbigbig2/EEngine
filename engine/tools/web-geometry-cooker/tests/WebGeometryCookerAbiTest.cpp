@@ -499,6 +499,69 @@ void AssertContinuousCoverageBounds() {
     assert(target.TriangleUpperBound(displaced, 0.0) == 0.125);
 }
 
+CanonicalGeometryAsset FoliageCardsFixture() {
+    CanonicalGeometryAsset source;
+    MaterialDomain domain;
+    domain.meshletFlags = kMeshletOpaque | kMeshletTwoSided;
+    for (unsigned leaf = 0u; leaf < 128u; ++leaf) {
+        const auto base = std::uint32_t(domain.vertices.size());
+        for (unsigned y = 0u; y < 5u; ++y) for (unsigned x = 0u; x < 5u; ++x) {
+            CanonicalVertex vertex;
+            vertex.position[0] = float(leaf % 16u) * 2.0f + float(x) * 0.2f;
+            vertex.position[1] = float(leaf / 16u) * 2.0f + float(y) * 0.2f;
+            vertex.position[2] = 0.05f * float((leaf * 7u + x * 3u + y) % 5u);
+            domain.vertices.push_back(vertex);
+        }
+        for (unsigned y = 0u; y < 4u; ++y) for (unsigned x = 0u; x < 4u; ++x) {
+            const auto i = base + y * 5u + x;
+            domain.indices.insert(domain.indices.end(), {i, i + 1u, i + 5u, i + 1u, i + 6u, i + 5u});
+        }
+    }
+    source.domains.push_back(domain);
+    FinalizeCanonicalGeometryAssetV4(source);
+    return source;
+}
+
+// Per-group transition measurement runs in parallel; outputs must not depend on
+// the thread count. The max-error algorithm changes recorded errors only.
+void AssertParallelCookAndHierarchyAlgorithms() {
+    const auto source = FoliageCardsFixture();
+    const auto bytes = [](const CookedAssetV4& cooked) {
+        std::vector<std::uint8_t> all;
+        for (const auto& group : cooked.groups) all.insert(all.end(), group.bytes.begin(), group.bytes.end());
+        return all;
+    };
+    CookEvidenceV4 serialEvidence;
+    const auto serial = CookGeometryAssetV4(source, GeometryCookRecipeV4{}, serialEvidence, {1u});
+    for (const std::uint32_t threads : {4u, 16u}) {
+        CookEvidenceV4 evidence;
+        const auto parallel = CookGeometryAssetV4(source, GeometryCookRecipeV4{}, evidence, {threads});
+        assert(parallel.assetId == serial.assetId && parallel.groups.size() == serial.groups.size());
+        assert(bytes(parallel) == bytes(serial));
+    }
+    GeometryCookRecipeV4 maxError;
+    maxError.hierarchyAlgorithmVersion = kHierarchyMaxErrorV1;
+    CookEvidenceV4 maxEvidence;
+    const auto relaxed = CookGeometryAssetV4(source, maxError, maxEvidence, {4u});
+    assert(relaxed.assetId != serial.assetId && relaxed.groups.size() == serial.groups.size());
+    assert(maxEvidence.leafTriangles == serialEvidence.leafTriangles && maxEvidence.parentTriangles == serialEvidence.parentTriangles);
+    bool smaller = false;
+    for (std::size_t i = 0u; i < serial.groups.size(); ++i) {
+        GroupHeaderV4 a{}, b{};
+        DecodeRecordV4(serial.groups[i].bytes.data(), &a);
+        DecodeRecordV4(relaxed.groups[i].bytes.data(), &b);
+        assert(a.meshletCount == b.meshletCount && a.lodLevel == b.lodLevel);
+        assert(b.parentError <= a.parentError);
+        smaller = smaller || b.parentError < a.parentError;
+    }
+    assert(smaller);
+    GeometryCookRecipeV4 unknown;
+    unknown.hierarchyAlgorithmVersion = "unknown";
+    bool rejected = false;
+    try { ValidateRecipe(unknown); } catch (const std::runtime_error&) { rejected = true; }
+    assert(rejected);
+}
+
 void AssertFoliageSnapshotsAndContacts() {
     CanonicalGeometryAsset source;
     MaterialDomain domain;
@@ -872,6 +935,7 @@ int main() try {
     AssertContinuousCoverageBounds();
     AssertNaturalContoursAndSpatialCuts();
     AssertFoliageSnapshotsAndContacts();
+    AssertParallelCookAndHierarchyAlgorithms();
     AssertLeafAttributeFidelity();
     AssertCompactTangentAndPositionBytes();
     AssertConservativeTranslatedHierarchy();

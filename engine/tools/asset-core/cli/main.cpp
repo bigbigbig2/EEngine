@@ -69,6 +69,7 @@ void PrintUsage() {
         << "  --meshlet-triangles N       cook profile, maximum 128\n"
         << "  --group-meshlets N          target geometry partition size\n"
         << "  --simplify-ratio X          attribute-aware simplification target\n"
+        << "  --hierarchy-algorithm V     recipe hierarchy algorithm version (default certified coverage)\n"
         << "  --bootstrap-budget N        maximum decoded bootstrap bytes\n";
 }
 
@@ -143,6 +144,7 @@ int RunCommand(int argc, char** argv) {
             else if (option == "--meshlet-triangles") recipe.meshletMaxTriangles = ParseU32(value, "meshlet-triangles");
             else if (option == "--group-meshlets") recipe.groupTargetMeshlets = ParseU32(value, "group-meshlets");
             else if (option == "--simplify-ratio") recipe.simplifyTargetRatio = ParseFloat(value, "simplify-ratio");
+            else if (option == "--hierarchy-algorithm") recipe.hierarchyAlgorithmVersion = value;
             else if (option == "--bootstrap-budget") recipe.bootstrapGeometryBudgetBytes = ParseU64(value, "bootstrap-budget");
             else throw std::runtime_error("unknown option: " + option);
         }
@@ -192,7 +194,7 @@ int RunCommand(int argc, char** argv) {
             if (consumePrepared && (!prepared || preparedPath != input)) throw std::runtime_error("Prepared geometry session mismatch");
             auto canonical = consumePrepared ? std::move(*prepared) : eengine::asset::ReadCanonicalPrototype(input);
             if (consumePrepared) prepared.reset();
-            const auto domain = eengine::asset::CookGeometryAssetV4(canonical, recipe, domainEvidence);
+            const auto domain = eengine::asset::CookGeometryAssetV4(canonical, recipe, domainEvidence, {threads});
             eengine::asset::WriteCookedGeometryDomain(domainOutput, domain, selection.cookedDomainCapacityBytes);
             PROCESS_MEMORY_COUNTERS_EX counters{}; counters.cb = sizeof(counters);
             if (!GetProcessMemoryInfo(GetCurrentProcess(), reinterpret_cast<PROCESS_MEMORY_COUNTERS*>(&counters), sizeof(counters)))

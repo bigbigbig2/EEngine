@@ -133,7 +133,7 @@ if (process.argv[1] && import.meta.url === pathToFileURL(resolve(process.argv[1]
   const [input, output, ...args] = process.argv.slice(2);
   if (!input || !output)
     throw new Error(
-      "Usage: node cook-range-gltf-scene.mjs <scene.gltf> <output> [--mesh largest|index] [--memory-gib N] [--domain-gib N] [--cas directory] [--prepare-checkpoint file | --checkpoint file | --resume-publication]"
+      "Usage: node cook-range-gltf-scene.mjs <scene.gltf> <output> [--mesh largest|index] [--memory-gib N] [--domain-gib N] [--cas directory] [--hierarchy-algorithm version] [--cook-threads N] [--import-concurrency N] [--prepare-checkpoint file | --checkpoint file | --resume-publication]"
     );
   const options = { input, output };
   for (let index = 0; index < args.length; index++) {
@@ -162,6 +162,9 @@ if (process.argv[1] && import.meta.url === pathToFileURL(resolve(process.argv[1]
       options.checkpoint = JSON.parse(await readFile(resolve(value), "utf8"));
     } else if (option === "--trace") options.trace = JSON.parse(await readFile(resolve(value), "utf8"));
     else if (option === "--layout") options.layout = value;
+    else if (option === "--hierarchy-algorithm") options.hierarchyAlgorithm = value;
+    else if (option === "--cook-threads") options.cookThreads = Number(value);
+    else if (option === "--import-concurrency") options.importConcurrency = Number(value);
     else throw new Error(`Unknown option ${option}`);
   }
   const abort = new AbortController();

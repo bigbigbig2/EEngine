@@ -20,6 +20,7 @@ import { acquireOfflineSourceLease } from "./offline-source-lease.mjs";
 import { NATIVE_COOKER_PATH } from "./native-compiler.mjs";
 import { writeOfflineSourceMap, snapshotOfflinePlacements } from "./offline-placement-store.mjs";
 import { offlineMaterialInputs } from "./offline-material-usage.mjs";
+import { createOfflineGate } from "./offline-work.mjs";
 import {
   scheduleOfflineAssembly,
   offlineMemoryBudget,
@@ -29,6 +30,9 @@ import {
 import {
   createOfflineGeometryCheckpoint,
   loadOfflineGeometryCheckpoint,
+  offlineGeometryRecipe,
+  offlineGeometryRecipeArgs,
+  geometryAssemblyDescriptor,
   geometryImportDescriptor,
   geometrySourceIndexDescriptor
 } from "./offline-geometry-checkpoint.mjs";
@@ -84,6 +88,13 @@ export async function compileOfflineGeometry(options) {
     const materialInputs = options.materialInputs ?? offlineMaterialInputs(catalog.document);
     const store = new AssetCompilerStore(options.cas ?? DEFAULT_ASSET_COMPILER_STORE, options.signal);
     const cookerHash = await hashFile(cooker, options.signal);
+    const geometryRecipe = offlineGeometryRecipe(options);
+    // Execution only: threads for independent per-group work inside one domain.
+    const cookThreads = options.cookThreads ?? availableParallelism();
+    if (!Number.isInteger(cookThreads) || cookThreads < 1 || cookThreads > 256)
+      throw new Error("Invalid cook thread count");
+    if (options.importConcurrency !== undefined && (!Number.isInteger(options.importConcurrency) || options.importConcurrency < 1))
+      throw new Error("Invalid source import concurrency");
     const memoryLimit = options.memoryLimit ?? 2 * 1024 ** 3;
     if (!Number.isSafeInteger(memoryLimit) || memoryLimit < 256 * 1024 ** 2)
       throw new Error("Invalid Native memory budget");
@@ -136,6 +147,7 @@ export async function compileOfflineGeometry(options) {
         ? await loadOfflineGeometryCheckpoint(options.checkpoint, {
             catalog,
             cookerHash,
+            geometryRecipe,
             materialInputs,
             store,
             mesh: options.mesh,
@@ -179,6 +191,10 @@ export async function compileOfflineGeometry(options) {
         const outputTasks = concurrency * 2;
         const outputBudget = options.prepareOutputBudgetBytes ?? domainCapacityBytes * outputTasks;
         const pool = new NativeCookerPool(cooker, concurrency, options.signal, prepareBudget, memory);
+        // Source reads are admitted separately from compute: concurrent large
+        // reads from one rotational disk interleave seeks, and on 11-16 Zorah
+        // imports of a few seconds each took up to ~190 s at 16-way.
+        const importGate = createOfflineGate(options.importConcurrency ?? concurrency);
         let completed = 0;
         try {
           const prepared = await scheduleOfflineAssembly(
@@ -209,7 +225,7 @@ export async function compileOfflineGeometry(options) {
               // Transport snapshot + exact selection locates the semantic import
               // result. Canonical identity remains the native hash, never this key.
               const importIndex = geometrySourceIndexDescriptor(
-                task, usage, compatibility, cookerHash, catalog.sourceSnapshot
+                task, usage, compatibility, cookerHash, catalog.sourceSnapshot, geometryRecipe
               );
               const importKey = actionKey({ schema: "eengine-action-v1", ...importIndex });
               if (await store.hasAction(importKey)) {
@@ -221,7 +237,8 @@ export async function compileOfflineGeometry(options) {
                   usage,
                   compatibility,
                   cookerHash,
-                  imported.canonicalHash
+                  imported.canonicalHash,
+                  geometryRecipe
                 );
                 if (indexed.value.lodKey !== actionKey({ schema: "eengine-action-v1", ...descriptor }))
                   throw new Error("Source import index has conflicting semantic identity");
@@ -283,7 +300,7 @@ export async function compileOfflineGeometry(options) {
                 signal.throwIfAborted();
                 await catalog.assertUnchanged();
                 const imported = JSON.parse(
-                  await worker.run([
+                  await importGate.run(() => worker.run([
                     input,
                     "--prepare-only",
                     "1",
@@ -305,14 +322,15 @@ export async function compileOfflineGeometry(options) {
                     ]),
                     "--memory-limit",
                     String(workerBytes)
-                  ])
+                  ]), signal)
                 );
                 const descriptor = geometryImportDescriptor(
                   task,
                   usage,
                   compatibility,
                   cookerHash,
-                  imported.canonicalHash
+                  imported.canonicalHash,
+                  geometryRecipe
                 );
                 let lodExecutions = 0;
                 const taskStore = new AssetCompilerStore(store.root, signal);
@@ -330,7 +348,10 @@ export async function compileOfflineGeometry(options) {
                         "--memory-limit",
                         String(workerBytes),
                         "--domain-bytes",
-                        String(domainCapacityBytes)
+                        String(domainCapacityBytes),
+                        "--threads",
+                        String(cookThreads),
+                        ...offlineGeometryRecipeArgs(geometryRecipe)
                       ])
                     );
                     await releaseWorker();
@@ -391,6 +412,7 @@ export async function compileOfflineGeometry(options) {
       return createOfflineGeometryCheckpoint({
         sourceSnapshot: catalog.sourceSnapshot,
         cookerHash,
+        geometryRecipe,
         tasks: domains.map((domain) => ({
           task: domain.task,
           lodKey: domain.lod.key,
@@ -419,14 +441,11 @@ export async function compileOfflineGeometry(options) {
     const buildPrototype = async (group, groupIndex, signal, commitLimit) => {
       const progress = { phase: "assemble", group: groupIndex, completed: built, total: groups.length };
       options.onProgress?.({ ...progress, stage: "start" });
-      const descriptor = {
-        stage: "geometry-prototype-assembly-v4",
-        tools: { cooker: assemblyCookerHash },
-        profile: "exact",
-        inputs: group.map((domain) => domain.lodBlob.id),
-        recipe: {},
-        dependencies: []
-      };
+      const descriptor = geometryAssemblyDescriptor(
+        assemblyCookerHash,
+        group.map((domain) => domain.lodBlob.id),
+        geometryRecipe
+      );
       const assemblyStore = new AssetCompilerStore(options.cas ?? DEFAULT_ASSET_COMPILER_STORE, signal);
       const action = await assemblyStore.action(
         descriptor,
@@ -470,7 +489,8 @@ export async function compileOfflineGeometry(options) {
                 "--memory-limit",
                 String(commitLimit),
                 "--domain-bytes",
-                String(Math.min(domainCapacityBytes, commitLimit))
+                String(Math.min(domainCapacityBytes, commitLimit)),
+                ...offlineGeometryRecipeArgs(geometryRecipe)
               ])
             );
           } finally {
@@ -648,6 +668,7 @@ export async function compileOfflineGeometry(options) {
       jobs,
       prototypes,
       limits: { memoryLimit, domainCapacityBytes, prototypeTargetBytes },
+      geometryRecipe,
       sourceTriangles: result.sourceTriangles,
       peakWorkingBytes: result.peakWorkingBytes
     });

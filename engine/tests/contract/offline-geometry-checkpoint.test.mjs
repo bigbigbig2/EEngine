@@ -7,7 +7,15 @@ import { join } from "node:path";
 import { offlineSemanticFixture } from "../helpers/offline-semantic-fixture.mjs";
 import { readOfflineCatalog } from "../../tools/offline-asset-catalog.mjs";
 import { AssetCompilerStore } from "../../tools/asset-compiler-store.mjs";
-import { createOfflineGeometryCheckpoint } from "../../tools/offline-geometry-checkpoint.mjs";
+import {
+  createOfflineGeometryCheckpoint,
+  GEOMETRY_HIERARCHY_ALGORITHMS,
+  geometryAssemblyDescriptor,
+  geometryImportDescriptor,
+  geometrySourceIndexDescriptor,
+  offlineGeometryRecipe
+} from "../../tools/offline-geometry-checkpoint.mjs";
+import { actionKey } from "../../tools/asset-compiler-store.mjs";
 import {
   prepareOfflineGeometry,
   assembleOfflineGeometry,
@@ -118,6 +126,9 @@ test("changed source, producer, task coverage/order and checkpoint tampering are
     }),
     rebuild((value) => {
       value.cookerHash = "0".repeat(64);
+    }),
+    rebuild((value) => {
+      value.geometryRecipe = { hierarchyAlgorithm: GEOMETRY_HIERARCHY_ALGORITHMS.maxError };
     }),
     rebuild((value) => {
       value.tasks.pop();
@@ -303,4 +314,23 @@ test("a vanished cached assembly can rebuild only under a full real assembly res
     assemblyConcurrency: 2
   });
   assert.deepEqual(retry.packs, first.packs);
+});
+
+test("the geometry recipe is part of import-index, LOD and assembly identity", () => {
+  const task = { mesh: 0, primitive: 0, attributes: ["POSITION", "NORMAL"] };
+  const usage = { geometry: { attributeMask: 3, normalUvSet: -1, uvWeights: [0.1, 0.1, 0.1, 0.1] } };
+  const compatibility = { alphaMode: "OPAQUE", twoSided: true };
+  const hash = "a".repeat(64);
+  const recipes = Object.values(GEOMETRY_HIERARCHY_ALGORITHMS).map((hierarchyAlgorithm) =>
+    offlineGeometryRecipe({ hierarchyAlgorithm })
+  );
+  const keys = (describe) => recipes.map((recipe) => actionKey({ schema: "eengine-action-v1", ...describe(recipe) }));
+  for (const [a, b] of [
+    keys((recipe) => geometrySourceIndexDescriptor(task, usage, compatibility, hash, hash, recipe)),
+    keys((recipe) => geometryImportDescriptor(task, usage, compatibility, hash, hash, recipe)),
+    keys((recipe) => geometryAssemblyDescriptor(hash, [hash], recipe))
+  ])
+    assert.notEqual(a, b);
+  assert.equal(offlineGeometryRecipe().hierarchyAlgorithm, GEOMETRY_HIERARCHY_ALGORITHMS.certifiedCoverage);
+  assert.throws(() => offlineGeometryRecipe({ hierarchyAlgorithm: "unknown" }), /Unsupported geometry hierarchy algorithm/);
 });

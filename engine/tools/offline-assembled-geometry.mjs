@@ -4,7 +4,9 @@ import { AssetCompilerStore, canonicalJson, actionKey } from "./asset-compiler-s
 import {
   createOfflineGeometryCheckpoint,
   geometrySourceIndexDescriptor,
-  loadOfflineGeometryCheckpoint
+  loadOfflineGeometryCheckpoint,
+  offlineGeometryRecipe,
+  geometryAssemblyDescriptor
 } from "./offline-geometry-checkpoint.mjs";
 import { offlineMaterialInputs } from "./offline-material-usage.mjs";
 import { verifyOfflineSourceMap } from "./offline-placement-store.mjs";
@@ -27,13 +29,17 @@ export async function readAssembledOfflineGeometry({
   catalog,
   checkpoint,
   cookerHash,
+  hierarchyAlgorithm,
   domainCapacityBytes,
   prototypeTargetBytes,
   signal,
   onProgress
 }) {
+  const geometryRecipe = offlineGeometryRecipe({ hierarchyAlgorithm });
   output = resolve(output);
   const report = await json(join(output, "geometry-cook.json"));
+  if (canonicalJson(offlineGeometryRecipe(report.geometryRecipe)) !== canonicalJson(geometryRecipe))
+    throw new Error("Assembled geometry recipe changed");
   domainCapacityBytes ??= report.limits?.domainCapacityBytes;
   prototypeTargetBytes ??= report.limits?.prototypeTargetBytes;
   if (
@@ -57,7 +63,7 @@ export async function readAssembledOfflineGeometry({
       signal?.throwIfAborted();
       const descriptor = geometrySourceIndexDescriptor(
         task, materialInputs.usages[task.material], materialInputs.compatibility[task.material],
-        cookerHash, catalog.sourceSnapshot
+        cookerHash, catalog.sourceSnapshot, geometryRecipe
       );
       const index = await store.actionMetadata(actionKey({ schema: "eengine-action-v1", ...descriptor }));
       if (canonicalJson(index.descriptor) !== canonicalJson(descriptor))
@@ -68,11 +74,12 @@ export async function readAssembledOfflineGeometry({
       tasks.push({ task, lodKey: lod.key, lodBlob: lod.outputs[0] });
       onProgress?.({ phase: "restore-source-index", completed: tasks.length, total: catalog.tasks.length });
     }
-    checkpoint = createOfflineGeometryCheckpoint({ sourceSnapshot: catalog.sourceSnapshot, cookerHash, tasks });
+    checkpoint = createOfflineGeometryCheckpoint({ sourceSnapshot: catalog.sourceSnapshot, cookerHash, geometryRecipe, tasks });
   }
   const domains = await loadOfflineGeometryCheckpoint(checkpoint, {
     catalog,
     cookerHash,
+    geometryRecipe,
     materialInputs,
     store,
     domainCapacityBytes,
@@ -93,14 +100,7 @@ export async function readAssembledOfflineGeometry({
   let ordinal = 0;
   for (const [index, group] of groups.entries()) {
     signal?.throwIfAborted();
-    const descriptor = {
-      stage: "geometry-prototype-assembly-v4",
-      tools: { cooker: cookerHash },
-      profile: "exact",
-      inputs: group.map((d) => d.lodBlob.id),
-      recipe: {},
-      dependencies: []
-    };
+    const descriptor = geometryAssemblyDescriptor(cookerHash, group.map((d) => d.lodBlob.id), geometryRecipe);
     const key = actionKey({ schema: "eengine-action-v1", ...descriptor });
     const action = await store.actionMetadata(key);
     if (canonicalJson(action.descriptor) !== canonicalJson(descriptor))

@@ -3,12 +3,20 @@
 export const GEOMETRY_COOK_RECIPE_V4_VERSION = 5;
 export const UPSTREAM_GEOMETRY_REFERENCE_COMMIT = "9e1f07b159d3cb777f1c67ed31fc11fd117986f4";
 
+/** Native kHierarchy* constants: same clusters and DAG, different recorded parent error. */
+export const GEOMETRY_HIERARCHY_ALGORITHMS_V4 = Object.freeze({
+  certifiedCoverage: "meshoptimizer-clod-coverage-error-v7-9e1f07b159d3",
+  maxError: "meshoptimizer-clod-max-error-v1-9e1f07b159d3"
+} as const);
+export type GeometryHierarchyAlgorithmV4 =
+  (typeof GEOMETRY_HIERARCHY_ALGORITHMS_V4)[keyof typeof GEOMETRY_HIERARCHY_ALGORITHMS_V4];
+
 /** Runtime/debug mirror only; the native C++ recipe is production-authoritative. */
 export interface GeometryCookRecipeV4 {
   readonly instanceSemantics: "cast-receive-explicit-v1";
   readonly recipeVersion: 5;
   readonly meshoptimizerRevision: string;
-  readonly hierarchyAlgorithmVersion: "meshoptimizer-clod-coverage-error-v7-9e1f07b159d3";
+  readonly hierarchyAlgorithmVersion: GeometryHierarchyAlgorithmV4;
   readonly meshletMaxVertices: number;
   readonly meshletMinTriangles: number;
   readonly meshletMaxTriangles: number;
@@ -35,7 +43,7 @@ export function createGeometryCookRecipeV4(input: Partial<GeometryCookRecipeV4> 
     instanceSemantics: "cast-receive-explicit-v1",
     recipeVersion: 5,
     meshoptimizerRevision: "meshoptimizer-1.3-9e1f07b159d3",
-    hierarchyAlgorithmVersion: "meshoptimizer-clod-coverage-error-v7-9e1f07b159d3",
+    hierarchyAlgorithmVersion: GEOMETRY_HIERARCHY_ALGORITHMS_V4.certifiedCoverage,
     meshletMaxVertices: 128,
     meshletMinTriangles: 32,
     meshletMaxTriangles: 128,
@@ -66,7 +74,7 @@ export function createGeometryCookRecipeV4(input: Partial<GeometryCookRecipeV4> 
     recipe.meshoptimizerRevision !== "meshoptimizer-1.3-9e1f07b159d3" ||
     recipe.floatMode !== "ieee754-nearest-no-fast-math" ||
     recipe.vertexProfileVersion !== "static-pbr-soa-f32-v8" ||
-    recipe.hierarchyAlgorithmVersion !== "meshoptimizer-clod-coverage-error-v7-9e1f07b159d3"
+    !Object.values(GEOMETRY_HIERARCHY_ALGORITHMS_V4).includes(recipe.hierarchyAlgorithmVersion)
   )
     throw new RangeError("invalid GeometryCookRecipeV4 identity");
   assertIntegerInRange(recipe.meshletMaxVertices, 3, 128, "meshletMaxVertices");

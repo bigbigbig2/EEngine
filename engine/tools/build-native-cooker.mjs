@@ -113,6 +113,7 @@ for (const path of [
   join(meshoptimizerDir, "clusterlod.h"),
   join(meshoptimizerDir, "source.json"),
   join(coreDir, "src/geometry/GeometryCoverageError.h"),
+  join(coreDir, "src/ParallelFor.h"),
   join(coreDir, "geometry-layout-v4.json")
 ]) {
   inputs[path.replaceAll("\\", "/").replace(resolve(coreDir).replaceAll("\\", "/"), "asset-core")] =
@@ -124,7 +125,7 @@ await writeFile(
   join(dirname(output), "source.json"),
   JSON.stringify(
     {
-      profile: "OEGPACK6 G5 Query5 WebABI11 + clod-coverage-error-v7 Meshlet/Zstd9 Exact transport",
+      profile: "OEGPACK6 G5 Query5 WebABI11 + clod-coverage-error-v7|clod-max-error-v1 Meshlet/Zstd9 Exact transport",
       compiler: spawnSync(compiler, ["--version"], { encoding: "utf8", windowsHide: true }).stdout.trim(),
       args,
       inputs,
