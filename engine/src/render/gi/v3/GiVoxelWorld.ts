@@ -598,6 +598,7 @@ export class GiVoxelWorld extends GiGpuOwner {
     if (snapshot === this.boundSnapshot) {
       return false;
     }
+    const created = !this.snapshotBindings.has(snapshot);
     const binding = await this.snapshotBinding(snapshot, null);
     if (!this.valid || command.closed || !snapshot.valid) {
       throw new Error("GI world store or snapshot retired during binding");
@@ -628,6 +629,17 @@ export class GiVoxelWorld extends GiGpuOwner {
         if (this.boundSnapshot === snapshot) {
           this.boundSnapshot = previous;
           this.backlogRevision++;
+        }
+        // A binding created for this never-submitted command was never used by the
+        // GPU. Kept, it would hold its parameter / route buffers in the owner's
+        // budget for good: frames aborted while the camera moves (pipeline
+        // compilation, a debug view switch) then exhausted it and failed GI with
+        // "segment parameters exceeds the admitted owner bytes". The snapshot is
+        // bound again (and its binding rebuilt) by the next pump.
+        const current = this.snapshotBindings.get(snapshot);
+        if (created && current !== undefined && this.boundSnapshot !== snapshot) {
+          this.snapshotBindings.delete(snapshot);
+          this.releaseUnsubmitted(current.owned);
         }
       },
       failed: () => {}

@@ -83,6 +83,12 @@ export class GiGpuOwner {
     }
   }
 
+  /** Buffers created for a command that was aborted before submission: no GPU work
+   * ever referenced them, so they are destroyed at once. */
+  protected releaseUnsubmitted(buffers: readonly GPUBuffer[]): void {
+    this.releaseDeferred(buffers);
+  }
+
   private releaseDeferred(batch: readonly GPUBuffer[]): void {
     if (this.destroyed) {
       return;
