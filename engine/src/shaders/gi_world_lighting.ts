@@ -321,23 +321,27 @@ fn direct(@builtin(global_invocation_id) id: vec3u) {
     var color = ${sunColor};
     ${sunClouds}
     var back = color;
-    if (frame.shadow.x != 0u && any(color > vec3f(0.0))) {
+    if (gi_normal_two_sided(surface.normal_word)) {
+      // Each side of a two-sided voxel is lit like a single-sided surface: only the
+      // side facing the sun receives it. Lighting every sun-facing face lit the
+      // other side's second-axis face too (performance layout keeps it on the
+      // normal's side), so the shadowed front of a thin wall read the sunlit back's
+      // light (Sponza arcade, closures B and C).
+      let front_lit = dot(normal, direction) > 0.0;
+      back = select(color, vec3f(0.0), front_lit);
+      color = select(vec3f(0.0), color, front_lit);
+    }
+    if (frame.shadow.x != 0u && any(color + back > vec3f(0.0))) {
       var incident: GpuPrimitiveTypeTable;
       incident.direction = direction;
-      incident.color = color;
+      incident.color = max(color, back);
+      // One visibility test on the sun-facing side; a receiver facing away clamps its
+      // cosine and the angular bias reads it as lit, so it is never sampled.
+      let facing = select(normal, -normal, dot(normal, direction) < 0.0);
       // Resident page or the coarsest clip fallback; never a GPU-CPU decision.
-      if (gi_normal_two_sided(surface.normal_word)) {
-        // Each side of a two-sided voxel has its own sun visibility. One test on the
-        // sunward side lit the front's second-axis face too (performance layout keeps
-        // it on the normal's side), so the shadowed front of a thin wall or canopy
-        // read the sunlit back's light (Sponza arcade sun 2.2x, closure B).
-        back = color * vsm_sample_directional(position - normal * surface.h * 0.75, -normal, incident, vec2f(0.0));
-        color *= vsm_sample_directional(position + normal * surface.h * 0.75, normal, incident, vec2f(0.0));
-      } else {
-        let facing = select(normal, -normal, dot(normal, direction) < 0.0);
-        color *= vsm_sample_directional(position + facing * surface.h * 0.75, facing, incident, vec2f(0.0));
-        back = color;
-      }
+      let visibility = vsm_sample_directional(position + facing * surface.h * 0.75, facing, incident, vec2f(0.0));
+      color *= visibility;
+      back *= visibility;
     }
     add_light_sided(&faces, surface.normal_word, direction, color, back);
   }

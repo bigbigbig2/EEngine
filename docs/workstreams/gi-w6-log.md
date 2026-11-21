@@ -157,3 +157,10 @@ S0 的耗时扫描开关 `--gi-trace-sweep`（`architecture-reconstruction/run.m
 - 模块检查：`gi-screen-equivalence` 0 差异；`gi-sun-bounce`、`gi-light-change`（26 帧）、`gi-toggle`、`gi-quality`（各项变化 ≤ 0.01）、`test:node` 通过；`gi-screen-motion`（第一次运行时我改了它的源码，被工具中止，重跑）：边缘 probe 用量 静止 2.0% / 摇镜 12.0% / 推移 2.7%，静止 CV 0.0068 → 0.0067，摇镜重投影 p95 0.0072 → 0.0140（均值 0.0034 → 0.0051），推移 0.0023 → 0.0027，同像素闪烁不变。
 - 决定：撤回（补丁 `.local/audit/s4c-edge-probes.patch`），触发停止条件，改为分析闪烁来源：重投影闪烁口径增加可选的来源拆分（深度边缘 / 内部、近 / 远、变亮 / 变暗），闭合 C 报告。
 
+## 闭合 C 与第二次双面体素修复（2026-11-21 11:00–11:40）
+
+- 闭合 C 结果见 gi-w6.md。arcade 太阳 2.24 → 2.70，增量在相机附近的侧廊，各朝向都有；atrium / gallery 不变。闭合 B → C 的引擎改动只有双面体素两侧各测 VSM。
+- 读 `vsm_sample_directional`：`receiver_cosine = clamp(dot(normal, L), 1e-3, 1)`，`angular_bias = filter_params.x * (1 - receiver_cosine)`；背对太阳的法线拿到最大偏移，结果偏向受光。闭合 B 后的修复因此让背光一侧的面整体受光。
+- 重做：双面体素只让朝太阳的一侧受光（每侧按单面规则），VSM 只在朝太阳一侧测一次。模块检查见 gi-w6.md。
+- 闪烁来源拆分（`flickerDetail`）：边缘纹素 2.1–2.6%、贡献 5.7–6.5% 的闪烁；94% 在表面内部；变亮约占一半；摇镜时远处闪烁率 6.6–6.8%、近处 1.6%。
+
