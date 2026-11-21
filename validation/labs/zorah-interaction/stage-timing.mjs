@@ -15,6 +15,11 @@ const output = resolve(process.argv[2] ?? "");
 const origin = process.argv[3] ?? "http://127.0.0.1:5173";
 assert.ok(process.argv[2] && !existsSync(output), "new output directory required");
 await fs.mkdir(output, { recursive: true });
+// ?assets=<origin> in ZORAH_QUERY: shards come from that server (fast-asset-server.mjs).
+const assetOrigin = (() => {
+  const value = new URLSearchParams((process.env.ZORAH_QUERY ?? "").replace(/^\?/u, "")).get("assets");
+  return value ? new URL(value).origin : origin;
+})();
 const engineFs = "/@fs/" + resolve("engine").replaceAll("\\", "/") + "/";
 
 let browser;
@@ -24,7 +29,7 @@ try {
     executablePath: "C:/Program Files/Google/Chrome/Application/chrome.exe",
     headless: process.env.ZORAH_HEADED !== "1",
     transport: "auto",
-    extraArgs: ["--enable-unsafe-webgpu", "--force-device-scale-factor=1", ...(origin.startsWith("https:") ? ["--ignore-certificate-errors"] : [])]
+    extraArgs: ["--enable-unsafe-webgpu", "--force-device-scale-factor=1", ...(origin.startsWith("https:") || (process.env.ZORAH_QUERY ?? "").includes("https") ? ["--ignore-certificate-errors"] : [])]
   });
   const page = browser.page;
   page.setDefaultTimeout(120000);
@@ -77,6 +82,9 @@ try {
         if (probe.active) probe.credit.push({ wait: performance.now() - start, total: charge?.total ?? 0, ready: charge?.ready ?? 0, encoded: charge?.encoded ?? 0 });
       }
     };
+    // The shared preparation instance: transport (fetched vs useful) counters.
+    const preparationModule = await import(loaded("assets/codec/CookedAssetPreparation.ts"));
+    probe.preparation = preparationModule.cookedAssetPreparation();
     const poolModule = await import(loaded("assets/codec/AssetWorkerPool.ts"));
     const poolProto = poolModule.AssetWorkerPool.prototype;
     const submit = poolProto.submit;
@@ -218,7 +226,18 @@ try {
       const s = r.streaming?.scheduler ?? {};
       const products = r.streaming?.products ?? [];
       const total = (key) => products.reduce((sum, p) => sum + (p[key] ?? 0), 0);
+      const prep = window.__stageProbe?.preparation?.evidence();
       return {
+        totals: s.waitTotals ?? null,
+        transport: prep
+          ? {
+              fetched: prep.geometryFetchedBytes,
+              useful: prep.geometryLogicalBytes ?? 0,
+              httpRanges: prep.geometryHttpRanges,
+              logicalRanges: prep.geometryLogicalRanges,
+              joins: prep.geometryEnvelopeJoins
+            }
+          : null,
         rangeIo: r.rangeIo ?? null,
         retiredNeverUsed: total("retiredNeverUsedPages"),
         residentNeverUsed: total("residentNeverUsedPages"),
@@ -231,7 +250,7 @@ try {
     const started = Date.now();
     for (; Date.now() - started < limitMs; ) {
       const s = await state();
-      timeline?.push({ t: (Date.now() - started) / 1000, pending: s.pending, pendingCoarse: s.pendingCoarse, resident: s.resident });
+      timeline?.push({ t: (Date.now() - started) / 1000, pending: s.pending, staged: s.staged, pendingCoarse: s.pendingCoarse, resident: s.resident });
       const ok = s.refinement === "view-settled" && s.pending === 0 && s.staged === 0 && s.pendingModels === 0;
       consecutive = ok ? consecutive + 1 : 0;
       if (consecutive >= 3) return (Date.now() - started) / 1000;
@@ -268,7 +287,7 @@ try {
   // Dev-server positional read timings (examples/lib/local-assets-plugin.mjs).
   const ioStats = async (reset) => {
     try {
-      const response = await fetch(origin + "/__dev-io-stats" + (reset ? "?reset=1" : ""));
+      const response = await fetch(assetOrigin + "/__dev-io-stats" + (reset ? "?reset=1" : ""));
       return response.ok ? await response.json() : null;
     } catch {
       return null;
@@ -297,31 +316,31 @@ try {
     const path = new URL(entry.name).pathname;
     return [decodeURIComponent(path.slice(path.indexOf("/__zorah/shards/") + 16)), "bytes=0-262143"];
   });
-  await page.evaluate((target) => {
+  await page.evaluate(({ target, base }) => {
     const p = window.__stageProbe;
     p.loadProbe = { main: [], worker: [] };
     if (!target) return;
     const [url, range] = target;
     const nativeFetch = window.__nativeFetch ?? window.fetch;
     const source = `let on = true; onmessage = async ({ data }) => { if (data === "stop") { on = false; return; }
-      const [url, range] = data; const out = [];
-      while (on) { const s = performance.now(); const r = await fetch(location.origin + "/__zorah/shards/" + url, { headers: { Range: range } }); await r.arrayBuffer(); out.push(performance.now() - s); await new Promise((d) => setTimeout(d, 40)); }
+      const [url, range, base] = data; const out = [];
+      while (on) { const s = performance.now(); const r = await fetch(base + "/__zorah/shards/" + url, { headers: { Range: range } }); await r.arrayBuffer(); out.push(performance.now() - s); await new Promise((d) => setTimeout(d, 40)); }
       postMessage(out); };`;
     const worker = new Worker(URL.createObjectURL(new Blob([source], { type: "text/javascript" })));
     p.loadWorker = worker;
     worker.onmessage = ({ data }) => (p.loadProbe.worker = data);
-    worker.postMessage([url, range]);
+    worker.postMessage([url, range, base]);
     p.loadOn = true;
     (async () => {
       while (p.loadOn) {
         const s = performance.now();
-        const r = await nativeFetch("/__zorah/shards/" + url + "?probe=1", { headers: { Range: range } });
+        const r = await nativeFetch(base + "/__zorah/shards/" + url + "?probe=1", { headers: { Range: range } });
         await r.arrayBuffer();
         p.loadProbe.main.push(performance.now() - s);
         await new Promise((d) => setTimeout(d, 40));
       }
     })();
-  }, probeTarget);
+  }, { target: probeTarget, base: assetOrigin });
   await clickAction("近景细节");
   const timeline = [];
   const settleSeconds = await settle(120000, timeline);
@@ -349,6 +368,18 @@ try {
       }
     }
   }
+  // Loaded: the first time nothing is pending or staged (held for 2 samples),
+  // as opposed to settleSeconds, which also waits for the view-settled report.
+  const firstPending = timeline.findIndex((s) => s.pending > 0);
+  let pendingZeroSeconds = null;
+  if (firstPending >= 0) {
+    for (let i = firstPending; i + 1 < timeline.length; i++) {
+      if (timeline[i].pending === 0 && timeline[i].staged === 0 && timeline[i + 1].pending === 0 && timeline[i + 1].staged === 0) {
+        pendingZeroSeconds = timeline[i].t;
+        break;
+      }
+    }
+  }
   const finalResident = timeline.at(-1)?.resident ?? 0;
   const startResident = timeline[0]?.resident ?? 0;
   const residentAt = (fraction) =>
@@ -363,7 +394,7 @@ try {
   const reads = (await ioStats(false)) ?? [];
   // A/B with the engine still rendering: replay the window's own (now cached)
   // ranges from the main thread and from a dedicated Worker, same concurrency.
-  const transportAB = await page.evaluate(async (items) => {
+  const transportAB = await page.evaluate(async ({ items, base }) => {
     const replay = items.filter((f) => f.range).slice(0, 600).map((f) => [f.url, f.range]); if (replay.length === 0) return null;
     const runMain = async () => {
       let i = 0;
@@ -374,7 +405,7 @@ try {
           while (i < replay.length) {
             const [url, range] = replay[i++];
             const s = performance.now();
-            const r = await fetch("/__zorah/shards/" + url, { headers: { Range: range } });
+            const r = await fetch(base + "/__zorah/shards/" + url, { headers: { Range: range } });
             heads.push(performance.now() - s);
             await r.arrayBuffer();
           }
@@ -386,26 +417,26 @@ try {
     const source = `onmessage = async ({ data }) => {
       let i = 0; const heads = []; const t0 = performance.now();
       await Promise.all(Array.from({ length: 12 }, async () => {
-        while (i < data.length) {
-          const [url, range] = data[i++];
+        while (i < data.replay.length) {
+          const [url, range] = data.replay[i++];
           const s = performance.now();
-          const r = await fetch(location.origin + "/__zorah/shards/" + url, { headers: { Range: range } });
+          const r = await fetch(data.base + "/__zorah/shards/" + url, { headers: { Range: range } });
           heads.push(performance.now() - s);
           await r.arrayBuffer();
         }
       }));
       heads.sort((a, b) => a - b);
-      postMessage({ reqPerS: Math.round(data.length / (performance.now() - t0) * 1000), headP50: Number(heads[heads.length >> 1].toFixed(1)) });
+      postMessage({ reqPerS: Math.round(data.replay.length / (performance.now() - t0) * 1000), headP50: Number(heads[heads.length >> 1].toFixed(1)) });
     };`;
     const worker = new Worker(URL.createObjectURL(new Blob([source], { type: "text/javascript" })));
-    const runWorker = () => new Promise((done) => { worker.onmessage = ({ data }) => done(data); worker.postMessage(replay); });
+    const runWorker = () => new Promise((done) => { worker.onmessage = ({ data }) => done(data); worker.postMessage({ replay, base }); });
     const main1 = await runMain();
     const worker1 = await runWorker();
     const main2 = await runMain();
     const worker2 = await runWorker();
     worker.terminate();
     return { requests: replay.length, main1, worker1, main2, worker2 };
-  }, probe.fetches);
+  }, { items: probe.fetches, base: assetOrigin });
   const windowMs = probe.now - windowStart;
   const pct = (values, f) => {
     const sorted = values.filter(Number.isFinite).sort((a, b) => a - b);
@@ -422,6 +453,7 @@ try {
     coldSeconds: cold,
     settleSeconds,
     midSeconds,
+    pendingZeroSeconds,
     peakPendingCoarse: Math.max(0, ...timeline.map((s) => s.pendingCoarse ?? 0)),
     pagesAt: { p50: residentAt(0.5), p75: residentAt(0.75), p90: residentAt(0.9) },
     usage: {
@@ -432,6 +464,40 @@ try {
     },
     publication: after.publication,
     transportAB,
+    transport: after.transport && before.transport
+      ? (() => {
+          const d = (key) => after.transport[key] - before.transport[key];
+          const fetched = d("fetched");
+          const useful = d("useful");
+          return {
+            fetchedMiB: Number((fetched / 2 ** 20).toFixed(0)),
+            usefulMiB: Number((useful / 2 ** 20).toFixed(0)),
+            overfetch: useful ? Number((fetched / useful - 1).toFixed(3)) : null,
+            httpRanges: d("httpRanges"),
+            logicalRanges: d("logicalRanges"),
+            joins: d("joins")
+          };
+        })()
+      : null,
+    assetOrigin,
+    waits: after.totals && before.totals
+      ? (() => {
+          const d = (key) => after.totals[key] - before.totals[key];
+          const mean = (total, count) => (d(count) ? Number((d(total) / d(count)).toFixed(1)) : null);
+          return {
+            reads: d("reads"),
+            readMeanMs: mean("readTotalMs", "reads"),
+            urgentReads: d("urgentReads"),
+            urgentReadMeanMs: mean("urgentReadTotalMs", "urgentReads"),
+            otherReadMeanMs:
+              d("reads") - d("urgentReads")
+                ? Number(((d("readTotalMs") - d("urgentReadTotalMs")) / (d("reads") - d("urgentReads"))).toFixed(1))
+                : null,
+            verifiedToStagedMeanMs: mean("verifiedWaitTotalMs", "verifiedWaits"),
+            stagedToPublishedMeanMs: mean("publicationWaitTotalMs", "publicationWaits")
+          };
+        })()
+      : null,
     poolCounters: Object.fromEntries(
       Object.keys(countersAfter).map((key) => [key, countersAfter[key] - (countersBefore[key] ?? 0)])
     ),

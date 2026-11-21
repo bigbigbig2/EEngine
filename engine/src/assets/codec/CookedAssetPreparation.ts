@@ -66,7 +66,7 @@ export interface ImagePageDelivery {
   failed(id: number, error: unknown): void;
 }
 import type { AssetAccessObserver, AssetAccessEvent } from "../AssetRelease.js";
-import { HttpRangeReadablePackV6 } from "../OegPackV6.js";
+import { HttpRangeReadablePackV6, rangeFetchPriority } from "../OegPackV6.js";
 import type { AssetRangeRead } from "../AssetRangeScheduler.js";
 import type { ReleaseStartupTask, ReleaseStartupResult } from "../ReleaseStartup.js";
 
@@ -83,9 +83,11 @@ const GEOMETRY_GATHER_MS = 3;
  * browser overhead, not bandwidth, bounded it.
  */
 const GEOMETRY_ENVELOPE_MAX_BYTES = 4 * MiB;
-const GEOMETRY_ENVELOPE_MAX_GAP_BYTES = 1 * MiB;
+// With 1 MiB holes and overfetch up to the useful bytes, a close-up fetched
+// 23% more than it used while the browser transport (~160 MiB/s) was the bound.
+const GEOMETRY_ENVELOPE_MAX_GAP_BYTES = 64 * 1024;
 /** Hole bytes allowed per useful byte inside one envelope. */
-const GEOMETRY_ENVELOPE_MAX_OVERFETCH = 1;
+const GEOMETRY_ENVELOPE_MAX_OVERFETCH = 0.125;
 /** One decode Worker task (the Worker protocol accepts at most 16 tasks). */
 const GEOMETRY_WORKER_BATCH_TASKS = 16;
 const GEOMETRY_WORKER_BATCH_BYTES = 8 * MiB;
@@ -1375,6 +1377,7 @@ export class CookedAssetPreparation {
       geometryFetchedBytes: this.#geometryFetchedBytes,
       geometryHttpRanges: this.#geometryHttpRanges,
       geometryLogicalRanges: this.#geometryLogicalRanges,
+      geometryLogicalBytes: this.#geometryLogicalBytes,
       geometryEnvelopeJoins: this.#geometryEnvelopeJoins,
       sessions: this.#sessions.size,
       credit: this.#credit.evidence(),
@@ -1429,6 +1432,8 @@ export class CookedAssetPreparation {
   readonly #geometryEnvelopes = new Map<string, GeometryEnvelope[]>();
   /** Physical items requested by geometry tasks, before coalescing. */
   #geometryLogicalRanges = 0;
+  /** Useful bytes requested (before envelope coalescing and joins). */
+  #geometryLogicalBytes = 0;
   /** Items served by an envelope that an earlier flush had already started. */
   #geometryEnvelopeJoins = 0;
 
@@ -1532,6 +1537,9 @@ export class CookedAssetPreparation {
       }
     }
     this.#geometryLogicalRanges += items.length;
+    for (const item of items) {
+      this.#geometryLogicalBytes += item.bytes;
+    }
 
     // 2. Transport plan across all Models of this lane: join a still-running
     //    envelope when one already covers an item, otherwise coalesce new ones.
@@ -1704,7 +1712,7 @@ export class CookedAssetPreparation {
         const payload = new Uint8Array(
           read
             ? await read(uri, start, bytes, abort.signal, priority)
-            : await new HttpRangeReadablePackV6(uri, init).read(start, bytes, abort.signal),
+            : await new HttpRangeReadablePackV6(uri, init).read(start, bytes, abort.signal, rangeFetchPriority(priority)),
         );
         if (payload.byteLength !== bytes) {
           throw new Error("Coalesced geometry range returned a mismatched extent");

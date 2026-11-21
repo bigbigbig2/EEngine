@@ -1,5 +1,5 @@
 import { imageTextureHash, checkedImageHash } from "./ImageTextureProduct.js";
-import { HttpRangeReadablePackV6 } from "./OegPackV6.js";
+import { HttpRangeReadablePackV6, rangeFetchPriority } from "./OegPackV6.js";
 import { productBytes } from "./MaterialProduct.js";
 import { imageRanges } from "./codec/ImageTextureDelivery.js";
 import { CookedAssetCredit } from "./codec/CookedAssetCredit.js";
@@ -484,7 +484,7 @@ export class AssetRelease {
   readonly readRange: AssetRangeRead = (url, offset, bytes, signal, priority) =>
     this.#scheduler
       ? this.#scheduler.read(url, offset, bytes, signal, priority)
-      : new HttpRangeReadablePackV6(url).read(offset, bytes, signal);
+      : new HttpRangeReadablePackV6(url).read(offset, bytes, signal, rangeFetchPriority(priority));
 
   async startupIndexBytes(signal?: AbortSignal): Promise<Uint8Array<ArrayBuffer>> {
     const entry = this.root.startup;

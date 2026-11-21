@@ -607,3 +607,47 @@ test("a read starts queued shard neighbours of other Products in the same wave",
   assert.equal(scheduler.evidence().localityCompanionPages, 1);
   for (const generation of [9, 10, 11]) scheduler.unregisterProduct(generation);
 });
+
+test("current-view pages far above the target error read in their own batch at the urgent class", async () => {
+  const original = fixture(4);
+  const descriptor = original.descriptor;
+  const calls = [];
+  const scheduler = new GeometryPageSchedulerV1({ maxConcurrentReads: 4, maxInFlightBytes: 4 * 262144, adaptive: false });
+  scheduler.registerProduct(3, 9, {
+    descriptor,
+    readPage() {
+      throw Error("streaming must use the batch reader");
+    },
+    async readPages(ids, _signal, urgency) {
+      calls.push({ ids: [...ids], urgency });
+      return ids.map((pageId) => ({
+        productId: descriptor.productId,
+        revision: 0,
+        pageId,
+        decodedHash128: original.hash,
+        decodedPageHash128: original.integrity,
+        queryBytes: descriptor.queryPages[pageId].slice().buffer,
+        bytes: original.page.slice().buffer
+      }));
+    },
+    release() {}
+  });
+  scheduler.ingestDemands([
+    demand({ pageId: 0, currentViewMissing: true, priority: 8 * 256 }),
+    demand({ pageId: 1, currentViewMissing: true, priority: 4 * 256 }),
+    demand({ pageId: 3, currentViewMissing: true, priority: 256 }),
+    demand({ pageId: 2, predictive: true, priority: 8 * 256 })
+  ]);
+  await scheduler.drainReads();
+  // Same Product and flags: without the urgent class pages 0, 1 and 3 would share
+  // one batch. Four times the target error is not urgent and reads with the bulk.
+  assert.deepEqual(calls, [
+    { ids: [0], urgency: 0 },
+    { ids: [1, 3], urgency: 1 },
+    { ids: [2], urgency: 2 }
+  ]);
+  const totals = scheduler.evidence().waitTotals;
+  assert.equal(totals.reads, 3);
+  assert.equal(totals.urgentReads, 1);
+  scheduler.unregisterProduct(9);
+});

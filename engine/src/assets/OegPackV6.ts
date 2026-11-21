@@ -62,20 +62,37 @@ export class MemoryRangeReadablePackV6 implements RangeReadablePackV6 {
   }
 }
 
+/**
+ * Browser fetch priority for one range read at engine urgency 0..2. fetch()
+ * already defaults to High in Chrome, so urgency 0 stays "high" and everything
+ * else is marked "low": over HTTP/1.1 the six connections per origin are the
+ * transport bound, and Chrome hands a freed connection to the highest-priority
+ * pending request.
+ */
+export function rangeFetchPriority(urgency: 0 | 1 | 2): RequestPriority {
+  return urgency === 0 ? "high" : "low";
+}
+
 export class HttpRangeReadablePackV6 implements RangeReadablePackV6 {
   constructor(
     readonly url: string,
     readonly init: Omit<RequestInit, "headers"> = {}
   ) {}
-  async read(byteOffset: bigint, byteLength: number, signal?: AbortSignal): Promise<ArrayBuffer> {
+  async read(
+    byteOffset: bigint,
+    byteLength: number,
+    signal?: AbortSignal,
+    fetchPriority?: RequestPriority
+  ): Promise<ArrayBuffer> {
     if (!Number.isInteger(byteLength) || byteLength <= 0)
       throw new OegPackV6Error("HTTP range length must be positive");
+    const init: Omit<RequestInit, "headers"> = fetchPriority ? { ...this.init, priority: fetchPriority } : this.init;
     // In a page, fetch and drain the body on an IO Worker (same contract).
     const transport = RangeIoTransport.shared();
-    if (transport && RangeIoTransport.forwardable(this.init)) {
+    if (transport && RangeIoTransport.forwardable(init)) {
       return transport.read(
         this.url,
-        this.init,
+        init,
         byteOffset,
         byteLength,
         signal ?? this.init.signal,
@@ -84,7 +101,7 @@ export class HttpRangeReadablePackV6 implements RangeReadablePackV6 {
     }
     const end = byteOffset + BigInt(byteLength) - 1n;
     const response = await fetch(this.url, {
-      ...this.init,
+      ...init,
       signal: signal ?? this.init.signal,
       headers: { Range: `bytes=${byteOffset}-${end}`, "Accept-Encoding": "identity" }
     });

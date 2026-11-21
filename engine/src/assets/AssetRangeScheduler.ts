@@ -1,6 +1,6 @@
 import { CookedAssetCredit } from "./codec/CookedAssetCredit.js";
 import { imageRanges } from "./codec/ImageTextureDelivery.js";
-import { HttpRangeReadablePackV6 } from "./OegPackV6.js";
+import { HttpRangeReadablePackV6, rangeFetchPriority } from "./OegPackV6.js";
 
 export type AssetRangeRead = (
   url: string,
@@ -16,6 +16,8 @@ interface Request {
   readonly bytes: number;
   readonly signal: AbortSignal;
   readonly priority: 0 | 1 | 2;
+  /** Caller urgency before startup-demand remapping; decides the fetch priority. */
+  readonly requested: 0 | 1 | 2;
   readonly resolve: (bytes: ArrayBuffer) => void;
   readonly reject: (error: unknown) => void;
 }
@@ -217,6 +219,7 @@ export class AssetRangeScheduler {
         bytes,
         signal,
         priority: this.demandPriority(url, offset, bytes, priority),
+        requested: priority,
         resolve: (payload) => finish(undefined, payload),
         reject: (error) => finish(error)
       });
@@ -300,7 +303,14 @@ export class AssetRangeScheduler {
         readers[0]!.priority,
         combined
       );
-      const payload = await new HttpRangeReadablePackV6(readers[0]!.url).read(offset, bytes, combined);
+      // Startup demand (remapped to 0) and urgent callers keep High; the rest is Low.
+      const urgent = readers.some((reader) => reader.priority === 0 || reader.requested === 0);
+      const payload = await new HttpRangeReadablePackV6(readers[0]!.url).read(
+        offset,
+        bytes,
+        combined,
+        rangeFetchPriority(urgent ? 0 : 1)
+      );
       this.physicalRequests++;
       this.fetchedBytes += bytes;
       let sliceAt = performance.now();

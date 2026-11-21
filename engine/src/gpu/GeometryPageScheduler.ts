@@ -35,7 +35,9 @@ const REFINEMENT_PREFETCH_MAX_DEPTH = 2;
  * this window of it in the same transport object start in the same wave and
  * coalesce downstream into one range request.
  */
-const LOCALITY_COMPANION_WINDOW_BYTES = 1024 * 1024;
+// Matches the cooked envelope hole bound: a farther neighbour would become a
+// separate request anyway and only bypass priority order.
+const LOCALITY_COMPANION_WINDOW_BYTES = 64 * 1024;
 const LOCALITY_COMPANION_MAX_PAGES = 48;
 const REFINEMENT_PREFETCH_MAX_PAGES = 8;
 /** Ordinary frame-time samples kept for the scene's own cadence baseline. */
@@ -194,6 +196,17 @@ export interface GeometryPageSchedulerEvidenceV1 {
    * reached "medium" precision even if finer pages are still arriving.
    */
   readonly pendingCoarse: number;
+  /** Cumulative read / verified->staged / staged->published waits (difference two samples). */
+  readonly waitTotals: Readonly<{
+    reads: number;
+    readTotalMs: number;
+    urgentReads: number;
+    urgentReadTotalMs: number;
+    verifiedWaits: number;
+    verifiedWaitTotalMs: number;
+    publicationWaits: number;
+    publicationWaitTotalMs: number;
+  }>;
   readonly cancelled: number;
   readonly lateResults: number;
   readonly uploadBudgetExhausted: number;
@@ -337,6 +350,17 @@ export class GeometryPageSchedulerV1 {
   readonly #verifiedWaits: number[] = [];
   readonly #publicationWaits: number[] = [];
   readonly #allocationWaits: number[] = [];
+  /** Cumulative sums so a measurement can difference two evidence samples. */
+  readonly #waitTotals = {
+    reads: 0,
+    readTotalMs: 0,
+    urgentReads: 0,
+    urgentReadTotalMs: 0,
+    verifiedWaits: 0,
+    verifiedWaitTotalMs: 0,
+    publicationWaits: 0,
+    publicationWaitTotalMs: 0,
+  };
   #stagedBytes = 0;
   #peakStagedBytes = 0;
   #stagingBackpressure = 0;
@@ -999,7 +1023,8 @@ export class GeometryPageSchedulerV1 {
             candidate.demand.currentViewMissing !== operation.demand.currentViewMissing ||
             candidate.demand.shadow !== operation.demand.shadow ||
             candidate.demand.query !== operation.demand.query ||
-            candidate.demand.predictive !== operation.demand.predictive)
+            candidate.demand.predictive !== operation.demand.predictive ||
+            urgentDemand(candidate.demand) !== urgentDemand(operation.demand))
         )
           break;
         const nextBytes = this.#readReservationBytes(candidate);
@@ -1099,7 +1124,8 @@ export class GeometryPageSchedulerV1 {
           operation.demand.currentViewMissing !== first.demand.currentViewMissing ||
           operation.demand.shadow !== first.demand.shadow ||
           operation.demand.query !== first.demand.query ||
-          operation.demand.predictive !== first.demand.predictive
+          operation.demand.predictive !== first.demand.predictive ||
+          urgentDemand(operation.demand) !== urgentDemand(first.demand)
         ) {
           continue;
         }
@@ -1254,7 +1280,10 @@ export class GeometryPageSchedulerV1 {
         operation.stagedCost = cost;
         this.#stagedBytes += cost;
         this.#peakStagedBytes = Math.max(this.#peakStagedBytes, this.#stagedBytes);
-        this.#verifiedWaits.push(Math.max(0, operation.stagedAt - (operation.verifiedAt ?? operation.stagedAt)));
+        const verifiedWait = Math.max(0, operation.stagedAt - (operation.verifiedAt ?? operation.stagedAt));
+        this.#verifiedWaits.push(verifiedWait);
+        this.#waitTotals.verifiedWaits++;
+        this.#waitTotals.verifiedWaitTotalMs += verifiedWait;
         if (this.#verifiedWaits.length > 64) {
           this.#verifiedWaits.shift();
         }
@@ -1409,7 +1438,10 @@ export class GeometryPageSchedulerV1 {
     for (const pageId of pageIds) {
       const operation = product.operations.get(pageId);
       if (operation?.state !== "submitted") continue;
-      this.#publicationWaits.push(Math.max(0, performance.now() - (operation.stagedAt ?? performance.now())));
+      const publicationWait = Math.max(0, performance.now() - (operation.stagedAt ?? performance.now()));
+      this.#publicationWaits.push(publicationWait);
+      this.#waitTotals.publicationWaits++;
+      this.#waitTotals.publicationWaitTotalMs += publicationWait;
       if (this.#publicationWaits.length > 64) {
         this.#publicationWaits.shift();
       }
@@ -1557,6 +1589,7 @@ export class GeometryPageSchedulerV1 {
       refinementPrefetches: this.#refinementPrefetches,
       localityCompanionPages: this.#localityCompanionPages,
       pendingCoarse,
+      waitTotals: Object.freeze({ ...this.#waitTotals }),
       cancelled: this.#cancelled,
       lateResults: this.#lateResults,
       uploadBudgetExhausted: this.#uploadBudgetExhausted,
@@ -1799,7 +1832,10 @@ export class GeometryPageSchedulerV1 {
     }
     try {
       const source = first.product.source;
-      const urgency = first.demand.query ? 0 : first.demand.predictive ? 2 : 1;
+      // Urgent current-view pages (error >= 8x target, and DAG ancestors) share
+      // the query class: cooked credit, IO lanes, Worker queues and the browser
+      // fetch priority serve them before the bulk of finer pages.
+      const urgency = first.demand.query || urgentDemand(first.demand) ? 0 : first.demand.predictive ? 2 : 1;
       pages = source.readPages
         ? await source.readPages(
             batch.map((operation) => operation.demand.pageId),
@@ -1835,7 +1871,14 @@ export class GeometryPageSchedulerV1 {
         releasePreparedPage(page);
       }
     }
-    this.#readLatencies.push(performance.now() - startedAt);
+    const readLatency = performance.now() - startedAt;
+    this.#readLatencies.push(readLatency);
+    this.#waitTotals.reads++;
+    this.#waitTotals.readTotalMs += readLatency;
+    if (batch.length > 0 && urgentDemand(batch[0]!.demand)) {
+      this.#waitTotals.urgentReads++;
+      this.#waitTotals.urgentReadTotalMs += readLatency;
+    }
     if (this.#readLatencies.length > 64) {
       this.#readLatencies.shift();
     }
@@ -1938,6 +1981,18 @@ export class GeometryPageSchedulerV1 {
 
 /** Demand priority is ceil(error / target * 256): 512 is twice the target error. */
 const COARSE_PRIORITY = 512;
+
+/**
+ * Read-class threshold: eight times the target error. At twice the target,
+ * 54% of a close-up refill qualified and the class ordered almost nothing.
+ * DAG ancestors carry priority 0xffff and always qualify.
+ */
+const URGENT_PRIORITY = 8 * 256;
+
+/** Current-view render demand far above the target error: read before finer pages. */
+function urgentDemand(demand: GeometryPageDemandV1): boolean {
+  return demand.currentViewMissing && !demand.predictive && !demand.query && demand.priority >= URGENT_PRIORITY;
+}
 
 function priority(demand: GeometryPageDemandV1): number {
   return (

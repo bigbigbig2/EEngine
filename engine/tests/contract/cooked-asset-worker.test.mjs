@@ -287,9 +287,10 @@ test("Cooked Worker batch validates, transfers, cancels, re-registers and releas
       undefined,
       "render",
     );
-    // Render reads skip query payloads; the small hole between the two render
-    // spans is fetched inside one coalesced range rather than two requests.
-    assert.deepEqual(requests.sort(), ["bytes=0-435"]);
+    // Render reads skip query payloads. The 84-byte hole between the two render
+    // spans is 24% of their useful bytes, above the 12.5% overfetch bound, so
+    // they stay two requests instead of one coalesced range.
+    assert.deepEqual(requests.sort(), ["bytes=0-175", "bytes=260-435"]);
     for (const page of renderPages) {
       assert.equal(page.queryBytes, undefined);
       assert.equal(preparedResidentPage(page).queryGeometry, undefined);

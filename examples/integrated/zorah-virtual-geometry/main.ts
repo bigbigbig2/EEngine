@@ -30,6 +30,11 @@ if (new URLSearchParams(location.search).get("rangeCache") === "opfs") {
   RangeIoTransport.configure({ cache: "opfs", cacheMatch: "/__zorah/shards/", cacheBytes: 8 * 1024 ** 3 });
 }
 
+// ?assets=<origin> loads the release from a separate local asset server
+// (examples/lib/fast-asset-server.mjs) instead of this dev server.
+const assetsParam = new URLSearchParams(location.search).get("assets");
+const assetBase = assetsParam && /^https?:\/\//u.test(assetsParam) ? new URL(assetsParam).origin + "/" : location.href;
+
 const loader = new ExampleLoadingScreen({
   name: document.title,
   mode: "cooked",
@@ -272,7 +277,7 @@ async function start(): Promise<void> {
   setPhase("读取场景目录");
   source = await loader.task("assets", "读取并核验完整场景目录", () =>
     loadAssetRelease(
-      new URL("/__zorah/release.json", location.href).href,
+      new URL("/__zorah/release.json", assetBase).href,
       abort.signal,
       (event) => {
         readBytes += event.bytes;

@@ -23,7 +23,7 @@ try {
     executablePath: "C:/Program Files/Google/Chrome/Application/chrome.exe",
     headless: process.env.ZORAH_HEADED !== "1",
     transport: "auto",
-    extraArgs: ["--enable-unsafe-webgpu", "--force-device-scale-factor=1", ...(origin.startsWith("https:") ? ["--ignore-certificate-errors"] : [])]
+    extraArgs: ["--enable-unsafe-webgpu", "--force-device-scale-factor=1", ...(origin.startsWith("https:") || (process.env.ZORAH_QUERY ?? "").includes("https") ? ["--ignore-certificate-errors"] : [])]
   });
   const page = browser.page;
   page.setDefaultTimeout(120000);
@@ -45,7 +45,7 @@ try {
         "\nwindow.testReturn = { install() { if (renderer) installZorahPerformanceObserver(renderer); return !!renderer; } };\n"
     });
   });
-  await page.goto(origin + "/integrated/zorah-virtual-geometry/index.html");
+  await page.goto(origin + "/integrated/zorah-virtual-geometry/index.html" + (process.env.ZORAH_QUERY ?? ""));
   await page.waitForFunction(() => window.__zorah?.report().frame > 2 && window.testReturn?.install(), undefined, { timeout: 180000 });
 
   async function clickAction(name) {
