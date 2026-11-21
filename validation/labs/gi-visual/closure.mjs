@@ -315,6 +315,9 @@ try {
   // ------------------------------------------------------------ reference ratios
   const r = await referencing;
   summary.steps.referenceCpu = { ms: r.ms, code: r.code, ...(r.code ? { tail: r.tail } : {}) };
+  // A failed reference child leaves the previous run's reference.json in the cache:
+  // reading it would report the old ratios as this run's (closure D, CPU child OOM).
+  if (r.code !== 0) throw new Error(`CPU reference failed (exit ${r.code}); rerun sponza-reference.mjs on this run's engine export: ${r.tail.slice(-300)}`);
   const ref = JSON.parse(await readFile(resolve(cache, "reference.json"), "utf8"));
   summary.metrics.reference = Object.fromEntries(Object.entries(ref.poses).map(([name, pose]) => [name,
     { ratio: pose.summary.all.ratio400, sun: pose.summary.all.split?.sunRatio ?? null, sky: pose.summary.all.split?.skyRatio ?? null }]));
