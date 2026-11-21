@@ -23,6 +23,8 @@ struct Candidate {
   color: vec3f,
   statistics: vec4f,
   weight: f32,
+  // Hit confidence carried with the premultiplied color (signal alpha).
+  confidence: f32,
 }
 fn candidate(uv: vec2f, surface: SssrWorkSurface, guide: vec4f, expected_depth: f32) -> Candidate {
   var result: Candidate;
@@ -50,7 +52,8 @@ fn candidate(uv: vec2f, surface: SssrWorkSurface, guide: vec4f, expected_depth: 
       continue;
     }
     // Only qualified geometry may fetch expensive signal/statistics.
-    let color = textureLoad(history_signal, pixel, 0).rgb * (current_exposure[0] / previous_exposure[0]);
+    let signal = textureLoad(history_signal, pixel, 0);
+    let color = signal.rgb * (current_exposure[0] / previous_exposure[0]);
     if (!sssr_finite3(color) || any(abs(color) > vec3f(65504.0))) {
       continue;
     }
@@ -58,11 +61,13 @@ fn candidate(uv: vec2f, surface: SssrWorkSurface, guide: vec4f, expected_depth: 
     let footprint = max(vec2f(0.0), vec2f(1.0) - abs(previous_center - uv * vec2f(frame.dimensions.xy)) / f32(frame.work.z));
     let weight = footprint.x * footprint.y * exp(-relative_error * 80.0) * pow(max(similarity, 0.0), 16.0);
     result.color += color * weight;
+    result.confidence += saturate(signal.a) * weight;
     result.statistics += textureLoad(history_statistics, pixel, 0) * weight;
     result.weight += weight;
   }
   if (result.weight > 0.0) {
     result.color /= result.weight;
+    result.confidence /= result.weight;
     result.statistics /= result.weight;
   }
   return result;
@@ -85,6 +90,7 @@ fn main(@builtin(global_invocation_id) id: vec3u,
   let guide = sssr_work_guide(surface);
   let current = halo[(id.y % 8u + 1u) * 10u + id.x % 8u + 1u];
   var result = current.rgb;
+  var confidence = saturate(current.a);
   var stats = vec4f(0.0);
   var accepted = false;
   var reason = 1u;
@@ -147,6 +153,8 @@ fn main(@builtin(global_invocation_id) id: vec3u,
         let extent = 2.0 * deviation + abs(mean) * 0.02 + vec3f(0.0001 * current_exposure[0]);
         let clipped = clamp(selected.color, mean - extent, mean + extent);
         result = mix(current.rgb, clipped, history_weight);
+        // Premultiplied color and its confidence share one history weight.
+        confidence = mix(confidence, selected.confidence, history_weight);
         let moments = mix(vec2f(moment, moment * moment), selected.statistics.zw, history_weight);
         stats = vec4f(max(moments.y - moments.x * moments.x, 0.0), count, moments);
       } else {
@@ -157,7 +165,7 @@ fn main(@builtin(global_invocation_id) id: vec3u,
       reason = 1u;
     }
   }
-  textureStore(temporal, pixel, vec4f(clamp(result, vec3f(-65504.0), vec3f(65504.0)), current.a));
+  textureStore(temporal, pixel, vec4f(clamp(result, vec3f(-65504.0), vec3f(65504.0)), confidence));
   textureStore(statistics, pixel, stats);
   if (frame.capacity.w == frame.dimensions.w) {
     if (frame.state.w == 2u) {

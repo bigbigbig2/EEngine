@@ -318,17 +318,13 @@ fn main(@builtin(workgroup_id) group: vec3u, @builtin(num_workgroups) groups: ve
     }
 
   }
-  var environment_radiance = sample_native_environment_atlas_mip(environment, environment_sampler, world_direction, 0u) * current_exposure[0];
-  ${
-    clouds
-      ? `if confidence < 1.0 && fog_enabled() {
-    let start = (frame.inv_view * vec4f(view_origin, 1.0)).xyz;
-    let optical = sssr_media_segment(cloud_planet(start, cloud_parameters), world_direction, fog_header().height.z * 2.0);
-    environment_radiance = optical.luminance * current_exposure[0] + optical.transmittance * environment_radiance;
-  }`
-      : ""
-  }
-  let radiance = mix(environment_radiance, hit_radiance, confidence);
+  // Confidence-premultiplied hit signal (alpha = confidence). A miss contributes
+  // nothing: composite keeps the Native baseline for the unconfident fraction,
+  // which already carries GI sky visibility and IBL occlusion. Substituting the
+  // unoccluded environment atlas for misses leaked full sky into enclosed spaces
+  // (Sponza arcade: white speckles, mirror-like floor, crushed walls). The
+  // environment/fog bindings stay declared; the explicit layout keeps them bound.
+  let radiance = hit_radiance * confidence;
   sssr_store_ray(pixel, radiance, distance, confidence);
 }
 `;
