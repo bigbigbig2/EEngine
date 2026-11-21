@@ -49,7 +49,7 @@ export function overlapArea(triangle, low) {
 /**
  * Coverage contract of the scan (W6 S5): required where the overlap area is clearly
  * positive; a plane lying on a cell boundary along its normal axis belongs only to the
- * cell above the boundary (half-open cells) and must not cover the cell below;
+ * cell behind it (opposite the winding normal) and must not cover the cell in front;
  * a triangle of at least one voxel of area must not cover cells it only touches along
  * an edge or vertex. Returns "required", "forbidden" or "free" (tiny contacts of small
  * triangles, which the scan may or may not cover).
@@ -65,7 +65,8 @@ export function coverageClass(triangle, low) {
     if (a[axis] === b[axis] && b[axis] === c[axis] && Number.isInteger(a[axis])) {
       const onLow = a[axis] === low[axis], onHigh = a[axis] === low[axis] + 1;
       if (onLow || onHigh) {
-        if (onHigh) return area > 0 || contactOnly ? "forbidden" : "free";
+        const behind = face[axis] > 0 ? onHigh : onLow;
+        if (!behind) return area > 0 || contactOnly ? "forbidden" : "free";
         return area > 1e-3 * Math.min(triangleArea, 1) ? "required" : contactOnly ? "forbidden" : "free";
       }
     }

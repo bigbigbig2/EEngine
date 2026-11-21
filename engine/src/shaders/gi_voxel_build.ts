@@ -97,8 +97,11 @@ fn voxel_fragment(a: vec3f, b: vec3f, c: vec3f, cell: vec3f) -> Fragment {
  * let every edge on a boundary reach one cell further, which over-occluded the sky by
  * a voxel on each side):
  *   - a plane lying on a cell boundary along its normal axis covers only the cell
- *     above the boundary (half-open cells [k, k + 1)), so the two faces of a slab one
- *     voxel thick stay in separate cells with their own normals;
+ *     behind it (inside the solid, opposite its geometric normal from the winding).
+ *     Covering the cell in front put surface voxels into the air, where grazing rays
+ *     from the same surface hit them (sunlit floor read as its own bounce). The two
+ *     faces of a slab one voxel thick then share a cell; the resolve keeps both sides
+ *     as a two-sided voxel (W6 S5b);
  *   - cells the triangle only touches along an edge or vertex are not covered (the
  *     fragment is a sliver of the clip tolerance). Small triangles keep touching cells:
  *     the sliver test is relative to the triangle area. */
@@ -160,10 +163,10 @@ fn scan_triangle(a: vec3f, b: vec3f, c: vec3f, candidate: u32, flags: u32) {
       var first = max(0, i32(floor(depth - spread - 0.00001)));
       var last = min(7, i32(floor(depth + spread + 0.00001)));
       if (flat && abs(depth - round(depth)) < 0.001) {
-        // On a cell boundary (within the snap tolerance): only the cell above it.
-        let above = i32(round(depth));
-        first = max(first, above);
-        last = min(last, above);
+        // On a cell boundary (within the snap tolerance): only the cell behind it.
+        let behind = i32(round(depth)) - select(0, 1, face[w] > 0.0);
+        first = max(first, behind);
+        last = min(last, behind);
       }
       for (var z = first; z <= last; z++) {
         var coord = vec3u(0u);

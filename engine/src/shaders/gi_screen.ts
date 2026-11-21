@@ -428,7 +428,7 @@ fn gi_screen_hit_radiance(position: vec3f, direction: vec3f, normal: vec3f, seed
   }
   // Fallback: exitance of the voxels around the hit that face like it (their own
   // albedo; the previous grey 0.5 turned a red wall's bounce white). Sampled at the
-  // surface itself: a surface on a cell boundary may live in the cell behind it (W6 S5).
+  // surface itself: surface voxels lie behind the surface (W6 S5).
   let sampled = gi_world_sample_outgoing(position, normal);
   if (sampled.a > 0.0) {
     return vec4f(sampled.rgb, ${GI_SCREEN_RAY_CLASS.screenSampled}.0);
@@ -953,7 +953,7 @@ fn reconstruct(@builtin(global_invocation_id) id: vec3u) {
     value = vec4f(light / total, 1.0 + saturate(sky / total));
   } else {
     // Unsupported pixel: world clipmap sample this frame, never queued.
-    // At the surface itself: a surface on a cell boundary may live in the cell behind it (W6 S5).
+    // At the surface itself: surface voxels lie behind the surface (W6 S5).
     let sampled = gi_world_sample_irradiance(surface.position, surface.normal);
     if (sampled.a > 0.01) {
       value = vec4f(sampled.rgb, 0.5);
