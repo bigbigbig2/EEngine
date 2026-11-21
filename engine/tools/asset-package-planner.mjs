@@ -68,7 +68,10 @@ async function planUnlocked({
   ioConcurrency = 1,
   verificationSession,
   onProgress,
-  startup
+  startup,
+  // Re-read and re-hash every shard after writing. Blob hashes are already
+  // checked when each shard is assembled, so this only guards the write path.
+  verifyWrittenShards = false
 }) {
   const planStarted = performance.now();
   output = resolve(output);
@@ -333,6 +336,7 @@ async function planUnlocked({
     // Deployment order is fixed by the planner; preparation reads in physical
     // source order. Completion may overlap later writes without changing IDs.
     const built = new Map();
+    const writtenShards = new Map();
     await io.write(
       shardJobs,
       (job) => io.prepare(job.batch, store),
@@ -354,6 +358,7 @@ async function planUnlocked({
           offset += blob.bytes;
           return row;
         });
+        writtenShards.set(uri, { bytes, sha256: id });
         built.set(job, {
           rows: localRows,
           shard: { id, uri, bytes, bucket: job.bucket, blobs: job.batch.length }
@@ -429,7 +434,12 @@ async function planUnlocked({
     await syncDirectories(output);
     const metadataMs = performance.now() - metadataStarted;
     const verificationStarted = performance.now();
-    await verifyAssetRelease(output, root, signal, { ioConcurrency, onProgress, verificationSession });
+    await verifyAssetRelease(output, root, signal, {
+      ioConcurrency,
+      onProgress,
+      verificationSession,
+      writtenShards: verifyWrittenShards ? undefined : writtenShards
+    });
     const verificationMs = performance.now() - verificationStarted;
     const rootStarted = performance.now();
     const temporary = join(output, `release.${randomUUID()}.partial`);

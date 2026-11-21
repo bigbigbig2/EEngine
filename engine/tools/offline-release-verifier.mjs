@@ -56,7 +56,7 @@ export async function verifyAssetRelease(
   output,
   root = null,
   signal,
-  { ioConcurrency = 1, onProgress, verificationSession } = {}
+  { ioConcurrency = 1, onProgress, verificationSession, writtenShards } = {}
 ) {
   if (!Number.isInteger(ioConcurrency) || ioConcurrency < 1 || ioConcurrency > 13)
     throw new Error("Invalid release verification concurrency");
@@ -149,6 +149,18 @@ export async function verifyAssetRelease(
         extent += BigInt(row.bytes);
       }
       if (extent !== BigInt(info.size)) throw new Error("Shard has unowned tail bytes");
+      // A shard this process just wrote: every blob was hashed against its ID
+      // while the shard was assembled, and the shard digest is its file name.
+      // Layout and extent are still checked above; the bytes are not re-read.
+      const written = writtenShards?.get(uri);
+      if (written) {
+        if (written.bytes !== info.size || uri !== `shards/${written.sha256}.oepack`)
+          throw new Error("Written shard identity/extent mismatch");
+        shardsCompleted++;
+        verifiedBytes += info.size;
+        onProgress?.({ phase: "verify-release-shards", shardsCompleted, shardsTotal: byShard.size, verifiedBytes, concurrency: ioConcurrency, reread: false });
+        return [uri, { path, bytes: info.size, sha256: written.sha256, kind: "shard" }];
+      }
       const whole = createHash("sha256");
       let block = createHash("sha256"),
         index = 0,
