@@ -70,6 +70,7 @@ void PrintUsage() {
         << "  --group-meshlets N          target geometry partition size\n"
         << "  --simplify-ratio X          attribute-aware simplification target\n"
         << "  --hierarchy-algorithm V     recipe hierarchy algorithm version (default certified coverage)\n"
+        << "  --border-dilation P         two-sided-v1 (default) | foliage-v1\n"
         << "  --bootstrap-budget N        maximum decoded bootstrap bytes\n";
 }
 
@@ -145,6 +146,7 @@ int RunCommand(int argc, char** argv) {
             else if (option == "--group-meshlets") recipe.groupTargetMeshlets = ParseU32(value, "group-meshlets");
             else if (option == "--simplify-ratio") recipe.simplifyTargetRatio = ParseFloat(value, "simplify-ratio");
             else if (option == "--hierarchy-algorithm") recipe.hierarchyAlgorithmVersion = value;
+            else if (option == "--border-dilation") recipe.borderDilation = value;
             else if (option == "--bootstrap-budget") recipe.bootstrapGeometryBudgetBytes = ParseU64(value, "bootstrap-budget");
             else throw std::runtime_error("unknown option: " + option);
         }

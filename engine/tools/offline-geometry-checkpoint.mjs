@@ -9,6 +9,9 @@ export const GEOMETRY_HIERARCHY_ALGORITHMS = Object.freeze({
   maxError: "meshoptimizer-clod-max-error-v1-9e1f07b159d3"
 });
 
+/** Native kBorderDilation* values (GeometryCookRecipe.h). */
+export const GEOMETRY_BORDER_DILATION = Object.freeze({ twoSided: "two-sided-v1", foliage: "foliage-v1" });
+
 /**
  * Scene-wide geometry recipe choices that the Native default does not fix.
  * It is part of every import-index, LOD and assembly identity, so caches
@@ -19,12 +22,15 @@ export function offlineGeometryRecipe(options = {}) {
   const hierarchyAlgorithm = options.hierarchyAlgorithm ?? GEOMETRY_HIERARCHY_ALGORITHMS.certifiedCoverage;
   if (!Object.values(GEOMETRY_HIERARCHY_ALGORITHMS).includes(hierarchyAlgorithm))
     throw new RangeError(`Unsupported geometry hierarchy algorithm: ${hierarchyAlgorithm}`);
-  return Object.freeze({ hierarchyAlgorithm });
+  const borderDilation = options.borderDilation ?? GEOMETRY_BORDER_DILATION.twoSided;
+  if (!Object.values(GEOMETRY_BORDER_DILATION).includes(borderDilation))
+    throw new RangeError(`Unsupported border dilation policy: ${borderDilation}`);
+  return Object.freeze({ hierarchyAlgorithm, borderDilation });
 }
 
 /** Native CLI arguments for a recipe from offlineGeometryRecipe. */
 export function offlineGeometryRecipeArgs(recipe) {
-  return ["--hierarchy-algorithm", recipe.hierarchyAlgorithm];
+  return ["--hierarchy-algorithm", recipe.hierarchyAlgorithm, "--border-dilation", recipe.borderDilation];
 }
 
 export function geometrySourceIndexDescriptor(task, usage, compatibility, cookerHash, sourceSnapshot, geometryRecipe) {
@@ -38,7 +44,7 @@ export function geometrySourceIndexDescriptor(task, usage, compatibility, cooker
       primitive: task.primitive,
       geometry: usage.geometry,
       compatibility,
-      hierarchyAlgorithm: offlineGeometryRecipe(geometryRecipe).hierarchyAlgorithm
+      ...offlineGeometryRecipe(geometryRecipe)
     },
     dependencies: []
   };
@@ -51,7 +57,7 @@ export function geometryAssemblyDescriptor(cookerHash, lodBlobIds, geometryRecip
     tools: { cooker: cookerHash },
     profile: "exact",
     inputs: lodBlobIds,
-    recipe: { hierarchyAlgorithm: offlineGeometryRecipe(geometryRecipe).hierarchyAlgorithm },
+    recipe: { ...offlineGeometryRecipe(geometryRecipe) },
     dependencies: []
   };
 }
@@ -83,7 +89,7 @@ export function geometryImportDescriptor(task, usage, compatibility, cookerHash,
       uvWeights: usage.geometry.uvWeights.map((weight, index) =>
         liveMask & (index < 2 ? 8 : 16) ? weight : 0
       ),
-      hierarchyAlgorithm: offlineGeometryRecipe(geometryRecipe).hierarchyAlgorithm
+      ...offlineGeometryRecipe(geometryRecipe)
     },
     dependencies: []
   };

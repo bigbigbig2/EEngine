@@ -10,6 +10,7 @@ import { AssetCompilerStore } from "../../tools/asset-compiler-store.mjs";
 import {
   createOfflineGeometryCheckpoint,
   GEOMETRY_HIERARCHY_ALGORITHMS,
+  GEOMETRY_BORDER_DILATION,
   geometryAssemblyDescriptor,
   geometryImportDescriptor,
   geometrySourceIndexDescriptor,
@@ -97,13 +98,19 @@ test("checkpoint assembly matches fresh native packs without source semantic reh
   });
   assert.deepEqual(resumed.packs, baseline.packs);
   assert.deepEqual(resumed.prototypes, baseline.prototypes);
-  assert.deepEqual(await Array.fromAsync(resumed.modelPlacements), await Array.fromAsync(baseline.modelPlacements));
+  assert.deepEqual(
+    await Array.fromAsync(resumed.modelPlacements),
+    await Array.fromAsync(baseline.modelPlacements)
+  );
   assert.ok(resumed.jobs.every((job) => job.importExecutions === 0 && job.lodExecutions === 0));
   assert.ok(events.some((event) => event.stage === "verify-lod" && event.complete));
   assert.ok(events.some((event) => event.phase === "assemble" && event.completed === event.total));
   const baselineStore = new AssetCompilerStore(join(root, "baseline-cas"));
   for (const pack of resumed.packs)
-    assert.deepEqual(await store.readBlob(pack.blob.id, pack.blob.bytes), await baselineStore.readBlob(pack.blob.id, pack.blob.bytes));
+    assert.deepEqual(
+      await store.readBlob(pack.blob.id, pack.blob.bytes),
+      await baselineStore.readBlob(pack.blob.id, pack.blob.bytes)
+    );
   await compileAssetRelease({ output, compiled: resumed, catalog: options.catalog, cas: options.cas });
   const verifier = fileURLToPath(new URL("../../tools/verify-offline-scene.mjs", import.meta.url));
   const { stdout } = await promisify(execFile)(process.execPath, [verifier, output], { windowsHide: true });
@@ -153,7 +160,8 @@ test("changed source, producer, task coverage/order and checkpoint tampering are
 test("corrupt consumed LOD fails before native assembly; restoring it permits retry", async () => {
   const { root, options, checkpoint, store } = await fixture();
   const blob = checkpoint.tasks[0].lodBlob;
-  const extent = await store.extent(blob.id, blob.bytes), path = extent.path,
+  const extent = await store.extent(blob.id, blob.bytes),
+    path = extent.path,
     original = await readFile(path);
   const corrupt = Buffer.from(original);
   corrupt[Number(extent.offset) + blob.bytes - 1] ^= 1;
@@ -234,8 +242,12 @@ test("two Native assembly tasks overlap and preserve serial pack bytes and produ
   assert.ok(maxActive >= 2, "Native assembly work must actually overlap");
   assert.deepEqual(parallel.packs, serial.packs);
   assert.deepEqual(parallel.prototypes, serial.prototypes);
-  assert.deepEqual(await Array.fromAsync(parallel.modelPlacements), await Array.fromAsync(serial.modelPlacements));
-  const parallelStore = new AssetCompilerStore(parallelCas), serialStore = new AssetCompilerStore(cas);
+  assert.deepEqual(
+    await Array.fromAsync(parallel.modelPlacements),
+    await Array.fromAsync(serial.modelPlacements)
+  );
+  const parallelStore = new AssetCompilerStore(parallelCas),
+    serialStore = new AssetCompilerStore(cas);
   for (const pack of parallel.packs)
     assert.deepEqual(
       await parallelStore.readBlob(pack.blob.id, pack.blob.bytes),
@@ -290,22 +302,22 @@ test("a vanished cached assembly can rebuild only under a full real assembly res
   const first = await assembleOfflineGeometry({ ...options, checkpoint, output: join(root, "first") });
   let removed = false;
   const rebuilt = await assembleOfflineGeometry({
-      ...options,
-      checkpoint,
-      output: join(root, "race"),
-      assemblyConcurrency: 2,
-      onProgress(event) {
-        if (event.stage === "start" && !removed) {
-          removed = true;
-          // The event occurs before store.action opens its receipt.
-          for (const name of readdirSync(join(options.cas, "commits"))) {
-            const path = join(options.cas, "commits", name);
-            const value = JSON.parse(readFileSync(path));
-            if (value.actions.some(action => action.key === first.jobs[0].actionKey)) unlinkSync(path);
-          }
+    ...options,
+    checkpoint,
+    output: join(root, "race"),
+    assemblyConcurrency: 2,
+    onProgress(event) {
+      if (event.stage === "start" && !removed) {
+        removed = true;
+        // The event occurs before store.action opens its receipt.
+        for (const name of readdirSync(join(options.cas, "commits"))) {
+          const path = join(options.cas, "commits", name);
+          const value = JSON.parse(readFileSync(path));
+          if (value.actions.some((action) => action.key === first.jobs[0].actionKey)) unlinkSync(path);
         }
       }
-    });
+    }
+  });
   assert.deepEqual(rebuilt.packs, first.packs);
   const retry = await assembleOfflineGeometry({
     ...options,
@@ -321,16 +333,25 @@ test("the geometry recipe is part of import-index, LOD and assembly identity", (
   const usage = { geometry: { attributeMask: 3, normalUvSet: -1, uvWeights: [0.1, 0.1, 0.1, 0.1] } };
   const compatibility = { alphaMode: "OPAQUE", twoSided: true };
   const hash = "a".repeat(64);
-  const recipes = Object.values(GEOMETRY_HIERARCHY_ALGORITHMS).map((hierarchyAlgorithm) =>
-    offlineGeometryRecipe({ hierarchyAlgorithm })
-  );
-  const keys = (describe) => recipes.map((recipe) => actionKey({ schema: "eengine-action-v1", ...describe(recipe) }));
-  for (const [a, b] of [
+  const recipes = [
+    ...Object.values(GEOMETRY_HIERARCHY_ALGORITHMS).map((hierarchyAlgorithm) =>
+      offlineGeometryRecipe({ hierarchyAlgorithm })
+    ),
+    offlineGeometryRecipe({ borderDilation: GEOMETRY_BORDER_DILATION.foliage })
+  ];
+  const keys = (describe) =>
+    recipes.map((recipe) => actionKey({ schema: "eengine-action-v1", ...describe(recipe) }));
+  for (const row of [
     keys((recipe) => geometrySourceIndexDescriptor(task, usage, compatibility, hash, hash, recipe)),
     keys((recipe) => geometryImportDescriptor(task, usage, compatibility, hash, hash, recipe)),
     keys((recipe) => geometryAssemblyDescriptor(hash, [hash], recipe))
   ])
-    assert.notEqual(a, b);
+    assert.equal(new Set(row).size, row.length);
+  assert.equal(offlineGeometryRecipe().borderDilation, GEOMETRY_BORDER_DILATION.twoSided);
+  assert.throws(() => offlineGeometryRecipe({ borderDilation: "x" }), /Unsupported border dilation policy/);
   assert.equal(offlineGeometryRecipe().hierarchyAlgorithm, GEOMETRY_HIERARCHY_ALGORITHMS.certifiedCoverage);
-  assert.throws(() => offlineGeometryRecipe({ hierarchyAlgorithm: "unknown" }), /Unsupported geometry hierarchy algorithm/);
+  assert.throws(
+    () => offlineGeometryRecipe({ hierarchyAlgorithm: "unknown" }),
+    /Unsupported geometry hierarchy algorithm/
+  );
 });

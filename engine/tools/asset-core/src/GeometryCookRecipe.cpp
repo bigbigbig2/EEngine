@@ -30,6 +30,8 @@ void ValidateRecipe(const GeometryCookRecipeV4& r) {
     if (r.queryProfile != "paged-independent-query-closure-v5") throw std::runtime_error("unsupported query profile");
     if (r.bootstrapBudgetPolicy != "scene-decoded-payload-hard-fail-v1") throw std::runtime_error("unsupported bootstrap budget policy");
     if (r.floatMode != "ieee754-nearest-no-fast-math") throw std::runtime_error("unsupported floatMode");
+    if (r.borderDilation != kBorderDilationTwoSidedV1 && r.borderDilation != kBorderDilationFoliageV1)
+        throw std::runtime_error("unsupported border dilation policy");
 }
 
 bool UsesCertifiedCoverage(const GeometryCookRecipeV4& r) {
@@ -42,6 +44,8 @@ std::string CanonicalRecipeJson(const GeometryCookRecipeV4& r) {
     o << std::setprecision(9)
       << "{\"bootstrapBudgetPolicy\":\"" << r.bootstrapBudgetPolicy
       << "\",\"bootstrapGeometryBudgetBytes\":" << r.bootstrapGeometryBudgetBytes
+      << (r.borderDilation == kBorderDilationTwoSidedV1 ? std::string() :
+          ",\"borderDilation\":\"" + r.borderDilation + "\"")
       << ",\"clusterSplitFactor\":" << r.clusterSplitFactor
       << ",\"deterministicSeed\":" << r.deterministicSeed
       << ",\"floatMode\":\"" << r.floatMode

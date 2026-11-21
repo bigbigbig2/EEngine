@@ -594,7 +594,9 @@ DomainProduct CookDomain(const MaterialDomain& source, const GeometryCookRecipeV
         return elapsed;
     };
     ClodOutput output{source, {}, {}, {}, {}};
-    const bool dilate = (source.meshletFlags & kMeshletTwoSided) != 0u;
+    const bool twoSided = (source.meshletFlags & kMeshletTwoSided) != 0u;
+    const bool cutout = (source.meshletFlags & (kMeshletMask | kMeshletBlend)) != 0u;
+    const bool dilate = twoSided && (recipe.borderDilation == kBorderDilationTwoSidedV1 || cutout);
     if (dilate) {
         output.positions.reserve(source.vertices.size());
         for (const auto& v : source.vertices) output.positions.push_back({v.position[0], v.position[1], v.position[2]});

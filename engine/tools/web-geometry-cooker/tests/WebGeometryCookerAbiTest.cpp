@@ -555,6 +555,28 @@ void AssertParallelCookAndHierarchyAlgorithms() {
         smaller = smaller || b.parentError < a.parentError;
     }
     assert(smaller);
+    // foliage-v1: opaque two-sided cards are not dilated (every coarse vertex
+    // keeps an exact source witness); MASK cards still are.
+    const auto movedVertices = [](const CookedAssetV4& cooked) {
+        std::size_t moved = 0u;
+        for (const auto& group : cooked.groups)
+            for (const auto id : group.sourceVertexIds) moved += id == kInvalidId ? 1u : 0u;
+        return moved;
+    };
+    GeometryCookRecipeV4 foliage;
+    foliage.borderDilation = kBorderDilationFoliageV1;
+    CookEvidenceV4 opaqueEvidence;
+    assert(movedVertices(serial) > 0u);
+    assert(movedVertices(CookGeometryAssetV4(source, foliage, opaqueEvidence, {4u})) == 0u);
+    auto masked = source;
+    masked.domains.front().meshletFlags = kMeshletMask | kMeshletTwoSided;
+    CookEvidenceV4 maskEvidence, maskDefaultEvidence;
+    const auto maskedFoliage = CookGeometryAssetV4(masked, foliage, maskEvidence, {4u});
+    assert(movedVertices(maskedFoliage) > 0u);
+    // Only the non-default policy enters the canonical recipe, so default IDs are unchanged.
+    assert(CanonicalRecipeJson(GeometryCookRecipeV4{}).find("borderDilation") == std::string::npos);
+    assert(CanonicalRecipeJson(foliage).find("\"borderDilation\":\"foliage-v1\"") != std::string::npos);
+    (void)maskDefaultEvidence;
     GeometryCookRecipeV4 unknown;
     unknown.hierarchyAlgorithmVersion = "unknown";
     bool rejected = false;

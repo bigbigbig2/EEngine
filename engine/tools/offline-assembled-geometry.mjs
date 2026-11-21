@@ -30,12 +30,13 @@ export async function readAssembledOfflineGeometry({
   checkpoint,
   cookerHash,
   hierarchyAlgorithm,
+  borderDilation,
   domainCapacityBytes,
   prototypeTargetBytes,
   signal,
   onProgress
 }) {
-  const geometryRecipe = offlineGeometryRecipe({ hierarchyAlgorithm });
+  const geometryRecipe = offlineGeometryRecipe({ hierarchyAlgorithm, borderDilation });
   output = resolve(output);
   const report = await json(join(output, "geometry-cook.json"));
   if (canonicalJson(offlineGeometryRecipe(report.geometryRecipe)) !== canonicalJson(geometryRecipe))

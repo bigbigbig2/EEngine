@@ -19,6 +19,16 @@ namespace eengine::asset {
 inline constexpr const char* kHierarchyCertifiedCoverageV7 = "meshoptimizer-clod-coverage-error-v7-9e1f07b159d3";
 inline constexpr const char* kHierarchyMaxErrorV1 = "meshoptimizer-clod-max-error-v1-9e1f07b159d3";
 
+/**
+ * Which two-sided domains get open-border dilation (and its coverage error).
+ * Dilation compensates area loss of single-layer cards such as leaves; closed
+ * two-sided architecture does not need it.
+ * two-sided-v1: every two-sided domain (original behaviour, default).
+ * foliage-v1: two-sided MASK or BLEND domains only.
+ */
+inline constexpr const char* kBorderDilationTwoSidedV1 = "two-sided-v1";
+inline constexpr const char* kBorderDilationFoliageV1 = "foliage-v1";
+
 struct GeometryCookRecipeV4 {
     std::string instanceSemantics = "cast-receive-explicit-v1";
     std::string meshoptimizerRevision = "meshoptimizer-1.3-9e1f07b159d3";
@@ -42,6 +52,7 @@ struct GeometryCookRecipeV4 {
     std::string bootstrapBudgetPolicy = "scene-decoded-payload-hard-fail-v1";
     std::uint32_t deterministicSeed = 0u;
     std::string floatMode = "ieee754-nearest-no-fast-math";
+    std::string borderDilation = kBorderDilationTwoSidedV1;
 };
 
 std::string CanonicalRecipeJson(const GeometryCookRecipeV4& recipe);
