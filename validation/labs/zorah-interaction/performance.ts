@@ -63,4 +63,29 @@ export function installZorahPerformanceObserver(renderer: any): void {
     runtime.releaseCapture();
     return document;
   };
+  /** Opt-in per-pass breakdown: the same bounded capture owner with every native
+   * GPU scope selected. More timestamp passes than the 3-scope capture, so its
+   * command span is reported separately and never replaces the 3-scope one. */
+  target.testGpuCaptureFull = async (name: string) => {
+    const runtime = renderer.devtools;
+    const profileId = prepareRendererProfile(runtime, { mode: "capture", commandSpan: true, timestampEveryAttempts: 1 });
+    const capacity = runtime.capacities;
+    runtime.startCapture({ profileId, warmupSuccessfulFrames: 8,
+      conditions: { scene: "Complete current Zorah", camera: name + " (all scopes)", residency: "settled before capture", thermal: null },
+      limits: { maxFrames: 32, maxBytes: 128 * 1024 ** 2, maxSpansPerFrame: capacity.spansPerFrame,
+        maxMetricSamplesPerFrame: capacity.metricsPerFrame, maxJobs: capacity.maxJobs,
+        maxTopologyVersions: capacity.maxTopologies, prepareTimeoutMs: 60000, warmupTimeoutMs: 60000,
+        maxRecordDurationMs: 60000, drainTimeoutMs: 10000 } });
+    runtime.capturePrepared();
+    const start = performance.now();
+    while (!["finalized", "partial"].includes(runtime.captureState)) {
+      if (performance.now() - start > 80000) throw new Error("Zorah all-scope capture timeout");
+      await new Promise(resolve => setTimeout(resolve, 50));
+    }
+    const document = runtime.captureDocument();
+    runtime.releaseCapture();
+    const scopes = runtime.catalog.scopes.filter((scope: any) => scope.domain === "gpu")
+      .map((scope: any) => ({ id: scope.id, name: scope.name ?? scope.label ?? String(scope.id) }));
+    return { ...document, scopeNames: scopes };
+  };
 }
