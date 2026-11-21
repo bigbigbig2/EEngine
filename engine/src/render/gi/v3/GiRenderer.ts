@@ -61,6 +61,12 @@ export interface GiRendererFrame {
     readonly inverseViewProjection: Float32Array;
   };
   readonly resetHistory: boolean;
+  /** Frames after a lighting event (sun jump, light/environment epoch): screen
+   * histories shorten so the indirect light follows within ~30 frames (W6 S6). */
+  readonly lightingResponse: boolean;
+  /** Same for the world voxels, over a longer window: every further bounce needs
+   * another round of voxel updates. */
+  readonly worldLightingResponse: boolean;
 }
 
 interface ViewState {
@@ -80,6 +86,14 @@ interface MaterialDirectory {
 }
 
 const IDLE_REFRESH_FRAMES = 30;
+/** Lighting event (W6 S6): sun direction more than this from the last event's ... */
+const LIGHTING_EVENT_DEGREES = 5;
+/** ... or sun luminance changed by more than this fraction, or an epoch changed. */
+const LIGHTING_EVENT_LUMINANCE = 0.2;
+/** Frames with shortened screen histories after an event (8 traces of every interleave phase). */
+const LIGHTING_RESPONSE_FRAMES = 32;
+/** Frames with a raised world voxel blend floor after an event (multi-bounce propagation). */
+const WORLD_LIGHTING_RESPONSE_FRAMES = 60;
 
 /**
  * Production GI owner (scheme S) for one scene world and device epoch: the only
@@ -167,6 +181,43 @@ export class GiRenderer {
     world?.retire();
   }
 
+  private lightingReference: {
+    readonly direction: readonly [number, number, number];
+    readonly luminance: number;
+    readonly lightEpoch: number;
+    readonly environmentEpoch: number;
+  } | null = null;
+  private responseUntil = -1;
+  private worldResponseUntil = -1;
+  private responseFrame = -1;
+
+  /** Detects a lighting event once per frame; returns whether this frame responds to one. */
+  private lightingResponse(input: GiRendererFrameInput): { readonly screen: boolean; readonly world: boolean } {
+    if (this.responseFrame !== input.frameIndex) {
+      this.responseFrame = input.frameIndex;
+      const [r, g, b] = input.sunIrradiance;
+      const luminance = 0.2126 * r + 0.7152 * g + 0.0722 * b;
+      const reference = this.lightingReference;
+      let event = false;
+      if (reference !== null) {
+        const d = input.sunDirection, e = reference.direction;
+        const cosine = Math.min(1, Math.max(-1, d[0] * e[0] + d[1] * e[1] + d[2] * e[2]));
+        event = (Math.acos(cosine) * 180) / Math.PI > LIGHTING_EVENT_DEGREES ||
+          Math.abs(luminance - reference.luminance) > LIGHTING_EVENT_LUMINANCE * Math.max(luminance, reference.luminance) ||
+          input.lightEpoch !== reference.lightEpoch || input.environmentEpoch !== reference.environmentEpoch;
+      }
+      if (reference === null || event) {
+        this.lightingReference = { direction: [...input.sunDirection] as [number, number, number], luminance,
+          lightEpoch: input.lightEpoch, environmentEpoch: input.environmentEpoch };
+      }
+      if (event) {
+        this.responseUntil = input.frameIndex + LIGHTING_RESPONSE_FRAMES;
+        this.worldResponseUntil = input.frameIndex + WORLD_LIGHTING_RESPONSE_FRAMES;
+      }
+    }
+    return { screen: input.frameIndex < this.responseUntil, world: input.frameIndex < this.worldResponseUntil };
+  }
+
   private capture(input: GiRendererFrameInput): GiWorldLightingCapture {
     // Clouds are never captured: their per-tick selections would churn the owner.
     const physical = input.physical === null ? undefined : { ...input.physical, clouds: null };
@@ -245,6 +296,7 @@ export class GiRenderer {
       );
     }
     this.schedule(state, position);
+    const response = this.lightingResponse(input);
     const screen = active ? state.screen : null;
     return Object.freeze({
       owner: this,
@@ -262,7 +314,9 @@ export class GiRenderer {
         viewProjection: Float32Array.from(input.view.gpu_camera_state.viewProjectionMatrix),
         inverseViewProjection: Float32Array.from(input.view.gpu_camera_state.view_projection_matrix_inverse)
       },
-      resetHistory: input.resetHistory
+      resetHistory: input.resetHistory,
+      lightingResponse: response.screen,
+      worldLightingResponse: response.world
     });
   }
 
@@ -280,6 +334,7 @@ export class GiRenderer {
     }
     const lighting = world.encodeLighting(frame.command, frame.capture, {
       serial: frame.serial,
+      response: frame.worldLightingResponse,
       ...(resources.shadow === undefined ? {} : { shadow: resources.shadow })
     });
     frame.screen.encode(
@@ -290,7 +345,8 @@ export class GiRenderer {
         depth: resources.depth,
         nearest: resources.nearest,
         lighting,
-        resetHistory: frame.resetHistory
+        resetHistory: frame.resetHistory,
+        lightingResponse: frame.lightingResponse
       },
       frame.pipelines
     );

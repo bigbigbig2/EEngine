@@ -73,6 +73,8 @@ export interface GiWorldLightingFrame {
   /** Monotonic submitted-frame serial (age and visibility bucket clock). */
   readonly serial: number;
   readonly shadow?: GiWorldShadowSource;
+  /** Lighting event response (W6 S6): voxel blends use RESPONSE_ALPHA_FLOOR. */
+  readonly response?: boolean;
   /** Optional begin/end timestamps per pass: 8 query slots from `first`. */
   readonly timing?: { readonly querySet: GPUQuerySet; readonly first: number };
 }
@@ -83,6 +85,9 @@ export interface GiWorldLightingPolicy {
   readonly originOffset: number;
   readonly maximumDistance: number;
 }
+
+/** Voxel blend floor while responding to a lighting event (halves the remaining error per update). */
+const RESPONSE_ALPHA_FLOOR = 0.5;
 
 const DEFAULT_POLICY: GiWorldLightingPolicy = Object.freeze({
   alphaFloor: 0.05,
@@ -433,7 +438,8 @@ export class GiWorldLighting extends GiGpuOwner {
     words.set([lighting.lights.directionalLights.count > 0 ? 1 : 0, this.localCount, profile.localLightsPerVoxel,
       sunEnabled ? 1 : 0], 4);
     words.set([input.shadow === undefined ? 0 : 1, 0, 0, 0], 8);
-    floats.set([this.policy.alphaFloor, settings.refreshFrames, this.policy.originOffset, this.policy.maximumDistance], 12);
+    const alphaFloor = input.response ? Math.max(this.policy.alphaFloor, RESPONSE_ALPHA_FLOOR) : this.policy.alphaFloor;
+    floats.set([alphaFloor, settings.refreshFrames, this.policy.originOffset, this.policy.maximumDistance], 12);
     floats.set([...scalars.sunDirection, 0], 16);
     floats.set([...scalars.sunIrradiance, 0], 20);
     this.device.queue.writeBuffer(this.frame, 0, words);

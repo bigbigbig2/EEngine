@@ -5,6 +5,7 @@ import { beginNativeComputePass } from "../../../devtools/NativeScopes.js";
 import {
   GI_SCREEN_ABI,
   GI_SCREEN_BINDINGS as B,
+  GI_SCREEN_PROBE_HISTORY,
   GI_SCREEN_STAGES,
   giScreenWgsl,
   type GiScreenStage
@@ -203,7 +204,13 @@ export interface GiScreenFrame {
   readonly lighting: GiWorldLighting;
   /** History must be dropped on camera cuts and View resets. */
   readonly resetHistory: boolean;
+  /** Lighting event response (W6 S6): probe history capped at RESPONSE_PROBE_HISTORY
+   * traces and the D temporal blend raised to RESPONSE_TEMPORAL_ALPHA. */
+  readonly lightingResponse?: boolean;
 }
+
+const RESPONSE_PROBE_HISTORY = 2;
+const RESPONSE_TEMPORAL_ALPHA = 0.5;
 
 /**
  * Per-View screen probe owner (design §7.5). Persistent: the probe grid (raw and
@@ -412,12 +419,14 @@ export class GiScreen extends GiGpuOwner {
     words.set([capacity.activeColumns, capacity.activeRows, input.serial >>> 0, historyValid ? 1 : 0], 8);
     floats.set([...camera.position, this.policy.screenDistance], 12);
     floats.set([...camera.forward, this.policy.worldDistance], 16);
-    floats.set([...previous.position, this.policy.temporalAlpha], 20);
+    const response = input.lightingResponse === true;
+    floats.set([...previous.position, response ? Math.max(this.policy.temporalAlpha, RESPONSE_TEMPORAL_ALPHA) : this.policy.temporalAlpha], 20);
     floats.set([...previous.forward, input.lighting.world.settings.baseVoxelSize], 24);
     floats.set(camera.viewProjection, 28);
     floats.set(camera.inverseViewProjection, 44);
     floats.set(previous.viewProjection, 60);
-    floats.set([0, 0, 0, 0], 76);
+    // reserved.x: probe history cap in traces (W6 S6).
+    floats.set([response ? RESPONSE_PROBE_HISTORY : GI_SCREEN_PROBE_HISTORY, 0, 0, 0], 76);
     this.phaseViewProjection ??= [0, 1, 2, 3].map(() => Float32Array.from(camera.viewProjection));
     for (let p = 0; p < 4; p++) {
       floats.set(this.phaseViewProjection[p]!, 80 + 16 * p);

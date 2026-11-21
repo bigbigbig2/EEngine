@@ -68,6 +68,16 @@ const entries = [
       "Module check, no real scene: screen-probe history reset fraction and D flicker on the synthetic room, static and while panning / dollying at the Sponza closure speeds (relative comparison between code versions)."
   }),
   Object.freeze({
+    name: "gi-light-change",
+    file: "engine/tests/oracle/gi-light-change-gpu.mjs",
+    entry: "runGiLightChangeGpu",
+    requiredLimits: { maxStorageBuffersPerShaderStage: 16 },
+    allowPrefixes: ["engine/src/render/assets/", "engine/src/assets/web-cook/wasm/vendor/", ".local/extreme-web-asset/"],
+    timeoutMs: 600_000,
+    description:
+      "Module check, no real scene: frames for D to enter +-10 % of the new steady state after a 30 degree sun jump on the synthetic room (8x8 block means; target <= 30)."
+  }),
+  Object.freeze({
     name: "gi-quality",
     file: "engine/tests/oracle/gi-quality-gpu.mjs",
     entry: "runGiQualityGpu",

@@ -119,7 +119,7 @@ struct GiScreenFrame {
   current_vp: mat4x4f,
   inverse_vp: mat4x4f,
   previous_vp: mat4x4f,
-  reserved: vec4f,
+  reserved: vec4f,         // probe history cap (traces), reserved, reserved, reserved
   phase_vp: array<mat4x4f, 4>, // view-projection of the last trace of each 2x2 interleave phase
 }
 
@@ -813,7 +813,8 @@ fn project(@builtin(global_invocation_id) id: vec3u) {
     var count = 1.0;
     if (best >= 0) {
       let previous = probes[gi_probe_index(GI_PROBES_RAW, u32(best))];
-      count = min(previous.sh[0].w + 1.0, ${GI_SCREEN_PROBE_HISTORY}.0);
+      // History cap in traces: GI_SCREEN_PROBE_HISTORY, shorter after a lighting event (W6 S6).
+      count = min(previous.sh[0].w + 1.0, max(frame.reserved.x, 1.0));
       let alpha = 1.0 / count;
       for (var i = 0u; i < 9u; i++) {
         probe.sh[i] = vec4f(mix(previous.sh[i].xyz, probe.sh[i].xyz, alpha), 0.0);
