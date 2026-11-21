@@ -2,7 +2,12 @@ import { readFile } from "node:fs/promises";
 import { resolve, join, relative, isAbsolute } from "node:path";
 import { pathToFileURL } from "node:url";
 import { AssetCompilerStore, DEFAULT_ASSET_COMPILER_STORE, canonicalJson } from "./asset-compiler-store.mjs";
-import { planAssetRelease, verifyAssetRelease, imageBootstrapPayloads } from "./asset-package-planner.mjs";
+import {
+  planAssetRelease,
+  verifyAssetRelease,
+  imageBootstrapPayloads,
+  geometryPageLayoutHints
+} from "./asset-package-planner.mjs";
 import { readBlob } from "./asset-release-accounting.mjs";
 import { openOegPackV6, MemoryRangeReadablePackV6 } from "../.test-dist/assets/OegPackV6.js";
 import { readImageTextureDirectory } from "../.test-dist/assets/ImageTextureProduct.js";
@@ -172,17 +177,10 @@ export async function assignReleaseLocality(blobs, sceneId, read) {
       hint(product.metadata, { dependencyGroup, firstUseClass: 1 });
       for (const [page, pair] of product.pages.entries()) {
         const bootstrap = pack.bootstrapPageIds.includes(page),
-          accessUnit = `${product.productId}/${page}`;
-        for (const [order, id] of [pair.geometry, pair.query].entries()) {
-          hint(id, {
-            dependencyGroup,
-            affinity: accessUnit,
-            accessUnit,
-            order,
-            firstUseClass: bootstrap ? 2 : 5
-          });
-          if (bootstrap) dependencies.push(id);
-        }
+          hints = geometryPageLayoutHints(product.productId, page, bootstrap);
+        hint(pair.geometry, hints.geometry);
+        hint(pair.query, hints.query);
+        if (bootstrap) dependencies.push(pair.geometry, pair.query);
       }
       hint(blob.id, { dependencyGroup, firstUseClass: 0, dependencies });
     } else if (blob.kind === "image-product") {

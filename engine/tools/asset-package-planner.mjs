@@ -27,6 +27,25 @@ export function imageBootstrapPayloads(directory) {
   return ids;
 }
 
+/**
+ * Physical placement hints for one geometry page (its render geometry blob and
+ * its query blob). Rendering streams geometry blobs only, so geometry pages of
+ * a product are laid out contiguously in page order and query blobs follow in
+ * their own run: a demand batch of neighbouring pages becomes one contiguous
+ * range instead of alternating with query bytes. Both the affinity and the
+ * locality orders keep this split (query affinities sort after page numbers).
+ * Shared by cook-time publication and release repack.
+ */
+export function geometryPageLayoutHints(productId, pageId, bootstrap) {
+  const dependencyGroup = `geometry/${productId}`,
+    geometryUnit = `${productId}/${pageId}`,
+    queryUnit = `${productId}/query/${pageId}`;
+  return {
+    geometry: { dependencyGroup, affinity: geometryUnit, accessUnit: geometryUnit, order: 0, firstUseClass: bootstrap ? 2 : 5 },
+    query: { dependencyGroup, affinity: queryUnit, accessUnit: queryUnit, order: 1, firstUseClass: bootstrap ? 2 : 6 }
+  };
+}
+
 /** Stable affinity buckets bound update amplification. Layout never changes a
  * Product/Blob ID or invokes a compiler/encoder. All extents remain u64. */
 export async function planAssetRelease(options) {

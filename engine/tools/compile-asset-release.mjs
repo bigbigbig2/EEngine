@@ -7,7 +7,7 @@ import {
   canonicalJson,
   contentHash
 } from "./asset-compiler-store.mjs";
-import { planAssetRelease, imageBootstrapPayloads } from "./asset-package-planner.mjs";
+import { planAssetRelease, imageBootstrapPayloads, geometryPageLayoutHints } from "./asset-package-planner.mjs";
 import { assignReleaseLocality } from "./repack-asset-release.mjs";
 import { compileMaterialProduct, productBytes } from "../.test-dist/assets/MaterialProduct.js";
 import { writeInstanceProduct } from "../.test-dist/assets/InstanceProduct.js";
@@ -160,8 +160,8 @@ export async function compileAssetRelease({
           publicationConcurrency,
           async (page, pageId, workSignal) => {
             workSignal.throwIfAborted();
-            const affinity = `${pack.header.productId}/${pageId}`;
             const priority = pack.bootstrapPageIds.includes(pageId) ? 0 : 1;
+            const hints = geometryPageLayoutHints(pack.header.productId, pageId, priority === 0);
             const geometryBlob = {
               ...store.registerSlice(
                 source,
@@ -171,26 +171,18 @@ export async function compileAssetRelease({
               ),
               kind: "geometry",
               priority,
-              affinity,
-              order: 0,
+              ...hints.geometry,
               decodedBytes: page.geometry.decodedBytes
             };
             const queryBlob = {
               ...store.registerSlice(source, page.query.blobId, page.query.encodedBytes, page.query.offset),
               kind: "query",
               priority,
-              affinity,
-              order: 1,
+              ...hints.query,
               decodedBytes: page.query.decodedBytes
             };
             const geometryId = geometryBlob.id,
               queryId = queryBlob.id;
-            for (const blob of [geometryBlob, queryBlob])
-              Object.assign(blob, {
-                dependencyGroup,
-                accessUnit: affinity,
-                firstUseClass: priority === 0 ? 2 : 5
-              });
             if (geometryId !== page.geometry.blobId || queryId !== page.query.blobId)
               throw new Error("Native block digest mismatch");
             pagesCompleted++;
