@@ -26,7 +26,9 @@ import { COLONNADE_BOXES, ROOM_POSE, ROOM_SUN, ROOM_SKY } from "./fixtures/gi-sc
  * The static window also reports the per-texel temporal CV of D luminance and the
  * mean D luminance (an energy check when the sampling changes).
  * The values are relative: they compare two versions of the screen code on the
- * same scene; absolute effect is judged in the Sponza closure.
+ * same scene; absolute effect is judged in the Sponza closure. historyReset counts
+ * probes left at one trace, so with the W7 probe prior it is the share of probes
+ * with neither a history nor a prior.
  */
 
 const WIDTH = 1920;

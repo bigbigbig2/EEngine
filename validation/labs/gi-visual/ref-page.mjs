@@ -283,7 +283,7 @@ fn sky(@builtin(global_invocation_id) id: vec3u) {
     return [0, 1, 2].map((i) => c0[i] * lx + c1[i] * ly + n[i] * lz);
   };
   const lum3 = (x, y, z) => 0.2126 * x + 0.7152 * y + 0.0722 * z;
-  const CLASS = { 1: "screenVoxel", 2: "screenSampled", 3: "screenBlack", 4: "worldVoxel", 5: "environmentMiss", 6: "environmentUnknown" };
+  const CLASS = { 1: "screenVoxel", 2: "screenSampled", 3: "screenBlack", 4: "worldVoxel", 5: "environmentMiss", 6: "environmentUnknown", 7: "worldUnknown", 8: "worldCoarse" };
 
   /** Probes traced last frame whose normal passes `normalTest` and whose
    * position is inside `box`: per ray class count, energy and, for environment
@@ -304,10 +304,11 @@ fn sky(@builtin(global_invocation_id) id: vec3u) {
       const o = k * 44;
       if (!(f[o + 39] > 0) || f[o + 43] !== latest) continue;
       const tx = k % cap.probeColumns, ty = Math.floor(k / cap.probeColumns);
-      if ((tx - phase[0]) % 2 || (ty - phase[1]) % 2) continue;
+      // W7: interleave order and batches follow GiScreen (tracedSlot mirrors the shader).
+      const slot = screen.tracedSlot(tx, ty, latest);
+      if (slot < 0) continue;
       const p = [f[o + 36], f[o + 37], f[o + 38]], n = [f[o + 40], f[o + 41], f[o + 42]];
       if (!inside(p)) continue;
-      const slot = ((ty - phase[1]) / 2) * cap.activeColumns + (tx - phase[0]) / 2;
       const keys = ["any", ...(n[1] < -minDownNormal ? ["down"] : [])];
       for (const key of keys) groups[key].probes++;
       for (let r = 0; r < RAYS; r++) {

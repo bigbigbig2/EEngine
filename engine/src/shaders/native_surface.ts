@@ -1,5 +1,5 @@
 import type { AmbientOcclusionConsumer } from "../render/ao/AmbientOcclusionSettings.js";
-import { NATIVE_SURFACE_DEBUG_MODE, NATIVE_SURFACE_DEBUG_SIGNAL } from "../debug/NativeSurfaceDebug.js";
+import { NATIVE_SURFACE_DEBUG_MODE, NATIVE_SURFACE_DEBUG_SIGNAL, nativeSurfaceRgbDebugModeWgsl } from "../debug/NativeSurfaceDebug.js";
 import { cloudLayoutEntries } from "../render/environment/CloudResources.js";
 import { XE_GTAO_DIRECTIONAL_WGSL } from "../render/ao/XeGtaoDirectionalAbi.js";
 import { NATIVE_DIFFUSE_AO_WGSL } from "./ambient_occlusion_composition.js";
@@ -90,6 +90,57 @@ export interface NativeSurfaceShaderProfile {
 export const NATIVE_SURFACE_SETTINGS_BYTES = 208;
 
 /**
+ * GI diagnostics, compiled only into the debug Surface profile. Reads exactly
+ * the values native_environment uses for final shading. Radiance views are in
+ * incident units (E / pi, no albedo) so GI D and the sky-IBL fallback compare
+ * directly; displayed as GPU exposure -> Reinhard -> gamma 2.2.
+ */
+const NATIVE_GI_DEBUG_WGSL = /* wgsl */ `
+fn native_gi_debug_display(radiance: vec3f) -> vec3f {
+  let exposed = max(radiance * settings.camera_position_exposure.w, vec3f(0.0));
+  return pow(exposed / (vec3f(1.0) + exposed), vec3f(1.0 / 2.2));
+}
+fn native_gi_debug(ibl_incident: vec3f, gi: vec4f, gi_sky: f32, gi_scale: vec3f, pixel: vec2u, n_dot_v: f32) {
+  let valid = gi.a > 0.0;
+  let shade = 0.35 + 0.65 * n_dot_v;
+  switch settings.source_payload.z {
+    case ${NATIVE_SURFACE_DEBUG_MODE.giDiffuse}u: {
+      native_surface_debug_rgb = select(vec3f(0.45, 0.0, 0.45), native_gi_debug_display(gi.rgb), valid);
+    }
+    case ${NATIVE_SURFACE_DEBUG_MODE.giValidity}u: {
+      native_surface_debug_rgb = select(vec3f(0.95, 0.15, 0.1), vec3f(0.15, 0.85, 0.3), valid) * shade;
+    }
+    case ${NATIVE_SURFACE_DEBUG_MODE.giSkyVisibility}u: {
+      native_surface_debug_rgb = vec3f(saturate(gi_sky));
+    }
+    case ${NATIVE_SURFACE_DEBUG_MODE.giIndirectUsed}u: {
+      native_surface_debug_rgb = native_gi_debug_display(select(ibl_incident, gi.rgb * gi_scale, valid));
+    }
+    case ${NATIVE_SURFACE_DEBUG_MODE.giSkyIblDiffuse}u: {
+      native_surface_debug_rgb = native_gi_debug_display(ibl_incident);
+    }
+    case ${NATIVE_SURFACE_DEBUG_MODE.giHistoryReject}u: {
+      let reject = saturate(native_gi_visibility_channels(pixel).g);
+      native_surface_debug_rgb = mix(vec3f(0.2) * shade, vec3f(1.0, 0.15, 0.05), reject);
+    }
+    case ${NATIVE_SURFACE_DEBUG_MODE.giUnknownRays}u: {
+      // Red: rays of the nearest probe stopped by unbuilt bricks (1/3 of them = full
+      // red); 3 bits above the 5-bit pixel history length (W7 F3).
+      let unknown = f32(u32(round(native_gi_visibility_channels(pixel).b * 255.0)) >> 5u) / 7.0;
+      native_surface_debug_rgb = mix(vec3f(0.25) * shade, vec3f(1.0, 0.1, 0.05), unknown);
+    }
+    case ${NATIVE_SURFACE_DEBUG_MODE.giProbeConfidence}u: {
+      // Green: settled probes (full history); orange to red: fresh probes.
+      let confidence = saturate(native_gi_visibility_channels(pixel).a);
+      let fresh = mix(vec3f(1.0, 0.1, 0.05), vec3f(1.0, 0.75, 0.1), smoothstep(0.0, 0.5, confidence));
+      native_surface_debug_rgb = mix(fresh, vec3f(0.15, 0.8, 0.3), smoothstep(0.5, 1.0, confidence)) * shade;
+    }
+    default: {}
+  }
+}
+`;
+
+/**
  * Consumer of FrameProgram `indirect-diffuse` (scheme S GI D, rgba16float:
  * rgb = diffuse irradiance / pi, a = linear view depth, a = 0 unsupported).
  * A half-extent D is bilaterally upsampled: bilinear weights x depth similarity
@@ -133,15 +184,24 @@ fn native_gi_sky_visibility(pixel: vec2u, view_depth: f32) -> f32 {
   return best;
 }
 
-// GI history rejection (W6 R3) as TAA reactivity: 0.5 lets TAA follow D where
-// GI itself restarted, without dropping TAA history.
+// GI history rejection (W6 R3) as TAA reactivity: lets TAA follow D where GI
+// itself restarted, without dropping TAA history. W7 P1-3: 0.5 -> 0.25; at 0.5 the
+// TAA history stopped averaging exactly where the restarted D is noisiest.
+const NATIVE_GI_REACTIVE: f32 = 0.25;
 fn native_gi_reactive(pixel: vec2u) -> f32 {
+  return NATIVE_GI_REACTIVE * native_gi_visibility_channels(pixel).g;
+}
+
+// Nearest visibility texel of a pixel (r sky visibility, g GI reactivity, b packed
+// unknown-brick ray share and pixel history length, a probe confidence); neutral
+// without GI.
+fn native_gi_visibility_channels(pixel: vec2u) -> vec4f {
   let size = vec2i(textureDimensions(native_gi_visibility));
   if (size.x <= 1) {
-    return 0.0;
+    return vec4f(1.0, 0.0, 0.0, 1.0);
   }
   let shift = select(1u, 0u, u32(size.x) >= settings.dimensions.x);
-  return 0.5 * textureLoad(native_gi_visibility, min(vec2i(pixel >> vec2u(shift)), size - vec2i(1)), 0).g;
+  return textureLoad(native_gi_visibility, min(vec2i(pixel >> vec2u(shift)), size - vec2i(1)), 0);
 }
 
 // Environment specular behind GI occlusion (W6 R2): Lagarde specular occlusion
@@ -613,6 +673,7 @@ ${profile.ambientOcclusion === "directional" ? DIRECTIONAL_SPECULAR_AMBIENT_OCCL
 ${XE_GTAO_DIRECTIONAL_WGSL}
 ${NATIVE_SURFACE_OCCLUSION_WGSL}
 ${gi ? NATIVE_GI_DIFFUSE_WGSL : ""}
+${gi && profile.diagnostic ? NATIVE_GI_DEBUG_WGSL : ""}
 fn native_surface_occlusion(pixel: vec2u, normal: vec3f, material_visibility: f32) -> NativeSurfaceOcclusion {
   ${
     (profile.ambientOcclusion ?? "off") === "off"
@@ -703,6 +764,11 @@ fn native_environment(material: StandardMaterial, normal: vec3f, direction: vec3
     reflection_baseline = vec3f(0.0);
     reflection_flags = 1u;
   }`
+      : ""
+  }
+  ${
+    gi && profile.diagnostic
+      ? "native_gi_debug(irradiance * RECIPROCAL_PI * diffuse_ao, gi, gi_sky, occlusion.material_visibility * gi_contact, pixel, saturate(dot(normal, direction)));"
       : ""
   }
   if (lighting_mode == 2u) {
@@ -1344,7 +1410,7 @@ ${vsmDebug}
   }`
       : ""
   }
-  if settings.source_payload.z >= ${NATIVE_SURFACE_DEBUG_MODE.baseColor}u && settings.source_payload.z <= ${NATIVE_SURFACE_DEBUG_MODE.roughness}u { output_radiance = native_surface_debug_rgb; }
+  if ${nativeSurfaceRgbDebugModeWgsl("settings.source_payload.z")} { output_radiance = native_surface_debug_rgb; }
   textureStore(hdr, vec2i(pixel), vec4f(output_radiance, diagnostic_alpha));`
       : "textureStore(hdr, vec2i(pixel), vec4f(output_radiance, 1.0));"
   }

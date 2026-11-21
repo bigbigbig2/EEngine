@@ -265,15 +265,16 @@ fn audit(@builtin(global_invocation_id) id: vec3u) {
     for (let k = 0; k < P; k++) if (f[k * 44 + 39] > 0) latest = Math.max(latest, f[k * 44 + 43]);
     const phase = [latest & 1, (latest >> 1) & 1];
     // Drawn rays (direction, -weight) of the traced probes follow their per-ray results.
-    const drawnOffset = cap.raysPerFrame;
+    const drawnOffset = screen.tracedRays;
     const h = owner().world.world.capacity.settings.baseVoxelSize;
     const picked = [];
     for (let k = 0; k < P && picked.length < 100000; k++) {
       const o = k * 44;
       if (!(f[o + 39] > 0) || f[o + 43] !== latest || f[o + 41] < minUp) continue;
       const tx = k % cap.probeColumns, ty = Math.floor(k / cap.probeColumns);
-      if ((tx - phase[0]) % 2 || (ty - phase[1]) % 2) continue;
-      const slot = ((ty - phase[1]) / 2) * cap.activeColumns + (tx - phase[0]) / 2;
+      // W7: interleave order and batches follow GiScreen (tracedSlot mirrors the shader).
+      const slot = screen.tracedSlot(tx, ty, latest);
+      if (slot < 0) continue;
       // Since W6 S4b the rays are importance sampled: rays[count + i].w holds -1/(36 pdf)
       // (1 for the uniform strata). Classes are summed with that weight so the fractions
       // keep the uniform hemisphere measure of the CPU march.

@@ -242,7 +242,7 @@ export function mountEffectModules(
     if (module === "gi")
       panel.note(
         folder,
-        "方案 S：稀疏体素世界 + 1/4 分摊屏幕 probe；性能档 D 为半分辨率。接触 AO 只补体素尺度以下的遮挡；XeGTAO 半径接近体素（~0.2–0.4 m）时可调到 1，半径大时会与 GI 自身遮挡重复变暗。"
+        "方案 S：稀疏体素世界 + 每帧追 1/2 的屏幕 probe；性能档 D 为半分辨率。接触 AO 只补体素尺度以下的遮挡；XeGTAO 半径接近体素（~0.2–0.4 m）时可调到 1，半径大时会与 GI 自身遮挡重复变暗。"
       );
     if (module === "vsm") {
       panel.action(folder, "重建阴影页", () => renderer()?.invalidateVsmPages());

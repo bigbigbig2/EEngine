@@ -5,7 +5,8 @@ import { giWorldEnvironmentWgsl, GI_WORLD_LIGHTING_BINDINGS } from "./gi_world_l
  * Screen probes of scheme S (docs/workstreams/gi-w6.md), eleven fixed passes per frame.
  * The probe trace is split in four passes (W6 S3) so the screen march, the long world
  * continuation and the short screen-hit lighting each run in their own small kernel:
- *   probe_setup  one lane per traced probe: 1/4 of the 16 px probes (2x2 interleave);
+ *   probe_setup  one lane per traced probe: 1/4 of the 16 px probes (2x2 interleave),
+ *                or 1/2 with two trace batches (W7 B4);
  *                probe surface (position, depth, normal) into the probe setup region
  *   screen_march one lane per ray, 6x6 hemisphere rays (stratified, R2-rotated per
  *                trace): short hierarchical trace on the nearest depth pyramid only;
@@ -20,14 +21,26 @@ import { giWorldEnvironmentWgsl, GI_WORLD_LIGHTING_BINDINGS } from "./gi_world_l
  *                the 3x3 neighbourhood (world-space reprojection, history <= 8
  *                traces) and written into the persistent grid
  *   filter_near  3x3 normal/plane filter, step 1 (all probes)
- *   filter_far   3x3 normal/plane filter, step 2 (all probes)
+ *   filter_far   3x3 normal/plane filter, step 3 (all probes; crosses interleave
+ *                phases, W7 P1-1)
  *   reconstruct  D pixel: interpolate probes with surface weights; weight < 0.05
- *                falls back to gi_world_sample_irradiance in the same frame
+ *                falls back to gi_world_sample_irradiance in the same frame; writes
+ *                the D texel surface cache (depth, normal, probe confidence; W7 A1/A2)
  *   denoise_near 3x3 plane-aware filter of the reconstruction, step 1 (W6 R3)
  *   denoise_far  the same at step 2 (5x5 footprint in two passes)
  *   temporal     camera reprojection, depth-validated bilinear history and a
- *                3x3 neighbourhood clamp; writes the sky visibility (r) and the
- *                GI reactivity (g, 1 where the D history was rejected)
+ *                3x3 neighbourhood clamp widened by the probe confidence (W7 C1);
+ *                writes the sky visibility (r) and the GI reactivity (g, 1 where
+ *                the D history was rejected)
+ * Two trace batches per frame (W7 B4): every tile is traced every second frame.
+ * Probe stabilisation (W7 B1-B3, F1, F2, F6, F7): probes are placed on fixed tile
+ * pixels away from depth edges (stable under TAA jitter) and distant probes keep a
+ * longer history; project gives a probe without history a prior from the filtered
+ * grid; history / prior matching tolerances follow the probe spacing on the surface;
+ * the probe filters weight probes by accumulated traces and luminance (Karis); and
+ * reconstruct damps the quadratic SH band of fresh probes. Pixel stabilisation (W7
+ * C1, P0-2, F3, F4): confidence-gated temporal blend bounded below by 1 / pixel
+ * history length, sky visibility history, thin-geometry visibility fallback.
  * D (rgba16float) is linear Rec709 diffuse irradiance / pi in rgb and the linear
  * view depth of its source pixel in a; a = 0 marks an unsupported texel.
  * Geometry comes from depth only (reconstructed geometric normals, no normal map).
@@ -42,7 +55,14 @@ export const GI_SCREEN_RAY_CLASS = Object.freeze({
   screenBlack: 3,
   worldVoxel: 4,
   environmentMiss: 5,
-  environmentUnknown: 6
+  // Step budget exhausted with no surface around the end point: reads the sky.
+  environmentUnknown: 6,
+  // W7 P0-1: stopped by an unbuilt (or ring-collided) brick at every level tried.
+  // Not the sky: project replaces its radiance and leaves it out of the sky visibility.
+  worldUnknown: 7,
+  // W7 P0-1: stopped by an unbuilt brick, then hit a voxel one clipmap level coarser
+  // (radiance used like worldVoxel; diagnostics class).
+  worldCoarse: 8
 });
 
 export const GI_SCREEN_STAGES = Object.freeze([
@@ -85,7 +105,14 @@ export const GI_SCREEN_BINDINGS = Object.freeze({
   history: 6,
   output: 7,
   visibility: 8,
-  work: 9
+  work: 9,
+  // Half-/full-resolution surface cache of D texels (W7 A1): written by reconstruct,
+  // read by denoise and temporal instead of rebuilding the surface from depth.
+  geometry: 10,
+  geometryOutput: 11,
+  // Last frame's sky visibility (W7 P0-2): the visibility texture is a pair, the
+  // temporal pass reads one and writes the other.
+  visibilityHistory: 12
 });
 
 const S = GI_SCREEN_BINDINGS;
@@ -119,7 +146,7 @@ struct GiScreenFrame {
   current_vp: mat4x4f,
   inverse_vp: mat4x4f,
   previous_vp: mat4x4f,
-  reserved: vec4f,         // probe history cap (traces), reserved, reserved, reserved
+  reserved: vec4f,         // probe history cap (traces), probe stabilisation (0/1), motion stabilisation (0/1), fresh-probe alpha scale
   phase_vp: array<mat4x4f, 4>, // view-projection of the last trace of each 2x2 interleave phase
 }
 
@@ -160,9 +187,24 @@ var history: texture_2d<f32>;
 @group(0) @binding(${S.output})
 var output_texture: texture_storage_2d<rgba16float, write>;
 
-// Sky visibility for specular occlusion (r), written by the temporal pass.
+// Written by the temporal pass: r sky visibility for specular occlusion, g GI
+// reactivity for TAA, b packed unknown-brick ray share (3 bits, diagnostics) and
+// pixel history length (5 bits, W7 F3), a probe confidence (diagnostics).
 @group(0) @binding(${S.visibility})
 var visibility_texture: texture_storage_2d<rgba8unorm, write>;
+
+// D texel surface cache (W7 A1): (reverse-Z depth, octahedral normal, probe
+// confidence); 0 depth = no surface. Written by reconstruct (geometry_output),
+// read by denoise / temporal (geometry_texture); the unused side is a dummy.
+@group(0) @binding(${S.geometry})
+var geometry_texture: texture_2d<f32>;
+
+@group(0) @binding(${S.geometryOutput})
+var geometry_output: texture_storage_2d<rgba32float, write>;
+
+// Previous frame's visibility output (r = sky visibility), W7 P0-2.
+@group(0) @binding(${S.visibilityHistory})
+var visibility_history: texture_2d<f32>;
 
 const GI_PROBES_RAW: u32 = 0u;
 const GI_PROBES_NEAR: u32 = 1u;
@@ -178,6 +220,26 @@ var<storage, read_write> screen_work: array<atomic<u32>>;
 
 fn gi_probe_index(region: u32, slot: u32) -> u32 {
   return region * frame.size.z * frame.size.w + slot;
+}
+
+// W7 B4: two trace batches per frame. Batch b traces interleave phase (frame phase
+// + 2 b) & 3, so every tile is traced every second frame.
+const GI_TRACE_BATCHES: u32 = 2u;
+
+fn gi_batch_slots() -> u32 {
+  return frame.work.x * frame.work.y;
+}
+
+fn gi_trace_slots() -> u32 {
+  return gi_batch_slots() * GI_TRACE_BATCHES;
+}
+
+fn gi_slot_phase(slot: u32) -> u32 {
+  return (frame.output.w + 2u * (slot / gi_batch_slots())) & 3u;
+}
+
+fn gi_screen_luminance(c: vec3f) -> f32 {
+  return dot(c, vec3f(0.2126, 0.7152, 0.0722));
 }
 
 fn gi_finite(value: vec3f) -> bool {
@@ -227,6 +289,7 @@ struct GiSurface {
   position: vec3f,
   normal: vec3f,
   depth: f32,
+  z: f32,  // reverse-Z depth of the source pixel
 }
 
 // Geometric normal from depth: per axis the neighbour with the smaller linear
@@ -267,13 +330,82 @@ fn gi_surface(pixel: vec2i) -> GiSurface {
   surface.position = center;
   surface.normal = normal;
   surface.depth = depth;
+  surface.z = z;
   return surface;
 }
 
-// Interleaved quarter: probe (2i + px, 2j + py) for phase (px, py).
+fn gi_oct_encode(n: vec3f) -> vec2f {
+  let p = n.xy / (abs(n.x) + abs(n.y) + abs(n.z));
+  let folded = (1.0 - abs(p.yx)) * select(vec2f(-1.0), vec2f(1.0), p >= vec2f(0.0));
+  return select(p, folded, n.z < 0.0);
+}
+
+fn gi_oct_decode(e: vec2f) -> vec3f {
+  var n = vec3f(e, 1.0 - abs(e.x) - abs(e.y));
+  let t = max(-n.z, 0.0);
+  n.x += select(t, -t, n.x >= 0.0);
+  n.y += select(t, -t, n.y >= 0.0);
+  return normalize(n);
+}
+
+// Surface of a D texel from the reconstruct cache (W7 A1): one load and one
+// unprojection instead of gi_surface's five depth loads and unprojections.
+// Position and depth are computed exactly as gi_surface does; the normal goes
+// through an f32 octahedral encoding.
+fn gi_surface_cached(texel: vec2i) -> GiSurface {
+  var surface: GiSurface;
+  let g = textureLoad(geometry_texture, texel, 0);
+  if (g.x <= 0.0) {
+    return surface;
+  }
+  let center = gi_pixel_position(gi_output_pixel(vec2u(texel)), g.x);
+  let depth = gi_linear_depth(center);
+  surface.valid = depth > 0.0;
+  surface.position = center;
+  surface.normal = gi_oct_decode(g.yz);
+  surface.depth = depth;
+  surface.z = g.x;
+  return surface;
+}
+
+// World size of one internal pixel per metre of linear depth (W7 F2).
+fn gi_pixel_angle() -> f32 {
+  let a = gi_unproject(vec2f(0.5), 0.5);
+  let b = gi_unproject(vec2f(0.5, 0.5 + 1.0 / f32(frame.size.y)), 0.5);
+  return length(b - a) / max(gi_linear_depth(a), 1e-6);
+}
+
+// Spacing of neighbouring probes on this surface (W7 F2): 16 px at its depth,
+// stretched by grazing view (capped at 4x). Camera motion shifts a tile's probe by
+// up to this much, so history and prior matching tolerances scale with it.
+fn gi_probe_footprint(surface: GiSurface) -> f32 {
+  let v = normalize(frame.camera.xyz - surface.position);
+  let facing = max(abs(dot(surface.normal, v)), 0.25);
+  return f32(GI_PROBE_SPACING) * gi_pixel_angle() * surface.depth / facing;
+}
+
+// Interleaved quarter (W6): every 2x2 block of tiles traces one of its tiles per
+// frame and all four within four frames. W7 P1-2: the order inside a block
+// is a diagonal-first permutation offset by a per-block hash, so the tiles traced in
+// one frame no longer form a regular lattice and the error of fresh probes reads as
+// noise instead of a 16 px checkerboard.
+fn gi_block_subtile(block: vec2u, frame_phase: u32) -> vec2u {
+  let k = (frame_phase + pcg((block.x * 73856093u) ^ (block.y * 19349663u))) & 3u;
+  let sub = (0x2130u >> (k * 4u)) & 3u;
+  return vec2u(sub & 1u, sub >> 1u);
+}
+
 fn gi_active_tile(slot: u32) -> vec2u {
-  let phase = vec2u(frame.output.w & 1u, frame.output.w >> 1u);
-  return vec2u(slot % frame.work.x, slot / frame.work.x) * 2u + phase;
+  let local = slot % gi_batch_slots();
+  let block = vec2u(local % frame.work.x, local / frame.work.x);
+  return block * 2u + gi_block_subtile(block, gi_slot_phase(slot));
+}
+
+// Candidate k (0..3) of the tiles traced at interleave frame phase q in the 2x2
+// blocks around probe-grid coordinate at (history search, W6 S4a / W7 P1-2).
+fn gi_phase_candidate(at: vec2f, q: u32, k: u32) -> vec2i {
+  let block = vec2i(floor((at - 0.5) * 0.5)) + vec2i(i32(k & 1u), i32(k >> 1u));
+  return block * 2 + vec2i(gi_block_subtile(vec2u(max(block, vec2i(0))), q));
 }
 
 // Attempt 0 is a fixed interior pixel of the tile, so a static camera keeps
@@ -289,8 +421,63 @@ fn gi_probe_pixel(tile: vec2u, attempt: u32) -> vec2i {
   return vec2i(min(tile * GI_PROBE_SPACING + local, frame.size.xy - vec2u(1u)));
 }
 
+// W7 F6: fixed candidate pixel k of a tile (k = 0 is gi_probe_pixel's attempt 0).
+const GI_PROBE_CANDIDATES: u32 = 4u;
+
+fn gi_probe_candidate(tile: vec2u, k: u32) -> vec2i {
+  let seed = tile.x * 7919u + tile.y * 104729u + k * 6311u;
+  let local = select(vec2u(4u + pcg(seed) % 8u, 4u + pcg(seed + 1u) % 8u),
+    vec2u(4u + pcg(seed + 2u) % 8u, 4u + pcg(seed + 3u) % 8u), k > 0u);
+  return vec2i(min(tile * GI_PROBE_SPACING + local, frame.size.xy - vec2u(1u)));
+}
+
+// W7 F6: true when the 3x3 cross around pixel lies on one plane of the depth
+// buffer. The depth buffer is rasterised with the TAA jitter (< 1 px), so a probe
+// pixel within a pixel of a depth edge (a distant column 2-5 px wide, a rail)
+// lands on the front surface on some frames and on the background on others: the
+// probe alternates between two surfaces, loses its history every time and stays a
+// noisy one-trace probe. Reverse-Z depth is affine in screen space on a plane, so
+// its second difference is ~0 there and large across an edge.
+fn gi_probe_interior(pixel: vec2i) -> bool {
+  let z = gi_depth(pixel);
+  if (z <= 0.0) {
+    return false;
+  }
+  let tolerance = 0.02 * z + 1e-7;
+  for (var axis = 0u; axis < 2u; axis++) {
+    var along = vec2i(0);
+    along[axis] = 1;
+    let a = gi_depth(pixel + along);
+    let b = gi_depth(pixel - along);
+    if (a <= 0.0 || b <= 0.0 || abs(a + b - 2.0 * z) > tolerance) {
+      return false;
+    }
+  }
+  return true;
+}
+
 fn gi_probe_surface(tile: vec2u) -> GiSurface {
+  // W7 F6: the first fixed candidate that is not within a pixel of a depth edge;
+  // else the first candidate with depth. All candidates are fixed per tile, so a
+  // static camera keeps tracing the same point and its history converges.
+  var fallback = vec2i(-1);
+  for (var k = 0u; k < GI_PROBE_CANDIDATES; k++) {
+    let pixel = gi_probe_candidate(tile, k);
+    if (gi_probe_interior(pixel)) {
+      return gi_surface(pixel);
+    }
+    if (fallback.x < 0 && gi_depth(pixel) > 0.0) {
+      fallback = pixel;
+    }
+  }
   var surface: GiSurface;
+  if (fallback.x >= 0) {
+    surface = gi_surface(fallback);
+    if (surface.valid) {
+      return surface;
+    }
+  }
+  // Sky or invalid depth at every candidate: search the tile per trace.
   for (var attempt = 0u; attempt < 4u; attempt++) {
     surface = gi_surface(gi_probe_pixel(tile, attempt));
     if (surface.valid) {
@@ -458,7 +645,7 @@ const GI_RAY_PENDING_MISS: f32 = -1.0;
 const GI_RAY_PENDING_HIT: f32 = -2.0;
 
 fn gi_ray_count() -> u32 {
-  return frame.work.x * frame.work.y * GI_RAYS;
+  return gi_trace_slots() * GI_RAYS;
 }
 
 fn gi_setup_index(slot: u32) -> u32 {
@@ -486,7 +673,8 @@ fn gi_probe_sample(slot: u32, tile: vec2u, ray: u32, normal: vec3f) -> vec4f {
   let setup = gi_setup_index(slot);
   let cell = vec2u(ray % 6u, ray / 6u);
   let seed = tile.x * 2957u + tile.y * 6113u;
-  let trace_index = f32((frame.work.z >> 2u) & 0xffffu);
+  // Index of this tile's trace: it advances once per trace of the tile (W7 B4).
+  let trace_index = f32((frame.work.z >> 1u) & 0xffffu);
   let offset = fract(vec2f(hash_to_unit(seed), hash_to_unit(seed + 1u)) +
     trace_index * vec2f(0.7548776662466927, 0.5698402909980532));
   let u = (vec2f(cell) + offset) / 6.0;
@@ -560,7 +748,7 @@ fn probe_setup(@builtin(global_invocation_id) id: vec3u) {
   if (id.x == 0u) {
     atomicStore(&screen_work[0], 0u);
   }
-  if (id.x >= frame.work.x * frame.work.y) {
+  if (id.x >= gi_trace_slots()) {
     return;
   }
   let tile = gi_active_tile(id.x);
@@ -669,14 +857,36 @@ fn world_resolve(@builtin(global_invocation_id) id: vec3u) {
   let end = start + probe.direction * world.t;
   if (world.status == GI_TRACE_UNKNOWN && world.steps >= gi_world.grid.z) {
     // Step budget exhausted among surfaces: nearest surfaces, not the sky (W6);
-    // with no surface around the end point the ray still reads the sky below.
+    // with no surface around the end point the ray still reads the sky.
     let nearest = gi_world_sample_outgoing(end, -probe.direction);
     if (nearest.a > 0.0) {
       gi_store_ray(id.x, nearest.rgb, ${GI_SCREEN_RAY_CLASS.screenSampled}.0);
       return;
     }
+    gi_store_ray(id.x, gi_environment(end, probe.direction), ${GI_SCREEN_RAY_CLASS.environmentUnknown}.0);
+    return;
   }
-  // Miss leaves the captured world; unbuilt bricks fall back to the same environment.
+  if (world.status == GI_TRACE_UNKNOWN) {
+    // W7 P0-1: an unbuilt (or ring-collided) brick is not the sky. While the camera
+    // moves, bricks entering the clipmap are built in bounded batches; reading the
+    // environment there lit corridors with sky (bright, blue) until the build caught
+    // up. Continue one level coarser, whose bricks are larger and built earlier.
+    if (world.level + 1u < gi_world.grid.x) {
+      let coarse = gi_world_trace_level(end, probe.direction, max(frame.forward.w - world.t, 0.0), seed, world.level + 1u);
+      if (coarse.status == GI_TRACE_HIT) {
+        gi_store_ray(id.x, gi_world_voxel_outgoing(coarse.voxel, probe.direction), ${GI_SCREEN_RAY_CLASS.worldCoarse}.0);
+        return;
+      }
+      if (coarse.status == GI_TRACE_MISS) {
+        gi_store_ray(id.x, gi_environment(end + probe.direction * coarse.t, probe.direction), ${GI_SCREEN_RAY_CLASS.environmentMiss}.0);
+        return;
+      }
+    }
+    // Still unknown: no radiance; project substitutes the mean of the known rays.
+    gi_store_ray(id.x, vec3f(0.0), ${GI_SCREEN_RAY_CLASS.worldUnknown}.0);
+    return;
+  }
+  // Miss leaves the captured world (unbuilt bricks only with the W6 dev switch).
   gi_store_ray(id.x, gi_environment(end, probe.direction), select(${GI_SCREEN_RAY_CLASS.environmentMiss}.0,
     ${GI_SCREEN_RAY_CLASS.environmentUnknown}.0, world.status == GI_TRACE_UNKNOWN));
 }
@@ -710,19 +920,106 @@ fn sh_basis(d: vec3f) -> array<f32, 9> {
   );
 }
 
-// E/pi: the cosine convolution constants already include 1/pi.
-fn sh_irradiance(probe: GiProbe, n: vec3f) -> vec3f {
+// E/pi: the cosine convolution constants already include 1/pi. l2 scales the
+// quadratic band (W7 B3: damped for probes with few accumulated traces).
+fn sh_irradiance(probe: GiProbe, n: vec3f, l2: f32) -> vec3f {
   let basis = sh_basis(n);
   var value = probe.sh[0].xyz * basis[0];
   for (var i = 1u; i < 9u; i++) {
-    value += probe.sh[i].xyz * basis[i] * select(0.25, 2.0 / 3.0, i < 4u);
+    value += probe.sh[i].xyz * basis[i] * select(0.25 * l2, 2.0 / 3.0, i < 4u);
   }
   return max(value, vec3f(0.0));
 }
 
+// W7 F7: probe history cap in traces at this linear depth. A distant probe covers
+// a large wall area (0.35 m per 16 px at 20 m, more at grazing view) and moves
+// little on screen, so a longer history costs little lag and averages the noise
+// that the 8-trace cap left visible there: x1 up to 8 m, x3 from 24 m. Only the
+// normal cap is extended; the shortened cap of a lighting event (W6 S6) is kept.
+const GI_FAR_HISTORY_NEAR: f32 = 8.0;
+const GI_FAR_HISTORY_FAR: f32 = 24.0;
+const GI_FAR_HISTORY_SCALE: f32 = 3.0;
+
+fn gi_history_cap(depth: f32) -> f32 {
+  let cap = max(frame.reserved.x, 1.0);
+  if (cap < f32(${GI_SCREEN_PROBE_HISTORY})) {
+    return cap;
+  }
+  let far = saturate((depth - GI_FAR_HISTORY_NEAR) / (GI_FAR_HISTORY_FAR - GI_FAR_HISTORY_NEAR));
+  return round(cap * mix(1.0, GI_FAR_HISTORY_SCALE, far));
+}
+
+// Probe stabilisation (W7 B1-B3): weight of a probe by its
+// accumulated traces. Settled probes (and every probe of a static view) are 1.
+fn gi_probe_reliability(probe: GiProbe) -> f32 {
+  let cap = max(frame.reserved.x, 1.0);
+  return clamp(probe.sh[0].w / cap, 1.0 / cap, 1.0);
+}
+
+// Prior of a probe without a compatible history (W7 B2), from last frame's
+// filtered grid around the surface point: each interleave phase is searched at
+// the point's position in the view that phase was last traced with (as S4a).
+// No prior when no probe matches (W7 P0-3: the world clipmap is not a prior; its
+// bricks entering with camera motion are themselves unconverged or unknown).
+// sh[0].w of the result is the averaged trace count, sh[1].w its sky visibility.
+const GI_PRIOR_TRACES: f32 = 2.0;
+
+struct GiProbePrior {
+  sh: array<vec4f, 9>,
+  strength: f32,
+}
+
+fn gi_probe_prior(surface: GiSurface) -> GiProbePrior {
+  var prior: GiProbePrior;
+  let cap = max(frame.reserved.x, 1.0);
+  // W7 F2: tolerances follow the probe spacing on this surface.
+  let footprint = gi_probe_footprint(surface);
+  let scale = max(surface.depth * 0.02 + 0.02, 0.5 * footprint);
+  let plane_limit = max(surface.depth * 0.02 + 0.02, 0.1 * footprint);
+  var total = 0.0;
+  for (var q = 0u; q < 4u; q++) {
+    let clip = frame.phase_vp[q] * vec4f(surface.position, 1.0);
+    if (clip.w <= 0.0) {
+      continue;
+    }
+    let uv = clip.xy / clip.w * vec2f(0.5, -0.5) + 0.5;
+    let at = uv * vec2f(frame.size.xy) / f32(GI_PROBE_SPACING) - 0.5;
+    for (var k = 0u; k < 4u; k++) {
+      let c = gi_phase_candidate(at, q, k);
+      if (any(c < vec2i(0)) || any(c >= vec2i(frame.size.zw))) {
+        continue;
+      }
+      let other = probes[gi_probe_index(GI_PROBES_FAR, u32(c.y) * frame.size.z + u32(c.x))];
+      if (other.position.w <= 0.0) {
+        continue;
+      }
+      let delta = other.position.xyz - surface.position;
+      let plane = abs(dot(delta, surface.normal));
+      let lateral = length(delta - surface.normal * dot(delta, surface.normal));
+      if (dot(other.normal.xyz, surface.normal) < 0.8 || plane > plane_limit || lateral > 3.0 * scale) {
+        continue;
+      }
+      let w = saturate(other.sh[0].w / cap) * exp(-lateral / scale);
+      for (var i = 0u; i < 9u; i++) {
+        prior.sh[i] += other.sh[i] * w;
+      }
+      total += w;
+    }
+  }
+  if (total > 1e-3) {
+    for (var i = 0u; i < 9u; i++) {
+      prior.sh[i] /= total;
+    }
+    // At most cap - 1 traces: after a lighting event (cap 2) the prior must not
+    // hold the old lighting longer than a probe history would (W6 S6).
+    prior.strength = min(min(GI_PRIOR_TRACES, cap - 1.0), prior.sh[0].w) * saturate(total);
+  }
+  return prior;
+}
+
 @compute @workgroup_size(64)
 fn project(@builtin(global_invocation_id) id: vec3u) {
-  if (id.x >= frame.work.x * frame.work.y) {
+  if (id.x >= gi_trace_slots()) {
     return;
   }
   let tile = gi_active_tile(id.x);
@@ -732,97 +1029,141 @@ fn project(@builtin(global_invocation_id) id: vec3u) {
   var probe: GiProbe;
   let surface = gi_probe_surface(tile);
   var valid = surface.valid;
-  // Importance weights 1 / (36 pdf) (W6 S4b): the ray mean and every sum below are
-  // estimators of hemisphere integrals with the trace's strata pdf.
-  var mean = vec3f(0.0);
+  var unknown = 0u;
   for (var ray = 0u; ray < GI_RAYS; ray++) {
     let sample = rays[id.x * GI_RAYS + ray];
     valid = valid && sample.w > 0.0;
-    mean += sample.xyz * gi_drawn_ray(id.x * GI_RAYS + ray).w / f32(GI_RAYS);
+    unknown += select(0u, 1u, sample.w == ${GI_SCREEN_RAY_CLASS.worldUnknown}.0);
   }
+  valid = valid && unknown < GI_RAYS;
   let slot = tile.y * frame.size.z + tile.x;
   if (valid) {
     let n = surface.normal;
     probe.position = vec4f(surface.position, surface.depth);
     probe.normal = vec4f(n, f32(frame.work.z & 0xffffffu));
+    // History: the compatible previous probe (world-space match). Each interleave
+    // phase was last traced with its own view-projection (phase_vp, 1-4 frames ago);
+    // the surface point projected with it lands near that phase's probe, so the
+    // search follows camera motion instead of the current tile (W6 S4a). The own
+    // phase contributes only this lane's slot: other lanes write its other slots.
+    // W7 F2: the lateral tolerance follows the probe spacing on this surface
+    // (grazing floors, far walls), which the fixed depth fraction undercut.
+    let footprint = gi_probe_footprint(surface);
+    let lateral_limit = max(surface.depth * 0.03 + 0.03, 1.5 * footprint);
+    let plane_limit = max(surface.depth * 0.01 + 0.02, 0.1 * footprint);
+    var best = -1;
+    var best_distance = 3.0e38;
+    let own = gi_slot_phase(id.x);
+    // W7 B4: the other batch's phase is written by other lanes of this dispatch.
+    let other_batch = (own + 2u) & 3u;
+    for (var q = 0u; q < 4u; q++) {
+      if (q == other_batch) {
+        continue;
+      }
+      var at = vec2f(0.0);
+      if (q != own) {
+        let clip = frame.phase_vp[q] * vec4f(surface.position, 1.0);
+        if (clip.w <= 0.0) {
+          continue;
+        }
+        let uv = clip.xy / clip.w * vec2f(0.5, -0.5) + 0.5;
+        at = uv * vec2f(frame.size.xy) / f32(GI_PROBE_SPACING) - 0.5;
+      }
+      for (var k = 0u; k < select(4u, 1u, q == own); k++) {
+        let c = select(gi_phase_candidate(at, q, k), vec2i(tile), q == own);
+        if (any(c < vec2i(0)) || any(c >= vec2i(frame.size.zw))) {
+          continue;
+        }
+        let other = probes[gi_probe_index(GI_PROBES_RAW, u32(c.y) * frame.size.z + u32(c.x))];
+        if (other.position.w <= 0.0 || other.sh[0].w < 1.0 || frame.work.w == 0u) {
+          continue;
+        }
+        let delta = other.position.xyz - surface.position;
+        let plane = abs(dot(delta, n));
+        let lateral = length(delta - n * dot(delta, n));
+        if (dot(other.normal.xyz, n) < 0.9 || plane > plane_limit || lateral > lateral_limit) {
+          continue;
+        }
+        let distance = lateral + select(0.001, 0.0, all(c == vec2i(tile)));
+        if (distance < best_distance) {
+          best_distance = distance;
+          best = i32(u32(c.y) * frame.size.z + u32(c.x));
+        }
+      }
+    }
+    var previous: GiProbe;
+    var prior: GiProbePrior;
+    if (best >= 0) {
+      previous = probes[gi_probe_index(GI_PROBES_RAW, u32(best))];
+    } else if (frame.work.w != 0u) {
+      // W7 B2: no compatible history (camera motion moved the probe to a new
+      // surface point): the neighbours' filtered estimate is the prior.
+      prior = gi_probe_prior(surface);
+    }
+    // Importance weights 1 / (36 pdf) (W6 S4b): the ray mean and every sum below are
+    // estimators of hemisphere integrals with the trace's strata pdf.
+    var mean = vec3f(0.0);
+    var known_sum = vec3f(0.0);
+    var known_weight = 0.0;
+    for (var ray = 0u; ray < GI_RAYS; ray++) {
+      let sample = rays[id.x * GI_RAYS + ray];
+      let w = gi_drawn_ray(id.x * GI_RAYS + ray).w;
+      mean += sample.xyz * w / f32(GI_RAYS);
+      if (sample.w != ${GI_SCREEN_RAY_CLASS.worldUnknown}.0) {
+        known_sum += sample.xyz * w;
+        known_weight += w;
+      }
+    }
+    // W7 P0-1: rays stopped by unbuilt bricks carry no radiance; they take the
+    // (self-normalised) mean of the known rays, like the mirrored lower hemisphere.
+    if (unknown > 0u) {
+      mean = known_sum / max(known_weight, 1e-6);
+    }
     var sky = 0.0;
     var cosine = 0.0;
     for (var ray = 0u; ray < GI_RAYS; ray++) {
       let sample = rays[id.x * GI_RAYS + ray];
-      let value = sample.xyz;
+      let unknown_ray = sample.w == ${GI_SCREEN_RAY_CLASS.worldUnknown}.0;
       let drawn = gi_drawn_ray(id.x * GI_RAYS + ray);
+      let value = select(sample.xyz, mean, unknown_ray);
       let d = drawn.xyz;
       let up = sh_basis(d);
       let down = sh_basis(d - 2.0 * dot(d, n) * n);
       for (var i = 0u; i < 9u; i++) {
         probe.sh[i] += vec4f((value * up[i] + mean * down[i]) * (TAU / f32(GI_RAYS) * drawn.w), 0.0);
       }
-      // Cosine-weighted visibility = sum(w cos v) / sum(w cos).
-      let c = max(dot(d, n), 0.0) * drawn.w;
+      // Cosine-weighted visibility = sum(w cos v) / sum(w cos) over the known rays
+      // (W7 P0-1: an unbuilt brick is neither sky nor occluder).
+      let c = select(max(dot(d, n), 0.0) * drawn.w, 0.0, unknown_ray);
       cosine += c;
-      sky += c * select(0.0, 1.0, sample.w >= ${GI_SCREEN_RAY_CLASS.environmentMiss}.0);
+      sky += c * select(0.0, 1.0, sample.w == ${GI_SCREEN_RAY_CLASS.environmentMiss}.0 ||
+        sample.w == ${GI_SCREEN_RAY_CLASS.environmentUnknown}.0);
     }
     var visibility = sky / max(cosine, 1e-6);
-    // History: the compatible previous probe (world-space match). Each interleave
-    // phase was last traced with its own view-projection (phase_vp, 1-4 frames ago);
-    // the surface point projected with it lands near that phase's probe, so the
-    // search follows camera motion instead of the current tile (W6 S4a). The own
-    // phase contributes only this lane's slot: other lanes write its other slots.
-    var best = -1;
-    var best_distance = 3.0e38;
-    let own = vec2u(frame.output.w & 1u, frame.output.w >> 1u);
-    for (var p = 0u; p < 4u; p++) {
-      let phase = vec2u(p & 1u, p >> 1u);
-      var first = vec2i(tile);
-      var extent = 1;
-      if (any(phase != own)) {
-        let clip = frame.phase_vp[p] * vec4f(surface.position, 1.0);
-        if (clip.w <= 0.0) {
-          continue;
-        }
-        let uv = clip.xy / clip.w * vec2f(0.5, -0.5) + 0.5;
-        let at = uv * vec2f(frame.size.xy) / f32(GI_PROBE_SPACING) - 0.5 - vec2f(phase);
-        first = vec2i(floor(at * 0.5)) * 2 + vec2i(phase);
-        extent = 2;
-      }
-      for (var dy = 0; dy < extent; dy++) {
-        for (var dx = 0; dx < extent; dx++) {
-          let c = first + vec2i(dx, dy) * 2;
-          if (any(c < vec2i(0)) || any(c >= vec2i(frame.size.zw))) {
-            continue;
-          }
-          let other = probes[gi_probe_index(GI_PROBES_RAW, u32(c.y) * frame.size.z + u32(c.x))];
-          if (other.position.w <= 0.0 || other.sh[0].w < 1.0 || frame.work.w == 0u) {
-            continue;
-          }
-          let delta = other.position.xyz - surface.position;
-          let plane = abs(dot(delta, n));
-          let lateral = length(delta - n * dot(delta, n));
-          if (dot(other.normal.xyz, n) < 0.9 || plane > surface.depth * 0.01 + 0.02 ||
-              lateral > surface.depth * 0.03 + 0.03) {
-            continue;
-          }
-          let distance = lateral + select(0.001, 0.0, all(c == vec2i(tile)));
-          if (distance < best_distance) {
-            best_distance = distance;
-            best = i32(u32(c.y) * frame.size.z + u32(c.x));
-          }
-        }
-      }
-    }
     var count = 1.0;
     if (best >= 0) {
-      let previous = probes[gi_probe_index(GI_PROBES_RAW, u32(best))];
-      // History cap in traces: GI_SCREEN_PROBE_HISTORY, shorter after a lighting event (W6 S6).
-      count = min(previous.sh[0].w + 1.0, max(frame.reserved.x, 1.0));
+      // History cap in traces: GI_SCREEN_PROBE_HISTORY, shorter after a lighting event
+      // (W6 S6), longer for distant probes (W7 F7). Reliability, confidence and L2
+      // damping keep the normal cap: a probe at 8 traces counts as settled.
+      count = min(previous.sh[0].w + 1.0, gi_history_cap(surface.depth));
       let alpha = 1.0 / count;
       for (var i = 0u; i < 9u; i++) {
         probe.sh[i] = vec4f(mix(previous.sh[i].xyz, probe.sh[i].xyz, alpha), 0.0);
       }
       visibility = mix(previous.sh[1].w, visibility, alpha);
+    } else if (prior.strength > 0.0) {
+      // The prior fades out like any history (1 / count).
+      count = prior.strength + 1.0;
+      let alpha = 1.0 / count;
+      for (var i = 0u; i < 9u; i++) {
+        probe.sh[i] = vec4f(mix(prior.sh[i].xyz, probe.sh[i].xyz, alpha), 0.0);
+      }
+      visibility = mix(prior.sh[1].w, visibility, alpha);
     }
     probe.sh[0].w = count;
     probe.sh[1].w = visibility;
+    // Diagnostics (gi-unknown-rays): share of this trace's rays at unbuilt bricks.
+    probe.sh[2].w = f32(unknown) / f32(GI_RAYS);
   }
   probes[gi_probe_index(GI_PROBES_RAW, slot)] = probe;
 }
@@ -841,6 +1182,14 @@ fn gi_probes_compatible(a: GiProbe, b: GiProbe) -> f32 {
   return normal_weight * exp(-plane * (4.0 / max(a.position.w, 1.0)) * 8.0);
 }
 
+fn gi_probe_luminance(probe: GiProbe) -> f32 {
+  return max(gi_screen_luminance(probe.sh[0].xyz), 0.0);
+}
+
+fn gi_karis(luminance: f32, reference: f32) -> f32 {
+  return 1.0 / (1.0 + luminance / max(reference, 1e-8));
+}
+
 fn gi_spatial_filter(id: vec2u, stride: i32, from_region: u32, to_region: u32) {
   if (any(id >= frame.size.zw)) {
     return;
@@ -849,7 +1198,14 @@ fn gi_spatial_filter(id: vec2u, stride: i32, from_region: u32, to_region: u32) {
   var probe = probes[gi_probe_index(from_region, slot)];
   let origin = probe;
   if (probe.position.w > 0.0) {
-    var total = 1.0;
+    // W7 B1: weights scaled by accumulated traces, so a fresh probe leans on its
+    // settled neighbours and does not spread its own noise (1 when settled).
+    let own = gi_probe_reliability(origin);
+    // W7 F1: Karis-style weight 1 / (1 + L / mean) against the mean luminance of
+    // the compatible neighbourhood, so a probe far brighter than its neighbours
+    // (a ray into sunlight) is damped instead of spread.
+    var luminance_sum = gi_probe_luminance(origin) * own;
+    var luminance_weight = own;
     for (var dy = -1; dy <= 1; dy++) {
       for (var dx = -1; dx <= 1; dx++) {
         if (dx == 0 && dy == 0) {
@@ -860,8 +1216,32 @@ fn gi_spatial_filter(id: vec2u, stride: i32, from_region: u32, to_region: u32) {
           continue;
         }
         let other = probes[gi_probe_index(from_region, u32(c.y) * frame.size.z + u32(c.x))];
-        let weight = gi_probes_compatible(origin, other);
+        let weight = gi_probes_compatible(origin, other) * gi_probe_reliability(other);
         if (weight > 1e-3) {
+          luminance_sum += gi_probe_luminance(other) * weight;
+          luminance_weight += weight;
+        }
+      }
+    }
+    let reference = luminance_sum / max(luminance_weight, 1e-6);
+    let own_weight = own * gi_karis(gi_probe_luminance(origin), reference);
+    for (var i = 0u; i < 9u; i++) {
+      probe.sh[i] = origin.sh[i] * own_weight;
+    }
+    var total = own_weight;
+    for (var dy = -1; dy <= 1; dy++) {
+      for (var dx = -1; dx <= 1; dx++) {
+        if (dx == 0 && dy == 0) {
+          continue;
+        }
+        let c = vec2i(id) + vec2i(dx, dy) * stride;
+        if (any(c < vec2i(0)) || any(c >= vec2i(frame.size.zw))) {
+          continue;
+        }
+        let other = probes[gi_probe_index(from_region, u32(c.y) * frame.size.z + u32(c.x))];
+        let geometric = gi_probes_compatible(origin, other) * gi_probe_reliability(other);
+        if (geometric > 1e-3) {
+          let weight = geometric * gi_karis(gi_probe_luminance(other), reference);
           for (var i = 0u; i < 9u; i++) {
             probe.sh[i] += other.sh[i] * weight;
           }
@@ -883,7 +1263,9 @@ fn filter_near(@builtin(global_invocation_id) id: vec3u) {
 
 @compute @workgroup_size(64)
 fn filter_far(@builtin(global_invocation_id) id: vec3u) {
-  gi_spatial_filter(vec2u(id.x % frame.size.z, id.x / frame.size.z), 2, GI_PROBES_NEAR, GI_PROBES_FAR);
+  // Step 2 only reaches probes of the same interleave phase (W6); step 3 crosses
+  // phases and, after the step-1 pass, still covers every offset up to 4 (W7 P1-1).
+  gi_spatial_filter(vec2u(id.x % frame.size.z, id.x / frame.size.z), 3, GI_PROBES_NEAR, GI_PROBES_FAR);
 }
 
 fn gi_surface_weight(probe: GiProbe, surface: GiSurface) -> f32 {
@@ -908,14 +1290,22 @@ fn reconstruct(@builtin(global_invocation_id) id: vec3u) {
   let surface = gi_surface(pixel);
   if (!surface.valid) {
     textureStore(output_texture, vec2i(id.xy), vec4f(0.0));
+    textureStore(geometry_output, vec2i(id.xy), vec4f(0.0));
     return;
   }
   let position = (vec2f(pixel) + 0.5) / f32(GI_PROBE_SPACING) - 0.5;
   let base = vec2i(floor(position));
   let fraction = fract(position);
+  let cap = max(frame.reserved.x, 1.0);
   var total = 0.0;
   var light = vec3f(0.0);
   var sky = 0.0;
+  // Probe confidence of this texel (W7 A2): accumulated traces / cap of the
+  // plane-compatible raw probes of the inner ring, bilinear weighted. Probes
+  // placed this frame carry 1-3 traces; settled probes are at the cap.
+  var traces = 0.0;
+  var traces_total = 0.0;
+  var normaliser = 0.0;
   for (var ring = 0u; ring < 2u; ring++) {
     if (ring == 1u && total >= 0.05) {
       break;
@@ -932,26 +1322,48 @@ fn reconstruct(@builtin(global_invocation_id) id: vec3u) {
         if (any(c < vec2i(0)) || any(c >= vec2i(frame.size.zw))) {
           continue;
         }
-        let probe = probes[gi_probe_index(GI_PROBES_FAR, u32(c.y) * frame.size.z + u32(c.x))];
+        let slot = u32(c.y) * frame.size.z + u32(c.x);
+        let probe = probes[gi_probe_index(GI_PROBES_FAR, slot)];
         if (probe.position.w <= 0.0) {
           continue;
         }
+        // Own accumulated traces of this probe (the filtered copy averages them).
+        let traced = min(probes[gi_probe_index(GI_PROBES_RAW, slot)].sh[0].w, cap);
         var spatial = select(1.0 - fraction.x, fraction.x, dx == 1) * select(1.0 - fraction.y, fraction.y, dy == 1);
+        if (ring == 0u) {
+          let delta = probe.position.xyz - surface.position;
+          if (dot(probe.normal.xyz, surface.normal) > 0.8 && abs(dot(delta, surface.normal)) < surface.depth * 0.02 + 0.02) {
+            let w = max(spatial, 0.001);
+            traces += traced * w;
+            traces_total += w;
+          }
+        }
         if (ring == 1u) {
           spatial = wanted * max(1.0 - length(vec2f(f32(dx), f32(dy)) - fraction) / 2.9, 0.02) * 0.5;
         }
         let weight = max(spatial, 0.001) * gi_surface_weight(probe, surface);
-        light += sh_irradiance(probe, surface.normal) * weight;
-        sky += probe.sh[1].w * weight;
+        // W7 P1-1: among the probes that support this texel, settled ones outweigh
+        // fresh ones (probes of the four interleave phases differ in age while the
+        // camera moves). Support (total) keeps the unweighted sum.
+        let reliability = max(traced / cap, 1.0 / cap);
+        // W7 B3: the quadratic band of a probe with few traces is mostly noise.
+        let l2 = saturate((traced / cap - 0.125) / 0.375);
+        light += sh_irradiance(probe, surface.normal, l2) * weight * reliability;
+        sky += probe.sh[1].w * weight * reliability;
+        normaliser += weight * reliability;
         total += weight;
       }
     }
   }
+  // No plane-compatible probe (edges, contacts): confidence 1 keeps the
+  // unstabilised temporal behaviour there.
+  let confidence = select(1.0, saturate(traces / (traces_total * cap)), traces_total > 1e-4);
+  textureStore(geometry_output, vec2i(id.xy), vec4f(surface.z, gi_oct_encode(surface.normal), confidence));
   // a: 1 + sky visibility for probe support, 0.5 for the world fallback (no
   // visibility estimate), 0 unsupported.
   var value = vec4f(0.0);
   if (total >= 0.05) {
-    value = vec4f(light / total, 1.0 + saturate(sky / total));
+    value = vec4f(light / normaliser, 1.0 + saturate(sky / normaliser));
   } else {
     // Unsupported pixel: world clipmap sample this frame, never queued.
     // At the surface itself: surface voxels lie behind the surface (W6 S5).
@@ -980,7 +1392,7 @@ fn gi_denoise(id: vec2u, step: i32) {
     textureStore(output_texture, texel, center);
     return;
   }
-  let surface = gi_surface(gi_output_pixel(id));
+  let surface = gi_surface_cached(texel);
   if (!surface.valid) {
     textureStore(output_texture, texel, center);
     return;
@@ -1007,7 +1419,7 @@ fn gi_denoise(id: vec2u, step: i32) {
       // Tap geometry: a tap on another plane through the same corner (the wall
       // beside a floor) lies close to the centre plane but faces elsewhere, so
       // the normal term is required as well as the plane distance.
-      let tap = gi_surface(gi_output_pixel(vec2u(t)));
+      let tap = gi_surface_cached(t);
       if (!tap.valid) {
         continue;
       }
@@ -1040,6 +1452,28 @@ fn denoise_far(@builtin(global_invocation_id) id: vec3u) {
   gi_denoise(id.xy, 2);
 }
 
+// Motion stabilisation box widening at confidence 0 (W7 C1), relative to the
+// 3x3 range centre.
+const GI_STABILISATION_BAND: f32 = 0.5;
+// Blend weight scale at confidence 0 (W7 C1): fresh probes enter the pixel history
+// at a quarter of the base weight.
+const GI_FRESH_ALPHA_SCALE: f32 = 0.25;
+// Pixel history length (W7 F3) saturates here; 5 bits of the visibility b channel.
+const GI_PIXEL_HISTORY_MAX: f32 = 31.0;
+// Pixel history length at which the motion stabilisation fully applies (W7 F3).
+const GI_PIXEL_HISTORY_MATURE: f32 = 8.0;
+
+// Visibility b channel: 3 bits unknown-brick ray share (x3, diagnostics) above 5
+// bits of pixel history length in frames (W7 F3).
+fn gi_pack_history(unknown_share: f32, frames: f32) -> f32 {
+  let unknown = round(saturate(unknown_share * 3.0) * 7.0);
+  return (unknown * 32.0 + min(frames, GI_PIXEL_HISTORY_MAX)) / 255.0;
+}
+
+fn gi_history_frames(packed: f32) -> f32 {
+  return f32(u32(round(packed * 255.0)) & 31u);
+}
+
 @compute @workgroup_size(8, 8)
 fn temporal(@builtin(global_invocation_id) id: vec3u) {
   if (any(id.xy >= frame.output.xy)) {
@@ -1050,15 +1484,83 @@ fn temporal(@builtin(global_invocation_id) id: vec3u) {
   let z = gi_depth(pixel);
   if (z <= 0.0) {
     textureStore(output_texture, texel, vec4f(0.0));
-    textureStore(visibility_texture, texel, vec4f(1.0));
+    textureStore(visibility_texture, texel, vec4f(1.0, 0.0, 0.0, 1.0));
     return;
   }
   let position = gi_pixel_position(pixel, z);
   let depth = gi_linear_depth(position);
   let current = textureLoad(reconstructed, texel, 0);
   // Probe visibility is already accumulated per probe; no pixel history.
-  let visibility = select(1.0, saturate(current.w - 1.0), current.w >= 1.0);
+  // A texel without its own probe estimate (world fallback, a < 1) borrows the
+  // plane-compatible probe visibility of its 5x5 neighbourhood instead of
+  // reporting an unoccluded 1, so environment specular is not unshadowed there.
+  var visibility = select(1.0, saturate(current.w - 1.0), current.w >= 1.0);
+  if (current.w < 1.0) {
+    let surface = gi_surface_cached(texel);
+    var borrowed = 0.0;
+    var borrowed_weight = 0.0;
+    if (surface.valid) {
+      let tolerance = 0.02 + surface.depth * 0.02;
+      for (var dy = -2; dy <= 2; dy++) {
+        for (var dx = -2; dx <= 2; dx++) {
+          let t = texel + vec2i(dx, dy);
+          if (any(t < vec2i(0)) || any(t >= vec2i(frame.output.xy))) {
+            continue;
+          }
+          let sample = textureLoad(reconstructed, t, 0);
+          if (sample.w < 1.0) {
+            continue;
+          }
+          let tap = gi_surface_cached(t);
+          if (!tap.valid) {
+            continue;
+          }
+          let facing = max(dot(tap.normal, surface.normal), 0.0);
+          let plane = abs(dot(tap.position - surface.position, surface.normal));
+          let w = exp(-plane / tolerance) * facing * facing;
+          borrowed += saturate(sample.w - 1.0) * w;
+          borrowed_weight += w;
+        }
+      }
+    }
+    // W7 F4: thin geometry (posts, rails, rod ends) has no plane-compatible probe
+    // texel nearby and reported an unoccluded 1 (bright specular sparks). Widen to a
+    // facing-only ring (stride 3, 13x13), then take the nearest probe's visibility.
+    if (borrowed_weight <= 1e-3 && surface.valid) {
+      for (var dy = -2; dy <= 2; dy++) {
+        for (var dx = -2; dx <= 2; dx++) {
+          let t = texel + vec2i(dx, dy) * 3;
+          if (any(t < vec2i(0)) || any(t >= vec2i(frame.output.xy))) {
+            continue;
+          }
+          let sample = textureLoad(reconstructed, t, 0);
+          if (sample.w < 1.0) {
+            continue;
+          }
+          let tap = gi_surface_cached(t);
+          if (!tap.valid) {
+            continue;
+          }
+          let facing = max(dot(tap.normal, surface.normal), 0.0);
+          let w = facing * facing;
+          borrowed += saturate(sample.w - 1.0) * w;
+          borrowed_weight += w;
+        }
+      }
+    }
+    if (borrowed_weight > 1e-3) {
+      visibility = borrowed / borrowed_weight;
+    } else {
+      let tile = clamp(pixel / i32(GI_PROBE_SPACING), vec2i(0), vec2i(frame.size.zw) - vec2i(1));
+      let nearest = probes[gi_probe_index(GI_PROBES_FAR, u32(tile.y) * frame.size.z + u32(tile.x))];
+      if (nearest.position.w > 0.0) {
+        visibility = saturate(nearest.sh[1].w);
+      }
+    }
+  }
   var history_value = vec3f(0.0);
+  var history_visibility = 0.0;
+  var history_frames = 0.0;
   var history_weight = 0.0;
   if (frame.work.w != 0u) {
     let clip = frame.previous_vp * vec4f(position, 1.0);
@@ -1080,6 +1582,9 @@ fn temporal(@builtin(global_invocation_id) id: vec3u) {
           }
           let w = max(select(1.0 - fraction.x, fraction.x, x == 1) * select(1.0 - fraction.y, fraction.y, y == 1), 0.001);
           history_value += sample.xyz * w;
+          let previous_visibility = textureLoad(visibility_history, p, 0);
+          history_visibility += previous_visibility.r * w;
+          history_frames += gi_history_frames(previous_visibility.b) * w;
           history_weight += w;
         }
       }
@@ -1090,7 +1595,30 @@ fn temporal(@builtin(global_invocation_id) id: vec3u) {
   // GI reactivity for TAA: 1 where this texel's D history was rejected
   // (disocclusion / cut) while D is supported, so TAA does not keep stale GI.
   let reactive = select(0.0, 1.0, supported && history_weight <= 0.0 && frame.work.w != 0u);
-  textureStore(visibility_texture, texel, vec4f(visibility, reactive, 0.0, 1.0));
+  // Probe confidence of this texel (reconstruct, W7 A2): 1 = settled probes.
+  let confidence = textureLoad(geometry_texture, texel, 0).w;
+  let fresh = 1.0 - confidence;
+  // W7 F3: frames accumulated in this texel's pixel history (1 = new this frame).
+  // Lowering the blend weight for fresh probes assumes the history is better than
+  // the current frame; for a texel that has only just appeared its history is the
+  // worst estimate it has had, and the low weight held it (dark or bright) for
+  // ~25 frames. The blend weight is never below 1 / frames, and the clamp box
+  // widening only applies once the history has matured.
+  let frames = select(1.0, min(floor(history_frames / max(history_weight, 1e-6) + 0.5) + 1.0, GI_PIXEL_HISTORY_MAX),
+    history_weight > 0.0);
+  let maturity = saturate((frames - 1.0) / GI_PIXEL_HISTORY_MATURE);
+  // W7 P0-2: the sky visibility drives environment
+  // specular occlusion (Lagarde), which amplifies it non-linearly; a probe moved by
+  // the camera restarts it from one trace (+-0.1). It now has the same reprojected
+  // pixel history as D, its blend weight lowered where the probes are fresh.
+  if (history_weight > 0.0) {
+    let alpha_visibility = max(frame.previous_camera.w * mix(GI_FRESH_ALPHA_SCALE, 1.0, confidence), 1.0 / frames);
+    visibility = mix(history_visibility / history_weight, visibility, alpha_visibility);
+  }
+  // Diagnostics: unknown-brick ray share of the nearest probe (gi-unknown-rays).
+  let probe_tile = clamp(pixel / i32(GI_PROBE_SPACING), vec2i(0), vec2i(frame.size.zw) - vec2i(1));
+  let unknown_share = probes[gi_probe_index(GI_PROBES_FAR, u32(probe_tile.y) * frame.size.z + u32(probe_tile.x))].sh[2].w;
+  textureStore(visibility_texture, texel, vec4f(saturate(visibility), reactive, gi_pack_history(unknown_share, frames), confidence));
   if (history_weight > 0.0) {
     let previous = history_value / history_weight;
     if (supported) {
@@ -1106,7 +1634,18 @@ fn temporal(@builtin(global_invocation_id) id: vec3u) {
           }
         }
       }
-      result = mix(clamp(previous, low, high), current.xyz, frame.previous_camera.w);
+      // Motion stabilisation (W7 C1). D is interpolated from 16 px
+      // probes, so its 3x3 half-resolution neighbourhood lies inside one probe
+      // footprint: its range (or variance) does not measure the probe noise, and
+      // clamping to it replaces the history with this frame's noisy estimate.
+      // The box is widened by the expected noise of fresh probes (confidence
+      // from reconstruct) and the blend weight follows the confidence.
+      // Confidence 1 (settled probes, static view) keeps box and weight.
+      let band = 0.5 * (low + high) * (GI_STABILISATION_BAND * fresh * maturity);
+      low = max(low - band, vec3f(0.0));
+      high = high + band;
+      let alpha = max(frame.previous_camera.w * mix(GI_FRESH_ALPHA_SCALE, 1.0, 1.0 - fresh), 1.0 / frames);
+      result = mix(clamp(previous, low, high), current.xyz, alpha);
     } else {
       result = previous;
       supported = true;

@@ -10,6 +10,7 @@ verifies:
     - docs/architecture/native-shading.md
     - docs/VALIDATION.md
     - docs/workstreams/gi-w6.md
+    - docs/workstreams/gi-w7.md
     - tools/check-docs.mjs
 ---
 
@@ -47,13 +48,13 @@ AssetRelease (OELC1 / OEGPACK6 / Image5-6)
 | **Renderer / FrameGraph / 时域与后处理** | `engine/src/render/pipeline/RendererCore.ts`、`FrameProgramLowering.ts`、`NativeTaaRuntime.ts`、`SurfacePresentPass.ts` | [Frame Runtime](domains/frame-runtime.md) |
 | **虚拟几何 / 可见性 / HZB / VSM** | `engine/src/render/ViewGeometryExecution.ts`、`HierarchicalZBuffer.ts`、`engine/src/render/vsm/*` | [Visibility](domains/visibility.md) |
 | **材质 / 纹理 / VT / 离线与 Web 资产** | `engine/src/gpu/GpuNativeMaterialScene.ts`、`VirtualTextureResidency.ts`、`engine/src/assets/AssetRelease.ts` | [Materials & Textures](domains/materials-textures.md) · [Virtual Assets](domains/virtual-assets.md) |
-| **NativeSurface / 光照 / AO / SSSR / 天气 / 透明 / GI** | `engine/src/render/surface/NativeSurface.ts`、`shaders/native_surface.ts`、`OpaqueDirectionalLightPass.ts`、`engine/src/render/gi/v3/GiRenderer.ts` | [Shading](domains/shading.md) · [GI W6 工作线](workstreams/gi-w6.md) |
+| **NativeSurface / 光照 / AO / SSSR / 天气 / 透明 / GI** | `engine/src/render/surface/NativeSurface.ts`、`shaders/native_surface.ts`、`OpaqueDirectionalLightPass.ts`、`engine/src/render/gi/v3/GiRenderer.ts` | [Shading](domains/shading.md) · [GI W7 工作线](workstreams/gi-w7.md) · [GI W6](workstreams/gi-w6.md) |
 | **WebGPU 能力 / 验证与工具链** | `engine/src/gpu/GraphicsContext.ts`、`tools/gpu-oracle.mjs`、`validation/src/runner/run-case.mjs` | [Platform](domains/platform.md) · [WEBGPU](WEBGPU.md) · [VALIDATION](VALIDATION.md) |
 
 ## 3. 核心文档索引
 
 - **产品目标与不变量**：[PRODUCT](PRODUCT.md) · [Native Shading 全局不变量](architecture/native-shading.md) · [WebGPU 2026 能力合同](WEBGPU.md) · [历史架构摘要](architecture/history-summary.md)
-- **活跃工作线（接手先读该页顶部的「状态」）**：[GI W6：保留世界端，重构屏幕端](workstreams/gi-w6.md) · [施工日志](workstreams/gi-w6-log.md)
+- **活跃工作线（接手先读该页顶部的「状态」）**：[GI W7：相机运动时的屏幕 probe 稳定性](workstreams/gi-w7.md) · [施工日志](workstreams/gi-w7-log.md)；上一条 [GI W6：保留世界端，重构屏幕端](workstreams/gi-w6.md)（收尾，未全部达标） · [施工日志](workstreams/gi-w6-log.md)
 - **已上线模块的设计**：[SSSR V4](design/eengine-sssr-v4-fixed-rate-2026-11.md) · [XeGTAO V3](design/eengine-xegtao-v3-fixed-rate-2026-11.md) · [DevTools 规范](design/EEngine-DevTools-System-Spec.md)
 - **稳定契约与决策**：[Specs 规范](specs/README.md) · [Contracts 合同](contracts/README.md) · [ADR 决策记录](adr/README.md) · [Porting 来源账本](porting/README.md)
 - **实测数字**：[性能基线](performance/README.md)（全部实测数字只记在这里）

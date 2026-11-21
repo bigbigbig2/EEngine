@@ -461,7 +461,8 @@ function mountDiagnostics(options: LibraryPanelOptions, folder: ReturnType<Examp
       ((!view.view.startsWith("ao-") && !view.view.startsWith("ambient-occlusion")) ||
         options.modules.includes("ao")) &&
       (!view.view.startsWith("screen-space-reflection-") || options.modules.includes("sssr")) &&
-      (!view.view.startsWith("vt-") || options.id.startsWith("virtual-texture"))
+      (!view.view.startsWith("vt-") || options.id.startsWith("virtual-texture")) &&
+      (!view.view.startsWith("gi-") || options.modules.includes("gi"))
   );
   const final = () => {
     const r = renderer()!;

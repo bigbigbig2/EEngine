@@ -133,7 +133,8 @@ export async function runGiScreenEquivalenceGpu() {
     const variant = renderer.worldStates.get(scene).gi.world.worldLighting.environmentVariant;
     if (variant.physical || variant.clouds) throw new Error(`reference covers physical=false clouds=false, scene uses ${JSON.stringify(variant)}`);
     const raysPerFrame = screen.capacity.raysPerFrame;
-    const activeProbes = screen.capacity.activeColumns * screen.capacity.activeRows;
+    // Traced slots per frame: every admitted trace batch (W7 B4); rays[] is sized for it.
+    const activeProbes = (screen.capacity.traceBatches ?? 1) * screen.capacity.activeColumns * screen.capacity.activeRows;
     const rayBytes = raysPerFrame * 16;
     const reference = GI_SCREEN_REFERENCE;
     const referenceRays = device.createBuffer({ label: "equivalence reference rays", size: rayBytes * reference.rayEntries,
@@ -146,6 +147,9 @@ export async function runGiScreenEquivalenceGpu() {
     const readTexture = dummyTexture("rgba16float", GPUTextureUsage.TEXTURE_BINDING);
     const writeTexture = dummyTexture("rgba16float", GPUTextureUsage.STORAGE_BINDING);
     const writeVisibility = dummyTexture("rgba8unorm", GPUTextureUsage.STORAGE_BINDING);
+    const readGeometry = B.geometry === undefined ? null : dummyTexture("rgba32float", GPUTextureUsage.TEXTURE_BINDING);
+    const writeGeometry = B.geometryOutput === undefined ? null : dummyTexture("rgba32float", GPUTextureUsage.STORAGE_BINDING);
+    const readVisibility = B.visibilityHistory === undefined ? null : dummyTexture("rgba8unorm", GPUTextureUsage.TEXTURE_BINDING);
     let referencePipelines = null;
     let job = null;
 
@@ -178,7 +182,10 @@ export async function runGiScreenEquivalenceGpu() {
           { binding: B.history, resource: readTexture },
           { binding: B.output, resource: writeTexture },
           { binding: B.visibility, resource: writeVisibility },
-          ...(B.work === undefined ? [] : [{ binding: B.work, resource: { buffer: referenceWork } }])
+          ...(B.work === undefined ? [] : [{ binding: B.work, resource: { buffer: referenceWork } }]),
+          ...(readGeometry === null ? [] : [{ binding: B.geometry, resource: readGeometry }]),
+          ...(writeGeometry === null ? [] : [{ binding: B.geometryOutput, resource: writeGeometry }]),
+          ...(readVisibility === null ? [] : [{ binding: B.visibilityHistory, resource: readVisibility }])
         ]
       });
       const encoder = command.gpu_encoder;

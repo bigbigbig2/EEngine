@@ -1,7 +1,7 @@
 // GI closure session (docs/VALIDATION.md §4): one Sponza page load, every W6 metric.
 //
 //   node validation/labs/gi-visual/closure.mjs [--label=NAME] [--baseline=<closure run dir>]
-//        [--port=4197] [--chrome=<chrome.exe>]
+//        [--port=4197] [--chrome=<chrome.exe>] [--headed]
 //
 // Order inside the single load (camera motion rebuilds the GI world, so it is last):
 //   1 static GPU timing window at the arcade pose (128 frames, per-pass scopes)
@@ -83,7 +83,7 @@ try {
   summary.baselineUsed = baseline.label ?? option("baseline", "");
 
   // ------------------------------------------------------------ load (the only one)
-  lab = await openLab({ folder: "sponza", port, chrome: option("chrome", "C:/Program Files/Google/Chrome/Application/chrome.exe") });
+  lab = await openLab({ folder: "sponza", port, chrome: option("chrome", "C:/Program Files/Google/Chrome/Application/chrome.exe"), headed: args.includes("--headed") });
   const page = lab.page;
   await page.setViewportSize({ width: 1920, height: 1080 });
   const pageErrors = [];

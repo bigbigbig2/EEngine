@@ -449,8 +449,17 @@ fn gather(@builtin(global_invocation_id) id: vec3u, @builtin(local_invocation_in
         // ray with no surface around its end point still reads the sky.
         radiance = gi_world_sample_outgoing(origin + direction * hit.t, -direction).rgb;
         atomicAdd(&counters[2], 1u);
+      } else if (hit.status == GI_TRACE_UNKNOWN && hit.steps < gi_world.grid.z &&
+          gi_world_voxel_irradiance(surface.voxel, side).a > 0.0) {
+        // W7 P0-1: an unbuilt brick is not the sky. Bricks entering the clipmap
+        // with camera motion are built in bounded batches; reading the environment
+        // through them lit enclosed voxels with sky until the build caught up. The
+        // voxel's own mean incident radiance (E / pi) keeps its estimate unchanged.
+        radiance = gi_world_voxel_irradiance(surface.voxel, side).rgb;
+        atomicAdd(&counters[2], 1u);
       } else {
-        // Miss leaves the captured world; unbuilt bricks fall back to the same environment.
+        // Miss leaves the captured world; an unbuilt brick in front of a voxel
+        // without any estimate yet still reads the environment.
         radiance = gi_environment(origin + direction * hit.t, direction);
         atomicAdd(&counters[select(2u, 1u, hit.status == GI_TRACE_MISS)], 1u);
       }

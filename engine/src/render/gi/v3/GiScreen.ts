@@ -53,6 +53,8 @@ export interface GiScreenCapacity {
   readonly probeRows: number;
   readonly activeColumns: number;
   readonly activeRows: number;
+  /** Trace batches admitted (W7 B4): each batch traces one interleave phase. */
+  readonly traceBatches: number;
   readonly outputWidth: number;
   readonly outputHeight: number;
   readonly outputShift: 0 | 1;
@@ -74,21 +76,24 @@ export function planGiScreenCapacity(width: number, height: number, policy: GiSc
   const probeRows = Math.ceil(height / spacing);
   const activeColumns = Math.ceil(probeColumns / 2);
   const activeRows = Math.ceil(probeRows / 2);
+  // Two trace batches per frame (W7 B4).
+  const traceBatches = 2;
   const outputShift = policy.resolution === "half" ? 1 : 0;
   const outputWidth = Math.max(1, Math.ceil(width / (1 << outputShift)));
   const outputHeight = Math.max(1, Math.ceil(height / (1 << outputShift)));
-  const raysPerFrame = activeColumns * activeRows * GI_SCREEN_ABI.raysPerProbe;
+  const raysPerFrame = traceBatches * activeColumns * activeRows * GI_SCREEN_ABI.raysPerProbe;
   const probeCount = probeColumns * probeRows;
   // Probe grid: raw, near- and far-filtered copies plus the per-slot setup region;
   // screen work: hit counter and one ray index per possible hit.
-  const probeBytes = (3 * probeCount + activeColumns * activeRows) * GI_SCREEN_ABI.probeBytes;
+  const probeBytes = (3 * probeCount + traceBatches * activeColumns * activeRows) * GI_SCREEN_ABI.probeBytes;
   const workBytes = 4 * (1 + raysPerFrame);
   // Rays: per-ray result plus the drawn direction / importance weight (W6 S4b).
   const rayBytes = 2 * raysPerFrame * GI_SCREEN_ABI.rayBytes;
   const bufferBytes = GI_SCREEN_ABI.frameBytes + rayBytes + probeBytes + workBytes;
-  // Reconstruction, denoise scratch and two temporal histories (rgba16float) and
-  // the sky visibility / reactivity of Native Surface (rgba8unorm).
-  const textureBytes = 4 * outputWidth * outputHeight * 8 + outputWidth * outputHeight * 4;
+  // Reconstruction, denoise scratch and two temporal histories (rgba16float), the
+  // sky visibility / reactivity pair of Native Surface (rgba8unorm, W7 P0-2) and the
+  // D texel surface cache (rgba32float, W7 A1).
+  const textureBytes = 4 * outputWidth * outputHeight * 8 + 2 * outputWidth * outputHeight * 4 + outputWidth * outputHeight * 16;
   return Object.freeze({
     width,
     height,
@@ -96,6 +101,7 @@ export function planGiScreenCapacity(width: number, height: number, policy: GiSc
     probeRows,
     activeColumns,
     activeRows,
+    traceBatches,
     outputWidth,
     outputHeight,
     outputShift,
@@ -106,6 +112,29 @@ export function planGiScreenCapacity(width: number, height: number, policy: GiSc
     bufferBytes,
     textureBytes
   });
+}
+
+function pcg(v: number): number {
+  const state = (Math.imul(v >>> 0, 747796405) + 2891336453) >>> 0;
+  const word = Math.imul(((state >>> ((state >>> 28) + 4)) ^ state) >>> 0, 277803737) >>> 0;
+  return ((word >>> 22) ^ word) >>> 0;
+}
+
+/** CPU mirror of gi_active_tile (W7 P1-2, B4) for diagnostics: the rays[] slot that
+ * traced probe tile (tx, ty) in the frame with this serial, or -1 if it was not
+ * traced then. */
+export function giScreenTracedSlot(capacity: GiScreenCapacity, serial: number, tx: number, ty: number): number {
+  const bx = tx >> 1, by = ty >> 1;
+  if (bx >= capacity.activeColumns || by >= capacity.activeRows) return -1;
+  for (let batch = 0; batch < capacity.traceBatches; batch++) {
+    const q = ((serial & 3) + 2 * batch) & 3;
+    const k = (q + pcg((Math.imul(bx, 73856093) ^ Math.imul(by, 19349663)) >>> 0)) & 3;
+    const sub = (0x2130 >> (k * 4)) & 3;
+    if (bx * 2 + (sub & 1) === tx && by * 2 + (sub >> 1) === ty) {
+      return batch * capacity.activeColumns * capacity.activeRows + by * capacity.activeColumns + bx;
+    }
+  }
+  return -1;
 }
 
 interface ScreenPipelines {
@@ -130,7 +159,14 @@ const SCREEN_LAYOUT: readonly GPUBindGroupLayoutEntry[] = [
     visibility: GPUShaderStage.COMPUTE,
     storageTexture: { format: "rgba8unorm", access: "write-only" }
   },
-  { binding: B.work, visibility: GPUShaderStage.COMPUTE, buffer: { type: "storage" } }
+  { binding: B.work, visibility: GPUShaderStage.COMPUTE, buffer: { type: "storage" } },
+  { binding: B.geometry, visibility: GPUShaderStage.COMPUTE, texture: { sampleType: "unfilterable-float" } },
+  {
+    binding: B.geometryOutput,
+    visibility: GPUShaderStage.COMPUTE,
+    storageTexture: { format: "rgba32float", access: "write-only" }
+  },
+  { binding: B.visibilityHistory, visibility: GPUShaderStage.COMPUTE, texture: { sampleType: "unfilterable-float" } }
 ];
 
 const pipelineCache = new WeakMap<GPUDevice, Map<string, Promise<ScreenPipelines>>>();
@@ -227,8 +263,12 @@ export class GiScreen extends GiGpuOwner {
   private readonly work: GPUBuffer;
   private readonly reconstructed: GPUTexture;
   private readonly histories: readonly [GPUTexture, GPUTexture];
-  private readonly skyVisibility: GPUTexture;
+  /** Sky visibility / reactivity pair (W7 P0-2): [parity] is written, the other read. */
+  private readonly skyVisibilities: readonly [GPUTexture, GPUTexture];
   private readonly denoised: GPUTexture;
+  /** D texel surface cache (W7 A1) and the 1x1 stand-in bound on its unused side. */
+  private readonly geometry: GPUTexture;
+  private readonly geometryDummy: GPUTexture;
   private readonly textureHandles: ResourceHandle[] = [];
   private readonly frameWords = new Uint32Array(GI_SCREEN_ABI.frameBytes / 4);
   private readonly views = new Map<GPUTexture, GPUTextureView>();
@@ -285,7 +325,7 @@ export class GiScreen extends GiGpuOwner {
             owner: "GI V3/screen probes",
             category: "resident",
             label: resource.label,
-            bytes: capacity.outputWidth * capacity.outputHeight * (format === "rgba8unorm" ? 4 : 8)
+            bytes: capacity.outputWidth * capacity.outputHeight * (format === "rgba8unorm" ? 4 : format === "rgba32float" ? 16 : 8)
           },
           resource
         );
@@ -296,8 +336,16 @@ export class GiScreen extends GiGpuOwner {
       };
       this.reconstructed = texture("reconstruction");
       this.histories = [texture("D history 0"), texture("D history 1")];
-      this.skyVisibility = texture("sky visibility", "rgba8unorm");
+      this.skyVisibilities = [texture("sky visibility 0", "rgba8unorm"), texture("sky visibility 1", "rgba8unorm")];
       this.denoised = texture("denoise scratch");
+      this.geometry = texture("surface cache", "rgba32float");
+      this.geometryDummy = device.createTexture({
+        label: "GI V3/screen surface cache stand-in",
+        size: [1, 1],
+        format: "rgba32float",
+        usage: GPUTextureUsage.STORAGE_BINDING | GPUTextureUsage.TEXTURE_BINDING
+      });
+      textures.push(this.geometryDummy);
       this.releases.push(() => {
         for (const resource of textures) {
           resource.destroy();
@@ -338,9 +386,10 @@ export class GiScreen extends GiGpuOwner {
     return this.histories[(this.parity + 1) & 1]!;
   }
 
-  /** Sky visibility (r) for specular occlusion, written by the next encoded frame. */
+  /** Sky visibility (r) for specular occlusion, written by the next encoded frame
+   * (g GI reactivity, b unknown-brick ray share, a probe confidence). */
   get visibility(): GPUTexture {
-    return this.skyVisibility;
+    return this.skyVisibilities[(this.parity + 1) & 1]!;
   }
 
   /** Oracle/diagnostic access (COPY_SRC); frames never read these back. */
@@ -350,6 +399,16 @@ export class GiScreen extends GiGpuOwner {
 
   get frames(): number {
     return this.submittedFrames;
+  }
+
+  /** Diagnostics: rays[] slot of tile (tx, ty) traced in the frame with this serial, or -1. */
+  tracedSlot(tx: number, ty: number, serial: number): number {
+    return giScreenTracedSlot(this.capacity, serial, tx, ty);
+  }
+
+  /** Diagnostics: per-ray results in rays[]; the drawn directions follow at this offset. */
+  get tracedRays(): number {
+    return this.capacity.raysPerFrame;
   }
 
   private view(texture: GPUTexture): GPUTextureView {
@@ -373,13 +432,14 @@ export class GiScreen extends GiGpuOwner {
     for (let parity = 0; parity < 2; parity++) {
       const current = this.histories[parity]!;
       const previous = this.histories[1 - parity]!;
-      const variants: readonly (readonly [string, GPUTexture, GPUTexture])[] = [
-        ["frame", this.reconstructed, current],
-        ["reconstruct", previous, this.reconstructed],
-        ["denoise near", this.reconstructed, this.denoised],
-        ["denoise far", this.denoised, this.reconstructed]
+      // Only reconstruct writes the surface cache; every other stage reads it.
+      const variants: readonly (readonly [string, GPUTexture, GPUTexture, boolean])[] = [
+        ["frame", this.reconstructed, current, false],
+        ["reconstruct", previous, this.reconstructed, true],
+        ["denoise near", this.reconstructed, this.denoised, false],
+        ["denoise far", this.denoised, this.reconstructed, false]
       ];
-      for (const [label, read, write] of variants) {
+      for (const [label, read, write, writesGeometry] of variants) {
         groups.push(
           this.device.createBindGroup({
             label: `GI V3/screen probes ${label} ${parity}`,
@@ -393,8 +453,11 @@ export class GiScreen extends GiGpuOwner {
               { binding: B.reconstructed, resource: this.view(read) },
               { binding: B.history, resource: this.view(previous) },
               { binding: B.output, resource: this.view(write) },
-              { binding: B.visibility, resource: this.view(this.skyVisibility) },
-              { binding: B.work, resource: { buffer: this.work } }
+              { binding: B.visibility, resource: this.view(this.skyVisibilities[parity]!) },
+              { binding: B.work, resource: { buffer: this.work } },
+              { binding: B.geometry, resource: this.view(writesGeometry ? this.geometryDummy : this.geometry) },
+              { binding: B.geometryOutput, resource: this.view(writesGeometry ? this.geometry : this.geometryDummy) },
+              { binding: B.visibilityHistory, resource: this.view(this.skyVisibilities[1 - parity]!) }
             ]
           })
         );
@@ -425,7 +488,7 @@ export class GiScreen extends GiGpuOwner {
     floats.set(camera.viewProjection, 28);
     floats.set(camera.inverseViewProjection, 44);
     floats.set(previous.viewProjection, 60);
-    // reserved.x: probe history cap in traces (W6 S6).
+    // reserved.x: probe history cap in traces (W6 S6); yzw unused.
     floats.set([response ? RESPONSE_PROBE_HISTORY : GI_SCREEN_PROBE_HISTORY, 0, 0, 0], 76);
     this.phaseViewProjection ??= [0, 1, 2, 3].map(() => Float32Array.from(camera.viewProjection));
     for (let p = 0; p < 4; p++) {
@@ -465,12 +528,14 @@ export class GiScreen extends GiGpuOwner {
     const worldGroup = input.lighting.worldBindGroup;
     const captureGroup = input.lighting.captureBindGroup;
     const probes = capacity.probeColumns * capacity.probeRows;
+    const traced = capacity.traceBatches * capacity.activeColumns * capacity.activeRows;
+    const rays = capacity.raysPerFrame;
     const counts: Record<GiScreenStage, readonly [number, number]> = {
-      probe_setup: [Math.ceil((capacity.activeColumns * capacity.activeRows) / 64), 1],
-      screen_march: [Math.ceil(capacity.raysPerFrame / 64), 1],
-      world_resolve: [Math.ceil(capacity.raysPerFrame / 64), 1],
-      hit_resolve: [Math.ceil(capacity.raysPerFrame / 64), 1],
-      project: [Math.ceil((capacity.activeColumns * capacity.activeRows) / 64), 1],
+      probe_setup: [Math.ceil(traced / 64), 1],
+      screen_march: [Math.ceil(rays / 64), 1],
+      world_resolve: [Math.ceil(rays / 64), 1],
+      hit_resolve: [Math.ceil(rays / 64), 1],
+      project: [Math.ceil(traced / 64), 1],
       filter_near: [Math.ceil(probes / 64), 1],
       filter_far: [Math.ceil(probes / 64), 1],
       reconstruct: [Math.ceil(capacity.outputWidth / 8), Math.ceil(capacity.outputHeight / 8)],
@@ -499,7 +564,10 @@ export class GiScreen extends GiGpuOwner {
         this.parity = parity;
         this.historyValid = true;
         this.previous = committed;
-        (this.phaseViewProjection ??= [0, 1, 2, 3].map(() => committed.viewProjection))[phase] = committed.viewProjection;
+        const phases = (this.phaseViewProjection ??= [0, 1, 2, 3].map(() => committed.viewProjection));
+        // Two trace batches (W7 B4): this frame traced phases q and q + 2.
+        phases[phase] = committed.viewProjection;
+        phases[(phase + 2) & 3] = committed.viewProjection;
         this.submittedFrames++;
       },
       aborted: () => {},
