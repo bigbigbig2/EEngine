@@ -45,6 +45,7 @@ verifies:
 - **Owner 链**：`RendererCore` → `GiRenderer`（每个 World 一个）→ 世界端 `GiWorld` / `GiVoxelWorld` / `GiWorldLighting`（每帧 4 pass）+ 每个 View 一个 `GiScreen`（每帧 11 pass）→ FrameProgram `indirect-diffuse` → `NativeSurface` Final Pixel 读取一次。`NearestDepthPyramid`（r32float，mip 1..6）由 GI 屏幕追踪和 SSSR 共用。
 - **每帧固定 15 个 dispatch**（世界 4 + 屏幕 11），与材质数、光源数无关（`gi-v3-screen` 断言）。DevTools scope：228–231 世界 schedule / direct / gather / publish；屏幕追踪 241 probe setup、232 screen march、242 world resolve、243 hit resolve；233–237 project / filter near / filter far / reconstruct / temporal；239–240 denoise near / far；238 NearestDepth。
 - **光照事件**（W6 S6）：`GiRenderer` 每帧比较太阳方向（> 5°）、太阳亮度（> 20%）和光源 / 环境 epoch；触发后 32 帧内屏幕 probe 历史上限从 8 降到 2、D 时域混合 ≥ 0.5，60 帧内世界体素混合下限 0.5。
+- **Native Surface 始终消费 D**（W6 S7）：非 bootstrap 的 Final Pixel 程序总是编译 D 和天空可见度绑定；没有 GI 生产者的帧（GI 关闭或还没就绪）绑定 1×1 中性 D，结果与不带 GI 的程序一致。运行时开关 GI 不重新编译材质程序。
 - **不阻塞帧**：冷世界准备是尾随事务（`FrameCoordinator.enqueueTransaction`），跟随下一个普通帧提交；GI 没就绪时，帧绑定 1×1 的中性 D（无支撑）。相机移动超过 2 个基础体素或静止满 30 帧时，`GiRenderer.schedule` 在本帧之后异步跑一次 pump（`world.setView` + 一批有上限的冷构建）。
 
 | 部分 | 源码入口 | 结构 |

@@ -1180,8 +1180,8 @@ function compileSceneGraph(
           { binding: 18, resource: resolveTextureView(resources.get(giVisibility)) }
         );
       } else if (material.giConsumed) {
-        // GI was switched off but this frame's committed programs still consume
-        // D (the GI-free snapshot is not live yet): neutral D keeps diffuse IBL.
+        // No GI producer this frame (GI off, or not live yet): every Final Pixel
+        // program consumes D (W6 S7); the neutral 1x1 D keeps diffuse IBL exactly.
         entries.push(...owners.surface.neutralGiEntries);
       }
       const surfaceFrame: NativeSurfaceFrame = {

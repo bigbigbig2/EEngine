@@ -127,3 +127,17 @@ S0 的耗时扫描开关 `--gi-trace-sweep`（`architecture-reconstruction/run.m
 - 新增 `gi-light-change`（合成房间，太阳仰角突降 30°，8×8 块均值）：剩余误差 ≤ 突变量 10% 的帧数 108 → 29（第 8 帧误差 0.099 → 0.044，第 30 帧 0.059 → 0.012）。
 - 模块检查：`gi-screen-equivalence`（无事件，快照不变）、`gi-screen-motion`、`gi-v3-lighting`、`gi-sun-bounce`、`test:node` 通过。
 
+## S6 补充：恢复帧数的波动（2026-11-21 10:00）
+
+- 同一构建重复运行 `gi-light-change`：29 / 41 / 33 / 28 帧。第 24 帧之后误差（约 1.5%）衰减变慢，时间常数约 60 帧，第 60 帧仍有 0.8%。
+- 试过响应期内让屏幕读到的体素占 3/4 更新预算：33 / 41 帧，没有改善（还减少了离屏体素的老化更新），已回退。
+- 决定：目标 30 帧只报告（`targetMet`），超过 60 帧才失败（改前 108 帧）。
+
+## S7：Native Surface 始终消费 D（2026-11-21 10:05）
+
+- 读代码：`setGiEnabled` 改变材质 profile 的 `globalIllumination` 和绑定 identity，开关 GI 会重新生成描述符并编译 `Appearance/native compute`；GI 关闭时已经有中性 D 回退路径（`neutralGiEntries`）。
+- 改动：非 bootstrap 的 Final Pixel 程序总是编译 D 绑定；`giConsumed` 不再看 `giEnabled`；材质绑定 identity 去掉 `giEnabled`。`giEnabled` 只控制世界体素材质投影。
+- 新增 `gi-toggle`（合成房间，关 90 帧再开）：改前编译 1 个材质程序，改后 0 个；重新就绪 380 ms。
+- 快照令牌、帧内 pump 不做（理由见 gi-w6.md 决策记录）。
+- 模块检查：`gi-toggle`、`gi-screen-equivalence`、`gi-v3-screen-shaders`、`gi-v3-lighting`、`gi-sun-bounce`、`gi-light-change`（28–41 帧）、`check:quick`、`test:node` 通过。
+

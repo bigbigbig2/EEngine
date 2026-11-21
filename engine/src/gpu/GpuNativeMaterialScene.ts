@@ -529,9 +529,10 @@ export class GpuNativeMaterialScene {
     }
   }
 
-  /** GI D consumption and the world voxel material projection (base colour,
-   * coverage, emissive, normal) share the native candidate/commit boundary.
-   * Disabled scenes build no GI projection. */
+  /** The world voxel material projection (base colour, coverage, emissive,
+   * normal) follows the native candidate/commit boundary; disabled scenes build no
+   * GI projection. Final Pixel programs consume D independently of this switch
+   * (W6 S7), so toggling GI never changes a Native Surface program. */
   setGiEnabled(enabled: boolean): void {
     if (this.prepared !== null || this.stopped) {
       throw new Error("GI material demand changes require a live frame boundary");
@@ -542,10 +543,12 @@ export class GpuNativeMaterialScene {
     }
   }
 
-  /** This frame's Final Pixel programs consume FrameProgram `indirect-diffuse`. */
+  /** This frame's Final Pixel programs consume FrameProgram `indirect-diffuse`
+   * (every non-bootstrap program, W6 S7; without a GI producer the frame binds a
+   * neutral 1x1 D, on which Native keeps diffuse IBL exactly). */
   get giConsumed(): boolean {
     const snapshot = this.prepared ?? this.candidate ?? this.active;
-    return snapshot !== null && !snapshot.bootstrap && snapshot.giEnabled;
+    return snapshot !== null && !snapshot.bootstrap;
   }
 
   /** The committed full (non-bootstrap) snapshot publishes the GI projection. */
@@ -1180,7 +1183,8 @@ export class GpuNativeMaterialScene {
         unlit: this.materialProfiles[index]!.unlit,
         reactive: true,
         finalPixel: true,
-        globalIllumination: this.giEnabled && !bootstrap,
+        // Always compiled outside bootstrap (W6 S7): GI on/off only swaps D.
+        globalIllumination: !bootstrap,
         localLights: this.localLights,
         vsmFilter: this.vsmFilter,
         ambientOcclusion: bootstrap ? "off" : this.ambientOcclusion,
@@ -1280,7 +1284,6 @@ export class GpuNativeMaterialScene {
       this.materialProfiles[index]!.unlit,
       ...(source.graph.samples.length || this.products ? [set.id, set.generation] : []),
       this.products,
-      this.giEnabled,
       ...(source.graph.samples.length ? set.textureBanks : []),
       ...(physicalProfile?.banks.flatMap((bank) => [bank.segment, bank.view]) ?? []),
       "coverage-profile",
