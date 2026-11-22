@@ -4,7 +4,6 @@ state: current
 verifies:
   files:
     - docs/design/eengine-geometry-streaming-convergence-2026-11.md
-    - engine/src/render/GeometryTraversalViewEnvelope.ts
     - engine/src/render/ViewGeometryExecution.ts
     - engine/src/gpu/ViewGeometryAbi.ts
     - engine/src/gpu/GeometryPageScheduler.ts
@@ -15,7 +14,6 @@ verifies:
     - engine/src/assets/RangeIoTransport.ts
     - engine/src/assets/codec/AssetWorkerPool.ts
     - engine/src/assets/geometry-product/GeometryForwardedIndices.ts
-    - engine/tests/unit/geometry-traversal-view-envelope.test.mjs
     - validation/labs/geometry-window-overhead/run.mjs
     - validation/labs/zorah-interaction/motion.mjs
     - validation/labs/zorah-interaction/return-check.mjs

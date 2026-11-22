@@ -5,20 +5,18 @@ import { GeometryGroupReadiness } from "../../.test-dist/gpu/GeometryGroupReadin
 import { geometryTraversalPlan } from "../../.test-dist/render/GeometryTraversalPlan.js";
 import { GeometryTraversalPlanPages } from "../../.test-dist/render/GeometryTraversalPlanPages.js";
 
-function fixture(count = 65) {
-  const { descriptor } = triangleProductFixture();
+function fixture(count = 65, factory = triangleProductFixture) {
+  const { descriptor } = factory();
   const readiness = new GeometryGroupReadiness(descriptor);
   readiness.plan([0], []).commit();
   const asset = { descriptor, asset: 0, hierarchyRelocation: 0, bounds: readiness.traversal };
   const inputs = Array.from({ length: count }, (_, instance) => ({ instance, geometry: 0, asset }));
-  return { inputs, readiness, asset };
+  return { inputs, readiness, asset, descriptor };
 }
 
-function emitted(pages) {
+function emitted(pages, nodeCapacity = 16) {
   const seeds = [];
   for (const batch of pages.batches) {
-    const page = pages.pages.find((page) => batch.first >= page.offset / 4 &&
-      batch.first < (page.offset + page.words) / 4);
     // A merged batch can cross adjacent pages, so collect by global offsets.
     for (let index = batch.first; index < batch.first + batch.count; index++) {
       const owner = pages.pages.find((value) => index >= value.offset / 4 &&
@@ -27,57 +25,59 @@ function emitted(pages) {
       const local = index * 4 - owner.offset;
       seeds.push(...owner.plan.seeds.subarray(local, local + 4));
     }
-    assert(page);
-    assert(batch.nodeBound <= 16);
-    assert(batch.upperBound <= 128);
+    assert(batch.nodeBound <= nodeCapacity, "a batch's roots fit one node queue wave");
+    assert(batch.count <= nodeCapacity);
+    assert(batch.upperBound <= 128, "the reported static bound is clipped to the ref capacity");
   }
   return Uint32Array.from(seeds);
 }
 
-test("paged plans preserve every complete seed and exact queue credit across incremental proofs", () => {
+test("root-seed plans emit every admitted root once, batched only by node queue capacity", () => {
+  const { inputs, descriptor } = fixture(65);
+  const plan = geometryTraversalPlan(inputs, 128, 16);
+  const roots = descriptor.rootNodeIds.length;
+  assert.equal(plan.seeds.length / 4, 65 * roots);
+  assert.equal(plan.nodeBound, 65 * roots);
+  assert.equal(plan.batches.reduce((sum, batch) => sum + batch.count, 0), 65 * roots);
+  assert(plan.batches.every((batch) => batch.nodeBound <= 16 && batch.maxDepth >= 1));
+  // No camera, residency or certificate input: the same instances always
+  // produce the same seeds, and the GPU decides visibility and overflow.
+  assert.deepEqual(geometryTraversalPlan(inputs, 128, 16), plan);
+  assert.throws(() => geometryTraversalPlan(inputs, 64, 16), RangeError);
+});
+
+test("paged plans rebuild only invalidated pages and match the whole-world plan", () => {
   const { inputs } = fixture();
   const pages = new GeometryTraversalPlanPages(inputs, 128, 16, 8);
   assert(pages.update());
   assert.deepEqual(emitted(pages), geometryTraversalPlan(inputs, 128, 16).seeds);
   const untouched = pages.pages[5].plan;
   const storage = pages.pages[0].plan.seeds.buffer;
-  inputs[2].certificate = { nodes: new Map([[0, [0, 1]]]), revision: 1 };
+  inputs[2].roleExcluded = true;
   pages.invalidateInput(2);
   assert(pages.update());
   assert.deepEqual(pages.uploads, [pages.pages[0]]);
   assert.equal(pages.pages[5].plan, untouched);
   assert.equal(pages.pages[0].plan.seeds.buffer, storage);
-  let expected = geometryTraversalPlan(inputs, 128, 16);
+  const expected = geometryTraversalPlan(inputs, 128, 16);
   assert.deepEqual(emitted(pages), expected.seeds);
-  assert.equal(pages.clusterBound, expected.clusterBound);
   assert.equal(pages.nodeBound, expected.nodeBound);
+  assert.equal(pages.clusterBound, expected.clusterBound);
   assert(!pages.update());
   assert.equal(pages.uploads.length, 0);
-  // A new view or aborted submission must not retain a previous zero credit.
-  inputs[2].certificate = undefined;
-  pages.invalidateAll();
-  assert(pages.update());
-  expected = geometryTraversalPlan(inputs, 128, 16);
-  assert.deepEqual(emitted(pages), expected.seeds);
-  assert.equal(pages.clusterBound, 65);
 });
 
-test("readiness revisions invalidate all referencing pages without scanning membership again", () => {
+test("residency revisions change neither seeds nor batches", () => {
   const { inputs, readiness } = fixture(33);
   const pages = new GeometryTraversalPlanPages(inputs, 128, 16, 8);
   pages.update();
-  assert(!pages.boundsChanged());
+  const batches = pages.batches;
   readiness.plan([], [0], () => true).commit();
-  assert(pages.boundsChanged());
-  pages.update();
-  let expected = geometryTraversalPlan(inputs, 128, 16);
-  assert.deepEqual(emitted(pages), expected.seeds);
-  assert.equal(pages.clusterBound, expected.clusterBound);
+  assert.equal(pages.update(), false, "a readiness revision is not a plan change");
+  assert.equal(pages.batches, batches);
   readiness.plan([0], []).commit();
-  pages.update();
-  expected = geometryTraversalPlan(inputs, 128, 16);
-  assert.deepEqual(emitted(pages), expected.seeds);
-  assert.equal(pages.clusterBound, 33);
+  assert.equal(pages.update(), false);
+  assert.deepEqual(emitted(pages), geometryTraversalPlan(inputs, 128, 16).seeds);
 });
 
 test("empty worlds and independent page workspaces retain no stale seed ranges", () => {
@@ -88,7 +88,7 @@ test("empty worlds and independent page workspaces retain no stale seed ranges",
   const pages = new GeometryTraversalPlanPages(inputs, 128, 16, 4);
   pages.update();
   const last = pages.pages[2].plan.seeds.slice();
-  inputs[0].certifiedEmpty = true;
+  inputs[0].roleExcluded = true;
   pages.invalidateInput(0);
   pages.update();
   assert.deepEqual(pages.pages[2].plan.seeds, last);
@@ -97,45 +97,35 @@ test("empty worlds and independent page workspaces retain no stale seed ranges",
 });
 
 test("page growth relocates and reuploads later seeds, while holes never become GPU work", () => {
-  const first = fixture(4);
-  const middle = fixture(4);
-  const last = fixture(4);
-  middle.readiness.plan([], [0], () => true).commit();
-  // A real retired root keeps its demand seed. Use an explicit synthetic
-  // zero queue bound here to exercise relocation and reserved storage gaps.
-  middle.asset.bounds.queueNodes[0] = 0;
-  middle.asset.bounds.revision++;
-  const inputs = [...first.inputs, ...middle.inputs, ...last.inputs].map((input, index) => ({
-    ...input, instance: index
-  }));
+  const { inputs } = fixture(12);
+  for (let index = 4; index < 8; index++) inputs[index].roleExcluded = true;
   const pages = new GeometryTraversalPlanPages(inputs, 128, 16, 4);
   pages.update();
   const oldOffset = pages.pages[2].offset;
   assert.deepEqual(emitted(pages), geometryTraversalPlan(inputs, 128, 16).seeds);
-  middle.readiness.plan([0], []).commit();
+  for (let index = 4; index < 8; index++) {
+    inputs[index].roleExcluded = false;
+    pages.invalidateInput(index);
+  }
   pages.update();
   assert(pages.layoutChanged);
   assert(pages.pages[2].offset > oldOffset);
   assert.equal(pages.uploads.length, 3);
   assert.deepEqual(emitted(pages), geometryTraversalPlan(inputs, 128, 16).seeds);
-  middle.readiness.plan([], [0], () => true).commit();
-  middle.asset.bounds.queueNodes[0] = 0;
-  middle.asset.bounds.revision++;
+  for (let index = 4; index < 8; index++) {
+    inputs[index].roleExcluded = true;
+    pages.invalidateInput(index);
+  }
   pages.update();
   assert(!pages.layoutChanged);
   assert.equal(pages.uploads.length, 1);
   assert.equal(pages.pages[1].plan.seeds.length, 0);
-  assert.deepEqual(emitted(pages), geometryTraversalPlan(inputs, 128, 16).seeds);
   assert.deepEqual(Array.from(emitted(pages)).filter((_, index) => index % 4 === 0),
     [0, 1, 2, 3, 8, 9, 10, 11]);
 });
 
-test("oversize forests split inside a page without losing or duplicating spatial group coverage", () => {
-  const { descriptor } = deepProductFixture(20);
-  const readiness = new GeometryGroupReadiness(descriptor);
-  readiness.plan([0], []).commit();
-  const asset = { descriptor, asset: 0, hierarchyRelocation: 0, bounds: readiness.traversal };
-  const inputs = Array.from({ length: 9 }, (_, instance) => ({ instance, geometry: 0, asset }));
+test("deep forests keep whole roots: every spatial leaf is reachable exactly once", () => {
+  const { inputs, descriptor } = fixture(9, () => deepProductFixture(20));
   const pages = new GeometryTraversalPlanPages(inputs, 128, 16, 4);
   pages.update();
   const seeds = emitted(pages);
@@ -159,7 +149,4 @@ test("oversize forests split inside a page without losing or duplicating spatial
     }
   }
   assert.equal(leaves.size, 9 * 21);
-  for (let instance = 0; instance < 9; instance++) {
-    for (let group = 0; group < 21; group++) assert(leaves.has(`${instance}/${group}`));
-  }
 });

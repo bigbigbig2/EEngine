@@ -1554,9 +1554,10 @@ export class Renderer {
   packed_visibility_motion_sse_scale = 2;
   packed_visibility_motion_hold_ms = 250;
   /**
-   * SSE multiplier that grows while the main-view packet keeps overflowing its
-   * triangle payload and decays once it stops (review 10.19). Overflow drops
-   * surviving triangles for that frame; a coarser next frame restores headroom.
+   * SSE multiplier that grows while the main view keeps overflowing its packet
+   * triangle payload or traversal queues, and decays once it stops (review
+   * 10.19, 10.20). Overflow drops work for that frame; a coarser next frame
+   * restores headroom.
    */
   packed_visibility_overflow_sse_max = 8;
   private _geometryOverflowScale = 1;

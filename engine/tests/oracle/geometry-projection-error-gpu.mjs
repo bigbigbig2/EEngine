@@ -4,7 +4,6 @@ import {
   packHierarchyViewUniform,
   HIERARCHICAL_VIEW_OFFSETS
 } from "../../.test-dist/render/GeometryViewUniform.js";
-import { geometryTraversalFrustumCertificate } from "../../.test-dist/render/GeometryTraversalFrustum.js";
 import {
   GPU_INSTANCE_RECORD_STRIDE,
   GPU_INSTANCE_RECORD_OFFSETS
@@ -116,66 +115,12 @@ export async function runGeometryProjectionErrorGpuOracle(device) {
     }
     assert.ok(radialFailures > 1000, "negative control must expose the off-axis radial underestimate");
     assert.ok(bounds[3] > 1e30, "near/w crossing must force refinement");
-    const hierarchy = new DataView(new ArrayBuffer(48)),
-      assets = new DataView(new ArrayBuffer(128));
-    assets.setUint32(76, 1, true);
-    hierarchy.setUint32(44, 1, true);
-    for (let axis = 0; axis < 3; axis++) {
-      hierarchy.setFloat32(16 + axis * 4, -1, true);
-      hierarchy.setFloat32(28 + axis * 4, 1, true);
-    }
-    const affine = new DataView(new ArrayBuffer(GPU_INSTANCE_RECORD_STRIDE));
-    for (const index of [0, 5, 10])
-      affine.setFloat32(GPU_INSTANCE_RECORD_OFFSETS.current_affine + index * 4, 1, true);
-    const descriptor = {
-      hierarchyNodes: new Uint8Array(hierarchy.buffer),
-      assetRecords: new Uint8Array(assets.buffer),
-      rootNodeIds: new Uint32Array([0])
-    };
-    const asset = {
-      descriptor,
-      asset: 0,
-      bounds: { counts: new Float64Array([1]), queueNodes: new Uint32Array([1]) }
-    };
-    const capacityView = {
-      kind: "perspective",
-      viewportHeight: height,
-      nearPlane: 0.02,
-      frustumPlanes: Array.from({ length: 6 }, () => [0, 0, 0, 1])
-    };
-    let creditChecks = 0,
-      optionalProofs = 0;
-    for (let index = 0; index < cases.length; index++) {
-      cases[index].forEach((value, lane) => hierarchy.setFloat32(lane * 4, value, true));
-      hierarchy.setFloat32(40, 0.02, true);
-      for (const factor of [0.5, 0.99, 1, 1.01, 2]) {
-        const sse = Math.fround(Math.min(1e30, bounds[index] * factor));
-        const proof = geometryTraversalFrustumCertificate(
-          asset,
-          affine,
-          0,
-          capacityView,
-          { remaining: 1 },
-          { matrix: projection, width, sse }
-        );
-        const empty = proof?.nodes.get(0)?.[0] === 0;
-        assert.ok(
-          !empty || bounds[index] <= sse,
-          `CPU capacity erased a live GPU node: ${bounds[index]} > ${sse}`
-        );
-        optionalProofs += Number(empty);
-        creditChecks++;
-      }
-    }
-    assert.ok(optionalProofs > 100, "certificate should save actual optional credit");
     return {
       samples,
       bounds,
       radialFailures,
-      creditChecks,
-      optionalProofs,
       viewport: [width, height],
-      source: "production hierarchy_lod WGSL + independent CPU capacity producer"
+      source: "production hierarchy_lod WGSL"
     };
   } finally {
     for (const resource of resources) resource.destroy();

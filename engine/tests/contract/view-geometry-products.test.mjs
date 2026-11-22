@@ -43,7 +43,7 @@ test("ABI5 retains full instance identity and resident identity independently of
   assert.throws(() => encodeVisibilityKey(0, 1, 128), RangeError);
 });
 
-test("effective capacity includes the candidate map, restores on abort and never drops the tail batch", () => {
+test("effective capacity includes the candidate map, restores on abort and keeps every seed in one batch", () => {
   const { descriptor } = triangleProductFixture();
   const readiness = new GeometryGroupReadiness(descriptor);
   assert.equal(readiness.traversal.counts[0], 0);
@@ -60,16 +60,17 @@ test("effective capacity includes the candidate map, restores on abort and never
     128
   );
   assert.equal(plan.clusterBound, 130);
+  // The ref queue no longer splits batches: the GPU counts actual refs and a
+  // full queue drops and reports the tail instead of the CPU pre-splitting.
   assert.deepEqual(
     plan.batches.map((batch) => batch.upperBound),
-    [128, 2]
+    [128]
   );
   assert.deepEqual(
     Array.from({ length: 130 }, (_, i) => plan.seeds[i * 4]),
     Array.from({ length: 130 }, (_, i) => i)
   );
 });
-
 test("missing ancestor blocks fine readiness and retirement preserves the terminal cut", async () => {
   const { descriptor } = await streamingProductFixture(3);
   const readiness = new GeometryGroupReadiness(descriptor);
@@ -193,7 +194,7 @@ test("all execution bins partition one packet and optional topology has a separa
   assert.equal(viewGeometryCapacity(16384, 100, false).payloadBytes, native.payloadBytes);
 });
 
-test("conservative multi-billion triangle certificates split complete queues without a diagnostic u32 veto", () => {
+test("root seeds split by node queue capacity and wide counters keep their carry", () => {
   const { descriptor: base } = triangleProductFixture();
   const assetRecords = base.assetRecords.slice();
   const roots = 2;
@@ -202,71 +203,22 @@ test("conservative multi-billion triangle certificates split complete queues wit
   const hierarchyNodes = new Uint8Array(roots * 48);
   for (let root = 0; root < roots; root++) new DataView(hierarchyNodes.buffer).setUint32(root * 48 + 44, 1, true);
   const descriptor = { ...base, assetRecords, hierarchyNodes, rootNodeIds: new Uint32Array([0, 1]) };
-  const perInstance = 900000;
-  const bounds = { counts: new Float64Array([perInstance / 2, perInstance / 2]), queueNodes: new Uint32Array([1, 1]), assetCutBounds: new Float64Array([perInstance]), revision: 1 };
+  const bounds = { counts: new Float64Array([1, 1]), queueNodes: new Uint32Array([1, 1]), revision: 1 };
   const asset = { descriptor, bounds, asset: 0, hierarchyRelocation: 0 };
   const inputs = Array.from({ length: 64 }, (_, instance) => ({ instance, geometry: 0, asset }));
-  const plan = geometryTraversalPlan(inputs, 1048576);
-  assert.equal(plan.clusterBound, 64 * perInstance);
-  assert.ok(plan.clusterBound * 128 > 2 ** 32);
+  const plan = geometryTraversalPlan(inputs, 1048576, 16);
   assert.equal(plan.seeds.length / 4, 64 * roots);
-  assert.equal(plan.batches.reduce((n, b) => n + b.upperBound, 0), plan.clusterBound);
-  assert.ok(plan.batches.every(b => b.upperBound <= 1048576));
+  assert.equal(plan.batches.length, 8);
+  assert.ok(plan.batches.every((batch) => batch.count === 16 && batch.nodeBound === 16));
+  assert.throws(() => geometryTraversalPlan(inputs, 1048576, 1), RangeError);
   const bytes = new ArrayBuffer(VIEW_GEOMETRY_CONTROL_BYTES), view = new DataView(bytes);
   const expected = 2 ** 32 + 987;
   view.setUint32(VIEW_GEOMETRY_CONTROL_OFFSETS.emittedTriangles, 987, true);
   view.setUint32(VIEW_GEOMETRY_CONTROL_HIGH_OFFSETS.emittedTriangles, 1, true);
   view.setUint32(VIEW_GEOMETRY_CONTROL_OFFSETS.status, 8, true);
+  view.setUint32(VIEW_GEOMETRY_CONTROL_OFFSETS.traversalDropped, 5, true);
   const snapshot = viewGeometryControlSnapshot(bytes);
   assert.equal(snapshot.emittedTriangles, expected);
   assert.equal(snapshot.status, 8, "failure status is never truncated or mixed with diagnostic carry");
-});
-
-test("control queues split a branching forest independently of packet scratch and retain every leaf", () => {
-  const { descriptor: base } = triangleProductFixture();
-  const hierarchyNodes = new Uint8Array(63 * 48);
-  const data = new DataView(hierarchyNodes.buffer);
-  const counts = new Float64Array(63);
-  for (let node = 62; node >= 0; node--) {
-    if (node >= 31) {
-      data.setUint32(node * 48 + 44, 1 | ((node - 31) << 1), true);
-      counts[node] = 1;
-    } else {
-      data.setUint32(node * 48 + 44, ((node * 2 + 1) << 1) | (2 << 28), true);
-      counts[node] = counts[node * 2 + 1] + counts[node * 2 + 2];
-    }
-  }
-  const descriptor = { ...base, hierarchyNodes, groupDirectory: new Uint8Array(32 * 16) };
-  const queueNodes = new Uint32Array(63);
-  for (let node = 62; node >= 0; node--) {
-    queueNodes[node] = node >= 31 ? 1 : 1 + queueNodes[node * 2 + 1] + queueNodes[node * 2 + 2];
-  }
-  const bounds = { counts, queueNodes, revision: 1 };
-  const asset = { descriptor, bounds, asset: 0, hierarchyRelocation: 7 };
-  const members = Array.from({ length: 130 }, (_, instance) => ({ instance, geometry: 0, asset }));
-  const plan = geometryTraversalPlan(members, 131072, 16);
-  assert.equal(plan.clusterBound, 130 * 32);
-  const leaves = new Set();
-  const visit = (instance, node) => {
-    if (node >= 31) {
-      const key = `${instance}/${node}`;
-      assert.equal(leaves.has(key), false, "seed subtrees must be disjoint");
-      leaves.add(key);
-    } else {
-      visit(instance, node * 2 + 1);
-      visit(instance, node * 2 + 2);
-    }
-  };
-  for (let index = 0; index < plan.seeds.length; index += 4)
-    visit(plan.seeds[index], plan.seeds[index + 2] - 7);
-  assert.equal(leaves.size, 130 * 32);
-  for (const batch of plan.batches) {
-    assert.ok(batch.nodeBound <= 16);
-    assert.equal(batch.maxDepth, 4);
-  }
-  counts.fill(0);
-  bounds.revision++;
-  const missing = geometryTraversalPlan(members, 131072, 16);
-  assert.equal(missing.clusterBound, 0);
-  assert.equal(missing.nodeBound, plan.nodeBound, "missing pages cannot erase demand traversal");
+  assert.equal(snapshot.traversalDropped, 5);
 });

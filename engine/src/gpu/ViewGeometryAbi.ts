@@ -8,7 +8,7 @@ export const DEFAULT_VIEW_GEOMETRY_OWNER_MAX_BYTES = 1024 * 1024 ** 2;
 export const VIEW_CLUSTER_REF_BYTES = 8;
 // Control/queue addresses remain u32. Vertex/triangle diagnostics use carry
 // words so a conservative full-scene bound cannot reject otherwise legal work.
-export const VIEW_GEOMETRY_CONTROL_BYTES = 88;
+export const VIEW_GEOMETRY_CONTROL_BYTES = 96;
 export const VIEW_GEOMETRY_CONTROL_HIGH_OFFSETS = Object.freeze({
   transformedVertices: 64,
   emittedVertices: 68,
@@ -39,7 +39,11 @@ export const VIEW_GEOMETRY_CONTROL_OFFSETS = Object.freeze({
   // Triangles a full packet could not hold, and bins whose reservation was
   // scaled down. Nonzero is degraded output, not a failed frame.
   packetDroppedTriangles: 80,
-  packetScaledBins: 84
+  packetScaledBins: 84,
+  // Traversal work a full node/group/ref queue could not hold (review 10.20),
+  // and the largest single wave seen. Nonzero drops are degraded output.
+  traversalDropped: 88,
+  traversalPeakWave: 92
 });
 export type ViewGeometryControlSnapshot = Readonly<
   Record<keyof typeof VIEW_GEOMETRY_CONTROL_OFFSETS, number>
@@ -102,6 +106,8 @@ struct ViewGeometryControl {
   selected_vertices_high: atomic<u32>,
   packet_dropped_triangles: atomic<u32>,
   packet_scaled_bins: atomic<u32>,
+  traversal_dropped: atomic<u32>,
+  traversal_peak_wave: atomic<u32>,
 }
 struct ViewClusterQueue {
   control: ViewGeometryControl,
@@ -114,6 +120,7 @@ struct ViewGeometryControlRead {
   predicted_clusters: u32, current_cluster_tests: u32, reject_pressure: u32, selected_vertices: u32,
   transformed_vertices_high: u32, emitted_vertices_high: u32, emitted_triangles_high: u32, selected_vertices_high: u32,
   packet_dropped_triangles: u32, packet_scaled_bins: u32,
+  traversal_dropped: u32, traversal_peak_wave: u32,
 }
 struct ViewClusterQueueRead {
   control: ViewGeometryControlRead,

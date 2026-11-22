@@ -24,20 +24,7 @@ import {
   geometryTraversalTriangleUpperBound
 } from "./GeometryTraversalPlan.js";
 import { GeometryTraversalPlanPages } from "./GeometryTraversalPlanPages.js";
-import {
-  GEOMETRY_INSTANCE_BOX_WORDS,
-  GeometryTraversalViewEnvelope,
-  GeometryViewMotion,
-  geometryInstanceBoxOutside,
-  geometryViewEnvelopeCounters,
-  writeGeometryInstanceBox
-} from "./GeometryTraversalViewEnvelope.js";
 import { packHierarchyViewUniform, HIERARCHICAL_VIEW_OFFSETS } from "./GeometryViewUniform.js";
-import {
-  GeometryTraversalCertificateBuilder,
-  GeometryTraversalCertificateView,
-  type GeometryFrustumCertificate
-} from "./GeometryTraversalFrustum.js";
 import {
   viewGeometryCapacity,
   VIEW_GEOMETRY_CONTROL_BYTES,
@@ -162,7 +149,8 @@ function pipelinePack(graphics: GraphicsContext): PipelinePack {
     "select_nodes",
     "advance_wave",
     "select_groups",
-    "finish_traversal"
+    "finish_traversal",
+    "finish_groups"
   ].map((entry) => {
     const layouts = [selectionLayout, hzbLayout];
     if (entry === "begin_packet_selection" || entry === "advance_wave") {
@@ -264,34 +252,12 @@ export class ViewGeometryExecution {
     ordinal: number;
     asset: GeometryTraversalAsset;
     roleExcluded?: boolean;
-    certifiedEmpty?: boolean;
-    certificate?: GeometryFrustumCertificate;
   }>;
-  // The affine/plane arrays and traversal stacks are sequential CPU scratch,
-  // not instance state. Only immutable nonempty proof results belong to rows.
-  readonly #certificateBuilders = new Map<GeometryTraversalAsset, GeometryTraversalCertificateBuilder>();
-  readonly #certificatePlanes = new Float64Array(24).fill(NaN);
-  readonly #certificateProjection = new Float64Array(21).fill(NaN);
-  #certificateRevision = -1;
-  #certificateRequiredFlags = -1;
-  #certificateExcludedFlags = -1;
-  #certificateRefinement = 0;
-  /** Moving-view envelope for the all-LOD instance proofs; undefined forces a rebuild. */
-  #envelope: GeometryTraversalViewEnvelope | undefined = undefined;
-  /**
-   * Which capacity proof the refinement cursor is producing.
-   * "envelope": frustum-only, against the moving-view envelope planes. Valid
-   *   for every camera inside the envelope, so it survives ordinary motion.
-   * "exact": frustum and LOD metric for the current frozen view; tighter, but
-   *   dropped on any camera change (the envelope proof is rebuilt then).
-   */
-  #certificateMode: "envelope" | "exact" = "exact";
-  readonly #envelopeCertificates = new WeakSet<object>();
-  /** Camera motion that sizes the next envelope (review 10.17 P1). */
-  readonly #motion = new GeometryViewMotion();
-  /** World oriented box of each plan input's all-LOD render envelope,
-   * GEOMETRY_INSTANCE_BOX_WORDS per input. Rebuilt when instance records change. */
-  #instanceBoxes = new Float64Array(0);
+  // Instance role membership is recomputed only when the GPU scene or the
+  // role's required/excluded flags change (review 10.20: no camera proof).
+  #rolesRevision = -1;
+  #rolesRequiredFlags = -1;
+  #rolesExcludedFlags = -1;
   readonly #nodeCapacity: number;
   readonly #directRefs: boolean;
   readonly #ownsInstances: boolean;
@@ -604,225 +570,52 @@ export class ViewGeometryExecution {
     const view = frame?.hierarchyView;
     const device = this.graphics.device;
     const product = this.runtime.virtualGeometry!;
-    const boundsChanged = this.plan.boundsChanged();
     if (view) {
-      this.#motion.observe(view, performance.now());
       const revision = this.graphics.gpu_scene.queryBindings(command).mutationSerial;
       const requiredFlags = (frame!.requiredFlags ?? 0) >>> 0;
       const excludedFlags = (frame!.excludedFlags ?? GPU_INSTANCE_FLAGS.Transparent) >>> 0;
-      const flagsChanged =
-        revision !== this.#certificateRevision ||
-        requiredFlags !== this.#certificateRequiredFlags ||
-        excludedFlags !== this.#certificateExcludedFlags;
-      let exactChanged = false;
-      for (let plane = 0; plane < 6; plane++) {
-        for (let lane = 0; lane < 4; lane++) {
-          const index = plane * 4 + lane,
-            value = view.frustumPlanes[plane]![lane]!;
-          exactChanged ||= this.#certificatePlanes[index] !== value;
-          this.#certificatePlanes[index] = value;
-        }
-      }
-      this.#certificateRevision = revision;
-      this.#certificateRequiredFlags = requiredFlags;
-      this.#certificateExcludedFlags = excludedFlags;
-      for (let i = 0; i < 21; i++) {
-        const value =
-          i < 16
-            ? (frame?.worldToClipMatrix?.[i] ?? NaN)
-            : i === 16
-              ? frame!.viewportWidth
-              : i === 17
-                ? view.viewportHeight
-                : i === 18
-                  ? frame!.sse
-                  : i === 19
-                    ? view.kind === "orthographic"
-                      ? view.verticalWorldSize
-                      : view.nearPlane
-                    : Number(view.kind === "orthographic");
-        exactChanged ||= !Object.is(this.#certificateProjection[i], value);
-        this.#certificateProjection[i] = value;
-      }
-      // The all-LOD instance proof uses each asset's cached render envelope,
-      // which a bounds revision does not change. Bounds revisions only stale
-      // exact certificates and dirty their own plan pages in plan.update().
-      const envelopeValid = !flagsChanged && this.#envelope !== undefined && this.#envelope.contains(view);
-      if (!envelopeValid) {
+      if (
+        revision !== this.#rolesRevision ||
+        requiredFlags !== this.#rolesRequiredFlags ||
+        excludedFlags !== this.#rolesExcludedFlags
+      ) {
+        // Batches depend only on which instances take part in this role; the
+        // GPU frustum/LOD predicates decide visibility and capacity overflow.
         const records = this.graphics.gpu_scene.geometryTraversalRecords(this.runtime.instanceHandle);
-        // Re-prove every instance's all-LOD bounds against a view envelope
-        // that also contains every nearby camera (GeometryTraversalViewEnvelope),
-        // so ordinary motion inside it needs no proof and no plan rebuild.
-        // Orthographic or degenerate views get no envelope and are proven
-        // exactly every time they change, as before. Only inputs whose result
-        // changed, or that held an exact certificate, dirty their plan page.
-        const counters = geometryViewEnvelopeCounters;
-        counters.rebuilds++;
-        if (flagsChanged) {
-          counters.rebuildsFlags++;
-        } else if (this.#envelope) {
-          counters.rebuildsOutside++;
-        } else {
-          counters.rebuildsMissing++;
-        }
-        this.#envelope = GeometryTraversalViewEnvelope.createForMotion(view, this.#motion);
-        if (this.#envelope) {
-          counters.created++;
-          counters.lastTranslation = this.#envelope.translation;
-          counters.lastRotationDegrees = (this.#envelope.rotation * 180) / Math.PI;
-          counters.lastShift = this.#envelope.originDistance(view.cameraPosition);
-        } else {
-          counters.failed++;
-        }
-        const planes = this.#envelope?.view.frustumPlanes ?? view.frustumPlanes;
-        const boxWords = this.#planInputs.length * GEOMETRY_INSTANCE_BOX_WORDS;
-        const refreshBoxes = flagsChanged || this.#instanceBoxes.length !== boxWords;
-        if (this.#instanceBoxes.length !== boxWords) {
-          this.#instanceBoxes = new Float64Array(boxWords);
-        }
-        const boxes = this.#instanceBoxes;
         for (let inputIndex = 0; inputIndex < this.#planInputs.length; inputIndex++) {
           const input = this.#planInputs[inputIndex]!;
-          if (flagsChanged || input.roleExcluded === undefined) {
-            const flags = records.getUint32(
-              input.ordinal * GPU_INSTANCE_RECORD_STRIDE + GPU_INSTANCE_RECORD_OFFSETS.flags,
-              true
-            );
-            input.roleExcluded =
-              (flags & GPU_INSTANCE_FLAGS.Active) === 0 ||
-              (flags & requiredFlags) !== requiredFlags ||
-              (flags & excludedFlags) !== 0;
-          }
-          let certifiedEmpty = true;
-          if (!input.roleExcluded) {
-            if (refreshBoxes) {
-              writeGeometryInstanceBox(boxes, inputIndex, records, input.ordinal, input.asset);
-            }
-            certifiedEmpty = geometryInstanceBoxOutside(boxes, inputIndex, planes);
-          }
-          if (certifiedEmpty !== input.certifiedEmpty || input.certificate !== undefined) {
-            this.plan.invalidateInput(inputIndex);
-          }
-          input.certifiedEmpty = certifiedEmpty;
-          input.certificate = undefined;
-        }
-        this.#certificateRefinement = 0;
-        this.#certificateMode = this.#envelope ? "envelope" : "exact";
-        command?.onAborted.addOne(() => {
-          this.#certificateRevision = -1;
-          this.#envelope = undefined;
-          this.plan.invalidateAll();
-        });
-      } else if (exactChanged || boundsChanged) {
-        // Moving inside the envelope: certifiedEmpty still holds, and so do
-        // envelope proofs. Exact certificates belong to the previous view:
-        // drop them and rebuild envelope proofs from the start.
-        for (let inputIndex = 0; inputIndex < this.#planInputs.length; inputIndex++) {
-          const input = this.#planInputs[inputIndex]!;
-          if (input.certificate !== undefined && !this.#envelopeCertificates.has(input.certificate)) {
-            input.certificate = undefined;
+          const flags = records.getUint32(
+            input.ordinal * GPU_INSTANCE_RECORD_STRIDE + GPU_INSTANCE_RECORD_OFFSETS.flags,
+            true
+          );
+          const excluded =
+            (flags & GPU_INSTANCE_FLAGS.Active) === 0 ||
+            (flags & requiredFlags) !== requiredFlags ||
+            (flags & excludedFlags) !== 0;
+          if (excluded !== input.roleExcluded) {
+            input.roleExcluded = excluded;
             this.plan.invalidateInput(inputIndex);
           }
         }
-        if (this.#certificateMode === "exact" || !this.#envelope) this.#certificateRefinement = 0;
-        this.#certificateMode = this.#envelope ? "envelope" : "exact";
+        this.#rolesRevision = revision;
+        this.#rolesRequiredFlags = requiredFlags;
+        this.#rolesExcludedFlags = excludedFlags;
         command?.onAborted.addOne(() => {
-          this.#certificateRevision = -1;
-          this.#envelope = undefined;
-          this.plan.invalidateAll();
-        });
-      }
-      const viewStable = envelopeValid && !exactChanged && !boundsChanged;
-      if (
-        this.#certificateMode === "envelope" &&
-        this.#envelope &&
-        this.#certificateRefinement >= this.#planInputs.length &&
-        viewStable
-      ) {
-        // Envelope proofs are complete and the view has settled: tighten them
-        // with exact proofs (frustum + LOD metric) for this frozen view.
-        this.#certificateMode = "exact";
-        this.#certificateRefinement = 0;
-      }
-      if (
-        this.#certificateRefinement < this.#planInputs.length &&
-        (this.#certificateMode === "envelope" ? this.#envelope !== undefined : viewStable || !this.#envelope)
-      ) {
-        // The optional capacity proof finishes over several ordinary frames.
-        // No current-frame readback or selected cut is used. Envelope proofs
-        // hold for every camera inside the envelope; exact proofs are built
-        // only for a stable view and dropped above on any change.
-        const envelopeMode = this.#certificateMode === "envelope";
-        // A 4x budget for envelope proofs completed 7-10 proofs per 6 s of
-        // motion instead of about 1, but added about 4 ms of render() CPU per
-        // frame and lowered walking FPS (review 10.18), so both modes share it.
-        const proofBudget = 16384;
-        const budget = { remaining: proofBudget };
-        const records = this.graphics.gpu_scene.geometryTraversalRecords(this.runtime.instanceHandle);
-        // Transparent traversal ignores SSE, including zero-error groups. Its
-        // capacity proof may reject frustum bounds but never a metric branch.
-        // The envelope view has widened planes and no LOD metric: a metric
-        // proof at one eye position does not hold for nearby cameras.
-        const certificateView = envelopeMode
-          ? new GeometryTraversalCertificateView(this.#envelope!.view)
-          : new GeometryTraversalCertificateView(
-              view,
-              this.role === "opaque" && frame?.worldToClipMatrix
-                ? { matrix: frame.worldToClipMatrix, width: frame.viewportWidth, sse: frame.sse }
-                : undefined
-            );
-        let remainingInstances = proofBudget;
-        while (this.#certificateRefinement < this.#planInputs.length && budget.remaining > 0 && remainingInstances-- > 0) {
-          const inputIndex = this.#certificateRefinement++;
-          const input = this.#planInputs[inputIndex]!;
-          if (input.roleExcluded || input.certifiedEmpty) continue;
-          const proof = this.certificateBuilder(input.asset);
-          proof.prepare(records, input.ordinal, certificateView);
-          const candidate = proof.prove(budget, 4096);
-          // A proof identical to the admitted conservative bounds changes no
-          // seed or queue credit. Keep the previous immutable result when its
-          // values match; do not allocate a Map/pair set merely for a revision.
-          let useful = false;
-          if (candidate) {
-            for (const [node, pair] of candidate.nodes) {
-              if (pair[0] !== input.asset.bounds.counts[node] || pair[1] !== input.asset.bounds.queueNodes[node]) {
-                useful = true;
-                break;
-              }
-            }
-          }
-          const previous = input.certificate;
-          let equal = useful ? previous?.nodes.size === candidate!.nodes.size : previous === undefined;
-          if (equal && useful) {
-            for (const [node, pair] of candidate!.nodes) {
-              const retained = previous!.nodes.get(node);
-              if (!retained || retained[0] !== pair[0] || retained[1] !== pair[1]) {
-                equal = false;
-                break;
-              }
-            }
-          }
-          if (!equal) {
-            input.certificate = useful ? proof.snapshot() : undefined;
-            if (input.certificate && envelopeMode) this.#envelopeCertificates.add(input.certificate);
-            this.plan.invalidateInput(inputIndex);
-          }
-        }
-        if (this.#certificateRefinement >= this.#planInputs.length) {
-          if (envelopeMode) {
-            geometryViewEnvelopeCounters.envelopeProofsCompleted++;
-          } else {
-            geometryViewEnvelopeCounters.exactProofsCompleted++;
-          }
-        }
-        command?.onAborted.addOne(() => {
-          this.#certificateRevision = -1;
-          this.#envelope = undefined;
+          this.#rolesRevision = -1;
           this.plan.invalidateAll();
         });
       }
     }
-    if (!this.plan.update() && this.#settings) {
+    // Seeds change only with the world or role; the demand frontier changes
+    // with every residency revision and must still be republished then.
+    let frontierStale = false;
+    for (const asset of this.plan.bounds) {
+      if (this.#boundsRevisions.get(asset.bounds) !== asset.bounds.revision) {
+        frontierStale = true;
+        break;
+      }
+    }
+    if (!this.plan.update() && this.#settings && !frontierStale) {
       return;
     }
     const replace = (
@@ -911,13 +704,14 @@ export class ViewGeometryExecution {
     let rejectionWords = hzbEnabled ? Math.ceil(batchCount / 4) * 4 : 4;
     const maximumWords = (32 * 1024 ** 2) / 4;
     const recordBudget = hzbEnabled ? Math.floor((maximumWords - rejectionWords) / 8) : 0;
+    // Batches hold root seeds only (review 10.20), so their node bound is no
+    // longer a queue bound: share the whole reject arena by seed count.
+    let seedTotal = 0;
+    for (const batch of this.plan.batches) {
+      seedTotal += batch.count;
+    }
     const rejects = this.plan.batches.map((batch, index) => {
-      const capacity = hzbEnabled
-        ? Math.min(
-            batch.nodeBound,
-            Math.floor((recordBudget * batch.nodeBound) / Math.max(1, this.plan.nodeBound))
-          )
-        : 0;
+      const capacity = hzbEnabled ? Math.floor((recordBudget * batch.count) / Math.max(1, seedTotal)) : 0;
       const value = { ...batch, rejectionWords, rejectionCapacity: capacity, countWord: index };
       rejectionWords += capacity * 8;
       return value;
@@ -964,15 +758,6 @@ export class ViewGeometryExecution {
     for (const asset of this.plan.bounds) {
       this.#boundsRevisions.set(asset.bounds, asset.bounds.revision);
     }
-  }
-
-  private certificateBuilder(asset: GeometryTraversalAsset): GeometryTraversalCertificateBuilder {
-    let proof = this.#certificateBuilders.get(asset);
-    if (!proof) {
-      proof = new GeometryTraversalCertificateBuilder(asset);
-      this.#certificateBuilders.set(asset, proof);
-    }
-    return proof;
   }
 
   private releaseBuffer(buffer: GPUBuffer): void {
@@ -1380,6 +1165,8 @@ export class ViewGeometryExecution {
       pass.dispatchWorkgroups(1);
       pass.setPipeline(this.#pack.selection[3]!.requirePrepared());
       pass.dispatchWorkgroupsIndirect(this.#dispatchArguments, 16);
+      pass.setPipeline(this.#pack.selection[5]!.requirePrepared());
+      pass.dispatchWorkgroups(1);
       pass.end();
       // The whole batch is one packet: consumers size their work from the
       // GPU-written count, so no CPU bound decides how many passes follow.

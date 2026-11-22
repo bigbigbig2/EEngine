@@ -26,10 +26,10 @@ function adaptFrameInstanceAbi(code) {
     "  normal_z: vec4f,\n  motion_normal_x: vec4f,\n  motion_normal_y: vec4f,\n  motion_normal_z: vec4f,\n}"
   ).replace(
     "  selected_vertices_high: atomic<u32>,\n}",
-    "  selected_vertices_high: atomic<u32>,\n  packet_dropped_triangles: atomic<u32>,\n  packet_scaled_bins: atomic<u32>,\n}"
+    "  selected_vertices_high: atomic<u32>,\n  packet_dropped_triangles: atomic<u32>,\n  packet_scaled_bins: atomic<u32>,\n  traversal_dropped: atomic<u32>,\n  traversal_peak_wave: atomic<u32>,\n}"
   ).replace(
     "emitted_triangles_high: u32, selected_vertices_high: u32,\n}",
-    "emitted_triangles_high: u32, selected_vertices_high: u32,\n  packet_dropped_triangles: u32, packet_scaled_bins: u32,\n}"
+    "emitted_triangles_high: u32, selected_vertices_high: u32,\n  packet_dropped_triangles: u32, packet_scaled_bins: u32,\n  traversal_dropped: u32, traversal_peak_wave: u32,\n}"
   );
 }
 

@@ -12,7 +12,9 @@ import { SHADOW_TILE_QUERY_WGSL } from "./shadow_tile_domain.js";
  * Eight group ranges share each 64-lane cluster tile. No global polling, device address
  * or wave-width assumption. Each group reserves its compact 8B refs once.
  * Predicted rejections retain disjoint node continuations for same-frame HZB.
- * Node queue and output ceilings are checked against the CPU topology certificate. */
+ * Queue capacity is a GPU fact (review 10.20): work a full node, group or ref
+ * queue cannot hold is dropped and counted in traversal_dropped, never a
+ * failed frame; the renderer widens SSE while drops continue. */
 export function viewGeometrySelectionWgsl(banks: number): string {
   return /* wgsl */ `
 ${GPU_INSTANCE_RECORD_WGSL}
@@ -274,12 +276,16 @@ fn select_nodes(@builtin(workgroup_id) workgroup: vec3u, @builtin(num_workgroups
     atomicAdd(&output.control.group_tasks, node_prefix[63u].y);
     node_base = vec2u(atomicAdd(&tasks.header[phase ^ 1u], node_prefix[63u].x),
       atomicAdd(&tasks.header[2], node_prefix[63u].y));
-    if any(node_base + node_prefix[63u] > vec2u(selection.tasks.x)) { atomicOr(&output.control.status, 2u); }
+    atomicMax(&output.control.traversal_peak_wave, node_base.x + node_prefix[63u].x);
+    let capacity = vec2u(selection.tasks.x);
+    let end = node_base + node_prefix[63u];
+    let dropped = end - min(end, capacity) - (node_base - min(node_base, capacity));
+    if any(dropped != vec2u(0u)) { atomicAdd(&output.control.traversal_dropped, dropped.x + dropped.y); }
   }
   workgroupBarrier();
   let base = node_base + node_prefix[lane] - vec2u(children, group_task);
-  if base.x + children <= selection.tasks.x {
-    for (var i = 0u; i < children; i++) {
+  for (var i = 0u; i < children; i++) {
+    if base.x + i < selection.tasks.x {
       tasks.records[(phase ^ 1u) * selection.tasks.x + base.x + i] = vec4u(seed.xy, child_begin + i, 0u);
     }
   }
@@ -287,11 +293,21 @@ fn select_nodes(@builtin(workgroup_id) workgroup: vec3u, @builtin(num_workgroups
     tasks.records[selection.tasks.x * 2u + base.y] = seed;
   }
 }
+// An unfinished wave after maxDepth is a topology error. A group queue past
+// capacity was already counted as dropped by select_nodes.
 @compute @workgroup_size(1)
 fn finish_traversal() {
-  if atomicLoad(&tasks.header[atomicLoad(&tasks.header[3])]) != 0u ||
-      atomicLoad(&tasks.header[2]) > selection.tasks.x {
+  if atomicLoad(&tasks.header[atomicLoad(&tasks.header[3])]) != 0u {
     atomicOr(&output.control.status, 2u);
+  }
+}
+// Every ref consumer reads count: publish at most the ref capacity.
+@compute @workgroup_size(1)
+fn finish_groups() {
+  let count = atomicLoad(&output.control.count);
+  if count > selection.batch.z {
+    atomicAdd(&output.control.traversal_dropped, count - selection.batch.z);
+    atomicStore(&output.control.count, selection.batch.z);
   }
 }
 @compute @workgroup_size(64)
@@ -426,14 +442,13 @@ fn select_groups(@builtin(workgroup_id) workgroup: vec3u, @builtin(num_workgroup
     ${viewGeometryWideCounterAdd("output", "selected_vertices", "packed_count >> 11u")}
     append_base = atomicAdd(&output.control.count, total);
     atomicAdd(&output.control.selected_clusters, total);
-    if append_base + total > selection.batch.z { atomicOr(&output.control.status, 2u); }
   }
   workgroupBarrier();
   let base = workgroupUniformLoad(&append_base);
-  if base + (atomicLoad(&local_count) & 2047u) <= selection.batch.z {
-    for (var local = cluster_lane; local < cluster_count; local += 8u) {
-      let slot = cluster_base + local;
-      if (keep[slot] & 1u) != 0u { output.refs[base + rank[slot]] = ViewClusterRef(seed.x, first + local); }
+  for (var local = cluster_lane; local < cluster_count; local += 8u) {
+    let slot = cluster_base + local;
+    if (keep[slot] & 1u) != 0u && base + rank[slot] < selection.batch.z {
+      output.refs[base + rank[slot]] = ViewClusterRef(seed.x, first + local);
     }
   }
 }

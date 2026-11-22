@@ -6,7 +6,6 @@ verifies:
     - engine/src/render/ViewGeometryExecution.ts
     - engine/src/render/GeometryTraversalPlan.ts
     - engine/src/render/GeometryTraversalPlanPages.ts
-    - engine/src/render/GeometryTraversalFrustum.ts
     - engine/src/gpu/GeometryPageScheduler.ts
     - engine/src/gpu/GeometryPageStreamingRuntime.ts
     - engine/src/gpu/VirtualGeometryResidency.ts

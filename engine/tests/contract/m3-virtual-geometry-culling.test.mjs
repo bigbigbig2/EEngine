@@ -191,11 +191,12 @@ test("static complementary DAG cut bounds tighten cluster/triangle upper bounds 
     { instance: 1, geometry: 0, asset, roleExcluded: true },
     { instance: 2, geometry: 0, asset, roleExcluded: false }
   ];
+  const roots = new DataView(descriptor.assetRecords.buffer, descriptor.assetRecords.byteOffset).getUint32(76, true);
   const plan = geometryTraversalPlan(inputs, 128, 16);
   assert.equal(plan.batches.length, 1);
-  assert.equal(plan.batches[0].count, 4);
-  assert.equal(plan.clusterBound, 2);
-  assert.equal(plan.seeds.length, 16);
+  assert.equal(plan.batches[0].count, 2 * roots);
+  assert.equal(plan.clusterBound, 2, "the reported bound is the static complementary cut per instance");
+  assert.equal(plan.seeds.length, 2 * roots * 4);
   for (let i = 0; i < plan.seeds.length; i += 4) {
     assert.notEqual(plan.seeds[i], 1, "excluded instance 1 must never emit seeds");
   }

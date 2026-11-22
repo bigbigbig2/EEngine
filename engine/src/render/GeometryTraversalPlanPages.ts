@@ -17,16 +17,15 @@ interface PlanPage {
   dirty: boolean;
 }
 
-/** CPU-owned page layout for the existing complete traversal planner. Pages
- * partition instances, never an instance's complementary DAG certificate.
+/** CPU-owned page layout of the root-seed planner. Pages partition instances.
+ * Seeds depend only on admitted instances and their role, never on residency
+ * or the camera (review 10.20), so a page rebuilds only when invalidated.
  * Gaps in reserved seed storage are excluded by explicit batch first/count. */
 export class GeometryTraversalPlanPages {
   readonly pages: PlanPage[] = [];
   readonly assets: readonly GeometryTraversalAsset[];
   readonly bounds: readonly GeometryTraversalAsset[];
   readonly uploads: PlanPage[] = [];
-  private readonly boundsPages = new Map<GeometryTraversalAsset["bounds"], Set<number>>();
-  private readonly revisions = new Map<GeometryTraversalAsset["bounds"], number>();
   batches: readonly GeometryTraversalBatch[] = [];
   seedWords = 0;
   nodeBound = 0;
@@ -52,12 +51,6 @@ export class GeometryTraversalPlanPages {
         const asset = inputs[inputIndex]!.asset;
         assets.add(asset);
         bounds.set(asset.bounds, asset);
-        let pages = this.boundsPages.get(asset.bounds);
-        if (!pages) {
-          pages = new Set();
-          this.boundsPages.set(asset.bounds, pages);
-        }
-        pages.add(index);
       }
     }
     this.assets = [...assets];
@@ -74,16 +67,6 @@ export class GeometryTraversalPlanPages {
     }
   }
 
-  boundsChanged(): boolean {
-    let changed = false;
-    for (const asset of this.bounds) {
-      if (this.revisions.get(asset.bounds) !== asset.bounds.revision) {
-        changed = true;
-      }
-    }
-    return changed;
-  }
-
   private *members(page: PlanPage): IterableIterator<GeometryTraversalPlanInput> {
     for (let index = page.begin; index < page.end; index++) {
       yield this.inputs[index]!;
@@ -91,18 +74,10 @@ export class GeometryTraversalPlanPages {
   }
 
   /** All changed pages are rebuilt before publishing any new plan metadata.
-   * Bounds changes can increase capacity; view proofs only affect their page.
    * The caller invalidates all pages on abort before another frame consumes it. */
   update(): boolean {
     this.uploads.length = 0;
     this.layoutChanged = false;
-    for (const asset of this.bounds) {
-      if (this.revisions.get(asset.bounds) !== asset.bounds.revision) {
-        for (const index of this.boundsPages.get(asset.bounds)!) {
-          this.pages[index]!.dirty = true;
-        }
-      }
-    }
     for (const page of this.pages) {
       if (!page.dirty) {
         continue;
@@ -132,15 +107,13 @@ export class GeometryTraversalPlanPages {
       for (const batch of plan.batches) {
         const first = page.offset / 4 + batch.first;
         const previous = batches.at(-1);
-        // Adjacent pages often keep the same roots. Merge their boundary only
-        // when the original planner's queue and complementary-cut bounds fit.
+        // Adjacent pages merge while their roots fit one node queue wave.
         if (previous && previous.first + previous.count === first &&
-            previous.upperBound + batch.upperBound <= this.capacity &&
             previous.nodeBound + batch.nodeBound <= this.nodeCapacity) {
           batches[batches.length - 1] = {
             first: previous.first,
             count: previous.count + batch.count,
-            upperBound: previous.upperBound + batch.upperBound,
+            upperBound: Math.min(this.capacity, previous.upperBound + batch.upperBound),
             nodeBound: previous.nodeBound + batch.nodeBound,
             maxDepth: Math.max(previous.maxDepth, batch.maxDepth)
           };
@@ -162,9 +135,6 @@ export class GeometryTraversalPlanPages {
     }
     for (const page of this.pages) {
       page.dirty = false;
-    }
-    for (const asset of this.bounds) {
-      this.revisions.set(asset.bounds, asset.bounds.revision);
     }
     return true;
   }

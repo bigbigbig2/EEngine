@@ -105,11 +105,14 @@ export interface GeometryPageStreamingRuntimeEvidenceV1 {
     shadow: boolean;
     header: Readonly<ViewGeometryControlSnapshot>;
   }>;
-  /** Main-view frames whose packet payload dropped surviving triangles. */
+  /** Main-view frames whose packet payload or traversal queues dropped work. */
   readonly packetOverflow: Readonly<{
     frames: number;
     droppedTriangles: number;
     scaledBins: number;
+    traversalDropped: number;
+    peakWave: number;
+    shadowTraversalDropped: number;
     lastFrame: number | null;
   }>;
   readonly products: readonly VirtualGeometryResidencyEvidenceV1[];
@@ -206,6 +209,9 @@ export class GeometryPageStreamingRuntimeV1 {
   #packetOverflowFrames = 0;
   #packetDroppedTriangles = 0;
   #packetScaledBins = 0;
+  #traversalDropped = 0;
+  #traversalPeakWave = 0;
+  #shadowTraversalDropped = 0;
   #packetOverflowLastFrame: number | null = null;
   readonly #scheduler: GeometryPageSchedulerV1;
   #residency: VirtualGeometryResidency;
@@ -1439,10 +1445,16 @@ export class GeometryPageStreamingRuntimeV1 {
         const header = viewGeometryControlSnapshot(status.bytes);
         this.#workStatus = Object.freeze({ frameIndex: status.frameIndex, shadow, header });
         this.#packetScaledBins += header.packetScaledBins;
-        if (!shadow && header.packetDroppedTriangles > 0) {
-          this.#packetOverflowFrames++;
-          this.#packetDroppedTriangles += header.packetDroppedTriangles;
-          this.#packetOverflowLastFrame = status.frameIndex;
+        if (shadow) {
+          this.#shadowTraversalDropped += header.traversalDropped;
+        } else {
+          this.#traversalPeakWave = Math.max(this.#traversalPeakWave, header.traversalPeakWave);
+          if (header.packetDroppedTriangles > 0 || header.traversalDropped > 0) {
+            this.#packetOverflowFrames++;
+            this.#packetDroppedTriangles += header.packetDroppedTriangles;
+            this.#traversalDropped += header.traversalDropped;
+            this.#packetOverflowLastFrame = status.frameIndex;
+          }
         }
         if (status.frameIndex >= context.epoch) context.qualityTargetUnmet = false;
         if (header.status !== 0 || header.generation === 0) {
@@ -1625,6 +1637,9 @@ export class GeometryPageStreamingRuntimeV1 {
         frames: this.#packetOverflowFrames,
         droppedTriangles: this.#packetDroppedTriangles,
         scaledBins: this.#packetScaledBins,
+        traversalDropped: this.#traversalDropped,
+        peakWave: this.#traversalPeakWave,
+        shadowTraversalDropped: this.#shadowTraversalDropped,
         lastFrame: this.#packetOverflowLastFrame
       }),
       products: Object.freeze([...this.#residencies.values()].map((residency) => residency.evidence())),
