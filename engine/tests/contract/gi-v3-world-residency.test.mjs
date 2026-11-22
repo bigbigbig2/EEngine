@@ -209,3 +209,25 @@ test("GI V4: cluster hashes replace string signatures and separate prefixes", ()
   assert.notEqual(a, giHashClusters(GI_HASH_SEED, [3, 2, 1]));
   assert.notEqual(giHashClusters(GI_HASH_SEED, []), giHashClusters(GI_HASH_SEED, [0]));
 });
+
+test("GI voxel build hooks every VT miss return, including namespaced material programs", async () => {
+  const { giVtMissHook } = await import("../../.test-dist/shaders/gi_voxel_build.js");
+  // WorldRay planning renames declared identifiers, struct fields included.
+  const namespaced = [
+    "fn world_ray_gi_0_native_vt_physical(hit: world_ray_gi_0_NativeVtLookup) -> vec4f {",
+    "  if hit.world_ray_gi_0_generation == 0u { return vec4f(0.0); }",
+    "  return vec4f(1.0);",
+    "}",
+    "fn other(hit: NativeVtLookup) -> vec4f {",
+    "  if hit.generation == 0u { return vec4f(0.0); }",
+    "  return vec4f(1.0);",
+    "}"
+  ].join("\n");
+  const hooked = giVtMissHook(namespaced, true);
+  assert.equal(hooked.match(/gi_vt_invalid = true/g)?.length, 2, "both the namespaced and the plain miss are hooked");
+  assert.match(hooked, /if hit\.world_ray_gi_0_generation == 0u \{ gi_vt_invalid = true; return vec4f\(0\.0\); \}/);
+  assert.throws(() => giVtMissHook("fn f() -> vec4f { return vec4f(0.0); }", true), /no VT miss return/,
+    "a VT material whose miss can no longer be found is rejected, never silently built black");
+  assert.equal(giVtMissHook("fn f() -> vec4f { return vec4f(0.0); }", false), "fn f() -> vec4f { return vec4f(0.0); }",
+    "non-VT materials are unchanged");
+});

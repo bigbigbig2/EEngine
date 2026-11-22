@@ -48,3 +48,10 @@ verifies:
 - `gi-v3-world` 第一次失败：`publish()` 用 `invalidate(MAX_SAFE_INTEGER)`，状态永远"过期"，世界永远不就绪；另外 blocked 行（无效材质 / 缺页）算进 pending，最粗层含 blocked 时永远不就绪。改为下一帧失效、blocked 单独计数后通过。
 - `gi-v3-voxel` 只有 VT 缺页一项失败；临时 HEAD worktree 上同样失败，判定为既有问题；临时放过该项后其余全部通过，已还原 oracle（失败信息加了行 / lookup / 槽状态诊断）。
 - `gi-v3-sponza` 没跑（完整场景，留到验收）。
+
+## 2026-11-23 VT 缺页识别失效
+
+- 根因：材质命名空间把 `hit.generation` 改成 `hit.world_ray_gi_0_generation`，体素构建的文本替换不再命中；从 `cc7a6a02` 起失效（它加了局部 `var generation`），与 `a1b6a45f` 无关。
+- 修复：`gi_voxel_build.ts` 新增 `giVtMissHook`（任意前缀；VT 材质没挂上就报错），合同测试 1 条。
+- 检查：check:quick 通过；test:node 1025 通过、164 已知、0 新增；`gi-v3-voxel`、`gi-v3-world` 通过。
+

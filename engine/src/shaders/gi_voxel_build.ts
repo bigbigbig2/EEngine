@@ -188,6 +188,30 @@ fn scan_triangle(a: vec3f, b: vec3f, c: vec3f, candidate: u32, flags: u32) {
 
 const S = STORE;
 
+/**
+ * A missing VT page must keep the brick dirty (built later, Unknown meanwhile),
+ * never publish it with zero albedo. The native VT physical sample returns zero
+ * for a miss; the cold build marks that return. WorldRay material planning
+ * namespaces every declared identifier of a material program, struct fields
+ * included (`hit.world_ray_gi_0_generation` once any `var generation` exists),
+ * so the match accepts any prefix. A VT material without a single hooked miss
+ * is rejected: a silent no-op would publish black bricks again.
+ */
+export function giVtMissHook(materialSource: string, virtualTextures: boolean): string {
+  let hooked = 0;
+  const material = materialSource.replace(
+    /if hit\.(\w*generation) == 0u \{ return vec4f\(0\.0\); \}/g,
+    (_text, field: string) => {
+      hooked++;
+      return `if hit.${field} == 0u { gi_vt_invalid = true; return vec4f(0.0); }`;
+    }
+  );
+  if (virtualTextures && hooked === 0) {
+    throw new Error("GI voxel build found no VT miss return to hook in a virtual-texture material");
+  }
+  return material;
+}
+
 /** Shared declarations of every cold build stage (all stages compile one module
  * per native material bin; each stage's layout lists only its used bindings). */
 function buildDeclarations(materialSource: string, virtualTextures: boolean): string {
@@ -198,10 +222,7 @@ function buildDeclarations(materialSource: string, virtualTextures: boolean): st
     ""
   );
   const feedback = virtualTextures ? VIRTUAL_TEXTURE_FEEDBACK_WGSL : "";
-  const material = materialSource.replaceAll(
-    "if hit.generation == 0u { return vec4f(0.0); }",
-    "if hit.generation == 0u { gi_vt_invalid = true; return vec4f(0.0); }"
-  );
+  const material = giVtMissHook(materialSource, virtualTextures);
   return /* wgsl */ `
 ${decode}
 ${GPU_INSTANCE_RECORD_WGSL}
