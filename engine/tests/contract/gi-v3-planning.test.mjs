@@ -29,7 +29,7 @@ test("scheme S world store: performance profile bytes match the ABI and stay und
   assert.equal(plan.chunkCapacity, GI_V3_DEFAULTS.voxelCapacity / 64);
   assert.equal(plan.bricksBytes, (plan.ringCount * 4 + plan.chunkCapacity + 4096 * 160) * 4);
   assert.equal(plan.voxelsBytes, GI_V3_DEFAULTS.voxelCapacity * 40);
-  assert.equal(plan.cacheBytes, plan.ringCount * 32, "brick radiance cache: 32 B per ring row");
+  assert.equal(plan.cacheBytes, plan.ringCount * 64, "brick radiance cache: 64 B (f32) per ring row");
   assert.equal(plan.cacheAccumulateBytes, plan.ringCount * 64);
   assert.ok(plan.worldBytes < 60 * 1024 ** 2, `performance world ${plan.worldBytes} bytes`);
   const quality = planGiWorldCapacity(limits, { profile: "quality" });

@@ -55,6 +55,19 @@ function boxWorld(albedo, emissive) {
   return [{ level: 0, coord: [0, 0, 0], voxels }, ...EMPTY_NEIGHBOURS];
 }
 
+// IEEE half of a nonnegative value (round to nearest) and the value it encodes.
+function halfBits(value) {
+  if (value === 0) return 0;
+  let exponent = Math.floor(Math.log2(value));
+  let mantissa = Math.round((value / 2 ** exponent - 1) * 1024);
+  if (mantissa === 1024) {
+    exponent++;
+    mantissa = 0;
+  }
+  return ((exponent + 15) << 10) | mantissa;
+}
+const halfValue = (bits) => 2 ** ((bits >> 10) - 15) * (1 + (bits & 1023) / 1024);
+
 function faceValues(words, world, voxel) {
   const at = voxel * world.capacity.voxelWords;
   return Array.from({ length: world.capacity.profile.faces }, (_, i) => rgb9e5Unpack(words[at + STORE.voxel.faces + i]));
@@ -86,7 +99,7 @@ export async function runGiV3LightingGpu(device) {
       usage: GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_DST
     });
     textures.push(texture);
-    const half = value === 0 ? 0 : 0x3c00;
+    const half = halfBits(value);
     device.queue.writeTexture({ texture }, new Uint16Array([half, half, half, 0x3c00]), { bytesPerRow: 8 }, [1, 1]);
     return texture.createView();
   };
@@ -117,6 +130,28 @@ export async function runGiV3LightingGpu(device) {
     world = await GiVoxelWorld.create(device, giV3Settings(SETTINGS), ledger);
     const sky = environment(1);
     const black = environment(0);
+
+    // 0. GI world V4 brick radiance cache at physical radiance (Sponza D is 1e-4..5e-3):
+    // above an open floor every gather ray sees L, the unsampled back hemisphere takes
+    // the front mean, so the floor brick's entry is c00 = 0.282095 x 4 pi x L with sky
+    // visibility 1 (first sampled frame records the scale, the next accumulates).
+    writeSyntheticWorld(device, world, floorWorld());
+    const dimRadiance = halfValue(halfBits(1e-4));
+    const dimOwner = await lighting({ environment: environment(1e-4) });
+    await frames(dimOwner, 6);
+    const cacheWords = await readWords(device, world.cache);
+    const cacheFloats = new Float32Array(cacheWords.buffer, cacheWords.byteOffset, cacheWords.length);
+    const expectedC00 = 0.282095 * 4 * Math.PI * dimRadiance;
+    const cacheResult = {
+      c00: Array.from(cacheFloats.subarray(0, 3)),
+      expected: expectedC00,
+      sky: cacheFloats[12],
+      frames: cacheWords[13]
+    };
+    assert.ok(cacheWords[13] >= 1 && cacheWords[14] !== 0, `the floor brick's cache entry resolves ${JSON.stringify(cacheResult)}`);
+    cacheResult.c00.forEach((value) => assert.ok(Math.abs(value - expectedC00) <= 0.02 * expectedC00,
+      `brick cache c00 at physical radiance ${JSON.stringify(cacheResult)}`));
+    assert.ok(Math.abs(cacheResult.sky - 1) < 0.01, `open floor cache sky visibility ${cacheResult.sky}`);
 
     // 1. Constant environment above an open floor: the +Y face is exactly L_env.
     let indices = writeSyntheticWorld(device, world, floorWorld())[0];
@@ -297,6 +332,7 @@ export async function runGiV3LightingGpu(device) {
     return {
       scope: "W4a world lighting on synthetic stores: four fixed passes, Jacobi, energy, sun/VSM, local lights",
       openSky: { up: first[0][1][0], side: meanSide },
+      brickCache: cacheResult,
       sun: { unshadowed: sunUp, vsmLit, vsmShadowed },
       localLights: { worstRelativeError: worst },
       encoding: counts,

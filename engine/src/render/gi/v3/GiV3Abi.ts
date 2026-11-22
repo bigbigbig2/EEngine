@@ -56,11 +56,15 @@ export const GI_V3_WORLD_ABI = Object.freeze({
  * the MASK alpha-tested fraction. A planar voxel blocks only rays that cross its plane.
  *
  * `cache` buffer (V4 stage 2), `cacheWords` per ring row (lookup index): brick radiance
- * cache of incident radiance at the brick, L1 SH (c00, c1 x/y/z; RGB; f16, divided by
- * the radiance scale) in words 0..5, f16 sky visibility | u16 resolved frames in 6,
- * key hash of (coord, level) in 7. `cacheAccumulate`: per row `cacheAccumulateWords`
- * atomic words of the current frame's samples (i32 fixed point x cacheFixedScale:
- * 12 SH, sky, sample tickets), resolved and cleared by the next world lighting frame.
+ * cache of incident radiance at the brick, f32: L1 SH (c00, c1 x, c1 y, c1 z; RGB each)
+ * in words 0..11, sky visibility in 12, u32 resolved frames in 13, key hash of
+ * (coord, level) in 14. `cacheAccumulate`: per row `cacheAccumulateWords` atomic words
+ * of the current frame's samples: 12 SH and the sky as i32 fixed point (x
+ * cacheFixedScale; SH relative to the row's scale, sky absolute), sample tickets in 13,
+ * the frame's peak sample magnitude in 14 (f32 bits, atomicMax) and the scale samples
+ * use in 15 (f32 bits; twice the previous sampled frame's peak, 0 until one exists).
+ * The next world lighting frame resolves and clears them. Relative fixed point keeps
+ * physical radiance (Sponza D ~1e-4) as precise as unit radiance.
  */
 export const GI_WORLD_STORE_ABI = Object.freeze({
   chunkVoxels: 64,
@@ -92,9 +96,9 @@ export const GI_WORLD_STORE_ABI = Object.freeze({
   }),
   shape: Object.freeze({ planar: 256 }),
   distanceFar: 255,
-  cacheWords: 8,
+  cacheWords: 16,
   cacheAccumulateWords: 16,
-  cacheFixedScale: 1024,
+  cacheFixedScale: 1048576,
   /** Samples one row accepts per frame (bounds the fixed-point sums). */
   cacheMaxSamples: 256,
   /** Store control (atomic) header words; queues follow at `controlHeaderWords`. */

@@ -65,3 +65,10 @@ verifies:
 - 检查：check:quick 通过；test:node 1025 通过、164 已知、0 新增（`native-surface-lighting` 合同测试随合成改动更新）；GPU oracle `gi-v3-trace`（4092/4093 与解析参考一致，128 条射线走了 pending 退粗层）、`gi-v3-voxel`（164 个体素全为平面，93 个部分覆盖）、`gi-v3-world`、`gi-v3-screen-shaders`、`gi-v3-lighting`（furnace 1.92 / 2）、`gi-screen-equivalence`（生产与 `V4-2` 参考逐射线一致）通过。
 - 没跑：`gi-v3-sponza`、浏览器验收（按计划在阶段 1、2 都完成后一次做）。
 
+## 2026-11-23 阶段 2 返工：brick 缓存在物理辐射度下读成黑
+
+- 问题：缓存累加用绝对定点（1/1024）、存储用 f16；Sponza 的 D 约 1e-4–5e-3，样本会量化为 0。合成 oracle 用的辐射度约 1，没有暴露。
+- 修复：按行相对定点（刻度 = 上一采样帧峰值 × 2，±4 截断，2^20）；存储改 f32，每行 64 B；`GI_WORLD_STORE_ABI.cacheWords` 8 → 16。
+- 测试：`gi-v3-lighting` 新增 1e-4 辐射度的开放地面缓存检查（c00 3.5455e-4，解析 3.5455e-4；天空可见度 1）；屏幕参考 fixture 按新代码重冻结（标签仍为 `V4-2`）。
+- 检查：check:quick 通过；test:node 1025 通过、164 已知、0 新增；`gi-v3-lighting`（furnace 1.922，与历史一致）、`gi-v3-screen-shaders`、`gi-screen-equivalence`（逐射线一致）通过。等价 oracle 的房间里没有步数用完的射线，`worldCached` 路径只由 `gi-v3-lighting` 覆盖。
+

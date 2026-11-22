@@ -577,11 +577,12 @@ fn gi_world_mark_visible(voxel: u32) {
 `;
 
 /**
- * Brick radiance cache (GI world V4 stage 2, design 6.4). One entry per ring row,
- * so known-empty bricks (where step-exhausted rays usually end) have one too:
+ * Brick radiance cache (GI world V4 stage 2, design 6.4). One entry per ring row:
  * incident radiance at the brick as RGB L1 SH (c00, c1 along x/y/z; the value
  * looking along d is 0.282095 c00 + 0.488603 dot(c1, d)) and the sky visibility of
- * the samples. Written by world lighting gathers and screen probes; requires the
+ * the samples, f32. Written by world lighting voxel updates and screen probes, both
+ * of which lie in surface bricks; a query in an empty brick without samples is
+ * answered by the next coarser level, whose larger brick holds surfaces. Requires the
  * `cache` binding. An entry belongs to a brick only while its key hash matches.
  */
 export const GI_WORLD_CACHE_WGSL = /* wgsl */ `
@@ -596,20 +597,18 @@ fn gi_world_cache_key(level: u32, coord: vec3i) -> u32 {
   return gi_pcg(gi_pcg(gi_pcg(c.x ^ (level * 0x9e3779b9u)) ^ c.y) ^ c.z) | 1u;
 }
 
-// Stored coefficients (radiance / radiance scale): c00, c1 x, c1 y, c1 z.
+// c00, c1 x, c1 y, c1 z of an entry.
 fn gi_world_cache_coefficients(entry: u32) -> array<vec3f, 4> {
-  let a = unpack2x16float(gi_world_cache[entry]);
-  let b = unpack2x16float(gi_world_cache[entry + 1u]);
-  let c = unpack2x16float(gi_world_cache[entry + 2u]);
-  let d = unpack2x16float(gi_world_cache[entry + 3u]);
-  let e = unpack2x16float(gi_world_cache[entry + 4u]);
-  let f = unpack2x16float(gi_world_cache[entry + 5u]);
-  return array<vec3f, 4>(vec3f(a, b.x), vec3f(b.y, c), vec3f(d, e.x), vec3f(e.y, f));
+  var sh: array<vec3f, 4>;
+  for (var i = 0u; i < 4u; i++) {
+    sh[i] = bitcast<vec3f>(vec3u(gi_world_cache[entry + i * 3u], gi_world_cache[entry + i * 3u + 1u],
+      gi_world_cache[entry + i * 3u + 2u]));
+  }
+  return sh;
 }
 
 // Radiance arriving at p from the direction looked along, from the finest built
-// brick containing p whose entry has a resolved frame; coarser levels answer where
-// the finer entry is still empty.
+// brick containing p whose entry has a resolved frame.
 fn gi_world_cache_sample(p: vec3f, direction: vec3f) -> GiCacheSample {
   for (var level = 0u; level < gi_world.grid.x; level++) {
     let coord = vec3i(floor(p / (gi_world_voxel_size(level) * 8.0)));
@@ -618,21 +617,19 @@ fn gi_world_cache_sample(p: vec3f, direction: vec3f) -> GiCacheSample {
       continue;
     }
     let entry = gi_world_row(level, coord) * GI_CACHE_WORDS;
-    let header = gi_world_cache[entry + 6u];
-    if (gi_world_cache[entry + 7u] != gi_world_cache_key(level, coord) || (header >> 16u) == 0u) {
+    if (gi_world_cache[entry + 14u] != gi_world_cache_key(level, coord) || gi_world_cache[entry + 13u] == 0u) {
       continue;
     }
     let sh = gi_world_cache_coefficients(entry);
     let value = 0.282095 * sh[0] + 0.488603 * (sh[1] * direction.x + sh[2] * direction.y + sh[3] * direction.z);
-    return GiCacheSample(true, max(value, vec3f(0.0)) * gi_world.scale.y,
-      clamp(unpack2x16float(header).x, 0.0, 1.0));
+    return GiCacheSample(true, max(value, vec3f(0.0)), clamp(bitcast<f32>(gi_world_cache[entry + 12u]), 0.0, 1.0));
   }
   return GiCacheSample(false, vec3f(0.0), 0.0);
 }
 `;
 
-/** Cache writers: one sample of incident radiance SH and sky visibility at a point,
- * added to the frame's fixed-point accumulator of the finest built brick there.
+/** Cache writers: one sample of incident radiance SH and sky visibility, added to the
+ * frame's accumulator of a ring row (relative fixed point, see GI_WORLD_STORE_ABI).
  * Requires the `cacheAccumulate` binding; the next world lighting frame resolves it. */
 export const GI_WORLD_CACHE_ACCUMULATE_WGSL = /* wgsl */ `
 fn gi_world_cache_row(p: vec3f) -> u32 {
@@ -646,27 +643,34 @@ fn gi_world_cache_row(p: vec3f) -> u32 {
   return GI_INVALID;
 }
 
-fn gi_world_cache_fixed(value: f32) -> u32 {
-  return bitcast<u32>(i32(round(clamp(value, -1024.0, 1024.0) * GI_CACHE_FIXED)));
-}
-
-// sh: c00, c1 x, c1 y, c1 z of the incident radiance (unscaled); sky in [0, 1].
+// sh: c00, c1 x, c1 y, c1 z of the incident radiance; sky in [0, 1]. The first
+// sampled frame of a row only records its peak (no scale yet).
 fn gi_world_cache_add_row(row: u32, sh: array<vec3f, 4>, sky: f32) {
   if (row == GI_INVALID || !gi_finite3(sh[0]) || !gi_finite3(sh[1]) || !gi_finite3(sh[2]) ||
       !gi_finite3(sh[3]) || !(sky >= 0.0)) {
     return;
   }
   let base = row * GI_CACHE_ACCUMULATE_WORDS;
+  var peak = 1e-30;
+  for (var i = 0u; i < 4u; i++) {
+    peak = max(peak, max(max(abs(sh[i].x), abs(sh[i].y)), abs(sh[i].z)));
+  }
+  // Positive f32 bit patterns order like their values.
+  atomicMax(&gi_world_cache_accumulate[base + 14u], bitcast<u32>(peak));
+  let scale = bitcast<f32>(atomicLoad(&gi_world_cache_accumulate[base + 15u]));
+  if (!(scale > 0.0)) {
+    return;
+  }
   if (atomicAdd(&gi_world_cache_accumulate[base + 13u], 1u) >= GI_CACHE_MAX_SAMPLES) {
     return;
   }
-  let inverse = 1.0 / gi_world.scale.y;
   for (var i = 0u; i < 4u; i++) {
     for (var c = 0u; c < 3u; c++) {
-      atomicAdd(&gi_world_cache_accumulate[base + i * 3u + c], gi_world_cache_fixed(sh[i][c] * inverse));
+      let fixed = i32(round(clamp(sh[i][c] / scale, -4.0, 4.0) * GI_CACHE_FIXED));
+      atomicAdd(&gi_world_cache_accumulate[base + i * 3u + c], bitcast<u32>(fixed));
     }
   }
-  atomicAdd(&gi_world_cache_accumulate[base + 12u], gi_world_cache_fixed(min(sky, 1.0)));
+  atomicAdd(&gi_world_cache_accumulate[base + 12u], u32(round(min(sky, 1.0) * GI_CACHE_FIXED)));
 }
 
 // Sample at a point: the finest built brick containing it.
