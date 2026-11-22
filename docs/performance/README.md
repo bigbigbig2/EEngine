@@ -275,7 +275,7 @@ V4 的数字不能用：不写反馈时页面得不到使用标记，截图清�
 | 0.67 + FSR3 | 13.8 / 13.0 / 13.0 | 67 / 71 / 71 | 3.29 | 2.57 | — | 2.1 | 1.0 | 0.85 | 0.61 |
 
 - 0.75 档整帧少约 5.3 ms（−26%），0.67 档少约 7.1 ms（−35%），0.67 档三个机位都进了 16.7 ms。
-- FSR3 本身 2.6–2.8 ms，比 AMD 公布的 FSR 2 在 RX 590 上 1080p Quality 约 1.3 ms 高一倍：Accumulate 1.30、PrepareInputs 0.44、PrepareReactivity 0.40、ShadingChangePyramid 0.19、RCAS 0.18、LumaInstability 0.18 ms。原生档 `S100`（FSR3 开、比例 1）实际仍走 TAA，帧时间与原生相同。
+- FSR3 本身 2.6–2.8 ms。AMD 公布的 FSR 2 在 RX 590 上 1080p Quality 约 1.3 ms，但 RX 590 的 FP32 算力约是这块卡的两倍，所以量级相符，不算异常。分项：Accumulate 1.30、PrepareInputs 0.44、PrepareReactivity 0.40、ShadingChangePyramid 0.19、RCAS 0.18、LumaInstability 0.18 ms。原生档 `S100`（FSR3 开、比例 1）实际仍走 TAA，帧时间与原生相同。
 - 静止画面清晰度（截图相邻像素差均值，相对原生）：0.75 档加 bias 前 94–97%、加 bias 后 98–101%；0.67 档加 bias 前 88–92%、加 bias 后 95–99%。bias 让 193 多约 0.03 ms。运动画质（鬼影、细线闪烁）没有量化。
 
 ### 2.3 计时注意：trace 对 WGSL 写法敏感（2026-11-20，W6 S3）

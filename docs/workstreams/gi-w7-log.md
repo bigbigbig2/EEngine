@@ -83,3 +83,21 @@ verifies:
   - `test:node` 无清单外失败。
   - 走动实测数字见性能基线 2.2f。
 - 没完成：闭合 `w8-p0` 在第 301 s 浏览器被关掉，走动这一步没测到；该次静止 D CV 0.137（W7 约 0.07），待查。
+
+## 性能：NativeSurface 分解、降内部分辨率（2026-11-22）
+
+- 背景：Sponza 中庭静止整帧约 20.7 ms，NativeSurface（193）约 6.9 ms 是最大项。先按研究报告做验证，再决定改什么。
+- 诊断（`a5de9434`，数字见性能基线 2.2g / 2.2h）：
+  - 关浏览器边界检查（robustness）没有收益，Surface 程序里没有会被拖慢的数组，只有 1 个会被加计数器的循环。
+  - 材质段的 VT 采样共约 2.4 ms；反馈频率、两级 mip、各向异性三项合计只有约 0.4 ms，剩下是"常量 → 页表 → 物理页"依赖链本身。
+  - "完全不写反馈"看起来省 1.1 ms，但截图清晰度降 28%，是页面退化，不能用。
+  - 方向光 resolve 合回 193：架构评审早有结论（W3 只省约 0.3 ms），这次没做。XeGTAO 改小 guide 估算只省约 0.06 ms，没做。
+- 改动（`a1b6a45f`）：
+  - 材质 VT 采样加 mip bias，降分辨率时按输出像素选 mip。
+  - Sponza 加 `?renderScale=`。
+  - 修复 unlit 材质在 Final Pixel + GI 下着色器编译失败。
+  - FSR3 Accumulate 每像素只读一次曝光值。
+- 结果（性能基线 2.2i）：0.75 档整帧 15.3 ms、0.67 档 13.3 ms（原生 20.7 ms），加 bias 后静止清晰度为原生的 95–101%。Sponza 默认仍为原生，避免改变闭合与基线。
+- 闭合 `2026-11-22T10-41-32.952Z-mipbias`（基线 w8-p0b）：除"回廊走动长帧 14 / 10 s（上限 13）"外全部通过。这个指标把 GPU 受限时 2 / 3 个 vsync 的交替算成长帧，已知不准（见 2.2f 之后的记录），这次不当作回归。
+- 测量注意：页面刚加载时 GI 可能有一段时间只在约 1/3 的帧里运行，整帧会偏低 3–5 ms；`.local/tmp/perf-surface.mjs` 现在会重采这种采集。GI 为什么在这段时间不活跃还没查（`GiRenderer` 的 active 条件：world ready 且 lighting 匹配）。
+- 没解决：`native-surface-frontend-production` oracle 报 "Production Surface did not encode"，`fsr3-native-aa-quality` 报 FrameGraph 读未定义资源，提交前后相同，未查。运动画质（鬼影、细线闪烁）没有量化。
