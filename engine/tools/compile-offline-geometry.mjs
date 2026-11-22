@@ -20,7 +20,7 @@ import { acquireOfflineSourceLease } from "./offline-source-lease.mjs";
 import { NATIVE_COOKER_PATH } from "./native-compiler.mjs";
 import { writeOfflineSourceMap, snapshotOfflinePlacements } from "./offline-placement-store.mjs";
 import { offlineMaterialInputs } from "./offline-material-usage.mjs";
-import { createOfflineGate } from "./offline-work.mjs";
+import { createOfflineGate, sharedTaskThreads } from "./offline-work.mjs";
 import {
   scheduleOfflineAssembly,
   offlineMemoryBudget,
@@ -90,9 +90,12 @@ export async function compileOfflineGeometry(options) {
     const cookerHash = await hashFile(cooker, options.signal);
     const geometryRecipe = offlineGeometryRecipe(options);
     // Execution only: threads for independent per-group work inside one domain.
-    const cookThreads = options.cookThreads ?? availableParallelism();
-    if (!Number.isInteger(cookThreads) || cookThreads < 1 || cookThreads > 256)
+    // A fixed count when given; otherwise shared by the LOD builds running at
+    // each build's start (sharedTaskThreads).
+    const cookThreads = options.cookThreads;
+    if (cookThreads !== undefined && (!Number.isInteger(cookThreads) || cookThreads < 1 || cookThreads > 256))
       throw new Error("Invalid cook thread count");
+    let activeLodBuilds = 0;
     if (options.importConcurrency !== undefined && (!Number.isInteger(options.importConcurrency) || options.importConcurrency < 1))
       throw new Error("Invalid source import concurrency");
     const memoryLimit = options.memoryLimit ?? 2 * 1024 ** 3;
@@ -194,7 +197,8 @@ export async function compileOfflineGeometry(options) {
         // Source reads are admitted separately from compute: concurrent large
         // reads from one rotational disk interleave seeks, and on 11-16 Zorah
         // imports of a few seconds each took up to ~190 s at 16-way.
-        const importGate = createOfflineGate(options.importConcurrency ?? concurrency);
+        // Default 4: on 11-16 a few-second import took ~3 minutes at 16-way on one HDD.
+        const importGate = createOfflineGate(options.importConcurrency ?? Math.min(4, concurrency));
         let completed = 0;
         try {
           const prepared = await scheduleOfflineAssembly(
@@ -338,22 +342,29 @@ export async function compileOfflineGeometry(options) {
                   descriptor,
                   async (work) => {
                     lodExecutions++;
-                    const value = JSON.parse(
-                      await worker.run([
-                        input,
-                        "--prepared",
-                        "1",
-                        "--domain-output",
-                        join(work, "domain.oelod"),
-                        "--memory-limit",
-                        String(workerBytes),
-                        "--domain-bytes",
-                        String(domainCapacityBytes),
-                        "--threads",
-                        String(cookThreads),
-                        ...offlineGeometryRecipeArgs(geometryRecipe)
-                      ])
-                    );
+                    activeLodBuilds++;
+                    const threads = cookThreads ?? sharedTaskThreads(availableParallelism(), activeLodBuilds);
+                    let value;
+                    try {
+                      value = JSON.parse(
+                        await worker.run([
+                          input,
+                          "--prepared",
+                          "1",
+                          "--domain-output",
+                          join(work, "domain.oelod"),
+                          "--memory-limit",
+                          String(workerBytes),
+                          "--domain-bytes",
+                          String(domainCapacityBytes),
+                          "--threads",
+                          String(threads),
+                          ...offlineGeometryRecipeArgs(geometryRecipe)
+                        ])
+                      );
+                    } finally {
+                      activeLodBuilds--;
+                    }
                     await releaseWorker();
                     return { files: ["domain.oelod"], value: { ...value, imported } };
                   },

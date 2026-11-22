@@ -67,3 +67,15 @@ export function createOfflineGate(limit) {
     }
   };
 }
+
+/**
+ * Threads for one task of a pool sharing `cores` logical processors: the
+ * cores divided by the tasks running when it starts, rounded up. Many small
+ * tasks get one or two threads each; a long tail of a few large tasks gets
+ * most of the machine. Execution only, never part of an action identity.
+ */
+export function sharedTaskThreads(cores, activeTasks) {
+  if (!Number.isInteger(cores) || cores < 1 || !Number.isInteger(activeTasks) || activeTasks < 1)
+    throw new Error("Invalid shared thread request");
+  return Math.max(1, Math.ceil(cores / activeTasks));
+}

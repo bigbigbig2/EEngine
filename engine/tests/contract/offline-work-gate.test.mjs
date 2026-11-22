@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { createOfflineGate } from "../../tools/offline-work.mjs";
+import { createOfflineGate, sharedTaskThreads } from "../../tools/offline-work.mjs";
 
 const tick = () => new Promise((resolve) => setImmediate(resolve));
 
@@ -50,4 +50,12 @@ test("offline gate releases its slot on failure and drops aborted waiters", asyn
   );
   assert.equal(await gate.run(async () => "after failure"), "after failure");
   assert.throws(() => createOfflineGate(0), /Invalid offline gate limit/);
+});
+
+test("shared task threads split the cores among the tasks running at start", () => {
+  assert.equal(sharedTaskThreads(16, 1), 16);
+  assert.equal(sharedTaskThreads(16, 16), 1);
+  assert.equal(sharedTaskThreads(16, 3), 6);
+  assert.equal(sharedTaskThreads(16, 40), 1);
+  assert.throws(() => sharedTaskThreads(16, 0), /Invalid shared thread request/);
 });
