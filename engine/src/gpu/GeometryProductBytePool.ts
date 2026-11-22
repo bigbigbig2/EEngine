@@ -164,6 +164,12 @@ export class GeometryProductBytePool {
   get frozen(): boolean {
     return this.#candidate !== undefined;
   }
+  /** A failed allocation requested growth that the next frame will create
+   * (review 10.20). Until it settles, the pool is not full: replacement must
+   * not evict resident pages to make room. */
+  get growthPending(): boolean {
+    return this.#requestedBank >= 0 || this.#candidate !== undefined;
+  }
 
   exposeBindings(): void {
     this.#bindingsExposed = true;

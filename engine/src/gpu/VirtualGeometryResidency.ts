@@ -1583,6 +1583,10 @@ export class VirtualGeometryResidency {
   get allocationFrozen(): boolean {
     return this.#bytePool?.frozen ?? false;
   }
+  /** The byte pool is growing; a failed Stage waits for it instead of evicting. */
+  get allocationGrowing(): boolean {
+    return this.#bytePool?.growthPending ?? false;
+  }
   residentPagePhysicalBytes(pageId: number): number {
     this.#assertPageId(pageId);
     return this.#pageLeases.get(pageId)?.allocatedBytes ?? 0;

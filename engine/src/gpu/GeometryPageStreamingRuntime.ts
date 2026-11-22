@@ -92,6 +92,7 @@ export interface GeometryPageStreamingRuntimeEvidenceV1 {
   readonly lastPoll: GeometryPageStreamingPollEvidenceV1 | null;
   readonly lastError: string | null;
   readonly replacement: Readonly<{
+    growthDeferredPages: number;
     attempts: number;
     denied: number;
     waitingForRetirement: number;
@@ -210,6 +211,7 @@ export class GeometryPageStreamingRuntimeV1 {
   #packetDroppedTriangles = 0;
   #packetScaledBins = 0;
   #traversalDropped = 0;
+  #growthDeferredPages = 0;
   #traversalPeakWave = 0;
   #shadowTraversalDropped = 0;
   #packetOverflowLastFrame: number | null = null;
@@ -1235,6 +1237,11 @@ export class GeometryPageStreamingRuntimeV1 {
         if (staged && resident) return "resident" as const;
         if (staged) {
           stagedPages++;
+        } else if (residency.allocationGrowing) {
+          // Measured on Zorah (review 10.20): every eviction came from this
+          // path while the pool was still growing below its budget. Waiting
+          // for growth keeps pages the camera just left resident.
+          this.#growthDeferredPages++;
         } else if (!residency.allocationFrozen) {
           const request = residency.allocationRequest(page);
           blocked.push({ residency, demand: identity, request });
@@ -1624,6 +1631,7 @@ export class GeometryPageStreamingRuntimeV1 {
       lastPoll: this.#lastPoll,
       lastError: this.#lastError,
       replacement: Object.freeze({
+        growthDeferredPages: this.#growthDeferredPages,
         attempts: this.#replacementAttempts,
         denied: this.#replacementDenied,
         waitingForRetirement: this.#replacementWaiting,
