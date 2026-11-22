@@ -99,7 +99,7 @@ try {
       log("console-error", { text: message.text().slice(0, 600) });
     }
   });
-  await page.goto(`${lab.origin}/integrated/sponza/?performanceCapture=1`, { waitUntil: "domcontentloaded", timeout: 180000 });
+  await page.goto(`${lab.origin}/integrated/sponza/?performanceCapture=1&renderScale=1`, { waitUntil: "domcontentloaded", timeout: 180000 });
   const loadStarted = Date.now();
   for (;;) {
     const state = await page.evaluate(() => ({ report: window.sponzaDemo?.report?.() ?? null, devtools: !!window.rendererDevTools }));

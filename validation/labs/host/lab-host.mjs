@@ -2,7 +2,7 @@
 // otherwise the classic cold start (own Vite server + own Chrome).
 //
 //   const lab = await openLab({ folder: "sponza", port, chrome: option("chrome", DEFAULT_CHROME) });
-//   await lab.page.goto(`${lab.origin}/integrated/sponza/?performanceCapture=1`);
+//   await lab.page.goto(`${lab.origin}/integrated/sponza/?performanceCapture=1&renderScale=1`);
 //   ...
 //   await lab.close();
 //

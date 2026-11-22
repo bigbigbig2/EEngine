@@ -61,10 +61,13 @@ const FEATURE_OVERRIDES = Object.freeze({
   hzb: featureSwitch("hzb"),
   gi: featureSwitch("gi")
 });
-// ?renderScale=0.75: start with FSR3 + jitter at that internal scale (default native 1).
-const RENDER_SCALE = ((): number | undefined => {
+// Default 0.75 internal scale with FSR3 + jitter to 1080p output: on a GTX 1650 Ti the
+// frame drops from ~20.7 to ~15.3 ms (docs/performance/README.md 2.2i). ?renderScale=1
+// starts native with TAA (validation labs pass it so baselines stay comparable).
+const SPONZA_DEFAULT_RENDER_SCALE = 0.75;
+const RENDER_SCALE = ((): number => {
   const value = query.get("renderScale");
-  if (value === null) return undefined;
+  if (value === null) return SPONZA_DEFAULT_RENDER_SCALE;
   const scale = Number(value);
   if (!(scale > 0 && scale <= 1)) throw new RangeError("renderScale must be in (0, 1]");
   return scale;
@@ -641,7 +644,7 @@ async function start(): Promise<void> {
     autoExposure,
     fixedExposure,
     exposure,
-    renderScale: RENDER_SCALE ?? 1
+    renderScale: RENDER_SCALE
   });
   await loader.initialize(renderer, { context });
   if (closing) {
@@ -1152,7 +1155,7 @@ for (const [id, value] of [
 ] as const) {
   if (value !== undefined) ui.set(id, value);
 }
-if (RENDER_SCALE !== undefined && RENDER_SCALE < 1) {
+if (RENDER_SCALE < 1) {
   ui.set("fsr3", true);
   ui.set("jitter", true);
   ui.set("render-scale", RENDER_SCALE);

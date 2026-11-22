@@ -30,7 +30,7 @@ const root = resolve(import.meta.dirname, "../../..");
 // --scene=sponza (default) | dungeon (raw source glb, ?mode=raw).
 const SCENE = option("scene", "sponza");
 const SCENE_SPEC = {
-  sponza: { config: "examples/integrated/sponza/vite.config.ts", path: "/integrated/sponza/?performanceCapture=1",
+  sponza: { config: "examples/integrated/sponza/vite.config.ts", path: "/integrated/sponza/?performanceCapture=1&renderScale=1",
     model: "examples/integrated/sponza/assets/source/Sponza.gltf", cache: ".local/audit/sponza-ref" },
   dungeon: { config: "examples/integrated/dungeon-warkarma-texture-compression/vite.config.ts",
     path: "/integrated/dungeon-warkarma-texture-compression/?performanceCapture=1&mode=raw",

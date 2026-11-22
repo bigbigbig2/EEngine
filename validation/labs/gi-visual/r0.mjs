@@ -46,7 +46,7 @@ try {
   let rect = null;
   const gv = (name, ...params) => page.evaluate(({ name, params }) => window.giVisual[name](...params), { name, params });
   const load = async (gi) => {
-    await page.goto(`${lab.origin}/integrated/sponza/?performanceCapture=1${gi ? "" : "&gi=0"}`, { waitUntil: "domcontentloaded" });
+    await page.goto(`${lab.origin}/integrated/sponza/?performanceCapture=1&renderScale=1${gi ? "" : "&gi=0"}`, { waitUntil: "domcontentloaded" });
     const started = Date.now();
     for (;;) {
       const state = await page.evaluate(() => ({ report: window.sponzaDemo?.report?.() ?? null, devtools: !!window.rendererDevTools }));
