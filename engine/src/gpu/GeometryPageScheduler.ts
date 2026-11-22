@@ -5,7 +5,10 @@ import {
 } from "../assets/geometry-product/GeometryQueryProduct.js";
 import {
   GeometryPageDemandBatchV1,
+  GEOMETRY_PAGE_DEMAND_FLAG_CURRENT_VIEW_MISSING,
+  GEOMETRY_PAGE_DEMAND_FLAG_PREDICTIVE,
   GEOMETRY_PAGE_DEMAND_FLAG_RESIDENT_USAGE,
+  GEOMETRY_PAGE_DEMAND_FLAG_SHADOW,
   unpackGeometryPageDemandHeaderV1,
   type GeometryPageDemandV1,
 } from "./GeometryPageDemandAbiV1.js";
@@ -278,6 +281,8 @@ interface Operation {
   age: number;
   lastSeen: number;
   lastFeedbackFrame: number;
+  /** Feedback frame of the last render-dependency refresh (review 10.20). */
+  dependencyFrame?: number;
   consumers: number;
   readonly views: Set<object>;
   readonly shadows: Set<object>;
@@ -719,6 +724,49 @@ export class GeometryPageSchedulerV1 {
         continue;
       }
       const existing = product.operations.get(pageId);
+      if (existing && !records && existing.state !== "resident" && existing.state !== "retiring") {
+        // Fast path (review 10.20): a pending page re-requested with no new
+        // flag or consumer only refreshes liveness and, when it grew, its
+        // priority. Each GPU readback repeats ~5.7k pending pages on Zorah;
+        // a materialized record and full re-index for each cost ~165 ms/s.
+        // Readback records carry no query flag; flags come from the packed word.
+        const packed = words[at + 3]!;
+        const viewMissing = (packed & GEOMETRY_PAGE_DEMAND_FLAG_CURRENT_VIEW_MISSING) !== 0;
+        const shadow = (packed & GEOMETRY_PAGE_DEMAND_FLAG_SHADOW) !== 0;
+        const predictive = (packed & GEOMETRY_PAGE_DEMAND_FLAG_PREDICTIVE) !== 0;
+        const consumers = (viewMissing ? 1 : 0) | (shadow ? 2 : 0) | (predictive ? 8 : 0);
+        const demand = existing.demand;
+        if (
+          (existing.consumers | consumers) === existing.consumers &&
+          (demand.currentViewMissing || !viewMissing) &&
+          (demand.shadow || !shadow) &&
+          (!demand.predictive || predictive)
+        ) {
+          const merged = this.updatePriority(existing, packed & 0xffff, nowMs);
+          existing.age++;
+          existing.lastSeen = nowMs;
+          existing.lastFeedbackFrame = this.#feedbackFrame;
+          if (viewMissing) {
+            this.trackView(existing, consumer);
+          }
+          if (shadow) {
+            this.trackView(existing, consumer, true);
+          }
+          if (merged !== demand.priority) {
+            // A queued page's projected error grows as the camera approaches:
+            // only its own priority heap reorders (half of all re-sightings).
+            existing.demand = { ...demand, priority: merged };
+            this.#reprioritize(existing);
+          }
+          this.#touchExpiry(existing);
+          // Expiry needs 2 s and 2 feedback frames unseen, so dependencies of
+          // an unchanged pending page are refreshed every 8 feedback frames.
+          if (this.#feedbackFrame - (existing.dependencyFrame ?? -Infinity) >= DEPENDENCY_REFRESH_FRAMES) {
+            this.addRenderDependencies(existing, consumer, RESIGHTED[(viewMissing ? 1 : 0) | (shadow ? 2 : 0)]!);
+          }
+          continue;
+        }
+      }
       if (existing) {
         if (existing.state === "resident" || existing.state === "retiring") {
           existing.consumers = 0;
@@ -785,7 +833,12 @@ export class GeometryPageSchedulerV1 {
     this.pump(nowMs);
   }
 
-  private addRenderDependencies(operation: Operation, consumer: object, demand: GeometryPageDemandV1): void {
+  private addRenderDependencies(
+    operation: Operation,
+    consumer: object,
+    demand: Pick<GeometryPageDemandV1, "currentViewMissing" | "shadow">,
+  ): void {
+    operation.dependencyFrame = this.#feedbackFrame;
     if (operation.demand.query && !operation.demand.currentViewMissing && !operation.demand.shadow) return;
     const product = operation.product;
     for (const dependency of product.renderDependencies?.(operation.demand.pageId) ?? []) {
@@ -799,6 +852,15 @@ export class GeometryPageSchedulerV1 {
           this.trackView(existing, shadow, true, operation.shadowFrames.get(shadow));
         if (demand.currentViewMissing) this.trackView(existing, consumer);
         if (demand.shadow) this.trackView(existing, consumer, true);
+        if (
+          (existing.consumers | operation.consumers) === existing.consumers &&
+          (existing.demand.currentViewMissing || !operation.demand.currentViewMissing) &&
+          (existing.demand.shadow || !operation.demand.shadow)
+        ) {
+          // Only liveness changed: no scheduling key moved (review 10.20).
+          this.#touchExpiry(existing);
+          continue;
+        }
         existing.consumers |= operation.consumers;
         existing.demand = {
           ...existing.demand,
@@ -1764,6 +1826,26 @@ export class GeometryPageSchedulerV1 {
     if (state.operations.size === 0) this.#worldOperations.delete(world!);
   }
 
+  /** Priority orders the queued/ready heaps and their product heaps only;
+   * locality, delay, submission and expiry membership do not depend on it. */
+  #reprioritize(operation: Operation): void {
+    const product = operation.product;
+    if (product.queued.has(operation)) {
+      product.queued.update(operation);
+      this.refreshSource(product);
+    } else if (product.ready.has(operation)) {
+      product.ready.update(operation);
+      this.refreshReady(product);
+    }
+  }
+
+  /** lastSeen orders the expiry heap; only that heap moves on a re-sighting. */
+  #touchExpiry(operation: Operation): void {
+    if (this.#expiry.has(operation)) {
+      this.#expiry.update(operation);
+    }
+  }
+
   private indexOperation(operation: Operation): void {
     const product = operation.product;
     this.#unindexLocality(operation);
@@ -2127,6 +2209,16 @@ function percentile(samples: readonly number[], quantile: number): number {
   const sorted = [...samples].sort((a, b) => a - b);
   return sorted[Math.min(sorted.length - 1, Math.floor(sorted.length * quantile))]!;
 }
+
+/** Feedback frames between dependency refreshes of an unchanged pending page. */
+const DEPENDENCY_REFRESH_FRAMES = 8;
+/** Re-sighting flags by (viewMissing | shadow << 1), for addRenderDependencies. */
+const RESIGHTED = [
+  { currentViewMissing: false, shadow: false },
+  { currentViewMissing: true, shadow: false },
+  { currentViewMissing: false, shadow: true },
+  { currentViewMissing: true, shadow: true },
+] as const;
 
 function demandConsumers(demand: GeometryPageDemandV1): number {
   return (

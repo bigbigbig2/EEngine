@@ -11,6 +11,10 @@ export class GeometryOperationHeap<T extends object> {
     return this.values[0];
   }
 
+  has(value: T): boolean {
+    return this.indices.has(value);
+  }
+
   update(value: T): void {
     const old = this.indices.get(value);
     if (old === undefined) {
