@@ -45,7 +45,7 @@ export class GiGpuOwner {
   protected allocate(label: string, bytes: number, usage: number): GPUBuffer {
     const size = Math.max(16, Math.ceil(bytes / 4) * 4);
     if (!Number.isSafeInteger(size) || this.byteLength + size > this.maximumBytes) {
-      throw new RangeError(`${this.owner} ${label} exceeds the admitted owner bytes`);
+      throw new RangeError(`${this.owner} ${label} exceeds the admitted owner bytes (${this.usage()})`);
     }
     const buffer = this.device.createBuffer({
       label: `${this.owner}/${label}`,
@@ -69,6 +69,22 @@ export class GiGpuOwner {
       );
     }
     return buffer;
+  }
+
+  /** Live bytes by buffer label and the deferred (retired, awaiting a fence) share,
+   * for budget failures. */
+  private usage(): string {
+    const byLabel = new Map<string, { count: number; bytes: number }>();
+    for (const buffer of this.buffers) {
+      const label = buffer.label.slice(this.owner.length + 1);
+      const entry = byLabel.get(label) ?? { count: 0, bytes: 0 };
+      entry.count++;
+      entry.bytes += buffer.size;
+      byLabel.set(label, entry);
+    }
+    const deferred = this.deferred.reduce((sum, buffer) => sum + buffer.size, 0);
+    const parts = [...byLabel].map(([label, e]) => `${label} ${e.count}x ${e.bytes} B`);
+    return `${this.byteLength} of ${this.maximumBytes} B; deferred ${this.deferred.length} / ${deferred} B; ${parts.join(", ")}`;
   }
 
   /** Buffers no future command binds. They are destroyed after the fence of the

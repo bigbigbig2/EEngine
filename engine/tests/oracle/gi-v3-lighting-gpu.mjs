@@ -246,7 +246,7 @@ export async function runGiV3LightingGpu(device) {
     words = await readWords(device, world.voxels);
     indices.forEach((voxel) => {
       const history = words[voxel * world.capacity.voxelWords + STORE.voxel.history];
-      assert.equal(history & 0xffff, 1, "new epoch restarts the Welford sample count");
+      assert.equal(history & 0xffff, 1, "new epoch restarts the Welford sample count (and clears the pending change)");
     });
 
     // 7. Physical sky capture compiles, binds and stays finite.

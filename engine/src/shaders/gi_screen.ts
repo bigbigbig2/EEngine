@@ -193,8 +193,8 @@ var output_texture: texture_storage_2d<rgba16float, write>;
 @group(0) @binding(${S.visibility})
 var visibility_texture: texture_storage_2d<rgba8unorm, write>;
 
-// D texel surface cache (W7 A1): (reverse-Z depth, octahedral normal, probe
-// confidence); 0 depth = no surface. Written by reconstruct (geometry_output),
+// D texel surface cache (W7 A1): (reverse-Z depth, octahedral normal, packed
+// probe confidence and foliage level, gi_pack_geometry); 0 depth = no surface. Written by reconstruct (geometry_output),
 // read by denoise / temporal (geometry_texture); the unused side is a dummy.
 @group(0) @binding(${S.geometry})
 var geometry_texture: texture_2d<f32>;
@@ -1268,13 +1268,49 @@ fn filter_far(@builtin(global_invocation_id) id: vec3u) {
   gi_spatial_filter(vec2u(id.x % frame.size.z, id.x / frame.size.z), 3, GI_PROBES_NEAR, GI_PROBES_FAR);
 }
 
-fn gi_surface_weight(probe: GiProbe, surface: GiSurface) -> f32 {
+fn gi_surface_weight(probe: GiProbe, surface: GiSurface, foliage: f32) -> f32 {
   let delta = probe.position.xyz - surface.position;
   let a = dot(delta, surface.normal);
   let b = dot(delta, probe.normal.xyz);
   let inv = 1.0 / max(surface.depth, 0.1);
   let facing = max(dot(probe.normal.xyz, surface.normal) * 0.5 + 0.5, 0.0);
-  return exp(-(a * a + b * b) * inv * inv * 7000.0) * facing * facing;
+  // W7 V1: on foliage the plane distances follow the noisy normals as well.
+  let plane = (a * a + b * b) * mix(1.0, 0.25, foliage);
+  return exp(-plane * inv * inv * 7000.0) * mix(facing * facing, 1.0, foliage);
+}
+
+// W7 V1: share of unstable geometry around an output texel, 0 (planes, single
+// silhouettes) to 1 (alpha-tested foliage): the fraction of 3x3 samples at a
+// 2 px stride whose depth cross is not on one plane, above a silhouette's share.
+// Depth-reconstructed normals there change every frame with the TAA jitter.
+fn gi_foliage(pixel: vec2i) -> f32 {
+  var counted = 0.0;
+  var unstable = 0.0;
+  for (var dy = -1; dy <= 1; dy++) {
+    for (var dx = -1; dx <= 1; dx++) {
+      let p = pixel + vec2i(dx, dy) * 2;
+      if (gi_depth(p) <= 0.0) {
+        continue;
+      }
+      counted += 1.0;
+      unstable += select(1.0, 0.0, gi_probe_interior(p));
+    }
+  }
+  return saturate((unstable / max(counted, 1.0) - 0.4) / 0.4);
+}
+
+// Reconstruct geometry cache a (W7 A2, V1): 2 x foliage level (0..7) + probe
+// confidence (0..1).
+fn gi_pack_geometry(confidence: f32, foliage: f32) -> f32 {
+  return 2.0 * round(saturate(foliage) * 7.0) + saturate(confidence);
+}
+
+fn gi_geometry_foliage(a: f32) -> f32 {
+  return floor(a * 0.5) / 7.0;
+}
+
+fn gi_geometry_confidence(a: f32) -> f32 {
+  return a - 2.0 * floor(a * 0.5);
 }
 
 fn gi_output_pixel(texel: vec2u) -> vec2i {
@@ -1297,6 +1333,7 @@ fn reconstruct(@builtin(global_invocation_id) id: vec3u) {
   let base = vec2i(floor(position));
   let fraction = fract(position);
   let cap = max(frame.reserved.x, 1.0);
+  let foliage = gi_foliage(pixel);
   var total = 0.0;
   var light = vec3f(0.0);
   var sky = 0.0;
@@ -1341,14 +1378,21 @@ fn reconstruct(@builtin(global_invocation_id) id: vec3u) {
         if (ring == 1u) {
           spatial = wanted * max(1.0 - length(vec2f(f32(dx), f32(dy)) - fraction) / 2.9, 0.02) * 0.5;
         }
-        let weight = max(spatial, 0.001) * gi_surface_weight(probe, surface);
+        let weight = max(spatial, 0.001) * gi_surface_weight(probe, surface, foliage);
         // W7 P1-1: among the probes that support this texel, settled ones outweigh
         // fresh ones (probes of the four interleave phases differ in age while the
         // camera moves). Support (total) keeps the unweighted sum.
         let reliability = max(traced / cap, 1.0 / cap);
         // W7 B3: the quadratic band of a probe with few traces is mostly noise.
         let l2 = saturate((traced / cap - 0.125) / 0.375);
-        light += sh_irradiance(probe, surface.normal, l2) * weight * reliability;
+        // W7 V1: foliage takes half of the opposite-side irradiance (thin
+        // two-sided leaves, cf. Lumen's two-sided foliage), so the noisy normal
+        // moves it less.
+        var irradiance = sh_irradiance(probe, surface.normal, l2 * (1.0 - foliage));
+        if (foliage > 0.0) {
+          irradiance = mix(irradiance, sh_irradiance(probe, -surface.normal, 0.0), 0.5 * foliage);
+        }
+        light += irradiance * weight * reliability;
         sky += probe.sh[1].w * weight * reliability;
         normaliser += weight * reliability;
         total += weight;
@@ -1358,9 +1402,51 @@ fn reconstruct(@builtin(global_invocation_id) id: vec3u) {
   // No plane-compatible probe (edges, contacts): confidence 1 keeps the
   // unstabilised temporal behaviour there.
   let confidence = select(1.0, saturate(traces / (traces_total * cap)), traces_total > 1e-4);
-  textureStore(geometry_output, vec2i(id.xy), vec4f(surface.z, gi_oct_encode(surface.normal), confidence));
+  textureStore(geometry_output, vec2i(id.xy), vec4f(surface.z, gi_oct_encode(surface.normal), gi_pack_geometry(confidence, foliage)));
   // a: 1 + sky visibility for probe support, 0.5 for the world fallback (no
   // visibility estimate), 0 unsupported.
+  // W7 V2: no plane-compatible probe (alpha-tested leaves a few cm in front of the
+  // surface they cover, thin geometry): before the world fallback, the probes of
+  // the 4x4 neighbourhood weighted by world distance only (Gaussian over three
+  // probe spacings on this surface + 5 cm, cut at twice that). The world clipmap is coarse and nearly black at MASK
+  // foliage (coverage from winner fragments), and a leaf pixel switching between
+  // probe support and the fallback with the TAA jitter flickered every frame
+  // (Sponza vines). Distance keeps it from borrowing across depth edges.
+  if (total < 0.05) {
+    let reach = 3.0 * f32(GI_PROBE_SPACING) * gi_pixel_angle() * surface.depth + 0.05;
+    var near_light = vec3f(0.0);
+    var near_sky = 0.0;
+    var near_weight = 0.0;
+    for (var dy = -1; dy <= 2; dy++) {
+      for (var dx = -1; dx <= 2; dx++) {
+        let c = base + vec2i(dx, dy);
+        if (any(c < vec2i(0)) || any(c >= vec2i(frame.size.zw))) {
+          continue;
+        }
+        let slot = u32(c.y) * frame.size.z + u32(c.x);
+        let probe = probes[gi_probe_index(GI_PROBES_FAR, slot)];
+        if (probe.position.w <= 0.0) {
+          continue;
+        }
+        let distance = length(probe.position.xyz - surface.position) / reach;
+        if (distance >= 2.0) {
+          continue;
+        }
+        let traced = min(probes[gi_probe_index(GI_PROBES_RAW, slot)].sh[0].w, cap);
+        let w = exp(-distance * distance) * max(traced / cap, 1.0 / cap);
+        let irradiance = mix(sh_irradiance(probe, surface.normal, 0.0), sh_irradiance(probe, -surface.normal, 0.0), 0.25);
+        near_light += irradiance * w;
+        near_sky += probe.sh[1].w * w;
+        near_weight += w;
+      }
+    }
+    if (near_weight > 1e-4) {
+      light = near_light;
+      sky = near_sky;
+      normaliser = near_weight;
+      total = 0.05;
+    }
+  }
   var value = vec4f(0.0);
   if (total >= 0.05) {
     value = vec4f(light / normaliser, 1.0 + saturate(sky / normaliser));
@@ -1490,6 +1576,11 @@ fn temporal(@builtin(global_invocation_id) id: vec3u) {
   let position = gi_pixel_position(pixel, z);
   let depth = gi_linear_depth(position);
   let current = textureLoad(reconstructed, texel, 0);
+  let geometry = textureLoad(geometry_texture, texel, 0).w;
+  // W7 V1: on foliage the reprojected depth lands on a leaf or the surface behind
+  // it from frame to frame; a 2% match rejected the history there every frame.
+  let foliage = gi_geometry_foliage(geometry);
+  let depth_tolerance = mix(0.02, 0.1, foliage);
   // Probe visibility is already accumulated per probe; no pixel history.
   // A texel without its own probe estimate (world fallback, a < 1) borrows the
   // plane-compatible probe visibility of its 5x5 neighbourhood instead of
@@ -1577,7 +1668,7 @@ fn temporal(@builtin(global_invocation_id) id: vec3u) {
             continue;
           }
           let sample = textureLoad(history, p, 0);
-          if (sample.w <= 0.0 || abs(sample.w - expected) > expected * 0.02 + 0.02) {
+          if (sample.w <= 0.0 || abs(sample.w - expected) > expected * depth_tolerance + 0.02) {
             continue;
           }
           let w = max(select(1.0 - fraction.x, fraction.x, x == 1) * select(1.0 - fraction.y, fraction.y, y == 1), 0.001);
@@ -1596,7 +1687,7 @@ fn temporal(@builtin(global_invocation_id) id: vec3u) {
   // (disocclusion / cut) while D is supported, so TAA does not keep stale GI.
   let reactive = select(0.0, 1.0, supported && history_weight <= 0.0 && frame.work.w != 0u);
   // Probe confidence of this texel (reconstruct, W7 A2): 1 = settled probes.
-  let confidence = textureLoad(geometry_texture, texel, 0).w;
+  let confidence = gi_geometry_confidence(geometry);
   let fresh = 1.0 - confidence;
   // W7 F3: frames accumulated in this texel's pixel history (1 = new this frame).
   // Lowering the blend weight for fresh probes assumes the history is better than

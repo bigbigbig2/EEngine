@@ -477,6 +477,8 @@ fn gather(@builtin(global_invocation_id) id: vec3u, @builtin(local_invocation_in
   }
 }
 
+const GI_HISTORY_SAMPLES: u32 = 0x3fffu;
+
 fn luminance(value: vec3f) -> f32 {
   return dot(value, vec3f(0.2126, 0.7152, 0.0722));
 }
@@ -505,6 +507,8 @@ fn publish(@builtin(global_invocation_id) id: vec3u, @builtin(local_invocation_i
     for (var slot = 0u; slot < faces; slot++) {
       target_faces[slot] = bitcast<vec3f>(work[at + slot].xyz);
     }
+    // Direct light alone (sun, lights), before the gather rays are added (W7 W1).
+    var direct_faces = target_faces;
     // Cosine-sampled estimator of E_f / pi. The surface occludes its back hemisphere,
     // so front faces integrate over the n hemisphere; the back faces of a two-sided
     // voxel integrate over -n from its back rays (W6 S5b).
@@ -536,9 +540,11 @@ fn publish(@builtin(global_invocation_id) id: vec3u, @builtin(local_invocation_i
     let statistics = unpack2x16float(gi_world_voxels[base + GI_VOXEL_STATISTICS]);
     let updated = gi_world_voxels[base + GI_VOXEL_UPDATED];
     let epoch = frame.work.w & 0xffffu;
-    let samples = history & 0xffffu;
+    // History word: epoch (16) | pending change direction (2, W7) | samples (14).
+    let samples = history & GI_HISTORY_SAMPLES;
+    let pending = (history >> 14u) & 3u;
     let first = samples == 0u || (history >> 16u) != epoch;
-    let count = select(min(samples + 1u, 65535u), 1u, first);
+    let count = select(min(samples + 1u, GI_HISTORY_SAMPLES), 1u, first);
     // Ambient-cube irradiance along the voxel normal drives the Welford statistics.
     var along = vec3f(0.0);
     for (var axis = 0u; axis < 3u; axis++) {
@@ -548,6 +554,14 @@ fn publish(@builtin(global_invocation_id) id: vec3u, @builtin(local_invocation_i
       }
     }
     let target_luminance = luminance(along);
+    var direct_along = vec3f(0.0);
+    for (var axis = 0u; axis < 3u; axis++) {
+      let slot = gi_world_face_slot(surface.normal_word, axis, surface.normal[axis] >= 0.0);
+      if (slot != GI_INVALID) {
+        direct_along += direct_faces[slot] * surface.normal[axis] * surface.normal[axis];
+      }
+    }
+    let direct_luminance = luminance(direct_along);
     if (!valid || !(target_luminance >= 0.0) || target_luminance > 65000.0 * gi_world.scale.y) {
       atomicAdd(&counters[2], 1u);
     } else {
@@ -561,9 +575,25 @@ fn publish(@builtin(global_invocation_id) id: vec3u, @builtin(local_invocation_i
       // outright (world flicker). Change detection instead: a target outside the
       // voxel's own noise band (3 sigma + 10%) is a lighting change, and the blend
       // ramps to 1 at twice the band; inside it the blend is 1/count to the floor.
+      // W7 W1: an increase the direct light does not explain is confirmed only by a
+      // second consecutive update above the band. Two gather rays make the target
+      // heavy-tailed upwards (a voxel in sun shadow sees the sunlit courtyard
+      // through a few openings): a single bright update replaced the value while
+      // dark ones blended at the floor, so shadowed bounce read 1.2-1.3x the
+      // path-traced reference (gi-arcade). DDGI likewise keeps hysteresis against
+      // single noisy updates. Decreases and direct-light changes (sun, VSM pages
+      // refining while the camera moves) stay immediate. The voxel waiting for its
+      // confirmation is queued for the next frame's update (screen-visible bucket):
+      // waiting for its regular refresh (10-25 frames) made the world lag and raised
+      // the walking noise in the Sponza upper corridor by half.
       _ = response;
       let band = 3.0 * sqrt(max(statistics.y, 0.0)) + 0.1 * statistics.x + 1e-6;
-      let change = saturate(abs(target_luminance - statistics.x) / band - 1.0);
+      let outside = abs(target_luminance - statistics.x) > band;
+      let side = select(2u, 1u, target_luminance > statistics.x);
+      let immediate = side == 2u || direct_luminance > statistics.x + band;
+      let confirmed = outside && (immediate || pending == side);
+      let next_pending = select(0u, side, outside && !confirmed);
+      let change = select(0.0, saturate(abs(target_luminance - statistics.x) / band - 1.0), confirmed);
       let alpha = select(max(max(max(alpha_floor, 1.0 / f32(count)), age_weight * alpha_floor * 2.0), change), 1.0, first);
       let delta = target_luminance - statistics.x;
       let next_mean = select(statistics.x + delta / f32(count), target_luminance, first);
@@ -576,7 +606,11 @@ fn publish(@builtin(global_invocation_id) id: vec3u, @builtin(local_invocation_i
         let value = mix(previous, target_faces[slot], alpha);
         gi_world_voxels[base + GI_VOXEL_FACES + slot] = gi_rgb9e5_pack(value / gi_world.scale.y);
       }
-      gi_world_voxels[base + GI_VOXEL_HISTORY] = (epoch << 16u) | count;
+      gi_world_voxels[base + GI_VOXEL_HISTORY] = (epoch << 16u) | (select(next_pending, 0u, first) << 14u) | count;
+      if (next_pending != 0u && !first) {
+        let queued = atomicAdd(&gi_world_control[GI_CONTROL_VISIBLE_TAIL], 1u);
+        atomicStore(&gi_world_control[gi_world.queues.z + queued % gi_world.queues.w], surface.voxel);
+      }
       gi_world_voxels[base + GI_VOXEL_STATISTICS] = pack2x16float(vec2f(next_mean, max(next_variance, 0.0)));
       gi_world_voxels[base + GI_VOXEL_UPDATED] = frame.work.z;
       atomicAdd(&counters[select(1u, 0u, first)], 1u);

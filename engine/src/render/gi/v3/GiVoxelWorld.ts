@@ -743,8 +743,17 @@ export class GiVoxelWorld extends GiGpuOwner {
     });
   }
 
-  /** Release the world's binding caches for a retired snapshot. */
+  /** Release the world's binding caches for a retired snapshot. Its binding's
+   * parameter / route buffers go back to the owner budget after the next fence:
+   * dropping only the map entry kept them allocated, and every clipmap scroll
+   * while the camera moves retires a snapshot, so a walk exhausted the budget
+   * (6378 live segment-parameter buffers, "segment parameters exceeds the
+   * admitted owner bytes"). */
   forget(snapshot: GiBrickPoolSnapshot): void {
+    const binding = this.snapshotBindings.get(snapshot);
+    if (binding !== undefined) {
+      this.deferRelease(binding.owned);
+    }
     this.snapshotBindings.delete(snapshot);
     if (this.boundSnapshot === snapshot) {
       this.boundSnapshot = null;

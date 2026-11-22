@@ -600,7 +600,7 @@ export function install() {
           }
           const position = [0, 1, 2].map((a) => (key[a] * 8 + [cell & 7, (cell >> 3) & 7, cell >> 6][a] + 0.5) * h);
           list.push({ level, position, normal, albedo, coverage: (m >>> 24) / 255, incident: along,
-            emissive: rgb9e5(voxelWords[at + STORE.voxel.emissive]), samples: voxelWords[at + STORE.voxel.history] & 0xffff });
+            emissive: rgb9e5(voxelWords[at + STORE.voxel.emissive]), samples: voxelWords[at + STORE.voxel.history] & 0x3fff });
         }
       }
       // CPU sun visibility through the store's own occupancy for a deterministic

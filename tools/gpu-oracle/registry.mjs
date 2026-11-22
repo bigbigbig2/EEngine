@@ -48,6 +48,16 @@ const entries = [
       "GI effect layer 1: sun bounce energy and colour (red-wall bleeding, shadowed gallery under a blue sky) in sun-only / sky-only / both cases against an RGB CPU path tracer; fails on energy, chroma or additivity errors."
   }),
   Object.freeze({
+    name: "gi-arcade",
+    file: "engine/tests/oracle/gi-arcade-gpu.mjs",
+    entry: "runGiArcadeGpu",
+    requiredLimits: { maxStorageBuffersPerShaderStage: 16 },
+    allowPrefixes: ["engine/src/render/assets/", "engine/src/assets/web-cook/wasm/vendor/", ".local/extreme-web-asset/"],
+    timeoutMs: 1_200_000,
+    description:
+      "GI effect: Sponza-like arcade behind a colonnade facing a sunlit courtyard; static D energy in the shadowed arcade vs an RGB CPU path tracer (sun, sun + sky) and the D brightness on arrival after walking vs the same pose settled."
+  }),
+  Object.freeze({
     name: "gi-screen-equivalence",
     file: "engine/tests/oracle/gi-screen-equivalence-gpu.mjs",
     entry: "runGiScreenEquivalenceGpu",
