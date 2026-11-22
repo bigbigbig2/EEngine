@@ -61,6 +61,14 @@ const FEATURE_OVERRIDES = Object.freeze({
   hzb: featureSwitch("hzb"),
   gi: featureSwitch("gi")
 });
+// ?renderScale=0.75: start with FSR3 + jitter at that internal scale (default native 1).
+const RENDER_SCALE = ((): number | undefined => {
+  const value = query.get("renderScale");
+  if (value === null) return undefined;
+  const scale = Number(value);
+  if (!(scale > 0 && scale <= 1)) throw new RangeError("renderScale must be in (0, 1]");
+  return scale;
+})();
 const canvas = element<HTMLCanvasElement>("viewport");
 const scene = new Scene();
 const camera = new PerspectiveCamera();
@@ -633,7 +641,7 @@ async function start(): Promise<void> {
     autoExposure,
     fixedExposure,
     exposure,
-    renderScale: 1
+    renderScale: RENDER_SCALE ?? 1
   });
   await loader.initialize(renderer, { context });
   if (closing) {
@@ -1143,6 +1151,11 @@ for (const [id, value] of [
   ["gi", FEATURE_OVERRIDES.gi]
 ] as const) {
   if (value !== undefined) ui.set(id, value);
+}
+if (RENDER_SCALE !== undefined && RENDER_SCALE < 1) {
+  ui.set("fsr3", true);
+  ui.set("jitter", true);
+  ui.set("render-scale", RENDER_SCALE);
 }
 void start()
   .then(() => {

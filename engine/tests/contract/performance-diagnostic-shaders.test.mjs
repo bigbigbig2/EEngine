@@ -157,3 +157,18 @@ fn native_material_sample_0(material_base: u32, footprint: NativeVtCoord) -> vec
   assert.doesNotMatch(v45, /(?<!fn )\bnative_vt_record(_hit)?\(/);
   assert.doesNotMatch(v45, /level \+= 1u;/);
 });
+
+test("Final Pixel with GI compiles for unlit and bootstrap profiles (no dangling GI reactivity call)", () => {
+  const graph = new AppearanceGraphBuilder();
+  graph.output("baseColor", graph.input("vertexColor", 3, "geometry"));
+  const program = lowerNativeMaterial(compileAppearanceGraph(graph.build()));
+  for (const unlit of [false, true]) for (const bootstrap of [false, true]) for (const forward of [false, true]) {
+    if (bootstrap && forward) continue; // rejected profile
+    const source = nativeSurfaceWgsl(program, {
+      compact: true, unlit, bootstrap, forward, reactive: true, finalPixel: true, globalIllumination: true, physicalSun: true
+    });
+    if (/native_gi_reactive\(pixel\)/.test(source)) {
+      assert.match(source, /fn native_gi_reactive\(/, JSON.stringify({ unlit, bootstrap, forward }));
+    }
+  }
+});

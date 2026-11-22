@@ -301,7 +301,8 @@ fn native_vt_sample_data_coord(
     min(ceil(coord.pmax / max(coord.pmin, 1e-30)), max_aniso),
     linear && max_aniso > 1.0
   );
-  let lambda = clamp(0.5 * log2(max(coord.pmax / max(anisotropy, 1.0), 1e-30)), 0.0, f32(levels - 1u));
+  // settings.source.x: LOD bias of the output pixel footprint under upscaling (0 at native).
+  let lambda = clamp(0.5 * log2(max(coord.pmax / max(anisotropy, 1.0), 1e-30)) + bitcast<f32>(settings.source.x), 0.0, f32(levels - 1u));
   // Choose the level(s) first: one lookup and one physical sample call site per level.
   var level_a = 0u;
   var level_b = 0u;
@@ -351,7 +352,8 @@ fn native_vt_sample_color_coord(
     min(ceil(coord.pmax / max(coord.pmin, 1e-30)), max_aniso),
     linear && max_aniso > 1.0
   );
-  let lambda = clamp(0.5 * log2(max(coord.pmax / max(anisotropy, 1.0), 1e-30)), 0.0, f32(levels - 1u));
+  // settings.source.x: LOD bias of the output pixel footprint under upscaling (0 at native).
+  let lambda = clamp(0.5 * log2(max(coord.pmax / max(anisotropy, 1.0), 1e-30)) + bitcast<f32>(settings.source.x), 0.0, f32(levels - 1u));
   // Choose the level(s) first: one lookup and one physical sample call site per level.
   var level_a = 0u;
   var level_b = 0u;

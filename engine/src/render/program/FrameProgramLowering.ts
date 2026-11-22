@@ -1220,6 +1220,8 @@ function compileSceneGraph(
         depth: frame.depth.gpu_texture,
         reactive: texture(reactive),
         temporalActive: frameTemporalPolicy(request) !== "bypass",
+        mipBias:
+          request.internalWidth < request.outputWidth ? Math.log2(request.internalWidth / request.outputWidth) : 0,
         temporal: {
           seed: texture(seed),
           identity: texture(identity),

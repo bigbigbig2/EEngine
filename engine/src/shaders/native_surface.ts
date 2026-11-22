@@ -683,7 +683,7 @@ ${solar}
     return { lighting: solarDeclarations, material: bootstrapMaterial };
   }
   const reflections = isSssrProfile(profile.reflections);
-  const gi = !!profile.finalPixel && !!profile.globalIllumination;
+  const gi = !!profile.finalPixel && !!profile.globalIllumination && !profile.bootstrap && !profile.unlit;
   const hasCoat = program.outputs.coatWeight !== undefined;
   const hasCoatNormal = program.outputs.coatNormalTS !== undefined;
   const hasBaseNormal = program.outputs.normalTS !== undefined;
@@ -1056,7 +1056,9 @@ export function nativeSurfaceWgsl(
     needs |= (1 << 5) | (1 << 7);
   }
   const reflections = isSssrProfile(profile.reflections);
-  const gi = !!profile.finalPixel && !!profile.globalIllumination;
+  // Unlit and bootstrap shading return before the GI helpers are emitted
+  // (nativeSurfaceShadingWgsl); they receive no GI, so no GI reactivity either.
+  const gi = !!profile.finalPixel && !!profile.globalIllumination && !profile.bootstrap && !profile.unlit;
   const reactiveDeclaration = profile.finalPixel
     ? nativeTemporalSeedWgsl(0, 6, 8, 9)
     : nativeResponseWgsl(!!profile.reactive);

@@ -87,6 +87,9 @@ export interface NativeSurfaceFrame {
   readonly reactive?: GPUTexture;
   /** Whether temporal anti-aliasing / reconstruction is active this frame. */
   readonly temporalActive?: boolean;
+  /** Texture LOD bias in mips (log2 internal / output width when upscaling, else 0):
+   * materials pick the mip of the output pixel footprint, not the internal one. */
+  readonly mipBias?: number;
   /** Temporal owns production Seed outputs and successful-submit view roles. */
   readonly temporal?: {
     readonly seed: GPUTexture;
@@ -539,6 +542,7 @@ export class NativeSurface {
       words.fill(0, 0, 8);
       words[2] = Number(frame.background === undefined && state.bins.queue === null && state.routes.length > 0);
       words[3] = Number(frame.temporalActive ?? false);
+      floats[0] = frame.mipBias ?? 0;
       words[NATIVE_SURFACE_DEBUG_WORDS.borders] = Number(frame.diagnostic?.borders ?? false);
       floats[5] = frame.giContactOcclusion ?? 0;
       words[NATIVE_SURFACE_DEBUG_WORDS.mode] = frame.diagnostic?.mode ?? 0;
