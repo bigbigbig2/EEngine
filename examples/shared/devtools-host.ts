@@ -74,7 +74,10 @@ export function demoDiagnosticExperiment(query: URLSearchParams): RendererConfig
   return Object.freeze({
     nativeCostSlice:
       (slice as NonNullable<RendererConfig["diagnosticExperiment"]>["nativeCostSlice"]) ?? undefined,
-    vsmReceiverDemand: query.get("vsmDemandDiagnostics") === "1"
+    vsmReceiverDemand: query.get("vsmDemandDiagnostics") === "1",
+    nativeSurfaceBinTiming: query.get("nativeSurfaceBinTiming") === "1",
+    nativeVtProbe:
+      (query.get("nativeVtProbe") as NonNullable<RendererConfig["diagnosticExperiment"]>["nativeVtProbe"]) ?? undefined
   });
 }
 

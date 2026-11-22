@@ -1269,17 +1269,24 @@ export class NativeSurface {
       });
       initialize.end();
     }
-    const pass = beginNativeComputePass(encoder, 193, { label: "NativeSurface/native winner shading" });
+    // Diagnostic (RendererDiagnosticExperiment.nativeSurfaceBinTiming): one pass per
+    // execution bin, so scope 193 occurrence k times bin k alone.
+    const perBin = this.graphics?.diagnosticExperiment.nativeSurfaceBinTiming === true && state.routes.length > 1;
+    let pass: GPUComputePassEncoder | null = null;
     for (const [bin, route] of state.routes.entries()) {
+      if (pass === null || perBin) {
+        pass?.end();
+        pass = beginNativeComputePass(encoder, 193, { label: `NativeSurface/native winner shading${perBin ? ` bin ${bin}` : ""}` });
+      }
       pass.setPipeline(route.pipeline);
-      route.groups.forEach((group, index) => pass.setBindGroup(index, group));
+      route.groups.forEach((group, index) => pass!.setBindGroup(index, group));
       if (state.bins.queue !== null) {
         pass.dispatchWorkgroupsIndirect(state.bins.queue, state.bins.indirectOffset(bin, 0));
       } else {
         pass.dispatchWorkgroups(Math.ceil(state.width / 8), Math.ceil(state.height / 8));
       }
     }
-    pass.end();
+    (pass ?? beginNativeComputePass(encoder, 193, { label: "NativeSurface/native winner shading" })).end();
     this.encoded = true;
     recordNativeFact(encoder, "surface.programRoutes", state.routes.length);
     recordNativeFact(encoder, "surface.dispatchCommands", state.routes.length);

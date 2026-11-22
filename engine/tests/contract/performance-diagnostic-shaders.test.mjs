@@ -4,7 +4,8 @@ import "../webgpu-test-globals.mjs";
 import { AppearanceGraphBuilder } from "../../.test-dist/material/AppearanceGraph.js";
 import { compileAppearanceGraph } from "../../.test-dist/material/AppearanceGraphCompiler.js";
 import { lowerNativeMaterial } from "../../.test-dist/shaders/native_material.js";
-import { nativeSurfaceWgsl } from "../../.test-dist/shaders/native_surface.js";
+import { nativeSurfaceWgsl, nativeSurfaceVtProbeWgsl } from "../../.test-dist/shaders/native_surface.js";
+import { virtualTextureSampleWgsl } from "../../.test-dist/shaders/virtual_texture.js";
 import { nativeExecutionClassifyWgsl } from "../../.test-dist/shaders/native_execution_bins.js";
 import { vsmShadowResolveWgsl } from "../oracle/reference/s3/vsm_shadow_resolve.mjs";
 import {
@@ -100,4 +101,59 @@ test("VSM aggregation keeps barriers uniform and diagnostics count actual public
   assert.match(VSM_RECEIVER_DEMAND_WGSL, /atomicAdd\(&receiver_priority\[page\], weight\)/);
   assert.doesNotMatch(VSM_RECEIVER_DEMAND_WGSL, /wg_tile_corner_pages/);
   assert.match(VSM_RECEIVER_DEMAND_WGSL, /instances\[instance_slot\]\.flags/);
+});
+
+test("Native diagnostic slices B0/B/C declare the geometry samples their inputs read", () => {
+  // A geometry input (texcoord) makes the evaluation read geometry_center / _x / _y.
+  const graph = new AppearanceGraphBuilder();
+  graph.output("baseColor", graph.input("uv0", 2, "geometry"));
+  const program = lowerNativeMaterial(compileAppearanceGraph(graph.build()));
+  const profile = { compact: true, productGeometry: true, unlit: false, reactive: true, physicalSun: true };
+  const main = (source) => source.slice(source.lastIndexOf("@compute @workgroup_size("));
+  for (const costSlice of ["B0", "B", "C"]) {
+    const body = main(nativeSurfaceWgsl(program, { ...profile, costSlice }));
+    for (const name of ["geometry_center", "geometry_x", "geometry_y"]) {
+      if (new RegExp(`\\(${name}\\)`).test(body)) {
+        assert.match(body, new RegExp(`let ${name} =`), `${costSlice} reads ${name} without declaring it`);
+      }
+    }
+  }
+  assert.doesNotMatch(main(nativeSurfaceWgsl(program, { ...profile, costSlice: "B0" })), /geometry_[xy]/);
+});
+
+test("Native diagnostic slices D/E use the production local term when local lights are off", () => {
+  const graph = new AppearanceGraphBuilder();
+  graph.output("baseColor", graph.input("vertexColor", 3, "geometry"));
+  const program = lowerNativeMaterial(compileAppearanceGraph(graph.build()));
+  const profile = { compact: true, productGeometry: true, unlit: false, reactive: true, physicalSun: true, localLights: false };
+  for (const costSlice of ["D", "E"]) {
+    const source = nativeSurfaceWgsl(program, { ...profile, costSlice });
+    assert.doesNotMatch(source, /shade_standard_material_direct\(/, `${costSlice} calls a function that is not emitted`);
+  }
+});
+
+test("Native VT probes rewrite the fast-surface helpers and leave the default source untouched", () => {
+  const helpers = virtualTextureSampleWgsl(false, true, false);
+  const source = `${helpers}
+fn native_material_sample_0(material_base: u32, footprint: NativeVtCoord) -> vec4f {
+  return native_vt_sample_color_coord(t, a, s, material_base, 1u, 2u, 3u,
+        true, 8.0, footprint);
+}
+@compute @workgroup_size(64) fn main() {
+  native_vt_feedback_active = ((pixel.x ^ settings.dimensions.z) & 1u) == 0u && ((pixel.y ^ (settings.dimensions.z >> 1u)) & 1u) == 0u;
+}`;
+  assert.match(source, /two_levels = true;/);
+  assert.equal(nativeSurfaceVtProbeWgsl(source, undefined), source);
+  const v0 = nativeSurfaceVtProbeWgsl(source, "V0");
+  assert.match(v0, /return native_vt_probe_constant\(/);
+  assert.match(v0, /fn native_vt_sample_color_coord\(/, "definitions stay");
+  assert.match(nativeSurfaceVtProbeWgsl(source, "V1"), /& 7u\) == 0u/);
+  assert.doesNotMatch(nativeSurfaceVtProbeWgsl(source, "V2"), /two_levels = true;/);
+  assert.match(nativeSurfaceVtProbeWgsl(source, "V3"), /true, 1\.0, footprint\)/);
+  const all = nativeSurfaceVtProbeWgsl(source, "V123");
+  assert.match(all, /& 7u\) == 0u/);
+  assert.doesNotMatch(all, /two_levels = true;|8\.0, footprint/);
+  const v45 = nativeSurfaceVtProbeWgsl(source, "V45");
+  assert.doesNotMatch(v45, /(?<!fn )\bnative_vt_record(_hit)?\(/);
+  assert.doesNotMatch(v45, /level \+= 1u;/);
 });

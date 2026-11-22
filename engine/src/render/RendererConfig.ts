@@ -20,11 +20,18 @@ import { globalIlluminationSettings, type GlobalIlluminationSettings } from "./g
 import type { ImageKernelSource } from "../gpu/ImageTextureTranscoder.js";
 import type { StoreBudget } from "../devtools/FrameStore.js";
 import type { NativeSurfaceCostSlice } from "../shaders/native_surface.js";
+import { NATIVE_SURFACE_VT_PROBES, type NativeSurfaceVtProbe } from "../shaders/native_surface_probes.js";
 import type { VirtualGeometryResidencyOptionsV1 } from "../gpu/VirtualGeometryResidency.js";
 
 export interface RendererDiagnosticExperiment {
   readonly nativeCostSlice?: Exclude<NativeSurfaceCostSlice, "Q0">;
   readonly vsmReceiverDemand?: boolean;
+  /** NativeSurface shading (scope 193) encodes one compute pass per execution bin,
+   * so each bin gets its own timestamp pair (occurrence = bin index). Same shaders
+   * and dispatches; only the pass boundaries between bins are added. */
+  readonly nativeSurfaceBinTiming?: boolean;
+  /** NativeSurface VT cost probe (timing only, altered image); see nativeSurfaceVtProbeWgsl. */
+  readonly nativeVtProbe?: NativeSurfaceVtProbe;
 }
 
 /** Immutable Renderer capability and execution configuration. */
@@ -149,6 +156,12 @@ export function validateRendererConfig(config: RendererConfig): void {
     !["A", "B0", "B", "C", "D", "E", "F", "G", "K"].includes(config.diagnosticExperiment.nativeCostSlice)
   ) {
     throw new RangeError("Unknown or retired Native diagnostic kernel slice");
+  }
+  if (
+    config.diagnosticExperiment?.nativeVtProbe !== undefined &&
+    !NATIVE_SURFACE_VT_PROBES.includes(config.diagnosticExperiment.nativeVtProbe)
+  ) {
+    throw new RangeError("Unknown Native VT diagnostic probe");
   }
   globalIlluminationSettings(config.globalIllumination ?? {});
   virtualTextureSettings(config.virtualTextures);

@@ -63,6 +63,66 @@ import {
 /** Diagnostic shader specialization only; G is byte-for-byte the normal source. */
 export type NativeSurfaceCostSlice = "A" | "B0" | "B" | "C" | "D" | "E" | "F" | "G" | "Q0" | "K";
 
+export { NATIVE_SURFACE_VT_PROBES, type NativeSurfaceVtProbe } from "./native_surface_probes.js";
+import type { NativeSurfaceVtProbe } from "./native_surface_probes.js";
+
+// Profiles without the pattern (bootstrap, non-fast VT) are left unchanged; the
+// contract test pins that each probe rewrites the fast-surface helpers.
+function rewriteOnce(source: string, pattern: RegExp, replacement: string, _probe: string): string {
+  return source.replace(pattern, replacement);
+}
+
+export function nativeSurfaceVtProbeWgsl(source: string, probe: NativeSurfaceVtProbe | undefined): string {
+  if (probe === undefined || !source.includes("fn native_vt_lookup(")) {
+    return source;
+  }
+  let out = source;
+  if (probe === "V0") {
+    out = rewriteOnce(
+      out,
+      /(?<!fn )\bnative_vt_sample_(data|color)_coord\(/g,
+      "native_vt_probe_constant(",
+      probe
+    );
+    out += `
+fn native_vt_probe_constant(table: texture_2d_array<u32>, atlas: texture_2d_array<f32>, filtering: sampler,
+    material: u32, metadata: u32, levels: u32, tail: u32, linear: bool, max_aniso: f32, coord: NativeVtCoord) -> vec4f {
+  return vec4f(0.5, 0.5, 0.5, 1.0);
+}
+`;
+    return out;
+  }
+  if (probe === "V1" || probe === "V123") {
+    out = rewriteOnce(
+      out,
+      /native_vt_feedback_active = [^;]+;/,
+      "native_vt_feedback_active = ((pixel.x ^ settings.dimensions.z) & 7u) == 0u && ((pixel.y ^ (settings.dimensions.z >> 3u)) & 7u) == 0u;",
+      probe
+    );
+  }
+  if (probe === "V6") {
+    out = rewriteOnce(
+      out,
+      /native_vt_feedback_active = [^;]+;/,
+      "native_vt_feedback_active = (((pixel.x >> 3u) ^ settings.dimensions.z) & 1u) == 0u && (((pixel.y >> 3u) ^ (settings.dimensions.z >> 1u)) & 1u) == 0u;",
+      probe
+    );
+  }
+  if (probe === "V2" || probe === "V123") {
+    out = rewriteOnce(out, /two_levels = true;/g, "two_levels = false;", probe);
+  }
+  if (probe === "V3" || probe === "V123") {
+    out = rewriteOnce(out, /\b(true|false), \d+(?:\.\d+)?, footprint\)/g, "$1, 1.0, footprint)", probe);
+  }
+  if (probe === "V4" || probe === "V45") {
+    out = rewriteOnce(out, /(?<!fn )\bnative_vt_record(?:_hit)?\([^;{]*\);/g, "", probe);
+  }
+  if (probe === "V5" || probe === "V45") {
+    out = rewriteOnce(out, /level \+= 1u;\s*if level > tail \|\| level >= levels \{\s*break;\s*\}/g, "break;", probe);
+  }
+  return out;
+}
+
 export interface NativeSurfaceShaderProfile {
   readonly diagnostic?: boolean;
   readonly virtualTextures?: boolean;
@@ -80,6 +140,8 @@ export interface NativeSurfaceShaderProfile {
   readonly vsmFilter?: VsmFilterMode;
   readonly ambientOcclusion?: AmbientOcclusionConsumer;
   readonly costSlice?: NativeSurfaceCostSlice;
+  /** Diagnostic VT cost probe; see nativeSurfaceVtProbeWgsl. */
+  readonly vtProbe?: NativeSurfaceVtProbe;
   /** Production Final Pixel profile; smaller profiles serve isolated fixtures. */
   readonly finalPixel?: boolean;
   /** Final Pixel consumes FrameProgram `indirect-diffuse` (scheme S GI D). */
@@ -815,7 +877,9 @@ fn native_environment(material: StandardMaterial, normal: vec3f, direction: vec3
   diagnostic_incident.color = vec3f(1.0);
   var diagnostic_reflected: ReflectedLight;
   re_direct_physical(diagnostic_incident, geometry, material, &diagnostic_reflected);
-  let local = shade_standard_material_direct(material, geometry, vec2f(pixel) + vec2f(0.5), view_depth, occlusion);
+  // Same local term as production: without local lights (profile.localLights false)
+  // shade_standard_material_direct is not emitted and the term is the emissive select.
+  let local = ${localDirect};
   let color = local + diagnostic_reflected.diffuse + diagnostic_reflected.specular${
     costSlice === "E" ? " + native_environment(material, mapped_normal, direction, pixel, view_depth, occlusion)" : ""
   };`;
@@ -1143,7 +1207,13 @@ ${normalDecl}${tangentDecl}${material}
       // B additionally keeps finite one-pixel footprints and neighbour inputs live.
       const diagnosticInputs =
         costSlice === "B0" ? inputs.filter((line) => line.startsWith("  inputs.center[")) : inputs;
-      evaluation += `  var inputs: NativeMaterialInputs;\n${diagnosticInputs.join("\n")}\n`;
+      // The inputs read the geometry samples declared for the production evaluation
+      // (geometry_center / _x / _y); B0 keeps only the center one.
+      const diagnosticDeclarations =
+        costSlice === "B0"
+          ? geometrySampleDeclarations.split("\n").filter((line) => !/geometry_[xy] =/.test(line)).join("\n")
+          : geometrySampleDeclarations;
+      evaluation += `${diagnosticDeclarations}\n  var inputs: NativeMaterialInputs;\n${diagnosticInputs.join("\n")}\n`;
       for (let index = 0; index < program.inputCount; index++) {
         for (const [point, factor] of [
           ["center", "1.17"],
@@ -1185,7 +1255,7 @@ ${normalDecl}${tangentDecl}${material}
   const denseUnassignedHdr = profile.compact
     ? ""
     : "if (settings.source.z != 0u) { textureStore(hdr, vec2i(pixel), vec4f(0.0, 0.0, 0.0, 1.0)); }";
-  return /* wgsl */ `
+  const source = /* wgsl */ `
 // Native cost slice: ${costSlice}
 ${streamed ? NATIVE_SURFACE_SETUP_WGSL : surfaceGeometryCompletionWgsl(needs)}
 ${(NATIVE_RESOLVED_POSITION_WGSL + NATIVE_RESOLVED_POSITION_WEIGHTED_WGSL).replaceAll("resolved: GeometryResolved", `resolved: ${streamed ? "NativeGeometrySetup" : "GeometryCompletion"}`)}
@@ -1418,4 +1488,5 @@ ${vsmDebug}
   ${reactiveWrite}
 }
 `;
+  return nativeSurfaceVtProbeWgsl(source, profile.vtProbe);
 }

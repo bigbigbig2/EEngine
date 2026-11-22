@@ -19,7 +19,12 @@ import { readDevToolsFrames, nativeScopeSummary } from "../../../engine/src/devt
 
 import { loadCookedScene } from "../../lib/cooked-scene.ts";
 import { exampleImageKernels } from "../../shared/image-kernels.ts";
-import { DEMO_CAPTURE_BUDGET, createDevToolsHost, mountDemoDevTools } from "../../shared/devtools-host.ts";
+import {
+  DEMO_CAPTURE_BUDGET,
+  createDevToolsHost,
+  demoDiagnosticExperiment,
+  mountDemoDevTools
+} from "../../shared/devtools-host.ts";
 import { ExampleFramePacing } from "../../shared/frame-pacing.ts";
 import { setupAoControls } from "../../shared/ao-controls.ts";
 import { AO_DEMO_PRESET } from "../../shared/ao-preset.ts";
@@ -617,6 +622,9 @@ async function start(): Promise<void> {
     imageTextureKernels: kernels,
     requiredLimits: { maxStorageBuffersPerShaderStage: 16 },
     devtoolsBudget: DEMO_CAPTURE_BUDGET,
+    // Diagnostic shader slices / per-bin Surface timing (performance labs only).
+    diagnosticExperiment:
+      query.has("nativeCostSlice") || query.has("nativeSurfaceBinTiming") || query.has("nativeVtProbe") ? demoDiagnosticExperiment(query) : undefined,
     enableVsm: FEATURE_OVERRIDES.vsm ?? true,
     enablePhysicalEnvironment: true,
     ambientOcclusion: { ...AO_DEMO_PRESET, enabled: FEATURE_OVERRIDES.ao ?? AO_DEMO_PRESET.enabled },

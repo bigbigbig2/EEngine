@@ -749,7 +749,9 @@ export class Renderer {
       const experiment = this._rendererConfig.diagnosticExperiment;
       const alteredShader =
         Boolean(experiment?.nativeCostSlice && experiment.nativeCostSlice !== "G") ||
-        Boolean(experiment?.vsmReceiverDemand);
+        Boolean(experiment?.vsmReceiverDemand) ||
+        Boolean(experiment?.nativeSurfaceBinTiming) ||
+        Boolean(experiment?.nativeVtProbe);
       input.alteredWorkload =
         this._render_debug_view !== RenderDebugViewValue.None ||
         this._vsmSettings.debugView !== "none" ||
