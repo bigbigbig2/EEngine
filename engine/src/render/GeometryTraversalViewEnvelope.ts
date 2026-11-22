@@ -14,6 +14,86 @@ import { geometryTraversalRenderEnvelope } from "./GeometryTraversalFrustum.js";
 export const VIEW_ENVELOPE_TRANSLATION = 2;
 /** Rotation margin of a moving-view envelope, in radians (6 degrees). */
 export const VIEW_ENVELOPE_ROTATION = (6 * Math.PI) / 180;
+/**
+ * Seconds of predicted camera motion one envelope covers (review 10.17 P1).
+ * A fixed 2 m / 6° envelope lasted about 0.4 s while walking at 5 m/s and
+ * about 0.1 s while turning at 50°/s, so capacity proofs never completed.
+ */
+export const VIEW_ENVELOPE_HORIZON_SECONDS = 0.6;
+/**
+ * Upper rotation margin. A wider envelope keeps more instances in its frustum,
+ * which raises the uncertified bound; at 30° turning frames measured 120
+ * packet windows instead of 88, so the margin stays modest.
+ */
+export const VIEW_ENVELOPE_MAX_ROTATION = (15 * Math.PI) / 180;
+/** Upper look-ahead shift of the envelope origin, in world units. */
+export const VIEW_ENVELOPE_MAX_SHIFT = 12;
+
+/** Diagnostic counters shared by every View (read by validation labs). */
+export const geometryViewEnvelopeCounters = {
+  /** Envelope rebuilds, by reason. */
+  rebuilds: 0,
+  rebuildsFlags: 0,
+  rebuildsOutside: 0,
+  rebuildsMissing: 0,
+  created: 0,
+  /** Motion-sized envelope rejected by the shape checks; fell back to the fixed margins. */
+  motionFallbacks: 0,
+  failed: 0,
+  /** Envelope (frustum-only) proofs that covered every plan input. */
+  envelopeProofsCompleted: 0,
+  exactProofsCompleted: 0,
+  lastTranslation: 0,
+  lastRotationDegrees: 0,
+  lastShift: 0
+};
+
+/**
+ * Smoothed eye velocity and angular speed of one View, observed once per
+ * prepared frame. Pauses longer than 0.5 s reset it instead of extrapolating.
+ */
+export class GeometryViewMotion {
+  readonly velocity = new Float64Array(3);
+  angularSpeed = 0;
+  readonly #eye = new Float64Array(3);
+  readonly #forward = new Float64Array(3);
+  readonly #frame = newFrame();
+  #at = -1;
+
+  observe(view: GeometryHierarchyView, nowMs: number): void {
+    if (view.kind !== "perspective" || !readViewFrame(view, this.#frame)) {
+      this.reset();
+      return;
+    }
+    const eye = view.cameraPosition;
+    const forward = this.#frame.basis;
+    const seconds = (nowMs - this.#at) / 1000;
+    if (this.#at >= 0 && seconds > 0 && seconds <= 0.5) {
+      const alpha = 0.35;
+      for (let axis = 0; axis < 3; axis++) {
+        const instant = (eye[axis]! - this.#eye[axis]!) / seconds;
+        this.velocity[axis] = this.velocity[axis]! + (instant - this.velocity[axis]!) * alpha;
+      }
+      const cosine = Math.max(-1, Math.min(1, dot(forward, this.#forward)));
+      this.angularSpeed += (Math.acos(cosine) / seconds - this.angularSpeed) * alpha;
+    } else if (this.#at < 0 || seconds > 0.5) {
+      this.velocity.fill(0);
+      this.angularSpeed = 0;
+    } else {
+      // Same frame observed twice (seconds == 0): keep the estimate.
+      return;
+    }
+    this.#eye.set(eye);
+    this.#forward.set(forward.subarray(0, 3));
+    this.#at = nowMs;
+  }
+
+  reset(): void {
+    this.velocity.fill(0);
+    this.angularSpeed = 0;
+    this.#at = -1;
+  }
+}
 
 /**
  * World oriented box of one instance: centre (3), then the three world half
@@ -325,6 +405,71 @@ export class GeometryTraversalViewEnvelope {
     widened.push([forward[0]!, forward[1]!, forward[2]!, -dot(forward, eye) + translation]);
     widened.push([0, 0, 0, 1]);
     return new GeometryTraversalViewEnvelope(view, widened, frame, translation, rotation);
+  }
+
+  /**
+   * Envelope sized for the observed motion over VIEW_ENVELOPE_HORIZON_SECONDS:
+   * its origin moves half the predicted path ahead, the translation margin
+   * covers the path around it and the rotation margin covers the predicted
+   * turn. Falls back to the fixed margins when the shape checks reject it.
+   * The containment contract is unchanged: proofs hold for every view inside.
+   */
+  static createForMotion(
+    view: GeometryHierarchyView,
+    motion: GeometryViewMotion,
+    horizon = VIEW_ENVELOPE_HORIZON_SECONDS
+  ): GeometryTraversalViewEnvelope | undefined {
+    if (view.kind !== "perspective") {
+      return undefined;
+    }
+    const velocity = motion.velocity;
+    const half = horizon / 2;
+    const path = Math.hypot(velocity[0]!, velocity[1]!, velocity[2]!) * half;
+    const scale = path > VIEW_ENVELOPE_MAX_SHIFT ? VIEW_ENVELOPE_MAX_SHIFT / path : 1;
+    const shiftLength = path * scale;
+    const shift = [velocity[0]! * half * scale, velocity[1]! * half * scale, velocity[2]! * half * scale];
+    // The eye is shiftLength from the shifted origin now and again at the
+    // horizon; half the fixed margin absorbs acceleration in between.
+    const translation = Math.max(VIEW_ENVELOPE_TRANSLATION, shiftLength + VIEW_ENVELOPE_TRANSLATION * 0.5);
+    const rotation = Math.min(
+      VIEW_ENVELOPE_MAX_ROTATION,
+      Math.max(VIEW_ENVELOPE_ROTATION, motion.angularSpeed * horizon)
+    );
+    if (shiftLength === 0 && rotation === VIEW_ENVELOPE_ROTATION) {
+      return GeometryTraversalViewEnvelope.create(view);
+    }
+    const shifted: GeometryHierarchyPerspectiveView =
+      shiftLength === 0
+        ? view
+        : {
+            ...view,
+            cameraPosition: [
+              view.cameraPosition[0] + shift[0]!,
+              view.cameraPosition[1] + shift[1]!,
+              view.cameraPosition[2] + shift[2]!
+            ],
+            frustumPlanes: view.frustumPlanes.map(
+              (plane) =>
+                [
+                  plane[0],
+                  plane[1],
+                  plane[2],
+                  plane[3] - (plane[0] * shift[0]! + plane[1] * shift[1]! + plane[2] * shift[2]!)
+                ] as GeometryHierarchyFrustumPlane
+            )
+          };
+    const envelope = GeometryTraversalViewEnvelope.create(shifted, translation, rotation);
+    if (envelope && envelope.contains(view)) {
+      return envelope;
+    }
+    geometryViewEnvelopeCounters.motionFallbacks++;
+    return GeometryTraversalViewEnvelope.create(view);
+  }
+
+  /** Distance of the envelope origin from `position`. */
+  originDistance(position: readonly [number, number, number]): number {
+    const origin = this.#origin;
+    return Math.hypot(position[0] - origin[0]!, position[1] - origin[1]!, position[2] - origin[2]!);
   }
 
   /** True when `view` lies inside the translation/rotation margins. */

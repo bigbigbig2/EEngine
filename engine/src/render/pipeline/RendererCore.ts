@@ -1544,6 +1544,16 @@ export class Renderer {
   private readonly _programCache = new FrameProgramCache(8);
   protected deviceEpoch = 1;
   packed_visibility_sse_threshold = 4;
+  /**
+   * Multiplier on packed_visibility_sse_threshold while the camera moves
+   * (review 10.17 P3): fewer clusters to traverse, emit and raster, and fewer
+   * fine pages requested, while detail cannot be resolved anyway. 1 disables it.
+   * Held for packed_visibility_motion_hold_ms after the last movement so the
+   * selection does not flip on every input gap.
+   */
+  packed_visibility_motion_sse_scale = 2;
+  packed_visibility_motion_hold_ms = 250;
+  private readonly _geometryLastMovedAt = new Map<View, number>();
   /** Showcase/debug hosts can disable subpixel jitter while inspecting geometry. */
   private _temporalJitterEnabled = true;
   get temporal_jitter_enabled(): boolean {
@@ -3121,9 +3131,24 @@ export class Renderer {
       this._authoredBackgroundExposure,
       this._authoredBackgroundBlur,
       this.packed_visibility_sse_threshold,
+      this.packed_visibility_motion_sse_scale,
       this.packed_visibility_hzb_enabled,
       this.packed_visibility_current_hzb_late_recheck_enabled
     ];
+  }
+
+  /** Effective SSE for this view's frame: the motion scale applies while it moves. */
+  private geometrySseThreshold(view: View): number {
+    const base = this.packed_visibility_sse_threshold;
+    const scale = this.packed_visibility_motion_sse_scale;
+    if (!(scale > 1)) {
+      return base;
+    }
+    const movedAt = this._geometryLastMovedAt.get(view);
+    if (movedAt === undefined || performance.now() - movedAt > this.packed_visibility_motion_hold_ms) {
+      return base;
+    }
+    return base * scale;
   }
 
   private observationsCurrent(observations: readonly ViewObservation[]): boolean {
@@ -3578,6 +3603,9 @@ export class Renderer {
       const current = previous ?? new Float32Array(STREAMING_CAMERA_WORDS);
       const cameraState = streamingCameraState(previous, camera, current);
       this._streamingCameraMatrices.set(descriptor, current);
+      if (cameraState !== "stable") {
+        this._geometryLastMovedAt.set(descriptor, performance.now());
+      }
       streaming.updatePressure(
         {
           cameraState,
@@ -4085,7 +4113,7 @@ export class Renderer {
         hierarchyView: createPackedHierarchyView(camera, height),
         worldToClipMatrix: camera.viewProjectionMatrix,
         virtualGeometry: runtime.virtualGeometry ?? undefined,
-        sseThreshold: this.packed_visibility_sse_threshold,
+        sseThreshold: this.geometrySseThreshold(descriptor),
         frameGeometryBudget:
           this._initializationConfig?.frameGeometry?.maxBytes === undefined
             ? undefined

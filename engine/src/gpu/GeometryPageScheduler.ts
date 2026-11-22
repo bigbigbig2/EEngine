@@ -132,6 +132,13 @@ export interface GeometryPageSchedulerOptionsV1 {
   /** Hard upper bound for page uploads in one frame. */
   readonly maxUploadBytesPerFrame?: number;
   readonly maxStagedBytes?: number;
+  /**
+   * Upload cap per frame while the camera moves (review 10.17 P2). Each staged
+   * page is a queue write the GPU executes outside the frame's command span;
+   * motion frames measured 5–12 ms of such work at about 1.8 MiB per frame.
+   * Never below one complete page. Default 2 MiB.
+   */
+  readonly maxMovingUploadBytesPerFrame?: number;
   readonly maxRetries?: number;
   readonly retryBaseDelayMs?: number;
   readonly adaptive?: boolean;
@@ -221,6 +228,8 @@ export interface GeometryPageSchedulerEvidenceV1 {
   readonly uploadBudgetExhausted: number;
   /** Reads held at this queue because downstream preparation credit was full. */
   readonly admissionDeferrals: number;
+  /** Frames whose staging was capped by maxMovingUploadBytesPerFrame. */
+  readonly movingUploadCapped: number;
   readonly demandOverflow: number;
   readonly malformedReadbacks: number;
   readonly adaptive: GeometryPageSchedulerAdaptiveEvidenceV1;
@@ -386,6 +395,9 @@ export class GeometryPageSchedulerV1 {
   #lateResults = 0;
   #uploadBudgetExhausted = 0;
   #admissionDeferrals = 0;
+  #maxMovingUploadBytesPerFrame: number;
+  /** Frames whose staging was capped by the moving upload budget. */
+  #movingUploadCapped = 0;
   /** Bytes started during the current pump: preparation acquires them asynchronously. */
   #admittedThisPump = 0;
   readonly #admission: GeometryPageSchedulerOptionsV1["admission"];
@@ -425,6 +437,11 @@ export class GeometryPageSchedulerV1 {
       });
     }
     const maxUploadBytesPerFrame = options.maxUploadBytesPerFrame ?? 8 * 1024 * 1024;
+    const maxMovingUploadBytesPerFrame = options.maxMovingUploadBytesPerFrame ?? 2 * 1024 * 1024;
+    if (!Number.isSafeInteger(maxMovingUploadBytesPerFrame) || maxMovingUploadBytesPerFrame <= 0) {
+      throw new RangeError("Geometry moving upload budget must be a positive integer");
+    }
+    this.#maxMovingUploadBytesPerFrame = maxMovingUploadBytesPerFrame;
     const maxStagedBytes = options.maxStagedBytes ?? maxUploadBytesPerFrame * 2;
     if (!Number.isSafeInteger(maxStagedBytes) || maxStagedBytes < maxUploadBytesPerFrame) {
       throw new RangeError("Geometry staged budget must admit one complete upload budget");
@@ -1258,6 +1275,13 @@ export class GeometryPageSchedulerV1 {
         ? 1
         : Math.min(MAX_FRAME_BUDGET_SCALE, Math.max(1, this.#lastFrameTimeMs / REFERENCE_FRAME_TIME_MS));
     let remaining = Math.min(this.#options.maxStagedBytes, Math.floor(this.#budget.maxUploadBytesPerFrame * frameScale));
+    if (this.#lastPressure.cameraState === "moving") {
+      const cap = Math.max(this.#minimumUploadBytes, this.#maxMovingUploadBytesPerFrame);
+      if (cap < remaining) {
+        remaining = cap;
+        this.#movingUploadCapped++;
+      }
+    }
     let stageCredit = availableBytes ?? this.#options.maxStagedBytes;
     let uploaded = 0;
     // Pop only live ready records; blocked records return after this bounded
@@ -1634,6 +1658,7 @@ export class GeometryPageSchedulerV1 {
       lateResults: this.#lateResults,
       uploadBudgetExhausted: this.#uploadBudgetExhausted,
       admissionDeferrals: this.#admissionDeferrals,
+      movingUploadCapped: this.#movingUploadCapped,
       demandOverflow: this.#demandOverflow,
       malformedReadbacks: this.#malformedReadbacks,
       adaptive: Object.freeze({

@@ -27,7 +27,9 @@ import { GeometryTraversalPlanPages } from "./GeometryTraversalPlanPages.js";
 import {
   GEOMETRY_INSTANCE_BOX_WORDS,
   GeometryTraversalViewEnvelope,
+  GeometryViewMotion,
   geometryInstanceBoxOutside,
+  geometryViewEnvelopeCounters,
   writeGeometryInstanceBox
 } from "./GeometryTraversalViewEnvelope.js";
 import { packHierarchyViewUniform, HIERARCHICAL_VIEW_OFFSETS } from "./GeometryViewUniform.js";
@@ -303,6 +305,8 @@ export class ViewGeometryExecution {
    */
   #certificateMode: "envelope" | "exact" = "exact";
   readonly #envelopeCertificates = new WeakSet<object>();
+  /** Camera motion that sizes the next envelope (review 10.17 P1). */
+  readonly #motion = new GeometryViewMotion();
   /** World oriented box of each plan input's all-LOD render envelope,
    * GEOMETRY_INSTANCE_BOX_WORDS per input. Rebuilt when instance records change. */
   #instanceBoxes = new Float64Array(0);
@@ -655,6 +659,7 @@ export class ViewGeometryExecution {
     const product = this.runtime.virtualGeometry!;
     const boundsChanged = this.plan.boundsChanged();
     if (view) {
+      this.#motion.observe(view, performance.now());
       const revision = this.graphics.gpu_scene.queryBindings(command).mutationSerial;
       const requiredFlags = (frame!.requiredFlags ?? 0) >>> 0;
       const excludedFlags = (frame!.excludedFlags ?? GPU_INSTANCE_FLAGS.Transparent) >>> 0;
@@ -704,7 +709,24 @@ export class ViewGeometryExecution {
         // Orthographic or degenerate views get no envelope and are proven
         // exactly every time they change, as before. Only inputs whose result
         // changed, or that held an exact certificate, dirty their plan page.
-        this.#envelope = GeometryTraversalViewEnvelope.create(view);
+        const counters = geometryViewEnvelopeCounters;
+        counters.rebuilds++;
+        if (flagsChanged) {
+          counters.rebuildsFlags++;
+        } else if (this.#envelope) {
+          counters.rebuildsOutside++;
+        } else {
+          counters.rebuildsMissing++;
+        }
+        this.#envelope = GeometryTraversalViewEnvelope.createForMotion(view, this.#motion);
+        if (this.#envelope) {
+          counters.created++;
+          counters.lastTranslation = this.#envelope.translation;
+          counters.lastRotationDegrees = (this.#envelope.rotation * 180) / Math.PI;
+          counters.lastShift = this.#envelope.originDistance(view.cameraPosition);
+        } else {
+          counters.failed++;
+        }
         const planes = this.#envelope?.view.frustumPlanes ?? view.frustumPlanes;
         const boxWords = this.#planInputs.length * GEOMETRY_INSTANCE_BOX_WORDS;
         const refreshBoxes = flagsChanged || this.#instanceBoxes.length !== boxWords;
@@ -784,7 +806,11 @@ export class ViewGeometryExecution {
         // hold for every camera inside the envelope; exact proofs are built
         // only for a stable view and dropped above on any change.
         const envelopeMode = this.#certificateMode === "envelope";
-        const budget = { remaining: 16384 };
+        // A 4x budget for envelope proofs completed 7-10 proofs per 6 s of
+        // motion instead of about 1, but added about 4 ms of render() CPU per
+        // frame and lowered walking FPS (review 10.18), so both modes share it.
+        const proofBudget = 16384;
+        const budget = { remaining: proofBudget };
         const records = this.graphics.gpu_scene.geometryTraversalRecords(this.runtime.instanceHandle);
         // Transparent traversal ignores SSE, including zero-error groups. Its
         // capacity proof may reject frustum bounds but never a metric branch.
@@ -798,7 +824,7 @@ export class ViewGeometryExecution {
                 ? { matrix: frame.worldToClipMatrix, width: frame.viewportWidth, sse: frame.sse }
                 : undefined
             );
-        let remainingInstances = 16384;
+        let remainingInstances = proofBudget;
         while (this.#certificateRefinement < this.#planInputs.length && budget.remaining > 0 && remainingInstances-- > 0) {
           const inputIndex = this.#certificateRefinement++;
           const input = this.#planInputs[inputIndex]!;
@@ -833,6 +859,13 @@ export class ViewGeometryExecution {
             input.certificate = useful ? proof.snapshot() : undefined;
             if (input.certificate && envelopeMode) this.#envelopeCertificates.add(input.certificate);
             this.plan.invalidateInput(inputIndex);
+          }
+        }
+        if (this.#certificateRefinement >= this.#planInputs.length) {
+          if (envelopeMode) {
+            geometryViewEnvelopeCounters.envelopeProofsCompleted++;
+          } else {
+            geometryViewEnvelopeCounters.exactProofsCompleted++;
           }
         }
         command?.onAborted.addOne(() => {

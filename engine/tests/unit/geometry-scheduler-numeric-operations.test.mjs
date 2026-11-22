@@ -255,3 +255,32 @@ test("downstream admission is the single queue: full credit serialises reads in 
   assert.equal(open.peak, 4, "with credit available reads run together up to the read slots");
   assert.equal(open.deferrals, 0);
 });
+test("while the camera moves staging is capped per frame, never below one complete page", async () => {
+  const run = async (cameraState) => {
+    const reads = [];
+    const staged = [];
+    const scheduler = new GeometryPageSchedulerV1({
+      maxConcurrentReads: 4,
+      maxInFlightBytes: 1 << 20,
+      maxUploadBytesPerFrame: 1 << 20,
+      maxMovingUploadBytesPerFrame: 1,
+      adaptive: false
+    });
+    scheduler.registerProduct(7, 7, source(reads, 7));
+    scheduler.setPressure({ cameraState });
+    scheduler.ingestDemandReadback(packet([0, 1, 2, 3].map((pageId) => demand(7, 7, pageId))));
+    await settle(scheduler);
+    scheduler.drainStageBudget({
+      stagePage(_page, identity) {
+        staged.push(identity.pageId);
+      }
+    });
+    return { staged: staged.length, capped: scheduler.evidence().movingUploadCapped };
+  };
+  const stable = await run("stable");
+  const moving = await run("moving");
+  assert.equal(stable.staged, 4, "a stable camera stages every ready page");
+  assert.equal(stable.capped, 0);
+  assert.equal(moving.staged, 1, "a 1-byte moving cap still admits one complete page per frame");
+  assert.equal(moving.capped, 1);
+});

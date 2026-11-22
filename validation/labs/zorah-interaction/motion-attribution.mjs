@@ -68,14 +68,14 @@ function report(result) {
     "",
     `origin ${result.origin}${result.assets ? `, assets ${result.assets}` : ""}; probe ${result.probeMs / 1000} s; total ${Math.round(result.totalSeconds)} s; load settled ${result.load?.settled} in ${result.load?.totalSeconds?.toFixed(1)} s.`,
     "",
-    "| run | FPS | frame interval p50/p90 | GPU completion interval p50 | GPU span p50 (capture) | completion − span | render() CPU p50/p95 | non-submitting | uploaded MiB | ranges | writeBuffer MiB |",
-    "| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |",
+    "| run | FPS | frame interval p50/p90 | GPU completion interval p50 | GPU span p50 (capture) | completion − span | render() CPU p50/p95 | non-submitting | uploaded MiB | ranges | writeBuffer MiB | envelope rebuilds/s | envelope proofs done | packet calls |",
+    "| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |",
   ];
   for (const [name, r] of Object.entries(result.runs)) {
     const span = r.gpu?.gpuSpanP50;
     const completion = r.gpu?.cadence?.completionIntervalP50;
     lines.push(
-      `| ${name} | ${r.fps} | ${r.frameIntervalMs.p50}/${r.frameIntervalMs.p90} | ${r.gpuCompletionIntervalMs.p50} | ${span ?? "—"} | ${span != null && completion != null ? Math.round((completion - span) * 100) / 100 : "—"} | ${r.renderCpuMs.p50}/${r.renderCpuMs.p95} | ${r.nonSubmittingCalls} | ${r.streaming.uploadedMiB} | ${r.streaming.httpRangesDelta ?? "—"} | ${r.queueWrites.MiB} |`,
+      `| ${name} | ${r.fps} | ${r.frameIntervalMs.p50}/${r.frameIntervalMs.p90} | ${r.gpuCompletionIntervalMs.p50} | ${span ?? "—"} | ${span != null && completion != null ? Math.round((completion - span) * 100) / 100 : "—"} | ${r.renderCpuMs.p50}/${r.renderCpuMs.p95} | ${r.nonSubmittingCalls} | ${r.streaming.uploadedMiB} | ${r.streaming.httpRangesDelta ?? "—"} | ${r.queueWrites.MiB} | ${r.envelope?.rebuildsPerSecond ?? "—"} | ${r.envelope?.envelopeProofsCompleted ?? "—"} | ${r.gpu?.rows.find((row) => row.id === 249)?.calls ?? "—"} |`,
     );
   }
   for (const [name, r] of Object.entries(result.runs)) {

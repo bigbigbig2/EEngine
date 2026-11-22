@@ -5,6 +5,9 @@ const { PerspectiveCamera } = await import("../../.test-dist/camera/PerspectiveC
 const {
   GEOMETRY_INSTANCE_BOX_WORDS,
   GeometryTraversalViewEnvelope,
+  GeometryViewMotion,
+  VIEW_ENVELOPE_HORIZON_SECONDS,
+  VIEW_ENVELOPE_MAX_ROTATION,
   VIEW_ENVELOPE_ROTATION,
   VIEW_ENVELOPE_TRANSLATION,
   geometryInstanceBoxOutside,
@@ -252,4 +255,73 @@ test("a frustum proof against the envelope view never rejects what a view inside
     }
   }
   assert.ok(envelopeRejects > 50, "fixture must exercise rejections");
+});
+
+test("a motion-sized envelope follows the observed path and stays sound for every view it contains", () => {
+  const next = random(0x30f1);
+  let containedAlongPath = 0;
+  let pathViews = 0;
+  let checkedPoints = 0;
+  for (let trial = 0; trial < 60; trial++) {
+    const speed = 1 + next() * 7; // m/s
+    // Up to ±24°/s: within VIEW_ENVELOPE_MAX_ROTATION over the horizon.
+    const turnRate = ((next() - 0.5) * 2 * 24 * Math.PI) / 180;
+    const heading = next() * Math.PI * 2;
+    const start = [(next() - 0.5) * 100, 2 + next() * 10, (next() - 0.5) * 100];
+    const at = (t) => {
+      const yaw = heading + turnRate * t;
+      const eye = [start[0] + Math.cos(heading) * speed * t, start[1], start[2] + Math.sin(heading) * speed * t];
+      return cameraView(eye, [eye[0] + Math.cos(yaw) * 10, eye[1] - 0.5, eye[2] + Math.sin(yaw) * 10]);
+    };
+    const motion = new GeometryViewMotion();
+    let view;
+    for (let frame = 0; frame <= 12; frame++) {
+      view = at(frame / 30);
+      motion.observe(view, (frame / 30) * 1000);
+    }
+    const envelope = GeometryTraversalViewEnvelope.createForMotion(view, motion);
+    assert.ok(envelope, "a moving perspective view has an envelope");
+    assert.ok(envelope.contains(view), "the current view is inside its own envelope");
+    assert.ok(envelope.translation >= VIEW_ENVELOPE_TRANSLATION);
+    assert.ok(envelope.rotation >= VIEW_ENVELOPE_ROTATION && envelope.rotation <= VIEW_ENVELOPE_MAX_ROTATION + 1e-12);
+    for (let step = 1; step <= 18; step++) {
+      const future = at(12 / 30 + (step / 30) * (VIEW_ENVELOPE_HORIZON_SECONDS * 30) / 18);
+      pathViews++;
+      if (!envelope.contains(future)) continue;
+      containedAlongPath++;
+      const rays = cornerRays(future);
+      for (let sample = 0; sample < 12; sample++) {
+        const weights = rays.map(() => next());
+        const sum = weights.reduce((total, value) => total + value, 0);
+        const distance = 0.02 + next() ** 2 * 1500;
+        const point = [0, 1, 2].map(
+          (axis) =>
+            future.cameraPosition[axis] +
+            (distance * rays.reduce((total, ray, index) => total + ray[axis] * weights[index], 0)) / sum
+        );
+        if (!insideView(future, point)) continue;
+        checkedPoints++;
+        for (const plane of envelope.view.frustumPlanes) {
+          const tolerance = 1e-4 * (1 + Math.hypot(...point.map((value, axis) => value - view.cameraPosition[axis])));
+          assert.ok(signed(plane, point) >= -tolerance, `trial ${trial}: a point of a contained future view left the envelope`);
+        }
+      }
+    }
+  }
+  // The fixed 2 m / 6° envelope covers well under half of these paths.
+  assert.ok(containedAlongPath / pathViews > 0.85, `future views inside ${containedAlongPath}/${pathViews}`);
+  assert.ok(checkedPoints > 5000, `checked points ${checkedPoints}`);
+});
+
+test("a still camera keeps the fixed envelope margins; a pause resets the motion estimate", () => {
+  const view = cameraView([0, 2, 0], [10, 2, 0]);
+  const motion = new GeometryViewMotion();
+  for (let frame = 0; frame < 8; frame++) motion.observe(view, frame * 16);
+  const envelope = GeometryTraversalViewEnvelope.createForMotion(view, motion);
+  assert.equal(envelope.translation, VIEW_ENVELOPE_TRANSLATION);
+  assert.equal(envelope.rotation, VIEW_ENVELOPE_ROTATION);
+  motion.observe(cameraView([5, 2, 0], [15, 2, 0]), 200);
+  assert.ok(Math.hypot(...motion.velocity) > 0);
+  motion.observe(cameraView([6, 2, 0], [16, 2, 0]), 2000);
+  assert.equal(Math.hypot(...motion.velocity), 0, "a gap longer than 0.5 s does not extrapolate");
 });

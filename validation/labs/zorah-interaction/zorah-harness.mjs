@@ -186,7 +186,7 @@ export async function openZorah({ origin, assets, output }) {
   });
 
   const counters = () =>
-    page.evaluate(async () => {
+    page.evaluate(async (engine) => {
       const r = window.__zorah.report();
       const q = r.streaming?.scheduler ?? {};
       const loaded = (part) =>
@@ -196,6 +196,16 @@ export async function openZorah({ origin, assets, output }) {
           .find((name) => name.includes(part));
       let preparation = null;
       let rangeIo = null;
+      let envelope = null;
+      try {
+        const url =
+          loaded("/src/render/GeometryTraversalViewEnvelope.ts") ??
+          engine + "src/render/GeometryTraversalViewEnvelope.ts";
+        const live = (await import(url)).geometryViewEnvelopeCounters;
+        envelope = live ? { ...live } : null;
+      } catch {
+        envelope = null;
+      }
       try {
         const url = loaded("/src/assets/codec/CookedAssetPreparation.ts");
         if (url) {
@@ -220,6 +230,8 @@ export async function openZorah({ origin, assets, output }) {
         uploadedBytes: q.uploadedBytes ?? 0,
         resident: q.resident ?? 0,
         admissionDeferrals: q.admissionDeferrals ?? null,
+        movingUploadCapped: q.movingUploadCapped ?? null,
+        envelope,
         uploadBudgetExhausted: q.uploadBudgetExhausted ?? 0,
         preparation,
         rangeIo: rangeIo && {
@@ -228,7 +240,7 @@ export async function openZorah({ origin, assets, output }) {
           inFlight: rangeIo.inFlight,
         },
       };
-    });
+    }, engineFs);
 
   const settle = async (label, limitMs) => {
     let consecutive = 0;
@@ -421,7 +433,24 @@ export function summarizeProbe(raw, before, after) {
           ? null
           : after.preparation.geometryHttpRanges - (before.preparation?.geometryHttpRanges ?? 0),
       creditWaitingAtEnd: after.preparation?.creditWaiting ?? null,
+      movingUploadCapped: after.movingUploadCapped === null ? null : delta("movingUploadCapped"),
       rangeIo: after.rangeIo,
     },
+    envelope:
+      after.envelope && before.envelope
+        ? {
+            rebuildsPerSecond:
+              Math.round(((after.envelope.rebuilds - before.envelope.rebuilds) / seconds) * 10) / 10,
+            rebuildsOutside: after.envelope.rebuildsOutside - before.envelope.rebuildsOutside,
+            rebuildsFlags: after.envelope.rebuildsFlags - before.envelope.rebuildsFlags,
+            motionFallbacks: (after.envelope.motionFallbacks ?? 0) - (before.envelope.motionFallbacks ?? 0),
+            envelopeProofsCompleted:
+              (after.envelope.envelopeProofsCompleted ?? 0) - (before.envelope.envelopeProofsCompleted ?? 0),
+            exactProofsCompleted:
+              (after.envelope.exactProofsCompleted ?? 0) - (before.envelope.exactProofsCompleted ?? 0),
+            lastTranslation: Math.round((after.envelope.lastTranslation ?? 0) * 100) / 100,
+            lastRotationDegrees: Math.round((after.envelope.lastRotationDegrees ?? 0) * 10) / 10,
+          }
+        : null,
   };
 }
