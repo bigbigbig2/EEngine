@@ -55,6 +55,11 @@ export function assembleOfflineGeometry(options) {
   return compileOfflineGeometry({ ...options, prepareOnly: false });
 }
 
+/** Root of the store holding import indexes and LOD domains (lodCas, else cas). */
+export function offlineLodStoreRoot(options) {
+  return resolve(options.lodCas ?? options.cas ?? DEFAULT_ASSET_COMPILER_STORE);
+}
+
 /** Both Offline entry points compile the same immutable primitive actions. */
 export async function compileOfflineGeometry(options) {
   const input = resolve(options.input),
@@ -63,6 +68,7 @@ export async function compileOfflineGeometry(options) {
   const catalog = options.catalog ?? (await readOfflineCatalog(input, options));
   let toolLease,
     producer,
+    assemblyProducer,
     geometrySucceeded = false;
   try {
     toolLease = await acquireOfflineSourceLease(
@@ -86,7 +92,13 @@ export async function compileOfflineGeometry(options) {
     );
     let domainCommitted = async () => {};
     const materialInputs = options.materialInputs ?? offlineMaterialInputs(catalog.document);
-    const store = new AssetCompilerStore(options.cas ?? DEFAULT_ASSET_COMPILER_STORE, options.signal);
+    // Import indexes and LOD domains live in the LOD store; prototype assembly
+    // packs (read by publication) live in the assembly store. They are the
+    // same root unless lodCas is given, so random-read LOD domains can sit on
+    // a fast disk and sequential assembly/publication output on a large one.
+    // Action identities are independent of where they are stored.
+    const assemblyRoot = options.cas ?? DEFAULT_ASSET_COMPILER_STORE;
+    const store = new AssetCompilerStore(offlineLodStoreRoot(options), options.signal);
     const cookerHash = await hashFile(cooker, options.signal);
     const geometryRecipe = offlineGeometryRecipe(options);
     // Execution only: threads for independent per-group work inside one domain.
@@ -141,6 +153,9 @@ export async function compileOfflineGeometry(options) {
     producer = await store.acquireGeometryProducer(
       Math.min(128, (options.prepareConcurrency ?? Math.min(13, Math.max(1, availableParallelism() - 2))) * 2 + assemblyConcurrency * 2)
     );
+    const assemblyRootStore = new AssetCompilerStore(assemblyRoot, options.signal);
+    assemblyProducer =
+      assemblyRootStore.root === store.root ? producer : await assemblyRootStore.acquireGeometryProducer(Math.min(128, assemblyConcurrency * 2));
     const packs = [],
       assets = [],
       jobs = [],
@@ -457,7 +472,8 @@ export async function compileOfflineGeometry(options) {
         group.map((domain) => domain.lodBlob.id),
         geometryRecipe
       );
-      const assemblyStore = new AssetCompilerStore(options.cas ?? DEFAULT_ASSET_COMPILER_STORE, signal);
+      const assemblyStore = new AssetCompilerStore(assemblyRoot, signal);
+      const lodStore = new AssetCompilerStore(store.root, signal);
       const action = await assemblyStore.action(
         descriptor,
         async (work) => {
@@ -465,7 +481,7 @@ export async function compileOfflineGeometry(options) {
           const list = join(work, "domains.txt");
           for (let index = 0; index < group.length; index++) {
             const domain = group[index];
-            const source = await assemblyStore.extent(domain.lodBlob.id, domain.lodBlob.bytes, (event) =>
+            const source = await lodStore.extent(domain.lodBlob.id, domain.lodBlob.bytes, (event) =>
               options.onProgress?.({ ...progress, stage: "verify-lod", ...event })
             );
             if (/[\t\r\n]/.test(source.path)) throw new Error("Invalid domain extent path");
@@ -517,7 +533,7 @@ export async function compileOfflineGeometry(options) {
             throw new Error("Prototype action changed its domain dictionary");
           return { files: ["prototype.json", ...local.packs.map((pack) => pack.uri)], value: result };
         },
-        { producer }
+        { producer: assemblyProducer }
       );
       built++;
       options.onProgress?.({
@@ -581,7 +597,7 @@ export async function compileOfflineGeometry(options) {
       const action = actions[groupIndex];
       const manifest = action.outputs.find((item) => item.name === "prototype.json");
       if (!manifest) throw new Error("Assembly has no authenticated prototype dictionary");
-      const local = JSON.parse(await store.readBlob(manifest.id, manifest.bytes));
+      const local = JSON.parse(await assemblyRootStore.readBlob(manifest.id, manifest.bytes));
       mergeOfflineGeometryPrototype(
         { packs, assets, prototypes, packIds, assetIds },
         group,
@@ -688,6 +704,7 @@ export async function compileOfflineGeometry(options) {
     return result;
   } finally {
     try {
+      if (assemblyProducer && assemblyProducer !== producer) await assemblyProducer.close(!geometrySucceeded);
       await producer?.close(!geometrySucceeded);
     } finally {
       await toolLease?.close();

@@ -1,8 +1,8 @@
-import { mkdir, readFile, writeFile, rename, stat } from "node:fs/promises";
+import { mkdir, readFile, writeFile, rename, stat, rm } from "node:fs/promises";
 import { resolve, join } from "node:path";
 import { pathToFileURL } from "node:url";
 import { readOfflineCatalog } from "./offline-asset-catalog.mjs";
-import { compileOfflineGeometry, prepareOfflineGeometry } from "./compile-offline-geometry.mjs";
+import { compileOfflineGeometry, prepareOfflineGeometry, offlineLodStoreRoot } from "./compile-offline-geometry.mjs";
 import { readAssembledOfflineGeometry } from "./offline-assembled-geometry.mjs";
 import { canonicalJson, hashFile } from "./asset-compiler-store.mjs";
 import { writeAssetSizeReport } from "./asset-size-accounting.mjs";
@@ -19,6 +19,11 @@ async function atomicJson(path, value) {
 }
 
 export async function cookRangeScene(options) {
+  // discardLodDomains removes the separate LOD store after a complete cook:
+  // the next cook re-imports and rebuilds every LOD domain, and publication
+  // resume is no longer possible. It never touches a shared cas.
+  if (options.discardLodDomains && (!options.lodCas || offlineLodStoreRoot(options) === resolve(options.cas ?? offlineLodStoreRoot({}))))
+    throw new Error("discardLodDomains requires a separate lodCas directory");
   if (options.checkpoint && options.prepareCheckpoint)
     throw new Error("Choose checkpoint assembly or preparation, not both");
   if (options.resumePublication && (options.checkpoint || options.prepareCheckpoint || options.mesh !== undefined))
@@ -122,6 +127,12 @@ export async function cookRangeScene(options) {
       products: []
     });
     await atomicJson(join(output, "cook-report.json"), report);
+    if (options.discardLodDomains) {
+      const lodRoot = offlineLodStoreRoot(options);
+      await rm(lodRoot, { recursive: true, force: true });
+      report.discardedLodStore = lodRoot;
+      await atomicJson(join(output, "cook-report.json"), report);
+    }
     return report;
   } finally {
     await verificationSession.close();
@@ -133,13 +144,14 @@ if (process.argv[1] && import.meta.url === pathToFileURL(resolve(process.argv[1]
   const [input, output, ...args] = process.argv.slice(2);
   if (!input || !output)
     throw new Error(
-      "Usage: node cook-range-gltf-scene.mjs <scene.gltf> <output> [--mesh largest|index] [--memory-gib N] [--domain-gib N] [--cas directory] [--hierarchy-algorithm version] [--border-dilation two-sided-v1|foliage-v1] [--cook-threads N] [--import-concurrency N] [--prepare-checkpoint file | --checkpoint file | --resume-publication]"
+      "Usage: node cook-range-gltf-scene.mjs <scene.gltf> <output> [--mesh largest|index] [--memory-gib N] [--domain-gib N] [--cas directory] [--lod-cas directory] [--discard-lod-domains] [--hierarchy-algorithm version] [--border-dilation two-sided-v1|foliage-v1] [--cook-threads N] [--import-concurrency N] [--prepare-checkpoint file | --checkpoint file | --resume-publication]"
     );
   const options = { input, output };
   for (let index = 0; index < args.length; index++) {
     const option = args[index],
-      value = ["--resume-publication", "--vt", "--fixed", "--publish-only"].includes(option) ? undefined : args[++index];
-    if (["--resume-publication", "--vt", "--fixed", "--publish-only"].includes(option)) {
+      value = ["--resume-publication", "--vt", "--fixed", "--publish-only", "--discard-lod-domains"].includes(option) ? undefined : args[++index];
+    if (["--resume-publication", "--vt", "--fixed", "--publish-only", "--discard-lod-domains"].includes(option)) {
+      if (option === "--discard-lod-domains") options.discardLodDomains = true;
       if (option === "--resume-publication") options.resumePublication = true;
       if (option === "--vt") options.tiled = true;
       if (option === "--fixed") options.cookMode = "fixed";
@@ -153,6 +165,7 @@ if (process.argv[1] && import.meta.url === pathToFileURL(resolve(process.argv[1]
     else if (option === "--domain-gib") options.domainCapacityBytes = Number(value) * GiB;
     else if (option === "--prepare-checkpoint") options.prepareCheckpoint = value;
     else if (option === "--cas") options.cas = resolve(value);
+    else if (option === "--lod-cas") options.lodCas = resolve(value);
     else if (option === "--assembly-workers") options.assemblyConcurrency = Number(value);
     else if (option === "--assembly-cooker") options.assemblyCooker = resolve(value);
     else if (option === "--assembly-memory-gib") options.assemblyMemoryBudget = Number(value) * GiB;

@@ -26,6 +26,7 @@ async function json(path) {
 export async function readAssembledOfflineGeometry({
   output,
   cas,
+  lodCas,
   catalog,
   checkpoint,
   cookerHash,
@@ -53,7 +54,9 @@ export async function readAssembledOfflineGeometry({
     report.limits.prototypeTargetBytes !== prototypeTargetBytes
   )
     throw new Error("Assembled geometry capacity/grouping changed");
-  const store = new AssetCompilerStore(cas, signal),
+  // Same split as compileOfflineGeometry: indexes/LOD domains in lodCas, assembly in cas.
+  const store = new AssetCompilerStore(lodCas ?? cas, signal),
+    assemblyStore = new AssetCompilerStore(cas, signal),
     materialInputs = offlineMaterialInputs(catalog.document);
   const fromPipeline = checkpoint === undefined;
   if (fromPipeline) {
@@ -103,12 +106,12 @@ export async function readAssembledOfflineGeometry({
     signal?.throwIfAborted();
     const descriptor = geometryAssemblyDescriptor(cookerHash, group.map((d) => d.lodBlob.id), geometryRecipe);
     const key = actionKey({ schema: "eengine-action-v1", ...descriptor });
-    const action = await store.actionMetadata(key);
+    const action = await assemblyStore.actionMetadata(key);
     if (canonicalJson(action.descriptor) !== canonicalJson(descriptor))
       throw new Error("Assembled action recipe mismatch");
     const metadata = action.outputs.find((row) => row.name === "prototype.json");
     if (!metadata) throw new Error("Assembled product dictionary missing");
-    const local = JSON.parse(await store.readBlob(metadata.id, metadata.bytes));
+    const local = JSON.parse(await assemblyStore.readBlob(metadata.id, metadata.bytes));
     mergeOfflineGeometryPrototype(state, group, action, local, catalog.document.materials?.length ?? 0);
     for (const [slot, domain] of group.entries()) {
       const job = report.jobs[ordinal++];
