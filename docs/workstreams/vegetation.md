@@ -21,11 +21,13 @@ verifies:
 
 ## 状态（2026-11-23）
 
-**进度**：诊断 ✅ 调研 ✅ 架构设计 ✅ 实现设计 ✅ → **下一步 M0-1**（存 stash）、M0-2（平台试验 X1–X3）。尚未改任何引擎代码。
+**进度**：诊断 ✅ 调研 ✅ 架构设计 ✅ 实现设计 ✅ M0-1 ✅ M0-2 ✅ → **等待决策 D5**（体素层是否保留），然后 M0-3。尚未改任何引擎代码。
+
+**M0-2 结论**（数字见性能基线「植被平台试验 X1–X3」）：X3 通过（BC 可用，64 层池 1.1 GB 可分配）；X1 不通过（写 `frag_depth` 慢 2.6–14.7 倍），改用保守深度网格两遍（2000 株 1.0–1.3 ms），已更新 I13；X2 不通过（100 万块砖最快 1.4 ms），体素层待定（D5）。另外，写 X1c 的格式时发现散布物斑块逐个烘替身不可行，斑块改为没有替身（I20）。
 
 **为什么开这条线**：Pine Forest 有 207 万个放置，但只有 1,824 棵组合树和约 87 万株微小散布物。每个放置都是顶层实例，每个实例最粗只能降到自己的 DAG 根，所以 LOD 拉满后远景仍有百万级 cluster，遍历的节点数与 SSE 无关（数字见性能基线「Pine Forest 实例下限诊断」）。另外，全细节场景里 96.8% 的三角形是 alpha 卡片。
 
-**工作区遗留**：上一轮未提交的根批次修复（`ViewGeometryAbi.ts`、`GeometryTraversalPlanPages.ts`、`ViewGeometryExecution.ts`、`PackedVisibilityPass.ts`、`RendererCore.ts`、`geometry-traversal-plan-pages.test.mjs`），按决策 I18 在 M0-1 存成命名 stash，不提交。`validation/labs/pine-forest/forest-measure.mjs` 未提交，在 M2 闭合前加上植被计数后提交。
+**工作区遗留**：上一轮未提交的根批次修复（`ViewGeometryAbi.ts`、`GeometryTraversalPlanPages.ts`、`ViewGeometryExecution.ts`、`PackedVisibilityPass.ts`、`RendererCore.ts`、`geometry-traversal-plan-pages.test.mjs`），已按决策 I18 存为 `stash@{0}`（`vegetation-m0: root-limit fix (not committed)`），不提交。`validation/labs/pine-forest/forest-measure.mjs` 未提交，在 M2 闭合前加上植被计数后提交。
 
 ## 目标与验收
 
@@ -54,7 +56,7 @@ verifies:
 - 分层和参考方案：[架构设计](../design/eengine-vegetation-architecture-2026-11.md)
 - 模块、字节布局、接口、测试：[实现设计](../design/eengine-vegetation-implementation-2026-11.md)
 
-一句话：植物（和散布物斑块）是顶层单位；部件只在 GPU 遍历时展开成派生帧实例；中景用装配粗层，聚合几何按误差切换成体素；远景每株一个视差八面体替身；最远处的小散布物溶解进地面层；所有切换共用同一个随机数做逐像素溶解。
+一句话：植物（和散布物斑块）是顶层单位；部件只在 GPU 遍历时展开成派生帧实例；中景用装配粗层，聚合几何按误差切换成体素（是否保留待 D5）；远景每株一个视差八面体替身（保守深度网格两遍）；散布物斑块没有替身，超出距离溶解进地面层；所有切换共用同一个随机数做逐像素溶解。
 
 ## 执行守则（防止走偏）
 
@@ -109,13 +111,13 @@ verifies:
 | M2-6 | 计数器与 DevTools 范围 | 报告里能看到全部新计数 |
 | M2-闭合 | Pine 一次加载 + Zorah 回归（Zorah 先重新 cook） | 种子、遍历时间达标；Zorah 不回退 |
 
-### M3 体素
+### M3 体素（取决于 D5）
 
 | 步骤 | 内容 | 完成标准 |
 |---|---|---|
 | M3-1 | cook：体素切换、占用；核对主视图深度约定 | 体素簇包围盒包含 oracle |
 | M3-2 | 阶段 B 骨架（bake.mjs + 烘焙页）+ 体素属性烘焙 | 同机两次烘焙逐字节一致 |
-| M3-3 | 体素队列 + V5 光栅（5a/5b/5c） | `vegetation-voxel-raster` oracle；X2 的预算 |
+| M3-3 | 体素队列 + 体素光栅（方案由 D5 定） | `vegetation-voxel-raster` oracle；1.0 ms 预算 |
 | M3-4 | 可见性键 ABI 6 + 聚合表面路径 + 聚合体光照 | `vegetation-key-abi6` oracle；中景亮度比达标 |
 | M3-5 | VSM 体素阴影（立方体代理） | 阴影轮廓对比 |
 | M3-闭合 | Pine + Zorah | 中景指标达标 |
@@ -124,11 +126,11 @@ verifies:
 
 | 步骤 | 内容 | 完成标准 |
 |---|---|---|
-| M4-1 | 阶段 B：替身帧渲染 + 可见度网格；阶段 C：覆盖率加权 mip、BC 编码、装页 | 同机逐字节可复现；内存估算与实际一致 |
+| M4-1 | 阶段 B：替身帧渲染 + 可见度网格 + 保守深度网格；阶段 C：覆盖率加权 mip、BC 编码、装页 | 同机逐字节可复现；内存估算与实际一致 |
 | M4-2 | ImpostorAtlasPool（基础级） | 绑定和页表契约测试 |
-| M4-3 | V6 替身光栅（移植 `impostor.rint`）+ 16 桶间接绘制 | `vegetation-impostor` oracle（亮度比、IoU） |
+| M4-3 | V6 替身光栅：保守深度网格两遍（A 网格写深度；B 深度相等时移植 `impostor.rint` 步进）+ 16 桶间接绘制 | `vegetation-impostor` oracle（亮度比、IoU）；2000 株 ≤ 1.5 ms |
 | M4-4 | 完整的 DAG/BOTH/IMPOSTOR 状态机 + 共享随机数溶解 + 三角形溶解类 | `vegetation-dissolve` oracle |
-| M4-5 | VSM 替身阴影 + clipmap 级切换和页损伤 | 树冠阴影斑驳；损伤频率有界 |
+| M4-5 | VSM 替身阴影（深度网格 A 遍）+ clipmap 级切换和页损伤 | 树冠阴影斑驳、亮度比达标；损伤频率有界 |
 | M4-闭合 | Pine + Zorah | 远景指标达标 |
 
 ### M5 散布物与地面层
@@ -185,12 +187,17 @@ verifies:
 - 2026-11-23 I17 SmartImposter（MIT）按忠实移植登记来源账本。
 - 2026-11-23 I18 未提交的根批次修复存 stash，不提交。
 - 2026-11-23 I19 风只预留格式字段，最后实现。
+- 2026-11-23 M0-1 根批次修复已存 `stash@{0}`。
+- 2026-11-23 X3 通过：图集按 BC3/BC5 `texture_2d_array` 页池实现，D4 不变。
+- 2026-11-23 X1 不通过 → I13 改为保守深度网格两遍（X1c 2000 株 1.0–1.3 ms），替身不再写 `frag_depth`；选帧改为按植物和帧号。
+- 2026-11-23 I20 散布物斑块没有替身（每个斑块唯一，逐个烘替身不可承受），斑块直接进地面层。
+- 2026-11-23 X2 不通过（100 万块砖最快 1.4 ms）→ D5 体素层是否保留，待用户决定。
 
 ## 待验证问题
 
-1. X1：写 `frag_depth` 之后的片元成本（决定替身是否要改成两遍）。
-2. X2：体素两遍原子光栅的实际耗时。
-3. X3：BC 纹理数组的特性和上限。
+1. D5：体素层是否保留（X2：100 万块砖最快 1.4 ms）。
+2. 网格深度的误差（0.12R 薄壳内）对 SSR、AO、接触阴影的影响。
+3. VSM 替身阴影只画深度网格后，树冠内部多层透光的亮度损失。
 4. 卡片几何化的三角形增长倍数（pine_twig、fir_twig 先试）；本引擎上几何对卡片的实际加速比。
 5. 部件合并阈值（`mergeTris`、直径比例），以及它对剔除效率的影响。
 6. 视线仰角低于 −10° 强制 DAG 的代价（山谷仰视场景）。

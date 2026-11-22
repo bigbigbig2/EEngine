@@ -30,3 +30,15 @@ verifies:
 - 读完 SmartImposter 源码（本地副本 `.local/ref/SmartImposter`，fe2ac7cc，MIT）、UE 5.8/5.9 Nanite Foliage 与 Assemblies 文档、《巫师 4》Unreal Fest 植被分享转录。
 - 写定[架构设计](../design/eengine-vegetation-architecture-2026-11.md)和[实现设计](../design/eengine-vegetation-implementation-2026-11.md)；用户确认 D1–D4，其余实现层决策 I1–I19 见工作线决策记录。
 - 下一步：M0-1、M0-2。
+
+## M0-1：存 stash（2026-11-23）
+
+- 根批次修复的 6 个文件存为 `stash@{0}`（`vegetation-m0: root-limit fix (not committed)`），旧的两个 stash 顺延为 `{1}`、`{2}`。工作区只剩本工作线的文件。
+
+## M0-2：平台试验 X1–X3（2026-11-23）
+
+- 新增 `validation/labs/vegetation-platform/`（独立 WebGPU 页，不加载引擎）：X1、X1c、X2、X2b、X3。数字见性能基线「植被平台试验 X1–X3」。
+- X3 通过。X1 不通过：写 `frag_depth` 慢 2.6–14.7 倍，分桶软件早退只降到 2.5–7 倍；备选 X1c（保守深度网格两遍）2000 株 1.0–1.3 ms、与顺序无关 → I13 已改。
+- X2 不通过：100 万块砖计算两遍 3.1–6.1 ms，"遮挡跳过 + 普通写"更慢，硬件屏幕四边形 1.4–2.8 ms，立方体 4.4–11.7 ms → D5 待定。
+- 写 X1c 的格式时发现斑块替身不可行（Pine 约 2,500 个唯一斑块）→ I20。
+- 测量噪声：X2 树冠成团四次运行里有一次三遍同时变慢（12.8 ms），硬件变体两次运行之间差别较大，表里给范围。
