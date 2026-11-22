@@ -30,12 +30,16 @@ try {
   await page.setViewportSize({ width: 1920, height: 1080 });
   // Count queue traffic before the engine creates its device.
   await page.addInitScript(() => {
-    const probe = (window.__frameProbe = { writeBytes: 0, submits: [], active: false });
+    const probe = (window.__frameProbe = { writeBytes: 0, writeCalls: 0, smallWrites: 0, writeSizes: new Map(), submits: [], active: false });
     const write = GPUQueue.prototype.writeBuffer;
     GPUQueue.prototype.writeBuffer = function (buffer, offset, data, dataOffset, size) {
       if (probe.active) {
         const bytes = size !== undefined ? size * (data.BYTES_PER_ELEMENT ?? 1) : (data.byteLength ?? 0) - (dataOffset ?? 0) * (data.BYTES_PER_ELEMENT ?? 1);
         probe.writeBytes += bytes;
+        probe.writeCalls++;
+        if (bytes <= 64) probe.smallWrites++;
+        const bucket = bytes <= 64 ? "<=64B" : bytes <= 4096 ? "<=4KiB" : bytes <= 65536 ? "<=64KiB" : bytes <= 262144 ? "<=256KiB" : ">256KiB";
+        probe.writeSizes.set(bucket, (probe.writeSizes.get(bucket) ?? 0) + 1);
       }
       return write.apply(this, arguments);
     };
@@ -59,6 +63,7 @@ try {
       body: (await response.text()) + "\nwindow.__zorahRenderer = () => renderer;\n"
     });
   });
+  if (process.env.ZORAH_ADMISSION) await page.addInitScript((value) => (window.__zorahAdmission = value), process.env.ZORAH_ADMISSION);
   await page.goto(origin + "/integrated/zorah-virtual-geometry/index.html" + (process.env.ZORAH_QUERY ?? ""));
   await page.waitForFunction(() => window.__zorah?.report().frame > 2 && window.__zorahRenderer?.(), undefined, { timeout: 180000 });
   const hooked = await page.evaluate(async (engine) => {
@@ -145,6 +150,8 @@ try {
     probe.frames = [];
     const renderer = window.__zorahRenderer();
     if (!renderer) return false;
+    // ZORAH_ADMISSION=throughput|latency selects frames in flight (3 / 2) for an A/B.
+    if (window.__zorahAdmission) renderer.frameAdmissionProfile = window.__zorahAdmission;
     const render = renderer.render;
     renderer.render = function (...args) {
       if (!probe.active) return render.apply(this, args);
@@ -155,6 +162,15 @@ try {
         submits: probe.submits.length,
         frame: this.frame_count
       };
+      // Why a call does not submit: read-only snapshots of the renderer's own state.
+      const coordinator = this._frameCoordinator;
+      const gate = {
+        publicationEncoding: !!this._publicationEncoding,
+        canBeginFrame: coordinator?.canBeginFrame,
+        inFlight: coordinator?.inFlight?.size,
+        active: coordinator?.active != null
+      };
+      this._lastFrameDeferral = undefined;
       const start = performance.now();
       try {
         return render.apply(this, args);
@@ -166,7 +182,8 @@ try {
           configureMs: probe.configureMs - before.configureMs,
           envelopeCreates: probe.envelopeCreates - before.envelopeCreates,
           writeBytes: probe.writeBytes - before.writeBytes,
-          submitIndex: probe.submits.length > before.submits ? probe.submits.length - 1 : -1
+          submitIndex: probe.submits.length > before.submits ? probe.submits.length - 1 : -1,
+          ...(this.frame_count > before.frame ? {} : { deferral: this._lastFrameDeferral ?? null, ...gate })
         });
       }
     };
@@ -208,7 +225,7 @@ try {
   const after = await state();
   const probe = await page.evaluate(() => {
     const p = window.__frameProbe;
-    return { frames: p.frames, submits: p.submits };
+    return { frames: p.frames, submits: p.submits, writeCalls: p.writeCalls, smallWrites: p.smallWrites, writeSizes: Object.fromEntries(p.writeSizes) };
   });
 
   // Join frames with their submit and GPU completion.
@@ -236,6 +253,7 @@ try {
     before,
     after,
     uploadedMiB: (after.uploadedBytes - before.uploadedBytes) / 2 ** 20,
+    queueWrites: { calls: probe.writeCalls, small: probe.smallWrites, sizes: probe.writeSizes },
     countersDuringMotion: Object.fromEntries(
       Object.keys(after.counters).map((key) => [key, (after.counters[key] ?? 0) - (before.counters[key] ?? 0)])
     ),
