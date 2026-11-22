@@ -190,6 +190,8 @@ export class CookedAssetPreparation {
     }
   >();
   readonly #pool: AssetWorkerPool;
+  readonly #geometryRetryCounts = new WeakMap<GeometryFrontierEntry, number>();
+  #geometryRetries = 0;
   readonly #decoderReservedBytes: number;
   readonly #credit: CookedAssetCredit;
   // Separate IO admission from Worker and byte capacity. A smaller Worker
@@ -1467,6 +1469,7 @@ export class CookedAssetPreparation {
       geometryLogicalRanges: this.#geometryLogicalRanges,
       geometryLogicalBytes: this.#geometryLogicalBytes,
       geometryEnvelopeJoins: this.#geometryEnvelopeJoins,
+      geometrySiblingRetries: this.#geometryRetries,
       sessions: this.#sessions.size,
       credit: this.#credit.evidence(),
       imageDirectoryBytes: this.#imageDirectoryBytes,
@@ -1870,6 +1873,16 @@ export class CookedAssetPreparation {
     return envelope;
   }
 
+  /** At most GEOMETRY_SIBLING_RETRIES re-plans per entry. */
+  #retryGeometry(entry: GeometryFrontierEntry): boolean {
+    const count = this.#geometryRetryCounts.get(entry) ?? 0;
+    if (count >= GEOMETRY_SIBLING_RETRIES) {
+      return false;
+    }
+    this.#geometryRetryCounts.set(entry, count + 1);
+    return true;
+  }
+
   async #runGeometryBatch(
     batch: readonly GeometryFrontierEntry[],
     batchItems: readonly (readonly { item: GeometryFrontierItem; envelope: GeometryEnvelope }[])[],
@@ -1997,8 +2010,23 @@ export class CookedAssetPreparation {
         }
       }
     } catch (error) {
+      // A batch mixes tasks of several Models. A cancelled sibling withdraws
+      // its staged range and the Worker then fails the whole batch; live
+      // entries are not cancelled and plan again (review 10.20), bounded.
+      const retry =
+        isAbortError(error) ? batch.filter((entry) => !entry.signal.aborted && this.#retryGeometry(entry)) : [];
       for (const entry of batch) {
-        entry.reject(error);
+        if (!retry.includes(entry)) {
+          entry.reject(error);
+        }
+      }
+      if (retry.length) {
+        this.#geometryRetries += retry.length;
+        this.#geometryFrontier.push(...retry);
+        if (!this.#geometryScheduled) {
+          this.#geometryScheduled = true;
+          setTimeout(() => this.#flushGeometry(), GEOMETRY_GATHER_MS);
+        }
       }
     } finally {
       for (const entry of batch) {
@@ -2106,6 +2134,13 @@ function geometryReadyLease(
  * descriptor object, as imported from its receipt. Absent: the geometry Worker
  * derives them itself.
  */
+/** Re-plans of a live entry whose batch failed only through a cancelled sibling. */
+const GEOMETRY_SIBLING_RETRIES = 3;
+
+function isAbortError(error: unknown): boolean {
+  return (error as { name?: unknown } | null)?.name === "AbortError";
+}
+
 function forwardedIndices(descriptor: GeometryProductDescriptorV1): GeometryForwardedIndices | undefined {
   const analysis = preparedGeometryAnalysis(descriptor);
   return analysis ? { control: analysis.control, workload: analysis.workload } : undefined;
