@@ -293,7 +293,8 @@ fn sky(@builtin(global_invocation_id) id: vec3u) {
     const screen = gi ? [...gi.views.values()][0]?.screen : null;
     const cap = screen.capacity;
     const P = cap.probeColumns * cap.probeRows;
-    const f = new Float32Array(await readBuffer(device, screen.diagnosticResources.probes, P * 176));
+    // W8: two raw grids written in turn; the latest is screen.rawGridRegion.
+    const f = new Float32Array(await readBuffer(device, screen.diagnosticResources.probes, 2 * P * 176)).subarray(screen.rawGridRegion * P * 44);
     const rays = new Float32Array(await readBuffer(device, screen.diagnosticResources.rays));
     let latest = -1;
     for (let k = 0; k < P; k++) if (f[k * 44 + 39] > 0) latest = Math.max(latest, f[k * 44 + 43]);

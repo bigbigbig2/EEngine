@@ -437,7 +437,8 @@ export class GiWorldLighting extends GiGpuOwner {
     words.set([profile.updatesPerFrame, profile.gatherRays, input.serial >>> 0, epoch], 0);
     words.set([lighting.lights.directionalLights.count > 0 ? 1 : 0, this.localCount, profile.localLightsPerVoxel,
       sunEnabled ? 1 : 0], 4);
-    words.set([input.shadow === undefined ? 0 : 1, 0, 0, 0], 8);
+    // shadow.y (W8): lighting event response; direct-light increases are immediate then.
+    words.set([input.shadow === undefined ? 0 : 1, input.response ? 1 : 0, 0, 0], 8);
     const alphaFloor = input.response ? Math.max(this.policy.alphaFloor, RESPONSE_ALPHA_FLOOR) : this.policy.alphaFloor;
     floats.set([alphaFloor, settings.refreshFrames, this.policy.originOffset, this.policy.maximumDistance], 12);
     floats.set([...scalars.sunDirection, 0], 16);

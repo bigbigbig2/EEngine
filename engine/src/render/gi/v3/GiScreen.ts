@@ -6,6 +6,7 @@ import {
   GI_SCREEN_ABI,
   GI_SCREEN_BINDINGS as B,
   GI_SCREEN_PROBE_HISTORY,
+  GI_SCREEN_PROBE_REGIONS,
   GI_SCREEN_STAGES,
   giScreenWgsl,
   type GiScreenStage
@@ -15,11 +16,13 @@ import type { GiWorldLighting } from "./GiWorldLighting.js";
 
 /** Devtools scope ids of the screen passes (NativeScopeCatalog). */
 export const GI_SCREEN_SCOPES: Readonly<Record<GiScreenStage, number>> = Object.freeze({
+  probe_reproject: 305,
   probe_setup: 241,
   screen_march: 232,
   world_resolve: 242,
   hit_resolve: 243,
   project: 233,
+  cache_store: 306,
   filter_near: 234,
   filter_far: 235,
   reconstruct: 236,
@@ -83,10 +86,12 @@ export function planGiScreenCapacity(width: number, height: number, policy: GiSc
   const outputHeight = Math.max(1, Math.ceil(height / (1 << outputShift)));
   const raysPerFrame = traceBatches * activeColumns * activeRows * GI_SCREEN_ABI.raysPerProbe;
   const probeCount = probeColumns * probeRows;
-  // Probe grid: raw, near- and far-filtered copies plus the per-slot setup region;
-  // screen work: hit counter and one ray index per possible hit.
-  const probeBytes = (3 * probeCount + traceBatches * activeColumns * activeRows) * GI_SCREEN_ABI.probeBytes;
-  const workBytes = 4 * (1 + raysPerFrame);
+  // Probe grid (W8): two raw grids written in turn, near- and far-filtered copies and
+  // the thin-geometry side cache, plus the per-slot setup region; screen work: hit
+  // counter, one ray index per possible hit and one side cache claim per slot.
+  const probeBytes =
+    (GI_SCREEN_PROBE_REGIONS.setup * probeCount + traceBatches * activeColumns * activeRows) * GI_SCREEN_ABI.probeBytes;
+  const workBytes = 4 * (1 + raysPerFrame + probeCount);
   // Rays: per-ray result plus the drawn direction / importance weight (W6 S4b).
   const rayBytes = 2 * raysPerFrame * GI_SCREEN_ABI.rayBytes;
   const bufferBytes = GI_SCREEN_ABI.frameBytes + rayBytes + probeBytes + workBytes;
@@ -249,9 +254,9 @@ const RESPONSE_PROBE_HISTORY = 2;
 const RESPONSE_TEMPORAL_ALPHA = 0.5;
 
 /**
- * Per-View screen probe owner (design §7.5). Persistent: the probe grid (raw and
- * two filtered copies), the traced-ray scratch, the reconstruction and two
- * temporal D histories. Six fixed compute passes per frame, independent of
+ * Per-View screen probe owner (design §7.5). Persistent: the probe grid (two raw
+ * grids written in turn, two filtered copies and the thin-geometry side cache), the traced-ray scratch, the reconstruction and two
+ * temporal D histories. Thirteen fixed compute passes per frame, independent of
  * material and light counts. D is the history written this frame.
  */
 export class GiScreen extends GiGpuOwner {
@@ -281,8 +286,6 @@ export class GiScreen extends GiGpuOwner {
   private previous: { readonly position: number[]; readonly forward: number[]; readonly viewProjection: Float32Array } | null =
     null;
   private submittedFrames = 0;
-  /** View-projection of the last submitted trace of each 2x2 interleave phase. */
-  private phaseViewProjection: Float32Array[] | null = null;
 
   constructor(
     device: GPUDevice,
@@ -401,6 +404,12 @@ export class GiScreen extends GiGpuOwner {
     return this.submittedFrames;
   }
 
+  /** Diagnostics (W8): probe region (GI_SCREEN_PROBE_REGIONS) of the raw grid written
+   * by the most recently submitted frame; the other raw region holds the frame before. */
+  get rawGridRegion(): number {
+    return this.parity === 0 ? GI_SCREEN_PROBE_REGIONS.rawA : GI_SCREEN_PROBE_REGIONS.rawB;
+  }
+
   /** Diagnostics: rays[] slot of tile (tx, ty) traced in the frame with this serial, or -1. */
   tracedSlot(tx: number, ty: number, serial: number): number {
     return giScreenTracedSlot(this.capacity, serial, tx, ty);
@@ -490,15 +499,15 @@ export class GiScreen extends GiGpuOwner {
     floats.set(previous.viewProjection, 60);
     // reserved.x: probe history cap in traces (W6 S6); yzw unused.
     floats.set([response ? RESPONSE_PROBE_HISTORY : GI_SCREEN_PROBE_HISTORY, 0, 0, 0], 76);
-    this.phaseViewProjection ??= [0, 1, 2, 3].map(() => Float32Array.from(camera.viewProjection));
-    for (let p = 0; p < 4; p++) {
-      floats.set(this.phaseViewProjection[p]!, 80 + 16 * p);
-    }
-    void parity;
+    // grid (W8): the raw probe grid follows the D history parity; this frame writes
+    // one and reprojects the previous frame's from the other.
+    const written = parity === 0 ? GI_SCREEN_PROBE_REGIONS.rawA : GI_SCREEN_PROBE_REGIONS.rawB;
+    const previousGrid = parity === 0 ? GI_SCREEN_PROBE_REGIONS.rawB : GI_SCREEN_PROBE_REGIONS.rawA;
+    words.set([written, previousGrid, 0, 0], 80);
     this.device.queue.writeBuffer(this.frameBuffer, 0, words);
   }
 
-  /** Six fixed passes. Encode after the world lighting update of the same frame. */
+  /** Thirteen fixed passes. Encode after the world lighting update of the same frame. */
   async prepare(lighting: GiWorldLighting): Promise<void> {
     await screenPipelines(lighting);
   }
@@ -531,11 +540,13 @@ export class GiScreen extends GiGpuOwner {
     const traced = capacity.traceBatches * capacity.activeColumns * capacity.activeRows;
     const rays = capacity.raysPerFrame;
     const counts: Record<GiScreenStage, readonly [number, number]> = {
+      probe_reproject: [Math.ceil(probes / 64), 1],
       probe_setup: [Math.ceil(traced / 64), 1],
       screen_march: [Math.ceil(rays / 64), 1],
       world_resolve: [Math.ceil(rays / 64), 1],
       hit_resolve: [Math.ceil(rays / 64), 1],
       project: [Math.ceil(traced / 64), 1],
+      cache_store: [Math.ceil(traced / 64), 1],
       filter_near: [Math.ceil(probes / 64), 1],
       filter_far: [Math.ceil(probes / 64), 1],
       reconstruct: [Math.ceil(capacity.outputWidth / 8), Math.ceil(capacity.outputHeight / 8)],
@@ -564,10 +575,6 @@ export class GiScreen extends GiGpuOwner {
         this.parity = parity;
         this.historyValid = true;
         this.previous = committed;
-        const phases = (this.phaseViewProjection ??= [0, 1, 2, 3].map(() => committed.viewProjection));
-        // Two trace batches (W7 B4): this frame traced phases q and q + 2.
-        phases[phase] = committed.viewProjection;
-        phases[(phase + 2) & 3] = committed.viewProjection;
         this.submittedFrames++;
       },
       aborted: () => {},

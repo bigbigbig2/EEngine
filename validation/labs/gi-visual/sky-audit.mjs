@@ -96,10 +96,12 @@ fn audit(@builtin(global_invocation_id) id: vec3u) {
     const screen = gi ? [...gi.views.values()][0]?.screen : null;
     if (!screen) throw new Error("GI screen owner not live");
     const { probeColumns, probeRows } = screen.capacity;
-    const f = new Float32Array(await readBuffer(device, screen.diagnosticResources.probes, probeColumns * probeRows * 176));
+    // W8: two raw grids written in turn; the latest is screen.rawGridRegion.
+    const f = new Float32Array(await readBuffer(device, screen.diagnosticResources.probes, 2 * probeColumns * probeRows * 176));
+    const rawBase = screen.rawGridRegion * probeColumns * probeRows * 44;
     const rows = [];
     for (let k = 0; k < probeColumns * probeRows; k++) {
-      const o = k * 44;
+      const o = rawBase + k * 44;
       if (!(f[o + 39] > 0)) continue;
       const n = [f[o + 40], f[o + 41], f[o + 42]];
       const [x, y, z] = n;
@@ -259,7 +261,8 @@ fn audit(@builtin(global_invocation_id) id: vec3u) {
     if (!screen) throw new Error("GI screen owner not live");
     const cap = screen.capacity;
     const P = cap.probeColumns * cap.probeRows;
-    const f = new Float32Array(await readBuffer(device, screen.diagnosticResources.probes, P * 176));
+    // W8: two raw grids written in turn; the latest is screen.rawGridRegion.
+    const f = new Float32Array(await readBuffer(device, screen.diagnosticResources.probes, 2 * P * 176)).subarray(screen.rawGridRegion * P * 44);
     const rays = new Float32Array(await readBuffer(device, screen.diagnosticResources.rays));
     let latest = -1;
     for (let k = 0; k < P; k++) if (f[k * 44 + 39] > 0) latest = Math.max(latest, f[k * 44 + 43]);

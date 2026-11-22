@@ -59,3 +59,12 @@ verifies:
 - 验证：先让 CPU 照旧写入旧标志位（29, 1, 0.25），等价性对 `W7 B4` 快照 exact；再清零、重生成快照 `W7`，exact。
 - `gi-screen-motion` 恢复单路径（摇镜 0.0045、推移 0.0022、静止 CV 0.0074、平均 D 0.2978：去掉钳制后能量回到稳定化全关时的 0.2977）；`gi-light-change` 29 帧；`gi-toggle`、`gi-sun-bounce`、`gi-v3-lighting`、`gi-v3-screen-shaders`、`test:node`、`check:quick` 通过。
 - 过程问题：后台检查脚本的开始门槛写成了 3.5 GB，`gi-light-change` 在可用内存 3.6 GB 时开始（规则是 ≥ 4 GB）；发现后停掉脚本，等内存回到 4.1 GB 以上再逐个跑剩下的检查。
+
+## W8：相机运动下的结构性闪烁（2026-11-22）
+
+- 录屏 `20261122_130630` 分析：静止时画面帧间差约 0.1/255，闪烁只在运动时出现；D 视图里是 probe 尺度的斑块和细几何亮段，另有自动曝光造成的整体明暗变化（录屏里约 40%，不属于 GI）。
+- 读代码找到的原因：B4 后一半 probe 是上一帧追踪的，但重建按当前 tile 下标双线性插值；probe 随屏幕滑动、历史沿轨迹继承；D 时域 3×3 min/max 框在低频 D 上近乎零宽；体素太阳阴影随视角选 clip 级别、非常驻页当全亮且直接光变化立即替换；细几何在几种支撑间切换。
+- 改动：`probe_reproject` / `cache_store` 两个新 pass（scope 305 / 306），原始网格双缓冲，侧缓存，按投影位置加权的重建与滤波，基于 probe 矩的方差裁剪，体素 coarse 页太阳阴影与 provisional 标记，`shadow.y` 光照事件标志。设计参照 AMD GI-1.0 屏幕缓存，未移植代码。
+- 测试与工具跟随：`gi-screen-motion`、`gi-v3-screen`、`sky-audit`、`ref-page`、Sponza `motion-probe` / `flicker-probe` 改读 `GiScreen.rawGridRegion`；`gi-screen-equivalence` 增加按 tile 派发的阶段、hit 队列按 `capacity.workBytes`；等价性快照按本步重生成为 `W8`（射线输出有意改变）。
+- 验证：`check:quick` 通过；`build:test`；`test:node` 无清单外失败（pass 991 / known 164 / new 0）。GPU oracle 未跑：可用内存约 2.5 GB，低于开始门槛 4 GB。浏览器效果由用户观察。
+- 已知限制：coarse 页所在 clip 级别仍会在窗口移过体素时切换；侧缓存按深度选格子大小，深度跨过 2 的幂时会查不到；被保留的 probe 一旦被遮挡就会丢弃，重新出现时只能从侧缓存（仅细几何）或邻居先验恢复。

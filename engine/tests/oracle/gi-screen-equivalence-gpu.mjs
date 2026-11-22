@@ -142,7 +142,9 @@ export async function runGiScreenEquivalenceGpu() {
     const probeBytes = screen.diagnosticResources.probes.size;
     const referenceProbes = device.createBuffer({ label: "equivalence reference probes", size: probeBytes,
       usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST });
-    const referenceWork = device.createBuffer({ label: "equivalence reference screen work", size: 4 * (1 + raysPerFrame), usage: GPUBufferUsage.STORAGE });
+    const referenceWork = device.createBuffer({ label: "equivalence reference screen work", size: screen.capacity.workBytes, usage: GPUBufferUsage.STORAGE });
+    // Probe tiles (W8 probe_reproject runs one lane per tile).
+    const tiles = screen.capacity.probeColumns * screen.capacity.probeRows;
     const dummyTexture = (format, usage) => device.createTexture({ size: [1, 1], format, usage }).createView();
     const readTexture = dummyTexture("rgba16float", GPUTextureUsage.TEXTURE_BINDING);
     const writeTexture = dummyTexture("rgba16float", GPUTextureUsage.STORAGE_BINDING);
@@ -195,7 +197,8 @@ export async function runGiScreenEquivalenceGpu() {
         pass.setBindGroup(0, group);
         pass.setBindGroup(1, lighting.worldBindGroup);
         pass.setBindGroup(2, lighting.captureBindGroup);
-        pass.dispatchWorkgroups(Math.ceil((stage.lanes === "probes" ? activeProbes : raysPerFrame) / 64));
+        const lanes = stage.lanes === "tiles" ? tiles : stage.lanes === "probes" ? activeProbes : raysPerFrame;
+        pass.dispatchWorkgroups(Math.ceil(lanes / 64));
         pass.end();
       }
       job.production = device.createBuffer({ size: rayBytes, usage: GPUBufferUsage.COPY_DST | GPUBufferUsage.MAP_READ });

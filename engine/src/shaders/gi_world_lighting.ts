@@ -124,7 +124,7 @@ ${vsmSamplingWgsl(false, "point")}
 struct GiLightingFrame {
   work: vec4u,        // updates per frame, gather rays, frame serial, lighting epoch (16 bits)
   lights: vec4u,      // database directional lights on, local light count, local lights per voxel, sun on
-  shadow: vec4u,      // VSM bound, reserved, reserved, reserved
+  shadow: vec4u,      // VSM bound, lighting event response (W8), reserved, reserved
   policy: vec4f,      // alpha floor, refresh frames, origin offset (voxels), maximum gather distance
   sun_direction: vec4f,
   sun_irradiance: vec4f,
@@ -288,6 +288,38 @@ fn schedule(@builtin(global_invocation_id) id: vec3u) {
   work[id.x * work_stride()] = item;
 }
 
+// W8: sun visibility of a voxel from a view-independent VSM source. The view's own
+// lookup picks the clip level by camera distance and prefers fine pages, which are
+// resident only where the view needs them, and reads non-resident pages as lit; a
+// voxel off screen then flipped between "shadowed" and "lit" as the camera turned,
+// and every probe ray reading it flickered. The voxel instead reads the coarse page
+// (mip 5) of the finest clip level that covers it, so its visibility only changes
+// with the light, the casters, or when a clip window moves past it.
+// y = 1 when such a page answered, 0 when none is resident (visibility unknown).
+fn gi_sun_shadow(position: vec3f, normal: vec3f, direction: vec3f) -> vec2f {
+  if (vsm_constants.depth_range.w == 0.0) {
+    return vec2f(1.0, 1.0);
+  }
+  let light = (vsm_constants.light_view * vec4f(position, 1.0)).xyz;
+  let reference_depth = (vsm_constants.depth_range.y - light.z) * vsm_constants.depth_range.z;
+  let receiver_cosine = clamp(dot(normal, direction), 1e-3, 1.0);
+  let angular_bias = vsm_constants.filter_params.x * (1.0 - receiver_cosine);
+  for (var level = 0u; level < min(VSM_CLIP_LEVELS, vsm_constants.control.x); level++) {
+    let query = vsm_lookup(level, light.xy, 5u);
+    if (query.status == VSM_QUERY_OUTSIDE) {
+      continue;
+    }
+    if (query.status == VSM_QUERY_EMPTY) {
+      return vec2f(1.0, 1.0);
+    }
+    if (query.status == VSM_QUERY_COARSE) {
+      let visibility = vsm_sample_query(query, light.xy, normal, reference_depth, angular_bias, vec2f(0.0), false, false);
+      return vec2f(visibility, 1.0);
+    }
+  }
+  return vec2f(1.0, 0.0);
+}
+
 fn add_light(faces: ptr<function, array<vec3f, 6>>, normal_word: u32, direction: vec3f, color: vec3f) {
   add_light_sided(faces, normal_word, direction, color, color);
 }
@@ -318,6 +350,8 @@ fn direct(@builtin(global_invocation_id) id: vec3u) {
   var faces: array<vec3f, 6>;
   let position = surface.position;
   let normal = surface.normal;
+  // W8: the sun visibility is provisional when no view-independent page answered.
+  var provisional = 0u;
   if (frame.lights.w != 0u) {
     let direction = frame.sun_direction.xyz;
     var color = ${sunColor};
@@ -340,10 +374,17 @@ fn direct(@builtin(global_invocation_id) id: vec3u) {
       // One visibility test on the sun-facing side; a receiver facing away clamps its
       // cosine and the angular bias reads it as lit, so it is never sampled.
       let facing = select(normal, -normal, dot(normal, direction) < 0.0);
-      // Resident page or the coarsest clip fallback; never a GPU-CPU decision.
-      let visibility = vsm_sample_directional(position + facing * surface.h * 0.75, facing, incident, vec2f(0.0));
-      color *= visibility;
-      back *= visibility;
+      let receiver = position + facing * surface.h * 0.75;
+      // W8: view-independent coarse page first (gi_sun_shadow). Without one, the
+      // view's lookup gives a first estimate; publish keeps a voxel's committed value
+      // instead of replacing it with that estimate.
+      var shadow = gi_sun_shadow(receiver, facing, direction);
+      if (shadow.y < 0.5) {
+        shadow.x = vsm_sample_directional(receiver, facing, incident, vec2f(0.0));
+        provisional = 1u;
+      }
+      color *= shadow.x;
+      back *= shadow.x;
     }
     add_light_sided(&faces, surface.normal_word, direction, color, back);
   }
@@ -404,7 +445,8 @@ fn direct(@builtin(global_invocation_id) id: vec3u) {
   }
   let at = id.x * work_stride() + 1u;
   for (var slot = 0u; slot < gi_world.capacity.w; slot++) {
-    work[at + slot] = vec4u(bitcast<vec3u>(faces[slot]), 0u);
+    // w of the first face: provisional sun visibility (W8).
+    work[at + slot] = vec4u(bitcast<vec3u>(faces[slot]), select(0u, provisional, slot == 0u));
   }
 }
 
@@ -507,6 +549,8 @@ fn publish(@builtin(global_invocation_id) id: vec3u, @builtin(local_invocation_i
     for (var slot = 0u; slot < faces; slot++) {
       target_faces[slot] = bitcast<vec3f>(work[at + slot].xyz);
     }
+    // W8: the sun visibility of this update came from the view's own lookup.
+    let provisional = work[at].w != 0u;
     // Direct light alone (sun, lights), before the gather rays are added (W7 W1).
     var direct_faces = target_faces;
     // Cosine-sampled estimator of E_f / pi. The surface occludes its back hemisphere,
@@ -564,6 +608,9 @@ fn publish(@builtin(global_invocation_id) id: vec3u, @builtin(local_invocation_i
     let direct_luminance = luminance(direct_along);
     if (!valid || !(target_luminance >= 0.0) || target_luminance > 65000.0 * gi_world.scale.y) {
       atomicAdd(&counters[2], 1u);
+    } else if (provisional && !first) {
+      // W8: a view-dependent shadow estimate never replaces a committed voxel; the
+      // voxel waits for its next update (age or screen bucket).
     } else {
       let mean = select(statistics.x, target_luminance, first);
       let variance = select(statistics.y, 0.0, first);
@@ -581,8 +628,8 @@ fn publish(@builtin(global_invocation_id) id: vec3u, @builtin(local_invocation_i
       // through a few openings): a single bright update replaced the value while
       // dark ones blended at the floor, so shadowed bounce read 1.2-1.3x the
       // path-traced reference (gi-arcade). DDGI likewise keeps hysteresis against
-      // single noisy updates. Decreases and direct-light changes (sun, VSM pages
-      // refining while the camera moves) stay immediate. The voxel waiting for its
+      // single noisy updates. Decreases stay immediate; direct-light increases are
+      // immediate only during a lighting event (W8, below). The voxel waiting for its
       // confirmation is queued for the next frame's update (screen-visible bucket):
       // waiting for its regular refresh (10-25 frames) made the world lag and raised
       // the walking noise in the Sponza upper corridor by half.
@@ -590,7 +637,11 @@ fn publish(@builtin(global_invocation_id) id: vec3u, @builtin(local_invocation_i
       let band = 3.0 * sqrt(max(statistics.y, 0.0)) + 0.1 * statistics.x + 1e-6;
       let outside = abs(target_luminance - statistics.x) > band;
       let side = select(2u, 1u, target_luminance > statistics.x);
-      let immediate = side == 2u || direct_luminance > statistics.x + band;
+      // W8: a direct-light increase is immediate only during a lighting event
+      // (sun jump, light change): with the view-independent sun visibility, other
+      // direct changes are sampling changes (a clip window moving past the voxel),
+      // and they take the same two-update confirmation as the gather.
+      let immediate = side == 2u || (frame.shadow.y != 0u && direct_luminance > statistics.x + band);
       let confirmed = outside && (immediate || pending == side);
       let next_pending = select(0u, side, outside && !confirmed);
       let change = select(0.0, saturate(abs(target_luminance - statistics.x) / band - 1.0), confirmed);
