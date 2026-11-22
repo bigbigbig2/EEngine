@@ -19,9 +19,17 @@ function groupWidth(code, width) {
 }
 
 function adaptFrameInstanceAbi(code) {
+  // Frozen references predate later ABI growth: frame-instance motion normals
+  // and the packet overflow words of the View control header (review 10.19).
   return code.replace(
     "  normal_z: vec4f,\n}",
     "  normal_z: vec4f,\n  motion_normal_x: vec4f,\n  motion_normal_y: vec4f,\n  motion_normal_z: vec4f,\n}"
+  ).replace(
+    "  selected_vertices_high: atomic<u32>,\n}",
+    "  selected_vertices_high: atomic<u32>,\n  packet_dropped_triangles: atomic<u32>,\n  packet_scaled_bins: atomic<u32>,\n}"
+  ).replace(
+    "emitted_triangles_high: u32, selected_vertices_high: u32,\n}",
+    "emitted_triangles_high: u32, selected_vertices_high: u32,\n  packet_dropped_triangles: u32, packet_scaled_bins: u32,\n}"
   );
 }
 
@@ -341,7 +349,7 @@ export async function runViewGeometryCGpu(device) {
         encode(emptyEncoder, name); encode(emptyEncoder, name, undefined, emptyGroup);
         emptyEncoder.copyBufferToBuffer(output, 0, inspection, 0, VIEW_GEOMETRY_CONTROL_BYTES);
         device.queue.submit([emptyEncoder.finish()]); await inspection.mapAsync(GPUMapMode.READ);
-        assert.deepEqual([...new Uint32Array(inspection.getMappedRange(), 0, VIEW_GEOMETRY_CONTROL_BYTES / 4)], Array(20).fill(0),
+        assert.deepEqual([...new Uint32Array(inspection.getMappedRange(), 0, VIEW_GEOMETRY_CONTROL_BYTES / 4)], Array(VIEW_GEOMETRY_CONTROL_BYTES / 4).fill(0),
           `${name}/${depth}: consecutive empty traversal clears arguments and counters`);
         inspection.unmap();
         if (depth > 1) {

@@ -43,7 +43,6 @@ import {
   VIEW_GEOMETRY_CONTROL_BYTES,
   VIEW_GEOMETRY_BIN_WORDS,
   VIEW_CLUSTER_REF_BYTES,
-  VIEW_GEOMETRY_PACKET_CAPACITY,
   DEFAULT_VIEW_GEOMETRY_MAX_BYTES,
   VIEW_GEOMETRY_NODE_CAPACITY,
   VIEW_GEOMETRY_REF_QUEUE_CAPACITY,
@@ -52,7 +51,6 @@ import {
 import { viewGeometrySelectionWgsl } from "../shaders/view_geometry_selection.js";
 import { viewGeometryPacketWgsl } from "../shaders/view_geometry_packet.js";
 import { VIEW_GEOMETRY_INSTANCES_WGSL } from "../shaders/view_geometry_instances.js";
-import { VIEW_GEOMETRY_WINDOW_ARGUMENT_OFFSET, VIEW_GEOMETRY_WINDOW_WGSL } from "../shaders/view_geometry_window.js";
 import { nativePacketVisibilityShader } from "../shaders/native_packet_visibility.js";
 import { GEOMETRY_PAGE_DEMAND_MAX_RECORD_CAPACITY_V1 } from "../gpu/GeometryPageDemandAbiV1.js";
 import { beginNativeComputePass, beginNativeRenderPass } from "../devtools/NativeScopes.js";
@@ -64,11 +62,9 @@ interface PipelinePack {
   readonly hzbLayout: GPUBindGroupLayout;
   readonly dispatchLayout: GPUBindGroupLayout;
   readonly packetLayout: GPUBindGroupLayout;
-  readonly windowLayout: GPUBindGroupLayout;
   readonly instance: PreparedComputePipeline;
   readonly selection: readonly PreparedComputePipeline[];
   readonly packet: readonly PreparedComputePipeline[];
-  readonly window: readonly PreparedComputePipeline[];
   readonly ready: Promise<void>;
 }
 const packs = new WeakMap<GPUDevice, Map<string, PipelinePack>>();
@@ -137,7 +133,6 @@ function pipelinePack(graphics: GraphicsContext): PipelinePack {
   const packetEntries = [uniform(0, 32), write(1), read(2), read(3), read(4), write(5), write(6)];
   for (let i = 0; i < banks; i++) packetEntries.push(read(7 + i));
   const packetLayout = device.createBindGroupLayout({ entries: packetEntries });
-  const windowLayout = device.createBindGroupLayout({ entries: [uniform(0, 16), write(1), write(2)] });
   const instanceModule = device.createShaderModule({
     code: VIEW_GEOMETRY_INSTANCES_WGSL,
     label: "Geometry/frozen instance snapshot"
@@ -175,16 +170,6 @@ function pipelinePack(graphics: GraphicsContext): PipelinePack {
     }
     return compute(`Geometry/${entry}`, selectionModule, entry, layouts);
   });
-  const windowModule = device.createShaderModule({ code: VIEW_GEOMETRY_WINDOW_WGSL });
-  // [0] indirect copy, [1] final commit, [2] commit + header + copy arguments.
-  const window = ["publish_window", "finish_window", "prepare_window"].map((entry) =>
-    compute(
-      `Geometry/${entry}`,
-      windowModule,
-      entry,
-      entry === "prepare_window" ? [windowLayout, dispatchLayout] : [windowLayout]
-    )
-  );
   const packet = [
     "prepare_packet_dispatch",
     "count_packet_bins",
@@ -199,7 +184,6 @@ function pipelinePack(graphics: GraphicsContext): PipelinePack {
     instance.prepare(),
     ...selection.map((pipeline) => pipeline.prepare()),
     ...packet.map((pipeline) => pipeline.prepare()),
-    ...window.map((pipeline) => pipeline.prepare()),
     prepareGeometryDemandSnapshot(device)
   ]).then(() => undefined);
   const result = {
@@ -208,11 +192,9 @@ function pipelinePack(graphics: GraphicsContext): PipelinePack {
     hzbLayout,
     dispatchLayout,
     packetLayout,
-    windowLayout,
     instance,
     selection,
     packet,
-    window,
     ready
   };
   profiles.set(key, result);
@@ -311,14 +293,12 @@ export class ViewGeometryExecution {
    * GEOMETRY_INSTANCE_BOX_WORDS per input. Rebuilt when instance records change. */
   #instanceBoxes = new Float64Array(0);
   readonly #nodeCapacity: number;
-  readonly #refCapacity: number;
   readonly #directRefs: boolean;
   readonly #ownsInstances: boolean;
   readonly #boundsRevisions = new Map<GeometryTraversalAsset["bounds"], number>();
   #frontierWord = 0;
   #frontierBits = new Uint32Array(0);
   readonly refs: GPUBuffer;
-  readonly #selected?: GPUBuffer;
   readonly instances: GPUBuffer;
   readonly resident: GPUBuffer;
   readonly payload: GPUBuffer;
@@ -361,7 +341,6 @@ export class ViewGeometryExecution {
   readonly #demandMask: GPUBuffer;
   readonly #instanceGroup?: GPUBindGroup;
   readonly #packetGroup: GPUBindGroup;
-  readonly #windowGroups: readonly GPUBindGroup[];
   readonly #routes: readonly Route[];
   readonly #rasterBundles: readonly GPURenderBundle[] | null;
   readonly #controlWords = new Uint32Array(VIEW_GEOMETRY_CONTROL_BYTES / 4);
@@ -441,32 +420,28 @@ export class ViewGeometryExecution {
       Number(device.limits.maxStorageBufferBindingSize)
     );
     const provoking = provokingProfile(device);
-    let refs = 128;
-    while (refs < potentialRefs && refs < VIEW_GEOMETRY_PACKET_CAPACITY) refs *= 2;
-    for (;;) {
-      const worstPlan = viewGeometryCapacity(refs, bins, provoking);
-      if (worstPlan.payloadBytes <= maxBufferLimit) {
-        this.capacity = viewGeometryCapacity(
-          refs,
-          bins,
-          provoking,
-          this.#planInputs.length > 0 ? potentialTriangles : undefined
-        );
-        break;
-      }
-      refs = Math.floor(refs / 2);
-      if (refs < 128) throw new RangeError("Device cannot fit one complete logical group packet");
+    // One packet holds a whole traversal batch (review 10.19): refs follow the
+    // traversal queue, and the byte budget bounds only the triangle payload.
+    // The GPU reserves that payload from actual pre-cull counts, so no CPU
+    // bound splits a batch into windows.
+    const triangleBytes = provoking ? 12 : 16;
+    const budgetTriangles = Math.floor(maxBufferLimit / triangleBytes);
+    if (budgetTriangles < 128 * 128) {
+      throw new RangeError("Device cannot fit one complete logical group packet");
     }
+    this.capacity = viewGeometryCapacity(
+      boundedCapacity(potentialRefs, VIEW_GEOMETRY_REF_QUEUE_CAPACITY),
+      bins,
+      provoking,
+      Math.min(budgetTriangles, this.#planInputs.length > 0 ? potentialTriangles : Infinity)
+    );
     this.#directRefs = potentialRefs <= this.capacity.refs && potentialNodes <= this.#nodeCapacity;
-    this.#refCapacity = this.#directRefs
-      ? this.capacity.refs
-      : boundedCapacity(potentialRefs, VIEW_GEOMETRY_REF_QUEUE_CAPACITY);
     this.#ownsInstances = sharedInstances === undefined;
     // Small pages keep a view-envelope rebuild proportional to the instances
     // whose result changed, instead of rebuilding and re-uploading every seed.
     this.plan = new GeometryTraversalPlanPages(
       this.#planInputs,
-      this.#refCapacity,
+      this.capacity.refs,
       this.#nodeCapacity,
       TRAVERSAL_PLAN_PAGE_INSTANCES
     );
@@ -479,34 +454,6 @@ export class ViewGeometryExecution {
         VIEW_GEOMETRY_CONTROL_BYTES + this.capacity.refs * VIEW_CLUSTER_REF_BYTES,
         storage | GPUBufferUsage.INDIRECT
       );
-      if (this.#directRefs) {
-        this.#windowGroups = [];
-      } else {
-        const selected = buffer(
-          "View complete compact traversal references",
-          VIEW_GEOMETRY_CONTROL_BYTES + this.#refCapacity * VIEW_CLUSTER_REF_BYTES
-        );
-        this.#selected = selected;
-        const windows = Math.ceil(this.#refCapacity / this.capacity.refs);
-        const windowSettings = buffer(
-          "View ref window slices",
-          windows * 256,
-          GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST
-        );
-        const windowWords = new Uint32Array(windows * 64);
-        this.#windowGroups = Array.from({ length: windows }, (_, index) => {
-          windowWords.set([index * this.capacity.refs, this.capacity.refs, 0, 0], index * 64);
-          return device.createBindGroup({
-            layout: this.#pack.windowLayout,
-            entries: [
-              { binding: 0, resource: { buffer: windowSettings, offset: index * 256, size: 16 } },
-              { binding: 1, resource: { buffer: selected } },
-              { binding: 2, resource: { buffer: this.refs } }
-            ]
-          });
-        });
-        device.queue.writeBuffer(windowSettings, 0, windowWords);
-      }
       this.instances =
         sharedInstances ??
         buffer(
@@ -555,7 +502,7 @@ export class ViewGeometryExecution {
       // scratch. Its indirect consumer layouts also exclude writable args.
       this.#dispatchArguments = buffer(
         "View geometry ordered dispatch arguments",
-        VIEW_GEOMETRY_WINDOW_ARGUMENT_OFFSET + 16,
+        48,
         GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST | GPUBufferUsage.INDIRECT
       );
       this.#dispatchGroup = device.createBindGroup({
@@ -981,7 +928,7 @@ export class ViewGeometryExecution {
       Math.max(16, rejectionWords * 4),
       storage | GPUBufferUsage.INDIRECT
     );
-    const selectionOutput = this.#directRefs ? this.refs : this.#selected!;
+    const selectionOutput = this.refs;
     const selectionGroup = (offset: number) =>
       device.createBindGroup({
         layout: this.#pack.selectionLayout,
@@ -1205,9 +1152,6 @@ export class ViewGeometryExecution {
     words.fill(0);
     words[2] = frame.generation;
     device.queue.writeBuffer(this.refs, 0, words);
-    if (this.#selected) {
-      device.queue.writeBuffer(this.#selected, 0, words);
-    }
     if (this.raster && this.role === "opaque") {
       encoder.clearBuffer(this.#rejects, 0, Math.ceil(Math.max(1, this.#batches.length) / 4) * 16);
     }
@@ -1270,7 +1214,7 @@ export class ViewGeometryExecution {
         const at = index * 512 + mode * 256;
         settings.setUint32(at, batch.first, true);
         settings.setUint32(at + 4, batch.count, true);
-        settings.setUint32(at + 8, this.#refCapacity, true);
+        settings.setUint32(at + 8, this.capacity.refs, true);
         settings.setUint32(at + 12, mode, true);
         settings.setUint32(at + 16, batch.rejectionWords, true);
         settings.setUint32(at + 20, batch.rejectionCapacity, true);
@@ -1328,9 +1272,9 @@ export class ViewGeometryExecution {
     let first = !recovery;
     this.selectBatches(
       command,
-      (_batchFirst, window, windows) => {
+      () => {
         const encoder = command.gpu_encoder;
-        this.encodePacket(encoder, window, windows);
+        this.encodePacket(encoder);
         const draw = beginNativeRenderPass(encoder, 255, {
           label: "Geometry/indexed packet raster",
           colorAttachments: [
@@ -1367,8 +1311,7 @@ export class ViewGeometryExecution {
         first = false;
       },
       recovery,
-      currentHzb,
-      true
+      currentHzb
     );
     if (first && !recovery) {
       const clear = command.gpu_encoder.beginRenderPass({
@@ -1396,10 +1339,9 @@ export class ViewGeometryExecution {
    * independent light view. Empty worlds still publish one complete batch. */
   selectBatches(
     command: GPUCommandContext,
-    consume: (first: boolean, window?: number, windows?: number) => void,
+    consume: (first: boolean) => void,
     recovery = false,
-    currentHzb?: GPUTextureView,
-    fuseWindowIntoPacket = false
+    currentHzb?: GPUTextureView
   ): void {
     const frame = this.#frame;
     if (!frame || this.#destroyed) throw new Error("View geometry is not frozen for this frame");
@@ -1411,7 +1353,7 @@ export class ViewGeometryExecution {
       this.#selectedEncoder === encoder &&
       this.#selectedGeneration === frame.generation
     ) {
-      consume(true, 0, 1);
+      consume(true);
       return;
     }
     const hzb = recovery ? currentHzb : frame.previousHzb?.view;
@@ -1439,40 +1381,16 @@ export class ViewGeometryExecution {
       pass.setPipeline(this.#pack.selection[3]!.requirePrepared());
       pass.dispatchWorkgroupsIndirect(this.#dispatchArguments, 16);
       pass.end();
-      if (this.#directRefs) {
-        consume(first, 0, 1);
-        first = false;
-        continue;
-      }
-      const windowBound = recovery
-        ? Math.min(batch.upperBound, batch.rejectionCapacity * 128)
-        : batch.upperBound;
-      const windows = Math.max(1, Math.ceil(windowBound / this.capacity.refs));
-      if (fuseWindowIntoPacket) {
-        for (let window = 0; window < windows; window++) {
-          consume(first, window, windows);
-          first = false;
-        }
-        continue;
-      }
-      for (let window = 0; window < windows; window++) {
-        pass = beginNativeComputePass(encoder, 246, { label: "Geometry/publish compact ref window" });
-        this.encodeWindow(pass, window);
-        pass.end();
-        consume(first, window, windows);
-        first = false;
-      }
-      pass = beginNativeComputePass(encoder, 246, { label: "Geometry/commit final window completion" });
-      pass.setPipeline(this.#pack.window[1]!.requirePrepared());
-      pass.setBindGroup(0, this.#windowGroups[0]!);
-      pass.dispatchWorkgroups(1);
-      pass.end();
+      // The whole batch is one packet: consumers size their work from the
+      // GPU-written count, so no CPU bound decides how many passes follow.
+      consume(first);
+      first = false;
     }
     if (this.#directRefs && this.role === "transparent" && !recovery) {
       this.#selectedEncoder = encoder;
       this.#selectedGeneration = frame.generation;
     }
-    if (first && !recovery) consume(true, 0, 1);
+    if (first && !recovery) consume(true);
   }
 
   /** Consume each exact transparent packet before its shared payload is overwritten. */
@@ -1493,13 +1411,10 @@ export class ViewGeometryExecution {
     }
     this.selectBatches(
       command,
-      (first, window, windows) => {
-        this.encodePacket(encoder, window, windows);
+      (first) => {
+        this.encodePacket(encoder);
         consume(first);
-      },
-      false,
-      undefined,
-      true
+      }
     );
     if (this.#directRefs && frame) {
       this.#packetEncoder = encoder;
@@ -1507,24 +1422,9 @@ export class ViewGeometryExecution {
     }
   }
 
-  /** Commit the previous window and publish this one. The copy is sized on the
-   * GPU from the actual selected count, so windows past it dispatch nothing;
-   * the CPU still encodes every certified window and never drops one. */
-  private encodeWindow(pass: GPUComputePassEncoder, window: number): void {
-    pass.setBindGroup(0, this.#windowGroups[window]!);
-    pass.setBindGroup(1, this.#dispatchGroup);
-    pass.setPipeline(this.#pack.window[2]!.requirePrepared());
-    pass.dispatchWorkgroups(1);
-    pass.setPipeline(this.#pack.window[0]!.requirePrepared());
-    pass.dispatchWorkgroupsIndirect(this.#dispatchArguments, VIEW_GEOMETRY_WINDOW_ARGUMENT_OFFSET);
-  }
-
-  private encodePacket(encoder: GPUCommandEncoder, window?: number, windows?: number): void {
+  private encodePacket(encoder: GPUCommandEncoder): void {
     const pipelines = this.#pack.packet;
     const pass = beginNativeComputePass(encoder, 249, { label: "Geometry/ordered indexed packet" });
-    if (!this.#directRefs && window !== undefined) {
-      this.encodeWindow(pass, window);
-    }
     pass.setPipeline(pipelines[0]!.requirePrepared());
     pass.setBindGroup(0, this.#packetGroup);
     pass.setBindGroup(1, this.#dispatchGroup);
@@ -1533,11 +1433,6 @@ export class ViewGeometryExecution {
       pass.setPipeline(pipelines[stage]!.requirePrepared());
       const offset = stage === 1 ? 12 : stage === 3 ? 28 : 0;
       pass.dispatchWorkgroupsIndirect(this.#dispatchArguments, offset);
-    }
-    if (!this.#directRefs && window !== undefined && windows !== undefined && window === windows - 1) {
-      pass.setPipeline(this.#pack.window[1]!.requirePrepared());
-      pass.setBindGroup(0, this.#windowGroups[0]!);
-      pass.dispatchWorkgroups(1);
     }
     pass.end();
   }

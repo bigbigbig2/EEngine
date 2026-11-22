@@ -1,15 +1,14 @@
 export interface ViewGeometryBudget {
   readonly maxBytes: number;
 }
-// Each packet window carries a fixed command cost (seven dispatches, four of
-// them indirect) even when empty, and the window count is a conservative CPU
-// bound. Larger windows trade one reusable payload buffer for fewer windows.
+// One indexed packet per traversal batch. The byte budget sizes its triangle
+// payload; the GPU reserves it from actual pre-cull counts (review 10.19).
 export const DEFAULT_VIEW_GEOMETRY_MAX_BYTES = 256 * 1024 ** 2;
 export const DEFAULT_VIEW_GEOMETRY_OWNER_MAX_BYTES = 1024 * 1024 ** 2;
 export const VIEW_CLUSTER_REF_BYTES = 8;
 // Control/queue addresses remain u32. Vertex/triangle diagnostics use carry
 // words so a conservative full-scene bound cannot reject otherwise legal work.
-export const VIEW_GEOMETRY_CONTROL_BYTES = 80;
+export const VIEW_GEOMETRY_CONTROL_BYTES = 88;
 export const VIEW_GEOMETRY_CONTROL_HIGH_OFFSETS = Object.freeze({
   transformedVertices: 64,
   emittedVertices: 68,
@@ -36,7 +35,11 @@ export const VIEW_GEOMETRY_CONTROL_OFFSETS = Object.freeze({
   predictedClusters: 48,
   currentClusterTests: 52,
   rejectPressure: 56,
-  selectedVertices: 60
+  selectedVertices: 60,
+  // Triangles a full packet could not hold, and bins whose reservation was
+  // scaled down. Nonzero is degraded output, not a failed frame.
+  packetDroppedTriangles: 80,
+  packetScaledBins: 84
 });
 export type ViewGeometryControlSnapshot = Readonly<
   Record<keyof typeof VIEW_GEOMETRY_CONTROL_OFFSETS, number>
@@ -57,11 +60,9 @@ export function viewGeometryControlSnapshot(bytes: ArrayBuffer): ViewGeometryCon
     )
   ) as ViewGeometryControlSnapshot;
 }
-// 16-bit ref + 8-bit resident local vertex/alias fits an exact uint32 index.
-// Native profile at this ceiling is 128MiB of index/primitive scratch.
-// Window-local ref indices are packed as (ref << 8) | corner in u32 indices,
-// so the ABI admits up to 2^24 refs; the byte budget is the practical limit.
-export const VIEW_GEOMETRY_PACKET_CAPACITY = 131072;
+// Packet-local ref indices are packed as (ref << 8) | corner in u32 indices,
+// so one packet admits up to 2^24 refs; the traversal ref queue (2^20) is the
+// practical ceiling and the byte budget bounds triangles, not refs.
 export const VIEW_GEOMETRY_BIN_WORDS = 12;
 export const VIEW_GEOMETRY_KEY_FORMAT: GPUTextureFormat = "rg32uint";
 export const VIEW_GEOMETRY_KEY_BYTES = 8;
@@ -99,6 +100,8 @@ struct ViewGeometryControl {
   emitted_vertices_high: atomic<u32>,
   emitted_triangles_high: atomic<u32>,
   selected_vertices_high: atomic<u32>,
+  packet_dropped_triangles: atomic<u32>,
+  packet_scaled_bins: atomic<u32>,
 }
 struct ViewClusterQueue {
   control: ViewGeometryControl,
@@ -110,6 +113,7 @@ struct ViewGeometryControlRead {
   transformed_vertices: u32, emitted_vertices: u32, emitted_triangles: u32, culled_triangles: u32,
   predicted_clusters: u32, current_cluster_tests: u32, reject_pressure: u32, selected_vertices: u32,
   transformed_vertices_high: u32, emitted_vertices_high: u32, emitted_triangles_high: u32, selected_vertices_high: u32,
+  packet_dropped_triangles: u32, packet_scaled_bins: u32,
 }
 struct ViewClusterQueueRead {
   control: ViewGeometryControlRead,
@@ -168,8 +172,10 @@ export interface ViewGeometryCapacity {
   readonly controlBytes: number;
 }
 
-/** One reusable packet. All bins partition this one payload via certified
- * count/prefix ranges; they do not each reserve a full packet. */
+/** One reusable packet. All bins partition this one payload via GPU-counted
+ * prefix ranges; they do not each reserve a full packet. The triangle payload
+ * is a byte budget: when pre-cull demand exceeds it, bins reserve the same
+ * fraction and any surviving remainder is dropped and reported. */
 export function viewGeometryCapacity(
   refs: number,
   bins: number,
@@ -179,7 +185,7 @@ export function viewGeometryCapacity(
   if (
     !Number.isInteger(refs) ||
     refs < 128 ||
-    refs > VIEW_GEOMETRY_PACKET_CAPACITY ||
+    refs > VIEW_GEOMETRY_REF_QUEUE_CAPACITY ||
     !Number.isInteger(bins) ||
     bins < 1 ||
     bins > 65535

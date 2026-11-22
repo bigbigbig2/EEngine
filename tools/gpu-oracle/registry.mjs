@@ -454,13 +454,6 @@ entry: "runPineMaterialGpu",
       "Production projective SSE bounds against independent finite displacements, off-axis radial negative control and near/w crossing."
   }),
   Object.freeze({
-    name: "view-geometry-window-capacity",
-    file: "engine/tests/oracle/view-geometry-window-gpu.mjs",
-    entry: "runViewGeometryWindowGpuOracle",
-    description:
-      "Independent full queue/packet patterned refs, empty windows and complete bounded-copy tails."
-  }),
-  Object.freeze({
     name: "view-geometry-group-extent",
     file: "engine/tests/oracle/view-geometry-group-extent-gpu.mjs",
     entry: "runViewGeometryGroupExtentGpuOracle",

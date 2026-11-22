@@ -6,7 +6,8 @@ import { NATIVE_RASTER_DIRECTORY_WGSL } from "../gpu/GpuNativeMaterialPublicatio
 
 /** Resident indexed pulling: compact triangle indices and exact primitive IDs.
  * No clip/owner output or per-triangle geometric culling. Native clipping and
- * vertex reuse stay with the hardware. All bins partition one bounded scratch. */
+ * vertex reuse stay with the hardware. All bins partition one bounded scratch;
+ * reservations come from GPU pre-cull counts, never from a CPU certificate. */
 export function viewGeometryPacketWgsl(banks: number, provoking: boolean): string {
   return /* wgsl */ `
 ${GPU_INSTANCE_RECORD_WGSL}
@@ -27,14 +28,17 @@ struct PacketSettings {
 @group(0) @binding(3) var<storage, read> instances: array<EEngineFrameInstanceRecord>;
 @group(0) @binding(4) var<storage, read> materials: array<NativeRasterDirectoryEntry>;
 @group(0) @binding(5) var<storage, read_write> packet: array<u32>;
-// 16-word header, then 12 words/bin: certified V/T, V/T base, actual V/T,
-// drawIndexed(5 words), reserved. CPU never reads counts to encode this frame.
+// 16-word header (0 status, 1-4 diagnostics, 5 scaled bins, 6 dropped
+// triangles, 15 empty flag), then 12 words/bin: pre-cull V / reserved T,
+// V/T base, actual V/T, drawIndexed(5 words), reserved. CPU never reads
+// counts to encode this frame.
 @group(0) @binding(6) var<storage, read_write> control: array<atomic<u32>>;
 // Only preparation binds this group. Indirect consumer layouts exclude it.
 @group(1) @binding(0) var<storage, read_write> dispatch_arguments: array<u32>;
 var<workgroup> bin_ids: array<u32, 64>;
 var<workgroup> bin_triangles: array<u32, 64>;
 var<workgroup> triangle_base: u32;
+var<workgroup> write_limit: u32;
 var<workgroup> task_valid: u32;
 var<workgroup> wg_clip: array<vec4f, 128>;
 var<workgroup> wg_survive: atomic<u32>;
@@ -178,16 +182,34 @@ fn count_packet_bins(@builtin(workgroup_id) group: vec3u,
     atomicAdd(&control[17u + bin * 12u], total);
   }
 }
+// Pre-cull sums are a GPU fact, not a CPU bound. When they exceed the payload,
+// every bin reserves the same fraction of its demand. The triangle cull keeps
+// well under that fraction in practice; a surviving remainder is dropped and
+// reported (packet_dropped_triangles) instead of failing the frame.
 @compute @workgroup_size(1)
 fn prefix_packet_bins() {
+  let tri_limit = select(settings.capacity.x * 128u, settings.payload.w, settings.payload.w != 0u);
+  var total = 0u;
+  for (var bin = 0u; bin < settings.capacity.y; bin++) {
+    total += atomicLoad(&control[16u + bin * 12u + 1u]);
+  }
+  let scale = select(1.0, f32(tri_limit) / f32(max(total, 1u)), total > tri_limit);
   var vertices = 0u;
   var triangles = 0u;
+  var scaled = 0u;
   for (var bin = 0u; bin < settings.capacity.y; bin++) {
     let at = 16u + bin * 12u;
+    let demand = atomicLoad(&control[at + 1u]);
+    var reserve = demand;
+    if total > tri_limit {
+      reserve = min(min(u32(f32(demand) * scale), demand), tri_limit - triangles);
+      if reserve < demand { scaled += 1u; }
+    }
+    atomicStore(&control[at + 1u], reserve);
     atomicStore(&control[at + 2u], vertices);
     atomicStore(&control[at + 3u], triangles);
     vertices += atomicLoad(&control[at]);
-    triangles += atomicLoad(&control[at + 1u]);
+    triangles += reserve;
     atomicStore(&control[at + 4u], 0u);
     atomicStore(&control[at + 5u], 0u);
     // Full drawIndexed record is initialized even when no work survives.
@@ -198,8 +220,8 @@ fn prefix_packet_bins() {
     atomicStore(&control[at + 10u], 0u);
     atomicStore(&control[at + 11u], 0u);
   }
-  let tri_limit = select(settings.capacity.x * 128u, settings.payload.w, settings.payload.w != 0u);
-  if triangles > tri_limit || atomicLoad(&source.control.count) > settings.capacity.x || atomicLoad(&source.control.status) != 0u {
+  atomicStore(&control[5], scaled);
+  if atomicLoad(&source.control.count) > settings.capacity.x || atomicLoad(&source.control.status) != 0u {
     atomicOr(&control[0], atomicLoad(&source.control.status) | 2u);
   }
 }
@@ -292,17 +314,23 @@ fn emit_indexed_packet(@builtin(workgroup_id) group: vec3u,
       } else {
         let at = 16u + bin * 12u;
         let offset = atomicAdd(&control[at + 5u], survived);
+        let reserve = atomicLoad(&control[at + 1u]);
+        // Write the prefix that fits so [base, base + reserve) stays complete;
+        // finalize clamps the draw to the reservation.
+        let writable = min(survived, reserve - min(reserve, offset));
         triangle_base = atomicLoad(&control[at + 3u]) + offset;
-        task_valid = select(0u, 1u, offset + survived <= atomicLoad(&control[at + 1u]));
-        if task_valid == 0u { atomicOr(&control[0], 2u); }
-        else { atomicAdd(&control[3], survived); }
+        write_limit = writable;
+        task_valid = select(0u, 1u, writable != 0u);
+        if writable < survived { atomicAdd(&control[6], survived - writable); }
+        if writable != 0u { atomicAdd(&control[3], writable); }
       }
     }
   }
   workgroupBarrier();
   if workgroupUniformLoad(&task_valid) == 0u { return; }
   let base = workgroupUniformLoad(&triangle_base);
-  if keep0 {
+  let limit = workgroupUniformLoad(&write_limit);
+  if keep0 && slot0 < limit {
     let destination = base + slot0;
     let at = settings.payload.x + destination * 3u;
     packet[at] = out0.x;
@@ -310,7 +338,7 @@ fn emit_indexed_packet(@builtin(workgroup_id) group: vec3u,
     packet[at + 2u] = out0.z;
     ${provoking ? "" : "packet[settings.payload.y + destination] = lane;"}
   }
-  if keep1 {
+  if keep1 && slot1 < limit {
     let destination = base + slot1;
     let at = settings.payload.x + destination * 3u;
     packet[at] = out1.x;
@@ -327,11 +355,14 @@ fn finalize_packet(@builtin(global_invocation_id) id: vec3u, @builtin(num_workgr
     ${viewGeometryWideCounterAdd("source", "emitted_vertices", "atomicLoad(&control[2])")}
     ${viewGeometryWideCounterAdd("source", "emitted_triangles", "atomicLoad(&control[3])")}
     atomicAdd(&source.control.culled_triangles, atomicLoad(&control[4]));
+    atomicAdd(&source.control.packet_scaled_bins, atomicLoad(&control[5]));
+    atomicAdd(&source.control.packet_dropped_triangles, atomicLoad(&control[6]));
   }
   let valid = atomicLoad(&control[0]) == 0u && atomicLoad(&source.control.status) == 0u;
   for (var bin = id.x; bin < settings.capacity.y; bin += grid.x * 64u) {
     let at = 16u + bin * 12u;
-    atomicStore(&control[at + 6u], select(0u, atomicLoad(&control[at + 5u]) * 3u, valid));
+    let written = min(atomicLoad(&control[at + 5u]), atomicLoad(&control[at + 1u]));
+    atomicStore(&control[at + 6u], select(0u, written * 3u, valid));
   }
 }
 `;

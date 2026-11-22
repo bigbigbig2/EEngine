@@ -181,9 +181,15 @@ test("all execution bins partition one packet and optional topology has a separa
   assert.equal(portable.payloadBytes, 12 * 128 * 16384);
   const large = viewGeometryCapacity(131072, 6, false);
   assert.equal(large.payloadBytes, 256 * 1024 ** 2);
-  assert.equal(((131071 << 8) | 255) >>> 0, 33554431,
+  assert.equal(((1048575 << 8) | 255) >>> 0, 268435455,
     "largest ref/alias remains an exact uint32 index independent of pixel identity");
-  assert.throws(() => viewGeometryCapacity(131073, 6, false), RangeError);
+  assert.throws(() => viewGeometryCapacity(1048577, 6, false), RangeError);
+  // A whole traversal batch is one packet: refs follow the queue, while the
+  // byte budget caps only the triangle payload the GPU reserves from.
+  const batch = viewGeometryCapacity(1048576, 6, false, 8 * 1024 * 1024);
+  assert.equal(batch.refs, 1048576);
+  assert.equal(batch.triangleCapacity, 8 * 1024 * 1024);
+  assert.equal(batch.payloadBytes, 128 * 1024 ** 2);
   assert.equal(viewGeometryCapacity(16384, 100, false).payloadBytes, native.payloadBytes);
 });
 

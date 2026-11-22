@@ -231,6 +231,8 @@ export async function openZorah({ origin, assets, output }) {
         resident: q.resident ?? 0,
         admissionDeferrals: q.admissionDeferrals ?? null,
         movingUploadCapped: q.movingUploadCapped ?? null,
+        packetOverflowFrames: r.streaming?.packetOverflow?.frames ?? null,
+        packetDroppedTriangles: r.streaming?.packetOverflow?.droppedTriangles ?? null,
         envelope,
         uploadBudgetExhausted: q.uploadBudgetExhausted ?? 0,
         preparation,
@@ -434,6 +436,8 @@ export function summarizeProbe(raw, before, after) {
           : after.preparation.geometryHttpRanges - (before.preparation?.geometryHttpRanges ?? 0),
       creditWaitingAtEnd: after.preparation?.creditWaiting ?? null,
       movingUploadCapped: after.movingUploadCapped === null ? null : delta("movingUploadCapped"),
+      packetOverflowFrames: after.packetOverflowFrames === null ? null : delta("packetOverflowFrames"),
+      packetDroppedTriangles: after.packetDroppedTriangles === null ? null : delta("packetDroppedTriangles"),
       rangeIo: after.rangeIo,
     },
     envelope:

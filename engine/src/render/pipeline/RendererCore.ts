@@ -1553,6 +1553,15 @@ export class Renderer {
    */
   packed_visibility_motion_sse_scale = 2;
   packed_visibility_motion_hold_ms = 250;
+  /**
+   * SSE multiplier that grows while the main-view packet keeps overflowing its
+   * triangle payload and decays once it stops (review 10.19). Overflow drops
+   * surviving triangles for that frame; a coarser next frame restores headroom.
+   */
+  packed_visibility_overflow_sse_max = 8;
+  private _geometryOverflowScale = 1;
+  private _geometryOverflowSerial = 0;
+  private _geometryOverflowFrame = -1;
   private readonly _geometryLastMovedAt = new Map<View, number>();
   /** Showcase/debug hosts can disable subpixel jitter while inspecting geometry. */
   private _temporalJitterEnabled = true;
@@ -3139,7 +3148,7 @@ export class Renderer {
 
   /** Effective SSE for this view's frame: the motion scale applies while it moves. */
   private geometrySseThreshold(view: View): number {
-    const base = this.packed_visibility_sse_threshold;
+    const base = this.packed_visibility_sse_threshold * this.geometryOverflowScale();
     const scale = this.packed_visibility_motion_sse_scale;
     if (!(scale > 1)) {
       return base;
@@ -3149,6 +3158,26 @@ export class Renderer {
       return base;
     }
     return base * scale;
+  }
+
+  /** Once per frame: x1.5 on each newly observed overflow, x0.95 decay otherwise. */
+  private geometryOverflowScale(): number {
+    const frame = this._frame_count;
+    if (frame === this._geometryOverflowFrame) {
+      return this._geometryOverflowScale;
+    }
+    this._geometryOverflowFrame = frame;
+    const serial = this._modelResidency?.streaming?.packetOverflowSerial ?? 0;
+    if (serial !== this._geometryOverflowSerial) {
+      this._geometryOverflowSerial = serial;
+      this._geometryOverflowScale = Math.min(
+        Math.max(1, this.packed_visibility_overflow_sse_max),
+        this._geometryOverflowScale * 1.5
+      );
+    } else if (this._geometryOverflowScale > 1) {
+      this._geometryOverflowScale = Math.max(1, this._geometryOverflowScale * 0.95);
+    }
+    return this._geometryOverflowScale;
   }
 
   private observationsCurrent(observations: readonly ViewObservation[]): boolean {

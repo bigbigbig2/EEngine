@@ -7,7 +7,9 @@ import { geometryProvokingTopology } from "../../.test-dist/assets/codec/Geometr
 
 /** Production packet kernels against independent source topology expectations.
  * Covers both profiles, original primitive identity, mirror order, exact counts,
- * all bins and rejection of an entire packet with stale frozen input. */
+ * all bins and rejection of an entire packet with stale frozen input, plus a
+ * triangle payload below pre-cull demand: proportional reservations, complete
+ * written prefixes and reported drops instead of a failed frame. */
 export async function runViewGeometryPacketGpuOracle(device) {
   const triangleCounts = [1, 32, 33, 64, 65, 96, 128, 7];
   const counts = Array.from({ length: 128 }, (_, index) => triangleCounts[index % triangleCounts.length]);
@@ -92,7 +94,7 @@ export async function runViewGeometryPacketGpuOracle(device) {
           entryPoint === "prepare_packet_dispatch" ? [layout, dispatchLayout] : [layout] }),
         compute: { module, entryPoint }
       })));
-      const read = buffer(plan.controlBytes + plan.payloadBytes + 64,
+      const read = buffer(plan.controlBytes + plan.payloadBytes + 96,
         GPUBufferUsage.COPY_DST | GPUBufferUsage.MAP_READ, "Oracle/exact output inspection");
       const run = async () => {
         const encoder = device.createCommandEncoder();
@@ -111,6 +113,7 @@ export async function runViewGeometryPacketGpuOracle(device) {
         encoder.copyBufferToBuffer(control, 0, read, 0, plan.controlBytes);
         encoder.copyBufferToBuffer(payload, 0, read, plan.controlBytes, plan.payloadBytes);
         encoder.copyBufferToBuffer(source, 0, read, plan.controlBytes + plan.payloadBytes, 64);
+        encoder.copyBufferToBuffer(source, 80, read, plan.controlBytes + plan.payloadBytes + 80, 8);
         device.queue.submit([encoder.finish()]);
         await read.mapAsync(GPUMapMode.READ);
         const result = new Uint32Array(read.getMappedRange().slice(0));
@@ -178,8 +181,47 @@ export async function runViewGeometryPacketGpuOracle(device) {
       const retry = await run();
       assert.equal(retry[0], 0);
       assert.equal(retry[3], counts.reduce((sum, count) => sum + count, 0));
+      // Payload below demand: every bin reserves the same fraction, the frame
+      // stays valid, each drawn slot is a real primitive and drops are counted.
+      const total = counts.reduce((sum, count) => sum + count, 0);
+      const limit = Math.floor(total / 3);
+      device.queue.writeBuffer(settings, 28, new Uint32Array([limit]));
+      device.queue.writeBuffer(source, 0, new Uint32Array(refs.subarray(0, headerWords)));
+      const tight = await run();
+      assert.equal(tight[0], 0, "overflow degrades the packet instead of failing it");
+      const tightWords = tight.subarray(plan.controlBytes / 4);
+      let reserved = 0, drawn = 0;
+      const seen = new Set();
+      for (let bin = 0; bin < 4; bin++) {
+        const at = 16 + bin * 12;
+        const reserve = tight[at + 1], base = tight[at + 3], count = tight[at + 6] / 3;
+        assert.equal(base, reserved, "reservations are packed in bin order");
+        assert.ok(count <= reserve);
+        reserved += reserve;
+        drawn += count;
+        for (let triangle = 0; triangle < count; triangle++) {
+          const first = tightWords[plan.indexWord + (base + triangle) * 3];
+          const ref = first >>> 8;
+          const primitive = provoking ? first & 255 : tightWords[plan.primitiveWord + base + triangle];
+          assert.ok(ref < counts.length && primitive < counts[ref], "every drawn slot was written this frame");
+          assert.equal(bin, (ref % 2) * 2 + Number(ref % 3 === 0));
+          const identity = `${ref}/${primitive}`;
+          assert.equal(seen.has(identity), false);
+          seen.add(identity);
+        }
+      }
+      assert.ok(reserved <= limit, "reservations never exceed the triangle payload");
+      assert.ok(reserved >= limit - 4, "proportional reservations use the payload");
+      assert.equal(tight[3], drawn);
+      assert.ok(tight[5] > 0, "scaled bins are reported");
+      assert.equal(tight[6], total - drawn, "every surviving triangle is either drawn or counted as dropped");
+      const tightSource = tight.subarray(plan.controlBytes / 4 + plan.payloadBytes / 4);
+      assert.equal(tightSource[1], 0);
+      assert.equal(tightSource[20], total - drawn, "drops reach the View completion header");
+      assert.equal(tightSource[21], tight[5]);
+      device.queue.writeBuffer(settings, 28, new Uint32Array([0]));
       results.push({ provoking, inspected: inspected.size, staleInputRejected: true,
-        partialAndEmptyReset: true, retry: true });
+        partialAndEmptyReset: true, retry: true, overflow: { limit, drawn, dropped: total - drawn } });
     } finally {
       resources.forEach((resource) => resource.destroy());
     }

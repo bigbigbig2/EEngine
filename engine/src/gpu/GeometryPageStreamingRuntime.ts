@@ -105,6 +105,13 @@ export interface GeometryPageStreamingRuntimeEvidenceV1 {
     shadow: boolean;
     header: Readonly<ViewGeometryControlSnapshot>;
   }>;
+  /** Main-view frames whose packet payload dropped surviving triangles. */
+  readonly packetOverflow: Readonly<{
+    frames: number;
+    droppedTriangles: number;
+    scaledBins: number;
+    lastFrame: number | null;
+  }>;
   readonly products: readonly VirtualGeometryResidencyEvidenceV1[];
   /** Last revision observed by production consumers; sampling evidence must
    * not itself advance the source-publication identity. */
@@ -196,6 +203,10 @@ export class GeometryPageStreamingRuntimeV1 {
   readonly #maxFeedbackBytes: number;
   #feedbackBytes = 0;
   #workStatus: GeometryPageStreamingRuntimeEvidenceV1["workStatus"];
+  #packetOverflowFrames = 0;
+  #packetDroppedTriangles = 0;
+  #packetScaledBins = 0;
+  #packetOverflowLastFrame: number | null = null;
   readonly #scheduler: GeometryPageSchedulerV1;
   #residency: VirtualGeometryResidency;
   readonly #residencies = new Map<number, VirtualGeometryResidency>();
@@ -331,6 +342,11 @@ export class GeometryPageStreamingRuntimeV1 {
   }
 
   /** Last terminal streaming error, without building complete evidence. */
+  /** Increments on every observed main-view packet overflow; the renderer
+   * widens SSE while it keeps changing (review 10.19). */
+  get packetOverflowSerial(): number {
+    return this.#packetOverflowFrames;
+  }
   get lastError(): string | null {
     return this.#lastError;
   }
@@ -1422,6 +1438,12 @@ export class GeometryPageStreamingRuntimeV1 {
       try {
         const header = viewGeometryControlSnapshot(status.bytes);
         this.#workStatus = Object.freeze({ frameIndex: status.frameIndex, shadow, header });
+        this.#packetScaledBins += header.packetScaledBins;
+        if (!shadow && header.packetDroppedTriangles > 0) {
+          this.#packetOverflowFrames++;
+          this.#packetDroppedTriangles += header.packetDroppedTriangles;
+          this.#packetOverflowLastFrame = status.frameIndex;
+        }
         if (status.frameIndex >= context.epoch) context.qualityTargetUnmet = false;
         if (header.status !== 0 || header.generation === 0) {
           failure ??= new Error(
@@ -1599,6 +1621,12 @@ export class GeometryPageStreamingRuntimeV1 {
         limited: this.#replacementLimited
       }),
       ...(this.#workStatus === undefined ? {} : { workStatus: this.#workStatus }),
+      packetOverflow: Object.freeze({
+        frames: this.#packetOverflowFrames,
+        droppedTriangles: this.#packetDroppedTriangles,
+        scaledBins: this.#packetScaledBins,
+        lastFrame: this.#packetOverflowLastFrame
+      }),
       products: Object.freeze([...this.#residencies.values()].map((residency) => residency.evidence())),
       contentRevision: this.#contentRevision,
       publication: Object.freeze({
