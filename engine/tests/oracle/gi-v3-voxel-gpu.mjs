@@ -37,6 +37,8 @@ const WORLD = {
   baseVoxelSize: BASE,
   brickCapacity: 8,
   pendingBrickCapacity: 8,
+  // Content checks build every brick in one batch (no per-frame reference budget).
+  buildReferenceBudget: 524288,
   voxelCapacity: 65536,
   coldQueueCapacity: 8192,
   visibleQueueCapacity: 1024

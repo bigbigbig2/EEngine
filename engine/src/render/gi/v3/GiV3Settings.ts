@@ -43,6 +43,11 @@ export interface GiV3Settings {
   /** Bricks built by one bounded cold geometry batch. */
   readonly pendingBrickCapacity: number;
   readonly sourceReferenceCapacity: number;
+  /** Source references (brick x cluster pairs) one frame's batch may build (GI world
+   * V4): the batch stops at the brick that would exceed it, so a slab of bricks
+   * entering with camera motion is spread over frames instead of one long frame.
+   * The first brick of a batch is always admitted. */
+  readonly buildReferenceBudget: number;
   /** Compact occupied voxel records, allocated in 64-voxel chunks. */
   readonly voxelCapacity: number;
   /** Newly built voxels awaiting their first lighting update. */
@@ -66,6 +71,7 @@ export const GI_V3_DEFAULTS: GiV3Settings = Object.freeze({
   brickCapacity: 4096,
   pendingBrickCapacity: 64,
   sourceReferenceCapacity: 524288,
+  buildReferenceBudget: 512,
   voxelCapacity: 262144,
   coldQueueCapacity: 65536,
   visibleQueueCapacity: 32768,

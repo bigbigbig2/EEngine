@@ -1,4 +1,5 @@
 import type { GPUCommandContext } from "../../../framegraph/GPUCommandContext.js";
+import { beginNativeComputePass } from "../../../devtools/NativeScopes.js";
 import type { ResourceAccounting } from "../../../gpu/ResourceAccounting.js";
 import { GEOMETRY_QUERY_DIRECTORY_HEADER_BYTES } from "../../../gpu/GeometryQueryDirectory.js";
 import { geometryQueryPipelines } from "../../../gpu/GeometryQueryPipelines.js";
@@ -250,27 +251,29 @@ export class GiVoxelWorld extends GiGpuOwner {
     return this.serial;
   }
 
+  /** `scope`: devtools scope id (NativeScopeCatalog 309-314); an explicit oracle
+   * `timing` slot replaces it. */
   private dispatch(
     command: GPUCommandContext,
     label: string,
     pipeline: GPUComputePipeline,
     groups: readonly GPUBindGroup[],
     count: number | "indirect",
+    scope: number,
     timing?: GiVoxelBuildTiming,
     index?: number
   ): void {
-    const descriptor: GPUComputePassDescriptor =
+    const pass =
       timing === undefined || index === undefined
-        ? { label }
-        : {
+        ? beginNativeComputePass(command, scope, { label })
+        : command.gpu_encoder.beginComputePass({
             label,
             timestampWrites: {
               querySet: timing.querySet,
               beginningOfPassWriteIndex: timing.first + index * 2,
               endOfPassWriteIndex: timing.first + index * 2 + 1
             }
-          };
-    const pass = command.gpu_encoder.beginComputePass(descriptor);
+          });
     pass.setPipeline(pipeline);
     for (let group = 0; group < groups.length; group++) {
       pass.setBindGroup(group, groups[group]!);
@@ -297,7 +300,7 @@ export class GiVoxelWorld extends GiGpuOwner {
     command.clearBuffer(this.cacheAccumulate);
     const work = Math.max(this.capacity.chunkCapacity, this.settings.brickCapacity, this.capacity.ringCount);
     this.dispatch(command, "GI V3/world initialize", this.basePipelines.get("store_initialize")!,
-      binding.store, Math.ceil(work / 128));
+      binding.store, Math.ceil(work / 128), 310);
     command.observeSubmission({
       submitted: () => {
         this.initialized = true;
@@ -643,29 +646,29 @@ export class GiVoxelWorld extends GiGpuOwner {
     const rows = binding.residency.ringCount;
     command.clearBuffer(this.scratch, this.capacity.liveSlotWordBase * 4, this.settings.brickCapacity * 4);
     this.dispatch(command, "GI V3/world mark live slots", this.basePipelines.get("mark_live")!, binding.store,
-      Math.ceil(rows / 128));
+      Math.ceil(rows / 128), 309);
     this.dispatch(command, "GI V3/world release unreferenced slots", this.basePipelines.get("release_slots")!,
-      binding.store, Math.ceil(this.settings.brickCapacity / 128));
+      binding.store, Math.ceil(this.settings.brickCapacity / 128), 309);
     if (input.build) {
       const timing = input.timing;
-      this.dispatch(command, "GI V3/world build begin", this.beginPipeline, binding.begin, 1);
-      this.dispatch(command, "GI V3/world build clear", this.basePipelines.get("build_clear")!, binding.store, "indirect");
+      this.dispatch(command, "GI V3/world build begin", this.beginPipeline, binding.begin, 1, 310);
+      this.dispatch(command, "GI V3/world build clear", this.basePipelines.get("build_clear")!, binding.store, "indirect", 310);
       for (const groups of binding.coverage) {
-        this.dispatch(command, "GI V3/world build coverage", this.coveragePipeline, groups, "indirect", timing, 0);
+        this.dispatch(command, "GI V3/world build coverage", this.coveragePipeline, groups, "indirect", 311, timing, 0);
       }
       this.dispatch(command, "GI V3/world build release", this.basePipelines.get("build_release")!, binding.store,
-        "indirect");
+        "indirect", 310);
       this.dispatch(command, "GI V3/world build allocate", this.basePipelines.get("build_allocate")!, binding.store,
-        "indirect", timing, 1);
+        "indirect", 312, timing, 1);
       for (let index = 0; index < binding.resolve.length; index++) {
         const bin = binding.materials!.bins[binding.resolveBins[index]!]!;
-        this.dispatch(command, "GI V3/world build resolve", bin.pipeline, binding.resolve[index]!, "indirect");
+        this.dispatch(command, "GI V3/world build resolve", bin.pipeline, binding.resolve[index]!, "indirect", 313);
       }
       this.dispatch(command, "GI V3/world build publish", this.basePipelines.get("build_publish")!, binding.store,
-        "indirect");
+        "indirect", 310);
     }
     this.dispatch(command, "GI V3/world lookup", this.basePipelines.get("build_lookup")!, binding.store,
-      Math.ceil(this.capacity.ringCount / 128));
+      Math.ceil(this.capacity.ringCount / 128), 314);
   }
 
   /** Release the binding of a retired source generation after the next fence. */

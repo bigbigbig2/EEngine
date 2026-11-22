@@ -264,7 +264,7 @@ try {
     const flicker = [], reprojected = [];
     // Flicker source split summed over the path (W6 flicker analysis, informational).
     const source = { edge: [0, 0], interior: [0, 0], near: [0, 0], far: [0, 0], brighter: 0, darker: 0 };
-    let maxUnknown = 0, surface = 1;
+    let maxPending = 0, surface = 1;
     for (let i = 0; i < MOTION.frames; i++) {
       const [p, q] = pathPose(kind, i);
       await gv("pose", p, q, false);
@@ -278,7 +278,7 @@ try {
         source.brighter += r.detail.brighter;
         source.darker += r.detail.darker;
       }
-      maxUnknown = Math.max(maxUnknown, frame.world?.lookup?.unknown ?? 0);
+      maxPending = Math.max(maxPending, frame.world?.lookup?.pending ?? 0);
       surface = Math.max(surface, frame.world?.lookup?.surface ?? 0);
     }
     return measure ? { flickerP95: percentile(flicker, 0.95), flickerMean: flicker.reduce((a, b) => a + b, 0) / Math.max(1, flicker.length),
@@ -291,7 +291,7 @@ try {
           edgeShareOfFlicker: +(source.edge[1] / Math.max(1, all)).toFixed(4),
           brighterShare: +(source.brighter / Math.max(1, source.brighter + source.darker)).toFixed(4) };
       })(),
-      unknownBrickFraction: maxUnknown / surface } : null;
+      pendingBrickFraction: maxPending / surface } : null;
   };
   const warmStarted = Date.now();
   for (const kind of ["dolly", "pan"]) await runPath(kind, false);

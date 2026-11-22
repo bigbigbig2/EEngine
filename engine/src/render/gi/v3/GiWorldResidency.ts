@@ -1,4 +1,5 @@
 import type { GPUCommandContext } from "../../../framegraph/GPUCommandContext.js";
+import { beginNativeComputePass } from "../../../devtools/NativeScopes.js";
 import type { ResourceAccounting } from "../../../gpu/ResourceAccounting.js";
 import { geometryQueryPipelines } from "../../../gpu/GeometryQueryPipelines.js";
 import {
@@ -207,7 +208,8 @@ export class GiWorldResidency extends GiGpuOwner {
     words.set([generation.generation, input.dirty >>> 0, settings.logicalBricksPerAxis, this.reservation.evictableLevels], 8);
     const reserved = this.reservation.reserved;
     words.set(
-      [reserved[settings.levels - 1] ?? 0, settings.levels >= 2 ? reserved[settings.levels - 2]! : 0, this.batch, 0],
+      [reserved[settings.levels - 1] ?? 0, settings.levels >= 2 ? reserved[settings.levels - 2]! : 0, this.batch,
+        settings.buildReferenceBudget],
       12
     );
     floats[16] = settings.baseVoxelSize;
@@ -218,7 +220,8 @@ export class GiWorldResidency extends GiGpuOwner {
   }
 
   private dispatch(command: GPUCommandContext, stage: GiResidencyStage, group: GPUBindGroup, count: number): void {
-    const pass = command.gpu_encoder.beginComputePass({ label: `GI V4/${stage}` });
+    // Devtools scopes (NativeScopeCatalog): 307 scroll, 308 every batch pass.
+    const pass = beginNativeComputePass(command, stage === "residency_scroll" ? 307 : 308, { label: `GI V4/${stage}` });
     pass.setPipeline(this.pipelines.get(stage)!);
     pass.setBindGroup(0, group);
     pass.dispatchWorkgroups(count);

@@ -19,6 +19,11 @@ export const GI_RESIDENCY_CONTROL = Object.freeze({
   scrolledTotal: 8,
   demotedTotal: 9,
   selectedTotal: 10,
+  /** This frame's batch (diagnostics): references admitted, most references of one
+   * admitted brick and that brick's level. */
+  batchReferences: 11,
+  batchMaxReferences: 12,
+  batchMaxLevel: 13,
   /** Pending rows per level (written by select), then used physical slots per level (mark_used). */
   levelPending: 16,
   levelUsed: 32,
@@ -67,7 +72,7 @@ struct Params {
   counts: vec4u,   // rows (ring count), instances, clusters, asset coverage rows
   capacity: vec4u, // source references, physical slots, batch capacity, levels
   revision: vec4u, // source generation, dirty mask applied by scroll, bricks per axis, evictable levels
-  reserve: vec4u,  // reserved slots of the coarsest level, of the next level, demotion quota, reserved
+  reserve: vec4u,  // reserved slots of the coarsest level, of the next level, demotion quota, frame reference budget
   grid: vec4f,     // base voxel size, reserved
   origins: array<vec4i, 16>, // window origin per level, w = 1 when valid
 }
@@ -122,10 +127,15 @@ const C_BLOCKED: u32 = ${C.blocked}u;
 const C_SCROLLED: u32 = ${C.scrolledTotal}u;
 const C_DEMOTED: u32 = ${C.demotedTotal}u;
 const C_SELECTED: u32 = ${C.selectedTotal}u;
+const C_BATCH_REFERENCES: u32 = ${C.batchReferences}u;
+const C_BATCH_MAX: u32 = ${C.batchMaxReferences}u;
+const C_BATCH_MAX_LEVEL: u32 = ${C.batchMaxLevel}u;
 const C_LEVEL_PENDING: u32 = ${C.levelPending}u;
 const C_LEVEL_USED: u32 = ${C.levelUsed}u;
 const C_HEADER: u32 = ${C.headerWords}u;
 
+// Batch flags value of a brick over the frame reference budget (not a source flag).
+const BATCH_DEFERRED: u32 = 0x80000000u;
 fn batch_word(region: u32, entry: u32) -> u32 { return C_HEADER + region * params.capacity.z + entry; }
 fn queue_base() -> u32 { return C_HEADER + ${GI_RESIDENCY_BATCH_REGIONS}u * params.capacity.z; }
 fn used_base() -> u32 { return queue_base() + 4u * params.capacity.z; }
@@ -394,21 +404,35 @@ fn residency_count(@builtin(global_invocation_id) id: vec3u) {
   atomicStore(&control[batch_word(3u, id.x)], flags);
 }
 
-// Reference offsets of the batch; a brick that does not fit is blocked, never truncated.
+// Reference offsets of the batch; a brick that does not fit the reference capacity is
+// blocked, never truncated. GI world V4: the batch also stops at the frame reference
+// budget (reserve.w); the bricks after it stay pending, unchanged, for the next frame
+// (the first non-empty brick is always admitted, so a dense coarse brick still builds).
 @compute @workgroup_size(1)
 fn residency_scan() {
   let count = atomicLoad(&control[C_BATCH]);
   var cursor = 0u;
+  var densest = 0u;
+  var densest_level = 0u;
   for (var entry = 0u; entry < count; entry++) {
     atomicStore(&control[batch_word(2u, entry)], cursor);
     if (atomicLoad(&control[batch_word(3u, entry)]) != 0u) { continue; }
     let total = atomicLoad(&control[batch_word(1u, entry)]);
-    if (total > params.capacity.x - cursor) {
+    if (cursor > 0u && total > 0u && cursor + total > params.reserve.w) {
+      atomicStore(&control[batch_word(3u, entry)], BATCH_DEFERRED);
+    } else if (total > params.capacity.x - cursor) {
       atomicStore(&control[batch_word(3u, entry)], 32u);
     } else {
       cursor += total;
+      if (total > densest) {
+        densest = total;
+        densest_level = atomicLoad(&control[batch_word(0u, entry)]) / cube();
+      }
     }
   }
+  atomicStore(&control[C_BATCH_REFERENCES], cursor);
+  atomicStore(&control[C_BATCH_MAX], densest);
+  atomicStore(&control[C_BATCH_MAX_LEVEL], densest_level);
 }
 
 // Physical slots referenced by any row (the host clears the marks first).
@@ -476,6 +500,9 @@ fn residency_assign() {
     let flags = atomicLoad(&control[batch_word(3u, entry)]);
     let total = atomicLoad(&control[batch_word(1u, entry)]);
     atomicStore(&control[batch_word(4u, entry)], 0u);
+    if (flags == BATCH_DEFERRED) {
+      continue;
+    }
     if (flags != 0u) {
       row.state = ROW_PENDING;
       row.flags = flags;

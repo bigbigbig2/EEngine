@@ -77,12 +77,12 @@ export async function writeReport(dir, metrics, poses) {
     const m = metrics.motion[kind];
     if (!m) continue;
     const label = kind === "dolly" ? "推移（沿回廊平移 6 m）" : "摇镜（±0.45 rad 往返）";
-    html += `<h3>${label}</h3><p>D 闪烁像素 p95 ${num(m.flickerP95)}（均值 ${num(m.flickerMean)}）；运动中 Unknown brick 最多 ${m.maxUnknownBricks}（占 surface ${num(m.unknownBrickFraction)}）；每帧丢失支撑 ${num(m.lostSupportMean)}；
+    html += `<h3>${label}</h3><p>D 闪烁像素 p95 ${num(m.flickerP95)}（均值 ${num(m.flickerMean)}）；运动中 pending brick 最多 ${m.maxPendingBricks}（占 surface ${num(m.pendingBrickFraction)}）；每帧丢失支撑 ${num(m.lostSupportMean)}；
 最终画面逐帧变化像素：GI 开 ${num(m.finalChangeMeanOn)} / GI 关 ${num(m.finalChangeMeanOff)}，GI 带来的额外变化 ${num(m.finalExcessChange)}。</p>
 ${chart("D 逐帧闪烁像素比例（> 20% 变化）", [{ name: "flicker", color: "#ff6b6b", values: m.frames.map((f) => f.flicker) }])}
 ${chart("D 平均亮度", [{ name: "luminance", color: "#f2c94c", values: m.frames.map((f) => f.luminance) }], { max: null })}
 ${chart("最终画面逐帧变化像素比例", [{ name: "GI 开", color: "#56ccf2", values: m.finalChangeOn }, { name: "GI 关", color: "#888", values: m.finalChangeOff }])}
-${chart("Unknown brick（每 5 帧采样）", [{ name: "unknown", color: "#bb6bd9", values: m.frames.map((f) => f.unknown) }])}
+${chart("pending brick（每 5 帧采样）", [{ name: "pending", color: "#bb6bd9", values: m.frames.map((f) => f.pending) }])}
 <div class="grid">${[0, 25, 50, 75, 100, 125].filter((i) => i < (m.frames.length)).map((i) =>
       `<figure><img src="${kind}-gi-on-${String(i).padStart(3, "0")}.png"><figcaption>${kind} 第 ${i} 帧 GI 开</figcaption></figure>`).join("")}</div>`;
   }

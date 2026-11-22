@@ -176,8 +176,16 @@ export async function runGiV3SponzaGpu() {
     const buildStart = performance.now();
     let batches = 0;
     let residencyControl;
+    // Per batch wall time (submit to GPU done) of the residency passes and of the store
+    // update, submitted separately: the GPU cost a walking frame pays per batch.
+    const batchMs = { residency: [], store: [] };
     for (;;) {
-      await submit(async (command) => update(command));
+      let started = performance.now();
+      await submit(async (command) => residency.encode(command, snapshot, { origins, dirty: 0, scroll: true, batch: true, serial: ++serial }));
+      batchMs.residency.push(performance.now() - started);
+      started = performance.now();
+      await submit(async (command) => world.encodeUpdate(command, snapshot, { build: true, feedback: captured.virtualFeedback }));
+      batchMs.store.push(performance.now() - started);
       batches++;
       residencyControl = await readWords(device, residency.control, 0, RC.headerWords * 4);
       // Nothing selectable left (built, empty, or waiting for a source change).
@@ -425,7 +433,12 @@ export async function runGiV3SponzaGpu() {
       instances: instances.count,
       materials: runtime.materials.length,
       logicalBricks: residency.ringCount,
-      build: { batches, wallMs: buildMs, passesPerBatch: buildBatch.passes },
+      build: { batches, wallMs: buildMs, passesPerBatch: buildBatch.passes,
+        batchMs: Object.fromEntries(Object.entries(batchMs).map(([key, values]) => {
+          const sorted = [...values].sort((a, b) => a - b);
+          return [key, { p50: +sorted[Math.floor(sorted.length / 2)].toFixed(2), p95: +sorted[Math.floor(sorted.length * 0.95)].toFixed(2),
+            max: +sorted.at(-1).toFixed(2) }];
+        })) },
       occupancy,
       memory,
       lighting: { timing, samples, encoding: encodeCounts, frames: frames.length,

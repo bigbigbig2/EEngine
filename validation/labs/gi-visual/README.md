@@ -21,7 +21,7 @@
 ## 做法要点
 
 - **逐帧步进**：`page.mjs` 接管示例的 `renderer.render`，每帧由测试显式提交，再读回 D（`GiScreen.diffuse`）、屏幕射线（`diagnosticResources.rays`，`w` = `GI_SCREEN_RAY_CLASS`）和世界目录。截图用 Playwright，读的是真实呈现的画面。
-- **等世界完整**：GI 报告 live 之后还要几十帧 brick 才全部构建，所有采样都等 `lookup.unknown = 0`。
+- **等世界完整**：GI 报告 live 之后还要几十帧 brick 才全部构建，所有采样都等 `lookup.pending = 0`。
 - **GI 关对照**：用 `?gi=0` 重新加载页面（测试专用的 Vite 变换），不在运行时切换。运行时切换单独作为一项检查。
 - **光照拆分**：天空亮度设为 0 得到“只有太阳”，关太阳得到“只有天空”，两者之和应等于全部光照。
 

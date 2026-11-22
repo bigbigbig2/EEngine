@@ -72,3 +72,11 @@ verifies:
 - 测试：`gi-v3-lighting` 新增 1e-4 辐射度的开放地面缓存检查（c00 3.5455e-4，解析 3.5455e-4；天空可见度 1）；屏幕参考 fixture 按新代码重冻结（标签仍为 `V4-2`）。
 - 检查：check:quick 通过；test:node 1025 通过、164 已知、0 新增；`gi-v3-lighting`（furnace 1.922，与历史一致）、`gi-v3-screen-shaders`、`gi-screen-equivalence`（逐射线一致）通过。等价 oracle 的房间里没有步数用完的射线，`worldCached` 路径只由 `gi-v3-lighting` 覆盖。
 
+## 2026-11-23 阶段 1、2 验收（第一次）与建造批返工（进行中）
+
+- Sponza 闭合 `2026-11-22T17-14-58.835Z-v4-stage2`（基线 `mipbias`）：走动 GI 重建 0–1 次；出帧 29.3 / 29.4 FPS、长帧 75 / 10 s（失败）；静止 GI 3.83 ms；参考 1.18 / 0.95 / 1.12（arcade、gallery 回归项失败）；太阳 / 天空 1.61/0.43、1.40/0.70、1.31/0.54；体素 / 网格天空 0.74；probe / 体素 1.45；静止 CV 0.103、闪烁 0.210（回归通过）。闭合前把 `closure.mjs` / `report.mjs` 里遗留的 `lookup.unknown` 改成 `pending`。
+- 走动卡顿定位：新增建造 pass 的计时 scope 307–314 与 `walk-timing.mjs`；一个 64-brick 建造批 17–20 ms GPU（coverage ≤ 14、resolve ≈ 4、residency ≈ 2）。
+- 返工：每帧引用预算 `buildReferenceBudget` = 512（`residency_scan` 推迟超出的 brick，`BATCH_DEFERRED`），覆盖率 p95 12.6 → 8.8 ms；residency 控制字新增本帧引用数 / 最密 brick 引用数与层级（诊断）。其余并行化尝试都更慢，已撤回（见工作线决策记录）。
+- 检查：check:quick 通过；test:node 1025 通过、164 已知、0 新增；`gi-v3-voxel`（内容检查不设预算）、`gi-v3-world`、`gi-v3-trace` 通过。
+- 未完成：跨帧续建；太阳项偏亮、天空项偏低的排查；Bistro 走动；`gi-v3-sponza` 本次运行报 "GI material demand is not published"，未查（加了每批计时，但没跑通）。
+
