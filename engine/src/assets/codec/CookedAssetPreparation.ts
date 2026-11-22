@@ -97,6 +97,22 @@ const GEOMETRY_ENVELOPE_MAX_OVERFETCH = 0.125;
 /** One decode Worker task (the Worker protocol accepts at most 16 tasks). */
 const GEOMETRY_WORKER_BATCH_TASKS = 16;
 const GEOMETRY_WORKER_BATCH_BYTES = 8 * MiB;
+/**
+ * Preparation credit a scheduler read of `decodedBytes` (geometry + query) may
+ * take, used only for admission: encoded copies (≤ decoded) ×2–3 plus decoded
+ * ×3 and the ready lease. Over-estimating only makes the scheduler wait at its
+ * own queue instead of inside this credit.
+ */
+const GEOMETRY_ADMISSION_TOTAL_FACTOR = 5;
+const GEOMETRY_ADMISSION_READY_FACTOR = 2;
+
+/** The single admission point a geometry scheduler consults before starting a read (review 10.6 D3). */
+export interface GeometryReadAdmissionV1 {
+  /** True when a read of `decodedBytes` would be admitted by preparation credit without queueing. */
+  fits(decodedBytes: number): boolean;
+  /** Called after preparation credit is returned; a held scheduler should pump again. */
+  subscribe(listener: () => void): () => void;
+}
 
 type GeometryInit = CookedGeometryRegistration["init"];
 
@@ -386,6 +402,20 @@ export class CookedAssetPreparation {
         return worker;
       },
     });
+  }
+
+  /** Admission view over this preparation's credit for a page scheduler. */
+  geometryAdmission(): GeometryReadAdmissionV1 {
+    return {
+      fits: (decodedBytes) => {
+        const room = this.#credit.headroom();
+        return (
+          decodedBytes * GEOMETRY_ADMISSION_TOTAL_FACTOR <= room.total &&
+          decodedBytes * GEOMETRY_ADMISSION_READY_FACTOR <= room.ready
+        );
+      },
+      subscribe: (listener) => this.#credit.subscribe(listener),
+    };
   }
 
   /** The range IO transport decode Workers are linked to, while it is still the page's current one. */
@@ -1338,7 +1368,9 @@ export class CookedAssetPreparation {
     const lease = geometryReadyLease(release, decodedBytes, () => leases.delete(lease));
     leases.add(lease);
     try {
-      await loadAssetBatch(spans, 4, combined, async (span, _index, batchSignal) => {
+      // Credit for the whole call is already held and the frontier coalesces
+      // every span into shared envelopes, so spans start together (D3).
+      await loadAssetBatch(spans, Math.max(1, spans.length), combined, async (span, _index, batchSignal) => {
         const header = this.#header(session);
         const decodedBytes = span.pageIds.reduce((sum, id) => sum + pageCharge(id), 0);
         const result = await this.#submit(
@@ -2082,5 +2114,35 @@ function forwardedIndices(descriptor: GeometryProductDescriptorV1): GeometryForw
 let shared: CookedAssetPreparation | undefined;
 /** Shared CPU pool, independent of any GPU device epoch. Sources own sessions. */
 export function cookedAssetPreparation(): CookedAssetPreparation {
-  return (shared ??= new CookedAssetPreparation());
+  if (!shared) {
+    shared = new CookedAssetPreparation();
+    for (const listener of sharedAdmissionListeners) {
+      sharedAdmissionUnsubscribes.set(listener, shared.geometryAdmission().subscribe(listener));
+    }
+  }
+  return shared;
+}
+
+const sharedAdmissionListeners = new Set<() => void>();
+const sharedAdmissionUnsubscribes = new Map<() => void, () => void>();
+
+/**
+ * Admission over the shared preparation without creating it: before any cooked
+ * geometry exists nothing can queue there, so every read fits.
+ */
+export function sharedGeometryReadAdmission(): GeometryReadAdmissionV1 {
+  return {
+    fits: (decodedBytes) => (shared ? shared.geometryAdmission().fits(decodedBytes) : true),
+    subscribe: (listener) => {
+      sharedAdmissionListeners.add(listener);
+      if (shared) {
+        sharedAdmissionUnsubscribes.set(listener, shared.geometryAdmission().subscribe(listener));
+      }
+      return () => {
+        sharedAdmissionListeners.delete(listener);
+        sharedAdmissionUnsubscribes.get(listener)?.();
+        sharedAdmissionUnsubscribes.delete(listener);
+      };
+    },
+  };
 }

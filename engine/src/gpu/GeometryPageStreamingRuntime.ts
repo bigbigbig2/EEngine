@@ -3,6 +3,7 @@ import type { BufferUploadRegion } from "../framegraph/BufferUploadPlan.js";
 import { geometryResidencyBid, planGeometryReplacement, selectGeometryUnusedHeadroom } from "./GeometryResidencyPolicy.js";
 import type { GeometryPageAllocationRequest, GeometryPageLease } from "./GeometryProductBytePool.js";
 import type { GeometryPageProductV1 } from "../assets/geometry-product/GeometryProductV1.js";
+import { sharedGeometryReadAdmission } from "../assets/codec/CookedAssetPreparation.js";
 import type { GeometryPageDemandV1 } from "./GeometryPageDemandAbiV1.js";
 import { geometryDemandSnapshot, type GeometryDemandSnapshot } from "./GeometryDemandSnapshot.js";
 import { VSM_RASTER_STATUS_LIVE_BYTES } from "./GpuVsmGeometryAbi.js";
@@ -385,6 +386,9 @@ export class GeometryPageStreamingRuntimeV1 {
           // (fetch + decode + receipt) capped refill at ~333 reads/s.
           maxConcurrentReads: 64,
           maxInFlightBytes: 256 * 1024 * 1024,
+          // One queue (review 10.6 D3): reads wait here in priority order
+          // while cooked preparation credit is full, not inside that credit.
+          admission: sharedGeometryReadAdmission(),
         },
       );
     this.#readbackOptions = options.readback;

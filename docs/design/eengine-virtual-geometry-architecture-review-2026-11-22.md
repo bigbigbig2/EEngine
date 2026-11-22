@@ -331,7 +331,8 @@ GPU 解码、OPFS 持久缓存、渲染器进 Worker、软件光栅（见第 5 �
 | B | 2 / 3 帧在途 A/B（10.9 方案 3） | 闭合运动段 | 留到闭合 |
 | C | 格式升级（10.5） | E1 画面 + 闭合流程 + 完整 cook 一次 | 待做 |
 | D | D1 IO Worker 直连 cooked Worker（10.11、10.12） | 契约测试 + 闭合 | 已实现；浏览器实测留到闭合 |
-| D | D2 共享暂存、D3 一个预算一个队列 | 闭合流程、长帧 | 待做 |
+| D | D3 一个预算一个队列（10.14） | 调度器单测 + 闭合 | 已实现；浏览器实测留到闭合 |
+| D | D2 共享暂存 | — | 按原设计否决（10.14），改为闭合时先测 Worker→主线程回执延迟 |
 
 规则：同一概念只有一份实现（如布局规则只在 `geometryPageLayoutHints`）；生产快路径与校验路径分开；格式只在阶段 C 升级一次；性能决策同条件重复测量；完整 Zorah 只在里程碑跑。
 
@@ -447,3 +448,21 @@ B 的方案改为“让空窗口几乎不花时间”，不改认证契约：
 验收：闭合时“等额度”时间（stage-timing 的 credit wait）接近 0，近景收敛时间不劣于现状，读取槽 64 下不出现 270–320 ms 长帧。
 
 **C 格式升级（未做，工作量最大）。** 按 10.5，涉及：native cook 写出（量化位置 16 位、八面体法线、UV 16 位、meshlet 头 8 位相对包围盒、cook 时算法线锥、页目录记真实长度、每页 CRC32）；运行时解码与校验（`cooked-asset-worker`、`GeometryProductResidentAttributes`）；常驻堆格式与两个着色器的现场解码（`resident_geometry`、`view_geometry_packet`、VS）；粗层包与直接寻址（发布与 Product 元数据）；边界膨胀默认切到 `foliage-v1`；误差界加入量化误差。完成后先在 Zorah 子集上用 E1 工具对比画面，再完整重 cook 一次。
+
+### 10.14 D3 实现与 D2 排查结论
+
+**D3：调度器是唯一的排队点。** 之前读取依次经过调度器（读取槽 64、在途字节 256 MiB，按优先级）、`CookedAssetPreparation` 的 `#credit`（total / encoded / ready，只分 0/1/2 三档、档内 FIFO）、`readGeometry` 内 4 路 `loadAssetBatch`、IO 准入 64 路和 Worker 池预算。两处字节预算单位不同：调度器按解码字节，准备层按“拉取 ×2–3 + 解码 ×3”，所以调度器放进来的读取会在 `#credit` 里按入队时的旧优先级等待（第七轮约 14 个、约 45 ms）。改动：
+- `CookedAssetCredit` 增加 `headroom()`（扣除已占用和已排队的额度）与 `subscribe()`（额度归还后合并通知）。
+- `CookedAssetPreparation.geometryAdmission()` / `sharedGeometryReadAdmission()`：按解码字节 ×5（total）、×2（ready）判断一次读取能否不排队就被准入；共享准备层尚未创建时一律放行。
+- `GeometryPageSchedulerV1` 新增 `admission` 选项：开始一次读取（含局部性伴随读取）前先问下游，放不下就停在调度器队列里，计 `admissionDeferrals`；额度归还时重新 pump。调度器没有任何在途读取时总放行一次，避免单个超大请求卡死队列。`GeometryPageStreamingRuntime` 默认接上共享准入。
+- `readGeometry` 的额度在入口已整体持有，内部 spans 不再限 4 路。
+- 上传额度本来就只按 GPU / 帧压力缩放，读取只按 IO 吞吐缩放（`setPressure`），这一条无需改。IO 准入 64 路保留为浏览器传输上限。
+- 验证：调度器单测新增一条——下游额度满时读取在调度器里按优先级串行、`admissionDeferrals` 计数，额度归还后读取并发跑满读取槽；`test:node` 失败集合与改动前完全相同，`check:quick` 通过。闭合验收：stage-timing 的额度等待接近 0、近景收敛不劣于现状、读取槽 64 下无 270–320 ms 长帧。
+
+**D2：按原设计否决。** 原设计让 cooked Worker 把解码结果写进 SharedArrayBuffer 环形区，主线程用完即回收区段。排查持有页对象的地方后，这个设计不成立：
+1. `GeometryPageProductV1.bytes` 的契约是“所有权移交，提供方不得保留可变别名”；可回收的环形区恰恰是被保留的可变别名。
+2. `VirtualGeometryResidency` 的 `#pageInfluence` 在整个驻留期保留 query 页字节；`ReusableGeometryProducts` 的溢出存储把整页 `bytes` / `queryBytes` 写入长期存储。区段回收后它们会读到被覆盖的数据，必须在这些地方先复制，等于把转移变回拷贝。
+3. `GeometryProductResidentAttributes` 用 `page.bytes` 作 WeakMap 键缓存绘制准备；SAB 子视图共享同一个缓冲，无法按页作键。
+4. 调度器和驻留在未预验证的路径上对 `page.bytes` 做 `crypto.subtle.digest`，WebCrypto 不接受 SharedArrayBuffer 支持的数据。
+5. 现在的回传已经是可转移 ArrayBuffer，零拷贝；SAB 不省拷贝，能省的只有主线程收到回执的等待，而主线程无论如何都要知道页已就绪（消息或每帧轮询）。
+替代：D1 已去掉主线程两跳中的一跳。闭合时先测 Worker→主线程回执延迟（原约 20–26 ms）；如果仍显著，再在帧开始时集中处理已到达的批次回执（不改页对象所有权），而不是引入共享环形区。

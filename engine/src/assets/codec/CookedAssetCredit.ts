@@ -24,6 +24,10 @@ export class CookedAssetCredit {
   readonly #peak = { total: 0, encoded: 0, ready: 0 };
   readonly #queues: { first?: Waiter; last?: Waiter }[] = [{}, {}, {}];
   #waiting = 0;
+  /** Charges of queued waiters: admitted work ahead of any new request. */
+  readonly #queued = { total: 0, encoded: 0, ready: 0 };
+  readonly #listeners = new Set<() => void>();
+  #notifyScheduled = false;
 
   /** `reclaim(bytes)` frees optional caches charged to `total`: at least `bytes` if it can. */
   constructor(readonly limits: Charge, private readonly reclaim?: (bytes: number) => void) {}
@@ -45,7 +49,36 @@ export class CookedAssetCredit {
       held = false;
       this.#used.total -= bytes;
       this.#pump();
+      this.#notify();
     };
+  }
+
+  /** Bytes a new request could take now without queueing behind anyone. */
+  headroom(): Charge {
+    return {
+      total: Math.max(0, this.limits.total - this.#used.total - this.#queued.total),
+      encoded: Math.max(0, this.limits.encoded - this.#used.encoded - this.#queued.encoded),
+      ready: Math.max(0, this.limits.ready - this.#used.ready - this.#queued.ready),
+    };
+  }
+
+  /** Called (coalesced, asynchronously) after any credit is returned. */
+  subscribe(listener: () => void): () => void {
+    this.#listeners.add(listener);
+    return () => this.#listeners.delete(listener);
+  }
+
+  #notify(): void {
+    if (this.#notifyScheduled || this.#listeners.size === 0) {
+      return;
+    }
+    this.#notifyScheduled = true;
+    queueMicrotask(() => {
+      this.#notifyScheduled = false;
+      for (const listener of [...this.#listeners]) {
+        listener();
+      }
+    });
   }
 
   acquire(charge: Charge, priority: number, signal: AbortSignal): Promise<(remaining?: Charge) => void> {
@@ -84,6 +117,9 @@ export class CookedAssetCredit {
       else queue.first = waiter;
       queue.last = waiter;
       this.#waiting++;
+      for (const key of ["total", "encoded", "ready"] as const) {
+        this.#queued[key] += charge[key];
+      }
       this.#pump();
     });
   }
@@ -132,6 +168,7 @@ export class CookedAssetCredit {
         }
         held = remaining;
         this.#pump();
+        this.#notify();
       });
     }
   }
@@ -145,5 +182,8 @@ export class CookedAssetCredit {
     waiter.next = undefined;
     waiter.queued = false;
     this.#waiting--;
+    for (const key of ["total", "encoded", "ready"] as const) {
+      this.#queued[key] -= waiter.charge[key];
+    }
   }
 }

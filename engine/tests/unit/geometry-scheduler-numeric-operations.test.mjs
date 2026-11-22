@@ -205,3 +205,53 @@ test("late cancelled IO cannot overwrite an operation with the same generation/p
   assert.deepEqual(uploaded, [4]);
   scheduler.unregisterProduct(9);
 });
+
+test("downstream admission is the single queue: full credit serialises reads in priority order, released credit runs them together", async () => {
+  const run = async (open) => {
+    const reads = [];
+    let active = 0,
+      peak = 0;
+    const listeners = new Set();
+    const room = { bytes: open ? 1 << 20 : 0 };
+    const scheduler = new GeometryPageSchedulerV1({
+      maxConcurrentReads: 4,
+      maxInFlightBytes: 1 << 20,
+      maxUploadBytesPerFrame: 1 << 20,
+      maxReadBatchPages: 1,
+      adaptive: false,
+      admission: {
+        fits: (bytes) => bytes <= room.bytes,
+        subscribe(listener) {
+          listeners.add(listener);
+          return () => listeners.delete(listener);
+        }
+      }
+    });
+    const base = source(reads, 5);
+    scheduler.registerProduct(5, 5, {
+      ...base,
+      async readPage(pageId) {
+        peak = Math.max(peak, ++active);
+        await new Promise((resolve) => setTimeout(resolve, 2));
+        active--;
+        return base.readPage(pageId);
+      }
+    });
+    const pump = scheduler.pump;
+    scheduler.pump = () => {};
+    for (const [pageId, priority] of [[0, 10], [1, 30], [2, 20], [3, 40]]) {
+      scheduler.ingestDemandReadback(packet([demand(5, 5, pageId, priority)]));
+    }
+    scheduler.pump = pump;
+    scheduler.pump();
+    await settle(scheduler);
+    return { reads, peak, deferrals: scheduler.evidence().admissionDeferrals };
+  };
+  const held = await run(false);
+  assert.deepEqual(held.reads, [[5, 3], [5, 1], [5, 2], [5, 0]], "held reads keep priority order");
+  assert.equal(held.peak, 1, "with credit full only the always-admitted single read runs");
+  assert.ok(held.deferrals >= 3, "the rest wait at the scheduler, not inside downstream credit");
+  const open = await run(true);
+  assert.equal(open.peak, 4, "with credit available reads run together up to the read slots");
+  assert.equal(open.deferrals, 0);
+});

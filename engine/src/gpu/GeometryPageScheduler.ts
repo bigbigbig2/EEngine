@@ -139,6 +139,15 @@ export interface GeometryPageSchedulerOptionsV1 {
   readonly minInFlightBytes?: number;
   readonly minUploadBytesPerFrame?: number;
   readonly targetIoThroughputBytesPerSecond?: number;
+  /**
+   * Downstream preparation credit. When set, a read starts only if preparation
+   * would admit it without queueing, so reads wait here, in priority order,
+   * instead of inside downstream credit; released credit pumps again.
+   */
+  readonly admission?: {
+    fits(decodedBytes: number): boolean;
+    subscribe(listener: () => void): () => void;
+  };
   /** Pages selected in one urgency class before the source coalesces offsets. */
   readonly maxReadBatchPages?: number;
 }
@@ -210,6 +219,8 @@ export interface GeometryPageSchedulerEvidenceV1 {
   readonly cancelled: number;
   readonly lateResults: number;
   readonly uploadBudgetExhausted: number;
+  /** Reads held at this queue because downstream preparation credit was full. */
+  readonly admissionDeferrals: number;
   readonly demandOverflow: number;
   readonly malformedReadbacks: number;
   readonly adaptive: GeometryPageSchedulerAdaptiveEvidenceV1;
@@ -374,6 +385,10 @@ export class GeometryPageSchedulerV1 {
   #cancelled = 0;
   #lateResults = 0;
   #uploadBudgetExhausted = 0;
+  #admissionDeferrals = 0;
+  /** Bytes started during the current pump: preparation acquires them asynchronously. */
+  #admittedThisPump = 0;
+  readonly #admission: GeometryPageSchedulerOptionsV1["admission"];
   #demandOverflow = 0;
   #malformedReadbacks = 0;
   #pressureSamples = 0;
@@ -397,6 +412,18 @@ export class GeometryPageSchedulerV1 {
   });
 
   constructor(options: GeometryPageSchedulerOptionsV1) {
+    this.#admission = options.admission;
+    if (options.admission) {
+      const scheduler = new WeakRef(this);
+      const unsubscribe = options.admission.subscribe(() => {
+        const live = scheduler.deref();
+        if (!live) {
+          unsubscribe();
+        } else {
+          live.pump(live.#clock);
+        }
+      });
+    }
     const maxUploadBytesPerFrame = options.maxUploadBytesPerFrame ?? 8 * 1024 * 1024;
     const maxStagedBytes = options.maxStagedBytes ?? maxUploadBytesPerFrame * 2;
     if (!Number.isSafeInteger(maxStagedBytes) || maxStagedBytes < maxUploadBytesPerFrame) {
@@ -1009,10 +1036,15 @@ export class GeometryPageSchedulerV1 {
       const due = this.#delayed.pop()!;
       this.indexOperation(due);
     }
+    this.#admittedThisPump = 0;
     while (this.#inFlight.size < this.#budget.maxConcurrentReads) {
       const product = this.#sources.peek();
       if (!product) break;
       const operation = product.queued.peek()!;
+      if (!this.#admits(this.#readReservationBytes(operation))) {
+        this.#admissionDeferrals++;
+        break;
+      }
       const batch: Operation[] = [];
       let bytes = 0;
       while (product.queued.size > 0 && batch.length < this.#options.maxReadBatchPages) {
@@ -1030,12 +1062,16 @@ export class GeometryPageSchedulerV1 {
         const nextBytes = this.#readReservationBytes(candidate);
         if (this.#inFlightBytes + this.#verifiedBytes + bytes + nextBytes > this.#budget.maxInFlightBytes)
           break;
+        if (batch.length > 0 && !this.#admits(bytes + nextBytes)) {
+          break;
+        }
         product.queued.pop();
         batch.push(candidate);
         bytes += nextBytes;
       }
       this.refreshSource(product);
       if (batch.length === 0) break;
+      this.#admittedThisPump += bytes;
       this.#startRead(batch, bytes, nowMs);
       this.#startLocalityCompanions(batch, nowMs);
     }
@@ -1130,7 +1166,10 @@ export class GeometryPageSchedulerV1 {
           continue;
         }
         const nextBytes = this.#readReservationBytes(operation);
-        if (this.#inFlightBytes + this.#verifiedBytes + bytes + nextBytes > this.#budget.maxInFlightBytes) {
+        if (
+          this.#inFlightBytes + this.#verifiedBytes + bytes + nextBytes > this.#budget.maxInFlightBytes ||
+          !this.#admits(bytes + nextBytes)
+        ) {
           break collect;
         }
         let list = byProduct.get(operation.product);
@@ -1153,6 +1192,7 @@ export class GeometryPageSchedulerV1 {
           batchBytes += this.#readReservationBytes(operation);
         }
         this.#localityCompanionPages += batch.length;
+        this.#admittedThisPump += batchBytes;
         this.#startRead(batch, batchBytes, nowMs);
       }
       this.refreshSource(product);
@@ -1593,6 +1633,7 @@ export class GeometryPageSchedulerV1 {
       cancelled: this.#cancelled,
       lateResults: this.#lateResults,
       uploadBudgetExhausted: this.#uploadBudgetExhausted,
+      admissionDeferrals: this.#admissionDeferrals,
       demandOverflow: this.#demandOverflow,
       malformedReadbacks: this.#malformedReadbacks,
       adaptive: Object.freeze({
@@ -1751,6 +1792,16 @@ export class GeometryPageSchedulerV1 {
     if (!state) return;
     if (operation.state === "submitted") state.staged.add(operation);
     else state.staged.delete(operation);
+  }
+
+  /** Downstream admission for `bytes` more on top of reads this pump already started. */
+  #admits(bytes: number): boolean {
+    // With nothing of ours in flight, always start one read: downstream then
+    // queues or rejects it, so an oversized charge can never stall this queue.
+    if (!this.#admission || (this.#inFlight.size === 0 && this.#admittedThisPump === 0)) {
+      return true;
+    }
+    return this.#admission.fits(this.#admittedThisPump + bytes);
   }
 
   #readReservationBytes(operation: Operation): number {
