@@ -55,6 +55,7 @@ AssetRelease (OELC1 / OEGPACK6 / Image5-6)
 
 - **产品目标与不变量**：[PRODUCT](PRODUCT.md) · [Native Shading 全局不变量](architecture/native-shading.md) · [WebGPU 2026 能力合同](WEBGPU.md) · [历史架构摘要](architecture/history-summary.md)
 - **活跃工作线（接手先读该页顶部的「状态」）**：[GI W7：相机运动时的屏幕 probe 稳定性](workstreams/gi-w7.md) · [施工日志](workstreams/gi-w7-log.md) · [材质 PSO 冷编译](workstreams/pso-cold-compile.md) · [施工日志](workstreams/pso-cold-compile-log.md)；上一条 [GI W6：保留世界端，重构屏幕端](workstreams/gi-w6.md)（收尾，未全部达标） · [施工日志](workstreams/gi-w6-log.md)
+- **待实施的设计**：[GI 世界端 V4：GPU 常驻的 brick 世界与辐射度缓存](design/eengine-gi-world-v4-2026-11.md)（2026-11-22，审阅中）
 - **已上线模块的设计**：[SSSR V4](design/eengine-sssr-v4-fixed-rate-2026-11.md) · [XeGTAO V3](design/eengine-xegtao-v3-fixed-rate-2026-11.md) · [DevTools 规范](design/EEngine-DevTools-System-Spec.md) · [现状审查与下一模块选择（2026-11-21）](design/eengine-architecture-review-2026-11-21.md)
 - **稳定契约与决策**：[Specs 规范](specs/README.md) · [Contracts 合同](contracts/README.md) · [ADR 决策记录](adr/README.md) · [Porting 来源账本](porting/README.md)
 - **实测数字**：[性能基线](performance/README.md)（全部实测数字只记在这里）

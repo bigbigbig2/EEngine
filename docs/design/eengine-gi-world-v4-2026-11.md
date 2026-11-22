@@ -1,0 +1,243 @@
+---
+id: eengine-gi-world-v4-2026-11
+state: current
+verifies:
+  files:
+    - engine/src/render/gi/v3/GiRenderer.ts
+    - engine/src/render/gi/v3/GiWorld.ts
+    - engine/src/render/gi/v3/GiWorldDemand.ts
+    - engine/src/render/gi/v3/GiBrickPool.ts
+    - engine/src/render/gi/v3/GiVoxelWorld.ts
+    - engine/src/render/gi/v3/GiWorldLighting.ts
+    - engine/src/render/gi/v3/GiScreen.ts
+    - engine/src/render/gi/v3/GiV3Abi.ts
+    - engine/src/render/gi/v3/GiV3Settings.ts
+    - engine/src/shaders/gi_screen.ts
+    - engine/src/shaders/gi_trace.ts
+    - engine/src/shaders/gi_voxel_build.ts
+    - engine/src/shaders/gi_world_lighting.ts
+    - engine/src/shaders/native_surface.ts
+    - engine/src/gpu/GeometryQueryWorkingSet.ts
+    - engine/src/render/FrameCoordinator.ts
+---
+
+# GI 世界端 V4：GPU 常驻的 brick 世界与辐射度缓存（设计，2026-11-22）
+
+本文是设计依据，尚未实施。基线是 `732f650d` 加未提交的 Bistro 默认值改动。写本文时没有运行新的测试；实测数字只引用量级，原始数字在[性能基线](../performance/README.md)的 2.2f（Sponza 走动）、2.2i（降内部分辨率）、2.2j（Bistro 开 GI）三节。执行时另开工作线，状态和验证历史写在工作线里，不回写本文。
+
+## 1. 为什么重做
+
+方案 S 在 Sponza 上验证过：屏幕 probe、重投影、侧缓存、时域与重建这套屏幕端是可用的（见 [GI W7](../workstreams/gi-w7.md)）。换到 Bistro 这种室外大场景后，世界端同时暴露两个问题：
+
+| 现象 | 量级（2.2j） | 直接原因（读代码） |
+| --- | --- | --- |
+| 走动卡成幻灯片 | 走动出帧约 12 FPS（关 GI 约 64 FPS）；10 s 内约 40 次世界重建，每次 100–160 ms | 视野窗口一动，就在 CPU 上整份重建目录（见第 2 节） |
+| 阴影又黑又红 | 同为固定曝光，阴影区亮度只有关 GI 时的 1/2 到 1/4，缺少天空光 | 射线走到"未知"区域就不算天空，改用已知射线平均值；没有远处光照缓存 |
+
+Sponza 上同样存在，只是被室内场景掩盖了：
+- 走动时每次重建 30–55 ms（2.2f）；
+- 闭合测试里天空项只有参考的 0.33–0.44；
+- 体素看到的天空只有网格的 0.74。
+
+这两类问题都出在世界端"怎么组织、怎么更新、命中点的光从哪来"这一层，继续修补只能一处处绕开，所以重做世界端。屏幕端保留。
+
+## 2. 现状：一次相机移动触发了什么
+
+按代码路径（`GiRenderer.schedule` → `pump` → `prepareWorld` → `GiWorld.prepare`）：
+
+1. **触发**：相机移动超过 `baseVoxelSize * 2`（0.4 m）就启动一次 pump；同一时刻只有一个 pump 在跑。
+2. **CPU 求需求**：`GiWorldDemand.capture` 按 5 层 × 12³ 的窗口算出 brick 列表，窗口变了 `demand.version` 就变。
+3. **重新采集场景**（`version` 一变就走这条分支）：
+   - 新建 `GeometryQueryInstanceSnapshot`；
+   - 每个几何产品各建一个全资产大小的空 cut，再 `GeometryQueryWorkingSet.create`；
+   - 在 GPU 上跑一次几何查询，结果经 `ring.poll` **回读到 CPU**（`consumeCompleted`）。
+4. **CPU 组装 cut**：逐页检查 `queryPagesAvailable`，按 cluster 拼 `readySignature`（`clusters.join(",")`）。
+5. **整份重建目录**：只要满足 `currentViews !== viewRevision` 就重建，`GiBrickPoolSnapshot.create` 生成一份新的不可变 generation：目录、引用表、缺失覆盖，再上传。
+6. **GPU 体素化**：`GiVoxelWorld` 的 build 系列 pass（`build_coverage`、`build_resolve`、`build_publish` 等）只建新增或变脏的 brick，每批 64 个（`pendingBrickCapacity`）。
+7. **每帧**：世界光照 4 个 pass（schedule、direct、gather、publish），屏幕端 13 个 pass。
+
+几点关键事实：
+
+- **持久世界存储本身是对的**，问题不在这里。`GI_WORLD_STORE_ABI` 已经是：
+  - 环形寻址的查找表（每个 ring 下标一个 vec4u）；
+  - 每个物理槽 160 个 u32：头 16、8³ 占据位 16、r8 距离 128；
+  - 紧凑的体素记录：反照率、自发光、法线、样本统计，以及 3 或 6 个朝向的入射辐照度。
+  
+  体素化也已经在 GPU 上做。
+- **慢在第 2–5 步**：这几步全在主线程，而且规模随场景和窗口大小增长，与"这次新进入了多少 brick"无关。2.2j 里 view 和 source 两种重建原因的计数完全相等，说明场景本身没变，只是窗口动了。
+- **"未知"有四个来源**，追踪时都返回 `GI_LOOKUP_UNKNOWN`：
+  - 还没建好的行（row state 0）；
+  - 物理池放不下被拒绝的行（row state 4）；
+  - 两个 View 窗口在同一个 ring 槽位冲突（`GI_LOOKUP_COLLISION`）；
+  - 追踪步数用完。
+  
+  其中"池子放不下"和"窗口冲突"不是暂时状态。物理池固定 4096 个 brick，而 5 层逻辑格合计 8640 个。Bistro 能不能装下还没测（第 9 节阶段 0 要测）。
+- **命中点的光**：只来自体素自身的 3 个朝向辐照度。射线状态为"未知"时，`world_resolve` 记为 `worldUnknown`，project 阶段把它替换成本 probe 已知射线的平均值，而且不计入天空可见度。
+- **合成**：`native_environment` 里 GI 有效就整个替换漫反射 IBL，没有中间状态。
+
+## 3. 参考实现怎么做
+
+| | 世界更新 | 射线没打到东西 | 命中点的光 |
+| --- | --- | --- | --- |
+| [AMD GI-1.0](https://ar5iv.labs.arxiv.org/html/2310.19855) | 世界缓存是空间哈希，遍历到哪建到哪 | 当作打到天空，取环境光 | 哈希单元里的出射辐射度 |
+| [Brixelizer](https://gpuopen.com/manuals/fidelityfx_sdk/techniques/brixelizer/) / [Brixelizer GI](https://gpuopen.com/manuals/fidelityfx_sdk/techniques/brixelizer-gi/) | 中心移动只改偏移，只重建新进入的区域；按任务先粗剔除再按三角形派发；静态和动态 cascade 分开 | 读环境贴图 | 每个 brick 一个辐射度缓存；屏幕 probe 投到二阶球谐，存进 brick |
+| [Lumen（软件光追）](https://dev.epicgames.com/documentation/en-us/unreal-engine/lumen-technical-details-in-unreal-engine) | 所有更新限流，跟不上就晚一点出现，不卡帧 | 超出追踪距离当作天空，接受封闭空间漏光 | 表面缓存（离线 card）；远处另有世界辐射度缓存 |
+| [Godot SDFGI → HDDAGI](https://github.com/godotengine/godot/pull/86267) | SDFGI 每动一点就整个 cascade 重算，帧率大跌；HDDAGI 改成局部更新，不再受相机运动影响 | 当作天空 | 体素 |
+
+共同点有三条，本设计全部照做：
+- 世界表示**永远完整**，至少粗层完整；
+- 更新**只做新增部分，在 GPU 上按预算进行**；
+- 没打到东西**就是天空**。
+
+## 4. 目标、预算与非目标
+
+**目标**（设备 GTX 1650 Ti，0.75 内部分辨率，输出 1080p）：
+
+| 项 | 目标 |
+| --- | --- |
+| 走动（Sponza 回廊 1.4 m/s、Bistro 街道 3 m/s） | 出帧 ≥ 关 GI 时的 85%；10 s 内主线程间隔超过 50 ms 的次数为 0 |
+| GI 每帧 GPU（静止） | ≤ 3.0 ms（屏幕端约 1.8 + 世界端约 1.2）；走动时世界更新均摊 ≤ 0.5 ms |
+| 主线程 | 每帧只写 uniform 和改动实例列表，≤ 0.3 ms；不 await，不回读 |
+| 天空项（Sponza 三个参考机位，CPU 路径追踪参考） | ≥ 参考的 0.8 |
+| Bistro 阴影亮度 | 和 Bistro 参考图相差 ±30% 以内 |
+| 显存 | 世界端合计 ≤ 160 MiB（现在 `maxWorldBytes` 上限 256 MiB） |
+
+**非目标**：
+- 镜面级的屏幕外反射；
+- 命中点的精确材质；
+- 20 cm 以下的细节（交给屏幕追踪和 XeGTAO）；
+- 硬件光追（WebGPU 目前没有接口）。
+
+这些留给第 10 节的可选升级。
+
+## 5. 保留、删除与新增
+
+**保留**：
+- 屏幕端全部：`GiScreen` 的 13 个 pass、`NearestDepthPyramid`、FrameProgram 的 `indirect-diffuse` 接入；
+- 世界存储的槽位布局和体素记录（`GI_WORLD_STORE_ABI`）；
+- 体素化 kernel（`gi_voxel_build.ts` 的 coverage 和 resolve）；
+- 世界光照 4 个 pass 的框架（`GiWorldLighting`）。
+
+**删除**（按 AGENTS 规则一次性切换，不保留旧 owner 适配层）：
+- `GiWorldDemand` 的 CPU brick 列表；
+- `GiBrickPoolSnapshot` 的不可变 generation，以及每次视野变化时重新采集场景的整条路径（`GiWorld.prepare` 的新采集分支、`readySignature`、CPU 逐页检查）；
+- 几何查询结果回读到 CPU（`consumeCompleted` 路径）；
+- 追踪结果里的"未知"状态和 project 阶段的"已知射线平均值顶替"；
+- 多 View 共用一个 ring 时的冲突状态。
+
+**新增**：第 6 节的 5 个部件。
+
+## 6. 目标架构
+
+### 6.1 GPU 常驻表（替代 M1 目录）
+
+- **每层一个 clipmap 原点**（brick 坐标），放在 uniform 里，CPU 只写这个值。窗口仍是 12³，环形寻址，沿用现在的 `gi_world_wrap` 和 `gi_world_lookup`。
+- **brick 状态**只有 4 种：`outside`（窗口外）、`empty`（确认为空）、`surface`（已建好）、`pending`（已在窗口内但还没建好）。
+- **滚动**：原点变化时，`residency_scroll` pass 把新进入的那一片（每层每轴最多 12² 个）标成 `pending`，同时释放离开窗口的槽位。其余 brick 的槽位和内容原样保留。
+- **最粗一层**（level 4，体素 3.2 m，窗口约 307 m）**常驻**：它的物理槽在启动时预留，一层建完才允许追踪用它（初次加载时可以接受一段等待）。由此任何射线最后都会落在 `surface`、`empty` 或 `outside` 三种之一。
+- **多个 View**：每个世界只有一组 clipmap，跟随主 View；其他 View 只读不驱动。冲突状态随之消失（`GiRenderer` 里现在是一个 View 一个 `ViewState`）。
+
+### 6.2 GPU 上的几何来源绑定
+
+- **`pending` brick 进入建造队列**，按"层级从粗到细、再按到相机的距离"排序，排序用计数排序，在 GPU 上做。
+- **粗剔除**：建造队列里的 brick 和实例包围盒求交，再和常驻 cluster 的包围盒求交。直接复用 `GeometryQueryWorkingSet` 已有的 GPU 查询，查询范围从"整个窗口"改成"本批 brick"，结果直接写成每个 brick 的 cluster 引用列表（间接派发参数），**不回读**。
+- **页不在内存**：cluster 所在页还没常驻时，这个 brick 保持 `pending`，等下一批再试。这个检查在 GPU 上读虚拟几何的页表完成，不在 CPU 上逐页查。
+- **静态和动态分开**：Bistro、Sponza 全是静态几何，只会因为窗口移动而失效。动态实例每帧单独提交一个小列表，只标记它前后两帧包围盒覆盖的 brick 为 `pending`，对应 Brixelizer 的失效任务。
+- **每帧建造预算**：固定 64 个 brick，沿用 `pendingBrickCapacity`，走动时可以升到 128。跟不上时就让光照晚一点出现，不阻塞出帧。
+
+### 6.3 物理池与淘汰
+
+- **按层预留**：level 4 和 level 3 预留固定槽数，其余各层按需从公共池分配。
+- **池满时**按"细层优先淘汰、同层按距离"把最远的 `surface` brick 降回 `pending`。降回 `pending` 的 brick 在追踪时会退到粗一层，所以池子装不下只影响细节，不会让射线变成"不知道"。
+- **池大小**按场景需求定：阶段 0 先测 Bistro 和 Sponza 各层的 `surface` 数，再决定是否把 4096 提到 8192。按现在的槽位大小（640 B 槽 + 体素记录）计，8192 个 brick 约 5 MiB 加体素记录；体素记录在 `voxelCapacity` 262144 下约 9 MiB（3 个朝向），都在预算内。
+
+### 6.4 brick 辐射度缓存
+
+- **每个 `surface` 和 `empty` brick 各存一个缓存项**，格式为 RGB 的 L1 球谐（12 个 f16）加天空可见度（1 个 f16），共 32 B。8192 个 brick 合计 256 KiB。
+- **写入**：
+  - 世界光照的 gather pass 把每个被调度体素收集到的入射光，累加到它所在 brick；
+  - 屏幕端 `project` 把 probe 的辐照度和天空可见度回写到 probe 所在的 brick，按 Brixelizer GI 的做法把屏幕 probe 投到 brick 上的球谐；
+  - 两路写入做时域指数平均，权重按样本数。
+- **读取**：
+  - 射线打中体素时，仍读体素朝向辐照度（近处细节）；
+  - 射线步数用完时，读终点所在 brick 的缓存（替代现在"取最近表面颜色"）；
+  - 粗层退化和远处光照都从这里取。
+- **天空可见度**同时给合成用（第 6.5 节）。
+
+### 6.5 追踪语义与合成
+
+射线结果只剩 4 类，不再有"未知"：
+
+| 结果 | 条件 | 返回 |
+| --- | --- | --- |
+| hit | 打中体素 | 体素出射辐射度（现在的 `gi_world_voxel_outgoing`） |
+| sky | 走出最粗层窗口，或在 `empty` / `outside` 里走到最大距离 | `gi_environment`（天空） |
+| cached | 步数用完 | 终点 brick 的辐射度缓存；天空部分按缓存里的天空可见度计入天空可见度 |
+| coarse | 当前层的 brick 是 `pending` | 退到粗一层继续追；最粗一层常驻，所以最终一定落到前三类之一 |
+
+- **project 阶段**删除"已知射线平均值顶替"，天空可见度按所有射线统计。
+- **合成**（`native_environment`）：GI 结果和"漫反射 IBL × brick 天空可见度"之间，按 probe 置信度（GI 可见度纹理的 a 通道）混合，不再二选一。
+- **Sponza 走廊漏光**：W7 P0-1 当时把"未知"改成不当天空，是为了解决建造期间 Sponza 走廊漏天空光的问题。新语义下，没建好的 brick 走"coarse"这一类，退到粗一层仍能挡住天空，所以那个问题不会回来。验收时专门检查这一点。
+
+### 6.6 反射（阶段 3）
+
+SSSR 没打中时，退到世界追踪读 brick 缓存，得到模糊的屏幕外反射。只对粗糙度超过阈值的表面开启，SSSR 开销不增加。
+
+## 7. 每帧流程与 GPU 预算（0.75 档，推算）
+
+| 阶段 | pass | 说明 | 预算 ms |
+| --- | --- | --- | ---: |
+| 世界：常驻 | `residency_scroll`、`build_queue` | 只在原点变化时有工作 | 0.05 |
+| 世界：来源绑定 | 几何查询（每批 brick）、引用压缩 | 只在有 `pending` 时运行 | 0.15（均摊） |
+| 世界：体素化 | 现有 build 系列 | 每帧 ≤ 64–128 个 brick | 0.3（均摊） |
+| 世界：光照 | schedule、direct、gather、publish | 现有 4 个 pass，gather 顺带写 brick 缓存 | 0.4 |
+| 世界：缓存 | `cache_resolve` | 时域平均和球谐归一化 | 0.1 |
+| 屏幕端 | 现有 13 个 pass | 不变；0.75 档实测 GI 合计约 2.4 ms（2.2i，含世界光照） | 1.8 |
+| **合计** | | | **≈ 2.8** |
+
+CPU 每帧只做三件事：写各层原点、主 View 的相机参数，以及动态实例列表。GI 的 GPU 命令并进当帧的命令编码，不再单独提交一个准备事务（`FrameCoordinator.enqueueTransaction`），也就不会再占掉出帧。
+
+## 8. 数据与显存（推算）
+
+| 资源 | 大小 |
+| --- | --- |
+| 查找表（5 层 × 1728 个 ring × 16 B） | 135 KiB |
+| 物理槽（8192 × 640 B） | 5 MiB |
+| 体素记录（262144 × 9 个 u32，3 个朝向） | 9 MiB |
+| brick 辐射度缓存（8192 × 32 B） | 256 KiB |
+| 建造队列和引用列表（`sourceReferenceCapacity` 524288 × 16 B） | 8 MiB |
+| 屏幕端（现状不变） | 现状 |
+
+世界端合计约 25 MiB，远低于现在的 `maxWorldBytes`。
+
+## 9. 分阶段实施与验收
+
+每个阶段只在完成时按 [VALIDATION](../VALIDATION.md) 测一次。开发期间旧路径保持不动；阶段 1 完成时一次性切换生产 ownership，同时删除旧路径。
+
+| 阶段 | 内容 | 验收 |
+| --- | --- | --- |
+| 0 | **指标和诊断**：Bistro 的 CPU 路径追踪参考图（复用 `sponza-reference.mjs` 的做法）；各层 `surface` 数、池拒绝数、四类"未知"各自的占比（现有 `gi-unknown-rays` 计数加分类）；Bistro 走动脚本固化成 lab | 指标脚本能跑；得到 Bistro 的池需求，据此定第 6.3 节的池大小 |
+| 1 | **GPU 常驻和局部更新**：第 6.1–6.3 节；删除 M1 目录、CPU 采集和回读 | Bistro、Sponza 走动达到第 4 节的出帧和主线程目标；Sponza 闭合除走动外不倒退 |
+| 2 | **追踪语义、brick 缓存、合成混合**：第 6.4–6.5 节 | Sponza 天空项 ≥ 0.8；Bistro 阴影亮度 ±30%；Sponza 走廊没有漏天空光（闭合的静态 D、闪烁指标不倒退） |
+| 3 | **SSSR 退到世界追踪**：第 6.6 节 | 光滑地面能看到屏幕外的模糊反射，SSSR 开销不增加 |
+
+工作量估算（推算）：阶段 0 约 1 天，阶段 1 约 1.5–2 周，阶段 2 约 1–1.5 周，阶段 3 约 1 周。
+
+## 10. 以后的升级（不在本次范围）
+
+- **表面缓存**：按虚拟几何的 cluster 生成 card 或 surfel，在命中点读带材质的表面光照。这一层是 Lumen 软件光追画质的主要来源，可以叠加在第 6 节之上，世界端不用推倒。
+- **brick 内的真距离场**：现在槽位里的 r8 距离是 brick 内的保守跳步距离，改成到最近表面的真实距离后，可以减少步数、让细结构变瘦。目标是体素看到的天空从 0.74 提到 0.9 以上。
+
+## 11. 风险与待验证
+
+- **GPU 体素化在 Dawn 上的实际开销**：大量间接派发和原子操作，第 7 节的均摊值可能偏乐观。阶段 1 先做"只滚动、不体素化"的计时，再接 build。
+- **GPU 上的页常驻检查**：需要确认虚拟几何的页表能在 GI 的 bind group 里直接读，否则要在 `VirtualGeometryResidency` 上加一个只读视图。
+- **最粗层常驻对冷启动的影响**：Bistro 冷加载到 GI ready 现在约 113 s（2.2j）。最粗层在什么时间点建完、要不要先用天空兜底，阶段 1 测完再定。
+- **多 View 只跟随主 View**：分屏或画中画场景下，次 View 的细节会变差，可以接受；如果以后需要，再给每个 View 一组 clipmap。
+- **brick 缓存的时域响应**：光照突变（关灯、太阳快速移动）时，按样本数加权的平均可能偏慢，需要加光照事件触发的重置，复用 W8 的 `shadow.y` 光照事件。
+
+## 12. 决策记录
+
+- 2026-11-22：保留屏幕端，重做世界端的目录、更新和命中点光照；不改走离线距离场加表面缓存（在 1650 Ti 上开销超预算，而且要多一套离线生成管线），留作第 10 节的升级。
+- 2026-11-22：追踪结果取消"未知"状态，最粗一层常驻，没打到东西就是天空，与 GI-1.0、Brixelizer、Lumen 一致。
+- 2026-11-22：每个世界只有一组 clipmap，跟随主 View。
