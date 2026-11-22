@@ -10,6 +10,12 @@ const {
   geometryInstanceBoxOutside,
   writeGeometryInstanceBoxFrom
 } = await import("../../.test-dist/render/GeometryTraversalViewEnvelope.js");
+const { GeometryTraversalCertificateBuilder, GeometryTraversalCertificateView } = await import(
+  "../../.test-dist/render/GeometryTraversalFrustum.js"
+);
+const { GeometryGroupReadiness } = await import("../../.test-dist/gpu/GeometryGroupReadiness.js");
+const { GPU_INSTANCE_RECORD_STRIDE, GPU_INSTANCE_RECORD_OFFSETS } = await import("../../.test-dist/gpu/GpuInstanceAbi.js");
+const { triangleProductFixture } = await import("../helpers/geometry-product-fixture.mjs");
 
 function random(seed) {
   let state = seed >>> 0;
@@ -196,4 +202,54 @@ test("cached instance boxes reject a plane only when all eight transformed corne
     }
   }
   assert.ok(rejected > 5000 && inside > 5000, `rejected ${rejected}, kept ${inside}`);
+});
+
+test("a frustum proof against the envelope view never rejects what a view inside the envelope can see", () => {
+  // One unit-box asset placed at many positions around a moving camera. For
+  // every placement the envelope proof may keep it (refs > 0) or reject it
+  // (refs 0); a rejection is only allowed when every sampled view inside the
+  // envelope rejects it too (ViewGeometryExecution keeps these proofs while
+  // the camera moves inside the envelope).
+  const { descriptor } = triangleProductFixture();
+  const node = new DataView(descriptor.hierarchyNodes.buffer);
+  for (let axis = 0; axis < 3; axis++) {
+    node.setFloat32(16 + axis * 4, -0.5, true);
+    node.setFloat32(28 + axis * 4, 0.5, true);
+  }
+  const readiness = new GeometryGroupReadiness(descriptor);
+  readiness.plan([0], []).commit();
+  const asset = { descriptor, asset: 0, hierarchyRelocation: 0, bounds: readiness.traversal };
+  const record = (x, y, z) => {
+    const bytes = new DataView(new ArrayBuffer(GPU_INSTANCE_RECORD_STRIDE));
+    const affine = [1, 0, 0, x, 0, 1, 0, y, 0, 0, 1, z];
+    for (let i = 0; i < 12; i++) bytes.setFloat32(GPU_INSTANCE_RECORD_OFFSETS.current_affine + i * 4, affine[i], true);
+    return bytes;
+  };
+  const rejectedBy = (view, records) => {
+    const builder = new GeometryTraversalCertificateBuilder(asset);
+    builder.prepare(records, 0, new GeometryTraversalCertificateView(view));
+    return builder.outside();
+  };
+  const next = random(7);
+  const base = cameraView([0, 2, 0], [10, 2, 0]);
+  const envelope = GeometryTraversalViewEnvelope.create(base);
+  assert.ok(envelope);
+  let envelopeRejects = 0;
+  for (let placement = 0; placement < 400; placement++) {
+    const records = record((next() - 0.3) * 60, (next() - 0.5) * 30, (next() - 0.5) * 60);
+    if (!rejectedBy(envelope.view, records)) continue;
+    envelopeRejects++;
+    for (let sample = 0; sample < 40; sample++) {
+      const offset = [next() - 0.5, next() - 0.5, next() - 0.5];
+      const length = Math.hypot(...offset) || 1;
+      const distance = next() * VIEW_ENVELOPE_TRANSLATION * 0.99;
+      const eye = [offset[0] / length * distance, 2 + offset[1] / length * distance, offset[2] / length * distance];
+      const yaw = (next() - 0.5) * 2 * VIEW_ENVELOPE_ROTATION * 0.7;
+      const target = [eye[0] + Math.cos(yaw) * 10, eye[1], eye[2] + Math.sin(yaw) * 10];
+      const moved = cameraView(eye, target);
+      if (!envelope.contains(moved)) continue;
+      assert.ok(rejectedBy(moved, records), "envelope rejected a box visible from a view inside it");
+    }
+  }
+  assert.ok(envelopeRejects > 50, "fixture must exercise rejections");
 });

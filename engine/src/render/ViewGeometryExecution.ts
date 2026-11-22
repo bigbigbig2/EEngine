@@ -288,6 +288,15 @@ export class ViewGeometryExecution {
   #certificateRefinement = 0;
   /** Moving-view envelope for the all-LOD instance proofs; undefined forces a rebuild. */
   #envelope: GeometryTraversalViewEnvelope | undefined = undefined;
+  /**
+   * Which capacity proof the refinement cursor is producing.
+   * "envelope": frustum-only, against the moving-view envelope planes. Valid
+   *   for every camera inside the envelope, so it survives ordinary motion.
+   * "exact": frustum and LOD metric for the current frozen view; tighter, but
+   *   dropped on any camera change (the envelope proof is rebuilt then).
+   */
+  #certificateMode: "envelope" | "exact" = "exact";
+  readonly #envelopeCertificates = new WeakSet<object>();
   /** World oriented box of each plan input's all-LOD render envelope,
    * GEOMETRY_INSTANCE_BOX_WORDS per input. Rebuilt when instance records change. */
   #instanceBoxes = new Float64Array(0);
@@ -723,43 +732,66 @@ export class ViewGeometryExecution {
           input.certificate = undefined;
         }
         this.#certificateRefinement = 0;
+        this.#certificateMode = this.#envelope ? "envelope" : "exact";
         command?.onAborted.addOne(() => {
           this.#certificateRevision = -1;
           this.#envelope = undefined;
           this.plan.invalidateAll();
         });
       } else if (exactChanged || boundsChanged) {
-        // Moving inside the envelope: certifiedEmpty still holds, but exact
-        // capacity certificates belong to the previous view. Drop them; the
-        // proof restarts once the view is stable again.
+        // Moving inside the envelope: certifiedEmpty still holds, and so do
+        // envelope proofs. Exact certificates belong to the previous view:
+        // drop them and rebuild envelope proofs from the start.
         for (let inputIndex = 0; inputIndex < this.#planInputs.length; inputIndex++) {
           const input = this.#planInputs[inputIndex]!;
-          if (input.certificate !== undefined) {
+          if (input.certificate !== undefined && !this.#envelopeCertificates.has(input.certificate)) {
             input.certificate = undefined;
             this.plan.invalidateInput(inputIndex);
           }
         }
-        this.#certificateRefinement = 0;
+        if (this.#certificateMode === "exact" || !this.#envelope) this.#certificateRefinement = 0;
+        this.#certificateMode = this.#envelope ? "envelope" : "exact";
         command?.onAborted.addOne(() => {
           this.#certificateRevision = -1;
           this.#envelope = undefined;
           this.plan.invalidateAll();
         });
-      } else if (this.#certificateRefinement < this.#planInputs.length) {
-        // Stable views can finish the optional capacity proof over several
-        // ordinary frames. No current-frame readback or selected cut is used.
-        // A camera/affine/readiness change above invalidates this cursor and
-        // every proof before it can affect the new frame's complete budget.
+      }
+      const viewStable = envelopeValid && !exactChanged && !boundsChanged;
+      if (
+        this.#certificateMode === "envelope" &&
+        this.#envelope &&
+        this.#certificateRefinement >= this.#planInputs.length &&
+        viewStable
+      ) {
+        // Envelope proofs are complete and the view has settled: tighten them
+        // with exact proofs (frustum + LOD metric) for this frozen view.
+        this.#certificateMode = "exact";
+        this.#certificateRefinement = 0;
+      }
+      if (
+        this.#certificateRefinement < this.#planInputs.length &&
+        (this.#certificateMode === "envelope" ? this.#envelope !== undefined : viewStable || !this.#envelope)
+      ) {
+        // The optional capacity proof finishes over several ordinary frames.
+        // No current-frame readback or selected cut is used. Envelope proofs
+        // hold for every camera inside the envelope; exact proofs are built
+        // only for a stable view and dropped above on any change.
+        const envelopeMode = this.#certificateMode === "envelope";
         const budget = { remaining: 16384 };
         const records = this.graphics.gpu_scene.geometryTraversalRecords(this.runtime.instanceHandle);
         // Transparent traversal ignores SSE, including zero-error groups. Its
         // capacity proof may reject frustum bounds but never a metric branch.
-        const certificateView = new GeometryTraversalCertificateView(
-          view,
-          this.role === "opaque" && frame?.worldToClipMatrix
-            ? { matrix: frame.worldToClipMatrix, width: frame.viewportWidth, sse: frame.sse }
-            : undefined
-        );
+        // The envelope view has widened planes and no LOD metric: a metric
+        // proof at one eye position does not hold for nearby cameras.
+        const certificateView = envelopeMode
+          ? new GeometryTraversalCertificateView(this.#envelope!.view)
+          : new GeometryTraversalCertificateView(
+              view,
+              this.role === "opaque" && frame?.worldToClipMatrix
+                ? { matrix: frame.worldToClipMatrix, width: frame.viewportWidth, sse: frame.sse }
+                : undefined
+            );
         let remainingInstances = 16384;
         while (this.#certificateRefinement < this.#planInputs.length && budget.remaining > 0 && remainingInstances-- > 0) {
           const inputIndex = this.#certificateRefinement++;
@@ -793,6 +825,7 @@ export class ViewGeometryExecution {
           }
           if (!equal) {
             input.certificate = useful ? proof.snapshot() : undefined;
+            if (input.certificate && envelopeMode) this.#envelopeCertificates.add(input.certificate);
             this.plan.invalidateInput(inputIndex);
           }
         }
