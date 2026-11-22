@@ -46,24 +46,28 @@ export function geometryQueryDomainWords(domain?: GeometryQueryDomain): Float32A
   return words;
 }
 
+// One shared f32 cell: the GI demand rounds six values per brick for thousands of
+// bricks on every window move, and two typed arrays per value dominated it (W8 P0).
+const outwardFloats = new Float32Array(1);
+const outwardBits = new Uint32Array(outwardFloats.buffer);
+
 function outwardFloat32(value: number, upper: boolean): number {
-  const floats = new Float32Array([value]);
-  const rounded = floats[0]!;
+  outwardFloats[0] = value;
+  const rounded = outwardFloats[0]!;
   if (!Number.isFinite(rounded)) {
     throw new RangeError("Query coverage escapes finite GPU coordinates");
   }
   if (upper ? rounded < value : rounded > value) {
-    const bits = new Uint32Array(floats.buffer);
     if (rounded === 0) {
-      bits[0] = upper ? 1 : 0x80000001;
+      outwardBits[0] = upper ? 1 : 0x80000001;
     } else {
-      bits[0] = bits[0]! + ((rounded > 0) === upper ? 1 : -1);
+      outwardBits[0] = outwardBits[0]! + ((rounded > 0) === upper ? 1 : -1);
     }
   }
-  if (!Number.isFinite(floats[0]!)) {
+  if (!Number.isFinite(outwardFloats[0]!)) {
     throw new RangeError("Query coverage outward rounding overflowed");
   }
-  return floats[0]!;
+  return outwardFloats[0]!;
 }
 
 /** Shared by the GPU certificate and instance view; singular/nonfinite bounds

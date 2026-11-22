@@ -1,5 +1,6 @@
 import { GPUCommandContext } from "../../../framegraph/GPUCommandContext.js";
 import { GI_SCREEN_STAGES } from "../../../shaders/gi_screen.js";
+import { GI_WORLD_LIGHTING_STAGES } from "../../../shaders/gi_world_lighting.js";
 import type { GraphicsContext } from "../../../gpu/GraphicsContext.js";
 import type { GpuRenderWorldRuntime } from "../../../gpu/GpuRenderWorld.js";
 import type { GPULightCollection } from "../../../gpu/LightDatabase.js";
@@ -603,9 +604,11 @@ export class GiRenderer {
       directoryBytes: this.directory?.buffer.size ?? 0,
       buildBacklog: store?.buildBacklog ?? null,
       transactions: this.transactions,
-      worldPasses: 4,
-      screenPasses: 6,
-      frameDispatches: 4 + GI_SCREEN_STAGES.length
+      worldPasses: GI_WORLD_LIGHTING_STAGES.length,
+      screenPasses: GI_SCREEN_STAGES.length,
+      frameDispatches: GI_WORLD_LIGHTING_STAGES.length + GI_SCREEN_STAGES.length,
+      // W8 P0: M1 source directory rebuild counters (why and how long).
+      prepare: world?.prepareEvidence ?? null
     });
   }
 

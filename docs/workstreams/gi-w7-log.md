@@ -68,3 +68,18 @@ verifies:
 - 测试与工具跟随：`gi-screen-motion`、`gi-v3-screen`、`sky-audit`、`ref-page`、Sponza `motion-probe` / `flicker-probe` 改读 `GiScreen.rawGridRegion`；`gi-screen-equivalence` 增加按 tile 派发的阶段、hit 队列按 `capacity.workBytes`；等价性快照按本步重生成为 `W8`（射线输出有意改变）。
 - 验证：`check:quick` 通过；`build:test`；`test:node` 无清单外失败（pass 991 / known 164 / new 0）。GPU oracle 未跑：可用内存约 2.5 GB，低于开始门槛 4 GB。浏览器效果由用户观察。
 - 已知限制：coarse 页所在 clip 级别仍会在窗口移过体素时切换；侧缓存按深度选格子大小，深度跨过 2 的幂时会查不到；被保留的 probe 一旦被遮挡就会丢弃，重新出现时只能从侧缓存（仅细几何）或邻居先验恢复。
+
+## W8 P0：走动卡顿（GI 源目录重建）与测量工具（2026-11-22）
+
+- 定位：`GiWorld.prepare` 新增重建计数与原因（`globalIlluminationEvidence().prepare`）。回廊走动的重建全部由 demand 版本变化引起（view + source），几何签名和材质版本都没变。
+- 改动：
+  - `GiWorldDemand`：窗口加 0.25 个 brick 的滞回，头部上下晃动、来回跨越边界都不再改版本；按 level 窗口缓存 brick，按 ring 分桶排序，不再整体排序。
+  - `geometryQueryDomain`：不再为每个值新建 typed array。
+  - `GiBrickPool`：目录逐元素写入；新建采集、重建之前各让出一次主线程。
+  - GI evidence 的 `screenPasses` 改为实际值。
+- 工具：lab 的 Chrome 加 `--enable-webgpu-developer-features`；Sponza 面板的 FPS 和 CPU 只统计出帧的调用；闭合加第 6 步实时走动（长帧 > 2.5 个 vsync）和显卡检查（不是独显就停）。
+- 验证：
+  - Node 微基准：采集 27 → 3 ms，domain 7.9 → 2.0 ms，晃动 100 帧的版本变化 31 → 0。
+  - `test:node` 无清单外失败。
+  - 走动实测数字见性能基线 2.2f。
+- 没完成：闭合 `w8-p0` 在第 301 s 浏览器被关掉，走动这一步没测到；该次静止 D CV 0.137（W7 约 0.07），待查。

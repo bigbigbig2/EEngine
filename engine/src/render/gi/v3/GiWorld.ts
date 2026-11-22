@@ -50,9 +50,34 @@ interface DemandCapture {
   released: boolean;
 }
 
+/** Lets the browser run a frame between two parts of a directory rebuild (W8 P0). */
+function yieldTask(): Promise<void> {
+  return new Promise<void>((resolve) => setTimeout(resolve, 0));
+}
+
 export interface GiWorldFrame {
   readonly snapshot: GiBrickPoolSnapshot;
   readonly rebuilt: boolean;
+}
+
+/** Diagnostics of the M1 source directory (W8 P0): why prepare rebuilt the snapshot
+ * and how long its host work took. A rebuild can have several reasons. */
+export interface GiWorldPrepareEvidence {
+  readonly prepares: number;
+  readonly rebuilds: number;
+  /** New demand captures (instance snapshot and query working sets). */
+  readonly captures: number;
+  readonly reasons: Readonly<{
+    initial: number;
+    view: number;
+    source: number;
+    signature: number;
+    material: number;
+    coverage: number;
+  }>;
+  /** Wall time of prepare calls that rebuilt (ms, including awaits). */
+  readonly lastRebuildMs: number;
+  readonly maxRebuildMs: number;
 }
 
 /** Scene/device-scoped source, world store and world lighting owner (scheme S).
@@ -88,6 +113,20 @@ export class GiWorld {
   private lighting: GiWorldLighting | null = null;
   private lightingPending: GPUCommandContext | null = null;
   private readonly retiredLighting = new Set<GiWorldLighting>();
+  private readonly prepareCounts = {
+    prepares: 0,
+    rebuilds: 0,
+    captures: 0,
+    reasons: { initial: 0, view: 0, source: 0, signature: 0, material: 0, coverage: 0 },
+    lastRebuildMs: 0,
+    maxRebuildMs: 0,
+  };
+
+  /** Snapshot of the prepare / rebuild counters (diagnostics, W8 P0). */
+  get prepareEvidence(): GiWorldPrepareEvidence {
+    const counts = this.prepareCounts;
+    return Object.freeze({ ...counts, reasons: Object.freeze({ ...counts.reasons }) });
+  }
 
   constructor(
     private readonly device: GPUDevice,
@@ -494,6 +533,8 @@ export class GiWorld {
       throw new RangeError("GI material revision must fit the captured u32 domain");
     }
     this.preparing = true;
+    const started = performance.now();
+    this.prepareCounts.prepares++;
     try {
       const logicalCapacity = this.settings.levels * this.settings.logicalBricksPerAxis ** 3;
       const bricks = this.demand.capture(logicalCapacity);
@@ -506,11 +547,19 @@ export class GiWorld {
         capture.entries.length !== input.products.length ||
         input.products.some((product, i) => capture!.entries[i]!.product !== product)
       ) {
+        // W8 P0: a new capture and the directory rebuild after it are separate
+        // host tasks from the demand capture, so frames can run in between.
+        await yieldTask();
+        this.assertLive(command);
+        if (this.demand.version !== viewRevision) {
+          throw new Error("GI View demand changed during preparation");
+        }
         // Seed a new capture with the previous complete cut of the same Product.
         // Bricks outside that cut's asset domain fail the M1 coverage certificate
         // (Unknown), so retained bricks keep their slots instead of passing through
         // a transient empty-cut generation that would force a full rebuild.
         const prior = new Map(capture?.entries.map((entry) => [entry.product, entry.cut]) ?? []);
+        this.prepareCounts.captures++;
         this.releaseDemand();
         const source = new GeometryQueryInstanceSnapshot(
           this.device,
@@ -722,14 +771,22 @@ export class GiWorld {
         return entry.readyCut!;
       });
       const signature = this.sourceSignature(capture, cuts);
-      if (
+      const rebuilding = !(
         this.current?.valid &&
         this.current.source === capture.source &&
         this.current.sourceSignature === signature &&
         this.current.materialRevision === input.materialRevision &&
         this.current.coverageRevision === (input.coverageRevision ?? input.materialRevision) &&
         this.currentViews === viewRevision
-      ) {
+      );
+      if (rebuilding) {
+        await yieldTask();
+        this.assertLive(command);
+        if (this.capture !== capture || this.demand.version !== viewRevision) {
+          throw new Error("GI View/source epoch changed during preparation");
+        }
+      }
+      if (!rebuilding && this.current !== null) {
         this.current.source.assertCurrent(command);
         this.current.assertMaterials(command);
         const stable = this.current;
@@ -742,6 +799,17 @@ export class GiWorld {
       }
       if (this.pending !== null) {
         throw new Error("GI World already encoded a candidate in this command");
+      }
+      const reasons = this.prepareCounts.reasons;
+      const current = this.current;
+      if (current === null || !current.valid) {
+        reasons.initial++;
+      } else {
+        reasons.view += this.currentViews !== viewRevision ? 1 : 0;
+        reasons.source += current.source !== capture.source ? 1 : 0;
+        reasons.signature += current.sourceSignature !== signature ? 1 : 0;
+        reasons.material += current.materialRevision !== input.materialRevision ? 1 : 0;
+        reasons.coverage += current.coverageRevision !== (input.coverageRevision ?? input.materialRevision) ? 1 : 0;
       }
       if (this.generation >= 0xfffffffe) {
         throw new RangeError("GI World slot generation exhausted; retire this world epoch before reuse");
@@ -834,6 +902,9 @@ export class GiWorld {
             this.retireSnapshot(prepared);
           },
         });
+        this.prepareCounts.rebuilds++;
+        this.prepareCounts.lastRebuildMs = performance.now() - started;
+        this.prepareCounts.maxRebuildMs = Math.max(this.prepareCounts.maxRebuildMs, this.prepareCounts.lastRebuildMs);
         return { snapshot: candidate, rebuilt: true };
       } catch (error) {
         if (candidate !== null) {

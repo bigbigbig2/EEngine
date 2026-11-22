@@ -259,6 +259,9 @@ export class GiBrickPoolSnapshot {
     // Source catalog allocations happen only after the complete sizes admit.
     const clusters = giSourceCatalog(leases);
     const assets = giAssetCoverageCatalog(leases);
+    // W8 P0: the catalogs and the directory below are separate host tasks, so a
+    // rebuild does not hold the main thread for one long task.
+    await new Promise<void>((resolve) => setTimeout(resolve, 0));
     let pending = pipelines.get(device);
     if (pending === undefined) {
       pending = (async () => {
@@ -387,14 +390,27 @@ export class GiBrickPoolSnapshot {
       const words = new Uint32Array(domainBytes.buffer);
       const signed = new Int32Array(domainBytes.buffer);
       const floats = new Float32Array(domainBytes.buffer);
-      const prior = new Map(input.previous?.bricks.map((brick, i) => [brick.key, i]));
-      bricks.forEach((brick, i) => {
-        signed.set([...brick.coord, brick.level], i * 16);
-        floats.set([...brick.bounds.min, 1], i * 16 + 4);
-        floats.set([...brick.bounds.max, 0], i * 16 + 8);
-        words[i * 16 + 12] = prior.get(brick.key) ?? 0xffffffff;
-        words[i * 16 + 13] = brick.ringIndex ?? i;
-      });
+      const prior = new Map<string, number>();
+      input.previous?.bricks.forEach((brick, i) => prior.set(brick.key, i));
+      // Element writes, no per-brick temporary arrays (8,640 bricks per rebuild).
+      for (let i = 0; i < bricks.length; i++) {
+        const brick = bricks[i]!;
+        const at = i * 16;
+        signed[at] = brick.coord[0];
+        signed[at + 1] = brick.coord[1];
+        signed[at + 2] = brick.coord[2];
+        signed[at + 3] = brick.level;
+        floats[at + 4] = brick.bounds.min[0];
+        floats[at + 5] = brick.bounds.min[1];
+        floats[at + 6] = brick.bounds.min[2];
+        floats[at + 7] = 1;
+        floats[at + 8] = brick.bounds.max[0];
+        floats[at + 9] = brick.bounds.max[1];
+        floats[at + 10] = brick.bounds.max[2];
+        floats[at + 11] = 0;
+        words[at + 12] = prior.get(brick.key) ?? 0xffffffff;
+        words[at + 13] = brick.ringIndex ?? i;
+      }
       const catalogData = new Uint8Array(catalogBytes);
       new Uint32Array(catalogData.buffer)[1] = pendingCapacity;
       new Uint32Array(catalogData.buffer)[2] = missing.length;
