@@ -22,6 +22,14 @@ interface StoredRevision {
 }
 
 /** Task -> bounded artifact store -> independent reader leases. No GPU owner. */
+/**
+ * Page reads in flight across every Model of this store. Each read holds one
+ * cooked range/decode task. A moved camera refills pages from hundreds of
+ * Models at once, one or two pages each, so this bound is the refill rate
+ * (4 capped it at ~350 pages/s); the shared cooked credit still bounds memory.
+ */
+const MAX_ACTIVE_PAGE_READS = 24;
+
 export class ReusableGeometryProducts {
   readonly #stored: StoredRevision[] = [];
   readonly #wake = new Set<() => void>();
@@ -113,6 +121,9 @@ export class ReusableGeometryProducts {
             descriptor: stored.descriptor,
             replayable: stored.source?.replayable,
             sceneAssetIndices: stored.sceneAssetIndices,
+            ...(stored.source?.pageLocality === undefined
+              ? {}
+              : { pageLocality: (pageId: number) => stored.source!.pageLocality!(pageId) }),
             async readPage(
               pageId: number,
               readSignal?: AbortSignal,
@@ -137,7 +148,7 @@ export class ReusableGeometryProducts {
                   if (owner.#done) throw owner.#failure ?? new Error("Geometry page was not materialized");
                   await owner.wait(readSignal);
                 }
-                while (owner.#activeReads >= 4) {
+                while (owner.#activeReads >= MAX_ACTIVE_PAGE_READS) {
                   check(readSignal);
                   await owner.wait(readSignal);
                 }
@@ -229,7 +240,7 @@ export class ReusableGeometryProducts {
               if (owner.#queuedReads >= 128) throw new RangeError("Model page batch queue capacity exceeded");
               owner.#queuedReads++;
               try {
-                while (owner.#activeReads >= 4) {
+                while (owner.#activeReads >= MAX_ACTIVE_PAGE_READS) {
                   check(combined);
                   await owner.wait(combined);
                 }

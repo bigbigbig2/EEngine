@@ -16,11 +16,24 @@ import {
   type AssetReleaseAttachment
 } from "../../../engine/src/assets.ts";
 import { geometryProductGpuBudgetEvidence } from "../../../engine/src/gpu/GeometryProductGpuBudget.ts";
+import { RangeIoTransport } from "../../../engine/src/assets/RangeIoTransport.ts";
 import { ExampleControls } from "../../shared/example-controls.ts";
 import { observeRendererControls } from "../../shared/renderer-control-observation.ts";
 import { ExampleFramePacing } from "../../shared/frame-pacing.ts";
 import { PANEL } from "./panel.ts";
 import { zorahLoadingStatus } from "./loading-state.ts";
+
+// ?rangeCache=opfs keeps fetched shard ranges in origin-private storage
+// (bounded, content-addressed shard paths only) so a later visit reads them
+// from the local SSD profile instead of the network/dev server.
+if (new URLSearchParams(location.search).get("rangeCache") === "opfs") {
+  RangeIoTransport.configure({ cache: "opfs", cacheMatch: "/__zorah/shards/", cacheBytes: 8 * 1024 ** 3 });
+}
+
+// ?assets=<origin> loads the release from a separate local asset server
+// (examples/lib/fast-asset-server.mjs) instead of this dev server.
+const assetsParam = new URLSearchParams(location.search).get("assets");
+const assetBase = assetsParam && /^https?:\/\//u.test(assetsParam) ? new URL(assetsParam).origin + "/" : location.href;
 
 const loader = new ExampleLoadingScreen({
   name: document.title,
@@ -157,6 +170,7 @@ function report() {
     geometryGpu: rendererReady && !closed ? geometryProductGpuBudgetEvidence(renderer!.device) : null,
     publication: renderer?.sourcePublicationEvidence(),
     streaming: renderer?.geometryStreamingEvidence(scene),
+    rangeIo: RangeIoTransport.shared()?.evidence() ?? null,
     refinement: renderer?.sceneRefinementEvidence(scene),
     resolution: renderer?.resolutionEvidence(),
     memory: rendererReady && !closed ? renderer?.memoryEvidence() : null,
@@ -178,7 +192,9 @@ function report() {
 function refresh(): void {
   if (closed || !source || failure) return;
   const world = renderer?.sourcePublicationEvidence()?.worlds[0];
-  const streaming = renderer?.geometryStreamingEvidence(scene);
+  // Polled every second, also while the camera moves: use the cheap status,
+  // not the complete evidence (which scans every resident page).
+  const streaming = renderer?.geometryStreamingStatus(scene);
   const refinement = renderer?.sceneRefinementEvidence(scene);
   if (refinement?.phase === "failed" || world?.error || streaming?.lastError) {
     fail(refinement?.error ?? world?.error ?? streaming?.lastError);
@@ -189,8 +205,8 @@ function refresh(): void {
       paused,
       attaching,
       pendingModels: world?.coarseCoverageKnown ? world.pendingModels : null,
-      pendingPages: streaming?.scheduler.pending ?? 0,
-      stagedPages: streaming?.scheduler.staged ?? 0,
+      pendingPages: streaming?.pending ?? 0,
+      stagedPages: streaming?.staged ?? 0,
       refinementPhase: refinement?.phase ?? null,
       error: null
     })
@@ -261,13 +277,13 @@ async function start(): Promise<void> {
   setPhase("读取场景目录");
   source = await loader.task("assets", "读取并核验完整场景目录", () =>
     loadAssetRelease(
-      new URL("/__zorah/release.json", location.href).href,
+      new URL("/__zorah/release.json", assetBase).href,
       abort.signal,
       (event) => {
         readBytes += event.bytes;
         ranges += event.ranges;
       },
-      { geometryMetadataBytes: budgets.loaderCpuMetadataBytes, locatorCacheBytes: 64 * MiB }
+      { geometryMetadataBytes: budgets.loaderCpuMetadataBytes, locatorCacheBytes: 64 * MiB, rangeConcurrency: 8 }
     )
   );
   await attachDirectory();

@@ -108,6 +108,7 @@ import {
   type AmbientOcclusionSettings
 } from "../ao/AmbientOcclusionSettings.js";
 import { prepareMaterialTextureProducts } from "../../assets/PcMaterialTextures.js";
+import { cookedAssetPreparation } from "../../assets/codec/CookedAssetPreparation.js";
 import { compileCanonicalMaterial, materialCoverageMode } from "../../material/CanonicalMaterial.js";
 import type { GraphicsMemoryEvidence, GraphicsOwnerCreationEvidence } from "../../gpu/GraphicsContext.js";
 import {
@@ -170,6 +171,63 @@ interface ViewFrameBatch {
   readonly environmentSnapshots: Map<Scene, ReturnType<Scene["physical_environment"]["snapshot"]>>;
   readonly devicePrepared: Set<object>;
 }
+
+/** Camera world matrix (16) then projection (16), kept per view for streaming. */
+const STREAMING_CAMERA_WORDS = 32;
+/**
+ * A streaming camera cut withdraws every pending current-view page request.
+ * Only a real discontinuity qualifies: a jump of more than this many world
+ * units or this much rotation within one frame, or a projection change.
+ * Ordinary walking/turning is "moving" and keeps its requests.
+ */
+const STREAMING_CUT_TRANSLATION = 5;
+const STREAMING_CUT_ROTATION = (30 * Math.PI) / 180;
+const STREAMING_CUT_PROJECTION = 0.05;
+
+/**
+ * Classifies this frame's camera against `previous` and writes the current
+ * world and projection matrices to `out` (which may alias `previous`).
+ */
+function streamingCameraState(
+  previous: Float32Array | undefined,
+  camera: PerspectiveCamera,
+  out: Float32Array
+): "stable" | "moving" | "cut" {
+  const world = camera.worldMatrix;
+  const projection = camera.projectionMatrix;
+  let state: "stable" | "moving" | "cut" = previous === undefined ? "cut" : "stable";
+  if (previous !== undefined) {
+    const moved = Math.hypot(world[12]! - previous[12]!, world[13]! - previous[13]!, world[14]! - previous[14]!);
+    // Angle between the camera's local Z axes (scale removed).
+    const a = Math.hypot(world[8]!, world[9]!, world[10]!);
+    const b = Math.hypot(previous[8]!, previous[9]!, previous[10]!);
+    const cosine = (world[8]! * previous[8]! + world[9]! * previous[9]! + world[10]! * previous[10]!) / Math.max(1e-12, a * b);
+    const turned = Math.acos(Math.max(-1, Math.min(1, cosine)));
+    let projected = 0;
+    let changed = false;
+    for (let i = 0; i < 16; i++) {
+      const before = previous[16 + i]!;
+      projected = Math.max(projected, Math.abs(projection[i]! - before) / Math.max(1, Math.abs(before)));
+      changed ||= world[i]! !== previous[i]!;
+    }
+    if (moved > STREAMING_CUT_TRANSLATION || turned > STREAMING_CUT_ROTATION || projected > STREAMING_CUT_PROJECTION) {
+      state = "cut";
+    } else if (changed || projected > 0) {
+      state = "moving";
+    }
+  }
+  out.set(world, 0);
+  out.set(projection, 16);
+  return state;
+}
+
+/** Main-thread page staging budget per completed frame, by streaming phase. */
+const STARTUP_STAGING_BUDGET_MS = 2;
+const MOVING_STAGING_BUDGET_MS = 3;
+const STABLE_STAGING_BUDGET_MS = 8;
+
+/** Coarse models admitted per streaming publication once the world draws. */
+const STREAMING_PUBLICATION_MODELS = 32;
 
 function createPackedHierarchyView(camera: PerspectiveCamera, viewportHeight: number): GeometryHierarchyView {
   const matrix = camera.worldMatrix;
@@ -1721,6 +1779,21 @@ export class Renderer {
     });
   }
 
+  /**
+   * Cheap streaming status for status lines and loading UIs: queued/staged
+   * pages of this world and the last terminal error. Unlike
+   * geometryStreamingEvidence it scans no residency, heap or page tables,
+   * so it is safe to poll while the camera moves.
+   */
+  geometryStreamingStatus(scene: Scene): Readonly<{ pending: number; staged: number; lastError: string | null }> | null {
+    const shared = this._modelResidency?.streaming;
+    if (!this._publications.has(scene) || !shared) {
+      return null;
+    }
+    const state = shared.refinementState(undefined, scene);
+    return Object.freeze({ pending: state.pending, staged: state.staged, lastError: shared.lastError });
+  }
+
   /** Explicit cold checkpoint; never scans resources in the render loop. Off returns null. */
   observeDevToolsResources(): number | null {
     if (!this.devtools.acceptsObservations || this._deviceLost || this._destroyed) {
@@ -2330,6 +2403,8 @@ export class Renderer {
     preflightResidentSurfaceLimits(device.limits);
     this._ownsDevice = options.device === undefined;
     this.device = device;
+    // Cooked Workers derive provoking aliases only while some device needs them.
+    cookedAssetPreparation().declareResidentDrawDevice(!device.features.has("primitive-index" as GPUFeatureName));
     this.context = context;
     this._adapterInfo = captureGpuAdapterIdentity(adapter.info);
     this._capabilities = Object.freeze({
@@ -3204,7 +3279,15 @@ export class Renderer {
         const admission = firstView ? new StartupViewAdmission(firstView.state.camera, 0) : undefined;
         this._budgetedStartupScenes.add(scene);
         if (!bootstrapPending || !needsPublication) {
-          const maxModels = runtime ? 8 : undefined;
+          // Each publication rebuilds per-world state over every admitted
+          // instance, so the batch count, not the model count, drives the
+          // main-thread cost of streaming a large world in.
+          const maxModels = runtime ? STREAMING_PUBLICATION_MODELS : undefined;
+          const focusMatrix = observations.find((entry) => entry.scene === scene)?.state.camera.worldMatrix;
+          if (publication && focusMatrix) {
+            const matrix = focusMatrix;
+            publication.streamingFocus = [matrix[12]!, matrix[13]!, matrix[14]!];
+          }
           const preload = runtime !== undefined || admission !== undefined;
           void this.prepareScene(scene, preload, true, admission, maxModels).catch((error) => {
             this._sceneRefinement.get(scene)?.fail(error);
@@ -3514,14 +3597,12 @@ export class Renderer {
     const streaming = this._modelResidency?.streaming;
     if (streaming) {
       const previous = this._streamingCameraMatrices.get(descriptor);
-      const current = Float32Array.from(camera.viewProjectionMatrix);
-      let delta = previous === undefined ? Infinity : 0;
-      if (previous)
-        for (let i = 0; i < 16; i++) delta = Math.max(delta, Math.abs(current[i]! - previous[i]!));
+      const current = previous ?? new Float32Array(STREAMING_CAMERA_WORDS);
+      const cameraState = streamingCameraState(previous, camera, current);
       this._streamingCameraMatrices.set(descriptor, current);
       streaming.updatePressure(
         {
-          cameraState: delta > 0.25 ? "cut" : delta > 1e-5 ? "moving" : "stable",
+          cameraState,
           frameTimeMs: this._budgetedStartupScenes.has(scene)
             ? Math.max(0, timeDeltaSeconds * 1000) : undefined
         },
@@ -3596,7 +3677,9 @@ export class Renderer {
         batch.devicePrepared.add(this.device);
       }
       const publishedGeometryPages =
-        streaming && !batch.devicePrepared.has(streaming) ? streaming.preparePublication(command) : 0;
+        streaming && !batch.devicePrepared.has(streaming)
+          ? streaming.preparePublication(command, performance.now(), frameIndex)
+          : 0;
       if (streaming) {
         batch.devicePrepared.add(streaming);
       }
@@ -4418,9 +4501,19 @@ export class Renderer {
             },
             () => undefined
           );
+          // The 2 ms startup staging budget lasts while coarse models are still
+          // publishing. Afterwards a world is streaming, not starting up: give
+          // page staging the frame headroom (less while the camera moves).
+          if ((this._publications.get(scene)?.pendingModels ?? 0) === 0) {
+            this._budgetedStartupScenes.delete(scene);
+          }
+          const stagingBudgetMs = this._budgetedStartupScenes.has(scene)
+            ? STARTUP_STAGING_BUDGET_MS
+            : streaming.cameraState === "moving"
+              ? MOVING_STAGING_BUDGET_MS
+              : STABLE_STAGING_BUDGET_MS;
           void streaming
-            .consumeAfterCompletion(frameIndex, command.gpuDone, undefined,
-              this._budgetedStartupScenes.has(scene) ? 2 : Infinity)
+            .consumeAfterCompletion(frameIndex, command.gpuDone, undefined, stagingBudgetMs)
             .then(() => {
               if (this.deviceEpoch !== feedbackEpoch || this._destroyed || this._deviceLost) return;
               if (

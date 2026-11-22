@@ -24,3 +24,46 @@ export async function mapOfflineWork(items, concurrency, build, signal) {
   combined.throwIfAborted();
   return results;
 }
+
+/**
+ * FIFO admission for one shared resource (for example source-file reads),
+ * independent of compute and memory admission. run(work, signal) waits for a
+ * slot, runs work and always releases the slot; a waiter whose signal aborts
+ * leaves the queue without taking one.
+ */
+export function createOfflineGate(limit) {
+  if (!Number.isInteger(limit) || limit < 1) throw new Error("Invalid offline gate limit");
+  let active = 0;
+  const waiting = [];
+  const release = () => {
+    active--;
+    const next = waiting.shift();
+    if (next) next();
+  };
+  return {
+    async run(work, signal) {
+      signal?.throwIfAborted();
+      if (active >= limit) {
+        await new Promise((resolve, reject) => {
+          const admit = () => {
+            signal?.removeEventListener("abort", cancel);
+            resolve();
+          };
+          const cancel = () => {
+            const index = waiting.indexOf(admit);
+            if (index >= 0) waiting.splice(index, 1);
+            reject(signal.reason);
+          };
+          waiting.push(admit);
+          signal?.addEventListener("abort", cancel, { once: true });
+        });
+      }
+      active++;
+      try {
+        return await work();
+      } finally {
+        release();
+      }
+    }
+  };
+}

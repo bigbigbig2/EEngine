@@ -46,6 +46,10 @@ function renderEnvelope(asset: GeometryTraversalAsset): Float64Array {
   return box;
 }
 
+/** Union of every LOD's render bounds of one asset, in asset-local space:
+ * min xyz then max xyz. Cached per descriptor. */
+export const geometryTraversalRenderEnvelope = renderEnvelope;
+
 export interface GeometryFrustumCertificate {
   readonly nodes: ReadonlyMap<number, readonly [number, number]>;
   readonly revision?: number;

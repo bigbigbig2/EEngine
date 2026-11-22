@@ -25,12 +25,16 @@ export class CookedAssetCredit {
   readonly #queues: { first?: Waiter; last?: Waiter }[] = [{}, {}, {}];
   #waiting = 0;
 
-  constructor(readonly limits: Charge, private readonly reclaim?: () => void) {}
+  /** `reclaim(bytes)` frees optional caches charged to `total`: at least `bytes` if it can. */
+  constructor(readonly limits: Charge, private readonly reclaim?: (bytes: number) => void) {}
 
   /** Optional immutable caches only. A refused reservation cannot wait while
    * holding a completed task's result; that cache must simply be discarded. */
   tryAcquireTotal(bytes: number): (() => void) | undefined {
-    if (!Number.isSafeInteger(bytes) || bytes < 0 || this.#waiting || this.#used.total + bytes > this.limits.total) {
+    // A cache may use `total` only while the oldest waiter still fits beside it;
+    // a waiter short on encoded/ready bytes is not helped by refusing a cache.
+    const reserve = this.#head()?.charge.total ?? 0;
+    if (!Number.isSafeInteger(bytes) || bytes < 0 || this.#used.total + bytes + reserve > this.limits.total) {
       return undefined;
     }
     this.#used.total += bytes;
@@ -53,7 +57,9 @@ export class CookedAssetCredit {
     if (!Number.isInteger(priority) || priority < 0 || priority > 2)
       return Promise.reject(new RangeError("Cooked credit urgency must be 0..2"));
     signal.throwIfAborted();
-    if (this.#used.total + charge.total > this.limits.total) this.reclaim?.();
+    if (this.#used.total + charge.total > this.limits.total) {
+      this.reclaim?.(this.#used.total + charge.total - this.limits.total);
+    }
     return new Promise((resolve, reject) => {
       const queue = this.#queues[priority]!;
       const waiter: Waiter = {
@@ -84,6 +90,16 @@ export class CookedAssetCredit {
 
   evidence() {
     return { used: { ...this.#used }, peak: { ...this.#peak }, waiting: this.#waiting };
+  }
+
+  /** `total` bytes the oldest waiter still lacks; 0 when it waits only on encoded/ready. */
+  totalShortfall(): number {
+    const head = this.#head();
+    return head ? Math.max(0, this.#used.total + head.charge.total - this.limits.total) : 0;
+  }
+
+  #head(): Waiter | undefined {
+    return this.#waiting > 0 ? this.#queues.find((queue) => queue.first !== undefined)?.first : undefined;
   }
 
   #pump(): void {

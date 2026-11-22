@@ -189,9 +189,17 @@ ImportedSceneV4 ImportGltfPlacements(const std::string& path);
 /** Between-task trim; no accessor may hold a view while this runs. */
 void TrimGltfSourceSession(const std::string& path);
 ImportedSceneV4 ImportGltfCanonical(const std::string& path, GltfImportSelection selection = {});
+
+/** How a cook runs; never part of the recipe or of any output byte. */
+struct GeometryCookExecutionV4 {
+    /** Upper bound on threads for independent per-group work inside one asset. */
+    std::uint32_t threads = 1u;
+};
+
 CookedAssetV4 CookGeometryAssetV4(
     const CanonicalGeometryAsset& source,
     const GeometryCookRecipeV4& recipe,
-    CookEvidenceV4& evidence);
+    CookEvidenceV4& evidence,
+    const GeometryCookExecutionV4& execution = {});
 
 }  // namespace eengine::asset

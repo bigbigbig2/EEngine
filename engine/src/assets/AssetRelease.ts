@@ -1,5 +1,5 @@
 import { imageTextureHash, checkedImageHash } from "./ImageTextureProduct.js";
-import { HttpRangeReadablePackV6 } from "./OegPackV6.js";
+import { HttpRangeReadablePackV6, rangeFetchPriority } from "./OegPackV6.js";
 import { productBytes } from "./MaterialProduct.js";
 import { imageRanges } from "./codec/ImageTextureDelivery.js";
 import { CookedAssetCredit } from "./codec/CookedAssetCredit.js";
@@ -202,6 +202,19 @@ export class AssetRelease {
       throw new Error("Release dependency blob is missing");
     }
     return Object.freeze({ ...location, uri: new URL(location.uri, this.url).href });
+  }
+
+  /**
+   * Synchronous blob placement when its locator page is already cached, or a
+   * startup location. Never fetches; undefined means not known yet.
+   */
+  peekLocation(id: string): ReleaseBlobLocation | undefined {
+    const startup = this.#startupLocations.get(id);
+    if (startup) {
+      return startup;
+    }
+    const location = this.#pages.get(id.slice(0, 2))?.get(id);
+    return location ? Object.freeze({ ...location, uri: new URL(location.uri, this.url).href }) : undefined;
   }
 
   async location(id: string, signal?: AbortSignal): Promise<ReleaseBlobLocation> {
@@ -471,7 +484,7 @@ export class AssetRelease {
   readonly readRange: AssetRangeRead = (url, offset, bytes, signal, priority) =>
     this.#scheduler
       ? this.#scheduler.read(url, offset, bytes, signal, priority)
-      : new HttpRangeReadablePackV6(url).read(offset, bytes, signal);
+      : new HttpRangeReadablePackV6(url).read(offset, bytes, signal, rangeFetchPriority(priority));
 
   async startupIndexBytes(signal?: AbortSignal): Promise<Uint8Array<ArrayBuffer>> {
     const entry = this.root.startup;

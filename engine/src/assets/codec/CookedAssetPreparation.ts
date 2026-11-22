@@ -24,6 +24,7 @@ import {
   type CookedGeometryRegistration,
   type CookedTaskHeader,
 } from "./CookedAssetProtocol.js";
+import type { GeometryForwardedIndices } from "../geometry-product/GeometryForwardedIndices.js";
 import type { CookedGeometryBatch, CookedGeometryBatchResult } from "./CookedAssetProtocol.js";
 import { loadAssetBatch } from "../AssetLoadBatch.js";
 import {
@@ -65,11 +66,79 @@ export interface ImagePageDelivery {
   failed(id: number, error: unknown): void;
 }
 import type { AssetAccessObserver, AssetAccessEvent } from "../AssetRelease.js";
-import { HttpRangeReadablePackV6 } from "../OegPackV6.js";
+import { HttpRangeReadablePackV6, rangeFetchPriority } from "../OegPackV6.js";
 import type { AssetRangeRead } from "../AssetRangeScheduler.js";
 import type { ReleaseStartupTask, ReleaseStartupResult } from "../ReleaseStartup.js";
 
 const MiB = 1024 * 1024;
+/** Default in-flight encoded input and decoded-but-unconsumed output credit. */
+const DEFAULT_ENCODED_CREDIT = 48 * MiB;
+const DEFAULT_READY_CREDIT = 192 * MiB;
+/** Gather window for cross-Model geometry range planning (ms). */
+const GEOMETRY_GATHER_MS = 3;
+/**
+ * One coalesced geometry range request: its largest extent and the largest
+ * hole between two useful spans inside it. A refill after a camera move reads
+ * thousands of ~180 KiB pages from a few hundred 16 MiB shards; per-request
+ * browser overhead, not bandwidth, bounded it.
+ */
+const GEOMETRY_ENVELOPE_MAX_BYTES = 4 * MiB;
+// With 1 MiB holes and overfetch up to the useful bytes, a close-up fetched
+// 23% more than it used while the browser transport (~160 MiB/s) was the bound.
+const GEOMETRY_ENVELOPE_MAX_GAP_BYTES = 64 * 1024;
+/** Hole bytes allowed per useful byte inside one envelope. */
+const GEOMETRY_ENVELOPE_MAX_OVERFETCH = 0.125;
+/** One decode Worker task (the Worker protocol accepts at most 16 tasks). */
+const GEOMETRY_WORKER_BATCH_TASKS = 16;
+const GEOMETRY_WORKER_BATCH_BYTES = 8 * MiB;
+
+type GeometryInit = CookedGeometryRegistration["init"];
+
+interface GeometryFrontierEntry {
+  readonly task: CookedAssetTask;
+  readonly bytes: number;
+  readonly registration?: { key: string; value: CookedGeometryRegistration; bytes: number };
+  readonly priority: 0 | 1 | 2;
+  readonly signal: AbortSignal;
+  readonly resolve: (result: CookedAssetResult) => void;
+  readonly reject: (error: unknown) => void;
+}
+
+/** One encoded byte span a geometry task needs. */
+interface GeometryFrontierItem {
+  readonly entry: number;
+  readonly uri: string;
+  readonly offset: string;
+  readonly bytes: number;
+  readonly init: GeometryInit;
+}
+
+/** A coalesced range fetch shared by every item inside [start, end). */
+interface GeometryEnvelope {
+  readonly uri: string;
+  readonly start: bigint;
+  readonly end: bigint;
+  readonly init: GeometryInit;
+  readonly read: AssetRangeRead | undefined;
+  readonly abort: AbortController;
+  /** Decode tasks that take slices; 1 lets that task take the payload whole. */
+  consumers: number;
+  settled: boolean;
+  promise: Promise<Uint8Array<ArrayBuffer>>;
+  addUser(signal: AbortSignal): void;
+}
+
+/** Equal own fields share a transport; opaque bodies/options require identity. */
+function sameGeometryInit(left: GeometryInit, right: GeometryInit): boolean {
+  if (left === right) {
+    return true;
+  }
+  const keys = Object.keys(right) as (keyof GeometryInit)[];
+  return (
+    Object.keys(left).length === keys.length &&
+    keys.every((key) => Object.hasOwn(left, key) && Object.is(left[key], right[key]))
+  );
+}
 interface ImageDirectoryRegistration {
   readonly cacheIdentity: number;
   readonly directory: ImageTextureDirectory;
@@ -118,6 +187,8 @@ export class CookedAssetPreparation {
   #encodedBytes = 0;
   #ioMs = 0;
   #busyMs = 0;
+  /** Undefined until a renderer declares its device: the provoking variant serves all. */
+  #provokingRequired: boolean | undefined;
   #ranges = 0;
   #geometryFetchedBytes = 0;
   #geometryHttpRanges = 0;
@@ -173,16 +244,20 @@ export class CookedAssetPreparation {
       maxEncodedBytes?: number;
     } = {},
   ) {
-    // HTTP and decode are independent stages. Eight transport lanes use an
-    // HTTP/2 range window while encoded/ready byte credit still bounds prefetch.
-    const maxRanges = options.maxConcurrentRanges ?? 8;
+    // HTTP and decode are independent stages. Range lanes overlap per-request
+    // latency; encoded/ready byte credit still bounds prefetch memory. A moved
+    // camera refills thousands of one-page reads across hundreds of Products,
+    // which saturated 16 lanes, 16 MiB encoded and 64 MiB ready together.
+    const maxRanges = options.maxConcurrentRanges ?? 64;
     const maxWorkers =
-      options.maxWorkers ?? Math.max(1, Math.min(4, (globalThis.navigator?.hardwareConcurrency ?? 3) - 2));
-    if (!Number.isSafeInteger(maxWorkers) || maxWorkers < 1 || maxWorkers > 8) {
-      throw new RangeError("Cooked Worker count must be in 1..8");
+      // A geometry task holds its Worker through its own range fetch, so with
+      // fast decode the pool is fetch-latency bound: more slots, more overlap.
+      options.maxWorkers ?? Math.max(1, Math.min(12, (globalThis.navigator?.hardwareConcurrency ?? 3) - 2));
+    if (!Number.isSafeInteger(maxWorkers) || maxWorkers < 1 || maxWorkers > 16) {
+      throw new RangeError("Cooked Worker count must be in 1..16");
     }
-    if (!Number.isSafeInteger(maxRanges) || maxRanges < 1 || maxRanges > 16) {
-      throw new RangeError("Cooked range concurrency must be in 1..16");
+    if (!Number.isSafeInteger(maxRanges) || maxRanges < 1 || maxRanges > 64) {
+      throw new RangeError("Cooked range concurrency must be in 1..64");
     }
     this.#maxConcurrentRanges = maxRanges;
     this.#io = new CookedAssetCredit({ total: maxRanges, encoded: 0, ready: 0 });
@@ -193,11 +268,11 @@ export class CookedAssetPreparation {
     this.#decoderReservedBytes = decoderCapacity;
     const taskBytes = temporaryBytes - decoderCapacity;
     if (
-      !Number.isSafeInteger(options.maxEncodedBytes ?? 16 * MiB) ||
-      (options.maxEncodedBytes ?? 16 * MiB) < 1 ||
-      (options.maxEncodedBytes ?? 16 * MiB) > 16 * MiB
+      !Number.isSafeInteger(options.maxEncodedBytes ?? DEFAULT_ENCODED_CREDIT) ||
+      (options.maxEncodedBytes ?? DEFAULT_ENCODED_CREDIT) < 1 ||
+      (options.maxEncodedBytes ?? DEFAULT_ENCODED_CREDIT) > 64 * MiB
     ) {
-      throw new RangeError("Cooked encoded input credit must be in 1..16 MiB");
+      throw new RangeError("Cooked encoded input credit must be in 1..64 MiB");
     }
     if (!Number.isSafeInteger(temporaryBytes) || taskBytes < 4 * MiB) {
       throw new RangeError(
@@ -207,17 +282,19 @@ export class CookedAssetPreparation {
     this.#credit = new CookedAssetCredit(
       {
         total: taskBytes,
-        encoded: options.maxEncodedBytes ?? 16 * MiB,
-        ready: 64 * MiB,
+        encoded: options.maxEncodedBytes ?? DEFAULT_ENCODED_CREDIT,
+        ready: DEFAULT_READY_CREDIT,
       },
-      () => this.#pool.releaseIdleRegistrations(),
+      (bytes) => this.#pool.releaseIdleRegistrations(bytes),
     );
     this.#pool = new AssetWorkerPool({
       maxWorkers,
       maxInFlightEstimatedBytes: taskBytes,
       maxRegistrationBytes: Math.min(64 * MiB, Math.floor(taskBytes / maxWorkers / 2)),
+      // Geometry batches queue one deep per Worker (the Worker runs them in order).
+      pipelineDepth: 2,
       retainRegistration: (bytes) => this.#credit.tryAcquireTotal(bytes),
-      registrationPressure: () => this.#credit.evidence().waiting > 0,
+      registrationShortfall: () => this.#credit.totalShortfall(),
       acceptRegistrations: (result) => {
         const batch = result as CookedGeometryBatchResult;
         return batch.kind === "geometry-batch" && batch.results.every((entry) => entry.ok);
@@ -272,6 +349,14 @@ export class CookedAssetPreparation {
           return new Worker(new URL("./workers/cooked-asset-worker.js", import.meta.url), { type: "module" });
         }),
     });
+  }
+
+  /**
+   * A renderer declares whether its device needs provoking topology (no
+   * primitive-index). Once any device needs it, Workers keep deriving it.
+   */
+  declareResidentDrawDevice(provoking: boolean): void {
+    this.#provokingRequired = (this.#provokingRequired ?? false) || provoking;
   }
 
   /** Parse/verify packed metadata and derive all shared CPU directories off the
@@ -1291,6 +1376,9 @@ export class CookedAssetPreparation {
       ranges: this.#ranges,
       geometryFetchedBytes: this.#geometryFetchedBytes,
       geometryHttpRanges: this.#geometryHttpRanges,
+      geometryLogicalRanges: this.#geometryLogicalRanges,
+      geometryLogicalBytes: this.#geometryLogicalBytes,
+      geometryEnvelopeJoins: this.#geometryEnvelopeJoins,
       sessions: this.#sessions.size,
       credit: this.#credit.evidence(),
       imageDirectoryBytes: this.#imageDirectoryBytes,
@@ -1332,16 +1420,22 @@ export class CookedAssetPreparation {
     this.#assertSession(session);
     return { version: COOKED_GEOMETRY_PROTOCOL_VERSION, session, epoch: 1, task: ++this.#task };
   }
-  readonly #geometryFrontier: {
-    task: CookedAssetTask;
-    bytes: number;
-    registration?: { key: string; value: CookedGeometryRegistration; bytes: number };
-    priority: 0 | 1 | 2;
-    signal: AbortSignal;
-    resolve: (result: CookedAssetResult) => void;
-    reject: (error: unknown) => void;
-  }[] = [];
+  /**
+   * Geometry decode requests waiting for the next gathered flush. Entries from
+   * every session (one per Model revision) are planned together, so pages of
+   * different Models that sit near each other in one shard file share a single
+   * coalesced range request. Worker batches are formed after transport planning.
+   */
+  readonly #geometryFrontier: GeometryFrontierEntry[] = [];
   #geometryScheduled = false;
+  /** In-flight coalesced range fetches by uri, so a later flush can join one. */
+  readonly #geometryEnvelopes = new Map<string, GeometryEnvelope[]>();
+  /** Physical items requested by geometry tasks, before coalescing. */
+  #geometryLogicalRanges = 0;
+  /** Useful bytes requested (before envelope coalescing and joins). */
+  #geometryLogicalBytes = 0;
+  /** Items served by an envelope that an earlier flush had already started. */
+  #geometryEnvelopeJoins = 0;
 
   #geometryTask(
     task: CookedAssetTask,
@@ -1370,210 +1464,405 @@ export class CookedAssetPreparation {
       });
       if (!this.#geometryScheduled) {
         this.#geometryScheduled = true;
-        setTimeout(() => {
-          void this.#flushGeometry();
-        }, 0);
+        // A short gather window lets reads issued by other Models in the same
+        // scheduler wave (and admitted by credit a moment later) join this plan.
+        setTimeout(() => this.#flushGeometry(), GEOMETRY_GATHER_MS);
       }
     });
   }
 
-  async #flushGeometry(): Promise<void> {
+  #flushGeometry(): void {
     this.#geometryScheduled = false;
-    const pending = this.#geometryFrontier.splice(0).sort((a, b) => a.priority - b.priority);
-    while (pending.length) {
-      const first = pending.shift()!;
-      const batch = [first];
-      let bytes = first.bytes;
-      while (
-        pending.length &&
-        batch.length < 16 &&
-        pending[0]!.priority === first.priority &&
-        this.#rangeReaders.get(pending[0]!.task.session) === this.#rangeReaders.get(first.task.session) &&
-        bytes + pending[0]!.bytes <= 8 * MiB
-      ) {
-        const next = pending.shift()!;
-        batch.push(next);
-        bytes += next.bytes;
+    const pending: GeometryFrontierEntry[] = [];
+    for (const entry of this.#geometryFrontier.splice(0)) {
+      if (entry.signal.aborted) {
+        entry.reject(entry.signal.reason);
+      } else {
+        pending.push(entry);
       }
-      // Independent source cancellation withdraws only its waiter. The physical
-      // envelope is cancelled when its last live consumer disappears.
-      const abort = new AbortController();
-      const check = () => {
-        if (batch.every((entry) => entry.signal.aborted)) abort.abort(first.signal.reason);
-      };
-      for (const entry of batch) entry.signal.addEventListener("abort", check, { once: true });
-      check();
-      const work = async () => {
-        const items: {
-          id: number;
-          uri: string;
-          offset: string;
-          bytes: number;
-          objectBytes: string;
-          priority: number;
-          init: CookedGeometryRegistration["init"];
-        }[] = [];
-        const keys: string[] = [];
-        const add = (
-          uri: string,
-          offset: string,
-          bytes: number,
-          init: CookedGeometryRegistration["init"],
-        ) => {
-          keys.push(`${uri}/${offset}/${bytes}`);
-          items.push({
-            id: items.length,
-            uri,
-            offset,
-            bytes,
-            objectBytes: uri,
-            priority: first.priority,
-            init,
-          });
-        };
-        for (const entry of batch) {
-          const init = entry.registration!.value.init;
-          if (entry.task.span.locations) {
-            for (const location of entry.task.span.locations) {
-              if (location.queryUrl) {
-                add(location.url, location.offset, location.geometryBytes!, init);
-                add(location.queryUrl, location.queryOffset!, location.bytes - location.geometryBytes!, init);
-              } else {
-                add(location.url, location.offset, location.bytes, init);
-              }
-            }
-          } else {
-            if (!entry.registration)
-              throw new Error("Geometry IO requires its immutable source registration");
-            add(entry.registration.value.url, String(entry.task.span.offset), entry.task.span.bytes, init);
-          }
+    }
+    // One lane per urgency class and transport. Coalescing never mixes urgency:
+    // a current-view miss must not wait behind a predictive envelope.
+    const lanes: { priority: 0 | 1 | 2; read: AssetRangeRead | undefined; entries: GeometryFrontierEntry[] }[] = [];
+    for (const entry of pending) {
+      const read = this.#rangeReaders.get(entry.task.session);
+      let lane = lanes.find((candidate) => candidate.priority === entry.priority && candidate.read === read);
+      if (!lane) {
+        lane = { priority: entry.priority, read, entries: [] };
+        lanes.push(lane);
+      }
+      lane.entries.push(entry);
+    }
+    lanes.sort((a, b) => a.priority - b.priority);
+    for (const lane of lanes) {
+      try {
+        this.#dispatchGeometryLane(lane.entries, lane.read, lane.priority);
+      } catch (error) {
+        for (const entry of lane.entries) {
+          entry.reject(error);
         }
-        const byInit = new Map<CookedGeometryRegistration["init"], typeof items>();
-        for (const item of items) {
-          // Separate sources commonly hold distinct empty RequestInit objects.
-          // Compare every own field; opaque bodies/options still require
-          // reference equality. Never merge different request semantics.
-          const initKeys = Object.keys(item.init) as (keyof typeof item.init)[];
-          const matching = [...byInit.keys()].find(
-            (init) =>
-              Object.keys(init).length === initKeys.length &&
-              initKeys.every((key) => Object.hasOwn(init, key) && Object.is(init[key], item.init[key])),
-          );
-          const init = matching ?? item.init;
-          let group = byInit.get(init);
-          if (!group) byInit.set(init, (group = []));
-          group.push(item);
-        }
-        const located = batch.every((entry) => entry.task.span.locations !== undefined);
-        const ranges = [...byInit].flatMap(([init, group]) =>
-          imageRanges(group, {
-            maxBytes: 8 * MiB,
-            maxGapBytes: 64 * 1024,
-            maxOverfetchRatio: located ? 0.125 : 0,
-          }).map((range) => ({ ...range, init })),
-        );
-        const logicalBytes = items.reduce((sum, item) => sum + item.bytes, 0);
-        if (
-          ranges.reduce((sum, range) => sum + range.fetchedBytes, 0) >
-          Math.ceil(logicalBytes * (located ? 1.125 : 1))
-        ) {
-          throw new RangeError("Geometry physical ranges exceed admitted encoded credit");
-        }
-        const inputs: { key: string; bytes: Uint8Array<ArrayBuffer> }[] = [];
-        const transfer = new Set<ArrayBuffer>();
-        const inputKeys = new Set<string>();
-        // Fetching holds IO credit, not a Worker. Encoded/result byte credit
-        // remains with readGeometry through decode, verification and import.
-        await loadAssetBatch(
-          ranges,
-          this.#maxConcurrentRanges,
-          abort.signal,
-          async (range, _index, signal) => {
-            const releaseIo = await this.#io.acquire(
-              { total: 1, encoded: 0, ready: 0 },
-              first.priority,
-              signal,
-            );
-            try {
-              const at = performance.now();
-              const read = this.#rangeReaders.get(first.task.session);
-              const payload = new Uint8Array(
-                read ? await read(range.uri, BigInt(range.start), range.fetchedBytes, signal, first.priority) :
-                await new HttpRangeReadablePackV6(range.uri, range.init).read(
-                  BigInt(range.start),
-                  range.fetchedBytes,
-                  signal,
-                ),
-              );
-              this.#ioMs += performance.now() - at;
-              this.#geometryFetchedBytes += payload.byteLength;
-              this.#geometryHttpRanges++;
-              transfer.add(payload.buffer);
-              for (const id of range.items) {
-                if (inputKeys.has(keys[id]!)) continue;
-                inputKeys.add(keys[id]!);
-                const item = items[id]!;
-                const offset = Number(BigInt(item.offset) - BigInt(range.start));
-                inputs.push({ key: keys[id]!, bytes: payload.subarray(offset, offset + item.bytes) });
-              }
-            } finally {
-              releaseIo();
-            }
-          },
-        );
-        const result = await this.#pool.submit<CookedGeometryBatch, CookedGeometryBatchResult>({
-          request: {
-            version: COOKED_GEOMETRY_PROTOCOL_VERSION,
-            kind: "geometry-batch",
-            tasks: batch.map((entry) => entry.task),
-            inputs,
-          },
-          registrations: [
-            ...new Map(
-              batch.flatMap((entry) => {
-                if (!entry.registration) return [];
-                const { key, bytes, value } = entry.registration;
-                return [
-                  [
-                    key,
-                    {
-                      key,
-                      bytes,
-                      value: {
-                        descriptor: value.descriptor,
-                        url: value.url,
-                        init: value.init,
-                        verifyPageSha256: value.verifyPageSha256,
-                      },
-                    },
-                  ] as const,
-                ];
-              }),
-            ).values(),
-          ],
-          transfer: [...transfer],
-          estimatedPeakBytes: bytes,
-          priority: first.priority,
-          signal: abort.signal,
-        });
-        if (result.kind !== "geometry-batch" || result.results.length !== batch.length) {
-          throw new Error("Geometry batch receipt domain mismatch");
-        }
-        for (let i = 0; i < batch.length; i++) {
-          const entry = batch[i]!;
-          if (entry.signal.aborted) entry.reject(entry.signal.reason);
-          else entry.resolve(result.results[i]!);
-        }
-      };
-      void work()
-        .catch((error) => {
-          for (const entry of batch) entry.reject(error);
-        })
-        .finally(() => {
-          for (const entry of batch) entry.signal.removeEventListener("abort", check);
-        });
+      }
     }
   }
+
+  #dispatchGeometryLane(
+    entries: readonly GeometryFrontierEntry[],
+    read: AssetRangeRead | undefined,
+    priority: 0 | 1 | 2,
+  ): void {
+    // 1. Physical items: every encoded byte span a task needs.
+    const items: GeometryFrontierItem[] = [];
+    const entryItems: number[][] = entries.map(() => []);
+    const add = (entry: number, uri: string, offset: string, bytes: number, init: GeometryInit) => {
+      entryItems[entry]!.push(items.length);
+      items.push({ entry, uri, offset, bytes, init });
+    };
+    for (let index = 0; index < entries.length; index++) {
+      const entry = entries[index]!;
+      if (!entry.registration) {
+        throw new Error("Geometry IO requires its immutable source registration");
+      }
+      const init = entry.registration.value.init;
+      if (entry.task.span.locations) {
+        for (const location of entry.task.span.locations) {
+          if (location.queryUrl) {
+            add(index, location.url, location.offset, location.geometryBytes!, init);
+            add(index, location.queryUrl, location.queryOffset!, location.bytes - location.geometryBytes!, init);
+          } else {
+            add(index, location.url, location.offset, location.bytes, init);
+          }
+        }
+      } else {
+        add(index, entry.registration.value.url, String(entry.task.span.offset), entry.task.span.bytes, init);
+      }
+    }
+    this.#geometryLogicalRanges += items.length;
+    for (const item of items) {
+      this.#geometryLogicalBytes += item.bytes;
+    }
+
+    // 2. Transport plan across all Models of this lane: join a still-running
+    //    envelope when one already covers an item, otherwise coalesce new ones.
+    const envelopeOf = new Array<GeometryEnvelope>(items.length);
+    const byInit: { init: GeometryInit; ids: number[] }[] = [];
+    for (let id = 0; id < items.length; id++) {
+      const item = items[id]!;
+      const joined = this.#joinGeometryEnvelope(item, read);
+      if (joined) {
+        envelopeOf[id] = joined;
+        this.#geometryEnvelopeJoins++;
+        continue;
+      }
+      // Separate sources commonly hold distinct empty RequestInit objects;
+      // equal fields share a transport, opaque values require identity.
+      let group = byInit.find((candidate) => sameGeometryInit(candidate.init, item.init));
+      if (!group) {
+        group = { init: item.init, ids: [] };
+        byInit.push(group);
+      }
+      group.ids.push(id);
+    }
+    for (const group of byInit) {
+      const ranges = imageRanges(
+        group.ids.map((id, index) => ({
+          id: index,
+          uri: items[id]!.uri,
+          offset: items[id]!.offset,
+          bytes: items[id]!.bytes,
+          objectBytes: items[id]!.uri,
+          priority,
+        })),
+        {
+          maxBytes: GEOMETRY_ENVELOPE_MAX_BYTES,
+          maxGapBytes: GEOMETRY_ENVELOPE_MAX_GAP_BYTES,
+          maxOverfetchRatio: GEOMETRY_ENVELOPE_MAX_OVERFETCH,
+        },
+      );
+      for (const range of ranges) {
+        const envelope = this.#openGeometryEnvelope(range.uri, BigInt(range.start), BigInt(range.end), group.init, read, priority);
+        for (const index of range.items) {
+          envelopeOf[group.ids[index]!] = envelope;
+        }
+      }
+    }
+    // Every envelope stays alive while any consuming task is live.
+    for (let index = 0; index < entries.length; index++) {
+      const signal = entries[index]!.signal;
+      const seen = new Set<GeometryEnvelope>();
+      for (const id of entryItems[index]!) {
+        const envelope = envelopeOf[id]!;
+        if (!seen.has(envelope)) {
+          seen.add(envelope);
+          envelope.addUser(signal);
+        }
+      }
+    }
+
+    // 3. Worker batches follow transport locality, so one decode task mostly
+    //    consumes one or two envelopes.
+    const order = entries.map((_, index) => index);
+    const anchor = (index: number) => envelopeOf[entryItems[index]![0]!]!;
+    order.sort((a, b) => {
+      const left = anchor(a);
+      const right = anchor(b);
+      return left.uri < right.uri ? -1 : left.uri > right.uri ? 1 : left.start < right.start ? -1 : left.start > right.start ? 1 : a - b;
+    });
+    const batches: number[][] = [];
+    let current: number[] = [];
+    let currentBytes = 0;
+    for (const index of order) {
+      const bytes = entries[index]!.bytes;
+      if (current.length && (current.length >= GEOMETRY_WORKER_BATCH_TASKS || currentBytes + bytes > GEOMETRY_WORKER_BATCH_BYTES)) {
+        batches.push(current);
+        current = [];
+        currentBytes = 0;
+      }
+      current.push(index);
+      currentBytes += bytes;
+    }
+    if (current.length) {
+      batches.push(current);
+    }
+    // A payload shared by several decode tasks is copied per item; a payload
+    // used by one task is transferred whole.
+    for (const batch of batches) {
+      const used = new Set<GeometryEnvelope>();
+      for (const index of batch) {
+        for (const id of entryItems[index]!) {
+          used.add(envelopeOf[id]!);
+        }
+      }
+      for (const envelope of used) {
+        envelope.consumers++;
+      }
+    }
+    for (const batch of batches) {
+      void this.#runGeometryBatch(
+        batch.map((index) => entries[index]!),
+        batch.map((index) => entryItems[index]!.map((id) => ({ item: items[id]!, envelope: envelopeOf[id]! }))),
+        priority,
+      );
+    }
+  }
+
+  #joinGeometryEnvelope(item: GeometryFrontierItem, read: AssetRangeRead | undefined): GeometryEnvelope | undefined {
+    const start = BigInt(item.offset);
+    const end = start + BigInt(item.bytes);
+    for (const envelope of this.#geometryEnvelopes.get(item.uri) ?? []) {
+      if (
+        !envelope.settled &&
+        !envelope.abort.signal.aborted &&
+        envelope.read === read &&
+        envelope.start <= start &&
+        end <= envelope.end &&
+        sameGeometryInit(envelope.init, item.init)
+      ) {
+        return envelope;
+      }
+    }
+    return undefined;
+  }
+
+  #openGeometryEnvelope(
+    uri: string,
+    start: bigint,
+    end: bigint,
+    init: GeometryInit,
+    read: AssetRangeRead | undefined,
+    priority: 0 | 1 | 2,
+  ): GeometryEnvelope {
+    const abort = new AbortController();
+    const users = new Set<AbortSignal>();
+    const check = () => {
+      for (const signal of users) {
+        if (!signal.aborted) {
+          return;
+        }
+      }
+      abort.abort(new DOMException("Every geometry range consumer was cancelled", "AbortError"));
+    };
+    const envelope: GeometryEnvelope = {
+      uri,
+      start,
+      end,
+      init,
+      read,
+      abort,
+      consumers: 0,
+      settled: false,
+      promise: undefined!,
+      addUser: (signal) => {
+        if (users.has(signal)) {
+          return;
+        }
+        users.add(signal);
+        signal.addEventListener("abort", check, { once: true });
+        if (signal.aborted) {
+          check();
+        }
+      },
+    };
+    const bytes = Number(end - start);
+    envelope.promise = (async () => {
+      // Let the synchronous planning register every user before IO starts.
+      await Promise.resolve();
+      const releaseIo = await this.#io.acquire({ total: 1, encoded: 0, ready: 0 }, priority, abort.signal);
+      try {
+        const at = performance.now();
+        const payload = new Uint8Array(
+          read
+            ? await read(uri, start, bytes, abort.signal, priority)
+            : await new HttpRangeReadablePackV6(uri, init).read(start, bytes, abort.signal, rangeFetchPriority(priority)),
+        );
+        if (payload.byteLength !== bytes) {
+          throw new Error("Coalesced geometry range returned a mismatched extent");
+        }
+        this.#ioMs += performance.now() - at;
+        this.#geometryFetchedBytes += payload.byteLength;
+        this.#geometryHttpRanges++;
+        return payload;
+      } finally {
+        releaseIo();
+      }
+    })();
+    const list = this.#geometryEnvelopes.get(uri) ?? [];
+    list.push(envelope);
+    this.#geometryEnvelopes.set(uri, list);
+    const forget = () => {
+      envelope.settled = true;
+      for (const signal of users) {
+        signal.removeEventListener("abort", check);
+      }
+      const live = this.#geometryEnvelopes.get(uri)?.filter((candidate) => candidate !== envelope) ?? [];
+      if (live.length) {
+        this.#geometryEnvelopes.set(uri, live);
+      }
+      else {
+        this.#geometryEnvelopes.delete(uri);
+      }
+    };
+    // Registered first: `settled` flips before any consumer resumes, so a later
+    // flush never joins a payload that a sole consumer may already transfer.
+    envelope.promise.then(forget, forget);
+    return envelope;
+  }
+
+  async #runGeometryBatch(
+    batch: readonly GeometryFrontierEntry[],
+    batchItems: readonly (readonly { item: GeometryFrontierItem; envelope: GeometryEnvelope }[])[],
+    priority: 0 | 1 | 2,
+  ): Promise<void> {
+    // Independent source cancellation withdraws only its waiter. The decode task
+    // is cancelled when its last live consumer disappears.
+    const abort = new AbortController();
+    const check = () => {
+      if (batch.every((entry) => entry.signal.aborted)) {
+        abort.abort(batch[0]!.signal.reason);
+      }
+    };
+    for (const entry of batch) {
+      entry.signal.addEventListener("abort", check, { once: true });
+    }
+    check();
+    try {
+      const envelopes = new Set<GeometryEnvelope>();
+      for (const list of batchItems) {
+        for (const { envelope } of list) {
+          envelopes.add(envelope);
+        }
+      }
+      const payloads = new Map<GeometryEnvelope, Uint8Array<ArrayBuffer>>();
+      await Promise.all(
+        [...envelopes].map(async (envelope) => {
+          payloads.set(envelope, await envelope.promise);
+        }),
+      );
+      abort.signal.throwIfAborted();
+      const inputs: { key: string; bytes: Uint8Array<ArrayBuffer> }[] = [];
+      const transfer = new Set<ArrayBuffer>();
+      const inputKeys = new Set<string>();
+      for (const list of batchItems) {
+        for (const { item, envelope } of list) {
+          const key = `${item.uri}/${item.offset}/${item.bytes}`;
+          if (inputKeys.has(key)) {
+            continue;
+          }
+          inputKeys.add(key);
+          const payload = payloads.get(envelope)!;
+          const at = Number(BigInt(item.offset) - envelope.start);
+          if (envelope.consumers === 1) {
+            inputs.push({ key, bytes: payload.subarray(at, at + item.bytes) });
+            transfer.add(payload.buffer);
+          } else {
+            const copy = payload.slice(at, at + item.bytes);
+            inputs.push({ key, bytes: copy });
+            transfer.add(copy.buffer);
+          }
+        }
+      }
+      const result = await this.#pool.submit<CookedGeometryBatch, CookedGeometryBatchResult>({
+        request: {
+          version: COOKED_GEOMETRY_PROTOCOL_VERSION,
+          kind: "geometry-batch",
+          tasks: batch.map((entry) => entry.task),
+          drawProvoking: this.#provokingRequired ?? true,
+          inputs,
+        },
+        registrations: [
+          ...new Map(
+            batch.flatMap((entry) => {
+              if (!entry.registration) {
+                return [];
+              }
+              const { key, bytes, value } = entry.registration;
+              return [
+                [
+                  key,
+                  {
+                    key,
+                    bytes,
+                    value: {
+                      descriptor: value.descriptor,
+                      url: value.url,
+                      init: value.init,
+                      verifyPageSha256: value.verifyPageSha256,
+                      derived: forwardedIndices(value.descriptor),
+                    },
+                  },
+                ] as const,
+              ];
+            }),
+          ).values(),
+        ],
+        transfer: [...transfer],
+        estimatedPeakBytes: batch.reduce((sum, entry) => sum + entry.bytes, 0),
+        priority,
+        signal: abort.signal,
+        pipelined: true,
+      });
+      if (result.kind !== "geometry-batch" || result.results.length !== batch.length) {
+        throw new Error("Geometry batch receipt domain mismatch");
+      }
+      for (let i = 0; i < batch.length; i++) {
+        const entry = batch[i]!;
+        if (entry.signal.aborted) {
+          entry.reject(entry.signal.reason);
+        }
+        else {
+          entry.resolve(result.results[i]!);
+        }
+      }
+    } catch (error) {
+      for (const entry of batch) {
+        entry.reject(error);
+      }
+    } finally {
+      for (const entry of batch) {
+        entry.signal.removeEventListener("abort", check);
+      }
+    }
+  }
+
   async #submit(
     task: CookedAssetTask,
     estimatedPeakBytes: number,
@@ -1660,6 +1949,16 @@ function geometryReadyLease(
     },
     cancel,
   };
+}
+
+/**
+ * The control index and workload the metadata Worker derived for this exact
+ * descriptor object, as imported from its receipt. Absent: the geometry Worker
+ * derives them itself.
+ */
+function forwardedIndices(descriptor: GeometryProductDescriptorV1): GeometryForwardedIndices | undefined {
+  const analysis = preparedGeometryAnalysis(descriptor);
+  return analysis ? { control: analysis.control, workload: analysis.workload } : undefined;
 }
 
 let shared: CookedAssetPreparation | undefined;

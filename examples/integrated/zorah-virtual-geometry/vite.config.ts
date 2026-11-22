@@ -4,6 +4,8 @@ import { fileURLToPath } from "node:url";
 // @ts-expect-error Existing worker build tool is JavaScript.
 import { imageWorkerAssets } from "../../../engine/tools/image-worker-assets-plugin.mjs";
 import { zorahAssets } from "./assets-plugin";
+// @ts-expect-error Shared dev-server helper is plain ESM.
+import { devHttps } from "../../lib/dev-https.mjs";
 
 const root = fileURLToPath(new URL("../../", import.meta.url));
 export default defineConfig({
@@ -16,6 +18,7 @@ export default defineConfig({
   ],
   server: {
     host: "127.0.0.1", port: 5186, strictPort: true,
+    https: devHttps(resolve(root, "..")),
     headers: { "Cross-Origin-Opener-Policy": "same-origin", "Cross-Origin-Embedder-Policy": "require-corp" },
     fs: { allow: [root, resolve(root, "../engine")] }
   },

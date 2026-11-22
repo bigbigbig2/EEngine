@@ -1,7 +1,10 @@
 export interface ViewGeometryBudget {
   readonly maxBytes: number;
 }
-export const DEFAULT_VIEW_GEOMETRY_MAX_BYTES = 128 * 1024 ** 2;
+// Each packet window carries a fixed command cost (seven dispatches, four of
+// them indirect) even when empty, and the window count is a conservative CPU
+// bound. Larger windows trade one reusable payload buffer for fewer windows.
+export const DEFAULT_VIEW_GEOMETRY_MAX_BYTES = 256 * 1024 ** 2;
 export const DEFAULT_VIEW_GEOMETRY_OWNER_MAX_BYTES = 1024 * 1024 ** 2;
 export const VIEW_CLUSTER_REF_BYTES = 8;
 // Control/queue addresses remain u32. Vertex/triangle diagnostics use carry
@@ -56,7 +59,9 @@ export function viewGeometryControlSnapshot(bytes: ArrayBuffer): ViewGeometryCon
 }
 // 16-bit ref + 8-bit resident local vertex/alias fits an exact uint32 index.
 // Native profile at this ceiling is 128MiB of index/primitive scratch.
-export const VIEW_GEOMETRY_PACKET_CAPACITY = 65536;
+// Window-local ref indices are packed as (ref << 8) | corner in u32 indices,
+// so the ABI admits up to 2^24 refs; the byte budget is the practical limit.
+export const VIEW_GEOMETRY_PACKET_CAPACITY = 131072;
 export const VIEW_GEOMETRY_BIN_WORDS = 12;
 export const VIEW_GEOMETRY_KEY_FORMAT: GPUTextureFormat = "rg32uint";
 export const VIEW_GEOMETRY_KEY_BYTES = 8;

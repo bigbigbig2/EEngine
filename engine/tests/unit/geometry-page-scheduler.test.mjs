@@ -499,3 +499,155 @@ test("scheduler consumes bounded demand readback records and preserves overflow 
   assert.equal(scheduler.evidence().stale, 1);
   assert.equal(scheduler.state(9, 0), "upload-queued");
 });
+
+test("a current-view request with error far above the target prefetches finer pages as predictive reads", async () => {
+  const original = fixture(4);
+  const descriptor = original.descriptor;
+  const reads = [];
+  const refinements = [];
+  const scheduler = new GeometryPageSchedulerV1({ maxConcurrentReads: 1, maxInFlightBytes: 262144, adaptive: false });
+  scheduler.registerProduct(3, 9, {
+    descriptor,
+    readPage() {
+      throw Error("streaming must use the batch reader");
+    },
+    async readPages(ids) {
+      reads.push([...ids]);
+      return ids.map((pageId) => ({
+        productId: descriptor.productId,
+        revision: 0,
+        pageId,
+        decodedHash128: original.hash,
+        decodedPageHash128: original.integrity,
+        queryBytes: descriptor.queryPages[pageId].slice().buffer,
+        bytes: original.page.slice().buffer
+      }));
+    },
+    release() {}
+  }, {
+    refinementPages(pageId, depth, limit) {
+      refinements.push([pageId, depth, limit]);
+      return pageId === 0 ? [2, 3] : [];
+    }
+  });
+  // error / target = 2: the requested page itself should suffice; no prefetch.
+  scheduler.ingestDemands([demand({ pageId: 1, currentViewMissing: true, priority: 2 * 256 })]);
+  assert.deepEqual(refinements, []);
+  // error / target = 8: about two more levels below the requested page.
+  scheduler.ingestDemands([demand({ pageId: 0, currentViewMissing: true, priority: 8 * 256 })]);
+  assert.deepEqual(refinements, [[0, 2, 8]]);
+  assert.equal(scheduler.evidence().refinementPrefetches, 2);
+  assert.notEqual(scheduler.state(9, 2), "absent");
+  assert.notEqual(scheduler.state(9, 3), "absent");
+  // Predictive and query demands never fan out.
+  scheduler.ingestDemands([demand({ pageId: 1, predictive: true, priority: 64 * 256 })]);
+  assert.equal(refinements.length, 1);
+  await scheduler.drainReads();
+  const order = reads.flat();
+  assert.ok(order.indexOf(0) < order.indexOf(2) && order.indexOf(0) < order.indexOf(3), "current-view reads first");
+  // A later real request for a prefetched page reuses its operation.
+  scheduler.ingestDemands([demand({ pageId: 2, currentViewMissing: true, priority: 256 })]);
+  assert.equal(scheduler.evidence().refinementPrefetches, 2);
+  assert.equal(reads.flat().filter((pageId) => pageId === 2).length, 1, "no second read");
+  scheduler.unregisterProduct(9);
+});
+
+test("a read starts queued shard neighbours of other Products in the same wave", async () => {
+  const original = fixture(4);
+  const descriptor = original.descriptor;
+  const calls = [];
+  let active = 0;
+  let peak = 0;
+  const product = (generation, offsets) => ({
+    descriptor,
+    readPage() {
+      throw Error("streaming must use the batch reader");
+    },
+    async readPages(ids) {
+      calls.push({ generation, ids: [...ids], active: ++active });
+      peak = Math.max(peak, active);
+      await new Promise((resolve) => setTimeout(resolve, 5));
+      active--;
+      return ids.map((pageId) => ({
+        productId: descriptor.productId,
+        revision: 0,
+        pageId,
+        decodedHash128: original.hash,
+        decodedPageHash128: original.integrity,
+        queryBytes: descriptor.queryPages[pageId].slice().buffer,
+        bytes: original.page.slice().buffer
+      }));
+    },
+    pageLocality(pageId) {
+      return offsets[pageId] === undefined ? undefined : { key: "shard-a", offset: offsets[pageId], bytes: 100000 };
+    },
+    release() {}
+  });
+  // One read slot: without locality only the first Product's page could start.
+  const scheduler = new GeometryPageSchedulerV1({ maxConcurrentReads: 1, maxInFlightBytes: 64 * 262144, adaptive: false });
+  scheduler.registerProduct(3, 9, product(9, { 0: 0 }));
+  scheduler.registerProduct(4, 10, product(10, { 0: 300000, 1: 5000000 }));
+  scheduler.registerProduct(5, 11, product(11, { 0: 600000 }));
+  // Queue the neighbours first while the single slot is busy with page 2 of 9.
+  scheduler.ingestDemands([{ ...demand({ pageId: 2, currentViewMissing: true, priority: 9000 }) }]);
+  scheduler.ingestDemands([
+    { ...demand({ pageId: 0, currentViewMissing: true, priority: 10 }), productTableSlot: 4, productGeneration: 10 },
+    { ...demand({ pageId: 1, currentViewMissing: true, priority: 10 }), productTableSlot: 4, productGeneration: 10 },
+    { ...demand({ pageId: 0, currentViewMissing: true, priority: 10 }), productTableSlot: 5, productGeneration: 11 },
+    { ...demand({ pageId: 0, predictive: true, priority: 10 }), productTableSlot: 3, productGeneration: 9 }
+  ]);
+  await scheduler.drainReads();
+  // Page 0 of 9 has no current-view demand (predictive), so it never anchors
+  // or rides with current-view reads; page 0 of 10 and 11 are within 1 MiB of
+  // each other and start together; page 1 of 10 is 5 MB away and waits.
+  const waves = calls.map((call) => `${call.generation}:${call.ids.join(",")}`);
+  assert.deepEqual(waves, ["9:2", "10:0,1", "11:0", "9:0"], waves.join(" "));
+  assert.equal(calls[2].active, 2, "the neighbour started while the anchor read was still in flight");
+  assert.equal(peak, 2, "only the companion exceeds the single read slot");
+  assert.equal(scheduler.evidence().localityCompanionPages, 1);
+  for (const generation of [9, 10, 11]) scheduler.unregisterProduct(generation);
+});
+
+test("current-view pages far above the target error read in their own batch at the urgent class", async () => {
+  const original = fixture(4);
+  const descriptor = original.descriptor;
+  const calls = [];
+  const scheduler = new GeometryPageSchedulerV1({ maxConcurrentReads: 4, maxInFlightBytes: 4 * 262144, adaptive: false });
+  scheduler.registerProduct(3, 9, {
+    descriptor,
+    readPage() {
+      throw Error("streaming must use the batch reader");
+    },
+    async readPages(ids, _signal, urgency) {
+      calls.push({ ids: [...ids], urgency });
+      return ids.map((pageId) => ({
+        productId: descriptor.productId,
+        revision: 0,
+        pageId,
+        decodedHash128: original.hash,
+        decodedPageHash128: original.integrity,
+        queryBytes: descriptor.queryPages[pageId].slice().buffer,
+        bytes: original.page.slice().buffer
+      }));
+    },
+    release() {}
+  });
+  scheduler.ingestDemands([
+    demand({ pageId: 0, currentViewMissing: true, priority: 8 * 256 }),
+    demand({ pageId: 1, currentViewMissing: true, priority: 4 * 256 }),
+    demand({ pageId: 3, currentViewMissing: true, priority: 256 }),
+    demand({ pageId: 2, predictive: true, priority: 8 * 256 })
+  ]);
+  await scheduler.drainReads();
+  // Same Product and flags: without the urgent class pages 0, 1 and 3 would share
+  // one batch. Four times the target error is not urgent and reads with the bulk.
+  assert.deepEqual(calls, [
+    { ids: [0], urgency: 0 },
+    { ids: [1, 3], urgency: 1 },
+    { ids: [2], urgency: 2 }
+  ]);
+  const totals = scheduler.evidence().waitTotals;
+  assert.equal(totals.reads, 3);
+  assert.equal(totals.urgentReads, 1);
+  scheduler.unregisterProduct(9);
+});

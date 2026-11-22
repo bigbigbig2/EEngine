@@ -1,6 +1,7 @@
 #include "eengine_asset/GeometryCooker.h"
 #include "eengine_asset/OegPackCodec.h"
 #include "GeometryCoverageError.h"
+#include "../ParallelFor.h"
 
 #include "meshoptimizer.h"
 #include <cassert>
@@ -502,7 +503,89 @@ std::vector<unsigned char> SourceLocks(const MaterialDomain& source, CookEvidenc
     return locks;
 }
 
-DomainProduct CookDomain(const MaterialDomain& source, const GeometryCookRecipeV4& recipe, CookEvidenceV4& evidence) {
+/** Per-group transition measurements of a border-dilated domain. Each group
+ * reads only immutable clod output, so groups are measured independently. */
+struct DilationTransition {
+    double displacementSquared = 0.0; // coarse vertex vs its fine snapshot
+    double coverage = 0.0;            // certified fine->coarse bound (certified profile only)
+};
+
+DilationTransition MeasureDilationTransition(const Group& group, const std::vector<Meshlet>& meshlets,
+    const std::vector<std::uint32_t>& coarse, bool certified) {
+    struct IndexedPosition {
+        std::uint32_t vertex;
+        std::array<float, 3> position;
+    };
+    DilationTransition result;
+    std::vector<IndexedPosition> finePositions;
+    for (const auto meshletId : group.meshletIds) {
+        const auto& meshlet = meshlets[meshletId];
+        for (std::size_t local = 0u; local < meshlet.vertices.size(); ++local) {
+            finePositions.push_back({meshlet.vertices[local], meshlet.positions[local]});
+        }
+    }
+    std::sort(finePositions.begin(), finePositions.end(), [](const auto& a, const auto& b) {
+        return a.vertex < b.vertex;
+    });
+    for (const auto meshletId : coarse) {
+        const auto& meshlet = meshlets[meshletId];
+        for (std::size_t local = 0u; local < meshlet.vertices.size(); ++local) {
+            const auto vertex = meshlet.vertices[local];
+            const auto first = std::lower_bound(finePositions.begin(), finePositions.end(), vertex,
+                [](const auto& point, auto key) { return point.vertex < key; });
+            if (first == finePositions.end() || first->vertex != vertex)
+                throw std::runtime_error("Coarse dilation vertex has no fine snapshot witness");
+            // A shared wedge can occur in several fine meshlets. Keep
+            // every occurrence; no arbitrary last-writer position.
+            for (auto at = first; at != finePositions.end() && at->vertex == vertex; ++at) {
+                double squared = 0.0;
+                for (unsigned axis = 0u; axis < 3u; ++axis) {
+                    const double delta = double(meshlet.positions[local][axis]) - at->position[axis];
+                    squared += delta * delta;
+                }
+                result.displacementSquared = std::max(result.displacementSquared, squared);
+            }
+        }
+    }
+    if (!certified) return result;
+    // Quadric error is an appearance metric, not a Hausdorff bound.
+    // Certify the directed fine-surface -> coarse-surface transition
+    // separately, using the real post-dilation snapshots. This adds
+    // geometric coverage to, rather than replacing, attribute error.
+    const auto triangleAt = [](const Meshlet& meshlet, std::size_t triangle) {
+        coverage::Triangle triangleOut;
+        for (unsigned corner = 0u; corner < 3u; ++corner) {
+            const auto& p = meshlet.positions[meshlet.triangles[triangle * 3u + corner]];
+            triangleOut[corner] = {p[0], p[1], p[2]};
+        }
+        return triangleOut;
+    };
+    std::vector<coverage::Triangle> coarseTriangles;
+    for (const auto meshletId : coarse) {
+        const auto& meshlet = meshlets[meshletId];
+        for (std::size_t t = 0u; t < meshlet.triangles.size() / 3u; ++t)
+            coarseTriangles.push_back(triangleAt(meshlet, t));
+    }
+    coverage::Surface coarseSurface;
+    coarseSurface.Reset(coarseTriangles);
+    const double tolerance = group.parentError;
+    for (const auto meshletId : group.meshletIds) {
+        const auto& meshlet = meshlets[meshletId];
+        for (std::size_t t = 0u; t < meshlet.triangles.size() / 3u; ++t) {
+            const auto fine = triangleAt(meshlet, t);
+            const double bound = coarseSurface.TriangleUpperBound(fine, tolerance);
+            double magnitude = 0.0;
+            for (const auto& p : fine) for (const auto v : p) magnitude = std::max(magnitude, std::abs(v));
+            result.coverage = std::max(result.coverage,
+                bound + (magnitude + bound) * (64.0 * std::numeric_limits<double>::epsilon()));
+        }
+    }
+    return result;
+}
+
+DomainProduct CookDomain(const MaterialDomain& source, const GeometryCookRecipeV4& recipe,
+    const GeometryCookExecutionV4& execution, CookEvidenceV4& evidence) {
+    const bool certified = UsesCertifiedCoverage(recipe);
     auto phaseStart = std::chrono::steady_clock::now();
     const auto phaseMs = [&]() {
         const auto now = std::chrono::steady_clock::now();
@@ -562,10 +645,11 @@ DomainProduct CookDomain(const MaterialDomain& source, const GeometryCookRecipeV
     config.simplify_ratio = recipe.simplifyTargetRatio; config.simplify_threshold = recipe.simplifyFailureRatio;
     config.simplify_permissive = recipe.simplifyPermissive;
     config.simplify_error_merge_previous = 1.0f;
-    // A second simplification acts on the previous approximation. Retaining
-    // only max(previous,current) loses successive contour displacement. Use
-    // the donor's additive propagation profile (triangle-inequality envelope).
-    config.simplify_error_merge_additive = 1.0f;
+    // Certified: a second simplification acts on the previous approximation.
+    // Retaining only max(previous,current) loses successive contour
+    // displacement, so use the donor's additive propagation profile
+    // (triangle-inequality envelope). Max error keeps max(previous,current).
+    config.simplify_error_merge_additive = certified ? 1.0f : 0.0f;
     config.simplify_fallback_sloppy = false;
     config.simplify_preserve_folds = true; config.simplify_error_clamped = true;
     config.simplify_dilate_borders = dilate;
@@ -604,93 +688,41 @@ DomainProduct CookDomain(const MaterialDomain& source, const GeometryCookRecipeV
             const auto fine = meshlets[id].refineGroupId;
             if (fine != kInvalidId) coarse.at(fine).push_back(id);
         }
-        struct IndexedPosition {
-            std::uint32_t vertex;
-            std::array<float, 3> position;
-        };
-        std::vector<IndexedPosition> finePositions;
+        // Measurements are independent per group (see MeasureDilationTransition).
+        std::vector<DilationTransition> transitions(groups.size());
+        ParallelFor(groups.size(), execution.threads, [&](std::size_t id) {
+            if (groups[id].parentError == FLT_MAX) return;
+            transitions[id] = MeasureDilationTransition(groups[id], meshlets, coarse[id], certified);
+        });
+        // Propagation is fine-first and serial; it only combines scalars.
         std::vector<double> corrections(groups.size(), 0.0);
         std::vector<double> coverageErrors(groups.size(), 0.0);
-        coverage::Surface coarseSurface;
-        std::vector<coverage::Triangle> coarseTriangles;
-        const auto triangleAt = [](const Meshlet& meshlet, std::size_t triangle) {
-            coverage::Triangle result;
-            for (unsigned corner = 0u; corner < 3u; ++corner) {
-                const auto& p = meshlet.positions[meshlet.triangles[triangle * 3u + corner]];
-                result[corner] = {p[0], p[1], p[2]};
-            }
-            return result;
-        };
+        std::vector<double> propagated(groups.size(), 0.0);
         for (std::size_t id = 0u; id < groups.size(); ++id) {
             auto& group = groups[id];
             if (group.parentError == FLT_MAX) continue;
-            finePositions.clear();
             double previousCorrection = 0.0;
             double previousCoverageError = 0.0;
+            double previousError = 0.0;
             for (const auto meshletId : group.meshletIds) {
-                const auto& meshlet = meshlets[meshletId];
-                for (std::size_t local = 0u; local < meshlet.vertices.size(); ++local) {
-                    finePositions.push_back({meshlet.vertices[local], meshlet.positions[local]});
-                }
-                const auto fine = meshlet.refineGroupId;
+                const auto fine = meshlets[meshletId].refineGroupId;
                 if (fine != kInvalidId) {
                     if (fine >= id) throw std::runtime_error("clod error propagation requires fine-first output");
                     previousCorrection = std::max(previousCorrection, corrections[fine]);
                     previousCoverageError = std::max(previousCoverageError, coverageErrors[fine]);
+                    previousError = std::max(previousError, propagated[fine]);
                 }
             }
-            std::sort(finePositions.begin(), finePositions.end(), [](const auto& a, const auto& b) {
-                return a.vertex < b.vertex;
-            });
-            double transitionSquared = 0.0;
-            for (const auto meshletId : coarse[id]) {
-                const auto& meshlet = meshlets[meshletId];
-                for (std::size_t local = 0u; local < meshlet.vertices.size(); ++local) {
-                    const auto vertex = meshlet.vertices[local];
-                    const auto first = std::lower_bound(finePositions.begin(), finePositions.end(), vertex,
-                        [](const auto& point, auto key) { return point.vertex < key; });
-                    if (first == finePositions.end() || first->vertex != vertex)
-                        throw std::runtime_error("Coarse dilation vertex has no fine snapshot witness");
-                    // A shared wedge can occur in several fine meshlets. Keep
-                    // every occurrence; no arbitrary last-writer position.
-                    for (auto at = first; at != finePositions.end() && at->vertex == vertex; ++at) {
-                        double squared = 0.0;
-                        for (unsigned axis = 0u; axis < 3u; ++axis) {
-                            const double delta = double(meshlet.positions[local][axis]) - at->position[axis];
-                            squared += delta * delta;
-                        }
-                        transitionSquared = std::max(transitionSquared, squared);
-                    }
-                }
+            const double displacement = std::sqrt(transitions[id].displacementSquared);
+            double error = 0.0;
+            if (certified) {
+                corrections[id] = std::max(previousCorrection + displacement, std::sqrt(dilationSquared[id]));
+                coverageErrors[id] = previousCoverageError + transitions[id].coverage;
+                error = std::max(double(group.parentError) + corrections[id], coverageErrors[id]);
+            } else {
+                error = std::max({double(group.parentError), previousError, displacement, std::sqrt(dilationSquared[id])});
             }
-            corrections[id] = std::max(previousCorrection + std::sqrt(transitionSquared),
-                std::sqrt(dilationSquared[id]));
-            // Quadric error is an appearance metric, not a Hausdorff bound.
-            // Certify the directed fine-surface -> coarse-surface transition
-            // separately, using the real post-dilation snapshots. This adds
-            // geometric coverage to, rather than replacing, attribute error.
-            coarseTriangles.clear();
-            for (const auto meshletId : coarse[id]) {
-                const auto& meshlet = meshlets[meshletId];
-                for (std::size_t t = 0u; t < meshlet.triangles.size() / 3u; ++t)
-                    coarseTriangles.push_back(triangleAt(meshlet, t));
-            }
-            coarseSurface.Reset(coarseTriangles);
-            double transitionError = 0.0;
-            const double tolerance = group.parentError;
-            for (const auto meshletId : group.meshletIds) {
-                const auto& meshlet = meshlets[meshletId];
-                for (std::size_t t = 0u; t < meshlet.triangles.size() / 3u; ++t) {
-                    const auto fine = triangleAt(meshlet, t);
-                    const double bound = coarseSurface.TriangleUpperBound(fine, tolerance);
-                    double magnitude = 0.0;
-                    for (const auto& p : fine) for (const auto v : p) magnitude = std::max(magnitude, std::abs(v));
-                    transitionError = std::max(transitionError,
-                        bound + (magnitude + bound) * (64.0 * std::numeric_limits<double>::epsilon()));
-                }
-            }
-            coverageErrors[id] = previousCoverageError + transitionError;
-            const double error = std::max(double(group.parentError) + corrections[id], coverageErrors[id]);
+            propagated[id] = error;
             group.parentError = std::nextafter(float(error), kInfinity);
         }
     }
@@ -779,7 +811,7 @@ void PatchGroupIds(SerializedGroupV4& group, std::uint32_t groupBase, std::uint8
 
 CookedAssetV4 CookGeometryAssetV4(
     const CanonicalGeometryAsset& source, const GeometryCookRecipeV4& recipe,
-    CookEvidenceV4& evidence) {
+    CookEvidenceV4& evidence, const GeometryCookExecutionV4& execution) {
     ValidateRecipe(recipe);
     const auto started = std::chrono::steady_clock::now();
     CookedAssetV4 output;
@@ -810,7 +842,7 @@ CookedAssetV4 CookGeometryAssetV4(
         evidence.uniqueReferencedVertexBytes += domain.vertices.size() * sizeof(CanonicalVertex);
         evidence.sourceCanonicalVertices += domain.vertices.size();
         evidence.sourceTriangles += triangleCount;
-        DomainProduct product = CookDomain(domain, recipe, evidence);
+        DomainProduct product = CookDomain(domain, recipe, execution, evidence);
         // Asset culling must enclose relocated parent geometry as well as leaves.
         for (const auto& serialized : product.groups) {
             GroupHeaderV4 header{}; DecodeRecordV4(serialized.bytes.data(), &header);

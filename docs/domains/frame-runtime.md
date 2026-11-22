@@ -34,4 +34,4 @@ verifies:
 ## 已知缺口与待处理项
 
 - **~~Surfel V2 启动耦合~~（W5 已移除）**：原 `RendererCore.ts` 在开启 Surfel GI 时等待全场景 `pendingModels === 0`、在 `renderViewsFrame()` 中保留生成器 `yield`，并禁用视锥与 bootstrap。方案 S 的冷世界准备以尾随事务（`FrameCoordinator.enqueueTransaction`）加入后续普通帧，GI 未就绪时帧绑定中性 D，从不等待；开 GI 时首完成帧与关 GI 同量级（见[执行记录 §14](../history/implementation/eengine-final-convergence-execution-2026-11.md)）。
-- **冷启动编译墙**：Bistro 154 PSO（尤其是 ~100 KiB 单体 `NativeSurface` Compute）冷编译需 20–26s，见 [收敛规划](../history/design/eengine-architecture-review-and-convergence-plan-2026-11.md)。
+- **冷启动编译墙**：Bistro 50 个材质 PSO。单个 PSO 的编译时间与展开（内联）后的代码规模近线性相关；2026-11-21 编译并发改为按 CPU 取 [4, 8]（`pipelineCompilationConcurrency`），VT 采样 helper 改为单调用点，首个完整材质在 RTX 2060 SUPER 上从约 28 s 降到约 18 s。剩余成本分散在每个材质 PSO 都带的几何恢复、Surface 读取、Seed 与环境采样代码上，见 [材质 PSO 冷编译](../workstreams/pso-cold-compile.md)。

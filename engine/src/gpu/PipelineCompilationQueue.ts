@@ -18,6 +18,30 @@ export interface CompilationRecord {
 const deviceQueues = new WeakMap<GPUDevice, PipelineCompilationQueue>();
 const COMPILATION_HISTORY_LIMIT = 256;
 
+/** Lower and upper bound of startup compile credits per device. */
+export const PIPELINE_COMPILATION_MIN_CONCURRENCY = 4;
+export const PIPELINE_COMPILATION_MAX_CONCURRENCY = 8;
+
+/**
+ * Startup compile credits for one device: half the logical processors, bounded
+ * to [4, 8]. The driver compiles each PSO on its own CPU thread, so the bound
+ * follows the host CPU rather than a fixed count. Sixteen credits once saturated
+ * a 12-thread host; the upper bound keeps the driver compiler working set
+ * bounded. Measured basis: docs/workstreams/pso-cold-compile.md.
+ */
+export function pipelineCompilationConcurrency(
+  logicalProcessors: number | undefined = globalThis.navigator?.hardwareConcurrency
+): number {
+  const threads =
+    typeof logicalProcessors === "number" && Number.isFinite(logicalProcessors) && logicalProcessors > 0
+      ? Math.floor(logicalProcessors)
+      : 2 * PIPELINE_COMPILATION_MIN_CONCURRENCY;
+  return Math.min(
+    PIPELINE_COMPILATION_MAX_CONCURRENCY,
+    Math.max(PIPELINE_COMPILATION_MIN_CONCURRENCY, Math.floor(threads / 2))
+  );
+}
+
 export enum PipelineCompilationPriority {
   Normal = 0,
   /** Large material programs dominate first-frame readiness once published. */
@@ -34,11 +58,8 @@ export class PipelineCompilationQueue {
   private active = 0;
   private activeLabel: string | null = null;
   private activeSince = 0;
-  /** Bounded startup credits. One credit serialized the two ~100KB Native
-   * material programs behind the whole fixed-function queue; sixteen saturated
-   * the CPU. Four is the measured balance for cold startup and retains a
-   * bounded CPU/driver working set. */
-  private readonly concurrency = 4;
+  /** Bounded startup credits shared by material and fixed-function owners. */
+  private readonly concurrency = pipelineCompilationConcurrency();
   private completed = 0;
   private failed = 0;
   private queueMs = 0;

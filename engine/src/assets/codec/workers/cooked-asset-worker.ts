@@ -29,6 +29,7 @@ import {
   type CookedGeometryBatch,
 } from "../CookedAssetProtocol.js";
 import { prepareImageTextureTask, type ImageTextureTask } from "../ImageTexturePreparation.js";
+import { importForwardedGeometryIndices } from "../../geometry-product/GeometryForwardedIndices.js";
 import { importImageTexture, type ImageTextureImportTask } from "../ImageTextureImport.js";
 import { planReleaseStartup, type ReleaseStartupTask, type ReleaseStartupIndex, type ReleaseStartupResult } from "../../ReleaseStartup.js";
 import { imageTextureHash } from "../../ImageTextureProduct.js";
@@ -48,6 +49,8 @@ const scope = self as unknown as {
   postMessage: (value: unknown, transfer: Transferable[]) => void;
 };
 const registrations = new Map<string, Omit<CookedGeometryRegistration, "pages">>();
+/** Pipelined geometry batches run one at a time, so receipts keep arrival order. */
+let geometryTail: Promise<void> = Promise.resolve();
 scope.onmessage = (event) => {
   if ("forget" in event.data) {
     registrations.delete(event.data.forget);
@@ -162,21 +165,31 @@ scope.onmessage = (event) => {
       }
     });
   } else if (event.data.kind === "geometry-batch") {
-    void prepareBatch(event.data);
+    const batch = event.data;
+    geometryTail = geometryTail.then(() => prepareBatch(batch)).catch(() => undefined);
   }
 };
 
 async function prepareBatch(batch: CookedGeometryBatch): Promise<void> {
+  const receivedAt = performance.timeOrigin + performance.now();
+  let derivedImports = 0;
   const transfer = new Set<ArrayBuffer>();
   const results: CookedAssetResult[] = [];
   const inputs = new Map<string, Uint8Array<ArrayBuffer>>();
   let error: unknown;
   try {
     if (!batch.tasks.length || batch.tasks.length > 16) throw new Error("Geometry batch capacity exceeded");
+    if (typeof batch.drawProvoking !== "boolean") {
+      throw new Error("Geometry batch draw variant is missing");
+    }
     for (const entry of batch.registrations ?? []) {
       if (registrations.has(entry.key)) throw new Error("Repeated immutable geometry registration");
       await verifyGeometryQueryIndexContent(validateGeometryQueryIndex(entry.value.descriptor));
       const descriptor = entry.value.descriptor;
+      if (entry.value.derived) {
+        importForwardedGeometryIndices(descriptor, entry.value.derived);
+        derivedImports++;
+      }
       const groups = new DataView(
         descriptor.groupDirectory.buffer,
         descriptor.groupDirectory.byteOffset,
@@ -219,19 +232,31 @@ async function prepareBatch(batch: CookedGeometryBatch): Promise<void> {
       });
       continue;
     }
-    const output = await prepare(task, inputs);
+    const output = await prepare(task, inputs, batch.drawProvoking);
     const result = output.result;
     results.push(result);
     for (const buffer of output.transfer) transfer.add(buffer);
   }
-  scope.postMessage({ kind: "geometry-batch", results, decoderMemoryBytes: geometryZstdMemoryBytes() }, [
-    ...transfer,
-  ]);
+  scope.postMessage(
+    {
+      kind: "geometry-batch",
+      results,
+      decoderMemoryBytes: geometryZstdMemoryBytes(),
+      timing: {
+        receivedAt,
+        postedAt: performance.timeOrigin + performance.now(),
+        registrations: batch.registrations?.length ?? 0,
+        derivedImports,
+      },
+    },
+    [...transfer],
+  );
 }
 
 async function prepare(
   task: CookedAssetTask,
   inputs: ReadonlyMap<string, Uint8Array<ArrayBuffer>>,
+  drawProvoking: boolean,
 ): Promise<{ result: CookedAssetResult; transfer: Set<ArrayBuffer> }> {
   const header = {
     version: task.version,
@@ -263,6 +288,17 @@ async function prepare(
         : read(registration.url, String(task.span.offset), task.span.bytes);
       const ioMs = 0;
       let busyMs = 0;
+      const phaseMs = {
+        block: 0,
+        validate: 0,
+        hash: 0,
+        query: 0,
+        attributesIndex: 0,
+        attributesSetup: 0,
+        attributes: 0,
+        draw: 0,
+      };
+      const attributeTiming = { setupMs: 0, indexMs: 0 };
       const pages = [];
       if (task.pages.length !== task.span.pageIds.length)
         throw new Error("Cooked page metadata domain mismatch");
@@ -312,16 +348,31 @@ async function prepare(
           registration.verifyPageSha256,
         );
         const bytes = decoded.bytes.buffer as ArrayBuffer;
+        if (decoded.phaseMs) {
+          phaseMs.block += decoded.phaseMs.block;
+          phaseMs.validate += decoded.phaseMs.validate;
+          phaseMs.hash += decoded.phaseMs.hash;
+        }
+        let phaseAt = performance.now();
         if (decoded.queryBytes !== undefined) {
           await verifyGeometryQueryPage(registration.descriptor, pageId, decoded.queryBytes);
         }
+        phaseMs.query += performance.now() - phaseAt;
+        phaseAt = performance.now();
         const numeric = prepareProductResidentAttributes(
           registration.descriptor,
           pageId,
           bytes,
           decoded.queryBytes,
+          attributeTiming,
         );
-        const draw = await prepareResidentDrawPage(registration.descriptor, pageId, bytes, true);
+        phaseMs.attributesIndex += attributeTiming.indexMs;
+        phaseMs.attributesSetup += attributeTiming.setupMs - attributeTiming.indexMs;
+        phaseMs.attributes += performance.now() - phaseAt - attributeTiming.setupMs;
+        phaseAt = performance.now();
+        // Provoking aliases are only consumed by devices without primitive-index.
+        const draw = await prepareResidentDrawPage(registration.descriptor, pageId, bytes, drawProvoking);
+        phaseMs.draw += performance.now() - phaseAt;
         const prepared = Object.freeze({ ...numeric, draw });
         transfer.add(draw.rows.buffer);
         transfer.add(draw.topology.buffer);
@@ -351,6 +402,7 @@ async function prepare(
           : encoded.byteLength,
         ioMs,
         busyMs,
+        phaseMs,
       };
     } else {
       throw new Error("Retired Cooked texture protocol; recook schema4 images");

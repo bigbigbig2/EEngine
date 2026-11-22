@@ -1,15 +1,57 @@
 import { canonicalJson, contentHash } from "./asset-compiler-store.mjs";
 
-const schema = "eengine-offline-geometry-checkpoint-v3";
+const schema = "eengine-offline-geometry-checkpoint-v4";
 const digest = (value) => typeof value === "string" && /^[a-f0-9]{64}$/.test(value);
 
-export function geometrySourceIndexDescriptor(task, usage, compatibility, cookerHash, sourceSnapshot) {
+/** Native GeometryCookRecipeV4::hierarchyAlgorithmVersion values (GeometryCookRecipe.h). */
+export const GEOMETRY_HIERARCHY_ALGORITHMS = Object.freeze({
+  certifiedCoverage: "meshoptimizer-clod-coverage-error-v7-9e1f07b159d3",
+  maxError: "meshoptimizer-clod-max-error-v1-9e1f07b159d3"
+});
+
+/**
+ * Scene-wide geometry recipe choices that the Native default does not fix.
+ * It is part of every import-index, LOD and assembly identity, so caches
+ * never mix outputs of different recipes. Execution settings (threads,
+ * memory) are never part of it.
+ */
+export function offlineGeometryRecipe(options = {}) {
+  const hierarchyAlgorithm = options.hierarchyAlgorithm ?? GEOMETRY_HIERARCHY_ALGORITHMS.certifiedCoverage;
+  if (!Object.values(GEOMETRY_HIERARCHY_ALGORITHMS).includes(hierarchyAlgorithm))
+    throw new RangeError(`Unsupported geometry hierarchy algorithm: ${hierarchyAlgorithm}`);
+  return Object.freeze({ hierarchyAlgorithm });
+}
+
+/** Native CLI arguments for a recipe from offlineGeometryRecipe. */
+export function offlineGeometryRecipeArgs(recipe) {
+  return ["--hierarchy-algorithm", recipe.hierarchyAlgorithm];
+}
+
+export function geometrySourceIndexDescriptor(task, usage, compatibility, cookerHash, sourceSnapshot, geometryRecipe) {
   return {
     stage: "geometry-source-import-index-v1",
     tools: { cooker: cookerHash },
     profile: "exact",
     inputs: [sourceSnapshot],
-    recipe: { mesh: task.mesh, primitive: task.primitive, geometry: usage.geometry, compatibility },
+    recipe: {
+      mesh: task.mesh,
+      primitive: task.primitive,
+      geometry: usage.geometry,
+      compatibility,
+      hierarchyAlgorithm: offlineGeometryRecipe(geometryRecipe).hierarchyAlgorithm
+    },
+    dependencies: []
+  };
+}
+
+/** Prototype assembly identity; shared by fresh assembly and publication resume. */
+export function geometryAssemblyDescriptor(cookerHash, lodBlobIds, geometryRecipe) {
+  return {
+    stage: "geometry-prototype-assembly-v4",
+    tools: { cooker: cookerHash },
+    profile: "exact",
+    inputs: lodBlobIds,
+    recipe: { hierarchyAlgorithm: offlineGeometryRecipe(geometryRecipe).hierarchyAlgorithm },
     dependencies: []
   };
 }
@@ -26,7 +68,7 @@ export function geometryLiveMask(task, usage) {
 }
 
 /** Native canonical semantics, not source transport or concrete material identity. */
-export function geometryImportDescriptor(task, usage, compatibility, cookerHash, semanticInput) {
+export function geometryImportDescriptor(task, usage, compatibility, cookerHash, semanticInput, geometryRecipe) {
   const liveMask = geometryLiveMask(task, usage);
   return {
     stage: "geometry-clod-domain-v3",
@@ -40,23 +82,24 @@ export function geometryImportDescriptor(task, usage, compatibility, cookerHash,
       normalUvSet: usage.geometry.normalUvSet,
       uvWeights: usage.geometry.uvWeights.map((weight, index) =>
         liveMask & (index < 2 ? 8 : 16) ? weight : 0
-      )
+      ),
+      hierarchyAlgorithm: offlineGeometryRecipe(geometryRecipe).hierarchyAlgorithm
     },
     dependencies: []
   };
 }
 
-export function createOfflineGeometryCheckpoint({ sourceSnapshot, cookerHash, tasks }) {
+export function createOfflineGeometryCheckpoint({ sourceSnapshot, cookerHash, geometryRecipe, tasks }) {
   if (!digest(sourceSnapshot) || !digest(cookerHash) || !Array.isArray(tasks)) {
     throw new Error("Invalid prepared geometry provenance");
   }
-  const value = { schema, sourceSnapshot, cookerHash, tasks };
+  const value = { schema, sourceSnapshot, cookerHash, geometryRecipe: offlineGeometryRecipe(geometryRecipe), tasks };
   return { ...value, checkpointHash: contentHash(canonicalJson(value)) };
 }
 
 /** Only committed fused domains can resume. No import/LOD producer is replayed. */
 export async function loadOfflineGeometryCheckpoint(checkpoint, context) {
-  const { catalog, cookerHash, materialInputs, store, mesh, domainCapacityBytes, signal, onProgress } =
+  const { catalog, cookerHash, geometryRecipe, materialInputs, store, mesh, domainCapacityBytes, signal, onProgress } =
     context;
   const { checkpointHash, ...value } = checkpoint;
   if (value.schema !== schema || checkpointHash !== contentHash(canonicalJson(value))) {
@@ -64,6 +107,9 @@ export async function loadOfflineGeometryCheckpoint(checkpoint, context) {
   }
   if (value.sourceSnapshot !== catalog.sourceSnapshot || value.cookerHash !== cookerHash) {
     throw new Error("Prepared geometry source/cooker changed");
+  }
+  if (canonicalJson(offlineGeometryRecipe(value.geometryRecipe)) !== canonicalJson(offlineGeometryRecipe(geometryRecipe))) {
+    throw new Error("Prepared geometry recipe changed");
   }
   const tasks = catalog.tasks.filter((task) => mesh === undefined || task.mesh === mesh);
   if (!Array.isArray(value.tasks) || value.tasks.length !== tasks.length) {
@@ -84,7 +130,7 @@ export async function loadOfflineGeometryCheckpoint(checkpoint, context) {
       !digest(imported?.canonicalHash) ||
       canonicalJson(lod.descriptor) !==
         canonicalJson(
-          geometryImportDescriptor(task, usage, compatibility, cookerHash, imported.canonicalHash)
+          geometryImportDescriptor(task, usage, compatibility, cookerHash, imported.canonicalHash, geometryRecipe)
         ) ||
       lod.outputs.length !== 1 ||
       lod.outputs[0].name !== "domain.oelod" ||

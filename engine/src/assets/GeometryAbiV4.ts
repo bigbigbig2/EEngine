@@ -10,6 +10,8 @@ export const OEGPACK_V4_ASSET_STRIDE = 128;
 export const OEGPACK_V4_VERTEX_FORMAT_STRIDE = 16;
 export const OEGPACK_V4_GROUP_HEADER_BYTES = 64;
 export const OEGPACK_V4_MESHLET_HEADER_BYTES = L.meshletHeaderBytes;
+/** Byte offsets inside a meshlet header, for hot loops that read fields directly. */
+export const OEGPACK_V4_MESHLET_LAYOUT = L.meshlet;
 export const OEGPACK_V4_INVALID_ID = 0xffffffff;
 
 export interface GeometryHierarchyNodeV4 {

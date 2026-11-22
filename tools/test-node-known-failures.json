@@ -388,6 +388,12 @@
       "reason": "test failed"
     },
     {
+      "file": "engine/tests/contract/geometry-product-workload.test.mjs",
+      "test": "D:\\shu\\engine\\engine\\tests\\contract\\geometry-product-workload.test.mjs",
+      "category": "stale:geometry-product",
+      "reason": "imports geometryProductMeshletWorkCapacity, which GeometryProductWorkload no longer exports (fails on HEAD too); file-level key carries this checkout path"
+    },
+    {
       "file": "engine/tests/contract/image-metric-transport.test.mjs",
       "test": "batched native SSIM preserves independent legacy windows and tiny edge extension",
       "category": "env:ffmpeg",

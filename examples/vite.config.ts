@@ -1,4 +1,6 @@
 import { localCookedAssets } from "./lib/local-assets-plugin.mjs";
+// @ts-expect-error Shared dev-server helper is plain ESM.
+import { devHttps } from "./lib/dev-https.mjs";
 // @ts-expect-error Shared build tooling is plain ESM.
 import { imageWorkerAssets } from "../engine/tools/image-worker-assets-plugin.mjs";
 import { imageKernelsPlugin } from "./shared/image-kernels-plugin";
@@ -43,6 +45,8 @@ export default defineConfig({
   plugins: [localCookedAssets(examplesRoot, ["weather", "virtual-texture", "virtual-texture-terrain"]), skyAtmosphereAssets(examplesRoot), zorahAssets(), pineForestAssets(examplesRoot), sponzaAssets(examplesRoot), imageWorkerAssets(), imageKernelsPlugin(examplesRoot), helloImageAssetsPlugin(examplesRoot), livingRoomAssets(examplesRoot), bistroLocalModel(examplesRoot), dungeonLocalModel(examplesRoot)],
   server: {
     port: 5173,
+    // EENGINE_DEV_HTTPS=1 or `npm run dev:h2`: TLS + HTTP/2 (see lib/dev-https.mjs).
+    https: devHttps(resolve(examplesRoot, "..")),
     headers: {
       "Cross-Origin-Opener-Policy": "same-origin",
       "Cross-Origin-Embedder-Policy": "require-corp"

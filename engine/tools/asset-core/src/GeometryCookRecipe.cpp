@@ -12,7 +12,8 @@ void ValidateRecipe(const GeometryCookRecipeV4& r) {
     if (r.meshoptimizerRevision != "meshoptimizer-1.3-9e1f07b159d3") throw std::runtime_error("unsupported meshoptimizer revision");
     if (!std::isfinite(r.clusterSplitFactor) || r.clusterSplitFactor < 1.0f) throw std::runtime_error("clusterSplitFactor must be finite and at least one");
     if (r.instanceSemantics != "cast-receive-explicit-v1") throw std::runtime_error("unsupported instance semantics; re-cook source");
-    if (r.hierarchyAlgorithmVersion != "meshoptimizer-clod-coverage-error-v7-9e1f07b159d3") throw std::runtime_error("unsupported hierarchy algorithm version");
+    if (r.hierarchyAlgorithmVersion != kHierarchyCertifiedCoverageV7 && r.hierarchyAlgorithmVersion != kHierarchyMaxErrorV1)
+        throw std::runtime_error("unsupported hierarchy algorithm version");
     if (r.vertexProfileVersion != "static-pbr-soa-f32-v8") throw std::runtime_error("Lean geometry requires the v8 SoA vertex/publication profile");
     if (r.meshletMaxVertices < 3u || r.meshletMaxVertices > 128u) throw std::runtime_error("meshletMaxVertices must be in [3,128]");
     if (r.meshletMinTriangles == 0u || r.meshletMinTriangles > r.meshletMaxTriangles) throw std::runtime_error("meshletMinTriangles must be in [1,max]");
@@ -29,6 +30,10 @@ void ValidateRecipe(const GeometryCookRecipeV4& r) {
     if (r.queryProfile != "paged-independent-query-closure-v5") throw std::runtime_error("unsupported query profile");
     if (r.bootstrapBudgetPolicy != "scene-decoded-payload-hard-fail-v1") throw std::runtime_error("unsupported bootstrap budget policy");
     if (r.floatMode != "ieee754-nearest-no-fast-math") throw std::runtime_error("unsupported floatMode");
+}
+
+bool UsesCertifiedCoverage(const GeometryCookRecipeV4& r) {
+    return r.hierarchyAlgorithmVersion == kHierarchyCertifiedCoverageV7;
 }
 
 std::string CanonicalRecipeJson(const GeometryCookRecipeV4& r) {

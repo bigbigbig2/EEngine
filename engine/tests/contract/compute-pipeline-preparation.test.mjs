@@ -4,9 +4,13 @@ import "../webgpu-test-globals.mjs";
 import { ComputePipelineCache, RenderPipelineCache } from "../../.test-dist/gpu/GPUDescriptorCaches.js";
 import {
   PipelineCompilationPriority,
-  PipelineCompilationQueue
+  PipelineCompilationQueue,
+  pipelineCompilationConcurrency
 } from "../../.test-dist/gpu/PipelineCompilationQueue.js";
 import { PreparedComputePipeline, PreparedRenderPipeline } from "../../.test-dist/gpu/PreparedPipeline.js";
+
+// Device compile credits follow the host CPU; every bound below uses the same policy.
+const credits = pipelineCompilationConcurrency();
 
 const descriptor = (entryPoint = "main") => ({
   label: entryPoint,
@@ -77,13 +81,13 @@ test("render, compute and material jobs share one bounded device compilation poo
     })
   );
   promises.push(queue.run(() => f.device.createComputePipelineAsync({ label: "material" })));
-  assert.equal(f.jobs.length, 4);
-  assert.equal(queue.evidence().active, 4);
-  assert.equal(queue.evidence().queued, 18);
+  assert.equal(f.jobs.length, credits);
+  assert.equal(queue.evidence().active, credits);
+  assert.equal(queue.evidence().queued, 22 - credits);
   for (let i = 0; i < 22; i++) {
     f.jobs[i].resolve({});
     await new Promise((resolve) => setImmediate(resolve));
-    assert.ok(queue.evidence().active <= 4);
+    assert.ok(queue.evidence().active <= credits);
   }
   await Promise.all(promises);
   assert.equal(queue.evidence().completed, 22);
@@ -91,7 +95,7 @@ test("render, compute and material jobs share one bounded device compilation poo
 test("material programs take priority over queued fixed-function work", async () => {
   const f = fixture(),
     queue = PipelineCompilationQueue.forDevice(f.device);
-  const normal = Array.from({ length: 6 }, (_, index) =>
+  const normal = Array.from({ length: credits + 2 }, (_, index) =>
     queue.run(
       () => f.device.createComputePipelineAsync({ label: `normal${index}` }),
       `normal${index}`
@@ -102,11 +106,11 @@ test("material programs take priority over queued fixed-function work", async ()
     "material",
     PipelineCompilationPriority.Material
   );
-  assert.equal(f.jobs.length, 4);
+  assert.equal(f.jobs.length, credits);
   f.jobs[0].resolve({});
   await new Promise((resolve) => setImmediate(resolve));
-  assert.equal(f.jobs[4].d.label, "material");
-  for (let index = 0; index < 7; index++) {
+  assert.equal(f.jobs[credits].d.label, "material");
+  for (let index = 0; index < credits + 3; index++) {
     f.jobs[index].resolve({});
     await new Promise((resolve) => setImmediate(resolve));
   }
@@ -118,7 +122,7 @@ test("device loss rejects waiting work and late completed pipelines cannot repub
   const all = Promise.allSettled(promises);
   f.lose({ reason: "destroyed", message: "test" });
   await new Promise((resolve) => setImmediate(resolve));
-  assert.equal(f.jobs.length, 4);
+  assert.equal(f.jobs.length, credits);
   const results = await all;
   assert.ok(results.every((result) => result.status === "rejected"));
   f.jobs.forEach((job) => job.resolve({}));

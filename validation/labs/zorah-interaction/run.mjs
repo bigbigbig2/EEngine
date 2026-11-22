@@ -16,8 +16,13 @@ const errors = [];
 const stress = process.env.ZORAH_STRESS === "1";
 const quality = process.env.ZORAH_QUALITY === "1";
 const performanceRun = process.env.ZORAH_PERF === "1";
+// Opt-in per-pass GPU breakdown (all native scopes) after the 3-scope capture; perf runs only.
+const performanceBreakdown = performanceRun && process.env.ZORAH_PERF_BREAKDOWN === "1";
 const maxHoldSeconds = Number(process.env.ZORAH_MAX_HOLD_SECONDS ?? 300);
 assert.ok(Number.isFinite(maxHoldSeconds) && maxHoldSeconds >= 30 && maxHoldSeconds <= 1200);
+// The example's panel default; override when testing another detail level.
+const expectedSse = Number(process.env.ZORAH_EXPECTED_SSE ?? 4);
+assert.ok(Number.isFinite(expectedSse) && expectedSse > 0);
 const rapid = stress || process.env.ZORAH_RAPID === "1";
 let browser;
 let phase = "launch";
@@ -83,13 +88,71 @@ function check(r) {
   assert.equal(r.failure, null, r.failure ?? "");
   assert.notEqual(r.refinement?.phase, "failed", r.refinement?.error ?? "");
   for (const world of r.worlds ?? []) assert.equal(world.error, null, String(world.error));
-  assert.equal(r.sse, 2);
+  assert.equal(r.sse, expectedSse);
   assert.deepEqual(r.resolution.output, [1920, 1080]);
   assert.deepEqual(r.resolution.internal, [1920, 1080]);
   assert.equal(r.resolution.pixelRatio, 1);
   assert.equal(r.sourceTriangles, 1627207159);
   assert.equal(r.placements, 19067);
   assert.deepEqual(r.gpuErrors, []);
+}
+/** Example actions live in nested collapsible panel folders; expand every collapsed
+ * ancestor folder with a real click on its title, then click the action. */
+async function clickAction(name) {
+  const button = page.getByRole("button", { name, exact: true });
+  for (let attempt = 0; attempt < 6 && !(await button.isVisible().catch(() => false)); attempt++) {
+    const marked = await page.evaluate((label) => {
+      for (const node of document.querySelectorAll("[data-lab-expand]")) node.removeAttribute("data-lab-expand");
+      const target = [...document.querySelectorAll("button")].find((node) => node.textContent?.trim() === label);
+      if (!target) return false;
+      const folders = [];
+      for (let node = target.parentElement; node; node = node.parentElement) {
+        if (node.classList?.contains("tp-fldv") && !node.classList.contains("tp-fldv-expanded")) folders.push(node);
+      }
+      const outermost = folders.at(-1);
+      const title = outermost?.querySelector(":scope > .tp-fldv_b, :scope > button");
+      if (!title) return false;
+      title.setAttribute("data-lab-expand", "1");
+      return true;
+    }, name);
+    if (!marked) break;
+    await page.locator("[data-lab-expand]").first().click();
+    await page.waitForTimeout(300);
+  }
+  await button.click();
+}
+/** Shared panel boolean bindings (e.g. the frame-control pause) are Tweakpane
+ * checkboxes; expand their folders the same way, then click the real input. */
+async function toggleBinding(label) {
+  for (let attempt = 0; attempt < 6; attempt++) {
+    const state = await page.evaluate((text) => {
+      for (const node of document.querySelectorAll("[data-lab-expand],[data-lab-toggle]")) {
+        node.removeAttribute("data-lab-expand");
+        node.removeAttribute("data-lab-toggle");
+      }
+      const row = [...document.querySelectorAll(".tp-lblv")].find((node) => node.querySelector(".tp-lblv_l")?.textContent?.trim() === text);
+      const input = row?.querySelector("input[type=checkbox]");
+      if (!input) return "missing";
+      const folders = [];
+      for (let node = row.parentElement; node; node = node.parentElement) {
+        if (node.classList?.contains("tp-fldv") && !node.classList.contains("tp-fldv-expanded")) folders.push(node);
+      }
+      if (folders.length) {
+        folders.at(-1).querySelector(":scope > .tp-fldv_b")?.setAttribute("data-lab-expand", "1");
+        return "expand";
+      }
+      (input.closest("label") ?? row.querySelector(".tp-ckbv_l") ?? input).setAttribute("data-lab-toggle", "1");
+      return "ready";
+    }, label);
+    if (state === "missing") throw new Error(`Panel binding '${label}' not found`);
+    if (state === "ready") {
+      await page.locator("[data-lab-toggle]").first().click();
+      return;
+    }
+    await page.locator("[data-lab-expand]").first().click();
+    await page.waitForTimeout(300);
+  }
+  throw new Error(`Panel binding '${label}' stayed collapsed`);
 }
 async function hold(name, maxSeconds = maxHoldSeconds) {
   phase = name;
@@ -159,6 +222,9 @@ async function hold(name, maxSeconds = maxHoldSeconds) {
     await page.waitForTimeout(15000);
     await save(name + "-performance", await page.evaluate(() => window.testPerfEnd()));
     await save(name + "-gpu", await page.evaluate(name => window.testGpuCapture(name), name));
+    if (performanceBreakdown) {
+      await save(name + "-gpu-all", await page.evaluate(name => window.testGpuCaptureFull(name), name));
+    }
     const pixels = await page.evaluate(name => window.testCapture(name), name);
     const hdr = Buffer.from(pixels.hdrBase64, "base64");
     let positive = 0, nonfinite = 0, maximum = 0;
@@ -191,9 +257,9 @@ try {
   browser = await launchChrome({
     chromium,
     executablePath: "C:/Program Files/Google/Chrome/Application/chrome.exe",
-    headless: true,
+    headless: process.env.ZORAH_HEADED !== "1",
     transport: "auto",
-    extraArgs: ["--enable-unsafe-webgpu", "--force-device-scale-factor=1"],
+    extraArgs: ["--enable-unsafe-webgpu", "--force-device-scale-factor=1", ...(origin.startsWith("https:") || (process.env.ZORAH_QUERY ?? "").includes("https") ? ["--ignore-certificate-errors"] : [])],
   });
   page = browser.page;
   cdp = await browser.context.newCDPSession(page);
@@ -367,7 +433,7 @@ try {
     };\n`,
     });
   });
-  await page.goto(origin + "/integrated/zorah-virtual-geometry/index.html");
+  await page.goto(origin + "/integrated/zorah-virtual-geometry/index.html" + (process.env.ZORAH_QUERY ?? ""));
   await page.waitForFunction(() => window.__zorah?.report().frame > 2, undefined, { timeout: 90000 });
   const initialized = await sample();
   assert.equal(initialized.adapter.vendor, "nvidia", "Hardware NVIDIA adapter required; no software timing");
@@ -379,12 +445,12 @@ try {
     interpretation: "Real UI input/loading/liveness; no present/FPS or full source-coverage qualification",
   });
   if (!stress) await hold("initial");
-  await page.getByRole("button", { name: "近景细节", exact: true }).click();
+  await clickAction("近景细节");
   const detail = await hold("detail");
   assert.ok(distance(detail.camera.position, [40, 3, 7]) < 0.001, "Preset must not drift without input");
   if (rapid) {
     for (let i = 0; i < 6; i++) {
-      await page.getByRole("button", { name: i % 2 ? "近景细节" : "另一侧", exact: true }).click();
+      await clickAction(i % 2 ? "近景细节" : "另一侧");
       await page.waitForTimeout(1200);
       const reversal = await sample();
       check(reversal);
@@ -428,14 +494,14 @@ try {
     "Released input must settle to a stable camera, without endless demand epochs",
   );
   await save("park", parked);
-  await page.getByRole("button", { name: "暂停 / 继续渲染", exact: true }).click();
+  await toggleBinding("暂停渲染");
   await page.waitForTimeout(2000);
   const paused = await sample();
   await page.waitForTimeout(2000);
   assert.equal((await sample()).frame, paused.frame, "Pause cannot continue normal submissions");
-  await page.getByRole("button", { name: "暂停 / 继续渲染", exact: true }).click();
+  await toggleBinding("暂停渲染");
   await hold("resume");
-  await page.getByRole("button", { name: "主体概览", exact: true }).click();
+  await clickAction("主体概览");
   const returned = await hold("return");
   assert.ok(distance(returned.camera.position, [46, 6.45, 0.32]) < 0.001);
   await save("unload", await page.evaluate(() => window.__zorah.close()));
