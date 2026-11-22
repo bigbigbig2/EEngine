@@ -142,7 +142,8 @@ try {
         fs: { allow: [root] } } });
     await server.listen();
     chrome = await launchChrome({ chromium, executablePath: option("chrome", "C:/Program Files/Google/Chrome/Application/chrome.exe"),
-      headless: true, extraArgs: ["--force-device-scale-factor=1"] });
+      // Unquantised GPU timestamps (docs/performance/README.md, "Chrome 时间戳量化").
+      headless: true, extraArgs: ["--force-device-scale-factor=1", "--enable-webgpu-developer-features"] });
   }
   const page = chrome.page;
   if (traceVtCopies) {

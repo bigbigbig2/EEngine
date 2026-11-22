@@ -162,6 +162,15 @@ export function install() {
       }
       return renderer.frame_count;
     },
+    /** One example frame at the caller's pace (closure walk): true when the
+     * renderer produced a frame (false while two frames are still in flight). */
+    renderOnce(delta = 1 / 60) {
+      if (!last) throw new Error("example never called renderer.render");
+      const before = renderer.frame_count;
+      original.apply(renderer, [last[0], last[1], delta]);
+      if (renderer.deviceLost) throw new Error("device lost");
+      return renderer.frame_count > before;
+    },
     async present() {
       await new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve)));
     },

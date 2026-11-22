@@ -49,6 +49,18 @@ function scopeTime(frame, id) {
   return timings.reduce((sum, timing) => sum + timing.durationMs, 0);
 }
 
+// Real-time walks (closure step 6, W8 P0): pose from wall time t (s), no head bob.
+const deg = Math.PI / 180;
+const look = (p, yaw, pitch) => [p, [p[0] + Math.cos(yaw) * Math.cos(pitch), p[1] + Math.sin(pitch), p[2] + Math.sin(yaw) * Math.cos(pitch)]];
+const triangle = (t, period) => { const x = (t / period) % 1; return x < 0.5 ? 2 * x : 2 - 2 * x; };
+export const WALKS = Object.freeze({
+  // Ground-floor arcade, 1.4 m/s, view swinging +-30 deg around -30 deg.
+  arcade: (t) => look([-8 + 1.4 * (t % 10), 1.6, 3.5], (-30 + 30 * Math.sin((2 * Math.PI * t) / 5)) * deg, 0),
+  // Atrium nave at the demo speed (3 m/s), back and forth every 6 s, view swinging +-40 deg.
+  atrium: (t) => look([-9 + 18 * triangle(t, 12), 1.7, -0.3],
+    ((Math.floor(t / 6) % 2) ? 180 : 0) * deg + 40 * deg * Math.sin((2 * Math.PI * t) / 3), 0.05)
+});
+
 export function installClosure() {
   const host = window.rendererDevTools;
   const renderer = host.inspectRenderer();
@@ -82,6 +94,46 @@ export function installClosure() {
       previous = d;
       previousView = view;
       return { value, detail };
+    },
+    walkPose(name) {
+      const [position, target] = WALKS[name](0);
+      gv.pose(position, target, true);
+    },
+    /** Real-time walk: one render per requestAnimationFrame, the pose from wall time.
+     * Produced frames per second, intervals between produced frames, and long frames:
+     * intervals above 2.5 vsync periods (vsync = median rAF interval), i.e. frames that
+     * stalled three or more vsyncs. Also the GI source directory rebuilds meanwhile. */
+    async walk(name, seconds = 10) {
+      const path = WALKS[name];
+      if (!path) throw new Error(`unknown walk ${name}`);
+      const prepare = () => gv.giEvidence()?.prepare ?? null;
+      const before = prepare();
+      const ticks = [], produced = [];
+      let start = null;
+      for (;;) {
+        const now = await new Promise((resolve) => requestAnimationFrame(resolve));
+        start ??= now;
+        const t = (now - start) / 1000;
+        if (t >= seconds) break;
+        const [position, target] = path(t);
+        gv.pose(position, target, false);
+        const previous = ticks.at(-1);
+        if (gv.renderOnce(previous === undefined ? 1 / 60 : Math.min((now - previous) / 1000, 0.1))) produced.push(now);
+        ticks.push(now);
+      }
+      const gaps = (list) => list.slice(1).map((value, i) => value - list[i]);
+      const vsync = distribution(gaps(ticks)).p50;
+      const frames = gaps(produced);
+      const long = frames.filter((gap) => gap > 2.5 * vsync);
+      const after = prepare();
+      const elapsed = (produced.at(-1) - produced[0]) / 1000;
+      return { name, seconds, vsyncMs: vsync, produced: produced.length,
+        producedFps: elapsed > 0 ? (produced.length - 1) / elapsed : null,
+        frameMs: distribution(frames), longFrames: long.length, longPer10s: (long.length * 10) / seconds,
+        longMaxMs: long.length ? Math.max(...long) : 0,
+        giRebuilds: before && after ? after.rebuilds - before.rebuilds : null,
+        giRebuildReasons: before && after ? Object.fromEntries(Object.keys(after.reasons).map((k) => [k, after.reasons[k] - before.reasons[k]])) : null,
+        giMaxRebuildMs: after?.maxRebuildMs ?? null };
     },
     /** GPU timestamps of `frames` stepped frames: command span, production union and per-scope p50/p95. */
     async timing(frames = 128, timeoutMs = 240000) {

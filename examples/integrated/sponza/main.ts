@@ -275,10 +275,11 @@ function liveReport() {
     timing: {
       renderCallMs: percentile(cpu),
       submissionIntervalMs: percentile(intervals),
+      framesPerSecond: intervals.length ? (1000 * intervals.length) / intervals.reduce((sum, value) => sum + value, 0) : null,
       completeCommandGpuMs: percentile(
         gpu.flatMap((scope) => (scope.commandSpanMs === null ? [] : [scope.commandSpanMs]))
       ),
-      note: "CPU render() calls only. GPU uses the complete command span, including GI and copies; serial samples are not wall FPS."
+      note: "CPU: render() calls that produced a frame. framesPerSecond: produced frames per second over the window (mean interval). GPU uses the complete command span, including GI and copies."
     },
     budget: SPONZA_RESOURCE_BUDGET,
     exposureDiagnostic
@@ -693,7 +694,9 @@ async function start(): Promise<void> {
       const begin = performance.now(),
         before = renderer.frame_count;
       if (allowPanelFrame(renderer)) renderer.render(scene, camera, delta);
-      append(cpu, performance.now() - begin);
+      // Only calls that produced a frame: a call while two frames are in flight
+      // returns at once and would pull the CPU statistic towards zero.
+      if (renderer.frame_count > before) append(cpu, performance.now() - begin);
       if (renderer.deviceLost) throw new Error("WebGPU device lost");
       return renderer.frame_count > before;
     }
@@ -785,10 +788,9 @@ function refreshDetails(): void {
     firstFrame == null
       ? `启动 ${Math.round(s.elapsedMs / 1000)} s`
       : `首帧 ${((firstFrame - started) / 1000).toFixed(1)} s`;
-  ui.text(
-    "quick-fps",
-    s.timing.submissionIntervalMs ? (1000 / s.timing.submissionIntervalMs.p50).toFixed(1) : "--"
-  );
+  // Frames produced per second over the sample window (mean interval), so long
+  // frames lower it; a median interval hides them.
+  ui.text("quick-fps", s.timing.framesPerSecond === null ? "--" : s.timing.framesPerSecond.toFixed(1));
   ui.text("quick-cpu", s.timing.renderCallMs?.p50.toFixed(2) ?? "--");
   ui.text("quick-gpu", s.timing.completeCommandGpuMs?.p50.toFixed(2) ?? "--");
   ui.text(

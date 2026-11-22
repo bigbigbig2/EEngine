@@ -25,7 +25,14 @@ export const HOST_STATE = resolve(root, ".local/lab-host/state.json");
 export const DEFAULT_CHROME = "C:/Program Files/Google/Chrome/Application/chrome.exe";
 // --force-high-performance-gpu: on hybrid-GPU laptops Chrome on Windows otherwise
 // gives WebGPU the integrated adapter regardless of powerPreference.
-export const CHROME_ARGS = Object.freeze(["--force-device-scale-factor=1", "--force-high-performance-gpu"]);
+// --enable-webgpu-developer-features: unquantised GPU timestamps; by default Chrome
+// rounds them to ~65.5 us, which zeroes or inflates every short pass
+// (docs/performance/README.md, "Chrome 时间戳量化").
+export const CHROME_ARGS = Object.freeze([
+  "--force-device-scale-factor=1",
+  "--force-high-performance-gpu",
+  "--enable-webgpu-developer-features"
+]);
 
 /** Sponza starts with GI unless ?gi=0 (the authored preset enables it unconditionally). */
 export function giStartupPlugin() {

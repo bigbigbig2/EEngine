@@ -82,7 +82,10 @@ GI 的闭合：`node validation/labs/gi-visual/closure.mjs --label=<名称> [--b
 2. 参考导出（arcade / atrium / gallery，整体 + 太阳 / 天空分项）；CPU 路径追踪参考随后在后台计算。
 3. 天空可见度（体素 / 网格，probe 射线 / CPU 体素步进）。
 4. 先把推移、摇镜两条路径各走一遍、不测量（让沿途的 GI 世界和 VSM 页就位），再等 D 收敛后测静止 CV。
-5. 推移 / 摇镜闪烁；第 4、5 项各测两遍，两遍的差值就是这次会话自身的测量噪声。最后测运行时切换 GI。
+5. 推移 / 摇镜闪烁；第 4、5 项各测两遍，两遍的差值就是这次会话自身的测量噪声。
+6. 实时走动（回廊 1.4 m/s、中庭 3 m/s，各 10 s）：每个 rAF 渲染一帧，位姿按真实时间推进。记录实际出帧率（`frame_count` 增量）、长帧（出帧间隔 > 2.5 个 vsync，即卡住 3 个以上 vsync）和期间 GI 源目录的重建次数与原因。闭合之前只测静止和固定路径的重投影闪烁，抓不到主线程卡顿造成的掉帧。最后测运行时切换 GI。
+
+计时：lab 的 Chrome 参数里带 `--enable-webgpu-developer-features`（`lab-host` 的 `CHROME_ARGS`、`architecture-reconstruction`），GPU 时间戳不量化。和这之前的逐 pass 数字比较时，见[性能基线](performance/README.md)「计时注意：Chrome 时间戳量化」。
 
 判定分两部分。**回归**：跟 `--baseline` 指定的上一次闭合比（没给就用写在脚本里的 W6 S1 门禁值），稳定性指标的容差会加上本次会话的测量噪声；这部分必须通过。**目标进度**：只报告数值和与目标的差距，不判失败。
 
