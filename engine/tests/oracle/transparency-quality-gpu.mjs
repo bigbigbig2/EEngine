@@ -225,7 +225,8 @@ async function runQualityGpu(initializeOptions = {}) {
         assert.equal(packet.phases.length, 2, "complete insertion phase precedes complete shading phase");
         const selected = [];
         for (const windows of packet.phases) {
-          assert.ok(windows.length > 1, "130 visible clusters must span bounded packets");
+          // One packet per phase (review 10.19): no CPU windows split the cut.
+          assert.equal(windows.length, 1, "130 visible clusters fit one GPU-counted packet");
           const slots = [];
           for (const buffer of windows) {
             await buffer.mapAsync(GPUMapMode.READ);

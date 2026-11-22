@@ -8,6 +8,7 @@ import { DrawSide, TransparencyMode } from "../../.test-dist/material/enums.js";
 import { PerspectiveCamera } from "../../.test-dist/camera/PerspectiveCamera.js";
 import { decodeFloat16 } from "../../.test-dist/core/Float16.js";
 import { GPU_FRAME_INSTANCE_STRIDE, GPU_FRAME_INSTANCE_OFFSETS as FRAME } from "../../.test-dist/gpu/GpuFrameInstanceAbi.js";
+import { VIEW_GEOMETRY_CONTROL_BYTES } from "../../.test-dist/gpu/ViewGeometryAbi.js";
 import { evaluationImageKernels } from "./texture-fixture.mjs";
 
 /** Independent original-source raster. Reference never reads cooked geometry or
@@ -49,7 +50,9 @@ async function runCoverage(clusterRecovery, rejectPressure = false) {
   const renderer = new Renderer({ imageTextureKernels: await evaluationImageKernels(),
     enableVsm: false, enablePhysicalEnvironment: false, ambientOcclusion: { enabled: false },
     screenSpaceReflections: { enabled: false }, globalIllumination: { enabled: false },
-    autoExposure: false, fixedExposure: 1, frameGeometry: { maxBytes: 262144 } });
+    autoExposure: false, fixedExposure: 1, frameGeometry: { maxBytes: 4 * 1024 * 1024 } });
+  // 130 instances x 512 source triangles fit one packet: packet overflow is a
+  // degraded mode with its own counter, not part of this exact-coverage oracle.
   let frame, execution, capture;
   try {
     await renderer.initialize(); renderer.resize(size, size);
@@ -114,8 +117,8 @@ async function runCoverage(clusterRecovery, rejectPressure = false) {
         read[name] = buffer(size * size * bytes, GPUBufferUsage.COPY_DST | GPUBufferUsage.MAP_READ);
         encoder.copyTextureToBuffer({ texture, ...(name === "depth" ? { aspect: "depth-only" } : {}) }, { buffer: read[name], bytesPerRow: size * bytes }, [size, size]);
       }
-      read.control = buffer(64, GPUBufferUsage.COPY_DST | GPUBufferUsage.MAP_READ);
-      encoder.copyBufferToBuffer(execution.refs, 0, read.control, 0, 64); capture.read = read;
+      read.control = buffer(VIEW_GEOMETRY_CONTROL_BYTES, GPUBufferUsage.COPY_DST | GPUBufferUsage.MAP_READ);
+      encoder.copyBufferToBuffer(execution.refs, 0, read.control, 0, VIEW_GEOMETRY_CONTROL_BYTES); capture.read = read;
       read.instances = buffer(execution.instances.size, GPUBufferUsage.COPY_DST | GPUBufferUsage.MAP_READ);
       encoder.copyBufferToBuffer(execution.instances, 0, read.instances, 0, read.instances.size);
     };
@@ -142,7 +145,10 @@ async function runCoverage(clusterRecovery, rejectPressure = false) {
       Object.values(reads).forEach((value) => value.unmap()); capture = undefined;
       const control = new Uint32Array(data.control), source = new Float32Array(data.source), depth = new Float32Array(data.depth);
       const keys = new Uint32Array(data.key), hdr = new Uint16Array(data.hdr);
-      assert.equal(execution.capacity.refs, 128); assert.equal(execution.plan.batches.length, 1, "one traversal batch spans independent packet windows");
+      // One traversal batch, one packet (review 10.19/10.20): refs follow the queue,
+      // the small frameGeometry budget bounds only the triangle payload.
+      assert.ok(execution.capacity.refs >= 130); assert.equal(execution.plan.batches.length, 1, "one traversal batch, one packet");
+      assert.equal(control[20], 0, "no packet triangles dropped"); assert.equal(control[22], 0, "no traversal work dropped");
       assert.equal(control[1], 0);
       assert.equal(control[8], 0, "resident pulling has no compute vertex transforms");
       assert.equal(control[9], 0, "resident pulling has no emitted vertex scratch");
