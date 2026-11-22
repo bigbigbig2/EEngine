@@ -874,7 +874,9 @@ export function nativeSurfaceWgsl(
     needs |= (1 << 5) | (1 << 7);
   }
   const reflections = isSssrProfile(profile.reflections);
-  const gi = !!profile.finalPixel && !!profile.globalIllumination;
+  // Unlit shading declares no GI bindings (nativeSurfaceBindingGroups adds
+  // 17/18 only for lit profiles), so its temporal seed cannot read GI history.
+  const gi = !!profile.finalPixel && !!profile.globalIllumination && !profile.unlit;
   const reactiveDeclaration = profile.finalPixel
     ? nativeTemporalSeedWgsl(0, 6, 8, 9)
     : nativeResponseWgsl(!!profile.reactive);

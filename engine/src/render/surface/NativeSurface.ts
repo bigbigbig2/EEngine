@@ -379,7 +379,10 @@ export class NativeSurface {
   private sourceBindings(frame: NativeSurfaceFrame): NativeSurfaceFrame {
     // Final-Pixel Unlit still publishes a requested emissive source. An
     // Unlit-only scene has no lighting owner; bind a disabled source range.
-    if (this.finalPixel && frame.lightingEntries.length === 0) {
+    // Other lighting entries (e.g. neutral GI views) may still be present, so
+    // test for the source directory itself rather than an empty list.
+    const hasSource = (binding: number) => frame.lightingEntries.some((entry) => entry.binding === binding);
+    if (this.finalPixel && !hasSource(2) && !hasSource(9)) {
       if (this.neutralSourceBuffers === null) {
         this.neutralSourceBuffers = [
           this.device.createBuffer({
@@ -398,6 +401,7 @@ export class NativeSurface {
       frame = {
         ...frame,
         lightingEntries: [
+          ...frame.lightingEntries,
           { binding: 2, resource: { buffer: this.neutralSourceBuffers[0]! } },
           { binding: 9, resource: { buffer: this.neutralSourceBuffers[1]! } }
         ]
@@ -920,7 +924,11 @@ export class NativeSurface {
       entries.length !== layout.length ||
       new Set(entries.map((entry) => entry.binding)).size !== entries.length
     ) {
-      throw new Error("NativeSurface binding resources must exactly cover their compiled profile");
+      throw new Error(
+        `NativeSurface binding resources must exactly cover their compiled profile: layout [${layout
+          .map((entry) => entry.binding)
+          .join(",")}] vs resources [${entries.map((entry) => entry.binding).join(",")}]`
+      );
     }
     for (const expected of layout) {
       const actual = entries.find((entry) => entry.binding === expected.binding);
