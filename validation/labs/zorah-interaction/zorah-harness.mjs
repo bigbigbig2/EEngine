@@ -196,16 +196,6 @@ export async function openZorah({ origin, assets, output }) {
           .find((name) => name.includes(part));
       let preparation = null;
       let rangeIo = null;
-      let envelope = null;
-      try {
-        const url =
-          loaded("/src/render/GeometryTraversalViewEnvelope.ts") ??
-          engine + "src/render/GeometryTraversalViewEnvelope.ts";
-        const live = (await import(url)).geometryViewEnvelopeCounters;
-        envelope = live ? { ...live } : null;
-      } catch {
-        envelope = null;
-      }
       try {
         const url = loaded("/src/assets/codec/CookedAssetPreparation.ts");
         if (url) {
@@ -232,8 +222,26 @@ export async function openZorah({ origin, assets, output }) {
         admissionDeferrals: q.admissionDeferrals ?? null,
         movingUploadCapped: q.movingUploadCapped ?? null,
         packetOverflowFrames: r.streaming?.packetOverflow?.frames ?? null,
+        residency: (() => {
+          const products = r.streaming?.products ?? [];
+          if (!products.length) return null;
+          const sum = (key) => products.reduce((total, p) => total + (p[key] ?? 0), 0);
+          return {
+            residentPages: sum("residentPages"),
+            residentBytes: sum("residentBytes"),
+            capacityBytes: sum("profileCapacityBytes"),
+            globalLimitBytes: products[0].globalCapacityLimitBytes ?? null,
+            evictedPages: sum("evictedPages"),
+            reloads: sum("reloads"),
+            shortTermRerequests: sum("shortTermRerequests"),
+            thrashBytes: sum("thrashBytes"),
+            lifetimeFrames: products[0].averagePageLifetimeFrames ?? null,
+            allocationFailure: products[0].allocationFailure ?? null,
+          };
+        })(),
         packetDroppedTriangles: r.streaming?.packetOverflow?.droppedTriangles ?? null,
-        envelope,
+        traversalDropped: r.streaming?.packetOverflow?.traversalDropped ?? null,
+        traversalPeakWave: r.streaming?.packetOverflow?.peakWave ?? null,
         uploadBudgetExhausted: q.uploadBudgetExhausted ?? 0,
         preparation,
         rangeIo: rangeIo && {
@@ -437,24 +445,26 @@ export function summarizeProbe(raw, before, after) {
       creditWaitingAtEnd: after.preparation?.creditWaiting ?? null,
       movingUploadCapped: after.movingUploadCapped === null ? null : delta("movingUploadCapped"),
       packetOverflowFrames: after.packetOverflowFrames === null ? null : delta("packetOverflowFrames"),
+      residency:
+        after.residency && before.residency
+          ? {
+              residentPagesAtEnd: after.residency.residentPages,
+              residentMiBAtEnd: Math.round(after.residency.residentBytes / 1048576),
+              capacityMiB: Math.round(after.residency.capacityBytes / 1048576),
+              globalLimitMiB:
+                after.residency.globalLimitBytes === null ? null : Math.round(after.residency.globalLimitBytes / 1048576),
+              evictedPages: after.residency.evictedPages - before.residency.evictedPages,
+              reloads: after.residency.reloads - before.residency.reloads,
+              shortTermRerequests: after.residency.shortTermRerequests - before.residency.shortTermRerequests,
+              thrashMiB: Math.round(((after.residency.thrashBytes - before.residency.thrashBytes) / 1048576) * 10) / 10,
+              lifetimeFrames: Math.round(after.residency.lifetimeFrames ?? 0),
+              allocationFailure: after.residency.allocationFailure,
+            }
+          : null,
       packetDroppedTriangles: after.packetDroppedTriangles === null ? null : delta("packetDroppedTriangles"),
+      traversalDropped: after.traversalDropped === null ? null : delta("traversalDropped"),
+      traversalPeakWave: after.traversalPeakWave,
       rangeIo: after.rangeIo,
     },
-    envelope:
-      after.envelope && before.envelope
-        ? {
-            rebuildsPerSecond:
-              Math.round(((after.envelope.rebuilds - before.envelope.rebuilds) / seconds) * 10) / 10,
-            rebuildsOutside: after.envelope.rebuildsOutside - before.envelope.rebuildsOutside,
-            rebuildsFlags: after.envelope.rebuildsFlags - before.envelope.rebuildsFlags,
-            motionFallbacks: (after.envelope.motionFallbacks ?? 0) - (before.envelope.motionFallbacks ?? 0),
-            envelopeProofsCompleted:
-              (after.envelope.envelopeProofsCompleted ?? 0) - (before.envelope.envelopeProofsCompleted ?? 0),
-            exactProofsCompleted:
-              (after.envelope.exactProofsCompleted ?? 0) - (before.envelope.exactProofsCompleted ?? 0),
-            lastTranslation: Math.round((after.envelope.lastTranslation ?? 0) * 100) / 100,
-            lastRotationDegrees: Math.round((after.envelope.lastRotationDegrees ?? 0) * 10) / 10,
-          }
-        : null,
   };
 }
