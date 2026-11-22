@@ -39,6 +39,7 @@
 
 | 脚本 | 用时 | 内容 |
 | --- | --- | --- |
+| `bistro-walk.mjs` | 约 7 min | GI 世界端 V4 阶段 0 的 Bistro 基线：GI 开 / 关各冷加载一次（0.75 + FSR3、固定曝光 5），三个静止机位的出帧、截图、世界构成（`page.mjs` 的 `worldAudit()`）与射线分类，10 s 走动的主线程 / 出帧间隔与 GI 重建，阴影亮度比；输出 `.local/audit/gi-world-v4/` |
 | `sky-check.mjs` | 约 1 分钟 | 闭合项：体素 / 真实网格（深度缓冲）天空可见度，probe 射线 / CPU 体素模拟 |
 | `gi-check.mjs` | 约 1.5 分钟 | 最差机位的可加性（太阳 + 天空 = 全部）与静止 D 噪声 |
 | `r0.mjs` | 约 4 分钟 | 光照分解（diffuse / specular / direct）与体素太阳可见性审计 |

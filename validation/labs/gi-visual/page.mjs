@@ -210,6 +210,52 @@ export function install() {
       const control = new Uint32Array(await readBuffer(renderer.device, store.control, STORE.controlHeaderWords * 4));
       return { lookup, gather: { unknown: control[STORE.control.unknownSamples], hit: control[STORE.control.hitSamples], miss: control[STORE.control.missSamples] } };
     },
+    /** GI world V4 stage 0: per-level composition of the world (lookup states incl.
+     * ring collisions) and of the M1 directory rows (unknown / empty / sources /
+     * capacity rejected), against the physical brick capacity. */
+    async worldAudit() {
+      const world = gi()?.world;
+      const store = world?.world;
+      if (!store) return null;
+      const capacity = store.capacity;
+      const dimension = Math.round(Math.cbrt(capacity.ringCount / Math.max(1, world.settings?.levels ?? 5)));
+      const levels = Math.round(capacity.ringCount / dimension ** 3);
+      const words = new Uint32Array(await readBuffer(renderer.device, store.bricks, capacity.bricksBytes));
+      const names = Object.fromEntries(Object.entries(STORE.lookupStatus).map(([k, v]) => [v, k]));
+      const perLevel = Array.from({ length: levels }, (_, level) => ({ level, lookup: { outside: 0, empty: 0, surface: 0, unknown: 0, collision: 0 },
+        rows: { unknown: 0, empty: 0, sources: 0, rejected: 0, other: 0, total: 0 } }));
+      for (let ring = 0; ring < capacity.ringCount; ring++) {
+        const state = words[capacity.lookupWordBase + ring * 4 + 3];
+        const entry = perLevel[Math.floor(ring / dimension ** 3)].lookup;
+        if ((state & STORE.lookupCollision) !== 0) entry.collision++;
+        else entry[names[state & 0x7f] ?? "outside"]++;
+      }
+      const snapshot = world.current ?? null;
+      let rowsRead = false;
+      if (snapshot?.rows && snapshot.bricks) {
+        const rows = new Uint32Array(await readBuffer(renderer.device, snapshot.rows, Math.max(32, snapshot.bricks.length * 32)));
+        for (let i = 0; i < snapshot.bricks.length; i++) {
+          const level = snapshot.bricks[i].level;
+          const state = rows[i * 8 + 3];
+          const r = perLevel[level]?.rows;
+          if (!r) continue;
+          r.total++;
+          if (state === 0) r.unknown++;
+          else if (state === 1) r.empty++;
+          else if (state === 2) r.sources++;
+          else if (state === 4) r.rejected++;
+          else r.other++;
+        }
+        rowsRead = true;
+      }
+      const sum = (pick) => perLevel.reduce((n, l) => n + pick(l), 0);
+      return {
+        levels, dimension, physicalCapacity: snapshot?.layout?.physicalCapacity ?? null, rowsRead,
+        // Bricks that need a physical slot (have sources), granted or rejected.
+        slotDemand: sum((l) => l.rows.sources + l.rows.rejected), slotRejected: sum((l) => l.rows.rejected),
+        perLevel
+      };
+    },
     async rays() {
       const current = screen();
       if (!current) return null;
