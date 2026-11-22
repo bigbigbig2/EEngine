@@ -23,6 +23,7 @@ import { geometryAnalysisResidentBytes } from "../../.test-dist/assets/geometry-
 import { cloneGeometryProductDescriptorV1 } from "../../.test-dist/assets/geometry-product/GeometryProductV1.js";
 import { ModelAsset } from "../../.test-dist/assets/ModelAsset.js";
 import { ModelDefinition } from "../../.test-dist/assets/ModelDefinition.js";
+import { RangeStageStore } from "../../.test-dist/assets/RangeIoStaging.js";
 
 globalThis.GPUBufferUsage ??= { STORAGE: 128, COPY_DST: 8 };
 
@@ -390,6 +391,104 @@ test("Cooked Worker batch validates, transfers, cancels, re-registers and releas
     preparation.dispose();
     server.closeAllConnections();
     await new Promise((resolve) => server.close(resolve));
+  }
+});
+
+/** The production stage store on this thread standing in for one range IO
+ * Worker; the decode Worker realm claims over real transferred MessagePorts. */
+function stagingTransport() {
+  const store = new RangeStageStore();
+  const live = new Set();
+  let nextId = 1,
+    nextClient = 1;
+  return {
+    store,
+    live,
+    stage(url, init, start, bytes, signal, error) {
+      const id = nextId++;
+      store.open(id);
+      live.add(id);
+      const controller = new AbortController();
+      const onAbort = () => controller.abort(signal.reason);
+      signal?.addEventListener("abort", onAbort, { once: true });
+      const done = (async () => {
+        try {
+          const end = start + BigInt(bytes) - 1n;
+          const response = await fetch(url, { signal: controller.signal, headers: { Range: `bytes=${start}-${end}` } });
+          if (response.status !== 206) throw error(`server did not honor byte range (${response.status})`);
+          const buffer = await response.arrayBuffer();
+          if (!store.fulfil(id, buffer)) throw new DOMException("Staged range released", "AbortError");
+          return buffer.byteLength;
+        } catch (cause) {
+          store.fail(id, String(cause?.message ?? cause), controller.signal.aborted);
+          throw cause;
+        } finally {
+          signal?.removeEventListener("abort", onAbort);
+        }
+      })();
+      return {
+        io: 0,
+        id,
+        done,
+        release() {
+          controller.abort(new DOMException("Staged range released", "AbortError"));
+          store.release(id);
+          live.delete(id);
+        },
+      };
+    },
+    connect() {
+      const client = nextClient++;
+      const channel = new MessageChannel();
+      store.connect(client, channel.port1);
+      return { ports: [channel.port2], close: () => store.disconnect(client) };
+    },
+  };
+}
+
+test("staged geometry ranges reach the decode Worker off this thread, equal the inline path and are all released", async () => {
+  const { registration, payload } = await fixture();
+  const server = await payloadServer(payload);
+  const transport = stagingTransport();
+  const inline = new CookedAssetPreparation({ maxWorkers: 1, rangeIo: null });
+  const staged = new CookedAssetPreparation({ maxWorkers: 1, rangeIo: transport });
+  const source = { ...registration, url: server.url };
+  const inlineSession = inline.openSession(),
+    stagedSession = staged.openSession();
+  try {
+    const expected = await inline.readGeometry(inlineSession, source, [1, 0]);
+    const actual = await staged.readGeometry(stagedSession, source, [1, 0]);
+    for (let index = 0; index < expected.length; index++) {
+      assert.equal(actual[index].pageId, expected[index].pageId);
+      assert.deepEqual([...new Uint8Array(actual[index].bytes)], [...new Uint8Array(expected[index].bytes)]);
+      assert.deepEqual([...new Uint8Array(actual[index].queryBytes)], [...new Uint8Array(expected[index].queryBytes)]);
+    }
+    [...expected, ...actual].forEach(releasePreparedPage);
+    assert.ok(staged.evidence().geometryStagedRanges > 0, "every envelope must be staged");
+    assert.equal(inline.evidence().geometryStagedRanges, 0);
+    await waitUntil(() => transport.live.size === 0);
+
+    const cancelled = new AbortController();
+    cancelled.abort(new Error("cancel staged"));
+    await assert.rejects(staged.readGeometry(stagedSession, source, [0], cancelled.signal), /cancel staged/);
+    const racing = new AbortController();
+    const raced = staged.readGeometry(stagedSession, source, [0, 1], racing.signal);
+    setTimeout(() => racing.abort(new Error("cancel racing")), 0);
+    await raced.then(
+      (pages) => pages.forEach(releasePreparedPage),
+      (error) => assert.match(String(error?.message ?? error), /cancel racing|abort/i),
+    );
+    const retry = await staged.readGeometry(stagedSession, source, [0]);
+    retry.forEach(releasePreparedPage);
+    await waitUntil(() => transport.live.size === 0);
+    assert.equal(transport.store.stagedBytes, 0);
+    assert.equal(transport.store.openEntries, 0);
+  } finally {
+    inline.closeSession(inlineSession);
+    staged.closeSession(stagedSession);
+    inline.dispose();
+    staged.dispose();
+    await server.close();
   }
 });
 

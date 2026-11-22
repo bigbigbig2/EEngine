@@ -330,7 +330,8 @@ GPU 解码、OPFS 持久缓存、渲染器进 Worker、软件光栅（见第 5 �
 | B | 空窗口固定开销（10.8 方案 1） | window GPU oracle | 已实现（10.10）；浏览器实测留到闭合 |
 | B | 2 / 3 帧在途 A/B（10.9 方案 3） | 闭合运动段 | 留到闭合 |
 | C | 格式升级（10.5） | E1 画面 + 闭合流程 + 完整 cook 一次 | 待做 |
-| D | D1–D3 | 闭合流程、长帧 | 待做 |
+| D | D1 IO Worker 直连 cooked Worker（10.11、10.12） | 契约测试 + 闭合 | 已实现；浏览器实测留到闭合 |
+| D | D2 共享暂存、D3 一个预算一个队列 | 闭合流程、长帧 | 待做 |
 
 规则：同一概念只有一份实现（如布局规则只在 `geometryPageLayoutHints`）；生产快路径与校验路径分开；格式只在阶段 C 升级一次；性能决策同条件重复测量；完整 Zorah 只在里程碑跑。
 
@@ -414,3 +415,16 @@ B 的方案改为“让空窗口几乎不花时间”，不改认证契约：
 6. **单一生产路径**：没有 `RangeIoTransport` 的环境（无 Worker 能力）不再在主线程读几何，直接报能力不足；单测改用注入的内存 IO Worker，不保留主线程切片的兼容分支。
 
 **验收**：单测覆盖字节先到、任务先到、取消早于或晚于到达、Worker 终止、共享 envelope 的跨槽复制；闭合时比较 Worker→主线程接收 p50（现在约 20 ms）与近景 / 运动指标。D2（解码结果写 SAB 环形区）在 D1 之后做，D3（一个预算一个队列）在 D2 之后做。
+
+### 10.12 D1 实现（与 10.11 设计的差异）
+
+实现时把 10.11 的“规划时定槽、IO Worker 推送”改成了**拉取**，原因是池按需创建、替换和退休 Worker，规划时选定的槽可能还不存在，而且 envelope 在读取期间还会被后续规划加入新的消费者。
+
+- **暂存**：`RangeIoTransport.stage()` 让 IO Worker 读完后把 envelope 留在本地（`RangeStageStore`），主线程只收到不带字节的 `staged` 回执，用于计量、IO 准入归还和错误。
+- **认领**：每个 cooked Worker 创建时由 `connect()` 拿到通往每个 IO Worker 的 MessagePort。批次输入只写 `{ io, id, at, bytes }`；cooked Worker 收到批次就立刻通过端口认领切片，IO Worker 读完即回给它，主线程不在这条路径上。每个认领拿到独立切片（envelope 在读取中仍可能新增消费者）。
+- **提交时机**：批次在 envelope 的 IO **开始**（通过 64 路 IO 准入）后就提交到池，不再等字节回到主线程；因为批次可能在 Worker 里等 IO，流水线深度 2 → 3。
+- **顺序**：认领和打开走不同的端口。id 在每个 IO Worker 上按递增顺序打开，比已打开 id 都大的认领先挂起等待；已打开但不在的 id 视为已释放，按取消返回。
+- **释放**：envelope 记录未结束的批次数，计数归零且回执已到时 `release()`；所有使用者取消时中止读取并释放。取消已投递的暂存批次只丢弃回执、不终止 Worker（`discardOnCancel`），因为认领失败后 Worker 会自己结束这一批。
+- **错误**：批次失败时等待对应 envelope 的回执，用原始 IO 错误拒绝，与内联路径一致；成功路径不等待回执。
+- **保留的内联路径**：启动阶段的 range reader（`AssetRangeScheduler` 持有计划和缓存，只在主线程有）和没有 range IO Worker 的环境（Node 测试）仍随批次携带字节。几何协议 16 → 17。
+- **验证**：`range-io-staging` 单测（提前认领、释放后认领、失败与越界、断开、取消不终止 Worker）；`cooked-asset-worker` 契约测试新增一条：真实 Worker realm 经真实 MessagePort 认领，页字节与内联路径逐字节相同，提前取消、读取中取消和重试后所有暂存 envelope 都已释放。`test:node` 无新增失败（`native-material-bindings`、`native-visibility` 两条是已知失败，清单里记录的是另一个检出路径），`check:quick` 通过。浏览器里两个真实 Worker 之间的路径只有加载真实 release 才会走到，留到闭合。

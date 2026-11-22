@@ -33,6 +33,8 @@ export interface AssetWorkerPoolOptions {
    * receipt. The Worker must process pipelined tasks in arrival order.
    */
   readonly pipelineDepth?: number;
+  /** Called once per created Worker when it leaves the pool (retired, failed or disposed). */
+  readonly onWorkerRemoved?: (worker: Worker) => void;
 }
 
 export interface AssetWorkerRegistration {
@@ -54,6 +56,12 @@ export interface AssetWorkerTask<TRequest> {
   readonly registrations?: readonly AssetWorkerRegistration[];
   /** May queue behind another pipelined task in the same Worker (see pipelineDepth). */
   readonly pipelined?: boolean;
+  /**
+   * Cancelling this task after it was posted only discards its receipt; the
+   * Worker is never terminated for it. For tasks whose Worker-side work ends
+   * promptly once their inputs are withdrawn (staged inputs).
+   */
+  readonly discardOnCancel?: boolean;
 }
 
 export interface AssetWorkerPoolEvidence {
@@ -221,6 +229,7 @@ export class AssetWorkerPool {
       slot.worker.terminate();
       for (const release of slot.directoryCredits.values()) release();
       slot.directoryCredits.clear();
+      this.options.onWorkerRemoved?.(slot.worker);
     }
     this.workers.length = 0;
   }
@@ -243,6 +252,7 @@ export class AssetWorkerPool {
             this.creatingWorkers--;
             if (this.disposed) {
               worker.terminate();
+              this.options.onWorkerRemoved?.(worker);
               return;
             }
             const slot: WorkerSlot = {
@@ -478,9 +488,13 @@ export class AssetWorkerPool {
       this.detachAbort(entry);
       record.cancelled = true;
       entry.reject(abortError());
-      // With a live task queued alongside, let this one finish and discard its
-      // receipt; otherwise stop the Worker as before.
-      if (slot.inFlight.every((candidate) => candidate.cancelled)) {
+      // With a live task queued alongside, or a task that ends on its own once
+      // its inputs are withdrawn, let it finish and discard its receipt;
+      // otherwise stop the Worker as before.
+      if (
+        !entry.task.discardOnCancel &&
+        slot.inFlight.every((candidate) => candidate.cancelled)
+      ) {
         this.abandon(slot, null);
         this.removeWorker(slot, true);
         this.pump();
@@ -513,6 +527,9 @@ export class AssetWorkerPool {
     const index = this.workers.indexOf(slot);
     if (index >= 0) this.workers.splice(index, 1);
     if (terminate) slot.worker.terminate();
+    if (index >= 0) {
+      this.options.onWorkerRemoved?.(slot.worker);
+    }
     for (const release of slot.directoryCredits.values()) release();
     slot.directoryCredits.clear();
     slot.directories.clear();

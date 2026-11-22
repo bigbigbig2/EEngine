@@ -15,6 +15,9 @@
 // Optionally the Worker keeps an origin-private (OPFS) cache of exact ranges
 // for URLs containing `cacheMatch`; consumers still verify content identity,
 // so the cache can make a read faster but never changes what is accepted.
+//
+// stage() keeps the payload in the IO Worker for decode Workers connected with
+// connect() (RangeIoStaging.ts); the calling thread receives only a receipt.
 
 export type RangeIoCacheMode = "none" | "opfs";
 
@@ -39,12 +42,31 @@ export interface RangeIoCacheStats {
   readonly errors: number;
 }
 
+/** A range kept in an IO Worker until release(). */
+export interface RangeIoStagedRead {
+  /** IO Worker index, the port index a decode Worker claims through. */
+  readonly io: number;
+  readonly id: number;
+  /** Resolves with the staged byte count; rejects as read() does. */
+  readonly done: Promise<number>;
+  /** Drops the staged bytes (and cancels the fetch if still running). Idempotent. */
+  release(): void;
+}
+
+/** One decode Worker's ports, indexed like RangeIoStagedRead.io. */
+export interface RangeIoClientLink {
+  readonly ports: readonly MessagePort[];
+  close(): void;
+}
+
 export interface RangeIoEvidence {
   readonly workers: number;
   readonly cache: RangeIoCacheMode;
   readonly requests: number;
   readonly bytes: number;
   readonly inFlight: number;
+  /** Ranges kept in IO Workers for decode Workers (fetching or fetched). */
+  readonly staged: number;
   readonly cacheStats: RangeIoCacheStats;
 }
 
@@ -60,7 +82,8 @@ const EMPTY_STATS: RangeIoCacheStats = Object.freeze({
 });
 
 interface Pending {
-  readonly resolve: (buffer: ArrayBuffer) => void;
+  readonly kind: "read" | "stage";
+  readonly resolve: (value: ArrayBuffer | number) => void;
   readonly reject: (error: unknown) => void;
   readonly error: (message: string) => Error;
   readonly slot: number;
@@ -72,6 +95,7 @@ interface WorkerReply {
   readonly id?: number;
   readonly ok?: boolean;
   readonly buffer?: ArrayBuffer;
+  readonly bytes?: number;
   readonly message?: string;
   readonly abort?: boolean;
   readonly cache?: RangeIoCacheStats;
@@ -122,7 +146,9 @@ export class RangeIoTransport {
   readonly #cacheStats: RangeIoCacheStats[] = [];
   readonly #pending = new Map<number, Pending>();
   readonly #cache: RangeIoCacheMode;
+  readonly #staged = new Set<number>();
   #nextId = 1;
+  #nextClient = 1;
   #requests = 0;
   #bytes = 0;
   #broken: Error | null = null;
@@ -205,7 +231,8 @@ export class RangeIoTransport {
       };
       signal?.addEventListener("abort", onAbort, { once: true });
       this.#pending.set(id, {
-        resolve,
+        kind: "read",
+        resolve: resolve as (value: ArrayBuffer | number) => void,
         reject,
         error,
         slot,
@@ -222,6 +249,111 @@ export class RangeIoTransport {
         bytes
       });
     });
+  }
+
+  /**
+   * Like read(), but the payload stays in the IO Worker until release(); decode
+   * Workers linked with connect() claim slices of it. Ids open in increasing
+   * order per IO Worker, before any batch that names them is posted.
+   */
+  stage(
+    url: string,
+    init: RequestInit,
+    start: bigint,
+    bytes: number,
+    signal: AbortSignal | null | undefined,
+    error: (message: string) => Error
+  ): RangeIoStagedRead {
+    if (this.#destroyed || this.#broken) {
+      const failure = this.#broken ?? new Error("Range IO transport is destroyed");
+      return { io: 0, id: 0, done: Promise.reject(failure), release: () => undefined };
+    }
+    if (signal?.aborted) {
+      return { io: 0, id: 0, done: Promise.reject(signal.reason), release: () => undefined };
+    }
+    const absolute = new URL(url, location.href).href;
+    const slot =
+      this.#cache === "opfs" ? keySlot(absolute, start, bytes, this.#workers.length) : this.#leastLoaded();
+    const worker = this.#workers[slot]!;
+    const id = this.#nextId++;
+    const forwarded: Record<string, unknown> = {};
+    for (const [key, value] of Object.entries(init)) {
+      if (key !== "signal") {
+        forwarded[key] = value;
+      }
+    }
+    let released = false;
+    const release = () => {
+      if (released) {
+        return;
+      }
+      released = true;
+      this.#staged.delete(id);
+      const pending = this.#settle(id);
+      worker.postMessage({ kind: "release", id });
+      pending?.reject(new DOMException("Staged range released", "AbortError"));
+    };
+    const done = new Promise<number>((resolve, reject) => {
+      const onAbort = () => {
+        const pending = this.#settle(id);
+        released = true;
+        this.#staged.delete(id);
+        worker.postMessage({ kind: "release", id });
+        pending?.reject(signal!.reason);
+      };
+      signal?.addEventListener("abort", onAbort, { once: true });
+      this.#pending.set(id, {
+        kind: "stage",
+        resolve: resolve as (value: ArrayBuffer | number) => void,
+        reject,
+        error,
+        slot,
+        cleanup: () => signal?.removeEventListener("abort", onAbort)
+      });
+    });
+    this.#staged.add(id);
+    this.#load[slot]!++;
+    this.#requests++;
+    worker.postMessage({
+      kind: "stage",
+      id,
+      url: absolute,
+      init: forwarded,
+      start: start.toString(),
+      bytes
+    });
+    return { io: slot, id, done, release };
+  }
+
+  /** MessagePorts for one decode Worker, one per IO Worker. close() when that Worker retires. */
+  connect(): RangeIoClientLink {
+    if (this.#destroyed) {
+      throw new Error("Range IO transport is destroyed");
+    }
+    const client = this.#nextClient++;
+    const ports = this.#workers.map((worker) => {
+      const channel = new MessageChannel();
+      worker.postMessage({ kind: "connect", client, port: channel.port1 }, [channel.port1]);
+      return channel.port2;
+    });
+    let closed = false;
+    return {
+      ports,
+      close: () => {
+        if (closed) {
+          return;
+        }
+        closed = true;
+        if (!this.#destroyed) {
+          for (const worker of this.#workers) {
+            worker.postMessage({ kind: "disconnect", client });
+          }
+        }
+        for (const port of ports) {
+          port.close();
+        }
+      }
+    };
   }
 
   evidence(): RangeIoEvidence {
@@ -242,6 +374,7 @@ export class RangeIoTransport {
       requests: this.#requests,
       bytes: this.#bytes,
       inFlight: this.#pending.size,
+      staged: this.#staged.size,
       cacheStats: Object.freeze(cacheStats)
     });
   }
@@ -286,15 +419,24 @@ export class RangeIoTransport {
       this.#cacheStats[slot] = Object.freeze({ ...message.cache });
       return;
     }
-    if (message?.kind !== "read" || typeof message.id !== "number") {
+    if ((message?.kind !== "read" && message?.kind !== "staged") || typeof message.id !== "number") {
       return;
     }
     const pending = this.#pending.get(message.id);
-    if (!pending || pending.slot !== slot) {
+    if (!pending || pending.slot !== slot || (pending.kind === "stage") !== (message.kind === "staged")) {
       return;
     }
     this.#settle(message.id);
-    if (message.ok && message.buffer instanceof ArrayBuffer) {
+    if (message.kind === "staged") {
+      if (message.ok && typeof message.bytes === "number") {
+        this.#bytes += message.bytes;
+        pending.resolve(message.bytes);
+      } else if (message.abort) {
+        pending.reject(new DOMException(message.message ?? "Range read aborted", "AbortError"));
+      } else {
+        pending.reject(pending.error(message.message ?? "Range IO worker staged no payload"));
+      }
+    } else if (message.ok && message.buffer instanceof ArrayBuffer) {
       this.#bytes += message.buffer.byteLength;
       pending.resolve(message.buffer);
     } else if (message.abort) {

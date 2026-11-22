@@ -5,6 +5,11 @@
 //
 // The response checks and their messages are the ones HttpRangeReadablePackV6
 // applies on the calling thread; the caller rethrows them with its own type.
+//
+// A staged read keeps the payload here instead of transferring it back; decode
+// Workers claim slices over their own MessagePorts (RangeIoStaging.ts).
+
+import { RangeStageStore } from "../RangeIoStaging.js";
 
 interface ReadMessage {
   readonly kind: "read";
@@ -21,11 +26,22 @@ interface ConfigureMessage {
   readonly cacheBytes: number;
   readonly cacheMatch?: string;
 }
-type Message = ReadMessage | ConfigureMessage | { readonly kind: "cancel"; readonly id: number };
+interface StageMessage extends Omit<ReadMessage, "kind"> {
+  readonly kind: "stage";
+}
+type Message =
+  | ReadMessage
+  | StageMessage
+  | ConfigureMessage
+  | { readonly kind: "cancel"; readonly id: number }
+  | { readonly kind: "release"; readonly id: number }
+  | { readonly kind: "connect"; readonly client: number; readonly port: MessagePort }
+  | { readonly kind: "disconnect"; readonly client: number };
 
 const scope = self as unknown as DedicatedWorkerGlobalScope;
 const controllers = new Map<number, AbortController>();
 let cache: RangeCache | null = null;
+const staged = new RangeStageStore();
 
 scope.onmessage = (event: MessageEvent<Message>) => {
   const message = event.data;
@@ -38,25 +54,56 @@ scope.onmessage = (event: MessageEvent<Message>) => {
     controllers.get(message.id)?.abort(new DOMException("Range read cancelled", "AbortError"));
   } else if (message.kind === "read") {
     void read(message);
+  } else if (message.kind === "stage") {
+    void stage(message);
+  } else if (message.kind === "release") {
+    controllers.get(message.id)?.abort(new DOMException("Staged range released", "AbortError"));
+    staged.release(message.id);
+  } else if (message.kind === "connect") {
+    staged.connect(message.client, message.port);
+  } else if (message.kind === "disconnect") {
+    staged.disconnect(message.client);
   }
 };
+
+async function fetchOrCached(message: ReadMessage | StageMessage, signal: AbortSignal): Promise<ArrayBuffer> {
+  const start = BigInt(message.start);
+  const cached = cache?.accepts(message.url) ? await cache.get(message.url, start, message.bytes) : undefined;
+  const buffer = cached ?? (await fetchRange(message.url, message.init, start, message.bytes, signal));
+  if (!cached && cache?.accepts(message.url)) {
+    await cache.put(message.url, start, new Uint8Array(buffer));
+  }
+  return buffer;
+}
+
+/** Fetch into the stage store; the UI thread gets a receipt without bytes. */
+async function stage(message: StageMessage): Promise<void> {
+  const controller = new AbortController();
+  controllers.set(message.id, controller);
+  staged.open(message.id);
+  try {
+    const buffer = await fetchOrCached(message, controller.signal);
+    if (!staged.fulfil(message.id, buffer)) {
+      throw new DOMException("Staged range released", "AbortError");
+    }
+    scope.postMessage({ kind: "staged", id: message.id, ok: true, bytes: buffer.byteLength });
+  } catch (error) {
+    const abort = controller.signal.aborted || (error instanceof DOMException && error.name === "AbortError");
+    const text = error instanceof Error ? error.message : String(error);
+    staged.fail(message.id, text, abort);
+    scope.postMessage({ kind: "staged", id: message.id, ok: false, abort, message: text });
+  } finally {
+    controllers.delete(message.id);
+    cache?.reportSoon();
+  }
+}
 
 async function read(message: ReadMessage): Promise<void> {
   const controller = new AbortController();
   controllers.set(message.id, controller);
   try {
-    const start = BigInt(message.start);
-    const cached = cache?.accepts(message.url)
-      ? await cache.get(message.url, start, message.bytes)
-      : undefined;
-    const buffer =
-      cached ?? (await fetchRange(message.url, message.init, start, message.bytes, controller.signal));
-    if (!cached && cache?.accepts(message.url)) {
-      await cache.put(message.url, start, new Uint8Array(buffer));
-    }
-    scope.postMessage({ kind: "read", id: message.id, ok: true, buffer, cached: cached !== undefined }, [
-      buffer
-    ]);
+    const buffer = await fetchOrCached(message, controller.signal);
+    scope.postMessage({ kind: "read", id: message.id, ok: true, buffer }, [buffer]);
   } catch (error) {
     scope.postMessage({
       kind: "read",

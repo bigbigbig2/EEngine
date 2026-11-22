@@ -10,7 +10,22 @@ import type {
   GeometryPageDirectoryV4,
   VertexFormatRecordV4,
 } from "../GeometryAbiV4.js";
-export const COOKED_GEOMETRY_PROTOCOL_VERSION = 16;
+// 17: batch inputs may name a range staged in an IO Worker instead of carrying bytes.
+export const COOKED_GEOMETRY_PROTOCOL_VERSION = 17;
+
+/** One decode input: bytes carried with the batch, or a slice the Worker claims from an IO Worker. */
+export type CookedGeometryBatchInput =
+  | { readonly key: string; readonly bytes: Uint8Array<ArrayBuffer> }
+  | {
+      readonly key: string;
+      readonly staged: { readonly io: number; readonly id: number; readonly at: number; readonly bytes: number };
+    };
+
+/** Sent once to a new cooked Worker: one port per range IO Worker. */
+export interface CookedWorkerIoPorts {
+  readonly kind: "io-ports";
+  readonly ports: readonly MessagePort[];
+}
 
 export interface CookedGeometryRegistration {
   readonly descriptor: GeometryProductDescriptorV1;
@@ -73,7 +88,7 @@ export interface CookedGeometryBatch {
   /** Derive provoking topology; false only when every known device has primitive-index. */
   readonly drawProvoking: boolean;
   /** Already fetched under shared IO/encoded credit; views may share a range. */
-  readonly inputs: readonly { readonly key: string; readonly bytes: Uint8Array<ArrayBuffer> }[];
+  readonly inputs: readonly CookedGeometryBatchInput[];
   readonly registrations?: readonly {
     readonly key: string;
     readonly value: CookedGeometryWorkerRegistration;

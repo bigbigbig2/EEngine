@@ -25,7 +25,13 @@ import {
   type CookedTaskHeader,
 } from "./CookedAssetProtocol.js";
 import type { GeometryForwardedIndices } from "../geometry-product/GeometryForwardedIndices.js";
-import type { CookedGeometryBatch, CookedGeometryBatchResult } from "./CookedAssetProtocol.js";
+import type {
+  CookedGeometryBatch,
+  CookedGeometryBatchInput,
+  CookedGeometryBatchResult,
+  CookedWorkerIoPorts,
+} from "./CookedAssetProtocol.js";
+import { RangeIoTransport, type RangeIoClientLink, type RangeIoStagedRead } from "../RangeIoTransport.js";
 import { loadAssetBatch } from "../AssetLoadBatch.js";
 import {
   markPageIntegrityPreverifiedV1,
@@ -66,7 +72,7 @@ export interface ImagePageDelivery {
   failed(id: number, error: unknown): void;
 }
 import type { AssetAccessObserver, AssetAccessEvent } from "../AssetRelease.js";
-import { HttpRangeReadablePackV6, rangeFetchPriority } from "../OegPackV6.js";
+import { HttpRangeReadablePackV6, OegPackV6Error, rangeFetchPriority } from "../OegPackV6.js";
 import type { AssetRangeRead } from "../AssetRangeScheduler.js";
 import type { ReleaseStartupTask, ReleaseStartupResult } from "../ReleaseStartup.js";
 
@@ -123,8 +129,14 @@ interface GeometryEnvelope {
   readonly abort: AbortController;
   /** Decode tasks that take slices; 1 lets that task take the payload whole. */
   consumers: number;
+  /** Decode batches that have not settled yet; a staged envelope is released at 0. */
+  remaining: number;
   settled: boolean;
-  promise: Promise<Uint8Array<ArrayBuffer>>;
+  /** Inline payload, or null once a staged envelope is in its IO Worker. */
+  promise: Promise<Uint8Array<ArrayBuffer> | null>;
+  /** Staged envelopes: resolves when the IO Worker read has started (after IO admission). */
+  opened?: Promise<RangeIoStagedRead>;
+  staged?: RangeIoStagedRead;
   addUser(signal: AbortSignal): void;
 }
 
@@ -196,6 +208,12 @@ export class CookedAssetPreparation {
   readonly #accessObservers = new Map<string, AssetAccessObserver>();
   readonly #maxConcurrentRanges: number;
   readonly #rangeReaders = new Map<string, AssetRangeRead>();
+  /** Explicit transport (tests), or undefined for the page's shared one. */
+  readonly #rangeIoOption: RangeIoTransport | null | undefined;
+  /** The transport cooked Workers are linked to; staging only while it is still current. */
+  #rangeIo: RangeIoTransport | null | undefined;
+  readonly #ioLinks = new Map<Worker, RangeIoClientLink>();
+  #geometryStagedRanges = 0;
 
   setRangeReader(session: string, read: AssetRangeRead): void {
     this.#assertSession(session);
@@ -242,8 +260,11 @@ export class CookedAssetPreparation {
       maxTemporaryBytes?: number;
       createWorker?: () => Worker | Promise<Worker>;
       maxEncodedBytes?: number;
+      /** Range IO Workers that stage geometry for decode Workers; null keeps bytes on this thread. */
+      rangeIo?: RangeIoTransport | null;
     } = {},
   ) {
+    this.#rangeIoOption = options.rangeIo;
     // HTTP and decode are independent stages. Range lanes overlap per-request
     // latency; encoded/ready byte credit still bounds prefetch memory. A moved
     // camera refills thousands of one-page reads across hundreds of Products,
@@ -291,8 +312,13 @@ export class CookedAssetPreparation {
       maxWorkers,
       maxInFlightEstimatedBytes: taskBytes,
       maxRegistrationBytes: Math.min(64 * MiB, Math.floor(taskBytes / maxWorkers / 2)),
-      // Geometry batches queue one deep per Worker (the Worker runs them in order).
-      pipelineDepth: 2,
+      // Geometry batches queue behind the running one (the Worker runs them in
+      // order). A staged batch may wait for its IO there, so one more is posted.
+      pipelineDepth: 3,
+      onWorkerRemoved: (worker) => {
+        this.#ioLinks.get(worker)?.close();
+        this.#ioLinks.delete(worker);
+      },
       retainRegistration: (bytes) => this.#credit.tryAcquireTotal(bytes),
       registrationShortfall: () => this.#credit.totalShortfall(),
       acceptRegistrations: (result) => {
@@ -340,15 +366,36 @@ export class CookedAssetPreparation {
         }
         return bytes;
       },
-      createWorker:
-        options.createWorker ??
-        (() => {
-          if (typeof Worker === "undefined") {
-            throw new Error("Cooked assets require Dedicated Worker support");
-          }
-          return new Worker(new URL("./workers/cooked-asset-worker.js", import.meta.url), { type: "module" });
-        }),
+      createWorker: async () => {
+        const worker = await (
+          options.createWorker ??
+          (() => {
+            if (typeof Worker === "undefined") {
+              throw new Error("Cooked assets require Dedicated Worker support");
+            }
+            return new Worker(new URL("./workers/cooked-asset-worker.js", import.meta.url), { type: "module" });
+          })
+        )();
+        const transport = this.#stagingTransport();
+        if (transport) {
+          const link = transport.connect();
+          this.#ioLinks.set(worker, link);
+          const message: CookedWorkerIoPorts = { kind: "io-ports", ports: link.ports };
+          worker.postMessage(message, [...link.ports]);
+        }
+        return worker;
+      },
     });
+  }
+
+  /** The range IO transport decode Workers are linked to, while it is still the page's current one. */
+  #stagingTransport(): RangeIoTransport | null {
+    if (this.#rangeIoOption !== undefined) {
+      return this.#rangeIoOption;
+    }
+    const current = RangeIoTransport.shared();
+    this.#rangeIo ??= current;
+    return current !== null && current === this.#rangeIo ? current : null;
   }
 
   /**
@@ -1376,6 +1423,7 @@ export class CookedAssetPreparation {
       ranges: this.#ranges,
       geometryFetchedBytes: this.#geometryFetchedBytes,
       geometryHttpRanges: this.#geometryHttpRanges,
+      geometryStagedRanges: this.#geometryStagedRanges,
       geometryLogicalRanges: this.#geometryLogicalRanges,
       geometryLogicalBytes: this.#geometryLogicalBytes,
       geometryEnvelopeJoins: this.#geometryEnvelopeJoins,
@@ -1634,6 +1682,7 @@ export class CookedAssetPreparation {
       }
       for (const envelope of used) {
         envelope.consumers++;
+        envelope.remaining++;
       }
     }
     for (const batch of batches) {
@@ -1689,6 +1738,7 @@ export class CookedAssetPreparation {
       read,
       abort,
       consumers: 0,
+      remaining: 0,
       settled: false,
       promise: undefined!,
       addUser: (signal) => {
@@ -1703,12 +1753,39 @@ export class CookedAssetPreparation {
       },
     };
     const bytes = Number(end - start);
+    // Without a startup range reader, the envelope stays in a range IO Worker
+    // and decode Workers claim their slices from it (review 10.11, D1).
+    const transport = read ? null : this.#stagingTransport();
+    const fetchInit = { ...init, priority: rangeFetchPriority(priority) };
+    const stageable = transport !== null && RangeIoTransport.forwardable(fetchInit);
+    let markOpened: (value: RangeIoStagedRead) => void = () => undefined;
+    let failOpened: (error: unknown) => void = () => undefined;
+    if (stageable) {
+      envelope.opened = new Promise<RangeIoStagedRead>((resolve, reject) => {
+        markOpened = resolve;
+        failOpened = reject;
+      });
+      envelope.opened.catch(() => undefined);
+    }
     envelope.promise = (async () => {
       // Let the synchronous planning register every user before IO starts.
       await Promise.resolve();
       const releaseIo = await this.#io.acquire({ total: 1, encoded: 0, ready: 0 }, priority, abort.signal);
       try {
         const at = performance.now();
+        if (stageable) {
+          const staged = transport.stage(uri, fetchInit, start, bytes, abort.signal, (message) => new OegPackV6Error(message));
+          envelope.staged = staged;
+          markOpened(staged);
+          if ((await staged.done) !== bytes) {
+            throw new Error("Staged geometry range returned a mismatched extent");
+          }
+          this.#ioMs += performance.now() - at;
+          this.#geometryFetchedBytes += bytes;
+          this.#geometryHttpRanges++;
+          this.#geometryStagedRanges++;
+          return null;
+        }
         const payload = new Uint8Array(
           read
             ? await read(uri, start, bytes, abort.signal, priority)
@@ -1728,8 +1805,14 @@ export class CookedAssetPreparation {
     const list = this.#geometryEnvelopes.get(uri) ?? [];
     list.push(envelope);
     this.#geometryEnvelopes.set(uri, list);
+    if (stageable) {
+      envelope.promise.catch((error: unknown) => failOpened(error));
+    }
     const forget = () => {
       envelope.settled = true;
+      if (envelope.remaining <= 0) {
+        envelope.staged?.release();
+      }
       for (const signal of users) {
         signal.removeEventListener("abort", check);
       }
@@ -1764,21 +1847,28 @@ export class CookedAssetPreparation {
       entry.signal.addEventListener("abort", check, { once: true });
     }
     check();
-    try {
-      const envelopes = new Set<GeometryEnvelope>();
-      for (const list of batchItems) {
-        for (const { envelope } of list) {
-          envelopes.add(envelope);
-        }
+    const envelopes = new Set<GeometryEnvelope>();
+    for (const list of batchItems) {
+      for (const { envelope } of list) {
+        envelopes.add(envelope);
       }
+    }
+    try {
       const payloads = new Map<GeometryEnvelope, Uint8Array<ArrayBuffer>>();
+      const stagedReads = new Map<GeometryEnvelope, RangeIoStagedRead>();
+      // A staged envelope only needs its IO Worker read to have started: the
+      // decode Worker waits for the bytes itself, off this thread.
       await Promise.all(
         [...envelopes].map(async (envelope) => {
-          payloads.set(envelope, await envelope.promise);
+          if (envelope.opened) {
+            stagedReads.set(envelope, await envelope.opened);
+          } else {
+            payloads.set(envelope, (await envelope.promise)!);
+          }
         }),
       );
       abort.signal.throwIfAborted();
-      const inputs: { key: string; bytes: Uint8Array<ArrayBuffer> }[] = [];
+      const inputs: CookedGeometryBatchInput[] = [];
       const transfer = new Set<ArrayBuffer>();
       const inputKeys = new Set<string>();
       for (const list of batchItems) {
@@ -1788,8 +1878,13 @@ export class CookedAssetPreparation {
             continue;
           }
           inputKeys.add(key);
-          const payload = payloads.get(envelope)!;
           const at = Number(BigInt(item.offset) - envelope.start);
+          const staged = stagedReads.get(envelope);
+          if (staged) {
+            inputs.push({ key, staged: { io: staged.io, id: staged.id, at, bytes: item.bytes } });
+            continue;
+          }
+          const payload = payloads.get(envelope)!;
           if (envelope.consumers === 1) {
             inputs.push({ key, bytes: payload.subarray(at, at + item.bytes) });
             transfer.add(payload.buffer);
@@ -1839,9 +1934,18 @@ export class CookedAssetPreparation {
         priority,
         signal: abort.signal,
         pipelined: true,
+        // Withdrawing a staged envelope fails its claims, so the Worker ends
+        // the batch by itself; it is never terminated for a cancellation.
+        discardOnCancel: stagedReads.size > 0,
       });
       if (result.kind !== "geometry-batch" || result.results.length !== batch.length) {
         throw new Error("Geometry batch receipt domain mismatch");
+      }
+      if (stagedReads.size > 0 && result.results.some((value) => !value.ok)) {
+        // Report a failed staged read with its own error, as an inline read would.
+        for (const envelope of stagedReads.keys()) {
+          await envelope.promise;
+        }
       }
       for (let i = 0; i < batch.length; i++) {
         const entry = batch[i]!;
@@ -1859,6 +1963,12 @@ export class CookedAssetPreparation {
     } finally {
       for (const entry of batch) {
         entry.signal.removeEventListener("abort", check);
+      }
+      for (const envelope of envelopes) {
+        envelope.remaining--;
+        if (envelope.remaining <= 0 && envelope.settled) {
+          envelope.staged?.release();
+        }
       }
     }
   }

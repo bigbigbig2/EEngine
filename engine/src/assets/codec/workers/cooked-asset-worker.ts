@@ -1,4 +1,6 @@
 import { geometryZstdMemoryBytes } from "../GeometryZstd.js";
+import { StagedRangeClient } from "../../RangeIoStaging.js";
+import type { CookedWorkerIoPorts } from "../CookedAssetProtocol.js";
 import {
   analyzeGeometryProduct,
   geometryAnalysisTransfers,
@@ -43,6 +45,7 @@ const scope = self as unknown as {
       | GeometryAnalysisTask
       | GeometryMetadataTask
       | ReleaseStartupTask
+      | CookedWorkerIoPorts
       | { forget: string }
     >,
   ) => void;
@@ -51,9 +54,16 @@ const scope = self as unknown as {
 const registrations = new Map<string, Omit<CookedGeometryRegistration, "pages">>();
 /** Pipelined geometry batches run one at a time, so receipts keep arrival order. */
 let geometryTail: Promise<void> = Promise.resolve();
+/** Ports to the range IO Workers; staged batch inputs are claimed through them. */
+let stagedRanges: StagedRangeClient | null = null;
 scope.onmessage = (event) => {
   if ("forget" in event.data) {
     registrations.delete(event.data.forget);
+    return;
+  }
+  if ("kind" in event.data && event.data.kind === "io-ports") {
+    stagedRanges?.close();
+    stagedRanges = new StagedRangeClient(event.data.ports);
     return;
   }
   if (event.data.version === 14) {
@@ -166,11 +176,33 @@ scope.onmessage = (event) => {
     });
   } else if (event.data.kind === "geometry-batch") {
     const batch = event.data;
-    geometryTail = geometryTail.then(() => prepareBatch(batch)).catch(() => undefined);
+    // Claim staged inputs on arrival so their transfer overlaps the batch ahead.
+    const staged = claimStagedInputs(batch);
+    geometryTail = geometryTail.then(() => prepareBatch(batch, staged)).catch(() => undefined);
   }
 };
 
-async function prepareBatch(batch: CookedGeometryBatch): Promise<void> {
+type StagedInputs = Promise<{ readonly inputs: Map<string, Uint8Array<ArrayBuffer>> } | { readonly error: unknown }>;
+
+function claimStagedInputs(batch: CookedGeometryBatch): StagedInputs {
+  const claims: Promise<readonly [string, Uint8Array<ArrayBuffer>]>[] = [];
+  for (const input of batch.inputs ?? []) {
+    if (!("staged" in input)) {
+      continue;
+    }
+    if (!stagedRanges) {
+      return Promise.resolve({ error: new Error("Staged geometry input without range IO ports") });
+    }
+    const { io, id, at, bytes } = input.staged;
+    claims.push(stagedRanges.claim(io, id, at, bytes).then((value) => [input.key, value] as const));
+  }
+  return Promise.all(claims).then(
+    (entries) => ({ inputs: new Map(entries) }),
+    (error: unknown) => ({ error })
+  );
+}
+
+async function prepareBatch(batch: CookedGeometryBatch, staged: StagedInputs): Promise<void> {
   const receivedAt = performance.timeOrigin + performance.now();
   let derivedImports = 0;
   const transfer = new Set<ArrayBuffer>();
@@ -210,11 +242,16 @@ async function prepareBatch(batch: CookedGeometryBatch): Promise<void> {
         ),
       });
     }
+    const claimed = await staged;
+    if ("error" in claimed) {
+      throw claimed.error;
+    }
     for (const input of batch.inputs) {
-      if (!(input.bytes instanceof Uint8Array) || inputs.has(input.key)) {
+      const bytes = "staged" in input ? claimed.inputs.get(input.key) : input.bytes;
+      if (!(bytes instanceof Uint8Array) || inputs.has(input.key)) {
         throw new Error("Geometry decode input is missing or duplicated");
       }
-      inputs.set(input.key, input.bytes);
+      inputs.set(input.key, bytes);
     }
   } catch (cause) {
     error = cause;
