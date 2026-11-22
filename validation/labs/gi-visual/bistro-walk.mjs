@@ -6,11 +6,11 @@
 // fixed exposure 5 (gi = GI on, gi0 = ?gi=0). After the view settles (and, with GI, the
 // world reports ready):
 //   1 three static poses: 8 s settle, produced frames over 3 s, screenshot, and with GI
-//     the world composition (lookup states per level incl. ring collisions, M1 rows:
-//     unknown / empty / sources / capacity rejected), the screen ray classes, and the
+//     the world composition (lookup states per level, residency rows: pending /
+//     empty / sources, slots held), the screen ray classes, and the
 //     camera-ray voxel vs depth-buffer comparison (sky pixels the voxels block);
 //   2 a 10 s real-time walk down the street at 3 m/s with the view swinging +-25 deg:
-//     rAF and produced-frame intervals, GI rebuilds and their reasons, long tasks.
+//     rAF and produced-frame intervals, GI source generations and their reasons, long tasks.
 // With both configs, the shadow brightness of each pose is compared on the darkest 40 %
 // of the GI-off screenshot (same fixed exposure, linear luminance).
 // Output .local/audit/gi-world-v4/<UTC>-bistro-walk/summary.json and screenshots.
@@ -126,7 +126,7 @@ try {
       }
       run.poses[pose] = entry;
       const classes = entry.rays ? Object.fromEntries(Object.entries(entry.rays.classes).map(([k, v]) => [k, +v.fraction.toFixed(3)])) : null;
-      log("pose", { name, pose, fps: entry.producedFps, slotDemand: entry.world?.slotDemand, slotRejected: entry.world?.slotRejected, classes,
+      log("pose", { name, pose, fps: entry.producedFps, slotDemand: entry.world?.slotDemand, residency: entry.world?.status ?? null, classes,
         meshSkyRays: entry.meshCompare?.meshSkyRays, falseBlock: entry.meshCompare?.falseBlockFraction, falseBlockByLevel: entry.meshCompare?.falseBlockByLevel });
       await save();
     }

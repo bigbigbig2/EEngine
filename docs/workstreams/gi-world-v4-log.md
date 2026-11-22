@@ -35,3 +35,16 @@ verifies:
 - 撤掉 1.1–1.6 的小步拆分：阶段 1 一个改动完成并切换，只做模块级检查。
 - 删掉阶段 1 末尾的浏览器验收（Bistro / Sponza 走动），浏览器验收改为阶段 1、2 都完成后做一次；设计第 9、11 节同步改。没有跑测试。
 
+## 2026-11-22 阶段 1 实施
+
+- 新增 `GiWorldResidencyPlan.ts`（原点滞回、ring 映射、滚动行、槽预留、淘汰顺序、来源变化判定、cluster 哈希）、`gi_world_residency.ts`（scroll / select / count / scan / mark_used / collect_free / assign / scatter / publish）、`GiWorldResidency.ts`、`GiWorldSource.ts`；重写 `GiWorld.ts`，改 `GiVoxelWorld`（按来源 generation 绑定、同步 `encodeUpdate`）、`gi_voxel_build.ts`（lookup 直接读行）、`gi_trace.ts`、`GiRenderer.ts`（主 View 帧内编码，去掉 0.4 m 触发）。
+- 删除 `GiWorldDemand.ts`、`GiBrickPool.ts`、`gi_world_coverage.ts`、`gi-v3-world-demand.test.mjs`；迁移 `gi-v3-world` / `gi-v3-voxel` / `gi-v3-sponza` oracle、`page.mjs` 的 `worldAudit()`、`bistro-walk.mjs`。
+- 检查：check:quick 通过；test:node 1024 通过、164 已知失败、0 新增；新合同测试 7 条全过。
+- 没跑：GPU oracle（可用内存 2.58 GB < 4 GB）；浏览器验收按计划推迟到阶段 2 完成后。
+
+## 2026-11-23 阶段 1 GPU oracle
+
+- 可用内存 6.4 GB，串行跑了 4 个：`gi-v3-screen-shaders` 通过（8 个变体编译，含改过的 trace lookup）；`gi-v3-trace` 通过。
+- `gi-v3-world` 第一次失败：`publish()` 用 `invalidate(MAX_SAFE_INTEGER)`，状态永远"过期"，世界永远不就绪；另外 blocked 行（无效材质 / 缺页）算进 pending，最粗层含 blocked 时永远不就绪。改为下一帧失效、blocked 单独计数后通过。
+- `gi-v3-voxel` 只有 VT 缺页一项失败；临时 HEAD worktree 上同样失败，判定为既有问题；临时放过该项后其余全部通过，已还原 oracle（失败信息加了行 / lookup / 槽状态诊断）。
+- `gi-v3-sponza` 没跑（完整场景，留到验收）。

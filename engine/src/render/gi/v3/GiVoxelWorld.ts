@@ -9,7 +9,8 @@ import { giVoxelBuildWgsl, type GiVoxelBuildStage } from "../../../shaders/gi_vo
 import { GI_V3_ABI, GI_WORLD_STORE_ABI as STORE } from "./GiV3Abi.js";
 import { planGiWorldCapacity, type GiWorldCapacity } from "./GiV3Capacity.js";
 import type { GiV3Settings } from "./GiV3Settings.js";
-import type { GiBrickPoolSnapshot } from "./GiBrickPool.js";
+import type { GiWorldSourceGeneration } from "./GiWorldSource.js";
+import type { GiWorldResidency } from "./GiWorldResidency.js";
 import { GiGpuOwner } from "./GiGpuOwner.js";
 
 const storage = (binding: number, writable = false): GPUBindGroupLayoutEntry => ({
@@ -30,7 +31,7 @@ const BEGIN_LAYOUT = [
 ] as const;
 /** Family B: store-only stages; the indirect arguments are never bound. */
 const STORE_LAYOUT = [
-  [uniform(0), storage(2), storage(3, true), storage(6), storage(13)],
+  [uniform(0), storage(2), storage(3, true), storage(6)],
   [storage(0, true), storage(1, true), storage(2, true), storage(3, true)]
 ] as const;
 /** Family C: source geometry stages (coverage, per-bin material resolve). */
@@ -81,8 +82,10 @@ interface MaterialSet {
   readonly owned: readonly GPUBuffer[];
 }
 
-interface SnapshotBinding {
-  readonly snapshot: GiBrickPoolSnapshot;
+interface SourceBinding {
+  readonly generation: GiWorldSourceGeneration;
+  readonly residency: GiWorldResidency;
+  readonly feedback: GPUBuffer | undefined;
   readonly begin: readonly GPUBindGroup[];
   readonly store: readonly GPUBindGroup[];
   /** One coverage group pair per source segment (base module). */
@@ -103,12 +106,13 @@ export interface GiVoxelBuildTiming {
 /**
  * Persistent world representation (scheme S §7.2), one per GiWorld device epoch.
  *
- * Physical brick slots stay paired with M1 rows (slot + row generation + key);
- * each built slot owns 8³ occupancy bits, an r8 conservative in-brick distance
- * field and up to eight 64-voxel chunks of compact occupied-voxel records.
- * Cold builds consume the bounded M1 GPU build queue with indirect dispatch;
- * material projection keeps one dispatch per native execution bin (cold only).
- * The per-frame trace and world lighting are material-count independent.
+ * Physical brick slots stay paired with residency rows (slot + row generation +
+ * key); each built slot owns 8³ occupancy bits, an r8 conservative in-brick
+ * distance field and up to eight 64-voxel chunks of compact occupied-voxel
+ * records. Cold builds consume the bounded residency build queue of the same
+ * command with indirect dispatch; material projection keeps one dispatch per
+ * native execution bin. Bindings exist per source generation, never per window
+ * move. The per-frame trace and world lighting are material-count independent.
  */
 export class GiVoxelWorld extends GiGpuOwner {
   readonly capacity: GiWorldCapacity;
@@ -128,14 +132,11 @@ export class GiVoxelWorld extends GiGpuOwner {
   private readonly geometryLayouts: GPUBindGroupLayout[];
   private readonly materialSets = new WeakMap<readonly WorldRayMaterialSource[], Promise<MaterialSet>>();
   private latestMaterials: Promise<MaterialSet> | null = null;
-  private readonly snapshotBindings = new WeakMap<GiBrickPoolSnapshot, SnapshotBinding>();
+  private readonly sourceBindings = new WeakMap<GiWorldSourceGeneration, SourceBinding>();
+  private readonly preparing = new WeakMap<GiWorldSourceGeneration, Promise<SourceBinding>>();
   private initialized = false;
   private initializing: GPUCommandContext | null = null;
-  private boundSnapshot: GiBrickPoolSnapshot | null = null;
   private serial = 0;
-  private backlogRevision = 0;
-  /** Delayed (fenced) dirty-row count of the bound snapshot; null until observed. */
-  private observedBacklog: { snapshot: GiBrickPoolSnapshot; count: number; revision: number } | null = null;
 
   private constructor(device: GPUDevice, capacity: GiWorldCapacity, accounting?: ResourceAccounting) {
     super(device, "GI V3/world store", capacity.worldBytes, accounting);
@@ -211,19 +212,6 @@ export class GiVoxelWorld extends GiGpuOwner {
     return this.valid && this.initialized;
   }
 
-  get boundGeneration(): number {
-    return this.boundSnapshot?.generation ?? 0;
-  }
-
-  /** Last fenced dirty-row count for the bound snapshot, or null before any. */
-  get buildBacklog(): number | null {
-    const observed = this.observedBacklog;
-    if (observed === null || observed.snapshot !== this.boundSnapshot || observed.revision !== this.backlogRevision) {
-      return null;
-    }
-    return observed.count;
-  }
-
   private writeParams(serial: number): void {
     const capacity = this.capacity;
     const settings = capacity.settings;
@@ -289,7 +277,7 @@ export class GiVoxelWorld extends GiGpuOwner {
     pass.end();
   }
 
-  private ensureInitialized(command: GPUCommandContext, binding: SnapshotBinding): void {
+  private ensureInitialized(command: GPUCommandContext, binding: SourceBinding): void {
     if (this.initialized || this.initializing === command) {
       return;
     }
@@ -317,9 +305,9 @@ export class GiVoxelWorld extends GiGpuOwner {
   }
 
   private segmentParams(
-    snapshot: GiBrickPoolSnapshot,
+    binding: { readonly generation: GiWorldSourceGeneration; readonly residency: GiWorldResidency },
     segmentIndex: number,
-    lease: GiBrickPoolSnapshot["leases"][number] | undefined,
+    lease: GiWorldSourceGeneration["leases"][number] | undefined,
     segment: { readonly queryTrianglePrefixWordOffset: number } | undefined,
     routeWords: number,
     owned: GPUBuffer[]
@@ -342,7 +330,8 @@ export class GiVoxelWorld extends GiGpuOwner {
         lease.assetReferenceBegin
       ]);
     }
-    words.set([settings.pendingBrickCapacity, segmentIndex, snapshot.layout.buildQueueWordOffset, snapshot.generation], 16);
+    words.set([settings.pendingBrickCapacity, segmentIndex, binding.residency.layout.buildQueueWordOffset,
+      binding.generation.generation], 16);
     words.set([capacity.lookupWordBase, capacity.chunkOwnerWordBase, capacity.slotWordBase, capacity.ringCount], 20);
     words.set([settings.brickCapacity, capacity.chunkCapacity, capacity.voxelWords, capacity.profile.faces], 24);
     words.set([capacity.buildListWordBase, capacity.buildCellWordBase, capacity.liveSlotWordBase, settings.logicalBricksPerAxis], 28);
@@ -455,30 +444,27 @@ export class GiVoxelWorld extends GiGpuOwner {
     return Object.freeze({ bins, coverageRoutes, coverageRouteWords: routeSlots * 4, virtualTextures, owned });
   }
 
-  private async snapshotBinding(
-    snapshot: GiBrickPoolSnapshot,
-    materials: readonly WorldRayMaterialSource[] | null,
+  private async createBinding(
+    generation: GiWorldSourceGeneration,
+    residency: GiWorldResidency,
+    materials: readonly WorldRayMaterialSource[],
     feedback?: GPUBuffer
-  ): Promise<SnapshotBinding> {
-    const existing = this.snapshotBindings.get(snapshot);
-    const materialSet = materials === null ? null : await this.materialSet(materials, feedback);
-    if (existing !== undefined && (materialSet === null || existing.materials === materialSet)) {
-      return existing;
-    }
-    if (existing !== undefined) {
-      this.deferRelease(existing.owned);
-    }
+  ): Promise<SourceBinding> {
+    const materialSet = await this.materialSet(materials, feedback);
     const device = this.device;
     const owned: GPUBuffer[] = [];
-    const segments: { lease: GiBrickPoolSnapshot["leases"][number]; segment: GiBrickPoolSnapshot["leases"][number]["segments"][number] }[] = [];
-    for (const lease of snapshot.leases) {
+    const key = { generation, residency };
+    const segments: {
+      lease: GiWorldSourceGeneration["leases"][number];
+      segment: GiWorldSourceGeneration["leases"][number]["segments"][number];
+    }[] = [];
+    for (const lease of generation.leases) {
       for (const segment of lease.segments) {
         segments.push({ lease, segment });
       }
     }
-    const coverageWords = materialSet?.coverageRouteWords ?? 4;
-    const baseParams = this.segmentParams(snapshot, segments.length === 0 ? 0xffffffff : 0, segments[0]?.lease,
-      segments[0]?.segment, coverageWords, owned);
+    const baseParams = this.segmentParams(key, segments.length === 0 ? 0xffffffff : 0, segments[0]?.lease,
+      segments[0]?.segment, materialSet.coverageRouteWords, owned);
     const storeOutputs: GPUBindGroupEntry[] = [
       { binding: 0, resource: { buffer: this.scratch } },
       { binding: 1, resource: { buffer: this.bricks } },
@@ -491,10 +477,9 @@ export class GiVoxelWorld extends GiGpuOwner {
         layout: this.storeLayouts[0]!,
         entries: [
           { binding: 0, resource: { buffer: baseParams } },
-          { binding: 2, resource: { buffer: snapshot.directory } },
-          { binding: 3, resource: { buffer: snapshot.rows } },
-          { binding: 6, resource: { buffer: snapshot.control } },
-          { binding: 13, resource: { buffer: snapshot.ringBuckets } }
+          { binding: 2, resource: { buffer: residency.directory } },
+          { binding: 3, resource: { buffer: residency.rows } },
+          { binding: 6, resource: { buffer: residency.control } }
         ]
       }),
       device.createBindGroup({ label: "GI V3/world store output", layout: this.storeLayouts[1]!, entries: storeOutputs })
@@ -505,11 +490,11 @@ export class GiVoxelWorld extends GiGpuOwner {
         layout: this.beginLayouts[0]!,
         entries: [
           { binding: 0, resource: { buffer: baseParams } },
-          { binding: 2, resource: { buffer: snapshot.directory } },
-          { binding: 3, resource: { buffer: snapshot.rows } },
-          { binding: 4, resource: { buffer: snapshot.references } },
-          { binding: 5, resource: { buffer: snapshot.catalog } },
-          { binding: 6, resource: { buffer: snapshot.control } },
+          { binding: 2, resource: { buffer: residency.directory } },
+          { binding: 3, resource: { buffer: residency.rows } },
+          { binding: 4, resource: { buffer: residency.references } },
+          { binding: 5, resource: { buffer: generation.catalog } },
+          { binding: 6, resource: { buffer: residency.control } },
           { binding: 7, resource: { buffer: this.buildArguments } }
         ]
       }),
@@ -525,54 +510,54 @@ export class GiVoxelWorld extends GiGpuOwner {
     const coverage: GPUBindGroup[][] = [];
     const resolve: GPUBindGroup[][] = [];
     const resolveBins: number[] = [];
-    if (materialSet !== null) {
-      for (let index = 0; index < segments.length; index++) {
-        const { lease, segment } = segments[index]!;
-        const geometry = (params: GPUBuffer): GPUBindGroupEntry[] => [
-          { binding: 0, resource: { buffer: params } },
-          { binding: 1, resource: { buffer: snapshot.source.sourceSnapshot } },
-          { binding: 3, resource: { buffer: snapshot.rows } },
-          { binding: 4, resource: { buffer: snapshot.references } },
-          { binding: 5, resource: { buffer: snapshot.catalog } },
-          { binding: 8, resource: { buffer: segment.metadata } },
-          ...lease.banks.map((buffer, i) => ({ binding: 9 + i, resource: { buffer } }))
-        ];
-        const outputs = (materialData: GPUBuffer): GPUBindGroupEntry[] => [
-          { binding: 0, resource: { buffer: this.scratch } },
-          { binding: 1, resource: { buffer: this.bricks } },
-          { binding: 2, resource: { buffer: this.voxels } },
-          { binding: 4, resource: { buffer: snapshot.source.identitySnapshot } },
-          { binding: 5, resource: { buffer: materialData } }
-        ];
-        const coverageParams = this.segmentParams(snapshot, index, lease, segment, materialSet.coverageRouteWords, owned);
-        coverage.push([
-          device.createBindGroup({ label: "GI V3/world coverage source", layout: this.geometryLayouts[0]!,
-            entries: geometry(coverageParams) }),
-          device.createBindGroup({ label: "GI V3/world coverage store", layout: this.geometryLayouts[1]!,
-            entries: outputs(materialSet.coverageRoutes) })
+    for (let index = 0; index < segments.length; index++) {
+      const { lease, segment } = segments[index]!;
+      const geometry = (params: GPUBuffer): GPUBindGroupEntry[] => [
+        { binding: 0, resource: { buffer: params } },
+        { binding: 1, resource: { buffer: generation.source.sourceSnapshot } },
+        { binding: 3, resource: { buffer: residency.rows } },
+        { binding: 4, resource: { buffer: residency.references } },
+        { binding: 5, resource: { buffer: generation.catalog } },
+        { binding: 8, resource: { buffer: segment.metadata } },
+        ...lease.banks.map((buffer, i) => ({ binding: 9 + i, resource: { buffer } }))
+      ];
+      const outputs = (materialData: GPUBuffer): GPUBindGroupEntry[] => [
+        { binding: 0, resource: { buffer: this.scratch } },
+        { binding: 1, resource: { buffer: this.bricks } },
+        { binding: 2, resource: { buffer: this.voxels } },
+        { binding: 4, resource: { buffer: generation.source.identitySnapshot } },
+        { binding: 5, resource: { buffer: materialData } }
+      ];
+      const coverageParams = this.segmentParams(key, index, lease, segment, materialSet.coverageRouteWords, owned);
+      coverage.push([
+        device.createBindGroup({ label: "GI V3/world coverage source", layout: this.geometryLayouts[0]!,
+          entries: geometry(coverageParams) }),
+        device.createBindGroup({ label: "GI V3/world coverage store", layout: this.geometryLayouts[1]!,
+          entries: outputs(materialSet.coverageRoutes) })
+      ]);
+      for (let binIndex = 0; binIndex < materialSet.bins.length; binIndex++) {
+        const bin = materialSet.bins[binIndex]!;
+        const params = this.segmentParams(key, index, lease, segment, bin.routeWords, owned);
+        const pipeline = bin.pipeline;
+        const feedbackEntries = bin.virtualTextures ? bin.entries.slice(0, 1) : [];
+        const materialEntries = bin.virtualTextures ? bin.entries.slice(1) : bin.entries;
+        resolve.push([
+          device.createBindGroup({ label: "GI V3/world resolve source", layout: pipeline.getBindGroupLayout(0),
+            entries: geometry(params) }),
+          device.createBindGroup({ label: "GI V3/world resolve store", layout: pipeline.getBindGroupLayout(1),
+            entries: outputs(bin.materialData) }),
+          device.createBindGroup({ label: "GI V3/world resolve feedback", layout: pipeline.getBindGroupLayout(2),
+            entries: [...feedbackEntries] }),
+          device.createBindGroup({ label: "GI V3/world resolve material", layout: pipeline.getBindGroupLayout(3),
+            entries: [...materialEntries] })
         ]);
-        for (let binIndex = 0; binIndex < materialSet.bins.length; binIndex++) {
-          const bin = materialSet.bins[binIndex]!;
-          const params = this.segmentParams(snapshot, index, lease, segment, bin.routeWords, owned);
-          const pipeline = bin.pipeline;
-          const feedbackEntries = bin.virtualTextures ? bin.entries.slice(0, 1) : [];
-          const materialEntries = bin.virtualTextures ? bin.entries.slice(1) : bin.entries;
-          resolve.push([
-            device.createBindGroup({ label: "GI V3/world resolve source", layout: pipeline.getBindGroupLayout(0),
-              entries: geometry(params) }),
-            device.createBindGroup({ label: "GI V3/world resolve store", layout: pipeline.getBindGroupLayout(1),
-              entries: outputs(bin.materialData) }),
-            device.createBindGroup({ label: "GI V3/world resolve feedback", layout: pipeline.getBindGroupLayout(2),
-              entries: [...feedbackEntries] }),
-            device.createBindGroup({ label: "GI V3/world resolve material", layout: pipeline.getBindGroupLayout(3),
-              entries: [...materialEntries] })
-          ]);
-          resolveBins.push(binIndex);
-        }
+        resolveBins.push(binIndex);
       }
     }
-    const binding: SnapshotBinding = Object.freeze({
-      snapshot,
+    return Object.freeze({
+      generation,
+      residency,
+      feedback,
       begin,
       store,
       coverage,
@@ -582,182 +567,106 @@ export class GiVoxelWorld extends GiGpuOwner {
       segments: segments.length,
       owned
     });
-    this.snapshotBindings.set(snapshot, binding);
-    return binding;
   }
 
   /**
-   * Bind the submitted current M1 snapshot. On a snapshot change, slots that no
-   * source-ready row references release their chunks and the lookup is rebuilt.
-   * Same command order: M1 snapshot encode -> bind -> build -> lighting.
+   * Bind groups of one source generation (created once per generation, off the
+   * frame path). Frames encode only generations whose binding is ready.
    */
-  async bindSnapshot(command: GPUCommandContext, snapshot: GiBrickPoolSnapshot): Promise<boolean> {
-    if (!this.valid || command.closed || command.device !== this.device || snapshot.device !== this.device) {
-      throw new Error("GI world store bind requires a live command on its device");
+  prepareBinding(
+    generation: GiWorldSourceGeneration,
+    residency: GiWorldResidency,
+    materials: readonly WorldRayMaterialSource[],
+    feedback?: GPUBuffer
+  ): Promise<void> {
+    const existing = this.sourceBindings.get(generation);
+    if (existing !== undefined && existing.residency === residency && existing.feedback === feedback) {
+      return Promise.resolve();
     }
-    if (snapshot === this.boundSnapshot) {
-      return false;
+    let pending = this.preparing.get(generation);
+    if (pending === undefined) {
+      pending = this.createBinding(generation, residency, materials, feedback);
+      this.preparing.set(generation, pending);
+      void pending.then(
+        (binding) => {
+          this.preparing.delete(generation);
+          if (!this.valid) {
+            return;
+          }
+          const previous = this.sourceBindings.get(generation);
+          if (previous !== undefined) {
+            this.deferRelease(previous.owned);
+          }
+          this.sourceBindings.set(generation, binding);
+        },
+        () => this.preparing.delete(generation)
+      );
     }
-    const created = !this.snapshotBindings.has(snapshot);
-    const binding = await this.snapshotBinding(snapshot, null);
-    if (!this.valid || command.closed || !snapshot.valid) {
-      throw new Error("GI world store or snapshot retired during binding");
+    return pending.then(() => undefined);
+  }
+
+  /** A binding for this generation (and VT feedback owner) is ready. */
+  hasBinding(generation: GiWorldSourceGeneration, feedback?: GPUBuffer): boolean {
+    const binding = this.sourceBindings.get(generation);
+    return binding !== undefined && binding.feedback === feedback;
+  }
+
+  /**
+   * Frame-encoded world update after the residency passes of the same command:
+   * release slots no ready row references, one bounded cold build batch of the
+   * published residency queue (when `build`), then the toroidal lookup.
+   * Synchronous; never awaits, never reads back.
+   */
+  encodeUpdate(
+    command: GPUCommandContext,
+    generation: GiWorldSourceGeneration,
+    input: { readonly build: boolean; readonly feedback?: GPUBuffer; readonly timing?: GiVoxelBuildTiming }
+  ): void {
+    const binding = this.sourceBindings.get(generation);
+    if (binding === undefined || binding.feedback !== input.feedback) {
+      throw new Error("GI world store update requires the prepared binding of its source generation");
+    }
+    if (!this.valid || command.closed || command.device !== this.device) {
+      throw new Error("GI world store update requires a live command on its device");
     }
     this.observe(command);
-    snapshot.observeUse(command);
+    generation.observeUse(command);
     this.ensureInitialized(command, binding);
+    const rows = binding.residency.ringCount;
     command.clearBuffer(this.scratch, this.capacity.liveSlotWordBase * 4, this.settings.brickCapacity * 4);
     this.dispatch(command, "GI V3/world mark live slots", this.basePipelines.get("mark_live")!, binding.store,
-      Math.ceil(Math.max(1, snapshot.bricks.length) / 128));
+      Math.ceil(rows / 128));
     this.dispatch(command, "GI V3/world release unreferenced slots", this.basePipelines.get("release_slots")!,
       binding.store, Math.ceil(this.settings.brickCapacity / 128));
-    this.dispatch(command, "GI V3/world lookup", this.basePipelines.get("build_lookup")!, binding.store,
-      Math.ceil(this.capacity.ringCount / 128));
-    const previous = this.boundSnapshot;
-    this.boundSnapshot = snapshot;
-    this.backlogRevision++;
-    command.observeSubmission({
-      submitted: () => {
-        // The superseded snapshot is never bound again.
-        const old = previous === null ? undefined : this.snapshotBindings.get(previous);
-        if (old !== undefined && previous !== this.boundSnapshot) {
-          this.snapshotBindings.delete(previous!);
-          this.deferRelease(old.owned);
-        }
-      },
-      aborted: () => {
-        if (this.boundSnapshot === snapshot) {
-          this.boundSnapshot = previous;
-          this.backlogRevision++;
-        }
-        // A binding created for this never-submitted command was never used by the
-        // GPU. Kept, it would hold its parameter / route buffers in the owner's
-        // budget for good: frames aborted while the camera moves (pipeline
-        // compilation, a debug view switch) then exhausted it and failed GI with
-        // "segment parameters exceeds the admitted owner bytes". The snapshot is
-        // bound again (and its binding rebuilt) by the next pump.
-        const current = this.snapshotBindings.get(snapshot);
-        if (created && current !== undefined && this.boundSnapshot !== snapshot) {
-          this.snapshotBindings.delete(snapshot);
-          this.releaseUnsubmitted(current.owned);
-        }
-      },
-      failed: () => {}
-    });
-    return true;
-  }
-
-  /**
-   * One bounded cold build batch from the M1 GPU queue (<= pendingBrickCapacity
-   * bricks). Passes: begin, clear, coverage x segments, release, allocate,
-   * resolve x segments x bins, publish, M1 refill, lookup. Stable worlds skip
-   * this once a fenced backlog of zero is observed for the bound snapshot.
-   */
-  async encodeBuild(input: {
-    command: GPUCommandContext;
-    snapshot: GiBrickPoolSnapshot;
-    materials: readonly WorldRayMaterialSource[];
-    feedback?: GPUBuffer;
-    timing?: GiVoxelBuildTiming;
-  }): Promise<void> {
-    const { command, snapshot } = input;
-    if (snapshot !== this.boundSnapshot) {
-      throw new Error("GI world build requires the bound submitted snapshot");
-    }
-    if (!snapshot.acceptsGeometryBuilds) {
-      throw new Error("GI sealed source requires a fresh capture before geometry rebuild");
-    }
-    const binding = await this.snapshotBinding(snapshot, input.materials, input.feedback);
-    if (!this.valid || command.closed || !snapshot.valid || snapshot !== this.boundSnapshot) {
-      throw new Error("GI world store or snapshot changed during build preparation");
-    }
-    this.observe(command);
-    snapshot.observeUse(command);
-    this.ensureInitialized(command, binding);
-    const timing = input.timing;
-    this.dispatch(command, "GI V3/world build begin", this.beginPipeline, binding.begin, 1);
-    this.dispatch(command, "GI V3/world build clear", this.basePipelines.get("build_clear")!, binding.store, "indirect");
-    for (const groups of binding.coverage) {
-      this.dispatch(command, "GI V3/world build coverage", this.coveragePipeline, groups, "indirect", timing, 0);
-    }
-    this.dispatch(command, "GI V3/world build release", this.basePipelines.get("build_release")!, binding.store,
-      "indirect");
-    this.dispatch(command, "GI V3/world build allocate", this.basePipelines.get("build_allocate")!, binding.store,
-      "indirect", timing, 1);
-    for (let index = 0; index < binding.resolve.length; index++) {
-      const bin = binding.materials!.bins[binding.resolveBins[index]!]!;
-      this.dispatch(command, "GI V3/world build resolve", bin.pipeline, binding.resolve[index]!, "indirect");
-    }
-    this.dispatch(command, "GI V3/world build publish", this.basePipelines.get("build_publish")!, binding.store,
-      "indirect");
-    snapshot.encodeBuildQueue(command);
-    this.dispatch(command, "GI V3/world lookup", this.basePipelines.get("build_lookup")!, binding.store,
-      Math.ceil(this.capacity.ringCount / 128));
-    this.captureBacklog(command, snapshot);
-  }
-
-  /** Delayed residency of the remaining dirty rows; never current-frame control. */
-  private captureBacklog(command: GPUCommandContext, snapshot: GiBrickPoolSnapshot): void {
-    const staging = this.device.createBuffer({
-      label: "GI V3/world build backlog",
-      size: 32,
-      usage: GPUBufferUsage.MAP_READ | GPUBufferUsage.COPY_DST
-    });
-    const handle = this.accounting?.created(
-      { kind: "buffer", owner: "GI V3/world backlog", category: "readback", bytes: 32 },
-      staging
-    );
-    const destroy = () => {
-      staging.destroy();
-      if (handle !== undefined) {
-        this.accounting!.destroyed(handle);
+    if (input.build) {
+      const timing = input.timing;
+      this.dispatch(command, "GI V3/world build begin", this.beginPipeline, binding.begin, 1);
+      this.dispatch(command, "GI V3/world build clear", this.basePipelines.get("build_clear")!, binding.store, "indirect");
+      for (const groups of binding.coverage) {
+        this.dispatch(command, "GI V3/world build coverage", this.coveragePipeline, groups, "indirect", timing, 0);
       }
-    };
-    // M1 control: word 0 fault, word 4 published generation, word 5 dirty rows
-    // remaining after the refill that follows this batch.
-    command.copyBufferToBuffer(snapshot.control, 0, staging, 0, 32);
-    const revision = this.backlogRevision;
-    command.observeSubmission({
-      submitted: (fence) => {
-        void (async () => {
-          try {
-            await fence;
-            await staging.mapAsync(GPUMapMode.READ);
-            const words = new Uint32Array(staging.getMappedRange());
-            const published = words[0] === 0 && words[4] === snapshot.generation;
-            const count = published ? words[5]! : 0;
-            staging.unmap();
-            const prior = this.observedBacklog;
-            if (prior === null || prior.snapshot !== snapshot || prior.revision <= revision) {
-              this.observedBacklog = { snapshot, count, revision };
-            }
-          } catch {
-            // Device loss or retirement: the backlog stays unknown.
-          } finally {
-            destroy();
-          }
-        })();
-      },
-      aborted: () => destroy(),
-      failed: () => destroy()
-    });
+      this.dispatch(command, "GI V3/world build release", this.basePipelines.get("build_release")!, binding.store,
+        "indirect");
+      this.dispatch(command, "GI V3/world build allocate", this.basePipelines.get("build_allocate")!, binding.store,
+        "indirect", timing, 1);
+      for (let index = 0; index < binding.resolve.length; index++) {
+        const bin = binding.materials!.bins[binding.resolveBins[index]!]!;
+        this.dispatch(command, "GI V3/world build resolve", bin.pipeline, binding.resolve[index]!, "indirect");
+      }
+      this.dispatch(command, "GI V3/world build publish", this.basePipelines.get("build_publish")!, binding.store,
+        "indirect");
+    }
+    this.dispatch(command, "GI V3/world lookup", this.basePipelines.get("build_lookup")!, binding.store,
+      Math.ceil(this.capacity.ringCount / 128));
   }
 
-  /** Release the world's binding caches for a retired snapshot. Its binding's
-   * parameter / route buffers go back to the owner budget after the next fence:
-   * dropping only the map entry kept them allocated, and every clipmap scroll
-   * while the camera moves retires a snapshot, so a walk exhausted the budget
-   * (6378 live segment-parameter buffers, "segment parameters exceeds the
-   * admitted owner bytes"). */
-  forget(snapshot: GiBrickPoolSnapshot): void {
-    const binding = this.snapshotBindings.get(snapshot);
+  /** Release the binding of a retired source generation after the next fence. */
+  forget(generation: GiWorldSourceGeneration): void {
+    const binding = this.sourceBindings.get(generation);
     if (binding !== undefined) {
       this.deferRelease(binding.owned);
     }
-    this.snapshotBindings.delete(snapshot);
-    if (this.boundSnapshot === snapshot) {
-      this.boundSnapshot = null;
-    }
+    this.sourceBindings.delete(generation);
   }
 
   get workgroupSize(): number {

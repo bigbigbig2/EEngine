@@ -210,7 +210,7 @@ ${GI_VOXEL_SCAN_WGSL}
 
 struct GiBuildParams {
   geometry: GeometrySettings,
-  counts: vec4u,     // pending capacity, segment index, M1 build queue word, M1 generation
+  counts: vec4u,     // pending capacity, segment index, residency build queue word, source generation
   offsets: vec4u,     // lookup word base, chunk owner word base, slot word base, ring count
   capacity: vec4u,   // brick capacity, chunk capacity, voxel stride words, stored faces
   scratch: vec4u,    // build list word base, cell word base, live slot word base, logical bricks per axis
@@ -236,7 +236,7 @@ struct GiRow {
   reserved: u32,
 }
 
-// Build input: M1 source snapshot
+// Build input: residency directory, rows and queue of the current source generation
 @group(0) @binding(0)
 var<uniform> params: GiBuildParams;
 
@@ -261,8 +261,6 @@ var<storage, read> m1_control: array<u32>;
 @group(0) @binding(7)
 var<storage, read_write> build_arguments: array<u32>;
 
-@group(0) @binding(13)
-var<storage, read> ring_buckets: array<vec2u>;
 
 // World store
 @group(1) @binding(0)
@@ -381,7 +379,7 @@ var<private> gi_cover_brick: u32;
 
 ${GI_VOXEL_TRIANGLE_SCAN_WGSL}
 
-// Copy the bounded M1 build queue into the store-owned list and indirect arguments.
+// Copy the bounded residency build queue into the store-owned list and indirect arguments.
 @compute @workgroup_size(64)
 fn build_begin(@builtin(local_invocation_index) lane: u32) {
   let published = m1_control[4] == params.counts.w && m1_control[0] == 0u;
@@ -530,7 +528,7 @@ fn release_slot(slot: u32) {
   store_bricks[slot_word(slot, GI_SLOT_COUNT)] = 0u;
 }
 
-// Snapshot change: physical slots no source-ready row still references.
+// Physical slots no ready residency row still references (every update frame).
 @compute @workgroup_size(128)
 fn mark_live(@builtin(global_invocation_id) id: vec3u) {
   if (id.x >= arrayLength(&rows)) {
@@ -910,7 +908,7 @@ fn build_publish(@builtin(workgroup_id) group: vec3u, @builtin(local_invocation_
       rows[row_index].dirty = 0u;
       fresh = false;
     } else if ((flags & BUILD_REJECTED) != 0u) {
-      // Whole-brick capacity refusal: Unknown until the next snapshot, never truncated.
+      // Whole-brick capacity refusal: Unknown until the row is invalidated again, never truncated.
       state = GI_SLOT_REJECTED;
       rows[row_index].dirty = 0u;
       atomicAdd(&control[GI_CONTROL_REJECTED], 1u);
@@ -952,8 +950,9 @@ fn build_publish(@builtin(workgroup_id) group: vec3u, @builtin(local_invocation_
   }
 }
 
-// Toroidal lookup consumed by every trace/sample. A rejected M1 candidate or an
-// unbuilt/mismatched slot is Unknown; a ring shared by two View windows collides.
+// Toroidal lookup consumed by every trace/sample, one entry per residency row
+// (row index = ring index). A pending row or an unbuilt / mismatched slot is
+// Unknown; a row outside every window (never initialised) is Outside.
 @compute @workgroup_size(128)
 fn build_lookup(@builtin(global_invocation_id) id: vec3u) {
   if (id.x >= params.offsets.w) {
@@ -962,32 +961,25 @@ fn build_lookup(@builtin(global_invocation_id) id: vec3u) {
   let at = params.offsets.x + id.x * 4u;
   var key = vec3u(0x80000000u);
   var state = GI_LOOKUP_OUTSIDE;
-  let published = m1_control[4] == params.counts.w && m1_control[0] == 0u;
-  let bucket = ring_buckets[id.x];
-  if (bucket.x != GI_INVALID) {
-    key = bitcast<vec3u>(directory[bucket.x].key.xyz);
-    if (!published) {
-      state = GI_LOOKUP_UNKNOWN;
-    } else if (bucket.y - bucket.x > 1u) {
-      state = GI_LOOKUP_UNKNOWN | GI_LOOKUP_COLLISION;
-    } else {
-      let row = rows[bucket.x];
-      state = GI_LOOKUP_UNKNOWN;
-      if (row.state == 1u) {
-        state = GI_LOOKUP_EMPTY;
-      } else if (row.state == 2u && row.slot < params.capacity.x) {
-        let header = row.slot;
-        let level = u32(directory[bucket.x].key.w);
-        let matches = store_bricks[slot_word(header, GI_SLOT_STATE)] == GI_SLOT_BUILT &&
-          store_bricks[slot_word(header, GI_SLOT_GENERATION)] == row.generation &&
-          store_bricks[slot_word(header, GI_SLOT_KEY)] == key.x &&
-          store_bricks[slot_word(header, GI_SLOT_KEY + 1u)] == key.y &&
-          store_bricks[slot_word(header, GI_SLOT_KEY + 2u)] == key.z &&
-          store_bricks[slot_word(header, GI_SLOT_KEY + 3u)] == level;
-        if (matches) {
-          let count = store_bricks[slot_word(header, GI_SLOT_COUNT)];
-          state = select(GI_LOOKUP_SURFACE | (header << 8u), GI_LOOKUP_EMPTY, count == 0u);
-        }
+  let brick = directory[id.x];
+  if (brick.previous.y != 0u) {
+    key = bitcast<vec3u>(brick.key.xyz);
+    let row = rows[id.x];
+    state = GI_LOOKUP_UNKNOWN;
+    if (row.state == 1u) {
+      state = GI_LOOKUP_EMPTY;
+    } else if (row.state == 2u && row.slot < params.capacity.x) {
+      let header = row.slot;
+      let level = u32(brick.key.w);
+      let matches = store_bricks[slot_word(header, GI_SLOT_STATE)] == GI_SLOT_BUILT &&
+        store_bricks[slot_word(header, GI_SLOT_GENERATION)] == row.generation &&
+        store_bricks[slot_word(header, GI_SLOT_KEY)] == key.x &&
+        store_bricks[slot_word(header, GI_SLOT_KEY + 1u)] == key.y &&
+        store_bricks[slot_word(header, GI_SLOT_KEY + 2u)] == key.z &&
+        store_bricks[slot_word(header, GI_SLOT_KEY + 3u)] == level;
+      if (matches) {
+        let count = store_bricks[slot_word(header, GI_SLOT_COUNT)];
+        state = select(GI_LOOKUP_SURFACE | (header << 8u), GI_LOOKUP_EMPTY, count == 0u);
       }
     }
   }

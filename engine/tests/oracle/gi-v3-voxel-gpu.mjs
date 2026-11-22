@@ -13,7 +13,10 @@ import {
 import { cookWasmGeometryProductRevisionV1 } from "../../.test-dist/assets/geometry-product/WasmGeometryProductV1.js";
 import { geometryQueryCut } from "../../.test-dist/gpu/GeometryQueryCut.js";
 import { GeometryQueryInstanceSnapshot } from "../../.test-dist/gpu/GeometryQueryInstanceSnapshot.js";
-import { GiBrickPoolSnapshot } from "../../.test-dist/render/gi/v3/GiBrickPool.js";
+import { createGiWorldSourceGeneration } from "../../.test-dist/render/gi/v3/GiWorldSource.js";
+import { GiWorldResidency } from "../../.test-dist/render/gi/v3/GiWorldResidency.js";
+import { GI_ROW_DIRTY } from "../../.test-dist/render/gi/v3/GiWorldResidencyPlan.js";
+import { GI_RESIDENCY_CONTROL } from "../../.test-dist/shaders/gi_world_residency.js";
 import { GiVoxelWorld } from "../../.test-dist/render/gi/v3/GiVoxelWorld.js";
 import { giV3Settings } from "../../.test-dist/render/gi/v3/GiV3Settings.js";
 import { GI_WORLD_STORE_ABI as STORE } from "../../.test-dist/render/gi/v3/GiV3Abi.js";
@@ -40,6 +43,8 @@ const WORLD = {
 };
 
 const wrap = (c) => ((c % 2) + 2) % 2;
+/** Window of the single level: bricks -1..0 per axis (camera inside brick 0). */
+const ORIGINS = [[-1, -1, -1]];
 
 function demandBricks() {
   const bricks = [];
@@ -80,6 +85,8 @@ export async function runGiV3VoxelGpu(device) {
   const snapshots = [];
   const sources = [];
   const worlds = [];
+  const residencies = [];
+  let serial = 0;
   let releaseAssets, product, imageFixture, handle;
   const submit = async (encode) => {
     const command = GPUCommandContext.create(graphics, "Renderer/visibility-frame");
@@ -157,44 +164,42 @@ export async function runGiV3VoxelGpu(device) {
     });
     const bricks = demandBricks();
     let generation = 0;
-    let previous;
-    const snapshot = async (materials, materialRevision, signature = "w4a-voxel") => {
+    // One source generation (instance snapshot, pinned query geometry, catalog).
+    const snapshot = async (materials, materialRevision) => {
       let created;
       await submit(async (command) => {
         const source = new GeometryQueryInstanceSnapshot(device, graphics.gpu_scene, handle, undefined, command);
         sources.push(source);
+        source.encode(command);
         const plan = planWorldRayMaterials(materials);
         const directory = device.createBuffer({ size: plan.directory.byteLength, usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST });
         buffers.push(directory);
         device.queue.writeBuffer(directory, 0, plan.directory);
-        created = await GiBrickPoolSnapshot.create({
+        created = createGiWorldSourceGeneration({
           device,
           generation: ++generation,
-          bricks,
           source,
           leases: [product.residency.retainQueryGeometry(command, undefined, geometryQueryCut(product.descriptor))],
           materialDirectory: directory,
           materialRevision,
-          sourceSignature: signature,
-          referenceCapacity: 4096,
-          physicalCapacity: WORLD.brickCapacity,
-          pendingCapacity: WORLD.pendingBrickCapacity,
-          logicalCapacity: 8,
-          maximumBytes: 32 * 1024 ** 2,
-          previous,
           materialLease: { valid: true, isCurrent: () => true, release: () => {} },
+          maximumBytes: 32 * 1024 ** 2,
           accounting: ledger
         });
-        created.encode(command);
+        created.observeUse(command);
       });
       snapshots.push(created);
-      previous = created;
       return created;
     };
-    const build = async (world, current, materials, feedback, abort = false) => {
+    // One frame of the world update: residency scroll (+ source dirty mask),
+    // one bounded batch, then the store's slot release, cold build and lookup.
+    const build = async (world, residency, current, materials, feedback, abort = false, options = {}) => {
+      await world.prepareBinding(current, residency, materials, feedback);
+      const batch = options.batch ?? true;
       const command = GPUCommandContext.create(graphics, "Renderer/visibility-frame");
-      await world.bindSnapshot(command, current);
-      await world.encodeBuild({ command, snapshot: current, materials, feedback });
+      residency.encode(command, current, { origins: options.origins ?? ORIGINS, dirty: options.dirty ?? 0, scroll: true, batch,
+        serial: ++serial });
+      world.encodeUpdate(command, current, { build: batch, ...(feedback === undefined ? {} : { feedback }) });
       if (abort) {
         command.abort(new Error("W4a deliberately aborted build"));
         return;
@@ -202,11 +207,12 @@ export async function runGiV3VoxelGpu(device) {
       command.finish();
       await command.gpuDone;
     };
-    const readState = async (world, current) => ({
+    // Residency rows are addressed by ring index; `bricks` is sorted by ring index.
+    const readState = async (world, residency) => ({
       bricks: await readWords(device, world.bricks),
       voxels: await readWords(device, world.voxels),
       control: await readWords(device, world.control, 0, STORE.controlHeaderWords * 4),
-      rows: await readWords(device, current.rows)
+      rows: await readWords(device, residency.rows)
     });
     const slotWord = (world, slot, word) => world.capacity.slotWordBase + slot * STORE.slotWords + word;
     const voxelIndex = (state, world, slot, cell) => {
@@ -221,10 +227,12 @@ export async function runGiV3VoxelGpu(device) {
     const first = await snapshot(opaque, 1);
     const world = await GiVoxelWorld.create(device, giV3Settings(WORLD), ledger);
     worlds.push(world);
+    const residency = await GiWorldResidency.create(device, giV3Settings(WORLD), ledger);
+    residencies.push(residency);
     // Abort before any execution leaves the persistent store untouched.
-    await build(world, first, opaque, undefined, true);
-    await build(world, first, opaque);
-    let state = await readState(world, first);
+    await build(world, residency, first, opaque, undefined, true);
+    await build(world, residency, first, opaque);
+    let state = await readState(world, residency);
     assert.equal(state.control[STORE.control.fault], 0, "build fault-free");
     let built = 0;
     let occupied = 0;
@@ -305,16 +313,17 @@ export async function runGiV3VoxelGpu(device) {
     assert.ok(!lookups.includes(STORE.lookupStatus.unknown), "complete build leaves no Unknown brick");
     const opaqueResult = { built, occupied, satCells, extraCells, distanceChecked, distanceNontrivial, twoSided, liveVoxels };
 
-    // 1b. A signature-only change (new capture, identical content) is soft dirty:
-    // the store compares its per-brick assignment digest and keeps every voxel,
-    // face and lighting history instead of rebuilding the world.
-    const recaptured = await snapshot(opaque, 1, "w4a-voxel-recaptured");
-    const softRows = await readWords(device, recaptured.rows);
+    // 1b. A new source generation with identical content (coarse window move,
+    // page change) is soft dirty: the store compares its per-brick assignment
+    // digest and keeps every voxel, face and lighting history.
+    const recaptured = await snapshot(opaque, 1);
+    await build(world, residency, recaptured, opaque, undefined, false, { dirty: GI_ROW_DIRTY.soft, batch: false });
+    const softRows = await readWords(device, residency.rows);
     const soft = bricks.filter((_, row) => softRows[row * 8 + 3] === 2 && softRows[row * 8 + 6] === 4).length;
     assert.equal(soft, built, "every retained source-ready row is signature-only dirty");
     const builtBefore = state.control[STORE.control.builtBricks];
-    await build(world, recaptured, opaque);
-    const reused = await readState(world, recaptured);
+    await build(world, residency, recaptured, opaque);
+    const reused = await readState(world, residency);
     assert.equal(reused.control[STORE.control.builtBricks], builtBefore, "no brick is rebuilt");
     assert.equal(reused.control[STORE.control.coldTail], coldQueued, "no voxel re-enters the cold bucket");
     assert.equal(bricks.filter((_, row) => reused.rows[row * 8 + 3] === 2 && reused.rows[row * 8 + 6] !== 0).length, 0,
@@ -330,8 +339,8 @@ export async function runGiV3VoxelGpu(device) {
     const maskBinding = native(mask.build(), true);
     const masked = [{ materialSlot: 0, binding: maskBinding, constants: Float32Array.from(maskBinding.program.constants), alphaCutoff: 0.0001 }];
     const second = await snapshot(masked, 2);
-    await build(world, second, masked);
-    state = await readState(world, second);
+    await build(world, residency, second, masked, undefined, false, { dirty: GI_ROW_DIRTY.material });
+    state = await readState(world, residency);
     let zero = 0;
     let full = 0;
     let partial = 0;
@@ -391,46 +400,36 @@ export async function runGiV3VoxelGpu(device) {
     }]]));
     const virtual = [{ materialSlot: 0, binding: vtBinding, constants: Float32Array.from(vtBinding.program.constants) }];
     const third = await snapshot(virtual, 3);
-    await build(world, third, virtual, feedback);
-    state = await readState(world, third);
+    await build(world, residency, third, virtual, feedback, false, { dirty: GI_ROW_DIRTY.material });
+    state = await readState(world, residency);
     const wanted = await readWords(device, feedback);
     const dirtyAfterMiss = bricks.filter((_, row) => state.rows[row * 8 + 3] === 2 && state.rows[row * 8 + 6] !== 0).length;
     const unknownAfterMiss = Array.from({ length: 8 }, (_, r) => state.bricks[world.capacity.lookupWordBase + r * 4 + 3] & 0x7f)
       .filter((s) => s === STORE.lookupStatus.unknown).length;
-    assert.ok(dirtyAfterMiss > 0 && unknownAfterMiss > 0, "missing VT keeps bricks dirty and Unknown, never black");
+    assert.ok(dirtyAfterMiss > 0 && unknownAfterMiss > 0, `missing VT keeps bricks dirty and Unknown, never black ${JSON.stringify({
+      dirtyAfterMiss, unknownAfterMiss,
+      rows: Array.from({ length: 8 }, (_, r) => Array.from(state.rows.subarray(r * 8, r * 8 + 8))),
+      lookups: Array.from({ length: 8 }, (_, r) => state.bricks[world.capacity.lookupWordBase + r * 4 + 3] & 0xff),
+      slotStates: Array.from({ length: 8 }, (_, s) => state.bricks[slotWord(world, s, STORE.slot.state)]),
+      fault: state.control[STORE.control.fault] })}`);
     assert.ok(wanted[feedbackLayout.wanted] & 1, "missing VT records wanted feedback");
     device.queue.writeTexture({ texture: vtTable }, new Uint32Array([0, 1]), { bytesPerRow: 8 }, [1, 1]);
-    await build(world, third, virtual, feedback);
-    state = await readState(world, third);
+    await build(world, residency, third, virtual, feedback);
+    state = await readState(world, residency);
     const dirtyAfterRetry = bricks.filter((_, row) => state.rows[row * 8 + 3] === 2 && state.rows[row * 8 + 6] !== 0).length;
     assert.equal(dirtyAfterRetry, 0, "VT retry completes every brick");
-    await new Promise((r) => setTimeout(r, 50));
-    assert.equal(world.buildBacklog, 0, "fenced backlog reaches zero");
+    // The next batch's select sees no pending row left.
+    await build(world, residency, third, virtual, feedback);
+    const residencyControl = await readWords(device, residency.control, 0, GI_RESIDENCY_CONTROL.headerWords * 4);
+    assert.equal(residencyControl[GI_RESIDENCY_CONTROL.pendingTotal], 0, "residency backlog reaches zero");
     const vtResult = { dirtyAfterMiss, unknownAfterMiss, dirtyAfterRetry };
 
-    // 4. Snapshot without most bricks: unreferenced slots return their chunks.
+    // 4. The window moves by one brick: the 4 rows leaving it lose their slots and
+    // return their chunks; the entering bricks are empty.
     const freeBefore = state.control[STORE.control.freeChunks];
     const liveBefore = state.control[STORE.control.liveVoxels];
-    const narrow = bricks.slice(0, 2);
-    let small;
-    await submit(async (command) => {
-      const source = new GeometryQueryInstanceSnapshot(device, graphics.gpu_scene, handle, undefined, command);
-      sources.push(source);
-      const plan = planWorldRayMaterials(virtual);
-      const directory = device.createBuffer({ size: plan.directory.byteLength, usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST });
-      buffers.push(directory);
-      device.queue.writeBuffer(directory, 0, plan.directory);
-      small = await GiBrickPoolSnapshot.create({ device, generation: ++generation, bricks: narrow, source,
-        leases: [product.residency.retainQueryGeometry(command, undefined, geometryQueryCut(product.descriptor))],
-        materialDirectory: directory, materialRevision: 3, sourceSignature: "w4a-voxel", referenceCapacity: 4096,
-        physicalCapacity: WORLD.brickCapacity, pendingCapacity: WORLD.pendingBrickCapacity, logicalCapacity: 8,
-        maximumBytes: 32 * 1024 ** 2, previous, materialLease: { valid: true, isCurrent: () => true, release: () => {} },
-        accounting: ledger });
-      small.encode(command);
-    });
-    snapshots.push(small);
-    await build(world, small, virtual, feedback);
-    state = await readState(world, small);
+    await build(world, residency, third, virtual, feedback, false, { origins: [[0, -1, -1]] });
+    state = await readState(world, residency);
     assert.ok(state.control[STORE.control.freeChunks] > freeBefore, "released slots return chunks to the free list");
     assert.ok(state.control[STORE.control.liveVoxels] < liveBefore, "released slots leave live accounting");
     const releaseResult = { freeBefore, freeAfter: state.control[STORE.control.freeChunks], liveBefore,
@@ -439,9 +438,11 @@ export async function runGiV3VoxelGpu(device) {
     // 5. Whole-brick capacity refusal: one 64-voxel chunk for the complete world.
     const tiny = await GiVoxelWorld.create(device, giV3Settings({ ...WORLD, voxelCapacity: 64 }), ledger);
     worlds.push(tiny);
+    const tinyResidency = await GiWorldResidency.create(device, giV3Settings({ ...WORLD, voxelCapacity: 64 }), ledger);
+    residencies.push(tinyResidency);
     const refusal = await snapshot(opaque, 4);
-    await build(tiny, refusal, opaque);
-    state = await readState(tiny, refusal);
+    await build(tiny, tinyResidency, refusal, opaque);
+    state = await readState(tiny, tinyResidency);
     let rejected = 0;
     bricks.forEach((brick, row) => {
       if (state.rows[row * 8 + 3] !== 2) return;
@@ -450,7 +451,7 @@ export async function runGiV3VoxelGpu(device) {
       if (slotState === STORE.slotState.rejected) {
         rejected++;
         assert.equal(state.bricks[slotWord(tiny, slot, STORE.slot.count)], 0, "rejected brick holds no truncated voxels");
-        assert.equal(state.rows[row * 8 + 6], 0, "refusal is final until the next snapshot");
+        assert.equal(state.rows[row * 8 + 6], 0, "refusal is final until the row is invalidated again");
       }
     });
     assert.ok(rejected > 0 && state.control[STORE.control.rejectedBricks] === rejected, "capacity refusal is counted");
@@ -458,10 +459,11 @@ export async function runGiV3VoxelGpu(device) {
     assert.ok(refusalLookups.includes(STORE.lookupStatus.unknown), "refused bricks trace as Unknown");
 
     for (const owner of worlds) await owner.retire();
+    for (const owner of residencies) await owner.retire();
     for (const owner of snapshots) await owner.retire();
     await device.queue.onSubmittedWorkDone();
     await new Promise((r) => setTimeout(r, 0));
-    assert.equal(ledger.snapshot().totalBytes, 0, "world, scratch, parameters and snapshots return to zero");
+    assert.equal(ledger.snapshot().totalBytes, 0, "world, residency, scratch, parameters and source generations return to zero");
     return {
       scope: "W4a world representation from a real VG Product",
       coverage,
@@ -474,6 +476,7 @@ export async function runGiV3VoxelGpu(device) {
     };
   } finally {
     for (const owner of worlds) await owner.retire();
+    for (const owner of residencies) await owner.retire();
     for (const owner of snapshots) await owner.retire();
     for (const source of sources) source.destroy();
     releaseAssets?.();

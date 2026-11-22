@@ -83,11 +83,6 @@ fn gi_world_lookup(level: u32, coord: vec3i) -> GiWorldBrick {
   let at = gi_world.offsets.x + ring * 4u;
   let state = gi_world_bricks[at + 3u];
   var brick = GiWorldBrick(GI_LOOKUP_OUTSIDE, level, GI_INVALID, coord);
-  // A ring slot shared by two View windows cannot certify either key.
-  if ((state & GI_LOOKUP_COLLISION) != 0u) {
-    brick.status = GI_LOOKUP_UNKNOWN;
-    return brick;
-  }
   let key = bitcast<vec3i>(vec3u(gi_world_bricks[at], gi_world_bricks[at + 1u], gi_world_bricks[at + 2u]));
   if (all(key == coord)) {
     brick.status = state & 0x7fu;

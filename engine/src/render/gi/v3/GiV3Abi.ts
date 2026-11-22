@@ -8,14 +8,14 @@ export const GI_V3_ABI = Object.freeze({
   workgroupSize: 128
 });
 
-/** M1 directory/queue ABI. Publication zero invalidates the whole candidate. */
+/** Residency row / source catalog record ABI (GI world V4). Row state 0 pending,
+ * 1 known empty, 2 sources ready; rows are addressed by ring index. */
 export const GI_V3_WORLD_ABI = Object.freeze({
   brickBytes: 64,
   rowBytes: 32,
   clusterBytes: 64,
   assetCoverageBytes: 48,
   referenceBytes: 16,
-  controlHeaderWords: 16,
   row: Object.freeze({
     flags: 0,
     count: 4,
@@ -26,17 +26,7 @@ export const GI_V3_WORLD_ABI = Object.freeze({
     dirty: 24,
     reserved: 28
   }),
-  control: Object.freeze({
-    fault: 0,
-    referenceCount: 4,
-    newSlotCount: 8,
-    candidateGeneration: 12,
-    publishedGeneration: 16,
-    dirtyCount: 20,
-    scheduledBuildCount: 24,
-    indirectByte: 32
-  }),
-  state: Object.freeze({ unknown: 0, knownEmpty: 1, sourcesReady: 2, capacityRejected: 4 }),
+  state: Object.freeze({ pending: 0, knownEmpty: 1, sourcesReady: 2 }),
   flags: Object.freeze({
     missingProduct: 1,
     deformation: 2,
@@ -78,7 +68,6 @@ export const GI_WORLD_STORE_ABI = Object.freeze({
   }),
   slotState: Object.freeze({ invalid: 0, built: 1, rejected: 2, building: 3 }),
   lookupStatus: Object.freeze({ outside: 0, empty: 1, surface: 2, unknown: 3 }),
-  lookupCollision: 0x80,
   voxel: Object.freeze({
     material: 0,
     emissive: 1,
@@ -157,7 +146,6 @@ const GI_LOOKUP_OUTSIDE: u32 = ${STORE.lookupStatus.outside}u;
 const GI_LOOKUP_EMPTY: u32 = ${STORE.lookupStatus.empty}u;
 const GI_LOOKUP_SURFACE: u32 = ${STORE.lookupStatus.surface}u;
 const GI_LOOKUP_UNKNOWN: u32 = ${STORE.lookupStatus.unknown}u;
-const GI_LOOKUP_COLLISION: u32 = ${STORE.lookupCollision}u;
 const GI_VOXEL_MATERIAL: u32 = ${STORE.voxel.material}u;
 const GI_VOXEL_EMISSIVE: u32 = ${STORE.voxel.emissive}u;
 const GI_VOXEL_NORMAL: u32 = ${STORE.voxel.normal}u;

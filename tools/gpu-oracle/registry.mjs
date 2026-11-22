@@ -135,7 +135,7 @@ const entries = [
     allowPrefixes: ["engine/src/assets/web-cook/wasm/vendor/"],
     timeoutMs: 180000,
     description:
-      "GI world build from a real VG Product: CPU SAT coverage, distance lower bound, native material/MASK projection, VT retry, capacity refusal, abort and accounting."
+      "GI world build from a real VG Product through the persistent residency: CPU SAT coverage, distance lower bound, native material/MASK projection, soft-dirty reuse, VT retry, window-move slot release, capacity refusal, abort and accounting."
   }),
   Object.freeze({
     name: "gi-v3-world",
@@ -145,7 +145,7 @@ const entries = [
     allowPrefixes: ["engine/src/assets/web-cook/wasm/vendor/"],
     timeoutMs: 180000,
     description:
-      "GI M1 directory transactions plus GiWorld: real Product coverage, capacity rejection, cold build backlog, seal, lighting, abort/retry and device loss."
+      "GI world V4 stage 1 on a real Product: source generations (initial, delayed cut, re-pin after seal, coarse window), persistent residency (scroll of one n² slice, blocked / empty rows, bounded batches, stable world encodes nothing), frame / preparation aborts, lighting owner, device loss and accounting."
   }),
   Object.freeze({
     name: "m2-surface-directional-vt",

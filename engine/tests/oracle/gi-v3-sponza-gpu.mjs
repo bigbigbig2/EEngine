@@ -10,9 +10,11 @@ import { geometryQueryCut } from "../../.test-dist/gpu/GeometryQueryCut.js";
 import { GPULightCollection } from "../../.test-dist/gpu/LightDatabase.js";
 import { ResourceAccounting } from "../../.test-dist/gpu/ResourceAccounting.js";
 import { planWorldRayMaterials } from "../../.test-dist/render/rayquery/WorldRayMaterial.js";
-import { GiWorldDemand } from "../../.test-dist/render/gi/v3/GiWorldDemand.js";
+import { giClipmapOrigins } from "../../.test-dist/render/gi/v3/GiWorldResidencyPlan.js";
 import { giV3Settings } from "../../.test-dist/render/gi/v3/GiV3Settings.js";
-import { GiBrickPoolSnapshot } from "../../.test-dist/render/gi/v3/GiBrickPool.js";
+import { createGiWorldSourceGeneration } from "../../.test-dist/render/gi/v3/GiWorldSource.js";
+import { GiWorldResidency } from "../../.test-dist/render/gi/v3/GiWorldResidency.js";
+import { GI_RESIDENCY_CONTROL as RC } from "../../.test-dist/shaders/gi_world_residency.js";
 import { GiVoxelWorld } from "../../.test-dist/render/gi/v3/GiVoxelWorld.js";
 import { GiWorldLighting } from "../../.test-dist/render/gi/v3/GiWorldLighting.js";
 import { GI_WORLD_STORE_ABI as STORE } from "../../.test-dist/render/gi/v3/GiV3Abi.js";
@@ -60,7 +62,7 @@ export async function runGiV3SponzaGpu() {
   const active = [], assetLeases = [], errors = [], resources = [], cleanup = [];
   const ledger = new ResourceAccounting();
   const originalPrepare = NativeSurface.prototype.prepareFrameNow;
-  let source, instances, snapshot, material, materialLease, world, lighting, lights, captured;
+  let source, instances, snapshot, material, materialLease, world, residency, lighting, lights, captured;
   let phase = "release-lock";
   const enter = (name) => {
     phase = name;
@@ -143,11 +145,9 @@ export async function runGiV3SponzaGpu() {
       }
     };
 
-    enter("M1 source directory");
+    enter("GI source generation");
     const settings = giV3Settings({ maxWorldBytes: 512 * mib });
-    const demand = new GiWorldDemand(settings);
-    demand.setView(camera, eye);
-    const bricks = demand.capture(settings.levels * settings.logicalBricksPerAxis ** 3);
+    const origins = giClipmapOrigins(eye, settings);
     await submit(async (command) => {
       instances = new GeometryQueryInstanceSnapshot(device, graphics.gpu_scene, runtime.instanceHandle, ledger, command);
       instances.encode(command);
@@ -156,37 +156,39 @@ export async function runGiV3SponzaGpu() {
       material = device.createBuffer({ size: plan.directory.byteLength, usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST });
       device.queue.writeBuffer(material, 0, plan.directory);
       const leases = products.map((product, i) => product.retainQueryGeometry(command, undefined, cuts[i]));
-      snapshot = await GiBrickPoolSnapshot.create({ device, generation: 1, bricks, source: instances, leases,
+      snapshot = createGiWorldSourceGeneration({ device, generation: 1, source: instances, leases,
         materialDirectory: material, materialRevision: materialLease.revision, materialLease,
-        sourceSignature: releaseSha256, referenceCapacity: settings.sourceReferenceCapacity,
-        physicalCapacity: settings.brickCapacity, pendingCapacity: settings.pendingBrickCapacity,
-        logicalCapacity: settings.levels * settings.logicalBricksPerAxis ** 3, maximumBytes: 384 * mib, accounting: ledger });
-      snapshot.encode(command);
+        maximumBytes: 384 * mib, accounting: ledger });
+      snapshot.observeUse(command);
     });
-    const control = await readWords(device, snapshot.control, 0, 64);
-    assert.equal(control[0], 0, `source directory control ${control}`);
-    const rows = await readWords(device, snapshot.rows);
-    const sourceReferences = control[1];
-    const rowStates = [0, 0, 0, 0, 0];
-    for (let i = 0; i < bricks.length; i++) rowStates[rows[i * 8 + 3]]++;
 
     enter("world store cold build");
     world = await GiVoxelWorld.create(device, settings, ledger);
+    residency = await GiWorldResidency.create(device, settings, ledger);
+    await world.prepareBinding(snapshot, residency, materialLease.materials, captured.virtualFeedback);
+    let serial = 0;
+    // One frame of the world update: residency scroll + one bounded batch, then
+    // the store's slot release, cold build and lookup (exactly what a frame encodes).
+    const update = (command) => {
+      residency.encode(command, snapshot, { origins, dirty: 0, scroll: true, batch: true, serial: ++serial });
+      world.encodeUpdate(command, snapshot, { build: true, feedback: captured.virtualFeedback });
+    };
     const buildStart = performance.now();
     let batches = 0;
+    let residencyControl;
     for (;;) {
-      await submit(async (command) => {
-        await world.bindSnapshot(command, snapshot);
-        await world.encodeBuild({ command, snapshot, materials: materialLease.materials, feedback: captured.virtualFeedback });
-      });
+      await submit(async (command) => update(command));
       batches++;
-      await new Promise((resolve) => setTimeout(resolve, 10));
-      if (world.buildBacklog === 0) break;
-      if (batches % 10 === 0) console.info(`oracle-progress GI W4a Sponza build batch ${batches}, backlog ${world.buildBacklog}`);
-      assert.ok(batches < 400, "cold build drains");
+      residencyControl = await readWords(device, residency.control, 0, RC.headerWords * 4);
+      // Nothing selectable left (built, empty, or waiting for a source change).
+      if (residencyControl[RC.batchCount] === 0) break;
+      if (batches % 20 === 0) {
+        console.info(`oracle-progress GI V4 Sponza build batch ${batches}, pending ${residencyControl[RC.pendingTotal]}`);
+      }
+      assert.ok(batches < 800, "cold build drains");
     }
     const buildMs = performance.now() - buildStart;
-    // One more measured batch to count a build batch's passes (cold path only).
+    // One more frame to count a stable world update's passes (scroll, batch, lookup).
     const buildBatch = {};
     {
       const command = GPUCommandContext.create(graphics, "Renderer/visibility-frame");
@@ -194,13 +196,20 @@ export async function runGiV3SponzaGpu() {
       let passes = 0;
       encoder.beginComputePass = function (...args) { passes++; return begin.apply(this, args); };
       try {
-        await world.encodeBuild({ command, snapshot, materials: materialLease.materials, feedback: captured.virtualFeedback });
+        update(command);
       } finally {
         encoder.beginComputePass = begin;
       }
       command.finish();
       await command.gpuDone;
       buildBatch.passes = passes;
+    }
+    const rows = await readWords(device, residency.rows);
+    const rowStates = [0, 0, 0];
+    let sourceReferences = 0;
+    for (let ring = 0; ring < residency.ringCount; ring++) {
+      rowStates[rows[ring * 8 + 3]]++;
+      if (rows[ring * 8 + 3] === 2) sourceReferences += rows[ring * 8 + 1];
     }
     const store = await readWords(device, world.control, 0, STORE.controlHeaderWords * 4);
     const brickWords = await readWords(device, world.bricks);
@@ -248,7 +257,7 @@ export async function runGiV3SponzaGpu() {
       liveVoxelBytes: liveVoxels * voxelBytes,
       chunkedVoxelBytes: chunkVoxels * voxelBytes,
       fittedWorldBytes: world.capacity.worldBytes - world.capacity.voxelsBytes + Math.ceil(chunkVoxels / 0.9 / 64) * 64 * voxelBytes,
-      sourceDirectoryBytes: snapshot.byteLength,
+      sourceDirectoryBytes: snapshot.byteLength + residency.byteLength,
       ledgerBytes: ledger.snapshot().totalBytes
     };
 
@@ -415,7 +424,7 @@ export async function runGiV3SponzaGpu() {
       products: products.length,
       instances: instances.count,
       materials: runtime.materials.length,
-      logicalBricks: bricks.length,
+      logicalBricks: residency.ringCount,
       build: { batches, wallMs: buildMs, passesPerBatch: buildBatch.passes },
       occupancy,
       memory,
@@ -432,6 +441,7 @@ export async function runGiV3SponzaGpu() {
     NativeSurface.prototype.prepareFrameNow = originalPrepare;
     await lighting?.retire();
     await world?.retire();
+    await residency?.retire();
     if (snapshot) await snapshot.retire();
     else materialLease?.release();
     instances?.destroy();

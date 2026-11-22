@@ -210,50 +210,49 @@ export function install() {
       const control = new Uint32Array(await readBuffer(renderer.device, store.control, STORE.controlHeaderWords * 4));
       return { lookup, gather: { unknown: control[STORE.control.unknownSamples], hit: control[STORE.control.hitSamples], miss: control[STORE.control.missSamples] } };
     },
-    /** GI world V4 stage 0: per-level composition of the world (lookup states incl.
-     * ring collisions) and of the M1 directory rows (unknown / empty / sources /
-     * capacity rejected), against the physical brick capacity. */
+    /** GI world V4: per-level composition of the world (lookup states) and of the
+     * persistent residency rows (pending / empty / sources), against the physical
+     * brick capacity, plus the last delayed residency status. */
     async worldAudit() {
       const world = gi()?.world;
       const store = world?.world;
       if (!store) return null;
       const capacity = store.capacity;
-      const dimension = Math.round(Math.cbrt(capacity.ringCount / Math.max(1, world.settings?.levels ?? 5)));
-      const levels = Math.round(capacity.ringCount / dimension ** 3);
+      const levels = world.settings?.levels ?? 5;
+      const dimension = Math.round(Math.cbrt(capacity.ringCount / levels));
+      const cube = dimension ** 3;
       const words = new Uint32Array(await readBuffer(renderer.device, store.bricks, capacity.bricksBytes));
       const names = Object.fromEntries(Object.entries(STORE.lookupStatus).map(([k, v]) => [v, k]));
-      const perLevel = Array.from({ length: levels }, (_, level) => ({ level, lookup: { outside: 0, empty: 0, surface: 0, unknown: 0, collision: 0 },
-        rows: { unknown: 0, empty: 0, sources: 0, rejected: 0, other: 0, total: 0 } }));
+      const perLevel = Array.from({ length: levels }, (_, level) => ({ level, lookup: { outside: 0, empty: 0, surface: 0, unknown: 0 },
+        rows: { pending: 0, empty: 0, sources: 0, other: 0, total: 0, slots: 0 } }));
       for (let ring = 0; ring < capacity.ringCount; ring++) {
         const state = words[capacity.lookupWordBase + ring * 4 + 3];
-        const entry = perLevel[Math.floor(ring / dimension ** 3)].lookup;
-        if ((state & STORE.lookupCollision) !== 0) entry.collision++;
-        else entry[names[state & 0x7f] ?? "outside"]++;
+        perLevel[Math.floor(ring / cube)].lookup[names[state & 0xff] ?? "outside"]++;
       }
-      const snapshot = world.current ?? null;
+      const residency = world.residency ?? null;
       let rowsRead = false;
-      if (snapshot?.rows && snapshot.bricks) {
-        const rows = new Uint32Array(await readBuffer(renderer.device, snapshot.rows, Math.max(32, snapshot.bricks.length * 32)));
-        for (let i = 0; i < snapshot.bricks.length; i++) {
-          const level = snapshot.bricks[i].level;
-          const state = rows[i * 8 + 3];
-          const r = perLevel[level]?.rows;
+      if (residency?.rows && residency?.directory) {
+        const rows = new Uint32Array(await readBuffer(renderer.device, residency.rows, residency.ringCount * 32));
+        const directory = new Uint32Array(await readBuffer(renderer.device, residency.directory, residency.ringCount * 64));
+        for (let ring = 0; ring < residency.ringCount; ring++) {
+          if (directory[ring * 16 + 13] === 0) continue;
+          const r = perLevel[Math.floor(ring / cube)]?.rows;
           if (!r) continue;
+          const state = rows[ring * 8 + 3];
           r.total++;
-          if (state === 0) r.unknown++;
+          if (rows[ring * 8 + 4] !== 0xffffffff) r.slots++;
+          if (state === 0) r.pending++;
           else if (state === 1) r.empty++;
           else if (state === 2) r.sources++;
-          else if (state === 4) r.rejected++;
           else r.other++;
         }
         rowsRead = true;
       }
       const sum = (pick) => perLevel.reduce((n, l) => n + pick(l), 0);
       return {
-        levels, dimension, physicalCapacity: snapshot?.layout?.physicalCapacity ?? null, rowsRead,
-        // Bricks that need a physical slot (have sources), granted or rejected.
-        slotDemand: sum((l) => l.rows.sources + l.rows.rejected), slotRejected: sum((l) => l.rows.rejected),
-        perLevel
+        levels, dimension, physicalCapacity: store.settings?.brickCapacity ?? null, rowsRead,
+        // Physical slots held by residency rows (built or being built).
+        slotDemand: sum((l) => l.rows.slots), status: residency?.status ?? null, perLevel
       };
     },
     async rays() {

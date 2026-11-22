@@ -5,8 +5,10 @@ verifies:
   files:
     - engine/src/render/gi/v3/GiRenderer.ts
     - engine/src/render/gi/v3/GiWorld.ts
-    - engine/src/render/gi/v3/GiWorldDemand.ts
-    - engine/src/render/gi/v3/GiBrickPool.ts
+    - engine/src/render/gi/v3/GiWorldSource.ts
+    - engine/src/render/gi/v3/GiWorldResidency.ts
+    - engine/src/render/gi/v3/GiWorldResidencyPlan.ts
+    - engine/src/shaders/gi_world_residency.ts
     - engine/src/render/gi/v3/GiVoxelWorld.ts
     - engine/src/render/gi/v3/GiWorldLighting.ts
     - engine/src/render/gi/v3/GiScreen.ts
@@ -254,3 +256,4 @@ CPU 每帧只做三件事：写各层原点、主 View 的相机参数，以及�
 - 2026-11-22：追踪结果取消"未知"状态，最粗一层常驻，没打到东西就是天空，与 GI-1.0、Brixelizer、Lumen 一致。
 - 2026-11-22：每个世界只有一组 clipmap，跟随主 View。
 - 2026-11-22（阶段 0 后）：Bistro 物理池 4096 够用；天空光丢失的主因是体素过度遮挡，按覆盖率透光和 brick 内真距离场从第 10 节提前到阶段 2（第 6.6 节）。
+- 2026-11-22（阶段 1 实施）：实例内容变化暂时让所有行重建，没有做 6.2 的按实例失效（静态场景只在加载时变化）；池满淘汰放在 GPU `residency_select`，每帧至多一批；世界就绪改为"最粗层没有 pending 行"，靠每 8 个批次帧一次的延迟状态回读判断，不做当帧控制。细节见[工作线](../workstreams/gi-world-v4.md)决策记录。
