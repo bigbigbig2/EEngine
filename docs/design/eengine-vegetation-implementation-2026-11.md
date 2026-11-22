@@ -68,7 +68,7 @@ verifies:
 | I8 | **植物就是场景实例**：每株植物按材质域占若干个普通实例行，另有一张植物侧表；部件只在 GPU 遍历时派生出帧实例记录，不进 CPU 场景 | 复用现有发布、lineage、运动和标志；部件数量（近处几十万）不进 CPU |
 | I9 | **遍历记录 `vec4u` 和 `ViewClusterRef`（8 B）都不变**；部件展开时分配派生帧实例槽 | 解决记录第四个字被恢复模式占用的冲突；下游全部不用改 |
 | I10 | **可见性键 ABI 6**：三角形键不变；新增聚合键（第 0 字最高位为 1），用于体素和替身 | 表面阶段按标签分流；三角形路径零改动 |
-| I11 | **体素层待定（D5）**。平台试验 X2：100 万块砖计算两遍 3.1–6.1 ms，硬件屏幕四边形（不写 `frag_depth`，深度取砖最近角）1.4–2.8 ms，都超过 1.0 ms。保留的话，主视图和 VSM 都用硬件屏幕四边形 | 见性能基线「植被平台试验 X1–X3」 |
+| I11 | **体素层待定（D5）**：格式先完整预留（组标志、载荷、资产标志），cook 的体素切换默认关闭；M1-9 用 Pine 真实 cook 数据做离线预算估算后决定（规则见「平台试验」一节）。保留的话，主视图和 VSM 都用硬件屏幕四边形。平台试验 X2：100 万块砖计算两遍 3.1–6.1 ms，硬件屏幕四边形（不写 `frag_depth`，深度取砖最近角）1.4–2.8 ms | 见性能基线「植被平台试验 X1–X3」 |
 | I12 | （并入 I11）体素阴影随 D5 决定 | — |
 | I13 | **替身 = 保守深度网格两遍**：A 遍每株画所选帧的 16×16 深度网格（每格位移到该格最近的烘焙表面，空格裁掉，按覆盖率随机裁剪），不写 `frag_depth`，硬件提前深度测试有效；B 遍同一网格（`@invariant`）、深度相等、只读深度，只对每个像素的胜出植物做完整步进（逐行移植 SmartImposter）并写键。VSM 只画 A 遍。按 16 个对数深度桶从前往后画；图集用 `texture_2d_array` 页池 | 平台试验 X1：写 `frag_depth` 慢 2.6–14.7 倍；X1c 2000 株 1.0–1.3 ms，与顺序无关；WebGPU 没有 bindless |
 | I14 | **VSM 的表示按 clipmap 级选择**（细级用 DAG，粗级用替身）；植物在 VSM 里切换表示时，按植物包围盒标记页损伤 | 切换只在跨 clipmap 级时发生，损伤频率有界 |
@@ -130,15 +130,15 @@ verifies:
 
 ### 3.2 资产记录（128 B，布局不变）
 
-字段和 V4 相同。`reserved[2]`（偏移 120、124）继续留给 GPU 的根目录通道，cook 必须写 0。`flags` 新增以下位（M1-1 先核对 V4 现有的 `flags` 用位，冲突就整体后移，并更新本表）：
+字段和 V4 相同。`reserved[2]`（偏移 120、124）继续留给 GPU 的根目录通道，cook 必须写 0。V4 的 `flags`（偏移 116）全部未用，写包和读包都要求为 0（M0-4 核对），所以新位从 0 开始，常量在 `geometry-layout-v5.json` 的 `assetFlags`：
 
 | 位 | 名字 | 含义 |
 |---|---|---|
-| 16 | `ASSET_PART` | 部件资产（只会经由 `PART_REF` 进入遍历，不会作为实例的根） |
-| 17 | `ASSET_ASSEMBLY_DOMAIN` | 装配的一个材质域 |
-| 18 | `ASSET_SCATTER_PATCH` | 散布物斑块（也是装配域） |
-| 19 | `ASSET_VOXEL` | 这个资产的 DAG 里含体素组 |
-| 20 | `ASSET_QUANTIZED` | 位置已量化（OEGPACK 7 里所有资产都会置位；保留这一位用于校验） |
+| 0 | `ASSET_PART` | 部件资产（只会经由 `PART_REF` 进入遍历，不会作为实例的根） |
+| 1 | `ASSET_ASSEMBLY_DOMAIN` | 装配的一个材质域 |
+| 2 | `ASSET_SCATTER_PATCH` | 散布物斑块（也是装配域） |
+| 3 | `ASSET_VOXEL` | 这个资产的 DAG 里含体素组 |
+| 4 | `ASSET_QUANTIZED` | 位置已量化（OEGPACK 7 里所有资产都会置位；保留这一位用于校验） |
 
 资产和装配的对应关系不放进资产记录，放在植被段的 `AssetToAssembly` 表（§3.8）。
 
@@ -160,20 +160,29 @@ TS：`hierarchyNodeIsPartRefV5(packed) = (packed & 1) === 0 && (packed >>> 28) =
 
 ### 3.4 组目录（16 B，布局不变）和组标志
 
-现有标志掩码是 `0x1ff`，`EFFECTIVE = 0x100`，bit0 是终端根割。新增：
+V4 现状（M0-4 核对）：cook 写位 0–5（bootstrap/终端根割、opaque、mask、blend、twoSided、simplificationFallback）；位 6、7 保留（OEGPACK 6 读包时拒绝 `0xc0`）；位 8 是运行时的 `EFFECTIVE`；着色器掩码 `0x1ff`。新增的两位用保留的 6、7，**掩码不变**：
 
 | 值 | 名字 | 含义 |
 |---|---|---|
-| `0x200` | `GROUP_VOXEL` | 体素组，载荷格式见 §3.6 |
-| `0x400` | `GROUP_PART_PROXY` | 部件代理组：没有 cluster，也没有页载荷，只携带误差和包围体，用来表达"粗层 cluster 的更细一级是某个部件" |
+| `0x40` | `GROUP_VOXEL` | 体素组，载荷格式见 §3.6 |
+| `0x80` | `GROUP_PART_PROXY` | 部件代理组：没有 cluster，也没有页载荷，只携带误差和包围体，用来表达"粗层 cluster 的更细一级是某个部件" |
 
-掩码更新为 `0x7ff`（`virtual_geometry_product.ts` 里的 `EENGINE_VIRTUAL_GEOMETRY_GROUP_FLAGS_MASK_V1` 同步改名为 V2）。`GROUP_PART_PROXY` 组的 `pageId = 0xffffffff`，`payloadBytes = 0`，在控制段里存一条 `PartProxyRecord`（§3.8）。
+常量在 `geometry-layout-v5.json` 的 `groupFlags`。`GROUP_PART_PROXY` 组的 `pageId = 0xffffffff`，`payloadBytes = 0`，在控制段里存一条 `PartProxyRecord`（§3.8）。
 
 ### 3.5 顶点格式与位置量化
 
-`VertexFormatRecord`（16 B）：`positionEncoding` 新增取值 **3 = 量化**（2 = F32 SoA 在 OEGPACK 7 里不再出现，因为 I2 要求全部重新 cook）。顶点格式记录里新增一个字段 `positionStepLog2: i8`，表示步长 q = 2^positionStepLog2 米；它放在原来记录里一个空着的字节上，M1-1 由布局生成器分配并更新本节。
+`VertexFormatRecord`（16 B）：`positionEncoding` 新增取值 **3 = 量化**（2 = F32 SoA 在 OEGPACK 7 里不再出现，因为 I2 要求全部重新 cook）。新增字段 `positionStepLog2: i8`，放在记录的第 12 字节（V4 的 `reserved[0]`），步长 q = 2^positionStepLog2 米。
 
-位置流：按分量 SoA，每个分量 u16（每个顶点 6 B，4 B 对齐的流要补齐到 4 的倍数）。
+**流布局**（`geometry-layout-v5.json` 的 `vertex`；偏移是"前面各流的每顶点字节数之和"，乘以顶点数得到流起点，和 V4 同一套规则）：
+
+| 流 | 每顶点偏移 | 宽度 | 内容 |
+|---|---|---|---|
+| 位置 xy | 0 | 4 | u16 x \| u16 y << 16 |
+| 法线 | 4 | 4 | 八面体 snorm16×2（同 V4） |
+| 可选流 | 从 8 起 | 每个 4 | 切线、UV0、UV1、颜色（同 V4） |
+| 位置 z | 所有 4 字节流之后 | 2 | u16，放在最后，所以前面的流保持 4 字节对齐；载荷总长照旧按 4 字节补齐 |
+
+位置从 12 B 降到 6 B。
 
 **meshlet 头 V5**（56 B，原 44 B）：
 
@@ -713,7 +722,11 @@ fn veg_rand(pixel: vec2u, frame: u32, plant_seed: u32, channel: u32) -> f32
 
 放在 `validation/labs/vegetation-platform/`，独立页面，不改引擎代码；结论写进[性能基线](../performance/README.md)。
 
-结果（2026-11-23）：X3 通过；X1 不通过，采用备选 X1c（保守深度网格两遍），已改 I13；X2 不通过，体素层待定（D5）。数字见[性能基线](../performance/README.md)「植被平台试验 X1–X3」。
+结果（2026-11-23）：X3 通过；X1 不通过，采用备选 X1c（保守深度网格两遍），已改 I13；X2 不通过，体素层待定（D5）。
+
+**D5 的判定（M1-9）**：在 Pine 的阶段 A 产物上，cook 额外输出体素候选证据（每个候选组的砖数、e_vox、e_tri，不写进包）；离线工具 `validation/labs/pine-forest/voxel-budget.mjs` 用 CPU 在 8 个视角上按示例的 SSE 计算 DAG 割，分别统计"切换到体素"和"不切换"两种情况下每帧的砖数与三角形数。规则：
+- 最差视角的砖数 ≤ 50 万（按 X2b 的屏幕四边形约 0.7–1.4 ms），并且同一割下三角形方案的三角形数 ≥ 砖数的 4 倍 → **保留体素层**，M3 照做；
+- 否则 → **去掉体素层**：删 M3，格式里的体素段保持为空，替身切换阈值 τ 往近推，用 M4 的闭合测量标定。数字见[性能基线](../performance/README.md)「植被平台试验 X1–X3」。
 
 | # | 试验 | 判据 | 影响的决策 |
 |---|---|---|---|
@@ -725,7 +738,7 @@ fn veg_rand(pixel: vec2u, frame: u32, plant_seed: u32, channel: u32) -> f32
 
 ## 10. 迁移
 
-1. 删除 `OegPackV6.ts` 和 `GeometryAbiV4.ts`，换成 `OegPackV7.ts` 和 `GeometryAbiV5.ts`；C++ 的 `*V4` 结构改名 `*V5`；布局生成器改为读 `geometry-layout-v5.json`。
+1. 删除 `OegPackV6.ts` 和 `GeometryAbiV4.ts`，换成 `OegPackV7.ts` 和 `GeometryAbiV5.ts`；C++ 的 `*V4` 结构改名 `*V5`；布局生成器的版本表从 `[4, 5]` 改成 `[5]`，删除 V4 的 JSON 和生成文件。
 2. 所有夹具和示例资产重新 cook：测试夹具、Pine（用新的装配清单）、Zorah（2–3 小时，C 盘先清出空间）。
 3. 可见性键 ABI 6 上线时，所有读键的地方（表面、执行箱、计数 pass、调试视图）一次改完。
 4. 文档：工作线完成后，结论并入 [Visibility](../domains/visibility.md) 和 [Virtual Assets](../domains/virtual-assets.md) 两份 domain 文档以及性能基线，工作线两页移到 `history/`。
@@ -739,7 +752,7 @@ fn veg_rand(pixel: vec2u, frame: u32, plant_seed: u32, channel: u32) -> f32
 | 位置 | 文件 |
 |---|---|
 | C++ cook | `engine/tools/asset-core/src/vegetation/{Cardify,AssemblyBuilder,AssemblyDag,Voxelize,ScatterPatches,Cells}.{h,cpp}`、`src/geometry/PositionQuantization.{h,cpp}` |
-| 布局 | `engine/tools/geometry-layout-v5.json`、`engine/src/assets/GeometryLayoutV5.generated.ts`、`include/eengine_asset/GeometryLayoutV5.generated.h` |
+| 布局（M0-4 已建） | `engine/tools/asset-core/geometry-layout-v5.json`、`engine/src/assets/GeometryLayoutV5.generated.ts`、`include/eengine_asset/GeometryLayoutV5.generated.h` |
 | JS 编排 | `engine/tools/vegetation/{coverage-descriptor,scene-assembly-input}.mjs`、`engine/tools/vegetation-bake/{bake.mjs,page/}` |
 | 烘焙内核 | `engine/src/vegetation/bake/{VoxelAttributeBake,VisibilityGrid,ImpostorBake,GroundLayerBake}.ts` |
 | 格式 | `engine/src/assets/GeometryAbiV5.ts`、`engine/src/assets/OegPackV7.ts`、`engine/src/assets/geometry-product/VegetationSections.ts` |

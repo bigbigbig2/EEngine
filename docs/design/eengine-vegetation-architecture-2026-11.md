@@ -28,7 +28,7 @@ verifies:
 | D2 | **植被场景默认开启 TAA**（加 jitter 和 foliage 历史保护）；关闭 TAA 只作为降级档 | §6.8 |
 | D3 | **格式只升级一次（OEGPACK 7 / Product schema 6），位置量化 C 一并放入**（统一 2 的幂步长量化，加粗层包直接寻址） | §4.6 |
 | D4 | 替身图集**完整分辨率约 0.7 GB，靠流式加载和帧网格档位控制** | §4.5、§6.9 |
-| D5 | **待定**：体素层是否保留（平台试验 X2：100 万块砖最快 1.4 ms，超过 1.0 ms 预算） | 见[植被工作线](../workstreams/vegetation.md) |
+| D5 | 体素层是否保留：**格式先预留，M1 做完后用 Pine 真实 cook 数据定**（用户确认 2026-11-23；平台试验 X2：100 万块砖最快 1.4 ms，超过 1.0 ms 预算）。判定规则见[实现设计](eengine-vegetation-implementation-2026-11.md)「平台试验」 | 见[植被工作线](../workstreams/vegetation.md) |
 
 按 D1，唯一几何要重新生成；按 D3，格式升级也要重新 cook。两件事合并成**一次全量重新 cook**。
 
