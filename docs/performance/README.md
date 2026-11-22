@@ -191,6 +191,19 @@ GI P50 2.69 ms，整帧 GPU P95 19.5 ms；参考 arcade / atrium / gallery 1.63 
 
 画面（`scene-0.png`，线性相对误差）：A1↔A2 0.48%，A1↔B1 0.36%，A2↔B2 0.46%。时间戳以约 0.066 ms 为量化步长，P50 相同是量化造成的。
 
+## 2.7 Pine Forest 实例下限诊断（2026-11-22，本机 RTX 2060 级 Turing，1920×1080，Chrome Headless）
+
+条件：对照工作树 `65460e1c`（植被工作线开工前的代码），`PINE_FOREST_RELEASE_DIR` 指向现有发布包；脚本 `.local/wt-base-65460e1c/validation/labs/pine-forest/forest-diag-sse.mjs`（未提交）。口径：切到视角后等待（SSE 4 等 20 s，SSE 10 万等 8 s），再间隔 0.5 s 读 4 次 work header，取最后一次。用途见[植被工作线](../workstreams/vegetation.md)。
+
+| 视角 | SSE | 选中 cluster | 输出三角形 | 访问节点 |
+| --- | ---: | ---: | ---: | ---: |
+| terrain-far | 4 | 2,246,115 | 44,638,841 | 5,563,554 |
+| terrain-far | 100,000 | 1,333,430 | 22,524,321 | 5,513,619 |
+| dense-forest | 4 | 1,679,538 | 45,958,630 | 4,124,818 |
+| dense-forest | 100,000 | 673,788 | 16,840,194 | 4,037,628 |
+
+结论：访问节点数与 SSE 无关，LOD 拉满后 cluster 只少 40–60%，下限由 207 万个顶层实例决定。同一代码下 GPU 命令区间：dense-forest 约 230 ms/帧，terrain-far 约 357 ms/帧（`validation/labs/pine-forest/forest-measure.mjs`，60 个区间均值）。
+
 ## 3. 历史数据
 
 Surfel GI V2 与 GI V3（M0–M5）的隔离实测已随方案退役，见 [GI V3 M0–M5 设计](../history/design/eengine-gi-v3-surface-radiance-2026-11.md) 与 Git `7241c20a` 及之前版本。V6 各阶段的完整过程见 [V6 全引擎收敛记录](../history/implementation/eengine-v6-overall-convergence-2026-11.md)。

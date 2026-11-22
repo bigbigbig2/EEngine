@@ -1,0 +1,200 @@
+---
+id: workstreams/vegetation
+state: current
+verifies:
+  files:
+    - docs/workstreams/vegetation-log.md
+    - docs/design/eengine-vegetation-architecture-2026-11.md
+    - docs/design/eengine-vegetation-implementation-2026-11.md
+    - engine/src/shaders/view_geometry_selection.ts
+    - engine/src/render/ViewGeometryExecution.ts
+    - engine/src/render/passes/PackedVisibilityPass.ts
+    - engine/tools/asset-core/include/eengine_asset/OegPackFormat.h
+    - engine/tools/cook-offline-scene.mjs
+    - examples/integrated/pine-forest/main.ts
+    - tools/pine-forest-pipeline/assemble-forest-source.mjs
+---
+
+# 植被工作线：部件装配 + 体素 + 视差替身 + 地面层
+
+接手先读本页的「状态」和「执行守则」。为什么这么做见[架构设计](../design/eengine-vegetation-architecture-2026-11.md)，具体改哪些模块、字节布局和接口见[实现设计](../design/eengine-vegetation-implementation-2026-11.md)，逐步过程记在[施工日志](vegetation-log.md)，实测数字只记在[性能基线](../performance/README.md)，测试节奏以 [VALIDATION](../VALIDATION.md) 为准。
+
+## 状态（2026-11-23）
+
+**进度**：诊断 ✅ 调研 ✅ 架构设计 ✅ 实现设计 ✅ → **下一步 M0-1**（存 stash）、M0-2（平台试验 X1–X3）。尚未改任何引擎代码。
+
+**为什么开这条线**：Pine Forest 有 207 万个放置，但只有 1,824 棵组合树和约 87 万株微小散布物。每个放置都是顶层实例，每个实例最粗只能降到自己的 DAG 根，所以 LOD 拉满后远景仍有百万级 cluster，遍历的节点数与 SSE 无关（数字见性能基线「Pine Forest 实例下限诊断」）。另外，全细节场景里 96.8% 的三角形是 alpha 卡片。
+
+**工作区遗留**：上一轮未提交的根批次修复（`ViewGeometryAbi.ts`、`GeometryTraversalPlanPages.ts`、`ViewGeometryExecution.ts`、`PackedVisibilityPass.ts`、`RendererCore.ts`、`geometry-traversal-plan-pages.test.mjs`），按决策 I18 在 M0-1 存成命名 stash，不提交。`validation/labs/pine-forest/forest-measure.mjs` 未提交，在 M2 闭合前加上植被计数后提交。
+
+## 目标与验收
+
+测量条件：本机 RTX 2060 SUPER 级显卡，1920×1080，Pine 示例，TAA 开启，同一次加载取全部指标。
+
+| 指标 | 目标 |
+|---|---|
+| 顶层遍历种子（dense-forest / terrain-far） | ≤ 2 万（现在是 207 万级） |
+| 远景苔藓、地被的实例数 | 0（由地面层接管） |
+| GPU：植被分类 + 遍历 | ≤ 1.0 ms |
+| GPU：三角形光栅 | ≤ 3.0 ms |
+| GPU：体素（5a + 5b + 5c） | ≤ 1.0 ms |
+| GPU：替身 | ≤ 1.5 ms |
+| 8 个视角整帧 GPU | ≤ 16.6 ms（60 fps） |
+| 替身 / 网格、体素 / 网格亮度比（正面光、背光、从上方） | 每项 0.95–1.05 |
+| 轮廓 IoU（替身、体素 对 网格） | ≥ 0.92 |
+| 卡片几何化轮廓 IoU | ≥ 0.97；唯一三角形增长 ≤ 4 倍 |
+| 溶解带闪烁（时域方差） | 不高于纯网格基线的 1.2 倍 |
+| 运动路径 | 无洞，无可见跳变；帧时间 p95 ≤ 20 ms |
+| Zorah 回归 | 运动 FPS 和画面不低于 OEGPACK 6 的结果 |
+| 显存 | 替身完整级 ≤ 256 MiB，基础级全部驻留 |
+
+## 当前设计
+
+只放链接，不在这里重复：
+- 分层和参考方案：[架构设计](../design/eengine-vegetation-architecture-2026-11.md)
+- 模块、字节布局、接口、测试：[实现设计](../design/eengine-vegetation-implementation-2026-11.md)
+
+一句话：植物（和散布物斑块）是顶层单位；部件只在 GPU 遍历时展开成派生帧实例；中景用装配粗层，聚合几何按误差切换成体素；远景每株一个视差八面体替身；最远处的小散布物溶解进地面层；所有切换共用同一个随机数做逐像素溶解。
+
+## 执行守则（防止走偏）
+
+1. **不做简化版**。不允许为了"先跑起来"跳过体素或替身、用固定距离代替误差切换，或者把远景改成 billboard。
+2. **运行时植被没有 MASK 材质**。卡片几何化降不下来的材质只能出现在部件 DAG 的最细两级。
+3. **CPU 不做逐植物、逐部件的每帧工作**。分类、状态机、种子、替身列表全部在 GPU 上；CPU 只做 cell 级以上的事。
+4. **部件永远不是顶层实例**，只能经由 `PART_REF` 在遍历里展开。
+5. **下游不感知部件**：派生帧实例必须是完整的 `EEngineFrameInstanceRecord`，packet、光栅、表面、VSM 不加部件分支。
+6. **格式只升级一次**：OEGPACK 7 的所有段在 M1 一次定完。之后要改格式，先改实现设计，并在本页决策记录写明理由。不保留 OEGPACK 6 的读取路径。
+7. **切换必须互斥**：网格、体素、替身之间，同一像素只能有一份表示回答（共享随机数加 PART_PROXY 不变量），有 oracle 守着。
+8. **烘焙必须走引擎自己的材质程序**，不在 C++ 里另写一套材质求值。
+9. **固定容量 + GPU 计数 + 溢出降级**：派生区、体素队列、种子、替身列表都有固定容量，溢出时提高植被 SSE，不允许出洞，也不允许 CPU 读回后再决定当帧的工作量。
+10. **测试节奏按 VALIDATION**：每步完成跑模块检查；每个里程碑跑一次闭合（Pine 一次加载取全部指标，加上 Zorah 回归）。不要改一点跑一次浏览器场景。
+11. **数字只进性能基线**，设计文档里只写量级并链接过去。
+12. 先读 SmartImposter 本地副本（`.local/ref/SmartImposter`，提交 fe2ac7cc）对应的源文件再移植，不凭记忆写。
+
+## 施工步骤
+
+每步完成：跑模块检查（`npm run check:quick`、`npm --prefix engine run build:test`、`node tools/test-node.mjs`，以及本步涉及的 oracle），更新本页「状态」，日志追加一条。
+
+### M0 准备
+
+| 步骤 | 内容 | 完成标准 |
+|---|---|---|
+| M0-1 | 把工作区未提交的根批次修复存成命名 stash（`vegetation-m0: root-limit fix (not committed)`） | 工作区只剩本工作线的文件 |
+| M0-2 | 平台试验 X1–X3（`validation/labs/vegetation-platform/`） | 结论进性能基线；判据不满足时，先按实现设计「平台试验」一节的备选方案改设计，再继续 |
+| M0-3 | 来源账本：SmartImposter（MIT，fe2ac7cc）登记到 `docs/porting/renderer.md`；UE 文档和《巫师 4》分享只作参考，不移植代码 | 账本条目齐全 |
+| M0-4 | `geometry-layout-v5.json` 和生成器；核对 V4 资产 `flags` 现有用位，确定新增位号 | 生成文件可编译，实现设计里的位号更新 |
+
+### M1 格式与 cook 阶段 A
+
+| 步骤 | 内容 | 完成标准 |
+|---|---|---|
+| M1-1 | C++ / TS 的 V5 结构：文件头 352 B、meshlet 头 56 B、`PART_REF`、组标志、植被段各表 | 契约测试往返通过 |
+| M1-2 | 装配清单：Pine 由 `assemble-forest-source.mjs` 输出，通用 glTF 由 `scene-assembly-input.mjs` 输出 | Pine：17 个装配、1,824 株组合树，放置逐位可还原 |
+| M1-3 | 覆盖率描述符 + 卡片几何化 | 合成图 IoU ≥ 0.97；Pine 的 6 个 MASK 材质全部可降；增长倍数写进报告 |
+| M1-4 | 部件合并 + 装配粗层 DAG + PART_PROXY | 每个装配都能简化到 1 个根 cluster；互斥不变量 oracle 通过 |
+| M1-5 | 位置量化 | 无裂缝测试通过；几何字节下降 20–30% |
+| M1-6 | 散布物斑块 + Cell + Release 侧表 | 斑块放置逐位一致；PlantRecord/CellRecord 解析通过 |
+| M1-7 | 粗层包（bootstrap 区） | 一次范围读取覆盖首帧需要的全部数据 |
+| M1-8 | 阶段 C 的写包部分（还没有烘焙数据）；Pine 走完 A + C | 产出可加载的 OEGPACK 7 |
+
+### M2 运行时：层级与部件展开
+
+| 步骤 | 内容 | 完成标准 |
+|---|---|---|
+| M2-1 | TS 加载 OEGPACK 7 / ABI V5，删除 V6/V4 读取；Web cooker 升级到 V5 | 所有夹具重新 cook 后，现有 oracle 通过 |
+| M2-2 | 发布：VegetationScene、植物侧表、`instanceToPlant` | 契约测试 |
+| M2-3 | 派生帧实例 + 派生 identity + `eengine_frame_instance_build` | `vegetation-part-ref` oracle |
+| M2-4 | V1/V2/V2b + GPU 种子批；先只有 DAG 和 OUT 两种状态 | 种子数达标 |
+| M2-5 | `PART_REF` 展开 + 溢出控制 | 画面和展开全部部件时一致（截图对比），没有洞 |
+| M2-6 | 计数器与 DevTools 范围 | 报告里能看到全部新计数 |
+| M2-闭合 | Pine 一次加载 + Zorah 回归（Zorah 先重新 cook） | 种子、遍历时间达标；Zorah 不回退 |
+
+### M3 体素
+
+| 步骤 | 内容 | 完成标准 |
+|---|---|---|
+| M3-1 | cook：体素切换、占用；核对主视图深度约定 | 体素簇包围盒包含 oracle |
+| M3-2 | 阶段 B 骨架（bake.mjs + 烘焙页）+ 体素属性烘焙 | 同机两次烘焙逐字节一致 |
+| M3-3 | 体素队列 + V5 光栅（5a/5b/5c） | `vegetation-voxel-raster` oracle；X2 的预算 |
+| M3-4 | 可见性键 ABI 6 + 聚合表面路径 + 聚合体光照 | `vegetation-key-abi6` oracle；中景亮度比达标 |
+| M3-5 | VSM 体素阴影（立方体代理） | 阴影轮廓对比 |
+| M3-闭合 | Pine + Zorah | 中景指标达标 |
+
+### M4 替身
+
+| 步骤 | 内容 | 完成标准 |
+|---|---|---|
+| M4-1 | 阶段 B：替身帧渲染 + 可见度网格；阶段 C：覆盖率加权 mip、BC 编码、装页 | 同机逐字节可复现；内存估算与实际一致 |
+| M4-2 | ImpostorAtlasPool（基础级） | 绑定和页表契约测试 |
+| M4-3 | V6 替身光栅（移植 `impostor.rint`）+ 16 桶间接绘制 | `vegetation-impostor` oracle（亮度比、IoU） |
+| M4-4 | 完整的 DAG/BOTH/IMPOSTOR 状态机 + 共享随机数溶解 + 三角形溶解类 | `vegetation-dissolve` oracle |
+| M4-5 | VSM 替身阴影 + clipmap 级切换和页损伤 | 树冠阴影斑驳；损伤频率有界 |
+| M4-闭合 | Pine + Zorah | 远景指标达标 |
+
+### M5 散布物与地面层
+
+| 步骤 | 内容 | 完成标准 |
+|---|---|---|
+| M5-1 | 阶段 B 地面层烘焙；阶段 C 地面页 | 地面层颜色与散布物平均色一致 |
+| M5-2 | 地形着色接入地面层；散布物绘制距离溶解 | 过渡不可见（截图序列） |
+| M5-闭合 | Pine | 远景苔藓、地被实例数为 0 |
+
+### M6 流式
+
+| 步骤 | 内容 | 完成标准 |
+|---|---|---|
+| M6-1 | 完整级图集按需上传 + 预算 + 每帧上传上限 | 运动路径无卡顿 |
+| M6-2 | 地面层页流式 | 显存达标 |
+
+### M7 时域
+
+| 步骤 | 内容 | 完成标准 |
+|---|---|---|
+| M7-1 | Pine 示例默认开 TAA 和 jitter；历史规则；降级档 | 闪烁指标达标 |
+
+### M8 风（最后做）
+
+| 步骤 | 内容 | 完成标准 |
+|---|---|---|
+| M8-1 | 骨架、方向模板、刚性绑定、包围盒扩张 | 骨骼更新 ≤ 0.2 ms |
+
+### 收尾
+
+结论并入 [Visibility](../domains/visibility.md) 和 [Virtual Assets](../domains/virtual-assets.md) 两份 domain 文档与性能基线；本页和日志移到 `history/`；两份设计文档保留在 `design/`。
+
+## 决策记录
+
+- 2026-11-22 根因确认：cluster 下限被实例数钉死（离线统计 + SSE 对照）。
+- 2026-11-23 不参考 threejs-nanites（用户：效果差）。
+- 2026-11-23 用户否决"兼容现有架构的简化第一版"，要求完整版，性能和效果优先。
+- 2026-11-23 D1 alpha 卡片在 cook 时几何化（用户确认）。
+- 2026-11-23 D2 植被场景默认开 TAA（用户确认）。
+- 2026-11-23 D3 格式只升级一次，位置量化 C 并入（用户确认）。
+- 2026-11-23 D4 替身图集靠流式加载和帧网格档位控制内存（用户确认）。
+- 2026-11-23 I1 版本号：OEGPACK 7 / Product schema 6 / ABI V5 / 可见性键 ABI 6。
+- 2026-11-23 I2 不保留 OEGPACK 6 读取，全部重新 cook。
+- 2026-11-23 I3–I5 cook 三段（C++ 几何 → GPU 烘焙 → C++ 编码写包）；烘焙同机可复现；BC 编码复用 BcPageEncoder。
+- 2026-11-23 I6 卡片几何化在 C++，alpha 来自覆盖率描述符。
+- 2026-11-23 I7 植被只支持离线 OEGPACK 7，Web cooker 植被段为空。
+- 2026-11-23 I8–I9 植物 = 场景实例 + 侧表；部件 = GPU 派生帧实例；遍历记录和 ViewClusterRef 不变。
+- 2026-11-23 I10 可见性键 ABI 6 加聚合键。
+- 2026-11-23 I11–I13 体素主视图用计算两遍 + 合并，VSM 用砖立方体代理；替身用代理盒 + 片元步进 + 16 深度桶。
+- 2026-11-23 I14 VSM 表示按 clipmap 级选择。
+- 2026-11-23 I15 GI / 世界光线 / 查询只用查询割。
+- 2026-11-23 I16 位置量化每轴固定 16 bit。
+- 2026-11-23 I17 SmartImposter（MIT）按忠实移植登记来源账本。
+- 2026-11-23 I18 未提交的根批次修复存 stash，不提交。
+- 2026-11-23 I19 风只预留格式字段，最后实现。
+
+## 待验证问题
+
+1. X1：写 `frag_depth` 之后的片元成本（决定替身是否要改成两遍）。
+2. X2：体素两遍原子光栅的实际耗时。
+3. X3：BC 纹理数组的特性和上限。
+4. 卡片几何化的三角形增长倍数（pine_twig、fir_twig 先试）；本引擎上几何对卡片的实际加速比。
+5. 部件合并阈值（`mergeTris`、直径比例），以及它对剔除效率的影响。
+6. 视线仰角低于 −10° 强制 DAG 的代价（山谷仰视场景）。
+7. k_vox 和替身切换阈值 τ 的标定（亮度和轮廓对比）。
+8. VSM 在 clipmap 级切换时页损伤的频率。
+9. Zorah 重新 cook 的时间和磁盘空间（C 盘剩余空间）。
+10. 资产 `flags` 新增位号是否和 V4 现有用位冲突（M0-4）。
