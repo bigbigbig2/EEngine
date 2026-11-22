@@ -398,3 +398,19 @@ B 的方案改为“让空窗口几乎不花时间”，不改认证契约：
 - 每个非首空窗口少一次分派和一次依赖屏障，真实工作组从 1 + 16 + 1 降到 1 + 0 + 1；CPU 仍编码全部认证窗口，从不按上一帧数量少排，认证契约不变。
 - 未改：packet 的 4 个间接阶段对空窗口仍各有一次 0 工作组分派及其屏障。要再降只能把 `prepare_window` 与 `prepare_packet_dispatch` 合并（需要一个同时绑定窗口、ref 队列与 packet 控制的新布局），等闭合数据显示剩余开销仍显著时再做。
 - 验证：`view-geometry-window-capacity` oracle 改为走生产的 prepare + 间接复制，覆盖 16384 / 65536 两种容量、非整倍数尾部和 6 个空窗口，并断言复制网格等于按实际数量算出的值；`native-raster-triangle-count`、`m3-virtual-geometry-culling`、`check:quick` 通过。多窗口的端到端编码只有真实大场景才会触发，留到闭合验证。
+
+### 10.11 D1 实施设计：IO Worker 直连 cooked Worker（读代码后的修订）
+
+**现状数据路径（`CookedAssetPreparation`）。** 规划阶段把需求页合成 envelope（同一文件的连续区间，`#openGeometryEnvelope`），按传输局部性分成 decode 批次（`#runGeometryBatch`）。envelope 由 `read`（经 `RangeIoTransport` 的 IO Worker）读回**主线程**；批次等齐它用到的 envelope 后在主线程切片（独占的 envelope 转移整块，共享的逐项复制），再经 `AssetWorkerPool.submit` 投给**提交时才选定**的 cooked Worker。每页因此两次回主线程：IO 结果一次，解码结果一次。
+
+**约束。** 直连要求 envelope 开始读取时就知道由哪个 cooked Worker 解码；现在池在 `submit` 时才选槽，且一个 envelope 可以被多个批次共享。
+
+**设计。**
+1. **建立通道**：池创建每个 cooked Worker 时，主线程建一个 `MessageChannel`，port1 交给 IO Worker（登记为槽 `n`），port2 交给该 cooked Worker。Worker 终止时两端一起关闭。
+2. **规划时定槽**：`#runGeometryBatch` 之前，按 envelope 把批次做连通分组，同一组的批次固定到同一个槽（池新增按槽提交，排队与优先级不变）。局部性排序后一个批次通常只用 1–2 个 envelope，所以分组很小。跨组共享的 envelope 由 IO Worker 按目标槽切片复制，主线程不再复制。
+3. **读取请求**：主线程给 IO Worker 发 `{ read, uri, start, bytes, deliveries: [{ slot, inputs: [{ key, at, bytes }] }] }`。IO Worker 读完后按 `deliveries` 切片，经对应 port 以转移方式投给 cooked Worker；只给主线程回一个不带字节的 `{ read, bytes, ioMs }`，用于计量和信用。
+4. **解码任务**：主线程照常 `submit` 批次，但 `inputs` 换成 `{ read, keys }` 引用。cooked Worker 维护一张以 `read` 为键的待用输入表，任务和字节谁先到都等另一方，等齐后解码。
+5. **取消与回收**：批次全部消费者取消时，主线程给 IO Worker 发 `cancel(read)`，给目标 Worker 发 `forget(read)`；Worker 收到 forget 后丢弃已到或将到的字节。待用输入表的总字节受已准入的 `encoded` 信用约束，不新增额度。Worker 异常终止时，该槽在途的读取全部按失败返回，沿用现有的“已转移输入的任务不重试”语义。
+6. **单一生产路径**：没有 `RangeIoTransport` 的环境（无 Worker 能力）不再在主线程读几何，直接报能力不足；单测改用注入的内存 IO Worker，不保留主线程切片的兼容分支。
+
+**验收**：单测覆盖字节先到、任务先到、取消早于或晚于到达、Worker 终止、共享 envelope 的跨槽复制；闭合时比较 Worker→主线程接收 p50（现在约 20 ms）与近景 / 运动指标。D2（解码结果写 SAB 环形区）在 D1 之后做，D3（一个预算一个队列）在 D2 之后做。
