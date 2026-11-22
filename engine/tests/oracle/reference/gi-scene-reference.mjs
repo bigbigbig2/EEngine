@@ -216,11 +216,11 @@ export async function worldEvidence(renderer, scene) {
   if (!store) return null;
   const capacity = store.capacity;
   const words = await readWords(renderer.device, store.bricks, 0, capacity.bricksBytes);
-  const lookup = { outside: 0, empty: 0, surface: 0, unknown: 0 };
+  const lookup = { outside: 0, empty: 0, surface: 0, pending: 0 };
   const names = Object.fromEntries(Object.entries(STORE.lookupStatus).map(([k, v]) => [v, k]));
   for (let ring = 0; ring < capacity.ringCount; ring++) lookup[names[words[capacity.lookupWordBase + ring * 4 + 3] & 255] ?? "outside"]++;
   const control = await readWords(renderer.device, store.control, 0, STORE.controlHeaderWords * 4);
-  return { lookup, gather: { unknown: control[STORE.control.unknownSamples], hit: control[STORE.control.hitSamples], miss: control[STORE.control.missSamples] } };
+  return { lookup, gather: { exhausted: control[STORE.control.exhaustedSamples], hit: control[STORE.control.hitSamples], miss: control[STORE.control.missSamples] } };
 }
 
 const RAY_NAMES = Object.fromEntries(Object.entries(GI_SCREEN_RAY_CLASS).map(([k, v]) => [v, k]));

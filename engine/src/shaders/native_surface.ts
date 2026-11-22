@@ -185,11 +185,11 @@ fn native_gi_debug(ibl_incident: vec3f, gi: vec4f, gi_sky: f32, gi_scale: vec3f,
       let reject = saturate(native_gi_visibility_channels(pixel).g);
       native_surface_debug_rgb = mix(vec3f(0.2) * shade, vec3f(1.0, 0.15, 0.05), reject);
     }
-    case ${NATIVE_SURFACE_DEBUG_MODE.giUnknownRays}u: {
-      // Red: rays of the nearest probe stopped by unbuilt bricks (1/3 of them = full
-      // red); 3 bits above the 5-bit pixel history length (W7 F3).
-      let unknown = f32(u32(round(native_gi_visibility_channels(pixel).b * 255.0)) >> 5u) / 7.0;
-      native_surface_debug_rgb = mix(vec3f(0.25) * shade, vec3f(1.0, 0.1, 0.05), unknown);
+    case ${NATIVE_SURFACE_DEBUG_MODE.giCachedRays}u: {
+      // Red: rays of the nearest probe that read the brick radiance cache (step budget
+      // exhausted; 1/3 of them = full red); 3 bits above the 5-bit pixel history (W7 F3).
+      let cached = f32(u32(round(native_gi_visibility_channels(pixel).b * 255.0)) >> 5u) / 7.0;
+      native_surface_debug_rgb = mix(vec3f(0.25) * shade, vec3f(1.0, 0.1, 0.05), cached);
     }
     case ${NATIVE_SURFACE_DEBUG_MODE.giProbeConfidence}u: {
       // Green: settled probes (full history); orange to red: fresh probes.
@@ -250,12 +250,15 @@ fn native_gi_sky_visibility(pixel: vec2u, view_depth: f32) -> f32 {
 // itself restarted, without dropping TAA history. W7 P1-3: 0.5 -> 0.25; at 0.5 the
 // TAA history stopped averaging exactly where the restarted D is noisiest.
 const NATIVE_GI_REACTIVE: f32 = 0.25;
+
+// GI world V4: weight of D at probe confidence 0 (the rest is occluded diffuse IBL).
+const NATIVE_GI_FRESH_WEIGHT: f32 = 0.5;
 fn native_gi_reactive(pixel: vec2u) -> f32 {
   return NATIVE_GI_REACTIVE * native_gi_visibility_channels(pixel).g;
 }
 
 // Nearest visibility texel of a pixel (r sky visibility, g GI reactivity, b packed
-// unknown-brick ray share and pixel history length, a probe confidence); neutral
+// brick-cache ray share and pixel history length, a probe confidence); neutral
 // without GI.
 fn native_gi_visibility_channels(pixel: vec2u) -> vec4f {
   let size = vec2i(textureDimensions(native_gi_visibility));
@@ -801,10 +804,15 @@ fn native_environment(material: StandardMaterial, normal: vec3f, direction: vec3
   ${
     gi
       ? // D x albedo x material visibility x weighted screen contact AO (short-
-        // range occlusion below the GI voxel scale); an unsupported texel keeps
-        // diffuse IBL. Screen AO only: material visibility is already applied.
+        // range occlusion below the GI voxel scale). Screen AO only: material
+        // visibility is already applied. GI world V4: D and diffuse IBL x the probe
+        // sky visibility blend by probe confidence (fresh probes after motion or
+        // disocclusion lean on the occluded sky light, settled ones are pure D)
+        // instead of a hard switch; an unsupported texel keeps occluded diffuse IBL.
         `let gi_contact = mix(vec3f(1.0), native_diffuse_multi_bounce(occlusion.screen_visibility, material.diffuse), saturate(bitcast<f32>(settings.source_payload.y)));
-  let diffuse = select(irradiance * material.diffuse * RECIPROCAL_PI * diffuse_ao, gi.rgb * material.diffuse * occlusion.material_visibility * gi_contact, gi.a > 0.0);`
+  let gi_weight = select(0.0, mix(NATIVE_GI_FRESH_WEIGHT, 1.0, saturate(native_gi_visibility_channels(pixel).a)), gi.a > 0.0);
+  let diffuse = mix(irradiance * material.diffuse * RECIPROCAL_PI * diffuse_ao * gi_sky,
+    gi.rgb * material.diffuse * occlusion.material_visibility * gi_contact, gi_weight);`
       : "let diffuse = irradiance * material.diffuse * RECIPROCAL_PI * diffuse_ao;"
   }
   let specular = radiance * environment_dfg_single_scatter(dfg, material.specularF0) * base_specular_ao;

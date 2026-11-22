@@ -17,10 +17,12 @@ function lcg(seed) {
 
 const MISS = STORE.traceStatus.miss;
 const HIT = STORE.traceStatus.hit;
-const UNKNOWN = STORE.traceStatus.unknown;
+const EXHAUSTED = STORE.traceStatus.exhausted;
 
 /** Independent double-precision reference: finest owning window, no return to a
- * finer window, first entered occupied voxel box; unknown bricks stop as Unknown. */
+ * finer window, first entered occupied voxel box. GI world V4: a pending brick is
+ * continued one level coarser from where the ray enters it; on the coarsest level a
+ * pending brick is crossed as empty (the trace never ends Unknown). */
 function referenceTrace(world, origin, direction, tMax) {
   const { levels, base, half } = world;
   const windowSpan = (level) => half * 8 * base * 2 ** level;
@@ -52,14 +54,22 @@ function referenceTrace(world, origin, direction, tMax) {
     const exit = slab([-span, -span, -span], [span, span, span]);
     const end = Math.min(exit ? exit[1] : 0, tMax);
     let best = { t: Infinity };
+    const coarsest = level === levels - 1;
     for (const box of world.boxes[level]) {
+      if (box.pending && coarsest) continue;
       const hit = slab(box.low, box.high);
       if (hit === null || hit[1] <= t) continue;
       const enter = Math.max(hit[0], t);
       if (enter < end && enter < best.t) best = { t: enter, box };
     }
+    if (best.box?.pending) {
+      t = best.t;
+      const p = origin.map((v, axis) => v + direction[axis] * (t + 1e-6));
+      level = levelOf(p, level + 1);
+      continue;
+    }
     if (best.box) {
-      return best.box.unknown ? { status: UNKNOWN, t: best.t } : { status: HIT, t: best.t, voxel: best.box.voxel, level };
+      return { status: HIT, t: best.t, voxel: best.box.voxel, level };
     }
     if (end >= tMax) return { status: MISS, t: tMax };
     t = end;
@@ -69,7 +79,7 @@ function referenceTrace(world, origin, direction, tMax) {
   return { status: MISS, t };
 }
 
-function buildRandomWorld(settings, density, unknownRate) {
+function buildRandomWorld(settings, density, pendingRate) {
   const random = lcg(0x5eed);
   const base = settings.baseVoxelSize;
   const D = settings.logicalBricksPerAxis;
@@ -84,9 +94,9 @@ function buildRandomWorld(settings, density, unknownRate) {
           const roll = random();
           const coord = [x, y, z];
           const low = coord.map((c) => c * 8 * h);
-          if (roll < unknownRate) {
-            bricks.push({ level, coord, status: "unknown" });
-            boxes[level].push({ low, high: low.map((v) => v + 8 * h), unknown: true });
+          if (roll < pendingRate) {
+            bricks.push({ level, coord, status: "pending" });
+            boxes[level].push({ low, high: low.map((v) => v + 8 * h), pending: true });
             continue;
           }
           if (roll < 0.35) {
@@ -232,13 +242,16 @@ async function compareProfile(device, accounting, profile, timing) {
     let compared = 0;
     let agree = 0;
     let budget = 0;
+    let fallback = 0;
     const statuses = [0, 0, 0];
     const mismatches = [];
     rays.forEach((ray, i) => {
       const status = results[i * 4] & 255;
       const steps = results[i * 4 + 3];
       statuses[status]++;
-      if (status === UNKNOWN && steps >= world.capacity.profile.traceMaxSteps) {
+      fallback += (results[i * 4] >>> 16) & 1;
+      if (status === EXHAUSTED) {
+        assert.ok(steps >= world.capacity.profile.traceMaxSteps, "only the step limit exhausts a ray");
         budget++;
         return;
       }
@@ -255,12 +268,13 @@ async function compareProfile(device, accounting, profile, timing) {
     assert.ok(compared > 2000, `${profile}: enough rays resolve within the step limit (${compared})`);
     assert.ok(agree / compared >= 0.995, `${profile}: trace agrees with the analytic reference ${agree}/${compared} ${JSON.stringify(mismatches)}`);
     assert.ok(statuses[HIT] > 200 && statuses[MISS] > 50, `${profile}: hit and miss both exercised ${statuses}`);
+    assert.ok(fallback > 0, `${profile}: pending bricks are continued one level coarser (${fallback} rays)`);
     let gpuMs = null;
     if (timing) {
       const stamps = await readWords(device, timing.resolve, 0, 16);
       gpuMs = Number(new BigUint64Array(stamps.buffer)[1] - new BigUint64Array(stamps.buffer)[0]) / 1e6;
     }
-    return { profile, rays: rays.length, compared, agree, budgetExhausted: budget, statuses, mismatches, gpuMs };
+    return { profile, rays: rays.length, compared, agree, budgetExhausted: budget, pendingFallback: fallback, statuses, mismatches, gpuMs };
   } finally {
     await world.retire();
   }
@@ -295,15 +309,23 @@ async function maskAndRadiance(device, accounting) {
         });
       }
     }
+    // GI world V4 stage 2: brick (0,-1,0) spans y in [-2, 0); a planar layer at cell
+    // y = 4 (y in [-1, -0.75)) with its plane 0.3 voxels above the cell centre (y = -0.8).
+    const planeVoxels = [];
+    for (let z = 0; z < 8; z++) {
+      for (let x = 0; x < 8; x++) {
+        planeVoxels.push({ cell: x + 8 * 4 + 64 * z, coverage: 1, normal: [0, 1, 0], plane: 0.3 });
+      }
+    }
     const bricks = [
       { level: 0, coord: [0, 0, 0], voxels },
       { level: 0, coord: [-1, 0, 0], status: "empty" },
-      { level: 0, coord: [0, -1, 0], status: "empty" },
+      { level: 0, coord: [0, -1, 0], voxels: planeVoxels },
       { level: 0, coord: [-1, -1, 0], status: "empty" },
       { level: 0, coord: [0, 0, -1], status: "empty" },
       { level: 0, coord: [-1, 0, -1], status: "empty" },
       { level: 0, coord: [0, -1, -1], status: "empty" },
-      { level: 0, coord: [-1, -1, -1], status: "unknown" }
+      { level: 0, coord: [-1, -1, -1], status: "pending" }
     ];
     writeSyntheticWorld(device, world, bricks);
     world.publishFrame(1);
@@ -315,9 +337,21 @@ async function maskAndRadiance(device, accounting) {
         rays.push({ origin: [x, 1.0, 0.1], direction: [0, 0, 1], tMax: 10, seed: i * 7919 + 13, label });
       }
     }
-    // Unknown brick, step-free brick skip and a single-sided back face.
-    rays.push({ origin: [-0.5, -0.5, -0.5], direction: [0, 0, 1], tMax: 10, seed: 1, label: "unknown" });
+    // Pending brick, step-free brick skip and a single-sided back face.
+    rays.push({ origin: [-0.5, -0.5, -0.5], direction: [0, 0, 1], tMax: 10, seed: 1, label: "pending" });
     rays.push({ origin: [-1.5, 1.0, 0.6], direction: [1, 0, 0], tMax: 10, seed: 1, label: "skip" });
+    // Planar voxels: a ray crossing the plane hits at the plane, not at the cell entry;
+    // rays inside the voxel layer that stay on one side of the plane pass.
+    const s2 = Math.SQRT1_2;
+    const planeRays = [
+      { origin: [0.375, -0.1, 0.375], direction: [0, -1, 0], expected: HIT, t: 0.7, label: "plane down" },
+      { origin: [0.1, -0.7, 0.375], direction: [s2, -s2, 0], expected: HIT, t: 0.1 * Math.SQRT2, label: "plane diagonal" },
+      { origin: [0.375, -1.5, 0.375], direction: [0, 1, 0], expected: HIT, t: 0.7, label: "plane up" },
+      { origin: [0.05, -0.77, 0.375], direction: [1, 0, 0], expected: MISS, label: "above the plane" },
+      { origin: [0.05, -0.85, 0.375], direction: [1, 0, 0], expected: MISS, label: "below the plane" }
+    ];
+    const planeFirst = rays.length;
+    for (const ray of planeRays) rays.push({ ...ray, tMax: 10, seed: 3 });
     const results = await trace(packRays(rays));
     const blocked = { half: 0, zero: 0, opaque: 0 };
     rays.forEach((ray, i) => {
@@ -327,9 +361,17 @@ async function maskAndRadiance(device, accounting) {
     assert.ok(Math.abs(half - 128 / 255) < 0.03, `MASK coverage 0.5 blocks with its probability (${half})`);
     assert.equal(blocked.zero, 0, "coverage 0 never blocks");
     assert.equal(blocked.opaque, n, "opaque coverage always blocks");
-    const unknownIndex = rays.length - 2;
-    assert.equal(results[unknownIndex * 4] & 255, UNKNOWN, "unknown brick returns Unknown, not empty");
-    assert.equal(results[(unknownIndex + 1) * 4] & 255, MISS, "parallel ray skips known-empty and surface bricks");
+    const pendingIndex = planeFirst - 2;
+    assert.equal(results[pendingIndex * 4] & 255, MISS, "a pending brick on the resident coarsest level is crossed as empty");
+    assert.equal(results[(pendingIndex + 1) * 4] & 255, MISS, "parallel ray skips known-empty and surface bricks");
+    const plane = planeRays.map((ray, k) => {
+      const i = planeFirst + k;
+      const status = results[i * 4] & 255;
+      const t = new Float32Array(new Uint32Array([results[i * 4 + 2]]).buffer)[0];
+      assert.equal(status, ray.expected, `${ray.label}: status ${status}`);
+      if (ray.expected === HIT) assert.ok(Math.abs(t - ray.t) < 0.005, `${ray.label}: hits at the plane (t ${t}, expected ${ray.t})`);
+      return { label: ray.label, status, t };
+    });
     // Exitance and screen fallback sample on the library itself.
     const probe = await probeKernel(device, world, [
       { origin: [1.625, 1.0, 0.1], direction: [0, 0, 1] },
@@ -345,7 +387,7 @@ async function maskAndRadiance(device, accounting) {
     assert.ok(sample[3] > 0, "voxel sample finds the supporting surface");
     sample.slice(0, 3).forEach((value, c) => assert.ok(Math.abs(value - faces[2][c]) < 0.01 * faces[2][c] + 1e-4,
       `trilinear sample reproduces incident irradiance ${sample}`));
-    return { maskHalf: half, maskZero: blocked.zero, maskOpaque: blocked.opaque, exitance: probe.slice(0, 3), sample };
+    return { maskHalf: half, maskZero: blocked.zero, maskOpaque: blocked.opaque, plane, exitance: probe.slice(0, 3), sample };
   } finally {
     await world.retire();
   }

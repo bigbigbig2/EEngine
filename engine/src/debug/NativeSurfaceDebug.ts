@@ -1,6 +1,6 @@
 import type { RenderDebugView } from "./RenderDebugView.js";
 
-export const NATIVE_SURFACE_DEBUG_MODE = Object.freeze({ wantedMip: 1, actualMip: 2, fallback: 3, fallbackOverlay: 4, pages: 5, baseColor: 6, normal: 7, roughness: 8, pageOverlay: 9, giDiffuse: 10, giValidity: 11, giSkyVisibility: 12, giIndirectUsed: 13, giSkyIblDiffuse: 14, giHistoryReject: 15, giUnknownRays: 16, giProbeConfidence: 17 });
+export const NATIVE_SURFACE_DEBUG_MODE = Object.freeze({ wantedMip: 1, actualMip: 2, fallback: 3, fallbackOverlay: 4, pages: 5, baseColor: 6, normal: 7, roughness: 8, pageOverlay: 9, giDiffuse: 10, giValidity: 11, giSkyVisibility: 12, giIndirectUsed: 13, giSkyIblDiffuse: 14, giHistoryReject: 15, giCachedRays: 16, giProbeConfidence: 17 });
 export const NATIVE_SURFACE_DEBUG_WORDS = Object.freeze({ borders: 4, mode: 6, source: 7 });
 export const NATIVE_SURFACE_DEBUG_SIGNAL = Object.freeze({ absent: -1, invalid: 32, bias: 1, border: 64 });
 
@@ -34,7 +34,7 @@ export const NATIVE_SURFACE_DEBUG_MODES: Readonly<Partial<Record<RenderDebugView
   "gi-indirect-used": NATIVE_SURFACE_DEBUG_MODE.giIndirectUsed,
   "gi-sky-ibl-diffuse": NATIVE_SURFACE_DEBUG_MODE.giSkyIblDiffuse,
   "gi-history-reject": NATIVE_SURFACE_DEBUG_MODE.giHistoryReject,
-  "gi-unknown-rays": NATIVE_SURFACE_DEBUG_MODE.giUnknownRays,
+  "gi-cached-rays": NATIVE_SURFACE_DEBUG_MODE.giCachedRays,
   "gi-probe-confidence": NATIVE_SURFACE_DEBUG_MODE.giProbeConfidence
 });
 

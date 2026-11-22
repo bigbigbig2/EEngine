@@ -88,7 +88,8 @@ fn voxel_fragment(a: vec3f, b: vec3f, c: vec3f, cell: vec3f) -> Fragment {
 `;
 
 /** Triangle/brick coverage in brick-local voxel units [0, 8). The caller supplies
- * gi_cover_cell(cell, candidate, flags). The independent CPU reference composes this
+ * gi_cover_cell(cell, candidate, flags, area) (area: the triangle's area inside the
+ * cell, voxel units squared). The independent CPU reference composes this
  * exact text with its own cover hook (engine/tests/oracle/reference/gi-v3-coverage.mjs).
  *
  * Coverage rule (W6 S5): a cell is covered when the triangle overlaps it with positive
@@ -179,7 +180,7 @@ fn scan_triangle(a: vec3f, b: vec3f, c: vec3f, candidate: u32, flags: u32) {
         if (!fragment.valid || fragment.area < sliver) {
           continue;
         }
-        gi_cover_cell(coord.x + 8u * coord.y + 64u * coord.z, candidate, facing_flags);
+        gi_cover_cell(coord.x + 8u * coord.y + 64u * coord.z, candidate, facing_flags, fragment.area);
       }
     }
   }
@@ -189,7 +190,7 @@ fn scan_triangle(a: vec3f, b: vec3f, c: vec3f, candidate: u32, flags: u32) {
 const S = STORE;
 
 /**
- * A missing VT page must keep the brick dirty (built later, Unknown meanwhile),
+ * A missing VT page must keep the brick dirty (built later, pending meanwhile),
  * never publish it with zero albedo. The native VT physical sample returns zero
  * for a miss; the cold build marks that return. WorldRay material planning
  * namespaces every declared identifier of a material program, struct fields
@@ -388,12 +389,14 @@ fn decode_triangle(assignment: vec4u, triangle: u32) -> QueryTriangle {
 
 function coverageStages(): string {
   return /* wgsl */ `
-fn gi_cover_cell(cell: u32, candidate: u32, flags: u32) {
+fn gi_cover_cell(cell: u32, candidate: u32, flags: u32, area: f32) {
   let at = cell_word(gi_cover_brick, cell);
   atomicMin(&scratch[at], candidate);
   if (flags != 0u) {
     atomicOr(&scratch[at + 1u], flags);
   }
+  // Total triangle area in the cell (geometric coverage, V4 stage 2).
+  atomicAdd(&scratch[at + 2u], u32(round(min(area, 16.0) * ${S.buildAreaScale}.0)));
 }
 
 var<private> gi_cover_brick: u32;
@@ -460,6 +463,7 @@ fn build_clear(@builtin(workgroup_id) group: vec3u, @builtin(local_invocation_in
     let at = cell_word(group.x, cell);
     atomicStore(&scratch[at], GI_INVALID);
     atomicStore(&scratch[at + 1u], 0u);
+    atomicStore(&scratch[at + 2u], 0u);
   }
 }
 
@@ -891,6 +895,32 @@ fn build_resolve(@builtin(workgroup_id) group: vec3u, @builtin(local_invocation_
       abs(normal.x) >= abs(normal.y) && abs(normal.x) >= abs(normal.z));
     let opposite = 4u << (major * 2u + select(0u, 1u, normal[major] > 0.0));
     let two_sided = (flags & 2u) != 0u || (flags & opposite) != 0u;
+    // V4 stage 2, geometric coverage and shape. A cell whose triangles all face one
+    // way along one dominant axis is planar: it blocks only where a ray crosses the
+    // winner's plane, and its coverage is the triangle area in the cell against that
+    // plane's section of the cell (a surface ending inside the cell blocks part of
+    // it). Other cells (edges, corners, curved, layered or thin closed geometry) stay
+    // boxes with coverage 2 x area: a wire or a pole in a coarse voxel no longer
+    // blocks the whole voxel, and two faces of a closed solid still block it fully.
+    let area = f32(atomicLoad(&scratch[cell_word(brick, cell) + 2u])) / ${S.buildAreaScale}.0;
+    let centre = coord + vec3f(0.5);
+    let plane_point = ((a - low) / h) * (1.0 - bary.x - bary.y) + ((b - low) / h) * bary.x + ((c - low) / h) * bary.y;
+    let offset = dot(normal, plane_point - centre);
+    var geometric = min(1.0, 2.0 * area);
+    var shape = 0u;
+    if (countOneBits((flags >> 2u) & 63u) == 1u && abs(offset) < 0.999) {
+      let tangent = normalize(cross(normal, select(vec3f(1.0, 0.0, 0.0), vec3f(0.0, 1.0, 0.0), abs(normal.x) > 0.7)));
+      let bitangent = cross(normal, tangent);
+      let anchor = centre + normal * offset;
+      // Plane section of the cell: a triangle of inradius 2 voxels around it, clipped.
+      let section = voxel_fragment(anchor + 4.0 * tangent, anchor + 4.0 * (0.8660254 * bitangent - 0.5 * tangent),
+        anchor - 4.0 * (0.8660254 * bitangent + 0.5 * tangent), coord).area;
+      if (section > 0.0001 && area <= 1.5 * section) {
+        geometric = min(1.0, area / section);
+        shape = GI_SHAPE_PLANAR | u32(round((clamp(offset, -1.0, 1.0) + 1.0) * 127.5));
+      }
+    }
+    coverage *= geometric;
     // Occupancy prefix rank -> chunk list -> compact record.
     let word = cell / 32u;
     var rank = countOneBits(store_bricks[slot_word(slot, GI_SLOT_OCCUPANCY + word)] & ((1u << (cell & 31u)) - 1u));
@@ -900,9 +930,12 @@ fn build_resolve(@builtin(workgroup_id) group: vec3u, @builtin(local_invocation_
     let chunk = store_bricks[slot_word(slot, GI_SLOT_CHUNKS + rank / GI_CHUNK_VOXELS)];
     let voxel = chunk * GI_CHUNK_VOXELS + rank % GI_CHUNK_VOXELS;
     let base = voxel * params.capacity.z;
-    store_voxels[base + GI_VOXEL_MATERIAL] = gi_albedo_pack(rho, coverage);
+    let material = gi_albedo_pack(rho, coverage);
+    store_voxels[base + GI_VOXEL_MATERIAL] = material;
     store_voxels[base + GI_VOXEL_EMISSIVE] = gi_rgb9e5_pack(emissive / params.grid.y);
-    store_voxels[base + GI_VOXEL_NORMAL] = gi_normal_pack(normal, two_sided, coverage < 1.0);
+    // Partial bit: the stored 8-bit coverage is below 1 (the trace's blocking test).
+    store_voxels[base + GI_VOXEL_NORMAL] = gi_normal_pack(normal, two_sided, (material >> 24u) < 255u);
+    store_voxels[base + GI_VOXEL_SHAPE] = shape;
   }
 }
 `;
@@ -973,7 +1006,7 @@ fn build_publish(@builtin(workgroup_id) group: vec3u, @builtin(local_invocation_
 
 // Toroidal lookup consumed by every trace/sample, one entry per residency row
 // (row index = ring index). A pending row or an unbuilt / mismatched slot is
-// Unknown; a row outside every window (never initialised) is Outside.
+// Pending; a row outside every window (never initialised) is Outside.
 @compute @workgroup_size(128)
 fn build_lookup(@builtin(global_invocation_id) id: vec3u) {
   if (id.x >= params.offsets.w) {
@@ -986,7 +1019,7 @@ fn build_lookup(@builtin(global_invocation_id) id: vec3u) {
   if (brick.previous.y != 0u) {
     key = bitcast<vec3u>(brick.key.xyz);
     let row = rows[id.x];
-    state = GI_LOOKUP_UNKNOWN;
+    state = GI_LOOKUP_PENDING;
     if (row.state == 1u) {
       state = GI_LOOKUP_EMPTY;
     } else if (row.state == 2u && row.slot < params.capacity.x) {

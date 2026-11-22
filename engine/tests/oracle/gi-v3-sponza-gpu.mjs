@@ -242,7 +242,7 @@ export async function runGiV3SponzaGpu() {
       builtSlots, emptyBuilt, rejectedSlots, invalidSlots,
       freeChunks: store[STORE.control.freeChunks],
       perLevel,
-      lookup: { outside: lookupStatus[0], empty: lookupStatus[1], surface: lookupStatus[2], unknown: lookupStatus[3] },
+      lookup: { outside: lookupStatus[0], empty: lookupStatus[1], surface: lookupStatus[2], pending: lookupStatus[3] },
       rowStates
     };
     assert.equal(rejectedSlots, 0, "capacity admits the complete Sponza world");
@@ -354,7 +354,7 @@ export async function runGiV3SponzaGpu() {
       updated: lightControl[STORE.control.updated],
       hits: lightControl[STORE.control.hitSamples],
       misses: lightControl[STORE.control.missSamples],
-      unknown: lightControl[STORE.control.unknownSamples],
+      exhausted: lightControl[STORE.control.exhaustedSamples],
       faults: lightControl[STORE.control.faultUpdates],
       coldRemaining: lightControl[STORE.control.coldTail] - lightControl[STORE.control.coldHead]
     };
@@ -412,11 +412,11 @@ export async function runGiV3SponzaGpu() {
     for (let i = 0; i < rayCount; i++) {
       status[traced[i * 4] & 255]++;
       steps += traced[i * 4 + 3];
-      if ((traced[i * 4] & 255) === STORE.traceStatus.unknown && traced[i * 4 + 3] >= world.capacity.profile.traceMaxSteps) budget++;
+      if ((traced[i * 4] & 255) === STORE.traceStatus.exhausted) budget++;
     }
     const traceMs = percentile(traceRuns.slice(2), 0.5);
     const trace = { rays: rayCount, gpuMsRuns: traceRuns, raysPerMs: rayCount / traceMs,
-      hit: status[1], miss: status[0], unknown: status[2], stepBudgetExhausted: budget, meanSteps: steps / rayCount };
+      hit: status[1], miss: status[0], exhausted: status[2], stepBudgetExhausted: budget, meanSteps: steps / rayCount };
     return {
       scope: "W4a isolated GI world (scheme S, performance profile) on the complete Sponza release; VSM is a synthetic all-resident lit product",
       adapter: renderer.adapter_info,

@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { verifyGiV3Coverage, coverageClass } from "./reference/gi-v3-coverage.mjs";
+import { verifyGiV3Coverage, coverageClass, geometricCoverage } from "./reference/gi-v3-coverage.mjs";
 import { boxDistanceSquared, readWords, rgb9e5Unpack } from "./reference/gi-world-synthetic.mjs";
 import { bppGiApertureFixture } from "../helpers/bpp-gi-aperture-fixture.mjs";
 import { GraphicsContext } from "../../.test-dist/gpu/GraphicsContext.js";
@@ -242,6 +242,10 @@ export async function runGiV3VoxelGpu(device) {
     let distanceNontrivial = 0;
     let twoSided = 0;
     let liveVoxels = 0;
+    let planarVoxels = 0;
+    let partialVoxels = 0;
+    // GI world V4 stage 2: the opaque build's geometric coverage per (row, cell).
+    const geometric = new Map();
     bricks.forEach((brick, row) => {
       const rowState = state.rows[row * 8 + 3];
       const slot = state.rows[row * 8 + 4];
@@ -256,6 +260,7 @@ export async function runGiV3VoxelGpu(device) {
       built++;
       const low = brick.bounds.min;
       const sat = new Uint8Array(512);
+      const locals = triangles.map((triangle) => triangle.map((p) => p.map((v, axis) => (v - low[axis]) / BASE)));
       for (const triangle of triangles) {
         const local = triangle.map((p) => p.map((v, axis) => (v - low[axis]) / BASE));
         for (let cell = 0; cell < 512; cell++) {
@@ -293,25 +298,38 @@ export async function runGiV3VoxelGpu(device) {
         const decoded = [0, 8, 16].map((shift) => (((albedo >>> shift) & 255) / 255) ** 2);
         [0.2, 0.4, 0.6].forEach((expected, c) => assert.ok(Math.abs(decoded[c] - expected) < 0.01,
           `native rho ${decoded} at ${brick.key}/${cell}`));
-        assert.equal(albedo >>> 24, 255, "opaque material is full coverage");
+        // V4 stage 2: opaque coverage is geometric (area against the plane section, or
+        // 2 x area for a box cell) and planar cells carry their winner plane.
+        const coverage = (albedo >>> 24) / 255;
+        const shape = state.voxels[at + STORE.voxel.shape];
+        const planar = (shape & STORE.shape.planar) !== 0;
+        const offset = (shape & 255) / 127.5 - 1;
+        const expected = geometricCoverage(locals, [cell & 7, (cell >> 3) & 7, cell >> 6]);
+        assert.ok(expected.some((e) => e.planar === planar && Math.abs(e.coverage - coverage) <= 0.012 &&
+          (!planar || Math.abs(e.offset - offset) <= 0.01)),
+          `geometric coverage ${coverage} planar ${planar} offset ${offset} at ${brick.key}/${cell}: ${JSON.stringify(expected)}`);
+        geometric.set(`${row}/${cell}`, coverage);
+        if (planar) planarVoxels++;
+        if (coverage < 1) partialVoxels++;
         const emissive = rgb9e5Unpack(state.voxels[at + STORE.voxel.emissive]);
         [2, 4, 8].forEach((expected, c) => assert.ok(Math.abs(emissive[c] - expected) < 0.02 * expected, `emissive ${emissive}`));
         const normal = state.voxels[at + STORE.voxel.normal];
         if (normal & 2 ** 30) twoSided++;
-        assert.equal(normal >>> 31, 0, "opaque voxels are not MASK");
+        assert.equal(normal >>> 31, coverage < 1 ? 1 : 0, "partial bit follows coverage");
       }
     });
     assert.ok(built > 0 && occupied > 0, "real geometry builds occupied voxels");
     assert.ok(distanceNontrivial > 100, "distance field yields multi-voxel jumps");
     assert.ok(twoSided > 0, "two-sided instance flag propagates");
+    assert.ok(planarVoxels > 0 && partialVoxels > 0, `planar and partial voxels are exercised (${planarVoxels}, ${partialVoxels})`);
     assert.equal(state.control[STORE.control.liveVoxels], liveVoxels, "live voxel accounting");
     assert.equal(state.control[STORE.control.freeChunks] + Math.ceil(0) >= 0, true);
     const coldQueued = state.control[STORE.control.coldTail];
     assert.equal(coldQueued, liveVoxels, "every new voxel enters the cold lighting bucket");
     const lookups = Array.from({ length: 8 }, (_, ring) => state.bricks[world.capacity.lookupWordBase + ring * 4 + 3] & 0x7f);
     assert.ok(lookups.includes(STORE.lookupStatus.surface), "lookup publishes surface bricks");
-    assert.ok(!lookups.includes(STORE.lookupStatus.unknown), "complete build leaves no Unknown brick");
-    const opaqueResult = { built, occupied, satCells, extraCells, distanceChecked, distanceNontrivial, twoSided, liveVoxels };
+    assert.ok(!lookups.includes(STORE.lookupStatus.pending), "complete build leaves no pending brick");
+    const opaqueResult = { built, occupied, satCells, extraCells, distanceChecked, distanceNontrivial, twoSided, liveVoxels, planarVoxels, partialVoxels };
 
     // 1b. A new source generation with identical content (coarse window move,
     // page change) is soft dirty: the store compares its per-brick assignment
@@ -358,7 +376,9 @@ export async function runGiV3VoxelGpu(device) {
           assert.equal(coverage, 0, `MASK x<0 voxel transmits (${x})`);
           zero++;
         } else if (x > 0.4) {
-          assert.equal(coverage, 1, `MASK x>0 voxel blocks (${x})`);
+          // Alpha-tested fraction 1 x the voxel's geometric coverage.
+          const expected = geometric.get(`${row}/${cell}`) ?? 1;
+          assert.ok(Math.abs(coverage - expected) <= 1 / 255 + 1e-6, `MASK x>0 voxel blocks with its geometric coverage (${x}: ${coverage} vs ${expected})`);
           full++;
         } else if (coverage > 0 && coverage < 1) {
           partial++;
@@ -369,7 +389,7 @@ export async function runGiV3VoxelGpu(device) {
     assert.ok(zero > 0 && full > 0, "MASK coverage spans transmissive and opaque voxels");
     const maskResult = { zero, full, partial };
 
-    // 3. VT: missing table page keeps the brick dirty/Unknown, retry recovers.
+    // 3. VT: missing table page keeps the brick dirty/pending, retry recovers.
     imageFixture = await fixtureImageSource("data-rgb", [
       { width: 2, height: 2, rgba: new Uint8Array([51, 102, 153, 255, 51, 102, 153, 255, 51, 102, 153, 255, 51, 102, 153, 255]) },
       { width: 1, height: 1, rgba: new Uint8Array([255, 0, 0, 255]) }
@@ -404,10 +424,10 @@ export async function runGiV3VoxelGpu(device) {
     state = await readState(world, residency);
     const wanted = await readWords(device, feedback);
     const dirtyAfterMiss = bricks.filter((_, row) => state.rows[row * 8 + 3] === 2 && state.rows[row * 8 + 6] !== 0).length;
-    const unknownAfterMiss = Array.from({ length: 8 }, (_, r) => state.bricks[world.capacity.lookupWordBase + r * 4 + 3] & 0x7f)
-      .filter((s) => s === STORE.lookupStatus.unknown).length;
-    assert.ok(dirtyAfterMiss > 0 && unknownAfterMiss > 0, `missing VT keeps bricks dirty and Unknown, never black ${JSON.stringify({
-      dirtyAfterMiss, unknownAfterMiss,
+    const pendingAfterMiss = Array.from({ length: 8 }, (_, r) => state.bricks[world.capacity.lookupWordBase + r * 4 + 3] & 0x7f)
+      .filter((s) => s === STORE.lookupStatus.pending).length;
+    assert.ok(dirtyAfterMiss > 0 && pendingAfterMiss > 0, `missing VT keeps bricks dirty and pending, never black ${JSON.stringify({
+      dirtyAfterMiss, pendingAfterMiss,
       rows: Array.from({ length: 8 }, (_, r) => Array.from(state.rows.subarray(r * 8, r * 8 + 8))),
       lookups: Array.from({ length: 8 }, (_, r) => state.bricks[world.capacity.lookupWordBase + r * 4 + 3] & 0xff),
       slotStates: Array.from({ length: 8 }, (_, s) => state.bricks[slotWord(world, s, STORE.slot.state)]),
@@ -422,7 +442,7 @@ export async function runGiV3VoxelGpu(device) {
     await build(world, residency, third, virtual, feedback);
     const residencyControl = await readWords(device, residency.control, 0, GI_RESIDENCY_CONTROL.headerWords * 4);
     assert.equal(residencyControl[GI_RESIDENCY_CONTROL.pendingTotal], 0, "residency backlog reaches zero");
-    const vtResult = { dirtyAfterMiss, unknownAfterMiss, dirtyAfterRetry };
+    const vtResult = { dirtyAfterMiss, pendingAfterMiss, dirtyAfterRetry };
 
     // 4. The window moves by one brick: the 4 rows leaving it lose their slots and
     // return their chunks; the entering bricks are empty.
@@ -456,7 +476,7 @@ export async function runGiV3VoxelGpu(device) {
     });
     assert.ok(rejected > 0 && state.control[STORE.control.rejectedBricks] === rejected, "capacity refusal is counted");
     const refusalLookups = Array.from({ length: 8 }, (_, r) => state.bricks[tiny.capacity.lookupWordBase + r * 4 + 3] & 0x7f);
-    assert.ok(refusalLookups.includes(STORE.lookupStatus.unknown), "refused bricks trace as Unknown");
+    assert.ok(refusalLookups.includes(STORE.lookupStatus.pending), "refused bricks stay pending (traced one level coarser)");
 
     for (const owner of worlds) await owner.retire();
     for (const owner of residencies) await owner.retire();

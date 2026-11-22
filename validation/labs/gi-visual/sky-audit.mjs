@@ -144,7 +144,8 @@ fn audit(@builtin(global_invocation_id) id: vec3u) {
         if (status === null) continue;
         const kind = status & 255;
         if (kind === STORE.lookupStatus.empty) return { state: "empty", h, level };
-        if (kind === STORE.lookupStatus.unknown) return { state: "unknown", h, level };
+        // GI world V4: a pending brick is answered one level coarser (empty on the last).
+        if (kind === STORE.lookupStatus.pending) { if (level + 1 < settings.levels) continue; return { state: "empty", h, level }; }
         if (kind !== STORE.lookupStatus.surface) continue;
         const c = q.map((v, a) => Math.min(7, Math.max(0, Math.floor(v / h - key[a] * 8))));
         const cell = c[0] + 8 * c[1] + 64 * c[2];
@@ -173,7 +174,6 @@ fn audit(@builtin(global_invocation_id) id: vec3u) {
           const r = probe(q);
           if (r.state === "blocked") { result = { state: "blocked", t: +t.toFixed(2), at: q.map((v) => +v.toFixed(2)), level: r.level, coverage: r.coverage }; break; }
           if (r.state === "outside") { result = { state: "outside", t: +t.toFixed(2), level: r.level }; break; }
-          if (r.state === "unknown") { result = { state: "unknown", t: +t.toFixed(2), level: r.level }; break; }
           t += r.h * 0.25;
         }
         out.push({ p, d, ...result });
@@ -244,7 +244,7 @@ fn audit(@builtin(global_invocation_id) id: vec3u) {
       meshHitRays: meshHit.length,
       earlyBlockFraction: meshHit.length ? early.length / meshHit.length : null,
       missedFraction: meshHit.length ? missed.length / meshHit.length : null,
-      outsideOrUnknown: results.filter((r) => r.state === "outside" || r.state === "unknown").length,
+      outside: results.filter((r) => r.state === "outside").length,
       falseBlockCoverage: histogram(falseBlock, (r) => r.coverage, 0.25),
       examples: falseBlock.filter((_, i) => i % Math.max(1, Math.floor(falseBlock.length / 16)) === 0).slice(0, 16)
         .map((r) => ({ t: r.t, level: r.level, at: r.at, coverage: r.coverage, dir: r.dir.map((x) => +x.toFixed(2)) })),

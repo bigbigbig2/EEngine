@@ -105,7 +105,7 @@ export async function runGiArcadeGpu() {
     camera.update();
   };
   const screenOf = (scene) => [...renderer.worldStates.get(scene).gi.views.values()][0].screen;
-  const known = async (scene) => (await worldEvidence(renderer, scene))?.lookup.unknown === 0;
+  const known = async (scene) => (await worldEvidence(renderer, scene))?.lookup.pending === 0;
 
   const open = async (light) => {
     if (active) await renderer.releaseScene(active);

@@ -204,11 +204,11 @@ export function install() {
       if (!store) return null;
       const capacity = store.capacity;
       const words = new Uint32Array(await readBuffer(renderer.device, store.bricks, capacity.bricksBytes));
-      const lookup = { outside: 0, empty: 0, surface: 0, unknown: 0 };
+      const lookup = { outside: 0, empty: 0, surface: 0, pending: 0 };
       const names = Object.fromEntries(Object.entries(STORE.lookupStatus).map(([k, v]) => [v, k]));
       for (let ring = 0; ring < capacity.ringCount; ring++) lookup[names[words[capacity.lookupWordBase + ring * 4 + 3] & 255] ?? "outside"]++;
       const control = new Uint32Array(await readBuffer(renderer.device, store.control, STORE.controlHeaderWords * 4));
-      return { lookup, gather: { unknown: control[STORE.control.unknownSamples], hit: control[STORE.control.hitSamples], miss: control[STORE.control.missSamples] } };
+      return { lookup, gather: { exhausted: control[STORE.control.exhaustedSamples], hit: control[STORE.control.hitSamples], miss: control[STORE.control.missSamples] } };
     },
     /** GI world V4: per-level composition of the world (lookup states) and of the
      * persistent residency rows (pending / empty / sources), against the physical
@@ -223,7 +223,7 @@ export function install() {
       const cube = dimension ** 3;
       const words = new Uint32Array(await readBuffer(renderer.device, store.bricks, capacity.bricksBytes));
       const names = Object.fromEntries(Object.entries(STORE.lookupStatus).map(([k, v]) => [v, k]));
-      const perLevel = Array.from({ length: levels }, (_, level) => ({ level, lookup: { outside: 0, empty: 0, surface: 0, unknown: 0 },
+      const perLevel = Array.from({ length: levels }, (_, level) => ({ level, lookup: { outside: 0, empty: 0, surface: 0, pending: 0 },
         rows: { pending: 0, empty: 0, sources: 0, other: 0, total: 0, slots: 0 } }));
       for (let ring = 0; ring < capacity.ringCount; ring++) {
         const state = words[capacity.lookupWordBase + ring * 4 + 3];
@@ -301,7 +301,7 @@ export function install() {
           const evidence = api.giEvidence();
           const world = evidence?.worldReady && evidence.screens > 0 ? await api.world() : null;
           polls++;
-          if (world && world.lookup.unknown === 0) break;
+          if (world && world.lookup.pending === 0) break;
           if (performance.now() - started > timeoutMs) {
             return { known: false, ms: Math.round(performance.now() - started), polls, evidence, world };
           }
@@ -388,9 +388,9 @@ export function install() {
       const f = new Float32Array(u.buffer);
       const items = Math.floor(u.length / (stride * 4));
       const T = STORE.traceStatus;
-      const names = { [T.hit]: "hit", [T.miss]: "miss", [T.unknown]: "unknown" };
-      const status = { hit: 0, miss: 0, unknown: 0, other: 0 };
-      const radiance = { hit: 0, miss: 0, unknown: 0 };
+      const names = { [T.hit]: "hit", [T.miss]: "miss", [T.exhausted]: "exhausted" };
+      const status = { hit: 0, miss: 0, exhausted: 0, other: 0 };
+      const radiance = { hit: 0, miss: 0, exhausted: 0 };
       let valid = 0, zeroHits = 0, shadowed = 0, shadowedGather = 0, shadowedHits = 0, shadowedRays = 0, litGather = 0, lit = 0, upward = 0;
       for (let i = 0; i < items; i++) {
         const base = i * stride * 4;
@@ -412,7 +412,7 @@ export function install() {
         if (direct < 1e-4) { shadowed++; shadowedGather += gather; shadowedHits += hits; shadowedRays += rays; }
         else { lit++; litGather += gather; }
       }
-      const total = status.hit + status.miss + status.unknown + status.other;
+      const total = status.hit + status.miss + status.exhausted + status.other;
       return {
         items: valid, rays: total, status,
         meanRadiance: Object.fromEntries(Object.entries(radiance).map(([k, v]) => [k, status[k] ? v / status[k] : null])),
@@ -476,7 +476,8 @@ export function install() {
           if (status === null) continue;
           const kind = status & 255;
           if (kind === STORE.lookupStatus.empty) return { state: "empty", h };
-          if (kind === STORE.lookupStatus.unknown) return { state: "unknown", h };
+          // GI world V4: a pending brick is answered one level coarser (empty on the last).
+          if (kind === STORE.lookupStatus.pending) { if (level + 1 < settings.levels) continue; return { state: "empty", h }; }
           if (kind !== STORE.lookupStatus.surface) continue;
           const c = p.map((v, a) => Math.min(7, Math.max(0, Math.floor(v / h - key[a] * 8))));
           const cell = c[0] + 8 * c[1] + 64 * c[2];
@@ -532,10 +533,9 @@ export function install() {
             const pr = probe(q);
             if (pr.state === "blocked") { hit = pr; state = "hit"; break; }
             if (pr.state === "outside") break;
-            if (pr.state === "unknown") { state = "unknown"; break; }
             t += pr.h * 0.25;
           }
-          const gpuName = gpuStatus === STORE.traceStatus.hit ? "hit" : gpuStatus === STORE.traceStatus.miss ? "miss" : "unknown";
+          const gpuName = gpuStatus === STORE.traceStatus.hit ? "hit" : gpuStatus === STORE.traceStatus.miss ? "miss" : "exhausted";
           if (gpuName !== state) statusMismatch++;
           if (state !== "hit" || gpuName !== "hit") continue;
           distances.push(t / h);
@@ -590,7 +590,7 @@ export function install() {
       };
       const occupancyOf = (slot) => bricks.subarray(capacity.slotWordBase + slot * STORE.slotWords + STORE.slot.occupancy,
         capacity.slotWordBase + slot * STORE.slotWords + STORE.slot.occupancy + 16);
-      /** blocked | empty | unknown | outside at world point p (finest covering level). */
+      /** blocked | empty | outside at world point p (finest covering built level; box voxels, no plane test). */
       const probe = (p) => {
         for (let level = 0; level < settings.levels; level++) {
           const h = settings.baseVoxelSize * 2 ** level, edge = 8 * h;
@@ -599,7 +599,8 @@ export function install() {
           if (status === null) continue;
           const kind = status & 255;
           if (kind === STORE.lookupStatus.empty) return { state: "empty", h };
-          if (kind === STORE.lookupStatus.unknown) return { state: "unknown", h };
+          // GI world V4: a pending brick is answered one level coarser (empty on the last).
+          if (kind === STORE.lookupStatus.pending) { if (level + 1 < settings.levels) continue; return { state: "empty", h }; }
           if (kind !== STORE.lookupStatus.surface) continue;
           const cellCoord = p.map((v, a) => Math.min(7, Math.max(0, Math.floor(v / h - key[a] * 8))));
           const cell = cellCoord[0] + 8 * cellCoord[1] + 64 * cellCoord[2];

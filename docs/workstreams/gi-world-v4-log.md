@@ -55,3 +55,13 @@ verifies:
 - 修复：`gi_voxel_build.ts` 新增 `giVtMissHook`（任意前缀；VT 材质没挂上就报错），合同测试 1 条。
 - 检查：check:quick 通过；test:node 1025 通过、164 已知、0 新增；`gi-v3-voxel`、`gi-v3-world` 通过。
 
+## 2026-11-23 阶段 2：追踪语义、brick 缓存、合成混合、过度遮挡
+
+- 追踪：`GI_TRACE_UNKNOWN` → `GI_TRACE_EXHAUSTED`（只有步数用完）；`pending` brick 在 `gi_world_trace_level` 内退到粗一层（`fallback` 位），最粗层当空；`lookupStatus.unknown` → `pending`，`control.unknownSamples` → `exhaustedSamples`。屏幕射线类别删掉 `environmentUnknown` / `worldUnknown` / `worldCoarse`，新增 `worldCached`（w = 6 + 0.25 × 天空可见度）；project 删掉"已知射线平均值顶替"。
+- brick 缓存：`GiVoxelWorld.cache` / `cacheAccumulate`（5 × 12³ 行时 270 KiB + 540 KiB）；`GI_WORLD_CACHE_WGSL`、`GI_WORLD_CACHE_ACCUMULATE_WGSL`；世界光照 publish 把每个体素更新的射线写成一个 L1 SH 样本，project 把每个 probe 的本帧追踪写成一个样本；`schedule` 合并上一帧样本；gather 和 world_resolve 步数用完时读缓存，没有缓存时退到附近表面、再到天空。
+- 过度遮挡：构建时每格累加三角形面积（scratch 每格 3 字）；体素记录加 `shape` 字（性能档每体素 36 → 40 B）；`gi_world_voxel_enter` 做平面判定。
+- 合成：`native_environment` 按置信度混合 D 与遮挡后的 IBL。
+- 测试：`gi-v3-trace` 参考改为 pending 退粗层并加 5 条平面射线；`gi-v3-voxel` 按独立 CPU 参考（`geometricCoverage`）检查几何覆盖率和平面偏移，MASK 覆盖率 = alpha × 几何；合同测试 `native-surface-lighting`、`gi-v3-planning` 跟着改；屏幕参考 fixture 重冻结为 `V4-2`；lab 跟着改名。
+- 检查：check:quick 通过；test:node 1025 通过、164 已知、0 新增（`native-surface-lighting` 合同测试随合成改动更新）；GPU oracle `gi-v3-trace`（4092/4093 与解析参考一致，128 条射线走了 pending 退粗层）、`gi-v3-voxel`（164 个体素全为平面，93 个部分覆盖）、`gi-v3-world`、`gi-v3-screen-shaders`、`gi-v3-lighting`（furnace 1.92 / 2）、`gi-screen-equivalence`（生产与 `V4-2` 参考逐射线一致）通过。
+- 没跑：`gi-v3-sponza`、浏览器验收（按计划在阶段 1、2 都完成后一次做）。
+

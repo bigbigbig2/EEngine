@@ -121,6 +121,10 @@ export class GiVoxelWorld extends GiGpuOwner {
   readonly control: GPUBuffer;
   readonly scratch: GPUBuffer;
   readonly buildArguments: GPUBuffer;
+  /** Brick radiance cache (one entry per ring row) and its per-frame atomic
+   * accumulator; written by world lighting and screen probes, read by traces. */
+  readonly cache: GPUBuffer;
+  readonly cacheAccumulate: GPUBuffer;
   /** Uniform GiWorldParams, shared by every trace consumer. */
   readonly params: GPUBuffer;
   private readonly paramsWords = new Uint32Array(20);
@@ -148,6 +152,8 @@ export class GiVoxelWorld extends GiGpuOwner {
       this.scratch = this.allocate("cold build scratch", capacity.buildScratchWords * 4, BUILD_USAGE);
       this.buildArguments = this.allocate("build arguments", 16, BUILD_USAGE | GPUBufferUsage.INDIRECT);
       this.params = this.allocate("world parameters", 80, GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST);
+      this.cache = this.allocate("brick radiance cache", capacity.cacheBytes, BUILD_USAGE);
+      this.cacheAccumulate = this.allocate("brick radiance cache accumulator", capacity.cacheAccumulateBytes, BUILD_USAGE);
     } catch (error) {
       this.destroy();
       throw error;
@@ -287,6 +293,8 @@ export class GiVoxelWorld extends GiGpuOwner {
     this.initializing = command;
     command.clearBuffer(this.control);
     command.clearBuffer(this.voxels);
+    command.clearBuffer(this.cache);
+    command.clearBuffer(this.cacheAccumulate);
     const work = Math.max(this.capacity.chunkCapacity, this.settings.brickCapacity, this.capacity.ringCount);
     this.dispatch(command, "GI V3/world initialize", this.basePipelines.get("store_initialize")!,
       binding.store, Math.ceil(work / 128));

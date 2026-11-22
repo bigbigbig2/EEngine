@@ -61,7 +61,7 @@ test("directional AO is decoded once in material scope and shared by IBL and SSS
   assert.doesNotMatch(environment, /eengine_specular_ao_lagarde\(/);
 });
 
-test("GI D is one bilateral read without provenance or repeated pi/AO; unsupported texels keep IBL", () => {
+test("GI D is one bilateral read without provenance or repeated pi/AO; blends with occluded IBL by probe confidence", () => {
   const graph = new AppearanceGraphBuilder();
   graph.output("baseColor", graph.constant([0.2, 0.3, 0.4]));
   const program = lowerNativeMaterial(compileAppearanceGraph(graph.build()));
@@ -75,9 +75,15 @@ test("GI D is one bilateral read without provenance or repeated pi/AO; unsupport
     globalIllumination: true
   });
   assert.match(descriptor.source, /let gi = native_gi_irradiance\(pixel, view_depth\);/);
+  // GI world V4: D and diffuse IBL x probe sky visibility blend by probe confidence
+  // (visibility a); an unsupported texel (gi.a = 0) keeps the occluded IBL only.
   assert.match(
     descriptor.source,
-    /select\(irradiance \* material.diffuse \* RECIPROCAL_PI \* diffuse_ao, gi.rgb \* material.diffuse \* occlusion.material_visibility \* gi_contact, gi.a > 0.0\)/
+    /let gi_weight = select\(0.0, mix\(NATIVE_GI_FRESH_WEIGHT, 1.0, saturate\(native_gi_visibility_channels\(pixel\).a\)\), gi.a > 0.0\);/
+  );
+  assert.match(
+    descriptor.source,
+    /mix\(irradiance \* material.diffuse \* RECIPROCAL_PI \* diffuse_ao \* gi_sky,\s+gi.rgb \* material.diffuse \* occlusion.material_visibility \* gi_contact, gi_weight\)/
   );
   // Weighted screen contact AO on GI diffuse (screen visibility only, word 5).
   assert.match(

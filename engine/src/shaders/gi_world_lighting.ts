@@ -3,14 +3,14 @@ import { NATIVE_ENVIRONMENT_SAMPLE_WGSL } from "./native_environment_sample.js";
 import { atmosphereRuntimeWgsl } from "./atmosphere/runtime.js";
 import { cloudBindingsWgsl, CLOUD_TRANSPORT_WGSL } from "./clouds.js";
 import { vsmSamplingWgsl } from "./vsm_sampling.js";
-import { GI_WORLD_TRACE_WGSL, giWorldBindingsWgsl } from "./gi_trace.js";
+import { GI_WORLD_CACHE_ACCUMULATE_WGSL, GI_WORLD_CACHE_WGSL, GI_WORLD_TRACE_WGSL, giWorldBindingsWgsl } from "./gi_trace.js";
 
 export const GI_WORLD_LIGHTING_STAGES = Object.freeze(["schedule", "direct", "gather", "publish"] as const);
 export type GiWorldLightingStage = (typeof GI_WORLD_LIGHTING_STAGES)[number];
 
 /** Binding numbers shared with GiWorldLighting's layouts. */
 export const GI_WORLD_LIGHTING_BINDINGS = Object.freeze({
-  world: Object.freeze({ group: 0, params: 0, bricks: 1, voxels: 2, control: 3 }),
+  world: Object.freeze({ group: 0, params: 0, bricks: 1, voxels: 2, control: 3, cache: 4, cacheAccumulate: 5 }),
   work: Object.freeze({ group: 1, frame: 0, items: 1 }),
   lighting: Object.freeze({
     group: 2,
@@ -32,18 +32,21 @@ const B = GI_WORLD_LIGHTING_BINDINGS;
 /**
  * World lighting update (scheme S §7.4): four fixed passes per frame.
  *   schedule: U occupied voxels from cold (new builds), visible (screen reads,
- *             one frame late) and age (round-robin pool cursor) buckets
+ *             one frame late) and age (round-robin pool cursor) buckets; also
+ *             resolves the previous frame's brick radiance cache samples (V4)
  *   direct:   sun through VSM (resident pages, coarse fallback), database
  *             directional lights, nearest K local lights (unshadowed)
  *   gather:   R cosine rays per voxel through gi_world_trace; hit reads the
- *             committed voxel exitance (Jacobi), miss/Unknown reads environment
- *   publish:  M4 Welford/confidence/epoch blend into the committed record
+ *             committed voxel exitance (Jacobi), miss reads the environment,
+ *             step exhaustion the brick radiance cache
+ *   publish:  M4 Welford/confidence/epoch blend into the committed record; the
+ *             update's rays become one cache sample of the voxel's brick
  * Faces store incident irradiance / pi (ambient cube). Pass count is independent
  * of light count and material count.
  *
  * Solstice 7f12a9e7 MIT: cosine sampling/PCG retained from M4 (gi_voxel-LICENSE.txt).
  */
-/** Environment radiance for world/screen rays that Miss or end Unknown: the
+/** Environment radiance for world/screen rays that Miss (leave the world): the
  * captured physical sky (with optional clouds) or the raw octahedral map. Shared
  * by world lighting and screen probes; both bind GiWorldLighting's capture group. */
 export function giWorldEnvironmentWgsl(physical: boolean, clouds: boolean): string {
@@ -119,6 +122,8 @@ ${LIGHT_DATABASE_READ_WGSL}
 ${giWorldEnvironmentWgsl(physical, clouds)}
 ${GI_WORLD_TRACE_WGSL}
 ${giWorldBindingsWgsl({ ...B.world, writableVoxels: true })}
+${GI_WORLD_CACHE_WGSL}
+${GI_WORLD_CACHE_ACCUMULATE_WGSL}
 ${vsmSamplingWgsl(false, "point")}
 
 struct GiLightingFrame {
@@ -185,6 +190,8 @@ struct GiScheduledVoxel {
   normal: vec3f,
   normal_word: u32,
   h: f32,
+  // Ring row of the voxel's own brick (its brick radiance cache entry).
+  row: u32,
 }
 
 fn scheduled_voxel(index: u32) -> GiScheduledVoxel {
@@ -204,7 +211,63 @@ fn scheduled_voxel(index: u32) -> GiScheduledVoxel {
   result.position = vec3f(key.xyz) * (8.0 * h) + (cell + vec3f(0.5)) * h;
   result.normal_word = gi_world_voxel_word(item.x, GI_VOXEL_NORMAL);
   result.normal = gi_normal_unpack(result.normal_word);
+  result.row = gi_world_row(u32(key.w), key.xyz);
   return result;
+}
+
+const GI_CACHE_ALPHA_FLOOR: f32 = 0.0625;
+
+fn cache_store(entry: u32, sh: array<vec3f, 4>, sky: f32, frames: u32, key: u32) {
+  gi_world_cache[entry] = pack2x16float(sh[0].xy);
+  gi_world_cache[entry + 1u] = pack2x16float(vec2f(sh[0].z, sh[1].x));
+  gi_world_cache[entry + 2u] = pack2x16float(sh[1].yz);
+  gi_world_cache[entry + 3u] = pack2x16float(sh[2].xy);
+  gi_world_cache[entry + 4u] = pack2x16float(vec2f(sh[2].z, sh[3].x));
+  gi_world_cache[entry + 5u] = pack2x16float(sh[3].yz);
+  gi_world_cache[entry + 6u] = (pack2x16float(vec2f(sky, 0.0)) & 0xffffu) | (frames << 16u);
+  gi_world_cache[entry + 7u] = key;
+}
+
+// V4 stage 2: fold the previous frame's samples of one ring row into its brick
+// radiance cache entry (running mean over resolved frames with a 1/16 floor; half
+// the remaining error per frame during a lighting event). The row's lookup key is
+// this frame's: samples of a row that moved to another brick are dropped.
+fn cache_resolve(row: u32) {
+  let base = row * GI_CACHE_ACCUMULATE_WORDS;
+  let samples = min(atomicExchange(&gi_world_cache_accumulate[base + 13u], 0u), GI_CACHE_MAX_SAMPLES);
+  var sums: array<f32, 13>;
+  for (var i = 0u; i < 13u; i++) {
+    sums[i] = f32(bitcast<i32>(atomicExchange(&gi_world_cache_accumulate[base + i], 0u))) / GI_CACHE_FIXED;
+  }
+  if (samples == 0u) {
+    return;
+  }
+  let at = gi_world.offsets.x + row * 4u;
+  let status = gi_world_bricks[at + 3u] & 0x7fu;
+  if (status != GI_LOOKUP_SURFACE && status != GI_LOOKUP_EMPTY) {
+    return;
+  }
+  let coord = bitcast<vec3i>(vec3u(gi_world_bricks[at], gi_world_bricks[at + 1u], gi_world_bricks[at + 2u]));
+  let dimension = gi_world.grid.y;
+  let key = gi_world_cache_key(row / (dimension * dimension * dimension), coord);
+  let entry = row * GI_CACHE_WORDS;
+  if (gi_world_cache[entry + 7u] != key) {
+    cache_store(entry, array<vec3f, 4>(vec3f(0.0), vec3f(0.0), vec3f(0.0), vec3f(0.0)), 0.0, 0u, key);
+    return;
+  }
+  let header = gi_world_cache[entry + 6u];
+  let frames = header >> 16u;
+  var alpha = max(1.0 / f32(frames + 1u), GI_CACHE_ALPHA_FLOOR);
+  if (frame.shadow.y != 0u) {
+    alpha = max(alpha, 0.5);
+  }
+  let inverse = 1.0 / f32(samples);
+  var sh = gi_world_cache_coefficients(entry);
+  for (var i = 0u; i < 4u; i++) {
+    sh[i] = mix(sh[i], vec3f(sums[i * 3u], sums[i * 3u + 1u], sums[i * 3u + 2u]) * inverse, alpha);
+  }
+  let sky = mix(unpack2x16float(header).x, sums[12] * inverse, alpha);
+  cache_store(entry, sh, clamp(sky, 0.0, 1.0), min(frames + 1u, 65535u), key);
 }
 
 struct GiQueueTake {
@@ -256,6 +319,9 @@ fn occupied_cell(slot: u32, rank: u32) -> u32 {
 
 @compute @workgroup_size(64)
 fn schedule(@builtin(global_invocation_id) id: vec3u) {
+  if (id.x < gi_world.offsets.w) {
+    cache_resolve(id.x);
+  }
   if (id.x >= frame.work.x) {
     return;
   }
@@ -479,41 +545,44 @@ fn gather(@builtin(global_invocation_id) id: vec3u, @builtin(local_invocation_in
         hit.t += skip;
       }
       var radiance = vec3f(0.0);
+      // Sky visibility of this ray (1 for a miss, the cache's for an exhausted ray).
+      var sky = 0.0;
+      let end = origin + direction * hit.t;
       if (hit.status == GI_TRACE_HIT) {
         radiance = gi_world_voxel_outgoing(hit.voxel, direction);
         atomicAdd(&counters[0], 1u);
-      } else if (hit.status == GI_TRACE_UNKNOWN && hit.steps >= gi_world.grid.z &&
-          gi_world_sample_outgoing(origin + direction * hit.t, -direction).a > 0.0) {
-        // W6: the step budget ran out among surfaces. Sky here leaked full sky
-        // radiance into enclosed spaces (Sponza arcade sky term 12x the path-traced
-        // reference); take the exitance of the surfaces around the end point
-        // instead (Solstice: "runs out of steps among surfaces"). An exhausted
-        // ray with no surface around its end point still reads the sky.
-        radiance = gi_world_sample_outgoing(origin + direction * hit.t, -direction).rgb;
-        atomicAdd(&counters[2], 1u);
-      } else if (hit.status == GI_TRACE_UNKNOWN && hit.steps < gi_world.grid.z &&
-          gi_world_voxel_irradiance(surface.voxel, side).a > 0.0) {
-        // W7 P0-1: an unbuilt brick is not the sky. Bricks entering the clipmap
-        // with camera motion are built in bounded batches; reading the environment
-        // through them lit enclosed voxels with sky until the build caught up. The
-        // voxel's own mean incident radiance (E / pi) keeps its estimate unchanged.
-        radiance = gi_world_voxel_irradiance(surface.voxel, side).rgb;
+      } else if (hit.status == GI_TRACE_EXHAUSTED) {
+        // The step budget ran out among surfaces. W6 read the sky here (Sponza arcade
+        // sky term 12x the path-traced reference). V4: the brick radiance cache at
+        // the end point; before any entry there is resolved (cold start), the
+        // exitance of the surfaces around the end point, then the sky.
+        let cached = gi_world_cache_sample(end, direction);
+        let nearest = gi_world_sample_outgoing(end, -direction);
+        if (cached.valid) {
+          radiance = cached.radiance;
+          sky = cached.sky;
+        } else if (nearest.a > 0.0) {
+          radiance = nearest.rgb;
+        } else {
+          radiance = gi_environment(end, direction);
+          sky = 1.0;
+        }
         atomicAdd(&counters[2], 1u);
       } else {
-        // Miss leaves the captured world; an unbuilt brick in front of a voxel
-        // without any estimate yet still reads the environment.
-        radiance = gi_environment(origin + direction * hit.t, direction);
-        atomicAdd(&counters[select(2u, 1u, hit.status == GI_TRACE_MISS)], 1u);
+        // Miss: the ray left the captured world or reached the gather distance.
+        radiance = gi_environment(end, direction);
+        sky = 1.0;
+        atomicAdd(&counters[1], 1u);
       }
       work[at] = vec4u(bitcast<vec3u>(radiance), hit.status);
-      work[at + 1u] = vec4u(bitcast<vec3u>(direction), 0u);
+      work[at + 1u] = vec4u(bitcast<vec3u>(direction), bitcast<u32>(sky));
     }
   }
   workgroupBarrier();
   if (lane == 0u) {
     atomicAdd(&gi_world_control[GI_CONTROL_HITS], atomicLoad(&counters[0]));
     atomicAdd(&gi_world_control[GI_CONTROL_MISSES], atomicLoad(&counters[1]));
-    atomicAdd(&gi_world_control[GI_CONTROL_UNKNOWN], atomicLoad(&counters[2]));
+    atomicAdd(&gi_world_control[GI_CONTROL_EXHAUSTED], atomicLoad(&counters[2]));
     atomicAdd(&gi_world_control[GI_CONTROL_GATHER_RAYS],
       atomicLoad(&counters[0]) + atomicLoad(&counters[1]) + atomicLoad(&counters[2]));
   }
@@ -578,6 +647,44 @@ fn publish(@builtin(global_invocation_id) id: vec3u, @builtin(local_invocation_i
         let weight = min(max(0.0, dot(gi_world_face_normal(surface.normal_word, slot), direction)) / pdf_cosine, 4.0);
         target_faces[slot] += radiance * (weight / count);
       }
+    }
+    if (valid) {
+      // V4 stage 2: this update's rays as one brick radiance cache sample of the
+      // voxel's brick: incident radiance L1 SH from the hemisphere means (1/pdf
+      // weighted, pdf ~ cos), the unsampled back hemisphere of a single-sided voxel
+      // taking the front mean like the screen probes' mirrored lower hemisphere.
+      var sums: array<vec3f, 8>;
+      var weights = vec2f(0.0);
+      var sky = 0.0;
+      for (var ray = 0u; ray < rays; ray++) {
+        let radiance = bitcast<vec3f>(work[at + faces + ray * 2u].xyz);
+        let info = work[at + faces + ray * 2u + 1u];
+        let direction = bitcast<vec3f>(info.xyz);
+        let side = select(0u, 1u, back_rays > 0u && (ray & 1u) == 1u);
+        let w = 1.0 / max(abs(dot(surface.normal, direction)), 0.1);
+        sums[side * 4u] += radiance * w;
+        sums[side * 4u + 1u] += radiance * (w * direction.x);
+        sums[side * 4u + 2u] += radiance * (w * direction.y);
+        sums[side * 4u + 3u] += radiance * (w * direction.z);
+        weights[side] += w;
+        sky += bitcast<f32>(info.w);
+      }
+      var sh: array<vec3f, 4>;
+      let front = 1.0 / max(weights.x, 1e-6);
+      if (back_rays > 0u) {
+        let back = 1.0 / max(weights.y, 1e-6);
+        sh[0] = (0.282095 * 2.0 * PI) * (sums[0] * front + sums[4] * back);
+        for (var axis = 0u; axis < 3u; axis++) {
+          sh[axis + 1u] = (0.488603 * 2.0 * PI) * (sums[axis + 1u] * front + sums[axis + 5u] * back);
+        }
+      } else {
+        let mean = sums[0] * front;
+        sh[0] = (0.282095 * 4.0 * PI) * mean;
+        for (var axis = 0u; axis < 3u; axis++) {
+          sh[axis + 1u] = 0.488603 * (2.0 * PI * sums[axis + 1u] * front - PI * surface.normal[axis] * mean);
+        }
+      }
+      gi_world_cache_add_row(surface.row, sh, sky / f32(max(rays, 1u)));
     }
     let base = surface.voxel * gi_world.capacity.z;
     let history = gi_world_voxels[base + GI_VOXEL_HISTORY];

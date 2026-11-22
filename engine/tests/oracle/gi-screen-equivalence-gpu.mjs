@@ -123,7 +123,7 @@ export async function runGiScreenEquivalenceGpu() {
     for (;;) {
       await frame();
       const gi = renderer.globalIlluminationEvidence(scene);
-      if (gi?.worldReady && gi.screens > 0 && (await worldEvidence(renderer, scene))?.lookup.unknown === 0) break;
+      if (gi?.worldReady && gi.screens > 0 && (await worldEvidence(renderer, scene))?.lookup.pending === 0) break;
       if (performance.now() - started > 120000) throw new Error(`GI never became live and known ${JSON.stringify(gi)}`);
     }
     for (let i = 0; i < 64; i++) await frame();
@@ -253,7 +253,7 @@ export async function runGiScreenEquivalenceGpu() {
     if (errors.length) failures.push(`GPU errors: ${errors.join("; ")}`);
     if (!(screenHits >= LIMITS.screenHits)) failures.push(`fixture covers too few screen hits (${screenHits.toFixed(4)})`);
     if (!(fraction("worldVoxel") >= LIMITS.worldHits)) failures.push(`fixture covers too few world hits (${fraction("worldVoxel").toFixed(4)})`);
-    if (!(fraction("environmentMiss") + fraction("environmentUnknown") >= LIMITS.environment)) failures.push("fixture covers too few sky rays");
+    if (!(fraction("environmentMiss") >= LIMITS.environment)) failures.push("fixture covers too few sky rays");
     if (!(summary.classMismatchFraction <= LIMITS.classMismatch)) failures.push(`ray class mismatch ${summary.classMismatchFraction}`);
     if (!(summary.meanRelative <= LIMITS.meanRelative)) failures.push(`mean relative radiance error ${summary.meanRelative}`);
     if (!(summary.largeFraction <= LIMITS.largeFraction)) failures.push(`rays above ${LIMITS.largeRelative} relative error: ${summary.largeFraction}`);

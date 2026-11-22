@@ -150,7 +150,7 @@ export async function runGiV3WorldGpu(device) {
     assert.equal(rows[blocked * 8 + 3], GI_ROW_STATE.pending, "a brick with an invalid material is never certified empty");
     assert.equal(rows[blocked * 8 + 6], GI_ROW_DIRTY.blocked, "it waits for the next source change instead of spinning");
     assert.ok(rows[blocked * 8] & 4, "material flag recorded");
-    assert.equal(lookup[blocked] & 0x7f, STORE.lookupStatus.unknown);
+    assert.equal(lookup[blocked] & 0x7f, STORE.lookupStatus.pending);
     const emptyRing = giRingIndex(0, [-2, -2, -2], N);
     assert.equal(rows[emptyRing * 8 + 3], GI_ROW_STATE.empty, "empty space is known empty without a slot");
     assert.equal(rows[emptyRing * 8 + 4], 0xffffffff);

@@ -283,7 +283,7 @@ fn sky(@builtin(global_invocation_id) id: vec3u) {
     return [0, 1, 2].map((i) => c0[i] * lx + c1[i] * ly + n[i] * lz);
   };
   const lum3 = (x, y, z) => 0.2126 * x + 0.7152 * y + 0.0722 * z;
-  const CLASS = { 1: "screenVoxel", 2: "screenSampled", 3: "screenBlack", 4: "worldVoxel", 5: "environmentMiss", 6: "environmentUnknown", 7: "worldUnknown", 8: "worldCoarse" };
+  const CLASS = { 1: "screenVoxel", 2: "screenSampled", 3: "screenBlack", 4: "worldVoxel", 5: "environmentMiss", 6: "worldCached" };
 
   /** Probes traced last frame whose normal passes `normalTest` and whose
    * position is inside `box`: per ray class count, energy and, for environment
@@ -343,7 +343,7 @@ fn sky(@builtin(global_invocation_id) id: vec3u) {
   }
 
   /** World gather of this frame, restricted to scheduled voxels inside `box`:
-   * ray status counts, energy, and miss/unknown rays pointing downward. */
+   * ray status counts, energy, and miss/exhausted rays pointing downward. */
   async function gatherLeak({ box }) {
     const world = owner()?.world;
     const lightingOwner = world?.lighting;
@@ -355,7 +355,7 @@ fn sky(@builtin(global_invocation_id) id: vec3u) {
     const bricks = new Uint32Array(await readBuffer(device, store.bricks, cap.bricksBytes));
     const signed = new Int32Array(bricks.buffer);
     const T = STORE.traceStatus;
-    const names = { [T.hit]: "hit", [T.miss]: "miss", [T.unknown]: "unknown" };
+    const names = { [T.hit]: "hit", [T.miss]: "miss", [T.exhausted]: "exhausted" };
     const out = { voxels: 0, rays: 0, status: {}, incidentMean: 0 };
     const items = Math.floor(work.length / (stride * 4));
     let incident = 0;

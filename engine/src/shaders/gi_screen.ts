@@ -1,4 +1,10 @@
-import { GI_WORLD_MARK_VISIBLE_WGSL, GI_WORLD_TRACE_WGSL, giWorldBindingsWgsl } from "./gi_trace.js";
+import {
+  GI_WORLD_CACHE_ACCUMULATE_WGSL,
+  GI_WORLD_CACHE_WGSL,
+  GI_WORLD_MARK_VISIBLE_WGSL,
+  GI_WORLD_TRACE_WGSL,
+  giWorldBindingsWgsl
+} from "./gi_trace.js";
 import { giWorldEnvironmentWgsl, GI_WORLD_LIGHTING_BINDINGS } from "./gi_world_lighting.js";
 
 /**
@@ -67,16 +73,19 @@ export const GI_SCREEN_RAY_CLASS = Object.freeze({
   screenSampled: 2,
   screenBlack: 3,
   worldVoxel: 4,
+  // Left the captured world (the sky); also a step-exhausted ray with neither a
+  // resolved cache entry nor a surface around its end point.
   environmentMiss: 5,
-  // Step budget exhausted with no surface around the end point: reads the sky.
-  environmentUnknown: 6,
-  // W7 P0-1: stopped by an unbuilt (or ring-collided) brick at every level tried.
-  // Not the sky: project replaces its radiance and leaves it out of the sky visibility.
-  worldUnknown: 7,
-  // W7 P0-1: stopped by an unbuilt brick, then hit a voxel one clipmap level coarser
-  // (radiance used like worldVoxel; diagnostics class).
-  worldCoarse: 8
+  // GI world V4: step budget exhausted; the brick radiance cache at the end point.
+  // rays[].w = 6 + 0.25 x the cache's sky visibility, which counts towards the
+  // probe's sky visibility. round(rays[].w) is the class of every ray.
+  worldCached: 6
 });
+
+/** Class of a rays[].w value (worldCached carries a sky fraction). */
+export function giScreenRayClass(w: number): number {
+  return Math.round(w);
+}
 
 export const GI_SCREEN_STAGES = Object.freeze([
   "probe_reproject",
@@ -161,7 +170,25 @@ fn saturate(v: f32) -> f32 {
 ${GI_WORLD_TRACE_WGSL}
 ${giWorldBindingsWgsl({ ...W.world, group: 1, writableVoxels: true })}
 ${GI_WORLD_MARK_VISIBLE_WGSL}
+${GI_WORLD_CACHE_WGSL}
+${GI_WORLD_CACHE_ACCUMULATE_WGSL}
 ${environment}
+
+fn gi_ray_class(w: f32) -> f32 {
+  return round(w);
+}
+
+// Sky share of a resolved ray for the probe's sky visibility.
+fn gi_ray_sky(w: f32) -> f32 {
+  let kind = gi_ray_class(w);
+  if (kind == ${GI_SCREEN_RAY_CLASS.environmentMiss}.0) {
+    return 1.0;
+  }
+  if (kind == ${GI_SCREEN_RAY_CLASS.worldCached}.0) {
+    return saturate((w - kind) * 4.0);
+  }
+  return 0.0;
+}
 
 struct GiScreenFrame {
   size: vec4u,             // internal width, height, probe columns, probe rows
@@ -180,7 +207,7 @@ struct GiScreenFrame {
 
 // sh[i].xyz SH9 radiance. w lanes: sh[0] accumulated traces (averaged in the
 // filtered copies), sh[1] cosine-weighted sky visibility of the probe hemisphere,
-// sh[2] unknown-brick ray share (diagnostics), sh[3] 1 for a thin-geometry probe
+// sh[2] share of rays read from the brick radiance cache (diagnostics), sh[3] 1 for a thin-geometry probe
 // (W8), sh[4] / sh[5] first and second moment of the trace luminance over the
 // history (W8). Far-filtered copy only: sh[6] / sh[7] the probe's current screen
 // position (internal pixels), sh[8] its own accumulated traces (W8).
@@ -220,7 +247,7 @@ var history: texture_2d<f32>;
 var output_texture: texture_storage_2d<rgba16float, write>;
 
 // Written by the temporal pass: r sky visibility for specular occlusion, g GI
-// reactivity for TAA, b packed unknown-brick ray share (3 bits, diagnostics) and
+// reactivity for TAA, b packed brick-cache ray share (3 bits, diagnostics) and
 // pixel history length (5 bits, W7 F3), a probe confidence (diagnostics).
 @group(0) @binding(${S.visibility})
 var visibility_texture: texture_storage_2d<rgba8unorm, write>;
@@ -1119,40 +1146,24 @@ fn world_resolve(@builtin(global_invocation_id) id: vec3u) {
     return;
   }
   let end = start + probe.direction * world.t;
-  if (world.status == GI_TRACE_UNKNOWN && world.steps >= gi_world.grid.z) {
-    // Step budget exhausted among surfaces: nearest surfaces, not the sky (W6);
-    // with no surface around the end point the ray still reads the sky.
+  if (world.status == GI_TRACE_EXHAUSTED) {
+    // Step budget exhausted among surfaces (W6: not the sky). GI world V4: the brick
+    // radiance cache at the end point, with its sky visibility; before any entry
+    // there is resolved (cold start), the nearest surfaces, then the sky.
+    let cached = gi_world_cache_sample(end, probe.direction);
+    if (cached.valid) {
+      gi_store_ray(id.x, cached.radiance, ${GI_SCREEN_RAY_CLASS.worldCached}.0 + 0.25 * cached.sky);
+      return;
+    }
     let nearest = gi_world_sample_outgoing(end, -probe.direction);
     if (nearest.a > 0.0) {
       gi_store_ray(id.x, nearest.rgb, ${GI_SCREEN_RAY_CLASS.screenSampled}.0);
       return;
     }
-    gi_store_ray(id.x, gi_environment(end, probe.direction), ${GI_SCREEN_RAY_CLASS.environmentUnknown}.0);
-    return;
   }
-  if (world.status == GI_TRACE_UNKNOWN) {
-    // W7 P0-1: an unbuilt (or ring-collided) brick is not the sky. While the camera
-    // moves, bricks entering the clipmap are built in bounded batches; reading the
-    // environment there lit corridors with sky (bright, blue) until the build caught
-    // up. Continue one level coarser, whose bricks are larger and built earlier.
-    if (world.level + 1u < gi_world.grid.x) {
-      let coarse = gi_world_trace_level(end, probe.direction, max(frame.forward.w - world.t, 0.0), seed, world.level + 1u);
-      if (coarse.status == GI_TRACE_HIT) {
-        gi_store_ray(id.x, gi_world_voxel_outgoing(coarse.voxel, probe.direction), ${GI_SCREEN_RAY_CLASS.worldCoarse}.0);
-        return;
-      }
-      if (coarse.status == GI_TRACE_MISS) {
-        gi_store_ray(id.x, gi_environment(end + probe.direction * coarse.t, probe.direction), ${GI_SCREEN_RAY_CLASS.environmentMiss}.0);
-        return;
-      }
-    }
-    // Still unknown: no radiance; project substitutes the mean of the known rays.
-    gi_store_ray(id.x, vec3f(0.0), ${GI_SCREEN_RAY_CLASS.worldUnknown}.0);
-    return;
-  }
-  // Miss leaves the captured world (unbuilt bricks only with the W6 dev switch).
-  gi_store_ray(id.x, gi_environment(end, probe.direction), select(${GI_SCREEN_RAY_CLASS.environmentMiss}.0,
-    ${GI_SCREEN_RAY_CLASS.environmentUnknown}.0, world.status == GI_TRACE_UNKNOWN));
+  // Miss: the ray left the captured world. A pending brick is no outcome (the trace
+  // goes on one level coarser), so an unbuilt corridor brick never reads the sky.
+  gi_store_ray(id.x, gi_environment(end, probe.direction), ${GI_SCREEN_RAY_CLASS.environmentMiss}.0);
 }
 
 @compute @workgroup_size(64)
@@ -1224,7 +1235,7 @@ fn gi_probe_reliability(probe: GiProbe) -> f32 {
 // point: the 3x3 tiles around where the point was in the previous view (W8: every
 // probe of a grid lies in the tile it projected into in that frame).
 // No prior when no probe matches (W7 P0-3: the world clipmap is not a prior; its
-// bricks entering with camera motion are themselves unconverged or unknown).
+// bricks entering with camera motion are themselves unconverged or pending).
 // sh[0].w of the result is the averaged trace count, sh[1].w its sky visibility,
 // sh[4].w / sh[5].w its luminance moments.
 const GI_PRIOR_TRACES: f32 = 2.0;
@@ -1300,13 +1311,12 @@ fn project(@builtin(global_invocation_id) id: vec3u) {
   surface.normal = setup.normal.xyz;
   surface.depth = setup.position.w;
   var valid = surface.valid;
-  var unknown = 0u;
+  var cached = 0u;
   for (var ray = 0u; ray < GI_RAYS; ray++) {
     let sample = rays[id.x * GI_RAYS + ray];
     valid = valid && sample.w > 0.0;
-    unknown += select(0u, 1u, sample.w == ${GI_SCREEN_RAY_CLASS.worldUnknown}.0);
+    cached += select(0u, 1u, gi_ray_class(sample.w) == ${GI_SCREEN_RAY_CLASS.worldCached}.0);
   }
-  valid = valid && unknown < GI_RAYS;
   let slot = tile.y * frame.size.z + tile.x;
   // W8: history is the kept probe (probe_reproject): the same surface point, traced
   // again. A new probe has no history; it takes the neighbours' prior.
@@ -1326,43 +1336,34 @@ fn project(@builtin(global_invocation_id) id: vec3u) {
     // Importance weights 1 / (36 pdf) (W6 S4b): the ray mean and every sum below are
     // estimators of hemisphere integrals with the trace's strata pdf.
     var mean = vec3f(0.0);
-    var known_sum = vec3f(0.0);
-    var known_weight = 0.0;
     for (var ray = 0u; ray < GI_RAYS; ray++) {
       let sample = rays[id.x * GI_RAYS + ray];
-      let w = gi_drawn_ray(id.x * GI_RAYS + ray).w;
-      mean += sample.xyz * w / f32(GI_RAYS);
-      if (sample.w != ${GI_SCREEN_RAY_CLASS.worldUnknown}.0) {
-        known_sum += sample.xyz * w;
-        known_weight += w;
-      }
+      mean += sample.xyz * gi_drawn_ray(id.x * GI_RAYS + ray).w / f32(GI_RAYS);
     }
-    // W7 P0-1: rays stopped by unbuilt bricks carry no radiance; they take the
-    // (self-normalised) mean of the known rays, like the mirrored lower hemisphere.
-    if (unknown > 0u) {
-      mean = known_sum / max(known_weight, 1e-6);
-    }
+    // GI world V4: every ray has an outcome (a pending brick is traced one level
+    // coarser), so no ray is replaced and every ray counts towards the visibility.
     var sky = 0.0;
     var cosine = 0.0;
     for (var ray = 0u; ray < GI_RAYS; ray++) {
       let sample = rays[id.x * GI_RAYS + ray];
-      let unknown_ray = sample.w == ${GI_SCREEN_RAY_CLASS.worldUnknown}.0;
       let drawn = gi_drawn_ray(id.x * GI_RAYS + ray);
-      let value = select(sample.xyz, mean, unknown_ray);
       let d = drawn.xyz;
       let up = sh_basis(d);
       let down = sh_basis(d - 2.0 * dot(d, n) * n);
       for (var i = 0u; i < 9u; i++) {
-        probe.sh[i] += vec4f((value * up[i] + mean * down[i]) * (TAU / f32(GI_RAYS) * drawn.w), 0.0);
+        probe.sh[i] += vec4f((sample.xyz * up[i] + mean * down[i]) * (TAU / f32(GI_RAYS) * drawn.w), 0.0);
       }
-      // Cosine-weighted visibility = sum(w cos v) / sum(w cos) over the known rays
-      // (W7 P0-1: an unbuilt brick is neither sky nor occluder).
-      let c = select(max(dot(d, n), 0.0) * drawn.w, 0.0, unknown_ray);
+      // Cosine-weighted visibility = sum(w cos v) / sum(w cos); a cached ray brings
+      // the sky visibility of its brick.
+      let c = max(dot(d, n), 0.0) * drawn.w;
       cosine += c;
-      sky += c * select(0.0, 1.0, sample.w == ${GI_SCREEN_RAY_CLASS.environmentMiss}.0 ||
-        sample.w == ${GI_SCREEN_RAY_CLASS.environmentUnknown}.0);
+      sky += c * gi_ray_sky(sample.w);
     }
     var visibility = sky / max(cosine, 1e-6);
+    // GI world V4: this trace (before any history) is a brick radiance cache sample
+    // at the probe: L1 SH (c00, c1 along x, y, z = basis 3, 1, 2) and its visibility.
+    gi_world_cache_add(surface.position,
+      array<vec3f, 4>(probe.sh[0].xyz, probe.sh[3].xyz, probe.sh[1].xyz, probe.sh[2].xyz), visibility);
     // W8: luminance of this trace's irradiance along the normal; its first two
     // moments over the history give the probe's own noise (temporal variance clip).
     let luminance = gi_screen_luminance(sh_irradiance(probe, n, 1.0));
@@ -1391,8 +1392,8 @@ fn project(@builtin(global_invocation_id) id: vec3u) {
     }
     probe.sh[0].w = count;
     probe.sh[1].w = visibility;
-    // Diagnostics (gi-unknown-rays): share of this trace's rays at unbuilt bricks.
-    probe.sh[2].w = f32(unknown) / f32(GI_RAYS);
+    // Diagnostics (gi-cached-rays): share of this trace's rays read from the brick cache.
+    probe.sh[2].w = f32(cached) / f32(GI_RAYS);
     // W8: thin-geometry probes keep their class while they are kept.
     let thin = kind == GI_SETUP_NEW_THIN || (kept && previous.sh[3].w > 0.5);
     probe.sh[3].w = select(0.0, 1.0, thin);
@@ -1402,7 +1403,7 @@ fn project(@builtin(global_invocation_id) id: vec3u) {
       atomicMax(&screen_work[gi_cache_claim(gi_probe_cache_slot(probe))], gi_cache_ticket(count, id.x));
     }
   } else if (kept) {
-    // W8: a kept probe whose trace failed this frame (every ray unknown) keeps its
+    // W8: a kept probe whose trace failed this frame (no resolved ray) keeps its
     // history rather than leaving the tile empty.
     probe = previous;
   }
@@ -1865,11 +1866,11 @@ const GI_PIXEL_HISTORY_MAX: f32 = 31.0;
 // replaced the history with the current noisy estimate while the camera moved).
 const GI_CLIP_SIGMA: f32 = 1.5;
 
-// Visibility b channel: 3 bits unknown-brick ray share (x3, diagnostics) above 5
+// Visibility b channel: 3 bits brick-cache ray share (x3, diagnostics) above 5
 // bits of pixel history length in frames (W7 F3).
-fn gi_pack_history(unknown_share: f32, frames: f32) -> f32 {
-  let unknown = round(saturate(unknown_share * 3.0) * 7.0);
-  return (unknown * 32.0 + min(frames, GI_PIXEL_HISTORY_MAX)) / 255.0;
+fn gi_pack_history(cached_share: f32, frames: f32) -> f32 {
+  let cached = round(saturate(cached_share * 3.0) * 7.0);
+  return (cached * 32.0 + min(frames, GI_PIXEL_HISTORY_MAX)) / 255.0;
 }
 
 fn gi_history_frames(packed: f32) -> f32 {
@@ -2021,10 +2022,10 @@ fn temporal(@builtin(global_invocation_id) id: vec3u) {
     let alpha_visibility = max(frame.previous_camera.w * mix(GI_FRESH_ALPHA_SCALE, 1.0, confidence), 1.0 / frames);
     visibility = mix(history_visibility / history_weight, visibility, alpha_visibility);
   }
-  // Diagnostics: unknown-brick ray share of the nearest probe (gi-unknown-rays).
+  // Diagnostics: brick-cache ray share of the nearest probe (gi-cached-rays).
   let probe_tile = clamp(pixel / i32(GI_PROBE_SPACING), vec2i(0), vec2i(frame.size.zw) - vec2i(1));
-  let unknown_share = probes[gi_probe_index(GI_PROBES_FAR, u32(probe_tile.y) * frame.size.z + u32(probe_tile.x))].sh[2].w;
-  textureStore(visibility_texture, texel, vec4f(saturate(visibility), reactive, gi_pack_history(unknown_share, frames), confidence));
+  let cached_share = probes[gi_probe_index(GI_PROBES_FAR, u32(probe_tile.y) * frame.size.z + u32(probe_tile.x))].sh[2].w;
+  textureStore(visibility_texture, texel, vec4f(saturate(visibility), reactive, gi_pack_history(cached_share, frames), confidence));
   if (history_weight > 0.0) {
     let previous = history_value / history_weight;
     if (supported) {

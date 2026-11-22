@@ -62,8 +62,10 @@ export function boxDistanceSquared(occupied) {
 
 /**
  * Write a synthetic built world directly into a GiVoxelWorld's buffers.
- * bricks: [{ level, coord:[x,y,z], status?: "surface"|"empty"|"unknown",
- *            voxels: [{ cell, albedo, coverage, emissive, normal, twoSided, faces, samples }] }]
+ * bricks: [{ level, coord:[x,y,z], status?: "surface"|"empty"|"pending",
+ *            voxels: [{ cell, albedo, coverage, emissive, normal, twoSided, faces, samples,
+ *                       plane? (signed offset of a planar voxel from the cell centre along
+ *                       its normal, in voxels; absent = box voxel) }] }]
  * Returns per-brick voxel index lists (same order as `voxels`).
  */
 export function writeSyntheticWorld(device, world, bricks, { serial = 0 } = {}) {
@@ -84,8 +86,8 @@ export function writeSyntheticWorld(device, world, bricks, { serial = 0 } = {}) 
     const status = brick.status ?? "surface";
     const voxels = [...(brick.voxels ?? [])].sort((a, b) => a.cell - b.cell);
     const statusWord =
-      status === "unknown"
-        ? STORE.lookupStatus.unknown
+      status === "pending"
+        ? STORE.lookupStatus.pending
         : status === "empty" || voxels.length === 0
           ? STORE.lookupStatus.empty
           : STORE.lookupStatus.surface | (slot << 8);
@@ -123,6 +125,9 @@ export function writeSyntheticWorld(device, world, bricks, { serial = 0 } = {}) 
       voxelWords[at + STORE.voxel.normal] = normalPack(voxel.normal ?? [0, 1, 0], voxel.twoSided, (voxel.coverage ?? 1) < 1);
       voxelWords[at + STORE.voxel.history] = voxel.samples ?? 0;
       voxelWords[at + STORE.voxel.updated] = serial;
+      if (voxel.plane !== undefined) {
+        voxelWords[at + STORE.voxel.shape] = STORE.shape.planar | Math.round((Math.max(-1, Math.min(1, voxel.plane)) + 1) * 127.5);
+      }
       (voxel.faces ?? []).forEach((face, i) => {
         voxelWords[at + STORE.voxel.faces + i] = rgb9e5Pack(face);
       });

@@ -66,7 +66,7 @@ export const RenderDebugView = {
   GiIndirectUsed: "gi-indirect-used",
   GiSkyIblDiffuse: "gi-sky-ibl-diffuse",
   GiHistoryReject: "gi-history-reject",
-  GiUnknownRays: "gi-unknown-rays",
+  GiCachedRays: "gi-cached-rays",
   GiProbeConfidence: "gi-probe-confidence"
 } as const;
 
@@ -315,8 +315,8 @@ export const RENDER_DEBUG_VIEW_OPTIONS: readonly RenderDebugViewStatus[] = [
     "无几何遮挡的天空 IBL 漫反射入射 × XeGTAO，与 GI · 漫反射 D 同单位，用来对比两套天空光"),
   descriptor(RenderDebugView.GiHistoryReject, "GI · 历史拒绝", "supported",
     "GI 屏幕 probe 本帧历史被拒绝的程度（红=重启），亦作为 TAA reactive 的来源"),
-  descriptor(RenderDebugView.GiUnknownRays, "GI · 未构建 brick 射线", "supported",
-    "红：最近 probe 的射线有多少落在还没构建好的世界 brick 上（1/3 即全红）；这些射线不再当作天空"),
+  descriptor(RenderDebugView.GiCachedRays, "GI · 读 brick 缓存的射线", "supported",
+    "红：最近 probe 的射线有多少因步数用完而读了世界 brick 辐射度缓存（1/3 即全红）"),
   descriptor(RenderDebugView.GiProbeConfidence, "GI · probe 置信度", "supported",
     "绿：probe 已累积满历史；橙到红：相机移动后刚重新开始的 probe（噪声大）")
 ] as const;
