@@ -127,9 +127,81 @@ GI P50 2.69 ms，整帧 GPU P95 19.5 ms；参考 arcade / atrium / gallery 1.63 
 
 - **arcade 实时录屏**（62 FPS，每帧 480×270 亮度、6×6 块）：只亮一帧的块（比前后帧都亮 15 以上）D 视图每帧 33.9 → 24.3，只暗一帧的 7.5 → 3.1；最终画面 46.7 → 42.3。剩下的集中在 alpha 镂空植被和阳光下扫过的细边缘。
 
+### 2.2f GI W8：整帧走动实测与逐 pass（2026-11-22）
+
+条件：提交 `56ff48d7`（GI W8），GTX 1650 Ti 4 GiB，驱动 581.42，Chrome 156 有头（`--force-high-performance-gpu --enable-webgpu-developer-features`，时间戳不量化，见「计时注意：Chrome 时间戳量化」），1920×1080、DPR 1、渲染比例 1.0，显示器 72 Hz，Sponza 默认预设（自动曝光）。GPU 一直在 P0、46–50 W，降频原因 `SW power cap`，频率 1.72–1.90 GHz。工具：会话内脚本 `.local/tmp/perf-run.mjs` / `perf-page.mjs`（未入库），一次加载；按真实时间每个 rAF 渲染一帧。原始数据在 `.local/audit/perf/2026-11-22T06-35-31.709Z/`（不打点）和 `…T06-45-45.759Z-gpu/`（打点与对照）。
+
+口径：
+- **实际 FPS** = `renderer.frame_count` 增量 ÷ 时长。rAF 一直在约 72 Hz，GPU 有 2 帧在途时 `render()` 直接返回，不出新帧（占 35–45%），所以 rAF 次数不是帧率。
+- **GPU 帧时间** = devtools 命令跨度（scope 227），每帧打点，每段 120 帧。和实际 FPS 互相对得上：21.6 ms ↔ 46.0 FPS，18.2 ms ↔ 53–56 FPS。打点开销：静止出帧 46.0 → 45.4 FPS，每帧另有约 0.8 ms 未归属（标记 pass、copy、clear）。
+- **长帧** = rAF 间隔 > 33 ms（不打点）。
+
+路径：中庭 / 回廊静止；回廊（一层）和上层走廊 1.4 m/s，视线摆动 ±30° / ±18°；中庭纵向往返 3 m/s（demo 默认速度），摆动 ±40°；中庭原地转身 90°/s。
+
+| 场景 | 实际 FPS | GPU 帧时间 P50 / P95（ms） | 长帧（12 s 内） | `render()` CPU P90（ms） | 主线程任务 / 帧（ms） | GPU 占用 |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| 中庭静止 | 46.0 | 21.60 / 22.14 | 0–1 | 2.8 | 3.0 | 94% |
+| 回廊静止 | 48.6 | — | 0 | 2.8 | 2.9 | 96% |
+| 回廊 1.4 m/s | 37.3 | 22.00 / 22.81 | 45 | 3.0 | 6.3 | 91% |
+| 上层走廊 1.4 m/s | 43.8 | — | 11 | 3.0 | 3.6 | 94% |
+| 中庭 3 m/s | 38.0（复测 37.4） | 23.28 / 24.26 | 23 | 3.1 | 4.7 | 92% |
+| 中庭转身 90°/s | 43.5 | 22.58 / 23.29 | 1 | 3.0 | 3.0 | 96% |
+| 关 GI：中庭静止 / 3 m/s | 56.0 / 53.3 | 静止未测；3 m/s 18.24 / 18.86 | 0 / 0 | — | — | 90% / 95% |
+| 渲染比例 0.5：中庭静止 / 3 m/s | 71.8（vsync 封顶）/ 58.8 | — | 0 / 18 | — | — | 72% |
+
+每帧 GPU 按子系统（打点均值，ms）：
+
+| 子系统 | 中庭静止 | 回廊 1.4 m/s | 中庭 3 m/s | 转身 | 关 GI 3 m/s |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| NativeSurface（193） | 6.65 | 6.43 | 6.51 | 6.47 | 6.05 |
+| GI 屏幕（不含 world resolve） | 2.69 | 2.48 | 2.65 | 2.62 | — |
+| GI 屏幕 world resolve（242） | 1.44 | 0.91 | 1.58（P95 2.28） | 1.59 | — |
+| GI 世界（228–231） | 0.32 | 0.30 | 0.33 | 0.32 | — |
+| 几何 / 可见性 / HZB / 最近深度 | 2.00 | 2.15 | 2.17 | 2.13 | 2.19 |
+| SSSR（184、185） | 2.15 | 2.19 | 2.12 | 2.13 | 2.18 |
+| XeGTAO | 1.85 | 1.82 | 1.82 | 1.83 | 1.83 |
+| 方向光 position-only resolve（299） | 1.35 | 1.21 | 1.27 | 1.21 | 1.28 |
+| NativeExecutionBins（186） | 0.34 | 1.25 | 1.26 | 1.28 | 1.26 |
+| NativeTaa reconstruct（304） | 1.16 | 1.09 | 1.12 | 1.12 | 1.13 |
+| VSM（全部） | 0.10 | 0.60 | 0.88 | 0.38 | 0.74 |
+| Present / 环境 resolve / 曝光 / VT 反馈 | 0.72 | 0.70 | 0.70 | 0.71 | 0.70 |
+| 未归属 | 0.80 | 0.82 | 0.83 | 0.77 | 0.81 |
+| **命令跨度 P50** | **21.60** | **22.00** | **23.28** | **22.58** | **18.24** |
+
+GI 逐 pass（中庭 3 m/s，均值 ms）：world resolve 1.58，reconstruct 0.81，march 0.35，project 0.27，denoise near / far 0.25 / 0.25，temporal 0.25，hit resolve 0.24，world gather 0.23，filter near / far 0.07 / 0.07，probe reproject 0.066，world schedule / publish / direct 0.041 / 0.035 / 0.025，probe setup 0.035，cache store 0.007。合计 4.57 ms，与开 / 关 GI 的整帧差 5.04 ms 一致：其余 0.47 ms 是 NativeSurface 读取 GI。
+
+走动卡顿：
+- 回廊 1.4 m/s 的 45 个长帧（41.6 / 55.5 ms，即 3 / 4 个 vsync），每一个都与一次 GI 世界快照整份重建落在同一帧。
+- 重建由 `GiRenderer.pump → GiWorld.prepare → GiBrickPoolSnapshot.create` 发起，每次写 `world keys and bounds` 552,960 B、`source and coverage catalog` 152,400 B、`toroidal bucket ranges` 69,120 B。回廊 6 s 里共 23 次，相当于每走约 0.37 m 一次；这些帧里 `render()` 只用 0–2.5 ms。
+- CPU profile（中庭 3 m/s，8 s，250 µs 采样）里，JS 自身耗时最高的几项都在这条路径上：`geometryQueryDomain` 0.69 ms/帧、`GiWorldDemand.capture` 0.29、`GiBrickPoolSnapshot.create` 0.26、`geometryQueryDirectorySegments` 0.17。
+- 同一会话里 JS 堆从 172 MB 涨到 418 MB。
+- 关 GI 时长帧为 0。为什么每次 pump 都整份重建还没定位（demand 版本、几何签名、材质版本三者中哪一项变了）。
+
+场景与驻留（同一会话末尾）：
+- 源资产：262,267 个三角形（MASK 34,940），103 个 primitive，25 个材质，69 张纹理（68 张 1024²）。
+- 运行时：103 个实例，4,710 个 cluster，345 个常驻 cluster 页，几何 13.0 + 元数据 35.0 MB。
+- VT：常驻 3,809 / 5,418 页（79 MB），物理池分配 239 MB。
+- GI：世界 25.1 + 屏幕 42.2 MB。
+- 引擎显存账本 live 687 MB（峰值 716）。
+- 稳态每帧 1 次 submit，约 51 次 `writeBuffer`、约 9 KB。
+
 ### 2.3 计时注意：trace 对 WGSL 写法敏感（2026-11-20，W6 S3）
 
 同一机器、同一 Chrome 156，Sponza trace 的 mode 0（生产语义）：原写法 3.89 / 3.80 ms，只多一个诊断分支的写法 1.65 / 1.67 ms（各两次运行）。射线去向一致，其他 pass 差异 ≤ 0.03 ms，不走屏幕段的 `0:200` 两版都是 0.65 ms。所以 S0 的分段计时（"屏幕段 1.70 ms、只有世界段 0.66 ms、串起来 3.67 ms"）描述的是一次编译产物，不是算法成本。见 [GI W6 施工日志](../workstreams/gi-w6-log.md)「S3 实验」。
+
+### 2.3b 计时注意：Chrome 时间戳量化（2026-11-22）
+
+- **量化粒度**：Chrome 默认把 WebGPU 时间戳量化到约 65.5 µs 一格（2^16 ns）。开启 WebGPU Developer Features（`--enable-webgpu-developer-features`，或 `chrome://flags/#enable-webgpu-developer-features`）后不量化。
+- **没开这个开关的 lab**：`lab-host`（`closure.mjs`、会话内走动脚本）、`architecture-reconstruction` 和 `gpu-oracle`。
+- **已确认被量化的数据**：闭合 `w7-abc` 的逐 pass 值全是 0.065536 ms 的整数倍，例如 world direct P50 0、probe setup 0、reconstruct 0.393216。
+- **可信度**：
+  - 本页 2.2f 之前的逐 pass 数字，0.3 ms 以下的单个 pass 不可信。
+  - 多个 pass 相加（「GI 合计」等）误差可达 ±0.5 ms。
+  - 整帧命令跨度只差一格，可以继续用。
+- **2.2f 的核验**：开启开关后确认没有量化，依据是这些值都不是 0.065536 ms 的整数倍：
+  - cache store 的 P95 为 0.011 ms，比一格还小。
+  - 命令跨度 P50 21.604 ms，等于 329.65 格。
+- **规则**：比较逐 pass 计时时，两边都要开这个开关。
 
 ### 2.4 W5 切换时的整帧（不含 W6 的改动，W6 前代码）
 
