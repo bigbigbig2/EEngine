@@ -29,7 +29,7 @@ try {
     }
   });
   await page.setViewportSize({ width: 1920, height: 1080 });
-  await page.goto("http://127.0.0.1:5174/integrated/bistro-texture-compression/?mode=cooked&devtools=1");
+  await page.goto("http://127.0.0.1:5174/integrated/bistro-texture-compression/?mode=cooked&devtools=1&gi=0&renderScale=1&exposure=fixed");
   await page.waitForFunction(
     () =>
       window.rendererDevTools?.report().load.fullQualityMs != null ||

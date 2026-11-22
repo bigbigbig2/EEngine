@@ -1,5 +1,6 @@
 import { diagnosticChoices } from "../../shared/example-control-choices.ts";
 import { control } from "../../shared/example-control-definitions.ts";
+import { exposurePanelControls } from "../../shared/auto-exposure.ts";
 
 export const PANEL = {
   title: "Bistro Exterior",
@@ -92,10 +93,11 @@ export const PANEL = {
       expanded: false,
       controls: [
         control("sun-calendar"),
-        control("sun-day"),
-        control("sun-time"),
-        control("sun-latitude"),
-        control("sun-longitude"),
+        // Bistro default: day 100 (early April), 13:00, 35° N, 0° E.
+        control("sun-day", { value: 100 }),
+        control("sun-time", { value: 13 }),
+        control("sun-latitude", { value: 35 }),
+        control("sun-longitude", { value: 0 }),
         control("sun"),
         control("sky"),
         control("lighting-contribution"),
@@ -103,18 +105,26 @@ export const PANEL = {
       ]
     },
     {
-      title: "Exposure",
+      title: "GI",
       expanded: false,
       controls: [
-        control("exposure-mode"),
-        control("fixed-exposure"),
-        control("apply-exposure"),
-        control("exposure-low"),
-        control("exposure-high"),
-        control("exposure-headroom"),
-        control("read-exposure"),
-        control("reset-exposure")
+        { key: "gi", label: "GI", kind: "boolean", value: true },
+        {
+          key: "gi-profile",
+          label: "GI profile",
+          kind: "select",
+          choices: [
+            { value: "performance", label: "Performance (half-resolution D)" },
+            { value: "quality", label: "Quality (comparison only)" }
+          ],
+          value: "performance"
+        }
       ]
+    },
+    {
+      title: "Exposure",
+      expanded: false,
+      controls: exposurePanelControls()
     },
     {
       title: "Camera / controls",

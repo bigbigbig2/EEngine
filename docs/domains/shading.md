@@ -41,7 +41,7 @@ verifies:
 
 ## GI 方案 S
 
-- **公开设置**：`globalIllumination: { enabled, profile: "performance" | "quality" }`（`GlobalIlluminationSettings.ts`，`Renderer.setGlobalIlluminationSettings`），不保留 `surfelGi` 别名。Sponza / Dungeon 示例默认开启性能档；Bistro 示例默认关闭，`?gi=1` / `?gi=quality` 开启。
+- **公开设置**：`globalIllumination: { enabled, profile: "performance" | "quality" }`（`GlobalIlluminationSettings.ts`，`Renderer.setGlobalIlluminationSettings`），不保留 `surfelGi` 别名。Sponza / Dungeon / Bistro 示例默认开启性能档；Bistro 用 `?gi=0` 关闭、`?gi=quality` 切到对比档，Bistro 的验证脚本固定传 `gi=0`，与历史基线一致。
 - **Owner 链**：`RendererCore` → `GiRenderer`（每个 World 一个）→ 世界端 `GiWorld` / `GiVoxelWorld` / `GiWorldLighting`（每帧 4 pass）+ 每个 View 一个 `GiScreen`（每帧 11 pass）→ FrameProgram `indirect-diffuse` → `NativeSurface` Final Pixel 读取一次。`NearestDepthPyramid`（r32float，mip 1..6）由 GI 屏幕追踪和 SSSR 共用。
 - **每帧固定 15 个 dispatch**（世界 4 + 屏幕 11），与材质数、光源数无关（`gi-v3-screen` 断言）。DevTools scope：228–231 世界 schedule / direct / gather / publish；屏幕追踪 241 probe setup、232 screen march、242 world resolve、243 hit resolve；233–237 project / filter near / filter far / reconstruct / temporal；239–240 denoise near / far；238 NearestDepth。
 - **光照事件**（W6 S6）：`GiRenderer` 每帧比较太阳方向（> 5°）、太阳亮度（> 20%）和光源 / 环境 epoch；触发后 32 帧内屏幕 probe 历史上限从 8 降到 2、D 时域混合 ≥ 0.5，60 帧内世界体素混合下限 0.5。

@@ -47,6 +47,18 @@ readbacks and captures remain explicit. See [shared panel](../../shared/debug-pa
 VSM, XeGTAO, SSSR, FSR3 Native AA, camera jitter, HZB and cone culling start
 enabled; Bloom and profiling remain opt-in. Bistro keeps its first-person controls.
 
+Defaults shared with Sponza (2026-11-22):
+- 0.75 internal resolution with FSR3 and jitter; textures pick the mip of the
+  output pixel. `?renderScale=1` starts native with TAA; any value in (0, 1] works.
+- Scheme S GI, performance profile; `?gi=0` turns it off, `?gi=quality` selects the
+  comparison profile. The GI section of the panel toggles both live.
+- Eye adaptation (auto exposure) with the shared Sponza tuning
+  (`examples/shared/auto-exposure.ts`, not re-measured for Bistro). Metering fields
+  apply live; mode and fixed exposure reload. `?performanceCapture=1` or
+  `?fixedExposure=` keeps fixed exposure; `?exposure=auto|fixed` overrides.
+- The validation scripts that open Bistro pass `gi=0&renderScale=1` (and fixed
+  exposure), so their baselines are unchanged.
+
 Live controls use existing Renderer/FirstPersonControls APIs: render scale, jitter,
 LOD SSE, sun/sky intensity, camera FOV, movement speed and look sensitivity.
 Disabling FSR3 restores scale 1 and disables jitter, preserving the production
@@ -66,7 +78,7 @@ the shared Kitchen preset (Balanced, variance 0.0016, perceptual roughness cutof
 VSM uses the shared preset (Stable PCF / Castano 9-tap, coverage 0.25,
 transition 0.11, depth/angular bias 8 / 0.45 texels, dirty-page budget 64).
 The stored radius is 1.5 texels but is inactive for Stable PCF. Initial sun/calendar, sky energy,
-fixed exposure 5 and render scale 1 match Dungeon as well.
+fixed exposure 5 and render scale 1 matched Dungeon (before the 2026-11-22 defaults above).
 
 SSSR and VSM controllers are shared in `examples/shared/`, not independent copies.
 All 13 reflection diagnostic views and shortcuts synchronize with Display;

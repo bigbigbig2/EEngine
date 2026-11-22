@@ -44,6 +44,7 @@ import { setupAoControls } from "../../shared/ao-controls.ts";
 import { setupSssrControls } from "../../shared/sssr-controls.ts";
 import { SSSR_KITCHEN_PRESET } from "../../shared/sssr-preset.ts";
 import { AO_DEMO_PRESET } from "../../shared/ao-preset.ts";
+import { demoExposureFromQuery, setupExposureControls } from "../../shared/auto-exposure.ts";
 import {
   calendarSunDirection,
   formatSunDay,
@@ -60,13 +61,24 @@ const ui = new ExampleControls(PANEL);
 
 const MiB = 1024 ** 2;
 const query = new URLSearchParams(location.search);
-/** Bistro keeps GI off by default (baseline continuity); `?gi=1` opts into
- * scheme S GI (performance), `?gi=quality` the comparison profile. */
+/** Scheme S GI (performance) on by default, as in Sponza; `?gi=0` turns it off
+ * (the validation labs pass it so their GI-off baselines stay comparable),
+ * `?gi=quality` selects the comparison profile. */
 const initialGi = globalIlluminationSettings(
-  query.get("gi") === "1" || query.get("gi") === "quality"
-    ? { enabled: true, profile: query.get("gi") === "quality" ? "quality" : "performance" }
-    : { enabled: false }
+  query.get("gi") === "0"
+    ? { enabled: false }
+    : { enabled: true, profile: query.get("gi") === "quality" ? "quality" : "performance" }
 );
+/** Default 0.75 internal scale with FSR3 + jitter, as in Sponza; `?renderScale=1`
+ * starts native with TAA. */
+const BISTRO_DEFAULT_RENDER_SCALE = 0.75;
+const RENDER_SCALE = ((): number => {
+  const value = query.get("renderScale");
+  if (value === null) return BISTRO_DEFAULT_RENDER_SCALE;
+  const scale = Number(value);
+  if (!(scale > 0 && scale <= 1)) throw new RangeError("renderScale must be in (0, 1]");
+  return scale;
+})();
 const fixture = query.get("fixture") === "1";
 const cookedMode = query.get("mode") !== "raw";
 const requestedGeometryMiB = Number(query.get("geometryMiB") ?? (fixture ? 128 : 1536));
@@ -74,17 +86,12 @@ const geometryCapacityBytes =
   Number.isSafeInteger(requestedGeometryMiB) && requestedGeometryMiB >= 128 && requestedGeometryMiB <= 2048
     ? requestedGeometryMiB * MiB
     : (fixture ? 128 : 1536) * MiB;
-const autoExposure = query.get("exposure") === "auto";
-const requestedExposure = Number(query.get("fixedExposure") ?? 5);
-const fixedExposure =
-  Number.isFinite(requestedExposure) && requestedExposure > 0 && requestedExposure <= 64
-    ? requestedExposure
-    : 5;
-const exposureSettings = {
-  lowPercentile: Number(query.get("exposureLow") ?? 0.6),
-  highPercentile: Number(query.get("exposureHigh") ?? 0.95),
-  highlightHeadroom: Number(query.get("exposureHeadroom") ?? 2)
-};
+// Eye adaptation by default (shared Sponza tuning, not re-measured for Bistro);
+// ?performanceCapture / ?fixedExposure keep the fixed exposure, ?exposure= overrides.
+const exposureConfig = demoExposureFromQuery(query);
+const autoExposure = exposureConfig.autoExposure;
+const fixedExposure = exposureConfig.fixedExposure;
+const exposureSettings = exposureConfig.settings;
 let exposureDiagnostic: ExposureDiagnostics | null = null;
 let sunDirection: readonly [number, number, number] = [0.39036003, 0.8922514, 0.22306285];
 const sunIrradiance = [1.474, 1.8504, 1.91198] as const;
@@ -826,7 +833,7 @@ async function start(): Promise<void> {
     fixedExposure,
     exposure: exposureSettings,
     globalIllumination: initialGi,
-    renderScale: 1
+    renderScale: RENDER_SCALE
   });
   await loader.initialize(renderer, { context });
   if (closing) return;
@@ -1049,7 +1056,7 @@ async function start(): Promise<void> {
     camera,
     controls: () => controls,
     canvas,
-    modules: ["vsm", "ao", "sssr"],
+    modules: ["vsm", "ao", "sssr", "gi"],
     physicalSky: true,
     nativeBaseline: false,
     resetCamera: frameTavernFront,
@@ -1280,11 +1287,30 @@ function diagnosticControlsDisabled(disabled: boolean): void {
 diagnosticControlsDisabled(true);
 // FirstPersonControls listens globally; focused sidebar inputs own their keys.
 
-ui.set("exposure-mode", autoExposure ? "auto" : "fixed");
-ui.set("fixed-exposure", String(fixedExposure));
-ui.set("exposure-low", String(exposureSettings.lowPercentile * 100));
-ui.set("exposure-high", String(exposureSettings.highPercentile * 100));
-ui.set("exposure-headroom", String(exposureSettings.highlightHeadroom));
+setupExposureControls(ui, {
+  config: exposureConfig,
+  renderer: () => renderer,
+  release: () => release(),
+  onError: (error) => failCleanup(error)
+});
+ui.set("gi", initialGi.enabled);
+ui.set("gi-profile", initialGi.profile);
+ui.onChange("gi", () => {
+  if (!renderer) return;
+  renderer.setGlobalIlluminationSettings({ enabled: ui.flag("gi") });
+  resetFrameSamples();
+});
+ui.onChange("gi-profile", () => {
+  if (!renderer) return;
+  renderer.setGlobalIlluminationSettings({ profile: ui.value("gi-profile") as typeof initialGi.profile });
+  resetFrameSamples();
+});
+if (RENDER_SCALE < 1) {
+  ui.set("fsr3", true);
+  ui.set("jitter", true);
+  ui.set("render-scale", String(RENDER_SCALE));
+  ui.text("render-scale-value", `${Math.round(RENDER_SCALE * 100)}%`);
+}
 function applyLightingDiagnostic(): void {
   scene.physical_environment.setLightingDiagnostic(
     ui.value("lighting-contribution") as PhysicalLightingDiagnostic,
@@ -1537,24 +1563,6 @@ ui.onChange("pause", () => {
 document.addEventListener("visibilitychange", resetFrameSamples);
 ui.onAction("step", () => {
   if (paused) stepFrames++;
-});
-ui.onAction("apply-exposure", () => {
-  if (!ui.validate("fixed-exposure")) {
-    ui.validate("fixed-exposure");
-    return;
-  }
-  const url = new URL(location.href);
-  url.searchParams.set("exposure", ui.value("exposure-mode"));
-  if (!["exposure-low", "exposure-high", "exposure-headroom"].every((key) => ui.validate(key))) return;
-  if (ui.number("exposure-low") >= ui.number("exposure-high"))
-    throw new RangeError("Low percentile must be below high percentile");
-  url.searchParams.set("fixedExposure", ui.value("fixed-exposure"));
-  url.searchParams.set("exposureLow", String(Number(ui.value("exposure-low")) / 100));
-  url.searchParams.set("exposureHigh", String(Number(ui.value("exposure-high")) / 100));
-  url.searchParams.set("exposureHeadroom", ui.value("exposure-headroom"));
-  void release()
-    .then(() => location.assign(url.href))
-    .catch(failCleanup);
 });
 ui.onAction("release", () => {
   void release().catch(failCleanup);
