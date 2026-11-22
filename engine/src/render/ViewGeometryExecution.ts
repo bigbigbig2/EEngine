@@ -50,7 +50,7 @@ import {
 import { viewGeometrySelectionWgsl } from "../shaders/view_geometry_selection.js";
 import { viewGeometryPacketWgsl } from "../shaders/view_geometry_packet.js";
 import { VIEW_GEOMETRY_INSTANCES_WGSL } from "../shaders/view_geometry_instances.js";
-import { VIEW_GEOMETRY_WINDOW_WGSL } from "../shaders/view_geometry_window.js";
+import { VIEW_GEOMETRY_WINDOW_ARGUMENT_OFFSET, VIEW_GEOMETRY_WINDOW_WGSL } from "../shaders/view_geometry_window.js";
 import { nativePacketVisibilityShader } from "../shaders/native_packet_visibility.js";
 import { GEOMETRY_PAGE_DEMAND_MAX_RECORD_CAPACITY_V1 } from "../gpu/GeometryPageDemandAbiV1.js";
 import { beginNativeComputePass, beginNativeRenderPass } from "../devtools/NativeScopes.js";
@@ -174,8 +174,14 @@ function pipelinePack(graphics: GraphicsContext): PipelinePack {
     return compute(`Geometry/${entry}`, selectionModule, entry, layouts);
   });
   const windowModule = device.createShaderModule({ code: VIEW_GEOMETRY_WINDOW_WGSL });
-  const window = ["publish_window", "finish_window"].map((entry) =>
-    compute(`Geometry/${entry}`, windowModule, entry, [windowLayout])
+  // [0] indirect copy, [1] final commit, [2] commit + header + copy arguments.
+  const window = ["publish_window", "finish_window", "prepare_window"].map((entry) =>
+    compute(
+      `Geometry/${entry}`,
+      windowModule,
+      entry,
+      entry === "prepare_window" ? [windowLayout, dispatchLayout] : [windowLayout]
+    )
   );
   const packet = [
     "prepare_packet_dispatch",
@@ -545,7 +551,7 @@ export class ViewGeometryExecution {
       // scratch. Its indirect consumer layouts also exclude writable args.
       this.#dispatchArguments = buffer(
         "View geometry ordered dispatch arguments",
-        48,
+        VIEW_GEOMETRY_WINDOW_ARGUMENT_OFFSET + 16,
         GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST | GPUBufferUsage.INDIRECT
       );
       this.#dispatchGroup = device.createBindGroup({
@@ -1418,13 +1424,7 @@ export class ViewGeometryExecution {
       }
       for (let window = 0; window < windows; window++) {
         pass = beginNativeComputePass(encoder, 246, { label: "Geometry/publish compact ref window" });
-        pass.setBindGroup(0, this.#windowGroups[window]!);
-        if (window !== 0) {
-          pass.setPipeline(this.#pack.window[1]!.requirePrepared());
-          pass.dispatchWorkgroups(1);
-        }
-        pass.setPipeline(this.#pack.window[0]!.requirePrepared());
-        pass.dispatchWorkgroups(Math.min(16, Math.ceil(this.capacity.refs / 64)));
+        this.encodeWindow(pass, window);
         pass.end();
         consume(first, window, windows);
         first = false;
@@ -1474,17 +1474,23 @@ export class ViewGeometryExecution {
     }
   }
 
+  /** Commit the previous window and publish this one. The copy is sized on the
+   * GPU from the actual selected count, so windows past it dispatch nothing;
+   * the CPU still encodes every certified window and never drops one. */
+  private encodeWindow(pass: GPUComputePassEncoder, window: number): void {
+    pass.setBindGroup(0, this.#windowGroups[window]!);
+    pass.setBindGroup(1, this.#dispatchGroup);
+    pass.setPipeline(this.#pack.window[2]!.requirePrepared());
+    pass.dispatchWorkgroups(1);
+    pass.setPipeline(this.#pack.window[0]!.requirePrepared());
+    pass.dispatchWorkgroupsIndirect(this.#dispatchArguments, VIEW_GEOMETRY_WINDOW_ARGUMENT_OFFSET);
+  }
+
   private encodePacket(encoder: GPUCommandEncoder, window?: number, windows?: number): void {
     const pipelines = this.#pack.packet;
     const pass = beginNativeComputePass(encoder, 249, { label: "Geometry/ordered indexed packet" });
     if (!this.#directRefs && window !== undefined) {
-      pass.setBindGroup(0, this.#windowGroups[window]!);
-      if (window !== 0) {
-        pass.setPipeline(this.#pack.window[1]!.requirePrepared());
-        pass.dispatchWorkgroups(1);
-      }
-      pass.setPipeline(this.#pack.window[0]!.requirePrepared());
-      pass.dispatchWorkgroups(Math.min(16, Math.ceil(this.capacity.refs / 64)));
+      this.encodeWindow(pass, window);
     }
     pass.setPipeline(pipelines[0]!.requirePrepared());
     pass.setBindGroup(0, this.#packetGroup);
