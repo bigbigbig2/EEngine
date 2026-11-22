@@ -36,6 +36,11 @@ import { importImageTexture, type ImageTextureImportTask } from "../ImageTexture
 import { planReleaseStartup, type ReleaseStartupTask, type ReleaseStartupIndex, type ReleaseStartupResult } from "../../ReleaseStartup.js";
 import { imageTextureHash } from "../../ImageTextureProduct.js";
 
+// Registrations arrive with shared columns (review 10.20); results that alias
+// them are posted by sharing, so shared buffers never enter a transfer list.
+const isSharedBuffer = (buffer: ArrayBufferLike): boolean =>
+  typeof SharedArrayBuffer === "function" && buffer instanceof SharedArrayBuffer;
+
 const scope = self as unknown as {
   onmessage: (
     event: MessageEvent<
@@ -286,7 +291,9 @@ async function prepareBatch(batch: CookedGeometryBatch, staged: StagedInputs): P
         derivedImports,
       },
     },
-    [...transfer],
+    // A result may alias shared registration columns (review 10.20): shared
+    // memory is posted by sharing, never transferred.
+    [...transfer].filter((buffer) => !isSharedBuffer(buffer)),
   );
 }
 

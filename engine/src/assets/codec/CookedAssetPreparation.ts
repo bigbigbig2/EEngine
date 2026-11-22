@@ -42,6 +42,7 @@ import {
   releasePreparedPage,
 } from "../geometry-product/GeometryProductResidentAttributes.js";
 import { CookedAssetCredit } from "./CookedAssetCredit.js";
+import { SharedGeometryRegistrations } from "./SharedGeometryRegistrations.js";
 import {
   IMAGE_TEXTURE_LIMITS,
   checkedImageHash,
@@ -192,6 +193,8 @@ export class CookedAssetPreparation {
   readonly #pool: AssetWorkerPool;
   readonly #geometryRetryCounts = new WeakMap<GeometryFrontierEntry, number>();
   #geometryRetries = 0;
+  /** One shared copy per Product registration value, posted to every Worker. */
+  readonly #sharedRegistrations = new SharedGeometryRegistrations<object, object>(256 * MiB);
   readonly #decoderReservedBytes: number;
   readonly #credit: CookedAssetCredit;
   // Separate IO admission from Worker and byte capacity. A smaller Worker
@@ -1345,13 +1348,13 @@ export class CookedAssetPreparation {
     const encodedCopies = stagedRead ? 2 : 3;
     // Admit the entire result domain atomically. Partial ready reservations can
     // otherwise deadlock two bootstrap batches waiting on each other's tails.
-    const registrationBytes = Object.values(registration.descriptor).reduce<number>(
-      (sum, part) => sum + (ArrayBuffer.isView(part) ? part.byteLength : 0),
+    // Shared registration columns are not copied per Worker (review 10.20).
+    const registrationBytes =
+      this.#workerColumnBytes(registration.descriptor) +
       4096 +
-        registration.pages.length * 512 +
-        registration.groups.length * 128 +
-        registration.formats.length * 128,
-    );
+      registration.pages.length * 512 +
+      registration.groups.length * 128 +
+      registration.formats.length * 128;
     const release = await this.#credit.acquire(
       {
         total: fetchedBound * encodedCopies + decodedBytes * 3 + registrationBytes * Math.min(4, spans.length),
@@ -1537,11 +1540,14 @@ export class CookedAssetPreparation {
   ): Promise<CookedAssetResult> {
     return new Promise((resolve, reject) => {
       const value = registration?.value as CookedGeometryRegistration | undefined;
+      // A Worker maps shared registration columns instead of copying them, so
+      // they cost the registering Worker no memory (review 10.20).
       const metadataBytes = value
-        ? Object.values(value.descriptor).reduce<number>(
-            (sum, part) => sum + (ArrayBuffer.isView(part) ? part.byteLength : 0),
-            4096 + value.pages.length * 512 + value.groups.length * 128 + value.formats.length * 128,
-          )
+        ? this.#workerColumnBytes(value.descriptor) +
+          4096 +
+          value.pages.length * 512 +
+          value.groups.length * 128 +
+          value.formats.length * 128
         : 0;
       this.#geometryFrontier.push({
         task,
@@ -1883,6 +1889,11 @@ export class CookedAssetPreparation {
     return true;
   }
 
+  /** Column bytes a Worker registration copies: none when they are shared. */
+  #workerColumnBytes(descriptor: GeometryProductDescriptorV1): number {
+    return this.#sharedRegistrations.shared ? 0 : descriptorColumnBytes(descriptor);
+  }
+
   async #runGeometryBatch(
     batch: readonly GeometryFrontierEntry[],
     batchItems: readonly (readonly { item: GeometryFrontierItem; envelope: GeometryEnvelope }[])[],
@@ -1969,13 +1980,13 @@ export class CookedAssetPreparation {
                   {
                     key,
                     bytes,
-                    value: {
+                    value: this.#sharedRegistrations.get(value, () => ({
                       descriptor: value.descriptor,
                       url: value.url,
                       init: value.init,
                       verifyPageSha256: value.verifyPageSha256,
                       derived: forwardedIndices(value.descriptor),
-                    },
+                    })),
                   },
                 ] as const,
               ];
@@ -2139,6 +2150,16 @@ const GEOMETRY_SIBLING_RETRIES = 3;
 
 function isAbortError(error: unknown): boolean {
   return (error as { name?: unknown } | null)?.name === "AbortError";
+}
+
+function descriptorColumnBytes(descriptor: GeometryProductDescriptorV1): number {
+  let bytes = 0;
+  for (const part of Object.values(descriptor)) {
+    if (ArrayBuffer.isView(part)) {
+      bytes += part.byteLength;
+    }
+  }
+  return bytes;
 }
 
 function forwardedIndices(descriptor: GeometryProductDescriptorV1): GeometryForwardedIndices | undefined {
