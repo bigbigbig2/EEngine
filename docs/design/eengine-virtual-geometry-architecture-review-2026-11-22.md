@@ -428,3 +428,22 @@ B 的方案改为“让空窗口几乎不花时间”，不改认证契约：
 - **错误**：批次失败时等待对应 envelope 的回执，用原始 IO 错误拒绝，与内联路径一致；成功路径不等待回执。
 - **保留的内联路径**：启动阶段的 range reader（`AssetRangeScheduler` 持有计划和缓存，只在主线程有）和没有 range IO Worker 的环境（Node 测试）仍随批次携带字节。几何协议 16 → 17。
 - **验证**：`range-io-staging` 单测（提前认领、释放后认领、失败与越界、断开、取消不终止 Worker）；`cooked-asset-worker` 契约测试新增一条：真实 Worker realm 经真实 MessagePort 认领，页字节与内联路径逐字节相同，提前取消、读取中取消和重试后所有暂存 envelope 都已释放。`test:node` 无新增失败（`native-material-bindings`、`native-visibility` 两条是已知失败，清单里记录的是另一个检出路径），`check:quick` 通过。浏览器里两个真实 Worker 之间的路径只有加载真实 release 才会走到，留到闭合。
+
+### 10.13 D3 第一步与 D2 / D3 / C 的剩余实施清单
+
+**D3 第一步（本提交）：暂存读取的额度按实际副本数预留。** `readGeometry` 原来按“拉取 ×3 + 解码 ×3”预留 `total`（第七轮测得在读任务占额度 352 MiB 中约 210 MiB，满速段约 14 个读取在等额度）。×3 对应内联路径同时存在的三份编码字节：主线程的 envelope、主线程切片、Worker 副本。暂存读取只剩 IO Worker 的 envelope 和 cooked Worker 认领的切片，改为 ×2；内联路径不变。
+
+**D2 共享暂存（未做）。** 解码结果（`GeometryPageProductV1`：几何字节、query 字节、常驻属性的 draw rows / topology / groupFirstCluster / groupBounds / refineEdges）现在由 cooked Worker 转移回主线程。要改的地方：
+1. `CookedAssetPreparation` 持有一个 SharedArrayBuffer 环形区，容量取 `ready` 额度（192 MiB），按页分配连续区段；分配与回收在主线程，Worker 只写入。
+2. cooked Worker 把每页结果写入分到的区段，回执只带区段描述（偏移、长度、各数组的子区间）。
+3. `GeometryProductResidentAttributes.importPreparedResidentPage` / `releasePreparedPage` 改为在 SAB 视图上建页对象，`releasePreparedPage` 归还区段。
+4. 常驻上传处（`GeometryPageStreamingRuntime` 的暂存与发布）直接 `writeBuffer` SAB 视图。
+依赖：页面已开 COOP/COEP；Node 测试用普通 SharedArrayBuffer。风险在页对象寿命：任何保留页对象到区段回收之后的消费者都会读到被覆盖的数据，需要先审计全部持有 `GeometryPageProductV1` 的地方。
+
+**D3 其余（未做）。** 现在依次叠着：scheduler 读取槽 64（`GeometryPageStreamingRuntime`）→ `#credit`（total / encoded / ready）→ `loadAssetBatch` 4 路 → `#io` 64 路 → 池预算 → 每帧上传额度与自适应限流。目标是只在 scheduler 入口准入一次：
+1. scheduler 用在途字节（编码 + 解码 + 待上传）做唯一预算，按（误差优先级，截止帧）排序。
+2. `#credit` 退化为只做内存硬上限的背压，不再排队；`#io` 与读取槽合并。
+3. 上传额度只限制每帧 `writeBuffer` 字节，不再反向影响读取。
+验收：闭合时“等额度”时间（stage-timing 的 credit wait）接近 0，近景收敛时间不劣于现状，读取槽 64 下不出现 270–320 ms 长帧。
+
+**C 格式升级（未做，工作量最大）。** 按 10.5，涉及：native cook 写出（量化位置 16 位、八面体法线、UV 16 位、meshlet 头 8 位相对包围盒、cook 时算法线锥、页目录记真实长度、每页 CRC32）；运行时解码与校验（`cooked-asset-worker`、`GeometryProductResidentAttributes`）；常驻堆格式与两个着色器的现场解码（`resident_geometry`、`view_geometry_packet`、VS）；粗层包与直接寻址（发布与 Product 元数据）；边界膨胀默认切到 `foliage-v1`；误差界加入量化误差。完成后先在 Zorah 子集上用 E1 工具对比画面，再完整重 cook 一次。

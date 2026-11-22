@@ -1303,6 +1303,14 @@ export class CookedAssetPreparation {
     const encodedBytes = spans.reduce((bytes, span) => bytes + span.bytes, 0);
     const fetchedBound = locations ? Math.ceil(encodedBytes * 1.125) : encodedBytes;
     const readyBytes = decodedBytes * 2;
+    // Encoded copies alive at once: inline reads hold the fetched envelope, the
+    // UI-thread slice and the Worker's copy; a staged read (D1) only the IO
+    // Worker's envelope and the decode Worker's claimed slice.
+    const stagedRead =
+      !this.#rangeReaders.has(session) &&
+      this.#stagingTransport() !== null &&
+      RangeIoTransport.forwardable({ ...registration.init, priority: rangeFetchPriority(priority) });
+    const encodedCopies = stagedRead ? 2 : 3;
     // Admit the entire result domain atomically. Partial ready reservations can
     // otherwise deadlock two bootstrap batches waiting on each other's tails.
     const registrationBytes = Object.values(registration.descriptor).reduce<number>(
@@ -1314,7 +1322,7 @@ export class CookedAssetPreparation {
     );
     const release = await this.#credit.acquire(
       {
-        total: fetchedBound * 3 + decodedBytes * 3 + registrationBytes * Math.min(4, spans.length),
+        total: fetchedBound * encodedCopies + decodedBytes * 3 + registrationBytes * Math.min(4, spans.length),
         encoded: fetchedBound,
         ready: readyBytes,
       },
