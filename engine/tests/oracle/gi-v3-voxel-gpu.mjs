@@ -37,8 +37,9 @@ const WORLD = {
   baseVoxelSize: BASE,
   brickCapacity: 8,
   pendingBrickCapacity: 8,
-  // Content checks build every brick in one batch (no per-frame reference budget).
+  // Content checks build every brick in one batch and one frame (no reference budget or window).
   buildReferenceBudget: 524288,
+  buildWindowReferences: 524288,
   voxelCapacity: 65536,
   coldQueueCapacity: 8192,
   visibleQueueCapacity: 1024
@@ -333,6 +334,57 @@ export async function runGiV3VoxelGpu(device) {
     assert.ok(!lookups.includes(STORE.lookupStatus.pending), "complete build leaves no pending brick");
     const opaqueResult = { built, occupied, satCells, extraCells, distanceChecked, distanceNontrivial, twoSided, liveVoxels, planarVoxels, partialVoxels };
 
+    // 1a. GI world V4 cross-frame build: a one-reference window builds the same batch
+    // over several frames (residency selects nothing meanwhile) into exactly the same
+    // occupancy, distance and voxel records as the one-frame build above.
+    const crossWorld = await GiVoxelWorld.create(device, giV3Settings({ ...WORLD, buildWindowReferences: 1 }), ledger);
+    worlds.push(crossWorld);
+    const crossResidency = await GiWorldResidency.create(device, giV3Settings({ ...WORLD, buildWindowReferences: 1 }), ledger);
+    residencies.push(crossResidency);
+    let crossFrames = 0;
+    let busyFrames = 0;
+    let wasBusy = false;
+    for (;;) {
+      await build(crossWorld, crossResidency, first, opaque);
+      crossFrames++;
+      const control = await readWords(device, crossResidency.control, 0, GI_RESIDENCY_CONTROL.headerWords * 4);
+      if (wasBusy) {
+        assert.equal(control[GI_RESIDENCY_CONTROL.batchCount], 0, "no batch is selected while one is in flight");
+      }
+      wasBusy = control[GI_RESIDENCY_CONTROL.buildBusy] !== 0;
+      if (wasBusy) {
+        busyFrames++;
+      } else if (crossFrames > 1 && control[GI_RESIDENCY_CONTROL.batchCount] === 0) {
+        break;
+      }
+      assert.ok(crossFrames < 400, "cross-frame build drains");
+    }
+    assert.ok(busyFrames > 0, `the one-reference window spreads the batch over frames (${crossFrames} frames)`);
+    const cross = await readState(crossWorld, crossResidency);
+    let crossCompared = 0;
+    bricks.forEach((brick, row) => {
+      assert.equal(cross.rows[row * 8 + 3], state.rows[row * 8 + 3], `row ${brick.key} state matches the one-frame build`);
+      if (state.rows[row * 8 + 3] !== 2) return;
+      const slot = state.rows[row * 8 + 4];
+      const crossSlot = cross.rows[row * 8 + 4];
+      for (let word = STORE.slot.occupancy; word < STORE.slotWords; word++) {
+        assert.equal(cross.bricks[slotWord(crossWorld, crossSlot, word)], state.bricks[slotWord(world, slot, word)],
+          `occupancy / distance word ${word} of ${brick.key}`);
+      }
+      for (let cell = 0; cell < 512; cell++) {
+        const bit = (state.bricks[slotWord(world, slot, STORE.slot.occupancy + Math.floor(cell / 32))] >>> (cell % 32)) & 1;
+        if (!bit) continue;
+        const at = voxelIndex(state, world, slot, cell) * world.capacity.voxelWords;
+        const crossAt = voxelIndex(cross, crossWorld, crossSlot, cell) * crossWorld.capacity.voxelWords;
+        for (const word of [STORE.voxel.material, STORE.voxel.emissive, STORE.voxel.normal, STORE.voxel.shape]) {
+          assert.equal(cross.voxels[crossAt + word], state.voxels[at + word], `voxel word ${word} of ${brick.key}/${cell}`);
+        }
+        crossCompared++;
+      }
+    });
+    assert.equal(crossCompared, occupied, "every voxel compared");
+    const crossResult = { frames: crossFrames, busyFrames, compared: crossCompared };
+
     // 1b. A new source generation with identical content (coarse window move,
     // page change) is soft dirty: the store compares its per-brick assignment
     // digest and keeps every voxel, face and lighting history.
@@ -488,6 +540,7 @@ export async function runGiV3VoxelGpu(device) {
     assert.equal(ledger.snapshot().totalBytes, 0, "world, residency, scratch, parameters and source generations return to zero");
     return {
       scope: "W4a world representation from a real VG Product",
+      crossFrame: crossResult,
       coverage,
       opaque: opaqueResult,
       mask: maskResult,

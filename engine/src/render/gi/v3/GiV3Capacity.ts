@@ -78,7 +78,7 @@ export function planGiWorldCapacity(limits: GiV3Limits, patch: Partial<GiV3Setti
     { name: "brick radiance cache accumulator", bytes: cacheAccumulateBytes },
     { name: "store control and queues", bytes: controlWords * 4 },
     { name: "cold build scratch", bytes: buildScratchWords * 4 },
-    { name: "build arguments", bytes: 16 },
+    { name: "build arguments", bytes: 48 },
     { name: "world parameters", bytes: 80 },
     { name: "lighting work", bytes: workBytes },
     { name: "lighting parameters", bytes: 96 }

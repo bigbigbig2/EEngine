@@ -1,6 +1,6 @@
 // GI world V4 acceptance diagnostic: where the GPU time goes while walking Sponza.
 //
-//   node validation/labs/gi-visual/walk-timing.mjs [--frames=128] [--dt=0.0333] [--walks=arcade,atrium]
+//   node validation/labs/gi-visual/walk-timing.mjs [--frames=128] [--dt=0.0333] [--walks=arcade,atrium] [--realtime]
 //
 // One cold load of the Sponza example (same page and settings as closure.mjs), settle at
 // each walk's start pose, then GPU timestamps of stepped frames along the closure walk
@@ -97,6 +97,26 @@ try {
     log("walk", { name, command: stats(t.commandMs), union: stats(t.unionMs), unscoped: stats(unscoped), giP50Sum: +gi.toFixed(3),
       top: top.slice(0, 8).map((s) => `${s.name} ${s.p50.toFixed(2)}/${s.p95.toFixed(2)}/${s.max.toFixed(2)}`),
       spikes: spikes.slice(0, 10) });
+  }
+  // Real-time walks (closure rule: one render per rAF, pose from wall time), GI on then
+  // GI off on the same page: the design's walking target is >= 85 % of GI off.
+  if (args.includes("--realtime")) {
+    summary.realtime = {};
+    for (const gi of [true, false]) {
+      await gv("setGi", gi);
+      for (const name of walks) {
+        await closure("walkPose", name);
+        await gv("settle", { frames: 90, needGi: gi });
+        const walk = await closure("walk", name, 10);
+        (summary.realtime[gi ? "on" : "off"] ??= {})[name] = walk;
+        log("realtime", { gi, name, fps: +walk.producedFps.toFixed(1), long: walk.longFrames, p95: walk.frameMs.p95 });
+      }
+    }
+    await gv("setGi", true);
+    for (const name of walks) {
+      const ratio = summary.realtime.on[name].producedFps / summary.realtime.off[name].producedFps;
+      log("realtime-ratio", { name, onOverOff: +ratio.toFixed(3) });
+    }
   }
   await writeFile(resolve(out, "summary.json"), JSON.stringify(summary, null, 2));
   log("done", { out });

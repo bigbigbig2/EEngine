@@ -47,12 +47,14 @@ export interface GiResidencyStatus {
   readonly freeSlots: number;
   readonly starved: number;
   /** Rows waiting for a source change (missing page / product, invalid material or
-   * transform); never counted as pending, they trace as Unknown. */
+   * transform); never counted as pending, they trace one level coarser. */
   readonly blocked: number;
   readonly scrolledTotal: number;
   readonly demotedTotal: number;
   readonly selectedTotal: number;
   readonly fault: number;
+  /** A batch was being built over several frames (its rows count as pending). */
+  readonly buildBusy: boolean;
 }
 
 export interface GiResidencyEncode {
@@ -313,7 +315,8 @@ export class GiWorldResidency extends GiGpuOwner {
               scrolledTotal: words[C.scrolledTotal]!,
               demotedTotal: words[C.demotedTotal]!,
               selectedTotal: words[C.selectedTotal]!,
-              fault: words[C.fault]!
+              fault: words[C.fault]!,
+              buildBusy: words[C.buildBusy]! !== 0
             });
             if (this.latest.pendingTotal !== 0) {
               this.statusDue = true;

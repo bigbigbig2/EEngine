@@ -13,6 +13,7 @@ import type { GiV3Settings } from "./GiV3Settings.js";
 import type { GiWorldSourceGeneration } from "./GiWorldSource.js";
 import type { GiWorldResidency } from "./GiWorldResidency.js";
 import { GiGpuOwner } from "./GiGpuOwner.js";
+import { GI_RESIDENCY_CONTROL } from "../../../shaders/gi_world_residency.js";
 
 const storage = (binding: number, writable = false): GPUBindGroupLayoutEntry => ({
   binding,
@@ -27,7 +28,7 @@ const uniform = (binding: number): GPUBindGroupLayoutEntry => ({
 
 /** Family A: build_begin is the only writer of the indirect arguments. */
 const BEGIN_LAYOUT = [
-  [uniform(0), storage(2), storage(3, true), storage(4), storage(5), storage(6), storage(7, true)],
+  [uniform(0), storage(2), storage(3, true), storage(4), storage(5), storage(6, true), storage(7, true)],
   [storage(0, true), storage(1, true)]
 ] as const;
 /** Family B: store-only stages; the indirect arguments are never bound. */
@@ -70,9 +71,14 @@ interface MaterialBin {
   readonly pipeline: GPUComputePipeline;
   readonly materialData: GPUBuffer;
   readonly routeWords: number;
+  /** Material resources (group 3); the VT feedback buffer is bound per frame (group 2). */
   readonly entries: readonly GPUBindGroupEntry[];
   readonly layoutEntries: readonly GPUBindGroupLayoutEntry[];
   readonly virtualTextures: boolean;
+  /** Feedback group per VT feedback buffer: the VT owner rotates a fixed set of
+   * buffers frame to frame, so each gets its group once (GI world V4). */
+  readonly feedbackGroups: WeakMap<GPUBuffer, GPUBindGroup>;
+  readonly emptyFeedback: GPUBindGroup | null;
 }
 
 interface MaterialSet {
@@ -86,7 +92,6 @@ interface MaterialSet {
 interface SourceBinding {
   readonly generation: GiWorldSourceGeneration;
   readonly residency: GiWorldResidency;
-  readonly feedback: GPUBuffer | undefined;
   readonly begin: readonly GPUBindGroup[];
   readonly store: readonly GPUBindGroup[];
   /** One coverage group pair per source segment (base module). */
@@ -141,6 +146,8 @@ export class GiVoxelWorld extends GiGpuOwner {
   private readonly preparing = new WeakMap<GiWorldSourceGeneration, Promise<SourceBinding>>();
   private initialized = false;
   private initializing: GPUCommandContext | null = null;
+  /** Source generation of the batch in flight (cross-frame build). */
+  private buildGeneration: GiWorldSourceGeneration | null = null;
   private serial = 0;
 
   private constructor(device: GPUDevice, capacity: GiWorldCapacity, accounting?: ResourceAccounting) {
@@ -151,7 +158,7 @@ export class GiVoxelWorld extends GiGpuOwner {
       this.voxels = this.allocate("voxels", capacity.voxelsBytes, BUILD_USAGE);
       this.control = this.allocate("control and queues", capacity.controlWords * 4, BUILD_USAGE);
       this.scratch = this.allocate("cold build scratch", capacity.buildScratchWords * 4, BUILD_USAGE);
-      this.buildArguments = this.allocate("build arguments", 16, BUILD_USAGE | GPUBufferUsage.INDIRECT);
+      this.buildArguments = this.allocate("build arguments", 48, BUILD_USAGE | GPUBufferUsage.INDIRECT);
       this.params = this.allocate("world parameters", 80, GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST);
       this.cache = this.allocate("brick radiance cache", capacity.cacheBytes, BUILD_USAGE);
       this.cacheAccumulate = this.allocate("brick radiance cache accumulator", capacity.cacheAccumulateBytes, BUILD_USAGE);
@@ -258,7 +265,8 @@ export class GiVoxelWorld extends GiGpuOwner {
     label: string,
     pipeline: GPUComputePipeline,
     groups: readonly GPUBindGroup[],
-    count: number | "indirect",
+    // Indirect arguments of build_begin: clear (first frame of a batch), coverage, finish.
+    count: number | "clear" | "coverage" | "finish",
     scope: number,
     timing?: GiVoxelBuildTiming,
     index?: number
@@ -278,8 +286,8 @@ export class GiVoxelWorld extends GiGpuOwner {
     for (let group = 0; group < groups.length; group++) {
       pass.setBindGroup(group, groups[group]!);
     }
-    if (count === "indirect") {
-      pass.dispatchWorkgroupsIndirect(this.buildArguments, 0);
+    if (typeof count === "string") {
+      pass.dispatchWorkgroupsIndirect(this.buildArguments, count === "clear" ? 0 : count === "coverage" ? 16 : 32);
     } else {
       pass.dispatchWorkgroups(count);
     }
@@ -349,6 +357,8 @@ export class GiVoxelWorld extends GiGpuOwner {
     words.set([0, routeWords, capacity.coldQueueWordBase, settings.coldQueueCapacity], 32);
     floats[36] = settings.baseVoxelSize;
     floats[37] = settings.radianceScale;
+    // grid.z: references per batch brick per frame (cross-frame build window).
+    words[38] = settings.buildWindowReferences;
     const buffer = this.allocate("segment parameters", PARAMETER_WORDS * 4, GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST);
     this.device.queue.writeBuffer(buffer, 0, words);
     owned.push(buffer);
@@ -357,11 +367,11 @@ export class GiVoxelWorld extends GiGpuOwner {
 
   /** Native execution bins (program x identical resources), planned once per
    * material publication array. Projection resources stay owned by the caller. */
-  private materialSet(materials: readonly WorldRayMaterialSource[], feedback?: GPUBuffer): Promise<MaterialSet> {
+  private materialSet(materials: readonly WorldRayMaterialSource[]): Promise<MaterialSet> {
     let pending = this.materialSets.get(materials);
     if (pending === undefined) {
       const superseded = this.latestMaterials;
-      pending = this.prepareMaterialSet(materials, feedback);
+      pending = this.prepareMaterialSet(materials);
       this.materialSets.set(materials, pending);
       this.latestMaterials = pending;
       void pending.catch(() => this.materialSets.delete(materials));
@@ -376,10 +386,7 @@ export class GiVoxelWorld extends GiGpuOwner {
     return pending;
   }
 
-  private async prepareMaterialSet(
-    materials: readonly WorldRayMaterialSource[],
-    feedback?: GPUBuffer
-  ): Promise<MaterialSet> {
+  private async prepareMaterialSet(materials: readonly WorldRayMaterialSource[]): Promise<MaterialSet> {
     const groups: WorldRayMaterialSource[][] = [];
     const slots = new Set<number>();
     for (const material of materials) {
@@ -422,9 +429,6 @@ export class GiVoxelWorld extends GiGpuOwner {
       const layout = [GEOMETRY_LAYOUT[0], GEOMETRY_LAYOUT[1], feedbackEntries, plan.layoutEntries];
       // Reject the complete material/geometry binding union before allocation.
       validateWorldRayBindings(this.device.limits, layout.map((entries) => ({ entries: [...entries] })));
-      if (plan.virtualTextures && feedback === undefined) {
-        throw new Error("GI voxel native VT projection requires the real feedback owner");
-      }
       const pipeline = await cache.prepare({
         label: "GI V3/world build_resolve",
         layout: { bindGroupLayouts: layout.map((entries) => ({ entries: [...entries] })) },
@@ -446,9 +450,13 @@ export class GiVoxelWorld extends GiGpuOwner {
         pipeline,
         materialData,
         routeWords,
-        entries: plan.virtualTextures ? [{ binding: 1, resource: { buffer: feedback! } }, ...plan.entries] : plan.entries,
+        entries: plan.entries,
         layoutEntries: plan.layoutEntries,
-        virtualTextures: plan.virtualTextures
+        virtualTextures: plan.virtualTextures,
+        feedbackGroups: new WeakMap(),
+        emptyFeedback: plan.virtualTextures
+          ? null
+          : this.device.createBindGroup({ label: "GI V3/world resolve no feedback", layout: pipeline.getBindGroupLayout(2), entries: [] })
       });
       virtualTextures ||= plan.virtualTextures;
     }
@@ -461,7 +469,10 @@ export class GiVoxelWorld extends GiGpuOwner {
     materials: readonly WorldRayMaterialSource[],
     feedback?: GPUBuffer
   ): Promise<SourceBinding> {
-    const materialSet = await this.materialSet(materials, feedback);
+    const materialSet = await this.materialSet(materials);
+    if (materialSet.virtualTextures && feedback === undefined) {
+      throw new Error("GI voxel native VT projection requires the real feedback owner");
+    }
     const device = this.device;
     const owned: GPUBuffer[] = [];
     const key = { generation, residency };
@@ -550,17 +561,14 @@ export class GiVoxelWorld extends GiGpuOwner {
         const bin = materialSet.bins[binIndex]!;
         const params = this.segmentParams(key, index, lease, segment, bin.routeWords, owned);
         const pipeline = bin.pipeline;
-        const feedbackEntries = bin.virtualTextures ? bin.entries.slice(0, 1) : [];
-        const materialEntries = bin.virtualTextures ? bin.entries.slice(1) : bin.entries;
+        // Group 2 (VT feedback) is chosen per frame (resolveFeedback).
         resolve.push([
           device.createBindGroup({ label: "GI V3/world resolve source", layout: pipeline.getBindGroupLayout(0),
             entries: geometry(params) }),
           device.createBindGroup({ label: "GI V3/world resolve store", layout: pipeline.getBindGroupLayout(1),
             entries: outputs(bin.materialData) }),
-          device.createBindGroup({ label: "GI V3/world resolve feedback", layout: pipeline.getBindGroupLayout(2),
-            entries: [...feedbackEntries] }),
           device.createBindGroup({ label: "GI V3/world resolve material", layout: pipeline.getBindGroupLayout(3),
-            entries: [...materialEntries] })
+            entries: [...bin.entries] })
         ]);
         resolveBins.push(binIndex);
       }
@@ -568,7 +576,6 @@ export class GiVoxelWorld extends GiGpuOwner {
     return Object.freeze({
       generation,
       residency,
-      feedback,
       begin,
       store,
       coverage,
@@ -591,7 +598,7 @@ export class GiVoxelWorld extends GiGpuOwner {
     feedback?: GPUBuffer
   ): Promise<void> {
     const existing = this.sourceBindings.get(generation);
-    if (existing !== undefined && existing.residency === residency && existing.feedback === feedback) {
+    if (existing !== undefined && existing.residency === residency) {
       return Promise.resolve();
     }
     let pending = this.preparing.get(generation);
@@ -616,10 +623,29 @@ export class GiVoxelWorld extends GiGpuOwner {
     return pending.then(() => undefined);
   }
 
-  /** A binding for this generation (and VT feedback owner) is ready. */
-  hasBinding(generation: GiWorldSourceGeneration, feedback?: GPUBuffer): boolean {
-    const binding = this.sourceBindings.get(generation);
-    return binding !== undefined && binding.feedback === feedback;
+  /** A binding for this generation is ready (the VT feedback buffer is bound per frame). */
+  hasBinding(generation: GiWorldSourceGeneration): boolean {
+    return this.sourceBindings.has(generation);
+  }
+
+  /** VT feedback group of one material bin for this frame's feedback buffer. */
+  private resolveFeedback(bin: MaterialBin, feedback: GPUBuffer | undefined): GPUBindGroup {
+    if (!bin.virtualTextures) {
+      return bin.emptyFeedback!;
+    }
+    if (feedback === undefined) {
+      throw new Error("GI voxel native VT projection requires the frame's VT feedback buffer");
+    }
+    let group = bin.feedbackGroups.get(feedback);
+    if (group === undefined) {
+      group = this.device.createBindGroup({
+        label: "GI V3/world resolve feedback",
+        layout: bin.pipeline.getBindGroupLayout(2),
+        entries: [{ binding: 1, resource: { buffer: feedback } }]
+      });
+      bin.feedbackGroups.set(feedback, group);
+    }
+    return group;
   }
 
   /**
@@ -634,7 +660,7 @@ export class GiVoxelWorld extends GiGpuOwner {
     input: { readonly build: boolean; readonly feedback?: GPUBuffer; readonly timing?: GiVoxelBuildTiming }
   ): void {
     const binding = this.sourceBindings.get(generation);
-    if (binding === undefined || binding.feedback !== input.feedback) {
+    if (binding === undefined) {
       throw new Error("GI world store update requires the prepared binding of its source generation");
     }
     if (!this.valid || command.closed || command.device !== this.device) {
@@ -643,6 +669,13 @@ export class GiVoxelWorld extends GiGpuOwner {
     this.observe(command);
     generation.observeUse(command);
     this.ensureInitialized(command, binding);
+    if (input.build && this.buildGeneration !== generation) {
+      // A batch in flight belongs to the previous source generation (its references
+      // and catalog indices): drop it. Its rows stay dirty and are selected again.
+      command.clearBuffer(this.scratch, 0, STORE.buildScratchHeaderWords * 4);
+      command.clearBuffer(binding.residency.control, GI_RESIDENCY_CONTROL.buildBusy * 4, 4);
+      this.buildGeneration = generation;
+    }
     const rows = binding.residency.ringCount;
     command.clearBuffer(this.scratch, this.capacity.liveSlotWordBase * 4, this.settings.brickCapacity * 4);
     this.dispatch(command, "GI V3/world mark live slots", this.basePipelines.get("mark_live")!, binding.store,
@@ -652,20 +685,22 @@ export class GiVoxelWorld extends GiGpuOwner {
     if (input.build) {
       const timing = input.timing;
       this.dispatch(command, "GI V3/world build begin", this.beginPipeline, binding.begin, 1, 310);
-      this.dispatch(command, "GI V3/world build clear", this.basePipelines.get("build_clear")!, binding.store, "indirect", 310);
+      this.dispatch(command, "GI V3/world build clear", this.basePipelines.get("build_clear")!, binding.store, "clear", 310);
       for (const groups of binding.coverage) {
-        this.dispatch(command, "GI V3/world build coverage", this.coveragePipeline, groups, "indirect", 311, timing, 0);
+        this.dispatch(command, "GI V3/world build coverage", this.coveragePipeline, groups, "coverage", 311, timing, 0);
       }
       this.dispatch(command, "GI V3/world build release", this.basePipelines.get("build_release")!, binding.store,
-        "indirect", 310);
+        "finish", 310);
       this.dispatch(command, "GI V3/world build allocate", this.basePipelines.get("build_allocate")!, binding.store,
-        "indirect", 312, timing, 1);
+        "finish", 312, timing, 1);
       for (let index = 0; index < binding.resolve.length; index++) {
         const bin = binding.materials!.bins[binding.resolveBins[index]!]!;
-        this.dispatch(command, "GI V3/world build resolve", bin.pipeline, binding.resolve[index]!, "indirect", 313);
+        const [source, store, material] = binding.resolve[index]!;
+        this.dispatch(command, "GI V3/world build resolve", bin.pipeline,
+          [source!, store!, this.resolveFeedback(bin, input.feedback), material!], "finish", 313);
       }
       this.dispatch(command, "GI V3/world build publish", this.basePipelines.get("build_publish")!, binding.store,
-        "indirect", 310);
+        "finish", 310);
     }
     this.dispatch(command, "GI V3/world lookup", this.basePipelines.get("build_lookup")!, binding.store,
       Math.ceil(this.capacity.ringCount / 128), 314);

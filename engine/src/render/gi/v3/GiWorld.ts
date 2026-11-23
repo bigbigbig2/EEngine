@@ -93,7 +93,6 @@ export class GiWorld {
   private applied: GiLevelOrigins | null = null;
   /** Row dirty bits of published source generations not yet applied by a scroll. */
   private pendingDirty = 0;
-  private needsRebind = false;
   private store: GiVoxelWorld | null = null;
   private residencyOwner: GiWorldResidency | null = null;
   private ownersCreation: Promise<void> | null = null;
@@ -187,7 +186,7 @@ export class GiWorld {
       return false;
     }
     const current = this.current;
-    if (current === null || !current.valid || this.needsRebind) {
+    if (current === null || !current.valid) {
       return true;
     }
     if (!this.source.coversWindow(current, origin)) {
@@ -315,7 +314,6 @@ export class GiWorld {
       const store = this.store!;
       const residency = this.residencyOwner!;
       const previous = this.current;
-      const rebind = this.needsRebind;
       const generation = await this.source.prepare({
         command,
         scene: input.scene,
@@ -328,7 +326,7 @@ export class GiWorld {
         ...(input.coverageRevision === undefined ? {} : { coverageRevision: input.coverageRevision }),
         retainMaterial: input.retainMaterial,
         ...(input.streaming === undefined ? {} : { streaming: input.streaming }),
-        previous: rebind ? null : previous,
+        previous,
         maximumBytes: this.settings.maxWorldBytes - this.allocatedBytes
       });
       if (generation === null) {
@@ -357,7 +355,7 @@ export class GiWorld {
           if (this.candidate === generation) {
             this.candidate = null;
           }
-          this.publish(generation, rebind);
+          this.publish(generation);
         },
         aborted: () => {
           if (this.candidate === generation) {
@@ -382,12 +380,9 @@ export class GiWorld {
     }
   }
 
-  private publish(generation: GiWorldSourceGeneration, rebind: boolean): void {
+  private publish(generation: GiWorldSourceGeneration): void {
     const previous = this.current;
     this.current = generation;
-    if (rebind) {
-      this.needsRebind = false;
-    }
     this.pendingDirty |= generation.change.dirty;
     this.residencyOwner?.invalidate();
     if (previous !== null && previous !== generation) {
@@ -414,9 +409,10 @@ export class GiWorld {
     if (store === null || residency === null || current === null || origins === null || !current.valid) {
       return;
     }
-    if (!store.hasBinding(current, input.feedback)) {
-      // A replaced VT feedback owner: the pump re-binds the same source.
-      this.needsRebind = true;
+    // GI world V4: the VT feedback buffer rotates frame to frame and is bound per frame
+    // by the store. Treating each rotation as a new binding re-captured the source with
+    // no previous key ("initial") and rebuilt every row, 70-90 times in a 10 s Sponza walk.
+    if (!store.hasBinding(current)) {
       return;
     }
     const previousApplied = this.applied;

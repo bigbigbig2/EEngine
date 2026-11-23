@@ -2,6 +2,7 @@ import { worldRaySourceWgsl } from "./world_ray_geometry.js";
 import { GPU_INSTANCE_RECORD_WGSL } from "../gpu/GpuInstanceAbi.js";
 import { VIRTUAL_TEXTURE_FEEDBACK_WGSL } from "./virtual_texture.js";
 import { GI_WORLD_STORE_ABI as STORE, GI_WORLD_STORE_WGSL } from "../render/gi/v3/GiV3Abi.js";
+import { GI_RESIDENCY_CONTROL } from "./gi_world_residency.js";
 
 /** PORT: Solstice 7f12a9e7, MIT. voxelize_triangle/clip_span projection,
  * widened row edges, plane spread and bounded column scan retained.
@@ -278,7 +279,7 @@ var<storage, read> assignments: array<vec4u>;
 var<storage, read> source_catalog: array<vec4u>;
 
 @group(0) @binding(6)
-var<storage, read> m1_control: array<u32>;
+var<storage, read_write> m1_control: array<u32>;
 
 @group(0) @binding(7)
 var<storage, read_write> build_arguments: array<u32>;
@@ -326,9 +327,21 @@ const BUILD_REJECTED: u32 = 2u;
 const BUILD_TEXTURE_MISSING: u32 = 4u;
 // Signature-only dirty row whose assignment digest still matches the built slot.
 const BUILD_REUSE: u32 = 8u;
+// GI world V4: the row left the batch while it was being built (window scroll); nothing
+// of it is written.
+const BUILD_STALE: u32 = 16u;
+// Cross-frame build state, store scratch header (GI_WORLD_STORE_ABI.buildHeader).
+const BUILD_PHASE: u32 = ${S.buildHeader.phase}u;
+const BUILD_COUNT: u32 = ${S.buildHeader.count}u;
+const BUILD_NEXT_ROUND: u32 = ${S.buildHeader.nextRound}u;
+const BUILD_ROUNDS: u32 = ${S.buildHeader.rounds}u;
+const BUILD_ROUND: u32 = ${S.buildHeader.round}u;
+// Residency control word the store sets while a batch is in flight.
+const RESIDENCY_BUILD_BUSY: u32 = ${GI_RESIDENCY_CONTROL.buildBusy}u;
 
+// Reused (identical content) or stale entries write nothing.
 fn entry_reused(brick: u32) -> bool {
-  return (atomicLoad(&scratch[entry_word(brick, 3u)]) & BUILD_REUSE) != 0u;
+  return (atomicLoad(&scratch[entry_word(brick, 3u)]) & (BUILD_REUSE | BUILD_STALE)) != 0u;
 }
 
 fn gi_digest(hash: u32, value: u32) -> u32 {
@@ -403,12 +416,29 @@ var<private> gi_cover_brick: u32;
 
 ${GI_VOXEL_TRIANGLE_SCAN_WGSL}
 
-// Copy the bounded residency build queue into the store-owned list and indirect arguments.
+var<workgroup> begin_rounds: atomic<u32>;
+var<workgroup> begin_state: vec4u;
+
+// GI world V4: a batch is built over several frames. Each frame its coverage covers the
+// next window of (params.grid.z) references of every brick; the frame of the last window
+// also releases, allocates, resolves and publishes. A 64-brick batch in one frame cost
+// 17-20 ms GPU on Sponza (the densest L0 brick has ~300 cluster references, walked in
+// order by one workgroup), so walking frames stalled. While a batch is in flight the
+// residency picks no new one (RESIDENCY_BUILD_BUSY) and the batch's bricks trace one
+// level coarser. Indirect arguments: [0] clear (first frame), [4] coverage, [8] finish.
 @compute @workgroup_size(64)
 fn build_begin(@builtin(local_invocation_index) lane: u32) {
+  if (lane == 0u) {
+    atomicStore(&begin_rounds, 1u);
+    begin_state = vec4u(atomicLoad(&scratch[BUILD_PHASE]), atomicLoad(&scratch[BUILD_COUNT]),
+      atomicLoad(&scratch[BUILD_NEXT_ROUND]), atomicLoad(&scratch[BUILD_ROUNDS]));
+  }
+  let state = workgroupUniformLoad(&begin_state);
+  let window = max(bitcast<u32>(params.grid.z), 1u);
+  let starting = state.x == 0u;
   let published = m1_control[4] == params.counts.w && m1_control[0] == 0u;
-  let count = select(0u, min(m1_control[6], params.counts.x), published);
-  if (lane < count) {
+  let count = select(state.y, select(0u, min(m1_control[6], params.counts.x), published), starting);
+  if (starting && lane < count) {
     let at = params.counts.z + lane * 4u;
     let row = m1_control[at];
     let key = directory[row].key;
@@ -445,12 +475,44 @@ fn build_begin(@builtin(local_invocation_index) lane: u32) {
     atomicStore(&scratch[entry_word(lane, 5u)], bitcast<u32>(key.y));
     atomicStore(&scratch[entry_word(lane, 6u)], bitcast<u32>(key.z));
     atomicStore(&scratch[entry_word(lane, 7u)], bitcast<u32>(key.w));
+    if (!reuse) {
+      atomicMax(&begin_rounds, (source_row.count + window - 1u) / window);
+    }
+  }
+  workgroupBarrier();
+  let rounds = select(state.w, max(atomicLoad(&begin_rounds), 1u), starting);
+  let round = select(state.z, 0u, starting);
+  let last = round + 1u >= rounds;
+  // Last frame: an entry whose row was scrolled out (new generation or slot) is stale.
+  if (last && lane < count) {
+    let row = rows[atomicLoad(&scratch[entry_word(lane, 0u)])];
+    if (row.state != 2u || row.slot != atomicLoad(&scratch[entry_word(lane, 1u)]) ||
+        row.generation != atomicLoad(&scratch[entry_word(lane, 2u)])) {
+      atomicOr(&scratch[entry_word(lane, 3u)], BUILD_STALE);
+    }
   }
   if (lane == 0u) {
-    build_arguments[0] = count;
+    let building = count > 0u;
+    let first = starting && building;
+    build_arguments[0] = select(0u, count, first);
     build_arguments[1] = 1u;
     build_arguments[2] = 1u;
-    build_arguments[3] = count;
+    build_arguments[3] = 0u;
+    build_arguments[4] = select(0u, count, building);
+    build_arguments[5] = 1u;
+    build_arguments[6] = 1u;
+    build_arguments[7] = 0u;
+    build_arguments[8] = select(0u, count, building && last);
+    build_arguments[9] = 1u;
+    build_arguments[10] = 1u;
+    build_arguments[11] = 0u;
+    let in_flight = building && !last;
+    atomicStore(&scratch[BUILD_ROUND], round);
+    atomicStore(&scratch[BUILD_PHASE], select(0u, 1u, in_flight));
+    atomicStore(&scratch[BUILD_COUNT], select(0u, count, in_flight));
+    atomicStore(&scratch[BUILD_NEXT_ROUND], round + 1u);
+    atomicStore(&scratch[BUILD_ROUNDS], rounds);
+    m1_control[RESIDENCY_BUILD_BUSY] = select(0u, 1u, in_flight);
   }
 }
 
@@ -479,7 +541,11 @@ fn build_coverage(@builtin(workgroup_id) group: vec3u, @builtin(local_invocation
   let key = entry_key(brick);
   let h = brick_voxel_size(key);
   let low = vec3f(key.xyz) * (8.0 * h);
-  for (var reference = row.offset; reference < row.offset + row.count; reference++) {
+  // This frame's window of the brick's references (GI world V4 cross-frame build).
+  let window = max(bitcast<u32>(params.grid.z), 1u);
+  let first = row.offset + min(atomicLoad(&scratch[BUILD_ROUND]) * window, row.count);
+  let end = min(first + window, row.offset + row.count);
+  for (var reference = first; reference < end; reference++) {
     let assignment = assignments[reference];
     if (assignment.z != params.counts.w) {
       atomicOr(&scratch[entry_word(brick, 3u)], BUILD_FAULT);
@@ -809,7 +875,7 @@ fn clamp_bary(bary: vec2f) -> vec2f {
 @compute @workgroup_size(128)
 fn build_resolve(@builtin(workgroup_id) group: vec3u, @builtin(local_invocation_index) lane: u32) {
   let brick = group.x;
-  if ((atomicLoad(&scratch[entry_word(brick, 3u)]) & (BUILD_FAULT | BUILD_REJECTED | BUILD_REUSE)) != 0u) {
+  if ((atomicLoad(&scratch[entry_word(brick, 3u)]) & (BUILD_FAULT | BUILD_REJECTED | BUILD_REUSE | BUILD_STALE)) != 0u) {
     return;
   }
   let slot = entry_slot(brick);
@@ -955,7 +1021,10 @@ fn build_publish(@builtin(workgroup_id) group: vec3u, @builtin(local_invocation_
     let flags = atomicLoad(&scratch[entry_word(brick, 3u)]);
     var state = GI_SLOT_BUILT;
     var fresh = true;
-    if (slot >= params.capacity.x) {
+    if ((flags & BUILD_STALE) != 0u) {
+      // The row was scrolled out during the build: its slot and row belong to nobody here.
+      fresh = false;
+    } else if (slot >= params.capacity.x) {
       state = GI_SLOT_INVALID;
     } else if ((flags & BUILD_REUSE) != 0u) {
       // Identical content: keep voxels, faces and lighting history.
@@ -976,7 +1045,7 @@ fn build_publish(@builtin(workgroup_id) group: vec3u, @builtin(local_invocation_
       rows[row_index].dirty = 0u;
       atomicAdd(&control[GI_CONTROL_BUILT_BRICKS], 1u);
     }
-    if (slot < params.capacity.x) {
+    if (slot < params.capacity.x && (flags & BUILD_STALE) == 0u) {
       store_bricks[slot_word(slot, GI_SLOT_STATE)] = state;
     }
     publish_state = state;

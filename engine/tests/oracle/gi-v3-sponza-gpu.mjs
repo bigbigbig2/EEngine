@@ -189,7 +189,8 @@ export async function runGiV3SponzaGpu() {
       batches++;
       residencyControl = await readWords(device, residency.control, 0, RC.headerWords * 4);
       // Nothing selectable left (built, empty, or waiting for a source change).
-      if (residencyControl[RC.batchCount] === 0) break;
+      // Drained: nothing selectable and no batch still built over frames.
+      if (residencyControl[RC.batchCount] === 0 && residencyControl[RC.buildBusy] === 0) break;
       if (batches % 20 === 0) {
         console.info(`oracle-progress GI V4 Sponza build batch ${batches}, pending ${residencyControl[RC.pendingTotal]}`);
       }

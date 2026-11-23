@@ -148,6 +148,7 @@ Sponza 上同样存在，只是被室内场景掩盖了：
 - **页不在内存**：cluster 所在页还没常驻时，这个 brick 保持 `pending`，等下一批再试。这个检查在 GPU 上读虚拟几何的页表完成，不在 CPU 上逐页查。
 - **静态和动态分开**：Bistro、Sponza 全是静态几何，只会因为窗口移动而失效。动态实例每帧单独提交一个小列表，只标记它前后两帧包围盒覆盖的 brick 为 `pending`，对应 Brixelizer 的失效任务。
 - **每帧建造预算**：固定 64 个 brick，沿用 `pendingBrickCapacity`，走动时可以升到 128。跟不上时就让光照晚一点出现，不阻塞出帧。
+  > 验收后改（2026-11-23）：Sponza 上一个 L0 brick 有 75–300 个 cluster 引用，一批 64 个 brick 在一帧里要 17–20 ms GPU。现在一批跨帧建造：每帧每个 brick 只覆盖 16 个引用（`buildWindowReferences`），一批的引用总数不超过 2048（`buildReferenceBudget`），最后一帧再分配、取材质、发布；在途期间 residency 不选新批，这些 brick 按 `pending` 退到粗一层。
 
 ### 6.3 物理池与淘汰
 
@@ -206,7 +207,7 @@ SSSR 没打中时，退到世界追踪读 brick 缓存，得到模糊的屏幕�
 | --- | --- | --- | ---: |
 | 世界：常驻 | `residency_scroll`、`build_queue` | 只在原点变化时有工作 | 0.05 |
 | 世界：来源绑定 | 几何查询（每批 brick）、引用压缩 | 只在有 `pending` 时运行 | 0.15（均摊） |
-| 世界：体素化 | 现有 build 系列 | 每帧 ≤ 64–128 个 brick | 0.3（均摊） |
+| 世界：体素化 | 现有 build 系列 | 每帧 ≤ 64–128 个 brick | 0.3（均摊）；实测 Sponza 走动约 3 ms/帧（覆盖率 1.7、材质 0.9、residency 0.5，p50），见工作线 |
 | 世界：光照 | schedule、direct、gather、publish | 现有 4 个 pass，gather 顺带写 brick 缓存 | 0.4 |
 | 世界：缓存 | `cache_resolve` | 时域平均和球谐归一化 | 0.1 |
 | 屏幕端 | 现有 13 个 pass | 不变；0.75 档实测 GI 合计约 2.4 ms（2.2i，含世界光照） | 1.8 |

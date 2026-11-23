@@ -105,9 +105,9 @@ export async function runGiV3WorldGpu(device) {
       return encoded;
     };
     /** One frame: world update only (the renderer adds lighting and screen passes). */
-    const frame = async () => {
+    const frame = async (feedback) => {
       command = GPUCommandContext.create(graphics, "Renderer/visibility-frame");
-      const passes = countPasses(command, () => worldOwner.encodeFrame(command, { serial: ++serial }));
+      const passes = countPasses(command, () => worldOwner.encodeFrame(command, { serial: ++serial, ...(feedback ? { feedback } : {}) }));
       command.finish(); await command.gpuDone; await settle();
       return passes;
     };
@@ -169,8 +169,15 @@ export async function runGiV3WorldGpu(device) {
     const scrolledAfter = (await read(worldOwner.residency.control, RC.headerWords * 4))[RC.scrolledTotal];
     assert.equal(scrolledAfter - scrolledBefore, N * N, "exactly one n² slice of level 0 is invalidated");
     assert.equal(worldOwner.generation, before, "the published source is unchanged");
-    for (let i = 0; i < 8 && !worldOwner.residency.idle; i++) await frame();
+    // The VT owner rotates its feedback buffers frame to frame: the world keeps its
+    // source binding (GI world V4: each rotation used to re-capture and rebuild it).
+    const feedbacks = [0, 1].map(() => device.createBuffer({ size: 256, usage: GPUBufferUsage.STORAGE }));
+    const rebuildsBefore = worldOwner.prepareEvidence.rebuilds;
+    for (let i = 0; i < 8 && !worldOwner.residency.idle; i++) await frame(feedbacks[i % 2]);
     assert.ok(worldOwner.residency.idle, "the entering slice is built in bounded batches");
+    assert.equal(worldOwner.needsSource, false, "a rotated VT feedback buffer needs no source");
+    assert.equal(worldOwner.prepareEvidence.rebuilds, rebuildsBefore, "and creates no source generation");
+    feedbacks.forEach((buffer) => buffer.destroy());
     evidence = worldOwner.prepareEvidence;
     assert.equal(evidence.scrolls[0], 1);
     assert.equal(evidence.scrolls[1], 0);

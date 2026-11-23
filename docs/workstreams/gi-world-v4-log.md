@@ -80,3 +80,12 @@ verifies:
 - 检查：check:quick 通过；test:node 1025 通过、164 已知、0 新增；`gi-v3-voxel`（内容检查不设预算）、`gi-v3-world`、`gi-v3-trace` 通过。
 - 未完成：跨帧续建；太阳项偏亮、天空项偏低的排查；Bistro 走动；`gi-v3-sponza` 本次运行报 "GI material demand is not published"，未查（加了每批计时，但没跑通）。
 
+## 2026-11-23 验收返工（二）：跨帧建造、VT feedback 换源 bug、天空审计
+
+- 跨帧建造：`build_begin` 状态机 + residency `buildBusy`；窗口 16 个引用 / brick / 帧，批预算 2048；滚出的行标 `BUILD_STALE`。
+- bug：VT feedback 缓冲每帧轮换被当成换源（每 10 s 73–90 次"initial"重采集、全部行重建）。feedback 组改为按帧选取，删 `needsRebind`。
+- 天空审计按平面 / 覆盖率判定；`walk-timing.mjs --realtime`。
+- Sponza 闭合 `2026-11-23T00-32-21.370Z-v4-feedback`：长帧 9 / 8（通过）；出帧 37.7 / 36.0（失败，基线 41 / 38）；静止 GI 3.85 ms（目标内，比基线慢 0.44 ms）；参考 1.19 / 0.95 / 1.11；太阳 / 天空 1.63/0.48、1.39/0.70、1.32/0.55；体素 / 网格 0.78；probe / 体素 1.27（回归通过）；静止 CV 0.074；闪烁 0.213。同页 GI 关 53.5 / 52.4 FPS，开 / 关 0.70 / 0.69。
+- 检查：check:quick 通过；test:node 1025 通过、164 已知、0 新增；`gi-v3-voxel`（含窗口 1 的跨帧等价测试）、`gi-v3-world`（含 feedback 轮换）、`gi-v3-trace`、`gi-v3-lighting` 通过。
+- 没跑：`gi-v3-sponza`（上次报 "GI material demand is not published"，未查）、Bistro 走动。
+

@@ -159,8 +159,21 @@ fn audit(@builtin(global_invocation_id) id: vec3u) {
         while (x) { x &= x - 1; rank++; }
         const chunk = bricks[base + STORE.slot.chunks + (rank >> 6)];
         const voxel = chunk * STORE.chunkVoxels + (rank & 63);
-        const coverage = voxels ? (voxels[voxel * capacity.voxelWords + STORE.voxel.material] >>> 24) / 255 : 1;
-        return { state: "blocked", h, level, coverage };
+        const at = voxel * capacity.voxelWords;
+        const coverage = (voxels[at + STORE.voxel.material] >>> 24) / 255;
+        // GI world V4 stage 2: a planar voxel blocks only where the ray crosses its plane.
+        const shape = voxels[at + STORE.voxel.shape];
+        let plane = null;
+        if (shape & STORE.shape.planar) {
+          const word = voxels[at + STORE.voxel.normal];
+          const px = ((word & 32767) / 32767) * 2 - 1, py = (((word >>> 15) & 32767) / 32767) * 2 - 1;
+          let nrm = [px, py, 1 - Math.abs(px) - Math.abs(py)];
+          if (nrm[2] < 0) nrm = [(1 - Math.abs(py)) * (px >= 0 ? 1 : -1), (1 - Math.abs(px)) * (py >= 0 ? 1 : -1), nrm[2]];
+          const length = Math.hypot(...nrm);
+          const centre = key.map((k, a) => (k * 8 + c[a] + 0.5) * h);
+          plane = { normal: nrm.map((v) => v / length), centre, offset: (shape & 255) / 127.5 - 1 };
+        }
+        return { state: "blocked", h, level, coverage, voxel, plane };
       }
       return { state: "outside", h: settings.baseVoxelSize * 2 ** (settings.levels - 1), level: settings.levels };
     };
@@ -168,11 +181,34 @@ fn audit(@builtin(global_invocation_id) id: vec3u) {
     const list = pairs ?? points.flatMap((p) => directions.map((d) => [p, d]));
     for (const [p, d] of list) {
       {
+        // Same blocking rule as gi_world_trace (V4 stage 2): planar voxels block where the
+        // sampled path crosses their plane (sign change, or within the plane thickness on
+        // entry); every candidate blocks with its coverage probability (hash per ray and
+        // voxel, the CPU stepper's own random stream).
         let t = 0, result = { state: "sky", t: maxDistance };
+        let previous = null;
+        const ray = out.length;
         while (t < maxDistance) {
           const q = p.map((v, a) => v + d[a] * t);
           const r = probe(q);
-          if (r.state === "blocked") { result = { state: "blocked", t: +t.toFixed(2), at: q.map((v) => +v.toFixed(2)), level: r.level, coverage: r.coverage }; break; }
+          let candidate = false;
+          if (r.state === "blocked") {
+            if (!r.plane) {
+              candidate = true;
+            } else {
+              const side = (r.plane.normal[0] * (q[0] - r.plane.centre[0]) + r.plane.normal[1] * (q[1] - r.plane.centre[1]) +
+                r.plane.normal[2] * (q[2] - r.plane.centre[2])) / r.h - r.plane.offset;
+              candidate = previous?.voxel === r.voxel ? Math.sign(side) !== Math.sign(previous.side) : Math.abs(side) <= 0.13;
+              previous = { voxel: r.voxel, side };
+            }
+            if (candidate) {
+              const hash = Math.imul((ray + 1) * 2654435761 ^ (r.voxel + 1) * 40503, 2246822519) >>> 0;
+              candidate = r.coverage >= 0.999 || (hash / 4294967296) < r.coverage;
+            }
+          } else {
+            previous = null;
+          }
+          if (candidate) { result = { state: "blocked", t: +t.toFixed(2), at: q.map((v) => +v.toFixed(2)), level: r.level, coverage: r.coverage }; break; }
           if (r.state === "outside") { result = { state: "outside", t: +t.toFixed(2), level: r.level }; break; }
           t += r.h * 0.25;
         }

@@ -24,6 +24,9 @@ export const GI_RESIDENCY_CONTROL = Object.freeze({
   batchReferences: 11,
   batchMaxReferences: 12,
   batchMaxLevel: 13,
+  /** Set by the world store while a batch is built over several frames (GI world V4):
+   * no new batch is selected until it finishes. */
+  buildBusy: 14,
   /** Pending rows per level (written by select), then used physical slots per level (mark_used). */
   levelPending: 16,
   levelUsed: 32,
@@ -130,6 +133,7 @@ const C_SELECTED: u32 = ${C.selectedTotal}u;
 const C_BATCH_REFERENCES: u32 = ${C.batchReferences}u;
 const C_BATCH_MAX: u32 = ${C.batchMaxReferences}u;
 const C_BATCH_MAX_LEVEL: u32 = ${C.batchMaxLevel}u;
+const C_BUILD_BUSY: u32 = ${C.buildBusy}u;
 const C_LEVEL_PENDING: u32 = ${C.levelPending}u;
 const C_LEVEL_USED: u32 = ${C.levelUsed}u;
 const C_HEADER: u32 = ${C.headerWords}u;
@@ -307,8 +311,21 @@ var<workgroup> prior_free: u32;
 // fallback of every trace is built before finer detail). When the previous frame
 // could not grant slots, demotes the farthest bricks of the finest levels first
 // (giEvictionOrder); reserved coarse levels are never demoted.
+var<workgroup> build_busy: u32;
+
 @compute @workgroup_size(128)
 fn residency_select(@builtin(local_invocation_index) lane: u32) {
+  // A batch is still being built (store, cross-frame): select nothing and keep the
+  // counters of the frame that selected it (its rows are still pending).
+  if (lane == 0u) {
+    build_busy = atomicLoad(&control[C_BUILD_BUSY]);
+  }
+  if (workgroupUniformLoad(&build_busy) != 0u) {
+    if (lane == 0u) {
+      atomicStore(&control[C_BATCH], 0u);
+    }
+    return;
+  }
   if (lane == 0u) {
     atomicStore(&picked, 0u);
     atomicStore(&demoted, 0u);

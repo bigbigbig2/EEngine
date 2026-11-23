@@ -136,6 +136,10 @@ export const GI_WORLD_STORE_ABI = Object.freeze({
   /** Build list entry: row, slot, generation, flags, key xyz, level, M1 dirty, digest, reserved x2. */
   buildEntryWords: 12,
   buildScratchHeaderWords: 16,
+  /** Cross-frame build state in the scratch header (GI world V4): phase (0 idle,
+   * 1 a batch in flight), its entry count, the next frame's reference window, the
+   * windows the batch needs, and this frame's window. */
+  buildHeader: Object.freeze({ phase: 0, count: 1, nextRound: 2, rounds: 3, round: 4 }),
   /** Per queued brick scratch: winner, coverage flags and fixed-point triangle area per cell. */
   buildCellWords: 3,
   /** Fixed-point scale of the per-cell triangle area (voxel units squared). */
