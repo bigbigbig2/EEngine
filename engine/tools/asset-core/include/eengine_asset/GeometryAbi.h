@@ -2,9 +2,12 @@
 
 #include "GeometryLayoutV4.generated.h"
 #include "GeometryLayoutV5.generated.h"
+#include <algorithm>
 #include <array>
+#include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <stdexcept>
 
 namespace eengine::asset {
 
@@ -297,6 +300,58 @@ inline constexpr std::uint32_t GeometryVertexPayloadBytesV5(
     const auto bytes = count * format.streamBytesPerVertex +
         (format.tangentSignEncoding == 1u ? (count + 7u) / 8u : 0u);
     return (bytes + 3u) & ~3u;
+}
+
+/**
+ * Meshlets whose vertex offsets do not fit 16 bits per axis (a single coarse triangle can
+ * span more than 65,535 steps) set kMeshletV5WidePosition and append a high-word stream:
+ * u16 hx, hy, hz per vertex after every other stream (decision log M1-5). The offset is then
+ * low | high << 16; the decoded value is unchanged, so neighbours never crack.
+ */
+inline constexpr std::uint16_t kMeshletV5WidePosition = layout_v5::meshletFlags_widePosition;
+inline constexpr std::uint32_t kMeshletV5KnownFlags = 0x3fu;
+
+/** Byte offset of the wide high-word stream inside a meshlet's vertex payload. */
+inline constexpr std::uint32_t GeometryPositionHighOffsetV5(std::uint32_t count, const VertexFormatRecordV5& format) {
+    return count * format.streamBytesPerVertex + (format.tangentSignEncoding == 1u ? (count + 7u) / 8u : 0u);
+}
+
+inline constexpr std::uint32_t GeometryMeshletVertexBytesV5(
+    std::uint32_t count, const VertexFormatRecordV5& format, bool wide) {
+    const auto bytes = GeometryPositionHighOffsetV5(count, format) + (wide ? count * layout_v5::vertex_positionHighWidth : 0u);
+    return (bytes + 3u) & ~3u;
+}
+
+/** Integer lattice coordinate of p for step 2^stepLog2 (round half to even, exact). */
+inline std::int64_t QuantizeAxisV5(float p, int stepLog2) {
+    return std::int64_t(std::nearbyint(std::ldexp(double(p), -stepLog2)));
+}
+
+inline float DequantizeAxisV5(std::int64_t ip, int stepLog2) {
+    return float(std::ldexp(double(ip), stepLog2));
+}
+
+/** Worst-case 3D distance between a position and its quantized value: √3/2 · q. */
+inline double QuantizationErrorV5(int stepLog2) {
+    return 0.8660254037844387 * std::ldexp(1.0, stepLog2);
+}
+
+/**
+ * Step for a quantization domain: the largest q = 2^k with √3/2·q ≤ toleranceMetres, raised
+ * until every coordinate magnitude stays below 2^24·q (exact integer -> float). Throws when
+ * no k in [kMinPositionStepLog2V5, kMaxPositionStepLog2V5] satisfies both.
+ */
+inline int ChoosePositionStepLog2V5(double toleranceMetres, double maxAbsCoordinate) {
+    if (!(toleranceMetres > 0.0) || !std::isfinite(toleranceMetres) || !(maxAbsCoordinate >= 0.0) || !std::isfinite(maxAbsCoordinate))
+        throw std::runtime_error("Position quantization tolerance or bounds are invalid");
+    int k = int(std::floor(std::log2(toleranceMetres / 0.8660254037844387)));
+    while (QuantizationErrorV5(k) > toleranceMetres) --k;
+    while (QuantizationErrorV5(k + 1) <= toleranceMetres) ++k;
+    // 2^24 - 1 lattice steps, with one step of margin for rounding.
+    while (std::ldexp(maxAbsCoordinate, -k) >= double((std::int64_t{1} << 24) - 2)) ++k;
+    k = std::max(k, kMinPositionStepLog2V5);
+    if (k > kMaxPositionStepLog2V5) throw std::runtime_error("Position quantization domain is too large for a 2^24 lattice");
+    return k;
 }
 
 struct MeshletHeaderV5 {

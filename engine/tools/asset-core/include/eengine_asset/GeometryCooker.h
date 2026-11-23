@@ -170,6 +170,29 @@ struct CookedAssetV4 {
     std::vector<VertexFormatRecordV4> vertexFormats;
 };
 
+/**
+ * Geometry ABI V5 (OEGPACK 7, M1-5): group payloads use 56-byte meshlet headers with an
+ * integer origin and quantized positions; group errors and bounds include the quantization
+ * error √3/2·q, so every LOD and culling decision stays conservative.
+ */
+struct CookedAssetV5 {
+    Hash256 assetId{};
+    Hash256 recipeHash{};
+    float boundsSphere[4]{};
+    float boundsMin[3]{};
+    float boundsMax[3]{};
+    std::uint32_t sourceTriangleCount = 0u;
+    std::uint32_t leafMeshletCount = 0u;
+    std::uint32_t totalMeshletCount = 0u;
+    std::int32_t positionStepLog2 = 0;
+    std::uint32_t wideMeshlets = 0u;
+    double maxQuantizationError = 0.0;    // measured, ≤ QuantizationErrorV5(step)
+    std::vector<std::uint32_t> rootNodeIndices;
+    std::vector<GeometryHierarchyNodeV5> hierarchy;
+    std::vector<SerializedGroupV4> groups; // bytes in the V5 group layout
+    std::vector<VertexFormatRecordV5> vertexFormats;
+};
+
 struct GltfImportSelection {
     std::uint32_t mesh = kInvalidId;
     std::uint32_t primitive = kInvalidId;
@@ -201,6 +224,13 @@ struct GeometryCookExecutionV4 {
 };
 
 CookedAssetV4 CookGeometryAssetV4(
+    const CanonicalGeometryAsset& source,
+    const GeometryCookRecipeV4& recipe,
+    CookEvidenceV4& evidence,
+    const GeometryCookExecutionV4& execution = {});
+
+/** Requires recipe.positionQuantization == kPositionQuantizedV5. Same LOD build as V4. */
+CookedAssetV5 CookGeometryAssetV5(
     const CanonicalGeometryAsset& source,
     const GeometryCookRecipeV4& recipe,
     CookEvidenceV4& evidence,

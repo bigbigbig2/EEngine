@@ -44,11 +44,11 @@ const sum = (rows, f) => rows.reduce((s, r) => s + f(r), 0);
 const areaWeightedIou = (rows) => sum(rows, (r) => r.iou * r.sourceAreaTexels) / Math.max(1e-9, sum(rows, (r) => r.sourceAreaTexels));
 
 /**
- * p95 of the uniform scale (max column length) of every placement of each mesh: node world
- * matrix × EXT_mesh_gpu_instancing SCALE. Conservative: the largest instances need the finest
- * local tolerance.
+ * Quantile (default p95) of the uniform scale (max column length) of every placement of each
+ * mesh: node world matrix × EXT_mesh_gpu_instancing SCALE. The largest instances need the
+ * finest local tolerance; quantile 1 gives the maximum.
  */
-async function placementScales(gltf, gltfPath) {
+export async function placementScales(gltf, gltfPath, quantile = 0.95) {
   const scales = new Map();
   const add = (mesh, s) => { let l = scales.get(mesh); if (!l) scales.set(mesh, (l = [])); l.push(s); };
   const handles = new Map();
@@ -84,7 +84,7 @@ async function placementScales(gltf, gltfPath) {
   for (const handle of handles.values()) await handle.close();
   return new Map([...scales].map(([mesh, list]) => {
     list.sort((a, b) => a - b);
-    return [mesh, list[Math.min(list.length - 1, Math.floor(list.length * 0.95))]];
+    return [mesh, list[Math.min(list.length - 1, Math.floor(list.length * quantile))]];
   }));
 }
 

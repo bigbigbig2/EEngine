@@ -80,6 +80,7 @@ const sources = [
   join(coreDir, "src", "package", "OegPackWriter.cpp"),
   join(coreDir, "src", "vegetation", "Cardify.cpp"),
   join(coreDir, "src", "vegetation", "AssemblyDag.cpp"),
+  join(coreDir, "src", "geometry", "PositionQuantization.cpp"),
   join(coreDir, "cli", "main.cpp"),
   ...meshoptimizerSources,
   ...clipperSources,

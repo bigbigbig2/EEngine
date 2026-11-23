@@ -194,6 +194,44 @@ export function geometryVertexPayloadBytesV5(count: number, format: VertexFormat
   return Math.ceil(bytes / 4) * 4;
 }
 
+/** Meshlet flags (V4 bits 0–4 unchanged; bit 5 = wide position offsets, M1-5). */
+export const GEOMETRY_V5_MESHLET_FLAGS = L.meshletFlags;
+export const GEOMETRY_V5_MESHLET_KNOWN_FLAGS = 0x3f;
+
+/** Byte offset of the wide high-word stream (u16 hx, hy, hz per vertex) inside a meshlet's vertices. */
+export function geometryPositionHighOffsetV5(count: number, format: VertexFormatRecordV5): number {
+  return count * format.streamBytesPerVertex + (format.tangentSignEncoding === 1 ? Math.ceil(count / 8) : 0);
+}
+
+export function geometryMeshletVertexBytesV5(count: number, format: VertexFormatRecordV5, wide: boolean): number {
+  const bytes = geometryPositionHighOffsetV5(count, format) + (wide ? count * L.vertex.positionHighWidth : 0);
+  return Math.ceil(bytes / 4) * 4;
+}
+
+/**
+ * CPU oracle of the WGSL position decode for one meshlet of a V5 group payload:
+ * offset = u16 low (xy stream, z stream) | u16 high << 16 when the meshlet is wide;
+ * position = f32(origin + offset) × 2^positionStepLog2 (integer add, exact scale).
+ */
+export function decodeMeshletPositionsV5(group: DataView, meshlet: MeshletHeaderV5, format: VertexFormatRecordV5): Float32Array {
+  const count = meshlet.vertexCount;
+  const base = meshlet.vertexByteOffset;
+  const wide = (meshlet.flags & GEOMETRY_V5_MESHLET_FLAGS.widePosition) !== 0;
+  const z = base + format.positionZOffset * count;
+  const high = base + geometryPositionHighOffsetV5(count, format);
+  const q = 2 ** format.positionStepLog2;
+  const out = new Float32Array(count * 3);
+  for (let local = 0; local < count; ++local) {
+    const xy = base + format.positionOffset * count + local * 4;
+    const offsets = [group.getUint16(xy, true), group.getUint16(xy + 2, true), group.getUint16(z + local * 2, true)];
+    for (let axis = 0; axis < 3; ++axis) {
+      const value = wide ? offsets[axis]! + group.getUint16(high + local * 6 + axis * 2, true) * 65536 : offsets[axis]!;
+      out[local * 3 + axis] = (meshlet.positionOrigin[axis]! + value) * q;
+    }
+  }
+  return out;
+}
+
 export function encodeVertexFormatV5(view: DataView, at: number, format: VertexFormatRecordV5): void {
   view.setUint16(at, format.streamBytesPerVertex, true);
   view.setUint16(at + 2, format.attributeMask, true);

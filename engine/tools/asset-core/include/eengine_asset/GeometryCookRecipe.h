@@ -29,6 +29,15 @@ inline constexpr const char* kHierarchyMaxErrorV1 = "meshoptimizer-clod-max-erro
 inline constexpr const char* kBorderDilationTwoSidedV1 = "two-sided-v1";
 inline constexpr const char* kBorderDilationFoliageV1 = "foliage-v1";
 
+/**
+ * Position encodings. float32-object-space is geometry ABI V4 (OEGPACK 6). The quantized
+ * profile is ABI V5 (OEGPACK 7): one power-of-two step per quantization domain, chosen by
+ * the orchestrator (ChoosePositionStepLog2V5) and shared by every spatial cut of a source
+ * primitive, so neighbouring clusters decode shared vertices bit-identically.
+ */
+inline constexpr const char* kPositionFloat32V4 = "float32-object-space";
+inline constexpr const char* kPositionQuantizedV5 = "uniform-pow2-u16-v1";
+
 struct GeometryCookRecipeV4 {
     std::string instanceSemantics = "cast-receive-explicit-v1";
     std::string meshoptimizerRevision = "meshoptimizer-1.3-9e1f07b159d3";
@@ -46,7 +55,9 @@ struct GeometryCookRecipeV4 {
     std::string pagePackingAlgorithmVersion = "tier-locality-bounded-best-fit-16-v1";
     std::string pageCodecPolicy = "zstd-9-or-raw";
     std::string vertexProfileVersion = "static-pbr-soa-f32-v8";
-    std::string positionQuantization = "float32-object-space";
+    std::string positionQuantization = kPositionFloat32V4;
+    /** Quantized profile only: q = 2^positionStepLog2 metres. */
+    std::int32_t positionStepLog2 = 0;
     std::string queryProfile = "paged-independent-query-closure-v5";
     std::uint64_t bootstrapGeometryBudgetBytes = 64ull * 1024ull * 1024ull;
     std::string bootstrapBudgetPolicy = "scene-decoded-payload-hard-fail-v1";
@@ -59,5 +70,7 @@ std::string CanonicalRecipeJson(const GeometryCookRecipeV4& recipe);
 void ValidateRecipe(const GeometryCookRecipeV4& recipe);
 /** True for the certified coverage algorithm (the default). */
 bool UsesCertifiedCoverage(const GeometryCookRecipeV4& recipe);
+/** True for the ABI V5 quantized position profile. */
+bool UsesQuantizedPositions(const GeometryCookRecipeV4& recipe);
 
 }  // namespace eengine::asset

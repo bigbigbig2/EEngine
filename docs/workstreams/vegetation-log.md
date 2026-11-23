@@ -78,3 +78,9 @@ verifies:
 - asset-core：`AssemblyCook.h` / `src/vegetation/AssemblyDag.cpp`（部件拆分、粗层构建、不变量校验、报告）；`GeometryCooker.cpp` 加终端 cluster 捕获和 `BuildCoarseClusterLodV5`（clod 循环、调用方给第 0 层、sloppy 回退）；新子命令 `vegetation-assembly <job> <out>`。JS 编排 `engine/tools/vegetation/assembly-stage-a.mjs`（按 M1-3 的模式选部件原型和覆盖率图）。
 - Pine（`.local/pine-vegetation/assembly-v1/`，22 s，其中部件 cook 9.5 s）：77 个部件资产，17 个装配、62 个材质域，每个域 1 个根 cluster，最多 16 级；每个装配 167–2,112 个部件实例；435 个小组件被合并；`ValidateAssemblyDomainV5` 共 709,564 次检查，0 个无效域。第 0 层合计 336 万三角形，更粗层 332 万（见待验证问题 12）。
 - 契约：`vegetation-assembly-dag.test.mjs` 编译合成 oracle（60 张不相连卡片的枝条 × 300 个实例 + 一个球）：单根、10 级、4,030 次不变量检查，7 类损坏（E_proxy ±1 ulp、第 0 层误差 −1 ulp、粗 cluster 误差不一致、第二个根、代理号指错、组误差低于成员、cluster 丢失）全部被拒绝；部件拆分不丢三角形。
+
+## M1-5：位置量化（2026-11-23）
+
+- C++：recipe 新增 `uniform-pow2-u16-v1` 和 `positionStepLog2`（V4 recipe JSON 和资产 id 不变）；`CookGeometryAssetV5` 和 V4 共用同一个 LOD 构建，只在序列化时分叉（`QuantizeDomainV5`、`SerializeGroupV5`，56 B meshlet 头、u16 xy + z 流、宽 meshlet 高位流，误差和包围体加 δ）；`PositionQuantization.{h,cpp}` 解码校验；`geometry-v5-report` 子命令。TS：`decodeMeshletPositionsV5`。布局 JSON 加 `meshletFlags` 和 `positionHighWidth`，V4 生成文件不变。
+- Pine（`quantization-report.mjs`，194 个图元，12 线程 8 分钟，产物 `.local/pine-vegetation/quantization-v1/`）：0 失败，1,157 万次共享顶点比对没有一处裂缝，最大误差正好到界（√3/2·q）；解码后 670.4 → 541.4 MB（−19.2%），压缩后 446.9 → 336.6 MB（−24.7%），顶点字节 −21.5%；宽 meshlet 5,914 / 209,432。0.25 mm 对照见决策记录。数字见性能基线 2.11。
+- 契约：`vegetation-position-quantization.test.mjs`（球体两个材质域 + 200 m 地形：无裂缝、误差 ≤ q/2、包围体、宽 meshlet；地形左右两块分别 cook，共享列 161 个顶点逐位相同；确定性与线程数无关；6 类损坏全部拒绝；TS 解码窄 / 宽两组与 C++ 逐位一致）通过。

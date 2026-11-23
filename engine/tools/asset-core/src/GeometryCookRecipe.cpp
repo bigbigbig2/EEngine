@@ -26,7 +26,14 @@ void ValidateRecipe(const GeometryCookRecipeV4& r) {
     if (r.pageShift != kGeometryPageShiftV4) throw std::runtime_error("V4 pageShift must be 18");
     if (r.pagePackingAlgorithmVersion != "tier-locality-bounded-best-fit-16-v1") throw std::runtime_error("unsupported V4 page packing algorithm");
     if (r.pageCodecPolicy != "zstd-9-or-raw") throw std::runtime_error("V4 codec policy must be zstd-9-or-raw");
-    if (r.positionQuantization != "float32-object-space") throw std::runtime_error("V4 position quantization must be float32-object-space");
+    if (r.positionQuantization == kPositionFloat32V4) {
+        if (r.positionStepLog2 != 0) throw std::runtime_error("positionStepLog2 applies to the quantized profile only");
+    } else if (r.positionQuantization == kPositionQuantizedV5) {
+        if (r.positionStepLog2 < kMinPositionStepLog2V5 || r.positionStepLog2 > kMaxPositionStepLog2V5)
+            throw std::runtime_error("positionStepLog2 is outside [-24, 8]");
+    } else {
+        throw std::runtime_error("unsupported position quantization profile");
+    }
     if (r.queryProfile != "paged-independent-query-closure-v5") throw std::runtime_error("unsupported query profile");
     if (r.bootstrapBudgetPolicy != "scene-decoded-payload-hard-fail-v1") throw std::runtime_error("unsupported bootstrap budget policy");
     if (r.floatMode != "ieee754-nearest-no-fast-math") throw std::runtime_error("unsupported floatMode");
@@ -36,6 +43,10 @@ void ValidateRecipe(const GeometryCookRecipeV4& r) {
 
 bool UsesCertifiedCoverage(const GeometryCookRecipeV4& r) {
     return r.hierarchyAlgorithmVersion == kHierarchyCertifiedCoverageV7;
+}
+
+bool UsesQuantizedPositions(const GeometryCookRecipeV4& r) {
+    return r.positionQuantization == kPositionQuantizedV5;
 }
 
 std::string CanonicalRecipeJson(const GeometryCookRecipeV4& r) {
@@ -61,7 +72,10 @@ std::string CanonicalRecipeJson(const GeometryCookRecipeV4& r) {
       << "\",\"pagePackingAlgorithmVersion\":\"" << r.pagePackingAlgorithmVersion
       << "\",\"pageShift\":" << r.pageShift
       << ",\"positionQuantization\":\"" << r.positionQuantization
-      << "\",\"queryProfile\":\"" << r.queryProfile << "\""
+      << "\""
+      // V4 recipes keep their historical JSON (and asset ids); the step only exists in V5.
+      << (UsesQuantizedPositions(r) ? ",\"positionStepLog2\":" + std::to_string(r.positionStepLog2) : std::string())
+      << ",\"queryProfile\":\"" << r.queryProfile << "\""
       << ",\"simplifyFailureRatio\":" << r.simplifyFailureRatio
       << ",\"simplifyPermissive\":" << (r.simplifyPermissive ? "true" : "false")
       << ",\"simplifyTargetRatio\":" << r.simplifyTargetRatio

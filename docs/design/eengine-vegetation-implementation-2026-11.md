@@ -201,8 +201,13 @@ let ip = vec3i(origin) + vec3i(vec3u(ux, uy, uz));   // 整数相加
 let p  = vec3f(ip) * q;                              // q 是 2 的幂，乘法精确
 ```
 - 同一量化域里共享的顶点，整数值相同，所以解出的浮点数完全相同，cluster 之间不会裂缝。
-- `ip` 的绝对值上限是 2^24：超过时浮点转换不精确。cook 按域的包围体检查这一条，不满足就把步长放大一级。
-- 量化域规则（部件、装配粗层、斑块、非植被 Product）见架构设计的「位置量化与冷启动」。
+- `ip` 的绝对值上限是 2^24：超过时浮点转换不精确。步长由编排层用 `ChoosePositionStepLog2V5(容差, 最大 |坐标|)` 选（取满足 √3/2·q ≤ 容差的最大 2 的幂，再放大到坐标低于 2^24·q），写进 recipe 的 `positionStepLog2`（`positionQuantization = "uniform-pow2-u16-v1"`）；cook 只校验，坐标超界直接报错，不自行改步长。
+- **容差（决策记录 M1-5）**：世界空间 0.125 mm（1 m 处 1/8 像素，是卡片几何化轮廓下限的一半），除以该域放置缩放的最大值。
+- **量化域**：一个源图元（以及 cook 对它的全部空间切块）是一个域，所有切块用同一个步长，所以切块之间共享的边界顶点解出相同的值；部件、装配粗层、斑块各自是域（见架构设计「位置量化与冷启动」）。原文"整个非植被 Product 一个域"放宽为"按源图元"：不同源图元之间本来就不共享顶点。
+- **宽 meshlet**：一个三角形本身就可能跨过 65,535·q（地形的粗层），这时拆 cluster 也没用。这种 meshlet 置 meshlet 标志位 5（`widePosition`，`geometry-layout-v5.json` 的 `meshletFlags`），在所有顶点流之后追加一个高位流（每顶点 u16 hx、hy、hz，6 B），offset = 低 16 位 | 高 16 位 << 16；解码结果不变，所以和相邻 meshlet 不会裂缝。偏移：`geometryPositionHighOffsetV5(count, format) = count × streamBytesPerVertex + 符号位字节`；meshlet 顶点字节 = 上式 + count × 6（宽）后按 4 字节补齐。
+- **误差与包围体**：量化后每个顶点最多偏移 δ = √3/2·q。cook 把每个非终端组的误差加上 δ（向上取整），组包围球半径加 δ；meshlet 和组的 AABB 换成解码后位置的精确包围盒。V4 输出不受影响。
+- **校验（cook 时可跑，`ValidateQuantizedAssetV5`）**：从序列化字节解码全部 meshlet，检查流在载荷内、宽标志与偏移一致、解码位置在 meshlet / 组 AABB 和组球内、每轴误差 ≤ q/2、组误差 ≥ δ，以及无裂缝——同一个源位置（跨 meshlet、LOD 级、材质域）的所有出现解码出完全相同的位。
+- 实现：C++ `GeometryAbi.h`（`QuantizeAxisV5`、`ChoosePositionStepLog2V5`、宽流偏移）、`GeometryCooker.cpp`（`QuantizeDomainV5`、`SerializeGroupV5`、`CookGeometryAssetV5`）、`PositionQuantization.{h,cpp}`（解码与校验）；TS `GeometryAbiV5.ts::decodeMeshletPositionsV5`（WGSL 解码的 CPU 参照）。
 
 ### 3.6 体素组载荷
 
@@ -772,9 +777,9 @@ fn veg_rand(pixel: vec2u, frame: u32, plant_seed: u32, channel: u32) -> f32
 
 | 位置 | 文件 |
 |---|---|
-| C++ cook | `engine/tools/asset-core/src/vegetation/{Cardify,AssemblyBuilder,AssemblyDag,Voxelize,ScatterPatches,Cells}.cpp`（头文件在 `include/eengine_asset/`；Cardify M1-3 已建）、`src/geometry/PositionQuantization.{h,cpp}`、`vendor/{clipper2,earcut}`（M1-3） |
+| C++ cook | `engine/tools/asset-core/src/vegetation/{Cardify,AssemblyDag,Voxelize,ScatterPatches,Cells}.cpp`（头文件在 `include/eengine_asset/`；Cardify M1-3、AssemblyDag M1-4 已建，部件拆分并入 AssemblyDag）、`src/geometry/PositionQuantization.cpp` + `include/eengine_asset/PositionQuantization.h`（M1-5 已建）、`vendor/{clipper2,earcut}`（M1-3） |
 | 布局（M0-4 已建） | `engine/tools/asset-core/geometry-layout-v5.json`、`engine/src/assets/GeometryLayoutV5.generated.ts`、`include/eengine_asset/GeometryLayoutV5.generated.h` |
-| JS 编排 | `engine/tools/vegetation/{assembly-manifest,scene-assembly-input,coverage-descriptor,cardify-scene}.mjs`（M1-2、M1-3 已建）、`tools/pine-forest-pipeline/derive-vegetation-manifest.mjs`（M1-2）、`engine/tools/vegetation-bake/{bake.mjs,page/}` |
+| JS 编排 | `engine/tools/vegetation/{assembly-manifest,scene-assembly-input,coverage-descriptor,cardify-scene,assembly-stage-a,quantization-report}.mjs`（M1-2 至 M1-5 已建）、`tools/pine-forest-pipeline/derive-vegetation-manifest.mjs`（M1-2）、`engine/tools/vegetation-bake/{bake.mjs,page/}` |
 | 烘焙内核 | `engine/src/vegetation/bake/{VoxelAttributeBake,VisibilityGrid,ImpostorBake,GroundLayerBake}.ts` |
 | 格式 | `engine/src/assets/GeometryAbiV5.ts`、`engine/src/assets/OegPackV7.ts`、`engine/src/assets/geometry-product/VegetationSections.ts`；C++ `include/eengine_asset/VegetationFormat.h`（M1-1 已建，V5 结构同时加在 `GeometryAbi.h` / `OegPackFormat.h`） |
 | 运行时 | `engine/src/gpu/{VegetationAbi,VegetationScene,ImpostorAtlasPool}.ts`、`engine/src/render/vegetation/{VegetationClassify,VoxelRasterPass,ImpostorRasterPass}.ts`、`engine/src/shaders/{vegetation_classify,vegetation_voxel_raster,vegetation_impostor,vegetation_surface}.ts` |

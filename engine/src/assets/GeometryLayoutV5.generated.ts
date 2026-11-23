@@ -22,7 +22,8 @@ export const GEOMETRY_LAYOUT_V5 = {
     "positionEncoding": 3,
     "positionStepLog2RecordByte": 12,
     "requiredMask": 3,
-    "knownMask": 63
+    "knownMask": 63,
+    "positionHighWidth": 6
   },
   "assetFlags": {
     "part": 1,
@@ -41,5 +42,13 @@ export const GEOMETRY_LAYOUT_V5 = {
     "voxel": 64,
     "partProxy": 128,
     "runtimeEffective": 256
+  },
+  "meshletFlags": {
+    "opaque": 1,
+    "mask": 2,
+    "blend": 4,
+    "twoSided": 8,
+    "castsShadow": 16,
+    "widePosition": 32
   }
 } as const;

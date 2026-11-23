@@ -4,6 +4,8 @@
 #include "eengine_asset/Cardify.h"
 #include "eengine_asset/CookedGeometryDomain.h"
 #include "eengine_asset/NativePath.h"
+#include "eengine_asset/GeometryZstd.h"
+#include "eengine_asset/PositionQuantization.h"
 #include "../src/ParallelFor.h"
 #include <chrono>
 
@@ -67,6 +69,7 @@ void PrintUsage() {
         << "eengine-asset-cooker validate <pack.oegpack> [--metadata-only]\n"
         << "eengine-asset-cooker cardify <in.prototype> <coverage.ecov> <out.prototype> [--tolerance X] [--cap N] [--retries N] [--threads N] [--iou-samples N]\n"
         << "eengine-asset-cooker vegetation-assembly <job.txt> <out-dir> [--threads N]\n"
+        << "eengine-asset-cooker geometry-v5-report <list.txt> <out-dir> [--threads N]\n"
         << "Options:\n"
         << "  --threads N                 bounded geometry build concurrency\n"
         << "  --memory-limit N            hard process commit limit in bytes (Windows)\n"
@@ -86,6 +89,118 @@ void PrintUsage() {
 namespace {
 std::unique_ptr<eengine::asset::CanonicalGeometryAsset> prepared;
 std::string preparedPath;
+
+/** Sequential 256 KiB page fill of serialized groups, then zstd-9-or-raw per page (pack estimate). */
+std::uint64_t EstimatePackedBytes(const std::vector<eengine::asset::SerializedGroupV4>& groups) {
+    std::uint64_t total = 0u;
+    std::vector<unsigned char> page;
+    const auto flush = [&]() {
+        if (page.empty()) return;
+        const auto encoded = eengine::asset::EncodeGeometryZstd(page);
+        total += std::min<std::uint64_t>(encoded.size(), page.size());
+        page.clear();
+    };
+    for (const auto& group : groups) {
+        if (page.size() + group.bytes.size() > eengine::asset::kGeometryPageBytesV4) flush();
+        page.insert(page.end(), group.bytes.begin(), group.bytes.end());
+    }
+    flush();
+    return total;
+}
+
+/**
+ * M1-5 report. List file, one prototype per line: <id> <canonical prototype> <tolerance metres>.
+ * Each prototype is one quantization domain; its step is ChoosePositionStepLog2V5(tolerance,
+ * max |bounds|). Cooks V4 and V5 with the default recipe, validates the V5 decode (cracks,
+ * error, bounds) and writes <out>/geometry-v5-report.json.
+ */
+int RunGeometryV5Report(const std::string& listPath, const std::string& outDir, std::uint32_t threads) {
+    using namespace eengine::asset;
+    struct Item { std::string id, path; double tolerance = 0.0; };
+    std::vector<Item> items;
+    std::ifstream list(NativePath(listPath));
+    if (!list) throw std::runtime_error("Cannot open geometry-v5-report list: " + listPath);
+    for (std::string line; std::getline(list, line);) {
+        if (!line.empty() && line.back() == '\r') line.pop_back();
+        if (line.empty() || line[0] == '#') continue;
+        std::istringstream in(line);
+        Item item;
+        in >> item.id >> item.path >> item.tolerance;
+        if (!in || !(item.tolerance > 0.0)) throw std::runtime_error("Invalid report line: " + line);
+        items.push_back(item);
+    }
+    struct Row {
+        int step = 0;
+        std::uint64_t triangles = 0u, v4Bytes = 0u, v5Bytes = 0u, v4Packed = 0u, v5Packed = 0u;
+        std::uint64_t v4VertexBytes = 0u, v5VertexBytes = 0u;
+        QuantizationCheckV5 check;
+        std::string error;
+    };
+    std::vector<Row> rows(items.size());
+    const auto started = std::chrono::steady_clock::now();
+    ParallelFor(items.size(), threads, [&](std::size_t i) {
+        auto& row = rows[i];
+        try {
+            const auto asset = ReadCanonicalPrototype(items[i].path);
+            double maxAbs = 0.0;
+            for (unsigned axis = 0u; axis < 3u; ++axis)
+                maxAbs = std::max({maxAbs, std::abs(double(asset.boundsMin[axis])), std::abs(double(asset.boundsMax[axis]))});
+            row.step = ChoosePositionStepLog2V5(items[i].tolerance, maxAbs);
+            GeometryCookRecipeV4 v4;
+            GeometryCookRecipeV4 v5;
+            v5.positionQuantization = kPositionQuantizedV5;
+            v5.positionStepLog2 = row.step;
+            CookEvidenceV4 e4, e5;
+            const auto cooked4 = CookGeometryAssetV4(asset, v4, e4);
+            const auto cooked5 = CookGeometryAssetV5(asset, v5, e5);
+            row.check = ValidateQuantizedAssetV5(cooked5, asset);
+            row.triangles = e4.sourceTriangles;
+            for (const auto& g : cooked4.groups) row.v4Bytes += g.bytes.size();
+            for (const auto& g : cooked5.groups) row.v5Bytes += g.bytes.size();
+            row.v4VertexBytes = e4.serializedVertexBytes;
+            row.v5VertexBytes = e5.serializedVertexBytes;
+            row.v4Packed = EstimatePackedBytes(cooked4.groups);
+            row.v5Packed = EstimatePackedBytes(cooked5.groups);
+        } catch (const std::exception& error) {
+            row.error = error.what();
+        }
+    });
+    std::ostringstream report;
+    report.precision(9);
+    report << "{\"schema\":\"eengine-geometry-v5-report-v1\",\"items\":[";
+    std::uint64_t t4 = 0u, t5 = 0u, p4 = 0u, p5 = 0u, vb4 = 0u, vb5 = 0u, wide = 0u, meshlets = 0u, shared = 0u, failures = 0u;
+    double worstRatio = 0.0;
+    for (std::size_t i = 0u; i < items.size(); ++i) {
+        const auto& r = rows[i];
+        report << (i ? "," : "") << "{\"id\":\"" << items[i].id << "\",\"tolerance\":" << items[i].tolerance << ",\"step\":" << r.step;
+        if (!r.error.empty()) { report << ",\"error\":\"" << r.error << "\"}"; ++failures; continue; }
+        report << ",\"triangles\":" << r.triangles << ",\"v4Bytes\":" << r.v4Bytes << ",\"v5Bytes\":" << r.v5Bytes
+               << ",\"v4VertexBytes\":" << r.v4VertexBytes << ",\"v5VertexBytes\":" << r.v5VertexBytes
+               << ",\"v4Packed\":" << r.v4Packed << ",\"v5Packed\":" << r.v5Packed << ",\"check\":" << QuantizationCheckJsonV5(r.check) << "}";
+        t4 += r.v4Bytes; t5 += r.v5Bytes; p4 += r.v4Packed; p5 += r.v5Packed; vb4 += r.v4VertexBytes; vb5 += r.v5VertexBytes;
+        wide += r.check.wideMeshlets; meshlets += r.check.meshlets; shared += r.check.sharedOccurrences;
+        worstRatio = std::max(worstRatio, r.check.bound > 0.0 ? r.check.maxError / r.check.bound : 0.0);
+    }
+    const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - started).count();
+    std::ostringstream totals;
+    totals.precision(6);
+    totals << "{\"items\":" << items.size() << ",\"failures\":" << failures << ",\"v4Bytes\":" << t4 << ",\"v5Bytes\":" << t5
+           << ",\"decodedReduction\":" << (t4 ? 1.0 - double(t5) / double(t4) : 0.0)
+           << ",\"v4Packed\":" << p4 << ",\"v5Packed\":" << p5 << ",\"packedReduction\":" << (p4 ? 1.0 - double(p5) / double(p4) : 0.0)
+           << ",\"vertexBytesReduction\":" << (vb4 ? 1.0 - double(vb5) / double(vb4) : 0.0)
+           << ",\"meshlets\":" << meshlets << ",\"wideMeshlets\":" << wide << ",\"sharedOccurrences\":" << shared
+           << ",\"worstErrorOverBound\":" << worstRatio << ",\"wallMilliseconds\":" << ms << "}";
+    report << "],\"totals\":" << totals.str() << "}";
+    std::filesystem::create_directories(NativePath(outDir));
+    std::ofstream out(NativePath(outDir + "/geometry-v5-report.json"));
+    out << report.str() << "\n";
+    if (!out) throw std::runtime_error("Cannot write geometry-v5 report");
+    std::cout << totals.str() << "\n";
+    for (std::size_t i = 0u; i < items.size(); ++i)
+        if (!rows[i].error.empty()) std::cerr << items[i].id << ": " << rows[i].error << "\n";
+    return failures == 0u ? 0 : 1;
+}
+
 
 /**
  * Vegetation stage A, assembly part (M1-4). Job file, one record per line:
@@ -251,6 +366,15 @@ int RunCommand(int argc, char** argv) {
             eengine::asset::ValidateOegPackV4File(argv[2], !metadataOnly);
             std::cout << "{\"valid\":true,\"path\":\"" << argv[2] << "\"}\n";
             return 0;
+        }
+        if (std::string(argv[1]) == "geometry-v5-report") {
+            if (argc != 4 && argc != 6) throw std::runtime_error("geometry-v5-report requires a list file and an output directory");
+            std::uint32_t threads = std::max(1u, std::thread::hardware_concurrency());
+            if (argc == 6) {
+                if (std::string(argv[4]) != "--threads") throw std::runtime_error("unknown geometry-v5-report option");
+                threads = std::max(1u, ParseU32(argv[5], "threads"));
+            }
+            return RunGeometryV5Report(argv[2], argv[3], threads);
         }
         if (std::string(argv[1]) == "vegetation-assembly") {
             if (argc != 4 && argc != 6) throw std::runtime_error("vegetation-assembly requires a job file and an output directory");

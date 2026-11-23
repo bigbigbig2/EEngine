@@ -271,6 +271,19 @@ GI P50 2.69 ms，整帧 GPU P95 19.5 ms；参考 arcade / atrium / gallery 1.63 
 | 不变量检查 / 无效域 | 709,564 / 0 |
 | 耗时（部件 cook / 合计） | 9.5 s / 22.0 s |
 
+## 2.11 位置量化（M1-5，2026-11-23，Pine 194 个图元，离线 CPU 12 线程）
+
+条件：`quantization-report.mjs`（asset-core `geometry-v5-report`），默认 recipe；part 模式的 MASK 图元用卡片几何化后的原型。"压缩后"是按 256 KiB 顺序装页、每页 zstd-9-or-raw 的估计。产物 `.local/pine-vegetation/quantization-{v1,w250}/`（未提交）。
+
+| 世界容差 | 解码后 V4 → V5 | 压缩后 V4 → V5 | 顶点字节 | 宽 meshlet | 最大误差 / 上界 |
+| --- | --- | --- | ---: | ---: | ---: |
+| 0.125 mm（采用） | 670.4 → 541.4 MB（−19.2%） | 446.9 → 336.6 MB（−24.7%） | −21.5% | 5,914 / 209,432 | 1.00 |
+| 0.25 mm（对照） | 670.4 → 538.0 MB（−19.7%） | 446.9 → 328.9 MB（−26.4%） | −22.1% | 1,066 / 209,432 | 1.00 |
+
+- 步长分布（0.125 mm）：2^-15 × 24、2^-14 × 100、2^-13 × 53、2^-12 × 17。
+- 地形（最大的单件，126.7 MB）只降 13.2%：35,717 个 meshlet 里 5,556 个是宽的。小树苗和针叶枝条降 19–22%（压缩后 30–33%）。
+- 共享顶点比对 11,569,343 次，裂缝 0。
+
 ## 3. 历史数据
 
 Surfel GI V2 与 GI V3（M0–M5）的隔离实测已随方案退役，见 [GI V3 M0–M5 设计](../history/design/eengine-gi-v3-surface-radiance-2026-11.md) 与 Git `7241c20a` 及之前版本。V6 各阶段的完整过程见 [V6 全引擎收敛记录](../history/implementation/eengine-v6-overall-convergence-2026-11.md)。

@@ -17,6 +17,7 @@
 #include <limits>
 #include <numeric>
 #include <stdexcept>
+#include <type_traits>
 
 namespace eengine::asset {
 namespace {
@@ -53,6 +54,10 @@ struct DomainProduct {
     std::uint32_t leafMeshlets = 0u;
     std::uint32_t totalMeshlets = 0u;
     VertexFormatRecordV4 vertexFormat{};
+    // ABI V5 (quantized positions) only.
+    VertexFormatRecordV5 vertexFormatV5{};
+    std::uint32_t wideMeshlets = 0u;
+    double maxQuantizationError = 0.0;
 };
 
 constexpr float kInfinity = std::numeric_limits<float>::infinity();
@@ -378,6 +383,189 @@ SerializedGroupV4 SerializeGroup(
             PackVertex(output.bytes, vertexCursor, meshletHeader.vertexCount, local, value, format);
         }
         const auto vertexBytes = GeometryVertexPayloadBytes(meshletHeader.vertexCount, format);
+        evidence.serializedVertexBytes += vertexBytes;
+        if (group.lodLevel == 0u) {
+            evidence.leafVertices += meshletHeader.vertexCount;
+            evidence.leafTriangles += meshletHeader.triangleCount;
+        } else {
+            evidence.parentVertices += meshletHeader.vertexCount;
+            evidence.parentTriangles += meshletHeader.triangleCount;
+        }
+        vertexCursor += vertexBytes;
+    }
+    return output;
+}
+
+// --- Geometry ABI V5: quantized positions (vegetation M1-5) ----------------------------
+
+/** Per meshlet lattice coordinates (round(p / q)) of its local vertices. */
+struct QuantizedMeshletV5 {
+    std::vector<std::array<std::int64_t, 3>> lattice;
+    std::array<std::int64_t, 3> origin{};
+    bool wide = false;
+};
+
+/**
+ * Quantizes every meshlet of a domain to step 2^k, replaces meshlet bounds by the exact
+ * bounds of the decoded positions and adds √3/2·q to group errors and sphere radii, so LOD
+ * and culling remain conservative for the geometry actually drawn. One step per domain:
+ * a position shared by several meshlets (group borders, LOD seams) has one lattice value.
+ */
+std::vector<QuantizedMeshletV5> QuantizeDomainV5(const MaterialDomain& source, std::vector<Group>& groups,
+                                                 std::vector<Meshlet>& meshlets, int stepLog2, double& maxError) {
+    const std::int64_t limit = (std::int64_t{1} << 24) - 1;
+    const double delta = QuantizationErrorV5(stepLog2);
+    std::vector<QuantizedMeshletV5> out(meshlets.size());
+    for (std::size_t m = 0u; m < meshlets.size(); ++m) {
+        auto& meshlet = meshlets[m];
+        auto& q = out[m];
+        q.lattice.resize(meshlet.vertices.size());
+        std::array<std::int64_t, 3> lo{limit, limit, limit}, hi{-limit, -limit, -limit};
+        std::fill_n(meshlet.bboxMin, 3u, kInfinity);
+        std::fill_n(meshlet.bboxMax, 3u, -kInfinity);
+        for (std::size_t local = 0u; local < meshlet.vertices.size(); ++local) {
+            const float* p = meshlet.positions.empty() ? source.vertices[meshlet.vertices[local]].position : meshlet.positions[local].data();
+            double squared = 0.0;
+            for (std::uint32_t axis = 0u; axis < 3u; ++axis) {
+                const auto ip = QuantizeAxisV5(p[axis], stepLog2);
+                if (ip > limit || ip < -limit)
+                    throw std::runtime_error("Position exceeds the 2^24 lattice of positionStepLog2 " + std::to_string(stepLog2) + "; choose a coarser step");
+                q.lattice[local][axis] = ip;
+                lo[axis] = std::min(lo[axis], ip);
+                hi[axis] = std::max(hi[axis], ip);
+                const float decoded = DequantizeAxisV5(ip, stepLog2);
+                meshlet.bboxMin[axis] = std::min(meshlet.bboxMin[axis], decoded);
+                meshlet.bboxMax[axis] = std::max(meshlet.bboxMax[axis], decoded);
+                const double d = double(decoded) - p[axis];
+                squared += d * d;
+            }
+            maxError = std::max(maxError, std::sqrt(squared));
+        }
+        q.origin = lo;
+        for (std::uint32_t axis = 0u; axis < 3u; ++axis) q.wide = q.wide || hi[axis] - lo[axis] > 0xffff;
+    }
+    for (auto& group : groups) {
+        std::fill_n(group.bboxMin, 3u, kInfinity);
+        std::fill_n(group.bboxMax, 3u, -kInfinity);
+        for (const auto id : group.meshletIds)
+            MergeAabb(group.bboxMin, group.bboxMax, meshlets[id].bboxMin, meshlets[id].bboxMax, group.bboxMin, group.bboxMax);
+        group.sphere[3] = std::nextafter(float(double(group.sphere[3]) + delta), kInfinity);
+        if (group.parentError != FLT_MAX) group.parentError = std::nextafter(float(double(group.parentError) + delta), kInfinity);
+    }
+    return out;
+}
+
+void PackVertexV5(std::vector<std::uint8_t>& bytes, std::uint32_t base, std::uint32_t count, std::uint32_t local,
+                  const CanonicalVertex& vertex, const std::array<std::int64_t, 3>& offset,
+                  const VertexFormatRecordV5& format, bool wide) {
+    for (std::uint32_t axis = 0u; axis < 3u; ++axis)
+        if (offset[axis] < 0 || offset[axis] > (wide ? 0x01ffffff : 0xffff)) throw std::logic_error("Quantized offset exceeds its stream");
+    const auto zOffset = GeometryPositionZOffsetV5(format.attributeMask);
+    const auto xy = base + format.positionOffset * count + local * 4u;
+    WriteU16(bytes, xy, std::uint16_t(offset[0] & 0xffff));
+    WriteU16(bytes, xy + 2u, std::uint16_t(offset[1] & 0xffff));
+    WriteU16(bytes, base + zOffset * count + local * 2u, std::uint16_t(offset[2] & 0xffff));
+    if (wide) {
+        const auto high = base + GeometryPositionHighOffsetV5(count, format) + local * 6u;
+        for (std::uint32_t axis = 0u; axis < 3u; ++axis) WriteU16(bytes, high + axis * 2u, std::uint16_t(offset[axis] >> 16));
+    }
+    const auto oct = [&](std::uint8_t stream, const float* value) {
+        const auto encoded = EncodeOct(value[0], value[1], value[2]);
+        const auto at = base + stream * count + local * 4u;
+        WriteU16(bytes, at, std::uint16_t(encoded[0]));
+        WriteU16(bytes, at + 2u, std::uint16_t(encoded[1]));
+    };
+    oct(format.normalOffset, vertex.normal);
+    if (format.tangentOffset != 0xffu) {
+        oct(format.tangentOffset, vertex.tangent);
+        // Sign stream follows z (SNORM16) or every stream (bits), as in V4.
+        const auto at = base + count * (format.streamBytesPerVertex - (format.tangentSignEncoding == 2u ? 2u : 0u));
+        if (format.tangentSignEncoding == 1u) {
+            if (vertex.tangent[3] < 0.0f) bytes[at + local / 8u] |= std::uint8_t(1u << (local & 7u));
+        } else {
+            WriteU16(bytes, at + local * 2u, std::uint16_t(ToSnorm16(vertex.tangent[3])));
+        }
+    }
+    const auto uv = [&](std::uint8_t stream, const float* value) {
+        if (stream == 0xffu) return;
+        const auto at = base + stream * count + local * 4u;
+        WriteU16(bytes, at, FloatToHalf(value[0])); WriteU16(bytes, at + 2u, FloatToHalf(value[1]));
+    };
+    uv(format.uv0Offset, vertex.uv0); uv(format.uv1Offset, vertex.uv1);
+    if (format.colorOffset != 0xffu) for (std::uint32_t i = 0u; i < 4u; ++i) {
+        bytes[base + format.colorOffset * count + local * 4u + i] =
+            std::uint8_t(std::lround(std::max(0.0f, std::min(1.0f, vertex.color[i])) * 255.0f));
+    }
+}
+
+SerializedGroupV4 SerializeGroupV5(
+    const MaterialDomain& source, const Group& group, const std::vector<Meshlet>& meshlets,
+    const std::vector<QuantizedMeshletV5>& quantized, const std::vector<std::uint32_t>& oldToSerialized,
+    std::uint8_t vertexFormatId, const VertexFormatRecordV5& format, CookEvidenceV4& evidence) {
+    const std::uint32_t meshletCount = std::uint32_t(group.meshletIds.size());
+    const std::uint32_t headersEnd = 64u + meshletCount * layout_v5::meshletHeaderBytes;
+    const std::uint32_t triangleStart = AlignUp(headersEnd, 16u);
+    std::uint32_t triangleCursor = triangleStart;
+    for (std::uint32_t id : group.meshletIds) triangleCursor += AlignUp(std::uint32_t(meshlets[id].triangles.size()), 4u);
+    const std::uint32_t vertexStart = AlignUp(triangleCursor, 16u);
+    std::uint32_t vertexCursor = vertexStart;
+    for (std::uint32_t id : group.meshletIds)
+        vertexCursor += GeometryMeshletVertexBytesV5(std::uint32_t(meshlets[id].vertices.size()), format, quantized[id].wide);
+    const std::uint32_t payloadBytes = AlignUp(vertexCursor, 16u);
+    if (payloadBytes > kGeometryPageBytesV4) throw std::runtime_error("group payload exceeds one 256 KiB page");
+    SerializedGroupV4 output;
+    output.bytes.resize(payloadBytes, 0u);
+    output.lodLevel = group.lodLevel;
+    output.flags = 0u;
+    if (group.simplificationFallback) output.flags |= kGroupSimplificationFallback;
+    if (source.meshletFlags & kMeshletOpaque) output.flags |= kGroupOpaque;
+    if (source.meshletFlags & kMeshletMask) output.flags |= kGroupMask;
+    if (source.meshletFlags & kMeshletBlend) output.flags |= kGroupBlend;
+    if (source.meshletFlags & kMeshletTwoSided) output.flags |= kGroupTwoSided;
+    GroupHeaderV5 header{};
+    std::copy(group.sphere, group.sphere + 4, header.boundsSphere);
+    std::copy(group.bboxMin, group.bboxMin + 3, header.bboxMin);
+    std::copy(group.bboxMax, group.bboxMax + 3, header.bboxMax);
+    header.parentError = group.parentError; header.meshletCount = std::uint16_t(meshletCount);
+    header.lodLevel = group.lodLevel; header.vertexFormatId = vertexFormatId;
+    header.meshletHeaderOffset = 64u; header.triangleDataOffset = triangleStart;
+    header.vertexDataOffset = vertexStart; header.payloadBytes = payloadBytes;
+    EncodeRecordV4(output.bytes.data(), header);
+    triangleCursor = triangleStart; vertexCursor = vertexStart;
+    for (std::uint32_t i = 0; i < meshletCount; ++i) {
+        const auto id = group.meshletIds[i];
+        const Meshlet& meshlet = meshlets[id];
+        const auto& q = quantized[id];
+        MeshletHeaderV5 meshletHeader{};
+        meshletHeader.vertexCount = std::uint8_t(meshlet.vertices.size());
+        meshletHeader.triangleCount = std::uint8_t(meshlet.triangles.size() / 3u);
+        meshletHeader.vertexByteOffset = vertexCursor;
+        meshletHeader.triangleByteOffset = triangleCursor;
+        meshletHeader.refineGroupId = meshlet.refineGroupId == kInvalidId ? kInvalidId : oldToSerialized[meshlet.refineGroupId];
+        meshletHeader.materialId = source.materialId;
+        meshletHeader.flags = std::uint16_t(source.meshletFlags | (q.wide ? kMeshletV5WidePosition : 0u));
+        std::copy(meshlet.bboxMin, meshlet.bboxMin + 3, meshletHeader.bboxMin);
+        std::copy(meshlet.bboxMax, meshlet.bboxMax + 3, meshletHeader.bboxMax);
+        for (std::uint32_t axis = 0u; axis < 3u; ++axis) meshletHeader.positionOrigin[axis] = std::int32_t(q.origin[axis]);
+        EncodeRecordV5(output.bytes.data() + 64u + i * layout_v5::meshletHeaderBytes, meshletHeader);
+        std::copy(meshlet.triangles.begin(), meshlet.triangles.end(), output.bytes.begin() + triangleCursor);
+        triangleCursor += AlignUp(std::uint32_t(meshlet.triangles.size()), 4u);
+        if (meshlet.stablePrimitiveIds.size() != meshletHeader.triangleCount)
+            throw std::runtime_error("Serialized meshlet lacks triangle identity");
+        output.stablePrimitiveIds.insert(output.stablePrimitiveIds.end(),
+            meshlet.stablePrimitiveIds.begin(), meshlet.stablePrimitiveIds.end());
+        for (std::uint32_t local = 0u; local < meshlet.vertices.size(); ++local) {
+            const auto vertex = meshlet.vertices[local];
+            CanonicalVertex value = source.vertices[vertex];
+            if (!meshlet.positions.empty()) std::copy_n(meshlet.positions[local].data(), 3u, value.position);
+            const bool sourcePosition = std::memcmp(value.position, source.vertices[vertex].position, sizeof(value.position)) == 0;
+            if (meshlet.refineGroupId == kInvalidId && !sourcePosition) throw std::runtime_error("Dilation changed an exact leaf");
+            output.sourceVertexIds.push_back(sourcePosition ? vertex : kInvalidId);
+            std::array<std::int64_t, 3> offset{};
+            for (std::uint32_t axis = 0u; axis < 3u; ++axis) offset[axis] = q.lattice[local][axis] - q.origin[axis];
+            PackVertexV5(output.bytes, vertexCursor, meshletHeader.vertexCount, local, value, offset, format, q.wide);
+        }
+        const auto vertexBytes = GeometryMeshletVertexBytesV5(meshletHeader.vertexCount, format, q.wide);
         evidence.serializedVertexBytes += vertexBytes;
         if (group.lodLevel == 0u) {
             evidence.leafVertices += meshletHeader.vertexCount;
@@ -784,19 +972,30 @@ DomainProduct CookDomain(const MaterialDomain& source, const GeometryCookRecipeV
     }
     ValidateLodBuild(groups, meshlets);
     evidence.identityWallMilliseconds += phaseMs();
+    const bool quantize = UsesQuantizedPositions(recipe);
+    DomainProduct product;
+    std::vector<QuantizedMeshletV5> quantized;
+    if (quantize) {
+        quantized = QuantizeDomainV5(source, groups, meshlets, recipe.positionStepLog2, product.maxQuantizationError);
+        product.wideMeshlets = std::uint32_t(std::count_if(quantized.begin(), quantized.end(), [](const auto& q) { return q.wide; }));
+    }
     std::vector<std::uint32_t> order(groups.size()); std::iota(order.begin(), order.end(), 0u);
     std::stable_sort(order.begin(), order.end(), [&](std::uint32_t a, std::uint32_t b) {
         return groups[a].lodLevel != groups[b].lodLevel ? groups[a].lodLevel > groups[b].lodLevel : a < b;
     });
     std::vector<std::uint32_t> oldToSerialized(groups.size());
     for (std::uint32_t i = 0u; i < order.size(); ++i) oldToSerialized[order[i]] = i;
-    DomainProduct product;
-    product.vertexFormat = MakeVertexFormat(source.attributeMask & source.emissionMask);
-    if ((source.attributeMask & source.emissionMask & kAttributeTangent) && std::all_of(source.vertices.begin(), source.vertices.end(),
-        [](const auto& vertex) { return vertex.tangent[3] == -1.0f || vertex.tangent[3] == 1.0f; })) {
+    const auto liveMask = std::uint16_t(source.attributeMask & source.emissionMask);
+    const bool exactSigns = (liveMask & kAttributeTangent) && std::all_of(source.vertices.begin(), source.vertices.end(),
+        [](const auto& vertex) { return vertex.tangent[3] == -1.0f || vertex.tangent[3] == 1.0f; });
+    product.vertexFormat = MakeVertexFormat(liveMask);
+    if (exactSigns) {
         product.vertexFormat.tangentSignEncoding = 1u;
         product.vertexFormat.streamBytesPerVertex -= 2u;
     }
+    if (quantize)
+        product.vertexFormatV5 = GeometryVertexFormatV5(liveMask, (liveMask & kAttributeTangent) ? (exactSigns ? 1u : 2u) : 0u,
+                                                        std::int8_t(recipe.positionStepLog2));
     std::vector<std::uint8_t> hasCoarseParent(groups.size(), 0u);
     std::uint32_t leafCount = 0u, nextPrimitive = std::uint32_t(source.indices.size() / 3u);
     for (auto& meshlet : meshlets) {
@@ -808,7 +1007,9 @@ DomainProduct CookDomain(const MaterialDomain& source, const GeometryCookRecipeV
         }
     }
     for (const auto oldId : order) {
-        auto serialized = SerializeGroup(source, groups[oldId], meshlets, oldToSerialized, 0u, product.vertexFormat, evidence);
+        auto serialized = quantize
+            ? SerializeGroupV5(source, groups[oldId], meshlets, quantized, oldToSerialized, 0u, product.vertexFormatV5, evidence)
+            : SerializeGroup(source, groups[oldId], meshlets, oldToSerialized, 0u, product.vertexFormat, evidence);
         serialized.localStableId = oldToSerialized[oldId];
         if (!hasCoarseParent[oldId]) {
             serialized.flags |= kGroupBootstrap;
@@ -834,14 +1035,33 @@ void PatchGroupIds(SerializedGroupV4& group, std::uint32_t groupBase, std::uint8
     }
 }
 
+void PatchGroupIdsV5(SerializedGroupV4& group, std::uint32_t groupBase, std::uint8_t vertexFormatId) {
+    GroupHeaderV5 header{}; DecodeRecordV4(group.bytes.data(), &header);
+    header.vertexFormatId = vertexFormatId; EncodeRecordV4(group.bytes.data(), header);
+    for (std::uint32_t i = 0; i < header.meshletCount; ++i) {
+        std::uint8_t* address = group.bytes.data() + header.meshletHeaderOffset + i * layout_v5::meshletHeaderBytes;
+        MeshletHeaderV5 meshlet{}; DecodeRecordV5(address, &meshlet);
+        if (meshlet.refineGroupId != kInvalidId) meshlet.refineGroupId += groupBase;
+        EncodeRecordV5(address, meshlet);
+    }
+}
+
 }  // namespace
 
-CookedAssetV4 CookGeometryAssetV4(
+namespace {
+
+/** Shared asset loop of the V4 and V5 cooks; only serialization differs (CookDomain). */
+template <typename Output>
+Output CookGeometryAssetImpl(
     const CanonicalGeometryAsset& source, const GeometryCookRecipeV4& recipe,
     CookEvidenceV4& evidence, const GeometryCookExecutionV4& execution) {
+    constexpr bool kV5 = std::is_same_v<Output, CookedAssetV5>;
     ValidateRecipe(recipe);
+    if (UsesQuantizedPositions(recipe) != kV5)
+        throw std::runtime_error(kV5 ? "ABI V5 cook requires the quantized position profile" : "ABI V4 cook cannot write quantized positions");
     const auto started = std::chrono::steady_clock::now();
-    CookedAssetV4 output;
+    Output output;
+    if constexpr (kV5) output.positionStepLog2 = recipe.positionStepLog2;
     Sha256Builder identity;
     identity.Add("OEG3", 4u); identity.Add(source.sourceHash.data(), source.sourceHash.size());
     const Hash256 recipeHash = Sha256(CanonicalRecipeJson(recipe));
@@ -880,7 +1100,13 @@ CookedAssetV4 CookGeometryAssetV4(
         const std::uint32_t nodeBase = std::uint32_t(output.hierarchy.size());
         const std::uint8_t formatId = std::uint8_t(output.vertexFormats.size());
         if (formatId == 0xffu) throw std::runtime_error("asset requires too many vertex formats");
-        output.vertexFormats.push_back(product.vertexFormat);
+        if constexpr (kV5) {
+            output.vertexFormats.push_back(product.vertexFormatV5);
+            output.wideMeshlets += product.wideMeshlets;
+            output.maxQuantizationError = std::max(output.maxQuantizationError, product.maxQuantizationError);
+        } else {
+            output.vertexFormats.push_back(product.vertexFormat);
+        }
         for (SerializedGroupV4& group : product.groups) {
             for (auto& primitive : group.stablePrimitiveIds) {
                 if (primitive < triangleCount) {
@@ -904,7 +1130,8 @@ CookedAssetV4 CookGeometryAssetV4(
                     vertex += vertexBase;
                 }
             }
-            PatchGroupIds(group, groupBase, formatId);
+            if constexpr (kV5) PatchGroupIdsV5(group, groupBase, formatId);
+            else PatchGroupIds(group, groupBase, formatId);
             output.groups.push_back(std::move(group));
         }
         for (GeometryHierarchyNodeV4 node : product.hierarchy) {
@@ -936,6 +1163,20 @@ CookedAssetV4 CookGeometryAssetV4(
         double(evidence.serializedVertexBytes) / double(evidence.uniqueReferencedVertexBytes);
     evidence.cookWallMilliseconds += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - started).count();
     return output;
+}
+
+}  // namespace
+
+CookedAssetV4 CookGeometryAssetV4(
+    const CanonicalGeometryAsset& source, const GeometryCookRecipeV4& recipe,
+    CookEvidenceV4& evidence, const GeometryCookExecutionV4& execution) {
+    return CookGeometryAssetImpl<CookedAssetV4>(source, recipe, evidence, execution);
+}
+
+CookedAssetV5 CookGeometryAssetV5(
+    const CanonicalGeometryAsset& source, const GeometryCookRecipeV4& recipe,
+    CookEvidenceV4& evidence, const GeometryCookExecutionV4& execution) {
+    return CookGeometryAssetImpl<CookedAssetV5>(source, recipe, evidence, execution);
 }
 
 // Vegetation coarse layer (§5.6). Same loop as clodBuild (vendor/meshoptimizer/clusterlod.h,

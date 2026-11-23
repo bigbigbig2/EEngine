@@ -46,6 +46,7 @@ add_executable(eengine-asset-cooker
     src/package/OegPackWriter.cpp
     src/vegetation/Cardify.cpp
     src/vegetation/AssemblyDag.cpp
+    src/geometry/PositionQuantization.cpp
     vendor/clipper2/src/clipper.engine.cpp
     vendor/clipper2/src/clipper.offset.cpp
     vendor/clipper2/src/clipper.rectclip.cpp
