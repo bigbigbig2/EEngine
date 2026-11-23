@@ -30,6 +30,12 @@ export interface GeometryQueryWorkingSetProfile {
   /** GPU output, three delayed slots and window uniforms. Shared instance
    * snapshot is charged separately by its existing owner. */
   readonly maximumBytes: number;
+  /** Cut built from the delayed per-asset demand (default: the exact cut). The
+   * streaming owner is asked for exactly this cut's pages. */
+  readonly selectCut?: (
+    descriptor: GeometryProductDescriptorV1,
+    demands: readonly GeometryQueryAssetDemand[]
+  ) => GeometryQueryCut;
 }
 
 interface WorkingSetWindow {
@@ -71,7 +77,8 @@ export class GeometryQueryWorkingSet {
     private readonly product: VirtualGeometryResidency,
     private readonly descriptor: GeometryProductDescriptorV1,
     private readonly initialize: GPUComputePipeline,
-    private readonly reduce: GPUComputePipeline
+    private readonly reduce: GPUComputePipeline,
+    private readonly selectCut: GeometryQueryWorkingSetProfile["selectCut"]
   ) {}
 
   static async create(
@@ -218,7 +225,7 @@ fn reduce(@builtin(global_invocation_id) id: vec3u) {
       void pendingPipelines.catch(() => workingSetPipelines.delete(device));
     }
     const { layout, initialize, reduce } = await pendingPipelines;
-    const owner = new GeometryQueryWorkingSet(device, source, product, descriptor, initialize, reduce);
+    const owner = new GeometryQueryWorkingSet(device, source, product, descriptor, initialize, reduce, profile.selectCut);
     source.retain();
     try {
       for (let begin = 0; begin < assetCount; begin += capacity) {
@@ -438,7 +445,7 @@ fn reduce(@builtin(global_invocation_id) id: vec3u) {
         });
       }
     }
-    const cut = geometryQueryCut(this.descriptor, demands);
+    const cut = (this.selectCut ?? geometryQueryCut)(this.descriptor, demands);
     if (this.streaming !== streaming) this.streaming?.withdrawQueryConsumer(this);
     this.streaming = streaming;
     streaming?.requestQueryCut(this.product, cut, nowMs, this);

@@ -15,6 +15,17 @@ export interface GeometryQueryAssetDemand {
   readonly maximumError: number;
 }
 
+/** How a cut may replace exact source surfaces.
+ * - "exact": every relevant cluster refines to the original leaves (ray query hit
+ *   identity needs the source surface); `maximumError` is ignored.
+ * - "coverage-error": a coarse cluster stands for its refinement group while that
+ *   group's error (query index group + 28: the cook's parentError, under the
+ *   certified recipe the accumulated certified coverage bound of replacing the
+ *   group with its coarse clusters, monotone towards the roots) is within the
+ *   demand's `maximumError` (object space). Consumers that only need surface
+ *   coverage at a known scale use it (GI world voxels). */
+export type GeometryQueryRefinement = "exact" | "coverage-error";
+
 /** Immutable cold-publication plan. Physical page addresses are acquired only
  * after the existing streaming owner has published the complete selected cut. */
 export interface GeometryQueryCut {
@@ -27,7 +38,8 @@ export interface GeometryQueryCut {
 
 export function geometryQueryCut(
   descriptor: GeometryProductDescriptorV1,
-  demands?: readonly GeometryQueryAssetDemand[]
+  demands?: readonly GeometryQueryAssetDemand[],
+  refinement: GeometryQueryRefinement = "exact"
 ): GeometryQueryCut {
   const index = geometryQueryIndex(descriptor);
   if (demands !== undefined && demands.length !== index.assetCount) {
@@ -49,6 +61,7 @@ export function geometryQueryCut(
   const word = (at: number) => index.view.getUint32(at, true);
   const groupOf = (cluster: number) => geometryQueryClusterGroup(index, cluster);
   const fineOf = (cluster: number) => word(index.clusters + cluster * 8);
+  const errorOf = (group: number) => index.view.getFloat32(index.groups + group * 64 + 28, true);
   const relevant = new Uint8Array(index.groupCount);
   const refine = new Uint8Array(index.clusterCount);
   const queue: number[] = [];
@@ -71,10 +84,12 @@ export function geometryQueryCut(
     if (intersects) {
       const begin = word(at + 8),
         end = begin + word(at + 12);
-      // This static profile has no coarse coverage proof. Error does not
-      // authorize replacing exact source surfaces in query consumers.
+      // "exact": error never authorizes replacing exact source surfaces.
+      // "coverage-error": refine where the replaced group's bound exceeds the demand;
+      // the cohort / ancestor closure below keeps the cut consistent.
       for (let cluster = begin; cluster < end; cluster++) {
-        if (fineOf(cluster) !== 0xffffffff) force(cluster);
+        const fine = fineOf(cluster);
+        if (fine !== 0xffffffff && (refinement === "exact" || !(errorOf(fine) <= demand.maximumError))) force(cluster);
       }
     }
   }

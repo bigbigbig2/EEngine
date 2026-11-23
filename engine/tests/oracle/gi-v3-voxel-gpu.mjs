@@ -183,6 +183,7 @@ export async function runGiV3VoxelGpu(device) {
           generation: ++generation,
           source,
           leases: [product.residency.retainQueryGeometry(command, undefined, geometryQueryCut(product.descriptor))],
+          levels: WORLD.levels,
           materialDirectory: directory,
           materialRevision,
           materialLease: { valid: true, isCurrent: () => true, release: () => {} },

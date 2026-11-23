@@ -81,6 +81,9 @@ try {
   const gv = (name, ...params) => page.evaluate(({ name, params }) => window.giVisual[name](...params), { name, params });
   const closure = (name, ...params) => page.evaluate(({ name, params }) => window.giClosure[name](...params), { name, params });
   log("ready", { ms: Date.now() - loadStarted, gi: installed.gi });
+  await gv("settle", { frames: 90 });
+  summary.source = await gv("sourceAudit");
+  log("source", summary.source);
 
   for (const name of walks) {
     await closure("walkPose", name);

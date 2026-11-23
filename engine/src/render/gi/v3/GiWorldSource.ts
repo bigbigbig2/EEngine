@@ -9,7 +9,7 @@ import type { GeometryPageStreamingRuntimeV1 } from "../../../gpu/GeometryPageSt
 import type { GeometryQueryGeometryLease, VirtualGeometryResidency } from "../../../gpu/VirtualGeometryResidency.js";
 import type { ResourceAccounting, ResourceHandle } from "../../../gpu/ResourceAccounting.js";
 import { GI_V3_WORLD_ABI as ABI } from "./GiV3Abi.js";
-import { giAssetCoverageCatalog, giSourceCatalog } from "./GiSourceCatalog.js";
+import { giAssetCoverageCatalog, giLevelCut, giMergeLevelCuts, giSourceCatalog, giUniformLevelCut, type GiLevelCut } from "./GiSourceCatalog.js";
 import type { GiV3Settings } from "./GiV3Settings.js";
 import {
   GI_HASH_SEED,
@@ -254,6 +254,9 @@ export function createGiWorldSourceGeneration(input: {
   readonly generation: number;
   readonly source: GeometryQueryInstanceSnapshot;
   readonly leases: readonly GeometryQueryGeometryLease[];
+  /** Clipmap levels the catalog serves (one row per level and cluster of each level's
+   * cut; a lease cut without per-level sets serves every level with all its clusters). */
+  readonly levels: number;
   readonly missing?: readonly GiMissingCoverage[];
   readonly materialDirectory: GPUBuffer;
   readonly materialRevision: number;
@@ -265,7 +268,11 @@ export function createGiWorldSourceGeneration(input: {
 }): GiWorldSourceGeneration {
   const { device, leases, source } = input;
   const missing = input.missing ?? [];
-  const clusterCount = leases.reduce((sum, lease) => sum + lease.cut.clusters.length, 0);
+  if (!Number.isInteger(input.levels) || input.levels < 1 || input.levels > 16) {
+    throw new RangeError("GI source catalog needs 1-16 clipmap levels");
+  }
+  const catalog = giSourceCatalog(leases, input.levels);
+  const clusterCount = catalog.rows;
   const assetCount = leases.reduce((sum, lease) => sum + lease.cut.assets.length, 0);
   const catalogBytes = 64 + clusterCount * ABI.clusterBytes + (assetCount + missing.length) * ABI.assetCoverageBytes;
   const bytes =
@@ -296,7 +303,7 @@ export function createGiWorldSourceGeneration(input: {
   const words = new Uint32Array(data.buffer);
   const floats = new Float32Array(data.buffer);
   words[2] = missing.length;
-  data.set(giSourceCatalog(leases).subarray(0, clusterCount * ABI.clusterBytes), 64);
+  data.set(catalog.bytes.subarray(0, clusterCount * ABI.clusterBytes), 64);
   data.set(giAssetCoverageCatalog(leases).subarray(0, assetCount * ABI.assetCoverageBytes), 64 + clusterCount * ABI.clusterBytes);
   missing.forEach((region, i) => {
     const at = 16 + clusterCount * 16 + (assetCount + i) * 12;
@@ -333,10 +340,10 @@ export function createGiWorldSourceGeneration(input: {
 interface CaptureEntry {
   readonly product: VirtualGeometryResidency;
   readonly working: GeometryQueryWorkingSet;
-  readonly empty: GeometryQueryCut;
-  cut: GeometryQueryCut;
+  readonly empty: GiLevelCut;
+  cut: GiLevelCut;
   readyHash?: number;
-  readyCut?: GeometryQueryCut;
+  readyCut?: GiLevelCut;
   missing?: readonly GiMissingCoverage[];
   streaming?: GeometryPageStreamingRuntimeV1;
 }
@@ -506,7 +513,7 @@ export class GiWorldSource {
           throw new Error("GI delayed source capture retired");
         }
         if (cut !== undefined) {
-          entry.cut = cut;
+          entry.cut = giUniformLevelCut(cut, this.settings.levels);
         }
       }
     }
@@ -556,21 +563,29 @@ export class GiWorldSource {
     try {
       const domain = this.coarseDomain(input.coarseOrigin);
       for (const product of input.products) {
-        const empty = geometryQueryCut(
-          product.descriptor,
-          Array.from({ length: product.descriptor.assetRecords.byteLength / 128 }, () => ({
-            active: false,
-            domain: null,
-            maximumError: 0
-          }))
+        const levels = this.settings.levels;
+        const empty = giUniformLevelCut(
+          geometryQueryCut(
+            product.descriptor,
+            Array.from({ length: product.descriptor.assetRecords.byteLength / 128 }, () => ({
+              active: false,
+              domain: null,
+              maximumError: 0
+            }))
+          ),
+          levels
         );
+        // GI world V4 unit A: the delayed demand's error is level 0's (base voxel size x
+        // levelErrorFraction / instance scale, object space); every level takes its own
+        // coverage-error cut from it, so coarse levels voxelize coarse clusters.
         const working = await GeometryQueryWorkingSet.create(this.device, source, product, {
           domain,
           voxelSize: this.settings.baseVoxelSize,
-          errorFraction: 0,
+          errorFraction: this.settings.levelErrorFraction,
           receiver: [0, 0, 0],
           angularFootprint: 0,
-          maximumBytes: this.settings.sourceReservationBytes
+          maximumBytes: this.settings.sourceReservationBytes,
+          selectCut: (descriptor, demands) => giLevelCut(descriptor, demands, levels)
         });
         entries.push({ product, working, empty, cut: prior.get(product) ?? empty, streaming: input.streaming });
         this.assertLive(command);
@@ -613,7 +628,7 @@ export class GiWorldSource {
                   return;
                 }
                 if (cut !== undefined) {
-                  entry.cut = cut;
+                  entry.cut = giUniformLevelCut(cut, this.settings.levels);
                 }
                 if (entry.working.error !== undefined) {
                   throw entry.working.error;
@@ -661,13 +676,16 @@ export class GiWorldSource {
   /** Resident part of every captured cut. Missing cluster groups become coverage
    * regions so unrelated resident regions stay valid. */
   private readyCuts(capture: Capture, input: GiWorldSourceInput): {
-    cuts: GeometryQueryCut[];
+    cuts: GiLevelCut[];
     missing: GiMissingCoverage[];
     readyHash: number;
   } {
     const { command } = input;
     const missing: GiMissingCoverage[] = [];
     let readyHash = GI_HASH_SEED;
+    // Per-level hash: the same union can serve levels differently (unit A).
+    const levelHash = (levels: readonly (readonly number[])[]): number =>
+      levels.reduce((hash, level) => giHashClusters(giHashClusters(hash, [level.length]), level), GI_HASH_SEED);
     const cuts = capture.entries.map((entry) => {
       if (entry.streaming !== input.streaming) {
         entry.streaming?.withdrawQueryConsumer(entry.working);
@@ -675,7 +693,7 @@ export class GiWorldSource {
       }
       input.streaming?.requestQueryCut(entry.product, entry.cut, performance.now(), entry.working);
       if (entry.product.queryPagesAvailable(entry.cut.pages, command)) {
-        readyHash = giHashClusters(readyHash, entry.cut.clusters);
+        readyHash = giHashClusters(readyHash, [levelHash(entry.cut.levels)]);
         return entry.cut;
       }
       const readyPages = new Set<number>();
@@ -685,22 +703,16 @@ export class GiWorldSource {
         }
       }
       const index = geometryQueryIndex(entry.product.descriptor);
-      const clusters: number[] = [];
-      const pages = new Set<number>();
+      const ready = (cluster: number): boolean =>
+        readyPages.has(index.view.getUint32(index.groups + geometryQueryClusterGroup(index, cluster) * 64, true));
       const missingGroups = new Set<number>();
-      let primitiveCount = 0;
       for (const cluster of entry.cut.clusters) {
-        const group = geometryQueryClusterGroup(index, cluster);
-        const at = index.groups + group * 64;
-        const page = index.view.getUint32(at, true);
-        if (readyPages.has(page)) {
-          clusters.push(cluster);
-          pages.add(page);
-          primitiveCount += index.view.getUint32(index.clusters + cluster * 8 + 4, true) & 65535;
-        } else {
-          missingGroups.add(group);
+        if (!ready(cluster)) {
+          missingGroups.add(geometryQueryClusterGroup(index, cluster));
         }
       }
+      // A missing group is a coverage region for every level (conservative: a level
+      // whose cut does not use that group still treats the region as not ready).
       const entryMissing: GiMissingCoverage[] = [];
       for (const group of missingGroups) {
         const at = index.groups + group * 64;
@@ -715,17 +727,12 @@ export class GiWorldSource {
           max: [0, 1, 2].map((axis) => index.view.getFloat32(at + 44 + axis * 4, true))
         });
       }
-      const hash = giHashClusters(GI_HASH_SEED, clusters);
+      const levels = entry.cut.levels.map((level) => level.filter(ready));
+      const hash = levelHash(levels);
       if (entry.readyHash !== hash || entry.readyCut?.assets !== entry.cut.assets) {
         entry.readyHash = hash;
         entry.missing = Object.freeze(entryMissing);
-        entry.readyCut = Object.freeze({
-          descriptor: entry.product.descriptor,
-          assets: entry.cut.assets,
-          clusters: Object.freeze(clusters),
-          pages: Object.freeze([...pages]),
-          primitiveCount
-        });
+        entry.readyCut = giMergeLevelCuts(entry.product.descriptor, entry.cut.assets, levels);
       }
       missing.push(...entry.missing!);
       readyHash = giHashClusters(readyHash, [hash, missingGroups.size]);
@@ -737,7 +744,7 @@ export class GiWorldSource {
   private createGeneration(
     input: GiWorldSourceInput,
     capture: Capture,
-    cuts: readonly GeometryQueryCut[],
+    cuts: readonly GiLevelCut[],
     missing: readonly GiMissingCoverage[],
     key: GiSourceKey,
     change: GiSourceChange
@@ -761,6 +768,7 @@ export class GiWorldSource {
         generation: this.generationCounter + 1,
         source: capture.source,
         leases,
+        levels: this.settings.levels,
         missing,
         materialDirectory: input.materialDirectory,
         materialRevision: input.materialRevision,

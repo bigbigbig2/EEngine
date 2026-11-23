@@ -21,3 +21,16 @@ test("empty demand has no page pins, while malformed demand cannot hide the asse
  const [segment]=geometryQueryDirectorySegments(descriptor,[],17,160,cut,new Map());assert.equal(segment.bytes.length,48);assert.equal(segment.primitiveCount,0);
  assert.throws(()=>geometryQueryCut(descriptor,[]),/asset domain/);
 });
+
+test("coverage-error cut stops where the replaced group's certified error fits the demand",async()=>{
+ // Refine chain: cluster p lives in group p and refines to group p+1; using cluster p
+ // costs the fine group's error 1/(p+1) (query group + 28).
+ const {descriptor}=await streamingProductFixture(6);
+ const cut=(maximumError)=>geometryQueryCut(descriptor,[{active:true,domain:null,maximumError}],"coverage-error");
+ assert.deepEqual(cut(0.3).clusters,[3]);assert.deepEqual(cut(0.3).pages,[3]);
+ assert.deepEqual(cut(0.6).clusters,[1]);
+ assert.deepEqual(cut(0).clusters,[5]);
+ // "exact" ignores the error entirely; inactive demand still pins nothing.
+ assert.deepEqual(geometryQueryCut(descriptor,[{active:true,domain:null,maximumError:0.6}]).clusters,[5]);
+ assert.deepEqual(geometryQueryCut(descriptor,[{active:false,domain:null,maximumError:0.6}],"coverage-error").clusters,[]);
+});

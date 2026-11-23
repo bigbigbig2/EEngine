@@ -165,20 +165,29 @@ fn window_distance(level: u32, local: u32) -> u32 {
   return u32(max(max(d.x, d.y), d.z));
 }
 
-fn first_cluster(instance: EEngineInstanceRecord) -> u32 {
+// GI world V4 unit A: the catalog holds one row per (level, cluster) of each level's
+// cut, sorted by (product slot, generation, asset reference, level); a brick walks only
+// its own level's clusters (source.w).
+fn first_cluster(instance: EEngineInstanceRecord, level: u32) -> u32 {
   var begin = 0u;
   var end = params.counts.z;
-  let wanted = vec3u(instance.product_table_slot, eengine_instance_geometry_generation(instance), instance.geometry_record_index);
+  let wanted = vec4u(instance.product_table_slot, eengine_instance_geometry_generation(instance),
+    instance.geometry_record_index, level);
   loop {
     if (begin >= end) { break; }
     let middle = begin + (end - begin) / 2u;
     let at = 16u + middle * 16u;
-    let key = vec3u(catalog[at], catalog[at + 1u], catalog[at + 2u]);
+    let key = vec4u(catalog[at], catalog[at + 1u], catalog[at + 2u], catalog[at + 7u]);
     let before = key.x < wanted.x || (key.x == wanted.x &&
-      (key.y < wanted.y || (key.y == wanted.y && key.z < wanted.z)));
+      (key.y < wanted.y || (key.y == wanted.y && (key.z < wanted.z || (key.z == wanted.z && key.w < wanted.w)))));
     if (before) { begin = middle + 1u; } else { end = middle; }
   }
   return begin;
+}
+
+fn catalog_matches(record: CatalogRow, instance: EEngineInstanceRecord, level: u32) -> bool {
+  return all(record.identity.xyz == vec3u(instance.product_table_slot,
+    eengine_instance_geometry_generation(instance), instance.geometry_record_index)) && record.source.w == level;
 }
 fn cluster_record(index: u32) -> CatalogRow {
   let at = 16u + index * 16u;
@@ -407,10 +416,10 @@ fn residency_count(@builtin(global_invocation_id) id: vec3u) {
     let current = instances[slot];
     if (!instance_relevant(current, brick)) { continue; }
     flags |= product_flags(current, brick);
-    for (var cluster = first_cluster(current); cluster < params.counts.z; cluster++) {
+    let level = u32(brick.key.w);
+    for (var cluster = first_cluster(current, level); cluster < params.counts.z; cluster++) {
       let record = cluster_record(cluster);
-      if (any(record.identity.xyz != vec3u(current.product_table_slot,
-          eengine_instance_geometry_generation(current), current.geometry_record_index))) { break; }
+      if (!catalog_matches(record, current, level)) { break; }
       if (cluster_relevant(record, current, brick)) {
         if (total == 0xffffffffu) { flags |= 32u; }
         else { total++; }
@@ -582,10 +591,10 @@ fn residency_scatter(@builtin(global_invocation_id) id: vec3u) {
   for (var slot = 0u; slot < params.counts.y; slot++) {
     let instance = instances[slot];
     if (!instance_relevant(instance, brick)) { continue; }
-    for (var cluster = first_cluster(instance); cluster < params.counts.z; cluster++) {
+    let level = u32(brick.key.w);
+    for (var cluster = first_cluster(instance, level); cluster < params.counts.z; cluster++) {
       let record = cluster_record(cluster);
-      if (any(record.identity.xyz != vec3u(instance.product_table_slot,
-          eengine_instance_geometry_generation(instance), instance.geometry_record_index))) { break; }
+      if (!catalog_matches(record, instance, level)) { break; }
       if (cluster_relevant(record, instance, brick)) {
         if (cursor >= params.capacity.x) { atomicOr(&control[C_FAULT], 2u); return; }
         references[cursor] = vec4u(slot, cluster, params.revision.x, 0u);

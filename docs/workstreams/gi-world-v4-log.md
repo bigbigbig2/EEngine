@@ -96,3 +96,12 @@ verifies:
 - 结果见工作线"原因定位"一节。
 - 检查：check:quick 通过；test:node 1025 通过、164 已知、0 新增；`gi-v3-world` 通过。
 
+## 2026-11-23 返工单元 A：每层按体素尺寸取 LOD
+
+- `GeometryQueryCut` 新增细化模式 `coverage-error`：cluster 只在它替换的细 group 的误差（query group +28，认证配方下是累积的覆盖误差上界）超过需求时才细化；默认 `exact` 不变（射线查询仍用原始叶子）。`GeometryQueryWorkingSet` 可以传入自己的选 cut 函数。
+- GI 源：工作集的误差比例改为 `levelErrorFraction`（新设置，默认 0.5，范围 [0, 1]）；`giLevelCut` 由一份延迟需求为每层生成一个 cut（第 k 层误差 × 2^k），合并后一次钉页、一次分段；catalog 每行记录层号（word 7），按 (产品, 代, 资产, 层, cluster) 排序；residency 的 count / scatter 只遍历 brick 所在层的 cluster；部分页就绪时按层过滤，readyHash 按层计算。
+- 诊断：`page.mjs sourceAudit()`（每层 cluster 数、需求误差），`walk-timing.mjs` 启动时打印。
+- 测试：`geometry-query-cut` 加覆盖误差 cut；新增 `gi-v3-source-catalog`（3 条：每层误差翻倍、共享 cluster 每层一行、设置范围）。
+- 检查：check:quick 通过；test:node 1029 通过、164 已知、0 新增；`gi-v3-voxel`、`gi-v3-world` 通过。
+- 验收：Sponza 闭合 `2026-11-23T04-40-10.088Z-v4-unitA`，A 的验收（开 / 关 ≥ 0.80、建造 ≤ 1.5 ms）未达到，天空项不变，详见工作线状态。
+

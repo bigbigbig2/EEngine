@@ -156,7 +156,7 @@ export async function runGiV3SponzaGpu() {
       material = device.createBuffer({ size: plan.directory.byteLength, usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST });
       device.queue.writeBuffer(material, 0, plan.directory);
       const leases = products.map((product, i) => product.retainQueryGeometry(command, undefined, cuts[i]));
-      snapshot = createGiWorldSourceGeneration({ device, generation: 1, source: instances, leases,
+      snapshot = createGiWorldSourceGeneration({ device, generation: 1, source: instances, leases, levels: settings.levels,
         materialDirectory: material, materialRevision: materialLease.revision, materialLease,
         maximumBytes: 384 * mib, accounting: ledger });
       snapshot.observeUse(command);

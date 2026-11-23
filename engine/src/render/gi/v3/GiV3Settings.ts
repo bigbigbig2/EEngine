@@ -63,6 +63,11 @@ export interface GiV3Settings {
   readonly radianceScale: number;
   readonly maxWorldBytes: number;
   readonly sourceReservationBytes: number;
+  /** GI world V4 unit A: geometry error each clipmap level tolerates, as a fraction of
+   * its voxel size (level k: baseVoxelSize x 2^k x fraction). A coarse cluster stands
+   * for its refinement group while the group's certified coverage error is within it;
+   * 0 voxelizes the exact source surfaces at every level. In [0, 1]. */
+  readonly levelErrorFraction: number;
   readonly diagnostics: boolean;
 }
 
@@ -84,6 +89,7 @@ export const GI_V3_DEFAULTS: GiV3Settings = Object.freeze({
   radianceScale: 1,
   maxWorldBytes: 256 * 1024 ** 2,
   sourceReservationBytes: 128 * 1024 ** 2,
+  levelErrorFraction: 0.5,
   diagnostics: false
 });
 
@@ -106,6 +112,10 @@ export function giV3Settings(patch: Partial<GiV3Settings> = {}): GiV3Settings {
     } else if (key === "profile") {
       if (!Object.hasOwn(GI_WORLD_PROFILES, value.profile)) {
         throw new RangeError("GI V3 profile must be 'performance' or 'quality'");
+      }
+    } else if (key === "levelErrorFraction") {
+      if (!Number.isFinite(value.levelErrorFraction) || value.levelErrorFraction < 0 || value.levelErrorFraction > 1) {
+        throw new RangeError("GI V3 levelErrorFraction must be in [0, 1]");
       }
     } else if (key === "baseVoxelSize" || key === "radianceScale") {
       const number = value[key];

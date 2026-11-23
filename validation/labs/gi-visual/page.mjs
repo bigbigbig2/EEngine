@@ -255,6 +255,28 @@ export function install() {
         slotDemand: sum((l) => l.rows.slots), status: residency?.status ?? null, perLevel
       };
     },
+    /** GI world V4 unit A: the published source's per-level cuts (clusters each level
+     * voxelizes, their primitives) and the delayed per-asset demand error (object space). */
+    sourceAudit() {
+      const world = gi()?.world;
+      const current = world?.current ?? null;
+      if (!current) return null;
+      const levels = world.settings?.levels ?? 5;
+      const perLevel = Array.from({ length: levels }, (_, level) => ({ level, clusters: 0 }));
+      const errors = [];
+      let union = 0, primitives = 0;
+      for (const lease of current.leases) {
+        union += lease.cut.clusters.length;
+        primitives += lease.cut.primitiveCount;
+        (lease.cut.levels ?? []).forEach((clusters, level) => { if (perLevel[level]) perLevel[level].clusters += clusters.length; });
+        for (const asset of lease.cut.assets) if (asset.active) errors.push(asset.maximumError);
+      }
+      errors.sort((a, b) => a - b);
+      const q = (f) => errors.length ? +errors[Math.floor(f * (errors.length - 1))].toPrecision(4) : null;
+      return { union, primitives, perLevel, activeAssets: errors.length,
+        levelErrorFraction: world.settings?.levelErrorFraction ?? null,
+        demandError: { min: q(0), p50: q(0.5), max: q(1) } };
+    },
     async rays() {
       const current = screen();
       if (!current) return null;
