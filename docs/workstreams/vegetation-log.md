@@ -49,3 +49,18 @@ verifies:
 - M0-3：`docs/porting/renderer.md` 登记 SmartImposter（MIT，fe2ac7cc，计划移植，未落地）和 UE / 《巫师 4》公开资料（只作参考）。
 - M0-4 核对 V4：资产 flags 全部未用（写包、读包都要求 0）；组 flags 位 6、7 是保留位（OEGPACK 6 拒绝 `0xc0`）；顶点格式记录第 12–15 字节保留。
 - 新增 `engine/tools/asset-core/geometry-layout-v5.json`，生成器改为同时生成 V4 和 V5；V4 的两个生成文件逐字节不变，`--check` 通过。V5 还没有消费者。
+
+## M1-1：V5 结构（2026-11-23）
+
+- C++：`GeometryAbi.h` 加 V5 顶点格式（量化，z 流在 4 字节流之后）、56 B meshlet 头、`PART_REF`、资产 / 组标志、体素簇头 / 砖 / 属性；`OegPackFormat.h` 加 352 B 的 `OegPackHeaderV5`；新文件 `VegetationFormat.h` 放植被段 11 张表和 Release 的 PlantRecord / CellRecord，全部有 `static_assert`。
+- TS：`GeometryAbiV5.ts`（头部尾段、顶点格式、meshlet、体素、量化解码 oracle）和 `geometry-product/VegetationSections.ts`（目录规范布局与校验、各记录编解码、整段解码时检查全部跨表引用）。
+- 契约：`vegetation-format-v5.test.mjs` 编译 C++ 版式 oracle，用同一组样例值做 C++ → TS、TS → C++ 双向逐字节比对（1,456 B），另有 PART_REF 互斥、量化无裂缝、体素属性序号、11 类损坏拒绝等 8 项，全部通过。
+- 改了实现设计 §3 的几处细节（见决策记录 M1-1）。
+
+## M1-2：装配清单（2026-11-23）
+
+- 新增 `engine/tools/vegetation/assembly-manifest.mjs`（格式、校验、变换工具）、`scene-assembly-input.mjs`（通用 glTF）和 `tools/pine-forest-pipeline/derive-vegetation-manifest.mjs`（Pine，从冻结源推导，约 15 s）。
+- Pine：2,068,190 行 = 装配 1,188,354 + 散布 878,520 + 普通 1,316。17 个装配、1,824 株（与诊断一致），每株组件集合与模板完全一致；全部装配行 植物 × 部件 与冻结放置的最大误差：线性 1.2e-7，平移 7.6e-6 m。散布 66 个原型，变换逐位拷贝。被接管的 352 个节点的实例数正好等于移走的行数。产物在 `.local/pine-vegetation/manifest-v1/`（75 MB，未入库）。
+- 第一次规则（≥ 1,000 株）留下 19,083 个普通实例，超过 2 万的种子目标，所以改成 ≥ 32 株（见决策记录）。
+- 契约：`vegetation-assembly-manifest.test.mjs`（合成场景的装配识别、嵌套出现、实例化散布、11 类清单损坏拒绝、变换容差）通过。
+- 测试清单刷新：118 条已知失败全部分类（2 条过时测试、2 条偶发、删除 46 条已通过），`test:node` 退出码 0。

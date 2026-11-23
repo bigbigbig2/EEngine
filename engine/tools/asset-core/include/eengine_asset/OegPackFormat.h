@@ -100,4 +100,69 @@ static_assert(sizeof(GeometryAssetRecordV4) == 128u);
 static_assert(sizeof(GeometryPageDirectoryV4) == 64u);
 static_assert(offsetof(GeometryPageDirectoryV4, decodedContentHash128) == 32u);
 
+// ---------------------------------------------------------------------------
+// OEGPACK 7 (geometry ABI V5). The first 288 bytes keep the V4 header semantics;
+// vegetation, impostor atlas and ground layer ranges are appended (§3.1).
+// ---------------------------------------------------------------------------
+
+inline constexpr std::uint32_t kOegPackFormatMajorV5 = 7u;
+inline constexpr std::uint32_t kOegPackFormatMinorV5 = 0u;
+inline constexpr std::uint32_t kOegPackHeaderBytesV5 = 352u;
+
+struct OegPackHeaderV5 {
+    std::uint8_t magic[8];
+    std::uint32_t formatMajor;
+    std::uint32_t formatMinor;
+    std::uint32_t endianMarker;
+    std::uint32_t headerBytes;
+    std::uint32_t pageShift;
+    std::uint32_t pageBytes;
+    std::uint32_t flags;
+    std::uint32_t defaultCodec;
+    std::uint32_t assetCount;
+    std::uint32_t rootNodeIndexCount;
+    std::uint32_t hierarchyNodeCount;
+    std::uint32_t groupCount;
+    std::uint32_t pageCount;
+    std::uint32_t vertexFormatCount;
+    std::uint32_t bootstrapPageCount;
+    std::uint32_t reserved0;
+    std::uint64_t assetDirectoryOffset;
+    std::uint64_t rootNodeIndexOffset;
+    std::uint64_t hierarchyOffset;
+    std::uint64_t groupDirectoryOffset;
+    std::uint64_t pageDirectoryOffset;
+    std::uint64_t vertexFormatOffset;
+    std::uint64_t bootstrapPageOffset;
+    std::uint64_t pageBlobOffset;
+    std::uint64_t fileBytes;
+    std::uint8_t recipeHash[32];
+    std::uint8_t packContentHash[32];
+    std::uint64_t querySectionOffset;
+    std::uint64_t querySectionBytes;
+    std::uint8_t productId[32];
+    std::uint64_t controlSectionOffset;
+    std::uint64_t controlSectionBytes;
+    std::uint64_t reserved1[2];
+    std::uint64_t vegetationSectionOffset;
+    std::uint64_t vegetationSectionBytes; // 0 = no vegetation section
+    std::uint64_t atlasBlobOffset;
+    std::uint64_t atlasBlobBytes;
+    std::uint64_t groundBlobOffset;
+    std::uint64_t groundBlobBytes;
+    std::uint8_t bakeEnvironmentHash128[16]; // stage B environment; all zero without bakes
+};
+
+using GeometryAssetRecordV5 = GeometryAssetRecordV4;
+using GeometryPageDirectoryV5 = GeometryPageDirectoryV4;
+
+static_assert(sizeof(OegPackHeaderV5) == kOegPackHeaderBytesV5);
+static_assert(offsetof(OegPackHeaderV5, assetDirectoryOffset) == 72u);
+static_assert(offsetof(OegPackHeaderV5, recipeHash) == 144u);
+static_assert(offsetof(OegPackHeaderV5, controlSectionOffset) == 256u);
+static_assert(offsetof(OegPackHeaderV5, vegetationSectionOffset) == 288u);
+static_assert(offsetof(OegPackHeaderV5, atlasBlobOffset) == 304u);
+static_assert(offsetof(OegPackHeaderV5, groundBlobOffset) == 320u);
+static_assert(offsetof(OegPackHeaderV5, bakeEnvironmentHash128) == 336u);
+
 }  // namespace eengine::asset

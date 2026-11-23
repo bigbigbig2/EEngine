@@ -128,6 +128,8 @@ verifies:
 
 `static_assert(sizeof(OegPackHeaderV5) == 352)`。粗层包不单独占头部字段，复用 bootstrap 页（§3.9）。
 
+三段范围的规范形式：长度为 0 时偏移也必须为 0；长度非 0 时偏移 ≥ 352 且 `offset + bytes ≤ fileBytes`。
+
 ### 3.2 资产记录（128 B，布局不变）
 
 字段和 V4 相同。`reserved[2]`（偏移 120、124）继续留给 GPU 的根目录通道，cook 必须写 0。V4 的 `flags`（偏移 116）全部未用，写包和读包都要求为 0（M0-4 核对），所以新位从 0 开始，常量在 `geometry-layout-v5.json` 的 `assetFlags`：
@@ -183,6 +185,8 @@ V4 现状（M0-4 核对）：cook 写位 0–5（bootstrap/终端根割、opaque
 | 位置 z | 所有 4 字节流之后 | 2 | u16，放在最后，所以前面的流保持 4 字节对齐；载荷总长照旧按 4 字节补齐 |
 
 位置从 12 B 降到 6 B。
+
+切线符号用 SNORM16 保留（`tangentSignEncoding = 2`）时，它的 2 B 流紧跟在 z 之后。`positionStepLog2` 的合法范围是 −24..8（2^-24 m 到 256 m），超出即拒绝。
 
 **meshlet 头 V5**（56 B，原 44 B）：
 
@@ -243,6 +247,8 @@ let p  = vec3f(ip) * q;                              // q 是 2 的幂，乘法�
 
 植被段起始是一个目录，每个子表一条 `{ u64 offset, u32 count, u32 stride }`（16 B），顺序固定：
 
+目录共 176 B。规范布局：子表按下表顺序紧接目录存放，每张表起点 8 字节对齐；`count = 0` 的表 `offset` 必须为 0；表之间不重叠；`Skeleton` 在 M8 之前 `count` 必须为 0。读包时 stride 必须与下表一致。
+
 | # | 子表 | stride |
 |---|---|---|
 | 0 | `AssetToAssembly`（u32，每个资产一条，0xffffffff 表示不属于装配） | 4 |
@@ -287,7 +293,7 @@ let p  = vec3f(ip) * q;                              // q 是 2 的幂，乘法�
 | 56 | u32 | `proxyGroup`（这个部件对应的 PART_PROXY 组 id） |
 | 60 | u32 | 保留，写 0 |
 
-**PartProxyRecord（16 B）**：`group u32`、`domainAsset u32`、`partInstance u32`、`error f32`（E_proxy，装配空间）。
+**PartProxyRecord（16 B）**：`group u32`、`domainAsset u32`、`partInstance u32`（`PartInstance` 表的全局序号，不是域内序号）、`error f32`（E_proxy，装配空间）。
 
 **ImpostorDescriptor（64 B）**
 
@@ -316,7 +322,7 @@ let p  = vec3f(ip) * q;                              // q 是 2 的幂，乘法�
 
 **FrameLocation（u32）**：`layer 12 位 | slotX 10 位 | slotY 10 位`，slot 的单位是帧尺寸。同一帧在各级 mip 里位置等比缩放；帧尺寸按最粗一级 BC 块对齐，所以缩放后坐标都是整数。
 
-**AtlasPage（16 B）**：`pool u8`（0 基础级，1 完整级）、`layer u16`、`codec u8`（0 BC，1 ASTC 预留）、`blobOffset u64`（相对 `atlasBlobOffset`，一页四种属性连续存放）、`bytes u32`。
+**AtlasPage（16 B）**：偏移 0 `pool u8`（0 基础级，1 完整级）、1 `codec u8`（0 BC，1 ASTC 预留，读包暂时拒绝）、2 `layer u16`、4 `bytes u32`、8 `blobOffset u64`（相对 `atlasBlobOffset`，一页四种属性连续存放）。按自然对齐排列。
 
 **GroundTile（16 B）**：`cell u32`、`firstPage u32`、`tilesX u16`、`tilesY u16`、`texelMetres f32`。地面页格式：128×128 texel 每页，属性为 覆盖率 + √albedo（BC3）、法线 + 离散度（BC5）、离地高度 + 天空可见度（BC5）。
 
@@ -461,19 +467,27 @@ fn veg_rand(pixel: vec2u, frame: u32, plant_seed: u32, channel: u32) -> f32
       "parts": [ { "mesh": 12, "primitive": 0, "transform": [16 floats], "sourceNode": 812 } ],
       "lodScale": null, "cullDistance": null }
   ],
-  "plants": { "uri": "plants.bin", "stride": 80,
-              "fields": "assembly u32, seed u32, tint u32, flags u32, transform f32x16" },
-  "scatter": [ { "mesh": 3, "primitive": 0, "placements": "moss01.bin" } ],
-  "terrain": { "mesh": 0, "primitive": 0 }
+  "plants": { "uri": "plants.bin", "stride": 96, "count": 1824, "sha256": "…",
+              "fields": "assembly u32, seed u32, tint u32, flags u32, sourceA u32, sourceB u32, reserved u32x2, transform f32x16" },
+  "scatter": [ { "name": "moss_patch_01_lod1", "mesh": 3, "primitives": [0],
+                 "placements": { "uri": "scatter-000-moss.bin", "stride": 80, "count": 215756, "sha256": "…",
+                                 "fields": "sourceRow u32, sourceA u32, seed u32, reserved u32, transform f32x16" } } ],
+  "terrain": { "mesh": 0, "primitive": 0 },
+  "replacedNodes": [ 17, 18, 19 ]
 }
 ```
 
 规则：
 - `parts` 是装配的模板（部件网格 + 部件空间到装配空间的变换），同一装配的所有植物共用。
+- 一个部件是一个（网格、图元）对：多图元网格展开成多个部件，每个部件只有一种材质。
+- 植物行带来源键（Pine：原型序号、根序号；通用 glTF：节点序号），用于追溯和校验；`seed` 由来源键做 FNV-1a 得出，跨 cook 稳定。散布行带原始放置行号，变换逐位等于源数据。
+- `replacedNodes` 是被植物和散布接管的 glTF 节点；cook 只跳过这些节点，其余照旧导入。被接管的节点必须完整属于同一个原型（不拆节点）。
+- 散布判定：单组件、放置数 ≥ 32、世界包围半径 p95 ≤ 1.5 m。斑块会把一个 cell 里所有散布原型混在一起（§5.8），所以数量少的小物件也进斑块；手放的单件和大物件保持普通实例。
 - `lodScale`、`cullDistance` 为空时，按架构设计里的 `lod_for` 规则从高度算。
 - 没有装配、也没有散布的实例照旧走普通实例。
-- **Pine 的生成方式**：`tools/pine-forest-pipeline/assemble-forest-source.mjs` 在写 glTF 的同时，按 `placement-identities.u32.bin` 的（原型、根序号）把行归成植物，模板取 `templates.get(prototype)`，写出清单。
-- **通用输入**：glTF 里"一个节点下挂多个网格子节点，并且被多次放置"的结构，由 `scene-assembly-input.mjs` 自动生成清单。
+- **Pine 的生成方式**：`tools/pine-forest-pipeline/derive-vegetation-manifest.mjs` 从冻结的 cook 源（`forest.gltf`、`placement-identities.u32.bin`、`placement-expected.f32.bin`）和 `source-v3/roots.f32.bin` 推导清单，不改冻结源：按（原型、根序号）把行归成植物；植物变换取作者的根变换；部件变换用第一株求一次（根的逆 × 放置），再对所有行逐一校验 植物 × 部件 与冻结放置的误差（线性 ≤ 4e-6，平移 ≤ 2e-6 × max(1, |t|)）。
+- **通用输入**：`engine/tools/vegetation/scene-assembly-input.mjs`：一个子树含 ≥ 2 个网格组件、且（网格 + 相对变换）模板出现 ≥ 2 次，就是一个装配，每次出现是一株植物；取最外层的重复子树。散布规则同上，`EXT_mesh_gpu_instancing` 的实例也计入。
+- 公共的格式定义、校验和变换工具在 `engine/tools/vegetation/assembly-manifest.mjs`。
 
 ### 5.3 覆盖率描述符
 
@@ -755,9 +769,9 @@ fn veg_rand(pixel: vec2u, frame: u32, plant_seed: u32, channel: u32) -> f32
 | 布局（M0-4 已建） | `engine/tools/asset-core/geometry-layout-v5.json`、`engine/src/assets/GeometryLayoutV5.generated.ts`、`include/eengine_asset/GeometryLayoutV5.generated.h` |
 | JS 编排 | `engine/tools/vegetation/{coverage-descriptor,scene-assembly-input}.mjs`、`engine/tools/vegetation-bake/{bake.mjs,page/}` |
 | 烘焙内核 | `engine/src/vegetation/bake/{VoxelAttributeBake,VisibilityGrid,ImpostorBake,GroundLayerBake}.ts` |
-| 格式 | `engine/src/assets/GeometryAbiV5.ts`、`engine/src/assets/OegPackV7.ts`、`engine/src/assets/geometry-product/VegetationSections.ts` |
+| 格式 | `engine/src/assets/GeometryAbiV5.ts`、`engine/src/assets/OegPackV7.ts`、`engine/src/assets/geometry-product/VegetationSections.ts`；C++ `include/eengine_asset/VegetationFormat.h`（M1-1 已建，V5 结构同时加在 `GeometryAbi.h` / `OegPackFormat.h`） |
 | 运行时 | `engine/src/gpu/{VegetationAbi,VegetationScene,ImpostorAtlasPool}.ts`、`engine/src/render/vegetation/{VegetationClassify,VoxelRasterPass,ImpostorRasterPass}.ts`、`engine/src/shaders/{vegetation_classify,vegetation_voxel_raster,vegetation_impostor,vegetation_surface}.ts` |
-| 测试 | `engine/tests/contract/vegetation-*.test.mjs`、`engine/tests/oracle/vegetation-*.mjs`、`validation/labs/vegetation-platform/`、`validation/labs/pine-forest/forest-measure.mjs` |
+| 测试 | `engine/tests/contract/vegetation-*.test.mjs`（M1-1：`vegetation-format-v5.test.mjs` + C++ 版式 oracle `asset-core/tests/VegetationFormatV5Test.cpp`）、`engine/tests/oracle/vegetation-*.mjs`、`validation/labs/vegetation-platform/`、`validation/labs/pine-forest/forest-measure.mjs` |
 
 **修改**
 
