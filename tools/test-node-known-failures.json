@@ -1,25 +1,7 @@
 {
   "about": "Known failures of `npm run test:node` (tools/test-node.mjs). Categories: env:* = missing local environment (docs/VALIDATION.md §3), stale:* = test outdated against the current owner (migrate or delete per AGENTS.md, never relax), timeout = hits the 90 s test timeout (skipped by default; --all runs it), flaky = passes or fails between identical runs (never counted as stale), unclassified = not yet triaged. Fixing a test means deleting its entry.",
-  "updated": "2026-11-20",
+  "updated": "2026-11-23",
   "failures": [
-    {
-      "file": "engine/tests/contract/asset-release-activation.test.mjs",
-      "test": "activation frontier preserves complete atomic cells across corruption, cancellation, retirement and retry",
-      "category": "env:native-cooker-temp",
-      "reason": "Native exit 1: eengine-asset-cooker: Cannot create Catalog placement spool\r"
-    },
-    {
-      "file": "engine/tests/contract/asset-release-activation.test.mjs",
-      "test": "cancelling one cell cannot revoke shared model readers and close drains pending activation",
-      "category": "env:native-cooker-temp",
-      "reason": "Native exit 1: eengine-asset-cooker: Cannot create Catalog placement spool\r"
-    },
-    {
-      "file": "engine/tests/contract/asset-release-activation.test.mjs",
-      "test": "explicit active placement capacity rejects atomically and admits the exact complete domain",
-      "category": "env:native-cooker-temp",
-      "reason": "Native exit 1: eengine-asset-cooker: Cannot create Catalog placement spool\r"
-    },
     {
       "file": "engine/tests/contract/asset-release-products.test.mjs",
       "test": "replayable geometry reads only demand and reader cancellation cannot revoke a sibling",
@@ -43,6 +25,13 @@
       "test": "incompressible encoded items still reject before persistence at the same 4 MiB cap",
       "category": "unclassified",
       "reason": "Missing expected rejection."
+    },
+    {
+      "file": "engine/tests/contract/cooked-asset-worker.test.mjs",
+      "test": "a delivered result with the wrong session epoch cannot gain a prepared-page brand",
+      "category": "flaky",
+      "reason": "Epoch-mismatch race only under the full concurrent run; passes alone (3/3) and the whole file passes (11/11). 2026-11-23.",
+      "flaky": true
     },
     {
       "file": "engine/tests/contract/foliage-coverage.test.mjs",
@@ -148,24 +137,6 @@
     },
     {
       "file": "engine/tests/contract/geometry-product-admission.test.mjs",
-      "test": "GPUBuffer capacity is device-global while candidate and old revision share banks",
-      "category": "stale:geometry-product",
-      "reason": "Cannot read properties of undefined (reading 'has')"
-    },
-    {
-      "file": "engine/tests/contract/geometry-product-admission.test.mjs",
-      "test": "GeometryProductAdmission exposes explicit activation states and rollback",
-      "category": "stale:geometry-product",
-      "reason": "Cannot read properties of undefined (reading 'has')"
-    },
-    {
-      "file": "engine/tests/contract/geometry-product-admission.test.mjs",
-      "test": "Product recovery disposes superseded GPU revisions before rebuilding the active one",
-      "category": "stale:geometry-product",
-      "reason": "Geometry Product recovery requires an active revision"
-    },
-    {
-      "file": "engine/tests/contract/geometry-product-admission.test.mjs",
       "test": "activation page failure rolls back GPU ownership and releases Provider exactly once",
       "category": "stale:geometry-product",
       "reason": "The input did not match the regular expression /source failed/. Input:"
@@ -215,9 +186,27 @@
     },
     {
       "file": "engine/tests/contract/geometry-product-admission.test.mjs",
+      "test": "GeometryProductAdmission exposes explicit activation states and rollback",
+      "category": "stale:geometry-product",
+      "reason": "Cannot read properties of undefined (reading 'has')"
+    },
+    {
+      "file": "engine/tests/contract/geometry-product-admission.test.mjs",
+      "test": "GPUBuffer capacity is device-global while candidate and old revision share banks",
+      "category": "stale:geometry-product",
+      "reason": "Cannot read properties of undefined (reading 'has')"
+    },
+    {
+      "file": "engine/tests/contract/geometry-product-admission.test.mjs",
       "test": "non-zero ProductTableSlot addresses the matching sparse table record",
       "category": "stale:geometry-product",
       "reason": "Cannot read properties of undefined (reading 'has')"
+    },
+    {
+      "file": "engine/tests/contract/geometry-product-admission.test.mjs",
+      "test": "Product recovery disposes superseded GPU revisions before rebuilding the active one",
+      "category": "stale:geometry-product",
+      "reason": "Geometry Product recovery requires an active revision"
     },
     {
       "file": "engine/tests/contract/geometry-product-admission.test.mjs",
@@ -240,12 +229,6 @@
     {
       "file": "engine/tests/contract/geometry-product-budgeted-lifecycle.test.mjs",
       "test": "1/8/64/66 Products replay every source, slot, generation and published asset range",
-      "category": "stale:geometry-product",
-      "reason": "Cannot read properties of undefined (reading 'has')"
-    },
-    {
-      "file": "engine/tests/contract/geometry-product-budgeted-lifecycle.test.mjs",
-      "test": "Product withdrawal cancels verified/late IO before fenced retirement and dormancy can resume",
       "category": "stale:geometry-product",
       "reason": "Cannot read properties of undefined (reading 'has')"
     },
@@ -323,6 +306,12 @@
     },
     {
       "file": "engine/tests/contract/geometry-product-budgeted-lifecycle.test.mjs",
+      "test": "Product withdrawal cancels verified/late IO before fenced retirement and dormancy can resume",
+      "category": "stale:geometry-product",
+      "reason": "Cannot read properties of undefined (reading 'has')"
+    },
+    {
+      "file": "engine/tests/contract/geometry-product-budgeted-lifecycle.test.mjs",
       "test": "query digest rejection precedes capacity growth, source IO and Product publication",
       "category": "stale:geometry-product",
       "reason": "Cannot read properties of undefined (reading 'has')"
@@ -383,27 +372,9 @@
     },
     {
       "file": "engine/tests/contract/geometry-product-workload.test.mjs",
-      "test": "D:\\code\\EEngine - 副本\\engine\\tests\\contract\\geometry-product-workload.test.mjs",
-      "category": "stale:geometry-product",
-      "reason": "test failed"
-    },
-    {
-      "file": "engine/tests/contract/geometry-product-workload.test.mjs",
       "test": "D:\\shu\\engine\\engine\\tests\\contract\\geometry-product-workload.test.mjs",
       "category": "stale:geometry-product",
       "reason": "imports geometryProductMeshletWorkCapacity, which GeometryProductWorkload no longer exports (fails on HEAD too); file-level key carries this checkout path"
-    },
-    {
-      "file": "engine/tests/contract/image-metric-transport.test.mjs",
-      "test": "batched native SSIM preserves independent legacy windows and tiny edge extension",
-      "category": "env:ffmpeg",
-      "reason": "Native perceptual metric failed: spawnSync ffmpeg ENOENT"
-    },
-    {
-      "file": "engine/tests/contract/image-metric-transport.test.mjs",
-      "test": "mixed-extent SSIM batches preserve every score and accumulation order within bounded storage",
-      "category": "env:ffmpeg",
-      "reason": "Native perceptual metric failed: spawnSync ffmpeg ENOENT"
     },
     {
       "file": "engine/tests/contract/model-content.test.mjs",
@@ -425,9 +396,9 @@
     },
     {
       "file": "engine/tests/contract/native-material-bindings.test.mjs",
-      "test": "D:\\code\\EEngine - 副本\\engine\\tests\\contract\\native-material-bindings.test.mjs",
-      "category": "unclassified",
-      "reason": "test failed"
+      "test": "D:\\shu\\engine\\engine\\tests\\contract\\native-material-bindings.test.mjs",
+      "category": "stale:retired-module",
+      "reason": "Imports createNativeDiffuseBindings, removed from gpu/NativeMaterialBindings.ts in 7e02b45a (V6 M2); passed only against a stale .test-dist."
     },
     {
       "file": "engine/tests/contract/native-surface.test.mjs",
@@ -437,15 +408,9 @@
     },
     {
       "file": "engine/tests/contract/native-visibility.test.mjs",
-      "test": "D:\\code\\EEngine - 副本\\engine\\tests\\contract\\native-visibility.test.mjs",
-      "category": "unclassified",
-      "reason": "test failed"
-    },
-    {
-      "file": "engine/tests/contract/oegpack-offline-product.test.mjs",
-      "test": "Offline Product asset requires honored HTTP ranges and reports failures",
-      "category": "env:native-cooker-temp",
-      "reason": "eengine-asset-cooker: filesystem error: in create_directories: �ܾ����ʡ� [\"C:\\Users\\ooco\\AppData\\Local\\Temp\\eengine-offline-JtjOg4\\out\"]\r"
+      "test": "D:\\shu\\engine\\engine\\tests\\contract\\native-visibility.test.mjs",
+      "category": "stale:retired-module",
+      "reason": "Imports shaders/native_visibility.js, deleted in 7e02b45a (V6 M2); passed only against a stale .test-dist. Retire or port with the native visibility owner."
     },
     {
       "file": "engine/tests/contract/oegpack-offline-product.test.mjs",
@@ -454,100 +419,17 @@
       "reason": "eengine-asset-cooker: filesystem error: in create_directories: �ܾ����ʡ� [\"C:\\Users\\ooco\\AppData\\Local\\Temp\\eengine-offline-1AhbCE\\out\"]\r"
     },
     {
-      "file": "engine/tests/contract/oegpack-v5.test.mjs",
-      "test": "Native OEGPACK6 is deterministic, material bindings are external, and effective prefixes are authenticated",
-      "category": "env:native-cooker-temp",
-      "reason": "eengine-asset-cooker: filesystem error: in create_directories: �ܾ����ʡ� [\"C:\\Users\\ooco\\AppData\\Local\\Temp\\eengine-oeg5-WYHMRI\\one\"]\r"
-    },
-    {
-      "file": "engine/tests/contract/oegpack-v5.test.mjs",
-      "test": "Range open fetches only the small root; page reads fetch one adjacent G/Q pair",
-      "category": "env:native-cooker-temp",
-      "reason": "eengine-asset-cooker: filesystem error: in create_directories: �ܾ����ʡ� [\"C:\\Users\\ooco\\AppData\\Local\\Temp\\eengine-oeg5-WYHMRI\\range\"]\r"
-    },
-    {
-      "file": "engine/tests/contract/oegpack-v5.test.mjs",
-      "test": "header, locator, query and geometry corruption fail before publication",
-      "category": "env:native-cooker-temp",
-      "reason": "eengine-asset-cooker: filesystem error: in create_directories: �ܾ����ʡ� [\"C:\\Users\\ooco\\AppData\\Local\\Temp\\eengine-oeg5-WYHMRI\\corrupt\"]\r"
-    },
-    {
-      "file": "engine/tests/contract/oegpack-v5.test.mjs",
-      "test": "repacking transport blocks changes package identity and preserves Product identity",
-      "category": "env:native-cooker-temp",
-      "reason": "eengine-asset-cooker: filesystem error: in create_directories: �ܾ����ʡ� [\"C:\\Users\\ooco\\AppData\\Local\\Temp\\eengine-oeg5-WYHMRI\\repack\"]\r"
-    },
-    {
-      "file": "engine/tests/contract/offline-catalog.test.mjs",
-      "test": "custom instance columns and invalid rotation contracts fail explicitly",
-      "category": "unclassified",
-      "reason": "The input did not match the regular expression /custom|unsupported/i. Input:"
-    },
-    {
       "file": "engine/tests/contract/offline-catalog.test.mjs",
       "test": "one Catalog preserves shared nodes, extension TRS, shear, sparse, stride and meshopt instance views",
       "category": "env:native-cooker-temp",
-      "reason": "Native exit 1: eengine-asset-cooker: Cannot create Catalog placement spool\r"
-    },
-    {
-      "file": "engine/tests/contract/offline-catalog.test.mjs",
-      "test": "snapshots authenticate geometry spans and instance source dependencies before publication",
-      "category": "env:native-cooker-temp",
-      "reason": "Native exit 1: eengine-asset-cooker: Cannot create Catalog placement spool\r"
-    },
-    {
-      "file": "engine/tests/contract/offline-cook-semantics.test.mjs",
-      "test": "Native, range and ordinary offline import select one scene and preserve the unassigned default material",
-      "category": "env:native-cooker-temp",
-      "reason": "eengine-asset-cooker: filesystem error: in create_directories: �ܾ����ʡ� [\"C:\\Users\\ooco\\AppData\\Local\\Temp\\cook-scenes-181YRY\\native0\"]\r"
+      "reason": "Native cooker temp spool contention under the concurrent run; passes alone (2/2). Was a known env failure before 2026-11-23.",
+      "flaky": true
     },
     {
       "file": "engine/tests/contract/offline-cook-semantics.test.mjs",
       "test": "offline extension-only and fallback Basis sources decode selected KTX; unsupported MIME is explicit",
       "category": "env:native-cooker-temp",
       "reason": "Error: Native exit 1: eengine-asset-cooker: Cannot create Catalog placement spool\r"
-    },
-    {
-      "file": "engine/tests/contract/offline-geometry-checkpoint.test.mjs",
-      "test": "a vanished cached assembly can rebuild only under a full real assembly reservation",
-      "category": "env:native-cooker-temp",
-      "reason": "Native exit 1: eengine-asset-cooker: Cannot create Catalog placement spool\r"
-    },
-    {
-      "file": "engine/tests/contract/offline-geometry-checkpoint.test.mjs",
-      "test": "abort at LOD verification publishes no assembly action and retry remains usable",
-      "category": "env:native-cooker-temp",
-      "reason": "Native exit 1: eengine-asset-cooker: Cannot create Catalog placement spool\r"
-    },
-    {
-      "file": "engine/tests/contract/offline-geometry-checkpoint.test.mjs",
-      "test": "changed source, producer, task coverage/order and checkpoint tampering are rejected",
-      "category": "env:native-cooker-temp",
-      "reason": "Native exit 1: eengine-asset-cooker: Cannot create Catalog placement spool\r"
-    },
-    {
-      "file": "engine/tests/contract/offline-geometry-checkpoint.test.mjs",
-      "test": "checkpoint assembly matches fresh native packs without source semantic rehash or canonical payload reads",
-      "category": "env:native-cooker-temp",
-      "reason": "Native exit 1: eengine-asset-cooker: Cannot create Catalog placement spool\r"
-    },
-    {
-      "file": "engine/tests/contract/offline-geometry-checkpoint.test.mjs",
-      "test": "corrupt consumed LOD fails before native assembly; restoring it permits retry",
-      "category": "env:native-cooker-temp",
-      "reason": "Native exit 1: eengine-asset-cooker: Cannot create Catalog placement spool\r"
-    },
-    {
-      "file": "engine/tests/contract/offline-geometry-checkpoint.test.mjs",
-      "test": "official Range CLI prepares a checkpoint and resumes a complete release in the selected CAS",
-      "category": "unclassified",
-      "reason": "Command failed: D:\\Devtool\\node\\node.exe D:\\code\\EEngine - 副本\\engine\\tools\\cook-range-gltf-scene.mjs C:\\Users\\ooco\\AppData\\Local\\Temp\\offline-checkpoint-cli-LE3q0z\\source.glb C:\\Users\\ooco\\AppData\\Local\\Temp\\offline-checkpoint-cli-LE3q0z\\re"
-    },
-    {
-      "file": "engine/tests/contract/offline-geometry-checkpoint.test.mjs",
-      "test": "two Native assembly tasks overlap and preserve serial pack bytes and product ordering",
-      "category": "env:native-cooker-temp",
-      "reason": "Native exit 1: eengine-asset-cooker: Cannot create Catalog placement spool\r"
     },
     {
       "file": "engine/tests/contract/offline-pipeline-credits.test.mjs",
@@ -562,144 +444,6 @@
       "category": "timeout",
       "reason": "testTimeoutFailure: test timed out after 90000ms",
       "skip": true
-    },
-    {
-      "file": "engine/tests/contract/offline-placement-stream.test.mjs",
-      "test": "1114999 placements cross both former caps and publish exact paged instances without source arrays",
-      "category": "env:native-cooker-temp",
-      "reason": "Native exit 1: eengine-asset-cooker: Cannot create Catalog placement spool\r"
-    },
-    {
-      "file": "engine/tests/contract/offline-placement-stream.test.mjs",
-      "test": "nine domains expand stable identities into multiple Models; canceled and closed sessions reject",
-      "category": "env:native-cooker-temp",
-      "reason": "Native exit 1: eengine-asset-cooker: Cannot create Catalog placement spool\r"
-    },
-    {
-      "file": "engine/tests/contract/offline-publication-concurrency.test.mjs",
-      "test": "assembled publication restore reproduces the full compiler dictionary without Native rebuild",
-      "category": "env:native-cooker-temp",
-      "reason": "Native exit 1: eengine-asset-cooker: Cannot create Catalog placement spool\r"
-    },
-    {
-      "file": "engine/tests/contract/offline-publication-concurrency.test.mjs",
-      "test": "cell ranges preserve full stable coverage, reject overlap and escaped ranges, and retire independently",
-      "category": "env:native-cooker-temp",
-      "reason": "Native exit 1: eengine-asset-cooker: Cannot create Catalog placement spool\r"
-    },
-    {
-      "file": "engine/tests/contract/offline-publication-concurrency.test.mjs",
-      "test": "parallel complete size accounting matches serial; cancelled worker pool permits full retry",
-      "category": "env:native-cooker-temp",
-      "reason": "Native exit 1: eengine-asset-cooker: Cannot create Catalog placement spool\r"
-    },
-    {
-      "file": "engine/tests/contract/offline-publication-concurrency.test.mjs",
-      "test": "publication concurrency preserves all runtime bytes; real CPU workers match original full verifier",
-      "category": "env:native-cooker-temp",
-      "reason": "Native exit 1: eengine-asset-cooker: Cannot create Catalog placement spool\r"
-    },
-    {
-      "file": "engine/tests/contract/offline-publication-resume.test.mjs",
-      "test": "completed pipeline restores without a checkpoint or LOD reads and publishes identical products",
-      "category": "env:native-cooker-temp",
-      "reason": "Native exit 1: eengine-asset-cooker: Cannot create Catalog placement spool\r"
-    },
-    {
-      "file": "engine/tests/contract/offline-semantic-optimization.test.mjs",
-      "test": "all six live streams preserve leaf attributes and legal terminal cuts with authored seams",
-      "category": "env:native-cooker-temp",
-      "reason": "Native exit 1: eengine-asset-cooker: Cannot create Catalog placement spool\r"
-    },
-    {
-      "file": "engine/tests/contract/offline-semantic-optimization.test.mjs",
-      "test": "all six live streams preserve leaf attributes and simplified parents",
-      "category": "env:native-cooker-temp",
-      "reason": "Native exit 1: eengine-asset-cooker: Cannot create Catalog placement spool\r"
-    },
-    {
-      "file": "engine/tests/contract/offline-semantic-optimization.test.mjs",
-      "test": "changing one primitive rebuilds assembly but reuses sibling LOD domains",
-      "category": "env:native-cooker-temp",
-      "reason": "Native exit 1: eengine-asset-cooker: Cannot create Catalog placement spool\r"
-    },
-    {
-      "file": "engine/tests/contract/offline-semantic-optimization.test.mjs",
-      "test": "compatible primitive tasks publish one prototype/model and 100 exact logical placements with three slots",
-      "category": "env:native-cooker-temp",
-      "reason": "Native exit 1: eengine-asset-cooker: Cannot create Catalog placement spool\r"
-    },
-    {
-      "file": "engine/tests/contract/offline-semantic-optimization.test.mjs",
-      "test": "concrete material changes do not recook geometry and identical domains preserve distinct source slots",
-      "category": "env:native-cooker-temp",
-      "reason": "Native exit 1: eengine-asset-cooker: Cannot create Catalog placement spool\r"
-    },
-    {
-      "file": "engine/tests/contract/offline-semantic-optimization.test.mjs",
-      "test": "dead UV1 and unconsumed authored tangent converge before canonical hash, weld and LOD; live UV1 does not",
-      "category": "env:native-cooker-temp",
-      "reason": "Native exit 1: eengine-asset-cooker: Cannot create Catalog placement spool\r"
-    },
-    {
-      "file": "engine/tests/contract/offline-semantic-optimization.test.mjs",
-      "test": "domain capacity admits oversized singletons without changing LOD bytes and rejects cached oversize inputs",
-      "category": "env:native-cooker-temp",
-      "reason": "Native exit 1: eengine-asset-cooker: Cannot create Catalog placement spool\r"
-    },
-    {
-      "file": "engine/tests/contract/offline-semantic-optimization.test.mjs",
-      "test": "prototype grouping respects alpha/culling, remote domains and bounded domain capacity; variants fail explicitly",
-      "category": "env:native-cooker-temp",
-      "reason": "Native exit 1: eengine-asset-cooker: Cannot create Catalog placement spool\r"
-    },
-    {
-      "file": "engine/tests/contract/offline-semantic-optimization.test.mjs",
-      "test": "semantic accessor hashes exclude dead interleaved fields and padding, not the complete source snapshot",
-      "category": "env:native-cooker-temp",
-      "reason": "Native exit 1: eengine-asset-cooker: Cannot create Catalog placement spool\r"
-    },
-    {
-      "file": "engine/tests/contract/offline-semantic-optimization.test.mjs",
-      "test": "semantic import keys ignore placements while full snapshots detect dead data and reject publication races",
-      "category": "env:native-cooker-temp",
-      "reason": "Native exit 1: eengine-asset-cooker: Cannot create Catalog placement spool\r"
-    },
-    {
-      "file": "engine/tests/contract/offline-source-images.test.mjs",
-      "test": "embedded GLB image span resolves the same bytes with one source range contract",
-      "category": "env:native-cooker-temp",
-      "reason": "Native exit 1: eengine-asset-cooker: Cannot create Catalog placement spool\r"
-    },
-    {
-      "file": "engine/tests/contract/offline-source-images.test.mjs",
-      "test": "one immutable catalog authenticates external, multi-bufferView and inline source images",
-      "category": "env:native-cooker-temp",
-      "reason": "Native exit 1: eengine-asset-cooker: Cannot create Catalog placement spool\r"
-    },
-    {
-      "file": "engine/tests/contract/offline-source-session.test.mjs",
-      "test": "a committed cohort assembles while an unrelated source import is still pending",
-      "category": "env:native-cooker-temp",
-      "reason": "Native exit 1: eengine-asset-cooker: Cannot create Catalog placement spool\r"
-    },
-    {
-      "file": "engine/tests/contract/offline-source-session.test.mjs",
-      "test": "immutable source lease authenticates once, denies mutation and releases on close",
-      "category": "env:native-cooker-temp",
-      "reason": "Native exit 1: eengine-asset-cooker: Cannot create Catalog placement spool\r"
-    },
-    {
-      "file": "engine/tests/contract/offline-source-session.test.mjs",
-      "test": "source import index skips Native import/LOD, while independent release verification stays available",
-      "category": "env:native-cooker-temp",
-      "reason": "Native exit 1: eengine-asset-cooker: Cannot create Catalog placement spool\r"
-    },
-    {
-      "file": "engine/tests/contract/offline-textured-source.test.mjs",
-      "test": "textured external glTF uses the common Image producer, immutable dependencies and atomic retry",
-      "category": "env:native-cooker-temp",
-      "reason": "Native exit 1: eengine-asset-cooker: Cannot create Catalog placement spool\r"
     },
     {
       "file": "engine/tests/contract/packed-render-world-contract.test.mjs",
@@ -727,18 +471,6 @@
     },
     {
       "file": "engine/tests/contract/range-offline-cook.test.mjs",
-      "test": "corrupt compressed payload is rejected by the native decoder",
-      "category": "unclassified",
-      "reason": "The input did not match the regular expression /meshopt buffer decode failed/. Input:"
-    },
-    {
-      "file": "engine/tests/contract/range-offline-cook.test.mjs",
-      "test": "invalid compressed ranges fail before reading outside the source file",
-      "category": "unclassified",
-      "reason": "The input did not match the regular expression /cgltf_validate failed/. Input:"
-    },
-    {
-      "file": "engine/tests/contract/range-offline-cook.test.mjs",
       "test": "range native cook matches uncompressed geometry and preserves materials, instances and retry identity",
       "category": "env:native-cooker-temp",
       "reason": "Native exit 1: eengine-asset-cooker: Cannot create Catalog placement spool\r"
@@ -763,15 +495,21 @@
     },
     {
       "file": "engine/tests/contract/virtual-geometry-product.test.mjs",
-      "test": "Product V1 descriptor validates and rejects reserved/page-cut corruption",
+      "test": "eviction weighs GPU request/visibility, prediction and refetch cost; records thrash",
       "category": "stale:geometry-product",
-      "reason": "Expected values to be strictly equal:"
+      "reason": "G5 bootstrap is not the complete terminal cut"
     },
     {
       "file": "engine/tests/contract/virtual-geometry-product.test.mjs",
       "test": "Product residency shares four immutable banks across simultaneous revisions",
       "category": "stale:geometry-product",
       "reason": "page 0 flags/reserved must be zero"
+    },
+    {
+      "file": "engine/tests/contract/virtual-geometry-product.test.mjs",
+      "test": "Product V1 descriptor validates and rejects reserved/page-cut corruption",
+      "category": "stale:geometry-product",
+      "reason": "Expected values to be strictly equal:"
     },
     {
       "file": "engine/tests/contract/virtual-geometry-product.test.mjs",
@@ -792,22 +530,10 @@
       "reason": "page 0 flags/reserved must be zero"
     },
     {
-      "file": "engine/tests/contract/virtual-geometry-product.test.mjs",
-      "test": "eviction weighs GPU request/visibility, prediction and refetch cost; records thrash",
-      "category": "stale:geometry-product",
-      "reason": "G5 bootstrap is not the complete terminal cut"
-    },
-    {
       "file": "engine/tests/contract/vsm-instance-semantics.test.mjs",
       "test": "Native pack and Model V2 release preserve explicit cast/receive flags",
       "category": "env:native-cooker-temp",
       "reason": "eengine-asset-cooker: filesystem error: in create_directories: �ܾ����ʡ� [\"D:\\code\\EEngine - \"]\r"
-    },
-    {
-      "file": "engine/tests/oracle/geometry-differential-corpus.test.mjs",
-      "test": "Native Offline and Web Runtime cook the same GLB into an equivalent Geometry Product",
-      "category": "env:native-cooker-temp",
-      "reason": "eengine-asset-cooker: filesystem error: in create_directories: �ܾ����ʡ� [\"C:\\Users\\ooco\\AppData\\Local\\Temp\\eengine-corpus-LplrRs\\out\"]\r"
     },
     {
       "file": "engine/tests/oracle/geometry-differential-corpus.test.mjs",
@@ -901,15 +627,15 @@
     },
     {
       "file": "engine/tests/unit/cooked-cold-start-fastpath.test.mjs",
-      "test": "OegPackV6 coalesced readPages merges contiguous bootstrap page reads and catches CRC32 corruption",
-      "category": "stale:geometry-product",
-      "reason": "geometry requires OEGPACK V6.0; recook source"
-    },
-    {
-      "file": "engine/tests/unit/cooked-cold-start-fastpath.test.mjs",
       "test": "dense multi-meshlet page uses compact shared payload without CPU attribute expansion",
       "category": "stale:retired-shader-text",
       "reason": "The input did not match the regular expression /frame_vertex_load_resident\\(location, group, local_meshlet,/u. Input:"
+    },
+    {
+      "file": "engine/tests/unit/cooked-cold-start-fastpath.test.mjs",
+      "test": "OegPackV6 coalesced readPages merges contiguous bootstrap page reads and catches CRC32 corruption",
+      "category": "stale:geometry-product",
+      "reason": "geometry requires OEGPACK V6.0; recook source"
     },
     {
       "file": "engine/tests/unit/direction-a-pipeline-squeeze.test.mjs",
