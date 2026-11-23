@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { verifyGiV3Coverage, coverageClass, geometricCoverage } from "./reference/gi-v3-coverage.mjs";
+import { verifyGiV3Coverage, coverageClass, geometricCoverage, requiredSubcells } from "./reference/gi-v3-coverage.mjs";
 import { boxDistanceSquared, readWords, rgb9e5Unpack } from "./reference/gi-world-synthetic.mjs";
 import { bppGiApertureFixture } from "../helpers/bpp-gi-aperture-fixture.mjs";
 import { GraphicsContext } from "../../.test-dist/gpu/GraphicsContext.js";
@@ -248,6 +248,8 @@ export async function runGiV3VoxelGpu(device) {
     let liveVoxels = 0;
     let planarVoxels = 0;
     let partialVoxels = 0;
+    let boxVoxels = 0;
+    let partialBoxes = 0;
     // GI world V4 stage 2: the opaque build's geometric coverage per (row, cell).
     const geometric = new Map();
     bricks.forEach((brick, row) => {
@@ -313,6 +315,15 @@ export async function runGiV3VoxelGpu(device) {
           (!planar || Math.abs(e.offset - offset) <= 0.01)),
           `geometric coverage ${coverage} planar ${planar} offset ${offset} at ${brick.key}/${cell}: ${JSON.stringify(expected)}`);
         geometric.set(`${row}/${cell}`, coverage);
+        if (!planar) {
+          // Unit B: a box keeps its empty sub-cells; none of them may hold a required triangle.
+          const occupiedSubcells = ~shape & STORE.shape.subcellEmpty;
+          const required = requiredSubcells(locals, [cell & 7, (cell >> 3) & 7, cell >> 6]);
+          assert.equal(occupiedSubcells & required, required,
+            `box sub-cells ${occupiedSubcells.toString(2)} miss required ${required.toString(2)} at ${brick.key}/${cell}`);
+          if (occupiedSubcells !== STORE.shape.subcellEmpty) partialBoxes++;
+          boxVoxels++;
+        }
         if (planar) planarVoxels++;
         if (coverage < 1) partialVoxels++;
         const emissive = rgb9e5Unpack(state.voxels[at + STORE.voxel.emissive]);

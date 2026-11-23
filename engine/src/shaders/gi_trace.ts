@@ -58,8 +58,9 @@ ${accumulate}
  * contains the origin, never returning to a finer window), toroidal brick lookup,
  * known-empty brick skips, r8 conservative distance jumps inside a brick and an
  * occupancy DDA single step otherwise. Every ray ends in one of three states:
- *   - Hit: it entered an occupied voxel that blocks it. A box voxel blocks at the
- *     cell entry, a planar voxel only where the ray crosses its plane (the winner
+ *   - Hit: it entered an occupied voxel that blocks it. A box voxel blocks where the
+ *     ray enters one of its occupied 2x2x2 sub-cells, a planar voxel only where the
+ *     ray crosses its plane (the winner
  *     triangle's plane, so thin and partial geometry is no longer one voxel fat);
  *     either blocks with the voxel's coverage probability;
  *   - Miss: it left the coarsest captured window or reached t_max (sky);
@@ -322,13 +323,42 @@ fn gi_world_cell_exit(origin: vec3f, direction: vec3f, positive: vec3<bool>, low
 // Half thickness of a voxel plane, in voxels (covers the 8-bit offset quantisation).
 const GI_PLANE_THICKNESS: f32 = 0.02;
 
+// GI world V4 unit B: first point of [t0, t1] inside an occupied 2x2x2 sub-cell of a
+// box voxel (empty: its empty sub-cells, bit x + 2y + 4z), or -1. A segment crosses at
+// most four sub-cells.
+fn gi_world_subcell_enter(empty: u32, origin: vec3f, direction: vec3f, t0: f32, t1: f32, centre: vec3f, h: f32) -> f32 {
+  if (empty == 0u) {
+    return t0;
+  }
+  var t = t0;
+  for (var crossing = 0u; crossing < 4u; crossing++) {
+    let p = origin + direction * (t + 0.0001 * h);
+    let side = select(vec3u(0u), vec3u(1u), p > centre);
+    if ((empty & (1u << (side.x + 2u * side.y + 4u * side.z))) == 0u) {
+      return t;
+    }
+    var next = t1;
+    for (var axis = 0u; axis < 3u; axis++) {
+      let at = gi_world_axis_time(origin[axis], direction[axis], centre[axis]);
+      if (at > t + 0.0001 * h && at < next) {
+        next = at;
+      }
+    }
+    if (next >= t1) {
+      return -1.0;
+    }
+    t = next;
+  }
+  return -1.0;
+}
+
 // Where the ray segment [t0, t1] inside one occupied cell meets the voxel's blocking
-// geometry: the cell entry for a box voxel; for a planar voxel (V4 stage 2) the
-// crossing of its plane, or -1 when the segment stays on one side of it.
+// geometry: for a box voxel the entry of its first occupied sub-cell (unit B); for a
+// planar voxel (V4 stage 2) the crossing of its plane; -1 when it meets neither.
 fn gi_world_voxel_enter(voxel: u32, origin: vec3f, direction: vec3f, t0: f32, t1: f32, centre: vec3f, h: f32) -> f32 {
   let shape = gi_world_voxel_word(voxel, GI_VOXEL_SHAPE);
   if ((shape & GI_SHAPE_PLANAR) == 0u) {
-    return t0;
+    return gi_world_subcell_enter(shape & GI_SHAPE_SUBCELL_EMPTY, origin, direction, t0, t1, centre, h);
   }
   let n = gi_normal_unpack(gi_world_voxel_word(voxel, GI_VOXEL_NORMAL));
   let offset = f32(shape & 255u) / 127.5 - 1.0;

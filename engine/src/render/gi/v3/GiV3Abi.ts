@@ -94,7 +94,9 @@ export const GI_WORLD_STORE_ABI = Object.freeze({
     shape: 6,
     faces: 7
   }),
-  shape: Object.freeze({ planar: 256 }),
+  /** Shape word: planar flag + 8-bit plane offset; a box voxel keeps its empty 2x2x2
+   * sub-cells in the low 8 bits instead (bit x + 2y + 4z; 0 = all occupied). */
+  shape: Object.freeze({ planar: 256, subcellEmpty: 255 }),
   distanceFar: 255,
   cacheWords: 16,
   cacheAccumulateWords: 16,
@@ -184,6 +186,7 @@ const GI_VOXEL_STATISTICS: u32 = ${STORE.voxel.statistics}u;
 const GI_VOXEL_UPDATED: u32 = ${STORE.voxel.updated}u;
 const GI_VOXEL_SHAPE: u32 = ${STORE.voxel.shape}u;
 const GI_SHAPE_PLANAR: u32 = ${STORE.shape.planar}u;
+const GI_SHAPE_SUBCELL_EMPTY: u32 = ${STORE.shape.subcellEmpty}u;
 const GI_VOXEL_FACES: u32 = ${STORE.voxel.faces}u;
 const GI_DISTANCE_FAR: u32 = ${STORE.distanceFar}u;
 const GI_CACHE_WORDS: u32 = ${STORE.cacheWords}u;

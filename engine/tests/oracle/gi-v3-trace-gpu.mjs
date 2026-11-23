@@ -317,6 +317,11 @@ async function maskAndRadiance(device, accounting) {
         planeVoxels.push({ cell: x + 8 * 4 + 64 * z, coverage: 1, normal: [0, 1, 0], plane: 0.3 });
       }
     }
+    // GI world V4 unit B: a row of box voxels at cell y = 0, z = 1 (y in [-2, -1.75),
+    // z in [0.25, 0.5)) whose only occupied sub-cell is the low-x, low-y, low-z one.
+    for (let x = 0; x < 8; x++) {
+      planeVoxels.push({ cell: x + 64 * 1, coverage: 1, normal: [0, 1, 0], emptySubcells: 0xfe });
+    }
     const bricks = [
       { level: 0, coord: [0, 0, 0], voxels },
       { level: 0, coord: [-1, 0, 0], status: "empty" },
@@ -348,7 +353,12 @@ async function maskAndRadiance(device, accounting) {
       { origin: [0.1, -0.7, 0.375], direction: [s2, -s2, 0], expected: HIT, t: 0.1 * Math.SQRT2, label: "plane diagonal" },
       { origin: [0.375, -1.5, 0.375], direction: [0, 1, 0], expected: HIT, t: 0.7, label: "plane up" },
       { origin: [0.05, -0.77, 0.375], direction: [1, 0, 0], expected: MISS, label: "above the plane" },
-      { origin: [0.05, -0.85, 0.375], direction: [1, 0, 0], expected: MISS, label: "below the plane" }
+      { origin: [0.05, -0.85, 0.375], direction: [1, 0, 0], expected: MISS, label: "below the plane" },
+      // Box sub-cells: from the empty high-x half of cell x = 0 the ray enters the
+      // occupied low-x sub-cell of cell x = 1 at x = 0.25; rays in empty halves pass.
+      { origin: [0.15, -1.97, 0.3], direction: [1, 0, 0], expected: HIT, t: 0.1, label: "occupied sub-cell" },
+      { origin: [0.15, -1.97, 0.45], direction: [1, 0, 0], expected: MISS, label: "empty high-z sub-cells" },
+      { origin: [0.15, -1.8, 0.3], direction: [1, 0, 0], expected: MISS, label: "empty high-y sub-cells" }
     ];
     const planeFirst = rays.length;
     for (const ray of planeRays) rays.push({ ...ray, tMax: 10, seed: 3 });

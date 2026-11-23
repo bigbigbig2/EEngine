@@ -14,11 +14,16 @@
 // M6: at the reference samples, sky irradiance after each stage: single trace
 //   (matched traced probes), raw probe grid (trace + probe history), far-filtered grid,
 //   final D; against the reference (all sky and direct sky).
+// Blockers (GI world V4 9b.5): every captured ray is replayed through the world store on
+// the CPU (sky-trace-page.mjs blockers()); sky energy the mesh sees but the voxels stop is
+// split by blocking level, voxel type (planar / box x full / partial coverage), facing,
+// distance, two-sided, via a pending fallback and back-side entry.
 // Output .local/audit/gi-world-v4/<UTC>-sky-trace/summary.json.
 import { spawnSync } from "node:child_process";
 import { mkdir, readFile, writeFile } from "node:fs/promises";
 import { resolve } from "node:path";
 import { openLab } from "../host/lab-host.mjs";
+import { BLOCKER_FIELDS } from "./sky-trace-fields.mjs";
 
 const args = process.argv.slice(2);
 const option = (name, fallback) => args.find((x) => x.startsWith(`--${name}=`))?.slice(name.length + 3) ?? fallback;
@@ -109,14 +114,16 @@ try {
     await gv("settle", { frames: 96 });
     await gv("step", 200);
     const rays = [];
+    const blockers = [];
     for (let f = 0; f < FRAMES; f++) {
       await gv("step", 1);
       rays.push(floats(await page.evaluate((k) => window.giSkyTrace.rays(k), keep)));
+      blockers.push(floats(await page.evaluate(() => window.giSkyTrace.blockers())));
     }
     const grids = await page.evaluate(() => window.giSkyTrace.probes());
     const pixels = cachedEngine.poses[name].samples.map((s) => [s.px, s.py]);
     const samples = (await page.evaluate((list) => window.giRef.samples({ pixels: list }), pixels)).samples;
-    captured[name] = { rays, raw: floats(grids.raw), far: floats(grids.far), samples };
+    captured[name] = { rays, blockers, raw: floats(grids.raw), far: floats(grids.far), samples };
     log("captured", { name, rays: rays.reduce((a, r) => a + r.length / 14, 0), raw: grids.raw.length, far: grids.far.length });
   }
   await gv("setLighting", restore);
@@ -149,7 +156,13 @@ let cursor = 0;
 for (const [name, c] of Object.entries(captured)) {
   const probes = [];
   const acc = { weight: 0, truth: 0, engine: 0, engineTable: 0, cachedSky: 0, lost: {}, leaked: 0, bands: BANDS.map(() => ({ truth: 0, engine: 0, truthRays: 0, engineRays: 0 })) };
-  for (const r of c.rays) {
+  // Replayed blocking of the sky the mesh sees: expected stopped energy per category,
+  // and replay agreement (expected blocking of engine-lost vs engine-miss truth rays).
+  const blocked = Object.fromEntries(BLOCKER_FIELDS.slice(1).map((f) => [f, 0]));
+  const agree = { lostBlock: 0, lostEnergy: 0, missBlock: 0, missEnergy: 0, expectedBlocked: 0 };
+  for (const [frame, r] of c.rays.entries()) {
+    const b = c.blockers[frame];
+    const F = BLOCKER_FIELDS.length;
     // A probe = consecutive records with the same setup position (up to 36 rays).
     let probe = null;
     {
@@ -176,6 +189,13 @@ for (const [name, c] of Object.entries(captured)) {
         if (cls === 6) acc.cachedSky += cw * Le;
         if (meshMiss && !engineMiss) acc.lost[CLASS[cls] ?? cls] = (acc.lost[CLASS[cls] ?? cls] ?? 0) + cw * sky;
         if (!meshMiss && engineMiss) acc.leaked += cw * sky;
+        if (meshMiss) {
+          const at = (j / 14) * F, stop = 1 - b[at];
+          agree.expectedBlocked += cw * sky * stop;
+          BLOCKER_FIELDS.slice(1).forEach((f, q) => { blocked[f] += cw * sky * b[at + 1 + q]; });
+          if (engineMiss) { agree.missBlock += cw * sky * stop; agree.missEnergy += cw * sky; }
+          else if (cls === 4) { agree.lostBlock += cw * sky * stop; agree.lostEnergy += cw * sky; }
+        }
         const band = BANDS.findIndex(([lo, hi]) => d[1] >= lo && d[1] < hi);
         if (band >= 0) {
           const b = acc.bands[band];
@@ -233,6 +253,15 @@ for (const [name, c] of Object.entries(captured)) {
       bands: acc.bands.map((b, i) => ({ dy: BANDS[i], truthShare: +(b.truth / Math.max(1e-12, acc.truth)).toFixed(3),
         engineOverTruth: +(b.engine / Math.max(1e-12, b.truth)).toFixed(3), truthRays: b.truthRays, engineRays: b.engineRays })),
       referenceDirectMean: +refDirect.toExponential(3)
+    },
+    blockers: {
+      // Share of the mesh-visible sky energy the replayed voxels stop (9b.5 B target <= 0.15).
+      blockedShareOfTruth: +(agree.expectedBlocked / Math.max(1e-12, acc.truth)).toFixed(3),
+      // Replay check: engine worldVoxel-lost rays should be blocked, engine misses not.
+      replayBlockOfEngineLost: +(agree.lostBlock / Math.max(1e-12, agree.lostEnergy)).toFixed(3),
+      replayBlockOfEngineMiss: +(agree.missBlock / Math.max(1e-12, agree.missEnergy)).toFixed(3),
+      // Category shares of the blocked energy (groups: level, type, facing, distance; flags).
+      shares: Object.fromEntries(Object.entries(blocked).map(([f, v]) => [f, +(v / Math.max(1e-12, agree.expectedBlocked)).toFixed(3)]))
     },
     M6: { samples: stage.n, refSky: 1, refDirectShare: ratio(stage.refDirect), traceTotal: ratio(stage.traceTotal),
       traceTruthDirect: ratio(stage.traceTruthDirect), traceEngineDirect: ratio(stage.traceEngineDirect),

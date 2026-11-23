@@ -105,3 +105,11 @@ verifies:
 - 检查：check:quick 通过；test:node 1029 通过、164 已知、0 新增；`gi-v3-voxel`、`gi-v3-world` 通过。
 - 验收：Sponza 闭合 `2026-11-23T04-40-10.088Z-v4-unitA`，A 的验收（开 / 关 ≥ 0.80、建造 ≤ 1.5 ms）未达到，天空项不变，详见工作线状态。
 
+## 2026-11-23 返工单元 B（第一步 B2）：盒体素 2×2×2 子格占据
+
+- 审计：`sky-trace-audit.mjs` 加挡光归因（新 `sky-trace-fields.mjs` 字段表；`sky-trace-page.mjs blockers()` 在 CPU 上按 `gi_world_trace_level` 的查找、DDA、平面和覆盖率重放每条射线，按层、体素类型、朝向、距离、双面、经 pending 退层、背面进入统计被挡天空能量）。B2 前：被挡 58 / 42 / 56%，盒体素占 > 99%，重放一致性 0.89 / 0.18–0.23。
+- 实现：`voxel_fragment` 返回裁剪多边形的包围盒；扫描按包围盒保守标记子格（cover flags 8–15 位）；resolve 给盒体素写空子格掩码（shape 低 8 位，0 = 全占，`GI_WORLD_STORE_ABI.shape.subcellEmpty`）；`gi_world_voxel_enter` 对盒体素调用 `gi_world_subcell_enter`（最多穿过 4 个子格）。不加体素字。
+- 测试：`gi-v3-trace` 加 3 条子格射线；`gi-v3-coverage` 参考加 `requiredSubcells`，扫描子格必须包含三角形明显穿过的所有子格（1462 / 2186 个覆盖格有空子格）；`gi-v3-voxel` 对盒体素做同样检查；合成世界 fixture 支持 `emptySubcells`。
+- 检查：check:quick 通过；test:node 1029 通过、164 已知、0 新增；GPU oracle `gi-v3-screen-shaders`、`gi-v3-trace`、`gi-v3-voxel`、`gi-v3-world`、`gi-v3-lighting` 通过。
+- 验收：天空审计被挡 33 / 22 / 40%，闭合 `2026-11-23T05-20-14.119Z-v4-unitB` 天空项 0.63 / 0.87 / 0.77，详见工作线状态。
+

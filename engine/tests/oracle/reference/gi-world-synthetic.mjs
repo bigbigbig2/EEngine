@@ -127,6 +127,9 @@ export function writeSyntheticWorld(device, world, bricks, { serial = 0 } = {}) 
       voxelWords[at + STORE.voxel.updated] = serial;
       if (voxel.plane !== undefined) {
         voxelWords[at + STORE.voxel.shape] = STORE.shape.planar | Math.round((Math.max(-1, Math.min(1, voxel.plane)) + 1) * 127.5);
+      } else if (voxel.emptySubcells !== undefined) {
+        // GI world V4 unit B: a box voxel's empty 2x2x2 sub-cells (bit x + 2y + 4z).
+        voxelWords[at + STORE.voxel.shape] = voxel.emptySubcells & STORE.shape.subcellEmpty;
       }
       (voxel.faces ?? []).forEach((face, i) => {
         voxelWords[at + STORE.voxel.faces + i] = rgb9e5Pack(face);

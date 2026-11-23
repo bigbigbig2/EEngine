@@ -22,6 +22,9 @@ struct Fragment {
   valid: bool,
   bary: vec2f,
   area: f32,
+  // Bounds of the clipped polygon (same units as the inputs; GI world V4 unit B).
+  low: vec3f,
+  high: vec3f,
 }
 
 // Clip in barycentric coordinates. The centroid is inside the actual fragment,
@@ -50,14 +53,14 @@ fn voxel_fragment(a: vec3f, b: vec3f, c: vec3f, cell: vec3f) -> Fragment {
       let inside = select(value >= 0.0, value <= 0.0, upper);
       if (inside != prior_inside) {
         if (written >= 12u) {
-          return Fragment(false, vec2f(0.0), 0.0);
+          return Fragment(false, vec2f(0.0), 0.0, vec3f(0.0), vec3f(0.0));
         }
         second[written] = mix(prior, current, prior_value / (prior_value - value));
         written++;
       }
       if (inside) {
         if (written >= 12u) {
-          return Fragment(false, vec2f(0.0), 0.0);
+          return Fragment(false, vec2f(0.0), 0.0, vec3f(0.0), vec3f(0.0));
         }
         second[written] = current;
         written++;
@@ -70,7 +73,7 @@ fn voxel_fragment(a: vec3f, b: vec3f, c: vec3f, cell: vec3f) -> Fragment {
     first = second;
   }
   if (count < 3u) {
-    return Fragment(false, vec2f(0.0), 0.0);
+    return Fragment(false, vec2f(0.0), 0.0, vec3f(0.0), vec3f(0.0));
   }
   var bary = vec3f(0.0);
   var area = 0.0;
@@ -79,12 +82,18 @@ fn voxel_fragment(a: vec3f, b: vec3f, c: vec3f, cell: vec3f) -> Fragment {
   }
   bary /= f32(count);
   let origin = a * first[0].x + b * first[0].y + c * first[0].z;
-  for (var i = 1u; i + 1u < count; i++) {
+  var low = origin;
+  var high = origin;
+  for (var i = 1u; i < count; i++) {
     let p = a * first[i].x + b * first[i].y + c * first[i].z;
-    let q = a * first[i + 1u].x + b * first[i + 1u].y + c * first[i + 1u].z;
-    area += length(cross(p - origin, q - origin)) * 0.5;
+    low = min(low, p);
+    high = max(high, p);
+    if (i + 1u < count) {
+      let q = a * first[i + 1u].x + b * first[i + 1u].y + c * first[i + 1u].z;
+      area += length(cross(p - origin, q - origin)) * 0.5;
+    }
   }
-  return Fragment(true, bary.yz, area);
+  return Fragment(true, bary.yz, area, low, high);
 }
 `;
 
@@ -181,7 +190,19 @@ fn scan_triangle(a: vec3f, b: vec3f, c: vec3f, candidate: u32, flags: u32) {
         if (!fragment.valid || fragment.area < sliver) {
           continue;
         }
-        gi_cover_cell(coord.x + 8u * coord.y + 64u * coord.z, candidate, facing_flags, fragment.area);
+        // GI world V4 unit B: 2x2x2 sub-cells the fragment's bounds reach (bits 8-15,
+        // bit x + 2y + 4z). Conservative: every point of the fragment lies in one.
+        let middle = vec3f(coord) + vec3f(0.5);
+        let lower = fragment.low <= middle;
+        let upper = fragment.high >= middle;
+        var subcells = 0u;
+        for (var octant = 0u; octant < 8u; octant++) {
+          let side = vec3<bool>((octant & 1u) != 0u, (octant & 2u) != 0u, (octant & 4u) != 0u);
+          if (all(select(lower, upper, side))) {
+            subcells |= 1u << octant;
+          }
+        }
+        gi_cover_cell(coord.x + 8u * coord.y + 64u * coord.z, candidate, facing_flags | (subcells << 8u), fragment.area);
       }
     }
   }
@@ -968,12 +989,15 @@ fn build_resolve(@builtin(workgroup_id) group: vec3u, @builtin(local_invocation_
     // it). Other cells (edges, corners, curved, layered or thin closed geometry) stay
     // boxes with coverage 2 x area: a wire or a pole in a coarse voxel no longer
     // blocks the whole voxel, and two faces of a closed solid still block it fully.
+    // GI world V4 unit B: a box blocks only inside the 2x2x2 sub-cells its triangles
+    // reach (shape keeps the empty ones; 0 = all occupied), with the same coverage.
     let area = f32(atomicLoad(&scratch[cell_word(brick, cell) + 2u])) / ${S.buildAreaScale}.0;
     let centre = coord + vec3f(0.5);
     let plane_point = ((a - low) / h) * (1.0 - bary.x - bary.y) + ((b - low) / h) * bary.x + ((c - low) / h) * bary.y;
     let offset = dot(normal, plane_point - centre);
     var geometric = min(1.0, 2.0 * area);
-    var shape = 0u;
+    let subcells = (flags >> 8u) & 255u;
+    var shape = select((~subcells) & GI_SHAPE_SUBCELL_EMPTY, 0u, subcells == 0u);
     if (countOneBits((flags >> 2u) & 63u) == 1u && abs(offset) < 0.999) {
       let tangent = normalize(cross(normal, select(vec3f(1.0, 0.0, 0.0), vec3f(0.0, 1.0, 0.0), abs(normal.x) > 0.7)));
       let bitangent = cross(normal, tangent);
