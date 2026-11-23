@@ -99,7 +99,7 @@ export async function runGiLightChangeGpu() {
     for (;;) {
       await frame();
       const gi = renderer.globalIlluminationEvidence(scene);
-      if (gi?.worldReady && gi.screens > 0 && (await worldEvidence(renderer, scene))?.lookup.unknown === 0) break;
+      if (gi?.worldReady && gi.screens > 0 && (await worldEvidence(renderer, scene))?.lookup.pending === 0) break;
       if (performance.now() - started > 120000) throw new Error(`GI never became live and known ${JSON.stringify(gi)}`);
     }
     for (let i = 0; i < 240; i++) await frame();
