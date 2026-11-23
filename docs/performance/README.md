@@ -326,6 +326,21 @@ V4 的数字不能用：不写反馈时页面得不到使用标记，截图清�
 - 同一机位在不同运行顺序下（先去哪个机位）D 会差到 6%，所以只比较同一次扫描内的三档。
 - U1 之前 arcade 也有 3.3% 的单调变化，说明截断之外还有别的曝光依赖；截断改了之后这一项也没有出现，原因未查。
 
+### 2.2o GI P2 估算：Sponza 的离线网格 SDF brick（2026-11-23，i7-11700，离线 CPU）
+
+**条件**：`validation/labs/gi-visual/p2-sdf-sizing.mjs`（Node 24.1，单线程），Sponza 源 glTF（1 个网格，262,267 个三角形，表面积 8,108 m²）。brick 为 8³ brixel、覆盖 7h（1 brixel 边框）；表面经过或在一个 brixel 以内的 brick 计入；每级抽 300 个 brick，对 brick 内三角形桶（+1 brixel）算精确无符号点-三角形距离，量化到 r8（[0, 4h]）后压缩。这是估算工具：没有 BVH，没有并行。对比数据：Sponza 发布包 `.local/assets/sponza/.cook/compiler-release.json`。
+
+| h（m） | brick 数 | 未压缩 | 每个 brick 的三角形 | 每个 brick 耗时 | 全部 brick 推算 | zstd 19 / deflate 9 压缩比 |
+| --- | ---: | ---: | ---: | ---: | ---: | --- |
+| 0.05 | 57,060 | 27.9 MiB | 21 | 0.40 ms | 22.9 s | — |
+| 0.1 | 12,999 | 6.35 MiB | 83 | 1.1–1.3 ms | 14–17 s | 6.70 / 5.77 |
+| 0.2 | 2,520 | 1.23 MiB | 239 | 3.1 ms | 7.7 s | 6.34 / 5.22 |
+| 0.4 | 564 | 0.28 MiB | 704 | 8.7 ms | 4.9 s | — |
+
+- 设计取 h = 0.1 / 0.2 / 0.4 三级：约 16,100 个 brick、7.9 MiB 未压缩，按 zstd 6.5× 约 1.2 MiB；单线程 JS 距离计算约 30 s（另有找 brick 的 7 s，C++ 实现会换算法）。
+- 对比 Sponza 发布包（存储大小）：图像 66.2 MB、几何 6.59 MB、查询 1.36 MB、exact-alpha 0.58 MB，合计约 75 MB；发布包编译 metadata 26.5 s + payload 17.3 s。
+- 压缩比只在抽样的 300 个 brick 上测，量化范围外的 brixel 饱和到 255，实际比值以 P2-1 的实现为准。
+
 ### 2.2k Bistro 开 GI：世界构成与射线分类（2026-11-22，GI 世界端 V4 阶段 0）
 
 **条件**：同 2.2j（GTX 1650 Ti、Chrome 156、1920×1080 输出、0.75 + FSR3），固定曝光 5，代码 `3da30a3a` 加阶段 0 的诊断改动。脚本 `validation/labs/gi-visual/bistro-walk.mjs`，世界构成来自 `page.mjs` 的 `worldAudit()`，射线分类来自 `rays()`（一帧的全部屏幕射线，约 8.2 万条）。数据：`.local/audit/gi-world-v4/2026-11-22T13-17-56.653Z-bistro-walk/`（第 1 次）、`…T13-22-17.263Z-bistro-walk/`（第 2 次）。两次的 GI 关一组都在加载后因可用内存低于 3 GB 停止，GI 关的数字仍以 2.2j 为准。

@@ -55,7 +55,7 @@ AssetRelease (OELC1 / OEGPACK6 / Image5-6)
 
 - **产品目标与不变量**：[PRODUCT](PRODUCT.md) · [Native Shading 全局不变量](architecture/native-shading.md) · [WebGPU 2026 能力合同](WEBGPU.md) · [历史架构摘要](architecture/history-summary.md)
 - **活跃工作线（接手先读该页顶部的「状态」）**：[GI 改造（P0–P4）](workstreams/gi-rework.md) · [施工日志](workstreams/gi-rework-log.md)（方案：[GI 改造方案](design/eengine-gi-rework-2026-11.md)，唯一执行依据）；[材质 PSO 冷编译](workstreams/pso-cold-compile.md) · [施工日志](workstreams/pso-cold-compile-log.md)；[植被：部件装配 + 体素 + 视差替身](workstreams/vegetation.md) · [施工日志](workstreams/vegetation-log.md)（设计：[架构](design/eengine-vegetation-architecture-2026-11.md) · [实现](design/eengine-vegetation-implementation-2026-11.md)）
-- **待实施的设计**：[GI 改造方案](design/eengine-gi-rework-2026-11.md)（2026-11-23 定稿，P1 进行中）
+- **待实施的设计**：[GI 改造方案](design/eengine-gi-rework-2026-11.md)（2026-11-23 定稿，P1 完成）· [GI P2 实施设计](design/eengine-gi-p2-sdf-2026-11.md)（离线 cook 稀疏 SDF brick，草案待评审）
 - **已上线模块的设计**：[SSSR V4](design/eengine-sssr-v4-fixed-rate-2026-11.md) · [XeGTAO V3](design/eengine-xegtao-v3-fixed-rate-2026-11.md) · [DevTools 规范](design/EEngine-DevTools-System-Spec.md) · [现状审查与下一模块选择（2026-11-21）](design/eengine-architecture-review-2026-11-21.md)
 - **稳定契约与决策**：[Specs 规范](specs/README.md) · [Contracts 合同](contracts/README.md) · [ADR 决策记录](adr/README.md) · [Porting 来源账本](porting/README.md)
 - **实测数字**：[性能基线](performance/README.md)（全部实测数字只记在这里）

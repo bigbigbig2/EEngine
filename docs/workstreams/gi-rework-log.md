@@ -52,3 +52,10 @@ verifies:
 - 检查：check:quick 通过；capture 与屏幕模块 naga 校验通过；新合同测试 2 条通过；GPU oracle `gi-v3-screen-shaders`、`gi-screen-equivalence`（与 `P1` 参考逐射线一致）通过。
 - 曝光扫描（4 / 16 / 64）：D 的相对极差 arcade / atrium 从 4.7% / 4.8%（单调变暗）降到 1.3% / 0.4%（不单调）；U1 之前是 3.3% / 0.6%。数字见性能基线 2.2n。
 - 没跑：闭合（画质会因阈值从 0.8 变为 2.0 而变化，留到下一次闭合一起看）。
+
+## 2026-11-23 P2 设计草案
+
+- 读了 FidelityFX SDK 1.1.4（`c6efa6bf`，MIT）里 Brixelizer / Brixelizer GI 的文档和源码，放在 `.local/ref/FidelityFX-SDK`（稀疏 checkout，只取这两个组件）。要点：8³ brick、r8 无符号距离、静态 / 动态级联分开、按区域失效重建、追踪从细到粗逐级联 sphere tracing；建造在运行时从三角形做（P2 不照搬这一点）；GI 的 radiance cache 只由上一帧画面填充。
+- 新增 [GI P2 实施设计](../design/eengine-gi-p2-sdf-2026-11.md)（草案）：原理、两项决定、cook 流程和 SDF 段、运行时资源 / 合成 / 追踪、删除清单、WebGPU 约束、验收、施工步骤、五个待定问题。
+- 新增估算工具 `validation/labs/gi-visual/p2-sdf-sizing.mjs`。Sponza：h = 0.1 / 0.2 / 0.4 m 共约 1.6 万个 brick，压缩后约 1.2 MiB，单线程 JS 距离计算约 30 s。数字见性能基线 2.2o。
+- 发现：P2 删掉体素链后命中点没有光照来源，方案把命中点光照（VSM）排在 P3，记为设计第 11 节第 1 条，待用户定。
