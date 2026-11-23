@@ -37,3 +37,10 @@ verifies:
 - 检查：check:quick 通过；4 个 WGSL 模块 naga 校验通过；test:node 1105 通过、117 已知、0 新增；GPU oracle（RTX 2060 SUPER）`gi-v3-screen-shaders`、`gi-screen-equivalence`（117.5 万条射线 0 条不同；屏幕命中 26.4%，U1 时 8.7%）、`gi-toggle`、`gi-screen-motion`（平移 / 推拉 history 重置 0.0076 / 0.0035，闪烁均值 0.035 / 0.006，与 U1 相当）、`gi-light-change`（21 帧恢复，目标 30；第 30 帧残差 0.100，U1 时 0.064）通过。
 - Sponza 同机测量（`walk-timing.mjs --realtime --gi-off`）：`screen march` p50 多 0.11–0.14 ms，`world resolve` 少 0.11 ms，GI 合计少 0.04–0.08 ms，GI 关 / 开 0.63 / 0.62 不变。数字见性能基线 2.2l。
 - 没跑：画质（太阳项 / 天空项）、完整 Sponza 的 `gi-v3-screen`、`gi-sun-bounce`、`gi-arcade`。
+
+## 2026-11-23 P1 闭合
+
+- 用户同意 P1 保留"只用相机重投影"。闭合在 RTX 2060 SUPER 上跑两次 `closure.mjs`：U1 之前（`d33cc582`，临时 worktree，同一份脚本）约 414 s，P1 之后（`84ae78f1`）约 404 s；CPU 参考只要 8.6 s（之前以为这一步慢，是我估错了），两次参考逐行相同。
+- 画质：总亮度 1.16 / 1.07 / 1.18 → 1.03 / 1.08 / 1.06，太阳项 1.48 / 1.40 / 1.33 → 1.26 / 1.46 / 1.18，天空项 0.65 / 0.88 / 0.79 → 0.60 / 0.87 / 0.74。稳定性：静态 D CV 0.083 → 0.053，同像素闪烁 p95 pan 0.20 → 0.24、dolly 0.072 → 0.082。静态 GI 2.08 ms 不变。
+- 新增 lab 诊断 `p1-shots.mjs` + `p1-shots-page.mjs`（最终画面、D、按 probe 的射线来源图）；`closure.mjs` 的 GI 计时补上 305 / 306 / 315。屏幕命中占射线 7–8% → 13–45%。
+- 发现：屏幕命中射线的能量远低于体素世界射线；`GI_RADIANCE_CLAMP` 的阈值随曝光变化。两条都记在待验证问题，没改代码。数字见性能基线 2.2m。

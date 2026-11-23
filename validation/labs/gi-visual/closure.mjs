@@ -41,7 +41,9 @@ const t0 = Date.now();
 const log = (stage, data = {}) => console.log(JSON.stringify({ stage, s: Math.round((Date.now() - t0) / 1000), ...data }));
 
 const TRACE_SCOPES = [241, 232, 242, 243];
-const GI_SCOPES = [228, 229, 230, 231, ...TRACE_SCOPES, 233, 234, 235, 236, 239, 240, 237];
+// Screen passes added after W6 are counted too: 305 probe reproject, 306 cache store
+// (W8), 315 radiance capture (GI U1).
+const GI_SCOPES = [228, 229, 230, 231, 305, ...TRACE_SCOPES, 233, 306, 234, 235, 236, 239, 240, 237, 315];
 const POSES = {
   arcade: { position: [-9, 1.5, 3.5], target: [8, 1.8, 3.5] },
   atrium: { position: [-10.25, 4.99, 0.4], target: [-9.252, 5.06, 0.406] },
