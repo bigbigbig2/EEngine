@@ -183,15 +183,29 @@ struct GiScreenFrame {
   current_vp: mat4x4f,
   inverse_vp: mat4x4f,
   previous_vp: mat4x4f,
-  reserved: vec4f,         // x probe history cap (traces); y 1 when last frame's radiance was captured (GI U1); zw unused
+  reserved: vec4f,         // x probe history cap (traces); y 1 when last frame's radiance was captured (GI U1); z capture luminance ceiling (scene-referred, 0 = none, GI U1); w unused
   grid: vec4u,             // raw grid region written this frame, raw region of the previous frame (W8); zw unused
 }
 `;
 
-/** GI U1: exposed luminance ceiling of captured radiance. View-dependent highlights
- * above it are scaled down before they become indirect light; it also bounds
- * emissive surfaces seen by screen hits (calibrated in the Sponza closure). */
-export const GI_RADIANCE_CLAMP = 4;
+/** GI U1: scene-referred luminance ceiling of captured radiance, in units of the
+ * luminance a white Lambertian surface reaches in full sun (E_sun / pi). Diffuse
+ * surfaces lit by the sun and sky stay below it; view-dependent highlights (and
+ * emissive or local-light hot spots) above it are scaled down before they become
+ * indirect light. Independent of the camera exposure; no clamp when there is no sun
+ * (giRadianceClampLuminance). Calibrated in the Sponza closure. */
+export const GI_RADIANCE_SUN_CLAMP = 2;
+
+/** GI U1: the capture's luminance ceiling for a sun irradiance (linear Rec709,
+ * scene-referred), written to frame.reserved.z; 0 = no clamp. */
+export function giRadianceClampLuminance(sunIrradiance: readonly [number, number, number]): number {
+  const [r, g, b] = sunIrradiance;
+  const luminance = 0.2126 * r + 0.7152 * g + 0.0722 * b;
+  if (!(luminance > 0) || !Number.isFinite(luminance)) {
+    return 0;
+  }
+  return (GI_RADIANCE_SUN_CLAMP * luminance) / Math.PI;
+}
 
 /** GI U1: linear depth slack (m) and slope of the reprojection test of a screen hit
  * against its captured texel (half extent, nearest of 2x2). */
@@ -297,8 +311,8 @@ var geometry_output: texture_storage_2d<rgba32float, write>;
 var visibility_history: texture_2d<f32>;
 
 // Last frame's opaque surface radiance (GI U1, gi_radiance_capture), half the
-// internal extent: rgb linear Rec709 scene radiance (exposure removed, clamped at
-// GI_RADIANCE_CLAMP exposed luminance), a its linear view depth (0 = no surface).
+// internal extent: rgb linear Rec709 scene radiance (exposure removed, luminance
+// clamped at frame.reserved.z, giRadianceClampLuminance), a its linear view depth (0 = no surface).
 // Valid only when frame.reserved.y is 1.
 @group(0) @binding(${S.radianceHistory})
 var radiance_history: texture_2d<f32>;
@@ -898,7 +912,7 @@ fn gi_screen_trace(origin: vec3f, direction: vec3f) -> GiScreenHit {
 // surface fails the linear depth test against the captured texel and is rejected,
 // as is a hit outside last frame's screen or a frame without a capture. w = 1 when
 // the read is accepted. The radiance is the shaded surface toward last frame's
-// camera; highlights were clamped at capture (GI_RADIANCE_CLAMP). A rejected hit is
+// camera; highlights were clamped at capture (giRadianceClampLuminance). A rejected hit is
 // traced in the world like a ray that left the screen (hit_resolve, P1).
 fn gi_screen_previous_radiance(position: vec3f) -> vec4f {
   if (frame.reserved.y < 0.5) {
@@ -2134,15 +2148,14 @@ export const GI_RADIANCE_CAPTURE_WORKGROUP = 8;
  * (half the internal extent); each texel keeps the nearest of its 2x2 pixels, so it
  * holds one surface. Native Surface/HDR is pre-SSR opaque radiance in linear Rec2020
  * x GPU pre-exposure P (no reflections, no transparency, no fog); the capture stores
- * linear Rec709 radiance / P with the exposed luminance clamped at GI_RADIANCE_CLAMP,
- * and the pixel's linear view depth in a (0 = no surface). P is the same GPU
- * radiometry value Native Surface multiplied by this frame.
+ * linear Rec709 radiance / P (scene-referred) with its luminance clamped at
+ * frame.reserved.z (giRadianceClampLuminance: a multiple of the sun's white-diffuse
+ * luminance, independent of P), and the pixel's linear view depth in a (0 = no
+ * surface). P is the same GPU radiometry value Native Surface multiplied by this frame.
  */
 export function giRadianceCaptureWgsl(): string {
   const C = GI_RADIANCE_CAPTURE_BINDINGS;
   return /* wgsl */ `
-const GI_RADIANCE_CLAMP: f32 = ${GI_RADIANCE_CLAMP.toFixed(3)};
-
 ${LINEAR_REC2020_TO_REC709_WGSL}
 ${GI_SCREEN_FRAME_WGSL}
 
@@ -2196,9 +2209,12 @@ fn radiance_capture(@builtin(global_invocation_id) id: vec3u) {
   let position = world.xyz / world.w;
   let depth = dot(position - frame.camera.xyz, frame.forward.xyz);
   let exposed = max(eengine_linear_rec2020_to_rec709(textureLoad(surface_radiance, pixel, 0).rgb), vec3f(0.0));
-  let luminance = dot(exposed, vec3f(0.2126, 0.7152, 0.0722));
-  let clamped = exposed * min(1.0, GI_RADIANCE_CLAMP / max(luminance, 1e-6));
-  let radiance = clamped / max(pre_exposure[0], 1e-6);
+  let scene = exposed / max(pre_exposure[0], 1e-6);
+  // Scene-referred luminance ceiling (giRadianceClampLuminance), independent of P;
+  // 0 = no clamp.
+  let ceiling = frame.reserved.z;
+  let luminance = dot(scene, vec3f(0.2126, 0.7152, 0.0722));
+  let radiance = select(scene, scene * min(1.0, ceiling / max(luminance, 1e-12)), ceiling > 0.0);
   let finite = all(radiance == radiance) && all(radiance <= vec3f(65504.0));
   if (!finite || depth <= 0.0) {
     textureStore(output_texture, texel, vec4f(0.0));

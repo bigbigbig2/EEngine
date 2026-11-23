@@ -380,7 +380,8 @@ export class GiRenderer {
         nearest: resources.nearest,
         lighting,
         resetHistory: frame.resetHistory,
-        lightingResponse: frame.lightingResponse
+        lightingResponse: frame.lightingResponse,
+        sunIrradiance: frame.capture.sunIrradiance
       },
       frame.pipelines
     );

@@ -44,3 +44,11 @@ verifies:
 - 画质：总亮度 1.16 / 1.07 / 1.18 → 1.03 / 1.08 / 1.06，太阳项 1.48 / 1.40 / 1.33 → 1.26 / 1.46 / 1.18，天空项 0.65 / 0.88 / 0.79 → 0.60 / 0.87 / 0.74。稳定性：静态 D CV 0.083 → 0.053，同像素闪烁 p95 pan 0.20 → 0.24、dolly 0.072 → 0.082。静态 GI 2.08 ms 不变。
 - 新增 lab 诊断 `p1-shots.mjs` + `p1-shots-page.mjs`（最终画面、D、按 probe 的射线来源图）；`closure.mjs` 的 GI 计时补上 305 / 306 / 315。屏幕命中占射线 7–8% → 13–45%。
 - 发现：屏幕命中射线的能量远低于体素世界射线；`GI_RADIANCE_CLAMP` 的阈值随曝光变化。两条都记在待验证问题，没改代码。数字见性能基线 2.2m。
+
+## 2026-11-23 P1 收尾：截断阈值改为场景亮度
+
+- 实现：`gi_screen.ts` 的 `GI_RADIANCE_CLAMP`（曝光后亮度 4）换成 `GI_RADIANCE_SUN_CLAMP` = 2 和 `giRadianceClampLuminance(sunIrradiance)` = 2 × 亮度 / π（Sponza 2.01）；`GiScreen` 每帧写进 `frame.reserved.z`，`GiRenderer` 传入光照捕获的太阳辐照度；capture shader 先除以 P，再按这个阈值截断，没有太阳时不截断。
+- 测试：新增合同测试 `gi-radiance-capture`（阈值与太阳成正比、没有太阳为 0、capture 先除 P 再截断）；`p1-shots.mjs` 加 `--exposure-sweep`。
+- 检查：check:quick 通过；capture 与屏幕模块 naga 校验通过；新合同测试 2 条通过；GPU oracle `gi-v3-screen-shaders`、`gi-screen-equivalence`（与 `P1` 参考逐射线一致）通过。
+- 曝光扫描（4 / 16 / 64）：D 的相对极差 arcade / atrium 从 4.7% / 4.8%（单调变暗）降到 1.3% / 0.4%（不单调）；U1 之前是 3.3% / 0.6%。数字见性能基线 2.2n。
+- 没跑：闭合（画质会因阈值从 0.8 变为 2.0 而变化，留到下一次闭合一起看）。

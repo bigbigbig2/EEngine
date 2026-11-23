@@ -11,6 +11,7 @@ import {
   GI_SCREEN_PROBE_REGIONS,
   GI_SCREEN_STAGES,
   giRadianceCaptureWgsl,
+  giRadianceClampLuminance,
   giScreenWgsl,
   type GiScreenStage
 } from "../../../shaders/gi_screen.js";
@@ -296,6 +297,9 @@ export interface GiScreenFrame {
   /** Lighting event response (W6 S6): probe history capped at RESPONSE_PROBE_HISTORY
    * traces and the D temporal blend raised to RESPONSE_TEMPORAL_ALPHA. */
   readonly lightingResponse?: boolean;
+  /** Sun irradiance of this frame's lighting capture (linear Rec709, scene-referred;
+   * zero when the sun is off). Sets the radiance capture's luminance ceiling (GI U1). */
+  readonly sunIrradiance: readonly [number, number, number];
 }
 
 /** GI U1 radiance capture input, encoded after Native Surface in the same command. */
@@ -594,7 +598,8 @@ export class GiScreen extends GiGpuOwner {
     floats.set(previous.viewProjection, 60);
     // reserved.x: probe history cap in traces (W6 S6); y: last frame's radiance was
     // captured (GI U1, hit_resolve reads radiance_history); zw unused.
-    floats.set([response ? RESPONSE_PROBE_HISTORY : GI_SCREEN_PROBE_HISTORY, radianceValid ? 1 : 0, 0, 0], 76);
+    floats.set([response ? RESPONSE_PROBE_HISTORY : GI_SCREEN_PROBE_HISTORY, radianceValid ? 1 : 0,
+      giRadianceClampLuminance(input.sunIrradiance), 0], 76);
     // grid (W8): the raw probe grid follows the D history parity; this frame writes
     // one and reprojects the previous frame's from the other.
     const written = parity === 0 ? GI_SCREEN_PROBE_REGIONS.rawA : GI_SCREEN_PROBE_REGIONS.rawB;

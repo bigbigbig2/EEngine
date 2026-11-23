@@ -38,6 +38,12 @@ const exposures = perPose("exposures");
 // Display multiplier after tone mapping input (Renderer.setPresentationExposure, [0, 16]);
 // fixed exposure itself is limited to 64, the arcade needs about 130.
 const presentations = perPose("presentations");
+// --exposure-sweep=4,16,64: no screenshots; per pose, D statistics after convergence at
+// each fixed exposure. D is scene-referred, so it should not depend on the exposure.
+const sweep = option("exposure-sweep", "")
+  .split(",")
+  .filter(Boolean)
+  .map(Number);
 const out = resolve(root, ".local/audit/gi-rework", new Date().toISOString().replaceAll(":", "-") + "-p1-shots-" + label);
 await mkdir(out, { recursive: true });
 const t0 = Date.now();
@@ -95,7 +101,28 @@ try {
     await viewport.screenshot({ path: resolve(out, file) });
   };
 
-  for (const [name, pose] of Object.entries(POSES)) {
+  if (sweep.length > 0) {
+    summary.sweep = {};
+    for (const [name, pose] of Object.entries(POSES)) {
+      summary.sweep[name] = [];
+      for (const exposure of sweep) {
+        await page.evaluate((value) => window.rendererDevTools.inspectRenderer().setFixedExposure(value), exposure);
+        await gv("pose", pose.position, pose.target, true);
+        await gv("settle", { frames: REF.settle });
+        await gv("step", REF.step);
+        const { png: _png, ...d } = await gv("d", { png: false });
+        summary.sweep[name].push({ exposure, meanLuminance: d.meanLuminance, p50: d.p50, p99: d.p99, meanRgb: d.meanRgb });
+        log("sweep", { name, exposure, meanLuminance: d.meanLuminance });
+      }
+      const values = summary.sweep[name].map((entry) => entry.meanLuminance);
+      log("sweep-spread", { name, relative: +((Math.max(...values) - Math.min(...values)) / values[0]).toFixed(4) });
+    }
+    summary.pageErrors = pageErrors;
+    await writeFile(resolve(out, "summary.json"), JSON.stringify(summary, null, 2));
+    log("done", { out });
+  }
+
+  for (const [name, pose] of sweep.length > 0 ? [] : Object.entries(POSES)) {
     const exposure = exposures[name] ?? 5;
     const presentation = presentations[name] ?? 1;
     await page.evaluate(([value, display]) => {
