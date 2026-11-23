@@ -316,24 +316,26 @@ V4 的数字不能用：不写反馈时页面得不到使用标记，截图清�
 
 **走动 10 s（3 m/s）**：第 1 次出帧 13.3 FPS、rAF 间隔超过 50 ms 70 次、GI 重建 40 次（原因 view 41、source 41），最长单次 181 ms；第 2 次 11.5 FPS、90 次、39 次，最长 164 ms。
 
-### 2.2l GI U1 前后：Sponza 走动逐 pass（2026-11-23，RTX 2060 SUPER）
+### 2.2l GI U1 / P1 前后：Sponza 走动逐 pass（2026-11-23，RTX 2060 SUPER）
 
-**条件**：RTX 2060 SUPER 8 GB，Chrome Headless 157，1920×1080，`renderScale=1`，GI performance 档。脚本 `validation/labs/gi-visual/walk-timing.mjs --realtime --gi-off`，一次加载：每条路径 128 帧逐帧 GPU 时间戳（步长 1/30 s），GI 关时同一路径再测 128 帧，然后实时走 10 s（GI 开、关各一次）。U1 前 = `d33cc582`（临时 worktree，用同一份脚本），U1 后 = `48ea3af3`。数据：`.local/wt-u1-before/.local/audit/gi-world-v4/2026-11-23T10-16-02.317Z-walk-timing/`（前）、`.local/audit/gi-world-v4/2026-11-23T10-18-28.234Z-walk-timing/`（后）。**与 2.2 节的 GTX 1650 Ti 数字不能直接比较。**
+**条件**：RTX 2060 SUPER 8 GB，Chrome Headless 157，1920×1080，`renderScale=1`，GI performance 档。脚本 `validation/labs/gi-visual/walk-timing.mjs --realtime --gi-off`，一次加载：每条路径 128 帧逐帧 GPU 时间戳（步长 1/30 s），GI 关时同一路径再测 128 帧，然后实时走 10 s（GI 开、关各一次）。U1 前 = `d33cc582`（临时 worktree，用同一份脚本），U1 后 = `48ea3af3`，P1 = 屏幕步进走全屏、被拒命中改走世界（本节之后的提交）。数据：`.local/wt-u1-before/.local/audit/gi-world-v4/2026-11-23T10-16-02.317Z-walk-timing/`（前）、`.local/audit/gi-world-v4/2026-11-23T10-18-28.234Z-walk-timing/`（U1 后）、`.local/audit/gi-world-v4/2026-11-23T11-12-41.560Z-walk-timing/`（P1）。**与 2.2 节的 GTX 1650 Ti 数字不能直接比较。**
 
-| 项（p50，arcade / atrium） | U1 前 | U1 后 |
-| --- | --- | --- |
-| `GI/screen hit resolve`（243） | 0.190 / 0.198 ms | 0.119 / 0.120 ms |
-| `GI/screen radiance capture`（315） | — | 0.054 / 0.059 ms |
-| GI 各 scope 合计 | 5.15 / 5.49 ms | 5.13 / 5.48 ms |
-| 其中 `GI/world build coverage` + `resolve` | 2.87 / 2.78 ms（两项各自 p95 相加 7.6 / 7.4） | 2.86 / 2.79 ms（两项各自 p95 相加 8.0 / 7.5） |
-| `GI/screen world resolve` | 0.69 / 1.04 ms | 0.69 / 1.03 ms |
-| GPU 命令时长，GI 开 | 15.05 / 16.24 ms | 15.22 / 16.41 ms |
-| GPU 命令时长，GI 关 | 9.63 / 10.01 ms | 9.65 / 10.03 ms |
-| GI 关 / 开（GPU 时长之比） | 0.64 / 0.62 | 0.63 / 0.61 |
-| 实时走动出帧（arcade 开 / 关，atrium 开 / 关） | 57.2 / 59.9，45.0 / 56.5 FPS | 56.2 / 60.0，52.4 / 60.0 FPS |
+| 项（p50，arcade / atrium） | U1 前 | U1 后 | P1 |
+| --- | --- | --- | --- |
+| `GI/screen march`（232） | 0.162 / 0.165 ms | 0.161 / 0.166 ms | 0.302 / 0.270 ms |
+| `GI/screen hit resolve`（243） | 0.190 / 0.198 ms | 0.119 / 0.120 ms | 0.104 / 0.096 ms |
+| `GI/screen radiance capture`（315） | — | 0.054 / 0.059 ms | 0.053 / 0.059 ms |
+| GI 各 scope 合计 | 5.15 / 5.49 ms | 5.13 / 5.48 ms | 5.10 / 5.41 ms |
+| 其中 `GI/world build coverage` + `resolve` | 2.87 / 2.78 ms（两项各自 p95 相加 7.6 / 7.4） | 2.86 / 2.79 ms（两项各自 p95 相加 8.0 / 7.5） | 2.82 / 2.75 ms（两项各自 p95 相加 7.6 / 7.3） |
+| `GI/screen world resolve` | 0.69 / 1.04 ms | 0.69 / 1.03 ms | 0.58 / 0.92 ms |
+| GPU 命令时长，GI 开 | 15.05 / 16.24 ms | 15.22 / 16.41 ms | 14.96 / 15.83 ms |
+| GPU 命令时长，GI 关 | 9.63 / 10.01 ms | 9.65 / 10.03 ms | 9.47 / 9.87 ms |
+| GI 关 / 开（GPU 时长之比） | 0.64 / 0.62 | 0.63 / 0.61 | 0.63 / 0.62 |
+| 实时走动出帧（arcade 开 / 关，atrium 开 / 关） | 57.2 / 59.9，45.0 / 56.5 FPS | 56.2 / 60.0，52.4 / 60.0 FPS | 52.9 / 53.5，52.0 / 53.6 FPS |
 
 - 显示器 60 Hz：GI 关时实时出帧基本到刷新上限，实时开 / 关 FPS 比（arcade 0.94–0.96，atrium 0.80–0.87）被上限抬高，不代表真实差距；以 GPU 时长之比为准。
 - 两次运行之间同一 scope 的 p50 差 ≤ 0.02 ms（`hit_resolve`、capture 之外）；GPU 命令时长差 0.2 ms 左右，按会话噪声看。
+- P1：全屏步进让屏幕命中从 8.7% 升到 26.4%（`gi-screen-equivalence` 合成房间，占全部射线），`screen march` 多 0.11–0.14 ms，`world resolve` 少 0.11 ms，GI 合计少 0.04–0.08 ms，GI 关 / 开持平。P1 这次的实时走动 GI 关只有 53.5 FPS（前两次 60），原因未查，这次的实时数字不和前两次比较。
 
 ### 2.3 计时注意：trace 对 WGSL 写法敏感（2026-11-20，W6 S3）
 

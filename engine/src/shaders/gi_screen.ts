@@ -22,14 +22,15 @@ import { LINEAR_REC2020_TO_REC709_WGSL } from "./working_color.js";
  *                otherwise a new probe is placed on a fixed tile pixel away from
  *                depth edges (W7 F6); probe surface into the probe setup region
  *   screen_march one lane per ray, 6x6 hemisphere rays (stratified, R2-rotated per
- *                trace): short hierarchical trace on the nearest depth pyramid only;
- *                rays[] keeps the pending hit/free distance, screen hits are appended
- *                to the compact hit queue (screen_work)
- *   world_resolve one lane per ray: rays that left the screen continue with
- *                gi_world_trace from the screen end point
+ *                trace): hierarchical trace on the nearest depth pyramid across the
+ *                full screen (P1; GI_SCREEN_MARCH_STEPS steps); rays[] keeps the
+ *                pending hit/free distance, screen hits are appended to the compact
+ *                hit queue (screen_work)
  *   hit_resolve  one lane per queued screen hit: last frame's radiance of the hit
- *                surface at its reprojected position (GI U1, gi_radiance_capture);
- *                a rejected reprojection reads the voxels around the hit
+ *                surface at its reprojected position (GI U1, gi_radiance_capture); a
+ *                rejected reprojection becomes a world ray from the probe origin (P1)
+ *   world_resolve one lane per ray: rays that left the screen (or were rejected by
+ *                hit_resolve) continue with gi_world_trace from the screen end point
  *   project      one lane per traced probe: SH9 of the 36 rays (lower hemisphere
  *                mirrored with the ray mean) and the cosine-weighted sky
  *                visibility, accumulated with the kept probe's history (the same
@@ -74,12 +75,9 @@ import { LINEAR_REC2020_TO_REC709_WGSL } from "./working_color.js";
 /** Source of a traced screen-probe ray, stored in rays[].w (0 = no ray). */
 export const GI_SCREEN_RAY_CLASS = Object.freeze({
   // GI U1: a screen hit lit by last frame's surface radiance at its reprojected position.
+  // (2 and 3, the voxel fallback of a rejected screen hit, were retired in P1: a
+  // rejected hit is now a world ray and takes one of the world classes.)
   screenRadiance: 1,
-  // GI U1: a screen hit whose reprojection was rejected (no captured frame, off last
-  // frame's screen, another surface there): the voxel exitance around the hit.
-  screenFallback: 2,
-  // ... and neither the voxel nor the voxels around the hit resolved: black.
-  screenUnresolved: 3,
   worldVoxel: 4,
   // Left the captured world (the sky); also a step-exhausted ray with neither a
   // resolved cache entry nor a surface around its end point.
@@ -98,12 +96,16 @@ export function giScreenRayClass(w: number): number {
   return Math.round(w);
 }
 
+/** P1: step budget of the full-screen hierarchical screen trace. */
+export const GI_SCREEN_MARCH_STEPS = 64;
+
+// P1: hit_resolve runs before world_resolve, which also traces the hits it rejects.
 export const GI_SCREEN_STAGES = Object.freeze([
   "probe_reproject",
   "probe_setup",
   "screen_march",
-  "world_resolve",
   "hit_resolve",
+  "world_resolve",
   "project",
   "cache_store",
   "filter_near",
@@ -810,6 +812,9 @@ fn gi_screen_trace(origin: vec3f, direction: vec3f) -> GiScreenHit {
   var result = GiScreenHit(false, 0.0, vec2i(0));
   let clip = frame.current_vp * vec4f(origin, 1.0);
   let dw = (frame.current_vp * vec4f(direction, 0.0)).w;
+  // P1: the screen trace runs the full screen (limited only by the world trace
+  // distance); it hands over to the world only when it leaves the screen, runs out of
+  // steps, or passes behind a surface.
   var distance = frame.camera.w;
   if (dw < 0.0) {
     distance = min(distance, (clip.w - 0.02) / -dw);
@@ -834,7 +839,7 @@ fn gi_screen_trace(origin: vec3f, direction: vec3f) -> GiScreenHit {
   var steps = 0u;
   let top = i32(textureNumLevels(nearest_depth));
   var left = false;
-  while (mip >= 0 && steps < 32u) {
+  while (mip >= 0 && steps < GI_SCREEN_MARCH_STEPS) {
     if (t > 1.0 || any(position.xy < vec2f(0.0)) || any(position.xy >= vec2f(1.0))) {
       left = true;
       break;
@@ -893,7 +898,8 @@ fn gi_screen_trace(origin: vec3f, direction: vec3f) -> GiScreenHit {
 // surface fails the linear depth test against the captured texel and is rejected,
 // as is a hit outside last frame's screen or a frame without a capture. w = 1 when
 // the read is accepted. The radiance is the shaded surface toward last frame's
-// camera; highlights were clamped at capture (GI_RADIANCE_CLAMP).
+// camera; highlights were clamped at capture (GI_RADIANCE_CLAMP). A rejected hit is
+// traced in the world like a ray that left the screen (hit_resolve, P1).
 fn gi_screen_previous_radiance(position: vec3f) -> vec4f {
   if (frame.reserved.y < 0.5) {
     return vec4f(0.0);
@@ -916,37 +922,6 @@ fn gi_screen_previous_radiance(position: vec3f) -> vec4f {
   return vec4f(texel.rgb, 1.0);
 }
 
-// Fallback of a rejected screen hit (GI U1): the voxel exitance near the hit (short
-// world trace that starts just before it), else the voxels around the hit.
-// w is the GI_SCREEN_RAY_CLASS of the returned radiance.
-fn gi_screen_hit_fallback(position: vec3f, direction: vec3f, normal: vec3f, seed: u32) -> vec4f {
-  let h = frame.previous_forward.w;
-  let start = position - direction * (1.5 * h);
-  // W6 R1: the short trace starts 1.5 voxels before the hit, which near contacts
-  // lies in another surface's conservative shell (the floor next to a wall).
-  // A voxel facing away from the screen hit is that other surface: step past it
-  // once and keep the first voxel that faces like the hit (its own albedo).
-  var hit = gi_world_trace(start, direction, 3.0 * h, seed);
-  for (var attempt = 0u; attempt < 2u && hit.status == GI_TRACE_HIT; attempt++) {
-    let voxel_word = gi_world_voxel_word(hit.voxel, GI_VOXEL_NORMAL);
-    let facing = dot(gi_normal_unpack(voxel_word), normal);
-    // A two-sided voxel seen from its other side is the same surface (W6 S5b).
-    if (facing > 0.3 || (gi_normal_two_sided(voxel_word) && facing < -0.3)) {
-      return vec4f(gi_world_voxel_outgoing(hit.voxel, direction), ${GI_SCREEN_RAY_CLASS.screenFallback}.0);
-    }
-    let skip = hit.t + h;
-    hit = gi_world_trace(start + direction * skip, direction, max(3.0 * h - skip, 0.0), seed);
-  }
-  // Fallback: exitance of the voxels around the hit that face like it (their own
-  // albedo; the previous grey 0.5 turned a red wall's bounce white). Sampled at the
-  // surface itself: surface voxels lie behind the surface (W6 S5).
-  let sampled = gi_world_sample_outgoing(position, normal);
-  if (sampled.a > 0.0) {
-    return vec4f(sampled.rgb, ${GI_SCREEN_RAY_CLASS.screenFallback}.0);
-  }
-  return vec4f(0.0, 0.0, 0.0, ${GI_SCREEN_RAY_CLASS.screenUnresolved}.0);
-}
-
 // World trace that ignores the receiver's own voxel: the first hit within two
 // voxels of the same surface (facing like the receiver, or a two-sided voxel; its
 // cell can reach up to one voxel in front of it) restarts one voxel past it.
@@ -963,10 +938,14 @@ fn gi_world_trace_from_surface(start: vec3f, direction: vec3f, normal: vec3f, t_
 
 // rays[]: [0, count) per-ray result (radiance, GI_SCREEN_RAY_CLASS), [count, 2 count)
 // the drawn direction and importance weight of the same ray (gi_drawn_ray).
-// Pending ray state between screen_march and the resolve passes (rays[].w < 0);
-// every pending ray is resolved in the same frame, so readers only see classes > 0.
+// Pending ray state between screen_march and the resolve passes (rays[].w < 0):
+// hit_resolve turns every pending hit into a result or, rejected, into a pending miss
+// from the probe origin; world_resolve then resolves every pending miss. Readers after
+// the resolve passes only see classes > 0.
 const GI_RAY_PENDING_MISS: f32 = -1.0;
 const GI_RAY_PENDING_HIT: f32 = -2.0;
+// P1: step budget of the full-screen hierarchical trace (gi_screen_trace).
+const GI_SCREEN_MARCH_STEPS: u32 = ${GI_SCREEN_MARCH_STEPS}u;
 
 fn gi_ray_count() -> u32 {
   return gi_trace_slots() * GI_RAYS;
@@ -1238,19 +1217,18 @@ fn hit_resolve(@builtin(global_invocation_id) id: vec3u) {
   }
   let index = atomicLoad(&screen_work[1u + id.x]);
   let pending = rays[index];
-  let probe = gi_probe_ray(index);
   let pixel = vec2i(i32(pending.y), i32(pending.z));
   let hit_surface = gi_surface(pixel);
-  // GI U1: last frame's shaded radiance of the hit surface; the voxels only when
-  // the reprojection is rejected.
+  // GI U1: last frame's shaded radiance of the hit surface.
   let previous = gi_screen_previous_radiance(hit_surface.position);
   if (previous.w > 0.0) {
     gi_store_ray(index, previous.rgb, ${GI_SCREEN_RAY_CLASS.screenRadiance}.0);
     return;
   }
-  let radiance = gi_screen_hit_fallback(probe.origin + probe.direction * pending.x, probe.direction,
-    hit_surface.normal, gi_ray_seed(index));
-  gi_store_ray(index, radiance.rgb, radiance.w);
+  // P1: a rejected hit (no captured frame, off last frame's screen, another surface
+  // there) is traced in the world from the probe origin, like a ray that left the
+  // screen at once; world_resolve runs after this pass.
+  rays[index] = vec4f(0.0, 0.0, 0.0, GI_RAY_PENDING_MISS);
 }
 
 fn sh_basis(d: vec3f) -> array<f32, 9> {

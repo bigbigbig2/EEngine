@@ -32,8 +32,9 @@ const LIMITS = Object.freeze({
   meanRelative: 1e-3, // mean per-ray relative radiance error (matching classes)
   largeRelative: 1e-2, // a ray counts as "large" above this relative error ...
   largeFraction: 0.002, // ... and at most this fraction of rays may be large
-  screenHits: 0.01, // coverage: the fixture must exercise each path
-  screenRadiance: 0.8, // GI U1: share of screen hits that read last frame's radiance (static camera)
+  // coverage: the fixture must exercise each path. Screen hits are the accepted
+  // last-frame reads (U1 static camera: 8.7 % at the old 1.5 m march, 99.8 % of hits).
+  screenHits: 0.05,
   worldHits: 0.1,
   environment: 0.005
 });
@@ -237,10 +238,9 @@ export async function runGiScreenEquivalenceGpu() {
     referenceWork.destroy();
 
     const fraction = (name) => (total.classes[name] ?? 0) / Math.max(1, total.traced);
-    // GI U1: screen hits read last frame's radiance, or the voxels when the
-    // reprojection is rejected.
-    const screenHits = fraction("screenRadiance") + fraction("screenFallback") + fraction("screenUnresolved");
-    const reprojected = fraction("screenRadiance") / Math.max(screenHits, 1e-9);
+    // P1: every accepted screen hit reads last frame's radiance; rejected ones are
+    // world rays and take a world class.
+    const screenHits = fraction("screenRadiance");
     const summary = {
       reference: reference.label,
       settleMs,
@@ -249,7 +249,6 @@ export async function runGiScreenEquivalenceGpu() {
       traced: total.traced,
       classFractions: Object.fromEntries(Object.keys(total.classes).map((name) => [name, Number(fraction(name).toFixed(4))])),
       classMismatchFraction: total.mismatched / Math.max(1, total.traced),
-      screenRadianceShare: reprojected,
       meanRelative: total.relativeSum / Math.max(1, total.matched),
       maxRelative: total.maxRelative,
       largeFraction: total.large / Math.max(1, total.traced),
@@ -260,10 +259,7 @@ export async function runGiScreenEquivalenceGpu() {
     };
     const failures = [];
     if (errors.length) failures.push(`GPU errors: ${errors.join("; ")}`);
-    if (!(screenHits >= LIMITS.screenHits)) failures.push(`fixture covers too few screen hits (${screenHits.toFixed(4)})`);
-    // Static camera after settling: every captured frame follows a captured one, so
-    // the screen hits that fall back are only those the depth test rejects.
-    if (!(reprojected >= LIMITS.screenRadiance)) failures.push(`too few screen hits read last frame's radiance (${reprojected.toFixed(4)})`);
+    if (!(screenHits >= LIMITS.screenHits)) failures.push(`fixture covers too few screen hits read from last frame (${screenHits.toFixed(4)})`);
     if (!(fraction("worldVoxel") >= LIMITS.worldHits)) failures.push(`fixture covers too few world hits (${fraction("worldVoxel").toFixed(4)})`);
     if (!(fraction("environmentMiss") >= LIMITS.environment)) failures.push("fixture covers too few sky rays");
     if (!(summary.classMismatchFraction <= LIMITS.classMismatch)) failures.push(`ray class mismatch ${summary.classMismatchFraction}`);

@@ -42,12 +42,11 @@ const POSES = {
   gallery: { position: [6, 5.4, 3.6], target: [-8, 4.8, 3.6] }
 };
 const RAYS = 36;
-// GI_SCREEN_RAY_CLASS (engine/src/shaders/gi_screen.ts, GI U1). This Node script reads
+// GI_SCREEN_RAY_CLASS (engine/src/shaders/gi_screen.ts, P1). This Node script reads
 // page captures and cannot import the TypeScript source; keep the two in step.
+// 2 / 3 (the voxel fallback of a rejected screen hit) were retired in P1.
 const CLASS = {
   1: "screenRadiance",
-  2: "screenFallback",
-  3: "screenUnresolved",
   4: "worldVoxel",
   5: "environmentMiss",
   6: "worldCached",

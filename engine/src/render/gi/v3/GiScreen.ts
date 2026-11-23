@@ -42,7 +42,8 @@ export type GiScreenResolution = "half" | "full";
 /** Screen probe tuning. Fixed by the profile; not a public quality surface. */
 export interface GiScreenPolicy {
   readonly resolution: GiScreenResolution;
-  /** Short hierarchical screen trace length before the world continuation. */
+  /** Screen trace length before the world continuation (P1: the full world distance,
+   * so the hierarchical trace runs until it leaves the screen or runs out of steps). */
   readonly screenDistance: number;
   /** World continuation distance. */
   readonly worldDistance: number;
@@ -51,8 +52,8 @@ export interface GiScreenPolicy {
 }
 
 export const GI_SCREEN_POLICIES: Readonly<Record<"performance" | "quality", GiScreenPolicy>> = Object.freeze({
-  performance: Object.freeze({ resolution: "half", screenDistance: 1.5, worldDistance: 200, temporalAlpha: 0.15 }),
-  quality: Object.freeze({ resolution: "full", screenDistance: 1.5, worldDistance: 200, temporalAlpha: 0.1 })
+  performance: Object.freeze({ resolution: "half", screenDistance: 200, worldDistance: 200, temporalAlpha: 0.15 }),
+  quality: Object.freeze({ resolution: "full", screenDistance: 200, worldDistance: 200, temporalAlpha: 0.1 })
 });
 
 export interface GiScreenCapacity {

@@ -28,3 +28,12 @@ verifies:
 - 用户定稿 [GI 改造方案](../design/eengine-gi-rework-2026-11.md)，作为唯一执行依据；本工作线两页新建。
 - W6、W7、世界端 V4 的工作线和日志移到 `docs/history/workstreams/`，V4 设计移到 `docs/history/design/`，标 `state: history`；移动后的文档里的相对链接按新位置改写。U1 的两条日志从 V4 日志移到本页。
 - 引用这些文档的地方（文档入口、Shading domain、架构审查、性能基线、Sponza 示例 README、lab 脚本和 `gi_screen.ts` 的注释）改指新位置。Shading domain 的 GI 一节按当前源码更正（pass 数、dispatch 数、射线类别、已删除的 `GiWorldDemand` / `GiBrickPool`）。
+
+## 2026-11-23 P1b：屏幕步进走全屏，被拒命中改走世界，删掉修补逻辑
+
+- 实现：`GI_SCREEN_POLICIES` 的 `screenDistance` 1.5 → 200 m（= 世界追踪距离），`gi_screen_trace` 步数上限 32 → `GI_SCREEN_MARCH_STEPS` 64；`GI_SCREEN_STAGES` 里 `hit_resolve` 移到 `world_resolve` 之前，重投影被拒的命中写成从 probe 原点出发的 pending miss，由 `world_resolve` 追；`gi_screen_hit_fallback` 和射线类别 2 / 3 删除。
+- 运动矢量没做：表面像素的运动种子由 NativeSurface 的 `seed_surface` 写，在 GI pass 之后；GI 之前的 `NativeExecutionTiles` 只写天空和空像素。待用户定。
+- 测试：屏幕参考 fixture 重新冻结为 `P1`（WGSL 和阶段顺序）；`gi-screen-equivalence` 的覆盖下限改为"读上一帧的屏幕命中 ≥ 5%"；`sky-trace-audit.mjs` 类别表去掉 2 / 3。
+- 检查：check:quick 通过；4 个 WGSL 模块 naga 校验通过；test:node 1105 通过、117 已知、0 新增；GPU oracle（RTX 2060 SUPER）`gi-v3-screen-shaders`、`gi-screen-equivalence`（117.5 万条射线 0 条不同；屏幕命中 26.4%，U1 时 8.7%）、`gi-toggle`、`gi-screen-motion`（平移 / 推拉 history 重置 0.0076 / 0.0035，闪烁均值 0.035 / 0.006，与 U1 相当）、`gi-light-change`（21 帧恢复，目标 30；第 30 帧残差 0.100，U1 时 0.064）通过。
+- Sponza 同机测量（`walk-timing.mjs --realtime --gi-off`）：`screen march` p50 多 0.11–0.14 ms，`world resolve` 少 0.11 ms，GI 合计少 0.04–0.08 ms，GI 关 / 开 0.63 / 0.62 不变。数字见性能基线 2.2l。
+- 没跑：画质（太阳项 / 天空项）、完整 Sponza 的 `gi-v3-screen`、`gi-sun-bounce`、`gi-arcade`。
