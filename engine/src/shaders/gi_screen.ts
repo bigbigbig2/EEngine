@@ -9,7 +9,8 @@ import { giWorldEnvironmentWgsl, GI_WORLD_LIGHTING_BINDINGS } from "./gi_world_l
 import { LINEAR_REC2020_TO_REC709_WGSL } from "./working_color.js";
 
 /**
- * Screen probes of scheme S (docs/workstreams/gi-w6.md), thirteen fixed passes per frame.
+ * Screen probes of scheme S (docs/history/workstreams/gi-w6.md; current plan:
+ * docs/design/eengine-gi-rework-2026-11.md), thirteen fixed passes per frame.
  *   probe_reproject one lane per probe tile (W8): the probe grid of the previous frame
  *                is gathered into this frame's grid by world position. A tile keeps
  *                the previous probe whose surface point now projects into it and is

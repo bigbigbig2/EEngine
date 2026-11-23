@@ -1,6 +1,6 @@
 ---
 id: gi-world-v4-log
-state: current
+state: history
 verifies:
   files:
     - docs/workstreams/gi-world-v4.md
@@ -113,17 +113,7 @@ verifies:
 - 检查：check:quick 通过；test:node 1029 通过、164 已知、0 新增；GPU oracle `gi-v3-screen-shaders`、`gi-v3-trace`、`gi-v3-voxel`、`gi-v3-world`、`gi-v3-lighting` 通过。
 - 验收：天空审计被挡 33 / 22 / 40%，闭合 `2026-11-23T05-20-14.119Z-v4-unitB` 天空项 0.63 / 0.87 / 0.77，详见工作线状态。
 
-## 2026-11-23 GI U1：屏幕命中改读上一帧表面辐射度
 
-- 动机：`gi_screen_hit_radiance` 在屏幕已经命中真实表面后，还要在命中点附近重追一次世界体素取反照率和辐射度（W6 R1 / S5 / S5b 的补丁都在这条路径上），上一帧已经算好、带 VSM 阴影的画面没被用到。屏幕命中改读上一帧画面颜色，做法与 Lumen Screen Probe Gather、AMD GI-1.0 一致，没有移植代码。另外，工作区之前未提交的 U1 半成品删掉了三个射线类别，但源码还在引用，模板生成 `undefined.0`，GI 着色器编译不过；这一步把 U1 做完，一并修好。
-- 实现：
-  - 新 pass `GI/radiance capture`（scope 315），在 Native Surface 之后执行。读 `NativeSurface/HDR`（SSSR 之前的不透明辐射度，Rec2020 × P，没有反射、透明和雾）、最终深度和本帧 GPU 曝光 P，写 `GiScreen` 自己持有的 radiance history（rgba16float，内部分辨率的一半，每个 texel 取 2×2 里最近的像素）：rgb 为 Rec709 辐射度除以 P，曝光后亮度截断到 `GI_RADIANCE_CLAMP`（4），a 为线性视深。
-  - `hit_resolve` 先用上一帧相机重投影命中像素的世界位置（静态世界假设），按线性深度（0.1 m + 3%）校验后读这个 texel，类别 `screenRadiance`；不在上一帧屏幕内、没有捕获帧或深度对不上时，退回原来的体素路径（改名 `gi_screen_hit_fallback`，类别 `screenFallback` / `screenUnresolved`）。
-  - 有效性：`frame.reserved.y` 标记上一个提交帧是否捕获过。`resetHistory`、提交失败、Native 调试视图或光照诊断（会改写 HDR）都让下一帧没有 history。FrameGraph 用同一个导入资源排序：GI pass 读旧版本，capture 写新版本。
-  - 射线类别：1–3 是屏幕命中（radiance / fallback / unresolved），4–6 不变；`world_resolve` 步数用完后取附近表面原来记成 `screenSampled`，它不是屏幕命中，单独成类 `worldNearest`（7）。
-  - 没用运动矢量：本帧的 temporal seed 由 Native Surface 写，GI pass 在它之前执行。运动物体会被深度校验拒绝，走体素退路。
-- 测试：屏幕参考 fixture 按新代码重新冻结为 `U1`；`gi-screen-equivalence` 绑定同一个 radiance history，屏幕命中按三类合计，新增"静止相机下读上一帧的屏幕命中 ≥ 80%"；`ref-page.mjs` 改为 import `GI_SCREEN_RAY_CLASS`，`sky-trace-audit.mjs` 的类别表跟着更新；GI 成本证据的每帧 dispatch 改为 18（4 + 13 + 1），`gi-v3-screen` 里过时的 15 一起改掉。
-- 检查：check:quick 通过；改动后的 4 个 WGSL 模块（3 个环境变体 + capture）naga 离线校验通过；test:node 1104 通过、118 已知、0 新增；GPU oracle（RTX 2060 SUPER）：`gi-v3-screen-shaders`；`gi-screen-equivalence`：与 `U1` 参考逐射线完全一致，117.5 万条射线 0 条不同，屏幕命中 8.7%，其中 99.8% 读上一帧；`gi-toggle`：重新点亮 2.0 s，切换时 0 次编译；`gi-screen-motion`：平移 / 推拉 history 重置 0.0076 / 0.0035，闪烁均值 0.036 / 0.006；`gi-light-change`：20 帧恢复，目标 30。都通过。
-- 没跑：`gi-v3-screen`（完整 Sponza，15 min 级）、`gi-sun-bounce` / `gi-arcade`（能量对 CPU 路径追踪），留给 U1 之后的 Sponza 闭合；`gi-screen-motion` 没有和旧代码同页对比。
-- 同机前后对比（RTX 2060 SUPER，Sponza 1080p performance，`walk-timing.mjs --realtime --gi-off`，U1 前 `d33cc582` 在临时 worktree 里跑同一份脚本）：`hit_resolve` p50 0.19 → 0.12 ms，新增 capture 0.05–0.06 ms，GI 合计 p50 5.15 / 5.49 → 5.13 / 5.48 ms（arcade / atrium），性能上基本持平。按 GPU 帧时间算，GI 关 / 开 = 0.63 / 0.61（U1 前 0.64 / 0.62）；实时走动的开 / 关 0.94 / 0.87 被 60 Hz 刷新上限抬高了，不能当成真实比值。`walk-timing.mjs` 加了 `--gi-off`（GI 关时同一路径的 GPU 帧时间），summary 里也存全部 scope。
+## 2026-11-23 本工作线停止
 
+- 由 [GI 改造工作线](../../workstreams/gi-rework.md) 接替（方案：[GI 改造方案](../../design/eengine-gi-rework-2026-11.md)）。之后的 U1 等记录在新工作线的日志里；V4 剩下的 B1 / B3 / C 不再做。

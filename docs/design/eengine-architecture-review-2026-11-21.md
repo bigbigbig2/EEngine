@@ -25,7 +25,7 @@ verifies:
 
 # EEngine 现状审查与下一模块选择（2026-11-21）
 
-审查基线 `1203a2f2`（GI W6 收尾提交，工作树干净）。依据是源码、[最终收敛执行记录](../history/implementation/eengine-final-convergence-execution-2026-11.md)、[GI W6](../workstreams/gi-w6.md) 与[性能基线](../performance/README.md)。本次审查没有运行 GPU 或浏览器测试，实测数字全部引自上述记录，以性能基线为准；本文只引用量级。
+审查基线 `1203a2f2`（GI W6 收尾提交，工作树干净）。依据是源码、[最终收敛执行记录](../history/implementation/eengine-final-convergence-execution-2026-11.md)、[GI W6](../history/workstreams/gi-w6.md) 与[性能基线](../performance/README.md)。本次审查没有运行 GPU 或浏览器测试，实测数字全部引自上述记录，以性能基线为准；本文只引用量级。
 
 本文是设计依据，不是执行记录：下一模块的状态、失败与验证历史写在该模块自己的执行记录或工作线里，不回写本文。
 
@@ -39,7 +39,7 @@ verifies:
 
 **非目标**：
 
-- 不重新设计 GI：W6 的交接项归 [GI W6](../workstreams/gi-w6.md) 及其后继工作线。
+- 不重新设计 GI：W6 的交接项归 [GI W6](../history/workstreams/gi-w6.md) 及其后继工作线。
 - 不恢复退休链，不重开下文「已关闭或已否决的候选」中的方案。
 - 不为下一模块之后的工作预排详细计划。
 
@@ -70,7 +70,7 @@ verifies:
 - 静止 CV 与重投影闪烁高于目标，94% 的闪烁在表面内部，属于 probe 估计方差。
 - 天空可见度 体素 / 网格 偏低；MASK 植被透光误差大；局部光无 GI 阴影；屏幕端法线只来自深度。
 
-细项与数字见 [GI W6](../workstreams/gi-w6.md) 的「收尾」。
+细项与数字见 [GI W6](../history/workstreams/gi-w6.md) 的「收尾」。
 
 ### 3.2 性能
 
@@ -102,7 +102,7 @@ verifies:
 | 把 OpaqueDirectional 合回 NativeSurface | M2 拆出方向光带来整帧收益；W3 证明共享前端也只省约 0.3 ms，不值得 | [早先审查](../history/design/eengine-architecture-review-and-convergence-plan-2026-11.md)、执行记录「W3 结果」 |
 | `override` 常量分支 + 缩减 profile 轴 | 把光照完全移出 PSO 都不改变编译时长，期望收益为零 | 执行记录「§6.6 保底的执行」 |
 | VSM 深度延迟扩展到 PCSS / 透明 / 多 View | 停止 | 早先审查 |
-| 屏幕 GI 边缘 probe（S4c） | 闪烁变差，已撤回 | [GI W6](../workstreams/gi-w6.md) |
+| 屏幕 GI 边缘 probe（S4c） | 闪烁变差，已撤回 | [GI W6](../history/workstreams/gi-w6.md) |
 
 ## 5. 文档与执行结论的偏差
 
@@ -197,6 +197,6 @@ verifies:
 
 ## 9. 待决问题
 
-- GI 闪烁的正式口径（同像素 / 重投影）仍待用户确认，见 [GI W6](../workstreams/gi-w6.md)。
+- GI 闪烁的正式口径（同像素 / 重投影）仍待用户确认，见 [GI W6](../history/workstreams/gi-w6.md)。
 - RTX 2060 SUPER 是否仍是正式资格卡，以及何时测量。
 - 编译并发提升对低核数 CPU 的影响，需要至少一台非本机设备的数据。

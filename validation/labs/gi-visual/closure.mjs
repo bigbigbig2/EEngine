@@ -54,7 +54,7 @@ const MOTION = {
 };
 const REF = { settle: 96, step: 304 };
 const WALK = { names: ["arcade", "atrium"], seconds: 10, settle: 90 };
-// W6 completion targets (docs/workstreams/gi-w6.md "目标与验收").
+// W6 completion targets (docs/history/workstreams/gi-w6.md "目标与验收").
 const TARGETS = { giMs: 4.5, frameP95Ms: 22, refLow: 0.8, refHigh: 1.25, splitLow: 0.6, splitHigh: 1.6,
   skyVoxelMesh: 0.8, probeVoxelLow: 0.8, probeVoxelHigh: 1.25, staticCv: 0.05, flickerStage: 0.06, flickerFinal: 0.02 };
 // W6 S1 gate (2026-11-20T10-51-02.469Z-s1-baseline) when no closure baseline exists yet.

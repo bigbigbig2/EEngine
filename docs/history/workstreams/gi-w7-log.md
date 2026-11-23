@@ -1,6 +1,6 @@
 ---
 id: workstreams/gi-w7-log
-state: current
+state: history
 verifies:
   files:
     - docs/workstreams/gi-w7.md

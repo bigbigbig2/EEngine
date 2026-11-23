@@ -1,6 +1,6 @@
 ---
 id: gi-world-v4
-state: current
+state: history
 verifies:
   files:
     - docs/design/eengine-gi-world-v4-2026-11.md
@@ -19,6 +19,8 @@ verifies:
 
 ## 状态
 
+> 已停止（2026-11-23），只作历史记录。当前执行依据见 [GI 改造方案](../../design/eengine-gi-rework-2026-11.md)。
+
 - 阶段：0 基本完成；1 已提交（`c1290804`，另有 VT 缺页修复 `9715c32a`）；**2 追踪语义、brick 缓存、合成混合、过度遮挡**代码完成（2026-11-23，未提交），模块级检查通过：check:quick、test:node（0 新增失败）、GPU oracle `gi-v3-trace` / `gi-v3-voxel` / `gi-v3-world` / `gi-v3-screen-shaders` / `gi-v3-lighting` / `gi-screen-equivalence`（GTX 1650 Ti）。
 - 阶段 2 现状：
   - 追踪结果只剩 hit / miss / exhausted：`pending` brick 退到粗一层继续追（最粗层的 `pending` 当空），project 不再顶替射线，天空可见度按全部射线统计。
@@ -26,7 +28,7 @@ verifies:
   - 过度遮挡：体素覆盖率 = 几何覆盖率 × alpha；单一朝向的格子是平面体素，只有穿过赢家三角形平面的射线才被挡；其余格子按盒子、覆盖率为 2 × 面积。
   - 合成：GI 与"漫反射 IBL × probe 天空可见度"按 probe 置信度混合（置信度 0 时 GI 占一半）。
   - 屏幕参考 fixture 重新冻结为 `V4-2`。
-- 阶段 0 结论（数字见[性能基线](../performance/README.md) 2.2k）：
+- 阶段 0 结论（数字见[性能基线](../../performance/README.md) 2.2k）：
   - Bistro 静止时需要 2609–2752 个物理槽，没有容量拒绝，4096 够用。
   - 天空光丢失的主因是体素过度遮挡（打中体素的射线 57–90%，看到天空的 0.8–36%，体素自身辐射度偏红），阶段 2 已针对处理。
 - 未完成：Bistro 的 CPU 路径追踪参考（本机没有源 GLB）；仰视机位的体素 / 深度缓冲天空可见度对比；同一次运行里的 GI 关基线。
@@ -44,8 +46,7 @@ verifies:
   - B2 之后天空审计（`sky-trace` 05-18-04）：引擎 / 网格天空能量 0.50 / 0.68 / 0.52 → 0.78 / 0.85 / 0.73；被挡 58 / 42 / 56% → 33 / 22 / 40%；漏光 6.1 / 2.9 / 3.7% → 7.3 / 4.4 / 6.0%。
   - 闭合 `2026-11-23T05-20-14.119Z-v4-unitB`（基线 `v4-unitA`）：天空项 0.45 / 0.70 / 0.55 → **0.63 / 0.87 / 0.77**；太阳项 1.46 / 1.41 / 1.31；参考亮度 1.14 / 1.07 / 1.17（都在 0.8–1.25 内）；静止 D CV 0.086，闪烁不倒退。
   - 未达标：B 的两条验收只达到一部分（天空项 ≥ 0.75 三个机位中两个达到，arcade 0.63；被挡 ≤ 15% 都没达到）。回归项失败三条：静止 GI 3.84 → 4.21 ms（子格判定的追踪开销，仍在 4.5 目标内）；天空审计 probe / 体素 1.58 超出 0.8–1.25（推测 `sky-audit.mjs` 的体素模型还不认子格，所以体素侧天空偏低，未验证）；arcade 走动长帧 10 / 10 s（unitA 5、feedback 9，重建次数和原因与基线相同，按会话噪声处理）。
-- GI U1（屏幕命中改读上一帧表面辐射度，2026-11-23）代码完成，模块级检查和 5 个 GPU oracle 通过，详见日志。新 pass `GI/radiance capture` 在 Native Surface 之后，把不透明辐射度（除以 P，亮度截断到 4）和线性视深存成半分辨率 history；`hit_resolve` 用上一帧相机重投影命中点，深度校验通过就读它，否则退回原来的体素路径。射线类别改为 1 `screenRadiance` / 2 `screenFallback` / 3 `screenUnresolved`，新增 7 `worldNearest`。屏幕参考 fixture 重新冻结为 `U1`。合成房间静止时 99.8% 的屏幕命中读上一帧。
-- 下一步：U1 之后跑一次 Sponza 闭合（只看 U1 单独带来的变化：太阳项 / 天空项、开 / 关、`hit_resolve` 耗时），据此决定 `GI_RADIANCE_CLAMP` 和深度容差是否调整；之后再单独把屏幕步进距离从 1.5 m 放远。
+- **2026-11-23 停止**：由 [GI 改造工作线](../../workstreams/gi-rework.md) 接替（方案：[GI 改造方案](../../design/eengine-gi-rework-2026-11.md)），本页冻结。按新方案，V4 剩下的 B1 / B3 / C 不再做；之后的 U1 等记录在新工作线。
 
 ## 目标与验收
 

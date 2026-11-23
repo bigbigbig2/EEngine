@@ -1,4 +1,4 @@
-// GI world V4 stage 0: Bistro baseline (docs/design/eengine-gi-world-v4-2026-11.md).
+// GI world V4 stage 0: Bistro baseline (docs/history/design/eengine-gi-world-v4-2026-11.md).
 //
 //   node validation/labs/gi-visual/bistro-walk.mjs [--configs=gi,gi0] [--port=4191] [--chrome=<exe>]
 //
