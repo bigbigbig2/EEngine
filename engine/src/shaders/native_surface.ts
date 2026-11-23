@@ -1,5 +1,5 @@
 import type { AmbientOcclusionConsumer } from "../render/ao/AmbientOcclusionSettings.js";
-import { NATIVE_SURFACE_DEBUG_MODE, NATIVE_SURFACE_DEBUG_SIGNAL } from "../debug/NativeSurfaceDebug.js";
+import { NATIVE_SURFACE_DEBUG_MODE, NATIVE_SURFACE_DEBUG_SIGNAL, nativeSurfaceRgbDebugModeWgsl } from "../debug/NativeSurfaceDebug.js";
 import { cloudLayoutEntries } from "../render/environment/CloudResources.js";
 import { XE_GTAO_DIRECTIONAL_WGSL } from "../render/ao/XeGtaoDirectionalAbi.js";
 import { NATIVE_DIFFUSE_AO_WGSL } from "./ambient_occlusion_composition.js";
@@ -63,6 +63,66 @@ import {
 /** Diagnostic shader specialization only; G is byte-for-byte the normal source. */
 export type NativeSurfaceCostSlice = "A" | "B0" | "B" | "C" | "D" | "E" | "F" | "G" | "Q0" | "K";
 
+export { NATIVE_SURFACE_VT_PROBES, type NativeSurfaceVtProbe } from "./native_surface_probes.js";
+import type { NativeSurfaceVtProbe } from "./native_surface_probes.js";
+
+// Profiles without the pattern (bootstrap, non-fast VT) are left unchanged; the
+// contract test pins that each probe rewrites the fast-surface helpers.
+function rewriteOnce(source: string, pattern: RegExp, replacement: string, _probe: string): string {
+  return source.replace(pattern, replacement);
+}
+
+export function nativeSurfaceVtProbeWgsl(source: string, probe: NativeSurfaceVtProbe | undefined): string {
+  if (probe === undefined || !source.includes("fn native_vt_lookup(")) {
+    return source;
+  }
+  let out = source;
+  if (probe === "V0") {
+    out = rewriteOnce(
+      out,
+      /(?<!fn )\bnative_vt_sample_(data|color)_coord\(/g,
+      "native_vt_probe_constant(",
+      probe
+    );
+    out += `
+fn native_vt_probe_constant(table: texture_2d_array<u32>, atlas: texture_2d_array<f32>, filtering: sampler,
+    material: u32, metadata: u32, levels: u32, tail: u32, linear: bool, max_aniso: f32, coord: NativeVtCoord) -> vec4f {
+  return vec4f(0.5, 0.5, 0.5, 1.0);
+}
+`;
+    return out;
+  }
+  if (probe === "V1" || probe === "V123") {
+    out = rewriteOnce(
+      out,
+      /native_vt_feedback_active = [^;]+;/,
+      "native_vt_feedback_active = ((pixel.x ^ settings.dimensions.z) & 7u) == 0u && ((pixel.y ^ (settings.dimensions.z >> 3u)) & 7u) == 0u;",
+      probe
+    );
+  }
+  if (probe === "V6") {
+    out = rewriteOnce(
+      out,
+      /native_vt_feedback_active = [^;]+;/,
+      "native_vt_feedback_active = (((pixel.x >> 3u) ^ settings.dimensions.z) & 1u) == 0u && (((pixel.y >> 3u) ^ (settings.dimensions.z >> 1u)) & 1u) == 0u;",
+      probe
+    );
+  }
+  if (probe === "V2" || probe === "V123") {
+    out = rewriteOnce(out, /two_levels = true;/g, "two_levels = false;", probe);
+  }
+  if (probe === "V3" || probe === "V123") {
+    out = rewriteOnce(out, /\b(true|false), \d+(?:\.\d+)?, footprint\)/g, "$1, 1.0, footprint)", probe);
+  }
+  if (probe === "V4" || probe === "V45") {
+    out = rewriteOnce(out, /(?<!fn )\bnative_vt_record(?:_hit)?\([^;{]*\);/g, "", probe);
+  }
+  if (probe === "V5" || probe === "V45") {
+    out = rewriteOnce(out, /level \+= 1u;\s*if level > tail \|\| level >= levels \{\s*break;\s*\}/g, "break;", probe);
+  }
+  return out;
+}
+
 export interface NativeSurfaceShaderProfile {
   readonly diagnostic?: boolean;
   readonly virtualTextures?: boolean;
@@ -80,6 +140,8 @@ export interface NativeSurfaceShaderProfile {
   readonly vsmFilter?: VsmFilterMode;
   readonly ambientOcclusion?: AmbientOcclusionConsumer;
   readonly costSlice?: NativeSurfaceCostSlice;
+  /** Diagnostic VT cost probe; see nativeSurfaceVtProbeWgsl. */
+  readonly vtProbe?: NativeSurfaceVtProbe;
   /** Production Final Pixel profile; smaller profiles serve isolated fixtures. */
   readonly finalPixel?: boolean;
   /** Final Pixel consumes FrameProgram `indirect-diffuse` (scheme S GI D). */
@@ -88,6 +150,57 @@ export interface NativeSurfaceShaderProfile {
 }
 
 export const NATIVE_SURFACE_SETTINGS_BYTES = 208;
+
+/**
+ * GI diagnostics, compiled only into the debug Surface profile. Reads exactly
+ * the values native_environment uses for final shading. Radiance views are in
+ * incident units (E / pi, no albedo) so GI D and the sky-IBL fallback compare
+ * directly; displayed as GPU exposure -> Reinhard -> gamma 2.2.
+ */
+const NATIVE_GI_DEBUG_WGSL = /* wgsl */ `
+fn native_gi_debug_display(radiance: vec3f) -> vec3f {
+  let exposed = max(radiance * settings.camera_position_exposure.w, vec3f(0.0));
+  return pow(exposed / (vec3f(1.0) + exposed), vec3f(1.0 / 2.2));
+}
+fn native_gi_debug(ibl_incident: vec3f, gi: vec4f, gi_sky: f32, gi_scale: vec3f, pixel: vec2u, n_dot_v: f32) {
+  let valid = gi.a > 0.0;
+  let shade = 0.35 + 0.65 * n_dot_v;
+  switch settings.source_payload.z {
+    case ${NATIVE_SURFACE_DEBUG_MODE.giDiffuse}u: {
+      native_surface_debug_rgb = select(vec3f(0.45, 0.0, 0.45), native_gi_debug_display(gi.rgb), valid);
+    }
+    case ${NATIVE_SURFACE_DEBUG_MODE.giValidity}u: {
+      native_surface_debug_rgb = select(vec3f(0.95, 0.15, 0.1), vec3f(0.15, 0.85, 0.3), valid) * shade;
+    }
+    case ${NATIVE_SURFACE_DEBUG_MODE.giSkyVisibility}u: {
+      native_surface_debug_rgb = vec3f(saturate(gi_sky));
+    }
+    case ${NATIVE_SURFACE_DEBUG_MODE.giIndirectUsed}u: {
+      native_surface_debug_rgb = native_gi_debug_display(select(ibl_incident, gi.rgb * gi_scale, valid));
+    }
+    case ${NATIVE_SURFACE_DEBUG_MODE.giSkyIblDiffuse}u: {
+      native_surface_debug_rgb = native_gi_debug_display(ibl_incident);
+    }
+    case ${NATIVE_SURFACE_DEBUG_MODE.giHistoryReject}u: {
+      let reject = saturate(native_gi_visibility_channels(pixel).g);
+      native_surface_debug_rgb = mix(vec3f(0.2) * shade, vec3f(1.0, 0.15, 0.05), reject);
+    }
+    case ${NATIVE_SURFACE_DEBUG_MODE.giCachedRays}u: {
+      // Red: rays of the nearest probe that read the brick radiance cache (step budget
+      // exhausted; 1/3 of them = full red); 3 bits above the 5-bit pixel history (W7 F3).
+      let cached = f32(u32(round(native_gi_visibility_channels(pixel).b * 255.0)) >> 5u) / 7.0;
+      native_surface_debug_rgb = mix(vec3f(0.25) * shade, vec3f(1.0, 0.1, 0.05), cached);
+    }
+    case ${NATIVE_SURFACE_DEBUG_MODE.giProbeConfidence}u: {
+      // Green: settled probes (full history); orange to red: fresh probes.
+      let confidence = saturate(native_gi_visibility_channels(pixel).a);
+      let fresh = mix(vec3f(1.0, 0.1, 0.05), vec3f(1.0, 0.75, 0.1), smoothstep(0.0, 0.5, confidence));
+      native_surface_debug_rgb = mix(fresh, vec3f(0.15, 0.8, 0.3), smoothstep(0.5, 1.0, confidence)) * shade;
+    }
+    default: {}
+  }
+}
+`;
 
 /**
  * Consumer of FrameProgram `indirect-diffuse` (scheme S GI D, rgba16float:
@@ -102,25 +215,58 @@ const NATIVE_GI_DIFFUSE_WGSL = /* wgsl */ `
 @group(1) @binding(18) var native_gi_visibility: texture_2d<f32>;
 
 // Cosine-weighted sky visibility of the GI screen probes (W6 R2); 1 when GI has
-// no estimate (neutral texture, world fallback, sky pixels).
-fn native_gi_sky_visibility(pixel: vec2u) -> f32 {
+// no estimate (neutral texture, world fallback, sky pixels). A half-extent
+// texel is chosen by the same depth match as D (its a = view depth), so a thin
+// edge pixel never inherits a sky / background texel's unoccluded 1.
+fn native_gi_sky_visibility(pixel: vec2u, view_depth: f32) -> f32 {
   let size = vec2i(textureDimensions(native_gi_visibility));
   if (size.x <= 1) {
     return 1.0;
   }
-  let shift = select(1u, 0u, u32(size.x) >= settings.dimensions.x);
-  return textureLoad(native_gi_visibility, min(vec2i(pixel >> vec2u(shift)), size - vec2i(1)), 0).r;
+  if (u32(size.x) >= settings.dimensions.x) {
+    return textureLoad(native_gi_visibility, min(vec2i(pixel), size - vec2i(1)), 0).r;
+  }
+  let base = vec2i(floor((vec2f(pixel) + 0.5) * 0.5 - 0.5));
+  var best = textureLoad(native_gi_visibility, min(vec2i(pixel >> vec2u(1u)), size - vec2i(1)), 0).r;
+  var best_error = 3.0e38;
+  for (var y = 0; y <= 1; y++) {
+    for (var x = 0; x <= 1; x++) {
+      let at = clamp(base + vec2i(x, y), vec2i(0), size - vec2i(1));
+      let depth = textureLoad(native_gi_diffuse, at, 0).a;
+      if (depth <= 0.0) {
+        continue;
+      }
+      let relative = abs(depth - view_depth) / max(view_depth, 1e-3);
+      if (relative < best_error) {
+        best_error = relative;
+        best = textureLoad(native_gi_visibility, at, 0).r;
+      }
+    }
+  }
+  return best;
 }
 
-// GI history rejection (W6 R3) as TAA reactivity: 0.5 lets TAA follow D where
-// GI itself restarted, without dropping TAA history.
+// GI history rejection (W6 R3) as TAA reactivity: lets TAA follow D where GI
+// itself restarted, without dropping TAA history. W7 P1-3: 0.5 -> 0.25; at 0.5 the
+// TAA history stopped averaging exactly where the restarted D is noisiest.
+const NATIVE_GI_REACTIVE: f32 = 0.25;
+
+// GI world V4: weight of D at probe confidence 0 (the rest is occluded diffuse IBL).
+const NATIVE_GI_FRESH_WEIGHT: f32 = 0.5;
 fn native_gi_reactive(pixel: vec2u) -> f32 {
+  return NATIVE_GI_REACTIVE * native_gi_visibility_channels(pixel).g;
+}
+
+// Nearest visibility texel of a pixel (r sky visibility, g GI reactivity, b packed
+// brick-cache ray share and pixel history length, a probe confidence); neutral
+// without GI.
+fn native_gi_visibility_channels(pixel: vec2u) -> vec4f {
   let size = vec2i(textureDimensions(native_gi_visibility));
   if (size.x <= 1) {
-    return 0.0;
+    return vec4f(1.0, 0.0, 0.0, 1.0);
   }
   let shift = select(1u, 0u, u32(size.x) >= settings.dimensions.x);
-  return 0.5 * textureLoad(native_gi_visibility, min(vec2i(pixel >> vec2u(shift)), size - vec2i(1)), 0).g;
+  return textureLoad(native_gi_visibility, min(vec2i(pixel >> vec2u(shift)), size - vec2i(1)), 0);
 }
 
 // Environment specular behind GI occlusion (W6 R2): Lagarde specular occlusion
@@ -141,7 +287,10 @@ fn native_gi_irradiance(pixel: vec2u, view_depth: f32) -> vec4f {
   }
   if (u32(size.x) >= settings.dimensions.x) {
     let texel = textureLoad(native_gi_diffuse, min(vec2i(pixel), size - vec2i(1)), 0);
-    return select(vec4f(0.0), vec4f(texel.rgb, 1.0), texel.a > 0.0);
+    if (texel.a > 0.0) {
+      return vec4f(texel.rgb, 1.0);
+    }
+    return native_gi_widened(vec2i(pixel), view_depth, size);
   }
   let grid = (vec2f(pixel) + 0.5) * 0.5 - 0.5;
   let base = vec2i(floor(grid));
@@ -169,9 +318,34 @@ fn native_gi_irradiance(pixel: vec2u, view_depth: f32) -> vec4f {
   }
   // Depth discontinuity: nearest-depth texel (a = 0 only when none is valid).
   if (total < 1e-4) {
-    return nearest;
+    if (nearest.a > 0.0) {
+      return nearest;
+    }
+    // Last-resort widening before the unoccluded sky-IBL fallback: like the
+    // per-ray screen -> world -> sky hierarchy, a pixel keeps GI from a nearby
+    // same-depth texel (4x4) rather than dropping to unshadowed sky light.
+    return native_gi_widened(base, view_depth, size);
   }
   return vec4f(sum / total, 1.0);
+}
+
+fn native_gi_widened(base: vec2i, view_depth: f32, size: vec2i) -> vec4f {
+  var best = vec4f(0.0);
+  var best_error = 0.1;
+  for (var y = -1; y <= 2; y++) {
+    for (var x = -1; x <= 2; x++) {
+      let texel = textureLoad(native_gi_diffuse, clamp(base + vec2i(x, y), vec2i(0), size - vec2i(1)), 0);
+      if (texel.a <= 0.0) {
+        continue;
+      }
+      let relative = abs(texel.a - view_depth) / max(view_depth, 1e-3);
+      if (relative < best_error) {
+        best_error = relative;
+        best = vec4f(texel.rgb, 1.0);
+      }
+    }
+  }
+  return best;
 }
 `;
 const SURFACE_GRAPHS = new WeakMap<CompiledAppearanceGraph, Map<string, CompiledAppearanceGraph>>();
@@ -512,7 +686,7 @@ ${solar}
     return { lighting: solarDeclarations, material: bootstrapMaterial };
   }
   const reflections = isSssrProfile(profile.reflections);
-  const gi = !!profile.finalPixel && !!profile.globalIllumination;
+  const gi = !!profile.finalPixel && !!profile.globalIllumination && !profile.bootstrap && !profile.unlit;
   const hasCoat = program.outputs.coatWeight !== undefined;
   const hasCoatNormal = program.outputs.coatNormalTS !== undefined;
   const hasBaseNormal = program.outputs.normalTS !== undefined;
@@ -564,6 +738,7 @@ ${profile.ambientOcclusion === "directional" ? DIRECTIONAL_SPECULAR_AMBIENT_OCCL
 ${XE_GTAO_DIRECTIONAL_WGSL}
 ${NATIVE_SURFACE_OCCLUSION_WGSL}
 ${gi ? NATIVE_GI_DIFFUSE_WGSL : ""}
+${gi && profile.diagnostic ? NATIVE_GI_DEBUG_WGSL : ""}
 fn native_surface_occlusion(pixel: vec2u, normal: vec3f, material_visibility: f32) -> NativeSurfaceOcclusion {
   ${
     (profile.ambientOcclusion ?? "off") === "off"
@@ -599,7 +774,7 @@ fn native_environment(material: StandardMaterial, normal: vec3f, direction: vec3
       : ""
   }
   let irradiance = sample_native_environment_atlas_mip(environment_diffuse, environment_sampler, diffuse_direction, 0u);
-  ${gi ? "let gi = native_gi_irradiance(pixel, view_depth);\n  let gi_sky = native_gi_sky_visibility(pixel);" : ""}
+  ${gi ? "let gi = native_gi_irradiance(pixel, view_depth);\n  let gi_sky = native_gi_sky_visibility(pixel, view_depth);" : ""}
   let reflection = reflect(-direction, normal);
   let environment_radiance = sample_native_environment_atlas(environment_specular, environment_sampler, reflection, material.roughness);
   let radiance = ${gi ? "native_gi_specular(environment_radiance, gi, gi_sky, saturate(dot(normal, direction)), material.roughness)" : "environment_radiance"};
@@ -628,8 +803,16 @@ fn native_environment(material: StandardMaterial, normal: vec3f, direction: vec3
   }
   ${
     gi
-      ? // D x albedo x material visibility; an unsupported texel keeps diffuse IBL.
-        "let diffuse = select(irradiance * material.diffuse * RECIPROCAL_PI * diffuse_ao, gi.rgb * material.diffuse * occlusion.material_visibility, gi.a > 0.0);"
+      ? // D x albedo x material visibility x weighted screen contact AO (short-
+        // range occlusion below the GI voxel scale). Screen AO only: material
+        // visibility is already applied. GI world V4: D and diffuse IBL x the probe
+        // sky visibility blend by probe confidence (fresh probes after motion or
+        // disocclusion lean on the occluded sky light, settled ones are pure D)
+        // instead of a hard switch; an unsupported texel keeps occluded diffuse IBL.
+        `let gi_contact = mix(vec3f(1.0), native_diffuse_multi_bounce(occlusion.screen_visibility, material.diffuse), saturate(bitcast<f32>(settings.source_payload.y)));
+  let gi_weight = select(0.0, mix(NATIVE_GI_FRESH_WEIGHT, 1.0, saturate(native_gi_visibility_channels(pixel).a)), gi.a > 0.0);
+  let diffuse = mix(irradiance * material.diffuse * RECIPROCAL_PI * diffuse_ao * gi_sky,
+    gi.rgb * material.diffuse * occlusion.material_visibility * gi_contact, gi_weight);`
       : "let diffuse = irradiance * material.diffuse * RECIPROCAL_PI * diffuse_ao;"
   }
   let specular = radiance * environment_dfg_single_scatter(dfg, material.specularF0) * base_specular_ao;
@@ -651,6 +834,11 @@ fn native_environment(material: StandardMaterial, normal: vec3f, direction: vec3
     reflection_baseline = vec3f(0.0);
     reflection_flags = 1u;
   }`
+      : ""
+  }
+  ${
+    gi && profile.diagnostic
+      ? "native_gi_debug(irradiance * RECIPROCAL_PI * diffuse_ao, gi, gi_sky, occlusion.material_visibility * gi_contact, pixel, saturate(dot(normal, direction)));"
       : ""
   }
   if (lighting_mode == 2u) {
@@ -697,7 +885,9 @@ fn native_environment(material: StandardMaterial, normal: vec3f, direction: vec3
   diagnostic_incident.color = vec3f(1.0);
   var diagnostic_reflected: ReflectedLight;
   re_direct_physical(diagnostic_incident, geometry, material, &diagnostic_reflected);
-  let local = shade_standard_material_direct(material, geometry, vec2f(pixel) + vec2f(0.5), view_depth, occlusion);
+  // Same local term as production: without local lights (profile.localLights false)
+  // shade_standard_material_direct is not emitted and the term is the emissive select.
+  let local = ${localDirect};
   let color = local + diagnostic_reflected.diffuse + diagnostic_reflected.specular${
     costSlice === "E" ? " + native_environment(material, mapped_normal, direction, pixel, view_depth, occlusion)" : ""
   };`;
@@ -874,9 +1064,9 @@ export function nativeSurfaceWgsl(
     needs |= (1 << 5) | (1 << 7);
   }
   const reflections = isSssrProfile(profile.reflections);
-  // Unlit shading declares no GI bindings (nativeSurfaceBindingGroups adds
-  // 17/18 only for lit profiles), so its temporal seed cannot read GI history.
-  const gi = !!profile.finalPixel && !!profile.globalIllumination && !profile.unlit;
+  // Unlit and bootstrap shading return before the GI helpers are emitted
+  // (nativeSurfaceShadingWgsl); they receive no GI, so no GI reactivity either.
+  const gi = !!profile.finalPixel && !!profile.globalIllumination && !profile.bootstrap && !profile.unlit;
   const reactiveDeclaration = profile.finalPixel
     ? nativeTemporalSeedWgsl(0, 6, 8, 9)
     : nativeResponseWgsl(!!profile.reactive);
@@ -1027,7 +1217,13 @@ ${normalDecl}${tangentDecl}${material}
       // B additionally keeps finite one-pixel footprints and neighbour inputs live.
       const diagnosticInputs =
         costSlice === "B0" ? inputs.filter((line) => line.startsWith("  inputs.center[")) : inputs;
-      evaluation += `  var inputs: NativeMaterialInputs;\n${diagnosticInputs.join("\n")}\n`;
+      // The inputs read the geometry samples declared for the production evaluation
+      // (geometry_center / _x / _y); B0 keeps only the center one.
+      const diagnosticDeclarations =
+        costSlice === "B0"
+          ? geometrySampleDeclarations.split("\n").filter((line) => !/geometry_[xy] =/.test(line)).join("\n")
+          : geometrySampleDeclarations;
+      evaluation += `${diagnosticDeclarations}\n  var inputs: NativeMaterialInputs;\n${diagnosticInputs.join("\n")}\n`;
       for (let index = 0; index < program.inputCount; index++) {
         for (const [point, factor] of [
           ["center", "1.17"],
@@ -1069,7 +1265,7 @@ ${normalDecl}${tangentDecl}${material}
   const denseUnassignedHdr = profile.compact
     ? ""
     : "if (settings.source.z != 0u) { textureStore(hdr, vec2i(pixel), vec4f(0.0, 0.0, 0.0, 1.0)); }";
-  return /* wgsl */ `
+  const source = /* wgsl */ `
 // Native cost slice: ${costSlice}
 ${streamed ? NATIVE_SURFACE_SETUP_WGSL : surfaceGeometryCompletionWgsl(needs)}
 ${(NATIVE_RESOLVED_POSITION_WGSL + NATIVE_RESOLVED_POSITION_WEIGHTED_WGSL).replaceAll("resolved: GeometryResolved", `resolved: ${streamed ? "NativeGeometrySetup" : "GeometryCompletion"}`)}
@@ -1294,7 +1490,7 @@ ${vsmDebug}
   }`
       : ""
   }
-  if settings.source_payload.z >= ${NATIVE_SURFACE_DEBUG_MODE.baseColor}u && settings.source_payload.z <= ${NATIVE_SURFACE_DEBUG_MODE.roughness}u { output_radiance = native_surface_debug_rgb; }
+  if ${nativeSurfaceRgbDebugModeWgsl("settings.source_payload.z")} { output_radiance = native_surface_debug_rgb; }
   textureStore(hdr, vec2i(pixel), vec4f(output_radiance, diagnostic_alpha));`
       : "textureStore(hdr, vec2i(pixel), vec4f(output_radiance, 1.0));"
   }
@@ -1302,4 +1498,5 @@ ${vsmDebug}
   ${reactiveWrite}
 }
 `;
+  return nativeSurfaceVtProbeWgsl(source, profile.vtProbe);
 }

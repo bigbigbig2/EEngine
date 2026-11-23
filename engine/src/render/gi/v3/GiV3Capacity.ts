@@ -30,6 +30,9 @@ export interface GiWorldCapacity {
   readonly slotWordBase: number;
   readonly bricksBytes: number;
   readonly voxelsBytes: number;
+  /** Brick radiance cache and its per-frame accumulator, one entry per ring row. */
+  readonly cacheBytes: number;
+  readonly cacheAccumulateBytes: number;
   readonly controlWords: number;
   readonly coldQueueWordBase: number;
   readonly visibleQueueWordBase: number;
@@ -55,6 +58,8 @@ export function planGiWorldCapacity(limits: GiV3Limits, patch: Partial<GiV3Setti
   const slotWordBase = chunkOwnerWordBase + chunkCapacity;
   const bricksBytes = (slotWordBase + settings.brickCapacity * STORE.slotWords) * 4;
   const voxelsBytes = settings.voxelCapacity * voxelWords * 4;
+  const cacheBytes = ringCount * STORE.cacheWords * 4;
+  const cacheAccumulateBytes = ringCount * STORE.cacheAccumulateWords * 4;
   const coldQueueWordBase = STORE.controlHeaderWords + chunkCapacity;
   const visibleQueueWordBase = coldQueueWordBase + settings.coldQueueCapacity;
   const controlWords = visibleQueueWordBase + settings.visibleQueueCapacity;
@@ -68,10 +73,12 @@ export function planGiWorldCapacity(limits: GiV3Limits, patch: Partial<GiV3Setti
   const workBytes = profile.updatesPerFrame * workItemStride * STORE.workItemWords * 4;
   const parts: GiWorldAllocation[] = [
     { name: "bricks (lookup, chunk owners, header/occupancy/distance)", bytes: bricksBytes },
-    { name: "compact voxels (material, history, faces)", bytes: voxelsBytes },
+    { name: "compact voxels (material, shape, history, faces)", bytes: voxelsBytes },
+    { name: "brick radiance cache", bytes: cacheBytes },
+    { name: "brick radiance cache accumulator", bytes: cacheAccumulateBytes },
     { name: "store control and queues", bytes: controlWords * 4 },
     { name: "cold build scratch", bytes: buildScratchWords * 4 },
-    { name: "build arguments", bytes: 16 },
+    { name: "build arguments", bytes: 48 },
     { name: "world parameters", bytes: 80 },
     { name: "lighting work", bytes: workBytes },
     { name: "lighting parameters", bytes: 96 }
@@ -119,6 +126,8 @@ export function planGiWorldCapacity(limits: GiV3Limits, patch: Partial<GiV3Setti
     slotWordBase,
     bricksBytes,
     voxelsBytes,
+    cacheBytes,
+    cacheAccumulateBytes,
     controlWords,
     coldQueueWordBase,
     visibleQueueWordBase,

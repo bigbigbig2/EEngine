@@ -26,7 +26,15 @@ export async function acquireOfflineSourceLease(executable, paths, signal) {
   const exited = new Promise((resolve) =>
     child.once("close", (code) => {
       closed = true;
-      if (!closing || code !== 0) fail(new Error(`Immutable source lease exited ${code}: ${stderr}`));
+      if (!closing || code !== 0) {
+        // Windows ERROR_ACCESS_DENIED from a read-only open: the repository folder may
+        // carry a sandbox ACL that denies executables started inside it (see
+        // native-tool-paths.mjs).
+        const hint = /lease: 5\b/.test(stderr)
+          ? " (access denied: run the native tools from outside the repository: node engine/tools/stage-native-tools.mjs, then set EENGINE_NATIVE_TOOL_DIR)"
+          : "";
+        fail(new Error(`Immutable source lease exited ${code}: ${stderr.trim()}${hint}`));
+      }
       resolve();
     })
   );

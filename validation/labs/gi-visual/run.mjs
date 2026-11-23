@@ -4,9 +4,9 @@
 //
 // Layer 2  fixed poses: final frame GI off / on, base colour, D (all light,
 //          sun-only, sky-only, one shared exposure), screen ray sources, world
-//          directory. Verdicts on support, Unknown, colour cast and sun share.
+//          directory. Verdicts on support, pending bricks, colour cast and sun share.
 // Layer 3  stability: static D noise, camera dolly and pan stepped one frame at a
-//          time, D frame-to-frame flicker, Unknown bricks, lost support, and the
+//          time, D frame-to-frame flicker, pending bricks, lost support, and the
 //          final-image change of the same path with GI on minus GI off.
 // Output   .local/validation/gi-visual/<UTC>-<scene>/ (PNGs, metrics.json,
 //          report.html). Exit code 1 when any verdict fails.
@@ -45,14 +45,13 @@ const MOTION_FRAMES = quick ? 60 : 150;
 
 const THRESHOLDS = Object.freeze({
   supportedFraction: 0.99,
-  unknownRays: 0.05,
   additivity: 0.15,
   sunShare: 0.5,
   redOverBlue: 0.85,
   staticCv: 0.05,
   staticNoisy: 0.02,
   motionFlickerP95: 0.02,
-  motionUnknownBricks: 0.01,
+  motionPendingBricks: 0.01,
   motionLostSupport: 0.01,
   finalExcessChange: 0.01
 });
@@ -344,14 +343,14 @@ try {
       entry.dAll.geometrySource = "base-colour non-black pixels";
     }
     const p = entry.name;
-    const unknownRays = entry.rays?.classes?.environmentUnknown?.fraction ?? 0;
+    const cachedRays = entry.rays?.classes?.worldCached?.fraction ?? 0;
     const lumAll = entry.dAll.meanLuminance, lumSun = entry.dSun.meanLuminance, lumSky = entry.dSky.meanLuminance;
     const additivity = Math.abs(lumAll - lumSun - lumSky) / Math.max(1e-9, lumAll);
     const supported = entry.dAll.geometrySupportedFraction ?? entry.dAll.supportedFraction;
     verdict(p, "D supported fraction (geometry pixels)", supported, `>= ${THRESHOLDS.supportedFraction}`, supported >= THRESHOLDS.supportedFraction,
       entry.dAll.geometrySource ?? "depth buffer");
-    verdict(p, "GI world fully known after settle", entry.world?.lookup?.unknown ?? null, "= 0", entry.settle.known && entry.world?.lookup?.unknown === 0);
-    verdict(p, "screen rays ending Unknown (sky fallback)", unknownRays, `<= ${THRESHOLDS.unknownRays}`, unknownRays <= THRESHOLDS.unknownRays);
+    verdict(p, "GI world fully built after settle", entry.world?.lookup?.pending ?? null, "= 0", entry.settle.known && entry.world?.lookup?.pending === 0);
+    info(p, "screen rays reading the brick radiance cache (step budget exhausted)", cachedRays, "GI world V4: replaces the W6 sky fallback");
     verdict(p, "D(all) = D(sun) + D(sky)", additivity, `<= ${THRESHOLDS.additivity}`, additivity <= THRESHOLDS.additivity);
     verdict(p, "sun share of D", lumSun / Math.max(1e-9, lumAll), `>= ${THRESHOLDS.sunShare}`, lumSun / Math.max(1e-9, lumAll) >= THRESHOLDS.sunShare,
       "heuristic: Sponza is a sunlit stone courtyard, indirect light should be mostly sun bounce");
@@ -377,21 +376,21 @@ try {
     const frames = motionOn[kind].frames;
     const flicker = frames.map((f) => f.flickerFraction).filter(Number.isFinite);
     const surface = Math.max(1, ...frames.map((f) => f.world?.lookup?.surface ?? 0));
-    const unknown = Math.max(0, ...frames.map((f) => f.world?.lookup?.unknown ?? 0));
+    const pending = Math.max(0, ...frames.map((f) => f.world?.lookup?.pending ?? 0));
     const lost = frames.map((f) => f.lostSupport).filter(Number.isFinite);
     const meanOn = motionOn[kind].finalChange.reduce((a, b) => a + b, 0) / Math.max(1, motionOn[kind].finalChange.length);
     const offChanges = motionOff[kind]?.finalChange ?? [];
     const meanOff = offChanges.length ? offChanges.reduce((a, b) => a + b, 0) / offChanges.length : null;
     metrics.motion[kind] = {
       frames: frames.map((f) => ({ frame: f.frame, flicker: f.flickerFraction ?? null, change: f.meanRelativeChange ?? null, luminance: f.meanLuminance ?? null,
-        redOverBlue: f.redOverBlue ?? null, lost: f.lostSupport ?? null, unknown: f.world?.lookup?.unknown ?? null, surface: f.world?.lookup?.surface ?? null,
-        unknownRays: f.rays?.classes?.environmentUnknown?.fraction ?? null })),
+        redOverBlue: f.redOverBlue ?? null, lost: f.lostSupport ?? null, pending: f.world?.lookup?.pending ?? null, surface: f.world?.lookup?.surface ?? null,
+        cachedRays: f.rays?.classes?.worldCached?.fraction ?? null })),
       finalChangeOn: motionOn[kind].finalChange,
       finalChangeOff: offChanges,
       flickerP95: percentile(flicker, 0.95),
       flickerMean: flicker.reduce((a, b) => a + b, 0) / Math.max(1, flicker.length),
-      maxUnknownBricks: unknown,
-      unknownBrickFraction: unknown / surface,
+      maxPendingBricks: pending,
+      pendingBrickFraction: pending / surface,
       lostSupportMean: lost.reduce((a, b) => a + b, 0) / Math.max(1, lost.length),
       finalChangeMeanOn: meanOn,
       finalChangeMeanOff: meanOff,
@@ -399,7 +398,7 @@ try {
     };
     const m = metrics.motion[kind];
     verdict(kind, "D flicker (pixels changing > 20% per frame), p95", m.flickerP95, `<= ${THRESHOLDS.motionFlickerP95}`, (m.flickerP95 ?? 1) <= THRESHOLDS.motionFlickerP95);
-    verdict(kind, "Unknown bricks during motion / surface bricks", m.unknownBrickFraction, `<= ${THRESHOLDS.motionUnknownBricks}`, m.unknownBrickFraction <= THRESHOLDS.motionUnknownBricks);
+    verdict(kind, "pending bricks during motion / surface bricks", m.pendingBrickFraction, `<= ${THRESHOLDS.motionPendingBricks}`, m.pendingBrickFraction <= THRESHOLDS.motionPendingBricks);
     verdict(kind, "D support lost per frame", m.lostSupportMean, `<= ${THRESHOLDS.motionLostSupport}`, m.lostSupportMean <= THRESHOLDS.motionLostSupport);
 
   }

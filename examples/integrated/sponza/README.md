@@ -55,6 +55,10 @@ successful Vite build alone is not a runnable redistribution license.
 
 ## Controls And Ownership
 
+- Starts at 0.75 internal resolution with FSR3 and jitter (output stays at the
+  canvas size; textures pick the mip of the output pixel). `?renderScale=1` starts
+  native with TAA; any value in (0, 1] is accepted. The validation labs load
+  `?renderScale=1` so their baselines stay at native resolution.
 - WASD/arrows, drag to look, Shift sprint, Space up, F/Q down; wheel changes speed.
 - Atrium starts from the reference camera; side arcade/upper gallery/full view
   are selectable. Model transforms and source scale are unchanged.

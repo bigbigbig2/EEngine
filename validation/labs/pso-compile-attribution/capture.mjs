@@ -208,7 +208,9 @@ try {
   await page.setViewportSize({ width: 1920, height: 1080 });
   page.setDefaultTimeout(timeoutMs);
   const navigatedAt = Date.now();
-  await page.goto(`http://127.0.0.1:${port}/integrated/${spec.folder}/?performanceCapture=1`, {
+  // Native scale and (Bistro) GI off: the example defaults changed to 0.75 + FSR3 and GI on;
+  // the attribution baselines were recorded without them.
+  await page.goto(`http://127.0.0.1:${port}/integrated/${spec.folder}/?performanceCapture=1&renderScale=1${scene === "bistro" ? "&gi=0" : ""}`, {
     waitUntil: "domcontentloaded"
   });
 

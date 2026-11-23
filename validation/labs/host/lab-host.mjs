@@ -2,7 +2,7 @@
 // otherwise the classic cold start (own Vite server + own Chrome).
 //
 //   const lab = await openLab({ folder: "sponza", port, chrome: option("chrome", DEFAULT_CHROME) });
-//   await lab.page.goto(`${lab.origin}/integrated/sponza/?performanceCapture=1`);
+//   await lab.page.goto(`${lab.origin}/integrated/sponza/?performanceCapture=1&renderScale=1`);
 //   ...
 //   await lab.close();
 //
@@ -23,7 +23,16 @@ import { resolve } from "node:path";
 export const root = resolve(import.meta.dirname, "../../..");
 export const HOST_STATE = resolve(root, ".local/lab-host/state.json");
 export const DEFAULT_CHROME = "C:/Program Files/Google/Chrome/Application/chrome.exe";
-export const CHROME_ARGS = Object.freeze(["--force-device-scale-factor=1"]);
+// --force-high-performance-gpu: on hybrid-GPU laptops Chrome on Windows otherwise
+// gives WebGPU the integrated adapter regardless of powerPreference.
+// --enable-webgpu-developer-features: unquantised GPU timestamps; by default Chrome
+// rounds them to ~65.5 us, which zeroes or inflates every short pass
+// (docs/performance/README.md, "Chrome 时间戳量化").
+export const CHROME_ARGS = Object.freeze([
+  "--force-device-scale-factor=1",
+  "--force-high-performance-gpu",
+  "--enable-webgpu-developer-features"
+]);
 
 /** Sponza starts with GI unless ?gi=0 (the authored preset enables it unconditionally). */
 export function giStartupPlugin() {
@@ -75,8 +84,10 @@ async function liveHost() {
   try { await hostRequest(state, "/ping", 3000); return state; } catch { return null; }
 }
 
-export async function openLab({ folder, profile = "gi-visual", port = 4199, chrome = DEFAULT_CHROME, host } = {}) {
-  const mode = host ?? process.env.EENGINE_LAB_HOST ?? "auto";
+// headed: a visible Chrome window of its own (never the shared lab host, whose
+// Chrome is headless).
+export async function openLab({ folder, profile = "gi-visual", port = 4199, chrome = DEFAULT_CHROME, host, headed = false } = {}) {
+  const mode = headed ? "off" : (host ?? process.env.EENGINE_LAB_HOST ?? "auto");
   if (!["auto", "off", "require"].includes(mode)) throw new Error(`EENGINE_LAB_HOST must be auto, off or require (got ${mode})`);
   const state = mode === "off" ? null : await liveHost();
   if (mode === "require" && !state) throw new Error("no lab host running; start it with: node validation/labs/host/host.mjs start");
@@ -107,7 +118,7 @@ export async function openLab({ folder, profile = "gi-visual", port = 4199, chro
   await server.listen();
   let launched;
   try {
-    launched = await launchChrome({ chromium, executablePath: chrome, headless: true, extraArgs: [...CHROME_ARGS] });
+    launched = await launchChrome({ chromium, executablePath: chrome, headless: !headed, extraArgs: [...CHROME_ARGS] });
   } catch (error) {
     await server.close();
     throw error;

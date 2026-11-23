@@ -3,6 +3,7 @@ import { AO_PROFILES, ambientOcclusionConsumer } from "../ao/AmbientOcclusionSet
 import { RendererDevToolsPort } from "../../devtools/RendererDevToolsPort.js";
 import { GiRenderer, type GiRendererFrame } from "../gi/v3/GiRenderer.js";
 import { globalIlluminationSettings, type GlobalIlluminationSettings } from "../gi/GlobalIlluminationSettings.js";
+import { resolveExposureSettings, type ExposureSettings } from "../temporal/ExposureSettings.js";
 import { NearestDepthPyramid, prepareNearestDepthPipelines } from "../depth/NearestDepthPyramid.js";
 import { SssrRuntime } from "../reflections/SssrRuntime.js";
 import { SceneRefinement } from "../SceneRefinement.js";
@@ -748,7 +749,9 @@ export class Renderer {
       const experiment = this._rendererConfig.diagnosticExperiment;
       const alteredShader =
         Boolean(experiment?.nativeCostSlice && experiment.nativeCostSlice !== "G") ||
-        Boolean(experiment?.vsmReceiverDemand);
+        Boolean(experiment?.vsmReceiverDemand) ||
+        Boolean(experiment?.nativeSurfaceBinTiming) ||
+        Boolean(experiment?.nativeVtProbe);
       input.alteredWorkload =
         this._render_debug_view !== RenderDebugViewValue.None ||
         this._vsmSettings.debugView !== "none" ||
@@ -1866,6 +1869,26 @@ export class Renderer {
     }
     state.exposure.resetExposure();
   }
+  private exposureSettingsPending: Readonly<ExposureSettings> | null = null;
+  /** Current HDR metering policy, shared by every View. */
+  get exposureSettings(): Readonly<ExposureSettings> {
+    return (
+      this._defaultViewState?.exposure.settings ??
+      this.exposureSettingsPending ??
+      resolveExposureSettings(this._rendererConfig.exposure)
+    );
+  }
+  /** Runtime metering-policy patch for every View (used only with autoExposure).
+   * The whole patch is validated before any View changes. Takes effect at the
+   * next frame without resetting adaptation; no allocation or pipeline change. */
+  setExposureSettings(patch: Partial<ExposureSettings>): Readonly<ExposureSettings> {
+    const next = resolveExposureSettings(patch, this.exposureSettings);
+    for (const state of new Set([this._defaultViewState, ...this.viewStates.values()])) {
+      state?.exposure.setSettings(next);
+    }
+    if (!this._defaultViewState) this.exposureSettingsPending = next;
+    return next;
+  }
   /** Desired fixed exposure for the default render(scene, camera) view.
    * Available before initialization; O(1), no allocation/readback. This is not
    * the GPU metered exposure or an explicit View's exposure override. */
@@ -2523,6 +2546,7 @@ export class Renderer {
       undefined,
       this.deviceEpoch
     );
+    if (this.exposureSettingsPending) this._defaultViewState.exposure.setSettings(this.exposureSettingsPending);
     this.viewOutput = new ViewOutputPass(device);
     this._sssrDebug = new SssrDebug(device);
     this._bloom = new BloomPass(device);

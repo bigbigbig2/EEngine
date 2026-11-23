@@ -11,7 +11,8 @@ const ATMOSPHERE_RAYLEIGH_SCATTERING: vec3f = vec3f(0.005802, 0.013558, 0.0331);
 const ATMOSPHERE_MIE_SCATTERING: vec3f = vec3f(0.003996, 0.003996, 0.003996);
 const ATMOSPHERE_SKY_RADIANCE_TO_LUMINANCE: vec3f = vec3f(114974.91644, 71305.954816, 65310.548555);
 const ATMOSPHERE_LUMINANCE_SCALE: f32 = 0.000013207021769386792;
-// Existing 64-byte allocation; diagnostics use previously unused words 9/10.
+// Existing 64-byte allocation; diagnostics use words 9/10/11, word 12 is the
+// surface sky-light scale (sky IBL + GI sky rays; never the visible sky).
 struct PhysicalEnvironmentParameters {
   sun_direction_world: vec3f,
   world_to_unit: f32,
@@ -21,6 +22,7 @@ struct PhysicalEnvironmentParameters {
   diagnostic_mode: u32,
   aerial_disabled: u32,
   solar_disabled: u32,
+  sky_ibl_scale: f32,
 };
 struct AtmosphereScatteringSample { rayleigh: vec3f, mie: vec3f, higher_order: vec3f };
 struct AtmosphereTransport { transmittance: vec3f, inscattering: vec3f };
@@ -163,6 +165,24 @@ fn atmosphere_to_point(camera: vec3f, point: vec3f, sun: vec3f, trans: texture_2
   let higher_radiance = a.higher_order - t * b.higher_order;
   let radiance = ((a.rayleigh - t * b.rayleigh) * atmosphere_rayleigh_phase(nu) + mie * atmosphere_mie_phase(0.8, nu) + higher_radiance) * ATMOSPHERE_SKY_RADIANCE_TO_LUMINANCE * ATMOSPHERE_LUMINANCE_SCALE;
   return AtmosphereTransport(t, radiance);
+}
+// Camera aerial perspective starts at a minimum depth (planet units, km), as
+// UE SkyAtmosphere AerialPerspectiveStartDepth (default 0.1 km). The LUT
+// transport above is a difference of two long-ray integrals (a - T * b); for a
+// segment of a few tens of metres that difference is dominated by LUT
+// interpolation error (blocky bands, horizon step, colour stripes) and it also
+// ignores occlusion, so enclosed spaces received unshadowed sky in-scatter that
+// a high indoor exposure made visible. Nearer than the start depth the air is
+// transparent; the segment from the start depth on fades in over one more start
+// depth so the short-segment error never lands at full weight.
+const ATMOSPHERE_AERIAL_START_DEPTH: f32 = 0.1;
+fn atmosphere_aerial_to_point(camera: vec3f, point: vec3f, sun: vec3f, trans: texture_2d<f32>, scattering: texture_3d<f32>, higher: texture_3d<f32>, s: sampler) -> AtmosphereTransport {
+  let delta = point - camera; let d = length(delta);
+  if (!(d > ATMOSPHERE_AERIAL_START_DEPTH)) { return AtmosphereTransport(vec3f(1.0), vec3f(0.0)); }
+  let start = camera + delta * (ATMOSPHERE_AERIAL_START_DEPTH / d);
+  let segment = atmosphere_to_point(start, point, sun, trans, scattering, higher, s);
+  let fade = saturate((d - ATMOSPHERE_AERIAL_START_DEPTH) / ATMOSPHERE_AERIAL_START_DEPTH);
+  return AtmosphereTransport(mix(vec3f(1.0), segment.transmittance, fade), segment.inscattering * fade);
 }
 `;
 }

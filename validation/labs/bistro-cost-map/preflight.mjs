@@ -33,7 +33,7 @@ try {
   result.commandLine = await cdp
     .send("Browser.getBrowserCommandLine")
     .catch((e) => ({ unavailable: String(e) }));
-  await page.goto("http://127.0.0.1:4183/integrated/bistro-texture-compression/?performanceCapture=1", {
+  await page.goto("http://127.0.0.1:4183/integrated/bistro-texture-compression/?performanceCapture=1&gi=0&renderScale=1", {
     waitUntil: "domcontentloaded",
   });
   for (let i = 0; i < 120; i++) {

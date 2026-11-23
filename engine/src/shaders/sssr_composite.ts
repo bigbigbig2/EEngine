@@ -11,10 +11,13 @@ ${SSSR_INDIRECT_LAYOUT_WGSL}
 @group(1) @binding(4) var identity: texture_2d<u32>;
 @group(1) @binding(5) var<storage, read> work_args: SssrIndirectWork;
 struct Reconstruction {
+  // Confidence-premultiplied hit radiance per lobe and its reconstructed confidence.
   base: vec3f,
   coat: vec3f,
   base_weight: f32,
   coat_weight: f32,
+  base_confidence: f32,
+  coat_confidence: f32,
 }
 fn reconstruct(pixel: vec2u, receiver: SssrReceiver) -> Reconstruction {
   var result: Reconstruction;
@@ -46,11 +49,12 @@ fn reconstruct(pixel: vec2u, receiver: SssrReceiver) -> Reconstruction {
     if (base_guide.w >= 0.0 && dot(normal_base, sssr_normalize(base_guide.xyz)) > 0.9 &&
         abs(receiver.base.w - base_guide.w) < 0.1 && plane_error < max(frame.settings.y * 4.0, abs(position.z) * 0.02)) {
       let sample_value = textureLoad(base_signal, sample_pixel, 0);
-      // Confidence weights color trust, but zero-confidence environment remains
-      // a valid incident signal and must never produce a black hole.
+      // Confidence weights color trust; a zero-confidence (miss) sample carries no
+      // radiance and its baseline share is kept, so it never produces a black hole.
       let weight = weights[tap] * depth_weight * pow(max(dot(normal_base, sssr_normalize(base_guide.xyz)), 0.0), 16.0) *
         exp(-abs(receiver.base.w - base_guide.w) * 20.0) * (0.5 + 0.5 * sample_value.a);
       result.base += sample_value.rgb * weight;
+      result.base_confidence += saturate(sample_value.a) * weight;
       result.base_weight += weight;
     }
     if (frame.physical.z == 2.0 && coat_guide.w >= 0.0 && dot(normal_coat, sssr_normalize(coat_guide.xyz)) > 0.9 &&
@@ -59,11 +63,14 @@ fn reconstruct(pixel: vec2u, receiver: SssrReceiver) -> Reconstruction {
       let weight = weights[tap] * depth_weight * pow(max(dot(normal_coat, sssr_normalize(coat_guide.xyz)), 0.0), 16.0) *
         exp(-abs(receiver.coat.w - coat_guide.w) * 20.0) * (0.5 + 0.5 * sample_value.a);
       result.coat += sample_value.rgb * weight;
+      result.coat_confidence += saturate(sample_value.a) * weight;
       result.coat_weight += weight;
     }
   }
   result.base /= max(result.base_weight, 1e-10);
   result.coat /= max(result.coat_weight, 1e-10);
+  result.base_confidence /= max(result.base_weight, 1e-10);
+  result.coat_confidence /= max(result.coat_weight, 1e-10);
   return result;
 }
 @compute @workgroup_size(8, 8)
@@ -88,9 +95,18 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
     // qualified sample, retain the original HDR exactly rather than subtracting
     // an unmatched baseline or evaluating the material BRDF a second time.
     if ((!base_needed || signal.base_weight > 1e-8) && (!coat_needed || signal.coat_weight > 1e-8)) {
+      // Signals are confidence-premultiplied hits. Replace only the confident
+      // fraction of the Native baseline (which carries GI sky visibility) and keep
+      // the rest; a miss therefore never injects the unoccluded environment.
+      // Baseline is one combined product, so the replaced fraction is the
+      // response-weighted lobe confidence (exact when a single lobe is demanded).
       let replacement = sssr_to2020(receiver.response.xyz * sssr_to709(signal.base) +
         receiver.response.w * sssr_to709(signal.coat));
-      color += frame.settings.w * (replacement - receiver.baseline.xyz);
+      let base_share = select(0.0, sssr_luma(receiver.response.xyz), base_needed);
+      let coat_share = select(0.0, receiver.response.w, coat_needed);
+      let replaced = saturate((base_share * signal.base_confidence + coat_share * signal.coat_confidence) /
+        max(base_share + coat_share, 1e-10));
+      color += frame.settings.w * (replacement - replaced * receiver.baseline.xyz);
     }
   }
   textureStore(output_radiance, pixel, vec4f(color, hdr.a));

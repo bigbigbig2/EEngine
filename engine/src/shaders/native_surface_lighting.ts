@@ -9,7 +9,7 @@ export interface NativeSurfacePhysicalSunProvider {
 
 export function nativeSurfacePhysicalSunLayoutEntries(): GPUBindGroupLayoutEntry[] {
   return [
-    { binding: 12, visibility: GPUShaderStage.COMPUTE, buffer: { type: "uniform", minBindingSize: 48 } },
+    { binding: 12, visibility: GPUShaderStage.COMPUTE, buffer: { type: "uniform", minBindingSize: 64 } },
   ];
 }
 

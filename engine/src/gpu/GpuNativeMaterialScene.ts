@@ -1189,7 +1189,10 @@ export class GpuNativeMaterialScene {
         vsmFilter: this.vsmFilter,
         ambientOcclusion: bootstrap ? "off" : this.ambientOcclusion,
         physicalSun: this.physicalSun && !this.materialProfiles[index]!.unlit,
-        costSlice: this.graphics.diagnosticExperiment.nativeCostSlice
+        costSlice: this.graphics.diagnosticExperiment.nativeCostSlice,
+        ...(this.graphics.diagnosticExperiment.nativeVtProbe
+          ? { vtProbe: this.graphics.diagnosticExperiment.nativeVtProbe }
+          : {})
       };
       let variants = descriptors.get(source.program.key);
       if (!variants) {

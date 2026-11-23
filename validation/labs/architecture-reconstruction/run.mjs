@@ -58,7 +58,9 @@ const sweepWarmup = Number(option("sweep-warmup", "0"));
 if (!Number.isSafeInteger(sweepWarmup) || sweepWarmup < 0 || (sweepWarmup && motion !== "sweep")) {
   throw Error("Sweep warmup requires a nonnegative frame count and sweep motion");
 }
-// Example GI query (`?gi=`): "" keeps the example default, "0" off, "1" performance, "quality" comparison.
+// Example GI query (`?gi=`): "0" off, "1" performance, "quality" comparison. Without --gi the
+// Bistro baseline stays GI off (`gi=0`; the example itself now defaults to GI on), other
+// scenes keep their example default.
 const gi = option("gi", "");
 // --host: attach to the resident lab host (validation/labs/host/host.mjs) instead of a
 // cold Vite + Chrome start. GPU pass timings are unaffected; load-time metrics are
@@ -94,7 +96,7 @@ const raw = { schemaVersion: 1, harness: await harnessIdentity(), started: new D
   policy: { frames, warmup, repeats, viewport: [1920, 1080], dpr: 1,
     configuration: "existing effect/SSE/asset defaults; camera follows explicit motion policy",
     cache: "isolated fresh Chrome profile; OS/HTTP/driver cache not cleared",
-    motion, sweepWarmup, normalThenTimestamp: !geometryReplay && motion !== "round-trip", traceVtCopies, vsmHeaders, traceShadowPages, vsmRepaint, geometryReplay, vtPools, gi: gi || "example-default" },
+    motion, sweepWarmup, normalThenTimestamp: !geometryReplay && motion !== "round-trip", traceVtCopies, vsmHeaders, traceShadowPages, vsmRepaint, geometryReplay, vtPools, gi: gi || (scene === "bistro" ? "0 (baseline default)" : "example-default") },
   source: { head: git("rev-parse", "HEAD").trim(), branch: git("branch", "--show-current").trim(),
     status: git("status", "--porcelain=v1", "--untracked-files=all"), remote: git("remote", "-v"),
     tracking: git("rev-list", "--left-right", "--count", "HEAD...origin/master"),
@@ -142,7 +144,8 @@ try {
         fs: { allow: [root] } } });
     await server.listen();
     chrome = await launchChrome({ chromium, executablePath: option("chrome", "C:/Program Files/Google/Chrome/Application/chrome.exe"),
-      headless: true, extraArgs: ["--force-device-scale-factor=1"] });
+      // Unquantised GPU timestamps (docs/performance/README.md, "Chrome 时间戳量化").
+      headless: true, extraArgs: ["--force-device-scale-factor=1", "--enable-webgpu-developer-features"] });
   }
   const page = chrome.page;
   if (traceVtCopies) {
@@ -288,7 +291,9 @@ try {
     }
     const releaseResponse = page.waitForResponse((response) => new URL(response.url()).pathname === spec.route);
     void releaseResponse.catch(() => {});
-    await page.goto(`${origin}/integrated/${spec.folder}/?performanceCapture=1${gi ? `&gi=${gi}` : ""}`, { waitUntil: "domcontentloaded" });
+    // renderScale=1: Sponza and Bistro default to 0.75 + FSR3 interactively; baselines stay native.
+    const giQuery = gi || (scene === "bistro" ? "0" : "");
+    await page.goto(`${origin}/integrated/${spec.folder}/?performanceCapture=1&renderScale=1${giQuery ? `&gi=${giQuery}` : ""}`, { waitUntil: "domcontentloaded" });
     const served = await releaseResponse;
     if (!served.ok() || sha(await served.body()) !== sha(manifest)) {
       throw Error(`Browser scene manifest does not match ${spec.release}`);

@@ -59,7 +59,15 @@ export const RenderDebugView = {
   Reactive: "reactive",
   IndirectDiffuse: "indirect-diffuse",
   IndirectSpecular: "indirect-specular",
-  LinearHdr: "linear-hdr"
+  LinearHdr: "linear-hdr",
+  GiDiffuse: "gi-diffuse",
+  GiValidity: "gi-validity",
+  GiSkyVisibility: "gi-sky-visibility",
+  GiIndirectUsed: "gi-indirect-used",
+  GiSkyIblDiffuse: "gi-sky-ibl-diffuse",
+  GiHistoryReject: "gi-history-reject",
+  GiCachedRays: "gi-cached-rays",
+  GiProbeConfidence: "gi-probe-confidence"
 } as const;
 
 export type RenderDebugView = (typeof RenderDebugView)[keyof typeof RenderDebugView];
@@ -290,7 +298,27 @@ export const RENDER_DEBUG_VIEW_OPTIONS: readonly RenderDebugViewStatus[] = [
     "Linear HDR",
     "supported",
     "显示 tonemap/exposure 前 working-linear scene color"
-  )
+  ),
+  // GI (scheme S) diagnostics, evaluated inside Native Surface's real
+  // native_environment: same upsampled D, sky visibility and fallback choice.
+  // Radiance views: GPU exposure x Reinhard x gamma 2.2, unit = incident
+  // radiance (E / pi), no albedo, so GI and IBL are directly comparable.
+  descriptor(RenderDebugView.GiDiffuse, "GI · 漫反射 D（无效=紫）", "supported",
+    "上采样后的 GI 漫反射入射辐亮度 E/π（不含反照率）；紫色为 GI 无效、会退回天空 IBL 的像素"),
+  descriptor(RenderDebugView.GiValidity, "GI · 有效性（绿=GI，红=退回 IBL）", "supported",
+    "绿：漫反射使用 GI；红：GI 无效，硬切回无遮挡天空 IBL（GI 关闭时全红）"),
+  descriptor(RenderDebugView.GiSkyVisibility, "GI · 天空可见度", "supported",
+    "屏幕 probe 余弦加权天空可见度（镜面遮蔽用）；无估计时为 1（白）"),
+  descriptor(RenderDebugView.GiIndirectUsed, "GI · 实际使用的间接漫反射", "supported",
+    "最终着色实际采用的间接漫反射入射：GI 有效取 GI，否则取天空 IBL × XeGTAO；不含反照率"),
+  descriptor(RenderDebugView.GiSkyIblDiffuse, "GI · 天空 IBL 漫反射（对照）", "supported",
+    "无几何遮挡的天空 IBL 漫反射入射 × XeGTAO，与 GI · 漫反射 D 同单位，用来对比两套天空光"),
+  descriptor(RenderDebugView.GiHistoryReject, "GI · 历史拒绝", "supported",
+    "GI 屏幕 probe 本帧历史被拒绝的程度（红=重启），亦作为 TAA reactive 的来源"),
+  descriptor(RenderDebugView.GiCachedRays, "GI · 读 brick 缓存的射线", "supported",
+    "红：最近 probe 的射线有多少因步数用完而读了世界 brick 辐射度缓存（1/3 即全红）"),
+  descriptor(RenderDebugView.GiProbeConfidence, "GI · probe 置信度", "supported",
+    "绿：probe 已累积满历史；橙到红：相机移动后刚重新开始的 probe（噪声大）")
 ] as const;
 
 const STATUS_BY_VIEW = new Map(RENDER_DEBUG_VIEW_OPTIONS.map((entry) => [entry.view, entry]));

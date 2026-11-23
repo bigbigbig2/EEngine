@@ -48,6 +48,16 @@ const entries = [
       "GI effect layer 1: sun bounce energy and colour (red-wall bleeding, shadowed gallery under a blue sky) in sun-only / sky-only / both cases against an RGB CPU path tracer; fails on energy, chroma or additivity errors."
   }),
   Object.freeze({
+    name: "gi-arcade",
+    file: "engine/tests/oracle/gi-arcade-gpu.mjs",
+    entry: "runGiArcadeGpu",
+    requiredLimits: { maxStorageBuffersPerShaderStage: 16 },
+    allowPrefixes: ["engine/src/render/assets/", "engine/src/assets/web-cook/wasm/vendor/", ".local/extreme-web-asset/"],
+    timeoutMs: 1_200_000,
+    description:
+      "GI effect: Sponza-like arcade behind a colonnade facing a sunlit courtyard; static D energy in the shadowed arcade vs an RGB CPU path tracer (sun, sun + sky) and the D brightness on arrival after walking vs the same pose settled."
+  }),
+  Object.freeze({
     name: "gi-screen-equivalence",
     file: "engine/tests/oracle/gi-screen-equivalence-gpu.mjs",
     entry: "runGiScreenEquivalenceGpu",
@@ -125,7 +135,7 @@ const entries = [
     allowPrefixes: ["engine/src/assets/web-cook/wasm/vendor/"],
     timeoutMs: 180000,
     description:
-      "GI world build from a real VG Product: CPU SAT coverage, distance lower bound, native material/MASK projection, VT retry, capacity refusal, abort and accounting."
+      "GI world build from a real VG Product through the persistent residency: CPU SAT coverage, distance lower bound, native material/MASK projection, soft-dirty reuse, VT retry, window-move slot release, capacity refusal, abort and accounting."
   }),
   Object.freeze({
     name: "gi-v3-world",
@@ -135,7 +145,7 @@ const entries = [
     allowPrefixes: ["engine/src/assets/web-cook/wasm/vendor/"],
     timeoutMs: 180000,
     description:
-      "GI M1 directory transactions plus GiWorld: real Product coverage, capacity rejection, cold build backlog, seal, lighting, abort/retry and device loss."
+      "GI world V4 stage 1 on a real Product: source generations (initial, delayed cut, re-pin after seal, coarse window), persistent residency (scroll of one n² slice, blocked / empty rows, bounded batches, stable world encodes nothing), frame / preparation aborts, lighting owner, device loss and accounting."
   }),
   Object.freeze({
     name: "m2-surface-directional-vt",

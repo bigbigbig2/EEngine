@@ -96,10 +96,12 @@ fn audit(@builtin(global_invocation_id) id: vec3u) {
     const screen = gi ? [...gi.views.values()][0]?.screen : null;
     if (!screen) throw new Error("GI screen owner not live");
     const { probeColumns, probeRows } = screen.capacity;
-    const f = new Float32Array(await readBuffer(device, screen.diagnosticResources.probes, probeColumns * probeRows * 176));
+    // W8: two raw grids written in turn; the latest is screen.rawGridRegion.
+    const f = new Float32Array(await readBuffer(device, screen.diagnosticResources.probes, 2 * probeColumns * probeRows * 176));
+    const rawBase = screen.rawGridRegion * probeColumns * probeRows * 44;
     const rows = [];
     for (let k = 0; k < probeColumns * probeRows; k++) {
-      const o = k * 44;
+      const o = rawBase + k * 44;
       if (!(f[o + 39] > 0)) continue;
       const n = [f[o + 40], f[o + 41], f[o + 42]];
       const [x, y, z] = n;
@@ -142,7 +144,8 @@ fn audit(@builtin(global_invocation_id) id: vec3u) {
         if (status === null) continue;
         const kind = status & 255;
         if (kind === STORE.lookupStatus.empty) return { state: "empty", h, level };
-        if (kind === STORE.lookupStatus.unknown) return { state: "unknown", h, level };
+        // GI world V4: a pending brick is answered one level coarser (empty on the last).
+        if (kind === STORE.lookupStatus.pending) { if (level + 1 < settings.levels) continue; return { state: "empty", h, level }; }
         if (kind !== STORE.lookupStatus.surface) continue;
         const c = q.map((v, a) => Math.min(7, Math.max(0, Math.floor(v / h - key[a] * 8))));
         const cell = c[0] + 8 * c[1] + 64 * c[2];
@@ -156,8 +159,21 @@ fn audit(@builtin(global_invocation_id) id: vec3u) {
         while (x) { x &= x - 1; rank++; }
         const chunk = bricks[base + STORE.slot.chunks + (rank >> 6)];
         const voxel = chunk * STORE.chunkVoxels + (rank & 63);
-        const coverage = voxels ? (voxels[voxel * capacity.voxelWords + STORE.voxel.material] >>> 24) / 255 : 1;
-        return { state: "blocked", h, level, coverage };
+        const at = voxel * capacity.voxelWords;
+        const coverage = (voxels[at + STORE.voxel.material] >>> 24) / 255;
+        // GI world V4 stage 2: a planar voxel blocks only where the ray crosses its plane.
+        const shape = voxels[at + STORE.voxel.shape];
+        let plane = null;
+        if (shape & STORE.shape.planar) {
+          const word = voxels[at + STORE.voxel.normal];
+          const px = ((word & 32767) / 32767) * 2 - 1, py = (((word >>> 15) & 32767) / 32767) * 2 - 1;
+          let nrm = [px, py, 1 - Math.abs(px) - Math.abs(py)];
+          if (nrm[2] < 0) nrm = [(1 - Math.abs(py)) * (px >= 0 ? 1 : -1), (1 - Math.abs(px)) * (py >= 0 ? 1 : -1), nrm[2]];
+          const length = Math.hypot(...nrm);
+          const centre = key.map((k, a) => (k * 8 + c[a] + 0.5) * h);
+          plane = { normal: nrm.map((v) => v / length), centre, offset: (shape & 255) / 127.5 - 1 };
+        }
+        return { state: "blocked", h, level, coverage, voxel, plane };
       }
       return { state: "outside", h: settings.baseVoxelSize * 2 ** (settings.levels - 1), level: settings.levels };
     };
@@ -165,13 +181,35 @@ fn audit(@builtin(global_invocation_id) id: vec3u) {
     const list = pairs ?? points.flatMap((p) => directions.map((d) => [p, d]));
     for (const [p, d] of list) {
       {
+        // Same blocking rule as gi_world_trace (V4 stage 2): planar voxels block where the
+        // sampled path crosses their plane (sign change, or within the plane thickness on
+        // entry); every candidate blocks with its coverage probability (hash per ray and
+        // voxel, the CPU stepper's own random stream).
         let t = 0, result = { state: "sky", t: maxDistance };
+        let previous = null;
+        const ray = out.length;
         while (t < maxDistance) {
           const q = p.map((v, a) => v + d[a] * t);
           const r = probe(q);
-          if (r.state === "blocked") { result = { state: "blocked", t: +t.toFixed(2), at: q.map((v) => +v.toFixed(2)), level: r.level, coverage: r.coverage }; break; }
+          let candidate = false;
+          if (r.state === "blocked") {
+            if (!r.plane) {
+              candidate = true;
+            } else {
+              const side = (r.plane.normal[0] * (q[0] - r.plane.centre[0]) + r.plane.normal[1] * (q[1] - r.plane.centre[1]) +
+                r.plane.normal[2] * (q[2] - r.plane.centre[2])) / r.h - r.plane.offset;
+              candidate = previous?.voxel === r.voxel ? Math.sign(side) !== Math.sign(previous.side) : Math.abs(side) <= 0.13;
+              previous = { voxel: r.voxel, side };
+            }
+            if (candidate) {
+              const hash = Math.imul((ray + 1) * 2654435761 ^ (r.voxel + 1) * 40503, 2246822519) >>> 0;
+              candidate = r.coverage >= 0.999 || (hash / 4294967296) < r.coverage;
+            }
+          } else {
+            previous = null;
+          }
+          if (candidate) { result = { state: "blocked", t: +t.toFixed(2), at: q.map((v) => +v.toFixed(2)), level: r.level, coverage: r.coverage }; break; }
           if (r.state === "outside") { result = { state: "outside", t: +t.toFixed(2), level: r.level }; break; }
-          if (r.state === "unknown") { result = { state: "unknown", t: +t.toFixed(2), level: r.level }; break; }
           t += r.h * 0.25;
         }
         out.push({ p, d, ...result });
@@ -242,7 +280,7 @@ fn audit(@builtin(global_invocation_id) id: vec3u) {
       meshHitRays: meshHit.length,
       earlyBlockFraction: meshHit.length ? early.length / meshHit.length : null,
       missedFraction: meshHit.length ? missed.length / meshHit.length : null,
-      outsideOrUnknown: results.filter((r) => r.state === "outside" || r.state === "unknown").length,
+      outside: results.filter((r) => r.state === "outside").length,
       falseBlockCoverage: histogram(falseBlock, (r) => r.coverage, 0.25),
       examples: falseBlock.filter((_, i) => i % Math.max(1, Math.floor(falseBlock.length / 16)) === 0).slice(0, 16)
         .map((r) => ({ t: r.t, level: r.level, at: r.at, coverage: r.coverage, dir: r.dir.map((x) => +x.toFixed(2)) })),
@@ -259,21 +297,23 @@ fn audit(@builtin(global_invocation_id) id: vec3u) {
     if (!screen) throw new Error("GI screen owner not live");
     const cap = screen.capacity;
     const P = cap.probeColumns * cap.probeRows;
-    const f = new Float32Array(await readBuffer(device, screen.diagnosticResources.probes, P * 176));
+    // W8: two raw grids written in turn; the latest is screen.rawGridRegion.
+    const f = new Float32Array(await readBuffer(device, screen.diagnosticResources.probes, 2 * P * 176)).subarray(screen.rawGridRegion * P * 44);
     const rays = new Float32Array(await readBuffer(device, screen.diagnosticResources.rays));
     let latest = -1;
     for (let k = 0; k < P; k++) if (f[k * 44 + 39] > 0) latest = Math.max(latest, f[k * 44 + 43]);
     const phase = [latest & 1, (latest >> 1) & 1];
     // Drawn rays (direction, -weight) of the traced probes follow their per-ray results.
-    const drawnOffset = cap.raysPerFrame;
+    const drawnOffset = screen.tracedRays;
     const h = owner().world.world.capacity.settings.baseVoxelSize;
     const picked = [];
     for (let k = 0; k < P && picked.length < 100000; k++) {
       const o = k * 44;
       if (!(f[o + 39] > 0) || f[o + 43] !== latest || f[o + 41] < minUp) continue;
       const tx = k % cap.probeColumns, ty = Math.floor(k / cap.probeColumns);
-      if ((tx - phase[0]) % 2 || (ty - phase[1]) % 2) continue;
-      const slot = ((ty - phase[1]) / 2) * cap.activeColumns + (tx - phase[0]) / 2;
+      // W7: interleave order and batches follow GiScreen (tracedSlot mirrors the shader).
+      const slot = screen.tracedSlot(tx, ty, latest);
+      if (slot < 0) continue;
       // Since W6 S4b the rays are importance sampled: rays[count + i].w holds -1/(36 pdf)
       // (1 for the uniform strata). Classes are summed with that weight so the fractions
       // keep the uniform hemisphere measure of the CPU march.

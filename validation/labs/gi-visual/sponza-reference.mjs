@@ -288,6 +288,18 @@ function worker() {
     const x = r * Math.cos(phi), y = r * Math.sin(phi), z = Math.sqrt(Math.max(0, 1 - u1));
     return [t[0] * x + bt[0] * y + n[0] * z, t[1] * x + bt[1] * y + n[1] * z, t[2] * x + bt[2] * y + n[2] * z];
   };
+  // --rays (GI world V4 M5): first-hit visibility of given rays (origin, direction),
+  // MASK triangles passing with 1 - coverage like the paths above.
+  if (workerData.rayList) {
+    const r = workerData.rayList, h = workerData.hits;
+    state = (0x2545f491 ^ workerData.rayFirst) >>> 0 || 1;
+    for (let i = workerData.rayFirst; i < workerData.rayEnd; i++) {
+      const o = i * 6;
+      h[i] = trace(r[o], r[o + 1], r[o + 2], r[o + 3], r[o + 4], r[o + 5], 1e3, true) ? 1 : 0;
+    }
+    parentPort.postMessage(0);
+    return;
+  }
   const results = [];
   for (const job of jobs) {
     state = (seedBase + job.id * 2654435761) >>> 0 || 1;
@@ -373,6 +385,29 @@ async function main() {
     if (m.texture) { matData.set(m.texture, offset); offset += m.texture.length; }
     return meta;
   });
+  // --rays=<file> (GI world V4 M5): Float32 (origin xyz, direction xyz) per ray; writes
+  // <file>.hits, one byte per ray (1 = blocked by the source mesh within 1 km).
+  const raysPath = option("rays", "");
+  if (raysPath) {
+    const bytes = await readFile(raysPath);
+    const input = new Float32Array(bytes.buffer, bytes.byteOffset, bytes.byteLength / 4);
+    const rayList = shared(Float32Array, input.length); rayList.set(input);
+    const count = input.length / 6;
+    const hits = shared(Uint8Array, count);
+    const workers = Math.max(1, Math.min(16, os.cpus().length - 1));
+    const started = Date.now();
+    await Promise.all(Array.from({ length: workers }, (_, w) => new Promise((ok, fail) => {
+      const first = Math.floor((count * w) / workers), end = Math.floor((count * (w + 1)) / workers);
+      const wk = new Worker(new URL(import.meta.url), { workerData: { tri, uv: uvs, mat, bounds, info, matData, matMeta,
+        sky: new Float32Array(3), thetaBins: 1, phiBins: 1, sunE: [0, 0, 0], sunDir: [0, 1, 0], jobs: [], paths: 0, bounces: 0,
+        seedBase: 1, rayList, hits, rayFirst: first, rayEnd: end } });
+      wk.on("message", ok); wk.on("error", fail);
+    })));
+    const { writeFile: write } = await import("node:fs/promises");
+    await write(raysPath + ".hits", Buffer.from(Uint8Array.from(hits)));
+    console.log(JSON.stringify({ stage: "rays", count, blocked: hits.reduce((a, b) => a + b, 0), ms: Date.now() - started }));
+    return;
+  }
   const engine = JSON.parse(await readFile(resolve(cache, "engine.json"), "utf8"));
   const { existsSync } = await import("node:fs");
   const split = existsSync(resolve(cache, "engine-split.json"))

@@ -1,7 +1,7 @@
 // GI closure session (docs/VALIDATION.md §4): one Sponza page load, every W6 metric.
 //
 //   node validation/labs/gi-visual/closure.mjs [--label=NAME] [--baseline=<closure run dir>]
-//        [--port=4197] [--chrome=<chrome.exe>]
+//        [--port=4197] [--chrome=<chrome.exe>] [--headed] [--any-adapter]
 //
 // Order inside the single load (camera motion rebuilds the GI world, so it is last):
 //   1 static GPU timing window at the arcade pose (128 frames, per-pass scopes)
@@ -12,7 +12,11 @@
 //   4 warm-up: both camera paths once without measuring, so the GI world and the VSM
 //     pages along them exist; then static D temporal CV (64 frames) after D has
 //     converged at the arcade pose, measured twice to expose the session's own noise
-//   5 dolly and pan D flicker (150 frames each, also twice), runtime GI toggle
+//   5 dolly and pan D flicker (150 frames each, also twice)
+//   6 real-time walks (arcade 1.4 m/s, atrium 3 m/s, 10 s each, W8 P0): produced frames
+//     per second and long frames (> 2.5 vsync periods, i.e. stalls of 3+ vsyncs) while
+//     frames run at their own pace, plus the GI directory rebuilds meanwhile; then the
+//     runtime GI toggle
 // Verdicts: "regression" compares with the baseline (the previous closure, or the W6
 // S1 gate when none is given) and decides the exit code; "progress" reports the W6
 // completion targets and never fails the run.
@@ -49,6 +53,7 @@ const MOTION = {
   pan: { position: [-9, 5, 3.5], target: [5, 2, 0], yaw: 0.45 }
 };
 const REF = { settle: 96, step: 304 };
+const WALK = { names: ["arcade", "atrium"], seconds: 10, settle: 90 };
 // W6 completion targets (docs/workstreams/gi-w6.md "目标与验收").
 const TARGETS = { giMs: 4.5, frameP95Ms: 22, refLow: 0.8, refHigh: 1.25, splitLow: 0.6, splitHigh: 1.6,
   skyVoxelMesh: 0.8, probeVoxelLow: 0.8, probeVoxelHigh: 1.25, staticCv: 0.05, flickerStage: 0.06, flickerFinal: 0.02 };
@@ -83,7 +88,7 @@ try {
   summary.baselineUsed = baseline.label ?? option("baseline", "");
 
   // ------------------------------------------------------------ load (the only one)
-  lab = await openLab({ folder: "sponza", port, chrome: option("chrome", "C:/Program Files/Google/Chrome/Application/chrome.exe") });
+  lab = await openLab({ folder: "sponza", port, chrome: option("chrome", "C:/Program Files/Google/Chrome/Application/chrome.exe"), headed: args.includes("--headed") });
   const page = lab.page;
   await page.setViewportSize({ width: 1920, height: 1080 });
   const pageErrors = [];
@@ -94,7 +99,7 @@ try {
       log("console-error", { text: message.text().slice(0, 600) });
     }
   });
-  await page.goto(`${lab.origin}/integrated/sponza/?performanceCapture=1`, { waitUntil: "domcontentloaded", timeout: 180000 });
+  await page.goto(`${lab.origin}/integrated/sponza/?performanceCapture=1&renderScale=1`, { waitUntil: "domcontentloaded", timeout: 180000 });
   const loadStarted = Date.now();
   for (;;) {
     const state = await page.evaluate(() => ({ report: window.sponzaDemo?.report?.() ?? null, devtools: !!window.rendererDevTools }));
@@ -106,6 +111,18 @@ try {
   const fs = (path) => `/@fs/${root.replaceAll("\\", "/")}/${path}`;
   const installed = await page.evaluate(async (u) => (await import(u)).install(), fs("validation/labs/gi-visual/page.mjs"));
   if (installed.gi?.enabled !== true) throw new Error(`example GI is ${installed.gi?.enabled}, expected true`);
+  // The adapter the page actually got. On hybrid laptops Chrome can hand WebGPU the
+  // integrated GPU (lab-host passes --force-high-performance-gpu); every number of
+  // this session would then describe the wrong GPU. --any-adapter skips the check.
+  const adapter = await page.evaluate(() => {
+    const info = window.rendererDevTools.inspectRenderer().device.adapterInfo ?? {};
+    return { vendor: info.vendor ?? "", architecture: info.architecture ?? "", description: info.description ?? "" };
+  });
+  summary.adapter = adapter;
+  log("adapter", adapter);
+  if (!args.includes("--any-adapter") && !/nvidia|amd|radeon/i.test(`${adapter.vendor} ${adapter.description}`)) {
+    throw new Error(`WebGPU adapter is not a discrete GPU: ${JSON.stringify(adapter)} (pass --any-adapter to measure it anyway)`);
+  }
   await page.evaluate(() => window.giVisual.takeOver());
   await page.addStyleTag({ content: "body * { visibility: hidden !important; } #viewport { visibility: visible !important; }" });
   await page.evaluate(async (urls) => {
@@ -247,7 +264,7 @@ try {
     const flicker = [], reprojected = [];
     // Flicker source split summed over the path (W6 flicker analysis, informational).
     const source = { edge: [0, 0], interior: [0, 0], near: [0, 0], far: [0, 0], brighter: 0, darker: 0 };
-    let maxUnknown = 0, surface = 1;
+    let maxPending = 0, surface = 1;
     for (let i = 0; i < MOTION.frames; i++) {
       const [p, q] = pathPose(kind, i);
       await gv("pose", p, q, false);
@@ -261,7 +278,7 @@ try {
         source.brighter += r.detail.brighter;
         source.darker += r.detail.darker;
       }
-      maxUnknown = Math.max(maxUnknown, frame.world?.lookup?.unknown ?? 0);
+      maxPending = Math.max(maxPending, frame.world?.lookup?.pending ?? 0);
       surface = Math.max(surface, frame.world?.lookup?.surface ?? 0);
     }
     return measure ? { flickerP95: percentile(flicker, 0.95), flickerMean: flicker.reduce((a, b) => a + b, 0) / Math.max(1, flicker.length),
@@ -274,7 +291,7 @@ try {
           edgeShareOfFlicker: +(source.edge[1] / Math.max(1, all)).toFixed(4),
           brighterShare: +(source.brighter / Math.max(1, source.brighter + source.darker)).toFixed(4) };
       })(),
-      unknownBrickFraction: maxUnknown / surface } : null;
+      pendingBrickFraction: maxPending / surface } : null;
   };
   const warmStarted = Date.now();
   for (const kind of ["dolly", "pan"]) await runPath(kind, false);
@@ -297,6 +314,17 @@ try {
     log("stability", entry);
     await save();
   }
+  // ------------------------------------------------------------ 6 real-time walks
+  const walkStarted = Date.now();
+  summary.metrics.walk = {};
+  for (const name of WALK.names) {
+    await closure("walkPose", name);
+    await gv("settle", { frames: WALK.settle });
+    summary.metrics.walk[name] = await closure("walk", name, WALK.seconds);
+    log("walk", summary.metrics.walk[name]);
+  }
+  summary.steps.walk = { ms: Date.now() - walkStarted };
+  await save();
   let toggle = { ok: true, error: null };
   try {
     await gv("setGi", false);
@@ -350,6 +378,16 @@ try {
   const flickerLimit = baseline.flickerP95 * 1.1 + 0.005 + stability.spread.flickerP95;
   regression("flicker p95 max(dolly, pan), mean of repeats", stability.flickerP95, `<= ${flickerLimit.toFixed(3)} (incl. session spread)`,
     stability.flickerP95 <= flickerLimit);
+  for (const [name, w] of Object.entries(summary.metrics.walk)) {
+    const b = baseline.walk?.[name];
+    if (b) {
+      // Long frames are counts of discrete stalls: one extra per 10 s is session noise.
+      regression(`walk ${name}: long frames / 10 s`, w.longPer10s, `<= ${(b.longPer10s + 1).toFixed(1)}`, w.longPer10s <= b.longPer10s + 1);
+      regression(`walk ${name}: produced FPS`, w.producedFps, `>= ${(b.producedFps * 0.95).toFixed(1)}`, w.producedFps >= b.producedFps * 0.95);
+    }
+    progress(`walk ${name}: long frames / 10 s (> 2.5 vsync)`, w.longPer10s, "<= 1", w.longPer10s <= 1);
+    progress(`walk ${name}: produced FPS`, w.producedFps, ">= 60", w.producedFps >= 60);
+  }
   regression("runtime GI toggle", toggle.ok ? "ok" : toggle.error, "ok", toggle.ok);
   regression("page errors", pageErrors.length, "0", pageErrors.length === 0);
   progress("Sponza GI P50 (ms)", perf.giMs, `<= ${TARGETS.giMs}`, perf.giMs <= TARGETS.giMs);
@@ -368,7 +406,8 @@ try {
   summary.baseline = { label: runId, giMs: perf.giMs, frameP95Ms: perf.frameP95Ms,
     reference: Object.fromEntries(Object.entries(summary.metrics.reference).map(([k, v]) => [k, v.ratio])),
     sky: { voxelMesh: summary.metrics.sky.voxelMesh, probeOverVoxel: summary.metrics.sky.probeOverVoxel },
-    staticCv: stability.staticCv, flickerP95: stability.flickerP95, reprojectedP95: stability.reprojectedP95 };
+    staticCv: stability.staticCv, flickerP95: stability.flickerP95, reprojectedP95: stability.reprojectedP95,
+    walk: Object.fromEntries(Object.entries(summary.metrics.walk).map(([k, w]) => [k, { producedFps: w.producedFps, longPer10s: w.longPer10s }])) };
   summary.passed = summary.regression.every((c) => c.pass);
   summary.totalMs = Date.now() - t0;
   await save();

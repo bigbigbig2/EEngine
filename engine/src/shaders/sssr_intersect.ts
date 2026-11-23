@@ -306,7 +306,7 @@ fn main(@builtin(workgroup_id) group: vec3u, @builtin(num_workgroups) groups: ve
           ? `let delta=(endpoint.xyz/endpoint.w-start)*(cloud_parameters.control.w*1000.0);
       let transport=sssr_media_segment(cloud_planet(start,cloud_parameters),normalize(delta),length(delta));
       hit_radiance=transport.luminance*current_exposure[0]+transport.transmittance*hit_radiance;`
-          : `let transport = atmosphere_to_point(
+          : `let transport = atmosphere_aerial_to_point(
         atmosphere_world_to_planet(start, atmosphere.world_to_unit),
         atmosphere_world_to_planet(endpoint.xyz / endpoint.w, atmosphere.world_to_unit),
         normalize(atmosphere.sun_direction_world), air_transmittance, air_scattering, air_higher, air_sampler);
@@ -318,17 +318,13 @@ fn main(@builtin(workgroup_id) group: vec3u, @builtin(num_workgroups) groups: ve
     }
 
   }
-  var environment_radiance = sample_native_environment_atlas_mip(environment, environment_sampler, world_direction, 0u) * current_exposure[0];
-  ${
-    clouds
-      ? `if confidence < 1.0 && fog_enabled() {
-    let start = (frame.inv_view * vec4f(view_origin, 1.0)).xyz;
-    let optical = sssr_media_segment(cloud_planet(start, cloud_parameters), world_direction, fog_header().height.z * 2.0);
-    environment_radiance = optical.luminance * current_exposure[0] + optical.transmittance * environment_radiance;
-  }`
-      : ""
-  }
-  let radiance = mix(environment_radiance, hit_radiance, confidence);
+  // Confidence-premultiplied hit signal (alpha = confidence). A miss contributes
+  // nothing: composite keeps the Native baseline for the unconfident fraction,
+  // which already carries GI sky visibility and IBL occlusion. Substituting the
+  // unoccluded environment atlas for misses leaked full sky into enclosed spaces
+  // (Sponza arcade: white speckles, mirror-like floor, crushed walls). The
+  // environment/fog bindings stay declared; the explicit layout keeps them bound.
+  let radiance = hit_radiance * confidence;
   sssr_store_ray(pixel, radiance, distance, confidence);
 }
 `;

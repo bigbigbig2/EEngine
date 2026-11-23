@@ -1,3 +1,4 @@
+import { NATIVE_BC_ENCODER_PATH } from "./native-tool-paths.mjs";
 import { createHash } from "node:crypto";
 import { spawn, spawnSync } from "node:child_process";
 import { existsSync } from "node:fs";
@@ -12,9 +13,7 @@ const engineDir = dirname(toolsDir);
 const repoRoot = dirname(engineDir);
 const coreDir = join(toolsDir, "asset-core");
 const bc7encRoot = join(repoRoot, ".local", "sources", "bc7enc_rdo");
-const output = process.env.EENGINE_NATIVE_BC_ENCODER_OUTPUT
-  ? resolve(process.env.EENGINE_NATIVE_BC_ENCODER_OUTPUT)
-  : join(repoRoot, ".local", "bin", "eengine-bc-encoder.exe");
+const output = NATIVE_BC_ENCODER_PATH;
 
 const hash = (bytes) => createHash("sha256").update(bytes).digest("hex");
 

@@ -26,7 +26,9 @@ import { COLONNADE_BOXES, ROOM_POSE, ROOM_SUN, ROOM_SKY } from "./fixtures/gi-sc
  * The static window also reports the per-texel temporal CV of D luminance and the
  * mean D luminance (an energy check when the sampling changes).
  * The values are relative: they compare two versions of the screen code on the
- * same scene; absolute effect is judged in the Sponza closure.
+ * same scene; absolute effect is judged in the Sponza closure. historyReset counts
+ * probes left at one trace, so with the W7 probe prior it is the share of probes
+ * with neither a history nor a prior.
  */
 
 const WIDTH = 1920;
@@ -110,12 +112,14 @@ export async function runGiScreenMotionGpu() {
 
     /** Probes traced on the last frame: the highest trace serial in the raw grid. */
     const traced = async () => {
-      const f = await readFloats(device, screen.diagnosticResources.probes, probeCount * PROBE_FLOATS * 4);
+      // W8: two raw grids written in turn; the latest is screen.rawGridRegion.
+      const f = await readFloats(device, screen.diagnosticResources.probes, 2 * probeCount * PROBE_FLOATS * 4);
+      const base = screen.rawGridRegion * probeCount * PROBE_FLOATS;
       let latest = -1;
-      for (let k = 0; k < probeCount; k++) if (f[k * PROBE_FLOATS + 39] > 0) latest = Math.max(latest, f[k * PROBE_FLOATS + 43]);
+      for (let k = 0; k < probeCount; k++) if (f[base + k * PROBE_FLOATS + 39] > 0) latest = Math.max(latest, f[base + k * PROBE_FLOATS + 43]);
       let count = 0, reset = 0;
       for (let k = 0; k < probeCount; k++) {
-        const o = k * PROBE_FLOATS;
+        const o = base + k * PROBE_FLOATS;
         if (!(f[o + 39] > 0) || f[o + 43] !== latest) continue;
         count++;
         if (f[o + 3] <= 1) reset++;

@@ -49,6 +49,18 @@ function scopeTime(frame, id) {
   return timings.reduce((sum, timing) => sum + timing.durationMs, 0);
 }
 
+// Real-time walks (closure step 6, W8 P0): pose from wall time t (s), no head bob.
+const deg = Math.PI / 180;
+const look = (p, yaw, pitch) => [p, [p[0] + Math.cos(yaw) * Math.cos(pitch), p[1] + Math.sin(pitch), p[2] + Math.sin(yaw) * Math.cos(pitch)]];
+const triangle = (t, period) => { const x = (t / period) % 1; return x < 0.5 ? 2 * x : 2 - 2 * x; };
+export const WALKS = Object.freeze({
+  // Ground-floor arcade, 1.4 m/s, view swinging +-30 deg around -30 deg.
+  arcade: (t) => look([-8 + 1.4 * (t % 10), 1.6, 3.5], (-30 + 30 * Math.sin((2 * Math.PI * t) / 5)) * deg, 0),
+  // Atrium nave at the demo speed (3 m/s), back and forth every 6 s, view swinging +-40 deg.
+  atrium: (t) => look([-9 + 18 * triangle(t, 12), 1.7, -0.3],
+    ((Math.floor(t / 6) % 2) ? 180 : 0) * deg + 40 * deg * Math.sin((2 * Math.PI * t) / 3), 0.05)
+});
+
 export function installClosure() {
   const host = window.rendererDevTools;
   const renderer = host.inspectRenderer();
@@ -82,6 +94,113 @@ export function installClosure() {
       previous = d;
       previousView = view;
       return { value, detail };
+    },
+    walkPose(name) {
+      const [position, target] = WALKS[name](0);
+      gv.pose(position, target, true);
+    },
+    /** Real-time walk: one render per requestAnimationFrame, the pose from wall time.
+     * Produced frames per second, intervals between produced frames, and long frames:
+     * intervals above 2.5 vsync periods (vsync = median rAF interval), i.e. frames that
+     * stalled three or more vsyncs. Also the GI source directory rebuilds meanwhile. */
+    async walk(name, seconds = 10) {
+      const path = WALKS[name];
+      if (!path) throw new Error(`unknown walk ${name}`);
+      const prepare = () => gv.giEvidence()?.prepare ?? null;
+      const before = prepare();
+      const ticks = [], produced = [];
+      let start = null;
+      for (;;) {
+        const now = await new Promise((resolve) => requestAnimationFrame(resolve));
+        start ??= now;
+        const t = (now - start) / 1000;
+        if (t >= seconds) break;
+        const [position, target] = path(t);
+        gv.pose(position, target, false);
+        const previous = ticks.at(-1);
+        if (gv.renderOnce(previous === undefined ? 1 / 60 : Math.min((now - previous) / 1000, 0.1))) produced.push(now);
+        ticks.push(now);
+      }
+      const gaps = (list) => list.slice(1).map((value, i) => value - list[i]);
+      const vsync = distribution(gaps(ticks)).p50;
+      const frames = gaps(produced);
+      const long = frames.filter((gap) => gap > 2.5 * vsync);
+      const after = prepare();
+      const elapsed = (produced.at(-1) - produced[0]) / 1000;
+      return { name, seconds, vsyncMs: vsync, produced: produced.length,
+        producedFps: elapsed > 0 ? (produced.length - 1) / elapsed : null,
+        frameMs: distribution(frames), longFrames: long.length, longPer10s: (long.length * 10) / seconds,
+        longMaxMs: long.length ? Math.max(...long) : 0,
+        giRebuilds: before && after ? after.rebuilds - before.rebuilds : null,
+        giRebuildReasons: before && after ? Object.fromEntries(Object.keys(after.reasons).map((k) => [k, after.reasons[k] - before.reasons[k]])) : null,
+        giMaxRebuildMs: after?.maxRebuildMs ?? null };
+    },
+    /** GI world V4 acceptance diagnostics: GPU timestamps while walking a closure walk
+     * path, stepped `dt` seconds of path time per frame (no warm-up: bricks entering the
+     * clipmap are built inside the window). Per scope p50 / p95 / max, the per-frame
+     * command span and CPU time of each step. */
+    async walkTiming(name, frames = 128, dt = 1 / 30, timeoutMs = 240000) {
+      const path = WALKS[name];
+      if (!path) throw new Error(`unknown walk ${name}`);
+      const runtime = renderer.devtools;
+      if (frames > runtime.capacities.captureFrameSlots) throw new Error("timing window exceeds capture capacity");
+      runtime.startCapture({ profileId: prepareRendererProfile(runtime, {
+        mode: "capture", commandSpan: true, timestampEveryAttempts: 1, producerGroups: ["work"], vsmHeaders: false }),
+        warmupSuccessfulFrames: 0, limits: { maxFrames: frames, maxBytes: 512 * 1024 * 1024,
+          maxSpansPerFrame: runtime.capacities.spansPerFrame, maxMetricSamplesPerFrame: 128,
+          maxJobs: runtime.capacities.maxJobs, maxTopologyVersions: runtime.capacities.maxTopologies,
+          prepareTimeoutMs: timeoutMs, warmupTimeoutMs: timeoutMs, maxRecordDurationMs: timeoutMs, drainTimeoutMs: 10000 } });
+      runtime.capturePrepared();
+      const started = performance.now();
+      const cpu = [];
+      const batches = [];
+      // Private owner, read for diagnostics only.
+      const residency = renderer.worldStates?.values?.().next?.().value?.gi?.world?.residencyOwner ?? null;
+      let step = 0;
+      try {
+        while (!["finalized", "partial"].includes(runtime.captureState)) {
+          if (performance.now() - started > timeoutMs) throw new Error(`walk timing timeout (${runtime.captureState})`);
+          const [position, target] = path(step * dt);
+          gv.pose(position, target, false);
+          const before = performance.now();
+          await gv.step(1);
+          cpu.push(performance.now() - before);
+          if (residency?.control) {
+            // Diagnostics readback (outside the timed GPU span): this frame's batch.
+            const staging = renderer.device.createBuffer({ size: 64, usage: GPUBufferUsage.COPY_DST | GPUBufferUsage.MAP_READ });
+            const encoder = renderer.device.createCommandEncoder();
+            encoder.copyBufferToBuffer(residency.control, 0, staging, 0, 64);
+            renderer.device.queue.submit([encoder.finish()]);
+            await staging.mapAsync(GPUMapMode.READ);
+            const w = new Uint32Array(staging.getMappedRange().slice(0));
+            staging.destroy();
+            batches.push({ bricks: w[1], scheduled: w[6], references: w[11], densest: w[12], densestLevel: w[13], pending: w[5] });
+          }
+          step++;
+        }
+        const document = runtime.captureDocument();
+        const intervals = document.frames.map((frame) => gpuFrameIntervals(runtime.catalog, frame));
+        const ids = [...new Set(document.frames.flatMap((frame) =>
+          frame.timings.filter((timing) => timing.status === "available").map((timing) => timing.scopeId)))];
+        const perFrame = Object.fromEntries(ids.map((id) => [id, document.frames.map((frame) => scopeTime(frame, id))]));
+        const scopes = Object.fromEntries(ids.map((id) => {
+          const d = distribution(perFrame[id]);
+          return [id, { p50: d.p50, p95: d.p95, max: d.max }];
+        }));
+        // Frames whose command span exceeds 1.2 x the median: the scopes above their own median.
+        const median = distribution(intervals.map((interval) => interval.commandMs)).p50;
+        const spikes = intervals.map((interval, frame) => ({ frame, interval })).filter(({ interval }) => interval.commandMs > 1.2 * median)
+          .map(({ frame, interval }) => ({ frame, commandMs: +interval.commandMs.toFixed(2), unionMs: +interval.productionUnionMs.toFixed(2),
+            above: ids.map((id) => ({ id, ms: +((perFrame[id][frame] ?? 0) - (scopes[id].p50 ?? 0)).toFixed(2) }))
+              .filter((entry) => entry.ms > 0.3).sort((a, b) => b.ms - a.ms).slice(0, 8) }));
+        runtime.releaseCapture();
+        return { name, dt, steps: step, frames: document.frames.length, spikes, batches,
+          unionMs: intervals.map((interval) => +interval.productionUnionMs.toFixed(3)),
+          commandMs: intervals.map((interval) => +interval.commandMs.toFixed(3)),
+          cpuMs: cpu.map((value) => +value.toFixed(2)), scopes };
+      } finally {
+        if (!["finalized", "partial", null, undefined].includes(runtime.captureState)) runtime.stopCapture("walk-timing-failed");
+      }
     },
     /** GPU timestamps of `frames` stepped frames: command span, production union and per-scope p50/p95. */
     async timing(frames = 128, timeoutMs = 240000) {

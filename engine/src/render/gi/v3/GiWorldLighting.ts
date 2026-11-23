@@ -215,7 +215,7 @@ export class GiWorldLighting extends GiGpuOwner {
     const physical = this.lighting.physical;
     const clouds = physical?.clouds != null;
     const worldEntries = [uniform(B.world.params), storage(B.world.bricks), storage(B.world.voxels, true),
-      storage(B.world.control, true)];
+      storage(B.world.control, true), storage(B.world.cache, true), storage(B.world.cacheAccumulate, true)];
     const workEntries = [uniform(B.work.frame), storage(B.work.items, true)];
     const lightingEntries: GPUBindGroupLayoutEntry[] = [
       storage(B.lighting.lights),
@@ -263,7 +263,9 @@ export class GiWorldLighting extends GiGpuOwner {
         { binding: B.world.params, resource: { buffer: this.world.params } },
         { binding: B.world.bricks, resource: { buffer: this.world.bricks } },
         { binding: B.world.voxels, resource: { buffer: this.world.voxels } },
-        { binding: B.world.control, resource: { buffer: this.world.control } }
+        { binding: B.world.control, resource: { buffer: this.world.control } },
+        { binding: B.world.cache, resource: { buffer: this.world.cache } },
+        { binding: B.world.cacheAccumulate, resource: { buffer: this.world.cacheAccumulate } }
       ]
     });
     this.workGroup = device.createBindGroup({
@@ -437,7 +439,8 @@ export class GiWorldLighting extends GiGpuOwner {
     words.set([profile.updatesPerFrame, profile.gatherRays, input.serial >>> 0, epoch], 0);
     words.set([lighting.lights.directionalLights.count > 0 ? 1 : 0, this.localCount, profile.localLightsPerVoxel,
       sunEnabled ? 1 : 0], 4);
-    words.set([input.shadow === undefined ? 0 : 1, 0, 0, 0], 8);
+    // shadow.y (W8): lighting event response; direct-light increases are immediate then.
+    words.set([input.shadow === undefined ? 0 : 1, input.response ? 1 : 0, 0, 0], 8);
     const alphaFloor = input.response ? Math.max(this.policy.alphaFloor, RESPONSE_ALPHA_FLOOR) : this.policy.alphaFloor;
     floats.set([alphaFloor, settings.refreshFrames, this.policy.originOffset, this.policy.maximumDistance], 12);
     floats.set([...scalars.sunDirection, 0], 16);
@@ -452,7 +455,8 @@ export class GiWorldLighting extends GiGpuOwner {
     }
     const groups = [this.worldGroup, this.workGroup, this.lightingGroup, this.shadowGroup(input.shadow)];
     const counts: Record<GiWorldLightingStage, number> = {
-      schedule: Math.ceil(profile.updatesPerFrame / 64),
+      // schedule also resolves the brick radiance cache (one lane per ring row).
+      schedule: Math.ceil(Math.max(profile.updatesPerFrame, this.world.capacity.ringCount) / 64),
       direct: Math.ceil(profile.updatesPerFrame / 64),
       gather: Math.ceil((profile.updatesPerFrame * profile.gatherRays) / 64),
       publish: Math.ceil(profile.updatesPerFrame / 64)
@@ -501,17 +505,22 @@ export class GiWorldLighting extends GiGpuOwner {
     const bricks = pass.write(imported("world bricks", this.world.bricks));
     const voxels = pass.write(imported("world voxels", this.world.voxels));
     const control = pass.write(imported("world control", this.world.control));
+    const cache = pass.write(imported("world radiance cache", this.world.cache));
+    const cacheAccumulate = pass.write(imported("world radiance cache accumulator", this.world.cacheAccumulate));
     pass.make_side_effect();
-    return Object.freeze({ params, bricks, voxels, control, profile: this.world.capacity.profile.faces });
+    return Object.freeze({ params, bricks, voxels, control, cache, cacheAccumulate, profile: this.world.capacity.profile.faces });
   }
 }
 
-/** Resource handles a screen-probe pass reads (bricks/voxels/params) and, for the
- * one-frame-late visibility bucket, writes (control). Bind with giWorldBindingsWgsl. */
+/** Resource handles a screen-probe pass reads (bricks/voxels/params/cache) and, for
+ * the one-frame-late visibility bucket and the cache samples, writes (control, cache
+ * accumulator). Bind with giWorldBindingsWgsl. */
 export interface GiWorldTraceProduct {
   readonly params: ResourceId;
   readonly bricks: ResourceId;
   readonly voxels: ResourceId;
   readonly control: ResourceId;
+  readonly cache: ResourceId;
+  readonly cacheAccumulate: ResourceId;
   readonly profile: 3 | 6;
 }

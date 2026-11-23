@@ -34,6 +34,11 @@ export interface PhysicalEnvironmentSnapshot {
   readonly sunDirectionWorld: readonly [number, number, number];
   readonly sunIrradiance: readonly [number, number, number];
   readonly skyLuminanceScale: number;
+  /** Extra scale on surface sky light only, on top of skyLuminanceScale: the
+   * baked sky IBL (diffuse + specular atlas) and GI sky-ray misses, so GI and
+   * its IBL fallback stay energy-consistent. The visible background, aerial
+   * perspective and SSSR are unaffected. Absent means 1. */
+  readonly skyIblScale?: number;
   readonly lightingDiagnostic: PhysicalLightingDiagnostic;
   readonly aerialPerspectiveEnabled: boolean;
   readonly shadowLength: readonly [number, number];
@@ -96,6 +101,7 @@ export class PhysicalEnvironmentInput {
   sunDirectionWorld: [number, number, number] = [0.39036003, 0.8922514, 0.22306285];
   sunIrradiance: [number, number, number] = [1.474, 1.8504, 1.91198];
   skyLuminanceScale = 1;
+  skyIblScale = 1;
   lightingDiagnostic: PhysicalLightingDiagnostic = "all";
   aerialPerspectiveEnabled = true;
   shadowLength: [number, number] = [0, 0];
@@ -118,6 +124,13 @@ export class PhysicalEnvironmentInput {
     if (!Number.isFinite(scale) || scale < 0)
       throw new RangeError("sky luminance scale must be non-negative");
     this.skyLuminanceScale = scale;
+    this.revision++;
+  }
+
+  /** Scales only the sky IBL used for surface lighting (not the visible sky). */
+  setSkyIblScale(scale: number): void {
+    if (!Number.isFinite(scale) || scale < 0) throw new RangeError("sky IBL scale must be non-negative");
+    this.skyIblScale = scale;
     this.revision++;
   }
 
@@ -157,6 +170,7 @@ export class PhysicalEnvironmentInput {
       sunDirectionWorld: Object.freeze([...this.sunDirectionWorld]) as readonly [number, number, number],
       sunIrradiance: Object.freeze([...this.sunIrradiance]) as readonly [number, number, number],
       skyLuminanceScale: this.skyLuminanceScale,
+      skyIblScale: this.skyIblScale,
       lightingDiagnostic: this.lightingDiagnostic,
       aerialPerspectiveEnabled: this.aerialPerspectiveEnabled,
       shadowLength: Object.freeze([...this.shadowLength]) as readonly [number, number],
@@ -232,6 +246,12 @@ function validateSnapshot(snapshot: Omit<PhysicalEnvironmentSnapshot, "generatio
   }
   if (!Number.isFinite(snapshot.skyLuminanceScale) || snapshot.skyLuminanceScale < 0) {
     throw new RangeError("Environment sky luminance scale must be non-negative");
+  }
+  if (
+    snapshot.skyIblScale !== undefined &&
+    (!Number.isFinite(snapshot.skyIblScale) || snapshot.skyIblScale < 0)
+  ) {
+    throw new RangeError("Environment sky IBL scale must be non-negative");
   }
   if (
     snapshot.sunDirectionWorld.length !== 3 ||

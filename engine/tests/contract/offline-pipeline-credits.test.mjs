@@ -66,7 +66,9 @@ test("active memory is not subtracted again from live free memory", async () => 
       concurrency: 2,
       memoryBudget: 600,
       weight: () => 300,
-      memory: { totalmem: () => 1000, freemem: () => free }
+      memory: { totalmem: () => 1000, freemem: () => free },
+      // Synthetic byte units: the fixed default reserve (512 MiB) would exceed them.
+      systemReserveBytes: 180
     },
     async (value) => {
       free -= 300;

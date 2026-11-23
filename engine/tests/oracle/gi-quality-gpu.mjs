@@ -213,11 +213,11 @@ async function worldEvidence(renderer, scene) {
   if (!store) return null;
   const capacity = store.capacity;
   const words = await readWords(renderer.device, store.bricks, 0, capacity.bricksBytes);
-  const lookup = { outside: 0, empty: 0, surface: 0, unknown: 0 };
+  const lookup = { outside: 0, empty: 0, surface: 0, pending: 0 };
   const names = Object.fromEntries(Object.entries(STORE.lookupStatus).map(([k, v]) => [v, k]));
   for (let ring = 0; ring < capacity.ringCount; ring++) lookup[names[words[capacity.lookupWordBase + ring * 4 + 3] & 255] ?? "outside"]++;
   const control = await readWords(renderer.device, store.control, 0, STORE.controlHeaderWords * 4);
-  return { lookup, unknownSamples: control[STORE.control.unknownSamples], hitSamples: control[STORE.control.hitSamples], missSamples: control[STORE.control.missSamples] };
+  return { lookup, exhaustedSamples: control[STORE.control.exhaustedSamples], hitSamples: control[STORE.control.hitSamples], missSamples: control[STORE.control.missSamples] };
 }
 
 function boxMesh(geometry, material, min, max) {
@@ -307,25 +307,25 @@ export async function runGiQualityGpu() {
     }
     const liveMs = performance.now() - started;
     // "Live" only means the first world publication: bricks whose material
-    // textures are still streaming stay Unknown (environment fallback) and are
+    // textures are still streaming stay pending (traced one level coarser) and are
     // retried on later pumps. Measure the steady state, record how long it took.
     let knownFrames = 0, firstLookup = null, world = null;
     for (;;) {
       world = await worldEvidence(renderer, scene);
       firstLookup ??= world.lookup;
-      if (world.lookup.unknown === 0 || knownFrames >= 1800) break;
+      if (world.lookup.pending === 0 || knownFrames >= 1800) break;
       for (let i = 0; i < 16; i++) await frame(scene);
       knownFrames += 16;
     }
-    // Stability after the first fully known world: bricks that drop back to
-    // Unknown (re-capture while textures/materials republish) leak the sky.
-    const stability = { polls: 0, unknownPolls: 0, maxUnknown: 0 };
+    // Stability after the first fully built world: bricks that drop back to
+    // pending (re-capture while textures/materials republish) lose their detail.
+    const stability = { polls: 0, pendingPolls: 0, maxPending: 0 };
     for (let i = 0; i < warm; i += 8) {
       for (let j = 0; j < 8; j++) await frame(scene);
       const lookup = (await worldEvidence(renderer, scene)).lookup;
       stability.polls++;
-      if (lookup.unknown > 0) stability.unknownPolls++;
-      stability.maxUnknown = Math.max(stability.maxUnknown, lookup.unknown);
+      if (lookup.pending > 0) stability.pendingPolls++;
+      stability.maxPending = Math.max(stability.maxPending, lookup.pending);
     }
     timings[label] = { liveMs: Math.round(liveMs), liveFrames, framesLiveToKnown: knownFrames, lookupAtLive: firstLookup,
       stability, world: await worldEvidence(renderer, scene) };
@@ -333,14 +333,14 @@ export async function runGiQualityGpu() {
   };
   /** Mean of the last `count` frames of D (temporal noise averaged out). */
   /** Steady-state D: waits for a fully known world and rejects windows in
-   * which any brick fell back to Unknown. */
+   * which any brick fell back to pending. */
   const sampleD = async (scene, count = 8) => {
     for (let attempt = 0; attempt < 12; attempt++) {
-      for (let wait = 0; wait < 600 && (await worldEvidence(renderer, scene)).lookup.unknown > 0; wait += 8) {
+      for (let wait = 0; wait < 600 && (await worldEvidence(renderer, scene)).lookup.pending > 0; wait += 8) {
         for (let j = 0; j < 8; j++) await frame(scene);
       }
       const d = await sampleWindow(scene, count);
-      if ((await worldEvidence(renderer, scene)).lookup.unknown === 0) return { ...d, attempts: attempt + 1 };
+      if ((await worldEvidence(renderer, scene)).lookup.pending === 0) return { ...d, attempts: attempt + 1 };
     }
     throw new Error("GI world never stayed fully known for a sampling window");
   };
@@ -582,7 +582,7 @@ export async function runGiQualityGpu() {
     }
     // A GI that silently falls back to the environment reports live but builds nothing.
     for (const [label, entry] of Object.entries(timings)) {
-      assert.ok(entry.world && entry.world.lookup.unknown === 0 && entry.world.lookup.surface > 0,
+      assert.ok(entry.world && entry.world.lookup.pending === 0 && entry.world.lookup.surface > 0,
         `${label}: GI world built every surface brick (${JSON.stringify(entry.world?.lookup)})`);
     }
     if (result.motion) assert.ok(result.motion.worldTransactions > 0, "moving the instance rebuilds the GI world");

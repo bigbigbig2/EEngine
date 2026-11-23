@@ -74,6 +74,86 @@ export function coverageClass(triangle, low) {
   return area > 1e-3 * Math.min(triangleArea, 1) ? "required" : contactOnly ? "forbidden" : "free";
 }
 
+/**
+ * Geometric coverage contract of the resolve (GI world V4 stage 2), independent of the
+ * production clipper: the cell's triangle area (closed-box overlap of every triangle
+ * that may cover it) and its facing bits (dominant axis and sign of each). A cell with
+ * one facing bit is planar when the area is at most 1.5 x the winner plane's section
+ * of the cell; coverage = area / section, else (box) 2 x area. The winner is the
+ * smallest candidate of the scan, so one result per possible winner is returned;
+ * both facing sets (required triangles only, or every non-forbidden one) are tried
+ * because tiny "free" contacts may or may not be covered.
+ */
+export function geometricCoverage(triangles, low) {
+  const sub = (a, b) => a.map((v, i) => v - b[i]);
+  const cross = (a, b) => [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]];
+  const dot = (a, b) => a.reduce((s, v, i) => s + v * b[i], 0);
+  const normalize = (a) => a.map((v) => v / Math.hypot(...a));
+  const covering = [];
+  let area = 0;
+  let requiredFacing = 0;
+  let anyFacing = 0;
+  for (const triangle of triangles) {
+    const kind = coverageClass(triangle, low);
+    if (kind === "forbidden") continue;
+    const overlap = overlapArea(triangle, low);
+    if (kind === "free" && !(overlap > 0)) continue;
+    area += overlap;
+    const face = cross(sub(triangle[1], triangle[0]), sub(triangle[2], triangle[0]));
+    const magnitude = face.map(Math.abs);
+    const w = magnitude[0] >= magnitude[1] && magnitude[0] >= magnitude[2] ? 0 : magnitude[1] >= magnitude[2] ? 1 : 2;
+    const bit = 1 << (w * 2 + (face[w] > 0 ? 0 : 1));
+    anyFacing |= bit;
+    if (kind === "required") requiredFacing |= bit;
+    covering.push({ triangle, face });
+  }
+  const popcount = (v) => v.toString(2).split("").filter((c) => c === "1").length;
+  const centre = low.map((v) => v + 0.5);
+  const results = [];
+  for (const facing of new Set([requiredFacing, anyFacing])) {
+    for (const { triangle, face } of covering) {
+      const n = normalize(face);
+      const offset = dot(n, sub(triangle[0], centre));
+      let result = { planar: false, coverage: Math.min(1, 2 * area), area };
+      if (popcount(facing) === 1 && Math.abs(offset) < 0.999) {
+        const tangent = normalize(cross(n, Math.abs(n[0]) > 0.7 ? [0, 1, 0] : [1, 0, 0]));
+        const bitangent = cross(n, tangent);
+        const anchor = centre.map((v, i) => v + n[i] * offset);
+        const big = [
+          anchor.map((v, i) => v + 4 * tangent[i]),
+          anchor.map((v, i) => v + 4 * (0.8660254 * bitangent[i] - 0.5 * tangent[i])),
+          anchor.map((v, i) => v - 4 * (0.8660254 * bitangent[i] + 0.5 * tangent[i]))
+        ];
+        const section = overlapArea(big, low);
+        if (section > 1e-4 && area <= 1.5 * section) {
+          result = { planar: true, offset, coverage: Math.min(1, area / section), area, section };
+        }
+      }
+      results.push(result);
+    }
+  }
+  return results;
+}
+
+/**
+ * Sub-cell contract of a box voxel (GI world V4 unit B): the 2x2x2 sub-cells (bit
+ * x + 2y + 4z) that some required triangle clearly overlaps (closed half-box polygon
+ * clip). The production mask comes from the clipped fragment's bounds, so it must
+ * contain every one of them (a sub-cell a triangle crosses is never marked empty).
+ */
+export function requiredSubcells(triangles, low) {
+  let mask = 0;
+  for (const triangle of triangles) {
+    if (coverageClass(triangle, low) !== "required") continue;
+    const scaled = triangle.map((p) => p.map((v) => v * 2));
+    for (let octant = 0; octant < 8; octant++) {
+      const box = low.map((v, a) => v * 2 + ((octant >> a) & 1));
+      if (overlapArea(scaled, box) > 1e-3) mask |= 1 << octant;
+    }
+  }
+  return mask;
+}
+
 export async function verifyGiV3Coverage(device) {
   const triangles = [
     [
@@ -137,10 +217,11 @@ export async function verifyGiV3Coverage(device) {
 @group(0) @binding(0) var<storage,read> triangles:array<vec4f>;
 @group(0) @binding(1) var<storage,read_write> output:array<vec4u>;
 var<private> current: array<vec3f, 3>;
-fn gi_cover_cell(cell: u32, candidate: u32, flags: u32) {
+fn gi_cover_cell(cell: u32, candidate: u32, flags: u32, area: f32) {
   let coord = vec3f(f32(cell & 7u), f32((cell >> 3u) & 7u), f32(cell >> 6u));
   let fragment = voxel_fragment(current[0], current[1], current[2], coord);
-  output[candidate * 512u + cell] = vec4u(1u, bitcast<vec2u>(fragment.bary), bitcast<u32>(fragment.area));
+  // Word 0: covered bit, plus the scan's sub-cell bits (8-15, GI world V4 unit B).
+  output[candidate * 512u + cell] = vec4u(1u | (flags & 0xff00u), bitcast<vec2u>(fragment.bary), bitcast<u32>(fragment.area));
 }
 ${GI_VOXEL_TRIANGLE_SCAN_WGSL}
 @compute @workgroup_size(1)
@@ -188,7 +269,8 @@ fn main(@builtin(global_invocation_id) id:vec3u) {
       numbers = new Float32Array(result.buffer);
     let checked = 0,
       covered = 0,
-      forbidden = 0;
+      forbidden = 0,
+      partialSubcells = 0;
     frozen.forEach((triangle, ti) => {
       if (ti === 6) return; // exactly zero surface measure
       for (let cell = 0; cell < 512; cell++) {
@@ -197,7 +279,7 @@ fn main(@builtin(global_invocation_id) id:vec3u) {
         const expected = coverageClass(triangle, low);
         if (expected === "required") {
           checked++;
-          assert.equal(result[at], 1, `coverage triangle=${ti} cell=${cell}`);
+          assert.equal(result[at] & 1, 1, `coverage triangle=${ti} cell=${cell}`);
         } else if (expected === "forbidden") {
           forbidden++;
           assert.equal(result[at], 0, `boundary plane covers the cell in front triangle=${ti} cell=${cell}`);
@@ -214,12 +296,18 @@ fn main(@builtin(global_invocation_id) id:vec3u) {
             p.every((value, axis) => value >= low[axis] - 2e-4 && value <= low[axis] + 1.0002),
             `representative inside cell ${ti}/${cell}`
           );
+          // Unit B: the marked sub-cells contain every sub-cell the triangle clearly crosses.
+          const subcells = (result[at] >>> 8) & 255, required = requiredSubcells([triangle], low);
+          assert.equal(subcells & required, required,
+            `sub-cells ${subcells.toString(2)} miss required ${required.toString(2)} triangle=${ti} cell=${cell}`);
+          if (subcells !== 255) partialSubcells++;
         }
       }
     });
     read.unmap();
     assert.ok(forbidden > 0, "the fixture has boundary planes with cells in front of them");
-    return { triangles: triangles.length, required: checked, forbiddenFront: forbidden, covered };
+    assert.ok(partialSubcells > covered / 4, `fragments leave sub-cells empty (${partialSubcells} of ${covered})`);
+    return { triangles: triangles.length, required: checked, forbiddenFront: forbidden, covered, partialSubcells };
   } finally {
     for (const buffer of buffers) buffer.destroy();
   }

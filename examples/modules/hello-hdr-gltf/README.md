@@ -18,6 +18,8 @@ npm run cook:hello-hdr-gltf --prefix examples
 node engine/tools/verify-offline-scene.mjs .local/assets/hello-hdr-gltf
 ```
 
+The dev server serves the release from `.local/assets/hello-hdr-gltf/`; without it the page stops at "读取场景资源" (the release request returns 404). If the cook reports `Cannot acquire immutable source lease: 5`, run the native tools from outside the repository: `node engine/tools/stage-native-tools.mjs`, then set the printed `EENGINE_NATIVE_TOOL_DIR` for the cook.
+
 The asset plugin emits only the current `release.json` dependency closure, HDR and attribution. The source GLB remains available locally for provenance and recooking, but is not copied into static deployment. Retired loose geometry, scene manifests and texture directories are not runtime inputs.
 
 The current package is a fixed High cook (`qualityEvaluated: false`), not a completed quality search. Omit `--fixed` to run the separate full search; successful encoding or package verification alone does not establish image quality. Spark kernels require explicit scoped sources and applicable redistribution rights; local evaluation does not grant production distribution. This sample is not a renderer benchmark or a claim of improved frame time.

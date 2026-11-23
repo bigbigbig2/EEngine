@@ -123,7 +123,7 @@ export async function runGiScreenEquivalenceGpu() {
     for (;;) {
       await frame();
       const gi = renderer.globalIlluminationEvidence(scene);
-      if (gi?.worldReady && gi.screens > 0 && (await worldEvidence(renderer, scene))?.lookup.unknown === 0) break;
+      if (gi?.worldReady && gi.screens > 0 && (await worldEvidence(renderer, scene))?.lookup.pending === 0) break;
       if (performance.now() - started > 120000) throw new Error(`GI never became live and known ${JSON.stringify(gi)}`);
     }
     for (let i = 0; i < 64; i++) await frame();
@@ -133,7 +133,8 @@ export async function runGiScreenEquivalenceGpu() {
     const variant = renderer.worldStates.get(scene).gi.world.worldLighting.environmentVariant;
     if (variant.physical || variant.clouds) throw new Error(`reference covers physical=false clouds=false, scene uses ${JSON.stringify(variant)}`);
     const raysPerFrame = screen.capacity.raysPerFrame;
-    const activeProbes = screen.capacity.activeColumns * screen.capacity.activeRows;
+    // Traced slots per frame: every admitted trace batch (W7 B4); rays[] is sized for it.
+    const activeProbes = (screen.capacity.traceBatches ?? 1) * screen.capacity.activeColumns * screen.capacity.activeRows;
     const rayBytes = raysPerFrame * 16;
     const reference = GI_SCREEN_REFERENCE;
     const referenceRays = device.createBuffer({ label: "equivalence reference rays", size: rayBytes * reference.rayEntries,
@@ -141,11 +142,16 @@ export async function runGiScreenEquivalenceGpu() {
     const probeBytes = screen.diagnosticResources.probes.size;
     const referenceProbes = device.createBuffer({ label: "equivalence reference probes", size: probeBytes,
       usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST });
-    const referenceWork = device.createBuffer({ label: "equivalence reference screen work", size: 4 * (1 + raysPerFrame), usage: GPUBufferUsage.STORAGE });
+    const referenceWork = device.createBuffer({ label: "equivalence reference screen work", size: screen.capacity.workBytes, usage: GPUBufferUsage.STORAGE });
+    // Probe tiles (W8 probe_reproject runs one lane per tile).
+    const tiles = screen.capacity.probeColumns * screen.capacity.probeRows;
     const dummyTexture = (format, usage) => device.createTexture({ size: [1, 1], format, usage }).createView();
     const readTexture = dummyTexture("rgba16float", GPUTextureUsage.TEXTURE_BINDING);
     const writeTexture = dummyTexture("rgba16float", GPUTextureUsage.STORAGE_BINDING);
     const writeVisibility = dummyTexture("rgba8unorm", GPUTextureUsage.STORAGE_BINDING);
+    const readGeometry = B.geometry === undefined ? null : dummyTexture("rgba32float", GPUTextureUsage.TEXTURE_BINDING);
+    const writeGeometry = B.geometryOutput === undefined ? null : dummyTexture("rgba32float", GPUTextureUsage.STORAGE_BINDING);
+    const readVisibility = B.visibilityHistory === undefined ? null : dummyTexture("rgba8unorm", GPUTextureUsage.TEXTURE_BINDING);
     let referencePipelines = null;
     let job = null;
 
@@ -178,7 +184,10 @@ export async function runGiScreenEquivalenceGpu() {
           { binding: B.history, resource: readTexture },
           { binding: B.output, resource: writeTexture },
           { binding: B.visibility, resource: writeVisibility },
-          ...(B.work === undefined ? [] : [{ binding: B.work, resource: { buffer: referenceWork } }])
+          ...(B.work === undefined ? [] : [{ binding: B.work, resource: { buffer: referenceWork } }]),
+          ...(readGeometry === null ? [] : [{ binding: B.geometry, resource: readGeometry }]),
+          ...(writeGeometry === null ? [] : [{ binding: B.geometryOutput, resource: writeGeometry }]),
+          ...(readVisibility === null ? [] : [{ binding: B.visibilityHistory, resource: readVisibility }])
         ]
       });
       const encoder = command.gpu_encoder;
@@ -188,7 +197,8 @@ export async function runGiScreenEquivalenceGpu() {
         pass.setBindGroup(0, group);
         pass.setBindGroup(1, lighting.worldBindGroup);
         pass.setBindGroup(2, lighting.captureBindGroup);
-        pass.dispatchWorkgroups(Math.ceil((stage.lanes === "probes" ? activeProbes : raysPerFrame) / 64));
+        const lanes = stage.lanes === "tiles" ? tiles : stage.lanes === "probes" ? activeProbes : raysPerFrame;
+        pass.dispatchWorkgroups(Math.ceil(lanes / 64));
         pass.end();
       }
       job.production = device.createBuffer({ size: rayBytes, usage: GPUBufferUsage.COPY_DST | GPUBufferUsage.MAP_READ });
@@ -243,7 +253,7 @@ export async function runGiScreenEquivalenceGpu() {
     if (errors.length) failures.push(`GPU errors: ${errors.join("; ")}`);
     if (!(screenHits >= LIMITS.screenHits)) failures.push(`fixture covers too few screen hits (${screenHits.toFixed(4)})`);
     if (!(fraction("worldVoxel") >= LIMITS.worldHits)) failures.push(`fixture covers too few world hits (${fraction("worldVoxel").toFixed(4)})`);
-    if (!(fraction("environmentMiss") + fraction("environmentUnknown") >= LIMITS.environment)) failures.push("fixture covers too few sky rays");
+    if (!(fraction("environmentMiss") >= LIMITS.environment)) failures.push("fixture covers too few sky rays");
     if (!(summary.classMismatchFraction <= LIMITS.classMismatch)) failures.push(`ray class mismatch ${summary.classMismatchFraction}`);
     if (!(summary.meanRelative <= LIMITS.meanRelative)) failures.push(`mean relative radiance error ${summary.meanRelative}`);
     if (!(summary.largeFraction <= LIMITS.largeFraction)) failures.push(`rays above ${LIMITS.largeRelative} relative error: ${summary.largeFraction}`);

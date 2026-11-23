@@ -62,6 +62,8 @@ export interface NativeSurfaceFrame {
   readonly frameIndex: number;
   /** Selected lobe only; reuses the existing view uniform, not a sidecar. */
   readonly lightingDiagnostic?: PhysicalLightingDiagnostic;
+  /** 0..1 screen-AO weight on GI diffuse (settings word 5); 0 or absent = none. */
+  readonly giContactOcclusion?: number;
   readonly cameraPosition: readonly [number, number, number];
   /** GPU radiometry product; COPY_SRC enables a 4-byte GPU copy into frame uniforms. */
   readonly preExposure: GPUBuffer;
@@ -85,6 +87,9 @@ export interface NativeSurfaceFrame {
   readonly reactive?: GPUTexture;
   /** Whether temporal anti-aliasing / reconstruction is active this frame. */
   readonly temporalActive?: boolean;
+  /** Texture LOD bias in mips (log2 internal / output width when upscaling, else 0):
+   * materials pick the mip of the output pixel footprint, not the internal one. */
+  readonly mipBias?: number;
   /** Temporal owns production Seed outputs and successful-submit view roles. */
   readonly temporal?: {
     readonly seed: GPUTexture;
@@ -541,7 +546,9 @@ export class NativeSurface {
       words.fill(0, 0, 8);
       words[2] = Number(frame.background === undefined && state.bins.queue === null && state.routes.length > 0);
       words[3] = Number(frame.temporalActive ?? false);
+      floats[0] = frame.mipBias ?? 0;
       words[NATIVE_SURFACE_DEBUG_WORDS.borders] = Number(frame.diagnostic?.borders ?? false);
+      floats[5] = frame.giContactOcclusion ?? 0;
       words[NATIVE_SURFACE_DEBUG_WORDS.mode] = frame.diagnostic?.mode ?? 0;
       words[NATIVE_SURFACE_DEBUG_WORDS.source] = frame.diagnostic?.source ?? 0xffffffff;
       words[8] = frame.width;
@@ -1274,17 +1281,24 @@ export class NativeSurface {
       });
       initialize.end();
     }
-    const pass = beginNativeComputePass(encoder, 193, { label: "NativeSurface/native winner shading" });
+    // Diagnostic (RendererDiagnosticExperiment.nativeSurfaceBinTiming): one pass per
+    // execution bin, so scope 193 occurrence k times bin k alone.
+    const perBin = this.graphics?.diagnosticExperiment.nativeSurfaceBinTiming === true && state.routes.length > 1;
+    let pass: GPUComputePassEncoder | null = null;
     for (const [bin, route] of state.routes.entries()) {
+      if (pass === null || perBin) {
+        pass?.end();
+        pass = beginNativeComputePass(encoder, 193, { label: `NativeSurface/native winner shading${perBin ? ` bin ${bin}` : ""}` });
+      }
       pass.setPipeline(route.pipeline);
-      route.groups.forEach((group, index) => pass.setBindGroup(index, group));
+      route.groups.forEach((group, index) => pass!.setBindGroup(index, group));
       if (state.bins.queue !== null) {
         pass.dispatchWorkgroupsIndirect(state.bins.queue, state.bins.indirectOffset(bin, 0));
       } else {
         pass.dispatchWorkgroups(Math.ceil(state.width / 8), Math.ceil(state.height / 8));
       }
     }
-    pass.end();
+    (pass ?? beginNativeComputePass(encoder, 193, { label: "NativeSurface/native winner shading" })).end();
     this.encoded = true;
     recordNativeFact(encoder, "surface.programRoutes", state.routes.length);
     recordNativeFact(encoder, "surface.dispatchCommands", state.routes.length);

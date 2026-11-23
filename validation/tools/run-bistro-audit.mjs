@@ -142,7 +142,7 @@ try {
   const slice = option("slice", "");
   if (slice && !/^(A|B0|B|C|D|E|F|G|K)$/.test(slice)) throw Error("Invalid native slice");
   await page.goto(
-    `http://127.0.0.1:4183/integrated/bistro-texture-compression/?performanceCapture=1${slice ? `&nativeCostSlice=${slice}` : ""}`,
+    `http://127.0.0.1:4183/integrated/bistro-texture-compression/?performanceCapture=1&gi=0&renderScale=1${slice ? `&nativeCostSlice=${slice}` : ""}`,
     { waitUntil: "domcontentloaded" }
   );
   const startup = [];

@@ -1,5 +1,5 @@
 import { XE_GTAO_DIRECTIONAL_WGSL } from "../render/ao/XeGtaoDirectionalAbi.js";
-import { NATIVE_SURFACE_DEBUG_MODE as DEBUG_MODE, NATIVE_SURFACE_DEBUG_SIGNAL as DEBUG_SIGNAL } from "../debug/NativeSurfaceDebug.js";
+import { NATIVE_SURFACE_DEBUG_MODE as DEBUG_MODE, NATIVE_SURFACE_DEBUG_SIGNAL as DEBUG_SIGNAL, isNativeSurfaceRgbDebugMode } from "../debug/NativeSurfaceDebug.js";
 /**
  * 统一 Render Debug View 的 authored WGSL。
  *
@@ -37,7 +37,7 @@ fn mip_color(level: f32) -> vec3f {
   let pixel = min(vec2u(position.xy) * extent / max(settings.xy, vec2u(1u)), extent - vec2u(1u));
   if textureLoad(depth, vec2i(pixel), 0) <= 0.0 { return vec4f(0.0); }
   let sample = textureLoad(source, vec2i(pixel), 0);
-  ${mode >= DEBUG_MODE.baseColor && mode <= DEBUG_MODE.roughness ? "return vec4f(sample.rgb, 1.0);" : `
+  ${isNativeSurfaceRgbDebugMode(mode) ? "return vec4f(sample.rgb, 1.0);" : `
   if sample.a <= 0.0 { return vec4f(vec3f(0.08), ${mode === DEBUG_MODE.fallbackOverlay || mode === DEBUG_MODE.pageOverlay ? "0.0" : "1.0"}); }
   let edge = sample.a >= ${DEBUG_SIGNAL.border}.0;
   let value = sample.a - select(0.0, ${DEBUG_SIGNAL.border}.0, edge) - ${DEBUG_SIGNAL.bias}.0;

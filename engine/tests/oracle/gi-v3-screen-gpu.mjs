@@ -159,7 +159,8 @@ export async function runGiV3ScreenGpu() {
     };
     const probeWords = await readBuffer(diagnostics.probes);
     const probeCount = screen.capacity.probeColumns * screen.capacity.probeRows;
-    const regions = [0, 1, 2].map((region) => {
+    // Raw (latest of the two raw grids, W8), near- and far-filtered regions.
+    const regions = [screen.rawGridRegion, 2, 3].map((region) => {
       let valid = 0, shSum = 0;
       for (let i = 0; i < probeCount; i++) {
         const at = (region * probeCount + i) * 44;

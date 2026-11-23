@@ -110,11 +110,11 @@ struct UpsampleResult {
   history_weight: f32,
   box: RectificationBox,
 };
-fn prepared_color(pixel: vec2i) -> vec3f {
-  return rgb_to_ycocg(max(vec3f(0.0), textureLoad(input_color, pixel, 0).rgb) * exposure());
+fn prepared_color(pixel: vec2i, exposure_value: f32) -> vec3f {
+  return rgb_to_ycocg(max(vec3f(0.0), textureLoad(input_color, pixel, 0).rgb) * exposure_value);
 }
 fn upsample(pixel: vec2i, accumulation: f32, history_weight: f32,
-  disocclusion: f32, shading_change: f32) -> UpsampleResult {
+  disocclusion: f32, shading_change: f32, exposure_value: f32) -> UpsampleResult {
   let destination = vec2f(pixel) + vec2f(0.5);
   let source_position = destination * constants.downscale_factor;
   let input_position = vec2i(floor(source_position));
@@ -144,7 +144,7 @@ fn upsample(pixel: vec2i, accumulation: f32, history_weight: f32,
       let source_pixel = input_position + offset;
       let on_screen = all(source_pixel >= vec2i(0)) && all(source_pixel < constants.render_size);
       let clamped = clamp(source_pixel, vec2i(0), constants.render_size - vec2i(1));
-      var sample = prepared_color(clamped);
+      var sample = prepared_color(clamped, exposure_value);
       if (initial) { sample = rgb_to_ycocg(tonemap(ycocg_to_rgb(sample))); }
       minimum = min(minimum, sample);
       maximum = max(maximum, sample);
@@ -184,6 +184,8 @@ fn upsample(pixel: vec2i, accumulation: f32, history_weight: f32,
 fn main(@builtin(global_invocation_id) id: vec3u) {
   let pixel = vec2i(id.xy);
   if (any(pixel >= constants.upscale_size)) { return; }
+  // One exposure read per pixel (was one per upsample tap plus two).
+  let exposure_value = exposure();
   let uv = (vec2f(pixel) + vec2f(0.5)) / vec2f(constants.upscale_size);
   let jittered_uv = uv + constants.jitter_offset / vec2f(constants.render_size);
   let low_uv = clamp_uv(jittered_uv, constants.render_size, textureDimensions(dilated_reactive));
@@ -207,7 +209,7 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
   var lock = 0.0;
   if (existing && !new_sample) {
     let old = history_sample(reprojected_uv);
-    history_color = rgb_to_ycocg(old.rgb * constants.delta_pre_exposure * exposure());
+    history_color = rgb_to_ycocg(old.rgb * constants.delta_pre_exposure * exposure_value);
     lock = old.a;
   }
   lock *= select(0.0, 1.0, !new_sample);
@@ -221,7 +223,7 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
   let velocity = length(motion * vec2f(3840.0, 2160.0));
   let motion_limit = clamp(max(0.0, velocity * constants.velocity_factor / 0.5), 0.0, 1.0);
   let base_weight = min(accumulation, mix(accumulation, 0.15, motion_limit));
-  var sampled = upsample(pixel, accumulation, base_weight, disocclusion, shading_change);
+  var sampled = upsample(pixel, accumulation, base_weight, disocclusion, shading_change, exposure_value);
   let box_scale_t = max(clamp(velocity / 20.0, 0.0, 1.0),
     max(clamp(0.75 - farthest / 20.0, 0.0, 1.0),
       max(1.0 - accumulation, max(pow(reactive, 0.5), shading_change))));
@@ -249,7 +251,7 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
   let history_tonemapped = rgb_to_ycocg(tonemap(ycocg_to_rgb(history_color)));
   let alpha = clamp(sampled.weight / total_weight, 0.0, 1.0);
   let mixed_ycocg = mix(history_tonemapped, upsampled_tonemapped, alpha);
-  let result = max(vec3f(0.0), inverse_tonemap(ycocg_to_rgb(mixed_ycocg)) / exposure());
+  let result = max(vec3f(0.0), inverse_tonemap(ycocg_to_rgb(mixed_ycocg)) / exposure_value);
   textureStore(current_history, pixel, vec4f(result, lock));
 }
 `;

@@ -1,12 +1,11 @@
+import { nativeToolPath, NATIVE_TOOL_OUTPUTS } from "./native-tool-paths.mjs";
 import { spawnSync } from "node:child_process";
 import { existsSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 
-export const NATIVE_COOKER_PATH = process.env.EENGINE_NATIVE_COOKER_OUTPUT
-  ? resolve(process.env.EENGINE_NATIVE_COOKER_OUTPUT)
-  : fileURLToPath(new URL("../../.local/bin/eengine-asset-cooker.exe", import.meta.url));
+export const NATIVE_COOKER_PATH = nativeToolPath(NATIVE_TOOL_OUTPUTS.cooker, "EENGINE_NATIVE_COOKER_OUTPUT");
 
 /**
  * 解析并校验原生构建使用的 C++ 编译器。

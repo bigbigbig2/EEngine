@@ -61,7 +61,7 @@ test("directional AO is decoded once in material scope and shared by IBL and SSS
   assert.doesNotMatch(environment, /eengine_specular_ao_lagarde\(/);
 });
 
-test("GI D is one bilateral read without provenance or repeated pi/AO; unsupported texels keep IBL", () => {
+test("GI D is one bilateral read without provenance or repeated pi/AO; blends with occluded IBL by probe confidence", () => {
   const graph = new AppearanceGraphBuilder();
   graph.output("baseColor", graph.constant([0.2, 0.3, 0.4]));
   const program = lowerNativeMaterial(compileAppearanceGraph(graph.build()));
@@ -75,10 +75,23 @@ test("GI D is one bilateral read without provenance or repeated pi/AO; unsupport
     globalIllumination: true
   });
   assert.match(descriptor.source, /let gi = native_gi_irradiance\(pixel, view_depth\);/);
+  // GI world V4: D and diffuse IBL x probe sky visibility blend by probe confidence
+  // (visibility a); an unsupported texel (gi.a = 0) keeps the occluded IBL only.
   assert.match(
     descriptor.source,
-    /select\(irradiance \* material.diffuse \* RECIPROCAL_PI \* diffuse_ao, gi.rgb \* material.diffuse \* occlusion.material_visibility, gi.a > 0.0\)/
+    /let gi_weight = select\(0.0, mix\(NATIVE_GI_FRESH_WEIGHT, 1.0, saturate\(native_gi_visibility_channels\(pixel\).a\)\), gi.a > 0.0\);/
   );
+  assert.match(
+    descriptor.source,
+    /mix\(irradiance \* material.diffuse \* RECIPROCAL_PI \* diffuse_ao \* gi_sky,\s+gi.rgb \* material.diffuse \* occlusion.material_visibility \* gi_contact, gi_weight\)/
+  );
+  // Weighted screen contact AO on GI diffuse (screen visibility only, word 5).
+  assert.match(
+    descriptor.source,
+    /let gi_contact = mix\(vec3f\(1.0\), native_diffuse_multi_bounce\(occlusion.screen_visibility, material.diffuse\), saturate\(bitcast<f32>\(settings.source_payload.y\)\)\);/
+  );
+  // Last-resort widened search before the unoccluded IBL fallback.
+  assert.match(descriptor.source, /fn native_gi_widened\(base: vec2i, view_depth: f32, size: vec2i\) -> vec4f/);
   assert.match(descriptor.source, /fn native_gi_irradiance\(pixel: vec2u, view_depth: f32\) -> vec4f/);
   assert.doesNotMatch(descriptor.source, /scgi_|SCGI_|gi \* material.diffuse \* RECIPROCAL_PI/);
   assert.ok(descriptor.groups[1].some((entry) => entry.binding === 17 && entry.texture));
@@ -143,7 +156,8 @@ test("native physical sun binds its parameters and consumes the published half L
   ]);
   const layout = nativeSurfacePhysicalSunLayoutEntries();
   assert.equal(layout[0].buffer.type, "uniform");
-  assert.equal(layout[0].buffer.minBindingSize, 48);
+  // 64 bytes: word 12 carries the surface sky-light scale (sky IBL + GI sky rays).
+  assert.equal(layout[0].buffer.minBindingSize, 64);
   assert.equal(layout.length, 1);
 });
 

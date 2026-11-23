@@ -162,6 +162,15 @@ export function install() {
       }
       return renderer.frame_count;
     },
+    /** One example frame at the caller's pace (closure walk): true when the
+     * renderer produced a frame (false while two frames are still in flight). */
+    renderOnce(delta = 1 / 60) {
+      if (!last) throw new Error("example never called renderer.render");
+      const before = renderer.frame_count;
+      original.apply(renderer, [last[0], last[1], delta]);
+      if (renderer.deviceLost) throw new Error("device lost");
+      return renderer.frame_count > before;
+    },
     async present() {
       await new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve)));
     },
@@ -195,11 +204,78 @@ export function install() {
       if (!store) return null;
       const capacity = store.capacity;
       const words = new Uint32Array(await readBuffer(renderer.device, store.bricks, capacity.bricksBytes));
-      const lookup = { outside: 0, empty: 0, surface: 0, unknown: 0 };
+      const lookup = { outside: 0, empty: 0, surface: 0, pending: 0 };
       const names = Object.fromEntries(Object.entries(STORE.lookupStatus).map(([k, v]) => [v, k]));
       for (let ring = 0; ring < capacity.ringCount; ring++) lookup[names[words[capacity.lookupWordBase + ring * 4 + 3] & 255] ?? "outside"]++;
       const control = new Uint32Array(await readBuffer(renderer.device, store.control, STORE.controlHeaderWords * 4));
-      return { lookup, gather: { unknown: control[STORE.control.unknownSamples], hit: control[STORE.control.hitSamples], miss: control[STORE.control.missSamples] } };
+      return { lookup, gather: { exhausted: control[STORE.control.exhaustedSamples], hit: control[STORE.control.hitSamples], miss: control[STORE.control.missSamples] } };
+    },
+    /** GI world V4: per-level composition of the world (lookup states) and of the
+     * persistent residency rows (pending / empty / sources), against the physical
+     * brick capacity, plus the last delayed residency status. */
+    async worldAudit() {
+      const world = gi()?.world;
+      const store = world?.world;
+      if (!store) return null;
+      const capacity = store.capacity;
+      const levels = world.settings?.levels ?? 5;
+      const dimension = Math.round(Math.cbrt(capacity.ringCount / levels));
+      const cube = dimension ** 3;
+      const words = new Uint32Array(await readBuffer(renderer.device, store.bricks, capacity.bricksBytes));
+      const names = Object.fromEntries(Object.entries(STORE.lookupStatus).map(([k, v]) => [v, k]));
+      const perLevel = Array.from({ length: levels }, (_, level) => ({ level, lookup: { outside: 0, empty: 0, surface: 0, pending: 0 },
+        rows: { pending: 0, empty: 0, sources: 0, other: 0, total: 0, slots: 0 } }));
+      for (let ring = 0; ring < capacity.ringCount; ring++) {
+        const state = words[capacity.lookupWordBase + ring * 4 + 3];
+        perLevel[Math.floor(ring / cube)].lookup[names[state & 0xff] ?? "outside"]++;
+      }
+      const residency = world.residency ?? null;
+      let rowsRead = false;
+      if (residency?.rows && residency?.directory) {
+        const rows = new Uint32Array(await readBuffer(renderer.device, residency.rows, residency.ringCount * 32));
+        const directory = new Uint32Array(await readBuffer(renderer.device, residency.directory, residency.ringCount * 64));
+        for (let ring = 0; ring < residency.ringCount; ring++) {
+          if (directory[ring * 16 + 13] === 0) continue;
+          const r = perLevel[Math.floor(ring / cube)]?.rows;
+          if (!r) continue;
+          const state = rows[ring * 8 + 3];
+          r.total++;
+          if (rows[ring * 8 + 4] !== 0xffffffff) r.slots++;
+          if (state === 0) r.pending++;
+          else if (state === 1) r.empty++;
+          else if (state === 2) r.sources++;
+          else r.other++;
+        }
+        rowsRead = true;
+      }
+      const sum = (pick) => perLevel.reduce((n, l) => n + pick(l), 0);
+      return {
+        levels, dimension, physicalCapacity: store.settings?.brickCapacity ?? null, rowsRead,
+        // Physical slots held by residency rows (built or being built).
+        slotDemand: sum((l) => l.rows.slots), status: residency?.status ?? null, perLevel
+      };
+    },
+    /** GI world V4 unit A: the published source's per-level cuts (clusters each level
+     * voxelizes, their primitives) and the delayed per-asset demand error (object space). */
+    sourceAudit() {
+      const world = gi()?.world;
+      const current = world?.current ?? null;
+      if (!current) return null;
+      const levels = world.settings?.levels ?? 5;
+      const perLevel = Array.from({ length: levels }, (_, level) => ({ level, clusters: 0 }));
+      const errors = [];
+      let union = 0, primitives = 0;
+      for (const lease of current.leases) {
+        union += lease.cut.clusters.length;
+        primitives += lease.cut.primitiveCount;
+        (lease.cut.levels ?? []).forEach((clusters, level) => { if (perLevel[level]) perLevel[level].clusters += clusters.length; });
+        for (const asset of lease.cut.assets) if (asset.active) errors.push(asset.maximumError);
+      }
+      errors.sort((a, b) => a - b);
+      const q = (f) => errors.length ? +errors[Math.floor(f * (errors.length - 1))].toPrecision(4) : null;
+      return { union, primitives, perLevel, activeAssets: errors.length,
+        levelErrorFraction: world.settings?.levelErrorFraction ?? null,
+        demandError: { min: q(0), p50: q(0.5), max: q(1) } };
     },
     async rays() {
       const current = screen();
@@ -247,7 +323,7 @@ export function install() {
           const evidence = api.giEvidence();
           const world = evidence?.worldReady && evidence.screens > 0 ? await api.world() : null;
           polls++;
-          if (world && world.lookup.unknown === 0) break;
+          if (world && world.lookup.pending === 0) break;
           if (performance.now() - started > timeoutMs) {
             return { known: false, ms: Math.round(performance.now() - started), polls, evidence, world };
           }
@@ -334,9 +410,9 @@ export function install() {
       const f = new Float32Array(u.buffer);
       const items = Math.floor(u.length / (stride * 4));
       const T = STORE.traceStatus;
-      const names = { [T.hit]: "hit", [T.miss]: "miss", [T.unknown]: "unknown" };
-      const status = { hit: 0, miss: 0, unknown: 0, other: 0 };
-      const radiance = { hit: 0, miss: 0, unknown: 0 };
+      const names = { [T.hit]: "hit", [T.miss]: "miss", [T.exhausted]: "exhausted" };
+      const status = { hit: 0, miss: 0, exhausted: 0, other: 0 };
+      const radiance = { hit: 0, miss: 0, exhausted: 0 };
       let valid = 0, zeroHits = 0, shadowed = 0, shadowedGather = 0, shadowedHits = 0, shadowedRays = 0, litGather = 0, lit = 0, upward = 0;
       for (let i = 0; i < items; i++) {
         const base = i * stride * 4;
@@ -358,7 +434,7 @@ export function install() {
         if (direct < 1e-4) { shadowed++; shadowedGather += gather; shadowedHits += hits; shadowedRays += rays; }
         else { lit++; litGather += gather; }
       }
-      const total = status.hit + status.miss + status.unknown + status.other;
+      const total = status.hit + status.miss + status.exhausted + status.other;
       return {
         items: valid, rays: total, status,
         meanRadiance: Object.fromEntries(Object.entries(radiance).map(([k, v]) => [k, status[k] ? v / status[k] : null])),
@@ -422,7 +498,8 @@ export function install() {
           if (status === null) continue;
           const kind = status & 255;
           if (kind === STORE.lookupStatus.empty) return { state: "empty", h };
-          if (kind === STORE.lookupStatus.unknown) return { state: "unknown", h };
+          // GI world V4: a pending brick is answered one level coarser (empty on the last).
+          if (kind === STORE.lookupStatus.pending) { if (level + 1 < settings.levels) continue; return { state: "empty", h }; }
           if (kind !== STORE.lookupStatus.surface) continue;
           const c = p.map((v, a) => Math.min(7, Math.max(0, Math.floor(v / h - key[a] * 8))));
           const cell = c[0] + 8 * c[1] + 64 * c[2];
@@ -478,10 +555,9 @@ export function install() {
             const pr = probe(q);
             if (pr.state === "blocked") { hit = pr; state = "hit"; break; }
             if (pr.state === "outside") break;
-            if (pr.state === "unknown") { state = "unknown"; break; }
             t += pr.h * 0.25;
           }
-          const gpuName = gpuStatus === STORE.traceStatus.hit ? "hit" : gpuStatus === STORE.traceStatus.miss ? "miss" : "unknown";
+          const gpuName = gpuStatus === STORE.traceStatus.hit ? "hit" : gpuStatus === STORE.traceStatus.miss ? "miss" : "exhausted";
           if (gpuName !== state) statusMismatch++;
           if (state !== "hit" || gpuName !== "hit") continue;
           distances.push(t / h);
@@ -536,7 +612,7 @@ export function install() {
       };
       const occupancyOf = (slot) => bricks.subarray(capacity.slotWordBase + slot * STORE.slotWords + STORE.slot.occupancy,
         capacity.slotWordBase + slot * STORE.slotWords + STORE.slot.occupancy + 16);
-      /** blocked | empty | unknown | outside at world point p (finest covering level). */
+      /** blocked | empty | outside at world point p (finest covering built level; box voxels, no plane test). */
       const probe = (p) => {
         for (let level = 0; level < settings.levels; level++) {
           const h = settings.baseVoxelSize * 2 ** level, edge = 8 * h;
@@ -545,7 +621,8 @@ export function install() {
           if (status === null) continue;
           const kind = status & 255;
           if (kind === STORE.lookupStatus.empty) return { state: "empty", h };
-          if (kind === STORE.lookupStatus.unknown) return { state: "unknown", h };
+          // GI world V4: a pending brick is answered one level coarser (empty on the last).
+          if (kind === STORE.lookupStatus.pending) { if (level + 1 < settings.levels) continue; return { state: "empty", h }; }
           if (kind !== STORE.lookupStatus.surface) continue;
           const cellCoord = p.map((v, a) => Math.min(7, Math.max(0, Math.floor(v / h - key[a] * 8))));
           const cell = cellCoord[0] + 8 * cellCoord[1] + 64 * cellCoord[2];
@@ -600,7 +677,7 @@ export function install() {
           }
           const position = [0, 1, 2].map((a) => (key[a] * 8 + [cell & 7, (cell >> 3) & 7, cell >> 6][a] + 0.5) * h);
           list.push({ level, position, normal, albedo, coverage: (m >>> 24) / 255, incident: along,
-            emissive: rgb9e5(voxelWords[at + STORE.voxel.emissive]), samples: voxelWords[at + STORE.voxel.history] & 0xffff });
+            emissive: rgb9e5(voxelWords[at + STORE.voxel.emissive]), samples: voxelWords[at + STORE.voxel.history] & 0x3fff });
         }
       }
       // CPU sun visibility through the store's own occupancy for a deterministic

@@ -1,7 +1,16 @@
 import os from "node:os";
 
+/**
+ * Free memory left to the system and other programs after admission. Fixed, not a
+ * share of total memory: freemem() already excludes what other processes use, so a
+ * share of the total counted it twice and grew with the machine (18 % of 16 GiB asked
+ * for 2.9 GiB free before any job, so a 256 MiB small-model worker was refused on a
+ * desktop with 1.2 GiB free).
+ */
+export const OFFLINE_SYSTEM_RESERVE_BYTES = 512 * 1024 ** 2;
+
 /** Total commit allowance, sampled before the job owns Native allocations. */
-export function offlineMemoryBudget(requested, memory = os, systemReserveBytes = Math.floor(memory.totalmem() * 0.18)) {
+export function offlineMemoryBudget(requested, memory = os, systemReserveBytes = OFFLINE_SYSTEM_RESERVE_BYTES) {
   if (!Number.isSafeInteger(systemReserveBytes) || systemReserveBytes < 0) throw new Error("Invalid assembly system memory reserve");
   return Math.max(0, Math.min(requested, Math.floor(memory.freemem() - systemReserveBytes)));
 }
@@ -24,7 +33,7 @@ export async function scheduleOfflineAssembly(items, options, build) {
   )
     throw new Error("Invalid assembly concurrency/memory budget");
   const memory = options.memory ?? os;
-  const reserve = options.systemReserveBytes ?? Math.floor(memory.totalmem() * 0.18);
+  const reserve = options.systemReserveBytes ?? OFFLINE_SYSTEM_RESERVE_BYTES;
   const commitBudget = offlineMemoryBudget(memoryBudget, memory, reserve);
   const queue = items.map((item, index) => ({
     item,

@@ -19,7 +19,12 @@ import { readDevToolsFrames, nativeScopeSummary } from "../../../engine/src/devt
 
 import { loadCookedScene } from "../../lib/cooked-scene.ts";
 import { exampleImageKernels } from "../../shared/image-kernels.ts";
-import { DEMO_CAPTURE_BUDGET, createDevToolsHost, mountDemoDevTools } from "../../shared/devtools-host.ts";
+import {
+  DEMO_CAPTURE_BUDGET,
+  createDevToolsHost,
+  demoDiagnosticExperiment,
+  mountDemoDevTools
+} from "../../shared/devtools-host.ts";
 import { ExampleFramePacing } from "../../shared/frame-pacing.ts";
 import { setupAoControls } from "../../shared/ao-controls.ts";
 import { AO_DEMO_PRESET } from "../../shared/ao-preset.ts";
@@ -27,7 +32,7 @@ import { setupSssrControls } from "../../shared/sssr-controls.ts";
 import { SSSR_KITCHEN_PRESET } from "../../shared/sssr-preset.ts";
 import { setupVsmControls, VSM_DEMO_PRESET } from "../../shared/vsm-controls.ts";
 import { calendarSunDirection, formatSunDay, formatSunTime } from "../../shared/sun-calendar.ts";
-import { SPONZA_GI, SPONZA_PRESENTATION_EV, SPONZA_RESOURCE_BUDGET, SPONZA_VIEWS } from "./preset.ts";
+import { SPONZA_EXPOSURE, SPONZA_GI, SPONZA_PRESENTATION_EV, SPONZA_RESOURCE_BUDGET, SPONZA_VIEWS } from "./preset.ts";
 
 const loader = new ExampleLoadingScreen({
   name: document.title,
@@ -43,6 +48,30 @@ const element = <T extends HTMLElement = HTMLElement>(id: string): T => {
 };
 
 const query = new URLSearchParams(location.search);
+/**
+ * Construction-time feature switches for bisecting, e.g. `?vsm=0&ao=0&ssr=0&hzb=0&gi=0`.
+ * They choose the Renderer configuration and the panel defaults before the first
+ * frame, so no feature is toggled at runtime. Absent keys keep the preset.
+ */
+const featureSwitch = (key: string): boolean | undefined => (query.has(key) ? query.get(key) !== "0" : undefined);
+const FEATURE_OVERRIDES = Object.freeze({
+  vsm: featureSwitch("vsm"),
+  ao: featureSwitch("ao"),
+  ssr: featureSwitch("ssr"),
+  hzb: featureSwitch("hzb"),
+  gi: featureSwitch("gi")
+});
+// Default 0.75 internal scale with FSR3 + jitter to 1080p output: on a GTX 1650 Ti the
+// frame drops from ~20.7 to ~15.3 ms (docs/performance/README.md 2.2i). ?renderScale=1
+// starts native with TAA (validation labs pass it so baselines stay comparable).
+const SPONZA_DEFAULT_RENDER_SCALE = 0.75;
+const RENDER_SCALE = ((): number => {
+  const value = query.get("renderScale");
+  if (value === null) return SPONZA_DEFAULT_RENDER_SCALE;
+  const scale = Number(value);
+  if (!(scale > 0 && scale <= 1)) throw new RangeError("renderScale must be in (0, 1]");
+  return scale;
+})();
 const canvas = element<HTMLCanvasElement>("viewport");
 const scene = new Scene();
 const camera = new PerspectiveCamera();
@@ -79,12 +108,35 @@ let latestCompletion: Promise<void> = Promise.resolve();
 let sourceInfo: Record<string, unknown> | null = null;
 const pendingFrames = new Set<{ reject: (error: unknown) => void }>();
 let manualSunDirection: readonly [number, number, number] = [0.39036003, 0.8922514, 0.22306285];
-const fixedExposure = Number(query.get("fixedExposure") ?? 5);
-const autoExposure = query.get("exposure") === "auto";
+const fixedExposure = Number(query.get("fixedExposure") ?? SPONZA_EXPOSURE.fixedExposure);
+// Interactive default is eye adaptation; validation captures keep fixed exposure.
+const autoExposure =
+  (query.get("exposure") ??
+    (query.has("performanceCapture") || query.has("fixedExposure") ? "fixed" : SPONZA_EXPOSURE.mode)) === "auto";
+const exposurePreset = SPONZA_EXPOSURE.settings;
+const exposureNumber = (key: string, fallback: number) => Number(query.get(key) ?? fallback);
+/** "log:ev,log:ev" <-> compensation points (URL form of the curve). */
+const parseCurve = (text: string | null, fallback: readonly (readonly [number, number])[]) =>
+  text === null
+    ? fallback
+    : text
+        .split(",")
+        .filter(Boolean)
+        .map((point) => point.split(":").map(Number) as unknown as readonly [number, number]);
+const formatCurve = (curve: readonly (readonly [number, number])[]) =>
+  curve.map(([log, ev]) => `${log}:${ev}`).join(",");
 const exposure = {
-  lowPercentile: Number(query.get("exposureLow") ?? 0.6),
-  highPercentile: Number(query.get("exposureHigh") ?? 0.95),
-  highlightHeadroom: Number(query.get("exposureHeadroom") ?? 2)
+  lowPercentile: exposureNumber("exposureLow", exposurePreset.lowPercentile),
+  highPercentile: exposureNumber("exposureHigh", exposurePreset.highPercentile),
+  highlightHeadroom: exposureNumber("exposureHeadroom", exposurePreset.highlightHeadroom),
+  highlightBand: exposureNumber("exposureHighlightBand", exposurePreset.highlightBand),
+  meteringCenterWeight: exposureNumber("exposureCenter", exposurePreset.meteringCenterWeight),
+  keyValue: exposureNumber("exposureKey", exposurePreset.keyValue),
+  minAdaptedLogLuminance: exposureNumber("exposureMinAdapted", exposurePreset.minAdaptedLogLuminance),
+  maxAdaptedLogLuminance: exposureNumber("exposureMaxAdapted", exposurePreset.maxAdaptedLogLuminance),
+  compensationCurve: parseCurve(query.get("exposureCurve"), exposurePreset.compensationCurve),
+  speedUp: exposureNumber("exposureSpeedUp", exposurePreset.speedUp),
+  speedDown: exposureNumber("exposureSpeedDown", exposurePreset.speedDown)
 };
 
 function setPhase(value: string): void {
@@ -239,10 +291,11 @@ function liveReport() {
     timing: {
       renderCallMs: percentile(cpu),
       submissionIntervalMs: percentile(intervals),
+      framesPerSecond: intervals.length ? (1000 * intervals.length) / intervals.reduce((sum, value) => sum + value, 0) : null,
       completeCommandGpuMs: percentile(
         gpu.flatMap((scope) => (scope.commandSpanMs === null ? [] : [scope.commandSpanMs]))
       ),
-      note: "CPU render() calls only. GPU uses the complete command span, including GI and copies; serial samples are not wall FPS."
+      note: "CPU: render() calls that produced a frame. framesPerSecond: produced frames per second over the window (mean interval). GPU uses the complete command span, including GI and copies."
     },
     budget: SPONZA_RESOURCE_BUDGET,
     exposureDiagnostic
@@ -580,15 +633,18 @@ async function start(): Promise<void> {
     imageTextureKernels: kernels,
     requiredLimits: { maxStorageBuffersPerShaderStage: 16 },
     devtoolsBudget: DEMO_CAPTURE_BUDGET,
-    enableVsm: true,
+    // Diagnostic shader slices / per-bin Surface timing (performance labs only).
+    diagnosticExperiment:
+      query.has("nativeCostSlice") || query.has("nativeSurfaceBinTiming") || query.has("nativeVtProbe") ? demoDiagnosticExperiment(query) : undefined,
+    enableVsm: FEATURE_OVERRIDES.vsm ?? true,
     enablePhysicalEnvironment: true,
-    ambientOcclusion: AO_DEMO_PRESET,
-    screenSpaceReflections: SSSR_KITCHEN_PRESET,
-    globalIllumination: SPONZA_GI,
+    ambientOcclusion: { ...AO_DEMO_PRESET, enabled: FEATURE_OVERRIDES.ao ?? AO_DEMO_PRESET.enabled },
+    screenSpaceReflections: { ...SSSR_KITCHEN_PRESET, enabled: FEATURE_OVERRIDES.ssr ?? SSSR_KITCHEN_PRESET.enabled },
+    globalIllumination: { ...SPONZA_GI, enabled: FEATURE_OVERRIDES.gi ?? SPONZA_GI.enabled },
     autoExposure,
     fixedExposure,
     exposure,
-    renderScale: 1
+    renderScale: RENDER_SCALE
   });
   await loader.initialize(renderer, { context });
   if (closing) {
@@ -643,7 +699,8 @@ async function start(): Promise<void> {
   resizeObserver = new ResizeObserver(resize);
   resizeObserver.observe(canvas.parentElement!);
   resize();
-  viewpoint("atrium");
+  // ?view=arcade|upper|atrium|overview chooses the first camera (bisecting camera-cut issues).
+  viewpoint(query.get("view") ?? "atrium");
   controls.saveState();
   pacing = new ExampleFramePacing(
     "interactive",
@@ -656,7 +713,9 @@ async function start(): Promise<void> {
       const begin = performance.now(),
         before = renderer.frame_count;
       if (allowPanelFrame(renderer)) renderer.render(scene, camera, delta);
-      append(cpu, performance.now() - begin);
+      // Only calls that produced a frame: a call while two frames are in flight
+      // returns at once and would pull the CPU statistic towards zero.
+      if (renderer.frame_count > before) append(cpu, performance.now() - begin);
       if (renderer.deviceLost) throw new Error("WebGPU device lost");
       return renderer.frame_count > before;
     }
@@ -748,10 +807,9 @@ function refreshDetails(): void {
     firstFrame == null
       ? `启动 ${Math.round(s.elapsedMs / 1000)} s`
       : `首帧 ${((firstFrame - started) / 1000).toFixed(1)} s`;
-  ui.text(
-    "quick-fps",
-    s.timing.submissionIntervalMs ? (1000 / s.timing.submissionIntervalMs.p50).toFixed(1) : "--"
-  );
+  // Frames produced per second over the sample window (mean interval), so long
+  // frames lower it; a median interval hides them.
+  ui.text("quick-fps", s.timing.framesPerSecond === null ? "--" : s.timing.framesPerSecond.toFixed(1));
   ui.text("quick-cpu", s.timing.renderCallMs?.p50.toFixed(2) ?? "--");
   ui.text("quick-gpu", s.timing.completeCommandGpuMs?.p50.toFixed(2) ?? "--");
   ui.text(
@@ -931,33 +989,98 @@ ui.onChange("profile", () => {
 });
 ui.set("exposure-mode", autoExposure ? "auto" : "fixed");
 ui.set("fixed-exposure", String(fixedExposure));
+const [curveDark, curveBright] = [exposure.compensationCurve[0] ?? [-9.5, 0], exposure.compensationCurve.at(-1) ?? [-5, 0]];
 for (const [id, value] of [
   ["exposure-low", exposure.lowPercentile * 100],
   ["exposure-high", exposure.highPercentile * 100],
-  ["exposure-headroom", exposure.highlightHeadroom]
+  ["exposure-headroom", exposure.highlightHeadroom],
+  ["exposure-highlight-band", exposure.highlightBand],
+  ["exposure-center", exposure.meteringCenterWeight],
+  ["exposure-min-adapted", exposure.minAdaptedLogLuminance],
+  ["exposure-max-adapted", exposure.maxAdaptedLogLuminance],
+  ["exposure-key", exposure.keyValue],
+  ["exposure-speed-up", exposure.speedUp],
+  ["exposure-speed-down", exposure.speedDown],
+  ["exposure-curve-dark-log", curveDark[0]],
+  ["exposure-curve-dark-ev", curveDark[1]],
+  ["exposure-curve-bright-log", curveBright[0]],
+  ["exposure-curve-bright-ev", curveBright[1]]
 ] as const)
   ui.set(id, String(value));
+/** Metering fields that apply live (Renderer.setExposureSettings, no reload). */
+const EXPOSURE_LIVE = [
+  "exposure-low",
+  "exposure-high",
+  "exposure-headroom",
+  "exposure-highlight-band",
+  "exposure-center",
+  "exposure-min-adapted",
+  "exposure-max-adapted",
+  "exposure-key",
+  "exposure-speed-up",
+  "exposure-speed-down",
+  "exposure-curve-dark-log",
+  "exposure-curve-dark-ev",
+  "exposure-curve-bright-log",
+  "exposure-curve-bright-ev"
+];
+const exposureFromUi = () => ({
+  lowPercentile: Number(ui.value("exposure-low")) / 100,
+  highPercentile: Number(ui.value("exposure-high")) / 100,
+  highlightHeadroom: Number(ui.value("exposure-headroom")),
+  highlightBand: Number(ui.value("exposure-highlight-band")),
+  meteringCenterWeight: Number(ui.value("exposure-center")),
+  minAdaptedLogLuminance: Number(ui.value("exposure-min-adapted")),
+  maxAdaptedLogLuminance: Number(ui.value("exposure-max-adapted")),
+  keyValue: Number(ui.value("exposure-key")),
+  speedUp: Number(ui.value("exposure-speed-up")),
+  speedDown: Number(ui.value("exposure-speed-down")),
+  compensationCurve: [
+    [Number(ui.value("exposure-curve-dark-log")), Number(ui.value("exposure-curve-dark-ev"))],
+    [Number(ui.value("exposure-curve-bright-log")), Number(ui.value("exposure-curve-bright-ev"))]
+  ] as [number, number][]
+});
 const syncExposure = () => {
+  // Live metering only exists in auto mode; mode itself needs a reload.
+  const fixed = !autoExposure;
   ui.disable("fixed-exposure", ui.value("exposure-mode") !== "fixed");
+  for (const id of EXPOSURE_LIVE) ui.disable(id, fixed);
 };
 ui.onChange("exposure-mode", syncExposure);
 syncExposure();
+for (const id of EXPOSURE_LIVE)
+  ui.onChange(id, () => {
+    if (!renderer || !autoExposure || !ui.validate(id)) return;
+    try {
+      renderer.setExposureSettings(exposureFromUi());
+      ui.text("error", "");
+    } catch (error) {
+      // Whole patch rejected (e.g. curve points out of order); the live policy is unchanged.
+      ui.text("error", String(error));
+    }
+  });
 ui.onAction("apply-exposure", () => {
-  if (
-    !["fixed-exposure", "exposure-low", "exposure-high", "exposure-headroom"].every((id) => ui.validate(id))
-  )
-    return;
+  if (!["fixed-exposure", ...EXPOSURE_LIVE].every((id) => ui.validate(id))) return;
   if (Number(ui.value("exposure-low")) >= Number(ui.value("exposure-high"))) {
     ui.text("error", "Exposure low percentile must be below high percentile");
     return;
   }
+  const live = exposureFromUi();
   const url = new URL(location.href);
   for (const [key, value] of [
     ["exposure", ui.value("exposure-mode")],
     ["fixedExposure", ui.value("fixed-exposure")],
-    ["exposureLow", Number(ui.value("exposure-low")) / 100],
-    ["exposureHigh", Number(ui.value("exposure-high")) / 100],
-    ["exposureHeadroom", ui.value("exposure-headroom")]
+    ["exposureLow", live.lowPercentile],
+    ["exposureHigh", live.highPercentile],
+    ["exposureHeadroom", live.highlightHeadroom],
+    ["exposureHighlightBand", live.highlightBand],
+    ["exposureCenter", live.meteringCenterWeight],
+    ["exposureMinAdapted", live.minAdaptedLogLuminance],
+    ["exposureMaxAdapted", live.maxAdaptedLogLuminance],
+    ["exposureKey", live.keyValue],
+    ["exposureSpeedUp", live.speedUp],
+    ["exposureSpeedDown", live.speedDown],
+    ["exposureCurve", formatCurve(live.compensationCurve)]
   ] as const)
     url.searchParams.set(key, String(value));
   void release()
@@ -1021,6 +1144,22 @@ window.addEventListener("pagehide", () => {
 });
 ui.set("gi", SPONZA_GI.enabled);
 ui.set("gi-profile", SPONZA_GI.profile);
+// URL feature switches become the panel state too, so the first syncEffects()
+// agrees with the construction config and never toggles a feature live.
+for (const [id, value] of [
+  ["vsm", FEATURE_OVERRIDES.vsm],
+  ["xegtao", FEATURE_OVERRIDES.ao],
+  ["ssr", FEATURE_OVERRIDES.ssr],
+  ["hzb", FEATURE_OVERRIDES.hzb],
+  ["gi", FEATURE_OVERRIDES.gi]
+] as const) {
+  if (value !== undefined) ui.set(id, value);
+}
+if (RENDER_SCALE < 1) {
+  ui.set("fsr3", true);
+  ui.set("jitter", true);
+  ui.set("render-scale", RENDER_SCALE);
+}
 void start()
   .then(() => {
     observeRendererControls(ui, () => renderer);

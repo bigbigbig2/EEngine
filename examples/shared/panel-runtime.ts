@@ -461,7 +461,8 @@ function mountDiagnostics(options: LibraryPanelOptions, folder: ReturnType<Examp
       ((!view.view.startsWith("ao-") && !view.view.startsWith("ambient-occlusion")) ||
         options.modules.includes("ao")) &&
       (!view.view.startsWith("screen-space-reflection-") || options.modules.includes("sssr")) &&
-      (!view.view.startsWith("vt-") || options.id.startsWith("virtual-texture"))
+      (!view.view.startsWith("vt-") || options.id.startsWith("virtual-texture")) &&
+      (!view.view.startsWith("gi-") || options.modules.includes("gi"))
   );
   const final = () => {
     const r = renderer()!;
@@ -561,6 +562,7 @@ function mountSky(options: LibraryPanelOptions) {
     elevation: elevation(),
     irradiance: [...env().sunIrradiance] as [number, number, number],
     scale: env().skyLuminanceScale,
+    iblScale: env().skyIblScale,
     aerial: env().aerialPerspectiveEnabled
   };
   // A scene-local setter updates its canonical preset state as well as the owner.
@@ -617,6 +619,18 @@ function mountSky(options: LibraryPanelOptions) {
     },
     options: { min: 0 }
   });
+  // Only the baked sky IBL (diffuse + specular) used to light surfaces; the
+  // visible sky, aerial perspective and GI sky misses keep 天空亮度 alone.
+  panel.bind(folder, {
+    label: "天空 IBL 强度",
+    read: () => env().skyIblScale,
+    write: (value) => {
+      env().setSkyIblScale(value);
+      renderer()?.invalidateTemporalHistory();
+    },
+    options: { min: 0, max: 4, step: 0.05 }
+  });
+  panel.note(folder, "天空 IBL 强度缩放表面受到的全部天空光：烘焙天空 IBL（漫反射 + 镜面）与 GI 光线射空时取的天空，两者保持同一能量；可见天空背景不受影响。改动会触发 GI 重新照明，需几帧收敛。");
   panel.bind(folder, {
     label: "空气透视",
     read: () => env().aerialPerspectiveEnabled,
@@ -663,6 +677,7 @@ function mountSky(options: LibraryPanelOptions) {
     env().setSun(env().sunDirectionWorld, initial.irradiance);
     if (options.ui?.has("sky")) options.ui.edit("sky", initial.scale);
     else env().setSkyLuminanceScale(initial.scale);
+    env().setSkyIblScale(initial.iblScale);
     if (options.ui?.has("aerial-perspective")) options.ui.edit("aerial-perspective", initial.aerial);
     else env().setLightingDiagnostic("all", initial.aerial);
   });

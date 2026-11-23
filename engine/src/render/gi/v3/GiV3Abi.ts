@@ -8,14 +8,14 @@ export const GI_V3_ABI = Object.freeze({
   workgroupSize: 128
 });
 
-/** M1 directory/queue ABI. Publication zero invalidates the whole candidate. */
+/** Residency row / source catalog record ABI (GI world V4). Row state 0 pending,
+ * 1 known empty, 2 sources ready; rows are addressed by ring index. */
 export const GI_V3_WORLD_ABI = Object.freeze({
   brickBytes: 64,
   rowBytes: 32,
   clusterBytes: 64,
   assetCoverageBytes: 48,
   referenceBytes: 16,
-  controlHeaderWords: 16,
   row: Object.freeze({
     flags: 0,
     count: 4,
@@ -26,17 +26,7 @@ export const GI_V3_WORLD_ABI = Object.freeze({
     dirty: 24,
     reserved: 28
   }),
-  control: Object.freeze({
-    fault: 0,
-    referenceCount: 4,
-    newSlotCount: 8,
-    candidateGeneration: 12,
-    publishedGeneration: 16,
-    dirtyCount: 20,
-    scheduledBuildCount: 24,
-    indirectByte: 32
-  }),
-  state: Object.freeze({ unknown: 0, knownEmpty: 1, sourcesReady: 2, capacityRejected: 4 }),
+  state: Object.freeze({ pending: 0, knownEmpty: 1, sourcesReady: 2 }),
   flags: Object.freeze({
     missingProduct: 1,
     deformation: 2,
@@ -57,9 +47,24 @@ export const GI_V3_WORLD_ABI = Object.freeze({
  *   [slotBase, +brickCapacity*160)    per physical slot: header 16, occupancy 16, r8 distance 128
  *
  * `voxels` buffer, u32 words, `voxelWords(faces)` per compact occupied voxel:
- *   0 albedo sqrt-RGB8 + coverage8, 1 emissive RGB9E5, 2 normal 15+15 + two-sided + MASK,
+ *   0 albedo sqrt-RGB8 + coverage8, 1 emissive RGB9E5, 2 normal 15+15 + two-sided + partial,
  *   3 epoch16 | samples16, 4 f16 mean luminance | f16 variance, 5 updated serial,
- *   6.. incident irradiance / pi per stored face, RGB9E5 (performance 3, quality 6).
+ *   6 shape (V4 stage 2: plane offset unorm8 in [-1, 1] voxels, bit 8 planar),
+ *   7.. incident irradiance / pi per stored face, RGB9E5 (performance 3, quality 6).
+ * Coverage is the blocking probability of the voxel: geometric (triangle area in the
+ * cell against the winner plane's section, or twice the area for a box cell) times
+ * the MASK alpha-tested fraction. A planar voxel blocks only rays that cross its plane.
+ *
+ * `cache` buffer (V4 stage 2), `cacheWords` per ring row (lookup index): brick radiance
+ * cache of incident radiance at the brick, f32: L1 SH (c00, c1 x, c1 y, c1 z; RGB each)
+ * in words 0..11, sky visibility in 12, u32 resolved frames in 13, key hash of
+ * (coord, level) in 14. `cacheAccumulate`: per row `cacheAccumulateWords` atomic words
+ * of the current frame's samples: 12 SH and the sky as i32 fixed point (x
+ * cacheFixedScale; SH relative to the row's scale, sky absolute), sample tickets in 13,
+ * the frame's peak sample magnitude in 14 (f32 bits, atomicMax) and the scale samples
+ * use in 15 (f32 bits; twice the previous sampled frame's peak, 0 until one exists).
+ * The next world lighting frame resolves and clears them. Relative fixed point keeps
+ * physical radiance (Sponza D ~1e-4) as precise as unit radiance.
  */
 export const GI_WORLD_STORE_ABI = Object.freeze({
   chunkVoxels: 64,
@@ -77,8 +82,8 @@ export const GI_WORLD_STORE_ABI = Object.freeze({
     distance: 32
   }),
   slotState: Object.freeze({ invalid: 0, built: 1, rejected: 2, building: 3 }),
-  lookupStatus: Object.freeze({ outside: 0, empty: 1, surface: 2, unknown: 3 }),
-  lookupCollision: 0x80,
+  /** pending: inside the window, not built yet (traces continue one level coarser). */
+  lookupStatus: Object.freeze({ outside: 0, empty: 1, surface: 2, pending: 3 }),
   voxel: Object.freeze({
     material: 0,
     emissive: 1,
@@ -86,9 +91,18 @@ export const GI_WORLD_STORE_ABI = Object.freeze({
     history: 3,
     statistics: 4,
     updated: 5,
-    faces: 6
+    shape: 6,
+    faces: 7
   }),
+  /** Shape word: planar flag + 8-bit plane offset; a box voxel keeps its empty 2x2x2
+   * sub-cells in the low 8 bits instead (bit x + 2y + 4z; 0 = all occupied). */
+  shape: Object.freeze({ planar: 256, subcellEmpty: 255 }),
   distanceFar: 255,
+  cacheWords: 16,
+  cacheAccumulateWords: 16,
+  cacheFixedScale: 1048576,
+  /** Samples one row accepts per frame (bounds the fixed-point sums). */
+  cacheMaxSamples: 256,
   /** Store control (atomic) header words; queues follow at `controlHeaderWords`. */
   controlHeaderWords: 32,
   control: Object.freeze({
@@ -106,7 +120,7 @@ export const GI_WORLD_STORE_ABI = Object.freeze({
     builtBricks: 11,
     initialized: 16,
     updated: 17,
-    unknownSamples: 18,
+    exhaustedSamples: 18,
     hitSamples: 19,
     missSamples: 20,
     faultUpdates: 21,
@@ -124,10 +138,17 @@ export const GI_WORLD_STORE_ABI = Object.freeze({
   /** Build list entry: row, slot, generation, flags, key xyz, level, M1 dirty, digest, reserved x2. */
   buildEntryWords: 12,
   buildScratchHeaderWords: 16,
-  /** Per queued brick scratch: winner and coverage flags per cell, plus fault/state. */
-  buildCellWords: 2,
+  /** Cross-frame build state in the scratch header (GI world V4): phase (0 idle,
+   * 1 a batch in flight), its entry count, the next frame's reference window, the
+   * windows the batch needs, and this frame's window. */
+  buildHeader: Object.freeze({ phase: 0, count: 1, nextRound: 2, rounds: 3, round: 4 }),
+  /** Per queued brick scratch: winner, coverage flags and fixed-point triangle area per cell. */
+  buildCellWords: 3,
+  /** Fixed-point scale of the per-cell triangle area (voxel units squared). */
+  buildAreaScale: 4096,
   workItemWords: 4,
-  traceStatus: Object.freeze({ miss: 0, hit: 1, unknown: 2 })
+  /** exhausted: the step limit ran out (callers read the brick radiance cache). */
+  traceStatus: Object.freeze({ miss: 0, hit: 1, exhausted: 2 })
 });
 
 export function giWorldVoxelWords(faces: 3 | 6): number {
@@ -156,19 +177,25 @@ const GI_SLOT_BUILDING: u32 = ${STORE.slotState.building}u;
 const GI_LOOKUP_OUTSIDE: u32 = ${STORE.lookupStatus.outside}u;
 const GI_LOOKUP_EMPTY: u32 = ${STORE.lookupStatus.empty}u;
 const GI_LOOKUP_SURFACE: u32 = ${STORE.lookupStatus.surface}u;
-const GI_LOOKUP_UNKNOWN: u32 = ${STORE.lookupStatus.unknown}u;
-const GI_LOOKUP_COLLISION: u32 = ${STORE.lookupCollision}u;
+const GI_LOOKUP_PENDING: u32 = ${STORE.lookupStatus.pending}u;
 const GI_VOXEL_MATERIAL: u32 = ${STORE.voxel.material}u;
 const GI_VOXEL_EMISSIVE: u32 = ${STORE.voxel.emissive}u;
 const GI_VOXEL_NORMAL: u32 = ${STORE.voxel.normal}u;
 const GI_VOXEL_HISTORY: u32 = ${STORE.voxel.history}u;
 const GI_VOXEL_STATISTICS: u32 = ${STORE.voxel.statistics}u;
 const GI_VOXEL_UPDATED: u32 = ${STORE.voxel.updated}u;
+const GI_VOXEL_SHAPE: u32 = ${STORE.voxel.shape}u;
+const GI_SHAPE_PLANAR: u32 = ${STORE.shape.planar}u;
+const GI_SHAPE_SUBCELL_EMPTY: u32 = ${STORE.shape.subcellEmpty}u;
 const GI_VOXEL_FACES: u32 = ${STORE.voxel.faces}u;
 const GI_DISTANCE_FAR: u32 = ${STORE.distanceFar}u;
+const GI_CACHE_WORDS: u32 = ${STORE.cacheWords}u;
+const GI_CACHE_ACCUMULATE_WORDS: u32 = ${STORE.cacheAccumulateWords}u;
+const GI_CACHE_FIXED: f32 = ${STORE.cacheFixedScale}.0;
+const GI_CACHE_MAX_SAMPLES: u32 = ${STORE.cacheMaxSamples}u;
 const GI_TRACE_MISS: u32 = ${STORE.traceStatus.miss}u;
 const GI_TRACE_HIT: u32 = ${STORE.traceStatus.hit}u;
-const GI_TRACE_UNKNOWN: u32 = ${STORE.traceStatus.unknown}u;
+const GI_TRACE_EXHAUSTED: u32 = ${STORE.traceStatus.exhausted}u;
 const GI_CONTROL_HEADER_WORDS: u32 = ${STORE.controlHeaderWords}u;
 const GI_CONTROL_FAULT: u32 = ${STORE.control.fault}u;
 const GI_CONTROL_FREE_CHUNKS: u32 = ${STORE.control.freeChunks}u;
@@ -184,7 +211,7 @@ const GI_CONTROL_LIVE_VOXELS: u32 = ${STORE.control.liveVoxels}u;
 const GI_CONTROL_BUILT_BRICKS: u32 = ${STORE.control.builtBricks}u;
 const GI_CONTROL_INITIALIZED: u32 = ${STORE.control.initialized}u;
 const GI_CONTROL_UPDATED: u32 = ${STORE.control.updated}u;
-const GI_CONTROL_UNKNOWN: u32 = ${STORE.control.unknownSamples}u;
+const GI_CONTROL_EXHAUSTED: u32 = ${STORE.control.exhaustedSamples}u;
 const GI_CONTROL_HITS: u32 = ${STORE.control.hitSamples}u;
 const GI_CONTROL_MISSES: u32 = ${STORE.control.missSamples}u;
 const GI_CONTROL_FAULT_UPDATES: u32 = ${STORE.control.faultUpdates}u;
@@ -237,7 +264,7 @@ fn gi_albedo_unpack(word: u32) -> vec4f {
   return vec4f(encoded.rgb * encoded.rgb, encoded.a);
 }
 
-// Octahedral normal, 15 bits per axis; bit 30 two-sided, bit 31 MASK coverage.
+// Octahedral normal, 15 bits per axis; bit 30 two-sided, bit 31 partial coverage.
 fn gi_normal_pack(normal: vec3f, two_sided: bool, masked: bool) -> u32 {
   var p = normal.xy / max(abs(normal.x) + abs(normal.y) + abs(normal.z), 1e-20);
   if (normal.z < 0.0) {

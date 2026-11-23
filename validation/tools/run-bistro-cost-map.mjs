@@ -40,7 +40,7 @@ try {
   const page = await context.newPage();
   page.on("pageerror", error => report.errors.push(String(error)));
   page.on("console", event => { if (event.type() === "error") report.errors.push(event.text()); });
-  await page.goto(`${server.resolvedUrls.local[0]}integrated/bistro-texture-compression/?devtools=1`, { waitUntil: "domcontentloaded" });
+  await page.goto(`${server.resolvedUrls.local[0]}integrated/bistro-texture-compression/?devtools=1&gi=0&renderScale=1&exposure=fixed`, { waitUntil: "domcontentloaded" });
   await page.waitForFunction(() => {
     const report = window.bistroDemo?.report();
     return !!report && (report.failure || report.load.fullQualityMs !== null);
