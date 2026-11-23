@@ -50,6 +50,7 @@ export class GiWorldSourceGeneration {
   private readonly pending = new Set<GPUCommandContext>();
   private readonly uses = new WeakSet<GPUCommandContext>();
   private readonly guards: (() => void)[] = [];
+  private readonly currency: (() => boolean)[] = [];
   private fences: Promise<void> = Promise.resolve();
   private retiring = false;
   private destroyed = false;
@@ -126,6 +127,16 @@ export class GiWorldSourceGeneration {
 
   addGuard(check: () => void): void {
     this.guards.push(check);
+  }
+
+  /** The captured Products are still published under the captured identity. A false
+   * value asks for a new generation (GiWorld.needsSource) before any frame uses this one. */
+  addCurrency(check: () => boolean): void {
+    this.currency.push(check);
+  }
+
+  get productsCurrent(): boolean {
+    return this.currency.every((check) => check());
   }
 
   /** Residency-only delayed release once nothing is left to build. Never schedules GPU work. */
@@ -765,15 +776,15 @@ export class GiWorldSource {
         revision: entry.product.contentRevision,
         generation: entry.product.productGeneration
       }));
+      // The leases pin every page the generation reads; page commits elsewhere in the
+      // Product (its content revision) leave them valid. A withdrawn or republished
+      // Product does not: GiWorld.needsSource asks for a new generation and frames skip
+      // the world update until it is published, so this only fires on a misuse.
+      const current = () =>
+        captured.every((entry) => entry.product.publicationActive && entry.product.productGeneration === entry.generation);
+      generation.addCurrency(current);
       generation.addGuard(() => {
-        if (
-          captured.some(
-            (entry) =>
-              !entry.product.publicationActive ||
-              entry.product.contentRevision !== entry.revision ||
-              entry.product.productGeneration !== entry.generation
-          )
-        ) {
+        if (!current() || leases.some((lease) => !lease.valid)) {
           throw new Error("GI Product coverage changed before consumer submission");
         }
       });

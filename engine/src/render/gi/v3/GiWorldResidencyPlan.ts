@@ -247,11 +247,15 @@ export function giSourceChange(previous: GiSourceKey | null, next: GiSourceKey):
   }
   const window = !giSameOrigin(previous.coarseOrigin, next.coarseOrigin);
   const instances = previous.instances !== next.instances || previous.instanceRevision !== next.instanceRevision;
+  // A Product's identity (object and generation). Its content revision also counts page
+  // residency (every streamed page commit); that is the ready-page set (readyHash) here,
+  // so a revision change alone is no rebuild reason (GI world V4: every page commit
+  // re-captured the source and rebuilt every row).
   const products =
     previous.products.length !== next.products.length ||
     previous.products.some((entry, i) => {
       const other = next.products[i]!;
-      return entry.product !== other.product || entry.revision !== other.revision || entry.generation !== other.generation;
+      return entry.product !== other.product || entry.generation !== other.generation;
     });
   const material = previous.materialRevision !== next.materialRevision || previous.materialIdentity !== next.materialIdentity;
   const coverage = previous.coverageRevision !== next.coverageRevision;

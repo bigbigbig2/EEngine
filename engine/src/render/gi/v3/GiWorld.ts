@@ -186,7 +186,7 @@ export class GiWorld {
       return false;
     }
     const current = this.current;
-    if (current === null || !current.valid) {
+    if (current === null || !current.valid || !current.productsCurrent) {
       return true;
     }
     if (!this.source.coversWindow(current, origin)) {
@@ -406,7 +406,9 @@ export class GiWorld {
     const residency = this.residencyOwner;
     const current = this.current;
     const origins = this.origins;
-    if (store === null || residency === null || current === null || origins === null || !current.valid) {
+    // A withdrawn or republished Product: wait for the pump's new generation.
+    if (store === null || residency === null || current === null || origins === null || !current.valid ||
+        !current.productsCurrent) {
       return;
     }
     // GI world V4: the VT feedback buffer rotates frame to frame and is bound per frame

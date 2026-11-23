@@ -113,9 +113,12 @@ test("GI V4: only the coarsest window, instances, Products, materials, coverage 
   const instances = giSourceChange(key, sourceKey(origins, { instanceRevision: 8 }));
   assert.equal(instances.reasons.instances, true);
   assert.equal(instances.dirty & GI_ROW_DIRTY.build, GI_ROW_DIRTY.build);
-  const products = giSourceChange(key, sourceKey(origins, { products: [{ product: sourceKey.product, revision: 4, generation: 1 }] }));
+  const products = giSourceChange(key, sourceKey(origins, { products: [{ product: sourceKey.product, revision: 3, generation: 2 }] }));
   assert.equal(products.reasons.products, true);
   assert.equal(products.capture, true);
+  // A content revision alone is a page commit (tracked by readyHash), not a new Product.
+  const committed = giSourceChange(key, sourceKey(origins, { products: [{ product: sourceKey.product, revision: 4, generation: 1 }] }));
+  assert.equal(committed.rebuild, false, "a page commit elsewhere in the Product does not rebuild the source");
   const material = giSourceChange(key, sourceKey(origins, { materialRevision: 12 }));
   assert.equal(material.rebuild, true);
   assert.equal(material.capture, false, "a material change re-pins without a new capture");

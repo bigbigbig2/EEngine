@@ -89,3 +89,10 @@ verifies:
 - 检查：check:quick 通过；test:node 1025 通过、164 已知、0 新增；`gi-v3-voxel`（含窗口 1 的跨帧等价测试）、`gi-v3-world`（含 feedback 轮换）、`gi-v3-trace`、`gi-v3-lighting` 通过。
 - 没跑：`gi-v3-sponza`（上次报 "GI material demand is not published"，未查）、Bistro 走动。
 
+## 2026-11-23 原因定位（M1–M6、K1）与 Product revision guard 修复
+
+- 修复：GI 源 generation 的 guard 把虚拟几何的页提交（`contentRevision`）当成 Product 变化，帧内抛 "GI Product coverage changed before consumer submission"；改为只看发布状态、`productGeneration` 与租约有效性，`giSourceChange` 不再因 revision 单独重建；`needsSource` / `encodeFrame` 处理 Product 身份变化。合同测试补一条。
+- 工具：`validation/labs/gi-visual/ref-ab.mjs`（缓存参考上的逐像素对比与光路回归）、`sky-trace-audit.mjs` + `sky-trace-page.mjs`（probe 射线逐条对源网格、天空能量逐阶段）、`sponza-reference.mjs --rays`（给定射线的网格可见度）。参考数据备份在 `.local/audit/sponza-ref-v4-feedback/`。
+- 结果见工作线"原因定位"一节。
+- 检查：check:quick 通过；test:node 1025 通过、164 已知、0 新增；`gi-v3-world` 通过。
+
