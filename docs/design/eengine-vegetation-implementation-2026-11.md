@@ -523,21 +523,23 @@ fn veg_rand(pixel: vec2u, frame: u32, plant_seed: u32, channel: u32) -> f32
 
 ### 5.5 部件合并
 
-新文件 `src/vegetation/AssemblyBuilder.cpp`。
+`src/vegetation/AssemblyDag.cpp` 的 `SplitAssemblyPartsV5`（头文件 `include/eengine_asset/AssemblyCook.h`），按材质域分别执行（决策记录 M1-4）：
 
-对每个装配模板，自顶向下合并：子树展开后三角形数 ≤ `mergeTris`（默认 200,000），**并且**空间直径 ≤ 植物尺寸 × 0.15 时，合并成一个部件网格；合并后每个部件至少 1,024 个三角形。目标是每个装配有 200–2,000 个部件实例。
-
-去重：合并后的部件网格按内容哈希去重（跨装配共享），这一点改进了 UE 的限制（UE 里不同装配引用同一部件时各存一份）。
+- 清单里的组件就是部件实例：同一个（网格、图元）只是一份部件资产，所有引用它的组件都是它的实例，跨装配共享（改进了 UE 每个装配各存一份的限制）。
+- 三角形数 < 1,024 的组件按中心的 Morton 序贪心合并：累计到 ≥ 1,024 个三角形，或者合并包围盒直径会超过植物尺寸 × 0.15 时换下一组；合并后的部件把组件烘进装配空间（实例变换为单位阵），身份是 `FinalizeCanonicalGeometryAssetV4` 的内容哈希。只剩自己一个的小组件保持原样。
+- 每个域的部件实例上限 4,096（硬限制，超了报错）。原设计按子树合并（`mergeTris` 20 万）是针对层级很深的源数据；Pine 的装配是一层组件，每个装配 167–2,112 个实例，已经在目标范围里。
 
 ### 5.6 装配粗层 DAG
 
-新文件 `src/vegetation/AssemblyDag.cpp`。对每个装配的每个材质域：
+`src/vegetation/AssemblyDag.cpp` 的 `BuildAssemblyDomainV5`；DAG 循环 `BuildCoarseClusterLodV5` 在 `GeometryCooker.cpp`（clod 实现所在的编译单元）。对每个装配的每个材质域：
 
-1. 取每个部件实例的部件资产**根组**的 cluster，变换到装配空间，并为它创建一个 `GROUP_PART_PROXY` 组：误差 E_proxy = 部件根组误差 × 部件变换的最大缩放，包围体 = 变换后的包围体。
-2. 把这些 cluster 作为 clod 的输入层（几何是拷贝，用来做简化），它们的 `refineGroupId` 指向对应的代理组；逐级简化，直到剩 1 个 cluster。误差单调：父误差 = max(子误差, 本级简化误差)。
-3. 层级：装配域的 BVH 叶子是两种东西：粗层的组节点，和每个部件实例的 `PART_REF` 节点（`maxParentError` = 替代该部件的那一级粗层组的误差）。
+1. 部件按正常 recipe cook，`GeometryCookExecutionV4::terminalCapture` 取出它的终端（根）cluster：渲染时的位置（含边界膨胀）、源属性、每个 cluster 自身误差。同一部件的终端 cluster 按顶点字节焊接回共享顶点，避免粗层在 cluster 之间开裂。
+2. 每个部件实例 i：E_proxy(i) = 部件终端 cluster 最大自身误差 × 变换最大缩放（转成 f32 时向上取整）；终端 cluster 变换到装配空间作为第 0 层，误差都是 E_proxy(i)，代理号 i。部件处于 coarse-layer 模式（M1-3）时，第 0 层先按部件自身误差做卡片几何化再重新分 cluster，E_proxy 加上轮廓容差。
+3. 从第 0 层开始走 clod 的同一循环（partition → 锁边界 → 合并简化 → 重新分 cluster），打开 sloppy 回退，所以不相连的针叶卡片也能收敛到 1 个根 cluster；误差 = max(子误差, 简化误差)。
+4. 每个部件实例一条记录（`PartRefRecordV5`）：装配空间包围球 / 盒、E_proxy。它同时是 `PART_REF` 节点（`maxParentError = E_proxy`）和 `PartProxyRecord`（第 0 层 cluster 的 `refineGroupId` 指向的代理组，误差 E_proxy）。
+5. 写包（组序列化、量化顶点、BVH 节点）在 M1-8 和位置量化（M1-5）一起做；M1-4 的产物是内存结构和报告。
 
-**不变量（oracle 检查）**：对任意 SSE，"替代部件 P 的粗层 cluster 被画出"和"P 的 `PART_REF` 被展开"**恰好有一个成立**。两边比较的都是同一个数 E_proxy，用互补的 `≤` / `>`。
+**不变量（`ValidateAssemblyDomainV5`，cook 时必跑）**：第 0 层 cluster 的误差与它的 `PART_REF` 的 E_proxy 逐位相等；非第 0 层 cluster 的误差与它简化自的组逐位相等，组误差不小于其中 cluster 的误差，深度严格递增；每个非终端组都有更粗一级的 cluster，终端组没有；全域恰好 1 个根 cluster；对每个 cluster 在一组阈值（0、两端误差、它们相邻的浮点数、中点）上，"更细的表示回答 / 本 cluster 回答 / 更粗的表示回答"恰好一个成立，第 0 层的"更细"就是 `PART_REF` 展开（E_proxy > t）。
 
 ### 5.7 体素切换与体素化
 

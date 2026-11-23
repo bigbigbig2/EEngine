@@ -1,4 +1,5 @@
 #include "eengine_asset/GeometryCooker.h"
+#include "eengine_asset/AssemblyCook.h"
 #include "eengine_asset/OegPackCodec.h"
 #include "GeometryCoverageError.h"
 #include "../ParallelFor.h"
@@ -729,6 +730,30 @@ DomainProduct CookDomain(const MaterialDomain& source, const GeometryCookRecipeV
         }
     }
     evidence.coverageWallMilliseconds += phaseMs();
+    if (execution.terminalCapture) {
+        // Terminal clusters as rendered: dilated positions, source attributes, own error.
+        TerminalDomainCaptureV5 capture;
+        capture.meshletFlags = source.meshletFlags;
+        capture.attributeMask = source.attributeMask;
+        for (const auto& group : groups) {
+            if (group.parentError != FLT_MAX) continue;
+            for (const auto meshletId : group.meshletIds) {
+                const auto& meshlet = meshlets[meshletId];
+                TerminalClusterV5 cluster;
+                cluster.vertices.reserve(meshlet.vertices.size());
+                for (std::size_t local = 0u; local < meshlet.vertices.size(); ++local) {
+                    CanonicalVertex vertex = source.vertices[meshlet.vertices[local]];
+                    if (!meshlet.positions.empty()) std::copy_n(meshlet.positions[local].data(), 3u, vertex.position);
+                    cluster.vertices.push_back(vertex);
+                }
+                cluster.indices.assign(meshlet.triangles.begin(), meshlet.triangles.end());
+                cluster.ownError = meshlet.refineGroupId == kInvalidId ? 0.0f : groups[meshlet.refineGroupId].parentError;
+                capture.maxOwnError = std::max(capture.maxOwnError, cluster.ownError);
+                capture.clusters.push_back(std::move(cluster));
+            }
+        }
+        execution.terminalCapture->push_back(std::move(capture));
+    }
     std::vector<TriangleOccurrence> sourceTriangles;
     sourceTriangles.reserve(source.indices.size() / 3u);
     for (std::uint32_t i = 0u; i < source.indices.size() / 3u; ++i) {
@@ -911,6 +936,148 @@ CookedAssetV4 CookGeometryAssetV4(
         double(evidence.serializedVertexBytes) / double(evidence.uniqueReferencedVertexBytes);
     evidence.cookWallMilliseconds += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - started).count();
     return output;
+}
+
+// Vegetation coarse layer (§5.6). Same loop as clodBuild (vendor/meshoptimizer/clusterlod.h,
+// MIT, revision in source.json), except that level 0 is the caller's clusters instead of a
+// clusterization of a source mesh: each one is a part instance's terminal cluster and carries
+// the instance's E_proxy as its error and the instance ordinal (encoded as refined <= -2).
+// Sloppy fallback is enabled so disconnected foliage always reaches a single root cluster.
+void BuildCoarseClusterLodV5(const CoarseLodInputV5& input, const GeometryCookRecipeV4& recipe, CoarseLodOutputV5& output) {
+    using namespace clod;
+    const MaterialDomain& source = *input.mesh;
+    if (input.clusters.empty() || source.vertices.empty()) throw std::runtime_error("Coarse layer has no level-0 clusters");
+    std::vector<float> weights{0.5f, 0.5f, 0.5f};
+    if (source.attributeMask & kAttributeTangent) weights.insert(weights.end(), {0.5f, 0.5f, 0.5f, 0.5f});
+    if (source.attributeMask & kAttributeUv0) weights.insert(weights.end(), source.uvWeights, source.uvWeights + 2u);
+    if (source.attributeMask & kAttributeUv1) weights.insert(weights.end(), source.uvWeights + 2u, source.uvWeights + 4u);
+    if (source.attributeMask & kAttributeColor) weights.insert(weights.end(), 4u, 0.05f);
+    std::vector<float> attributes;
+    attributes.reserve(source.vertices.size() * weights.size());
+    for (const auto& vertex : source.vertices) {
+        attributes.insert(attributes.end(), vertex.normal, vertex.normal + 3u);
+        if (source.attributeMask & kAttributeTangent) attributes.insert(attributes.end(), vertex.tangent, vertex.tangent + 4u);
+        if (source.attributeMask & kAttributeUv0) attributes.insert(attributes.end(), vertex.uv0, vertex.uv0 + 2u);
+        if (source.attributeMask & kAttributeUv1) attributes.insert(attributes.end(), vertex.uv1, vertex.uv1 + 2u);
+        if (source.attributeMask & kAttributeColor) attributes.insert(attributes.end(), vertex.color, vertex.color + 4u);
+    }
+    std::vector<unsigned char> vertexLock(source.vertices.size(), 0u);
+    clodMesh mesh{};
+    mesh.vertex_count = source.vertices.size();
+    mesh.vertex_positions = source.vertices.front().position;
+    mesh.vertex_positions_stride = sizeof(CanonicalVertex);
+    mesh.vertex_attributes = attributes.data();
+    mesh.vertex_attributes_stride = weights.size() * sizeof(float);
+    mesh.attribute_weights = weights.data();
+    mesh.attribute_count = weights.size();
+    mesh.vertex_lock = vertexLock.data();
+    auto config = clodDefaultConfig(recipe.meshletMaxTriangles);
+    config.max_vertices = recipe.meshletMaxVertices; config.min_triangles = recipe.meshletMinTriangles;
+    config.partition_size = recipe.groupTargetMeshlets; config.cluster_split_factor = recipe.clusterSplitFactor;
+    config.partition_sort = true;
+    config.simplify_ratio = recipe.simplifyTargetRatio; config.simplify_threshold = recipe.simplifyFailureRatio;
+    config.simplify_permissive = recipe.simplifyPermissive;
+    config.simplify_error_merge_previous = 1.0f;
+    config.simplify_error_merge_additive = 0.0f;
+    config.simplify_fallback_sloppy = true;
+    config.simplify_preserve_folds = true; config.simplify_error_clamped = true;
+    config.simplify_dilate_borders = false;
+
+    std::vector<unsigned char> locks(mesh.vertex_count);
+    std::vector<unsigned int> remap(mesh.vertex_count);
+    meshopt_generatePositionRemap(&remap[0], mesh.vertex_positions, mesh.vertex_count, mesh.vertex_positions_stride);
+
+    std::vector<unsigned int> cluster_indices;
+    std::vector<Cluster> clusters;
+    for (const auto& seed : input.clusters) {
+        if (seed.indices.empty() || seed.indices.size() % 3u != 0u || seed.indices.size() / 3u > recipe.meshletMaxTriangles)
+            throw std::runtime_error("Coarse layer level-0 cluster is not a valid meshlet");
+        if (!(seed.error >= 0.0f) || !std::isfinite(seed.error) || seed.proxy > 0x3fffffffu)
+            throw std::runtime_error("Coarse layer level-0 cluster has an invalid proxy or error");
+        std::vector<unsigned int> unique(seed.indices.begin(), seed.indices.end());
+        std::sort(unique.begin(), unique.end());
+        unique.erase(std::unique(unique.begin(), unique.end()), unique.end());
+        if (unique.back() >= mesh.vertex_count || unique.size() > recipe.meshletMaxVertices)
+            throw std::runtime_error("Coarse layer level-0 cluster exceeds the vertex buffer or meshlet limit");
+        Cluster cluster{};
+        cluster.vertices = unique.size();
+        cluster.index_offset = cluster_indices.size();
+        cluster.index_count = seed.indices.size();
+        cluster.refined = -2 - int(seed.proxy);
+        cluster_indices.insert(cluster_indices.end(), seed.indices.begin(), seed.indices.end());
+        cluster.bounds = boundsCompute(mesh, cluster_indices.data() + cluster.index_offset, cluster.index_count, seed.error);
+        clusters.push_back(cluster);
+    }
+
+    output = {};
+    const auto append = [](void* opaque, clodGroup group, const clodCluster* emitted, std::size_t count) -> int {
+        auto& out = *static_cast<CoarseLodOutputV5*>(opaque);
+        if (out.groups.size() >= 0x01000000u || count == 0u || count > 128u)
+            throw std::runtime_error("Coarse layer group exceeds product identity capacity");
+        CoarseLodOutputV5::Group g;
+        g.depth = group.depth;
+        g.error = group.simplified.error;
+        std::copy_n(group.simplified.center, 3u, g.sphere);
+        g.sphere[3] = group.simplified.radius;
+        const auto id = std::uint32_t(out.groups.size());
+        for (std::size_t i = 0u; i < count; ++i) {
+            CoarseLodOutputV5::Cluster c;
+            c.indices.assign(emitted[i].indices, emitted[i].indices + emitted[i].index_count);
+            if (emitted[i].refined >= 0) c.refinedGroup = emitted[i].refined;
+            else if (emitted[i].refined <= -2) c.proxy = -2 - emitted[i].refined;
+            else throw std::runtime_error("Coarse layer emitted a source cluster");
+            c.ownError = emitted[i].bounds.error;
+            std::copy_n(emitted[i].bounds.center, 3u, c.sphere);
+            c.sphere[3] = emitted[i].bounds.radius;
+            c.group = id;
+            g.clusters.push_back(std::uint32_t(out.clusters.size()));
+            out.clusters.push_back(std::move(c));
+        }
+        out.groups.push_back(std::move(g));
+        out.levels = std::max(out.levels, std::uint32_t(group.depth + 1));
+        return int(id);
+    };
+
+    std::vector<Cluster> pending;
+    std::vector<unsigned int> pending_indices;
+    std::vector<unsigned int> merged, simplified;
+    int depth = 0;
+    while (clusters.size() > 1) {
+        std::vector<unsigned int> group_offsets = partition(clusters, config, mesh, cluster_indices, remap);
+        pending.clear();
+        pending_indices.clear();
+        lockBoundary(locks, clusters.data(), group_offsets.data(), group_offsets.size() - 1, cluster_indices, remap, mesh.vertex_lock);
+        for (std::size_t i = 0; i + 1 < group_offsets.size(); ++i) {
+            const Cluster* group = clusters.data() + group_offsets[i];
+            const std::size_t group_size = group_offsets[i + 1] - group_offsets[i];
+            merged.clear();
+            for (std::size_t j = 0; j < group_size; ++j)
+                merged.insert(merged.end(), cluster_indices.begin() + group[j].index_offset,
+                              cluster_indices.begin() + group[j].index_offset + group[j].index_count);
+            const std::size_t target_size = std::size_t((merged.size() / 3) * config.simplify_ratio) * 3;
+            clodBounds bounds = boundsMerge(&group[0].bounds, group_size, sizeof(Cluster));
+            float error = 0.f;
+            simplify(simplified, config, mesh, merged, locks, target_size, &error);
+            if (simplified.size() > merged.size() * config.simplify_threshold) {
+                bounds.error = FLT_MAX;
+                outputGroup(config, mesh, group, group_size, cluster_indices, bounds, depth, &output, append);
+                continue;
+            }
+            bounds.error = std::max(bounds.error * config.simplify_error_merge_previous, error) + error * config.simplify_error_merge_additive;
+            const int refined = outputGroup(config, mesh, group, group_size, cluster_indices, bounds, depth, &output, append);
+            const std::size_t cluster_offset = pending.size();
+            clusterize(pending, pending_indices, config, mesh, simplified.data(), simplified.size(), refined);
+            for (std::size_t j = cluster_offset; j < pending.size(); ++j) pending[j].bounds = bounds;
+        }
+        clusters.swap(pending);
+        cluster_indices.swap(pending_indices);
+        depth++;
+    }
+    if (!clusters.empty()) {
+        clodBounds bounds = clusters[0].bounds;
+        bounds.error = FLT_MAX;
+        outputGroup(config, mesh, clusters.data(), clusters.size(), cluster_indices, bounds, depth, &output, append);
+    }
 }
 
 }  // namespace eengine::asset

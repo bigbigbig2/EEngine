@@ -190,10 +190,14 @@ ImportedSceneV4 ImportGltfPlacements(const std::string& path);
 void TrimGltfSourceSession(const std::string& path);
 ImportedSceneV4 ImportGltfCanonical(const std::string& path, GltfImportSelection selection = {});
 
+struct TerminalDomainCaptureV5;
+
 /** How a cook runs; never part of the recipe or of any output byte. */
 struct GeometryCookExecutionV4 {
     /** Upper bound on threads for independent per-group work inside one asset. */
     std::uint32_t threads = 1u;
+    /** Optional: receives each domain's terminal clusters (vegetation coarse layer, AssemblyCook.h). */
+    std::vector<TerminalDomainCaptureV5>* terminalCapture = nullptr;
 };
 
 CookedAssetV4 CookGeometryAssetV4(

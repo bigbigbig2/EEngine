@@ -72,3 +72,9 @@ verifies:
 - 第一版按原设计（0.5 texel、逐三角形 ×8 加倍）：总增长 6.67 倍，moss IoU 0.94；改成按材质标定 IoU 后 8.81 倍；再加 0.25 mm 世界容差和模式选择后 3.45 倍（见决策记录 M1-3、性能基线 2.9）。
 - 契约：`vegetation-cardify.test.mjs`（合成图 IoU 0.994、面积、线性属性精确复现、绕序、线程数无关、6 类损坏输入拒绝、外观程序求值的建表 / 逐 texel / 不可降三条路径）通过。
 - 遗留：part 模式的结果还没接进 cook（M1-8 阶段 A 编排）；coarse-layer 的粗层几何化在 M1-4。
+
+## M1-4：部件拆分 + 装配粗层 DAG + PART_PROXY（2026-11-23）
+
+- asset-core：`AssemblyCook.h` / `src/vegetation/AssemblyDag.cpp`（部件拆分、粗层构建、不变量校验、报告）；`GeometryCooker.cpp` 加终端 cluster 捕获和 `BuildCoarseClusterLodV5`（clod 循环、调用方给第 0 层、sloppy 回退）；新子命令 `vegetation-assembly <job> <out>`。JS 编排 `engine/tools/vegetation/assembly-stage-a.mjs`（按 M1-3 的模式选部件原型和覆盖率图）。
+- Pine（`.local/pine-vegetation/assembly-v1/`，22 s，其中部件 cook 9.5 s）：77 个部件资产，17 个装配、62 个材质域，每个域 1 个根 cluster，最多 16 级；每个装配 167–2,112 个部件实例；435 个小组件被合并；`ValidateAssemblyDomainV5` 共 709,564 次检查，0 个无效域。第 0 层合计 336 万三角形，更粗层 332 万（见待验证问题 12）。
+- 契约：`vegetation-assembly-dag.test.mjs` 编译合成 oracle（60 张不相连卡片的枝条 × 300 个实例 + 一个球）：单根、10 级、4,030 次不变量检查，7 类损坏（E_proxy ±1 ulp、第 0 层误差 −1 ulp、粗 cluster 误差不一致、第二个根、代理号指错、组误差低于成员、cluster 丢失）全部被拒绝；部件拆分不丢三角形。

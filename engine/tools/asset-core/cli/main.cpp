@@ -1,13 +1,17 @@
 #include "eengine_asset/OegPackWriter.h"
+#include "eengine_asset/AssemblyCook.h"
 #include "eengine_asset/CanonicalGeometry.h"
 #include "eengine_asset/Cardify.h"
 #include "eengine_asset/CookedGeometryDomain.h"
 #include "eengine_asset/NativePath.h"
+#include "../src/ParallelFor.h"
 #include <chrono>
 
 #include <algorithm>
 #include <cstdlib>
+#include <fstream>
 #include <iostream>
+#include <map>
 #include <stdexcept>
 #include <string>
 #include <thread>
@@ -62,6 +66,7 @@ void PrintUsage() {
         << "eengine-asset-cooker <scene.glb|scene.gltf> --out <directory> [options]\n"
         << "eengine-asset-cooker validate <pack.oegpack> [--metadata-only]\n"
         << "eengine-asset-cooker cardify <in.prototype> <coverage.ecov> <out.prototype> [--tolerance X] [--cap N] [--retries N] [--threads N] [--iou-samples N]\n"
+        << "eengine-asset-cooker vegetation-assembly <job.txt> <out-dir> [--threads N]\n"
         << "Options:\n"
         << "  --threads N                 bounded geometry build concurrency\n"
         << "  --memory-limit N            hard process commit limit in bytes (Windows)\n"
@@ -81,6 +86,146 @@ void PrintUsage() {
 namespace {
 std::unique_ptr<eengine::asset::CanonicalGeometryAsset> prepared;
 std::string preparedPath;
+
+/**
+ * Vegetation stage A, assembly part (M1-4). Job file, one record per line:
+ *   part <id> <material> <canonical prototype> <coverage.ecov | ->
+ *   assembly <name> <plant size metres>
+ *   c <part id> <12 floats: 3x4 column-major component -> assembly>
+ *   end
+ * Cooks every part with terminal capture, splits each assembly material domain into part
+ * instances, builds and validates its coarse layer and writes <out>/assembly-report.json.
+ */
+int RunVegetationAssembly(const std::string& jobPath, const std::string& outDir, std::uint32_t threads) {
+    using namespace eengine::asset;
+    struct PartSpec { std::uint32_t material = 0u; std::string path, coverage; };
+    struct AssemblySpec { std::string name; double size = 0.0; std::vector<std::pair<std::uint32_t, std::array<float, 12>>> components; };
+    std::map<std::uint32_t, PartSpec> specs;
+    std::vector<AssemblySpec> assemblies;
+    std::ifstream job(eengine::asset::NativePath(jobPath));
+    if (!job) throw std::runtime_error("Cannot open vegetation job: " + jobPath);
+    for (std::string line; std::getline(job, line);) {
+        if (!line.empty() && line.back() == '\r') line.pop_back();
+        if (line.empty() || line[0] == '#') continue;
+        std::istringstream in(line);
+        std::string kind;
+        in >> kind;
+        if (kind == "part") {
+            std::uint32_t id = 0u; PartSpec spec;
+            in >> id >> spec.material >> spec.path >> spec.coverage;
+            if (!in || !specs.emplace(id, spec).second) throw std::runtime_error("Invalid or duplicate part record: " + line);
+        } else if (kind == "assembly") {
+            AssemblySpec spec; in >> spec.name >> spec.size;
+            if (!in || !(spec.size > 0.0)) throw std::runtime_error("Invalid assembly record: " + line);
+            assemblies.push_back(std::move(spec));
+        } else if (kind == "c") {
+            if (assemblies.empty()) throw std::runtime_error("Component outside an assembly");
+            std::uint32_t part = 0u; std::array<float, 12> m{};
+            in >> part;
+            for (auto& v : m) in >> v;
+            if (!in || !specs.count(part)) throw std::runtime_error("Invalid component record: " + line);
+            assemblies.back().components.push_back({part, m});
+        } else if (kind != "end") {
+            throw std::runtime_error("Unknown vegetation job record: " + kind);
+        }
+    }
+    const auto started = std::chrono::steady_clock::now();
+    GeometryCookRecipeV4 recipe;
+    struct Cooked {
+        CanonicalGeometryAsset asset;
+        TerminalDomainCaptureV5 terminal;
+        std::array<float, 4> sphere{};
+        std::array<float, 6> box{};
+        std::uint64_t triangles = 0u;
+    };
+    const auto cook = [&](CanonicalGeometryAsset asset, Cooked& out) {
+        std::vector<TerminalDomainCaptureV5> capture;
+        CookEvidenceV4 evidence;
+        GeometryCookExecutionV4 execution;
+        execution.threads = 1u;
+        execution.terminalCapture = &capture;
+        const auto cooked = CookGeometryAssetV4(asset, recipe, evidence, execution);
+        if (capture.size() != 1u) throw std::runtime_error("Vegetation part must have exactly one material domain");
+        out.terminal = std::move(capture[0]);
+        std::copy_n(cooked.boundsSphere, 4, out.sphere.begin());
+        std::copy_n(cooked.boundsMin, 3, out.box.begin());
+        std::copy_n(cooked.boundsMax, 3, out.box.begin() + 3);
+        out.triangles = evidence.sourceTriangles;
+        out.asset = std::move(asset);
+    };
+    std::vector<std::uint32_t> ids;
+    for (const auto& [id, spec] : specs) ids.push_back(id);
+    std::map<std::uint32_t, std::size_t> slot;
+    for (std::size_t i = 0u; i < ids.size(); ++i) slot[ids[i]] = i;
+    std::vector<Cooked> parts(ids.size());
+    ParallelFor(ids.size(), threads, [&](std::size_t i) { cook(ReadCanonicalPrototype(specs.at(ids[i]).path), parts[i]); });
+    const double partMs = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - started).count();
+    std::map<std::string, CoverageImageV5> coverages;
+    for (const auto& [id, spec] : specs)
+        if (spec.coverage != "-" && !coverages.count(spec.coverage)) coverages.emplace(spec.coverage, ReadCoverageImageV5(spec.coverage));
+
+    std::ostringstream report;
+    report.precision(9);
+    report << "{\"schema\":\"eengine-vegetation-assembly-report-v1\",\"parts\":" << parts.size() << ",\"partCookMilliseconds\":" << partMs << ",\"assemblies\":[";
+    std::uint64_t totalChecks = 0u, failures = 0u;
+    for (std::size_t a = 0u; a < assemblies.size(); ++a) {
+        const auto& assembly = assemblies[a];
+        std::map<std::uint32_t, std::vector<std::pair<std::uint32_t, std::array<float, 12>>>> byMaterial;
+        for (const auto& c : assembly.components) byMaterial[specs.at(c.first).material].push_back(c);
+        report << (a ? "," : "") << "{\"name\":\"" << assembly.name << "\",\"components\":" << assembly.components.size() << ",\"domains\":[";
+        bool firstDomain = true;
+        for (const auto& [material, components] : byMaterial) {
+            std::vector<const CanonicalGeometryAsset*> assets;
+            std::vector<std::uint32_t> assetPart;
+            std::map<std::uint32_t, std::uint32_t> assetOf;
+            std::vector<AssemblyComponentV5> split;
+            std::string coverage = "-";
+            for (const auto& [part, m] : components) {
+                auto [it, inserted] = assetOf.try_emplace(part, std::uint32_t(assets.size()));
+                if (inserted) { assets.push_back(&parts[slot.at(part)].asset); assetPart.push_back(part); }
+                split.push_back({it->second, m});
+                coverage = specs.at(part).coverage;
+            }
+            const auto parts2 = SplitAssemblyPartsV5(assets, split, assembly.size, {});
+            std::vector<Cooked> merged(parts2.parts.size());
+            AssemblyDomainInputV5 input;
+            input.threads = threads;
+            input.coverage = coverage == "-" ? nullptr : &coverages.at(coverage);
+            for (std::size_t p = 0u; p < parts2.parts.size(); ++p) {
+                const Cooked* cooked = nullptr;
+                if (parts2.parts[p].sourceAsset != kInvalidId) cooked = &parts[slot.at(assetPart[parts2.parts[p].sourceAsset])];
+                else { cook(parts2.parts[p].merged, merged[p]); cooked = &merged[p]; }
+                input.partTerminals.push_back(&cooked->terminal);
+                input.partBoundsSphere.insert(input.partBoundsSphere.end(), cooked->sphere.begin(), cooked->sphere.end());
+                input.partBoundsBox.insert(input.partBoundsBox.end(), cooked->box.begin(), cooked->box.end());
+            }
+            input.instances = parts2.instances;
+            const auto result = BuildAssemblyDomainV5(input, recipe);
+            std::uint64_t checks = 0u;
+            std::string error;
+            try { checks = ValidateAssemblyDomainV5(result); } catch (const std::exception& e) { error = e.what(); ++failures; }
+            totalChecks += checks;
+            report << (firstDomain ? "" : ",") << "{\"material\":" << material << ",\"parts\":" << parts2.parts.size()
+                   << ",\"mergedComponents\":" << parts2.mergedComponents << ",\"invariantChecks\":" << checks
+                   << ",\"valid\":" << (error.empty() ? "true" : "false") << ",\"error\":\"" << error << "\",\"result\":"
+                   << AssemblyDomainReportJsonV5(result) << "}";
+            firstDomain = false;
+            std::cerr << assembly.name << " material " << material << ": " << result.partRefs.size() << " instances, level0 "
+                      << result.level0Triangles << " tris, " << result.lod.levels << " levels, roots " << result.rootClusters
+                      << (error.empty() ? "" : " INVALID: " + error) << "\n";
+        }
+        report << "]}";
+    }
+    const double totalMs = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - started).count();
+    report << "],\"invariantChecks\":" << totalChecks << ",\"invalidDomains\":" << failures << ",\"wallMilliseconds\":" << totalMs << "}";
+    std::filesystem::create_directories(eengine::asset::NativePath(outDir));
+    std::ofstream out(eengine::asset::NativePath(outDir + "/assembly-report.json"));
+    out << report.str() << "\n";
+    if (!out) throw std::runtime_error("Cannot write assembly report");
+    std::cout << "{\"assemblies\":" << assemblies.size() << ",\"parts\":" << parts.size() << ",\"invariantChecks\":" << totalChecks
+              << ",\"invalidDomains\":" << failures << ",\"wallMilliseconds\":" << totalMs << "}\n";
+    return failures == 0u ? 0 : 1;
+}
 }
 
 int RunCommand(int argc, char** argv) {
@@ -106,6 +251,15 @@ int RunCommand(int argc, char** argv) {
             eengine::asset::ValidateOegPackV4File(argv[2], !metadataOnly);
             std::cout << "{\"valid\":true,\"path\":\"" << argv[2] << "\"}\n";
             return 0;
+        }
+        if (std::string(argv[1]) == "vegetation-assembly") {
+            if (argc != 4 && argc != 6) throw std::runtime_error("vegetation-assembly requires a job file and an output directory");
+            std::uint32_t threads = std::max(1u, std::thread::hardware_concurrency());
+            if (argc == 6) {
+                if (std::string(argv[4]) != "--threads") throw std::runtime_error("unknown vegetation-assembly option");
+                threads = std::max(1u, ParseU32(argv[5], "threads"));
+            }
+            return RunVegetationAssembly(argv[2], argv[3], threads);
         }
         if (std::string(argv[1]) == "cardify") {
             if (argc < 5) throw std::runtime_error("cardify requires input prototype, coverage image and output prototype");

@@ -255,6 +255,22 @@ GI P50 2.69 ms，整帧 GPU P95 19.5 ms；参考 arcade / atrium / gallery 1.63 
 - 合成图（512²，圆盘 + 带孔圆环 + 6 px 斜条 + 3 个 1 px 杂点 + 不透明角块，8×8 网格 128 个三角形）：容差 0.5 时 IoU 0.994，输出 208 个三角形，面积误差 < 2%；容差 2 时 IoU 0.974，146 个三角形。
 - 卡片几何化的耗时：全部 67 个图元一次 50 s（含标定，每个材质最多 8 档）。
 
+## 2.10 装配粗层（M1-4，2026-11-23，Pine，离线 CPU 12 线程）
+
+条件：`assembly-stage-a.mjs`（asset-core `vegetation-assembly`），默认 recipe（meshlet 128/128，组 16 个 meshlet，简化比 0.5）。产物 `.local/pine-vegetation/assembly-v1/`（未提交）。
+
+| 项 | 数值 |
+| --- | ---: |
+| 部件资产 / 装配 / 材质域 | 77 / 17 / 62 |
+| 每个装配的部件实例 | 167–2,112 |
+| 被合并的小组件 | 435 |
+| 根 cluster 不是 1 的域 | 0 |
+| 最深层数 | 16 |
+| 第 0 层三角形（合计） | 3,363,476 |
+| 更粗层三角形（合计） | 3,321,167 |
+| 不变量检查 / 无效域 | 709,564 / 0 |
+| 耗时（部件 cook / 合计） | 9.5 s / 22.0 s |
+
 ## 3. 历史数据
 
 Surfel GI V2 与 GI V3（M0–M5）的隔离实测已随方案退役，见 [GI V3 M0–M5 设计](../history/design/eengine-gi-v3-surface-radiance-2026-11.md) 与 Git `7241c20a` 及之前版本。V6 各阶段的完整过程见 [V6 全引擎收敛记录](../history/implementation/eengine-v6-overall-convergence-2026-11.md)。

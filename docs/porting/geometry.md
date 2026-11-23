@@ -111,6 +111,13 @@ S6 changes only production ownership and entry topology; it does not replace or 
 - engine differences: 轮廓由本地 marching squares（双线性中心值消除马鞍歧义）提取，闭合环的 Douglas–Peucker 是本地实现（Clipper2 的 RDP 固定首尾点，不适合闭合环）；坐标单位 1/256 texel。
 - Local validation: `engine/tests/contract/vegetation-cardify.test.mjs`（合成图 IoU、面积、线性属性精确复现、绕序、线程数无关、损坏输入拒绝）。
 
+## GEO-ASSEMBLY-LOD · 装配粗层的 clod 循环（植被 M1-4）
+
+- Local owner/source: `engine/tools/asset-core/src/geometry/GeometryCooker.cpp::BuildCoarseClusterLodV5`。
+- Upstream: meshoptimizer `demo/clusterlod.h`（vendor 在 `vendor/meshoptimizer`，revision 见 `source.json`，MIT）的 `clodBuild` 主循环。
+- Adoption: 忠实移植循环（partition → lockBoundary → simplify → outputGroup → clusterize），直接调用同一编译单元里 vendor 的静态函数，不改 vendor 文件。差异：第 0 层由调用方给出（部件终端 cluster，误差 E_proxy，代理号编码为 `refined ≤ −2`），打开 `simplify_fallback_sloppy`，误差合并取最大值，不做边界膨胀。
+- Local validation: `engine/tests/contract/vegetation-assembly-dag.test.mjs`；cook 时 `ValidateAssemblyDomainV5`。
+
 ## GEO-CONTROLS · Orbit camera controls
 
 - Local owner/source: `engine/src/camera/OrbitControls.ts`。
