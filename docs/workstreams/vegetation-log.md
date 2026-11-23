@@ -92,3 +92,10 @@ verifies:
 - Pine（`.local/pine-vegetation/layout-v2/`，9 s）：2,152 个斑块（实例 11 / 427 / 512，三角形中位数 19.7 万），61 个 32 m cell，PlantRecord 3,976 条（树 1,824 + 斑块 2,152），实例行 16,307；868,940 个散布放置全部精确还原，±0 差异 0，1,877 个轴用了 o = 0。
 - 斑块粗层抽样（`.local/pine-vegetation/patch-sample/`，54 个斑块、257 个材质域，100 s）：全部单根、不变量 439 万次检查通过；但第 0 层每实例 1,042 个三角形，外推不可承受（决策记录 M1-6）。修过一个问题：稀疏卡片按部件误差几何化会丢光所有三角形，改为逐级减半容差重试。
 - 契约：`vegetation-cells.test.mjs`（对抗坐标下每个放置恰好进一个斑块、斑块不跨 cell、f32 斑块 × 部件精确还原、−0 被报告、原点回退、记录编解码、行和植物连续、排序、标志与绘制距离、`lod_for` 和散布规则）通过；`vegetation-assembly-manifest.test.mjs` 仍通过（`meshTriangles` 支持无索引图元）。
+
+## M1-4b：粗层第 0 层不存拷贝 + 斑块粗层（2026-11-23）
+
+- asset-core：`BuildCoarseClusterLodV5` 的第 0 层按部件实例分组（`meshopt_partitionClusters` 按实例包围中心，一个实例的终端 cluster 全在同一组），第 0 层组成为没有 cluster 的 PART_PROXY 组（误差 G₀、包围体、成员实例），存储从第 1 层开始；`PartRefRecordV5` 加切换误差和代理组；作业加 `firstSimplifyRatio`（斑块 1/8）和 `groundHandoff`（斑块里的 coarse-layer 材质：不建组，切换误差 E_h = max(E_proxy, 包围半径)）；只有一个终端 cluster 的域建一个终端代理组（FLT_MAX）。`ValidateAssemblyDomainV5` 按实现设计 §5.6 的新不变量重写。实现设计 §3.8 PartProxyRecord、§5.6 同步。
+- 契约：`vegetation-assembly-dag.test.mjs` 的 oracle 加了：第 0 层分成多个 PART_PROXY 组且不存储、PART_REF 在代理组处切换、斑块 1/8 首级三角形不到默认的一半且仍单根、地面层接管域不存任何几何；损坏用例改为切换误差 −1 ulp、E_proxy 高于切换误差、实例在两个 / 零个代理组、代理组里存了第 0 层拷贝、cluster 丢失、粗层域标成地面层接管等，全部被拒绝。`vegetation-cells`、`vegetation-position-quantization` 仍通过（7 / 7，57 s）。
+- Pine 全量（`.local/pine-vegetation/coarse-m14b-full/`，17 个装配 + 2,152 个斑块，12 线程，cooker 24.9 s / 合计 43.6 s）：不变量 1,343,706 次检查，0 个无效域。树：62 个域全部单根，存储粗层 332 万三角形（第 0 层 336 万只在内存）。斑块：10,250 个域，4,256 个建粗层（单根，最多 9 级）、5,994 个地面层接管；存储粗层 106 万三角形，对比 M1-6 外推的 8.96 亿 / 67 min。数字见性能基线 2.13。
+- 遗留：粗层写包字节在 M1-8 组序列化后计；地面层接管实例（819,946 个，苔藓和蕨类为主）的中距离表示随 D5（M1-9）。

@@ -1,9 +1,10 @@
-// Assembly coarse-layer oracle (vegetation M1-4).
+// Assembly coarse-layer oracle (vegetation M1-4, M1-4b).
 //   assembly-oracle
 // Synthetic parts: a "twig" of 60 disconnected cards and a closed UV sphere. 300 twig
 // instances (random rotation, scale 0.5–1.5) form one domain. Checks: single root, the
-// PART_REF / PART_PROXY invariant holds, every corruption is rejected, and the part split
-// merges small components without losing triangles. Prints one JSON line.
+// PART_REF / PART_PROXY invariant holds with level 0 not stored (PART_PROXY groups hold whole
+// instances), the 1/8 first ratio of patches, a ground-handoff domain, every corruption is
+// rejected, and the part split merges small components without losing triangles. Prints one JSON line.
 #include "eengine_asset/AssemblyCook.h"
 #include "eengine_asset/CanonicalGeometry.h"
 
@@ -121,15 +122,39 @@ int main() {
         input.threads = 4u;
         const auto result = BuildAssemblyDomainV5(input, recipe);
         const auto checks = ValidateAssemblyDomainV5(result);
-        Check(result.rootClusters == 1u, "disconnected cards must still reach one root cluster");
+        Check(result.rootClusters == 1u, "disconnected cards must still reach one root");
         Check(result.partRefs.size() == 300u, "one PART_REF per instance");
         Check(result.lod.levels >= 3u, "coarse layer has several levels");
+        std::uint64_t stored = 0u, proxyGroups = 0u;
+        for (const auto& g : result.lod.groups) proxyGroups += g.partProxy ? 1u : 0u;
+        for (const auto& c : result.lod.clusters) stored += c.indices.size() / 3u;
+        Check(proxyGroups >= 2u, "level 0 is split into several PART_PROXY groups");
+        Check(stored == result.coarseTriangles && stored < result.level0Triangles, "level 0 is not stored");
         for (const auto& ref : result.partRefs) {
             const auto& m = input.instances[ref.partInstance].transform;
             const auto len = [&](int c) { return std::sqrt(double(m[c * 3]) * m[c * 3] + double(m[c * 3 + 1]) * m[c * 3 + 1] + double(m[c * 3 + 2]) * m[c * 3 + 2]); };
             const double scale = std::max({len(0), len(1), len(2)});
             Check(double(ref.eProxy) >= double(twigCooked.terminal.maxOwnError) * scale, "E_proxy is not conservative");
+            Check(ref.switchError >= ref.eProxy && ref.proxyGroup >= 0, "PART_REF switches at its PART_PROXY group");
         }
+
+        // Patch profile: 1/8 first ratio, still one root and valid.
+        auto patchInput = input;
+        patchInput.firstSimplifyRatio = 0.125f;
+        const auto patch = BuildAssemblyDomainV5(patchInput, recipe);
+        ValidateAssemblyDomainV5(patch);
+        std::uint64_t patchLevel1 = 0u, defaultLevel1 = 0u;
+        for (const auto& c : patch.lod.clusters) if (patch.lod.groups[c.group].depth == 1) patchLevel1 += c.indices.size() / 3u;
+        for (const auto& c : result.lod.clusters) if (result.lod.groups[c.group].depth == 1) defaultLevel1 += c.indices.size() / 3u;
+        Check(patch.rootClusters == 1u && patchLevel1 * 2u < defaultLevel1, "patch first level is simplified harder");
+
+        // Ground handoff: no coarse layer, switch error = max(E_proxy, radius).
+        auto handoffInput = input;
+        handoffInput.groundHandoff = true;
+        const auto handoff = BuildAssemblyDomainV5(handoffInput, recipe);
+        ValidateAssemblyDomainV5(handoff);
+        Check(handoff.lod.groups.empty() && handoff.coarseTriangles == 0u, "ground handoff stores nothing");
+        for (const auto& ref : handoff.partRefs) Check(ref.switchError >= ref.boundsSphere[3] && ref.proxyGroup == kNoProxyGroupV5, "handoff switch error");
 
         // A second domain with one sphere instance and the twig domain must both validate.
         AssemblyDomainInputV5 solid;
@@ -149,23 +174,36 @@ int main() {
             ++attempted;
             if (Rejects(copy)) ++rejected; else std::fprintf(stderr, "FAIL: corruption accepted: %s\n", what);
         };
-        expectReject([](AssemblyDomainResultV5& r) { r.partRefs[5].eProxy = std::nextafter(r.partRefs[5].eProxy, FLT_MAX); }, "E_proxy + 1 ulp");
+        expectReject([](AssemblyDomainResultV5& r) { r.partRefs[5].switchError = std::nextafter(r.partRefs[5].switchError, 0.0f); }, "switch error - 1 ulp");
+        expectReject([](AssemblyDomainResultV5& r) { r.partRefs[5].eProxy = std::nextafter(r.partRefs[5].switchError, FLT_MAX); }, "E_proxy above the switch error");
         expectReject([](AssemblyDomainResultV5& r) {
-            for (auto& c : r.lod.clusters) if (c.proxy >= 0) { c.ownError = std::nextafter(c.ownError, 0.0f); break; }
-        }, "level-0 error - 1 ulp");
-        expectReject([](AssemblyDomainResultV5& r) {
-            for (auto& c : r.lod.clusters) if (c.proxy < 0) { c.ownError = std::nextafter(c.ownError, FLT_MAX); break; }
+            r.lod.clusters[0].ownError = std::nextafter(r.lod.clusters[0].ownError, FLT_MAX);
         }, "coarse own error differs from refined group");
         expectReject([](AssemblyDomainResultV5& r) {
             for (auto& g : r.lod.groups) if (g.error != FLT_MAX && g.depth > 0) { g.error = FLT_MAX; break; }
         }, "second root");
         expectReject([](AssemblyDomainResultV5& r) {
-            for (auto& c : r.lod.clusters) if (c.proxy >= 0) { c.proxy = 299 - c.proxy == c.proxy ? 0 : 299; break; }
-        }, "level-0 cluster points at a different PART_REF");
+            // Move one instance into a second PART_PROXY group.
+            std::int32_t first = -1;
+            for (std::size_t g = 0u; g < r.lod.groups.size(); ++g)
+                if (r.lod.groups[g].partProxy) {
+                    if (first < 0) first = std::int32_t(g);
+                    else { r.lod.groups[g].partInstances.push_back(r.lod.groups[std::size_t(first)].partInstances[0]); break; }
+                }
+        }, "part instance in two PART_PROXY groups");
+        expectReject([](AssemblyDomainResultV5& r) {
+            for (auto& g : r.lod.groups) if (g.partProxy) { g.partInstances.pop_back(); break; }
+        }, "part instance in no PART_PROXY group");
+        expectReject([](AssemblyDomainResultV5& r) {
+            for (auto& g : r.lod.groups) if (g.partProxy) { g.clusters.push_back(0u); break; }
+        }, "level-0 copy stored in a PART_PROXY group");
         expectReject([](AssemblyDomainResultV5& r) {
             for (auto& g : r.lod.groups) if (g.depth == 1) { g.error = std::nextafter(g.error, 0.0f); for (auto& c : r.lod.clusters) if (c.refinedGroup >= 0 && &r.lod.groups[std::size_t(c.refinedGroup)] == &g) c.ownError = g.error; break; }
         }, "group error below its clusters");
-        expectReject([](AssemblyDomainResultV5& r) { r.lod.groups[0].clusters.pop_back(); }, "cluster dropped from its group");
+        expectReject([](AssemblyDomainResultV5& r) {
+            for (auto& g : r.lod.groups) if (!g.partProxy) { g.clusters.pop_back(); break; }
+        }, "cluster dropped from its group");
+        expectReject([](AssemblyDomainResultV5& r) { r.kind = AssemblyDomainKindV5::kGroundHandoff; }, "coarse layer declared as ground handoff");
         Check(rejected == attempted, "every corruption is rejected");
 
         // Part split: 50 tiny components (12 triangles) inside 1 m merge; big ones pass through.

@@ -1180,9 +1180,10 @@ CookedAssetV5 CookGeometryAssetV5(
 }
 
 // Vegetation coarse layer (§5.6). Same loop as clodBuild (vendor/meshoptimizer/clusterlod.h,
-// MIT, revision in source.json), except that level 0 is the caller's clusters instead of a
-// clusterization of a source mesh: each one is a part instance's terminal cluster and carries
-// the instance's E_proxy as its error and the instance ordinal (encoded as refined <= -2).
+// MIT, revision in source.json), except for level 0: the caller's clusters are every part
+// instance's terminal clusters (error E_proxy, instance ordinal encoded as refined <= -2); they
+// are partitioned by whole instance, simplified (first ratio, patches 1/8) and emitted only as
+// PART_PROXY groups without clusters (M1-4b), so storage starts at level 1.
 // Sloppy fallback is enabled so disconnected foliage always reaches a single root cluster.
 void BuildCoarseClusterLodV5(const CoarseLodInputV5& input, const GeometryCookRecipeV4& recipe, CoarseLodOutputV5& output) {
     using namespace clod;
@@ -1223,14 +1224,23 @@ void BuildCoarseClusterLodV5(const CoarseLodInputV5& input, const GeometryCookRe
     config.simplify_fallback_sloppy = true;
     config.simplify_preserve_folds = true; config.simplify_error_clamped = true;
     config.simplify_dilate_borders = false;
+    const float firstRatio = input.firstSimplifyRatio > 0.0f ? input.firstSimplifyRatio : config.simplify_ratio;
+    if (!(firstRatio > 0.0f && firstRatio < 1.0f)) throw std::runtime_error("Coarse layer first simplification ratio must be in (0, 1)");
 
     std::vector<unsigned char> locks(mesh.vertex_count);
     std::vector<unsigned int> remap(mesh.vertex_count);
     meshopt_generatePositionRemap(&remap[0], mesh.vertex_positions, mesh.vertex_count, mesh.vertex_positions_stride);
 
+    // Level 0 (memory only, M1-4b): clusters ordered by part instance.
+    std::vector<std::size_t> seedOrder(input.clusters.size());
+    std::iota(seedOrder.begin(), seedOrder.end(), std::size_t{0});
+    std::stable_sort(seedOrder.begin(), seedOrder.end(), [&](std::size_t a, std::size_t b) { return input.clusters[a].proxy < input.clusters[b].proxy; });
     std::vector<unsigned int> cluster_indices;
     std::vector<Cluster> clusters;
-    for (const auto& seed : input.clusters) {
+    std::vector<std::uint32_t> instanceOf;           // per level-0 cluster
+    std::vector<std::size_t> instanceBegin;          // first level-0 cluster of each instance
+    for (const auto s : seedOrder) {
+        const auto& seed = input.clusters[s];
         if (seed.indices.empty() || seed.indices.size() % 3u != 0u || seed.indices.size() / 3u > recipe.meshletMaxTriangles)
             throw std::runtime_error("Coarse layer level-0 cluster is not a valid meshlet");
         if (!(seed.error >= 0.0f) || !std::isfinite(seed.error) || seed.proxy > 0x3fffffffu)
@@ -1240,6 +1250,7 @@ void BuildCoarseClusterLodV5(const CoarseLodInputV5& input, const GeometryCookRe
         unique.erase(std::unique(unique.begin(), unique.end()), unique.end());
         if (unique.back() >= mesh.vertex_count || unique.size() > recipe.meshletMaxVertices)
             throw std::runtime_error("Coarse layer level-0 cluster exceeds the vertex buffer or meshlet limit");
+        if (instanceOf.empty() || instanceOf.back() != seed.proxy) instanceBegin.push_back(clusters.size());
         Cluster cluster{};
         cluster.vertices = unique.size();
         cluster.index_offset = cluster_indices.size();
@@ -1248,12 +1259,15 @@ void BuildCoarseClusterLodV5(const CoarseLodInputV5& input, const GeometryCookRe
         cluster_indices.insert(cluster_indices.end(), seed.indices.begin(), seed.indices.end());
         cluster.bounds = boundsCompute(mesh, cluster_indices.data() + cluster.index_offset, cluster.index_count, seed.error);
         clusters.push_back(cluster);
+        instanceOf.push_back(seed.proxy);
     }
+    instanceBegin.push_back(clusters.size());
+    const std::size_t instanceCount = instanceBegin.size() - 1u;
 
     output = {};
     const auto append = [](void* opaque, clodGroup group, const clodCluster* emitted, std::size_t count) -> int {
         auto& out = *static_cast<CoarseLodOutputV5*>(opaque);
-        if (out.groups.size() >= 0x01000000u || count == 0u || count > 128u)
+        if (out.groups.size() >= 0x01000000u || count == 0u || count > 128u || group.depth < 1)
             throw std::runtime_error("Coarse layer group exceeds product identity capacity");
         CoarseLodOutputV5::Group g;
         g.depth = group.depth;
@@ -1264,9 +1278,8 @@ void BuildCoarseClusterLodV5(const CoarseLodInputV5& input, const GeometryCookRe
         for (std::size_t i = 0u; i < count; ++i) {
             CoarseLodOutputV5::Cluster c;
             c.indices.assign(emitted[i].indices, emitted[i].indices + emitted[i].index_count);
-            if (emitted[i].refined >= 0) c.refinedGroup = emitted[i].refined;
-            else if (emitted[i].refined <= -2) c.proxy = -2 - emitted[i].refined;
-            else throw std::runtime_error("Coarse layer emitted a source cluster");
+            if (emitted[i].refined < 0) throw std::runtime_error("Coarse layer emitted a level-0 or source cluster");
+            c.refinedGroup = emitted[i].refined;
             c.ownError = emitted[i].bounds.error;
             std::copy_n(emitted[i].bounds.center, 3u, c.sphere);
             c.sphere[3] = emitted[i].bounds.radius;
@@ -1278,15 +1291,99 @@ void BuildCoarseClusterLodV5(const CoarseLodInputV5& input, const GeometryCookRe
         out.levels = std::max(out.levels, std::uint32_t(group.depth + 1));
         return int(id);
     };
+    // A PART_PROXY group: whole part instances, no stored clusters.
+    const auto proxyGroup = [&](const Cluster* group, std::size_t groupSize, const clodBounds& bounds) {
+        CoarseLodOutputV5::Group g;
+        g.depth = 0;
+        g.partProxy = true;
+        g.error = bounds.error;
+        std::copy_n(bounds.center, 3u, g.sphere);
+        g.sphere[3] = bounds.radius;
+        for (std::size_t j = 0u; j < groupSize; ++j) g.partInstances.push_back(std::uint32_t(-2 - group[j].refined));
+        std::sort(g.partInstances.begin(), g.partInstances.end());
+        g.partInstances.erase(std::unique(g.partInstances.begin(), g.partInstances.end()), g.partInstances.end());
+        output.groups.push_back(std::move(g));
+        output.levels = std::max(output.levels, 1u);
+        return int(output.groups.size() - 1u);
+    };
 
     std::vector<Cluster> pending;
     std::vector<unsigned int> pending_indices;
     std::vector<unsigned int> merged, simplified;
-    int depth = 0;
+    if (clusters.size() == 1u) {
+        // A single terminal cluster: no coarse layer, its PART_REF never collapses.
+        clodBounds bounds = clusters[0].bounds;
+        bounds.error = FLT_MAX;
+        proxyGroup(clusters.data(), 1u, bounds);
+        return;
+    }
+    {
+        // Partition whole instances: one partition item per instance (all its clusters).
+        std::vector<unsigned int> group_offsets;
+        const double meanClusters = double(clusters.size()) / double(instanceCount);
+        const auto targetInstances = std::size_t(std::max(1.0, std::round(double(config.partition_size) / meanClusters)));
+        std::vector<unsigned int> part(instanceCount, 0u);
+        std::size_t partitions = 1u;
+        if (instanceCount > targetInstances) {
+            std::vector<unsigned int> counts(instanceCount), flat;
+            flat.reserve(cluster_indices.size());
+            for (std::size_t i = 0u; i < instanceCount; ++i) {
+                std::size_t n = 0u;
+                for (std::size_t c = instanceBegin[i]; c < instanceBegin[i + 1u]; ++c) {
+                    for (std::size_t k = 0u; k < clusters[c].index_count; ++k) flat.push_back(remap[cluster_indices[clusters[c].index_offset + k]]);
+                    n += clusters[c].index_count;
+                }
+                counts[i] = unsigned(n);
+            }
+            partitions = meshopt_partitionClusters(part.data(), flat.data(), flat.size(), counts.data(), instanceCount,
+                mesh.vertex_positions, remap.size(), mesh.vertex_positions_stride, targetInstances);
+            std::vector<float> point(partitions * 3u);
+            for (std::size_t i = 0u; i < instanceCount; ++i) std::copy_n(clusters[instanceBegin[i]].bounds.center, 3u, &point[part[i] * 3u]);
+            std::vector<unsigned int> order(partitions);
+            meshopt_spatialSortRemap(order.data(), point.data(), partitions, sizeof(float) * 3u);
+            for (auto& p : part) p = order[p];
+        }
+        std::vector<unsigned int> offsets(partitions + 1u, 0u);
+        for (std::size_t i = 0u; i < instanceCount; ++i) offsets[part[i] + 1u] += unsigned(instanceBegin[i + 1u] - instanceBegin[i]);
+        for (std::size_t p = 1u; p <= partitions; ++p) offsets[p] += offsets[p - 1u];
+        std::vector<unsigned int> write = offsets;
+        std::vector<Cluster> grouped(clusters.size());
+        for (std::size_t i = 0u; i < instanceCount; ++i)
+            for (std::size_t c = instanceBegin[i]; c < instanceBegin[i + 1u]; ++c) grouped[write[part[i]]++] = clusters[c];
+        clusters.swap(grouped);
+        group_offsets = offsets;
+        lockBoundary(locks, clusters.data(), group_offsets.data(), group_offsets.size() - 1, cluster_indices, remap, mesh.vertex_lock);
+        for (std::size_t i = 0; i + 1 < group_offsets.size(); ++i) {
+            const Cluster* group = clusters.data() + group_offsets[i];
+            const std::size_t group_size = group_offsets[i + 1] - group_offsets[i];
+            if (group_size == 0u) throw std::runtime_error("Coarse layer produced an empty PART_PROXY group");
+            merged.clear();
+            for (std::size_t j = 0; j < group_size; ++j)
+                merged.insert(merged.end(), cluster_indices.begin() + group[j].index_offset,
+                              cluster_indices.begin() + group[j].index_offset + group[j].index_count);
+            const std::size_t target_size = std::size_t((merged.size() / 3) * firstRatio) * 3;
+            clodBounds bounds = boundsMerge(&group[0].bounds, group_size, sizeof(Cluster));
+            float error = 0.f;
+            simplify(simplified, config, mesh, merged, locks, target_size, &error);
+            if (simplified.size() > merged.size() * config.simplify_threshold) {
+                bounds.error = FLT_MAX;
+                proxyGroup(group, group_size, bounds);
+                continue;
+            }
+            bounds.error = std::max(bounds.error, error);
+            const int refined = proxyGroup(group, group_size, bounds);
+            const std::size_t cluster_offset = pending.size();
+            clusterize(pending, pending_indices, config, mesh, simplified.data(), simplified.size(), refined);
+            for (std::size_t j = cluster_offset; j < pending.size(); ++j) pending[j].bounds = bounds;
+        }
+        clusters.swap(pending);
+        cluster_indices.swap(pending_indices);
+    }
+    int depth = 1;
     while (clusters.size() > 1) {
-        std::vector<unsigned int> group_offsets = partition(clusters, config, mesh, cluster_indices, remap);
         pending.clear();
         pending_indices.clear();
+        std::vector<unsigned int> group_offsets = partition(clusters, config, mesh, cluster_indices, remap);
         lockBoundary(locks, clusters.data(), group_offsets.data(), group_offsets.size() - 1, cluster_indices, remap, mesh.vertex_lock);
         for (std::size_t i = 0; i + 1 < group_offsets.size(); ++i) {
             const Cluster* group = clusters.data() + group_offsets[i];
@@ -1321,4 +1418,210 @@ void BuildCoarseClusterLodV5(const CoarseLodInputV5& input, const GeometryCookRe
     }
 }
 
+namespace {
+
+GeometryHierarchyNodeV5 PartRefNodeV5(const PartRefRecordV5& ref) {
+    GeometryHierarchyNodeV5 node{};
+    std::copy_n(ref.boundsSphere, 4u, node.boundsSphere);
+    std::copy_n(ref.bboxMin, 3u, node.bboxMin);
+    std::copy_n(ref.bboxMax, 3u, node.bboxMax);
+    node.maxParentError = ref.switchError;
+    node.packedNodeData = PackPartRefV5(ref.partInstance);
+    return node;
+}
+
+/** Appends PART_REF leaves (and fanout-8 internal levels) for `instances`; returns the top level range. */
+std::pair<std::uint32_t, std::uint32_t> AppendPartRefTreeV5(std::vector<GeometryHierarchyNodeV5>& nodes,
+    const std::vector<PartRefRecordV5>& refs, const std::vector<std::uint32_t>& instances) {
+    std::uint32_t begin = std::uint32_t(nodes.size()), count = std::uint32_t(instances.size());
+    for (const auto i : instances) nodes.push_back(PartRefNodeV5(refs.at(i)));
+    while (count > 8u) {
+        const auto parentBegin = std::uint32_t(nodes.size());
+        for (std::uint32_t i = 0u; i < count; i += 8u) {
+            const auto children = std::min(8u, count - i);
+            GeometryHierarchyNodeV5 parent = nodes[begin + i];
+            parent.packedNodeData = PackInternalNodeV4(begin + i, children);
+            for (std::uint32_t j = 1u; j < children; ++j) {
+                const auto& child = nodes[begin + i + j];
+                MergeSphere(parent.boundsSphere, child.boundsSphere, parent.boundsSphere);
+                MergeAabb(parent.bboxMin, parent.bboxMax, child.bboxMin, child.bboxMax, parent.bboxMin, parent.bboxMax);
+                parent.maxParentError = std::max(parent.maxParentError, child.maxParentError);
+            }
+            nodes.push_back(parent);
+        }
+        begin = parentBegin;
+        count = (count + 7u) / 8u;
+    }
+    return {begin, count};
+}
+
+}  // namespace
+
+CookedAssetV5 SerializeAssemblyDomainV5(AssemblyDomainResultV5& result, std::uint32_t materialId,
+                                        int positionStepLog2, std::uint32_t bootstrapLevels, CookEvidenceV4& evidence,
+                                        std::vector<std::uint32_t>& proxyGroupOf) {
+    MaterialDomain& source = result.coarseMesh;
+    source.materialId = materialId;
+    const auto& lod = result.lod;
+    auto& refs = result.partRefs;
+    proxyGroupOf.assign(refs.size(), kInvalidId);
+    CookedAssetV5 output;
+    output.positionStepLog2 = positionStepLog2;
+    std::vector<Group> groups(lod.groups.size());
+    std::vector<Meshlet> meshlets;
+    std::uint32_t nextPrimitive = 0u;
+    std::uint8_t maxPayloadLevel = 0u;
+    for (std::size_t g = 0u; g < lod.groups.size(); ++g) {
+        const auto& in = lod.groups[g];
+        if (in.depth < 0 || in.depth > 254) throw std::runtime_error("Coarse layer depth exceeds the group LOD range");
+        auto& group = groups[g];
+        group.id = std::uint32_t(g);
+        group.lodLevel = std::uint8_t(in.depth);
+        group.parentError = in.error;
+        std::copy_n(in.sphere, 3u, group.sphere);
+        group.sphere[3] = std::nextafter(in.sphere[3], kInfinity);
+        std::fill_n(group.bboxMin, 3u, kInfinity);
+        std::fill_n(group.bboxMax, 3u, -kInfinity);
+        if (!in.partProxy) maxPayloadLevel = std::max(maxPayloadLevel, group.lodLevel);
+        for (const auto c : in.clusters) {
+            const auto& cluster = lod.clusters.at(c);
+            Meshlet meshlet;
+            meshlet.vertices.resize(cluster.indices.size());
+            meshlet.triangles.resize(cluster.indices.size());
+            meshlet.vertices.resize(clodLocalIndices(meshlet.vertices.data(), meshlet.triangles.data(), cluster.indices.data(), cluster.indices.size()));
+            meshlet.groupId = group.id;
+            meshlet.refineGroupId = std::uint32_t(cluster.refinedGroup);
+            ComputeBounds(source, meshlet, {});
+            MergeAabb(group.bboxMin, group.bboxMax, meshlet.bboxMin, meshlet.bboxMax, group.bboxMin, group.bboxMax);
+            for (std::size_t t = 0u; t < cluster.indices.size() / 3u; ++t) meshlet.stablePrimitiveIds.push_back(nextPrimitive++);
+            group.meshletIds.push_back(std::uint32_t(meshlets.size()));
+            meshlets.push_back(std::move(meshlet));
+        }
+    }
+    std::vector<QuantizedMeshletV5> quantized = QuantizeDomainV5(source, groups, meshlets, positionStepLog2, output.maxQuantizationError);
+    output.wideMeshlets = std::uint32_t(std::count_if(quantized.begin(), quantized.end(), [](const auto& q) { return q.wide; }));
+    // PART_PROXY groups: bounds of their part instances; PART_REFs switch at the quantized error.
+    for (std::size_t g = 0u; g < lod.groups.size(); ++g) {
+        if (!lod.groups[g].partProxy) continue;
+        auto& group = groups[g];
+        bool first = true;
+        for (const auto i : lod.groups[g].partInstances) {
+            auto& ref = refs.at(i);
+            ref.switchError = group.parentError;
+            if (first) { std::copy_n(ref.boundsSphere, 4u, group.sphere); first = false; }
+            else MergeSphere(group.sphere, ref.boundsSphere, group.sphere);
+            MergeAabb(group.bboxMin, group.bboxMax, ref.bboxMin, ref.bboxMax, group.bboxMin, group.bboxMax);
+        }
+    }
+    for (const auto& ref : refs)
+        if (!(ref.switchError >= ref.eProxy)) throw std::runtime_error("Serialized PART_REF switches below E_proxy");
+
+    const auto liveMask = std::uint16_t(source.attributeMask & source.emissionMask);
+    const bool exactSigns = (liveMask & kAttributeTangent) && std::all_of(source.vertices.begin(), source.vertices.end(),
+        [](const auto& vertex) { return vertex.tangent[3] == -1.0f || vertex.tangent[3] == 1.0f; });
+    const auto format = GeometryVertexFormatV5(liveMask, (liveMask & kAttributeTangent) ? (exactSigns ? 1u : 2u) : 0u, std::int8_t(positionStepLog2));
+    if (!meshlets.empty()) output.vertexFormats.push_back(format);
+
+    std::vector<std::uint32_t> order(groups.size());
+    std::iota(order.begin(), order.end(), 0u);
+    std::stable_sort(order.begin(), order.end(), [&](std::uint32_t a, std::uint32_t b) {
+        return groups[a].lodLevel != groups[b].lodLevel ? groups[a].lodLevel > groups[b].lodLevel : a < b;
+    });
+    std::vector<std::uint32_t> oldToSerialized(groups.size());
+    for (std::uint32_t i = 0u; i < order.size(); ++i) oldToSerialized[order[i]] = i;
+    std::vector<std::uint8_t> hasCoarseParent(groups.size(), 0u);
+    for (const auto& meshlet : meshlets) hasCoarseParent.at(meshlet.refineGroupId) = 1u;
+    const int bootstrapFloor = int(maxPayloadLevel) + 1 - int(std::max(1u, bootstrapLevels));
+    for (const auto oldId : order) {
+        const bool proxy = lod.groups[oldId].partProxy;
+        const bool bootstrap = !hasCoarseParent[oldId] || int(groups[oldId].lodLevel) >= bootstrapFloor;
+        SerializedGroupV4 serialized;
+        if (proxy) {
+            // Header only (meshletCount 0); never paged, payloadBytes 0 in the group directory.
+            GroupHeaderV5 header{};
+            std::copy_n(groups[oldId].sphere, 4u, header.boundsSphere);
+            std::copy_n(groups[oldId].bboxMin, 3u, header.bboxMin);
+            std::copy_n(groups[oldId].bboxMax, 3u, header.bboxMax);
+            header.parentError = groups[oldId].parentError;
+            header.meshletHeaderOffset = header.triangleDataOffset = header.vertexDataOffset = 64u;
+            serialized.bytes.resize(64u, 0u);
+            EncodeRecordV4(serialized.bytes.data(), header);
+            serialized.lodLevel = 0u;
+            serialized.flags = kGroupV5PartProxy;
+            for (const auto i : lod.groups[oldId].partInstances) proxyGroupOf[i] = oldToSerialized[oldId];
+        } else {
+            serialized = SerializeGroupV5(source, groups[oldId], meshlets, quantized, oldToSerialized, 0u, format, evidence);
+        }
+        if (bootstrap) serialized.flags |= kGroupBootstrap;
+        serialized.localStableId = oldToSerialized[oldId];
+        output.groups.push_back(std::move(serialized));
+    }
+
+    // Hierarchy: clod spatial hierarchy over the groups, PART_PROXY leaves replaced by PART_REF trees.
+    std::uint32_t root = 0u;
+    if (!groups.empty()) {
+        output.hierarchy = BuildGeometryHierarchy(groups, oldToSerialized, root);
+        std::vector<std::uint32_t> serializedToOld(groups.size());
+        for (std::uint32_t i = 0u; i < order.size(); ++i) serializedToOld[i] = order[i];
+        const auto leaves = output.hierarchy.size();
+        for (std::size_t n = 0u; n < leaves; ++n) {
+            const auto packed = output.hierarchy[n].packedNodeData;
+            if (!IsGroupLeafV4(packed)) continue;
+            const auto old = serializedToOld.at((packed >> 1u) & 0x00ffffffu);
+            if (!lod.groups[old].partProxy) continue;
+            const auto [begin, count] = AppendPartRefTreeV5(output.hierarchy, refs, lod.groups[old].partInstances);
+            auto& node = output.hierarchy[n];
+            node.packedNodeData = PackInternalNodeV4(begin, count);
+            node.maxParentError = groups[old].parentError;
+        }
+    } else {
+        // Ground handoff: PART_REFs only, spatially ordered.
+        std::vector<std::uint32_t> instances(refs.size());
+        std::iota(instances.begin(), instances.end(), 0u);
+        std::vector<float> points;
+        for (const auto& ref : refs) points.insert(points.end(), ref.boundsSphere, ref.boundsSphere + 3);
+        std::vector<unsigned int> remap(refs.size());
+        meshopt_spatialSortRemap(remap.data(), points.data(), refs.size(), sizeof(float) * 3u);
+        for (std::uint32_t i = 0u; i < refs.size(); ++i) instances[remap[i]] = i;
+        const auto [begin, count] = AppendPartRefTreeV5(output.hierarchy, refs, instances);
+        if (count == 1u) root = begin;
+        else {
+            GeometryHierarchyNodeV5 top = output.hierarchy[begin];
+            top.packedNodeData = PackInternalNodeV4(begin, count);
+            for (std::uint32_t j = 1u; j < count; ++j) {
+                const auto& child = output.hierarchy[begin + j];
+                MergeSphere(top.boundsSphere, child.boundsSphere, top.boundsSphere);
+                MergeAabb(top.bboxMin, top.bboxMax, child.bboxMin, child.bboxMax, top.bboxMin, top.bboxMax);
+                top.maxParentError = std::max(top.maxParentError, child.maxParentError);
+            }
+            root = std::uint32_t(output.hierarchy.size());
+            output.hierarchy.push_back(top);
+        }
+    }
+    output.rootNodeIndices.push_back(root);
+    // Asset bounds: every payload group and every part instance.
+    bool first = true;
+    const auto add = [&](const float* sphere, const float* bmin, const float* bmax) {
+        if (first) { std::copy_n(sphere, 4u, output.boundsSphere); std::copy_n(bmin, 3u, output.boundsMin); std::copy_n(bmax, 3u, output.boundsMax); first = false; return; }
+        MergeSphere(output.boundsSphere, sphere, output.boundsSphere);
+        MergeAabb(output.boundsMin, output.boundsMax, bmin, bmax, output.boundsMin, output.boundsMax);
+    };
+    for (const auto& ref : refs) add(ref.boundsSphere, ref.bboxMin, ref.bboxMax);
+    for (std::size_t g = 0u; g < groups.size(); ++g) if (!lod.groups[g].partProxy) add(groups[g].sphere, groups[g].bboxMin, groups[g].bboxMax);
+    output.sourceTriangleCount = 0u;
+    output.leafMeshletCount = 0u;
+    output.totalMeshletCount = std::uint32_t(meshlets.size());
+    Sha256Builder identity;
+    identity.Add("EENGINE-VEGETATION-DOMAIN-V5", 28u);
+    for (const auto& group : output.groups) { const auto d = Sha256(group.bytes); identity.Add(d.data(), d.size()); }
+    for (const auto& node : output.hierarchy) identity.Add(&node, sizeof(node));
+    for (const auto& ref : refs) { identity.Add(ref.boundsSphere, sizeof(ref.boundsSphere)); identity.Add(&ref.switchError, 4u); identity.Add(&ref.eProxy, 4u); }
+    output.assetId = identity.Finish();
+    evidence.groups += output.groups.size();
+    evidence.hierarchyNodes += output.hierarchy.size();
+    evidence.parentMeshlets += meshlets.size();
+    return output;
+}
+
 }  // namespace eengine::asset
+

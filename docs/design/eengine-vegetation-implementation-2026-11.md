@@ -156,7 +156,7 @@ verifies:
 
 `PART_REF` 节点的其他字段：
 - `boundsSphere`、`bboxMin/Max` = 该部件实例在装配空间里的包围体（部件资产包围体 × 部件变换）。
-- `maxParentError` = **E_proxy**：替代这个部件的装配粗层组的误差（装配空间，见 §5.6 的不变量）。
+- `maxParentError` = **切换误差**：部件实例所在 PART_PROXY 组的误差 G₀（替代这个部件的装配粗层从这里开始回答；没有粗层时为 FLT_MAX；斑块里地面层接管的材质为 E_h，见 §5.6 的不变量）。
 
 TS：`hierarchyNodeIsPartRefV5(packed) = (packed & 1) === 0 && (packed >>> 28) === 0`；`hierarchyNodePartInstanceV5(packed) = (packed >>> 1) & 0x07ffffff`。C++ 同名函数在 `GeometryAbi.h`。
 
@@ -298,7 +298,7 @@ let p  = vec3f(ip) * q;                              // q 是 2 的幂，乘法�
 | 56 | u32 | `proxyGroup`（这个部件对应的 PART_PROXY 组 id） |
 | 60 | u32 | 保留，写 0 |
 
-**PartProxyRecord（16 B）**：`group u32`、`domainAsset u32`、`partInstance u32`（`PartInstance` 表的全局序号，不是域内序号）、`error f32`（E_proxy，装配空间）。
+**PartProxyRecord（16 B）**：`group u32`、`domainAsset u32`、`partInstance u32`（`PartInstance` 表的全局序号，不是域内序号）、`error f32`（切换误差，即代理组误差 G₀，装配空间；M1-4b 起第 0 层不存拷贝，见 §5.6）。没有代理组的部件实例（斑块里地面层接管的材质）没有这条记录，`PartInstance.proxyGroup = 0xffffffff`。
 
 **ImpostorDescriptor（64 B）**
 
@@ -539,12 +539,14 @@ fn veg_rand(pixel: vec2u, frame: u32, plant_seed: u32, channel: u32) -> f32
 `src/vegetation/AssemblyDag.cpp` 的 `BuildAssemblyDomainV5`；DAG 循环 `BuildCoarseClusterLodV5` 在 `GeometryCooker.cpp`（clod 实现所在的编译单元）。对每个装配的每个材质域：
 
 1. 部件按正常 recipe cook，`GeometryCookExecutionV4::terminalCapture` 取出它的终端（根）cluster：渲染时的位置（含边界膨胀）、源属性、每个 cluster 自身误差。同一部件的终端 cluster 按顶点字节焊接回共享顶点，避免粗层在 cluster 之间开裂。
-2. 每个部件实例 i：E_proxy(i) = 部件终端 cluster 最大自身误差 × 变换最大缩放（转成 f32 时向上取整）；终端 cluster 变换到装配空间作为第 0 层，误差都是 E_proxy(i)，代理号 i。部件处于 coarse-layer 模式（M1-3）时，第 0 层先按部件自身误差做卡片几何化再重新分 cluster，E_proxy 加上轮廓容差。
-3. 从第 0 层开始走 clod 的同一循环（partition → 锁边界 → 合并简化 → 重新分 cluster），打开 sloppy 回退，所以不相连的针叶卡片也能收敛到 1 个根 cluster；误差 = max(子误差, 简化误差)。
-4. 每个部件实例一条记录（`PartRefRecordV5`）：装配空间包围球 / 盒、E_proxy。它同时是 `PART_REF` 节点（`maxParentError = E_proxy`）和 `PartProxyRecord`（第 0 层 cluster 的 `refineGroupId` 指向的代理组，误差 E_proxy）。
-5. 写包（组序列化、量化顶点、BVH 节点）在 M1-8 和位置量化（M1-5）一起做；M1-4 的产物是内存结构和报告。
+2. 每个部件实例 i：E_proxy(i) = 部件终端 cluster 最大自身误差（量化后的组误差，含 δ）× 变换最大缩放（转成 f32 时向上取整）；终端 cluster 变换到装配空间，作为**只在内存里的第 0 层**（简化的输入，不写包），代理号 i。部件处于 coarse-layer 模式（M1-3）时，第 0 层先按部件自身误差做卡片几何化再重新分 cluster，E_proxy 加上轮廓容差。
+3. **第 0 层按部件实例分组**（M1-4b，决策记录 M1-6）：一个实例的终端 cluster 全在同一组；按实例的包围中心做空间划分（`meshopt_partitionClusters`，每组平均 `groupTargetMeshlets` 个 cluster）。每个第 0 层组是一个 **PART_PROXY 组**：没有 cluster，只存误差 G₀ = max(成员 E_proxy, 本组简化误差) 和包围体；组内每个实例的 `PART_REF` 都在 G₀ 处切换（`maxParentError = G₀ ≥ E_proxy`，[E_proxy, G₀) 之间由部件自己的终端 cluster 回答，画的三角形和原来的第 0 层拷贝相同）。第 0 层组的简化比例：装配用 recipe 的比例，**斑块用 1/8**。存储从第 1 层开始，之后走 clod 的同一循环（partition → 锁边界 → 合并简化 → 重新分 cluster），打开 sloppy 回退，所以不相连的针叶卡片也能收敛到 1 个根 cluster；误差 = max(子误差, 简化误差)。
+4. 只有一个终端 cluster 的域不建粗层：一个终端 PART_PROXY 组（误差 FLT_MAX），`PART_REF` 永不折叠。
+5. **斑块里的 coarse-layer 材质（苔藓、蕨类、pine_cover）不建粗层**（地面层接管，`groundHandoff`）：`PART_REF` 没有代理组（`proxyGroup = 0xffffffff`），`maxParentError` = E_h = max(E_proxy, 实例包围半径)，投影误差小于阈值后不再画，由地面层接管（M5 加溶解）；是否改用体素由 D5 定（M1-9）。
+6. 每个部件实例一条记录（`PartRefRecordV5`）：装配空间包围球 / 盒、E_proxy、切换误差（G₀、FLT_MAX 或 E_h）和代理组。它同时是 `PART_REF` 节点和 `PartProxyRecord`（§3.8，误差字段存切换误差）。
+7. 写包（组序列化、量化顶点、BVH 节点）在 M1-8 和位置量化（M1-5）一起做。
 
-**不变量（`ValidateAssemblyDomainV5`，cook 时必跑）**：第 0 层 cluster 的误差与它的 `PART_REF` 的 E_proxy 逐位相等；非第 0 层 cluster 的误差与它简化自的组逐位相等，组误差不小于其中 cluster 的误差，深度严格递增；每个非终端组都有更粗一级的 cluster，终端组没有；全域恰好 1 个根 cluster；对每个 cluster 在一组阈值（0、两端误差、它们相邻的浮点数、中点）上，"更细的表示回答 / 本 cluster 回答 / 更粗的表示回答"恰好一个成立，第 0 层的"更细"就是 `PART_REF` 展开（E_proxy > t）。
+**不变量（`ValidateAssemblyDomainV5`，cook 时必跑）**：第 0 层组恰好是 PART_PROXY 组（没有 cluster），每个部件实例恰好属于一个；`PART_REF` 的切换误差与它的代理组误差逐位相等，且不小于 E_proxy；第 1 层及以上 cluster 的误差与它简化自的组逐位相等，组误差不小于其中 cluster 的误差，深度严格递增；每个非终端组都有更粗一级的 cluster，终端组没有；全域恰好 1 个根（根 cluster 或终端代理组里的 `PART_REF`）；对每个 cluster 在一组阈值（0、两端误差、它们相邻的浮点数、中点）上，"更细的表示回答 / 本 cluster 回答 / 更粗的表示回答"恰好一个成立，简化自代理组的 cluster 的"更细"就是组内每个 `PART_REF` 展开（切换误差 > t）。`groundHandoff` 域没有组，每个 `PART_REF` 的切换误差有限且不小于 E_proxy。
 
 ### 5.7 体素切换与体素化
 

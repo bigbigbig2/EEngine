@@ -320,6 +320,12 @@ int RunVegetationAssembly(const std::string& jobPath, const std::string& outDir,
                 input.partBoundsBox.insert(input.partBoundsBox.end(), cooked->box.begin(), cooked->box.end());
             }
             input.instances = parts2.instances;
+            if (assembly.patch) {
+                // Decision M1-6 / M1-4b: patches simplify their first level to 1/8, and coarse-layer
+                // materials (MASK kept on the part) hand off to the ground layer instead of a coarse layer.
+                input.firstSimplifyRatio = 0.125f;
+                input.groundHandoff = input.coverage != nullptr;
+            }
             const auto result = BuildAssemblyDomainV5(input, recipe);
             std::uint64_t checks = 0u;
             std::string error;

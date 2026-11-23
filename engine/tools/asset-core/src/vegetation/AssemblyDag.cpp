@@ -317,12 +317,14 @@ AssemblyDomainResultV5 BuildAssemblyDomainV5(const AssemblyDomainInputV5& input,
     if (input.partBoundsSphere.size() != partCount * 4u || input.partBoundsBox.size() != partCount * 6u)
         throw std::runtime_error("Assembly domain part bounds are incomplete");
     AssemblyDomainResultV5 result;
+    result.kind = input.groundHandoff ? AssemblyDomainKindV5::kGroundHandoff : AssemblyDomainKindV5::kCoarseLayer;
     std::vector<WeldedPart> parts(partCount);
     std::uint16_t attributeMask = 0u;
     std::uint32_t meshletFlags = 0u;
     for (std::size_t p = 0u; p < partCount; ++p) {
         parts[p] = Weld(*input.partTerminals[p]);
-        if (input.coverage && (parts[p].meshletFlags & kMeshletMask))
+        // Ground-handoff domains have no coarse layer, so nothing is cardified (decision M1-6).
+        if (!input.groundHandoff && input.coverage && (parts[p].meshletFlags & kMeshletMask))
             parts[p] = CardifyTerminal(parts[p], *input.coverage, recipe, input.threads, result.cardify);
         attributeMask |= parts[p].attributeMask;
         const auto flags = parts[p].meshletFlags;
@@ -334,24 +336,14 @@ AssemblyDomainResultV5 BuildAssemblyDomainV5(const AssemblyDomainInputV5& input,
     mesh.attributeMask = attributeMask;
     CoarseLodInputV5 lodInput;
     lodInput.mesh = &mesh;
+    lodInput.firstSimplifyRatio = input.firstSimplifyRatio;
     result.partRefs.resize(input.instances.size());
     for (std::size_t i = 0u; i < input.instances.size(); ++i) {
         const auto& instance = input.instances[i];
         const auto& part = parts.at(instance.part);
         const Affine& m = instance.transform;
         const double scale = MaxScale(m);
-        const auto normal = NormalMatrix(m);
         const float eProxy = RoundUpToFloat(double(part.error) * scale);
-        const auto base = std::uint32_t(mesh.vertices.size());
-        for (const auto& v : part.vertices) mesh.vertices.push_back(TransformVertex(m, normal, v));
-        for (const auto& c : part.clusters) {
-            CoarseLodInputV5::Cluster seed;
-            seed.proxy = std::uint32_t(i);
-            seed.error = eProxy;
-            for (const auto index : c) seed.indices.push_back(base + index);
-            result.level0Triangles += c.size() / 3u;
-            lodInput.clusters.push_back(std::move(seed));
-        }
         auto& ref = result.partRefs[i];
         ref.partInstance = std::uint32_t(i);
         ref.eProxy = eProxy;
@@ -361,12 +353,41 @@ AssemblyDomainResultV5 BuildAssemblyDomainV5(const AssemblyDomainInputV5& input,
         const Box box = TransformedBox(m, &input.partBoundsBox[instance.part * 6u], &input.partBoundsBox[instance.part * 6u + 3u]);
         std::copy_n(box.min, 3, ref.bboxMin);
         std::copy_n(box.max, 3, ref.bboxMax);
+        for (const auto& c : part.clusters) result.level0Triangles += c.size() / 3u;
+        if (input.groundHandoff) {
+            // E_h: never below the instance's own terminal error, and at least its size, so a
+            // part whose DAG is a single level does not vanish at once (decision M1-4b).
+            ref.switchError = std::max(eProxy, ref.boundsSphere[3]);
+            continue;
+        }
+        const auto normal = NormalMatrix(m);
+        const auto base = std::uint32_t(mesh.vertices.size());
+        for (const auto& v : part.vertices) mesh.vertices.push_back(TransformVertex(m, normal, v));
+        for (const auto& c : part.clusters) {
+            CoarseLodInputV5::Cluster seed;
+            seed.proxy = std::uint32_t(i);
+            seed.error = eProxy;
+            for (const auto index : c) seed.indices.push_back(base + index);
+            lodInput.clusters.push_back(std::move(seed));
+        }
     }
-    BuildCoarseClusterLodV5(lodInput, recipe, result.lod);
-    for (const auto& g : result.lod.groups)
-        if (g.error == FLT_MAX) result.rootClusters += std::uint32_t(g.clusters.size());
-    for (const auto& c : result.lod.clusters)
-        if (c.proxy < 0) result.coarseTriangles += c.indices.size() / 3u;
+    if (!input.groundHandoff) {
+        BuildCoarseClusterLodV5(lodInput, recipe, result.lod);
+        for (std::size_t g = 0u; g < result.lod.groups.size(); ++g) {
+            const auto& group = result.lod.groups[g];
+            if (group.partProxy) {
+                for (const auto i : group.partInstances) {
+                    auto& ref = result.partRefs.at(i);
+                    ref.proxyGroup = std::int32_t(g);
+                    ref.switchError = group.error;
+                }
+                if (group.error == FLT_MAX) result.rootClusters += std::uint32_t(group.partInstances.size());
+            } else if (group.error == FLT_MAX) {
+                result.rootClusters += std::uint32_t(group.clusters.size());
+            }
+        }
+        for (const auto& c : result.lod.clusters) result.coarseTriangles += c.indices.size() / 3u;
+    }
     result.wallMilliseconds = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - started).count();
     return result;
 }
@@ -375,87 +396,121 @@ std::uint64_t ValidateAssemblyDomainV5(const AssemblyDomainResultV5& r) {
     const auto fail = [](const std::string& what) { throw std::runtime_error("Assembly coarse layer: " + what); };
     const auto& groups = r.lod.groups;
     const auto& clusters = r.lod.clusters;
-    std::vector<std::uint32_t> seenInGroup(clusters.size(), 0u), refinedBy(groups.size(), 0u), level0Of(r.partRefs.size(), 0u);
+    if (r.partRefs.empty()) fail("domain has no PART_REF");
+    for (std::size_t p = 0u; p < r.partRefs.size(); ++p) {
+        const auto& ref = r.partRefs[p];
+        if (ref.partInstance != p) fail("PART_REF ordinal is not its index");
+        if (!(ref.eProxy >= 0.0f) || !std::isfinite(ref.eProxy)) fail("E_proxy is NaN, negative or infinite");
+        if (!(ref.switchError >= ref.eProxy)) fail("PART_REF switches below its part's own terminal error");
+    }
+    if (r.kind == AssemblyDomainKindV5::kGroundHandoff) {
+        if (!groups.empty() || !clusters.empty()) fail("ground-handoff domain has a coarse layer");
+        std::uint64_t checks = 0u;
+        for (const auto& ref : r.partRefs) {
+            if (ref.proxyGroup != kNoProxyGroupV5) fail("ground-handoff PART_REF has a proxy group");
+            if (!std::isfinite(ref.switchError) || ref.switchError == FLT_MAX || !(ref.switchError > 0.0f)) fail("ground-handoff switch error must be finite and positive");
+            ++checks;
+        }
+        return checks;
+    }
+    std::vector<std::uint32_t> seenInGroup(clusters.size(), 0u), refinedBy(groups.size(), 0u), proxyOf(r.partRefs.size(), 0u);
+    std::uint32_t roots = 0u;
     for (std::size_t g = 0u; g < groups.size(); ++g) {
-        if (groups[g].clusters.empty()) fail("empty group");
-        if (!(groups[g].error >= 0.0f)) fail("group error is NaN or negative");
-        for (const auto c : groups[g].clusters) {
+        const auto& group = groups[g];
+        if (!(group.error >= 0.0f)) fail("group error is NaN or negative");
+        if (group.partProxy != (group.depth == 0)) fail("depth-0 groups must be exactly the PART_PROXY groups");
+        if (group.partProxy) {
+            if (!group.clusters.empty() || group.partInstances.empty()) fail("PART_PROXY group stores clusters or has no part instance");
+            for (const auto i : group.partInstances) {
+                if (i >= r.partRefs.size()) fail("PART_PROXY group lists a missing part instance");
+                proxyOf[i]++;
+                const auto& ref = r.partRefs[i];
+                if (ref.proxyGroup != std::int32_t(g)) fail("PART_REF and its PART_PROXY group disagree");
+                if (std::memcmp(&ref.switchError, &group.error, 4) != 0) fail("PART_REF switch error differs from its PART_PROXY group error");
+            }
+            if (group.error == FLT_MAX) roots += std::uint32_t(group.partInstances.size());
+            continue;
+        }
+        if (group.clusters.empty() || !group.partInstances.empty()) fail("coarse group is empty or lists part instances");
+        for (const auto c : group.clusters) {
             if (c >= clusters.size() || clusters[c].group != g) fail("group lists a foreign cluster");
             seenInGroup[c]++;
         }
+        if (group.error == FLT_MAX) roots += std::uint32_t(group.clusters.size());
     }
-    std::uint32_t roots = 0u;
+    for (std::size_t p = 0u; p < r.partRefs.size(); ++p)
+        if (proxyOf[p] != 1u) fail("part instance belongs to no PART_PROXY group or to several");
     for (std::size_t c = 0u; c < clusters.size(); ++c) {
         const auto& cluster = clusters[c];
         if (seenInGroup[c] != 1u) fail("cluster belongs to no group or to several");
         const auto& group = groups[cluster.group];
-        if (group.error == FLT_MAX) roots++;
         if (!(cluster.ownError <= group.error)) fail("cluster error exceeds its group error");
-        if (cluster.proxy >= 0) {
-            if (cluster.refinedGroup != -1 || std::size_t(cluster.proxy) >= r.partRefs.size()) fail("level-0 cluster has an invalid proxy");
-            const float e = r.partRefs[std::size_t(cluster.proxy)].eProxy;
-            if (std::memcmp(&e, &cluster.ownError, 4) != 0) fail("level-0 cluster error differs from its PART_REF E_proxy");
-            if (group.depth != 0) fail("level-0 cluster outside depth 0");
-            level0Of[std::size_t(cluster.proxy)]++;
-        } else {
-            if (cluster.refinedGroup < 0 || std::size_t(cluster.refinedGroup) >= groups.size()) fail("coarse cluster has no refined group");
-            const auto& fine = groups[std::size_t(cluster.refinedGroup)];
-            if (fine.error == FLT_MAX) fail("a terminal group is refined");
-            if (std::memcmp(&fine.error, &cluster.ownError, 4) != 0) fail("coarse cluster error differs from its refined group error");
-            if (!(fine.depth < group.depth)) fail("refined group is not at a finer depth");
-            refinedBy[std::size_t(cluster.refinedGroup)]++;
-        }
+        if (cluster.refinedGroup < 0 || std::size_t(cluster.refinedGroup) >= groups.size()) fail("coarse cluster has no refined group");
+        const auto& fine = groups[std::size_t(cluster.refinedGroup)];
+        if (fine.error == FLT_MAX) fail("a terminal group is refined");
+        if (std::memcmp(&fine.error, &cluster.ownError, 4) != 0) fail("coarse cluster error differs from its refined group error");
+        if (!(fine.depth < group.depth)) fail("refined group is not at a finer depth");
+        refinedBy[std::size_t(cluster.refinedGroup)]++;
     }
     for (std::size_t g = 0u; g < groups.size(); ++g) {
         const bool terminal = groups[g].error == FLT_MAX;
         if (terminal && refinedBy[g] != 0u) fail("terminal group has coarser clusters");
         if (!terminal && refinedBy[g] == 0u) fail("non-terminal group has no coarser representation");
     }
-    if (roots != 1u) fail("expected exactly one root cluster, found " + std::to_string(roots));
-    for (std::size_t p = 0u; p < r.partRefs.size(); ++p)
-        if (level0Of[p] == 0u) fail("part instance has no level-0 cluster");
+    if (roots != 1u) fail("expected exactly one root, found " + std::to_string(roots));
 
     // Threshold sweep. A cluster with own error e in a group with error G answers for t in [e, G);
-    // the PART_REF answers for t < E_proxy; a group with error G is replaced for t >= G.
+    // a group with error G is replaced for t >= G; a PART_REF is expanded for t < switch error.
     std::uint64_t checks = 0u;
     for (const auto& cluster : clusters) {
         const float own = cluster.ownError, upper = groups[cluster.group].error;
         const float probes[] = {0.0f, own, std::nextafter(own, 0.0f), std::nextafter(own, FLT_MAX),
                                 upper, std::nextafter(upper, 0.0f), std::nextafter(upper, FLT_MAX), own * 0.5f + upper * 0.5f};
+        const auto& fine = groups[std::size_t(cluster.refinedGroup)];
         for (const float t : probes) {
             if (!(t >= 0.0f) || t == FLT_MAX) continue;
             const bool below = t < own;                // a finer representation answers
             const bool drawn = own <= t && t < upper;  // this cluster answers
             const bool replaced = t >= upper;          // a coarser representation answers
             if (int(below) + int(drawn) + int(replaced) != 1) fail("threshold is answered by no or several states");
-            if (cluster.proxy >= 0) {
-                const bool expanded = r.partRefs[std::size_t(cluster.proxy)].eProxy > t;  // PART_REF rule
-                if (expanded != below) fail("PART_REF expansion and level-0 copy disagree");
-            } else {
-                // Finer side: the refined group's own clusters are drawn exactly when it is not replaced.
-                const auto& fine = groups[std::size_t(cluster.refinedGroup)];
-                if ((t >= fine.error) != !below) fail("coarse cluster and its refined group disagree");
-            }
+            if ((t >= fine.error) != !below) fail("coarse cluster and its refined group disagree");
+            if (fine.partProxy)
+                for (const auto i : fine.partInstances)
+                    if ((r.partRefs[i].switchError > t) != below) fail("PART_REF expansion and the coarse layer disagree");
             ++checks;
         }
     }
+    // Terminal PART_PROXY groups: their PART_REFs answer every threshold.
+    for (const auto& group : groups)
+        if (group.partProxy && group.error == FLT_MAX)
+            for (const auto i : group.partInstances) {
+                if (!(r.partRefs[i].switchError > 0.0f)) fail("terminal PART_REF does not answer");
+                ++checks;
+            }
     return checks;
 }
 
 std::string AssemblyDomainReportJsonV5(const AssemblyDomainResultV5& r) {
-    float minE = FLT_MAX, maxE = 0.0f;
-    for (const auto& ref : r.partRefs) { minE = std::min(minE, ref.eProxy); maxE = std::max(maxE, ref.eProxy); }
+    float minE = FLT_MAX, maxE = 0.0f, maxSwitch = 0.0f;
+    for (const auto& ref : r.partRefs) {
+        minE = std::min(minE, ref.eProxy); maxE = std::max(maxE, ref.eProxy);
+        if (ref.switchError != FLT_MAX) maxSwitch = std::max(maxSwitch, ref.switchError);
+    }
     std::vector<std::uint64_t> perLevel(r.lod.levels + 1u, 0u);
+    std::uint32_t proxyGroups = 0u;
+    for (const auto& g : r.lod.groups) proxyGroups += g.partProxy ? 1u : 0u;
     for (const auto& c : r.lod.clusters) perLevel[std::size_t(r.lod.groups[c.group].depth)] += c.indices.size() / 3u;
     std::ostringstream s;
     s.precision(9);
-    s << "{\"partInstances\":" << r.partRefs.size() << ",\"vertices\":" << r.coarseMesh.vertices.size()
+    s << "{\"kind\":\"" << (r.kind == AssemblyDomainKindV5::kGroundHandoff ? "ground-handoff" : "coarse-layer") << "\""
+      << ",\"partInstances\":" << r.partRefs.size() << ",\"vertices\":" << r.coarseMesh.vertices.size()
       << ",\"level0Triangles\":" << r.level0Triangles << ",\"coarseTriangles\":" << r.coarseTriangles
-      << ",\"groups\":" << r.lod.groups.size() << ",\"clusters\":" << r.lod.clusters.size() << ",\"levels\":" << r.lod.levels
-      << ",\"rootClusters\":" << r.rootClusters << ",\"eProxyMin\":" << minE << ",\"eProxyMax\":" << maxE << ",\"trianglesPerDepth\":[";
+      << ",\"groups\":" << r.lod.groups.size() << ",\"proxyGroups\":" << proxyGroups << ",\"clusters\":" << r.lod.clusters.size() << ",\"levels\":" << r.lod.levels
+      << ",\"rootClusters\":" << r.rootClusters << ",\"eProxyMin\":" << minE << ",\"eProxyMax\":" << maxE << ",\"switchErrorMax\":" << maxSwitch << ",\"trianglesPerDepth\":[";
     for (std::size_t i = 0u; i < perLevel.size(); ++i) s << (i ? "," : "") << perLevel[i];
     s << "],\"cardifiedTriangles\":" << r.cardify.outputTriangles << ",\"wallMilliseconds\":" << r.wallMilliseconds << "}";
     return s.str();
 }
 
 }  // namespace eengine::asset
+
