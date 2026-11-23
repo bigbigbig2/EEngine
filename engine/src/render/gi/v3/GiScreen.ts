@@ -3,11 +3,14 @@ import type { ResourceAccounting, ResourceHandle } from "../../../gpu/ResourceAc
 import { geometryQueryPipelines } from "../../../gpu/GeometryQueryPipelines.js";
 import { beginNativeComputePass } from "../../../devtools/NativeScopes.js";
 import {
+  GI_RADIANCE_CAPTURE_BINDINGS as C,
+  GI_RADIANCE_CAPTURE_WORKGROUP,
   GI_SCREEN_ABI,
   GI_SCREEN_BINDINGS as B,
   GI_SCREEN_PROBE_HISTORY,
   GI_SCREEN_PROBE_REGIONS,
   GI_SCREEN_STAGES,
+  giRadianceCaptureWgsl,
   giScreenWgsl,
   type GiScreenStage
 } from "../../../shaders/gi_screen.js";
@@ -30,6 +33,9 @@ export const GI_SCREEN_SCOPES: Readonly<Record<GiScreenStage, number>> = Object.
   denoise_far: 240,
   temporal: 237
 });
+
+/** Devtools scope id of the GI U1 radiance capture (NativeScopeCatalog). */
+export const GI_RADIANCE_CAPTURE_SCOPE = 315;
 
 export type GiScreenResolution = "half" | "full";
 
@@ -61,6 +67,9 @@ export interface GiScreenCapacity {
   readonly outputWidth: number;
   readonly outputHeight: number;
   readonly outputShift: 0 | 1;
+  /** Radiance history extent (GI U1): half the internal extent in both profiles. */
+  readonly radianceWidth: number;
+  readonly radianceHeight: number;
   readonly raysPerFrame: number;
   readonly rayBytes: number;
   readonly probeBytes: number;
@@ -84,6 +93,8 @@ export function planGiScreenCapacity(width: number, height: number, policy: GiSc
   const outputShift = policy.resolution === "half" ? 1 : 0;
   const outputWidth = Math.max(1, Math.ceil(width / (1 << outputShift)));
   const outputHeight = Math.max(1, Math.ceil(height / (1 << outputShift)));
+  const radianceWidth = Math.ceil(width / 2);
+  const radianceHeight = Math.ceil(height / 2);
   const raysPerFrame = traceBatches * activeColumns * activeRows * GI_SCREEN_ABI.raysPerProbe;
   const probeCount = probeColumns * probeRows;
   // Probe grid (W8): two raw grids written in turn, near- and far-filtered copies and
@@ -96,9 +107,14 @@ export function planGiScreenCapacity(width: number, height: number, policy: GiSc
   const rayBytes = 2 * raysPerFrame * GI_SCREEN_ABI.rayBytes;
   const bufferBytes = GI_SCREEN_ABI.frameBytes + rayBytes + probeBytes + workBytes;
   // Reconstruction, denoise scratch and two temporal histories (rgba16float), the
-  // sky visibility / reactivity pair of Native Surface (rgba8unorm, W7 P0-2) and the
-  // D texel surface cache (rgba32float, W7 A1).
-  const textureBytes = 4 * outputWidth * outputHeight * 8 + 2 * outputWidth * outputHeight * 4 + outputWidth * outputHeight * 16;
+  // sky visibility / reactivity pair of Native Surface (rgba8unorm, W7 P0-2), the
+  // D texel surface cache (rgba32float, W7 A1) and the radiance history (rgba16float,
+  // half internal extent, GI U1).
+  const textureBytes =
+    4 * outputWidth * outputHeight * 8 +
+    2 * outputWidth * outputHeight * 4 +
+    outputWidth * outputHeight * 16 +
+    radianceWidth * radianceHeight * 8;
   return Object.freeze({
     width,
     height,
@@ -110,6 +126,8 @@ export function planGiScreenCapacity(width: number, height: number, policy: GiSc
     outputWidth,
     outputHeight,
     outputShift,
+    radianceWidth,
+    radianceHeight,
     raysPerFrame,
     rayBytes,
     probeBytes,
@@ -144,6 +162,8 @@ export function giScreenTracedSlot(capacity: GiScreenCapacity, serial: number, t
 
 interface ScreenPipelines {
   readonly stages: ReadonlyMap<GiScreenStage, GPUComputePipeline>;
+  /** GI U1 radiance capture (its own layout, CAPTURE_LAYOUT). */
+  readonly capture: GPUComputePipeline;
 }
 
 const SCREEN_LAYOUT: readonly GPUBindGroupLayoutEntry[] = [
@@ -171,7 +191,21 @@ const SCREEN_LAYOUT: readonly GPUBindGroupLayoutEntry[] = [
     visibility: GPUShaderStage.COMPUTE,
     storageTexture: { format: "rgba32float", access: "write-only" }
   },
-  { binding: B.visibilityHistory, visibility: GPUShaderStage.COMPUTE, texture: { sampleType: "unfilterable-float" } }
+  { binding: B.visibilityHistory, visibility: GPUShaderStage.COMPUTE, texture: { sampleType: "unfilterable-float" } },
+  { binding: B.radianceHistory, visibility: GPUShaderStage.COMPUTE, texture: { sampleType: "unfilterable-float" } }
+];
+
+/** GI U1 radiance capture group (giRadianceCaptureWgsl). */
+const CAPTURE_LAYOUT: readonly GPUBindGroupLayoutEntry[] = [
+  { binding: C.frame, visibility: GPUShaderStage.COMPUTE, buffer: { type: "uniform" } },
+  { binding: C.depth, visibility: GPUShaderStage.COMPUTE, texture: { sampleType: "depth" } },
+  { binding: C.radiance, visibility: GPUShaderStage.COMPUTE, texture: { sampleType: "unfilterable-float" } },
+  { binding: C.exposure, visibility: GPUShaderStage.COMPUTE, buffer: { type: "read-only-storage" } },
+  {
+    binding: C.output,
+    visibility: GPUShaderStage.COMPUTE,
+    storageTexture: { format: "rgba16float", access: "write-only" }
+  }
 ];
 
 const pipelineCache = new WeakMap<GPUDevice, Map<string, Promise<ScreenPipelines>>>();
@@ -198,6 +232,14 @@ function screenPipelines(lighting: GiWorldLighting): Promise<ScreenPipelines> {
       label: "GI V3/screen probes",
       code: giScreenWgsl(variant.physical, variant.clouds)
     });
+    const captureLayout = device.createPipelineLayout({
+      label: "GI V3/radiance capture",
+      bindGroupLayouts: [cache.layouts.obtainBindGroupLayout({ entries: [...CAPTURE_LAYOUT] })]
+    });
+    const captureModule = device.createShaderModule({
+      label: "GI V3/radiance capture",
+      code: giRadianceCaptureWgsl()
+    });
     pending = (async () => {
       const stages = new Map<GiScreenStage, GPUComputePipeline>();
       for (const stage of GI_SCREEN_STAGES) {
@@ -210,7 +252,12 @@ function screenPipelines(lighting: GiWorldLighting): Promise<ScreenPipelines> {
           })
         );
       }
-      return { stages };
+      const capture = await device.createComputePipelineAsync({
+        label: "GI V3/radiance capture",
+        layout: captureLayout,
+        compute: { module: captureModule, entryPoint: "radiance_capture" }
+      });
+      return { stages, capture };
     })();
     perDevice.set(key, pending);
     const failed = pending;
@@ -250,14 +297,24 @@ export interface GiScreenFrame {
   readonly lightingResponse?: boolean;
 }
 
+/** GI U1 radiance capture input, encoded after Native Surface in the same command. */
+export interface GiScreenCaptureInput {
+  /** Native Surface/HDR: pre-SSR opaque radiance, linear Rec2020 x P (rgba16float, internal extent). */
+  readonly radiance: GPUTexture;
+  /** Final opaque reverse-Z depth (depth32float, internal extent). */
+  readonly depth: GPUTexture;
+  /** GPU pre-exposure P Native Surface multiplied by this frame (f32 at offset 0). */
+  readonly exposure: GPUBuffer;
+}
+
 const RESPONSE_PROBE_HISTORY = 2;
 const RESPONSE_TEMPORAL_ALPHA = 0.5;
 
 /**
  * Per-View screen probe owner (design §7.5). Persistent: the probe grid (two raw
  * grids written in turn, two filtered copies and the thin-geometry side cache), the traced-ray scratch, the reconstruction and two
- * temporal D histories. Thirteen fixed compute passes per frame, independent of
- * material and light counts. D is the history written this frame.
+ * temporal D histories, and the radiance history (GI U1). Thirteen fixed compute passes per frame, independent of
+ * material and light counts, plus the radiance capture after Native Surface. D is the history written this frame.
  */
 export class GiScreen extends GiGpuOwner {
   readonly capacity: GiScreenCapacity;
@@ -274,6 +331,10 @@ export class GiScreen extends GiGpuOwner {
   /** D texel surface cache (W7 A1) and the 1x1 stand-in bound on its unused side. */
   private readonly geometry: GPUTexture;
   private readonly geometryDummy: GPUTexture;
+  /** GI U1: last captured opaque radiance (half internal extent). hit_resolve reads
+   * it in the frame after its capture; one texture suffices because the capture of a
+   * frame runs after that frame's screen passes. */
+  private readonly radianceHistory: GPUTexture;
   private readonly textureHandles: ResourceHandle[] = [];
   private readonly frameWords = new Uint32Array(GI_SCREEN_ABI.frameBytes / 4);
   private readonly views = new Map<GPUTexture, GPUTextureView>();
@@ -283,6 +344,11 @@ export class GiScreen extends GiGpuOwner {
   } | null = null;
   private parity = 0;
   private historyValid = false;
+  /** GI U1: the most recently submitted frame captured its radiance. */
+  private radianceValid = false;
+  /** GI U1: capture state of the frame being encoded (set by encode, marked by encodeCapture). */
+  private encoding: { readonly command: GPUCommandContext; captured: boolean } | null = null;
+  private captureGroup: { readonly key: readonly unknown[]; readonly group: GPUBindGroup } | null = null;
   private previous: { readonly position: number[]; readonly forward: number[]; readonly viewProjection: Float32Array } | null =
     null;
   private submittedFrames = 0;
@@ -313,10 +379,15 @@ export class GiScreen extends GiGpuOwner {
         GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST | GPUBufferUsage.COPY_SRC
       );
       this.work = this.allocate("screen hit queue", capacity.workBytes, GPUBufferUsage.STORAGE);
-      const texture = (label: string, format: GPUTextureFormat = "rgba16float"): GPUTexture => {
+      const texture = (
+        label: string,
+        format: GPUTextureFormat = "rgba16float",
+        width = capacity.outputWidth,
+        height = capacity.outputHeight
+      ): GPUTexture => {
         const resource = device.createTexture({
           label: `GI V3/screen ${label}`,
-          size: [capacity.outputWidth, capacity.outputHeight],
+          size: [width, height],
           format,
           // COPY_SRC: diagnostic/oracle readback only; never read back by frames.
           usage: GPUTextureUsage.STORAGE_BINDING | GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_SRC
@@ -328,7 +399,7 @@ export class GiScreen extends GiGpuOwner {
             owner: "GI V3/screen probes",
             category: "resident",
             label: resource.label,
-            bytes: capacity.outputWidth * capacity.outputHeight * (format === "rgba8unorm" ? 4 : format === "rgba32float" ? 16 : 8)
+            bytes: width * height * (format === "rgba8unorm" ? 4 : format === "rgba32float" ? 16 : 8)
           },
           resource
         );
@@ -342,6 +413,7 @@ export class GiScreen extends GiGpuOwner {
       this.skyVisibilities = [texture("sky visibility 0", "rgba8unorm"), texture("sky visibility 1", "rgba8unorm")];
       this.denoised = texture("denoise scratch");
       this.geometry = texture("surface cache", "rgba32float");
+      this.radianceHistory = texture("radiance history", "rgba16float", capacity.radianceWidth, capacity.radianceHeight);
       this.geometryDummy = device.createTexture({
         label: "GI V3/screen surface cache stand-in",
         size: [1, 1],
@@ -396,8 +468,23 @@ export class GiScreen extends GiGpuOwner {
   }
 
   /** Oracle/diagnostic access (COPY_SRC); frames never read these back. */
-  get diagnosticResources(): { readonly probes: GPUBuffer; readonly rays: GPUBuffer; readonly reconstructed: GPUTexture } {
-    return { probes: this.probes, rays: this.rays, reconstructed: this.reconstructed };
+  get diagnosticResources(): {
+    readonly probes: GPUBuffer;
+    readonly rays: GPUBuffer;
+    readonly reconstructed: GPUTexture;
+    readonly radianceHistory: GPUTexture;
+  } {
+    return { probes: this.probes, rays: this.rays, reconstructed: this.reconstructed, radianceHistory: this.radianceHistory };
+  }
+
+  /** GI U1 diagnostics: whether the next encoded frame reads a captured radiance history. */
+  get radianceHistoryValid(): boolean {
+    return this.radianceValid;
+  }
+
+  /** GI U1 radiance history: read by this frame's screen passes, then written by its capture. */
+  get radiance(): GPUTexture {
+    return this.radianceHistory;
   }
 
   get frames(): number {
@@ -466,7 +553,8 @@ export class GiScreen extends GiGpuOwner {
               { binding: B.work, resource: { buffer: this.work } },
               { binding: B.geometry, resource: this.view(writesGeometry ? this.geometryDummy : this.geometry) },
               { binding: B.geometryOutput, resource: this.view(writesGeometry ? this.geometry : this.geometryDummy) },
-              { binding: B.visibilityHistory, resource: this.view(this.skyVisibilities[1 - parity]!) }
+              { binding: B.visibilityHistory, resource: this.view(this.skyVisibilities[1 - parity]!) },
+              { binding: B.radianceHistory, resource: this.view(this.radianceHistory) }
             ]
           })
         );
@@ -476,7 +564,13 @@ export class GiScreen extends GiGpuOwner {
     return groups;
   }
 
-  private writeFrame(input: GiScreenFrame, phase: number, parity: number, historyValid: boolean): void {
+  private writeFrame(
+    input: GiScreenFrame,
+    phase: number,
+    parity: number,
+    historyValid: boolean,
+    radianceValid: boolean
+  ): void {
     const capacity = this.capacity;
     const words = this.frameWords;
     const floats = new Float32Array(words.buffer);
@@ -497,8 +591,9 @@ export class GiScreen extends GiGpuOwner {
     floats.set(camera.viewProjection, 28);
     floats.set(camera.inverseViewProjection, 44);
     floats.set(previous.viewProjection, 60);
-    // reserved.x: probe history cap in traces (W6 S6); yzw unused.
-    floats.set([response ? RESPONSE_PROBE_HISTORY : GI_SCREEN_PROBE_HISTORY, 0, 0, 0], 76);
+    // reserved.x: probe history cap in traces (W6 S6); y: last frame's radiance was
+    // captured (GI U1, hit_resolve reads radiance_history); zw unused.
+    floats.set([response ? RESPONSE_PROBE_HISTORY : GI_SCREEN_PROBE_HISTORY, radianceValid ? 1 : 0, 0, 0], 76);
     // grid (W8): the raw probe grid follows the D history parity; this frame writes
     // one and reprojects the previous frame's from the other.
     const written = parity === 0 ? GI_SCREEN_PROBE_REGIONS.rawA : GI_SCREEN_PROBE_REGIONS.rawB;
@@ -524,8 +619,11 @@ export class GiScreen extends GiGpuOwner {
     input.lighting.observe(command);
     const parity = (this.parity + 1) & 1;
     const historyValid = this.historyValid && !input.resetHistory;
+    // GI U1: the radiance history belongs to the previous submitted frame of this
+    // View only if that frame captured it; a reset drops it with the D history.
+    const radianceValid = this.radianceValid && !input.resetHistory;
     const phase = input.serial & 3;
-    this.writeFrame(input, phase, parity, historyValid);
+    this.writeFrame(input, phase, parity, historyValid, radianceValid);
     const capacity = this.capacity;
     const groups = this.screenGroups(input, pipelines.screenLayout);
     const frameGroup = groups[parity * 4]!;
@@ -570,32 +668,85 @@ export class GiScreen extends GiGpuOwner {
       forward: [...camera.forward],
       viewProjection: Float32Array.from(camera.viewProjection)
     };
+    const encoding = { command, captured: false };
+    this.encoding = encoding;
     command.observeSubmission({
       submitted: () => {
         this.parity = parity;
         this.historyValid = true;
+        this.radianceValid = encoding.captured;
         this.previous = committed;
         this.submittedFrames++;
       },
       aborted: () => {},
       failed: () => {
         this.historyValid = false;
+        this.radianceValid = false;
       }
     });
+  }
+
+  /**
+   * GI U1: captures this frame's opaque radiance for the next frame's screen hits.
+   * Encode after Native Surface wrote `radiance` and after this frame's screen passes
+   * (they read the previous capture from the same texture); the FrameGraph orders both.
+   * A frame that skips it (debug views that rewrite Native Surface/HDR) leaves the
+   * next frame without a radiance history: its screen hits take the voxel fallback.
+   */
+  encodeCapture(command: GPUCommandContext, input: GiScreenCaptureInput, pipelines: ScreenPipelinesHandle): void {
+    const encoding = this.encoding;
+    if (!this.valid || command.closed || encoding === null || encoding.command !== command) {
+      throw new Error("GI radiance capture requires this frame's screen passes in the same command");
+    }
+    if (input.radiance.width !== this.capacity.width || input.radiance.height !== this.capacity.height) {
+      throw new Error("GI radiance capture requires the admitted internal extent");
+    }
+    if (input.depth.width !== this.capacity.width || input.depth.height !== this.capacity.height) {
+      throw new Error("GI radiance capture requires the admitted internal extent");
+    }
+    const key = [input.radiance, input.depth, input.exposure, pipelines.captureLayout];
+    let cached = this.captureGroup;
+    if (cached === null || !key.every((value, index) => value === cached!.key[index])) {
+      const group = this.device.createBindGroup({
+        label: "GI V3/radiance capture",
+        layout: pipelines.captureLayout,
+        entries: [
+          { binding: C.frame, resource: { buffer: this.frameBuffer } },
+          { binding: C.depth, resource: this.view(input.depth) },
+          { binding: C.radiance, resource: input.radiance.createView() },
+          { binding: C.exposure, resource: { buffer: input.exposure, offset: 0, size: 4 } },
+          { binding: C.output, resource: this.view(this.radianceHistory) }
+        ]
+      });
+      cached = { key, group };
+      this.captureGroup = cached;
+    }
+    const pass = beginNativeComputePass(command, GI_RADIANCE_CAPTURE_SCOPE, { label: "GI V3/radiance capture" });
+    pass.setPipeline(pipelines.capture);
+    pass.setBindGroup(0, cached.group);
+    pass.dispatchWorkgroups(
+      Math.ceil(this.capacity.radianceWidth / GI_RADIANCE_CAPTURE_WORKGROUP),
+      Math.ceil(this.capacity.radianceHeight / GI_RADIANCE_CAPTURE_WORKGROUP)
+    );
+    pass.end();
+    encoding.captured = true;
   }
 
   /** Resolve the pipelines of the lighting owner's variant if already compiled. */
   static async pipelines(lighting: GiWorldLighting): Promise<ScreenPipelinesHandle> {
     const resolved = await screenPipelines(lighting);
-    const screenLayout = geometryQueryPipelines(lighting.device).layouts.obtainBindGroupLayout({
-      entries: [...SCREEN_LAYOUT]
-    });
-    return Object.freeze({ stages: resolved.stages, screenLayout, lighting });
+    const layouts = geometryQueryPipelines(lighting.device).layouts;
+    const screenLayout = layouts.obtainBindGroupLayout({ entries: [...SCREEN_LAYOUT] });
+    const captureLayout = layouts.obtainBindGroupLayout({ entries: [...CAPTURE_LAYOUT] });
+    return Object.freeze({ stages: resolved.stages, screenLayout, capture: resolved.capture, captureLayout, lighting });
   }
 }
 
 export interface ScreenPipelinesHandle {
   readonly stages: ReadonlyMap<GiScreenStage, GPUComputePipeline>;
   readonly screenLayout: GPUBindGroupLayout;
+  /** GI U1 radiance capture pipeline and its group layout. */
+  readonly capture: GPUComputePipeline;
+  readonly captureLayout: GPUBindGroupLayout;
   readonly lighting: GiWorldLighting;
 }

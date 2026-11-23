@@ -33,6 +33,7 @@ const LIMITS = Object.freeze({
   largeRelative: 1e-2, // a ray counts as "large" above this relative error ...
   largeFraction: 0.002, // ... and at most this fraction of rays may be large
   screenHits: 0.01, // coverage: the fixture must exercise each path
+  screenRadiance: 0.8, // GI U1: share of screen hits that read last frame's radiance (static camera)
   worldHits: 0.1,
   environment: 0.005
 });
@@ -187,7 +188,11 @@ export async function runGiScreenEquivalenceGpu() {
           ...(B.work === undefined ? [] : [{ binding: B.work, resource: { buffer: referenceWork } }]),
           ...(readGeometry === null ? [] : [{ binding: B.geometry, resource: readGeometry }]),
           ...(writeGeometry === null ? [] : [{ binding: B.geometryOutput, resource: writeGeometry }]),
-          ...(readVisibility === null ? [] : [{ binding: B.visibilityHistory, resource: readVisibility }])
+          ...(readVisibility === null ? [] : [{ binding: B.visibilityHistory, resource: readVisibility }]),
+          // GI U1: the reference reads the same radiance history as production.
+          ...(B.radianceHistory === undefined
+            ? []
+            : [{ binding: B.radianceHistory, resource: this.diagnosticResources.radianceHistory.createView() }])
         ]
       });
       const encoder = command.gpu_encoder;
@@ -232,7 +237,10 @@ export async function runGiScreenEquivalenceGpu() {
     referenceWork.destroy();
 
     const fraction = (name) => (total.classes[name] ?? 0) / Math.max(1, total.traced);
-    const screenHits = fraction("screenVoxel") + fraction("screenSampled") + fraction("screenBlack");
+    // GI U1: screen hits read last frame's radiance, or the voxels when the
+    // reprojection is rejected.
+    const screenHits = fraction("screenRadiance") + fraction("screenFallback") + fraction("screenUnresolved");
+    const reprojected = fraction("screenRadiance") / Math.max(screenHits, 1e-9);
     const summary = {
       reference: reference.label,
       settleMs,
@@ -241,6 +249,7 @@ export async function runGiScreenEquivalenceGpu() {
       traced: total.traced,
       classFractions: Object.fromEntries(Object.keys(total.classes).map((name) => [name, Number(fraction(name).toFixed(4))])),
       classMismatchFraction: total.mismatched / Math.max(1, total.traced),
+      screenRadianceShare: reprojected,
       meanRelative: total.relativeSum / Math.max(1, total.matched),
       maxRelative: total.maxRelative,
       largeFraction: total.large / Math.max(1, total.traced),
@@ -252,6 +261,9 @@ export async function runGiScreenEquivalenceGpu() {
     const failures = [];
     if (errors.length) failures.push(`GPU errors: ${errors.join("; ")}`);
     if (!(screenHits >= LIMITS.screenHits)) failures.push(`fixture covers too few screen hits (${screenHits.toFixed(4)})`);
+    // Static camera after settling: every captured frame follows a captured one, so
+    // the screen hits that fall back are only those the depth test rejects.
+    if (!(reprojected >= LIMITS.screenRadiance)) failures.push(`too few screen hits read last frame's radiance (${reprojected.toFixed(4)})`);
     if (!(fraction("worldVoxel") >= LIMITS.worldHits)) failures.push(`fixture covers too few world hits (${fraction("worldVoxel").toFixed(4)})`);
     if (!(fraction("environmentMiss") >= LIMITS.environment)) failures.push("fixture covers too few sky rays");
     if (!(summary.classMismatchFraction <= LIMITS.classMismatch)) failures.push(`ray class mismatch ${summary.classMismatchFraction}`);

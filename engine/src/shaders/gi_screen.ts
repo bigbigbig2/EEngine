@@ -6,6 +6,7 @@ import {
   giWorldBindingsWgsl
 } from "./gi_trace.js";
 import { giWorldEnvironmentWgsl, GI_WORLD_LIGHTING_BINDINGS } from "./gi_world_lighting.js";
+import { LINEAR_REC2020_TO_REC709_WGSL } from "./working_color.js";
 
 /**
  * Screen probes of scheme S (docs/workstreams/gi-w6.md), thirteen fixed passes per frame.
@@ -25,7 +26,9 @@ import { giWorldEnvironmentWgsl, GI_WORLD_LIGHTING_BINDINGS } from "./gi_world_l
  *                to the compact hit queue (screen_work)
  *   world_resolve one lane per ray: rays that left the screen continue with
  *                gi_world_trace from the screen end point
- *   hit_resolve  one lane per queued screen hit: lighting of the hit surface
+ *   hit_resolve  one lane per queued screen hit: last frame's radiance of the hit
+ *                surface at its reprojected position (GI U1, gi_radiance_capture);
+ *                a rejected reprojection reads the voxels around the hit
  *   project      one lane per traced probe: SH9 of the 36 rays (lower hemisphere
  *                mirrored with the ray mean) and the cosine-weighted sky
  *                visibility, accumulated with the kept probe's history (the same
@@ -69,9 +72,13 @@ import { giWorldEnvironmentWgsl, GI_WORLD_LIGHTING_BINDINGS } from "./gi_world_l
  */
 /** Source of a traced screen-probe ray, stored in rays[].w (0 = no ray). */
 export const GI_SCREEN_RAY_CLASS = Object.freeze({
-  screenVoxel: 1,
-  screenSampled: 2,
-  screenBlack: 3,
+  // GI U1: a screen hit lit by last frame's surface radiance at its reprojected position.
+  screenRadiance: 1,
+  // GI U1: a screen hit whose reprojection was rejected (no captured frame, off last
+  // frame's screen, another surface there): the voxel exitance around the hit.
+  screenFallback: 2,
+  // ... and neither the voxel nor the voxels around the hit resolved: black.
+  screenUnresolved: 3,
   worldVoxel: 4,
   // Left the captured world (the sky); also a step-exhausted ray with neither a
   // resolved cache entry nor a surface around its end point.
@@ -79,7 +86,10 @@ export const GI_SCREEN_RAY_CLASS = Object.freeze({
   // GI world V4: step budget exhausted; the brick radiance cache at the end point.
   // rays[].w = 6 + 0.25 x the cache's sky visibility, which counts towards the
   // probe's sky visibility. round(rays[].w) is the class of every ray.
-  worldCached: 6
+  worldCached: 6,
+  // GI U1 (was counted as a screen hit): step budget exhausted without a resolved
+  // cache entry; the exitance of the surfaces around the end point.
+  worldNearest: 7
 });
 
 /** Class of a rays[].w value (worldCached carries a sky fraction). */
@@ -148,12 +158,42 @@ export const GI_SCREEN_BINDINGS = Object.freeze({
   geometryOutput: 11,
   // Last frame's sky visibility (W7 P0-2): the visibility texture is a pair, the
   // temporal pass reads one and writes the other.
-  visibilityHistory: 12
+  visibilityHistory: 12,
+  // GI U1: last frame's opaque surface radiance (gi_radiance_capture), read by hit_resolve.
+  radianceHistory: 13
 });
 
 const S = GI_SCREEN_BINDINGS;
 const W = GI_WORLD_LIGHTING_BINDINGS;
 const R = GI_SCREEN_PROBE_REGIONS;
+
+/** Frame state of the screen passes and of the radiance capture (GI_SCREEN_ABI.frameBytes). */
+const GI_SCREEN_FRAME_WGSL = /* wgsl */ `
+struct GiScreenFrame {
+  size: vec4u,             // internal width, height, probe columns, probe rows
+  output: vec4u,           // D width, D height, D shift (0 full, 1 half), interleave phase
+  work: vec4u,             // active columns, active rows, frame serial, history valid
+  camera: vec4f,           // world position, screen trace distance (m)
+  forward: vec4f,          // world forward (unit), world trace distance (m)
+  previous_camera: vec4f,  // world position, temporal alpha
+  previous_forward: vec4f, // world forward, base voxel size (m)
+  current_vp: mat4x4f,
+  inverse_vp: mat4x4f,
+  previous_vp: mat4x4f,
+  reserved: vec4f,         // x probe history cap (traces); y 1 when last frame's radiance was captured (GI U1); zw unused
+  grid: vec4u,             // raw grid region written this frame, raw region of the previous frame (W8); zw unused
+}
+`;
+
+/** GI U1: exposed luminance ceiling of captured radiance. View-dependent highlights
+ * above it are scaled down before they become indirect light; it also bounds
+ * emissive surfaces seen by screen hits (calibrated in the Sponza closure). */
+export const GI_RADIANCE_CLAMP = 4;
+
+/** GI U1: linear depth slack (m) and slope of the reprojection test of a screen hit
+ * against its captured texel (half extent, nearest of 2x2). */
+const GI_RADIANCE_DEPTH_SLACK = 0.1;
+const GI_RADIANCE_DEPTH_SLOPE = 0.03;
 
 export function giScreenWgsl(physical: boolean, clouds: boolean): string {
   const environment = giWorldEnvironmentWgsl(physical, clouds);
@@ -162,6 +202,8 @@ const PI: f32 = 3.141592653589793;
 const TAU: f32 = 6.283185307179586;
 const GI_PROBE_SPACING: u32 = ${GI_SCREEN_ABI.probeSpacing}u;
 const GI_RAYS: u32 = ${GI_SCREEN_ABI.raysPerProbe}u;
+const GI_RADIANCE_DEPTH_SLACK: f32 = ${GI_RADIANCE_DEPTH_SLACK.toFixed(3)};
+const GI_RADIANCE_DEPTH_SLOPE: f32 = ${GI_RADIANCE_DEPTH_SLOPE.toFixed(3)};
 
 fn saturate(v: f32) -> f32 {
   return clamp(v, 0.0, 1.0);
@@ -190,21 +232,7 @@ fn gi_ray_sky(w: f32) -> f32 {
   return 0.0;
 }
 
-struct GiScreenFrame {
-  size: vec4u,             // internal width, height, probe columns, probe rows
-  output: vec4u,           // D width, D height, D shift (0 full, 1 half), interleave phase
-  work: vec4u,             // active columns, active rows, frame serial, history valid
-  camera: vec4f,           // world position, screen trace distance (m)
-  forward: vec4f,          // world forward (unit), world trace distance (m)
-  previous_camera: vec4f,  // world position, temporal alpha
-  previous_forward: vec4f, // world forward, base voxel size (m)
-  current_vp: mat4x4f,
-  inverse_vp: mat4x4f,
-  previous_vp: mat4x4f,
-  reserved: vec4f,         // probe history cap (traces); yzw unused
-  grid: vec4u,             // raw grid region written this frame, raw region of the previous frame (W8); zw unused
-}
-
+${GI_SCREEN_FRAME_WGSL}
 // sh[i].xyz SH9 radiance. w lanes: sh[0] accumulated traces (averaged in the
 // filtered copies), sh[1] cosine-weighted sky visibility of the probe hemisphere,
 // sh[2] share of rays read from the brick radiance cache (diagnostics), sh[3] 1 for a thin-geometry probe
@@ -264,6 +292,13 @@ var geometry_output: texture_storage_2d<rgba32float, write>;
 // Previous frame's visibility output (r = sky visibility), W7 P0-2.
 @group(0) @binding(${S.visibilityHistory})
 var visibility_history: texture_2d<f32>;
+
+// Last frame's opaque surface radiance (GI U1, gi_radiance_capture), half the
+// internal extent: rgb linear Rec709 scene radiance (exposure removed, clamped at
+// GI_RADIANCE_CLAMP exposed luminance), a its linear view depth (0 = no surface).
+// Valid only when frame.reserved.y is 1.
+@group(0) @binding(${S.radianceHistory})
+var radiance_history: texture_2d<f32>;
 
 // Probe regions (GI_SCREEN_PROBE_REGIONS): two raw grids written in turn (W8;
 // frame.grid.x this frame, frame.grid.y the previous frame), the near- and
@@ -851,10 +886,39 @@ fn gi_screen_trace(origin: vec3f, direction: vec3f) -> GiScreenHit {
   return result;
 }
 
-// Radiance leaving a screen-hit surface toward the probe: the voxel exitance near
-// the hit (short world trace that starts just before it), else albedo 0.5 x D.
+// GI U1: radiance leaving a screen hit, read from last frame's opaque surface
+// radiance (gi_radiance_capture) at the hit's reprojected position. The world is
+// assumed static (last frame's camera, no object motion): a moved or newly visible
+// surface fails the linear depth test against the captured texel and is rejected,
+// as is a hit outside last frame's screen or a frame without a capture. w = 1 when
+// the read is accepted. The radiance is the shaded surface toward last frame's
+// camera; highlights were clamped at capture (GI_RADIANCE_CLAMP).
+fn gi_screen_previous_radiance(position: vec3f) -> vec4f {
+  if (frame.reserved.y < 0.5) {
+    return vec4f(0.0);
+  }
+  let clip = frame.previous_vp * vec4f(position, 1.0);
+  if (clip.w <= 0.0) {
+    return vec4f(0.0);
+  }
+  let uv = clip.xy / clip.w * vec2f(0.5, -0.5) + 0.5;
+  if (any(uv < vec2f(0.0)) || any(uv >= vec2f(1.0))) {
+    return vec4f(0.0);
+  }
+  let size = vec2i(textureDimensions(radiance_history));
+  let texel = textureLoad(radiance_history, min(vec2i(uv * vec2f(size)), size - vec2i(1)), 0);
+  let expected = dot(position - frame.previous_camera.xyz, frame.previous_forward.xyz);
+  let slack = GI_RADIANCE_DEPTH_SLACK + GI_RADIANCE_DEPTH_SLOPE * max(expected, 0.0);
+  if (texel.a <= 0.0 || abs(texel.a - expected) > slack) {
+    return vec4f(0.0);
+  }
+  return vec4f(texel.rgb, 1.0);
+}
+
+// Fallback of a rejected screen hit (GI U1): the voxel exitance near the hit (short
+// world trace that starts just before it), else the voxels around the hit.
 // w is the GI_SCREEN_RAY_CLASS of the returned radiance.
-fn gi_screen_hit_radiance(position: vec3f, direction: vec3f, normal: vec3f, seed: u32) -> vec4f {
+fn gi_screen_hit_fallback(position: vec3f, direction: vec3f, normal: vec3f, seed: u32) -> vec4f {
   let h = frame.previous_forward.w;
   let start = position - direction * (1.5 * h);
   // W6 R1: the short trace starts 1.5 voxels before the hit, which near contacts
@@ -867,7 +931,7 @@ fn gi_screen_hit_radiance(position: vec3f, direction: vec3f, normal: vec3f, seed
     let facing = dot(gi_normal_unpack(voxel_word), normal);
     // A two-sided voxel seen from its other side is the same surface (W6 S5b).
     if (facing > 0.3 || (gi_normal_two_sided(voxel_word) && facing < -0.3)) {
-      return vec4f(gi_world_voxel_outgoing(hit.voxel, direction), ${GI_SCREEN_RAY_CLASS.screenVoxel}.0);
+      return vec4f(gi_world_voxel_outgoing(hit.voxel, direction), ${GI_SCREEN_RAY_CLASS.screenFallback}.0);
     }
     let skip = hit.t + h;
     hit = gi_world_trace(start + direction * skip, direction, max(3.0 * h - skip, 0.0), seed);
@@ -877,9 +941,9 @@ fn gi_screen_hit_radiance(position: vec3f, direction: vec3f, normal: vec3f, seed
   // surface itself: surface voxels lie behind the surface (W6 S5).
   let sampled = gi_world_sample_outgoing(position, normal);
   if (sampled.a > 0.0) {
-    return vec4f(sampled.rgb, ${GI_SCREEN_RAY_CLASS.screenSampled}.0);
+    return vec4f(sampled.rgb, ${GI_SCREEN_RAY_CLASS.screenFallback}.0);
   }
-  return vec4f(0.0, 0.0, 0.0, ${GI_SCREEN_RAY_CLASS.screenBlack}.0);
+  return vec4f(0.0, 0.0, 0.0, ${GI_SCREEN_RAY_CLASS.screenUnresolved}.0);
 }
 
 // World trace that ignores the receiver's own voxel: the first hit within two
@@ -1157,7 +1221,7 @@ fn world_resolve(@builtin(global_invocation_id) id: vec3u) {
     }
     let nearest = gi_world_sample_outgoing(end, -probe.direction);
     if (nearest.a > 0.0) {
-      gi_store_ray(id.x, nearest.rgb, ${GI_SCREEN_RAY_CLASS.screenSampled}.0);
+      gi_store_ray(id.x, nearest.rgb, ${GI_SCREEN_RAY_CLASS.worldNearest}.0);
       return;
     }
   }
@@ -1176,7 +1240,14 @@ fn hit_resolve(@builtin(global_invocation_id) id: vec3u) {
   let probe = gi_probe_ray(index);
   let pixel = vec2i(i32(pending.y), i32(pending.z));
   let hit_surface = gi_surface(pixel);
-  let radiance = gi_screen_hit_radiance(probe.origin + probe.direction * pending.x, probe.direction,
+  // GI U1: last frame's shaded radiance of the hit surface; the voxels only when
+  // the reprojection is rejected.
+  let previous = gi_screen_previous_radiance(hit_surface.position);
+  if (previous.w > 0.0) {
+    gi_store_ray(index, previous.rgb, ${GI_SCREEN_RAY_CLASS.screenRadiance}.0);
+    return;
+  }
+  let radiance = gi_screen_hit_fallback(probe.origin + probe.direction * pending.x, probe.direction,
     hit_surface.normal, gi_ray_seed(index));
   gi_store_ray(index, radiance.rgb, radiance.w);
 }
@@ -2062,6 +2133,99 @@ fn temporal(@builtin(global_invocation_id) id: vec3u) {
     return;
   }
   textureStore(output_texture, texel, vec4f(result, depth));
+}
+`;
+}
+
+/** GI U1: bindings of the radiance capture pass (its own group 0). */
+export const GI_RADIANCE_CAPTURE_BINDINGS = Object.freeze({
+  frame: 0,
+  depth: 1,
+  radiance: 2,
+  exposure: 3,
+  output: 4
+});
+
+/** Workgroup edge of the radiance capture (8 x 8 history texels). */
+export const GI_RADIANCE_CAPTURE_WORKGROUP = 8;
+
+/**
+ * GI U1 radiance capture, after Native Surface: this frame's opaque surface radiance
+ * becomes next frame's screen-hit radiance (hit_resolve). One lane per history texel
+ * (half the internal extent); each texel keeps the nearest of its 2x2 pixels, so it
+ * holds one surface. Native Surface/HDR is pre-SSR opaque radiance in linear Rec2020
+ * x GPU pre-exposure P (no reflections, no transparency, no fog); the capture stores
+ * linear Rec709 radiance / P with the exposed luminance clamped at GI_RADIANCE_CLAMP,
+ * and the pixel's linear view depth in a (0 = no surface). P is the same GPU
+ * radiometry value Native Surface multiplied by this frame.
+ */
+export function giRadianceCaptureWgsl(): string {
+  const C = GI_RADIANCE_CAPTURE_BINDINGS;
+  return /* wgsl */ `
+const GI_RADIANCE_CLAMP: f32 = ${GI_RADIANCE_CLAMP.toFixed(3)};
+
+${LINEAR_REC2020_TO_REC709_WGSL}
+${GI_SCREEN_FRAME_WGSL}
+
+// Frame state (the GiScreen frame written this frame)
+@group(0) @binding(${C.frame})
+var<uniform> frame: GiScreenFrame;
+
+// Surface input: final opaque reverse-Z depth and Native Surface/HDR (internal extent)
+@group(0) @binding(${C.depth})
+var depth_texture: texture_depth_2d;
+
+@group(0) @binding(${C.radiance})
+var surface_radiance: texture_2d<f32>;
+
+// GPU pre-exposure P of this frame ([0])
+@group(0) @binding(${C.exposure})
+var<storage, read> pre_exposure: array<f32>;
+
+// Output: radiance history (rgba16float, half extent)
+@group(0) @binding(${C.output})
+var output_texture: texture_storage_2d<rgba16float, write>;
+
+@compute @workgroup_size(${GI_RADIANCE_CAPTURE_WORKGROUP}, ${GI_RADIANCE_CAPTURE_WORKGROUP})
+fn radiance_capture(@builtin(global_invocation_id) id: vec3u) {
+  let size = textureDimensions(output_texture);
+  if (any(id.xy >= size)) {
+    return;
+  }
+  let texel = vec2i(id.xy);
+  let extent = vec2i(frame.size.xy);
+  // Nearest of the 2x2 internal pixels (largest reverse-Z).
+  var pixel = vec2i(-1);
+  var z = 0.0;
+  for (var k = 0u; k < 4u; k++) {
+    let candidate = texel * 2 + vec2i(i32(k & 1u), i32(k >> 1u));
+    if (all(candidate < extent)) {
+      let candidate_z = textureLoad(depth_texture, candidate, 0);
+      if (candidate_z > z) {
+        z = candidate_z;
+        pixel = candidate;
+      }
+    }
+  }
+  if (z <= 0.0) {
+    textureStore(output_texture, texel, vec4f(0.0));
+    return;
+  }
+  let uv = (vec2f(pixel) + 0.5) / vec2f(extent);
+  let clip = vec4f(uv.x * 2.0 - 1.0, 1.0 - uv.y * 2.0, z, 1.0);
+  let world = frame.inverse_vp * clip;
+  let position = world.xyz / world.w;
+  let depth = dot(position - frame.camera.xyz, frame.forward.xyz);
+  let exposed = max(eengine_linear_rec2020_to_rec709(textureLoad(surface_radiance, pixel, 0).rgb), vec3f(0.0));
+  let luminance = dot(exposed, vec3f(0.2126, 0.7152, 0.0722));
+  let clamped = exposed * min(1.0, GI_RADIANCE_CLAMP / max(luminance, 1e-6));
+  let radiance = clamped / max(pre_exposure[0], 1e-6);
+  let finite = all(radiance == radiance) && all(radiance <= vec3f(65504.0));
+  if (!finite || depth <= 0.0) {
+    textureStore(output_texture, texel, vec4f(0.0));
+    return;
+  }
+  textureStore(output_texture, texel, vec4f(radiance, depth));
 }
 `;
 }
