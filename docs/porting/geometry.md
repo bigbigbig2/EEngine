@@ -101,6 +101,16 @@ S6 changes only production ownership and entry topology; it does not replace or 
 - Fallback/lifecycle: reservation 失败渲染可绘制 parent；projection/HZB 不确定时 fail open。
 - Local validation: `geometry-hierarchy.test.mjs`、`gpu-work-generation.test.mjs` 与 WGSL/CPU SSE 对照。
 
+## GEO-CARDIFY · 卡片几何化的多边形布尔与三角化（植被 M1-3）
+
+- Local owner/source: `engine/tools/asset-core/src/vegetation/Cardify.cpp`（`include/eengine_asset/Cardify.h`）。
+- Upstream: <https://github.com/AngusJohnson/Clipper2> tag `Clipper2_2.0.1`，commit `21ebba05db8894f0c7217ad35ea518080f324946`；<https://github.com/mapbox/earcut.hpp> tag `v2.2.4`，commit `4811a2b69b91f6127a75e780de6e2113609ddabb`。
+- Upstream source: Clipper2 `CPP/Clipper2Lib/include/clipper2/*.h`（含只作头文件引用的 `clipper.triangulation.h`）、`src/clipper.{engine,offset,rectclip}.cpp`；earcut `include/mapbox/earcut.hpp`。逐文件 SHA-256 在 `vendor/{clipper2,earcut}/source.json`，CMake 与 `build-native-cooker.mjs` 编译前校验。
+- License: Clipper2 BSL-1.0；earcut ISC；`LICENSE` 随 vendor 保留。
+- Adoption: direct dependency，不改源码。用 Clipper2 的整数坐标 `Clipper64` 求交（轮廓 ∩ 源三角形，EvenOdd），earcut 三角化带孔多边形；不用 Clipper2 2.0 的 beta Delaunay 三角化。
+- engine differences: 轮廓由本地 marching squares（双线性中心值消除马鞍歧义）提取，闭合环的 Douglas–Peucker 是本地实现（Clipper2 的 RDP 固定首尾点，不适合闭合环）；坐标单位 1/256 texel。
+- Local validation: `engine/tests/contract/vegetation-cardify.test.mjs`（合成图 IoU、面积、线性属性精确复现、绕序、线程数无关、损坏输入拒绝）。
+
 ## GEO-CONTROLS · Orbit camera controls
 
 - Local owner/source: `engine/src/camera/OrbitControls.ts`。

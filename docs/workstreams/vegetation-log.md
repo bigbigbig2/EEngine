@@ -64,3 +64,11 @@ verifies:
 - 第一次规则（≥ 1,000 株）留下 19,083 个普通实例，超过 2 万的种子目标，所以改成 ≥ 32 株（见决策记录）。
 - 契约：`vegetation-assembly-manifest.test.mjs`（合成场景的装配识别、嵌套出现、实例化散布、11 类清单损坏拒绝、变换容差）通过。
 - 测试清单刷新：118 条已知失败全部分类（2 条过时测试、2 条偶发、删除 46 条已通过），`test:node` 退出码 0。
+
+## M1-3：覆盖率描述符 + 卡片几何化（2026-11-23）
+
+- `coverage-descriptor.mjs`：用引擎外观程序把每个 MASK 材质的 alpha 求值成 `.ecov`；Pine 的 6 个全部可降（fir_twig 是两张贴图，54 s）。
+- asset-core 新增 `Cardify`（marching squares → 闭合 DP → Clipper2 求交 → earcut）和 `cardify` 子命令；vendor Clipper2 2.0.1、earcut 2.2.4（哈希校验，来源账本 GEO-CARDIFY）。
+- 第一版按原设计（0.5 texel、逐三角形 ×8 加倍）：总增长 6.67 倍，moss IoU 0.94；改成按材质标定 IoU 后 8.81 倍；再加 0.25 mm 世界容差和模式选择后 3.45 倍（见决策记录 M1-3、性能基线 2.9）。
+- 契约：`vegetation-cardify.test.mjs`（合成图 IoU 0.994、面积、线性属性精确复现、绕序、线程数无关、6 类损坏输入拒绝、外观程序求值的建表 / 逐 texel / 不可降三条路径）通过。
+- 遗留：part 模式的结果还没接进 cook（M1-8 阶段 A 编排）；coarse-layer 的粗层几何化在 M1-4。

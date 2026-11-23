@@ -1,5 +1,6 @@
 #include "eengine_asset/OegPackWriter.h"
 #include "eengine_asset/CanonicalGeometry.h"
+#include "eengine_asset/Cardify.h"
 #include "eengine_asset/CookedGeometryDomain.h"
 #include "eengine_asset/NativePath.h"
 #include <chrono>
@@ -60,6 +61,7 @@ void PrintUsage() {
     std::cerr
         << "eengine-asset-cooker <scene.glb|scene.gltf> --out <directory> [options]\n"
         << "eengine-asset-cooker validate <pack.oegpack> [--metadata-only]\n"
+        << "eengine-asset-cooker cardify <in.prototype> <coverage.ecov> <out.prototype> [--tolerance X] [--cap N] [--retries N] [--threads N] [--iou-samples N]\n"
         << "Options:\n"
         << "  --threads N                 bounded geometry build concurrency\n"
         << "  --memory-limit N            hard process commit limit in bytes (Windows)\n"
@@ -103,6 +105,41 @@ int RunCommand(int argc, char** argv) {
             const bool metadataOnly = argc >= 4 && std::string(argv[3]) == "--metadata-only";
             eengine::asset::ValidateOegPackV4File(argv[2], !metadataOnly);
             std::cout << "{\"valid\":true,\"path\":\"" << argv[2] << "\"}\n";
+            return 0;
+        }
+        if (std::string(argv[1]) == "cardify") {
+            if (argc < 5) throw std::runtime_error("cardify requires input prototype, coverage image and output prototype");
+            eengine::asset::CardifySettingsV5 settings;
+            settings.threads = std::max(1u, std::thread::hardware_concurrency());
+            for (int i = 5; i < argc; ++i) {
+                const std::string option = argv[i];
+                if (i + 1 >= argc) throw std::runtime_error("missing value for " + option);
+                const std::string value = argv[++i];
+                if (option == "--tolerance") settings.toleranceTexels = ParseFloat(value, "tolerance");
+                else if (option == "--min-area") settings.minAreaTexels = ParseFloat(value, "min-area");
+                else if (option == "--cap") settings.triangleCap = ParseU32(value, "cap");
+                else if (option == "--retries") settings.maxRetries = ParseU32(value, "retries");
+                else if (option == "--threads") settings.threads = std::max(1u, ParseU32(value, "threads"));
+                else if (option == "--iou-samples") settings.iouSampleTriangles = ParseU32(value, "iou-samples");
+                else if (option == "--world-tolerance") settings.worldToleranceMetres = ParseFloat(value, "world-tolerance");
+                else if (option == "--world-min-area") settings.worldMinAreaMetres2 = ParseFloat(value, "world-min-area");
+                else if (option == "--world-scale") settings.worldScale = ParseFloat(value, "world-scale");
+                else throw std::runtime_error("unknown cardify option: " + option);
+            }
+            auto asset = eengine::asset::ReadCanonicalPrototype(argv[2]);
+            const auto image = eengine::asset::ReadCoverageImageV5(argv[3]);
+            eengine::asset::CardifyReportV5 report;
+            std::uint32_t cardified = 0u;
+            for (auto& domain : asset.domains) {
+                if (!(domain.meshletFlags & eengine::asset::kMeshletMask)) continue;
+                eengine::asset::CardifyDomainV5(domain, image, settings, report);
+                ++cardified;
+            }
+            if (cardified == 0u) throw std::runtime_error("cardify input has no MASK domain");
+            eengine::asset::FinalizeCanonicalGeometryAssetV4(asset);
+            eengine::asset::WriteCanonicalPrototype(argv[4], asset);
+            std::cout << "{\"cardifiedDomains\":" << cardified << ",\"canonicalHash\":\"" << eengine::asset::Hex(asset.sourceHash)
+                      << "\",\"report\":" << eengine::asset::CardifyReportJsonV5(report) << "}\n";
             return 0;
         }
         const std::string input = argv[1];

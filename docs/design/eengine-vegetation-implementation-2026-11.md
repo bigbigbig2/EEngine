@@ -491,30 +491,35 @@ fn veg_rand(pixel: vec2u, frame: u32, plant_seed: u32, channel: u32) -> f32
 
 ### 5.3 覆盖率描述符
 
-新文件 `engine/tools/vegetation/coverage-descriptor.mjs`：对每个 `alphaMode = MASK` 的材质，取它的外观图（`extras.eengineAppearance`）中 alpha 输出那条子图，只允许由以下节点组成：uv 输入、swizzle、常数、加减乘、仿射组合、单次贴图采样。降成：
+`engine/tools/vegetation/coverage-descriptor.mjs`：对每个 `alphaMode = MASK` 的材质，编译它的外观程序（与运行时同一个 `compileCanonicalMaterial`），取 alpha 输出的子程序（`selectAppearanceProductProgram`），用引擎的 CPU 解释器 `evaluateCompiledAppearance` 在**主贴图**（该子程序采样的最大贴图）的每个 texel 上求值，写成 u8 覆盖率图 `.ecov`：
 
-```json
-{ "material": 7, "image": 31, "channel": 3, "uvSet": 0,
-  "uvAffine": [a, b, c, d, e, f], "scale": 1, "bias": 0, "cutoff": 0.5 }
-```
+| 偏移 | 类型 | 字段 |
+|---|---|---|
+| 0 | char[8] | `ECOV0001` |
+| 8 | u32 ×5 | `width`、`height`、`uvSet`、`wrapU`、`wrapV`（0 重复，1 夹取，2 镜像） |
+| 28 | f32 | `cutoff`（与 texel/255 比较） |
+| 32 | f32 ×6 | `uvAffine`：u' = a·u + b·v + e，v' = c·u + d·v + f（网格 UV → 覆盖率图 UV） |
+| 56 | u8[w·h] | 覆盖率，第 0 行对应 v' ∈ [0, 1/h)（glTF 约定） |
 
-降不下来就输出 `{ "material": 7, "reducible": false }`，这个材质保留 MASK（I6）。
+- 可降的条件：alpha 只依赖一个 UV 集，而且每个采样坐标是 UV 的仿射函数（用探测点求出、再在 4 个点上验证）；alpha 读到其他输入（时间、顶点色等）或烘焙产品就不可降，保留 MASK（I6）。
+- 只采样一张贴图时按它被读的通道建表，结果精确；多张贴图时其他贴图在 texel 中心双线性采样（fir_twig 用到两张）。
+- 描述符清单 `coverage-descriptors.json`：材质、文件、哈希、尺寸、UV 集、仿射、包装、cutoff、每个采样的贴图 / 通道掩码 / 仿射、覆盖比例。
 
 ### 5.4 卡片几何化
 
-新文件 `engine/tools/asset-core/src/vegetation/Cardify.cpp`（`Cardify.h`）。
+`engine/tools/asset-core/src/vegetation/Cardify.cpp`（`Cardify.h`），命令行 `eengine-asset-cooker cardify <in.prototype> <coverage.ecov> <out.prototype>`；场景级驱动 `engine/tools/vegetation/cardify-scene.mjs`。多边形布尔用 Clipper2，三角化用 earcut（来源账本 GEO-CARDIFY）。
 
-输入：MASK 域的 `MaterialDomain`、覆盖率描述符、解码后的贴图（复用 `texture-codec/ImageImportDecode`）。输出：替换该域的 `vertices/indices`，`meshletFlags` 改成不透明。
+输入：MASK 域的 `MaterialDomain` 和 `.ecov`。输出：替换该域的 `vertices/indices`，MASK 标志换成 OPAQUE，再走 `FinalizeCanonicalGeometryAssetV4`。
 
-1. 按（贴图、UV 三角形的量化 UV 坐标）去重，结果缓存在内存里。
-2. 在 UV 三角形的包围矩形里，按原生分辨率双线性采样 alpha，用 marching squares 在 cutoff 处提取轮廓，裁剪到三角形内。
-3. 连通块分类：
-   - 主轴长度 / 平均宽度 > 6 → 中轴线带状条带；中轴按曲率分段（误差 ≤ 0.25 texel），宽度取距离场 ×2；
-   - 其他 → Douglas–Peucker（误差 ≤ 0.5 texel）加约束三角化（ear clipping，带孔）；
-   - 面积 < 2 texel² → 丢弃。
-4. UV → 3D：卡片三角形是平面，用它的重心坐标映射新顶点；法线、切线、UV、颜色按重心坐标插值。
-5. 每块 UV 区域的三角形上限 = 原三角形数 × 8；超出就把误差容限加倍重切，最多 3 次。
-6. 报告写进 `stage-a.json`：每个域的三角形增长倍数、丢弃面积、IoU 抽检值。
+1. 按 UV 三角形（三个 UV 的位模式）去重，每个唯一三角形处理一次（并行，结果与线程数无关）。
+2. 三角形映射到覆盖率格点（texel 中心为整数）；包围盒内的格点全部在 cutoff 同一侧时直接判定：全覆盖 → 原样保留（复用原顶点和接触锁），全空 → 删除。
+3. 否则用 marching squares 提取 cutoff 等值线（马鞍格按双线性中心值），包围盒外一圈强制为空，所以每条环都闭合。
+4. 每条闭合环做 Douglas–Peucker（容差 tol），面积 < minArea 的连通块（外环或孔）丢弃。
+5. 与精确三角形求交（Clipper2，整数坐标 1/256 texel，EvenOdd），得到带孔多边形，earcut 三角化；输出三角形保持源三角形的绕序。
+6. 新顶点按源三角形重心坐标插值位置、法线、切线（xyz 归一化，w 取权重最大的角）、UV、颜色；正好落在源角上的点复用原顶点。
+7. 容差（决策记录 M1-3）：tol = max(按材质标定的纹理空间容差, 世界容差 0.25 mm / texel 世界尺寸)；纹理空间容差取 {0.5, 0.75, 1, 1.25, 1.5, 2, 2.5, 3} texel 中、材质所有图元按面积加权 IoU ≥ 0.975 的最大一档；texel 世界尺寸 = √(Σ 世界面积 / Σ texel 面积) × 放置缩放的 p95；minArea = max(2 texel², (0.5 mm)²)。逐三角形上限（原文 ×8、超了加倍重切）保留为可选安全阀，默认关闭。
+8. 模式：材质增长 ≤ 8 倍 → **part**（整个部件 DAG 用几何化结果）；否则 → **coarse-layer**：部件保留 MASK（只在部件 DAG 最细两级，I6），装配 / 斑块粗层用按代理误差（换算成 texel）几何化的结果（M1-4）。
+9. 报告 `cardify-report.json`：每个材质的容差、标定轨迹、模式、增长（唯一 / 按放置加权）、IoU 抽检、保留面积；每个图元的明细。数字见性能基线「卡片几何化」。
 
 ### 5.5 部件合并
 
@@ -765,9 +770,9 @@ fn veg_rand(pixel: vec2u, frame: u32, plant_seed: u32, channel: u32) -> f32
 
 | 位置 | 文件 |
 |---|---|
-| C++ cook | `engine/tools/asset-core/src/vegetation/{Cardify,AssemblyBuilder,AssemblyDag,Voxelize,ScatterPatches,Cells}.{h,cpp}`、`src/geometry/PositionQuantization.{h,cpp}` |
+| C++ cook | `engine/tools/asset-core/src/vegetation/{Cardify,AssemblyBuilder,AssemblyDag,Voxelize,ScatterPatches,Cells}.cpp`（头文件在 `include/eengine_asset/`；Cardify M1-3 已建）、`src/geometry/PositionQuantization.{h,cpp}`、`vendor/{clipper2,earcut}`（M1-3） |
 | 布局（M0-4 已建） | `engine/tools/asset-core/geometry-layout-v5.json`、`engine/src/assets/GeometryLayoutV5.generated.ts`、`include/eengine_asset/GeometryLayoutV5.generated.h` |
-| JS 编排 | `engine/tools/vegetation/{coverage-descriptor,scene-assembly-input}.mjs`、`engine/tools/vegetation-bake/{bake.mjs,page/}` |
+| JS 编排 | `engine/tools/vegetation/{assembly-manifest,scene-assembly-input,coverage-descriptor,cardify-scene}.mjs`（M1-2、M1-3 已建）、`tools/pine-forest-pipeline/derive-vegetation-manifest.mjs`（M1-2）、`engine/tools/vegetation-bake/{bake.mjs,page/}` |
 | 烘焙内核 | `engine/src/vegetation/bake/{VoxelAttributeBake,VisibilityGrid,ImpostorBake,GroundLayerBake}.ts` |
 | 格式 | `engine/src/assets/GeometryAbiV5.ts`、`engine/src/assets/OegPackV7.ts`、`engine/src/assets/geometry-product/VegetationSections.ts`；C++ `include/eengine_asset/VegetationFormat.h`（M1-1 已建，V5 结构同时加在 `GeometryAbi.h` / `OegPackFormat.h`） |
 | 运行时 | `engine/src/gpu/{VegetationAbi,VegetationScene,ImpostorAtlasPool}.ts`、`engine/src/render/vegetation/{VegetationClassify,VoxelRasterPass,ImpostorRasterPass}.ts`、`engine/src/shaders/{vegetation_classify,vegetation_voxel_raster,vegetation_impostor,vegetation_surface}.ts` |

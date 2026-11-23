@@ -25,6 +25,8 @@ require_upstream_geometry_sha256("MiniEngine/ThirdParty/cgltf/cgltf.h" "123d322d
 
 include("${CMAKE_CURRENT_SOURCE_DIR}/vendor/meshoptimizer/verify.cmake")
 include("${CMAKE_CURRENT_SOURCE_DIR}/vendor/zstd/verify.cmake")
+include("${CMAKE_CURRENT_SOURCE_DIR}/vendor/clipper2/verify.cmake")
+include("${CMAKE_CURRENT_SOURCE_DIR}/vendor/earcut/verify.cmake")
 
 file(GLOB MESHOPTIMIZER_SOURCES CONFIGURE_DEPENDS
     "${CMAKE_CURRENT_SOURCE_DIR}/vendor/meshoptimizer/*.cpp")
@@ -42,6 +44,10 @@ add_executable(eengine-asset-cooker
     src/geometry/GeometryCooker.cpp
     src/product/DecodedGeometryProduct.cpp
     src/package/OegPackWriter.cpp
+    src/vegetation/Cardify.cpp
+    vendor/clipper2/src/clipper.engine.cpp
+    vendor/clipper2/src/clipper.offset.cpp
+    vendor/clipper2/src/clipper.rectclip.cpp
     ${ZSTD_SOURCES}
     ${MESHOPTIMIZER_SOURCES})
 
@@ -49,7 +55,9 @@ target_include_directories(eengine-asset-cooker PRIVATE
     include
     "${UPSTREAM_GEOMETRY_SOURCE_DIR}/MiniEngine/ThirdParty/cgltf"
     "${CMAKE_CURRENT_SOURCE_DIR}/vendor/zstd/lib"
-    "${CMAKE_CURRENT_SOURCE_DIR}/vendor/meshoptimizer")
+    "${CMAKE_CURRENT_SOURCE_DIR}/vendor/meshoptimizer"
+    "${CMAKE_CURRENT_SOURCE_DIR}/vendor/clipper2/include"
+    "${CMAKE_CURRENT_SOURCE_DIR}/vendor/earcut/include")
 
 target_compile_definitions(eengine-asset-cooker PRIVATE ZSTD_LEGACY_SUPPORT=0 ZSTD_DISABLE_ASM=1)
 if(MSVC)

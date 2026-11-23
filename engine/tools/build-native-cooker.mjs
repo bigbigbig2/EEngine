@@ -54,6 +54,19 @@ const meshoptimizerSources = (await readdir(meshoptimizerDir))
   .filter((name) => name.endsWith(".cpp"))
   .sort()
   .map((name) => join(meshoptimizerDir, name));
+// Card geometrization (vegetation M1-3): Clipper2 polygon booleans and earcut triangulation.
+const pinnedVendor = async (name) => {
+  const dir = join(coreDir, "vendor", name);
+  const manifest = JSON.parse(await readFile(join(dir, "source.json"), "utf8"));
+  for (const [file, expected] of Object.entries(manifest.files)) {
+    const actual = createHash("sha256").update(await readFile(join(dir, file))).digest("hex");
+    if (actual !== expected) throw new Error(`${name} source identity mismatch: ${file}`);
+  }
+  return { dir, files: Object.keys(manifest.files) };
+};
+const clipper = await pinnedVendor("clipper2");
+const earcut = await pinnedVendor("earcut");
+const clipperSources = clipper.files.filter((file) => file.endsWith(".cpp")).map((file) => join(clipper.dir, file));
 const zstd = await geometryZstdSources();
 const sources = [
   join(coreDir, "src", "Hash.cpp"),
@@ -65,8 +78,10 @@ const sources = [
   join(coreDir, "src", "geometry", "GeometryCooker.cpp"),
   join(coreDir, "src", "product", "DecodedGeometryProduct.cpp"),
   join(coreDir, "src", "package", "OegPackWriter.cpp"),
+  join(coreDir, "src", "vegetation", "Cardify.cpp"),
   join(coreDir, "cli", "main.cpp"),
   ...meshoptimizerSources,
+  ...clipperSources,
   ...zstd.files
 ];
 const args = [
@@ -84,6 +99,8 @@ const args = [
   "-DZSTD_DISABLE_ASM=1",
   `-I${join(coreDir, "include")}`,
   `-I${meshoptimizerDir}`,
+  `-I${join(clipper.dir, "include")}`,
+  `-I${join(earcut.dir, "include")}`,
   `-I${zstd.include}`,
   `-I${join(upstreamGeometryRoot, "MiniEngine", "ThirdParty", "cgltf")}`,
   ...sources,
@@ -112,6 +129,11 @@ for (const path of [
   fileURLToPath(import.meta.url),
   join(meshoptimizerDir, "clusterlod.h"),
   join(meshoptimizerDir, "source.json"),
+  ...clipper.files.filter((file) => !file.endsWith(".cpp")).map((file) => join(clipper.dir, file)),
+  join(clipper.dir, "source.json"),
+  ...earcut.files.map((file) => join(earcut.dir, file)),
+  join(earcut.dir, "source.json"),
+  join(coreDir, "geometry-layout-v5.json"),
   join(coreDir, "src/geometry/GeometryCoverageError.h"),
   join(coreDir, "src/ParallelFor.h"),
   join(coreDir, "geometry-layout-v4.json")
