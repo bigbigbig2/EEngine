@@ -7,9 +7,8 @@
  * relative transforms) repeats at least twice in the scene. Each occurrence is a plant; the
  * plant transform is the subtree root's world matrix. The outermost repeating subtree wins;
  * descendants of an assembly root are never considered again.
- * Scatter: a mesh placed at least SCATTER_MIN_ROOTS times (as plain nodes or through
- * EXT_mesh_gpu_instancing) whose p95 world radius is at most SCATTER_MAX_RADIUS_METRES, when
- * those placements are not inside an assembly. Everything else stays ordinary.
+ * Scatter: a mesh that satisfies SCATTER_RULE (assembly-manifest.mjs) over its placements
+ * (plain nodes or EXT_mesh_gpu_instancing) outside assemblies. Everything else stays ordinary.
  */
 import { mkdir, readFile, writeFile } from "node:fs/promises";
 import { dirname, join, resolve } from "node:path";
@@ -23,14 +22,14 @@ import {
   DEFAULT_PLANT_TINT,
   classifyAssembly,
   invertAffine,
+  isScatterCandidate,
+  meshTriangles,
   mul4,
   plantSeed,
   sha256,
   validateAssemblyManifest
 } from "./assembly-manifest.mjs";
 
-export const SCATTER_MIN_ROOTS = 32;
-export const SCATTER_MAX_RADIUS_METRES = 1.5;
 const IDENTITY = Object.freeze([1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1]);
 
 export function trsMatrix(t = [0, 0, 0], r = [0, 0, 0, 1], s = [1, 1, 1]) {
@@ -152,7 +151,7 @@ export function deriveSceneAssemblyManifest(gltf, readInstanceTransforms = () =>
     if ([...nodesOfMesh].some((n) => nodes[n].mesh !== mesh)) continue;
     const radii = list.map((p) => radius(mesh) * maxScale(p.matrix)).sort((a, b) => a - b);
     const p95 = radii[Math.min(radii.length - 1, Math.floor(radii.length * 0.95))];
-    if (list.length < SCATTER_MIN_ROOTS || p95 > SCATTER_MAX_RADIUS_METRES) continue;
+    if (!isScatterCandidate({ roots: list.length, p95RadiusMetres: p95, triangles: meshTriangles(gltf, mesh) })) continue;
     const bytes = new Uint8Array(list.length * SCATTER_ROW_BYTES);
     const view = new DataView(bytes.buffer);
     list.forEach((p, i) => {

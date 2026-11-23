@@ -487,7 +487,7 @@ fn veg_rand(pixel: vec2u, frame: u32, plant_seed: u32, channel: u32) -> f32
 - 一个部件是一个（网格、图元）对：多图元网格展开成多个部件，每个部件只有一种材质。
 - 植物行带来源键（Pine：原型序号、根序号；通用 glTF：节点序号），用于追溯和校验；`seed` 由来源键做 FNV-1a 得出，跨 cook 稳定。散布行带原始放置行号，变换逐位等于源数据。
 - `replacedNodes` 是被植物和散布接管的 glTF 节点；cook 只跳过这些节点，其余照旧导入。被接管的节点必须完整属于同一个原型（不拆节点）。
-- 散布判定：单组件、放置数 ≥ 32、世界包围半径 p95 ≤ 1.5 m。斑块会把一个 cell 里所有散布原型混在一起（§5.8），所以数量少的小物件也进斑块；手放的单件和大物件保持普通实例。
+- 散布判定（`assembly-manifest.mjs` 的 `SCATTER_RULE`，两个生成器共用）：单组件、放置数 ≥ 32、世界包围半径 p95 ≤ 1.5 m、每实例源三角形 ≤ 4,096（= 斑块三角形上限 262,144 ÷ 最小斑块 64 个实例）。斑块会把一个 cell 里所有散布原型混在一起（§5.8），所以数量少的小物件也进斑块；手放的单件、大物件和重网格（Pine 的 fir_sapling_small、lod0 苔藓和岩石）保持普通实例。
 - `lodScale`、`cullDistance` 为空时，按架构设计里的 `lod_for` 规则从高度算。
 - 没有装配、也没有散布的实例照旧走普通实例。
 - **Pine 的生成方式**：`tools/pine-forest-pipeline/derive-vegetation-manifest.mjs` 从冻结的 cook 源（`forest.gltf`、`placement-identities.u32.bin`、`placement-expected.f32.bin`）和 `source-v3/roots.f32.bin` 推导清单，不改冻结源：按（原型、根序号）把行归成植物；植物变换取作者的根变换；部件变换用第一株求一次（根的逆 × 放置），再对所有行逐一校验 植物 × 部件 与冻结放置的误差（线性 ≤ 4e-6，平移 ≤ 2e-6 × max(1, |t|)）。
@@ -557,11 +557,22 @@ fn veg_rand(pixel: vec2u, frame: u32, plant_seed: u32, channel: u32) -> f32
 
 ### 5.8 散布物斑块
 
-新文件 `src/vegetation/ScatterPatches.cpp`。对清单里的 `scatter` 项：按 cell 和 Morton 序切成斑块，每块 64–512 个实例、1–5 万三角形；每个斑块是一个装配（`ASSET_SCATTER_PATCH`），部件 = 散布原型，部件实例 = 原始放置相对斑块原点的变换（**不重新散布**）。斑块的粗层规则和普通装配相同；**斑块没有替身**（I20），超出绘制距离后溶解进地面层。
+`engine/tools/vegetation/cells.mjs`（只处理放置数据，不碰几何，所以放在 JS 编排层；决策记录 M1-6）。对清单里的 `scatter` 项：
+
+- 按 cell 分组，cell 内按 Morton 序排序，取满足"≤ 512 个实例、≤ 262,144 个全细节三角形（part 模式材质按几何化后计）"的最小块数 k，按累计三角形均分切成 k 块。小于 64 个实例的斑块只出现在放置很少的 cell。
+- 每个斑块是一个装配（`ASSET_SCATTER_PATCH`），部件 = 散布原型（每个网格图元一个部件，跨斑块共享，**不合并**），部件实例 = 原始放置相对斑块原点的变换（**不重新散布**）。
+- **斑块变换只有平移** o，每个轴取 32 m 的整数倍（`floor(min t / 32) × 32`），部件平移 = fround(t − o)；某个轴上有放置的减法不精确时，该轴 o = 0。这样 f32 的 斑块 × 部件（单位线性部分）对每个放置都精确还原源矩阵（数值相等；线性部分里的 −0 会变成 +0）。cook 时逐个放置校验，不满足直接报错。
+- 斑块的类别按原型材质（全 MASK 为只有叶，全不透明为实体，否则为树）；绘制距离按 `lod_for`，高度取斑块里最高的放置。
+- 粗层见 §5.6；**斑块没有替身**（I20），超出绘制距离后溶解进地面层。粗层的成本问题和处理见决策记录 M1-6 与 M1-4b。
+- 输出 `patch-instances.bin`（每个放置 56 B：散布序号 u32、源行号 u32、斑块空间 3×4 f32）。
 
 ### 5.9 Cell
 
-新文件 `src/vegetation/Cells.cpp`：cell 边长默认 32 m（场景对角线 > 2 km 时用 64 m，四叉树分级留到世界级场景再做）；植物按（类别、装配、Morton）排序，写 PlantRecord、CellRecord。
+同在 `cells.mjs`：cell 边长 32 m（植物和散布放置在 XZ 上的对角线 > 2 km 时用 64 m，四叉树分级留到世界级场景再做），网格原点对齐到 cell 边长的整数倍；只保留非空 cell，按 cell 坐标的 Morton 序编号。cell 内植物（树和斑块）按（类别、装配、Morton、来源键）排序。
+
+- **PlantRecord**：每株植物的材质域按装配的材质顺序各占一行实例，行连续；`flags` 的 bit0（可用替身）只给树，bit1（有绘制距离）按 `lod_for`；植物缩放让 `lod_for` 变化超过 1% 时，把 lodScale / 绘制距离写成逐植物覆盖值，否则写 0。
+- **CellRecord**：XZ 是 cell 的格，Y 是内容的包围范围；`maxCullDistance` 在有不限距离的植物时为 0；地面层瓦片字段在 M5 填。
+- 输出 `plant-records.bin`、`cell-records.bin`（用 `VegetationSections.ts` 的编码器写）、`plant-instances.bin`（Release 实例行：植物、装配、域、材质、4×4 变换，80 B）和 `vegetation-layout.json`。
 
 ### 5.10 阶段 B：GPU 烘焙
 

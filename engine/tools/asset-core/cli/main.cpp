@@ -205,7 +205,9 @@ int RunGeometryV5Report(const std::string& listPath, const std::string& outDir, 
 /**
  * Vegetation stage A, assembly part (M1-4). Job file, one record per line:
  *   part <id> <material> <canonical prototype> <coverage.ecov | ->
- *   assembly <name> <plant size metres>
+ *   assembly <name> <plant size metres>      (small components are merged, §5.5)
+ *   patch <name> <patch size metres>         (scatter patch: every placement stays an instance of its
+ *                                             shared prototype, no merging; M1-6)
  *   c <part id> <12 floats: 3x4 column-major component -> assembly>
  *   end
  * Cooks every part with terminal capture, splits each assembly material domain into part
@@ -214,7 +216,7 @@ int RunGeometryV5Report(const std::string& listPath, const std::string& outDir, 
 int RunVegetationAssembly(const std::string& jobPath, const std::string& outDir, std::uint32_t threads) {
     using namespace eengine::asset;
     struct PartSpec { std::uint32_t material = 0u; std::string path, coverage; };
-    struct AssemblySpec { std::string name; double size = 0.0; std::vector<std::pair<std::uint32_t, std::array<float, 12>>> components; };
+    struct AssemblySpec { std::string name; double size = 0.0; bool patch = false; std::vector<std::pair<std::uint32_t, std::array<float, 12>>> components; };
     std::map<std::uint32_t, PartSpec> specs;
     std::vector<AssemblySpec> assemblies;
     std::ifstream job(eengine::asset::NativePath(jobPath));
@@ -229,8 +231,9 @@ int RunVegetationAssembly(const std::string& jobPath, const std::string& outDir,
             std::uint32_t id = 0u; PartSpec spec;
             in >> id >> spec.material >> spec.path >> spec.coverage;
             if (!in || !specs.emplace(id, spec).second) throw std::runtime_error("Invalid or duplicate part record: " + line);
-        } else if (kind == "assembly") {
+        } else if (kind == "assembly" || kind == "patch") {
             AssemblySpec spec; in >> spec.name >> spec.size;
+            spec.patch = kind == "patch";
             if (!in || !(spec.size > 0.0)) throw std::runtime_error("Invalid assembly record: " + line);
             assemblies.push_back(std::move(spec));
         } else if (kind == "c") {
@@ -287,7 +290,7 @@ int RunVegetationAssembly(const std::string& jobPath, const std::string& outDir,
         const auto& assembly = assemblies[a];
         std::map<std::uint32_t, std::vector<std::pair<std::uint32_t, std::array<float, 12>>>> byMaterial;
         for (const auto& c : assembly.components) byMaterial[specs.at(c.first).material].push_back(c);
-        report << (a ? "," : "") << "{\"name\":\"" << assembly.name << "\",\"components\":" << assembly.components.size() << ",\"domains\":[";
+        report << (a ? "," : "") << "{\"name\":\"" << assembly.name << "\",\"kind\":\"" << (assembly.patch ? "patch" : "assembly") << "\",\"components\":" << assembly.components.size() << ",\"domains\":[";
         bool firstDomain = true;
         for (const auto& [material, components] : byMaterial) {
             std::vector<const CanonicalGeometryAsset*> assets;
@@ -301,7 +304,9 @@ int RunVegetationAssembly(const std::string& jobPath, const std::string& outDir,
                 split.push_back({it->second, m});
                 coverage = specs.at(part).coverage;
             }
-            const auto parts2 = SplitAssemblyPartsV5(assets, split, assembly.size, {});
+            AssemblyPartSplitSettingsV5 splitSettings;
+            if (assembly.patch) splitSettings.minPartTriangles = 0u;  // shared prototypes, never merged
+            const auto parts2 = SplitAssemblyPartsV5(assets, split, assembly.size, splitSettings);
             std::vector<Cooked> merged(parts2.parts.size());
             AssemblyDomainInputV5 input;
             input.threads = threads;

@@ -26,21 +26,16 @@ import {
   classifyAssembly,
   composePlacement,
   invertAffine,
+  isScatterCandidate,
+  meshTriangles,
   matrixError,
   mul4,
   placementWithinTolerance,
   plantSeed,
   sha256,
+  SCATTER_RULE,
   validateAssemblyManifest
 } from "../../engine/tools/vegetation/assembly-manifest.mjs";
-
-/**
- * Scatter rule (decision log M1-2): single component, p95 world radius ≤ 1.5 m and at least
- * 32 roots. Patches mix every scatter prototype of a cell (§5.8), so low-count small props
- * join patches instead of staying top-level; hand-placed singletons and large props stay ordinary.
- */
-export const SCATTER_MIN_ROOTS = 32;
-export const SCATTER_MAX_RADIUS_METRES = 1.5;
 
 const [sourceArg, metaArg, outArg] = process.argv.slice(2);
 assert(sourceArg && metaArg && outArg, "usage: derive-vegetation-manifest.mjs <cook-source> <source-v3> <out>");
@@ -181,7 +176,8 @@ for (const [proto, plants] of [...byPrototype].sort((a, b) => a[0] - b[0])) {
   const p95 = radii[Math.min(radii.length - 1, Math.floor(radii.length * 0.95))];
   const isTerrain = name === "terrain_main";
   if (isTerrain) manifest.terrain = { mesh, primitive: 0 };
-  if (!isTerrain && plants.size >= SCATTER_MIN_ROOTS && p95 <= SCATTER_MAX_RADIUS_METRES) {
+  // Scatter rule: assembly-manifest.mjs SCATTER_RULE (decision log M1-2, M1-6).
+  if (!isTerrain && isScatterCandidate({ roots: plants.size, p95RadiusMetres: p95, triangles: meshTriangles(gltf, mesh) })) {
     const bytes = Buffer.alloc(plants.size * SCATTER_ROW_BYTES);
     let i = 0;
     for (const [ordinal, [row]] of [...plants].sort((a, b) => a[0] - b[0])) {
@@ -251,7 +247,7 @@ const receipt = {
   scatterPlacements: summary.scatterPlacements,
   ordinaryPrototypes: report.ordinary.length,
   replacedNodes: manifest.replacedNodes.length,
-  rule: { scatterMinRoots: SCATTER_MIN_ROOTS, scatterMaxRadiusMetres: SCATTER_MAX_RADIUS_METRES },
+  rule: SCATTER_RULE,
   detail: report
 };
 await writeFile(join(out, "manifest-receipt.json"), JSON.stringify(receipt, null, 2));

@@ -156,8 +156,24 @@ WeldedPart CardifyTerminal(const WeldedPart& source, const CoverageImageV5& imag
     settings.iouSampleTriangles = 512u;
     settings.worldToleranceMetres = source.error;           // contour error never exceeds the part's own error
     settings.worldMinAreaMetres2 = double(source.error) * source.error * 4.0;
+    // A sparse card (low coverage, small components) can lose every component at the part's
+    // error; every part instance still needs a level-0 cluster, so halve the tolerance and the
+    // minimum area until something survives (decision log M1-6).
     CardifyReportV5 local;
-    CardifyDomainV5(domain, image, settings, local);
+    const MaterialDomain original = domain;
+    for (std::uint32_t attempt = 0u;; ++attempt) {
+        try {
+            local = {};
+            CardifyDomainV5(domain, image, settings, local);
+            break;
+        } catch (const std::runtime_error& error) {
+            if (std::string(error.what()).find("removed every triangle") == std::string::npos || attempt >= 12u) throw;
+            domain = original;
+            settings.worldToleranceMetres *= 0.5;
+            settings.worldMinAreaMetres2 *= 0.25;
+            if (attempt >= 8u) { settings.worldToleranceMetres = 0.0; settings.worldMinAreaMetres2 = 0.0; settings.minAreaTexels *= 0.25; }
+        }
+    }
     WeldedPart out;
     out.meshletFlags = domain.meshletFlags;
     out.attributeMask = domain.attributeMask;

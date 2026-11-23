@@ -21,6 +21,25 @@ export const SCATTER_ROW_FIELDS = "sourceRow u32, sourceA u32, seed u32, reserve
 /** Default tint: white, dryness 0. */
 export const DEFAULT_PLANT_TINT = 0x00ffffff;
 
+/**
+ * Scatter rule shared by every manifest producer (decision log M1-2, M1-6): a single-component
+ * prototype placed at least minRoots times, p95 world radius ≤ maxRadiusMetres and at most
+ * maxTriangles source triangles per instance. The triangle cap is the patch triangle budget
+ * divided by the minimum patch size (cells.mjs PATCH_LIMITS: 262,144 / 64), so 64 instances of
+ * any scatter prototype always fit one patch; heavier props stay ordinary instances.
+ */
+export const SCATTER_RULE = Object.freeze({ minRoots: 32, maxRadiusMetres: 1.5, maxTriangles: 4096 });
+
+export function isScatterCandidate({ roots, p95RadiusMetres, triangles }) {
+  return roots >= SCATTER_RULE.minRoots && p95RadiusMetres <= SCATTER_RULE.maxRadiusMetres && triangles <= SCATTER_RULE.maxTriangles;
+}
+
+export function meshTriangles(gltf, mesh) {
+  // Non-indexed primitives (allowed by glTF) draw POSITION.count / 3 triangles.
+  return gltf.meshes[mesh].primitives.reduce((s, p) =>
+    s + (p.indices !== undefined ? gltf.accessors[p.indices].count : gltf.accessors[p.attributes.POSITION].count) / 3, 0);
+}
+
 /** Deterministic 32-bit seed from a stable source key (FNV-1a over the two words). */
 export function plantSeed(a, b) {
   let h = 0x811c9dc5;

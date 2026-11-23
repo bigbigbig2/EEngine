@@ -84,3 +84,11 @@ verifies:
 - C++：recipe 新增 `uniform-pow2-u16-v1` 和 `positionStepLog2`（V4 recipe JSON 和资产 id 不变）；`CookGeometryAssetV5` 和 V4 共用同一个 LOD 构建，只在序列化时分叉（`QuantizeDomainV5`、`SerializeGroupV5`，56 B meshlet 头、u16 xy + z 流、宽 meshlet 高位流，误差和包围体加 δ）；`PositionQuantization.{h,cpp}` 解码校验；`geometry-v5-report` 子命令。TS：`decodeMeshletPositionsV5`。布局 JSON 加 `meshletFlags` 和 `positionHighWidth`，V4 生成文件不变。
 - Pine（`quantization-report.mjs`，194 个图元，12 线程 8 分钟，产物 `.local/pine-vegetation/quantization-v1/`）：0 失败，1,157 万次共享顶点比对没有一处裂缝，最大误差正好到界（√3/2·q）；解码后 670.4 → 541.4 MB（−19.2%），压缩后 446.9 → 336.6 MB（−24.7%），顶点字节 −21.5%；宽 meshlet 5,914 / 209,432。0.25 mm 对照见决策记录。数字见性能基线 2.11。
 - 契约：`vegetation-position-quantization.test.mjs`（球体两个材质域 + 200 m 地形：无裂缝、误差 ≤ q/2、包围体、宽 meshlet；地形左右两块分别 cook，共享列 161 个顶点逐位相同；确定性与线程数无关；6 类损坏全部拒绝；TS 解码窄 / 宽两组与 C++ 逐位一致）通过。
+
+## M1-6：散布物斑块 + Cell + Release 侧表（2026-11-23）
+
+- 新增 `engine/tools/vegetation/cells.mjs`（斑块切分、斑块原点、cell、PlantRecord / CellRecord / 实例行，用 `VegetationSections.ts` 编码）；散布判定挪到 `assembly-manifest.mjs::SCATTER_RULE` 并加三角形上限；asset-core 作业支持 `patch` 记录；`assembly-stage-a.mjs --layout --patch-every`。
+- 第一版（5 万三角形上限、无散布三角形上限）：13,850 个斑块，5,840 个不足 64 个实例，最大 50 万三角形（单个 fir_sapling）→ 改规则（决策记录 M1-6），清单重新推导为 `.local/pine-vegetation/manifest-v2/`（散布 868,940、普通 10,896）。
+- Pine（`.local/pine-vegetation/layout-v2/`，9 s）：2,152 个斑块（实例 11 / 427 / 512，三角形中位数 19.7 万），61 个 32 m cell，PlantRecord 3,976 条（树 1,824 + 斑块 2,152），实例行 16,307；868,940 个散布放置全部精确还原，±0 差异 0，1,877 个轴用了 o = 0。
+- 斑块粗层抽样（`.local/pine-vegetation/patch-sample/`，54 个斑块、257 个材质域，100 s）：全部单根、不变量 439 万次检查通过；但第 0 层每实例 1,042 个三角形，外推不可承受（决策记录 M1-6）。修过一个问题：稀疏卡片按部件误差几何化会丢光所有三角形，改为逐级减半容差重试。
+- 契约：`vegetation-cells.test.mjs`（对抗坐标下每个放置恰好进一个斑块、斑块不跨 cell、f32 斑块 × 部件精确还原、−0 被报告、原点回退、记录编解码、行和植物连续、排序、标志与绘制距离、`lod_for` 和散布规则）通过；`vegetation-assembly-manifest.test.mjs` 仍通过（`meshTriangles` 支持无索引图元）。

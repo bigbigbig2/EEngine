@@ -2,7 +2,12 @@
  * Vegetation stage A, assembly part (M1-4): parts, part split, coarse-layer DAG, PART_PROXY.
  *
  *   node engine/tools/vegetation/assembly-stage-a.mjs <scene.gltf> <manifest-dir> <cardify-dir> <coverage-dir> <out-dir>
- *        [--assemblies pine_01,pine_02] [--threads N]
+ *        [--assemblies pine_01,pine_02] [--layout <layout-dir> [--patch-every N]] [--threads N]
+ *
+ * With --layout (cells.mjs output) the scatter patches are added as `patch` records: every
+ * placement × primitive is a part instance of the shared prototype (no merging). --patch-every N
+ * keeps every N-th patch (a deterministic sample for measurement); --assemblies none skips the
+ * manifest assemblies.
  *
  * Part geometry per (mesh, primitive): MASK materials in "part" mode use the cardified prototype
  * (cardify-scene.mjs); "coarse-layer" MASK materials keep the MASK prototype and pass their
@@ -46,7 +51,8 @@ function transformedBox(gltf, mesh, primitive, m) {
   return { min, max };
 }
 
-export async function assemblyStageA(gltfPath, manifestDir, cardifyDir, coverageDir, outDir, { assemblies: only = null, threads = 8 } = {}) {
+export async function assemblyStageA(gltfPath, manifestDir, cardifyDir, coverageDir, outDir,
+  { assemblies: only = null, threads = 8, layoutDir = null, patchEvery = 1 } = {}) {
   const gltf = JSON.parse(await readFile(gltfPath, "utf8"));
   const manifest = JSON.parse(await readFile(join(manifestDir, "assembly-manifest.json"), "utf8"));
   const cardify = JSON.parse(await readFile(join(cardifyDir, "cardify-report.json"), "utf8"));
@@ -91,6 +97,24 @@ export async function assemblyStageA(gltfPath, manifestDir, cardifyDir, coverage
     const size = Math.hypot(max[0] - min[0], max[1] - min[1], max[2] - min[2]);
     assemblyLines.push(`assembly ${assembly.name} ${size}`, ...components, "end");
   }
+  if (layoutDir) {
+    const layout = JSON.parse(await readFile(join(layoutDir, "vegetation-layout.json"), "utf8"));
+    const instances = await readFile(join(layoutDir, "patch-instances.bin"));
+    const patchAssemblies = new Map(layout.assemblies.filter((a) => a.kind === "patch").map((a) => [a.patch, a]));
+    for (const patch of layout.patches) {
+      if (patch.index % patchEvery !== 0) continue;
+      const a = patchAssemblies.get(patch.index);
+      const size = Math.hypot(...a.boundsMax.map((v, k) => v - a.boundsMin[k]));
+      const components = [];
+      for (let i = 0; i < patch.instances; ++i) {
+        const at = (patch.firstInstance + i) * 56;
+        const entry = manifest.scatter[instances.readUInt32LE(at)];
+        const m = Array.from({ length: 12 }, (_, k) => instances.readFloatLE(at + 8 + k * 4));
+        for (const primitive of entry.primitives) components.push(`c ${await partFor(entry.mesh, primitive)} ${m.join(" ")}`);
+      }
+      assemblyLines.push(`patch patch_${patch.index} ${size}`, ...components, "end");
+    }
+  }
   const jobPath = join(outDir, "job.txt");
   await writeFile(jobPath, [...partLines, ...assemblyLines].join("\n") + "\n");
   const summary = JSON.parse((await run(["vegetation-assembly", jobPath, outDir, "--threads", String(threads)], { stream: true })).trim().split("\n").pop());
@@ -104,7 +128,9 @@ if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.ur
   const option = (name) => { const i = rest.indexOf(name); return i >= 0 ? rest[i + 1] : undefined; };
   const { summary, report } = await assemblyStageA(resolve(gltfArg), resolve(manifestArg), resolve(cardifyArg), resolve(coverageArg), resolve(outArg), {
     assemblies: option("--assemblies") ? new Set(option("--assemblies").split(",")) : null,
-    threads: Number(option("--threads") ?? 8)
+    threads: Number(option("--threads") ?? 8),
+    layoutDir: option("--layout") ? resolve(option("--layout")) : null,
+    patchEvery: Number(option("--patch-every") ?? 1)
   });
   console.log("\nassembly                 material  inst  parts merged  level0     coarse  levels roots  E_proxy max   checks  ms");
   for (const a of report.assemblies)
