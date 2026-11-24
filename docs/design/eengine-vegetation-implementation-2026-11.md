@@ -350,6 +350,8 @@ let p  = vec3f(ip) * q;                              // q 是 2 的幂，乘法�
 
 启动时一次范围读取 `[0, firstFrameEnd)` 就有第一帧完整画面需要的全部数据。
 
+**首帧上限**（2026-11-24 M1-8 实现决定 (10)，用户授权代为决定）：首帧范围不得超过 64 MiB bootstrap 硬上限，不放宽。Pine 全量单包首帧 124.7 MiB（bootstrap 页块 14.1 MiB，其余是常驻元数据：植被段 56.8 MB、层级节点 50.1 MB，见性能基线 2.14）。`vegetation-assembly --pack` 对超限包在摘要里标 `firstFrameOverLimit: true`，这类包只用于测量，不发布。整改（M1-9 之前）：按空间 cell 切成多个闭合包，PartInstance 表随 cell 流式读取而不常驻首帧。理由：64 MiB 同时是启动范围读取与 CPU 元数据准入的上限，放宽拉长冷启动、挤占流式信用；切包不丢几何，画质不变。
+
 **控制段与查询段（OEGPACK 7，2026-11-24 定）**：两段的字节布局不变，只放宽三条前提，让装配域也走同一套：
 - meshlet 头按 56 B（V5）解码；
 - PART_PROXY 组的组记录照写（`pageId = 0xffffffff`、cluster 数 0），不占任何 cluster 或查询页记录；

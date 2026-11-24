@@ -638,6 +638,21 @@ V4 的数字不能用：不写反馈时页面得不到使用标记，截图清�
 - 树的存储粗层与 M1-4（2.10）基本一致（3,321,167 → 3,323,093）；省下的是原来作为拷贝存储的第 0 层 336 万三角形。
 - 粗层的写包字节在 M1-8 组序列化后计入（报告还没有字节字段），这里不做估算。
 
+## 2.14 OEGPACK 7 写包（M1-7 + M1-8，2026-11-24，Pine 全量，离线 CPU 12 线程）
+
+条件：`vegetation-assembly .local/pine-vegetation/coarse-m14b-full/job.txt <out> --threads 12 --pack <dir>`（阶段 A 全量 17 个装配 + 2,152 个斑块，阶段 C 只做写包，尚无烘焙数据）。产物 `.local/pine-vegetation/pack-v7-full/`（未提交）。C++ `validate` 与 TS `openOegPackV7({ verifyPages: true })` 都通过，两边 `firstFrameEnd` 一致。
+
+| 项 | 数值 |
+| --- | --- |
+| 总包字节 | 279,717,617（266.8 MiB）；10,521 个资产、22,118 组、8,788 页、1,043,450 个层级节点 |
+| 首帧范围 `[0, firstFrameEnd)` | **130,758,444（124.7 MiB），超出 64 MiB bootstrap 硬上限** |
+| 其中元数据 `[0, pageBlobOffset)` | 116,022,528（110.6 MiB）：植被段 56,820,400（AssemblyDomain + PartInstance）、层级节点 50,085,600、查询段 2,615,176、block 目录 3,324,848 |
+| 其中 bootstrap 页块（几何 + 查询） | 14,735,916（14.1 MiB，6,799 页）——粗层写包字节，在上限内 |
+| 几何块 | 全部 Zstd（codec 1）；解码 197,458,080 → 编码 138,328,285（70.1%） |
+| 耗时 | cook + 写包 44.9 s（cooker 自报 30.7 s）；C++ validate 3.5 s；TS 打开 + 全页校验 2.9 s |
+
+超限原因与处理见植被工作线决策记录 2026-11-24 (10)：超出部分来自常驻元数据，不是 bootstrap 页；不放宽上限。相对 V4 codec 2（mesh transport）的体积差未测：同一几何没有 V4 包（装配域只能写 V5），只给出 Zstd 相对 raw 的 70.1%。
+
 ## 3. 历史数据
 
 Surfel GI V2 与 GI V3（M0–M5）的隔离实测已随方案退役，见 [GI V3 M0–M5 设计](../history/design/eengine-gi-v3-surface-radiance-2026-11.md) 与 Git `7241c20a` 及之前版本。V6 各阶段的完整过程见 [V6 全引擎收敛记录](../history/implementation/eengine-v6-overall-convergence-2026-11.md)。

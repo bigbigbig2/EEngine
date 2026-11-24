@@ -442,11 +442,17 @@ int RunVegetationAssembly(const std::string& jobPath, const std::string& outDir,
         const auto written = WritePackV7(packPath, std::move(pack->assets), sourceIndices, productRecipeHash, section, threads);
         std::string escaped;
         for (char c : written.path) { if (c == '\\' || c == '"') escaped += '\\'; escaped += c; }
+        // Implementation design §3.9 / decision (10): the first-frame range must fit the 64 MiB bootstrap cap.
+        // An over-cap pack is still written (for measurement) but flagged as not publishable.
+        constexpr std::uint64_t kFirstFrameCapBytes = 64ull << 20;
+        const bool overLimit = written.firstFrameEnd > kFirstFrameCapBytes;
         std::ostringstream pj;
         pj << ",\"pack\":{\"path\":\"" << escaped << "\",\"fileBytes\":" << written.fileBytes << ",\"pageBlobOffset\":" << written.pageBlobOffset
-           << ",\"bootstrapPages\":" << written.bootstrapPageCount << ",\"firstFrameEnd\":" << written.firstFrameEnd << "}";
+           << ",\"bootstrapPages\":" << written.bootstrapPageCount << ",\"firstFrameEnd\":" << written.firstFrameEnd
+           << ",\"firstFrameOverLimit\":" << (overLimit ? "true" : "false") << "}";
         packJson = pj.str();
         std::cerr << "OEGPACK 7 " << written.path << ": " << written.fileBytes << " bytes, firstFrameEnd " << written.firstFrameEnd << "\n";
+        if (overLimit) std::cerr << "warning: first-frame range exceeds the 64 MiB bootstrap cap; pack is not publishable\n";
     }
     std::cout << "{\"assemblies\":" << assemblies.size() << ",\"parts\":" << parts.size() << ",\"invariantChecks\":" << totalChecks
               << ",\"invalidDomains\":" << failures << ",\"wallMilliseconds\":" << totalMs << packJson << "}\n";
