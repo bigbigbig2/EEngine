@@ -99,3 +99,11 @@ verifies:
 - 契约：`vegetation-assembly-dag.test.mjs` 的 oracle 加了：第 0 层分成多个 PART_PROXY 组且不存储、PART_REF 在代理组处切换、斑块 1/8 首级三角形不到默认的一半且仍单根、地面层接管域不存任何几何；损坏用例改为切换误差 −1 ulp、E_proxy 高于切换误差、实例在两个 / 零个代理组、代理组里存了第 0 层拷贝、cluster 丢失、粗层域标成地面层接管等，全部被拒绝。`vegetation-cells`、`vegetation-position-quantization` 仍通过（7 / 7，57 s）。
 - Pine 全量（`.local/pine-vegetation/coarse-m14b-full/`，17 个装配 + 2,152 个斑块，12 线程，cooker 24.9 s / 合计 43.6 s）：不变量 1,343,706 次检查，0 个无效域。树：62 个域全部单根，存储粗层 332 万三角形（第 0 层 336 万只在内存）。斑块：10,250 个域，4,256 个建粗层（单根，最多 9 级）、5,994 个地面层接管；存储粗层 106 万三角形，对比 M1-6 外推的 8.96 亿 / 67 min。数字见性能基线 2.13。
 - 遗留：粗层写包字节在 M1-8 组序列化后计；地面层接管实例（819,946 个，苔藓和蕨类为主）的中距离表示随 D5（M1-9）。
+
+## M1-7 + M1-8：OEGPACK 7 写包、校验与 Pine 全量（2026-11-24）
+
+- asset-core：`WritePackV7` / `ValidateOegPackV7File`；CLI `vegetation-assembly --pack` 写闭合包，摘要加 `firstFrameOverLimit`。TS `openOegPackV7`。决定 (7)–(10) 见决策记录。
+- 契约：`vegetation-pack-v7.test.mjs` 改用 `engine/tests/fixtures/vegetation-pack-v7`（约 38 KB），1 正 7 反（新增非 bootstrap 页块落进首帧范围），C++ 与 TS 一致拒绝。
+- Pine 全量（12 线程，44.9 s）：包 279.7 MB，首帧 130.8 MB（超 64 MiB；bootstrap 页 6,799 个 14.7 MB，其余为常驻元数据），C++ / TS 全页校验通过。数字见性能基线 2.14。
+- WASM 产物按 ABI 11 重发，`test-node` 退出 0。
+- 遗留：首帧超限需切 cell 包、PartInstance 流式（M1-9 前）；V4 codec 2 同几何体积对照未做。
