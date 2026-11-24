@@ -216,7 +216,8 @@ int RunGeometryV5Report(const std::string& listPath, const std::string& outDir, 
 int RunVegetationAssembly(const std::string& jobPath, const std::string& outDir, std::uint32_t threads) {
     using namespace eengine::asset;
     struct PartSpec { std::uint32_t material = 0u; std::string path, coverage; };
-    struct AssemblySpec { std::string name; double size = 0.0; bool patch = false; std::vector<std::pair<std::uint32_t, std::array<float, 12>>> components; };
+    // plantScale: largest scale of any plant placement of this assembly (1 for patches; optional 3rd field).
+    struct AssemblySpec { std::string name; double size = 0.0; double plantScale = 1.0; bool patch = false; std::vector<std::pair<std::uint32_t, std::array<float, 12>>> components; };
     std::map<std::uint32_t, PartSpec> specs;
     std::vector<AssemblySpec> assemblies;
     std::ifstream job(eengine::asset::NativePath(jobPath));
@@ -235,6 +236,10 @@ int RunVegetationAssembly(const std::string& jobPath, const std::string& outDir,
             AssemblySpec spec; in >> spec.name >> spec.size;
             spec.patch = kind == "patch";
             if (!in || !(spec.size > 0.0)) throw std::runtime_error("Invalid assembly record: " + line);
+            if (double plantScale = 0.0; in >> plantScale) {
+                if (!(plantScale > 0.0) || !std::isfinite(plantScale)) throw std::runtime_error("Invalid assembly plant scale: " + line);
+                spec.plantScale = plantScale;
+            }
             assemblies.push_back(std::move(spec));
         } else if (kind == "c") {
             if (assemblies.empty()) throw std::runtime_error("Component outside an assembly");
@@ -249,26 +254,48 @@ int RunVegetationAssembly(const std::string& jobPath, const std::string& outDir,
     }
     const auto started = std::chrono::steady_clock::now();
     GeometryCookRecipeV4 recipe;
+    // Decision M1-8 (4): parts cook as V5 (quantized). Step per part asset from §3.5:
+    // tolerance 0.125 mm divided by the largest scale any placement applies to it.
+    std::map<std::uint32_t, double> partMaxScale;
+    const auto columnScale = [](const std::array<float, 12>& m) {
+        double s = 0.0;
+        for (int c = 0; c < 3; ++c) s = std::max(s, std::sqrt(double(m[c * 3]) * m[c * 3] + double(m[c * 3 + 1]) * m[c * 3 + 1] + double(m[c * 3 + 2]) * m[c * 3 + 2]));
+        return s;
+    };
+    for (const auto& assembly : assemblies)
+        for (const auto& [part, m] : assembly.components)
+            partMaxScale[part] = std::max(partMaxScale[part], columnScale(m) * assembly.plantScale);
+    const auto recipeFor = [&](const CanonicalGeometryAsset& asset, double maxScale) {
+        GeometryCookRecipeV4 v5 = recipe;
+        v5.positionQuantization = kPositionQuantizedV5;
+        double extent = 0.0;
+        for (int k = 0; k < 3; ++k) extent = std::max({extent, std::abs(double(asset.boundsMin[k])), std::abs(double(asset.boundsMax[k]))});
+        v5.positionStepLog2 = ChoosePositionStepLog2V5(1.25e-4 / std::max(maxScale, 1e-6), extent * 1.01 + 1e-3);
+        return v5;
+    };
     struct Cooked {
         CanonicalGeometryAsset asset;
         TerminalDomainCaptureV5 terminal;
         std::array<float, 4> sphere{};
         std::array<float, 6> box{};
         std::uint64_t triangles = 0u;
+        CookedAssetV5 cooked;
     };
-    const auto cook = [&](CanonicalGeometryAsset asset, Cooked& out) {
+    const auto cook = [&](CanonicalGeometryAsset asset, Cooked& out, double maxScale) {
         std::vector<TerminalDomainCaptureV5> capture;
         CookEvidenceV4 evidence;
         GeometryCookExecutionV4 execution;
         execution.threads = 1u;
         execution.terminalCapture = &capture;
-        const auto cooked = CookGeometryAssetV4(asset, recipe, evidence, execution);
+        auto cooked = CookGeometryAssetV5(asset, recipeFor(asset, maxScale), evidence, execution);
         if (capture.size() != 1u) throw std::runtime_error("Vegetation part must have exactly one material domain");
         out.terminal = std::move(capture[0]);
         std::copy_n(cooked.boundsSphere, 4, out.sphere.begin());
         std::copy_n(cooked.boundsMin, 3, out.box.begin());
         std::copy_n(cooked.boundsMax, 3, out.box.begin() + 3);
         out.triangles = evidence.sourceTriangles;
+        cooked.assetFlags = kAssetV5Part;
+        out.cooked = std::move(cooked);
         out.asset = std::move(asset);
     };
     std::vector<std::uint32_t> ids;
@@ -276,7 +303,7 @@ int RunVegetationAssembly(const std::string& jobPath, const std::string& outDir,
     std::map<std::uint32_t, std::size_t> slot;
     for (std::size_t i = 0u; i < ids.size(); ++i) slot[ids[i]] = i;
     std::vector<Cooked> parts(ids.size());
-    ParallelFor(ids.size(), threads, [&](std::size_t i) { cook(ReadCanonicalPrototype(specs.at(ids[i]).path), parts[i]); });
+    ParallelFor(ids.size(), threads, [&](std::size_t i) { cook(ReadCanonicalPrototype(specs.at(ids[i]).path), parts[i], partMaxScale[ids[i]]); });
     const double partMs = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - started).count();
     std::map<std::string, CoverageImageV5> coverages;
     for (const auto& [id, spec] : specs)
@@ -314,7 +341,7 @@ int RunVegetationAssembly(const std::string& jobPath, const std::string& outDir,
             for (std::size_t p = 0u; p < parts2.parts.size(); ++p) {
                 const Cooked* cooked = nullptr;
                 if (parts2.parts[p].sourceAsset != kInvalidId) cooked = &parts[slot.at(assetPart[parts2.parts[p].sourceAsset])];
-                else { cook(parts2.parts[p].merged, merged[p]); cooked = &merged[p]; }
+                else { cook(parts2.parts[p].merged, merged[p], assembly.plantScale); cooked = &merged[p]; }
                 input.partTerminals.push_back(&cooked->terminal);
                 input.partBoundsSphere.insert(input.partBoundsSphere.end(), cooked->sphere.begin(), cooked->sphere.end());
                 input.partBoundsBox.insert(input.partBoundsBox.end(), cooked->box.begin(), cooked->box.end());

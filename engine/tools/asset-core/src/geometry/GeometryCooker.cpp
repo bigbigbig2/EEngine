@@ -1534,7 +1534,8 @@ CookedAssetV5 SerializeAssemblyDomainV5(AssemblyDomainResultV5& result, std::uin
     const int bootstrapFloor = int(maxPayloadLevel) + 1 - int(std::max(1u, bootstrapLevels));
     for (const auto oldId : order) {
         const bool proxy = lod.groups[oldId].partProxy;
-        const bool bootstrap = !hasCoarseParent[oldId] || int(groups[oldId].lodLevel) >= bootstrapFloor;
+        // PART_PROXY groups are never paged, so they never carry bootstrap (§3.9, decision M1-8).
+        const bool bootstrap = !proxy && (!hasCoarseParent[oldId] || int(groups[oldId].lodLevel) >= bootstrapFloor);
         SerializedGroupV4 serialized;
         if (proxy) {
             // Header only (meshletCount 0); never paged, payloadBytes 0 in the group directory.

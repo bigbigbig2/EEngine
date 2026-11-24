@@ -208,6 +208,8 @@ struct CookedAssetV5 {
     std::int32_t positionStepLog2 = 0;
     std::uint32_t wideMeshlets = 0u;
     double maxQuantizationError = 0.0;    // measured, ≤ QuantizationErrorV5(step)
+    /** GeometryAssetFlagsV5 (part / assembly domain / scatter patch); quantized is implied. */
+    std::uint32_t assetFlags = 0u;
     std::vector<std::uint32_t> rootNodeIndices;
     std::vector<GeometryHierarchyNodeV5> hierarchy;
     std::vector<SerializedGroupV4> groups; // bytes in the V5 group layout
