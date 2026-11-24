@@ -46,6 +46,7 @@ add_executable(eengine-asset-cooker
     src/geometry/MeshSdfMask.cpp
     src/product/DecodedGeometryProduct.cpp
     src/package/OegPackWriter.cpp
+    src/package/OegPackWriterV7.cpp
     src/vegetation/Cardify.cpp
     src/vegetation/AssemblyDag.cpp
     src/geometry/PositionQuantization.cpp

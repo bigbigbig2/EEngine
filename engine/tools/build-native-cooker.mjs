@@ -80,6 +80,7 @@ const sources = [
   join(coreDir, "src", "geometry", "MeshSdfMask.cpp"),
   join(coreDir, "src", "product", "DecodedGeometryProduct.cpp"),
   join(coreDir, "src", "package", "OegPackWriter.cpp"),
+  join(coreDir, "src", "package", "OegPackWriterV7.cpp"),
   join(coreDir, "src", "vegetation", "Cardify.cpp"),
   join(coreDir, "src", "vegetation", "AssemblyDag.cpp"),
   join(coreDir, "src", "geometry", "PositionQuantization.cpp"),
