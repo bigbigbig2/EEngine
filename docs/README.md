@@ -57,7 +57,7 @@ AssetRelease (OELC1 / OEGPACK6 / Image5-6；格式版本见 domains/virtual-asse
 - **活跃工作线（接手先读该页顶部的「状态」）**：[GI（P0–P4）](workstreams/gi.md) · [施工日志](workstreams/gi-log.md)（设计：[GI 设计](design/eengine-gi-2026-11.md)，唯一设计依据）；[材质 PSO 冷编译](workstreams/pso-cold-compile.md) · [施工日志](workstreams/pso-cold-compile-log.md)；[植被：部件装配 + 体素 + 视差替身](workstreams/vegetation.md) · [施工日志](workstreams/vegetation-log.md)（设计：[架构](design/eengine-vegetation-architecture-2026-11.md) · [实现](design/eengine-vegetation-implementation-2026-11.md)）
 - **实施中的设计**：[GI 设计：网格 SDF 世界 + 屏幕 probe](design/eengine-gi-2026-11.md)
 - **已上线模块的设计**：[SSSR V4](design/eengine-sssr-v4-fixed-rate-2026-11.md) · [XeGTAO V3](design/eengine-xegtao-v3-fixed-rate-2026-11.md) · [DevTools 规范](design/EEngine-DevTools-System-Spec.md) · [现状审查与下一模块选择（2026-11-21）](design/eengine-architecture-review-2026-11-21.md)
-- **稳定契约与决策**：[Specs 规范](specs/README.md) · [Contracts 合同](contracts/README.md) · [ADR 决策记录](adr/README.md) · [Porting 来源账本](porting/README.md)
+- **稳定契约与决策**：[Specs 规范](specs/README.md) · [ADR 决策记录](adr/README.md) · [Porting 来源账本](porting/README.md)
 - **实测数字**：[性能基线](performance/README.md)（全部实测数字只记在这里）
 - **验证**：[VALIDATION](VALIDATION.md)（测试规则只记在这里）
 - **历史（冻结，不再维护）**：GI 改造方案与 P2 设计（2026-11-25 合并进 GI 设计）：[GI 改造方案](history/design/eengine-gi-rework-2026-11.md) · [GI P2 实施设计](history/design/eengine-gi-p2-sdf-2026-11.md) · [GI 改造工作线](history/workstreams/gi-rework.md) · [日志](history/workstreams/gi-rework-log.md)；GI 改造之前的工作线（2026-11-23 停止，只作背景）：[GI W6](history/workstreams/gi-w6.md) · [日志](history/workstreams/gi-w6-log.md)、[GI W7](history/workstreams/gi-w7.md) · [日志](history/workstreams/gi-w7-log.md)、[GI 世界端 V4](history/workstreams/gi-world-v4.md) · [日志](history/workstreams/gi-world-v4-log.md) · [V4 设计](history/design/eengine-gi-world-v4-2026-11.md)；[最终收敛设计](history/design/eengine-final-convergence-2026-11.md)（方案 S 原始设计、W1–W5）· [最终收敛执行记录](history/implementation/eengine-final-convergence-execution-2026-11.md) · [全工程架构审查](history/design/eengine-architecture-review-and-convergence-plan-2026-11.md) · [V6 全引擎收敛记录](history/implementation/eengine-v6-overall-convergence-2026-11.md) · [GI 设计复盘](history/design/eengine-gi-landscape-review-2026-11.md) · [GI V3 M0–M5](history/design/eengine-gi-v3-surface-radiance-2026-11.md) · [Surfel GI V2](history/design/eengine-surfel-gi-v2-2026-11.md)
@@ -68,13 +68,13 @@ AssetRelease (OELC1 / OEGPACK6 / Image5-6；格式版本见 domains/virtual-asse
 
 | 类别 | 位置 | 规则 |
 | --- | --- | --- |
-| 不变量与契约 | `architecture/`、`specs/`、`contracts/`、`adr/`、`porting/`、`WEBGPU.md`、`PRODUCT.md` | 长期有效，改动要有决策依据 |
+| 不变量与契约 | `architecture/`、`specs/`（含跨 Owner 运行与验证协议）、`adr/`、`porting/`、`WEBGPU.md`、`PRODUCT.md` | 长期有效，改动要有决策依据 |
 | 模块现状 | `domains/*.md` | 只写 Owner、结构事实、已知陷阱与缺口；**不放基线数字表**（缺口可以用一个量级数字说明严重程度），基线链接到性能基线 |
-| 实测数字 | `performance/README.md` | 唯一的位置；每组数字写明日期、设备、代码版本或着色器哈希、测量工具和口径 |
+| 实测数字 | `performance/`（入口 README + 按主题分页） | 唯一的位置；每组数字写明日期、设备、代码版本或着色器哈希、测量工具和口径 |
 | 测试规则 | `VALIDATION.md` | 唯一的位置；其他文档只放链接 |
 | 工作线 | `workstreams/<name>.md` + `<name>-log.md` | 主页依次是：状态（顶部，不超过一屏）、目标与验收、当前设计、施工步骤、决策记录（一行一条）、待验证问题。日志只追加，每步不超过 10 行 |
 | 已上线模块的设计 | `design/` | 模块上线后保留，作为设计说明 |
-| 历史 | `history/` | 退休方案、已完成工作线的设计和执行记录、调研；冻结不改，`rg` 默认不搜。被取代的 ADR 和 `architecture/history-summary.md` 留在原位，标 `state: history` |
+| 历史 | `history/` | 退休方案、已完成工作线的设计和执行记录、调研；冻结不改，`rg` 默认不搜。被取代的 ADR 移到 `history/adr/`；`architecture/history-summary.md` 留在原位，标 `state: history` |
 
 - 每完成一个步骤只改两处：工作线的「状态」，加日志的一条。设计变了就直接改原来那一节，再在决策记录里加一行。
 - 工作线完成后：结论并入对应的 domain 文档和性能基线，工作线两页移到 `history/`。

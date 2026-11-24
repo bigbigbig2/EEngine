@@ -22,7 +22,7 @@ verifies:
 
 ## Consequences
 
-旧结构的取舍及替代关系仍可从 [ADR-0003](0003-unified-render-pipeline.md)、[ADR-0013](0013-sparse-shading-bin-pipeline.md)、[ADR-0015](0015-visibility-native-pbr-receiver.md) 和 [ADR-0019](0019-eengine-next-renderer.md) 回看。原 ADR 的 Surface 频率、统一虚拟资源和阶段顺序保存在 `afde158a6ade1a89eea6ba47189e974f1859eb4d:docs/adr/0020-clean-cut-renderer.md`。当前模块入口由 [文档导航](../README.md) 维护。
+旧结构的取舍及替代关系仍可从 [ADR-0003](../history/adr/0003-unified-render-pipeline.md)、[ADR-0013](../history/adr/0013-sparse-shading-bin-pipeline.md)、[ADR-0015](../history/adr/0015-visibility-native-pbr-receiver.md) 和 [ADR-0019](../history/adr/0019-eengine-next-renderer.md) 回看。原 ADR 的 Surface 频率、统一虚拟资源和阶段顺序保存在 `afde158a6ade1a89eea6ba47189e974f1859eb4d:docs/adr/0020-clean-cut-renderer.md`。当前模块入口由 [文档导航](../README.md) 维护。
 
 ## Verification
 

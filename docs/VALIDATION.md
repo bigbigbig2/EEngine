@@ -129,4 +129,4 @@ GI 的闭合：`node validation/labs/gi-visual/closure.mjs --label=<名称> [--b
 - **先分类，再处理**：遇到失败先分清是生产回归、测试过时、环境缺失还是退休 ABI。不要通过放宽断言、吞异常、用 Fake GPU 冒充真实 GPU 或跳过失败来制造通过率。
 - **随 Owner 迁移断言**：退休旧 ABI 时，把还有效的语义断言迁移到新 Owner，删除没有生产消费者的旧表示测试。
 - **如实表述**：`validate:registry` 通过只说明清单合法，不代表 GPU 用例通过；局部 oracle 通过不能外推为整机 60 FPS 或全场景画质达标；数值 oracle 通过不代表画面正确。
-- **证据目录**：宿主协议见 [browser-harness](contracts/browser-harness.md) 与 [validation-case](contracts/validation-case.md)；原始诊断产物默认写到 `.local/validation/`，不纳入 Git。
+- **证据目录**：宿主协议见 [browser-harness](specs/browser-harness.md) 与 [validation-case](specs/validation-case.md)；原始诊断产物默认写到 `.local/validation/`，不纳入 Git。
