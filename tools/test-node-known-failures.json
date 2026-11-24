@@ -554,12 +554,6 @@
       "reason": "node:internal/modules/cjs/loader:1459\r"
     },
     {
-      "file": "engine/tests/oracle/web-cook-wasm-artifact.test.mjs",
-      "test": "portable and pthread artifacts bind ABI11 to their actual source/build hashes",
-      "category": "stale:web-cooker-abi",
-      "reason": "stale source receipt: engine/tools/web-geometry-cooker/src/WebGeometryCookerAbi.cpp"
-    },
-    {
       "file": "engine/tests/oracle/web-geometry-runtime-cooker.test.mjs",
       "test": "Web Geometry Runtime Cooker assembles an immutable revision and validates transferred pages",
       "category": "stale:web-cooker-abi",
