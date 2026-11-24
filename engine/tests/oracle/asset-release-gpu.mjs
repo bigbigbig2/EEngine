@@ -160,8 +160,8 @@ export async function runAssetReleaseGpu(options = {}) {
       await renderer.device.queue.onSubmittedWorkDone();
       gi = renderer.globalIlluminationEvidence(scene);
       assert.ok(
-        gi !== null && gi.transactions > 0,
-        "GI prepares its world from the release geometry/material publication"
+        gi !== null && (gi.prepare?.plans ?? 0) > 0,
+        "GI plans its world from the release geometry publication"
       );
       assert.ok(
         residency.virtual && residency.virtual.residentBytes > 0,

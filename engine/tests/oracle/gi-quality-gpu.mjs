@@ -9,8 +9,7 @@ import { Color } from "../../.test-dist/core/Color.js";
 import { TextureImage, Texture } from "../../.test-dist/texture/Texture.js";
 import { PerspectiveCamera } from "../../.test-dist/camera/PerspectiveCamera.js";
 import { authoredTexture, evaluationImageKernels, releaseFixtureTexture } from "./texture-fixture.mjs";
-import { GI_WORLD_STORE_ABI as STORE } from "../../.test-dist/render/gi/v3/GiV3Abi.js";
-import { readWords } from "./reference/gi-world-synthetic.mjs";
+import { worldEvidence as clipmapEvidence } from "./reference/gi-scene-reference.mjs";
 
 /*
  * GI quality acceptance (design §7.9 item 3) through the production Renderer:
@@ -207,17 +206,9 @@ function texelPositions(d, camera) {
 }
 
 
-/** World-store evidence: lookup status histogram and gather sample classes. */
+/** World evidence (P2-3): composed / pending clipmap rows and the SDF world counters. */
 async function worldEvidence(renderer, scene) {
-  const store = renderer.worldStates.get(scene)?.gi?.world?.world;
-  if (!store) return null;
-  const capacity = store.capacity;
-  const words = await readWords(renderer.device, store.bricks, 0, capacity.bricksBytes);
-  const lookup = { outside: 0, empty: 0, surface: 0, pending: 0 };
-  const names = Object.fromEntries(Object.entries(STORE.lookupStatus).map(([k, v]) => [v, k]));
-  for (let ring = 0; ring < capacity.ringCount; ring++) lookup[names[words[capacity.lookupWordBase + ring * 4 + 3] & 255] ?? "outside"]++;
-  const control = await readWords(renderer.device, store.control, 0, STORE.controlHeaderWords * 4);
-  return { lookup, exhaustedSamples: control[STORE.control.exhaustedSamples], hitSamples: control[STORE.control.hitSamples], missSamples: control[STORE.control.missSamples] };
+  return clipmapEvidence(renderer, scene);
 }
 
 function boxMesh(geometry, material, min, max) {
@@ -531,7 +522,7 @@ export async function runGiQualityGpu() {
       }
       return series;
     };
-    const transactionsBefore = renderer.globalIlluminationEvidence(scene).transactions;
+    const transactionsBefore = renderer.globalIlluminationEvidence(scene).prepare?.composedRows ?? 0;
     // Reference values of both rings before and after the move.
     d = await sampleD(scene);
     positions = texelPositions(d, camera);
@@ -541,7 +532,7 @@ export async function runGiQualityGpu() {
     const before = { vacated: stats(select(d, positions, ring(-1)).values).mean / k, occupied: stats(select(d, positions, ring(1)).values).mean / k };
     cubeMesh.setLocalMatrix([1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 1, 0.5, 0, 1]);
     const series = await regionSeries(150);
-    const transactionsAfter = renderer.globalIlluminationEvidence(scene).transactions;
+    const transactionsAfter = renderer.globalIlluminationEvidence(scene).prepare?.composedRows ?? 0;
     const analyse = (values, startValue, referenceAfterMove) => {
       const tail = values.slice(-24);
       const converged = tail.reduce((s, v) => s + v, 0) / tail.length;
@@ -582,10 +573,10 @@ export async function runGiQualityGpu() {
     }
     // A GI that silently falls back to the environment reports live but builds nothing.
     for (const [label, entry] of Object.entries(timings)) {
-      assert.ok(entry.world && entry.world.lookup.pending === 0 && entry.world.lookup.surface > 0,
-        `${label}: GI world built every surface brick (${JSON.stringify(entry.world?.lookup)})`);
+      assert.ok(entry.world && entry.world.lookup.pending === 0 && (entry.world.sdf?.residentBricks ?? 0) > 0,
+        `${label}: GI world composed every brick from a resident SDF (${JSON.stringify(entry.world?.lookup)})`);
     }
-    if (result.motion) assert.ok(result.motion.worldTransactions > 0, "moving the instance rebuilds the GI world");
+    if (result.motion) assert.ok(result.motion.worldTransactions > 0, "moving the instance recomposes the GI world");
     for (const region of result.motion ? [result.motion.vacated, result.motion.occupied] : []) {
       assert.ok(region.recoveryFrames !== null && region.recoveryFrames < 120, `motion recovers within 120 frames (${region.recoveryFrames})`);
     }

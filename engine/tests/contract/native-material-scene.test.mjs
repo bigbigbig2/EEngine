@@ -14,191 +14,12 @@ import { encodeGpuTextureRef } from "../../.test-dist/gpu/GpuTextureRefAbi.js";
 import { ChangeSignal, Signal } from "../../.test-dist/core/Signal.js";
 import { Color } from "../../.test-dist/core/Color.js";
 import { LinearModifier } from "../../.test-dist/material/LinearModifier.js";
-import { planWorldRayMaterials } from "../../.test-dist/render/rayquery/WorldRayMaterial.js";
 import { fixtureImageSource } from "../oracle/texture-fixture.mjs";
 
 globalThis.GPUShaderStage = { COMPUTE: 4, FRAGMENT: 2, VERTEX: 1 };
 globalThis.GPUBufferUsage = { STORAGE: 128, UNIFORM: 64, COPY_DST: 8, COPY_SRC: 4 };
 const { GpuNativeMaterialScene } = await import("../../.test-dist/gpu/GpuNativeMaterialScene.js");
 const tick = () => new Promise((resolve) => setImmediate(resolve));
-
-test("native GI snapshot survives scene retirement until its final fence", async () => {
-  const f = fixture();
-  let textureReferences = 0;
-  f.graphics.texture_residency.retainQuery = () => {
-    textureReferences++;
-    let valid = true;
-    return {
-      get valid() {
-        return valid;
-      },
-      release() {
-        if (valid) {
-          valid = false;
-          textureReferences--;
-        }
-      }
-    };
-  };
-  const material = new StandardMaterial();
-  const upload = f.command();
-  const scene = new GpuNativeMaterialScene(
-    f.graphics,
-    [
-      {
-        materialSlot: 0,
-        material,
-        graph: compileAppearanceGraph(lowerStandardAppearanceGraph(material, [])),
-        textureBindingSetId: 0,
-        textureRefs: new Map()
-      }
-    ],
-    () => [{ id: 0, generation: 1, textureBanks: [], bankDescriptors: [] }],
-    new Map(),
-    new Map(),
-    upload,
-    true,
-    "off",
-    true
-  );
-  await scene.ready;
-  assert.throws(() => scene.retainGi(f.command()), /prepared or committed/);
-  upload.onBeforeFinish.send1(upload);
-  upload.onFinished.send1(upload);
-  const query = scene.retainGi(f.command());
-  assert.equal(query.isCurrent(f.command()), true);
-  assert.equal(textureReferences, 1);
-  const retired = f.command();
-  scene.release(retired);
-  retired.onFinished.send1(retired);
-  await tick();
-  assert.equal(query.valid, true);
-  assert.equal(query.isCurrent(f.command()), false);
-  assert.ok(f.buffers.every((buffer) => !buffer.destroyed));
-  assert.throws(() => scene.retainGi(f.command()), /live scene/);
-  await query.releaseAfter(Promise.resolve());
-  assert.equal(textureReferences, 0);
-  assert.equal(query.valid, false);
-  assert.ok(f.buffers.every((buffer) => buffer.destroyed));
-  f.registry.destroy();
-});
-
-test("GI projection uses exact prepared values across late edits, abort and retry", async () => {
-  const f = fixture();
-  f.graphics.texture_residency.retainQuery = () => ({ valid: true, release() {} });
-  const material = new StandardMaterial();
-  material.appearance_inputs.set("diffuse", [0.2, 0.3, 0.4]);
-  material.appearance_inputs.set("ignoredEmission", [2, 3, 4]);
-  const graph = new AppearanceGraphBuilder();
-  graph.output("baseColor", graph.input("diffuse", 3, "dynamic"));
-  graph.output("emissive", graph.input("ignoredEmission", 3, "dynamic"));
-  const upload = f.command();
-  const scene = new GpuNativeMaterialScene(
-    f.graphics,
-    [
-      {
-        materialSlot: 0,
-        material,
-        graph: compileAppearanceGraph(graph.build()),
-        textureBindingSetId: 0,
-        textureRefs: new Map()
-      }
-    ],
-    () => [{ id: 0, generation: 1, textureBanks: [], bankDescriptors: [] }],
-    new Map(),
-    new Map(),
-    upload,
-    true,
-    "off"
-  );
-  await scene.ready;
-  upload.onBeforeFinish.send1(upload);
-  upload.onFinished.send1(upload);
-  assert.equal(scene.active.giMaterials.length, 0);
-  scene.setGiEnabled(true);
-  assert.equal(scene.canPrepareFrame(), false);
-  await tick();
-  assert.equal(scene.canPrepareFrame(), true);
-  const candidate = scene.candidate;
-  const projected = candidate.giMaterials[0];
-  // One world voxel projection: base colour plus emission (the only GI path).
-  assert.ok(projected.binding.program.outputs.emissive !== undefined);
-  assert.ok(projected.binding.program.inputs.some((input) => input.name === "ignoredEmission"));
-  assert.equal(candidate.surfaceGiMaterials, undefined);
-  const slot = projected.binding.program.inputs.findIndex((input) => input.name === "diffuse");
-  const offset = projected.binding.program.constants.length + slot * 4;
-  const expected = [0.2, 0.3, 0.4].map(Math.fround);
-  assert.deepEqual([...projected.constants.subarray(offset, offset + 3)], expected);
-  const aborted = f.command();
-  scene.prepareFrame(aborted);
-  assert.throws(() => scene.retainGi(f.command()), /native frame command/);
-  material.appearance_inputs.set("diffuse", [0.7, 0.8, 0.9]);
-  const lease = scene.retainGi(aborted);
-  assert.equal(lease.materials[0], projected, "late authored edits cannot contaminate a selected snapshot");
-  assert.equal(lease.isCurrent(aborted), true);
-  assert.equal(lease.isCurrent(f.command()), false);
-  lease.release();
-  aborted.onAborted.send1(aborted);
-  assert.equal(scene.active.giMaterials.length, 0);
-  scene.canPrepareFrame();
-  await tick();
-  const replacement = scene.candidate;
-  assert.deepEqual([...projected.constants.subarray(offset, offset + 3)], expected);
-  assert.deepEqual(
-    [...replacement.giMaterials[0].constants.subarray(offset, offset + 3)],
-    [0.7, 0.8, 0.9].map(Math.fround)
-  );
-  const commit = f.command();
-  scene.prepareFrame(commit);
-  commit.onFinished.send1(commit);
-  assert.equal(scene.active, replacement);
-  const retained = scene.retainGi(f.command());
-  const plan = planWorldRayMaterials(retained.materials);
-  assert.match(plan.source, /native_material_constant\(base,/);
-  retained.release();
-  scene.destroy();
-  f.registry.destroy();
-});
-
-test("view-dependent coverage remains raster truth but is explicitly rejected by world GI", async () => {
-  const f = fixture();
-  f.graphics.texture_residency.retainQuery = () => ({ valid: true, release() {} });
-  const material = new StandardMaterial();
-  material.transparency_mode = TransparencyMode.AlphaTested;
-  const graph = new AppearanceGraphBuilder();
-  const camera = graph.input("cameraPosition", 3, "geometry");
-  graph.output("baseColor", camera);
-  graph.output("alpha", graph.swizzle(camera, [0]));
-  const upload = f.command();
-  const scene = new GpuNativeMaterialScene(
-    f.graphics,
-    [
-      {
-        materialSlot: 0,
-        material,
-        graph: compileAppearanceGraph(graph.build()),
-        textureBindingSetId: 0,
-        textureRefs: new Map()
-      }
-    ],
-    () => [{ id: 0, generation: 1, textureBanks: [], bankDescriptors: [] }],
-    new Map(),
-    new Map(),
-    upload,
-    true,
-    "off",
-    true
-  );
-  await scene.ready;
-  upload.onBeforeFinish.send1(upload);
-  upload.onFinished.send1(upload);
-  assert.equal(scene.viewDependentCoverage, true);
-  const lease = scene.retainGi(f.command());
-  assert.throws(() => planWorldRayMaterials(lease.materials), /cameraPosition.*explicit hit semantic/);
-  lease.release();
-  scene.destroy();
-  f.registry.destroy();
-});
 
 test("initial native reflection output is ready without an off-to-on candidate rebuild", async () => {
   const f = fixture();
@@ -1009,8 +830,6 @@ test("hashed coverage parameters publish atomically across abort/retry and retai
     candidate.publication.entries[0].valueRevision,
     active.publication.entries[0].valueRevision
   );
-  assert.equal(candidate.giMaterials[0].alphaHash.maxLod, 6);
-  assert.equal(active.giMaterials[0].alphaHash.maxLod, 32, "old query snapshot keeps its sampling ceiling");
   const abort = f.command();
   assert.equal(scene.prepareFrame(abort), true, "scale change damages VSM coverage");
   abort.onAborted.send1(abort);
@@ -1020,9 +839,6 @@ test("hashed coverage parameters publish atomically across abort/retry and retai
   scene.prepareFrame(retry);
   retry.onFinished.send1(retry);
   assert.equal(scene.active, candidate);
-  const ray = planWorldRayMaterials(candidate.giMaterials);
-  assert.equal(ray.directory[3], 7);
-  assert.deepEqual([...ray.constants.slice(-4)], [1, 2, 3, 0.25]);
   scene.destroy();
   await tick();
   assert.ok(f.buffers.every((buffer) => buffer.destroyed));

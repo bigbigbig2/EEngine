@@ -28,7 +28,7 @@ import { giRingIndex, type GiLevelOrigins } from "./GiWorldResidencyPlan.js";
 import type { GiV3Settings } from "./GiV3Settings.js";
 
 export const GI_SDF_ASSET_RECORD_BYTES = 64;
-export const GI_SDF_INSTANCE_RECORD_BYTES = 64;
+export const GI_SDF_INSTANCE_RECORD_BYTES = 96;
 /** Lookup entry of a grid cell without a brick: every sample there is at least the band. */
 export const GI_SDF_LOOKUP_EMPTY = 0xffffffff;
 /** Asset record word of a mip whose lookup is absent (not resident, or no brick at all). */
@@ -83,6 +83,12 @@ export interface GiSdfInstanceInput {
   readonly transform: ArrayLike<number>;
   /** Scene slot of the instance, for diagnostics. */
   readonly sceneSlot: number;
+  /**
+   * Object-space box containing the instance's geometry (GpuScene bounds_min / bounds_max),
+   * when known: the distance to it bounds the distance to every surface of the instance.
+   */
+  readonly boundsMin?: ArrayLike<number>;
+  readonly boundsMax?: ArrayLike<number>;
 }
 
 export interface GiSdfWorldGeometry {
@@ -438,9 +444,12 @@ export function giInvertAffine(m: ArrayLike<number>): Float64Array {
 }
 
 /**
- * Instance record (64 B): world -> asset affine as three rows (vec4 each: local_r = dot(row_r,
+ * Instance record (96 B): world -> asset affine as three rows (vec4 each: local_r = dot(row_r,
  * [p, 1])); 48: asset record index u32; 52: distance scale f32 (asset distance x scale is a lower
- * bound of the world distance); 56: scene slot u32; 60: zero.
+ * bound of the world distance); 56: scene slot u32; 60: 1 when the linear part has orthogonal
+ * columns (rotation x per-axis scale), else 0. Then the asset grid box is a world oriented box
+ * whose axis scales are 1/|row_r|, so the distance to it is exact in world units. 64: geometry
+ * box min f32x3, 76: 1.0 when the box is known (else 0: no bounds term), 80: max f32x3, 92: zero.
  */
 export function encodeGiSdfInstances(instances: readonly GiSdfInstanceInput[]): Uint8Array<ArrayBuffer> {
   const bytes = new Uint8Array(Math.max(1, instances.length) * GI_SDF_INSTANCE_RECORD_BYTES);
@@ -454,8 +463,38 @@ export function encodeGiSdfInstances(instances: readonly GiSdfInstanceInput[]): 
     view.setUint32(at + 48, instance.asset, true);
     view.setFloat32(at + 52, giMinLinearScale(instance.transform), true);
     view.setUint32(at + 56, instance.sceneSlot, true);
+    view.setUint32(at + 60, giOrthogonalColumns(instance.transform) ? 1 : 0, true);
+    const low = instance.boundsMin,
+      high = instance.boundsMax;
+    if (
+      low !== undefined &&
+      high !== undefined &&
+      [0, 1, 2].every(
+        (axis) => Number.isFinite(low[axis]) && Number.isFinite(high[axis]) && low[axis]! <= high[axis]!
+      )
+    ) {
+      for (let axis = 0; axis < 3; axis++) {
+        view.setFloat32(at + 64 + axis * 4, low[axis]!, true);
+        view.setFloat32(at + 80 + axis * 4, high[axis]!, true);
+      }
+      view.setFloat32(at + 76, 1, true);
+    }
   });
   return bytes;
+}
+
+/** True when the 3x3 linear part's columns are orthogonal (relative 1e-5): rotation x axis scale. */
+export function giOrthogonalColumns(m: ArrayLike<number>): boolean {
+  const c = [0, 1, 2].map((j) => [m[j * 4]!, m[j * 4 + 1]!, m[j * 4 + 2]!]);
+  const dot = (a: number[], b: number[]): number => a[0]! * b[0]! + a[1]! * b[1]! + a[2]! * b[2]!;
+  for (const [i, j] of [
+    [0, 1],
+    [0, 2],
+    [1, 2]
+  ] as const) {
+    if (Math.abs(dot(c[i]!, c[j]!)) > 1e-5 * Math.sqrt(dot(c[i]!, c[i]!) * dot(c[j]!, c[j]!))) return false;
+  }
+  return true;
 }
 
 export interface GiSdfInstanceGrid {
@@ -466,9 +505,12 @@ export interface GiSdfInstanceGrid {
 }
 
 /**
- * CSR list per clipmap ring row: the instances whose SDF box of the level's mip intersects
- * that brick of the window, in ascending instance order. Independent of atlas residency: the
- * composition reads residency from the asset records and falls back to a coarser mip.
+ * CSR list per clipmap ring row: the instances whose SDF box of the level's mip comes within
+ * one brick of that brick of the window (the brick grown by its edge), in ascending instance
+ * order. Every surface not listed is then at least one brick edge plus the distance to the
+ * brick's faces away from any of its voxels, which bounds the composed field where no listed
+ * instance is near. Independent of atlas residency: the composition reads residency from the
+ * asset records and falls back to a coarser mip.
  */
 export function buildGiSdfInstanceGrid(
   assets: readonly GiSdfAssetInput[],
@@ -489,9 +531,9 @@ export function buildGiSdfInstanceGrid(
           giSdfMipLocalBox(record(assets[instance.asset]!), mip),
           instance.transform
         );
-        const low = [0, 1, 2].map((axis) => Math.max(origin[axis]!, Math.floor(box[axis]! / edge)));
+        const low = [0, 1, 2].map((axis) => Math.max(origin[axis]!, Math.floor((box[axis]! - edge) / edge)));
         const high = [0, 1, 2].map((axis) =>
-          Math.min(origin[axis]! + dimension - 1, Math.floor(box[3 + axis]! / edge))
+          Math.min(origin[axis]! + dimension - 1, Math.floor((box[3 + axis]! + edge) / edge))
         );
         if (low.some((value, axis) => value > high[axis]!)) return;
         for (let z = low[2]!; z <= high[2]!; z++)
@@ -606,7 +648,13 @@ export function giSdfSceneInstances(
       transform[column * 4 + 2] = records.getFloat32(packed + 8, true);
       transform[12 + column] = records.getFloat32(packed + 12, true);
     }
-    instances.push(Object.freeze({ asset, transform, sceneSlot: slot }));
+    const boundsMin = [0, 1, 2].map((axis) =>
+      records.getFloat32(at + GPU_INSTANCE_RECORD_OFFSETS.bounds_min + axis * 4, true)
+    );
+    const boundsMax = [0, 1, 2].map((axis) =>
+      records.getFloat32(at + GPU_INSTANCE_RECORD_OFFSETS.bounds_max + axis * 4, true)
+    );
+    instances.push(Object.freeze({ asset, transform, sceneSlot: slot, boundsMin, boundsMax }));
   }
   return { instances, unmapped };
 }

@@ -8,6 +8,7 @@ import { StandardMaterial } from "../../../.test-dist/material/StandardMaterial.
 import { Color } from "../../../.test-dist/core/Color.js";
 import { TextureImage, Texture } from "../../../.test-dist/texture/Texture.js";
 import { GI_WORLD_STORE_ABI as STORE } from "../../../.test-dist/render/gi/v3/GiV3Abi.js";
+import { giRingCoord } from "../../../.test-dist/render/gi/v3/GiWorldResidencyPlan.js";
 import { GI_SCREEN_RAY_CLASS } from "../../../.test-dist/shaders/gi_screen.js";
 import { readWords } from "./gi-world-synthetic.mjs";
 
@@ -210,17 +211,23 @@ export function texelPositions(d, camera, width, height) {
   return out;
 }
 
-/** Store directory status histogram and world gather sample classes. */
+/** Composed clipmap rows (P2-3): rows holding the brick their window holds (`composed`)
+ * or not yet (`pending`, also reported as `unknown`), read back from the GPU rows. */
 export async function worldEvidence(renderer, scene) {
-  const store = renderer.worldStates.get(scene)?.gi?.world?.world;
-  if (!store) return null;
-  const capacity = store.capacity;
-  const words = await readWords(renderer.device, store.bricks, 0, capacity.bricksBytes);
-  const lookup = { outside: 0, empty: 0, surface: 0, pending: 0 };
-  const names = Object.fromEntries(Object.entries(STORE.lookupStatus).map(([k, v]) => [v, k]));
-  for (let ring = 0; ring < capacity.ringCount; ring++) lookup[names[words[capacity.lookupWordBase + ring * 4 + 3] & 255] ?? "outside"]++;
-  const control = await readWords(renderer.device, store.control, 0, STORE.controlHeaderWords * 4);
-  return { lookup, gather: { exhausted: control[STORE.control.exhaustedSamples], hit: control[STORE.control.hitSamples], miss: control[STORE.control.missSamples] } };
+  const world = renderer.worldStates.get(scene)?.gi?.worldOwner;
+  const clipmap = world?.world;
+  const origins = world?.origins;
+  if (!clipmap || !origins) return null;
+  const rows = new Int32Array((await readWords(renderer.device, clipmap.rows, 0, clipmap.rows.size)).buffer);
+  const lookup = { composed: 0, pending: 0, unknown: 0 };
+  for (let row = 0; row < clipmap.ringCount; row++) {
+    const { coord } = giRingCoord(row, origins, clipmap.settings.logicalBricksPerAxis);
+    const held = rows[row * 4 + 3] === STORE.rowState.composed &&
+      rows[row * 4] === coord[0] && rows[row * 4 + 1] === coord[1] && rows[row * 4 + 2] === coord[2];
+    lookup[held ? "composed" : "pending"]++;
+  }
+  lookup.unknown = lookup.pending;
+  return { lookup, prepare: world.prepareEvidence, sdf: world.sdfWorld?.evidence() ?? null };
 }
 
 const RAY_NAMES = Object.fromEntries(Object.entries(GI_SCREEN_RAY_CLASS).map(([k, v]) => [v, k]));

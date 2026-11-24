@@ -48,17 +48,6 @@ import {
   planNativeMaterialPhysicalBanks,
   type NativeMaterialPhysicalBankProfile
 } from "./NativeMaterialPhysicalBanks.js";
-import { createNativeGiBindings } from "./NativeGiMaterial.js";
-
-export interface NativeSceneGiLease {
-  readonly valid: boolean;
-  readonly revision: number;
-  readonly publication: GpuNativeMaterialPublication;
-  readonly materials: readonly NativeSceneGiMaterial[];
-  isCurrent(command: GPUCommandContext): boolean;
-  release(): void;
-  releaseAfter(completion: PromiseLike<void>): Promise<void>;
-}
 
 export interface NativeSceneMaterialSource {
   readonly materialSlot: number;
@@ -88,20 +77,7 @@ interface Snapshot {
   readonly hasLit: boolean;
   readonly hasOpaqueLit: boolean;
   readonly usesVirtualTextures: boolean;
-  readonly giEnabled: boolean;
-  readonly giMaterials: readonly NativeSceneGiMaterial[];
   ready: boolean;
-}
-
-export interface NativeSceneGiMaterial {
-  readonly materialSlot: number;
-  readonly binding: NativeMaterialBindings;
-  /** Exact native GI projection constants, including physical texture routes. */
-  readonly constants: Float32Array<ArrayBuffer>;
-  readonly unlit: boolean;
-  readonly viewDependent: boolean;
-  readonly alphaCutoff?: number;
-  readonly alphaHash?: import("../material/AlphaHash.js").AlphaHashProfile;
 }
 
 interface MaterialBindingSnapshot {
@@ -211,7 +187,6 @@ export class GpuNativeMaterialScene {
   private queryPoisoned = false;
   private retirementComplete = false;
   private destroyed = false;
-  private giEnabled = false;
   private upgrading = false;
   private upgradeError: unknown;
   private readonly budgetedPreparation: boolean;
@@ -227,7 +202,8 @@ export class GpuNativeMaterialScene {
     command: GPUCommandContext,
     private readonly physicalSun: boolean,
     initialReflectionProfile: SssrProfile = "off",
-    globalIllumination = false,
+    /** Unused since GI P2-3 (the voxel material projection is gone); removed with the P4 cleanup. */
+    _globalIllumination = false,
     private localLights = true,
     initialVsmFilter: VsmFilterMode = "stable-pcf",
     initialAmbientOcclusion: AmbientOcclusionConsumer = "scalar",
@@ -299,7 +275,6 @@ export class GpuNativeMaterialScene {
       this.reflections = initialReflectionProfile;
       this.vsmFilter = initialVsmFilter;
       this.ambientOcclusion = initialAmbientOcclusion;
-      this.giEnabled = globalIllumination;
       let initial: Snapshot | undefined;
       this.dirty = false;
       this.ready = (async () => {
@@ -442,35 +417,6 @@ export class GpuNativeMaterialScene {
     });
   }
 
-  /** Lightweight diffuse projection over the exact retained material/texture
-   * publication. No normal/coat or full Surface query evaluation. */
-  retainGi(command: GPUCommandContext): NativeSceneGiLease {
-    const lease = this.retainResources(command);
-    try {
-      const snapshot = this.prepared ?? this.active!;
-      if (!snapshot.giEnabled) {
-        throw new Error("GI material demand is not published");
-      }
-      // Never resample authored state here: it may have changed after this
-      // command selected its immutable native publication.
-      const materials = snapshot.giMaterials;
-      return Object.freeze({
-        get valid() {
-          return lease.valid;
-        },
-        revision: lease.revision,
-        publication: lease.publication,
-        materials,
-        isCurrent: (current: GPUCommandContext) => lease.isCurrent(current),
-        release: () => lease.release(),
-        releaseAfter: (completion: PromiseLike<void>) => lease.releaseAfter(completion)
-      });
-    } catch (error) {
-      lease.release();
-      throw error;
-    }
-  }
-
   get viewDependentCoverage(): boolean {
     return (this.prepared ?? this.candidate ?? this.active)?.viewDependentCoverage ?? false;
   }
@@ -529,41 +475,12 @@ export class GpuNativeMaterialScene {
     }
   }
 
-  /** The world voxel material projection (base colour, coverage, emissive,
-   * normal) follows the native candidate/commit boundary; disabled scenes build no
-   * GI projection. Final Pixel programs consume D independently of this switch
-   * (W6 S7), so toggling GI never changes a Native Surface program. */
-  setGiEnabled(enabled: boolean): void {
-    if (this.prepared !== null || this.stopped) {
-      throw new Error("GI material demand changes require a live frame boundary");
-    }
-    if (this.giEnabled !== enabled) {
-      this.giEnabled = enabled;
-      this.dirty = true;
-    }
-  }
-
   /** This frame's Final Pixel programs consume FrameProgram `indirect-diffuse`
    * (every non-bootstrap program, W6 S7; without a GI producer the frame binds a
    * neutral 1x1 D, on which Native keeps diffuse IBL exactly). */
   get giConsumed(): boolean {
     const snapshot = this.prepared ?? this.candidate ?? this.active;
     return snapshot !== null && !snapshot.bootstrap;
-  }
-
-  /** The committed full (non-bootstrap) snapshot publishes the GI projection. */
-  get giMaterialsPublished(): boolean {
-    const snapshot = this.active;
-    return snapshot !== null && !snapshot.bootstrap && snapshot.ready && snapshot.giEnabled;
-  }
-
-  /** True when an independent (non-frame) command may call {@link retainGi}
-   * right now: the committed GI projection is published, no frame command owns
-   * a prepared candidate, and the scene is neither retired nor query-poisoned.
-   * Asynchronous GI preparation checks this instead of racing publication;
-   * the next attempt picks up the newer committed snapshot. */
-  get giQueryAvailable(): boolean {
-    return this.giMaterialsPublished && this.prepared === null && !this.stopped && !this.queryPoisoned;
   }
 
   get reflectionProfile(): SssrProfile {
@@ -808,7 +725,6 @@ export class GpuNativeMaterialScene {
     const unlit: boolean[] = [];
     const sources: Omit<NativeMaterialPublicationSource, "bindingSet" | "descriptor">[] = [];
     const values: Float32Array<ArrayBuffer>[] = [];
-    const giMaterials: NativeSceneGiMaterial[] = [];
     const bindingSets = this.bindingSets();
     const resolved = this.materialSources.map((source, sourceIndex) => {
       const set = bindingSets.find((set) => set.id === source.textureBindingSetId);
@@ -925,41 +841,6 @@ export class GpuNativeMaterialScene {
       const parameters = parametersFor(program);
       const inputs = inputsFor(program);
       const constants = nativeMaterialParameters(program, parameters);
-      if (this.giEnabled) {
-        const masked = this.materialProfiles[sourceIndex]!.masked;
-        {
-          const binding = createNativeGiBindings(
-            {
-              graph: source.graph,
-              program: lowerNativeMaterial(source.graph),
-              bindingSet: set,
-              textureRoutingRefs: source.textureRefs,
-              textureMipRanges: this.mipRanges,
-              texturePublications: this.texturePublications,
-              alphaMaxLod: alphaHash?.maxLod,
-              ...(this.products ? { packedProducts: this.products } : {}),
-              obtainSampler: (descriptor) => this.graphics.samplers.obtain(descriptor)
-            },
-            masked
-          );
-          const numeric = nativeMaterialParameters(binding.program, parametersFor(binding.program));
-          const dynamic = inputsFor(binding.program);
-          const giConstants = new Float32Array(numeric.length + dynamic.length);
-          giConstants.set(numeric);
-          giConstants.set(dynamic, numeric.length);
-          giMaterials.push(
-            Object.freeze({
-              materialSlot: source.materialSlot,
-              binding,
-              constants: giConstants,
-              unlit: this.materialProfiles[sourceIndex]!.unlit,
-              viewDependent: binding.program.inputs.some((input) => input.domain === "view"),
-              ...(masked ? { alphaCutoff: source.material.alpha_cutoff } : {}),
-              ...(alphaHash ? { alphaHash } : {})
-            })
-          );
-        }
-      }
       const coverageParameters = bound.coverage ? parametersFor(bound.coverage.program) : undefined;
       const coverageInputs = bound.coverage ? inputsFor(bound.coverage.program) : undefined;
       const coverageConstants = bound.coverage
@@ -990,24 +871,8 @@ export class GpuNativeMaterialScene {
           ? sourceIndex
           : (previous?.sources.findIndex((entry) => entry.materialSlot === source.materialSlot) ?? -1);
       const old = oldIndex < 0 ? undefined : previous!.sources[oldIndex];
-      const gi = giMaterials[sourceIndex];
-      const previousGi = oldIndex < 0 ? undefined : previous?.giMaterials[oldIndex];
-      const giUnchanged =
-        gi === undefined
-          ? previousGi === undefined
-          : previousGi !== undefined &&
-            gi.binding.program.key === previousGi.binding.program.key &&
-            gi.alphaCutoff === previousGi.alphaCutoff &&
-            sameAlphaHash(gi.alphaHash, previousGi.alphaHash) &&
-            gi.constants.length === previousGi.constants.length &&
-            gi.constants.every((value, i) => Object.is(value, previousGi.constants[i])) &&
-            gi.binding.entries.length === previousGi.binding.entries.length &&
-            gi.binding.entries.every(
-              (entry, i) => entry.resource === previousGi.binding.entries[i]!.resource
-            );
       const unchanged =
         old !== undefined &&
-        giUnchanged &&
         previous!.bindings[oldIndex] === bound &&
         previous!.values[oldIndex]!.length === data.length &&
         previous!.values[oldIndex]!.every((value, index) => Object.is(value, data[index]));
@@ -1069,20 +934,6 @@ export class GpuNativeMaterialScene {
       previous.surfaceDiagnostic === this.surfaceDiagnostic &&
       previous.clouds === this.clouds &&
       previous.localLights === this.localLights &&
-      previous.giEnabled === this.giEnabled &&
-      giMaterials.every((material, index) => {
-        const old = previous.giMaterials[index];
-        return (
-          old !== undefined &&
-          old.binding.program.key === material.binding.program.key &&
-          old.alphaCutoff === material.alphaCutoff &&
-          sameAlphaHash(old.alphaHash, material.alphaHash) &&
-          old.constants.length === material.constants.length &&
-          old.constants.every((value, word) => Object.is(value, material.constants[word])) &&
-          old.binding.entries.length === material.binding.entries.length &&
-          old.binding.entries.every((entry, i) => entry.resource === material.binding.entries[i]!.resource)
-        );
-      }) &&
       previous.reflections === reflections &&
       previous.vsmFilter === this.vsmFilter &&
       previous.ambientOcclusion === this.ambientOcclusion &&
@@ -1239,8 +1090,6 @@ export class GpuNativeMaterialScene {
       surfaceDiagnostic: this.surfaceDiagnostic,
       clouds: this.clouds,
       localLights: this.localLights,
-      giEnabled: this.giEnabled,
-      giMaterials: Object.freeze(giMaterials),
       reflections,
       vsmFilter: this.vsmFilter,
       ambientOcclusion: bootstrap ? "off" : this.ambientOcclusion,

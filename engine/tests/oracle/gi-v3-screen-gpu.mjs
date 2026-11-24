@@ -1,6 +1,8 @@
 import assert from "node:assert/strict";
 import { giScreenWgsl, GI_SCREEN_STAGES } from "../../.test-dist/shaders/gi_screen.js";
 import { giWorldLightingWgsl } from "../../.test-dist/shaders/gi_world_lighting.js";
+import { giSdfComposeWgsl } from "../../.test-dist/shaders/gi_sdf_compose.js";
+import { giWorldTraceBatchWgsl } from "../../.test-dist/shaders/gi_trace.js";
 import { nearestDepthReduceWgsl } from "../../.test-dist/shaders/nearest_depth.js";
 import { Renderer } from "../../.test-dist/render/pipeline/RendererCore.js";
 import { PerspectiveCamera } from "../../.test-dist/camera/PerspectiveCamera.js";
@@ -24,8 +26,10 @@ export async function runGiV3ScreenShaderGpu() {
     const results = [];
     for (const [physical, clouds] of [[false, false], [true, false], [true, true]]) {
       results.push(await compile(device, `screen ${physical}/${clouds}`, giScreenWgsl(physical, clouds)));
-      results.push(await compile(device, `world lighting ${physical}/${clouds}`, giWorldLightingWgsl(physical, clouds)));
     }
+    results.push(await compile(device, "world cache resolve", giWorldLightingWgsl()));
+    results.push(await compile(device, "clipmap compose", giSdfComposeWgsl()));
+    results.push(await compile(device, "trace batch", giWorldTraceBatchWgsl()));
     results.push(await compile(device, "nearest first", nearestDepthReduceWgsl(true)));
     results.push(await compile(device, "nearest reduce", nearestDepthReduceWgsl(false)));
     const failed = results.filter((result) => result.errors.length > 0);
@@ -256,8 +260,9 @@ export async function runGiV3ScreenGpu() {
     const convergedFrame = convergence.find((entry) => entry.frame < 16 && entry.relativeError <= W4_ERROR_BAND)?.frame ?? null;
     const evidence = renderer.globalIlluminationEvidence(scene);
     assert.deepEqual(errors, []);
-    assert.equal(evidence.frameDispatches, 18, "GI is a fixed 4 world + 13 screen + 1 radiance capture dispatch program");
-    assert.ok(evidence.worldBytes + evidence.screenBytes + evidence.directoryBytes <= 120 * 1024 ** 2, "GI memory budget");
+    assert.equal(evidence.frameDispatches, 16, "GI is a fixed 2 world (cache resolve + SDF compose) + 13 screen + 1 radiance capture dispatch program");
+    assert.ok(evidence.worldBytes + evidence.screenBytes <= 120 * 1024 ** 2,
+      `GI memory budget (world ${evidence.worldBytes} incl. SDF atlas ${evidence.sdf?.atlasBytes}, screen ${evidence.screenBytes})`);
     assert.ok(converged.supportedFraction > 0.99 && converged.finite, "converged D supports the view");
     assert.ok(convergence[0].unsupportedFraction < 0.01, "first frame after a 180 degree turn has no unsupported region");
     if (!(floor <= 0.1)) {

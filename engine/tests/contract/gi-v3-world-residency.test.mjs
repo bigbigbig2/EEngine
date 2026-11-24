@@ -2,43 +2,24 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import { giV3Settings } from "../../.test-dist/render/gi/v3/GiV3Settings.js";
 import {
-  GI_HASH_SEED,
-  GI_ROW_DIRTY,
   giChangedLevels,
   giClipmapOrigins,
-  giEvictionOrder,
-  giHashClusters,
   giRingCoord,
   giRingIndex,
-  giScrolledRows,
-  giSlotReservation,
-  giSourceChange,
-  giWindowDistance
+  giScrolledRows
 } from "../../.test-dist/render/gi/v3/GiWorldResidencyPlan.js";
-import { GI_RESIDENCY_STAGES, GI_WORLD_RESIDENCY_WGSL, giResidencyControlLayout } from "../../.test-dist/shaders/gi_world_residency.js";
+import {
+  GiComposeState,
+  giComposeOrder,
+  giRowSignatures,
+  giSdfInstanceSignatures
+} from "../../.test-dist/render/gi/v3/GiSdfClipmapPlan.js";
 
 const settings = giV3Settings();
 const n = settings.logicalBricksPerAxis;
 const levels = settings.levels;
 
-function sourceKey(origins, patch = {}) {
-  const base = {
-    coarseOrigin: origins[levels - 1],
-    instances: sourceKey.scene,
-    instanceRevision: 7,
-    products: [{ product: sourceKey.product, revision: 3, generation: 1 }],
-    materialRevision: 11,
-    materialIdentity: sourceKey.materials,
-    coverageRevision: 11,
-    readyHash: 1234
-  };
-  return { ...base, ...patch };
-}
-sourceKey.scene = {};
-sourceKey.product = {};
-sourceKey.materials = [];
-
-test("GI V4: a window re-centres only past a quarter brick beyond its central brick", () => {
+test("GI clipmap: a window re-centres only past a quarter brick beyond its central brick", () => {
   // One level, 4 bricks per axis (central brick = origin + 2), edge 1.6 m.
   const one = giV3Settings({ levels: 1, logicalBricksPerAxis: 4 });
   let origins = giClipmapOrigins([0, 0, 0], one);
@@ -62,7 +43,7 @@ test("GI V4: a window re-centres only past a quarter brick beyond its central br
   assert.throws(() => giClipmapOrigins([1, Number.NaN, 0], one), RangeError);
 });
 
-test("GI V4: ring rows are a bijection of each window and a one-brick move scrolls exactly n² rows of that level", () => {
+test("GI clipmap: ring rows are a bijection of each window and a one-brick move scrolls exactly n² rows of that level", () => {
   const origins = giClipmapOrigins([3.3, 1.1, -7.9], settings);
   for (let level = 0; level < levels; level++) {
     const seen = new Set();
@@ -93,144 +74,88 @@ test("GI V4: ring rows are a bijection of each window and a one-brick move scrol
   assert.equal(giScrolledRows(origins, origins, n).length, 0, "an unchanged window scrolls nothing");
 });
 
-test("GI V4: only the coarsest window, instances, Products, materials, coverage or pages rebuild the source", () => {
-  const origins = giClipmapOrigins([0.5, 1.5, 2.5], settings);
-  const key = sourceKey(origins);
-  const initial = giSourceChange(null, key);
-  assert.equal(initial.rebuild, true);
-  assert.equal(initial.dirty, GI_ROW_DIRTY.build);
-  assert.equal(giSourceChange(key, sourceKey(origins)).rebuild, false, "identical key");
-  // Move every finer window but not the coarsest one.
-  const finer = origins.map((origin, level) => (level === levels - 1 ? origin : [origin[0] + 3, origin[1] - 2, origin[2] + 1]));
-  assert.ok(giChangedLevels(origins, finer).length === levels - 1);
-  assert.equal(giSourceChange(key, sourceKey(finer)).rebuild, false, "finer window moves never rebuild the source");
-  const coarse = origins.map((origin, level) => (level === levels - 1 ? [origin[0] + 1, origin[1], origin[2]] : origin));
-  const window = giSourceChange(key, sourceKey(coarse));
-  assert.equal(window.rebuild, true);
-  assert.equal(window.capture, true);
-  assert.equal(window.reasons.window, true);
-  assert.equal(window.dirty, GI_ROW_DIRTY.soft, "a coarse window move keeps built bricks whose assignment digest matches");
-  const instances = giSourceChange(key, sourceKey(origins, { instanceRevision: 8 }));
-  assert.equal(instances.reasons.instances, true);
-  assert.equal(instances.dirty & GI_ROW_DIRTY.build, GI_ROW_DIRTY.build);
-  const products = giSourceChange(key, sourceKey(origins, { products: [{ product: sourceKey.product, revision: 3, generation: 2 }] }));
-  assert.equal(products.reasons.products, true);
-  assert.equal(products.capture, true);
-  // A content revision alone is a page commit (tracked by readyHash), not a new Product.
-  const committed = giSourceChange(key, sourceKey(origins, { products: [{ product: sourceKey.product, revision: 4, generation: 1 }] }));
-  assert.equal(committed.rebuild, false, "a page commit elsewhere in the Product does not rebuild the source");
-  const material = giSourceChange(key, sourceKey(origins, { materialRevision: 12 }));
-  assert.equal(material.rebuild, true);
-  assert.equal(material.capture, false, "a material change re-pins without a new capture");
-  assert.equal(material.dirty, GI_ROW_DIRTY.material);
-  const pages = giSourceChange(key, sourceKey(origins, { readyHash: 99 }));
-  assert.equal(pages.reasons.pages, true);
-  assert.equal(pages.capture, false);
-  assert.equal(pages.dirty, GI_ROW_DIRTY.soft);
-});
-
-test("GI V4: a 10 s walk at 3 m/s rebuilds the source only when the coarsest window moves", () => {
-  let origins = giClipmapOrigins([0, 1.7, 0], settings);
-  let published = sourceKey(origins);
-  let rebuilds = 0;
-  let coarseMoves = 0;
-  let scrolledRows = 0;
-  const scrolls = new Array(levels).fill(0);
-  for (let frame = 1; frame <= 600; frame++) {
-    const t = frame / 60;
-    // Walk along x with a little head bob and a slow drift in z.
-    const position = [3 * t, 1.7 + 0.03 * Math.sin(t * 9), 0.4 * t];
-    const next = giClipmapOrigins(position, settings, origins);
-    for (const level of giChangedLevels(origins, next)) {
-      scrolls[level]++;
-    }
-    if (giChangedLevels(origins, next).includes(levels - 1)) {
-      coarseMoves++;
-    }
-    scrolledRows += giScrolledRows(origins, next, n).length;
-    origins = next;
-    const change = giSourceChange(published, sourceKey(origins));
-    if (change.rebuild) {
-      rebuilds++;
-      published = sourceKey(origins);
-    }
+/** CSR grid with instance lists at the given (level, window-local brick) cells. */
+function gridWith(geometry, cells) {
+  const rows = geometry.levels * geometry.bricksPerAxis ** 3;
+  const lists = Array.from({ length: rows }, () => []);
+  for (const { level, local, instances } of cells) {
+    const origin = geometry.origins[level];
+    const row = giRingIndex(level, local.map((v, i) => origin[i] + v), geometry.bricksPerAxis);
+    lists[row].push(...instances);
   }
-  assert.equal(rebuilds, coarseMoves, "every rebuild is a coarse window move");
-  assert.ok(rebuilds <= 2, `30 m of walking moves the 307 m window at most twice (got ${rebuilds})`);
-  assert.ok(scrolls[0] >= 15, `the finest window follows the camera (${scrolls[0]} scrolls)`);
-  // Each scroll replaces at most one slice per moved axis, never the whole window.
-  assert.ok(scrolledRows < scrolls.reduce((sum, count) => sum + count, 0) * 3 * n * n,
-    `scrolled ${scrolledRows} rows over ${scrolls.join("/")} scrolls`);
-});
+  const offsets = new Uint32Array(rows + 1);
+  for (let row = 0; row < rows; row++) offsets[row + 1] = offsets[row] + lists[row].length;
+  return { offsets, instances: Uint32Array.from(lists.flat()), entries: offsets[rows] };
+}
 
-test("GI V4: coarse levels keep reserved slots and a full pool demotes the farthest finest bricks first", () => {
-  const reservation = giSlotReservation(settings);
-  assert.deepEqual(reservation.reserved.slice(0, levels - 2), new Array(levels - 2).fill(0));
-  assert.equal(reservation.reserved[levels - 1], 90, "coarsest level reserves about 5 % of its window");
-  assert.equal(reservation.reserved[levels - 2], 320, "next level reserves about 18.5 % of its window");
-  assert.equal(reservation.shared, settings.brickCapacity - 410);
-  assert.equal(reservation.evictableLevels, levels - 2);
-  assert.throws(() => giSlotReservation({ ...settings, brickCapacity: 400 }), /exceed/);
-  const half = n / 2;
-  assert.equal(giWindowDistance([half, half - 1, half], n), 0, "central cells");
-  assert.equal(giWindowDistance([0, half, half], n), half - 1, "boundary shell");
-  assert.equal(giWindowDistance([n - 1, half, half], n), half - 1, "boundary shell, far side");
-  const candidates = [
-    { id: "L4 edge", level: 4, distance: 5 },
-    { id: "L3 edge", level: 3, distance: 5 },
-    { id: "L1 far", level: 1, distance: 5 },
-    { id: "L0 near", level: 0, distance: 1 },
-    { id: "L0 far", level: 0, distance: 5 },
-    { id: "L0 centre", level: 0, distance: 0 },
-    { id: "L2 mid", level: 2, distance: 3 }
+test("GI P2-3: row signatures change exactly with the brick, its instances' placement or mips", () => {
+  const geometry = { origins: giClipmapOrigins([0, 0, 0], settings), baseVoxelSize: 0.2, levels: 2, bricksPerAxis: 6 };
+  const assets = [{ key: "p/0" }, { key: "p/1" }];
+  const placement = (x) => new Float32Array([1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, x, 0, 0, 1]);
+  const instances = [
+    { asset: 0, transform: placement(0), sceneSlot: 0 },
+    { asset: 1, transform: placement(1), sceneSlot: 1 }
   ];
-  const order = giEvictionOrder(candidates, reservation).map((candidate) => candidate.id);
-  assert.deepEqual(order, ["L0 far", "L0 near", "L1 far", "L2 mid"]);
-  assert.ok(!order.includes("L4 edge") && !order.includes("L3 edge"), "reserved levels are never demoted");
-  assert.ok(!order.includes("L0 centre"), "the bricks around the camera are never demoted");
+  const grid = gridWith(geometry, [
+    { level: 0, local: [1, 1, 1], instances: [0] },
+    { level: 1, local: [2, 2, 2], instances: [0, 1] }
+  ]);
+  const base = giRowSignatures(geometry, grid, giSdfInstanceSignatures(assets, instances, [7, 7]));
+  const same = giRowSignatures(geometry, grid, giSdfInstanceSignatures(assets, instances, [7, 7]));
+  assert.deepEqual(base, same, "deterministic");
+  const rowA = giRingIndex(0, [1, 1, 1].map((v, i) => geometry.origins[0][i] + v), 6);
+  const rowB = giRingIndex(1, [2, 2, 2].map((v, i) => geometry.origins[1][i] + v), 6);
+  const differs = (a, b) =>
+    [...Array(a.length / 2).keys()].filter((row) => a[row * 2] !== b[row * 2] || a[row * 2 + 1] !== b[row * 2 + 1]);
+  const moved = giRowSignatures(
+    geometry,
+    grid,
+    giSdfInstanceSignatures(assets, [instances[0], { ...instances[1], transform: placement(1.5) }], [7, 7])
+  );
+  assert.deepEqual(differs(base, moved), [rowB], "moving instance 1 changes only the row listing it");
+  const mips = giRowSignatures(geometry, grid, giSdfInstanceSignatures(assets, instances, [3, 7]));
+  assert.deepEqual(
+    differs(base, mips).sort((a, b) => a - b),
+    [rowA, rowB].sort((a, b) => a - b),
+    "asset 0 losing a mip changes both rows"
+  );
+  const scrolled = { ...geometry, origins: geometry.origins.map((o, level) => (level === 0 ? [o[0] + 1, o[1], o[2]] : o)) };
+  const empty = gridWith(scrolled, []);
+  const after = giRowSignatures(scrolled, empty, giSdfInstanceSignatures(assets, instances, [7, 7]));
+  assert.ok(differs(base, after).length > 6 * 6, "a scroll changes the entering rows (and the cleared ones)");
 });
 
-test("GI V4: residency WGSL is generated from the same plan and the control layout fits the batch", () => {
-  for (const stage of GI_RESIDENCY_STAGES) {
-    assert.match(GI_WORLD_RESIDENCY_WGSL, new RegExp(`fn ${stage}\\(`), `${stage} entry point`);
-  }
-  assert.match(GI_WORLD_RESIDENCY_WGSL, new RegExp(`DIRTY_STARVED: u32 = ${GI_ROW_DIRTY.starved}u`));
-  assert.match(GI_WORLD_RESIDENCY_WGSL, new RegExp(`DIRTY_BLOCKED: u32 = ${GI_ROW_DIRTY.blocked}u`));
-  // WGSL forbids mixing * and ^ (or other bitwise operators) without parentheses.
-  assert.doesNotMatch(GI_WORLD_RESIDENCY_WGSL, /[*/]\s*[^\s(][^;\n]*\s[\^|&]\s|[\^|&]\s[^;\n(]*\s[*/]\s/);
-  const layout = giResidencyControlLayout(64, 4096);
-  assert.equal(layout.buildQueueWordOffset, 48 + 5 * 64);
-  assert.equal(layout.usedWordOffset, layout.buildQueueWordOffset + 4 * 64);
-  assert.equal(layout.freeWordOffset, layout.usedWordOffset + 4096);
-  assert.equal(layout.words, layout.freeWordOffset + 4096);
-});
-
-test("GI V4: cluster hashes replace string signatures and separate prefixes", () => {
-  const a = giHashClusters(GI_HASH_SEED, [1, 2, 3]);
-  assert.equal(a, giHashClusters(GI_HASH_SEED, Uint32Array.from([1, 2, 3])));
-  assert.notEqual(a, giHashClusters(GI_HASH_SEED, [1, 2]));
-  assert.notEqual(a, giHashClusters(GI_HASH_SEED, [3, 2, 1]));
-  assert.notEqual(giHashClusters(GI_HASH_SEED, []), giHashClusters(GI_HASH_SEED, [0]));
-});
-
-test("GI voxel build hooks every VT miss return, including namespaced material programs", async () => {
-  const { giVtMissHook } = await import("../../.test-dist/shaders/gi_voxel_build.js");
-  // WorldRay planning renames declared identifiers, struct fields included.
-  const namespaced = [
-    "fn world_ray_gi_0_native_vt_physical(hit: world_ray_gi_0_NativeVtLookup) -> vec4f {",
-    "  if hit.world_ray_gi_0_generation == 0u { return vec4f(0.0); }",
-    "  return vec4f(1.0);",
-    "}",
-    "fn other(hit: NativeVtLookup) -> vec4f {",
-    "  if hit.generation == 0u { return vec4f(0.0); }",
-    "  return vec4f(1.0);",
-    "}"
-  ].join("\n");
-  const hooked = giVtMissHook(namespaced, true);
-  assert.equal(hooked.match(/gi_vt_invalid = true/g)?.length, 2, "both the namespaced and the plain miss are hooked");
-  assert.match(hooked, /if hit\.world_ray_gi_0_generation == 0u \{ gi_vt_invalid = true; return vec4f\(0\.0\); \}/);
-  assert.throws(() => giVtMissHook("fn f() -> vec4f { return vec4f(0.0); }", true), /no VT miss return/,
-    "a VT material whose miss can no longer be found is rejected, never silently built black");
-  assert.equal(giVtMissHook("fn f() -> vec4f { return vec4f(0.0); }", false), "fn f() -> vec4f { return vec4f(0.0); }",
-    "non-VT materials are unchanged");
+test("GI P2-3: composition takes coarsest rows first, nearest first, and settles with its submission", () => {
+  const geometry = { origins: giClipmapOrigins([0, 0, 0], settings), baseVoxelSize: 0.2, levels: 3, bricksPerAxis: 4 };
+  const rows = 3 * 64;
+  const order = giComposeOrder(geometry, [0, 0, 0]);
+  assert.equal(new Set(order).size, rows);
+  assert.ok(order.subarray(0, 64).every((row) => row >= 128), "coarsest level first");
+  const signatures = Uint32Array.from({ length: rows * 2 }, (_, i) => i + 1);
+  const state = new GiComposeState(rows);
+  state.setTarget(signatures, order);
+  assert.equal(state.dirtyCount(), rows);
+  const first = state.take(50, 1);
+  assert.equal(first.length, 50);
+  assert.equal(state.dirtyCount(), rows - 50, "in-flight rows are not taken again");
+  state.revert(first, 1);
+  assert.equal(state.dirtyCount(), rows, "an aborted frame leaves its rows dirty");
+  const again = state.take(64, 2);
+  state.commit(again, 2, state.signaturesOf(again));
+  assert.equal(state.dirtyCount(2, 64), 0, "the coarsest level is composed");
+  // A target change of one composed row makes it dirty again; others stay.
+  const changed = signatures.slice();
+  changed[again[0] * 2] ^= 1;
+  state.setTarget(changed, order);
+  assert.equal(state.dirtyCount(2, 64), 1);
+  // Two in-flight submissions of one row: the older commit does not clear the newer flight.
+  const a = state.take(1, 3);
+  changed[a[0] * 2] ^= 2;
+  state.setTarget(changed, order);
+  const b = state.take(1, 4);
+  assert.deepEqual(a, b);
+  state.commit(a, 3, [[1, 1]]);
+  assert.equal(state.dirty(a[0]), false, "the newer flight is still pending, so the row is not re-taken");
+  state.revert(b, 4);
+  assert.equal(state.dirty(a[0]), true, "the newer flight aborted: the row is dirty again");
 });

@@ -1053,12 +1053,8 @@ function compileSceneGraph(
   // after the read of the previous version).
   let giRadiance: ResourceId | undefined;
   if (request.globalIllumination !== undefined) {
-    // Versions read by the GI pass: the VSM publication of this frame.
-    const giShadowAtlas = vsmAtlasDepth;
-    const giShadowConstants = vsmSamplingConstants;
-    const giShadowDescriptors = finalLighting;
     const gi = graph.withStage("global-illumination", "GI", () =>
-      graph.add("GI/world lighting and screen probes", nativeFrame, (data, resources, context) => {
+      graph.add("GI/world compose and screen probes", nativeFrame, (data, resources, context) => {
         const frame = data.bindings;
         const texture = (id: ResourceId): GPUTexture => {
           const value = resources.get(id) as GPUTexture & { gpu_texture?: GPUTexture };
@@ -1066,24 +1062,11 @@ function compileSceneGraph(
         };
         frame.gi!.owner.encode(frame.gi!, {
           depth: texture(result.frame.depth),
-          nearest: texture(nearestDepth!),
-          ...(giShadowAtlas !== null && giShadowConstants !== null && giShadowDescriptors !== undefined
-            ? {
-                shadow: {
-                  constants: { buffer: resources.get(giShadowConstants) as GPUBuffer },
-                  descriptors: {
-                    buffer: resources.get(giShadowDescriptors) as GPUBuffer,
-                    offset: frame.finalPixelLighting!.plan.descriptorOffset,
-                    size: frame.finalPixelLighting!.plan.descriptorBytes
-                  },
-                  atlas: resolveTextureView(resources.get(giShadowAtlas))
-                }
-              }
-            : {})
+          nearest: texture(nearestDepth!)
         });
       })
     );
-    for (const id of [result.frame.depth, nearestDepth, lightRecords, giShadowAtlas, giShadowConstants, giShadowDescriptors]) {
+    for (const id of [result.frame.depth, nearestDepth]) {
       if (id !== undefined && id !== null) {
         gi.read(id);
       }

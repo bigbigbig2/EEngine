@@ -9,6 +9,7 @@ import { MemoryWebGeometryPageSpillStoreV1 } from "./WebGeometryPageSpillStoreV1
 import { cookWasmGeometryProductRevisionV1 } from "./WasmGeometryProductV1.js";
 import { createGeometryCookRecipeV4 } from "../GeometryCookRecipe.js";
 import { decodeGeometryProductDescriptorBinaryV1 } from "./GeometryProductBinaryV1.js";
+import { meshSdfSourceFromPagesV1, type GeometryMeshSdfSourceV1 } from "./GeometryMeshSdfSourceV1.js";
 import {
   createDefaultWebGeometryCookerModule,
   encodeWebCanonicalGeometryV1,
@@ -142,9 +143,19 @@ export function createProceduralModel(geometry: Geometry, material: StandardMate
       provider: {
         async *revisions() {
           const revision = await result;
+          let meshSdf: Promise<GeometryMeshSdfSourceV1 | null> | undefined;
           yield {
             descriptor: decodeGeometryProductDescriptorBinaryV1(revision.descriptor),
             readPage: (pageId: number) => revision.readPage(pageId),
+            // GI P2-3: one shared content serves every placement, so the SDF is built at
+            // scale 1 (0.1 m asset-local brixel); compose rescales distances per instance.
+            // MASK triangles stay excluded (no coverage image decoder on this path).
+            openMeshSdf: (): Promise<GeometryMeshSdfSourceV1 | null> =>
+              (meshSdf ??= released
+                ? Promise.resolve(null)
+                : revision
+                    .buildMeshSdf({ maxInstanceScales: [1] })
+                    .then((sdf) => meshSdfSourceFromPagesV1(sdf.sectionBytes, 1, sdf.pages))),
             release: () => revision.release()
           };
         }

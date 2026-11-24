@@ -37,10 +37,23 @@ import {
   type GiSdfAssetInput,
   type GiSdfAtlasLayout,
   type GiSdfDemand,
+  type GiSdfInstanceGrid,
   type GiSdfInstanceInput,
   type GiSdfPublishedMip,
   type GiSdfWorldGeometry
 } from "./GiSdfLayout.js";
+
+/** Host copy of one table publication. */
+export interface GiSdfPublication {
+  readonly revision: number;
+  readonly assets: readonly GiSdfAssetInput[];
+  readonly instances: readonly GiSdfInstanceInput[];
+  /** Origins the instance grid was built for: the composed clipmap's windows. */
+  readonly geometry: GiSdfWorldGeometry;
+  readonly grid: GiSdfInstanceGrid;
+  /** Usable mips (bits 0..2) of each asset in this publication. */
+  readonly assetMipMasks: Uint8Array;
+}
 
 export interface GiSdfWorldSettings {
   readonly atlas: GiSdfAtlasLayout;
@@ -157,6 +170,10 @@ export class GiSdfWorld extends GiGpuOwner {
   readonly #atlasView: GPUTextureView;
   readonly #atlasHandle: ResourceHandle | undefined;
   readonly #sources = new Map<string, Promise<GeometryMeshSdfSourceV1 | null>>();
+  /** Settled sources by Product key; a Product whose source is still open is planned without SDF. */
+  readonly #resolved = new Map<string, GeometryMeshSdfSourceV1 | null>();
+  #sourcesChanged = false;
+  #sourceFailure: unknown;
   readonly #resident = new Map<string, ResidentMip>();
   #revision = 0;
   #tablesRevision = 0;
@@ -235,6 +252,18 @@ export class GiSdfWorld extends GiGpuOwner {
     return this.#plan !== null;
   }
 
+  /** A Product SDF settled since the last plan: planning again adds it. */
+  get sourcesChanged(): boolean {
+    return this.#sourcesChanged;
+  }
+
+  /** Products whose SDF is still being produced (for example by the Web Worker stage). */
+  get pendingSources(): number {
+    let pending = 0;
+    for (const key of this.#sources.keys()) if (!this.#resolved.has(key)) pending++;
+    return pending;
+  }
+
   /**
    * Background step. Returns false when another prepare is in flight or a prepared plan still
    * waits for encode(); true when a new plan is ready.
@@ -245,6 +274,12 @@ export class GiSdfWorld extends GiGpuOwner {
     this.#preparing = true;
     try {
       input.signal?.throwIfAborted();
+      if (this.#sourceFailure !== undefined) {
+        const failure = this.#sourceFailure;
+        this.#sourceFailure = undefined;
+        throw failure;
+      }
+      this.#sourcesChanged = false;
       const baseRevision = this.#revision;
       // Snapshot the slot state this plan is computed against.
       const snapshot = new Map<string, Uint32Array>();
@@ -254,18 +289,36 @@ export class GiSdfWorld extends GiGpuOwner {
       let productsWithoutSdf = 0;
       const sceneProducts = [];
       for (const product of input.products) {
-        let pending = this.#sources.get(product.key);
-        if (pending === undefined) {
-          pending = product.openMeshSdf(input.signal);
+        if (!this.#sources.has(product.key)) {
+          // Never awaited here: an SDF produced after the descriptor (Web Worker stage)
+          // joins a later plan, so the clipmap starts with the SDFs already available.
+          const pending = product.openMeshSdf();
           this.#sources.set(product.key, pending);
-          pending.catch(() => {
-            if (this.#sources.get(product.key) === pending) this.#sources.delete(product.key);
-          });
+          pending.then(
+            (source) => {
+              if (this.#sources.get(product.key) !== pending) return;
+              this.#resolved.set(product.key, source);
+              this.#sourcesChanged = true;
+            },
+            (error: unknown) => {
+              if (this.#sources.get(product.key) !== pending) return;
+              this.#sources.delete(product.key);
+              this.#sourceFailure = error;
+              this.#sourcesChanged = true;
+            }
+          );
+          // Already settled sources (offline packs, Releases) join this plan.
+          await Promise.race([
+            pending.then(
+              () => undefined,
+              () => undefined
+            ),
+            new Promise<void>((resolve) => setTimeout(resolve, 0))
+          ]);
         }
-        const source = await pending;
-        input.signal?.throwIfAborted();
+        const source = this.#resolved.get(product.key);
         const assetIndices = new Array<number>(product.assetCount).fill(-1);
-        if (source === null) productsWithoutSdf++;
+        if (source === undefined || source === null) productsWithoutSdf++;
         else {
           if (source.section.assets.length !== product.assetCount)
             throw new Error(`GI SDF source of ${product.key} does not cover its Product assets`);
@@ -335,7 +388,11 @@ export class GiSdfWorld extends GiGpuOwner {
   /** Forgets cached SDF sources of Products that left the scene. */
   retainProducts(keys: Iterable<string>): void {
     const live = new Set(keys);
-    for (const key of [...this.#sources.keys()]) if (!live.has(key)) this.#sources.delete(key);
+    for (const key of [...this.#sources.keys()])
+      if (!live.has(key)) {
+        this.#sources.delete(key);
+        this.#resolved.delete(key);
+      }
   }
 
   /** Frame step: applies a prepared plan, uploads a bounded batch, republishes the tables. */
@@ -418,12 +475,12 @@ export class GiSdfWorld extends GiGpuOwner {
     published.sort((a, b) => a.asset - b.asset || a.mip - b.mip);
     const tables = encodeGiSdfTables(plan.assets, published, this.settings.maxLookupEntries);
     const instances = encodeGiSdfInstances(plan.instances);
-    const grid = buildGiSdfInstanceGrid(
-      plan.assets,
-      plan.instances,
-      plan.geometry,
-      this.settings.maxGridEntries
-    );
+    // The grid depends on the plan only (not on residency): built once per plan.
+    let grid = this.#grids.get(plan);
+    if (grid === undefined) {
+      grid = buildGiSdfInstanceGrid(plan.assets, plan.instances, plan.geometry, this.settings.maxGridEntries);
+      this.#grids.set(plan, grid);
+    }
     this.#write(command, "assets", tables.assets);
     this.#write(command, "lookup", tables.lookup);
     this.#write(command, "instances", instances);
@@ -438,6 +495,31 @@ export class GiSdfWorld extends GiGpuOwner {
     this.#tablesDirty = false;
     this.#tablesRevision++;
     this.#published = true;
+    const masks = new Uint8Array(plan.assets.length);
+    const view = new DataView(tables.assets.buffer);
+    for (let asset = 0; asset < plan.assets.length; asset++)
+      masks[asset] = view.getUint32(asset * GI_SDF_ASSET_RECORD_BYTES + 52, true) & 7;
+    this.#publication = Object.freeze({
+      revision: this.#tablesRevision,
+      assets: plan.assets,
+      instances: plan.instances,
+      geometry: plan.geometry,
+      grid,
+      assetMipMasks: masks
+    });
+  }
+
+  readonly #grids = new WeakMap<PreparedPlan, GiSdfInstanceGrid>();
+  #publication: GiSdfPublication | null = null;
+
+  /** Host copy of the tables last written (the composition reads them in the same command). */
+  get publication(): GiSdfPublication | null {
+    return this.#publication;
+  }
+
+  /** Geometry of the plan waiting for encode(), or of the current one. */
+  get plannedGeometry(): GiSdfWorldGeometry | null {
+    return (this.#plan ?? this.#current)?.geometry ?? null;
   }
 
   #write(command: GPUCommandContext, label: string, data: ArrayBufferView<ArrayBuffer>): void {

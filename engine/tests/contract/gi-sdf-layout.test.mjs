@@ -204,7 +204,7 @@ test("tables: asset records, dense lookup and EMPTY cells match the section bric
   assert.equal([...tables.lookup].filter((entry) => entry !== layout.GI_SDF_LOOKUP_EMPTY).length, filled);
   assert.ok(filled < tables.lookupEntries, "a hollow cube's interior cells stay EMPTY");
   // Asset 1 has no published mip: no lookup, no usable flag.
-  const second = new DataView(tables.assets.buffer, 64);
+  const second = new DataView(tables.assets.buffer, layout.GI_SDF_ASSET_RECORD_BYTES);
   assert.equal(second.getUint32(52, true) & 7, 0);
   // Lookup budget refuses whole mips, never part of one.
   const refused = layout.encodeGiSdfTables(assets, [{ asset: 0, mip: 1, slots }], 4);
@@ -275,11 +275,12 @@ test("instance grid lists exactly the instances whose level-mip box reaches each
               box: layout.giTransformAabb(layout.giSdfMipLocalBox(value.assets[0], mip), instance.transform)
             }))
             .filter(({ box }) => {
-              // Brick membership is by floor of the box bounds: [low, high] inclusive brick indices.
+              // Brick membership: the box grown by one brick edge, floor of its bounds,
+              // [low, high] inclusive brick indices.
               return [0, 1, 2].every(
                 (axis) =>
-                  Math.floor(box[axis] / edge) <= [x, y, z][axis] &&
-                  [x, y, z][axis] <= Math.floor(box[3 + axis] / edge)
+                  Math.floor((box[axis] - edge) / edge) <= [x, y, z][axis] &&
+                  [x, y, z][axis] <= Math.floor((box[3 + axis] + edge) / edge)
               );
             })
             .map(({ index }) => index);

@@ -3477,7 +3477,6 @@ export class Renderer {
       return entry.ready;
     }
     // Resolve all requested profiles before allowing a material snapshot to prepare.
-    runtime.nativeMaterials!.setGiEnabled(this._globalIlluminationSettings.enabled);
     runtime.nativeMaterials!.setSurfaceDiagnostic(nativeSurfaceDebugMode(this._render_debug_view) !== 0);
     runtime.nativeMaterials!.setCloudProfile(
       scene.physical_environment.weather.snapshot().enabled || scene.volumetrics.enabled
@@ -3881,11 +3880,9 @@ export class Renderer {
       const giSettings = this._globalIlluminationSettings;
       let giFrame: GiRendererFrame | null = null;
       if (giSettings.enabled && runtime.nativeMaterials!.giConsumed) {
-        // Never waits: cold world preparation runs as trailing transactions and
-        // the frame binds a neutral D until the GI owner is live.
-        world.gi ??= new GiRenderer(this._graphics, this.deviceEpoch, giSettings, (giCommand, current) =>
-          this._frameCoordinator.enqueueTransaction(giCommand, current)
-        );
+        // Never waits: the GI world is planned in the background and built by the
+        // frames; the frame binds a neutral D until the GI owner is live.
+        world.gi ??= new GiRenderer(this._graphics, this.deviceEpoch, giSettings);
         const sun = scene.physical_environment;
         const sunDirection = sun.sunDirectionWorld;
         const sunLength = Math.hypot(sunDirection[0]!, sunDirection[1]!, sunDirection[2]!) || 1;
@@ -3894,7 +3891,6 @@ export class Renderer {
           view,
           runtime,
           products: this._publications.get(scene)?.products ?? [],
-          ...(streaming ? { streaming } : {}),
           width,
           height,
           frameIndex,
@@ -3907,10 +3903,6 @@ export class Renderer {
             : [0, 0, 0],
           lightEpoch: environment.lights.publicationRevision,
           environmentEpoch: environmentGeneration ?? 0,
-          ...(materialPublication.usesVirtualTextures &&
-          this._graphics.texture_residency.virtualTextures?.frameFeedback !== undefined
-            ? { feedback: this._graphics.texture_residency.virtualTextures.frameFeedback }
-            : {}),
           resetHistory: cameraCut || cameraChanged
         });
       }

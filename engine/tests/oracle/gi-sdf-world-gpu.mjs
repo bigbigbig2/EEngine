@@ -21,6 +21,8 @@ import { MemoryWebGeometryPageSpillStoreV1 } from "../../.test-dist/assets/geome
 import { GiSdfWorld } from "../../.test-dist/render/gi/v3/GiSdfWorld.js";
 import {
   GI_SDF_ASSET_MIP_RESIDENT,
+  GI_SDF_ASSET_RECORD_BYTES,
+  GI_SDF_INSTANCE_RECORD_BYTES,
   buildGiSdfInstanceGrid,
   encodeGiSdfInstances,
   encodeGiSdfTables,
@@ -214,7 +216,7 @@ export async function runGiSdfWorldGpu(device) {
       sameBytes(gpuLookup, new Uint8Array(tables.lookup.buffer)),
       `${label}: brick lookup matches the CPU encoding`
     );
-    const gpuInstances = await readBuffer(device, bindings.instances, 3 * 64);
+    const gpuInstances = await readBuffer(device, bindings.instances, 3 * GI_SDF_INSTANCE_RECORD_BYTES);
     check(sameBytes(gpuInstances, encodeGiSdfInstances(instances)), `${label}: instance records match`);
     const grid = buildGiSdfInstanceGrid(assets, instances, geometry, world.settings.maxGridEntries);
     check(
@@ -251,7 +253,7 @@ export async function runGiSdfWorldGpu(device) {
     return {
       published,
       bricks,
-      flags: [0, 1].map((asset) => new DataView(tables.assets.buffer).getUint32(asset * 64 + 52, true) & 7)
+      flags: [0, 1].map((asset) => new DataView(tables.assets.buffer).getUint32(asset * GI_SDF_ASSET_RECORD_BYTES + 52, true) & 7)
     };
   };
 

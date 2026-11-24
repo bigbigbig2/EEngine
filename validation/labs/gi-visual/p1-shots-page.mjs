@@ -4,7 +4,7 @@
 // rayMap(): per 16 px probe tile, the share of the latest trace's rays by source:
 //   screen  rays answered on screen (GI U1+: last frame's radiance; before U1: the
 //           screen-hit voxel lookup, classes screenVoxel / screenSampled / screenBlack)
-//   world   rays answered by the voxel world (worldVoxel / worldCached / worldNearest)
+//   world   rays answered by the voxel world (worldHit / worldCached / worldNearest)
 //   sky     rays that left the world (environmentMiss)
 // Count share and energy share (luminance of the stored ray radiance) are both kept.
 // Grouping is by class name, so the same module reads code before and after P1.

@@ -18,12 +18,12 @@ verifies:
     - engine/src/render/gi/v3/GiScreen.ts
     - engine/src/render/depth/NearestDepthPyramid.ts
     - engine/src/render/gi/v3/GiWorld.ts
-    - engine/src/render/gi/v3/GiVoxelWorld.ts
+    - engine/src/render/gi/v3/GiSdfWorld.ts
+    - engine/src/render/gi/v3/GiSdfClipmap.ts
+    - engine/src/render/gi/v3/GiSdfClipmapPlan.ts
     - engine/src/render/gi/v3/GiWorldLighting.ts
-    - engine/src/render/gi/v3/GiWorldSource.ts
-    - engine/src/render/gi/v3/GiWorldResidency.ts
     - engine/src/render/gi/v3/GiWorldResidencyPlan.ts
-    - engine/src/shaders/gi_world_residency.ts
+    - engine/src/shaders/gi_sdf_compose.ts
     - engine/src/render/gi/GlobalIlluminationSettings.ts
     - engine/src/shaders/gi_trace.ts
     - engine/src/shaders/gi_screen.ts
@@ -38,7 +38,7 @@ verifies:
 | **Opaque Directional（V6 M2）** | `OpaqueDirectionalLightPass.ts`、`opaque_directional_light.ts` | 全率单写 `rgba16float`（RGB 太阳+云辐照，A VSM 可见度）；`8×8` 平面广播、`Unlit` 零绑定早退、近景 5→9 / 远景 4-tap VSM 快路径。 |
 | **Local Lights** | `LocalLightWorkGenerator.ts`、`native_local_lighting.ts` | 消费 Scene `LightDatabase` 与最终 Visibility/Depth，生产稀疏 cluster 索引（溢出回退完整同数学求值）。 |
 | **XeGTAO（V6 M5）** | `engine/src/render/ao/*`、`xegtao_*.ts` | 固定率管线（`Performance` 8-tap / `Fast` 12-tap / `Directional` 18-tap Bent / `Reference`），独立低率时域稳定 + 表面感知全率 Resolve。 |
-| **生产 GI · 方案 S（W5，2026-11-20）** | `engine/src/render/gi/v3/GiRenderer.ts`、`GiWorld`/`GiVoxelWorld`/`GiWorldLighting`、`GiScreen`、`shaders/gi_{trace,world_lighting,screen}.ts`、`render/depth/NearestDepthPyramid.ts` | **当前唯一的生产漫反射 GI**（`globalIllumination: { enabled, profile }`）：世界端稀疏体素 clipmap（GPU 建造 + 每帧 4 pass 光照），屏幕端 16 px probe、每帧追 1/2（W7 B4）、每帧 13 pass，输出 `indirect-diffuse` D（rgba16float，rgb = E/π，a = 视深；性能档半分辨率），由 `NativeSurface` 双边上采样读取一次，乘以 `diffuse * material_visibility`；NativeSurface 之后再有 1 个 radiance capture，给下一帧的屏幕命中用（GI U1）。结构见下文「GI 方案 S」，实测见[性能基线](../performance/README.md)，正在按 [GI 改造方案](../design/eengine-gi-rework-2026-11.md) 改造，进度见 [GI 改造工作线](../workstreams/gi-rework.md)。 |
+| **生产 GI · 方案 S（W5，2026-11-20）** | `engine/src/render/gi/v3/GiRenderer.ts`、`GiWorld`/`GiSdfWorld`/`GiSdfClipmap`/`GiWorldLighting`、`GiScreen`、`shaders/gi_{trace,world_lighting,screen}.ts`、`render/depth/NearestDepthPyramid.ts` | **当前唯一的生产漫反射 GI**（`globalIllumination: { enabled, profile }`）：世界端网格 SDF clipmap（实例网格合成 + 缓存解析光照），屏幕端 16 px probe、每帧追 1/2（W7 B4）、每帧 13 pass，输出 `indirect-diffuse` D（rgba16float，rgb = E/π，a = 视深；性能档半分辨率），由 `NativeSurface` 双边上采样读取一次，乘以 `diffuse * material_visibility`；NativeSurface 之后再有 1 个 radiance capture，给下一帧的屏幕命中用（GI U1）。结构见下文「GI 方案 S」，实测见[性能基线](../performance/README.md)，正在按 [GI 改造方案](../design/eengine-gi-rework-2026-11.md) 改造，进度见 [GI 改造工作线](../workstreams/gi-rework.md)。 |
 | **NativeSurface（V6 M2）** | `NativeSurface.ts`、`NativeExecutionTiles.ts`、`shaders/native_surface.ts` | 按 `(Program, BindingSet)` 分桶间接执行；支持编译期切线/清漆 DCE、`wg_cache_cluster` LDS 缓存广播、VT 分层单 Mip IGN 采样；输出预曝光 Rec.2020 HDR、`rg32uint` TemporalSeed 与稀疏 SSSR 接收面。 |
 | **SSSR（V6 M5）** | `SssrRuntime.ts`、`sssr_*.ts` | Base/Coat 独立历史与能量替换；V6 M5 新增空工作闸门与 `quarter-rate` 档。 |
 | **透明与天气合成（V6 M5）** | `NativeTransparency.ts`、`WeatherEndpoints.ts`、`EnvironmentResolvePass.ts` | 四近层 + 加权尾 WBOIT；Weather 合并为单一 `rgba32uint` 端点（`31.64 MiB @ 1080p`）；`EnvironmentResolvePass` 统一输出 FinalHDR 与时域遮罩。 |
@@ -47,7 +47,7 @@ verifies:
 ## GI 方案 S
 
 - **公开设置**：`globalIllumination: { enabled, profile: "performance" | "quality" }`（`GlobalIlluminationSettings.ts`，`Renderer.setGlobalIlluminationSettings`），不保留 `surfelGi` 别名。Sponza / Dungeon / Bistro 示例默认开启性能档；Bistro 用 `?gi=0` 关闭、`?gi=quality` 切到对比档，Bistro 的验证脚本固定传 `gi=0`，与历史基线一致。
-- **Owner 链**：`RendererCore` → `GiRenderer`（每个 World 一个）→ 世界端 `GiWorld`（来源 `GiWorldSource`、常驻 `GiWorldResidency` / `GiWorldResidencyPlan`）/ `GiVoxelWorld` / `GiWorldLighting` + 每个 View 一个 `GiScreen`（每帧 13 pass，NativeSurface 之后 1 个 radiance capture）→ FrameProgram `indirect-diffuse` → `NativeSurface` Final Pixel 读取一次。`NearestDepthPyramid`（r32float，mip 1..6）由 GI 屏幕追踪和 SSSR 共用。
+- **Owner 链**：`RendererCore` → `GiRenderer`（每个 World 一个）→ 世界端 `GiWorld`（网格 SDF 图集 `GiSdfWorld`、常驻 `GiWorldResidencyPlan`、clipmap `GiSdfClipmap` / `GiSdfClipmapPlan`）/ `GiWorldLighting` + 每个 View 一个 `GiScreen`（每帧 13 pass，NativeSurface 之后 1 个 radiance capture）→ FrameProgram `indirect-diffuse` → `NativeSurface` Final Pixel 读取一次。`NearestDepthPyramid`（r32float，mip 1..6）由 GI 屏幕追踪和 SSSR 共用。
 - **固定 dispatch**：GI 成本证据的每帧 dispatch 是 18 个（世界光照 4 + 屏幕 13 + radiance capture 1，`gi-v3-screen` 断言），与材质数、光源数无关；世界端建造和常驻的 pass 只在有工作时编码，不计在内。DevTools scope：228–231 世界 schedule / direct / gather / publish；307–314 世界 residency scroll / batch、slot release、build control / coverage / allocate / resolve、lookup；屏幕 305 probe reproject、241 probe setup、232 screen march、242 world resolve、243 hit resolve、233 project、306 cache store、234–235 filter near / far、236 reconstruct、239–240 denoise near / far、237 temporal、315 radiance capture；238 NearestDepth。
 - **射线类别**（`GI_SCREEN_RAY_CLASS`，存在 `rays[].w`）：1 `screenRadiance`（屏幕命中读上一帧辐射度）、4 `worldVoxel`、5 `environmentMiss`、6 `worldCached`（步数用完读 brick 缓存）、7 `worldNearest`（步数用完取附近表面）。2 / 3（被拒屏幕命中的体素退路）在 P1 删除：被拒的命中改走世界追踪，归入世界类别。
 - **光照事件**（W6 S6）：`GiRenderer` 每帧比较太阳方向（> 5°）、太阳亮度（> 20%）和光源 / 环境 epoch；触发后 32 帧内屏幕 probe 历史上限从 8 降到 2、D 时域混合 ≥ 0.5，60 帧内世界体素混合下限 0.5。
@@ -56,8 +56,8 @@ verifies:
 
 | 部分 | 源码入口 | 结构 |
 | --- | --- | --- |
-| 来源与常驻 | `GiWorldSource`、`GiWorldResidency`、`GiWorldResidencyPlan`、`gi_world_residency` | 来源按 L4 窗口采集，每层一个按体素尺寸取误差的 cut（单元 A，`levelErrorFraction` 0.5），合并后一次钉页；常驻目录 5 × 12³ 行，ring 寻址，跨帧保留，原点移动只把新进入的行标 `pending`；池满时细层、最远的 `surface` 先降回 `pending` |
-| 世界表示 | `GiVoxelWorld`、`gi_voxel_build` | 5 级 clipmap，最细 0.2 m，每级 12³ 个 brick（每个 8³ 体素），共享 4096 个物理槽；单一朝向的格子是平面体素（存赢家三角形平面），其余是盒体素，带 2×2×2 子格占据（单元 B2）；覆盖率 = 几何覆盖率 × MASK alpha；性能档 3 面、质量档 6 面入射辐照度，薄几何和双面实例标记为双面体素 |
+| 常驻 | `GiWorldResidencyPlan`、`GiSdfWorld` | 资产网格 SDF（离线 cooker / Web cooker 产出，过程化模型按缩放 1 构建）按 mip 上传到 brick 图集；一个 mip 的 brick 全部上传后才进表，被驱逐的 mip 在槽被复用的同一帧离开表 |
+| 世界表示 | `GiSdfClipmap`、`GiSdfClipmapPlan`、`gi_sdf_compose` | 网格 SDF clipmap：CPU 按环形行建 CSR 实例网格（盒体外扩一个 brick），GPU 合成（scope 309）全局距离；非均匀缩放的实例取 max(资产 SDF × 最小奇异值, 到实例包围盒的世界距离)，两项都是下界；世界命中读上一帧画面，读不到为 `worldUnlit`，P3 缓存接上后替换。细节见 [GI 改造工作线](../workstreams/gi-rework.md) |
 | 世界追踪 | `gi_trace` | 每条射线一个 lane 的占用 DDA，clipmap 只升不降、空 brick 跳过；结果只有 hit / miss / exhausted：`pending` brick 退到粗一层继续追，最粗层的 `pending` 当空；步数用完降两级续追，仍用完时读终点的 brick 辐射度缓存（`worldCached`），没有缓存时取附近表面（`worldNearest`），再没有才算天空 |
 | 世界光照 | `GiWorldLighting`、`gi_world_lighting` | 每帧固定 4 pass，每帧更新 8192 个体素；太阳采样 VSM：先读覆盖该体素的最细 clip 级粗页（mip 5，与视角无关，W8），没有时退到 View 的 VSM 查找；最近 4 盏局部光（无阴影）；2 条 cosine gather 射线（读其他体素上一次的值 → 多次反弹）；gather 和屏幕 probe 都把样本写进 brick 辐射度缓存（每个 ring 行一项） |
 | 屏幕端 | `GiScreen`、`gi_screen`、`NearestDepthPyramid` | 16 px probe、6×6 射线、2×2 交错，每帧追两个相位（W7 B4，1080p 4080 个 probe / 146,880 条射线），块内顺序按块哈希打乱（W7 P1-2）；probe 落在 tile 内 4 个固定候选像素中第一个不在深度边缘上的（W7 F6）。追踪分四个 pass（W6 S3）：`probe_setup` 每个 probe 算一次表面（写入 probe 缓冲的 setup 区）；`screen_march` 按本次追踪的分层 pdf 采样射线方向（W6 S4b：一半均匀、一半按上一次 probe 的“辐射度 × cos”，方向和权重写在 `rays[]` 的后半段），只做 HiZ 追踪，P1 起走全屏（步数上限 64，只受世界追踪距离限制），命中的射线按工作组顺序追加进命中队列（`screen_work` binding）；`hit_resolve` 只处理队列里的命中：用上一帧相机把命中点投到上一帧，线性深度校验通过就读 radiance history（上一帧 NativeSurface 的不透明辐射度，GI U1），被拒的命中改成从 probe 原点出发的世界射线（P1，体素退路已删除）；随后 `world_resolve` 让离开屏幕、步数用完和被拒的射线接 `gi_world_trace`。之后 SH9 投影（按重要性权重；历史按每个交错相位上次追踪时的 VP 投影回去匹配，W6 S4a；容差按 probe 在表面上的间距，没有历史时用相邻 probe 作初始值，远处历史上限到 24 次，W7）→ 两遍 3×3 滤波（按累积次数和 Karis 亮度加权，第二遍步长 3）→ 重建（按累积次数加权；权重 < 0.05 时当帧退回 `gi_world_sample_irradiance`；写半分辨率表面缓存：深度、法线、probe 置信度）→ 两遍像素降噪 → 时域（深度校验双线性历史 + 按 probe 置信度放宽的 3×3 钳制，混合权重不低于 1 / 像素历史长度；天空可见度同样有像素历史）；命中经 `gi_world_mark_visible` 喂回世界的 visible 桶 |

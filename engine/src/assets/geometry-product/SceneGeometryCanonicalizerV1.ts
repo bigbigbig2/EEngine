@@ -29,6 +29,7 @@ import {
 } from "../web-cook/wasm/WebGeometryCookerAbi.js";
 import { createGeometryCookRecipeV4, type GeometryCookRecipeV4 } from "../GeometryCookRecipe.js";
 import type { GeometryProductRevisionSourceV1, GeometryProductProviderV1 } from "./GeometryProductV1.js";
+import { meshSdfSourceFromPagesV1, type GeometryMeshSdfSourceV1 } from "./GeometryMeshSdfSourceV1.js";
 import { decodeGeometryProductDescriptorBinaryV1 } from "./GeometryProductBinaryV1.js";
 import {
   cookWasmGeometryProductRevisionV1,
@@ -202,26 +203,63 @@ export async function cookSceneGeometryProductV1(
   return Object.freeze({
     revision,
     canonicalization,
-    provider: singleRevisionProvider(revision)
+    provider: singleRevisionProvider(revision, canonicalization)
   });
+}
+
+/**
+ * Largest placement scale per Product asset (column lengths of the instance transforms);
+ * an asset without an instance takes 1. The mesh SDF brixel of an asset is 0.1 m
+ * divided by this, so no placement is coarser than 0.1 m (design 4.1).
+ */
+export function sceneGeometryMaxInstanceScalesV1(canonicalization: SceneGeometryCanonicalizationV1): number[] {
+  const scales = new Array<number>(canonicalization.domains.length).fill(0);
+  for (const instance of canonicalization.instances) {
+    const m = instance.transform;
+    let scale = 0;
+    for (let column = 0; column < 3; column++)
+      scale = Math.max(scale, Math.hypot(m[column * 4]!, m[column * 4 + 1]!, m[column * 4 + 2]!));
+    if (scale > 0 && Number.isFinite(scale))
+      scales[instance.assetIndex] = Math.max(scales[instance.assetIndex]!, scale);
+  }
+  return scales.map((scale) => (scale > 0 ? scale : 1));
 }
 
 /**
  * Provider over one already-cooked revision. CPU Product model consumers calls
  * `revisions()` once; the revision stays re-readable because the WASM result
- * keeps its pages until `release()`.
+ * keeps its pages until `release()`. GI P2-3: the mesh SDF stage runs on the first
+ * `openMeshSdf` (one asset per macrotask) and is kept with the source; MASK
+ * triangles stay excluded on this path (no coverage image decoder).
  */
 function singleRevisionProvider(
-  revision: WasmGeometryProductRevisionV1
+  revision: WasmGeometryProductRevisionV1,
+  canonicalization: SceneGeometryCanonicalizationV1
 ): CookedSceneGeometryProductV1["provider"] {
   let consumed = false;
+  let released = false;
+  let meshSdf: Promise<GeometryMeshSdfSourceV1 | null> | undefined;
   const source: GeometryProductRevisionSourceV1 = Object.freeze({
     descriptor: decodeDescriptor(revision.descriptor),
     readPage: (pageId: number, signal?: AbortSignal) =>
       signal?.aborted
         ? Promise.reject(signal.reason ?? new DOMException("The operation was aborted", "AbortError"))
         : revision.readPage(pageId),
-    release: () => revision.release()
+    openMeshSdf: (): Promise<GeometryMeshSdfSourceV1 | null> =>
+      (meshSdf ??= released
+        ? Promise.resolve(null)
+        : revision
+            .buildMeshSdf(
+              { maxInstanceScales: sceneGeometryMaxInstanceScalesV1(canonicalization) },
+              { assetsPerStep: 1, yieldStep: () => new Promise<void>((resolve) => setTimeout(resolve, 0)) }
+            )
+            .then((sdf) =>
+              meshSdfSourceFromPagesV1(sdf.sectionBytes, canonicalization.domains.length, sdf.pages)
+            )),
+    release: () => {
+      released = true;
+      revision.release();
+    }
   });
   const provider = {
     async *revisions(): AsyncIterable<GeometryProductRevisionSourceV1> {

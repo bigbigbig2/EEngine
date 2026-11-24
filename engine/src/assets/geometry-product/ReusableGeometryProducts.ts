@@ -366,11 +366,9 @@ export class ReusableGeometryProducts {
             ...(source.replayable ? { source } : {}),
             sceneAssetIndices: source.sceneAssetIndices && Object.freeze([...source.sceneAssetIndices])
           };
-          this.#stored.push(stored);
-          this.notify();
-          if (source.replayable) continue;
-          if (source.openMeshSdf !== undefined) {
+          if (!source.replayable && source.openMeshSdf !== undefined) {
             // The producer stage runs after the cook; copy it while the producer is alive.
+            // Attached before the revision is published: readers build their view once.
             const sdf = source.openMeshSdf(this.#cancel.signal).then(async (opened) => {
               if (opened === null) return null;
               const copy = await materializeMeshSdfSourceV1(opened, this.#cancel.signal);
@@ -380,6 +378,9 @@ export class ReusableGeometryProducts {
             void sdf.catch(() => undefined);
             stored.meshSdf = sdf;
           }
+          this.#stored.push(stored);
+          this.notify();
+          if (source.replayable) continue;
           const order = new Set<number>(descriptor.activationPageIds);
           for (let id = 0; id < count; id++) order.add(id);
           for (const pageId of order) {

@@ -35,7 +35,10 @@ const LIMITS = Object.freeze({
   // coverage: the fixture must exercise each path. Screen hits are the accepted
   // last-frame reads (U1 static camera: 8.7 % at the old 1.5 m march, 99.8 % of hits).
   screenHits: 0.05,
-  worldHits: 0.1,
+  // P2-3: world rays = SDF hits lit from last frame (worldHit) + hits off last frame's
+  // screen, unlit until the P3 cache (worldUnlit). Both run the world trace.
+  worldRays: 0.1,
+  worldHits: 0.02,
   environment: 0.005
 });
 
@@ -260,7 +263,9 @@ export async function runGiScreenEquivalenceGpu() {
     const failures = [];
     if (errors.length) failures.push(`GPU errors: ${errors.join("; ")}`);
     if (!(screenHits >= LIMITS.screenHits)) failures.push(`fixture covers too few screen hits read from last frame (${screenHits.toFixed(4)})`);
-    if (!(fraction("worldVoxel") >= LIMITS.worldHits)) failures.push(`fixture covers too few world hits (${fraction("worldVoxel").toFixed(4)})`);
+    const worldRays = fraction("worldHit") + fraction("worldUnlit");
+    if (!(worldRays >= LIMITS.worldRays)) failures.push(`fixture covers too few world rays (${worldRays.toFixed(4)})`);
+    if (!(fraction("worldHit") >= LIMITS.worldHits)) failures.push(`fixture covers too few reprojected world hits (${fraction("worldHit").toFixed(4)})`);
     if (!(fraction("environmentMiss") >= LIMITS.environment)) failures.push("fixture covers too few sky rays");
     if (!(summary.classMismatchFraction <= LIMITS.classMismatch)) failures.push(`ray class mismatch ${summary.classMismatchFraction}`);
     if (!(summary.meanRelative <= LIMITS.meanRelative)) failures.push(`mean relative radiance error ${summary.meanRelative}`);

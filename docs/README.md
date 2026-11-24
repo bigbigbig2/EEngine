@@ -37,7 +37,7 @@ AssetRelease (OELC1 / OEGPACK6 / Image5-6)
 | 分类 | 状态与入口 |
 | :--- | :--- |
 | **生产主链（V6 已合流）** | `RendererCore` → `FrameProgram` / `FrameProgramLowering` → `ViewGeometryExecution` → `OpaqueDirectionalLightPass` + `NativeSurface` → `NativeTaaRuntime` / `SurfacePresentPass` |
-| **生产 GI** | **方案 S**（W5，2026-11-20）：`engine/src/render/gi/v3/GiRenderer.ts` → `GiWorld`/`GiVoxelWorld`/`GiWorldLighting` + `GiScreen` → FrameProgram `indirect-diffuse`；公开设置 `globalIllumination: { enabled, profile }`。正在按 [GI 改造方案](design/eengine-gi-rework-2026-11.md) 分 P0–P4 改造，进度见 [GI 改造工作线](workstreams/gi-rework.md) |
+| **生产 GI** | **方案 S**（W5，2026-11-20）：`engine/src/render/gi/v3/GiRenderer.ts` → `GiWorld`/`GiSdfClipmap`/`GiWorldLighting` + `GiScreen` → FrameProgram `indirect-diffuse`；公开设置 `globalIllumination: { enabled, profile }`。正在按 [GI 改造方案](design/eengine-gi-rework-2026-11.md) 分 P0–P4 改造，进度见 [GI 改造工作线](workstreams/gi-rework.md) |
 | **实验 / 未切生产** | 无（GI 已在 W5 原子切换） |
 | **已退休（禁止恢复）** | Surface C / SurfaceWorkRuntime V3、General VM、统一 Closure Cache/History、SCGI、**Surfel GI V2 与 WorldRay BVH/BLAS（W5）**、**GI V3 exact/查询/辐射度 solver/Guide 链（W4a/W5）**、OEGPACK 3–5、旧 `HierarchicalWorkGenerator`/`FrameGeometryArena`/`NativeVisibilityPass`、Project OS / `vibe` 治理脚本。详见 [历史架构摘要](architecture/history-summary.md)。 |
 

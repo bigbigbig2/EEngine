@@ -13,10 +13,11 @@ verifies:
     - engine/src/assets/MeshSdfFormatV1.ts
     - engine/src/assets/OegPackV6.ts
     - engine/src/render/gi/v3/GiWorld.ts
-    - engine/src/render/gi/v3/GiVoxelWorld.ts
+    - engine/src/render/gi/v3/GiSdfClipmap.ts
+    - engine/src/render/gi/v3/GiSdfClipmapPlan.ts
     - engine/src/render/gi/v3/GiWorldLighting.ts
     - engine/src/shaders/gi_trace.ts
-    - engine/src/shaders/gi_voxel_build.ts
+    - engine/src/shaders/gi_sdf_compose.ts
     - engine/src/shaders/gi_screen.ts
     - validation/labs/gi-visual/p2-sdf-sizing.mjs
 ---

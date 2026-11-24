@@ -16,7 +16,7 @@ const entries = [
     entry: "runGiV3ScreenShaderGpu",
     timeoutMs: 120000,
     description:
-      "Every production GI screen-probe, world-lighting (physical/cloud variants) and shared nearest-depth shader compiles on the real adapter."
+      "Every production GI screen-probe (physical/cloud variants), world cache resolve, clipmap composition, trace batch and shared nearest-depth shader compiles on the real adapter."
   }),
   Object.freeze({
     name: "gi-v3-screen",
@@ -26,16 +26,6 @@ const entries = [
     timeoutMs: 900000,
     description:
       "Production GI on the complete Sponza release (1080p performance): world becomes live without frame waits, D support/statistics, 180-degree turn first-frame support and convergence."
-  }),
-  Object.freeze({
-    name: "gi-v3-sponza",
-    file: "engine/tests/oracle/gi-v3-sponza-gpu.mjs",
-    entry: "runGiV3SponzaGpu",
-    requiredFeatures: ["timestamp-query"],
-    allowPrefixes: [".local/assets/sponza/", ".local/extreme-web-asset/", "engine/src/render/assets/"],
-    timeoutMs: 900000,
-    description:
-      "Real Sponza (complete cooked release): GI world build, occupied voxels, world bytes, four-pass world lighting timestamps, trace throughput and pass counts."
   }),
   Object.freeze({
     name: "gi-sun-bounce",
@@ -108,34 +98,12 @@ const entries = [
       "GI quality acceptance (design §7.9.3) through the production Renderer: thin-wall contact occlusion and sealed-room leakage, MASK canopy transmission and noise, rigid-body residue and recovery frames, against an independent CPU path-traced reference."
   }),
   Object.freeze({
-    name: "gi-v3-lighting",
-    file: "engine/tests/oracle/gi-v3-lighting-gpu.mjs",
-    entry: "runGiV3LightingGpu",
-    requiredLimits: { maxStorageBuffersPerShaderStage: 16 },
-    requiredFeatures: ["timestamp-query"],
-    allowPrefixes: ["engine/src/render/assets/"],
-    timeoutMs: 180000,
-    description:
-      "GI world lighting: constant-environment and closed-box multi-bounce energy, sun/local direct, strict Jacobi, epochs, fixed pass count, device loss."
-  }),
-  Object.freeze({
     name: "gi-v3-trace",
     file: "engine/tests/oracle/gi-v3-trace-gpu.mjs",
     entry: "runGiV3TraceGpu",
-    requiredLimits: { maxStorageBuffersPerShaderStage: 16 },
-    requiredFeatures: ["timestamp-query"],
+    timeoutMs: 120000,
     description:
-      "GI world trace vs an independent analytic reference (both profiles), MASK probabilistic blocking, Unknown, exitance and world sample."
-  }),
-  Object.freeze({
-    name: "gi-v3-voxel",
-    file: "engine/tests/oracle/gi-v3-voxel-gpu.mjs",
-    entry: "runGiV3VoxelGpu",
-    requiredLimits: { maxStorageBuffersPerShaderStage: 16 },
-    allowPrefixes: ["engine/src/assets/web-cook/wasm/vendor/"],
-    timeoutMs: 180000,
-    description:
-      "GI world build from a real VG Product through the persistent residency: CPU SAT coverage, distance lower bound, native material/MASK projection, soft-dirty reuse, VT retry, window-move slot release, capacity refusal, abort and accounting."
+      "GI P2-3 world sphere trace on an analytic composed clipmap (spheres and a zero-thickness wall): ray-by-ray vs a double-precision emulation, conservative hits vs the analytic surfaces, pending-row fallback, window exits."
   }),
   Object.freeze({
     name: "gi-sdf-world",
@@ -150,11 +118,10 @@ const entries = [
     name: "gi-v3-world",
     file: "engine/tests/oracle/gi-v3-world-gpu.mjs",
     entry: "runGiV3WorldGpu",
-    requiredLimits: { maxStorageBuffersPerShaderStage: 16 },
     allowPrefixes: ["engine/src/assets/web-cook/wasm/vendor/"],
     timeoutMs: 180000,
     description:
-      "GI world V4 stage 1 on a real Product: source generations (initial, delayed cut, re-pin after seal, coarse window), persistent residency (scroll of one n² slice, blocked / empty rows, bounded batches, stable world encodes nothing), frame / preparation aborts, lighting owner, device loss and accounting."
+      "GI P2-3 world end to end on a real Web-cooked mesh SDF: bounded coarsest-first composition until ready, every voxel a lower bound of the analytic distance and near surfaces within a brixel, traces hit the cubes, instance and window moves recompose only affected rows, retirement accounting."
   }),
   Object.freeze({
     name: "m2-surface-directional-vt",

@@ -341,14 +341,14 @@ fn audit(@builtin(global_invocation_id) id: vec3u) {
     const marched = await occlusion(null, null, 60, pairs);
     const sky = (r) => r.state !== "blocked";
     const half = sample.length * dirs;
-    const total = { gpuSky: 0, screenHit: 0, worldVoxel: 0, n: 0, cpuNear: 0, cpuLift: 0, accumulatedV: 0, nearSelfHits: 0 };
+    const total = { gpuSky: 0, screenHit: 0, worldHit: 0, n: 0, cpuNear: 0, cpuLift: 0, accumulatedV: 0, nearSelfHits: 0 };
     sample.forEach((p, i) => {
       const c = p.classes;
       const n = Object.entries(c).reduce((sum, [k, v]) => sum + (k === "0" ? 0 : v), 0);
       total.n += n;
       total.gpuSky += (c[5] ?? 0) + (c[6] ?? 0);
       total.screenHit += (c[1] ?? 0) + (c[2] ?? 0) + (c[3] ?? 0);
-      total.worldVoxel += c[4] ?? 0;
+      total.worldHit += c[4] ?? 0;
       for (let d = 0; d < dirs; d++) {
         const near = marched[i * dirs + d], lift = marched[half + i * dirs + d];
         total.cpuNear += sky(near) ? 1 : 0;
@@ -360,7 +360,7 @@ fn audit(@builtin(global_invocation_id) id: vec3u) {
     const m = sample.length;
     return {
       latest, upProbesTraced: picked.length, sampled: m,
-      gpuSkyFraction: total.gpuSky / total.n, gpuScreenHitFraction: total.screenHit / total.n, gpuWorldVoxelFraction: total.worldVoxel / total.n,
+      gpuSkyFraction: total.gpuSky / total.n, gpuScreenHitFraction: total.screenHit / total.n, gpuWorldVoxelFraction: total.worldHit / total.n,
       cpuVoxelSkyNearOrigin: total.cpuNear / (m * dirs), cpuVoxelSkyLifted: total.cpuLift / (m * dirs),
       cpuSelfHitWithin2h: total.nearSelfHits / (m * dirs),
       accumulatedVMean: total.accumulatedV / m,

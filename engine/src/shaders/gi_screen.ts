@@ -1,7 +1,6 @@
 import {
   GI_WORLD_CACHE_ACCUMULATE_WGSL,
   GI_WORLD_CACHE_WGSL,
-  GI_WORLD_MARK_VISIBLE_WGSL,
   GI_WORLD_TRACE_WGSL,
   giWorldBindingsWgsl
 } from "./gi_trace.js";
@@ -30,7 +29,9 @@ import { LINEAR_REC2020_TO_REC709_WGSL } from "./working_color.js";
  *                surface at its reprojected position (GI U1, gi_radiance_capture); a
  *                rejected reprojection becomes a world ray from the probe origin (P1)
  *   world_resolve one lane per ray: rays that left the screen (or were rejected by
- *                hit_resolve) continue with gi_world_trace from the screen end point
+ *                hit_resolve) continue with the SDF sphere trace (gi_world_trace)
+ *                from the screen end point; a world hit reads last frame's radiance
+ *                at its reprojected position (P2-3), like a screen hit
  *   project      one lane per traced probe: SH9 of the 36 rays (lower hemisphere
  *                mirrored with the ray mean) and the cosine-weighted sky
  *                visibility, accumulated with the kept probe's history (the same
@@ -78,7 +79,8 @@ export const GI_SCREEN_RAY_CLASS = Object.freeze({
   // (2 and 3, the voxel fallback of a rejected screen hit, were retired in P1: a
   // rejected hit is now a world ray and takes one of the world classes.)
   screenRadiance: 1,
-  worldVoxel: 4,
+  // P2-3: a world (SDF) hit lit by last frame's radiance at its reprojected position.
+  worldHit: 4,
   // Left the captured world (the sky); also a step-exhausted ray with neither a
   // resolved cache entry nor a surface around its end point.
   environmentMiss: 5,
@@ -86,9 +88,12 @@ export const GI_SCREEN_RAY_CLASS = Object.freeze({
   // rays[].w = 6 + 0.25 x the cache's sky visibility, which counts towards the
   // probe's sky visibility. round(rays[].w) is the class of every ray.
   worldCached: 6,
-  // GI U1 (was counted as a screen hit): step budget exhausted without a resolved
-  // cache entry; the exitance of the surfaces around the end point.
-  worldNearest: 7
+  // Step budget exhausted without a resolved cache entry: last frame's radiance at the
+  // end point (it lies near a surface), 0 when that is rejected.
+  worldNearest: 7,
+  // P2-3: a world hit whose reprojection was rejected (off last frame's screen,
+  // occluded there, or no capture): no radiance until the P3 radiance cache.
+  worldUnlit: 8
 });
 
 /** Class of a rays[].w value (worldCached carries a sky fraction). */
@@ -227,8 +232,7 @@ fn saturate(v: f32) -> f32 {
 }
 
 ${GI_WORLD_TRACE_WGSL}
-${giWorldBindingsWgsl({ ...W.world, group: 1, writableVoxels: true })}
-${GI_WORLD_MARK_VISIBLE_WGSL}
+${giWorldBindingsWgsl({ ...W.world, group: 1 })}
 ${GI_WORLD_CACHE_WGSL}
 ${GI_WORLD_CACHE_ACCUMULATE_WGSL}
 ${environment}
@@ -936,13 +940,14 @@ fn gi_screen_previous_radiance(position: vec3f) -> vec4f {
   return vec4f(texel.rgb, 1.0);
 }
 
-// World trace that ignores the receiver's own voxel: the first hit within two
-// voxels of the same surface (facing like the receiver, or a two-sided voxel; its
-// cell can reach up to one voxel in front of it) restarts one voxel past it.
+// World trace that ignores the receiver's own surface: a hit within two base voxels
+// whose field gradient faces like the receiver (the unsigned field reaches up to half
+// a voxel in front of it) restarts one voxel past it.
 fn gi_world_trace_from_surface(start: vec3f, direction: vec3f, normal: vec3f, t_max: f32, seed: u32) -> GiTraceResult {
   let h = frame.previous_forward.w;
   var hit = gi_world_trace_continued(start, direction, t_max, seed);
-  if (hit.status == GI_TRACE_HIT && hit.t < 2.0 * h && gi_world_same_surface(hit.voxel, normal)) {
+  if (hit.status == GI_TRACE_HIT && hit.t < 2.0 * h &&
+      dot(gi_world_normal(hit.level, start + direction * hit.t), normal) > 0.5) {
     let skip = hit.t + h;
     hit = gi_world_trace_continued(start + direction * skip, direction, max(t_max - skip, 0.0), seed);
     hit.t += skip;
@@ -1194,33 +1199,47 @@ fn world_resolve(@builtin(global_invocation_id) id: vec3u) {
   let lift = 1.5 * h * (1.0 - saturate(pending.x / (3.0 * h)));
   let start = probe.origin + probe.direction * pending.x + probe.normal * lift;
   let world = gi_world_trace_from_surface(start, probe.direction, probe.normal, frame.forward.w, seed);
+  let end = start + probe.direction * world.t;
   if (world.status == GI_TRACE_HIT) {
-    // W6 R3: a third of the probe rays publish their hit voxel, so screen-read
-    // voxels refresh ahead of the age sweep.
-    if (probe.ray % 3u == 0u) {
-      gi_world_mark_visible(world.voxel);
+    // P2-3 (design 5.4): the hit point lit by last frame's radiance, depth-validated
+    // against the captured texel; rejected hits stay dark until the P3 cache. The trace
+    // stops up to ~1.5 voxels short of the surface, more than the depth slack, so the
+    // point is first moved onto it along the field gradient (the field is a lower bound:
+    // the moved point stays on the near side).
+    var surface = end;
+    let towards = gi_world_normal(world.level, end);
+    let field = gi_world_sample(world.level, end);
+    if (field.status == GI_SAMPLE_OK && dot(towards, towards) > 0.0) {
+      surface = end - towards * field.d;
     }
-    gi_store_ray(id.x, gi_world_voxel_outgoing(world.voxel, probe.direction), ${GI_SCREEN_RAY_CLASS.worldVoxel}.0);
+    let previous = gi_screen_previous_radiance(surface);
+    if (previous.w > 0.0) {
+      gi_store_ray(id.x, previous.rgb, ${GI_SCREEN_RAY_CLASS.worldHit}.0);
+      return;
+    }
+    // Off last frame's screen: dark until the P3 cache (design 5.4). No fallback to the
+    // brick cache: the field carries no albedo, and the cache's irradiance as a white
+    // surface's radiance over-lit dark occluders (an off-screen 0.3 albedo canopy let 0.67
+    // of the sky through, reference 0.35); its incident radiance along the ray is what
+    // arrives from behind the surface.
+    gi_store_ray(id.x, vec3f(0.0), ${GI_SCREEN_RAY_CLASS.worldUnlit}.0);
     return;
   }
-  let end = start + probe.direction * world.t;
   if (world.status == GI_TRACE_EXHAUSTED) {
     // Step budget exhausted among surfaces (W6: not the sky). GI world V4: the brick
     // radiance cache at the end point, with its sky visibility; before any entry
-    // there is resolved (cold start), the nearest surfaces, then the sky.
+    // there is resolved (cold start), last frame's radiance at the end point or 0.
     let cached = gi_world_cache_sample(end, probe.direction);
     if (cached.valid) {
       gi_store_ray(id.x, cached.radiance, ${GI_SCREEN_RAY_CLASS.worldCached}.0 + 0.25 * cached.sky);
       return;
     }
-    let nearest = gi_world_sample_outgoing(end, -probe.direction);
-    if (nearest.a > 0.0) {
-      gi_store_ray(id.x, nearest.rgb, ${GI_SCREEN_RAY_CLASS.worldNearest}.0);
-      return;
-    }
+    let nearest = gi_screen_previous_radiance(end);
+    gi_store_ray(id.x, select(vec3f(0.0), nearest.rgb, nearest.w > 0.0), ${GI_SCREEN_RAY_CLASS.worldNearest}.0);
+    return;
   }
   // Miss: the ray left the captured world. A pending brick is no outcome (the trace
-  // goes on one level coarser), so an unbuilt corridor brick never reads the sky.
+  // goes on one level coarser), so a brick not composed yet never reads the sky.
   gi_store_ray(id.x, gi_environment(end, probe.direction), ${GI_SCREEN_RAY_CLASS.environmentMiss}.0);
 }
 
@@ -1830,9 +1849,8 @@ fn reconstruct(@builtin(global_invocation_id) id: vec3u) {
   if (total >= 0.05) {
     value = vec4f(light / normaliser, 1.0 + saturate(sky / normaliser));
   } else {
-    // Unsupported pixel: world clipmap sample this frame, never queued.
-    // At the surface itself: surface voxels lie behind the surface (W6 S5).
-    let sampled = gi_world_sample_irradiance(surface.position, surface.normal);
+    // Unsupported pixel: the brick radiance cache at the surface (P2-3).
+    let sampled = gi_world_cache_irradiance(surface.position, surface.normal);
     if (sampled.a > 0.01) {
       value = vec4f(sampled.rgb, 0.5);
     }

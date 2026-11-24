@@ -47,7 +47,7 @@ const RAYS = 36;
 // 2 / 3 (the voxel fallback of a rejected screen hit) were retired in P1.
 const CLASS = {
   1: "screenRadiance",
-  4: "worldVoxel",
+  4: "worldHit",
   5: "environmentMiss",
   6: "worldCached",
   7: "worldNearest"
@@ -266,7 +266,7 @@ for (const [name, c] of Object.entries(captured)) {
     blockers: {
       // Share of the mesh-visible sky energy the replayed voxels stop (9b.5 B target <= 0.15).
       blockedShareOfTruth: +(agree.expectedBlocked / Math.max(1e-12, acc.truth)).toFixed(3),
-      // Replay check: engine worldVoxel-lost rays should be blocked, engine misses not.
+      // Replay check: engine worldHit-lost rays should be blocked, engine misses not.
       replayBlockOfEngineLost: +(agree.lostBlock / Math.max(1e-12, agree.lostEnergy)).toFixed(3),
       replayBlockOfEngineMiss: +(agree.missBlock / Math.max(1e-12, agree.missEnergy)).toFixed(3),
       // Category shares of the blocked energy (groups: level, type, facing, distance; flags).
