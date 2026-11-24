@@ -6,6 +6,10 @@
 #include "eengine_asset/NativePath.h"
 #include "eengine_asset/GeometryZstd.h"
 #include "eengine_asset/PositionQuantization.h"
+#include "eengine_asset/VegetationFormat.h"
+#include "eengine_asset/Hash.h"
+#include <cstring>
+#include <numeric>
 #include "../src/ParallelFor.h"
 #include <chrono>
 
@@ -68,7 +72,7 @@ void PrintUsage() {
         << "eengine-asset-cooker <scene.glb|scene.gltf> --out <directory> [options]\n"
         << "eengine-asset-cooker validate <pack.oegpack> [--metadata-only]\n"
         << "eengine-asset-cooker cardify <in.prototype> <coverage.ecov> <out.prototype> [--tolerance X] [--cap N] [--retries N] [--threads N] [--iou-samples N]\n"
-        << "eengine-asset-cooker vegetation-assembly <job.txt> <out-dir> [--threads N]\n"
+        << "eengine-asset-cooker vegetation-assembly <job.txt> <out-dir> [--threads N] [--pack <pack-dir>]\n"
         << "eengine-asset-cooker geometry-v5-report <list.txt> <out-dir> [--threads N]\n"
         << "Options:\n"
         << "  --threads N                 bounded geometry build concurrency\n"
@@ -213,7 +217,7 @@ int RunGeometryV5Report(const std::string& listPath, const std::string& outDir, 
  * Cooks every part with terminal capture, splits each assembly material domain into part
  * instances, builds and validates its coarse layer and writes <out>/assembly-report.json.
  */
-int RunVegetationAssembly(const std::string& jobPath, const std::string& outDir, std::uint32_t threads) {
+int RunVegetationAssembly(const std::string& jobPath, const std::string& outDir, std::uint32_t threads, const std::string& packPath) {
     using namespace eengine::asset;
     struct PartSpec { std::uint32_t material = 0u; std::string path, coverage; };
     // plantScale: largest scale of any plant placement of this assembly (1 for patches; optional 3rd field).
@@ -305,6 +309,16 @@ int RunVegetationAssembly(const std::string& jobPath, const std::string& outDir,
     std::vector<Cooked> parts(ids.size());
     ParallelFor(ids.size(), threads, [&](std::size_t i) { cook(ReadCanonicalPrototype(specs.at(ids[i]).path), parts[i], partMaxScale[ids[i]]); });
     const double partMs = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - started).count();
+    struct PackState {
+        std::vector<CookedAssetV5> assets;  // parts first (slot order), then merged parts / domains
+        std::vector<AssemblyDomainV5> domains;
+        std::vector<PartInstanceV5> instances;
+    };
+    std::unique_ptr<PackState> pack;
+    if (!packPath.empty()) {
+        pack = std::make_unique<PackState>();
+        for (const auto& part : parts) pack->assets.push_back(part.cooked);
+    }
     std::map<std::string, CoverageImageV5> coverages;
     for (const auto& [id, spec] : specs)
         if (spec.coverage != "-" && !coverages.count(spec.coverage)) coverages.emplace(spec.coverage, ReadCoverageImageV5(spec.coverage));
@@ -353,11 +367,38 @@ int RunVegetationAssembly(const std::string& jobPath, const std::string& outDir,
                 input.firstSimplifyRatio = 0.125f;
                 input.groundHandoff = input.coverage != nullptr;
             }
-            const auto result = BuildAssemblyDomainV5(input, recipe);
+            auto result = BuildAssemblyDomainV5(input, recipe);
             std::uint64_t checks = 0u;
             std::string error;
             try { checks = ValidateAssemblyDomainV5(result); } catch (const std::exception& e) { error = e.what(); ++failures; }
             totalChecks += checks;
+            if (pack && error.empty()) {
+                // M1-8 pack output: domain V5 asset (bootstrapLevels = 3, §3.9) + its part instances.
+                std::vector<std::uint32_t> partAssetOf(parts2.parts.size());
+                for (std::size_t p = 0u; p < parts2.parts.size(); ++p) {
+                    if (parts2.parts[p].sourceAsset != kInvalidId) partAssetOf[p] = std::uint32_t(slot.at(assetPart[parts2.parts[p].sourceAsset]));
+                    else { partAssetOf[p] = std::uint32_t(pack->assets.size()); pack->assets.push_back(std::move(merged[p].cooked)); }
+                }
+                double extent = 0.0;
+                for (const auto& ref : result.partRefs)
+                    for (int k = 0; k < 3; ++k) extent = std::max({extent, std::abs(double(ref.bboxMin[k])), std::abs(double(ref.bboxMax[k]))});
+                const int step = ChoosePositionStepLog2V5(1.25e-4 / std::max(assembly.plantScale, 1e-6), extent * 1.01 + 1e-3);
+                CookEvidenceV4 evidence;
+                std::vector<std::uint32_t> proxyGroupOf;
+                auto domainAsset = SerializeAssemblyDomainV5(result, material, step, 3u, evidence, proxyGroupOf);
+                domainAsset.assetFlags = assembly.patch ? kAssetV5ScatterPatch : kAssetV5AssemblyDomain;
+                AssemblyDomainV5 record{std::uint32_t(pack->assets.size()), std::uint32_t(pack->instances.size()), std::uint32_t(parts2.instances.size()), material};
+                pack->domains.push_back(record);
+                pack->assets.push_back(std::move(domainAsset));
+                for (std::size_t i = 0u; i < parts2.instances.size(); ++i) {
+                    PartInstanceV5 instance{};
+                    std::copy(parts2.instances[i].transform.begin(), parts2.instances[i].transform.end(), instance.partToAssembly);
+                    instance.partAsset = partAssetOf[parts2.instances[i].part];
+                    instance.bone = 0xffffu;
+                    instance.proxyGroup = proxyGroupOf[i];
+                    pack->instances.push_back(instance);
+                }
+            }
             report << (firstDomain ? "" : ",") << "{\"material\":" << material << ",\"parts\":" << parts2.parts.size()
                    << ",\"mergedComponents\":" << parts2.mergedComponents << ",\"invariantChecks\":" << checks
                    << ",\"valid\":" << (error.empty() ? "true" : "false") << ",\"error\":\"" << error << "\",\"result\":"
@@ -375,8 +416,40 @@ int RunVegetationAssembly(const std::string& jobPath, const std::string& outDir,
     std::ofstream out(eengine::asset::NativePath(outDir + "/assembly-report.json"));
     out << report.str() << "\n";
     if (!out) throw std::runtime_error("Cannot write assembly report");
+    std::string packJson;
+    if (pack && failures == 0u) {
+        // Vegetation section (§3.7): directory + AssemblyDomain + PartInstance tables; other tables empty.
+        const auto align16 = [](std::uint64_t v) { return (v + 15u) & ~std::uint64_t(15u); };
+        std::uint64_t domainOffset = kVegetationDirectoryBytesV5;
+        std::uint64_t instanceOffset = align16(domainOffset + pack->domains.size() * sizeof(AssemblyDomainV5));
+        std::uint64_t end = align16(instanceOffset + pack->instances.size() * sizeof(PartInstanceV5));
+        std::vector<std::uint8_t> section(std::size_t(end), 0u);
+        for (std::uint32_t t = 0u; t < kVegetationTableCountV5; ++t) {
+            VegetationTableEntryV5 entry{0u, 0u, kVegetationTableStrideV5[t]};
+            if (t == kVegetationAssemblyDomain && !pack->domains.empty()) { entry.offset = domainOffset; entry.count = std::uint32_t(pack->domains.size()); }
+            if (t == kVegetationPartInstance && !pack->instances.empty()) { entry.offset = instanceOffset; entry.count = std::uint32_t(pack->instances.size()); }
+            std::memcpy(section.data() + t * sizeof(entry), &entry, sizeof(entry));
+        }
+        if (!pack->domains.empty()) std::memcpy(section.data() + domainOffset, pack->domains.data(), pack->domains.size() * sizeof(AssemblyDomainV5));
+        if (!pack->instances.empty()) std::memcpy(section.data() + instanceOffset, pack->instances.data(), pack->instances.size() * sizeof(PartInstanceV5));
+        GeometryCookRecipeV4 productRecipe = recipe;
+        productRecipe.positionQuantization = kPositionQuantizedV5;
+        productRecipe.positionStepLog2 = 0;
+        const Hash256 productRecipeHash = Sha256(CanonicalRecipeJson(productRecipe));
+        std::vector<std::uint32_t> sourceIndices(pack->assets.size());
+        std::iota(sourceIndices.begin(), sourceIndices.end(), 0u);
+        std::filesystem::create_directories(eengine::asset::NativePath(packPath));
+        const auto written = WritePackV7(packPath, std::move(pack->assets), sourceIndices, productRecipeHash, section, threads);
+        std::string escaped;
+        for (char c : written.path) { if (c == '\\' || c == '"') escaped += '\\'; escaped += c; }
+        std::ostringstream pj;
+        pj << ",\"pack\":{\"path\":\"" << escaped << "\",\"fileBytes\":" << written.fileBytes << ",\"pageBlobOffset\":" << written.pageBlobOffset
+           << ",\"bootstrapPages\":" << written.bootstrapPageCount << ",\"firstFrameEnd\":" << written.firstFrameEnd << "}";
+        packJson = pj.str();
+        std::cerr << "OEGPACK 7 " << written.path << ": " << written.fileBytes << " bytes, firstFrameEnd " << written.firstFrameEnd << "\n";
+    }
     std::cout << "{\"assemblies\":" << assemblies.size() << ",\"parts\":" << parts.size() << ",\"invariantChecks\":" << totalChecks
-              << ",\"invalidDomains\":" << failures << ",\"wallMilliseconds\":" << totalMs << "}\n";
+              << ",\"invalidDomains\":" << failures << ",\"wallMilliseconds\":" << totalMs << packJson << "}\n";
     return failures == 0u ? 0 : 1;
 }
 }
@@ -422,13 +495,16 @@ int RunCommand(int argc, char** argv) {
             return RunGeometryV5Report(argv[2], argv[3], threads);
         }
         if (std::string(argv[1]) == "vegetation-assembly") {
-            if (argc != 4 && argc != 6) throw std::runtime_error("vegetation-assembly requires a job file and an output directory");
+            if (argc < 4 || argc % 2 != 0) throw std::runtime_error("vegetation-assembly requires a job file and an output directory");
             std::uint32_t threads = std::max(1u, std::thread::hardware_concurrency());
-            if (argc == 6) {
-                if (std::string(argv[4]) != "--threads") throw std::runtime_error("unknown vegetation-assembly option");
-                threads = std::max(1u, ParseU32(argv[5], "threads"));
+            std::string packDir;
+            for (int i = 4; i + 1 < argc; i += 2) {
+                const std::string option = argv[i];
+                if (option == "--threads") threads = std::max(1u, ParseU32(argv[i + 1], "threads"));
+                else if (option == "--pack") packDir = argv[i + 1];
+                else throw std::runtime_error("unknown vegetation-assembly option");
             }
-            return RunVegetationAssembly(argv[2], argv[3], threads);
+            return RunVegetationAssembly(argv[2], argv[3], threads, packDir);
         }
         if (std::string(argv[1]) == "cardify") {
             if (argc < 5) throw std::runtime_error("cardify requires input prototype, coverage image and output prototype");
