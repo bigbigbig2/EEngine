@@ -71,6 +71,8 @@ const S = {
     height: Uint8Array.from({ length: 289 }, (_, i) => (i * 7) & 0xff),
     emptyCellMask: Array.from({ length: 8 }, (_, i) => (0x11111111 * i) >>> 0)
   },
+  instancePage: { sha256Prefix: Uint8Array.from({ length: 16 }, (_, i) => 0xa0 + i), firstEntry: 2048, entryCount: 1024 },
+  packImport: { packContentHash: Uint8Array.from({ length: 32 }, (_, i) => i * 5 + 1), assetCount: 173 },
   plant: {
     firstInstanceRow: 1000, domainCount: 2, flags: V.PLANT_FLAGS.impostorAllowed | V.PLANT_FLAGS.hasCullDistance,
     assembly: 4, cell: 77, seed: 0xcafebabe, tint: 0x8040ff20, lodScale: 1.5, cullDistance: 250
@@ -81,7 +83,7 @@ const S = {
 
 /** Encodes the same records as the C++ oracle, in the same order. */
 function encodeAllInTs() {
-  const bytes = new Uint8Array(1456);
+  const bytes = new Uint8Array(1568);
   const view = new DataView(bytes.buffer);
   let at = 0;
   const header = new DataView(bytes.buffer, 0, OEGPACK_V7_HEADER_BYTES);
@@ -103,7 +105,7 @@ function encodeAllInTs() {
   encodeVoxelAttributeV5(view, at, S.attribute);
   at += 8;
   const directory = Object.fromEntries(
-    V.VEGETATION_TABLE_NAMES.map((name, i) => [name, { offset: 176 + i * 1000, count: i, stride: V.VEGETATION_TABLE_STRIDE[name] }])
+    V.VEGETATION_TABLE_NAMES.map((name, i) => [name, { offset: 208 + i * 1000, count: i, stride: V.VEGETATION_TABLE_STRIDE[name] }])
   );
   V.encodeVegetationDirectory(new DataView(bytes.buffer, at), directory);
   at += V.VEGETATION_DIRECTORY_BYTES;
@@ -126,6 +128,10 @@ function encodeAllInTs() {
   at += 16 + 64; // skeleton record stays zero
   V.encodeImpostorDepthGrid(view, at, S.depth);
   at += 352;
+  V.encodePartInstancePage(view, at, S.instancePage);
+  at += 32;
+  V.encodePackImport(view, at, S.packImport);
+  at += 48;
   V.encodePlantRecord(view, at, S.plant);
   at += 32;
   V.encodeCellRecord(view, at, S.cell);
@@ -193,8 +199,10 @@ test("C++ and TS V5 / vegetation layouts are byte-identical in both directions",
   const depth = V.decodeImpostorDepthGrid(view, at + 324);
   assert.deepEqual([...depth.height], [...S.depth.height]);
   assert.deepEqual(depth.emptyCellMask, S.depth.emptyCellMask);
-  assert.deepEqual(V.decodePlantRecord(view, at + 676), S.plant);
-  assert.deepEqual(V.decodeCellRecord(view, at + 708), S.cell);
+  assert.deepEqual(V.decodePartInstancePage(view, at + 676), S.instancePage);
+  assert.deepEqual(V.decodePackImport(view, at + 708), S.packImport);
+  assert.deepEqual(V.decodePlantRecord(view, at + 756), S.plant);
+  assert.deepEqual(V.decodeCellRecord(view, at + 788), S.cell);
 });
 
 test("PART_REF packing is disjoint from internal and group nodes", () => {
@@ -268,7 +276,8 @@ function sampleSection() {
   const frames = 8 * 8;
   const counts = {
     assetToAssembly: 8, assembly: 3, assemblyDomain: 4, partInstance: 6, partProxy: 6,
-    impostorDescriptor: 1, frameLocation: frames, atlasPage: 1, impostorDepthGrid: frames, groundTile: 1
+    impostorDescriptor: 1, frameLocation: frames, atlasPage: 1, impostorDepthGrid: frames, groundTile: 1,
+    partInstancePage: 1
   };
   const { directory, sectionBytes } = V.layoutVegetationDirectory(counts);
   const bytes = new Uint8Array(sectionBytes);
@@ -285,8 +294,12 @@ function sampleSection() {
   [[0, 0, 2, 0], [1, 2, 1, 1], [2, 3, 1, 0], [3, 4, 2, 1]].forEach(([asset, first, count, material], i) =>
     V.encodeAssemblyDomain(view, directory.assemblyDomain.offset + i * 16, { asset, firstPartInstance: first, partInstanceCount: count, material }));
   const identity = [1, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0];
+  // §3.11: PartInstance records live in a separate blob (page data region), not in the section.
+  const partBlob = new Uint8Array(6 * 64);
+  const partView = new DataView(partBlob.buffer);
+  V.encodePartInstancePage(view, directory.partInstancePage.offset, { sha256Prefix: new Uint8Array(16), firstEntry: 0, entryCount: 6 });
   for (let i = 0; i < 6; ++i) {
-    V.encodePartInstance(view, directory.partInstance.offset + i * 64, { partToAssembly: identity, partAsset: 4 + (i % 3), bone: 0xffff, flags: 0, proxyGroup: 20 + i });
+    V.encodePartInstance(partView, i * 64, { partToAssembly: identity, partAsset: 4 + (i % 3), bone: 0xffff, flags: 0, proxyGroup: 20 + i });
     V.encodePartProxyRecord(view, directory.partProxy.offset + i * 16, { group: 20 + i, domainAsset: [0, 0, 1, 2, 3, 3][i], partInstance: i, error: 0.01 * (i + 1) });
   }
   V.encodeImpostorDescriptor(view, directory.impostorDescriptor.offset, { ...S.impostor, grid: 8, flags: 0, firstFrameLocation: 0 });
@@ -296,44 +309,55 @@ function sampleSection() {
   }
   V.encodeAtlasPage(view, directory.atlasPage.offset, { pool: 0, codec: 0, layer: 0, bytes: 1024, blobOffset: 0n });
   V.encodeGroundTile(view, directory.groundTile.offset, S.ground);
-  return { bytes, directory, limits: { assetCount: 8, materialCount: 2, groupCount: 64, atlasBlobBytes: 4096n } };
+  return { bytes, partBlob, directory, limits: { assetCount: 8, materialCount: 2, groupCount: 64, atlasBlobBytes: 4096n } };
 }
 
 test("a cross-referenced vegetation section round-trips and its references are checked", () => {
-  const { bytes, limits } = sampleSection();
-  const section = V.decodeVegetationSection(bytes, limits);
+  const { bytes, partBlob, limits } = sampleSection();
+  const section = V.decodeVegetationSection(bytes, limits, partBlob);
   assert.equal(section.assemblies.length, 3);
   assert.equal(section.partInstances.length, 6);
+  assert.equal(section.partInstancePages.length, 1);
+  assert.equal(section.packImports.length, 0);
   assert.equal(section.depthGrids.length, 64);
   assert.ok(!V.depthGridCellIsEmpty(section.depthGrids[0], 4, 0)); // word 0 = 0
   assert.ok(V.depthGridCellIsEmpty(section.depthGrids[0], 0, 2)); // cell 32 = word 1 bit 0
+  assert.throws(() => V.decodeVegetationSection(bytes, limits), /blob is missing/);
   const corrupt = (mutate, pattern) => {
     const copy = bytes.slice();
     const dv = new DataView(copy.buffer);
     mutate(dv, section.directory);
-    assert.throws(() => V.decodeVegetationSection(copy, limits), pattern);
+    assert.throws(() => V.decodeVegetationSection(copy, limits, partBlob), pattern);
+  };
+  const corruptPart = (at, value, pattern) => {
+    const blob = partBlob.slice();
+    new DataView(blob.buffer).setUint32(at, value, true);
+    assert.throws(() => V.decodeVegetationSection(bytes, limits, blob), pattern);
   };
   corrupt((dv, d) => dv.setUint32(d.assembly.offset + 64 + 40, 3, true), /contiguous/);
   corrupt((dv, d) => dv.setUint32(d.assetToAssembly.offset + 4, 2, true), /map back/);
   corrupt((dv, d) => dv.setUint32(d.partProxy.offset + 8, 9, true), /missing part/);
-  corrupt((dv, d) => dv.setUint32(d.partInstance.offset + 56, 999, true), /group out of range/);
-  corrupt((dv, d) => dv.setUint32(d.partInstance.offset + 48, 0, true), /cannot be an assembly domain/);
+  corruptPart(56, 999, /group out of range/);
+  corruptPart(48, 0, /cannot be an assembly domain/);
   corrupt((dv, d) => { dv.setUint16(d.assembly.offset + 128 + 46, V.ASSEMBLY_FLAGS.scatterPatch | V.ASSEMBLY_FLAGS.hasImpostor, true); dv.setUint32(d.assembly.offset + 128 + 48, 0, true); }, /scatter patches have no impostor/);
   corrupt((dv, d) => dv.setUint32(d.atlasPage.offset + 4, 5000, true), /atlas blob/);
   corrupt((dv) => dv.setUint32(V.VEGETATION_TABLE.skeleton * 16 + 8, 1, true), /stride|skeleton|outside/);
   corrupt((dv) => dv.setUint32(V.VEGETATION_TABLE.assembly * 16 + 12, 60, true), /stride/);
   corrupt((dv, d) => dv.setBigUint64(V.VEGETATION_TABLE.assemblyDomain * 16, BigInt(d.assembly.offset + 8), true), /overlap|outside/);
-  corrupt((dv, d) => dv.setUint32(d.partInstance.offset + 60, 1, true), /reserved/);
+  corruptPart(60, 1, /reserved/);
+  corrupt((dv, d) => dv.setUint32(d.partInstancePage.offset + 20, 5, true), /partInstancePage range/);
+  corrupt((dv, d) => dv.setUint32(d.partInstancePage.offset + 24, 1, true), /reserved/);
+  corrupt((dv) => dv.setBigUint64(V.VEGETATION_TABLE.partInstance * 16, 4096n, true), /64 KiB aligned/);
 });
 
 test("directory layout is canonical: ordered, 8-byte aligned, empty tables at offset 0", () => {
   const { directory, sectionBytes } = V.layoutVegetationDirectory({ assetToAssembly: 3, assembly: 1, frameLocation: 1, impostorDepthGrid: 1 });
-  assert.equal(directory.assetToAssembly.offset, 176);
-  assert.equal(directory.assembly.offset, 192);
+  assert.equal(directory.assetToAssembly.offset, 208);
+  assert.equal(directory.assembly.offset, 224);
   assert.equal(directory.partInstance.offset, 0);
-  assert.equal(directory.frameLocation.offset, 256);
-  assert.equal(directory.impostorDepthGrid.offset, 264);
-  assert.equal(sectionBytes, 264 + 352);
+  assert.equal(directory.frameLocation.offset, 288);
+  assert.equal(directory.impostorDepthGrid.offset, 296);
+  assert.equal(sectionBytes, 296 + 352);
   const bytes = new Uint8Array(sectionBytes);
   V.encodeVegetationDirectory(new DataView(bytes.buffer), directory);
   assert.deepEqual(V.decodeVegetationDirectory(new DataView(bytes.buffer), sectionBytes), directory);

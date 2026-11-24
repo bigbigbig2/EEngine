@@ -19,9 +19,9 @@ verifies:
 
 接手先读本页的「状态」和「执行守则」。为什么这么做见[架构设计](../design/eengine-vegetation-architecture-2026-11.md)，具体改哪些模块、字节布局和接口见[实现设计](../design/eengine-vegetation-implementation-2026-11.md)，逐步过程记在[施工日志](vegetation-log.md)，实测数字只记在[性能基线](../performance/README.md)，测试节奏以 [VALIDATION](../VALIDATION.md) 为准。
 
-## 状态（2026-11-23）
+## 状态（2026-11-25）
 
-**进度**：诊断 ✅ 调研 ✅ 架构设计 ✅ 实现设计 ✅ M0 ✅ → M1-1 ✅ → M1-2 ✅ → M1-3 ✅ → M1-4 ✅ → M1-5 ✅ → M1-6 ✅（2,152 个斑块、61 个 cell；868,940 个散布放置全部精确还原；植被顶层单位 3,976 个，加普通实例共 14,872 个）→ M1-4b ✅（第 0 层不存拷贝；Pine 全量粗层 25 s，斑块存储粗层 106 万三角形，0 个无效域）→ **下一步 M1-7**（粗层包，bootstrap 区）。引擎运行时代码尚未改动；V5 cook 与 V4 cook 并存（V4 输出逐字节不变），V4 读取在 M2-1 一次删除。
+**进度**：诊断 ✅ 调研 ✅ 架构设计 ✅ 实现设计 ✅ M0 ✅ → M1-1 ✅ → M1-2 ✅ → M1-3 ✅ → M1-4 ✅ → M1-5 ✅ → M1-6 ✅（2,152 个斑块、61 个 cell；868,940 个散布放置全部精确还原；植被顶层单位 3,976 个，加普通实例共 14,872 个）→ M1-4b ✅（第 0 层不存拷贝；Pine 全量粗层 25 s，斑块存储粗层 106 万三角形，0 个无效域）→ M1-7 + M1-8 ✅（OEGPACK 7 写包 / C++ 与 TS 校验，oracle 用仓库内原型进门禁；Pine 全量 266.8 MiB，首帧 124.7 MiB 超 64 MiB 上限，按决定 (10) 不放宽、待切包）→ 切包 ✅（§3.11 物种包 + 24 个 cell 包，决定 (11)–(26)；Pine 全量物种包首帧 10.1 MiB、cell 包首帧最大 6.4 MiB，全部 ≤ 64 MiB，PartInstance 54 MiB 移出首帧；C++ 与 TS 全页 + 导入校验通过；oracle 2 正 16 反且双方拒绝信息命中目标规则；V4 cook 输出逐字节一致，4 场景 918 文件）→ M1-9 ✅（D5：去掉体素层，决定 (27)，`voxel-budget.mjs` 最差视角 640 万砖）。**M1 已闭合；M2 暂停，等待用户指示。**引擎运行时代码尚未改动；V5 cook 与 V4 cook 并存（V4 输出逐字节不变），V4 读取在 M2-1 一次删除。
 
 **测试清单**（2026-11-23 刷新）：`native-visibility`、`native-material-bindings` 归为 `stale:retired-module`（导入 `7e02b45a` 已删除的模块，之前只是旧的 `.test-dist` 掩盖了）；`cooked-asset-worker` 一条、`offline-catalog` 一条在全量并发下偶发，标为 flaky；46 条已经通过的条目删除。`test:node` 退出码 0。
 
@@ -101,8 +101,7 @@ verifies:
 | M1-5 | 位置量化 | 无裂缝测试通过；几何字节下降 20–30% |
 | M1-6 | 散布物斑块 + Cell + Release 侧表 | 斑块放置逐位一致；PlantRecord/CellRecord 解析通过 |
 | M1-4b | 粗层第 0 层不存拷贝（按实例分组的 PART_PROXY 组，PART_REF 在组误差处切换）；斑块首次简化 1/8；coarse-layer 材质在斑块里不做第 0 层（随 D5） | 不变量 oracle 通过；Pine 装配 + 斑块粗层全量构建，字节和 cook 时间记进性能基线 |
-| M1-7 | 粗层包（bootstrap 区） | 一次范围读取覆盖首帧需要的全部数据 |
-| M1-8 | 阶段 C 的写包部分（还没有烘焙数据）；Pine 走完 A + C | 产出可加载的 OEGPACK 7 |
+| M1-7 + M1-8 | 合并为一个单元（决策记录 2026-11-24 M1-7）：粗层包按实现设计「粗层包（首帧范围）」排进首帧范围；阶段 C 的写包部分（还没有烘焙数据），写出 OEGPACK 7，接上 C++ / TS 读包校验；Pine 走完 A + C | 合成包 oracle：所有 bootstrap 页块和植被段都在首帧范围内，非 bootstrap 页块全在范围外，C++ 与 TS 对同一个包算出同一个范围；Pine 产出可加载的 OEGPACK 7，首帧范围字节数（对照 64 MiB bootstrap 硬上限）和粗层写包字节记进性能基线 |
 | M1-9 | D5 判定：cook 输出体素候选证据；`voxel-budget.mjs` 离线算 8 个视角的割，统计砖数和三角形数 | 按实现设计「平台试验」的规则做出 D5 决定，写进决策记录 |
 
 ### M2 运行时：层级与部件展开
@@ -117,7 +116,7 @@ verifies:
 | M2-6 | 计数器与 DevTools 范围 | 报告里能看到全部新计数 |
 | M2-闭合 | Pine 一次加载 + Zorah 回归（Zorah 先重新 cook） | 种子、遍历时间达标；Zorah 不回退 |
 
-### M3 体素（取决于 D5）
+### M3 体素（已删除：D5 去掉体素层，决定 (27)；下表仅存档）
 
 | 步骤 | 内容 | 完成标准 |
 |---|---|---|
@@ -220,10 +219,49 @@ verifies:
 - 2026-11-23 M1-6 斑块和 cell 的划分放在 JS（`cells.mjs`），不写 `ScatterPatches.cpp` / `Cells.cpp`：只处理放置，没有几何；C++ 把斑块当装配消费（作业里的 `patch` 记录，不合并部件）。斑块变换只有平移且是 32 m 的整数倍（或 0），放置数值精确还原（实现设计 §5.8）。
 - 2026-11-23 M1-6 **斑块粗层按原方案不可承受**：54 个斑块抽样（1/40），第 0 层每实例 1,042 个三角形（coarse-layer 模式的苔藓按部件误差几何化后每份上千个），外推全部斑块第 0 层 8.98 亿、更粗层 8.96 亿三角形，cook 67 分钟；单根和不变量都满足。处理（M1-4b，M1-7 之前做）：(1) 所有装配和斑块的第 0 层不再存储拷贝——第 0 层按部件实例分组（一个实例的终端 cluster 全在同一组），组只作为 PART_PROXY 组存误差和包围体，PART_REF 在该组误差处切换，存储从第 1 层开始（同时解决待验证问题 12）；(2) 斑块的首次简化比例单独设（目标 1/8）；(3) coarse-layer 模式材质（苔藓、蕨类、pine_cover）在斑块里不做逐实例几何化的第 0 层，它们的中距离表示随 D5 在 M1-9 定：保留体素就用体素，否则在部件根误差到 1 像素的距离溶解进地面层。
 - 2026-11-24 OEGPACK 7 头部偏移 272、280 的 `reserved1[2]` 改为 `sdfSectionOffset` / `sdfSectionBytes`，给 GI P2 的网格 SDF 段（GI 工作线 2026-11-24 评审决定，实现设计 §3.1 已同步）。头部仍是 352 B，植被段（288 起）不动；M1-8 写包时按四段范围的规范形式校验，没有 SDF 时两个字段为 0。
+- 2026-11-24 M1-7 与 M1-8 合并为一个单元（用户确认）：M1-7 的验收要有 OEGPACK 7 包，写包在 M1-8。实现设计「粗层包」改写：首帧范围是 `[0, firstFrameEnd)`（原文的 `bootstrapPageOffset` 是页号表，不是页数据起点）；植被段放进元数据、紧跟 SDF 段；页数据顺序为 bootstrap 页 → 基础级图集 → 其余；PART_PROXY 不分页，记录只在植被段第 4 张表（§3.4 删掉"控制段"）；装配域 bootstrap 取最粗 3 级（架构设计的"2–3 级"统一为 3，"直接寻址偏移表"改为复用 bootstrap 页）；体素根簇和基础级图集只定规则，数据随 M3 / M4。
+- 2026-11-24 M1-7 + M1-8 的三项实现决定（用户授权代为决定）：(1) 装配域进控制段和查询段，布局不变，只放宽 V5 meshlet 头、PART_PROXY 组 0 cluster、装配域 `sourceTriangleCount = 0`（查询割按 I15 在运行时从组图取，不另建格式）；(2) M2-1 之前只有植被路径写 OEGPACK 7（实现设计 §5.1「实施偏离」），原流程仍出 OEGPACK 6，避免运行时读不了的 7 包混进示例资产；(3) "可加载"在 M2-1 之前定义为 C++ `ValidateOegPackV7File` 与 TS `openOegPackV7` 全部通过、两边的 `firstFrameEnd` 相同。部件改用 V5 cook（量化），步长按 §3.5 容差除以放置最大缩放。
+- 2026-11-24 M1-8 bootstrap 校验规则（用户确认，实现设计 §3.9）：原校验要求 bootstrap 组 = 细化 DAG 根组，与装配域取最粗 3 级必然冲突（第 2、3 级有父级）。装配域、斑块域改为"包含全部根组且向上封闭"，普通资产和部件资产保持"等于根组"；按资产标志区分，不看 `bootstrapLevels`；C++ 与 TS 同步，合成包 oracle 加两条反例（装配域 bootstrap 组的父组不是 bootstrap；普通资产非根组带 bootstrap）。
+- 2026-11-24 M1-8 植被包不写网格 SDF（用户确认）：`sdfSectionOffset / sdfSectionBytes` 为 0。核对 `83964040`：网格 SDF 从精确叶子割生成（"装配 SDF"指离线装配进程里的 SDF 计算，不是植被装配域），装配域和斑块域没有精确叶子，不能沿用；植被 SDF 由 GI 工作线在需要时补。
+- 2026-11-24 M1-7 + M1-8 写包的四项实现决定（用户授权代为决定，实现设计 §3.9 已同步）：(1) 地面接管的斑块域是 0 组 0 页资产，V5 读写包允许斑块域 `groupCount = 0`、`bootstrapPageCount = 0`，首帧靠 PART_REF 与部件自己的 bootstrap 页；其余资产仍要求 ≥ 1 个 bootstrap 页。理由：给它造假组会多占首帧字节且画面无贡献；性能/画质无损。(2) PART_PROXY 组不带 bootstrap（没有页），bootstrap 集合比较只看载荷组，cook 对 PART_PROXY 不置位，撤销 §3.9"cook 不改"。理由：否则页推导要处理 pageId = 0xffffffff，且语义上它不占首帧；无性能/画质影响。(3) 组包层级修补对 `PART_REF` 单独分支，不加 nodeBase。理由：它存部件实例序号，加偏移会让运行时展开到错误部件。(5) 一个包里的 V5 资产步长各不相同，recipe 哈希不同；头部 `recipeHash` 取步长归零的 V5 配方哈希，步长以顶点格式记录为准。理由：步长按放置缩放逐资产选，强行统一会让大缩放部件量化过粗或小部件浪费字节；无格式改动。(6) "只有 PART_PROXY 组"的装配域与 0 组斑块域同样允许 0 个 bootstrap 页（首帧由部件回答），PART_PROXY 组免于层级可达性检查（经 refine 边到达）。(4) `vegetation-assembly` 的部件 cook 改为 `CookGeometryAssetV5`，步长 = `ChoosePositionStepLog2V5(0.125 mm ÷ 放置最大缩放, 部件最大 |坐标|)`。理由：OEGPACK 7 只有量化格式，粗层误差 E_proxy 也须按量化后组误差算（含 δ），画质按 §3.5 容差保证。
+- 2026-11-24 M1-8 `WritePackV7` 的两项实现决定（用户授权代为决定，实现设计 §3.9 已同步）：(7) OEGPACK 7 几何块只用 raw / Zstd（codec 0 / 1），不用 mesh transport（codec 2）。理由：现有 mesh transport 编码按 44 B V4 meshlet 头解析页，V5 是 56 B 且位置已量化，直接套用会编错；Zstd 对量化后的 u16 流压缩率已足够。影响：几何块略大于 V4 的 codec 2（量级见性能基线，Pine 写包时记录），画质无影响；运行时只少一条解码路径。V5 专用 mesh transport 若有收益另立条目。(8) V4 与 V7 共用分块编码、块校验和 ProductIdentity（抽到 `OegPackBlocks.h`，V4 输出逐字节不变）；页块按页号流式写出，bootstrap 页号是前缀，所以 bootstrap 页块就是 `pageBlobOffset` 后的连续前缀，`firstFrameEnd` = 最后一个 bootstrap 页查询块的末尾（无 bootstrap 页时为 `pageBlobOffset`）。
+- 2026-11-24 M1-8 CLI 写包的实现决定（用户授权代为决定，实现设计 §3.9 已同步）：(9) `vegetation-assembly --pack <dir>` 把一个 job 写成一个 OEGPACK 7 包：资产顺序为 job 内全部部件（按部件号）、合并部件、各装配域（按装配、材质出现顺序，`SerializeAssemblyDomainV5(..., bootstrapLevels = 3)`）；植被段此时只填 AssemblyDomain 与 PartInstance 两表（Assembly / Impostor / Atlas 等随 M2 以后），其余表 count 0；装配域步长按装配放置缩放取 §3.5 容差。任一域不变式失败则不写包。理由：一个包闭合（PART_REF 指向的部件都在包内），首帧不跨包；只填已有数据的表，避免先写占位记录再迁移。影响：Pine 斑块样例（54 装配、47 部件）7.97 MB，首帧范围 3.24 MB（200 个 bootstrap 页）；画质无影响。oracle 的小型合成包用同一子命令配小 job 生成，反例在 JS 侧改字节并重算 packContentHash / productId。
+- 2026-11-24 M1-8 Pine 首帧超限的处理（用户授权代为决定，实现设计 §3.9 已同步）：(10) Pine 全量单包首帧范围 124.7 MiB，超出 64 MiB bootstrap 硬上限；bootstrap 页块只占 14.1 MiB，超出来自常驻元数据（植被段 56.8 MB，其中主体是 PartInstance 表；层级节点 50.1 MB）。不放宽上限；`vegetation-assembly --pack` 写出首帧超 64 MiB 的包时只在摘要里标 `firstFrameOverLimit`，不算可发布产物。M1-9 之前的整改方向：按空间 cell 切成多个闭合包（每包首帧独立受 64 MiB 约束），并把 PartInstance 表改为随 cell 页流式读取，不常驻首帧。理由：64 MiB 是启动一次范围读取与 CPU 元数据准入（`CookedAssetCredit` 64 MiB）的共同上限，放宽会直接拉长冷启动、挤占流式信用；切包不丢任何几何，画质无影响。影响：本轮全量包只作测量与校验，不进运行时；性能基线 2.14 记录了拆分前数字。
+- 2026-11-24 切包设计（用户授权代为决定，实现设计 §3.11 已同步）：(11) 一个物种包（全部部件、合并部件、树装配域）+ 每个非空 cell 一个 cell 包（斑块域）；共享部件只放物种包，不逐包复制。理由：复制会让总体积和每个 cell 的首帧都重复部件 bootstrap 页，冷启动更慢；共享只读一次。影响：多一张包导入表，画质无损。(12) 植被段目录 176 → 208 B，新增 `PartInstancePage`（每 1,024 条一页的哈希）与 `PackImport`（导入包 hash + 资产数）；PartInstance 表改放页数据区（bootstrap 页之后、首帧范围之外），按页校验、M2 按 cell 流式读取。理由：它是首帧超限的主体，且只在部件展开时需要。这是 OEGPACK 7 在 M2-1 前唯一一次追加。(13) 层级节点不下沉：切包后每包只剩本 cell 的斑块层级，常驻有界；下沉会让 GPU 遍历在 PART_REF 前等页。任一包首帧仍超 64 MiB 时 cook 报错。(14) D5 体素组随所在资产分页，不另设段。(15) M2 运行时按 cell 包准入 / 逐出（CellRecord 包围盒 + 绘制距离），PartInstance 页按 GPU 流式反馈的 cell 级请求读取；CPU 只做 cell 级工作。(16) 顺带修复：`assembly-stage-a.mjs` 生成的 job 原先不写 `plantScale`（cooker 默认 1），装配域和部件量化步长没有按植物最大缩放收紧；现在从 plants.bin 的放置变换取每个装配的最大列缩放写进 job 第 3 字段。
+- 2026-11-24 块 2a 格式同步的实现决定（用户授权代为决定，实现设计 §3.11 已同步）：(17) 规范目录布局里 PartInstance 表不占植被段空间（`layoutVegetationDirectory` 给出 offset 0、count 照填），由写包在页数据区落位后回填绝对偏移；目录解码对它只查 64 KiB 对齐，范围（`[firstFrameEnd, fileBytes)`）与逐页哈希归包级校验。`decodeVegetationSection` 另收 PartInstance blob 参数，count > 0 而缺 blob 即拒绝。`PartInstancePage` 必须按序铺满全表（第 i 页起始 = i × 1,024，末页可短），保留字段非 0 拒绝。资产序号空间按"导入包资产 → 本包资产"拼接：部件引用上限 = Σ 导入 `assetCount` + 本包资产数，"部件不能是装配域"只对落在本包的序号检查。理由：目录解码拿不到文件长度与首帧边界，把文件级规则放在包级一处做，C++ / TS 各一份；性能/画质无影响。
+- 2026-11-25 块 2b 写包 / 校验细则（用户授权代为决定，实现设计 §3.11 已同步，C++ 与 TS f87e7a03 逐条一致）：(18) 子表 3 / 11 / 12 归写包所有，调用方目录里写 `{0, 0, stride}`；写包追加 PartInstancePage / PackImport 到植被段末尾，PartInstance blob 起点正好是 `AlignUp(firstFrameEnd, 64 KiB)` 并回填子表 3；首帧 > 64 MiB 写包抛错、校验拒绝。(19) 首帧末到 blob 起点的对齐填充必须全 0。(20) 给出被导入包路径时：个数等于 PackImport 行数、核对 `packContentHash` 与 `assetCount`、被导入包自身无导入（深度 1）、导入包内的部件序号也不得是装配域 / 斑块域；不给时只查本包序号。理由：唯一规范布局让两侧字节一致、可复现；填充为 0 防止藏数据；性能/画质无影响。
+- 2026-11-25 块 2c CLI 切包（用户授权代为决定，实现设计 §3.11 已同步）：(21) `vegetation-assembly --pack <dir>` 写 `<dir>/species/`（全部部件、合并部件、树装配域，无导入）+ 每个非空 cell 一个 `<dir>/cell-<i>/`（只放该 cell 斑块域，导入物种包）；cell 包的域资产与 `partAsset` 按“导入资产 → 本包资产”拼接编号；写 cell 包时把物种包路径作为 `importPaths` 校验；任一包首帧 > 64 MiB 写包抛错、CLI 非零退出（取代决定 (10) 的 `firstFrameOverLimit` 标记）。(22) job 格式：`cell <i> <cx> <cz> <boundsMin xyz> <boundsMax xyz>`（按 CellRecord 序号、斑块之前）；`patch <name> <size> <plantScale> <cell>` 第 4 字段为 cell 序号，缺省进物种包；`assembly-stage-a.mjs --layout` 生成，`cells.mjs` 的布局 JSON 补写 cell 包围盒。(23) 清单 `vegetation-packs.json`（schema `eengine-vegetation-packs-v1`）：`file` 相对 `<dir>`、正斜杠；哈希小写十六进制；cell 条目加 `assetCount`（本包自有资产数）与 `domains`（核对用）；只列存在的 cell 包，按序号升序。理由：部件全局一份、cell 一次范围读；清单是准入与 Release 的唯一入口。影响：画质不变，体积多 KB 级包头。
+- 2026-11-25 块 2e oracle（用户授权代为决定，实现设计 §3.11 已同步）：(24) CLI `validate` 加 `--import <path>`（可重复，按 PackImport 顺序传给 `ValidateOegPackV7File`）；TS 读包对齐 C++ 写包：无 Assembly 记录的包允许裸域、域 `asset` 按拼接序号且须为本包资产、斑块 PartInstance `proxyGroup` 可为 INVALID；oracle 重算哈希覆盖子表 11 页哈希与含子表 12 的包内容哈希。oracle 现为物种包 + 2 cell 包正例、7 + 9 反例。
+- 2026-11-25 oracle 加固（用户授权代为决定，实现设计 §3.11 已同步）：(25) 首帧 64 MiB 检查两侧前移到块覆盖之前；TS 导入解析先于植被节序号检查；16 个反例均断言 C++/TS 拒绝信息命中目标规则；首帧超限反例只扩 fileBytes，结构更稳。
+- 2026-11-25 块 3 Pine 全量切包（用户授权代为决定，实现设计 §3.11 已同步）：(26) 无组 cell 包允许空顶点格式表。结果：物种包首帧 10.1 MiB、cell 包首帧最大 6.4 MiB，全部 ≤ 64 MiB，物种包无需再拆（性能基线 2.15）。
+- 2026-11-25 M1-9 D5 判定（用户授权代为决定，实现设计 §3.11 决定 (27) 已同步）：**去掉体素层**。Pine 切包产物 18,459 个顶层单位、8 个视角 CPU 代理割（`validation/labs/pine-forest/voxel-budget.mjs`）：最差视角砖数 6,395,886（判据 ≤ 50 万），三角形/砖比 0.15–0.74（判据 ≥ 4），两条都不满足。影响：M3 删除；体素标志恒 0，格式不升级；τ 往近推由 M4 标定；苔藓/蕨类/pine_cover 中距离在部件根误差到 1 像素处溶解进地面层（M5）。性能省掉体素光栅（代理最差约 9 ms+），画质中距离苔藓体积感变弱，由地面层与替身承接。代理未做遮挡与真实 SSE（需 GPU），砖数为上界。
+
+## M1 闭合核对（2026-11-25）
+
+| 步 | 完成标准 | 证据 |
+| --- | --- | --- |
+| M1-1 | V5 结构契约往返 | 51d826ea；VegetationFormatV5Test、契约测试在 test-node 门禁内 |
+| M1-2 | Pine 17 装配、1,824 株，放置逐位还原 | 51d826ea；assembly-manifest 校验 |
+| M1-3 | IoU ≥ 0.97，6 个 MASK 材质可降 | 3185cf56；性能基线 2.9 |
+| M1-4 | 单根 cluster、互斥不变量 oracle | 2fdc69bd；装配报告 rootClusters=1、invalidDomains 0 |
+| M1-5 | 无裂缝、几何字节降 20–30% | f4b91811；PositionQuantizationTest；plantScale 隔离见基线 2.15（8d638781） |
+| M1-6 | 斑块放置逐位一致、PlantRecord/CellRecord 解析 | 1bf1b45d；868,940 个放置精确还原 |
+| M1-4b | 不变量 oracle、全量字节与时间进基线 | ee7e9d8e；基线 2.13（25 s） |
+| M1-7 + M1-8 | 首帧范围 oracle、Pine 产出 OEGPACK 7 | b75f54d8…255f830e；切包 5619d1f5…22c0ff59，首帧 10.1 / 6.4 MiB ≤ 64 MiB，oracle 2 正 16 反 |
+| M1-9 | 按规则做出 D5 决定 | 决定 (27)，`validation/labs/pine-forest/voxel-budget.mjs`，本次提交 |
+
+## 遗留 / 待办（M1 收尾登记）
+
+- 未入库脚本：`.local/pine-vegetation/stage-a-m19/measure.mjs`（与 OEGPACK 7 oracle 重复，理由见基线 2.15）。
+- `.local` 产物：`pine-vegetation/layout-v3`（cells.mjs 输出）、`stage-a-m19`（现行 job + 装配报告）、`pack-v7-cells`（切包产物，layout-v3）、`scale1`（plantScale 隔离）；均可由入库工具重建，不入库。
+- 首帧超限反例：oracle 用合成小包覆盖「首帧 > 上限即拒」规则，未用真实 64 MiB 级包（成本过高）；M6 流式时补真实规模测试。
+- test-node 波动：`offline-catalog.test.mjs` 的 shared nodes / meshopt 用例在 env:native-cooker-temp 类（cooker 临时文件争用），已在已知清单，与植被无关。
+- `playground.glb` cook 报 bad allocation：独立老问题，与植被无关，另开问题处理。
+- D5 代理局限：无遮挡、无真实 SSE；M4 闭合时用 GPU 计数复核中距离三角形量。
 
 ## 待验证问题
 
-1. D5：体素层是否保留，M1-9 判定。
+1. ~~D5：体素层是否保留~~ → 去掉（决定 (27)）。
 2. 网格深度的误差（0.12R 薄壳内）对 SSR、AO、接触阴影的影响。
 3. VSM 替身阴影只画深度网格后，树冠内部多层透光的亮度损失。
 4. 本引擎上几何化对卡片的实际加速比（增长倍数已测，见性能基线 2.9；加速比在 M2 闭合测）。

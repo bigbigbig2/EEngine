@@ -84,8 +84,19 @@ export async function assemblyStageA(gltfPath, manifestDir, cardifyDir, coverage
     return id;
   };
 
+  // plantScale (job field 3): largest column scale of any plant placement of the assembly, so the
+  // cooker's quantization step (0.125 mm ÷ max placement scale, §3.5) holds in world space.
+  const plantRows = await readFile(join(manifestDir, manifest.plants.uri));
+  const plantScaleOf = new Map();
+  for (let i = 0; i < manifest.plants.count; ++i) {
+    const at = i * 96;
+    const index = plantRows.readUInt32LE(at);
+    let s = 0;
+    for (let c = 0; c < 3; ++c) s = Math.max(s, Math.hypot(...[0, 1, 2].map((r) => plantRows.readFloatLE(at + 32 + (c * 4 + r) * 4))));
+    plantScaleOf.set(index, Math.max(plantScaleOf.get(index) ?? 0, s));
+  }
   const assemblyLines = [];
-  for (const assembly of manifest.assemblies) {
+  for (const [assemblyIndex, assembly] of manifest.assemblies.entries()) {
     if (only && !only.has(assembly.name)) continue;
     const min = [Infinity, Infinity, Infinity], max = [-Infinity, -Infinity, -Infinity];
     const components = [];
@@ -95,12 +106,20 @@ export async function assemblyStageA(gltfPath, manifestDir, cardifyDir, coverage
       components.push(`c ${await partFor(part.mesh, part.primitive)} ${affine12(part.transform).map((v) => Math.fround(v)).join(" ")}`);
     }
     const size = Math.hypot(max[0] - min[0], max[1] - min[1], max[2] - min[2]);
-    assemblyLines.push(`assembly ${assembly.name} ${size}`, ...components, "end");
+    const plantScale = plantScaleOf.get(assemblyIndex) ?? 1;
+    assemblyLines.push(`assembly ${assembly.name} ${size} ${plantScale}`, ...components, "end");
   }
   if (layoutDir) {
     const layout = JSON.parse(await readFile(join(layoutDir, "vegetation-layout.json"), "utf8"));
     const instances = await readFile(join(layoutDir, "patch-instances.bin"));
     const patchAssemblies = new Map(layout.assemblies.filter((a) => a.kind === "patch").map((a) => [a.patch, a]));
+    // §3.11 cell packs: `cell <index> <cx> <cz> <boundsMin xyz> <boundsMax xyz>` records (CellRecord order);
+    // each patch line carries plantScale 1 and its cell index as 3rd / 4th fields.
+    const cellOf = new Map(layout.cells.map((c, i) => [c.grid.join(","), i]));
+    layout.cells.forEach((c, i) => {
+      if (!c.boundsMin) throw new Error("vegetation-layout.json lacks cell bounds; rerun cells.mjs");
+      assemblyLines.push(`cell ${i} ${c.grid[0]} ${c.grid[1]} ${[...c.boundsMin, ...c.boundsMax].join(" ")}`);
+    });
     for (const patch of layout.patches) {
       if (patch.index % patchEvery !== 0) continue;
       const a = patchAssemblies.get(patch.index);
@@ -112,7 +131,9 @@ export async function assemblyStageA(gltfPath, manifestDir, cardifyDir, coverage
         const m = Array.from({ length: 12 }, (_, k) => instances.readFloatLE(at + 8 + k * 4));
         for (const primitive of entry.primitives) components.push(`c ${await partFor(entry.mesh, primitive)} ${m.join(" ")}`);
       }
-      assemblyLines.push(`patch patch_${patch.index} ${size}`, ...components, "end");
+      const cell = cellOf.get(patch.cell);
+      if (cell === undefined) throw new Error(`patch ${patch.index} cell ${patch.cell} not in layout cells`);
+      assemblyLines.push(`patch patch_${patch.index} ${size} 1 ${cell}`, ...components, "end");
     }
   }
   const jobPath = join(outDir, "job.txt");

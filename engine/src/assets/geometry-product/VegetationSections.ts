@@ -16,8 +16,16 @@ export const VEGETATION_TABLE = Object.freeze({
   atlasPage: 7,
   groundTile: 8,
   skeleton: 9,
-  impostorDepthGrid: 10
+  impostorDepthGrid: 10,
+  partInstancePage: 11,
+  packImport: 12
 });
+/** PartInstance entries per integrity page (64 KiB of 64-byte records), §3.11. */
+export const PART_INSTANCES_PER_PAGE = 1024;
+/** PartInstance blob alignment in the page data region. */
+export const PART_INSTANCE_BLOB_ALIGNMENT = 65536;
+/** Hard limit on any vegetation pack's first frame. */
+export const VEGETATION_FIRST_FRAME_LIMIT_BYTES = 64 * 1024 * 1024;
 export type VegetationTableName = keyof typeof VEGETATION_TABLE;
 export const VEGETATION_TABLE_NAMES = Object.freeze(
   Object.keys(VEGETATION_TABLE) as VegetationTableName[]
@@ -33,7 +41,9 @@ export const VEGETATION_TABLE_STRIDE: Readonly<Record<VegetationTableName, numbe
   atlasPage: 16,
   groundTile: 16,
   skeleton: 64,
-  impostorDepthGrid: 352
+  impostorDepthGrid: 352,
+  partInstancePage: 32,
+  packImport: 48
 });
 export const VEGETATION_TABLE_COUNT = VEGETATION_TABLE_NAMES.length;
 export const VEGETATION_DIRECTORY_ENTRY_BYTES = 16;
@@ -105,6 +115,12 @@ export function decodeVegetationDirectory(view: DataView, sectionBytes: number):
     const offset = Number(offset64);
     if (count === 0) {
       requireZero(offset, `${name} offset of an empty table`);
+    } else if (name === "partInstance") {
+      // §3.11: absolute file offset into the page data region; the pack validator checks
+      // that the blob lies in [firstFrameEnd, fileBytes) and matches its page hashes.
+      if (offset % PART_INSTANCE_BLOB_ALIGNMENT !== 0) {
+        throw new RangeError("Vegetation partInstance blob is not 64 KiB aligned");
+      }
     } else {
       const end = offset + count * stride;
       if (offset < VEGETATION_DIRECTORY_BYTES || offset % VEGETATION_TABLE_ALIGNMENT !== 0 || end > sectionBytes) {
@@ -143,6 +159,11 @@ export function layoutVegetationDirectory(
     const stride = VEGETATION_TABLE_STRIDE[name];
     if (count === 0) {
       entries[name] = Object.freeze({ offset: 0, count: 0, stride });
+      continue;
+    }
+    if (name === "partInstance") {
+      // Lives in the page data region (§3.11); the pack writer patches the absolute offset.
+      entries[name] = Object.freeze({ offset: 0, count, stride });
       continue;
     }
     cursor = Math.ceil(cursor / VEGETATION_TABLE_ALIGNMENT) * VEGETATION_TABLE_ALIGNMENT;
@@ -449,9 +470,69 @@ export function depthGridCellIsEmpty(grid: ImpostorDepthGrid, x: number, y: numb
   return ((grid.emptyCellMask[cell >>> 5]! >>> (cell & 31)) & 1) !== 0;
 }
 
+// --- Pack split side tables (§3.11) ------------------------------------------
+
+export interface PartInstancePage {
+  /** First 16 bytes of SHA-256 over the page's PartInstance record bytes. */
+  readonly sha256Prefix: Uint8Array;
+  readonly firstEntry: number;
+  readonly entryCount: number;
+}
+
+export function decodePartInstancePage(view: DataView, at: number): PartInstancePage {
+  requireZero(view.getBigUint64(at + 24, true), "partInstancePage reserved");
+  return Object.freeze({
+    sha256Prefix: new Uint8Array(view.buffer.slice(view.byteOffset + at, view.byteOffset + at + 16)),
+    firstEntry: view.getUint32(at + 16, true),
+    entryCount: view.getUint32(at + 20, true)
+  });
+}
+
+export function encodePartInstancePage(view: DataView, at: number, page: PartInstancePage): void {
+  if (page.sha256Prefix.length !== 16) throw new RangeError("PartInstancePage hash prefix must be 16 bytes");
+  new Uint8Array(view.buffer, view.byteOffset + at, 16).set(page.sha256Prefix);
+  view.setUint32(at + 16, page.firstEntry, true);
+  view.setUint32(at + 20, page.entryCount, true);
+  view.setBigUint64(at + 24, 0n, true);
+}
+
+/** Pages tile the PartInstance table in order, 1,024 entries each, last page may be short. */
+export function validatePartInstancePages(pages: readonly PartInstancePage[], partInstanceCount: number): void {
+  const expected = Math.ceil(partInstanceCount / PART_INSTANCES_PER_PAGE);
+  if (pages.length !== expected) throw new RangeError("Vegetation partInstancePage count does not cover the table");
+  pages.forEach((page, i) => {
+    const first = i * PART_INSTANCES_PER_PAGE;
+    const count = Math.min(PART_INSTANCES_PER_PAGE, partInstanceCount - first);
+    if (page.firstEntry !== first || page.entryCount !== count) {
+      throw new RangeError("Vegetation partInstancePage range is not canonical");
+    }
+  });
+}
+
+export interface PackImport {
+  readonly packContentHash: Uint8Array;
+  readonly assetCount: number;
+}
+
+export function decodePackImport(view: DataView, at: number): PackImport {
+  for (let i = 0; i < 3; ++i) requireZero(view.getUint32(at + 36 + i * 4, true), "packImport reserved");
+  return Object.freeze({
+    packContentHash: new Uint8Array(view.buffer.slice(view.byteOffset + at, view.byteOffset + at + 32)),
+    assetCount: view.getUint32(at + 32, true)
+  });
+}
+
+export function encodePackImport(view: DataView, at: number, entry: PackImport): void {
+  if (entry.packContentHash.length !== 32) throw new RangeError("PackImport hash must be 32 bytes");
+  new Uint8Array(view.buffer, view.byteOffset + at, 48).fill(0).set(entry.packContentHash);
+  view.setUint32(at + 32, entry.assetCount, true);
+}
+
 // --- Whole section ----------------------------------------------------------
 
 export interface VegetationSection {
+  readonly partInstancePages: readonly PartInstancePage[];
+  readonly packImports: readonly PackImport[];
   readonly directory: VegetationDirectory;
   readonly assetToAssembly: Uint32Array;
   readonly assemblies: readonly AssemblyRecord[];
@@ -484,9 +565,25 @@ function decodeTable<T>(
  * Decodes the whole section and checks every cross-table reference, so a writer bug
  * is reported at load instead of surfacing as a GPU fault.
  */
-export function decodeVegetationSection(bytes: Uint8Array, limits: VegetationSectionLimits): VegetationSection {
+export function decodeVegetationSection(
+  bytes: Uint8Array,
+  limits: VegetationSectionLimits,
+  /** §3.11: the PartInstance blob read from the page data region (count × 64 B). */
+  partInstanceBlob?: Uint8Array
+): VegetationSection {
   const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
   const directory = decodeVegetationDirectory(view, bytes.byteLength);
+  const partEntry = directory.partInstance;
+  const partBytes = partEntry.count * partEntry.stride;
+  if (partEntry.count !== 0 && (partInstanceBlob === undefined || partInstanceBlob.byteLength !== partBytes)) {
+    throw new RangeError("Vegetation partInstance blob is missing or has the wrong size");
+  }
+  const partView = partInstanceBlob
+    ? new DataView(partInstanceBlob.buffer, partInstanceBlob.byteOffset, partInstanceBlob.byteLength)
+    : view;
+  const pages = decodeTable(view, directory.partInstancePage, decodePartInstancePage);
+  validatePartInstancePages(pages, partEntry.count);
+  const imports = decodeTable(view, directory.packImport, decodePackImport);
   const u32Table = (entry: VegetationTableEntry): Uint32Array =>
     Uint32Array.from({ length: entry.count }, (_, i) => view.getUint32(entry.offset + i * 4, true));
   const section: VegetationSection = Object.freeze({
@@ -494,13 +591,17 @@ export function decodeVegetationSection(bytes: Uint8Array, limits: VegetationSec
     assetToAssembly: u32Table(directory.assetToAssembly),
     assemblies: decodeTable(view, directory.assembly, decodeAssemblyRecord),
     domains: decodeTable(view, directory.assemblyDomain, decodeAssemblyDomain),
-    partInstances: decodeTable(view, directory.partInstance, decodePartInstance),
+    partInstances: Object.freeze(
+      Array.from({ length: partEntry.count }, (_, i) => decodePartInstance(partView, (partInstanceBlob ? 0 : partEntry.offset) + i * partEntry.stride))
+    ),
     partProxies: decodeTable(view, directory.partProxy, decodePartProxyRecord),
     impostors: decodeTable(view, directory.impostorDescriptor, decodeImpostorDescriptor),
     frameLocations: u32Table(directory.frameLocation),
     atlasPages: decodeTable(view, directory.atlasPage, decodeAtlasPage),
     groundTiles: decodeTable(view, directory.groundTile, decodeGroundTile),
-    depthGrids: decodeTable(view, directory.impostorDepthGrid, decodeImpostorDepthGrid)
+    depthGrids: decodeTable(view, directory.impostorDepthGrid, decodeImpostorDepthGrid),
+    partInstancePages: pages,
+    packImports: imports
   });
   validateVegetationReferences(section, limits);
   return section;
@@ -536,19 +637,28 @@ export function validateVegetationReferences(section: VegetationSection, limits:
       check(assetToAssembly[domains[d]!.asset] === index, "domain asset does not map back to its assembly");
     }
   });
-  check(nextDomain === domains.length, "every domain belongs to exactly one assembly");
+  // Decision 24: a pack without Assembly records (current cooker output, e.g. cell packs holding only
+  // patch domains) carries bare domains; C++ ValidateOegPackV7File accepts that, so TS does too.
+  check(assemblies.length === 0 || nextDomain === domains.length, "every domain belongs to exactly one assembly");
+  // §3.11 asset ordinal space: imported packs' assets (import order), then this pack's assets.
+  const importedAssets = section.packImports.reduce((sum, entry) => sum + entry.assetCount, 0);
+  const localOf = (asset: number): number => asset - importedAssets;
   let nextPart = 0;
   for (const domain of domains) {
-    check(domain.asset < limits.assetCount && domain.material < limits.materialCount, "domain asset or material out of range");
+    // Domain assets are ordinals too (§3.11, decision 24): they must name one of this pack's own assets.
+    const ownDomain = localOf(domain.asset);
+    check(ownDomain >= 0 && ownDomain < limits.assetCount && domain.material < limits.materialCount, "domain asset or material out of range");
     check(domain.firstPartInstance === nextPart, "domain part instances must be contiguous");
     check(domain.partInstanceCount <= 65536, "domain exceeds the PART_REF ordinal limit");
     nextPart += domain.partInstanceCount;
   }
   check(nextPart === partInstances.length, "every part instance belongs to exactly one domain");
   for (const part of partInstances) {
-    check(part.partAsset < limits.assetCount, "part asset out of range");
-    check(assetToAssembly.length === 0 || assetToAssembly[part.partAsset] === VEGETATION_INVALID_ID, "a part asset cannot be an assembly domain");
-    check(part.proxyGroup < limits.groupCount, "part proxy group out of range");
+    check(part.partAsset < importedAssets + limits.assetCount, "part asset out of range");
+    const local = localOf(part.partAsset);
+    check(local < 0 || assetToAssembly.length === 0 || assetToAssembly[local] === VEGETATION_INVALID_ID, "a part asset cannot be an assembly domain");
+    // Decision 24: patch instances carry no PART_PROXY group (INVALID), as the C++ writer emits.
+    check(part.proxyGroup === VEGETATION_INVALID_ID || part.proxyGroup < limits.groupCount, "part proxy group out of range");
   }
   for (const proxy of partProxies) {
     check(proxy.group < limits.groupCount && proxy.domainAsset < limits.assetCount, "proxy group or asset out of range");

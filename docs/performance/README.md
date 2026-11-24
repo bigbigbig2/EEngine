@@ -672,7 +672,52 @@ V4 的数字不能用：不写反馈时页面得不到使用标记，截图清�
 - 树的存储粗层与 M1-4（2.10）基本一致（3,321,167 → 3,323,093）；省下的是原来作为拷贝存储的第 0 层 336 万三角形。
 - 粗层的写包字节在 M1-8 组序列化后计入（报告还没有字节字段），这里不做估算。
 
-## 2.14 体积云视图网格与时域（2026-11-24，RTX 2060 级 Turing，Chrome Headless，输出 1920×1080 / 内部 1344×756，sky-clouds「晴空积云」，`cloud-quality.mjs --fov 0`，取样框 768×432 落在云上，云像素约 0.39）
+## 2.14 OEGPACK 7 写包（M1-7 + M1-8，2026-11-24，Pine 全量，离线 CPU 12 线程）
+
+条件：`vegetation-assembly .local/pine-vegetation/coarse-m14b-full/job.txt <out> --threads 12 --pack <dir>`（阶段 A 全量 17 个装配 + 2,152 个斑块，阶段 C 只做写包，尚无烘焙数据）。产物 `.local/pine-vegetation/pack-v7-full/`（未提交）。C++ `validate` 与 TS `openOegPackV7({ verifyPages: true })` 都通过，两边 `firstFrameEnd` 一致。
+
+| 项 | 数值 |
+| --- | --- |
+| 总包字节 | 279,717,617（266.8 MiB）；10,521 个资产、22,118 组、8,788 页、1,043,450 个层级节点 |
+| 首帧范围 `[0, firstFrameEnd)` | **130,758,444（124.7 MiB），超出 64 MiB bootstrap 硬上限** |
+| 其中元数据 `[0, pageBlobOffset)` | 116,022,528（110.6 MiB）：植被段 56,820,400（AssemblyDomain + PartInstance）、层级节点 50,085,600、查询段 2,615,176、block 目录 3,324,848 |
+| 其中 bootstrap 页块（几何 + 查询） | 14,735,916（14.1 MiB，6,799 页）——粗层写包字节，在上限内 |
+| 几何块 | 全部 Zstd（codec 1）；解码 197,458,080 → 编码 138,328,285（70.1%） |
+| 耗时 | cook + 写包 44.9 s（cooker 自报 30.7 s）；C++ validate 3.5 s；TS 打开 + 全页校验 2.9 s |
+
+超限原因与处理见植被工作线决策记录 2026-11-24 (10)：超出部分来自常驻元数据，不是 bootstrap 页；不放宽上限。相对 V4 codec 2（mesh transport）的体积差未测：同一几何没有 V4 包（装配域只能写 V5），只给出 Zstd 相对 raw 的 70.1%。
+
+## 2.15 OEGPACK 7 切包（M1-9 前，2026-11-25，Pine 全量，离线 CPU 12 线程）
+
+条件：`cells.mjs` 重出 `layout-v3`（带 cell bounds）→ `assembly-stage-a.mjs --layout layout-v3`（17 个装配 + 2,152 个斑块，每个装配带 plantScale 0.60–1.20）→ `vegetation-assembly job.txt <out> --threads 12 --pack .local/pine-vegetation/pack-v7-cells`（未提交）。物种包 C++ `validate` 与 TS `openOegPackV7({ verifyPages: true })` 通过；24 个 cell 包两边均带物种包导入校验通过。
+
+| 项 | 数值 |
+| --- | --- |
+| 物种包 | 143,882,175 B；首帧 **10,613,462（10.1 MiB）**；元数据 4,979,456；bootstrap 420 页 |
+| cell 包（24 个） | 合计 137,227,554 B；首帧最大 **6,729,837（6.4 MiB，cell-54）**、中位 1.9 MB、最小 1,792（cell-53）；bootstrap 合计 6,395 页 |
+| 全部包合计 | 281,109,729 B（268.1 MiB）；单包全量 2.14 节为 279,717,617 |
+| PartInstance | 885,238 条 × 64 B = 56,655,232 B（54.0 MiB），878 页；已全部移出首帧 |
+| 耗时 | cook + 写包 44.5 s（cooker 自报 26.4 s）；C++ validate 25 包合计 5.8 s；TS 打开 + 全页校验合计 7.1 s |
+| 首帧上限 | 全部包 ≤ 64 MiB；最大首帧从 124.7 MiB 降到 10.1 MiB（物种包），无需再拆 |
+
+plantScale 修正：位置量化步长按 `1.25e-4 / plantScale` 选，Pine 装配 plantScale ≈1.2（步长细 1 档内）、树苗 ≈0.6（粗 1 档内）；修正前后总字节 279.7 → 281.1 MB（+0.5%，同时含 layout-v3 重出），cell 28 / 53 / 60 只含 0 组斑块，无顶点格式表（决定 26）。
+
+plantScale 隔离（2026-11-25）：同一 layout-v3 job，仅把 17 个装配的 plantScale 改为 1 重跑（`.local/pine-vegetation/scale1/`，不入库），其余不变：
+
+| 项 | plantScale 0.60–1.20（现行） | plantScale = 1 | 差 |
+| --- | --- | --- | --- |
+| 位置量化步长 | 1.25e-4 / plantScale：Pine ≈1.04e-4、树苗 ≈2.08e-4 | 全部 1.25e-4 | 世界空间误差恒 ≤ 0.125 mm |
+| 物种包（几何所在） | 143,882,175 B | 143,293,653 B | +588,522 B（+0.41%） |
+| 物种包首帧 | 10,613,462 B | 10,606,534 B | +6,928 B（+0.07%） |
+| bootstrap 页 | 404 | 404 | 0 |
+| cell 包合计 / 首帧最大 | 137,227,554 / 6,729,837 | 相同 | 0（斑块本就按 plantScale 1） |
+| 全部包合计 | 281,109,729 B | 280,521,207 B | +0.21% |
+
+结论：2.14→2.15 的 +1.39 MB 中 plantScale 只占 0.59 MB，其余来自 layout-v3 重出与切包结构；代价可忽略，保留修正。
+
+统计脚本 `.local/pine-vegetation/stage-a-m19/measure.mjs`（36 行）不入库：它只是对硬编码目录逐包跑 C++ `validate` 与 TS `openOegPackV7` 并打印字节/耗时，校验部分已由 OEGPACK 7 oracle（物种包 + cell 包与反例）常驻覆盖，字节统计可直接取 cooker `--pack` 摘要 JSON；入库只会多一份依赖 `.test-dist` 与本地路径的重复工具。
+
+## 2.16 体积云视图网格与时域（2026-11-24，RTX 2060 级 Turing，Chrome Headless，输出 1920×1080 / 内部 1344×756，sky-clouds「晴空积云」，`cloud-quality.mjs --fov 0`，取样框 768×432 落在云上，云像素约 0.39）
 
 1px 细节 = 首帧亮度减 1 px box 模糊的 RMS（云掩码内）；条纹 = 每行垂直二阶差分均值的绝对值（随机噪声抵消，只留整行条纹）。GPU 为 `Cloud/initial integration` + `Cloud/reconstruction` 均值。代码为工作树（`4eb771d7` 之上 + 本次云默认改动，未提交）。
 

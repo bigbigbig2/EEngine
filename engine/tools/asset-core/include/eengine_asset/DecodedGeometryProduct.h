@@ -95,6 +95,30 @@ DecodedGeometryProductV1 AssembleDecodedGeometryProductV1(
     std::vector<CookedAssetV4> cooked);
 
 /**
+ * Geometry ABI V5 (OEGPACK 7) product: same packing core as V1 with 56-byte meshlet headers,
+ * V5 vertex formats and the §3.9 relaxations — PART_PROXY groups (pageId 0xffffffff, payload 0)
+ * are never paged and never bootstrap; assembly / scatter-patch domains without payload groups
+ * may have 0 groups and 0 bootstrap pages; PART_REF nodes keep their part-instance ordinal.
+ * The V4 path is untouched (byte-identical output).
+ */
+struct DecodedGeometryProductV5 {
+    std::vector<std::uint8_t> controlIndex;
+    std::vector<std::uint8_t> queryIndex;
+    std::vector<std::vector<std::uint8_t>> queryPages;
+    std::vector<GeometryAssetRecordV5> assets;
+    std::vector<std::uint32_t> roots;
+    std::vector<GeometryHierarchyNodeV5> hierarchy;
+    std::vector<GeometryGroupDirectoryV5> groups;
+    std::vector<VertexFormatRecordV5> formats;
+    std::vector<std::uint32_t> bootstrapPages;
+    std::vector<DecodedGeometryPageV1> pages;
+};
+
+/** `recipeHash` is the product recipe hash (V5 recipe with positionStepLog2 = 0, §3.9). */
+DecodedGeometryProductV5 PackDecodedGeometryProductV5(
+    std::vector<CookedAssetV5> cooked, const Hash256& recipeHash);
+
+/**
  * Descriptor-stage assembly: identical page packing and identity rollup as
  * `AssembleDecodedGeometryProductV1`, but no page payload buffer is allocated.
  *
