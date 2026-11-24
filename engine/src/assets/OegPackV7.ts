@@ -10,6 +10,7 @@
 import { readAssetBlock, decodeAssetBlock, type AssetBlock } from "./AssetBlocks.js";
 import { GEOMETRY_LAYOUT_V5 } from "./GeometryLayoutV5.generated.js";
 import type { RangeReadablePackV6 } from "./OegPackV6.js";
+import { decodeVegetationSection, type PackImport, type VegetationSection } from "./geometry-product/VegetationSections.js";
 
 const MAGIC = [79, 69, 71, 80, 65, 67, 75, 0];
 const HEADER_BYTES = 352;
@@ -19,7 +20,11 @@ const HIERARCHY_STRIDE = 48;
 const GROUP_STRIDE = 16;
 const PAGE_STRIDE = 32;
 const FORMAT_STRIDE = 16;
-const VEGETATION_TABLE_STRIDES = [4, 64, 16, 64, 16, 64, 4, 16, 16, 64, 352] as const;
+const VEGETATION_TABLE_STRIDES = [4, 64, 16, 64, 16, 64, 4, 16, 16, 64, 352, 32, 48] as const;
+const PART_INSTANCE_TABLE = 3;
+const PART_INSTANCE_STRIDE = 64;
+const PART_INSTANCE_ALIGNMENT = 65536n;
+const FIRST_FRAME_LIMIT = 64n * 1024n * 1024n;
 const VEGETATION_DIRECTORY_BYTES = VEGETATION_TABLE_STRIDES.length * 16;
 const GROUP_BOOTSTRAP = GEOMETRY_LAYOUT_V5.groupFlags.bootstrap;
 const GROUP_PART_PROXY = GEOMETRY_LAYOUT_V5.groupFlags.partProxy;
@@ -79,12 +84,27 @@ export interface OegPackV7 {
   readonly pages: readonly OegPackV7Page[];
   readonly bootstrapPageIds: Uint32Array;
   readonly metadata: Uint8Array;
+  /** Header packContentHash (bytes 176..208), the identity a PackImport entry names. */
+  readonly packContentHash: Uint8Array;
+  /** Decoded vegetation section (PartInstance blob included), or undefined when the pack has none. */
+  readonly vegetation: VegetationSection | undefined;
+  /** Number of PackImport entries (0 for a species pack). */
+  readonly importCount: number;
 }
+
+/** An imported pack, given either as an already opened pack or as a range source to open (§3.11). */
+export type OegPackV7ImportSource = OegPackV7 | RangeReadablePackV6;
 
 export interface OegPackV7OpenOptions {
   readonly signal?: AbortSignal;
   /** Decode every block and check page / group summaries (CLI `validate` without --metadata-only). */
   readonly verifyPages?: boolean;
+  /**
+   * §3.11 imported packs, in PackImport order. When given, every import is checked (hash, asset
+   * count, import depth 1) and imported part ordinals are checked against the imported assets.
+   * When omitted, only the local-ordinal rules run (a cell pack can be validated on its own).
+   */
+  readonly imports?: readonly OegPackV7ImportSource[];
 }
 
 const fail = (message: string): never => {
@@ -149,6 +169,12 @@ export async function openOegPackV7(source: RangeReadablePackV6, options: OegPac
     const at = Number(vegOffset);
     for (let t = 0; t < VEGETATION_TABLE_STRIDES.length; t++) {
       const offset = view.getBigUint64(at + t * 16, true), count = w(at + t * 16 + 8), stride = w(at + t * 16 + 12);
+      if (t === PART_INSTANCE_TABLE) {
+        // §3.11 / decision (17): absolute file offset into the page data region, checked after the page walk.
+        if (stride !== PART_INSTANCE_STRIDE || (count !== 0 && offset % PART_INSTANCE_ALIGNMENT !== 0n))
+          fail("vegetation partInstance table range is invalid");
+        continue;
+      }
       if (stride !== VEGETATION_TABLE_STRIDES[t] || (count !== 0 && (offset < BigInt(VEGETATION_DIRECTORY_BYTES) ||
         offset % 16n !== 0n || offset > vegBytes || BigInt(count) * BigInt(stride) > vegBytes - offset)))
         fail("vegetation table range is invalid");
@@ -253,7 +279,27 @@ export async function openOegPackV7(source: RangeReadablePackV6, options: OegPac
 
   let cursor = pageBlobOffset, firstFrameEnd = pageBlobOffset;
   const pages: OegPackV7Page[] = [];
+  // §3.11 page data order: bootstrap pages → PartInstance blob (64 KiB aligned) → non-bootstrap pages.
+  const partDirAt = Number(vegOffset) + PART_INSTANCE_TABLE * 16;
+  const partCount = vegBytes !== 0n ? w(partDirAt + 8) : 0;
+  const partOffset = vegBytes !== 0n ? view.getBigUint64(partDirAt, true) : 0n;
+  const partBytes = BigInt(partCount) * BigInt(PART_INSTANCE_STRIDE);
+  let partBlob: Uint8Array | undefined;
+  const placePartBlob = async () => {
+    if (partCount === 0) return;
+    const canonical = (firstFrameEnd + PART_INSTANCE_ALIGNMENT - 1n) & ~(PART_INSTANCE_ALIGNMENT - 1n);
+    if (partOffset !== canonical || partOffset < firstFrameEnd || partBytes > fileBytes - partOffset)
+      fail("PartInstance blob is not at the canonical 64 KiB-aligned position in [firstFrameEnd, fileBytes)");
+    if (partOffset > cursor) {
+      const gap = new Uint8Array(await source.read(cursor, Number(partOffset - cursor), options.signal));
+      if (gap.some((v) => v !== 0)) fail("PartInstance blob alignment padding is not zero");
+    }
+    partBlob = new Uint8Array(await source.read(partOffset, Number(partBytes), options.signal));
+    if (partBlob.byteLength !== Number(partBytes)) fail("PartInstance blob is truncated");
+    cursor = partOffset + partBytes;
+  };
   for (let p = 0; p < pageCount; p++) {
+    if (p === bootstrapPrefix) await placePartBlob();
     const page = pageRecords[p]!;
     if ((page.flags & ~GROUP_BOOTSTRAP) !== 0 || page.decodedBytes === 0 || page.decodedBytes > 262144 || page.firstGroup >= groupCount || page.groupCount === 0)
       fail("Invalid geometry page record");
@@ -275,7 +321,42 @@ export async function openOegPackV7(source: RangeReadablePackV6, options: OegPac
     if (geometry.decodedBytes !== page.decodedBytes) fail("Geometry block differs from authenticated page prefix");
     pages.push({ ...page, geometry, query });
   }
+  if (bootstrapPrefix === pageCount) await placePartBlob();
   if (cursor !== fileBytes) fail("pack has trailing or unindexed page bytes");
+  if (firstFrameEnd > FIRST_FRAME_LIMIT) fail("first-frame range exceeds the 64 MiB bootstrap limit");
+  const packContentHash = metadata.slice(176, 208);
+  let vegetation: VegetationSection | undefined;
+  if (vegBytes !== 0n) {
+    try {
+      vegetation = decodeVegetationSection(metadata.subarray(Number(vegOffset), Number(vegOffset + vegBytes)), {
+        assetCount, materialCount: 0xffffffff, groupCount, atlasBlobBytes: u64(312)
+      }, partBlob);
+    } catch (error) {
+      throw new OegPackV7Error((error as Error).message);
+    }
+    for (const page of vegetation.partInstancePages) {
+      const bytes = partBlob!.subarray(page.firstEntry * PART_INSTANCE_STRIDE, (page.firstEntry + page.entryCount) * PART_INSTANCE_STRIDE);
+      if (!equalBytes((await sha256(bytes)).subarray(0, 16), page.sha256Prefix)) fail("PartInstance page hash mismatch");
+    }
+    const imported = await resolveImports(vegetation.packImports, options);
+    const importedAssets = vegetation.packImports.reduce((sum, entry) => sum + entry.assetCount, 0);
+    for (const part of vegetation.partInstances) {
+      if (part.partAsset >= importedAssets + assetCount) fail("PART_REF part asset is outside the import + local ordinal space");
+      let local = part.partAsset - importedAssets;
+      if (local >= 0) {
+        if ((assets[local]!.flags & ASSET_DOMAIN) !== 0) fail("PART_REF part asset is an assembly / patch domain");
+      } else if (imported) {
+        local = part.partAsset;
+        for (const pack of imported) {
+          if (local < pack.assets.length) {
+            if ((pack.assets[local]!.flags & ASSET_DOMAIN) !== 0) fail("PART_REF part asset is an imported assembly / patch domain");
+            break;
+          }
+          local -= pack.assets.length;
+        }
+      }
+    }
+  }
   if (options.verifyPages) {
     const present = new Uint8Array(groupCount);
     for (let p = 0; p < pageCount; p++) {
@@ -347,8 +428,29 @@ export async function openOegPackV7(source: RangeReadablePackV6, options: OegPac
   return Object.freeze({
     fileBytes, pageBlobOffset, firstFrameEnd, bootstrapPageCount: bootstrapPrefix,
     vegetationSectionOffset: vegOffset, vegetationSectionBytes: vegBytes,
-    assets, groups, pages, bootstrapPageIds: bootstrap, metadata
+    assets, groups, pages, bootstrapPageIds: bootstrap, metadata,
+    packContentHash, vegetation, importCount: vegetation?.packImports.length ?? 0
   });
+}
+
+function isOpenedPack(source: OegPackV7ImportSource): source is OegPackV7 {
+  return (source as OegPackV7).packContentHash instanceof Uint8Array && Array.isArray((source as OegPackV7).assets);
+}
+
+/** Depth 1, no cycles: an imported pack must itself import nothing (§3.11 closure rule). */
+async function resolveImports(entries: readonly PackImport[], options: OegPackV7OpenOptions): Promise<readonly OegPackV7[] | undefined> {
+  if (options.imports === undefined) return undefined;
+  if (options.imports.length !== entries.length) fail("imported pack list does not match the PackImport table");
+  const packs: OegPackV7[] = [];
+  for (let i = 0; i < entries.length; i++) {
+    const given = options.imports[i]!;
+    const pack = isOpenedPack(given) ? given : await openOegPackV7(given, { signal: options.signal });
+    if (!equalBytes(pack.packContentHash, entries[i]!.packContentHash)) fail("imported pack content hash mismatch");
+    if (pack.assets.length !== entries[i]!.assetCount) fail("imported pack asset count mismatch");
+    if (pack.importCount !== 0) fail("imported pack has its own imports (import depth must be 1)");
+    packs.push(pack);
+  }
+  return packs;
 }
 
 function validateQueryIndex(
