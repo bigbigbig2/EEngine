@@ -1,6 +1,6 @@
 ---
 id: workstreams/gi-w7
-state: current
+state: history
 verifies:
   files:
     - docs/workstreams/gi-w7-log.md
@@ -16,7 +16,9 @@ verifies:
 
 # GI W7：相机运动时的屏幕 probe 稳定性
 
-接手先读本页的「状态」。逐步过程记在[施工日志](gi-w7-log.md)，实测数字在[性能基线](../performance/README.md)「W7」，测试节奏以 [VALIDATION](../VALIDATION.md) 为准。上一条工作线是 [GI W6](gi-w6.md)，本线接手它交接清单的第 2 项（闪烁 / CV）。
+> 已停止（2026-11-23），只作历史记录。当前执行依据见 [GI 改造方案](../../design/eengine-gi-rework-2026-11.md) 和 [GI 改造工作线](../../workstreams/gi-rework.md)。
+
+接手先读本页的「状态」。逐步过程记在[施工日志](gi-w7-log.md)，实测数字在[性能基线](../../performance/README.md)「W7」，测试节奏以 [VALIDATION](../../VALIDATION.md) 为准。上一条工作线是 [GI W6](gi-w6.md)，本线接手它交接清单的第 2 项（闪烁 / CV）。
 
 ## 状态（2026-11-22）
 

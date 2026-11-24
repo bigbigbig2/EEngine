@@ -141,7 +141,7 @@ cancellation. Artifacts/failures remain under `.local/validation/sponza-*`.
 
 The following retained observations describe the retired implementation. They do
 not validate the current GI. Current results and unresolved costs are in
-[the GI W6 workstream](../../../docs/workstreams/gi-w6.md) and [performance baseline](../../../docs/performance/README.md).
+[the GI W6 workstream](../../../docs/history/workstreams/gi-w6.md) and [performance baseline](../../../docs/performance/README.md).
 
 - Download lock: 75 files (71 model dependencies + 4 notices), all SHA256 checked.
   Current package closure validated: 69 products / 1194 files / 51355199 B.

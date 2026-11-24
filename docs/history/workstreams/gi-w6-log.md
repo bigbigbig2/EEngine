@@ -1,6 +1,6 @@
 ---
 id: workstreams/gi-w6-log
-state: current
+state: history
 verifies:
   files:
     - docs/workstreams/gi-w6.md
@@ -12,7 +12,7 @@ verifies:
 
 # GI W6 施工日志
 
-只追加。每完成一步（或一次有结论的实验）写一节，不超过 10 行：做了什么、实测数字、和验收对比、遗留问题。当前进度和下一步看 [GI W6](gi-w6.md) 的「状态」。W6 定稿前的实测（效果测试首轮、第一阶段、方案验证）在[最终收敛执行记录](../history/implementation/eengine-final-convergence-execution-2026-11.md) §17–§19。
+只追加。每完成一步（或一次有结论的实验）写一节，不超过 10 行：做了什么、实测数字、和验收对比、遗留问题。当前进度和下一步看 [GI W6](gi-w6.md) 的「状态」。W6 定稿前的实测（效果测试首轮、第一阶段、方案验证）在[最终收敛执行记录](../implementation/eengine-final-convergence-execution-2026-11.md) §17–§19。
 
 ## S0：屏幕 trace 耗时构成（2026-11-20 18:24，按设计 §5 S0）
 
@@ -68,7 +68,7 @@ S0 的耗时扫描开关 `--gi-trace-sweep`（`architecture-reconstruction/run.m
 - 加一个临时诊断分支 mode 3（命中后退回 1.5 个体素并入世界追踪）后，**mode 0 的语义没变**，trace 却从 3.80–3.89 降到 1.65–1.67 ms（快、慢两种写法各复现两次）。四次运行的射线去向一致（屏幕命中约 9%、世界体素约 88%、天空约 2.5%），其他 pass 差异 ≤ 0.03 ms，`0:200` 两版都是 0.65 ms。
 - 结论：差异来自 trace 这个超大 kernel 的编译结果，不是算法成本。S0 的"屏幕段 1.7 ms、串行多 1.3 ms"和"0.3 m 也要 2.5 ms"作废，S3 改为拆分 kernel（见 [GI W6](gi-w6.md)「S3 拆分 trace kernel」）。
 - mode 3 只能用于诊断：它的射线去向和 `0:200` 完全一样，等于不走屏幕段。代码已撤回，备份在 `.local/audit/gi_screen.mode3.ts`。
-- 流程教训：这一轮多次"改一点跑一次"，用计时结果推导设计，测试节奏随之改为"模块检查 + 两次闭合"（见 [VALIDATION](../VALIDATION.md)）。
+- 流程教训：这一轮多次"改一点跑一次"，用计时结果推导设计，测试节奏随之改为"模块检查 + 两次闭合"（见 [VALIDATION](../../VALIDATION.md)）。
 
 ## S3：拆分 trace kernel（2026-11-20 22:40）
 

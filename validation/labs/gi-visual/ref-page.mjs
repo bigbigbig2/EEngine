@@ -4,7 +4,7 @@
 // reference can test transport only: occlusion, bounces and albedo.
 import { giWorldEnvironmentWgsl, GI_WORLD_LIGHTING_BINDINGS as W } from "../../../engine/src/shaders/gi_world_lighting.ts";
 import { GI_WORLD_STORE_ABI as STORE } from "../../../engine/src/render/gi/v3/GiV3Abi.ts";
-import { GI_SCREEN_ABI } from "../../../engine/src/shaders/gi_screen.ts";
+import { GI_SCREEN_ABI, GI_SCREEN_RAY_CLASS } from "../../../engine/src/shaders/gi_screen.ts";
 const RAYS = GI_SCREEN_ABI.raysPerProbe, AXIS = GI_SCREEN_ABI.raysPerAxis;
 
 async function readBuffer(device, buffer, size = buffer.size) {
@@ -283,7 +283,7 @@ fn sky(@builtin(global_invocation_id) id: vec3u) {
     return [0, 1, 2].map((i) => c0[i] * lx + c1[i] * ly + n[i] * lz);
   };
   const lum3 = (x, y, z) => 0.2126 * x + 0.7152 * y + 0.0722 * z;
-  const CLASS = { 1: "screenVoxel", 2: "screenSampled", 3: "screenBlack", 4: "worldVoxel", 5: "environmentMiss", 6: "worldCached" };
+  const CLASS = Object.fromEntries(Object.entries(GI_SCREEN_RAY_CLASS).map(([name, value]) => [value, name]));
 
   /** Probes traced last frame whose normal passes `normalTest` and whose
    * position is inside `box`: per ray class count, energy and, for environment

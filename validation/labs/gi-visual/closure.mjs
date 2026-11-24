@@ -41,7 +41,9 @@ const t0 = Date.now();
 const log = (stage, data = {}) => console.log(JSON.stringify({ stage, s: Math.round((Date.now() - t0) / 1000), ...data }));
 
 const TRACE_SCOPES = [241, 232, 242, 243];
-const GI_SCOPES = [228, 229, 230, 231, ...TRACE_SCOPES, 233, 234, 235, 236, 239, 240, 237];
+// Screen passes added after W6 are counted too: 305 probe reproject, 306 cache store
+// (W8), 315 radiance capture (GI U1).
+const GI_SCOPES = [228, 229, 230, 231, 305, ...TRACE_SCOPES, 233, 306, 234, 235, 236, 239, 240, 237, 315];
 const POSES = {
   arcade: { position: [-9, 1.5, 3.5], target: [8, 1.8, 3.5] },
   atrium: { position: [-10.25, 4.99, 0.4], target: [-9.252, 5.06, 0.406] },
@@ -54,7 +56,7 @@ const MOTION = {
 };
 const REF = { settle: 96, step: 304 };
 const WALK = { names: ["arcade", "atrium"], seconds: 10, settle: 90 };
-// W6 completion targets (docs/workstreams/gi-w6.md "目标与验收").
+// W6 completion targets (docs/history/workstreams/gi-w6.md "目标与验收").
 const TARGETS = { giMs: 4.5, frameP95Ms: 22, refLow: 0.8, refHigh: 1.25, splitLow: 0.6, splitHigh: 1.6,
   skyVoxelMesh: 0.8, probeVoxelLow: 0.8, probeVoxelHigh: 1.25, staticCv: 0.05, flickerStage: 0.06, flickerFinal: 0.02 };
 // W6 S1 gate (2026-11-20T10-51-02.469Z-s1-baseline) when no closure baseline exists yet.

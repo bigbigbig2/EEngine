@@ -14,7 +14,7 @@ import type { GlobalIlluminationSettings } from "../GlobalIlluminationSettings.j
 import { GiWorld } from "./GiWorld.js";
 import { giV3Settings } from "./GiV3Settings.js";
 import type { GiWorldLightingCapture, GiWorldShadowSource } from "./GiWorldLighting.js";
-import { GI_SCREEN_POLICIES, GiScreen, type ScreenPipelinesHandle } from "./GiScreen.js";
+import { GI_SCREEN_POLICIES, GiScreen, type GiScreenCaptureInput, type ScreenPipelinesHandle } from "./GiScreen.js";
 
 /** Enqueues a prepared command that joins the next normal frame submission. */
 export type GiTransactionAdmission = (command: GPUCommandContext, current: () => boolean) => Promise<void>;
@@ -51,6 +51,9 @@ export interface GiRendererFrame {
   readonly diffuse: GPUTexture;
   /** Sky visibility (r) for specular occlusion; 1x1 neutral until live. */
   readonly visibility: GPUTexture;
+  /** GI U1 radiance history (screen passes read, the capture after Native Surface
+   * writes); 1x1 neutral until live, when the capture pass does not encode. */
+  readonly radiance: GPUTexture;
   readonly screen: GiScreen | null;
   readonly pipelines: ScreenPipelinesHandle | null;
   readonly capture: GiWorldLightingCapture;
@@ -323,6 +326,7 @@ export class GiRenderer {
       active,
       diffuse: screen === null ? this.neutralDiffuse : screen.nextDiffuse,
       visibility: screen === null ? this.neutralDiffuse : screen.visibility,
+      radiance: screen === null ? this.neutralDiffuse : screen.radiance,
       screen,
       pipelines: active ? this.pipelines : null,
       capture,
@@ -376,10 +380,20 @@ export class GiRenderer {
         nearest: resources.nearest,
         lighting,
         resetHistory: frame.resetHistory,
-        lightingResponse: frame.lightingResponse
+        lightingResponse: frame.lightingResponse,
+        sunIrradiance: frame.capture.sunIrradiance
       },
       frame.pipelines
     );
+  }
+
+  /** GI U1: Encoded in the FrameGraph radiance capture pass, after Native Surface of
+   * the same frame. No-op while the frame binds the neutral D (no screen passes ran). */
+  encodeCapture(frame: GiRendererFrame, resources: GiScreenCaptureInput): void {
+    if (!frame.active || frame.screen === null || frame.pipelines === null) {
+      return;
+    }
+    frame.screen.encodeCapture(frame.command, resources, frame.pipelines);
   }
 
   private schedule(): void {
@@ -614,7 +628,9 @@ export class GiRenderer {
       transactions: this.transactions,
       worldPasses: GI_WORLD_LIGHTING_STAGES.length,
       screenPasses: GI_SCREEN_STAGES.length,
-      frameDispatches: GI_WORLD_LIGHTING_STAGES.length + GI_SCREEN_STAGES.length,
+      // GI U1: the radiance capture after Native Surface is one more fixed dispatch.
+      capturePasses: 1,
+      frameDispatches: GI_WORLD_LIGHTING_STAGES.length + GI_SCREEN_STAGES.length + 1,
       // GI world V4: source generations (why and how long), scrolls, residency status.
       prepare: world?.prepareEvidence ?? null
     });

@@ -682,6 +682,7 @@ export const NATIVE_SCOPE_CATALOG: readonly ScopeDescriptor[] = [
     [237, "GI/screen temporal"],
     [239, "GI/screen denoise near"],
     [240, "GI/screen denoise far"],
+    [315, "GI/screen radiance capture"],
   ].map(([id, name]) => ({ id: id as number, name: name as string,
     owner: "GI", domain: "gpu" as const, role: "production" as const })),
   { id: 238, owner: "NearestDepth", name: "NearestDepth/reverse-Z mip", domain: "gpu", role: "production" },

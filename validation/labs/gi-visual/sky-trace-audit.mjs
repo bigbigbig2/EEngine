@@ -42,7 +42,16 @@ const POSES = {
   gallery: { position: [6, 5.4, 3.6], target: [-8, 4.8, 3.6] }
 };
 const RAYS = 36;
-const CLASS = { 1: "screenVoxel", 2: "screenSampled", 3: "screenBlack", 4: "worldVoxel", 5: "environmentMiss", 6: "worldCached" };
+// GI_SCREEN_RAY_CLASS (engine/src/shaders/gi_screen.ts, P1). This Node script reads
+// page captures and cannot import the TypeScript source; keep the two in step.
+// 2 / 3 (the voxel fallback of a rejected screen hit) were retired in P1.
+const CLASS = {
+  1: "screenRadiance",
+  4: "worldVoxel",
+  5: "environmentMiss",
+  6: "worldCached",
+  7: "worldNearest"
+};
 const cachedEngine = JSON.parse(await readFile(resolve(refDir, "engine.json"), "utf8"));
 const reference = JSON.parse(await readFile(resolve(refDir, "reference.json"), "utf8"));
 const L = cachedEngine.lighting;

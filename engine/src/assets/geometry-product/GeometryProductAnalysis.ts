@@ -118,7 +118,7 @@ export interface GeometryMetadataTask {
 }
 export type GeometryPackDirectory = Pick<
   import("../OegPackV6.js").OegPackV6,
-  "header" | "assets" | "groups" | "pages" | "vertexFormats"
+  "header" | "assets" | "groups" | "pages" | "vertexFormats" | "meshSdf"
 >;
 export type GeometryMetadataResult = Pick<GeometryMetadataTask, "version" | "kind" | "session" | "task"> &
   (

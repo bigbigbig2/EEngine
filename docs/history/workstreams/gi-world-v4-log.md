@@ -1,6 +1,6 @@
 ---
 id: gi-world-v4-log
-state: current
+state: history
 verifies:
   files:
     - docs/workstreams/gi-world-v4.md
@@ -113,3 +113,7 @@ verifies:
 - 检查：check:quick 通过；test:node 1029 通过、164 已知、0 新增；GPU oracle `gi-v3-screen-shaders`、`gi-v3-trace`、`gi-v3-voxel`、`gi-v3-world`、`gi-v3-lighting` 通过。
 - 验收：天空审计被挡 33 / 22 / 40%，闭合 `2026-11-23T05-20-14.119Z-v4-unitB` 天空项 0.63 / 0.87 / 0.77，详见工作线状态。
 
+
+## 2026-11-23 本工作线停止
+
+- 由 [GI 改造工作线](../../workstreams/gi-rework.md) 接替（方案：[GI 改造方案](../../design/eengine-gi-rework-2026-11.md)）。之后的 U1 等记录在新工作线的日志里；V4 剩下的 B1 / B3 / C 不再做。

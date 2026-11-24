@@ -47,7 +47,8 @@ async function readMips(action) {
   return inputs;
 }
 
-export async function prepareOfflineImage(task, encoded) {
+/** The cached source decode shared by every consumer of one encoded image (same action identity as before). */
+async function decodeOfflineCanonical(task, encoded) {
   const decoderFiles =
     task.mimeType === "image/ktx2"
       ? [
@@ -115,6 +116,20 @@ export async function prepareOfflineImage(task, encoded) {
       };
     }
   );
+  return decoded;
+}
+
+/**
+ * Base level of the canonical decode: straight RGBA in source orientation, sRGB for color semantics.
+ * No mip filtering; the mesh SDF alpha coverage (offline-mask-coverage.mjs) reads it.
+ */
+export async function decodeOfflineImageBase(task, encoded) {
+  const decoded = await decodeOfflineCanonical(task, encoded);
+  return (await readMips({ ...decoded, value: { ...decoded.value, mips: [decoded.value.mips[0]] } }))[0];
+}
+
+export async function prepareOfflineImage(task, encoded) {
+  const decoded = await decodeOfflineCanonical(task, encoded);
   const baseMip = decoded.value.mips[0];
   const needsFilter =
     task.virtual ||

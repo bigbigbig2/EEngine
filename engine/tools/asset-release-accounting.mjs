@@ -21,7 +21,7 @@ export async function accountAssetRelease(directory, { signal, producerEvidence,
     packaging: 0
   };
   const category = (kind) =>
-    ["geometry", "geometry-metadata"].includes(kind)
+    ["geometry", "geometry-metadata", "mesh-sdf"].includes(kind)
       ? "geometry"
       : kind === "query"
         ? "query"

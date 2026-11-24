@@ -10,6 +10,10 @@ export async function inspectGeometryProduct(product, read) {
     const block = pack.pages[page][kind];
     spans.push({ at: Number(block.offset), bytes: block.encodedBytes, id: product.pages[page][kind] });
   }
+  const sdfPages = pack.meshSdf?.pages ?? [];
+  if ((product.meshSdf ?? []).length !== sdfPages.length) throw new Error('Geometry release mesh SDF pages differ from the pack');
+  for (let page = 0; page < sdfPages.length; page++)
+    spans.push({ at: Number(sdfPages[page].offset), bytes: sdfPages[page].encodedBytes, id: product.meshSdf[page] });
   const detail = await inspectGeometryPack(null, {
     remark: remark => remarks.push(remark), fileBytes: Number(pack.header.fileBytes),
     readRange: async (at, count) => {

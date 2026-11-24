@@ -42,6 +42,8 @@ add_executable(eengine-asset-cooker
     src/geometry/CanonicalGeometry.cpp
     src/geometry/CookedGeometryDomain.cpp
     src/geometry/GeometryCooker.cpp
+    src/geometry/MeshSdf.cpp
+    src/geometry/MeshSdfMask.cpp
     src/product/DecodedGeometryProduct.cpp
     src/package/OegPackWriter.cpp
     src/vegetation/Cardify.cpp

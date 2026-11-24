@@ -54,6 +54,7 @@ void EncodeRecordV4(std::uint8_t* out, const OegPackHeaderV4& v) {
     U64(out, 208u, v.querySectionOffset); U64(out, 216u, v.querySectionBytes);
     std::copy(v.productId, v.productId+32u, out+224u);
     U64(out, 256u, v.controlSectionOffset); U64(out, 264u, v.controlSectionBytes);
+    U64(out, 272u, v.sdfSectionOffset); U64(out, 280u, v.sdfSectionBytes);
 }
 void DecodeRecordV4(const std::uint8_t* in, OegPackHeaderV4* v) {
     *v = {}; std::copy(in, in + 8u, v->magic);
@@ -65,7 +66,7 @@ void DecodeRecordV4(const std::uint8_t* in, OegPackHeaderV4* v) {
     v->querySectionOffset = U64(in, 208u); v->querySectionBytes = U64(in, 216u);
     std::copy(in + 224u, in + 256u, v->productId);
     v->controlSectionOffset = U64(in, 256u); v->controlSectionBytes = U64(in, 264u);
-    v->reserved1[0] = U64(in, 272u); v->reserved1[1] = U64(in, 280u);
+    v->sdfSectionOffset = U64(in, 272u); v->sdfSectionBytes = U64(in, 280u);
 }
 
 void EncodeRecordV4(std::uint8_t* out, const GeometryAssetRecordV4& v) {

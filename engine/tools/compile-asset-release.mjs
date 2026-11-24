@@ -7,7 +7,12 @@ import {
   canonicalJson,
   contentHash
 } from "./asset-compiler-store.mjs";
-import { planAssetRelease, imageBootstrapPayloads, geometryPageLayoutHints } from "./asset-package-planner.mjs";
+import {
+  planAssetRelease,
+  imageBootstrapPayloads,
+  geometryPageLayoutHints,
+  meshSdfPageLayoutHints
+} from "./asset-package-planner.mjs";
 import { assignReleaseLocality } from "./repack-asset-release.mjs";
 import { compileMaterialProduct, productBytes } from "../.test-dist/assets/MaterialProduct.js";
 import { writeInstanceProduct } from "../.test-dist/assets/InstanceProduct.js";
@@ -206,6 +211,20 @@ export async function compileAssetRelease({
           if (priority === 0) bootstrap.push(geometryBlob.id, queryBlob.id);
           pages.push({ geometry: geometryBlob.id, query: queryBlob.id });
         }
+        // GI P2-1 mesh SDF pages: independent slices of the same immutable pack, never bootstrap.
+        const meshSdf = [];
+        for (const [pageId, block] of (pack.meshSdf?.pages ?? []).entries()) {
+          const sdfBlob = {
+            ...store.registerSlice(source, block.blobId, block.encodedBytes, block.offset),
+            kind: "mesh-sdf",
+            priority: 1,
+            ...meshSdfPageLayoutHints(pack.header.productId, pageId),
+            decodedBytes: block.decodedBytes
+          };
+          if (sdfBlob.id !== block.blobId) throw new Error("Native mesh SDF block digest mismatch");
+          blobs.push(sdfBlob);
+          meshSdf.push(sdfBlob.id);
+        }
         geometry.push(
           await put(
             Buffer.from(
@@ -213,7 +232,8 @@ export async function compileAssetRelease({
                 schema: "eengine-geometry-release-v1",
                 productId: pack.header.productId,
                 metadata,
-                pages
+                pages,
+                ...(pack.meshSdf ? { meshSdf } : {})
               })
             ),
             "geometry-product",

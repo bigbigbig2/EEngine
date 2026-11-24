@@ -1,4 +1,4 @@
-// GI W6 gate (docs/workstreams/gi-w6.md; to be replaced by the single-load closure session, docs/VALIDATION.md).
+// GI W6 gate (docs/history/workstreams/gi-w6.md; to be replaced by the single-load closure session, docs/VALIDATION.md).
 //
 //   node validation/labs/gi-visual/gate.mjs [--full] [--skip=perf,ref,sky,oracles,quick] [--label=NAME] [--no-host] [--keep-host]
 //

@@ -103,7 +103,8 @@ export async function composeAssetReleases(inputs, output, extras = {}) {
           "query",
           "image",
           "image-product",
-          "exact-alpha"
+          "exact-alpha",
+          "mesh-sdf"
         ].includes(row.kind)
       )
         continue;

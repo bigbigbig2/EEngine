@@ -56,7 +56,9 @@ struct OegPackHeaderV4 {
     std::uint8_t productId[32];
     std::uint64_t controlSectionOffset;
     std::uint64_t controlSectionBytes;
-    std::uint64_t reserved1[2];
+    /** Mesh SDF section in metadata (MeshSdfFormat.h); both 0 = no SDF section. */
+    std::uint64_t sdfSectionOffset;
+    std::uint64_t sdfSectionBytes;
 };
 
 struct GeometryAssetRecordV4 {
@@ -96,13 +98,16 @@ struct GeometryPageDirectoryV4 {
 static_assert(sizeof(OegPackHeaderV4) == kOegPackHeaderBytesV4);
 static_assert(offsetof(OegPackHeaderV4, assetDirectoryOffset) == 72u);
 static_assert(offsetof(OegPackHeaderV4, recipeHash) == 144u);
+static_assert(offsetof(OegPackHeaderV4, sdfSectionOffset) == 272u);
+static_assert(offsetof(OegPackHeaderV4, sdfSectionBytes) == 280u);
 static_assert(sizeof(GeometryAssetRecordV4) == 128u);
 static_assert(sizeof(GeometryPageDirectoryV4) == 64u);
 static_assert(offsetof(GeometryPageDirectoryV4, decodedContentHash128) == 32u);
 
 // ---------------------------------------------------------------------------
 // OEGPACK 7 (geometry ABI V5). The first 288 bytes keep the V4 header semantics;
-// vegetation, impostor atlas and ground layer ranges are appended (§3.1).
+// vegetation, impostor atlas and ground layer ranges are appended (§3.1). Bytes 272 / 280
+// are the mesh SDF section in both headers (GI P2 review 2026-11-24).
 // ---------------------------------------------------------------------------
 
 inline constexpr std::uint32_t kOegPackFormatMajorV5 = 7u;
@@ -143,7 +148,8 @@ struct OegPackHeaderV5 {
     std::uint8_t productId[32];
     std::uint64_t controlSectionOffset;
     std::uint64_t controlSectionBytes;
-    std::uint64_t reserved1[2];
+    std::uint64_t sdfSectionOffset;
+    std::uint64_t sdfSectionBytes;   // 0 = no mesh SDF section
     std::uint64_t vegetationSectionOffset;
     std::uint64_t vegetationSectionBytes; // 0 = no vegetation section
     std::uint64_t atlasBlobOffset;
@@ -160,6 +166,7 @@ static_assert(sizeof(OegPackHeaderV5) == kOegPackHeaderBytesV5);
 static_assert(offsetof(OegPackHeaderV5, assetDirectoryOffset) == 72u);
 static_assert(offsetof(OegPackHeaderV5, recipeHash) == 144u);
 static_assert(offsetof(OegPackHeaderV5, controlSectionOffset) == 256u);
+static_assert(offsetof(OegPackHeaderV5, sdfSectionOffset) == 272u);
 static_assert(offsetof(OegPackHeaderV5, vegetationSectionOffset) == 288u);
 static_assert(offsetof(OegPackHeaderV5, atlasBlobOffset) == 304u);
 static_assert(offsetof(OegPackHeaderV5, groundBlobOffset) == 320u);

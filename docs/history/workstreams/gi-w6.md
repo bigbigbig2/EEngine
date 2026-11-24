@@ -1,6 +1,6 @@
 ---
 id: workstreams/gi-w6
-state: current
+state: history
 verifies:
   files:
     - docs/workstreams/gi-w6-log.md
@@ -19,7 +19,9 @@ verifies:
 
 # GI W6：保留世界端，重构屏幕端
 
-接手 W6 先读本页的「状态」。逐步过程记在[施工日志](gi-w6-log.md)，实测数字的完整表格在[性能基线](../performance/README.md)，测试节奏和命令以 [VALIDATION](../VALIDATION.md) 为准。
+> 已停止（2026-11-23），只作历史记录。当前执行依据见 [GI 改造方案](../../design/eengine-gi-rework-2026-11.md) 和 [GI 改造工作线](../../workstreams/gi-rework.md)。
+
+接手 W6 先读本页的「状态」。逐步过程记在[施工日志](gi-w6-log.md)，实测数字的完整表格在[性能基线](../../performance/README.md)，测试节奏和命令以 [VALIDATION](../../VALIDATION.md) 为准。
 
 ## 状态（2026-11-20）
 
@@ -177,7 +179,7 @@ verifies:
 
 ## 施工步骤
 
-每一步只跑[模块检查](../VALIDATION.md)，不加载真实场景；闭合只在 S3 之后（A）和 W6 结束时（B）各跑一次，每次只加载一次 Sponza。
+每一步只跑[模块检查](../../VALIDATION.md)，不加载真实场景；闭合只在 S3 之后（A）和 W6 结束时（B）各跑一次，每次只加载一次 Sponza。
 
 | 顺序 | 步骤 | 模块检查 | 停止条件 |
 | --- | --- | --- | --- |
@@ -298,6 +300,6 @@ verifies:
 
 ## 背景（历史文档，不再维护）
 
-- [最终收敛设计](../history/design/eengine-final-convergence-2026-11.md)：方案 S 的原始设计，W1–W5 的单元划分，W6 的归因。
-- [最终收敛执行记录](../history/implementation/eengine-final-convergence-execution-2026-11.md)：W1–W6 第一阶段的实测（效果测试首轮、R0–R3、方案验证）。
-- [GI 设计复盘](../history/design/eengine-gi-landscape-review-2026-11.md)：19 个外部来源的方案对比。要点：方案 S 的结构（屏幕追踪优先、世界兜底、16 px probe、反馈多次反弹）就是 Lumen 的结构，Solstice、Godot HDDAGI 同类；Lumen 另有世界辐射缓存给长射线用；依赖硬件光追的方案和 3D Radiance Cascades 不适用。
+- [最终收敛设计](../design/eengine-final-convergence-2026-11.md)：方案 S 的原始设计，W1–W5 的单元划分，W6 的归因。
+- [最终收敛执行记录](../implementation/eengine-final-convergence-execution-2026-11.md)：W1–W6 第一阶段的实测（效果测试首轮、R0–R3、方案验证）。
+- [GI 设计复盘](../design/eengine-gi-landscape-review-2026-11.md)：19 个外部来源的方案对比。要点：方案 S 的结构（屏幕追踪优先、世界兜底、16 px probe、反馈多次反弹）就是 Lumen 的结构，Solstice、Godot HDDAGI 同类；Lumen 另有世界辐射缓存给长射线用；依赖硬件光追的方案和 3D Radiance Cascades 不适用。

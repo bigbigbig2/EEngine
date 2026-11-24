@@ -66,7 +66,7 @@ export async function runGiToggleGpu() {
       for (;;) {
         await frame();
         const gi = renderer.globalIlluminationEvidence(scene);
-        if (gi?.worldReady && gi.screens > 0 && (await worldEvidence(renderer, scene))?.lookup.unknown === 0) {
+        if (gi?.worldReady && gi.screens > 0 && (await worldEvidence(renderer, scene))?.lookup.pending === 0) {
           return Math.round(performance.now() - started);
         }
         if (performance.now() - started > timeoutMs) throw new Error(`GI never became live and known ${JSON.stringify(gi)}`);

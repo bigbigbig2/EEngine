@@ -12,7 +12,7 @@ node validation/labs/architecture-reconstruction/run.mjs --scene=sponza --target
 
 This is not thermal-stability or cross-device qualification. Actual results and
 remaining work are recorded in
-[the GI W6 workstream](../../../docs/workstreams/gi-w6.md) and [performance baseline](../../../docs/performance/README.md).
+[the GI W6 workstream](../../../docs/history/workstreams/gi-w6.md) and [performance baseline](../../../docs/performance/README.md).
 
 `smoke.mjs` operates the Sponza example on its dedicated port 5184. Its controls
 use the production GI enable/profile settings (Surfel GI V2 retired in W5). The

@@ -14,6 +14,13 @@ for ordinary implementation guidance.
 > inside `$webgpu`; they are not separately installed skills. Use `$webgpu` to load
 > the matching topic guidance when a finding needs implementation detail.
 
+> API baseline: the current GPUWeb/WGSL living specifications, summarized by the
+> `$webgpu` [WebGPU 2026 capability snapshot](../webgpu/references/core/webgpu-2026/guidance.md).
+> `WebGPU 1.0-stable` headers in this skill's references mark their historical
+> minimum scope only. A post-1.0 capability is not a defect because it is missing
+> from `references/methods.md`; review it against the snapshot, including its
+> feature, limit, and fallback detection rules.
+
 ## Quick Reference
 
 | Review category | What it catches | Routes to |
@@ -158,8 +165,10 @@ Issue found in review
 ## Core Patterns
 
 - ALWAYS cross-check every API name, descriptor field, enum value, and WGSL builtin
-  against the WebGPU 1.0-stable surface. Anything not in the spec is a hallucinated API
-  and a hard failure. `references/methods.md` lists the legal surface for cross-checking.
+  against the current living specifications. Anything in neither the specification nor
+  the 2026 capability snapshot is a hallucinated API and a hard failure.
+  `references/methods.md` lists the 1.0-stable core surface; check post-1.0 capabilities
+  against the snapshot.
 - ALWAYS treat a missing `device.lost` handler as a defect, not a style issue. Without
   it the app silently produces a dead device after a GPU process crash.
 - ALWAYS report the FIRST defect in the contagious chain. WebGPU errors propagate: an
@@ -180,7 +189,8 @@ Top 3 inline. The full 18-entry catalog with detection cue and fix is in
 `references/anti-patterns.md`.
 
 - Hallucinated or invented API. Detection cue: an API name, descriptor field, enum
-  value, or WGSL builtin not in the 1.0-stable spec (for example `device.createBufferSync`,
+  value, or WGSL builtin in neither the current specification nor the 2026 snapshot
+  (for example `device.createBufferSync`,
   `GPUBuffer.update`, `passEncoder.bindPipeline`, `textureSampleArray`). Fix: replace
   with the real API or remove the call; cross-check against `references/methods.md`.
 - Missing device-loss handling. Detection cue: a WebGPU app with no `device.lost.then(...)`
@@ -192,7 +202,9 @@ Top 3 inline. The full 18-entry catalog with detection cue and fix is in
 
 ## Critical Warnings
 
-- NEVER approve WebGPU code that calls an API absent from the WebGPU 1.0-stable spec.
+- NEVER approve WebGPU code that calls an API absent from the current WebGPU/WGSL
+  specifications, or a post-1.0 capability used without the detection the 2026
+  snapshot requires.
 - NEVER approve a WebGPU app that omits the adapter null-check or the `device.lost`
   handler.
 - NEVER approve a buffer whose `usage` flags are an illegal combination, for example
@@ -207,7 +219,8 @@ Top 3 inline. The full 18-entry catalog with detection cue and fix is in
 ## Reference Files
 
 - `references/methods.md`: the full category-by-category review checklist, the WebGPU
-  1.0-stable API surface for hallucination cross-check, and the issue-to-skill routing map.
+  1.0-stable core API surface for hallucination cross-check (post-1.0 capabilities are
+  checked against the 2026 snapshot), and the issue-to-skill routing map.
 - `references/examples.md`: before/after pairs of flawed WebGPU and WGSL code with the
   corrected version.
 - `references/anti-patterns.md`: the consolidated 18-entry WebGPU anti-pattern catalog,

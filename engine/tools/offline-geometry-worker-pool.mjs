@@ -80,7 +80,8 @@ export async function runGeometryWorkers(
           );
           const ids = new Set([
             product.metadata,
-            ...product.pages.flatMap((page) => [page.geometry, page.query])
+            ...product.pages.flatMap((page) => [page.geometry, page.query]),
+            ...(product.meshSdf ?? [])
           ]);
           const records = [...ids].map((id) => {
             const value = entries.get(id);

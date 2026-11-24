@@ -97,7 +97,7 @@ scope.onmessage = (event) => {
         const pack = await openOegPackV6(new MemoryRangeReadablePackV6(input.bytes));
         const descriptor = descriptorFromOegPack(pack);
         const data = await analyzeGeometryProduct(descriptor);
-        const { header, assets, groups, pages, vertexFormats } = pack;
+        const { header, assets, groups, pages, vertexFormats, meshSdf } = pack;
         result = {
           version: 9,
           kind: input.kind,
@@ -106,7 +106,7 @@ scope.onmessage = (event) => {
           ok: true,
           descriptor,
           data,
-          directory: { header, assets, groups, pages, vertexFormats },
+          directory: { header, assets, groups, pages, vertexFormats, meshSdf },
         };
       } catch (error) {
         result = {

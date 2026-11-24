@@ -32,7 +32,9 @@ const LIMITS = Object.freeze({
   meanRelative: 1e-3, // mean per-ray relative radiance error (matching classes)
   largeRelative: 1e-2, // a ray counts as "large" above this relative error ...
   largeFraction: 0.002, // ... and at most this fraction of rays may be large
-  screenHits: 0.01, // coverage: the fixture must exercise each path
+  // coverage: the fixture must exercise each path. Screen hits are the accepted
+  // last-frame reads (U1 static camera: 8.7 % at the old 1.5 m march, 99.8 % of hits).
+  screenHits: 0.05,
   worldHits: 0.1,
   environment: 0.005
 });
@@ -187,7 +189,11 @@ export async function runGiScreenEquivalenceGpu() {
           ...(B.work === undefined ? [] : [{ binding: B.work, resource: { buffer: referenceWork } }]),
           ...(readGeometry === null ? [] : [{ binding: B.geometry, resource: readGeometry }]),
           ...(writeGeometry === null ? [] : [{ binding: B.geometryOutput, resource: writeGeometry }]),
-          ...(readVisibility === null ? [] : [{ binding: B.visibilityHistory, resource: readVisibility }])
+          ...(readVisibility === null ? [] : [{ binding: B.visibilityHistory, resource: readVisibility }]),
+          // GI U1: the reference reads the same radiance history as production.
+          ...(B.radianceHistory === undefined
+            ? []
+            : [{ binding: B.radianceHistory, resource: this.diagnosticResources.radianceHistory.createView() }])
         ]
       });
       const encoder = command.gpu_encoder;
@@ -232,7 +238,9 @@ export async function runGiScreenEquivalenceGpu() {
     referenceWork.destroy();
 
     const fraction = (name) => (total.classes[name] ?? 0) / Math.max(1, total.traced);
-    const screenHits = fraction("screenVoxel") + fraction("screenSampled") + fraction("screenBlack");
+    // P1: every accepted screen hit reads last frame's radiance; rejected ones are
+    // world rays and take a world class.
+    const screenHits = fraction("screenRadiance");
     const summary = {
       reference: reference.label,
       settleMs,
@@ -251,7 +259,7 @@ export async function runGiScreenEquivalenceGpu() {
     };
     const failures = [];
     if (errors.length) failures.push(`GPU errors: ${errors.join("; ")}`);
-    if (!(screenHits >= LIMITS.screenHits)) failures.push(`fixture covers too few screen hits (${screenHits.toFixed(4)})`);
+    if (!(screenHits >= LIMITS.screenHits)) failures.push(`fixture covers too few screen hits read from last frame (${screenHits.toFixed(4)})`);
     if (!(fraction("worldVoxel") >= LIMITS.worldHits)) failures.push(`fixture covers too few world hits (${fraction("worldVoxel").toFixed(4)})`);
     if (!(fraction("environmentMiss") >= LIMITS.environment)) failures.push("fixture covers too few sky rays");
     if (!(summary.classMismatchFraction <= LIMITS.classMismatch)) failures.push(`ray class mismatch ${summary.classMismatchFraction}`);

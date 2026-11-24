@@ -256,7 +256,7 @@ export async function runGiV3ScreenGpu() {
     const convergedFrame = convergence.find((entry) => entry.frame < 16 && entry.relativeError <= W4_ERROR_BAND)?.frame ?? null;
     const evidence = renderer.globalIlluminationEvidence(scene);
     assert.deepEqual(errors, []);
-    assert.equal(evidence.frameDispatches, 15, "GI is a fixed 4 world + 11 screen dispatch program");
+    assert.equal(evidence.frameDispatches, 18, "GI is a fixed 4 world + 13 screen + 1 radiance capture dispatch program");
     assert.ok(evidence.worldBytes + evidence.screenBytes + evidence.directoryBytes <= 120 * 1024 ** 2, "GI memory budget");
     assert.ok(converged.supportedFraction > 0.99 && converged.finite, "converged D supports the view");
     assert.ok(convergence[0].unsupportedFraction < 0.01, "first frame after a 180 degree turn has no unsupported region");

@@ -61,6 +61,8 @@ interface GeometryProduct {
   productId: string;
   metadata: string;
   pages: { geometry: string; query: string }[];
+  /** Mesh SDF page blobs in pack order (GI P2-1); absent when the pack has no SDF section. */
+  meshSdf?: string[];
 }
 interface PreparedReleaseGeometry {
   readonly product: GeometryProduct;
@@ -378,7 +380,11 @@ export class AssetReleaseScene {
       owned.ready = (async () => {
         try {
           const product = await this.release.json<GeometryProduct>(id, 8 * 1024 ** 2, combined);
-          if (product.schema !== "eengine-geometry-release-v1" || !Array.isArray(product.pages))
+          if (
+            product.schema !== "eengine-geometry-release-v1" ||
+            !Array.isArray(product.pages) ||
+            (product.meshSdf !== undefined && !Array.isArray(product.meshSdf))
+          )
             throw new Error("Invalid geometry release product");
           const location = await this.release.location(product.metadata, combined);
           const charge = location.bytes * 12;
@@ -400,6 +406,8 @@ export class AssetReleaseScene {
             throw new RangeError("Release Geometry derived CPU metadata exceeds configured budget");
           this.#metadataBytes += actual - charge;
           owned.charge = actual;
+          const sdfIds = product.meshSdf ?? [];
+          const sdfPages = pack.meshSdf?.pages ?? [];
           if (
             pack.header.productId !== product.productId ||
             product.pages.length !== pack.pages.length ||
@@ -407,7 +415,9 @@ export class AssetReleaseScene {
               (page, index) =>
                 page.geometry !== pack.pages[index]!.geometry.blobId ||
                 page.query !== pack.pages[index]!.query.blobId
-            )
+            ) ||
+            sdfIds.length !== sdfPages.length ||
+            sdfIds.some((id, index) => id !== sdfPages[index]!.blobId)
           )
             throw new Error("Geometry release/Native descriptor identity mismatch");
           const masks = preparedGeometryAnalysis(pack.descriptor)!.attributeMasks;

@@ -1048,6 +1048,10 @@ function compileSceneGraph(
   }
   let giField: ResourceId | undefined;
   let giVisibility: ResourceId | undefined;
+  // GI U1: radiance history, read by this frame's screen passes (GI pass) and
+  // written by the capture after Native Surface (FrameGraph orders the write
+  // after the read of the previous version).
+  let giRadiance: ResourceId | undefined;
   if (request.globalIllumination !== undefined) {
     // Versions read by the GI pass: the VSM publication of this frame.
     const giShadowAtlas = vsmAtlasDepth;
@@ -1084,6 +1088,12 @@ function compileSceneGraph(
         gi.read(id);
       }
     }
+    giRadiance = graph.import_resource(
+      "GI/radiance history",
+      { kind: "imported" },
+      bind("gi-radiance", (bindings) => bindings.gi!.radiance)
+    );
+    gi.read(giRadiance);
     giField = gi.write(
       graph.import_resource(
         "GI/indirect diffuse D",
@@ -1399,6 +1409,35 @@ function compileSceneGraph(
   reactive = native.write(tileResponse);
   seed = native.write(tileSeed);
   identity = native.write(tileIdentity);
+  if (giRadiance !== undefined) {
+    // GI U1: this frame's opaque radiance (pre-SSR, no transparency) becomes the next
+    // frame's screen-hit radiance. Views that rewrite Native Surface/HDR (Native
+    // debug modes, lighting diagnostics) skip it; the next frame then has no history.
+    const capturesRadiance = nativeSurfaceDebugMode(request.debugView) === 0;
+    const capture = graph.withStage("global-illumination", "GI", () =>
+      graph.add("GI/radiance capture", nativeFrame, (data, resources, context) => {
+        const frame = data.bindings;
+        const lightingDiagnostic =
+          PHYSICAL_LIGHTING_DIAGNOSTICS[frame.view.environment.scene.physical_environment.lightingDiagnostic];
+        if (!capturesRadiance || lightingDiagnostic !== 0) {
+          return;
+        }
+        const texture = (id: ResourceId): GPUTexture => {
+          const value = resources.get(id) as GPUTexture & { gpu_texture?: GPUTexture };
+          return value.gpu_texture ?? value;
+        };
+        frame.gi!.owner.encodeCapture(frame.gi!, {
+          radiance: texture(nativeHdr),
+          depth: texture(result.frame.depth),
+          exposure: resources.get(gpuPreviousExposure) as GPUBuffer
+        });
+      })
+    );
+    capture.read(nativeHdr);
+    capture.read(result.frame.depth);
+    capture.read(gpuPreviousExposure);
+    giRadiance = capture.write(giRadiance);
+  }
   const temporalPolicy = frameTemporalPolicy(request);
   const inlineTemporalClassify = frameUsesInlineTemporalClassification(request);
   const temporalDebug =

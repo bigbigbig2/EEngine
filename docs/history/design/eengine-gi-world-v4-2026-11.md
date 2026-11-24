@@ -1,6 +1,6 @@
 ---
 id: eengine-gi-world-v4-2026-11
-state: current
+state: history
 verifies:
   files:
     - engine/src/render/gi/v3/GiRenderer.ts
@@ -25,7 +25,9 @@ verifies:
 
 # GI 世界端 V4：GPU 常驻的 brick 世界与辐射度缓存（设计，2026-11-22）
 
-本文是设计依据，尚未实施。基线是 `732f650d` 加未提交的 Bistro 默认值改动。写本文时没有运行新的测试；实测数字只引用量级，原始数字在[性能基线](../performance/README.md)的 2.2f（Sponza 走动）、2.2i（降内部分辨率）、2.2j（Bistro 开 GI）三节。执行时另开工作线，状态和验证历史写在工作线里，不回写本文。
+> 已停止（2026-11-23），只作历史记录：世界端改按 [GI 改造方案](../../design/eengine-gi-rework-2026-11.md) 重做（P2 起换成离线 cook 的稀疏 SDF），本文不再作为执行依据。
+
+本文是设计依据，尚未实施。基线是 `732f650d` 加未提交的 Bistro 默认值改动。写本文时没有运行新的测试；实测数字只引用量级，原始数字在[性能基线](../../performance/README.md)的 2.2f（Sponza 走动）、2.2i（降内部分辨率）、2.2j（Bistro 开 GI）三节。执行时另开工作线，状态和验证历史写在工作线里，不回写本文。
 
 ## 1. 为什么重做
 
@@ -230,7 +232,7 @@ CPU 每帧只做三件事：写各层原点、主 View 的相机参数，以及�
 
 ## 9. 分阶段实施与验收
 
-浏览器验收只在世界端重构（阶段 1、2）全部完成后按 [VALIDATION](../VALIDATION.md) 做一次：中途世界端还不是最终形态，测出来的走动帧率和阴影亮度没有参考价值。阶段 1、2 各自只做模块级检查（check:quick、test:node、合同测试、WGSL 离线校验，GPU oracle 只确认着色器能编译）。阶段 1 一个改动完成，同时切换生产 ownership、删除旧路径。
+浏览器验收只在世界端重构（阶段 1、2）全部完成后按 [VALIDATION](../../VALIDATION.md) 做一次：中途世界端还不是最终形态，测出来的走动帧率和阴影亮度没有参考价值。阶段 1、2 各自只做模块级检查（check:quick、test:node、合同测试、WGSL 离线校验，GPU oracle 只确认着色器能编译）。阶段 1 一个改动完成，同时切换生产 ownership、删除旧路径。
 
 | 阶段 | 内容 | 检查 |
 | --- | --- | --- |

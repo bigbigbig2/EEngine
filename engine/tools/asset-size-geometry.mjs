@@ -3,6 +3,7 @@ import { createHash } from "node:crypto";
 import { crc32, zstdDecompressSync } from "node:zlib";
 import { decodeMeshTransport } from "./decode-asset-transport.mjs";
 import { OEGPACK_V4_HEADER_BYTES as HEADER_BYTES } from "../.test-dist/assets/GeometryAbiV4.js";
+import { decodeMeshSdfSectionV1, meshSdfSectionLayoutV1 } from "../.test-dist/assets/MeshSdfFormatV1.js";
 
 // Reuse the production layout source; this tool never creates or rewrites a pack.
 const layout = JSON.parse(
@@ -190,10 +191,30 @@ export async function inspectGeometryPack(path, { signal, blob, remark, readRang
       throw new Error("Invalid G5 control directory counts");
     const blockOffset = Math.ceil((controlOffset + controlBytes) / 16) * 16,
       blockBytes = result.pageCount * 128;
-    if (Math.ceil((blockOffset + blockBytes) / 256) * 256 !== prefix)
+    // GI P2-1 mesh SDF directory follows the block directory; its pages follow the geometry blocks.
+    const sdfOffset = u64(272),
+      sdfBytes = u64(280);
+    if ((sdfOffset === 0) !== (sdfBytes === 0) || (sdfBytes && sdfOffset !== Math.ceil((blockOffset + blockBytes) / 16) * 16))
+      throw new Error("Invalid mesh SDF section extent");
+    if (Math.ceil((sdfBytes ? sdfOffset + sdfBytes : blockOffset + blockBytes) / 256) * 256 !== prefix)
       throw new Error("Invalid block directory extent");
-    result.directoryBytes += blockBytes + controlBytes;
-    result.packagingBytes += prefix - queryOffset - queryBytes - controlBytes - blockBytes;
+    result.directoryBytes += blockBytes + controlBytes + sdfBytes;
+    result.packagingBytes += prefix - queryOffset - queryBytes - controlBytes - blockBytes - sdfBytes;
+    const sdfSection = sdfBytes
+      ? decodeMeshSdfSectionV1(
+          (({ buffer, byteOffset, byteLength }) => new DataView(buffer, byteOffset, byteLength))(await read(sdfOffset, sdfBytes)),
+          result.assetCount
+        )
+      : null;
+    result.meshSdf = {
+      sectionBytes: sdfBytes,
+      bricks: sdfSection?.brickCount ?? 0,
+      pages: sdfSection?.pageCount ?? 0,
+      encodedBytes: 0,
+      decodedBytes: 0
+    };
+    const blockName = (kind) => (kind === 0 ? "geometry" : kind === 1 ? "query" : "mesh-sdf");
+    const blockTitle = (kind) => (kind === 0 ? "Geometry" : kind === 1 ? "Query" : "Mesh SDF");
     const readBlock = async (record, kind, id, expected) => {
       const at = requireCount(Number(record.readBigUInt64LE(32)), "block offset"),
         encodedBytes = record.readUInt32LE(40),
@@ -225,7 +246,7 @@ export async function inspectGeometryPack(path, { signal, blob, remark, readRang
             : zstdDecompressSync(encoded, { maxOutputLength: decodedBytes });
       if (decoded.length !== decodedBytes) throw new Error("Block decode extent mismatch");
       result.transport ??= {};
-      const transport = (result.transport[`${kind ? "query" : "geometry"}/${codec}`] ??= {
+      const transport = (result.transport[`${blockName(kind)}/${codec}`] ??= {
         blocks: 0,
         encodedBytes: 0,
         decodedBytes: 0
@@ -235,7 +256,7 @@ export async function inspectGeometryPack(path, { signal, blob, remark, readRang
       transport.decodedBytes += decodedBytes;
       if (codec === 2)
         remark?.({
-          object: `${kind ? "Query" : "Geometry"} page ${id}`,
+          object: `${blockTitle(kind)} page ${id}`,
           action: "exact-transport",
           decision: "encoded",
           evidence: "measured",
@@ -246,7 +267,7 @@ export async function inspectGeometryPack(path, { signal, blob, remark, readRang
         });
       else
         remark?.({
-          object: `${kind ? "Query" : "Geometry"} page ${id}`,
+          object: `${blockTitle(kind)} page ${id}`,
           action: "exact-transport",
           decision: "retained",
           evidence: "derived",
@@ -255,7 +276,7 @@ export async function inspectGeometryPack(path, { signal, blob, remark, readRang
           before: { logicalBytes: decodedBytes },
           after: { physicalBytes: encodedBytes }
         });
-      blob?.(record.subarray(0, 32).toString("hex"), encodedBytes, kind ? "query" : "geometry");
+      blob?.(record.subarray(0, 32).toString("hex"), encodedBytes, blockName(kind));
       return { at, encodedBytes, decodedBytes, decoded };
     };
     // Authenticate the same metadata prefix as the writer, with its hash field zeroed.
@@ -498,12 +519,22 @@ export async function inspectGeometryPack(path, { signal, blob, remark, readRang
       }
       groupsRead += count;
     }
+    for (let page = 0; page < result.meshSdf.pages; page++) {
+      const directory = meshSdfSectionLayoutV1(result.assetCount, sdfSection.brickCount).pageDirectoryOffset;
+      const record = await read(sdfOffset + directory + page * 64, 64);
+      const block = await readBlock(record, 2, page, previous);
+      if (block.decodedBytes !== sdfSection.pages[page].decodedBytes) throw new Error("Mesh SDF page extent mismatch");
+      result.meshSdf.encodedBytes += block.encodedBytes;
+      result.meshSdf.decodedBytes += block.decodedBytes;
+      previous = block.at + block.encodedBytes;
+    }
     if (
       previous !== size ||
       groupsRead !== u32(52) ||
       result.leaf.triangles !== result.sourceTriangles ||
       result.encodedPageBytes +
         result.query.encodedBytes +
+        result.meshSdf.encodedBytes +
         result.hierarchyBytes +
         result.directoryBytes +
         result.packagingBytes !==

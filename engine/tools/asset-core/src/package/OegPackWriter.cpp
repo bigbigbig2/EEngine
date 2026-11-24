@@ -5,9 +5,13 @@
 #include <filesystem>
 #include "eengine_asset/DecodedGeometryProduct.h"
 #include "eengine_asset/OegPackCodec.h"
+#include "eengine_asset/MeshSdf.h"
+#include "eengine_asset/MeshSdfMask.h"
 
 #include "eengine_asset/GeometryZstd.h"
 #include "eengine_asset/GeometryMeshTransport.h"
+
+#include "../ParallelFor.h"
 
 #include <algorithm>
 #include <chrono>
@@ -242,11 +246,47 @@ std::vector<T> ReadRecords(const std::vector<std::uint8_t>& bytes, std::uint64_t
     return output;
 }
 
+/**
+ * Mesh SDF of every asset of one pack, from its exact leaf cut (GI P2-1). `maskCoverages[i]` is the
+ * alpha coverage of asset i's MASK material, or null: then its MASK triangles stay excluded.
+ */
+MeshSdfSectionV1 BuildMeshSdfSection(const std::vector<CookedAssetV4>& assets, const std::vector<double>& maxInstanceScales,
+                                     const std::vector<const CoverageImageV5*>& maskCoverages,
+                                     std::uint32_t threads, CookEvidenceV4& evidence) {
+    if (maxInstanceScales.size() != assets.size()) throw std::runtime_error("mesh SDF needs one instance scale per asset");
+    if (maskCoverages.size() != assets.size()) throw std::runtime_error("mesh SDF needs one MASK coverage slot per asset");
+    std::vector<MeshSdfAssetV1> sdf(assets.size());
+    for (std::size_t index = 0u; index < assets.size(); ++index) {
+        MeshSdfTriangleSoupV1 soup = ExtractMeshSdfLeafTrianglesV1(assets[index]);
+        if (maskCoverages[index] != nullptr) {
+            MeshSdfMaskReportV1 mask;
+            ResolveMeshSdfMaskV1(soup, *maskCoverages[index], maxInstanceScales[index], threads, mask);
+            evidence.sdfMaskTrianglesResolved += mask.sourceTriangles;
+            evidence.sdfMaskOutputTriangles += mask.outputTriangles;
+            evidence.sdfWallMilliseconds += mask.wallMilliseconds;
+        }
+        sdf[index] = BuildMeshSdfAssetV1(soup, MeshSdfAssetBrixelSizeV1(maxInstanceScales[index]), threads);
+        evidence.sdfMaskTrianglesExcluded += soup.maskTrianglesExcluded;
+        evidence.sdfBlendTrianglesExcluded += soup.blendTrianglesExcluded;
+        evidence.sdfWallMilliseconds += sdf[index].stats.wallMilliseconds;
+    }
+    MeshSdfSectionV1 section = SerializeMeshSdfSectionV1(sdf);
+    evidence.sdfBricks += section.brickCount;
+    evidence.sdfPages += section.pages.size();
+    evidence.sdfDecodedBytes += std::uint64_t(section.brickCount) * kMeshSdfBrickBytesV1;
+    return section;
+}
+
 WrittenPackV4 WritePack(
     const std::string& outputDirectory, std::vector<CookedAssetV4> assets,
-    const std::vector<std::uint32_t>& sourceIndices, const GeometryCookRecipeV4& recipe,
-    std::uint32_t workerCount, CookEvidenceV4& evidence, std::vector<double>& pageFills) {
+    const std::vector<std::uint32_t>& sourceIndices, const std::vector<double>& maxInstanceScales, const GeometryCookRecipeV4& recipe,
+    std::uint32_t workerCount, CookEvidenceV4& evidence, std::vector<double>& pageFills,
+    const std::vector<const CoverageImageV5*>& maskCoverages, std::uint32_t sdfThreads) {
+    // From the exact leaf cut, before the assets are consumed by the product assembly.
+    MeshSdfSectionV1 sdf = BuildMeshSdfSection(assets, maxInstanceScales, maskCoverages,
+        sdfThreads != 0u ? sdfThreads : std::max(1u, workerCount), evidence);
     DecodedGeometryProductV1 product = AssembleDecodedGeometryProductV1(std::move(assets));
+    if (product.assets.size() != sdf.assetCount) throw std::runtime_error("mesh SDF asset count differs from the product");
     // Only the directory survives each bounded compression window.
     std::vector<EncodedBlock> blocks(product.pages.size() * 2u);
     const auto concurrency = std::max(1u, std::min(std::max(workerCount, 1u), std::uint32_t(product.pages.size())));
@@ -272,7 +312,10 @@ WrittenPackV4 WritePack(
     header.controlSectionOffset = AlignUp64(cursor + header.querySectionBytes,16u);
     header.controlSectionBytes = product.controlIndex.size();
     const auto blockOffset = AlignUp64(header.controlSectionOffset + header.controlSectionBytes,16u);
-    cursor = AlignUp64(blockOffset + blocks.size()*64u,256u);
+    // Mesh SDF directory follows the block directory inside metadata; its pages follow the geometry blocks.
+    header.sdfSectionOffset = AlignUp64(blockOffset + blocks.size()*64u,16u);
+    header.sdfSectionBytes = sdf.section.size();
+    cursor = AlignUp64(header.sdfSectionOffset + header.sdfSectionBytes,256u);
     header.pageBlobOffset = cursor;
     // Finalize metadata in place after the sequential payload stream: no
     // second payload spool and at most workerCount encoded page pairs live.
@@ -351,6 +394,18 @@ WrittenPackV4 WritePack(
         }
     } catch (...) { joinWorkers(); throw; }
     joinWorkers();
+    std::vector<EncodedBlock> sdfBlocks(sdf.pages.size());
+    ParallelFor(sdf.pages.size(), std::max(1u, workerCount), [&](std::size_t page) {
+        sdfBlocks[page] = EncodeBlock(sdf.pages[page], kAssetBlockKindMeshSdf, std::uint32_t(page));
+    });
+    for (auto& block : sdfBlocks) {
+        block.offset = cursor;
+        cursor += block.encodedBytes;
+        stream.write(reinterpret_cast<const char*>(block.encoded.data()), block.encodedBytes);
+        evidence.sdfCompressedBytes += block.encodedBytes;
+        std::vector<std::uint8_t>().swap(block.encoded);
+    }
+    if (!stream) throw std::runtime_error("Cannot append mesh SDF pages");
     header.fileBytes = cursor;
     const Hash256 recipeHash = Sha256(CanonicalRecipeJson(recipe));
     std::copy(recipeHash.begin(), recipeHash.end(), header.recipeHash);
@@ -373,6 +428,10 @@ WrittenPackV4 WritePack(
     for(std::size_t i=0u;i<blocks.size();++i) {
         WriteBlockRecord(bytes.data()+blockOffset+i*64u,blocks[i]);
     }
+    for (std::size_t page = 0u; page < sdfBlocks.size(); ++page) {
+        WriteBlockRecord(sdf.section.data() + sdf.layout.pageDirectoryOffset + page * kAssetBlockRecordBytes, sdfBlocks[page]);
+    }
+    std::copy(sdf.section.begin(), sdf.section.end(), bytes.begin() + std::ptrdiff_t(header.sdfSectionOffset));
     const auto productId=ProductIdentity(bytes,header);
     std::copy(productId.begin(),productId.end(),header.productId);
     WriteRecord(bytes,0u,header);
@@ -450,30 +509,49 @@ void WriteSceneManifest(
 WriteSceneResultV4 CookAndWriteSceneV4(
     const std::string& inputPath, const std::string& outputDirectory,
     const GeometryCookRecipeV4& recipe, std::uint64_t targetShardBytes,
-    std::uint32_t workerCount, GltfImportSelection selection) {
+    std::uint32_t workerCount, GltfImportSelection selection, std::uint32_t sdfThreads) {
     RequireLittleEndian(); ValidateRecipe(recipe);
     const auto started = std::chrono::steady_clock::now();
     CreateDirectories(outputDirectory);
     std::cerr << "phase=import\n";
     ImportedSceneV4 imported;
-    struct DomainExtent { std::string path; std::uint64_t offset, bytes; };
+    // maxInstanceScale: largest linear scale of any placement of the domain (mesh SDF resolution).
+    // coverage: absolute path of the MASK material's alpha coverage image (.ecov), or empty.
+    struct DomainExtent { std::string path; std::uint64_t offset, bytes; double maxInstanceScale; std::string coverage; };
     std::vector<DomainExtent> domainPaths;
+    std::map<std::string, CoverageImageV5> coverageImages;
     if (selection.domainList) {
         std::ifstream list(NativePath(inputPath));
         std::string path;
         std::uint64_t domainBytes = 0u;
         while (std::getline(list, path)) {
             if (path.empty() || domainPaths.size() >= 64u) throw std::runtime_error("Prototype domain list exceeds capacity");
-            const auto first = path.find('\t'), second = path.find('\t', first == std::string::npos ? 0u : first + 1u);
-            if (first == std::string::npos || second == std::string::npos)
-                throw std::runtime_error("Prototype domain requires offset, length and absolute path");
+            const auto first = path.find('\t');
+            const auto second = first == std::string::npos ? std::string::npos : path.find('\t', first + 1u);
+            const auto third = second == std::string::npos ? std::string::npos : path.find('\t', second + 1u);
+            const auto fourth = third == std::string::npos ? std::string::npos : path.find('\t', third + 1u);
+            if (fourth == std::string::npos)
+                throw std::runtime_error("Prototype domain requires offset, length, max instance scale, MASK coverage and absolute path");
             const auto parse = [](const std::string& text) {
                 if (text.empty() || text.find_first_not_of("0123456789") != std::string::npos)
                     throw std::runtime_error("Invalid domain extent number");
                 return std::uint64_t(std::stoull(text));
             };
             const auto offset = parse(path.substr(0, first)), bytes = parse(path.substr(first + 1u, second - first - 1u));
-            path = path.substr(second + 1u);
+            const std::string scaleText = path.substr(second + 1u, third - second - 1u);
+            if (scaleText.empty() || scaleText.find_first_not_of("0123456789.eE+-") != std::string::npos)
+                throw std::runtime_error("Invalid domain instance scale");
+            const double maxInstanceScale = std::stod(scaleText);
+            MeshSdfAssetBrixelSizeV1(maxInstanceScale); // rejects zero, negative and non-finite scales
+            std::string coverage = path.substr(third + 1u, fourth - third - 1u);
+            if (coverage == "-") {
+                coverage.clear();
+            } else {
+                if (coverage.empty() || !NativePath(coverage).is_absolute())
+                    throw std::runtime_error("Domain MASK coverage must be '-' or an absolute path");
+                if (!coverageImages.count(coverage)) coverageImages.emplace(coverage, ReadCoverageImageV5(coverage));
+            }
+            path = path.substr(fourth + 1u);
             if (!NativePath(path).is_absolute()) throw std::runtime_error("Domain extent path must be absolute");
             const auto sourceBytes = FileSize(path);
             if (offset > sourceBytes || bytes > sourceBytes - offset) throw std::runtime_error("Domain extent exceeds source");
@@ -485,7 +563,7 @@ WriteSceneResultV4 CookAndWriteSceneV4(
             instance.sourcePrimitive = std::uint32_t(domainPaths.size());
             instance.worldTransform = {1,0,0,0,0,1,0,0,0,0,1,0,0,0,0,1};
             imported.instances.push_back(instance);
-            domainPaths.push_back({path, offset, bytes});
+            domainPaths.push_back({path, offset, bytes, maxInstanceScale, coverage});
         }
         if (!list.eof()) throw std::runtime_error("Cannot read prototype domain list");
     } else if (selection.canonicalInput) {
@@ -504,6 +582,10 @@ WriteSceneResultV4 CookAndWriteSceneV4(
         }), imported.instances.end());
     }
     if (imported.instances.empty()) throw std::runtime_error("Selected source has no primitive placements");
+    // The direct glTF path writes one pack per asset as it goes, so it uses the largest instance
+    // scale of the whole selection for every asset: never coarser than 0.1 m for any instance.
+    double sceneMaxInstanceScale = 0.0;
+    for (const auto& instance : imported.instances) sceneMaxInstanceScale = std::max(sceneMaxInstanceScale, MaxLinearScaleV1(instance.worldTransform));
     WriteSceneResultV4 result;
     result.evidence.sourceBytes = FileSize(inputPath);
     std::map<std::pair<std::uint32_t, std::uint32_t>, std::uint32_t> tasks;
@@ -512,6 +594,8 @@ WriteSceneResultV4 CookAndWriteSceneV4(
     std::vector<CookedAssetV4> cooked;
     std::vector<CookedAssetV4> prototypeDomains;
     std::vector<std::uint32_t> prototypeIndices;
+    std::vector<double> prototypeScales;
+    std::vector<std::string> prototypeCoverages;
     std::vector<double> pageFills;
     std::uint64_t bootstrapPayloadBytes = 0u;
     for (auto& [task, assetIndex] : tasks) {
@@ -544,7 +628,24 @@ WriteSceneResultV4 CookAndWriteSceneV4(
                 result.evidence.uniqueGeometryBytes += domain.vertices.size() * sizeof(CanonicalVertex) + domain.indices.size() * sizeof(std::uint32_t);
         }
         const auto existing = assetsByContent.find(identity);
-        if (existing != assetsByContent.end()) { assetIndex = existing->second; continue; }
+        if (existing != assetsByContent.end()) {
+            assetIndex = existing->second;
+            // A shared prototype serves every placement of every domain that dedups to it.
+            if (selection.domainList) {
+                const auto slot = std::find(prototypeIndices.begin(), prototypeIndices.end(), assetIndex);
+                if (slot == prototypeIndices.end()) throw std::runtime_error("Deduplicated domain has no prototype slot");
+                auto& scale = prototypeScales[std::size_t(slot - prototypeIndices.begin())];
+                scale = std::max(scale, domainPaths.at(task.second).maxInstanceScale);
+                // Asset identity excludes the material (bindings are external), so two domains with the same
+                // geometry may carry different alpha. No single coverage is right for both: leave MASK excluded.
+                auto& coverage = prototypeCoverages[std::size_t(slot - prototypeIndices.begin())];
+                if (coverage != "\n" && coverage != domainPaths.at(task.second).coverage) {
+                    coverage = "\n"; // conflict marker, never a path
+                    ++result.evidence.sdfMaskCoverageConflicts;
+                }
+            }
+            continue;
+        }
         assetIndex = std::uint32_t(cooked.size());
         assetsByContent.emplace(identity, assetIndex);
         for (const auto& group : asset.groups) if (group.flags & kGroupBootstrap) bootstrapPayloadBytes += group.bytes.size();
@@ -561,12 +662,21 @@ WriteSceneResultV4 CookAndWriteSceneV4(
         if (selection.domainList) {
             prototypeDomains.push_back(std::move(packAssets[0]));
             prototypeIndices.push_back(assetIndex);
+            prototypeScales.push_back(domainPaths.at(task.second).maxInstanceScale);
+            prototypeCoverages.push_back(domainPaths.at(task.second).coverage);
         } else {
-            result.packs.push_back(WritePack(outputDirectory, std::move(packAssets), {assetIndex}, recipe, std::max(1u, workerCount), result.evidence, pageFills));
+            result.packs.push_back(WritePack(outputDirectory, std::move(packAssets), {assetIndex}, {sceneMaxInstanceScale}, recipe,
+                std::max(1u, workerCount), result.evidence, pageFills, {nullptr}, sdfThreads));
         }
     }
     if (selection.domainList) {
-        result.packs.push_back(WritePack(outputDirectory, std::move(prototypeDomains), prototypeIndices, recipe, std::max(1u, workerCount), result.evidence, pageFills));
+        std::vector<const CoverageImageV5*> coverages;
+        for (const auto& coverage : prototypeCoverages) {
+            const auto found = coverageImages.find(coverage);
+            coverages.push_back(found == coverageImages.end() ? nullptr : &found->second);
+        }
+        result.packs.push_back(WritePack(outputDirectory, std::move(prototypeDomains), prototypeIndices, prototypeScales, recipe,
+            std::max(1u, workerCount), result.evidence, pageFills, coverages, sdfThreads));
     }
     for (auto& instance : imported.instances) instance.assetIndex = tasks.at({instance.sourceMesh, instance.sourcePrimitive});
     result.scenePath = JoinPath(outputDirectory, selection.domainList ? "prototype.json" : "scene.oescene");
@@ -608,8 +718,10 @@ void ValidateOegPackV4File(const std::string& path, bool verifyPages) {
     OegPackHeaderV4 header{}; DecodeRecordV4(bytes.data(), &header);
     if (!std::equal(kOegPackMagicV4.begin(), kOegPackMagicV4.end(), header.magic)) throw std::runtime_error("invalid OEGPACK magic");
     if (header.formatMajor != kOegPackFormatMajorV4 || header.formatMinor != 0u) throw std::runtime_error("OEGPACK geometry requires V6.0; recook source");
-    if (header.endianMarker != kOegPackEndianMarker || header.headerBytes != kOegPackHeaderBytesV4 ||
-        header.reserved1[0] || header.reserved1[1]) throw std::runtime_error("invalid endian/header contract");
+    if (header.endianMarker != kOegPackEndianMarker || header.headerBytes != kOegPackHeaderBytesV4)
+        throw std::runtime_error("invalid endian/header contract");
+    if ((header.sdfSectionBytes == 0u) != (header.sdfSectionOffset == 0u) || header.sdfSectionBytes >= kInvalidId)
+        throw std::runtime_error("mesh SDF section range is noncanonical");
     if (header.pageShift != 18u || header.pageBytes != kGeometryPageBytesV4) throw std::runtime_error("invalid V3 page size contract");
     if (header.flags != 0u || header.defaultCodec != kPageCodecZstdFrame || header.reserved0 != 0u) throw std::runtime_error("header flags/default codec/reserved bytes are invalid");
     if (header.fileBytes != fileBytes || header.pageBlobOffset > fileBytes || header.pageBlobOffset > 512ull * 1024u * 1024u) throw std::runtime_error("pack file size is inconsistent");
@@ -641,6 +753,10 @@ void ValidateOegPackV4File(const std::string& path, bool verifyPages) {
     validateTable(header.controlSectionOffset, std::uint32_t(header.controlSectionBytes), 1u, 16u, "control section");
     const auto blockOffset=AlignUp64(header.controlSectionOffset+header.controlSectionBytes,16u);
     validateTable(blockOffset,header.pageCount*2u,64u,16u,"asset blocks");
+    if (header.sdfSectionBytes != 0u) {
+        if (header.sdfSectionOffset != AlignUp64(previousTableEnd,16u)) throw std::runtime_error("mesh SDF section does not follow the block directory");
+        validateTable(header.sdfSectionOffset, std::uint32_t(header.sdfSectionBytes), 1u, 16u, "mesh SDF section");
+    }
     if (AlignUp64(previousTableEnd,256u)!=header.pageBlobOffset) throw std::runtime_error("Noncanonical block directory extent");
     std::vector<std::uint8_t> metadata(bytes.begin(), bytes.begin() + header.pageBlobOffset);
     const Hash256 expectedPackHash = [&]() { Hash256 h{}; std::copy(header.packContentHash, header.packContentHash + 32u, h.begin()); return h; }();
@@ -717,6 +833,8 @@ void ValidateOegPackV4File(const std::string& path, bool verifyPages) {
         if (std::find(reachedGroups.begin(), reachedGroups.end(), 0u) != reachedGroups.end()) throw std::runtime_error("asset contains a group unreachable from its roots");
     }
     const auto query=ValidateQueryIndex(bytes.data()+header.querySectionOffset,std::size_t(header.querySectionBytes),header,assets,groups,hierarchy);
+    const MeshSdfSectionViewV1 sdf = header.sdfSectionBytes == 0u ? MeshSdfSectionViewV1{} :
+        ValidateMeshSdfSectionV1(bytes.data() + header.sdfSectionOffset, header.sdfSectionBytes, header.assetCount);
     std::vector<std::vector<std::uint8_t>> leafSeen(assets.size());
     std::vector<std::uint32_t> leafCount(assets.size(),0u);
     if(verifyPages)for(std::size_t a=0u;a<assets.size();++a)leafSeen[a].resize((std::uint64_t(assets[a].sourceTriangleCount)+7u)/8u,0u);
@@ -853,6 +971,19 @@ void ValidateOegPackV4File(const std::string& path, bool verifyPages) {
             identityGroupIds, identityPayloadBytes, identityPayloadDigests);
         if (!std::equal(pageIdentity.begin(), pageIdentity.end(), page.decodedContentHash128)) {
             throw std::runtime_error("decoded page identity mismatch");
+        }
+    }
+    for (std::uint32_t page = 0u; page < sdf.pageCount; ++page) {
+        const auto* record = bytes.data() + header.sdfSectionOffset + sdf.pageDirectoryOffset + std::size_t(page) * kAssetBlockRecordBytes;
+        const std::uint32_t pageBricks = std::min(kMeshSdfBricksPerPageV1, sdf.brickCount - page * kMeshSdfBricksPerPageV1);
+        if (Word(record, 48u) > 1u || Word(record, 44u) != pageBricks * kMeshSdfBrickBytesV1)
+            throw std::runtime_error("mesh SDF page record is invalid");
+        const auto decoded = DecodeBlock(input, fileBytes, record, kAssetBlockKindMeshSdf, page, previousEnd, verifyPages);
+        if (!verifyPages) continue;
+        for (std::uint32_t brick = 0u; brick < pageBricks; ++brick) {
+            const auto* samples = decoded.data() + std::size_t(brick) * kMeshSdfBrickBytesV1;
+            if (std::all_of(samples, samples + kMeshSdfBrickBytesV1, [](std::uint8_t v) { return v == 255u; }))
+                throw std::runtime_error("mesh SDF stores a brick without any sample inside the band");
         }
     }
     if (previousEnd != fileBytes) throw std::runtime_error("pack has trailing or unindexed page bytes");
