@@ -25,7 +25,7 @@
     "engine/tools/asset-core/include/eengine_asset/NativePath.h": "e9fbfa489468df1e7ef86e80d73cc9bdf9abfb01162a39827300d2d482b5b104",
     "engine/tools/asset-core/include/eengine_asset/OegPackCodec.h": "fb3191e80a0c87a61456693e0b02a8378b60f3370e0dacb6565822b636f780c1",
     "engine/tools/asset-core/include/eengine_asset/OegPackFormat.h": "04051297c6a6b9b8279204a4cc6ff893012fcdf14a59bf716a580497bee2e532",
-    "engine/tools/asset-core/include/eengine_asset/OegPackWriter.h": "617a5db15c0535e2aa7e77e0ef15f520f2ebe57c39893783c3a4812cd3cbd8bb",
+    "engine/tools/asset-core/include/eengine_asset/OegPackWriter.h": "d8398b7a7d8774056aa6fcd7839e2cfaeb8cda6aafbb2077263eba5cbe17eb81",
     "engine/tools/asset-core/include/eengine_asset/PositionQuantization.h": "320f92900d3dd12ebee907a6442efee14fb51a412e1b4a17eff677c803c49fc1",
     "engine/tools/asset-core/include/eengine_asset/VegetationFormat.h": "40b856d6af19ca05611845fe74787bbf6064202c78165979305c75438115e5e9",
     "engine/tools/asset-core/src/geometry/CanonicalGeometry.cpp": "113c49bc5ae5246c198cae3addc5ee90d6300308a961b83befd6ac636187da2b",
