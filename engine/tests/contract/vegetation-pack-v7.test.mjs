@@ -14,19 +14,18 @@ installGeometryZstdNodeHost();
 const root = fileURLToPath(new URL("../../../", import.meta.url));
 const out = join(root, ".local/vegetation-pack-v7-oracle");
 const cooker = nativeToolPath(NATIVE_TOOL_OUTPUTS.cooker, "EENGINE_NATIVE_COOKER_OUTPUT");
-// Pine prototypes (local, not in git): a cardified MASK part with coverage (ground handoff in a patch
-// -> 0-group scatter-patch domain) and an opaque part (PART_PROXY groups in an assembly domain).
-const sampleJob = join(root, ".local/pine-vegetation/patch-sample/job.txt");
+// In-repo Pine prototypes (engine/tests/fixtures/vegetation-pack-v7, ~38 KB): a cardified MASK part
+// (material 3) with a 64x64 box-downsampled coverage image (ground handoff in a patch -> 0-group
+// scatter-patch domain) and an opaque part (material 12; PART_PROXY groups in an assembly domain).
+const fixtures = join(root, "engine/tests/fixtures/vegetation-pack-v7");
 
 const BOOT = 1, PROXY = 128;
 const sha = (bytes) => new Uint8Array(createHash("sha256").update(bytes).digest());
 
 /** Small synthetic job: assembly "tree" (opaque part, PART_PROXY) + patch "grass" (coverage part, 0 groups). */
 function writeJob(dir) {
-  const parts = readFileSync(sampleJob, "utf8").split(/\r?\n/).filter((l) => l.startsWith("part "));
-  const withCoverage = parts.find((l) => !l.endsWith(" -")), opaque = parts.find((l) => l.endsWith(" -"));
-  if (!withCoverage || !opaque) return null;
-  const [, , m0, p0, c0] = withCoverage.split(" "), [, , m1, p1] = opaque.split(" ");
+  const m0 = 3, p0 = join(fixtures, "mask-part.canonical"), c0 = join(fixtures, "coverage-m003-64.ecov");
+  const m1 = 12, p1 = join(fixtures, "opaque-part.canonical");
   const place = (part, x, z, s) => `c ${part} ${s} 0 0 0 ${s} 0 0 0 ${s} ${x} 0 ${z}`;
   const job = [
     `part 0 ${m0} ${p0} ${c0}`, `part 1 ${m1} ${p1} -`,
@@ -103,7 +102,6 @@ function cliValidate(path, metadataOnly) {
 
 test("OEGPACK 7 oracle: C++ and TS agree on synthetic vegetation packs and reject §3.9 violations", async (t) => {
   if (!existsSync(cooker)) return t.skip("原生 cooker 未构建（npm --prefix engine run build:native-cooker）");
-  if (!existsSync(sampleJob)) return t.skip("本地 Pine 部件原型不存在（.local/pine-vegetation/patch-sample）");
   rmSync(out, { recursive: true, force: true });
   mkdirSync(out, { recursive: true });
   const job = writeJob(out);
@@ -122,7 +120,7 @@ test("OEGPACK 7 oracle: C++ and TS agree on synthetic vegetation packs and rejec
   assert.equal(cpp.firstFrameEnd, summary.pack.firstFrameEnd);
   const h = layout(original);
   const patch = h.assets.find((a) => (a.flags & 4) !== 0), domain = h.assets.find((a) => (a.flags & 2) !== 0);
-  const part = h.assets.find((a) => (a.flags & 1) !== 0 && a.bootstrapCount > 0);
+  const part = h.assets.filter((a) => (a.flags & 1) !== 0 && a.bootstrapCount > 0).sort((x, y) => y.groupCount - x.groupCount)[0];
   assert.ok(patch && patch.groupCount === 0 && patch.bootstrapCount === 0, "patch domain is not a 0-group ground handoff");
   const proxyGroups = [];
   for (let g = domain.groupBegin; g < domain.groupBegin + domain.groupCount; g++) if (h.groupFlags(g) & PROXY) proxyGroups.push(g);
@@ -157,7 +155,13 @@ test("OEGPACK 7 oracle: C++ and TS agree on synthetic vegetation packs and rejec
     },
     "PART_PROXY 带 bootstrap": (b, l) => setGroupFlags(b, l, proxyGroups[0], l.groupFlags(proxyGroups[0]) | BOOT),
     "普通资产 0 bootstrap 页": (b, l) => l.v.setUint32(part.at + 100, 0, true),
-    "codec 2 几何块": (b, l) => l.v.setUint32(l.blocks + 48, 2, true)
+    "codec 2 几何块": (b, l) => l.v.setUint32(l.blocks + 48, 2, true),
+    "非 bootstrap 页块偏移落进首帧范围": (b, l) => {
+      const p = ts.bootstrapPageCount;
+      assert.ok(p < l.pageCount, "no non-bootstrap page");
+      // Point the first non-bootstrap page's geometry block at offset 0, i.e. inside [0, firstFrameEnd).
+      l.v.setBigUint64(l.blocks + p * 128 + 32, 0n, true);
+    }
   };
   let rejected = 0;
   for (const [name, corrupt] of Object.entries(corruptions)) {
@@ -170,5 +174,5 @@ test("OEGPACK 7 oracle: C++ and TS agree on synthetic vegetation packs and rejec
     await assert.rejects(openOegPackV7(new MemoryRangeReadablePackV6(bytes)), /./, `TS accepts: ${name}`);
     ++rejected;
   }
-  assert.equal(rejected, 6);
+  assert.equal(rejected, 7);
 });
