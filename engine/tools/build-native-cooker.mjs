@@ -99,6 +99,10 @@ const args = [
   "-DNOMINMAX",
   "-DZSTD_LEGACY_SUPPORT=0",
   "-DZSTD_DISABLE_ASM=1",
+  // Pinned clipper2 uses std::back_inserter without <iterator>; libstdc++ includes it
+  // transitively, libc++ (llvm-mingw) does not. Force-include instead of editing the
+  // hash-pinned vendor header.
+  ...(msvcTarget ? ["/FIiterator"] : ["-include", "iterator"]),
   `-I${join(coreDir, "include")}`,
   `-I${meshoptimizerDir}`,
   `-I${join(clipper.dir, "include")}`,

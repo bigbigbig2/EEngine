@@ -1,12 +1,18 @@
 {
-  "featured": ["sponza", "sssr-kitchen"],
-  "hidden": ["bistro-texture-compression"],
+  "featured": [
+    "sponza",
+    "sssr-kitchen"
+  ],
+  "hidden": [
+    "bistro-texture-compression"
+  ],
   "order": [
     "sponza",
     "forest",
     "sssr-kitchen",
     "xegtao-living-room",
     "sky-atmosphere",
+    "sky-clouds",
     "hello-hdr-gltf",
     "dungeon-warkarma-texture-compression",
     "scgi-cornell-box",
@@ -15,13 +21,42 @@
     "surface-cache-gi-lab"
   ],
   "categories": {
-    "integrated": ["sponza", "dungeon-warkarma-texture-compression"],
-    "geometry": ["forest", "hello-cube", "hello-hdr-gltf"],
-    "lighting": ["sky-atmosphere", "scgi-cornell-box", "xegtao-living-room"],
-    "gi": ["sponza", "scgi-cornell-box", "surface-cache-gi-lab"],
-    "reflections": ["sssr-kitchen", "sponza"],
-    "atmosphere": ["sky-atmosphere"],
-    "temporal": ["sky-atmosphere", "sssr-kitchen", "xegtao-living-room"],
-    "basics": ["hello-cube", "hello-hdr-gltf"]
+    "integrated": [
+      "sponza",
+      "dungeon-warkarma-texture-compression"
+    ],
+    "geometry": [
+      "forest",
+      "hello-cube",
+      "hello-hdr-gltf"
+    ],
+    "lighting": [
+      "sky-atmosphere",
+      "scgi-cornell-box",
+      "xegtao-living-room",
+      "sky-clouds"
+    ],
+    "gi": [
+      "sponza",
+      "scgi-cornell-box",
+      "surface-cache-gi-lab"
+    ],
+    "reflections": [
+      "sssr-kitchen",
+      "sponza"
+    ],
+    "atmosphere": [
+      "sky-atmosphere",
+      "sky-clouds"
+    ],
+    "temporal": [
+      "sky-atmosphere",
+      "sssr-kitchen",
+      "xegtao-living-room"
+    ],
+    "basics": [
+      "hello-cube",
+      "hello-hdr-gltf"
+    ]
   }
 }

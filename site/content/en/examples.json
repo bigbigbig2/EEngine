@@ -46,5 +46,13 @@
   "bistro-texture-compression": {
     "title": "Bistro Exterior",
     "description": "An optional local Bistro scene. Not part of the current curated gallery."
+  },
+  "sea-island": {
+    "title": "Sea Island",
+    "description": "Procedural sea island starter: physical sky, three-layer volumetric clouds, height fog and VSM. Island, bamboo, water and moonlight are added in stages."
+  },
+  "sky-clouds": {
+    "title": "Sky & Clouds",
+    "description": "Mesa Commons ground with a sky study: physical atmosphere, three volumetric cloud layers, height fog and day / dusk / sunset / night presets."
   }
 }

@@ -43,7 +43,9 @@ fn classify(@builtin(global_invocation_id) id: vec3u) {
       transport = CloudOptics(optics[0], optics[1]);
     } else {
       let distance = maximum * .001;
-      let position = (vec2f(id.xy) + .5) / f32(cloud_view.size.w) - .5;
+      // The cloud grid is unjittered; sample it where this jittered pixel looks.
+      let jitter_px = camera.projection_matrix[2].xy * vec2f(.5, -.5) * vec2f(size);
+      let position = (vec2f(id.xy) + .5 + jitter_px) / f32(cloud_view.size.w) - .5;
       let base = vec2i(floor(position));
       let fraction = fract(position);
       var sum_l = vec3f(0.0);
