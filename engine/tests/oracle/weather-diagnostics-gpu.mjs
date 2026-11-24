@@ -31,7 +31,7 @@ export async function runWeatherDiagnosticsGpu() {
     renderer.temporal_jitter_enabled = false;
     renderer.device.addEventListener("uncapturederror", (e) => errors.push(e.error.message));
     const scene = new Scene();
-    scene.physical_environment.weather.configure({ enabled: true, coverage: 0.65 });
+    scene.physical_environment.weather.configure({ enabled: true, coverage: 0.65, viewDivisor: 4, viewPhaseStride: 2, marchJitter: false }); // pinned: asserts 2x2 phase counts and byte-equal frames
     const material = new StandardMaterial();
     material.transparency_mode = 2;
     material.draw_side = 1;
@@ -217,7 +217,7 @@ export async function runWeatherDiagnosticsGpu() {
       return m;
     }
     const empty = new Scene();
-    empty.physical_environment.weather.configure({ enabled: true, coverage: 0.65 });
+    empty.physical_environment.weather.configure({ enabled: true, coverage: 0.65, viewDivisor: 4, viewPhaseStride: 2, marchJitter: false }); // pinned: asserts 2x2 phase counts and byte-equal frames
     empty.volumetrics.configureHeight({enabled:true,extinction:[.0001,.0001,.0001],
       scattering:[.00008,.00008,.00008],heightFalloff:.005,maxDistance:6000,shadows:true});
     const emptyView = renderer.createView({ scene: empty, camera, target, fixedExposure: 8 });

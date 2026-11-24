@@ -25,8 +25,13 @@ export async function runWeatherM3Gpu(device) {
   const graphics = new GraphicsContext(device);
   const input = new PhysicalEnvironmentInput();
   const base = input.weather.snapshot().layers;
+  // This oracle verifies the 2x2 four-phase sparse closure against a full
+  // reference; pin it instead of following the engine default (4x4 + march
+  // jitter since 2026-11-24, whose per-refresh offsets differ from the reference).
   input.weather.configure({
     enabled: true,
+    viewPhaseStride: 2,
+    marchJitter: false,
     coverage: 0.65,
     layers: base.map((l) => ({ ...l, density: l.density * 0.01 }))
   });

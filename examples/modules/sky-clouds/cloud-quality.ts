@@ -85,6 +85,10 @@ export interface CloudScenarioResult {
     /** band1px / band4px: near 0 means fine detail is missing (blurry). */
     fineToCoarse: number;
   };
+  /** Horizontal banding: mean |row-coherent second difference| (luma/255 units ×255).
+   * sky = non-cloud pixels, cloud = cloud-mask pixels. Noise averages out along a
+   * row; only full-width stripes survive. */
+  stripes: { sky: number; cloud: number };
   fps: number;
   images?: { frame: string; flicker: string; zoom: string };
 }
@@ -260,6 +264,27 @@ function analyse(name: string, label: string, capture: Capture & { fps: number }
     gradient += 0.5 * Math.hypot(gx, gy);
   }
   const n = Math.max(1, indices.length);
+  // Row banding: per row, average the vertical second difference over the
+  // masked pixels; random noise cancels, horizontal stripes do not.
+  const stripeOf = (cloud: boolean) => {
+    let total = 0,
+      rows = 0;
+    for (let y = 1; y + 1 < height; y++) {
+      let sum = 0,
+        k = 0;
+      for (let x = 0; x < width; x++) {
+        const i = y * width + x;
+        if (Boolean(mask[i]) !== cloud) continue;
+        sum += frame[i]! - 0.5 * (frame[i - width]! + frame[i + width]!);
+        k++;
+      }
+      if (k >= width / 8) {
+        total += Math.abs(sum / k);
+        rows++;
+      }
+    }
+    return rows ? total / rows : 0;
+  };
   const band1 = Math.sqrt(e1 / n),
     band2 = Math.sqrt(e2 / n),
     band4 = Math.sqrt(e4 / n);
@@ -288,13 +313,14 @@ function analyse(name: string, label: string, capture: Capture & { fps: number }
       band4px: round(band4),
       fineToCoarse: round(band1 / Math.max(band4, 1e-6))
     },
+    stripes: { sky: round(stripeOf(false)), cloud: round(stripeOf(true)) },
     fps: round(capture.fps, 1)
   };
-  if (images) result.images = renderImages(capture, deviation);
+  if (images) result.images = renderImages(capture, deviation, mask);
   return result;
 }
 
-function renderImages(capture: Capture, deviation: Float32Array) {
+function renderImages(capture: Capture, deviation: Float32Array, mask: ArrayLike<number | boolean>) {
   const { width, height } = capture;
   const toUrl = (data: Uint8ClampedArray<ArrayBuffer>, w: number, h: number) => {
     const canvas = document.createElement("canvas");
@@ -313,11 +339,23 @@ function renderImages(capture: Capture, deviation: Float32Array) {
     heat[i * 4 + 2] = 255 * Math.max(0, v * 3 - 2);
     heat[i * 4 + 3] = 255;
   }
-  // 4× nearest-neighbour zoom of the crop centre, to inspect stair steps.
+  // 4× nearest-neighbour zoom centred on the cloud mask (the crop centre is
+  // often empty sky), to inspect stair steps and banding on cloud edges.
   const zw = Math.floor(width / 4),
-    zh = Math.floor(height / 4),
-    zx = Math.floor((width - zw) / 2),
-    zy = Math.floor((height - zh) / 2);
+    zh = Math.floor(height / 4);
+  let cx = 0,
+    cy = 0,
+    cn = 0;
+  for (let i = 0; i < width * height; i++)
+    if (mask[i]) {
+      cx += i % width;
+      cy += (i / width) | 0;
+      cn++;
+    }
+  const centreX = cn ? cx / cn : width / 2,
+    centreY = cn ? cy / cn : height / 2;
+  const zx = Math.max(0, Math.min(width - zw, Math.round(centreX - zw / 2))),
+    zy = Math.max(0, Math.min(height - zh, Math.round(centreY - zh / 2)));
   const zoom = new Uint8ClampedArray(zw * 4 * zh * 4 * 4);
   for (let y = 0; y < zh * 4; y++)
     for (let x = 0; x < zw * 4; x++) {

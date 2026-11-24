@@ -6,7 +6,7 @@ import {
   CLOUD_DENSITY_WGSL,
   CLOUD_STRUCTURED_SAMPLING_WGSL
 } from "../../shaders/clouds.js";
-import { packCloudParameters } from "./PhysicalWeather.js";
+import { CLOUD_VIEW_DIVISOR_DEFAULT, CLOUD_VIEW_PHASE_STRIDE_DEFAULT, packCloudParameters } from "./PhysicalWeather.js";
 import type { PhysicalEnvironmentSnapshot } from "./PhysicalEnvironmentState.js";
 import type { GPUCommandContext } from "../../framegraph/GPUCommandContext.js";
 
@@ -444,8 +444,8 @@ ${CLOUD_STRUCTURED_SAMPLING_WGSL}
       ]),
       revision: weather.revision,
       prefixBudgetBytes: weather.prefixBudgetBytes,
-      viewDivisor: weather.viewDivisor ?? 4,
-      viewPhaseStride: weather.viewPhaseStride ?? 2,
+      viewDivisor: weather.viewDivisor ?? CLOUD_VIEW_DIVISOR_DEFAULT,
+      viewPhaseStride: weather.viewPhaseStride ?? CLOUD_VIEW_PHASE_STRIDE_DEFAULT,
       totalTau: totalTauTexture.createView({ dimension: "2d-array" }),
       shadowTexture: shadow,
       irradiance,

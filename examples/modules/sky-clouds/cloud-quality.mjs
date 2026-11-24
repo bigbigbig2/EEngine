@@ -121,6 +121,8 @@ function printTable(value) {
           "1px 细节": s.sharpness.band1px,
           "4px 细节": s.sharpness.band4px,
           "细节比": s.sharpness.fineToCoarse,
+          "条纹 天空": s.stripes?.sky,
+          "条纹 云": s.stripes?.cloud,
           "云像素": s.cloudCoverage,
           FPS: s.fps
         }

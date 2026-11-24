@@ -67,7 +67,7 @@ export interface PhysicalWeatherSnapshot {
   readonly marchLightScale?: number;
   /** View cloud grid divisor: the cloud transport is integrated at
    * internal resolution / viewDivisor (4 = original quarter resolution,
-   * 3 ≈ 1.8x the rays, 2 = 4x the rays and sharpest). Absent means 4. */
+   * 3 ≈ 1.8x the rays, 2 = 4x the rays). Absent means 2. */
   readonly viewDivisor?: 1 | 2 | 3 | 4;
   /** Elongate noise cells along the wind (1 = isotropic, 3 = 3x longer). */
   readonly shapeStretch?: number;
@@ -81,10 +81,11 @@ export interface PhysicalWeatherSnapshot {
    * re-integrated every stride² frames and reprojected in between. 2 (the
    * original 2x2, 1/4 of the pixels per frame) or 4 (4x4, 1/16 per frame:
    * a 1/2 grid then costs about as many rays as the default 1/4 grid).
-   * Absent means 2. */
+   * Absent means 4. */
   readonly viewPhaseStride?: 2 | 4 | 8;
-  /** Sky composite magnification filter: "smooth" (cubic B-spline, the
-   * default) or "sharp" (Catmull-Rom clamped to the nearest 2x2 texels). */
+  /** Sky composite magnification filter: "smooth" (cubic B-spline) or
+   * "sharp" (Catmull-Rom clamped to the nearest 2x2 texels). Absent = sharp
+   * below the 1/4 grid, smooth on it; sharp is never used on the 1/4 grid. */
   readonly cloudUpsample?: "smooth" | "sharp" | "cubic";
   /** Toward-sun self-shadow samples per lighting evaluation. 2 (absent) is
    * the original 150 m probe; 4-8 cover selfShadowDistance metres. */
@@ -99,7 +100,8 @@ export interface PhysicalWeatherSnapshot {
    * original fixed 100 m LOD threshold; 1 = one texel per pixel. */
   readonly noiseFilter?: number;
   /** Jitter view-ray density slices per refresh; the temporal reconstruction
-   * accumulates them, removing slice banding ("wood grain"). Absent = off. */
+   * accumulates them, removing slice banding ("wood grain"). Absent = on
+   * (row banding on clouds 0.66 off -> 0.37 on, 2026-11-24). */
   readonly marchJitter?: boolean | "spatial";
   /** Temporal accumulation cap: a refreshed cloud pixel blends at
    * 1 / (historySamples + 2) at most. Higher converges march jitter further
@@ -127,7 +129,25 @@ const layer = (altitude: number, thickness: number, density: number, detail = 1)
   });
 
 export const CLOUD_SHAPE_SCALE_DEFAULT = 20000;
+/** Default view cloud grid: 1/2 internal resolution with a 4x4 interleave
+ * (1/64 of internal pixels traced per frame). The former 1/4 grid magnified
+ * every cloud texel to 4x4 screen pixels: smooth lost all erosion detail,
+ * sharp produced stair-stepped edges. Measured 2026-11-24: static 1px detail
+ * 0.67 -> 1.20, cloud GPU +~0.3 ms (sky-clouds, Turing, 1080p). */
+export const CLOUD_VIEW_DIVISOR_DEFAULT = 2;
+export const CLOUD_VIEW_PHASE_STRIDE_DEFAULT = 4;
 export const CLOUD_DETAIL_SCALE_DEFAULT = 2500;
+/** Composite filter code (reserved.w): 0 smooth, 1 sharp, 2 cubic. Sharp is
+ * clamped to the nearest 2x2 cloud texels, which on a 1/4 grid flattens each
+ * 4x4 screen block into stair steps, so it falls back to smooth there. */
+export function cloudUpsampleMode(weather: { readonly cloudUpsample?: "smooth" | "sharp" | "cubic"; readonly viewDivisor?: number }): number {
+  const divisor = weather.viewDivisor ?? CLOUD_VIEW_DIVISOR_DEFAULT;
+  // Absent: sharp below the 1/4 grid (smooth B-spline on a 1/2 grid measured
+  // the same 1px detail as the old 1/4 grid, 0.68 vs 1.20 sharp).
+  const mode = weather.cloudUpsample ?? (divisor >= 4 ? "smooth" : "sharp");
+  if (mode === "sharp") return divisor >= 4 ? 0 : 1;
+  return mode === "cubic" ? 2 : 0;
+}
 const validScale = (value: number | undefined, low: number, high: number): boolean =>
   value === undefined || (Number.isFinite(value) && value >= low && value <= high);
 
@@ -145,7 +165,8 @@ export class PhysicalWeatherInput {
     shapeScale: CLOUD_SHAPE_SCALE_DEFAULT,
     detailScale: CLOUD_DETAIL_SCALE_DEFAULT,
     marchStepScale: 1,
-    viewDivisor: 4,
+    viewDivisor: CLOUD_VIEW_DIVISOR_DEFAULT,
+    viewPhaseStride: CLOUD_VIEW_PHASE_STRIDE_DEFAULT,
   });
 
   snapshot(): PhysicalWeatherSnapshot {
@@ -294,7 +315,7 @@ export function packCloudParameters(
   data.set([...anchor, 0], 52);
   data.set([weather.marchStepScale ?? 1, weather.shapeStretch ?? 1, weather.marchLightScale ?? 0, weather.shapeShear ?? 0], 76);
   // reserved.x is written by the owner (physical source flag).
-  data.set([weather.warpAmount ?? 0, weather.warpScale ?? 0, weather.cloudUpsample === "sharp" ? 1 : weather.cloudUpsample === "cubic" ? 2 : 0], 73);
+  data.set([weather.warpAmount ?? 0, weather.warpScale ?? 0, cloudUpsampleMode(weather)], 73);
   for (let i = 0; i < 3; i++) data.set([...anchor, 0], 80 + i * 4);
   for (let i = 0; i < 3; i++) {
     const l = weather.layers[i]!;
@@ -318,7 +339,7 @@ export function packCloudParameters(
     );
     data.set([n.warpAmount ?? weather.warpAmount ?? 0, n.warpScale ?? weather.warpScale ?? 8000, 1, 0], 120 + i * 4);
   }
-  data.set([weather.marchJitter === "spatial" ? 2 : weather.marchJitter ? 1 : 0, weather.historySamples ?? 0, 0, weather.cloudSharpness ?? 0.5], 132);
+  data.set([(weather.marchJitter ?? true) === "spatial" ? 2 : (weather.marchJitter ?? true) ? 1 : 0, weather.historySamples ?? 0, 0, weather.cloudSharpness ?? 0.5], 132);
   data.set([weather.cloudReactive ?? 1, 0, 0, 0], 136);
   return data;
 }
