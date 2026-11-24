@@ -227,7 +227,7 @@ const INVALID_MATERIAL_ASSOCIATION = 0xffffffff;
 /**
  * Associates a CPU Scene's lights/environment with one compact Geometry +
  * Instance domain. Shared content residency is owned by GpuModelResidency;
- * physical instances by GpuScene and frame-local work by HierarchicalWorkGenerator.
+ * physical instances by GpuScene and frame-local work by ViewGeometryExecution.
  */
 export class GpuRenderWorld {
   private readonly accountedCounterSinks = new Map<GPUBuffer, AccountingResourceHandle>();

@@ -113,7 +113,7 @@ GI 的闭合：`node validation/labs/gi-visual/closure.mjs --label=<名称> [--b
 
 ## 7. 已知基线（2026-11-20，Windows 本机，`npm run test:node`）
 
-已知失败 168 项：`env:ffmpeg` 2、`env:native-cooker-temp` 45、`env:node-worker` 3、`env:upstream-geometry` 3、`flaky` 1、`stale:geometry-product` 78、`stale:retired-shader-text` 3、`stale:web-cooker-abi` 11、`timeout` 3、`unclassified` 19（明细见清单）。`env:*` 是本机缺环境（第 8 节），`stale:*` 是测试落后于现役 Owner，应随 Owner 迁移或删除，不放宽断言。`tools/tests` 另有 4 项同类环境失败（TEMP 权限、子进程超时、未配置上游源码根）。`validation` tests 15/15 通过。
+已知失败 122 项：`env:native-cooker-temp` 5、`env:node-worker` 3、`env:upstream-geometry` 3、`flaky` 2、`stale:geometry-product` 78、`stale:retired-module` 2、`stale:retired-shader-text` 3、`stale:web-cooker-abi` 10、`timeout` 3、`unclassified` 13（明细见清单）。`env:*` 是本机缺环境（第 8 节），`stale:*` 是测试落后于现役 Owner，应随 Owner 迁移或删除，不放宽断言。`tools/tests` 另有 4 项同类环境失败（TEMP 权限、子进程超时、未配置上游源码根）。`validation` tests 15/15 通过。
 
 ## 8. 外部环境前置条件
 

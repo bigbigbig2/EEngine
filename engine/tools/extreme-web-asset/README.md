@@ -79,7 +79,7 @@ hello/Dungeon/Bistro assets.
 Production image consumers use the schema4 product, shared preparation entry and
 encode-only recorder. Ordinary textures and VT share the same image contract;
 the Worker pool does not reinterpret retired products or provide a legacy codec
-fallback. The current geometry contract is OEGPACK5/Query4/source-exact SoA4 with the
+fallback. The current geometry contract is OEGPACK6/G5/Query5/source-exact SoA4 with the
 complete Zstd decoder owned by the existing preparation chain.
 
 ## Complete scene cook and publication

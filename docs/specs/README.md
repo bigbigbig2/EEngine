@@ -14,7 +14,7 @@ verifies:
 
 ## 现行规范
 
-- **OEGPACK 6 / G5 / Q5**：当前解析器见 [OegPackV6.ts](../../engine/src/assets/OegPackV6.ts)。
+- **OEGPACK 6 / G5 / Q5**：当前解析器见 [OegPackV6.ts](../../engine/src/assets/OegPackV6.ts)；格式版本现状（含未接入运行时的 OEGPACK 7）以 [Virtual Assets](../domains/virtual-assets.md) 为准。
 - [Asset Release V2](./offline-asset-release-v2.md) — 离线场景/模型/材质/图像发布包与 OELC1 Range 定位器合同。
 - [Geometry Product V1](./geometry-product-v1.md) — producer-neutral 几何描述符、页与 provider 合同。
 - [Virtual Geometry Runtime V1](./virtual-geometry-runtime-v1.md) — admission、residency、feedback 与 publication 合同。

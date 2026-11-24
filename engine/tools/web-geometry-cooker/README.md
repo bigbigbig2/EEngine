@@ -117,4 +117,4 @@ Historical 2026-09-30 record before the Surface phase-one rebuild: experimental 
 
 E4 uses compact SoA4 pages and 44-byte meshlet headers. Publish both native-built WASM profiles with `node engine/tools/publish-web-geometry-cooker.mjs`; paired artifacts and source/build SHA256 receipts are emitted together. Offline transport is independent Zstd/raw, not a second Web cooker path. Full scene recook and integration belong to E5.
 
-ABI8 carries Material Usage emission masks, effective geometry prefixes and independently authenticated Query4 pages. Old ABI7 artifacts must be regenerated. See `docs/specs/oegpack-v5.md` and the unified Offline execution plan.
+The current ABI (WebABI11, paired with OEGPACK6 G5 Query5) carries Material Usage emission masks, effective geometry prefixes and independently authenticated Query pages. Older ABI artifacts must be regenerated. Current format versions: `docs/domains/virtual-assets.md`.

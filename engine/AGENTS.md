@@ -30,4 +30,4 @@ src/index.ts
 
 ## 验证
 
-- 复用已安装依赖；按 [VALIDATION](../docs/VALIDATION.md) 的节奏选择检查：每次改动跑编辑检查，单元完成跑模块检查，里程碑跑一次闭合。
+- 复用已安装依赖；测试节奏见 [VALIDATION §1](../docs/VALIDATION.md)。

@@ -280,7 +280,7 @@ export async function accountScene(
       source: declaredSource,
       products: geometry.packs.map(({ uri, recipeHash, productHash }) => ({
         uri,
-        schema: "OEGPACK5/Query4",
+        schema: "OEGPACK6/Query5",
         recipeHash,
         productHash
       })),

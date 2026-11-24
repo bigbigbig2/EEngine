@@ -30,7 +30,7 @@ the original upstream source identity and do not establish production parity.
 
 ## 2026-10-21 E4当前布局与传输
 
-- 当前唯一owner为SoA4/OEGPACK5/Query4；以下Nyx早期快照/验证叙述是来源沿革，不证明新major通过GPU或规模资格。meshoptimizer现有pinned1.3与LOD/锁/remap算法保持，旧交错页和LZ4生产reader/CLI已删除；U0仅隔离读取历史fixture，不作为生产fallback。
+- 当前唯一owner为SoA4/OEGPACK6/G5/Query5（版本现状见 [Virtual Assets](../domains/virtual-assets.md)）；以下Nyx早期快照/验证叙述是来源沿革，不证明新major通过GPU或规模资格。meshoptimizer现有pinned1.3与LOD/锁/remap算法保持，旧交错页和LZ4生产reader/CLI已删除；U0仅隔离读取历史fixture，不作为生产fallback。
 - Adopt（CPU codec）：facebook/zstd tag v1.5.7，revision `f8745da6ff1ad1e7bab384bd1f9d742439278e99`，BSD-3-Clause选项。完整`lib/common`、`lib/compress`、`lib/decompress`，所有donor文件SHA在`vendor/zstd/source.json`，保留LICENSE/COPYING。无自制熵编码或删算法步骤。
 - Function map：`ZSTD_CCtx_reset/setParameter/compress2`→`GeometryZstd.h::EncodeGeometryZstd`→native OegPackWriter；比较9/15/19、checksum、content size、window18及raw最小候选。`getFrameHeader/findFrameCompressedSize/initStaticDCtx/decompressDCtx`→`GeometryZstdDecoder.c`→`GeometryZstd.ts`→统一Cooked Worker；固定4MiB WASM heap、256KiB静态context workspace、严格frame边界。Native validator用同一frame合同及完整decoder。
 - Adapt（布局/平台）：Local JSON生成C++/TS ABI，44B MeshletHeader、F32 component SoA及sign尾流；WGSL直接从原bank/目录读取，Surface缓存补恢复vertexCount，query保持source/corner/remap。不是声称Nyx本身采用该压缩布局。生产无额外frame submit/readback/query顶点副本，保留现有growth/publication/fence owner。
@@ -49,9 +49,9 @@ S6 changes only production ownership and entry topology; it does not replace or 
 - License: Nyx/MiniEngine MIT（Microsoft）；meshoptimizer MIT（Arseny Kapoulkine）；cgltf MIT（Johannes Kuhlmann）；LZ4 BSD-2-Clause（Yann Collet）。完整文本见 `engine/tools/asset-core/THIRD_PARTY_NOTICES.md`。
 - Adoption: 可追溯局部移植。直接编译本地 Nyx bundled meshoptimizer 0.25、cgltf 和 LZ4；Group/DAG/Hierarchy/Page 算法按 Nyx 不变量移植到 EEngine 独立 V3 ABI，不把 Nyx runtime 作为 EEngine 运行时依赖。
 - Retained invariants: material-domain 边界；position-remap topology；同 LOD `partitionClusters`；跨 Group seam lock；`simplifyWithAttributes` 与带显式标志的 sloppy fallback；coarse meshlet `refineGroupId`；propagated parent error；每 LOD BVH8 加 top BVH；coarse/bootstrap 优先；固定 256 KiB decoded page；LZ4/raw 独立页；常驻 metadata；page-local vertex/index payload。
-- engine/WebGPU differences: 48 B hierarchy、64 B GroupHeader、48 B MeshletHeader 和 16 B GroupDirectory 是 EEngine `OEGPACK V3.0` 的显式 little-endian ABI；disk offset 使用 u64，GPU address 使用 bank/slot u32；128 MiB bank/512 slots。Offline旧scene/instance索引仅由history `docs/specs/oegpack-scene-manifest-v4.md`追溯（其Runtime parser/mapper已退休，现行使用Release V2 Model/Instance），并自 ADR-0016 S6 起与 Web 路线共用 `Geometry Product admission -> VirtualGeometryResidency -> Renderer` 同一条路径（已删除 OEGPACK 专用 bootstrap residency adapter）。
+- engine/WebGPU differences: 48 B hierarchy、64 B GroupHeader、48 B MeshletHeader 和 16 B GroupDirectory 是 EEngine `OEGPACK V3.0` 起沿用的显式 little-endian ABI（现行为 OEGPACK 6，见 [Virtual Assets](../domains/virtual-assets.md)）；disk offset 使用 u64，GPU address 使用 bank/slot u32；128 MiB bank/512 slots。Offline旧scene/instance索引仅由history `docs/specs/oegpack-scene-manifest-v4.md`追溯（其Runtime parser/mapper已退休，现行使用Release V2 Model/Instance），并自 ADR-0016 S6 起与 Web 路线共用 `Geometry Product admission -> VirtualGeometryResidency -> Renderer` 同一条路径（已删除 OEGPACK 专用 bootstrap residency adapter）。
 - Fallback/lifecycle: attribute-aware simplification未达到冻结比率时仅在 recipe 允许时使用 `meshopt_simplifySloppy`，并设置 `kGroupSimplificationFallback`、放大 error、计数；不做隐藏的 source-vertex runtime fallback。bootstrap owner 失败时销毁全部 bank，显式 `destroy()` 释放 GPUBuffer。
-- Local validation: C++ struct/offset `static_assert`、不同线程数 byte-identical golden、native/TS reopen、CRC/hash、DAG/bootstrap、page independence、corruption、Chrome WGSL raw-record decode/readback 与 medium-scene diagnostic cook。格式冻结还需要 OEGPACK V3 spec（历史归档 `6c526446:docs/specs/oegpack-v5.md`） 规定的真实生产 Visibility consumer。
+- Local validation: C++ struct/offset `static_assert`、不同线程数 byte-identical golden、native/TS reopen、CRC/hash、DAG/bootstrap、page independence、corruption、Chrome WGSL raw-record decode/readback 与 medium-scene diagnostic cook。格式冻结还需要 OEGPACK V3 spec（已退休，仅可从 `6c526446:docs/specs/` 追溯）规定的真实生产 Visibility consumer。
 
 ## GEO-WEB-COOKER · Browser-first WASM Geometry Product producer（移植中）
 
@@ -146,7 +146,7 @@ S6 changes only production ownership and entry topology; it does not replace or 
 | --- | --- |
 | 非法 meshlet 上限 / 空 Product / 缺 bootstrap / 非有限 error / 反向 bounds | `geometry-differential-corpus.test.mjs` |
 | 跨页 Group | `geometry-differential-corpus.test.mjs` |
-| header/metadata/compressed bytes/logical link corruption | `oegpack-v5.test.mjs` |
+| header/metadata/compressed bytes/logical link corruption | `oegpack-v6.test.mjs` |
 | stale generation / duplicate / retry / budget / abort | `geometry-page-scheduler.test.mjs`、`geometry-product-admission.test.mjs` |
 | overflow（output / readback / demand） | `web-cook-budget.test.mjs`、`geometry-page-demand-abi.test.mjs` |
 | 取消 / 回滚 / replacement / device-loss recovery | `geometry-product-admission.test.mjs`、`virtual-geometry-product.test.mjs` |
@@ -160,4 +160,4 @@ S6 changes only production ownership and entry topology; it does not replace or 
 
 `geometry-differential-corpus.test.mjs` 现在运行独立 Nyx MeshletBuilder/ModelConvert harness，并覆盖 seam/fallback、Web Cook determinism、Native/Web/Nyx 三腿结构、DAG/层次可达性、asset bounds containment、bootstrap identity；`validation/cases/virtual-product-production/main.ts` 的真实 Chrome 证据覆盖两页 Product bootstrap、缺页遍历、ancestor fallback、GPU queue/VisibilityKey counters，`virtual-geometry-component` 覆盖注入 overflow 的真实 GPU readback。malformed Product、stale generation 和 cancel 负例仍由对应 Product/page/cook targeted tests 覆盖；正式 GPU 性能与原版 DX12 整体工程运行不在本步声明范围。
 
-P1-1～P1-3是本地compiler/布局/生命周期集成，固定Nyx和meshoptimizer内核没有简化或更换。Native按primitive任务，Web ABI8返回有效prefix及Query4；旧逐mesh/ABI7叙述为来源沿革。当前合同见OEGPACK5（历史归档 `6c526446:docs/specs/oegpack-v5.md`），实际检查与限制见统一执行§17（历史归档 `6c526446:docs/implementation/eengine-offline-asset-compiler-execution-2026-11.md`）。
+P1-1～P1-3是本地compiler/布局/生命周期集成，固定Nyx和meshoptimizer内核没有简化或更换。Native按primitive任务，Web ABI（现为WebABI11）返回有效prefix及Query页；旧逐mesh/ABI7/ABI8叙述为来源沿革。当前格式版本见 [Virtual Assets](../domains/virtual-assets.md)（OEGPACK5规范历史归档 `6c526446:docs/specs/oegpack-v5.md`），实际检查与限制见统一执行§17（历史归档 `6c526446:docs/implementation/eengine-offline-asset-compiler-execution-2026-11.md`）。

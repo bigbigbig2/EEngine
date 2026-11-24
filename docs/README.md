@@ -21,13 +21,13 @@ verifies:
 ## 1. 当前架构速览（`master` 生产事实）
 
 ```text
-AssetRelease (OELC1 / OEGPACK6 / Image5-6)
+AssetRelease (OELC1 / OEGPACK6 / Image5-6；格式版本见 domains/virtual-assets.md)
   → ScenePublication & GpuModelResidency (共享几何/纹理租约)
   → ViewGeometryExecution (法线锥 + LDS 微剔除 → Visibility rg32uint + FrameInstances 336B)
   → HierarchicalZBuffer (rg16float + 条件恢复)
   → VSM (DepthBounds → Demand → Allocate → Raster → Invalidate) / XeGTAO / LocalLightWork / Clouds & Fog
   → OpaqueDirectionalLightPass (rgba16float 太阳+VSM) + NearestDepth (r32float, GI/SSSR 共用)
-  → GI 方案 S（世界体素 clipmap：GPU 建造 + 4 pass 光照；屏幕 probe 13 pass → indirect-diffuse D；NativeSurface 之后 1 个 radiance capture 供下一帧屏幕命中，GI U1）
+  → GI 方案 S（世界网格 SDF clipmap：GiSdfClipmap 合成 1 pass + GiWorldLighting cache_resolve 1 pass；屏幕 probe 13 pass → indirect-diffuse D；NativeSurface 之后 1 个 radiance capture 供下一帧屏幕命中，GI U1）
   → NativeSurface (Material Graph → Native Compute Bins → HDR + TemporalSeed rg32uint 8B/px)
   → SSSR (quarter-rate + 空闸门) → NativeTransparency (WBOIT) → EnvironmentResolve
   → NativeTaaRuntime (Scale=1.0) / Fsr3UpscalerRuntime (Scale<1.0)

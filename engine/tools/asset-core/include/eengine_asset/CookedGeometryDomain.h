@@ -4,7 +4,7 @@
 
 namespace eengine::asset {
 
-// Compiler-only, location-free LOD result. Runtime consumes only OEGPACK5.
+// Compiler-only, location-free LOD result. Runtime consumes only OEGPACK6.
 inline constexpr std::uint64_t kDefaultCookedDomainCapacityBytes = 512ull * 1024u * 1024u;
 // File admission is independent of the process commit limit and Runtime page size.
 void WriteCookedGeometryDomain(const std::string& path, const CookedAssetV4& asset,

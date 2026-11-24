@@ -415,7 +415,7 @@ export class RendererInstrumentation {
         coverage: `Main view only: ${coverage}; excludes shadow work and hardware raster totals`,
         aggregation: "last" as const,
         semanticVersion: 2,
-        source: `HierarchicalWorkGenerator / MeshletWorkCandidate / VirtualGeometryMeshletWorkCandidate: ${field}`
+        source: `ViewGeometryExecution / MeshletWorkCandidate / VirtualGeometryMeshletWorkCandidate: ${field}`
       })),
       ...VISIBILITY_COUNTERS.slice(0, 1).map(({ id, definition, field }) => ({
         id,

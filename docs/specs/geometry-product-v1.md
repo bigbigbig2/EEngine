@@ -8,7 +8,6 @@ verifies:
 ---
 # Geometry Product V1
 
-Status: draft
 
 Owners: Web Runtime Cooker、Offline/OEGPACK adapter、geometry admission owner
 
@@ -16,7 +15,7 @@ Owners: Web Runtime Cooker、Offline/OEGPACK adapter、geometry admission owner
 
 本规范定义 Producer 与 Geometry Runtime 之间的逻辑合同，不规定 Cooker 的源码、算法、线程模型、缓存容器或文件布局。V1 仅接受 runtime profile `eengine-vg-v4-soa4-query4`；新增 page、vertex 或 hierarchy 布局必须使用新的 profile id，并在 consumer 存在后更新本规范。
 
-V1 profile 复用 OEGPACK V5（历史归档 `6c526446:docs/specs/oegpack-v5.md`） 的 decoded Group/Meshlet payload、AssetRecord、HierarchyNode、GroupDirectory 和 VertexFormat 布局，但不包含 OEGPACK header、compressed offset、codec、CRC 或文件 hash。OEGPACK 只是该 profile 的一个 source adapter。
+V1 profile 复用 OEGPACK V5 起定义、现行 OEGPACK 6 沿用（版本现状见 [Virtual Assets](../domains/virtual-assets.md)；V5 规范历史归档 `6c526446:docs/specs/oegpack-v5.md`）的 decoded Group/Meshlet payload、AssetRecord、HierarchyNode、GroupDirectory 和 VertexFormat 布局，但不包含 OEGPACK header、compressed offset、codec、CRC 或文件 hash。OEGPACK 只是该 profile 的一个 source adapter。
 
 当前cook profile为 `static-pbr-soa-f32-v8`，WASM输入ABI8；recipe参与内容identity。Group flags只接受bits0–5，旧serialized continuity bits6/7必须拒绝并要求recook，不保兼容decoder。已退休的是无runtime reader的64B/triangle尾部，cook内部seam/lineage/error/attribute质量数学仍保留；当前Product schema4/binary4/profile5，旧schema及交错页明确拒绝。当前分页Query与有效prefix的原子producer/consumer切换见统一Offline执行§17（历史归档 `6c526446:docs/implementation/eengine-offline-asset-compiler-execution-2026-11.md`）；此前continuity退休结果保留在V4执行§8.4.1（历史归档 `6c526446:docs/implementation/eengine-v4-native-shading-execution-2026-10.md`）。
 
@@ -305,4 +304,4 @@ recoverable refinement。只有完整 coverage 已经成立后的可选 replacem
 
 作者材质映射必须覆盖 base-color、metallic-roughness、normal、occlusion、emissive 及 `MASK` cutoff，并通过既有 `TextureResidency`/`TextureBindingSet` 完成原子 staging。Draco、`EXT_meshopt_compression`、skin、morph 等未支持 profile 必须拒绝；不能忽略 `extensionsRequired` 或静默回退 V2。Mode A 只表示网络/上传渐进，不作物理显存节省承诺。
 
-P1-3原子切换：queryIndex byteLength/offset位于header256/260，264…271为零；Query4 graph/pages的完整布局见OEGPACK5（历史归档 `6c526446:docs/specs/oegpack-v5.md`）。Page record bytes24/28分别为effectiveDecodedBytes/flags，不再为0；readPage交付geometry prefix和queryBytes，spill artifact2认证两份payload。geometry准备协议6，图片准备4/冷导入5保持独立；Worker回执带真实0或4MiB decoder retained bytes。共享SoA4 GPU页、publication/generation/abort/fence所有权不变。
+P1-3原子切换：queryIndex byteLength/offset位于header256/260，264…271为零；Query graph/pages布局起源于OEGPACK5/Query4（历史归档 `6c526446:docs/specs/oegpack-v5.md`），现行为OEGPACK6/Query5，见 [Virtual Assets](../domains/virtual-assets.md)。Page record bytes24/28分别为effectiveDecodedBytes/flags，不再为0；readPage交付geometry prefix和queryBytes，spill artifact2认证两份payload。geometry准备协议6，图片准备4/冷导入5保持独立；Worker回执带真实0或4MiB decoder retained bytes。共享SoA4 GPU页、publication/generation/abort/fence所有权不变。

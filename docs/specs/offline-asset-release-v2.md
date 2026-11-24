@@ -41,7 +41,7 @@ Planner先闭合显式first-use dependencies，再按bootstrap/stream与dependen
 
 | 产品 | 当前合同 |
 | --- | --- |
-| Geometry Release | `eengine-geometry-release-v1`，保持既有ProductID，引用Native OEGPACK5 metadata prefix和每页geometry/query Blob。Native容器是编译中间结果；位置重排不重新LOD Cook。 |
+| Geometry Release | `eengine-geometry-release-v1`，保持既有ProductID，引用Native OEGPACK6 metadata prefix（版本现状见 [Virtual Assets](../domains/virtual-assets.md)）和每页geometry/query Blob。Native容器是编译中间结果；位置重排不重新LOD Cook。 |
 | Image | schemaVersion6（二进制 `OEIM`：16B header + UTF-8 元数据 + 52B/item 表）；content/recipe、logicalSemantic/channelMask/channelMap、完整mip/plane域。item只存SHA、codec、长度与域，不内联位置；source用独立locator绑定。普通 `resident` 保持 `image`(`avif`/`png`) + Spark GPU 编码与 `exact`(`raw`/`zstd`)；`virtual` 统一使用 `bc-page`（`144×144` RDO-BC7/BC5/BC4/R8 + Zstd/raw），R→BC4、RG→BC5、RGB/RGBA→BC7。 |
 | Exact Plane | 全域同UNORM8常量时零payload；否则raw或独立Zstd。Native levels9/15/19择实际最小值，windowLog19/checksum，压缩不小于raw则用raw；解码必须逐字节R8相同。单owner≤512²B，复用既有固定4MiB Zstd WASM。 |
 | Material | `eengine-material-product-v1`，Definition/参数/texture binding/sampler/transform分别intern。参数与图constant以F32 bit words保存；Standard恢复可变参数和typed slots，custom恢复原AppearanceGraph。Application实例保持独立。 |
