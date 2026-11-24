@@ -4,7 +4,7 @@ import { spawnSync } from "node:child_process";
 import { mkdirSync, readdirSync, readFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import { join } from "node:path";
-import { compilerProbe } from "../../tools/native-compiler.mjs";
+import { CLIPPER2_COMPAT_FLAGS, compilerProbe } from "../../tools/native-compiler.mjs";
 import { geometryZstdSources } from "../../tools/build-geometry-zstd.mjs";
 import {
   decodeVertexFormatV5,
@@ -28,6 +28,7 @@ function buildAndRun() {
     const exe = join(out, process.platform === "win32" ? "position-quantization-oracle.exe" : "position-quantization-oracle");
     const args = [
       "-std=c++20", "-O2", "-DNOMINMAX", "-DZSTD_LEGACY_SUPPORT=0", "-DZSTD_DISABLE_ASM=1", "-fno-fast-math", "-ffp-contract=off",
+      ...CLIPPER2_COMPAT_FLAGS,
       `-I${join(core, "include")}`, `-I${meshopt}`, `-I${zstd.include}`,
       ...["tests/PositionQuantizationTest.cpp", "src/geometry/PositionQuantization.cpp", "src/geometry/GeometryCooker.cpp",
         "src/geometry/CanonicalGeometry.cpp", "src/Hash.cpp", "src/GeometryCookRecipe.cpp", "src/OegPackCodec.cpp",

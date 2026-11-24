@@ -4,7 +4,7 @@ import { spawnSync } from "node:child_process";
 import { existsSync, mkdirSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import { join } from "node:path";
-import { compilerProbe } from "../../tools/native-compiler.mjs";
+import { CLIPPER2_COMPAT_FLAGS, compilerProbe } from "../../tools/native-compiler.mjs";
 import { NATIVE_TOOL_OUTPUTS, nativeToolPath } from "../../tools/native-tool-paths.mjs";
 import { installGeometryZstdNodeHost } from "../helpers/geometry-zstd-node-host.mjs";
 import {
@@ -182,6 +182,7 @@ function buildMaskOracle() {
       "-DNOMINMAX",
       "-Wall",
       "-Wextra",
+      ...CLIPPER2_COMPAT_FLAGS,
       `-I${join(core, "include")}`,
       `-I${join(core, "vendor/clipper2/include")}`,
       `-I${join(core, "vendor/earcut/include")}`,

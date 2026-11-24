@@ -72,3 +72,12 @@ export function nativeCompilerSkipReason() {
   const probe = compilerProbe();
   return probe.usable ? false : probe.reason;
 }
+
+/**
+ * 编译固定版本 Clipper2 源码时必须带的参数（GCC/Clang 命令行）。
+ *
+ * 钉死哈希的 Clipper2 头文件用了 std::back_inserter 却没 include <iterator>：
+ * libstdc++ 会间接带进来，libc++（llvm-mingw、Emscripten）不会。vendor 文件不能改，
+ * 所以每个编译 Clipper2 的地方都强制包含它；build-native-cooker.mjs 的 MSVC 分支用 /FI。
+ */
+export const CLIPPER2_COMPAT_FLAGS = Object.freeze(["-include", "iterator"]);

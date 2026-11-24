@@ -118,6 +118,7 @@ GI 的闭合：`node validation/labs/gi-visual/closure.mjs --label=<名称> [--b
 ## 8. 外部环境前置条件
 
 - **离线原生 Cooker 测试**：需要已构建、且能加载运行时 DLL 的原生 cooker（`npm --prefix engine run build:native-cooker`；Windows 报 `3221225794 / 0xC0000142` 表示运行时 DLL 不在 `PATH`）。
+- **原生编译器**：C++ oracle 用 `-std=c++20`，需要 GCC 10+ / Clang 10+（Windows 上 MinGW g++ 8.1 不够，可用 llvm-mingw，`CXX` 指向其 `clang++.exe` 并把它的 `bin` 放进 `PATH`）。仓库目录带低完整性标签时，从仓库里启动的工具写不了文件：用 `node engine/tools/stage-native-tools.mjs` 并设置 `EENGINE_NATIVE_TOOL_DIR`。
 - **上游 Nyx 对照测试**：需要设置 `UPSTREAM_GEOMETRY_SOURCE_DIR`，指向固定的上游检出目录。
 - **视频 / 图像感知指标测试**：需要 `PATH` 里有 `ffmpeg`。
 - **浏览器 Dedicated Worker 流式测试**：Node 没有浏览器 `Worker`，相关路径由真实浏览器 GPU oracle / Validation Case 覆盖。

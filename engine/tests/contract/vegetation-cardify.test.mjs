@@ -4,7 +4,7 @@ import { spawnSync } from "node:child_process";
 import { mkdirSync, writeFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import { join } from "node:path";
-import { compilerProbe } from "../../tools/native-compiler.mjs";
+import { CLIPPER2_COMPAT_FLAGS, compilerProbe } from "../../tools/native-compiler.mjs";
 import { encodeEcov, evaluateCoverage } from "../../tools/vegetation/coverage-descriptor.mjs";
 import { AppearanceGraphBuilder, snapshotAppearanceTexture } from "../../.test-dist/material/AppearanceGraph.js";
 import { compileAppearanceGraph, selectAppearanceProductProgram } from "../../.test-dist/material/AppearanceGraphCompiler.js";
@@ -43,6 +43,7 @@ function buildOracle() {
   const exe = join(out, process.platform === "win32" ? "cardify-oracle.exe" : "cardify-oracle");
   const args = [
     "-std=c++20", "-O2", "-DNOMINMAX", "-Wall", "-Wextra",
+    ...CLIPPER2_COMPAT_FLAGS,
     `-I${join(core, "include")}`, `-I${join(core, "vendor/clipper2/include")}`, `-I${join(core, "vendor/earcut/include")}`,
     join(core, "tests/CardifyTest.cpp"), join(core, "src/vegetation/Cardify.cpp"),
     join(core, "src/geometry/CanonicalGeometry.cpp"), join(core, "src/Hash.cpp"),

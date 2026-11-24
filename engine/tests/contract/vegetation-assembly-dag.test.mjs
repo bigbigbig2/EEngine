@@ -4,7 +4,7 @@ import { spawnSync } from "node:child_process";
 import { mkdirSync, readdirSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import { join } from "node:path";
-import { compilerProbe } from "../../tools/native-compiler.mjs";
+import { CLIPPER2_COMPAT_FLAGS, compilerProbe } from "../../tools/native-compiler.mjs";
 import { geometryZstdSources } from "../../tools/build-geometry-zstd.mjs";
 
 const root = fileURLToPath(new URL("../../../", import.meta.url));
@@ -25,6 +25,7 @@ test("assembly coarse layer: one root, PART_REF/PART_PROXY exclusivity, corrupti
   ].map((file) => join(core, file));
   const args = [
     "-std=c++20", "-O2", "-DNOMINMAX", "-DZSTD_LEGACY_SUPPORT=0", "-DZSTD_DISABLE_ASM=1", "-fno-fast-math", "-ffp-contract=off",
+    ...CLIPPER2_COMPAT_FLAGS,
     `-I${join(core, "include")}`, `-I${meshopt}`, `-I${zstd.include}`,
     `-I${join(core, "vendor/clipper2/include")}`, `-I${join(core, "vendor/earcut/include")}`,
     ...sources,
