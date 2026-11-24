@@ -61,11 +61,50 @@ void WriteHeaderV7(std::vector<std::uint8_t>& bytes, const OegPackHeaderV5& head
 
 WrittenPackV7 WritePackV7(const std::string& outputDirectory, std::vector<CookedAssetV5> assets,
                           const std::vector<std::uint32_t>& sourceIndices, const Hash256& productRecipeHash,
-                          const std::vector<std::uint8_t>& vegetationSection, std::uint32_t workerCount) {
+                          const VegetationPackInputV7& vegetation, std::uint32_t workerCount,
+                          const std::vector<std::string>& importPaths) {
     const std::uint32_t marker = 0x01020304u;
     if (*reinterpret_cast<const std::uint8_t*>(&marker) != 0x04u) throw std::runtime_error("OEGPACK 7 writer requires a little-endian host");
+    // §3.11 / decision (18): the writer owns tables 3, 11 and 12; it appends 11 and 12 to the section end.
+    std::vector<std::uint8_t> vegetationSection = vegetation.section;
+    const auto& partInstances = vegetation.partInstances;
+    if (vegetationSection.empty() && (!partInstances.empty() || !vegetation.imports.empty())) {
+        vegetationSection.assign(kVegetationDirectoryBytesV5, 0u);
+        for (std::uint32_t t = 0u; t < kVegetationTableCountV5; ++t) {
+            const VegetationTableEntryV5 entry{0u, 0u, kVegetationTableStrideV5[t]};
+            std::memcpy(vegetationSection.data() + t * sizeof(entry), &entry, sizeof(entry));
+        }
+    }
     if (!vegetationSection.empty() && (vegetationSection.size() < kVegetationDirectoryBytesV5 || vegetationSection.size() % 16u != 0u))
         throw std::runtime_error("vegetation section must hold its directory and be 16-byte sized");
+    if (partInstances.size() >= kInvalidId || vegetation.imports.size() >= kInvalidId) throw std::runtime_error("vegetation table count overflows u32");
+    std::vector<PartInstancePageV5> instancePages;
+    for (std::size_t first = 0u; first < partInstances.size(); first += kPartInstancesPerPageV5) {
+        PartInstancePageV5 page{};
+        page.firstEntry = std::uint32_t(first);
+        page.entryCount = std::uint32_t(std::min<std::size_t>(kPartInstancesPerPageV5, partInstances.size() - first));
+        const auto digest = Sha256(reinterpret_cast<const std::uint8_t*>(partInstances.data() + first), std::size_t(page.entryCount) * sizeof(PartInstanceV5));
+        std::copy(digest.begin(), digest.begin() + 16, page.sha256Prefix);
+        instancePages.push_back(page);
+    }
+    if (!vegetationSection.empty()) {
+        for (std::uint32_t t : {std::uint32_t(kVegetationPartInstance), std::uint32_t(kVegetationPartInstancePage), std::uint32_t(kVegetationPackImport)}) {
+            VegetationTableEntryV5 entry{};
+            std::memcpy(&entry, vegetationSection.data() + t * sizeof(entry), sizeof(entry));
+            if (entry.offset != 0u || entry.count != 0u || entry.stride != kVegetationTableStrideV5[t])
+                throw std::runtime_error("vegetation tables 3 / 11 / 12 are owned by the writer");
+        }
+        const auto appendTable = [&](std::uint32_t t, const void* data, std::size_t count) {
+            if (count == 0u) return;
+            const std::size_t at = vegetationSection.size(), bytes = count * kVegetationTableStrideV5[t];
+            vegetationSection.resize(std::size_t(AlignUpV7(at + bytes, 16u)), 0u);
+            std::memcpy(vegetationSection.data() + at, data, bytes);
+            const VegetationTableEntryV5 entry{at, std::uint32_t(count), kVegetationTableStrideV5[t]};
+            std::memcpy(vegetationSection.data() + t * sizeof(entry), &entry, sizeof(entry));
+        };
+        appendTable(kVegetationPartInstancePage, instancePages.data(), instancePages.size());
+        appendTable(kVegetationPackImport, vegetation.imports.data(), vegetation.imports.size());
+    }
     DecodedGeometryProductV5 product = PackDecodedGeometryProductV5(std::move(assets), productRecipeHash);
     // §3.9: bootstrap pages come first (the packing core sorts them to page ids 0..k-1).
     std::uint32_t bootstrapPages = 0u;
@@ -126,6 +165,26 @@ WrittenPackV7 WritePackV7(const std::string& outputDirectory, std::vector<Cooked
     // Bounded window: at most `window` encoded page pairs are live; blocks stream in page order,
     // so the bootstrap prefix of the page ids is the first-frame prefix of the file.
     cursor = header.pageBlobOffset;
+    // §3.11 page data order: bootstrap pages → (atlas, empty) → PartInstance blob (64 KiB aligned) → rest.
+    std::uint64_t firstFrameEnd = 0u, partInstanceOffset = 0u;
+    bool partInstanceWritten = false;
+    const auto writePartInstanceBlob = [&]() {
+        if (partInstanceWritten) return;
+        partInstanceWritten = true;
+        firstFrameEnd = cursor;
+        if (firstFrameEnd > kVegetationFirstFrameLimitBytesV5)
+            throw std::runtime_error("OEGPACK 7 first frame " + std::to_string(firstFrameEnd) + " B exceeds the 64 MiB limit");
+        if (partInstances.empty()) return;
+        const std::uint64_t aligned = AlignUpV7(cursor, kPartInstanceBlobAlignmentV5);
+        const std::vector<char> pad(std::size_t(aligned - cursor), 0);
+        if (!pad.empty()) stream.write(pad.data(), std::streamsize(pad.size()));
+        partInstanceOffset = aligned;
+        const std::uint64_t bytes = std::uint64_t(partInstances.size()) * sizeof(PartInstanceV5);
+        stream.write(reinterpret_cast<const char*>(partInstances.data()), std::streamsize(bytes));
+        cursor = aligned + bytes;
+        if (!stream) throw std::runtime_error("Cannot write OEGPACK 7 PartInstance blob");
+    };
+    if (bootstrapPages == 0u) writePartInstanceBlob();
     const std::size_t window = std::max<std::size_t>(1u, std::max(workerCount, 1u)) * 2u;
     for (std::size_t first = 0u; first < product.pages.size(); first += window) {
         const std::size_t count = std::min(window, product.pages.size() - first);
@@ -136,6 +195,7 @@ WrittenPackV7 WritePackV7(const std::string& outputDirectory, std::vector<Cooked
             blocks[page * 2u + 1u] = EncodeBlock(product.queryPages[page], 1u, std::uint32_t(page), false);
         });
         for (std::size_t index = first * 2u; index < (first + count) * 2u; ++index) {
+            if (index == std::size_t(bootstrapPages) * 2u) writePartInstanceBlob();
             auto& block = blocks[index];
             block.offset = cursor;
             cursor += block.encodedBytes;
@@ -144,7 +204,13 @@ WrittenPackV7 WritePackV7(const std::string& outputDirectory, std::vector<Cooked
         }
         if (!stream) throw std::runtime_error("Cannot append OEGPACK 7 page window");
     }
+    writePartInstanceBlob();  // all pages bootstrap (or none): the blob follows them
     header.fileBytes = cursor;
+    if (!partInstances.empty()) {
+        // Decision (17): table 3 offset is back-filled with the absolute blob offset.
+        const VegetationTableEntryV5 entry{partInstanceOffset, std::uint32_t(partInstances.size()), kVegetationTableStrideV5[kVegetationPartInstance]};
+        std::memcpy(vegetationSection.data() + kVegetationPartInstance * sizeof(entry), &entry, sizeof(entry));
+    }
     std::copy(productRecipeHash.begin(), productRecipeHash.end(), header.recipeHash);
 
     std::vector<std::uint8_t> bytes(std::size_t(header.pageBlobOffset), 0u);
@@ -185,13 +251,12 @@ WrittenPackV7 WritePackV7(const std::string& outputDirectory, std::vector<Cooked
     if (!MoveFileExW(pendingFile.path.c_str(), NativePath(path).c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH))
         throw std::runtime_error("Cannot commit OEGPACK 7 stream");
     pendingFile.committed = true;
-    ValidateOegPackV7File(path, true);
+    ValidateOegPackV7File(path, true, importPaths);
 
     WrittenPackV7 written;
     written.path = path; written.packId = packHash; written.sourceAssetIndices = sourceIndices;
     written.fileBytes = header.fileBytes; written.pageBlobOffset = header.pageBlobOffset;
-    written.firstFrameEnd = bootstrapPages == 0u ? header.pageBlobOffset
-        : blocks[bootstrapPages * 2u - 1u].offset + blocks[bootstrapPages * 2u - 1u].encodedBytes;
+    written.firstFrameEnd = firstFrameEnd;
     written.bootstrapPageCount = bootstrapPages;
     return written;
 }
@@ -281,7 +346,7 @@ std::uint32_t ReadOegPackFormatMajor(const std::string& path) {
     return Word(head, 8u);
 }
 
-OegPackV7Summary ValidateOegPackV7File(const std::string& path, bool verifyPages) {
+OegPackV7Summary ValidateOegPackV7File(const std::string& path, bool verifyPages, const std::vector<std::string>& importPaths) {
     const std::uint32_t marker = 0x01020304u;
     if (*reinterpret_cast<const std::uint8_t*>(&marker) != 0x04u) throw std::runtime_error("OEGPACK 7 reader requires a little-endian host");
     std::error_code sizeError;
@@ -330,6 +395,8 @@ OegPackV7Summary ValidateOegPackV7File(const std::string& path, bool verifyPages
     validateTable(header.controlSectionOffset, header.controlSectionBytes, 1u, "control section");
     const auto blockOffset = AlignUpV7(header.controlSectionOffset + header.controlSectionBytes, 16u);
     validateTable(blockOffset, std::uint64_t(header.pageCount) * 2u, 64u, "asset blocks");
+    std::uint64_t partInstanceOffset = 0u;
+    std::uint32_t partInstanceCount = 0u;
     if (header.vegetationSectionBytes != 0u) {
         if (header.vegetationSectionOffset != AlignUpV7(previousTableEnd, 16u)) throw std::runtime_error("vegetation section does not follow the block directory");
         if (header.vegetationSectionBytes < kVegetationDirectoryBytesV5) throw std::runtime_error("vegetation section is shorter than its directory");
@@ -338,6 +405,13 @@ OegPackV7Summary ValidateOegPackV7File(const std::string& path, bool verifyPages
         for (std::uint32_t t = 0u; t < kVegetationTableCountV5; ++t) {
             const std::uint64_t offset = Word(section, t*16u) | (std::uint64_t(Word(section, t*16u + 4u)) << 32u);
             const auto count = Word(section, t*16u + 8u), stride = Word(section, t*16u + 12u);
+            if (t == kVegetationPartInstance) {
+                // Decision (17): absolute file offset; range / hashes are checked after the page walk.
+                if (stride != kVegetationTableStrideV5[t] || (count == 0u ? offset != 0u : offset % kPartInstanceBlobAlignmentV5 != 0u || offset == 0u))
+                    throw std::runtime_error("PartInstance table entry is invalid");
+                partInstanceOffset = offset; partInstanceCount = count;
+                continue;
+            }
             if (stride != kVegetationTableStrideV5[t] || (count != 0u && (offset < kVegetationDirectoryBytesV5 || offset % 16u != 0u ||
                 offset > header.vegetationSectionBytes || std::uint64_t(count)*stride > header.vegetationSectionBytes - offset)))
                 throw std::runtime_error("vegetation table range is invalid");
@@ -448,11 +522,55 @@ OegPackV7Summary ValidateOegPackV7File(const std::string& path, bool verifyPages
     if (verifyPages) for (std::size_t a = 0u; a < assets.size(); ++a) leafSeen[a].resize((std::uint64_t(assets[a].sourceTriangleCount) + 7u) / 8u, 0u);
     std::vector<std::uint8_t> decodedGroupPresent(groups.size(), 0u);
     std::uint64_t cursor = header.pageBlobOffset, firstFrameEnd = header.pageBlobOffset;
+    // §3.11: the PartInstance blob follows the bootstrap pages, 64 KiB aligned, outside the first frame;
+    // PartInstancePage tiles it (page i starts at entry i × 1024) and carries per-page SHA-256 prefixes.
+    std::vector<PartInstanceV5> partInstances;
+    bool partInstanceSkipped = false;
+    const auto skipPartInstanceBlob = [&]() {
+        if (partInstanceSkipped) return;
+        partInstanceSkipped = true;
+        if (firstFrameEnd > kVegetationFirstFrameLimitBytesV5) throw std::runtime_error("OEGPACK 7 first frame exceeds the 64 MiB limit");
+        const auto* section = header.vegetationSectionBytes != 0u ? bytes.data() + header.vegetationSectionOffset : nullptr;
+        const auto tableAt = [&](std::uint32_t t, std::uint32_t& count) -> const std::uint8_t* {
+            count = section ? Word(section, t*16u + 8u) : 0u;
+            return count ? section + Word(section, t*16u) : nullptr;
+        };
+        std::uint32_t pageCount = 0u;
+        const auto* pageTable = tableAt(kVegetationPartInstancePage, pageCount);
+        const std::uint32_t expectedPages = (partInstanceCount + kPartInstancesPerPageV5 - 1u) / kPartInstancesPerPageV5;
+        if (pageCount != expectedPages) throw std::runtime_error("PartInstancePage table does not tile the PartInstance table");
+        if (partInstanceCount == 0u) return;
+        if (partInstanceOffset != AlignUpV7(cursor, kPartInstanceBlobAlignmentV5) || partInstanceOffset < firstFrameEnd)
+            throw std::runtime_error("PartInstance blob is not the aligned block after the first frame");
+        const std::uint64_t blobBytes = std::uint64_t(partInstanceCount) * sizeof(PartInstanceV5);
+        if (partInstanceOffset > fileBytes || blobBytes > fileBytes - partInstanceOffset) throw std::runtime_error("PartInstance blob lies outside the file");
+        if (partInstanceOffset > cursor) {
+            // Decision (19): the alignment padding [firstFrameEnd, blob) must be zero.
+            std::vector<char> pad(std::size_t(partInstanceOffset - cursor));
+            input.clear(); input.seekg(std::streamoff(cursor));
+            input.read(pad.data(), std::streamsize(pad.size()));
+            if (!input || std::any_of(pad.begin(), pad.end(), [](char v){ return v != 0; })) throw std::runtime_error("PartInstance blob padding is not zero");
+        }
+        partInstances.resize(partInstanceCount);
+        input.clear(); input.seekg(std::streamoff(partInstanceOffset));
+        input.read(reinterpret_cast<char*>(partInstances.data()), std::streamsize(blobBytes));
+        if (!input) throw std::runtime_error("Short PartInstance blob read");
+        for (std::uint32_t p = 0u; p < pageCount; ++p) {
+            PartInstancePageV5 page{}; std::memcpy(&page, pageTable + std::size_t(p) * sizeof(page), sizeof(page));
+            const std::uint32_t first = p * kPartInstancesPerPageV5;
+            const std::uint32_t count = std::min(kPartInstancesPerPageV5, partInstanceCount - first);
+            if (page.firstEntry != first || page.entryCount != count || page.reserved != 0u) throw std::runtime_error("PartInstancePage record is noncanonical");
+            const auto digest = Sha256(reinterpret_cast<const std::uint8_t*>(partInstances.data() + first), std::size_t(count) * sizeof(PartInstanceV5));
+            if (!std::equal(page.sha256Prefix, page.sha256Prefix + 16, digest.begin())) throw std::runtime_error("PartInstance page hash mismatch");
+        }
+        cursor = partInstanceOffset + blobBytes;
+    };
     for (std::uint32_t pageId = 0u; pageId < pages.size(); ++pageId) {
         const auto& page = pages[pageId];
         if ((page.flags & ~kGroupBootstrap) != 0u || page.decodedBytes == 0u || page.decodedBytes > 262144u ||
             page.firstGroup >= groups.size() || page.groupCount == 0u) throw std::runtime_error("Invalid geometry page record");
         const auto* geometryBlock = bytes.data() + blockOffset + std::size_t(pageId) * 128u;
+        if (pageId == bootstrapPrefix) skipPartInstanceBlob();
         if (Word(geometryBlock,48u) > 1u || Word(geometryBlock + 64u,48u) > 1u) throw std::runtime_error("OEGPACK 7 blocks admit raw / Zstd only");
         auto decoded = DecodeBlock(input, fileBytes, geometryBlock, 0u, pageId, cursor, verifyPages);
         auto queryPage = DecodeBlock(input, fileBytes, geometryBlock + 64u, 1u, pageId, cursor, verifyPages);
@@ -559,7 +677,40 @@ OegPackV7Summary ValidateOegPackV7File(const std::string& path, bool verifyPages
         const auto pageIdentity = ComputeGeometryPageIdentityV1(identityGroupIds, identityPayloadBytes, identityPayloadDigests);
         if (!std::equal(pageIdentity.begin(), pageIdentity.end(), page.decodedContentHash128)) throw std::runtime_error("decoded page identity mismatch");
     }
+    skipPartInstanceBlob();  // all pages bootstrap (or none)
     if (cursor != fileBytes) throw std::runtime_error("pack has trailing or unindexed page bytes");
+    // §3.11 imports: depth 1, no cycle; asset ordinal space = imported assets → own assets.
+    std::uint64_t importedAssets = 0u;
+    std::uint32_t importCount = 0u;
+    std::vector<std::uint8_t> importedDomain;
+    {
+        const auto* section = header.vegetationSectionBytes != 0u ? bytes.data() + header.vegetationSectionOffset : nullptr;
+        importCount = section ? Word(section, kVegetationPackImport*16u + 8u) : 0u;
+        const auto* importTable = importCount ? section + Word(section, kVegetationPackImport*16u) : nullptr;
+        if (!importPaths.empty() && importPaths.size() != importCount) throw std::runtime_error("import path list does not match the PackImport table");
+        for (std::uint32_t i = 0u; i < importCount; ++i) {
+            PackImportV5 record{}; std::memcpy(&record, importTable + std::size_t(i) * sizeof(record), sizeof(record));
+            if (record.reserved[0] != 0u || record.reserved[1] != 0u || record.reserved[2] != 0u || record.assetCount == 0u)
+                throw std::runtime_error("PackImport record is noncanonical");
+            if (std::equal(record.packContentHash, record.packContentHash + 32, header.packContentHash)) throw std::runtime_error("pack imports itself");
+            importedAssets += record.assetCount;
+            if (importPaths.empty()) continue;
+            const auto imported = ValidateOegPackV7File(importPaths[i], false);
+            if (!std::equal(record.packContentHash, record.packContentHash + 32, imported.packContentHash.begin()) || record.assetCount != imported.assetCount)
+                throw std::runtime_error("imported pack hash / asset count mismatch: " + importPaths[i]);
+            if (imported.importCount != 0u) throw std::runtime_error("imported pack has imports (depth must be 1): " + importPaths[i]);
+            importedDomain.insert(importedDomain.end(), imported.assetIsDomain.begin(), imported.assetIsDomain.end());
+        }
+    }
+    // Decision (20): with import paths, imported ordinals are checked too; without, only own ordinals.
+    const auto isDomainOrdinal = [&](std::uint64_t ordinal) {
+        if (ordinal >= importedAssets) return (assets[std::size_t(ordinal - importedAssets)].flags & kDomainFlagsV7) != 0u;
+        return !importedDomain.empty() && importedDomain[std::size_t(ordinal)] != 0u;
+    };
+    for (const auto& instance : partInstances) {
+        if (std::uint64_t(instance.partAsset) >= importedAssets + assets.size()) throw std::runtime_error("PartInstance part asset is outside the ordinal space");
+        if (isDomainOrdinal(instance.partAsset)) throw std::runtime_error("PartInstance part asset is an assembly / patch domain");
+    }
     if (verifyPages) {
         for (std::uint32_t g = 0u; g < groups.size(); ++g)
             if (!IsProxyV7(groups[g]) && !decodedGroupPresent[g]) throw std::runtime_error("a group payload was not decoded from any page");
@@ -616,6 +767,10 @@ OegPackV7Summary ValidateOegPackV7File(const std::string& path, bool verifyPages
     OegPackV7Summary summary;
     summary.fileBytes = fileBytes; summary.pageBlobOffset = header.pageBlobOffset;
     summary.firstFrameEnd = firstFrameEnd; summary.bootstrapPageCount = bootstrapPrefix;
+    std::copy(header.packContentHash, header.packContentHash + 32, summary.packContentHash.begin());
+    summary.assetCount = std::uint32_t(assets.size()); summary.importCount = importCount;
+    summary.partInstanceBlobOffset = partInstanceOffset; summary.partInstanceCount = partInstanceCount;
+    for (const auto& asset : assets) summary.assetIsDomain.push_back((asset.flags & kDomainFlagsV7) != 0u ? 1u : 0u);
     return summary;
 }
 

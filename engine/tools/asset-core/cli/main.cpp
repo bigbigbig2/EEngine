@@ -421,17 +421,18 @@ int RunVegetationAssembly(const std::string& jobPath, const std::string& outDir,
         // Vegetation section (§3.7): directory + AssemblyDomain + PartInstance tables; other tables empty.
         const auto align16 = [](std::uint64_t v) { return (v + 15u) & ~std::uint64_t(15u); };
         std::uint64_t domainOffset = kVegetationDirectoryBytesV5;
-        std::uint64_t instanceOffset = align16(domainOffset + pack->domains.size() * sizeof(AssemblyDomainV5));
-        std::uint64_t end = align16(instanceOffset + pack->instances.size() * sizeof(PartInstanceV5));
-        std::vector<std::uint8_t> section(std::size_t(end), 0u);
+        // §3.11: PartInstance goes to the page data region; the writer owns tables 3 / 11 / 12.
+        std::uint64_t end = align16(domainOffset + pack->domains.size() * sizeof(AssemblyDomainV5));
+        VegetationPackInputV7 vegetation;
+        auto& section = vegetation.section;
+        section.assign(std::size_t(end), 0u);
         for (std::uint32_t t = 0u; t < kVegetationTableCountV5; ++t) {
             VegetationTableEntryV5 entry{0u, 0u, kVegetationTableStrideV5[t]};
             if (t == kVegetationAssemblyDomain && !pack->domains.empty()) { entry.offset = domainOffset; entry.count = std::uint32_t(pack->domains.size()); }
-            if (t == kVegetationPartInstance && !pack->instances.empty()) { entry.offset = instanceOffset; entry.count = std::uint32_t(pack->instances.size()); }
             std::memcpy(section.data() + t * sizeof(entry), &entry, sizeof(entry));
         }
         if (!pack->domains.empty()) std::memcpy(section.data() + domainOffset, pack->domains.data(), pack->domains.size() * sizeof(AssemblyDomainV5));
-        if (!pack->instances.empty()) std::memcpy(section.data() + instanceOffset, pack->instances.data(), pack->instances.size() * sizeof(PartInstanceV5));
+        vegetation.partInstances = pack->instances;
         GeometryCookRecipeV4 productRecipe = recipe;
         productRecipe.positionQuantization = kPositionQuantizedV5;
         productRecipe.positionStepLog2 = 0;
@@ -439,7 +440,7 @@ int RunVegetationAssembly(const std::string& jobPath, const std::string& outDir,
         std::vector<std::uint32_t> sourceIndices(pack->assets.size());
         std::iota(sourceIndices.begin(), sourceIndices.end(), 0u);
         std::filesystem::create_directories(eengine::asset::NativePath(packPath));
-        const auto written = WritePackV7(packPath, std::move(pack->assets), sourceIndices, productRecipeHash, section, threads);
+        const auto written = WritePackV7(packPath, std::move(pack->assets), sourceIndices, productRecipeHash, vegetation, threads);
         std::string escaped;
         for (char c : written.path) { if (c == '\\' || c == '"') escaped += '\\'; escaped += c; }
         // Implementation design §3.9 / decision (10): the first-frame range must fit the 64 MiB bootstrap cap.
