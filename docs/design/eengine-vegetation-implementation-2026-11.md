@@ -379,6 +379,35 @@ Release 的实例目录（现有 instance shards）里，植物的每个材质�
 
 **CellRecord（48 B）**：`boundsMin f32×3`、`boundsMax f32×3`、`firstPlant u32`、`plantCount u32`、`maxCullDistance f32`（0 表示有不限距离的植物）、`firstGroundTile u32`、`groundTileCount u32`、保留 u32。一个 cell 内的植物按（装配类别、装配、Morton 序）排序。
 
+### 3.11 切包：物种包 + cell 包（2026-11-24 M1-9 前定，用户授权代为决定）
+
+决定 (10) 的落地。Pine 全量单包首帧 124.7 MiB 的来源：PartInstance 表约 869k 条 × 64 B（几乎全是斑块里的散布放置），层级节点里每个部件实例一个 `PART_REF`（48 B）加斑块粗层。这两样都与**斑块**（每 cell 唯一）成正比，与物种（17 个装配、数十个部件，全场共享）无关。
+
+**包边界**（本次一次定完，M2-1 前不再改）：
+- **物种包**（1 个）：全部部件资产、合并部件、树装配域（每装配每材质一个域）及它们的 PartInstance。被多个 cell 引用的东西只在这里存一份。
+- **cell 包**（每个非空 cell 一个，Pine 61 个，编号即 §5.9 的 Morton 序号）：该 cell 的斑块域及其 PartInstance；斑块的 PART_REF 指向物种包的部件。
+- 共享部件放哪里的权衡：每包复制会让每个 cell 包都带上它用到的部件（Pine 斑块用到的苔藓、蕨类、草、地被部件），总体积 ×(引用 cell 数)，并且每个 cell 的首帧都重复这些部件的 bootstrap 页，冷启动读得更多；共享物种包只读一次、常驻一次。代价是包间引用（下面的导入表）。按首帧、总体积、冷启动三项都选**共享物种包**。
+- **闭合规则**：一个 cell 包与它导入的包合起来闭合——每个 `PART_REF` / `PartInstance.partAsset` 解析到本包或导入包里的 `ASSET_PART` 资产；物种包不导入任何包，自身闭合。导入深度固定为 1（cell 包只能导入物种包），不允许环。
+
+**格式改动**（OEGPACK 7 唯一一次追加，植被段目录 176 B → **208 B**，子表 11、12 新增；头部不变）：
+
+| # | 子表 | stride | 说明 |
+|---|---|---|---|
+| 11 | `PartInstancePage` | 32 | PartInstance 表每 64 KiB（1,024 条）一页的 SHA-256 前 16 B + 页起始条目 u32 + 条目数 u32 + 保留 u64（写 0） |
+| 12 | `PackImport` | 48 | 被导入包的 `packContentHash`（32 B）、`assetCount u32`、保留 u32 ×3（写 0） |
+
+- **资产序号空间**：`PartInstance.partAsset` 与 `PART_REF` 解出的部件，在"导入包的资产（按导入顺序）→ 本包资产"拼接后的序号空间里取值。物种包没有导入，序号空间就是本包。读包时导入包缺失或 `assetCount` 对不上即拒绝。
+- **PartInstance 下沉**：子表 3（PartInstance）的 `offset` 改为**绝对文件偏移**，指向页数据区里的 PartInstance blob，不在元数据里、不在首帧范围内；其余子表仍在植被段内（相对植被段起点不变的规范布局规则照旧，只对子表 3 例外）。blob 不被 `packContentHash` 覆盖，完整性由子表 11 的逐页哈希保证（哈希表本身在元数据里）。
+- **页数据顺序**（替换 §3.9 的对应条）：bootstrap 页 → 基础级图集 → **PartInstance blob**（64 KiB 对齐）→ 非 bootstrap 页 → 地面 blob → SDF 页。首帧范围的计算规则不变；校验加一条：PartInstance blob 整体在 `[firstFrameEnd, fileBytes)` 内。
+- **层级节点不下沉**：切包后每包层级节点只剩本 cell 的斑块（Pine 平均 < 1 MB），常驻代价有界；下沉要求遍历在 GPU 上等待层级页，跨越 PART_REF 前就会阻塞，得不偿失。若某个 cell 包首帧仍超 64 MiB，cook 报错而不是放宽（Pine 实测见性能基线）。
+- **D5 预留**：体素组就是普通载荷组，按所在资产落在物种包或 cell 包的非 bootstrap 页；体素根组带 bootstrap，随所在包首帧。不另设体素段，不再改格式。
+
+**包清单**（Release 侧，不进 OEGPACK）：`vegetation-packs.json`：`{ species: {file, packContentHash, fileBytes, firstFrameEnd, assetCount}, cells: [{cell, coord:[x,z], boundsMin, boundsMax, file, packContentHash, fileBytes, firstFrameEnd}] }`，cell 序号与 CellRecord 一致。
+
+**运行时准入（M2）**：物种包启动时整包准入（首帧一次范围读）；cell 包按 cell 与相机的距离（CellRecord 包围盒 + `maxCullDistance`）做 cell 级准入 / 逐出，每个 cell 一次范围读 `[0, firstFrameEnd)`；PartInstance 页在 GPU 遍历报告某 cell 有部件需展开时按页请求（流式反馈，cell 级聚合）。CPU 只做 cell 级工作，不逐植物、不逐部件（执行守则 3）。
+
+**性能 / 画质影响**：首帧按包受 64 MiB 约束，冷启动只读物种包 + 近处 cell；总体积比单包多 61 份元数据头与目录（KB 级）；画质无损（几何、误差、切换不变）。
+
 ---
 
 ## 4. GPU 运行时 ABI

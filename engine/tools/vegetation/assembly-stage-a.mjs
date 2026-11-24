@@ -84,8 +84,19 @@ export async function assemblyStageA(gltfPath, manifestDir, cardifyDir, coverage
     return id;
   };
 
+  // plantScale (job field 3): largest column scale of any plant placement of the assembly, so the
+  // cooker's quantization step (0.125 mm ÷ max placement scale, §3.5) holds in world space.
+  const plantRows = await readFile(join(manifestDir, manifest.plants.uri));
+  const plantScaleOf = new Map();
+  for (let i = 0; i < manifest.plants.count; ++i) {
+    const at = i * 96;
+    const index = plantRows.readUInt32LE(at);
+    let s = 0;
+    for (let c = 0; c < 3; ++c) s = Math.max(s, Math.hypot(...[0, 1, 2].map((r) => plantRows.readFloatLE(at + 32 + (c * 4 + r) * 4))));
+    plantScaleOf.set(index, Math.max(plantScaleOf.get(index) ?? 0, s));
+  }
   const assemblyLines = [];
-  for (const assembly of manifest.assemblies) {
+  for (const [assemblyIndex, assembly] of manifest.assemblies.entries()) {
     if (only && !only.has(assembly.name)) continue;
     const min = [Infinity, Infinity, Infinity], max = [-Infinity, -Infinity, -Infinity];
     const components = [];
@@ -95,7 +106,8 @@ export async function assemblyStageA(gltfPath, manifestDir, cardifyDir, coverage
       components.push(`c ${await partFor(part.mesh, part.primitive)} ${affine12(part.transform).map((v) => Math.fround(v)).join(" ")}`);
     }
     const size = Math.hypot(max[0] - min[0], max[1] - min[1], max[2] - min[2]);
-    assemblyLines.push(`assembly ${assembly.name} ${size}`, ...components, "end");
+    const plantScale = plantScaleOf.get(assemblyIndex) ?? 1;
+    assemblyLines.push(`assembly ${assembly.name} ${size} ${plantScale}`, ...components, "end");
   }
   if (layoutDir) {
     const layout = JSON.parse(await readFile(join(layoutDir, "vegetation-layout.json"), "utf8"));
