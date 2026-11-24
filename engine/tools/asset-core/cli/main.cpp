@@ -401,6 +401,13 @@ int RunCommand(int argc, char** argv) {
         if (std::string(argv[1]) == "validate") {
             if (argc < 3) { PrintUsage(); return 2; }
             const bool metadataOnly = argc >= 4 && std::string(argv[3]) == "--metadata-only";
+            if (eengine::asset::ReadOegPackFormatMajor(argv[2]) == eengine::asset::kOegPackFormatMajorV5) {
+                const auto summary = eengine::asset::ValidateOegPackV7File(argv[2], !metadataOnly);
+                std::cout << "{\"valid\":true,\"formatMajor\":7,\"path\":\"" << argv[2] << "\",\"fileBytes\":" << summary.fileBytes
+                          << ",\"pageBlobOffset\":" << summary.pageBlobOffset << ",\"bootstrapPages\":" << summary.bootstrapPageCount
+                          << ",\"firstFrameEnd\":" << summary.firstFrameEnd << "}\n";
+                return 0;
+            }
             eengine::asset::ValidateOegPackV4File(argv[2], !metadataOnly);
             std::cout << "{\"valid\":true,\"path\":\"" << argv[2] << "\"}\n";
             return 0;
