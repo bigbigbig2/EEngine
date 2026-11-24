@@ -16,6 +16,13 @@ enum OengineWebGeometryCookSectionV1 : std::uint32_t {
     EENGINE_WEB_COOK_SECTION_CONTENT_MANIFEST_HASH = 10u,
     EENGINE_WEB_COOK_SECTION_QUERY = 11u,
     EENGINE_WEB_COOK_SECTION_QUERY_PAGE = 12u,
+    EENGINE_WEB_COOK_SECTION_CONTROL = 13u,
+    /** GI P2-1c: mesh SDF section (MeshSdfFormat.h); page records describe raw (codec 0) pages. */
+    EENGINE_WEB_COOK_SECTION_MESH_SDF = 14u,
+    /** One decoded mesh SDF page (index = SDF page number). */
+    EENGINE_WEB_COOK_SECTION_MESH_SDF_PAGE = 15u,
+    /** UTF-8 JSON evidence of the mesh SDF stage. */
+    EENGINE_WEB_COOK_SECTION_MESH_SDF_EVIDENCE = 16u,
 };
 
 /** Result codes for the two-phase payload stage. */
@@ -141,5 +148,31 @@ EENGINE_WEB_COOK_EXPORT std::uint32_t eengine_web_geometry_cook_page_status(
 EENGINE_WEB_COOK_EXPORT std::uint32_t eengine_web_geometry_cook_release_page(
     std::uintptr_t handle,
     std::uint32_t pageId);
+
+/**
+ * Mesh SDF stage (GI P2-1c, docs/design/eengine-gi-p2-sdf-2026-11.md §4.1).
+ *
+ * Every finished handle (monolithic or plan) keeps the exact leaf cut of each Product asset
+ * until this stage runs, so the SDF never delays the descriptor or any page payload.
+ * Optional: supplies the alpha coverage (ECOV bytes, Cardify.h) of one asset's MASK
+ * material before eengine_web_geometry_cook_build_sdf. Returns 1, or 0 with the error set.
+ */
+EENGINE_WEB_COOK_EXPORT std::uint32_t eengine_web_geometry_cook_set_sdf_coverage(
+    std::uintptr_t handle,
+    std::uint32_t asset,
+    const std::uint8_t* coverage,
+    std::size_t coverageBytes);
+
+/**
+ * Builds the mesh SDF of every Product asset, in asset order, and releases the retained
+ * leaf cuts. `maxInstanceScales[i]` is the largest linear placement scale of asset i
+ * (MeshSdfAssetBrixelSizeV1). Output: sections MESH_SDF, MESH_SDF_PAGE[i], MESH_SDF_EVIDENCE.
+ * Deterministic for any thread count. Runs once per handle. Returns 1, or 0 with the error set.
+ */
+EENGINE_WEB_COOK_EXPORT std::uint32_t eengine_web_geometry_cook_build_sdf(
+    std::uintptr_t handle,
+    const double* maxInstanceScales,
+    std::size_t assetCount,
+    std::uint32_t threads);
 
 #undef EENGINE_WEB_COOK_EXPORT

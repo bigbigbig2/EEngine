@@ -106,6 +106,12 @@ t = 0
 - **量化**：`floor(d / 4h × 255)`，解码值不会大于真实距离（误差 < 4h / 255），sphere tracing 只会走得偏短。
 - **上限**：单个资产超过 2^20 个 brick（解码 512 MiB），或一级 mip 的三角形-brick 对超过 2^26，cook 直接报错（通常是实例缩放错了），不静默降级。
 - **Web cooker**：运行时导入用的 Web cooker（`engine/tools/web-geometry-cooker`，wasm，同一份 C++）在 P2 同步产出 SDF（已定），否则运行时导入的场景没有 GI 几何。wasm 下的 cook 时间记进性能基线。
+- **Web cooker 实施（P2-1c，2026-11-24，ABI 12）**：
+  - **单独的 SDF 阶段**：wasm 句柄（单次 cook 和两阶段 plan 都一样）在装配几何产品之前，按资产保留精确叶子 cut；描述符和全部页照常发布，不等 SDF。之后调用 `eengine_web_geometry_cook_build_sdf`，用和离线写包器相同的 `ExtractMeshSdfLeafTrianglesV1` → `ResolveMeshSdfMaskV1` → `BuildMeshSdfAssetV1` → `SerializeMeshSdfSectionV1` 产出 SDF 段，同时释放叶子 cut。这个阶段每个句柄只跑一次。TS 入口是修订对象的 `buildMeshSdf` 和 `WebGeometryRuntimeCooker.buildMeshSdf`，由 P2-2 在 GI 需要时调用。
+  - **页保持解码态**：Web 端不压缩 SDF 页，段里的页目录写成 codec 0 的 asset block（偏移 = 全部 SDF 页首尾相接后的位置）。TS 端用同一个 `decodeMeshSdfSectionV1` 校验，并逐页核对 SHA-256。
+  - **最大实例缩放**：由 TS 端从 GLB 场景实例（`worldMatrix`）按每个产品资产对应的图元取最大列长，作为参数传给 SDF 阶段，不改 canonical 输入格式。没有实例的图元按 1 处理，并计数 `unplacedAssets`。场景映射时整体的 `fitHeight` 均匀缩放不在其中，运行时按“资产距离 × 实例最小轴缩放”换算时再乘上。
+  - **MASK**：覆盖率求值器从 `engine/tools/vegetation/coverage-descriptor.mjs` 移到引擎的 `material/AlphaCoverage.ts`，离线工具改为复用它，所以 Web 和离线是同一个生产者。Web 端用 `webCookMaterialSnapshotV1` 得到和运行时材质相同的外观程序，图像在 Worker 里用 `createImageBitmap` + `OffscreenCanvas` 解码（不预乘、不做色彩转换），没有解码器时 MASK 仍排除并给出原因。按 glTF 材质缓存，每个会话一次。Clipper2、earcut、Cardify 编进 wasm。
+  - **身份**：`productId` 依然只覆盖几何（同离线）；ABI 升到 12（新增 2 个导出、3 个段号），producer version 改成 `abi12`。
 
 ### 4.2 MASK 材质（植物、帷幔）
 
@@ -204,7 +210,7 @@ t = 0
 | --- | --- | --- |
 | P2-1a | C++ 网格 SDF 生成（多线程、三级 mip、按实例缩放取 h）；SDF 段写包读包（C++ / TS）；发布与尺寸统计带上 SDF 页；合同测试（独立暴力距离对照、线程数无关、C++ / TS 字节一致、端到端 cook） | ✅ 2026-11-24：模块检查；Sponza 的 cook 时间和段大小见性能基线 2.2p |
 | P2-1b | MASK：材质 alpha 程序求覆盖率图，C++ 沿轮廓切开 MASK 三角形 | ✅ 2026-11-24：合同测试；Sponza 离线流水线 34,940 个 MASK 三角形全部切开（性能基线 2.2q） |
-| P2-1c | Web cooker（wasm）同步产出 SDF 段；Pine 的 cook 时间与段大小 | wasm 构建；合同测试 |
+| P2-1c | Web cooker（wasm）同步产出 SDF 段；Pine 的 cook 时间与段大小 | ✅ 2026-11-24：两种 wasm 产物重建；原生 ABI oracle 与 wasm 测试对照解析距离；Sponza 走 Web cooker 与离线流水线 brick 数逐个相同（性能基线 2.2r）。Pine 的冻结 cook 源不在本机，未测 |
 | P2-2 | TS 读 SDF 段、上传图集、查找表；实例网格 | 合同测试 |
 | P2-3 | 合成、距离传播、sphere tracing、命中光照（按第 11 节第 1 条的决定）；一次切换生产路径，删除旧体素链 | 模块检查、GPU oracle 重写 |
 | P2 闭合 | Sponza 一次加载 + Bistro 走动 | 对比 P1 闭合 |

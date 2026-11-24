@@ -9,6 +9,7 @@
 #include "eengine_asset/GeometryCookRecipe.h"
 #include "eengine_asset/DecodedGeometryProduct.h"
 #include "eengine_asset/Hash.h"
+#include "eengine_asset/MeshSdf.h"
 #include "meshoptimizer.h"
 #include "../../asset-core/src/geometry/GeometryCoverageError.h"
 
@@ -26,6 +27,8 @@
 namespace {
 
 using namespace eengine::asset;
+
+constexpr std::uint32_t kTestAbiVersion = 12u;
 
 constexpr std::size_t AlignUp(std::size_t value, std::size_t alignment) {
     return (value + alignment - 1u) & ~(alignment - 1u);
@@ -56,7 +59,7 @@ std::vector<std::uint8_t> Recipe() {
     std::vector<std::uint8_t> bytes(96u, 0u);
     const std::uint8_t magic[8] = {'O','E','W','G','R','C','P',0};
     std::copy(magic, magic + 8u, bytes.begin());
-    U32(bytes, 8u, 11u); U32(bytes, 12u, 96u);
+    U32(bytes, 8u, kTestAbiVersion); U32(bytes, 12u, 96u);
     U32(bytes, 16u, 64u); U32(bytes, 20u, 32u); U32(bytes, 24u, 128u);
     U32(bytes, 28u, 16u); F32(bytes, 36u, 2.0f);
     F32(bytes, 40u, 0.5f); F32(bytes, 44u, 0.85f);
@@ -86,7 +89,7 @@ std::vector<std::uint8_t> CanonicalCube() {
     std::vector<std::uint8_t> bytes(totalBytes, 0u);
     const std::uint8_t magic[8] = {'O','E','W','G','C','A','N',0};
     std::copy(magic, magic + 8u, bytes.begin());
-    U32(bytes, 8u, 11u); U32(bytes, 12u, 128u); U32(bytes, 16u, totalBytes);
+    U32(bytes, 8u, kTestAbiVersion); U32(bytes, 12u, 128u); U32(bytes, 16u, totalBytes);
     U32(bytes, 20u, 1u); U32(bytes, 24u, positions.size()); U32(bytes, 28u, indices.size());
     U32(bytes, 32u, domainOffset); U32(bytes, 36u, vertexOffset); U32(bytes, 40u, indexOffset);
     U32(bytes, 44u, 72u); U32(bytes, 48u, 48u); U32(bytes, 52u, contactOffset);
@@ -131,7 +134,7 @@ std::vector<std::uint8_t> CanonicalDomains(std::size_t domainCount, std::size_t 
     std::vector<std::uint8_t> bytes(totalBytes, 0u);
     const std::uint8_t magic[8] = {'O','E','W','G','C','A','N',0};
     std::copy(magic, magic + 8u, bytes.begin());
-    U32(bytes, 8u, 11u); U32(bytes, 12u, 128u); U32(bytes, 16u, totalBytes);
+    U32(bytes, 8u, kTestAbiVersion); U32(bytes, 12u, 128u); U32(bytes, 16u, totalBytes);
     U32(bytes, 20u, std::uint32_t(domainCount)); U32(bytes, 24u, std::uint32_t(vertexCount)); U32(bytes, 28u, std::uint32_t(indexCount));
     U32(bytes, 32u, domainOffset); U32(bytes, 36u, vertexOffset); U32(bytes, 40u, indexOffset);
     U32(bytes, 44u, 72u); U32(bytes, 48u, 48u); U32(bytes, 52u, contactOffset);
@@ -175,6 +178,127 @@ std::vector<std::uint8_t> Section(
         throw std::runtime_error(LastError());
     }
     return bytes;
+}
+
+}  // namespace
+
+namespace {
+
+/** Unsigned distance to the surface of the box [-1, 1]^3 (the CanonicalCube fixture). */
+double CubeSurfaceDistance(double x, double y, double z) {
+    const double qx = std::abs(x) - 1.0, qy = std::abs(y) - 1.0, qz = std::abs(z) - 1.0;
+    const double outside = std::sqrt(std::max(qx, 0.0) * std::max(qx, 0.0) + std::max(qy, 0.0) * std::max(qy, 0.0) +
+                                     std::max(qz, 0.0) * std::max(qz, 0.0));
+    return std::abs(outside + std::min(std::max({qx, qy, qz}), 0.0));
+}
+
+struct WebSdf {
+    std::vector<std::uint8_t> section;
+    std::vector<std::vector<std::uint8_t>> pages;
+};
+
+WebSdf BuildWebSdf(std::uintptr_t handle, const std::vector<double>& scales, std::uint32_t threads) {
+    if (!eengine_web_geometry_cook_build_sdf(handle, scales.data(), scales.size(), threads)) throw std::runtime_error(LastError());
+    WebSdf sdf;
+    sdf.section = Section(handle, EENGINE_WEB_COOK_SECTION_MESH_SDF);
+    const MeshSdfSectionViewV1 view = ValidateMeshSdfSectionV1(sdf.section.data(), sdf.section.size(), std::uint32_t(scales.size()));
+    std::uint64_t offset = 0u;
+    for (std::uint32_t page = 0u; page < view.pageCount; ++page) {
+        sdf.pages.push_back(Section(handle, EENGINE_WEB_COOK_SECTION_MESH_SDF_PAGE, page));
+        const std::uint8_t* record = sdf.section.data() + view.pageDirectoryOffset + std::size_t(page) * kAssetBlockRecordBytes;
+        const Hash256 digest = Sha256(sdf.pages.back());
+        if (!std::equal(digest.begin(), digest.end(), record)) throw std::runtime_error("mesh SDF page hash differs from its record");
+        std::uint32_t words[8];
+        std::memcpy(words, record + 32u, sizeof words);
+        if (words[0] != std::uint32_t(offset) || words[1] != std::uint32_t(offset >> 32u) || words[2] != sdf.pages.back().size() ||
+            words[3] != sdf.pages.back().size() || words[4] != 0u || words[6] != kAssetBlockKindMeshSdf || words[7] != page) {
+            throw std::runtime_error("mesh SDF page record is not a raw block at its payload offset");
+        }
+        offset += sdf.pages.back().size();
+    }
+    return sdf;
+}
+
+/**
+ * GI P2-1c: the Web cooker's mesh SDF stage builds the same section the offline pack writer
+ * builds (same C++), never delays the descriptor, and is checked here against the analytic
+ * distance of the cube fixture.
+ */
+void AssertMeshSdfStage(const std::vector<std::uint8_t>& canonical, const std::vector<std::uint8_t>& recipe) {
+    const std::uintptr_t monolithic = eengine_web_geometry_cook(
+        canonical.data(), canonical.size(), recipe.data(), recipe.size(), 8u * 1024u * 1024u);
+    const std::uintptr_t plan = eengine_web_geometry_cook_plan(
+        canonical.data(), canonical.size(), recipe.data(), recipe.size(), 8u * 1024u * 1024u);
+    if (!monolithic || !plan) throw std::runtime_error(LastError());
+    // Before the stage runs there is no SDF; a wrong scale count is rejected without consuming the leaf cut.
+    assert(eengine_web_geometry_cook_section_size(monolithic, EENGINE_WEB_COOK_SECTION_MESH_SDF, 0u) == 0u);
+    assert(!LastError().empty());
+    const std::vector<double> two = {1.0, 1.0};
+    assert(eengine_web_geometry_cook_build_sdf(monolithic, two.data(), two.size(), 1u) == 0u);
+    const std::vector<double> bad = {0.0};
+    assert(eengine_web_geometry_cook_build_sdf(monolithic, bad.data(), bad.size(), 1u) == 0u);
+    assert(eengine_web_geometry_cook_set_sdf_coverage(monolithic, 1u, nullptr, 0u) == 0u);
+    // A plan handle has produced no page payload, and still carries the leaf cut.
+    assert(eengine_web_geometry_cook_page_status(plan, 0u) == EENGINE_WEB_COOK_PAGE_PENDING);
+
+    const WebSdf serial = BuildWebSdf(monolithic, {1.0}, 1u);
+    const WebSdf threaded = BuildWebSdf(plan, {1.0}, 4u);
+    if (serial.section != threaded.section || serial.pages != threaded.pages) {
+        throw std::runtime_error("mesh SDF depends on the handle kind or the thread count");
+    }
+    assert(eengine_web_geometry_cook_page_status(plan, 0u) == EENGINE_WEB_COOK_PAGE_PENDING);
+    const std::vector<double> one = {1.0};
+    assert(eengine_web_geometry_cook_build_sdf(monolithic, one.data(), one.size(), 1u) == 0u);
+
+    MeshSdfSectionHeaderV1 header{};
+    std::memcpy(&header, serial.section.data(), sizeof header);
+    MeshSdfAssetRecordV1 record{};
+    std::memcpy(&record, serial.section.data() + header.assetRecordOffset, sizeof record);
+    if (header.brickCount == 0u || record.flags != 0u || record.brixelSize != kMeshSdfBrixelMetresV1) {
+        throw std::runtime_error("mesh SDF of the opaque cube is empty or flagged");
+    }
+    std::vector<std::uint8_t> payload;
+    for (const auto& page : serial.pages) payload.insert(payload.end(), page.begin(), page.end());
+    std::size_t checked = 0u;
+    for (std::uint32_t mip = 0u; mip < kMeshSdfMipCountV1; ++mip) {
+        const double h = MeshSdfMipBrixelMetresV1(record.brixelSize, mip);
+        const double band = h * kMeshSdfBandBrixelsV1;
+        for (std::uint32_t local = 0u; local < record.brickCount[mip]; ++local) {
+            const std::uint32_t brick = record.firstBrick[mip] + local;
+            MeshSdfBrickV1 coord{};
+            std::memcpy(&coord, serial.section.data() + header.brickTableOffset + std::size_t(brick) * sizeof coord, sizeof coord);
+            const std::uint8_t* samples = payload.data() + std::size_t(brick) * kMeshSdfBrickBytesV1;
+            for (std::uint32_t k = 0u; k < 8u; ++k) {
+                for (std::uint32_t j = 0u; j < 8u; ++j) {
+                    for (std::uint32_t i = 0u; i < 8u; ++i) {
+                        const double d = CubeSurfaceDistance(record.origin[0] + double(coord.coord[0] * 7u + i) * h,
+                                                             record.origin[1] + double(coord.coord[1] * 7u + j) * h,
+                                                             record.origin[2] + double(coord.coord[2] * 7u + k) * h);
+                        const int expected = QuantizeMeshSdfDistanceV1(d, band);
+                        if (std::abs(int(samples[(k * 8u + j) * 8u + i]) - expected) > 1) {
+                            throw std::runtime_error("Web mesh SDF differs from the analytic cube distance");
+                        }
+                        ++checked;
+                    }
+                }
+            }
+        }
+    }
+    assert(checked == std::size_t(header.brickCount) * kMeshSdfBrickBytesV1);
+
+    // A finer placement scale stores more bricks: h is 0.1 m in world space for every instance.
+    const std::uintptr_t scaled = eengine_web_geometry_cook(
+        canonical.data(), canonical.size(), recipe.data(), recipe.size(), 8u * 1024u * 1024u);
+    if (!scaled) throw std::runtime_error(LastError());
+    const WebSdf doubled = BuildWebSdf(scaled, {2.0}, 2u);
+    MeshSdfSectionHeaderV1 doubledHeader{};
+    std::memcpy(&doubledHeader, doubled.section.data(), sizeof doubledHeader);
+    MeshSdfAssetRecordV1 doubledRecord{};
+    std::memcpy(&doubledRecord, doubled.section.data() + doubledHeader.assetRecordOffset, sizeof doubledRecord);
+    assert(doubledRecord.brixelSize == MeshSdfAssetBrixelSizeV1(2.0) && doubledHeader.brickCount > header.brickCount);
+    eengine_web_geometry_cook_destroy(scaled);
+    eengine_web_geometry_cook_destroy(plan);
+    eengine_web_geometry_cook_destroy(monolithic);
 }
 
 }  // namespace
@@ -964,17 +1088,18 @@ int main() try {
     AssertSurfaceMetadataAndPageCapacity();
     AssertMeshletSeamsAndTerminalLod();
     AssertPageIdentityRollup();
-    assert(eengine_web_geometry_cook_abi_version() == 11u);
+    assert(eengine_web_geometry_cook_abi_version() == kTestAbiVersion);
     const std::vector<std::uint8_t> canonical = CanonicalCube();
     const std::vector<std::uint8_t> recipe = Recipe();
     // Golden freeze of the fixture encoding itself: these digests pin the exact
     // recipe/canonical byte layout (including the ABI version word) so that any
     // accidental edit to the fixture is caught before it can mask a real
     // regression in the cooker.
-    assert(Hex(Sha256(canonical)) == "54f23062621b856d82b597e6fd419f0284207bb8c6e95444cfdb8141e0f97cb6");
-    assert(Hex(Sha256(recipe)) == "8da1aac9ac9e88bb309a05b5f766e1cfd3073c6b949ae88ae8e430ed1bee6399");
+    if (Hex(Sha256(canonical)) != "90fb6ff7eab80c2edd8c6e9f375ff664315488642f4842ff80c25650ed07fd0b") throw std::runtime_error("canonical fixture digest " + Hex(Sha256(canonical)));
+    if (Hex(Sha256(recipe)) != "a63793cbcfd8a08a6dd6b76b2a6653339042b5c273ac099d67b83f8de6df784a") throw std::runtime_error("recipe fixture digest " + Hex(Sha256(recipe)));
     AssertTwoPhaseParity(canonical, recipe);
     AssertWindowedBuilderParity(recipe);
+    AssertMeshSdfStage(canonical, recipe);
     const std::uintptr_t first = eengine_web_geometry_cook(
         canonical.data(), canonical.size(), recipe.data(), recipe.size(), 8u * 1024u * 1024u);
     if (!first) throw std::runtime_error(LastError());

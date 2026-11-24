@@ -34,6 +34,13 @@ import {
   type GlbSpatialShardSetV1
 } from "./SpatialShardPlanner.js";
 import type { WebGeometryPageSpillStoreV1 } from "../geometry-product/WebGeometryPageSpillStoreV1.js";
+import {
+  buildWebCookMeshSdfV1,
+  createBrowserCoverageImageDecoderV1,
+  type WebCookCoverageImageDecoderV1,
+  type WebCookMaskCoverageV1,
+  type WebCookMeshSdfResultV1
+} from "./WebCookMeshSdf.js";
 import type {
   WebCookProductTaskIdentityV1,
   WebCookProductTaskMetricsV1,
@@ -44,7 +51,7 @@ import type {
 
 export const WEB_GEOMETRY_RUNTIME_PRODUCER_ID = "eengine-web-geometry-runtime";
 export const WEB_GEOMETRY_RUNTIME_PRODUCER_VERSION =
-  "eengine-web-geometry-cooker-abi11-clod-contour-attrs-area-product-query4";
+  "eengine-web-geometry-cooker-abi12-clod-contour-attrs-area-product-query4";
 /**
  * Producer version for plan-backed revisions.
  *
@@ -54,7 +61,7 @@ export const WEB_GEOMETRY_RUNTIME_PRODUCER_VERSION =
  * claiming the same identity for different evidence.
  */
 export const WEB_GEOMETRY_RUNTIME_PLAN_PRODUCER_VERSION =
-  "eengine-web-geometry-cooker-abi11-clod-contour-attrs-area-plan-query4";
+  "eengine-web-geometry-cooker-abi12-clod-contour-attrs-area-plan-query4";
 export const WEB_COOK_DEFAULT_MAX_TRIANGLES_PER_PRODUCT = 128 * 1024;
 export const WEB_COOK_DEFAULT_MAX_VERTICES_PER_PRODUCT = 512 * 1024;
 export const WEB_COOK_DEFAULT_MAX_DOMAINS_PER_PRODUCT = 64;
@@ -77,6 +84,13 @@ export interface WebGeometryRuntimeCookerOptions {
   readonly spillStore?: WebGeometryPageSpillStoreV1;
   /** Session generation included in every spill key to reject late writes. */
   readonly sessionGeneration?: number;
+  /**
+   * GI P2-1c: decodes MASK coverage images for the mesh SDF stage. Defaults to the browser
+   * decoder (createImageBitmap + OffscreenCanvas); without one, MASK triangles stay excluded.
+   */
+  readonly decodeCoverageImage?: WebCookCoverageImageDecoderV1;
+  /** Threads of the mesh SDF stage (pthread profile only). Defaults to 1. */
+  readonly meshSdfThreads?: number;
 }
 
 export interface WebGeometryRuntimeCookerEvidence {
@@ -159,6 +173,9 @@ export class WebGeometryRuntimeCooker implements WebRuntimeCooker {
   #spatialScanPasses = 0;
   readonly #spillStore: WebGeometryPageSpillStoreV1 | undefined;
   readonly #sessionGeneration: number | undefined;
+  readonly #decodeCoverageImage: WebCookCoverageImageDecoderV1 | undefined;
+  readonly #meshSdfThreads: number;
+  readonly #coverageCache = new Map<number, Promise<WebCookMaskCoverageV1>>();
   #taskTraceListener: WebCookProductTaskTraceListener | undefined;
   #nextProductOrdinal = 0;
   readonly #revisionTasks = new WeakMap<WebCookProductRevision, ActiveProductTask>();
@@ -188,6 +205,10 @@ export class WebGeometryRuntimeCooker implements WebRuntimeCooker {
     validateProductWorkBudgetV1(this.#workBudget);
     this.#spillStore = options.spillStore;
     this.#sessionGeneration = options.sessionGeneration;
+    this.#decodeCoverageImage = options.decodeCoverageImage;
+    this.#meshSdfThreads = options.meshSdfThreads ?? 1;
+    if (!Number.isInteger(this.#meshSdfThreads) || this.#meshSdfThreads < 1)
+      throw new RangeError("meshSdfThreads must be a positive integer");
     this.#rangeOptions = Object.freeze({
       maxBlockBytes: options.rangeBlockBytes ?? 1024 * 1024,
       maxGapBytes: options.rangeMaxGapBytes ?? 64 * 1024,
@@ -231,6 +252,25 @@ export class WebGeometryRuntimeCooker implements WebRuntimeCooker {
 
   setTaskTraceListener(listener: WebCookProductTaskTraceListener | undefined): void {
     this.#taskTraceListener = listener;
+  }
+
+  /**
+   * GI P2-1c mesh SDF stage of a revision this cooker produced: a separate step, so the
+   * descriptor and the activation cut never wait for it. Call before the revision is released.
+   * MASK coverage is cached per glTF material for this cooker's session.
+   */
+  async buildMeshSdf(
+    revision: WasmGeometryProductRevisionV1,
+    context: WebCookUnitContext
+  ): Promise<WebCookMeshSdfResultV1> {
+    const decodeImage =
+      this.#decodeCoverageImage ?? createBrowserCoverageImageDecoderV1((range) => context.readRange(range));
+    return buildWebCookMeshSdfV1(revision, context.catalog, {
+      ...(decodeImage === undefined ? {} : { decodeImage }),
+      threads: this.#meshSdfThreads,
+      signal: context.signal,
+      coverageCache: this.#coverageCache
+    });
   }
 
   private trackSpatialScratch(materialized: GlbSpatialShardMaterializationV1): void {

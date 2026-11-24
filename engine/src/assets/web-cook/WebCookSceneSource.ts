@@ -320,6 +320,19 @@ function sceneAssetIndices(
 /** Metadata-only counterpart of readWebCookMaterials. The same authored
  * material and UV lowering determines emission; no image or GPU work occurs. */
 export function compileWebCookMaterialUsage(value: Readonly<Record<string, unknown>>): MaterialUsage {
+  const { material, textureIndices } = webCookMaterialSnapshotV1(value);
+  return compileMaterialUsage([material], (texture) => textureIndices.get(texture)!);
+}
+
+/**
+ * The authored material with placeholder textures, plus the glTF texture index of each
+ * placeholder: the same mapping readWebCookMaterials applies, without reading an image.
+ * Shared by material usage and the mesh SDF alpha coverage (WebCookMeshSdf.ts).
+ */
+export function webCookMaterialSnapshotV1(value: Readonly<Record<string, unknown>>): {
+  readonly material: StandardMaterial;
+  readonly textureIndices: ReadonlyMap<Texture, number>;
+} {
   const material = createMaterial(value);
   const indices = new Map<Texture, number>();
   const slots = [
@@ -338,7 +351,7 @@ export function compileWebCookMaterialUsage(value: Readonly<Record<string, unkno
     material[property] = texture;
     applyUv(material, role, slot);
   }
-  return compileMaterialUsage([material], (texture) => indices.get(texture)!);
+  return { material, textureIndices: indices };
 }
 
 function createMaterial(value: Readonly<Record<string, unknown>>): StandardMaterial {

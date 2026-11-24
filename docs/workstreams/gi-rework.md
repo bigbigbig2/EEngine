@@ -7,6 +7,8 @@ verifies:
     - docs/design/eengine-gi-p2-sdf-2026-11.md
     - engine/tools/asset-core/src/geometry/MeshSdf.cpp
     - engine/src/assets/MeshSdfFormatV1.ts
+    - engine/src/assets/web-cook/WebCookMeshSdf.ts
+    - engine/tools/web-geometry-cooker/src/WebGeometryCookerAbi.cpp
     - engine/src/render/gi/v3/GiRenderer.ts
     - engine/src/render/gi/v3/GiScreen.ts
     - engine/src/render/program/FrameProgramLowering.ts
@@ -20,9 +22,10 @@ verifies:
 
 **唯一的执行依据是 [GI 改造方案](../design/eengine-gi-rework-2026-11.md)。** 本页只记进度、和方案的偏离、决策。逐步过程记在[施工日志](gi-rework-log.md)，实测数字只记在[性能基线](../performance/README.md)，测试规则以 [VALIDATION](../VALIDATION.md) 为准。旧的 GI W6、W7、世界端 V4 工作线和 V4 设计已经在 `docs/history/` 冻结，只作背景资料，**不再作为执行依据**，也不再继续其中的步骤（V4 的 B1 / B3 / C 等）。
 
-## 状态（2026-11-23）
+## 状态（2026-11-24）
 
-- **进度**：P0 ✅ → **P1 ✅（闭合已跑，见下）** → P2：设计已评审，**P2-1a ✅、P2-1b ✅（2026-11-24）**，下一步 P2-1c（Web cooker），然后 P2-2；P3、P4 未开始。
+- **进度**：P0 ✅ → **P1 ✅（闭合已跑，见下）** → P2：设计已评审，**P2-1a ✅、P2-1b ✅、P2-1c ✅（2026-11-24）**，下一步 P2-2（TS 读 SDF、图集、实例网格）；P3、P4 未开始。
+- **P2-1c 已完成**：Web cooker（wasm，ABI 12）用和离线写包器相同的 C++ 产出 SDF 段，作为描述符之后的单独阶段；MASK 用同一个覆盖率求值器（已移到引擎 `material/AlphaCoverage.ts`）切开。Sponza 走 Web cooker：52,154 个 brick、34,940 个 MASK 三角形切成 49,995 个，和离线流水线逐个相同；单线程 wasm 的 SDF 阶段 31.6 s（性能基线 2.2r）。**还没有**：运行时消费者（P2-2）、浏览器里的 pthread 计时、Pine 的 cook 测量（冻结源不在本机）。
 - **P2-1a / P2-1b 已完成**：离线 cook 为每个资产生成三级网格 SDF（来自精确叶子 cut，h 按资产最大实例缩放换算），写进包头 272 / 280 指向的 SDF 段，C++ / TS 读包器、发布流程、尺寸统计都已接上；MASK 三角形沿材质自己的 alpha 覆盖率轮廓切开后才参与距离（详见日志）。Sponza 离线流水线：34,940 个 MASK 三角形全部切开，52,154 个 brick，压缩后 2.22 MiB，装配 25 s（性能基线 2.2q）。**还没有**：Web cooker 不产出 SDF、直接导入 glTF 的写包路径 MASK 仍排除、运行时没有消费者。
 - **P1 已完成**（详见日志）：
   - U1：屏幕命中读上一帧表面辐射度（`48ea3af3`，`03261efc` 修 oracle，`ab9f4bad` 测量）。
@@ -61,7 +64,7 @@ verifies:
 | P1a（U1） | 屏幕命中读上一帧 HDR | ✅ 已提交（只用相机重投影，用户同意） |
 | P1b | 屏幕步进按 HZB 走全屏距离；被拒或离开屏幕的命中交给世界端，删掉修补逻辑 | ✅ 已提交 |
 | P1 闭合 | Sponza 一次加载：性能 + 太阳项 / 天空项 | ✅ 2026-11-23（性能基线 2.2m） |
-| P2 | 离线 cook 的稀疏 SDF brick，运行时 min 合并进 clipmap，sphere tracing | P2-1a ✅（离线生成与写包读包）、P2-1b ✅（MASK）；P2-1c / P2-2 / P2-3 未做 |
+| P2 | 离线 cook 的稀疏 SDF brick，运行时 min 合并进 clipmap，sphere tracing | P2-1a ✅（离线生成与写包读包）、P2-1b ✅（MASK）、P2-1c ✅（Web cooker）；P2-2 / P2-3 未做 |
 | P3 | 世界空间哈希网格辐射度缓存；命中点太阳采样 VSM | 未开始 |
 | P4 | 8×8 八面体 probe + 重要性采样；合并 pass；清理补丁 | 未开始 |
 
@@ -102,8 +105,16 @@ verifies:
   - **简化**：轮廓容差为世界空间 h / 4，不设世界面积下限（成片小叶子要保留遮挡）。Cardify 新增 `allowEmpty`，只有 SDF 打开，植被默认行为不变。
   - **身份**：装配动作身份加每个 domain 的覆盖率图 id（stage 升到 v6），domain 列表加第 4 列覆盖率路径。
   - **装配线程**：P2-1a 让 SDF 沿用装配进程的页压缩线程数（离线最多 4），Sponza 装配 SDF 合计 63 s；新增 `--sdf-threads`，离线流水线给可用并行度 ÷ 装配并发，同样输出下降到 23.5 s。线程数不进身份。
+- 2026-11-24（P2-1c 实施，设计没写到的三处由我按推荐方案定，用户要求文档没有的直接做、不再拆步；已写回设计 §4.1）：
+  - **SDF 是单独阶段**：wasm 句柄保留每个资产的精确叶子 cut，描述符和激活页照常先发布，SDF 由调用方之后触发（`buildMeshSdf`）。理由：单线程 wasm 下 Sponza 的 SDF 要 31.6 s，是几何 8 s 的 4 倍，放进描述符阶段会拖住首帧。代价是叶子 cut 在句柄里多留一段时间（SDF 跑完即释放）。
+  - **最大实例缩放作为 SDF 阶段的参数**，由 TS 从 GLB 场景实例按资产算出，不放进 canonical 输入。这样不改 canonical 布局，空间分片、多窗口也天然一致（按修订对象的 `sceneAssetIndices` 找图元）。
+  - **MASK 不拆步，在 P2-1c 里一起做**：覆盖率求值器移进引擎（离线工具改为复用，`offline-mask-coverage-v1` 动作身份因求值器源码列表多一项而变化，第一次会重算），Clipper2 / earcut / Cardify 编进 wasm（portable 443 → 583 KB，pthread 462 → 609 KB）。
+  - **ABI 12**：新增 `eengine_web_geometry_cook_set_sdf_coverage`、`eengine_web_geometry_cook_build_sdf` 和段 14 / 15 / 16（SDF 段、SDF 页、证据 JSON）；canonical / recipe 的版本字随之变为 12，两个 Web producer version 改为 `abi12`，已有运行时产品身份随之变化。
+  - **Clipper2 与 libc++**：固定哈希的 Clipper2 头文件缺 `#include <iterator>`，libc++（llvm-mingw、Emscripten）下编译不过；不改 vendor，所有编译它的地方统一强制包含（`native-compiler.mjs` 的 `CLIPPER2_COMPAT_FLAGS`、CMake 的 `-include iterator`）。
 
 ## 待验证问题
 
+- P2-1c：pthread wasm 的 SDF 计时和与 portable 的逐字节一致只能在浏览器里测（Node 不加载 `ENVIRONMENT=worker` 的 pthread 产物），P2-2 接上运行时后补；Pine 的 Web / 离线 cook 时间与段大小待冻结源可用时测。
+- P2-1c：Web 端覆盖率图像经 canvas 解码，alpha 精确，但 alpha 为 0 处的 RGB 不可观测；只有 alpha 程序依赖 RGB 的材质会和离线（sharp）不同。
 - 方案 P3 写的"命中点直接光照改采样 VSM"对世界体素已经成立：`direct` 已经读 VSM 粗页（见方案「勘误」）。P3 这一条到底改什么（粗页精度，还是只针对新的辐射度缓存），到 P3 时请用户确认。
 - 留到 P2 闭合复查（2026-11-24 决定不单独查）：P1 后天空项三个机位都略降（−0.01 到 −0.05）、pan 同像素闪烁 p95 升了 18%；屏幕命中的射线能量明显低于体素世界的射线（arcade：45% 的射线只占 9–15% 的能量）；截断系数 2 只在 Sponza 上看过（没有太阳时不截断，局部光和自发光的亮斑在有太阳时可能被截掉）；深度容差（0.1 m + 3%）还没在真实场景标定。

@@ -20,6 +20,7 @@
 #include <cmath>
 #include <cstring>
 #include <fstream>
+#include <iterator>
 #include <limits>
 #include <map>
 #include <sstream>
@@ -412,9 +413,19 @@ void CheckImage(const CoverageImageV5& image) {
 CoverageImageV5 ReadCoverageImageV5(const std::string& path) {
     std::ifstream file(path, std::ios::binary);
     if (!file) throw std::runtime_error("Cannot open coverage image: " + path);
-    char header[kCoverageImageHeaderBytesV5];
-    if (!file.read(header, sizeof header) || std::memcmp(header, kCoverageImageMagicV5, 8) != 0)
-        throw std::runtime_error("Not a coverage image: " + path);
+    std::vector<std::uint8_t> bytes((std::istreambuf_iterator<char>(file)), std::istreambuf_iterator<char>());
+    if (file.bad()) throw std::runtime_error("Cannot read coverage image: " + path);
+    try {
+        return DecodeCoverageImageV5(bytes.data(), bytes.size());
+    } catch (const std::exception& error) {
+        throw std::runtime_error(std::string(error.what()) + ": " + path);
+    }
+}
+
+CoverageImageV5 DecodeCoverageImageV5(const std::uint8_t* bytes, std::size_t size) {
+    if (bytes == nullptr || size < kCoverageImageHeaderBytesV5 || std::memcmp(bytes, kCoverageImageMagicV5, 8) != 0)
+        throw std::runtime_error("Not a coverage image");
+    const std::uint8_t* header = bytes;
     CoverageImageV5 image;
     std::memcpy(&image.width, header + 8, 4);
     std::memcpy(&image.height, header + 12, 4);
@@ -425,10 +436,9 @@ CoverageImageV5 ReadCoverageImageV5(const std::string& path) {
     std::memcpy(image.affine, header + 32, 24);
     if (image.width == 0u || image.height == 0u || image.width > 65536u || image.height > 65536u)
         throw std::runtime_error("Coverage image extent is invalid");
-    image.texels.resize(std::size_t(image.width) * image.height);
-    if (!file.read(reinterpret_cast<char*>(image.texels.data()), std::streamsize(image.texels.size())) ||
-        file.peek() != std::char_traits<char>::eof())
-        throw std::runtime_error("Coverage image size mismatch: " + path);
+    const std::size_t texels = std::size_t(image.width) * image.height;
+    if (size - kCoverageImageHeaderBytesV5 != texels) throw std::runtime_error("Coverage image size mismatch");
+    image.texels.assign(bytes + kCoverageImageHeaderBytesV5, bytes + size);
     CheckImage(image);
     return image;
 }

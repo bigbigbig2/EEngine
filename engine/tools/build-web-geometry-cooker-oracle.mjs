@@ -4,6 +4,7 @@ import { mkdir, readFile, readdir } from "node:fs/promises";
 import { spawn } from "node:child_process";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
+import { CLIPPER2_COMPAT_FLAGS } from "./native-compiler.mjs";
 
 const toolsDir = dirname(fileURLToPath(import.meta.url));
 const engineDir = dirname(toolsDir);
@@ -39,7 +40,13 @@ const sources = [
   join(coreDir, "src", "OegPackCodec.cpp"),
   join(coreDir, "src", "geometry", "CanonicalGeometry.cpp"),
   join(coreDir, "src", "geometry", "GeometryCooker.cpp"),
+  join(coreDir, "src", "geometry", "MeshSdf.cpp"),
+  join(coreDir, "src", "geometry", "MeshSdfMask.cpp"),
   join(coreDir, "src", "product", "DecodedGeometryProduct.cpp"),
+  join(coreDir, "src", "vegetation", "Cardify.cpp"),
+  ...["clipper.engine.cpp", "clipper.offset.cpp", "clipper.rectclip.cpp"].map((name) =>
+    join(coreDir, "vendor", "clipper2", "src", name)
+  ),
   join(webDir, "src", "WebGeometryCookerAbi.cpp"),
   join(webDir, "tests", "WebGeometryCookerAbiTest.cpp"),
   ...meshoptimizerSources
@@ -54,9 +61,13 @@ const args = [
   "-ffp-contract=off",
   "-fexceptions",
   "-DNOMINMAX",
+  // Same Clipper2 compatibility include as the native and Emscripten builds (native-compiler.mjs).
+  ...CLIPPER2_COMPAT_FLAGS,
   `-I${join(coreDir, "include")}`,
   `-I${join(webDir, "include")}`,
   `-I${meshoptimizerDir}`,
+  `-I${join(coreDir, "vendor", "clipper2", "include")}`,
+  `-I${join(coreDir, "vendor", "earcut", "include")}`,
   ...sources,
   "-o",
   output

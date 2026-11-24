@@ -17,11 +17,11 @@ test("geometry recipe and runtime producer have canonical EEngine identities", (
   assert.equal(runtime.WEB_GEOMETRY_RUNTIME_PRODUCER_ID, "eengine-web-geometry-runtime");
   assert.equal(
     runtime.WEB_GEOMETRY_RUNTIME_PRODUCER_VERSION,
-    "eengine-web-geometry-cooker-abi11-clod-contour-attrs-area-product-query4"
+    "eengine-web-geometry-cooker-abi12-clod-contour-attrs-area-product-query4"
   );
   assert.equal(
     runtime.WEB_GEOMETRY_RUNTIME_PLAN_PRODUCER_VERSION,
-    "eengine-web-geometry-cooker-abi11-clod-contour-attrs-area-plan-query4"
+    "eengine-web-geometry-cooker-abi12-clod-contour-attrs-area-plan-query4"
   );
   assert.throws(
     () => recipeApi.createGeometryCookRecipeV4({ hierarchyAlgorithmVersion: "unrecognized-hierarchy" }),
@@ -66,8 +66,8 @@ test("Web geometry canonical and recipe ABIs are deterministic and canonical", (
   const view = new DataView(canonical),
     bytes = new Uint8Array(canonical);
   assert.equal(new TextDecoder().decode(bytes.subarray(0, 7)), "OEWGCAN");
-  assert.equal(abi.WEB_GEOMETRY_COOKER_ABI_VERSION, 11);
-  assert.equal(view.getUint32(8, true), 11);
+  assert.equal(abi.WEB_GEOMETRY_COOKER_ABI_VERSION, 12);
+  assert.equal(view.getUint32(8, true), 12);
   assert.equal(view.getUint32(12, true), 128);
   assert.equal(view.getUint32(16, true), canonical.byteLength);
   assert.equal(view.getUint32(20, true), 1);
@@ -84,13 +84,13 @@ test("Web geometry canonical and recipe ABIs are deterministic and canonical", (
   // a real cooker regression.
   assert.equal(
     createHash("sha256").update(bytes).digest("hex"),
-    "80726d83d8c02533572bd011ab957db97c5f556b8c1f27cbd2e94229e14dbdd5"
+    "8f54b14b9495044530d5b1d048a48454d89ef90e1636beeb4bf2f431a1851000"
   );
 
   const recipe = abi.encodeWebGeometryCookRecipeV1(),
     recipeView = new DataView(recipe);
   assert.equal(new TextDecoder().decode(new Uint8Array(recipe, 0, 7)), "OEWGRCP");
-  assert.equal(recipeView.getUint32(8, true), 11);
+  assert.equal(recipeView.getUint32(8, true), 12);
   assert.equal(recipeView.getUint32(12, true), 96);
   assert.equal(recipeView.getUint32(16, true), 128);
   assert.equal(recipeView.getUint32(52, true), 1);
@@ -100,7 +100,7 @@ test("Web geometry canonical and recipe ABIs are deterministic and canonical", (
   assert.throws(() => recipeApi.createGeometryCookRecipeV4({ errorPropagationFactor: 1.5 }), /Unsupported/);
   assert.equal(
     createHash("sha256").update(new Uint8Array(recipe)).digest("hex"),
-    "10f03a3f1c99f25fa6a2d0277ff0e96404d07943e5527724f2d9c7038a047b9b"
+    "afcb9b7a82a59813aa51e0ecee9696afb14a79987e688ab01620b114c10a7f0f"
   );
 });
 

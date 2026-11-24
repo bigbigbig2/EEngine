@@ -1,5 +1,13 @@
 # EEngine Web Geometry Cooker
 
+ABI 12 (2026-11-24, GI P2-1c): every finished handle keeps the exact leaf cut of each Product
+asset, and the separate mesh SDF stage (`eengine_web_geometry_cook_set_sdf_coverage`,
+`eengine_web_geometry_cook_build_sdf`, sections 14 / 15 / 16) builds the same SDF section as the
+offline pack writer (MeshSdf.cpp, MeshSdfMask.cpp, Cardify.cpp with Clipper2 and earcut; pages
+stay decoded as codec-0 blocks). Rebuilt artifacts: portable 583,175 B
+(`.wasm` SHA-256 `1d520ae4…0353a27`), pthread 608,774 B (`a4fb7996…cb9b469e`); `source.json` in
+each profile directory is authoritative. See docs/design/eengine-gi-p2-sdf-2026-11.md §4.1.
+
 Current artifacts (2026-10-31 identity convergence / compression E4): native, portable-single and pthread
 producers use input ABI 8, `static-pbr-soa-f32-v8` and hierarchy
 recipe `eengine-geometry-hierarchy-v4.1-conservative-spheres`. Sphere merge recomputes the

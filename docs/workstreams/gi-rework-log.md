@@ -84,3 +84,13 @@ verifies:
 - 检查：check:quick 通过；test:node 1112 通过、118 已知、0 新增（`env:native-cooker-temp` 已知条目仍在 4 / 5 条间波动）；原生烘焙器构建无新警告。
 - Sponza 离线流水线（性能基线 2.2q）：34,940 个 MASK 三角形全部切开（49,995 个覆盖三角形），0 排除，52,154 个 brick，压缩后 2.22 MiB，冷启动几何流水线 40 s。
 - 没做：直接导入 glTF 的写包路径没有材质信息，MASK 仍排除；植被卡片未单独验证（随植被 D5）；Web cooker（P2-1c，需要把 Clipper2 / earcut / Cardify 编进 wasm）。
+
+## 2026-11-24 P2-1c：Web cooker 产出网格 SDF（ABI 12）
+
+- 实现：`WebGeometryCookerAbi.cpp` 在装配前保留每个资产的精确叶子 cut；新导出 `set_sdf_coverage` / `build_sdf` 走和 `OegPackWriter.cpp` 相同的 SDF 函数，页目录写成 codec 0 的原样块。CMake 加 `MeshSdf.cpp`、`MeshSdfMask.cpp`、`Cardify.cpp` 与 Clipper2；`Cardify` 新增内存版 `DecodeCoverageImageV5`（文件版改为调用它）。TS：句柄 / 修订对象的 `buildMeshSdf`（校验段并逐页核 SHA-256），新模块 `WebCookMeshSdf.ts`（场景实例最大缩放、MASK 覆盖率、浏览器图像解码），`WebGeometryRuntimeCooker.buildMeshSdf`；覆盖率求值器移到 `material/AlphaCoverage.ts`，`coverage-descriptor.mjs` 改为转出，`WebCookSceneSource` 拆出 `webCookMaterialSnapshotV1` 供材质用量和覆盖率共用。
+- 产物：`publish-web-geometry-cooker.mjs` 的源码回执加 `src/vegetation`、Clipper2、earcut、`ParallelFor.h`，两种 wasm 用 Emscripten 6.0.9 重建（portable 583,175 B，pthread 608,774 B）。远程遗留的 `web-cook-wasm-artifact` 源码回执过期随之消失。
+- 测试：原生 ABI oracle 加 SDF 阶段（单次 cook 与 plan 句柄、1 / 4 线程逐字节相同；对立方体逐样本与解析距离差 ≤ 1 级；缩放 2 时 h 减半、brick 增多；错误输入不消耗叶子 cut、二次调用拒绝）。新增 `web-cook-mesh-sdf.test.mjs`（实际 wasm：立方体解析距离；MASK 无覆盖率排除、半覆盖与解析半矩形对照、全 / 空覆盖；覆盖率来自材质外观程序，含 uv1 与 baseColorFactor alpha；场景实例取最大缩放）。ABI 测试的版本字、producer version 与两个金样随 ABI 12 更新。
+- 检查：引擎类型检查通过；`web-cook-mesh-sdf` 4 条、`web-cook-wasm-artifact` 8 条、`web-geometry-cooker-abi` 4 条通过；原生 ABI oracle 通过（llvm-mingw clang 23）。
+- Sponza（性能基线 2.2r）：Web cooker 103 个资产、52,154 个 brick，34,940 个 MASK 三角形切成 49,995 个，和离线流水线（2.2q）逐个相同；几何 8.0 s，单线程 wasm SDF 31.6 s，解码态 25.5 MiB。
+- 环境（同日）：本机 MinGW g++ 8.1 不支持 `-std=c++20`，原生测试改用 llvm-mingw（`D:\Devtool\llvm-mingw`，`CXX` 指向它），原生工具按 `stage-native-tools.mjs` 从仓库外运行（仓库目录带低完整性标签）；原生相关测试 39 个文件从约 65 条失败降到 19 条，剩下的是仓库内启动的 oracle 写不了文件、中文路径、两条引用已删模块的过时测试和一条超时，与本步无关。
+- 没做：运行时消费（P2-2）；浏览器内 pthread 计时；Pine 测量（冻结源 `D:/data/opensourceModel/forest/...` 不在本机）。

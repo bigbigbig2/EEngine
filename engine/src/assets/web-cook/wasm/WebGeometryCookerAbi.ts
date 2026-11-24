@@ -2,7 +2,7 @@ import { createGeometryCookRecipeV4, type GeometryCookRecipeV4 } from "../../Geo
 
 import type { GeometryAppearanceProfile } from "../../GeometryAppearanceProfile.js";
 
-export const WEB_GEOMETRY_COOKER_ABI_VERSION = 11;
+export const WEB_GEOMETRY_COOKER_ABI_VERSION = 12;
 export const WEB_GEOMETRY_CANONICAL_HEADER_BYTES = 128;
 export const WEB_GEOMETRY_CANONICAL_DOMAIN_BYTES = 48;
 export const WEB_GEOMETRY_CANONICAL_VERTEX_FLOATS = 18;
@@ -39,7 +39,10 @@ const enum Section {
   ContentManifestHash = 10,
   Query = 11,
   QueryPage = 12,
-  Control = 13
+  Control = 13,
+  MeshSdf = 14,
+  MeshSdfPage = 15,
+  MeshSdfEvidence = 16
 }
 
 /** Result codes for the two-phase payload stage (ADR-0017). */
@@ -130,6 +133,36 @@ export interface EmscriptenWebGeometryCookerModuleV1 {
   _eengine_web_geometry_cook_page_count(handle: number): number;
   _eengine_web_geometry_cook_last_error_size(): number;
   _eengine_web_geometry_cook_copy_last_error(output: number, outputBytes: number): number;
+  /** GI P2-1c mesh SDF stage (ABI 12). */
+  _eengine_web_geometry_cook_set_sdf_coverage(
+    handle: number,
+    asset: number,
+    coverage: number,
+    coverageBytes: number
+  ): number;
+  _eengine_web_geometry_cook_build_sdf(
+    handle: number,
+    maxInstanceScales: number,
+    assetCount: number,
+    threads: number
+  ): number;
+}
+
+/** Inputs of the mesh SDF stage, one entry per Product asset in asset order. */
+export interface WebGeometryMeshSdfInputV1 {
+  /** Largest linear placement scale of each asset (h = 0.1 m / scale in asset units). */
+  readonly maxInstanceScales: readonly number[];
+  /** ECOV alpha coverage of an asset's MASK material; absent keeps its MASK triangles excluded. */
+  readonly maskCoverages?: readonly (Uint8Array | null | undefined)[];
+  /** Worker threads of the pthread profile (portable-single always runs serially). */
+  readonly threads?: number;
+}
+
+/** Raw output of the mesh SDF stage: section bytes (MeshSdfFormatV1) and decoded pages. */
+export interface WebGeometryMeshSdfOutputV1 {
+  readonly section: Uint8Array<ArrayBuffer>;
+  readonly pages: readonly ArrayBuffer[];
+  readonly evidence: Readonly<Record<string, number>>;
 }
 
 /**
@@ -380,6 +413,53 @@ export class WebGeometryCookWasmHandleV1 {
     if (this.#handle === 0) return;
     this.#module._eengine_web_geometry_cook_destroy(this.#handle);
     this.#handle = 0;
+  }
+
+  /**
+   * Mesh SDF stage (GI P2-1c): builds the SDF of every Product asset from the exact leaf
+   * cut the handle retained, independently of any page payload. Runs once per handle.
+   */
+  buildMeshSdf(input: WebGeometryMeshSdfInputV1): WebGeometryMeshSdfOutputV1 {
+    this.requireOpen();
+    const scales = input.maxInstanceScales;
+    if (!Array.isArray(scales) || scales.length === 0 || scales.some((s) => !Number.isFinite(s) || s <= 0))
+      throw new RangeError("mesh SDF needs a finite positive instance scale per Product asset");
+    const coverages = input.maskCoverages ?? [];
+    if (coverages.length > scales.length) throw new RangeError("mesh SDF has more coverages than Product assets");
+    const threads = input.threads ?? 1;
+    if (!Number.isInteger(threads) || threads < 1) throw new RangeError("mesh SDF thread count is invalid");
+    const module = this.#module;
+    for (let asset = 0; asset < coverages.length; asset++) {
+      const coverage = coverages[asset];
+      if (!coverage) continue;
+      const address = module._malloc(coverage.byteLength);
+      if (!address) throw new Error("mesh SDF coverage allocation failed");
+      try {
+        module.HEAPU8.set(coverage, address);
+        if (module._eengine_web_geometry_cook_set_sdf_coverage(this.#handle, asset, address, coverage.byteLength) !== 1)
+          throw new Error(readLastError(module) || "mesh SDF coverage was rejected");
+      } finally {
+        module._free(address);
+      }
+    }
+    const address = module._malloc(scales.length * 8);
+    if (!address) throw new Error("mesh SDF scale allocation failed");
+    try {
+      const view = new DataView(module.HEAPU8.buffer, address, scales.length * 8);
+      scales.forEach((scale, index) => view.setFloat64(index * 8, scale, true));
+      if (module._eengine_web_geometry_cook_build_sdf(this.#handle, address, scales.length, threads) !== 1)
+        throw new Error(readLastError(module) || "mesh SDF stage failed");
+    } finally {
+      module._free(address);
+    }
+    const section = this.copySection(Section.MeshSdf);
+    const pageCount = new DataView(section.buffer).getUint32(24, true);
+    const pages = Array.from({ length: pageCount }, (_, page) => this.copySection(Section.MeshSdfPage, page).buffer);
+    const evidence = JSON.parse(new TextDecoder().decode(this.copySection(Section.MeshSdfEvidence))) as Record<
+      string,
+      number
+    >;
+    return Object.freeze({ section, pages: Object.freeze(pages), evidence: Object.freeze(evidence) });
   }
 
   protected get module(): EmscriptenWebGeometryCookerModuleV1 {

@@ -374,6 +374,22 @@ V4 的数字不能用：不写反馈时页面得不到使用标记，截图清�
 - **装配阶段的线程数**：离线流水线给装配进程的 `--threads` 是页压缩并发（最多 4）。P2-1a 让 SDF 也用这个数，Sponza 装配 SDF 合计 63.4 s（装配总计 67.9 s，其中非 SDF 约 4.5 s）。本步加 `--sdf-threads`（= 可用并行度 ÷ 装配并发，本机 16），SDF 合计 23.5 s、装配总计 25.1 s，冷启动整条几何流水线 40 s；输出逐字节相同（brick 数、压缩字节都不变），线程数不进动作身份。
 - 2.2p 的 16.6 s 是直接导入路径（一进程 16 线程）、不含 MASK 切割，和本节不是同一条路径。
 
+### 2.2r GI P2-1c：Sponza 走 Web cooker 的网格 SDF（2026-11-24，i7-11700，Node 24，portable wasm）
+
+**条件**：`node validation/labs/gi-visual/p2-web-sdf-cook.mjs`（默认 `examples/integrated/sponza/assets/source/Sponza.source.glb`），Node 下加载入库的 portable-single wasm（单线程），整个 catalog 一次 `cookBootstrapBatch`，再跑单独的 SDF 阶段；MASK 覆盖率图像用 sharp 解码（浏览器里是 `createImageBitmap`）。
+
+| 项 | 2.2q（离线流水线，16 线程） | 本节（Web cooker，单线程 wasm） |
+| --- | ---: | ---: |
+| 资产 | 103 个包 | 103 个产品资产（每个图元一个） |
+| brick（mip 0 / 1 / 2） | 52,154 | 52,154（36,773 / 12,132 / 3,249） |
+| MASK | 34,940 → 49,995 个三角形，0 排除 | 34,940 → 49,995 个三角形，0 排除（3 个 MASK 材质全部可约） |
+| SDF 时间 | 23.5 s（装配内） | 31.6 s（几何 cook 另计 8.0 s） |
+| 大小 | 压缩后 2.22 MiB | 解码态 25.5 MiB（408 页），段 440 KiB；Web 端不压缩 |
+| wasm 内存峰值 | — | 112 MiB |
+
+- 两条路径 brick 数和 MASK 切割数逐个相同：同一份 C++、同一个覆盖率求值器、同样的最大实例缩放（Sponza 全部 0.008）。
+- 单线程 wasm 的 SDF 时间是几何 cook 的 4 倍，所以 SDF 是描述符之后的单独阶段，不进首帧路径。pthread 产物（最多 8 线程）只能在浏览器测，P2-2 接上后补。
+
 ### 2.2k Bistro 开 GI：世界构成与射线分类（2026-11-22，GI 世界端 V4 阶段 0）
 
 **条件**：同 2.2j（GTX 1650 Ti、Chrome 156、1920×1080 输出、0.75 + FSR3），固定曝光 5，代码 `3da30a3a` 加阶段 0 的诊断改动。脚本 `validation/labs/gi-visual/bistro-walk.mjs`，世界构成来自 `page.mjs` 的 `worldAudit()`，射线分类来自 `rays()`（一帧的全部屏幕射线，约 8.2 万条）。数据：`.local/audit/gi-world-v4/2026-11-22T13-17-56.653Z-bistro-walk/`（第 1 次）、`…T13-22-17.263Z-bistro-walk/`（第 2 次）。两次的 GI 关一组都在加载后因可用内存低于 3 GB 停止，GI 关的数字仍以 2.2j 为准。

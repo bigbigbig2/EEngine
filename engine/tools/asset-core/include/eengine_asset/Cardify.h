@@ -35,6 +35,8 @@ inline constexpr char kCoverageImageMagicV5[8] = {'E', 'C', 'O', 'V', '0', '0', 
 inline constexpr std::uint32_t kCoverageImageHeaderBytesV5 = 56u;
 
 CoverageImageV5 ReadCoverageImageV5(const std::string& path);
+/** Same format and checks as ReadCoverageImageV5, from bytes already in memory (Web cooker). */
+CoverageImageV5 DecodeCoverageImageV5(const std::uint8_t* bytes, std::size_t size);
 void WriteCoverageImageV5(const std::string& path, const CoverageImageV5& image);
 
 struct CardifySettingsV5 {

@@ -1,17 +1,24 @@
 #include "eengine_web_geometry_cooker/WebGeometryCookerAbi.h"
 
 #include "eengine_asset/CanonicalGeometry.h"
+#include "eengine_asset/Cardify.h"
 #include "eengine_asset/DecodedGeometryProduct.h"
 #include "eengine_asset/GeometryCookRecipe.h"
+#include "eengine_asset/Hash.h"
+#include "eengine_asset/MeshSdf.h"
+#include "eengine_asset/MeshSdfMask.h"
 #include "eengine_asset/OegPackCodec.h"
 
 #include <algorithm>
 #include <array>
+#include <chrono>
 #include <cmath>
+#include <cstdio>
 #include <cstring>
 #include <future>
 #include <limits>
 #include <memory>
+#include <optional>
 #include <stdexcept>
 #include <string>
 #include <thread>
@@ -21,9 +28,9 @@ namespace {
 
 using namespace eengine::asset;
 
-constexpr std::uint32_t kAbiVersion = 11u;
+constexpr std::uint32_t kAbiVersion = 12u;
 /** Upper bound on per-cook worker threads; the pthread pool is sized the same. */
-[[maybe_unused]] constexpr std::uint32_t kMaxCookThreads = 8u;
+constexpr std::uint32_t kMaxCookThreads = 8u;
 constexpr std::uint32_t kCanonicalHeaderBytes = 128u;
 constexpr std::uint32_t kCanonicalDomainBytes = 48u;
 constexpr std::uint32_t kCanonicalVertexBytes = 72u;
@@ -55,6 +62,18 @@ struct CookResult {
     std::vector<std::uint8_t> pageRecords;
     std::vector<std::uint8_t> bootstrapPageIds;
     std::vector<std::uint8_t> vertexFormats;
+    /**
+     * GI P2-1c: exact leaf cut of every Product asset (asset order), kept until the mesh SDF
+     * stage consumes it, plus the optional MASK coverage of each asset.
+     */
+    std::vector<MeshSdfTriangleSoupV1> sdfSoups;
+    std::vector<std::optional<CoverageImageV5>> sdfCoverages;
+    /** Set once the stage starts consuming the leaf cuts: it never runs twice, even after a failure. */
+    bool sdfConsumed = false;
+    bool sdfBuilt = false;
+    std::vector<std::uint8_t> sdfSection;
+    std::vector<std::vector<std::uint8_t>> sdfPages;
+    std::vector<std::uint8_t> sdfEvidence;
 
     std::uint32_t pageCount() const {
         return std::uint32_t(plan.pages.size());
@@ -361,7 +380,15 @@ std::unique_ptr<CookResult> FinishBuilder(CookBuilder&& builder) {
     if (builder.cooked.empty()) throw std::runtime_error("canonical window builder contains no assets");
     auto result = std::make_unique<CookResult>();
     result->evidence = builder.evidence;
+    // The product assembly consumes the cooked assets; their exact leaf cut is what the
+    // offline pack writer feeds the mesh SDF (OegPackWriter.cpp BuildMeshSdfSection).
+    result->sdfSoups.reserve(builder.cooked.size());
+    for (const CookedAssetV4& asset : builder.cooked) result->sdfSoups.push_back(ExtractMeshSdfLeafTrianglesV1(asset));
+    result->sdfCoverages.resize(builder.cooked.size());
     result->plan = PlanDecodedGeometryProductV1(std::move(builder.cooked), result->retainedGroups);
+    if (result->plan.assets.size() != result->sdfSoups.size()) {
+        throw std::runtime_error("Product asset count differs from the cooked assets");
+    }
     result->pages.assign(result->plan.pages.size(), nullptr);
     const std::uint64_t decodedBytes = std::uint64_t(result->plan.pages.size()) * kGeometryPageBytesV4;
     std::uint64_t bootstrapPayloadBytes = 0u;
@@ -451,6 +478,15 @@ bool EnsurePageMaterialized(CookResult& result, std::uint32_t pageId) {
 const std::vector<std::uint8_t>* Section(
     const CookResult& result, std::uint32_t section, std::uint32_t index) {
     if (section == EENGINE_WEB_COOK_SECTION_QUERY_PAGE) return index < result.plan.queryPages.size() ? &result.plan.queryPages[index] : nullptr;
+    if (section == EENGINE_WEB_COOK_SECTION_MESH_SDF_PAGE) {
+        if (!result.sdfBuilt) throw std::runtime_error("mesh SDF stage has not run");
+        return index < result.sdfPages.size() ? &result.sdfPages[index] : nullptr;
+    }
+    if (section == EENGINE_WEB_COOK_SECTION_MESH_SDF || section == EENGINE_WEB_COOK_SECTION_MESH_SDF_EVIDENCE) {
+        if (!result.sdfBuilt) throw std::runtime_error("mesh SDF stage has not run");
+        if (index != 0u) return nullptr;
+        return section == EENGINE_WEB_COOK_SECTION_MESH_SDF ? &result.sdfSection : &result.sdfEvidence;
+    }
     if (index != 0u && section != EENGINE_WEB_COOK_SECTION_PAGE_BYTES) return nullptr;
     switch (section) {
         case EENGINE_WEB_COOK_SECTION_ASSET_RECORDS: return &result.assetRecords;
@@ -461,9 +497,77 @@ const std::vector<std::uint8_t>* Section(
         case EENGINE_WEB_COOK_SECTION_BOOTSTRAP_PAGE_IDS: return &result.bootstrapPageIds;
         case EENGINE_WEB_COOK_SECTION_VERTEX_FORMATS: return &result.vertexFormats;
         case EENGINE_WEB_COOK_SECTION_QUERY: return &result.plan.queryIndex;
-        case 13u: return &result.plan.controlIndex;
+        case EENGINE_WEB_COOK_SECTION_CONTROL: return &result.plan.controlIndex;
         default: return nullptr;
     }
+}
+
+/**
+ * Mesh SDF of every Product asset, exactly as the offline pack writer builds it
+ * (OegPackWriter.cpp BuildMeshSdfSection): MASK cut by coverage, then BuildMeshSdfAssetV1.
+ * Pages stay decoded; each page record is a raw asset block (codec 0) whose offset is its
+ * position in the concatenation of all SDF pages, so the TS section reader authenticates
+ * every page by SHA-256 exactly as for a pack.
+ */
+void BuildSdf(CookResult& result, const double* maxInstanceScales, std::size_t assetCount, std::uint32_t threads) {
+    if (result.sdfConsumed) throw std::runtime_error("mesh SDF stage already ran for this handle");
+    if (maxInstanceScales == nullptr || assetCount != result.sdfSoups.size()) {
+        throw std::runtime_error("mesh SDF needs one instance scale per Product asset");
+    }
+    // Validate every input before the leaf cuts are consumed, so a rejected call can be retried.
+    for (std::size_t index = 0u; index < assetCount; ++index) (void)MeshSdfAssetBrixelSizeV1(maxInstanceScales[index]);
+    result.sdfConsumed = true;
+    const std::uint32_t workers = std::max(1u, std::min(threads, kMaxCookThreads));
+    const auto started = std::chrono::steady_clock::now();
+    std::vector<MeshSdfAssetV1> sdf(assetCount);
+    std::uint64_t maskResolved = 0u, maskOutput = 0u, maskUnresolved = 0u, maskExcluded = 0u, blendExcluded = 0u;
+    for (std::size_t index = 0u; index < assetCount; ++index) {
+        MeshSdfTriangleSoupV1 soup = std::move(result.sdfSoups[index]);
+        if (result.sdfCoverages[index].has_value()) {
+            MeshSdfMaskReportV1 mask;
+            ResolveMeshSdfMaskV1(soup, *result.sdfCoverages[index], maxInstanceScales[index], workers, mask);
+            maskResolved += mask.sourceTriangles;
+            maskOutput += mask.outputTriangles;
+            maskUnresolved += mask.unresolvedTriangles;
+        }
+        sdf[index] = BuildMeshSdfAssetV1(soup, MeshSdfAssetBrixelSizeV1(maxInstanceScales[index]), workers);
+        maskExcluded += soup.maskTrianglesExcluded;
+        blendExcluded += soup.blendTrianglesExcluded;
+    }
+    MeshSdfSectionV1 section = SerializeMeshSdfSectionV1(sdf);
+    std::uint64_t offset = 0u;
+    for (std::size_t page = 0u; page < section.pages.size(); ++page) {
+        const std::vector<std::uint8_t>& bytes = section.pages[page];
+        std::uint8_t* record = section.section.data() + section.layout.pageDirectoryOffset + page * kAssetBlockRecordBytes;
+        const Hash256 digest = Sha256(bytes);
+        const std::uint32_t words[8] = {std::uint32_t(offset), std::uint32_t(offset >> 32u), std::uint32_t(bytes.size()),
+                                        std::uint32_t(bytes.size()), 0u, Crc32(bytes.data(), bytes.size()),
+                                        kAssetBlockKindMeshSdf, std::uint32_t(page)};
+        std::memcpy(record, digest.data(), digest.size());
+        for (std::uint32_t word = 0u; word < 8u; ++word) EncodeRecordV4(record + 32u + word * 4u, words[word]);
+        offset += bytes.size();
+    }
+    ValidateMeshSdfSectionV1(section.section.data(), section.section.size(), std::uint32_t(assetCount));
+    const double wallMilliseconds =
+        std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - started).count();
+    char evidence[512];
+    const int written = std::snprintf(
+        evidence, sizeof evidence,
+        "{\"assets\":%zu,\"bricks\":%u,\"pages\":%zu,\"decodedBytes\":%llu,\"threads\":%u,"
+        "\"maskTrianglesResolved\":%llu,\"maskOutputTriangles\":%llu,\"maskTrianglesUnresolved\":%llu,"
+        "\"maskTrianglesExcluded\":%llu,\"blendTrianglesExcluded\":%llu,\"wallMilliseconds\":%.3f}",
+        assetCount, section.brickCount, section.pages.size(),
+        static_cast<unsigned long long>(std::uint64_t(section.brickCount) * kMeshSdfBrickBytesV1), workers,
+        static_cast<unsigned long long>(maskResolved), static_cast<unsigned long long>(maskOutput),
+        static_cast<unsigned long long>(maskUnresolved), static_cast<unsigned long long>(maskExcluded),
+        static_cast<unsigned long long>(blendExcluded), wallMilliseconds);
+    if (written <= 0 || std::size_t(written) >= sizeof evidence) throw std::runtime_error("mesh SDF evidence overflow");
+    result.sdfEvidence.assign(evidence, evidence + written);
+    result.sdfSection = std::move(section.section);
+    result.sdfPages = std::move(section.pages);
+    std::vector<MeshSdfTriangleSoupV1>().swap(result.sdfSoups);
+    std::vector<std::optional<CoverageImageV5>>().swap(result.sdfCoverages);
+    result.sdfBuilt = true;
 }
 
 CookResult* Result(std::uintptr_t handle) {
@@ -735,6 +839,35 @@ std::uint32_t eengine_web_geometry_cook_page_count(std::uintptr_t handle) {
 
 std::size_t eengine_web_geometry_cook_last_error_size() {
     return gLastError.size();
+}
+
+std::uint32_t eengine_web_geometry_cook_set_sdf_coverage(
+    std::uintptr_t handle, std::uint32_t asset,
+    const std::uint8_t* coverage, std::size_t coverageBytes) {
+    try {
+        gLastError.clear();
+        CookResult& result = *Result(handle);
+        if (result.sdfConsumed) throw std::runtime_error("mesh SDF stage already ran for this handle");
+        if (asset >= result.sdfCoverages.size()) throw std::runtime_error("mesh SDF coverage asset is out of range");
+        result.sdfCoverages[asset] = DecodeCoverageImageV5(coverage, coverageBytes);
+        return 1u;
+    } catch (const std::exception& error) {
+        SetError(error);
+        return 0u;
+    }
+}
+
+std::uint32_t eengine_web_geometry_cook_build_sdf(
+    std::uintptr_t handle, const double* maxInstanceScales,
+    std::size_t assetCount, std::uint32_t threads) {
+    try {
+        gLastError.clear();
+        BuildSdf(*Result(handle), maxInstanceScales, assetCount, threads);
+        return 1u;
+    } catch (const std::exception& error) {
+        SetError(error);
+        return 0u;
+    }
 }
 
 std::uint32_t eengine_web_geometry_cook_copy_last_error(

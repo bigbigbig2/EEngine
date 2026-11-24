@@ -17,11 +17,11 @@ const {
 const Module = (await import("../../src/assets/web-cook/wasm/vendor/eengine-web-geometry-cooker.mjs"))
   .default;
 
-test("portable and pthread artifacts bind ABI11 to their actual source/build hashes", async () => {
+test("portable and pthread artifacts bind ABI12 to their actual source/build hashes", async () => {
   for (const profile of ["", "threads/"]) {
     const base = new URL(`../../src/assets/web-cook/wasm/vendor/${profile}`, import.meta.url);
     const receipt = JSON.parse(await readFile(new URL("source.json", base), "utf8"));
-    assert.equal(receipt.abiVersion, 11);
+    assert.equal(receipt.abiVersion, 12);
     assert.equal(receipt.geometryMajor, 5);
     for (const [name, expected] of Object.entries(receipt.hashes)) {
       assert.equal(createHash("sha256").update(await readFile(new URL(name, base))).digest("hex"), expected);
@@ -417,7 +417,7 @@ test("checked-in Web geometry artifact consumes independent canonical windows", 
 test("checked-in Web geometry artifact executes the Product ABI", async () => {
   const module = await loadArtifact();
   assert.equal(module._eengine_web_geometry_cook_abi_version(), WEB_GEOMETRY_COOKER_ABI_VERSION);
-  assert.equal(WEB_GEOMETRY_COOKER_ABI_VERSION, 11);
+  assert.equal(WEB_GEOMETRY_COOKER_ABI_VERSION, 12);
   const result = cookWebGeometryWasmV1(
     module,
     triangleCanonical(),

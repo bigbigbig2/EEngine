@@ -14,9 +14,12 @@ import {
   WEB_GEOMETRY_COOK_PAGE_READY,
   WEB_GEOMETRY_PAGE_BYTES,
   type EmscriptenWebGeometryCookerModuleV1,
+  type WebGeometryMeshSdfInputV1,
+  type WebGeometryMeshSdfOutputV1,
   type WebGeometryCookWasmHandleV1,
   type WebGeometryCookWasmPlanV1
 } from "../web-cook/wasm/WebGeometryCookerAbi.js";
+import { decodeMeshSdfSectionV1, type MeshSdfSectionV1 } from "../MeshSdfFormatV1.js";
 import type {
   WebGeometryPageArtifactInputV1,
   WebGeometryPageSpillKeyV1,
@@ -56,7 +59,21 @@ export interface WasmGeometryProductRevisionV1 {
   >;
   /** Spill every Product-local page and release its WASM group payload. */
   spillAllPages(): Promise<void>;
+  /**
+   * GI P2-1c mesh SDF stage: the SDF of every Product asset, from the leaf cut the WASM handle
+   * kept. Independent of the descriptor and every page payload; runs once, before release().
+   */
+  buildMeshSdf(input: WebGeometryMeshSdfInputV1): Promise<WasmMeshSdfProductV1>;
   release(): void;
+}
+
+/** Validated mesh SDF of one Web Product (same section format as an OEGPACK, raw pages). */
+export interface WasmMeshSdfProductV1 {
+  readonly sectionBytes: Uint8Array<ArrayBuffer>;
+  readonly section: MeshSdfSectionV1;
+  /** Decoded page i holds bricks [128 i, 128 i + 128). */
+  readonly pages: readonly ArrayBuffer[];
+  readonly evidence: Readonly<Record<string, number>>;
 }
 
 export interface WasmGeometryProductIdentifyInputV1 {
@@ -238,6 +255,7 @@ interface GeometryProductPageSourceV1 {
   copyPage(pageId: number): Promise<ArrayBuffer | null>;
   copyQueryPage(pageId: number): ArrayBuffer;
   spillAllPages(): Promise<void>;
+  buildMeshSdf(input: WebGeometryMeshSdfInputV1): WebGeometryMeshSdfOutputV1;
   release(): void;
 }
 
@@ -304,6 +322,9 @@ class MonolithicPageSource implements GeometryProductPageSourceV1 {
   }
   async spillAllPages(): Promise<void> {
     /* monolithic pages are already materialised */
+  }
+  buildMeshSdf(input: WebGeometryMeshSdfInputV1): WebGeometryMeshSdfOutputV1 {
+    return this.handle.buildMeshSdf(input);
   }
   release(): void {
     this.handle.release();
@@ -390,6 +411,11 @@ class WasmPlanPageSource implements GeometryProductPageSourceV1 {
     this.#produced.clear();
     this.#inflight.clear();
     this.#plan.release();
+  }
+
+  buildMeshSdf(input: WebGeometryMeshSdfInputV1): WebGeometryMeshSdfOutputV1 {
+    if (this.#released) throw new Error("WASM Geometry Product plan has been released");
+    return this.#plan.buildMeshSdf(input);
   }
 
   private async readOrMaterialize(
@@ -521,6 +547,32 @@ class WasmGeometryProductRevision implements WasmGeometryProductRevisionV1 {
     const source = this.#source;
     if (!source) throw new Error("WASM Geometry Product revision has been released");
     await source.spillAllPages();
+  }
+
+  async buildMeshSdf(input: WebGeometryMeshSdfInputV1): Promise<WasmMeshSdfProductV1> {
+    const source = this.#source;
+    if (!source) throw new Error("WASM Geometry Product revision has been released");
+    const assetCount = this.product.assetRecords.byteLength / 128;
+    if (input.maxInstanceScales.length !== assetCount)
+      throw new RangeError(`mesh SDF needs ${assetCount} instance scales, got ${input.maxInstanceScales.length}`);
+    const output = source.buildMeshSdf(input);
+    const sectionBytes = output.section;
+    const section = decodeMeshSdfSectionV1(
+      new DataView(sectionBytes.buffer, sectionBytes.byteOffset, sectionBytes.byteLength),
+      assetCount
+    );
+    if (section.pageCount !== output.pages.length) throw new Error("WASM mesh SDF page count differs from its section");
+    let offset = 0n;
+    for (let page = 0; page < section.pageCount; page++) {
+      const block = section.pages[page]!,
+        bytes = output.pages[page]!;
+      const digest = new Uint8Array(await globalThis.crypto.subtle.digest("SHA-256", bytes));
+      const hex = [...digest].map((value) => value.toString(16).padStart(2, "0")).join("");
+      if (block.codec !== 0 || block.decodedBytes !== bytes.byteLength || block.offset !== offset || block.blobId !== hex)
+        throw new Error(`WASM mesh SDF page ${page} does not match its page record`);
+      offset += BigInt(bytes.byteLength);
+    }
+    return Object.freeze({ sectionBytes, section, pages: output.pages, evidence: output.evidence });
   }
 
   release(): void {

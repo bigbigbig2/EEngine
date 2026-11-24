@@ -16,7 +16,7 @@ async function collect(directory) {
   for (const item of await readdir(directory, { withFileTypes: true })) {
     const path = join(directory, item.name);
     if (item.isDirectory()) await collect(path);
-    else if (/\.(cpp|h|json)$/.test(item.name)) {
+    else if (/\.(cpp|h|hpp|json)$/.test(item.name)) {
       inputs[path.slice(root.length).replaceAll("\\", "/")] = hash(await readFile(path));
     }
   }
@@ -27,13 +27,18 @@ for (const path of [
   join(core, "include"),
   join(core, "src/geometry"),
   join(core, "src/product"),
-  join(core, "vendor/meshoptimizer")
+  join(core, "src/vegetation"),
+  join(core, "vendor/meshoptimizer"),
+  // GI P2-1c mesh SDF: MASK triangles are cut by Cardify (Clipper2 + earcut).
+  join(core, "vendor/clipper2"),
+  join(core, "vendor/earcut")
 ])
   await collect(path);
 for (const path of [
   join(core, "src/Hash.cpp"),
   join(core, "src/OegPackCodec.cpp"),
   join(core, "src/GeometryCookRecipe.cpp"),
+  join(core, "src/ParallelFor.h"),
   join(web, "CMakeLists.txt"),
   join(core, "geometry-layout-v4.json"),
   fileURLToPath(import.meta.url)
@@ -89,7 +94,7 @@ for (const [build, subdirectory, profile] of [
     join(out, "source.json"),
     JSON.stringify(
       {
-        abiVersion: 11,
+        abiVersion: 12,
         geometryMajor: 5,
         profile,
         compiler: compiler.stdout.trim(),
@@ -101,5 +106,5 @@ for (const [build, subdirectory, profile] of [
       2
     ) + "\n"
   );
-  console.log(`${profile}: copied paired ABI11 JS/WASM with source/build hashes`);
+  console.log(`${profile}: copied paired ABI12 JS/WASM with source/build hashes`);
 }

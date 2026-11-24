@@ -30,6 +30,7 @@ const WRAP = new Map([
 const EVALUATOR_SOURCES = [
   "./offline-mask-coverage.mjs",
   "./vegetation/coverage-descriptor.mjs",
+  "../.test-dist/material/AlphaCoverage.js",
   "../.test-dist/material/CanonicalMaterial.js",
   "../.test-dist/material/AppearanceGraphCompiler.js",
   "../.test-dist/material/AppearanceGraphEvaluation.js"
