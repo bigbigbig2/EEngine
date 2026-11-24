@@ -70,7 +70,7 @@ float ParseFloat(const std::string& value, const char* name) {
 void PrintUsage() {
     std::cerr
         << "eengine-asset-cooker <scene.glb|scene.gltf> --out <directory> [options]\n"
-        << "eengine-asset-cooker validate <pack.oegpack> [--metadata-only]\n"
+        << "eengine-asset-cooker validate <pack.oegpack> [--metadata-only] [--import <imported.oegpack>]...\n"
         << "eengine-asset-cooker cardify <in.prototype> <coverage.ecov> <out.prototype> [--tolerance X] [--cap N] [--retries N] [--threads N] [--iou-samples N]\n"
         << "eengine-asset-cooker vegetation-assembly <job.txt> <out-dir> [--threads N] [--pack <pack-dir>]\n"
         << "eengine-asset-cooker geometry-v5-report <list.txt> <out-dir> [--threads N]\n"
@@ -534,9 +534,16 @@ int RunCommand(int argc, char** argv) {
         }
         if (std::string(argv[1]) == "validate") {
             if (argc < 3) { PrintUsage(); return 2; }
-            const bool metadataOnly = argc >= 4 && std::string(argv[3]) == "--metadata-only";
+            bool metadataOnly = false;
+            std::vector<std::string> importPaths;
+            for (int i = 3; i < argc; ++i) {
+                const std::string option = argv[i];
+                if (option == "--metadata-only") metadataOnly = true;
+                else if (option == "--import" && i + 1 < argc) importPaths.emplace_back(argv[++i]);
+                else throw std::runtime_error("unknown validate option: " + option);
+            }
             if (eengine::asset::ReadOegPackFormatMajor(argv[2]) == eengine::asset::kOegPackFormatMajorV5) {
-                const auto summary = eengine::asset::ValidateOegPackV7File(argv[2], !metadataOnly);
+                const auto summary = eengine::asset::ValidateOegPackV7File(argv[2], !metadataOnly, importPaths);
                 std::cout << "{\"valid\":true,\"formatMajor\":7,\"path\":\"" << argv[2] << "\",\"fileBytes\":" << summary.fileBytes
                           << ",\"pageBlobOffset\":" << summary.pageBlobOffset << ",\"bootstrapPages\":" << summary.bootstrapPageCount
                           << ",\"firstFrameEnd\":" << summary.firstFrameEnd << "}\n";

@@ -637,13 +637,17 @@ export function validateVegetationReferences(section: VegetationSection, limits:
       check(assetToAssembly[domains[d]!.asset] === index, "domain asset does not map back to its assembly");
     }
   });
-  check(nextDomain === domains.length, "every domain belongs to exactly one assembly");
+  // Decision 24: a pack without Assembly records (current cooker output, e.g. cell packs holding only
+  // patch domains) carries bare domains; C++ ValidateOegPackV7File accepts that, so TS does too.
+  check(assemblies.length === 0 || nextDomain === domains.length, "every domain belongs to exactly one assembly");
   // §3.11 asset ordinal space: imported packs' assets (import order), then this pack's assets.
   const importedAssets = section.packImports.reduce((sum, entry) => sum + entry.assetCount, 0);
   const localOf = (asset: number): number => asset - importedAssets;
   let nextPart = 0;
   for (const domain of domains) {
-    check(domain.asset < limits.assetCount && domain.material < limits.materialCount, "domain asset or material out of range");
+    // Domain assets are ordinals too (§3.11, decision 24): they must name one of this pack's own assets.
+    const ownDomain = localOf(domain.asset);
+    check(ownDomain >= 0 && ownDomain < limits.assetCount && domain.material < limits.materialCount, "domain asset or material out of range");
     check(domain.firstPartInstance === nextPart, "domain part instances must be contiguous");
     check(domain.partInstanceCount <= 65536, "domain exceeds the PART_REF ordinal limit");
     nextPart += domain.partInstanceCount;
@@ -653,7 +657,8 @@ export function validateVegetationReferences(section: VegetationSection, limits:
     check(part.partAsset < importedAssets + limits.assetCount, "part asset out of range");
     const local = localOf(part.partAsset);
     check(local < 0 || assetToAssembly.length === 0 || assetToAssembly[local] === VEGETATION_INVALID_ID, "a part asset cannot be an assembly domain");
-    check(part.proxyGroup < limits.groupCount, "part proxy group out of range");
+    // Decision 24: patch instances carry no PART_PROXY group (INVALID), as the C++ writer emits.
+    check(part.proxyGroup === VEGETATION_INVALID_ID || part.proxyGroup < limits.groupCount, "part proxy group out of range");
   }
   for (const proxy of partProxies) {
     check(proxy.group < limits.groupCount && proxy.domainAsset < limits.assetCount, "proxy group or asset out of range");
