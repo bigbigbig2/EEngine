@@ -6,7 +6,9 @@ import {
   geometrySourceIndexDescriptor,
   loadOfflineGeometryCheckpoint,
   offlineGeometryRecipe,
-  geometryAssemblyDescriptor
+  geometryAssemblyDescriptor,
+  meshInstanceScales,
+  domainInstanceScale
 } from "./offline-geometry-checkpoint.mjs";
 import { offlineMaterialInputs } from "./offline-material-usage.mjs";
 import { verifyOfflineSourceMap } from "./offline-placement-store.mjs";
@@ -101,10 +103,16 @@ export async function readAssembledOfflineGeometry({
   )
     throw new Error("Assembled geometry coverage mismatch");
   const state = { packs: [], assets: [], prototypes: [], packIds: new Map(), assetIds: new Map() };
+  const sdfScales = await meshInstanceScales(catalog.placements);
   let ordinal = 0;
   for (const [index, group] of groups.entries()) {
     signal?.throwIfAborted();
-    const descriptor = geometryAssemblyDescriptor(cookerHash, group.map((d) => d.lodBlob.id), geometryRecipe);
+    const descriptor = geometryAssemblyDescriptor(
+      cookerHash,
+      group.map((d) => d.lodBlob.id),
+      geometryRecipe,
+      group.map((d) => domainInstanceScale(sdfScales, d))
+    );
     const key = actionKey({ schema: "eengine-action-v1", ...descriptor });
     const action = await assemblyStore.actionMetadata(key);
     if (canonicalJson(action.descriptor) !== canonicalJson(descriptor))

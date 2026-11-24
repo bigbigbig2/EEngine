@@ -295,6 +295,10 @@ export async function verifyAssetRelease(
           requireBlob(page.geometry, "geometry");
           requireBlob(page.query, "query");
         }
+        if (value.meshSdf !== undefined) {
+          if (!Array.isArray(value.meshSdf)) throw new Error("Invalid Geometry release mesh SDF pages");
+          for (const page of value.meshSdf) requireBlob(page, "mesh-sdf");
+        }
       } else if (row.kind === "material") {
         if (value.schema !== "eengine-material-product-v1")
           throw new Error("Invalid Material Product schema");

@@ -66,3 +66,12 @@ verifies:
 - 设计改动：第 5.2 节合成不用 `atomicMin`（WebGPU 不能对存储纹理做原子），改为每个脏体素一个线程遍历附近实例；第 5.4 节命中点重投影读上一帧 radiance history，不单独做 cache；SDF 常驻按 clipmap 窗口、射线起点偏移、JFA 优先写进第 4.3、5.2、5.3 节；第 9 节补画质口径和基线跑法。
 - 同步植被：实现设计 §3.1 写入偏移 272 / 280 的 `sdfSectionOffset` / `sdfSectionBytes`，植被工作线决策记录加一条。
 - 没改代码。下一步 P2-1（C++ 网格 SDF 生成、SDF 段写包读包）。
+
+## 2026-11-24 P2-1a：离线网格 SDF 生成与 SDF 段写包读包
+
+- 实现：`MeshSdf.cpp` 从精确叶子 cut 取三角形（BLEND 不计；MASK 暂不计并置标志），三级 mip、8³ brick、r8 floor 量化、丢掉全 255 的 brick，按 brick 并行、输出与线程数无关；h = 0.1 m ÷ 资产最大实例缩放。`WritePack` 把段放在 block 目录之后、页追加在几何块之后；`ValidateOegPackV4File` 与 TS `openOegPackV6` 校验段并覆盖到文件末尾；`readMeshSdfPage` 给运行时。头部 272 / 280 在 V4 / V5 结构里改名。
+- 接线：domain 列表加第 3 列最大实例缩放（`compile-offline-geometry.mjs`、`offline-assembled-geometry.mjs`，装配身份 stage v5）；发布记录 `meshSdf` + blob 类别 `mesh-sdf`（编译、校验、组合、加载器身份核对、几何检查器、worker 成员集合）；尺寸统计把段算进目录、页算进几何。
+- 测试：新增 `mesh-sdf-format`（C++ oracle 对每个 brick 的每个样本用独立暴力距离对照，含缩放 0.5 的资产；C++ / TS 字节一致与同样的损坏拒绝；真实 cook → 两边校验 → 读全部页）。改 `oegpack-v5` 重打包用例带上 SDF 页，两个手写 domain 列表和一处装配身份调用改成新格式。
+- 检查：check:quick 通过；test:node 1110 通过、118 已知、0 新增（已知的 `env:native-cooker-temp` 在两次全量之间 4 / 5 条波动，与本步无关；中途两轮发现 7 个直接消费者未接上，已全部接上）；`build:native-cooker` 无新警告。
+- Sponza（性能基线 2.2p）：51,291 个 brick，压缩后 2.14 MiB，SDF 16.6 s / 烘焙 24.2 s，103 个包全量校验通过。
+- 没做：MASK alpha（P2-1b）、Web cooker（P2-1c，wasm 产物本来就在已知失败 `stale:web-cooker-abi` 里）、Pine 与 Bistro 的 cook 测量、运行时消费（P2-2）。现有 `examples` 的已发布 Sponza / Bistro 资产没有重新烘焙，仍是不带 SDF 段的旧包（读包器照常接受）。

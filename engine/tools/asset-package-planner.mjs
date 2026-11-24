@@ -46,6 +46,12 @@ export function geometryPageLayoutHints(productId, pageId, bootstrap) {
   };
 }
 
+/** GI mesh SDF pages stream with the GI clipmap window, never at bootstrap (GI P2-1). */
+export function meshSdfPageLayoutHints(productId, pageId) {
+  const unit = `${productId}/mesh-sdf/${pageId}`;
+  return { dependencyGroup: `geometry/${productId}`, affinity: unit, accessUnit: unit, order: 2, firstUseClass: 6 };
+}
+
 /** Stable affinity buckets bound update amplification. Layout never changes a
  * Product/Blob ID or invokes a compiler/encoder. All extents remain u64. */
 export async function planAssetRelease(options) {

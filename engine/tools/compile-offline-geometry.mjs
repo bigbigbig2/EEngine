@@ -33,6 +33,8 @@ import {
   offlineGeometryRecipe,
   offlineGeometryRecipeArgs,
   geometryAssemblyDescriptor,
+  meshInstanceScales,
+  domainInstanceScale,
   geometryImportDescriptor,
   geometrySourceIndexDescriptor
 } from "./offline-geometry-checkpoint.mjs";
@@ -457,6 +459,8 @@ export async function compileOfflineGeometry(options) {
     const groups = [];
     const prototypes = [];
     let built = 0;
+    // Mesh SDF resolution follows the largest placement scale of each mesh (GI P2-1).
+    const sdfScales = await meshInstanceScales(catalog.placements);
     const assemblyPool = new NativeCookerPool(
       assemblyCooker,
       assemblyConcurrency,
@@ -470,7 +474,8 @@ export async function compileOfflineGeometry(options) {
       const descriptor = geometryAssemblyDescriptor(
         assemblyCookerHash,
         group.map((domain) => domain.lodBlob.id),
-        geometryRecipe
+        geometryRecipe,
+        group.map((domain) => domainInstanceScale(sdfScales, domain))
       );
       const assemblyStore = new AssetCompilerStore(assemblyRoot, signal);
       const lodStore = new AssetCompilerStore(store.root, signal);
@@ -492,7 +497,8 @@ export async function compileOfflineGeometry(options) {
             group
               .map((domain) => {
                 const source = domain.assemblyExtent;
-                return source.offset + "\t" + source.bytes + "\t" + source.path;
+                const scale = String(domainInstanceScale(sdfScales, domain));
+                return source.offset + "\t" + source.bytes + "\t" + scale + "\t" + source.path;
               })
               .join("\n") + "\n"
           );

@@ -13,7 +13,8 @@ export const releaseKinds = [
   "geometry",
   "query",
   "image",
-  "exact-alpha"
+  "exact-alpha",
+  "mesh-sdf"
 ] as const;
 
 export interface ReleaseLocator {

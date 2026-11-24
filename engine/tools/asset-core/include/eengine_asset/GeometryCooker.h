@@ -111,6 +111,14 @@ struct CookEvidenceV4 {
     double vertexDuplicationRatio = 0.0;
     double cookWallMilliseconds = 0.0;
     std::uint64_t peakWorkingBytes = 0u;
+    // Mesh SDF section (GI P2-1), written with each pack.
+    std::uint64_t sdfBricks = 0u;
+    std::uint64_t sdfPages = 0u;
+    std::uint64_t sdfDecodedBytes = 0u;
+    std::uint64_t sdfCompressedBytes = 0u;
+    std::uint64_t sdfMaskTrianglesExcluded = 0u;
+    std::uint64_t sdfBlendTrianglesExcluded = 0u;
+    double sdfWallMilliseconds = 0.0;
 };
 
 /** Merges per-asset cook evidence; shared by the Native writer and the WASM ABI. */
@@ -143,6 +151,13 @@ inline void AddEvidence(CookEvidenceV4& target, const CookEvidenceV4& source) {
     target.simplificationFallbackGroups += source.simplificationFallbackGroups;
     target.cookWallMilliseconds += source.cookWallMilliseconds;
     target.peakWorkingBytes = std::max(target.peakWorkingBytes, source.peakWorkingBytes);
+    target.sdfBricks += source.sdfBricks;
+    target.sdfPages += source.sdfPages;
+    target.sdfDecodedBytes += source.sdfDecodedBytes;
+    target.sdfCompressedBytes += source.sdfCompressedBytes;
+    target.sdfMaskTrianglesExcluded += source.sdfMaskTrianglesExcluded;
+    target.sdfBlendTrianglesExcluded += source.sdfBlendTrianglesExcluded;
+    target.sdfWallMilliseconds += source.sdfWallMilliseconds;
 }
 
 struct SerializedGroupV4 {

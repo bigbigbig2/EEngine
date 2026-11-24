@@ -13,6 +13,7 @@ import { descriptorFromOegPack, OegPackProductRevisionSource } from "../../.test
 import { validateGeometryQueryIndex, verifyGeometryQueryIndexContent, decodeGeometryQueryPage, geometryQueryPrimitiveIdentity, geometryQueryClusterGroup } from "../../.test-dist/assets/geometry-product/GeometryQueryProduct.js";
 import { prepareProductResidentAttributes } from "../../.test-dist/assets/geometry-product/GeometryProductResidentAttributes.js";
 import { createGeometryCookRecipeV4, geometryCookRecipeV4Key } from "../../.test-dist/assets/GeometryCookRecipe.js";
+import { meshSdfSectionLayoutV1 } from "../../.test-dist/assets/MeshSdfFormatV1.js";
 installGeometryZstdNodeHost();
 const root=await mkdtemp(join(tmpdir(),"eengine-oeg5-"));
 const input=join(root,"source.glb");await writeFile(input,buildFixtureGlb());
@@ -98,13 +99,21 @@ test("repacking transport blocks changes package identity and preserves Product 
     const decoded = await pack.readPage(page);
     blocks.push(decoded.bytes, new Uint8Array(decoded.queryBytes));
   }
+  // Mesh SDF pages (GI P2-1) follow the geometry blocks and are repacked raw the same way.
+  const sdfPages = [];
+  for (let page = 0; page < pack.meshSdf.pageCount; page++) sdfPages.push(await pack.readMeshSdfPage(page));
   const prefix = Number(pack.header.pageBlobOffset);
-  const output = Buffer.alloc(prefix + blocks.reduce((sum, bytes) => sum + bytes.length, 0));
+  const output = Buffer.alloc(prefix + [...blocks, ...sdfPages].reduce((sum, bytes) => sum + bytes.length, 0));
   output.set(original.subarray(0, prefix));
   const directory = Math.ceil(Number(pack.header.controlIndexOffset + pack.header.controlIndexBytes) / 16) * 16;
+  const sdfDirectory =
+    Number(pack.header.sdfSectionOffset) + meshSdfSectionLayoutV1(pack.assets.length, pack.meshSdf.brickCount).pageDirectoryOffset;
+  const records = [
+    ...blocks.map((bytes, block) => [bytes, directory + block * 64]),
+    ...sdfPages.map((bytes, page) => [bytes, sdfDirectory + page * 64])
+  ];
   let offset = prefix;
-  for (let block = 0; block < blocks.length; block++) {
-    const bytes = blocks[block], at = directory + block * 64;
+  for (const [bytes, at] of records) {
     output.set(createHash("sha256").update(bytes).digest(), at);
     output.writeBigUInt64LE(BigInt(offset), at + 32);
     output.writeUInt32LE(bytes.length, at + 40);
@@ -120,6 +129,7 @@ test("repacking transport blocks changes package identity and preserves Product 
   for (let page = 0; page < pack.pages.length; page++) {
     assert.deepEqual((await repacked.readPage(page)).bytes, blocks[page * 2]);
   }
+  for (let page = 0; page < sdfPages.length; page++) assert.deepEqual(await repacked.readMeshSdfPage(page), sdfPages[page]);
 });
 
 function buildFixtureGlb({ distinctMaterialIds = false } = {}) {

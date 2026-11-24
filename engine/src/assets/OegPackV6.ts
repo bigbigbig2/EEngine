@@ -27,6 +27,7 @@ import {
 } from "./GeometryAbiV4.js";
 import { loadAssetBatch } from "./AssetLoadBatch.js";
 import type { GeometryPageReadPurpose } from "./geometry-product/GeometryProductV1.js";
+import { decodeMeshSdfSectionV1, type MeshSdfSectionV1 } from "./MeshSdfFormatV1.js";
 
 const MAGIC = new Uint8Array([79, 69, 71, 80, 65, 67, 75, 0]);
 const DEFAULT_COALESCED_MAX_BLOCK_BYTES = 16 * 1024 * 1024;
@@ -187,6 +188,9 @@ export interface OegPackHeaderV5 {
   readonly queryIndexBytes: bigint;
   readonly controlIndexOffset: bigint;
   readonly controlIndexBytes: bigint;
+  /** Mesh SDF section in metadata (header bytes 272 / 280); both 0 = no section. */
+  readonly sdfSectionOffset: bigint;
+  readonly sdfSectionBytes: bigint;
 }
 
 export interface OegPackOpenOptionsV5 {
@@ -211,6 +215,10 @@ export interface OegPackV6 {
   readonly bootstrapPageIds: Uint32Array;
   readonly queryIndex: Uint8Array;
   readonly controlIndex: Uint8Array;
+  /** GI P2 mesh SDF directory; null for packs cooked before the section existed. */
+  readonly meshSdf: MeshSdfSectionV1 | null;
+  /** Decoded bricks of one mesh SDF page (MESH_SDF_BRICK_BYTES_V1 each, page i holds bricks 128 i ...). */
+  readMeshSdfPage(pageId: number, signal?: AbortSignal): Promise<Uint8Array>;
   readPage(
     pageId: number,
     signal?: AbortSignal,
@@ -324,6 +332,24 @@ export async function openOegPackV6(
       });
     })
   );
+  const blockDirectoryEnd = blockOffset + header.pageCount * 128;
+  let metadataEnd = blockDirectoryEnd;
+  let meshSdf: MeshSdfSectionV1 | null = null;
+  if (header.sdfSectionBytes !== 0n) {
+    const sdfOffset = offset(header.sdfSectionOffset);
+    const sdfBytes = safeNumber(header.sdfSectionBytes, "mesh SDF section bytes");
+    if (sdfOffset !== ((blockDirectoryEnd + 15) & ~15) || sdfOffset + sdfBytes > metadata.length)
+      throw new OegPackV6Error("mesh SDF section does not follow the block directory");
+    meshSdf = decodeMeshSdfSectionV1(new DataView(metadata.buffer, metadata.byteOffset + sdfOffset, sdfBytes), header.assetCount);
+    for (const block of meshSdf.pages) {
+      if (block.offset !== blockEnd || block.offset + BigInt(block.encodedBytes) > header.fileBytes)
+        throw new Error("Noncanonical mesh SDF block coverage");
+      blockEnd += BigInt(block.encodedBytes);
+    }
+    metadataEnd = sdfOffset + sdfBytes;
+  }
+  if (BigInt((metadataEnd + 255) & ~255) !== header.pageBlobOffset)
+    throw new OegPackV6Error("noncanonical metadata extent");
   if (blockEnd !== header.fileBytes) throw new Error("Unindexed asset payload bytes");
   const vertexFormats = Object.freeze(
     Array.from({ length: header.vertexFormatCount }, (_, index) =>
@@ -415,6 +441,14 @@ export async function openOegPackV6(
     bootstrapPageIds,
     queryIndex,
     controlIndex,
+    meshSdf,
+    async readMeshSdfPage(pageId: number, signal?: AbortSignal): Promise<Uint8Array> {
+      if (meshSdf === null) throw new OegPackV6Error("pack has no mesh SDF section");
+      assertIndex(pageId, meshSdf.pages.length, "mesh SDF page");
+      const block = meshSdf.pages[pageId]!;
+      const encoded = new Uint8Array(await source.read(block.offset, block.encodedBytes, signal));
+      return decodeAssetBlock(block, encoded);
+    },
     readPage,
     async readPages(
       pageIds: ArrayLike<number>,
@@ -515,8 +549,10 @@ function parseHeader(bytes: Uint8Array): OegPackHeaderV5 {
   if (u32(8) !== 6 || u32(12) !== 0) {
     throw new OegPackV6Error("geometry requires OEGPACK V6.0; recook source");
   }
-  if (u32(16) !== 0x01020304 || u32(20) !== OEGPACK_V4_HEADER_BYTES || u64(272) !== 0n || u64(280) !== 0n)
+  if (u32(16) !== 0x01020304 || u32(20) !== OEGPACK_V4_HEADER_BYTES)
     throw new OegPackV6Error("invalid endian/header size marker");
+  if ((u64(272) === 0n) !== (u64(280) === 0n) || u64(280) >= 0xffffffffn)
+    throw new OegPackV6Error("mesh SDF section range is noncanonical");
   if (u32(24) !== OEGPACK_V4_PAGE_SHIFT || u32(28) !== OEGPACK_V4_PAGE_BYTES)
     throw new OegPackV6Error("V4 page size must be 256 KiB");
   if (u32(32) !== 0 || u32(36) !== 1 || u32(68) !== 0)
@@ -550,7 +586,9 @@ function parseHeader(bytes: Uint8Array): OegPackHeaderV5 {
     queryIndexOffset: u64(208),
     queryIndexBytes: u64(216),
     controlIndexOffset: u64(256),
-    controlIndexBytes: u64(264)
+    controlIndexBytes: u64(264),
+    sdfSectionOffset: u64(272),
+    sdfSectionBytes: u64(280)
   });
 }
 

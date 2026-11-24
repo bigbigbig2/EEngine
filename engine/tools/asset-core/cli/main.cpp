@@ -580,6 +580,11 @@ int RunCommand(int argc, char** argv) {
                   << ",\"identityWallMilliseconds\":" << e.identityWallMilliseconds
                   << ",\"groupSerializationMilliseconds\":" << e.groupSerializationMilliseconds
                   << ",\"cookWallMilliseconds\":" << e.cookWallMilliseconds
+                  << ",\"sdfBricks\":" << e.sdfBricks << ",\"sdfPages\":" << e.sdfPages
+                  << ",\"sdfDecodedBytes\":" << e.sdfDecodedBytes << ",\"sdfCompressedBytes\":" << e.sdfCompressedBytes
+                  << ",\"sdfMaskTrianglesExcluded\":" << e.sdfMaskTrianglesExcluded
+                  << ",\"sdfBlendTrianglesExcluded\":" << e.sdfBlendTrianglesExcluded
+                  << ",\"sdfWallMilliseconds\":" << e.sdfWallMilliseconds
                   << ",\"peakWorkingBytes\":" << e.peakWorkingBytes << "}\n";
         return 0;
     } catch (const std::exception& error) {

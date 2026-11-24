@@ -4,6 +4,9 @@ state: current
 verifies:
   files:
     - docs/design/eengine-gi-rework-2026-11.md
+    - docs/design/eengine-gi-p2-sdf-2026-11.md
+    - engine/tools/asset-core/src/geometry/MeshSdf.cpp
+    - engine/src/assets/MeshSdfFormatV1.ts
     - engine/src/render/gi/v3/GiRenderer.ts
     - engine/src/render/gi/v3/GiScreen.ts
     - engine/src/render/program/FrameProgramLowering.ts
@@ -19,7 +22,8 @@ verifies:
 
 ## 状态（2026-11-23）
 
-- **进度**：P0 ✅ → **P1 ✅（闭合已跑，见下）** → **P2 设计已评审（2026-11-24），P2-1 施工中**；P3、P4 未开始。
+- **进度**：P0 ✅ → **P1 ✅（闭合已跑，见下）** → P2：设计已评审，**P2-1a ✅（2026-11-24）**，下一步 P2-1b（MASK alpha）、P2-1c（Web cooker），然后 P2-2；P3、P4 未开始。
+- **P2-1a 已完成**：离线 cook 为每个资产生成三级网格 SDF（来自精确叶子 cut，h 按资产最大实例缩放换算），写进包头 272 / 280 指向的 SDF 段，C++ / TS 读包器、发布流程、尺寸统计都已接上（详见日志）。Sponza：51,291 个 brick，压缩后 2.14 MiB，SDF 计算 16.6 s（性能基线 2.2p）。**还没有**：MASK 三角形暂不贡献距离（13.3% 的 Sponza 三角形）、Web cooker 不产出 SDF、运行时没有消费者。
 - **P1 已完成**（详见日志）：
   - U1：屏幕命中读上一帧表面辐射度（`48ea3af3`，`03261efc` 修 oracle，`ab9f4bad` 测量）。
   - P1b：屏幕步进按 HZB 走全屏（`screenDistance` 1.5 → 200 m，步数上限 32 → 64）；`hit_resolve` 移到 `world_resolve` 之前，重投影被拒的命中改成从 probe 原点出发的世界射线；`gi_screen_hit_fallback`（原 `gi_screen_hit_radiance` 的修补逻辑）和射线类别 2 / 3 整段删掉。
@@ -57,7 +61,7 @@ verifies:
 | P1a（U1） | 屏幕命中读上一帧 HDR | ✅ 已提交（只用相机重投影，用户同意） |
 | P1b | 屏幕步进按 HZB 走全屏距离；被拒或离开屏幕的命中交给世界端，删掉修补逻辑 | ✅ 已提交 |
 | P1 闭合 | Sponza 一次加载：性能 + 太阳项 / 天空项 | ✅ 2026-11-23（性能基线 2.2m） |
-| P2 | 离线 cook 的稀疏 SDF brick，运行时 min 合并进 clipmap，sphere tracing | 设计已定稿（2026-11-24）；P2-1 施工中 |
+| P2 | 离线 cook 的稀疏 SDF brick，运行时 min 合并进 clipmap，sphere tracing | P2-1a ✅（离线生成与写包读包）；P2-1b / P2-1c / P2-2 / P2-3 未做 |
 | P3 | 世界空间哈希网格辐射度缓存；命中点太阳采样 VSM | 未开始 |
 | P4 | 8×8 八面体 probe + 重要性采样；合并 pass；清理补丁 | 未开始 |
 
@@ -86,6 +90,12 @@ verifies:
   - 测量：P1 遗留的天空项、闪烁、屏幕命中能量、截断系数和深度容差都不单独查，P2 闭合时复查；不单独为新截断阈值重跑 P1 闭合，P2 闭合同机、同会话先跑 `cc0186c4` 再跑 P2 作基线。开发期同机对比用 RTX 2060 SUPER，最终验收用 GTX 1650 Ti。
   - `03261efc`、`48ea3af3` 提交说明里的显卡错误不改写历史（文档大量引用提交哈希），以本页为准：实际是 RTX 2060 SUPER。
   - `.local/wt-u1-before` 不再需要：先拆 junction，再删 worktree；其中 U1 之前的原始测量数据（`.local/audit/`）原样移到 `.local/audit/u1-before-d33cc582/`，性能基线 2.2l / 2.2m 的数据路径已改。
+- 2026-11-24（P2-1a 实施，与设计原文的出入，已写回设计 §3.2 / §4.1–§4.3）：
+  - **h 按实例缩放换算**：每个资产存自己的 h（资产单位）= 0.1 m ÷ 最大放置缩放。原文"h 是资产局部单位下的世界尺寸"在 Sponza 上不成立（节点缩放 0.008，按资产单位取 0.1 时 cook 超过 2 GiB 失败）。离线流水线按网格统计 Catalog 放置的最大缩放，进 domain 列表和装配动作身份（装配 stage 升到 v5，已有装配缓存会重做）；直接导入 glTF 的路径对整个选择取同一个最大值。
+  - **SDF 来自精确叶子 cut**，在写包时算，所以离线和 Web 用同一段 C++（Web 端接线留给 P2-1c）。
+  - **SDF 段写进现役 OEGPACK 6.0**：7.0 的写包器要等植被 M1-8，字段偏移相同，M1-8 直接沿用；旧包两个字段为 0。
+  - **`productId` 不含 SDF**：它是几何产品身份；SDF 段由 `packContentHash` 和逐页 SHA-256 认证。
+  - **拆分 P2-1**：MASK 的 alpha 接线（P2-1b）与 Web cooker（P2-1c）单独做；P2-1a 期间 MASK 三角形不贡献距离并在资产记录里标出，不静默当实心。
 
 ## 待验证问题
 

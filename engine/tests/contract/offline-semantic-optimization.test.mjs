@@ -348,7 +348,7 @@ test("changing one primitive rebuilds assembly but reuses sibling LOD domains", 
   invalidCount.writeUInt32LE(bytes.readUInt32LE(120) + 1, 120);
   for (const corrupt of [bytes.subarray(0, bytes.length - 1), invalidMagic, invalidFormat, invalidCount]) {
     await writeFile(domain, corrupt);
-    await writeFile(list, `0\t${corrupt.length}\t${domain}\n`);
+    await writeFile(list, `0\t${corrupt.length}\t1\t${domain}\n`);
     await assert.rejects(
       runNative(NATIVE_COOKER_PATH, [list, "--domain-list", "1", "--out", join(root, "rejected")]),
       /cooked domain/i
@@ -400,7 +400,8 @@ test("domain capacity admits oversized singletons without changing LOD bytes and
   assert.deepEqual(await readFile(large), await readFile(exact), "host-sized capacity does not alter serialized geometry");
   await assert.rejects(writeDomain(rejected, bytes - 1), /Cooked domain exceeds capacity/);
   await assert.rejects(stat(rejected), { code: "ENOENT" });
-  const list = join(root, "domain-capacity-list.txt"), extent = "0\t" + bytes + "\t" + exact + "\n";
+  // Columns: offset, bytes, largest instance scale (mesh SDF resolution), absolute path.
+  const list = join(root, "domain-capacity-list.txt"), extent = "0\t" + bytes + "\t1\t" + exact + "\n";
   await writeFile(list, extent);
   await assert.rejects(runNative(NATIVE_COOKER_PATH, [list, "--domain-list", "1", "--out", join(root, "domain-reader-rejected"), "--domain-bytes", String(bytes - 1)]), /Prototype cooked input exceeds domain capacity/);
   await writeFile(list, extent + extent);

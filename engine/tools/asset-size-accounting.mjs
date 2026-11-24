@@ -179,7 +179,8 @@ export async function accountScene(
       addCounts(geometry.parent, pack.parent);
       addCounts(query, pack.query);
       for (const [lod, row] of Object.entries(pack.byLod)) addCounts((geometry.byLod[lod] ??= {}), row);
-      total.geometry += pack.encodedPageBytes + pack.hierarchyBytes;
+      // Mesh SDF pages (GI P2-1) are derived from the same geometry and stored with it.
+      total.geometry += pack.encodedPageBytes + pack.hierarchyBytes + pack.meshSdf.encodedBytes;
       total.query += pack.query.encodedBytes;
       total.metadata += pack.directoryBytes;
       total.packaging += pack.packagingBytes;
@@ -330,7 +331,8 @@ export async function accountScene(
       uniqueEncodedBlobBytes: uniqueBlobBytes,
       duplicateLogicalBytes: logicalBytes - uniqueBlobBytes,
       physicalPayloadBytes:
-        total.image + sum(geometry.packs.map((pack) => pack.encodedPageBytes + pack.query.encodedBytes)),
+        total.image +
+        sum(geometry.packs.map((pack) => pack.encodedPageBytes + pack.query.encodedBytes + pack.meshSdf.encodedBytes)),
       note: "Measured release sharing opportunity; build.compilerCache reports realized geometry canonical reuse separately; constants and dedup overlap"
     },
     package: {

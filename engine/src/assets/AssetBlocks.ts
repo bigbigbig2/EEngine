@@ -9,7 +9,8 @@ export interface AssetBlock {
   readonly decodedBytes: number;
   readonly codec: 0 | 1 | 2;
   readonly checksum: number;
-  readonly kind: 0 | 1;
+  /** 0 geometry page, 1 query page, 2 mesh SDF page (MeshSdfFormatV1.ts). */
+  readonly kind: 0 | 1 | 2;
   readonly logicalId: number;
 }
 
@@ -41,11 +42,12 @@ export function readAssetBlock(view: DataView, at: number): AssetBlock {
   };
   if (
     block.codec > 2 ||
-    block.kind > 1 ||
+    block.kind > 2 ||
     block.encodedBytes < 1 ||
     block.encodedBytes > 524288 ||
     block.decodedBytes < 1 ||
-    block.decodedBytes > (block.kind === 0 ? 262144 : 524288) ||
+    block.decodedBytes > (block.kind === 0 ? 262144 : block.kind === 2 ? 65536 : 524288) ||
+    (block.kind === 2 && block.codec > 1) ||
     (block.codec === 0 && block.encodedBytes !== block.decodedBytes)
   )
     throw new Error("Unsupported asset block extent/codec");

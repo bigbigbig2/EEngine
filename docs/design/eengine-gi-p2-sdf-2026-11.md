@@ -5,7 +5,11 @@ verifies:
   files:
     - docs/design/eengine-gi-rework-2026-11.md
     - engine/tools/asset-core/include/eengine_asset/OegPackFormat.h
+    - engine/tools/asset-core/include/eengine_asset/MeshSdfFormat.h
+    - engine/tools/asset-core/src/geometry/MeshSdf.cpp
     - engine/tools/asset-core/src/package/OegPackWriter.cpp
+    - engine/src/assets/MeshSdfFormatV1.ts
+    - engine/src/assets/OegPackV6.ts
     - engine/src/render/gi/v3/GiWorld.ts
     - engine/src/render/gi/v3/GiVoxelWorld.ts
     - engine/src/render/gi/v3/GiWorldLighting.ts
@@ -77,40 +81,50 @@ t = 0
 - `OegPackHeaderV5` 偏移 272、280 的 `reserved1[2]`（各 8 B，写包时要求为 0，`OegPackWriter.cpp`）改为 `sdfSectionOffset`、`sdfSectionBytes`。头部仍是 352 B，`static_assert` 和植被段（288 起）不动。规范形式同植被段：长度为 0 时偏移也为 0；非 0 时偏移 ≥ 352 且不越界。
 - 植被工作线规定 OEGPACK 7 的所有段在 M1 一次定完，它的 M1-8 才真正写包。所以这个字段要在 M1-8 之前定下来，并在[植被实现设计](eengine-vegetation-implementation-2026-11.md)的文件头一节和[植被工作线](../workstreams/vegetation.md)的决策记录里各加一笔（经用户确认后改，本文不直接改植被文档）。
 - SDF 段的内部布局见第 4.3 节。
+- **实施（P2-1，2026-11-24）**：OEGPACK 7 的写包器要到植被 M1-8 才有，所以现在由现役 OEGPACK 6.0 的写包器写 SDF 段。两版头部在 272 / 280 是同一对字段（`OegPackHeaderV4` 与 `V5` 都已改名），M1-8 直接沿用。没有 SDF 段的旧包两个字段都为 0，读包器照常接受。
 
 ## 4. cook 侧
 
 ### 4.1 在流水线里的位置
 
-现有离线 cook（`engine/tools/cook-offline-scene.mjs` → C++ `asset-core`，`ParallelFor` 多线程）在写 OEGPACK 之前加一步"网格 SDF"：
+现有离线 cook（`engine/tools/cook-offline-scene.mjs` → C++ `asset-core`，`ParallelFor` 多线程）在写 OEGPACK 之前加一步"网格 SDF"（实现：`src/geometry/MeshSdf.cpp`，由 `OegPackWriter.cpp` 的 `WritePack` 调用）：
 
 ```text
-网格（cook 后的 cluster 几何，资产局部空间）
-  → 表面附近的 brick 列表（每个 brick 8³ brixel，覆盖 7h，留 1 brixel 边框给三线性插值）
-  → 每个 brick 的三角形桶（BVH 或网格桶）
+网格（cook 后的精确叶子 cut：refineGroupId 无效的 meshlet，即渲染最细一级画的三角形，资产局部空间）
+  → 每个三角形的 AABB 扩 4h 后覆盖的 brick，再剔除中心到三角形距离 > 4h + 半对角线的 brick（保守）
+  → 每个 brick 的三角形桶（按 brick 键排序的三角形-brick 对）
   → 每个 brixel 的无符号点-三角形距离，量化到 r8（范围 [0, 4h]）
   → mip：h、2h、4h 三级，各自独立算（不从细级下采样，避免薄结构被抹掉）
+  → 丢掉所有样本都是 255（≥ 4h）的 brick
   → 写 SDF 段（brick 表 + 压缩后的 brick 页）
 ```
 
 - **按资产，不按实例**：同一个资产摆多少份都只算一次。这对 Pine Forest 这类重复度高的场景是关键（植被线里 1,824 棵组合树只有 17 个装配、124 个部件资产）。
-- **体素尺寸**：最细一级 h = 0.1 m（世界 clipmap 最细一层 0.2 m 的一半），2h、4h 给粗层用；更粗的 clipmap 层（0.8–3.2 m）从 4h 级三线性采样。h 是资产局部单位下的世界尺寸，实例有缩放时运行时按缩放换算。
+- **体素尺寸**：最细一级在世界空间 h = 0.1 m（世界 clipmap 最细一层 0.2 m 的一半），2h、4h 给粗层用；更粗的 clipmap 层（0.8–3.2 m）从 4h 级三线性采样。**每个资产的 h 按资产单位存**：`brixelSize = 0.1 m ÷ 该资产所有放置里最大的线性缩放`，于是任何实例在世界空间都不粗于 0.1 m（2026-11-24 实施时定，原文"h 是资产局部单位下的世界尺寸"在 Sponza 上不成立：网格节点缩放 0.008，按资产单位 0.1 会细 125 倍）。离线流水线按网格统计 Catalog 放置的最大缩放，写进装配的 domain 列表和装配动作身份；直接导入 glTF 的写包路径对整个选择取同一个最大缩放（偏细，不会偏粗）。运行时距离 = 资产距离 × 该实例最小轴缩放。
+- **量化**：`floor(d / 4h × 255)`，解码值不会大于真实距离（误差 < 4h / 255），sphere tracing 只会走得偏短。
+- **上限**：单个资产超过 2^20 个 brick（解码 512 MiB），或一级 mip 的三角形-brick 对超过 2^26，cook 直接报错（通常是实例缩放错了），不静默降级。
 - **Web cooker**：运行时导入用的 Web cooker（`engine/tools/web-geometry-cooker`，wasm，同一份 C++）在 P2 同步产出 SDF（已定），否则运行时导入的场景没有 GI 几何。wasm 下的 cook 时间记进性能基线。
 
 ### 4.2 MASK 材质（植物、帷幔）
 
-只按几何算距离会把 alpha 镂空的卡片当成实心挡光（现在的体素用"几何覆盖率 × alpha"处理）。**做法（已定）**：cook 时对 MASK 三角形按 alpha 贴图在 brixel 分辨率上判定，alpha < 0.5 的部分不贡献距离。`exact-alpha` 现在只在离线 cook 的 JS 层（`cook-offline-scene.mjs`），要作为输入交给 C++。植被卡片先按同一规则，植被线 D5（M1-9）定下后再回看；P2 不等植被线。
+只按几何算距离会把 alpha 镂空的卡片当成实心挡光（现在的体素用"几何覆盖率 × alpha"处理）。**做法（已定）**：cook 时对 MASK 三角形按 alpha 贴图在 brixel 分辨率上判定，alpha < 0.5 的部分不贡献距离。`exact-alpha` 现在只在离线 cook 的 JS 层（`cook-offline-scene.mjs`），要作为输入交给 C++。植被卡片先按同一规则，植被线 D5（M1-9）定下后再回看；P2 不等植被线。**P2-1 现状**：alpha 还没接进 C++，MASK 三角形整体不贡献距离，资产记录置 `maskExcluded` 标志，cook 证据记 `sdfMaskTrianglesExcluded`（P2-1b 接上 alpha）。BLEND 三角形始终不贡献距离。
 
-### 4.3 SDF 段布局（草案）
+### 4.3 SDF 段布局（P2-1 实现；字节布局以 `MeshSdfFormat.h` 为准，TS 镜像 `MeshSdfFormatV1.ts`）
 
 | 部分 | 内容 |
 | --- | --- |
-| 段头 | 版本、资产数、brick 总数、页数、h（m）、量化范围（4h） |
-| 资产目录 | 每个资产：局部包围盒、三级 mip 的 brick 网格尺寸、brick 表起点和数量 |
-| brick 表 | 每个 brick：mip 级、局部 brick 坐标（3 × u16）、所在页和页内序号 |
-| brick 页 | 512 B / brick 的 r8 数据，按页 zstd 压缩，和几何页同一套页目录与流式加载 |
+| 位置 | 包元数据内、紧跟 asset block 目录（16 B 对齐），所以 `packContentHash` 覆盖整个段；之后按 256 B 对齐到 `pageBlobOffset` |
+| 段头（64 B） | 魔数 `OSDF`、版本 1、段长、资产数（= 包的资产数，同序）、brick 数、页数、每页 128 brick、世界空间 h（0.1）、3 级 mip、8 brixel、带宽 4 brixel、三张表的偏移 |
+| 资产记录（64 B / 资产） | 网格原点（资产空间，三级共用）、标志（`maskExcluded`、`blendExcluded`）、每级 mip 的首 brick 与数量、每级 brick 网格尺寸（3 × u16）、资产单位的 h |
+| brick 表（8 B / brick） | brick 坐标 3 × u16、mip。按资产、mip、(z, y, x) 严格递增；第 i 个 brick 在第 i / 128 页的第 i % 128 个槽，不另存页号 |
+| 页目录（64 B / 页） | 与几何页同一种 asset block 记录（SHA-256、文件偏移、编码 / 解码字节、codec 0 或 1、CRC32），`kind = 2`、`logicalId` = SDF 页号 |
+| 页数据 | 每页最多 128 × 512 B，zstd 压缩（压不小就存原样），追加在几何 / 查询块之后，排到文件末尾 |
 
 页目录、校验和、流式加载复用现有几何页的机制，不新增一套。**常驻按 GI clipmap 窗口决定**（包括屏幕外和身后），不跟随几何的可见性流式：几何按可见性调页，身后的 SDF 缺页会直接漏光。
+
+- **身份**：Geometry Product 的 `productId` 只覆盖几何，不含 SDF 段；`packContentHash` 覆盖段目录，每页由自己的 SHA-256 认证。
+- **发布**：发布记录 `eengine-geometry-release-v1` 加 `meshSdf`（按页的 blob id），blob 类别 `mesh-sdf`（`releaseKinds` 末尾追加，旧索引不变），不进 bootstrap；没有 SDF 段的包不写这个字段。运行时加载器核对它与包目录逐页一致。
+- **读包**：C++ `ValidateOegPackV4File` 与 TS `openOegPackV6` 用同一套规则校验段（`ValidateMeshSdfSectionV1` / `decodeMeshSdfSectionV1`），TS 端 `pack.meshSdf` / `readMeshSdfPage` 给 P2-2 用。
 
 ## 5. 运行时
 
@@ -180,7 +194,9 @@ t = 0
 
 | 步骤 | 内容 | 检查 |
 | --- | --- | --- |
-| P2-1 | C++ 网格 SDF 生成（BVH、多线程、三级 mip、MASK 处理）；SDF 段写包读包；合同测试（距离精度、往返） | 模块检查；Sponza、Pine 的 cook 时间和 SDF 段大小记进性能基线 |
+| P2-1a | C++ 网格 SDF 生成（多线程、三级 mip、按实例缩放取 h）；SDF 段写包读包（C++ / TS）；发布与尺寸统计带上 SDF 页；合同测试（独立暴力距离对照、线程数无关、C++ / TS 字节一致、端到端 cook） | ✅ 2026-11-24：模块检查；Sponza 的 cook 时间和段大小见性能基线 2.2p |
+| P2-1b | MASK：离线 cook 把 exact-alpha 交给 C++，按 alpha ≥ 0.5 判定 | 合同测试；Sponza 重测 MASK 排除数 |
+| P2-1c | Web cooker（wasm）同步产出 SDF 段；Pine 的 cook 时间与段大小 | wasm 构建；合同测试 |
 | P2-2 | TS 读 SDF 段、上传图集、查找表；实例网格 | 合同测试 |
 | P2-3 | 合成、距离传播、sphere tracing、命中光照（按第 11 节第 1 条的决定）；一次切换生产路径，删除旧体素链 | 模块检查、GPU oracle 重写 |
 | P2 闭合 | Sponza 一次加载 + Bistro 走动 | 对比 P1 闭合 |

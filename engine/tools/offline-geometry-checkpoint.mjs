@@ -51,15 +51,49 @@ export function geometrySourceIndexDescriptor(task, usage, compatibility, cooker
 }
 
 /** Prototype assembly identity; shared by fresh assembly and publication resume. */
-export function geometryAssemblyDescriptor(cookerHash, lodBlobIds, geometryRecipe) {
+/**
+ * Assembly identity. `meshSdfInstanceScales[i]` is the largest linear scale of any placement of domain i:
+ * the pack writer derives that asset's mesh SDF resolution from it (GI P2-1), so it is part of the output.
+ */
+export function geometryAssemblyDescriptor(cookerHash, lodBlobIds, geometryRecipe, meshSdfInstanceScales) {
+  if (
+    !Array.isArray(meshSdfInstanceScales) ||
+    meshSdfInstanceScales.length !== lodBlobIds.length ||
+    !meshSdfInstanceScales.every((scale) => Number.isFinite(scale) && scale > 0)
+  )
+    throw new Error("Geometry assembly requires one positive mesh SDF instance scale per domain");
   return {
-    stage: "geometry-prototype-assembly-v4",
+    stage: "geometry-prototype-assembly-v5",
     tools: { cooker: cookerHash },
     profile: "exact",
     inputs: lodBlobIds,
     recipe: { ...offlineGeometryRecipe(geometryRecipe) },
+    meshSdf: { brixelMetres: 0.1, instanceScales: meshSdfInstanceScales },
     dependencies: []
   };
+}
+
+/** Largest column length of the linear part of a column-major 4x4 transform (MaxLinearScaleV1 in C++). */
+export function maxLinearScale(transform) {
+  let scale = 0;
+  for (let column = 0; column < 3; column++)
+    scale = Math.max(scale, Math.sqrt(transform[column * 4] ** 2 + transform[column * 4 + 1] ** 2 + transform[column * 4 + 2] ** 2));
+  if (!(scale > 0) || !Number.isFinite(scale)) throw new Error("Placement transform has no finite positive scale");
+  return scale;
+}
+
+/** Mesh -> largest placement scale, from one pass over the Catalog placement spool. */
+export async function meshInstanceScales(placements) {
+  const scales = new Map();
+  for await (const placement of placements)
+    scales.set(placement.mesh, Math.max(scales.get(placement.mesh) ?? 0, maxLinearScale(placement.transform)));
+  return scales;
+}
+
+export function domainInstanceScale(scales, domain) {
+  const scale = scales.get(domain.task.mesh);
+  if (scale === undefined) throw new Error(`Geometry domain mesh ${domain.task.mesh} has no placement for its mesh SDF scale`);
+  return scale;
 }
 
 export function geometryLiveMask(task, usage) {
