@@ -10,14 +10,13 @@ EEngine 追求 GPU-Driven、WebGPU Native、AAA 画质和可持续扩展。低�
 
 1. **先读代码推理。** 从当前源码、直接消费者、近目录 `AGENTS.md` 和对应 [domain 文档](docs/domains/README.md) 开始，把执行路径推演清楚（每帧流程、相机运动、异步事务），再动手。不默认通读历史文档。
 2. **一次完成一个架构单元。** 连续做完 producer、产品、本阶段全部直接消费者和生命周期；一次切换全部生产 ownership，立即删除旧依赖，稳定边界只保留一套生产路径。
-3. **测试节奏**：每次改动跑编辑检查、单元完成跑模块检查、里程碑跑一次闭合，见 [VALIDATION §1](docs/VALIDATION.md)。
+3. **测试节奏**：每次改动跑 `npm run check:quick`、单元完成跑模块检查、里程碑跑一次闭合，见 [VALIDATION](docs/VALIDATION.md)。
 4. 超过 1 分钟的命令先说明预计耗时，放后台执行；GPU 任务严格串行；跑完马上汇报；出现新的回归先停下汇报。
 
 ## 命令与搜索效率
 
 - 工作区有 `.local/`（约 11 万文件、20 GB）和多处 `node_modules`，git 跟踪的只有约 2,600 个文件。**搜索只用 `rg`（遵守 `.gitignore`）或 `git grep`，列文件用 `rg --files` / `git ls-files`。** 不要在仓库根目录用 `Get-ChildItem -Recurse`、递归 `Select-String`、`dir /s`、`find .` 这类不认 ignore 的遍历。
-- `npm run check:quick`：三处 typecheck 并行、增量，外加文档检查。`npm --prefix engine run build:test` 在源码身份没变时直接跳过。
-- `npm run test:node` 对照 `tools/test-node-known-failures.json` 判定：退出码 0 表示没有清单外的失败。修好一个已知失败就删掉它的条目；新失败先分类（生产回归 / 测试过时 / 环境），不要直接加进清单掩盖。
+- 检查命令（`check:quick` / `check:unit` / `test:node`）、已知失败清单和产物重建见 `eengine-validation` skill。
 
 ## 架构
 

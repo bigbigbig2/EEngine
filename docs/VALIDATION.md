@@ -30,7 +30,7 @@ verifies:
 
 | 时机 | 跑什么 | 加载真实场景吗 | 典型耗时 |
 | --- | --- | --- | --- |
-| **每次改动** | 编辑检查：`npm run check:quick`（三处 typecheck + 文档检查）；改了着色器再加编译 oracle | 否 | ≤ 20 s |
+| **每次改动** | 编辑检查：`npm run check:quick`（单元逻辑另有 `npm run check:unit`，约 5 s，只跑 `engine/tests/unit`）（三处 typecheck + 文档检查）；改了着色器再加编译 oracle | 否 | ≤ 20 s |
 | **一个单元 / 步骤完成** | 模块检查：本模块的 Node 测试和合同测试 + 本模块不加载真实场景的 GPU oracle（第 3 节） | **否** | 1–2 min |
 | **工作线里程碑** | 闭合：只加载一次参考场景，在这一次加载里取完全部指标（第 4 节）。每条工作线在自己的文档里写明有几次闭合、各在什么时候 | 一次 | 约 5 min（目标） |
 | **合流或发布**（只在明确要求时） | 资格：多场景、多设备、ABBA 交替测量（第 5 节） | 多次 | 10+ min |
@@ -54,7 +54,7 @@ verifies:
 
 ## 3. 编辑检查与模块检查
 
-- **编辑检查**：`npm run check:quick`（`tools/check-quick.mjs`）。`engine` / `validation` / `examples` 三处 typecheck 并行、增量，未改动时约 4 s，首次或大改约 15 s；之后跑 `tools/check-docs.mjs`，检查文档的 `state`、`verifies.files` 路径和相对链接。
+- **编辑检查**：`npm run check:quick`（单元逻辑另有 `npm run check:unit`，约 5 s，只跑 `engine/tests/unit`）（`tools/check-quick.mjs`）。`engine` / `validation` / `examples` 三处 typecheck 并行、增量，未改动时约 4 s，首次或大改约 15 s；之后跑 `tools/check-docs.mjs`，检查文档的 `state`、`verifies.files` 路径和相对链接。
 - **构建测试产物**：`npm --prefix engine run build:test`。Node 测试和 GPU oracle 读取 `engine/.test-dist`，不会隐式重建；改了 `engine/src/` 后必须先跑这一步。源码身份没变时会直接跳过，`node tools/test-build.mjs --force` 强制重建。
 - **定向 Node 测试**：`node --test engine/tests/<dir>/<file>.test.mjs`，一律**在仓库根目录**执行（部分合同测试按根相对路径定位 `engine/tools/*`）。
 - **GPU oracle**：`node tools/gpu-oracle.mjs <name>`，`--list` 列出全部条目（登记在 `tools/gpu-oracle/registry.mjs`）。**会加载真实场景 release（`.local/assets/<scene>/release.json`）的 oracle 不算模块检查，只在闭合时跑。**
