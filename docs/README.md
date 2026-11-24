@@ -6,7 +6,7 @@ verifies:
     - engine/src/render/pipeline/RendererCore.ts
     - engine/src/render/program/FrameProgram.ts
     - engine/src/render/program/FrameProgramLowering.ts
-    - engine/src/render/gi/v3/GiRenderer.ts
+    - engine/src/render/gi/GiRenderer.ts
     - docs/architecture/native-shading.md
     - docs/VALIDATION.md
     - docs/workstreams/gi.md
@@ -37,7 +37,7 @@ AssetRelease (OELC1 / OEGPACK6 / Image5-6；格式版本见 domains/virtual-asse
 | 分类 | 状态与入口 |
 | :--- | :--- |
 | **生产主链（V6 已合流）** | `RendererCore` → `FrameProgram` / `FrameProgramLowering` → `ViewGeometryExecution` → `OpaqueDirectionalLightPass` + `NativeSurface` → `NativeTaaRuntime` / `SurfacePresentPass` |
-| **生产 GI** | **方案 S**（W5，2026-11-20）：`engine/src/render/gi/v3/GiRenderer.ts` → `GiWorld`/`GiSdfClipmap`/`GiWorldLighting` + `GiScreen` → FrameProgram `indirect-diffuse`；公开设置 `globalIllumination: { enabled, profile }`。世界端为网格 SDF clipmap（P2-3）；设计见 [GI 设计](design/eengine-gi-2026-11.md)，进度见 [GI 工作线](workstreams/gi.md) |
+| **生产 GI** | **方案 S**（W5，2026-11-20）：`engine/src/render/gi/GiRenderer.ts` → `GiWorld`/`GiSdfClipmap`/`GiWorldLighting` + `GiScreen` → FrameProgram `indirect-diffuse`；公开设置 `globalIllumination: { enabled, profile }`。世界端为网格 SDF clipmap（P2-3）；设计见 [GI 设计](design/eengine-gi-2026-11.md)，进度见 [GI 工作线](workstreams/gi.md) |
 | **实验 / 未切生产** | 无（GI 已在 W5 原子切换） |
 | **已退休（禁止恢复）** | Surface C / SurfaceWorkRuntime V3、General VM、统一 Closure Cache/History、SCGI、**Surfel GI V2 与 WorldRay BVH/BLAS（W5）**、**GI V3 exact/查询/辐射度 solver/Guide 链（W4a/W5）**、OEGPACK 3–5、旧 `HierarchicalWorkGenerator`/`FrameGeometryArena`/`NativeVisibilityPass`、Project OS / `vibe` 治理脚本。详见 [历史架构摘要](architecture/history-summary.md)。 |
 
@@ -48,7 +48,7 @@ AssetRelease (OELC1 / OEGPACK6 / Image5-6；格式版本见 domains/virtual-asse
 | **Renderer / FrameGraph / 时域与后处理** | `engine/src/render/pipeline/RendererCore.ts`、`FrameProgramLowering.ts`、`NativeTaaRuntime.ts`、`SurfacePresentPass.ts` | [Frame Runtime](domains/frame-runtime.md) |
 | **虚拟几何 / 可见性 / HZB / VSM** | `engine/src/render/ViewGeometryExecution.ts`、`HierarchicalZBuffer.ts`、`engine/src/render/vsm/*` | [Visibility](domains/visibility.md) |
 | **材质 / 纹理 / VT / 离线与 Web 资产** | `engine/src/gpu/GpuNativeMaterialScene.ts`、`VirtualTextureResidency.ts`、`engine/src/assets/AssetRelease.ts` | [Materials & Textures](domains/materials-textures.md) · [Virtual Assets](domains/virtual-assets.md) |
-| **NativeSurface / 光照 / AO / SSSR / 天气 / 透明 / GI** | `engine/src/render/surface/NativeSurface.ts`、`shaders/native_surface.ts`、`OpaqueDirectionalLightPass.ts`、`engine/src/render/gi/v3/GiRenderer.ts` | [Shading](domains/shading.md) · [GI 工作线](workstreams/gi.md) · [GI 设计](design/eengine-gi-2026-11.md) |
+| **NativeSurface / 光照 / AO / SSSR / 天气 / 透明 / GI** | `engine/src/render/surface/NativeSurface.ts`、`shaders/native_surface.ts`、`OpaqueDirectionalLightPass.ts`、`engine/src/render/gi/GiRenderer.ts` | [Shading](domains/shading.md) · [GI 工作线](workstreams/gi.md) · [GI 设计](design/eengine-gi-2026-11.md) |
 | **WebGPU 能力 / 验证与工具链** | `engine/src/gpu/GraphicsContext.ts`、`tools/gpu-oracle.mjs`、`validation/src/runner/run-case.mjs` | [Platform](domains/platform.md) · [WEBGPU](WEBGPU.md) · [VALIDATION](VALIDATION.md) |
 
 ## 3. 核心文档索引

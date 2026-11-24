@@ -6,11 +6,11 @@ verifies:
     - docs/design/eengine-gi-world-v4-2026-11.md
     - validation/labs/gi-visual/bistro-walk.mjs
     - validation/labs/gi-visual/page.mjs
-    - engine/src/render/gi/v3/GiWorld.ts
-    - engine/src/render/gi/v3/GiRenderer.ts
-    - engine/src/render/gi/v3/GiWorldSource.ts
-    - engine/src/render/gi/v3/GiWorldResidency.ts
-    - engine/src/render/gi/v3/GiWorldResidencyPlan.ts
+    - engine/src/render/gi/GiWorld.ts
+    - engine/src/render/gi/GiRenderer.ts
+    - engine/src/render/gi/GiWorldSource.ts
+    - engine/src/render/gi/GiWorldResidency.ts
+    - engine/src/render/gi/GiWorldResidencyPlan.ts
     - engine/src/shaders/gi_world_residency.ts
     - engine/tests/contract/gi-v3-world-residency.test.mjs
 ---

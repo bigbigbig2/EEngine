@@ -1,5 +1,5 @@
 import type { GpuRenderWorldRuntime } from "../gpu/GpuRenderWorld.js";
-import type { GiRenderer } from "./gi/v3/GiRenderer.js";
+import type { GiRenderer } from "./gi/GiRenderer.js";
 import type { PhysicalEnvironmentRuntime } from "./environment/PhysicalEnvironmentRuntime.js";
 import type { VsmResources } from "./vsm/VsmResources.js";
 import type { VsmDepthBoundsPass } from "./vsm/VsmDepthBoundsPass.js";

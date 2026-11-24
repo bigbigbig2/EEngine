@@ -3,10 +3,10 @@ import assert from "node:assert/strict";
 import { readFile } from "node:fs/promises";
 import test from "node:test";
 
-const layout = await import("../../.test-dist/render/gi/v3/GiSdfLayout.js");
+const layout = await import("../../.test-dist/render/gi/GiSdfLayout.js");
 const { giClipmapOrigins, giRingIndex } =
-  await import("../../.test-dist/render/gi/v3/GiWorldResidencyPlan.js");
-const { GI_V3_DEFAULTS } = await import("../../.test-dist/render/gi/v3/GiV3Settings.js");
+  await import("../../.test-dist/render/gi/GiWorldResidencyPlan.js");
+const { GI_V3_DEFAULTS } = await import("../../.test-dist/render/gi/GiV3Settings.js");
 const sdfFormat = await import("../../.test-dist/assets/MeshSdfFormatV1.js");
 const abi = await import("../../.test-dist/assets/web-cook/wasm/WebGeometryCookerAbi.js");
 const { cookWasmGeometryProductRevisionV1 } =

@@ -4,11 +4,11 @@ state: current
 verifies:
   files:
     - docs/design/eengine-gi-2026-11.md
-    - engine/src/render/gi/v3/GiRenderer.ts
-    - engine/src/render/gi/v3/GiWorld.ts
-    - engine/src/render/gi/v3/GiSdfWorld.ts
-    - engine/src/render/gi/v3/GiSdfClipmap.ts
-    - engine/src/render/gi/v3/GiScreen.ts
+    - engine/src/render/gi/GiRenderer.ts
+    - engine/src/render/gi/GiWorld.ts
+    - engine/src/render/gi/GiSdfWorld.ts
+    - engine/src/render/gi/GiSdfClipmap.ts
+    - engine/src/render/gi/GiScreen.ts
     - engine/src/shaders/gi_sdf_compose.ts
     - engine/src/shaders/gi_trace.ts
     - engine/src/shaders/gi_screen.ts

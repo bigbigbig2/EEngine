@@ -9,15 +9,15 @@ verifies:
     - tools/gpu-oracle/browser.mjs
     - examples/integrated/sponza/main.ts
     - examples/integrated/bistro-texture-compression/main.ts
-    - engine/src/render/gi/v3/GiWorld.ts
-    - engine/src/render/gi/v3/GiVoxelWorld.ts
-    - engine/src/render/gi/v3/GiWorldLighting.ts
+    - engine/src/render/gi/GiWorld.ts
+    - engine/src/render/gi/GiVoxelWorld.ts
+    - engine/src/render/gi/GiWorldLighting.ts
     - engine/src/shaders/gi_voxel_build.ts
     - engine/src/shaders/gi_trace.ts
     - engine/src/shaders/gi_world_lighting.ts
     - engine/tests/oracle/gi-v3-sponza-gpu.mjs
-    - engine/src/render/gi/v3/GiRenderer.ts
-    - engine/src/render/gi/v3/GiScreen.ts
+    - engine/src/render/gi/GiRenderer.ts
+    - engine/src/render/gi/GiScreen.ts
     - engine/src/shaders/gi_screen.ts
     - engine/src/render/depth/NearestDepthPyramid.ts
     - engine/tests/oracle/gi-v3-screen-gpu.mjs

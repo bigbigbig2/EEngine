@@ -1,5 +1,5 @@
-import { GI_WORLD_STORE_WGSL } from "../render/gi/v3/GiV3Abi.js";
-import { GI_SDF_LOOKUP_EMPTY } from "../render/gi/v3/GiSdfLayout.js";
+import { GI_WORLD_STORE_WGSL } from "../render/gi/GiV3Abi.js";
+import { GI_SDF_LOOKUP_EMPTY } from "../render/gi/GiSdfLayout.js";
 
 /** Bindings of the composition pass (group 0). Eight storage buffers: the WebGPU default limit. */
 export const GI_SDF_COMPOSE_BINDINGS = Object.freeze({

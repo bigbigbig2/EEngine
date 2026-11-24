@@ -6,10 +6,10 @@
 //       is at most one voxel of its level in front of it; a clear ray never hits.
 // Pending rows (not composed for the brick the window holds) are answered one level
 // coarser and flagged; leaving the coarsest window is a miss.
-import { giV3Settings } from "../../.test-dist/render/gi/v3/GiV3Settings.js";
-import { GI_WORLD_STORE_ABI as STORE, encodeGiWorldParams } from "../../.test-dist/render/gi/v3/GiV3Abi.js";
+import { giV3Settings } from "../../.test-dist/render/gi/GiV3Settings.js";
+import { GI_WORLD_STORE_ABI as STORE, encodeGiWorldParams } from "../../.test-dist/render/gi/GiV3Abi.js";
 import { giWorldTraceBatchWgsl } from "../../.test-dist/shaders/gi_trace.js";
-import { giRingIndex } from "../../.test-dist/render/gi/v3/GiWorldResidencyPlan.js";
+import { giRingIndex } from "../../.test-dist/render/gi/GiWorldResidencyPlan.js";
 import { fieldIndex, syntheticClipmap } from "./reference/gi-world-synthetic.mjs";
 
 const MISS = STORE.traceStatus.miss;

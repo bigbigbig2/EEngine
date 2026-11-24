@@ -6,7 +6,7 @@
 // coverage as gi_world_trace_level) and returns, per ray, the expected blocking mass
 // by blocker category (BLOCKER_FIELDS), so lost sky energy can be attributed.
 import { GI_SCREEN_ABI, GI_SCREEN_PROBE_REGIONS as REGION } from "../../../engine/src/shaders/gi_screen.ts";
-import { GI_WORLD_STORE_ABI as STORE } from "../../../engine/src/render/gi/v3/GiV3Abi.ts";
+import { GI_WORLD_STORE_ABI as STORE } from "../../../engine/src/render/gi/GiV3Abi.ts";
 import { BLOCKER_FIELDS } from "./sky-trace-fields.mjs";
 
 const RAYS = GI_SCREEN_ABI.raysPerProbe;

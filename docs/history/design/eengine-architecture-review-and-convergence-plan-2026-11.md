@@ -19,13 +19,13 @@ verifies:
     - engine/src/gpu/GpuMaterialStore.ts
     - engine/src/gpu/PipelineCompilationQueue.ts
     - engine/src/render/reflections/SssrAbi.ts
-    - engine/src/render/gi/v3/GiRenderer.ts
+    - engine/src/render/gi/GiRenderer.ts
     - engine/src/render/gi/GlobalIlluminationSettings.ts
-    - engine/src/render/gi/v3/GiV3Settings.ts
-    - engine/src/render/gi/v3/GiV3Capacity.ts
-    - engine/src/render/gi/v3/GiV3Abi.ts
-    - engine/src/render/gi/v3/GiVoxelWorld.ts
-    - engine/src/render/gi/v3/GiWorldLighting.ts
+    - engine/src/render/gi/GiV3Settings.ts
+    - engine/src/render/gi/GiV3Capacity.ts
+    - engine/src/render/gi/GiV3Abi.ts
+    - engine/src/render/gi/GiVoxelWorld.ts
+    - engine/src/render/gi/GiWorldLighting.ts
     - engine/src/shaders/gi_trace.ts
     - engine/src/shaders/gi_world_lighting.ts
     - engine/src/shaders/gi_voxel_build.ts

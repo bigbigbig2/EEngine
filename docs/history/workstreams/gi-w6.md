@@ -4,11 +4,11 @@ state: history
 verifies:
   files:
     - docs/workstreams/gi-w6-log.md
-    - engine/src/render/gi/v3/GiRenderer.ts
-    - engine/src/render/gi/v3/GiScreen.ts
-    - engine/src/render/gi/v3/GiWorld.ts
-    - engine/src/render/gi/v3/GiWorldLighting.ts
-    - engine/src/render/gi/v3/GiV3Settings.ts
+    - engine/src/render/gi/GiRenderer.ts
+    - engine/src/render/gi/GiScreen.ts
+    - engine/src/render/gi/GiWorld.ts
+    - engine/src/render/gi/GiWorldLighting.ts
+    - engine/src/render/gi/GiV3Settings.ts
     - engine/src/shaders/gi_screen.ts
     - engine/src/shaders/gi_trace.ts
     - engine/src/shaders/gi_world_lighting.ts

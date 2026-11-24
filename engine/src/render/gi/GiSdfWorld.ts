@@ -13,12 +13,12 @@
 //     queue writes land between the previous submission and this frame's command, so no GPU
 //     work ever reads a slot through a table that does not own it.
 
-import type { GPUCommandContext } from "../../../framegraph/GPUCommandContext.js";
-import type { GeometryMeshSdfSourceV1 } from "../../../assets/geometry-product/GeometryMeshSdfSourceV1.js";
-import { meshSdfBrickBytesV1 } from "../../../assets/geometry-product/GeometryMeshSdfSourceV1.js";
-import { MESH_SDF_BRICK_BRIXELS_V1, MESH_SDF_BRICKS_PER_PAGE_V1 } from "../../../assets/MeshSdfFormatV1.js";
-import { writeGpuTexture } from "../../../gpu/GpuQueueEvidence.js";
-import type { ResourceAccounting, ResourceHandle } from "../../../gpu/ResourceAccounting.js";
+import type { GPUCommandContext } from "../../framegraph/GPUCommandContext.js";
+import type { GeometryMeshSdfSourceV1 } from "../../assets/geometry-product/GeometryMeshSdfSourceV1.js";
+import { meshSdfBrickBytesV1 } from "../../assets/geometry-product/GeometryMeshSdfSourceV1.js";
+import { MESH_SDF_BRICK_BRIXELS_V1, MESH_SDF_BRICKS_PER_PAGE_V1 } from "../../assets/MeshSdfFormatV1.js";
+import { writeGpuTexture } from "../../gpu/GpuQueueEvidence.js";
+import type { ResourceAccounting, ResourceHandle } from "../../gpu/ResourceAccounting.js";
 import { GiGpuOwner } from "./GiGpuOwner.js";
 import {
   GI_SDF_ASSET_RECORD_BYTES,

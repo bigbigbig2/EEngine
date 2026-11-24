@@ -1,4 +1,4 @@
-import { GI_WORLD_STORE_WGSL } from "../render/gi/v3/GiV3Abi.js";
+import { GI_WORLD_STORE_WGSL } from "../render/gi/GiV3Abi.js";
 
 /** Binding declarations for a world store consumer. Names are fixed because the
  * trace/sample library below addresses them directly. */

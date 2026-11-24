@@ -1,5 +1,5 @@
-import type { GPUCommandContext } from "../../../framegraph/GPUCommandContext.js";
-import type { ResourceAccounting, ResourceHandle } from "../../../gpu/ResourceAccounting.js";
+import type { GPUCommandContext } from "../../framegraph/GPUCommandContext.js";
+import type { ResourceAccounting, ResourceHandle } from "../../gpu/ResourceAccounting.js";
 
 /** Shared fenced lifetime for the GI world owners: every buffer is accounted at
  * creation, marked retired on retire(), and destroyed after the last observed

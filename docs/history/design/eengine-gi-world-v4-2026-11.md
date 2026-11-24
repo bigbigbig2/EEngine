@@ -3,17 +3,17 @@ id: eengine-gi-world-v4-2026-11
 state: history
 verifies:
   files:
-    - engine/src/render/gi/v3/GiRenderer.ts
-    - engine/src/render/gi/v3/GiWorld.ts
-    - engine/src/render/gi/v3/GiWorldSource.ts
-    - engine/src/render/gi/v3/GiWorldResidency.ts
-    - engine/src/render/gi/v3/GiWorldResidencyPlan.ts
+    - engine/src/render/gi/GiRenderer.ts
+    - engine/src/render/gi/GiWorld.ts
+    - engine/src/render/gi/GiWorldSource.ts
+    - engine/src/render/gi/GiWorldResidency.ts
+    - engine/src/render/gi/GiWorldResidencyPlan.ts
     - engine/src/shaders/gi_world_residency.ts
-    - engine/src/render/gi/v3/GiVoxelWorld.ts
-    - engine/src/render/gi/v3/GiWorldLighting.ts
-    - engine/src/render/gi/v3/GiScreen.ts
-    - engine/src/render/gi/v3/GiV3Abi.ts
-    - engine/src/render/gi/v3/GiV3Settings.ts
+    - engine/src/render/gi/GiVoxelWorld.ts
+    - engine/src/render/gi/GiWorldLighting.ts
+    - engine/src/render/gi/GiScreen.ts
+    - engine/src/render/gi/GiV3Abi.ts
+    - engine/src/render/gi/GiV3Settings.ts
     - engine/src/shaders/gi_screen.ts
     - engine/src/shaders/gi_trace.ts
     - engine/src/shaders/gi_voxel_build.ts

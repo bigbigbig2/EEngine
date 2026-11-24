@@ -5,17 +5,17 @@ verifies:
   files:
     - engine/src/shaders/native_surface.ts
     - engine/src/shaders/native_material.ts
-    - engine/src/render/gi/v3/GiWorld.ts
+    - engine/src/render/gi/GiWorld.ts
     - engine/src/shaders/gi_voxel_build.ts
     - engine/tests/oracle/gi-v3-voxel-gpu.mjs
-    - engine/src/render/gi/v3/GiBrickPool.ts
-    - engine/src/render/gi/v3/GiWorldDemand.ts
-    - engine/src/render/gi/v3/GiSourceCatalog.ts
+    - engine/src/render/gi/GiBrickPool.ts
+    - engine/src/render/gi/GiWorldDemand.ts
+    - engine/src/render/gi/GiSourceCatalog.ts
     - engine/src/shaders/gi_world_coverage.ts
-    - engine/src/render/gi/v3/GiV3Abi.ts
-    - engine/src/render/gi/v3/GiV3Settings.ts
-    - engine/src/render/gi/v3/GiV3Capacity.ts
-    - engine/src/render/gi/v3/GiV3Math.ts
+    - engine/src/render/gi/GiV3Abi.ts
+    - engine/src/render/gi/GiV3Settings.ts
+    - engine/src/render/gi/GiV3Capacity.ts
+    - engine/src/render/gi/GiV3Math.ts
     - engine/src/render/rayquery/WorldRayMaterial.ts
     - engine/src/gpu/GeometryQueryCut.ts
     - engine/src/gpu/GeometryQueryWorkingSet.ts
@@ -94,7 +94,7 @@ Solstice volume 核心资源按源码为141.75MiB：voxels50.625、seeds16.875�
 
 ### 3.2 源阶段→本地产品映射
 
-下列本地名字是职责建议，尚非实现事实；拟置于 `engine/src/render/gi/v3/` 与对应 shader generator。固定来源和采用边界同步于[既有来源账本](../../porting/renderer.md#gi-v3-source-map-20261117)。
+下列本地名字是职责建议，尚非实现事实；拟置于 `engine/src/render/gi/` 与对应 shader generator。固定来源和采用边界同步于[既有来源账本](../../porting/renderer.md#gi-v3-source-map-20261117)。
 
 | 源文件/函数 | 拟本地 owner/消费者 | 必须保留 | 明示差异 |
 | --- | --- | --- | --- |
@@ -438,7 +438,7 @@ Sponza diffuse reference可对锁定primitive和ray做离线高样本exact CPU/G
 
 ## 14. M0冻结的实现合同
 
-以下由`render/gi/v3/GiV3{Abi,Settings,Capacity,Math}.ts`定义，当前仅内部规划，不导出公共入口、不接production。
+以下由`render/gi/GiV3{Abi,Settings,Capacity,Math}.ts`定义，当前仅内部规划，不导出公共入口、不接production。
 
 ### 14.1 Profile与API
 

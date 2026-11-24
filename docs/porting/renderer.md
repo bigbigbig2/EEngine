@@ -12,7 +12,7 @@ verifies:
     - engine/src/render/reflections/SssrRuntime.ts
     - engine/src/render/ao/XeGtaoMainPass.ts
     - engine/src/render/environment/PhysicalEnvironmentRuntime.ts
-    - engine/src/render/gi/v3/GiSdfClipmap.ts
+    - engine/src/render/gi/GiSdfClipmap.ts
     - engine/src/shaders/gi_trace.ts
     - engine/src/shaders/gi_screen.ts
     - engine/src/shaders/gi_voxel-LICENSE.txt

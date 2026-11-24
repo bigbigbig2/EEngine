@@ -18,12 +18,12 @@ import {
   meshSdfMipBrixelMetresV1,
   type MeshSdfAssetRecordV1,
   type MeshSdfSectionV1
-} from "../../../assets/MeshSdfFormatV1.js";
+} from "../../assets/MeshSdfFormatV1.js";
 import {
   GPU_INSTANCE_FLAGS,
   GPU_INSTANCE_RECORD_OFFSETS,
   GPU_INSTANCE_RECORD_STRIDE
-} from "../../../gpu/GpuInstanceAbi.js";
+} from "../../gpu/GpuInstanceAbi.js";
 import { giRingIndex, type GiLevelOrigins } from "./GiWorldResidencyPlan.js";
 import type { GiV3Settings } from "./GiV3Settings.js";
 

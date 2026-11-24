@@ -20,10 +20,10 @@ const dist = (path) => new URL(`../../../engine/.test-dist/${path}`, import.meta
 const { openGlbRangeSource } = await import(dist("loaders/gltf/streaming/GlbRangeSource.js"));
 const { buildGlbSceneCatalog } = await import(dist("loaders/gltf/streaming/GlbSceneCatalog.js"));
 const { WebGeometryRuntimeCooker } = await import(dist("assets/web-cook/WebGeometryRuntimeCooker.js"));
-const layout = await import(dist("render/gi/v3/GiSdfLayout.js"));
-const { giClipmapOrigins } = await import(dist("render/gi/v3/GiWorldResidencyPlan.js"));
-const { GI_V3_DEFAULTS } = await import(dist("render/gi/v3/GiV3Settings.js"));
-const { GI_SDF_WORLD_DEFAULTS } = await import(dist("render/gi/v3/GiSdfWorld.js"));
+const layout = await import(dist("render/gi/GiSdfLayout.js"));
+const { giClipmapOrigins } = await import(dist("render/gi/GiWorldResidencyPlan.js"));
+const { GI_V3_DEFAULTS } = await import(dist("render/gi/GiV3Settings.js"));
+const { GI_SDF_WORLD_DEFAULTS } = await import(dist("render/gi/GiSdfWorld.js"));
 const Module = (
   await import(
     new URL(

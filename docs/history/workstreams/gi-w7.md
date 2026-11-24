@@ -4,9 +4,9 @@ state: history
 verifies:
   files:
     - docs/workstreams/gi-w7-log.md
-    - engine/src/render/gi/v3/GiScreen.ts
-    - engine/src/render/gi/v3/GiVoxelWorld.ts
-    - engine/src/render/gi/v3/GiGpuOwner.ts
+    - engine/src/render/gi/GiScreen.ts
+    - engine/src/render/gi/GiVoxelWorld.ts
+    - engine/src/render/gi/GiGpuOwner.ts
     - engine/src/shaders/gi_screen.ts
     - engine/src/shaders/gi_world_lighting.ts
     - engine/src/shaders/native_surface.ts

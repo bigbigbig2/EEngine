@@ -6,10 +6,10 @@
 // ones of the SDF world's current publication (its instance grid was built for them),
 // so the clipmap scrolls when a plan for new origins is applied.
 
-import type { GPUCommandContext } from "../../../framegraph/GPUCommandContext.js";
-import type { ResourceAccounting } from "../../../gpu/ResourceAccounting.js";
-import { beginNativeComputePass } from "../../../devtools/NativeScopes.js";
-import { GI_SDF_COMPOSE_BINDINGS as B, giSdfComposeWgsl } from "../../../shaders/gi_sdf_compose.js";
+import type { GPUCommandContext } from "../../framegraph/GPUCommandContext.js";
+import type { ResourceAccounting } from "../../gpu/ResourceAccounting.js";
+import { beginNativeComputePass } from "../../devtools/NativeScopes.js";
+import { GI_SDF_COMPOSE_BINDINGS as B, giSdfComposeWgsl } from "../../shaders/gi_sdf_compose.js";
 import { GiGpuOwner } from "./GiGpuOwner.js";
 import { GI_WORLD_STORE_ABI as STORE, encodeGiWorldParams } from "./GiV3Abi.js";
 import type { GiV3Settings } from "./GiV3Settings.js";

@@ -1,19 +1,19 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { giV3Settings } from "../../.test-dist/render/gi/v3/GiV3Settings.js";
+import { giV3Settings } from "../../.test-dist/render/gi/GiV3Settings.js";
 import {
   giChangedLevels,
   giClipmapOrigins,
   giRingCoord,
   giRingIndex,
   giScrolledRows
-} from "../../.test-dist/render/gi/v3/GiWorldResidencyPlan.js";
+} from "../../.test-dist/render/gi/GiWorldResidencyPlan.js";
 import {
   GiComposeState,
   giComposeOrder,
   giRowSignatures,
   giSdfInstanceSignatures
-} from "../../.test-dist/render/gi/v3/GiSdfClipmapPlan.js";
+} from "../../.test-dist/render/gi/GiSdfClipmapPlan.js";
 
 const settings = giV3Settings();
 const n = settings.logicalBricksPerAxis;

@@ -14,15 +14,15 @@ verifies:
     - engine/src/render/surface/NativeTransparency.ts
     - engine/src/render/passes/EnvironmentResolvePass.ts
     - engine/src/render/environment/WeatherEndpoints.ts
-    - engine/src/render/gi/v3/GiRenderer.ts
-    - engine/src/render/gi/v3/GiScreen.ts
+    - engine/src/render/gi/GiRenderer.ts
+    - engine/src/render/gi/GiScreen.ts
     - engine/src/render/depth/NearestDepthPyramid.ts
-    - engine/src/render/gi/v3/GiWorld.ts
-    - engine/src/render/gi/v3/GiSdfWorld.ts
-    - engine/src/render/gi/v3/GiSdfClipmap.ts
-    - engine/src/render/gi/v3/GiSdfClipmapPlan.ts
-    - engine/src/render/gi/v3/GiWorldLighting.ts
-    - engine/src/render/gi/v3/GiWorldResidencyPlan.ts
+    - engine/src/render/gi/GiWorld.ts
+    - engine/src/render/gi/GiSdfWorld.ts
+    - engine/src/render/gi/GiSdfClipmap.ts
+    - engine/src/render/gi/GiSdfClipmapPlan.ts
+    - engine/src/render/gi/GiWorldLighting.ts
+    - engine/src/render/gi/GiWorldResidencyPlan.ts
     - engine/src/shaders/gi_sdf_compose.ts
     - engine/src/render/gi/GlobalIlluminationSettings.ts
     - engine/src/shaders/gi_trace.ts
@@ -38,7 +38,7 @@ verifies:
 | **Opaque Directional（V6 M2）** | `OpaqueDirectionalLightPass.ts`、`opaque_directional_light.ts` | 全率单写 `rgba16float`（RGB 太阳+云辐照，A VSM 可见度）；`8×8` 平面广播、`Unlit` 零绑定早退、近景 5→9 / 远景 4-tap VSM 快路径。 |
 | **Local Lights** | `LocalLightWorkGenerator.ts`、`native_local_lighting.ts` | 消费 Scene `LightDatabase` 与最终 Visibility/Depth，生产稀疏 cluster 索引（溢出回退完整同数学求值）。 |
 | **XeGTAO（V6 M5）** | `engine/src/render/ao/*`、`xegtao_*.ts` | 固定率管线（`Performance` 8-tap / `Fast` 12-tap / `Directional` 18-tap Bent / `Reference`），独立低率时域稳定 + 表面感知全率 Resolve。 |
-| **生产 GI · 方案 S（W5，2026-11-20）** | `engine/src/render/gi/v3/GiRenderer.ts`、`GiWorld`/`GiSdfWorld`/`GiSdfClipmap`/`GiWorldLighting`、`GiScreen`、`shaders/gi_{trace,world_lighting,screen}.ts`、`render/depth/NearestDepthPyramid.ts` | **当前唯一的生产漫反射 GI**（`globalIllumination: { enabled, profile }`）：世界端网格 SDF clipmap（实例网格合成 + 缓存解析光照），屏幕端 16 px probe、每帧追 1/2（W7 B4）、每帧 13 pass，输出 `indirect-diffuse` D（rgba16float，rgb = E/π，a = 视深；性能档半分辨率），由 `NativeSurface` 双边上采样读取一次，乘以 `diffuse * material_visibility`；NativeSurface 之后再有 1 个 radiance capture，给下一帧的屏幕命中用（GI U1）。结构见下文「GI 方案 S」，实测见[性能基线](../performance/README.md)，设计见 [GI 设计](../design/eengine-gi-2026-11.md)，进度见 [GI 工作线](../workstreams/gi.md)。 |
+| **生产 GI · 方案 S（W5，2026-11-20）** | `engine/src/render/gi/GiRenderer.ts`、`GiWorld`/`GiSdfWorld`/`GiSdfClipmap`/`GiWorldLighting`、`GiScreen`、`shaders/gi_{trace,world_lighting,screen}.ts`、`render/depth/NearestDepthPyramid.ts` | **当前唯一的生产漫反射 GI**（`globalIllumination: { enabled, profile }`）：世界端网格 SDF clipmap（实例网格合成 + 缓存解析光照），屏幕端 16 px probe、每帧追 1/2（W7 B4）、每帧 13 pass，输出 `indirect-diffuse` D（rgba16float，rgb = E/π，a = 视深；性能档半分辨率），由 `NativeSurface` 双边上采样读取一次，乘以 `diffuse * material_visibility`；NativeSurface 之后再有 1 个 radiance capture，给下一帧的屏幕命中用（GI U1）。结构见下文「GI 方案 S」，实测见[性能基线](../performance/README.md)，设计见 [GI 设计](../design/eengine-gi-2026-11.md)，进度见 [GI 工作线](../workstreams/gi.md)。 |
 | **NativeSurface（V6 M2）** | `NativeSurface.ts`、`NativeExecutionTiles.ts`、`shaders/native_surface.ts` | 按 `(Program, BindingSet)` 分桶间接执行；支持编译期切线/清漆 DCE、`wg_cache_cluster` LDS 缓存广播、VT 分层单 Mip IGN 采样；输出预曝光 Rec.2020 HDR、`rg32uint` TemporalSeed 与稀疏 SSSR 接收面。 |
 | **SSSR（V6 M5）** | `SssrRuntime.ts`、`sssr_*.ts` | Base/Coat 独立历史与能量替换；V6 M5 新增空工作闸门与 `quarter-rate` 档。 |
 | **透明与天气合成（V6 M5）** | `NativeTransparency.ts`、`WeatherEndpoints.ts`、`EnvironmentResolvePass.ts` | 四近层 + 加权尾 WBOIT；Weather 合并为单一 `rgba32uint` 端点（`31.64 MiB @ 1080p`）；`EnvironmentResolvePass` 统一输出 FinalHDR 与时域遮罩。 |

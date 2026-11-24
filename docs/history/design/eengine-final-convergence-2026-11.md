@@ -19,20 +19,20 @@ verifies:
     - engine/src/gpu/GpuRenderWorld.ts
     - engine/src/gpu/GpuMaterialStore.ts
     - engine/src/gpu/PipelineCompilationQueue.ts
-    - engine/src/render/gi/v3/GiRenderer.ts
-    - engine/src/render/gi/v3/GiScreen.ts
+    - engine/src/render/gi/GiRenderer.ts
+    - engine/src/render/gi/GiScreen.ts
     - engine/src/shaders/gi_screen.ts
     - engine/src/render/depth/NearestDepthPyramid.ts
     - engine/tests/oracle/gi-sun-bounce-gpu.mjs
     - validation/labs/gi-visual/run.mjs
-    - engine/src/render/gi/v3/GiWorld.ts
-    - engine/src/render/gi/v3/GiWorldDemand.ts
-    - engine/src/render/gi/v3/GiBrickPool.ts
-    - engine/src/render/gi/v3/GiVoxelWorld.ts
-    - engine/src/render/gi/v3/GiWorldLighting.ts
+    - engine/src/render/gi/GiWorld.ts
+    - engine/src/render/gi/GiWorldDemand.ts
+    - engine/src/render/gi/GiBrickPool.ts
+    - engine/src/render/gi/GiVoxelWorld.ts
+    - engine/src/render/gi/GiWorldLighting.ts
     - engine/src/shaders/gi_trace.ts
     - engine/src/shaders/gi_world_lighting.ts
-    - engine/src/render/gi/v3/GiV3Capacity.ts
+    - engine/src/render/gi/GiV3Capacity.ts
     - engine/src/shaders/gi_voxel_build.ts
     - validation/labs/architecture-reconstruction/run.mjs
     - tools/gpu-oracle.mjs

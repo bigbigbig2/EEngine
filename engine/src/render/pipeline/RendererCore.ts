@@ -2,7 +2,7 @@ import { CLOUD_VIEW_DIVISOR_DEFAULT } from "../environment/PhysicalWeather.js";
 import { lowerZeroGeometryEnvironment } from "../program/ZeroGeometryEnvironment.js";
 import { AO_PROFILES, ambientOcclusionConsumer } from "../ao/AmbientOcclusionSettings.js";
 import { RendererDevToolsPort } from "../../devtools/RendererDevToolsPort.js";
-import { GiRenderer, type GiRendererFrame } from "../gi/v3/GiRenderer.js";
+import { GiRenderer, type GiRendererFrame } from "../gi/GiRenderer.js";
 import { globalIlluminationSettings, type GlobalIlluminationSettings } from "../gi/GlobalIlluminationSettings.js";
 import { resolveExposureSettings, type ExposureSettings } from "../temporal/ExposureSettings.js";
 import { NearestDepthPyramid, prepareNearestDepthPipelines } from "../depth/NearestDepthPyramid.js";

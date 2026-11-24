@@ -17,7 +17,7 @@ verifies:
     - engine/src/shaders/vsm_caster_invalidation.ts
     - engine/src/gpu/VirtualTextureResidency.ts
     - engine/src/assets/AssetRelease.ts
-    - engine/src/render/gi/v3/GiRenderer.ts
+    - engine/src/render/gi/GiRenderer.ts
     - engine/tests/oracle/native-surface-production-gpu.mjs
     - tools/test-node-known-failures.json
     - validation/labs/architecture-reconstruction/run.mjs

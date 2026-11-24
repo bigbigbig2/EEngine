@@ -4,18 +4,18 @@ state: current
 verifies:
   files:
     - engine/src/render/gi/GlobalIlluminationSettings.ts
-    - engine/src/render/gi/v3/GiRenderer.ts
-    - engine/src/render/gi/v3/GiWorld.ts
-    - engine/src/render/gi/v3/GiSdfWorld.ts
-    - engine/src/render/gi/v3/GiSdfLayout.ts
-    - engine/src/render/gi/v3/GiSdfClipmap.ts
-    - engine/src/render/gi/v3/GiSdfClipmapPlan.ts
-    - engine/src/render/gi/v3/GiWorldResidencyPlan.ts
-    - engine/src/render/gi/v3/GiWorldLighting.ts
-    - engine/src/render/gi/v3/GiScreen.ts
-    - engine/src/render/gi/v3/GiV3Abi.ts
-    - engine/src/render/gi/v3/GiV3Settings.ts
-    - engine/src/render/gi/v3/GiGpuOwner.ts
+    - engine/src/render/gi/GiRenderer.ts
+    - engine/src/render/gi/GiWorld.ts
+    - engine/src/render/gi/GiSdfWorld.ts
+    - engine/src/render/gi/GiSdfLayout.ts
+    - engine/src/render/gi/GiSdfClipmap.ts
+    - engine/src/render/gi/GiSdfClipmapPlan.ts
+    - engine/src/render/gi/GiWorldResidencyPlan.ts
+    - engine/src/render/gi/GiWorldLighting.ts
+    - engine/src/render/gi/GiScreen.ts
+    - engine/src/render/gi/GiV3Abi.ts
+    - engine/src/render/gi/GiV3Settings.ts
+    - engine/src/render/gi/GiGpuOwner.ts
     - engine/src/shaders/gi_sdf_compose.ts
     - engine/src/shaders/gi_trace.ts
     - engine/src/shaders/gi_world_lighting.ts

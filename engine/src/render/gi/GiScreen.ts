@@ -1,7 +1,7 @@
-import type { GPUCommandContext } from "../../../framegraph/GPUCommandContext.js";
-import type { ResourceAccounting, ResourceHandle } from "../../../gpu/ResourceAccounting.js";
-import { geometryQueryPipelines } from "../../../gpu/GeometryQueryPipelines.js";
-import { beginNativeComputePass } from "../../../devtools/NativeScopes.js";
+import type { GPUCommandContext } from "../../framegraph/GPUCommandContext.js";
+import type { ResourceAccounting, ResourceHandle } from "../../gpu/ResourceAccounting.js";
+import { geometryQueryPipelines } from "../../gpu/GeometryQueryPipelines.js";
+import { beginNativeComputePass } from "../../devtools/NativeScopes.js";
 import {
   GI_RADIANCE_CAPTURE_BINDINGS as C,
   GI_RADIANCE_CAPTURE_WORKGROUP,
@@ -14,7 +14,7 @@ import {
   giRadianceClampLuminance,
   giScreenWgsl,
   type GiScreenStage
-} from "../../../shaders/gi_screen.js";
+} from "../../shaders/gi_screen.js";
 import { GiGpuOwner } from "./GiGpuOwner.js";
 import type { GiWorldLighting } from "./GiWorldLighting.js";
 

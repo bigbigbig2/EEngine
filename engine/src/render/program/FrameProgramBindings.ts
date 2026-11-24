@@ -1,6 +1,6 @@
 import type { XeGtaoTemporal } from "../ao/XeGtaoTemporal.js";
 import { ambientOcclusionConsumer } from "../ao/AmbientOcclusionSettings.js";
-import type { GiRendererFrame } from "../gi/v3/GiRenderer.js";
+import type { GiRendererFrame } from "../gi/GiRenderer.js";
 import type { NearestDepthPyramid } from "../depth/NearestDepthPyramid.js";
 import type { ScreenSpaceReflectionsSettings } from "../reflections/ScreenSpaceReflectionsSettings.js";
 import type { SssrRuntime } from "../reflections/SssrRuntime.js";

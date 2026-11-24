@@ -3,7 +3,7 @@
 // samples, lighting the GI passes use, engine D at the samples), so the CPU
 // reference can test transport only: occlusion, bounces and albedo.
 import { giWorldEnvironmentWgsl, GI_WORLD_LIGHTING_BINDINGS as W } from "../../../engine/src/shaders/gi_world_lighting.ts";
-import { GI_WORLD_STORE_ABI as STORE } from "../../../engine/src/render/gi/v3/GiV3Abi.ts";
+import { GI_WORLD_STORE_ABI as STORE } from "../../../engine/src/render/gi/GiV3Abi.ts";
 import { GI_SCREEN_ABI, GI_SCREEN_RAY_CLASS } from "../../../engine/src/shaders/gi_screen.ts";
 const RAYS = GI_SCREEN_ABI.raysPerProbe, AXIS = GI_SCREEN_ABI.raysPerAxis;
 

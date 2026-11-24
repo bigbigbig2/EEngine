@@ -1,8 +1,8 @@
-import type { GPUCommandContext } from "../../../framegraph/GPUCommandContext.js";
-import type { GpuScene, InstanceSetHandle } from "../../../gpu/GpuScene.js";
-import { GPU_INSTANCE_RECORD_STRIDE } from "../../../gpu/GpuInstanceAbi.js";
-import type { ResourceAccounting } from "../../../gpu/ResourceAccounting.js";
-import type { VirtualGeometryResidency } from "../../../gpu/VirtualGeometryResidency.js";
+import type { GPUCommandContext } from "../../framegraph/GPUCommandContext.js";
+import type { GpuScene, InstanceSetHandle } from "../../gpu/GpuScene.js";
+import { GPU_INSTANCE_RECORD_STRIDE } from "../../gpu/GpuInstanceAbi.js";
+import type { ResourceAccounting } from "../../gpu/ResourceAccounting.js";
+import type { VirtualGeometryResidency } from "../../gpu/VirtualGeometryResidency.js";
 import { GiSdfClipmap } from "./GiSdfClipmap.js";
 import {
   GiComposeState,

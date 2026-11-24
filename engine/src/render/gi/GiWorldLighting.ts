@@ -1,17 +1,17 @@
-import type { GPUCommandContext } from "../../../framegraph/GPUCommandContext.js";
-import type { ResourceAccounting } from "../../../gpu/ResourceAccounting.js";
-import type { GPULightCollection } from "../../../gpu/LightDatabase.js";
-import { geometryQueryPipelines } from "../../../gpu/GeometryQueryPipelines.js";
-import type { PhysicalEnvironmentView } from "../../environment/PhysicalEnvironmentRuntime.js";
-import { cloudEntries, cloudLayoutEntries } from "../../environment/CloudResources.js";
+import type { GPUCommandContext } from "../../framegraph/GPUCommandContext.js";
+import type { ResourceAccounting } from "../../gpu/ResourceAccounting.js";
+import type { GPULightCollection } from "../../gpu/LightDatabase.js";
+import { geometryQueryPipelines } from "../../gpu/GeometryQueryPipelines.js";
+import type { PhysicalEnvironmentView } from "../environment/PhysicalEnvironmentRuntime.js";
+import { cloudEntries, cloudLayoutEntries } from "../environment/CloudResources.js";
 import {
   GI_WORLD_LIGHTING_BINDINGS as B,
   GI_WORLD_LIGHTING_STAGES,
   giWorldLightingWgsl,
   type GiWorldLightingStage
-} from "../../../shaders/gi_world_lighting.js";
+} from "../../shaders/gi_world_lighting.js";
 import { GiGpuOwner } from "./GiGpuOwner.js";
-import { beginNativeComputePass } from "../../../devtools/NativeScopes.js";
+import { beginNativeComputePass } from "../../devtools/NativeScopes.js";
 import type { GiSdfClipmap } from "./GiSdfClipmap.js";
 
 /** Devtools scope ids of the world lighting pass (NativeScopeCatalog). */

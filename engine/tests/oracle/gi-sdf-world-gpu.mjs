@@ -18,7 +18,7 @@ import { cookWasmGeometryProductRevisionV1 } from "../../.test-dist/assets/geome
 import { meshSdfSourceFromPagesV1 } from "../../.test-dist/assets/geometry-product/GeometryMeshSdfSourceV1.js";
 import { ReusableGeometryProducts } from "../../.test-dist/assets/geometry-product/ReusableGeometryProducts.js";
 import { MemoryWebGeometryPageSpillStoreV1 } from "../../.test-dist/assets/geometry-product/WebGeometryPageSpillStoreV1.js";
-import { GiSdfWorld } from "../../.test-dist/render/gi/v3/GiSdfWorld.js";
+import { GiSdfWorld } from "../../.test-dist/render/gi/GiSdfWorld.js";
 import {
   GI_SDF_ASSET_MIP_RESIDENT,
   GI_SDF_ASSET_RECORD_BYTES,
@@ -28,9 +28,9 @@ import {
   encodeGiSdfTables,
   giSdfSceneInstances,
   giSdfSlotTexel
-} from "../../.test-dist/render/gi/v3/GiSdfLayout.js";
-import { giClipmapOrigins } from "../../.test-dist/render/gi/v3/GiWorldResidencyPlan.js";
-import { GI_V3_DEFAULTS } from "../../.test-dist/render/gi/v3/GiV3Settings.js";
+} from "../../.test-dist/render/gi/GiSdfLayout.js";
+import { giClipmapOrigins } from "../../.test-dist/render/gi/GiWorldResidencyPlan.js";
+import { GI_V3_DEFAULTS } from "../../.test-dist/render/gi/GiV3Settings.js";
 import {
   writeGpuInstanceRecord,
   GPU_INSTANCE_RECORD_STRIDE,

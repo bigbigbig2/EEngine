@@ -7,8 +7,8 @@ import { Mesh } from "../../../.test-dist/scene/Mesh.js";
 import { StandardMaterial } from "../../../.test-dist/material/StandardMaterial.js";
 import { Color } from "../../../.test-dist/core/Color.js";
 import { TextureImage, Texture } from "../../../.test-dist/texture/Texture.js";
-import { GI_WORLD_STORE_ABI as STORE } from "../../../.test-dist/render/gi/v3/GiV3Abi.js";
-import { giRingCoord } from "../../../.test-dist/render/gi/v3/GiWorldResidencyPlan.js";
+import { GI_WORLD_STORE_ABI as STORE } from "../../../.test-dist/render/gi/GiV3Abi.js";
+import { giRingCoord } from "../../../.test-dist/render/gi/GiWorldResidencyPlan.js";
 import { GI_SCREEN_RAY_CLASS } from "../../../.test-dist/shaders/gi_screen.js";
 import { readWords } from "./gi-world-synthetic.mjs";
 

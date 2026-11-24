@@ -19,7 +19,7 @@ verifies:
     - engine/src/gpu/TextureResidency.ts
     - engine/src/render/FrameCoordinator.ts
     - engine/src/render/pipeline/RendererCore.ts
-    - engine/src/render/gi/v3/GiRenderer.ts
+    - engine/src/render/gi/GiRenderer.ts
     - engine/src/assets/PcMaterialTextures.ts
     - engine/src/render/lighting/FinalPixelLightingPublication.ts
     - engine/src/render/program/FrameProgramLowering.ts

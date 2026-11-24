@@ -22,9 +22,9 @@ import {
 } from "../../.test-dist/assets/web-cook/wasm/WebGeometryCookerAbi.js";
 import { cookWasmGeometryProductRevisionV1 } from "../../.test-dist/assets/geometry-product/WasmGeometryProductV1.js";
 import { meshSdfSourceFromPagesV1 } from "../../.test-dist/assets/geometry-product/GeometryMeshSdfSourceV1.js";
-import { GiWorld } from "../../.test-dist/render/gi/v3/GiWorld.js";
-import { giRingCoord } from "../../.test-dist/render/gi/v3/GiWorldResidencyPlan.js";
-import { GI_WORLD_STORE_ABI as STORE } from "../../.test-dist/render/gi/v3/GiV3Abi.js";
+import { GiWorld } from "../../.test-dist/render/gi/GiWorld.js";
+import { giRingCoord } from "../../.test-dist/render/gi/GiWorldResidencyPlan.js";
+import { GI_WORLD_STORE_ABI as STORE } from "../../.test-dist/render/gi/GiV3Abi.js";
 import { giWorldTraceBatchWgsl } from "../../.test-dist/shaders/gi_trace.js";
 import { writeGpuInstanceRecord, GPU_INSTANCE_RECORD_STRIDE, GPU_INSTANCE_FLAGS } from "../../.test-dist/gpu/GpuInstanceAbi.js";
 import { fieldIndex, readWords } from "./reference/gi-world-synthetic.mjs";
