@@ -27,7 +27,9 @@ WriteSceneResultV4 CookAndWriteSceneV4(
     const GeometryCookRecipeV4& recipe,
     std::uint64_t targetShardBytes,
     std::uint32_t workerCount,
-    GltfImportSelection selection = {});
+    GltfImportSelection selection = {},
+    // Threads for the mesh SDF (0 = workerCount). Output never depends on it.
+    std::uint32_t sdfThreads = 0u);
 
 void ValidateOegPackV4File(const std::string& path, bool verifyPagePayloads);
 

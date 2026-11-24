@@ -168,6 +168,35 @@ struct BrickTriangle {
 /** Candidate bricks evaluated per batch: bounds the sample scratch to 8 MiB for any asset size. */
 constexpr std::size_t kCandidateBatch = 16384u;
 
+/** IEEE 754 binary16 -> binary32, exact (the product stores UVs as finite halves). */
+float HalfToFloat(std::uint16_t half) {
+    const std::uint32_t sign = std::uint32_t(half & 0x8000u) << 16u;
+    const std::uint32_t exponent = (half >> 10u) & 0x1fu;
+    std::uint32_t mantissa = half & 0x3ffu;
+    std::uint32_t bits;
+    if (exponent == 0u) {
+        if (mantissa == 0u) {
+            bits = sign;
+        } else {
+            // Subnormal: normalize into a binary32 exponent.
+            std::int32_t shift = 0;
+            while ((mantissa & 0x400u) == 0u) {
+                mantissa <<= 1u;
+                ++shift;
+            }
+            mantissa &= 0x3ffu;
+            bits = sign | (std::uint32_t(127 - 15 + 1 - shift) << 23u) | (mantissa << 13u);
+        }
+    } else if (exponent == 31u) {
+        throw std::runtime_error("mesh SDF UV half is not finite");
+    } else {
+        bits = sign | ((exponent + 127u - 15u) << 23u) | (mantissa << 13u);
+    }
+    float value;
+    std::memcpy(&value, &bits, sizeof(value));
+    return value;
+}
+
 }  // namespace
 
 std::uint8_t QuantizeMeshSdfDistanceV1(double distance, double bandMetres) {
@@ -211,6 +240,9 @@ float MeshSdfAssetBrixelSizeV1(double maxInstanceScale) {
 
 MeshSdfTriangleSoupV1 ExtractMeshSdfLeafTrianglesV1(const CookedAssetV4& asset) {
     MeshSdfTriangleSoupV1 soup;
+    soup.mask.meshletFlags = kMeshletMask;
+    // Narrowed to the UV sets every MASK meshlet carries.
+    soup.mask.attributeMask = kAttributePosition | kAttributeNormal | kAttributeUv0 | kAttributeUv1;
     for (const SerializedGroupV4& group : asset.groups) {
         const std::vector<std::uint8_t>& bytes = group.bytes;
         if (bytes.size() < sizeof(GroupHeaderV4)) {
@@ -240,35 +272,74 @@ MeshSdfTriangleSoupV1 ExtractMeshSdfLeafTrianglesV1(const CookedAssetV4& asset) 
                 soup.flags |= kMeshSdfAssetBlendExcluded;
                 continue;
             }
-            if ((meshlet.flags & kMeshletMask) != 0u) {
-                soup.maskTrianglesExcluded += meshlet.triangleCount;
-                soup.flags |= kMeshSdfAssetMaskExcluded;
-                continue;
-            }
-            const std::uint64_t positionBytes = std::uint64_t(meshlet.vertexCount) * 4u * 3u;
+            const bool mask = (meshlet.flags & kMeshletMask) != 0u;
+            const std::uint64_t vertexBytes = std::uint64_t(meshlet.vertexCount) * format.streamBytesPerVertex;
             const std::uint64_t triangleBytes = std::uint64_t(meshlet.triangleCount) * 3u;
-            if (std::uint64_t(meshlet.vertexByteOffset) + positionBytes > bytes.size() ||
+            if (std::uint64_t(meshlet.vertexByteOffset) + vertexBytes > bytes.size() ||
                 std::uint64_t(meshlet.triangleByteOffset) + triangleBytes > bytes.size()) {
                 throw std::runtime_error("mesh SDF meshlet data escapes its group");
             }
-            const std::uint32_t base = std::uint32_t(soup.positions.size() / 3u);
-            for (std::uint32_t vertex = 0u; vertex < meshlet.vertexCount; ++vertex) {
-                for (std::uint32_t axis = 0u; axis < 3u; ++axis) {
-                    float value;
-                    const std::size_t at = std::size_t(meshlet.vertexByteOffset) +
-                        (std::size_t(axis) * meshlet.vertexCount + vertex) * 4u;
-                    std::memcpy(&value, bytes.data() + at, sizeof(value));
-                    soup.positions.push_back(value);
-                }
-            }
+            const std::uint8_t* vertexData = bytes.data() + meshlet.vertexByteOffset;
+            const auto position = [&](std::uint32_t vertex, std::uint32_t axis) {
+                float value;
+                std::memcpy(&value, vertexData + (std::size_t(axis) * meshlet.vertexCount + vertex) * 4u, sizeof(value));
+                return value;
+            };
+            // UV streams: two halves per vertex at stream offset * vertexCount (GeometryCooker.cpp).
+            const auto uv = [&](std::uint8_t stream, std::uint32_t vertex, float* out) {
+                const std::uint8_t* at = vertexData + std::size_t(stream) * meshlet.vertexCount + std::size_t(vertex) * 4u;
+                std::uint16_t half[2];
+                std::memcpy(half, at, sizeof(half));
+                out[0] = HalfToFloat(half[0]);
+                out[1] = HalfToFloat(half[1]);
+            };
             const std::uint8_t* triangles = bytes.data() + meshlet.triangleByteOffset;
             for (std::uint32_t corner = 0u; corner < std::uint32_t(meshlet.triangleCount) * 3u; ++corner) {
                 if (triangles[corner] >= meshlet.vertexCount) {
                     throw std::runtime_error("mesh SDF meshlet triangle index is invalid");
                 }
+            }
+            if (mask) {
+                soup.maskTrianglesExcluded += meshlet.triangleCount;
+                soup.flags |= kMeshSdfAssetMaskExcluded;
+                if (format.uv0Offset == 0xffu) {
+                    soup.mask.attributeMask &= std::uint16_t(~kAttributeUv0);
+                }
+                if (format.uv1Offset == 0xffu) {
+                    soup.mask.attributeMask &= std::uint16_t(~kAttributeUv1);
+                }
+                const std::uint32_t base = std::uint32_t(soup.mask.vertices.size());
+                for (std::uint32_t vertex = 0u; vertex < meshlet.vertexCount; ++vertex) {
+                    CanonicalVertex canonical{};
+                    for (std::uint32_t axis = 0u; axis < 3u; ++axis) {
+                        canonical.position[axis] = position(vertex, axis);
+                    }
+                    if (format.uv0Offset != 0xffu) {
+                        uv(format.uv0Offset, vertex, canonical.uv0);
+                    }
+                    if (format.uv1Offset != 0xffu) {
+                        uv(format.uv1Offset, vertex, canonical.uv1);
+                    }
+                    soup.mask.vertices.push_back(canonical);
+                }
+                for (std::uint32_t corner = 0u; corner < std::uint32_t(meshlet.triangleCount) * 3u; ++corner) {
+                    soup.mask.indices.push_back(base + triangles[corner]);
+                }
+                continue;
+            }
+            const std::uint32_t base = std::uint32_t(soup.positions.size() / 3u);
+            for (std::uint32_t vertex = 0u; vertex < meshlet.vertexCount; ++vertex) {
+                for (std::uint32_t axis = 0u; axis < 3u; ++axis) {
+                    soup.positions.push_back(position(vertex, axis));
+                }
+            }
+            for (std::uint32_t corner = 0u; corner < std::uint32_t(meshlet.triangleCount) * 3u; ++corner) {
                 soup.indices.push_back(base + triangles[corner]);
             }
         }
+    }
+    if (soup.mask.indices.empty()) {
+        soup.mask.attributeMask = kAttributePosition | kAttributeNormal;
     }
     return soup;
 }
@@ -565,3 +636,4 @@ MeshSdfSectionViewV1 ValidateMeshSdfSectionV1(const std::uint8_t* section, std::
 }
 
 }  // namespace eengine::asset
+

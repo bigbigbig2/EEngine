@@ -561,7 +561,7 @@ void CardifyDomainV5(MaterialDomain& domain, const CoverageImageV5& image,
                 indices.push_back(it->second);
             }
     }
-    if (indices.empty()) throw std::runtime_error("Cardify removed every triangle of the domain");
+    if (indices.empty() && !settings.allowEmpty) throw std::runtime_error("Cardify removed every triangle of the domain");
 
     // 5. Compact unused vertices (source corners of removed or replaced triangles).
     std::vector<std::uint32_t> remap(vertices.size(), kInvalidId);

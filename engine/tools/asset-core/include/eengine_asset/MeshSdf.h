@@ -20,6 +20,12 @@ struct MeshSdfTriangleSoupV1 {
     std::uint32_t flags = 0u;              // MeshSdfAssetFlagsV1
     std::uint64_t maskTrianglesExcluded = 0u;
     std::uint64_t blendTrianglesExcluded = 0u;
+    /**
+     * MASK leaf triangles, kept aside until an alpha coverage resolves them (MeshSdfMask.h):
+     * position plus every UV set present in all MASK meshlets (attributeMask tells which).
+     * Counted in maskTrianglesExcluded until resolved.
+     */
+    MaterialDomain mask;
 };
 
 struct MeshSdfBuildStatsV1 {
@@ -39,8 +45,8 @@ struct MeshSdfAssetV1 {
 
 /**
  * Collects the exact leaf meshlets (refineGroupId == kInvalidId) of a cooked V4 asset.
- * BLEND meshlets never contribute. MASK meshlets are excluded and flagged until alpha
- * coverage is plumbed into the cook (P2-1b).
+ * BLEND meshlets never contribute. MASK meshlets go to soup.mask (excluded and flagged
+ * until ResolveMeshSdfMaskV1 cuts them by their alpha coverage).
  */
 MeshSdfTriangleSoupV1 ExtractMeshSdfLeafTrianglesV1(const CookedAssetV4& asset);
 

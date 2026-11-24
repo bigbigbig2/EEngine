@@ -6,6 +6,7 @@
 #include "eengine_asset/DecodedGeometryProduct.h"
 #include "eengine_asset/OegPackCodec.h"
 #include "eengine_asset/MeshSdf.h"
+#include "eengine_asset/MeshSdfMask.h"
 
 #include "eengine_asset/GeometryZstd.h"
 #include "eengine_asset/GeometryMeshTransport.h"
@@ -245,13 +246,25 @@ std::vector<T> ReadRecords(const std::vector<std::uint8_t>& bytes, std::uint64_t
     return output;
 }
 
-/** Mesh SDF of every asset of one pack, from its exact leaf cut (GI P2-1). */
+/**
+ * Mesh SDF of every asset of one pack, from its exact leaf cut (GI P2-1). `maskCoverages[i]` is the
+ * alpha coverage of asset i's MASK material, or null: then its MASK triangles stay excluded.
+ */
 MeshSdfSectionV1 BuildMeshSdfSection(const std::vector<CookedAssetV4>& assets, const std::vector<double>& maxInstanceScales,
+                                     const std::vector<const CoverageImageV5*>& maskCoverages,
                                      std::uint32_t threads, CookEvidenceV4& evidence) {
     if (maxInstanceScales.size() != assets.size()) throw std::runtime_error("mesh SDF needs one instance scale per asset");
+    if (maskCoverages.size() != assets.size()) throw std::runtime_error("mesh SDF needs one MASK coverage slot per asset");
     std::vector<MeshSdfAssetV1> sdf(assets.size());
     for (std::size_t index = 0u; index < assets.size(); ++index) {
-        const MeshSdfTriangleSoupV1 soup = ExtractMeshSdfLeafTrianglesV1(assets[index]);
+        MeshSdfTriangleSoupV1 soup = ExtractMeshSdfLeafTrianglesV1(assets[index]);
+        if (maskCoverages[index] != nullptr) {
+            MeshSdfMaskReportV1 mask;
+            ResolveMeshSdfMaskV1(soup, *maskCoverages[index], maxInstanceScales[index], threads, mask);
+            evidence.sdfMaskTrianglesResolved += mask.sourceTriangles;
+            evidence.sdfMaskOutputTriangles += mask.outputTriangles;
+            evidence.sdfWallMilliseconds += mask.wallMilliseconds;
+        }
         sdf[index] = BuildMeshSdfAssetV1(soup, MeshSdfAssetBrixelSizeV1(maxInstanceScales[index]), threads);
         evidence.sdfMaskTrianglesExcluded += soup.maskTrianglesExcluded;
         evidence.sdfBlendTrianglesExcluded += soup.blendTrianglesExcluded;
@@ -267,9 +280,11 @@ MeshSdfSectionV1 BuildMeshSdfSection(const std::vector<CookedAssetV4>& assets, c
 WrittenPackV4 WritePack(
     const std::string& outputDirectory, std::vector<CookedAssetV4> assets,
     const std::vector<std::uint32_t>& sourceIndices, const std::vector<double>& maxInstanceScales, const GeometryCookRecipeV4& recipe,
-    std::uint32_t workerCount, CookEvidenceV4& evidence, std::vector<double>& pageFills) {
+    std::uint32_t workerCount, CookEvidenceV4& evidence, std::vector<double>& pageFills,
+    const std::vector<const CoverageImageV5*>& maskCoverages, std::uint32_t sdfThreads) {
     // From the exact leaf cut, before the assets are consumed by the product assembly.
-    MeshSdfSectionV1 sdf = BuildMeshSdfSection(assets, maxInstanceScales, std::max(1u, workerCount), evidence);
+    MeshSdfSectionV1 sdf = BuildMeshSdfSection(assets, maxInstanceScales, maskCoverages,
+        sdfThreads != 0u ? sdfThreads : std::max(1u, workerCount), evidence);
     DecodedGeometryProductV1 product = AssembleDecodedGeometryProductV1(std::move(assets));
     if (product.assets.size() != sdf.assetCount) throw std::runtime_error("mesh SDF asset count differs from the product");
     // Only the directory survives each bounded compression window.
@@ -494,15 +509,17 @@ void WriteSceneManifest(
 WriteSceneResultV4 CookAndWriteSceneV4(
     const std::string& inputPath, const std::string& outputDirectory,
     const GeometryCookRecipeV4& recipe, std::uint64_t targetShardBytes,
-    std::uint32_t workerCount, GltfImportSelection selection) {
+    std::uint32_t workerCount, GltfImportSelection selection, std::uint32_t sdfThreads) {
     RequireLittleEndian(); ValidateRecipe(recipe);
     const auto started = std::chrono::steady_clock::now();
     CreateDirectories(outputDirectory);
     std::cerr << "phase=import\n";
     ImportedSceneV4 imported;
     // maxInstanceScale: largest linear scale of any placement of the domain (mesh SDF resolution).
-    struct DomainExtent { std::string path; std::uint64_t offset, bytes; double maxInstanceScale; };
+    // coverage: absolute path of the MASK material's alpha coverage image (.ecov), or empty.
+    struct DomainExtent { std::string path; std::uint64_t offset, bytes; double maxInstanceScale; std::string coverage; };
     std::vector<DomainExtent> domainPaths;
+    std::map<std::string, CoverageImageV5> coverageImages;
     if (selection.domainList) {
         std::ifstream list(NativePath(inputPath));
         std::string path;
@@ -512,8 +529,9 @@ WriteSceneResultV4 CookAndWriteSceneV4(
             const auto first = path.find('\t');
             const auto second = first == std::string::npos ? std::string::npos : path.find('\t', first + 1u);
             const auto third = second == std::string::npos ? std::string::npos : path.find('\t', second + 1u);
-            if (third == std::string::npos)
-                throw std::runtime_error("Prototype domain requires offset, length, max instance scale and absolute path");
+            const auto fourth = third == std::string::npos ? std::string::npos : path.find('\t', third + 1u);
+            if (fourth == std::string::npos)
+                throw std::runtime_error("Prototype domain requires offset, length, max instance scale, MASK coverage and absolute path");
             const auto parse = [](const std::string& text) {
                 if (text.empty() || text.find_first_not_of("0123456789") != std::string::npos)
                     throw std::runtime_error("Invalid domain extent number");
@@ -525,7 +543,15 @@ WriteSceneResultV4 CookAndWriteSceneV4(
                 throw std::runtime_error("Invalid domain instance scale");
             const double maxInstanceScale = std::stod(scaleText);
             MeshSdfAssetBrixelSizeV1(maxInstanceScale); // rejects zero, negative and non-finite scales
-            path = path.substr(third + 1u);
+            std::string coverage = path.substr(third + 1u, fourth - third - 1u);
+            if (coverage == "-") {
+                coverage.clear();
+            } else {
+                if (coverage.empty() || !NativePath(coverage).is_absolute())
+                    throw std::runtime_error("Domain MASK coverage must be '-' or an absolute path");
+                if (!coverageImages.count(coverage)) coverageImages.emplace(coverage, ReadCoverageImageV5(coverage));
+            }
+            path = path.substr(fourth + 1u);
             if (!NativePath(path).is_absolute()) throw std::runtime_error("Domain extent path must be absolute");
             const auto sourceBytes = FileSize(path);
             if (offset > sourceBytes || bytes > sourceBytes - offset) throw std::runtime_error("Domain extent exceeds source");
@@ -537,7 +563,7 @@ WriteSceneResultV4 CookAndWriteSceneV4(
             instance.sourcePrimitive = std::uint32_t(domainPaths.size());
             instance.worldTransform = {1,0,0,0,0,1,0,0,0,0,1,0,0,0,0,1};
             imported.instances.push_back(instance);
-            domainPaths.push_back({path, offset, bytes, maxInstanceScale});
+            domainPaths.push_back({path, offset, bytes, maxInstanceScale, coverage});
         }
         if (!list.eof()) throw std::runtime_error("Cannot read prototype domain list");
     } else if (selection.canonicalInput) {
@@ -569,6 +595,7 @@ WriteSceneResultV4 CookAndWriteSceneV4(
     std::vector<CookedAssetV4> prototypeDomains;
     std::vector<std::uint32_t> prototypeIndices;
     std::vector<double> prototypeScales;
+    std::vector<std::string> prototypeCoverages;
     std::vector<double> pageFills;
     std::uint64_t bootstrapPayloadBytes = 0u;
     for (auto& [task, assetIndex] : tasks) {
@@ -609,6 +636,13 @@ WriteSceneResultV4 CookAndWriteSceneV4(
                 if (slot == prototypeIndices.end()) throw std::runtime_error("Deduplicated domain has no prototype slot");
                 auto& scale = prototypeScales[std::size_t(slot - prototypeIndices.begin())];
                 scale = std::max(scale, domainPaths.at(task.second).maxInstanceScale);
+                // Asset identity excludes the material (bindings are external), so two domains with the same
+                // geometry may carry different alpha. No single coverage is right for both: leave MASK excluded.
+                auto& coverage = prototypeCoverages[std::size_t(slot - prototypeIndices.begin())];
+                if (coverage != "\n" && coverage != domainPaths.at(task.second).coverage) {
+                    coverage = "\n"; // conflict marker, never a path
+                    ++result.evidence.sdfMaskCoverageConflicts;
+                }
             }
             continue;
         }
@@ -629,14 +663,20 @@ WriteSceneResultV4 CookAndWriteSceneV4(
             prototypeDomains.push_back(std::move(packAssets[0]));
             prototypeIndices.push_back(assetIndex);
             prototypeScales.push_back(domainPaths.at(task.second).maxInstanceScale);
+            prototypeCoverages.push_back(domainPaths.at(task.second).coverage);
         } else {
             result.packs.push_back(WritePack(outputDirectory, std::move(packAssets), {assetIndex}, {sceneMaxInstanceScale}, recipe,
-                std::max(1u, workerCount), result.evidence, pageFills));
+                std::max(1u, workerCount), result.evidence, pageFills, {nullptr}, sdfThreads));
         }
     }
     if (selection.domainList) {
+        std::vector<const CoverageImageV5*> coverages;
+        for (const auto& coverage : prototypeCoverages) {
+            const auto found = coverageImages.find(coverage);
+            coverages.push_back(found == coverageImages.end() ? nullptr : &found->second);
+        }
         result.packs.push_back(WritePack(outputDirectory, std::move(prototypeDomains), prototypeIndices, prototypeScales, recipe,
-            std::max(1u, workerCount), result.evidence, pageFills));
+            std::max(1u, workerCount), result.evidence, pageFills, coverages, sdfThreads));
     }
     for (auto& instance : imported.instances) instance.assetIndex = tasks.at({instance.sourceMesh, instance.sourcePrimitive});
     result.scenePath = JoinPath(outputDirectory, selection.domainList ? "prototype.json" : "scene.oescene");

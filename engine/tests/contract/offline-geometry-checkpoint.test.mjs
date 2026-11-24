@@ -344,7 +344,7 @@ test("the geometry recipe is part of import-index, LOD and assembly identity", (
   for (const row of [
     keys((recipe) => geometrySourceIndexDescriptor(task, usage, compatibility, hash, hash, recipe)),
     keys((recipe) => geometryImportDescriptor(task, usage, compatibility, hash, hash, recipe)),
-    keys((recipe) => geometryAssemblyDescriptor(hash, [hash], recipe, [1]))
+    keys((recipe) => geometryAssemblyDescriptor(hash, [hash], recipe, [1], [null]))
   ])
     assert.equal(new Set(row).size, row.length);
   assert.equal(offlineGeometryRecipe().borderDilation, GEOMETRY_BORDER_DILATION.twoSided);

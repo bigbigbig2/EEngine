@@ -21,12 +21,15 @@ export const MESH_SDF_BRIXEL_METRES_V1 = Math.fround(0.1);
 export const MESH_SDF_ASSET_BLOCK_KIND = 2;
 
 export const MESH_SDF_ASSET_FLAGS = Object.freeze({
-  /** MASK triangles were excluded because no alpha coverage was supplied (P2-1b pending). */
+  /** Some MASK triangles were excluded: no usable alpha coverage was supplied for them. */
   maskExcluded: 1 << 0,
   /** BLEND triangles never contribute distance. */
-  blendExcluded: 1 << 1
+  blendExcluded: 1 << 1,
+  /** MASK triangles contribute only where the material's alpha reaches its cutoff. */
+  maskCoverage: 1 << 2
 });
-const KNOWN_ASSET_FLAGS = MESH_SDF_ASSET_FLAGS.maskExcluded | MESH_SDF_ASSET_FLAGS.blendExcluded;
+const KNOWN_ASSET_FLAGS =
+  MESH_SDF_ASSET_FLAGS.maskExcluded | MESH_SDF_ASSET_FLAGS.blendExcluded | MESH_SDF_ASSET_FLAGS.maskCoverage;
 
 export interface MeshSdfAssetRecordV1 {
   readonly origin: readonly [number, number, number];

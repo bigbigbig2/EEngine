@@ -75,3 +75,12 @@ verifies:
 - 检查：check:quick 通过；test:node 1110 通过、118 已知、0 新增（已知的 `env:native-cooker-temp` 在两次全量之间 4 / 5 条波动，与本步无关；中途两轮发现 7 个直接消费者未接上，已全部接上）；`build:native-cooker` 无新警告。
 - Sponza（性能基线 2.2p）：51,291 个 brick，压缩后 2.14 MiB，SDF 16.6 s / 烘焙 24.2 s，103 个包全量校验通过。
 - 没做：MASK alpha（P2-1b）、Web cooker（P2-1c，wasm 产物本来就在已知失败 `stale:web-cooker-abi` 里）、Pine 与 Bistro 的 cook 测量、运行时消费（P2-2）。现有 `examples` 的已发布 Sponza / Bistro 资产没有重新烘焙，仍是不带 SDF 段的旧包（读包器照常接受）。
+
+## 2026-11-24 P2-1b：MASK 三角形按 alpha 覆盖率切开后参与网格 SDF
+
+- 实现：`ExtractMeshSdfLeafTrianglesV1` 把 MASK 叶子三角形连同两套 UV（半精度解码）放进 `soup.mask`；新增 `MeshSdfMask.cpp` 的 `ResolveMeshSdfMaskV1` 用 `CardifyDomainV5` 沿覆盖率轮廓切开（容差 h / 4、不设世界面积下限、`allowEmpty`），覆盖部分追加进 soup，资产标志 `maskExcluded` → `maskCoverage`。JS 新增 `offline-mask-coverage.mjs`：每个 MASK 材质用自己的外观程序求覆盖率图（CAS 动作 `offline-mask-coverage-v1`），`offline-image-canonical.mjs` 拆出 `decodeOfflineImageBase`（同一个解码动作）。domain 列表加覆盖率列，装配身份加覆盖率 id（stage v6），两条装配路径（编译、从检查点恢复）一致。
+- 发现并修：离线装配进程的 `--threads` 是页压缩并发（最多 4），P2-1a 的 SDF 跟着只用 4 线程。加 `--sdf-threads`，Sponza 装配 SDF 合计 63.4 s → 23.5 s，输出不变。
+- 测试：新增 `MeshSdfMaskTest.cpp` oracle（半覆盖方片：面积、边界、标志、与解析半方片的 SDF 逐样本差 ≤ 1 级、线程数无关、缺 UV 集保持排除、全透明切成空、全覆盖面积不变）；`mesh-sdf-format` 加原生 domain-list 端到端（无 / 半 / 全 / 空四种覆盖率，两边校验包）。`vegetation-cardify` 三条照常通过。两个手写 domain 列表和一处装配身份调用按新格式改。
+- 检查：check:quick 通过；test:node 1112 通过、118 已知、0 新增（`env:native-cooker-temp` 已知条目仍在 4 / 5 条间波动）；原生烘焙器构建无新警告。
+- Sponza 离线流水线（性能基线 2.2q）：34,940 个 MASK 三角形全部切开（49,995 个覆盖三角形），0 排除，52,154 个 brick，压缩后 2.22 MiB，冷启动几何流水线 40 s。
+- 没做：直接导入 glTF 的写包路径没有材质信息，MASK 仍排除；植被卡片未单独验证（随植被 D5）；Web cooker（P2-1c，需要把 Clipper2 / earcut / Cardify 编进 wasm）。

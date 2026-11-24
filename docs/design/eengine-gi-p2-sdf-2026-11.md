@@ -7,6 +7,8 @@ verifies:
     - engine/tools/asset-core/include/eengine_asset/OegPackFormat.h
     - engine/tools/asset-core/include/eengine_asset/MeshSdfFormat.h
     - engine/tools/asset-core/src/geometry/MeshSdf.cpp
+    - engine/tools/asset-core/src/geometry/MeshSdfMask.cpp
+    - engine/tools/offline-mask-coverage.mjs
     - engine/tools/asset-core/src/package/OegPackWriter.cpp
     - engine/src/assets/MeshSdfFormatV1.ts
     - engine/src/assets/OegPackV6.ts
@@ -107,7 +109,13 @@ t = 0
 
 ### 4.2 MASK 材质（植物、帷幔）
 
-只按几何算距离会把 alpha 镂空的卡片当成实心挡光（现在的体素用"几何覆盖率 × alpha"处理）。**做法（已定）**：cook 时对 MASK 三角形按 alpha 贴图在 brixel 分辨率上判定，alpha < 0.5 的部分不贡献距离。`exact-alpha` 现在只在离线 cook 的 JS 层（`cook-offline-scene.mjs`），要作为输入交给 C++。植被卡片先按同一规则，植被线 D5（M1-9）定下后再回看；P2 不等植被线。**P2-1 现状**：alpha 还没接进 C++，MASK 三角形整体不贡献距离，资产记录置 `maskExcluded` 标志，cook 证据记 `sdfMaskTrianglesExcluded`（P2-1b 接上 alpha）。BLEND 三角形始终不贡献距离。
+只按几何算距离会把 alpha 镂空的卡片当成实心挡光（现在的体素用"几何覆盖率 × alpha"处理）。**做法（已定）**：cook 时对 MASK 三角形按 alpha 判定，alpha 低于材质 `alphaCutoff`（glTF 默认 0.5）的部分不贡献距离。植被卡片先按同一规则，植被线 D5（M1-9）定下后再回看；P2 不等植被线。BLEND 三角形始终不贡献距离。
+
+**实现（P2-1b，2026-11-24）**：不在 brixel 上逐点判 alpha，而是复用植被线 M1-3 的两段现成代码，先把 MASK 三角形沿覆盖率轮廓切开，再照常算距离：
+
+1. **覆盖率图**（JS，`offline-mask-coverage.mjs`）：对 catalog 里用到的每个 MASK 材质，用引擎自己的外观程序逐 texel 求 alpha 输出，得到 u8 覆盖率图（`.ecov`，`evaluateCoverage`，和植被卡片几何化同一个生产者）。图像走离线 canonical 解码缓存，和材质纹理烘焙命中同一条缓存。每张图是一个 CAS 动作，身份含 glTF 材质、被采样的纹理与采样器、编码后的图像字节和求值器源码；alpha 不只依赖一个 UV 集的仿射采样时判为不可约，该材质仍按排除处理。
+2. **切割**（C++，`MeshSdfMask.cpp`）：精确叶子 cut 里的 MASK 三角形连同 UV（半精度解码）先放在一边；装配 domain 列表加一列覆盖率路径，有图时用 `CardifyDomainV5` 沿 cutoff 等值线切开，只把覆盖部分加进距离计算。轮廓简化容差取世界空间 h / 4（按该资产最大实例缩放换算），不设世界空间面积下限，免得成片小叶子被整片丢掉。整块透明时允许切成空（`CardifySettingsV5::allowEmpty`，植被默认不变）。
+3. **退化情况**：覆盖率用的 UV 集不在 meshlet 里、材质不可约、或两个内容相同的 domain 去重成一个资产却带着不同的覆盖率（资产身份不含材质），都保持排除并计数（`sdfMaskTrianglesExcluded`、`sdfMaskCoverageConflicts`）。资产记录用 `maskCoverage` / `maskExcluded` 两个标志区分。直接导入 glTF 的写包路径没有材质信息，MASK 仍按排除处理。
 
 ### 4.3 SDF 段布局（P2-1 实现；字节布局以 `MeshSdfFormat.h` 为准，TS 镜像 `MeshSdfFormatV1.ts`）
 
@@ -195,7 +203,7 @@ t = 0
 | 步骤 | 内容 | 检查 |
 | --- | --- | --- |
 | P2-1a | C++ 网格 SDF 生成（多线程、三级 mip、按实例缩放取 h）；SDF 段写包读包（C++ / TS）；发布与尺寸统计带上 SDF 页；合同测试（独立暴力距离对照、线程数无关、C++ / TS 字节一致、端到端 cook） | ✅ 2026-11-24：模块检查；Sponza 的 cook 时间和段大小见性能基线 2.2p |
-| P2-1b | MASK：离线 cook 把 exact-alpha 交给 C++，按 alpha ≥ 0.5 判定 | 合同测试；Sponza 重测 MASK 排除数 |
+| P2-1b | MASK：材质 alpha 程序求覆盖率图，C++ 沿轮廓切开 MASK 三角形 | ✅ 2026-11-24：合同测试；Sponza 离线流水线 34,940 个 MASK 三角形全部切开（性能基线 2.2q） |
 | P2-1c | Web cooker（wasm）同步产出 SDF 段；Pine 的 cook 时间与段大小 | wasm 构建；合同测试 |
 | P2-2 | TS 读 SDF 段、上传图集、查找表；实例网格 | 合同测试 |
 | P2-3 | 合成、距离传播、sphere tracing、命中光照（按第 11 节第 1 条的决定）；一次切换生产路径，删除旧体素链 | 模块检查、GPU oracle 重写 |

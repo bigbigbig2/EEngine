@@ -54,21 +54,28 @@ export function geometrySourceIndexDescriptor(task, usage, compatibility, cooker
 /**
  * Assembly identity. `meshSdfInstanceScales[i]` is the largest linear scale of any placement of domain i:
  * the pack writer derives that asset's mesh SDF resolution from it (GI P2-1), so it is part of the output.
+ * `meshSdfMaskCoverages[i]` is the CAS id of domain i's MASK alpha coverage image, or null (GI P2-1b).
  */
-export function geometryAssemblyDescriptor(cookerHash, lodBlobIds, geometryRecipe, meshSdfInstanceScales) {
+export function geometryAssemblyDescriptor(cookerHash, lodBlobIds, geometryRecipe, meshSdfInstanceScales, meshSdfMaskCoverages) {
   if (
     !Array.isArray(meshSdfInstanceScales) ||
     meshSdfInstanceScales.length !== lodBlobIds.length ||
     !meshSdfInstanceScales.every((scale) => Number.isFinite(scale) && scale > 0)
   )
     throw new Error("Geometry assembly requires one positive mesh SDF instance scale per domain");
+  if (
+    !Array.isArray(meshSdfMaskCoverages) ||
+    meshSdfMaskCoverages.length !== lodBlobIds.length ||
+    !meshSdfMaskCoverages.every((id) => id === null || /^[0-9a-f]{64}$/.test(id))
+  )
+    throw new Error("Geometry assembly requires one MASK coverage id or null per domain");
   return {
-    stage: "geometry-prototype-assembly-v5",
+    stage: "geometry-prototype-assembly-v6",
     tools: { cooker: cookerHash },
     profile: "exact",
     inputs: lodBlobIds,
     recipe: { ...offlineGeometryRecipe(geometryRecipe) },
-    meshSdf: { brixelMetres: 0.1, instanceScales: meshSdfInstanceScales },
+    meshSdf: { brixelMetres: 0.1, instanceScales: meshSdfInstanceScales, maskCoverages: meshSdfMaskCoverages },
     dependencies: []
   };
 }

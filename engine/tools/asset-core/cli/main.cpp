@@ -437,6 +437,7 @@ int RunCommand(int argc, char** argv) {
         bool prepareOnly = false, consumePrepared = false;
         std::string domainOutput;
         std::uint32_t threads = std::max(1u, std::thread::hardware_concurrency());
+        std::uint32_t sdfThreads = 0u;
         std::uint64_t shardBytes = 256ull * 1024ull * 1024ull;
         std::uint64_t memoryLimit = 2ull * 1024ull * 1024ull * 1024ull;
         eengine::asset::GeometryCookRecipeV4 recipe;
@@ -453,6 +454,7 @@ int RunCommand(int argc, char** argv) {
             else if (option == "--domain-list") selection.domainList = ParseU64(value, "domain-list") == 1u;
             else if (option == "--domain-output") domainOutput = value;
             else if (option == "--threads") threads = ParseU32(value, "threads");
+            else if (option == "--sdf-threads") sdfThreads = ParseU32(value, "sdf-threads");
             else if (option == "--memory-limit") memoryLimit = ParseU64(value, "memory-limit");
             else if (option == "--domain-bytes") selection.cookedDomainCapacityBytes = ParseU64(value, "domain-bytes");
             else if (option == "--mesh") selection.mesh = ParseU32(value, "mesh");
@@ -545,7 +547,7 @@ int RunCommand(int argc, char** argv) {
                       << ",\"peakWorkingBytes\":" << counters.PeakWorkingSetSize << "}\n";
             return 0;
         }
-        const auto result = domainOutput.empty() ? eengine::asset::CookAndWriteSceneV4(input, output, recipe, shardBytes, threads, selection)
+        const auto result = domainOutput.empty() ? eengine::asset::CookAndWriteSceneV4(input, output, recipe, shardBytes, threads, selection, sdfThreads)
             : eengine::asset::WriteSceneResultV4{};
         const auto& e = domainOutput.empty() ? result.evidence : domainEvidence;
         std::string scenePath = result.scenePath;
@@ -583,6 +585,9 @@ int RunCommand(int argc, char** argv) {
                   << ",\"sdfBricks\":" << e.sdfBricks << ",\"sdfPages\":" << e.sdfPages
                   << ",\"sdfDecodedBytes\":" << e.sdfDecodedBytes << ",\"sdfCompressedBytes\":" << e.sdfCompressedBytes
                   << ",\"sdfMaskTrianglesExcluded\":" << e.sdfMaskTrianglesExcluded
+                  << ",\"sdfMaskTrianglesResolved\":" << e.sdfMaskTrianglesResolved
+                  << ",\"sdfMaskOutputTriangles\":" << e.sdfMaskOutputTriangles
+                  << ",\"sdfMaskCoverageConflicts\":" << e.sdfMaskCoverageConflicts
                   << ",\"sdfBlendTrianglesExcluded\":" << e.sdfBlendTrianglesExcluded
                   << ",\"sdfWallMilliseconds\":" << e.sdfWallMilliseconds
                   << ",\"peakWorkingBytes\":" << e.peakWorkingBytes << "}\n";

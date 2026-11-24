@@ -77,6 +77,7 @@ const sources = [
   join(coreDir, "src", "geometry", "CookedGeometryDomain.cpp"),
   join(coreDir, "src", "geometry", "GeometryCooker.cpp"),
   join(coreDir, "src", "geometry", "MeshSdf.cpp"),
+  join(coreDir, "src", "geometry", "MeshSdfMask.cpp"),
   join(coreDir, "src", "product", "DecodedGeometryProduct.cpp"),
   join(coreDir, "src", "package", "OegPackWriter.cpp"),
   join(coreDir, "src", "vegetation", "Cardify.cpp"),

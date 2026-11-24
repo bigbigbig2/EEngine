@@ -38,6 +38,7 @@ import {
   geometryImportDescriptor,
   geometrySourceIndexDescriptor
 } from "./offline-geometry-checkpoint.mjs";
+import { offlineMaskCoverages, domainMaskCoverage, stageDomainMaskCoverage } from "./offline-mask-coverage.mjs";
 
 const invalid = 0xffffffff;
 async function atomicJson(path, value) {
@@ -461,6 +462,8 @@ export async function compileOfflineGeometry(options) {
     let built = 0;
     // Mesh SDF resolution follows the largest placement scale of each mesh (GI P2-1).
     const sdfScales = await meshInstanceScales(catalog.placements);
+    // MASK materials contribute SDF distance only where their alpha reaches the cutoff (GI P2-1b).
+    const maskCoverages = await offlineMaskCoverages({ catalog, materialInputs, store, signal: options.signal });
     const assemblyPool = new NativeCookerPool(
       assemblyCooker,
       assemblyConcurrency,
@@ -475,7 +478,8 @@ export async function compileOfflineGeometry(options) {
         assemblyCookerHash,
         group.map((domain) => domain.lodBlob.id),
         geometryRecipe,
-        group.map((domain) => domainInstanceScale(sdfScales, domain))
+        group.map((domain) => domainInstanceScale(sdfScales, domain)),
+        group.map((domain) => domainMaskCoverage(maskCoverages, domain))
       );
       const assemblyStore = new AssetCompilerStore(assemblyRoot, signal);
       const lodStore = new AssetCompilerStore(store.root, signal);
@@ -491,6 +495,8 @@ export async function compileOfflineGeometry(options) {
             );
             if (/[\t\r\n]/.test(source.path)) throw new Error("Invalid domain extent path");
             group[index].assemblyExtent = source;
+            group[index].maskCoveragePath = await stageDomainMaskCoverage(maskCoverages, domain, store, work);
+            if (/[\t\r\n]/.test(group[index].maskCoveragePath)) throw new Error("Invalid MASK coverage path");
           }
           await writeFile(
             list,
@@ -498,7 +504,8 @@ export async function compileOfflineGeometry(options) {
               .map((domain) => {
                 const source = domain.assemblyExtent;
                 const scale = String(domainInstanceScale(sdfScales, domain));
-                return source.offset + "\t" + source.bytes + "\t" + scale + "\t" + source.path;
+                // Columns: offset, bytes, max instance scale, MASK coverage ('-' when none), path.
+                return source.offset + "\t" + source.bytes + "\t" + scale + "\t" + domain.maskCoveragePath + "\t" + source.path;
               })
               .join("\n") + "\n"
           );
@@ -519,6 +526,9 @@ export async function compileOfflineGeometry(options) {
                 work,
                 "--threads",
                 String(compressionConcurrency),
+                // The mesh SDF is the CPU-bound part of assembly and its bytes never depend on the thread count.
+                "--sdf-threads",
+                String(Math.max(1, Math.floor(availableParallelism() / assemblyConcurrency))),
                 "--memory-limit",
                 String(commitLimit),
                 "--domain-bytes",

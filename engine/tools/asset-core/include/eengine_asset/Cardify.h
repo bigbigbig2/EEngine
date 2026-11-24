@@ -54,6 +54,9 @@ struct CardifySettingsV5 {
     double worldMinAreaMetres2 = 0.0;
     // Local -> world scale of the prototype's placements (the cook passes a conservative p95).
     double worldScale = 1.0;
+    // A fully transparent domain is an error for card geometrization (vegetation keeps the default);
+    // the mesh SDF (MeshSdfMask.h) sets this, since such a domain simply contributes no distance.
+    bool allowEmpty = false;
 };
 
 struct CardifyReportV5 {

@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { spawnSync } from "node:child_process";
-import { existsSync, mkdirSync, readdirSync, readFileSync, rmSync } from "node:fs";
+import { existsSync, mkdirSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import { join } from "node:path";
 import { compilerProbe } from "../../tools/native-compiler.mjs";
@@ -161,4 +161,108 @@ test("native cook writes a mesh SDF section that both pack validators accept", a
     bricks += pack.meshSdf.brickCount;
   }
   assert.equal(bricks, evidence.sdfBricks);
+});
+
+// GI P2-1b: MASK triangles are cut along their alpha coverage before the SDF is computed.
+let maskCached;
+function buildMaskOracle() {
+  if (maskCached) return maskCached;
+  const probe = compilerProbe();
+  if (!probe.usable) return (maskCached = { skip: probe.reason });
+  const out = join(root, ".local/mesh-sdf-format/mask");
+  rmSync(out, { recursive: true, force: true });
+  mkdirSync(out, { recursive: true });
+  const core = join(root, "engine/tools/asset-core");
+  const exe = join(out, process.platform === "win32" ? "mask-oracle.exe" : "mask-oracle");
+  const compile = spawnSync(
+    probe.compiler,
+    [
+      "-std=c++20",
+      "-O2",
+      "-DNOMINMAX",
+      "-Wall",
+      "-Wextra",
+      `-I${join(core, "include")}`,
+      `-I${join(core, "vendor/clipper2/include")}`,
+      `-I${join(core, "vendor/earcut/include")}`,
+      join(core, "tests/MeshSdfMaskTest.cpp"),
+      join(core, "src/geometry/MeshSdf.cpp"),
+      join(core, "src/geometry/MeshSdfMask.cpp"),
+      join(core, "src/vegetation/Cardify.cpp"),
+      join(core, "src/geometry/CanonicalGeometry.cpp"),
+      join(core, "src/Hash.cpp"),
+      ...["clipper.engine.cpp", "clipper.offset.cpp", "clipper.rectclip.cpp"].map((file) => join(core, "vendor/clipper2/src", file)),
+      "-o",
+      exe
+    ],
+    { encoding: "utf8", windowsHide: true, timeout: 300_000 }
+  );
+  assert.equal(compile.status, 0, compile.error?.message ?? compile.stdout + compile.stderr);
+  const run = spawnSync(exe, [out], { encoding: "utf8", windowsHide: true, timeout: 120_000 });
+  assert.equal(run.status, 0, run.error?.message ?? run.stdout + run.stderr);
+  return (maskCached = { out, summary: JSON.parse(run.stdout.trim().split("\n").at(-1)) });
+}
+
+test("MASK triangles are cut along their alpha coverage: area, bounds, flags and SDF match the analytic shape", (t) => {
+  const oracle = buildMaskOracle();
+  if (oracle.skip) return t.skip(`原生编译器不可用：${oracle.skip}`);
+  assert.equal(oracle.summary.failures, 0);
+  assert.ok(Math.abs(oracle.summary.area - 0.5) < 0.005);
+  assert.ok(oracle.summary.maxX <= 0.5 + 1e-4);
+  assert.ok(oracle.summary.worst <= 1);
+});
+
+test("native domain-list cook resolves MASK through the coverage column", async (t) => {
+  const cooker = nativeToolPath(NATIVE_TOOL_OUTPUTS.cooker, "EENGINE_NATIVE_COOKER_OUTPUT");
+  if (!existsSync(cooker)) return t.skip("原生烘焙器未构建：npm --prefix engine run build:native-cooker");
+  const oracle = buildMaskOracle();
+  if (oracle.skip) return t.skip(`原生编译器不可用：${oracle.skip}`);
+  const { out } = oracle;
+  const domain = join(out, "mask-quad.oelod");
+  const cook = spawnSync(cooker, [join(out, "mask-quad.ocanon"), "--domain-output", domain, "--threads", "2"], {
+    encoding: "utf8",
+    windowsHide: true,
+    timeout: 120_000
+  });
+  assert.equal(cook.status, 0, cook.stdout + cook.stderr);
+  const bytes = statSync(domain).size;
+  const assemble = async (coverage) => {
+    const dir = join(out, `pack-${coverage === "-" ? "none" : coverage}`);
+    rmSync(dir, { recursive: true, force: true });
+    const list = join(out, `domains-${coverage === "-" ? "none" : coverage}.txt`);
+    const column = coverage === "-" ? "-" : join(out, `mask-${coverage}.ecov`);
+    writeFileSync(list, `0\t${bytes}\t1\t${column}\t${domain}\n`);
+    const run = spawnSync(cooker, [list, "--domain-list", "1", "--out", dir, "--threads", "2"], {
+      encoding: "utf8",
+      windowsHide: true,
+      timeout: 120_000
+    });
+    assert.equal(run.status, 0, run.stdout + run.stderr);
+    const evidence = JSON.parse(run.stdout.trim().split("\n").at(-1));
+    const name = readdirSync(dir).find((file) => file.endsWith(".oegpack"));
+    const validate = spawnSync(cooker, ["validate", join(dir, name)], { encoding: "utf8", windowsHide: true, timeout: 120_000 });
+    assert.equal(validate.status, 0, validate.stdout + validate.stderr);
+    const pack = await openOegPackV6(new MemoryRangeReadablePackV6(new Uint8Array(readFileSync(join(dir, name)))));
+    return { evidence, sdf: pack.meshSdf.assets[0] };
+  };
+  const none = await assemble("-");
+  const half = await assemble("half");
+  const full = await assemble("full");
+  const empty = await assemble("empty");
+  const bricks = (sdf) => sdf.brickCount.reduce((sum, count) => sum + count, 0);
+  // No coverage: the MASK quad is excluded and flagged, so the asset has no SDF at all.
+  assert.equal(none.sdf.flags, MESH_SDF_ASSET_FLAGS.maskExcluded);
+  assert.equal(bricks(none.sdf), 0);
+  assert.ok(none.evidence.sdfMaskTrianglesExcluded > 0 && none.evidence.sdfMaskTrianglesResolved === 0);
+  // Coverage: every MASK triangle is resolved, and the stored SDF follows the covered area.
+  for (const run of [half, full, empty]) {
+    assert.equal(run.sdf.flags, MESH_SDF_ASSET_FLAGS.maskCoverage);
+    assert.equal(run.evidence.sdfMaskTrianglesExcluded, 0);
+    assert.equal(run.evidence.sdfMaskTrianglesResolved, none.evidence.sdfMaskTrianglesExcluded);
+  }
+  assert.equal(bricks(empty.sdf), 0);
+  assert.ok(bricks(half.sdf) > 0 && bricks(half.sdf) < bricks(full.sdf));
+  // The half quad (x <= 1 m of 2 m) has a narrower mip-0 grid than the full quad.
+  assert.ok(half.sdf.gridBricks[0][0] < full.sdf.gridBricks[0][0]);
+  assert.equal(half.sdf.gridBricks[0][1], full.sdf.gridBricks[0][1]);
 });

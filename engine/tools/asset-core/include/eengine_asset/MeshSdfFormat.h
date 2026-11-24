@@ -49,11 +49,13 @@ inline constexpr std::uint32_t kAssetBlockKindMeshSdf = 2u;
 inline constexpr std::uint32_t kAssetBlockRecordBytes = 64u;
 
 enum MeshSdfAssetFlagsV1 : std::uint32_t {
-    /** MASK triangles were excluded because no alpha coverage was supplied (P2-1b pending). */
+    /** Some MASK triangles were excluded: no usable alpha coverage was supplied for them. */
     kMeshSdfAssetMaskExcluded = 1u << 0u,
     /** BLEND triangles never contribute distance. */
     kMeshSdfAssetBlendExcluded = 1u << 1u,
-    kMeshSdfAssetKnownFlags = kMeshSdfAssetMaskExcluded | kMeshSdfAssetBlendExcluded,
+    /** MASK triangles contribute only where the material's alpha reaches its cutoff (P2-1b). */
+    kMeshSdfAssetMaskCoverage = 1u << 2u,
+    kMeshSdfAssetKnownFlags = kMeshSdfAssetMaskExcluded | kMeshSdfAssetBlendExcluded | kMeshSdfAssetMaskCoverage,
 };
 
 struct MeshSdfSectionHeaderV1 {
