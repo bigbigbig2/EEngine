@@ -666,7 +666,22 @@ V4 的数字不能用：不写反馈时页面得不到使用标记，截图清�
 | 耗时 | cook + 写包 44.5 s（cooker 自报 26.4 s）；C++ validate 25 包合计 5.8 s；TS 打开 + 全页校验合计 7.1 s |
 | 首帧上限 | 全部包 ≤ 64 MiB；最大首帧从 124.7 MiB 降到 10.1 MiB（物种包），无需再拆 |
 
-plantScale 修正：位置量化步长按 `1.25e-4 / plantScale` 选，Pine 装配 plantScale ≈1.2（步长细 1 档内）、树苗 ≈0.6（粗 1 档内）；修正前后总字节 279.7 → 281.1 MB（+0.5%，同时含 layout-v3 重出），未单独隔离几何字节变化。cell 28 / 53 / 60 只含 0 组斑块，无顶点格式表（决定 26）。
+plantScale 修正：位置量化步长按 `1.25e-4 / plantScale` 选，Pine 装配 plantScale ≈1.2（步长细 1 档内）、树苗 ≈0.6（粗 1 档内）；修正前后总字节 279.7 → 281.1 MB（+0.5%，同时含 layout-v3 重出），cell 28 / 53 / 60 只含 0 组斑块，无顶点格式表（决定 26）。
+
+plantScale 隔离（2026-11-25）：同一 layout-v3 job，仅把 17 个装配的 plantScale 改为 1 重跑（`.local/pine-vegetation/scale1/`，不入库），其余不变：
+
+| 项 | plantScale 0.60–1.20（现行） | plantScale = 1 | 差 |
+| --- | --- | --- | --- |
+| 位置量化步长 | 1.25e-4 / plantScale：Pine ≈1.04e-4、树苗 ≈2.08e-4 | 全部 1.25e-4 | 世界空间误差恒 ≤ 0.125 mm |
+| 物种包（几何所在） | 143,882,175 B | 143,293,653 B | +588,522 B（+0.41%） |
+| 物种包首帧 | 10,613,462 B | 10,606,534 B | +6,928 B（+0.07%） |
+| bootstrap 页 | 404 | 404 | 0 |
+| cell 包合计 / 首帧最大 | 137,227,554 / 6,729,837 | 相同 | 0（斑块本就按 plantScale 1） |
+| 全部包合计 | 281,109,729 B | 280,521,207 B | +0.21% |
+
+结论：2.14→2.15 的 +1.39 MB 中 plantScale 只占 0.59 MB，其余来自 layout-v3 重出与切包结构；代价可忽略，保留修正。
+
+统计脚本 `.local/pine-vegetation/stage-a-m19/measure.mjs`（36 行）不入库：它只是对硬编码目录逐包跑 C++ `validate` 与 TS `openOegPackV7` 并打印字节/耗时，校验部分已由 OEGPACK 7 oracle（物种包 + cell 包与反例）常驻覆盖，字节统计可直接取 cooker `--pack` 摘要 JSON；入库只会多一份依赖 `.test-dist` 与本地路径的重复工具。
 ## 3. 历史数据
 
 Surfel GI V2 与 GI V3（M0–M5）的隔离实测已随方案退役，见 [GI V3 M0–M5 设计](../history/design/eengine-gi-v3-surface-radiance-2026-11.md) 与 Git `7241c20a` 及之前版本。V6 各阶段的完整过程见 [V6 全引擎收敛记录](../history/implementation/eengine-v6-overall-convergence-2026-11.md)。
