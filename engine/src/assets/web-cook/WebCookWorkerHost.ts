@@ -253,6 +253,11 @@ export class WebCookWorkerHost {
         this.#emit(event, [event.bytes, event.queryBytes]);
         continue;
       }
+      if (event.type === "MeshSdfReady") {
+        // Stage output is not retained by the Worker once emitted.
+        this.#emit(event, [...(event.section === null ? [] : [event.section]), ...event.pages]);
+        continue;
+      }
       this.#emit(event);
     }
   }

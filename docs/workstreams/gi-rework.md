@@ -8,6 +8,8 @@ verifies:
     - engine/tools/asset-core/src/geometry/MeshSdf.cpp
     - engine/src/assets/MeshSdfFormatV1.ts
     - engine/src/assets/web-cook/WebCookMeshSdf.ts
+    - engine/src/render/gi/v3/GiSdfLayout.ts
+    - engine/src/render/gi/v3/GiSdfWorld.ts
     - engine/tools/web-geometry-cooker/src/WebGeometryCookerAbi.cpp
     - engine/src/render/gi/v3/GiRenderer.ts
     - engine/src/render/gi/v3/GiScreen.ts
@@ -24,7 +26,8 @@ verifies:
 
 ## 状态（2026-11-24）
 
-- **进度**：P0 ✅ → **P1 ✅（闭合已跑，见下）** → P2：设计已评审，**P2-1a ✅、P2-1b ✅、P2-1c ✅（2026-11-24）**，下一步 P2-2（TS 读 SDF、图集、实例网格）；P3、P4 未开始。
+- **进度**：P0 ✅ → **P1 ✅（闭合已跑，见下）** → P2：设计已评审，**P2-1a ✅、P2-1b ✅、P2-1c ✅、P2-2 ✅（2026-11-24）**，下一步 P2-3（合成、距离传播、sphere tracing，一次切换并删除旧体素链）；P3、P4 未开始。
+- **P2-2 已完成**：所有几何产品都能给出自己的网格 SDF（离线包、Release、Web Worker 三条路径，Web 的 SDF 阶段每个宏任务一个资产、通过 `MeshSdfReady` 送到主线程，Model 内容存储会复制一份）；`GiSdfWorld` 把需要的 brick 按 clipmap 窗口装进 32 MiB 的图集，发布资产记录、稠密查找表、实例记录和按 clipmap brick 的实例网格。真 GPU oracle `gi-sdf-world` 逐 texel 回读图集并逐字节核对各表。Sponza：103 个资产全部常驻（51,291 个 brick，图集 65,536），查找表约 18.7 万项，实例网格约 2.3 万项，窗口移动一次的 CPU 规划合计约 5–15 ms（性能基线 2.2s）。**还没有**：渲染端消费者（P2-3），`GiSdfWorld` 未接进帧流程。
 - **P2-1c 已完成**：Web cooker（wasm，ABI 12）用和离线写包器相同的 C++ 产出 SDF 段，作为描述符之后的单独阶段；MASK 用同一个覆盖率求值器（已移到引擎 `material/AlphaCoverage.ts`）切开。Sponza 走 Web cooker：52,154 个 brick、34,940 个 MASK 三角形切成 49,995 个，和离线流水线逐个相同；单线程 wasm 的 SDF 阶段 31.6 s（性能基线 2.2r）。**还没有**：运行时消费者（P2-2）、浏览器里的 pthread 计时、Pine 的 cook 测量（冻结源不在本机）。
 - **P2-1a / P2-1b 已完成**：离线 cook 为每个资产生成三级网格 SDF（来自精确叶子 cut，h 按资产最大实例缩放换算），写进包头 272 / 280 指向的 SDF 段，C++ / TS 读包器、发布流程、尺寸统计都已接上；MASK 三角形沿材质自己的 alpha 覆盖率轮廓切开后才参与距离（详见日志）。Sponza 离线流水线：34,940 个 MASK 三角形全部切开，52,154 个 brick，压缩后 2.22 MiB，装配 25 s（性能基线 2.2q）。**还没有**：Web cooker 不产出 SDF、直接导入 glTF 的写包路径 MASK 仍排除、运行时没有消费者。
 - **P1 已完成**（详见日志）：
@@ -64,7 +67,7 @@ verifies:
 | P1a（U1） | 屏幕命中读上一帧 HDR | ✅ 已提交（只用相机重投影，用户同意） |
 | P1b | 屏幕步进按 HZB 走全屏距离；被拒或离开屏幕的命中交给世界端，删掉修补逻辑 | ✅ 已提交 |
 | P1 闭合 | Sponza 一次加载：性能 + 太阳项 / 天空项 | ✅ 2026-11-23（性能基线 2.2m） |
-| P2 | 离线 cook 的稀疏 SDF brick，运行时 min 合并进 clipmap，sphere tracing | P2-1a ✅（离线生成与写包读包）、P2-1b ✅（MASK）、P2-1c ✅（Web cooker）；P2-2 / P2-3 未做 |
+| P2 | 离线 cook 的稀疏 SDF brick，运行时 min 合并进 clipmap，sphere tracing | P2-1a ✅（离线生成与写包读包）、P2-1b ✅（MASK）、P2-1c ✅（Web cooker）、P2-2 ✅（SDF 上 GPU）；P2-3 未做 |
 | P3 | 世界空间哈希网格辐射度缓存；命中点太阳采样 VSM | 未开始 |
 | P4 | 8×8 八面体 probe + 重要性采样；合并 pass；清理补丁 | 未开始 |
 
@@ -111,9 +114,19 @@ verifies:
   - **MASK 不拆步，在 P2-1c 里一起做**：覆盖率求值器移进引擎（离线工具改为复用，`offline-mask-coverage-v1` 动作身份因求值器源码列表多一项而变化，第一次会重算），Clipper2 / earcut / Cardify 编进 wasm（portable 443 → 583 KB，pthread 462 → 609 KB）。
   - **ABI 12**：新增 `eengine_web_geometry_cook_set_sdf_coverage`、`eengine_web_geometry_cook_build_sdf` 和段 14 / 15 / 16（SDF 段、SDF 页、证据 JSON）；canonical / recipe 的版本字随之变为 12，两个 Web producer version 改为 `abi12`，已有运行时产品身份随之变化。
   - **Clipper2 与 libc++**：固定哈希的 Clipper2 头文件缺 `#include <iterator>`，libc++（llvm-mingw、Emscripten）下编译不过；不改 vendor，所有编译它的地方统一强制包含（`native-compiler.mjs` 的 `CLIPPER2_COMPAT_FLAGS`、CMake 的 `-include iterator`）。
+- 2026-11-24（P2-2 实施，设计没写到的几处按推荐方案定，已写回设计 §5.1）：
+  - **Web SDF 怎么到主线程**：Worker 在烘焙结束后跑 SDF 阶段，新事件 `MeshSdfReady` 每个修订恰好一次（被替换的修订、没有该阶段或失败时 section 为 null，会话不失败）；不计输出信用（每个产品一次，Sponza 约 25 MiB 解码态）。Model 内容存储（`ReusableGeometryProducts`）在 `onSettled` 之前等所有 SDF 复制完，再释放生产者，所以 Worker 被释放时 SDF 已在主线程。
+  - **Web 阶段不挡页请求**：wasm 新增 `sdf_begin` / `sdf_step`（输出与一次性调用逐字节相同），运行时烘焙器默认每个宏任务一个资产（`meshSdfAssetsPerStep`）。
+  - **常驻粒度是整个 (资产, mip)**：容量不够时整个 mip 缺失、不留半个，合成退到粗 mip；准入顺序粗 mip 优先再按距离，所以近处的粗 mip 会挤掉远处的细 mip。
+  - **查找表用稠密网格**（每个 mip 一张，u32），总量设上限，超出的 mip 整个不发布并计数；Sponza 只用到约 18.7 万项（0.7 MiB）。
+  - **实例网格在 CPU 建**：按 clipmap 环形行存 CSR，窗口移动或实例变化时整份重建（Sponza 4–10 ms），与常驻无关。实例来自 GpuScene 的 CPU 实例记录。
+  - **距离缩放用最小奇异值**，不是最小列长（剪切时列长不保守）。
+  - **可见性时序**：一个 mip 的 brick 全部上传后才进表；被驱逐的 mip 在槽被复用的同一帧离开表；规划基于的图集状态在应用前变了就丢弃重来。
 
 ## 待验证问题
 
+- P2-2：`GiSdfWorld` 的帧接线（何时 prepare、和 `GiWorld` 的源代次怎样配合）留到 P2-3 一起做；那时用 Bistro 看图集容量和上传预算是否够（Sponza 51,291 个 brick 全部装得下）。
+- P2-2：Web SDF 在主线程按解码态常驻（Sponza 约 25 MiB），还没有单独的预算；大场景走 Web 导入时可能需要按窗口只保留部分页。
 - P2-1c：pthread wasm 的 SDF 计时和与 portable 的逐字节一致只能在浏览器里测（Node 不加载 `ENVIRONMENT=worker` 的 pthread 产物），P2-2 接上运行时后补；Pine 的 Web / 离线 cook 时间与段大小待冻结源可用时测。
 - P2-1c：Web 端覆盖率图像经 canvas 解码，alpha 精确，但 alpha 为 0 处的 RGB 不可观测；只有 alpha 程序依赖 RGB 的材质会和离线（sharp）不同。
 - 方案 P3 写的"命中点直接光照改采样 VSM"对世界体素已经成立：`direct` 已经读 VSM 粗页（见方案「勘误」）。P3 这一条到底改什么（粗页精度，还是只针对新的辐射度缓存），到 P3 时请用户确认。

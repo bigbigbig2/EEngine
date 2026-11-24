@@ -71,6 +71,14 @@ struct CookResult {
     /** Set once the stage starts consuming the leaf cuts: it never runs twice, even after a failure. */
     bool sdfConsumed = false;
     bool sdfBuilt = false;
+    /** Incremental stage state (sdf_begin / sdf_step): one asset per step unit. */
+    std::vector<double> sdfScales;
+    std::uint32_t sdfThreads = 1u;
+    std::size_t sdfNext = 0u;
+    std::vector<MeshSdfAssetV1> sdfAssets;
+    std::uint64_t sdfMaskResolved = 0u, sdfMaskOutput = 0u, sdfMaskUnresolved = 0u;
+    std::uint64_t sdfMaskExcluded = 0u, sdfBlendExcluded = 0u;
+    double sdfWallMilliseconds = 0.0;
     std::vector<std::uint8_t> sdfSection;
     std::vector<std::vector<std::uint8_t>> sdfPages;
     std::vector<std::uint8_t> sdfEvidence;
@@ -509,7 +517,7 @@ const std::vector<std::uint8_t>* Section(
  * position in the concatenation of all SDF pages, so the TS section reader authenticates
  * every page by SHA-256 exactly as for a pack.
  */
-void BuildSdf(CookResult& result, const double* maxInstanceScales, std::size_t assetCount, std::uint32_t threads) {
+void BeginSdf(CookResult& result, const double* maxInstanceScales, std::size_t assetCount, std::uint32_t threads) {
     if (result.sdfConsumed) throw std::runtime_error("mesh SDF stage already ran for this handle");
     if (maxInstanceScales == nullptr || assetCount != result.sdfSoups.size()) {
         throw std::runtime_error("mesh SDF needs one instance scale per Product asset");
@@ -517,24 +525,17 @@ void BuildSdf(CookResult& result, const double* maxInstanceScales, std::size_t a
     // Validate every input before the leaf cuts are consumed, so a rejected call can be retried.
     for (std::size_t index = 0u; index < assetCount; ++index) (void)MeshSdfAssetBrixelSizeV1(maxInstanceScales[index]);
     result.sdfConsumed = true;
-    const std::uint32_t workers = std::max(1u, std::min(threads, kMaxCookThreads));
-    const auto started = std::chrono::steady_clock::now();
-    std::vector<MeshSdfAssetV1> sdf(assetCount);
-    std::uint64_t maskResolved = 0u, maskOutput = 0u, maskUnresolved = 0u, maskExcluded = 0u, blendExcluded = 0u;
-    for (std::size_t index = 0u; index < assetCount; ++index) {
-        MeshSdfTriangleSoupV1 soup = std::move(result.sdfSoups[index]);
-        if (result.sdfCoverages[index].has_value()) {
-            MeshSdfMaskReportV1 mask;
-            ResolveMeshSdfMaskV1(soup, *result.sdfCoverages[index], maxInstanceScales[index], workers, mask);
-            maskResolved += mask.sourceTriangles;
-            maskOutput += mask.outputTriangles;
-            maskUnresolved += mask.unresolvedTriangles;
-        }
-        sdf[index] = BuildMeshSdfAssetV1(soup, MeshSdfAssetBrixelSizeV1(maxInstanceScales[index]), workers);
-        maskExcluded += soup.maskTrianglesExcluded;
-        blendExcluded += soup.blendTrianglesExcluded;
-    }
-    MeshSdfSectionV1 section = SerializeMeshSdfSectionV1(sdf);
+    result.sdfScales.assign(maxInstanceScales, maxInstanceScales + assetCount);
+    result.sdfThreads = std::max(1u, std::min(threads, kMaxCookThreads));
+    result.sdfAssets.resize(assetCount);
+    result.sdfNext = 0u;
+}
+
+/** Serializes the finished assets into the section and releases the stage state. */
+void FinishSdf(CookResult& result) {
+    const std::size_t assetCount = result.sdfAssets.size();
+    const std::uint32_t workers = result.sdfThreads;
+    MeshSdfSectionV1 section = SerializeMeshSdfSectionV1(result.sdfAssets);
     std::uint64_t offset = 0u;
     for (std::size_t page = 0u; page < section.pages.size(); ++page) {
         const std::vector<std::uint8_t>& bytes = section.pages[page];
@@ -548,8 +549,7 @@ void BuildSdf(CookResult& result, const double* maxInstanceScales, std::size_t a
         offset += bytes.size();
     }
     ValidateMeshSdfSectionV1(section.section.data(), section.section.size(), std::uint32_t(assetCount));
-    const double wallMilliseconds =
-        std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - started).count();
+    const double wallMilliseconds = result.sdfWallMilliseconds;
     char evidence[512];
     const int written = std::snprintf(
         evidence, sizeof evidence,
@@ -558,16 +558,58 @@ void BuildSdf(CookResult& result, const double* maxInstanceScales, std::size_t a
         "\"maskTrianglesExcluded\":%llu,\"blendTrianglesExcluded\":%llu,\"wallMilliseconds\":%.3f}",
         assetCount, section.brickCount, section.pages.size(),
         static_cast<unsigned long long>(std::uint64_t(section.brickCount) * kMeshSdfBrickBytesV1), workers,
-        static_cast<unsigned long long>(maskResolved), static_cast<unsigned long long>(maskOutput),
-        static_cast<unsigned long long>(maskUnresolved), static_cast<unsigned long long>(maskExcluded),
-        static_cast<unsigned long long>(blendExcluded), wallMilliseconds);
+        static_cast<unsigned long long>(result.sdfMaskResolved), static_cast<unsigned long long>(result.sdfMaskOutput),
+        static_cast<unsigned long long>(result.sdfMaskUnresolved), static_cast<unsigned long long>(result.sdfMaskExcluded),
+        static_cast<unsigned long long>(result.sdfBlendExcluded), wallMilliseconds);
     if (written <= 0 || std::size_t(written) >= sizeof evidence) throw std::runtime_error("mesh SDF evidence overflow");
     result.sdfEvidence.assign(evidence, evidence + written);
     result.sdfSection = std::move(section.section);
     result.sdfPages = std::move(section.pages);
     std::vector<MeshSdfTriangleSoupV1>().swap(result.sdfSoups);
     std::vector<std::optional<CoverageImageV5>>().swap(result.sdfCoverages);
+    std::vector<MeshSdfAssetV1>().swap(result.sdfAssets);
+    std::vector<double>().swap(result.sdfScales);
     result.sdfBuilt = true;
+}
+
+/**
+ * Builds the SDF of at most `maxAssets` further assets (asset order) and returns how many
+ * remain; the section is serialized when the last one is done. Lets a Worker interleave the
+ * stage with page requests instead of blocking for the whole Product.
+ */
+std::size_t StepSdf(CookResult& result, std::size_t maxAssets) {
+    if (!result.sdfConsumed) throw std::runtime_error("mesh SDF stage has not begun");
+    if (result.sdfBuilt) return 0u;
+    if (maxAssets == 0u) throw std::runtime_error("mesh SDF step must build at least one asset");
+    const auto started = std::chrono::steady_clock::now();
+    const std::size_t end = std::min(result.sdfAssets.size(), result.sdfNext + maxAssets);
+    for (std::size_t index = result.sdfNext; index < end; ++index) {
+        // Taking the soup by value releases its leaf cut once the asset is built.
+        MeshSdfTriangleSoupV1 soup = std::exchange(result.sdfSoups[index], MeshSdfTriangleSoupV1{});
+        if (result.sdfCoverages[index].has_value()) {
+            MeshSdfMaskReportV1 mask;
+            ResolveMeshSdfMaskV1(soup, *result.sdfCoverages[index], result.sdfScales[index], result.sdfThreads, mask);
+            result.sdfMaskResolved += mask.sourceTriangles;
+            result.sdfMaskOutput += mask.outputTriangles;
+            result.sdfMaskUnresolved += mask.unresolvedTriangles;
+            result.sdfCoverages[index].reset();
+        }
+        result.sdfAssets[index] =
+            BuildMeshSdfAssetV1(soup, MeshSdfAssetBrixelSizeV1(result.sdfScales[index]), result.sdfThreads);
+        result.sdfMaskExcluded += soup.maskTrianglesExcluded;
+        result.sdfBlendExcluded += soup.blendTrianglesExcluded;
+    }
+    result.sdfNext = end;
+    result.sdfWallMilliseconds +=
+        std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - started).count();
+    const std::size_t remaining = result.sdfAssets.size() - result.sdfNext;
+    if (remaining == 0u) FinishSdf(result);
+    return remaining;
+}
+
+void BuildSdf(CookResult& result, const double* maxInstanceScales, std::size_t assetCount, std::uint32_t threads) {
+    BeginSdf(result, maxInstanceScales, assetCount, threads);
+    StepSdf(result, std::max<std::size_t>(1u, assetCount));
 }
 
 CookResult* Result(std::uintptr_t handle) {
@@ -867,6 +909,31 @@ std::uint32_t eengine_web_geometry_cook_build_sdf(
     } catch (const std::exception& error) {
         SetError(error);
         return 0u;
+    }
+}
+
+std::uint32_t eengine_web_geometry_cook_sdf_begin(
+    std::uintptr_t handle, const double* maxInstanceScales,
+    std::size_t assetCount, std::uint32_t threads) {
+    try {
+        gLastError.clear();
+        BeginSdf(*Result(handle), maxInstanceScales, assetCount, threads);
+        return 1u;
+    } catch (const std::exception& error) {
+        SetError(error);
+        return 0u;
+    }
+}
+
+std::uint32_t eengine_web_geometry_cook_sdf_step(std::uintptr_t handle, std::uint32_t maxAssets) {
+    try {
+        gLastError.clear();
+        const std::size_t remaining = StepSdf(*Result(handle), maxAssets);
+        if (remaining >= 0xffffffffu) throw std::runtime_error("mesh SDF asset count exceeds u32");
+        return std::uint32_t(remaining);
+    } catch (const std::exception& error) {
+        SetError(error);
+        return 0xffffffffu;
     }
 }
 

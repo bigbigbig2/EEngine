@@ -175,4 +175,18 @@ EENGINE_WEB_COOK_EXPORT std::uint32_t eengine_web_geometry_cook_build_sdf(
     std::size_t assetCount,
     std::uint32_t threads);
 
+/**
+ * Incremental form of eengine_web_geometry_cook_build_sdf (same output): begin validates and
+ * keeps the scales, each step builds at most `maxAssets` further assets in asset order and
+ * returns how many remain (0: the section is ready), or 0xffffffff with the error set.
+ */
+EENGINE_WEB_COOK_EXPORT std::uint32_t eengine_web_geometry_cook_sdf_begin(
+    std::uintptr_t handle,
+    const double* maxInstanceScales,
+    std::size_t assetCount,
+    std::uint32_t threads);
+EENGINE_WEB_COOK_EXPORT std::uint32_t eengine_web_geometry_cook_sdf_step(
+    std::uintptr_t handle,
+    std::uint32_t maxAssets);
+
 #undef EENGINE_WEB_COOK_EXPORT

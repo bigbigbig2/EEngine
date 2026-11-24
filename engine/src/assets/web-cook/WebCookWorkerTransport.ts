@@ -169,6 +169,7 @@ function assertWebCookEvent(value: unknown): WebCookEvent {
       "ProductTaskTrace",
       "RecoverableFailure",
       "FatalSessionFailure",
+      "MeshSdfReady",
     ].includes(String(event.type))
   )
     throw new Error(`Web Cook Worker emitted unknown event '${String(event.type)}'`);

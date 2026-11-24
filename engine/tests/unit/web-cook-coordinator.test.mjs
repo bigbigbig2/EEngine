@@ -360,10 +360,17 @@ test("Web Cook coordinator bounds source work and emits credited Product events"
   assert.equal(coordinator.evidence().state, "complete");
   assert.equal(coordinator.evidence().completedUnits, 1);
   assert.ok(fetched.length >= 5);
+  // GI P2-2: after the cook settles, the mesh SDF stage settles the revision (this producer has
+  // no stage, so its SDF is null) and reports its own completion.
+  await new Promise((resolve) => setTimeout(resolve, 0));
+  const events = coordinator.drainEvents();
   assert.deepEqual(
-    coordinator.drainEvents().map((event) => event.type),
-    ["SceneCatalogReady", "RevisionOffered", "PageReady", "Progress"],
+    events.map((event) => event.type),
+    ["SceneCatalogReady", "RevisionOffered", "PageReady", "Progress", "MeshSdfReady", "Progress"],
   );
+  assert.equal(events[4].section, null);
+  assert.match(events[4].reason, /no mesh SDF stage/);
+  assert.equal(events[5].stage, "mesh-sdf-complete");
   coordinator.dispose();
 });
 

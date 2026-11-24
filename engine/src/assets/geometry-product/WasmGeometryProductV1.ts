@@ -63,8 +63,17 @@ export interface WasmGeometryProductRevisionV1 {
    * GI P2-1c mesh SDF stage: the SDF of every Product asset, from the leaf cut the WASM handle
    * kept. Independent of the descriptor and every page payload; runs once, before release().
    */
-  buildMeshSdf(input: WebGeometryMeshSdfInputV1): Promise<WasmMeshSdfProductV1>;
+  buildMeshSdf(input: WebGeometryMeshSdfInputV1, options?: WasmMeshSdfStageOptionsV1): Promise<WasmMeshSdfProductV1>;
   release(): void;
+}
+
+/** Incremental scheduling of the mesh SDF stage (GI P2-2): a Worker keeps serving page requests. */
+export interface WasmMeshSdfStageOptionsV1 {
+  /** Assets built between two yields; defaults to all of them (one blocking call). */
+  readonly assetsPerStep?: number;
+  /** Awaited between steps (for example a macrotask), so queued messages run in between. */
+  readonly yieldStep?: () => Promise<void>;
+  readonly signal?: AbortSignal;
 }
 
 /** Validated mesh SDF of one Web Product (same section format as an OEGPACK, raw pages). */
@@ -255,7 +264,8 @@ interface GeometryProductPageSourceV1 {
   copyPage(pageId: number): Promise<ArrayBuffer | null>;
   copyQueryPage(pageId: number): ArrayBuffer;
   spillAllPages(): Promise<void>;
-  buildMeshSdf(input: WebGeometryMeshSdfInputV1): WebGeometryMeshSdfOutputV1;
+  /** The WASM handle that retained the leaf cuts of the mesh SDF stage. */
+  sdfHandle(): WebGeometryCookWasmHandleV1;
   release(): void;
 }
 
@@ -323,8 +333,8 @@ class MonolithicPageSource implements GeometryProductPageSourceV1 {
   async spillAllPages(): Promise<void> {
     /* monolithic pages are already materialised */
   }
-  buildMeshSdf(input: WebGeometryMeshSdfInputV1): WebGeometryMeshSdfOutputV1 {
-    return this.handle.buildMeshSdf(input);
+  sdfHandle(): WebGeometryCookWasmHandleV1 {
+    return this.handle;
   }
   release(): void {
     this.handle.release();
@@ -413,9 +423,9 @@ class WasmPlanPageSource implements GeometryProductPageSourceV1 {
     this.#plan.release();
   }
 
-  buildMeshSdf(input: WebGeometryMeshSdfInputV1): WebGeometryMeshSdfOutputV1 {
+  sdfHandle(): WebGeometryCookWasmHandleV1 {
     if (this.#released) throw new Error("WASM Geometry Product plan has been released");
-    return this.#plan.buildMeshSdf(input);
+    return this.#plan;
   }
 
   private async readOrMaterialize(
@@ -549,13 +559,28 @@ class WasmGeometryProductRevision implements WasmGeometryProductRevisionV1 {
     await source.spillAllPages();
   }
 
-  async buildMeshSdf(input: WebGeometryMeshSdfInputV1): Promise<WasmMeshSdfProductV1> {
-    const source = this.#source;
-    if (!source) throw new Error("WASM Geometry Product revision has been released");
+  async buildMeshSdf(
+    input: WebGeometryMeshSdfInputV1,
+    options: WasmMeshSdfStageOptionsV1 = {}
+  ): Promise<WasmMeshSdfProductV1> {
+    const sourceAt = (): GeometryProductPageSourceV1 => {
+      const source = this.#source;
+      if (!source) throw new Error("WASM Geometry Product revision has been released");
+      return source;
+    };
     const assetCount = this.product.assetRecords.byteLength / 128;
     if (input.maxInstanceScales.length !== assetCount)
       throw new RangeError(`mesh SDF needs ${assetCount} instance scales, got ${input.maxInstanceScales.length}`);
-    const output = source.buildMeshSdf(input);
+    const step = options.assetsPerStep ?? assetCount;
+    if (!Number.isInteger(step) || step < 1) throw new RangeError("mesh SDF assetsPerStep must be a positive integer");
+    options.signal?.throwIfAborted();
+    sourceAt().sdfHandle().beginMeshSdf(input);
+    // The handle is looked up again after every yield: a release in between fails the stage.
+    while (sourceAt().sdfHandle().stepMeshSdf(Math.min(step, 0xfffffffe)) !== 0) {
+      if (options.yieldStep) await options.yieldStep();
+      options.signal?.throwIfAborted();
+    }
+    const output: WebGeometryMeshSdfOutputV1 = sourceAt().sdfHandle().meshSdfOutput();
     const sectionBytes = output.section;
     const section = decodeMeshSdfSectionV1(
       new DataView(sectionBytes.buffer, sectionBytes.byteOffset, sectionBytes.byteLength),

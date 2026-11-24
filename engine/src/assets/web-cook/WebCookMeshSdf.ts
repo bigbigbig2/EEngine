@@ -26,6 +26,7 @@ import {
   type AlphaCoverageImage
 } from "../../material/AlphaCoverage.js";
 import type {
+  WasmMeshSdfStageOptionsV1,
   WasmGeometryProductRevisionV1,
   WasmMeshSdfProductV1
 } from "../geometry-product/WasmGeometryProductV1.js";
@@ -61,6 +62,9 @@ export interface WebCookMeshSdfOptionsV1 {
   readonly signal?: AbortSignal;
   /** Per-session cache by glTF material index; coverage depends on the material and images only. */
   readonly coverageCache?: Map<number, Promise<WebCookMaskCoverageV1>>;
+  /** Incremental stage scheduling (GI P2-2); default builds every asset in one call. */
+  readonly assetsPerStep?: WasmMeshSdfStageOptionsV1["assetsPerStep"];
+  readonly yieldStep?: WasmMeshSdfStageOptionsV1["yieldStep"];
 }
 
 export interface WebCookMeshSdfResultV1 {
@@ -194,11 +198,18 @@ export async function buildWebCookMeshSdfV1(
     maskMaterials.set(primitive.materialIndex, coverage);
     maskCoverages.push(coverage.reducible ? coverage.ecov : null);
   }
-  const sdf = await revision.buildMeshSdf({
-    maxInstanceScales: scales,
-    maskCoverages,
-    ...(options.threads === undefined ? {} : { threads: options.threads })
-  });
+  const sdf = await revision.buildMeshSdf(
+    {
+      maxInstanceScales: scales,
+      maskCoverages,
+      ...(options.threads === undefined ? {} : { threads: options.threads })
+    },
+    {
+      ...(options.assetsPerStep === undefined ? {} : { assetsPerStep: options.assetsPerStep }),
+      ...(options.yieldStep === undefined ? {} : { yieldStep: options.yieldStep }),
+      ...(options.signal === undefined ? {} : { signal: options.signal })
+    }
+  );
   return Object.freeze({
     sdf,
     maxInstanceScales: Object.freeze(scales),

@@ -153,6 +153,19 @@ t = 0
 
 世界 clipmap 用密集存储：5 × 96³ 个体素。用 `r32float` 存储纹理约 18 MB，比现在的世界端预算小。`r32float` 在 WebGPU 核心规范里可以做存储纹理但不可过滤，追踪时手动三线性（8 次读取），或在 sphere tracing 里用最近点读取加安全系数。`r8unorm` 存储写入不在核心规范里（需要可选特性），所以图集只上传、不在着色器里写。
 
+**实施（P2-2，2026-11-24，`GiSdfLayout.ts` 规划 + `GiSdfWorld.ts` 持有 GPU 资源）**：
+
+- **数据来源**：几何产品的修订源新增 `openMeshSdf()`（`GeometryMeshSdfSourceV1`：校验过的段 + 按页读解码后的 brick）。离线包直接读包里的段；Release 按 `meshSdf` blob 读页、解码、核对 SHA-256；Web 路径由 Worker 在烘焙结束后跑 SDF 阶段（每个宏任务一个资产，不挡页请求），用 `MeshSdfReady` 事件把段和页转给主线程，每个修订恰好一次（修订先被替换、生产者没有该阶段或阶段失败都发 null）。Model 内容存储在释放不可重放的生产者之前把 SDF 复制进内存，再交给后续的读者。`VirtualGeometryResidency.openMeshSdf()` 给 GI 用。
+- **mip 与层**：clipmap 第 k 层采样 mip `min(k, 2)`。
+- **常驻**：某实例的 mip m 网格盒与任一采样 m 的层窗口相交，就需要该资产的 mip m（屏幕外、身后同样算）。准入顺序：粗 mip 优先，再按到相机的距离、再按键；按顺序装进图集容量，装不下的整个 mip 记为缺失（不留半个 mip），由合成退到更粗的 mip。不再需要的 mip 被驱逐。新 mip 取最低空闲槽，所以一个 mip 的 brick 通常连续。
+- **图集**：默认 64 × 64 × 16 = 65,536 个 brick（512 × 512 × 128 `r8unorm`，32 MiB），槽 s 在 (s mod 64, ⌊s/64⌋ mod 64, ⌊s/4096⌋) × 8 texel。上传用 `queue.writeTexture`，同一 brick 行里 x 连续的槽合成一次写入，每帧上限 `uploadBricksPerFrame`（默认 2048 个 brick = 1 MiB）。
+- **资产记录（64 B / 资产）**：原点 f32×3、mip 0 的 h（资产单位）；每个 mip（偏移 16 + 12m）：网格 x | y << 16、z、查找表偏移（无则 0xffffffff）；52 位标志：位 0–2 = 该 mip 可用（含没有 brick 的 mip），位 8–15 = 段里的资产标志。
+- **查找表**：每个已发布的 mip 一张稠密网格（z、y、x 顺序，u32），值为槽号，没有 brick 的格子是 0xffffffff（该处距离 ≥ 带宽）。总量上限 `maxLookupEntries`（默认 4M 项），超出的 mip 整个不发布并计数。
+- **实例记录（64 B / 实例）**：世界→资产仿射的三行（vec4）、资产记录号、距离缩放（线性部分的最小奇异值，资产距离 × 它不会超过世界距离，剪切也成立）、场景槽号。实例来自 GpuScene 的 CPU 实例记录（`product_table_slot` + `geometry_record_index` − `assetReferenceBegin`），GeometryPending 的不计。
+- **实例网格**：按 clipmap 环形行（`giRingIndex`，每层 12³ 个 8³ 体素的 brick）存 CSR：该 brick 与实例在该层 mip 的网格盒相交的实例，升序。与图集常驻无关（合成从资产记录读常驻、退到粗 mip）。上限 `maxGridEntries`。
+- **可见性时序**：`prepare()` 在后台单飞，基于图集状态的快照做规划并读完所有新准入 brick；`encode()` 在帧命令上应用规划（规划基于的状态已变则丢弃）、上传一批、重写表。一个 mip 只有所有 brick 都上传后才进表；被驱逐的 mip 在其槽被复用的同一帧离开表。`queue.writeTexture` 落在上一帧提交与本帧命令之间，所以 GPU 不会通过不拥有某槽的表读到它。
+- **还没有**：合成、距离传播、追踪（P2-3）；`GiSdfWorld` 尚未接进 `GiWorld` 的帧流程（P2-3 切换时一起接，`giSdfWorldProduct()` 已把 `VirtualGeometryResidency` 转成它的输入）。
+
 ### 5.2 合成（替代整条建造链）
 
 - **触发**：clipmap 原点滚动时新进入的那一片（每层每轴最多 8 个体素厚的板），以及实例移动、增删时它前后包围盒覆盖的区域。沿用现在的环形寻址和"每帧预算、跟不上就晚一点"的原则。
@@ -211,7 +224,7 @@ t = 0
 | P2-1a | C++ 网格 SDF 生成（多线程、三级 mip、按实例缩放取 h）；SDF 段写包读包（C++ / TS）；发布与尺寸统计带上 SDF 页；合同测试（独立暴力距离对照、线程数无关、C++ / TS 字节一致、端到端 cook） | ✅ 2026-11-24：模块检查；Sponza 的 cook 时间和段大小见性能基线 2.2p |
 | P2-1b | MASK：材质 alpha 程序求覆盖率图，C++ 沿轮廓切开 MASK 三角形 | ✅ 2026-11-24：合同测试；Sponza 离线流水线 34,940 个 MASK 三角形全部切开（性能基线 2.2q） |
 | P2-1c | Web cooker（wasm）同步产出 SDF 段；Pine 的 cook 时间与段大小 | ✅ 2026-11-24：两种 wasm 产物重建；原生 ABI oracle 与 wasm 测试对照解析距离；Sponza 走 Web cooker 与离线流水线 brick 数逐个相同（性能基线 2.2r）。Pine 的冻结 cook 源不在本机，未测 |
-| P2-2 | TS 读 SDF 段、上传图集、查找表；实例网格 | 合同测试 |
+| P2-2 | TS 读 SDF 段、上传图集、查找表；实例网格 | ✅ 2026-11-24：合同测试（规划、表、实例网格、SDF 传输）；GPU oracle `gi-sdf-world`（图集逐 texel 回读、表与 CPU 编码逐字节一致、多帧上传、驱逐与槽复用、容量拒绝、内容存储复制）；Sponza 规划见性能基线 2.2s |
 | P2-3 | 合成、距离传播、sphere tracing、命中光照（按第 11 节第 1 条的决定）；一次切换生产路径，删除旧体素链 | 模块检查、GPU oracle 重写 |
 | P2 闭合 | Sponza 一次加载 + Bistro 走动 | 对比 P1 闭合 |
 

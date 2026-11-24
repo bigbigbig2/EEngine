@@ -138,6 +138,15 @@ const entries = [
       "GI world build from a real VG Product through the persistent residency: CPU SAT coverage, distance lower bound, native material/MASK projection, soft-dirty reuse, VT retry, window-move slot release, capacity refusal, abort and accounting."
   }),
   Object.freeze({
+    name: "gi-sdf-world",
+    file: "engine/tests/oracle/gi-sdf-world-gpu.mjs",
+    entry: "runGiSdfWorldGpu",
+    allowPrefixes: ["engine/src/assets/web-cook/wasm/vendor/"],
+    timeoutMs: 180000,
+    description:
+      "GI P2-2 mesh SDF world on a real Web-cooked SDF: bounded multi-frame atlas upload (texels read back), asset/lookup/instance/grid tables equal to the CPU contract, window move eviction and slot reuse, capacity refusal, Model store SDF copy, retirement."
+  }),
+  Object.freeze({
     name: "gi-v3-world",
     file: "engine/tests/oracle/gi-v3-world-gpu.mjs",
     entry: "runGiV3WorldGpu",

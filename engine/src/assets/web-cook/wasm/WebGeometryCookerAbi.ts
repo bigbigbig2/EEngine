@@ -146,6 +146,14 @@ export interface EmscriptenWebGeometryCookerModuleV1 {
     assetCount: number,
     threads: number
   ): number;
+  _eengine_web_geometry_cook_sdf_begin(
+    handle: number,
+    maxInstanceScales: number,
+    assetCount: number,
+    threads: number
+  ): number;
+  /** Returns the assets still to build (0: section ready), or 0xffffffff on failure. */
+  _eengine_web_geometry_cook_sdf_step(handle: number, maxAssets: number): number;
 }
 
 /** Inputs of the mesh SDF stage, one entry per Product asset in asset order. */
@@ -420,6 +428,15 @@ export class WebGeometryCookWasmHandleV1 {
    * cut the handle retained, independently of any page payload. Runs once per handle.
    */
   buildMeshSdf(input: WebGeometryMeshSdfInputV1): WebGeometryMeshSdfOutputV1 {
+    this.beginMeshSdf(input);
+    while (this.stepMeshSdf(0xfffffffe) !== 0) {
+      /* one step builds every remaining asset */
+    }
+    return this.meshSdfOutput();
+  }
+
+  /** Incremental mesh SDF stage: validates the inputs; the leaf cuts are kept until stepped. */
+  beginMeshSdf(input: WebGeometryMeshSdfInputV1): void {
     this.requireOpen();
     const scales = input.maxInstanceScales;
     if (!Array.isArray(scales) || scales.length === 0 || scales.some((s) => !Number.isFinite(s) || s <= 0))
@@ -447,11 +464,26 @@ export class WebGeometryCookWasmHandleV1 {
     try {
       const view = new DataView(module.HEAPU8.buffer, address, scales.length * 8);
       scales.forEach((scale, index) => view.setFloat64(index * 8, scale, true));
-      if (module._eengine_web_geometry_cook_build_sdf(this.#handle, address, scales.length, threads) !== 1)
+      if (module._eengine_web_geometry_cook_sdf_begin(this.#handle, address, scales.length, threads) !== 1)
         throw new Error(readLastError(module) || "mesh SDF stage failed");
     } finally {
       module._free(address);
     }
+  }
+
+  /** Builds at most `maxAssets` further assets; returns how many remain (0: output ready). */
+  stepMeshSdf(maxAssets: number): number {
+    this.requireOpen();
+    if (!Number.isInteger(maxAssets) || maxAssets < 1 || maxAssets >= 0xffffffff)
+      throw new RangeError("mesh SDF step size is invalid");
+    const remaining = this.#module._eengine_web_geometry_cook_sdf_step(this.#handle, maxAssets);
+    if (remaining === 0xffffffff) throw new Error(readLastError(this.#module) || "mesh SDF step failed");
+    return remaining;
+  }
+
+  /** Output of a finished mesh SDF stage. */
+  meshSdfOutput(): WebGeometryMeshSdfOutputV1 {
+    this.requireOpen();
     const section = this.copySection(Section.MeshSdf);
     const pageCount = new DataView(section.buffer).getUint32(24, true);
     const pages = Array.from({ length: pageCount }, (_, page) => this.copySection(Section.MeshSdfPage, page).buffer);

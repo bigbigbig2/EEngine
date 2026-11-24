@@ -124,6 +124,19 @@ export type WebCookEvent =
       readonly type: "FatalSessionFailure";
       readonly code: string;
       readonly diagnostics?: Readonly<Record<string, unknown>>;
+    })
+  | (WebCookSessionHeader & {
+      /**
+       * GI P2-2: the mesh SDF of one offered revision, once per revision. `section` is the
+       * MeshSdfFormatV1 section with raw (codec 0) page records, or null when the revision has
+       * none (released before the stage ran, producer without the stage, stage failure).
+       */
+      readonly type: "MeshSdfReady";
+      readonly productId: Uint8Array;
+      readonly revision: number;
+      readonly section: ArrayBuffer | null;
+      readonly pages: readonly ArrayBuffer[];
+      readonly reason?: string;
     });
 
 export interface WebCookSessionEvidence {
@@ -275,6 +288,18 @@ export class WebCookSessionProtocol {
       this.#creditsBytes -= event.bytes.byteLength + event.queryBytes.byteLength;
       this.#outstandingBlocks++;
       this.#outstandingBytes += event.bytes.byteLength + event.queryBytes.byteLength;
+    }
+    if (event.type === "MeshSdfReady") {
+      if (
+        event.productId.byteLength !== 32 ||
+        !Number.isInteger(event.revision) ||
+        event.revision < 0 ||
+        event.revision === 0xffffffff ||
+        (event.section === null && event.pages.length !== 0) ||
+        (event.section !== null && !(event.section instanceof ArrayBuffer)) ||
+        event.pages.some((page) => !(page instanceof ArrayBuffer) || page.byteLength < 1 || page.byteLength > 65536)
+      )
+        throw new RangeError("MeshSdfReady contains an invalid Product identity or page");
     }
     this.#events.push(event);
     this.#peakOutputBytes = Math.max(this.#peakOutputBytes, maxOutputBytes(this.#events));

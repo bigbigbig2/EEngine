@@ -8,6 +8,10 @@ import {
 import type { WebCookEvent } from "./protocol/CookSessionProtocol.js";
 import { OEGPACK_V4_ASSET_STRIDE } from "../GeometryAbiV4.js";
 import type { WebCookProductTaskTraceEventV1 } from "./ProductTaskTrace.js";
+import {
+  meshSdfSourceFromPagesV1,
+  type GeometryMeshSdfSourceV1
+} from "../geometry-product/GeometryMeshSdfSourceV1.js";
 
 export interface WebCookProductProviderOptions {
   readonly maxBufferedPages: number;
@@ -185,6 +189,15 @@ export class WebCookProductProvider implements GeometryProductProviderV1 {
       }
       return;
     }
+    if (event.type === "MeshSdfReady") {
+      const source = this.#sources.get(productKey(event.productId, event.revision));
+      if (!source) {
+        this.#staleEvents++;
+        return;
+      }
+      source.acceptMeshSdf(event);
+      return;
+    }
     if (event.type === "FatalSessionFailure") throw new Error(`Web Cook failed: ${event.code}`);
   }
 
@@ -233,6 +246,9 @@ class LiveWebCookRevisionSource implements GeometryProductRevisionSourceV1 {
   readonly #waiters = new Map<number, Deferred<GeometryPageProductV1>>();
   /** Pages already handed to the consumer; such a copy is re-readable. */
   readonly #delivered = new Set<number>();
+  /** GI P2-2: settled by the revision's single MeshSdfReady (null: none), the stream end or a failure. */
+  readonly #meshSdf = new Deferred<GeometryMeshSdfSourceV1 | null>();
+  #meshSdfSettled = false;
   #released = false;
   #finished = false;
   #failure: unknown;
@@ -240,7 +256,40 @@ class LiveWebCookRevisionSource implements GeometryProductRevisionSourceV1 {
     readonly descriptor: ReturnType<typeof decodeGeometryProductDescriptorBinaryV1>,
     readonly owner: WebCookProductProvider,
     readonly sceneAssetIndices?: readonly number[]
-  ) {}
+  ) {
+    void this.#meshSdf.promise.catch(() => undefined);
+  }
+
+  async openMeshSdf(signal?: AbortSignal): Promise<GeometryMeshSdfSourceV1 | null> {
+    if (this.#released && !this.#meshSdfSettled) throw new Error("Web Product revision has been released");
+    if (!signal) return this.#meshSdf.promise;
+    signal.throwIfAborted();
+    return new Promise<GeometryMeshSdfSourceV1 | null>((resolve, reject) => {
+      const abort = (): void => reject(abortReason(signal));
+      signal.addEventListener("abort", abort, { once: true });
+      this.#meshSdf.promise.then(resolve, reject).finally(() => signal.removeEventListener("abort", abort));
+    });
+  }
+
+  acceptMeshSdf(event: Extract<WebCookEvent, { type: "MeshSdfReady" }>): void {
+    if (this.#meshSdfSettled) throw new Error("Web Cook emitted a second mesh SDF for one revision");
+    this.#meshSdfSettled = true;
+    if (event.section === null) {
+      this.#meshSdf.resolve(null);
+      return;
+    }
+    try {
+      this.#meshSdf.resolve(
+        meshSdfSourceFromPagesV1(
+          new Uint8Array(event.section),
+          this.descriptor.assetRecords.byteLength / OEGPACK_V4_ASSET_STRIDE,
+          event.pages
+        )
+      );
+    } catch (error) {
+      this.#meshSdf.reject(error);
+    }
+  }
 
   async readPage(pageId: number, signal?: AbortSignal): Promise<GeometryPageProductV1> {
     decodeGeometryProductPageRecordV1(this.descriptor, pageId);
@@ -324,12 +373,21 @@ class LiveWebCookRevisionSource implements GeometryProductRevisionSourceV1 {
 
   finish(): void {
     this.#finished = true;
+    // A stream that ends without the revision's MeshSdfReady offers no SDF.
+    if (!this.#meshSdfSettled) {
+      this.#meshSdfSettled = true;
+      this.#meshSdf.resolve(null);
+    }
     for (const [pageId, waiter] of this.#waiters)
       waiter.reject(new Error(`Web Product stream ended before page ${pageId} arrived`));
     this.#waiters.clear();
   }
   fail(error: unknown): void {
     this.#failure = error;
+    if (!this.#meshSdfSettled) {
+      this.#meshSdfSettled = true;
+      this.#meshSdf.reject(error);
+    }
     for (const waiter of this.#waiters.values()) waiter.reject(error);
     this.#waiters.clear();
     this.release();
@@ -337,6 +395,10 @@ class LiveWebCookRevisionSource implements GeometryProductRevisionSourceV1 {
   release(): void {
     if (this.#released) return;
     this.#released = true;
+    if (!this.#meshSdfSettled) {
+      this.#meshSdfSettled = true;
+      this.#meshSdf.resolve(null);
+    }
     this.#delivered.clear();
     for (const page of this.#pages.values())
       this.owner._discardBufferedPage(page.bytes.byteLength + (page.queryBytes?.byteLength ?? 0));

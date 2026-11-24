@@ -11,6 +11,11 @@ import type { WebGeometryPageSpillStoreV1 } from "./WebGeometryPageSpillStoreV1.
 import { releasePreparedPage } from "./GeometryProductResidentAttributes.js";
 import { cookedAssetPreparation } from "../codec/CookedAssetPreparation.js";
 import { geometryAnalysisResidentBytes } from "./GeometryProductAnalysis.js";
+import {
+  materializeMeshSdfSourceV1,
+  meshSdfDecodedBytesV1,
+  type GeometryMeshSdfSourceV1
+} from "./GeometryMeshSdfSourceV1.js";
 
 interface StoredRevision {
   readonly descriptor: GeometryProductDescriptorV1;
@@ -19,6 +24,11 @@ interface StoredRevision {
   readonly source?: GeometryProductRevisionSourceV1;
   sourceReleased?: boolean;
   failure?: unknown;
+  /**
+   * GI P2-2: in-memory copy of a non-replayable producer's mesh SDF (the Web Worker stage), taken
+   * before the producer is released. Replayable sources keep serving their own SDF.
+   */
+  meshSdf?: Promise<GeometryMeshSdfSourceV1 | null>;
 }
 
 /** Task -> bounded artifact store -> independent reader leases. No GPU owner. */
@@ -41,6 +51,11 @@ export class ReusableGeometryProducts {
   #activeReads = 0;
   #queuedReads = 0;
   #metadataBytes = 0;
+  #meshSdfBytes = 0;
+  /** Decoded mesh SDF bytes this store holds for non-replayable producers. */
+  get meshSdfBytes(): number {
+    return this.#meshSdfBytes;
+  }
   readonly #settled: Promise<void>;
   #start: (() => void) | undefined;
   #resolve!: () => void;
@@ -124,6 +139,11 @@ export class ReusableGeometryProducts {
             ...(stored.source?.pageLocality === undefined
               ? {}
               : { pageLocality: (pageId: number) => stored.source!.pageLocality!(pageId) }),
+            ...(stored.meshSdf !== undefined
+              ? { openMeshSdf: () => stored.meshSdf! }
+              : stored.source?.openMeshSdf === undefined
+                ? {}
+                : { openMeshSdf: (sdfSignal?: AbortSignal) => stored.source!.openMeshSdf!(sdfSignal) }),
             async readPage(
               pageId: number,
               readSignal?: AbortSignal,
@@ -349,6 +369,17 @@ export class ReusableGeometryProducts {
           this.#stored.push(stored);
           this.notify();
           if (source.replayable) continue;
+          if (source.openMeshSdf !== undefined) {
+            // The producer stage runs after the cook; copy it while the producer is alive.
+            const sdf = source.openMeshSdf(this.#cancel.signal).then(async (opened) => {
+              if (opened === null) return null;
+              const copy = await materializeMeshSdfSourceV1(opened, this.#cancel.signal);
+              this.#meshSdfBytes += meshSdfDecodedBytesV1(copy.section);
+              return copy;
+            });
+            void sdf.catch(() => undefined);
+            stored.meshSdf = sdf;
+          }
           const order = new Set<number>(descriptor.activationPageIds);
           for (let id = 0; id < count; id++) order.add(id);
           for (const pageId of order) {
@@ -385,11 +416,19 @@ export class ReusableGeometryProducts {
           throw error;
         } finally {
           if (!source.replayable || !stored || stored.failure) {
-            source.release();
-            if (stored) stored.sourceReleased = true;
+            const releaseSource = (): void => {
+              source.release();
+              if (stored) stored.sourceReleased = true;
+            };
+            // A pending SDF copy needs its producer; release it once the copy settles.
+            if (stored?.meshSdf !== undefined && stored.failure === undefined)
+              void stored.meshSdf.then(releaseSource, releaseSource);
+            else releaseSource();
           }
         }
       }
+      // Producer tasks retire on settlement: every SDF copy must be taken before that.
+      await Promise.allSettled(this.#stored.map((stored) => stored.meshSdf));
       await this.onSettled();
     } catch (error) {
       this.#failure = error;

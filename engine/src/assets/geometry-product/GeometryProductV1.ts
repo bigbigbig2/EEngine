@@ -18,6 +18,7 @@ import {
 } from "../GeometryAbiV4.js";
 import { validateGeometryQueryIndex } from "./GeometryQueryProduct.js";
 import { geometryControlIndex } from "./GeometryControlIndex.js";
+import type { GeometryMeshSdfSourceV1 } from "./GeometryMeshSdfSourceV1.js";
 import { assertAssetWorkerResult } from "../codec/AssetWorkerPool.js";
 
 export const GEOMETRY_PRODUCT_SCHEMA_VERSION = 5;
@@ -170,6 +171,9 @@ export interface GeometryProductRevisionSourceV1 {
    * so a scheduler can read neighbours of other Products in the same wave.
    * Undefined means unknown for now; it never affects correctness. */
   pageLocality?(pageId: number): GeometryPageLocalityV1 | undefined;
+  /** GI P2-2: the Product's mesh SDF, or null when the producer has none (a pack cooked before
+   * P2-1, a procedural Scene). May wait for a producer stage that runs after the descriptor. */
+  openMeshSdf?(signal?: AbortSignal): Promise<GeometryMeshSdfSourceV1 | null>;
   release(): void;
 }
 
@@ -235,6 +239,9 @@ export function snapshotGeometryProductSourceV1(
     ...(provider.pageLocality === undefined
       ? {}
       : { pageLocality: (pageId: number) => provider.pageLocality!(pageId) }),
+    ...(provider.openMeshSdf === undefined
+      ? {}
+      : { openMeshSdf: (signal?: AbortSignal) => provider.openMeshSdf!(signal) }),
     release: () => provider.release()
   });
   capturedGeometrySources.add(source);

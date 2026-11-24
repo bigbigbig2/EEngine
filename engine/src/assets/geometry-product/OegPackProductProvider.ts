@@ -3,6 +3,7 @@ import { descriptorFromOegPack } from "./OegPackDescriptor.js";
 export { descriptorFromOegPack } from "./OegPackDescriptor.js";
 import { cookedAssetPreparation } from "../codec/CookedAssetPreparation.js";
 import { openOegPackV6, type OegPackDecodedPageV5, type OegPackV6 } from "../OegPackV6.js";
+import { meshSdfSourceFromPackV1, type GeometryMeshSdfSourceV1 } from "./GeometryMeshSdfSourceV1.js";
 import {
   markPageIntegrityPreverifiedV1,
   type GeometryProductDescriptorV1,
@@ -132,6 +133,11 @@ export class OegPackProductRevisionSource implements GeometryProductRevisionSour
       results.push(await this.readPage(pageIds[i]!, signal, priority, purpose));
     }
     return Object.freeze(results);
+  }
+  async openMeshSdf(signal?: AbortSignal): Promise<GeometryMeshSdfSourceV1 | null> {
+    throwIfAborted(signal);
+    if (this.#released) throw new Error("OEGPACK Product revision has been released");
+    return meshSdfSourceFromPackV1(this.pack);
   }
   release(): void {
     this.#released = true;

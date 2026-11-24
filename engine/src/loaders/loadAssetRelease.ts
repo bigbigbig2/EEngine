@@ -16,6 +16,7 @@ import { MemoryWebGeometryPageSpillStoreV1 } from "../assets/geometry-product/We
 import { InstanceSet } from "../scene/InstanceSet.js";
 import type { Scene } from "../scene/Scene.js";
 import type { GeometryProductRevisionSourceV1 } from "../assets/geometry-product/GeometryProductV1.js";
+import { meshSdfSourceFromBlobsV1 } from "../assets/geometry-product/GeometryMeshSdfSourceV1.js";
 import type { CookedGeometryRegistration, CookedRangeSpan } from "../assets/codec/CookedAssetProtocol.js";
 import { mat4Identity } from "../core/math/Mat4.js";
 import type { StandardMaterial } from "../material/StandardMaterial.js";
@@ -637,6 +638,27 @@ export class AssetReleaseScene {
                     },
                     readPage: async (id, readSignal, priority, purpose) =>
                       (await source.readPages!([id], readSignal, priority, purpose))[0]!,
+                    // GI P2-2: SDF pages are separate Release blobs, listed in pack order.
+                    openMeshSdf: async (sdfSignal) => {
+                      if (released) throw new Error("Geometry source released");
+                      const section = pack.meshSdf;
+                      if (section === null) return null;
+                      const ids = product.meshSdf ?? [];
+                      return meshSdfSourceFromBlobsV1(section, (page, block, readSignal) => {
+                        const id = ids[page];
+                        if (id === undefined || released) throw new Error("Geometry source released/undeclared SDF page");
+                        return owner.release.read(
+                          id,
+                          block.encodedBytes,
+                          AbortSignal.any([
+                            controller.signal,
+                            owner.#abort.signal,
+                            ...(sdfSignal ? [sdfSignal] : []),
+                            ...(readSignal ? [readSignal] : [])
+                          ])
+                        );
+                      });
+                    },
                     readPages: async (ids, readSignal, priority = 0, purpose = "query") => {
                       if (released || ids.length > 64)
                         throw new Error("Geometry source released/batch too large");

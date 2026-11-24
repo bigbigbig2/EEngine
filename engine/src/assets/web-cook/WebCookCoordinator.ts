@@ -103,6 +103,14 @@ export interface WebRuntimeCooker {
   evidence?(): Readonly<Record<string, number>>;
   /** Installs the session trace sink before cook starts. */
   setTaskTraceListener?(listener: WebCookProductTaskTraceListener | undefined): void;
+  /**
+   * GI P2-2: optional mesh SDF stage of a revision this producer offered. Runs after the cook
+   * settles, never on the descriptor or activation path; must leave page production usable.
+   */
+  buildMeshSdf?(
+    revision: WebCookProductRevision,
+    context: WebCookUnitContext
+  ): Promise<{ readonly sdf: { readonly sectionBytes: Uint8Array; readonly pages: readonly ArrayBuffer[] } }>;
 }
 
 export interface WebCookCoordinatorOptions {
@@ -214,6 +222,10 @@ export class WebCookCoordinator {
   #activationReadMs = 0;
   readonly #cookCompletion = deferred<void>();
   #firstRevisionReject: ((reason?: unknown) => void) | undefined;
+  /** Revisions whose MeshSdfReady was published (exactly one per offered revision). */
+  readonly #meshSdfEmitted = new WeakSet<WebCookProductRevision>();
+  #meshSdfMs = 0;
+  #meshSdfFailures = 0;
 
   constructor(
     readonly sessionId: string,
@@ -232,6 +244,11 @@ export class WebCookCoordinator {
       budgets: options.budgets
     });
     options.cooker.setTaskTraceListener?.((trace) => this.#acceptProductTaskTrace(trace));
+    // The mesh SDF stage starts once the cook settles; a failed or cancelled cook skips it.
+    void this.#cookCompletion.promise.then(
+      () => this.#runMeshSdfStage(),
+      () => undefined
+    );
   }
 
   get catalog(): GlbSceneCatalog | undefined {
@@ -809,7 +826,9 @@ export class WebCookCoordinator {
       activationCreditWaitMs: this.#activationCreditWaitMs,
       activationReadMs: this.#activationReadMs,
       refinementMs: this.#refinementMs,
-      totalCookMs: this.#totalCookAt ?? 0
+      totalCookMs: this.#totalCookAt ?? 0,
+      meshSdfMs: this.#meshSdfMs,
+      meshSdfFailures: this.#meshSdfFailures
     });
   }
 
@@ -1024,7 +1043,80 @@ export class WebCookCoordinator {
   private releaseRevision(revision: WebCookProductRevision): void {
     if (this.#releasedRevisions.has(revision)) return;
     this.#releasedRevisions.add(revision);
+    this.#emitMeshSdf(revision, null, [], "revision released before its mesh SDF stage");
     revision.release();
+  }
+  /** One MeshSdfReady per offered revision; a closed session drops it like any late event. */
+  #emitMeshSdf(
+    revision: WebCookProductRevision,
+    section: Uint8Array | null,
+    pages: readonly ArrayBuffer[],
+    reason?: string
+  ): void {
+    if (this.#meshSdfEmitted.has(revision)) return;
+    this.#meshSdfEmitted.add(revision);
+    try {
+      this.publish(
+        this.header({
+          type: "MeshSdfReady",
+          productId: revision.productId.slice(),
+          revision: revision.revision,
+          section: section === null ? null : section.slice().buffer,
+          pages: section === null ? [] : [...pages],
+          ...(reason === undefined ? {} : { reason })
+        })
+      );
+    } catch {
+      /* a full event queue at teardown cannot revive the session; consumers see null */
+    }
+  }
+  /** Builds the SDF of every live revision, in offer order, after the cook settled. */
+  async #runMeshSdfStage(): Promise<void> {
+    const build = this.#options.cooker.buildMeshSdf;
+    const source = this.#source,
+      catalog = this.#catalog;
+    if (source === undefined || catalog === undefined) return;
+    const context: WebCookUnitContext = Object.freeze({
+      source,
+      catalog,
+      signal: this.#abort.signal,
+      sessionGeneration: this.#session.sessionGeneration,
+      readRange: (range: GlbByteRange) =>
+        source.readBufferRange(range.bufferIndex, range.byteOffset, range.byteLength, this.#abort.signal)
+    });
+    for (const revision of [...this.#liveRevisions]) {
+      if (this.#abort.signal.aborted || this.#state !== "complete") return;
+      if (this.#meshSdfEmitted.has(revision) || this.#releasedRevisions.has(revision)) continue;
+      if (build === undefined) {
+        this.#emitMeshSdf(revision, null, [], "producer has no mesh SDF stage");
+        continue;
+      }
+      const startedAt = Date.now();
+      try {
+        const { sdf } = await build.call(this.#options.cooker, revision, context);
+        this.#meshSdfMs += Date.now() - startedAt;
+        if (this.#releasedRevisions.has(revision)) continue;
+        this.#emitMeshSdf(revision, sdf.sectionBytes, sdf.pages);
+      } catch (error) {
+        if (this.#abort.signal.aborted) return;
+        // The descriptor and pages stay valid: GI treats the revision as having no SDF.
+        this.#meshSdfFailures++;
+        this.#emitMeshSdf(revision, null, [], error instanceof Error ? error.message : String(error));
+      }
+    }
+    try {
+      this.publish(
+        this.header({
+          type: "Progress",
+          stage: "mesh-sdf-complete",
+          units: this.#completedUnits,
+          bytes: 0,
+          timings: this.phaseTimings()
+        })
+      );
+    } catch {
+      /* evidence only */
+    }
   }
   private validateRevision(revision: WebCookProductRevision): void {
     if (

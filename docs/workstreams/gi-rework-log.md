@@ -94,3 +94,11 @@ verifies:
 - Sponza（性能基线 2.2r）：Web cooker 103 个资产、52,154 个 brick，34,940 个 MASK 三角形切成 49,995 个，和离线流水线（2.2q）逐个相同；几何 8.0 s，单线程 wasm SDF 31.6 s，解码态 25.5 MiB。
 - 环境（同日）：本机 MinGW g++ 8.1 不支持 `-std=c++20`，原生测试改用 llvm-mingw（`D:\Devtool\llvm-mingw`，`CXX` 指向它），原生工具按 `stage-native-tools.mjs` 从仓库外运行（仓库目录带低完整性标签）；原生相关测试 39 个文件从约 65 条失败降到 19 条，剩下的是仓库内启动的 oracle 写不了文件、中文路径、两条引用已删模块的过时测试和一条超时，与本步无关。
 - 没做：运行时消费（P2-2）；浏览器内 pthread 计时；Pine 测量（冻结源 `D:/data/opensourceModel/forest/...` 不在本机）。
+
+## 2026-11-24 P2-2：网格 SDF 上 GPU（图集、查找表、实例网格）
+
+- 数据来源：`GeometryMeshSdfSourceV1`（包、Release blob、内存页三种）；修订源 `openMeshSdf()` 经 snapshot、`ReusableGeometryProducts`、`VirtualGeometryResidency` 传到 GI。Web：wasm `sdf_begin` / `sdf_step`（ABI 12 内新增导出），协调器在烘焙结束后逐修订跑阶段并发 `MeshSdfReady`（Worker 转移段和页、传输层放行、提供者核对并给出源），内容存储在释放生产者前复制 SDF。
+- GI：`GiSdfLayout.ts`（层→mip、常驻需求与准入、槽分配、资产记录与稠密查找表、实例记录、CSR 实例网格、上传打包、场景实例映射，全部纯函数）；`GiSdfWorld.ts`（图集 3D `r8unorm`、5 张存储缓冲，后台 `prepare` + 帧 `encode`，按帧上限上传，mip 完整才发布）。`giSdfWorldProduct()` 把驻留产品转成输入。
+- 测试：原生 ABI oracle 加逐步阶段与一次性阶段逐字节相同；合同测试 `gi-sdf-layout`（8 条，基于真实 wasm 段）、单元测试 `web-cook-mesh-sdf-transport`（6 条，内容存储一条在 Node 跳过、改由浏览器 oracle 覆盖）；GPU oracle `gi-sdf-world`（RTX 2060 SUPER）通过：64 brick/帧分 11 帧传完 654 个 brick，部分上传时只发布完整的 mip，图集逐 texel、各表逐字节与 CPU 一致，移窗驱逐 4 个 mip 后槽复用仍一致，32 槽小图集缺 5 个 mip，内容存储复制，退役后统计归零。
+- Sponza（性能基线 2.2s）：103 个资产、103 个实例全部常驻（51,291 个 brick），无缺失；沿中殿 9 个相机位置，查找表 17.7–18.8 万项，实例网格 1.4–2.3 万项，每次 CPU 规划（需求 + 准入 + 表 + 网格）约 5–15 ms。
+- 没做：P2-3（合成、JFA、sphere tracing、切换并删除体素链）；`GiSdfWorld` 接进帧流程；Bistro 容量测量。

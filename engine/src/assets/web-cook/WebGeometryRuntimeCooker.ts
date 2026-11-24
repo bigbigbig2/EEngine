@@ -91,6 +91,8 @@ export interface WebGeometryRuntimeCookerOptions {
   readonly decodeCoverageImage?: WebCookCoverageImageDecoderV1;
   /** Threads of the mesh SDF stage (pthread profile only). Defaults to 1. */
   readonly meshSdfThreads?: number;
+  /** Product assets built per macrotask of the mesh SDF stage. Defaults to 1. */
+  readonly meshSdfAssetsPerStep?: number;
 }
 
 export interface WebGeometryRuntimeCookerEvidence {
@@ -175,6 +177,7 @@ export class WebGeometryRuntimeCooker implements WebRuntimeCooker {
   readonly #sessionGeneration: number | undefined;
   readonly #decodeCoverageImage: WebCookCoverageImageDecoderV1 | undefined;
   readonly #meshSdfThreads: number;
+  readonly #meshSdfAssetsPerStep: number;
   readonly #coverageCache = new Map<number, Promise<WebCookMaskCoverageV1>>();
   #taskTraceListener: WebCookProductTaskTraceListener | undefined;
   #nextProductOrdinal = 0;
@@ -209,6 +212,9 @@ export class WebGeometryRuntimeCooker implements WebRuntimeCooker {
     this.#meshSdfThreads = options.meshSdfThreads ?? 1;
     if (!Number.isInteger(this.#meshSdfThreads) || this.#meshSdfThreads < 1)
       throw new RangeError("meshSdfThreads must be a positive integer");
+    this.#meshSdfAssetsPerStep = options.meshSdfAssetsPerStep ?? 1;
+    if (!Number.isInteger(this.#meshSdfAssetsPerStep) || this.#meshSdfAssetsPerStep < 1)
+      throw new RangeError("meshSdfAssetsPerStep must be a positive integer");
     this.#rangeOptions = Object.freeze({
       maxBlockBytes: options.rangeBlockBytes ?? 1024 * 1024,
       maxGapBytes: options.rangeMaxGapBytes ?? 64 * 1024,
@@ -258,18 +264,24 @@ export class WebGeometryRuntimeCooker implements WebRuntimeCooker {
    * GI P2-1c mesh SDF stage of a revision this cooker produced: a separate step, so the
    * descriptor and the activation cut never wait for it. Call before the revision is released.
    * MASK coverage is cached per glTF material for this cooker's session.
+   * GI P2-2: builds `meshSdfAssetsPerStep` assets per macrotask (default 1), so a Worker keeps
+   * answering page requests while the stage runs.
    */
   async buildMeshSdf(
-    revision: WasmGeometryProductRevisionV1,
+    revision: WasmGeometryProductRevisionV1 | WebCookProductRevision,
     context: WebCookUnitContext
   ): Promise<WebCookMeshSdfResultV1> {
+    if (typeof (revision as Partial<WasmGeometryProductRevisionV1>).buildMeshSdf !== "function")
+      throw new Error("mesh SDF stage needs a revision produced by this Web cooker");
     const decodeImage =
       this.#decodeCoverageImage ?? createBrowserCoverageImageDecoderV1((range) => context.readRange(range));
-    return buildWebCookMeshSdfV1(revision, context.catalog, {
+    return buildWebCookMeshSdfV1(revision as WasmGeometryProductRevisionV1, context.catalog, {
       ...(decodeImage === undefined ? {} : { decodeImage }),
       threads: this.#meshSdfThreads,
       signal: context.signal,
-      coverageCache: this.#coverageCache
+      coverageCache: this.#coverageCache,
+      assetsPerStep: this.#meshSdfAssetsPerStep,
+      yieldStep: () => new Promise<void>((resolve) => setTimeout(resolve, 0))
     });
   }
 

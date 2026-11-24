@@ -1,4 +1,5 @@
 import type { GeometryPageReadPurpose } from "../assets/geometry-product/GeometryProductV1.js";
+import type { GeometryMeshSdfSourceV1 } from "../assets/geometry-product/GeometryMeshSdfSourceV1.js";
 import { residentGroupDirectory } from "../assets/geometry-product/GeometryControlIndex.js";
 import type { GeometryTraversalAsset } from "../assets/geometry-product/GeometryControlIndex.js";
 import {
@@ -365,6 +366,14 @@ export class VirtualGeometryResidency {
   }
   get assetReferenceBegin(): number {
     return this.#pageLocationSink?.assetReferenceBegin(this.#productTableSlot, this.#productGeneration) ?? 0;
+  }
+  /**
+   * GI P2-2: the Product's mesh SDF from its revision source, or null when the producer has
+   * none. Host data only; the GI SDF world owns every GPU copy.
+   */
+  openMeshSdf(signal?: AbortSignal): Promise<GeometryMeshSdfSourceV1 | null> {
+    const open = this.#source.openMeshSdf;
+    return open === undefined ? Promise.resolve(null) : open.call(this.#source, signal);
   }
   /** CPU source registration follows publication; GPU retirement remains fenced. */
   readonly publicationChanged = new Signal<"active" | "inactive" | "destroyed">();

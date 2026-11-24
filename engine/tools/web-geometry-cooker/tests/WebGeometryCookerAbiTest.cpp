@@ -297,6 +297,33 @@ void AssertMeshSdfStage(const std::vector<std::uint8_t>& canonical, const std::v
     std::memcpy(&doubledRecord, doubled.section.data() + doubledHeader.assetRecordOffset, sizeof doubledRecord);
     assert(doubledRecord.brixelSize == MeshSdfAssetBrixelSizeV1(2.0) && doubledHeader.brickCount > header.brickCount);
     eengine_web_geometry_cook_destroy(scaled);
+
+    // The incremental stage (one asset per step) builds the same section as the one-shot call.
+    const std::vector<std::uint8_t> three = CanonicalDomains(3u);
+    const std::uintptr_t oneShot = eengine_web_geometry_cook(
+        three.data(), three.size(), recipe.data(), recipe.size(), 8u * 1024u * 1024u);
+    const std::uintptr_t stepped = eengine_web_geometry_cook_plan(
+        three.data(), three.size(), recipe.data(), recipe.size(), 8u * 1024u * 1024u);
+    if (!oneShot || !stepped) throw std::runtime_error(LastError());
+    const WebSdf whole = BuildWebSdf(oneShot, {1.0, 0.5, 2.0}, 1u);
+    assert(eengine_web_geometry_cook_sdf_step(stepped, 1u) == 0xffffffffu);
+    const std::vector<double> threeScales = {1.0, 0.5, 2.0};
+    assert(eengine_web_geometry_cook_sdf_begin(stepped, threeScales.data(), threeScales.size(), 2u) == 1u);
+    assert(eengine_web_geometry_cook_section_size(stepped, EENGINE_WEB_COOK_SECTION_MESH_SDF, 0u) == 0u);
+    std::uint32_t steps = 0u, remaining = 0u;
+    do {
+        remaining = eengine_web_geometry_cook_sdf_step(stepped, 1u);
+        if (remaining == 0xffffffffu) throw std::runtime_error(LastError());
+        ++steps;
+    } while (remaining != 0u);
+    assert(steps == 3u);
+    assert(Section(stepped, EENGINE_WEB_COOK_SECTION_MESH_SDF) == whole.section);
+    for (std::size_t page = 0u; page < whole.pages.size(); ++page) {
+        assert(Section(stepped, EENGINE_WEB_COOK_SECTION_MESH_SDF_PAGE, std::uint32_t(page)) == whole.pages[page]);
+    }
+    assert(eengine_web_geometry_cook_sdf_step(stepped, 1u) == 0u);
+    eengine_web_geometry_cook_destroy(stepped);
+    eengine_web_geometry_cook_destroy(oneShot);
     eengine_web_geometry_cook_destroy(plan);
     eengine_web_geometry_cook_destroy(monolithic);
 }
