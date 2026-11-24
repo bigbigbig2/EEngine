@@ -21,7 +21,7 @@ verifies:
 
 ## 状态（2026-11-25）
 
-**进度**：诊断 ✅ 调研 ✅ 架构设计 ✅ 实现设计 ✅ M0 ✅ → M1-1 ✅ → M1-2 ✅ → M1-3 ✅ → M1-4 ✅ → M1-5 ✅ → M1-6 ✅（2,152 个斑块、61 个 cell；868,940 个散布放置全部精确还原；植被顶层单位 3,976 个，加普通实例共 14,872 个）→ M1-4b ✅（第 0 层不存拷贝；Pine 全量粗层 25 s，斑块存储粗层 106 万三角形，0 个无效域）→ M1-7 + M1-8 ✅（OEGPACK 7 写包 / C++ 与 TS 校验，oracle 用仓库内原型进门禁；Pine 全量 266.8 MiB，首帧 124.7 MiB 超 64 MiB 上限，按决定 (10) 不放宽、待切包）→ 切包 ✅（§3.11 物种包 + 24 个 cell 包，决定 (11)–(26)；Pine 全量物种包首帧 10.1 MiB、cell 包首帧最大 6.4 MiB，全部 ≤ 64 MiB，PartInstance 54 MiB 移出首帧；C++ 与 TS 全页 + 导入校验通过；oracle 2 正 16 反且双方拒绝信息命中目标规则；V4 cook 输出逐字节一致，4 场景 918 文件）→ **下一步：M1-9 D5 判定**（用切包后的 Pine 真实 cook 数据）。引擎运行时代码尚未改动；V5 cook 与 V4 cook 并存（V4 输出逐字节不变），V4 读取在 M2-1 一次删除。
+**进度**：诊断 ✅ 调研 ✅ 架构设计 ✅ 实现设计 ✅ M0 ✅ → M1-1 ✅ → M1-2 ✅ → M1-3 ✅ → M1-4 ✅ → M1-5 ✅ → M1-6 ✅（2,152 个斑块、61 个 cell；868,940 个散布放置全部精确还原；植被顶层单位 3,976 个，加普通实例共 14,872 个）→ M1-4b ✅（第 0 层不存拷贝；Pine 全量粗层 25 s，斑块存储粗层 106 万三角形，0 个无效域）→ M1-7 + M1-8 ✅（OEGPACK 7 写包 / C++ 与 TS 校验，oracle 用仓库内原型进门禁；Pine 全量 266.8 MiB，首帧 124.7 MiB 超 64 MiB 上限，按决定 (10) 不放宽、待切包）→ 切包 ✅（§3.11 物种包 + 24 个 cell 包，决定 (11)–(26)；Pine 全量物种包首帧 10.1 MiB、cell 包首帧最大 6.4 MiB，全部 ≤ 64 MiB，PartInstance 54 MiB 移出首帧；C++ 与 TS 全页 + 导入校验通过；oracle 2 正 16 反且双方拒绝信息命中目标规则；V4 cook 输出逐字节一致，4 场景 918 文件）→ M1-9 ✅（D5：去掉体素层，决定 (27)，`voxel-budget.mjs` 最差视角 640 万砖）。**M1 已闭合；M2 暂停，等待用户指示。**引擎运行时代码尚未改动；V5 cook 与 V4 cook 并存（V4 输出逐字节不变），V4 读取在 M2-1 一次删除。
 
 **测试清单**（2026-11-23 刷新）：`native-visibility`、`native-material-bindings` 归为 `stale:retired-module`（导入 `7e02b45a` 已删除的模块，之前只是旧的 `.test-dist` 掩盖了）；`cooked-asset-worker` 一条、`offline-catalog` 一条在全量并发下偶发，标为 flaky；46 条已经通过的条目删除。`test:node` 退出码 0。
 
@@ -116,7 +116,7 @@ verifies:
 | M2-6 | 计数器与 DevTools 范围 | 报告里能看到全部新计数 |
 | M2-闭合 | Pine 一次加载 + Zorah 回归（Zorah 先重新 cook） | 种子、遍历时间达标；Zorah 不回退 |
 
-### M3 体素（取决于 D5）
+### M3 体素（已删除：D5 去掉体素层，决定 (27)；下表仅存档）
 
 | 步骤 | 内容 | 完成标准 |
 |---|---|---|
@@ -234,10 +234,34 @@ verifies:
 - 2026-11-25 块 2e oracle（用户授权代为决定，实现设计 §3.11 已同步）：(24) CLI `validate` 加 `--import <path>`（可重复，按 PackImport 顺序传给 `ValidateOegPackV7File`）；TS 读包对齐 C++ 写包：无 Assembly 记录的包允许裸域、域 `asset` 按拼接序号且须为本包资产、斑块 PartInstance `proxyGroup` 可为 INVALID；oracle 重算哈希覆盖子表 11 页哈希与含子表 12 的包内容哈希。oracle 现为物种包 + 2 cell 包正例、7 + 9 反例。
 - 2026-11-25 oracle 加固（用户授权代为决定，实现设计 §3.11 已同步）：(25) 首帧 64 MiB 检查两侧前移到块覆盖之前；TS 导入解析先于植被节序号检查；16 个反例均断言 C++/TS 拒绝信息命中目标规则；首帧超限反例只扩 fileBytes，结构更稳。
 - 2026-11-25 块 3 Pine 全量切包（用户授权代为决定，实现设计 §3.11 已同步）：(26) 无组 cell 包允许空顶点格式表。结果：物种包首帧 10.1 MiB、cell 包首帧最大 6.4 MiB，全部 ≤ 64 MiB，物种包无需再拆（性能基线 2.15）。
+- 2026-11-25 M1-9 D5 判定（用户授权代为决定，实现设计 §3.11 决定 (27) 已同步）：**去掉体素层**。Pine 切包产物 18,459 个顶层单位、8 个视角 CPU 代理割（`validation/labs/pine-forest/voxel-budget.mjs`）：最差视角砖数 6,395,886（判据 ≤ 50 万），三角形/砖比 0.15–0.74（判据 ≥ 4），两条都不满足。影响：M3 删除；体素标志恒 0，格式不升级；τ 往近推由 M4 标定；苔藓/蕨类/pine_cover 中距离在部件根误差到 1 像素处溶解进地面层（M5）。性能省掉体素光栅（代理最差约 9 ms+），画质中距离苔藓体积感变弱，由地面层与替身承接。代理未做遮挡与真实 SSE（需 GPU），砖数为上界。
+
+## M1 闭合核对（2026-11-25）
+
+| 步 | 完成标准 | 证据 |
+| --- | --- | --- |
+| M1-1 | V5 结构契约往返 | 51d826ea；VegetationFormatV5Test、契约测试在 test-node 门禁内 |
+| M1-2 | Pine 17 装配、1,824 株，放置逐位还原 | 51d826ea；assembly-manifest 校验 |
+| M1-3 | IoU ≥ 0.97，6 个 MASK 材质可降 | 3185cf56；性能基线 2.9 |
+| M1-4 | 单根 cluster、互斥不变量 oracle | 2fdc69bd；装配报告 rootClusters=1、invalidDomains 0 |
+| M1-5 | 无裂缝、几何字节降 20–30% | f4b91811；PositionQuantizationTest；plantScale 隔离见基线 2.15（8d638781） |
+| M1-6 | 斑块放置逐位一致、PlantRecord/CellRecord 解析 | 1bf1b45d；868,940 个放置精确还原 |
+| M1-4b | 不变量 oracle、全量字节与时间进基线 | ee7e9d8e；基线 2.13（25 s） |
+| M1-7 + M1-8 | 首帧范围 oracle、Pine 产出 OEGPACK 7 | b75f54d8…255f830e；切包 5619d1f5…22c0ff59，首帧 10.1 / 6.4 MiB ≤ 64 MiB，oracle 2 正 16 反 |
+| M1-9 | 按规则做出 D5 决定 | 决定 (27)，`validation/labs/pine-forest/voxel-budget.mjs`，本次提交 |
+
+## 遗留 / 待办（M1 收尾登记）
+
+- 未入库脚本：`.local/pine-vegetation/stage-a-m19/measure.mjs`（与 OEGPACK 7 oracle 重复，理由见基线 2.15）。
+- `.local` 产物：`pine-vegetation/layout-v3`（cells.mjs 输出）、`stage-a-m19`（现行 job + 装配报告）、`pack-v7-cells`（切包产物，layout-v3）、`scale1`（plantScale 隔离）；均可由入库工具重建，不入库。
+- 首帧超限反例：oracle 用合成小包覆盖「首帧 > 上限即拒」规则，未用真实 64 MiB 级包（成本过高）；M6 流式时补真实规模测试。
+- test-node 波动：`offline-catalog.test.mjs` 的 shared nodes / meshopt 用例在 env:native-cooker-temp 类（cooker 临时文件争用），已在已知清单，与植被无关。
+- `playground.glb` cook 报 bad allocation：独立老问题，与植被无关，另开问题处理。
+- D5 代理局限：无遮挡、无真实 SSE；M4 闭合时用 GPU 计数复核中距离三角形量。
 
 ## 待验证问题
 
-1. D5：体素层是否保留，M1-9 判定。
+1. ~~D5：体素层是否保留~~ → 去掉（决定 (27)）。
 2. 网格深度的误差（0.12R 薄壳内）对 SSR、AO、接触阴影的影响。
 3. VSM 替身阴影只画深度网格后，树冠内部多层透光的亮度损失。
 4. 本引擎上几何化对卡片的实际加速比（增长倍数已测，见性能基线 2.9；加速比在 M2 闭合测）。
