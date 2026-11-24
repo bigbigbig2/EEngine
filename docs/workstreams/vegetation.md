@@ -19,9 +19,9 @@ verifies:
 
 接手先读本页的「状态」和「执行守则」。为什么这么做见[架构设计](../design/eengine-vegetation-architecture-2026-11.md)，具体改哪些模块、字节布局和接口见[实现设计](../design/eengine-vegetation-implementation-2026-11.md)，逐步过程记在[施工日志](vegetation-log.md)，实测数字只记在[性能基线](../performance/README.md)，测试节奏以 [VALIDATION](../VALIDATION.md) 为准。
 
-## 状态（2026-11-24）
+## 状态（2026-11-25）
 
-**进度**：诊断 ✅ 调研 ✅ 架构设计 ✅ 实现设计 ✅ M0 ✅ → M1-1 ✅ → M1-2 ✅ → M1-3 ✅ → M1-4 ✅ → M1-5 ✅ → M1-6 ✅（2,152 个斑块、61 个 cell；868,940 个散布放置全部精确还原；植被顶层单位 3,976 个，加普通实例共 14,872 个）→ M1-4b ✅（第 0 层不存拷贝；Pine 全量粗层 25 s，斑块存储粗层 106 万三角形，0 个无效域）→ M1-7 + M1-8 ✅（OEGPACK 7 写包 / C++ 与 TS 校验，oracle 用仓库内原型进门禁；Pine 全量 266.8 MiB，首帧 124.7 MiB 超 64 MiB 上限，按决定 (10) 不放宽、待切包）→ **下一步：M1-9**（先按决定 (10) 切 cell 包使首帧 ≤ 64 MiB，再做 D5 判定）。引擎运行时代码尚未改动；V5 cook 与 V4 cook 并存（V4 输出逐字节不变），V4 读取在 M2-1 一次删除。
+**进度**：诊断 ✅ 调研 ✅ 架构设计 ✅ 实现设计 ✅ M0 ✅ → M1-1 ✅ → M1-2 ✅ → M1-3 ✅ → M1-4 ✅ → M1-5 ✅ → M1-6 ✅（2,152 个斑块、61 个 cell；868,940 个散布放置全部精确还原；植被顶层单位 3,976 个，加普通实例共 14,872 个）→ M1-4b ✅（第 0 层不存拷贝；Pine 全量粗层 25 s，斑块存储粗层 106 万三角形，0 个无效域）→ M1-7 + M1-8 ✅（OEGPACK 7 写包 / C++ 与 TS 校验，oracle 用仓库内原型进门禁；Pine 全量 266.8 MiB，首帧 124.7 MiB 超 64 MiB 上限，按决定 (10) 不放宽、待切包）→ 切包 ✅（§3.11 物种包 + 24 个 cell 包，决定 (11)–(26)；Pine 全量物种包首帧 10.1 MiB、cell 包首帧最大 6.4 MiB，全部 ≤ 64 MiB，PartInstance 54 MiB 移出首帧；C++ 与 TS 全页 + 导入校验通过；oracle 2 正 16 反且双方拒绝信息命中目标规则；V4 cook 输出逐字节一致，4 场景 918 文件）→ **下一步：M1-9 D5 判定**（用切包后的 Pine 真实 cook 数据）。引擎运行时代码尚未改动；V5 cook 与 V4 cook 并存（V4 输出逐字节不变），V4 读取在 M2-1 一次删除。
 
 **测试清单**（2026-11-23 刷新）：`native-visibility`、`native-material-bindings` 归为 `stale:retired-module`（导入 `7e02b45a` 已删除的模块，之前只是旧的 `.test-dist` 掩盖了）；`cooked-asset-worker` 一条、`offline-catalog` 一条在全量并发下偶发，标为 flaky；46 条已经通过的条目删除。`test:node` 退出码 0。
 
