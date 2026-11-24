@@ -15,7 +15,7 @@ import {
 import {
   NATIVE_TEMPORAL_SEED_CLASSIFY_WGSL,
   nativeTemporalSeedWgsl
-} from "../../shaders/native_temporal_seed.js";
+} from "../../shaders/native/native_temporal_seed.js";
 import { resolveTextureView } from "../RenderTargetViews.js";
 import type { ResourceAccounting, ResourceHandle } from "../../gpu/ResourceAccounting.js";
 

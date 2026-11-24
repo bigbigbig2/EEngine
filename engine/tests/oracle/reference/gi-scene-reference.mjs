@@ -9,7 +9,7 @@ import { Color } from "../../../.test-dist/core/Color.js";
 import { TextureImage, Texture } from "../../../.test-dist/texture/Texture.js";
 import { GI_WORLD_STORE_ABI as STORE } from "../../../.test-dist/render/gi/GiV3Abi.js";
 import { giRingCoord } from "../../../.test-dist/render/gi/GiWorldResidencyPlan.js";
-import { GI_SCREEN_RAY_CLASS } from "../../../.test-dist/shaders/gi_screen.js";
+import { GI_SCREEN_RAY_CLASS } from "../../../.test-dist/shaders/gi/gi_screen.js";
 import { readWords } from "./gi-world-synthetic.mjs";
 
 export const luminance = (c) => 0.2126 * c[0] + 0.7152 * c[1] + 0.0722 * c[2];

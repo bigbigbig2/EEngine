@@ -11,13 +11,13 @@ globalThis.GPUTextureUsage = {
   RENDER_ATTACHMENT: 16
 };
 const { NativeSurface } = await import("../../.test-dist/render/surface/NativeSurface.js");
-const { nativeSurfaceDescriptor } = await import("../../.test-dist/shaders/native_surface.js");
-const { nativeGeometryInputsWgsl } = await import("../../.test-dist/shaders/native_geometry_inputs.js");
+const { nativeSurfaceDescriptor } = await import("../../.test-dist/shaders/native/native_surface.js");
+const { nativeGeometryInputsWgsl } = await import("../../.test-dist/shaders/native/native_geometry_inputs.js");
 const { AppearanceGraphBuilder } = await import("../../.test-dist/material/AppearanceGraph.js");
 const { snapshotAppearanceTexture } = await import("../../.test-dist/material/AppearanceGraph.js");
 const { Texture } = await import("../../.test-dist/texture/Texture.js");
 const { compileAppearanceGraph } = await import("../../.test-dist/material/AppearanceGraphCompiler.js");
-const { lowerNativeMaterial } = await import("../../.test-dist/shaders/native_material.js");
+const { lowerNativeMaterial } = await import("../../.test-dist/shaders/native/native_material.js");
 const { AppearanceProgramRegistry } = await import("../../.test-dist/gpu/AppearanceProgramRegistry.js");
 const { GpuNativeMaterialPublication } = await import("../../.test-dist/gpu/GpuNativeMaterialPublication.js");
 const { FrameGraph } = await import("../../.test-dist/framegraph/FrameGraph.js");

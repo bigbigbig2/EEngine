@@ -1,6 +1,6 @@
 // Frozen test-only production baseline at ca994897; never imported by engine/src.
 import { VSM_MAX_CLIP_LEVELS } from "/engine/.test-dist/gpu/GpuVsmProjectionAbi.js";
-import { VSM_PAGE_TABLE_WGSL } from "/engine/.test-dist/shaders/vsm_page_table.js";
+import { VSM_PAGE_TABLE_WGSL } from "/engine/.test-dist/shaders/vsm/vsm_page_table.js";
 /** Adapt Timberdoodle find_free_pages/allocate_pages free-first, unvisited-next
  * queues to ordered 32-bit records and unique writers. Local policies add
  * coarse partitions, cold ordering, admission and complete dirty-page budgets.

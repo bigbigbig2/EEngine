@@ -1,6 +1,6 @@
 import { decodeFloat16, encodeFloat16 } from "../../.test-dist/core/Float16.js";
 import { XeGtaoMainPass } from "../../.test-dist/render/ao/XeGtaoMainPass.js";
-import { xeGtaoFilterWgsl } from "../../.test-dist/shaders/xegtao_filter.js";
+import { xeGtaoFilterWgsl } from "../../.test-dist/shaders/xegtao/xegtao_filter.js";
 import { AO_PROFILES } from "../../.test-dist/render/ao/AmbientOcclusionSettings.js";
 import { packXeGtaoPreparation } from "../../.test-dist/render/ao/XeGtaoPreparationAbi.js";
 import { buildXeGtaoHilbertLut } from "../../.test-dist/render/ao/XeGtaoNoise.js";
@@ -8,7 +8,7 @@ import {
   XE_GTAO_PREFILTER_2_WGSL,
   XE_GTAO_PREFILTER_4_WGSL,
   XE_GTAO_PREFILTER_REDUCE_WGSL
-} from "../../.test-dist/shaders/xegtao_preparation.js";
+} from "../../.test-dist/shaders/xegtao/xegtao_preparation.js";
 import {
   sourceMain,
   byteDifference,

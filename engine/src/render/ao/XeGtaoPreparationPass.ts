@@ -10,7 +10,7 @@ import {
   XE_GTAO_PREFILTER_2_WGSL,
   XE_GTAO_PREFILTER_4_WGSL,
   XE_GTAO_PREFILTER_REDUCE_WGSL
-} from "../../shaders/xegtao_preparation.js";
+} from "../../shaders/xegtao/xegtao_preparation.js";
 
 export interface XeGtaoPreparationFrame {
   readonly camera: GPUCameraState;

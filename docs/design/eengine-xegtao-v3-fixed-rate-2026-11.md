@@ -4,12 +4,12 @@ state: current
 verifies:
   files:
     - engine/src/render/ao/AmbientOcclusionSettings.ts
-    - engine/src/shaders/xegtao_main.ts
-    - engine/src/shaders/xegtao_filter.ts
-    - engine/src/shaders/xegtao_temporal.ts
+    - engine/src/shaders/xegtao/xegtao_main.ts
+    - engine/src/shaders/xegtao/xegtao_filter.ts
+    - engine/src/shaders/xegtao/xegtao_temporal.ts
     - engine/src/render/ViewRenderState.ts
     - engine/src/render/program/FrameProgram.ts
-    - engine/src/shaders/native_surface.ts
+    - engine/src/shaders/native/native_surface.ts
 ---
 # XeGTAO V3.1：固定工作率的空间估计与独立 AO 重建
 

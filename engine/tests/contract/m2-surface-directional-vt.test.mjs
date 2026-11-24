@@ -3,12 +3,12 @@ import test from "node:test";
 import "../webgpu-test-globals.mjs";
 import { FrameProgramCache } from "../../.test-dist/render/program/FrameProgram.js";
 import { opaqueDirectionalLightWgsl } from "../../.test-dist/shaders/opaque_directional_light.js";
-import { vsmSamplingWgsl } from "../../.test-dist/shaders/vsm_sampling.js";
+import { vsmSamplingWgsl } from "../../.test-dist/shaders/vsm/vsm_sampling.js";
 import {
   nativeSurfaceDescriptor,
   nativeSurfaceMaterialGraph,
   nativeSurfaceWgsl
-} from "../../.test-dist/shaders/native_surface.js";
+} from "../../.test-dist/shaders/native/native_surface.js";
 import { sssrReceiverWriteWgsl } from "../../.test-dist/render/reflections/SssrAbi.js";
 import { VT_MIP_WORDS, VT_MAX_MIP_LEVELS } from "../../.test-dist/gpu/VirtualTextureAbi.js";
 import { createNativeMaterialBindings } from "../../.test-dist/gpu/NativeMaterialBindings.js";
@@ -24,7 +24,7 @@ import {
 import { compileAppearanceGraph } from "../../.test-dist/material/AppearanceGraphCompiler.js";
 import { compileCanonicalMaterial } from "../../.test-dist/material/CanonicalMaterial.js";
 import { StandardMaterial } from "../../.test-dist/material/StandardMaterial.js";
-import { lowerNativeMaterial } from "../../.test-dist/shaders/native_material.js";
+import { lowerNativeMaterial } from "../../.test-dist/shaders/native/native_material.js";
 import { authoredTexture, releaseFixtureTexture } from "../oracle/texture-fixture.mjs";
 
 test("U1: opaque-directional uses rgba16float single-write, uniform 8x8 plane broadcast and Unlit early-out", () => {

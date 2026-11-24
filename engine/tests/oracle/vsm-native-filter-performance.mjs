@@ -1,6 +1,6 @@
 import { NativeSurface } from "../../.test-dist/render/surface/NativeSurface.js";
 import { GpuNativeMaterialPublication } from "../../.test-dist/gpu/GpuNativeMaterialPublication.js";
-import { vsmSamplingWgsl } from "../../.test-dist/shaders/vsm_sampling.js";
+import { vsmSamplingWgsl } from "../../.test-dist/shaders/vsm/vsm_sampling.js";
 import { VSM_FILTER_MODES } from "../../.test-dist/gpu/GpuVsmFilterAbi.js";
 import { VSM_CONTROL_WORD } from "../../.test-dist/gpu/GpuVsmProjectionAbi.js";
 const check = (value, message) => {

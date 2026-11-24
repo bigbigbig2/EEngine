@@ -5,7 +5,7 @@ import type { FrameGraph } from "../../framegraph/FrameGraph.js";
 import type { ResourceId } from "../../framegraph/ResourceHandle.js";
 import { GPUCommandContext } from "../../framegraph/GPUCommandContext.js";
 import { resolveTextureView } from "../RenderTargetViews.js";
-import { xeGtaoMainWgsl } from "../../shaders/xegtao_main.js";
+import { xeGtaoMainWgsl } from "../../shaders/xegtao/xegtao_main.js";
 import type { XeGtaoPreparedFields } from "./XeGtaoPreparationPass.js";
 import { buildXeGtaoHilbertLut } from "./XeGtaoNoise.js";
 import { AO_MODES, AO_PROFILES, type AmbientOcclusionMode } from "./AmbientOcclusionSettings.js";

@@ -1,6 +1,6 @@
 // Frozen S3/reference at 9f305c4128b0355614ececbe2be890582d6e8f2d.
 // Test only; preserve numeric and quality reference independently of production cutover.
-import { nativeMaterialParameters } from "../../../../.test-dist/shaders/native_material.js";
+import { nativeMaterialParameters } from "../../../../.test-dist/shaders/native/native_material.js";
 import { AppearanceProgramRegistry } from "../../../../.test-dist/gpu/AppearanceProgramRegistry.js";
 import { nativeMaterialRevision } from "../../../../.test-dist/gpu/NativeMaterialBindings.js";
 import { FINAL_PIXEL_DIRECTORY_WORDS } from "../../../../.test-dist/gpu/FinalPixelAbi.js";

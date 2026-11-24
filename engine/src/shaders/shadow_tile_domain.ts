@@ -1,5 +1,5 @@
 import { VSM_MAX_CLIP_LEVELS, VSM_SHADOW_DOMAIN_HEADER_BYTES } from "../gpu/GpuVsmProjectionAbi.js";
-import { VSM_PAGE_TABLE_WGSL } from "./vsm_page_table.js";
+import { VSM_PAGE_TABLE_WGSL } from "./vsm/vsm_page_table.js";
 import { VSM_PAGE_WORK_WGSL } from "../gpu/GpuVsmAdmissionAbi.js";
 
 // Fine 64^2 -> 1^2 pyramid (172 words), coarse 4^2 -> 1^2 (one word).

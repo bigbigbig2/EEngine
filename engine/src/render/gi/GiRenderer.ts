@@ -1,6 +1,6 @@
 import type { GPUCommandContext } from "../../framegraph/GPUCommandContext.js";
-import { GI_SCREEN_STAGES } from "../../shaders/gi_screen.js";
-import { GI_WORLD_LIGHTING_STAGES } from "../../shaders/gi_world_lighting.js";
+import { GI_SCREEN_STAGES } from "../../shaders/gi/gi_screen.js";
+import { GI_WORLD_LIGHTING_STAGES } from "../../shaders/gi/gi_world_lighting.js";
 import type { GraphicsContext } from "../../gpu/GraphicsContext.js";
 import type { GpuRenderWorldRuntime } from "../../gpu/GpuRenderWorld.js";
 import type { GPULightCollection } from "../../gpu/LightDatabase.js";

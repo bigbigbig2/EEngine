@@ -8,7 +8,7 @@
 // coarser and flagged; leaving the coarsest window is a miss.
 import { giV3Settings } from "../../.test-dist/render/gi/GiV3Settings.js";
 import { GI_WORLD_STORE_ABI as STORE, encodeGiWorldParams } from "../../.test-dist/render/gi/GiV3Abi.js";
-import { giWorldTraceBatchWgsl } from "../../.test-dist/shaders/gi_trace.js";
+import { giWorldTraceBatchWgsl } from "../../.test-dist/shaders/gi/gi_trace.js";
 import { giRingIndex } from "../../.test-dist/render/gi/GiWorldResidencyPlan.js";
 import { fieldIndex, syntheticClipmap } from "./reference/gi-world-synthetic.mjs";
 

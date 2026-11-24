@@ -5,9 +5,9 @@ import { AppearanceProgramRegistry } from "../../.test-dist/gpu/AppearanceProgra
 import { PipelineCompilationQueue } from "../../.test-dist/gpu/PipelineCompilationQueue.js";
 import { AppearanceGraphBuilder } from "../../.test-dist/material/AppearanceGraph.js";
 import { compileAppearanceGraph } from "../../.test-dist/material/AppearanceGraphCompiler.js";
-import { lowerNativeMaterial } from "../../.test-dist/shaders/native_material.js";
-import { nativeSurfaceMaterialGraph } from "../../.test-dist/shaders/native_surface.js";
-import { nativeTransparencyDescriptor } from "../../.test-dist/shaders/native_transparency.js";
+import { lowerNativeMaterial } from "../../.test-dist/shaders/native/native_material.js";
+import { nativeSurfaceMaterialGraph } from "../../.test-dist/shaders/native/native_surface.js";
+import { nativeTransparencyDescriptor } from "../../.test-dist/shaders/native/native_transparency.js";
 import { GpuNativeMaterialPublication } from "../../.test-dist/gpu/GpuNativeMaterialPublication.js";
 import { transparentActivationSource } from "../../.test-dist/gpu/GpuModelResidency.js";
 import { buildFrameProgram } from "../../.test-dist/render/program/FrameProgram.js";

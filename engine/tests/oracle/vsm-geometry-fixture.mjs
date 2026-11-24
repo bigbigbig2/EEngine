@@ -5,14 +5,14 @@ import {
   vsmGeometryProfile,
   prepareVsmGeometryProfile
 } from "../../.test-dist/render/vsm/VsmGeometryRaster.js";
-import { VSM_ATLAS_PAGE_CLEAR_WGSL } from "../../.test-dist/shaders/vsm_atlas_raster.js";
+import { VSM_ATLAS_PAGE_CLEAR_WGSL } from "../../.test-dist/shaders/vsm/vsm_atlas_raster.js";
 import { ShadowMeshletBounds } from "../../.test-dist/render/ShadowMeshletBounds.js";
 import { GPU_FRAME_INSTANCE_STRIDE, GPU_FRAME_INSTANCE_OFFSETS } from "../../.test-dist/gpu/GpuFrameInstanceAbi.js";
 import { RESIDENT_CLUSTER_WORDS } from "../../.test-dist/gpu/ResidentClusterAbi.js";
 import { VIEW_GEOMETRY_CONTROL_BYTES } from "../../.test-dist/gpu/ViewGeometryAbi.js";
 import { AppearanceGraphBuilder } from "../../.test-dist/material/AppearanceGraph.js";
 import { compileAppearanceGraph } from "../../.test-dist/material/AppearanceGraphCompiler.js";
-import { lowerNativeMaterial } from "../../.test-dist/shaders/native_material.js";
+import { lowerNativeMaterial } from "../../.test-dist/shaders/native/native_material.js";
 import {
   VSM_PROJECTION_CONSTANT_BYTES,
   VSM_DIMENSIONS_WORD,

@@ -70,7 +70,7 @@ verifies:
 ## 待验证问题
 
 - 4 个 GPU oracle 在 HEAD 上同样失败：`m2-surface-directional-vt`、`native-surface-production`、`native-surface-frontend-production` 报 `unresolved call target 'native_gi_reactive'`（`native_surface.ts` 在某个 profile 下生成了调用却没有生成函数，来自 GI W6 的提交），`asset-release-vt-gi` 报 `Release metadata status/encoding mismatch`（fixture / 环境）。修好之前，新的并发断言没有实跑。
-- `test:node` 台账外的 3 项失败与本工作线无关：`geometry-product-workload`、`native-material-bindings`、`native-visibility` 导入了源码里已经不存在的导出或模块（`geometryProductMeshletWorkCapacity`、`createNativeDiffuseBindings`、`shaders/native_visibility`），属于测试过时，需要按 AGENTS 迁移或删除。另有 47 条台账项在本机通过，台账需要按本机复核。
+- `test:node` 台账外的 3 项失败与本工作线无关：`geometry-product-workload`、`native-material-bindings`、`native-visibility` 导入了源码里已经不存在的导出或模块（`geometryProductMeshletWorkCapacity`、`createNativeDiffuseBindings`、`shaders/native/native_visibility`），属于测试过时，需要按 AGENTS 迁移或删除。另有 47 条台账项在本机通过，台账需要按本机复核。
 - 低核数 CPU 上 [4, 8] 的并发是否合适，需要一台非本机设备的数据。
 - Chrome 在本机用 DXC 还是 FXC 未确认；展开规模与编译时间的关系在另一种编译器上是否相同未测。
 - 编译期间多出的 2 次 50–110 ms 帧间隔是否稳定复现（两次加载各 3 次），来源未拆分。

@@ -16,11 +16,11 @@ const { planFinalPixelLightingDirectory, packNativeTemporalSeedView, FINAL_PIXEL
 );
 const { NativeTemporalSeed } = await import("../../.test-dist/render/temporal/NativeTemporalSeed.js");
 const { nativeSurfaceBindingGroups, nativeSurfacePublicationDescriptors } = await import(
-  "../../.test-dist/shaders/native_surface.js"
+  "../../.test-dist/shaders/native/native_surface.js"
 );
 const { AppearanceGraphBuilder } = await import("../../.test-dist/material/AppearanceGraph.js");
 const { compileAppearanceGraph } = await import("../../.test-dist/material/AppearanceGraphCompiler.js");
-const { lowerNativeMaterial } = await import("../../.test-dist/shaders/native_material.js");
+const { lowerNativeMaterial } = await import("../../.test-dist/shaders/native/native_material.js");
 const identity = [1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1];
 const limits = {
   minStorageBufferOffsetAlignment: 256,

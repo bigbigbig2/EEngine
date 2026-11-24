@@ -21,10 +21,10 @@ import {
   packVsmSamplingConstants
 } from "../../.test-dist/render/vsm/VsmReceiverDemandPass.js";
 import { planVsmGeometryChunks } from "../../.test-dist/gpu/GpuVsmGeometryAbi.js";
-import { VSM_PAGE_TABLE_WGSL } from "../../.test-dist/shaders/vsm_page_table.js";
-import { VSM_RECEIVER_DEMAND_WGSL } from "../../.test-dist/shaders/vsm_receiver_demand.js";
-import { VSM_SAMPLING_WGSL } from "../../.test-dist/shaders/vsm_sampling.js";
-import { VSM_SAMPLING_PUBLICATION_WGSL } from "../../.test-dist/shaders/vsm_sampling_publication.js";
+import { VSM_PAGE_TABLE_WGSL } from "../../.test-dist/shaders/vsm/vsm_page_table.js";
+import { VSM_RECEIVER_DEMAND_WGSL } from "../../.test-dist/shaders/vsm/vsm_receiver_demand.js";
+import { VSM_SAMPLING_WGSL } from "../../.test-dist/shaders/vsm/vsm_sampling.js";
+import { VSM_SAMPLING_PUBLICATION_WGSL } from "../../.test-dist/shaders/vsm/vsm_sampling_publication.js";
 
 globalThis.GPUBufferUsage = { STORAGE: 1, COPY_DST: 2, INDIRECT: 4, UNIFORM: 8 };
 globalThis.GPUTextureUsage = { RENDER_ATTACHMENT: 1, TEXTURE_BINDING: 2 };

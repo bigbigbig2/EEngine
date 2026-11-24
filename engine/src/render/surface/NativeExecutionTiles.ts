@@ -4,7 +4,7 @@ import { createNativeTextureView } from "../../gpu/GPUTextureDescriptors.js";
 import type { GraphicsContext } from "../../gpu/GraphicsContext.js";
 import type { GpuNativeMaterialPublication } from "../../gpu/GpuNativeMaterialPublication.js";
 import { VIEW_GEOMETRY_CONTROL_OFFSETS } from "../../gpu/ViewGeometryAbi.js";
-import { NATIVE_TEMPORAL_BACKGROUND_WGSL } from "../../shaders/native_temporal_seed.js";
+import { NATIVE_TEMPORAL_BACKGROUND_WGSL } from "../../shaders/native/native_temporal_seed.js";
 import { NativeExecutionBins, type NativeExecutionBinsBindings } from "./NativeExecutionBins.js";
 
 export interface NativeExecutionTileFrame {

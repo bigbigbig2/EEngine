@@ -9,7 +9,7 @@ import {
   GI_WORLD_LIGHTING_STAGES,
   giWorldLightingWgsl,
   type GiWorldLightingStage
-} from "../../shaders/gi_world_lighting.js";
+} from "../../shaders/gi/gi_world_lighting.js";
 import { GiGpuOwner } from "./GiGpuOwner.js";
 import { beginNativeComputePass } from "../../devtools/NativeScopes.js";
 import type { GiSdfClipmap } from "./GiSdfClipmap.js";

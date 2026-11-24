@@ -42,7 +42,7 @@ const POSES = {
   gallery: { position: [6, 5.4, 3.6], target: [-8, 4.8, 3.6] }
 };
 const RAYS = 36;
-// GI_SCREEN_RAY_CLASS (engine/src/shaders/gi_screen.ts, P1). This Node script reads
+// GI_SCREEN_RAY_CLASS (engine/src/shaders/gi/gi_screen.ts, P1). This Node script reads
 // page captures and cannot import the TypeScript source; keep the two in step.
 // 2 / 3 (the voxel fallback of a rejected screen hit) were retired in P1.
 const CLASS = {

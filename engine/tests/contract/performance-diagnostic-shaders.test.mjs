@@ -3,16 +3,16 @@ import test from "node:test";
 import "../webgpu-test-globals.mjs";
 import { AppearanceGraphBuilder } from "../../.test-dist/material/AppearanceGraph.js";
 import { compileAppearanceGraph } from "../../.test-dist/material/AppearanceGraphCompiler.js";
-import { lowerNativeMaterial } from "../../.test-dist/shaders/native_material.js";
-import { nativeSurfaceWgsl, nativeSurfaceVtProbeWgsl } from "../../.test-dist/shaders/native_surface.js";
+import { lowerNativeMaterial } from "../../.test-dist/shaders/native/native_material.js";
+import { nativeSurfaceWgsl, nativeSurfaceVtProbeWgsl } from "../../.test-dist/shaders/native/native_surface.js";
 import { virtualTextureSampleWgsl } from "../../.test-dist/shaders/virtual_texture.js";
-import { nativeExecutionClassifyWgsl } from "../../.test-dist/shaders/native_execution_bins.js";
+import { nativeExecutionClassifyWgsl } from "../../.test-dist/shaders/native/native_execution_bins.js";
 import { vsmShadowResolveWgsl } from "../oracle/reference/s3/vsm_shadow_resolve.mjs";
 import {
   VSM_RECEIVER_DEMAND_WGSL,
   VSM_RECEIVER_AGGREGATION_WGSL,
   vsmReceiverDemandDiagnosticWgsl,
-} from "../../.test-dist/shaders/vsm_receiver_demand.js";
+} from "../../.test-dist/shaders/vsm/vsm_receiver_demand.js";
 
 test("Native diagnostic specializations retain winner predicates and G is the sole default", () => {
   const graph = new AppearanceGraphBuilder();

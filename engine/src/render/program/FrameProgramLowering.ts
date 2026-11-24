@@ -14,7 +14,7 @@ import {
 } from "../reflections/SssrDebug.js";
 import { VSM_FILTER_NOISE_PHASES } from "../../gpu/GpuVsmFilterAbi.js";
 import { nativeWinnerGeometry } from "../ResidentWinnerGeometry.js";
-import { nativeSurfacePhysicalSunEntries } from "../../shaders/native_surface_lighting.js";
+import { nativeSurfacePhysicalSunEntries } from "../../shaders/native/native_surface_lighting.js";
 import { FrameGraph, FrameGraphBindingLayout, type CompiledFrameGraph } from "../../framegraph/FrameGraph.js";
 import type { ResourceId } from "../../framegraph/ResourceHandle.js";
 import { GPUCommandContext } from "../../framegraph/GPUCommandContext.js";

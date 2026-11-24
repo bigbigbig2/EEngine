@@ -2,10 +2,10 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import "../webgpu-test-globals.mjs";
 import { FrameProgramCache } from "../../.test-dist/render/program/FrameProgram.js";
-import { nativeSurfacePublicationDescriptors } from "../../.test-dist/shaders/native_surface.js";
+import { nativeSurfacePublicationDescriptors } from "../../.test-dist/shaders/native/native_surface.js";
 import { AppearanceGraphBuilder } from "../../.test-dist/material/AppearanceGraph.js";
 import { compileAppearanceGraph } from "../../.test-dist/material/AppearanceGraphCompiler.js";
-import { lowerNativeMaterial } from "../../.test-dist/shaders/native_material.js";
+import { lowerNativeMaterial } from "../../.test-dist/shaders/native/native_material.js";
 import { FinalPixelLightingPublication } from "../../.test-dist/render/lighting/FinalPixelLightingPublication.js";
 
 globalThis.GPUBufferUsage ??= { COPY_SRC: 4, COPY_DST: 8, UNIFORM: 64, STORAGE: 128 };

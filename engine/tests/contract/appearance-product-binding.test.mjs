@@ -19,7 +19,7 @@ import {
   writeAppearanceAssetPackage,
   openAppearanceAssetPackage,
 } from "../../.test-dist/assets/AppearanceAssetPackage.js";
-import { lowerNativeMaterial } from "../../.test-dist/shaders/native_material.js";
+import { lowerNativeMaterial } from "../../.test-dist/shaders/native/native_material.js";
 import { Texture } from "../../.test-dist/texture/Texture.js";
 
 const options = (extra = {}) => ({

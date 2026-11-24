@@ -10,7 +10,7 @@ import type { GPUCommandContext } from "../../framegraph/GPUCommandContext.js";
 import type { VsmGenerationState } from "./VsmGeneration.js";
 import type { VsmResources } from "./VsmResources.js";
 import type { ResourceId } from "../../framegraph/ResourceHandle.js";
-import { VSM_INVALIDATION_WGSL } from "../../shaders/vsm_invalidation.js";
+import { VSM_INVALIDATION_WGSL } from "../../shaders/vsm/vsm_invalidation.js";
 import { packVsmProjection, type VsmDirectionalFrameConstants } from "./VsmProjection.js";
 
 /**

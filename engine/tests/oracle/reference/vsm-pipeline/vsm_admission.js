@@ -1,6 +1,6 @@
 // Frozen test-only production baseline at ca994897; never imported by engine/src.
 import { VSM_MAX_CLIP_LEVELS } from "/engine/.test-dist/gpu/GpuVsmProjectionAbi.js";
-import { VSM_PAGE_TABLE_WGSL } from "/engine/.test-dist/shaders/vsm_page_table.js";
+import { VSM_PAGE_TABLE_WGSL } from "/engine/.test-dist/shaders/vsm/vsm_page_table.js";
 import { VSM_ADMISSION_ABI } from "/engine/.test-dist/gpu/GpuVsmAdmissionAbi.js";
 /** Local screen-benefit admission, not a donor allocator port. Raw demand is
  * immutable. Log2 score tiers bound ranking cost; page-key order breaks ties. */

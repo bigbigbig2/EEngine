@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
-import { NATIVE_ENVIRONMENT_SAMPLE_WGSL } from "../../.test-dist/shaders/native_environment_sample.js";
-import { ENVIRONMENT_BRDF_WGSL } from "../../.test-dist/shaders/native_environment_brdf.js";
+import { NATIVE_ENVIRONMENT_SAMPLE_WGSL } from "../../.test-dist/shaders/native/native_environment_sample.js";
+import { ENVIRONMENT_BRDF_WGSL } from "../../.test-dist/shaders/native/native_environment_brdf.js";
 import { PHYSICAL_SKY_DFG_WGSL } from "../../.test-dist/shaders/physical_sky_ibl.js";
 import { floatToHalf } from "../../.test-dist/loaders/float16.js";
 import { MANUAL_OCT_WGSL, MANUAL_DFG_WGSL } from "./fixtures/ibl-manual-reference.mjs";

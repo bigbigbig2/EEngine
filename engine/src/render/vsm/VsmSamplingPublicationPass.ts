@@ -6,7 +6,7 @@ import type { FrameGraph } from "../../framegraph/FrameGraph.js";
 import type { ResourceId } from "../../framegraph/ResourceHandle.js";
 import type { GPUCommandContext } from "../../framegraph/GPUCommandContext.js";
 import { GpuBindGroupCache } from "../../gpu/GpuBindGroupResourceCache.js";
-import { VSM_SAMPLING_PUBLICATION_WGSL } from "../../shaders/vsm_sampling_publication.js";
+import { VSM_SAMPLING_PUBLICATION_WGSL } from "../../shaders/vsm/vsm_sampling_publication.js";
 import { vsmMipStorageAxis } from "./VsmPageState.js";
 
 export const VSM_SAMPLING_DESCRIPTOR_BYTES = 16;

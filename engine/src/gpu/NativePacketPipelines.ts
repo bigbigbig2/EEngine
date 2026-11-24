@@ -3,7 +3,7 @@ import type { GpuNativeMaterialPublication } from "./GpuNativeMaterialPublicatio
 import {
   nativePacketVisibilityShader,
   type NativePacketVisibilityShader
-} from "../shaders/native_packet_visibility.js";
+} from "../shaders/native/native_packet_visibility.js";
 
 export function nativePacketPipelineDescriptor(shader: NativePacketVisibilityShader, cullMode: GPUCullMode) {
   const module = { code: shader.source };

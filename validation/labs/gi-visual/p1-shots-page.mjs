@@ -8,7 +8,7 @@
 //   sky     rays that left the world (environmentMiss)
 // Count share and energy share (luminance of the stored ray radiance) are both kept.
 // Grouping is by class name, so the same module reads code before and after P1.
-import { GI_SCREEN_RAY_CLASS } from "../../../engine/src/shaders/gi_screen.ts";
+import { GI_SCREEN_RAY_CLASS } from "../../../engine/src/shaders/gi/gi_screen.ts";
 
 const NAMES = Object.fromEntries(Object.entries(GI_SCREEN_RAY_CLASS).map(([name, value]) => [value, name]));
 const RAYS = 36;

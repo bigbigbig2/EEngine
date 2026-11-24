@@ -13,15 +13,15 @@ globalThis.GPUBufferUsage = { COPY_DST: 8, UNIFORM: 64 };
 
 const { AppearanceGraphBuilder } = await import("../../.test-dist/material/AppearanceGraph.js");
 const { compileAppearanceGraph } = await import("../../.test-dist/material/AppearanceGraphCompiler.js");
-const { lowerNativeMaterial } = await import("../../.test-dist/shaders/native_material.js");
+const { lowerNativeMaterial } = await import("../../.test-dist/shaders/native/native_material.js");
 const { nativeSurfaceWgsl, nativeSurfaceBindingGroups } =
-  await import("../../.test-dist/shaders/native_surface.js");
+  await import("../../.test-dist/shaders/native/native_surface.js");
 const { VSM_RECEIVER_DEMAND_WGSL, vsmReceiverDemandDiagnosticWgsl } =
-  await import("../../.test-dist/shaders/vsm_receiver_demand.js");
-const { VSM_DEMAND_SCAN_WGSL } = await import("../../.test-dist/shaders/vsm_demand_scan.js");
-const { VSM_TRIANGLE_PAGE_MATH_WGSL } = await import("../../.test-dist/shaders/vsm_geometry.js");
+  await import("../../.test-dist/shaders/vsm/vsm_receiver_demand.js");
+const { VSM_DEMAND_SCAN_WGSL } = await import("../../.test-dist/shaders/vsm/vsm_demand_scan.js");
+const { VSM_TRIANGLE_PAGE_MATH_WGSL } = await import("../../.test-dist/shaders/vsm/vsm_geometry.js");
 const { nativeTemporalSeedWgsl, NATIVE_TEMPORAL_SEED_CLASSIFY_WGSL } =
-  await import("../../.test-dist/shaders/native_temporal_seed.js");
+  await import("../../.test-dist/shaders/native/native_temporal_seed.js");
 const { NativeTemporalSeed } = await import("../../.test-dist/render/temporal/NativeTemporalSeed.js");
 const { ResourceAccounting } = await import("../../.test-dist/gpu/ResourceAccounting.js");
 const { buildFrameProgram } = await import("../../.test-dist/render/program/FrameProgram.js");

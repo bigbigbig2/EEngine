@@ -1,7 +1,7 @@
 import type { ViewGeometryExecution } from "../ViewGeometryExecution.js";
 import { FOG_GRID_PIXEL_SIZE, FOG_DEPTH_SLICES } from "../../shaders/fog.js";
 import type { NativeSurfaceGeometry } from "../surface/NativeSurface.js";
-import { VSM_COMPACT_DEMAND_WORDS_WGSL } from "../../shaders/vsm_admission.js";
+import { VSM_COMPACT_DEMAND_WORDS_WGSL } from "../../shaders/vsm/vsm_admission.js";
 import { VSM_RESIDENCY_CONSTANT_BYTES } from "../../gpu/GpuVsmProjectionAbi.js";
 import { beginNativeComputePass } from "../../devtools/NativeScopes.js";
 import {
@@ -32,13 +32,13 @@ import {
   VSM_RECEIVER_DEMAND_WGSL,
   VSM_RESET_DEMAND_WGSL,
   vsmReceiverDemandDiagnosticWgsl
-} from "../../shaders/vsm_receiver_demand.js";
+} from "../../shaders/vsm/vsm_receiver_demand.js";
 import { VSM_DEFAULT_SETTINGS, VSM_DEBUG_VIEWS, effectiveVsmFilterMode } from "./VsmSettings.js";
 import { VSM_FILTER_MODES, packVsmTemporalControl } from "../../gpu/GpuVsmFilterAbi.js";
 import { executionLayouts } from "../surface/NativeExecutionBins.js";
-import { vsmExecutionTilesWgsl } from "../../shaders/vsm_execution_tiles.js";
+import { vsmExecutionTilesWgsl } from "../../shaders/vsm/vsm_execution_tiles.js";
 import type { NativeExecutionTiles } from "../surface/NativeExecutionTiles.js";
-import { NATIVE_EXECUTION_SHARED_BYTES } from "../../shaders/native_execution_bins.js";
+import { NATIVE_EXECUTION_SHARED_BYTES } from "../../shaders/native/native_execution_bins.js";
 
 export interface VsmReceiverDemandInputs {
   readonly executionTiles?: {

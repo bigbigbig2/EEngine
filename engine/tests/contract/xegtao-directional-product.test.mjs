@@ -12,7 +12,7 @@ test("neutral directional product carries exact visibility one", () => {
 
 test("fixed modes define all work budgets and scalar/native formats without adaptive fields", async () => {
   const { AO_PROFILES } = await import("../../.test-dist/render/ao/AmbientOcclusionSettings.js");
-  const { xeGtaoMainWgsl } = await import("../../.test-dist/shaders/xegtao_main.js");
+  const { xeGtaoMainWgsl } = await import("../../.test-dist/shaders/xegtao/xegtao_main.js");
   const expected = {
     performance: [2, 8, 0, "r8unorm"],
     fast: [2, 12, 1, "r8unorm"],

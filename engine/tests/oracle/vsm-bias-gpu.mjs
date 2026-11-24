@@ -1,4 +1,4 @@
-import { VSM_SAMPLING_WGSL } from "../../.test-dist/shaders/vsm_sampling.js";
+import { VSM_SAMPLING_WGSL } from "../../.test-dist/shaders/vsm/vsm_sampling.js";
 const check = (value, message) => {
   if (!value) throw new Error(message);
 };

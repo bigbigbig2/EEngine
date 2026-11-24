@@ -14,7 +14,7 @@ verifies:
     - engine/src/gpu/GpuMaterialStore.ts
     - engine/src/gpu/GraphicsContext.ts
     - engine/src/render/vsm/VsmSettings.ts
-    - engine/src/shaders/vsm_caster_invalidation.ts
+    - engine/src/shaders/vsm/vsm_caster_invalidation.ts
     - engine/src/gpu/VirtualTextureResidency.ts
     - engine/src/assets/AssetRelease.ts
     - engine/src/render/gi/GiRenderer.ts

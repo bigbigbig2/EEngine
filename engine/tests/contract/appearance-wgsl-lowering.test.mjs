@@ -5,7 +5,7 @@ import {
   snapshotAppearanceTexture,
 } from "../../.test-dist/material/AppearanceGraph.js";
 import { compileAppearanceGraph } from "../../.test-dist/material/AppearanceGraphCompiler.js";
-import { lowerNativeMaterial } from "../../.test-dist/shaders/native_material.js";
+import { lowerNativeMaterial } from "../../.test-dist/shaders/native/native_material.js";
 import { Texture } from "../../.test-dist/texture/Texture.js";
 import { StandardMaterial } from "../../.test-dist/material/StandardMaterial.js";
 import { compileCanonicalMaterial } from "../../.test-dist/material/CanonicalMaterial.js";

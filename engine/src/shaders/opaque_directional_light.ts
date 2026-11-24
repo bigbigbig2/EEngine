@@ -1,8 +1,8 @@
 import { GPU_INSTANCE_FLAGS } from "../gpu/GpuInstanceAbi.js";
 import { FINAL_PIXEL_LIGHTING_DIRECTORY_WGSL } from "../gpu/FinalPixelAbi.js";
-import { NATIVE_SURFACE_SETUP_WGSL } from "./native_surface_frontend.js";
-import { PRIMARY_SURFACE_POSITION_WGSL } from "./native_resolved_position.js";
-import { vsmSamplingWgsl } from "./vsm_sampling.js";
+import { NATIVE_SURFACE_SETUP_WGSL } from "./native/native_surface_frontend.js";
+import { PRIMARY_SURFACE_POSITION_WGSL } from "./native/native_resolved_position.js";
+import { vsmSamplingWgsl } from "./vsm/vsm_sampling.js";
 import { atmosphereRuntimeWgsl } from "./atmosphere/runtime.js";
 import { cloudBindingsWgsl } from "./clouds.js";
 import type { VsmFilterMode } from "../gpu/GpuVsmFilterAbi.js";

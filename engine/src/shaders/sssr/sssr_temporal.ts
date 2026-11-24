@@ -1,0 +1,179 @@
+import { SSSR_COMMON_WGSL } from "./sssr_common.js";
+import { TEMPORAL_SEED_CODEC_WGSL } from "../../gpu/FinalPixelAbi.js";
+
+// V4 local fixed-cost temporal algorithm. AMD's surface/virtual-hit candidates,
+// geometry-first qualification and exposure contract are retained as principles;
+// this is not the retired FidelityFX Reflections Denoiser profile.
+export const SSSR_TEMPORAL_WGSL = /* wgsl */ `
+${SSSR_COMMON_WGSL}
+${TEMPORAL_SEED_CODEC_WGSL}
+@group(1) @binding(0) var raw: texture_2d<f32>;
+@group(1) @binding(1) var history_signal: texture_2d<f32>;
+@group(1) @binding(2) var history_statistics: texture_2d<f32>;
+@group(1) @binding(3) var<storage, read> history_surface: array<SssrWorkSurface>;
+@group(1) @binding(4) var ray_length: texture_2d<f32>;
+@group(1) @binding(5) var temporal_seed: texture_2d<u32>;
+@group(1) @binding(6) var temporal_response: texture_2d<f32>;
+@group(1) @binding(7) var previous_identity: texture_2d<u32>;
+@group(1) @binding(8) var temporal: texture_storage_2d<rgba16float, write>;
+@group(1) @binding(9) var statistics: texture_storage_2d<rgba16float, write>;
+@group(1) @binding(10) var<storage, read_write> debug_values: array<f32>;
+var<workgroup> halo: array<vec4f, 100>;
+struct Candidate {
+  color: vec3f,
+  statistics: vec4f,
+  weight: f32,
+  // Hit confidence carried with the premultiplied color (signal alpha).
+  confidence: f32,
+}
+fn candidate(uv: vec2f, surface: SssrWorkSurface, guide: vec4f, expected_depth: f32) -> Candidate {
+  var result: Candidate;
+  if (!sssr_inside(uv)) {
+    return result;
+  }
+  // Convert full-image UV to the fixed work grid (including odd final cells).
+  let coordinate = uv * vec2f(frame.dimensions.xy) / f32(frame.work.z) - vec2f(0.5);
+  let lower = vec2i(floor(coordinate));
+  for (var tap = 0u; tap < 4u; tap++) {
+    let pixel = lower + vec2i(i32(tap & 1u), i32(tap >> 1u));
+    if (any(pixel < vec2i(0)) || any(pixel >= vec2i(frame.work.xy))) {
+      continue;
+    }
+    let old = history_surface[sssr_work_index(vec2u(pixel))];
+    let old_guide = sssr_work_guide(old);
+    if (old.z <= 0.0 || old_guide.w < 0.0 ||
+        any(textureLoad(previous_identity, vec2i(sssr_work_pixel(old)), 0) != sssr_work_identity(surface))) {
+      continue;
+    }
+    let old_depth = sssr_linear_depth(sssr_uv(vec2i(sssr_work_pixel(old))), old.z, frame.previous_inv_projection);
+    let relative_error = abs(old_depth - expected_depth) / max(expected_depth, 1e-5);
+    let similarity = dot(sssr_normalize(old_guide.xyz), sssr_normalize(guide.xyz));
+    if (relative_error > 0.03 || similarity < 0.9 || abs(old_guide.w - guide.w) > 0.1) {
+      continue;
+    }
+    // Only qualified geometry may fetch expensive signal/statistics.
+    let signal = textureLoad(history_signal, pixel, 0);
+    let color = signal.rgb * (current_exposure[0] / previous_exposure[0]);
+    if (!sssr_finite3(color) || any(abs(color) > vec3f(65504.0))) {
+      continue;
+    }
+    let previous_center = vec2f(sssr_work_pixel(old)) + vec2f(0.5);
+    let footprint = max(vec2f(0.0), vec2f(1.0) - abs(previous_center - uv * vec2f(frame.dimensions.xy)) / f32(frame.work.z));
+    let weight = footprint.x * footprint.y * exp(-relative_error * 80.0) * pow(max(similarity, 0.0), 16.0);
+    result.color += color * weight;
+    result.confidence += saturate(signal.a) * weight;
+    result.statistics += textureLoad(history_statistics, pixel, 0) * weight;
+    result.weight += weight;
+  }
+  if (result.weight > 0.0) {
+    result.color /= result.weight;
+    result.confidence /= result.weight;
+    result.statistics /= result.weight;
+  }
+  return result;
+}
+@compute @workgroup_size(8, 8)
+fn main(@builtin(global_invocation_id) id: vec3u,
+        @builtin(workgroup_id) group: vec3u,
+        @builtin(local_invocation_index) lane: u32) {
+  let origin = vec2i(group.xy * 8u) - vec2i(1);
+  for (var index = lane; index < 100u; index += 64u) {
+    halo[index] = textureLoad(raw, sssr_work_clamp(origin + vec2i(i32(index % 10u), i32(index / 10u))), 0);
+  }
+  workgroupBarrier();
+  if (any(id.xy >= frame.work.xy)) {
+    return;
+  }
+  let pixel = vec2i(id.xy);
+  let index = sssr_work_index(id.xy);
+  let surface = work_surface[index];
+  let guide = sssr_work_guide(surface);
+  let current = halo[(id.y % 8u + 1u) * 10u + id.x % 8u + 1u];
+  var result = current.rgb;
+  var confidence = saturate(current.a);
+  var stats = vec4f(0.0);
+  var accepted = false;
+  var reason = 1u;
+  if (guide.w >= 0.0) {
+    var mean = vec3f(0.0);
+    var second = vec3f(0.0);
+    var total = 0.0;
+    // Fixed 3x3 moments; incompatible surfaces never enlarge the color box.
+    for (var y = 0u; y < 3u; y++) {
+      for (var x = 0u; x < 3u; x++) {
+        let other_pixel = sssr_work_clamp(pixel + vec2i(i32(x), i32(y)) - vec2i(1));
+        let other = work_surface[sssr_work_index(vec2u(other_pixel))];
+        let other_guide = sssr_work_guide(other);
+        if (all(sssr_work_identity(other) == sssr_work_identity(surface)) && other_guide.w >= 0.0 &&
+            dot(sssr_normalize(guide.xyz), sssr_normalize(other_guide.xyz)) > 0.9) {
+          let value = halo[(id.y % 8u + y) * 10u + id.x % 8u + x].rgb;
+          mean += value;
+          second += value * value;
+          total += 1.0;
+        }
+      }
+    }
+    mean /= max(total, 1.0);
+    let deviation = sqrt(max(second / max(total, 1.0) - mean * mean, vec3f(0.0)));
+    let full_pixel = vec2i(sssr_work_pixel(surface));
+    let uv = sssr_uv(full_pixel);
+    let response = textureLoad(temporal_response, full_pixel, 0);
+    let disoccluded = response.y < 0.5;
+    let reset = (u32(round(response.w * 255.0)) & 16u) != 0u;
+    let luminance = sssr_luma(current.rgb);
+    let moment = luminance / (1.0 + luminance);
+    stats = vec4f(1.0, 1.0, moment, moment * moment);
+    reason = select(2u, 3u, reset);
+    if (frame.state.z != 0u && !disoccluded && !reset) {
+      let seed = unpack_temporal_seed(textureLoad(temporal_seed, full_pixel, 0).xy);
+      let expected_depth = seed.expected_depth;
+      let surface_uv = uv - seed.motion;
+      let surface_history = candidate(surface_uv, surface, guide, expected_depth);
+      var hit_history: Candidate;
+      let distance = textureLoad(ray_length, pixel, 0).x;
+      if (distance >= 0.0) {
+        var view_ray = sssr_unproject(vec3f(uv, surface.z), frame.inv_projection);
+        let length_surface = length(view_ray);
+        view_ray *= (length_surface + distance) / max(length_surface, 1e-20);
+        let virtual_world = (frame.inv_view * vec4f(view_ray, 1.0)).xyz;
+        let hit_uv = sssr_project(virtual_world, frame.previous_view_projection).xy;
+        hit_history = candidate(hit_uv, surface, guide, expected_depth);
+      }
+      var selected = surface_history;
+      reason = 6u;
+      if (hit_history.weight > 0.1 && (surface_history.weight <= 0.1 ||
+          length(hit_history.color - mean) < length(surface_history.color - mean))) {
+        selected = hit_history;
+        reason = 7u;
+      }
+      accepted = selected.weight > 0.1;
+      if (accepted) {
+        let count = min(selected.statistics.y + 1.0, 32.0);
+        let history_weight = min(1.0 - 1.0 / count, 0.8 + 0.18 * frame.settings.z);
+        let extent = 2.0 * deviation + abs(mean) * 0.02 + vec3f(0.0001 * current_exposure[0]);
+        let clipped = clamp(selected.color, mean - extent, mean + extent);
+        result = mix(current.rgb, clipped, history_weight);
+        // Premultiplied color and its confidence share one history weight.
+        confidence = mix(confidence, selected.confidence, history_weight);
+        let moments = mix(vec2f(moment, moment * moment), selected.statistics.zw, history_weight);
+        stats = vec4f(max(moments.y - moments.x * moments.x, 0.0), count, moments);
+      } else {
+        reason = 5u;
+      }
+    }
+    if (frame.state.z == 0u) {
+      reason = 1u;
+    }
+  }
+  textureStore(temporal, pixel, vec4f(clamp(result, vec3f(-65504.0), vec3f(65504.0)), confidence));
+  textureStore(statistics, pixel, stats);
+  if (frame.capacity.w == frame.dimensions.w) {
+    if (frame.state.w == 2u) {
+      debug_values[index] = select(0.0, 1.0, accepted);
+    }
+    if (frame.state.w == 4u) {
+      debug_values[index] = f32(reason);
+    }
+  }
+}
+`;

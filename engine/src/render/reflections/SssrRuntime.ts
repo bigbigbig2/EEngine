@@ -9,16 +9,16 @@ import {
   type ResourceHandle
 } from "../../gpu/ResourceAccounting.js";
 import { NATIVE_TEMPORAL_SEED_FORMAT } from "../../gpu/FinalPixelAbi.js";
-import { sssrClassifyWgsl } from "../../shaders/sssr_classify.js";
-import { SSSR_INTERSECT_WGSL, sssrIntersectWgsl } from "../../shaders/sssr_intersect.js";
-import { SSSR_WORK_PREPARE_WGSL } from "../../shaders/sssr_work_prepare.js";
-import { SSSR_TEMPORAL_WGSL } from "../../shaders/sssr_temporal.js";
-import { SSSR_SPATIAL_WGSL } from "../../shaders/sssr_spatial.js";
-import { SSSR_FINISH_WGSL } from "../../shaders/sssr_composite.js";
+import { sssrClassifyWgsl } from "../../shaders/sssr/sssr_classify.js";
+import { SSSR_INTERSECT_WGSL, sssrIntersectWgsl } from "../../shaders/sssr/sssr_intersect.js";
+import { SSSR_WORK_PREPARE_WGSL } from "../../shaders/sssr/sssr_work_prepare.js";
+import { SSSR_TEMPORAL_WGSL } from "../../shaders/sssr/sssr_temporal.js";
+import { SSSR_SPATIAL_WGSL } from "../../shaders/sssr/sssr_spatial.js";
+import { SSSR_FINISH_WGSL } from "../../shaders/sssr/sssr_composite.js";
 import {
   SSSR_BLUE_NOISE_WGSL,
   SSSR_INDIRECT_WGSL
-} from "../../shaders/sssr_prepare.js";
+} from "../../shaders/sssr/sssr_prepare.js";
 import { loadSssrNoiseTables } from "./SssrNoiseData.js";
 import {
   planSssrCapacity,

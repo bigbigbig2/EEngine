@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { SSSR_WORK_PREPARE_WGSL } from "../../.test-dist/shaders/sssr_work_prepare.js";
+import { SSSR_WORK_PREPARE_WGSL } from "../../.test-dist/shaders/sssr/sssr_work_prepare.js";
 import { packSssrReceiver, SSSR_COUNT_BYTES } from "../../.test-dist/render/reflections/SssrAbi.js";
 import { encodeFloat16, decodeFloat16 } from "../../.test-dist/core/Float16.js";
 import {
@@ -9,7 +9,7 @@ import {
   octahedralAtlasDiffuseWgsl
 } from "../../.test-dist/render/environment/OctahedralAtlas.js";
 import { PHYSICAL_SKY_PREFILTER_WGSL } from "../../.test-dist/shaders/physical_sky_ibl.js";
-import { NATIVE_ENVIRONMENT_SAMPLE_WGSL } from "../../.test-dist/shaders/native_environment_sample.js";
+import { NATIVE_ENVIRONMENT_SAMPLE_WGSL } from "../../.test-dist/shaders/native/native_environment_sample.js";
 
 export async function runNativePhase12Gpu(device) {
   const owned = [];

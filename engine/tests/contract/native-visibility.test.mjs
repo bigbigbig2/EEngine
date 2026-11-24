@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import { AppearanceGraphBuilder } from "../../.test-dist/material/AppearanceGraph.js";
 import { compileAppearanceGraph } from "../../.test-dist/material/AppearanceGraphCompiler.js";
-import { lowerNativeMaterial } from "../../.test-dist/shaders/native_material.js";
+import { lowerNativeMaterial } from "../../.test-dist/shaders/native/native_material.js";
 import { nativeMaterialCoverageProgram } from "../../.test-dist/gpu/NativeMaterialBindings.js";
 import {
   nativeCoverageEvaluationWgsl,
@@ -10,7 +10,7 @@ import {
   nativeVisibilityView,
   nativeSoftVisibilityWgsl,
   NATIVE_VISIBILITY_VIEW_BYTES,
-} from "../../.test-dist/shaders/native_visibility.js";
+} from "../../.test-dist/shaders/native/native_visibility.js";
 
 const identity = [1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1];
 test("universal OPAQUE emits only clip and visibility identity, with no material machinery", () => {

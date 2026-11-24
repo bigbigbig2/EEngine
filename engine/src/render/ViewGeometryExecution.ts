@@ -38,7 +38,7 @@ import {
 import { viewGeometrySelectionWgsl } from "../shaders/view_geometry_selection.js";
 import { viewGeometryPacketWgsl } from "../shaders/view_geometry_packet.js";
 import { VIEW_GEOMETRY_INSTANCES_WGSL } from "../shaders/view_geometry_instances.js";
-import { nativePacketVisibilityShader } from "../shaders/native_packet_visibility.js";
+import { nativePacketVisibilityShader } from "../shaders/native/native_packet_visibility.js";
 import { GEOMETRY_PAGE_DEMAND_MAX_RECORD_CAPACITY_V1 } from "../gpu/GeometryPageDemandAbiV1.js";
 import { beginNativeComputePass, beginNativeRenderPass } from "../devtools/NativeScopes.js";
 import { SHADOW_TILE_DOMAIN_BYTES } from "../shaders/shadow_tile_domain.js";

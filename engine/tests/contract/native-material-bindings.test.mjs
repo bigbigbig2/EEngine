@@ -8,7 +8,7 @@ import { compileAppearanceGraph } from "../../.test-dist/material/AppearanceGrap
 import {
   lowerNativeMaterial,
   nativeMaterialDynamicInputs,
-} from "../../.test-dist/shaders/native_material.js";
+} from "../../.test-dist/shaders/native/native_material.js";
 import {
   createNativeMaterialBindings,
   nativeMaterialCoverageProgram,

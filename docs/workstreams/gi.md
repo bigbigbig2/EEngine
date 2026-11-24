@@ -9,9 +9,9 @@ verifies:
     - engine/src/render/gi/GiSdfWorld.ts
     - engine/src/render/gi/GiSdfClipmap.ts
     - engine/src/render/gi/GiScreen.ts
-    - engine/src/shaders/gi_sdf_compose.ts
-    - engine/src/shaders/gi_trace.ts
-    - engine/src/shaders/gi_screen.ts
+    - engine/src/shaders/gi/gi_sdf_compose.ts
+    - engine/src/shaders/gi/gi_trace.ts
+    - engine/src/shaders/gi/gi_screen.ts
     - engine/tests/oracle/gi-v3-world-gpu.mjs
     - engine/tests/oracle/gi-v3-trace-gpu.mjs
     - engine/tests/oracle/gi-screen-equivalence-gpu.mjs

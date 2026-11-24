@@ -1,4 +1,4 @@
-import { XE_GTAO_TEMPORAL_WGSL } from "../../.test-dist/shaders/xegtao_temporal.js";
+import { XE_GTAO_TEMPORAL_WGSL } from "../../.test-dist/shaders/xegtao/xegtao_temporal.js";
 import { packXeGtaoPreparation } from "../../.test-dist/render/ao/XeGtaoPreparationAbi.js";
 import { packNativeTemporalSeedView } from "../../.test-dist/gpu/FinalPixelAbi.js";
 import { packGpuInstanceRecord } from "../../.test-dist/gpu/GpuInstanceAbi.js";

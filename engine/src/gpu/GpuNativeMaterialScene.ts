@@ -1,5 +1,5 @@
 import { sameAlphaHash } from "../material/AlphaHash.js";
-import { nativeTransparencyDescriptor } from "../shaders/native_transparency.js";
+import { nativeTransparencyDescriptor } from "../shaders/native/native_transparency.js";
 import type { AmbientOcclusionConsumer } from "../render/ao/AmbientOcclusionSettings.js";
 import type { VsmFilterMode } from "./GpuVsmFilterAbi.js";
 import type { SssrProfile } from "../render/reflections/SssrAbi.js";
@@ -17,14 +17,14 @@ import {
   lowerNativeMaterial,
   nativeMaterialDynamicInputs,
   nativeMaterialParameters
-} from "../shaders/native_material.js";
+} from "../shaders/native/native_material.js";
 import {
   nativeSurfaceMaterialGraph,
   nativeSurfaceBindingGroups,
   nativeSurfacePublicationDescriptors,
   type NativeSurfaceShaderProfile,
   type NativeSurfaceCostSlice
-} from "../shaders/native_surface.js";
+} from "../shaders/native/native_surface.js";
 import { prepareNativePacketPipelines } from "./NativePacketPipelines.js";
 import type { NativeSurfaceRoute } from "../render/surface/NativeSurface.js";
 import type { Texture } from "../texture/Texture.js";

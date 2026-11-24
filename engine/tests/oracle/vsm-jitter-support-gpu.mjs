@@ -1,4 +1,4 @@
-import { VSM_RESET_DEMAND_WGSL } from "../../.test-dist/shaders/vsm_receiver_demand.js";
+import { VSM_RESET_DEMAND_WGSL } from "../../.test-dist/shaders/vsm/vsm_receiver_demand.js";
 
 export async function runVsmJitterSupportGpu(device) {
   const resources = [];

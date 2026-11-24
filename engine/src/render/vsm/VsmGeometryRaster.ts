@@ -9,12 +9,12 @@ import type { NativeSurfaceGeometry } from "../surface/NativeSurface.js";
 import type { GPUCommandContext } from "../../framegraph/GPUCommandContext.js";
 import { VSM_PROJECTION_CONSTANT_BYTES } from "../../gpu/GpuVsmProjectionAbi.js";
 import { planVsmGeometryChunks } from "../../gpu/GpuVsmGeometryAbi.js";
-import { vsmSourcePrepareWgsl, vsmTriangleStreamWgsl } from "../../shaders/vsm_geometry.js";
+import { vsmSourcePrepareWgsl, vsmTriangleStreamWgsl } from "../../shaders/vsm/vsm_geometry.js";
 import {
   vsmCoverageAttributes,
   vsmAttributeLayout,
   vsmPreparedRasterShader
-} from "../../shaders/vsm_prepared_raster.js";
+} from "../../shaders/vsm/vsm_prepared_raster.js";
 import type { ResourceHandle } from "../../gpu/ResourceAccounting.js";
 
 const storage = (binding: number, type: GPUBufferBindingType): GPUBindGroupLayoutEntry => ({

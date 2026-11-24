@@ -14,7 +14,7 @@ import {
   snapshotAppearanceTexture
 } from "../../.test-dist/material/AppearanceGraph.js";
 import { compileAppearanceGraph } from "../../.test-dist/material/AppearanceGraphCompiler.js";
-import { lowerNativeMaterial } from "../../.test-dist/shaders/native_material.js";
+import { lowerNativeMaterial } from "../../.test-dist/shaders/native/native_material.js";
 import { openPackedImageSource } from "../../tools/extreme-web-asset/packed-source.mjs";
 import { checkLogicalImageSampling } from "./image-texture-sampling-gpu.mjs";
 import { checkVirtualImageDemand } from "./image-texture-demand-gpu.mjs";

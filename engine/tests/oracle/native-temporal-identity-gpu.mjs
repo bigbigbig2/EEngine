@@ -1,7 +1,7 @@
 import {
   nativeTemporalSeedWgsl,
   NATIVE_TEMPORAL_SEED_CLASSIFY_WGSL,
-} from "../../.test-dist/shaders/native_temporal_seed.js";
+} from "../../.test-dist/shaders/native/native_temporal_seed.js";
 import { packNativeTemporalSeedView } from "../../.test-dist/gpu/FinalPixelAbi.js";
 import { nativeSurfaceTemporalMask } from "../../.test-dist/render/temporal/NativeTemporalMath.js";
 

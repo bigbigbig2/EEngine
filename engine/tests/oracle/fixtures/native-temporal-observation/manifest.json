@@ -4,7 +4,7 @@
   "referenceProfile": {
     "revision": "c6efa6bf7f2027b3ec94f28578bb5965eabb9e55",
     "license": "MIT",
-    "localSource": "OEngine/src/shaders/native_temporal_amd.ts"
+    "localSource": "OEngine/src/shaders/native/native_temporal_amd.ts"
   },
   "candidate": "v2: 32x32 Measure/128 lanes/34x34 depth halo, ordered Exposure merge, half-domain R8 shading-change",
   "files": {

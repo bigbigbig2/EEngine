@@ -9,13 +9,13 @@ verifies:
     - engine/src/render/program/FrameProgramBindings.ts
     - engine/src/render/program/FrameProgramLowering.ts
     - engine/src/material/AppearanceGraphCompiler.ts
-    - engine/src/shaders/native_material.ts
+    - engine/src/shaders/native/native_material.ts
     - engine/src/gpu/AppearanceProgramRegistry.ts
     - engine/src/gpu/GpuNativeMaterialScene.ts
     - engine/src/gpu/GpuNativeMaterialPublication.ts
     - engine/src/gpu/NativeMaterialBindings.ts
     - engine/src/gpu/NativeMaterialProducts.ts
-    - engine/src/shaders/native_surface.ts
+    - engine/src/shaders/native/native_surface.ts
     - engine/src/render/surface/NativeSurface.ts
     - engine/src/render/temporal/NativeTemporalSeed.ts
     - engine/src/gpu/GpuRenderWorld.ts

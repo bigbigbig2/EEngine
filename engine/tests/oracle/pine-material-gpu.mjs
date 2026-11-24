@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { StandardMaterial } from "../../.test-dist/material/StandardMaterial.js";
 import { compileCanonicalMaterial } from "../../.test-dist/material/CanonicalMaterial.js";
-import { lowerNativeMaterial } from "../../.test-dist/shaders/native_material.js";
+import { lowerNativeMaterial } from "../../.test-dist/shaders/native/native_material.js";
 import { LIGHTING_BRDF_TYPES_WGSL, LIGHTING_BRDF_MATH_WGSL } from "../../.test-dist/shaders/lighting_brdf.js";
 import { Texture } from "../../.test-dist/texture/Texture.js";
 import { TransparencyMode } from "../../.test-dist/material/enums.js";

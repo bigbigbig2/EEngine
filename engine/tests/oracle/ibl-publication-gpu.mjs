@@ -4,8 +4,8 @@ import { PhysicalEnvironmentRuntime } from "../../.test-dist/render/environment/
 import { ResourceAccounting } from "../../.test-dist/gpu/ResourceAccounting.js";
 import { GPUSamplerCache } from "../../.test-dist/gpu/GPUSamplerCache.js";
 import { Texture, TextureImage } from "../../.test-dist/texture/Texture.js";
-import { NATIVE_ENVIRONMENT_SAMPLE_WGSL } from "../../.test-dist/shaders/native_environment_sample.js";
-import { ENVIRONMENT_BRDF_WGSL } from "../../.test-dist/shaders/native_environment_brdf.js";
+import { NATIVE_ENVIRONMENT_SAMPLE_WGSL } from "../../.test-dist/shaders/native/native_environment_sample.js";
+import { ENVIRONMENT_BRDF_WGSL } from "../../.test-dist/shaders/native/native_environment_brdf.js";
 
 // Actual environment owners and kernels, with a minimal command host. The host
 // owns test submissions; production owners never submit or wait for readback.

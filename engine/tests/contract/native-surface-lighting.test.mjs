@@ -4,14 +4,14 @@ import "../webgpu-test-globals.mjs";
 import {
   nativeSurfacePhysicalSunEntries,
   nativeSurfacePhysicalSunLayoutEntries
-} from "../../.test-dist/shaders/native_surface_lighting.js";
+} from "../../.test-dist/shaders/native/native_surface_lighting.js";
 import {
   nativeSurfacePublicationDescriptors,
   nativeSurfaceDescriptor
-} from "../../.test-dist/shaders/native_surface.js";
+} from "../../.test-dist/shaders/native/native_surface.js";
 import { AppearanceGraphBuilder } from "../../.test-dist/material/AppearanceGraph.js";
 import { compileAppearanceGraph } from "../../.test-dist/material/AppearanceGraphCompiler.js";
-import { lowerNativeMaterial } from "../../.test-dist/shaders/native_material.js";
+import { lowerNativeMaterial } from "../../.test-dist/shaders/native/native_material.js";
 
 test("directional AO is decoded once in material scope and shared by IBL and SSSR", () => {
   const graph = new AppearanceGraphBuilder();

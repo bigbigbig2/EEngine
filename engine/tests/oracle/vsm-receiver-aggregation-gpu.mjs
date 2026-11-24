@@ -1,4 +1,4 @@
-import { VSM_RECEIVER_AGGREGATION_WGSL } from "../../.test-dist/shaders/vsm_receiver_demand.js";
+import { VSM_RECEIVER_AGGREGATION_WGSL } from "../../.test-dist/shaders/vsm/vsm_receiver_demand.js";
 
 export async function runVsmReceiverAggregationGpuOracle(device) {
   const invalid = 0xffffffff;

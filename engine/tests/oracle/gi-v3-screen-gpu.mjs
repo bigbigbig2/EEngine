@@ -1,8 +1,8 @@
 import assert from "node:assert/strict";
-import { giScreenWgsl, GI_SCREEN_STAGES } from "../../.test-dist/shaders/gi_screen.js";
-import { giWorldLightingWgsl } from "../../.test-dist/shaders/gi_world_lighting.js";
-import { giSdfComposeWgsl } from "../../.test-dist/shaders/gi_sdf_compose.js";
-import { giWorldTraceBatchWgsl } from "../../.test-dist/shaders/gi_trace.js";
+import { giScreenWgsl, GI_SCREEN_STAGES } from "../../.test-dist/shaders/gi/gi_screen.js";
+import { giWorldLightingWgsl } from "../../.test-dist/shaders/gi/gi_world_lighting.js";
+import { giSdfComposeWgsl } from "../../.test-dist/shaders/gi/gi_sdf_compose.js";
+import { giWorldTraceBatchWgsl } from "../../.test-dist/shaders/gi/gi_trace.js";
 import { nearestDepthReduceWgsl } from "../../.test-dist/shaders/nearest_depth.js";
 import { Renderer } from "../../.test-dist/render/pipeline/RendererCore.js";
 import { PerspectiveCamera } from "../../.test-dist/camera/PerspectiveCamera.js";

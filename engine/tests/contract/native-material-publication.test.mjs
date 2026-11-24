@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import { AppearanceGraphBuilder } from "../../.test-dist/material/AppearanceGraph.js";
 import { compileAppearanceGraph } from "../../.test-dist/material/AppearanceGraphCompiler.js";
-import { lowerNativeMaterial, nativeMaterialParameters } from "../../.test-dist/shaders/native_material.js";
+import { lowerNativeMaterial, nativeMaterialParameters } from "../../.test-dist/shaders/native/native_material.js";
 import { AppearanceProgramRegistry, immutableAppearanceProgramDescriptor } from "../../.test-dist/gpu/AppearanceProgramRegistry.js";
 import { GpuNativeMaterialPublication } from "../../.test-dist/gpu/GpuNativeMaterialPublication.js";
 

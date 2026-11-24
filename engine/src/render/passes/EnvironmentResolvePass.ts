@@ -12,9 +12,9 @@ import { PACKED_CAMERA_TYPE } from "../../shaders/packed_camera.js";
 import { ATMOSPHERE_RUNTIME_WGSL } from "../../shaders/atmosphere/runtime.js";
 import { atmosphereSunWgsl } from "../../shaders/atmosphere/sun.js";
 import { OPTICAL_TRANSPORT_WGSL } from "../../shaders/working_color.js";
-import { NATIVE_ENVIRONMENT_SAMPLE_WGSL } from "../../shaders/native_environment_sample.js";
+import { NATIVE_ENVIRONMENT_SAMPLE_WGSL } from "../../shaders/native/native_environment_sample.js";
 import type { EnvironmentSource } from "../environment/PhysicalEnvironmentState.js";
-import { NATIVE_LAYERED_OIT_WGSL } from "../../shaders/native_transparency.js";
+import { NATIVE_LAYERED_OIT_WGSL } from "../../shaders/native/native_transparency.js";
 import { WeatherEndpoints } from "../environment/WeatherEndpoints.js";
 import { WEATHER_ENDPOINT_ABI_WGSL, WEATHER_ENDPOINT_FORMAT } from "../../shaders/weather_endpoint_abi.js";
 

@@ -5,7 +5,7 @@ import { VsmResources } from "../../.test-dist/render/vsm/VsmResources.js";
 import { negotiateVsmCapabilities } from "../../.test-dist/render/vsm/VsmCapabilities.js";
 import { VSM_DEFAULT_SETTINGS } from "../../.test-dist/render/vsm/VsmSettings.js";
 import { FrameGraph, FrameGraphContext } from "../../.test-dist/framegraph/FrameGraph.js";
-import { vsmExecutionTilesWgsl } from "../../.test-dist/shaders/vsm_execution_tiles.js";
+import { vsmExecutionTilesWgsl } from "../../.test-dist/shaders/vsm/vsm_execution_tiles.js";
 import { GPU_FRAME_INSTANCE_STRIDE, GPU_FRAME_INSTANCE_OFFSETS } from "../../.test-dist/gpu/GpuFrameInstanceAbi.js";
 import { GPU_INSTANCE_RECORD_STRIDE } from "../../.test-dist/gpu/GpuInstanceAbi.js";
 import { VIEW_GEOMETRY_CONTROL_BYTES } from "../../.test-dist/gpu/ViewGeometryAbi.js";

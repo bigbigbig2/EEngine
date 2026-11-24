@@ -16,7 +16,7 @@ import { StandardMaterial } from "../../.test-dist/material/StandardMaterial.js"
 import { Texture } from "../../.test-dist/texture/Texture.js";
 import { TextureImage } from "../../.test-dist/texture/TextureImage.js";
 import { Sampler2D } from "../../.test-dist/texture/Sampler2D.js";
-import { lowerNativeMaterial as lowerAppearanceWgsl } from "../../.test-dist/shaders/native_material.js";
+import { lowerNativeMaterial as lowerAppearanceWgsl } from "../../.test-dist/shaders/native/native_material.js";
 
 const texture = () =>
   Texture.from(TextureImage.fromSampler2D(new Sampler2D(new Uint8Array([128, 64, 220, 170]), 4, 1, 1)));

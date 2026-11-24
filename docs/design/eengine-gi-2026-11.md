@@ -16,10 +16,10 @@ verifies:
     - engine/src/render/gi/GiV3Abi.ts
     - engine/src/render/gi/GiV3Settings.ts
     - engine/src/render/gi/GiGpuOwner.ts
-    - engine/src/shaders/gi_sdf_compose.ts
-    - engine/src/shaders/gi_trace.ts
-    - engine/src/shaders/gi_world_lighting.ts
-    - engine/src/shaders/gi_screen.ts
+    - engine/src/shaders/gi/gi_sdf_compose.ts
+    - engine/src/shaders/gi/gi_trace.ts
+    - engine/src/shaders/gi/gi_world_lighting.ts
+    - engine/src/shaders/gi/gi_screen.ts
     - engine/src/assets/MeshSdfFormatV1.ts
     - engine/src/assets/geometry-product/GeometryMeshSdfSourceV1.ts
     - engine/src/assets/web-cook/WebCookMeshSdf.ts
@@ -275,7 +275,7 @@ Sponza：离线 16 线程装配 SDF 约 23.5 s、段压缩后 2.22 MiB（性能�
 | --- | --- | --- |
 | AMD FidelityFX SDK v1.1.4 `c6efa6bf7f2027b3ec94f28578bb5965eabb9e55` · MIT：Brixelizer、Brixelizer GI（`.local/ref/FidelityFX-SDK` 稀疏 checkout） | 8³ brick、r8 无符号距离、级联 → `GiSdfWorld` 图集与 clipmap；按区域失效重建 → `GiSdfClipmapPlan` 行签名；逐级联 sphere tracing、只升不降 → `gi_world_trace_level`；GI 缓存只由上一帧画面填充（`EmitPrimaryRayRadiance` 读 `SamplePrevLitOutput`）→ `world_resolve` 命中光照。**不同**：Brixelizer 运行时从三角形建 brick，本地离线 cook；Brixelizer 用稀疏 brick + 间接，本地密集存储；无对应的距离传播 pass | 参考架构 · 本地集成（未移植代码） |
 | UE5 Lumen 公开文档（Mesh Distance Field、Global Distance Field、Screen Probe Gather） | 网格 DF 离线、全局 DF 合成 → cook + compose；屏幕追踪读上一帧场景颜色 → `hit_resolve` | 参考（仅文档） |
-| SamG-Coder/solstice `7f12a9e7e22088c67099092ba39b46b3bca509d1` · MIT（`engine/src/shaders/gi_voxel-LICENSE.txt`） | `screen_trace.wgsl` → `gi_screen_trace`；`probe_common` / `probe_project` / `probe_integrate` → probe SH9 投影与积分；`math.wgsl` PCG → `GiV3Abi::gi_pcg`。`voxelize.wgsl` / `voxel_light.wgsl` 的移植随体素链在 P2-3 删除 | 忠实移植（屏幕端数学） |
+| SamG-Coder/solstice `7f12a9e7e22088c67099092ba39b46b3bca509d1` · MIT（`engine/src/shaders/gi/gi_voxel-LICENSE.txt`） | `screen_trace.wgsl` → `gi_screen_trace`；`probe_common` / `probe_project` / `probe_integrate` → probe SH9 投影与积分；`math.wgsl` PCG → `GiV3Abi::gi_pcg`。`voxelize.wgsl` / `voxel_light.wgsl` 的移植随体素链在 P2-3 删除 | 忠实移植（屏幕端数学） |
 | AMD GI-1.0（Boisse et al., 2022，论文） | 重投影 probe 网格与 probe 侧缓存 → `probe_reproject`、W8 侧缓存 | 参考（无代码移植） |
 | Godot SDFGI（MIT）、NVIDIA SHaRC、Capsaicin 哈希网格 | P3 候选参考，本文不展开 | — |
 

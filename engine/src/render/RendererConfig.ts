@@ -19,8 +19,8 @@ import { virtualTextureSettings, type VirtualTextureSettings } from "../gpu/Virt
 import { globalIlluminationSettings, type GlobalIlluminationSettings } from "./gi/GlobalIlluminationSettings.js";
 import type { ImageKernelSource } from "../gpu/ImageTextureTranscoder.js";
 import type { StoreBudget } from "../devtools/FrameStore.js";
-import type { NativeSurfaceCostSlice } from "../shaders/native_surface.js";
-import { NATIVE_SURFACE_VT_PROBES, type NativeSurfaceVtProbe } from "../shaders/native_surface_probes.js";
+import type { NativeSurfaceCostSlice } from "../shaders/native/native_surface.js";
+import { NATIVE_SURFACE_VT_PROBES, type NativeSurfaceVtProbe } from "../shaders/native/native_surface_probes.js";
 import type { VirtualGeometryResidencyOptionsV1 } from "../gpu/VirtualGeometryResidency.js";
 
 export interface RendererDiagnosticExperiment {

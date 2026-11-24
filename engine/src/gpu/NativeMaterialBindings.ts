@@ -1,10 +1,10 @@
 import type { CompiledAppearanceGraph } from "../material/AppearanceGraphCompiler.js";
 import { selectAppearanceProductProgram } from "../material/AppearanceGraphCompiler.js";
 import type { Texture } from "../texture/Texture.js";
-import { lowerNativeMaterial, type NativeMaterialProgram } from "../shaders/native_material.js";
+import { lowerNativeMaterial, type NativeMaterialProgram } from "../shaders/native/native_material.js";
 import type { AppearanceStaticLease } from "./AppearanceStaticResidency.js";
 import type { NativeMaterialProducts } from "./NativeMaterialProducts.js";
-import { NATIVE_PACKED_PRODUCT_WGSL } from "../shaders/native_material_products.js";
+import { NATIVE_PACKED_PRODUCT_WGSL } from "../shaders/native/native_material_products.js";
 import { VIRTUAL_TEXTURE_SAMPLE_WGSL } from "../shaders/virtual_texture.js";
 import {
   IMAGE_TEXTURE_SAMPLE_WGSL,

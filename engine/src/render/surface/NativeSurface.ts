@@ -18,7 +18,7 @@ import type { GpuNativeMaterialPublication } from "../../gpu/GpuNativeMaterialPu
 import { VIEW_GEOMETRY_CONTROL_OFFSETS } from "../../gpu/ViewGeometryAbi.js";
 import {
   NATIVE_SURFACE_SETTINGS_BYTES
-} from "../../shaders/native_surface.js";
+} from "../../shaders/native/native_surface.js";
 import {
   NATIVE_TEMPORAL_SEED_FORMAT,
   NATIVE_TEMPORAL_SEED_VIEW_BYTES,

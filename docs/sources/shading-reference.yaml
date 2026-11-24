@@ -9,7 +9,7 @@ license: Per-source licenses recorded in docs/porting/shading.md.
 localOwners:
   - engine/src/render/surface/NativeSurface.ts
   - engine/src/render/lighting/OpaqueDirectionalLightPass.ts
-  - engine/src/shaders/native_surface.ts
+  - engine/src/shaders/native/native_surface.ts
   - engine/src/shaders/lighting_brdf.ts
   - engine/src/shaders/specular_ambient_occlusion.ts
 sourceMap: docs/porting/shading.md

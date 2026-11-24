@@ -2,10 +2,10 @@ import assert from "node:assert/strict";
 import {
   NATIVE_SURFACE_SETUP_WGSL,
   nativeSurfaceAttributeWgsl
-} from "../../.test-dist/shaders/native_surface_frontend.js";
-import { NATIVE_GEOMETRY_INPUTS_WGSL } from "../../.test-dist/shaders/native_geometry_inputs.js";
+} from "../../.test-dist/shaders/native/native_surface_frontend.js";
+import { NATIVE_GEOMETRY_INPUTS_WGSL } from "../../.test-dist/shaders/native/native_geometry_inputs.js";
 import { surfaceGeometryCompletionWgsl } from "../../.test-dist/shaders/surface_geometry_completion.js";
-import { PRIMARY_SURFACE_POSITION_WGSL } from "../../.test-dist/shaders/native_resolved_position.js";
+import { PRIMARY_SURFACE_POSITION_WGSL } from "../../.test-dist/shaders/native/native_resolved_position.js";
 import { GPU_FRAME_INSTANCE_STRIDE } from "../../.test-dist/gpu/GpuFrameInstanceAbi.js";
 import { mat4 } from "/__gpu-oracle/vendor/gl-matrix/esm/index.js";
 

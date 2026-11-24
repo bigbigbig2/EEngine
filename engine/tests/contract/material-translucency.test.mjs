@@ -4,7 +4,7 @@ import { StandardMaterial } from "../../.test-dist/material/StandardMaterial.js"
 import { compileCanonicalMaterial } from "../../.test-dist/material/CanonicalMaterial.js";
 import { AppearanceMaterialDefinition } from "../../.test-dist/material/AppearanceMaterialDefinition.js";
 import { lowerStandardAppearanceGraph } from "../../.test-dist/material/StandardAppearanceGraph.js";
-import { lowerNativeMaterial } from "../../.test-dist/shaders/native_material.js";
+import { lowerNativeMaterial } from "../../.test-dist/shaders/native/native_material.js";
 import { compileMaterialProduct, instantiateMaterialProduct } from "../../.test-dist/assets/MaterialProduct.js";
 import { materialExactAlphaLeaves } from "../../.test-dist/assets/PcMaterialTextures.js";
 import { compileMaterialUsage } from "../../.test-dist/assets/MaterialUsage.js";
@@ -15,7 +15,7 @@ import { standardAppearanceParameters } from "../../.test-dist/material/Appearan
 import { evaluateCompiledAppearance } from "../../.test-dist/material/AppearanceGraphEvaluation.js";
 
 globalThis.GPUShaderStage = { COMPUTE: 4, FRAGMENT: 2, VERTEX: 1 };
-const { nativeSurfaceMaterialGraph } = await import("../../.test-dist/shaders/native_surface.js");
+const { nativeSurfaceMaterialGraph } = await import("../../.test-dist/shaders/native/native_surface.js");
 
 test("Standard thin transmission survives Canonical demand, product roundtrip and NativeSurface DCE", () => {
   const material = new StandardMaterial();

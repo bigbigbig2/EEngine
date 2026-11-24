@@ -2,7 +2,7 @@ import { Renderer } from "../../.test-dist/render/pipeline/RendererCore.js";
 import { Scene } from "../../.test-dist/scene/Scene.js";
 import { BoxGeometry } from "../../.test-dist/geometry/BoxGeometry.js";
 import { PerspectiveCamera } from "../../.test-dist/camera/PerspectiveCamera.js";
-import { GI_SCREEN_RAY_CLASS } from "../../.test-dist/shaders/gi_screen.js";
+import { GI_SCREEN_RAY_CLASS } from "../../.test-dist/shaders/gi/gi_screen.js";
 import { evaluationImageKernels } from "./texture-fixture.mjs";
 import {
   luminance,

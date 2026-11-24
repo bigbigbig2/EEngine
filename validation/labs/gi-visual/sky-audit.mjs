@@ -3,9 +3,9 @@
 // bindings the GI passes use) over a cosine-weighted upper hemisphere at a
 // point, giving unoccluded E_up / pi, and reads the screen probe grid for
 // probe sky visibility and probe irradiance along each probe normal.
-import { giWorldEnvironmentWgsl, GI_WORLD_LIGHTING_BINDINGS as W } from "../../../engine/src/shaders/gi_world_lighting.ts";
+import { giWorldEnvironmentWgsl, GI_WORLD_LIGHTING_BINDINGS as W } from "../../../engine/src/shaders/gi/gi_world_lighting.ts";
 import { GI_WORLD_STORE_ABI as STORE } from "../../../engine/src/render/gi/GiV3Abi.ts";
-import { GI_SCREEN_ABI } from "../../../engine/src/shaders/gi_screen.ts";
+import { GI_SCREEN_ABI } from "../../../engine/src/shaders/gi/gi_screen.ts";
 const RAYS = GI_SCREEN_ABI.raysPerProbe;
 
 async function readBuffer(device, buffer, size = buffer.size) {

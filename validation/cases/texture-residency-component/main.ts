@@ -17,7 +17,7 @@ import {
   snapshotAppearanceTexture,
 } from "../../../engine/src/material/AppearanceGraph.ts";
 import { compileAppearanceGraph } from "../../../engine/src/material/AppearanceGraphCompiler.ts";
-import { lowerNativeMaterial } from "../../../engine/src/shaders/native_material.ts";
+import { lowerNativeMaterial } from "../../../engine/src/shaders/native/native_material.ts";
 import { createNativeMaterialBindings } from "../../../engine/src/gpu/NativeMaterialBindings.ts";
 
 const status = document.querySelector<HTMLElement>("#status");

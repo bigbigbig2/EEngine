@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import "../../tests/webgpu-test-globals.mjs";
+import "../webgpu-test-globals.mjs";
 globalThis.GPUColorWrite = { ALL: 15 };
 import { RenderPipelineCache } from "../../.test-dist/gpu/GPUDescriptorCaches.js";
 const descriptor = () => ({

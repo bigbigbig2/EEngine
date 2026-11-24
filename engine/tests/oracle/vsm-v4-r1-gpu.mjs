@@ -1,12 +1,12 @@
-import { VSM_DEPTH_BOUNDS_WGSL } from "../../.test-dist/shaders/vsm_depth_bounds.js";
-import { VSM_INVALIDATION_WGSL } from "../../.test-dist/shaders/vsm_invalidation.js";
-import { VSM_RECEIVER_DEMAND_WGSL } from "../../.test-dist/shaders/vsm_receiver_demand.js";
-import { VSM_ALLOCATE_PAGES_WGSL } from "../../.test-dist/shaders/vsm_allocate_pages.js";
-import { VSM_ATLAS_PAGE_CLEAR_WGSL } from "../../.test-dist/shaders/vsm_atlas_raster.js";
+import { VSM_DEPTH_BOUNDS_WGSL } from "../../.test-dist/shaders/vsm/vsm_depth_bounds.js";
+import { VSM_INVALIDATION_WGSL } from "../../.test-dist/shaders/vsm/vsm_invalidation.js";
+import { VSM_RECEIVER_DEMAND_WGSL } from "../../.test-dist/shaders/vsm/vsm_receiver_demand.js";
+import { VSM_ALLOCATE_PAGES_WGSL } from "../../.test-dist/shaders/vsm/vsm_allocate_pages.js";
+import { VSM_ATLAS_PAGE_CLEAR_WGSL } from "../../.test-dist/shaders/vsm/vsm_atlas_raster.js";
 import { GPU_INSTANCE_RECORD_OFFSETS, packGpuInstanceRecords } from "../../.test-dist/gpu/GpuInstanceAbi.js";
 import { VSM_DIMENSIONS_WORD, VSM_RESIDENCY_CONSTANT_BYTES } from "../../.test-dist/gpu/GpuVsmProjectionAbi.js";
 import { VSM_PAGE_WORK_WORDS } from "../../.test-dist/gpu/GpuVsmAdmissionAbi.js";
-import { VSM_CASTER_SNAPSHOT_BYTES } from "../../.test-dist/shaders/vsm_depth_bounds.js";
+import { VSM_CASTER_SNAPSHOT_BYTES } from "../../.test-dist/shaders/vsm/vsm_depth_bounds.js";
 import { packVsmProjection } from "../../.test-dist/render/vsm/VsmProjection.js";
 import { vsmWorldPageEntryIndex, vsmEntriesPerClipLevel } from "../../.test-dist/render/vsm/VsmPageState.js";
 

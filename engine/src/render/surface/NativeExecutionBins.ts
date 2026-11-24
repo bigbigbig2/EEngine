@@ -10,7 +10,7 @@ import {
   NATIVE_EXECUTION_TILE_WORDS,
   NATIVE_EXECUTION_SHARED_BYTES,
   NATIVE_EXECUTION_WORKGROUP_SIZE,
-} from "../../shaders/native_execution_bins.js";
+} from "../../shaders/native/native_execution_bins.js";
 import {
   NATIVE_TEMPORAL_SEED_FORMAT,
   NATIVE_TEMPORAL_SEED_VIEW_BYTES

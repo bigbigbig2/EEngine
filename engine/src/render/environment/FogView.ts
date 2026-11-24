@@ -23,7 +23,7 @@ import {
 } from "../../gpu/LightDatabase.js";
 import { LOCAL_LIGHT_TYPES_WGSL, LOCAL_LIGHT_HEADER_WORDS } from "../../gpu/GpuLocalLightWorkAbi.js";
 import { VSM_PROJECTION_CONSTANT_BYTES } from "../../gpu/GpuVsmProjectionAbi.js";
-import { vsmSamplingWgsl } from "../../shaders/vsm_sampling.js";
+import { vsmSamplingWgsl } from "../../shaders/vsm/vsm_sampling.js";
 import { ATMOSPHERE_RUNTIME_WGSL } from "../../shaders/atmosphere/runtime.js";
 import { beginNativeComputePass, recordNativeFact } from "../../devtools/NativeScopes.js";
 import type { ResourceAccounting, ResourceHandle } from "../../gpu/ResourceAccounting.js";

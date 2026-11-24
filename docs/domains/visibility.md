@@ -10,15 +10,15 @@ verifies:
     - engine/src/gpu/GpuVisibilityKeyAbi.ts
     - engine/src/shaders/view_geometry_selection.ts
     - engine/src/shaders/view_geometry_packet.ts
-    - engine/src/shaders/native_packet_visibility.ts
+    - engine/src/shaders/native/native_packet_visibility.ts
     - engine/src/render/vsm/VsmAllocatePagesPass.ts
     - engine/src/render/vsm/VsmAtlasRasterPass.ts
     - engine/src/render/vsm/VsmGeometryRaster.ts
     - engine/src/render/vsm/VsmDepthBoundsPass.ts
     - engine/src/render/vsm/VsmInvalidationPass.ts
-    - engine/src/shaders/vsm_allocate_pages.ts
-    - engine/src/shaders/vsm_caster_invalidation.ts
-    - engine/src/shaders/vsm_geometry.ts
+    - engine/src/shaders/vsm/vsm_allocate_pages.ts
+    - engine/src/shaders/vsm/vsm_caster_invalidation.ts
+    - engine/src/shaders/vsm/vsm_geometry.ts
 ---
 
 # Visibility & VSM

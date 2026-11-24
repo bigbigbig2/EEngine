@@ -14,7 +14,7 @@ import {
   giRadianceClampLuminance,
   giScreenWgsl,
   type GiScreenStage
-} from "../../shaders/gi_screen.js";
+} from "../../shaders/gi/gi_screen.js";
 import { GiGpuOwner } from "./GiGpuOwner.js";
 import type { GiWorldLighting } from "./GiWorldLighting.js";
 

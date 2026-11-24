@@ -1,6 +1,6 @@
 // Frozen test-only production baseline at ca994897; never imported by engine/src.
 import { VSM_MAX_CLIP_LEVELS } from "/engine/.test-dist/gpu/GpuVsmProjectionAbi.js";
-import { VSM_PAGE_TABLE_WGSL } from "/engine/.test-dist/shaders/vsm_page_table.js";
+import { VSM_PAGE_TABLE_WGSL } from "/engine/.test-dist/shaders/vsm/vsm_page_table.js";
 /** Complete-domain unique requests. Portable 64-lane hierarchical prefix;
  * no wave assumptions, global tickets, or pixel-dependent capacity. */
 export const VSM_DEMAND_SCAN_WGSL = /* wgsl */ `

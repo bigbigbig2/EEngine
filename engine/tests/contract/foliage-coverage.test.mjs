@@ -162,7 +162,7 @@ test("mean-alpha products authenticate color encoding and independently publish 
 });
 
 test("complete VSM attribute union includes the object domain without truncating sources", async () => {
-  const { vsmAttributeLayout } = await import("../../.test-dist/shaders/vsm_prepared_raster.js");
+  const { vsmAttributeLayout } = await import("../../.test-dist/shaders/vsm/vsm_prepared_raster.js");
   const { planVsmGeometryChunks } = await import("../../.test-dist/gpu/GpuVsmGeometryAbi.js");
   const attributes = vsmAttributeLayout(127);
   assert.equal(attributes.vectors, 8);
@@ -177,7 +177,7 @@ test("complete VSM attribute union includes the object domain without truncating
 test("alpha mip ceiling changes sampling resources without multiplying programs per numeric ceiling", async () => {
   const { AppearanceGraphBuilder, snapshotAppearanceTexture } = await import("../../.test-dist/material/AppearanceGraph.js");
   const { compileAppearanceGraph } = await import("../../.test-dist/material/AppearanceGraphCompiler.js");
-  const { lowerNativeMaterial } = await import("../../.test-dist/shaders/native_material.js");
+  const { lowerNativeMaterial } = await import("../../.test-dist/shaders/native/native_material.js");
   const { createNativeMaterialBindings } = await import("../../.test-dist/gpu/NativeMaterialBindings.js");
   const { encodeGpuTextureRef } = await import("../../.test-dist/gpu/GpuTextureRefAbi.js");
   globalThis.GPUShaderStage = { COMPUTE: 4, FRAGMENT: 2 };

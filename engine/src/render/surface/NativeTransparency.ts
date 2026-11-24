@@ -8,7 +8,7 @@ import { VIEW_GEOMETRY_BIN_WORDS } from "../../gpu/ViewGeometryAbi.js";
 import { GpuBindGroupCache } from "../../gpu/GpuBindGroupResourceCache.js";
 import { beginNativeRenderPass, recordNativeFact } from "../../devtools/NativeScopes.js";
 import type { ResourceHandle } from "../../gpu/ResourceAccounting.js";
-import { NATIVE_OIT_LAYER_COUNT } from "../../shaders/native_transparency.js";
+import { NATIVE_OIT_LAYER_COUNT } from "../../shaders/native/native_transparency.js";
 import { PreparedComputePipeline } from "../../gpu/PreparedPipeline.js";
 
 export interface NativeTransparencyFrame {

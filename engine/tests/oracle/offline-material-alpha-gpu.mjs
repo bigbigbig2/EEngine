@@ -7,7 +7,7 @@ import { GPUCommandContext } from "../../.test-dist/framegraph/GPUCommandContext
 import { TextureResidency } from "../../.test-dist/gpu/TextureResidency.js";
 import { createNativeMaterialBindings } from "../../.test-dist/gpu/NativeMaterialBindings.js";
 import { compileCanonicalMaterial } from "../../.test-dist/material/CanonicalMaterial.js";
-import { lowerNativeMaterial } from "../../.test-dist/shaders/native_material.js";
+import { lowerNativeMaterial } from "../../.test-dist/shaders/native/native_material.js";
 import { StandardMaterial } from "../../.test-dist/material/StandardMaterial.js";
 import { Texture } from "../../.test-dist/texture/Texture.js";
 

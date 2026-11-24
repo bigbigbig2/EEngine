@@ -3,7 +3,7 @@
 // submission so every frame is stepped explicitly, and reads back the production
 // GI products (D, screen rays, world directory) without changing them.
 import { GI_WORLD_STORE_ABI as STORE } from "../../../engine/src/render/gi/GiV3Abi.ts";
-import { GI_SCREEN_RAY_CLASS } from "../../../engine/src/shaders/gi_screen.ts";
+import { GI_SCREEN_RAY_CLASS } from "../../../engine/src/shaders/gi/gi_screen.ts";
 
 const RAY_NAMES = Object.fromEntries(Object.entries(GI_SCREEN_RAY_CLASS).map(([k, v]) => [v, k]));
 const lum = (r, g, b) => 0.2126 * r + 0.7152 * g + 0.0722 * b;

@@ -503,8 +503,8 @@ Paths below are relative to `engine/src/`, unless otherwise specified.
 
 | File | Change and reason |
 | --- | --- |
-| `shaders/native_surface_aux.ts` | Stable resource identity; local hard replacement separated from soft reactive; positive reverse-Z validity; bounded actual MASK coverage edge hint. |
-| `shaders/native_surface.ts` | Publishes MASK status to the existing temporal aux product. |
+| `shaders/native/native_surface_aux.ts` | Stable resource identity; local hard replacement separated from soft reactive; positive reverse-Z validity; bounded actual MASK coverage edge hint. |
+| `shaders/native/native_surface.ts` | Publishes MASK status to the existing temporal aux product. |
 | `render/surface/NativeSurfaceAux.ts` | CPU mask semantics match the production hard/soft distinction. |
 | `render/temporal/NativeTemporalFactsPass.ts` | Documents the actual motion and mask contract; keeps transactional identity ownership. |
 | `render/passes/fsr3/Fsr3PrepareReactivityPass.ts` | Consumes local validity/replacement as disocclusion; guards zero-motion division. |

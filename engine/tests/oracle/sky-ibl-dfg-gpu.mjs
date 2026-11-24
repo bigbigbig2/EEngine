@@ -1,5 +1,5 @@
 import { PHYSICAL_SKY_DFG_WGSL } from "../../.test-dist/shaders/physical_sky_ibl.js";
-import { ENVIRONMENT_BRDF_WGSL } from "../../.test-dist/shaders/native_environment_brdf.js";
+import { ENVIRONMENT_BRDF_WGSL } from "../../.test-dist/shaders/native/native_environment_brdf.js";
 
 const check = (condition, message) => {
   if (!condition) throw new Error(message);

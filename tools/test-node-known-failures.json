@@ -410,7 +410,7 @@
       "file": "engine/tests/contract/native-visibility.test.mjs",
       "test": "D:\\shu\\engine\\engine\\tests\\contract\\native-visibility.test.mjs",
       "category": "stale:retired-module",
-      "reason": "Imports shaders/native_visibility.js, deleted in 7e02b45a (V6 M2); passed only against a stale .test-dist. Retire or port with the native visibility owner."
+      "reason": "Imports shaders/native/native_visibility.js, deleted in 7e02b45a (V6 M2); passed only against a stale .test-dist. Retire or port with the native visibility owner."
     },
     {
       "file": "engine/tests/contract/oegpack-offline-product.test.mjs",

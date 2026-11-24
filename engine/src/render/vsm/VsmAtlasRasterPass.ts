@@ -7,7 +7,7 @@ import {
   VSM_PROJECTION_CONSTANT_BYTES as VSM_ABI_BYTES
 } from "../../gpu/GpuVsmProjectionAbi.js";
 import { PreparedComputePipeline, PreparedRenderPipeline } from "../../gpu/PreparedPipeline.js";
-import { VSM_PAGE_COMMIT_WGSL } from "../../shaders/vsm_page_commit.js";
+import { VSM_PAGE_COMMIT_WGSL } from "../../shaders/vsm/vsm_page_commit.js";
 import { packVsmProjection, VSM_DEPTH_RANGE_BYTE_OFFSET, VSM_DEPTH_RANGE_BYTES } from "./VsmProjection.js";
 import { VsmGeometryRaster } from "./VsmGeometryRaster.js";
 import { nativeWinnerGeometry } from "../ResidentWinnerGeometry.js";
@@ -20,10 +20,10 @@ import type { GPUCommandContext } from "../../framegraph/GPUCommandContext.js";
 import type { GraphicsContext } from "../../gpu/GraphicsContext.js";
 import type { GpuRenderWorldRuntime } from "../../gpu/GpuRenderWorld.js";
 import { resolveTextureView } from "../RenderTargetViews.js";
-import { VSM_ATLAS_PAGE_CLEAR_WGSL } from "../../shaders/vsm_atlas_raster.js";
+import { VSM_ATLAS_PAGE_CLEAR_WGSL } from "../../shaders/vsm/vsm_atlas_raster.js";
 import type { VsmDirectionalFrameConstants } from "./VsmReceiverDemandPass.js";
 import type { VsmResources } from "./VsmResources.js";
-import { VSM_CONTENT_VERSION_WGSL } from "../../shaders/vsm_content_version.js";
+import { VSM_CONTENT_VERSION_WGSL } from "../../shaders/vsm/vsm_content_version.js";
 import { VsmSamplingPublicationPass } from "./VsmSamplingPublicationPass.js";
 
 export interface VsmAtlasRasterInputs {

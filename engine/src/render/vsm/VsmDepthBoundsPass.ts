@@ -15,9 +15,9 @@ import {
   VSM_CASTER_DAMAGE_RECORD_BYTES,
   VSM_CASTER_DAMAGE_HEADER_BYTES,
   VSM_RESIDENCY_INFLUENCE_WORDS
-} from "../../shaders/vsm_depth_bounds.js";
-import { VSM_CASTER_INVALIDATION_WGSL } from "../../shaders/vsm_caster_invalidation.js";
-import { VSM_SPATIAL_COVERAGE_WGSL } from "../../shaders/vsm_spatial_coverage.js";
+} from "../../shaders/vsm/vsm_depth_bounds.js";
+import { VSM_CASTER_INVALIDATION_WGSL } from "../../shaders/vsm/vsm_caster_invalidation.js";
+import { VSM_SPATIAL_COVERAGE_WGSL } from "../../shaders/vsm/vsm_spatial_coverage.js";
 import { GeometryPageStreamingRuntimeV1 } from "../../gpu/GeometryPageStreamingRuntime.js";
 import type { VirtualGeometryResidency } from "../../gpu/VirtualGeometryResidency.js";
 import type { VsmResources } from "./VsmResources.js";

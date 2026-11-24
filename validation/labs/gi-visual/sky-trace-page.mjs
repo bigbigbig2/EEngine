@@ -5,7 +5,7 @@
 // world trace of the last captured rays on the CPU (same lookup, DDA, planar test and
 // coverage as gi_world_trace_level) and returns, per ray, the expected blocking mass
 // by blocker category (BLOCKER_FIELDS), so lost sky energy can be attributed.
-import { GI_SCREEN_ABI, GI_SCREEN_PROBE_REGIONS as REGION } from "../../../engine/src/shaders/gi_screen.ts";
+import { GI_SCREEN_ABI, GI_SCREEN_PROBE_REGIONS as REGION } from "../../../engine/src/shaders/gi/gi_screen.ts";
 import { GI_WORLD_STORE_ABI as STORE } from "../../../engine/src/render/gi/GiV3Abi.ts";
 import { BLOCKER_FIELDS } from "./sky-trace-fields.mjs";
 

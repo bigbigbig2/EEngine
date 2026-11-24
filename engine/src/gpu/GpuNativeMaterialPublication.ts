@@ -1,7 +1,7 @@
 import { validateAlphaHash, type AlphaHashProfile } from "../material/AlphaHash.js";
 import type { ResourceAccounting, ResourceHandle } from "./ResourceAccounting.js";
-import type { NativeMaterialProgram } from "../shaders/native_material.js";
-import { nativeMaterialParameters } from "../shaders/native_material.js";
+import type { NativeMaterialProgram } from "../shaders/native/native_material.js";
+import { nativeMaterialParameters } from "../shaders/native/native_material.js";
 import { AppearanceProgramRegistry } from "./AppearanceProgramRegistry.js";
 import type {
   AppearanceProgramDescriptor,

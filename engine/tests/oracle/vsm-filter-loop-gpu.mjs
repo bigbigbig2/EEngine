@@ -1,6 +1,6 @@
-import { VSM_SAMPLING_WGSL, vsmSamplingWgsl } from "../../.test-dist/shaders/vsm_sampling.js";
-import { VSM_RECEIVER_DEMAND_WGSL } from "../../.test-dist/shaders/vsm_receiver_demand.js";
-import { VSM_FILTER_SUPPORT_WGSL } from "../../.test-dist/shaders/vsm_filter_support.js";
+import { VSM_SAMPLING_WGSL, vsmSamplingWgsl } from "../../.test-dist/shaders/vsm/vsm_sampling.js";
+import { VSM_RECEIVER_DEMAND_WGSL } from "../../.test-dist/shaders/vsm/vsm_receiver_demand.js";
+import { VSM_FILTER_SUPPORT_WGSL } from "../../.test-dist/shaders/vsm/vsm_filter_support.js";
 import {
   VSM_PROJECTION_CONSTANT_BYTES,
   VSM_DIMENSIONS_WORD,

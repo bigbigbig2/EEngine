@@ -1,10 +1,10 @@
 import assert from "node:assert/strict";
 import { VIRTUAL_TEXTURE_SAMPLE_WGSL, virtualTextureSampleWgsl } from "../../.test-dist/shaders/virtual_texture.js";
 import { nativeSurfaceDebugWgsl } from "../../.test-dist/shaders/render_debug_view.js";
-import { nativeSurfaceDescriptor } from "../../.test-dist/shaders/native_surface.js";
+import { nativeSurfaceDescriptor } from "../../.test-dist/shaders/native/native_surface.js";
 import { AppearanceGraphBuilder } from "../../.test-dist/material/AppearanceGraph.js";
 import { compileAppearanceGraph } from "../../.test-dist/material/AppearanceGraphCompiler.js";
-import { lowerNativeMaterial } from "../../.test-dist/shaders/native_material.js";
+import { lowerNativeMaterial } from "../../.test-dist/shaders/native/native_material.js";
 import { VirtualTextureAtlasPreview } from "../../.test-dist/gpu/VirtualTextureAtlasPreview.js";
 import { GraphicsContext } from "../../.test-dist/gpu/GraphicsContext.js";
 import { GPUCommandContext } from "../../.test-dist/framegraph/GPUCommandContext.js";

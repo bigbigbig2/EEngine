@@ -5,7 +5,7 @@ import {
 } from "../../.test-dist/render/reflections/ScreenSpaceReflectionsSettings.js";
 import { packSssrReceiver, SSSR_COUNT_BYTES, SSSR_INDIRECT_ARGS_BYTES, SSSR_PREPARE_ARGS_OFFSET } from "../../.test-dist/render/reflections/SssrAbi.js";
 import { encodeFloat16, decodeFloat16 } from "../../.test-dist/core/Float16.js";
-import { SSSR_INTERSECT_WGSL } from "../../.test-dist/shaders/sssr_intersect.js";
+import { SSSR_INTERSECT_WGSL } from "../../.test-dist/shaders/sssr/sssr_intersect.js";
 import { NATIVE_TEMPORAL_SEED_FORMAT, packTemporalSeedCpu } from "../../.test-dist/gpu/FinalPixelAbi.js";
 import { FULLSCREEN_TRIANGLE_VERTEX_WGSL } from "../../.test-dist/shaders/fullscreen_triangle.js";
 

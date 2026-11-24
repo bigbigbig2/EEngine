@@ -8,7 +8,7 @@ import { AO_MODES, AO_PROFILES, type AmbientOcclusionMode } from "./AmbientOcclu
 import type { XeGtaoPreparedFields } from "./XeGtaoPreparationPass.js";
 import type { XeGtaoMainProducts } from "./XeGtaoMainPass.js";
 import type { XeGtaoTemporal, XeGtaoTemporalBinder } from "./XeGtaoTemporal.js";
-import { xeGtaoFilterWgsl } from "../../shaders/xegtao_filter.js";
+import { xeGtaoFilterWgsl } from "../../shaders/xegtao/xegtao_filter.js";
 
 /** Fixed geometry filters and full-resolution reconstruction; scalar temporal
  * ownership is supplied by the current View, never kept by this device pass. */

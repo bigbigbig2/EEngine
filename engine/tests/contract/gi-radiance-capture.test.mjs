@@ -8,7 +8,7 @@ globalThis.GPUTextureUsage ??= { COPY_SRC: 1, COPY_DST: 2, TEXTURE_BINDING: 4, S
 globalThis.GPUMapMode ??= { READ: 1, WRITE: 2 };
 globalThis.GPUColorWrite ??= { RED: 1, GREEN: 2, BLUE: 4, ALPHA: 8, ALL: 15 };
 const { GI_RADIANCE_SUN_CLAMP, giRadianceCaptureWgsl, giRadianceClampLuminance } = await import(
-  "../../.test-dist/shaders/gi_screen.js"
+  "../../.test-dist/shaders/gi/gi_screen.js"
 );
 
 test("GI U1 radiance capture ceiling: a multiple of the sun's white-diffuse luminance", () => {

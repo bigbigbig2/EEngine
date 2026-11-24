@@ -6,7 +6,7 @@ verifies:
     - engine/src/render/ViewGeometryExecution.ts
     - engine/src/shaders/view_geometry_selection.ts
     - engine/src/shaders/view_geometry_packet.ts
-    - engine/src/shaders/native_packet_visibility.ts
+    - engine/src/shaders/native/native_packet_visibility.ts
     - engine/src/geometry/GeometryHierarchy.ts
     - engine/src/gpu/GpuVisibilityKeyAbi.ts
     - engine/src/render/HierarchicalZBuffer.ts

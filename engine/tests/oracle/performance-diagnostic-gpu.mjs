@@ -1,4 +1,4 @@
-import { vsmReceiverDemandDiagnosticWgsl } from "../../.test-dist/shaders/vsm_receiver_demand.js";
+import { vsmReceiverDemandDiagnosticWgsl } from "../../.test-dist/shaders/vsm/vsm_receiver_demand.js";
 
 export async function runPerformanceDiagnosticGpuOracle(device) {
   const source = vsmReceiverDemandDiagnosticWgsl();

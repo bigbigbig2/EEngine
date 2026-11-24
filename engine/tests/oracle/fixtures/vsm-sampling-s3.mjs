@@ -1,5 +1,5 @@
 // Frozen pre-filter-change S3 sampling; test-only, never production.
-import { VSM_PAGE_TABLE_WGSL } from "../../../.test-dist/shaders/vsm_page_table.js";
+import { VSM_PAGE_TABLE_WGSL } from "../../../.test-dist/shaders/vsm/vsm_page_table.js";
 
 /**
  * Directional VSM sampling shared by the Surface direct-light consumer.

@@ -13,9 +13,9 @@ verifies:
     - engine/src/render/ao/XeGtaoMainPass.ts
     - engine/src/render/environment/PhysicalEnvironmentRuntime.ts
     - engine/src/render/gi/GiSdfClipmap.ts
-    - engine/src/shaders/gi_trace.ts
-    - engine/src/shaders/gi_screen.ts
-    - engine/src/shaders/gi_voxel-LICENSE.txt
+    - engine/src/shaders/gi/gi_trace.ts
+    - engine/src/shaders/gi/gi_screen.ts
+    - engine/src/shaders/gi/gi_voxel-LICENSE.txt
 ---
 
 # Renderer 与效果：现役开源来源与许可账本
@@ -86,7 +86,7 @@ verifies:
 
 ## 6. 全局光照（方案 S，P2-3 起世界端为网格 SDF）
 
-随包许可：`engine/src/shaders/gi_voxel-LICENSE.txt`（Solstice MIT，文件名沿用体素时代，现只覆盖屏幕端数学）。WebGIYA 的 `engine/src/render/assets/surfel-gi/{LICENSE.webgiya.txt, NOTICE.txt, source.json, blue-noise-rgba8.bin}` 随 Surfel GI V2 在 W5 删除。
+随包许可：`engine/src/shaders/gi/gi_voxel-LICENSE.txt`（Solstice MIT，文件名沿用体素时代，现只覆盖屏幕端数学）。WebGIYA 的 `engine/src/render/assets/surfel-gi/{LICENSE.webgiya.txt, NOTICE.txt, source.json, blue-noise-rgba8.bin}` 随 Surfel GI V2 在 W5 删除。
 
 | 上游来源 / Revision / License | 源参考文件与函数 | 本地 Owner → 产品 → 消费者 | 采用状态与边界 |
 | :--- | :--- | :--- | :--- |

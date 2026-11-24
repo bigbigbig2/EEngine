@@ -3,7 +3,7 @@ import { GPUCommandContext } from "../../.test-dist/framegraph/GPUCommandContext
 import { GraphicsContext } from "../../.test-dist/gpu/GraphicsContext.js";
 import { decodeFloat16 } from "../../.test-dist/core/Float16.js";
 import assert from "node:assert/strict";
-import { NATIVE_OIT_WEIGHT_WGSL, NATIVE_OIT_TARGETS } from "../../.test-dist/shaders/native_transparency.js";
+import { NATIVE_OIT_WEIGHT_WGSL, NATIVE_OIT_TARGETS } from "../../.test-dist/shaders/native/native_transparency.js";
 import { EnvironmentResolvePass } from "../../.test-dist/render/passes/EnvironmentResolvePass.js";
 import { AppearanceProgramRegistry } from "../../.test-dist/gpu/AppearanceProgramRegistry.js";
 

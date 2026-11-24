@@ -5,7 +5,7 @@ import type { FrameGraph } from "../../framegraph/FrameGraph.js";
 import type { ResourceId } from "../../framegraph/ResourceHandle.js";
 import type { ResourceAccounting, ResourceHandle } from "../../gpu/ResourceAccounting.js";
 import { resolveTextureView } from "../RenderTargetViews.js";
-import { XE_GTAO_TEMPORAL_WGSL } from "../../shaders/xegtao_temporal.js";
+import { XE_GTAO_TEMPORAL_WGSL } from "../../shaders/xegtao/xegtao_temporal.js";
 import type { XeGtaoPreparedFields } from "./XeGtaoPreparationPass.js";
 import type { XeGtaoMainProducts } from "./XeGtaoMainPass.js";
 import { NATIVE_TEMPORAL_SEED_VIEW_BYTES } from "../../gpu/FinalPixelAbi.js";
