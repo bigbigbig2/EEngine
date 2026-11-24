@@ -338,7 +338,10 @@ let p  = vec3f(ip) * q;                              // q 是 2 的幂，乘法�
 粗层包复用现有 bootstrap 机制（组标志 `bootstrap`、资产记录的 `bootstrapPageBegin/Count`、头部的 bootstrap 页号表），不单独占头部字段，也不另建偏移表（2026-11-24 改，见植被工作线决策记录 M1-7）：
 
 - **哪些组带 bootstrap 标志**：非植被资产照旧（完整的终端根割）；装配域和斑块域是最粗 3 级载荷组（`bootstrapLevels = 3`），加上所有没有更粗父级的载荷组；D5 保留体素时，体素根组也带（数据随 M3）。PART_PROXY 组不分页（§3.4），不在任何页里。
-- **bootstrap 组集合的校验规则**（2026-11-24 定，C++ `ValidateOegPackV7File`、控制段 / 查询段检查与 TS `openOegPackV7` 一致）：普通资产和部件资产要求 bootstrap 组集合**等于**细化 DAG 的根组集合（与 V4 相同）；装配域和斑块域要求集合**包含**全部根组，并且**向上封闭**（bootstrap 组的每个父组也带 bootstrap 标志）。按层数切出的集合天然满足（父组 `lodLevel` 必大于子组），cook 不改；从 bootstrap 组出发的可达性检查（无不可达洞）两类资产共用。读包时按资产标志区分装配域 / 斑块域，不依赖 cook 参数 `bootstrapLevels`。
+- **bootstrap 组集合的校验规则**（2026-11-24 定，C++ `ValidateOegPackV7File`、控制段 / 查询段检查与 TS `openOegPackV7` 一致）：普通资产和部件资产要求 bootstrap 组集合**等于**细化 DAG 的根组集合（与 V4 相同）；装配域和斑块域要求集合**包含**全部根组，并且**向上封闭**（bootstrap 组的每个父组也带 bootstrap 标志）。按层数切出的集合天然满足（父组 `lodLevel` 必大于子组）；从 bootstrap 组出发的可达性检查（无不可达洞）两类资产共用。读包时按资产标志区分装配域 / 斑块域，不依赖 cook 参数 `bootstrapLevels`。
+- **PART_PROXY 组不带 bootstrap**（2026-11-24 M1-8 实现决定，用户授权代为决定）：PART_PROXY 组没有页（`pageId = 0xffffffff`），首帧不需要它的载荷；根组判定、向上封闭和资产 bootstrap 页推导都只看载荷组（PART_PROXY 组的入边照算，但它本身不参与集合比较）。`SerializeAssemblyDomainV5` 对 PART_PROXY 组不置 bootstrap（撤销原文"cook 不改"；V4 与普通资产不受影响）。读包时 PART_PROXY 组带 bootstrap 即拒绝。
+- **0 组资产**（地面接管的斑块域，`kGroundHandoff`）：只有 PART_REF 层级，没有组、没有页。斑块域允许 `groupCount = 0`、`bootstrapPageCount = 0`，首帧由 PART_REF 指向的部件资产各自的 bootstrap 页回答；普通、部件、非斑块装配域仍要求 ≥ 1 个 bootstrap 页。装页核心与读包器只在 V5 路径按资产标志放宽，V4 不变。
+- **层级修补**：组包时 `PART_REF` 节点不加 `nodeBase`（它的载荷是域内部件实例序号，不是节点号），只有组叶子加 `groupBase`、内部节点加 `nodeBase`。
 - **SDF 段**：植被路径写的 OEGPACK 7 不带网格 SDF（`sdfSectionOffset = sdfSectionBytes = 0`）。现有网格 SDF 从资产的精确叶子割生成（GI P2-1a / P2-1b，`83964040`），装配域和斑块域没有精确叶子；植被 SDF 由 GI 工作线在需要时补。
 - **植被段**放在元数据里：紧跟 SDF 段（没有 SDF 段时紧跟 asset block 目录），16 B 对齐。所以它被 `packContentHash` 覆盖，启动时随元数据 `[0, pageBlobOffset)` 一起读进来。
 - **页数据顺序**（从 `pageBlobOffset` 起）：bootstrap 页（页号从 0 起连续，每页几何块、查询块）→ 图集 blob（先基础级 `pool = 0` 的页，再完整级，M4 填）→ 非 bootstrap 页 → 地面 blob（M5 填）→ SDF 页。

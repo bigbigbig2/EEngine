@@ -223,6 +223,7 @@ verifies:
 - 2026-11-24 M1-7 + M1-8 的三项实现决定（用户授权代为决定）：(1) 装配域进控制段和查询段，布局不变，只放宽 V5 meshlet 头、PART_PROXY 组 0 cluster、装配域 `sourceTriangleCount = 0`（查询割按 I15 在运行时从组图取，不另建格式）；(2) M2-1 之前只有植被路径写 OEGPACK 7（实现设计 §5.1「实施偏离」），原流程仍出 OEGPACK 6，避免运行时读不了的 7 包混进示例资产；(3) "可加载"在 M2-1 之前定义为 C++ `ValidateOegPackV7File` 与 TS `openOegPackV7` 全部通过、两边的 `firstFrameEnd` 相同。部件改用 V5 cook（量化），步长按 §3.5 容差除以放置最大缩放。
 - 2026-11-24 M1-8 bootstrap 校验规则（用户确认，实现设计 §3.9）：原校验要求 bootstrap 组 = 细化 DAG 根组，与装配域取最粗 3 级必然冲突（第 2、3 级有父级）。装配域、斑块域改为"包含全部根组且向上封闭"，普通资产和部件资产保持"等于根组"；按资产标志区分，不看 `bootstrapLevels`；C++ 与 TS 同步，合成包 oracle 加两条反例（装配域 bootstrap 组的父组不是 bootstrap；普通资产非根组带 bootstrap）。
 - 2026-11-24 M1-8 植被包不写网格 SDF（用户确认）：`sdfSectionOffset / sdfSectionBytes` 为 0。核对 `83964040`：网格 SDF 从精确叶子割生成（"装配 SDF"指离线装配进程里的 SDF 计算，不是植被装配域），装配域和斑块域没有精确叶子，不能沿用；植被 SDF 由 GI 工作线在需要时补。
+- 2026-11-24 M1-7 + M1-8 写包的四项实现决定（用户授权代为决定，实现设计 §3.9 已同步）：(1) 地面接管的斑块域是 0 组 0 页资产，V5 读写包允许斑块域 `groupCount = 0`、`bootstrapPageCount = 0`，首帧靠 PART_REF 与部件自己的 bootstrap 页；其余资产仍要求 ≥ 1 个 bootstrap 页。理由：给它造假组会多占首帧字节且画面无贡献；性能/画质无损。(2) PART_PROXY 组不带 bootstrap（没有页），bootstrap 集合比较只看载荷组，cook 对 PART_PROXY 不置位，撤销 §3.9"cook 不改"。理由：否则页推导要处理 pageId = 0xffffffff，且语义上它不占首帧；无性能/画质影响。(3) 组包层级修补对 `PART_REF` 单独分支，不加 nodeBase。理由：它存部件实例序号，加偏移会让运行时展开到错误部件。(4) `vegetation-assembly` 的部件 cook 改为 `CookGeometryAssetV5`，步长 = `ChoosePositionStepLog2V5(0.125 mm ÷ 放置最大缩放, 部件最大 |坐标|)`。理由：OEGPACK 7 只有量化格式，粗层误差 E_proxy 也须按量化后组误差算（含 δ），画质按 §3.5 容差保证。
 
 ## 待验证问题
 
