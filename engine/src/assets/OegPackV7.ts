@@ -10,7 +10,7 @@
 import { readAssetBlock, decodeAssetBlock, type AssetBlock } from "./AssetBlocks.js";
 import { GEOMETRY_LAYOUT_V5 } from "./GeometryLayoutV5.generated.js";
 import type { RangeReadablePackV6 } from "./OegPackV6.js";
-import { decodeVegetationSection, type PackImport, type VegetationSection } from "./geometry-product/VegetationSections.js";
+import { decodeVegetationSection, VEGETATION_TABLE, type PackImport, type VegetationSection } from "./geometry-product/VegetationSections.js";
 
 const MAGIC = [79, 69, 71, 80, 65, 67, 75, 0];
 const HEADER_BYTES = 352;
@@ -298,6 +298,13 @@ export async function openOegPackV7(source: RangeReadablePackV6, options: OegPac
     if (partBlob.byteLength !== Number(partBytes)) fail("PartInstance blob is truncated");
     cursor = partOffset + partBytes;
   };
+  // Decision 25: reject an over-limit first frame from the claimed extent of the last bootstrap query block
+  // before walking block coverage, so the 64 MiB rule is reported as itself.
+  if (bootstrapPrefix > 0) {
+    const lastQuery = blockOffset + (bootstrapPrefix - 1) * 128 + 64;
+    if (view.getBigUint64(lastQuery + 32, true) + BigInt(w(lastQuery + 40)) > FIRST_FRAME_LIMIT)
+      fail("first-frame range exceeds the 64 MiB bootstrap limit");
+  }
   for (let p = 0; p < pageCount; p++) {
     if (p === bootstrapPrefix) await placePartBlob();
     const page = pageRecords[p]!;
@@ -327,6 +334,16 @@ export async function openOegPackV7(source: RangeReadablePackV6, options: OegPac
   const packContentHash = metadata.slice(176, 208);
   let vegetation: VegetationSection | undefined;
   if (vegBytes !== 0n) {
+    // Decision 25: resolve imports (hash / count / depth) before the section's ordinal-range checks, the
+    // order C++ ValidateOegPackV7File uses, so an import violation is reported as itself.
+    const importDir = Number(vegOffset) + VEGETATION_TABLE.packImport * 16;
+    const importAt = Number(vegOffset) + Number(view.getBigUint64(importDir, true)), importCount = w(importDir + 8);
+    if (importCount > 0 && importAt + importCount * 48 <= Number(vegOffset + vegBytes)) {
+      const early: PackImport[] = [];
+      for (let i = 0; i < importCount; i++)
+        early.push({ packContentHash: metadata.slice(importAt + i * 48, importAt + i * 48 + 32), assetCount: w(importAt + i * 48 + 32) } as PackImport);
+      await resolveImports(early, options);
+    }
     try {
       vegetation = decodeVegetationSection(metadata.subarray(Number(vegOffset), Number(vegOffset + vegBytes)), {
         assetCount, materialCount: 0xffffffff, groupCount, atlasBlobBytes: u64(312)

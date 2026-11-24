@@ -130,6 +130,13 @@ function rehash(bytes) {
   rehashMetadata(bytes);
 }
 
+/** Runs a validation expected to fail; returns the CLI's stderr+stdout text (null when it accepted). */
+function cliReject(path, metadataOnly, imports = []) {
+  const args = ["validate", path, ...(metadataOnly ? ["--metadata-only"] : []), ...imports.flatMap((p) => ["--import", p])];
+  const run = spawnSync(cooker, args, { encoding: "utf8", windowsHide: true, timeout: 120_000 });
+  return run.status === 0 ? null : `${run.stderr}\n${run.stdout}`;
+}
+
 function cliValidate(path, metadataOnly, imports = []) {
   const args = ["validate", path, ...(metadataOnly ? ["--metadata-only"] : []), ...imports.flatMap((p) => ["--import", p])];
   const run = spawnSync(cooker, args, { encoding: "utf8", windowsHide: true, timeout: 120_000 });
@@ -173,8 +180,9 @@ function inflateFirstFrame(bytes, pageBlobOffset) {
       l.v.setBigUint64(at, l.v.getBigUint64(at, true) + BigInt(delta), true);
   const blob = l.table(T_PART_INSTANCE);
   if (blob.count) l.v.setBigUint64(blob.at, BigInt(blob.offset + delta), true);
-  for (let at = 0; at < 320; at += 8)
-    if (Number(l.v.getBigUint64(at, true)) === pageBlobOffset) l.v.setBigUint64(at, BigInt(pageBlobOffset + delta), true);
+  // Header pageBlobOffset stays (metadata unchanged); only fileBytes grows. Both validators must then
+  // report the 64 MiB first-frame rule before any block-coverage check (decision 25).
+  l.v.setBigUint64(136, BigInt(result.length), true);
   return result;
 }
 
@@ -262,6 +270,16 @@ test("OEGPACK 7 oracle: C++ and TS agree on species + cell packs and reject §3.
       l.v.setBigUint64(l.blocks + p * 128 + 32, 0n, true);
     }
   };
+  // Each negative must be rejected for its target rule on both sides (C++ stderr and TS message).
+  const speciesRule = {
+    "装配域 bootstrap 组父组非 bootstrap": /domain bootstrap set omits a refine-DAG root/,
+    "普通资产非根组带 bootstrap": /bootstrap group set does not equal refine-DAG roots/,
+    "首帧范围违例（非前缀页标 bootstrap）": /bootstrap pages are not a page-id prefix/,
+    "PART_PROXY 带 bootstrap": /PART_PROXY group must be an unpaged, non-bootstrap header/,
+    "普通资产 0 bootstrap 页": /asset bootstrap cut is incomplete/,
+    "codec 2 几何块": /OEGPACK 7 blocks admit raw \/ Zstd only/,
+    "非 bootstrap 页块偏移落进首帧范围": /asset block (extent|coverage)/
+  };
   let rejected = 0;
   for (const [name, corrupt] of Object.entries(corruptions)) {
     const bytes = original.slice();
@@ -269,8 +287,15 @@ test("OEGPACK 7 oracle: C++ and TS agree on species + cell packs and reject §3.
     rehash(bytes);
     const path = join(out, `corrupt-${rejected}.oegpack`);
     writeFileSync(path, bytes);
-    assert.equal(cliValidate(path, true), null, `C++ accepts: ${name}`);
-    await assert.rejects(openOegPackV7(memory(bytes)), /./, `TS accepts: ${name}`);
+    const cppMsg = cliReject(path, true);
+    assert.ok(cppMsg !== null, `C++ accepts: ${name}`);
+    const tsMsg = await openOegPackV7(memory(bytes)).then(() => null, (e) => String(e?.message ?? e));
+    assert.ok(tsMsg !== null, `TS accepts: ${name}`);
+    console.log(`[oracle-msg] species ${name}\n  CPP: ${cppMsg.trim().slice(0, 300)}\n  TS: ${tsMsg.slice(0, 300)}`);
+    const want = speciesRule[name];
+    assert.ok(want, `no target rule for ${name}`);
+    assert.match(cppMsg, want, `C++ rejects ${name} for another rule`);
+    assert.match(tsMsg, want, `TS rejects ${name} for another rule`);
     ++rejected;
   }
   assert.equal(rejected, 7);
@@ -301,6 +326,17 @@ test("OEGPACK 7 oracle: C++ and TS agree on species + cell packs and reject §3.
     "首帧超限": (b) => ({ replace: inflateFirstFrame(b, cellA.pageBlobOffset) }),
     "导入包装配域被当部件引用": (b, l) => l.v.setUint32(l.table(T_PART_INSTANCE).offset + 48, speciesDomainOrdinal, true)
   };
+  const cellRule = {
+    "PartInstance blob 落进首帧": /partInstance table (entry|range) is invalid/i,
+    "PartInstance blob 非规范位置": /PartInstance blob is not (the aligned block after the first frame|at the canonical 64 KiB-aligned position)/,
+    "对齐填充非零": /PartInstance blob (alignment )?padding is not zero/,
+    "PartInstance 页哈希错": /PartInstance page hash mismatch/,
+    "导入哈希不符": /imported pack (content )?hash/,
+    "导入深度 >1": /imported pack has (its own )?imports/,
+    "导入个数不符": /imported pack list does not match the PackImport table|import path list does not match the PackImport table/,
+    "首帧超限": /first.frame (range )?exceeds the 64 MiB/,
+    "导入包装配域被当部件引用": /part asset is an (imported )?assembly \/ patch domain/
+  };
   let cellRejected = 0;
   for (const [name, corrupt] of Object.entries(cellCorruptions)) {
     let bytes = cellA.bytes.slice();
@@ -311,8 +347,16 @@ test("OEGPACK 7 oracle: C++ and TS agree on species + cell packs and reject §3.
     const imports = plan.imports ?? [speciesPath];
     const path = join(out, `corrupt-cell-${cellRejected}.oegpack`);
     writeFileSync(path, bytes);
-    assert.equal(cliValidate(path, true, imports), null, `C++ accepts: ${name}`);
-    await assert.rejects(openOegPackV7(memory(bytes), { imports: imports.map((p) => memory(new Uint8Array(readFileSync(p)))) }), /./, `TS accepts: ${name}`);
+    const cppMsg = cliReject(path, true, imports);
+    assert.ok(cppMsg !== null, `C++ accepts: ${name}`);
+    const tsMsg = await openOegPackV7(memory(bytes), { imports: imports.map((p) => memory(new Uint8Array(readFileSync(p)))) })
+      .then(() => null, (e) => String(e?.message ?? e));
+    assert.ok(tsMsg !== null, `TS accepts: ${name}`);
+    console.log(`[oracle-msg] cell ${name}\n  CPP: ${cppMsg.trim().slice(0, 300)}\n  TS: ${tsMsg.slice(0, 300)}`);
+    const want = cellRule[name];
+    assert.ok(want, `no target rule for ${name}`);
+    assert.match(cppMsg, want, `C++ rejects ${name} for another rule`);
+    assert.match(tsMsg, want, `TS rejects ${name} for another rule`);
     ++cellRejected;
   }
   assert.equal(cellRejected, 9);

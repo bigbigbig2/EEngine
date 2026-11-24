@@ -565,6 +565,15 @@ OegPackV7Summary ValidateOegPackV7File(const std::string& path, bool verifyPages
         }
         cursor = partInstanceOffset + blobBytes;
     };
+    // Decision (25): reject an over-limit first frame from the claimed extent of the last bootstrap query
+    // block before walking block coverage, so the 64 MiB rule is reported as itself.
+    if (bootstrapPrefix != 0u) {
+        const auto* lastQuery = bytes.data() + blockOffset + std::size_t(bootstrapPrefix - 1u) * 128u + 64u;
+        std::uint64_t claimedOffset = 0u; std::memcpy(&claimedOffset, lastQuery + 32u, sizeof(claimedOffset));
+        const std::uint64_t claimedEnd = claimedOffset + Word(lastQuery, 40u);
+        if (claimedOffset > kVegetationFirstFrameLimitBytesV5 || claimedEnd > kVegetationFirstFrameLimitBytesV5)
+            throw std::runtime_error("OEGPACK 7 first frame exceeds the 64 MiB limit");
+    }
     for (std::uint32_t pageId = 0u; pageId < pages.size(); ++pageId) {
         const auto& page = pages[pageId];
         if ((page.flags & ~kGroupBootstrap) != 0u || page.decodedBytes == 0u || page.decodedBytes > 262144u ||
