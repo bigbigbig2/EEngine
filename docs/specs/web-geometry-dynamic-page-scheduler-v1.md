@@ -2,7 +2,9 @@
 id: specs/web-geometry-dynamic-page-scheduler-v1
 state: current
 verifies:
-  - engine/src
+  - engine/src/gpu/GeometryPageScheduler.ts
+  - engine/src/gpu/GeometryPageStreamingRuntime.ts
+  - engine/src/gpu/VirtualGeometryResidency.ts
 ---
 # Web Geometry Dynamic Page Scheduler V1
 

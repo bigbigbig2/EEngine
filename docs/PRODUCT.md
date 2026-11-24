@@ -3,7 +3,7 @@ id: product
 state: current
 verifies:
   files:
-    - engine/src
+    - engine/src/index.ts
     - docs/architecture/native-shading.md
 ---
 # EEngine 产品边界

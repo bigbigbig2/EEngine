@@ -2,8 +2,8 @@
 id: webgpu
 state: current
 verifies:
-  - docs/specs
-  - docs/porting
+  - docs/specs/README.md
+  - docs/porting/README.md
 ---
 # EEngine WebGPU 2026 能力合同
 

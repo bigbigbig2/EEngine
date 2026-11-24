@@ -5,11 +5,12 @@ verifies:
   files:
     - package.json
     - engine/package.json
-    - engine/tests
+    - tools/test-node-known-failures.json
     - tools/gpu-oracle.mjs
     - tools/gpu-oracle/registry.mjs
     - tools/check-quick.mjs
     - tools/check-docs.mjs
+    - tools/check-artifacts.mjs
     - tools/test-build.mjs
     - tools/test-node.mjs
     - tools/test-node-known-failures.json
@@ -18,7 +19,7 @@ verifies:
     - validation/labs/gi-visual/closure.mjs
     - validation/labs/architecture-reconstruction/run.mjs
     - validation/package.json
-    - validation/src/runner
+    - validation/src/runner/run-case.mjs
 ---
 
 # 验证体系

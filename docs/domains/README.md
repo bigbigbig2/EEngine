@@ -3,7 +3,7 @@ id: domains/readme
 state: current
 verifies:
   files:
-    - engine/src
+    - engine/src/index.ts
 ---
 
 # 领域与 Owner 索引

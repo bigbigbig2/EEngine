@@ -19,7 +19,8 @@ validation:
   - authored-large K0 trace artifact
 state: current
 verifies:
-  - engine/src
+  - engine/src/assets/web-cook/ProductTaskTrace.ts
+  - engine/src/assets/web-cook/WebCookCoordinator.ts
 ---
 Status: candidate
 Owners: virtual-assets

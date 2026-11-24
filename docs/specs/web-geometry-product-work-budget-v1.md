@@ -19,7 +19,9 @@ validation:
   - authored-large K0 receipt
 state: current
 verifies:
-  - engine/src
+  - engine/src/assets/web-cook/ProductTaskTrace.ts
+  - engine/src/assets/web-cook/CanonicalWindowPlanner.ts
+  - engine/src/assets/web-cook/WebGeometryRuntimeCooker.ts
 ---
 Status: candidate
 Owners: virtual-assets

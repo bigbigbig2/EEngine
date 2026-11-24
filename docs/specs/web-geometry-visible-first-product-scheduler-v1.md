@@ -2,7 +2,7 @@
 id: specs/web-geometry-visible-first-product-scheduler-v1
 state: current
 verifies:
-  - engine/src
+  - engine/src/assets/web-cook/WebCookCoordinator.ts
 ---
 # Web Geometry Visible-First Product Scheduler V1
 

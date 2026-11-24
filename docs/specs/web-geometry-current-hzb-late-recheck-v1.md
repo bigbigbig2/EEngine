@@ -2,7 +2,8 @@
 id: specs/web-geometry-current-hzb-late-recheck-v1
 state: current
 verifies:
-  - engine/src
+  - engine/src/render/CurrentHzbLateRecheck.ts
+  - engine/src/render/ViewGeometryExecution.ts
 ---
 # Web Geometry Current-HZB Late Recheck V1
 

@@ -3,8 +3,8 @@ id: porting/readme
 state: current
 verifies:
   files:
-    - engine/src
-    - tools
+    - engine/src/index.ts
+    - tools/atmosphere-port/README.md
 ---
 
 # EEngine 移植与来源账本

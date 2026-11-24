@@ -4,7 +4,7 @@ state: current
 verifies:
   files:
     - docs/VALIDATION.md
-    - validation/src/runner
+    - validation/src/runner/run-case.mjs
 ---
 # ADR-0014: 独立浏览器验证与性能宿主
 

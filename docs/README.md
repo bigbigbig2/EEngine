@@ -79,4 +79,4 @@ AssetRelease (OELC1 / OEGPACK6 / Image5-6；格式版本见 domains/virtual-asse
 - 每完成一个步骤只改两处：工作线的「状态」，加日志的一条。设计变了就直接改原来那一节，再在决策记录里加一行。
 - 工作线完成后：结论并入对应的 domain 文档和性能基线，工作线两页移到 `history/`。
 - 跨文档引用链接到文档或标题，不写"§11.4"这类章节号。
-- frontmatter：`state: current | history`；`current` 文档在 `verifies.files` 里列出它描述的源码。`npm run check:quick` 会运行 `tools/check-docs.mjs`，检查 `state`、`verifies.files` 里的路径是否存在，以及 current 文档里的相对链接是否有效。
+- frontmatter：`state: current | history`；`current` 文档在 `verifies.files` 里列出它描述的源码。`npm run check:quick` 会运行 `tools/check-docs.mjs`，检查 `state`；`verifies.files` 必须列具体文件（目录会被拒绝），可选 `verifies.symbols: [path#Symbol]` 要求符号确实存在；文档写的版本号（WebABI、OEGPACK）要与代码常量一致；current 文档里的相对链接有效。

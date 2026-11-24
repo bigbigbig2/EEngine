@@ -2,7 +2,8 @@
 id: specs/web-geometry-page-artifact-v1
 state: current
 verifies:
-  - engine/src
+  - engine/src/assets/geometry-product/WebGeometryPageSpillStoreV1.ts
+  - engine/src/assets/geometry-product/GeometryProductV1.ts
 ---
 # Web Geometry Page Artifact / Spill Store V1
 

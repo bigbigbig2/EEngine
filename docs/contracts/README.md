@@ -3,7 +3,7 @@ id: contracts/readme
 state: current
 verifies:
   files:
-    - validation
+    - validation/package.json
     - docs/architecture/native-shading.md
 ---
 

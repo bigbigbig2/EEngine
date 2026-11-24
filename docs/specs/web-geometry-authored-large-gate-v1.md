@@ -20,7 +20,8 @@ validation:
   - web-authored-large-perf
 state: current
 verifies:
-  - engine/src
+  - validation/cases/web-authored-large-cook-k0/case.yaml
+  - validation/src/authored-offline-scene.ts
 ---
 Status: candidate
 Owners: virtual-assets

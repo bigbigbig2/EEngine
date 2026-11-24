@@ -3,13 +3,13 @@ id: eengine-devtools-system-spec
 state: current
 verifies:
   files:
-    - engine/src/devtools
-    - engine/src/devtools-ui
+    - engine/src/devtools/index.ts
+    - engine/src/devtools-ui/index.ts
     - engine/tests/oracle/devtools-ui-gpu.mjs
     - engine/tests/oracle/devtools-work-gpu.mjs
     - engine/src/debug/GpuReadbackRing.ts
     - engine/src/debug/RenderDebugView.ts
-    - engine/src/framegraph
+    - engine/src/framegraph/FrameGraph.ts
     - engine/src/gpu/GpuQueueEvidence.ts
     - engine/src/gpu/GraphicsContext.ts
     - engine/src/gpu/ResourceAccounting.ts
@@ -29,9 +29,9 @@ verifies:
     - engine/src/render/ShadowGeometryWork.ts
     - engine/src/render/ViewGeometryExecution.ts
     - examples/shared/devtools-host.ts
-    - examples/integrated/dungeon-warkarma-texture-compression
+    - examples/integrated/dungeon-warkarma-texture-compression/README.md
     - examples/modules/hello-hdr-gltf/main.ts
-    - validation
+    - validation/package.json
 ---
 
 # EEngine DevTools 系统设计

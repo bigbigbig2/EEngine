@@ -2,7 +2,7 @@
 id: specs/web-cook-session-protocol-v1
 state: current
 verifies:
-  - engine/src
+  - engine/src/assets/web-cook/protocol/CookSessionProtocol.ts
 ---
 # Web CookSession Protocol V1
 

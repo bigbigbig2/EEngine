@@ -19,7 +19,7 @@ state: current
 verifies:
   - validation/src/shared/registry.mjs
   - validation/src/runner/run-case.mjs
-  - validation/cases
+  - validation/cases/geometry-scale-acceptance/case.yaml
 ---
 # Validation Case
 

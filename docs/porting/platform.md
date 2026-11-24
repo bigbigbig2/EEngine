@@ -2,7 +2,7 @@
 id: porting/platform
 state: current
 verifies:
-  - tools
+  - tools/atmosphere-port/README.md
 ---
 # Platform
 

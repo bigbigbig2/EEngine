@@ -3,7 +3,7 @@ id: eengine-sssr-v4-fixed-rate-2026-11
 state: current
 verifies:
   files:
-    - engine/src/render/reflections
+    - engine/src/render/reflections/ScreenSpaceReflectionsSettings.ts
     - engine/src/render/assets/sssr/source.json
     - engine/src/shaders/sssr_work_prepare.ts
     - engine/src/shaders/sssr_classify.ts
@@ -11,7 +11,7 @@ verifies:
     - engine/src/shaders/sssr_temporal.ts
     - engine/src/shaders/sssr_spatial.ts
     - engine/src/shaders/sssr_composite.ts
-    - engine/src/render/program
+    - engine/src/render/program/FrameProgram.ts
     - engine/src/render/pipeline/RendererCore.ts
 ---
 # SSSR V4 固定工作域设计
