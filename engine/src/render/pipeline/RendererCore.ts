@@ -393,7 +393,7 @@ export class Renderer {
     // actual publication dependency because it prepares caster classes here.
     const revision = fullUpgrade ? native.fullUpgradeRevision ?? native.revision : native.revision;
     const nativeProfile = `${shadow ? `${native.identity}/${revision}` : String(publication.bins.length === 0)}/${publication.opaqueDirectionalProfiles.map((profile) => `${profile.filter}/${profile.clouds}`).join(",")}`;
-    const key = `${scene.physical_environment.weather.snapshot().enabled || scene.volumetrics.enabled}/${scene.physical_environment.source}/${native.hasTransparency}/${scene.volumetrics.enabled}/${this.weatherDiagnosticsEnabled()}/${world.identity}/${nativeProfile}/${state.format}/${state.width}x${state.height}/${lit}/${shadow}/${this._vsmSettings.dirtyPageBudget}/${aoEnabled ? `${ao.mode}` : "off"}/${policy}/${this.bloom_enabled}/${debug}/${reflectionEnabled}/gi-${globalIllumination}/${compact}/${this.packed_visibility_hzb_enabled}/${this.packed_visibility_current_hzb_late_recheck_enabled}/${Boolean(scene.lights.environment)}/native/${lightRecords}/${localLightRecords}/visibility-${visibilityDiagnostics}`;
+    const key = `cloudgrid-${scene.physical_environment.weather.snapshot().viewDivisor ?? 4}/${scene.physical_environment.weather.snapshot().enabled || scene.volumetrics.enabled}/${scene.physical_environment.source}/${native.hasTransparency}/${scene.volumetrics.enabled}/${this.weatherDiagnosticsEnabled()}/${world.identity}/${nativeProfile}/${state.format}/${state.width}x${state.height}/${lit}/${shadow}/${this._vsmSettings.dirtyPageBudget}/${aoEnabled ? `${ao.mode}` : "off"}/${policy}/${this.bloom_enabled}/${debug}/${reflectionEnabled}/gi-${globalIllumination}/${compact}/${this.packed_visibility_hzb_enabled}/${this.packed_visibility_current_hzb_late_recheck_enabled}/${Boolean(scene.lights.environment)}/native/${lightRecords}/${localLightRecords}/visibility-${visibilityDiagnostics}`;
     const profileKey = `${bootstrap}/${runtime.hierarchyMaxDepth}/${key}`;
     let readiness = this.scenePipelineReadiness.get(state);
     if (!readiness) {
@@ -3407,7 +3407,7 @@ export class Renderer {
     const runtime = this._graphics.render_world_if_created?.runtime(scene);
     if (!runtime) {
       const source = scene.physical_environment.source;
-      const key = `empty/${scene.physical_environment.weather.snapshot().enabled || scene.volumetrics.enabled}/${world.identity}/${state.format}/${state.width}/${state.height}/${state.outputWidth}/${state.outputHeight}/${source}/${this.fsr3_enabled}/${this.bloom_enabled}/fog-${scene.volumetrics.enabled}/${scene.volumetrics.heightFog.localLighting}/weatherDiagnostics-${this.weatherDiagnosticsEnabled()}`;
+      const key = `empty/cloudgrid-${scene.physical_environment.weather.snapshot().viewDivisor ?? 4}/${scene.physical_environment.weather.snapshot().enabled || scene.volumetrics.enabled}/${world.identity}/${state.format}/${state.width}/${state.height}/${state.outputWidth}/${state.outputHeight}/${source}/${this.fsr3_enabled}/${this.bloom_enabled}/fog-${scene.volumetrics.enabled}/${scene.volumetrics.heightFog.localLighting}/weatherDiagnostics-${this.weatherDiagnosticsEnabled()}`;
       let entry = this.pipelineReadiness.get(state);
       if (entry?.key !== key) {
         entry = { key, ready: false, error: undefined as unknown };

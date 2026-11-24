@@ -1,0 +1,6 @@
+{
+  "id": "gi-cut-repro",
+  "title": "GI Camera-Cut Repro",
+  "description": "Procedural courtyard + arcade reproducing the Sponza atrium-to-arcade GI corruption after a camera cut. Features are toggled from the URL.",
+  "tags": ["module", "gi", "repro", "debug", "webgpu"]
+}

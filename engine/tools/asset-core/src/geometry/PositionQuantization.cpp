@@ -2,6 +2,7 @@
 #include "eengine_asset/PositionQuantization.h"
 #include "eengine_asset/OegPackCodec.h"
 
+#include <cfloat>
 #include <cmath>
 #include <cstring>
 #include <map>

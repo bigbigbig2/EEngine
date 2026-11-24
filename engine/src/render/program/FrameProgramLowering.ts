@@ -742,7 +742,8 @@ function compileSceneGraph(
       request.internalWidth,
       request.internalHeight,
       !!request.hasTransparency,
-      initial.environment!.clouds!.prefixBudgetBytes
+      initial.environment!.clouds!.prefixBudgetBytes,
+      initial.environment!.clouds!.viewDivisor
     );
     const imported = (
       name: string,
@@ -757,7 +758,8 @@ function compileSceneGraph(
               request.internalWidth,
               request.internalHeight,
               !!request.hasTransparency,
-              bindings.environment!.clouds!.prefixBudgetBytes
+              bindings.environment!.clouds!.prefixBudgetBytes,
+              bindings.environment!.clouds!.viewDivisor
             ),
             bindings.clouds
           )

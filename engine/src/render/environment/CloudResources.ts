@@ -27,6 +27,10 @@ export interface CloudSelection {
   readonly historyKey: string;
   readonly revision: number;
   readonly prefixBudgetBytes: number;
+  /** View cloud grid divisor (internal resolution / divisor). */
+  readonly viewDivisor: number;
+  /** Temporal interleave stride of the view cloud grid (2 or 4). */
+  readonly viewPhaseStride: number;
   readonly irradiance: GPUTextureView;
 }
 export function cloudLayoutEntries(
@@ -440,6 +444,8 @@ ${CLOUD_STRUCTURED_SAMPLING_WGSL}
       ]),
       revision: weather.revision,
       prefixBudgetBytes: weather.prefixBudgetBytes,
+      viewDivisor: weather.viewDivisor ?? 4,
+      viewPhaseStride: weather.viewPhaseStride ?? 2,
       totalTau: totalTauTexture.createView({ dimension: "2d-array" }),
       shadowTexture: shadow,
       irradiance,

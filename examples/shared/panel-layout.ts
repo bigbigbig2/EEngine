@@ -32,6 +32,10 @@ export function sectionLocation(title: string): { directory: PanelDirectory; tit
   if (/^(Diagnostics|GPU|Frame|加载|采集|虚拟纹理|场景与渲染状态|场景 \/ GPU)/.test(title))
     return { directory: "诊断与资源", title: title === "Diagnostics" ? "运行报告" : title };
   if (title === "Display") return { directory: "诊断与资源", title: "画面诊断" };
+  // Explicit nested directory: "光照与环境 / 体积云" places a child folder under a root.
+  const nested = /^(.+?) \/ (.+)$/.exec(title);
+  if (nested && PANEL_DIRECTORIES.includes(nested[1] as PanelDirectory))
+    return { directory: nested[1] as PanelDirectory, title: nested[2]! };
   return { directory: "场景", title: title === "Scene" ? "示例操作" : title };
 }
 

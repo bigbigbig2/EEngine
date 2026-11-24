@@ -1,3 +1,4 @@
+import { deserialize_texture_image } from "../../texture/deserialize_texture_image.js";
 import { WEATHER_REDUCTION_WGSL, weatherWord } from "../../devtools/WeatherMetrics.js";
 import { beginNativeComputePass, recordNativeFact } from "../../devtools/NativeScopes.js";
 import { CloudTemporal } from "./CloudTemporal.js";
@@ -103,6 +104,8 @@ fn cloud_clip_aabb(history: vec3f, low: vec3f, high: vec3f) -> vec3f {
  * endpoint or truncates a ray. Resource roles change only on submitted frames. */
 export class CloudView {
   private products: CloudViewProducts | null = null;
+  /** Grid divisor of the current products (internal pixels per cloud pixel). */
+  private divisor = 4;
   private readonly temporal: CloudTemporal;
   private resolved: readonly [GPUTexture, GPUTexture] | null = null;
   get luminance(): GPUTexture {
@@ -133,8 +136,25 @@ export class CloudView {
         }
       : null;
   }
+  /** STBN march-jitter sequence; IGN placeholder until the asset arrives. */
+  private readonly noise: GPUTexture;
+  private readonly noiseView: GPUTextureView;
   constructor(private readonly device: GPUDevice) {
     this.temporal = new CloudTemporal(device);
+    this.noise = device.createTexture({
+      label: "Cloud/STBN march jitter",
+      size: [CLOUD_NOISE_SIZE, CLOUD_NOISE_SIZE, CLOUD_NOISE_SLICES],
+      format: "r8unorm",
+      usage: GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_DST
+    });
+    this.noiseView = this.noise.createView({ dimension: "2d-array" });
+    this.uploadNoise(cloudPlaceholderNoise());
+    void loadCloudStbn().then(
+      (data) => {
+        if (!this.stopped) this.uploadNoise(data);
+      },
+      (error: unknown) => console.warn("[clouds] STBN unavailable, keeping IGN jitter:", error)
+    );
     const source = `${ATMOSPHERE_RUNTIME_WGSL}\n${cloudBindingsWgsl(0, 0).replace("@binding(6) var cloud_irradiance", "@binding(17) var cloud_irradiance")}\n${CLOUD_TRANSPORT_WGSL}\n${PACKED_CAMERA_TYPE.wgsl_declaration}
 @group(0) @binding(6) var<uniform> camera:CommandEncoder;
 @group(0) @binding(7) var air_t:texture_2d<f32>;
@@ -158,18 +178,42 @@ struct Queue { count: atomic<u32>, initial_count: u32, reserved: vec2u, items: a
 @group(0) @binding(25) var resolved_l: texture_storage_2d<rgba16float, write>;
 @group(0) @binding(26) var resolved_t: texture_storage_2d<rgba16float, write>;
 @group(0) @binding(29) var previous_age: texture_2d<u32>;
-@group(0) @binding(32) var output_age: texture_storage_2d<r8uint, write>;
+@group(0) @binding(32) var output_age: texture_storage_2d<r32uint, write>;
+// Spatio-temporal blue noise (Takram/NVIDIA STBN, 128x128 x 64 slices).
+@group(0) @binding(37) var cloud_stbn: texture_2d_array<f32>;
 @group(0) @binding(27) var current_l: texture_2d<f32>;
 @group(0) @binding(28) var current_t: texture_2d<f32>;
 @group(0) @binding(16) var<uniform> view:View;
+// FSR3 sub-pixel jitter is the only offset in projection[2].xy (perspective
+// frusta are symmetric): projected NDC = unjittered NDC - offset. Cloud rays
+// and history use the unjittered lattice so the quarter-resolution grid is
+// fixed between frames and converges; composites apply the frame's jitter.
+fn cloud_jitter_ndc() -> vec2f { return camera.projection_matrix[2].xy; }
+fn cloud_previous_jitter_ndc() -> vec2f { return previous.projection_matrix[2].xy; }
+// Temporal interleave: settings.w is the phase stride (2 = 2x2, 4 = 4x4);
+// a pixel's history may age until its own phase refreshes it.
+fn cloud_phase_stride() -> u32 { return select(2u, u32(settings.w), settings.w > 0.0); }
+fn cloud_max_age() -> u32 { let s = cloud_phase_stride(); return s * s - 1u; }
 fn cloud_pixel_center(pixel: vec2u) -> vec2f {
-  let begin = pixel * 4u;
-  return vec2f(begin) + .5 * vec2f(min(vec2u(4u), textureDimensions(depth) - begin));
+  // view.size.w is the grid divisor (internal pixels per cloud pixel).
+  let factor = view.size.w;
+  let begin = pixel * factor;
+  return vec2f(begin) + .5 * vec2f(min(vec2u(factor), textureDimensions(depth) - begin));
 }
+// Camera-relative ray: no world translation enters the direction, so the
+// reprojection below round-trips to the same pixel in f32 (a world-space
+// view-projection inverse loses sub-pixel accuracy tens of km out).
 fn ray(pixel: vec2u) -> vec3f {
   let uv = cloud_pixel_center(pixel) / vec2f(textureDimensions(depth));
-  let point = camera.view_projection_matrix_inverse * vec4f(uv * vec2f(2.0, -2.0) + vec2f(-1.0, 1.0), 1.0, 1.0);
-  return normalize(point.xyz / point.w - camera.transform[3].xyz);
+  let near = camera.projection_matrix_inverse * vec4f(uv * vec2f(2.0, -2.0) + vec2f(-1.0, 1.0) - cloud_jitter_ndc(), 1.0, 1.0);
+  return normalize((camera.view_matrix_inverse * vec4f(normalize(near.xyz / near.w), 0.0)).xyz);
+}
+// Previous-frame clip position of a point given relative to the previous camera.
+fn cloud_previous_clip(relative: vec3f) -> vec4f {
+  return previous.projection_matrix * vec4f((previous.view_matrix * vec4f(relative, 0.0)).xyz, 1.0);
+}
+fn cloud_previous_uv(clip: vec4f) -> vec2f {
+  return (clip.xy / clip.w + cloud_previous_jitter_ndc()) * vec2f(.5, -.5) + .5;
 }
 fn integrate_pixel(pixel: vec2u) {
   let id = vec3u(pixel, 0u);
@@ -182,7 +226,7 @@ fn integrate_pixel(pixel: vec2u) {
   var endpoint_distance=0.0;
   if z>0.0 {
     let uv=cloud_pixel_center(id.xy) / vec2f(textureDimensions(depth));
-    let endpoint=camera.view_projection_matrix_inverse*vec4f(uv*vec2f(2.0,-2.0)+vec2f(-1.0,1.0),z,1.0);
+    let endpoint=camera.view_projection_matrix_inverse*vec4f(uv*vec2f(2.0,-2.0)+vec2f(-1.0,1.0)-cloud_jitter_ndc(),z,1.0);
     endpoint_distance=length(endpoint.xyz/endpoint.w-camera.transform[3].xyz)*(cloud_parameters.control.w*1000.0);
     maximum=min(maximum,endpoint_distance);
   }
@@ -199,6 +243,26 @@ fn integrate_pixel(pixel: vec2u) {
   }
   atomicStore(&pages[index],page);
   var state = cloud_ray_state(direction);
+  // View-ray march controls (cloud_parameters.padding): density step scale and
+  // in-cloud lighting step scale. A finer density step with a coarser lighting
+  // step removes slice banding while reusing the expensive light evaluation.
+  let march = cloud_parameters.padding;
+  cloud_march_step_scale = select(1.0, march.x, march.x > 0.0);
+  cloud_light_step_scale = select(cloud_march_step_scale, march.z, march.z > 0.0);
+  // March jitter: shorten the first cell after every shell boundary by a
+  // per-pixel, per-refresh fraction so density slices land differently on
+  // each refresh; the reconstruction accumulates them (removes wood grain).
+  if cloud_parameters.temporal.x > 0.0 {
+    // temporal.x: 1 = new offset each refresh (accumulated), 2 = per-pixel
+    // offset fixed in time (deterministic dither; never flickers).
+    let cycle = f32(u32(max(settings.x - 1.0, 0.0)));
+    // Spatio-temporal blue noise: each pixel walks its own STBN sequence, one
+    // slice per refresh, so a running average converges at ~1/N and the
+    // residual is spatially blue (no low-frequency grain). Mode 2 = fixed slice.
+    let slice = select(i32(u32(cycle) % 64u), 0, cloud_parameters.temporal.x > 1.5);
+    let blue = textureLoad(cloud_stbn, vec2i(id.xy % vec2u(128u)), slice, 0).r;
+    cloud_march_offset = mix(.04, 1.0, blue);
+  }
   var result = cloud_identity();
   var previous_distance = 0.0;
   if page == 0xffffffffu && fog_enabled() {
@@ -238,6 +302,7 @@ fn integrate_pixel(pixel: vec2u) {
           result = cloud_compose(result, cloud_air(origin + direction * cursor, origin + direction * begin, air_t, air_s, air_h, air_sampler));
         }
         state.optics = result;
+        cloud_footprint_scale = 1.0 / max(abs(camera.projection_matrix[0][0]), 1e-4);
         cloud_advance_limit(&state, origin, direction, begin, end, range.y,
           max(50.0, intervals.length / 494.0), select(2.0 / f32(view.size.x), 0.0, prefix_node), air_t, air_s, air_h, air_sampler);
         result = state.optics;
@@ -283,7 +348,7 @@ fn endpoint(pixel: vec2u) -> f32 {
   let z = textureLoad(depth, vec2i(full_pixel), 0);
   if z == 0.0 { return 0.0; }
   let uv = cloud_pixel_center(pixel) / vec2f(textureDimensions(depth));
-  let p = camera.view_projection_matrix_inverse * vec4f(uv * vec2f(2.0, -2.0) + vec2f(-1.0, 1.0), z, 1.0);
+  let p = camera.view_projection_matrix_inverse * vec4f(uv * vec2f(2.0, -2.0) + vec2f(-1.0, 1.0) - cloud_jitter_ndc(), z, 1.0);
   return length(p.xyz / p.w - camera.transform[3].xyz) * cloud_parameters.control.w;
 }
 @compute @workgroup_size(8,8) fn classify(@builtin(global_invocation_id) id: vec3u) {
@@ -292,13 +357,29 @@ fn endpoint(pixel: vec2u) -> f32 {
   let current_endpoint = endpoint(id.xy);
   var history_index = 0xffffffffu;
   if settings.x > 0.0 {
+    // Still camera: the history of a pixel is itself unless wind moves it.
+    var fast = false;
+    if length(camera.transform[3].xyz - previous.transform[3].xyz) <= 1e-7 &&
+        length(camera.transform[2].xyz - previous.transform[2].xyz) <= 1e-7 &&
+        length(camera.transform[0].xyz - previous.transform[0].xyz) <= 1e-7 {
+      let own_flags = textureLoad(previous_age, vec2i(id.xy), 0).x;
+      let own_l = textureLoad(previous_l, vec2i(id.xy), 0);
+      let own_t = textureLoad(previous_t, vec2i(id.xy), 0);
+      let windy = (own_flags & 128u) != 0u && abs(settings.y) * length(cloud_parameters.wind.xy) > 0.0;
+      let own_endpoint = (current_endpoint == 0.0 && own_t.a == 0.0) ||
+        (current_endpoint > 0.0 && own_t.a > 0.0 && abs(current_endpoint - own_t.a) < max(.01, current_endpoint * .01));
+      if !windy && (own_flags & 63u) <= cloud_max_age() && (own_flags & 64u) == 0u && own_l.a > 0.0 && own_endpoint {
+        history_index = index; fast = true;
+      }
+    }
+    if !fast {
     var estimate = textureLoad(previous_l, vec2i(id.xy), 0).a;
     var estimate_flags = textureLoad(previous_age, vec2i(id.xy), 0).x;
     for (var iteration = 0u; iteration < 2u; iteration++) {
       let candidate = camera.transform[3].xyz + ray(id.xy) * estimate / cloud_parameters.control.w;
       let candidate_wind = vec3f(cloud_parameters.wind.x, 0.0, cloud_parameters.wind.y) * settings.y * select(0.0, 1.0, (estimate_flags & 128u) != 0u) / (cloud_parameters.control.w * 1000.0);
-      let projected = previous.view_projection_matrix * vec4f(candidate - candidate_wind, 1.0);
-      let projected_uv = projected.xy / projected.w * vec2f(.5, -.5) + .5;
+      let projected = cloud_previous_clip(camera.transform[3].xyz - previous.transform[3].xyz - candidate_wind + ray(id.xy) * estimate / cloud_parameters.control.w);
+      let projected_uv = (projected.xy / projected.w + cloud_previous_jitter_ndc()) * vec2f(.5, -.5) + .5;
       if !(projected.w > 0.0) || any(projected_uv != projected_uv) || any(projected_uv < vec2f(0.0)) || any(projected_uv >= vec2f(1.0)) { break; }
       let coordinate = vec2i(min(vec2u(projected_uv * vec2f(view.size.xy)), view.size.xy - 1u));
       let depth = textureLoad(previous_l, coordinate, 0).a;
@@ -315,16 +396,18 @@ fn endpoint(pixel: vec2u) -> f32 {
     let world = camera.transform[3].xyz + ray(id.xy) * estimate / cloud_parameters.control.w;
     let cloud_hit = (estimate_flags & 128u) != 0u;
     let wind = vec3f(cloud_parameters.wind.x, 0.0, cloud_parameters.wind.y) * settings.y * select(0.0, 1.0, cloud_hit) / (cloud_parameters.control.w * 1000.0);
-    let old = previous.view_projection_matrix * vec4f(world - wind, 1.0);
-    let uv = old.xy / old.w * vec2f(.5, -.5) + .5;
+    let relative_world = camera.transform[3].xyz - previous.transform[3].xyz - wind + ray(id.xy) * estimate / cloud_parameters.control.w;
+    let old = cloud_previous_clip(relative_world);
+    let uv = cloud_previous_uv(old);
     if old.w > 0.0 && all(uv >= vec2f(0.0)) && all(uv < vec2f(1.0)) {
       let coord = min(vec2u(uv * vec2f(view.size.xy)), view.size.xy - 1u);
       let old_l = textureLoad(previous_l, vec2i(coord), 0);
       let old_t = textureLoad(previous_t, vec2i(coord), 0);
-      let distance = length(world - wind - previous.transform[3].xyz) * cloud_parameters.control.w;
+      let distance = length(relative_world) * cloud_parameters.control.w;
       let same_endpoint = (current_endpoint == 0.0 && old_t.a == 0.0) ||
         (current_endpoint > 0.0 && old_t.a > 0.0 && abs(current_endpoint - old_t.a) < max(.01, current_endpoint * .01));
-      if (textureLoad(previous_age, vec2i(coord), 0).x & 3u) < 3u && (textureLoad(previous_age, vec2i(coord), 0).x & 64u) == 0u && estimate > 0.0 && old_l.a > 0.0 && same_endpoint && abs(old_l.a - distance) < max(.1, distance * .02) { history_index = coord.y * view.size.x + coord.x; }
+      if (textureLoad(previous_age, vec2i(coord), 0).x & 63u) <= cloud_max_age() && (textureLoad(previous_age, vec2i(coord), 0).x & 64u) == 0u && estimate > 0.0 && old_l.a > 0.0 && same_endpoint && abs(old_l.a - distance) < max(.1, distance * .02) { history_index = coord.y * view.size.x + coord.x; }
+    }
     }
   }
   let demand = bitcast<f32>(atomicLoad(&pages[index])) * cloud_parameters.control.w * 1000.0;
@@ -334,7 +417,8 @@ fn endpoint(pixel: vec2u) -> f32 {
     let spans = cloud_transport_intervals(origin, ray(id.xy), demand);
     current_demand = spans.count > 0u;
   }
-  let phase = (id.x & 1u) | ((id.y & 1u) << 1u);
+  let stride = cloud_phase_stride();
+  let phase = (id.x % stride) + (id.y % stride) * stride;
   let low_resolution_motion = view.size.x < 128u &&
     (abs(settings.y) * length(cloud_parameters.wind.xy) > .001 ||
       length(camera.transform[3].xyz - previous.transform[3].xyz) > .00001 ||
@@ -366,18 +450,48 @@ fn cloud_age(index: u32) -> u32 {
 fn cloud_same_endpoint(a: f32, b: f32) -> bool {
   return (a == 0.0 && b == 0.0) || (a > 0.0 && b > 0.0 && abs(a - b) < max(.01, a * .01));
 }
+// Accumulated refresh count lives in age bits 8..11 (0 = one sample); the cap
+// (cloud_parameters.temporal.y, default 3) bounds the blend at 1 / (cap + 2).
+fn cloud_count(flags: u32) -> u32 { return (flags >> 8u) & 63u; }
+fn cloud_count_cap() -> u32 { return select(3u, min(u32(cloud_parameters.temporal.y), 63u), cloud_parameters.temporal.y > 0.0); }
+fn cloud_store_current(index: u32, pixel: vec2i) {
+  textureStore(output_age, pixel, vec4u(cloud_age(index)));
+  textureStore(resolved_l, pixel, textureLoad(current_l, pixel, 0));
+  textureStore(resolved_t, pixel, textureLoad(current_t, pixel, 0));
+}
+fn cloud_catmull(t: f32) -> vec4f {
+  let t2 = t * t; let t3 = t2 * t;
+  return vec4f(-.5 * t3 + t2 - .5 * t, 1.5 * t3 - 2.5 * t2 + 1.0, -1.5 * t3 + 2.0 * t2 + .5 * t, .5 * t3 - .5 * t2);
+}
+// Temporal model: a refreshed pixel blends its new integration into the
+// reprojected history (1/2, 1/3, 1/4, 1/5), so a converged image does not
+// change when its phase comes round. A non-refreshed pixel keeps its
+// reprojected history unchanged (clipped to the current neighbourhood only
+// under motion); it is never pulled towards the sparse lattice mean.
 @compute @workgroup_size(8,8) fn reconstruct(@builtin(global_invocation_id) id: vec3u) {
   if any(id.xy >= view.size.xy) { return; }
   let index = id.y * view.size.x + id.x;
   let pixel = vec2i(id.xy);
-  if (status[index].x & 1u) == 1u {
-    let current = textureLoad(current_l, pixel, 0);
-    textureStore(output_age, pixel, vec4u(cloud_age(index)));
-    textureStore(resolved_l, pixel, current);
-    textureStore(resolved_t, pixel, textureLoad(current_t, pixel, 0));
+  let refreshed = (status[index].x & 1u) == 1u;
+  let history_index = status[index].y;
+  // Still camera and medium: a non-refreshed pixel whose classified history is
+  // itself keeps its value exactly (no neighbourhood, endpoint or tap work).
+  let still_frame = length(camera.transform[3].xyz - previous.transform[3].xyz) <= 1e-7 &&
+    length(camera.transform[2].xyz - previous.transform[2].xyz) <= 1e-7 &&
+    length(camera.transform[0].xyz - previous.transform[0].xyz) <= 1e-7;
+  if !refreshed && still_frame && history_index == index {
+    let flags = textureLoad(previous_age, pixel, 0).x;
+    if !((flags & 128u) != 0u && abs(settings.y) * length(cloud_parameters.wind.xy) > 0.0) {
+      textureStore(output_age, pixel, vec4u(min((flags & 63u) + 1u, 63u) | (flags & (128u | (63u << 8u)))));
+      textureStore(resolved_l, pixel, textureLoad(previous_l, pixel, 0));
+      textureStore(resolved_t, pixel, textureLoad(previous_t, pixel, 0));
+      return;
+    }
+  }
+  if refreshed && history_index == 0xffffffffu {
+    cloud_store_current(index, pixel);
     return;
   }
-  let history_index = status[index].y;
   let at = vec2i(i32(history_index % view.size.x), i32(history_index / view.size.x));
   let nearest_l = textureLoad(previous_l, at, 0);
   let nearest_t = textureLoad(previous_t, at, 0);
@@ -386,25 +500,20 @@ fn cloud_same_endpoint(a: f32, b: f32) -> bool {
   var moment_l = vec3f(0.0); var moment_t = vec3f(0.0);
   var low_l = vec3f(1e30); var high_l = vec3f(-1e30);
   var low_t = vec3f(1e30); var high_t = vec3f(-1e30);
-  var current_l_sum = vec3f(0.0); var current_t_sum = vec3f(0.0);
-  var current_depth = 0.0; var weight_sum = 0.0;
   var support = 0u;
-  let phase_offset = vec2i(i32(u32(settings.z) & 1u), i32(u32(settings.z) >> 1u));
-  let block = pixel / 2;
+  let stride = cloud_phase_stride();
+  let phase_offset = vec2i(i32(u32(settings.z) % stride), i32(u32(settings.z) / stride));
+  let block = pixel / i32(stride);
   for (var y = -1; y <= 1; y++) { for (var x = -1; x <= 1; x++) {
-    let coord = (block + vec2i(x, y)) * 2 + phase_offset;
+    let coord = (block + vec2i(x, y)) * i32(stride) + phase_offset;
     if any(coord < vec2i(0)) || any(coord >= vec2i(view.size.xy)) { continue; }
     let neighbor = u32(coord.y) * view.size.x + u32(coord.x);
     if (status[neighbor].x & 1u) != 1u { continue; }
     let l = textureLoad(current_l, coord, 0);
     let t = textureLoad(current_t, coord, 0);
     if l.a < 0.0 || !cloud_same_endpoint(distance, t.a) { continue; }
-    let offset = vec2f(coord - pixel);
-    let weight = 1.0 / (1.0 + dot(offset, offset));
     sum_l += l.rgb; sum_t += t.rgb;
     moment_l += l.rgb * l.rgb; moment_t += t.rgb * t.rgb;
-    current_l_sum += weight * l.rgb; current_t_sum += weight * t.rgb;
-    current_depth += weight * l.a; weight_sum += weight;
     low_l = min(low_l, l.rgb); high_l = max(high_l, l.rgb);
     low_t = min(low_t, t.rgb); high_t = max(high_t, t.rgb);
     support++;
@@ -412,15 +521,14 @@ fn cloud_same_endpoint(a: f32, b: f32) -> bool {
   let rejected = support == 0u;
   // Diagnostic anchor: current lattice support.
   if rejected {
+    if refreshed { cloud_store_current(index, pixel); return; }
     enqueue(index);
     return;
   }
-  let current_l_value = current_l_sum / weight_sum;
-  let current_t_value = current_t_sum / weight_sum;
   let mean_l = sum_l / f32(support); let mean_t = sum_t / f32(support);
   let sigma_l = sqrt(max(moment_l / f32(support) - mean_l * mean_l, vec3f(0.0)));
   let sigma_t = sqrt(max(moment_t / f32(support) - mean_t * mean_t, vec3f(0.0)));
-  // History bilinear taps are individually qualified; never interpolate opaque
+  // History taps are individually qualified; never interpolate opaque
   // endpoint metadata or a prefix-demand marker across a disocclusion.
   let previous_flags = textureLoad(previous_age, at, 0).x;
   let cloud_hit = (previous_flags & 128u) != 0u;
@@ -430,60 +538,117 @@ fn cloud_same_endpoint(a: f32, b: f32) -> bool {
   let camera_projection = dot(camera_offset, current_ray);
   let history_radius = nearest_l.a / cloud_parameters.control.w;
   let history_discriminant = camera_projection * camera_projection - dot(camera_offset, camera_offset) + history_radius * history_radius;
-  if history_discriminant <= 0.0 { enqueue(index); return; }
+  if history_discriminant <= 0.0 {
+    if refreshed { cloud_store_current(index, pixel); return; }
+    enqueue(index); return;
+  }
   let estimate = -camera_projection + sqrt(history_discriminant);
-  let world = camera.transform[3].xyz + current_ray * estimate;
-  let old = previous.view_projection_matrix * vec4f(world - wind, 1.0);
-  let uv = old.xy / old.w * vec2f(.5, -.5) + .5;
+  let old = cloud_previous_clip(camera_offset + current_ray * estimate);
+  let uv = cloud_previous_uv(old);
   let position = uv * vec2f(view.size.xy) - .5;
   let base = vec2i(floor(position)); let fraction = fract(position);
+  let camera_translation = length(camera.transform[3].xyz - previous.transform[3].xyz);
+  let camera_rotation = max(length(camera.transform[2].xyz - previous.transform[2].xyz),
+    length(camera.transform[0].xyz - previous.transform[0].xyz));
+  let camera_motion = camera_translation > 1e-7 || camera_rotation > 1e-7;
+  let medium_motion = cloud_hit && abs(settings.y) * length(cloud_parameters.wind.xy) > 0.0;
+  let physical_motion = camera_motion || medium_motion;
   var history_l = vec3f(0.0); var history_t = vec3f(0.0); var history_weight = 0.0;
-  for (var tap = 0u; tap < 4u; tap++) {
-    let coord = base + vec2i(i32(tap & 1u), i32(tap >> 1u));
-    if any(coord < vec2i(0)) || any(coord >= vec2i(view.size.xy)) { continue; }
+  // A still camera with still medium maps every pixel onto itself: read the
+  // history in place instead of resampling it (no drift, no 16 taps).
+  var in_place = false;
+  if !physical_motion {
+    let own_prev_l = textureLoad(previous_l, pixel, 0);
+    let own_prev_t = textureLoad(previous_t, pixel, 0);
+    let own_flags = textureLoad(previous_age, pixel, 0).x;
+    if own_prev_l.a > 0.0 && cloud_same_endpoint(distance, own_prev_t.a) && (own_flags & 63u) <= cloud_max_age() {
+      in_place = true;
+      history_l = own_prev_l.rgb; history_t = own_prev_t.rgb;
+    }
+  }
+  if !in_place {
+  // Catmull-Rom history (sharp under sub-pixel wind / camera drift); falls back
+  // to the qualified bilinear taps whenever any of the 16 taps is invalid.
+  let wx = cloud_catmull(fraction.x); let wy = cloud_catmull(fraction.y);
+  var cr_l = vec3f(0.0); var cr_t = vec3f(0.0); var cr_valid = true;
+  var tap_low_l = vec3f(1e30); var tap_high_l = vec3f(-1e30);
+  var tap_low_t = vec3f(1e30); var tap_high_t = vec3f(-1e30);
+  for (var ty = 0; ty < 4; ty++) { for (var tx = 0; tx < 4; tx++) {
+    let coord = base + vec2i(tx - 1, ty - 1);
+    let inner = tx >= 1 && tx <= 2 && ty >= 1 && ty <= 2;
+    if any(coord < vec2i(0)) || any(coord >= vec2i(view.size.xy)) { cr_valid = false; continue; }
     let flags = textureLoad(previous_age, coord, 0).x;
     let l = textureLoad(previous_l, coord, 0); let t = textureLoad(previous_t, coord, 0);
-    if (flags & 3u) >= 3u || l.a <= 0.0 || !cloud_same_endpoint(distance, t.a) || (flags & 128u) != (previous_flags & 128u) { continue; }
-    let weight = select(1.0 - fraction.x, fraction.x, (tap & 1u) != 0u) * select(1.0 - fraction.y, fraction.y, (tap >> 1u) != 0u);
-    history_l += weight * l.rgb; history_t += weight * t.rgb; history_weight += weight;
-  }
+    if (flags & 63u) > cloud_max_age() || l.a <= 0.0 || !cloud_same_endpoint(distance, t.a) || (flags & 128u) != (previous_flags & 128u) { cr_valid = false; continue; }
+    let w = wx[tx] * wy[ty];
+    cr_l += w * l.rgb; cr_t += w * t.rgb;
+    if inner {
+      let bw = select(1.0 - fraction.x, fraction.x, tx == 2) * select(1.0 - fraction.y, fraction.y, ty == 2);
+      history_l += bw * l.rgb; history_t += bw * t.rgb; history_weight += bw;
+      tap_low_l = min(tap_low_l, l.rgb); tap_high_l = max(tap_high_l, l.rgb);
+      tap_low_t = min(tap_low_t, t.rgb); tap_high_t = max(tap_high_t, t.rgb);
+    }
+  }}
   if history_weight > 1e-5 {
     history_l /= history_weight; history_t /= history_weight;
+    if cr_valid {
+      history_l = clamp(cr_l, tap_low_l, tap_high_l);
+      history_t = clamp(cr_t, tap_low_t, tap_high_t);
+    }
   } else {
     history_l = nearest_l.rgb; history_t = nearest_t.rgb;
   }
-  let motion = length(uv * vec2f(view.size.xy) - vec2f(id.xy) - .5);
+  }
   let contrast = max(max(high_t.x - low_t.x, high_t.y - low_t.y), high_t.z - low_t.z);
-  // A representative depth cannot resolve motion parallax through a broad
-  // cloud boundary. Current work is required only where both are present.
-  let camera_translation = length(camera.transform[3].xyz - previous.transform[3].xyz);
-  let camera_rotation = length(camera.transform[2].xyz - previous.transform[2].xyz);
-  let medium_motion = cloud_hit && abs(settings.y) * length(cloud_parameters.wind.xy) > .001;
-  let physical_motion = camera_translation > .00001 || camera_rotation > .000001 || medium_motion;
-  if contrast > .025 && motion > .025 && physical_motion {
+  // A representative depth cannot resolve camera parallax through a broad
+  // cloud boundary. Rotation and rigid wind reproject exactly; only camera
+  // translation whose parallax (same ray at half depth) exceeds a quarter
+  // pixel needs fresh integration.
+  var parallax = 0.0;
+  if camera_translation > 1e-7 {
+    let half_uv = cloud_previous_uv(cloud_previous_clip(camera_offset + current_ray * (.5 * estimate)));
+    parallax = length((half_uv - uv) * vec2f(view.size.xy));
+  }
+  if contrast > .025 && parallax > .25 {
+    if refreshed { cloud_store_current(index, pixel); return; }
     // Diagnostic anchor: parallax uncertainty repair.
     enqueue(index);
     return;
   }
-  let clipped_l = cloud_clip_aabb(history_l, max(low_l, mean_l - sigma_l), min(high_l, mean_l + sigma_l));
-  let clipped_t = cloud_clip_aabb(history_t, max(low_t, mean_t - sigma_t), min(high_t, mean_t + sigma_t));
-  let stable_weight = .05 * (1.0 - smoothstep(.01, .05, contrast));
-  let current_weight = clamp(stable_weight + motion * .05, 0.0, 1.0);
+  let own_l = textureLoad(current_l, pixel, 0);
+  let own_t = textureLoad(current_t, pixel, 0);
+  var box_low_l = low_l; var box_high_l = high_l;
+  var box_low_t = low_t; var box_high_t = high_t;
+  if refreshed {
+    box_low_l = min(max(low_l, mean_l - 1.5 * sigma_l), own_l.rgb); box_high_l = max(min(high_l, mean_l + 1.5 * sigma_l), own_l.rgb);
+    box_low_t = min(max(low_t, mean_t - 1.5 * sigma_t), own_t.rgb); box_high_t = max(min(high_t, mean_t + 1.5 * sigma_t), own_t.rgb);
+  }
+  let clip = refreshed || physical_motion;
+  let clipped_l = select(history_l, cloud_clip_aabb(history_l, box_low_l, box_high_l), clip);
+  let clipped_t = select(history_t, cloud_clip_aabb(history_t, box_low_t, box_high_t), clip);
   // Diagnostic anchor: history clipping.
-  // Limit temporal innovation in a broad current neighborhood. Hard geometric
-  // failures were classified current; a valid high-contrast cloud edge must not
-  // be pulled to the block mean in one update. Four phases still refresh it.
-  let constrained_l = history_l + clamp(clipped_l - history_l, -vec3f(.001), vec3f(.001));
-  let constrained_t = history_t + clamp(clipped_t - history_t, -vec3f(.002), vec3f(.002));
-  let result_l = max(mix(constrained_l, current_l_value, current_weight), vec3f(0.0));
-  let result_t = clamp(mix(constrained_t, current_t_value, current_weight), vec3f(0.0), vec3f(1.0));
+  var result_l = clipped_l; var result_t = clipped_t;
+  var count = cloud_count(previous_flags);
+  var depth = nearest_l.a;
+  if refreshed {
+    let alpha = 1.0 / f32(count + 2u);
+    result_l = mix(clipped_l, own_l.rgb, alpha);
+    result_t = mix(clipped_t, own_t.rgb, alpha);
+    count = min(count + 1u, cloud_count_cap());
+    depth = own_l.a;
+  }
+  result_l = max(result_l, vec3f(0.0));
+  result_t = clamp(result_t, vec3f(0.0), vec3f(1.0));
   if !all(abs(result_l) < vec3f(3e38)) || !all(abs(result_t) < vec3f(3e38)) {
+    if refreshed { cloud_store_current(index, pixel); return; }
     // Diagnostic anchor: invalid reconstruction.
     enqueue(index);
     return;
   }
-  textureStore(output_age, pixel, vec4u(((previous_flags & 3u) + 1u) | (previous_flags & 128u)));
-  textureStore(resolved_l, pixel, vec4f(result_l, mix(nearest_l.a, current_depth / weight_sum, current_weight)));
+  var age_flags = min((previous_flags & 63u) + 1u, 63u) | (previous_flags & 128u) | (count << 8u);
+  if refreshed { age_flags = cloud_age(index) | (count << 8u); }
+  textureStore(output_age, pixel, vec4u(age_flags));
+  textureStore(resolved_l, pixel, vec4f(result_l, depth));
   textureStore(resolved_t, pixel, vec4f(result_t, distance));
 }
 @compute @workgroup_size(64) fn repair_finish(@builtin(global_invocation_id) id: vec3u) {
@@ -567,8 +732,8 @@ var<private> parallax_work: vec4u;
     );
     instrument("    var estimate = textureLoad", "    reason = 3u;\n    var estimate = textureLoad");
     instrument(
-      "      if (textureLoad(previous_age, vec2i(coord), 0).x & 3u) < 3u",
-      "      reason = select(select(6u, 5u, !same_endpoint), 4u, (textureLoad(previous_age, vec2i(coord), 0).x & 3u) >= 3u);\n      if (textureLoad(previous_age, vec2i(coord), 0).x & 3u) < 3u"
+      "      if (textureLoad(previous_age, vec2i(coord), 0).x & 63u) <= cloud_max_age()",
+      "      reason = select(select(6u, 5u, !same_endpoint), 4u, (textureLoad(previous_age, vec2i(coord), 0).x & 63u) > cloud_max_age());\n      if (textureLoad(previous_age, vec2i(coord), 0).x & 63u) <= cloud_max_age()"
     );
     instrument(
       "  let demand = bitcast<f32>",
@@ -713,16 +878,19 @@ fn integrate_repair_diagnostic(@builtin(global_invocation_id) id: vec3u, @builti
     width: number,
     height: number,
     hasTransparency: boolean,
-    prefixBudgetBytes = 16 * 1024 * 1024
+    prefixBudgetBytes = 16 * 1024 * 1024,
+    divisor = 4
   ): CloudViewProducts {
-    const w = Math.ceil(width / 4),
-      h = Math.ceil(height / 4),
+    if (divisor !== 1 && divisor !== 2 && divisor !== 3 && divisor !== 4) throw new RangeError("Cloud grid divisor must be 1, 2, 3 or 4");
+    const w = Math.ceil(width / divisor),
+      h = Math.ceil(height / divisor),
       budget = hasTransparency ? Math.min(prefixBudgetBytes, w * h * 512) : 512;
     const existing = this.products;
     if (
       existing &&
       existing.luminance.width === w &&
       existing.luminance.height === h &&
+      this.divisor === divisor &&
       existing.prefix.size === budget
     )
       return existing;
@@ -776,7 +944,8 @@ fn integrate_repair_diagnostic(@builtin(global_invocation_id) id: vec3u, @builti
       status,
       indirect
     };
-    this.device.queue.writeBuffer(parameters, 0, new Uint32Array([w, h, budget / 512, 4, 0, 0, 0, 0]));
+    this.divisor = divisor;
+    this.device.queue.writeBuffer(parameters, 0, new Uint32Array([w, h, budget / 512, divisor, 0, 0, 0, 0]));
     return this.products;
   }
   encode(
@@ -816,7 +985,14 @@ fn integrate_repair_diagnostic(@builtin(global_invocation_id) id: vec3u, @builti
     pass.dispatchWorkgroups(Math.min(groups, 65535), Math.ceil(groups / 65535));
     pass.end();
     demand(p.table);
-    const history = this.temporal.begin(command, camera, time, `${key}:${selection.historyKey}`, reset);
+    const history = this.temporal.begin(
+      command,
+      camera,
+      time,
+      `${key}:${selection.historyKey}:interleave-${selection.viewPhaseStride}`,
+      reset,
+      selection.viewPhaseStride
+    );
     const diagnosticBuffer = command.diagnostics?.weatherCounterBuffer;
     recordNativeFact(command.gpu_encoder, "weather.gridPixels", p.luminance.width * p.luminance.height);
     const entries: GPUBindGroupEntry[] = [
@@ -843,7 +1019,8 @@ fn integrate_repair_diagnostic(@builtin(global_invocation_id) id: vec3u, @builti
       { binding: 27, resource: p.luminance.createView() },
       { binding: 28, resource: p.transmission.createView() },
       { binding: 29, resource: history.previousAge.createView() },
-      { binding: 32, resource: history.outputAge.createView() }
+      { binding: 32, resource: history.outputAge.createView() },
+      { binding: 37, resource: this.noiseView }
     ];
     const run = (name: string, bindings: number[], indirect = false, scope = 257, repair = false) => {
       const diagnosticPipeline = diagnosticBuffer
@@ -870,7 +1047,7 @@ fn integrate_repair_diagnostic(@builtin(global_invocation_id) id: vec3u, @builti
       else stage.dispatchWorkgroups(Math.ceil(p.luminance.width / 8), Math.ceil(p.luminance.height / 8));
       stage.end();
     };
-    const integration = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 22, 23, 31, 34];
+    const integration = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 19, 22, 23, 31, 34, 37];
     command.gpu_encoder.clearBuffer(p.queue, 0, 16);
     run("classify", [0, 6, 11, 14, 16, 18, 19, 20, 21, 22, 23, 29, 34]);
     run("prepare_queue", [22, 24], false, 258);
@@ -907,8 +1084,62 @@ fn integrate_repair_diagnostic(@builtin(global_invocation_id) id: vec3u, @builti
     p.status.destroy();
     p.indirect.destroy();
   }
+  private uploadNoise(data: Uint8Array<ArrayBuffer>): void {
+    this.device.queue.writeTexture(
+      { texture: this.noise },
+      data,
+      { bytesPerRow: CLOUD_NOISE_SIZE, rowsPerImage: CLOUD_NOISE_SIZE },
+      [CLOUD_NOISE_SIZE, CLOUD_NOISE_SIZE, CLOUD_NOISE_SLICES]
+    );
+  }
   destroy(): void {
     this.stopped = true;
     this.release(this.lastFence);
+    const noise = this.noise;
+    void this.lastFence.then(
+      () => noise.destroy(),
+      () => noise.destroy()
+    );
   }
+}
+
+const CLOUD_NOISE_SIZE = 128;
+const CLOUD_NOISE_SLICES = 64;
+let cloudStbn: Promise<Uint8Array<ArrayBuffer>> | undefined;
+/** Shared STBN scalar sequence (same asset as the VSM filter). */
+function loadCloudStbn(): Promise<Uint8Array<ArrayBuffer>> {
+  if (!cloudStbn) {
+    cloudStbn = (async () => {
+      const response = await fetch(new URL("../assets/textures/stbn_vec1.bin", import.meta.url));
+      if (!response.ok) throw new Error(`Cloud STBN load failed: HTTP ${response.status}`);
+      const image = deserialize_texture_image(await response.arrayBuffer());
+      if (
+        image.width !== CLOUD_NOISE_SIZE ||
+        image.height !== CLOUD_NOISE_SIZE ||
+        image.depth !== CLOUD_NOISE_SLICES ||
+        image.channel_count !== 1 ||
+        image.data_type !== "uint8" ||
+        !(image.source instanceof ArrayBuffer)
+      ) {
+        throw new Error("Cloud STBN asset has an unsupported scalar sequence layout");
+      }
+      return new Uint8Array(image.source);
+    })().catch((error: unknown) => {
+      cloudStbn = undefined;
+      throw error;
+    });
+  }
+  return cloudStbn;
+}
+/** Deterministic interleaved-gradient placeholder with a golden-ratio walk. */
+function cloudPlaceholderNoise(): Uint8Array<ArrayBuffer> {
+  const n = CLOUD_NOISE_SIZE;
+  const data = new Uint8Array(n * n * CLOUD_NOISE_SLICES);
+  for (let s = 0; s < CLOUD_NOISE_SLICES; s++)
+    for (let y = 0; y < n; y++)
+      for (let x = 0; x < n; x++) {
+        const ign = (52.9829189 * ((0.06711056 * x + 0.00583715 * y) % 1)) % 1;
+        data[(s * n + y) * n + x] = Math.floor((((ign + s * 0.6180339887) % 1) * 255) + 0.5);
+      }
+  return data;
 }

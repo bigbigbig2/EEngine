@@ -164,25 +164,59 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
   if z == 0.0 {
     optical_l = textureLoad(cloud_l, cloud_pixel, 0);
     optical_t = textureLoad(cloud_t, cloud_pixel, 0).rgb;
-    let position = (vec2f(id.xy) + .5) / f32(cloud_view.size.w) - .5;
+    // The cloud grid is unjittered; sample it where this jittered pixel looks.
+    let jitter_px = camera.projection_matrix[2].xy * vec2f(.5, -.5) * vec2f(size);
+    let position = (vec2f(id.xy) + .5 + jitter_px) / f32(cloud_view.size.w) - .5;
     let base = vec2i(floor(position));
     let fraction = fract(position);
     var sum_l = vec3f(0.0);
     var sum_t = vec3f(0.0);
     var weights = 0.0;
-    for (var tap = 0u; tap < 4u; tap++) {
-      let offset = vec2i(i32(tap & 1u), i32(tap >> 1u));
+    // Sky pixels magnify the quarter-resolution cloud grid by 4x. Bilinear
+    // magnification shows the grid as stair steps on hard cloud edges, so use
+    // a 4x4 cubic B-spline (C2, non-negative weights, no ringing) instead.
+    let f = fraction; let f2 = f * f; let f3 = f2 * f;
+    var bw = array<vec2f, 4>((1.0 - f) * (1.0 - f) * (1.0 - f) / 6.0,
+      (3.0 * f3 - 6.0 * f2 + 4.0) / 6.0,
+      (-3.0 * f3 + 3.0 * f2 + 3.0 * f + 1.0) / 6.0,
+      f3 / 6.0);
+    // Optional sharp filter: Catmull-Rom (no blur), clamped to the nearest
+    // 2x2 texels so it cannot overshoot into halos or amplify reprojection.
+    // reserved.w: 1 = Catmull-Rom; 2 = BC cubic blending the B-spline and
+    // Catmull-Rom kernels by temporal.w (0 = smooth, 1 = sharp; 0.67 ~ Mitchell).
+    let sharp = cloud_parameters.reserved.w > 0.0;
+    var cw = array<vec2f, 4>(f * (-.5 + f * (1.0 - .5 * f)), 1.0 + f2 * (-2.5 + 1.5 * f),
+      f * (.5 + f * (2.0 - 1.5 * f)), f2 * (-.5 + .5 * f));
+    if cloud_parameters.reserved.w > 1.5 {
+      let k = clamp(cloud_parameters.temporal.w, 0.0, 1.0);
+      for (var i = 0u; i < 4u; i++) { cw[i] = mix(bw[i], cw[i], k); }
+    }
+    var cr_l = vec3f(0.0); var cr_t = vec3f(0.0); var cr_w = 0.0;
+    var cr_low_l = vec3f(1e30); var cr_high_l = vec3f(-1e30);
+    var cr_low_t = vec3f(1e30); var cr_high_t = vec3f(-1e30);
+    for (var tap = 0u; tap < 16u; tap++) {
+      let offset = vec2i(i32(tap & 3u) - 1, i32(tap >> 2u) - 1);
       let coord = clamp(base + offset, vec2i(0), vec2i(textureDimensions(cloud_l)) - 1);
       let l = textureLoad(cloud_l, coord, 0);
       let t = textureLoad(cloud_t, coord, 0);
       if t.a > 0.0 { continue; }
-      let spatial = select(1.0 - fraction, fraction, offset != vec2i(0));
-      let weight = spatial.x * spatial.y;
+      let weight = bw[tap & 3u].x * bw[tap >> 2u].y;
       sum_l += l.rgb * weight;
       sum_t += t.rgb * weight;
       weights += weight;
+      if sharp {
+        let cweight = cw[tap & 3u].x * cw[tap >> 2u].y;
+        cr_l += l.rgb * cweight; cr_t += t.rgb * cweight; cr_w += cweight;
+        if all(offset >= vec2i(0)) && all(offset <= vec2i(1)) {
+          cr_low_l = min(cr_low_l, l.rgb); cr_high_l = max(cr_high_l, l.rgb);
+          cr_low_t = min(cr_low_t, t.rgb); cr_high_t = max(cr_high_t, t.rgb);
+        }
+      }
     }
-    if weights > 0.0 {
+    if sharp && cr_w > .5 && all(cr_high_l >= cr_low_l) {
+      optical_l = vec4f(clamp(cr_l / cr_w, cr_low_l, cr_high_l), optical_l.a);
+      optical_t = clamp(cr_t / cr_w, cr_low_t, cr_high_t);
+    } else if weights > 0.0 {
       optical_l = vec4f(sum_l / weights, optical_l.a);
       optical_t = sum_t / weights;
     }
@@ -241,8 +275,8 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
       ? `
   let prior = textureLoad(opaque_mask, pixel, 0);
   let mixed_coverage = coverage * (1.0 - coverage);
-  textureStore(final_mask, pixel, vec4f(${clouds ? "max(prior.r,max(mixed_coverage,clamp(1.0-dot(optical_t,vec3f(.333333)),0.0,1.0)))" : "max(prior.r,mixed_coverage)"}, prior.g, prior.ba));
-  textureStore(final_transparency, pixel, vec4f(${clouds ? "max(mixed_coverage,clamp(1.0-dot(optical_t,vec3f(.333333)),0.0,1.0))" : "mixed_coverage"}));
+  textureStore(final_mask, pixel, vec4f(${clouds ? "max(prior.r,max(mixed_coverage,clamp(1.0-dot(optical_t,vec3f(.333333)),0.0,1.0)*cloud_parameters.composite.x))" : "max(prior.r,mixed_coverage)"}, prior.g, prior.ba));
+  textureStore(final_transparency, pixel, vec4f(${clouds ? "max(mixed_coverage,clamp(1.0-dot(optical_t,vec3f(.333333)),0.0,1.0)*cloud_parameters.composite.x)" : "mixed_coverage"}));
   `
       : ""
   }
@@ -253,7 +287,10 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
     clouds && masks && !oit
       ? `
   let prior=textureLoad(opaque_mask,pixel,0);
-  let coverage=clamp(1.0-dot(optical_t,vec3f(.333333)),0.0,1.0);
+  // composite.x scales how strongly cloud opacity marks pixels reactive for
+  // the upscaler (1 = original). The cloud grid has its own temporal
+  // reconstruction, so a lower value lets the upscaler accumulate clouds.
+  let coverage=clamp(1.0-dot(optical_t,vec3f(.333333)),0.0,1.0)*cloud_parameters.composite.x;
   textureStore(final_mask,pixel,vec4f(max(prior.r,coverage),prior.g,prior.ba));
   textureStore(final_transparency,pixel,vec4f(coverage));
 `

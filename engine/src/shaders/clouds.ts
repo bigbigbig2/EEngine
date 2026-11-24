@@ -8,7 +8,7 @@ struct CloudParameters {
   control: vec4f, // enabled, coverage, absolute seconds, km/world
   sun_scattering: vec4f,
   irradiance_absorption: vec4f,
-  wind: vec4f,
+  wind: vec4f, // wind x/z (m/s), shape noise tile (m), detail noise tile (m)
   layers: array<vec4f, 3>, // altitude, top, density scale, shape amount
   details: array<vec4f, 3>, // detail amount, weather exponent, height bias, filter width
   profiles: array<vec4f, 3>, // exp term/exponent/linear/constant
@@ -17,9 +17,15 @@ struct CloudParameters {
   light_y: vec4f,
   light_z: vec4f,
   extents: vec4f,
-  reserved: vec4f,
-  padding: vec4f,
+  reserved: vec4f, // physical source flag, edge warp amplitude (m), edge warp tile (m), sharp upsample flag
+  padding: vec4f, // view march density step, wind stretch, lighting step, height shear (m per km)
   cascade_anchors: array<vec4f, 3>,
+  cumulus: array<vec4f, 3>, // cumulus flag, base ramp, cloud-top variation, top roundness exponent
+  lighting: vec4f, // self-shadow steps (<=2 = original), self-shadow distance (m), sky occlusion, footprint filter (0 = original)
+  noise_a: array<vec4f, 3>, // per-layer shape tile, detail tile, wind stretch, height shear
+  noise_b: array<vec4f, 3>, // per-layer warp amplitude, warp tile, override flag, unused
+  temporal: vec4f, // view march jitter mode, history sample cap, unused, cubic upsample sharpness
+  composite: vec4f, // upscaler reactive scale of cloud opacity, unused x3
 }
 struct CloudOptics { luminance: vec3f, transmittance: vec3f }
 fn cloud_identity() -> CloudOptics { return CloudOptics(vec3f(0.0), vec3f(1.0)); }
@@ -244,6 +250,19 @@ fn cloud_solar_world(world: vec3f) -> f32 {
 
 export const CLOUD_DENSITY_WGSL = /* wgsl */ `
 struct CloudMedia { scattering: f32, extinction: f32, weight: vec3f, height: vec3f }
+// Lighting probes far from the shaded point skip the erosion detail noise.
+var<private> cloud_detail_off: bool = false;
+// World metres covered by one view-ray cloud pixel at the current cell (0 = unknown).
+var<private> cloud_footprint_m: f32 = 0.0;
+// Converts the caller's footprint argument (2 / width) to radians per pixel;
+// the view cloud pass sets it from the projection, other callers keep 1.
+var<private> cloud_footprint_scale: f32 = 1.0;
+// Mip level that keeps one noise texel no smaller than lighting.w pixel footprints.
+fn cloud_noise_mip(lod: f32, tile: f32, texels: f32) -> f32 {
+  let k = cloud_parameters.lighting.w;
+  if k <= 0.0 || cloud_footprint_m <= 0.0 { return max(0.0, lod); }
+  return max(max(0.0, lod), log2(max(cloud_footprint_m * k * texels / tile, 1.0)));
+}
 fn cloud_remap(value: f32, low: f32, high: f32) -> f32 {
   return clamp((value - low) / max(high - low, 1e-6), 0.0, 1.0);
 }
@@ -263,24 +282,102 @@ fn cloud_media_selected(planet: vec3f, lod: f32, selected: u32) -> CloudMedia {
   let weather = textureSampleLevel(cloud_weather, cloud_sampler, uv, 0.0).rgb;
   var density = vec3f(0.0);
   var fraction = vec3f(0.0);
+  var cover = vec3f(0.0);
+  var gradient = vec3f(0.0);
   for (var i = 0u; i < 3u; i++) {
     if selected < 3u && selected != i { continue; }
     let l = p.layers[i]; let detail = p.details[i];
     fraction[i] = cloud_remap(height, l.x, l.y);
     if height < l.x || height > l.y { continue; }
+    if p.cumulus[i].x > .5 {
+      // Cumulus: local weather coverage decides both presence and cloud-top
+      // height (small puffs stay low, large cells tower). The vertical
+      // gradient ramps up quickly over a flat base and rounds off at the top.
+      let cu = p.cumulus[i];
+      let c = cloud_remap(pow(weather[i], detail.y), 1.0 - p.control.y, 1.0 - p.control.y + detail.w);
+      if c <= 0.0 { continue; }
+      let top = mix(1.0 - cu.z, 1.0, c);
+      let h = fraction[i] / max(top, 1e-3);
+      if h >= 1.0 { continue; }
+      fraction[i] = h;
+      cover[i] = c;
+      gradient[i] = cloud_remap(h, 0.0, max(cu.y, 1e-3)) * (1.0 - pow(h, max(cu.w, .5)));
+      density[i] = c * gradient[i];
+      continue;
+    }
     let biased = pow(fraction[i], detail.z);
     let cap = 1.0 - pow(clamp(biased * 2.0 - 1.0, -1.0, 1.0), 2.0);
     let factor = 1.0 - p.control.y * cap;
     density[i] = cloud_remap(mix(pow(weather[i], detail.y), 1.0, detail.w), factor, factor + detail.w);
   }
   if all(density <= vec3f(1e-5)) { return result; }
-  let shape_position = (local - vec3f(wind.x, 0.0, wind.y)) / 20000.0;
-  let shape = textureSampleLevel(cloud_shape, cloud_sampler, shape_position, max(0.0, lod)).r;
+  // Noise tiles in metres; zero (unpacked) keeps the original 20 km / 2.5 km.
+  var shape_tile = select(20000.0, p.wind.z, p.wind.z > 0.0);
+  var detail_tile = select(2500.0, p.wind.w, p.wind.w > 0.0);
+  var stretch = p.padding.y;
+  var shear_m = p.padding.w;
+  var warp_amount = p.reserved.y;
+  var warp_tile = select(8000.0, p.reserved.z, p.reserved.z > 0.0);
+  // A layer with its own noise settings (noise_b.z) replaces the shared ones
+  // inside its shell, so tuning one layer's shape leaves the others intact.
+  for (var i = 0u; i < 3u; i++) {
+    if selected < 3u && selected != i { continue; }
+    let l = p.layers[i];
+    if p.noise_b[i].z > .5 && l.z > 0.0 && height >= l.x && height <= l.y {
+      shape_tile = p.noise_a[i].x; detail_tile = p.noise_a[i].y;
+      stretch = p.noise_a[i].z; shear_m = p.noise_a[i].w;
+      warp_amount = p.noise_b[i].x; warp_tile = p.noise_b[i].y;
+      break;
+    }
+  }
+  var drift = local - vec3f(wind.x, 0.0, wind.y);
+  // Wind-aligned shaping; every default is off and reproduces isotropic noise.
+  // Shear slants cells downwind with altitude, warp distorts edges with
+  // low-frequency detail noise, stretch elongates cells along the wind.
+  let wind_length = length(p.wind.xy);
+  let wind_dir = select(vec2f(1.0, 0.0), p.wind.xy / max(wind_length, 1e-6), wind_length > 1e-3);
+  let shear = wind_dir * (shear_m * height * .001);
+  drift = vec3f(drift.x + shear.x, drift.y, drift.z + shear.y);
+  if warp_amount > 0.0 {
+    let warp_a = textureSampleLevel(cloud_detail, cloud_sampler, drift / warp_tile, 0.0).r;
+    let warp_b = textureSampleLevel(cloud_detail, cloud_sampler, drift / warp_tile + vec3f(.37, .11, .73), 0.0).r;
+    drift = vec3f(drift.x + (warp_a - .5) * 2.0 * warp_amount, drift.y, drift.z + (warp_b - .5) * 2.0 * warp_amount);
+  }
+  if stretch > 1.0 {
+    let across_dir = vec2f(-wind_dir.y, wind_dir.x);
+    let xz = wind_dir * (dot(drift.xz, wind_dir) / stretch) + across_dir * dot(drift.xz, across_dir);
+    drift = vec3f(xz.x, drift.y, xz.y);
+  }
+  let shape_position = drift / shape_tile;
+  let shape = textureSampleLevel(cloud_shape, cloud_sampler, shape_position, cloud_noise_mip(lod, shape_tile, 128.0)).r;
+  // Footprint filter: erosion detail finer than a cloud pixel aliases into
+  // shimmer, so pick its mip from the pixel footprint and fade it out once it
+  // is fully averaged (mip 2.5 -> 4).
+  let detail_mip = cloud_noise_mip(lod, detail_tile, 32.0);
+  let footprint_fade = select(1.0, 1.0 - smoothstep(2.5, 4.0, detail_mip), p.lighting.w > 0.0 && cloud_footprint_m > 0.0);
   var detail_noise = 0.0;
-  if lod < 1.0 { detail_noise = textureSampleLevel(cloud_detail, cloud_sampler, shape_position * 8.0, max(0.0, lod)).r; }
+  // Classic layers erode only near (lod < 1); cumulus fades erosion out to lod 2.5.
+  let any_cumulus = p.cumulus[0].x > .5 || p.cumulus[1].x > .5 || p.cumulus[2].x > .5;
+  if lod < select(1.0, 2.5, any_cumulus) && !cloud_detail_off {
+    detail_noise = textureSampleLevel(cloud_detail, cloud_sampler, drift / detail_tile, detail_mip).r;
+  }
   for (var i = 0u; i < 3u; i++) {
     if selected < 3u && selected != i { continue; }
     let d = p.details[i]; let profile = p.profiles[i];
+    if p.cumulus[i].x > .5 {
+      if cover[i] <= 0.0 { continue; }
+      // Coverage-gated shape: density grows gradually into the cloud core
+      // instead of saturating (no x2 clamp), so cells are not solid blocks.
+      let s = mix(1.0, shape, p.layers[i].w);
+      var base = cloud_remap(s * gradient[i], 1.0 - cover[i], 1.0) * cover[i];
+      // Erosion: wispy at the base, billowy towards the top, faded with distance.
+      let fade = select((1.0 - smoothstep(1.0, 2.5, lod)) * footprint_fade, 0.0, cloud_detail_off);
+      let erosion = mix(detail_noise, 1.0 - detail_noise, saturate(fraction[i] * 3.0)) * d.x * .5 * fade;
+      base = cloud_remap(base, erosion, 1.0);
+      let shaped = profile.x * exp(profile.y * fraction[i]) + profile.z * fraction[i] + profile.w;
+      density[i] = clamp(base * p.layers[i].z * shaped, 0.0, 1.0);
+      continue;
+    }
     density[i] = cloud_remap(density[i], (1.0 - shape) * p.layers[i].w, 1.0);
     if lod < 1.0 {
       let modifier = mix(pow(detail_noise, 6.0), 1.0 - detail_noise, cloud_remap(fraction[i], .2, .4)) * d.x;
@@ -329,11 +426,30 @@ fn cloud_local_tau(origin: vec3f, direction: vec3f, count: u32, lod: f32) -> vec
   }
   return vec2f(tau, distance);
 }
-fn cloud_source(position: vec3f, phases: array<f32, 8>, media: CloudMedia, sun: vec3f, sky: vec3f, lod: f32) -> vec3f {
+// Toward-sun optical depth near the shaded point. lighting.x <= 2 keeps the
+// original 2 samples over 150 m. More steps cover lighting.y metres with
+// doubling lengths (Nubis-style), so each cell self-shadows across its own
+// volume; steps beyond the third skip erosion detail. The solar shadow map
+// continues from the covered distance.
+fn cloud_sun_tau(position: vec3f, lod: f32) -> vec2f {
+  let p = cloud_parameters;
+  let count = u32(max(p.lighting.x, 0.0));
+  if count <= 2u { return cloud_local_tau(position, p.sun_scattering.xyz, 2u, lod); }
+  let total = select(1200.0, p.lighting.y, p.lighting.y > 0.0);
+  var step = total / (exp2(f32(count)) - 1.0); var distance = 0.0; var tau = 0.0;
+  for (var i = 0u; i < count; i++) {
+    cloud_detail_off = i >= 3u;
+    tau += cloud_extinction(position + p.sun_scattering.xyz * (distance + .5 * step), lod) * step;
+    distance += step; step *= 2.0;
+  }
+  cloud_detail_off = false;
+  return vec2f(tau, distance);
+}
+fn cloud_source_light(position: vec3f, phases: array<f32, 8>, media: CloudMedia, sun: vec3f, sky: vec3f, lod: f32) -> vec3f {
   let p = cloud_parameters;
   let normal = normalize(position);
   let local = position - vec3f(0.0, 6360000.0, 0.0);
-  let sun_segment = cloud_local_tau(position, p.sun_scattering.xyz, 2u, lod);
+  let sun_segment = cloud_sun_tau(position, lod);
   let tau = sun_segment.x + cloud_solar_tau(local, sun_segment.y);
   var multiple = 0.0;
   var coefficient = 1.0;
@@ -342,14 +458,36 @@ fn cloud_source(position: vec3f, phases: array<f32, 8>, media: CloudMedia, sun: 
     coefficient *= .5;
   }
   var radiance = sun * multiple;
+  // Sky occlusion (lighting.z > 0): cloud above the point blocks sky light,
+  // darkening bases and crevices while tops stay bright.
+  var sky_visibility = 1.0;
+  if p.lighting.z > 0.0 {
+    cloud_detail_off = true;
+    let up = cloud_extinction(position + normal * 150.0, lod) * 300.0 +
+      cloud_extinction(position + normal * 500.0, lod) * 400.0;
+    cloud_detail_off = false;
+    sky_visibility = exp(-up * p.lighting.z);
+  }
   if lod < .5 {
-    let ground_tau = cloud_local_tau(position, -normal, 3u, lod).x;
+    var ground_tau = 0.0;
+    if p.lighting.z > 0.0 {
+      ground_tau = cloud_extinction(position - normal * 150.0, lod) * 300.0;
+    } else {
+      ground_tau = cloud_local_tau(position, -normal, 3u, lod).x;
+    }
     let ground = .3 * .3183098861837907 * (sky + (1.0 - p.control.y) * sun * max(dot(normal, p.sun_scattering.xyz), 0.0));
     radiance += ground * exp(-ground_tau) * .07957747154594767;
   }
   let gradient = dot(media.height * .5 + .5, media.weight);
-  radiance += sky * (.07957747154594767 * gradient);
-  return radiance * media.scattering * (1.0 - .8 * exp(-media.extinction * 150.0));
+  radiance += sky * (.07957747154594767 * gradient * sky_visibility);
+  return radiance;
+}
+// Local density factor of the in-scattered source; cheap, evaluated per cell.
+fn cloud_source_density(media: CloudMedia) -> f32 {
+  return media.scattering * (1.0 - .8 * exp(-media.extinction * 150.0));
+}
+fn cloud_source(position: vec3f, phases: array<f32, 8>, media: CloudMedia, sun: vec3f, sky: vec3f, lod: f32) -> vec3f {
+  return cloud_source_light(position, phases, media, sun, sky, lod) * cloud_source_density(media);
 }
 `;
 
@@ -456,6 +594,8 @@ struct CloudRayState {
   cell_media: CloudMedia,
   cell_source: vec3f,
   cell_source_valid: bool,
+  light_end: f32,
+  cell_light: vec3f,
   cloud_hit: bool,
 }
 fn cloud_ray_state(direction: vec3f) -> CloudRayState {
@@ -537,6 +677,20 @@ fn cloud_select_air(state: ptr<function, CloudRayState>, origin: vec3f, directio
   cloud_update_air(state, origin, direction, low, high, trans, scattering, higher, s);
   // Diagnostic anchor: accepted macro; unconverged leaves remain explicit.
 }
+// View-ray march controls. Other integrators (IBL, fog, shadows, endpoints)
+// keep the defaults, which reproduce the original single step exactly.
+// cloud_march_step_scale scales the density cell length. The remapped density
+// (coverage / erosion thresholds) has edges far sharper than the ~130 m cells
+// at cloud distance, which undersample them into iso-distance (wood-grain)
+// bands; only a finer density step removes them (midpoint-vs-linear
+// reconstruction and noise prefiltering were measured and do not). cloud_light_step_scale sets how far one in-scattering
+// light evaluation (sun + ground secondary samples, solar shadow) is reused:
+// light varies far more slowly than density, and is the costly part.
+var<private> cloud_march_step_scale: f32 = 1.0;
+var<private> cloud_light_step_scale: f32 = 1.0;
+// View-ray march jitter in (0, 1]: first cell after each shell boundary is this
+// fraction of the nominal step. 0 = off (all non-view callers).
+var<private> cloud_march_offset: f32 = 0.0;
 // Preserve all physical shell crossings even when cloud_intervals merges
 // overlapping supports. A thin layer must receive its own density sample.
 fn cloud_next_boundary(origin: vec3f, direction: vec3f, low: f32, high: f32) -> f32 {
@@ -560,7 +714,7 @@ fn cloud_advance_limit(state: ptr<function, CloudRayState>, origin: vec3f, direc
   loop {
     if distance >= high || all((*state).optics.transmittance <= vec3f(.001)) { break; }
     if distance >= (*state).cell_end {
-      var nominal = max(minimum_step, min(1000.0, 50.0 + .01 * distance));
+      var nominal = max(minimum_step, min(1000.0, 50.0 + .01 * distance) * cloud_march_step_scale);
       if fog_enabled() {
         let h=fog_header();
         let camera=h.camera[3].xyz*h.domain.z+vec3f(0.0,6360000.0,0.0);
@@ -575,10 +729,12 @@ fn cloud_advance_limit(state: ptr<function, CloudRayState>, origin: vec3f, direc
       }
       if distance >= (*state).cell_boundary {
         (*state).cell_boundary = cloud_next_boundary(origin, direction, distance, domain_end);
+        if cloud_march_offset > 0.0 { nominal *= cloud_march_offset; }
       }
       (*state).cell_end = min(distance + nominal, (*state).cell_boundary);
       (*state).cell_middle = .5 * (distance + (*state).cell_end);
       (*state).cell_lod = max(0.0, log2(max((*state).cell_middle * footprint / 100.0, 1.0)));
+      cloud_footprint_m = (*state).cell_middle * footprint * cloud_footprint_scale;
       (*state).cell_media = cloud_media(origin + direction * (*state).cell_middle, (*state).cell_lod);
       (*state).cloud_hit = (*state).cloud_hit || (*state).cell_media.extinction > 0.0;
       (*state).cell_source_valid = false;
@@ -623,8 +779,15 @@ fn cloud_advance_limit(state: ptr<function, CloudRayState>, origin: vec3f, direc
     if !(*state).cell_source_valid {
       (*state).cell_source = vec3f(0.0);
       if media.extinction > 1e-5 {
-        (*state).cell_source = cloud_source(origin + direction * (*state).cell_middle, (*state).phases,
-          media, (*state).sunlight, (*state).skylight, (*state).cell_lod);
+        // Reuse the light of a nearby cell only when the lighting step is
+        // coarser than the density step; defaults evaluate it every cell.
+        let reuse = cloud_light_step_scale > cloud_march_step_scale && distance < (*state).light_end;
+        if !reuse {
+          (*state).cell_light = cloud_source_light(origin + direction * (*state).cell_middle, (*state).phases,
+            media, (*state).sunlight, (*state).skylight, (*state).cell_lod);
+          (*state).light_end = distance + max(minimum_step, min(1000.0, 50.0 + .01 * distance) * cloud_light_step_scale);
+        }
+        (*state).cell_source = (*state).cell_light * cloud_source_density(media);
         // Diagnostic anchor: one cloud source per nonempty density cell.
       }
       (*state).cell_source_valid = true;

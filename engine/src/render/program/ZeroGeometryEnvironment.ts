@@ -118,16 +118,17 @@ export function lowerZeroGeometryEnvironment(
       }
     | undefined;
   if (zeroBindings.cloudSelection) {
-    const products = zeroBindings.cloudView.allocate(state.width, state.height, false);
+    const divisor = zeroBindings.cloudSelection.viewDivisor;
+    const products = zeroBindings.cloudView.allocate(state.width, state.height, false, undefined, divisor);
     const resource = (name: string, key: keyof typeof products) =>
-      imported(name, (b) => b.cloudView.allocate(state.width, state.height, false)[key]);
+      imported(name, (b) => b.cloudView.allocate(state.width, state.height, false, undefined, divisor)[key]);
     clouds = {
       luminance: imported("cloud L", (b) => {
-        b.cloudView.allocate(state.width, state.height, false);
+        b.cloudView.allocate(state.width, state.height, false, undefined, divisor);
         return b.cloudView.output[0];
       }),
       transmission: imported("cloud T", (b) => {
-        b.cloudView.allocate(state.width, state.height, false);
+        b.cloudView.allocate(state.width, state.height, false, undefined, divisor);
         return b.cloudView.output[1];
       }),
       table: resource("cloud table", "table"),
