@@ -294,7 +294,7 @@ V4 的数字不能用：不写反馈时页面得不到使用标记，截图清�
 
 ### 2.2m GI P1 闭合：U1 之前对 P1 之后（2026-11-23，RTX 2060 SUPER）
 
-**条件**：RTX 2060 SUPER 8 GB，Chrome Headless 157，1920×1080，`renderScale=1`，GI performance 档，固定曝光 5。脚本 `validation/labs/gi-visual/closure.mjs`（一次 Sponza 加载；GI 计时从这次起含 305 / 306 / 315 三个 scope），U1 之前 = `d33cc582`（临时 worktree，同一份 closure.mjs），P1 之后 = `84ae78f1`。两次的 CPU 参考（`sponza-reference.mjs`，2048 条路径、12 次反弹，8.6 s）逐行相同。数据：`.local/wt-u1-before/.local/audit/gi-closure/2026-11-23T12-00-45.017Z-u1-before/`、`.local/audit/gi-closure/2026-11-23T11-53-41.784Z-p1/`。截图与射线来源图：`p1-shots.mjs`，`.local/audit/gi-rework/2026-11-23T12-28-17.299Z-p1-shots-p1/` 和 worktree 下对应的 `…T12-29-30.907Z-p1-shots-u1-before/`。
+**条件**：RTX 2060 SUPER 8 GB，Chrome Headless 157，1920×1080，`renderScale=1`，GI performance 档，固定曝光 5。脚本 `validation/labs/gi-visual/closure.mjs`（一次 Sponza 加载；GI 计时从这次起含 305 / 306 / 315 三个 scope），U1 之前 = `d33cc582`（临时 worktree，同一份 closure.mjs），P1 之后 = `84ae78f1`。两次的 CPU 参考（`sponza-reference.mjs`，2048 条路径、12 次反弹，8.6 s）逐行相同。数据：`.local/audit/u1-before-d33cc582/gi-closure/2026-11-23T12-00-45.017Z-u1-before/`、`.local/audit/gi-closure/2026-11-23T11-53-41.784Z-p1/`。截图与射线来源图：`p1-shots.mjs`，`.local/audit/gi-rework/2026-11-23T12-28-17.299Z-p1-shots-p1/` 和 `.local/audit/u1-before-d33cc582/gi-rework/` 下对应的 `…T12-29-30.907Z-p1-shots-u1-before/`。
 
 | 项（arcade / atrium / gallery） | U1 之前 | P1 之后 |
 | --- | --- | --- |
@@ -367,7 +367,7 @@ V4 的数字不能用：不写反馈时页面得不到使用标记，截图清�
 
 ### 2.2l GI U1 / P1 前后：Sponza 走动逐 pass（2026-11-23，RTX 2060 SUPER）
 
-**条件**：RTX 2060 SUPER 8 GB，Chrome Headless 157，1920×1080，`renderScale=1`，GI performance 档。脚本 `validation/labs/gi-visual/walk-timing.mjs --realtime --gi-off`，一次加载：每条路径 128 帧逐帧 GPU 时间戳（步长 1/30 s），GI 关时同一路径再测 128 帧，然后实时走 10 s（GI 开、关各一次）。U1 前 = `d33cc582`（临时 worktree，用同一份脚本），U1 后 = `48ea3af3`，P1 = 屏幕步进走全屏、被拒命中改走世界（本节之后的提交）。数据：`.local/wt-u1-before/.local/audit/gi-world-v4/2026-11-23T10-16-02.317Z-walk-timing/`（前）、`.local/audit/gi-world-v4/2026-11-23T10-18-28.234Z-walk-timing/`（U1 后）、`.local/audit/gi-world-v4/2026-11-23T11-12-41.560Z-walk-timing/`（P1）。**与 2.2 节的 GTX 1650 Ti 数字不能直接比较。**
+**条件**：RTX 2060 SUPER 8 GB，Chrome Headless 157，1920×1080，`renderScale=1`，GI performance 档。脚本 `validation/labs/gi-visual/walk-timing.mjs --realtime --gi-off`，一次加载：每条路径 128 帧逐帧 GPU 时间戳（步长 1/30 s），GI 关时同一路径再测 128 帧，然后实时走 10 s（GI 开、关各一次）。U1 前 = `d33cc582`（临时 worktree，用同一份脚本），U1 后 = `48ea3af3`，P1 = 屏幕步进走全屏、被拒命中改走世界（本节之后的提交）。数据：`.local/audit/u1-before-d33cc582/gi-world-v4/2026-11-23T10-16-02.317Z-walk-timing/`（前）、`.local/audit/gi-world-v4/2026-11-23T10-18-28.234Z-walk-timing/`（U1 后）、`.local/audit/gi-world-v4/2026-11-23T11-12-41.560Z-walk-timing/`（P1）。**与 2.2 节的 GTX 1650 Ti 数字不能直接比较。**
 
 | 项（p50，arcade / atrium） | U1 前 | U1 后 | P1 |
 | --- | --- | --- | --- |

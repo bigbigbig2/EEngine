@@ -85,7 +85,7 @@ verifies:
   - 实现细节：SDF 常驻按 GI clipmap 窗口决定，不跟几何可见性流式；射线起点沿法线偏移 ε + 1 体素；不均匀缩放按最小轴；空旷处距离传播先用 JFA，不够再换 eikonal。
   - 测量：P1 遗留的天空项、闪烁、屏幕命中能量、截断系数和深度容差都不单独查，P2 闭合时复查；不单独为新截断阈值重跑 P1 闭合，P2 闭合同机、同会话先跑 `cc0186c4` 再跑 P2 作基线。开发期同机对比用 RTX 2060 SUPER，最终验收用 GTX 1650 Ti。
   - `03261efc`、`48ea3af3` 提交说明里的显卡错误不改写历史（文档大量引用提交哈希），以本页为准：实际是 RTX 2060 SUPER。
-  - `.local/wt-u1-before` 不再需要：先拆 junction，再删 worktree。
+  - `.local/wt-u1-before` 不再需要：先拆 junction，再删 worktree；其中 U1 之前的原始测量数据（`.local/audit/`）原样移到 `.local/audit/u1-before-d33cc582/`，性能基线 2.2l / 2.2m 的数据路径已改。
 
 ## 待验证问题
 
