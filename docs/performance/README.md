@@ -653,6 +653,20 @@ V4 的数字不能用：不写反馈时页面得不到使用标记，截图清�
 
 超限原因与处理见植被工作线决策记录 2026-11-24 (10)：超出部分来自常驻元数据，不是 bootstrap 页；不放宽上限。相对 V4 codec 2（mesh transport）的体积差未测：同一几何没有 V4 包（装配域只能写 V5），只给出 Zstd 相对 raw 的 70.1%。
 
+## 2.15 OEGPACK 7 切包（M1-9 前，2026-11-25，Pine 全量，离线 CPU 12 线程）
+
+条件：`cells.mjs` 重出 `layout-v3`（带 cell bounds）→ `assembly-stage-a.mjs --layout layout-v3`（17 个装配 + 2,152 个斑块，每个装配带 plantScale 0.60–1.20）→ `vegetation-assembly job.txt <out> --threads 12 --pack .local/pine-vegetation/pack-v7-cells`（未提交）。物种包 C++ `validate` 与 TS `openOegPackV7({ verifyPages: true })` 通过；24 个 cell 包两边均带物种包导入校验通过。
+
+| 项 | 数值 |
+| --- | --- |
+| 物种包 | 143,882,175 B；首帧 **10,613,462（10.1 MiB）**；元数据 4,979,456；bootstrap 420 页 |
+| cell 包（24 个） | 合计 137,227,554 B；首帧最大 **6,729,837（6.4 MiB，cell-54）**、中位 1.9 MB、最小 1,792（cell-53）；bootstrap 合计 6,395 页 |
+| 全部包合计 | 281,109,729 B（268.1 MiB）；单包全量 2.14 节为 279,717,617 |
+| PartInstance | 885,238 条 × 64 B = 56,655,232 B（54.0 MiB），878 页；已全部移出首帧 |
+| 耗时 | cook + 写包 44.5 s（cooker 自报 26.4 s）；C++ validate 25 包合计 5.8 s；TS 打开 + 全页校验合计 7.1 s |
+| 首帧上限 | 全部包 ≤ 64 MiB；最大首帧从 124.7 MiB 降到 10.1 MiB（物种包），无需再拆 |
+
+plantScale 修正：位置量化步长按 `1.25e-4 / plantScale` 选，Pine 装配 plantScale ≈1.2（步长细 1 档内）、树苗 ≈0.6（粗 1 档内）；修正前后总字节 279.7 → 281.1 MB（+0.5%，同时含 layout-v3 重出），未单独隔离几何字节变化。cell 28 / 53 / 60 只含 0 组斑块，无顶点格式表（决定 26）。
 ## 3. 历史数据
 
 Surfel GI V2 与 GI V3（M0–M5）的隔离实测已随方案退役，见 [GI V3 M0–M5 设计](../history/design/eengine-gi-v3-surface-radiance-2026-11.md) 与 Git `7241c20a` 及之前版本。V6 各阶段的完整过程见 [V6 全引擎收敛记录](../history/implementation/eengine-v6-overall-convergence-2026-11.md)。

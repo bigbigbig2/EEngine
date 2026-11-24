@@ -441,7 +441,10 @@ OegPackV7Summary ValidateOegPackV7File(const std::string& path, bool verifyPages
         auto& page = pages[p]; std::copy(record, record + 16u, page.decodedContentHash128);
         page.firstGroup = Word(record,16u); page.groupCount = Word(record,20u); page.decodedBytes = Word(record,24u); page.flags = Word(record,28u);
     }
-    if (assets.empty() || roots.empty() || hierarchy.empty() || formats.empty()) throw std::runtime_error("required resident metadata table is empty");
+    // Decision (26): a pack with no groups (a cell pack of groupless patch domains only) has no vertex formats.
+    if (assets.empty() || roots.empty() || hierarchy.empty() || (formats.empty() && !groups.empty()))
+        throw std::runtime_error(std::string("required resident metadata table is empty (") + (assets.empty() ? "assets " : "") +
+                                 (roots.empty() ? "roots " : "") + (hierarchy.empty() ? "hierarchy " : "") + (formats.empty() ? "formats" : "") + ")");
     for (const auto& format : formats) if (!IsGeometryVertexFormatV5(format)) throw std::runtime_error("noncanonical V5 vertex format");
     for (std::uint32_t root : roots) if (root >= hierarchy.size()) throw std::runtime_error("root node index is invalid");
     for (const auto& g : groups) {

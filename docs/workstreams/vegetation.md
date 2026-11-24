@@ -233,6 +233,7 @@ verifies:
 - 2026-11-25 块 2c CLI 切包（用户授权代为决定，实现设计 §3.11 已同步）：(21) `vegetation-assembly --pack <dir>` 写 `<dir>/species/`（全部部件、合并部件、树装配域，无导入）+ 每个非空 cell 一个 `<dir>/cell-<i>/`（只放该 cell 斑块域，导入物种包）；cell 包的域资产与 `partAsset` 按“导入资产 → 本包资产”拼接编号；写 cell 包时把物种包路径作为 `importPaths` 校验；任一包首帧 > 64 MiB 写包抛错、CLI 非零退出（取代决定 (10) 的 `firstFrameOverLimit` 标记）。(22) job 格式：`cell <i> <cx> <cz> <boundsMin xyz> <boundsMax xyz>`（按 CellRecord 序号、斑块之前）；`patch <name> <size> <plantScale> <cell>` 第 4 字段为 cell 序号，缺省进物种包；`assembly-stage-a.mjs --layout` 生成，`cells.mjs` 的布局 JSON 补写 cell 包围盒。(23) 清单 `vegetation-packs.json`（schema `eengine-vegetation-packs-v1`）：`file` 相对 `<dir>`、正斜杠；哈希小写十六进制；cell 条目加 `assetCount`（本包自有资产数）与 `domains`（核对用）；只列存在的 cell 包，按序号升序。理由：部件全局一份、cell 一次范围读；清单是准入与 Release 的唯一入口。影响：画质不变，体积多 KB 级包头。
 - 2026-11-25 块 2e oracle（用户授权代为决定，实现设计 §3.11 已同步）：(24) CLI `validate` 加 `--import <path>`（可重复，按 PackImport 顺序传给 `ValidateOegPackV7File`）；TS 读包对齐 C++ 写包：无 Assembly 记录的包允许裸域、域 `asset` 按拼接序号且须为本包资产、斑块 PartInstance `proxyGroup` 可为 INVALID；oracle 重算哈希覆盖子表 11 页哈希与含子表 12 的包内容哈希。oracle 现为物种包 + 2 cell 包正例、7 + 9 反例。
 - 2026-11-25 oracle 加固（用户授权代为决定，实现设计 §3.11 已同步）：(25) 首帧 64 MiB 检查两侧前移到块覆盖之前；TS 导入解析先于植被节序号检查；16 个反例均断言 C++/TS 拒绝信息命中目标规则；首帧超限反例只扩 fileBytes，结构更稳。
+- 2026-11-25 块 3 Pine 全量切包（用户授权代为决定，实现设计 §3.11 已同步）：(26) 无组 cell 包允许空顶点格式表。结果：物种包首帧 10.1 MiB、cell 包首帧最大 6.4 MiB，全部 ≤ 64 MiB，物种包无需再拆（性能基线 2.15）。
 
 ## 待验证问题
 

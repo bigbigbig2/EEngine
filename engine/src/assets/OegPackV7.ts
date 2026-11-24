@@ -211,7 +211,8 @@ export async function openOegPackV7(source: RangeReadablePackV6, options: OegPac
     const at = Number(u64(104)) + p * PAGE_STRIDE;
     return { firstGroup: w(at + 16), groupCount: w(at + 20), decodedBytes: w(at + 24), flags: w(at + 28) };
   });
-  if (assetCount === 0 || rootCount === 0 || nodeCount === 0 || formatCount === 0) fail("required resident metadata table is empty");
+  // Decision 26: a groupless pack (cell pack of 0-group patch domains only) carries no vertex formats.
+  if (assetCount === 0 || rootCount === 0 || nodeCount === 0 || (formatCount === 0 && groupCount !== 0)) fail("required resident metadata table is empty");
   for (const root of roots) if (root >= nodeCount) fail("root node index is invalid");
   const isProxy = (g: OegPackV7Group) => (g.flags & GROUP_PART_PROXY) !== 0;
   for (const g of groups) {
