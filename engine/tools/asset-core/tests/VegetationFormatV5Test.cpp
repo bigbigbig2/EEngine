@@ -111,7 +111,7 @@ int main(int argc, char** argv) {
     emit(attribute);
 
     for (std::uint32_t i = 0; i < kVegetationTableCountV5; ++i) {
-        VegetationTableEntryV5 entry{176ull + i * 1000ull, i, kVegetationTableStrideV5[i]};
+        VegetationTableEntryV5 entry{208ull + i * 1000ull, i, kVegetationTableStrideV5[i]};
         emit(entry);
     }
 
@@ -176,6 +176,17 @@ int main(int argc, char** argv) {
     for (unsigned i = 0; i < 289; ++i) grid.height[i] = static_cast<std::uint8_t>((i * 7u) & 0xffu);
     for (unsigned i = 0; i < 8; ++i) grid.emptyCellMask[i] = 0x11111111u * i;
     emit(grid);
+
+    auto instancePage = zeroed<PartInstancePageV5>();
+    for (unsigned i = 0; i < 16; ++i) instancePage.sha256Prefix[i] = static_cast<std::uint8_t>(0xa0u + i);
+    instancePage.firstEntry = 2048u;
+    instancePage.entryCount = 1024u;
+    emit(instancePage);
+
+    auto packImport = zeroed<PackImportV5>();
+    for (unsigned i = 0; i < 32; ++i) packImport.packContentHash[i] = static_cast<std::uint8_t>(i * 5u + 1u);
+    packImport.assetCount = 173u;
+    emit(packImport);
 
     auto plant = zeroed<PlantRecordV5>();
     plant.firstInstanceRow = 1000;

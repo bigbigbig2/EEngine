@@ -21,16 +21,40 @@ enum VegetationTableV5 : std::uint32_t {
     kVegetationGroundTile = 8u,
     kVegetationSkeleton = 9u,
     kVegetationImpostorDepthGrid = 10u,
-    kVegetationTableCountV5 = 11u,
+    kVegetationPartInstancePage = 11u,
+    kVegetationPackImport = 12u,
+    kVegetationTableCountV5 = 13u,
 };
 
 inline constexpr std::uint32_t kVegetationTableStrideV5[kVegetationTableCountV5] = {
-    4u, 64u, 16u, 64u, 16u, 64u, 4u, 16u, 16u, 64u, 352u};
+    4u, 64u, 16u, 64u, 16u, 64u, 4u, 16u, 16u, 64u, 352u, 32u, 48u};
 
 struct VegetationTableEntryV5 {
-    std::uint64_t offset; // relative to vegetationSectionOffset
+    // Relative to vegetationSectionOffset, except kVegetationPartInstance whose offset is an
+    // absolute file offset into the page data region (§3.11, outside the first frame).
+    std::uint64_t offset;
     std::uint32_t count;
     std::uint32_t stride;
+};
+
+/** PartInstance entries per integrity page (64 KiB of 64-byte records). */
+inline constexpr std::uint32_t kPartInstancesPerPageV5 = 1024u;
+/** PartInstance blob alignment inside the page data region. */
+inline constexpr std::uint64_t kPartInstanceBlobAlignmentV5 = 65536u;
+/** Hard cook limit for any vegetation pack's first frame. */
+inline constexpr std::uint64_t kVegetationFirstFrameLimitBytesV5 = 64ull * 1024ull * 1024ull;
+
+struct PartInstancePageV5 {
+    std::uint8_t sha256Prefix[16]; // SHA-256 of the page's record bytes, first 16 bytes
+    std::uint32_t firstEntry;
+    std::uint32_t entryCount;
+    std::uint64_t reserved; // 0
+};
+
+struct PackImportV5 {
+    std::uint8_t packContentHash[32];
+    std::uint32_t assetCount;
+    std::uint32_t reserved[3]; // 0
 };
 
 inline constexpr std::uint32_t kVegetationDirectoryBytesV5 =
@@ -169,7 +193,12 @@ struct CellRecordV5 {
 };
 
 static_assert(sizeof(VegetationTableEntryV5) == 16u);
-static_assert(kVegetationDirectoryBytesV5 == 176u);
+static_assert(kVegetationDirectoryBytesV5 == 208u);
+static_assert(sizeof(PartInstancePageV5) == kVegetationTableStrideV5[kVegetationPartInstancePage]);
+static_assert(offsetof(PartInstancePageV5, firstEntry) == 16u);
+static_assert(offsetof(PartInstancePageV5, reserved) == 24u);
+static_assert(sizeof(PackImportV5) == kVegetationTableStrideV5[kVegetationPackImport]);
+static_assert(offsetof(PackImportV5, assetCount) == 32u);
 static_assert(sizeof(AssemblyRecordV5) == kVegetationTableStrideV5[kVegetationAssembly]);
 static_assert(offsetof(AssemblyRecordV5, firstDomain) == 40u);
 static_assert(offsetof(AssemblyRecordV5, impostor) == 48u);

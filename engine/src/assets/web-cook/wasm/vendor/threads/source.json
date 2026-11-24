@@ -27,7 +27,7 @@
     "engine/tools/asset-core/include/eengine_asset/OegPackFormat.h": "04051297c6a6b9b8279204a4cc6ff893012fcdf14a59bf716a580497bee2e532",
     "engine/tools/asset-core/include/eengine_asset/OegPackWriter.h": "617a5db15c0535e2aa7e77e0ef15f520f2ebe57c39893783c3a4812cd3cbd8bb",
     "engine/tools/asset-core/include/eengine_asset/PositionQuantization.h": "320f92900d3dd12ebee907a6442efee14fb51a412e1b4a17eff677c803c49fc1",
-    "engine/tools/asset-core/include/eengine_asset/VegetationFormat.h": "10565d960e3ffd3d64b85b79829d2aea2496b8a7785bdddc0c11f33b613e19df",
+    "engine/tools/asset-core/include/eengine_asset/VegetationFormat.h": "40b856d6af19ca05611845fe74787bbf6064202c78165979305c75438115e5e9",
     "engine/tools/asset-core/src/geometry/CanonicalGeometry.cpp": "113c49bc5ae5246c198cae3addc5ee90d6300308a961b83befd6ac636187da2b",
     "engine/tools/asset-core/src/geometry/CookedGeometryDomain.cpp": "80618ffff6b90a9034fd448546f5005ae5cf90179ffa33e6cabc6e604b9efb9d",
     "engine/tools/asset-core/src/geometry/GeometryCooker.cpp": "b4704d9ce05cb55c1950f431a671b669fb7f51f58a8c1482f1484d9f0ffcd959",

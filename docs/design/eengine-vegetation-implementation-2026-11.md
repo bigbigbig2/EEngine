@@ -397,6 +397,7 @@ Release 的实例目录（现有 instance shards）里，植物的每个材质�
 | 12 | `PackImport` | 48 | 被导入包的 `packContentHash`（32 B）、`assetCount u32`、保留 u32 ×3（写 0） |
 
 - **资产序号空间**：`PartInstance.partAsset` 与 `PART_REF` 解出的部件，在"导入包的资产（按导入顺序）→ 本包资产"拼接后的序号空间里取值。物种包没有导入，序号空间就是本包。读包时导入包缺失或 `assetCount` 对不上即拒绝。
+- **目录与包级校验的分工**（决定 (17)，用户授权代为决定）：规范目录布局里 PartInstance 表 offset 先写 0、count 照填，写包在页数据区落位后回填绝对偏移；目录解码对它只查 64 KiB 对齐。`PartInstancePage` 按序铺满全表（第 i 页起始 = i × 1,024，末页可短），保留字段必须为 0。blob 位于 `[firstFrameEnd, fileBytes)`、逐页哈希、导入闭合由包级校验（C++ `ValidateOegPackV7File` / TS `openOegPackV7`）完成；解植被段需同时给出 blob。"部件不能是装配域"只对落在本包的序号检查。
 - **PartInstance 下沉**：子表 3（PartInstance）的 `offset` 改为**绝对文件偏移**，指向页数据区里的 PartInstance blob，不在元数据里、不在首帧范围内；其余子表仍在植被段内（相对植被段起点不变的规范布局规则照旧，只对子表 3 例外）。blob 不被 `packContentHash` 覆盖，完整性由子表 11 的逐页哈希保证（哈希表本身在元数据里）。
 - **页数据顺序**（替换 §3.9 的对应条）：bootstrap 页 → 基础级图集 → **PartInstance blob**（64 KiB 对齐）→ 非 bootstrap 页 → 地面 blob → SDF 页。首帧范围的计算规则不变；校验加一条：PartInstance blob 整体在 `[firstFrameEnd, fileBytes)` 内。
 - **层级节点不下沉**：切包后每包层级节点只剩本 cell 的斑块（Pine 平均 < 1 MB），常驻代价有界；下沉要求遍历在 GPU 上等待层级页，跨越 PART_REF 前就会阻塞，得不偿失。若某个 cell 包首帧仍超 64 MiB，cook 报错而不是放宽（Pine 实测见性能基线）。
