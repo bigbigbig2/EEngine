@@ -1,23 +1,6 @@
 ---
 id: gi-rework
-state: current
-verifies:
-  files:
-    - docs/design/eengine-gi-rework-2026-11.md
-    - docs/design/eengine-gi-p2-sdf-2026-11.md
-    - engine/tools/asset-core/src/geometry/MeshSdf.cpp
-    - engine/src/assets/MeshSdfFormatV1.ts
-    - engine/src/assets/web-cook/WebCookMeshSdf.ts
-    - engine/src/render/gi/v3/GiSdfLayout.ts
-    - engine/src/render/gi/v3/GiSdfWorld.ts
-    - engine/tools/web-geometry-cooker/src/WebGeometryCookerAbi.cpp
-    - engine/src/render/gi/v3/GiRenderer.ts
-    - engine/src/render/gi/v3/GiScreen.ts
-    - engine/src/render/program/FrameProgramLowering.ts
-    - engine/src/shaders/gi_screen.ts
-    - engine/tests/oracle/gi-screen-equivalence-gpu.mjs
-    - engine/tests/oracle/fixtures/gi-screen-reference.mjs
-    - validation/labs/gi-visual/walk-timing.mjs
+state: history
 ---
 
 # GI 改造工作线（P0–P4）

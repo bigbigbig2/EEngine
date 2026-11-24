@@ -1,14 +1,14 @@
-// GI P2-2: host-side planning of the GPU mesh SDF world (docs/design/eengine-gi-p2-sdf-2026-11.md §5.1).
+// GI P2-2: host-side planning of the GPU mesh SDF world (docs/design/eengine-gi-2026-11.md).
 //
 // Pure functions only, so Node contract tests check the exact contract the GPU owner
 // (GiSdfWorld.ts) uploads:
 //   - which (asset, mip) bricks must be resident: the GI clipmap windows decide, including
-//     off-screen and behind the camera (§4.3), coarse mips before fine ones;
+//     off-screen and behind the camera, coarse mips before fine ones;
 //   - a deterministic slot allocation in one brick atlas (8^3 r8unorm texels per brick);
 //   - the asset record table and the dense per-(asset, mip) brick lookup;
 //   - the SDF instance records (world -> asset affine, conservative distance scale);
 //   - the instance grid: for every clipmap brick (ring row, GiWorldResidencyPlan.giRingIndex),
-//     the instances whose SDF box of that level's mip reaches it (composition input, §5.2).
+//     the instances whose SDF box of that level's mip reaches it (composition input).
 
 import {
   MESH_SDF_BRICK_BRIXELS_V1,
@@ -62,7 +62,7 @@ export function giSdfSlotTexel(layout: GiSdfAtlasLayout, slot: number): [number,
   ];
 }
 
-/** SDF mip a clipmap level samples: level k voxels are 0.2 m x 2^k, mips 0.1 / 0.2 / 0.4 m (§4.1). */
+/** SDF mip a clipmap level samples: level k voxels are 0.2 m x 2^k, mips 0.1 / 0.2 / 0.4 m. */
 export function giSdfLevelMip(level: number): number {
   return Math.min(level, MESH_SDF_MIP_COUNT_V1 - 1);
 }

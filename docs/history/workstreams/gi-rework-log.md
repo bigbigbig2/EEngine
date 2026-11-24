@@ -1,9 +1,6 @@
 ---
 id: gi-rework-log
-state: current
-verifies:
-  files:
-    - docs/workstreams/gi-rework.md
+state: history
 ---
 
 # GI 改造施工日志

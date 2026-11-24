@@ -127,7 +127,7 @@ verifies:
 
 `static_assert(sizeof(OegPackHeaderV5) == 352)`。粗层包不单独占头部字段，复用 bootstrap 页（§3.9）。
 
-前 288 B 里偏移 272、280 的 `reserved1[2]`（V4 要求为 0）在 V5 改为 `sdfSectionOffset`（u64）、`sdfSectionBytes`（u64，0 表示没有 SDF 段），给 GI P2 的网格 SDF 段用，段内布局见 [GI P2 实施设计](eengine-gi-p2-sdf-2026-11.md) §4.3（2026-11-24 定）。
+前 288 B 里偏移 272、280 的 `reserved1[2]`（V4 要求为 0）在 V5 改为 `sdfSectionOffset`（u64）、`sdfSectionBytes`（u64，0 表示没有 SDF 段），给 GI P2 的网格 SDF 段用，段内布局以 `MeshSdfFormat.h` 为准，设计见 [GI 设计](eengine-gi-2026-11.md#世界端表示)（2026-11-24 定）。
 
 四段范围（SDF、植被、atlas、ground）的规范形式：长度为 0 时偏移也必须为 0；长度非 0 时偏移 ≥ 352 且 `offset + bytes ≤ fileBytes`。
 

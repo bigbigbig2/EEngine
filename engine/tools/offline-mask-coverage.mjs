@@ -1,6 +1,6 @@
 /**
  * Alpha coverage of the MASK materials used by an offline geometry cook (GI P2-1b,
- * docs/design/eengine-gi-p2-sdf-2026-11.md §4.2).
+ * docs/design/eengine-gi-2026-11.md).
  *
  * For every MASK material, the alpha output of the material's own compiled appearance program is
  * evaluated per texel of its largest coverage texture into a u8 `.ecov` image: the same producer

@@ -316,7 +316,7 @@ const RESPONSE_PROBE_HISTORY = 2;
 const RESPONSE_TEMPORAL_ALPHA = 0.5;
 
 /**
- * Per-View screen probe owner (design §7.5). Persistent: the probe grid (two raw
+ * Per-View screen probe owner. Persistent: the probe grid (two raw
  * grids written in turn, two filtered copies and the thin-geometry side cache), the traced-ray scratch, the reconstruction and two
  * temporal D histories, and the radiance history (GI U1). Thirteen fixed compute passes per frame, independent of
  * material and light counts, plus the radiance capture after Native Surface. D is the history written this frame.

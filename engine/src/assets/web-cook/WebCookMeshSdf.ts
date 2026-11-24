@@ -1,5 +1,5 @@
 /**
- * GI P2-1c: mesh SDF of a Web-cooked Geometry Product (docs/design/eengine-gi-p2-sdf-2026-11.md §4.1).
+ * GI P2-1c: mesh SDF of a Web-cooked Geometry Product (docs/design/eengine-gi-2026-11.md).
  *
  * The Web cooker runs the same C++ as the offline pack writer (MeshSdf.cpp, MeshSdfMask.cpp,
  * Cardify.cpp in WASM). This module supplies what the offline cook takes from its Catalog:

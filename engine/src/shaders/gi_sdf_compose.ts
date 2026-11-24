@@ -19,7 +19,7 @@ export const GI_SDF_COMPOSE_BINDINGS = Object.freeze({
 const B = GI_SDF_COMPOSE_BINDINGS;
 
 /**
- * GI P2-3 composition (docs/design/eengine-gi-p2-sdf-2026-11.md §5.2). One workgroup
+ * GI P2-3 composition (docs/design/eengine-gi-2026-11.md). One workgroup
  * per listed clipmap brick (ring row), one lane per 8 voxels: every voxel is written
  * by exactly one lane, so no atomics. A voxel's value is a lower bound of the world
  * distance to the nearest surface:

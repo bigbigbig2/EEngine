@@ -1,5 +1,5 @@
 // GI P2-2: the mesh SDF of one Geometry Product, as the runtime reads it
-// (docs/design/eengine-gi-p2-sdf-2026-11.md §4.3, §5.1).
+// (docs/design/eengine-gi-2026-11.md).
 //
 // Every producer offers the same shape: the validated section (asset records, brick table,
 // page directory) plus an async reader of decoded pages. The offline route reads pages from the

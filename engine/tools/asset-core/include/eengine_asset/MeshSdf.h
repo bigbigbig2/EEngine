@@ -1,6 +1,6 @@
 #pragma once
 
-// Offline mesh SDF generation for GI P2 (docs/design/eengine-gi-p2-sdf-2026-11.md §4).
+// Offline mesh SDF generation for GI P2 (docs/design/eengine-gi-2026-11.md).
 // Input is the exact leaf cut of a cooked asset: the same triangles the renderer draws at
 // full detail, in asset space. Output bricks follow MeshSdfFormat.h.
 

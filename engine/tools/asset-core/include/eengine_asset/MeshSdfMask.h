@@ -1,6 +1,6 @@
 #pragma once
 
-// GI P2-1b: alpha-tested (MASK) triangles in the mesh SDF (docs/design/eengine-gi-p2-sdf-2026-11.md §4.2).
+// GI P2-1b: alpha-tested (MASK) triangles in the mesh SDF (docs/design/eengine-gi-2026-11.md).
 // MASK leaf triangles are cut along the material's own alpha coverage contour (the same
 // Cardify step the vegetation pipeline uses) and only the covered part contributes distance.
 // Kept apart from MeshSdf.cpp because it needs Clipper2 and earcut.

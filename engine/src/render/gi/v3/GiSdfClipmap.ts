@@ -1,4 +1,4 @@
-// GI P2-3: GPU owner of the composed world clipmap (docs/design/eengine-gi-p2-sdf-2026-11.md §5.1, §5.2).
+// GI P2-3: GPU owner of the composed world clipmap (docs/design/eengine-gi-2026-11.md).
 //
 // Dense distance field (5 x 96^3 f32 by default), ring row keys, the brick radiance
 // cache with its accumulator, and the composition pass that writes the field from the

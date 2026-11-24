@@ -84,14 +84,14 @@ verifies:
 
 ---
 
-## 6. 全局光照（生产方案 S，W5 起）
+## 6. 全局光照（方案 S，P2-3 起世界端为网格 SDF）
 
-随包许可：`engine/src/shaders/gi_voxel-LICENSE.txt`（Solstice MIT）。WebGIYA 的 `engine/src/render/assets/surfel-gi/{LICENSE.webgiya.txt, NOTICE.txt, source.json, blue-noise-rgba8.bin}` 随 Surfel GI V2 在 W5 删除。
+随包许可：`engine/src/shaders/gi_voxel-LICENSE.txt`（Solstice MIT，文件名沿用体素时代，现只覆盖屏幕端数学）。WebGIYA 的 `engine/src/render/assets/surfel-gi/{LICENSE.webgiya.txt, NOTICE.txt, source.json, blue-noise-rgba8.bin}` 随 Surfel GI V2 在 W5 删除。
 
 | 上游来源 / Revision / License | 源参考文件与函数 | 本地 Owner → 产品 → 消费者 | 采用状态与边界 |
 | :--- | :--- | :--- | :--- |
-| [SamG-Coder/solstice](https://github.com/SamG-Coder/solstice/tree/7f12a9e7e22088c67099092ba39b46b3bca509d1) `7f12a9e7e22088c67099092ba39b46b3bca509d1` · `MIT` | `gi/voxelize.wgsl::{voxelize_triangle, clip_span}`、`gi/voxel_light.wgsl`（Lambert/cosine 估计）、`math.wgsl`（PCG、R2、Duff 基、cosine 采样）、`gi/{probe_common, probe_project, probe_integrate, screen_trace}.wgsl` | **生产现役（W5）**：`gi_voxel_build.ts::{clip_span, scan_triangle}` → `GiVoxelWorld` 占用/材质；`gi_world_lighting.ts::{gi_cosine}` 与 `GiV3Abi::gi_pcg` → `GiWorldLighting`；`gi_screen.ts`（probe SH9 投影/积分、NearestDepth 层级屏幕追踪）→ `GiScreen` → FrameProgram `indirect-diffuse` → `NativeSurface` | **忠实移植 · 已采用**（覆盖扫描与采样数学：`gi-v3-voxel` CPU SAT、`gi-v3-lighting` 能量闭环；屏幕端：`gi-v3-screen` 完整 Sponza 生产 GI 支撑率/收敛/180° 转身）；W4b 从 `a2a1afe5` 取回 M5 probe/screen_trace 数学并改为 1/4 分摊 |
-| AMD FidelityFX Brixelizer（`MIT`，见 FidelityFX SDK v1.1.4 `c6efa6bf`）、UE5 Lumen 公开资料（仅文档，不移植代码） | 稀疏距离场 brick、全局距离场 + voxel lighting + screen probe 组合 | `GiSdfWorld` / `GiSdfClipmap`（网格 SDF brick 图集 + clipmap 合成）、`gi_trace.ts`、`GiWorldLighting`、`GiScreen` | **参考架构**：本地实现 8³ 盒距离可分离 min-plus 变换、Amanatides–Woo 占用 DDA 与 clipmap 只升不降的层规则 |
+| [SamG-Coder/solstice](https://github.com/SamG-Coder/solstice/tree/7f12a9e7e22088c67099092ba39b46b3bca509d1) `7f12a9e7e22088c67099092ba39b46b3bca509d1` · `MIT` | `gi/{probe_common, probe_project, probe_integrate, screen_trace}.wgsl`、`math.wgsl`（PCG） | `gi_screen.ts`（probe SH9 投影 / 积分、NearestDepth 层级屏幕追踪 `gi_screen_trace`）→ `GiScreen` → FrameProgram `indirect-diffuse` → `NativeSurface`；`GiV3Abi::gi_pcg` | **忠实移植 · 已采用**（屏幕端数学；`gi-v3-screen` 生产 GI 支撑率 / 收敛 / 180° 转身）。`voxelize.wgsl` / `voxel_light.wgsl` 的移植（`gi_voxel_build.ts`、世界体素光照）随体素链在 P2-3（`8eb04322`）删除 |
+| AMD FidelityFX Brixelizer / Brixelizer GI（FidelityFX SDK v1.1.4 `c6efa6bf7f2027b3ec94f28578bb5965eabb9e55` · `MIT`）、UE5 Lumen 公开资料（仅文档） | Brixelizer：8³ brick、r8 无符号距离、级联、按区域失效、逐级联 sphere tracing、GI 缓存只由上一帧画面填充；Lumen：Mesh DF + Global DF | 离线 / Web cook `MeshSdf.cpp` → `GiSdfWorld`（图集 + 表）→ `GiSdfClipmap` 合成（`gi_sdf_compose`）→ `gi_trace` → `GiScreen.world_resolve` | **参考架构 · 本地集成**（无代码移植）：距离离线 cook（Brixelizer 运行时从三角形建）；clipmap 密集存储无间接；实例网格外扩代替距离传播；见 [GI 设计](../design/eengine-gi-2026-11.md#来源)。GPU oracle 与生产闭合未跑，不提高采用声明 |
 | ~~WebGIYA / Surfel GI 参考~~ · `MIT` | Surfel 级联网格、MSME/Guiding 积分与 Resolve | ~~`SurfelGiRenderer` + `WorldRayScene`~~ | **已退役（W5，2026-11-20）**：随 Surfel GI V2 整体删除，追溯见 Git `a2a1afe5` |
 | ~~RadeonRays `c8890b96`~~ · `MIT` | `intersector_common.hlsl` 三角形求交 | ~~`world_ray_intersection.ts::triangle_hit`~~ | **已退役（W5）**：唯一消费者 `WorldRayScene`/`WorldRayBvh` 随 Surfel V2 删除；方案 S 不做三角形精确求交 |
 | Tweakpane（MIT） | 示例参数调试面板 UI | `examples/shared/debug-panel.ts` | 仅用于 `examples/`，不进入 `engine/` 核心包 |

@@ -9,7 +9,7 @@ import { LINEAR_REC2020_TO_REC709_WGSL } from "./working_color.js";
 
 /**
  * Screen probes of scheme S (docs/history/workstreams/gi-w6.md; current plan:
- * docs/design/eengine-gi-rework-2026-11.md), thirteen fixed passes per frame.
+ * docs/design/eengine-gi-2026-11.md), thirteen fixed passes per frame.
  *   probe_reproject one lane per probe tile (W8): the probe grid of the previous frame
  *                is gathered into this frame's grid by world position. A tile keeps
  *                the previous probe whose surface point now projects into it and is
@@ -46,7 +46,7 @@ import { LINEAR_REC2020_TO_REC709_WGSL } from "./working_color.js";
  *                each probe's current screen position for reconstruct (W8)
  *   reconstruct  D pixel: probes weighted by the screen distance of their current
  *                projection and surface terms (W8); weight < 0.05 falls back to
- *                gi_world_sample_irradiance in the same frame; writes the D texel
+ *                gi_world_cache_irradiance in the same frame; writes the D texel
  *                surface cache (depth, normal, probe confidence, foliage, expected
  *                D noise; W7 A1/A2, W8)
  *   denoise_near 3x3 plane-aware filter of the reconstruction, step 1 (W6 R3)
@@ -426,7 +426,7 @@ struct GiSurface {
 }
 
 // Geometric normal from depth: per axis the neighbour with the smaller linear
-// depth step (no normal-map detail; performance profile, design §7.5).
+// depth step (no normal-map detail; performance profile).
 fn gi_surface(pixel: vec2i) -> GiSurface {
   var surface: GiSurface;
   let z = gi_depth(pixel);

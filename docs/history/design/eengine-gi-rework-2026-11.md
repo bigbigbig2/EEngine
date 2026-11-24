@@ -1,18 +1,6 @@
 ---
 id: design/eengine-gi-rework-2026-11
-state: current
-verifies:
-  files:
-    - engine/src/render/gi/v3/GiRenderer.ts
-    - engine/src/render/gi/v3/GiScreen.ts
-    - engine/src/render/gi/v3/GiWorld.ts
-    - engine/src/render/gi/v3/GiSdfClipmap.ts
-    - engine/src/render/gi/v3/GiSdfClipmapPlan.ts
-    - engine/src/render/gi/v3/GiWorldLighting.ts
-    - engine/src/shaders/gi_screen.ts
-    - engine/src/shaders/gi_trace.ts
-    - engine/src/shaders/gi_sdf_compose.ts
-    - engine/src/shaders/gi_world_lighting.ts
+state: history
 ---
 
 # GI 改造方案（2026-11-23）

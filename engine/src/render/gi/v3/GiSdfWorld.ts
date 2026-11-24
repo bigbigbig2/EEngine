@@ -1,4 +1,4 @@
-// GI P2-2: GPU-resident mesh SDF of the GI world (docs/design/eengine-gi-p2-sdf-2026-11.md §5.1).
+// GI P2-2: GPU-resident mesh SDF of the GI world (docs/design/eengine-gi-2026-11.md).
 //
 // Owns the brick atlas (3D r8unorm, filterable, upload-only), the asset record table, the dense
 // brick lookup, the SDF instance records and the instance grid. Planning is GiSdfLayout.ts.

@@ -1,25 +1,6 @@
 ---
 id: design/eengine-gi-p2-sdf-2026-11
-state: current
-verifies:
-  files:
-    - docs/design/eengine-gi-rework-2026-11.md
-    - engine/tools/asset-core/include/eengine_asset/OegPackFormat.h
-    - engine/tools/asset-core/include/eengine_asset/MeshSdfFormat.h
-    - engine/tools/asset-core/src/geometry/MeshSdf.cpp
-    - engine/tools/asset-core/src/geometry/MeshSdfMask.cpp
-    - engine/tools/offline-mask-coverage.mjs
-    - engine/tools/asset-core/src/package/OegPackWriter.cpp
-    - engine/src/assets/MeshSdfFormatV1.ts
-    - engine/src/assets/OegPackV6.ts
-    - engine/src/render/gi/v3/GiWorld.ts
-    - engine/src/render/gi/v3/GiSdfClipmap.ts
-    - engine/src/render/gi/v3/GiSdfClipmapPlan.ts
-    - engine/src/render/gi/v3/GiWorldLighting.ts
-    - engine/src/shaders/gi_trace.ts
-    - engine/src/shaders/gi_sdf_compose.ts
-    - engine/src/shaders/gi_screen.ts
-    - validation/labs/gi-visual/p2-sdf-sizing.mjs
+state: history
 ---
 
 # GI P2 实施设计：离线 cook 的稀疏 SDF brick（2026-11-23 草案，2026-11-24 评审定稿）

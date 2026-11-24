@@ -1,7 +1,7 @@
 #pragma once
 
 // OEGPACK mesh SDF section (GI P2-1).
-// Contract: docs/design/eengine-gi-p2-sdf-2026-11.md §4.3.
+// Contract: docs/design/eengine-gi-2026-11.md
 // TS mirror: engine/src/assets/MeshSdfFormatV1.ts.
 //
 // The section lives in pack metadata at header.sdfSectionOffset (header bytes 272 / 280),

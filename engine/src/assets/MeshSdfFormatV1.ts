@@ -1,5 +1,5 @@
 // Mesh SDF section of an OEGPACK (GI P2-1).
-// Contract: docs/design/eengine-gi-p2-sdf-2026-11.md §4.3.
+// Contract: docs/design/eengine-gi-2026-11.md
 // C++ owner: engine/tools/asset-core/include/eengine_asset/MeshSdfFormat.h (byte layout and validation must match).
 
 import { readAssetBlock, type AssetBlock } from "./AssetBlocks.js";

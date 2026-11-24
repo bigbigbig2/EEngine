@@ -1,4 +1,4 @@
-// GI P2 sizing (docs/design/eengine-gi-p2-sdf-2026-11.md): offline per-mesh sparse SDF
+// GI P2 sizing (docs/design/eengine-gi-2026-11.md): offline per-mesh sparse SDF
 // bricks for a glTF, without building them. Per voxel size h: the 8^3 bricks (7 h of unique
 // coverage plus a 1-brixel border) that the surface passes through or comes within one
 // brixel of; then, for up to 300 sampled bricks, exact unsigned point-triangle distances

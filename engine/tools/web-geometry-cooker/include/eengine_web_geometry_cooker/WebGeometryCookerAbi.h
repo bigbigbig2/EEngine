@@ -150,7 +150,7 @@ EENGINE_WEB_COOK_EXPORT std::uint32_t eengine_web_geometry_cook_release_page(
     std::uint32_t pageId);
 
 /**
- * Mesh SDF stage (GI P2-1c, docs/design/eengine-gi-p2-sdf-2026-11.md §4.1).
+ * Mesh SDF stage (GI P2-1c, docs/design/eengine-gi-2026-11.md).
  *
  * Every finished handle (monolithic or plan) keeps the exact leaf cut of each Product asset
  * until this stage runs, so the SDF never delays the descriptor or any page payload.

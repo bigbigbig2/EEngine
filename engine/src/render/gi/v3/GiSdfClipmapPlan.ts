@@ -1,4 +1,4 @@
-// GI P2-3: host planning of the composed clipmap (docs/design/eengine-gi-p2-sdf-2026-11.md §5.2).
+// GI P2-3: host planning of the composed clipmap (docs/design/eengine-gi-2026-11.md).
 //
 // Pure functions, checked by Node contract tests:
 //   - a 64-bit content signature per ring row (brick coordinate, the listed

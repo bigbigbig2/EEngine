@@ -8,7 +8,7 @@ stay decoded as codec-0 blocks). GI P2-2 adds the incremental form of the same s
 (`eengine_web_geometry_cook_sdf_begin` / `eengine_web_geometry_cook_sdf_step`, byte-identical
 output), so a Worker builds one asset per macrotask. Rebuilt artifacts: portable 585,596 B
 (`.wasm` SHA-256 `a208f3c6…9ad4e9e0`), pthread 611,144 B (`fcd29eb2…0a97a4ae65`); `source.json` in
-each profile directory is authoritative. See docs/design/eengine-gi-p2-sdf-2026-11.md §4.1, §5.1.
+each profile directory is authoritative. See docs/design/eengine-gi-2026-11.md
 
 Current artifacts (2026-10-31 identity convergence / compression E4): native, portable-single and pthread
 producers use input ABI 8, `static-pbr-soa-f32-v8` and hierarchy
