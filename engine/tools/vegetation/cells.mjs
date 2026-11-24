@@ -421,7 +421,7 @@ export async function writeVegetationLayout(gltfPath, manifestDir, outDir, { car
       ({ index, name, kind, class: klass, materials, boundsMin, boundsMax, height, lodScale, cullDistance, ...(patch !== undefined ? { patch } : {}) })),
     patches: layout.patches.map((p) => ({ index: p.index, cell: p.cellKey, origin: p.origin, firstInstance: p.firstInstance, instances: p.placements.length,
       triangles: p.triangles, scatterPrototypes: [...new Set(p.placements.map((x) => x.scatterIndex))].sort((a, b) => a - b) })),
-    cells: layout.cellRecords.map((c) => ({ grid: c.grid, firstPlant: c.firstPlant, plantCount: c.plantCount, maxCullDistance: c.maxCullDistance }))
+    cells: layout.cellRecords.map((c) => ({ grid: c.grid, boundsMin: c.boundsMin, boundsMax: c.boundsMax, firstPlant: c.firstPlant, plantCount: c.plantCount, maxCullDistance: c.maxCullDistance }))
   };
   await writeFile(join(outDir, "vegetation-layout.json"), JSON.stringify(json, null, 2));
   return json;

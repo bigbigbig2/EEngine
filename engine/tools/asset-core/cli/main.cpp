@@ -221,9 +221,12 @@ int RunVegetationAssembly(const std::string& jobPath, const std::string& outDir,
     using namespace eengine::asset;
     struct PartSpec { std::uint32_t material = 0u; std::string path, coverage; };
     // plantScale: largest scale of any plant placement of this assembly (1 for patches; optional 3rd field).
-    struct AssemblySpec { std::string name; double size = 0.0; double plantScale = 1.0; bool patch = false; std::vector<std::pair<std::uint32_t, std::array<float, 12>>> components; };
+    // cell: CellRecord index of a patch (optional 4th field, §3.11 cell packs); -1 = no cell (species pack).
+    struct AssemblySpec { std::string name; double size = 0.0; double plantScale = 1.0; bool patch = false; std::int64_t cell = -1; std::vector<std::pair<std::uint32_t, std::array<float, 12>>> components; };
+    struct CellSpec { std::uint32_t index = 0u; std::int32_t cx = 0, cz = 0; std::array<double, 6> bounds{}; };
     std::map<std::uint32_t, PartSpec> specs;
     std::vector<AssemblySpec> assemblies;
+    std::map<std::uint32_t, CellSpec> cells;
     std::ifstream job(eengine::asset::NativePath(jobPath));
     if (!job) throw std::runtime_error("Cannot open vegetation job: " + jobPath);
     for (std::string line; std::getline(job, line);) {
@@ -243,8 +246,17 @@ int RunVegetationAssembly(const std::string& jobPath, const std::string& outDir,
             if (double plantScale = 0.0; in >> plantScale) {
                 if (!(plantScale > 0.0) || !std::isfinite(plantScale)) throw std::runtime_error("Invalid assembly plant scale: " + line);
                 spec.plantScale = plantScale;
+                if (std::uint32_t cell = 0u; in >> cell) {
+                    if (!spec.patch || !cells.count(cell)) throw std::runtime_error("Invalid patch cell (needs a prior cell record): " + line);
+                    spec.cell = cell;
+                }
             }
             assemblies.push_back(std::move(spec));
+        } else if (kind == "cell") {
+            CellSpec cell; in >> cell.index >> cell.cx >> cell.cz;
+            for (auto& v : cell.bounds) in >> v;
+            if (!in || cell.index != cells.size() || !cells.emplace(cell.index, cell).second)
+                throw std::runtime_error("Invalid or out-of-order cell record: " + line);
         } else if (kind == "c") {
             if (assemblies.empty()) throw std::runtime_error("Component outside an assembly");
             std::uint32_t part = 0u; std::array<float, 12> m{};
@@ -314,7 +326,11 @@ int RunVegetationAssembly(const std::string& jobPath, const std::string& outDir,
         std::vector<AssemblyDomainV5> domains;
         std::vector<PartInstanceV5> instances;
     };
+    // §3.11 split (decision 21): `pack` is the species pack (parts, merged parts, tree domains and
+    // patches without a cell); cellPacks[c] holds only cell c's patch domains. Cell-pack domain asset
+    // indices are local here and shifted by the species asset count before writing.
     std::unique_ptr<PackState> pack;
+    std::map<std::uint32_t, PackState> cellPacks;
     if (!packPath.empty()) {
         pack = std::make_unique<PackState>();
         for (const auto& part : parts) pack->assets.push_back(part.cooked);
@@ -387,16 +403,18 @@ int RunVegetationAssembly(const std::string& jobPath, const std::string& outDir,
                 std::vector<std::uint32_t> proxyGroupOf;
                 auto domainAsset = SerializeAssemblyDomainV5(result, material, step, 3u, evidence, proxyGroupOf);
                 domainAsset.assetFlags = assembly.patch ? kAssetV5ScatterPatch : kAssetV5AssemblyDomain;
-                AssemblyDomainV5 record{std::uint32_t(pack->assets.size()), std::uint32_t(pack->instances.size()), std::uint32_t(parts2.instances.size()), material};
-                pack->domains.push_back(record);
-                pack->assets.push_back(std::move(domainAsset));
+                // Parts (also merged ones) always live in the species pack; a cell patch domain goes to its cell pack.
+                PackState& target = assembly.cell >= 0 ? cellPacks[std::uint32_t(assembly.cell)] : *pack;
+                AssemblyDomainV5 record{std::uint32_t(target.assets.size()), std::uint32_t(target.instances.size()), std::uint32_t(parts2.instances.size()), material};
+                target.domains.push_back(record);
+                target.assets.push_back(std::move(domainAsset));
                 for (std::size_t i = 0u; i < parts2.instances.size(); ++i) {
                     PartInstanceV5 instance{};
                     std::copy(parts2.instances[i].transform.begin(), parts2.instances[i].transform.end(), instance.partToAssembly);
                     instance.partAsset = partAssetOf[parts2.instances[i].part];
                     instance.bone = 0xffffu;
                     instance.proxyGroup = proxyGroupOf[i];
-                    pack->instances.push_back(instance);
+                    target.instances.push_back(instance);
                 }
             }
             report << (firstDomain ? "" : ",") << "{\"material\":" << material << ",\"parts\":" << parts2.parts.size()
@@ -418,42 +436,78 @@ int RunVegetationAssembly(const std::string& jobPath, const std::string& outDir,
     if (!out) throw std::runtime_error("Cannot write assembly report");
     std::string packJson;
     if (pack && failures == 0u) {
-        // Vegetation section (§3.7): directory + AssemblyDomain + PartInstance tables; other tables empty.
+        // §3.11 split (decisions 21-23): one species pack + one cell pack per non-empty cell, plus the
+        // Release-side manifest vegetation-packs.json. WritePackV7 throws when a first frame exceeds 64 MiB.
         const auto align16 = [](std::uint64_t v) { return (v + 15u) & ~std::uint64_t(15u); };
-        std::uint64_t domainOffset = kVegetationDirectoryBytesV5;
-        // §3.11: PartInstance goes to the page data region; the writer owns tables 3 / 11 / 12.
-        std::uint64_t end = align16(domainOffset + pack->domains.size() * sizeof(AssemblyDomainV5));
-        VegetationPackInputV7 vegetation;
-        auto& section = vegetation.section;
-        section.assign(std::size_t(end), 0u);
-        for (std::uint32_t t = 0u; t < kVegetationTableCountV5; ++t) {
-            VegetationTableEntryV5 entry{0u, 0u, kVegetationTableStrideV5[t]};
-            if (t == kVegetationAssemblyDomain && !pack->domains.empty()) { entry.offset = domainOffset; entry.count = std::uint32_t(pack->domains.size()); }
-            std::memcpy(section.data() + t * sizeof(entry), &entry, sizeof(entry));
-        }
-        if (!pack->domains.empty()) std::memcpy(section.data() + domainOffset, pack->domains.data(), pack->domains.size() * sizeof(AssemblyDomainV5));
-        vegetation.partInstances = pack->instances;
+        const auto escape = [](const std::string& s) { std::string e; for (char c : s) { if (c == '\\' || c == '"') e += '\\'; e += c; } return e; };
         GeometryCookRecipeV4 productRecipe = recipe;
         productRecipe.positionQuantization = kPositionQuantizedV5;
         productRecipe.positionStepLog2 = 0;
         const Hash256 productRecipeHash = Sha256(CanonicalRecipeJson(productRecipe));
-        std::vector<std::uint32_t> sourceIndices(pack->assets.size());
-        std::iota(sourceIndices.begin(), sourceIndices.end(), 0u);
-        std::filesystem::create_directories(eengine::asset::NativePath(packPath));
-        const auto written = WritePackV7(packPath, std::move(pack->assets), sourceIndices, productRecipeHash, vegetation, threads);
-        std::string escaped;
-        for (char c : written.path) { if (c == '\\' || c == '"') escaped += '\\'; escaped += c; }
-        // Implementation design §3.9 / decision (10): the first-frame range must fit the 64 MiB bootstrap cap.
-        // An over-cap pack is still written (for measurement) but flagged as not publishable.
-        constexpr std::uint64_t kFirstFrameCapBytes = 64ull << 20;
-        const bool overLimit = written.firstFrameEnd > kFirstFrameCapBytes;
-        std::ostringstream pj;
-        pj << ",\"pack\":{\"path\":\"" << escaped << "\",\"fileBytes\":" << written.fileBytes << ",\"pageBlobOffset\":" << written.pageBlobOffset
-           << ",\"bootstrapPages\":" << written.bootstrapPageCount << ",\"firstFrameEnd\":" << written.firstFrameEnd
-           << ",\"firstFrameOverLimit\":" << (overLimit ? "true" : "false") << "}";
+        const auto writeOne = [&](const std::string& dir, PackState& state, const std::vector<PackImportV5>& imports,
+                                  const std::vector<std::string>& importPaths) {
+            // Vegetation section (§3.7): directory + AssemblyDomain table; the writer owns tables 3 / 11 / 12.
+            const std::uint64_t domainOffset = kVegetationDirectoryBytesV5;
+            VegetationPackInputV7 vegetation;
+            auto& section = vegetation.section;
+            section.assign(std::size_t(align16(domainOffset + state.domains.size() * sizeof(AssemblyDomainV5))), 0u);
+            for (std::uint32_t t = 0u; t < kVegetationTableCountV5; ++t) {
+                VegetationTableEntryV5 entry{0u, 0u, kVegetationTableStrideV5[t]};
+                if (t == kVegetationAssemblyDomain && !state.domains.empty()) { entry.offset = domainOffset; entry.count = std::uint32_t(state.domains.size()); }
+                std::memcpy(section.data() + t * sizeof(entry), &entry, sizeof(entry));
+            }
+            if (!state.domains.empty()) std::memcpy(section.data() + domainOffset, state.domains.data(), state.domains.size() * sizeof(AssemblyDomainV5));
+            vegetation.partInstances = state.instances;
+            vegetation.imports = imports;
+            std::vector<std::uint32_t> sourceIndices(state.assets.size());
+            std::iota(sourceIndices.begin(), sourceIndices.end(), 0u);
+            std::filesystem::create_directories(eengine::asset::NativePath(dir));
+            const std::uint32_t assetCount = std::uint32_t(state.assets.size());
+            auto written = WritePackV7(dir, std::move(state.assets), sourceIndices, productRecipeHash, vegetation, threads, importPaths);
+            std::cerr << "OEGPACK 7 " << written.path << ": " << written.fileBytes << " bytes, firstFrameEnd " << written.firstFrameEnd << "\n";
+            return std::pair{std::move(written), assetCount};
+        };
+        const auto summaryOf = [&](const std::string& path) { return ValidateOegPackV7File(path, false); };
+        const auto relative = [&](const std::string& path) {
+            return std::filesystem::path(eengine::asset::NativePath(path)).lexically_relative(std::filesystem::path(eengine::asset::NativePath(packPath))).generic_string();
+        };
+        // Species pack: own index space, no imports.
+        auto [species, speciesAssets] = writeOne(packPath + "/species", *pack, {}, {});
+        const auto speciesSummary = summaryOf(species.path);
+        PackImportV5 speciesImport{};
+        std::memcpy(speciesImport.packContentHash, speciesSummary.packContentHash.data(), 32u);
+        speciesImport.assetCount = speciesSummary.assetCount;
+        std::ostringstream manifest, pj;
+        manifest.precision(9);
+        const auto hex = [](const Hash256& h) { static const char* d = "0123456789abcdef"; std::string s; for (auto b : h) { s += d[b >> 4]; s += d[b & 15]; } return s; };
+        manifest << "{\"schema\":\"eengine-vegetation-packs-v1\",\"species\":{\"file\":\"" << escape(relative(species.path)) << "\",\"packContentHash\":\""
+                 << hex(speciesSummary.packContentHash) << "\",\"fileBytes\":" << species.fileBytes << ",\"firstFrameEnd\":" << species.firstFrameEnd
+                 << ",\"assetCount\":" << speciesAssets << "},\"cells\":[";
+        pj << ",\"pack\":{\"species\":{\"path\":\"" << escape(species.path) << "\",\"fileBytes\":" << species.fileBytes << ",\"firstFrameEnd\":"
+           << species.firstFrameEnd << ",\"bootstrapPages\":" << species.bootstrapPageCount << "},\"cells\":[";
+        bool firstCell = true;
+        std::uint64_t maxCellFirstFrame = 0u;
+        for (auto& [index, state] : cellPacks) {
+            // Asset index space: imported species assets first, then this pack's own (§3.11).
+            for (auto& d : state.domains) d.asset += speciesAssets;
+            const auto& cell = cells.at(index);
+            auto [written, own] = writeOne(packPath + "/cell-" + std::to_string(index), state, {speciesImport}, {species.path});
+            const auto summary = summaryOf(written.path);
+            maxCellFirstFrame = std::max(maxCellFirstFrame, written.firstFrameEnd);
+            manifest << (firstCell ? "" : ",") << "{\"cell\":" << index << ",\"coord\":[" << cell.cx << "," << cell.cz << "],\"boundsMin\":["
+                     << cell.bounds[0] << "," << cell.bounds[1] << "," << cell.bounds[2] << "],\"boundsMax\":[" << cell.bounds[3] << ","
+                     << cell.bounds[4] << "," << cell.bounds[5] << "],\"file\":\"" << escape(relative(written.path)) << "\",\"packContentHash\":\""
+                     << hex(summary.packContentHash) << "\",\"fileBytes\":" << written.fileBytes << ",\"firstFrameEnd\":" << written.firstFrameEnd
+                     << ",\"assetCount\":" << own << ",\"domains\":" << summary.assetCount << "}";
+            pj << (firstCell ? "" : ",") << "{\"cell\":" << index << ",\"fileBytes\":" << written.fileBytes << ",\"firstFrameEnd\":" << written.firstFrameEnd << "}";
+            firstCell = false;
+        }
+        manifest << "]}";
+        pj << "],\"cellPacks\":" << cellPacks.size() << ",\"maxCellFirstFrameEnd\":" << maxCellFirstFrame << "}";
+        std::ofstream mf(eengine::asset::NativePath(packPath + "/vegetation-packs.json"));
+        mf << manifest.str() << "\n";
+        if (!mf) throw std::runtime_error("Cannot write vegetation-packs.json");
         packJson = pj.str();
-        std::cerr << "OEGPACK 7 " << written.path << ": " << written.fileBytes << " bytes, firstFrameEnd " << written.firstFrameEnd << "\n";
-        if (overLimit) std::cerr << "warning: first-frame range exceeds the 64 MiB bootstrap cap; pack is not publishable\n";
     }
     std::cout << "{\"assemblies\":" << assemblies.size() << ",\"parts\":" << parts.size() << ",\"invariantChecks\":" << totalChecks
               << ",\"invalidDomains\":" << failures << ",\"wallMilliseconds\":" << totalMs << packJson << "}\n";

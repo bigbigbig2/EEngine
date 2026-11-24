@@ -404,7 +404,9 @@ Release 的实例目录（现有 instance shards）里，植物的每个材质�
 - **层级节点不下沉**：切包后每包层级节点只剩本 cell 的斑块（Pine 平均 < 1 MB），常驻代价有界；下沉要求遍历在 GPU 上等待层级页，跨越 PART_REF 前就会阻塞，得不偿失。若某个 cell 包首帧仍超 64 MiB，cook 报错而不是放宽（Pine 实测见性能基线）。
 - **D5 预留**：体素组就是普通载荷组，按所在资产落在物种包或 cell 包的非 bootstrap 页；体素根组带 bootstrap，随所在包首帧。不另设体素段，不再改格式。
 
-**包清单**（Release 侧，不进 OEGPACK）：`vegetation-packs.json`：`{ species: {file, packContentHash, fileBytes, firstFrameEnd, assetCount}, cells: [{cell, coord:[x,z], boundsMin, boundsMax, file, packContentHash, fileBytes, firstFrameEnd}] }`，cell 序号与 CellRecord 一致。
+**包清单**（Release 侧，不进 OEGPACK）：`vegetation-packs.json`：`{ schema: "eengine-vegetation-packs-v1", species: {file, packContentHash, fileBytes, firstFrameEnd, assetCount}, cells: [{cell, coord:[x,z], boundsMin, boundsMax, file, packContentHash, fileBytes, firstFrameEnd, assetCount, domains}] }`，cell 序号与 CellRecord 一致。
+
+- **块 2c CLI 切包细则**（决定 (21)–(23)，2026-11-25，用户授权代为决定）：(21) `vegetation-assembly <job> <out> --pack <dir>` 写 `<dir>/species/` 物种包（全部部件、合并部件、树装配域，无导入）与每个非空 cell 一个 `<dir>/cell-<i>/` 包（只放该 cell 的斑块域，导入物种包 1 个）；cell 包装配域的 `asset` 与 PartInstance `partAsset` 都在“物种包资产 → 本包资产”拼接空间里，部件序号即物种包序号。写 cell 包时把物种包路径作为 `importPaths` 交给最终校验。任一包首帧 > 64 MiB 由 `WritePackV7` 抛错、CLI 非零退出（替代决定 (10) 的 `firstFrameOverLimit` 标记）。(22) job 格式扩展：`cell <i> <cx> <cz> <boundsMin xyz> <boundsMax xyz>` 记录按 CellRecord 序号连续出现在斑块之前；`patch <name> <size> <plantScale> <cell>` 第 4 字段为 cell 序号（缺省 = 不属任何 cell，进物种包）。`assembly-stage-a.mjs --layout` 从 `vegetation-layout.json` 的 `cells`（`cells.mjs` 现在写出 `boundsMin/boundsMax`）生成这些记录。(23) 清单字段：`file` 相对 `<dir>`、正斜杠；`packContentHash` 小写十六进制；cell 条目的 `assetCount` 是本包自有资产数，`domains` 为包内校验报告的资产数（与 `assetCount` 相同，留作核对）；包围盒取 CellRecord。清单只列存在的 cell 包，按 cell 序号升序。理由：一个 cell 一次范围读、部件全局一份；清单是运行时准入与 Release 打包唯一入口。影响：画质不变；总体积增加 KB 级包头，首帧按包受限。
 
 **运行时准入（M2）**：物种包启动时整包准入（首帧一次范围读）；cell 包按 cell 与相机的距离（CellRecord 包围盒 + `maxCullDistance`）做 cell 级准入 / 逐出，每个 cell 一次范围读 `[0, firstFrameEnd)`；PartInstance 页在 GPU 遍历报告某 cell 有部件需展开时按页请求（流式反馈，cell 级聚合）。CPU 只做 cell 级工作，不逐植物、不逐部件（执行守则 3）。
 
