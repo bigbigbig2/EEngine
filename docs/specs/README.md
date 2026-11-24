@@ -31,3 +31,4 @@ verifies:
 - [Validation Case](./validation-case.md)
 - [Browser Harness](./browser-harness.md)
 - [Generated Registry](./generated-registry.md)
+- [OEGPACK 7 格式](./oegpack-7.md)
