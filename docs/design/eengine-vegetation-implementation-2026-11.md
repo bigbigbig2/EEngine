@@ -171,7 +171,7 @@ V4 现状（M0-4 核对）：cook 写位 0–5（bootstrap/终端根割、opaque
 | `0x40` | `GROUP_VOXEL` | 体素组，载荷格式见 §3.6 |
 | `0x80` | `GROUP_PART_PROXY` | 部件代理组：没有 cluster，也没有页载荷，只携带误差和包围体，用来表达"粗层 cluster 的更细一级是某个部件" |
 
-常量在 `geometry-layout-v5.json` 的 `groupFlags`。`GROUP_PART_PROXY` 组的 `pageId = 0xffffffff`，`payloadBytes = 0`，在控制段里存一条 `PartProxyRecord`（§3.8）。
+常量在 `geometry-layout-v5.json` 的 `groupFlags`。`GROUP_PART_PROXY` 组的 `pageId = 0xffffffff`，`payloadBytes = 0`，不进任何页；它的 `PartProxyRecord` 只存在植被段第 4 张表（§3.8），控制段不存（2026-11-24 改，见植被工作线决策记录 M1-7）。
 
 ### 3.5 顶点格式与位置量化
 
@@ -333,13 +333,25 @@ let p  = vec3f(ip) * q;                              // q 是 2 的幂，乘法�
 
 **GroundTile（16 B）**：`cell u32`、`firstPage u32`、`tilesX u16`、`tilesY u16`、`texelMetres f32`。地面页格式：128×128 texel 每页，属性为 覆盖率 + √albedo（BC3）、法线 + 离散度（BC5）、离地高度 + 天空可见度（BC5）。
 
-### 3.9 粗层包
+### 3.9 粗层包（首帧范围）
 
-粗层包复用现有 bootstrap 页机制（`bootstrapPageBegin/Count`）：
-- 所有装配域的最粗 3 级组、全部 PART_PROXY 记录、全部体素根簇 → 写进 bootstrap 页；
-- 植被段整体，加上所有替身的基础级图集页 → 紧跟在 bootstrap 页之后，连续存放。
+粗层包复用现有 bootstrap 机制（组标志 `bootstrap`、资产记录的 `bootstrapPageBegin/Count`、头部的 bootstrap 页号表），不单独占头部字段，也不另建偏移表（2026-11-24 改，见植被工作线决策记录 M1-7）：
 
-启动时一次范围读取 `[bootstrapPageOffset, 植被段末尾)` 就有第一帧完整画面需要的全部数据。
+- **哪些组带 bootstrap 标志**：非植被资产照旧（完整的终端根割）；装配域和斑块域是最粗 3 级载荷组（`bootstrapLevels = 3`），加上所有没有更粗父级的载荷组；D5 保留体素时，体素根组也带（数据随 M3）。PART_PROXY 组不分页（§3.4），不在任何页里。
+- **bootstrap 组集合的校验规则**（2026-11-24 定，C++ `ValidateOegPackV7File`、控制段 / 查询段检查与 TS `openOegPackV7` 一致）：普通资产和部件资产要求 bootstrap 组集合**等于**细化 DAG 的根组集合（与 V4 相同）；装配域和斑块域要求集合**包含**全部根组，并且**向上封闭**（bootstrap 组的每个父组也带 bootstrap 标志）。按层数切出的集合天然满足（父组 `lodLevel` 必大于子组），cook 不改；从 bootstrap 组出发的可达性检查（无不可达洞）两类资产共用。读包时按资产标志区分装配域 / 斑块域，不依赖 cook 参数 `bootstrapLevels`。
+- **SDF 段**：植被路径写的 OEGPACK 7 不带网格 SDF（`sdfSectionOffset = sdfSectionBytes = 0`）。现有网格 SDF 从资产的精确叶子割生成（GI P2-1a / P2-1b，`83964040`），装配域和斑块域没有精确叶子；植被 SDF 由 GI 工作线在需要时补。
+- **植被段**放在元数据里：紧跟 SDF 段（没有 SDF 段时紧跟 asset block 目录），16 B 对齐。所以它被 `packContentHash` 覆盖，启动时随元数据 `[0, pageBlobOffset)` 一起读进来。
+- **页数据顺序**（从 `pageBlobOffset` 起）：bootstrap 页（页号从 0 起连续，每页几何块、查询块）→ 图集 blob（先基础级 `pool = 0` 的页，再完整级，M4 填）→ 非 bootstrap 页 → 地面 blob（M5 填）→ SDF 页。
+- **首帧范围** = `[0, firstFrameEnd)`：`firstFrameEnd` 是最后一个 bootstrap 页块的末尾和最后一个基础级图集页的末尾中较大的一个。C++ 和 TS 按同一规则从页目录、block 目录和 AtlasPage 表算出（不存进头部）；读包校验要求所有 bootstrap 页块、基础级图集页都在范围内，非 bootstrap 页块、完整级图集页、地面 blob 和 SDF 页都在范围外。
+
+启动时一次范围读取 `[0, firstFrameEnd)` 就有第一帧完整画面需要的全部数据。
+
+**控制段与查询段（OEGPACK 7，2026-11-24 定）**：两段的字节布局不变，只放宽三条前提，让装配域也走同一套：
+- meshlet 头按 56 B（V5）解码；
+- PART_PROXY 组的组记录照写（`pageId = 0xffffffff`、cluster 数 0），不占任何 cluster 或查询页记录；
+- 装配域、斑块域的资产记录 `sourceTriangleCount = 0`，没有精确叶子（第 1 层 cluster 的 refine 指向 PART_PROXY 组），所以"精确叶子割与源三角形一一对应"对它们自然成立（0 = 0）。它们的查询割按 I15 在运行时用 `AssemblyRecord.queryCutError` 从同一张组图里取，不另建格式。普通资产和部件资产的精确叶子割校验不变。
+
+**写包器与资产来源（M1-7 + M1-8）**：`WritePackV7`（`OegPackWriterV7.cpp`）输入 V5 资产（`CookedAssetV5`：部件与普通资产用 `CookGeometryAssetV5`，装配域用 `SerializeAssemblyDomainV5`，`bootstrapLevels = 3`）加植被段字节，组包由 `PackDecodedGeometryProductV5` 完成（与 V4 共用同一个装页核心，层级修补认得 `PART_REF`，不改它的部件序号）。`ValidateOegPackV7File` 与 TS `openOegPackV7` 按同一套规则校验，并各自算出 `firstFrameEnd`。部件和普通资产的量化步长按 §3.5 的容差（0.125 mm ÷ 该资产放置的最大缩放）选，装配域按装配放置的最大缩放。
 
 ### 3.10 Release 侧表
 
@@ -463,6 +475,8 @@ fn veg_rand(pixel: vec2u, frame: u32, plant_seed: u32, channel: u32) -> f32
 ### 5.1 编排
 
 `engine/tools/cook-offline-scene.mjs` 增加 `--vegetation <assembly-manifest.json>` 参数。有这个参数时按 A → B → C 三段执行；没有时走原流程，只是输出 OEGPACK 7（植被段为空）。每段的输出都带内容哈希，可以单独重跑。
+
+**实施偏离（M1-7 + M1-8，2026-11-24）**：运行时到 M2-1 才能读 OEGPACK 7，所以在 M2-1 之前只有植被路径（`engine/tools/vegetation/stage-c-pack.mjs` → `asset-core vegetation-pack`）写 OEGPACK 7；没有植被的原流程仍输出 OEGPACK 6，M2-1 与读包器一起切换，届时 `--vegetation` 并进 `cook-offline-scene.mjs`。
 
 ### 5.2 装配清单（JSON）
 
@@ -602,7 +616,7 @@ fn veg_rand(pixel: vec2u, frame: u32, plant_seed: u32, channel: u32) -> f32
 2. BC 编码：`BcPageEncoder` 新增 `coverageMask` 参数，覆盖率为 0 的 texel 不参与端点拟合；albedo + AO 用 BC3，法线和深度 + 覆盖率用 BC5，可见度（半分辨率）用 BC3。
 3. 把帧装进 2048² 的图集页，生成 FrameLocation 和 AtlasPage 表；基础级（完整级的第 2 级 mip 及以下）单独装页。
 4. 体素属性写回体素组载荷。
-5. 写最终 OEGPACK 7：植被段、图集 blob、地面 blob、粗层包排在 bootstrap 区。
+5. 写最终 OEGPACK 7：植被段在元数据里，图集 blob、地面 blob 和 bootstrap 页按 §3.9 的页数据顺序排列。M1-8 先写没有烘焙数据的版本（图集、地面为空，`bakeEnvironmentHash128` 全 0）。
 
 ### 5.12 Web 运行时 cooker
 
