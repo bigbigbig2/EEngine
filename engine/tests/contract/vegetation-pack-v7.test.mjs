@@ -523,3 +523,34 @@ test("OEGPACK 7 oracle: PART_PROXY-only cell pack with an empty format table is 
   const ts = await openOegPackV7(memory(bytes), { verifyPages: true, imports: [memory(new Uint8Array(readFileSync(speciesPath)))] });
   assert.equal(String(ts.firstFrameEnd), String(cpp.firstFrameEnd));
 });
+
+// M2-0-5 end-to-end: `c` rows written as f32 bit patterns (−0, subnormals) come back bit-exact in the
+// cooked PartInstance transforms; a decimal round trip would lose the −0 sign and subnormal bits.
+test("M2-0-5: native cooker keeps PartInstance transform bits (−0, subnormal) exactly", (t) => {
+  if (!existsSync(cooker)) return t.skip("原生 cooker 未构建（npm --prefix engine run build:native-cooker）");
+  const dir = join(root, ".local/vegetation-pack-v7-transform-bits");
+  rmSync(dir, { recursive: true, force: true });
+  mkdirSync(dir, { recursive: true });
+  const one = 0x3f800000, negZero = 0x80000000, sub = 0x00000001, negSub = 0x807fffff;
+  const bits = [one, negZero, sub, negZero, one, negSub, sub, negZero, one, negZero, 0x00400000, negZero];
+  const hex = (b) => "0x" + (b >>> 0).toString(16).padStart(8, "0");
+  const job = [
+    `part 0 3 ${join(fixtures, "mask-part.canonical")} ${join(fixtures, "coverage-m003-64.ecov")}`,
+    `part 1 12 ${join(fixtures, "opaque-part.canonical")} -`,
+    "cell 0 0 0 0 -1 0 4 2 4", "assembly tree 4", `c 1 ${bits.map(hex).join(" ")}`, "end"
+  ].join("\n");
+  writeFileSync(join(dir, "job.txt"), job + "\n");
+  const packDir = join(dir, "pack");
+  const cooked = spawnSync(cooker, ["vegetation-assembly", join(dir, "job.txt"), dir, "--threads", "4", "--pack", packDir], { encoding: "utf8", windowsHide: true, timeout: 300_000 });
+  assert.equal(cooked.status, 0, cooked.stderr);
+  const found = [];
+  for (const d of readdirSync(packDir).filter((f) => f === "species" || /^cell-\d+$/.test(f))) {
+    const bytes = new Uint8Array(readFileSync(findPack(join(packDir, d))));
+    const l = layout(bytes), blob = l.table(T_PART_INSTANCE);
+    for (let i = 0; i < blob.count; i++)
+      found.push(Array.from({ length: 12 }, (_, k) => l.v.getUint32(blob.offset + i * PART_INSTANCE_STRIDE + k * 4, true)));
+  }
+  assert.ok(found.length > 0, "no PartInstance records cooked");
+  assert.ok(found.some((m) => m.every((b, k) => b === bits[k])),
+    `no PartInstance transform matches bit-exactly; got ${JSON.stringify(found.map((m) => m.map(hex)))}`);
+});
