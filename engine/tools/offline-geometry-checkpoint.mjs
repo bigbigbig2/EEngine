@@ -56,21 +56,23 @@ export function geometrySourceIndexDescriptor(task, usage, compatibility, cooker
  * the pack writer derives that asset's mesh SDF resolution from it (GI P2-1), so it is part of the output.
  * `meshSdfMaskCoverages[i]` is the CAS id of domain i's MASK alpha coverage image, or null (GI P2-1b).
  */
-export function geometryAssemblyDescriptor(cookerHash, lodBlobIds, geometryRecipe, meshSdfInstanceScales, meshSdfMaskCoverages) {
+export function geometryAssemblyDescriptor(cookerHash, lodBlobIds, geometryRecipe, meshSdfInstanceScales, meshSdfMaskCoverages, packFormat = 6) {
+  if (packFormat !== 6 && packFormat !== 7) throw new Error("Geometry assembly pack format must be 6 or 7");
   if (
     !Array.isArray(meshSdfInstanceScales) ||
-    meshSdfInstanceScales.length !== lodBlobIds.length ||
+    meshSdfInstanceScales.length * (packFormat === 7 ? 2 : 1) !== lodBlobIds.length ||
     !meshSdfInstanceScales.every((scale) => Number.isFinite(scale) && scale > 0)
   )
     throw new Error("Geometry assembly requires one positive mesh SDF instance scale per domain");
   if (
     !Array.isArray(meshSdfMaskCoverages) ||
-    meshSdfMaskCoverages.length !== lodBlobIds.length ||
+    meshSdfMaskCoverages.length !== meshSdfInstanceScales.length ||
     !meshSdfMaskCoverages.every((id) => id === null || /^[0-9a-f]{64}$/.test(id))
   )
     throw new Error("Geometry assembly requires one MASK coverage id or null per domain");
   return {
-    stage: "geometry-prototype-assembly-v6",
+    // P1-2: OEGPACK 7 assembly has its own stage; its inputs list V4 then V5 blob ids per domain.
+    stage: packFormat === 7 ? "geometry-prototype-assembly-v7" : "geometry-prototype-assembly-v6",
     tools: { cooker: cookerHash },
     profile: "exact",
     inputs: lodBlobIds,
@@ -115,9 +117,19 @@ export function geometryLiveMask(task, usage) {
 }
 
 /** Native canonical semantics, not source transport or concrete material identity. */
-export function geometryImportDescriptor(task, usage, compatibility, cookerHash, semanticInput, geometryRecipe) {
+/**
+ * `oegpack7` (P1-2): undefined for OEGPACK 6. For OEGPACK 7 it is { maxInstanceScale }: the same cook
+ * also writes the ABI V5 domain whose quantization step is 0.125 mm / maxInstanceScale (design §3.5),
+ * so the scale is part of the LOD product identity. The OEGPACK 6 descriptor is unchanged.
+ */
+export function geometryImportDescriptor(task, usage, compatibility, cookerHash, semanticInput, geometryRecipe, oegpack7) {
   const liveMask = geometryLiveMask(task, usage);
+  if (oegpack7 !== undefined && !(Number.isFinite(oegpack7.maxInstanceScale) && oegpack7.maxInstanceScale > 0))
+    throw new Error("OEGPACK 7 domain requires a positive max instance scale");
   return {
+    ...(oegpack7 === undefined
+      ? {}
+      : { oegpack7: { positionToleranceMetres: 1.25e-4, maxInstanceScale: oegpack7.maxInstanceScale } }),
     stage: "geometry-clod-domain-v3",
     tools: { cooker: cookerHash },
     profile: "static-raster-clod-contour-constraints-v4",
@@ -146,7 +158,8 @@ export function createOfflineGeometryCheckpoint({ sourceSnapshot, cookerHash, ge
 
 /** Only committed fused domains can resume. No import/LOD producer is replayed. */
 export async function loadOfflineGeometryCheckpoint(checkpoint, context) {
-  const { catalog, cookerHash, geometryRecipe, materialInputs, store, mesh, domainCapacityBytes, signal, onProgress } =
+  const { catalog, cookerHash, geometryRecipe, materialInputs, store, mesh, domainCapacityBytes, signal, onProgress,
+    lodFormat = () => undefined, lodFiles = ["domain.oelod"] } =
     context;
   const { checkpointHash, ...value } = checkpoint;
   if (value.schema !== schema || checkpointHash !== contentHash(canonicalJson(value))) {
@@ -177,10 +190,10 @@ export async function loadOfflineGeometryCheckpoint(checkpoint, context) {
       !digest(imported?.canonicalHash) ||
       canonicalJson(lod.descriptor) !==
         canonicalJson(
-          geometryImportDescriptor(task, usage, compatibility, cookerHash, imported.canonicalHash, geometryRecipe)
+          geometryImportDescriptor(task, usage, compatibility, cookerHash, imported.canonicalHash, geometryRecipe, lodFormat(task))
         ) ||
-      lod.outputs.length !== 1 ||
-      lod.outputs[0].name !== "domain.oelod" ||
+      lod.outputs.length !== lodFiles.length ||
+      lod.outputs.some((item, index) => item.name !== lodFiles[index] || item.bytes > domainCapacityBytes) ||
       canonicalJson(lod.outputs[0]) !== canonicalJson(prepared.lodBlob)
     ) {
       throw new Error("Prepared domain recipe/output mismatch");

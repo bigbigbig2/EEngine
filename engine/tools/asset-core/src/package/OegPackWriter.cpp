@@ -635,13 +635,164 @@ WriteSceneResultV4 CookAndWriteSceneV4(
 // the §3.5 tolerance 0.125 mm divided by the largest placement scale of the selection (same rule as
 // vegetation parts) unless positionStepLog2 is explicit. Canonical input (M2-1c-i) cooks one prototype
 // with an identity placement; domain lists stay V4-only until 1d.
+// P1-2: domain list written as one OEGPACK 7 pack. Each line names the exact V4 domain (mesh SDF
+// source, the same bytes the OEGPACK 6 path reads) and the ABI V5 domain cooked from the same
+// canonical input in the same `--domain-output` run. Columns (tab separated):
+//   v4 offset, v4 bytes, max instance scale, MASK coverage ('-' = none), v5 offset, v5 bytes, v5 path, v4 path.
+// Deduplication follows OEGPACK 6 exactly (V4 asset identity; scale = max; coverage conflict excludes
+// MASK), so the SDF section is byte-identical to the V6 pack of the same list. When duplicates carry
+// different V5 steps (different meshes, different placement scales) the finest step is kept.
+static WriteSceneResultV4 CookDomainListV7(
+    const std::string& inputPath, const std::string& outputDirectory,
+    const GeometryCookRecipeV4& recipe, std::uint32_t workerCount, const GltfImportSelection& selection,
+    std::uint32_t sdfThreads) {
+    const auto started = std::chrono::steady_clock::now();
+    CreateDirectories(outputDirectory);
+    struct Line { std::string v4Path, v5Path, coverage; std::uint64_t v4Offset, v4Bytes, v5Offset, v5Bytes; double scale; };
+    std::vector<Line> lines;
+    std::map<std::string, CoverageImageV5> coverageImages;
+    {
+        std::ifstream list(NativePath(inputPath));
+        std::string text;
+        std::uint64_t domainBytes = 0u;
+        const auto parse = [](const std::string& value) {
+            if (value.empty() || value.find_first_not_of("0123456789") != std::string::npos)
+                throw std::runtime_error("Invalid domain extent number");
+            return std::uint64_t(std::stoull(value));
+        };
+        while (std::getline(list, text)) {
+            if (text.empty() || lines.size() >= 64u) throw std::runtime_error("Prototype domain list exceeds capacity");
+            std::vector<std::string> cells;
+            std::size_t at = 0u;
+            for (int column = 0; column < 7; ++column) {
+                const auto tab = text.find('\t', at);
+                if (tab == std::string::npos)
+                    throw std::runtime_error("OEGPACK 7 domain requires v4 offset, v4 length, max instance scale, MASK coverage, v5 offset, v5 length, v5 path and v4 path");
+                cells.push_back(text.substr(at, tab - at));
+                at = tab + 1u;
+            }
+            cells.push_back(text.substr(at));
+            Line line;
+            line.v4Offset = parse(cells[0]); line.v4Bytes = parse(cells[1]);
+            if (cells[2].empty() || cells[2].find_first_not_of("0123456789.eE+-") != std::string::npos)
+                throw std::runtime_error("Invalid domain instance scale");
+            line.scale = std::stod(cells[2]);
+            MeshSdfAssetBrixelSizeV1(line.scale); // rejects zero, negative and non-finite scales
+            line.coverage = cells[3];
+            if (line.coverage == "-") line.coverage.clear();
+            else {
+                if (line.coverage.empty() || !NativePath(line.coverage).is_absolute())
+                    throw std::runtime_error("Domain MASK coverage must be '-' or an absolute path");
+                if (!coverageImages.count(line.coverage)) coverageImages.emplace(line.coverage, ReadCoverageImageV5(line.coverage));
+            }
+            line.v5Offset = parse(cells[4]); line.v5Bytes = parse(cells[5]);
+            line.v5Path = cells[6]; line.v4Path = cells[7];
+            for (const auto* path : {&line.v4Path, &line.v5Path})
+                if (path->empty() || !NativePath(*path).is_absolute()) throw std::runtime_error("Domain extent path must be absolute");
+            const auto v4Size = FileSize(line.v4Path), v5Size = FileSize(line.v5Path);
+            if (line.v4Offset > v4Size || line.v4Bytes > v4Size - line.v4Offset ||
+                line.v5Offset > v5Size || line.v5Bytes > v5Size - line.v5Offset) throw std::runtime_error("Domain extent exceeds source");
+            for (const auto bytes : {line.v4Bytes, line.v5Bytes}) {
+                if (bytes > selection.cookedDomainCapacityBytes - domainBytes)
+                    throw std::runtime_error("Prototype cooked input exceeds domain capacity");
+                domainBytes += bytes;
+            }
+            lines.push_back(std::move(line));
+        }
+        if (!list.eof()) throw std::runtime_error("Cannot read prototype domain list");
+    }
+    if (lines.empty()) throw std::runtime_error("Selected source has no primitive placements");
+    const Hash256 v4RecipeHash = Sha256(CanonicalRecipeJson(recipe));
+    GeometryCookRecipeV4 productRecipe = recipe;
+    productRecipe.positionQuantization = kPositionQuantizedV5;
+    productRecipe.positionStepLog2 = 0;
+    const Hash256 productRecipeHash = Sha256(CanonicalRecipeJson(productRecipe));
+    WriteSceneResultV4 result;
+    result.evidence.sourceBytes = FileSize(inputPath);
+    ImportedSceneV4 imported;
+    std::unordered_map<std::string, std::uint32_t> assetsByContent;
+    std::vector<CookedAssetV4> cooked;       // assetId only (V5 asset of the pack), for the manifest
+    std::vector<CookedAssetV4> sdfLeaves;    // exact V4 leaves, one per pack asset
+    std::vector<CookedAssetV5> packAssets;
+    std::vector<std::uint32_t> prototypeIndices;
+    std::vector<double> prototypeScales;
+    std::vector<std::string> prototypeCoverages;
+    for (std::uint32_t index = 0u; index < lines.size(); ++index) {
+        const auto& line = lines[index];
+        CookedAssetV4 leaves = ReadCookedGeometryDomain(line.v4Path, selection.cookedDomainCapacityBytes, line.v4Offset, line.v4Bytes);
+        if (leaves.recipeHash != v4RecipeHash) throw std::runtime_error("Cooked domain recipe mismatch");
+        CookedAssetV5 asset = ReadCookedGeometryDomainV5(line.v5Path, selection.cookedDomainCapacityBytes, line.v5Offset, line.v5Bytes);
+        GeometryCookRecipeV4 v5 = recipe;
+        v5.positionQuantization = kPositionQuantizedV5;
+        v5.positionStepLog2 = asset.positionStepLog2;
+        if (asset.recipeHash != Sha256(CanonicalRecipeJson(v5))) throw std::runtime_error("V5 cooked domain recipe mismatch");
+        if (asset.sourceTriangleCount != leaves.sourceTriangleCount)
+            throw std::runtime_error("V4 and V5 cooked domains do not describe the same source");
+        SceneInstanceV4 instance;
+        instance.sourceMesh = 0u;
+        instance.sourcePrimitive = index;
+        instance.worldTransform = {1,0,0,0,0,1,0,0,0,0,1,0,0,0,0,1};
+        const std::string identity = Hex(leaves.assetId);
+        const auto existing = assetsByContent.find(identity);
+        if (existing != assetsByContent.end()) {
+            const auto slot = std::size_t(existing->second);
+            instance.assetIndex = existing->second;
+            prototypeScales[slot] = std::max(prototypeScales[slot], line.scale);
+            auto& coverage = prototypeCoverages[slot];
+            if (coverage != "\n" && coverage != line.coverage) {
+                coverage = "\n"; // conflict marker, never a path
+                ++result.evidence.sdfMaskCoverageConflicts;
+            }
+            if (asset.positionStepLog2 < packAssets[slot].positionStepLog2) {
+                cooked[slot].assetId = asset.assetId;
+                packAssets[slot] = std::move(asset);
+            }
+            imported.instances.push_back(instance);
+            continue;
+        }
+        const auto assetIndex = std::uint32_t(cooked.size());
+        assetsByContent.emplace(identity, assetIndex);
+        instance.assetIndex = assetIndex;
+        imported.instances.push_back(instance);
+        CookedAssetV4 metadata;
+        metadata.assetId = asset.assetId;
+        cooked.push_back(std::move(metadata));
+        sdfLeaves.push_back(std::move(leaves));
+        packAssets.push_back(std::move(asset));
+        prototypeIndices.push_back(assetIndex);
+        prototypeScales.push_back(line.scale);
+        prototypeCoverages.push_back(line.coverage);
+    }
+    std::vector<const CoverageImageV5*> coverages;
+    for (const auto& coverage : prototypeCoverages) {
+        const auto found = coverageImages.find(coverage);
+        coverages.push_back(found == coverageImages.end() ? nullptr : &found->second);
+    }
+    const MeshSdfSectionV1 meshSdf = BuildMeshSdfSection(sdfLeaves, prototypeScales, coverages,
+        sdfThreads != 0u ? sdfThreads : std::max(1u, workerCount), result.evidence);
+    sdfLeaves.clear();
+    const auto written = WritePackV7(outputDirectory, std::move(packAssets), prototypeIndices, productRecipeHash, {},
+        std::max(1u, workerCount), {}, &meshSdf);
+    result.evidence.bootstrapPageCount += written.bootstrapPageCount;
+    result.packs.push_back({written.path, written.packId, prototypeIndices});
+    result.scenePath = JoinPath(outputDirectory, "prototype.json");
+    WriteSceneManifest(result.scenePath, imported, cooked, result.packs, true);
+    result.evidence.peakWorkingBytes = std::max(result.evidence.peakWorkingBytes, PeakWorkingSetBytes());
+    result.evidence.cookWallMilliseconds =
+        std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - started).count();
+    return result;
+}
+
 WriteSceneResultV4 CookAndWriteSceneV7(
     const std::string& inputPath, const std::string& outputDirectory,
     const GeometryCookRecipeV4& recipe, std::uint32_t workerCount, GltfImportSelection selection,
-    std::int32_t positionStepLog2) {
+    std::int32_t positionStepLog2, std::uint32_t sdfThreads) {
     RequireLittleEndian(); ValidateRecipe(recipe);
-    if (selection.domainList)
-        throw std::runtime_error("--pack-format 7 does not support domain lists yet (OEGPACK 6 until M2-1d)");
+    if (selection.domainList) {
+        if (positionStepLog2 != kAutoPositionStepV7)
+            throw std::runtime_error("--position-step-log2 does not apply to domain lists (the step is part of each V5 domain)");
+        return CookDomainListV7(inputPath, outputDirectory, recipe, workerCount, selection, sdfThreads);
+    }
     if (positionStepLog2 != kAutoPositionStepV7 && (positionStepLog2 < -40 || positionStepLog2 > 0))
         throw std::runtime_error("--position-step-log2 must be in [-40, 0]");
     const auto started = std::chrono::steady_clock::now();

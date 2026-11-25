@@ -55,7 +55,9 @@ WriteSceneResultV4 CookAndWriteSceneV7(
     GltfImportSelection selection = {},
     // M2-1c-i: explicit position step exponent (step = 2^k m) for every asset; kAutoPositionStepV7 keeps
     // the default rule 0.125 mm / largest placement scale.
-    std::int32_t positionStepLog2 = kAutoPositionStepV7);
+    std::int32_t positionStepLog2 = kAutoPositionStepV7,
+    // P1-2: threads for the mesh SDF of a domain list (0 = workerCount). Output never depends on it.
+    std::uint32_t sdfThreads = 0u);
 
 struct WrittenPackV7 {
     std::string path;

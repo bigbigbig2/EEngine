@@ -16,6 +16,9 @@ import {
 } from "../../.test-dist/assets/MeshSdfFormatV1.js";
 import { decodeAssetBlock } from "../../.test-dist/assets/AssetBlocks.js";
 import { openOegPackV6, MemoryRangeReadablePackV6 } from "../../.test-dist/assets/OegPackV6.js";
+import { openOegPackV7 } from "../../.test-dist/assets/OegPackV7.js";
+import { meshSdfSourceFromPackV1 } from "../../.test-dist/assets/geometry-product/GeometryMeshSdfSourceV1.js";
+import { createHash } from "node:crypto";
 
 installGeometryZstdNodeHost();
 
@@ -266,4 +269,94 @@ test("native domain-list cook resolves MASK through the coverage column", async 
   // The half quad (x <= 1 m of 2 m) has a narrower mip-0 grid than the full quad.
   assert.ok(half.sdf.gridBricks[0][0] < full.sdf.gridBricks[0][0]);
   assert.equal(half.sdf.gridBricks[0][1], full.sdf.gridBricks[0][1]);
+});
+
+// P1-2: the same domain list assembled as OEGPACK 6 and OEGPACK 7 carries the same mesh SDF section
+// (page block offsets zeroed) and decoded SDF pages; MASK coverage, a placement scale and the
+// dedup rules (scale = max, coverage conflict excludes MASK) are exercised. Both packs pass C++
+// validate and the V7 pack opens with the TS reader.
+test("P1-2: OEGPACK 7 domain list keeps the OEGPACK 6 mesh SDF (MASK, scale, dedup)", { timeout: 600_000 }, async (t) => {
+  const cooker = nativeToolPath(NATIVE_TOOL_OUTPUTS.cooker, "EENGINE_NATIVE_COOKER_OUTPUT");
+  if (!existsSync(cooker)) return t.skip("原生烘焙器未构建：npm --prefix engine run build:native-cooker");
+  const oracle = buildMaskOracle();
+  if (oracle.skip) return t.skip(`原生编译器不可用：${oracle.skip}`);
+  const { out } = oracle;
+  const sha = (bytes) => createHash("sha256").update(bytes).digest("hex");
+  const run = (args) => {
+    const r = spawnSync(cooker, args, { encoding: "utf8", windowsHide: true, timeout: 300_000 });
+    assert.equal(r.status, 0, r.stdout + r.stderr);
+    return JSON.parse(r.stdout.trim().split("\n").at(-1));
+  };
+  const scale = 2.5;
+  const v4 = join(out, "p12-domain.oelod"), v5 = join(out, "p12-domain-v5.oelod"), plain = join(out, "p12-plain.oelod");
+  const domainRun = run([join(out, "mask-quad.ocanon"), "--domain-output", v4, "--pack-format", "7",
+    "--domain-output-v5", v5, "--max-instance-scale", String(scale), "--threads", "2"]);
+  run([join(out, "mask-quad.ocanon"), "--domain-output", plain, "--threads", "2"]);
+  assert.equal(sha(readFileSync(v4)), sha(readFileSync(plain)), "the V7 cook must leave the V4 domain byte-identical");
+  assert.equal(readFileSync(v5).subarray(0, 8).toString("latin1"), "OELOD005");
+  // §3.5: largest q = 2^k with √3/2·q ≤ 0.125 mm / 2.5.
+  let k = Math.floor(Math.log2(1.25e-4 / scale / 0.8660254037844387));
+  while (0.8660254037844387 * 2 ** (k + 1) <= 1.25e-4 / scale) k++;
+  while (0.8660254037844387 * 2 ** k > 1.25e-4 / scale) k--;
+  assert.equal(domainRun.positionStepLog2, k);
+  // The V5 reader rejects a truncated domain.
+  const truncated = join(out, "p12-truncated.oelod");
+  writeFileSync(truncated, readFileSync(v5).subarray(0, statSync(v5).size - 4));
+  const b4 = statSync(v4).size, b5 = statSync(v5).size;
+  const half = join(out, "mask-half.ecov"), full = join(out, "mask-full.ecov");
+  const cases = {
+    single: [[scale, half]],
+    // Same geometry twice: scale is the maximum; different coverages exclude MASK (conflict).
+    dedupConflict: [[1, half], [scale, full]],
+    dedupSame: [[scale, half], [1, half]]
+  };
+  const sectionWithoutOffsets = (bytes, assetCount) => {
+    const v = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+    const offset = Number(v.getBigUint64(272, true)), size = Number(v.getBigUint64(280, true));
+    const section = bytes.slice(offset, offset + size);
+    const s = new DataView(section.buffer);
+    const layout = meshSdfSectionLayoutV1(assetCount, s.getUint32(20, true));
+    for (let at = layout.pageDirectoryOffset; at < size; at += 64) s.setBigUint64(at + 32, 0n, true);
+    return section;
+  };
+  for (const [name, rows] of Object.entries(cases)) {
+    const assemble = (format) => {
+      const dir = join(out, `p12-${name}-v${format}`);
+      rmSync(dir, { recursive: true, force: true });
+      const list = join(out, `p12-${name}-v${format}.txt`);
+      writeFileSync(list, rows.map(([s, c]) => format === 6
+        ? `0\t${b4}\t${s}\t${c}\t${v4}`
+        : `0\t${b4}\t${s}\t${c}\t0\t${b5}\t${v5}\t${v4}`).join("\n") + "\n");
+      const evidence = run([list, "--domain-list", "1", "--out", dir, "--threads", "2", ...(format === 7 ? ["--pack-format", "7"] : [])]);
+      const file = readdirSync(dir).find((f) => f.endsWith(".oegpack"));
+      const validate = spawnSync(cooker, ["validate", join(dir, file)], { encoding: "utf8", windowsHide: true, timeout: 300_000 });
+      assert.equal(validate.status, 0, validate.stdout + validate.stderr);
+      const manifest = JSON.parse(readFileSync(join(dir, "prototype.json"), "utf8"));
+      return { evidence, manifest, bytes: new Uint8Array(readFileSync(join(dir, file))) };
+    };
+    const p6 = assemble(6), p7 = assemble(7);
+    assert.equal(p7.manifest.domains.length, rows.length);
+    assert.deepEqual(p7.manifest.domains.map((d) => d.asset), p6.manifest.domains.map((d) => d.asset), `${name}: dedup differs`);
+    assert.equal(p7.evidence.sdfMaskCoverageConflicts, p6.evidence.sdfMaskCoverageConflicts, `${name}: conflicts differ`);
+    if (name === "dedupConflict") assert.equal(p7.evidence.sdfMaskCoverageConflicts, 1);
+    const pack6 = await openOegPackV6(new MemoryRangeReadablePackV6(p6.bytes));
+    const pack7 = await openOegPackV7(new MemoryRangeReadablePackV6(p7.bytes));
+    const assets = pack6.meshSdf.assets.length;
+    assert.equal(pack7.meshSdf.brickCount, pack6.meshSdf.brickCount);
+    assert.equal(sha(sectionWithoutOffsets(p7.bytes, assets)), sha(sectionWithoutOffsets(p6.bytes, assets)), `${name}: SDF sections differ`);
+    const s6 = meshSdfSourceFromPackV1(pack6), s7 = meshSdfSourceFromPackV1(pack7);
+    assert.equal(s7.section.pageCount, s6.section.pageCount);
+    for (let page = 0; page < s7.section.pageCount; page++)
+      assert.equal(sha(await s7.readPage(page)), sha(await s6.readPage(page)), `${name}: SDF page ${page} differs`);
+    if (name === "single") assert.equal(pack7.meshSdf.assets[0].flags, MESH_SDF_ASSET_FLAGS.maskCoverage);
+    if (name === "dedupConflict") assert.equal(pack7.meshSdf.assets[0].flags, MESH_SDF_ASSET_FLAGS.maskExcluded);
+  }
+  // A V6 (5-column) list is rejected by the V7 assembler, and a truncated V5 domain fails validation.
+  const bad = join(out, "p12-bad.txt");
+  writeFileSync(bad, `0\t${b4}\t1\t-\t${v4}\n`);
+  assert.notEqual(spawnSync(cooker, [bad, "--domain-list", "1", "--out", join(out, "p12-bad"), "--pack-format", "7"]).status, 0);
+  writeFileSync(bad, `0\t${b4}\t1\t-\t0\t${b5 - 4}\t${truncated}\t${v4}\n`);
+  const r = spawnSync(cooker, [bad, "--domain-list", "1", "--out", join(out, "p12-bad"), "--pack-format", "7"], { encoding: "utf8" });
+  assert.notEqual(r.status, 0);
+  assert.match(r.stderr, /cooked domain/i);
 });

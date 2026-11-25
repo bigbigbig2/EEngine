@@ -159,6 +159,15 @@ export async function compileOfflineGeometry(options) {
     const assemblyRootStore = new AssetCompilerStore(assemblyRoot, options.signal);
     assemblyProducer =
       assemblyRootStore.root === store.root ? producer : await assemblyRootStore.acquireGeometryProducer(Math.min(128, assemblyConcurrency * 2));
+    // P1-2: the largest placement scale of each mesh sets both its mesh SDF resolution (GI P2-1) and,
+    // for OEGPACK 7, the V5 quantization step of its domains (0.125 mm / scale, design §3.5). It is
+    // read before the first stage because the V5 step belongs to the LOD product identity.
+    const sdfScales = await meshInstanceScales(catalog.placements);
+    const packFormat = options.packFormat ?? 6;
+    if (packFormat !== 6 && packFormat !== 7) throw new Error("packFormat must be 6 or 7");
+    const lodFormat = (task) =>
+      packFormat === 7 ? { maxInstanceScale: domainInstanceScale(sdfScales, { task }) } : undefined;
+    const lodFiles = packFormat === 7 ? ["domain.oelod", "domain-v5.oelod"] : ["domain.oelod"];
     const packs = [],
       assets = [],
       jobs = [],
@@ -172,6 +181,8 @@ export async function compileOfflineGeometry(options) {
             materialInputs,
             store,
             mesh: options.mesh,
+            lodFormat,
+            lodFiles,
             domainCapacityBytes,
             signal: options.signal,
             onProgress: options.onProgress
@@ -260,7 +271,8 @@ export async function compileOfflineGeometry(options) {
                   compatibility,
                   cookerHash,
                   imported.canonicalHash,
-                  geometryRecipe
+                  geometryRecipe,
+                  lodFormat(task)
                 );
                 if (indexed.value.lodKey !== actionKey({ schema: "eengine-action-v1", ...descriptor }))
                   throw new Error("Source import index has conflicting semantic identity");
@@ -273,8 +285,9 @@ export async function compileOfflineGeometry(options) {
                 );
                 const lodBlob = lod.outputs[0];
                 if (
-                  lod.outputs.length !== 1 ||
-                  lodBlob.name !== "domain.oelod" ||
+                  lod.outputs.length !== lodFiles.length ||
+                  lod.outputs.some((item, index) => item.name !== lodFiles[index]) ||
+                  lod.outputs.some((item) => item.bytes > domainCapacityBytes) ||
                   lodBlob.bytes > domainCapacityBytes
                 )
                   throw new Error("Indexed LOD output exceeds its declared domain");
@@ -352,7 +365,8 @@ export async function compileOfflineGeometry(options) {
                   compatibility,
                   cookerHash,
                   imported.canonicalHash,
-                  geometryRecipe
+                  geometryRecipe,
+                  lodFormat(task)
                 );
                 let lodExecutions = 0;
                 const taskStore = new AssetCompilerStore(store.root, signal);
@@ -371,6 +385,16 @@ export async function compileOfflineGeometry(options) {
                           "1",
                           "--domain-output",
                           join(work, "domain.oelod"),
+                          ...(packFormat === 7
+                            ? [
+                                "--pack-format",
+                                "7",
+                                "--domain-output-v5",
+                                join(work, "domain-v5.oelod"),
+                                "--max-instance-scale",
+                                String(lodFormat(task).maxInstanceScale)
+                              ]
+                            : []),
                           "--memory-limit",
                           String(workerBytes),
                           "--domain-bytes",
@@ -384,12 +408,13 @@ export async function compileOfflineGeometry(options) {
                       activeLodBuilds--;
                     }
                     await releaseWorker();
-                    return { files: ["domain.oelod"], value: { ...value, imported } };
+                    return { files: lodFiles, value: { ...value, imported } };
                   },
                   { deferCommit: true, onCacheHit: releaseWorker, producer }
                 );
                 const lodBlob = lod.outputs[0];
-                if (lodBlob.bytes > domainCapacityBytes) throw new Error("Cooked domain exceeds capacity");
+                if (lod.outputs.length !== lodFiles.length || lod.outputs.some((item, index) => item.name !== lodFiles[index] || item.bytes > domainCapacityBytes))
+                  throw new Error("Cooked domain exceeds capacity or changed its outputs");
                 await taskStore.geometryIndex(
                   importIndex,
                   { imported: lod.value.imported, lodKey: lod.key },
@@ -460,8 +485,6 @@ export async function compileOfflineGeometry(options) {
     const groups = [];
     const prototypes = [];
     let built = 0;
-    // Mesh SDF resolution follows the largest placement scale of each mesh (GI P2-1).
-    const sdfScales = await meshInstanceScales(catalog.placements);
     // MASK materials contribute SDF distance only where their alpha reaches the cutoff (GI P2-1b).
     const maskCoverages = await offlineMaskCoverages({ catalog, materialInputs, store, signal: options.signal });
     const assemblyPool = new NativeCookerPool(
@@ -476,10 +499,11 @@ export async function compileOfflineGeometry(options) {
       options.onProgress?.({ ...progress, stage: "start" });
       const descriptor = geometryAssemblyDescriptor(
         assemblyCookerHash,
-        group.map((domain) => domain.lodBlob.id),
+        group.flatMap((domain) => (packFormat === 7 ? domain.lod.outputs.map((item) => item.id) : [domain.lodBlob.id])),
         geometryRecipe,
         group.map((domain) => domainInstanceScale(sdfScales, domain)),
-        group.map((domain) => domainMaskCoverage(maskCoverages, domain))
+        group.map((domain) => domainMaskCoverage(maskCoverages, domain)),
+        packFormat
       );
       const assemblyStore = new AssetCompilerStore(assemblyRoot, signal);
       const lodStore = new AssetCompilerStore(store.root, signal);
@@ -495,6 +519,14 @@ export async function compileOfflineGeometry(options) {
             );
             if (/[\t\r\n]/.test(source.path)) throw new Error("Invalid domain extent path");
             group[index].assemblyExtent = source;
+            if (packFormat === 7) {
+              const v5 = domain.lod.outputs[1];
+              const extent = await lodStore.extent(v5.id, v5.bytes, (event) =>
+                options.onProgress?.({ ...progress, stage: "verify-lod", ...event })
+              );
+              if (/[\t\r\n]/.test(extent.path)) throw new Error("Invalid domain extent path");
+              group[index].assemblyExtentV5 = extent;
+            }
             group[index].maskCoveragePath = await stageDomainMaskCoverage(maskCoverages, domain, store, work);
             if (/[\t\r\n]/.test(group[index].maskCoveragePath)) throw new Error("Invalid MASK coverage path");
           }
@@ -505,7 +537,11 @@ export async function compileOfflineGeometry(options) {
                 const source = domain.assemblyExtent;
                 const scale = String(domainInstanceScale(sdfScales, domain));
                 // Columns: offset, bytes, max instance scale, MASK coverage ('-' when none), path.
-                return source.offset + "\t" + source.bytes + "\t" + scale + "\t" + domain.maskCoveragePath + "\t" + source.path;
+                const head = source.offset + "\t" + source.bytes + "\t" + scale + "\t" + domain.maskCoveragePath + "\t";
+                if (packFormat !== 7) return head + source.path;
+                // OEGPACK 7 adds the V5 domain extent before the V4 path (OegPackWriter.cpp CookDomainListV7).
+                const v5 = domain.assemblyExtentV5;
+                return head + v5.offset + "\t" + v5.bytes + "\t" + v5.path + "\t" + source.path;
               })
               .join("\n") + "\n"
           );
@@ -522,6 +558,7 @@ export async function compileOfflineGeometry(options) {
                 list,
                 "--domain-list",
                 "1",
+                ...(packFormat === 7 ? ["--pack-format", "7"] : []),
                 "--out",
                 work,
                 "--threads",

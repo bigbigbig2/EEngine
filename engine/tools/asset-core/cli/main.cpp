@@ -666,6 +666,9 @@ int RunCommand(int argc, char** argv) {
         std::string canonicalOutput;
         bool prepareOnly = false, consumePrepared = false;
         std::string domainOutput;
+        std::string domainOutputV5;          // P1-2, --pack-format 7 --domain-output only
+        double maxInstanceScale = 0.0;       // P1-2, selects the V5 domain step (§3.5)
+        std::int32_t domainPositionStepLog2 = 0;
         std::uint32_t threads = std::max(1u, std::thread::hardware_concurrency());
         std::uint32_t sdfThreads = 0u;
         std::int32_t positionStepLog2 = eengine::asset::kAutoPositionStepV7;  // M2-1c-i, --pack-format 7 only
@@ -685,6 +688,13 @@ int RunCommand(int argc, char** argv) {
             else if (option == "--canonical-input") selection.canonicalInput = ParseU64(value, "canonical-input") == 1u;
             else if (option == "--domain-list") selection.domainList = ParseU64(value, "domain-list") == 1u;
             else if (option == "--domain-output") domainOutput = value;
+            else if (option == "--domain-output-v5") domainOutputV5 = value;
+            else if (option == "--max-instance-scale") {
+                if (value.empty() || value.find_first_not_of("0123456789.eE+-") != std::string::npos)
+                    throw std::runtime_error("Invalid --max-instance-scale");
+                maxInstanceScale = std::stod(value);
+                if (!(maxInstanceScale > 0.0) || !std::isfinite(maxInstanceScale)) throw std::runtime_error("Invalid --max-instance-scale");
+            }
             else if (option == "--threads") threads = ParseU32(value, "threads");
             else if (option == "--sdf-threads") sdfThreads = ParseU32(value, "sdf-threads");
             else if (option == "--memory-limit") memoryLimit = ParseU64(value, "memory-limit");
@@ -765,6 +775,25 @@ int RunCommand(int argc, char** argv) {
             if (consumePrepared && (!prepared || preparedPath != input)) throw std::runtime_error("Prepared geometry session mismatch");
             auto canonical = consumePrepared ? std::move(*prepared) : eengine::asset::ReadCanonicalPrototype(input);
             if (consumePrepared) prepared.reset();
+            if (packFormat == 7u) {
+                // P1-2: one cook writes the exact V4 leaf domain (mesh SDF source, byte-identical to the
+                // OEGPACK 6 path) and the ABI V5 domain that the OEGPACK 7 pack carries.
+                if (domainOutputV5.empty() || !(maxInstanceScale > 0.0) || !std::isfinite(maxInstanceScale))
+                    throw std::runtime_error("--pack-format 7 --domain-output requires --domain-output-v5 and --max-instance-scale");
+                eengine::asset::GeometryCookRecipeV4 v5 = recipe;
+                v5.positionQuantization = eengine::asset::kPositionQuantizedV5;
+                double extent = 0.0;
+                for (int k = 0; k < 3; ++k) extent = std::max({extent, std::abs(double(canonical.boundsMin[k])), std::abs(double(canonical.boundsMax[k]))});
+                v5.positionStepLog2 = positionStepLog2 != eengine::asset::kAutoPositionStepV7 ? positionStepLog2
+                    : eengine::asset::ChoosePositionStepLog2V5(1.25e-4 / std::max(maxInstanceScale, 1e-6), extent * 1.01 + 1e-3);
+                eengine::asset::CookEvidenceV4 v5Evidence;
+                const auto domainV5 = eengine::asset::CookGeometryAssetV5(canonical, v5, v5Evidence, {threads});
+                eengine::asset::WriteCookedGeometryDomainV5(domainOutputV5, domainV5, selection.cookedDomainCapacityBytes);
+                (void)eengine::asset::ReadCookedGeometryDomainV5(domainOutputV5, selection.cookedDomainCapacityBytes);
+                domainPositionStepLog2 = v5.positionStepLog2;
+            } else if (!domainOutputV5.empty() || maxInstanceScale != 0.0) {
+                throw std::runtime_error("--domain-output-v5 and --max-instance-scale require --pack-format 7");
+            }
             const auto domain = eengine::asset::CookGeometryAssetV4(canonical, recipe, domainEvidence, {threads});
             eengine::asset::WriteCookedGeometryDomain(domainOutput, domain, selection.cookedDomainCapacityBytes);
             PROCESS_MEMORY_COUNTERS_EX counters{}; counters.cb = sizeof(counters);
@@ -789,9 +818,8 @@ int RunCommand(int argc, char** argv) {
             return 0;
         }
         if (packFormat != 7u && positionStepLog2 != eengine::asset::kAutoPositionStepV7) throw std::runtime_error("--position-step-log2 requires --pack-format 7");
-        if (packFormat == 7u && !domainOutput.empty()) throw std::runtime_error("--pack-format 7 does not support --domain-output");
         const auto result = !domainOutput.empty() ? eengine::asset::WriteSceneResultV4{}
-            : packFormat == 7u ? eengine::asset::CookAndWriteSceneV7(input, output, recipe, threads, selection, positionStepLog2)
+            : packFormat == 7u ? eengine::asset::CookAndWriteSceneV7(input, output, recipe, threads, selection, positionStepLog2, sdfThreads)
             : eengine::asset::CookAndWriteSceneV4(input, output, recipe, shardBytes, threads, selection, sdfThreads);
         const auto& e = domainOutput.empty() ? result.evidence : domainEvidence;
         std::string scenePath = result.scenePath;
@@ -834,6 +862,7 @@ int RunCommand(int argc, char** argv) {
                   << ",\"sdfMaskCoverageConflicts\":" << e.sdfMaskCoverageConflicts
                   << ",\"sdfBlendTrianglesExcluded\":" << e.sdfBlendTrianglesExcluded
                   << ",\"sdfWallMilliseconds\":" << e.sdfWallMilliseconds
+                  << ",\"positionStepLog2\":" << domainPositionStepLog2
                   << ",\"peakWorkingBytes\":" << e.peakWorkingBytes << "}\n";
         return 0;
     } catch (const std::exception& error) {

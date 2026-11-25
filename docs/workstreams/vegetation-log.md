@@ -162,3 +162,9 @@ verifies:
 - M2-0-6 `ee3dae25`：V4 golden 清单 4 场景 918 文件入 test:node 门禁；并行 cook 约 45 s；更新须 `node tools/v4-cook-golden.mjs --twice --update`。M2-0-5 端到端读回 `cecfdbbd`。
 
 - M2-0-9 `bfb1b7c0`：设计修正 + 派生溢出 GPU oracle 骨架（未注册，M2-5）。M2-0-10 `8cff6c98`：卡片门禁重标定，不达 cook 失败；画质 oracle 定义。遗留：只验 Pine；画质 oracle 未实现。
+
+## 2026-11-25 P1-2 domain list 迁 OEGPACK 7（决定 (29)）
+
+- 第一段 `--pack-format 7 --domain-output` 同次 cook 写 V4 精确叶子域（与 V6 逐字节一致）+ OELOD005 V5 域；步长 0.125 mm ÷ mesh 最大放置缩放，缩放进 LOD 动作描述符。第二段 8 列列表，V4 叶子出 SDF、V5 资产写 OEGPACK 7；去重规则同 V6。离线入口 `--pack-format 7`（`cook-range-gltf-scene.mjs`），默认仍 6。
+- oracle（`mesh-sdf-format.test.mjs` 新增 1 条）：单域 MASK + 缩放 2.5、同几何不同覆盖（冲突排除 MASK）、同几何同覆盖三例，V6/V7 SDF 段（去页偏移）与解码页 SHA 一致，C++ validate 与 TS openOegPackV7 通过；V5 截断域与五列旧列表被拒。
+- 遗留：未在真实场景（Bistro/Pine）跑离线两段 V7 cook；域缓存翻倍未实测。
