@@ -37,3 +37,5 @@ verifies:
 - `GiV3Abi/Math/Settings`、`GiWorldResidencyPlan` → `GiWorldAbi` / `GiClipmapMath` / `GiWorldSettings` / `GiClipmapWindowPlan`；owner 标签 `GI V3/*` → `GI/*`；4 个测试文件 git mv（`gi-world-gpu`、`gi-world-trace-gpu`、`gi-screen-gpu`、`gi-clipmap-window.test`），registry / VALIDATION / 设计文档同步，不留别名。
 - 检查：check:quick PASS；GI 契约单测 16/16；GPU oracle gi-screen-shaders、gi-sdf-world、gi-world、gi-world-trace、gi-screen-equivalence（exact）、gi-screen、gi-toggle 全部通过，数值与改名前一致。
 - 没跑：完整 test:node、sssr-*（既存失败，非 GI）、P2 闭合。
+
+- 2026-11-25（R3 追踪）：T2 近表面降层，gi-world-trace hits 1317→1314、exhausted 0、fallbacks 91→101、maxHitDistance 门槛 1.9→1.1；T3 续追 +1 级；W3 √ 下界证明保留；W4 确认不截断。7 个 GI oracle 全 PASS，equivalence 类别失配 0.137%。
