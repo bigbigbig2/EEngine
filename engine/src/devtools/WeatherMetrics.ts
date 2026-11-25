@@ -63,7 +63,6 @@ export const WEATHER_FIELDS = [
   ["reservedQ2c", "Reserved diagnostic word, always zero"],
   ["counterOverflow", "Diagnostic u32 reduction overflow; all weather counters invalid for this command"]
 ] as const;
-const WEATHER_SAMPLE_BYTES = WEATHER_FIELDS.length * 4;
 if (WEATHER_FIELDS.length !== WEATHER_COUNTER_WORDS) {
   throw new Error("Weather diagnostic ABI word count mismatch");
 }
