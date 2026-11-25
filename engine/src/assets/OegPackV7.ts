@@ -15,7 +15,10 @@ import {
   type VertexFormatRecordV5
 } from "./GeometryAbiV5.js";
 import { GEOMETRY_LAYOUT_V5 } from "./GeometryLayoutV5.generated.js";
-import type { RangeReadablePackV6 } from "./OegPackV6.js";
+import type { RangeReadablePack } from "./OegPackRange.js";
+import { decodeHierarchyNodeV4, type GeometryHierarchyNodeV4 } from "./GeometryAbiV4.js";
+import { loadAssetBatch } from "./AssetLoadBatch.js";
+import type { GeometryPageReadPurpose } from "./geometry-product/GeometryProductV1.js";
 import { decodeVegetationSection, VEGETATION_TABLE, type PackImport, type VegetationSection } from "./geometry-product/VegetationSections.js";
 
 const MAGIC = [79, 69, 71, 80, 65, 67, 75, 0];
@@ -43,6 +46,9 @@ const ASSET_QUANTIZED = GEOMETRY_LAYOUT_V5.assetFlags.quantized;
 const ASSET_SCATTER_PATCH = GEOMETRY_LAYOUT_V5.assetFlags.scatterPatch;
 const ASSET_DOMAIN = GEOMETRY_LAYOUT_V5.assetFlags.assemblyDomain | ASSET_SCATTER_PATCH;
 const MAX_PART_INSTANCES = 65536;
+const COALESCED_MAX_BLOCK_BYTES = 16 * 1024 * 1024;
+const COALESCED_MAX_GAP_BYTES = 64n * 1024n;
+const COALESCED_CONCURRENCY = 4;
 
 export class OegPackV7Error extends Error {
   constructor(message: string) {
@@ -99,15 +105,77 @@ export interface OegPackV7 {
   readonly vegetation: VegetationSection | undefined;
   /** Number of PackImport entries (0 for a species pack). */
   readonly importCount: number;
+
+  // ---- M2-1a runtime interface (shape aligned with OegPackV6 so M2-1d can switch directly) ----
+  readonly source: RangeReadablePack;
+  readonly header: OegPackHeaderV7;
+  readonly rootNodeIndices: Uint32Array;
+  readonly hierarchy: readonly GeometryHierarchyNodeV4[];
+  /** Raw 48-byte hierarchy records (GPU upload form). */
+  readonly hierarchyBytes: Uint8Array;
+  readonly vertexFormats: readonly VertexFormatRecordV5[];
+  readonly queryIndex: Uint8Array;
+  readonly controlIndex: Uint8Array;
+  /** OEGPACK 7 packs carry no mesh SDF section (rejected at open); always null. */
+  readonly meshSdf: null;
+  readMeshSdfPage(pageId: number, signal?: AbortSignal): Promise<Uint8Array>;
+  readPage(pageId: number, signal?: AbortSignal, purpose?: GeometryPageReadPurpose): Promise<OegPackV7DecodedPage>;
+  readPages(pageIds: ArrayLike<number>, signal?: AbortSignal, purpose?: GeometryPageReadPurpose): Promise<readonly OegPackV7DecodedPage[]>;
+}
+
+/** Decoded header fields the runtime consumes (byte offsets as in OEGPACK 6; V7 tail in §3.9). */
+export interface OegPackHeaderV7 {
+  readonly formatMajor: 7;
+  readonly formatMinor: 0;
+  readonly pageShift: 18;
+  readonly pageBytes: 262144;
+  readonly flags: number;
+  readonly defaultCodec: number;
+  readonly assetCount: number;
+  readonly rootNodeIndexCount: number;
+  readonly hierarchyNodeCount: number;
+  readonly groupCount: number;
+  readonly pageCount: number;
+  readonly vertexFormatCount: number;
+  readonly bootstrapPageCount: number;
+  readonly assetDirectoryOffset: bigint;
+  readonly rootNodeIndexOffset: bigint;
+  readonly hierarchyOffset: bigint;
+  readonly groupDirectoryOffset: bigint;
+  readonly pageDirectoryOffset: bigint;
+  readonly vertexFormatOffset: bigint;
+  readonly bootstrapPageOffset: bigint;
+  readonly pageBlobOffset: bigint;
+  readonly fileBytes: bigint;
+  readonly recipeHash: string;
+  readonly packContentHash: string;
+  readonly productId: string;
+  readonly queryIndexOffset: bigint;
+  readonly queryIndexBytes: bigint;
+  readonly controlIndexOffset: bigint;
+  readonly controlIndexBytes: bigint;
+  readonly vegetationSectionOffset: bigint;
+  readonly vegetationSectionBytes: bigint;
+}
+
+/** Same shape as OegPackDecodedPageV5. */
+export interface OegPackV7DecodedPage {
+  readonly queryBytes?: ArrayBuffer;
+  readonly bytes: Uint8Array;
+  readonly integrity: "decoded-sha256" | "encoded-crc32";
+  readonly decodedPageHash128?: string;
+  readonly phaseMs?: { readonly block: number; readonly validate: number; readonly hash: number };
 }
 
 /** An imported pack, given either as an already opened pack or as a range source to open (§3.11). */
-export type OegPackV7ImportSource = OegPackV7 | RangeReadablePackV6;
+export type OegPackV7ImportSource = OegPackV7 | RangeReadablePack;
 
 export interface OegPackV7OpenOptions {
   readonly signal?: AbortSignal;
   /** Decode every block and check page / group summaries (CLI `validate` without --metadata-only). */
   readonly verifyPages?: boolean;
+  /** As OEGPACK 6: when false, readPage skips the decoded-page SHA-256 after CRC32 + structural checks. Defaults to true. */
+  readonly verifyPageSha256?: boolean;
   /**
    * §3.11 imported packs, in PackImport order. When given, every import is checked (hash, asset
    * count, import depth 1) and imported part ordinals are checked against the imported assets.
@@ -120,7 +188,7 @@ const fail = (message: string): never => {
   throw new OegPackV7Error(message);
 };
 
-export async function openOegPackV7(source: RangeReadablePackV6, options: OegPackV7OpenOptions = {}): Promise<OegPackV7> {
+export async function openOegPackV7(source: RangeReadablePack, options: OegPackV7OpenOptions = {}): Promise<OegPackV7> {
   const head = new Uint8Array(await source.read(0n, HEADER_BYTES, options.signal));
   if (head.byteLength !== HEADER_BYTES || !MAGIC.every((v, i) => head[i] === v)) fail("invalid OEGPACK magic");
   const hv = new DataView(head.buffer, head.byteOffset, head.byteLength);
@@ -574,7 +642,76 @@ export async function openOegPackV7(source: RangeReadablePackV6, options: OegPac
     }
     for (let g = asset.groupBegin; g < groupEnd; g++) if (!reached[g]) fail("bootstrap refine-DAG cut leaves an unreachable group hole");
   }
+  // ---- M2-1a runtime interface ----
+  const vertexFormats: VertexFormatRecordV5[] = [];
+  try {
+    for (let i = 0; i < formatCount; i++) vertexFormats.push(decodeVertexFormatV5(view, Number(u64(112)) + i * FORMAT_STRIDE));
+  } catch (error) {
+    throw new OegPackV7Error((error as Error).message);
+  }
+  Object.freeze(vertexFormats);
+  const hierarchyAt = Number(u64(88));
+  const hierarchy = Object.freeze(Array.from({ length: nodeCount }, (_, n) => decodeHierarchyNodeV4(view, hierarchyAt + n * HIERARCHY_STRIDE)));
+  const hierarchyBytes = metadata.slice(hierarchyAt, hierarchyAt + nodeCount * HIERARCHY_STRIDE);
+  const rootNodeIndices = Uint32Array.from(roots);
+  const queryIndex = metadata.slice(Number(queryOffset), Number(queryOffset + queryBytes));
+  const controlIndex = metadata.slice(Number(controlOffset), Number(controlOffset + controlBytes));
+  const hexOf = (a: number, b: number) => Array.from(metadata.subarray(a, b), (v) => v.toString(16).padStart(2, "0")).join("");
+  const header: OegPackHeaderV7 = Object.freeze({
+    formatMajor: 7, formatMinor: 0, pageShift: 18, pageBytes: 262144, flags: u32(32), defaultCodec: u32(36),
+    assetCount, rootNodeIndexCount: rootCount, hierarchyNodeCount: nodeCount, groupCount, pageCount,
+    vertexFormatCount: formatCount, bootstrapPageCount: bootstrapCount,
+    assetDirectoryOffset: u64(72), rootNodeIndexOffset: u64(80), hierarchyOffset: u64(88), groupDirectoryOffset: u64(96),
+    pageDirectoryOffset: u64(104), vertexFormatOffset: u64(112), bootstrapPageOffset: u64(120), pageBlobOffset, fileBytes,
+    recipeHash: hexOf(144, 176), packContentHash: hexOf(176, 208), productId: hexOf(224, 256),
+    queryIndexOffset: queryOffset, queryIndexBytes: queryBytes, controlIndexOffset: controlOffset, controlIndexBytes: controlBytes,
+    vegetationSectionOffset: vegOffset, vegetationSectionBytes: vegBytes
+  } as const);
+  const verifyPageSha256 = options.verifyPageSha256 !== false;
+  const checkPageId = (id: number) => {
+    if (!Number.isInteger(id) || id < 0 || id >= pageCount) throw new OegPackV7Error(`pageId ${id} is outside [0,${pageCount})`);
+  };
+  const decodePage = (id: number, encoded: Uint8Array, encodedQuery: Uint8Array | undefined) =>
+    decodeOegPackV7Page(id, encoded, encodedQuery, pages[id]!, groups, vertexFormats, verifyPageSha256);
+  const readPage = async (id: number, signal?: AbortSignal, purpose: GeometryPageReadPurpose = "query"): Promise<OegPackV7DecodedPage> => {
+    checkPageId(id);
+    const page = pages[id]!;
+    const withQuery = purpose === "query";
+    const encoded = new Uint8Array(await source.read(page.geometry.offset, page.geometry.encodedBytes + (withQuery ? page.query.encodedBytes : 0), signal));
+    return decodePage(id, encoded.subarray(0, page.geometry.encodedBytes), withQuery ? encoded.subarray(page.geometry.encodedBytes) : undefined);
+  };
+  const readPages = async (pageIds: ArrayLike<number>, signal?: AbortSignal, purpose: GeometryPageReadPurpose = "query"): Promise<readonly OegPackV7DecodedPage[]> => {
+    if (pageIds.length > 64) throw new RangeError("OEGPACK batch exceeds 64 complete G/Q pairs");
+    const ids = [...new Set(Array.from(pageIds))];
+    for (const id of ids) checkPageId(id);
+    ids.sort((a, b) => (pages[a]!.geometry.offset < pages[b]!.geometry.offset ? -1 : 1));
+    const withQuery = purpose === "query";
+    const blocks: { offset: bigint; bytes: number; ids: number[] }[] = [];
+    for (const id of ids) {
+      const page = pages[id]!, last = blocks.at(-1);
+      const end = withQuery ? page.query.offset + BigInt(page.query.encodedBytes) : page.geometry.offset + BigInt(page.geometry.encodedBytes);
+      if (last && page.geometry.offset <= last.offset + BigInt(last.bytes) + (withQuery ? COALESCED_MAX_GAP_BYTES : 0n) &&
+        end - last.offset <= BigInt(COALESCED_MAX_BLOCK_BYTES)) {
+        last.bytes = Number(end - last.offset);
+        last.ids.push(id);
+      } else blocks.push({ offset: page.geometry.offset, bytes: Number(end - page.geometry.offset), ids: [id] });
+    }
+    const result = new Map<number, OegPackV7DecodedPage>();
+    await loadAssetBatch(blocks, COALESCED_CONCURRENCY, signal ?? new AbortController().signal,
+      async (block, _index, batchSignal) => {
+        const bytes = new Uint8Array(await source.read(block.offset, block.bytes, batchSignal));
+        for (const id of block.ids) {
+          const page = pages[id]!, at = Number(page.geometry.offset - block.offset);
+          result.set(id, await decodePage(id, bytes.subarray(at, at + page.geometry.encodedBytes),
+            withQuery ? bytes.subarray(at + page.geometry.encodedBytes, at + page.geometry.encodedBytes + page.query.encodedBytes) : undefined));
+        }
+      });
+    return Object.freeze(Array.from(pageIds, (id) => result.get(id)!));
+  };
   return Object.freeze({
+    source, header, rootNodeIndices, hierarchy, hierarchyBytes, vertexFormats, queryIndex, controlIndex, meshSdf: null,
+    async readMeshSdfPage(): Promise<Uint8Array> { throw new OegPackV7Error("OEGPACK 7 pack has no mesh SDF section"); },
+    readPage, readPages,
     fileBytes, pageBlobOffset, firstFrameEnd, bootstrapPageCount: bootstrapPrefix,
     vegetationSectionOffset: vegOffset, vegetationSectionBytes: vegBytes,
     assets, groups, pages, bootstrapPageIds: bootstrap, metadata,
@@ -582,6 +719,63 @@ export async function openOegPackV7(source: RangeReadablePackV6, options: OegPac
   });
 }
 
+/**
+ * M2-1a runtime page decode (shape of decodeOegPackPageV5): block identity + codec, then the per-page
+ * structural checks the renderer relies on (group headers, meshlet counts / flags / ranges / local
+ * indices, V5 wide-position sizing). The exhaustive cook-time walk stays behind `verifyPages`.
+ */
+export async function decodeOegPackV7Page(
+  pageId: number, encoded: Uint8Array, encodedQuery: Uint8Array | undefined, page: OegPackV7Page,
+  groups: readonly OegPackV7Group[], formats: readonly VertexFormatRecordV5[], verifyPageSha256: boolean
+): Promise<OegPackV7DecodedPage> {
+  const t0 = performance.now();
+  let decoded: Uint8Array, query: Uint8Array | undefined;
+  try {
+    decoded = await decodeAssetBlock(page.geometry, encoded);
+    query = encodedQuery === undefined ? undefined : await decodeAssetBlock(page.query, encodedQuery);
+  } catch (error) {
+    throw new OegPackV7Error((error as Error).message);
+  }
+  const t1 = performance.now();
+  if (decoded.byteLength !== page.decodedBytes) fail(`page ${pageId} decoded size differs from its directory`);
+  const view = new DataView(decoded.buffer, decoded.byteOffset, decoded.byteLength);
+  for (let g = page.firstGroup; g < Math.min(groups.length, page.firstGroup + page.groupCount); g++) {
+    const directory = groups[g]!;
+    if ((directory.flags & GROUP_PART_PROXY) !== 0) fail(`group ${g}: PART_PROXY group inside a page range`);
+    if (directory.pageId !== pageId) fail(`group ${g} page mapping is invalid`);
+    const base = directory.offsetInDecodedPage;
+    if (base % 16 !== 0 || directory.payloadBytes < 64 || base + directory.payloadBytes > decoded.byteLength) fail(`group ${g} escapes its page`);
+    const gv = new DataView(decoded.buffer, decoded.byteOffset + base, directory.payloadBytes);
+    const header = decodeGroupHeaderV4(gv, 0);
+    if (header.payloadBytes !== directory.payloadBytes || header.meshletCount < 1 || header.meshletCount > 128 || header.vertexFormatId >= formats.length)
+      fail(`group ${g} header is invalid`);
+    if (![...header.boundsSphere, ...header.bboxMin, ...header.bboxMax, header.parentError].every(Number.isFinite)) fail(`group ${g} contains non-finite metadata`);
+    if (header.meshletHeaderOffset !== 64 || 64 + header.meshletCount * GEOMETRY_V5_MESHLET_HEADER_BYTES > header.triangleDataOffset ||
+      header.triangleDataOffset > header.vertexDataOffset || header.vertexDataOffset > header.payloadBytes) fail(`group ${g} section offsets are invalid`);
+    const format = formats[header.vertexFormatId]!;
+    for (let m = 0; m < header.meshletCount; m++) {
+      const meshlet = decodeMeshletHeaderV5(gv, 64 + m * GEOMETRY_V5_MESHLET_HEADER_BYTES);
+      if (meshlet.vertexCount < 1 || meshlet.vertexCount > 128 || meshlet.triangleCount < 1 || meshlet.triangleCount > 128) fail(`group ${g} meshlet ${m} count is invalid`);
+      if ((meshlet.flags & ~GEOMETRY_V5_MESHLET_KNOWN_FLAGS) !== 0) fail(`group ${g} meshlet ${m} flags are invalid`);
+      if (meshlet.refineGroupId !== INVALID && meshlet.refineGroupId >= groups.length) fail(`group ${g} meshlet ${m} refineGroupId is invalid`);
+      const wide = (meshlet.flags & GEOMETRY_V5_MESHLET_FLAGS.widePosition) !== 0;
+      const triangleEnd = meshlet.triangleByteOffset + meshlet.triangleCount * 3;
+      const vertexEnd = meshlet.vertexByteOffset + geometryMeshletVertexBytesV5(meshlet.vertexCount, format, wide);
+      if (meshlet.triangleByteOffset < header.triangleDataOffset || triangleEnd > header.vertexDataOffset ||
+        meshlet.vertexByteOffset < header.vertexDataOffset || vertexEnd > header.payloadBytes) fail(`group ${g} meshlet ${m} data range is invalid`);
+      for (let i = meshlet.triangleByteOffset; i < triangleEnd; i++) if (decoded[base + i]! >= meshlet.vertexCount) fail(`group ${g} meshlet ${m} has an invalid local index`);
+    }
+  }
+  const t2 = performance.now();
+  const decodedPageHash128 = verifyPageSha256 ? Array.from(await sha256(decoded), (v) => v.toString(16).padStart(2, "0")).join("") : undefined;
+  return {
+    bytes: decoded,
+    queryBytes: query ? (query.byteOffset === 0 && query.byteLength === query.buffer.byteLength ? query.buffer as ArrayBuffer : query.slice().buffer) : undefined,
+    decodedPageHash128,
+    integrity: verifyPageSha256 ? "decoded-sha256" : "encoded-crc32",
+    phaseMs: { block: t1 - t0, validate: t2 - t1, hash: performance.now() - t2 }
+  };
+}
 function isOpenedPack(source: OegPackV7ImportSource): source is OegPackV7 {
   return (source as OegPackV7).packContentHash instanceof Uint8Array && Array.isArray((source as OegPackV7).assets);
 }

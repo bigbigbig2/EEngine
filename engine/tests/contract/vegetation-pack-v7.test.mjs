@@ -9,6 +9,8 @@ import { NATIVE_TOOL_OUTPUTS, nativeToolPath } from "../../tools/native-tool-pat
 import { installGeometryZstdNodeHost } from "../helpers/geometry-zstd-node-host.mjs";
 import { MemoryRangeReadablePackV6 } from "../../.test-dist/assets/OegPackV6.js";
 import { openOegPackV7 } from "../../.test-dist/assets/OegPackV7.js";
+import * as V6Module from "../../.test-dist/assets/OegPackV6.js";
+import * as RangeModule from "../../.test-dist/assets/OegPackRange.js";
 import { ASSEMBLY_FLAGS, VEGETATION_INVALID_ID, decodeAssemblyRecord, encodeAssemblyRecord } from "../../.test-dist/assets/geometry-product/VegetationSections.js";
 
 installGeometryZstdNodeHost();
@@ -553,4 +555,89 @@ test("M2-0-5: native cooker keeps PartInstance transform bits (−0, subnormal) 
   assert.ok(found.length > 0, "no PartInstance records cooked");
   assert.ok(found.some((m) => m.every((b, k) => b === bits[k])),
     `no PartInstance transform matches bit-exactly; got ${JSON.stringify(found.map((m) => m.map(hex)))}`);
+});
+
+test("OEGPACK 7 runtime interface (M2-1a): header / hierarchy / formats / indices / readPage / readPages; damaged and out-of-range reads reject", async (t) => {
+  // Range sources moved to the neutral module; the V6 names are the same objects (runtime unchanged).
+  assert.equal(V6Module.MemoryRangeReadablePackV6, RangeModule.MemoryRangeReadablePack);
+  assert.equal(V6Module.HttpRangeReadablePackV6, RangeModule.HttpRangeReadablePack);
+  assert.equal(V6Module.OegPackV6Error, RangeModule.OegPackV6Error);
+  assert.equal(V6Module.rangeFetchPriority, RangeModule.rangeFetchPriority);
+  await assert.rejects(new RangeModule.MemoryRangeReadablePack(new Uint8Array(8)).read(4n, 8), (e) => e instanceof V6Module.OegPackV6Error && /outside pack bounds/u.test(e.message));
+  if (!existsSync(cooker)) return t.skip("原生 cooker 未构建（npm --prefix engine run build:native-cooker）");
+  const { speciesPath, cellPaths } = cook();
+  const species = new Uint8Array(readFileSync(speciesPath));
+  for (const [name, bytes, imports] of [["species", species, undefined], ["cell-0", new Uint8Array(readFileSync(cellPaths[0])), [memory(species)]]]) {
+    const pack = await openOegPackV7(memory(bytes), { verifyPages: true, imports });
+    const v = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+    const u32 = (at) => v.getUint32(at, true), u64 = (at) => v.getBigUint64(at, true);
+    const h = pack.header;
+    assert.equal(h.formatMajor, 7, name);
+    assert.equal(h.assetCount, pack.assets.length);
+    assert.equal(h.groupCount, pack.groups.length);
+    assert.equal(h.pageCount, pack.pages.length);
+    assert.equal(h.hierarchyNodeCount, u32(48));
+    assert.equal(h.fileBytes, BigInt(bytes.length));
+    assert.equal(h.packContentHash, hex(pack.packContentHash));
+    assert.equal(h.productId, hex(bytes.subarray(224, 256)));
+    assert.equal(h.vegetationSectionOffset, pack.vegetationSectionOffset);
+    // Hierarchy: decoded records and raw bytes both match the metadata table.
+    assert.equal(pack.hierarchy.length, u32(48));
+    const hierarchyAt = Number(u64(88));
+    assert.deepEqual(pack.hierarchyBytes, bytes.slice(hierarchyAt, hierarchyAt + u32(48) * 48));
+    pack.hierarchy.forEach((node, n) => assert.equal(node.packedNodeData, u32(hierarchyAt + n * 48 + 44)));
+    assert.equal(pack.rootNodeIndices.length, u32(44));
+    assert.equal(pack.vertexFormats.length, u32(60));
+    assert.deepEqual(pack.queryIndex, bytes.slice(Number(u64(208)), Number(u64(208) + u64(216))));
+    assert.deepEqual(pack.controlIndex, bytes.slice(Number(u64(256)), Number(u64(256) + u64(264))));
+    assert.equal(pack.meshSdf, null);
+    await assert.rejects(pack.readMeshSdfPage(0), /no mesh SDF section/u);
+    // readPage: decoded geometry has the directory size; query purpose carries the query page, render does not.
+    const single = [];
+    for (let p = 0; p < pack.pages.length; p++) {
+      const page = await pack.readPage(p);
+      assert.equal(page.bytes.byteLength, pack.pages[p].decodedBytes);
+      assert.equal(page.integrity, "decoded-sha256");
+      assert.equal(page.decodedPageHash128, hex(sha(page.bytes)));
+      assert.ok(page.queryBytes && page.queryBytes.byteLength === pack.pages[p].query.decodedBytes);
+      const render = await pack.readPage(p, undefined, "render");
+      assert.equal(render.queryBytes, undefined);
+      assert.deepEqual(render.bytes, page.bytes);
+      single.push(page);
+    }
+    // readPages: coalesced batch returns the same bytes in request order, duplicates included.
+    const ids = [...pack.pages.keys()].reverse();
+    if (ids.length) ids.push(ids[0]);
+    const batch = await pack.readPages(ids);
+    assert.equal(batch.length, ids.length);
+    batch.forEach((page, i) => {
+      assert.deepEqual(page.bytes, single[ids[i]].bytes);
+      assert.deepEqual(new Uint8Array(page.queryBytes), new Uint8Array(single[ids[i]].queryBytes));
+    });
+    // Out of range ids reject.
+    for (const bad of [-1, pack.pages.length, 1.5]) await assert.rejects(pack.readPage(bad), /outside/u, `${name} pageId ${bad}`);
+    await assert.rejects(pack.readPages([pack.pages.length]), /outside/u);
+    await assert.rejects(pack.readPages(Array.from({ length: 65 }, () => 0)), RangeError);
+    const fast = await openOegPackV7(memory(bytes), { imports, verifyPageSha256: false });
+    if (pack.pages.length) {
+      const p = await fast.readPage(0);
+      assert.equal(p.integrity, "encoded-crc32");
+      assert.equal(p.decodedPageHash128, undefined);
+    }
+    // Damaged page payload: metadata still opens, the page read rejects (block checksum / codec).
+    if (pack.pages.length) {
+      const damaged = bytes.slice();
+      const block = pack.pages[0].geometry;
+      damaged[Number(block.offset) + Math.floor(block.encodedBytes / 2)] ^= 0xff;
+      const opened = await openOegPackV7(memory(damaged), { imports });
+      await assert.rejects(opened.readPage(0), (e) => e?.name === "OegPackV7Error", `${name} damaged page`);
+      await assert.rejects(opened.readPages([0]), (e) => e?.name === "OegPackV7Error");
+      // Truncated source: reading past the end rejects.
+      const truncated = await openOegPackV7(memory(bytes), { imports });
+      const short = { read: (o, n, s) => (o + BigInt(n) > block.offset ? Promise.reject(new V6Module.OegPackV6Error("memory range is outside pack bounds")) : memory(bytes).read(o, n, s)) };
+      const cut = await openOegPackV7(short, { imports }).catch((e) => e);
+      if (!(cut instanceof Error)) await assert.rejects(cut.readPage(0), /outside pack bounds/u);
+      assert.ok(truncated.pages.length);
+    }
+  }
 });

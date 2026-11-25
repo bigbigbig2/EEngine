@@ -266,6 +266,7 @@ M0、M1（含切包与 D5 判定）已落地；运行时尚未接入 OEGPACK 7�
 | VSM 停在粗层而非分视图派生区（M2-0-9，用户授权代为决定） | VSM 不展开 `PART_REF` | 稳定优先：共享 `main.instances` 对 VSM 保持只读，不新增计数与显存；阴影细节损失在 clipmap 粗级本就不可见。影响：近景阴影用装配粗层轮廓 |
 | 派生容量缩小 oracle 暂不注册（M2-0-9，用户授权代为决定） | `engine/tests/oracle/vegetation-derived-overflow-gpu.mjs` 入库，契约测试只检查加载与断言清单，M2-5 运行时落地后再注册进 `tools/gpu-oracle/registry.mjs` | 运行时尚无 VegetationScene，提前注册会让 GPU 门禁必然失败。影响：M2-5 须注册并真跑 |
 | V4 cook golden 门禁形态（M2-0-6，用户授权代为决定） | 清单 `engine/tests/fixtures/v4-cook-golden/manifest.txt` 记 4 场景（cornell / dungeon / venicemask / sponza）918 个文件的 sha256，按相对路径码元排序、LF；门禁 `engine/tests/contract/v4-cook-golden.test.mjs` 只比对、列出增删改文件；更新须显式 `node tools/v4-cook-golden.mjs --twice --update`（先证两次 cook 一致再写）；4 场景并行 cook；cooker 或场景源缺失时跳过而非失败 | 稳定优先：逐字节比对不放宽，测试永不自动重写清单；并行使门禁约 45 s，落在 test:node 单文件 90 s 预算内。影响：任何改变 V4 输出的改动都须同时提交新清单并在提交信息说明；无原生 cooker 的环境不覆盖此门禁 |
+| M2-1 四段拆分（1a/1b/1c/1d，用户授权代为决定） | 1a：range 类搬到中立模块 `OegPackRange.ts`（V6 处 re-export）并给 `OegPackV7` 补齐与 `OegPackV6` 同形的运行时接口，运行时不切换；1b：ABI V5 / Web cooker 升级，V4 golden 改为 V5 golden；1c：切换前的其余增量；1d：单个提交内切换运行时并删除 V6/V4 读取 | 稳定优先：前三段只增不破坏现役路径，每段都能独立过检查；删除仍集中在一个提交，符合“删除边界”。影响：V4 golden 在 1b 改为 V5 golden；Zorah / Pine / 夹具在 1d 重 cook；`OegPackV6Error` 名称暂留到 1d |
 
 ## Cost Card
 
