@@ -90,10 +90,3 @@ export function base64Decode(e: string): ArrayBuffer {
   }
   return a.buffer;
 }
-
-const Base64Codec = {
-  encode: base64Encode,
-  decode: base64Decode,
-} as const;
-
-const ir = Base64Codec;

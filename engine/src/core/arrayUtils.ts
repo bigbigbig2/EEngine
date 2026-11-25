@@ -43,29 +43,3 @@ export function arrayRemoveFirst<T>(e: T[], t: T, n = 0, r = e.length): boolean 
   }
   return false;
 }
-
-function arrayHashFloats(e: ArrayLike<number>): number {
-  const t = e.length;
-  let n = t;
-  for (let r = 0; r < t; r++) {
-    n = (n << 5) - n + hashFloat(e[r]!);
-    n |= 0;
-  }
-  return n;
-}
-
-function isInstanceOf(e: unknown, t: unknown): boolean {
-  return t != null && typeof t === "object" && e instanceof (t as new (...args: never[]) => unknown);
-}
-
-function isInstanceOfCtor(e: unknown, t: unknown): boolean {
-  if (t == null) return false;
-  if (typeof t === "function") {
-    try {
-      return e instanceof (t as new (...args: never[]) => unknown);
-    } catch {
-      return false;
-    }
-  }
-  return isInstanceOf(e, t);
-}

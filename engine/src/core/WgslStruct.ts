@@ -173,10 +173,6 @@ function nextStructName(): string {
   return "Struct_" + structNameSeq++;
 }
 
-function resetStructNameSeq(n = 0): void {
-  structNameSeq = n;
-}
-
 export class StructType extends WebGPUType {
   #ee = "";
   fields: WgslStructField[] = [];

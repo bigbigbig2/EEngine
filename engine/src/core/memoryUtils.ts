@@ -36,47 +36,6 @@ export function copyArrayBufferRange(e: ArrayBuffer, t: number, n: ArrayBuffer, 
   i.set(a);
 }
 
-function copyTypedArrayContents(
-  e: ArrayLike<number> & {
-    length: number;
-    buffer?: ArrayBuffer;
-    byteOffset?: number;
-    byteLength?: number;
-    constructor?: unknown;
-  },
-  t: {
-    length: number;
-    set(src: ArrayLike<number>, offset?: number): void;
-    buffer?: ArrayBuffer;
-    byteOffset?: number;
-    constructor?: unknown;
-  },
-): void {
-  const n = t.length;
-  if (n >= e.length) {
-    t.set(e, 0);
-    return;
-  }
-  if (
-    e.constructor === t.constructor &&
-    e.buffer != null &&
-    t.buffer != null &&
-    e.byteOffset != null &&
-    t.byteOffset != null &&
-    e.byteLength != null
-  ) {
-    copyArrayBufferRange(
-      e.buffer,
-      e.byteOffset,
-      t.buffer,
-      t.byteOffset,
-      Math.min(e.byteLength, t.buffer.byteLength - t.byteOffset),
-    );
-    return;
-  }
-  copyArrayRange(e, 0, t as { [i: number]: number }, 0, n);
-}
-
 export function max3(e: number, t: number, n: number): number {
   let r = e;
   if (r < t) r = t;
@@ -134,10 +93,6 @@ export function nextPowerOfTwo(e: number): number {
   t |= t >> 16;
   t++;
   return t >>> 0;
-}
-
-function isPowerOfTwo(e: number): boolean {
-  return (e & (e - 1)) === 0;
 }
 
 export function equalsViaMethod(e: { equals?: (o: unknown) => boolean }, t: unknown): boolean {
