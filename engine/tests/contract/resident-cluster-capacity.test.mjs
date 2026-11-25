@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { ResidentClusterHeap } from "../../.test-dist/gpu/ResidentClusterHeap.js";
+import { RESIDENT_CLUSTER_WORDS } from "../../.test-dist/gpu/ResidentClusterAbi.js";
 import { GeometryProductBytePool } from "../../.test-dist/gpu/GeometryProductBytePool.js";
 import { geometryProductGpuBudgetEvidence, reserveGeometryProductMetadataBytes } from "../../.test-dist/gpu/GeometryProductGpuBudget.js";
 import { selectGeometryProductResidencyProfileV1 } from "../../.test-dist/gpu/GeometryProductResidencyProfile.js";
@@ -13,7 +14,7 @@ const device = () => ({
   createBuffer: (descriptor) => ({ ...descriptor, destroy() {} }),
   queue: { writeBuffer() {} }
 });
-const page = (count) => ({ rows: new Uint32Array(count * 20), topology: new Uint32Array(0) });
+const page = (count) => ({ rows: new Uint32Array(count * RESIDENT_CLUSTER_WORDS), topology: new Uint32Array(0) });
 
 test("resident descriptors negotiate independently of payload capacity and cannot exceed device limits", () => {
   const gpu = device();
