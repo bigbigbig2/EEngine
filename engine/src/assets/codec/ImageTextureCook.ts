@@ -21,7 +21,7 @@ export interface CanonicalImageMip {
   readonly rgba: Uint8Array;
 }
 
-export interface BcPageCookSpec {
+interface BcPageCookSpec {
   readonly width: number;
   readonly height: number;
   readonly mipCount: number;
@@ -35,7 +35,7 @@ export interface BcPageCookSpec {
   readonly inputs: readonly CanonicalImageMip[];
 }
 
-export interface BcPageCookOutput {
+interface BcPageCookOutput {
   readonly mip: number;
   readonly x: number;
   readonly y: number;
@@ -45,7 +45,7 @@ export interface BcPageCookOutput {
   readonly sha256: string;
 }
 
-export interface ImageTextureCookRequest {
+interface ImageTextureCookRequest {
   readonly semantic: Exclude<ImageTextureSemantic, "exact-r">;
   readonly quality: "high" | "extreme";
   readonly mode: "resident" | "virtual";
@@ -68,7 +68,7 @@ export interface ImageTextureCookRequest {
   readonly alphaScales?: readonly number[];
 }
 
-export interface ImageTextureCookSink {
+interface ImageTextureCookSink {
   readonly imageCodec?: "avif" | "png";
   /** Offline-only independent encodes. Item order and the recipe are unchanged. */
   readonly encodeConcurrency?: number;

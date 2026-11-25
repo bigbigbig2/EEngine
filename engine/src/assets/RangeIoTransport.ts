@@ -19,9 +19,9 @@
 // stage() keeps the payload in the IO Worker for decode Workers connected with
 // connect() (RangeIoStaging.ts); the calling thread receives only a receipt.
 
-export type RangeIoCacheMode = "none" | "opfs";
+type RangeIoCacheMode = "none" | "opfs";
 
-export interface RangeIoTransportOptions {
+interface RangeIoTransportOptions {
   /** IO Workers; default 2. */
   readonly workers?: number;
   /** "opfs" keeps exact ranges in origin-private storage across sessions. */
@@ -33,7 +33,7 @@ export interface RangeIoTransportOptions {
   readonly createWorker?: () => Worker;
 }
 
-export interface RangeIoCacheStats {
+interface RangeIoCacheStats {
   readonly hits: number;
   readonly hitBytes: number;
   readonly writes: number;
@@ -59,7 +59,7 @@ export interface RangeIoClientLink {
   close(): void;
 }
 
-export interface RangeIoEvidence {
+interface RangeIoEvidence {
   readonly workers: number;
   readonly cache: RangeIoCacheMode;
   readonly requests: number;

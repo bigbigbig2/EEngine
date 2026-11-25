@@ -7,7 +7,7 @@ export const WEB_COOK_TRANSFER_BYTES = WEB_COOK_PAGE_BYTES + 524288;
 
 export type WebCookRuntimeProfile = "portable-single" | "portable-pool" | "isolated-pthreads";
 
-export interface WebCookSessionHeader {
+interface WebCookSessionHeader {
   readonly protocolVersion: typeof WEB_COOK_PROTOCOL_VERSION;
   readonly sessionId: string;
   readonly sessionGeneration: number;
@@ -139,7 +139,7 @@ export type WebCookEvent =
       readonly reason?: string;
     });
 
-export interface WebCookSessionEvidence {
+interface WebCookSessionEvidence {
   readonly sessionGeneration: number;
   readonly state: "created" | "open" | "cancelled" | "failed" | "disposed";
   readonly queuedEvents: number;

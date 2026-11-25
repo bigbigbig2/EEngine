@@ -15,7 +15,7 @@ export interface CoalescedRangeReader {
   readonly evidence: CoalescedRangeReaderEvidence;
 }
 
-export interface CoalescedRangeReaderEvidence {
+interface CoalescedRangeReaderEvidence {
   readonly requestedRanges: number;
   readonly blocks: number;
   readonly fetchedBytes: number;

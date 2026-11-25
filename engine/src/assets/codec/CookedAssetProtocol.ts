@@ -39,7 +39,7 @@ export interface CookedGeometryRegistration {
 
 /** Binary immutable descriptor columns cross the UI/Worker boundary once.
  * Large expanded page/group object directories stay off that boundary. */
-export type CookedGeometryWorkerRegistration = Omit<
+type CookedGeometryWorkerRegistration = Omit<
   CookedGeometryRegistration,
   "pages" | "groups" | "formats"
 > & {
@@ -109,7 +109,7 @@ export interface CookedGeometryBatchResult {
   readonly results: readonly CookedAssetResult[];
 }
 
-export interface CookedPreparedPage {
+interface CookedPreparedPage {
   readonly pageId: number;
   readonly bytes: ArrayBuffer;
   readonly queryBytes?: ArrayBuffer;

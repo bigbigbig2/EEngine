@@ -9,11 +9,11 @@ import {
 } from "../geometry-product/WebGeometryPageSpillStoreV1.js";
 import { cleanupOrphanedSpatialShardScratchV1 } from "./SpatialShardPlanner.js";
 
-export interface WebCookWorkerModuleFactory {
+interface WebCookWorkerModuleFactory {
   (): EmscriptenWebGeometryCookerModuleV1 | Promise<EmscriptenWebGeometryCookerModuleV1>;
 }
 
-export interface WebCookWorkerEntryOptions {
+interface WebCookWorkerEntryOptions {
   readonly port: WebCookWorkerHostPort;
   readonly moduleFactory: WebCookWorkerModuleFactory;
   readonly source?: GlbRangeSourceOptions;

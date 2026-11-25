@@ -12,7 +12,7 @@ import {
 import { assertGeometryProductDescriptorV1, type GeometryProductDescriptorV1 } from "./GeometryProductV1.js";
 import { GPU_FRAME_INSTANCE_STRIDE } from "../../gpu/GpuFrameInstanceAbi.js";
 
-export interface GeometryProductAssetWorkload {
+interface GeometryProductAssetWorkload {
   readonly maxDepth: number;
   readonly maxFrontier: number;
   readonly visibleGroups: number;
@@ -25,7 +25,7 @@ export interface GeometryProductWorkload {
   readonly groupMeshletCounts: Uint16Array;
 }
 
-export interface GeometryProductSceneWorkload {
+interface GeometryProductSceneWorkload {
   readonly hierarchyMaxDepth: number;
   readonly hierarchyTraversalCapacity: number;
   readonly hierarchyVisibleClusterCapacity: number;

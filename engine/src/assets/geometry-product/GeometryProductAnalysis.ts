@@ -42,7 +42,7 @@ export interface GeometryAnalysisTask {
   readonly task: number;
   readonly descriptor: GeometryProductDescriptorV1;
 }
-export interface GeometryAnalysisData {
+interface GeometryAnalysisData {
   readonly binary: Uint8Array<ArrayBuffer>;
   readonly query: Omit<GeometryQueryIndex, "bytes" | "view">;
   readonly control: Omit<GeometryControlIndex, "bytes" | "view">;

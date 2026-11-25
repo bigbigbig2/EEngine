@@ -6,7 +6,7 @@ import { CookedAssetCredit } from "./codec/CookedAssetCredit.js";
 import { AssetRangeScheduler, type AssetRangeRead } from "./AssetRangeScheduler.js";
 
 import { ReleaseLocatorPage, type ReleaseLocator } from "./ReleaseLocator.js";
-export type ReleaseBlobLocation = ReleaseLocator;
+type ReleaseBlobLocation = ReleaseLocator;
 /** Opt-in cold IO diagnostics. No frame callbacks or retained production log.
  * Caller owns bounded storage and must not throw; events describe authenticated
  * completed reads, not GPU residency. */
@@ -31,7 +31,7 @@ export interface AssetAccessEvent {
 export type AssetAccessObserver = (event: AssetAccessEvent) => void;
 type AccessContext = Pick<AssetAccessEvent, "cell">;
 const RELEASE_ENCODED_BYTES = 64 * 1024 ** 2;
-export interface ReleaseRoot {
+interface ReleaseRoot {
   readonly schema: "eengine-asset-release-v2";
   readonly profile: "exact-soa4-query4-image5-scene1";
   readonly releaseId: string;

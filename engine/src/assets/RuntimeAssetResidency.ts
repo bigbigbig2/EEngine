@@ -4,7 +4,7 @@ import type {
   RuntimeAssetVariantV2,
 } from "./RuntimeAssetManifestV2.js";
 
-export type RuntimeAssetRequestState = "unrequested" | "requested" | "resident" | "retiring";
+type RuntimeAssetRequestState = "unrequested" | "requested" | "resident" | "retiring";
 
 export interface RuntimeAssetResidentRange {
   readonly assetId: string;
@@ -19,24 +19,24 @@ export interface RuntimeAssetResidentRange {
   readonly state: RuntimeAssetRequestState;
 }
 
-export interface RuntimeAssetResidencyBudget {
+interface RuntimeAssetResidencyBudget {
   readonly maxUploadBytes: number;
   readonly maxResidentBytes: number;
 }
 
-export interface RuntimeAssetResidencyBudgetRequest {
+interface RuntimeAssetResidencyBudgetRequest {
   readonly assetId: string;
   readonly chunkIds: readonly string[];
   readonly uploadBytes: number;
   readonly residentBytes: number;
 }
 
-export interface RuntimeAssetResidencyBudgetHooks {
+interface RuntimeAssetResidencyBudgetHooks {
   reserve(request: RuntimeAssetResidencyBudgetRequest): boolean;
   release(request: RuntimeAssetResidencyBudgetRequest): void;
 }
 
-export interface RuntimeAssetResidencyEvidence {
+interface RuntimeAssetResidencyEvidence {
   readonly schemaVersion: 1;
   readonly assetId: string;
   readonly variantId: string;
@@ -66,7 +66,7 @@ export interface RuntimeAssetResidencyReservation {
   readonly residentBytes: number;
 }
 
-export interface RuntimeAssetPhysicalRange {
+interface RuntimeAssetPhysicalRange {
   readonly resourceId?: string;
   readonly byteOffset: number;
   readonly byteLength: number;

@@ -24,12 +24,12 @@ import {
 import type { GlbPrimitiveRangeReader } from "./gltf/GlbPrimitiveCanonicalizer.js";
 
 export const WEB_SPATIAL_SHARD_PARTITION_VERSION = "morton-radix-prefix-v1";
-export const WEB_SPATIAL_SHARD_MIN_TRIANGLES = 256 * 1024;
-export const WEB_SPATIAL_SHARD_MAX_TRIANGLES = 2 * 1024 * 1024;
+const WEB_SPATIAL_SHARD_MIN_TRIANGLES = 256 * 1024;
+const WEB_SPATIAL_SHARD_MAX_TRIANGLES = 2 * 1024 * 1024;
 const DEFAULT_BUCKET_BITS = 12;
 const SCAN_TRIANGLES = 64 * 1024;
 
-export interface GlbSpatialShardOptionsV1 {
+interface GlbSpatialShardOptionsV1 {
   readonly maxSourceWindowBytes: number;
   readonly maxCanonicalWindowBytes: number;
   readonly sourceIdentityHash: Uint8Array;
@@ -41,7 +41,7 @@ export interface GlbSpatialShardOptionsV1 {
   readonly maximumVerticesPerShard?: number;
 }
 
-export interface GlbSpatialShardPlanV1 {
+interface GlbSpatialShardPlanV1 {
   readonly schemaVersion: 1;
   readonly partitionVersion: typeof WEB_SPATIAL_SHARD_PARTITION_VERSION;
   readonly shardIndex: number;
@@ -92,7 +92,7 @@ export interface GlbSpatialShardMaterializationV1 {
   dispose(): Promise<void>;
 }
 
-export interface SpatialShardExternalScratchV1 {
+interface SpatialShardExternalScratchV1 {
   write(bytes: Uint8Array, at: number): void;
   read(bytes: Uint8Array, at: number): void;
   flush(): void;
@@ -107,7 +107,7 @@ interface SpatialSyncAccessHandle {
   close(): void;
 }
 
-export interface MortonPartitionIntervalV1 {
+interface MortonPartitionIntervalV1 {
   readonly triangleOrderOffset: number;
   readonly triangleCount: number;
   readonly firstBucket: number;

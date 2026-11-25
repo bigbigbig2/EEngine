@@ -105,17 +105,17 @@ export function resolveWebCookRuntimeProfile(
 }
 
 /** Versioned browser-first cooker module built from the pinned Nyx sources. */
-export const DEFAULT_WEB_GEOMETRY_COOKER_MODULE_URL = defaultWebGeometryCookerModuleUrl();
-export const DEFAULT_WEB_GEOMETRY_COOKER_WASM_URL = new URL(
+const DEFAULT_WEB_GEOMETRY_COOKER_MODULE_URL = defaultWebGeometryCookerModuleUrl();
+const DEFAULT_WEB_GEOMETRY_COOKER_WASM_URL = new URL(
   "./wasm/vendor/eengine-web-geometry-cooker.wasm",
   import.meta.url,
 );
 /** Cross-origin-isolated pthread specialization of the same cooker ABI. */
-export const DEFAULT_WEB_GEOMETRY_COOKER_THREADS_MODULE_URL = new URL(
+const DEFAULT_WEB_GEOMETRY_COOKER_THREADS_MODULE_URL = new URL(
   "./wasm/vendor/threads/eengine-web-geometry-cooker.mjs",
   import.meta.url,
 );
-export const DEFAULT_WEB_GEOMETRY_COOKER_THREADS_WASM_URL = new URL(
+const DEFAULT_WEB_GEOMETRY_COOKER_THREADS_WASM_URL = new URL(
   "./wasm/vendor/threads/eengine-web-geometry-cooker.wasm",
   import.meta.url,
 );

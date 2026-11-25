@@ -12,7 +12,7 @@ import {
   type GeometryPageProductV1
 } from "./GeometryProductV1.js";
 
-export interface OegPackPreparedReader {
+interface OegPackPreparedReader {
   readPages(
     pageIds: ArrayLike<number>,
     signal?: AbortSignal,
@@ -22,7 +22,7 @@ export interface OegPackPreparedReader {
   release(): void;
 }
 
-export interface OegPackPreparation {
+interface OegPackPreparation {
   open(): OegPackPreparedReader;
   release(): void;
 }

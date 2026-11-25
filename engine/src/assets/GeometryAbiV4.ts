@@ -5,7 +5,7 @@ export const OEGPACK_V4_PAGE_SHIFT = 18;
 export const OEGPACK_V4_PAGE_BYTES = 1 << OEGPACK_V4_PAGE_SHIFT;
 export const OEGPACK_V4_HIERARCHY_STRIDE = 48;
 export const OEGPACK_V4_GROUP_DIRECTORY_STRIDE = 16;
-export const OEGPACK_V4_PAGE_DIRECTORY_STRIDE = 64;
+const OEGPACK_V4_PAGE_DIRECTORY_STRIDE = 64;
 export const OEGPACK_V4_ASSET_STRIDE = 128;
 export const OEGPACK_V4_VERTEX_FORMAT_STRIDE = 16;
 export const OEGPACK_V4_GROUP_HEADER_BYTES = 64;
@@ -144,7 +144,7 @@ export function decodeVertexFormatV4(view: DataView, at: number): VertexFormatRe
   return format;
 }
 
-export interface GroupHeaderV4 {
+interface GroupHeaderV4 {
   readonly boundsSphere: readonly [number, number, number, number];
   readonly bboxMin: readonly [number, number, number];
   readonly bboxMax: readonly [number, number, number];
@@ -158,7 +158,7 @@ export interface GroupHeaderV4 {
   readonly payloadBytes: number;
 }
 
-export interface MeshletHeaderV4 {
+interface MeshletHeaderV4 {
   readonly vertexCount: number;
   readonly triangleCount: number;
   readonly vertexByteOffset: number;

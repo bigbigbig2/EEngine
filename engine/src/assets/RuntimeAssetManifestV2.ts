@@ -8,10 +8,10 @@ import {
   type RuntimeAssetValidationIssue,
 } from "./RuntimeAssetPackage.js";
 
-export const RUNTIME_ASSET_MANIFEST_V2_SCHEMA_VERSION = 2;
-export const RUNTIME_ASSET_MANIFEST_V2_SECTION = 0x100;
+const RUNTIME_ASSET_MANIFEST_V2_SCHEMA_VERSION = 2;
+const RUNTIME_ASSET_MANIFEST_V2_SECTION = 0x100;
 
-export interface RuntimeAssetSourceProvenanceV2 {
+interface RuntimeAssetSourceProvenanceV2 {
   readonly uri: string;
   readonly contentHash: string;
 }
@@ -45,7 +45,7 @@ export interface RuntimeAssetVariantV2 {
   readonly chunkIds: readonly string[];
 }
 
-export interface RuntimeAssetLimitRequirementV2 {
+interface RuntimeAssetLimitRequirementV2 {
   readonly name: string;
   readonly min: number;
 }
@@ -78,7 +78,7 @@ export interface RuntimeAssetChunkInputV2 {
   readonly data: ArrayBuffer | ArrayBufferView;
 }
 
-export interface RuntimeAssetPackageWriteInputV2 {
+interface RuntimeAssetPackageWriteInputV2 {
   readonly manifest: Omit<RuntimeAssetManifestV2, "schemaVersion" | "chunks">;
   readonly chunks: readonly RuntimeAssetChunkInputV2[];
 }
@@ -90,12 +90,12 @@ export interface RuntimeAssetPackageV2 {
   readonly metadataBytes: Uint8Array;
 }
 
-export interface RuntimeAssetPackageV2OpenOptions {
+interface RuntimeAssetPackageV2OpenOptions {
   /** When false, skips full-chunk SHA-256 recomputation while validating all layout/manifest contracts. Defaults to true. */
   readonly verifyHashes?: boolean;
 }
 
-export class RuntimeAssetManifestV2Error extends Error {
+class RuntimeAssetManifestV2Error extends Error {
   readonly issues: readonly RuntimeAssetValidationIssue[];
 
   constructor(issues: readonly RuntimeAssetValidationIssue[]) {
@@ -310,7 +310,7 @@ export async function openRuntimeAssetPackageV2(
   });
 }
 
-export function selectRuntimeAssetVariantV2(
+function selectRuntimeAssetVariantV2(
   manifest: RuntimeAssetManifestV2,
   availableFeatures: ReadonlySet<string>,
   preferredProfiles: readonly string[] = [],

@@ -22,7 +22,7 @@ export interface ProductWorkBudgetV1 {
   readonly maxDomains: number;
 }
 
-export interface ProductWorkEstimateV1 {
+interface ProductWorkEstimateV1 {
   readonly sourceBytes: number;
   readonly canonicalBytes: number;
   readonly triangleCount: number;

@@ -212,7 +212,7 @@ export async function cookSceneGeometryProductV1(
  * an asset without an instance takes 1. The mesh SDF brixel of an asset is 0.1 m
  * divided by this, so no placement is coarser than 0.1 m (design 4.1).
  */
-export function sceneGeometryMaxInstanceScalesV1(canonicalization: SceneGeometryCanonicalizationV1): number[] {
+function sceneGeometryMaxInstanceScalesV1(canonicalization: SceneGeometryCanonicalizationV1): number[] {
   const scales = new Array<number>(canonicalization.domains.length).fill(0);
   for (const instance of canonicalization.instances) {
     const m = instance.transform;

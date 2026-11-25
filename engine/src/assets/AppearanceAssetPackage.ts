@@ -13,8 +13,8 @@ import {
 } from "../material/AppearanceNormalFilter.js";
 import type { AppearanceFieldIdentity } from "../material/AppearanceFieldIdentity.js";
 
-export const APPEARANCE_ASSET_SCHEMA_VERSION = 3;
-export const APPEARANCE_COOKER_VERSION = "typed-half-fields-v3";
+const APPEARANCE_ASSET_SCHEMA_VERSION = 3;
+const APPEARANCE_COOKER_VERSION = "typed-half-fields-v3";
 const METADATA = "appearance-metadata",
   PROFILE = "portable-half-fields";
 
@@ -23,7 +23,7 @@ export interface AppearanceAssetSource {
   readonly contentHash: string;
   readonly dependencies: readonly RuntimeAssetDependencyV2[];
 }
-export interface AppearanceAssetMip {
+interface AppearanceAssetMip {
   readonly width: number;
   readonly height: number;
   readonly chunkId: string;

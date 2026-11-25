@@ -48,7 +48,7 @@ export type ImageTextureResult = Omit<ImageTextureTask, "baseUrl" | "item" | "pl
 
 const liveLeases = new WeakSet<ImageTextureLease>();
 const importedResults = new WeakSet<object>();
-export type ImageTextureLeaseDirectory = Pick<
+type ImageTextureLeaseDirectory = Pick<
   ImageTextureDirectory,
   "planes" | "mipCount" | "recipe" | "sourceRevision"
 >;
@@ -67,7 +67,7 @@ export function registerImageDirectorySnapshot(
   directoryOrigins.set(snapshot, source);
 }
 
-export function imageLeaseSource(lease: ImageTextureLease): ImageTextureDirectory {
+function imageLeaseSource(lease: ImageTextureLease): ImageTextureDirectory {
   assertImageTextureLease(lease);
   const source = directoryOrigins.get(lease.directory);
   if (!source) {

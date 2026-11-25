@@ -6,9 +6,9 @@
  * validator separately requires canonical offsets and zero padding.
  */
 
-export const RUNTIME_ASSET_FORMAT_VERSION = 1;
+const RUNTIME_ASSET_FORMAT_VERSION = 1;
 export const RUNTIME_ASSET_FORMAT_VERSION_V2 = 2;
-export const RUNTIME_ASSET_PACKAGE_SCHEMA_HASH = 0x76f894fa;
+const RUNTIME_ASSET_PACKAGE_SCHEMA_HASH = 0x76f894fa;
 export const RUNTIME_ASSET_HEADER_SIZE = 96;
 export const RUNTIME_ASSET_DIRECTORY_ENTRY_SIZE = 48;
 
@@ -23,7 +23,7 @@ const CONTENT_HASH_BYTES = 32;
 const HEADER_RESERVED_OFFSET = CONTENT_HASH_OFFSET + CONTENT_HASH_BYTES;
 const PACKAGE_MAGIC = new Uint8Array([0x4f, 0x45, 0x4e, 0x47, 0x49, 0x4e, 0x45, 0x00]);
 
-export type RuntimeAssetValidationSeverity = "warning" | "error";
+type RuntimeAssetValidationSeverity = "warning" | "error";
 
 export interface RuntimeAssetValidationIssue {
   readonly severity: RuntimeAssetValidationSeverity;
@@ -32,12 +32,12 @@ export interface RuntimeAssetValidationIssue {
   readonly sectionType?: number;
 }
 
-export interface RuntimeAssetValidationReport {
+interface RuntimeAssetValidationReport {
   readonly valid: boolean;
   readonly issues: readonly RuntimeAssetValidationIssue[];
 }
 
-export interface RuntimeAssetManifest {
+interface RuntimeAssetManifest {
   readonly formatVersion: number;
   readonly schemaHash: number;
   readonly flags: number;
@@ -69,14 +69,14 @@ export interface RuntimeAssetPackage {
   validate(): RuntimeAssetValidationReport;
 }
 
-export interface RuntimeAssetPackageOpenOptions {
+interface RuntimeAssetPackageOpenOptions {
   /** Every required section type understood by the calling consumer. */
   readonly supportedSectionTypes: ReadonlySet<number>;
   /** When false, skips full-section SHA-256 and package contentHash recomputation. Defaults to true. */
   readonly verifyHashes?: boolean;
 }
 
-export interface RuntimeAssetSectionInput {
+interface RuntimeAssetSectionInput {
   readonly type: number;
   readonly required?: boolean;
   readonly data: ArrayBuffer | ArrayBufferView;
@@ -86,14 +86,14 @@ export interface RuntimeAssetSectionInput {
   readonly compression?: number;
 }
 
-export interface RuntimeAssetPackageWriteInput {
+interface RuntimeAssetPackageWriteInput {
   /** Defaults to the legacy v1 envelope; V2 semantic packages opt in explicitly. */
   readonly formatVersion?: 1 | 2;
   readonly flags?: number;
   readonly sections: readonly RuntimeAssetSectionInput[];
 }
 
-export class RuntimeAssetPackageError extends Error {
+class RuntimeAssetPackageError extends Error {
   readonly report: RuntimeAssetValidationReport;
 
   constructor(report: RuntimeAssetValidationReport) {
@@ -228,7 +228,7 @@ export async function writeRuntimeAssetPackage(input: RuntimeAssetPackageWriteIn
   return output;
 }
 
-export async function validateRuntimeAssetPackage(
+async function validateRuntimeAssetPackage(
   bytes: ArrayBuffer,
   options: RuntimeAssetPackageOpenOptions,
 ): Promise<RuntimeAssetValidationReport> {

@@ -39,14 +39,14 @@ export type WebCookSceneSourceOptions = VirtualGeometrySceneSourceOptionsV1 & {
   /** Optional diagnostic timing for this Product's material mapping. */
   readonly onMappingTiming?: (timing: WebCookSceneMappingTiming) => void;
 };
-export interface WebCookSceneMappingTiming {
+interface WebCookSceneMappingTiming {
   readonly textureCacheHits: number;
   readonly textureCacheMisses: number;
   readonly imageReadMs: number;
   readonly imageDecodeMs: number;
 }
 export type WebCookSceneSourceResult = VirtualGeometrySceneSourceResultV1;
-export type WebCookImageReader = (
+type WebCookImageReader = (
   imageIndex: number,
   signal?: AbortSignal
 ) => Promise<{ readonly bytes: ArrayBuffer; readonly mimeType?: string }>;

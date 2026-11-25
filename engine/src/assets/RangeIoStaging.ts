@@ -13,14 +13,14 @@
 // therefore parked until the open arrives; a claim for an opened id that is no
 // longer present was released and fails as aborted.
 
-export interface RangeClaimRequest {
+interface RangeClaimRequest {
   readonly claim: number;
   readonly id: number;
   readonly at: number;
   readonly bytes: number;
 }
 
-export interface RangeClaimReply {
+interface RangeClaimReply {
   readonly claim: number;
   readonly ok: boolean;
   readonly buffer?: ArrayBuffer;

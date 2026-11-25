@@ -23,7 +23,7 @@ export interface GeometryMeshSdfSourceV1 {
 }
 
 /** Bricks of one page that belong to [first, first + count) of the section brick order. */
-export function meshSdfBrickRangePagesV1(first: number, count: number): readonly number[] {
+function meshSdfBrickRangePagesV1(first: number, count: number): readonly number[] {
   if (count <= 0) return [];
   const begin = Math.floor(first / MESH_SDF_BRICKS_PER_PAGE_V1);
   const end = Math.floor((first + count - 1) / MESH_SDF_BRICKS_PER_PAGE_V1);
@@ -101,7 +101,7 @@ export function meshSdfSourceFromBlobsV1(
 }
 
 /** Pages already decoded and authenticated by an earlier source (a materialized copy). */
-export function meshSdfSourceFromDecodedPagesV1(
+function meshSdfSourceFromDecodedPagesV1(
   section: MeshSdfSectionV1,
   pages: readonly Uint8Array[]
 ): GeometryMeshSdfSourceV1 {

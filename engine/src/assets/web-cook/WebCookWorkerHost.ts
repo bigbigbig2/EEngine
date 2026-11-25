@@ -15,7 +15,7 @@ export interface WebCookWorkerHostPort {
   removeEventListener(type: "message", listener: (event: MessageEvent<unknown>) => void): void;
 }
 
-export interface WebCookWorkerHostOptions {
+interface WebCookWorkerHostOptions {
   /** Drains worker-owned artifact cleanup before graceful disposal acknowledgement. */
   readonly disposeArtifacts?: () => Promise<Readonly<Record<string, number>>>;
   readonly port: WebCookWorkerHostPort;
@@ -267,7 +267,7 @@ export class WebCookWorkerHost {
   }
 }
 
-export function installWebCookWorkerHost(options: WebCookWorkerHostOptions): WebCookWorkerHost {
+function installWebCookWorkerHost(options: WebCookWorkerHostOptions): WebCookWorkerHost {
   return new WebCookWorkerHost(options);
 }
 

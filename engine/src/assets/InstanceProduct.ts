@@ -4,7 +4,7 @@ import { validatePlacementMatrix, validatePlacementFlags } from "../scene/Render
 
 const HEADER = 128;
 const DEFAULTS = [[0], [0, 0, 0], [0, 0, 0, 1], [1, 1, 1], [7]];
-export interface InstanceProductInput {
+interface InstanceProductInput {
   readonly ids: Uint32Array;
   readonly matrices: Float32Array;
   readonly flags: Uint32Array;

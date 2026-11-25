@@ -62,11 +62,11 @@ export const WEB_GEOMETRY_RUNTIME_PRODUCER_VERSION =
  */
 export const WEB_GEOMETRY_RUNTIME_PLAN_PRODUCER_VERSION =
   "eengine-web-geometry-cooker-abi12-clod-contour-attrs-area-plan-query4";
-export const WEB_COOK_DEFAULT_MAX_TRIANGLES_PER_PRODUCT = 128 * 1024;
-export const WEB_COOK_DEFAULT_MAX_VERTICES_PER_PRODUCT = 512 * 1024;
-export const WEB_COOK_DEFAULT_MAX_DOMAINS_PER_PRODUCT = 64;
+const WEB_COOK_DEFAULT_MAX_TRIANGLES_PER_PRODUCT = 128 * 1024;
+const WEB_COOK_DEFAULT_MAX_VERTICES_PER_PRODUCT = 512 * 1024;
+const WEB_COOK_DEFAULT_MAX_DOMAINS_PER_PRODUCT = 64;
 
-export interface WebGeometryRuntimeCookerOptions {
+interface WebGeometryRuntimeCookerOptions {
   readonly recipe?: Partial<GeometryCookRecipeV4>;
   readonly maxCanonicalInputBytes: number;
   readonly maxSourceWindowBytes?: number;
@@ -95,7 +95,7 @@ export interface WebGeometryRuntimeCookerOptions {
   readonly meshSdfAssetsPerStep?: number;
 }
 
-export interface WebGeometryRuntimeCookerEvidence {
+interface WebGeometryRuntimeCookerEvidence {
   readonly [key: string]: number;
   readonly maxSourceWindowBytes: number;
   readonly maxCanonicalWindowBytes: number;

@@ -6,7 +6,7 @@ export interface GeometryAppearanceProfile {
   readonly uvWeights: readonly [number, number, number, number];
 }
 
-export interface GeometryAppearanceTextureSlot {
+interface GeometryAppearanceTextureSlot {
   readonly texCoord: number;
   readonly scale: readonly [number, number];
 }

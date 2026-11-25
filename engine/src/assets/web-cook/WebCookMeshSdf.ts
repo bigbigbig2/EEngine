@@ -33,7 +33,7 @@ import type {
 import { webCookMaterialSnapshotV1 } from "./WebCookSceneSource.js";
 
 /** Decoded RGBA8 of one GLB image, row 0 at v = 0. */
-export interface WebCookDecodedImageV1 {
+interface WebCookDecodedImageV1 {
   readonly width: number;
   readonly height: number;
   readonly rgba: Uint8Array;
@@ -54,7 +54,7 @@ export type WebCookMaskCoverageV1 =
     }
   | { readonly reducible: false; readonly reason: string };
 
-export interface WebCookMeshSdfOptionsV1 {
+interface WebCookMeshSdfOptionsV1 {
   /** Decodes coverage images; absent keeps every MASK material excluded ("no image decoder"). */
   readonly decodeImage?: WebCookCoverageImageDecoderV1;
   /** pthread profile only; portable-single always runs serially. */

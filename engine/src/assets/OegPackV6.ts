@@ -158,7 +158,7 @@ export class HttpRangeReadablePackV6 implements RangeReadablePackV6 {
   }
 }
 
-export interface OegPackHeaderV5 {
+interface OegPackHeaderV5 {
   readonly formatMajor: 6;
   readonly productId: string;
   readonly formatMinor: 0;
@@ -193,7 +193,7 @@ export interface OegPackHeaderV5 {
   readonly sdfSectionBytes: bigint;
 }
 
-export interface OegPackOpenOptionsV5 {
+interface OegPackOpenOptionsV5 {
   readonly signal?: AbortSignal;
   /**
    * When false, skips redundant whole-page SHA-256 digest computation after

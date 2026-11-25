@@ -1,6 +1,6 @@
 /** Cold release metadata only. IDs and extents are independent of Product identity.
  * Fixed records avoid repeating a shard URI/object extent in every JSON row. */
-export const releaseKinds = [
+const releaseKinds = [
   "scene",
   "cell",
   "cell-directory",
