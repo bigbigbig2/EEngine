@@ -79,6 +79,12 @@ export interface OegPackV7Group {
 }
 
 export interface OegPackV7Page {
+  /** Page directory bytes 0..16 (same as OEGPACK 6); compressed* mirror the geometry block. */
+  readonly decodedContentHash128: string;
+  readonly compressedFileOffset: bigint;
+  readonly compressedBytes: number;
+  readonly codec: 0 | 1 | 2;
+  readonly compressedChecksum: number;
   readonly firstGroup: number;
   readonly groupCount: number;
   readonly decodedBytes: number;
@@ -299,7 +305,8 @@ export async function openOegPackV7(source: RangeReadablePack, options: OegPackV
   for (let i = 0; i < bootstrapCount; i++) bootstrap[i] = w(Number(u64(120)) + i * 4);
   const pageRecords = Array.from({ length: pageCount }, (_, p) => {
     const at = Number(u64(104)) + p * PAGE_STRIDE;
-    return { firstGroup: w(at + 16), groupCount: w(at + 20), decodedBytes: w(at + 24), flags: w(at + 28) };
+    const hash128 = Array.from(metadata.subarray(at, at + 16), (v) => v.toString(16).padStart(2, "0")).join("");
+    return { decodedContentHash128: hash128, firstGroup: w(at + 16), groupCount: w(at + 20), decodedBytes: w(at + 24), flags: w(at + 28) };
   });
   const isProxy = (g: OegPackV7Group) => (g.flags & GROUP_PART_PROXY) !== 0;
   // Decision 26 / F15: only groups with vertex data need formats; a pack whose groups are all
@@ -421,7 +428,7 @@ export async function openOegPackV7(source: RangeReadablePack, options: OegPackV
     }
     if (p < bootstrapPrefix) firstFrameEnd = cursor;
     if (geometry.decodedBytes !== page.decodedBytes) fail("Geometry block differs from authenticated page prefix");
-    pages.push({ ...page, geometry, query });
+    pages.push({ ...page, geometry, query, compressedFileOffset: geometry.offset, compressedBytes: geometry.encodedBytes, codec: geometry.codec, compressedChecksum: geometry.checksum });
   }
   if (bootstrapPrefix === pageCount) await placePartBlob();
   if (meshSdf !== null) {

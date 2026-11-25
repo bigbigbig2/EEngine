@@ -1,5 +1,5 @@
-import { OegPackV6Error, openOegPackV6, type OegPackV6, type RangeReadablePackV6 } from "../OegPackV6.js";
-import { MemoryRangeReadablePackV6, HttpRangeReadablePackV6 } from "../OegPackV6.js";
+import { openOegPackV7, OegPackV7Error, type OegPackV7 } from "../OegPackV7.js";
+import { OegPackV6Error, MemoryRangeReadablePackV6, HttpRangeReadablePackV6, type RangeReadablePackV6 } from "../OegPackRange.js";
 import type {
   GeometryProductDescriptorV1,
   GeometryProductProviderV1,
@@ -52,7 +52,7 @@ export interface OegPackProductAssetEvidenceV1 {
  * quality pack.
  */
 export class OegPackProductAsset implements GeometryProductProviderV1 {
-  readonly #pack: OegPackV6;
+  readonly #pack: OegPackV7;
   readonly #descriptor: GeometryProductDescriptorV1;
   readonly #provider: OegPackProductProvider;
   readonly #source: InstrumentedRangeSource;
@@ -62,7 +62,7 @@ export class OegPackProductAsset implements GeometryProductProviderV1 {
   #workerEvidence: () => { ranges?: number; encodedBytes?: number } = () => ({});
 
   private constructor(
-    pack: OegPackV6,
+    pack: OegPackV7,
     descriptor: GeometryProductDescriptorV1,
     source: InstrumentedRangeSource,
     selectionKind: "http-range" | "memory",
@@ -146,7 +146,7 @@ export class OegPackProductAsset implements GeometryProductProviderV1 {
     throwIfAborted(options.signal);
     const { source, selectionKind } = createSelectionSource(selection);
     try {
-      const pack = await openOegPackV6(source, {
+      const pack = await openOegPackV7(source, {
         verifyPageSha256: options.verifyPageSha256,
         signal: options.signal
       });
@@ -161,7 +161,7 @@ export class OegPackProductAsset implements GeometryProductProviderV1 {
         options.verifyPageSha256 !== false
       );
     } catch (error) {
-      throw error instanceof OegPackV6Error
+      throw error instanceof OegPackV6Error || error instanceof OegPackV7Error
         ? error
         : new OegPackV6Error(
             `OEGPACK Offline Product source failed: ${error instanceof Error ? error.message : String(error)}`
@@ -172,7 +172,7 @@ export class OegPackProductAsset implements GeometryProductProviderV1 {
   get descriptor(): GeometryProductDescriptorV1 {
     return this.#descriptor;
   }
-  get pack(): OegPackV6 {
+  get pack(): OegPackV7 {
     return this.#pack;
   }
   get source(): RangeReadablePackV6 {

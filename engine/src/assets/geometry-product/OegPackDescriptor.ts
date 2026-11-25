@@ -1,18 +1,16 @@
 import { OEGPACK_V4_PAGE_BYTES } from "../GeometryAbiV4.js";
-import type { OegPackV6 } from "../OegPackV6.js";
+import type { OegPackV7 } from "../OegPackV7.js";
 import {
   cloneGeometryProductDescriptorV1,
-  encodeAssetRecordsV4,
   encodeGeometryProductPageRecordsV1,
   encodeGroupDirectoryV4,
-  encodeVertexFormatsV4,
   GEOMETRY_PRODUCT_RUNTIME_PROFILE,
   type GeometryProductDescriptorV1
 } from "./GeometryProductV1.js";
 
-const packDescriptors = new WeakMap<OegPackV6, GeometryProductDescriptorV1>();
+const packDescriptors = new WeakMap<OegPackV7, GeometryProductDescriptorV1>();
 
-export function descriptorFromOegPack(pack: OegPackV6): GeometryProductDescriptorV1 {
+export function descriptorFromOegPack(pack: OegPackV7): GeometryProductDescriptorV1 {
   const cached = packDescriptors.get(pack);
   if (cached) return cached;
   const productId = fromHex(pack.header.productId);
@@ -30,20 +28,21 @@ export function descriptorFromOegPack(pack: OegPackV6): GeometryProductDescripto
     productId,
     revision: 0,
     producerKind: "offline-native",
-    producerId: "eengine-oegpack-v6",
-    producerVersion: "6.0-control5-query5",
+    producerId: "eengine-oegpack-v7",
+    producerVersion: "7.0-control5-query5",
     sourceIdentityKind: "content-sha256",
     sourceIdentityHash: productId.slice(),
     recipeHash: fromHex(pack.header.recipeHash),
     runtimeProfile: GEOMETRY_PRODUCT_RUNTIME_PROFILE,
     decodedPageBytes: OEGPACK_V4_PAGE_BYTES,
-    assetRecords: encodeAssetRecordsV4(pack.assets),
+    // OEGPACK 7 asset (128 B) and vertex format (16 B) records are already the descriptor columns.
+    assetRecords: metadataSlice(pack, pack.header.assetDirectoryOffset, pack.assets.length * 128),
     rootNodeIds: pack.rootNodeIndices.slice(),
     hierarchyNodes: pack.hierarchyBytes,
     groupDirectory: encodeGroupDirectoryV4(pack.groups),
     pageRecords,
     bootstrapPageIds: pack.bootstrapPageIds.slice(),
-    vertexFormats: encodeVertexFormatsV4(pack.vertexFormats),
+    vertexFormats: metadataSlice(pack, pack.header.vertexFormatOffset, pack.vertexFormats.length * 16),
     activationPageIds: Uint32Array.from([...new Set(pack.bootstrapPageIds)].sort((a, b) => a - b)),
     queryIndex: pack.queryIndex,
     controlIndex: pack.controlIndex
@@ -53,6 +52,10 @@ export function descriptorFromOegPack(pack: OegPackV6): GeometryProductDescripto
   return captured;
 }
 
+function metadataSlice(pack: OegPackV7, offset: bigint, bytes: number): Uint8Array {
+  const at = Number(offset);
+  return pack.metadata.slice(at, at + bytes);
+}
 function fromHex(value: string): Uint8Array {
   return fromHexBytes(value, 32);
 }

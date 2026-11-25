@@ -1,4 +1,5 @@
-import type { OegPackPageV5 } from "../OegPackV6.js";
+import type { VertexFormatRecordV5 } from "../GeometryAbiV5.js";
+import type { OegPackV7Page as OegPackPageV5, OegPackV7Group } from "../OegPackV7.js";
 import type {
   GeometryProductDescriptorV1,
   GeometryPageReadPurpose,
@@ -30,8 +31,8 @@ export interface CookedWorkerIoPorts {
 export interface CookedGeometryRegistration {
   readonly descriptor: GeometryProductDescriptorV1;
   readonly pages: readonly OegPackPageV5[];
-  readonly groups: readonly GeometryGroupDirectoryV4[];
-  readonly formats: readonly VertexFormatRecordV4[];
+  readonly groups: readonly OegPackV7Group[];
+  readonly formats: readonly VertexFormatRecordV5[];
   readonly url: string;
   readonly init: Omit<RequestInit, "headers" | "signal">;
   readonly verifyPageSha256: boolean;
