@@ -983,6 +983,29 @@ fn gi_trace_stats_base() -> u32 {
   return 1u + gi_ray_count() + frame.size.z * frame.size.w;
 }
 
+// c5f: compacted world-trace queue after the stats tail: [0..3) world_resolve
+// dispatchWorkgroupsIndirect arguments (x grows with the queue, y = z = 1), [3] queue
+// length, [4..4+count) ray indices of pending misses. screen_march (per workgroup) and
+// hit_resolve (rejected hits) append; probe_setup clears it.
+fn gi_miss_base() -> u32 {
+  return gi_trace_stats_base() + 4u + 2u * GI_TRACE_STATS_BINS;
+}
+
+fn gi_miss_publish(first: u32, count: u32) {
+  // Raise the indirect x to cover [0, first + count); only the reservation that
+  // opens a new 64 lane group needs to.
+  if (count > 0u && (first + count - 1u) / 64u != select(0xffffffffu, (first - 1u) / 64u, first > 0u)) {
+    atomicMax(&screen_work[gi_miss_base()], (first + count + 63u) / 64u);
+  }
+}
+
+fn gi_miss_push(index: u32) {
+  let base = gi_miss_base();
+  let k = atomicAdd(&screen_work[base + 3u], 1u);
+  atomicStore(&screen_work[base + 4u + k], index);
+  gi_miss_publish(k, 1u);
+}
+
 fn gi_trace_stats_record(hit: GiTraceResult) {
   if (!GI_TRACE_STATS) {
     return;
@@ -1146,6 +1169,10 @@ fn probe_setup(@builtin(global_invocation_id) id: vec3u) {
   if (GI_TRACE_STATS && id.x < 4u + 2u * GI_TRACE_STATS_BINS) {
     atomicStore(&screen_work[gi_trace_stats_base() + id.x], 0u);
   }
+  // c5f miss queue header: indirect (0, 1, 1) and length 0.
+  if (id.x < 4u) {
+    atomicStore(&screen_work[gi_miss_base() + id.x], select(0u, 1u, id.x == 1u || id.x == 2u));
+  }
   if (id.x >= gi_trace_slots()) {
     return;
   }
@@ -1203,11 +1230,15 @@ fn probe_setup(@builtin(global_invocation_id) id: vec3u) {
 
 var<workgroup> gi_wg_hits: atomic<u32>;
 var<workgroup> gi_wg_hit_base: u32;
+var<workgroup> gi_wg_misses: atomic<u32>;
+var<workgroup> gi_wg_miss_base: u32;
 
 @compute @workgroup_size(64)
 fn screen_march(@builtin(global_invocation_id) id: vec3u, @builtin(local_invocation_index) lane: u32) {
   var hit = false;
   var local_hit = 0u;
+  var miss = false;
+  var local_miss = 0u;
   if (id.x < gi_ray_count()) {
     let slot = id.x / GI_RAYS;
     let setup = probes[gi_setup_index(slot)];
@@ -1221,31 +1252,45 @@ fn screen_march(@builtin(global_invocation_id) id: vec3u, @builtin(local_invocat
         select(GI_RAY_PENDING_MISS, GI_RAY_PENDING_HIT, hit));
       if (hit) {
         local_hit = atomicAdd(&gi_wg_hits, 1u);
+      } else {
+        miss = true;
+        local_miss = atomicAdd(&gi_wg_misses, 1u);
       }
     } else {
       rays[id.x] = vec4f(0.0);
     }
   }
-  // One global reservation per workgroup keeps the queue in dispatch order.
+  // One global reservation per workgroup keeps both queues in dispatch order.
   workgroupBarrier();
   if (lane == 0u) {
     gi_wg_hit_base = atomicAdd(&screen_work[0], atomicLoad(&gi_wg_hits));
+    let misses = atomicLoad(&gi_wg_misses);
+    let first = atomicAdd(&screen_work[gi_miss_base() + 3u], misses);
+    gi_wg_miss_base = first;
+    gi_miss_publish(first, misses);
   }
   workgroupBarrier();
   if (hit) {
     atomicStore(&screen_work[1u + gi_wg_hit_base + local_hit], id.x);
   }
+  if (miss) {
+    atomicStore(&screen_work[gi_miss_base() + 4u + gi_wg_miss_base + local_miss], id.x);
+  }
 }
 
 @compute @workgroup_size(64)
-fn world_resolve(@builtin(global_invocation_id) id: vec3u) {
-  if (id.x >= gi_ray_count()) {
+fn world_resolve(@builtin(global_invocation_id) gid: vec3u) {
+  // c5f: one lane per queued pending miss (indirect dispatch over the compacted queue).
+  let base = gi_miss_base();
+  if (gid.x >= atomicLoad(&screen_work[base + 3u])) {
     return;
   }
-  let pending = rays[id.x];
+  let ray = atomicLoad(&screen_work[base + 4u + gid.x]);
+  let pending = rays[ray];
   if (pending.w != GI_RAY_PENDING_MISS) {
     return;
   }
+  let id = vec3u(ray, 0u, 0u);
   let probe = gi_probe_ray(id.x);
   let seed = gi_ray_seed(id.x);
   // Continue in the world from the screen end point; near the receiver the
@@ -1319,6 +1364,7 @@ fn hit_resolve(@builtin(global_invocation_id) id: vec3u) {
   // there) is traced in the world from the probe origin, like a ray that left the
   // screen at once; world_resolve runs after this pass.
   rays[index] = vec4f(0.0, 0.0, 0.0, GI_RAY_PENDING_MISS);
+  gi_miss_push(index);
 }
 
 fn sh_basis(d: vec3f) -> array<f32, 9> {

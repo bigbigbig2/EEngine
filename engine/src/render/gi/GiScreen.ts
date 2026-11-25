@@ -105,8 +105,9 @@ export function planGiScreenCapacity(width: number, height: number, policy: GiSc
   // counter, one ray index per possible hit and one side cache claim per slot.
   const probeBytes =
     (GI_SCREEN_PROBE_REGIONS.setup * probeCount + traceBatches * activeColumns * activeRows) * GI_SCREEN_ABI.probeBytes;
-  // Tail: GI trace stats words (diagnostics; written only by trace-stats pipelines).
-  const workBytes = 4 * (1 + raysPerFrame + probeCount + GI_TRACE_STATS_WORDS);
+  // Tail: GI trace stats words (diagnostics; written only by trace-stats pipelines),
+  // then the c5f world-trace miss queue (indirect args 3, length 1, one index per ray).
+  const workBytes = 4 * (1 + raysPerFrame + probeCount + GI_TRACE_STATS_WORDS + 4 + raysPerFrame);
   // Rays: per-ray result plus the drawn direction / importance weight (W6 S4b).
   const rayBytes = 2 * raysPerFrame * GI_SCREEN_ABI.rayBytes;
   const bufferBytes = GI_SCREEN_ABI.frameBytes + rayBytes + probeBytes + workBytes;
@@ -341,6 +342,8 @@ export class GiScreen extends GiGpuOwner {
   private readonly rays: GPUBuffer;
   private readonly probes: GPUBuffer;
   private readonly work: GPUBuffer;
+  /** c5f: world_resolve indirect arguments, copied from the miss queue header each frame. */
+  private readonly missIndirect: GPUBuffer;
   private readonly reconstructed: GPUTexture;
   private readonly histories: readonly [GPUTexture, GPUTexture];
   /** Sky visibility / reactivity pair (W7 P0-2): [parity] is written, the other read. */
@@ -405,7 +408,10 @@ export class GiScreen extends GiGpuOwner {
         GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST | GPUBufferUsage.COPY_SRC
       );
       // COPY_SRC: trace stats tail readback (diagnostics only); frames never read it back.
+      // The c5f miss queue header is copied out to `missIndirect` before world_resolve:
+      // a buffer bound read-write cannot also be the indirect source of the same pass.
       this.work = this.allocate("screen hit queue", capacity.workBytes, GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_SRC);
+      this.missIndirect = this.allocate("world miss indirect", 16, GPUBufferUsage.INDIRECT | GPUBufferUsage.COPY_DST);
       const texture = (
         label: string,
         format: GPUTextureFormat = "rgba16float",
@@ -492,6 +498,12 @@ export class GiScreen extends GiGpuOwner {
    * (g GI reactivity, b unknown-brick ray share, a probe confidence). */
   get visibility(): GPUTexture {
     return this.skyVisibilities[(this.parity + 1) & 1]!;
+  }
+
+  /** c5f: byte offset of the world-trace miss queue header (indirect args) in `work`. */
+  private get missQueueOffset(): number {
+    const probeCount = this.capacity.probeColumns * this.capacity.probeRows;
+    return 4 * (1 + this.capacity.raysPerFrame + probeCount + GI_TRACE_STATS_WORDS);
   }
 
   /** Oracle/diagnostic access (COPY_SRC); frames never read these back. */
@@ -692,13 +704,21 @@ export class GiScreen extends GiGpuOwner {
       temporal: [Math.ceil(capacity.outputWidth / 8), Math.ceil(capacity.outputHeight / 8)]
     };
     for (const stage of GI_SCREEN_STAGES) {
+      if (stage === "world_resolve") {
+        command.copyBufferToBuffer(this.work, this.missQueueOffset, this.missIndirect, 0, 12);
+      }
       const pass = beginNativeComputePass(command, GI_SCREEN_SCOPES[stage], { label: `GI/screen ${stage}` });
       pass.setPipeline(pipelines.stages.get(stage)!);
       pass.setBindGroup(0, stageGroups[stage] ?? frameGroup);
       pass.setBindGroup(1, worldGroup);
       pass.setBindGroup(2, captureGroup);
       const [x, y] = counts[stage];
-      pass.dispatchWorkgroups(x, y);
+      if (stage === "world_resolve") {
+        // c5f: only the compacted pending misses (header written on the GPU this frame).
+        pass.dispatchWorkgroupsIndirect(this.missIndirect, 0);
+      } else {
+        pass.dispatchWorkgroups(x, y);
+      }
       pass.end();
     }
     const camera = input.camera;
