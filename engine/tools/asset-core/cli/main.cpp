@@ -672,7 +672,7 @@ int RunCommand(int argc, char** argv) {
         std::uint32_t threads = std::max(1u, std::thread::hardware_concurrency());
         std::uint32_t sdfThreads = 0u;
         std::int32_t positionStepLog2 = eengine::asset::kAutoPositionStepV7;  // M2-1c-i, --pack-format 7 only
-        std::uint32_t packFormat = 6u;  // M2-1b: 7 = OEGPACK 7 / ABI V5 plain cook; 6 removed in M2-1d
+        std::uint32_t packFormat = 7u;  // P1-3: default OEGPACK 7 / ABI V5; 6 kept until P1-5 removal
         std::uint64_t shardBytes = 256ull * 1024ull * 1024ull;
         std::uint64_t memoryLimit = 2ull * 1024ull * 1024ull * 1024ull;
         eengine::asset::GeometryCookRecipeV4 recipe;

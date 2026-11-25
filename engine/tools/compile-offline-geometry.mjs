@@ -163,7 +163,7 @@ export async function compileOfflineGeometry(options) {
     // for OEGPACK 7, the V5 quantization step of its domains (0.125 mm / scale, design §3.5). It is
     // read before the first stage because the V5 step belongs to the LOD product identity.
     const sdfScales = await meshInstanceScales(catalog.placements);
-    const packFormat = options.packFormat ?? 6;
+    const packFormat = options.packFormat ?? 7;
     if (packFormat !== 6 && packFormat !== 7) throw new Error("packFormat must be 6 or 7");
     const lodFormat = (task) =>
       packFormat === 7 ? { maxInstanceScale: domainInstanceScale(sdfScales, { task }) } : undefined;
@@ -558,7 +558,7 @@ export async function compileOfflineGeometry(options) {
                 list,
                 "--domain-list",
                 "1",
-                ...(packFormat === 7 ? ["--pack-format", "7"] : []),
+                "--pack-format", String(packFormat),
                 "--out",
                 work,
                 "--threads",
