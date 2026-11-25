@@ -20,7 +20,7 @@ function max2(e: number, t: number): number {
   return fmax(e, t);
 }
 
-export function aabbSetFromTransformedPositions(
+function aabbSetFromTransformedPositions(
   out: SceneAABB,
   positions: ArrayLike<number>,
   floatCount: number,
@@ -133,7 +133,7 @@ function transformAabbByMatrix4(out: number[], src: ArrayLike<number>, m: ArrayL
   }
 }
 
-export class SceneAABB {
+class SceneAABB {
   declare readonly isAABB3: true;
   declare readonly length: 6;
   x0!: number;
@@ -787,7 +787,7 @@ export class SceneAABB {
   }
 }
 
-export interface SceneAABB {
+interface SceneAABB {
   toArray(e?: number[], t?: number): number[];
   fromArray(e: ArrayLike<number>, t?: number): void;
 }
@@ -799,7 +799,7 @@ Object.assign(SceneAABB.prototype, {
   fromArray: SceneAABB.prototype.readFromArray
 });
 
-export class SceneInstances {
+class SceneInstances {
   private readonly _nodes: Node3D[] = [];
   private readonly _nodeSet = new Set<Node3D>();
   private _nodesView: readonly Node3D[] | null = null;
