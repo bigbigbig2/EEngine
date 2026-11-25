@@ -95,6 +95,41 @@ export function installClosure() {
       previousView = view;
       return { value, detail };
     },
+    /** Ray class histogram of the last submitted frame: rays[].w rounded (gi_screen.ts
+     * GI_SCREEN_RAY_CLASS); diagnostics readback outside any timed span. */
+    async rayHistogram() {
+      const current = screen();
+      if (!current) return null;
+      const count = current.tracedRays;
+      const source = current.diagnosticResources.rays;
+      const staging = renderer.device.createBuffer({ size: count * 16, usage: GPUBufferUsage.COPY_DST | GPUBufferUsage.MAP_READ });
+      const encoder = renderer.device.createCommandEncoder();
+      encoder.copyBufferToBuffer(source, 0, staging, 0, count * 16);
+      renderer.device.queue.submit([encoder.finish()]);
+      await staging.mapAsync(GPUMapMode.READ);
+      const f = new Float32Array(staging.getMappedRange().slice(0));
+      staging.destroy();
+      const names = { 0: "none", 1: "screenRadiance", 4: "worldHit", 5: "environmentMiss", 6: "worldCached", 7: "worldNearest", 8: "worldUnlit" };
+      const counts = {};
+      for (let i = 0; i < count; i++) {
+        const w = f[i * 4 + 3];
+        const key = w < 0 ? "pending" : names[Math.round(w)] ?? `class${Math.round(w)}`;
+        counts[key] = (counts[key] ?? 0) + 1;
+      }
+      const fractions = Object.fromEntries(Object.entries(counts).map(([k, v]) => [k, +(v / count).toFixed(4)]));
+      return { rays: count, counts, fractions };
+    },
+    /** GiRenderer.cost snapshot: frameDispatches is a formula (GiRenderer.ts cost), not measured. */
+    cost() {
+      const c = gv.giEvidence();
+      if (!c) return null;
+      const s = c.sdf;
+      return { frameDispatches: c.frameDispatches, frameDispatchesSource: "formula (GiRenderer.cost)",
+        worldPasses: c.worldPasses, screenPasses: c.screenPasses, capturePasses: c.capturePasses,
+        worldBytes: c.worldBytes, screenBytes: c.screenBytes, prepare: c.prepare,
+        sdf: s ? { atlasBytes: s.atlasBytes, residentBricks: s.residentBricks, pendingUploadBricks: s.pendingUploadBricks,
+          uploadedBricks: s.uploadedBricks, uploadedBytes: s.uploadedBytes, residentMips: s.residentMips, missingMips: s.missingMips } : null };
+    },
     walkPose(name) {
       const [position, target] = WALKS[name](0);
       gv.pose(position, target, true);
@@ -107,7 +142,9 @@ export function installClosure() {
       const path = WALKS[name];
       if (!path) throw new Error(`unknown walk ${name}`);
       const prepare = () => gv.giEvidence()?.prepare ?? null;
+      const sdf = () => gv.giEvidence()?.sdf ?? null;
       const before = prepare();
+      const sdfBefore = sdf();
       const ticks = [], produced = [];
       let start = null;
       for (;;) {
@@ -126,6 +163,7 @@ export function installClosure() {
       const frames = gaps(produced);
       const long = frames.filter((gap) => gap > 2.5 * vsync);
       const after = prepare();
+      const sdfAfter = sdf();
       const elapsed = (produced.at(-1) - produced[0]) / 1000;
       return { name, seconds, vsyncMs: vsync, produced: produced.length,
         producedFps: elapsed > 0 ? (produced.length - 1) / elapsed : null,
@@ -133,7 +171,13 @@ export function installClosure() {
         longMaxMs: long.length ? Math.max(...long) : 0,
         giRebuilds: before && after ? after.rebuilds - before.rebuilds : null,
         giRebuildReasons: before && after ? Object.fromEntries(Object.keys(after.reasons ?? {}).map((k) => [k, after.reasons[k] - (before.reasons?.[k] ?? 0)])) : null,
-        giMaxRebuildMs: after?.maxRebuildMs ?? null };
+        giMaxRebuildMs: after?.maxRebuildMs ?? null,
+        giFullRebuilds: before && after && Number.isFinite(after.fullRebuilds) ? after.fullRebuilds - before.fullRebuilds : null,
+        giComposedRowsSubmitted: before && after && Number.isFinite(after.composedRowsSubmitted) ? after.composedRowsSubmitted - before.composedRowsSubmitted : null,
+        // SDF atlas uploads meanwhile (GiSdfWorld.evidence uploadedBytes is cumulative).
+        sdfUploadedBytes: sdfBefore && sdfAfter ? sdfAfter.uploadedBytes - sdfBefore.uploadedBytes : null,
+        sdfUploadBytesPerFrame: sdfBefore && sdfAfter && produced.length > 1 ? (sdfAfter.uploadedBytes - sdfBefore.uploadedBytes) / produced.length : null,
+        sdfPendingUploadBricks: sdfAfter?.pendingUploadBricks ?? null, sdfResidentBricks: sdfAfter?.residentBricks ?? null };
     },
     /** GI world V4 acceptance diagnostics: GPU timestamps while walking a closure walk
      * path, stepped `dt` seconds of path time per frame (no warm-up: bricks entering the

@@ -153,7 +153,15 @@ try {
     passes: Object.fromEntries(GI_SCOPES.map((id) => [id, t.scopes[id] ?? null])),
     frameP50Ms: t.commandMs.p50, frameP95Ms: t.commandMs.p95, unionP50Ms: t.unionMs.p50, unionP95Ms: t.unionMs.p95
   };
+  // Timed GI scopes seen in the window: one scope per GI dispatch site (GiScreen
+  // GI_SCREEN_SCOPES, world 228-231, capture 315), so their count is the measured
+  // number of timed GI passes, against GiRenderer.cost.frameDispatches (a formula).
+  summary.metrics.perf.timedGiScopes = GI_SCOPES.filter((id) => t.scopes[id]?.p50 !== undefined && t.scopes[id]?.p50 !== null);
   log("perf", { ...summary.metrics.perf, passes: undefined });
+  // Ray class histogram (rays[].w of the last frame) and GI cost / SDF atlas evidence.
+  summary.metrics.rays = await closure("rayHistogram");
+  summary.metrics.cost = await closure("cost");
+  log("rays", { rays: summary.metrics.rays, frameDispatches: summary.metrics.cost?.frameDispatches, timed: summary.metrics.perf.timedGiScopes.length, sdf: summary.metrics.cost?.sdf });
   await save();
 
   // ------------------------------------------------------------ 2 reference export
@@ -336,6 +344,20 @@ try {
     summary.metrics.walk[name] = await closure("walk", name, WALK.seconds);
     log("walk", summary.metrics.walk[name]);
   }
+  // The same walks with GI off: produced FPS on / off.
+  summary.metrics.walkGiOff = {};
+  summary.metrics.walkOnOffFps = {};
+  await gv("setGi", false);
+  for (const name of WALK.names) {
+    await closure("walkPose", name);
+    await gv("step", WALK.settle);
+    const w = await closure("walk", name, WALK.seconds);
+    summary.metrics.walkGiOff[name] = w;
+    summary.metrics.walkOnOffFps[name] = w.producedFps ? summary.metrics.walk[name].producedFps / w.producedFps : null;
+    log("walk-gi-off", { ...w, onOff: summary.metrics.walkOnOffFps[name] });
+  }
+  await gv("setGi", true);
+  await gv("settle", { frames: 30, timeoutMs: 60000 });
   summary.steps.walk = { ms: Date.now() - walkStarted };
   await save();
   let toggle = { ok: true, error: null };
